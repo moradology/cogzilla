@@ -440,7 +440,13 @@ fn pmtiles_needs_dem_halo_classifies_algorithms() {
     }
 
     // Explicitly excluded DEM encodings & contours do not request a DEM halo.
-    for alg in ["terrarium", "terrainrgb", "terrain-rgb", "mapbox", "contours"] {
+    for alg in [
+        "terrarium",
+        "terrainrgb",
+        "terrain-rgb",
+        "mapbox",
+        "contours",
+    ] {
         assert!(
             !pmtiles_needs_dem_halo(Some(alg)),
             "expected no DEM halo for '{alg}'"
@@ -562,7 +568,10 @@ fn build_pmtiles_coord_plan_identity_halo_scaling_and_clamping() {
     };
     assert_eq!(*u, [0.0, 1.0, 2.0, 3.0]);
     assert_eq!(*v, [0.0, 1.0, 2.0, 3.0]);
-    assert_eq!((src_min_col, src_max_col, src_min_row, src_max_row), (0, 3, 0, 3));
+    assert_eq!(
+        (src_min_col, src_max_col, src_min_row, src_max_row),
+        (0, 3, 0, 3)
+    );
     assert!(all_in_bounds);
 
     // Center tile inside a 3x3 halo grid with 1px buffer: stays strictly in bounds.
@@ -581,7 +590,10 @@ fn build_pmtiles_coord_plan_identity_halo_scaling_and_clamping() {
     };
     assert_eq!(*u, [3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
     assert_eq!(*v, [3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
-    assert_eq!((src_min_col, src_max_col, src_min_row, src_max_row), (3, 8, 3, 8));
+    assert_eq!(
+        (src_min_col, src_max_col, src_min_row, src_max_row),
+        (3, 8, 3, 8)
+    );
     assert!(all_in_bounds);
 
     // Buffered single tile extends past [0, 3]: clamped to [0, 3] and all_in_bounds = false.

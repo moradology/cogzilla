@@ -257,7 +257,11 @@ impl PgStacError {
 /// Order object keys the way Postgres `jsonb` does: shorter keys first, then bytewise.
 /// A list built from a `jsonb` object's keys has to keep this order to hash the same.
 pub fn jsonb_key_order(keys: &mut [String]) {
-    keys.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.as_bytes().cmp(b.as_bytes())));
+    keys.sort_by(|a, b| {
+        a.len()
+            .cmp(&b.len())
+            .then_with(|| a.as_bytes().cmp(b.as_bytes()))
+    });
 }
 
 /// One row of `pgstac.searches`.
@@ -396,7 +400,9 @@ impl MosaicItem {
                 .get("links")
                 .and_then(Value::as_array)
                 .and_then(|links| {
-                    links.iter().find(|l| l.get("rel").and_then(Value::as_str) == Some("self"))
+                    links
+                        .iter()
+                        .find(|l| l.get("rel").and_then(Value::as_str) == Some("self"))
                 })
                 .and_then(|l| l.get("href")?.as_str()),
         );
@@ -458,7 +464,12 @@ impl MosaicItem {
         }
         out.insert(
             "assets".into(),
-            Value::Object(self.assets.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+            Value::Object(
+                self.assets
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            ),
         );
         if let Some(c) = &self.collection {
             out.insert("collection".into(), Value::String(c.clone()));
@@ -600,7 +611,10 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone, E: ShareableError> TtlCache<K, V
         if config.cache_disabled {
             return None;
         }
-        Self::new(Duration::from_secs(config.cache_ttl_secs), config.cache_max_entries)
+        Self::new(
+            Duration::from_secs(config.cache_ttl_secs),
+            config.cache_max_entries,
+        )
     }
 
     fn get<Q>(&self, key: &Q) -> Option<V>
@@ -644,7 +658,8 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone, E: ShareableError> TtlCache<K, V
         }
         if st.entries.len() >= self.max_entries {
             let ttl = self.ttl;
-            st.entries.retain(|_, entry| entry.inserted_at.elapsed() < ttl);
+            st.entries
+                .retain(|_, entry| entry.inserted_at.elapsed() < ttl);
             while st.entries.len() >= self.max_entries {
                 let Some(lru_key) = st
                     .entries
@@ -657,7 +672,14 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone, E: ShareableError> TtlCache<K, V
                 st.entries.remove(&lru_key);
             }
         }
-        st.entries.insert(key, TtlEntry { inserted_at: now, last_used_seq: seq, value });
+        st.entries.insert(
+            key,
+            TtlEntry {
+                inserted_at: now,
+                last_used_seq: seq,
+                value,
+            },
+        );
     }
 
     fn put(&self, key: K, value: V) {
@@ -1075,7 +1097,12 @@ impl PgStac {
             .build()
             .map_err(|e| PgStacError::Config(e.to_string()))?;
         let caches = (!config.cache_disabled)
-            .then(|| CacheSet::new(Duration::from_secs(config.cache_ttl_secs), config.cache_max_entries))
+            .then(|| {
+                CacheSet::new(
+                    Duration::from_secs(config.cache_ttl_secs),
+                    config.cache_max_entries,
+                )
+            })
             .flatten()
             .map(|set| RwLock::new(Arc::new(set)));
         Ok(Self {
@@ -1196,7 +1223,8 @@ impl PgStac {
     pub async fn version(&self) -> Result<String, PgStacError> {
         self.with_client(async |client| {
             let row = client.query_one("SELECT get_version()", &[]).await?;
-            row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))
+            row.try_get(0)
+                .map_err(|e| PgStacError::Shape(e.to_string()))
         })
         .await
     }
@@ -1340,7 +1368,12 @@ impl PgStac {
     pub async fn get_collection_cached(&self, id: &str) -> Result<Option<Arc<Value>>, PgStacError> {
         let load = || async { Ok(self.get_collection(id).await?.map(Arc::new)) };
         match self.cache_snapshot() {
-            Some(caches) => caches.collections.get_or_try_init_opt(id.to_string(), load).await,
+            Some(caches) => {
+                caches
+                    .collections
+                    .get_or_try_init_opt(id.to_string(), load)
+                    .await
+            }
             None => load().await,
         }
     }
@@ -1385,8 +1418,9 @@ impl PgStac {
         self.with_client(async |client| {
             let stmt = client.prepare_cached(sql).await?;
             let row = client.query_one(&stmt, params).await?;
-            let value: Option<Value> =
-                row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))?;
+            let value: Option<Value> = row
+                .try_get(0)
+                .map_err(|e| PgStacError::Shape(e.to_string()))?;
             Ok(value.filter(|v| !v.is_null()))
         })
         .await
@@ -1527,7 +1561,9 @@ impl PgStac {
     ) -> Result<PgStacSearchCatalog, PgStacError> {
         limits.exitwhenfull = false;
         limits.skipcovered = false;
-        let items = self.items_for_geometry(geometry, search_hash, limits).await?;
+        let items = self
+            .items_for_geometry(geometry, search_hash, limits)
+            .await?;
         PgStacSearchCatalog::from_items(&items, asset)
     }
 
@@ -1604,10 +1640,23 @@ impl PgStac {
     ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
         self.cached_items(
             caches,
-            || ItemCacheKey::for_compiled(ItemCacheNamespace::CompiledGeometry, search, limits, None, &[], geometry),
-            || self.with_client(async |client| {
-                Ok(Arc::new(lean::reference_items_for_search(client, search, geometry, limits).await?))
-            }),
+            || {
+                ItemCacheKey::for_compiled(
+                    ItemCacheNamespace::CompiledGeometry,
+                    search,
+                    limits,
+                    None,
+                    &[],
+                    geometry,
+                )
+            },
+            || {
+                self.with_client(async |client| {
+                    Ok(Arc::new(
+                        lean::reference_items_for_search(client, search, geometry, limits).await?,
+                    ))
+                })
+            },
         )
         .await
     }
@@ -1625,13 +1674,24 @@ impl PgStac {
         lookup: Lookup,
     ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
         if !self.use_lean(lookup).await {
-            return self.items_for_search_geometry(geometry, search, limits).await;
+            return self
+                .items_for_search_geometry(geometry, search, limits)
+                .await;
         }
         let caches = self.cache_snapshot();
         let caches = caches.as_deref();
         self.items_for_pixels_with_fallback(
             caches,
-            || ItemCacheKey::for_compiled(ItemCacheNamespace::CompiledPixels, search, limits, grid, assets, geometry),
+            || {
+                ItemCacheKey::for_compiled(
+                    ItemCacheNamespace::CompiledPixels,
+                    search,
+                    limits,
+                    grid,
+                    assets,
+                    geometry,
+                )
+            },
             "read-only reference lookup",
             || self.lean_items_for_record(caches, geometry, search, limits, assets, grid),
             || self.items_for_search_geometry_in(caches, geometry, search, limits),
@@ -1662,7 +1722,16 @@ impl PgStac {
         let caches = caches.as_deref();
         self.items_for_pixels_with_fallback(
             caches,
-            || ItemCacheKey::for_registered(ItemCacheNamespace::RegisteredPixels, search_hash, limits, grid, assets, geometry),
+            || {
+                ItemCacheKey::for_registered(
+                    ItemCacheNamespace::RegisteredPixels,
+                    search_hash,
+                    limits,
+                    grid,
+                    assets,
+                    geometry,
+                )
+            },
             "geojsonsearch",
             || self.lean_items(caches, geometry, search_hash, limits, assets, grid),
             || self.items_for_geometry_in(caches, geometry, search_hash, limits),

@@ -68,7 +68,11 @@ impl TemporalParams {
                 ),
             });
         }
-        if op.is_harmonic() && !self.harmonic_omega.is_some_and(|w| w.is_finite() && w > 0.0) {
+        if op.is_harmonic()
+            && !self
+                .harmonic_omega
+                .is_some_and(|w| w.is_finite() && w > 0.0)
+        {
             return Err(ZarrError::InvalidSelection {
                 detail: format!(
                     "temporal operation '{}' requires CF time metadata with time decoding enabled",
@@ -207,7 +211,11 @@ pub fn normalize_temporal_slices(
         };
         out.push(TemporalSlice {
             slice_idx,
-            t_val: if unit == TrendUnit::Step { i as f64 } else { (t - sorted[0].1) * scale },
+            t_val: if unit == TrendUnit::Step {
+                i as f64
+            } else {
+                (t - sorted[0].1) * scale
+            },
             duration_days,
             is_last: i + 1 == sorted.len(),
         });
@@ -426,26 +434,87 @@ impl TileTemporalAccumulator {
             threshold: params.threshold.unwrap_or(0.0),
             omega: params.harmonic_omega.unwrap_or(2.0 * std::f64::consts::PI),
             n: vec![0; len],
-            origin_y: if need_harmonic || need_trend || need_last_y || need_m2y || op == TemporalOp::Mean {
+            origin_y: if need_harmonic
+                || need_trend
+                || need_last_y
+                || need_m2y
+                || op == TemporalOp::Mean
+            {
                 vec![0.0; len]
             } else {
                 Vec::new()
             },
-            mean_y: if need_mean_y { vec![0.0; len] } else { Vec::new() },
+            mean_y: if need_mean_y {
+                vec![0.0; len]
+            } else {
+                Vec::new()
+            },
             m2_y: if need_m2y { vec![0.0; len] } else { Vec::new() },
-            mean_t: if need_trend { vec![0.0; len] } else { Vec::new() },
-            m2_t: if need_trend { vec![0.0; len] } else { Vec::new() },
-            c_ty: if need_trend { vec![0.0; len] } else { Vec::new() },
-            last_y: if need_last_y { vec![f64::NAN; len] } else { Vec::new() },
-            last_t: if need_last_t { vec![f64::NAN; len] } else { Vec::new() },
-            sum_c: if need_harmonic { vec![0.0; len] } else { Vec::new() },
-            sum_s: if need_harmonic { vec![0.0; len] } else { Vec::new() },
-            sum_cc: if need_harmonic { vec![0.0; len] } else { Vec::new() },
-            sum_cs: if need_harmonic { vec![0.0; len] } else { Vec::new() },
-            sum_ss: if need_harmonic { vec![0.0; len] } else { Vec::new() },
-            sum_y: if need_harmonic { vec![0.0; len] } else { Vec::new() },
-            sum_cy: if need_harmonic { vec![0.0; len] } else { Vec::new() },
-            sum_sy: if need_harmonic { vec![0.0; len] } else { Vec::new() },
+            mean_t: if need_trend {
+                vec![0.0; len]
+            } else {
+                Vec::new()
+            },
+            m2_t: if need_trend {
+                vec![0.0; len]
+            } else {
+                Vec::new()
+            },
+            c_ty: if need_trend {
+                vec![0.0; len]
+            } else {
+                Vec::new()
+            },
+            last_y: if need_last_y {
+                vec![f64::NAN; len]
+            } else {
+                Vec::new()
+            },
+            last_t: if need_last_t {
+                vec![f64::NAN; len]
+            } else {
+                Vec::new()
+            },
+            sum_c: if need_harmonic {
+                vec![0.0; len]
+            } else {
+                Vec::new()
+            },
+            sum_s: if need_harmonic {
+                vec![0.0; len]
+            } else {
+                Vec::new()
+            },
+            sum_cc: if need_harmonic {
+                vec![0.0; len]
+            } else {
+                Vec::new()
+            },
+            sum_cs: if need_harmonic {
+                vec![0.0; len]
+            } else {
+                Vec::new()
+            },
+            sum_ss: if need_harmonic {
+                vec![0.0; len]
+            } else {
+                Vec::new()
+            },
+            sum_y: if need_harmonic {
+                vec![0.0; len]
+            } else {
+                Vec::new()
+            },
+            sum_cy: if need_harmonic {
+                vec![0.0; len]
+            } else {
+                Vec::new()
+            },
+            sum_sy: if need_harmonic {
+                vec![0.0; len]
+            } else {
+                Vec::new()
+            },
             theil_sen_pts: if need_theil_sen {
                 vec![Vec::new(); len]
             } else {
@@ -462,7 +531,14 @@ impl TileTemporalAccumulator {
         } else {
             (0.0, 0.0)
         };
-        self.update_pixel_with_trig(idx, TemporalSample::Float(y), t_val, (sin_wt, cos_wt), is_last, 1.0);
+        self.update_pixel_with_trig(
+            idx,
+            TemporalSample::Float(y),
+            t_val,
+            (sin_wt, cos_wt),
+            is_last,
+            1.0,
+        );
     }
 
     #[inline(always)]

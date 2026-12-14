@@ -96,7 +96,9 @@ impl GpuBackend {
         })
     }
 
-    pub(super) async fn try_init_always_exclusive_async(slab_cache_bytes: usize) -> Option<TestGpuBackend> {
+    pub(super) async fn try_init_always_exclusive_async(
+        slab_cache_bytes: usize,
+    ) -> Option<TestGpuBackend> {
         let gpu = Self::shared_always_backend(slab_cache_bytes)?;
         let guard = Self::shared_cache_lock().write().await;
         gpu.slab_cache.clear();

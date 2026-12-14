@@ -4,22 +4,25 @@ use super::*;
 
 fn sample_u8_raster() -> PyRasterArray {
     let gbox = GeoBox::from_bbox([0.0, 0.0, 16.0, 16.0], CrsModel::WGS84, 16, 16).unwrap();
-    PyRasterArray::from_buffer(RasterBuffer::try_new(
-        gbox,
-        RasterStorage::ContiguousChw {
-            bands: 2,
-            data: RasterPlanes::U8(vec![42u8; 2 * 16 * 16]),
-        },
-        RasterMask::AllValid,
-        vec![
-            BandMeta {
-                name: "red".to_string(),
-                nodata: Some(0.0),
-                ..BandMeta::default()
+    PyRasterArray::from_buffer(
+        RasterBuffer::try_new(
+            gbox,
+            RasterStorage::ContiguousChw {
+                bands: 2,
+                data: RasterPlanes::U8(vec![42u8; 2 * 16 * 16]),
             },
-            BandMeta::default(),
-        ],
-    ).unwrap())
+            RasterMask::AllValid,
+            vec![
+                BandMeta {
+                    name: "red".to_string(),
+                    nodata: Some(0.0),
+                    ..BandMeta::default()
+                },
+                BandMeta::default(),
+            ],
+        )
+        .unwrap(),
+    )
 }
 
 #[test]
@@ -70,18 +73,25 @@ fn to_cog_bytes_validates_compression_predictor_and_tile_size() {
 
 #[test]
 fn raster_array_crs_matches_geobox_crs_for_utm() {
-    let gbox =
-        GeoBox::from_bbox_epsg([500_000.0, 4_500_000.0, 500_160.0, 4_500_160.0], 32615, 16, 16)
-            .expect("utm geobox");
-    let arr = PyRasterArray::from_buffer(RasterBuffer::try_new(
-        gbox,
-        RasterStorage::ContiguousChw {
-            bands: 1,
-            data: RasterPlanes::U8(vec![1u8; 16 * 16]),
-        },
-        RasterMask::AllValid,
-        vec![BandMeta::default()],
-    ).unwrap());
+    let gbox = GeoBox::from_bbox_epsg(
+        [500_000.0, 4_500_000.0, 500_160.0, 4_500_160.0],
+        32615,
+        16,
+        16,
+    )
+    .expect("utm geobox");
+    let arr = PyRasterArray::from_buffer(
+        RasterBuffer::try_new(
+            gbox,
+            RasterStorage::ContiguousChw {
+                bands: 1,
+                data: RasterPlanes::U8(vec![1u8; 16 * 16]),
+            },
+            RasterMask::AllValid,
+            vec![BandMeta::default()],
+        )
+        .unwrap(),
+    );
     assert_eq!(arr.crs(), "EPSG:32615");
     assert_eq!(arr.crs(), arr.geobox().crs_string());
 }

@@ -6,7 +6,8 @@ async fn load_stac_item_cached_evicts_lru_without_clearing_warm_entries() {
     let store = cogzilla_io::MemoryByteStore::new();
     for i in 0..5 {
         let uri = format!("https://example.com/native/{i}.json");
-        let doc = serde_json::json!({ "type": "Feature", "id": format!("native-{i}"), "assets": {} });
+        let doc =
+            serde_json::json!({ "type": "Feature", "id": format!("native-{i}"), "assets": {} });
         store.insert(&uri, doc.to_string().into_bytes());
     }
 
@@ -64,7 +65,10 @@ async fn load_stac_item_cached_revalidates_local_file_on_inplace_modification() 
     let item1 = load_stac_item_cached(&cache, &store, uri).await.unwrap();
     assert_eq!(item1.id, "native-v1");
     assert!(item1.asset_href("visual").unwrap().ends_with("old.tif"));
-    assert!(cache.has_validator(uri), "cached STAC item must retain a freshness validator");
+    assert!(
+        cache.has_validator(uri),
+        "cached STAC item must retain a freshness validator"
+    );
 
     let v2 = serde_json::json!({
         "type": "Feature",
@@ -78,5 +82,10 @@ async fn load_stac_item_cached_revalidates_local_file_on_inplace_modification() 
     let item2 = load_stac_item_cached(&cache, &store, uri).await.unwrap();
     let _ = std::fs::remove_file(&path);
     assert_eq!(item2.id, "native-v2-edited");
-    assert!(item2.asset_href("visual").unwrap().ends_with("new_updated.tif"));
+    assert!(
+        item2
+            .asset_href("visual")
+            .unwrap()
+            .ends_with("new_updated.tif")
+    );
 }

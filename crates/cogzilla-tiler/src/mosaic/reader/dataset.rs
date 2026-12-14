@@ -15,7 +15,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
     }
 
     fn try_info(&self) -> Result<DatasetInfo, TilerError> {
-        mosaic_try_info(self.bounds_wgs84.or_else(|| self.catalog.bounds_wgs84()), self.info())
+        mosaic_try_info(
+            self.bounds_wgs84.or_else(|| self.catalog.bounds_wgs84()),
+            self.info(),
+        )
     }
 
     fn read(
@@ -43,8 +46,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
             }
             use crate::output::product::ValidatedProduct;
 
-            let (product, target_geobox) =
-                crate::reader::prepare_render_target(&geobox, &plan)?;
+            let (product, target_geobox) = crate::reader::prepare_render_target(&geobox, &plan)?;
 
             if matches!(
                 product,
@@ -102,14 +104,14 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
 
             // Full `Selection::First` bbox renderer supporting every `RenderStyle`,
             // `custom_colormap`, `color_formula`, JPEG quality, `GeoTiff`, `ortho`, and arbitrary CRS.
-            if self.query.pixel_selection == Selection::First
-                && self.query.quality_expr.is_none()
-            {
+            if self.query.pixel_selection == Selection::First && self.query.quality_expr.is_none() {
                 #[cfg(not(target_arch = "wasm32"))]
                 if matches!(product, ValidatedProduct::GeoTiff(_)) {
                     crate::reader::check_geotiff_render_dims(&target_geobox)?;
                 }
-                return self.render_first_selection_bbox(&target_geobox, &plan).await;
+                return self
+                    .render_first_selection_bbox(&target_geobox, &plan)
+                    .await;
             }
 
             // General pixel-selection / arbitrary-CRS mosaic fallback (uses GPU fold when active).
@@ -158,12 +160,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
             let (composited, _, gpu_used) = self
                 .composite_geobox_planes(&target_geobox, &read_opts)
                 .await?;
-            let mut out = encode_mosaic_composited_planes(
-                &target_geobox,
-                &composited,
-                &plan,
-                product,
-            )?;
+            let mut out =
+                encode_mosaic_composited_planes(&target_geobox, &composited, &plan, product)?;
             if gpu_used {
                 out.path = RenderPath::Gpu;
             }

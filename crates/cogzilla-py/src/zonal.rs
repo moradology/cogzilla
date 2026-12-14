@@ -5,9 +5,7 @@ use cogzilla_tiler::PolygonMaskCrsExt;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use cogzilla_tiler::zones::{
-    ZoneFeature, ZoneGeometry, ZoneValue, geojson_value_to_zone_features,
-};
+use cogzilla_tiler::zones::{ZoneFeature, ZoneGeometry, ZoneValue, geojson_value_to_zone_features};
 use cogzilla_tiler::{
     BurnMerge, BurnMode, ByteStore, CrsModel, DatasetReader, PolygonMask, ReadOpts, StatsOptions,
     ZoneStatsRecord, ZoneStreamOptions, burn_zones_to_geobox,
@@ -105,101 +103,100 @@ pub fn burn_zones(
     ctx: Option<&PyContext>,
 ) -> PyResult<Py<PyAny>> {
     let explicit_crs = source_crs.map(parse_crs).transpose()?;
-    let (features, detected_crs): (Vec<ZoneFeature>, Option<CrsModel>) =
-        if zones.hasattr("__arrow_c_stream__")? {
-            let wkb_rows = read_arrow_c_stream_wkb(zones, attribute.as_deref())?;
-            let mut feats = Vec::with_capacity(wkb_rows.len());
-            for (idx, row) in wkb_rows.into_iter().enumerate() {
-                let (geom, srid) = match row.wkb {
-                    Some(bytes) if !bytes.is_empty() => wkb_to_zone_geometry(&bytes)
-                        .map_err(|e| PyValueError::new_err(format!("invalid WKB at row {idx}: {e}")))?,
-                    _ => (ZoneGeometry::Null, None),
-                };
-                let mut props = BTreeMap::new();
-                if let Some(ref attr_name) = attribute {
-                    if let Some(i) = row.attr_i64 {
-                        props.insert(attr_name.clone(), ZoneValue::Int(i));
-                    } else if let Some(s) = row.attr_str {
-                        props.insert(attr_name.clone(), ZoneValue::String(s));
-                    } else {
-                        props.insert(attr_name.clone(), ZoneValue::Null);
-                    }
-                }
-                feats.push(ZoneFeature {
-                    id: Some(ZoneValue::UInt(idx as u64)),
-                    geometry: geom,
-                    properties: props,
-                    srid,
-                });
-            }
-            let detected = resolve_batch_srid(&feats, explicit_crs.is_none(), "Arrow zone stream")?;
-            (feats, detected)
-        } else if let Ok(s) = zones.extract::<String>() {
-            let trimmed = s.trim();
-            if trimmed.starts_with('{') {
-                let val: serde_json::Value = serde_json::from_str(trimmed)
-                    .map_err(|e| PyValueError::new_err(format!("invalid GeoJSON string: {e}")))?;
-                geojson_value_to_zone_features_with_crs(&val).map_err(PyValueError::new_err)?
-            } else {
-                let context = resolve_context(ctx)?;
-                let tiler = context.tiler().map_err(CogzillaError::new_err)?;
-                let store = tiler.store.clone();
-                let lower = trimmed.to_ascii_lowercase();
-                if lower.ends_with(".geojson") || lower.ends_with(".json") {
-                    let uri = trimmed.to_string();
-                    let raw = context.run_gil_free(
-                        py,
-                        async move { store.get_bytes_capped(&uri, 256 * 1024 * 1024).await },
-                        io_err,
-                    )?;
-                    let val: serde_json::Value = serde_json::from_slice(&raw)
-                        .map_err(|e| PyValueError::new_err(format!("invalid GeoJSON file: {e}")))?;
-                    geojson_value_to_zone_features_with_crs(&val).map_err(PyValueError::new_err)?
+    let (features, detected_crs): (Vec<ZoneFeature>, Option<CrsModel>) = if zones
+        .hasattr("__arrow_c_stream__")?
+    {
+        let wkb_rows = read_arrow_c_stream_wkb(zones, attribute.as_deref())?;
+        let mut feats = Vec::with_capacity(wkb_rows.len());
+        for (idx, row) in wkb_rows.into_iter().enumerate() {
+            let (geom, srid) = match row.wkb {
+                Some(bytes) if !bytes.is_empty() => wkb_to_zone_geometry(&bytes)
+                    .map_err(|e| PyValueError::new_err(format!("invalid WKB at row {idx}: {e}")))?,
+                _ => (ZoneGeometry::Null, None),
+            };
+            let mut props = BTreeMap::new();
+            if let Some(ref attr_name) = attribute {
+                if let Some(i) = row.attr_i64 {
+                    props.insert(attr_name.clone(), ZoneValue::Int(i));
+                } else if let Some(s) = row.attr_str {
+                    props.insert(attr_name.clone(), ZoneValue::String(s));
                 } else {
-                    let uri = trimmed.to_string();
-                    let cols = attribute.clone().map(|a| vec![a]);
-                    let wgs84_bbox = Some(geobox.inner.bounds_wgs84());
-                    let exp_crs = explicit_crs.clone();
-                    let (feats, resolved_crs) = context.run_gil_free(
-                        py,
-                        async move {
-                            let stream_opts = ZoneStreamOptions {
-                                columns: cols,
-                                explicit_coord_crs: exp_crs,
-                                wgs84_bounds: wgs84_bbox.into(),
-                                ..ZoneStreamOptions::default()
-                            };
-                            let (mut stream, resolved_crs) =
-                                open_zone_stream(store, &uri, &stream_opts).await?;
-                            let mut feats = Vec::new();
-                            while let Some(batch) = stream.next_batch().await? {
-                                feats.extend(batch);
-                            }
-                            Ok::<_, cogzilla_tiler::TilerError>((feats, resolved_crs))
-                        },
-                        tiler_err,
-                    )?;
-                    let srid_crs = resolve_batch_srid(
-                        &feats,
-                        resolved_crs.is_none() && explicit_crs.is_none(),
-                        "zone file",
-                    )?;
-                    let detected = resolved_crs.or(srid_crs);
-                    (feats, detected)
+                    props.insert(attr_name.clone(), ZoneValue::Null);
                 }
             }
-        } else if let Ok(raw_bytes) = zones.extract::<Vec<u8>>() {
-            let val: serde_json::Value = serde_json::from_slice(&raw_bytes)
-                .map_err(|e| PyValueError::new_err(format!("invalid GeoJSON bytes: {e}")))?;
+            feats.push(ZoneFeature {
+                id: Some(ZoneValue::UInt(idx as u64)),
+                geometry: geom,
+                properties: props,
+                srid,
+            });
+        }
+        let detected = resolve_batch_srid(&feats, explicit_crs.is_none(), "Arrow zone stream")?;
+        (feats, detected)
+    } else if let Ok(s) = zones.extract::<String>() {
+        let trimmed = s.trim();
+        if trimmed.starts_with('{') {
+            let val: serde_json::Value = serde_json::from_str(trimmed)
+                .map_err(|e| PyValueError::new_err(format!("invalid GeoJSON string: {e}")))?;
             geojson_value_to_zone_features_with_crs(&val).map_err(PyValueError::new_err)?
         } else {
-            let val = py_to_json(py, zones)?;
-            geojson_value_to_zone_features_with_crs(&val).map_err(PyValueError::new_err)?
-        };
+            let context = resolve_context(ctx)?;
+            let tiler = context.tiler().map_err(CogzillaError::new_err)?;
+            let store = tiler.store.clone();
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.ends_with(".geojson") || lower.ends_with(".json") {
+                let uri = trimmed.to_string();
+                let raw = context.run_gil_free(
+                    py,
+                    async move { store.get_bytes_capped(&uri, 256 * 1024 * 1024).await },
+                    io_err,
+                )?;
+                let val: serde_json::Value = serde_json::from_slice(&raw)
+                    .map_err(|e| PyValueError::new_err(format!("invalid GeoJSON file: {e}")))?;
+                geojson_value_to_zone_features_with_crs(&val).map_err(PyValueError::new_err)?
+            } else {
+                let uri = trimmed.to_string();
+                let cols = attribute.clone().map(|a| vec![a]);
+                let wgs84_bbox = Some(geobox.inner.bounds_wgs84());
+                let exp_crs = explicit_crs.clone();
+                let (feats, resolved_crs) = context.run_gil_free(
+                    py,
+                    async move {
+                        let stream_opts = ZoneStreamOptions {
+                            columns: cols,
+                            explicit_coord_crs: exp_crs,
+                            wgs84_bounds: wgs84_bbox.into(),
+                            ..ZoneStreamOptions::default()
+                        };
+                        let (mut stream, resolved_crs) =
+                            open_zone_stream(store, &uri, &stream_opts).await?;
+                        let mut feats = Vec::new();
+                        while let Some(batch) = stream.next_batch().await? {
+                            feats.extend(batch);
+                        }
+                        Ok::<_, cogzilla_tiler::TilerError>((feats, resolved_crs))
+                    },
+                    tiler_err,
+                )?;
+                let srid_crs = resolve_batch_srid(
+                    &feats,
+                    resolved_crs.is_none() && explicit_crs.is_none(),
+                    "zone file",
+                )?;
+                let detected = resolved_crs.or(srid_crs);
+                (feats, detected)
+            }
+        }
+    } else if let Ok(raw_bytes) = zones.extract::<Vec<u8>>() {
+        let val: serde_json::Value = serde_json::from_slice(&raw_bytes)
+            .map_err(|e| PyValueError::new_err(format!("invalid GeoJSON bytes: {e}")))?;
+        geojson_value_to_zone_features_with_crs(&val).map_err(PyValueError::new_err)?
+    } else {
+        let val = py_to_json(py, zones)?;
+        geojson_value_to_zone_features_with_crs(&val).map_err(PyValueError::new_err)?
+    };
 
-    let src_crs = explicit_crs
-        .or(detected_crs)
-        .unwrap_or(CrsModel::WGS84);
+    let src_crs = explicit_crs.or(detected_crs).unwrap_or(CrsModel::WGS84);
     let gbox = geobox.inner.clone();
     let mode_lower = mode.to_ascii_lowercase();
     let attr_owned = attribute.clone();
@@ -513,9 +510,7 @@ pub fn zonal_stats(
     let store = tiler.store.clone();
 
     let reader_ref = ds.extract::<PyRef<'_, PyDatasetReader>>().map_err(|_| {
-        PyValueError::new_err(
-            "ds must be a CogReader, ZarrReader, StacReader, or MosaicReader",
-        )
+        PyValueError::new_err("ds must be a CogReader, ZarrReader, StacReader, or MosaicReader")
     })?;
     let reader = Arc::new(reader_ref.current_reader(py)?);
     let records = context.run_gil_free(

@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
-use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile, PlanarConfig};
 use crate::ExprProgram;
+use cogzilla_codec::{
+    AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile, PlanarConfig,
+};
 use cogzilla_raster::{GeoKeys, SampleType};
 
 use super::*;
@@ -135,7 +137,11 @@ fn stats_band_blocks_chunky_and_planar() {
     });
 
     let chunky = StatsTiles::Chunky {
-        tiles: vec![Some(Arc::clone(&tile_ok)), None, Some(Arc::clone(&tile_extra))],
+        tiles: vec![
+            Some(Arc::clone(&tile_ok)),
+            None,
+            Some(Arc::clone(&tile_extra)),
+        ],
         tile_masks: None,
         mask_total_pixels: 0,
     };
@@ -346,12 +352,7 @@ fn nodata_nan_inf_and_nonfinite_expr_results() {
                 ],
                 false,
             ),
-            make_f32_band(
-                4,
-                2,
-                &[2.0, 4.0, 1.0, 1.0, 1.0, 1.0, -9999.0, 0.0],
-                false,
-            ),
+            make_f32_band(4, 2, &[2.0, 4.0, 1.0, 1.0, 1.0, 1.0, -9999.0, 0.0], false),
         ],
     });
     let exprs = compile_exprs(&["b1 / b2", "b1 + b2"]);
@@ -1067,7 +1068,11 @@ fn histogram_edges_range_and_categorical_options() {
     let hist = out_edges["b1"]["histogram"].as_array().unwrap();
     assert_eq!(
         hist[0].as_array().unwrap(),
-        &vec![serde_json::json!(1), serde_json::json!(2), serde_json::json!(1)]
+        &vec![
+            serde_json::json!(1),
+            serde_json::json!(2),
+            serde_json::json!(1)
+        ]
     );
     assert_eq!(
         hist[1].as_array().unwrap(),

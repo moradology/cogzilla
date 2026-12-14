@@ -200,10 +200,18 @@ fn band_refs_handles_chunky_planar_and_multi_cog_layouts_and_unscale() {
 
     // 2. Single-COG planar with grid_len = 2 and planar_bands = [0, 2] (bands 1 and 3)
     let planar_tiles = vec![vec![
-        Some(Arc::new(DecodedTile { bands: vec![make_const_band(2, 2, 11.0)] })),
-        Some(Arc::new(DecodedTile { bands: vec![make_const_band(2, 2, 12.0)] })),
-        Some(Arc::new(DecodedTile { bands: vec![make_const_band(2, 2, 31.0)] })),
-        Some(Arc::new(DecodedTile { bands: vec![make_const_band(2, 2, 32.0)] })),
+        Some(Arc::new(DecodedTile {
+            bands: vec![make_const_band(2, 2, 11.0)],
+        })),
+        Some(Arc::new(DecodedTile {
+            bands: vec![make_const_band(2, 2, 12.0)],
+        })),
+        Some(Arc::new(DecodedTile {
+            bands: vec![make_const_band(2, 2, 31.0)],
+        })),
+        Some(Arc::new(DecodedTile {
+            bands: vec![make_const_band(2, 2, 32.0)],
+        })),
     ]];
     let planar_bands = [0u16, 2u16];
     let mut pp = default_params(2, 2, 4, 2, &cmap, &planar_tiles);
@@ -228,8 +236,12 @@ fn band_refs_handles_chunky_planar_and_multi_cog_layouts_and_unscale() {
 
     // 3. Multi-COG (2 COGs)
     let multi_tiles = vec![
-        vec![Some(Arc::new(DecodedTile { bands: vec![make_const_band(2, 2, 100.0)] }))],
-        vec![Some(Arc::new(DecodedTile { bands: vec![make_const_band(2, 2, 200.0)] }))],
+        vec![Some(Arc::new(DecodedTile {
+            bands: vec![make_const_band(2, 2, 100.0)],
+        }))],
+        vec![Some(Arc::new(DecodedTile {
+            bands: vec![make_const_band(2, 2, 200.0)],
+        }))],
     ];
     let mut mp = default_params(2, 2, 2, 2, &cmap, &multi_tiles);
     mp.band_scale_offsets = &scale_offsets;
@@ -249,21 +261,39 @@ fn band_refs_handles_chunky_planar_and_multi_cog_layouts_and_unscale() {
 
 #[test]
 fn fixed_point_sampling_at_cell_and_raster_edges() {
-    let map = BboxCoordMap::Exact2D { u_map: vec![0.0], v_map: vec![0.0] };
-    let tiles = vec![vec![Some(Arc::new(DecodedTile { bands: vec![make_f32_band(1, 1, &[7.0])] }))]];
+    let map = BboxCoordMap::Exact2D {
+        u_map: vec![0.0],
+        v_map: vec![0.0],
+    };
+    let tiles = vec![vec![Some(Arc::new(DecodedTile {
+        bands: vec![make_f32_band(1, 1, &[7.0])],
+    }))]];
     let sampler = BboxSampler::new(default_params(1, 1, 1, 1, &map, &tiles));
     let refs = sampler.band_refs(1);
     let src = sampler.make_src(&refs);
-    assert_eq!(sampler.sample_mode(&src, -0.5, 0.0, ResampleMode::Bilinear), 7.0);
-    assert!(sampler.sample_mode(&src, -0.75, 0.0, ResampleMode::Bilinear).is_nan());
+    assert_eq!(
+        sampler.sample_mode(&src, -0.5, 0.0, ResampleMode::Bilinear),
+        7.0
+    );
+    assert!(
+        sampler
+            .sample_mode(&src, -0.75, 0.0, ResampleMode::Bilinear)
+            .is_nan()
+    );
     let lo = 0.5_f32.next_down();
     assert_eq!(NearestGrid::nearest_index(lo, 1), 0);
-    assert_eq!(sampler.sample_mode(&src, lo, 0.0, ResampleMode::Nearest), 7.0);
+    assert_eq!(
+        sampler.sample_mode(&src, lo, 0.0, ResampleMode::Nearest),
+        7.0
+    );
 }
 
 #[test]
 fn fixed_separable_cubic_falls_back_on_a_missing_tap() {
-    let map = BboxCoordMap::Separable { u_cols: vec![1.5], v_rows: vec![0.0] };
+    let map = BboxCoordMap::Separable {
+        u_cols: vec![1.5],
+        v_rows: vec![0.0],
+    };
     let band = make_f32_band(4, 1, &[f32::NAN, 0.0, 16.0, 0.0]);
     let tiles = vec![vec![Some(Arc::new(DecodedTile { bands: vec![band] }))]];
     let mut params = default_params(1, 1, 4, 1, &map, &tiles);
@@ -306,8 +336,15 @@ fn sample_mode_covers_nonfinite_nearest_bilinear_partial_nan_cubic_widened_and_c
     assert!(sampler.plane_of(&src).is_none());
 
     // Nearest inbounds & out-of-bounds
-    assert_eq!(sampler.sample_mode(&src, 1.4, 2.2, ResampleMode::Nearest), 21.0);
-    assert!(sampler.sample_mode(&src, -2.0, 0.0, ResampleMode::Nearest).is_nan());
+    assert_eq!(
+        sampler.sample_mode(&src, 1.4, 2.2, ResampleMode::Nearest),
+        21.0
+    );
+    assert!(
+        sampler
+            .sample_mode(&src, -2.0, 0.0, ResampleMode::Nearest)
+            .is_nan()
+    );
 
     // Nearest with nodata_override
     let mut p_nd = default_params(2, 2, 4, 4, &exact_cmap, &tiles);
@@ -315,8 +352,15 @@ fn sample_mode_covers_nonfinite_nearest_bilinear_partial_nan_cubic_widened_and_c
     let sampler_nd = BboxSampler::new(p_nd);
     let refs_nd = sampler_nd.band_refs(1);
     let src_nd = sampler_nd.make_src(&refs_nd);
-    assert!(sampler_nd.sample_mode(&src_nd, 1.0, 2.0, ResampleMode::Nearest).is_nan());
-    assert_eq!(sampler_nd.sample_mode(&src_nd, 2.0, 2.0, ResampleMode::Nearest), 22.0);
+    assert!(
+        sampler_nd
+            .sample_mode(&src_nd, 1.0, 2.0, ResampleMode::Nearest)
+            .is_nan()
+    );
+    assert_eq!(
+        sampler_nd.sample_mode(&src_nd, 2.0, 2.0, ResampleMode::Nearest),
+        22.0
+    );
 
     // Bilinear exact inbounds: at (0.5, 0.5), avg of (0, 1, 10, 11) = 5.5
     let b_mid = sampler.sample_mode(&src, 0.5, 0.5, ResampleMode::Bilinear);
@@ -324,10 +368,16 @@ fn sample_mode_covers_nonfinite_nearest_bilinear_partial_nan_cubic_widened_and_c
 
     // Bilinear partial NaN at (2.2, 2.2): (3,3) is NaN with weight 0.2*0.2 = 0.04 < 0.5 -> valid weighted avg
     let b_partial_ok = sampler.sample_mode(&src, 2.2, 2.2, ResampleMode::Bilinear);
-    assert!(b_partial_ok.is_finite(), "expected finite partial bilinear, got {b_partial_ok}");
+    assert!(
+        b_partial_ok.is_finite(),
+        "expected finite partial bilinear, got {b_partial_ok}"
+    );
     // At (2.9, 2.9): (3,3) is NaN with weight 0.81 > 0.5 -> wsum = 0.19 < 0.5 * wtot -> NaN
     let b_partial_nan = sampler.sample_mode(&src, 2.9, 2.9, ResampleMode::Bilinear);
-    assert!(b_partial_nan.is_nan(), "expected NaN when NaN weight > 0.5, got {b_partial_nan}");
+    assert!(
+        b_partial_nan.is_nan(),
+        "expected NaN when NaN weight > 0.5, got {b_partial_nan}"
+    );
 
     // Unwidened Cubic & Average fallback
     let c_val = sampler.sample_mode(&src, 1.5, 1.5, ResampleMode::Cubic);
@@ -345,7 +395,9 @@ fn sample_mode_covers_nonfinite_nearest_bilinear_partial_nan_cubic_widened_and_c
     let sampler_sep = BboxSampler::new(p_sep);
     let refs_sep = sampler_sep.band_refs(1);
     let src_sep = sampler_sep.make_src(&refs_sep);
-    let plane = sampler_sep.plane_of(&src_sep).expect("separable plane cached");
+    let plane = sampler_sep
+        .plane_of(&src_sep)
+        .expect("separable plane cached");
     assert_eq!(plane.len(), 4);
     assert!((plane[0] - 5.5).abs() < 1e-4, "got {}", plane[0]);
     assert!((sampler_sep.sample(&src_sep, 0.5, 0.5) - 5.5).abs() < 1e-4);
@@ -469,7 +521,11 @@ fn sample_continuous_alpha_detects_binary_vs_intermediate_alpha() {
     let bin_tiles = vec![vec![Some(bin_tile)]];
     let sampler_bin = BboxSampler::new(default_params(2, 2, 2, 2, &sep_cmap, &bin_tiles));
     assert!(sampler_bin.sample_continuous_alpha(None).is_none());
-    assert!(sampler_bin.sample_continuous_alpha(Some((1, 255.0))).is_none());
+    assert!(
+        sampler_bin
+            .sample_continuous_alpha(Some((1, 255.0)))
+            .is_none()
+    );
 
     // Intermediate alpha (127.5 out of 255.0) on Exact2D with one NaN coordinate -> 0.0
     let inter_tile = Arc::new(DecodedTile {
@@ -480,8 +536,7 @@ fn sample_continuous_alpha_detects_binary_vs_intermediate_alpha() {
         u_map: vec![0.0, 1.0, 0.0, f32::NAN],
         v_map: vec![0.0, 0.0, 1.0, f32::NAN],
     };
-    let sampler_exact =
-        BboxSampler::new(default_params(2, 2, 2, 2, &exact_cmap, &inter_tiles));
+    let sampler_exact = BboxSampler::new(default_params(2, 2, 2, 2, &exact_cmap, &inter_tiles));
     let alpha = sampler_exact
         .sample_continuous_alpha(Some((1, 255.0)))
         .expect("intermediate alpha");
@@ -635,12 +690,8 @@ fn eval_expr_spectral_dem_complex_speckle_and_pansharpen_planes() {
         has_nir: true,
         hpm_ratio: 2.0,
     };
-    let [hr, hg, hb] = dem_sampler.eval_pansharpen_planes(
-        &[2, 3, 4, 1, 5],
-        5,
-        &hpm_params,
-        ResampleMode::Nearest,
-    );
+    let [hr, hg, hb] =
+        dem_sampler.eval_pansharpen_planes(&[2, 3, 4, 1, 5], 5, &hpm_params, ResampleMode::Nearest);
     assert_eq!((hr.len(), hg.len(), hb.len()), (4, 4, 4));
     assert!(hr.iter().chain(&hg).chain(&hb).all(|v| v.is_finite()));
 
@@ -659,7 +710,11 @@ fn eval_expr_spectral_dem_complex_speckle_and_pansharpen_planes() {
     assert!((inten[0] - 25.0).abs() < 1e-4);
     let coh = c_sampler.eval_complex_coherence_plane([1, 2], 3);
     assert_eq!(coh.len(), 4);
-    assert!((coh[0] - 1.0).abs() < 1e-4, "identical complex bands must have coherence 1.0, got {}", coh[0]);
+    assert!(
+        (coh[0] - 1.0).abs() < 1e-4,
+        "identical complex bands must have coherence 1.0, got {}",
+        coh[0]
+    );
 }
 
 fn assert_plane_bit_identical_to_sample_mode(sampler: &BboxSampler<'_>, src: &BandSource<'_>) {
@@ -687,10 +742,22 @@ fn nearest_grid_bit_identical_edges_nonmonotonic_payloads_and_row_dedup() {
     let custom_nan = f32::from_bits(0x7fc0_1234);
     // 4x4 F32 tile with -0.0, custom NaN payload, and distinct finite values
     let vals = [
-        -0.0, 1.0, 2.0, 3.0,
-        10.0, custom_nan, 12.0, 13.0,
-        20.0, 21.0, f32::NAN, 23.0,
-        30.0, 31.0, 32.0, 33.0,
+        -0.0,
+        1.0,
+        2.0,
+        3.0,
+        10.0,
+        custom_nan,
+        12.0,
+        13.0,
+        20.0,
+        21.0,
+        f32::NAN,
+        23.0,
+        30.0,
+        31.0,
+        32.0,
+        33.0,
     ];
     let tile = Arc::new(DecodedTile {
         bands: vec![make_f32_band(4, 4, &vals)],
@@ -718,12 +785,12 @@ fn nearest_grid_bit_identical_edges_nonmonotonic_payloads_and_row_dedup() {
         2.0,
         0.0,
         f32::NAN,
-        2.0, // non-adjacent repeat of row 0
+        2.0,  // non-adjacent repeat of row 0
         -0.5, // rounds to 0 -> repeat of row 1
-        3.5, // rounds to 4 -> invalid
+        3.5,  // rounds to 4 -> invalid
         1.0,
         just_below_hi_edge, // rounds to 3
-        1.2, // repeat of row 6
+        1.2,                // repeat of row 6
     ];
 
     // Verify NearestGrid row deduplication: exactly one Gather per distinct valid yi {2, 0, 1, 3}.
@@ -794,7 +861,11 @@ fn nearest_grid_bit_identical_across_dtypes_seams_missing_blocks_scale_override_
     // 2. Dense upsampling across seam (10 cols spanning 8 source cols)
     // 3. Sparse wide span (2 cols spanning 8 source cols: span=8 > 2*2=4 -> sample_inbounds)
     let cases: &[(&str, Vec<f32>, Vec<f32>)] = &[
-        ("contiguous_asc", (0..8).map(|i| i as f32).collect(), (0..8).map(|i| i as f32).collect()),
+        (
+            "contiguous_asc",
+            (0..8).map(|i| i as f32).collect(),
+            (0..8).map(|i| i as f32).collect(),
+        ),
         (
             "dense_upsample",
             (0..11).map(|i| i as f32 * 0.7).collect(),
@@ -833,9 +904,7 @@ fn nearest_grid_bit_identical_across_dtypes_seams_missing_blocks_scale_override_
         DecodedBand {
             width: 4,
             height: 2,
-            data: BandData::F64(
-                vec![f64_near_one, 2.0, f64::NAN, 4.0, 5.0, 6.0, 7.0, 8.0].into(),
-            ),
+            data: BandData::F64(vec![f64_near_one, 2.0, f64::NAN, 4.0, 5.0, 6.0, 7.0, 8.0].into()),
             stats: stats_ok,
         },
         DecodedBand {
@@ -912,7 +981,12 @@ fn nearest_grid_bit_identical_across_dtypes_seams_missing_blocks_scale_override_
     // Complex source must decline plane_of (both Nearest and Bilinear) and preserve
     // component-wise override, scale/offset, and complex interpolation.
     let ctile = Arc::new(DecodedTile {
-        bands: vec![make_complex_band(2, 2, &[3.0, 9.0, 1.0, -1.0], &[4.0, 0.0, 0.0, 0.0])],
+        bands: vec![make_complex_band(
+            2,
+            2,
+            &[3.0, 9.0, 1.0, -1.0],
+            &[4.0, 0.0, 0.0, 0.0],
+        )],
     });
     let ctiles = vec![vec![Some(ctile)]];
     let c_cmap = BboxCoordMap::Separable {
@@ -992,7 +1066,11 @@ fn widened_separable_matches_general_bbox_read_for_bilinear_and_cubic() {
     }
     let exact_cmap = BboxCoordMap::Exact2D { u_map, v_map };
 
-    for mode in [ResampleMode::Bilinear, ResampleMode::Cubic, ResampleMode::Lanczos] {
+    for mode in [
+        ResampleMode::Bilinear,
+        ResampleMode::Cubic,
+        ResampleMode::Lanczos,
+    ] {
         for (widen, sx, sy) in [(false, 1.0f32, 1.0f32), (true, 2.5f32, 2.25f32)] {
             let mut p_sep = default_params(ow, oh, sw as u32, sh as u32, &sep_cmap, &tiles);
             p_sep.resample = mode;

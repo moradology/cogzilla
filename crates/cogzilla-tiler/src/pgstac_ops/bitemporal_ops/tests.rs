@@ -28,7 +28,10 @@ fn make_cog(
 fn noop_unscale(_req: &mut RenderStyle, _cogs: &[Arc<OpenedCog>]) {}
 
 fn whole_integer(_req: &RenderStyle, st: SampleType) -> bool {
-    !matches!(st, SampleType::Float16 | SampleType::Float32 | SampleType::Float64)
+    !matches!(
+        st,
+        SampleType::Float16 | SampleType::Float32 | SampleType::Float64
+    )
 }
 
 #[test]
@@ -90,7 +93,8 @@ fn resolve_temporal_tile_geom_web_mercator_validation_and_buffer() {
     assert!(!called.load(Ordering::SeqCst));
     assert_eq!((geom.z, geom.x, geom.y), (2, 1, 1));
     assert!(matches!(geom.dst_crs, CrsModel::WEB_MERCATOR));
-    let [w, s, e, n] = cogzilla_proj::tile_bounds_3857(cogzilla_proj::TileCoord::new(2, 1, 1)).to_array();
+    let [w, s, e, n] =
+        cogzilla_proj::tile_bounds_3857(cogzilla_proj::TileCoord::new(2, 1, 1)).to_array();
     assert_eq!(geom.buf_bbox, [w, s, e, n]);
     assert_eq!(geom.geom["type"], "Polygon");
 
@@ -142,7 +146,9 @@ async fn resolve_temporal_part_dims_uses_cog_or_fallback() {
     let bbox = [0.0, 0.0, 1.0, 1.0];
     store.insert(
         uri,
-        make_cog(1, 32, 16, bbox, 4326, SampleType::Uint8, None, |_, _, _| 42.0),
+        make_cog(1, 32, 16, bbox, 4326, SampleType::Uint8, None, |_, _, _| {
+            42.0
+        }),
     );
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
 
@@ -150,7 +156,11 @@ async fn resolve_temporal_part_dims_uses_cog_or_fallback() {
     let dims_none = resolve_temporal_part_dims(
         &tiler,
         None,
-        PartSize::Query { max_size: Some(64), width: None, height: None },
+        PartSize::Query {
+            max_size: Some(64),
+            width: None,
+            height: None,
+        },
         bbox,
         &CrsModel::WGS84,
         || (12, 34),
@@ -162,7 +172,11 @@ async fn resolve_temporal_part_dims_uses_cog_or_fallback() {
     let dims_missing = resolve_temporal_part_dims(
         &tiler,
         Some("mem://bitemp_part_dims_missing.tif"),
-        PartSize::Query { max_size: Some(64), width: None, height: None },
+        PartSize::Query {
+            max_size: Some(64),
+            width: None,
+            height: None,
+        },
         bbox,
         &CrsModel::WGS84,
         || (56, 78),
@@ -174,7 +188,11 @@ async fn resolve_temporal_part_dims_uses_cog_or_fallback() {
     let dims_explicit = resolve_temporal_part_dims(
         &tiler,
         Some(uri),
-        PartSize::Query { max_size: None, width: Some(5000), height: Some(20) },
+        PartSize::Query {
+            max_size: None,
+            width: Some(5000),
+            height: Some(20),
+        },
         bbox,
         &CrsModel::WGS84,
         || (1, 1),
@@ -186,7 +204,11 @@ async fn resolve_temporal_part_dims_uses_cog_or_fallback() {
     let dims_max = resolve_temporal_part_dims(
         &tiler,
         Some(uri),
-        PartSize::Query { max_size: Some(16), width: None, height: None },
+        PartSize::Query {
+            max_size: Some(16),
+            width: None,
+            height: None,
+        },
         bbox,
         &CrsModel::WGS84,
         || (99, 99),
@@ -203,11 +225,17 @@ async fn composite_windows_raster_validation_and_empty_errors() {
     let bbox = [0.0, 0.0, 1.0, 1.0];
     store.insert(
         uri_1b,
-        make_cog(1, 8, 8, bbox, 4326, SampleType::Float32, None, |_, _, _| 10.0),
+        make_cog(1, 8, 8, bbox, 4326, SampleType::Float32, None, |_, _, _| {
+            10.0
+        }),
     );
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
 
-    let assets = [AssetSpec { name: "data".into(), indexes: None, expression: None }];
+    let assets = [AssetSpec {
+        name: "data".into(),
+        indexes: None,
+        expression: None,
+    }];
     let asset_names = vec!["data".to_string()];
 
     // quality_expr rejected when no window uses quality_high/quality_low
@@ -245,8 +273,14 @@ async fn composite_windows_raster_validation_and_empty_errors() {
 
     // All windows empty -> NoContent
     let windows_empty = [
-        TemporalWindowScenes { selection: Selection::First, scenes: vec![] },
-        TemporalWindowScenes { selection: Selection::First, scenes: vec![] },
+        TemporalWindowScenes {
+            selection: Selection::First,
+            scenes: vec![],
+        },
+        TemporalWindowScenes {
+            selection: Selection::First,
+            scenes: vec![],
+        },
     ];
     let err = composite_windows_raster(
         &tiler,
@@ -348,15 +382,21 @@ async fn composite_windows_raster_multi_epoch_selection_and_missing_window() {
     let uri_t2 = "mem://bitemp_raster_t2.tif";
     store.insert(
         uri_t1_a,
-        make_cog(1, 8, 8, bbox, 4326, SampleType::Float32, None, |_, _, _| 10.0),
+        make_cog(1, 8, 8, bbox, 4326, SampleType::Float32, None, |_, _, _| {
+            10.0
+        }),
     );
     store.insert(
         uri_t1_b,
-        make_cog(1, 8, 8, bbox, 4326, SampleType::Float32, None, |_, _, _| 30.0),
+        make_cog(1, 8, 8, bbox, 4326, SampleType::Float32, None, |_, _, _| {
+            30.0
+        }),
     );
     store.insert(
         uri_t2,
-        make_cog(1, 8, 8, bbox, 4326, SampleType::Float32, None, |_, _, _| 50.0),
+        make_cog(1, 8, 8, bbox, 4326, SampleType::Float32, None, |_, _, _| {
+            50.0
+        }),
     );
     let uri_int = "mem://bitemp_int2.tif";
     let uri_flt = "mem://bitemp_flt3.tif";
@@ -366,11 +406,17 @@ async fn composite_windows_raster_multi_epoch_selection_and_missing_window() {
     );
     store.insert(
         uri_flt,
-        make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, None, |_, _, _| 3.0),
+        make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, None, |_, _, _| {
+            3.0
+        }),
     );
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
 
-    let assets = [AssetSpec { name: "data".into(), indexes: None, expression: None }];
+    let assets = [AssetSpec {
+        name: "data".into(),
+        indexes: None,
+        expression: None,
+    }];
     let asset_names = vec!["data".to_string()];
 
     // Window 1 uses Mean across 2 scenes (avg = 20.0); Window 2 uses First (50.0) and short-circuits
@@ -419,8 +465,16 @@ async fn composite_windows_raster_multi_epoch_selection_and_missing_window() {
 
     assert_eq!(comp.selected.bands, 2);
     assert_eq!(comp.selected.values.len(), 2 * 16);
-    assert!(comp.selected.values[..16].iter().all(|&v| (v - 30.0).abs() < 1e-3));
-    assert!(comp.selected.values[16..].iter().all(|&v| (v - 70.0).abs() < 1e-3));
+    assert!(
+        comp.selected.values[..16]
+            .iter()
+            .all(|&v| (v - 30.0).abs() < 1e-3)
+    );
+    assert!(
+        comp.selected.values[16..]
+            .iter()
+            .all(|&v| (v - 70.0).abs() < 1e-3)
+    );
     // Selection::First on window 2 stopped after "c"
     assert_eq!(comp.used_assets, vec!["t1:a", "t1:b", "t2:c"]);
     assert!(comp.failed_assets.is_empty());
@@ -432,7 +486,10 @@ async fn composite_windows_raster_multi_epoch_selection_and_missing_window() {
             selection: Selection::First,
             scenes: vec![("a".into(), vec![uri_t1_a.into()])],
         },
-        TemporalWindowScenes { selection: Selection::First, scenes: vec![] },
+        TemporalWindowScenes {
+            selection: Selection::First,
+            scenes: vec![],
+        },
     ];
     let partial_params = TemporalRasterParams {
         assets: &assets,
@@ -462,17 +519,33 @@ async fn composite_windows_raster_multi_epoch_selection_and_missing_window() {
     .await
     .expect("partial window composite");
     assert_eq!(partial_comp.selected.bands, 2);
-    assert!(partial_comp.selected.values[..4].iter().all(|&v| (v - 10.0).abs() < 1e-3));
+    assert!(
+        partial_comp.selected.values[..4]
+            .iter()
+            .all(|&v| (v - 10.0).abs() < 1e-3)
+    );
     assert!(partial_comp.selected.values[4..].iter().all(|v| v.is_nan()));
     assert_eq!(partial_comp.used_assets, vec!["t1:a"]);
 
     // Mixed [Uint8(2), Float32(3.0)] Mean must downgrade integer mode to float in BOTH orders.
-    let mixed_params = TemporalRasterParams { expr_raw: "t1_b1", ..partial_params };
+    let mixed_params = TemporalRasterParams {
+        expr_raw: "t1_b1",
+        ..partial_params
+    };
     for scenes in [
-        vec![("int".into(), vec![uri_int.into()]), ("flt".into(), vec![uri_flt.into()])],
-        vec![("flt".into(), vec![uri_flt.into()]), ("int".into(), vec![uri_int.into()])],
+        vec![
+            ("int".into(), vec![uri_int.into()]),
+            ("flt".into(), vec![uri_flt.into()]),
+        ],
+        vec![
+            ("flt".into(), vec![uri_flt.into()]),
+            ("int".into(), vec![uri_int.into()]),
+        ],
     ] {
-        let win = [TemporalWindowScenes { selection: Selection::Mean, scenes }];
+        let win = [TemporalWindowScenes {
+            selection: Selection::Mean,
+            scenes,
+        }];
         let comp =
             composite_windows_raster(&tiler, &win, &mixed_params, noop_unscale, whole_integer)
                 .await
@@ -498,7 +571,13 @@ async fn composite_windows_raster_multi_epoch_selection_and_missing_window() {
     )
     .await
     .expect("skippable open error should not abort temporal window");
-    assert!(resilient.selected.values.iter().all(|&v| (v - 10.0).abs() < 1e-3));
+    assert!(
+        resilient
+            .selected
+            .values
+            .iter()
+            .all(|&v| (v - 10.0).abs() < 1e-3)
+    );
     assert_eq!(resilient.used_assets, vec!["t1:ok"]);
     assert_eq!(resilient.failed_assets, vec![format!("t1:{missing_uri}")]);
 }
@@ -512,19 +591,29 @@ async fn composite_windows_point_evaluates_epochs_modes_and_errors() {
     let uri_t2 = "mem://bitemp_pt_t2.tif";
     store.insert(
         uri_t1_a,
-        make_cog(1, 8, 8, bbox, 4326, SampleType::Float32, None, |_, _, _| 10.0),
+        make_cog(1, 8, 8, bbox, 4326, SampleType::Float32, None, |_, _, _| {
+            10.0
+        }),
     );
     store.insert(
         uri_t1_b,
-        make_cog(1, 8, 8, bbox, 4326, SampleType::Float32, None, |_, _, _| 20.0),
+        make_cog(1, 8, 8, bbox, 4326, SampleType::Float32, None, |_, _, _| {
+            20.0
+        }),
     );
     store.insert(
         uri_t2,
-        make_cog(1, 8, 8, bbox, 4326, SampleType::Float32, None, |_, _, _| 45.0),
+        make_cog(1, 8, 8, bbox, 4326, SampleType::Float32, None, |_, _, _| {
+            45.0
+        }),
     );
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
 
-    let assets = [AssetSpec { name: "data".into(), indexes: None, expression: None }];
+    let assets = [AssetSpec {
+        name: "data".into(),
+        indexes: None,
+        expression: None,
+    }];
     let asset_names = vec!["data".to_string()];
 
     // Non-finite longitude -> NoContent
@@ -611,7 +700,10 @@ async fn composite_windows_point_evaluates_epochs_modes_and_errors() {
             selection: Selection::First,
             scenes: vec![("a".into(), vec![uri_t1_a.into()])],
         },
-        TemporalWindowScenes { selection: Selection::First, scenes: vec![] },
+        TemporalWindowScenes {
+            selection: Selection::First,
+            scenes: vec![],
+        },
     ];
     let err_inter = composite_windows_point(
         &tiler,
@@ -677,8 +769,14 @@ async fn composite_windows_point_evaluates_epochs_modes_and_errors() {
 
     // Empty quality_high window with quality_expr: None -> BadRequest (before NoContent).
     let windows_empty_q = [
-        TemporalWindowScenes { selection: Selection::QualityHigh, scenes: vec![] },
-        TemporalWindowScenes { selection: Selection::First, scenes: vec![] },
+        TemporalWindowScenes {
+            selection: Selection::QualityHigh,
+            scenes: vec![],
+        },
+        TemporalWindowScenes {
+            selection: Selection::First,
+            scenes: vec![],
+        },
     ];
     let err_q_pt = composite_windows_point(
         &tiler,
@@ -735,12 +833,31 @@ async fn temporal_point_requires_a_complete_multi_asset_scene() {
     let store = MemoryByteStore::new();
     let uri = "mem://point_complete.tif";
     let missing = "mem://point_missing.tif";
-    store.insert(uri, make_cog(1, 8, 8, [10.0, 20.0, 12.0, 22.0], 4326,
-        SampleType::Float32, None, |_, _, _| 8.0));
+    store.insert(
+        uri,
+        make_cog(
+            1,
+            8,
+            8,
+            [10.0, 20.0, 12.0, 22.0],
+            4326,
+            SampleType::Float32,
+            None,
+            |_, _, _| 8.0,
+        ),
+    );
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
     let assets = [
-        AssetSpec { name: "a".into(), indexes: Some(vec![1]), expression: None },
-        AssetSpec { name: "b".into(), indexes: None, expression: Some("b1 * 2".into()) },
+        AssetSpec {
+            name: "a".into(),
+            indexes: Some(vec![1]),
+            expression: None,
+        },
+        AssetSpec {
+            name: "b".into(),
+            indexes: None,
+            expression: Some("b1 * 2".into()),
+        },
     ];
     let names = ["a".to_owned(), "b".to_owned()];
     let mut window = TemporalWindowScenes {
@@ -748,12 +865,28 @@ async fn temporal_point_requires_a_complete_multi_asset_scene() {
         scenes: vec![("partial".into(), vec![uri.into(), missing.into()])],
     };
     let sample = async |win: &TemporalWindowScenes| {
-        composite_windows_point(&tiler, std::slice::from_ref(win), &assets, &names, false,
-            "t1_b2 - t1_b1", None, None, false, 11.0, 21.0, EpochFootprintMode::Union, 10).await
+        composite_windows_point(
+            &tiler,
+            std::slice::from_ref(win),
+            &assets,
+            &names,
+            false,
+            "t1_b2 - t1_b1",
+            None,
+            None,
+            false,
+            11.0,
+            21.0,
+            EpochFootprintMode::Union,
+            10,
+        )
+        .await
     };
     let err = sample(&window).await.unwrap_err();
     assert!(matches!(err, TilerError::Upstream(message) if message.contains(missing)));
-    window.scenes.push(("complete".into(), vec![uri.into(), uri.into()]));
+    window
+        .scenes
+        .push(("complete".into(), vec![uri.into(), uri.into()]));
     let (values, _, _, used) = sample(&window).await.unwrap();
     assert_eq!(values[0].as_f64(), Some(8.0));
     assert_eq!(used, ["t1:complete"]);
@@ -764,23 +897,53 @@ async fn temporal_point_propagates_sampling_error_after_open() {
     let store = MemoryByteStore::new();
     let good = "mem://point_good.tif";
     let bad = "mem://point_bad.tif";
-    let cog = make_cog(1, 8, 8, [10.0, 20.0, 12.0, 22.0], 4326, SampleType::Float32, None, |_, _, _| 4.0);
+    let cog = make_cog(
+        1,
+        8,
+        8,
+        [10.0, 20.0, 12.0, 22.0],
+        4326,
+        SampleType::Float32,
+        None,
+        |_, _, _| 4.0,
+    );
     store.insert(good, cog.clone());
     store.insert(bad, cog);
     let tiler = TilerContext::new(store.clone(), 4 * 1024 * 1024);
     tiler.open_cog(bad).await.unwrap();
     store.insert(bad, Vec::<u8>::new());
-    let assets = [AssetSpec { name: "a".into(), indexes: Some(vec![1]), expression: None }];
+    let assets = [AssetSpec {
+        name: "a".into(),
+        indexes: Some(vec![1]),
+        expression: None,
+    }];
     let names = ["a".to_owned()];
     let window = TemporalWindowScenes {
         selection: Selection::Mean,
-        scenes: vec![("good".into(), vec![good.into()]), ("bad".into(), vec![bad.into()])],
+        scenes: vec![
+            ("good".into(), vec![good.into()]),
+            ("bad".into(), vec![bad.into()]),
+        ],
     };
     let err = composite_windows_point(
-        &tiler, &[window], &assets, &names, false, "t1_b1", None, None, false,
-        11.0, 21.0, EpochFootprintMode::Union, 10,
+        &tiler,
+        &[window],
+        &assets,
+        &names,
+        false,
+        "t1_b1",
+        None,
+        None,
+        false,
+        11.0,
+        21.0,
+        EpochFootprintMode::Union,
+        10,
     )
     .await
     .expect_err("sampling error on second scene must propagate instead of returning partial mean");
-    assert!(matches!(err, TilerError::Io(_) | TilerError::Upstream(_)), "unexpected err: {err}");
+    assert!(
+        matches!(err, TilerError::Io(_) | TilerError::Upstream(_)),
+        "unexpected err: {err}"
+    );
 }

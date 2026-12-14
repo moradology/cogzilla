@@ -28,8 +28,7 @@ fn point_expression_evaluates_arithmetic_multi_output_nulls_and_errors() {
     assert!((vals[1].as_f64().unwrap() - 35.0).abs() < 1e-9);
 
     // Null input propagates to Value::Null
-    let (vals, _, _) =
-        point_expression("b1+b2", &[Value::Null, json!(30.0)], &descs).unwrap();
+    let (vals, _, _) = point_expression("b1+b2", &[Value::Null, json!(30.0)], &descs).unwrap();
     assert_eq!(vals, vec![Value::Null]);
 
     // Invalid expression returns BadRequest
@@ -137,7 +136,9 @@ async fn sample_mosaic_points_preserves_order_filters_misses_and_applies_math() 
     use cogzilla_tiff::fixture::GeoTiffBuilder;
 
     let make_cog = |bbox: [f64; 4], fill: f32| -> Vec<u8> {
-        GeoTiffBuilder::new(4, 4).bounds(bbox).build_f32_const(&[fill])
+        GeoTiffBuilder::new(4, 4)
+            .bounds(bbox)
+            .build_f32_const(&[fill])
     };
 
     let store = MemoryByteStore::new();
@@ -155,7 +156,10 @@ async fn sample_mosaic_points_preserves_order_filters_misses_and_applies_math() 
     // Non-finite longitude short-circuits to empty vec.
     let empty = sample_mosaic_points(
         Arc::clone(&tiler),
-        vec![("item0".into(), vec![(spec("red", None, None), u_red.into())])],
+        vec![(
+            "item0".into(),
+            vec![(spec("red", None, None), u_red.into())],
+        )],
         f64::NAN,
         2.0,
         false,

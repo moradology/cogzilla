@@ -9,7 +9,10 @@ fn dummy_stac_item() -> Arc<crate::stac::StacItem> {
         "properties": {},
         "assets": {}
     });
-    Arc::new(crate::stac::stac_item_from_json(&val, "https://example.com/item.json"))
+    Arc::new(crate::stac::stac_item_from_json(
+        &val,
+        "https://example.com/item.json",
+    ))
 }
 
 fn dummy_mosaicjson() -> Arc<MosaicJsonCatalog> {
@@ -44,8 +47,16 @@ fn bounded_doc_cache_evicts_cold_entries_without_wiping_hot_entries() {
         cache.max_bytes()
     );
     assert!(cache.len() >= 2, "eviction must not wipe the entire cache");
-    assert_eq!(cache.get("k1"), Some(1), "hot entry k1 should survive eviction");
-    assert_eq!(cache.get("k5"), Some(5), "newly inserted entry k5 should survive");
+    assert_eq!(
+        cache.get("k1"),
+        Some(1),
+        "hot entry k1 should survive eviction"
+    );
+    assert_eq!(
+        cache.get("k5"),
+        Some(5),
+        "newly inserted entry k5 should survive"
+    );
     assert_eq!(cache.get("k2"), None, "coldest entry k2 should be evicted");
 
     // Overwriting an existing key adjusts byte accounting cleanly.
@@ -68,10 +79,8 @@ fn bounded_doc_cache_evicts_cold_entries_without_wiping_hot_entries() {
 
 #[test]
 fn tile_engine_clear_caches_clears_all_caches_including_zarr_and_resets_accounting() {
-    let engine = TileEngine::with_store_and_tile_cache(
-        Arc::new(CogStore::new(1024 * 1024)),
-        1024 * 1024,
-    );
+    let engine =
+        TileEngine::with_store_and_tile_cache(Arc::new(CogStore::new(1024 * 1024)), 1024 * 1024);
 
     let item = dummy_stac_item();
     let mj = dummy_mosaicjson();
@@ -104,11 +113,10 @@ fn tile_engine_clear_caches_clears_all_caches_including_zarr_and_resets_accounti
         .zarr_caches
         .refs
         .insert("ref-key".into(), "snap-1".into(), true);
-    engine
-        .tiler
-        .zarr_caches
-        .remote_chunks
-        .put(Arc::from("s3://bucket/chunk0"), bytes::Bytes::from_static(b"0123456789abcdef"));
+    engine.tiler.zarr_caches.remote_chunks.put(
+        Arc::from("s3://bucket/chunk0"),
+        bytes::Bytes::from_static(b"0123456789abcdef"),
+    );
     engine.tiler.zarr_caches.shard_indexes.put(
         Arc::from("s3://bucket/shard0"),
         bytes::Bytes::from_static(b"shard-index-bytes"),
@@ -143,18 +151,11 @@ fn tile_engine_clear_caches_clears_all_caches_including_zarr_and_resets_accounti
 
 #[tokio::test]
 async fn two_tile_engines_sharing_one_store_keep_independent_zarr_caches() {
-    let tmp = std::env::temp_dir().join(format!(
-        "cogzilla_two_engine_zarr_{}",
-        std::process::id()
-    ));
+    let tmp = std::env::temp_dir().join(format!("cogzilla_two_engine_zarr_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let zarr_dir = tmp.join("sample.zarr");
     std::fs::create_dir_all(&zarr_dir).unwrap();
-    std::fs::write(
-        zarr_dir.join(".zgroup"),
-        r#"{"zarr_format":2}"#,
-    )
-    .unwrap();
+    std::fs::write(zarr_dir.join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
     let url = zarr_dir.to_string_lossy().into_owned();
 
     let shared_store = Arc::new(CogStore::new(1024 * 1024));
@@ -170,21 +171,21 @@ async fn two_tile_engines_sharing_one_store_keep_independent_zarr_caches() {
 
     let caches_b = Arc::clone(&engine_b.tiler.zarr_caches);
     let urls = std::slice::from_ref(&url);
-    let res_a = crate::http::zarr::zarr_validators_hash(
-        &engine_a.store,
-        &engine_a.tiler.zarr_caches,
-        urls,
-    )
-    .await;
-    assert!(res_a.is_some(), "expected local Zarr validator for engine A");
+    let res_a =
+        crate::http::zarr::zarr_validators_hash(&engine_a.store, &engine_a.tiler.zarr_caches, urls)
+            .await;
+    assert!(
+        res_a.is_some(),
+        "expected local Zarr validator for engine A"
+    );
 
-    let res_b_before = crate::http::zarr::zarr_validators_hash(
-        &engine_b.store,
-        &engine_b.tiler.zarr_caches,
-        urls,
-    )
-    .await;
-    assert!(res_b_before.is_some(), "expected local Zarr validator for engine B");
+    let res_b_before =
+        crate::http::zarr::zarr_validators_hash(&engine_b.store, &engine_b.tiler.zarr_caches, urls)
+            .await;
+    assert!(
+        res_b_before.is_some(),
+        "expected local Zarr validator for engine B"
+    );
     let hits_before = engine_b.tiler.zarr_caches.stats().hierarchy_cache_entries;
     assert!(
         hits_before >= 1,
@@ -198,12 +199,9 @@ async fn two_tile_engines_sharing_one_store_keep_independent_zarr_caches() {
         hits_before,
         "dropping engine A must not evict engine B's cached Zarr hierarchy"
     );
-    let res_b_after = crate::http::zarr::zarr_validators_hash(
-        &engine_b.store,
-        &engine_b.tiler.zarr_caches,
-        urls,
-    )
-    .await;
+    let res_b_after =
+        crate::http::zarr::zarr_validators_hash(&engine_b.store, &engine_b.tiler.zarr_caches, urls)
+            .await;
     assert_eq!(res_b_after, res_b_before);
     assert!(Arc::ptr_eq(&engine_b.tiler.zarr_caches, &caches_b));
 
@@ -259,9 +257,7 @@ async fn async_catalog_refresh_does_not_resurrect_deleted_or_overwrite_replaced_
         })
     };
 
-    let engine = Arc::new(
-        TileEngine::new(1024 * 1024).with_allow_overwrite_startup_mosaics(true),
-    );
+    let engine = Arc::new(TileEngine::new(1024 * 1024).with_allow_overwrite_startup_mosaics(true));
 
     // Case 1: Deleting a catalog while an async refresh is in flight must not resurrect it.
     engine
@@ -327,7 +323,9 @@ async fn async_catalog_refresh_does_not_resurrect_deleted_or_overwrite_replaced_
     release_fetch.notify_one();
     let _ = refresh_task.await.unwrap().unwrap();
 
-    let current = engine.get_catalog("live").expect("replacement must remain registered");
+    let current = engine
+        .get_catalog("live")
+        .expect("replacement must remain registered");
     assert!(
         Arc::ptr_eq(&current, &replacement),
         "in-flight async refresh must not overwrite a concurrently replaced catalog"

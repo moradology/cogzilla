@@ -28,23 +28,8 @@ fn parse_trivial_band_ref_accepts_and_rejects_strictly() {
     assert_eq!(parse_trivial_band_ref("b65535"), Some(65535));
 
     for rejected in [
-        "",
-        "   ",
-        "b",
-        "b0",
-        "b01",
-        "b00",
-        "b1+1",
-        "b1*2",
-        "b1;b2",
-        "b 1",
-        "sin(b1)",
-        "B1",
-        "B12",
-        "(b1)",
-        "-b1",
-        "b65536",
-        "1",
+        "", "   ", "b", "b0", "b01", "b00", "b1+1", "b1*2", "b1;b2", "b 1", "sin(b1)", "B1", "B12",
+        "(b1)", "-b1", "b65536", "1",
     ] {
         assert_eq!(
             parse_trivial_band_ref(rejected),
@@ -169,13 +154,18 @@ fn build_render_style_routes_trivial_exprs_and_preserves_semantics() {
     q_cast1.cast_dtype = Some("int16");
     assert!(matches!(
         build_render_style(&q_cast1, 1, SampleType::Float32).unwrap(),
-        RenderStyle::ExprVm { rescale: (-32768.0, 32767.0), .. }
+        RenderStyle::ExprVm {
+            rescale: (-32768.0, 32767.0),
+            ..
+        }
     ));
 
     let mut q_ceil3 = base_query();
     q_ceil3.algorithm = Some("ceil");
-    q_ceil3.rescale_vals =
-        Ok(RescalePairs::try_from_iter([(1.0, 10.0), (2.0, 20.0)].into_iter().map(Ok::<_, ()>)).unwrap());
+    q_ceil3.rescale_vals = Ok(RescalePairs::try_from_iter(
+        [(1.0, 10.0), (2.0, 20.0)].into_iter().map(Ok::<_, ()>),
+    )
+    .unwrap());
     assert!(matches!(
         build_render_style(&q_ceil3, 3, SampleType::Float32).unwrap(),
         RenderStyle::ExprRgb {
@@ -215,7 +205,14 @@ async fn direct_band_fast_path_is_bit_identical_to_expr_vm() {
         .sample_type(SampleType::Uint16)
         .bands(spp)
         .photometric(1)
-        .pixel_to_crs(Affine2D { a: 10.0, b: 0.0, c: 0.0, d: 0.0, e: -10.0, f: 80.0 })
+        .pixel_to_crs(Affine2D {
+            a: 10.0,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            e: -10.0,
+            f: 80.0,
+        })
         .offsets_and_counts(vec![0u64], vec![raw_bytes.len() as u32])
         .build();
     let index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
@@ -275,7 +272,10 @@ async fn direct_band_fast_path_is_bit_identical_to_expr_vm() {
             )
             .await
             .unwrap();
-            assert_eq!(a, b, "SingleBand vs ExprVm mismatch for {fmt:?} unscale={unscale}");
+            assert_eq!(
+                a, b,
+                "SingleBand vs ExprVm mismatch for {fmt:?} unscale={unscale}"
+            );
         }
     }
 
@@ -328,7 +328,10 @@ async fn direct_band_fast_path_is_bit_identical_to_expr_vm() {
             )
             .await
             .unwrap();
-            assert_eq!(a, b, "Rgb vs ExprRgb mismatch for {fmt:?} unscale={unscale}");
+            assert_eq!(
+                a, b,
+                "Rgb vs ExprRgb mismatch for {fmt:?} unscale={unscale}"
+            );
         }
     }
 }
@@ -350,7 +353,10 @@ fn split_expression_outputs_and_resolve_preset() {
         resolve_expression_preset("  NDVI  "),
         Some(SpectralExpr::NormalizedDiff)
     );
-    assert_eq!(resolve_expression_preset("sar_rgb"), Some(SpectralExpr::SarRgb));
+    assert_eq!(
+        resolve_expression_preset("sar_rgb"),
+        Some(SpectralExpr::SarRgb)
+    );
     assert_eq!(resolve_expression_preset("b1 + b2"), None);
 }
 
@@ -374,9 +380,18 @@ fn expr_cache_evicts_lru_without_clear_all_storm() {
     cache.insert(expr_512.clone(), prog_512);
 
     assert_eq!(cache.len(), MAX_EXPR_CACHE_ENTRIES);
-    assert!(cache.contains_key("b1 + 0"), "recently touched entry must stay warm");
-    assert!(!cache.contains_key("b1 + 1"), "least-recently-used entry must be evicted");
-    assert!(cache.contains_key(&expr_512), "newly inserted entry must be cached");
+    assert!(
+        cache.contains_key("b1 + 0"),
+        "recently touched entry must stay warm"
+    );
+    assert!(
+        !cache.contains_key("b1 + 1"),
+        "least-recently-used entry must be evicted"
+    );
+    assert!(
+        cache.contains_key(&expr_512),
+        "newly inserted entry must be cached"
+    );
     for i in 2..MAX_EXPR_CACHE_ENTRIES {
         assert!(
             cache.contains_key(&format!("b1 + {i}")),
@@ -432,8 +447,7 @@ fn rescale_pairs_inline_to_heap_spill_and_equality() {
     assert_eq!(one.len(), 1);
     assert_eq!(one.as_slice(), &[(0.0, 1.0)]);
 
-    let from_iter =
-        RescalePairs::try_from_iter(sample.iter().copied().map(Ok::<_, ()>)).unwrap();
+    let from_iter = RescalePairs::try_from_iter(sample.iter().copied().map(Ok::<_, ()>)).unwrap();
     assert_eq!(from_iter, pairs);
     assert_eq!(from_iter.as_slice(), &sample[..]);
     assert!(from_iter == sample[..]);

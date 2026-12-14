@@ -45,17 +45,27 @@ pub(in crate::http) async fn handle_route_wms(
     // `/zarr/wms/` is `/zarr/wms`: the base is everything before the final `wms` segment.
     let trimmed = path.trim_end_matches('/');
     let base = trimmed.strip_suffix("/wms").unwrap_or(trimmed);
-    let family = base.trim_start_matches('/').split('/').next().unwrap_or_default();
-    if let WmsCall::Map { version, request, .. } = &call {
+    let family = base
+        .trim_start_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    if let WmsCall::Map {
+        version, request, ..
+    } = &call
+    {
         // The CRS is checked against what the capabilities offer before the dataset is opened.
-        if let Err(fault) = check_crs_in(&request.crs_name, &wms_layer_crs(None, *version), *version) {
+        if let Err(fault) =
+            check_crs_in(&request.crs_name, &wms_layer_crs(None, *version), *version)
+        {
             return outcome_resp(StatusCode::BAD_REQUEST, fault.report(*version));
         }
     }
     let mut query = wms_dataset_query(raw_query)
         .split('&')
         .filter(|pair| {
-            let key = query_key(pair.split_once('=').map_or(*pair, |(k, _)| k)).to_ascii_lowercase();
+            let key =
+                query_key(pair.split_once('=').map_or(*pair, |(k, _)| k)).to_ascii_lowercase();
             !matches!(key.as_str(), "f" | "time_dim" | "elevation_dim")
         })
         .collect::<Vec<_>>()
@@ -67,8 +77,15 @@ pub(in crate::http) async fn handle_route_wms(
         return outcome_resp(StatusCode::BAD_REQUEST, fault.report(version));
     }
     match call {
-        WmsCall::Capabilities { version, content_type } => {
-            let route = if family == "collections" || family == "searches" { "info" } else { "bounds" };
+        WmsCall::Capabilities {
+            version,
+            content_type,
+        } => {
+            let route = if family == "collections" || family == "searches" {
+                "info"
+            } else {
+                "bounds"
+            };
             let (status, body) = internal_get(engine, &format!("{base}/{route}?{query}")).await;
             if !status.is_success() {
                 return engine_fault(status, &body, version);
@@ -85,28 +102,65 @@ pub(in crate::http) async fn handle_route_wms(
                 "mosaic" => "mosaic",
                 _ => "pgSTAC",
             };
-            let layer = WmsLayer { path, name: layer, title: layer, service };
+            let layer = WmsLayer {
+                path,
+                name: layer,
+                title: layer,
+                service,
+            };
             let xml = build_wms_layer_capabilities(&layer, host, raw_query, bounds, None, version);
             plain_resp(StatusCode::OK, Bytes::from(xml), content_type)
         }
-        WmsCall::Map { version, request, feature_info } => {
-            let GetMapRequest { bbox, dst_crs, dst_epsg, out_w, out_h, fmt, ct, transparent, bgcolor, .. } = *request;
+        WmsCall::Map {
+            version,
+            request,
+            feature_info,
+        } => {
+            let GetMapRequest {
+                bbox,
+                dst_crs,
+                dst_epsg,
+                out_w,
+                out_h,
+                fmt,
+                ct,
+                transparent,
+                bgcolor,
+                ..
+            } = *request;
             let crs = format!("EPSG:{dst_epsg}");
-            if let Some(FeatureInfoPoint { column, row, info_format }) = feature_info {
+            if let Some(FeatureInfoPoint {
+                column,
+                row,
+                info_format,
+            }) = feature_info
+            {
                 // The centre of the pixel (WMS 1.3.0 §7.4.3.7), as `handle_cog_wms` takes it.
-                let x = bbox[0] + (f64::from(column) + 0.5) * (bbox[2] - bbox[0]) / f64::from(out_w);
+                let x =
+                    bbox[0] + (f64::from(column) + 0.5) * (bbox[2] - bbox[0]) / f64::from(out_w);
                 let y = bbox[3] - (f64::from(row) + 0.5) * (bbox[3] - bbox[1]) / f64::from(out_h);
-                let (status, body) = internal_get(engine, &format!("{base}/point/{x},{y}?{query}&coord_crs={crs}")).await;
+                let (status, body) = internal_get(
+                    engine,
+                    &format!("{base}/point/{x},{y}?{query}&coord_crs={crs}"),
+                )
+                .await;
                 let point = match status {
                     s if s.is_success() => serde_json::from_slice(&body).unwrap_or_default(),
-                    StatusCode::NOT_FOUND if is_outside(&body) => serde_json::json!({ "values": [null] }),
+                    StatusCode::NOT_FOUND if is_outside(&body) => {
+                        serde_json::json!({ "values": [null] })
+                    }
                     _ => return engine_fault(status, &body, version),
                 };
                 let mut flat = Vec::new();
                 flatten_values(&point, &mut flat);
                 let text_point = serde_json::json!({ "values": flat });
                 let body = if info_format.contains("json") {
-                    feature_info_body(&point, SampleType::Float64, info_format, dst_crs.to_lonlat_deg(x, y))
+                    feature_info_body(
+                        &point,
+                        SampleType::Float64,
+                        info_format,
+                        dst_crs.to_lonlat_deg(x, y),
+                    )
                 } else {
                     feature_info_text(&text_point, SampleType::Int32)
                 };
@@ -149,7 +203,11 @@ pub(in crate::http) async fn handle_route_wms(
                     })
                     .collect::<Vec<_>>()
                     .join("&");
-                if invalid_mask { kept } else { format!("{kept}&return_mask=true") }
+                if invalid_mask {
+                    kept
+                } else {
+                    format!("{kept}&return_mask=true")
+                }
             } else {
                 query.clone()
             };
@@ -162,7 +220,10 @@ pub(in crate::http) async fn handle_route_wms(
             if status.is_success() && !opaque {
                 let mut resp = resp;
                 if ct == "image/tiff" {
-                    resp.headers_mut().insert(hyper::header::CONTENT_TYPE, hyper::header::HeaderValue::from_static("image/tiff"));
+                    resp.headers_mut().insert(
+                        hyper::header::CONTENT_TYPE,
+                        hyper::header::HeaderValue::from_static("image/tiff"),
+                    );
                 }
                 return resp;
             }
@@ -171,7 +232,13 @@ pub(in crate::http) async fn handle_route_wms(
             let mut rgba = if status.is_success() {
                 match cogzilla_tiler::decode_png_rgba(&body) {
                     Ok((_, _, rgba)) if rgba.len() == pixels * 4 => rgba,
-                    _ => return engine_fault(StatusCode::INTERNAL_SERVER_ERROR, b"undecodable map", version),
+                    _ => {
+                        return engine_fault(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            b"undecodable map",
+                            version,
+                        );
+                    }
                 }
             } else if picture && status == StatusCode::NOT_FOUND && is_outside(&body) {
                 // A box off the layer gets a blank map (WMS 1.3.0 §7.3.3.6).
@@ -191,10 +258,17 @@ pub(in crate::http) async fn handle_route_wms(
 /// Map `TIME` and `ELEVATION` onto the route's own selection: Zarr `sel=` (one slice: an
 /// interval or list is `InvalidDimensionValue`, WMS 1.3.0 Annex C) and pgSTAC collection
 /// `datetime=`. A registered search renders its stored query, so `TIME` there is refused.
-fn apply_dimensions(p: &WmsParams, family: &str, raw_query: &str, query: &mut String) -> Result<(), WmsFault> {
+fn apply_dimensions(
+    p: &WmsParams,
+    family: &str,
+    raw_query: &str,
+    query: &mut String,
+) -> Result<(), WmsFault> {
     let pairs = || raw_query.split('&').filter_map(|pair| pair.split_once('='));
     let named = |key: &str, default: &str| {
-        pairs().find(|(k, _)| query_key(k).eq_ignore_ascii_case(key)).map_or_else(|| default.to_string(), |(_, v)| percent_decode(v))
+        pairs()
+            .find(|(k, _)| query_key(k).eq_ignore_ascii_case(key))
+            .map_or_else(|| default.to_string(), |(_, v)| percent_decode(v))
     };
     let invalid = |message: String| WmsFault::coded("InvalidDimensionValue", message);
     match family {
@@ -202,25 +276,47 @@ fn apply_dimensions(p: &WmsParams, family: &str, raw_query: &str, query: &mut St
             // The `sel=` the caller already sent, as `(dimension, value)`.
             let sent: Vec<(String, String)> = pairs()
                 .filter(|(k, _)| query_key(k).eq_ignore_ascii_case("sel"))
-                .filter_map(|(_, v)| percent_decode(v).split_once('=').map(|(d, v)| (d.trim().to_string(), v.trim().to_string())))
+                .filter_map(|(_, v)| {
+                    percent_decode(v)
+                        .split_once('=')
+                        .map(|(d, v)| (d.trim().to_string(), v.trim().to_string()))
+                })
                 .collect();
             for (name, value, key, dim) in [
                 ("TIME", &p.time, "time_dim", named("time_dim", "time")),
-                ("ELEVATION", &p.elevation, "elevation_dim", named("elevation_dim", "elevation")),
+                (
+                    "ELEVATION",
+                    &p.elevation,
+                    "elevation_dim",
+                    named("elevation_dim", "elevation"),
+                ),
             ] {
-                let Some(value) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) else { continue };
-                if dim.is_empty() || dim.chars().any(|c| matches!(c, ',' | '=' | '/') || c.is_whitespace() || c.is_control()) {
+                let Some(value) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
+                    continue;
+                };
+                if dim.is_empty()
+                    || dim.chars().any(|c| {
+                        matches!(c, ',' | '=' | '/') || c.is_whitespace() || c.is_control()
+                    })
+                {
                     return Err(invalid(format!("{key} '{dim}' is not a dimension name")));
                 }
                 if value.contains(['/', ',']) || value.contains("..") {
-                    return Err(invalid(format!("WMS {name} '{value}' names more than one slice; give a single value")));
+                    return Err(invalid(format!(
+                        "WMS {name} '{value}' names more than one slice; give a single value"
+                    )));
                 }
                 match sent.iter().find(|(d, _)| *d == dim) {
                     Some((_, given)) if given == value => {}
                     Some((_, given)) => {
-                        return Err(invalid(format!("WMS {name} '{value}' conflicts with sel={dim}={given}")));
+                        return Err(invalid(format!(
+                            "WMS {name} '{value}' conflicts with sel={dim}={given}"
+                        )));
                     }
-                    None => query.push_str(&format!("&sel={}", encode_component(&format!("{dim}={value}")))),
+                    None => query.push_str(&format!(
+                        "&sel={}",
+                        encode_component(&format!("{dim}={value}"))
+                    )),
                 }
             }
         }
@@ -262,7 +358,11 @@ fn flatten_values(value: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
     }
     match value {
         serde_json::Value::Object(map) => map.iter().for_each(|(k, v)| {
-            if k == "values" { numbers(v, out) } else { flatten_values(v, out) }
+            if k == "values" {
+                numbers(v, out)
+            } else {
+                flatten_values(v, out)
+            }
         }),
         serde_json::Value::Array(items) => items.iter().for_each(|v| flatten_values(v, out)),
         _ => {}
@@ -301,21 +401,32 @@ pub(in crate::http) fn internal_get_resp<'a>(
     Box::pin(async move {
         match req {
             Ok(req) => {
-                let Ok(resp) = crate::http::dispatch::handle_request_inner(engine, req, false).await;
+                let Ok(resp) =
+                    crate::http::dispatch::handle_request_inner(engine, req, false).await;
                 resp
             }
-            Err(e) => plain_resp(StatusCode::BAD_REQUEST, Bytes::from(e.to_string()), "text/plain"),
+            Err(e) => plain_resp(
+                StatusCode::BAD_REQUEST,
+                Bytes::from(e.to_string()),
+                "text/plain",
+            ),
         }
     })
 }
 
 /// [`internal_get_resp`], collected: status and body.
-pub(in crate::http) async fn internal_get(engine: &Arc<TileEngine>, uri: &str) -> (StatusCode, Bytes) {
+pub(in crate::http) async fn internal_get(
+    engine: &Arc<TileEngine>,
+    uri: &str,
+) -> (StatusCode, Bytes) {
     let resp = internal_get_resp(engine, uri).await;
     (resp.status(), collect(resp).await)
 }
 
 async fn collect(resp: Resp) -> Bytes {
     let body: RespBody = resp.into_body();
-    body.collect().await.map(|c| c.to_bytes()).unwrap_or_default()
+    body.collect()
+        .await
+        .map(|c| c.to_bytes())
+        .unwrap_or_default()
 }

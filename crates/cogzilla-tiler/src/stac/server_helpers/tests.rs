@@ -15,11 +15,14 @@ fn reproject_wgs84_bounds_geographic_and_epsg3857() {
     assert!((merc[1] - y0).abs() < 1e-6);
     assert!((merc[2] - x1).abs() < 1e-6);
     assert!((merc[3] - y1).abs() < 1e-6);
-    assert_eq!(merc, crate::geo::reproject_wgs84_bounds(wgs, &CrsModel::WEB_MERCATOR).unwrap());
+    assert_eq!(
+        merc,
+        crate::geo::reproject_wgs84_bounds(wgs, &CrsModel::WEB_MERCATOR).unwrap()
+    );
 
     // Global bounds in Web Mercator clamp polar latitudes to WEB_MERCATOR_MAX_LAT.
-    let global = reproject_wgs84_bounds([-180.0, -90.0, 180.0, 90.0], &CrsModel::WEB_MERCATOR)
-        .unwrap();
+    let global =
+        reproject_wgs84_bounds([-180.0, -90.0, 180.0, 90.0], &CrsModel::WEB_MERCATOR).unwrap();
     let limit = cogzilla_proj::ORIGIN_SHIFT;
     assert!((global[0] + limit).abs() < 1e-3);
     assert!((global[1] + limit).abs() < 1e-3);
@@ -32,7 +35,10 @@ fn reproject_wgs84_bounds_utm_and_antimeridian() {
     let utm18n = CrsModel::from_epsg(32618).unwrap();
     let wgs = [-75.5, 40.0, -74.5, 41.0];
     let proj = reproject_wgs84_bounds(wgs, &utm18n).unwrap();
-    assert_eq!(proj, crate::geo::reproject_wgs84_bounds(wgs, &utm18n).unwrap());
+    assert_eq!(
+        proj,
+        crate::geo::reproject_wgs84_bounds(wgs, &utm18n).unwrap()
+    );
     let (cx, cy) = utm18n.from_lonlat_deg(-75.0, 40.5);
     assert!(cx > proj[0] && cx < proj[2] && cy > proj[1] && cy < proj[3]);
 

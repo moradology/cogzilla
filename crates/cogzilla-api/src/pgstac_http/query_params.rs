@@ -2,9 +2,9 @@
 
 use serde_json::{Value, json};
 
-use crate::api::parsing::{QueryErrorKind, QueryParseError};
 use super::item_meta::CHECKED_PARAMS;
 use super::search_meta::{list_item_links, quote_plus, search_json};
+use crate::api::parsing::{QueryErrorKind, QueryParseError};
 use cogzilla_pgstac::{Lookup, SearchField, SearchLimits, SearchOrder, SearchRecord};
 
 /// Structured parameter validation error (mapped to HTTP 400/404/422 by the HTTP shell).
@@ -39,19 +39,29 @@ pub enum ParamError {
 
 impl ParamError {
     pub fn invalid(loc: &'static str, name: &'static str, msg: impl Into<String>) -> Self {
-        Self::Invalid { loc, name, msg: msg.into() }
+        Self::Invalid {
+            loc,
+            name,
+            msg: msg.into(),
+        }
     }
 }
 
 pub fn query_value<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    pairs.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    pairs
+        .iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
 }
 
 /// A number as Python reads one from text: space around it and `_` between digits allowed.
 pub fn py_number(s: &str) -> Option<f64> {
     let t = s.trim();
     let b = t.as_bytes();
-    let between = |i: usize| i > 0 && b[i - 1].is_ascii_digit() && b.get(i + 1).is_some_and(u8::is_ascii_digit);
+    let between = |i: usize| {
+        i > 0 && b[i - 1].is_ascii_digit() && b.get(i + 1).is_some_and(u8::is_ascii_digit)
+    };
     if !(0..b.len()).all(|i| b[i] != b'_' || between(i)) {
         return None;
     }
@@ -81,11 +91,9 @@ pub fn parse_limits(pairs: &[(String, String)]) -> Result<SearchLimits, ParamErr
     let mut limits = SearchLimits::default();
     let int = |name: &'static str, max_allowed: i32, slot: &mut i32| -> Result<(), ParamError> {
         if let Some(v) = query_value(pairs, name) {
-            let given = v
-                .parse::<i32>()
-                .ok()
-                .filter(|n| *n >= 0)
-                .ok_or_else(|| ParamError::invalid("query", name, "Input should be a valid integer"))?;
+            let given = v.parse::<i32>().ok().filter(|n| *n >= 0).ok_or_else(|| {
+                ParamError::invalid("query", name, "Input should be a valid integer")
+            })?;
             if given > max_allowed {
                 return Err(ParamError::invalid(
                     "query",
@@ -104,8 +112,9 @@ pub fn parse_limits(pairs: &[(String, String)]) -> Result<SearchLimits, ParamErr
     int("time_limit", 60, &mut limits.time_limit_secs)?;
     let boolean = |name: &'static str, slot: &mut bool| -> Result<(), ParamError> {
         if let Some(v) = query_value(pairs, name) {
-            *slot = parse_bool_strict(v)
-                .ok_or_else(|| ParamError::invalid("query", name, "Input should be a valid boolean"))?;
+            *slot = parse_bool_strict(v).ok_or_else(|| {
+                ParamError::invalid("query", name, "Input should be a valid boolean")
+            })?;
         }
         Ok(())
     };
@@ -135,7 +144,8 @@ pub(super) fn asset_entries(pairs: &[(String, String)]) -> impl Iterator<Item = 
         .filter(|(k, _)| k == "assets")
         .flat_map(|(_, v)| {
             let whole = v.contains('|');
-            v.split(move |c| c == ',' && !whole).filter(|part| !part.is_empty())
+            v.split(move |c| c == ',' && !whole)
+                .filter(|part| !part.is_empty())
         })
 }
 
@@ -154,13 +164,13 @@ pub(super) fn validate_explicit_asset_bidx<'a>(
 }
 
 /// Parse only `assets=name|bidx=1,2|expression=...` entries into `(name, indexes, expression)`.
-pub fn parse_assets_only_raw(
-    pairs: &[(String, String)],
-) -> Result<Vec<RawAssetSpec>, ParamError> {
+pub fn parse_assets_only_raw(pairs: &[(String, String)]) -> Result<Vec<RawAssetSpec>, ParamError> {
     let bad = |msg: &str| ParamError::invalid("query", "assets", format!("Value error, {msg}"));
     asset_entries(pairs)
         .map(|entry| {
-            let (name, options) = entry.split_once('|').map_or((entry, None), |(n, o)| (n, Some(o)));
+            let (name, options) = entry
+                .split_once('|')
+                .map_or((entry, None), |(n, o)| (n, Some(o)));
             if name.is_empty() {
                 return Err(ParamError::BadRequest("an asset has no name".into()));
             }
@@ -172,10 +182,14 @@ pub fn parse_assets_only_raw(
                     .ok_or_else(|| bad("not enough values to unpack (expected 2, got 1)"))?;
                 match key {
                     "bidx" => {
-                        let parsed: Option<Vec<u16>> =
-                            value.split(',').map(|i| i.parse().ok().filter(|b| *b > 0)).collect();
+                        let parsed: Option<Vec<u16>> = value
+                            .split(',')
+                            .map(|i| i.parse().ok().filter(|b| *b > 0))
+                            .collect();
                         indexes = Some(parsed.ok_or_else(|| {
-                            bad(&format!("invalid literal for int() with base 10: '{value}'"))
+                            bad(&format!(
+                                "invalid literal for int() with base 10: '{value}'"
+                            ))
                         })?);
                     }
                     "expression" => expression = Some(value.to_string()),
@@ -228,7 +242,10 @@ pub fn parse_asset_bidx_entries(
 /// Parse and syntax-validate top-level `bidx` / `indexes` query parameters.
 fn parse_top_bidx(pairs: &[(String, String)]) -> Result<Option<Vec<u16>>, ParamError> {
     let mut out = Vec::new();
-    for (k, v) in pairs.iter().filter(|(k, _)| matches!(k.as_str(), "bidx" | "indexes")) {
+    for (k, v) in pairs
+        .iter()
+        .filter(|(k, _)| matches!(k.as_str(), "bidx" | "indexes"))
+    {
         for part in v.split(',') {
             match part.trim().parse::<u16>() {
                 Ok(0) => {
@@ -252,9 +269,7 @@ fn parse_top_bidx(pairs: &[(String, String)]) -> Result<Option<Vec<u16>>, ParamE
 /// merging `asset_bidx=name|1,2` and top-level `bidx=1,2` into each asset's band selection
 /// (precedence: inline `|bidx=` > `asset_bidx` > `bidx`).
 /// Rejects `asset_bidx` entries whose asset name is not among the requested `assets` with HTTP 400.
-pub fn parse_assets_raw(
-    pairs: &[(String, String)],
-) -> Result<Vec<RawAssetSpec>, ParamError> {
+pub fn parse_assets_raw(pairs: &[(String, String)]) -> Result<Vec<RawAssetSpec>, ParamError> {
     let mut specs = parse_assets_only_raw(pairs)?;
     let by_name = parse_asset_bidx_entries(pairs)?;
     let top_bidx = parse_top_bidx(pairs)?;
@@ -281,7 +296,13 @@ pub fn entry_selections(pairs: &[(String, String)]) -> Vec<Option<Vec<u16>>> {
         .filter(|(k, _)| k == "asset_bidx")
         .filter_map(|(_, v)| {
             let (name, bands) = v.split_once('|')?;
-            Some((name.trim().to_string(), bands.split(',').filter_map(|b| b.trim().parse().ok()).collect()))
+            Some((
+                name.trim().to_string(),
+                bands
+                    .split(',')
+                    .filter_map(|b| b.trim().parse().ok())
+                    .collect(),
+            ))
         })
         .collect();
     let top_bidx: Vec<u16> = pairs
@@ -295,11 +316,23 @@ pub fn entry_selections(pairs: &[(String, String)]) -> Vec<Option<Vec<u16>>> {
             let mut options = entry.split('|');
             let name = options.next().unwrap_or_default();
             let own = options
-                .filter_map(|o| o.strip_prefix("bidx=").or_else(|| o.strip_prefix("indexes=")))
+                .filter_map(|o| {
+                    o.strip_prefix("bidx=")
+                        .or_else(|| o.strip_prefix("indexes="))
+                })
                 .next_back()
-                .map(|bands| bands.split(',').filter_map(|b| b.trim().parse().ok()).collect::<Vec<u16>>());
+                .map(|bands| {
+                    bands
+                        .split(',')
+                        .filter_map(|b| b.trim().parse().ok())
+                        .collect::<Vec<u16>>()
+                });
             own.or_else(|| {
-                let of_it: Vec<u16> = by_name.iter().filter(|(n, _)| n == name).flat_map(|(_, b)| b.clone()).collect();
+                let of_it: Vec<u16> = by_name
+                    .iter()
+                    .filter(|(n, _)| n == name)
+                    .flat_map(|(_, b)| b.clone())
+                    .collect();
                 (!of_it.is_empty()).then_some(of_it)
             })
             .or_else(|| (!top_bidx.is_empty()).then(|| top_bidx.clone()))
@@ -350,7 +383,11 @@ pub fn parse_point_coords(decoded: &str) -> Result<(f64, f64), ParamError> {
     let (x, y) = decoded.split_once(',').ok_or(ParamError::NotFound)?;
     match (x.trim().parse::<f64>(), y.trim().parse::<f64>()) {
         (Ok(x), Ok(y)) if x.is_finite() && y.is_finite() => Ok((x, y)),
-        _ => Err(ParamError::invalid("path", "lon,lat", "Input should be two numbers, as lon,lat")),
+        _ => Err(ParamError::invalid(
+            "path",
+            "lon,lat",
+            "Input should be two numbers, as lon,lat",
+        )),
     }
 }
 
@@ -365,18 +402,28 @@ pub fn parse_feature_or_fc_capped(
     body: Option<&[u8]>,
     max_features: usize,
 ) -> Result<(Vec<Value>, bool), ParamError> {
-    let bad = || ParamError::invalid("body", "body", "Input should be a GeoJSON Feature or FeatureCollection");
+    let bad = || {
+        ParamError::invalid(
+            "body",
+            "body",
+            "Input should be a GeoJSON Feature or FeatureCollection",
+        )
+    };
     let Some(geojson) = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) else {
         return Err(bad());
     };
-    let is_feature = |v: &Value| v.get("type").and_then(Value::as_str) == Some("Feature") && v.get("geometry").is_some();
+    let is_feature = |v: &Value| {
+        v.get("type").and_then(Value::as_str) == Some("Feature") && v.get("geometry").is_some()
+    };
     match geojson.get("type").and_then(Value::as_str) {
         Some("Feature") if is_feature(&geojson) => Ok((vec![geojson], true)),
         Some("FeatureCollection") => match geojson.get("features").and_then(Value::as_array) {
-            Some(list) if max_features > 0 && list.len() > max_features => Err(ParamError::BadRequest(format!(
-                "FeatureCollection exceeds max {max_features} features (got {})",
-                list.len()
-            ))),
+            Some(list) if max_features > 0 && list.len() > max_features => {
+                Err(ParamError::BadRequest(format!(
+                    "FeatureCollection exceeds max {max_features} features (got {})",
+                    list.len()
+                )))
+            }
             Some(list) if list.iter().all(is_feature) => Ok((list.clone(), false)),
             _ => Err(bad()),
         },
@@ -399,7 +446,19 @@ pub fn extract_posted_geometries(as_posted: Option<&[u8]>) -> Vec<Value> {
 pub fn is_known_format(ext: &str) -> bool {
     matches!(
         ext,
-        "png" | "npy" | "tif" | "tiff" | "jpeg" | "jpg" | "jp2" | "webp" | "avif" | "pngraw" | "bin" | "raw" | "f32"
+        "png"
+            | "npy"
+            | "tif"
+            | "tiff"
+            | "jpeg"
+            | "jpg"
+            | "jp2"
+            | "webp"
+            | "avif"
+            | "pngraw"
+            | "bin"
+            | "raw"
+            | "f32"
     ) || (ext == "jxl" && cogzilla_tiler::JXL_ENCODE_ENABLED)
 }
 
@@ -411,7 +470,8 @@ pub fn tile_bounds_error(pairs: &[(String, String)]) -> Option<ParamError> {
         };
         let positive = py_number(value).is_some_and(|n| n > 0.0);
         let wrong = match key {
-            "tilesize" | "padding" => (!(py_whole(value) && positive)).then_some("Input should be a whole number greater than 0"),
+            "tilesize" | "padding" => (!(py_whole(value) && positive))
+                .then_some("Input should be a whole number greater than 0"),
             "buffer" => (!positive).then_some("Input should be a number greater than 0"),
             _ => None,
         };
@@ -440,14 +500,20 @@ pub fn parse_path_size<'a>(
     };
     let (w, h) = sides.split_once('x').ok_or(ParamError::NotFound)?;
     let (Ok(w), Ok(h)) = (w.parse::<u32>(), h.parse::<u32>()) else {
-        return Err(ParamError::invalid("path", "width", "Input should be a valid integer"));
+        return Err(ParamError::invalid(
+            "path",
+            "width",
+            "Input should be a valid integer",
+        ));
     };
     if w > 4096 || h > 4096 {
         return Err(ParamError::NotFound);
     }
     let size = match (w, h) {
         (0, 0) => {
-            let max_size = query_value(pairs, "max_size").and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0);
+            let max_size = query_value(pairs, "max_size")
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|n| *n > 0);
             (max_size, None, None, false)
         }
         (w, 0) => (None, Some(w), None, false),
@@ -468,11 +534,9 @@ pub fn parse_part_size_from_query(
         match query_value(pairs, name) {
             None => Ok(None),
             Some(v) => {
-                let n = v
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|n| *n > 0)
-                    .ok_or_else(|| ParamError::invalid("query", name, "Input should be a valid integer"))?;
+                let n = v.parse::<u32>().ok().filter(|n| *n > 0).ok_or_else(|| {
+                    ParamError::invalid("query", name, "Input should be a valid integer")
+                })?;
                 if let Some(hi) = max
                     && n > hi
                 {
@@ -486,8 +550,15 @@ pub fn parse_part_size_from_query(
             }
         }
     };
-    let (width, height) = (int("width", Some(MAX_PART_DIMENSION))?, int("height", Some(MAX_PART_DIMENSION))?);
-    let max_size = if width.is_some() || height.is_some() { None } else { int("max_size", None)? };
+    let (width, height) = (
+        int("width", Some(MAX_PART_DIMENSION))?,
+        int("height", Some(MAX_PART_DIMENSION))?,
+    );
+    let max_size = if width.is_some() || height.is_some() {
+        None
+    } else {
+        int("max_size", None)?
+    };
     Ok((max_size, width, height))
 }
 
@@ -503,7 +574,11 @@ pub fn sample_grid_for_part(
     if !(ratio.is_finite() && ratio > 0.0) {
         return None;
     }
-    let scaled = |side: u32, by: f64| (f64::from(side) * by - 1e-6).ceil().clamp(1.0, f64::from(u32::MAX)) as u32;
+    let scaled = |side: u32, by: f64| {
+        (f64::from(side) * by - 1e-6)
+            .ceil()
+            .clamp(1.0, f64::from(u32::MAX)) as u32
+    };
     let (w, h) = match (exact, width, height, max_size) {
         (Some((w, h)), _, _, _) | (None, Some(w), Some(h), _) => (w, h),
         (None, Some(w), None, _) => (w, scaled(w, ratio)),
@@ -563,8 +638,13 @@ pub fn classify_parse_error(e: &QueryParseError) -> ParamError {
 pub fn check_expression_names(expr_raw: Option<&str>, names: &[String]) -> Result<(), ParamError> {
     if let Some(expression) = expr_raw {
         let words = expression.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
-        if let Some(name) = words.filter(|w| !w.is_empty()).find(|w| names.iter().any(|n| n == w)) {
-            return Err(ParamError::BadRequest(format!("Invalid band/asset name '{name}'")));
+        if let Some(name) = words
+            .filter(|w| !w.is_empty())
+            .find(|w| names.iter().any(|n| n == w))
+        {
+            return Err(ParamError::BadRequest(format!(
+                "Invalid band/asset name '{name}'"
+            )));
         }
     }
     Ok(())
@@ -572,7 +652,8 @@ pub fn check_expression_names(expr_raw: Option<&str>, names: &[String]) -> Resul
 
 /// Parse WebMercator `(z, x, y)` path segments; `Ok(None)` means out-of-grid (204).
 pub fn parse_zxy_raw(zs: &str, xs: &str, y: u32) -> Result<Option<(u8, u32, u32)>, ParamError> {
-    let bad = |name: &'static str| ParamError::invalid("path", name, "Input should be a valid integer");
+    let bad =
+        |name: &'static str| ParamError::invalid("path", name, "Input should be a valid integer");
     let z = zs.parse::<u32>().map_err(|_| bad("z"))?;
     let x = xs.parse::<u32>().map_err(|_| bad("x"))?;
     if z > 30 || (x as u64) >= (1u64 << z) || (y as u64) >= (1u64 << z) {
@@ -607,10 +688,16 @@ pub struct RawStatsParams {
 pub fn parse_raw_stats_params(pairs: &[(String, String)]) -> Result<RawStatsParams, ParamError> {
     let categorical = match query_value(pairs, "categorical") {
         None => false,
-        Some(v) => parse_bool_strict(v)
-            .ok_or_else(|| ParamError::invalid("query", "categorical", "Input should be a valid boolean"))?,
+        Some(v) => parse_bool_strict(v).ok_or_else(|| {
+            ParamError::invalid("query", "categorical", "Input should be a valid boolean")
+        })?,
     };
-    let all = |name: &'static str| pairs.iter().filter(move |(k, _)| k == name).map(|(_, v)| v.as_str());
+    let all = |name: &'static str| {
+        pairs
+            .iter()
+            .filter(move |(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
     let mut categories = Vec::new();
     for v in all("c") {
         let c = v
@@ -649,7 +736,11 @@ pub fn parse_raw_stats_params(pairs: &[(String, String)]) -> Result<RawStatsPara
             .ok()
             .filter(|n| (1..=1000).contains(n))
             .ok_or_else(|| {
-                ParamError::invalid("query", "cover_scale", "Input should be an integer from 1 to 1000")
+                ParamError::invalid(
+                    "query",
+                    "cover_scale",
+                    "Input should be an integer from 1 to 1000",
+                )
             })?,
     };
     Ok(RawStatsParams {

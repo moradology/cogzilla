@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use cogzilla_tiler::SampleType;
 use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
+use cogzilla_tiler::SampleType;
 use hyper::{HeaderMap, Method, Request, StatusCode};
 
 use crate::engine::TileEngine;
@@ -30,7 +30,11 @@ impl TempTestFile {
     }
 
     pub(crate) fn write_json(tag: &str, value: &serde_json::Value) -> Self {
-        Self::write_bytes(tag, "json", &serde_json::to_vec(value).expect("serialize test json"))
+        Self::write_bytes(
+            tag,
+            "json",
+            &serde_json::to_vec(value).expect("serialize test json"),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

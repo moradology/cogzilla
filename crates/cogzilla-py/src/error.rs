@@ -78,9 +78,7 @@ create_exception!(
 /// bounding box falling outside dataset bounds rather than a missing file or asset.
 fn is_out_of_bounds_message(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
-    lower.contains("outside")
-        || lower.contains("out of bounds")
-        || lower.contains("out of range")
+    lower.contains("outside") || lower.contains("out of bounds") || lower.contains("out of range")
 }
 
 fn kind_to_py_err(kind: ErrorKind, msg: String, fallback_is_io: bool) -> PyErr {
@@ -105,8 +103,7 @@ fn tiler_err_ref(err: &TilerError) -> PyErr {
         TilerError::Empty => CogzillaError::new_err(err.to_string()),
         TilerError::Io(io) => io_err_ref(io),
         TilerError::Zarr(z) => zarr_err_ref(z),
-        TilerError::NotFound(msg)
-        | TilerError::Catalog(CatalogError::NotFound(msg))
+        TilerError::NotFound(msg) | TilerError::Catalog(CatalogError::NotFound(msg))
             if is_out_of_bounds_message(msg) =>
         {
             OutOfBoundsError::new_err(msg.clone())

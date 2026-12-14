@@ -1,9 +1,9 @@
 use super::{StacRouteMode, stats_input};
 use crate::engine::TileEngine;
-use cogzilla_tiler::TilerError;
 use crate::http::query::ParsedQuery;
 use crate::stac::StacSource;
 use bytes::Bytes;
+use cogzilla_tiler::TilerError;
 use cogzilla_tiler::stac::statistics::StatsRoute;
 use std::sync::Arc;
 
@@ -12,7 +12,14 @@ pub(super) async fn handle_asset_statistics(
     source: &StacSource,
     pq: &ParsedQuery,
 ) -> Result<(Bytes, &'static str), TilerError> {
-    statistics(engine, source.clone(), StacRouteMode::Stac, pq.clone(), StatsRoute::Asset).await
+    statistics(
+        engine,
+        source.clone(),
+        StacRouteMode::Stac,
+        pq.clone(),
+        StatsRoute::Asset,
+    )
+    .await
 }
 
 pub(super) async fn handle_get_statistics(

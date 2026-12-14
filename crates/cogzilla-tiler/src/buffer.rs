@@ -93,9 +93,10 @@ impl RawChw {
                 self.scalar_bytes
             )));
         }
-        let out_bytes = self.shape.byte_len(8).ok_or_else(|| {
-            TilerError::BadRequest("CHW f64 raster byte length overflow".into())
-        })?;
+        let out_bytes = self
+            .shape
+            .byte_len(8)
+            .ok_or_else(|| TilerError::BadRequest("CHW f64 raster byte length overflow".into()))?;
         let mut out = BytesMut::with_capacity(out_bytes);
         for &chunk in self.bytes.as_chunks::<4>().0 {
             out.put_slice(&f64::from(f32::from_le_bytes(chunk)).to_le_bytes());
@@ -119,17 +120,18 @@ impl RawChw {
         let bands = self.shape.bands;
         let height = self.shape.height;
         let width = self.shape.width;
-        let n_px = self.shape.pixels().ok_or_else(|| {
-            TilerError::BadRequest("CHW raster pixel count overflow".into())
-        })?;
-        let data_bytes = self.shape.byte_len(8).ok_or_else(|| {
-            TilerError::BadRequest("CHW f64 raster byte length overflow".into())
-        })?;
+        let n_px = self
+            .shape
+            .pixels()
+            .ok_or_else(|| TilerError::BadRequest("CHW raster pixel count overflow".into()))?;
+        let data_bytes = self
+            .shape
+            .byte_len(8)
+            .ok_or_else(|| TilerError::BadRequest("CHW f64 raster byte length overflow".into()))?;
         let planes = bands + usize::from(return_mask);
         let mask_bytes = if return_mask {
-            n_px.checked_mul(8).ok_or_else(|| {
-                TilerError::BadRequest("CHW f64 mask byte length overflow".into())
-            })?
+            n_px.checked_mul(8)
+                .ok_or_else(|| TilerError::BadRequest("CHW f64 mask byte length overflow".into()))?
         } else {
             0
         };
@@ -483,7 +485,10 @@ impl RasterPlanes {
             Self::I32(v) => v[start..end].iter().map(|&x| f64::from(x)).collect(),
             Self::U64(v) => v[start..end].iter().map(|&x| x as f64).collect(),
             Self::I64(v) => v[start..end].iter().map(|&x| x as f64).collect(),
-            Self::F16(v) => v[start..end].iter().map(|&x| f64::from(x.to_f32())).collect(),
+            Self::F16(v) => v[start..end]
+                .iter()
+                .map(|&x| f64::from(x.to_f32()))
+                .collect(),
             Self::F32(s) => s.as_slice()[start..end]
                 .iter()
                 .map(|&x| f64::from(x))
@@ -572,7 +577,9 @@ impl RasterPlanes {
     ) -> Result<Self, crate::TilerError> {
         let expected_bytes = expected_samples
             .checked_mul(sample_type.bytes_per_sample())
-            .ok_or_else(|| crate::TilerError::BadRequest("raster buffer byte size overflow".into()))?;
+            .ok_or_else(|| {
+                crate::TilerError::BadRequest("raster buffer byte size overflow".into())
+            })?;
         if raw.len() != expected_bytes {
             return Err(crate::TilerError::BadRequest(format!(
                 "buffer byte length mismatch: expected {expected_bytes} bytes for {expected_samples} {sample_type:?} samples, got {}",

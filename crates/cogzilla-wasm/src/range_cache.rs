@@ -208,7 +208,10 @@ impl CompressedRangeCache {
         if !entry.matches_validator(validator) {
             return None;
         }
-        let found = entry.spans.iter_mut().find(|s| s.start <= offset && end <= s.end)?;
+        let found = entry
+            .spans
+            .iter_mut()
+            .find(|s| s.start <= offset && end <= s.end)?;
 
         let rel_start = usize::try_from(offset - found.start).ok()?;
         let rel_end = usize::try_from(end - found.start).ok()?;
@@ -304,11 +307,14 @@ impl CompressedRangeCache {
             bytes: resp.bytes.clone(),
         };
         self.used_bytes += len;
-        let entry = self.by_uri.entry(uri.to_string()).or_insert_with(|| UriEntry {
-            version: incoming,
-            version_epoch: fetch_epoch,
-            spans: Vec::new(),
-        });
+        let entry = self
+            .by_uri
+            .entry(uri.to_string())
+            .or_insert_with(|| UriEntry {
+                version: incoming,
+                version_epoch: fetch_epoch,
+                spans: Vec::new(),
+            });
         entry.spans.push(span);
         self.lru.push_back((id, uri.to_string()));
     }
@@ -328,9 +334,7 @@ impl CompressedRangeCache {
                 }
                 remove_uri = entry.spans.is_empty();
             }
-            if remove_uri
-                && let Some(evicted) = self.by_uri.remove(&uri)
-            {
+            if remove_uri && let Some(evicted) = self.by_uri.remove(&uri) {
                 self.record_recent_epoch(&uri, evicted.version_epoch);
             }
         }

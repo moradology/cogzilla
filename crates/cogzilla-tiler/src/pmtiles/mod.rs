@@ -3,9 +3,9 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::ExprProgram;
 use cogzilla_codec::{BandData, DecodedBand, ImageFormatHint};
 use cogzilla_io::IoError;
-use crate::ExprProgram;
 pub use cogzilla_pmtiles::{
     Compression, DirEntry, ErrorKind, PmTilesError, PmTilesHeader, PmTilesMetadata,
     TerrainEncoding, TileType,
@@ -37,9 +37,13 @@ pub mod render;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use self::cache::{
-    CachedDecodedTile, OpenedPmTiles, PmTilesArchiveCache,
-    PmTilesDecodedTileCache, PmTilesFreshness, PmTilesLeafDirCache,
-    is_cached_archive_fresh,
+    CachedDecodedTile, OpenedPmTiles, PmTilesArchiveCache, PmTilesDecodedTileCache,
+    PmTilesFreshness, PmTilesLeafDirCache, is_cached_archive_fresh,
+};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use self::dispatch::{
+    PmTilesGridLayout, RasterDispatchParams, TerrainDispatchParams, dispatch_raster_n,
+    dispatch_terrain_n,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use self::general::{
@@ -52,11 +56,6 @@ pub use self::io::{
     fetch_and_decode_raster, fetch_passthrough_tile, fetch_passthrough_tile_with_retry,
     fetch_raw_tile_payload, fetch_uncompressed_tile_payload, lookup_tile_byte_range, open_pmtiles,
     sample_pmtiles_point, sample_pmtiles_point_elevation,
-};
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub use self::dispatch::{
-    PmTilesGridLayout, RasterDispatchParams, TerrainDispatchParams, dispatch_raster_n,
-    dispatch_terrain_n,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use self::render::{PmTilesRenderParams, PmTilesRenderedTile, render_pmtiles_decoded};
@@ -170,7 +169,10 @@ impl PmTilesState {
 
     /// Construct from one total byte budget, split 1/5 leaf directories and 4/5 decoded tiles.
     /// 80 MiB gives 16 + 64 MiB; `0` disables both caches.
-    #[cfg_attr(not(all(feature = "native-io", not(target_arch = "wasm32"))), allow(unused_variables))]
+    #[cfg_attr(
+        not(all(feature = "native-io", not(target_arch = "wasm32"))),
+        allow(unused_variables)
+    )]
     pub fn with_total_budget(total_bytes: u64) -> Self {
         let leaf_dir_bytes = total_bytes / 5;
         let decoded_tile_bytes = total_bytes - leaf_dir_bytes;

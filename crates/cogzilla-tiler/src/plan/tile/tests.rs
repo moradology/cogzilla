@@ -68,10 +68,22 @@ fn maybe_upgrade_multiband_default_covers_all_branches() {
     ));
 
     for blocked in [
-        MultibandDefaultHints { has_rescale: true, ..base_hints },
-        MultibandDefaultHints { colormap_explicit: true, ..base_hints },
-        MultibandDefaultHints { has_custom_colormap: true, ..base_hints },
-        MultibandDefaultHints { has_color_formula: true, ..base_hints },
+        MultibandDefaultHints {
+            has_rescale: true,
+            ..base_hints
+        },
+        MultibandDefaultHints {
+            colormap_explicit: true,
+            ..base_hints
+        },
+        MultibandDefaultHints {
+            has_custom_colormap: true,
+            ..base_hints
+        },
+        MultibandDefaultHints {
+            has_color_formula: true,
+            ..base_hints
+        },
     ] {
         let got = maybe_upgrade_multiband_default(
             single_band(),
@@ -95,9 +107,18 @@ fn maybe_upgrade_multiband_default_covers_all_branches() {
 
     // 5. Explicit bidx, expr, or algorithm disables upgrade.
     for blocked in [
-        MultibandDefaultHints { bidx_empty: false, ..base_hints },
-        MultibandDefaultHints { has_expr: true, ..base_hints },
-        MultibandDefaultHints { has_algorithm: true, ..base_hints },
+        MultibandDefaultHints {
+            bidx_empty: false,
+            ..base_hints
+        },
+        MultibandDefaultHints {
+            has_expr: true,
+            ..base_hints
+        },
+        MultibandDefaultHints {
+            has_algorithm: true,
+            ..base_hints
+        },
     ] {
         let got = maybe_upgrade_multiband_default(
             single_band(),
@@ -139,13 +160,26 @@ fn keep_algorithm_bands_covers_all_branches() {
 
     // 1. Default bands preserved for cast/ceil/floor into Npy or GeoTIFF.
     for alg in ["cast", "ceil", "floor"] {
-        let hints = AlgorithmBandHints { algorithm: Some(alg), ..base };
-        let got = keep_algorithm_bands(single_band(), OutputFormat::Npy, "application/x-npy", &hints);
+        let hints = AlgorithmBandHints {
+            algorithm: Some(alg),
+            ..base
+        };
+        let got = keep_algorithm_bands(
+            single_band(),
+            OutputFormat::Npy,
+            "application/x-npy",
+            &hints,
+        );
         assert!(matches!(
             got,
             RenderStyle::MultiBand { ref bands_1based } if bands_1based == &[1, 2, 3, 4]
         ));
-        let got_tif = keep_algorithm_bands(single_band(), OutputFormat::Png, GEOTIFF_CONTENT_TYPE, &hints);
+        let got_tif = keep_algorithm_bands(
+            single_band(),
+            OutputFormat::Png,
+            GEOTIFF_CONTENT_TYPE,
+            &hints,
+        );
         assert!(matches!(
             got_tif,
             RenderStyle::MultiBand { ref bands_1based } if bands_1based == &[1, 2, 3, 4]
@@ -153,8 +187,17 @@ fn keep_algorithm_bands_covers_all_branches() {
     }
 
     // 2. Explicit bidx is preserved verbatim for 2 or 4..=15 bands.
-    let explicit = AlgorithmBandHints { bidx: &[3, 1], default_bands: 3, ..base };
-    let got = keep_algorithm_bands(single_band(), OutputFormat::Npy, "application/x-npy", &explicit);
+    let explicit = AlgorithmBandHints {
+        bidx: &[3, 1],
+        default_bands: 3,
+        ..base
+    };
+    let got = keep_algorithm_bands(
+        single_band(),
+        OutputFormat::Npy,
+        "application/x-npy",
+        &explicit,
+    );
     assert!(matches!(
         got,
         RenderStyle::MultiBand { ref bands_1based } if bands_1based == &[3, 1]
@@ -162,15 +205,41 @@ fn keep_algorithm_bands_covers_all_branches() {
 
     // 3. Disqualified by non-matching algorithm, expr, shown, asset_exprs, visual format, or band count.
     for blocked in [
-        AlgorithmBandHints { algorithm: Some("hillshade"), ..base },
-        AlgorithmBandHints { algorithm: None, ..base },
-        AlgorithmBandHints { has_expr: true, ..base },
-        AlgorithmBandHints { is_shown: true, ..base },
-        AlgorithmBandHints { has_asset_exprs: true, ..base },
-        AlgorithmBandHints { default_bands: 3, ..base },
-        AlgorithmBandHints { bidx: &[1, 2, 3], ..base },
+        AlgorithmBandHints {
+            algorithm: Some("hillshade"),
+            ..base
+        },
+        AlgorithmBandHints {
+            algorithm: None,
+            ..base
+        },
+        AlgorithmBandHints {
+            has_expr: true,
+            ..base
+        },
+        AlgorithmBandHints {
+            is_shown: true,
+            ..base
+        },
+        AlgorithmBandHints {
+            has_asset_exprs: true,
+            ..base
+        },
+        AlgorithmBandHints {
+            default_bands: 3,
+            ..base
+        },
+        AlgorithmBandHints {
+            bidx: &[1, 2, 3],
+            ..base
+        },
     ] {
-        let got = keep_algorithm_bands(single_band(), OutputFormat::Npy, "application/x-npy", &blocked);
+        let got = keep_algorithm_bands(
+            single_band(),
+            OutputFormat::Npy,
+            "application/x-npy",
+            &blocked,
+        );
         assert!(matches!(got, RenderStyle::SingleBand { .. }));
     }
 

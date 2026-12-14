@@ -126,8 +126,7 @@ fn zarr_alg_from_name_resolves_all_supported_families() {
 fn zarr_alg_rejects_unknown_and_unsupported_single_band_algorithms() {
     let dem = DemParams::default();
 
-    let err = ZarrAlg::from_name("definitely_not_an_alg", &dem, 0.0, 5, 1.0, false)
-        .unwrap_err();
+    let err = ZarrAlg::from_name("definitely_not_an_alg", &dem, 0.0, 5, 1.0, false).unwrap_err();
     assert!(
         err.to_string().contains("unknown algorithm"),
         "unexpected error: {err}"
@@ -141,16 +140,9 @@ fn zarr_alg_rejects_unknown_and_unsupported_single_band_algorithms() {
         AlgorithmId::Pansharpen,
         AlgorithmId::Cast,
     ] {
-        let err = ZarrAlg::from_algorithm_id(
-            unsupported,
-            unsupported.as_str(),
-            &dem,
-            0.0,
-            5,
-            1.0,
-            false,
-        )
-        .unwrap_err();
+        let err =
+            ZarrAlg::from_algorithm_id(unsupported, unsupported.as_str(), &dem, 0.0, 5, 1.0, false)
+                .unwrap_err();
         assert!(
             err.to_string()
                 .contains("not supported on single-band Zarr variables"),
@@ -247,9 +239,7 @@ fn band_selection_accessors() {
 mod async_tests {
     use super::*;
     use crate::zarr::cache::ZarrCaches;
-    use cogzilla_zarr::{
-        MemoryStore, ZarrCaps, fixture::ZarrFixtureBuilder, select_variable,
-    };
+    use cogzilla_zarr::{MemoryStore, ZarrCaps, fixture::ZarrFixtureBuilder, select_variable};
 
     fn f32_le(vals: &[f32]) -> Vec<u8> {
         vals.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -268,7 +258,15 @@ mod async_tests {
         ZarrFixtureBuilder::v2()
             .consolidated(true)
             .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
-            .array_meta("temp", &[2, 2], &[2, 2], "<f4", &["y", "x"], json!("NaN"), json!({}))
+            .array_meta(
+                "temp",
+                &[2, 2],
+                &[2, 2],
+                "<f4",
+                &["y", "x"],
+                json!("NaN"),
+                json!({}),
+            )
             .chunk("temp", &[0, 0], f32_le(&[1.0, 2.0, 3.0, 4.0]))
             .build_memory()
     }
@@ -278,12 +276,28 @@ mod async_tests {
     fn make_3d_cf_store() -> MemoryStore {
         let mut b = ZarrFixtureBuilder::v2()
             .consolidated(true)
-            .coord_f64("time", &[0.0, 1.0, 2.0, 3.0], json!({"units": "days since 2024-01-01"}))
+            .coord_f64(
+                "time",
+                &[0.0, 1.0, 2.0, 3.0],
+                json!({"units": "days since 2024-01-01"}),
+            )
             .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
-            .array_meta("temp", &[4, 2, 2], &[1, 2, 2], "<f4", &["time", "y", "x"], json!("NaN"), json!({}));
+            .array_meta(
+                "temp",
+                &[4, 2, 2],
+                &[1, 2, 2],
+                "<f4",
+                &["time", "y", "x"],
+                json!("NaN"),
+                json!({}),
+            );
         for t in 0..4usize {
             let base = ((t + 1) * 10) as f32;
-            b = b.chunk("temp", &[t, 0, 0], f32_le(&[base, base + 1.0, base + 2.0, base + 3.0]));
+            b = b.chunk(
+                "temp",
+                &[t, 0, 0],
+                f32_le(&[base, base + 1.0, base + 2.0, base + 3.0]),
+            );
         }
         b.build_memory()
     }
@@ -293,10 +307,22 @@ mod async_tests {
         let levels: Vec<f64> = (0..level_len).map(|i| 100.0 * ((i + 1) as f64)).collect();
         ZarrFixtureBuilder::v2()
             .consolidated(true)
-            .coord_f64("time", &[0.0, 10.0, 20.0], json!({"units": "days since 2024-01-01"}))
+            .coord_f64(
+                "time",
+                &[0.0, 10.0, 20.0],
+                json!({"units": "days since 2024-01-01"}),
+            )
             .coord_f64("level", &levels, json!({}))
             .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
-            .array_meta("temp", &[3, level_len, 2, 2], &[1, 1, 2, 2], "<f4", &["time", "level", "y", "x"], json!("NaN"), json!({}))
+            .array_meta(
+                "temp",
+                &[3, level_len, 2, 2],
+                &[1, 1, 2, 2],
+                "<f4",
+                &["time", "level", "y", "x"],
+                json!("NaN"),
+                json!({}),
+            )
             .build_memory()
     }
 
@@ -308,10 +334,34 @@ mod async_tests {
     async fn find_coord_meta_prefers_group_then_falls_back_to_root() {
         let store = ZarrFixtureBuilder::v2()
             .consolidated(true)
-            .array_meta("root_only", &[2], &[2], "<f8", &["root_only"], Value::Null, json!({}))
-            .array_meta("shared", &[2], &[2], "<f8", &["shared"], Value::Null, json!({}))
+            .array_meta(
+                "root_only",
+                &[2],
+                &[2],
+                "<f8",
+                &["root_only"],
+                Value::Null,
+                json!({}),
+            )
+            .array_meta(
+                "shared",
+                &[2],
+                &[2],
+                "<f8",
+                &["shared"],
+                Value::Null,
+                json!({}),
+            )
             .group("sub", json!({}))
-            .array_meta("sub/shared", &[3], &[3], "<f8", &["shared"], Value::Null, json!({}))
+            .array_meta(
+                "sub/shared",
+                &[3],
+                &[3],
+                "<f8",
+                &["shared"],
+                Value::Null,
+                json!({}),
+            )
             .build_memory();
         let h = ZarrHierarchy::open(&store).await.unwrap();
         let sub = h.group(Some("sub")).unwrap();
@@ -342,12 +392,40 @@ mod async_tests {
             .consolidated(true)
             // Unsorted numeric values to verify min/max computation.
             .coord_f64("num", &[20.0, 5.0, 12.5], json!({}))
-            .coord_f64("cf_num", &[0.0, 1.0, 2.0], json!({"units": "days since 2024-01-01"}))
-            .array_meta("i64_coord", &[3], &[3], "<i8", &["i64_coord"], Value::Null, json!({"units": "days since 2024-01-01"}))
+            .coord_f64(
+                "cf_num",
+                &[0.0, 1.0, 2.0],
+                json!({"units": "days since 2024-01-01"}),
+            )
+            .array_meta(
+                "i64_coord",
+                &[3],
+                &[3],
+                "<i8",
+                &["i64_coord"],
+                Value::Null,
+                json!({"units": "days since 2024-01-01"}),
+            )
             .chunk("i64_coord", &[0], i64_le(&[10, 0, 5]))
-            .array_meta("u64_coord", &[3], &[3], "<u8", &["u64_coord"], Value::Null, json!({"units": "days since 2024-01-01"}))
+            .array_meta(
+                "u64_coord",
+                &[3],
+                &[3],
+                "<u8",
+                &["u64_coord"],
+                Value::Null,
+                json!({"units": "days since 2024-01-01"}),
+            )
             .chunk("u64_coord", &[0], u64_le(&[0, 3, 6]))
-            .array_meta("str_coord", &[3], &[3], "|S3", &["str_coord"], Value::Null, json!({}))
+            .array_meta(
+                "str_coord",
+                &[3],
+                &[3],
+                "|S3",
+                &["str_coord"],
+                Value::Null,
+                json!({}),
+            )
             .chunk("str_coord", &[0], b"redgrnblu".to_vec())
             .build_memory();
 
@@ -364,7 +442,9 @@ mod async_tests {
         );
         let cf_iso = coord_range_hint(&store, &g, "cf_num", 3, true).await;
         assert!(
-            cf_iso.contains("2024-01-01") && cf_iso.contains("2024-01-03") && cf_iso.ends_with("(len=3)"),
+            cf_iso.contains("2024-01-01")
+                && cf_iso.contains("2024-01-03")
+                && cf_iso.ends_with("(len=3)"),
             "unexpected cf_iso hint: {cf_iso}"
         );
 
@@ -616,7 +696,15 @@ mod async_tests {
         let zstore = ZarrFixtureBuilder::v2()
             .consolidated(true)
             .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
-            .array_meta("temp", &[0, 2, 2], &[1, 2, 2], "<f4", &["time", "y", "x"], json!("NaN"), json!({}))
+            .array_meta(
+                "temp",
+                &[0, 2, 2],
+                &[1, 2, 2],
+                "<f4",
+                &["time", "y", "x"],
+                json!("NaN"),
+                json!({}),
+            )
             .build_memory();
         let zh = ZarrHierarchy::open(&zstore).await.unwrap();
         let zg = zh.group(None).unwrap();
@@ -643,7 +731,12 @@ mod async_tests {
         assert!(full.pinned.is_empty());
         assert_eq!(full.raw_slices.len(), 4);
         assert!(full.cf_time.is_some());
-        assert!(full.time_labels[&0].as_str().unwrap().starts_with("2024-01-01"));
+        assert!(
+            full.time_labels[&0]
+                .as_str()
+                .unwrap()
+                .starts_with("2024-01-01")
+        );
 
         // ISO range selection.
         let ranged = resolve_temporal_axis_and_slices(
@@ -688,7 +781,15 @@ mod async_tests {
                 .array_meta("time", &[3], &[3], dtype, &["time"], Value::Null, json!({}))
                 .chunk("time", &[0], raw_bytes)
                 .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
-                .array_meta("temp", &[3, 2, 2], &[1, 2, 2], "<f4", &["time", "y", "x"], json!("NaN"), json!({}))
+                .array_meta(
+                    "temp",
+                    &[3, 2, 2],
+                    &[1, 2, 2],
+                    "<f4",
+                    &["time", "y", "x"],
+                    json!("NaN"),
+                    json!({}),
+                )
                 .build_memory();
             let h = ZarrHierarchy::open(&store).await.unwrap();
             let g = h.group(None).unwrap();
@@ -715,7 +816,15 @@ mod async_tests {
             .array_meta("band", &[3], &[3], "|S3", &["band"], Value::Null, json!({}))
             .chunk("band", &[0], b"redgrnblu".to_vec())
             .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
-            .array_meta("temp", &[3, 2, 2], &[1, 2, 2], "<f4", &["band", "y", "x"], json!("NaN"), json!({}))
+            .array_meta(
+                "temp",
+                &[3, 2, 2],
+                &[1, 2, 2],
+                "<f4",
+                &["band", "y", "x"],
+                json!("NaN"),
+                json!({}),
+            )
             .build_memory();
         let sh = ZarrHierarchy::open(&sstore).await.unwrap();
         let sg = sh.group(None).unwrap();
@@ -725,7 +834,10 @@ mod async_tests {
         let err = resolve_temporal_axis_and_slices(&sstore, &sh, &sg, &ssv, &[], false, true)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("requires a numeric or CF time axis"));
+        assert!(
+            err.to_string()
+                .contains("requires a numeric or CF time axis")
+        );
 
         // require_numeric_time=false accepts string coord and discrete sel.
         let res = resolve_temporal_axis_and_slices(
@@ -755,22 +867,32 @@ mod async_tests {
         )
         .await
         .unwrap_err();
-        assert!(err.to_string().contains("not supported on string coordinate"));
+        assert!(
+            err.to_string()
+                .contains("not supported on string coordinate")
+        );
 
         // Missing 1D coordinate array: no sel falls back to 0..depth; sel returns error.
         let ustore = ZarrFixtureBuilder::v2()
             .consolidated(true)
             .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
-            .array_meta("temp", &[3, 2, 2], &[1, 2, 2], "<f4", &["step", "y", "x"], json!("NaN"), json!({}))
+            .array_meta(
+                "temp",
+                &[3, 2, 2],
+                &[1, 2, 2],
+                "<f4",
+                &["step", "y", "x"],
+                json!("NaN"),
+                json!({}),
+            )
             .build_memory();
         let uh = ZarrHierarchy::open(&ustore).await.unwrap();
         let ug = uh.group(None).unwrap();
         let usv = select_variable(&uh, None, Some("temp")).unwrap();
 
-        let fallback =
-            resolve_temporal_axis_and_slices(&ustore, &uh, &ug, &usv, &[], false, true)
-                .await
-                .unwrap();
+        let fallback = resolve_temporal_axis_and_slices(&ustore, &uh, &ug, &usv, &[], false, true)
+            .await
+            .unwrap();
         assert_eq!(fallback.raw_slices, vec![(0, 0.0), (1, 1.0), (2, 2.0)]);
         assert_eq!(fallback.time_labels[&2], json!(2));
 
@@ -807,9 +929,10 @@ mod async_tests {
         )
         .await
         .unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("can only vary along a single non-spatial dimension"));
+        assert!(
+            err.to_string()
+                .contains("can only vary along a single non-spatial dimension")
+        );
 
         // Varying `level` while pinning `time` selects `level` (axis 1) as temporal axis.
         let on_level = resolve_temporal_axis_and_slices(
@@ -848,9 +971,10 @@ mod async_tests {
         let err = resolve_temporal_axis_and_slices(&store, &h, &g, &sv, &[], false, true)
             .await
             .unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("requires 'sel' pinning for all non-temporal dimensions"));
+        assert!(
+            err.to_string()
+                .contains("requires 'sel' pinning for all non-temporal dimensions")
+        );
     }
 
     // -------------------------------------------------------------------
@@ -1045,7 +1169,11 @@ mod async_tests {
         drop(wb_single);
         assert_eq!(budget.live_bytes(), 32);
         assert_eq!(wb_temp.blocks.len(), 1);
-        match &wb_temp.blocks[0].as_ref().expect("decoded temporal block").data {
+        match &wb_temp.blocks[0]
+            .as_ref()
+            .expect("decoded temporal block")
+            .data
+        {
             cogzilla_raster::BandData::F64(vals) => {
                 assert_eq!(vals.as_ref(), &[25.0, 26.0, 27.0, 28.0]);
             }

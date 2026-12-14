@@ -1,8 +1,8 @@
 use cogzilla_zonal::PolygonMaskCrsExt;
 use std::sync::Arc;
 
-use cogzilla_io::{MemoryByteStore, OpenedCog};
 use crate::ExprProgram;
+use cogzilla_io::{MemoryByteStore, OpenedCog};
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
 use cogzilla_zonal::StatsOptions;
@@ -103,11 +103,12 @@ async fn statistics_histogram_bins_edges_and_range() {
         histogram_range: Some((0.0, 40.0)),
         ..StatsOptions::default()
     };
-    let json =
-        compute_statistics_with_options(&ctx, &cog, 1024, None, false, None, &opts_range)
-            .await
-            .unwrap();
-    let hist = json["b1"]["histogram"].as_array().expect("histogram [counts, edges]");
+    let json = compute_statistics_with_options(&ctx, &cog, 1024, None, false, None, &opts_range)
+        .await
+        .unwrap();
+    let hist = json["b1"]["histogram"]
+        .as_array()
+        .expect("histogram [counts, edges]");
     assert_eq!(hist.len(), 2);
     let counts: Vec<u64> = hist[0]
         .as_array()
@@ -131,10 +132,9 @@ async fn statistics_histogram_bins_edges_and_range() {
         histogram_edges: Some(vec![0.0, 10.0, 30.0, 40.0]),
         ..StatsOptions::default()
     };
-    let json_e =
-        compute_statistics_with_options(&ctx, &cog, 1024, None, false, None, &opts_edges)
-            .await
-            .unwrap();
+    let json_e = compute_statistics_with_options(&ctx, &cog, 1024, None, false, None, &opts_edges)
+        .await
+        .unwrap();
     let hist_e = json_e["b1"]["histogram"].as_array().unwrap();
     let counts_e: Vec<u64> = hist_e[0]
         .as_array()
@@ -234,7 +234,9 @@ async fn statistics_categorical_vs_continuous_and_category_filter() {
     let cat = compute_statistics_with_options(&ctx, &cog, 1024, None, false, None, &cat_opts)
         .await
         .unwrap();
-    let cats = cat["b1"]["categories"].as_object().expect("categories object");
+    let cats = cat["b1"]["categories"]
+        .as_object()
+        .expect("categories object");
     assert_eq!(cats.get("1").and_then(|v| v.as_u64()), Some(5));
     assert_eq!(cats.get("2").and_then(|v| v.as_u64()), Some(7));
     assert_eq!(cats.get("5").and_then(|v| v.as_u64()), Some(4));
@@ -277,10 +279,9 @@ async fn statistics_rejects_out_of_range_bidx_and_expression_bands() {
         expressions: Some(vec![("b1 + b2".to_string(), prog.into_program())]),
         ..StatsOptions::default()
     };
-    let err =
-        compute_statistics_with_options(&ctx, &cog, 1024, None, false, None, &opts_expr)
-            .await
-            .unwrap_err();
+    let err = compute_statistics_with_options(&ctx, &cog, 1024, None, false, None, &opts_expr)
+        .await
+        .unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(_)), "got {err:?}");
 }
 
@@ -312,7 +313,10 @@ async fn statistics_native_f64_unscale_preserves_f64_scale_offset_precision_1698
     let store = MemoryByteStore::new();
     store.insert("mem://stats_f64_cancel_1698.tif", tiff);
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
-    let cog = ctx.open_cog("mem://stats_f64_cancel_1698.tif").await.unwrap();
+    let cog = ctx
+        .open_cog("mem://stats_f64_cancel_1698.tif")
+        .await
+        .unwrap();
 
     let json = compute_statistics_with_options(
         &ctx,
@@ -366,17 +370,10 @@ async fn explicit_dims_polygon_burn_reserves_actual_peak_and_scopes_lease_1904()
     let tight = Arc::new(WorkingMemoryBudget::new(16 * 1024 * 1024));
     let ctx1 = TilerContext::new(store1, 4 * 1024 * 1024).with_working_mem(Arc::clone(&tight));
     let cog1 = ctx1.open_cog("mem://burn.tif").await.unwrap();
-    let err = compute_statistics_with_options(
-        &ctx1,
-        &cog1,
-        1024,
-        Some(&pm),
-        false,
-        None,
-        &explicit_opts,
-    )
-    .await
-    .unwrap_err();
+    let err =
+        compute_statistics_with_options(&ctx1, &cog1, 1024, Some(&pm), false, None, &explicit_opts)
+            .await
+            .unwrap_err();
     assert!(
         matches!(err, TilerError::Work(WorkError::TooLarge { .. })),
         "expected WorkError::TooLarge for 25 MiB explicit-dims burn on 16 MiB budget, got {err:?}"
@@ -390,17 +387,10 @@ async fn explicit_dims_polygon_burn_reserves_actual_peak_and_scopes_lease_1904()
     let ctx2 = TilerContext::new(store2, 4 * 1024 * 1024).with_working_mem(Arc::clone(&shared));
     let cog2 = ctx2.open_cog("mem://burn.tif").await.unwrap();
     let held = shared.try_acquire(12 * 1024 * 1024).unwrap();
-    let err_busy = compute_statistics_with_options(
-        &ctx2,
-        &cog2,
-        1024,
-        Some(&pm),
-        false,
-        None,
-        &explicit_opts,
-    )
-    .await
-    .unwrap_err();
+    let err_busy =
+        compute_statistics_with_options(&ctx2, &cog2, 1024, Some(&pm), false, None, &explicit_opts)
+            .await
+            .unwrap_err();
     assert!(
         matches!(err_busy, TilerError::Work(WorkError::Busy { .. })),
         "expected WorkError::Busy when headroom is contended, got {err_busy:?}"
@@ -408,17 +398,10 @@ async fn explicit_dims_polygon_burn_reserves_actual_peak_and_scopes_lease_1904()
 
     // 3. Releasing contention allows the burn to succeed and drop its scoped lease cleanly.
     drop(held);
-    let ok = compute_statistics_with_options(
-        &ctx2,
-        &cog2,
-        1024,
-        Some(&pm),
-        false,
-        None,
-        &explicit_opts,
-    )
-    .await
-    .unwrap();
+    let ok =
+        compute_statistics_with_options(&ctx2, &cog2, 1024, Some(&pm), false, None, &explicit_opts)
+            .await
+            .unwrap();
     assert!((ok["b1"]["mean"].as_f64().unwrap() - 42.0).abs() < 1e-4);
     assert_eq!(shared.snapshot().live_bytes, 0);
 }

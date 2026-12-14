@@ -11,9 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
-use cogzilla_api::{
-    Api, CustomAlgorithm, DatasetReader, TileEngine, TilerError,
-};
+use cogzilla_api::{Api, CustomAlgorithm, DatasetReader, TileEngine, TilerError};
 use cogzilla_io::{ByteStoreExt, CogStore, MemoryByteStore, UrlAllowlist};
 use cogzilla_tiler::{
     BandMeta, CrsModel, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, GeoBox,
@@ -147,12 +145,21 @@ impl DatasetReader for SyntheticDataset {
         )
     }
 
-    async fn render(&self, geobox: &GeoBox, plan: &RenderPlan) -> Result<EncodedOutput, TilerError> {
+    async fn render(
+        &self,
+        geobox: &GeoBox,
+        plan: &RenderPlan,
+    ) -> Result<EncodedOutput, TilerError> {
         self.renders.fetch_add(1, Ordering::Relaxed);
         render_via_read(self, geobox, plan).await
     }
 
-    async fn point(&self, lon: f64, lat: f64, _opts: &PointOpts) -> Result<PointResult, TilerError> {
+    async fn point(
+        &self,
+        lon: f64,
+        lat: f64,
+        _opts: &PointOpts,
+    ) -> Result<PointResult, TilerError> {
         let [min_x, min_y, max_x, max_y] = self.bounds;
         if lon < min_x || lon > max_x || lat < min_y || lat > max_y {
             return Err(TilerError::Empty);
@@ -168,7 +175,8 @@ impl DatasetReader for SyntheticDataset {
         let geobox = GeoBox::from_bbox(self.bounds, CrsModel::WGS84, 8, 8)?;
         let buf = self.read(&geobox, &ReadOpts::default()).await?;
         let plane = buf.band_to_f32(0).unwrap();
-        let stats = cogzilla_zonal::compute_f32_band_stats_typed(&plane, "temperature", &opts.stats);
+        let stats =
+            cogzilla_zonal::compute_f32_band_stats_typed(&plane, "temperature", &opts.stats);
         let mut bands = std::collections::BTreeMap::new();
         bands.insert("b1".to_string(), stats);
         Ok(DatasetStatistics { bands })
@@ -435,7 +443,10 @@ async fn end_to_end_pluggable_store_hooks_and_custom_dataset() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let pv = f32::from_le_bytes(preview_alg_f32[0..4].try_into().unwrap());
-    assert!((pv - 60.0).abs() < 1e-4, "expected 25*2+10=60 on /cog/preview.f32, got {pv}");
+    assert!(
+        (pv - 60.0).abs() < 1e-4,
+        "expected 25*2+10=60 on /cog/preview.f32, got {pv}"
+    );
 
     // R2-2: GET /datasets lists registered custom datasets; /datasets/{name}/tiles/* hits tile
     //       cache on 2nd request and attaches geo headers.
@@ -481,7 +492,10 @@ async fn end_to_end_pluggable_store_hooks_and_custom_dataset() {
     // R2-4: Zarr routes over custom mem:// scheme honor registered custom colormap & algorithm.
     let zarr_fixture = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
         .consolidated(true)
-        .lat_lon_f64(&[40.875, 40.625, 40.375, 40.125], &[-9.875, -9.625, -9.375, -9.125])
+        .lat_lon_f64(
+            &[40.875, 40.625, 40.375, 40.125],
+            &[-9.875, -9.625, -9.375, -9.125],
+        )
         .array_meta(
             "var",
             &[4, 4],
@@ -502,7 +516,12 @@ async fn end_to_end_pluggable_store_hooks_and_custom_dataset() {
         "/zarr/tiles/WebMercatorQuad/10/484/385.png?url=mem://allowed/cube.zarr&variable=var&colormap_name=brand_heat&algorithm=gain_offset&rescale=0,100",
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "zarr tile failed: {}", String::from_utf8_lossy(&z_png));
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "zarr tile failed: {}",
+        String::from_utf8_lossy(&z_png)
+    );
     assert_eq!(ct, "image/png");
     assert!(z_png.starts_with(PNG_MAGIC));
 
@@ -513,7 +532,10 @@ async fn end_to_end_pluggable_store_hooks_and_custom_dataset() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let zv = f32::from_le_bytes(z_f32[0..4].try_into().unwrap());
-    assert!((zv - 60.0).abs() < 1e-4, "expected 25*2+10=60 on /zarr/bbox.f32, got {zv}");
+    assert!(
+        (zv - 60.0).abs() < 1e-4,
+        "expected 25*2+10=60 on /zarr/bbox.f32, got {zv}"
+    );
 
     // R2-5: unregister_{colormap,algorithm,dataset} clean up registries cleanly.
     assert!(engine.unregister_colormap("brand_heat"));
@@ -535,7 +557,11 @@ async fn end_to_end_pluggable_store_hooks_and_custom_dataset() {
 
     // R2-6: TileEngine::with_byte_store one-liner works end-to-end.
     let one_liner_api = Api::new(Arc::new(TileEngine::with_byte_store(mem, 4 << 20)));
-    let (st, _, body) = get(&one_liner_api, "/cog/point/-9.5,40.5?url=mem://allowed/scene.tif").await;
+    let (st, _, body) = get(
+        &one_liner_api,
+        "/cog/point/-9.5,40.5?url=mem://allowed/scene.tif",
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let pt: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(pt["values"][0], 25.0);

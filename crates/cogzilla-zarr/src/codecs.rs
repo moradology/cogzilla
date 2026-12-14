@@ -65,13 +65,14 @@ pub fn expected_chunk_bytes(
             cap: MAX_DECODED_CHUNK_BYTES,
         })?;
     }
-    let bytes_u64 = elems
-        .checked_mul(dtype.bytes_per_sample() as u64)
-        .ok_or(ZarrError::ChunkTooLarge {
-            chunk_key: chunk_key.to_string(),
-            bytes: usize::MAX,
-            cap: MAX_DECODED_CHUNK_BYTES,
-        })?;
+    let bytes_u64 =
+        elems
+            .checked_mul(dtype.bytes_per_sample() as u64)
+            .ok_or(ZarrError::ChunkTooLarge {
+                chunk_key: chunk_key.to_string(),
+                bytes: usize::MAX,
+                cap: MAX_DECODED_CHUNK_BYTES,
+            })?;
     let bytes = usize::try_from(bytes_u64).map_err(|_| ZarrError::ChunkTooLarge {
         chunk_key: chunk_key.to_string(),
         bytes: usize::MAX,
@@ -94,13 +95,7 @@ pub fn decode_chunk_bytes(
     raw: &[u8],
     chunk_key: &str,
 ) -> Result<Vec<u8>, ZarrError> {
-    decode_chunk_with_shape(
-        meta,
-        &meta.chunk_shape,
-        &meta.codecs,
-        raw,
-        chunk_key,
-    )
+    decode_chunk_with_shape(meta, &meta.chunk_shape, &meta.codecs, raw, chunk_key)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,7 +108,11 @@ enum Compressor {
 }
 
 impl Compressor {
-    fn from_canonical_name(name: &str, codec: &CodecSpec, chunk_key: &str) -> Result<Self, ZarrError> {
+    fn from_canonical_name(
+        name: &str,
+        codec: &CodecSpec,
+        chunk_key: &str,
+    ) -> Result<Self, ZarrError> {
         match name {
             "gzip" => Ok(Self::Gzip),
             "zlib" => Ok(Self::Zlib),
@@ -142,7 +141,10 @@ enum StageOp {
     },
     BitRound,
     Quantize,
-    FixedScaleOffset { scale: f64, offset: f64 },
+    FixedScaleOffset {
+        scale: f64,
+        offset: f64,
+    },
     Delta,
     AsType,
     Pcodec,
@@ -312,11 +314,8 @@ fn resolve_stage_plan(
                 StageOp::Delta
             }
             "astype" => {
-                let (wd, we) = scientific::parse_astype_config(
-                    &codec.configuration,
-                    cur_dtype,
-                    chunk_key,
-                )?;
+                let (wd, we) =
+                    scientific::parse_astype_config(&codec.configuration, cur_dtype, chunk_key)?;
                 wire_dtype = wd;
                 wire_endian = we;
                 wire_bytes = expected_chunk_bytes(chunk_shape, wire_dtype, chunk_key)?;
@@ -486,7 +485,12 @@ pub fn decode_chunk_with_shape(
                 Cow::Owned(vec) => checksum.strip(vec, chunk_key)?,
             },
             StageOp::Decompress(comp) => {
-                buf = Cow::Owned(decompress_bytes_stage(*comp, &buf, exact_expected, chunk_key)?);
+                buf = Cow::Owned(decompress_bytes_stage(
+                    *comp,
+                    &buf,
+                    exact_expected,
+                    chunk_key,
+                )?);
             }
             StageOp::Shuffle(explicit) => {
                 let elem_size = explicit.unwrap_or_else(|| stage.wire_dtype.bytes_per_sample());
@@ -661,11 +665,13 @@ pub fn decode_string_chunk(
             bytes: usize::MAX,
             cap: MAX_DECODED_CHUNK_BYTES,
         })?;
-        chunk_elems = chunk_elems.checked_mul(du).ok_or(ZarrError::ChunkTooLarge {
-            chunk_key: chunk_key.to_string(),
-            bytes: usize::MAX,
-            cap: MAX_DECODED_CHUNK_BYTES,
-        })?;
+        chunk_elems = chunk_elems
+            .checked_mul(du)
+            .ok_or(ZarrError::ChunkTooLarge {
+                chunk_key: chunk_key.to_string(),
+                bytes: usize::MAX,
+                cap: MAX_DECODED_CHUNK_BYTES,
+            })?;
     }
     if valid_elems > chunk_elems {
         return Err(ZarrError::Codec {
@@ -689,11 +695,13 @@ pub fn decode_string_chunk(
     };
 
     let fixed_expected = if let Some((str_bytes, _, _)) = fixed_spec {
-        let bytes = chunk_elems.checked_mul(str_bytes).ok_or(ZarrError::ChunkTooLarge {
-            chunk_key: chunk_key.to_string(),
-            bytes: usize::MAX,
-            cap: MAX_DECODED_CHUNK_BYTES,
-        })?;
+        let bytes = chunk_elems
+            .checked_mul(str_bytes)
+            .ok_or(ZarrError::ChunkTooLarge {
+                chunk_key: chunk_key.to_string(),
+                bytes: usize::MAX,
+                cap: MAX_DECODED_CHUNK_BYTES,
+            })?;
         if bytes > MAX_DECODED_CHUNK_BYTES {
             return Err(ZarrError::ChunkTooLarge {
                 chunk_key: chunk_key.to_string(),
@@ -825,16 +833,17 @@ pub fn decode_string_chunk(
                 };
                 let slen = u32::from_le_bytes(slen_bytes) as usize;
                 pos += 4;
-                let end = pos.checked_add(slen).filter(|&e| e <= buf.len()).ok_or_else(|| {
-                    ZarrError::Codec {
+                let end = pos
+                    .checked_add(slen)
+                    .filter(|&e| e <= buf.len())
+                    .ok_or_else(|| ZarrError::Codec {
                         codec: "vlen-utf8".into(),
                         chunk_key: chunk_key.to_string(),
                         detail: format!(
                             "vlen-utf8 item {i} length {slen} exceeds payload len {}",
                             buf.len()
                         ),
-                    }
-                })?;
+                    })?;
                 if i < valid_elems {
                     let s = std::str::from_utf8(&buf[pos..end]).map_err(|e| ZarrError::Codec {
                         codec: "vlen-utf8".into(),
@@ -948,17 +957,21 @@ pub fn decompress_lz4(src: &[u8], expected: usize, chunk_key: &str) -> Result<Ve
         });
     }
     let mut out = Vec::new();
-    out.try_reserve_exact(declared).map_err(|e| ZarrError::Codec {
-        codec: "lz4".into(),
-        chunk_key: chunk_key.into(),
-        detail: e.to_string(),
-    })?;
+    out.try_reserve_exact(declared)
+        .map_err(|e| ZarrError::Codec {
+            codec: "lz4".into(),
+            chunk_key: chunk_key.into(),
+            detail: e.to_string(),
+        })?;
     decompress_lz4_block(&src[4..], &mut out, declared, chunk_key)?;
     if out.len() != declared {
         return Err(ZarrError::Codec {
             codec: "lz4".into(),
             chunk_key: chunk_key.into(),
-            detail: format!("lz4 decoded {} bytes, header declared {declared}", out.len()),
+            detail: format!(
+                "lz4 decoded {} bytes, header declared {declared}",
+                out.len()
+            ),
         });
     }
     Ok(out)
@@ -1296,16 +1309,23 @@ impl Checksum {
             Self::Fletcher32 => ("fletcher32", hdf5_fletcher32),
         };
         let parts = if matches!(self, Self::Crc32c { prefix: true }) {
-            raw.split_first_chunk::<4>().map(|(head, body)| (body, head))
+            raw.split_first_chunk::<4>()
+                .map(|(head, body)| (body, head))
         } else {
             raw.split_last_chunk::<4>()
         };
-        let err = |detail| ZarrError::Codec { codec: name.into(), chunk_key: key.into(), detail };
+        let err = |detail| ZarrError::Codec {
+            codec: name.into(),
+            chunk_key: key.into(),
+            detail,
+        };
         let (body, checksum) = parts.ok_or_else(|| err(format!("truncated {name} payload")))?;
         let expected = u32::from_le_bytes(*checksum);
         let actual = compute(body);
         if expected != actual {
-            return Err(err(format!("{name} mismatch (expected 0x{expected:08x}, got 0x{actual:08x})")));
+            return Err(err(format!(
+                "{name} mismatch (expected 0x{expected:08x}, got 0x{actual:08x})"
+            )));
         }
         Ok(body)
     }
@@ -1375,8 +1395,7 @@ impl PlaneSlicePlan {
             return Ok(None);
         }
 
-        let (logical_bytes, stages) =
-            resolve_stage_plan(meta, chunk_shape, codecs, chunk_key)?;
+        let (logical_bytes, stages) = resolve_stage_plan(meta, chunk_shape, codecs, chunk_key)?;
         let rank = chunk_shape.len();
         if y_axis >= rank || x_axis >= rank || y_axis == x_axis {
             return Ok(None);
@@ -1469,7 +1488,8 @@ impl PlaneSlicePlan {
             return Ok(None);
         }
 
-        let swap_from = bytes_endian.filter(|&endian| dtype.component_bytes() > 1 && endian != native_endian());
+        let swap_from =
+            bytes_endian.filter(|&endian| dtype.component_bytes() > 1 && endian != native_endian());
 
         Ok(Some(Self {
             outer_checksums,
@@ -1635,11 +1655,18 @@ impl PlaneSlicePlan {
                 if full_compressed_len != self.wire_total_bytes as u64 || prefix.len() < end_bytes {
                     return Ok(None);
                 }
-                Ok(Some(self.gather_plane_bytes(prefix, self.base_bytes).into_owned()))
+                Ok(Some(
+                    self.gather_plane_bytes(prefix, self.base_bytes)
+                        .into_owned(),
+                ))
             }
             Some(Compressor::Zstd) => {
                 let mut decoded = vec![0u8; end_bytes];
-                match cogzilla_codec::zstd_prefix_into(prefix, &mut decoded, Some(self.wire_total_bytes)) {
+                match cogzilla_codec::zstd_prefix_into(
+                    prefix,
+                    &mut decoded,
+                    Some(self.wire_total_bytes),
+                ) {
                     Ok(Some(n)) if n == end_bytes => {
                         let plane_len = self.ch * self.cw * self.elem_size;
                         if self.base_bytes == 0
@@ -1648,11 +1675,18 @@ impl PlaneSlicePlan {
                             && end_bytes == plane_len
                         {
                             if let Some(endian) = self.swap_from {
-                                convert_endian_to_native(&mut decoded, self.dtype.component_bytes(), endian);
+                                convert_endian_to_native(
+                                    &mut decoded,
+                                    self.dtype.component_bytes(),
+                                    endian,
+                                );
                             }
                             Ok(Some(decoded))
                         } else {
-                            Ok(Some(self.gather_plane_bytes(&decoded, self.base_bytes).into_owned()))
+                            Ok(Some(
+                                self.gather_plane_bytes(&decoded, self.base_bytes)
+                                    .into_owned(),
+                            ))
                         }
                     }
                     Ok(_) => Ok(None),
@@ -1689,7 +1723,8 @@ impl PlaneSlicePlan {
                     return Ok(None);
                 }
                 let j_start = self.base_bytes / bsize;
-                let j_end = ((end_bytes.saturating_sub(1)) / bsize).min(dec.nblocks().saturating_sub(1));
+                let j_end =
+                    ((end_bytes.saturating_sub(1)) / bsize).min(dec.nblocks().saturating_sub(1));
                 for j in j_start..=j_end {
                     if !dec.block_available(j) {
                         return Ok(None);
@@ -1732,9 +1767,21 @@ impl PlaneSlicePlan {
 
         let (outer_len, outer_stride, inner_len, inner_stride, outer_is_y) =
             if self.y_stride_bytes >= self.x_stride_bytes {
-                (self.ch, self.y_stride_bytes, self.cw, self.x_stride_bytes, true)
+                (
+                    self.ch,
+                    self.y_stride_bytes,
+                    self.cw,
+                    self.x_stride_bytes,
+                    true,
+                )
             } else {
-                (self.cw, self.x_stride_bytes, self.ch, self.y_stride_bytes, false)
+                (
+                    self.cw,
+                    self.x_stride_bytes,
+                    self.ch,
+                    self.y_stride_bytes,
+                    false,
+                )
             };
         let inner_max_off = inner_len.saturating_sub(1).saturating_mul(inner_stride);
 
@@ -1849,8 +1896,7 @@ impl PlaneSlicePlan {
                         self.stream_blosc_blocks_to_plane_bytes(&dec, chunk_key)?,
                     ));
                 }
-                let decoded =
-                    decompress_blosc(payload, self.wire_total_bytes, chunk_key)?;
+                let decoded = decompress_blosc(payload, self.wire_total_bytes, chunk_key)?;
                 Ok(Cow::Owned(
                     self.gather_plane_bytes(&decoded, self.base_bytes)
                         .into_owned(),

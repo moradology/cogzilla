@@ -6,21 +6,24 @@ mod render;
 use std::future::Future;
 use std::sync::Arc;
 
-use cogzilla_io::{MaybeSend, OpenedCog};
 use crate::ExprProgram;
+use cogzilla_io::{MaybeSend, OpenedCog};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{Affine2D, SampleType};
 use cogzilla_tms::GeoBox;
 use futures_util::future::try_join_all;
 
 use crate::bbox::core::reserve_multi_asset_planes_working_mem;
+pub use crate::bbox::mixed_grid::SlotPlaneParams;
+#[cfg(any(
+    test,
+    all(feature = "zonal", feature = "native-io", not(target_arch = "wasm32"))
+))]
+pub(crate) use crate::bbox::mixed_grid::le_bytes_to_f32_vec;
 use crate::bbox::mixed_grid::{
     AssetSlotSource, cog_native_crs_and_bbox, sample_cog_slot_plane_inner,
 };
 pub(crate) use crate::bbox::mixed_grid::{SlotFootprintParams, crop_2d_f32};
-#[cfg(any(test, all(feature = "zonal", feature = "native-io", not(target_arch = "wasm32"))))]
-pub(crate) use crate::bbox::mixed_grid::le_bytes_to_f32_vec;
-pub use crate::bbox::mixed_grid::SlotPlaneParams;
 use crate::block_store::CogBlockStore;
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
 use crate::cog::{TilerContext, block_in_place_if_multithread};
@@ -28,8 +31,8 @@ use crate::error::TilerError;
 use crate::plan::{BandSelection, ReadOpts};
 use crate::stac::assets::StacRasterAsset;
 
-pub use crate::bbox::mixed_grid::render_mixed_grid_bbox_with_ortho;
 pub use self::render::{render_mixed_raster_bbox_with_ortho, render_multi_asset_bbox_with_ortho};
+pub use crate::bbox::mixed_grid::render_mixed_grid_bbox_with_ortho;
 
 pub(crate) fn f32_planes_to_raster_buffer(
     geobox: GeoBox,
@@ -40,7 +43,10 @@ pub(crate) fn f32_planes_to_raster_buffer(
     let mut alpha = vec![255u8; n];
     let mut all_valid = true;
     for (i, a) in alpha.iter_mut().enumerate() {
-        if planes.iter().any(|p| !p.get(i).copied().unwrap_or(f32::NAN).is_finite()) {
+        if planes
+            .iter()
+            .any(|p| !p.get(i).copied().unwrap_or(f32::NAN).is_finite())
+        {
             *a = 0;
             all_valid = false;
         }
@@ -102,7 +108,12 @@ impl<Z: cogzilla_io::ByteStore> AssetSlotSource for StacRasterAsset<Z> {
                     ));
                 }
                 Ok(crate::zarr::sample_zarr_footprint(
-                    zarr, p.eff_bbox, p.eff_crs, p.w as u32, p.h as u32, p.poly_mask,
+                    zarr,
+                    p.eff_bbox,
+                    p.eff_crs,
+                    p.w as u32,
+                    p.h as u32,
+                    p.poly_mask,
                 ))
             }
             #[cfg(not(feature = "zarr"))]
@@ -265,41 +276,88 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: cogzilla_io::ByteStor
             None
         }
         BandSelection::Indices(indices) => {
-            push_checked_slots(&mut needed_slots, indices, assets.len(), false, "band index")?;
+            push_checked_slots(
+                &mut needed_slots,
+                indices,
+                assets.len(),
+                false,
+                "band index",
+            )?;
             None
         }
         BandSelection::Speckle { bands_1based, .. } => {
-            push_checked_slots(&mut needed_slots, bands_1based, assets.len(), false, "band index")?;
+            push_checked_slots(
+                &mut needed_slots,
+                bands_1based,
+                assets.len(),
+                false,
+                "band index",
+            )?;
             return Err(TilerError::NotImplemented(
                 "BandSelection::Speckle is not supported for mixed-asset STAC read()".into(),
             ));
         }
         BandSelection::Complex { band_1based, .. } => {
-            push_checked_slots(&mut needed_slots, &[*band_1based], assets.len(), false, "band index")?;
+            push_checked_slots(
+                &mut needed_slots,
+                &[*band_1based],
+                assets.len(),
+                false,
+                "band index",
+            )?;
             return Err(TilerError::NotImplemented(
                 "BandSelection::Complex is not supported for mixed-asset STAC read()".into(),
             ));
         }
         BandSelection::ComplexCoherence { bands_1based, .. } => {
-            push_checked_slots(&mut needed_slots, bands_1based, assets.len(), false, "band index")?;
+            push_checked_slots(
+                &mut needed_slots,
+                bands_1based,
+                assets.len(),
+                false,
+                "band index",
+            )?;
             return Err(TilerError::NotImplemented(
-                "BandSelection::ComplexCoherence is not supported for mixed-asset STAC read()".into(),
+                "BandSelection::ComplexCoherence is not supported for mixed-asset STAC read()"
+                    .into(),
             ));
         }
-        BandSelection::Pansharpen { bands_1based, band_count, .. } => {
+        BandSelection::Pansharpen {
+            bands_1based,
+            band_count,
+            ..
+        } => {
             let cnt = (*band_count as usize).min(5);
-            push_checked_slots(&mut needed_slots, &bands_1based[..cnt], assets.len(), false, "band index")?;
+            push_checked_slots(
+                &mut needed_slots,
+                &bands_1based[..cnt],
+                assets.len(),
+                false,
+                "band index",
+            )?;
             return Err(TilerError::NotImplemented(
                 "BandSelection::Pansharpen is not supported for mixed-asset STAC read()".into(),
             ));
         }
         BandSelection::Expr(prog) => {
-            push_checked_slots(&mut needed_slots, &prog.used_bands, assets.len(), true, "expression band")?;
+            push_checked_slots(
+                &mut needed_slots,
+                &prog.used_bands,
+                assets.len(),
+                true,
+                "expression band",
+            )?;
             Some(vec![prog.clone()])
         }
         BandSelection::ExprMulti(exprs) => {
             for prog in exprs {
-                push_checked_slots(&mut needed_slots, &prog.used_bands, assets.len(), true, "expression band")?;
+                push_checked_slots(
+                    &mut needed_slots,
+                    &prog.used_bands,
+                    assets.len(),
+                    true,
+                    "expression band",
+                )?;
             }
             Some(exprs.clone())
         }
@@ -322,12 +380,8 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: cogzilla_io::ByteStor
     // Reserve aggregate working memory once at the request level before concurrent per-asset
     // sub-renders so oversized multi-asset requests fail fast with `TooLarge` (413) instead of
     // self-contending into retryable `Busy` (503) (#1759).
-    let _req_lease = reserve_multi_asset_planes_working_mem(
-        &ctx.working_mem,
-        w,
-        h,
-        needed_slots.len(),
-    )?;
+    let _req_lease =
+        reserve_multi_asset_planes_working_mem(&ctx.working_mem, w, h, needed_slots.len())?;
 
     let work_crs = &work_geobox.crs;
     let sample_futs = needed_slots.iter().map(|&slot| {
@@ -411,7 +465,11 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: cogzilla_io::ByteStor
                 let p = block_in_place_if_multithread(n >= 65_536, || {
                     eval_expr_on_planes(prog, &full_slices, n)
                 })?;
-                if halo > 0 { crop_2d_f32(&p, w, halo, dst_w, dst_h) } else { p }
+                if halo > 0 {
+                    crop_2d_f32(&p, w, halo, dst_w, dst_h)
+                } else {
+                    p
+                }
             };
             if let Some(ref mask_band) = mask_style
                 && (prog.used_bands.is_empty() || prog.contains_where())
@@ -465,7 +523,11 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: cogzilla_io::ByteStor
         (out_p, metas)
     };
 
-    Ok(f32_planes_to_raster_buffer(geobox.clone(), out_planes, band_meta))
+    Ok(f32_planes_to_raster_buffer(
+        geobox.clone(),
+        out_planes,
+        band_meta,
+    ))
 }
 
 #[cfg(test)]

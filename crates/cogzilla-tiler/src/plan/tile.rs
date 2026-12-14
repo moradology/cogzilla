@@ -228,7 +228,12 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
                 )));
             };
             // GeoKey-width code for resample resolution; non-16-bit codes never match a GeoKey.
-            (m.matrix_width, m.matrix_height, u16::try_from(tms_def.epsg).unwrap_or(0), m.tile_width)
+            (
+                m.matrix_width,
+                m.matrix_height,
+                u16::try_from(tms_def.epsg).unwrap_or(0),
+                m.tile_width,
+            )
         } else {
             if tile.z > 30 {
                 return Err(TilerError::NotFound(format!(
@@ -260,7 +265,12 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
     let bq = &q.style;
     let changes_layout = q.pixel_selection.by_last_band() || q.pixel_selection == Selection::Count;
     let style = if changes_layout {
-        crate::style::resolve::build_selection_read_style(bq, eff_default_bands, sample_type, q.pixel_selection)?
+        crate::style::resolve::build_selection_read_style(
+            bq,
+            eff_default_bands,
+            sample_type,
+            q.pixel_selection,
+        )?
     } else {
         build_render_style(bq, eff_default_bands, sample_type)?
     };
@@ -281,13 +291,8 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         has_asset_exprs: q.has_asset_exprs,
         default_bands: eff_default_bands,
     };
-    let style = maybe_upgrade_multiband_default(
-        style,
-        format,
-        content_type,
-        mb_hints,
-        eff_default_bands,
-    );
+    let style =
+        maybe_upgrade_multiband_default(style, format, content_type, mb_hints, eff_default_bands);
     let style = if typed_arrays && !changes_layout {
         keep_algorithm_bands(style, format, content_type, &alg_hints)
     } else {
@@ -342,11 +347,19 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
     );
     let style = if q.colormap_2d.is_some() {
-        bivariate_style(style, bq.bidx.is_empty() && bq.expr_raw.is_none(), eff_default_bands, numeric)?
+        bivariate_style(
+            style,
+            bq.bidx.is_empty() && bq.expr_raw.is_none(),
+            eff_default_bands,
+            numeric,
+        )?
     } else {
         style
     };
-    let vector_field = bq.algorithm.and_then(crate::algorithms::vector_field_algorithm).is_some();
+    let vector_field = bq
+        .algorithm
+        .and_then(crate::algorithms::vector_field_algorithm)
+        .is_some();
     if vector_field && !q.vector_field {
         return Err(TilerError::BadRequest(format!(
             "algorithm '{}' is only supported on /cog, /stac, and /zarr tiles and /zarr/bbox",
@@ -355,15 +368,13 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
     }
     if !changes_layout && !numeric && q.colormap_2d.is_none() && !vector_field {
         match style {
-            RenderStyle::MultiBand { .. } =>
-            {
+            RenderStyle::MultiBand { .. } => {
                 return Err(TilerError::BadRequest(
                     "multi-band bidx (2 or 4..=15 bands) is only supported for .tif, .npy, or .f32 output"
                         .into(),
                 ));
             }
-            RenderStyle::ExprMulti { ref progs } =>
-            {
+            RenderStyle::ExprMulti { ref progs } => {
                 return Err(TilerError::BadRequest(format!(
                     "unsupported expression count {} for visual image output (expected 1 or 3; use .tif, .npy, or .f32)",
                     progs.len()
@@ -424,12 +435,16 @@ fn bivariate_style(
     numeric: bool,
 ) -> Result<RenderStyle, TilerError> {
     if numeric {
-        return Err(TilerError::BadRequest("colormap_2d requires .png, .webp, or .jpg output".into()));
+        return Err(TilerError::BadRequest(
+            "colormap_2d requires .png, .webp, or .jpg output".into(),
+        ));
     }
     match style {
         RenderStyle::MultiBand { ref bands_1based } if bands_1based.len() == 2 => Ok(style),
         RenderStyle::ExprMulti { ref progs } if progs.len() == 2 => Ok(style),
-        _ if default_selection && default_bands == 2 => Ok(RenderStyle::MultiBand { bands_1based: vec![1, 2] }),
+        _ if default_selection && default_bands == 2 => Ok(RenderStyle::MultiBand {
+            bands_1based: vec![1, 2],
+        }),
         _ => Err(TilerError::BadRequest(
             "colormap_2d requires exactly 2 channels (bidx=a&bidx=b or expression=a;b)".into(),
         )),

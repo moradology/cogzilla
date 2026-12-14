@@ -19,20 +19,23 @@ use crate::cog::{TileDispatch, TilerContext};
 use crate::encode::raster_content_type;
 use crate::error::TilerError;
 use crate::ortho::{OrthoOptions, cog_web_mercator_zoom_range_with_ortho};
-use crate::plan::{
-    BandSelection, DatasetInfo, EncodedOutput, PointOpts,
-    PointResult, ReadOpts, RenderPath, RenderPlan, RenderStyle,
-};
 #[cfg(test)]
 use crate::plan::TilerOutputFormat;
+use crate::plan::{
+    BandSelection, DatasetInfo, EncodedOutput, PointOpts, PointResult, ReadOpts, RenderPath,
+    RenderPlan, RenderStyle,
+};
 use crate::point_batch::sample_single_cog_point;
 use crate::reader::DatasetReader;
-#[cfg(feature = "zonal")]
-use crate::{plan::{DatasetStatistics, DatasetStatsOpts}, reader::json_to_band_stats};
 #[cfg(feature = "zonal")]
 use crate::statistics::compute_statistics_with_options_and_ortho;
 #[cfg(all(feature = "vector", not(target_arch = "wasm32")))]
 use crate::vector::sample_cog_scalar_values_with_ortho;
+#[cfg(feature = "zonal")]
+use crate::{
+    plan::{DatasetStatistics, DatasetStatsOpts},
+    reader::json_to_band_stats,
+};
 
 /// Cheaply cloneable COG dataset reader backed by any [`CogBlockStore`] (`CogStore`,
 /// `MemoryByteStore`, `FetchByteStore`, `CogSource`).
@@ -74,10 +77,18 @@ impl<S: CogBlockStore> CogReader<S> {
         let nodata = normalize_nodata_override(&cog, plan.nodata_override);
         let rpc = crate::ortho::resolve_cog_rpc(&cog, &plan.ortho)?;
         if crate::plan::XyzFastPathCheck::from_plan(
-            plan, OutputFormat::RawRgba, geobox.width, nodata.is_some(), false,
-        ).can_use_fast_path() && let Some(tile) = grid.webmercator_xyz() {
+            plan,
+            OutputFormat::RawRgba,
+            geobox.width,
+            nodata.is_some(),
+            false,
+        )
+        .can_use_fast_path()
+            && let Some(tile) = grid.webmercator_xyz()
+        {
             if let Some(rpc) = rpc {
-                let (rx, ry) = cogzilla_proj::target_resolution_for_tile(&CrsModel::WGS84, tile, geobox.width);
+                let (rx, ry) =
+                    cogzilla_proj::target_resolution_for_tile(&CrsModel::WGS84, tile, geobox.width);
                 return Ok(crate::ortho::select_rpc_ifd(&cog.index, &rpc.model, rx, ry));
             }
             let crs = self.ctx.get_or_build_crs_arc(&cog)?;
@@ -86,8 +97,15 @@ impl<S: CogBlockStore> CogReader<S> {
         }
         let bbox = crate::geo::normalize_render_bbox(grid.envelope(), &geobox.crs)?;
         let (_, ifd, ..) = crate::bbox::select_ifd_for_bbox_with_affine(
-            &self.ctx, &cog, bbox, grid.general_affine(), &geobox.crs, false,
-            geobox.width as usize, geobox.height as usize, rpc.as_ref(),
+            &self.ctx,
+            &cog,
+            bbox,
+            grid.general_affine(),
+            &geobox.crs,
+            false,
+            geobox.width as usize,
+            geobox.height as usize,
+            rpc.as_ref(),
         )?;
         Ok(ifd)
     }
@@ -243,10 +261,7 @@ async fn try_auto_jpeg_passthrough_inner<S: CogBlockStore>(
 /// override is redundant and normalized to `None` so fused/passthrough/single-block fast paths
 /// remain enabled.
 #[inline]
-pub(crate) fn normalize_nodata_override(
-    cog: &OpenedCog,
-    override_nd: Option<f64>,
-) -> Option<f64> {
+pub(crate) fn normalize_nodata_override(cog: &OpenedCog, override_nd: Option<f64>) -> Option<f64> {
     let nd = override_nd?;
     let same = match cog.index.nodata_f64.or(cog.index.nodata.map(f64::from)) {
         Some(own) => own == nd || (own.is_nan() && nd.is_nan()),
@@ -280,7 +295,6 @@ pub(crate) fn match_webmercator_xyz_tile(geobox: &GeoBox) -> Option<TileCoord> {
         .and_then(|g| g.webmercator_xyz())
 }
 
-
 /// Derive a [`RasterMask`] from a contiguous CHW `f32` slab (`AlphaU8` allocated lazily only when
 /// at least one pixel is non-finite across all bands; `AllValid` allocates zero bytes).
 pub(crate) fn derive_slab_finite_mask(
@@ -292,9 +306,7 @@ pub(crate) fn derive_slab_finite_mask(
     if !return_mask || bands == 0 {
         return RasterMask::AllValid;
     }
-    let pixel_valid = |px: usize| -> bool {
-        (0..bands).any(|b| slab[b * pixels + px].is_finite())
-    };
+    let pixel_valid = |px: usize| -> bool { (0..bands).any(|b| slab[b * pixels + px].is_finite()) };
     for px in 0..pixels {
         if !pixel_valid(px) {
             let mut alpha = vec![255u8; pixels];
@@ -429,10 +441,16 @@ fn band_slice_to_stats_acc(
         BandSlice::ComplexF32(s) => collect_f32!(s.len(), s.iter().map(|&[r, i]| r.hypot(i))),
         BandSlice::ComplexF64(s) => collect_f64!(s.len(), s.iter().map(|&[r, i]| r.hypot(i))),
         BandSlice::ComplexF32Planar { re, im } => {
-            collect_f32!(re.len(), re.iter().zip(im.iter()).map(|(&r, &i)| r.hypot(i)))
+            collect_f32!(
+                re.len(),
+                re.iter().zip(im.iter()).map(|(&r, &i)| r.hypot(i))
+            )
         }
         BandSlice::ComplexF64Planar { re, im } => {
-            collect_f64!(re.len(), re.iter().zip(im.iter()).map(|(&r, &i)| r.hypot(i)))
+            collect_f64!(
+                re.len(),
+                re.iter().zip(im.iter()).map(|(&r, &i)| r.hypot(i))
+            )
         }
     }
 }
@@ -593,14 +611,9 @@ pub(crate) async fn render_cog_slice_with_receipt<S: CogBlockStore>(
         }
         ValidatedProduct::AutoVisual => {
             if mode == CogRenderMode::Single
-                && let Some(out) = try_auto_jpeg_passthrough_inner(
-                    ctx,
-                    &cogs[0],
-                    &geobox,
-                    plan,
-                    effective_nodata,
-                )
-                .await?
+                && let Some(out) =
+                    try_auto_jpeg_passthrough_inner(ctx, &cogs[0], &geobox, plan, effective_nodata)
+                        .await?
             {
                 return Ok((out, crate::dispatch::ExecutionReceipt::passthrough()));
             }
@@ -655,7 +668,10 @@ pub(crate) async fn render_cog_slice_with_receipt<S: CogBlockStore>(
                             &plan.ortho,
                         )
                         .await?;
-                    (bytes, crate::dispatch::ExecutionReceipt::from_render_path(path))
+                    (
+                        bytes,
+                        crate::dispatch::ExecutionReceipt::from_render_path(path),
+                    )
                 }
             };
             return Ok((
@@ -716,39 +732,39 @@ pub(crate) async fn render_cog_vector<S: CogBlockStore>(
     }
     #[cfg(feature = "vector")]
     {
-    let Some(vector) = crate::vector::extract_vector_spec(plan) else {
-        unreachable!("ValidatedProduct::Vector* guarantees RenderStyle::Vector");
-    };
-    let band_req = match vector.math {
-        Some(prog) => RenderStyle::ExprVm {
-            prog: prog.clone(),
-            rescale: (0.0, 1.0),
-            colormap: ColormapName::Grayscale,
-        },
-        None => RenderStyle::SingleBand {
-            band_1based: vector.band_1based,
-            rescale: (0.0, 1.0),
-            colormap: ColormapName::Grayscale,
-        },
-    };
-    let sample_geobox = vector.sample_geobox(geobox)?;
-    let grid_vals = sample_cog_scalar_values_with_ortho(
-        ctx,
-        cogs,
-        &crate::vector::CogScalarGridRequest {
-            render_bbox: sample_geobox.bounds(),
-            grid_crs: &sample_geobox.crs,
-            width: sample_geobox.width,
-            height: sample_geobox.height,
-            bands: &band_req,
-            resample: plan.resample,
-            nodata_override,
-            unscale: plan.unscale,
-            ortho: &plan.ortho,
-        },
-    )
-    .await?;
-    vector.encode(grid_vals, geobox, tile_bbox, &sample_geobox, None)
+        let Some(vector) = crate::vector::extract_vector_spec(plan) else {
+            unreachable!("ValidatedProduct::Vector* guarantees RenderStyle::Vector");
+        };
+        let band_req = match vector.math {
+            Some(prog) => RenderStyle::ExprVm {
+                prog: prog.clone(),
+                rescale: (0.0, 1.0),
+                colormap: ColormapName::Grayscale,
+            },
+            None => RenderStyle::SingleBand {
+                band_1based: vector.band_1based,
+                rescale: (0.0, 1.0),
+                colormap: ColormapName::Grayscale,
+            },
+        };
+        let sample_geobox = vector.sample_geobox(geobox)?;
+        let grid_vals = sample_cog_scalar_values_with_ortho(
+            ctx,
+            cogs,
+            &crate::vector::CogScalarGridRequest {
+                render_bbox: sample_geobox.bounds(),
+                grid_crs: &sample_geobox.crs,
+                width: sample_geobox.width,
+                height: sample_geobox.height,
+                bands: &band_req,
+                resample: plan.resample,
+                nodata_override,
+                unscale: plan.unscale,
+                ortho: &plan.ortho,
+            },
+        )
+        .await?;
+        vector.encode(grid_vals, geobox, tile_bbox, &sample_geobox, None)
     }
 }
 
@@ -953,30 +969,29 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 });
             }
 
-            let (slab, _) =
-                crate::bbox::core::render_same_grid_bbox_to_slab_with_ortho_and_affine(
-                    &ctx,
-                    std::slice::from_ref(&cog),
-                    &crate::bbox::BboxRenderRequest {
-                        bbox,
-                        dst_crs: &geobox.crs,
-                        native_preview: false,
-                        width: w,
-                        height: h,
-                        poly_mask: None,
-                        style: &style,
-                        resample: opts.resample,
-                        format: OutputFormat::RawF32,
-                        nodata_override: nodata_f32,
-                        custom_lut: None,
-                        color_formula: None,
-                        return_mask: opts.return_mask,
-                        unscale: opts.unscale,
-                        ortho: &opts.ortho,
-                    },
-                    dst_affine,
-                )
-                .await?;
+            let (slab, _) = crate::bbox::core::render_same_grid_bbox_to_slab_with_ortho_and_affine(
+                &ctx,
+                std::slice::from_ref(&cog),
+                &crate::bbox::BboxRenderRequest {
+                    bbox,
+                    dst_crs: &geobox.crs,
+                    native_preview: false,
+                    width: w,
+                    height: h,
+                    poly_mask: None,
+                    style: &style,
+                    resample: opts.resample,
+                    format: OutputFormat::RawF32,
+                    nodata_override: nodata_f32,
+                    custom_lut: None,
+                    color_formula: None,
+                    return_mask: opts.return_mask,
+                    unscale: opts.unscale,
+                    ortho: &opts.ortho,
+                },
+                dst_affine,
+            )
+            .await?;
 
             let expected_vals = out_bands.saturating_mul(pixels);
             if slab.len() != expected_vals {
@@ -1016,7 +1031,11 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         }
     }
 
-    async fn render_target(&self, target: &crate::plan::Target, plan: &RenderPlan) -> Result<EncodedOutput, TilerError> {
+    async fn render_target(
+        &self,
+        target: &crate::plan::Target,
+        plan: &RenderPlan,
+    ) -> Result<EncodedOutput, TilerError> {
         // Resolve preview extent with the plan's RPC/DEM options so it matches the render.
         let geobox = target.geobox(|| self.info_with_ortho(&plan.ortho))?;
         self.render(&geobox, plan).await
@@ -1067,9 +1086,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         let cog = Arc::clone(&self.cog);
         let opts = opts.clone();
         async move {
-            let cog = ctx
-                .store
-                .with_nodata(&cog, opts.nodata_override);
+            let cog = ctx.store.with_nodata(&cog, opts.nodata_override);
             let json = compute_statistics_with_options_and_ortho(
                 &ctx,
                 &cog,

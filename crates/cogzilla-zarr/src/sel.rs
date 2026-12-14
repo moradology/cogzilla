@@ -44,7 +44,9 @@ impl CoordValues {
             CoordValues::Numeric(v) => Some(v.clone()),
             CoordValues::Int64(v) => Some(v.iter().map(|&x| x as f64).collect()),
             CoordValues::Uint64(v) => Some(v.iter().map(|&x| x as f64).collect()),
-            Self::MaskedInteger(v) => Some(v.iter().map(|n| n.map_or(f64::NAN, |n| n as f64)).collect()),
+            Self::MaskedInteger(v) => {
+                Some(v.iter().map(|n| n.map_or(f64::NAN, |n| n as f64)).collect())
+            }
             CoordValues::String(_) => None,
         }
     }
@@ -299,7 +301,10 @@ impl CfTimeUnits {
         let mm = (sec_of_day % 3600) / 60;
         let ss = sec_of_day % 60;
         let sign = if y < 0 { "-" } else { "" };
-        let mut label = format!("{sign}{:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}", y.unsigned_abs());
+        let mut label = format!(
+            "{sign}{:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}",
+            y.unsigned_abs()
+        );
         if fraction > 0.0 {
             label.push_str(fraction.to_string().trim_start_matches('0'));
         }
@@ -335,7 +340,8 @@ impl CfTimeUnits {
         let fraction = (seconds - sec_floor_f) + self.ref_fraction;
         let frac_carry = fraction.floor() as i64;
         let fraction = fraction.fract();
-        let total_secs = i128::from(sec_floor) + i128::from(self.ref_sec_of_day) + i128::from(frac_carry);
+        let total_secs =
+            i128::from(sec_floor) + i128::from(self.ref_sec_of_day) + i128::from(frac_carry);
         self.format_decoded_secs(total_secs, fraction)
     }
 
@@ -366,9 +372,15 @@ pub fn resolve_sel_indices_values(
         CoordValues::Int64(vals) => resolve_sel_indices_int(spec, vals, cf_time),
         CoordValues::Uint64(vals) => resolve_sel_indices_int(spec, vals, cf_time),
         CoordValues::MaskedInteger(vals) => {
-            let (indices, numbers): (Vec<_>, Vec<_>) =
-                vals.iter().enumerate().filter_map(|(i, v)| v.map(|n| (i, n))).unzip();
-            Ok(resolve_sel_indices_int(spec, &numbers, cf_time)?.into_iter().map(|i| indices[i]).collect())
+            let (indices, numbers): (Vec<_>, Vec<_>) = vals
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| v.map(|n| (i, n)))
+                .unzip();
+            Ok(resolve_sel_indices_int(spec, &numbers, cf_time)?
+                .into_iter()
+                .map(|i| indices[i])
+                .collect())
         }
         CoordValues::String(strs) => {
             if strs.is_empty() {
@@ -462,7 +474,9 @@ impl IntCoord for i128 {
         self.abs_diff(other)
     }
     fn exact_from_f64(v: f64) -> Option<Self> {
-        i64::exact_from_f64(v).map(i128::from).or_else(|| u64::exact_from_f64(v).map(i128::from))
+        i64::exact_from_f64(v)
+            .map(i128::from)
+            .or_else(|| u64::exact_from_f64(v).map(i128::from))
     }
     fn to_f64(self) -> f64 {
         self as f64
@@ -665,11 +679,7 @@ pub fn resolve_sel_indices(
                 .iter()
                 .enumerate()
                 .filter(|&(_, &v)| v.is_finite() && (v - target).abs() <= coord_tol(v, target))
-                .min_by(|(_, a), (_, b)| {
-                    (*a - target)
-                        .abs()
-                        .total_cmp(&(*b - target).abs())
-                })
+                .min_by(|(_, a), (_, b)| (*a - target).abs().total_cmp(&(*b - target).abs()))
                 .map(|(i, _)| i)
         };
 
@@ -759,7 +769,10 @@ pub fn resolve_sel_range_indices(
     let raw = spec.values[0].as_str();
     let Some((start_raw, end_raw)) = raw.split_once("..") else {
         return Err(ZarrError::InvalidSel {
-            detail: format!("expected 'start..end' range on dimension {:?}, got {raw:?}", spec.dim),
+            detail: format!(
+                "expected 'start..end' range on dimension {:?}, got {raw:?}",
+                spec.dim
+            ),
         });
     };
     let start_s = start_raw.trim();
@@ -798,11 +811,22 @@ pub fn resolve_sel_range_indices(
         }
     };
 
-    let lo = if start_s.is_empty() { f64::NEG_INFINITY } else { parse_bound(start_s)? };
-    let hi = if end_s.is_empty() { f64::INFINITY } else { parse_bound(end_s)? };
+    let lo = if start_s.is_empty() {
+        f64::NEG_INFINITY
+    } else {
+        parse_bound(start_s)?
+    };
+    let hi = if end_s.is_empty() {
+        f64::INFINITY
+    } else {
+        parse_bound(end_s)?
+    };
     if lo > hi {
         return Err(ZarrError::InvalidSel {
-            detail: format!("range start {start_s:?} must be <= end {end_s:?} on dimension {:?}", spec.dim),
+            detail: format!(
+                "range start {start_s:?} must be <= end {end_s:?} on dimension {:?}",
+                spec.dim
+            ),
         });
     }
 
@@ -874,9 +898,10 @@ fn split_since(units: &str) -> Option<(&str, &str)> {
 fn parse_iso_datetime(s: &str) -> Result<SimpleDateTime, ZarrError> {
     use cogzilla_raster::datetime::{CivilParseOptions, parse_civil_fields};
     // Calendar-agnostic: `2000-02-30` is valid in `360_day`; calendar checks live in `date_to_days`.
-    let f = parse_civil_fields(s, CivilParseOptions::LENIENT).map_err(|e| ZarrError::InvalidSel {
-        detail: format!("{} in {s:?}", e.describe()),
-    })?;
+    let f =
+        parse_civil_fields(s, CivilParseOptions::LENIENT).map_err(|e| ZarrError::InvalidSel {
+            detail: format!("{} in {s:?}", e.describe()),
+        })?;
     Ok(SimpleDateTime {
         year: f.year as i32,
         month: f.month,
@@ -890,7 +915,8 @@ fn parse_iso_datetime(s: &str) -> Result<SimpleDateTime, ZarrError> {
 }
 
 const NOLEAP_MONTH_STARTS: [i64; 13] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365];
-const ALLLEAP_MONTH_STARTS: [i64; 13] = [0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335, 366];
+const ALLLEAP_MONTH_STARTS: [i64; 13] =
+    [0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335, 366];
 
 const JULIAN_EPOCH: i64 = 719_530; // Days from Julian 0000-01-01 to Gregorian 1970-01-01.
 
@@ -902,17 +928,27 @@ fn date_to_days(y: i32, m: u32, d: u32, cal: CfCalendar) -> Result<i64, ZarrErro
     }
     match cal {
         CfCalendar::Standard if (y, m, d) < (1582, 10, 15) => {
-            let starts = if y % 4 == 0 { ALLLEAP_MONTH_STARTS } else { NOLEAP_MONTH_STARTS };
+            let starts = if y % 4 == 0 {
+                ALLLEAP_MONTH_STARTS
+            } else {
+                NOLEAP_MONTH_STARTS
+            };
             if y < 0
                 || (y, m, d) > (1582, 10, 4)
                 || d == 0
                 || i64::from(d) > starts[m as usize] - starts[m as usize - 1]
             {
-                return Err(ZarrError::InvalidSel { detail: format!("invalid standard calendar date {y}-{m}-{d}") });
+                return Err(ZarrError::InvalidSel {
+                    detail: format!("invalid standard calendar date {y}-{m}-{d}"),
+                });
             }
             // Julian years in four-year cycles, with day zero aligned to the Unix epoch.
             let y = i64::from(y);
-            Ok(365 * y + (y + 3).div_euclid(4) + starts[m as usize - 1] + i64::from(d) - 1 - JULIAN_EPOCH)
+            Ok(
+                365 * y + (y + 3).div_euclid(4) + starts[m as usize - 1] + i64::from(d)
+                    - 1
+                    - JULIAN_EPOCH,
+            )
         }
         CfCalendar::Standard | CfCalendar::ProlepticGregorian => {
             if cogzilla_raster::datetime::checked_civil_date(i64::from(y), m, d).is_none() {
@@ -920,10 +956,15 @@ fn date_to_days(y: i32, m: u32, d: u32, cal: CfCalendar) -> Result<i64, ZarrErro
                     detail: format!("day {d} invalid for {y:04}-{m:02} in {cal:?} calendar"),
                 });
             }
-            Ok(cogzilla_raster::datetime::days_from_civil(i64::from(y), m, d))
+            Ok(cogzilla_raster::datetime::days_from_civil(
+                i64::from(y),
+                m,
+                d,
+            ))
         }
         CfCalendar::NoLeap => {
-            let max_d = (NOLEAP_MONTH_STARTS[m as usize] - NOLEAP_MONTH_STARTS[(m - 1) as usize]) as u32;
+            let max_d =
+                (NOLEAP_MONTH_STARTS[m as usize] - NOLEAP_MONTH_STARTS[(m - 1) as usize]) as u32;
             if d == 0 || d > max_d {
                 return Err(ZarrError::InvalidSel {
                     detail: format!("day {d} invalid for {y:04}-{m:02} in noleap calendar"),
@@ -932,7 +973,8 @@ fn date_to_days(y: i32, m: u32, d: u32, cal: CfCalendar) -> Result<i64, ZarrErro
             Ok((y as i64) * 365 + NOLEAP_MONTH_STARTS[(m - 1) as usize] + (d as i64 - 1))
         }
         CfCalendar::AllLeap => {
-            let max_d = (ALLLEAP_MONTH_STARTS[m as usize] - ALLLEAP_MONTH_STARTS[(m - 1) as usize]) as u32;
+            let max_d =
+                (ALLLEAP_MONTH_STARTS[m as usize] - ALLLEAP_MONTH_STARTS[(m - 1) as usize]) as u32;
             if d == 0 || d > max_d {
                 return Err(ZarrError::InvalidSel {
                     detail: format!("day {d} invalid for {y:04}-{m:02} in all_leap calendar"),
@@ -961,8 +1003,16 @@ fn days_to_date(days: i64, cal: CfCalendar) -> Option<(i32, u32, u32)> {
                 .checked_mul(4)?
                 .checked_add((cycle_day - 1).max(0) / 365)?;
             let year = i32::try_from(year).ok()?;
-            let doy = if cycle_day < 366 { cycle_day } else { (cycle_day - 366) % 365 };
-            let starts = if cycle_day < 366 { ALLLEAP_MONTH_STARTS } else { NOLEAP_MONTH_STARTS };
+            let doy = if cycle_day < 366 {
+                cycle_day
+            } else {
+                (cycle_day - 366) % 365
+            };
+            let starts = if cycle_day < 366 {
+                ALLLEAP_MONTH_STARTS
+            } else {
+                NOLEAP_MONTH_STARTS
+            };
             let m = starts.partition_point(|&s| s <= doy);
             Some((year, m as u32, (doy - starts[m - 1] + 1) as u32))
         }

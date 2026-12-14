@@ -3,24 +3,24 @@
 
 use std::sync::Arc;
 
-use cogzilla_catalog::catalog::{SceneCatalog, wgs84_bbox_to_3857};
-use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
-use cogzilla_io::OpenedCog;
 use crate::ExprProgram;
+use cogzilla_catalog::catalog::{SceneCatalog, wgs84_bbox_to_3857};
+use cogzilla_catalog::coverage::SampleGrid;
+use cogzilla_io::OpenedCog;
+use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
-use cogzilla_catalog::coverage::SampleGrid;
 use cogzilla_zonal::{PolygonMask, StatsOptions};
 use serde_json::{Map, Value};
 
 use crate::band_stats::compute_f32_band_stats_with_context;
 use crate::bbox::{BboxRenderRequest, render_bbox_with_request};
 use crate::block_store::CogBlockStore;
-use crate::ortho::OrthoOptions;
 use crate::cog::TilerContext;
-use crate::plan::RenderStyle;
 use crate::error::TilerError;
 use crate::mosaic::fold::SceneErrorTracker;
+use crate::ortho::OrthoOptions;
+use crate::plan::RenderStyle;
 use crate::stac::item::{
     EpochFootprintMode, inspect_temporal_window_expr, rewrite_temporal_window_expr,
 };
@@ -91,7 +91,9 @@ pub(crate) async fn query_catalog_window_with_assets_wgs84(
     assets: &[String],
 ) -> Result<Vec<String>, TilerError> {
     validate_temporal_assets(assets)?;
-    let win_grid = (window.selection == Selection::First).then_some(grid).flatten();
+    let win_grid = (window.selection == Selection::First)
+        .then_some(grid)
+        .flatten();
     if assets.is_empty() && wgs84_bbox.is_none() {
         let uris = catalog
             .lookup_bbox_3857_in_datetime(
@@ -115,9 +117,7 @@ pub(crate) async fn query_catalog_window_with_assets_wgs84(
             allow_coverage_pruning: win_grid.is_some(),
             ..Default::default()
         };
-        let scenes = catalog
-            .lookup_scene_uris_3857(&q)
-            .await?;
+        let scenes = catalog.lookup_scene_uris_3857(&q).await?;
         Ok(scenes
             .into_iter()
             .filter_map(|s| s.first_str().map(str::to_owned))
@@ -145,10 +145,9 @@ pub(crate) async fn query_catalog_windows_with_assets_wgs84(
     validate_temporal_assets(assets)?;
     let mut out = Vec::with_capacity(windows.len());
     for w in windows {
-        let urls = query_catalog_window_with_assets_wgs84(
-            catalog, w, bbox_3857, wgs84_bbox, grid, assets,
-        )
-        .await?;
+        let urls =
+            query_catalog_window_with_assets_wgs84(catalog, w, bbox_3857, wgs84_bbox, grid, assets)
+                .await?;
         out.push(urls);
     }
     Ok(out)
@@ -243,7 +242,12 @@ impl SceneStep {
 
 /// Compare missing scores using each scene's own sentinel, including when its
 /// score becomes the incumbent for a later scene with a different nodata tag.
-fn add_temporal_scene(fold: &mut Fold<f64>, samples: impl Iterator<Item = f64>, integer: bool, absent: f64) {
+fn add_temporal_scene(
+    fold: &mut Fold<f64>,
+    samples: impl Iterator<Item = f64>,
+    integer: bool,
+    absent: f64,
+) {
     if fold.method().by_last_band() {
         let pixels = fold.pixels();
         let data_bands = fold.bands() - 1;
@@ -278,7 +282,14 @@ impl<'a> RasterWindowAcc<'a> {
         pixels: usize,
         limits: WindowByteLimits,
     ) -> Self {
-        Self { method, quality_expr, pixels, limits, fold: None, taken: 0 }
+        Self {
+            method,
+            quality_expr,
+            pixels,
+            limits,
+            fold: None,
+            taken: 0,
+        }
     }
 
     pub(crate) fn check_planned_bands(&self, nb: usize) -> Result<(), TilerError> {
@@ -318,11 +329,13 @@ impl<'a> RasterWindowAcc<'a> {
                     self.limits.working,
                     "temporal window tile_size, width, height, or band count",
                 )?;
-                let qe = self.method.accepts_quality_expr().then_some(self.quality_expr).flatten();
-                self.fold.insert(
-                    Fold::try_new(self.method, nb, self.pixels, qe)?
-                        .absent_as(f64::NAN),
-                )
+                let qe = self
+                    .method
+                    .accepts_quality_expr()
+                    .then_some(self.quality_expr)
+                    .flatten();
+                self.fold
+                    .insert(Fold::try_new(self.method, nb, self.pixels, qe)?.absent_as(f64::NAN))
             }
         };
         if fold_ref.bands() != nb {
@@ -337,9 +350,17 @@ impl<'a> RasterWindowAcc<'a> {
             self.limits.held,
             "temporal window scene count, tile_size, or band count",
         )?;
-        let samples = raw.as_chunks::<8>().0.iter().map(|&v| f64::from_le_bytes(v));
+        let samples = raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&v| f64::from_le_bytes(v));
         add_temporal_scene(fold_ref, samples, integer, absent);
-        Ok(if fold_ref.is_done() { SceneStep::Done } else { SceneStep::Added })
+        Ok(if fold_ref.is_done() {
+            SceneStep::Done
+        } else {
+            SceneStep::Added
+        })
     }
 
     pub(crate) fn finish(self) -> Option<Selected<f64>> {
@@ -364,7 +385,11 @@ pub(crate) fn eval_temporal_window_planes(
         let bands = window.as_ref().map_or(fallback_nb, |s| s.bands);
         window_bands.push(bands);
         for b in 0..bands {
-            planes.push(window.as_ref().map(|s| &s.values[b * total_px..(b + 1) * total_px]));
+            planes.push(
+                window
+                    .as_ref()
+                    .map(|s| &s.values[b * total_px..(b + 1) * total_px]),
+            );
         }
     }
     let (rewritten, _, _) = rewrite_temporal_window_expr(expr_raw, &window_bands, asset_names)?;
@@ -375,16 +400,23 @@ pub(crate) fn eval_temporal_window_planes(
         let prog = ExprProgram::compile_with_limit(part, 1024).map_err(|e| {
             TilerError::BadRequest(format!("invalid temporal window expression '{part}': {e}"))
         })?;
-        let inputs = prog.used_bands.iter().map(|&b| {
-            planes.get(usize::from(b) - 1).copied().ok_or_else(|| {
-                TilerError::BadRequest(format!("temporal expression band b{b} out of range"))
+        let inputs = prog
+            .used_bands
+            .iter()
+            .map(|&b| {
+                planes.get(usize::from(b) - 1).copied().ok_or_else(|| {
+                    TilerError::BadRequest(format!("temporal expression band b{b} out of range"))
+                })
             })
-        }).collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
         let mut values = vec![0.0; inputs.len()];
         let allow_nan = prog.contains_where();
         for i in 0..total_px {
             for (value, plane) in values.iter_mut().zip(&inputs) {
-                *value = plane.map(|p| p[i]).filter(|v| v.is_finite()).unwrap_or(f64::NAN);
+                *value = plane
+                    .map(|p| p[i])
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(f64::NAN);
             }
             let result = if allow_nan || values.iter().all(|v| v.is_finite()) {
                 prog.eval_f64(&values) as f32
@@ -394,7 +426,13 @@ pub(crate) fn eval_temporal_window_planes(
             out_vals.push(if result.is_finite() { result } else { f32::NAN });
         }
     }
-    Ok((Selected { bands: rw_parts.len().max(1), values: out_vals }, orig_parts))
+    Ok((
+        Selected {
+            bands: rw_parts.len().max(1),
+            values: out_vals,
+        },
+        orig_parts,
+    ))
 }
 
 pub(crate) struct PointWindowAcc<'a> {
@@ -404,14 +442,20 @@ pub(crate) struct PointWindowAcc<'a> {
 }
 
 impl<'a> PointWindowAcc<'a> {
-    pub(crate) fn new(
-        method: Selection,
-        quality_expr: Option<&'a str>,
-    ) -> Self {
-        Self { method, quality_expr, fold: None }
+    pub(crate) fn new(method: Selection, quality_expr: Option<&'a str>) -> Self {
+        Self {
+            method,
+            quality_expr,
+            fold: None,
+        }
     }
 
-    pub(crate) fn push(&mut self, values: &[f64], integer: bool, absent: f64) -> Result<SceneStep, TilerError> {
+    pub(crate) fn push(
+        &mut self,
+        values: &[f64],
+        integer: bool,
+        absent: f64,
+    ) -> Result<SceneStep, TilerError> {
         let nb = values.len();
         if nb == 0 {
             return Ok(SceneStep::Skipped);
@@ -424,16 +468,22 @@ impl<'a> PointWindowAcc<'a> {
                         "lastbandlow/lastbandhigh pixel_selection requires at least 2 bands".into(),
                     ));
                 }
-                let win_qe = self.quality_expr.filter(|_| self.method.accepts_quality_expr());
-                self.fold.insert(Fold::try_new(self.method, nb, 1, win_qe)?
-                    .absent_as(f64::NAN))
+                let win_qe = self
+                    .quality_expr
+                    .filter(|_| self.method.accepts_quality_expr());
+                self.fold
+                    .insert(Fold::try_new(self.method, nb, 1, win_qe)?.absent_as(f64::NAN))
             }
         };
         if f.bands() != nb {
             return Ok(SceneStep::Skipped);
         }
         add_temporal_scene(f, values.iter().copied(), integer, absent);
-        Ok(if f.is_done() { SceneStep::Done } else { SceneStep::Added })
+        Ok(if f.is_done() {
+            SceneStep::Done
+        } else {
+            SceneStep::Added
+        })
     }
 
     pub(crate) fn finish(self) -> Option<Vec<f64>> {
@@ -473,7 +523,11 @@ pub(crate) fn eval_temporal_window_point(
     let mut band_names = Vec::with_capacity(prog.outputs().len());
     for p in 0..prog.outputs().len() {
         let val = crate::shims::point_eval(&prog, p, &stacked_row);
-        out_vals.push(if val.is_finite() { Value::from(val) } else { Value::Null });
+        out_vals.push(if val.is_finite() {
+            Value::from(val)
+        } else {
+            Value::Null
+        });
         band_names.push(format!("b{}", p + 1));
     }
     if out_vals.iter().all(Value::is_null) && mode == EpochFootprintMode::Intersection {
@@ -593,8 +647,7 @@ pub(crate) async fn composite_temporal_raster_core<S: CogBlockStore>(
                 Fold::<f64>::held_bytes(win.selection, scene_i + 1, planned_scene_nb, total_px);
             let scene_buf = planned_scene_nb.saturating_mul(total_px).saturating_mul(8);
             lease.try_grow_to(
-                retained
-                    .saturating_add(fold.saturating_add(held).saturating_add(scene_buf) as u64),
+                retained.saturating_add(fold.saturating_add(held).saturating_add(scene_buf) as u64),
             )?;
 
             let mut single_bytes: Option<bytes::Bytes> = None;
@@ -604,7 +657,9 @@ pub(crate) async fn composite_temporal_raster_core<S: CogBlockStore>(
             for ((cog, bands_sel), href) in cogs.iter().zip(band_lists).zip(hrefs) {
                 let full = cog.index.full_res();
                 let nb_expected = bands_sel.len();
-                let mut band_req = RenderStyle::MultiBand { bands_1based: bands_sel };
+                let mut band_req = RenderStyle::MultiBand {
+                    bands_1based: bands_sel,
+                };
                 let single = [Arc::clone(cog)];
                 if spec.unscale {
                     apply_unscale(&mut band_req, &single);
@@ -651,7 +706,10 @@ pub(crate) async fn composite_temporal_raster_core<S: CogBlockStore>(
             let absent = crate::mosaic::fold::scene_absent_f64(spec.nodata, &cogs[cogs.len() - 1]);
             let payload = single_bytes.as_deref().unwrap_or(&scene_bytes);
             probe.check()?;
-            if acc.push(payload, absent, scene_integer)?.record(&mut used_assets, w_idx, label) {
+            if acc
+                .push(payload, absent, scene_integer)?
+                .record(&mut used_assets, w_idx, label)
+            {
                 break;
             }
         }
@@ -708,7 +766,11 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
 
     let per_window_budget = opts.max_median_buffer_bytes / windows.len().max(1);
     let limits = WindowByteLimits {
-        working: if !ctx.working_mem_configured { per_window_budget } else { usize::MAX },
+        working: if !ctx.working_mem_configured {
+            per_window_budget
+        } else {
+            usize::MAX
+        },
         held: per_window_budget,
     };
     let core_windows: Vec<TemporalRasterWindow<'_>> = windows
@@ -915,7 +977,11 @@ pub fn compute_temporal_feature_stats(
                 .get(b)
                 .map(String::as_str)
                 .unwrap_or(keys[b].as_str());
-            (keys[b].as_str(), desc, &selected.values[b * n_px..(b + 1) * n_px])
+            (
+                keys[b].as_str(),
+                desc,
+                &selected.values[b * n_px..(b + 1) * n_px],
+            )
         })
         .collect();
     Ok(cogzilla_zonal::compute_exact_grid_polygon_stats_in_crs(
@@ -978,8 +1044,7 @@ pub async fn prepare_temporal_tile_plan(
             "invalid zoom level z={z} (expected 0..=30)"
         )));
     }
-    let tms_def = cogzilla_tms::lookup_tms(tms)
-        .ok_or_else(|| TilerError::unknown_tms(tms))?;
+    let tms_def = cogzilla_tms::lookup_tms(tms).ok_or_else(|| TilerError::unknown_tms(tms))?;
     let query_ts = match sc {
         Some(s) if (1..=4).contains(&s) => s * 256,
         _ => tile_size,

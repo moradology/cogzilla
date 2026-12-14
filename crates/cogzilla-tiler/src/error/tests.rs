@@ -2,12 +2,30 @@ use super::*;
 
 #[test]
 fn tiler_error_kind_classifies_every_variant() {
-    assert_eq!(TilerError::BadRequest("bad".into()).kind(), ErrorKind::InvalidInput);
-    assert_eq!(TilerError::LimitExceeded("big".into()).kind(), ErrorKind::LimitExceeded);
-    assert_eq!(TilerError::RequestTimeout("slow".into()).kind(), ErrorKind::Timeout);
-    assert_eq!(TilerError::NotFound("missing".into()).kind(), ErrorKind::NotFound);
-    assert_eq!(TilerError::NotImplemented("todo".into()).kind(), ErrorKind::Unsupported);
-    assert_eq!(TilerError::Upstream("502".into()).kind(), ErrorKind::Upstream);
+    assert_eq!(
+        TilerError::BadRequest("bad".into()).kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        TilerError::LimitExceeded("big".into()).kind(),
+        ErrorKind::LimitExceeded
+    );
+    assert_eq!(
+        TilerError::RequestTimeout("slow".into()).kind(),
+        ErrorKind::Timeout
+    );
+    assert_eq!(
+        TilerError::NotFound("missing".into()).kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        TilerError::NotImplemented("todo".into()).kind(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(
+        TilerError::Upstream("502".into()).kind(),
+        ErrorKind::Upstream
+    );
     assert_eq!(TilerError::Empty.kind(), ErrorKind::OutOfBounds);
 
     // Shared wrapper
@@ -33,12 +51,17 @@ fn tiler_error_kind_classifies_every_variant() {
 
     // CrsError
     assert_eq!(
-        TilerError::Proj(CrsError::Unsupported { reason: "polar".into() })
+        TilerError::Proj(CrsError::Unsupported {
+            reason: "polar".into()
+        })
         .kind(),
         ErrorKind::Unsupported
     );
     assert_eq!(
-        TilerError::Proj(CrsError::Invalid { input: "EPSG:nope".into(), reason: "bad".into() })
+        TilerError::Proj(CrsError::Invalid {
+            input: "EPSG:nope".into(),
+            reason: "bad".into()
+        })
         .kind(),
         ErrorKind::InvalidInput
     );
@@ -71,13 +94,19 @@ fn tiler_error_kind_classifies_every_variant() {
         ErrorKind::InvalidInput
     );
     assert_eq!(
-        TilerError::Tms(TmsError::InvalidCoord { lon: 999.0, lat: 0.0 }).kind(),
+        TilerError::Tms(TmsError::InvalidCoord {
+            lon: 999.0,
+            lat: 0.0
+        })
+        .kind(),
         ErrorKind::InvalidInput
     );
     assert_eq!(
         TilerError::Tms(TmsError::UnsupportedCrs {
             epsg: 9999,
-            source: CrsError::Unsupported { reason: "nope".into() },
+            source: CrsError::Unsupported {
+                reason: "nope".into()
+            },
         })
         .kind(),
         ErrorKind::Unsupported
@@ -91,7 +120,10 @@ fn tiler_error_kind_classifies_every_variant() {
             ErrorKind::NotFound
         );
         assert_eq!(
-            TilerError::Zarr(ZarrError::OutOfBounds { detail: "oob".into() }).kind(),
+            TilerError::Zarr(ZarrError::OutOfBounds {
+                detail: "oob".into()
+            })
+            .kind(),
             ErrorKind::OutOfBounds
         );
         assert_eq!(
@@ -100,7 +132,11 @@ fn tiler_error_kind_classifies_every_variant() {
         );
         assert!(TilerError::Zarr(ZarrError::Forbidden("s3://blocked".into())).is_fatal());
         assert_eq!(
-            TilerError::Zarr(ZarrError::UpstreamRefused { key: "k".into(), status: 403 }).kind(),
+            TilerError::Zarr(ZarrError::UpstreamRefused {
+                key: "k".into(),
+                status: 403
+            })
+            .kind(),
             ErrorKind::Forbidden
         );
         assert_eq!(
@@ -125,7 +161,10 @@ fn tiler_error_kind_classifies_every_variant() {
             ErrorKind::Unsupported
         );
         assert_eq!(
-            TilerError::Zarr(ZarrError::InvalidSel { detail: "bad".into() }).kind(),
+            TilerError::Zarr(ZarrError::InvalidSel {
+                detail: "bad".into()
+            })
+            .kind(),
             ErrorKind::InvalidInput
         );
         assert_eq!(
@@ -148,12 +187,10 @@ fn tiler_error_kind_classifies_every_variant() {
             .kind(),
             ErrorKind::Io
         );
-        let too_large = TilerError::from(ZarrError::Work(
-            cogzilla_rt::WorkError::TooLarge {
-                needed: 32,
-                limit: 16,
-            },
-        ));
+        let too_large = TilerError::from(ZarrError::Work(cogzilla_rt::WorkError::TooLarge {
+            needed: 32,
+            limit: 16,
+        }));
         assert!(matches!(
             too_large,
             TilerError::Work(cogzilla_rt::WorkError::TooLarge { .. })

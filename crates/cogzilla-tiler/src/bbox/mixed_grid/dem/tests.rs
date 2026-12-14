@@ -1,11 +1,11 @@
 use super::*;
+#[cfg(feature = "expr-vm")]
+use crate::ExprProgram;
 use crate::bbox::mixed_grid::{
     MixedPlanesEncodeParams, evaluate_and_encode_mixed_planes, le_bytes_to_f32_vec,
 };
 use crate::ortho::OrthoOptions;
 use cogzilla_io::MemoryByteStore;
-#[cfg(feature = "expr-vm")]
-use crate::ExprProgram;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
 use cogzilla_raster::{CurvatureKind, OpennessKind, SampleType};
 use cogzilla_tiff::geotiff::{
@@ -14,13 +14,7 @@ use cogzilla_tiff::geotiff::{
 #[cfg(feature = "zonal")]
 use cogzilla_zonal::PolygonMask;
 
-fn make_f32_cog_bytes(
-    w: u32,
-    h: u32,
-    bbox: [f64; 4],
-    epsg: u16,
-    planes: &[Vec<f32>],
-) -> Vec<u8> {
+fn make_f32_cog_bytes(w: u32, h: u32, bbox: [f64; 4], epsg: u16, planes: &[Vec<f32>]) -> Vec<u8> {
     let mut raw = Vec::with_capacity(planes.len() * (w * h * 4) as usize);
     for plane in planes {
         assert_eq!(plane.len(), (w * h) as usize);
@@ -105,7 +99,9 @@ async fn try_render_all_cog_dem_returns_none_for_non_dem_styles() {
         },
         RenderStyle::Terrain {
             band_1based: 1,
-            algorithm: DemAlgorithm::TerrainRgb { nodata_height: None },
+            algorithm: DemAlgorithm::TerrainRgb {
+                nodata_height: None,
+            },
             math: None,
         },
         RenderStyle::Rgb {
@@ -178,7 +174,10 @@ async fn try_render_all_cog_dem_validates_band_bounds_and_empty_cogs() {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err, TilerError::BadRequest(_)), "band {bad_band}: {err:?}");
+        assert!(
+            matches!(err, TilerError::BadRequest(_)),
+            "band {bad_band}: {err:?}"
+        );
     }
 
     // Band math referencing out-of-range band b3 -> BadRequest
@@ -250,7 +249,8 @@ async fn try_render_all_cog_dem_single_band_remapping_formats_nodata_and_poly_ma
     let vals = le_bytes_to_f32_vec(&raw, 16);
     // 10 m / 1 deg (~111.3 km) -> ~0.00516 deg slope
     assert!(
-        vals.iter().all(|&v| v.is_finite() && (0.003..0.008).contains(&v)),
+        vals.iter()
+            .all(|&v| v.is_finite() && (0.003..0.008).contains(&v)),
         "expected ~0.00516 deg slope from ramp asset 2, got {vals:?}"
     );
 
@@ -291,7 +291,9 @@ async fn try_render_all_cog_dem_single_band_remapping_formats_nodata_and_poly_ma
     .unwrap();
     let ramp_vals = le_bytes_to_f32_vec(&raw_ramp, 16);
     assert!(
-        ramp_vals.iter().all(|&v| v.is_finite() && (0.003..0.008).contains(&v)),
+        ramp_vals
+            .iter()
+            .all(|&v| v.is_finite() && (0.003..0.008).contains(&v)),
         "band 2 is sloped, expected ~0.00516 deg slope, got {ramp_vals:?}"
     );
 
@@ -358,7 +360,10 @@ async fn try_render_all_cog_dem_single_band_remapping_formats_nodata_and_poly_ma
     let poly_vals = le_bytes_to_f32_vec(&raw_poly, 16);
     // Row 0 is y in [6, 8] (outside polygon); row 3, col 0 is x in [0, 2], y in [0, 2] (inside).
     assert!(poly_vals[0].is_nan(), "outside polygon must be NaN");
-    assert!(poly_vals[3 * 4].is_finite(), "inside polygon must be finite");
+    assert!(
+        poly_vals[3 * 4].is_finite(),
+        "inside polygon must be finite"
+    );
 }
 
 #[cfg(feature = "expr-vm")]
@@ -415,7 +420,9 @@ async fn try_render_all_cog_dem_band_math_single_asset_shared_grid_and_error_cas
     .unwrap();
     let vals_single = le_bytes_to_f32_vec(&raw_single, 16);
     assert!(
-        vals_single.iter().all(|&v| v.is_finite() && (0.003..0.008).contains(&v)),
+        vals_single
+            .iter()
+            .all(|&v| v.is_finite() && (0.003..0.008).contains(&v)),
         "Case A (single multi-band asset) expected ~0.00516 deg slope, got {vals_single:?}"
     );
 
@@ -440,7 +447,9 @@ async fn try_render_all_cog_dem_band_math_single_asset_shared_grid_and_error_cas
     let vals_shared = le_bytes_to_f32_vec(&raw_shared, 16);
     // 25 m / 1 deg (~111.3 km) -> ~0.0129 deg slope
     assert!(
-        vals_shared.iter().all(|&v| v.is_finite() && (0.010..0.016).contains(&v)),
+        vals_shared
+            .iter()
+            .all(|&v| v.is_finite() && (0.010..0.016).contains(&v)),
         "Case B (shared base grid + dedup) expected ~0.0129 deg slope, got {vals_shared:?}"
     );
 
@@ -522,7 +531,10 @@ fn eval_dem_planes_non_dem_stencil_algorithms_band_math_nan_and_poly_mask() {
         rescale: (0.0, 1.0),
         colormap: ColormapName::Grayscale,
     };
-    assert_eq!(eval_dem_planes(&non_dem, &get_flat, &base_params), DemOutput::None);
+    assert_eq!(
+        eval_dem_planes(&non_dem, &get_flat, &base_params),
+        DemOutput::None
+    );
 
     // 2. Slope on z = x (dz/dx = 1, dz/dy = 0): exact 45 degrees; z_factor=2 -> atan(2)
     let ramp_east = make_ramp_plane(rw, rh, 1.0, 0.0, 0.0);
@@ -564,8 +576,7 @@ fn eval_dem_planes_non_dem_stencil_algorithms_band_math_nan_and_poly_mask() {
         colormap: ColormapName::Grayscale,
         math: None,
     };
-    let asp = eval_dem_planes(&aspect_style, &|_| down_east.as_slice(), &base_params)
-        .into_scalar();
+    let asp = eval_dem_planes(&aspect_style, &|_| down_east.as_slice(), &base_params).into_scalar();
     assert!(
         asp.iter().all(|&v| (v - 90.0).abs() < 1e-3),
         "expected 90 deg aspect, got {asp:?}"
@@ -592,7 +603,8 @@ fn eval_dem_planes_non_dem_stencil_algorithms_band_math_nan_and_poly_mask() {
         };
         let hs = eval_dem_planes(&st, &get_east, &base_params).into_scalar();
         assert!(
-            hs.iter().all(|&v| v.is_finite() && (0.0..=255.0).contains(&v)),
+            hs.iter()
+                .all(|&v| v.is_finite() && (0.0..=255.0).contains(&v)),
             "hillshade out of range for {alg:?}: {hs:?}"
         );
     }
@@ -628,8 +640,7 @@ fn eval_dem_planes_non_dem_stencil_algorithms_band_math_nan_and_poly_mask() {
             flat_out.iter().all(|&v| v.abs() < 1e-5),
             "flat plane should be 0 for {alg:?}, got {flat_out:?}"
         );
-        let spike_out = eval_dem_planes(&st, &|_| spike.as_slice(), &base_params)
-            .into_scalar();
+        let spike_out = eval_dem_planes(&st, &|_| spike.as_slice(), &base_params).into_scalar();
         assert!(
             spike_out[5] > 0.0,
             "spike center should be > 0 for {alg:?}, got {}",
@@ -650,7 +661,10 @@ fn eval_dem_planes_non_dem_stencil_algorithms_band_math_nan_and_poly_mask() {
         math: Some(ExprProgram::compile("b1 + b2").unwrap()),
     };
     let math_out = eval_dem_planes(&slope_math, &get_pair, &base_params).into_scalar();
-    assert!(math_out[0].is_nan(), "NaN in b1 must propagate to output pixel 0");
+    assert!(
+        math_out[0].is_nan(),
+        "NaN in b1 must propagate to output pixel 0"
+    );
     // Far corner (row=3, col=3 -> idx 15) is unaffected by NaN at (0,0) and has slope 1.0 -> 45 deg
     assert!((math_out[15] - 45.0).abs() < 1e-3);
 
@@ -663,8 +677,7 @@ fn eval_dem_planes_non_dem_stencil_algorithms_band_math_nan_and_poly_mask() {
         colormap: ColormapName::Grayscale,
         math: Some(ExprProgram::compile("b1 / b1").unwrap()),
     };
-    let div0_out = eval_dem_planes(&slope_div0, &|_| zeros.as_slice(), &base_params)
-        .into_scalar();
+    let div0_out = eval_dem_planes(&slope_div0, &|_| zeros.as_slice(), &base_params).into_scalar();
     assert!(div0_out.iter().all(|&v| v.is_finite() && v.abs() < 1e-5));
 
     // 7. dem_poly_keep masks out false pixels to NaN
@@ -988,7 +1001,11 @@ fn eval_dem_planes_colorized_rgba_shaded_relief_contours_horizon_lighting_and_cu
         },
     )
     .into_shaded_rgba();
-    assert_eq!(&rgba_hn[0..4], &[0, 0, 0, 0], "NaN pixel in horizon shaded relief must be transparent");
+    assert_eq!(
+        &rgba_hn[0..4],
+        &[0, 0, 0, 0],
+        "NaN pixel in horizon shaded relief must be transparent"
+    );
     assert_eq!(rgba_hn[15 * 4 + 3], 255);
 
     // 3. Non-ShadedRelief colorized variant (Contours) hits the is_colorized_rgba() branch
@@ -1069,9 +1086,17 @@ fn eval_dem_planes_horizon_algorithms_and_multiscale_tpi() {
     };
     let svf_flat = eval_dem_planes(&svf, &|_| flat.as_slice(), &base_params).into_scalar();
     assert!(svf_flat[0].is_nan());
-    assert!((svf_flat[5] - 1.0).abs() < 1e-4, "flat SVF should be ~1.0, got {}", svf_flat[5]);
+    assert!(
+        (svf_flat[5] - 1.0).abs() < 1e-4,
+        "flat SVF should be ~1.0, got {}",
+        svf_flat[5]
+    );
     let svf_pit = eval_dem_planes(&svf, &|_| pit.as_slice(), &base_params).into_scalar();
-    assert!(svf_pit[5] < 0.8, "pit SVF should be < 0.8, got {}", svf_pit[5]);
+    assert!(
+        svf_pit[5] < 0.8,
+        "pit SVF should be < 0.8, got {}",
+        svf_pit[5]
+    );
 
     // 2. Openness (Positive & Negative): flat ≈ 90 deg, peak has pos > 90 and neg < 90
     let open_pos = RenderStyle::Dem {
@@ -1102,8 +1127,16 @@ fn eval_dem_planes_horizon_algorithms_and_multiscale_tpi() {
     assert!((op_flat[5] - 90.0).abs() < 1e-3);
     let op_peak = eval_dem_planes(&open_pos, &|_| peak.as_slice(), &base_params).into_scalar();
     let on_peak = eval_dem_planes(&open_neg, &|_| peak.as_slice(), &base_params).into_scalar();
-    assert!(op_peak[5] > 90.0, "peak positive openness > 90, got {}", op_peak[5]);
-    assert!(on_peak[5] < 90.0, "peak negative openness < 90, got {}", on_peak[5]);
+    assert!(
+        op_peak[5] > 90.0,
+        "peak positive openness > 90, got {}",
+        op_peak[5]
+    );
+    assert!(
+        on_peak[5] < 90.0,
+        "peak negative openness < 90, got {}",
+        on_peak[5]
+    );
 
     // 3. Shadows: sun from West (azimuth 270, altitude 20) -> flat=1.0, east of west_wall < 1.0
     let shadows = RenderStyle::Dem {
@@ -1121,10 +1154,13 @@ fn eval_dem_planes_horizon_algorithms_and_multiscale_tpi() {
     };
     let sh_flat = eval_dem_planes(&shadows, &|_| flat.as_slice(), &base_params).into_scalar();
     assert!((sh_flat[4] - 1.0).abs() < 1e-4);
-    let sh_wall = eval_dem_planes(&shadows, &|_| west_wall.as_slice(), &base_params)
-        .into_scalar();
+    let sh_wall = eval_dem_planes(&shadows, &|_| west_wall.as_slice(), &base_params).into_scalar();
     // Pixel (row=1, col=1 -> idx 5) sits directly east of the 500m wall at col=0 -> cast in shadow
-    assert!(sh_wall[5] < 0.5, "expected shadow behind west wall, got {}", sh_wall[5]);
+    assert!(
+        sh_wall[5] < 0.5,
+        "expected shadow behind west wall, got {}",
+        sh_wall[5]
+    );
 
     // 4. Multi-scale TPI (radius=2 > 1): unnormalized vs normalized + dem_halo override + poly mask
     let tpi_raw_style = RenderStyle::Dem {
@@ -1149,13 +1185,20 @@ fn eval_dem_planes_horizon_algorithms_and_multiscale_tpi() {
         colormap: ColormapName::Grayscale,
         math: None,
     };
-    let tpi_unnorm = eval_dem_planes(&tpi_raw_style, &|_| peak.as_slice(), &base_params)
-        .into_scalar();
-    let tpi_norm = eval_dem_planes(&tpi_norm_style, &|_| peak.as_slice(), &base_params)
-        .into_scalar();
-    assert!(tpi_unnorm[0].is_nan(), "dem_poly_keep must mask TPI pixel 0 to NaN");
+    let tpi_unnorm =
+        eval_dem_planes(&tpi_raw_style, &|_| peak.as_slice(), &base_params).into_scalar();
+    let tpi_norm =
+        eval_dem_planes(&tpi_norm_style, &|_| peak.as_slice(), &base_params).into_scalar();
+    assert!(
+        tpi_unnorm[0].is_nan(),
+        "dem_poly_keep must mask TPI pixel 0 to NaN"
+    );
     assert!(tpi_norm[0].is_nan());
-    assert!(tpi_unnorm[5] > 90.0, "peak TPI should be ~100, got {}", tpi_unnorm[5]);
+    assert!(
+        tpi_unnorm[5] > 90.0,
+        "peak TPI should be ~100, got {}",
+        tpi_unnorm[5]
+    );
     // normalize divides by radius * 0.5 * (dx + dy) = 2 * 10 = 20.0
     assert!(
         (tpi_norm[5] - tpi_unnorm[5] / 20.0).abs() < 1e-4,
@@ -1259,7 +1302,10 @@ fn evaluate_and_encode_mixed_planes_dem_formats_end_to_end() {
             &make_encode_params(slope_alg, fmt),
         )
         .unwrap();
-        assert!(npy.starts_with(b"\x93NUMPY"), "expected NPY header for {fmt:?}");
+        assert!(
+            npy.starts_with(b"\x93NUMPY"),
+            "expected NPY header for {fmt:?}"
+        );
     }
 
     let rgba = evaluate_and_encode_mixed_planes(

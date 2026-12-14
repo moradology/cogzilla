@@ -7,8 +7,14 @@ fn geojson_polygons() {
     assert_eq!(polygons_from_geojson(&polygon).map(|p| p.len()), Some(1));
     let multi = json!({"type": "MultiPolygon", "coordinates": [[[[0, 0], [0, 1], [1, 1], [0, 0]]], [[[5, 5], [5, 6], [6, 6], [5, 5]]]]});
     assert_eq!(polygons_from_geojson(&multi).map(|p| p.len()), Some(2));
-    assert_eq!(polygons_from_geojson(&json!({"type": "Point", "coordinates": [1, 2]})), None);
-    assert_eq!(polygons_from_geojson(&json!({"type": "Polygon", "coordinates": [[["a", 0]]]})), None);
+    assert_eq!(
+        polygons_from_geojson(&json!({"type": "Point", "coordinates": [1, 2]})),
+        None
+    );
+    assert_eq!(
+        polygons_from_geojson(&json!({"type": "Polygon", "coordinates": [[["a", 0]]]})),
+        None
+    );
 }
 
 #[test]

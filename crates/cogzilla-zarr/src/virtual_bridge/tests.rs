@@ -69,10 +69,16 @@ fn env_config_rejects_out_of_range_and_blank_values() {
 #[test]
 fn endpoint_policy_mirrors_allowlist() {
     let open = VirtualConfig::default().endpoint_policy();
-    assert!(open.authorize(Origin::Remote, "https://any.example/a.nc").is_ok());
+    assert!(
+        open.authorize(Origin::Remote, "https://any.example/a.nc")
+            .is_ok()
+    );
     assert!(open.authorize(Origin::Local, "/data/a.nc").is_ok());
     // Remote stores never reach local targets.
-    assert!(open.authorize(Origin::Remote, "file:///etc/passwd").is_err());
+    assert!(
+        open.authorize(Origin::Remote, "file:///etc/passwd")
+            .is_err()
+    );
     assert!(open.authorize(Origin::Remote, "/etc/passwd").is_err());
 
     let listed = virtual_config_from_lookup(&lookup(&[(
@@ -80,8 +86,16 @@ fn endpoint_policy_mirrors_allowlist() {
         "https://a.example/,/data",
     )]))
     .endpoint_policy();
-    assert!(listed.authorize(Origin::Remote, "https://a.example/x.nc").is_ok());
-    assert!(listed.authorize(Origin::Remote, "https://b.example/x.nc").is_err());
+    assert!(
+        listed
+            .authorize(Origin::Remote, "https://a.example/x.nc")
+            .is_ok()
+    );
+    assert!(
+        listed
+            .authorize(Origin::Remote, "https://b.example/x.nc")
+            .is_err()
+    );
     assert!(listed.authorize(Origin::Local, "/data/x.nc").is_ok());
     assert!(listed.authorize(Origin::Local, "/database/x.nc").is_err());
 }
@@ -89,7 +103,10 @@ fn endpoint_policy_mirrors_allowlist() {
 #[test]
 fn errors_round_trip_through_zarr_virtual() {
     // Natively mapped variants stay structured.
-    let err = ZarrError::from(to_virtual_error("k", ZarrError::Forbidden("file:///x".into())));
+    let err = ZarrError::from(to_virtual_error(
+        "k",
+        ZarrError::Forbidden("file:///x".into()),
+    ));
     assert!(matches!(err, ZarrError::Forbidden(ref u) if u == "file:///x"));
     let err = ZarrError::from(to_virtual_error(
         "k",
@@ -111,7 +128,10 @@ fn errors_round_trip_through_zarr_virtual() {
             status: 403,
         },
     ));
-    assert!(matches!(err, ZarrError::UpstreamRefused { status: 403, .. }), "{err}");
+    assert!(
+        matches!(err, ZarrError::UpstreamRefused { status: 403, .. }),
+        "{err}"
+    );
     // Invalid Icechunk refs keep mapping to the 400-class selection error.
     let err = IcechunkRef::from_parts(Some("a"), Some("b"), None);
     assert!(matches!(err, Err(ZarrError::InvalidSelection { .. })));
@@ -210,13 +230,20 @@ async fn icechunk_time_travel_lazy_manifests_and_vcc_security() {
     let native_t1: Vec<u8> = [99.0f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
 
     let mut mem = MemoryStore::new();
-    mem.insert("config.yaml", b"virtual_chunk_containers:\n  - url_prefix: https://allowed.example/\n".to_vec());
+    mem.insert(
+        "config.yaml",
+        b"virtual_chunk_containers:\n  - url_prefix: https://allowed.example/\n".to_vec(),
+    );
     // t0 snapshot pinned by tag v1.0; branch.main has old seq & newer lex-first seq!
     mem.insert(format!("snapshots/{snap_t0_id}"), s0_bytes);
     mem.insert(format!("snapshots/{snap_t1_id}"), s1_bytes);
     mem.insert(
         format!("manifests/{man_t0_id}"),
-        build_test_manifest(man_t0, node_temp, &[TestChunk::Inline(vec![0, 0], inline_t0.clone())]),
+        build_test_manifest(
+            man_t0,
+            node_temp,
+            &[TestChunk::Inline(vec![0, 0], inline_t0.clone())],
+        ),
     );
     mem.insert(
         format!("manifests/{man_t1_left_id}"),
@@ -231,7 +258,12 @@ async fn icechunk_time_travel_lazy_manifests_and_vcc_security() {
         build_test_manifest(
             man_t1_right,
             node_temp,
-            &[TestChunk::Virtual(vec![0, 1], "https://evil.example/secret.bin".into(), 0, 16)],
+            &[TestChunk::Virtual(
+                vec![0, 1],
+                "https://evil.example/secret.bin".into(),
+                0,
+                16,
+            )],
         ),
     );
     let mut blob = vec![0u8; 200];
@@ -279,7 +311,10 @@ async fn icechunk_time_travel_lazy_manifests_and_vcc_security() {
     assert_eq!(c1, native_t1);
     let gets_used = backing.get_count() - before;
     // Must NOT fetch man_t1_right!
-    assert!(gets_used <= 6, "unexpectedly eager manifest reads: {gets_used}");
+    assert!(
+        gets_used <= 6,
+        "unexpectedly eager manifest reads: {gets_used}"
+    );
 
     // Querying [0, 1] hits unauthorized virtual chunk container -> Forbidden!
     let err = store_main.get("temp/c/0/1").await.unwrap_err();
@@ -342,13 +377,14 @@ fn kerchunk_v1_parses_templates_base64_relative_uris_interns_and_decodes_fletche
 
     // Both temp/0.0 and temp/0.1 resolved the same URI and share a single Arc<str>.
     assert_eq!(kstore.unique_external_uris(), 2);
-    let loc0 = run_async(kstore.resolve_chunk("temp/0.0")).unwrap().unwrap();
-    let loc1 = run_async(kstore.resolve_chunk("temp/0.1")).unwrap().unwrap();
+    let loc0 = run_async(kstore.resolve_chunk("temp/0.0"))
+        .unwrap()
+        .unwrap();
+    let loc1 = run_async(kstore.resolve_chunk("temp/0.1"))
+        .unwrap()
+        .unwrap();
     match (loc0, loc1) {
-        (
-            ChunkLocation::ByteRange { uri: u0, .. },
-            ChunkLocation::ByteRange { uri: u1, .. },
-        ) => {
+        (ChunkLocation::ByteRange { uri: u0, .. }, ChunkLocation::ByteRange { uri: u1, .. }) => {
             assert_eq!(u0.as_ref(), "https://cdn.example/data/granule.nc");
             assert!(Arc::ptr_eq(&u0, &u1), "external URIs must be interned");
         }

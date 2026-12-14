@@ -27,7 +27,8 @@ fn write_int64_geotiff(
     if let Some(nd) = nodata {
         b = b.nodata_str(nd);
     }
-    fs::write(path, b.build_raw(1, sample, GeoTiffLayout::Planar, fill)).expect("write 64-bit geotiff");
+    fs::write(path, b.build_raw(1, sample, GeoTiffLayout::Planar, fill))
+        .expect("write 64-bit geotiff");
 }
 
 fn write_u64_geotiff(
@@ -38,11 +39,19 @@ fn write_u64_geotiff(
     nodata: Option<&str>,
     options: GeoTiffWriteOptions,
 ) {
-    write_int64_geotiff(path, width, height, GeoTiffSample::U64, nodata, options, |buf| {
-        for &v in values {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-    });
+    write_int64_geotiff(
+        path,
+        width,
+        height,
+        GeoTiffSample::U64,
+        nodata,
+        options,
+        |buf| {
+            for &v in values {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        },
+    );
 }
 
 fn write_i64_geotiff(
@@ -53,11 +62,19 @@ fn write_i64_geotiff(
     nodata: Option<&str>,
     options: GeoTiffWriteOptions,
 ) {
-    write_int64_geotiff(path, width, height, GeoTiffSample::I64, nodata, options, |buf| {
-        for &v in values {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-    });
+    write_int64_geotiff(
+        path,
+        width,
+        height,
+        GeoTiffSample::I64,
+        nodata,
+        options,
+        |buf| {
+            for &v in values {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        },
+    );
 }
 
 fn decode_geotiff_pixels<T>(
@@ -69,7 +86,10 @@ fn decode_geotiff_pixels<T>(
     let ifd = index.full_res();
     assert_eq!(ifd.sample_type, expected_type);
     assert_eq!((ifd.width, ifd.height), (3, 2));
-    let (off, len) = (ifd.tile_offsets[0] as usize, ifd.tile_byte_counts[0] as usize);
+    let (off, len) = (
+        ifd.tile_offsets[0] as usize,
+        ifd.tile_byte_counts[0] as usize,
+    );
     let decoded = decode_tile_rows_with_nodata(
         &tif[off..off + len],
         &ifd.layout,
@@ -81,7 +101,9 @@ fn decode_geotiff_pixels<T>(
         ifd.height,
     )
     .expect("decode output geotiff tile");
-    let vals = (0..6).map(|i| read_val(&decoded.bands[0].data, i)).collect();
+    let vals = (0..6)
+        .map(|i| read_val(&decoded.bands[0].data, i))
+        .collect();
     let mask = ifd.mask_ifd.as_deref().map(|m| {
         let (moff, mlen) = (m.tile_offsets[0] as usize, m.tile_byte_counts[0] as usize);
         cogzilla_codec::decode_mask_tile_rows(&tif[moff..moff + mlen], &m.layout, m.height)
@@ -91,11 +113,15 @@ fn decode_geotiff_pixels<T>(
 }
 
 fn decode_geotiff_u64_pixels(tif: &[u8]) -> (Vec<u64>, Option<Vec<u8>>) {
-    decode_geotiff_pixels(tif, SampleType::Uint64, |d, i| d.get_u64(i).expect("valid u64 pixel"))
+    decode_geotiff_pixels(tif, SampleType::Uint64, |d, i| {
+        d.get_u64(i).expect("valid u64 pixel")
+    })
 }
 
 fn decode_geotiff_i64_pixels(tif: &[u8]) -> (Vec<i64>, Option<Vec<u8>>) {
-    decode_geotiff_pixels(tif, SampleType::Int64, |d, i| d.get_i64(i).expect("valid i64 pixel"))
+    decode_geotiff_pixels(tif, SampleType::Int64, |d, i| {
+        d.get_i64(i).expect("valid i64 pixel")
+    })
 }
 
 #[tokio::test]
@@ -147,7 +173,10 @@ async fn cog_uint64_preview_and_bbox_npy_and_tif_are_bit_exact_issue_1160() {
                 .chunks_exact(8)
                 .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
                 .collect();
-            assert_eq!(got, expected, "npy uint64 values must be bit-exact ({route})");
+            assert_eq!(
+                got, expected,
+                "npy uint64 values must be bit-exact ({route})"
+            );
             if with_mask {
                 let mask: Vec<u64> = npy.body[48..96]
                     .chunks_exact(8)
@@ -165,11 +194,17 @@ async fn cog_uint64_preview_and_bbox_npy_and_tif_are_bit_exact_issue_1160() {
             let resp = get(&engine, &route).await;
             assert_eq!(resp.status, StatusCode::OK, "route={route}");
             let (got, mask) = decode_geotiff_u64_pixels(&resp.body);
-            assert_eq!(got, expected, "tif uint64 values must be bit-exact ({route})");
+            assert_eq!(
+                got, expected,
+                "tif uint64 values must be bit-exact ({route})"
+            );
             if !route.contains("return_mask=false") {
                 assert_eq!(mask, Some(vec![255; 6]), "tif internal mask ({route})");
             } else {
-                assert_eq!(mask, None, "tif return_mask=false has no mask IFD ({route})");
+                assert_eq!(
+                    mask, None,
+                    "tif return_mask=false has no mask IFD ({route})"
+                );
             }
         }
     }
@@ -224,7 +259,10 @@ async fn cog_int64_preview_and_bbox_npy_and_tif_are_bit_exact_issue_1160() {
                 .chunks_exact(8)
                 .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
                 .collect();
-            assert_eq!(got, expected, "npy int64 values must be bit-exact ({route})");
+            assert_eq!(
+                got, expected,
+                "npy int64 values must be bit-exact ({route})"
+            );
             if with_mask {
                 let mask: Vec<i64> = npy.body[48..96]
                     .chunks_exact(8)
@@ -242,11 +280,17 @@ async fn cog_int64_preview_and_bbox_npy_and_tif_are_bit_exact_issue_1160() {
             let resp = get(&engine, &route).await;
             assert_eq!(resp.status, StatusCode::OK, "route={route}");
             let (got, mask) = decode_geotiff_i64_pixels(&resp.body);
-            assert_eq!(got, expected, "tif int64 values must be bit-exact ({route})");
+            assert_eq!(
+                got, expected,
+                "tif int64 values must be bit-exact ({route})"
+            );
             if !route.contains("return_mask=false") {
                 assert_eq!(mask, Some(vec![255; 6]), "tif internal mask ({route})");
             } else {
-                assert_eq!(mask, None, "tif return_mask=false has no mask IFD ({route})");
+                assert_eq!(
+                    mask, None,
+                    "tif return_mask=false has no mask IFD ({route})"
+                );
             }
         }
     }

@@ -110,7 +110,11 @@ async fn reader_route_passthrough_is_byte_identical_and_non_generic() {
     };
     let store = MemoryByteStore::new();
     store.insert("mem://cogmark_pass.tif", payload.to_vec());
-    let cog = Arc::new(OpenedCog::from_index(12345, "mem://cogmark_pass.tif", index));
+    let cog = Arc::new(OpenedCog::from_index(
+        12345,
+        "mem://cogmark_pass.tif",
+        index,
+    ));
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
     let reader = CogReader::from_opened(Arc::clone(&ctx), Arc::clone(&cog));
 
@@ -132,7 +136,15 @@ async fn reader_route_passthrough_is_byte_identical_and_non_generic() {
 
 #[test]
 fn selection_intersects_repeated_groups_ids_counters_and_budget() {
-    let args = Args::try_parse_from(["cogmark", "--group", "cache", "--group", "zarr", "--deterministic-only"]).unwrap();
+    let args = Args::try_parse_from([
+        "cogmark",
+        "--group",
+        "cache",
+        "--group",
+        "zarr",
+        "--deterministic-only",
+    ])
+    .unwrap();
     assert!(args.should_run("BM-15") && args.should_run("BM-19"));
     assert!(!args.should_run("BM-14") && !args.should_run("BM-18"));
     let args = Args::try_parse_from(["cogmark", "--group", "all", "--only", "BM-17"]).unwrap();

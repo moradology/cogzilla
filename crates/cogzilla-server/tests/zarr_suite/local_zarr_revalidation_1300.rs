@@ -58,9 +58,25 @@ fn build_2d_zarr(root: &Path, is_v3: bool, consolidated: bool, value: f32) -> Pa
         (ZarrFixtureBuilder::v2(), "<f4", "v/0.0")
     };
     b.consolidated(consolidated)
-        .coord_f64("lat", &lats, json!({"standard_name": "latitude", "units": "degrees_north"}))
-        .coord_f64("lon", &lons, json!({"standard_name": "longitude", "units": "degrees_east"}))
-        .array_meta("v", &[4, 4], &[4, 4], dtype, &["lat", "lon"], json!("NaN"), json!({}))
+        .coord_f64(
+            "lat",
+            &lats,
+            json!({"standard_name": "latitude", "units": "degrees_north"}),
+        )
+        .coord_f64(
+            "lon",
+            &lons,
+            json!({"standard_name": "longitude", "units": "degrees_east"}),
+        )
+        .array_meta(
+            "v",
+            &[4, 4],
+            &[4, 4],
+            dtype,
+            &["lat", "lon"],
+            json!("NaN"),
+            json!({}),
+        )
         .chunk("v", &[0, 0], f32_le(&[value; 16]))
         .write_to_dir(root);
     root.join(chunk_rel)
@@ -118,22 +134,46 @@ async fn local_zarr_chunk_only_writes_bypass_tile_cache_for_zarr_and_stac_tiles(
 
         // 1. Cold requests return value 10 and deterministic ETags.
         let z1 = get(&engine, &zarr_uri).await;
-        assert_eq!(z1.status, StatusCode::OK, "{label} zarr initial failed: {}", String::from_utf8_lossy(&z1.body));
+        assert_eq!(
+            z1.status,
+            StatusCode::OK,
+            "{label} zarr initial failed: {}",
+            String::from_utf8_lossy(&z1.body)
+        );
         let z_px1 = center_pixel_r(&z1.body);
-        assert!((z_px1 as i32 - 10).abs() <= 2, "{label} zarr expected ~10, got {z_px1}");
+        assert!(
+            (z_px1 as i32 - 10).abs() <= 2,
+            "{label} zarr expected ~10, got {z_px1}"
+        );
         let z_etag1 = z1.etag().expect("zarr tile must return ETag").to_string();
 
         let s1 = get(&engine, &stac_uri).await;
-        assert_eq!(s1.status, StatusCode::OK, "{label} stac initial failed: {}", String::from_utf8_lossy(&s1.body));
+        assert_eq!(
+            s1.status,
+            StatusCode::OK,
+            "{label} stac initial failed: {}",
+            String::from_utf8_lossy(&s1.body)
+        );
         let s_px1 = center_pixel_r(&s1.body);
-        assert!((s_px1 as i32 - 10).abs() <= 2, "{label} stac expected ~10, got {s_px1}");
+        assert!(
+            (s_px1 as i32 - 10).abs() <= 2,
+            "{label} stac expected ~10, got {s_px1}"
+        );
         let s_etag1 = s1.etag().expect("stac tile must return ETag").to_string();
 
         // While chunk is unchanged, If-None-Match still returns 304.
         let z_304 = get_hdrs(&engine, &zarr_uri, &[("if-none-match", &z_etag1)]).await;
-        assert_eq!(z_304.status, StatusCode::NOT_MODIFIED, "{label} unchanged zarr tile should 304");
+        assert_eq!(
+            z_304.status,
+            StatusCode::NOT_MODIFIED,
+            "{label} unchanged zarr tile should 304"
+        );
         let s_304 = get_hdrs(&engine, &stac_uri, &[("if-none-match", &s_etag1)]).await;
-        assert_eq!(s_304.status, StatusCode::NOT_MODIFIED, "{label} unchanged stac tile should 304");
+        assert_eq!(
+            s_304.status,
+            StatusCode::NOT_MODIFIED,
+            "{label} unchanged stac tile should 304"
+        );
 
         // 2. Chunk-only write in place (value 10 -> 150), leaving all metadata untouched.
         fs::write(&chunk_path, f32_le(&[150.0; 16])).unwrap();
@@ -141,18 +181,44 @@ async fn local_zarr_chunk_only_writes_bypass_tile_cache_for_zarr_and_stac_tiles(
         // 3. Next /zarr/tiles and /stac/tiles requests (even with old If-None-Match) MUST
         //    immediately serve 150 with a new ETag — no /admin/clear-cache needed.
         let z2 = get_hdrs(&engine, &zarr_uri, &[("if-none-match", &z_etag1)]).await;
-        assert_eq!(z2.status, StatusCode::OK, "{label} updated zarr tile must not return 304");
+        assert_eq!(
+            z2.status,
+            StatusCode::OK,
+            "{label} updated zarr tile must not return 304"
+        );
         let z_px2 = center_pixel_r(&z2.body);
-        assert!((z_px2 as i32 - 150).abs() <= 2, "{label} zarr expected ~150 after chunk write, got {z_px2}");
-        let z_etag2 = z2.etag().expect("updated zarr tile must return ETag").to_string();
-        assert_ne!(z_etag2, z_etag1, "{label} zarr ETag must change after chunk write");
+        assert!(
+            (z_px2 as i32 - 150).abs() <= 2,
+            "{label} zarr expected ~150 after chunk write, got {z_px2}"
+        );
+        let z_etag2 = z2
+            .etag()
+            .expect("updated zarr tile must return ETag")
+            .to_string();
+        assert_ne!(
+            z_etag2, z_etag1,
+            "{label} zarr ETag must change after chunk write"
+        );
 
         let s2 = get_hdrs(&engine, &stac_uri, &[("if-none-match", &s_etag1)]).await;
-        assert_eq!(s2.status, StatusCode::OK, "{label} updated stac tile must not return 304");
+        assert_eq!(
+            s2.status,
+            StatusCode::OK,
+            "{label} updated stac tile must not return 304"
+        );
         let s_px2 = center_pixel_r(&s2.body);
-        assert!((s_px2 as i32 - 150).abs() <= 2, "{label} stac expected ~150 after chunk write, got {s_px2}");
-        let s_etag2 = s2.etag().expect("updated stac tile must return ETag").to_string();
-        assert_ne!(s_etag2, s_etag1, "{label} stac ETag must change after chunk write");
+        assert!(
+            (s_px2 as i32 - 150).abs() <= 2,
+            "{label} stac expected ~150 after chunk write, got {s_px2}"
+        );
+        let s_etag2 = s2
+            .etag()
+            .expect("updated stac tile must return ETag")
+            .to_string();
+        assert_ne!(
+            s_etag2, s_etag1,
+            "{label} stac ETag must change after chunk write"
+        );
     }
 }
 
@@ -173,10 +239,30 @@ fn build_3d_unconsolidated(root: &Path, is_v3: bool) {
         json!("NaN"),
         json!({"units": "days since 2020-01-01", "calendar": "proleptic_gregorian"}),
     )
-    .chunk("time", &[0], f64_le(&[0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
-    .coord_f64("lat", &lats, json!({"standard_name": "latitude", "units": "degrees_north"}))
-    .coord_f64("lon", &lons, json!({"standard_name": "longitude", "units": "degrees_east"}))
-    .array_meta("v", &[2, 4, 4], &[1, 4, 4], f4, &["time", "lat", "lon"], json!("NaN"), json!({}))
+    .chunk(
+        "time",
+        &[0],
+        f64_le(&[0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+    )
+    .coord_f64(
+        "lat",
+        &lats,
+        json!({"standard_name": "latitude", "units": "degrees_north"}),
+    )
+    .coord_f64(
+        "lon",
+        &lons,
+        json!({"standard_name": "longitude", "units": "degrees_east"}),
+    )
+    .array_meta(
+        "v",
+        &[2, 4, 4],
+        &[1, 4, 4],
+        f4,
+        &["time", "lat", "lon"],
+        json!("NaN"),
+        json!({}),
+    )
     .chunk("v", &[0, 0, 0], f32_le(&[20.0; 16]))
     .chunk("v", &[1, 0, 0], f32_le(&[80.0; 16]))
     .write_to_dir(root);
@@ -208,7 +294,11 @@ fn resize_3d_unconsolidated_v2(root: &Path) {
         .unwrap(),
     )
     .unwrap();
-    fs::write(root.join("time/0"), f64_le(&[0.0, 1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])).unwrap();
+    fs::write(
+        root.join("time/0"),
+        f64_le(&[0.0, 1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+    )
+    .unwrap();
 
     fs::write(
         root.join("v/.zarray"),
@@ -254,7 +344,11 @@ fn resize_3d_unconsolidated_v3(root: &Path) {
         .unwrap(),
     )
     .unwrap();
-    fs::write(root.join("time/c/0"), f64_le(&[0.0, 1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])).unwrap();
+    fs::write(
+        root.join("time/c/0"),
+        f64_le(&[0.0, 1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+    )
+    .unwrap();
 
     fs::write(
         root.join("v/zarr.json"),
@@ -302,7 +396,11 @@ async fn unconsolidated_local_zarr_v2_and_v3_array_resize_invalidates_metadata_i
 
         // 1. Before resize: /zarr/info reports count=2; bidx=3 and sel=time=2020-01-03 return 400.
         let info1 = get_ok_json(&engine, &info_uri).await;
-        assert_eq!(info1["count"].as_u64(), Some(2), "{label} initial info={info1}");
+        assert_eq!(
+            info1["count"].as_u64(),
+            Some(2),
+            "{label} initial info={info1}"
+        );
 
         let r_bidx3_before = get(&engine, &bidx3_uri).await;
         assert_eq!(
@@ -327,7 +425,11 @@ async fn unconsolidated_local_zarr_v2_and_v3_array_resize_invalidates_metadata_i
         // 3. Immediately after resize (no /admin/clear-cache): /zarr/info reports count=3,
         //    and both bidx=3 and sel=time=2020-01-03 return 200 with pixel value ~200.
         let info2 = get_ok_json(&engine, &info_uri).await;
-        assert_eq!(info2["count"].as_u64(), Some(3), "{label} resized info={info2}");
+        assert_eq!(
+            info2["count"].as_u64(),
+            Some(3),
+            "{label} resized info={info2}"
+        );
 
         let r_bidx3_after = get(&engine, &bidx3_uri).await;
         assert_eq!(

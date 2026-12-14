@@ -50,13 +50,21 @@ fn strict_and_lenient_modes_differ_on_bad_coords_and_unknown_types() {
     walk_geojson_geometry(&ls, GeoJsonMode::Lenient, limits, &mut lenient).unwrap();
     assert_eq!(
         lenient.events,
-        vec!["begin:LineString(4)", "xy(1,2)", "xy(5,6)", "end:LineString"]
+        vec![
+            "begin:LineString(4)",
+            "xy(1,2)",
+            "xy(5,6)",
+            "end:LineString"
+        ]
     );
 
     let unknown = json!({"type": "Circle", "coordinates": [0.0, 0.0]});
-    let err = walk_geojson_geometry(&unknown, GeoJsonMode::Strict, limits, &mut strict)
-        .unwrap_err();
-    assert!(err.to_string().contains("unsupported GeoJSON geometry type"));
+    let err =
+        walk_geojson_geometry(&unknown, GeoJsonMode::Strict, limits, &mut strict).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("unsupported GeoJSON geometry type")
+    );
 
     let mut lenient_u = Recorder::default();
     walk_geojson_geometry(&unknown, GeoJsonMode::Lenient, limits, &mut lenient_u).unwrap();

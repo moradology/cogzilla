@@ -8,11 +8,11 @@
 
 use std::sync::Arc;
 
-use bytes::Bytes;
 use crate::shims::ExprProgram;
+use bytes::Bytes;
 use cogzilla_kernel::{
-    BandSource, ColorFormula, ColormapName, CustomColormapLookup, LuptonParams,
-    OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpectralExpr,
+    BandSource, ColorFormula, ColormapName, CustomColormapLookup, LuptonParams, OutputFormat,
+    ResampleMode, RgbStyle, SingleBandStyle, SpectralExpr,
 };
 use cogzilla_proj::CoordPlan;
 

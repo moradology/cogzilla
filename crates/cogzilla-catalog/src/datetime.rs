@@ -75,7 +75,9 @@ impl DatetimeRange {
     pub fn parse(raw: &str) -> Result<Self, crate::CatalogError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err(crate::CatalogError::BadRequest("empty datetime filter".into()));
+            return Err(crate::CatalogError::BadRequest(
+                "empty datetime filter".into(),
+            ));
         }
         let range = if let Some((a, b)) = trimmed.split_once('/') {
             if b.contains('/') {
@@ -123,7 +125,10 @@ impl DatetimeRange {
     }
 
     pub(crate) fn inclusive_bounds(self) -> (i128, i128) {
-        (self.start_ns.unwrap_or(i128::MIN), self.end_ns.unwrap_or(i128::MAX))
+        (
+            self.start_ns.unwrap_or(i128::MIN),
+            self.end_ns.unwrap_or(i128::MAX),
+        )
     }
 
     #[inline]
@@ -153,15 +158,23 @@ impl DatetimeRange {
     }
 
     pub fn normalized_key(&self) -> String {
-        let s = self.start_ns.map_or_else(|| "..".to_string(), |v| v.to_string());
-        let e = self.end_ns.map_or_else(|| "..".to_string(), |v| v.to_string());
+        let s = self
+            .start_ns
+            .map_or_else(|| "..".to_string(), |v| v.to_string());
+        let e = self
+            .end_ns
+            .map_or_else(|| "..".to_string(), |v| v.to_string());
         format!("{s}/{e}")
     }
 }
 
 fn parse_endpoint_pair(lo: Option<&str>, hi: Option<&str>) -> Option<DatetimeRange> {
-    let start_ns = lo.and_then(|s| parse_iso_datetime_bounds_ns(s).ok()).map(|b| b.0);
-    let end_ns = hi.and_then(|s| parse_iso_datetime_bounds_ns(s).ok()).map(|b| b.1);
+    let start_ns = lo
+        .and_then(|s| parse_iso_datetime_bounds_ns(s).ok())
+        .map(|b| b.0);
+    let end_ns = hi
+        .and_then(|s| parse_iso_datetime_bounds_ns(s).ok())
+        .map(|b| b.1);
     (start_ns.is_some() || end_ns.is_some()).then_some(DatetimeRange { start_ns, end_ns })
 }
 

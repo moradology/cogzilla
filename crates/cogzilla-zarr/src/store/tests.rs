@@ -102,7 +102,10 @@ fn classifies_remote_vs_local_or_non_remote_uris() {
 
 #[test]
 fn normalizes_local_file_uris_and_rejects_remote_file_hosts() {
-    assert_eq!(local_path_from_uri("file:///tmp/a.nc").unwrap(), "/tmp/a.nc");
+    assert_eq!(
+        local_path_from_uri("file:///tmp/a.nc").unwrap(),
+        "/tmp/a.nc"
+    );
     assert_eq!(
         local_path_from_uri("file://localhost/tmp/a.nc").unwrap(),
         "/tmp/a.nc"
@@ -229,7 +232,10 @@ async fn external_uri_checks_ranges_and_object_size_caps() {
             ..
         }
     ));
-    assert_eq!(local.get_external_object("/missing", 10).await.unwrap(), None);
+    assert_eq!(
+        local.get_external_object("/missing", 10).await.unwrap(),
+        None
+    );
 
     // Remote store blocks local URIs on check, ranges, and whole object
     let mut remote = MinimalStore::remote();
@@ -240,7 +246,9 @@ async fn external_uri_checks_ranges_and_object_size_caps() {
         Err(ZarrError::Forbidden(_))
     ));
     assert!(matches!(
-        remote.get_external_ranges("file:///etc/passwd", &[(0, 4)]).await,
+        remote
+            .get_external_ranges("file:///etc/passwd", &[(0, 4)])
+            .await,
         Err(ZarrError::Forbidden(_))
     ));
     assert!(matches!(
@@ -313,8 +321,5 @@ async fn zarr_store_get_byte_range_matches_get_range() {
             .unwrap(),
         Some(b"456789".to_vec())
     );
-    assert_eq!(
-        store.get_byte_range("missing", r).await.unwrap(),
-        None
-    );
+    assert_eq!(store.get_byte_range("missing", r).await.unwrap(), None);
 }

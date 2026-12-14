@@ -1,7 +1,7 @@
 //! COG dataset metadata, GeoJSON feature, and structural validation builders.
 
-use cogzilla_proj::{CrsZoomExt, RpcZoomExt};
 use cogzilla_io::OpenedCog;
+use cogzilla_proj::{CrsZoomExt, RpcZoomExt};
 use cogzilla_tiff::PlanarConfig;
 
 use crate::block_store::CogBlockStore;
@@ -223,7 +223,11 @@ pub fn build_cog_info_with_ortho<S: CogBlockStore>(
         Some(v) if v.is_nan() => ("Nodata", Some(serde_json::Value::Null)),
         Some(v) if v.is_infinite() => (
             "Nodata",
-            Some(serde_json::json!(if v.is_sign_negative() { "-inf" } else { "inf" })),
+            Some(serde_json::json!(if v.is_sign_negative() {
+                "-inf"
+            } else {
+                "inf"
+            })),
         ),
         Some(v) => ("Nodata", Some(serde_json::json!(v))),
         None if desc.has_alpha => ("Alpha", None),
@@ -350,9 +354,8 @@ pub fn build_cog_validate<S: CogBlockStore>(
     )?;
 
     if full.is_stripped && (full.width > 512 || full.height > 512) {
-        errors.push(
-            "The file is not tiled (strip-organized); COGs must use tiled IFD layout".into(),
-        );
+        errors
+            .push("The file is not tiled (strip-organized); COGs must use tiled IFD layout".into());
     }
     if (full.width > 512 || full.height > 512) && cog.index.ifds.len() <= 1 {
         warnings.push(

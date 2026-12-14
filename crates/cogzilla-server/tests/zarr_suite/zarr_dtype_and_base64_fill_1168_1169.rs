@@ -24,9 +24,25 @@ fn write_v3_good_and_unreadable_store(root: &Path, consolidated: bool) {
     let good_vals: Vec<f32> = (1..=16).map(|i| i as f32).collect();
     ZarrFixtureBuilder::v3()
         .consolidated(consolidated)
-        .coord_f64("x", &[0.5, 1.5, 2.5, 3.5], json!({"axis": "X", "standard_name": "longitude"}))
-        .coord_f64("y", &[3.5, 2.5, 1.5, 0.5], json!({"axis": "Y", "standard_name": "latitude"}))
-        .array_meta("good", &[4, 4], &[4, 4], "float32", &["y", "x"], json!("NaN"), json!({}))
+        .coord_f64(
+            "x",
+            &[0.5, 1.5, 2.5, 3.5],
+            json!({"axis": "X", "standard_name": "longitude"}),
+        )
+        .coord_f64(
+            "y",
+            &[3.5, 2.5, 1.5, 0.5],
+            json!({"axis": "Y", "standard_name": "latitude"}),
+        )
+        .array_meta(
+            "good",
+            &[4, 4],
+            &[4, 4],
+            "float32",
+            &["y", "x"],
+            json!("NaN"),
+            json!({}),
+        )
         .chunk("good", &[0, 0], f32_le(&good_vals))
         .meta_file(
             "labels/zarr.json",
@@ -112,9 +128,25 @@ async fn issue_1168_v2_datetime64_and_structured_dtype_keep_store_open() {
     ZarrFixtureBuilder::v2()
         .coord_f64("x", &[0.5, 1.5], json!({}))
         .coord_f64("y", &[1.5, 0.5], json!({}))
-        .array_meta("good", &[2, 2], &[2, 2], "<f4", &["y", "x"], json!("NaN"), json!({}))
+        .array_meta(
+            "good",
+            &[2, 2],
+            &[2, 2],
+            "<f4",
+            &["y", "x"],
+            json!("NaN"),
+            json!({}),
+        )
         .chunk("good", &[0, 0], f32_le(&[10.0, 20.0, 30.0, 40.0]))
-        .array_meta("dt64", &[2, 2], &[2, 2], "<M8[ns]", &["y", "x"], Value::Null, json!({}))
+        .array_meta(
+            "dt64",
+            &[2, 2],
+            &[2, 2],
+            "<M8[ns]",
+            &["y", "x"],
+            Value::Null,
+            json!({}),
+        )
         .raw_file(
             "structured/.zarray",
             json!({
@@ -143,7 +175,10 @@ async fn issue_1168_v2_datetime64_and_structured_dtype_keep_store_open() {
     assert_eq!(resp_dt.status, StatusCode::BAD_REQUEST);
     let detail_dt = serde_json::from_slice::<Value>(&resp_dt.body).unwrap();
     assert!(
-        detail_dt["detail"].as_str().unwrap_or("").contains("M8[ns]"),
+        detail_dt["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("M8[ns]"),
         "{detail_dt}"
     );
 
@@ -261,7 +296,10 @@ async fn issue_1169_undecodable_fill_value_attribute_fails_loudly() {
     );
     let detail: Value = serde_json::from_slice(&resp.body).unwrap();
     assert!(
-        detail["detail"].as_str().unwrap_or("").contains("_FillValue"),
+        detail["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("_FillValue"),
         "{detail}"
     );
 }

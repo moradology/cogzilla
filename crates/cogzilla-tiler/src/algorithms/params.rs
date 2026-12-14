@@ -19,7 +19,14 @@ fn python(v: &Value) -> (String, &'static str) {
         Value::Bool(b) => ((if *b { "True" } else { "False" }).into(), "bool"),
         Value::Number(n) if n.is_f64() => {
             let f = n.as_f64().unwrap_or(f64::NAN);
-            (if f.fract() == 0.0 && f.abs() < 1e16 { format!("{f:.1}") } else { format!("{f}") }, "float")
+            (
+                if f.fract() == 0.0 && f.abs() < 1e16 {
+                    format!("{f:.1}")
+                } else {
+                    format!("{f}")
+                },
+                "float",
+            )
         }
         Value::Number(n) => (n.to_string(), "int"),
         Value::String(s) => (format!("'{s}'"), "str"),
@@ -30,7 +37,11 @@ fn python(v: &Value) -> (String, &'static str) {
 
 /// A bound as pydantic prints it: a whole number without its point, `1e-06` as `0.000001`.
 fn bound(x: f64) -> String {
-    if x.fract() == 0.0 && x.abs() < 1e15 { format!("{}", x as i64) } else { format!("{x}") }
+    if x.fract() == 0.0 && x.abs() < 1e15 {
+        format!("{}", x as i64)
+    } else {
+        format!("{x}")
+    }
 }
 
 fn parse_bool_value(v: &Value) -> Result<bool, (String, &'static str)> {
@@ -41,7 +52,10 @@ fn parse_bool_value(v: &Value) -> Result<bool, (String, &'static str)> {
                 match i {
                     0 => Ok(false),
                     1 => Ok(true),
-                    _ => Err(("Input should be a valid boolean, unable to interpret input".into(), "bool_parsing")),
+                    _ => Err((
+                        "Input should be a valid boolean, unable to interpret input".into(),
+                        "bool_parsing",
+                    )),
                 }
             } else if let Some(f) = n.as_f64() {
                 if f == 0.0 {
@@ -49,7 +63,10 @@ fn parse_bool_value(v: &Value) -> Result<bool, (String, &'static str)> {
                 } else if f == 1.0 {
                     Ok(true)
                 } else {
-                    Err(("Input should be a valid boolean, unable to interpret input".into(), "bool_parsing"))
+                    Err((
+                        "Input should be a valid boolean, unable to interpret input".into(),
+                        "bool_parsing",
+                    ))
                 }
             } else {
                 Err(("Input should be a valid boolean".into(), "bool_type"))
@@ -58,7 +75,10 @@ fn parse_bool_value(v: &Value) -> Result<bool, (String, &'static str)> {
         Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "t" | "y" | "yes" | "on" => Ok(true),
             "false" | "0" | "f" | "n" | "no" | "off" => Ok(false),
-            _ => Err(("Input should be a valid boolean, unable to interpret input".into(), "bool_parsing")),
+            _ => Err((
+                "Input should be a valid boolean, unable to interpret input".into(),
+                "bool_parsing",
+            )),
         },
         _ => Err(("Input should be a valid boolean".into(), "bool_type")),
     }
@@ -82,18 +102,36 @@ fn lax(kind: ParamKind, v: &Value) -> Result<Option<f64>, (String, &'static str)
         Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
         Value::String(s) => {
             let s = s.trim();
-            let parsed = if int { s.parse::<i64>().ok().map(|n| n as f64) } else { s.parse::<f64>().ok() };
+            let parsed = if int {
+                s.parse::<i64>().ok().map(|n| n as f64)
+            } else {
+                s.parse::<f64>().ok()
+            };
             match parsed {
                 Some(n) => n,
-                None if int => return Err(("Input should be a valid integer, unable to parse string as an integer".into(), "int_parsing")),
-                None => return Err(("Input should be a valid number, unable to parse string as a number".into(), "float_parsing")),
+                None if int => {
+                    return Err((
+                        "Input should be a valid integer, unable to parse string as an integer"
+                            .into(),
+                        "int_parsing",
+                    ));
+                }
+                None => {
+                    return Err((
+                        "Input should be a valid number, unable to parse string as a number".into(),
+                        "float_parsing",
+                    ));
+                }
             }
         }
         _ if int => return Err(("Input should be a valid integer".into(), "int_type")),
         _ => return Err(("Input should be a valid number".into(), "float_type")),
     };
     if int && number.fract() != 0.0 {
-        return Err(("Input should be a valid integer, got a number with a fractional part".into(), "int_from_float"));
+        return Err((
+            "Input should be a valid integer, got a number with a fractional part".into(),
+            "int_from_float",
+        ));
     }
     Ok(Some(number))
 }
@@ -106,16 +144,29 @@ fn field<'a>(params: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'
         "looks" => &["enl"],
         _ => &[],
     };
-    params.get(key).or_else(|| aliases.iter().find_map(|alias| params.get(*alias)))
+    params
+        .get(key)
+        .or_else(|| aliases.iter().find_map(|alias| params.get(*alias)))
 }
 
 /// What TiTiler's algorithm `name` (case-insensitive, aliases accepted) says of `params`, a JSON
 /// object: `Ok` when its model takes them, else pydantic's message for every field it refuses.
 pub fn check(name: &str, params: &serde_json::Map<String, Value>) -> Result<(), String> {
-    let Some(def) = lookup_algorithm(name) else { return Ok(()) };
-    let Some(title) = def.pydantic_name else { return Ok(()) };
+    let Some(def) = lookup_algorithm(name) else {
+        return Ok(());
+    };
+    let Some(title) = def.pydantic_name else {
+        return Ok(());
+    };
     let mut errors = Vec::new();
-    for ParamDef { name: key, kind, min: lo, max: hi, .. } in def.params {
+    for ParamDef {
+        name: key,
+        kind,
+        min: lo,
+        max: hi,
+        ..
+    } in def.params
+    {
         let v = field(params, key).or_else(|| match *key {
             "q" => params.get("Q"),
             "minimum" => params.get("min"),
@@ -129,14 +180,19 @@ pub fn check(name: &str, params: &serde_json::Map<String, Value>) -> Result<(), 
                         if choices.iter().any(|c| c.eq_ignore_ascii_case(s.trim())) {
                             None
                         } else {
-                            Some((format!("Input should be one of: {}", choices.join(", ")), "enum"))
+                            Some((
+                                format!("Input should be one of: {}", choices.join(", ")),
+                                "enum",
+                            ))
                         }
                     }
                     _ => Some(("Input should be a valid string".into(), "string_type")),
                 };
                 if let Some((msg, err_kind)) = refused {
                     let (value, ty) = python(v);
-                    errors.push(format!("{key}\n  {msg} [type={err_kind}, input_value={value}, input_type={ty}]"));
+                    errors.push(format!(
+                        "{key}\n  {msg} [type={err_kind}, input_value={value}, input_type={ty}]"
+                    ));
                 }
                 continue;
             }
@@ -154,14 +210,28 @@ pub fn check(name: &str, params: &serde_json::Map<String, Value>) -> Result<(), 
                         for item in arr {
                             let refused = match lax(ParamKind::Float, item) {
                                 Err(refused) => Some(refused),
-                                Ok(Some(n)) if !n.is_finite() => Some(("Input should be a finite number".into(), "finite_number")),
-                                Ok(Some(n)) if n < *lo => Some((format!("Input should be greater than or equal to {}", bound(*lo)), "greater_than_equal")),
-                                Ok(Some(n)) if n > *hi => Some((format!("Input should be less than or equal to {}", bound(*hi)), "less_than_equal")),
+                                Ok(Some(n)) if !n.is_finite() => Some((
+                                    "Input should be a finite number".into(),
+                                    "finite_number",
+                                )),
+                                Ok(Some(n)) if n < *lo => Some((
+                                    format!(
+                                        "Input should be greater than or equal to {}",
+                                        bound(*lo)
+                                    ),
+                                    "greater_than_equal",
+                                )),
+                                Ok(Some(n)) if n > *hi => Some((
+                                    format!("Input should be less than or equal to {}", bound(*hi)),
+                                    "less_than_equal",
+                                )),
                                 Ok(Some(n)) => {
                                     sum += n;
                                     None
                                 }
-                                Ok(None) => Some(("Input should be a valid number".into(), "float_type")),
+                                Ok(None) => {
+                                    Some(("Input should be a valid number".into(), "float_type"))
+                                }
                             };
                             if let Some((msg, err_kind)) = refused {
                                 all_ok = false;
@@ -194,14 +264,24 @@ pub fn check(name: &str, params: &serde_json::Map<String, Value>) -> Result<(), 
             for item in arr {
                 let refused = match lax(ParamKind::Float, item) {
                     Err(refused) => Some(refused),
-                    Ok(Some(n)) if !n.is_finite() => Some(("Input should be a finite number".into(), "finite_number")),
-                    Ok(Some(n)) if n < *lo => Some((format!("Input should be greater than or equal to {}", bound(*lo)), "greater_than_equal")),
-                    Ok(Some(n)) if n > *hi => Some((format!("Input should be less than or equal to {}", bound(*hi)), "less_than_equal")),
+                    Ok(Some(n)) if !n.is_finite() => {
+                        Some(("Input should be a finite number".into(), "finite_number"))
+                    }
+                    Ok(Some(n)) if n < *lo => Some((
+                        format!("Input should be greater than or equal to {}", bound(*lo)),
+                        "greater_than_equal",
+                    )),
+                    Ok(Some(n)) if n > *hi => Some((
+                        format!("Input should be less than or equal to {}", bound(*hi)),
+                        "less_than_equal",
+                    )),
                     Ok(_) => None,
                 };
                 if let Some((msg, err_kind)) = refused {
                     let (value, ty) = python(item);
-                    errors.push(format!("{key}\n  {msg} [type={err_kind}, input_value={value}, input_type={ty}]"));
+                    errors.push(format!(
+                        "{key}\n  {msg} [type={err_kind}, input_value={value}, input_type={ty}]"
+                    ));
                 }
             }
             continue;
@@ -214,7 +294,11 @@ pub fn check(name: &str, params: &serde_json::Map<String, Value>) -> Result<(), 
                         [] => String::new(),
                         [a] => format!("'{a}'"),
                         [init @ .., last] => {
-                            let head = init.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(", ");
+                            let head = init
+                                .iter()
+                                .map(|s| format!("'{s}'"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
                             format!("{head} or '{last}'")
                         }
                     };
@@ -226,15 +310,21 @@ pub fn check(name: &str, params: &serde_json::Map<String, Value>) -> Result<(), 
                 Ok(Some(n)) if !matches!(kind, ParamKind::Bool) && !n.is_finite() => {
                     Some(("Input should be a finite number".into(), "finite_number"))
                 }
-                Ok(Some(n)) if def.id == crate::algorithms::AlgorithmId::Contours && *key == "increment" && n <= 0.0 => {
+                Ok(Some(n))
+                    if def.id == crate::algorithms::AlgorithmId::Contours
+                        && *key == "increment"
+                        && n <= 0.0 =>
+                {
                     Some(("Input should be greater than 0".into(), "greater_than"))
                 }
-                Ok(Some(n)) if !matches!(kind, ParamKind::Bool) && n < *lo => {
-                    Some((format!("Input should be greater than or equal to {}", bound(*lo)), "greater_than_equal"))
-                }
-                Ok(Some(n)) if !matches!(kind, ParamKind::Bool) && n > *hi => {
-                    Some((format!("Input should be less than or equal to {}", bound(*hi)), "less_than_equal"))
-                }
+                Ok(Some(n)) if !matches!(kind, ParamKind::Bool) && n < *lo => Some((
+                    format!("Input should be greater than or equal to {}", bound(*lo)),
+                    "greater_than_equal",
+                )),
+                Ok(Some(n)) if !matches!(kind, ParamKind::Bool) && n > *hi => Some((
+                    format!("Input should be less than or equal to {}", bound(*hi)),
+                    "less_than_equal",
+                )),
                 Ok(Some(n)) if matches!(kind, ParamKind::OddInt) && (n as i64) % 2 == 0 => {
                     Some(("Input should be an odd integer".into(), "odd_int"))
                 }
@@ -243,12 +333,20 @@ pub fn check(name: &str, params: &serde_json::Map<String, Value>) -> Result<(), 
         };
         if let Some((msg, kind)) = refused {
             let (value, ty) = python(v);
-            errors.push(format!("{key}\n  {msg} [type={kind}, input_value={value}, input_type={ty}]"));
+            errors.push(format!(
+                "{key}\n  {msg} [type={kind}, input_value={value}, input_type={ty}]"
+            ));
         }
     }
     if def.id == crate::algorithms::AlgorithmId::Contours && errors.is_empty() {
-        let minz = params.get("minz").and_then(|v| lax(ParamKind::Float, v).ok().flatten()).unwrap_or(DEFAULT_CONTOUR_MINZ);
-        let maxz = params.get("maxz").and_then(|v| lax(ParamKind::Float, v).ok().flatten()).unwrap_or(DEFAULT_CONTOUR_MAXZ);
+        let minz = params
+            .get("minz")
+            .and_then(|v| lax(ParamKind::Float, v).ok().flatten())
+            .unwrap_or(DEFAULT_CONTOUR_MINZ);
+        let maxz = params
+            .get("maxz")
+            .and_then(|v| lax(ParamKind::Float, v).ok().flatten())
+            .unwrap_or(DEFAULT_CONTOUR_MAXZ);
         if !minz.is_finite() || !maxz.is_finite() || minz >= maxz {
             errors.push(format!(
                 "minz\n  Input minz ({minz}) must be finite and strictly less than maxz ({maxz}) [type=value_error]"
@@ -258,7 +356,11 @@ pub fn check(name: &str, params: &serde_json::Map<String, Value>) -> Result<(), 
     if errors.is_empty() {
         return Ok(());
     }
-    let count = if errors.len() == 1 { "1 validation error".to_string() } else { format!("{} validation errors", errors.len()) };
+    let count = if errors.len() == 1 {
+        "1 validation error".to_string()
+    } else {
+        format!("{} validation errors", errors.len())
+    };
     Err(format!("{count} for {title}\n{}", errors.join("\n")))
 }
 
@@ -276,7 +378,9 @@ pub fn int_in(params: &serde_json::Map<String, Value>, key: &str, lo: u8, hi: u8
 }
 
 pub fn radius_m(params: &serde_json::Map<String, Value>) -> Option<f32> {
-    number(params, "radius_m").filter(|x| (1.0..=100_000.0).contains(x)).map(|x| x as f32)
+    number(params, "radius_m")
+        .filter(|x| (1.0..=100_000.0).contains(x))
+        .map(|x| x as f32)
 }
 
 pub fn boolean(params: &serde_json::Map<String, Value>, key: &str) -> Option<bool> {
@@ -333,7 +437,11 @@ pub(crate) fn lupton_params(
     let minimum = float3(map, "minimum")
         .or_else(|| float3(map, "min"))
         .unwrap_or([0.0; 3]);
-    cogzilla_kernel::LuptonParams { q, stretch, minimum }
+    cogzilla_kernel::LuptonParams {
+        q,
+        stretch,
+        minimum,
+    }
 }
 
 #[cfg(test)]

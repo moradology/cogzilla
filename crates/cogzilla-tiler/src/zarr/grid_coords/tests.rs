@@ -309,7 +309,9 @@ fn sample_plane_cpu_exact_int64_preserves_64bit_precision_and_nodata() {
 
 #[test]
 fn irregular_axis_max_uses_mapped_cell_edges() {
-    let xs: Vec<f64> = std::iter::once(0.0).chain((10..=20).map(|v| f64::from(v) / 10.0)).collect();
+    let xs: Vec<f64> = std::iter::once(0.0)
+        .chain((10..=20).map(|v| f64::from(v) / 10.0))
+        .collect();
     let mut geo = regular_geo_wgs84(12, 2, -0.5, 1.5, 1.0, -1.0, false);
     geo.grid = ZarrGrid::Rectilinear1D(cogzilla_zarr::RectilinearGrid {
         x: cogzilla_zarr::RectilinearAxis::from_centers("x", &xs).unwrap(),
@@ -317,17 +319,31 @@ fn irregular_axis_max_uses_mapped_cell_edges() {
     });
     geo.bounds = [-0.5, -0.5, 2.05, 1.5];
     let built = build_zarr_rect_coords(&ZarrRectCoordsParams {
-        geo: &geo, dst_crs: &CrsModel::WGS84, dst_bounds: [-0.5, -0.5, 2.5, 1.5],
-        out_w: 3, out_h: 2, halo: 0, poly_mask: None, resample: ResampleMode::Max,
-    }).unwrap().unwrap();
+        geo: &geo,
+        dst_crs: &CrsModel::WGS84,
+        dst_bounds: [-0.5, -0.5, 2.5, 1.5],
+        out_w: 3,
+        out_h: 2,
+        halo: 0,
+        poly_mask: None,
+        resample: ResampleMode::Max,
+    })
+    .unwrap()
+    .unwrap();
     let mut vals = vec![0.0; 24];
     vals[4] = 100.0; // x = 1.3 falls within the middle cell [0.5, 1.5].
     vals[7] = 200.0; // x = 1.6 belongs to the last cell.
     let band = make_f32_band(12, 2, &vals);
     let blocks = [Some(&band)];
     let src = BandSource::try_new(12, 2, 12, 2, 0, 0, 1, 1, &blocks).unwrap();
-    assert_eq!(built.sample_plane_cpu(&src, ResampleMode::Max, None)[..3], [0.0, 100.0, 200.0]);
-    assert_eq!(built.sample_plane_cpu_f64(&src, ResampleMode::Max)[..3], [0.0, 100.0, 200.0]);
+    assert_eq!(
+        built.sample_plane_cpu(&src, ResampleMode::Max, None)[..3],
+        [0.0, 100.0, 200.0]
+    );
+    assert_eq!(
+        built.sample_plane_cpu_f64(&src, ResampleMode::Max)[..3],
+        [0.0, 100.0, 200.0]
+    );
 }
 
 #[test]

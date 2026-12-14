@@ -15,9 +15,11 @@ use cogzilla_tms::GeoBox;
 
 use crate::buffer::RasterBuffer;
 use crate::error::TilerError;
+use crate::plan::{
+    DatasetInfo, EncodedOutput, PointOpts, PointResult, ReadOpts, RenderPlan, Target,
+};
 #[cfg(feature = "zonal")]
 use crate::plan::{DatasetStatistics, DatasetStatsOpts};
-use crate::plan::{DatasetInfo, EncodedOutput, PointOpts, PointResult, ReadOpts, RenderPlan, Target};
 use crate::reader::DatasetReader;
 
 /// Target-portable boxed future (`+ Send` on native, single-threaded on `wasm32`).

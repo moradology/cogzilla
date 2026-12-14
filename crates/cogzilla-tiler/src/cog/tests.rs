@@ -72,7 +72,9 @@ fn zero_decode_passthrough_matches_aligned_jpeg_and_webp_and_rejects_transforms(
         tile_size: 256,
         style: &rgb_id,
         resample: ResampleMode::Bilinear,
-        format: OutputFormat::Webp { quality: Some(85.0) },
+        format: OutputFormat::Webp {
+            quality: Some(85.0),
+        },
         unscale: false,
     };
     assert_eq!(
@@ -101,7 +103,12 @@ fn zero_decode_passthrough_matches_aligned_jpeg_and_webp_and_rejects_transforms(
         ..req_jpeg
     };
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::WEB_MERCATOR, &ifd_jpeg, None, req_rescaled),
+        aligned_passthrough_tile_coord::<256>(
+            &CrsModel::WEB_MERCATOR,
+            &ifd_jpeg,
+            None,
+            req_rescaled
+        ),
         None
     );
 
@@ -125,7 +132,12 @@ fn zero_decode_passthrough_matches_aligned_jpeg_and_webp_and_rejects_transforms(
     ifd_shifted.pixel_to_crs.c += ifd_shifted.pixel_to_crs.a * 128.0;
     ifd_shifted.crs_to_pixel = ifd_shifted.pixel_to_crs.invert().unwrap();
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::WEB_MERCATOR, &ifd_shifted, None, req_jpeg),
+        aligned_passthrough_tile_coord::<256>(
+            &CrsModel::WEB_MERCATOR,
+            &ifd_shifted,
+            None,
+            req_jpeg
+        ),
         None
     );
 
@@ -136,7 +148,9 @@ fn zero_decode_passthrough_matches_aligned_jpeg_and_webp_and_rejects_transforms(
     );
     assert_eq!(
         spliced.as_ref(),
-        &[0xFF, 0xD8, 0xFF, 0xDB, 0x01, 0x02, 0xFF, 0xC0, 0xAA, 0xBB, 0xFF, 0xD9]
+        &[
+            0xFF, 0xD8, 0xFF, 0xDB, 0x01, 0x02, 0xFF, 0xC0, 0xAA, 0xBB, 0xFF, 0xD9
+        ]
     );
 }
 
@@ -208,8 +222,14 @@ fn tile_fetch_range_for_plan_pads_large_footprint() {
     let ifd = make_aligned_ifd(TileCoord::new(8, 0, 0), Compression::None, 256, 32, 32);
     let (tx0, _tx1, ty0, _ty1) =
         tile_fetch_range_for_plan(&plan, ResampleMode::Average, 0, &ifd).unwrap();
-    assert_eq!(tx0, 0, "footprint sx=16 at u=260 must fetch left neighbor tile 0");
-    assert_eq!(ty0, 0, "footprint sy=16 at v=260 must fetch top neighbor tile 0");
+    assert_eq!(
+        tx0, 0,
+        "footprint sx=16 at u=260 must fetch left neighbor tile 0"
+    );
+    assert_eq!(
+        ty0, 0,
+        "footprint sy=16 at v=260 must fetch top neighbor tile 0"
+    );
 
     // TPI radius=16 at scale=2.0 reaches ceil(16*2.0)+1 = 33 source pixels across tile edge u=265 -> tile 0.
     let mut u2 = [0.0f32; 256];
@@ -229,18 +249,36 @@ fn tile_fetch_range_for_plan_pads_large_footprint() {
     };
     let (tpi_tx0, _, tpi_ty0, _) =
         tile_fetch_range_for_plan(&plan2, ResampleMode::Bilinear, 16, &ifd).unwrap();
-    assert_eq!(tpi_tx0, 0, "TPI r=16 scale=2.0 at u=265 must fetch left neighbor tile 0");
-    assert_eq!(tpi_ty0, 0, "TPI r=16 scale=2.0 at v=265 must fetch top neighbor tile 0");
+    assert_eq!(
+        tpi_tx0, 0,
+        "TPI r=16 scale=2.0 at u=265 must fetch left neighbor tile 0"
+    );
+    assert_eq!(
+        tpi_ty0, 0,
+        "TPI r=16 scale=2.0 at v=265 must fetch top neighbor tile 0"
+    );
 
     // Zero tile dimensions or empty tile grid return None across both widened and default paths.
     let mut zero_tw = ifd.clone();
     zero_tw.tile_width = 0;
-    assert_eq!(tile_fetch_range_for_plan(&plan, ResampleMode::Average, 0, &zero_tw), None);
-    assert_eq!(tile_fetch_range_for_plan(&plan, ResampleMode::Nearest, 0, &zero_tw), None);
+    assert_eq!(
+        tile_fetch_range_for_plan(&plan, ResampleMode::Average, 0, &zero_tw),
+        None
+    );
+    assert_eq!(
+        tile_fetch_range_for_plan(&plan, ResampleMode::Nearest, 0, &zero_tw),
+        None
+    );
     let mut empty_grid = ifd.clone();
     empty_grid.tiles_across = 0;
-    assert_eq!(tile_fetch_range_for_plan(&plan, ResampleMode::Average, 0, &empty_grid), None);
-    assert_eq!(tile_fetch_range_for_plan(&plan, ResampleMode::Nearest, 0, &empty_grid), None);
+    assert_eq!(
+        tile_fetch_range_for_plan(&plan, ResampleMode::Average, 0, &empty_grid),
+        None
+    );
+    assert_eq!(
+        tile_fetch_range_for_plan(&plan, ResampleMode::Nearest, 0, &empty_grid),
+        None
+    );
 }
 
 #[cfg(feature = "expr-vm")]
@@ -266,7 +304,9 @@ fn value_bands_covers_custom_expr_and_terrain() {
     assert_eq!(
         crate::plan::RenderStyle::Terrain {
             band_1based: 1,
-            algorithm: cogzilla_kernel::DemAlgorithm::Terrarium { nodata_height: None },
+            algorithm: cogzilla_kernel::DemAlgorithm::Terrarium {
+                nodata_height: None
+            },
             math: None,
         }
         .output_bands(),
@@ -312,7 +352,10 @@ fn format_float_tile_handles_raw_f64_and_npy_f64() {
     let hdr_len = u16::from_le_bytes([npy64[8], npy64[9]]) as usize;
     let hdr = std::str::from_utf8(&npy64[10..10 + hdr_len]).unwrap();
     assert!(hdr.contains("<f8"), "expected float64 dtype, got {hdr}");
-    assert!(hdr.contains("(2, 2, 2)"), "expected (band+mask, 2, 2), got {hdr}");
+    assert!(
+        hdr.contains("(2, 2, 2)"),
+        "expected (band+mask, 2, 2), got {hdr}"
+    );
 }
 
 #[test]
@@ -406,9 +449,7 @@ fn resolve_dem_algorithm_and_pixel_size_uses_ground_meters_at_high_latitude() {
 
 /// Build an in-memory 3×3-tile Float32 EPSG:3857 DEM COG centered on `tile` (which sits at
 /// internal tile `(1, 1)` with full neighbor tiles on all four sides for DEM stencils).
-fn make_synthetic_dem_cog(
-    tile: TileCoord,
-) -> (cogzilla_io::MemoryByteStore, OpenedCog) {
+fn make_synthetic_dem_cog(tile: TileCoord) -> (cogzilla_io::MemoryByteStore, OpenedCog) {
     let mut ifd = make_aligned_ifd(tile, Compression::None, 256, 3, 3);
     ifd.sample_type = SampleType::Float32;
     ifd.samples_per_pixel = 1;
@@ -523,7 +564,11 @@ async fn dem_with_expr_gpu_cpu_parity_at_high_latitude() {
         };
 
         let (cpu_bytes, cpu_path) = cpu_ctx
-            .render_tile_style_with_ortho_and_path(&cog, req, &crate::ortho::OrthoOptions::default())
+            .render_tile_style_with_ortho_and_path(
+                &cog,
+                req,
+                &crate::ortho::OrthoOptions::default(),
+            )
             .await
             .unwrap();
         assert_eq!(cpu_path, crate::plan::RenderPath::FusedCpu);
@@ -543,7 +588,11 @@ async fn dem_with_expr_gpu_cpu_parity_at_high_latitude() {
         }
 
         let (gpu_bytes, gpu_path) = gpu_ctx
-            .render_tile_style_with_ortho_and_path(&cog, req, &crate::ortho::OrthoOptions::default())
+            .render_tile_style_with_ortho_and_path(
+                &cog,
+                req,
+                &crate::ortho::OrthoOptions::default(),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -568,7 +617,12 @@ async fn dem_with_expr_gpu_cpu_parity_at_high_latitude() {
 
 /// Build a minimal classic little-endian EPSG:4326 GeoTIFF with `PhotometricInterpretation = 0`
 /// (`MinIsWhite` / `WhiteIsZero`), 1 band, uncompressed, 1 strip covering `[0.0, 0.0, 2.0, 2.0]`.
-fn build_miniswhite_geotiff_bytes(bits_per_sample: u16, width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
+fn build_miniswhite_geotiff_bytes(
+    bits_per_sample: u16,
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+) -> Vec<u8> {
     cogzilla_tiff::fixture::GeoTiffBuilder::new(width, height)
         .bounds([0.0, 0.0, 2.0, 2.0])
         .raw_photometric(0)
@@ -600,7 +654,11 @@ async fn miniswhite_u16_visual_png_inverts_and_npy_preserves_raw_samples() {
 
     let store = cogzilla_io::MemoryByteStore::new();
     store.insert("mem://miniswhite_u16.tif", tif_bytes);
-    let cog = Arc::new(OpenedCog::from_index(127_416, "mem://miniswhite_u16.tif", index));
+    let cog = Arc::new(OpenedCog::from_index(
+        127_416,
+        "mem://miniswhite_u16.tif",
+        index,
+    ));
     let mut cpu_ctx = TilerContext::new(store.clone(), 8 * 1024 * 1024);
     cpu_ctx.gpu = crate::gpu::GpuSlot::none();
 
@@ -673,7 +731,7 @@ async fn miniswhite_u16_visual_png_inverts_and_npy_preserves_raw_samples() {
     )
     .await
     .expect("render 16-bit MinIsWhite PNG");
-#[cfg(feature = "deflate")]
+    #[cfg(feature = "deflate")]
     {
         let (w, h, rgba) = cogzilla_codec::png::decode_png_rgba(&png).expect("decode PNG");
         assert_eq!((w, h), (2, 2));
@@ -703,14 +761,24 @@ async fn miniswhite_u16_visual_png_inverts_and_npy_preserves_raw_samples() {
             let gpu_png = crate::bbox::render_bbox_with_request(
                 &gpu_ctx,
                 std::slice::from_ref(&cog),
-                &crate::bbox::BboxRenderRequest::new([0.0, 0.0, 2.0, 2.0], 2, 2, &style, OutputFormat::Png)
-                    .dst_crs(&CrsModel::WGS84)
-                    .resample(ResampleMode::Nearest),
+                &crate::bbox::BboxRenderRequest::new(
+                    [0.0, 0.0, 2.0, 2.0],
+                    2,
+                    2,
+                    &style,
+                    OutputFormat::Png,
+                )
+                .dst_crs(&CrsModel::WGS84)
+                .resample(ResampleMode::Nearest),
             )
             .await
             .expect("GPU render 16-bit MinIsWhite PNG");
-            let (_, _, gpu_rgba) = cogzilla_codec::png::decode_png_rgba(&gpu_png).expect("decode GPU PNG");
-            assert_eq!(gpu_rgba, rgba, "GPU and CPU 16-bit MinIsWhite renders must match");
+            let (_, _, gpu_rgba) =
+                cogzilla_codec::png::decode_png_rgba(&gpu_png).expect("decode GPU PNG");
+            assert_eq!(
+                gpu_rgba, rgba,
+                "GPU and CPU 16-bit MinIsWhite renders must match"
+            );
         }
     }
     #[cfg(not(feature = "deflate"))]
@@ -767,7 +835,11 @@ async fn miniswhite_u8_control_fixture_maps_zero_white_and_255_black() {
 
     let store = cogzilla_io::MemoryByteStore::new();
     store.insert("mem://miniswhite_u8.tif", tif_bytes);
-    let cog = Arc::new(OpenedCog::from_index(127_408, "mem://miniswhite_u8.tif", index));
+    let cog = Arc::new(OpenedCog::from_index(
+        127_408,
+        "mem://miniswhite_u8.tif",
+        index,
+    ));
     let mut cpu_ctx = TilerContext::new(store, 8 * 1024 * 1024);
     cpu_ctx.gpu = crate::gpu::GpuSlot::none();
 
@@ -859,9 +931,15 @@ async fn multipage_tiff_preview_ignores_extra_page_and_uses_true_overview() {
         let npy = crate::bbox::render_bbox_with_request(
             &ctx,
             std::slice::from_ref(&cog),
-            &crate::bbox::BboxRenderRequest::new([0.0, 0.0, 1.0, 1.0], 32, 32, &style, OutputFormat::Npy)
-                .dst_crs(&CrsModel::WGS84)
-                .resample(ResampleMode::Nearest),
+            &crate::bbox::BboxRenderRequest::new(
+                [0.0, 0.0, 1.0, 1.0],
+                32,
+                32,
+                &style,
+                OutputFormat::Npy,
+            )
+            .dst_crs(&CrsModel::WGS84)
+            .resample(ResampleMode::Nearest),
         )
         .await
         .expect("render reduced preview");
@@ -882,16 +960,26 @@ async fn multipage_tiff_preview_ignores_extra_page_and_uses_true_overview() {
 
     let store = cogzilla_io::MemoryByteStore::new();
     store.insert("mem://multipage_ovr.tif", tif_ovr);
-    let cog = Arc::new(OpenedCog::from_index(1186, "mem://multipage_ovr.tif", index_ovr));
+    let cog = Arc::new(OpenedCog::from_index(
+        1186,
+        "mem://multipage_ovr.tif",
+        index_ovr,
+    ));
     let mut ctx = TilerContext::new(store, 8 * 1024 * 1024);
     ctx.gpu = crate::gpu::GpuSlot::none();
 
     let npy = crate::bbox::render_bbox_with_request(
         &ctx,
         std::slice::from_ref(&cog),
-        &crate::bbox::BboxRenderRequest::new([0.0, 0.0, 1.0, 1.0], 32, 32, &style, OutputFormat::Npy)
-            .dst_crs(&CrsModel::WGS84)
-            .resample(ResampleMode::Nearest),
+        &crate::bbox::BboxRenderRequest::new(
+            [0.0, 0.0, 1.0, 1.0],
+            32,
+            32,
+            &style,
+            OutputFormat::Npy,
+        )
+        .dst_crs(&CrsModel::WGS84)
+        .resample(ResampleMode::Nearest),
     )
     .await
     .expect("render overview preview");
@@ -1086,7 +1174,8 @@ async fn cpu_render_with_semaphore_gates_heavy_and_bypasses_lightweight_renders(
     let t_512 = tokio::spawn({
         let sem = Arc::clone(&sem);
         async move {
-            let v = run_cpu_render_with_semaphore(&sem, 512, ResampleMode::Nearest, || 512u32).await;
+            let v =
+                run_cpu_render_with_semaphore(&sem, 512, ResampleMode::Nearest, || 512u32).await;
             let _ = done_512_tx.send(v);
         }
     });
@@ -1158,7 +1247,11 @@ async fn cpu_render_with_semaphore_gates_heavy_and_bypasses_lightweight_renders(
     assert_eq!(sem.available_permits(), 1);
 }
 
-#[cfg(all(feature = "native-io", feature = "expr-vm", not(target_arch = "wasm32")))]
+#[cfg(all(
+    feature = "native-io",
+    feature = "expr-vm",
+    not(target_arch = "wasm32")
+))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expr_vm_256_nearest_render_acquires_cpu_render_semaphore() {
     use std::time::Duration;

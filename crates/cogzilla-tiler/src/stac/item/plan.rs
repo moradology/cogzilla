@@ -279,7 +279,9 @@ pub(crate) fn bind_multi_epoch_slots(
     asset_as_band: bool,
 ) -> Result<BoundMultiEpochPlan, TilerError> {
     if band_counts.len() != plan.selections.len() {
-        return Err(TilerError::BadRequest("multi-epoch asset count mismatch".into()));
+        return Err(TilerError::BadRequest(
+            "multi-epoch asset count mismatch".into(),
+        ));
     }
     let mut picked: Vec<Vec<u16>> = Vec::with_capacity(band_counts.len());
     for (sel, &nb) in plan.selections.iter().zip(band_counts) {
@@ -348,7 +350,9 @@ pub(crate) fn bind_multi_epoch_slots(
                     .iter()
                     .position(|s| s.epoch_1based == *epoch && s.asset_name == *asset)
                     .ok_or_else(|| {
-                        TilerError::BadRequest(format!("asset 't{epoch}_{asset}' not in selections"))
+                        TilerError::BadRequest(format!(
+                            "asset 't{epoch}_{asset}' not in selections"
+                        ))
                     })?;
                 let k = band.unwrap_or(1);
                 let pos = picked[idx]

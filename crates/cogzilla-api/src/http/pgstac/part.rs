@@ -1,25 +1,35 @@
-
-use bytes::Bytes;
-use cogzilla_tiler::{OutputFormat, ResampleMode};
-use cogzilla_tiler::Selection;
-use cogzilla_pgstac::PgStac;
-use crate::pgstac_http::query_params::{own_size_error, query_value};
-use crate::pgstac_http::search_meta::bbox_polygon;
-use cogzilla_tiler::SampleType;
-use cogzilla_tiler::pgstac_ops::{CrsMosaicParams, Look, MosaicColormap, PartSize, PlanesTile, Window, as_geotiff, burn_polygon_mask, compute_part_planes_dims, open_first_scene_cogs, polygons_of_collection, render_crs_bbox_mosaic};
-use cogzilla_tiler::TilerError;
 use crate::http::Resp;
 use crate::http::array_type::ArrayRule;
 use crate::http::band_request::to_style_inputs;
 use crate::http::parsing::parse_pq_ext_format;
-use crate::http::pgstac::{Ctx, MosaicSource, PixelItemsQuery, db_error, detail, engine_error, no_content, pixel_items, placed_as};
 use crate::http::pgstac::search::collect_scenes;
-use crate::http::pgstac::validation::{check_mosaic_query, expression_names, format_error, normalized_index_as_band_math, parse_feature_body, parse_feature_path, part_grid, planes_read_all, renderer_assets, resolve_coord_crs, resolve_dst_crs, resolve_pg_part_bboxes, wants_planes};
+use crate::http::pgstac::validation::{
+    check_mosaic_query, expression_names, format_error, normalized_index_as_band_math,
+    parse_feature_body, parse_feature_path, part_grid, planes_read_all, renderer_assets,
+    resolve_coord_crs, resolve_dst_crs, resolve_pg_part_bboxes, wants_planes,
+};
+use crate::http::pgstac::{
+    Ctx, MosaicSource, PixelItemsQuery, db_error, detail, engine_error, no_content, pixel_items,
+    placed_as,
+};
 use crate::http::query::ParsedQuery;
+use crate::pgstac_http::query_params::{own_size_error, query_value};
+use crate::pgstac_http::search_meta::bbox_polygon;
 use crate::stats::PolygonMask;
+use bytes::Bytes;
+use cogzilla_pgstac::PgStac;
+use cogzilla_tiler::SampleType;
+use cogzilla_tiler::Selection;
+use cogzilla_tiler::TilerError;
+use cogzilla_tiler::pgstac_ops::{
+    CrsMosaicParams, Look, MosaicColormap, PartSize, PlanesTile, Window, as_geotiff,
+    burn_polygon_mask, compute_part_planes_dims, open_first_scene_cogs, polygons_of_collection,
+    render_crs_bbox_mosaic,
+};
+use cogzilla_tiler::{OutputFormat, ResampleMode};
 use http_body_util::Full;
-use hyper::{Response, StatusCode};
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
+use hyper::{Response, StatusCode};
 use serde_json::Value;
 use std::sync::Arc;
 pub(super) struct PartImageSpec<'a> {
@@ -33,16 +43,32 @@ pub(super) struct PartImageSpec<'a> {
 }
 
 pub(super) async fn part_image(
-    ctx: &Ctx<'_>, pg: &PgStac, spec: &PartImageSpec<'_>, pq: ParsedQuery, pairs: &[(String, String)],
+    ctx: &Ctx<'_>,
+    pg: &PgStac,
+    spec: &PartImageSpec<'_>,
+    pq: ParsedQuery,
+    pairs: &[(String, String)],
 ) -> Resp {
     part_image_of(ctx, pg, spec, pq, pairs, None).await
 }
 
 pub(super) async fn part_image_of(
-    ctx: &Ctx<'_>, pg: &PgStac, spec: &PartImageSpec<'_>, mut pq: ParsedQuery, pairs: &[(String, String)],
+    ctx: &Ctx<'_>,
+    pg: &PgStac,
+    spec: &PartImageSpec<'_>,
+    mut pq: ParsedQuery,
+    pairs: &[(String, String)],
     output_dtype: Option<SampleType>,
 ) -> Resp {
-    let PartImageSpec { source, geometry, searched, bbox, mask, size, ext } = *spec;
+    let PartImageSpec {
+        source,
+        geometry,
+        searched,
+        bbox,
+        mask,
+        size,
+        ext,
+    } = *spec;
     let res: Result<Resp, Resp> = async {
         if let Some(resp) = format_error(ext) { return Err(resp); }
         let index = normalized_index_as_band_math(&mut pq, ext);
@@ -158,17 +184,48 @@ pub(super) async fn part_image_of(
         resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
         Ok(placed_as(resp, bbox, drawn_epsg, query_value(pairs, "dst_crs").or_else(|| query_value(pairs, "coord_crs"))))
     }.await;
-    match res { Ok(r) | Err(r) => r }
+    match res {
+        Ok(r) | Err(r) => r,
+    }
 }
 
 pub(super) async fn feature_image(
-    ctx: &Ctx<'_>, pg: &PgStac, source: MosaicSource<'_>, rest: &[&str],
-    body: Option<&Bytes>, pq: ParsedQuery, pairs: &[(String, String)],
+    ctx: &Ctx<'_>,
+    pg: &PgStac,
+    source: MosaicSource<'_>,
+    rest: &[&str],
+    body: Option<&Bytes>,
+    pq: ParsedQuery,
+    pairs: &[(String, String)],
 ) -> Resp {
-    let (size, ext) = match parse_feature_path(rest, pairs) { Ok(v) => v, Err(r) => return r };
-    let geojson = match parse_feature_body(body) { Ok(g) => g, Err(r) => return r };
-    let (mask, bbox) = match PolygonMask::from_geojson(&polygons_of_collection(&geojson)) { Ok(m) => m, Err(e) => return engine_error(&e.into()) };
+    let (size, ext) = match parse_feature_path(rest, pairs) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let geojson = match parse_feature_body(body) {
+        Ok(g) => g,
+        Err(r) => return r,
+    };
+    let (mask, bbox) = match PolygonMask::from_geojson(&polygons_of_collection(&geojson)) {
+        Ok(m) => m,
+        Err(e) => return engine_error(&e.into()),
+    };
     let mask_opt = pq.shape_mask.then_some(&mask);
     let geom = bbox_polygon(bbox);
-    part_image(ctx, pg, &PartImageSpec { source, geometry: &geom, searched: None, bbox, mask: mask_opt, size, ext }, pq, pairs).await
+    part_image(
+        ctx,
+        pg,
+        &PartImageSpec {
+            source,
+            geometry: &geom,
+            searched: None,
+            bbox,
+            mask: mask_opt,
+            size,
+            ext,
+        },
+        pq,
+        pairs,
+    )
+    .await
 }

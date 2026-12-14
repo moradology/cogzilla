@@ -154,7 +154,10 @@ impl DtypeRule {
         let u32_b = (self.mask & Self::bit(T::Uint32)) != 0;
         let u16_b = (self.mask & (Self::bit(T::Uint12) | Self::bit(T::Uint16))) != 0;
         let u8_b = (self.mask
-            & (Self::bit(T::Bool) | Self::bit(T::Uint1) | Self::bit(T::Uint4) | Self::bit(T::Uint8)))
+            & (Self::bit(T::Bool)
+                | Self::bit(T::Uint1)
+                | Self::bit(T::Uint4)
+                | Self::bit(T::Uint8)))
             != 0;
         let max_u: u32 = if u64_b {
             64
@@ -201,11 +204,7 @@ impl DtypeRule {
                 if max_s == 64 && max_u < 64 {
                     T::Int64
                 } else {
-                    let needed = if max_u * 2 > max_s {
-                        max_u * 2
-                    } else {
-                        max_s
-                    };
+                    let needed = if max_u * 2 > max_s { max_u * 2 } else { max_s };
                     match needed {
                         16 => T::Int16,
                         32 => T::Int32,
@@ -279,7 +278,10 @@ fn where_branches(expr: &str) -> Option<(&str, &str)> {
         }
     }
     if depth == 0 && found == 2 {
-        Some((inner[commas[0] + 1..commas[1]].trim(), inner[commas[1] + 1..].trim()))
+        Some((
+            inner[commas[0] + 1..commas[1]].trim(),
+            inner[commas[1] + 1..].trim(),
+        ))
     } else {
         None
     }
@@ -332,9 +334,9 @@ fn single_expr_type(expr: &str, read: SampleType) -> SampleType {
                     i += 1;
                 }
                 let ident = &e[start..i];
-                let is_band = ident
-                    .strip_prefix(['b', 'B'])
-                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|c| c.is_ascii_digit()));
+                let is_band = ident.strip_prefix(['b', 'B']).is_some_and(|rest| {
+                    !rest.is_empty() && rest.bytes().all(|c| c.is_ascii_digit())
+                });
                 let is_int_fn = matches!(
                     ident.to_ascii_lowercase().as_str(),
                     "bit" | "in" | "bitand" | "bitor" | "xor" | "bitxor" | "bitnot" | "shl" | "shr"
@@ -538,7 +540,11 @@ impl SceneRounding {
     /// `whole` is false (unscaled, band math, or not the bands as read; see
     /// [`crate::plan::dims::reads_whole_numbers`]), the read is nearest (whole already), or
     /// `kind` is not an integer type.
-    pub fn of(whole: bool, kind: SampleType, resample: cogzilla_kernel::ResampleMode) -> Option<Self> {
+    pub fn of(
+        whole: bool,
+        kind: SampleType,
+        resample: cogzilla_kernel::ResampleMode,
+    ) -> Option<Self> {
         if !whole || resample == cogzilla_kernel::ResampleMode::Nearest {
             return None;
         }
@@ -601,7 +607,13 @@ impl RoundSample for f32 {
     #[inline(always)]
     fn round_within(self, lo: f64, hi: f64) -> f32 {
         let (lo, hi, v) = (lo as f32, hi as f32, round_ties_away_f32(self));
-        if v < lo { lo } else if v > hi { hi } else { v }
+        if v < lo {
+            lo
+        } else if v > hi {
+            hi
+        } else {
+            v
+        }
     }
 }
 
@@ -609,7 +621,13 @@ impl RoundSample for f64 {
     #[inline(always)]
     fn round_within(self, lo: f64, hi: f64) -> f64 {
         let v = self.round();
-        if v < lo { lo } else if v > hi { hi } else { v }
+        if v < lo {
+            lo
+        } else if v > hi {
+            hi
+        } else {
+            v
+        }
     }
 }
 
@@ -636,10 +654,19 @@ pub enum ArrayRule {
     Math { unscale: bool },
     /// An algorithm's output, typed as TiTiler's algorithm types it: its name, lowercase,
     /// and for `cast` the type asked (`None` when what was asked is not a type).
-    Algorithm { name: String, cast: Option<SampleType>, unscale: bool, resampled: bool },
+    Algorithm {
+        name: String,
+        cast: Option<SampleType>,
+        unscale: bool,
+        resampled: bool,
+    },
     /// A `/searches` pixel-selection mosaic fold (`stdev` → float64, `count` → uint8,
     /// named spectral index → float32, else band math or widened read type).
-    Selection { unscale: bool, selection: Selection, index: bool },
+    Selection {
+        unscale: bool,
+        selection: Selection,
+        index: bool,
+    },
 }
 
 impl ArrayRule {
@@ -665,9 +692,14 @@ impl ArrayRule {
             });
         }
         Some(if q.has_expr_raw() {
-            Self::Math { unscale: q.unscale() }
+            Self::Math {
+                unscale: q.unscale(),
+            }
         } else {
-            Self::Data { unscale: q.unscale(), resampled }
+            Self::Data {
+                unscale: q.unscale(),
+                resampled,
+            }
         })
     }
 
@@ -704,7 +736,11 @@ impl ArrayRule {
         } else {
             let widened = wider_type_many(reads.iter().copied())?;
             if widened.is_complex() {
-                if widened.needs_f64() { SampleType::Float64 } else { SampleType::Float32 }
+                if widened.needs_f64() {
+                    SampleType::Float64
+                } else {
+                    SampleType::Float32
+                }
             } else {
                 widened
             }
@@ -720,7 +756,9 @@ impl ArrayRule {
                 };
                 algorithm_type(name, *cast, read)
             }
-            Self::Selection { selection, index, .. } => {
+            Self::Selection {
+                selection, index, ..
+            } => {
                 if selection.is_dispersion() {
                     Some(SampleType::Float64)
                 } else if matches!(selection, Selection::Count) {
@@ -753,7 +791,11 @@ impl ArrayRule {
         for (own, read) in own.iter().zip(reads) {
             let t = match own {
                 Some(expr) => Self::Math { unscale }.kind(&[*read], Some(expr))?,
-                None => Self::Data { unscale, resampled: false }.kind(&[*read], None)?,
+                None => Self::Data {
+                    unscale,
+                    resampled: false,
+                }
+                .kind(&[*read], None)?,
             };
             stacked_rule.insert(t);
         }
@@ -785,14 +827,24 @@ impl ArrayRule {
     pub fn rounding(&self, kind: SampleType) -> Option<fn(f64) -> f64> {
         kind.storable_range()?;
         match self {
-            Self::Data { unscale: false, resampled: true } => Some(round_into(kind)),
-            Self::Algorithm { name, unscale: false, resampled: true, .. }
-                if matches!(name.as_str(), "min" | "max") =>
-            {
-                Some(round_into(kind))
-            }
-            Self::Algorithm { name, unscale: false, .. }
-                if matches!(name.to_ascii_lowercase().as_str(), "pansharpen" | "pan_sharpen") =>
+            Self::Data {
+                unscale: false,
+                resampled: true,
+            } => Some(round_into(kind)),
+            Self::Algorithm {
+                name,
+                unscale: false,
+                resampled: true,
+                ..
+            } if matches!(name.as_str(), "min" | "max") => Some(round_into(kind)),
+            Self::Algorithm {
+                name,
+                unscale: false,
+                ..
+            } if matches!(
+                name.to_ascii_lowercase().as_str(),
+                "pansharpen" | "pan_sharpen"
+            ) =>
             {
                 Some(round_into(kind))
             }
@@ -810,7 +862,9 @@ impl ArrayRule {
 /// The type TiTiler's algorithm `name` writes its output in, from the type `read` of the
 /// bands it works on (derived from [`crate::algorithms::ALGORITHMS`]).
 fn algorithm_type(name: &str, cast: Option<SampleType>, read: SampleType) -> Option<SampleType> {
-    crate::algorithms::lookup_algorithm(name)?.out_dtype.resolve(cast, read)
+    crate::algorithms::lookup_algorithm(name)?
+        .out_dtype
+        .resolve(cast, read)
 }
 
 #[cfg(test)]

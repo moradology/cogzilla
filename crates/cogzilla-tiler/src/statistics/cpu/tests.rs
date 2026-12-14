@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
-use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile, PlanarConfig};
 use crate::ExprProgram;
+use cogzilla_codec::{
+    AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile, PlanarConfig,
+};
 use cogzilla_raster::{GeoKeys, SampleType};
 
 use super::*;
@@ -17,7 +19,11 @@ fn make_f32_band(w: u32, h: u32, vals: &[f32], all_nodata: bool) -> DecodedBand 
         stats: BlockStats {
             all_nodata,
             no_nodata: !all_nodata && vals.iter().all(|v| v.is_finite()),
-            min: vals.iter().copied().filter(|v| v.is_finite()).fold(f32::INFINITY, f32::min),
+            min: vals
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .fold(f32::INFINITY, f32::min),
             max: vals
                 .iter()
                 .copied()
@@ -435,7 +441,10 @@ fn alpha_exclusion_bidx_unscale_nodata_override_and_expressions() {
     assert!(obj.contains_key("b1"));
     assert!(obj.contains_key("b2"));
     assert!(obj.contains_key("b3"));
-    assert!(!obj.contains_key("b4"), "alpha band should be excluded by default");
+    assert!(
+        !obj.contains_key("b4"),
+        "alpha band should be excluded by default"
+    );
     assert_eq!(obj["b1"]["valid_pixels"].as_u64(), Some(3));
     assert_eq!(obj["b1"]["min"].as_f64(), Some(12.0));
     assert_eq!(obj["b1"]["max"].as_f64(), Some(18.0));
@@ -541,7 +550,10 @@ fn unscale_high_precision_f64_scale_offset_preserves_exact_f64_with_or_without_g
     });
     let opts = StatsOptions::default();
     let expr_opts = StatsOptions {
-        expressions: Some(vec![("b2".to_string(), ExprProgram::compile("b2").unwrap().into_program())]),
+        expressions: Some(vec![(
+            "b2".to_string(),
+            ExprProgram::compile("b2").unwrap().into_program(),
+        )]),
         ..StatsOptions::default()
     };
     let run = |opts: &StatsOptions, gpu| {
@@ -566,7 +578,10 @@ fn unscale_high_precision_f64_scale_offset_preserves_exact_f64_with_or_without_g
     };
 
     // Exact zonal statistics unscale with the same full-precision coefficients.
-    assert_eq!(crate::zonal_native::scale_offset_f64(&cog, 1, true), Some((scale2, offset2)));
+    assert_eq!(
+        crate::zonal_native::scale_offset_f64(&cog, 1, true),
+        Some((scale2, offset2))
+    );
 
     // Check CPU-only path and (when available) with a live GPU backend attached.
     let mut gpu_opt = crate::gpu::GpuBackend::try_init(16 * 1024 * 1024);

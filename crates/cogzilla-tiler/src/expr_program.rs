@@ -41,7 +41,9 @@ impl ExprProgram {
     pub fn from_pointwise_ops(ops: Vec<Op>, used_bands: Vec<u16>) -> Result<Self, String> {
         let bands = used_bands
             .iter()
-            .map(|&n| Band::new(n).ok_or_else(|| format!("invalid band number {n} (bands are 1-based)")))
+            .map(|&n| {
+                Band::new(n).ok_or_else(|| format!("invalid band number {n} (bands are 1-based)"))
+            })
             .collect::<Result<Vec<_>, _>>()?;
         PointwiseProgram::from_ops(ops, bands)
             .map(|p| Self::from(Program::Pointwise(p)))
@@ -130,7 +132,13 @@ impl ExprProgram {
     /// Evaluate over padded `full_w x full_h` band planes (slot order), writing the
     /// `(full_w - 2*halo) x (full_h - 2*halo)` interior into `out`. Mis-sized inputs leave `out`
     /// filled with `NaN`.
-    pub fn eval_plane_with_halo(&self, planes: &[&[f32]], full_w: usize, full_h: usize, out: &mut [f32]) {
+    pub fn eval_plane_with_halo(
+        &self,
+        planes: &[&[f32]],
+        full_w: usize,
+        full_h: usize,
+        out: &mut [f32],
+    ) {
         let res = self.program.eval_plane(planes, full_w, full_h, out);
         debug_assert!(res.is_ok(), "ExprProgram::eval_plane_with_halo: {res:?}");
         if res.is_err() {
@@ -142,7 +150,10 @@ impl ExprProgram {
 impl From<Program> for ExprProgram {
     fn from(program: Program) -> Self {
         let used_bands = Self::used_bands_of(&program);
-        Self { program, used_bands }
+        Self {
+            program,
+            used_bands,
+        }
     }
 }
 
@@ -155,7 +166,10 @@ impl ExprProgram {
     /// Wrap `(description, Program)` pairs, as `cogzilla_zonal::StatsOptions::expressions`
     /// holds them.
     pub fn wrap_all(exprs: &[(String, Program)]) -> Vec<(String, Self)> {
-        exprs.iter().map(|(d, p)| (d.clone(), Self::from(p.clone()))).collect()
+        exprs
+            .iter()
+            .map(|(d, p)| (d.clone(), Self::from(p.clone())))
+            .collect()
     }
 
     /// Unwrap into `(description, Program)` pairs for `cogzilla_zonal::StatsOptions`.

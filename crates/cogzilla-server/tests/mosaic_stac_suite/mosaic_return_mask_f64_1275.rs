@@ -65,7 +65,11 @@ fn write_single_band_cog(
         .bounds([min_x, min_y, max_x, max_y])
         .nodata(nodata)
         .build_typed_f64_fn(st, 1, |_, _, y| {
-            if y < hole_rows { nodata.expect("hole_rows > 0 requires nodata") } else { fill_val }
+            if y < hole_rows {
+                nodata.expect("hole_rows > 0 requires nodata")
+            } else {
+                fill_val
+            }
         });
     fs::write(path, bytes).expect("write single-band cog");
 }
@@ -88,7 +92,15 @@ async fn mosaic_f64_return_mask_false_is_bit_exact_with_return_mask_true() {
     // Scene 1: v1 with a nodata hole on top 32 rows; Scene 2: v2 fills the hole.
     let s1 = dir.path().join("scene1_f64.tif");
     let s2 = dir.path().join("scene2_f64.tif");
-    write_single_band_cog(&s1, tile, dim as u32, GeoTiffSample::F64, Some(-9999.0), hole_rows, v1);
+    write_single_band_cog(
+        &s1,
+        tile,
+        dim as u32,
+        GeoTiffSample::F64,
+        Some(-9999.0),
+        hole_rows,
+        v1,
+    );
     write_single_band_cog(&s2, tile, dim as u32, GeoTiffSample::F64, None, 0, v2);
 
     let mj_path = dir.path().join("f64_mosaic.json");
@@ -105,7 +117,10 @@ async fn mosaic_f64_return_mask_false_is_bit_exact_with_return_mask_true() {
             "mosaicjson",
             format!(
                 "/mosaicjson/tiles/WebMercatorQuad/{}/{}/{}.npy?url={}&resampling=nearest&pixel_selection=first",
-                tile.z, tile.x, tile.y, mj_path.display()
+                tile.z,
+                tile.x,
+                tile.y,
+                mj_path.display()
             ),
         ),
         (
@@ -119,7 +134,11 @@ async fn mosaic_f64_return_mask_false_is_bit_exact_with_return_mask_true() {
             "dynamic_mosaic",
             format!(
                 "/mosaic/tiles/WebMercatorQuad/{}/{}/{}.npy?url={}&url={}&resampling=nearest&pixel_selection=first",
-                tile.z, tile.x, tile.y, s1.display(), s2.display()
+                tile.z,
+                tile.x,
+                tile.y,
+                s1.display(),
+                s2.display()
             ),
         ),
     ];
@@ -136,10 +155,26 @@ async fn mosaic_f64_return_mask_false_is_bit_exact_with_return_mask_true() {
 
         assert_eq!(npy_t.descr, "<f8", "{label} return_mask=true dtype");
         assert_eq!(npy_f.descr, "<f8", "{label} return_mask=false dtype");
-        assert_eq!(npy_t.shape, vec![2, dim, dim], "{label} return_mask=true shape");
-        assert_eq!(npy_f.shape, vec![1, dim, dim], "{label} return_mask=false shape");
-        assert_eq!(npy_t.body.len(), 2 * plane_bytes, "{label} return_mask=true body len");
-        assert_eq!(npy_f.body.len(), plane_bytes, "{label} return_mask=false body len");
+        assert_eq!(
+            npy_t.shape,
+            vec![2, dim, dim],
+            "{label} return_mask=true shape"
+        );
+        assert_eq!(
+            npy_f.shape,
+            vec![1, dim, dim],
+            "{label} return_mask=false shape"
+        );
+        assert_eq!(
+            npy_t.body.len(),
+            2 * plane_bytes,
+            "{label} return_mask=true body len"
+        );
+        assert_eq!(
+            npy_f.body.len(),
+            plane_bytes,
+            "{label} return_mask=false body len"
+        );
 
         // Data plane must be bit-for-bit identical between return_mask=true and return_mask=false!
         assert_eq!(
@@ -177,7 +212,10 @@ async fn mosaic_f64_return_mask_false_is_bit_exact_with_return_mask_true() {
     for return_mask in [true, false] {
         let url = format!(
             "/mosaicjson/tiles/WebMercatorQuad/{}/{}/{}.tif?url={}&resampling=nearest&pixel_selection=first&return_mask={return_mask}",
-            tile.z, tile.x, tile.y, mj_clean.display()
+            tile.z,
+            tile.x,
+            tile.y,
+            mj_clean.display()
         );
         let resp = get(&engine, &url).await;
         assert_eq!(resp.status, StatusCode::OK, "tif return_mask={return_mask}");
@@ -210,8 +248,22 @@ async fn mosaic_int32_and_uint32_return_mask_false_is_bit_exact_with_return_mask
     let engine = test_engine();
 
     let cases: &[(&str, GeoTiffSample, &str, f64, f64, f64)] = &[
-        ("int32", GeoTiffSample::I32, "<i4", -9999.0, 16_777_217.0, 16_777_219.0),
-        ("uint32", GeoTiffSample::U32, "<u4", 0.0, 16_777_217.0, 16_777_219.0),
+        (
+            "int32",
+            GeoTiffSample::I32,
+            "<i4",
+            -9999.0,
+            16_777_217.0,
+            16_777_219.0,
+        ),
+        (
+            "uint32",
+            GeoTiffSample::U32,
+            "<u4",
+            0.0,
+            16_777_217.0,
+            16_777_219.0,
+        ),
     ];
 
     for &(tag, sample, expected_descr, nodata, v1, v2) in cases {
@@ -226,7 +278,10 @@ async fn mosaic_int32_and_uint32_return_mask_false_is_bit_exact_with_return_mask
 
         let base_url = format!(
             "/mosaicjson/tiles/WebMercatorQuad/{}/{}/{}.npy?url={}&resampling=nearest&pixel_selection=first",
-            tile.z, tile.x, tile.y, mj_path.display()
+            tile.z,
+            tile.x,
+            tile.y,
+            mj_path.display()
         );
         let resp_t = get(&engine, &format!("{base_url}&return_mask=true")).await;
         assert_eq!(resp_t.status, StatusCode::OK, "{tag} return_mask=true");
@@ -238,8 +293,16 @@ async fn mosaic_int32_and_uint32_return_mask_false_is_bit_exact_with_return_mask
 
         assert_eq!(npy_t.descr, expected_descr, "{tag} return_mask=true dtype");
         assert_eq!(npy_f.descr, expected_descr, "{tag} return_mask=false dtype");
-        assert_eq!(npy_t.shape, vec![2, dim, dim], "{tag} return_mask=true shape");
-        assert_eq!(npy_f.shape, vec![1, dim, dim], "{tag} return_mask=false shape");
+        assert_eq!(
+            npy_t.shape,
+            vec![2, dim, dim],
+            "{tag} return_mask=true shape"
+        );
+        assert_eq!(
+            npy_f.shape,
+            vec![1, dim, dim],
+            "{tag} return_mask=false shape"
+        );
         assert_eq!(
             &npy_t.body[..plane_bytes],
             npy_f.body,
@@ -247,17 +310,31 @@ async fn mosaic_int32_and_uint32_return_mask_false_is_bit_exact_with_return_mask
         );
 
         let top_px = match sample {
-            GeoTiffSample::I32 => f64::from(i32::from_le_bytes(npy_f.body[0..4].try_into().unwrap())),
-            GeoTiffSample::U32 => f64::from(u32::from_le_bytes(npy_f.body[0..4].try_into().unwrap())),
+            GeoTiffSample::I32 => {
+                f64::from(i32::from_le_bytes(npy_f.body[0..4].try_into().unwrap()))
+            }
+            GeoTiffSample::U32 => {
+                f64::from(u32::from_le_bytes(npy_f.body[0..4].try_into().unwrap()))
+            }
             _ => unreachable!(),
         };
         let bot_off = hole_px * 4;
         let bot_px = match sample {
-            GeoTiffSample::I32 => f64::from(i32::from_le_bytes(npy_f.body[bot_off..bot_off + 4].try_into().unwrap())),
-            GeoTiffSample::U32 => f64::from(u32::from_le_bytes(npy_f.body[bot_off..bot_off + 4].try_into().unwrap())),
+            GeoTiffSample::I32 => f64::from(i32::from_le_bytes(
+                npy_f.body[bot_off..bot_off + 4].try_into().unwrap(),
+            )),
+            GeoTiffSample::U32 => f64::from(u32::from_le_bytes(
+                npy_f.body[bot_off..bot_off + 4].try_into().unwrap(),
+            )),
             _ => unreachable!(),
         };
-        assert_eq!(top_px, v2, "{tag}: hole pixel should come from scene 2 without f32 truncation");
-        assert_eq!(bot_px, v1, "{tag}: valid pixel should come from scene 1 without f32 truncation");
+        assert_eq!(
+            top_px, v2,
+            "{tag}: hole pixel should come from scene 2 without f32 truncation"
+        );
+        assert_eq!(
+            bot_px, v1,
+            "{tag}: valid pixel should come from scene 1 without f32 truncation"
+        );
     }
 }

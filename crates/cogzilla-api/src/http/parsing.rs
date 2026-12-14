@@ -4,12 +4,10 @@
 use crate::api::parsing as core_parsing;
 use crate::http::query::ParsedQuery;
 
-pub(crate) use core_parsing::query_key;
+pub(super) use cogzilla_tiler::output::select::{parse_ext_format, parse_ext_format_with_quality};
 #[cfg(any(feature = "pgstac", test))]
 pub(super) use cogzilla_tiler::plan::dims::reads_whole_numbers;
-pub(super) use cogzilla_tiler::output::select::{
-    parse_ext_format, parse_ext_format_with_quality,
-};
+pub(crate) use core_parsing::query_key;
 
 pub(super) fn parse_pq_ext_format(
     ext: &str,
@@ -23,7 +21,14 @@ pub(super) fn parse_pq_ext_format(
         pq.quality_lossless,
     )?;
     // An `Accept`-negotiated `.jxl` is always a visual image.
-    Ok((if pq.negotiation.is_chosen() { fmt.visual_jxl() } else { fmt }, ct))
+    Ok((
+        if pq.negotiation.is_chosen() {
+            fmt.visual_jxl()
+        } else {
+            fmt
+        },
+        ct,
+    ))
 }
 pub(super) use cogzilla_tiler::plan::dims::{
     resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range,
@@ -36,7 +41,6 @@ pub(super) use core_parsing::{
     route_supports_pixel_selection,
 };
 
-
 pub(super) type ParsedTilePath<'a> = (u8, u32, u32, Option<u32>, Option<&'a str>);
 
 pub(super) fn parse_tile_path<'a>(z: &str, x: &str, y: &'a str) -> Option<ParsedTilePath<'a>> {
@@ -44,7 +48,10 @@ pub(super) fn parse_tile_path<'a>(z: &str, x: &str, y: &'a str) -> Option<Parsed
     Some((parse_u8_like(z)?, parse_u32_like(x)?, y, scale, ext))
 }
 
-pub(super) fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), core_parsing::QueryParseError> {
+pub(super) fn validate_query(
+    segs: &[&str],
+    pq: &ParsedQuery,
+) -> Result<(), core_parsing::QueryParseError> {
     let view = core_parsing::ValidateQueryInput {
         errors: &pq.errors,
         algorithm: if pq.registered_algorithm.is_some() {

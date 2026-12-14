@@ -143,9 +143,7 @@ async fn valid_predictor_2_and_predictor_3_cogs_return_200() {
     std::fs::write(&u8_path, build_deflate_cog(8, 1, 2, &u8_raw)).unwrap();
 
     // Valid Predictor 2 on uint16
-    let mut u16_raw: Vec<u8> = (0..256 * 256)
-        .flat_map(|_| 1234u16.to_le_bytes())
-        .collect();
+    let mut u16_raw: Vec<u8> = (0..256 * 256).flat_map(|_| 1234u16.to_le_bytes()).collect();
     encode_predictor2_le(&mut u16_raw, 256, 256, 1, 2).unwrap();
     let u16_path = tmp.join("u16_pred2.tif");
     std::fs::write(&u16_path, build_deflate_cog(16, 1, 2, &u16_raw)).unwrap();
@@ -159,9 +157,7 @@ async fn valid_predictor_2_and_predictor_3_cogs_return_200() {
     std::fs::write(&i32_path, build_deflate_cog(32, 2, 2, &i32_raw)).unwrap();
 
     // Valid Predictor 3 on float32
-    let mut f32_raw: Vec<u8> = (0..256 * 256)
-        .flat_map(|_| 12.5f32.to_le_bytes())
-        .collect();
+    let mut f32_raw: Vec<u8> = (0..256 * 256).flat_map(|_| 12.5f32.to_le_bytes()).collect();
     encode_predictor3_f32(&mut f32_raw, 256, 256, 1).unwrap();
     let f32_path = tmp.join("f32_pred3.tif");
     std::fs::write(&f32_path, build_deflate_cog(32, 3, 3, &f32_raw)).unwrap();

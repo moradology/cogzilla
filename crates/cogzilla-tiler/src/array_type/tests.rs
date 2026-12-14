@@ -36,7 +36,10 @@ fn band_math_keeps_whole_numbers_whole_until_it_divides() {
     assert_eq!(kind("sqrt(b1)", T::Uint8), T::Float64);
     assert_eq!(kind("b1/2", T::Float32), T::Float32);
     assert_eq!(kind("b1*0.5", T::Float32), T::Float64);
-    assert_eq!(kind("minimum(b1,b2)+maximum(b2,b3)", T::Float32), T::Float64);
+    assert_eq!(
+        kind("minimum(b1,b2)+maximum(b2,b3)", T::Float32),
+        T::Float64
+    );
     assert_eq!(kind("b1*2", T::Int32), T::Float64);
     assert_eq!(kind("b1**-1", T::Uint16), T::Float64);
     assert_eq!(kind("b1^-1", T::Uint8), T::Float64);
@@ -46,9 +49,16 @@ fn band_math_keeps_whole_numbers_whole_until_it_divides() {
     assert_eq!(kind("(b1**0.5)+0.1", T::Float32), T::Float64);
     assert_eq!(kind("b1**0.5", T::Uint8), T::Float64);
     for read in [T::Uint8, T::Uint16, T::Int16, T::Float32, T::Float64] {
-        assert_eq!(kind("where((b1>0.1)&(b2<0.3),1,0)", read), T::Int32, "{read:?}");
+        assert_eq!(
+            kind("where((b1>0.1)&(b2<0.3),1,0)", read),
+            T::Int32,
+            "{read:?}"
+        );
     }
-    assert_eq!(kind("where((b1>0.25)|(b3>0.25),b1,b2)", T::Float32), T::Float32);
+    assert_eq!(
+        kind("where((b1>0.25)|(b3>0.25),b1,b2)", T::Float32),
+        T::Float32
+    );
     assert_eq!(kind("where((b1>0.25)|(b3>0.25),b1,b2)", T::Uint8), T::Int32);
     assert_eq!(kind("where(b1>0.5,b1,0)", T::Float32), T::Float32);
     assert_eq!(kind("where(b1>0.5,b1,0.5)", T::Float32), T::Float64);
@@ -64,7 +74,11 @@ fn staged_kind_handles_mixed_types_unscale_and_algorithms() {
         Some(T::Float64)
     );
     assert_eq!(
-        math.staged_kind(&[T::Uint16, T::Uint16], &[Some("b1*2".into()), None], "b1+b2"),
+        math.staged_kind(
+            &[T::Uint16, T::Uint16],
+            &[Some("b1*2".into()), None],
+            "b1+b2"
+        ),
         Some(T::Int32)
     );
     let floor = ArrayRule::Algorithm {
@@ -125,9 +139,21 @@ fn round_into_matches_storable_range_across_all_variants() {
                 assert_eq!(f(12.6), 13.0, "{kind:?}: round_into should round");
             }
             (_, Some((lo, hi))) => {
-                assert_eq!(f(lo - 100.0), lo, "{kind:?}: lower clamp must match storable_range");
-                assert_eq!(f(hi + 100.0), hi, "{kind:?}: upper clamp must match storable_range");
-                assert_eq!(f(lo + 0.6), lo + 1.0, "{kind:?}: midpoint rounds to nearest");
+                assert_eq!(
+                    f(lo - 100.0),
+                    lo,
+                    "{kind:?}: lower clamp must match storable_range"
+                );
+                assert_eq!(
+                    f(hi + 100.0),
+                    hi,
+                    "{kind:?}: upper clamp must match storable_range"
+                );
+                assert_eq!(
+                    f(lo + 0.6),
+                    lo + 1.0,
+                    "{kind:?}: midpoint rounds to nearest"
+                );
             }
         }
     }
@@ -156,21 +182,33 @@ fn selection_and_math_dtype_matrix_is_uniform_across_families() {
             "Math ({expr}, unscale={unscale})"
         );
         assert_eq!(
-            ArrayRule::Selection { unscale, selection: Selection::First, index: false }
-                .kind(&[T::Uint16], Some(expr)),
+            ArrayRule::Selection {
+                unscale,
+                selection: Selection::First,
+                index: false
+            }
+            .kind(&[T::Uint16], Some(expr)),
             Some(expected),
             "Selection::First ({expr}, unscale={unscale})"
         );
     }
 
     assert_eq!(
-        ArrayRule::Selection { unscale: false, selection: Selection::Stdev, index: false }
-            .kind(&[T::Uint16], Some("b1+b2")),
+        ArrayRule::Selection {
+            unscale: false,
+            selection: Selection::Stdev,
+            index: false
+        }
+        .kind(&[T::Uint16], Some("b1+b2")),
         Some(T::Float64)
     );
     assert_eq!(
-        ArrayRule::Selection { unscale: false, selection: Selection::Iqr, index: false }
-            .kind(&[T::Uint16], None),
+        ArrayRule::Selection {
+            unscale: false,
+            selection: Selection::Iqr,
+            index: false
+        }
+        .kind(&[T::Uint16], None),
         Some(T::Float64)
     );
     assert_eq!(
@@ -192,23 +230,39 @@ fn selection_and_math_dtype_matrix_is_uniform_across_families() {
         Some(T::Float32)
     );
     assert_eq!(
-        ArrayRule::Selection { unscale: true, selection: Selection::Count, index: true }
-            .kind(&[T::Float32], Some("b1/b2")),
+        ArrayRule::Selection {
+            unscale: true,
+            selection: Selection::Count,
+            index: true
+        }
+        .kind(&[T::Float32], Some("b1/b2")),
         Some(T::Uint8)
     );
     assert_eq!(
-        ArrayRule::Selection { unscale: false, selection: Selection::First, index: true }
-            .kind(&[T::Uint16], None),
+        ArrayRule::Selection {
+            unscale: false,
+            selection: Selection::First,
+            index: true
+        }
+        .kind(&[T::Uint16], None),
         Some(T::Float32)
     );
     assert_eq!(
-        ArrayRule::Selection { unscale: false, selection: Selection::First, index: false }
-            .kind(&[T::Uint16], None),
+        ArrayRule::Selection {
+            unscale: false,
+            selection: Selection::First,
+            index: false
+        }
+        .kind(&[T::Uint16], None),
         Some(T::Uint16)
     );
     assert_eq!(
-        ArrayRule::Selection { unscale: true, selection: Selection::First, index: false }
-            .kind(&[T::Uint16], None),
+        ArrayRule::Selection {
+            unscale: true,
+            selection: Selection::First,
+            index: false
+        }
+        .kind(&[T::Uint16], None),
         Some(T::Float32)
     );
 }
@@ -230,12 +284,18 @@ fn dtype_rule_is_associative_commutative_and_preserves_intended_types() {
     ];
     for p in perms {
         assert_eq!(wider_type_many(p), Some(T::Float32), "perm {p:?}");
-        let left = DtypeRule::of(p[0]).merge(DtypeRule::of(p[1])).merge(DtypeRule::of(p[2]));
+        let left = DtypeRule::of(p[0])
+            .merge(DtypeRule::of(p[1]))
+            .merge(DtypeRule::of(p[2]));
         let right = DtypeRule::of(p[0]).merge(DtypeRule::of(p[1]).merge(DtypeRule::of(p[2])));
         assert_eq!(left.resolve(), Some(T::Float32));
         assert_eq!(right.resolve(), Some(T::Float32));
         assert_eq!(
-            ArrayRule::Data { unscale: false, resampled: false }.kind(&p, None),
+            ArrayRule::Data {
+                unscale: false,
+                resampled: false
+            }
+            .kind(&p, None),
             Some(T::Float32)
         );
     }

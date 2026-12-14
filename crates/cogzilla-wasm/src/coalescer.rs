@@ -172,7 +172,10 @@ pub(crate) mod wasm_impl {
 
     impl WaiterState {
         fn new() -> Self {
-            Self::Pending { waker: None, flight: None }
+            Self::Pending {
+                waker: None,
+                flight: None,
+            }
         }
 
         fn is_cancelled(&self) -> bool {
@@ -187,7 +190,10 @@ pub(crate) mod wasm_impl {
 
         /// Transition out of `Pending` into `next`, returning any parked `(waker, flight)`.
         /// No-op once completed, consumed, or cancelled, making double-release of `flight` unrepresentable.
-        fn finish_pending(&mut self, next: Self) -> Option<(Option<Waker>, Option<Rc<SpanFlight>>)> {
+        fn finish_pending(
+            &mut self,
+            next: Self,
+        ) -> Option<(Option<Waker>, Option<Rc<SpanFlight>>)> {
             matches!(self, Self::Pending { .. }).then(|| {
                 let Self::Pending { waker, flight } = std::mem::replace(self, next) else {
                     unreachable!()
@@ -287,9 +293,8 @@ pub(crate) mod wasm_impl {
     /// - Falls back to `setTimeout(cb, 0)` or a microtask tick otherwise.
     pub(crate) async fn yield_macrotask() {
         let global = js_sys::global();
-        if let Ok(set_immediate) =
-            js_sys::Reflect::get(&global, &JsValue::from_str("setImmediate"))
-                .and_then(|v| v.dyn_into::<js_sys::Function>())
+        if let Ok(set_immediate) = js_sys::Reflect::get(&global, &JsValue::from_str("setImmediate"))
+            .and_then(|v| v.dyn_into::<js_sys::Function>())
         {
             let promise = js_sys::Promise::new(&mut |resolve, _reject| {
                 let g2 = global.clone();
@@ -428,19 +433,14 @@ pub(crate) mod wasm_impl {
             }
         }
         for (req, w) in span_waiters {
-            let res = slice_coalesced_range(
-                span_start,
-                &rr.bytes,
-                rr.total_size,
-                req.offset,
-                req.len,
-            )
-            .map(|bytes| RangeResponse {
-                bytes,
-                etag: rr.etag.clone(),
-                last_modified: rr.last_modified.clone(),
-                total_size: rr.total_size,
-            });
+            let res =
+                slice_coalesced_range(span_start, &rr.bytes, rr.total_size, req.offset, req.len)
+                    .map(|bytes| RangeResponse {
+                        bytes,
+                        etag: rr.etag.clone(),
+                        last_modified: rr.last_modified.clone(),
+                        total_size: rr.total_size,
+                    });
             complete_waiter(w, res);
         }
     }
@@ -483,8 +483,16 @@ pub(crate) mod wasm_impl {
         };
 
         let init = js_sys::Object::new();
-        let _ = js_sys::Reflect::set(&init, &JsValue::from_str("method"), &JsValue::from_str("GET"));
-        let _ = js_sys::Reflect::set(&init, &JsValue::from_str("mode"), &JsValue::from_str("cors"));
+        let _ = js_sys::Reflect::set(
+            &init,
+            &JsValue::from_str("method"),
+            &JsValue::from_str("GET"),
+        );
+        let _ = js_sys::Reflect::set(
+            &init,
+            &JsValue::from_str("mode"),
+            &JsValue::from_str("cors"),
+        );
         if let Some(sig) = signal {
             let _ = js_sys::Reflect::set(&init, &JsValue::from_str("signal"), sig);
         }
@@ -536,8 +544,8 @@ pub(crate) mod wasm_impl {
             }
         };
 
-        let resp_headers = js_sys::Reflect::get(&resp_val, &JsValue::from_str("headers"))
-            .unwrap_or(JsValue::NULL);
+        let resp_headers =
+            js_sys::Reflect::get(&resp_val, &JsValue::from_str("headers")).unwrap_or(JsValue::NULL);
         let hdrs = cogzilla_tiler::BrowserResponseHeaders::from_lookup(status, |name| {
             let f = js_sys::Reflect::get(&resp_headers, &JsValue::from_str("get"))
                 .ok()?
@@ -593,9 +601,9 @@ pub(crate) mod wasm_impl {
                 && let Ok(p) = ab_fn.call0(&resp_val)
                 && let Ok(promise) = p.dyn_into::<js_sys::Promise>()
             {
-                let ab = JsFuture::from(promise)
-                    .await
-                    .map_err(|e| IoError::Transport(format!("Response.arrayBuffer() failed: {e:?}")))?;
+                let ab = JsFuture::from(promise).await.map_err(|e| {
+                    IoError::Transport(format!("Response.arrayBuffer() failed: {e:?}"))
+                })?;
                 if flight.is_aborted() {
                     return Ok(true);
                 }
@@ -818,10 +826,10 @@ pub(crate) mod wasm_impl {
                     "byte range overflow: offset={offset}, len={len}"
                 )));
             }
-            if let Some(hit) = self
-                .range_cache
-                .borrow_mut()
-                .get(&uri, offset, len, validator.as_ref())
+            if let Some(hit) =
+                self.range_cache
+                    .borrow_mut()
+                    .get(&uri, offset, len, validator.as_ref())
             {
                 return Ok(hit);
             }
@@ -869,7 +877,11 @@ pub(crate) mod wasm_impl {
                 let batch = map.entry(key.clone()).or_default();
                 let mut pending = batch.borrow_mut();
                 let is_new = pending.items.is_empty();
-                let range = QueuedRange { offset, len: len_u32, waiter: Rc::clone(&waiter) };
+                let range = QueuedRange {
+                    offset,
+                    len: len_u32,
+                    waiter: Rc::clone(&waiter),
+                };
                 let early = pending.push(range, &cfg);
                 (Rc::clone(batch), is_new, early)
             };
@@ -1062,9 +1074,9 @@ pub(crate) fn slice_coalesced_range(
     len: u32,
 ) -> Result<bytes::Bytes, cogzilla_tiler::IoError> {
     let rel_start = usize::try_from(offset.saturating_sub(span_start)).unwrap_or(usize::MAX);
-    let expected_len = total_size
-        .map_or(u64::from(len), |t| u64::from(len).min(t.saturating_sub(offset)))
-        as usize;
+    let expected_len = total_size.map_or(u64::from(len), |t| {
+        u64::from(len).min(t.saturating_sub(offset))
+    }) as usize;
     let rel_end = rel_start.saturating_add(expected_len);
     if expected_len == 0 {
         Ok(bytes::Bytes::new())

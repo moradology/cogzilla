@@ -1,7 +1,6 @@
 //! Single-item ([`StacReader`]) and 2..=4-epoch ([`StacMultiEpochReader`]) STAC dataset
 //! readers with format-polymorphic COG + Zarr asset composition (#856).
 
-
 #[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 #[doc(hidden)]
 pub mod statistics;
@@ -41,9 +40,7 @@ pub use assets::{
     open_stac_assets, open_stac_assets_with_store,
 };
 #[doc(hidden)]
-pub use colormaps::{
-    AVAILABLE_COLORMAPS, get_colormap_image, get_colormap_json, get_colormap_png,
-};
+pub use colormaps::{AVAILABLE_COLORMAPS, get_colormap_image, get_colormap_json, get_colormap_png};
 pub use item::{
     AssetFormat, AssetSpec, BoundedStacCache, EpochAssetSelection, EpochFootprintMode,
     MAX_STAC_CACHE_ENTRIES, MAX_STAC_EPOCHS, MAX_STAC_EXPR_SLOTS, MAX_STAC_JSON_BYTES,

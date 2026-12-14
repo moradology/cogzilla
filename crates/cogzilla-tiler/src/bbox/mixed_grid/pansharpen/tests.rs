@@ -6,13 +6,7 @@ use cogzilla_tiff::geotiff::{
     GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
 };
 
-fn make_f32_cog_bytes(
-    w: u32,
-    h: u32,
-    bbox: [f64; 4],
-    epsg: u16,
-    planes: &[Vec<f32>],
-) -> Vec<u8> {
+fn make_f32_cog_bytes(w: u32, h: u32, bbox: [f64; 4], epsg: u16, planes: &[Vec<f32>]) -> Vec<u8> {
     let mut raw = Vec::with_capacity(planes.len() * (w * h * 4) as usize);
     for plane in planes {
         assert_eq!(plane.len(), (w * h) as usize);
@@ -53,7 +47,8 @@ fn unpack_f32_planes(raw: &[u8], w: usize, h: usize) -> [Vec<f32>; 3] {
     ]
 }
 
-static DEFAULT_ORTHO: std::sync::LazyLock<OrthoOptions> = std::sync::LazyLock::new(OrthoOptions::default);
+static DEFAULT_ORTHO: std::sync::LazyLock<OrthoOptions> =
+    std::sync::LazyLock::new(OrthoOptions::default);
 
 fn base_strip_params<'a>(
     eff_crs: &'a CrsModel,
@@ -109,7 +104,15 @@ fn write_pan_rgb_chunk_float_and_rgba_clamping_nan_and_offsets() {
     assert!(empty_rgba.is_empty());
 
     // Empty slice is a no-op in both modes.
-    write_pan_rgb_chunk(true, &mut out_planes, &mut empty_rgba, 0, [&[], &[], &[]], [0.0; 3], inv);
+    write_pan_rgb_chunk(
+        true,
+        &mut out_planes,
+        &mut empty_rgba,
+        0,
+        [&[], &[], &[]],
+        [0.0; 3],
+        inv,
+    );
 
     // 2. RGBA mode: per-channel scaling, [0, 255] clamping, NaN in any channel leaves pixel untouched.
     let mut rgba = vec![0u8; 6 * 4];
@@ -176,13 +179,34 @@ async fn render_pansharpen_strips_brovey_weighted_and_ihs_math_4band_and_5band_n
     let bbox = [0.0, 0.0, 8.0, 8.0];
     let store = MemoryByteStore::new();
     // MS at 4x4 (coarser), PAN at 8x8 (finer)
-    store.insert("mem://pan_r.tif", make_const_cog_bytes(4, 4, bbox, 4326, 20.0));
-    store.insert("mem://pan_g.tif", make_const_cog_bytes(4, 4, bbox, 4326, 40.0));
-    store.insert("mem://pan_b.tif", make_const_cog_bytes(4, 4, bbox, 4326, 60.0));
-    store.insert("mem://pan_nir.tif", make_const_cog_bytes(4, 4, bbox, 4326, 80.0));
-    store.insert("mem://pan_hi.tif", make_const_cog_bytes(8, 8, bbox, 4326, 80.0));
-    store.insert("mem://pan_100.tif", make_const_cog_bytes(8, 8, bbox, 4326, 100.0));
-    store.insert("mem://pan_dark.tif", make_const_cog_bytes(8, 8, bbox, 4326, 5.0));
+    store.insert(
+        "mem://pan_r.tif",
+        make_const_cog_bytes(4, 4, bbox, 4326, 20.0),
+    );
+    store.insert(
+        "mem://pan_g.tif",
+        make_const_cog_bytes(4, 4, bbox, 4326, 40.0),
+    );
+    store.insert(
+        "mem://pan_b.tif",
+        make_const_cog_bytes(4, 4, bbox, 4326, 60.0),
+    );
+    store.insert(
+        "mem://pan_nir.tif",
+        make_const_cog_bytes(4, 4, bbox, 4326, 80.0),
+    );
+    store.insert(
+        "mem://pan_hi.tif",
+        make_const_cog_bytes(8, 8, bbox, 4326, 80.0),
+    );
+    store.insert(
+        "mem://pan_100.tif",
+        make_const_cog_bytes(8, 8, bbox, 4326, 100.0),
+    );
+    store.insert(
+        "mem://pan_dark.tif",
+        make_const_cog_bytes(8, 8, bbox, 4326, 5.0),
+    );
 
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let r = ctx.open_cog("mem://pan_r.tif").await.unwrap();
@@ -227,12 +251,9 @@ async fn render_pansharpen_strips_brovey_weighted_and_ihs_math_4band_and_5band_n
 
     // 3. 4-band Weighted with custom weights [0.5, 0.25, 0.25]:
     //    pseudo_pan = 0.5*20 + 0.25*40 + 0.25*60 = 35, gain = 80/35
-    let weighted = PansharpenParams::from_weights(
-        PansharpenMethod::Weighted,
-        Some(&[0.5, 0.25, 0.25]),
-        false,
-    )
-    .unwrap();
+    let weighted =
+        PansharpenParams::from_weights(PansharpenMethod::Weighted, Some(&[0.5, 0.25, 0.25]), false)
+            .unwrap();
     let raw_w = render_pansharpen_strips(
         &ctx,
         &[r.clone(), g.clone(), b.clone(), pan80.clone()],
@@ -279,9 +300,18 @@ async fn render_pansharpen_strips_hpm_auto_ratio_halo_modulation_and_crs_mismatc
     let bbox = [0.0, 0.0, 8.0, 8.0];
     let store = MemoryByteStore::new();
     // MS at 4x4 (2.0 deg/px) vs PAN at 16x16 (0.5 deg/px) => GSD ratio = 4.0 => halo = 2
-    store.insert("mem://hpm_r.tif", make_const_cog_bytes(4, 4, bbox, 4326, 20.0));
-    store.insert("mem://hpm_g.tif", make_const_cog_bytes(4, 4, bbox, 4326, 40.0));
-    store.insert("mem://hpm_b.tif", make_const_cog_bytes(4, 4, bbox, 4326, 60.0));
+    store.insert(
+        "mem://hpm_r.tif",
+        make_const_cog_bytes(4, 4, bbox, 4326, 20.0),
+    );
+    store.insert(
+        "mem://hpm_g.tif",
+        make_const_cog_bytes(4, 4, bbox, 4326, 40.0),
+    );
+    store.insert(
+        "mem://hpm_b.tif",
+        make_const_cog_bytes(4, 4, bbox, 4326, 60.0),
+    );
 
     // Spatially varying 16x16 PAN: left half = 20.0, right half = 80.0
     let mut pan_step = vec![0.0f32; 16 * 16];
@@ -353,8 +383,16 @@ async fn render_pansharpen_strips_hpm_auto_ratio_halo_modulation_and_crs_mismatc
     // Adjacent to step: col 7 (pv=20 < lp) is darkened; col 8 (pv=80 > lp) is brightened.
     let left_edge = 8 * 16 + 7;
     let right_edge = 8 * 16 + 8;
-    assert!(ar[left_edge] < 20.0, "dark side of edge should darken: {}", ar[left_edge]);
-    assert!(ar[right_edge] > 20.0, "bright side of edge should brighten: {}", ar[right_edge]);
+    assert!(
+        ar[left_edge] < 20.0,
+        "dark side of edge should darken: {}",
+        ar[left_edge]
+    );
+    assert!(
+        ar[right_edge] > 20.0,
+        "bright side of edge should brighten: {}",
+        ar[right_edge]
+    );
 
     // Col 6 is distance 2 from step: with auto-inferred halo=2 (5x5 box), col 6 sees col 8 (80.0),
     // so lp > 20 and ar[8*16 + 6] < 20.0. With explicit hpm_ratio=2.0 (halo=1, 3x3 box), col 6
@@ -423,16 +461,31 @@ async fn render_pansharpen_strips_hpm_auto_ratio_halo_modulation_and_crs_mismatc
 async fn render_pansharpen_strips_nodata_override_partial_nan_and_polygon_mask_propagation() {
     let bbox = [0.0, 0.0, 8.0, 8.0];
     let store = MemoryByteStore::new();
-    store.insert("mem://nd_r.tif", make_const_cog_bytes(4, 4, bbox, 4326, 20.0));
+    store.insert(
+        "mem://nd_r.tif",
+        make_const_cog_bytes(4, 4, bbox, 4326, 20.0),
+    );
     // G has NaN in top half (rows 0..2), valid 40.0 in bottom half (rows 2..4)
     let mut g_plane = vec![40.0f32; 4 * 4];
     for v in &mut g_plane[..8] {
         *v = f32::NAN;
     }
-    store.insert("mem://nd_g.tif", make_f32_cog_bytes(4, 4, bbox, 4326, &[g_plane]));
-    store.insert("mem://nd_g_valid.tif", make_const_cog_bytes(4, 4, bbox, 4326, 40.0));
-    store.insert("mem://nd_b.tif", make_const_cog_bytes(4, 4, bbox, 4326, 60.0));
-    store.insert("mem://nd_pan.tif", make_const_cog_bytes(8, 8, bbox, 4326, 80.0));
+    store.insert(
+        "mem://nd_g.tif",
+        make_f32_cog_bytes(4, 4, bbox, 4326, &[g_plane]),
+    );
+    store.insert(
+        "mem://nd_g_valid.tif",
+        make_const_cog_bytes(4, 4, bbox, 4326, 40.0),
+    );
+    store.insert(
+        "mem://nd_b.tif",
+        make_const_cog_bytes(4, 4, bbox, 4326, 60.0),
+    );
+    store.insert(
+        "mem://nd_pan.tif",
+        make_const_cog_bytes(8, 8, bbox, 4326, 80.0),
+    );
 
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let r = ctx.open_cog("mem://nd_r.tif").await.unwrap();
@@ -513,8 +566,16 @@ async fn render_pansharpen_strips_nodata_override_partial_nan_and_polygon_mask_p
         // Row 0 is y in [7, 8] (outside polygon); row 6, col 1 is x in [1,2], y in [1,2] (inside).
         let outside_px = &out[6 * 4..6 * 4 + 4];
         let inside_px = &out[(6 * 8 + 1) * 4..(6 * 8 + 1) * 4 + 4];
-        assert_eq!(outside_px[3], 0, "outside polygon must be transparent for {:?}", params.method);
-        assert_eq!(inside_px[3], 255, "inside polygon must be opaque for {:?}", params.method);
+        assert_eq!(
+            outside_px[3], 0,
+            "outside polygon must be transparent for {:?}",
+            params.method
+        );
+        assert_eq!(
+            inside_px[3], 255,
+            "inside polygon must be opaque for {:?}",
+            params.method
+        );
     }
 }
 
@@ -533,7 +594,10 @@ async fn render_pansharpen_strips_formats_rescale_color_formula_and_asset_bands(
             &[vec![20.0; 16], vec![40.0; 16], vec![60.0; 16]],
         ),
     );
-    store.insert("mem://fmt_pan.tif", make_const_cog_bytes(8, 8, bbox, 4326, 80.0));
+    store.insert(
+        "mem://fmt_pan.tif",
+        make_const_cog_bytes(8, 8, bbox, 4326, 80.0),
+    );
 
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let ms3 = ctx.open_cog("mem://fmt_ms3.tif").await.unwrap();
@@ -573,7 +637,10 @@ async fn render_pansharpen_strips_formats_rescale_color_formula_and_asset_bands(
         p_npy.h = 4;
         p_npy.return_mask = ret_mask;
         let npy = render_pansharpen_strips(&ctx, &cogs, &p_npy).await.unwrap();
-        assert!(npy.starts_with(b"\x93NUMPY"), "expected NPY header for {fmt:?}");
+        assert!(
+            npy.starts_with(b"\x93NUMPY"),
+            "expected NPY header for {fmt:?}"
+        );
     }
 
     // 3. RawRgba with clamping (rescale_min=[50, 0, 0], rescale_max=[100, 100, 100]):
@@ -584,7 +651,9 @@ async fn render_pansharpen_strips_formats_rescale_color_formula_and_asset_bands(
     p_rgba.h = 4;
     p_rgba.rescale_min = [50.0, 0.0, 0.0];
     p_rgba.rescale_max = [100.0, 100.0, 100.0];
-    let rgba = render_pansharpen_strips(&ctx, &cogs, &p_rgba).await.unwrap();
+    let rgba = render_pansharpen_strips(&ctx, &cogs, &p_rgba)
+        .await
+        .unwrap();
     assert_eq!(rgba.len(), 16 * 4);
     assert_eq!(&rgba[0..4], &[0, 204, 255, 255]);
 
@@ -616,10 +685,22 @@ async fn render_pansharpen_strips_formats_rescale_color_formula_and_asset_bands(
 async fn render_pansharpen_strips_multi_strip_streaming_and_working_memory_budget() {
     let bbox = [0.0, 0.0, 8.0, 8.0];
     let store = MemoryByteStore::new();
-    store.insert("mem://ms_r.tif", make_const_cog_bytes(4, 4, bbox, 4326, 20.0));
-    store.insert("mem://ms_g.tif", make_const_cog_bytes(4, 4, bbox, 4326, 40.0));
-    store.insert("mem://ms_b.tif", make_const_cog_bytes(4, 4, bbox, 4326, 60.0));
-    store.insert("mem://ms_pan.tif", make_const_cog_bytes(8, 8, bbox, 4326, 80.0));
+    store.insert(
+        "mem://ms_r.tif",
+        make_const_cog_bytes(4, 4, bbox, 4326, 20.0),
+    );
+    store.insert(
+        "mem://ms_g.tif",
+        make_const_cog_bytes(4, 4, bbox, 4326, 40.0),
+    );
+    store.insert(
+        "mem://ms_b.tif",
+        make_const_cog_bytes(4, 4, bbox, 4326, 60.0),
+    );
+    store.insert(
+        "mem://ms_pan.tif",
+        make_const_cog_bytes(8, 8, bbox, 4326, 80.0),
+    );
 
     let budget = Arc::new(cogzilla_rt::WorkingMemoryBudget::new(32 * 1024 * 1024));
     let ctx = TilerContext::new(store, 4 * 1024 * 1024).with_working_mem(Arc::clone(&budget));
@@ -667,7 +748,10 @@ async fn render_pansharpen_strips_multi_strip_streaming_and_working_memory_budge
         .await
         .expect_err("request exceeding working-memory budget must fail");
     assert!(
-        matches!(err, TilerError::Work(cogzilla_rt::WorkError::TooLarge { .. })),
+        matches!(
+            err,
+            TilerError::Work(cogzilla_rt::WorkError::TooLarge { .. })
+        ),
         "expected WorkError::TooLarge, got {err:?}"
     );
     assert_eq!(budget.live_bytes(), 0);
@@ -679,7 +763,10 @@ async fn render_pansharpen_strips_multi_strip_streaming_and_working_memory_budge
 async fn try_render_pansharpen_gpu_returns_none_without_gpu() {
     let bbox = [0.0, 0.0, 8.0, 8.0];
     let store = MemoryByteStore::new();
-    store.insert("mem://gpu_c.tif", make_const_cog_bytes(4, 4, bbox, 4326, 10.0));
+    store.insert(
+        "mem://gpu_c.tif",
+        make_const_cog_bytes(4, 4, bbox, 4326, 10.0),
+    );
     let ctx = TilerContext::new(store, 1024 * 1024);
     let c = ctx.open_cog("mem://gpu_c.tif").await.unwrap();
     let crs = CrsModel::WGS84;

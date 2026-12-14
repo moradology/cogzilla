@@ -1,8 +1,10 @@
 use super::*;
-use std::sync::Arc;
 use cogzilla_io::MemoryByteStore;
 use cogzilla_raster::SampleType;
-use cogzilla_tiff::geotiff::{GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
+use cogzilla_tiff::geotiff::{
+    GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
+};
+use std::sync::Arc;
 
 fn make_matrix(rows: Vec<Vec<f64>>, n_bands: usize, in_bounds: usize) -> SampledPointMatrix {
     let names: Vec<String> = (1..=n_bands).map(|i| format!("b{i}")).collect();
@@ -55,8 +57,14 @@ fn select_matrix_bands_reorders_and_rejects_out_of_range() {
     assert_eq!(sel.band_names, vec!["b3", "b1"]);
     assert_eq!(sel.rows[0], vec![30.0, 10.0]);
 
-    assert!(matches!(select_matrix_bands(mat.clone(), &[0]), Err(TilerError::BadRequest(_))));
-    assert!(matches!(select_matrix_bands(mat, &[4]), Err(TilerError::BadRequest(_))));
+    assert!(matches!(
+        select_matrix_bands(mat.clone(), &[0]),
+        Err(TilerError::BadRequest(_))
+    ));
+    assert!(matches!(
+        select_matrix_bands(mat, &[4]),
+        Err(TilerError::BadRequest(_))
+    ));
 }
 
 #[test]
@@ -87,7 +95,9 @@ fn build_points_and_profile_response_json_format_and_reject_empty_profile() {
 #[tokio::test]
 async fn discretize_cog_profile_supports_geodesic_and_native_grid() {
     let (w, h) = (16u32, 16u32);
-    let raw: Vec<u8> = (0..(w * h)).flat_map(|i| (i as f32).to_le_bytes()).collect();
+    let raw: Vec<u8> = (0..(w * h))
+        .flat_map(|i| (i as f32).to_le_bytes())
+        .collect();
     let tif = write_geotiff_typed_f32_chw_with_options(
         &raw,
         SampleType::Float32,
@@ -110,8 +120,14 @@ async fn discretize_cog_profile_supports_geodesic_and_native_grid() {
     let cog = tiler.open_cog("mem://prof.tif").await.unwrap();
 
     let parts = vec![vec![(-9.9, 40.1), (-9.1, 40.9)]];
-    let (geo_p, step_m) =
-        discretize_cog_profile(&tiler, &cog, &parts, false, &ProfileSampling::FixedSamples(8)).unwrap();
+    let (geo_p, step_m) = discretize_cog_profile(
+        &tiler,
+        &cog,
+        &parts,
+        false,
+        &ProfileSampling::FixedSamples(8),
+    )
+    .unwrap();
     assert_eq!(geo_p.lonlat_pts.len(), 8);
     assert!(step_m.is_some_and(|s| s > 0.0));
 

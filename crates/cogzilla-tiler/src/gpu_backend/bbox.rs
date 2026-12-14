@@ -1,10 +1,7 @@
 //! Bbox dispatch entrypoint and single-band bbox GPU rendering.
 
-
 use bytes::Bytes;
-use cogzilla_gpu::{
-    CoalescedJob, CoalescedOutput, GpuPixelOutput, pack_rgb_lut,
-};
+use cogzilla_gpu::{CoalescedJob, CoalescedOutput, GpuPixelOutput, pack_rgb_lut};
 use cogzilla_kernel::{BandSource, OutputFormat, ResampleMode};
 
 use super::*;
@@ -23,7 +20,8 @@ impl GpuBackend {
         if dst_w == 0 || dst_h == 0 {
             return None;
         }
-        let out_kind = styled_pixel_output_for_lut(out.style.format, out.return_mask, false, out.rgb_lut)?;
+        let out_kind =
+            styled_pixel_output_for_lut(out.style.format, out.return_mask, false, out.rgb_lut)?;
         let readback_bytes = match out_kind {
             GpuPixelOutput::IndexedU8 => dst_w * dst_h,
             GpuPixelOutput::Rgba8 => dst_w * dst_h * 4,
@@ -70,18 +68,31 @@ impl GpuBackend {
     ) -> Option<GpuBboxResult> {
         match bands {
             GpuBboxBands::Single { cache_key, src } => match out {
-                GpuBboxOutput::StyledLut { style, rgb_lut, return_mask } => self
+                GpuBboxOutput::StyledLut {
+                    style,
+                    rgb_lut,
+                    return_mask,
+                } => self
                     .try_render_bbox_single_band_with_lut(
                         *cache_key,
                         coords,
                         src,
-                        StyledOutput { style, rgb_lut, return_mask: *return_mask },
+                        StyledOutput {
+                            style,
+                            rgb_lut,
+                            return_mask: *return_mask,
+                        },
                     )
                     .map(GpuBboxResult::Bytes),
                 GpuBboxOutput::F32 { resample } => self
                     .try_render_bbox_single_band_f32(*cache_key, coords, src, *resample)
                     .map(GpuBboxResult::Bytes),
-                GpuBboxOutput::Stats { resample, num_bins, hist_range, percentiles } => self
+                GpuBboxOutput::Stats {
+                    resample,
+                    num_bins,
+                    hist_range,
+                    percentiles,
+                } => self
                     .try_render_bbox_single_band_stats(
                         *cache_key,
                         coords,
@@ -98,51 +109,108 @@ impl GpuBackend {
             },
             GpuBboxBands::Dem { .. } | GpuBboxBands::DemFromExpr { .. } => {
                 let (input, dem) = match bands {
-                    GpuBboxBands::Dem { cache_key, src, algorithm, dx_m, dy_m } => (
-                        super::dem_terrain::DemInput::Single { cache_key: *cache_key, src },
-                        DemTileParams { algorithm: *algorithm, pixel_size_x_m: *dx_m, pixel_size_y_m: *dy_m },
+                    GpuBboxBands::Dem {
+                        cache_key,
+                        src,
+                        algorithm,
+                        dx_m,
+                        dy_m,
+                    } => (
+                        super::dem_terrain::DemInput::Single {
+                            cache_key: *cache_key,
+                            src,
+                        },
+                        DemTileParams {
+                            algorithm: *algorithm,
+                            pixel_size_x_m: *dx_m,
+                            pixel_size_y_m: *dy_m,
+                        },
                     ),
-                    GpuBboxBands::DemFromExpr { cache_key, srcs, prog, algorithm, dx_m, dy_m } => (
-                        super::dem_terrain::DemInput::Expr(ExprBands { cache_key: *cache_key, srcs, prog }),
-                        DemTileParams { algorithm: *algorithm, pixel_size_x_m: *dx_m, pixel_size_y_m: *dy_m },
+                    GpuBboxBands::DemFromExpr {
+                        cache_key,
+                        srcs,
+                        prog,
+                        algorithm,
+                        dx_m,
+                        dy_m,
+                    } => (
+                        super::dem_terrain::DemInput::Expr(ExprBands {
+                            cache_key: *cache_key,
+                            srcs,
+                            prog,
+                        }),
+                        DemTileParams {
+                            algorithm: *algorithm,
+                            pixel_size_x_m: *dx_m,
+                            pixel_size_y_m: *dy_m,
+                        },
                     ),
                     _ => unreachable!(),
                 };
                 match out {
-                    GpuBboxOutput::StyledLut { style, rgb_lut, return_mask } => self
+                    GpuBboxOutput::StyledLut {
+                        style,
+                        rgb_lut,
+                        return_mask,
+                    } => self
                         .try_render_bbox_dem_styled(
                             input,
                             coords,
                             dem,
                             StyledDemOutput {
-                                styled: StyledOutput { style, rgb_lut, return_mask: *return_mask },
+                                styled: StyledOutput {
+                                    style,
+                                    rgb_lut,
+                                    return_mask: *return_mask,
+                                },
                                 color_formula: None,
                             },
                         )
                         .map(GpuBboxResult::Bytes),
-                    GpuBboxOutput::StyledShadedRelief { style, rgb_lut, color_formula, return_mask } => self
+                    GpuBboxOutput::StyledShadedRelief {
+                        style,
+                        rgb_lut,
+                        color_formula,
+                        return_mask,
+                    } => self
                         .try_render_bbox_dem_styled(
                             input,
                             coords,
                             dem,
                             StyledDemOutput {
-                                styled: StyledOutput { style, rgb_lut, return_mask: *return_mask },
+                                styled: StyledOutput {
+                                    style,
+                                    rgb_lut,
+                                    return_mask: *return_mask,
+                                },
                                 color_formula: *color_formula,
                             },
                         )
                         .map(GpuBboxResult::Bytes),
                     GpuBboxOutput::ShadedReliefF32 { style, rgb_lut } => self
-                        .try_render_bbox_dem_shaded_relief_f32_input(input, coords, dem, style, rgb_lut)
+                        .try_render_bbox_dem_shaded_relief_f32_input(
+                            input, coords, dem, style, rgb_lut,
+                        )
                         .map(GpuBboxResult::Bytes),
                     GpuBboxOutput::F32 { resample } => self
                         .try_render_bbox_dem_f32_input(input, coords, dem, *resample)
                         .map(GpuBboxResult::Bytes),
-                    GpuBboxOutput::Stats { resample, num_bins, hist_range, percentiles } => self
+                    GpuBboxOutput::Stats {
+                        resample,
+                        num_bins,
+                        hist_range,
+                        percentiles,
+                    } => self
                         .try_render_bbox_dem_stats_input(
                             input,
                             coords,
                             dem,
-                            BboxStatsSpec { resample: *resample, num_bins: *num_bins, hist_range: *hist_range, percentiles },
+                            BboxStatsSpec {
+                                resample: *resample,
+                                num_bins: *num_bins,
+                                hist_range: *hist_range,
+                                percentiles,
+                            },
                         )
                         .map(|s| GpuBboxResult::Stats(s.into())),
                     _ => None,
@@ -150,22 +218,46 @@ impl GpuBackend {
             }
             GpuBboxBands::Terrain { .. } | GpuBboxBands::TerrainFromExpr { .. } => {
                 let (input, algorithm) = match bands {
-                    GpuBboxBands::Terrain { cache_key, src, algorithm } => (
-                        super::dem_terrain::DemInput::Single { cache_key: *cache_key, src },
+                    GpuBboxBands::Terrain {
+                        cache_key,
+                        src,
+                        algorithm,
+                    } => (
+                        super::dem_terrain::DemInput::Single {
+                            cache_key: *cache_key,
+                            src,
+                        },
                         *algorithm,
                     ),
-                    GpuBboxBands::TerrainFromExpr { cache_key, srcs, prog, algorithm } => (
-                        super::dem_terrain::DemInput::Expr(ExprBands { cache_key: *cache_key, srcs, prog }),
+                    GpuBboxBands::TerrainFromExpr {
+                        cache_key,
+                        srcs,
+                        prog,
+                        algorithm,
+                    } => (
+                        super::dem_terrain::DemInput::Expr(ExprBands {
+                            cache_key: *cache_key,
+                            srcs,
+                            prog,
+                        }),
                         *algorithm,
                     ),
                     _ => unreachable!(),
                 };
                 match out {
-                    GpuBboxOutput::StyledTerrain { resample, format, return_mask } => self
+                    GpuBboxOutput::StyledTerrain {
+                        resample,
+                        format,
+                        return_mask,
+                    } => self
                         .try_render_bbox_terrain_input(
                             input,
                             coords,
-                            TerrainOutputParams { algorithm, resample: *resample, format: *format },
+                            TerrainOutputParams {
+                                algorithm,
+                                resample: *resample,
+                                format: *format,
+                            },
                             *return_mask,
                         )
                         .map(GpuBboxResult::Bytes),
@@ -175,60 +267,116 @@ impl GpuBackend {
                     _ => None,
                 }
             }
-            GpuBboxBands::Spectral { cache_key, srcs, expr } => match out {
-                GpuBboxOutput::StyledLut { style, rgb_lut, return_mask } => self
+            GpuBboxBands::Spectral {
+                cache_key,
+                srcs,
+                expr,
+            } => match out {
+                GpuBboxOutput::StyledLut {
+                    style,
+                    rgb_lut,
+                    return_mask,
+                } => self
                     .try_render_bbox_spectral_with_lut(
                         *cache_key,
                         coords,
                         srcs,
                         *expr,
-                        StyledOutput { style, rgb_lut, return_mask: *return_mask },
+                        StyledOutput {
+                            style,
+                            rgb_lut,
+                            return_mask: *return_mask,
+                        },
                     )
                     .map(GpuBboxResult::Bytes),
                 GpuBboxOutput::F32 { resample } => self
                     .try_render_bbox_spectral_f32(*cache_key, coords, srcs, *expr, *resample)
                     .map(GpuBboxResult::Bytes),
-                GpuBboxOutput::Stats { resample, num_bins, hist_range, percentiles } => self
+                GpuBboxOutput::Stats {
+                    resample,
+                    num_bins,
+                    hist_range,
+                    percentiles,
+                } => self
                     .try_render_bbox_spectral_stats(
                         *cache_key,
                         coords,
                         srcs,
                         *expr,
-                        BboxStatsSpec { resample: *resample, num_bins: *num_bins, hist_range: *hist_range, percentiles },
+                        BboxStatsSpec {
+                            resample: *resample,
+                            num_bins: *num_bins,
+                            hist_range: *hist_range,
+                            percentiles,
+                        },
                     )
                     .map(|s| GpuBboxResult::Stats(s.into())),
                 _ => None,
             },
-            GpuBboxBands::Expr { cache_key, srcs, prog } => {
-                let expr_bands = ExprBands { cache_key: *cache_key, srcs, prog };
+            GpuBboxBands::Expr {
+                cache_key,
+                srcs,
+                prog,
+            } => {
+                let expr_bands = ExprBands {
+                    cache_key: *cache_key,
+                    srcs,
+                    prog,
+                };
                 match out {
-                    GpuBboxOutput::StyledLut { style, rgb_lut, return_mask } => self
+                    GpuBboxOutput::StyledLut {
+                        style,
+                        rgb_lut,
+                        return_mask,
+                    } => self
                         .try_render_bbox_expr_with_lut(
                             coords,
                             expr_bands,
-                            StyledOutput { style, rgb_lut, return_mask: *return_mask },
+                            StyledOutput {
+                                style,
+                                rgb_lut,
+                                return_mask: *return_mask,
+                            },
                         )
                         .map(GpuBboxResult::Bytes),
                     GpuBboxOutput::F32 { resample } => self
                         .try_render_bbox_expr_f32(*cache_key, coords, srcs, prog, *resample)
                         .map(GpuBboxResult::Bytes),
-                    GpuBboxOutput::Stats { resample, num_bins, hist_range, percentiles } => self
+                    GpuBboxOutput::Stats {
+                        resample,
+                        num_bins,
+                        hist_range,
+                        percentiles,
+                    } => self
                         .try_render_bbox_expr_stats(
                             coords,
                             expr_bands,
-                            BboxStatsSpec { resample: *resample, num_bins: *num_bins, hist_range: *hist_range, percentiles },
+                            BboxStatsSpec {
+                                resample: *resample,
+                                num_bins: *num_bins,
+                                hist_range: *hist_range,
+                                percentiles,
+                            },
                         )
                         .map(|s| GpuBboxResult::Stats(s.into())),
                     _ => None,
                 }
             }
             GpuBboxBands::Rgb { cache_key, srcs } => match out {
-                GpuBboxOutput::StyledRgb { style, color_formula, return_mask } => self
+                GpuBboxOutput::StyledRgb {
+                    style,
+                    color_formula,
+                    return_mask,
+                } => self
                     .try_render_bbox_rgb(
                         *cache_key,
                         coords,
                         srcs,
-                        RgbRenderOpts { style, lupton: None, color_formula: *color_formula },
+                        RgbRenderOpts {
+                            style,
+                            lupton: None,
+                            color_formula: *color_formula,
+                        },
                         *return_mask,
                     )
                     .map(GpuBboxResult::Bytes),
@@ -258,25 +406,51 @@ impl GpuBackend {
                 _ => None,
             },
             GpuBboxBands::SarRgb { cache_key, srcs } => match out {
-                GpuBboxOutput::StyledRgb { style, color_formula, return_mask } => self
+                GpuBboxOutput::StyledRgb {
+                    style,
+                    color_formula,
+                    return_mask,
+                } => self
                     .try_render_bbox_sar_rgb(
                         *cache_key,
                         coords,
                         srcs,
-                        RgbRenderOpts { style, lupton: None, color_formula: *color_formula },
+                        RgbRenderOpts {
+                            style,
+                            lupton: None,
+                            color_formula: *color_formula,
+                        },
                         *return_mask,
                     )
                     .map(GpuBboxResult::Bytes),
                 _ => None,
             },
-            GpuBboxBands::ExprRgb { cache_key, unique_bands, srcs, progs } => {
-                let expr_rgb = ExprRgbBands { cache_key: *cache_key, unique_bands, srcs, progs };
+            GpuBboxBands::ExprRgb {
+                cache_key,
+                unique_bands,
+                srcs,
+                progs,
+            } => {
+                let expr_rgb = ExprRgbBands {
+                    cache_key: *cache_key,
+                    unique_bands,
+                    srcs,
+                    progs,
+                };
                 match out {
-                    GpuBboxOutput::StyledRgb { style, color_formula, return_mask } => self
+                    GpuBboxOutput::StyledRgb {
+                        style,
+                        color_formula,
+                        return_mask,
+                    } => self
                         .try_render_bbox_expr_rgb(
                             coords,
                             expr_rgb,
-                            RgbRenderOpts { style, lupton: None, color_formula: *color_formula },
+                            RgbRenderOpts {
+                                style,
+                                lupton: None,
+                                color_formula: *color_formula,
+                            },
                             *return_mask,
                         )
                         .map(GpuBboxResult::Bytes),
@@ -292,38 +466,72 @@ impl GpuBackend {
                     .map(GpuBboxResult::Bytes),
                 _ => None,
             },
-            GpuBboxBands::Speckle { cache_key, srcs, algorithm, post } => {
-                let spec = SpeckleFilterSpec { algorithm: *algorithm, post: *post };
+            GpuBboxBands::Speckle {
+                cache_key,
+                srcs,
+                algorithm,
+                post,
+            } => {
+                let spec = SpeckleFilterSpec {
+                    algorithm: *algorithm,
+                    post: *post,
+                };
                 match out {
-                    GpuBboxOutput::StyledLut { style, rgb_lut, return_mask } => self
+                    GpuBboxOutput::StyledLut {
+                        style,
+                        rgb_lut,
+                        return_mask,
+                    } => self
                         .try_render_bbox_speckle_with_lut(
                             *cache_key,
                             coords,
                             srcs,
                             spec,
-                            StyledOutput { style, rgb_lut, return_mask: *return_mask },
+                            StyledOutput {
+                                style,
+                                rgb_lut,
+                                return_mask: *return_mask,
+                            },
                         )
                         .map(GpuBboxResult::Bytes),
-                    GpuBboxOutput::StyledRgb { style, color_formula, return_mask } => self
+                    GpuBboxOutput::StyledRgb {
+                        style,
+                        color_formula,
+                        return_mask,
+                    } => self
                         .try_render_bbox_speckle_rgb(
                             *cache_key,
                             coords,
                             srcs,
                             spec,
-                            RgbRenderOpts { style, lupton: None, color_formula: *color_formula },
+                            RgbRenderOpts {
+                                style,
+                                lupton: None,
+                                color_formula: *color_formula,
+                            },
                             *return_mask,
                         )
                         .map(GpuBboxResult::Bytes),
                     GpuBboxOutput::F32 { resample } => self
                         .try_render_bbox_speckle_f32(*cache_key, coords, srcs, spec, *resample)
                         .map(GpuBboxResult::Bytes),
-                    GpuBboxOutput::Stats { resample, num_bins, hist_range, percentiles } => self
+                    GpuBboxOutput::Stats {
+                        resample,
+                        num_bins,
+                        hist_range,
+                        percentiles,
+                    } => self
                         .try_render_bbox_speckle_stats(
                             *cache_key,
                             coords,
                             srcs,
                             spec,
-                            BboxStatsSpec { resample: *resample, num_bins: *num_bins, hist_range: *hist_range, percentiles },
+                            BboxStatsSpec {
+                                resample: *resample,
+                                num_bins: *num_bins,
+                                hist_range: *hist_range,
+                                percentiles,
+                            },
                         )
                         .map(|s| GpuBboxResult::Stats(s.into())),
                     _ => None,
@@ -338,39 +546,51 @@ impl GpuBackend {
                 pan_band0,
                 pan_src,
             } => {
-                let (params, ms_resample, pan_resample, rescale_min, rescale_max, format, color_formula, return_mask) =
-                    match out {
-                        GpuBboxOutput::StyledPansharpen {
-                            params,
-                            ms_resample,
-                            pan_resample,
-                            rescale_min,
-                            rescale_max,
-                            format,
-                            color_formula,
-                            return_mask,
-                        } => (
-                            params,
-                            *ms_resample,
-                            *pan_resample,
-                            *rescale_min,
-                            *rescale_max,
-                            *format,
-                            *color_formula,
-                            *return_mask,
-                        ),
-                        GpuBboxOutput::PansharpenF32 { params, ms_resample, pan_resample } => (
-                            params,
-                            *ms_resample,
-                            *pan_resample,
-                            [0.0; 3],
-                            [1.0; 3],
-                            OutputFormat::RawF32,
-                            None,
-                            false,
-                        ),
-                        _ => return None,
-                    };
+                let (
+                    params,
+                    ms_resample,
+                    pan_resample,
+                    rescale_min,
+                    rescale_max,
+                    format,
+                    color_formula,
+                    return_mask,
+                ) = match out {
+                    GpuBboxOutput::StyledPansharpen {
+                        params,
+                        ms_resample,
+                        pan_resample,
+                        rescale_min,
+                        rescale_max,
+                        format,
+                        color_formula,
+                        return_mask,
+                    } => (
+                        params,
+                        *ms_resample,
+                        *pan_resample,
+                        *rescale_min,
+                        *rescale_max,
+                        *format,
+                        *color_formula,
+                        *return_mask,
+                    ),
+                    GpuBboxOutput::PansharpenF32 {
+                        params,
+                        ms_resample,
+                        pan_resample,
+                    } => (
+                        params,
+                        *ms_resample,
+                        *pan_resample,
+                        [0.0; 3],
+                        [1.0; 3],
+                        OutputFormat::RawF32,
+                        None,
+                        false,
+                    ),
+                    _ => return None,
+                };
                 self.try_render_pansharpen_dual(&PansharpenDualRequest {
                     ms_cache_key: *ms_cache_key,
                     ms_coords: coords,
@@ -423,14 +643,16 @@ impl GpuBackend {
         let active = self.in_flight().saturating_add(1);
         match (bands, out) {
             (GpuBboxBands::Single { cache_key, src }, GpuBboxOutput::F32 { resample }) => {
-                let job = self.prepare_bbox_single_band_f32(*cache_key, coords, src, *resample, active)?;
+                let job =
+                    self.prepare_bbox_single_band_f32(*cache_key, coords, src, *resample, active)?;
                 Some(PreparedGpuBboxJob {
                     job,
                     post: PreparedGpuBboxPost::RawF32,
                 })
             }
             (GpuBboxBands::MultiBand { cache_key, srcs }, GpuBboxOutput::F32 { resample }) => {
-                let job = self.prepare_bbox_multiband_f32(*cache_key, coords, srcs, *resample, active)?;
+                let job =
+                    self.prepare_bbox_multiband_f32(*cache_key, coords, srcs, *resample, active)?;
                 Some(PreparedGpuBboxJob {
                     job,
                     post: PreparedGpuBboxPost::RawF32,

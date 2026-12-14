@@ -18,29 +18,70 @@ async fn sketches_respect_tile_edges_expression_order_and_late_blocks() {
     use cogzilla_tiff::fixture::GeoTiffBuilder;
     use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
     let store = cogzilla_io::MemoryByteStore::new();
-    let tiled = |w, h, size| GeoTiffBuilder::new(w, h)
-        .options(GeoTiffWriteOptions { tile_size: Some(size), ..Default::default() });
-    store.insert("mem://edges", tiled(2, 16, 16).build_f32_fn(3, |band, x, _| {
-        let v = (x + 1) as f32;
-        [v, 11.0 * v, 10.0 * v][band]
-    }));
-    store.insert("mem://six", tiled(768, 128, 128).build_f32_fn(1, |_, x, _| if x < 512 { 0.0 } else { 100.0 }));
+    let tiled = |w, h, size| {
+        GeoTiffBuilder::new(w, h).options(GeoTiffWriteOptions {
+            tile_size: Some(size),
+            ..Default::default()
+        })
+    };
+    store.insert(
+        "mem://edges",
+        tiled(2, 16, 16).build_f32_fn(3, |band, x, _| {
+            let v = (x + 1) as f32;
+            [v, 11.0 * v, 10.0 * v][band]
+        }),
+    );
+    store.insert(
+        "mem://six",
+        tiled(768, 128, 128).build_f32_fn(1, |_, x, _| if x < 512 { 0.0 } else { 100.0 }),
+    );
     let ctx = crate::cog::TilerContext::new(store, 4 << 20);
-    let band = |stack_band_1based| AutoChannel::Band { stack_band_1based, fallback: (0.0, 1.0), cache_tag: String::new() };
-    let expr = |s: &str| AutoChannel::Expr { raw: s.into(), prog: ExprProgram::compile(s).unwrap(), fallback: (0.0, 1.0) };
-    for (uri, channels, bands) in [("mem://edges", vec![band(3), expr("b2-b1")], vec![1, 2, 3]),
-                                   ("mem://six", vec![band(1), expr("b1")], vec![1])] {
+    let band = |stack_band_1based| AutoChannel::Band {
+        stack_band_1based,
+        fallback: (0.0, 1.0),
+        cache_tag: String::new(),
+    };
+    let expr = |s: &str| AutoChannel::Expr {
+        raw: s.into(),
+        prog: ExprProgram::compile(s).unwrap(),
+        fallback: (0.0, 1.0),
+    };
+    for (uri, channels, bands) in [
+        ("mem://edges", vec![band(3), expr("b2-b1")], vec![1, 2, 3]),
+        ("mem://six", vec![band(1), expr("b1")], vec![1]),
+    ] {
         let cog = ctx.open_cog(uri).await.unwrap();
-        let sample = ctx.store.sample_coarse_blocks(&ctx.block_cache, &ctx.raw_block_cache, &cog, &bands, 16, true).await.unwrap();
+        let sample = ctx
+            .store
+            .sample_coarse_blocks(
+                &ctx.block_cache,
+                &ctx.raw_block_cache,
+                &cog,
+                &bands,
+                16,
+                true,
+            )
+            .await
+            .unwrap();
         for ch in channels {
-            let mut vals = sample_channel_from_preloaded(&ch, std::slice::from_ref(&cog), None, std::slice::from_ref(&sample), false).unwrap();
+            let mut vals = sample_channel_from_preloaded(
+                &ch,
+                std::slice::from_ref(&cog),
+                None,
+                std::slice::from_ref(&sample),
+                false,
+            )
+            .unwrap();
             vals.sort_by(f64::total_cmp);
             if uri == "mem://six" {
                 assert!(vals.len() <= MAX_SKETCH_SAMPLES);
                 assert_eq!(quantile_from_sorted(&vals, 98.0), 100.0);
             } else {
                 assert_eq!(vals.len(), 32);
-                assert_eq!(range_from_sketch(&vals, 0.0, 100.0, ch.fallback()), (10.0, 20.0));
+                assert_eq!(
+                    range_from_sketch(&vals, 0.0, 100.0, ch.fallback()),
+                    (10.0, 20.0)
+                );
                 assert_eq!(quantile_from_sorted(&vals, 50.0), 15.0);
             }
         }
@@ -66,7 +107,11 @@ fn synthetic_cog(id: u64, samples_per_pixel: u16) -> Arc<OpenedCog> {
     let index = CogIndexBuilder::from_ifd(ifd)
         .geo_keys(GeoKeys::default())
         .build();
-    Arc::new(OpenedCog::from_index(id, "mem://auto_rescale_test.tif", index))
+    Arc::new(OpenedCog::from_index(
+        id,
+        "mem://auto_rescale_test.tif",
+        index,
+    ))
 }
 
 fn synthetic_empty_ifd_cog(id: u64) -> Arc<OpenedCog> {
@@ -272,7 +317,10 @@ fn auto_channel_band_cache_key_discriminates_stack_band_even_with_same_tag() {
         fallback: (0.0, 255.0),
         cache_tag: String::new(),
     };
-    assert_ne!(b1.cache_key("sig", false, None), b2.cache_key("sig", false, None));
+    assert_ne!(
+        b1.cache_key("sig", false, None),
+        b2.cache_key("sig", false, None)
+    );
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -315,7 +363,8 @@ async fn expression_pairs_gcps_by_world_position_in_both_directions() {
         let controls: Vec<_> = [0.5_f64, 3.5, 6.5]
             .into_iter()
             .flat_map(|r| {
-                [2.5, 6.5, 10.5].map(move |c| [c, r, 0., c + warp * ((r - 3.5).powi(2) - 6.) / 3., r, 0.])
+                [2.5, 6.5, 10.5]
+                    .map(move |c| [c, r, 0., c + warp * ((r - 3.5).powi(2) - 6.) / 3., r, 0.])
             })
             .collect();
         store.insert(
@@ -345,7 +394,14 @@ async fn expression_pairs_gcps_by_world_position_in_both_directions() {
         for cog in &cogs {
             samples.push(
                 ctx.store
-                    .sample_coarse_blocks(&ctx.block_cache, &ctx.raw_block_cache, cog, &[1], 1, true)
+                    .sample_coarse_blocks(
+                        &ctx.block_cache,
+                        &ctx.raw_block_cache,
+                        cog,
+                        &[1],
+                        1,
+                        true,
+                    )
                     .await
                     .unwrap(),
             );

@@ -15,7 +15,9 @@ use crate::http::geo::tile_intersects_cog_with_ortho;
 use crate::http::ogc::{TileRequestParams, build_resolved_tile_request_for_tms};
 use crate::http::parsing::parse_pq_ext_format;
 use crate::http::query::{ParsedQuery, parse_query};
-use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, open_query_urls_exact, resolve_custom_lut};
+use crate::http::request_helpers::{
+    TileGridPlan, build_tile_geobox, open_query_urls_exact, resolve_custom_lut,
+};
 
 const TMS: &str = "WebMercatorQuad";
 
@@ -57,7 +59,9 @@ fn check_bake_query(pq: &ParsedQuery) -> Result<(), TilerError> {
     }
     if pq.buffer != 0.0 {
         // `/cog/tiles` grows a buffered tile past `tile_size`; PMTiles tiles must stay square.
-        return Err(TilerError::BadRequest("buffer is not supported when baking PMTiles".into()));
+        return Err(TilerError::BadRequest(
+            "buffer is not supported when baking PMTiles".into(),
+        ));
     }
     Ok(())
 }
@@ -66,14 +70,27 @@ fn check_bake_query(pq: &ParsedQuery) -> Result<(), TilerError> {
 /// (signed URL credentials must never reach archive metadata); `"cog"` when nothing remains.
 fn archive_name(input: &str) -> String {
     let path = input.split(['?', '#']).next().unwrap_or_default();
-    let path = path.split_once("://").map_or(path, |(_, rest)| rest.split_once('/').map_or("", |(_, p)| p));
-    path.rsplit(['/', '\\']).find(|seg| !seg.is_empty()).unwrap_or("cog").to_string()
+    let path = path.split_once("://").map_or(path, |(_, rest)| {
+        rest.split_once('/').map_or("", |(_, p)| p)
+    });
+    path.rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or("cog")
+        .to_string()
 }
 
 /// Bake `req.input` into a PMTiles v3 archive at `req.output`.
-pub async fn bake_cog_pmtiles(engine: &Arc<TileEngine>, req: &BakeRequest) -> Result<BakeSummary, TilerError> {
+pub async fn bake_cog_pmtiles(
+    engine: &Arc<TileEngine>,
+    req: &BakeRequest,
+) -> Result<BakeSummary, TilerError> {
     let mut query = format!("url={}", percent_encode(&req.input));
-    if let Some(extra) = req.query.as_deref().map(|q| q.trim_start_matches('?')).filter(|q| !q.is_empty()) {
+    if let Some(extra) = req
+        .query
+        .as_deref()
+        .map(|q| q.trim_start_matches('?'))
+        .filter(|q| !q.is_empty())
+    {
         query.push('&');
         query.push_str(extra);
     }
@@ -81,7 +98,8 @@ pub async fn bake_cog_pmtiles(engine: &Arc<TileEngine>, req: &BakeRequest) -> Re
     check_bake_query(&pq)?;
     let (format, _) = parse_pq_ext_format(&req.format, &pq)?;
     let ortho = pq.ortho_options();
-    let cogs = open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
+    let cogs =
+        open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
     let bounds = cog_bounds(engine, &cogs[0], &ortho)?;
     let mut metadata = json!({ "name": archive_name(&req.input), "type": "baselayer" });
     match pq.algorithm.as_deref() {
@@ -98,7 +116,10 @@ pub async fn bake_cog_pmtiles(engine: &Arc<TileEngine>, req: &BakeRequest) -> Re
         metadata,
     };
     let (pq, cogs) = (&pq, &cogs);
-    bake_pmtiles(&req.output, &opts, |tile| render_rgba_tile(engine, pq.clone(), cogs, tile, &req.format)).await
+    bake_pmtiles(&req.output, &opts, |tile| {
+        render_rgba_tile(engine, pq.clone(), cogs, tile, &req.format)
+    })
+    .await
 }
 
 /// Render one tile as raw RGBA through the `/cog/tiles` request resolver; `None` outside the COG.
@@ -109,19 +130,41 @@ async fn render_rgba_tile(
     tile: TileCoord,
     ext: &str,
 ) -> Result<Option<Vec<u8>>, TilerError> {
-    let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
-    let params = TileRequestParams { tile, scale_opt: None, ext_opt: Some(ext), default_bands: db, sample_type: widest_sample_type(cogs) };
-    let (treq, _, _) = build_resolved_tile_request_for_tms(engine, &mut pq, cogs, None, &params, TMS, false).await?;
+    let db = if cogs.len() > 1 {
+        cogs.len() as u16
+    } else {
+        data_band_count(cogs[0].index.full_res())
+    };
+    let params = TileRequestParams {
+        tile,
+        scale_opt: None,
+        ext_opt: Some(ext),
+        default_bands: db,
+        sample_type: widest_sample_type(cogs),
+    };
+    let (treq, _, _) =
+        build_resolved_tile_request_for_tms(engine, &mut pq, cogs, None, &params, TMS, false)
+            .await?;
     let ortho = pq.ortho_options();
     let mut any = false;
     for c in cogs {
-        any |= tile_intersects_cog_with_ortho(engine, c, TMS, tile, pq.buffer, treq.tile_size, &ortho)?;
+        any |= tile_intersects_cog_with_ortho(
+            engine,
+            c,
+            TMS,
+            tile,
+            pq.buffer,
+            treq.tile_size,
+            &ortho,
+        )?;
     }
     if !any {
         return Ok(None);
     }
-    let tms_def = cogzilla_tiler::lookup_tms(TMS).ok_or_else(|| TilerError::BadRequest("missing WebMercatorQuad".into()))?;
-    let TileGridPlan { geobox, .. } = build_tile_geobox(tms_def, TMS, tile.z, tile.x, tile.y, treq.tile_size, 0.0)?;
+    let tms_def = cogzilla_tiler::lookup_tms(TMS)
+        .ok_or_else(|| TilerError::BadRequest("missing WebMercatorQuad".into()))?;
+    let TileGridPlan { geobox, .. } =
+        build_tile_geobox(tms_def, TMS, tile.z, tile.x, tile.y, treq.tile_size, 0.0)?;
     let plan = RenderPlan {
         style: treq.style.clone(),
         format: TilerOutputFormat::Raster(OutputFormat::RawRgba),
@@ -135,7 +178,11 @@ async fn render_rgba_tile(
         color_formula: pq.parse_color_formula()?,
         ortho,
     };
-    Ok(Some(render_cogs_with_plan(engine, cogs, &geobox, &plan).await?.to_vec()))
+    Ok(Some(
+        render_cogs_with_plan(engine, cogs, &geobox, &plan)
+            .await?
+            .to_vec(),
+    ))
 }
 
 #[cfg(test)]
@@ -151,7 +198,10 @@ mod tests {
 
     #[test]
     fn archive_name_strips_credentials_query_and_fragment() {
-        assert_eq!(archive_name("https://user:pass@example.com/path/dem.tif?X-Amz-Signature=secret"), "dem.tif");
+        assert_eq!(
+            archive_name("https://user:pass@example.com/path/dem.tif?X-Amz-Signature=secret"),
+            "dem.tif"
+        );
         assert_eq!(archive_name("s3://bucket/a/b.tif#frag"), "b.tif");
         assert_eq!(archive_name("/data/local.tif"), "local.tif");
         assert_eq!(archive_name("https://user:pass@example.com?sig=x"), "cog");

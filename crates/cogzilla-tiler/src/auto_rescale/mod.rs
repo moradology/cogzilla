@@ -11,12 +11,12 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 #[cfg(feature = "zarr")]
+use crate::ExprProgram;
+#[cfg(feature = "zarr")]
 use cogzilla_zarr::{
     MultiscalePyramid, SelectedVariable, ZarrCaps, ZarrError, ZarrHierarchy, ZarrStore,
     read_strided_chunk_sample_with_nodata_and_probe,
 };
-#[cfg(feature = "zarr")]
-use crate::ExprProgram;
 
 #[cfg(feature = "zarr")]
 use crate::algorithms::{AlgorithmId, lookup_algorithm};
@@ -212,7 +212,8 @@ impl AutoRescaleCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Vec<f64>, TilerError>>,
     {
-        self.get_or_sample_at_epoch(key, source_ids, self.flights.epoch(), sample_fn).await
+        self.get_or_sample_at_epoch(key, source_ids, self.flights.epoch(), sample_fn)
+            .await
     }
 
     async fn get_or_sample_at_epoch<F, Fut>(
@@ -353,12 +354,7 @@ fn zarr_rescale_cache_key(
 
 /// Compute a safe, non-degenerate `(lo, hi)` f32 rescale range from a sorted quantile sketch,
 /// falling back to `fallback` when the sketch has zero finite samples.
-pub fn range_from_sketch(
-    sorted: &[f64],
-    p_lo: f64,
-    p_hi: f64,
-    fallback: (f32, f32),
-) -> (f32, f32) {
+pub fn range_from_sketch(sorted: &[f64], p_lo: f64, p_hi: f64, fallback: (f32, f32)) -> (f32, f32) {
     if sorted.is_empty() {
         return fallback;
     }
@@ -424,9 +420,8 @@ pub async fn resolve_zarr_rescale(
     };
     let expr_prog: Option<ExprProgram> = if let Some(raw) = expression {
         Some(
-            ExprProgram::compile(raw.trim()).map_err(|detail| ZarrError::InvalidSelection {
-                detail,
-            })?,
+            ExprProgram::compile(raw.trim())
+                .map_err(|detail| ZarrError::InvalidSelection { detail })?,
         )
     } else {
         None

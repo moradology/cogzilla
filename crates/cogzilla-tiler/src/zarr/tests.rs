@@ -1,10 +1,7 @@
-use cogzilla_zonal::PolygonMaskCrsExt;
 use super::*;
 #[cfg(feature = "zonal")]
 use crate::plan::DatasetStatsOpts;
-use crate::plan::{
-    PointOpts, ReadOpts, RenderPlan, RenderStyle, TilerOutputFormat,
-};
+use crate::plan::{PointOpts, ReadOpts, RenderPlan, RenderStyle, TilerOutputFormat};
 use crate::reader::DatasetReader;
 use cogzilla_io::{ByteStore, MemoryByteStore};
 use cogzilla_kernel::{ColormapName, OutputFormat};
@@ -12,6 +9,7 @@ use cogzilla_proj::CrsModel;
 use cogzilla_tms::GeoBox;
 use cogzilla_zarr::ZarrGrid;
 use cogzilla_zarr::fixture::ZarrFixtureBuilder;
+use cogzilla_zonal::PolygonMaskCrsExt;
 #[cfg(feature = "zonal")]
 use cogzilla_zonal::{PolygonMask, StatCount, StatsOptions};
 use serde_json::json;
@@ -44,7 +42,15 @@ fn insert_v2_2d_store(mem: &MemoryByteStore, base: &str) {
     let b = ZarrFixtureBuilder::v2()
         .consolidated(true)
         .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
-        .array_meta("temp", &[4, 4], &[4, 4], "<f4", &["y", "x"], json!("NaN"), json!({}))
+        .array_meta(
+            "temp",
+            &[4, 4],
+            &[4, 4],
+            "<f4",
+            &["y", "x"],
+            json!("NaN"),
+            json!({}),
+        )
         .chunk("temp", &[0, 0], f32_le_bytes(&grid));
     insert_fixture(mem, base, b);
 }
@@ -61,9 +67,21 @@ fn insert_v2_3d_temporal_store(mem: &MemoryByteStore, base: &str) {
     }
     let b = ZarrFixtureBuilder::v2()
         .consolidated(true)
-        .coord_f64("time", &[0.0, 1.0, 2.0, 3.0], json!({"units": "days since 2024-01-01"}))
+        .coord_f64(
+            "time",
+            &[0.0, 1.0, 2.0, 3.0],
+            json!({"units": "days since 2024-01-01"}),
+        )
         .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
-        .array_meta("temp", &[4, 4, 4], &[2, 4, 4], "<f4", &["time", "y", "x"], json!("NaN"), json!({}))
+        .array_meta(
+            "temp",
+            &[4, 4, 4],
+            &[2, 4, 4],
+            "<f4",
+            &["time", "y", "x"],
+            json!("NaN"),
+            json!({}),
+        )
         .chunk("temp", &[0, 0, 0], f32_le_bytes(&c0))
         .chunk("temp", &[1, 0, 0], f32_le_bytes(&c1));
     insert_fixture(mem, base, b);
@@ -71,7 +89,11 @@ fn insert_v2_3d_temporal_store(mem: &MemoryByteStore, base: &str) {
 
 /// Build a 2D curvilinear `(y=4, x=4)` Zarr v2 store with 2D `lon` & `lat` coordinate arrays.
 fn insert_v2_curvilinear_store(mem: &MemoryByteStore, base: &str) {
-    let (mut lons, mut lats, mut vals) = (Vec::with_capacity(16), Vec::with_capacity(16), Vec::with_capacity(16));
+    let (mut lons, mut lats, mut vals) = (
+        Vec::with_capacity(16),
+        Vec::with_capacity(16),
+        Vec::with_capacity(16),
+    );
     for r in 0..4 {
         for c in 0..4 {
             lons.push(10.0 + (c as f64) * 1.0 + (r as f64) * 0.1);
@@ -81,11 +103,35 @@ fn insert_v2_curvilinear_store(mem: &MemoryByteStore, base: &str) {
     }
     let b = ZarrFixtureBuilder::v2()
         .consolidated(true)
-        .array_meta("lon", &[4, 4], &[4, 4], "<f8", &["y", "x"], json!(null), json!({"standard_name": "longitude"}))
+        .array_meta(
+            "lon",
+            &[4, 4],
+            &[4, 4],
+            "<f8",
+            &["y", "x"],
+            json!(null),
+            json!({"standard_name": "longitude"}),
+        )
         .chunk("lon", &[0, 0], f64_le_bytes(&lons))
-        .array_meta("lat", &[4, 4], &[4, 4], "<f8", &["y", "x"], json!(null), json!({"standard_name": "latitude"}))
+        .array_meta(
+            "lat",
+            &[4, 4],
+            &[4, 4],
+            "<f8",
+            &["y", "x"],
+            json!(null),
+            json!({"standard_name": "latitude"}),
+        )
         .chunk("lat", &[0, 0], f64_le_bytes(&lats))
-        .array_meta("sst", &[4, 4], &[4, 4], "<f4", &["y", "x"], json!("NaN"), json!({"coordinates": "lat lon"}))
+        .array_meta(
+            "sst",
+            &[4, 4],
+            &[4, 4],
+            "<f4",
+            &["y", "x"],
+            json!("NaN"),
+            json!({"coordinates": "lat lon"}),
+        )
         .chunk("sst", &[0, 0], f32_le_bytes(&vals));
     insert_fixture(mem, base, b);
 }
@@ -98,7 +144,12 @@ async fn zarr_reader_v2_read_render_point_stats_and_mvt_contours() {
     let ctx = TilerContext::new(mem, 8 * 1024 * 1024);
 
     let reader = ctx
-        .open_zarr("mem://v2.zarr", Some("temp"), None, &ZarrOpenOpts::default_pinned())
+        .open_zarr(
+            "mem://v2.zarr",
+            Some("temp"),
+            None,
+            &ZarrOpenOpts::default_pinned(),
+        )
         .await
         .expect("open v2 zarr");
 
@@ -106,9 +157,11 @@ async fn zarr_reader_v2_read_render_point_stats_and_mvt_contours() {
     let info = reader.info();
     assert_eq!((info.width, info.height, info.band_count), (4, 4, 1));
 
-    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 4)
-        .expect("geobox");
-    let buf = reader.read(&geobox, &ReadOpts::default()).await.expect("read");
+    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 4).expect("geobox");
+    let buf = reader
+        .read(&geobox, &ReadOpts::default())
+        .await
+        .expect("read");
     assert_eq!((buf.width(), buf.height(), buf.bands()), (4, 4, 1));
     let vals = buf.band_f32_slice(0).expect("f32 band");
     assert!((vals[0] - 10.0).abs() < 1e-3);
@@ -150,7 +203,10 @@ async fn zarr_reader_v2_read_render_point_stats_and_mvt_contours() {
     assert!(!mvt.bytes.is_empty());
 
     // Point query
-    let pt = reader.point(0.5, 3.5, &PointOpts::default()).await.expect("point");
+    let pt = reader
+        .point(0.5, 3.5, &PointOpts::default())
+        .await
+        .expect("point");
     assert_eq!(pt.values.len(), 1);
     assert!((pt.values[0].unwrap() - 10.0).abs() < 1e-3);
 
@@ -171,7 +227,12 @@ async fn zarr_geo_cache_reuses_curvilinear_bvh_across_opens() {
     let ctx = TilerContext::new(mem, 8 * 1024 * 1024);
 
     let r1 = ctx
-        .open_zarr("mem://curv.zarr", Some("sst"), None, &ZarrOpenOpts::default_pinned())
+        .open_zarr(
+            "mem://curv.zarr",
+            Some("sst"),
+            None,
+            &ZarrOpenOpts::default_pinned(),
+        )
         .await
         .expect("first open");
     assert!(matches!(r1.asset.geo.grid, ZarrGrid::Curvilinear2D(_)));
@@ -180,12 +241,23 @@ async fn zarr_geo_cache_reuses_curvilinear_bvh_across_opens() {
     assert_eq!(st1.geo_cache_hits, 0);
 
     let r2 = ctx
-        .open_zarr("mem://curv.zarr", Some("sst"), None, &ZarrOpenOpts::default_pinned())
+        .open_zarr(
+            "mem://curv.zarr",
+            Some("sst"),
+            None,
+            &ZarrOpenOpts::default_pinned(),
+        )
         .await
         .expect("second open");
     let st2 = ctx.zarr_caches.stats();
-    assert_eq!(st2.geo_cache_misses, 1, "BVH must not be rebuilt on second open");
-    assert_eq!(st2.geo_cache_hits, 1, "ZarrGeoCache must serve cached Curvilinear2D BVH");
+    assert_eq!(
+        st2.geo_cache_misses, 1,
+        "BVH must not be rebuilt on second open"
+    );
+    assert_eq!(
+        st2.geo_cache_hits, 1,
+        "ZarrGeoCache must serve cached Curvilinear2D BVH"
+    );
     assert!(Arc::ptr_eq(&r1.asset.geo, &r2.asset.geo));
 
     // Clearing caches resets occupancy.
@@ -201,11 +273,15 @@ async fn zarr_reader_temporal_reducers_and_timeseries() {
     let ctx = TilerContext::new(mem, 8 * 1024 * 1024);
 
     let reader = ctx
-        .open_zarr("mem://cube.zarr", Some("temp"), None, &ZarrOpenOpts::default_pinned())
+        .open_zarr(
+            "mem://cube.zarr",
+            Some("temp"),
+            None,
+            &ZarrOpenOpts::default_pinned(),
+        )
         .await
         .expect("open 3d zarr");
-    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 4)
-        .expect("geobox");
+    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 4).expect("geobox");
 
     // 1. Temporal reducer: mean (mean of 10, 20, 30, 40 = 25)
     let mean_opts = ZarrOpenOpts {
@@ -262,7 +338,15 @@ async fn zarr_reader_temporal_reducers_and_timeseries() {
     });
     let (mask, _) = PolygonMask::from_geojson_in_crs(&poly_json, None).expect("mask");
     let zones = reader
-        .timeseries_over_zones(&[], true, &[mask], false, None, false, &StatsOptions::default())
+        .timeseries_over_zones(
+            &[],
+            true,
+            &[mask],
+            false,
+            None,
+            false,
+            &StatsOptions::default(),
+        )
         .await
         .expect("timeseries_over_zones");
     assert_eq!(zones.times.len(), 4);
@@ -329,14 +413,34 @@ fn insert_v2_utm_store(
 ) {
     let dx = (bbox[2] - bbox[0]) / width as f64;
     let dy = (bbox[3] - bbox[1]) / height as f64;
-    let xs: Vec<f64> = (0..width).map(|c| bbox[0] + (c as f64 + 0.5) * dx).collect();
-    let ys: Vec<f64> = (0..height).map(|r| bbox[3] - (r as f64 + 0.5) * dy).collect();
+    let xs: Vec<f64> = (0..width)
+        .map(|c| bbox[0] + (c as f64 + 0.5) * dx)
+        .collect();
+    let ys: Vec<f64> = (0..height)
+        .map(|r| bbox[3] - (r as f64 + 0.5) * dy)
+        .collect();
     let vals = vec![42.0_f32; width * height];
     let b = ZarrFixtureBuilder::v2()
         .consolidated(true)
-        .coord_f64("x", &xs, json!({"standard_name": "projection_x_coordinate"}))
-        .coord_f64("y", &ys, json!({"standard_name": "projection_y_coordinate"}))
-        .array_meta("band", &[height as u64, width as u64], &[height as u64, width as u64], "<f4", &["y", "x"], json!("NaN"), json!({"proj:code": "EPSG:32610"}))
+        .coord_f64(
+            "x",
+            &xs,
+            json!({"standard_name": "projection_x_coordinate"}),
+        )
+        .coord_f64(
+            "y",
+            &ys,
+            json!({"standard_name": "projection_y_coordinate"}),
+        )
+        .array_meta(
+            "band",
+            &[height as u64, width as u64],
+            &[height as u64, width as u64],
+            "<f4",
+            &["y", "x"],
+            json!("NaN"),
+            json!({"proj:code": "EPSG:32610"}),
+        )
         .chunk("band", &[0, 0], f32_le_bytes(&vals));
     insert_fixture(mem, base, b);
 }
@@ -344,8 +448,8 @@ fn insert_v2_utm_store(
 #[cfg(feature = "zonal")]
 #[tokio::test]
 async fn zarr_and_geotiff_line_length_is_physical_metres_and_resolution_invariant() {
-    use cogzilla_tiff::fixture::GeoTiffBuilder;
     use crate::zonal_native::compute_native_exact_polygon_stats;
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
 
     let bbox = [500_000.0, 4_200_000.0, 500_600.0, 4_200_600.0];
     let utm = CrsModel::from_epsg(32610).expect("UTM 10N");
@@ -374,11 +478,21 @@ async fn zarr_and_geotiff_line_length_is_physical_metres_and_resolution_invarian
     let opts = StatsOptions::default();
 
     let zarr30 = ctx
-        .open_zarr("mem://utm30.zarr", Some("band"), None, &ZarrOpenOpts::default_pinned())
+        .open_zarr(
+            "mem://utm30.zarr",
+            Some("band"),
+            None,
+            &ZarrOpenOpts::default_pinned(),
+        )
         .await
         .expect("open zarr 30m");
     let zarr60 = ctx
-        .open_zarr("mem://utm60.zarr", Some("band"), None, &ZarrOpenOpts::default_pinned())
+        .open_zarr(
+            "mem://utm60.zarr",
+            Some("band"),
+            None,
+            &ZarrOpenOpts::default_pinned(),
+        )
         .await
         .expect("open zarr 60m");
 
@@ -397,32 +511,16 @@ async fn zarr_and_geotiff_line_length_is_physical_metres_and_resolution_invarian
 
     let cog30 = ctx.open_cog("mem://utm30.tif").await.expect("open cog 30m");
     let cog60 = ctx.open_cog("mem://utm60.tif").await.expect("open cog 60m");
-    let c30_stats = compute_native_exact_polygon_stats(
-        &ctx,
-        &cog30,
-        &utm,
-        &mask,
-        0,
-        false,
-        None,
-        &opts,
-    )
-    .await
-    .expect("cog 30m stats")
-    .expect("native cog 30m");
-    let c60_stats = compute_native_exact_polygon_stats(
-        &ctx,
-        &cog60,
-        &utm,
-        &mask,
-        0,
-        false,
-        None,
-        &opts,
-    )
-    .await
-    .expect("cog 60m stats")
-    .expect("native cog 60m");
+    let c30_stats =
+        compute_native_exact_polygon_stats(&ctx, &cog30, &utm, &mask, 0, false, None, &opts)
+            .await
+            .expect("cog 30m stats")
+            .expect("native cog 30m");
+    let c60_stats =
+        compute_native_exact_polygon_stats(&ctx, &cog60, &utm, &mask, 0, false, None, &opts)
+            .await
+            .expect("cog 60m stats")
+            .expect("native cog 60m");
 
     let z30_len = z30_stats["b1"]["length"].as_f64().expect("zarr 30m length");
     let z30_unw_len = z30_unweighted_stats["b1"]["length"]
@@ -471,11 +569,31 @@ async fn zarr_single_slice_and_streaming_timeseries_share_polygon_denominator() 
     // Pixel (col=1, row=0) covers x in [1, 2], y in [1, 2] -> masked (NaN)
     let b = ZarrFixtureBuilder::v2()
         .consolidated(true)
-        .array_meta("time", &[1], &[1], "<i8", &["time"], json!(null), json!({"standard_name": "time", "units": "days since 2024-01-01"}))
+        .array_meta(
+            "time",
+            &[1],
+            &[1],
+            "<i8",
+            &["time"],
+            json!(null),
+            json!({"standard_name": "time", "units": "days since 2024-01-01"}),
+        )
         .chunk("time", &[0], 0_i64.to_le_bytes().to_vec())
         .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
-        .array_meta("val", &[1, 2, 2], &[1, 2, 2], "<f4", &["time", "y", "x"], json!("NaN"), json!({}))
-        .chunk("val", &[0, 0, 0], f32_le_bytes(&[10.0, f32::NAN, 20.0, 30.0]));
+        .array_meta(
+            "val",
+            &[1, 2, 2],
+            &[1, 2, 2],
+            "<f4",
+            &["time", "y", "x"],
+            json!("NaN"),
+            json!({}),
+        )
+        .chunk(
+            "val",
+            &[0, 0, 0],
+            f32_le_bytes(&[10.0, f32::NAN, 20.0, 30.0]),
+        );
     insert_fixture(&mem, base, b);
 
     let ctx = TilerContext::new(mem, 8 * 1024 * 1024);
@@ -597,20 +715,35 @@ async fn sharded_zarr_timeseries_uses_inner_chunk_coordinates() {
             }
         }
     });
-    mem.insert(format!("{base}/zarr.json"), root_json.to_string().into_bytes());
-    mem.insert(format!("{base}/time/zarr.json"), time_meta.to_string().into_bytes());
+    mem.insert(
+        format!("{base}/zarr.json"),
+        root_json.to_string().into_bytes(),
+    );
+    mem.insert(
+        format!("{base}/time/zarr.json"),
+        time_meta.to_string().into_bytes(),
+    );
     let mut t_bytes = Vec::new();
     t_bytes.extend_from_slice(&0_i64.to_le_bytes());
     t_bytes.extend_from_slice(&1_i64.to_le_bytes());
     mem.insert(format!("{base}/time/c/0"), t_bytes);
 
-    mem.insert(format!("{base}/x/zarr.json"), x_meta.to_string().into_bytes());
+    mem.insert(
+        format!("{base}/x/zarr.json"),
+        x_meta.to_string().into_bytes(),
+    );
     mem.insert(format!("{base}/x/c/0"), f64_le_bytes(&[0.5, 1.5, 2.5, 3.5]));
 
-    mem.insert(format!("{base}/y/zarr.json"), y_meta.to_string().into_bytes());
+    mem.insert(
+        format!("{base}/y/zarr.json"),
+        y_meta.to_string().into_bytes(),
+    );
     mem.insert(format!("{base}/y/c/0"), f64_le_bytes(&[3.5, 2.5, 1.5, 0.5]));
 
-    mem.insert(format!("{base}/val/zarr.json"), val_meta.to_string().into_bytes());
+    mem.insert(
+        format!("{base}/val/zarr.json"),
+        val_meta.to_string().into_bytes(),
+    );
 
     // Build 2 temporal shards (t=0 and t=1), each containing 2x2 inner chunks of shape [1, 2, 2].
     // Grid layout (row 0..4, col 0..4):
@@ -721,11 +854,40 @@ async fn zarr_streaming_timeseries_line_valid_masked_and_off_raster() {
     // t=0: all valid (10, 20, 30, 40); t=1: all NaN (masked)
     let b = ZarrFixtureBuilder::v2()
         .consolidated(true)
-        .array_meta("time", &[2], &[2], "<i8", &["time"], json!(null), json!({"standard_name": "time", "units": "days since 2024-01-01"}))
+        .array_meta(
+            "time",
+            &[2],
+            &[2],
+            "<i8",
+            &["time"],
+            json!(null),
+            json!({"standard_name": "time", "units": "days since 2024-01-01"}),
+        )
         .chunk("time", &[0], t_bytes)
         .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
-        .array_meta("val", &[2, 2, 2], &[2, 2, 2], "<f4", &["time", "y", "x"], json!("NaN"), json!({}))
-        .chunk("val", &[0, 0, 0], f32_le_bytes(&[10.0, 20.0, 30.0, 40.0, f32::NAN, f32::NAN, f32::NAN, f32::NAN]));
+        .array_meta(
+            "val",
+            &[2, 2, 2],
+            &[2, 2, 2],
+            "<f4",
+            &["time", "y", "x"],
+            json!("NaN"),
+            json!({}),
+        )
+        .chunk(
+            "val",
+            &[0, 0, 0],
+            f32_le_bytes(&[
+                10.0,
+                20.0,
+                30.0,
+                40.0,
+                f32::NAN,
+                f32::NAN,
+                f32::NAN,
+                f32::NAN,
+            ]),
+        );
     insert_fixture(&mem, base, b);
 
     let ctx = TilerContext::new(mem, 8 * 1024 * 1024);
@@ -750,7 +912,9 @@ async fn zarr_streaming_timeseries_line_valid_masked_and_off_raster() {
         .mask_statistics_json(&in_line, false, false, None, &opts, false)
         .await
         .expect("single-slice line stats");
-    let single_len = single["b1"]["length"].as_f64().expect("single-slice length");
+    let single_len = single["b1"]["length"]
+        .as_f64()
+        .expect("single-slice length");
 
     for area_weighted in [false, true] {
         let ts = reader
@@ -779,7 +943,10 @@ async fn zarr_streaming_timeseries_line_valid_masked_and_off_raster() {
 
         // In-bounds line at t=1 (all masked): area=null, length=0.0
         let masked_st = &ts.zones[0][1];
-        assert!(masked_st["area"].is_null(), "masked line must have area=null");
+        assert!(
+            masked_st["area"].is_null(),
+            "masked line must have area=null"
+        );
         assert_eq!(masked_st["length"].as_f64(), Some(0.0));
 
         // Off-raster line: must preserve Line geom_kind (area=null, length=0.0), NOT Polygon (area=0.0)
@@ -811,17 +978,53 @@ async fn zarr_cf_valid_range_masks_tiles_point_stats_packed_and_timeseries_1857(
     //    Plus a 3D float32 array (`ts`) (time=3, y=4, x=4) with valid_range=[10.0, 50.0].
     // lat: 39.6875 down to 30.3125 (16 cells spanning 30..40)
     // lon: -119.6875 up to -110.3125 (16 cells spanning -120..-110)
-    let lats: Vec<f64> = (0..16).map(|i| 40.0 - (i as f64 + 0.5) * (10.0 / 16.0)).collect();
-    let lons: Vec<f64> = (0..16).map(|i| -120.0 + (i as f64 + 0.5) * (10.0 / 16.0)).collect();
+    let lats: Vec<f64> = (0..16)
+        .map(|i| 40.0 - (i as f64 + 0.5) * (10.0 / 16.0))
+        .collect();
+    let lons: Vec<f64> = (0..16)
+        .map(|i| -120.0 + (i as f64 + 0.5) * (10.0 / 16.0))
+        .collect();
     let time_b: Vec<u8> = (0i64..3).flat_map(i64::to_le_bytes).collect();
     let b = ZarrFixtureBuilder::v3()
         .consolidated(true)
-        .array_meta("vr", &[16, 16], &[16, 16], "float32", &["lat", "lon"], json!("NaN"), json!({"valid_range": [10.0, 50.0]}))
-        .array_meta("packed", &[16, 16], &[16, 16], "int16", &["lat", "lon"], json!(-32768), json!({"valid_range": [100, 500], "scale_factor": 0.1, "add_offset": 20.0}))
-        .array_meta("ts", &[3, 16, 16], &[3, 16, 16], "float32", &["time", "lat", "lon"], json!("NaN"), json!({"valid_range": [10.0, 50.0]}))
+        .array_meta(
+            "vr",
+            &[16, 16],
+            &[16, 16],
+            "float32",
+            &["lat", "lon"],
+            json!("NaN"),
+            json!({"valid_range": [10.0, 50.0]}),
+        )
+        .array_meta(
+            "packed",
+            &[16, 16],
+            &[16, 16],
+            "int16",
+            &["lat", "lon"],
+            json!(-32768),
+            json!({"valid_range": [100, 500], "scale_factor": 0.1, "add_offset": 20.0}),
+        )
+        .array_meta(
+            "ts",
+            &[3, 16, 16],
+            &[3, 16, 16],
+            "float32",
+            &["time", "lat", "lon"],
+            json!("NaN"),
+            json!({"valid_range": [10.0, 50.0]}),
+        )
         .coord_f64("lat", &lats, json!({"standard_name": "latitude"}))
         .coord_f64("lon", &lons, json!({"standard_name": "longitude"}))
-        .array_meta("time", &[3], &[3], "int64", &["time"], json!(0), json!({"units": "days since 2026-01-01"}))
+        .array_meta(
+            "time",
+            &[3],
+            &[3],
+            "int64",
+            &["time"],
+            json!(0),
+            json!({"units": "days since 2026-01-01"}),
+        )
         .chunk("time", &[0], time_b);
     insert_fixture(&mem, base, b);
 
@@ -865,30 +1068,48 @@ async fn zarr_cf_valid_range_masks_tiles_point_stats_packed_and_timeseries_1857(
     let lat_row8 = 40.0 - 8.5 * (10.0 / 16.0);
 
     assert_eq!(
-        vr_reader.point(lon_col1, lat_row8, &PointOpts::default()).await.unwrap().values,
+        vr_reader
+            .point(lon_col1, lat_row8, &PointOpts::default())
+            .await
+            .unwrap()
+            .values,
         vec![None],
         "col 1 (-9999.0 < valid_min 10.0) must be masked to None"
     );
     assert_eq!(
-        vr_reader.point(lon_col8, lat_row8, &PointOpts::default()).await.unwrap().values,
+        vr_reader
+            .point(lon_col8, lat_row8, &PointOpts::default())
+            .await
+            .unwrap()
+            .values,
         vec![Some(30.0)],
         "col 8 (30.0 inside [10, 50]) must remain 30.0"
     );
     assert_eq!(
-        vr_reader.point(lon_col14, lat_row8, &PointOpts::default()).await.unwrap().values,
+        vr_reader
+            .point(lon_col14, lat_row8, &PointOpts::default())
+            .await
+            .unwrap()
+            .values,
         vec![None],
         "col 14 (9999.0 > valid_max 50.0) must be masked to None"
     );
 
-    let geobox = GeoBox::from_bbox([-120.0, 30.0, -110.0, 40.0], CrsModel::WGS84, 16, 16)
-        .unwrap();
+    let geobox = GeoBox::from_bbox([-120.0, 30.0, -110.0, 40.0], CrsModel::WGS84, 16, 16).unwrap();
     let buf = vr_reader.read(&geobox, &ReadOpts::default()).await.unwrap();
     let vals = buf.band_f32_slice(0).unwrap();
     let valid_vals: Vec<f32> = vals.iter().copied().filter(|v| !v.is_nan()).collect();
-    assert_eq!(valid_vals.len(), 128, "exactly half (128/256) pixels must be valid");
+    assert_eq!(
+        valid_vals.len(),
+        128,
+        "exactly half (128/256) pixels must be valid"
+    );
     assert!(valid_vals.iter().all(|&v| (v - 30.0).abs() < 1e-4));
 
-    let stats = vr_reader.statistics(&DatasetStatsOpts::default()).await.unwrap();
+    let stats = vr_reader
+        .statistics(&DatasetStatsOpts::default())
+        .await
+        .unwrap();
     let b1 = stats.bands.get("b1").unwrap();
     let scalar_f64 = |s: Option<cogzilla_zonal::StatScalar>| match s {
         Some(cogzilla_zonal::StatScalar::F32(v)) => Some(f64::from(v)),
@@ -910,14 +1131,30 @@ async fn zarr_cf_valid_range_masks_tiles_point_stats_packed_and_timeseries_1857(
         ..PointOpts::default()
     };
     assert_eq!(
-        packed_reader.point(lon_col1, lat_row8, &unscale_pt).await.unwrap().values,
+        packed_reader
+            .point(lon_col1, lat_row8, &unscale_pt)
+            .await
+            .unwrap()
+            .values,
         vec![None],
         "packed 50 < valid_min 100 must be masked before unscaling"
     );
-    let mid_v = packed_reader.point(lon_col8, lat_row8, &unscale_pt).await.unwrap().values[0].unwrap();
-    assert!((mid_v - 50.0).abs() < 1e-4, "packed 300 * 0.1 + 20.0 = 50.0, got {mid_v}");
+    let mid_v = packed_reader
+        .point(lon_col8, lat_row8, &unscale_pt)
+        .await
+        .unwrap()
+        .values[0]
+        .unwrap();
+    assert!(
+        (mid_v - 50.0).abs() < 1e-4,
+        "packed 300 * 0.1 + 20.0 = 50.0, got {mid_v}"
+    );
     assert_eq!(
-        packed_reader.point(lon_col14, lat_row8, &unscale_pt).await.unwrap().values,
+        packed_reader
+            .point(lon_col14, lat_row8, &unscale_pt)
+            .await
+            .unwrap()
+            .values,
         vec![None],
         "packed 600 > valid_max 500 must be masked before unscaling"
     );
@@ -931,16 +1168,18 @@ async fn zarr_cf_valid_range_masks_tiles_point_stats_packed_and_timeseries_1857(
         .open_zarr(base, Some("ts"), None, &temp_opts)
         .await
         .unwrap();
-    let ts_pt = ts_reader.point(lon_col8, lat_row8, &PointOpts::default()).await.unwrap();
+    let ts_pt = ts_reader
+        .point(lon_col8, lat_row8, &PointOpts::default())
+        .await
+        .unwrap();
     assert_eq!(ts_pt.values, vec![Some(30.0)]);
 }
 
 #[cfg(feature = "zonal")]
 #[tokio::test]
 async fn zarr_v3_unwritten_storage_fill_matches_written_fill_1878() {
-    let u16_bytes = |vals: &[u16]| -> Vec<u8> {
-        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-    };
+    let u16_bytes =
+        |vals: &[u16]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
     let build_shard = |inner_chunks: &[Option<&[u8]>]| -> Vec<u8> {
         let mut shard = Vec::new();
         let mut index = Vec::new();
@@ -1005,10 +1244,42 @@ async fn zarr_v3_unwritten_storage_fill_matches_written_fill_1878() {
         let b = ZarrFixtureBuilder::v3()
             .consolidated(true)
             .meta_file("elev/zarr.json", elev_meta)
-            .array_meta("elev_t", &[2, 2, 4], &[1, 2, 2], "uint16", &["time", "y", "x"], json!(7), attrs)
-            .array_meta("x", &[4], &[4], "float64", &["x"], json!("NaN"), json!({"standard_name": "longitude"}))
-            .array_meta("y", &[2], &[2], "float64", &["y"], json!("NaN"), json!({"standard_name": "latitude"}))
-            .array_meta("time", &[2], &[2], "int64", &["time"], json!(0), json!({"units": "days since 2026-01-01"}))
+            .array_meta(
+                "elev_t",
+                &[2, 2, 4],
+                &[1, 2, 2],
+                "uint16",
+                &["time", "y", "x"],
+                json!(7),
+                attrs,
+            )
+            .array_meta(
+                "x",
+                &[4],
+                &[4],
+                "float64",
+                &["x"],
+                json!("NaN"),
+                json!({"standard_name": "longitude"}),
+            )
+            .array_meta(
+                "y",
+                &[2],
+                &[2],
+                "float64",
+                &["y"],
+                json!("NaN"),
+                json!({"standard_name": "latitude"}),
+            )
+            .array_meta(
+                "time",
+                &[2],
+                &[2],
+                "int64",
+                &["time"],
+                json!(0),
+                json!({"units": "days since 2026-01-01"}),
+            )
             .chunk("x", &[0], x_bytes.clone())
             .chunk("y", &[0], y_bytes.clone())
             .chunk("time", &[0], t_bytes.clone());
@@ -1070,12 +1341,18 @@ async fn zarr_v3_unwritten_storage_fill_matches_written_fill_1878() {
 
         // Point at (0.5, 0.5) in the right (unwritten in sparse) chunk -> [7.0] for both.
         assert_eq!(
-            r_s.point(0.5, 0.5, &PointOpts::default()).await.unwrap().values,
+            r_s.point(0.5, 0.5, &PointOpts::default())
+                .await
+                .unwrap()
+                .values,
             vec![Some(7.0)],
             "{label} sparse point"
         );
         assert_eq!(
-            r_e.point(0.5, 0.5, &PointOpts::default()).await.unwrap().values,
+            r_e.point(0.5, 0.5, &PointOpts::default())
+                .await
+                .unwrap()
+                .values,
             vec![Some(7.0)],
             "{label} explicit point"
         );
@@ -1083,7 +1360,11 @@ async fn zarr_v3_unwritten_storage_fill_matches_written_fill_1878() {
         // Numeric pixels and validity masks match identically.
         let buf_s = r_s.read(&geobox, &ReadOpts::default()).await.unwrap();
         let buf_e = r_e.read(&geobox, &ReadOpts::default()).await.unwrap();
-        assert_eq!(buf_s.mask.to_alpha_vec(8), buf_e.mask.to_alpha_vec(8), "{label} mask parity");
+        assert_eq!(
+            buf_s.mask.to_alpha_vec(8),
+            buf_e.mask.to_alpha_vec(8),
+            "{label} mask parity"
+        );
         assert!(buf_s.mask.is_all_valid(), "{label} all 8 pixels valid");
         assert_eq!(
             buf_s.band_f32_slice(0).unwrap(),
@@ -1111,22 +1392,34 @@ async fn zarr_v3_unwritten_storage_fill_matches_written_fill_1878() {
             .await
             .unwrap();
         assert_eq!(
-            rt_s.point(-1.5, 0.5, &PointOpts::default()).await.unwrap().values,
+            rt_s.point(-1.5, 0.5, &PointOpts::default())
+                .await
+                .unwrap()
+                .values,
             vec![Some(4.0)],
             "{label} sparse temporal mean at (-1.5, 0.5)"
         );
         assert_eq!(
-            rt_e.point(-1.5, 0.5, &PointOpts::default()).await.unwrap().values,
+            rt_e.point(-1.5, 0.5, &PointOpts::default())
+                .await
+                .unwrap()
+                .values,
             vec![Some(4.0)],
             "{label} explicit temporal mean at (-1.5, 0.5)"
         );
         assert_eq!(
-            rt_s.point(0.5, 0.5, &PointOpts::default()).await.unwrap().values,
+            rt_s.point(0.5, 0.5, &PointOpts::default())
+                .await
+                .unwrap()
+                .values,
             vec![Some(7.0)],
             "{label} sparse temporal mean at (0.5, 0.5)"
         );
         assert_eq!(
-            rt_e.point(0.5, 0.5, &PointOpts::default()).await.unwrap().values,
+            rt_e.point(0.5, 0.5, &PointOpts::default())
+                .await
+                .unwrap()
+                .values,
             vec![Some(7.0)],
             "{label} explicit temporal mean at (0.5, 0.5)"
         );
@@ -1147,28 +1440,54 @@ async fn zarr_v3_unwritten_storage_fill_matches_written_fill_1878() {
         let base_cs = format!("mem://cf_sparse_{label}_1878.zarr");
         let base_ce = format!("mem://cf_explicit_{label}_1878.zarr");
         let ctx_cs = TilerContext::new(
-            make_store(&base_cs, sharded, false, serde_json::json!({"_FillValue": 7})),
+            make_store(
+                &base_cs,
+                sharded,
+                false,
+                serde_json::json!({"_FillValue": 7}),
+            ),
             8 * 1024 * 1024,
         );
         let ctx_ce = TilerContext::new(
-            make_store(&base_ce, sharded, true, serde_json::json!({"_FillValue": 7})),
+            make_store(
+                &base_ce,
+                sharded,
+                true,
+                serde_json::json!({"_FillValue": 7}),
+            ),
             8 * 1024 * 1024,
         );
         let rc_s = ctx_cs
-            .open_zarr(&base_cs, Some("elev"), None, &ZarrOpenOpts::default_pinned())
+            .open_zarr(
+                &base_cs,
+                Some("elev"),
+                None,
+                &ZarrOpenOpts::default_pinned(),
+            )
             .await
             .unwrap();
         let rc_e = ctx_ce
-            .open_zarr(&base_ce, Some("elev"), None, &ZarrOpenOpts::default_pinned())
+            .open_zarr(
+                &base_ce,
+                Some("elev"),
+                None,
+                &ZarrOpenOpts::default_pinned(),
+            )
             .await
             .unwrap();
         assert_eq!(
-            rc_s.point(0.5, 0.5, &PointOpts::default()).await.unwrap().values,
+            rc_s.point(0.5, 0.5, &PointOpts::default())
+                .await
+                .unwrap()
+                .values,
             vec![None],
             "{label} CF sparse point must be masked"
         );
         assert_eq!(
-            rc_e.point(0.5, 0.5, &PointOpts::default()).await.unwrap().values,
+            rc_e.point(0.5, 0.5, &PointOpts::default())
+                .await
+                .unwrap()
+                .values,
             vec![None],
             "{label} CF explicit point must be masked"
         );

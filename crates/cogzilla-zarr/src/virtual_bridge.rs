@@ -78,7 +78,7 @@ impl VirtualConfig {
             } else if cogzilla_rt::uri::is_remote_uri(raw) {
                 match zv::UrlPrefix::new(raw.as_str()) {
                     Ok(p) => remote.push(p),
-    #[allow(unused_variables)]
+                    #[allow(unused_variables)]
                     Err(err) => {
                         crate::trace_warn!(prefix = %raw, error = %err, "ignoring invalid allowlist prefix");
                     }
@@ -167,7 +167,10 @@ impl From<zv::Error> for ZarrError {
                     .and_then(|c| c.0.lock().ok().and_then(|mut g| g.take()));
                 match carried {
                     Some(native) => native,
-                    None => Self::Io { key, message: detail },
+                    None => Self::Io {
+                        key,
+                        message: detail,
+                    },
                 }
             }
             ErrorKind::InvalidMetadata => Self::BadField {
@@ -187,10 +190,16 @@ impl From<zv::Error> for ZarrError {
                     bytes: usize::try_from(bytes).unwrap_or(usize::MAX),
                     cap: usize::try_from(cap).unwrap_or(usize::MAX),
                 },
-                None => Self::Io { key, message: detail },
+                None => Self::Io {
+                    key,
+                    message: detail,
+                },
             },
             ErrorKind::SourceChanged => Self::SourceChanged { key },
-            _ => Self::Io { key, message: detail },
+            _ => Self::Io {
+                key,
+                message: detail,
+            },
         }
     }
 }
@@ -212,7 +221,9 @@ pub(crate) fn to_virtual_error(key: &str, err: ZarrError) -> zv::Error {
             chunk_key,
             bytes,
             cap,
-        } => zv::Error::new_limit("read size in bytes", bytes as u64, cap as u64).with_key(chunk_key),
+        } => {
+            zv::Error::new_limit("read size in bytes", bytes as u64, cap as u64).with_key(chunk_key)
+        }
         ZarrError::UnsupportedOperation { detail } => {
             zv::Error::new(ErrorKind::Unsupported, detail).with_key(key)
         }
@@ -254,7 +265,11 @@ fn all_present(parts: Vec<Option<Vec<u8>>>) -> Option<Vec<Bytes>> {
 }
 
 fn origin_of(remote: bool) -> Origin {
-    if remote { Origin::Remote } else { Origin::Local }
+    if remote {
+        Origin::Remote
+    } else {
+        Origin::Local
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -279,13 +294,10 @@ where
     async fn read(&self, key: &str, opts: GetOptions<'_>) -> Result<Option<GetResult>, ZarrError> {
         let store = &*self.0;
         let res = match opts.range {
-            None => store
-                .get(key)
-                .await?
-                .map(|b| {
-                    let total = b.len() as u64;
-                    GetResult::new(b).with_total_size(total)
-                }),
+            None => store.get(key).await?.map(|b| {
+                let total = b.len() as u64;
+                GetResult::new(b).with_total_size(total)
+            }),
             Some(GetRange::Bounded(r)) => match opts.if_match {
                 Some(v) => store
                     .get_range_validated(key, r.offset(), r.end(), Some(v))
@@ -635,13 +647,7 @@ where
         &'a self,
         key: &'a str,
     ) -> BoxFuture<'a, Result<Option<ChunkLocation>, ZarrError>> {
-        Box::pin(async move {
-            Ok(self
-                .zv
-                .resolve(key)
-                .await?
-                .and_then(from_virtual_location))
-        })
+        Box::pin(async move { Ok(self.zv.resolve(key).await?.and_then(from_virtual_location)) })
     }
 
     fn resolve_chunks<'a>(
@@ -763,7 +769,8 @@ where
         key: &str,
         token: crate::DecodedChunkToken,
     ) -> Option<Arc<crate::ValidatedChunkEntry>> {
-        self.backing.get_decoded_chunk_at(&self.scoped_key(key), token)
+        self.backing
+            .get_decoded_chunk_at(&self.scoped_key(key), token)
     }
 
     fn put_decoded_chunk_at(
@@ -772,7 +779,8 @@ where
         token: crate::DecodedChunkToken,
         entry: Arc<crate::ValidatedChunkEntry>,
     ) {
-        self.backing.put_decoded_chunk_at(&self.scoped_key(key), token, entry);
+        self.backing
+            .put_decoded_chunk_at(&self.scoped_key(key), token, entry);
     }
 
     fn claim_decoded_chunks_at<'a>(

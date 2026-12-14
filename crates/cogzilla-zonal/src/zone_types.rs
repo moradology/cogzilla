@@ -24,7 +24,12 @@ pub struct ZoneFeature {
 impl ZoneFeature {
     /// A feature with `geometry` and no id, properties, or SRID.
     pub fn new(geometry: ZoneGeometry) -> Self {
-        Self { id: None, properties: BTreeMap::new(), geometry, srid: None }
+        Self {
+            id: None,
+            properties: BTreeMap::new(),
+            geometry,
+            srid: None,
+        }
     }
 
     /// Builder: set the feature id.
@@ -59,7 +64,12 @@ impl ZoneFeature {
 
 impl From<exactcover::ZoneFeature> for ZoneFeature {
     fn from(f: exactcover::ZoneFeature) -> Self {
-        Self { id: f.id, properties: f.properties, geometry: f.geometry, srid: None }
+        Self {
+            id: f.id,
+            properties: f.properties,
+            geometry: f.geometry,
+            srid: None,
+        }
     }
 }
 

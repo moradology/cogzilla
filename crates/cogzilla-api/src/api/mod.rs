@@ -16,9 +16,15 @@ pub mod wms;
 /// - Trailing `/` characters after the scheme are stripped, while path prefixes
 ///   (e.g. `https://tiles.example.com/prefix/`) are preserved without a trailing slash.
 pub fn normalize_http_origin(host: &str) -> String {
-    let scheme_len = if host.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
+    let scheme_len = if host
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
         Some(7)
-    } else if host.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+    } else if host
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
         Some(8)
     } else {
         None

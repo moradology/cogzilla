@@ -13,17 +13,19 @@ use rustc_hash::FxHashMap;
 
 use bytes::Bytes;
 use cogzilla_tiler::{
-    CogReader, ColormapName, ColormapSpace, CustomColormapLookup, DatasetReader, IoError, MultiCogReader,
-    OutputFormat, RenderPlan, RenderStyle, ResampleMode, TilerContext, TilerError,
+    CogReader, ColormapName, ColormapSpace, CustomColormapLookup, DatasetReader, IoError,
+    MultiCogReader, OutputFormat, RenderPlan, RenderStyle, ResampleMode, TilerContext, TilerError,
     TilerOutputFormat,
+};
+#[cfg(feature = "zarr")]
+use cogzilla_tiler::{
+    CoordValues, ZarrCaches, ZarrError, ZarrOpenOpts, ZarrReader, read_coord_1d_values,
 };
 #[cfg(feature = "mosaic")]
 use cogzilla_tiler::{
     InMemoryCatalog, MosaicQuery, MosaicReader, OpenedCog, SceneEntry, Selection,
     wgs84_bbox_to_3857,
 };
-#[cfg(feature = "zarr")]
-use cogzilla_tiler::{CoordValues, ZarrCaches, ZarrError, ZarrOpenOpts, ZarrReader, read_coord_1d_values};
 use futures_util::future::try_join_all;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
@@ -31,6 +33,8 @@ use crate::batch::{
     BatchAssembler, BatchTileFormat, DEFAULT_BATCH_CONCURRENCY, MAX_BATCH_OUTPUT_BYTES,
     MAX_BATCH_TILES, WasmTileBatch,
 };
+#[cfg(feature = "mosaic")]
+use crate::options::parse_pixel_selection;
 use crate::options::{
     CogMetadata, RenderOptions, WasmCacheStats, build_render_plan_with_parsed, non_empty_trimmed,
     parse_colormap, parse_opt_colormap, parse_resample, resolve_tile_geobox_with_tms,
@@ -38,8 +42,6 @@ use crate::options::{
 };
 #[cfg(feature = "vector")]
 use crate::options::{TerrainTileOptions, ViewshedOptions};
-#[cfg(feature = "mosaic")]
-use crate::options::parse_pixel_selection;
 #[cfg(feature = "zarr")]
 use crate::options::{ZarrMetadata, ZarrRenderOptions, split_zarr_sel_shorthands};
 use crate::store::WasmByteStore;
@@ -231,9 +233,7 @@ struct ParsedIsoTimestamp {
 fn parse_iso8601_timestamp(raw: &str) -> Result<ParsedIsoTimestamp, String> {
     let trimmed = raw.trim();
     if trimmed.as_bytes().get(10) == Some(&b'_') {
-        return Err(format!(
-            "invalid date/time separator in timestamp {raw:?}"
-        ));
+        return Err(format!("invalid date/time separator in timestamp {raw:?}"));
     }
     let parsed = cogzilla_tiler::datetime::parse_rfc3339_parts(trimmed)
         .filter(|p| !p.is_leap_second)
@@ -543,7 +543,12 @@ impl ZarrStyle {
 
     /// Build the single-band [`RenderPlan`] for `opened`, defaulting `rescale` to the
     /// variable's `valid_min`/`valid_max`.
-    fn plan(&self, opened: &CachedZarr, opts: &ZarrRenderOptions, format: OutputFormat) -> RenderPlan {
+    fn plan(
+        &self,
+        opened: &CachedZarr,
+        opts: &ZarrRenderOptions,
+        format: OutputFormat,
+    ) -> RenderPlan {
         let asset = &opened.reader.asset;
         let rescale = opts.rescale.map(|[a, b]| (a, b)).unwrap_or_else(|| {
             resolve_zarr_default_rescale(
@@ -801,12 +806,10 @@ fn resolve_batch_geoboxes(
         .iter()
         .map(|&[z_u32, x, y]| {
             let z = u8::try_from(z_u32).map_err(|_| {
-                WasmError::bad_request(format!(
-                    "invalid tile zoom z={z_u32} (must be in 0..=255)"
-                ))
+                WasmError::bad_request(format!("invalid tile zoom z={z_u32} (must be in 0..=255)"))
             })?;
-            let gb = resolve_tile_geobox_with_tms(tms, z, x, y, 256)
-                .map_err(WasmError::bad_request)?;
+            let gb =
+                resolve_tile_geobox_with_tms(tms, z, x, y, 256).map_err(WasmError::bad_request)?;
             valid_count += 1;
             Ok(gb)
         })
@@ -876,7 +879,8 @@ async fn execute_batch_attempt(
     renderer: BatchRenderer<'_>,
 ) -> Result<WasmTileBatch, AttemptError> {
     let render_one = |gb| renderer.render_tile(gb);
-    let mut asm = BatchAssembler::with_tile_count(slot_geoboxes.len(), format, upfront_required_bytes)?;
+    let mut asm =
+        BatchAssembler::with_tile_count(slot_geoboxes.len(), format, upfront_required_bytes)?;
     let mut valid_slots = Vec::with_capacity(slot_geoboxes.len());
     for (idx, slot) in slot_geoboxes.iter().enumerate() {
         match slot {
@@ -924,9 +928,7 @@ fn supports_custom_colormap(style: &RenderStyle) -> bool {
         | RenderStyle::Complex { .. }
         | RenderStyle::ComplexCoherence { .. } => true,
         RenderStyle::Speckle {
-            bands_1based,
-            post,
-            ..
+            bands_1based, post, ..
         } => post.is_none() && bands_1based.len() == 1,
         RenderStyle::Rgb { .. }
         | RenderStyle::SarRgb { .. }
@@ -1053,11 +1055,7 @@ impl EngineTables {
     }
 
     #[cfg(feature = "zarr")]
-    fn insert_opened_zarr(
-        &mut self,
-        key: (String, String, String),
-        entry: Arc<CachedZarr>,
-    ) {
+    fn insert_opened_zarr(&mut self, key: (String, String, String), entry: Arc<CachedZarr>) {
         self.opened_zarr.insert(key, entry);
         let cap = self.max_opened_zarr.max(1);
         while self.opened_zarr.len() > cap {
@@ -1383,21 +1381,45 @@ impl WasmEngine {
 
     /// Render a 256×256 PNG tile for a single COG, multi-COG expression (`ndvi`, `sar_rgb`,
     /// cross-resolution Sentinel-2 math), or multi-scene mosaic (`pixel_selection`).
-    pub async fn render_tile(&self, url: &str, z: u8, x: u32, y: u32, opts: &RenderOptions) -> Result<Bytes, WasmError> {
-        self.render_tile_inline_fmt(url, z, x, y, opts, OutputFormat::Png).await
+    pub async fn render_tile(
+        &self,
+        url: &str,
+        z: u8,
+        x: u32,
+        y: u32,
+        opts: &RenderOptions,
+    ) -> Result<Bytes, WasmError> {
+        self.render_tile_inline_fmt(url, z, x, y, opts, OutputFormat::Png)
+            .await
     }
 
     /// Render a 256×256 uncompressed RGBA8 tile (`262,144` bytes) for zero-PNG Canvas2D / WebGL
     /// upload.
-    pub async fn render_tile_rgba(&self, url: &str, z: u8, x: u32, y: u32, opts: &RenderOptions) -> Result<Bytes, WasmError> {
-        self.render_tile_inline_fmt(url, z, x, y, opts, OutputFormat::RawRgba).await
+    pub async fn render_tile_rgba(
+        &self,
+        url: &str,
+        z: u8,
+        x: u32,
+        y: u32,
+        opts: &RenderOptions,
+    ) -> Result<Bytes, WasmError> {
+        self.render_tile_inline_fmt(url, z, x, y, opts, OutputFormat::RawRgba)
+            .await
     }
 
     /// Render a 256×256 raw little-endian `f32` tile plane (`262,144` bytes per band, CHW order)
     /// for WebGL2 `R32F` shader upload or instant client-side re-styling via
     /// [`Self::colorize_f32_plane_rgba`] / [`Self::colorize_f32_plane_png`].
-    pub async fn render_tile_f32(&self, url: &str, z: u8, x: u32, y: u32, opts: &RenderOptions) -> Result<Bytes, WasmError> {
-        self.render_tile_inline_fmt(url, z, x, y, opts, OutputFormat::RawF32).await
+    pub async fn render_tile_f32(
+        &self,
+        url: &str,
+        z: u8,
+        x: u32,
+        y: u32,
+        opts: &RenderOptions,
+    ) -> Result<Bytes, WasmError> {
+        self.render_tile_inline_fmt(url, z, x, y, opts, OutputFormat::RawF32)
+            .await
     }
 
     /// Colorize a cached single-band `f32` tile plane (`NaN` = transparent) into uncompressed RGBA8
@@ -1408,8 +1430,8 @@ impl WasmEngine {
         rescale_max: f32,
         colormap_name: Option<&str>,
     ) -> Result<Vec<u8>, WasmError> {
-        let cmap = parse_colormap(colormap_name, ColormapName::Viridis)
-            .map_err(WasmError::bad_request)?;
+        let cmap =
+            parse_colormap(colormap_name, ColormapName::Viridis).map_err(WasmError::bad_request)?;
         cogzilla_tiler::encode_f32_plane_rgba(plane, rescale_min, rescale_max, cmap)
             .map_err(WasmError::bad_request)
     }
@@ -1424,8 +1446,8 @@ impl WasmEngine {
         rescale_max: f32,
         colormap_name: Option<&str>,
     ) -> Result<Bytes, WasmError> {
-        let cmap = parse_colormap(colormap_name, ColormapName::Viridis)
-            .map_err(WasmError::bad_request)?;
+        let cmap =
+            parse_colormap(colormap_name, ColormapName::Viridis).map_err(WasmError::bad_request)?;
         cogzilla_tiler::encode_f32_plane_png(plane, width, height, rescale_min, rescale_max, cmap)
             .map_err(WasmError::bad_request)
     }
@@ -1440,8 +1462,8 @@ impl WasmEngine {
         format: OutputFormat,
     ) -> Result<Bytes, WasmError> {
         let tms = call.resolve_tms(|o| o.tms.as_deref())?;
-        let geobox = resolve_tile_geobox_with_tms(tms, z, x, y, 256)
-            .map_err(WasmError::bad_request)?;
+        let geobox =
+            resolve_tile_geobox_with_tms(tms, z, x, y, 256).map_err(WasmError::bad_request)?;
         self.render_geobox_with_format(url, geobox, call, format)
             .await
     }
@@ -1723,7 +1745,8 @@ impl WasmEngine {
         });
         if !force_reload
             && let Some(ref entry) = existing
-            && (!is_dynamic || (latest_ttl > Duration::ZERO && entry.fetched_at.elapsed() < latest_ttl))
+            && (!is_dynamic
+                || (latest_ttl > Duration::ZERO && entry.fetched_at.elapsed() < latest_ttl))
         {
             return Ok(Arc::clone(entry));
         }
@@ -1755,7 +1778,10 @@ impl WasmEngine {
             //    browser HTTP cache without wiping unrelated immutable data chunks (#1819).
             #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
             let probe_caches = if is_dynamic {
-                Some(Arc::new(ZarrCaches::with_budgets(4 * 1024 * 1024, 1024 * 1024)))
+                Some(Arc::new(ZarrCaches::with_budgets(
+                    4 * 1024 * 1024,
+                    1024 * 1024,
+                )))
             } else {
                 None
             };
@@ -1797,9 +1823,7 @@ impl WasmEngine {
                 .chain(parsed_sel.first_dims.iter().map(|d| (d.as_str(), false)))
             {
                 let coord_meta = group.array(dim).ok_or_else(|| {
-                    WasmError::bad_request(format!(
-                        "dimension '{dim}' has no 1D coordinate array"
-                    ))
+                    WasmError::bad_request(format!("dimension '{dim}' has no 1D coordinate array"))
                 })?;
                 let vals = read_coord_1d_values(
                     &base_reader.asset.store,
@@ -1815,27 +1839,44 @@ impl WasmEngine {
                 })?;
                 let first_or_err = |len: usize| -> Result<usize, WasmError> {
                     if len == 0 {
-                        Err(WasmError::bad_request(format!("coordinate '{dim}' is empty")))
+                        Err(WasmError::bad_request(format!(
+                            "coordinate '{dim}' is empty"
+                        )))
                     } else {
                         Ok(0)
                     }
                 };
                 let (idx, coord_len, fingerprint_val) = match &vals {
                     CoordValues::Numeric(nums) => {
-                        let idx = if is_latest { resolve_latest_numeric_index(dim, nums)? } else { first_or_err(nums.len())? };
+                        let idx = if is_latest {
+                            resolve_latest_numeric_index(dim, nums)?
+                        } else {
+                            first_or_err(nums.len())?
+                        };
                         (idx, nums.len(), format!("f64:{:016x}", nums[idx].to_bits()))
                     }
                     CoordValues::Int64(nums) => {
-                        let idx = if is_latest { resolve_latest_ord_index(dim, nums)? } else { first_or_err(nums.len())? };
+                        let idx = if is_latest {
+                            resolve_latest_ord_index(dim, nums)?
+                        } else {
+                            first_or_err(nums.len())?
+                        };
                         (idx, nums.len(), format!("i64:{}", nums[idx]))
                     }
                     CoordValues::Uint64(nums) => {
-                        let idx = if is_latest { resolve_latest_ord_index(dim, nums)? } else { first_or_err(nums.len())? };
+                        let idx = if is_latest {
+                            resolve_latest_ord_index(dim, nums)?
+                        } else {
+                            first_or_err(nums.len())?
+                        };
                         (idx, nums.len(), format!("u64:{}", nums[idx]))
                     }
                     CoordValues::MaskedInteger(nums) => {
-                        let (indices, values): (Vec<_>, Vec<_>) =
-                            nums.iter().enumerate().filter_map(|(i, n)| n.map(|n| (i, n))).unzip();
+                        let (indices, values): (Vec<_>, Vec<_>) = nums
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, n)| n.map(|n| (i, n)))
+                            .unzip();
                         let pos = if is_latest {
                             resolve_latest_ord_index(dim, &values)?
                         } else {
@@ -1844,7 +1885,11 @@ impl WasmEngine {
                         (indices[pos], nums.len(), format!("integer:{}", values[pos]))
                     }
                     CoordValues::String(strs) => {
-                        let idx = if is_latest { resolve_latest_string_index(dim, strs)? } else { first_or_err(strs.len())? };
+                        let idx = if is_latest {
+                            resolve_latest_string_index(dim, strs)?
+                        } else {
+                            first_or_err(strs.len())?
+                        };
                         (idx, strs.len(), format!("str:{}", strs[idx]))
                     }
                 };
@@ -1913,7 +1958,13 @@ impl WasmEngine {
             ..ZarrOpenOpts::default()
         };
         let reader = self
-            .open_zarr_reader_raw(&open_store, &self.ctx.zarr_caches, &base_url, var_opt, &open_opts)
+            .open_zarr_reader_raw(
+                &open_store,
+                &self.ctx.zarr_caches,
+                &base_url,
+                var_opt,
+                &open_opts,
+            )
             .await?;
 
         let (time_steps, selected_time_idx) = reader
@@ -1946,7 +1997,11 @@ impl WasmEngine {
             let Some(dim_name) = ns.name.as_deref() else {
                 continue;
             };
-            let Some(&(_, idx)) = reader.asset.pinned.iter().find(|(axis, _)| *axis == ns.axis)
+            let Some(&(_, idx)) = reader
+                .asset
+                .pinned
+                .iter()
+                .find(|(axis, _)| *axis == ns.axis)
             else {
                 continue;
             };
@@ -2034,14 +2089,30 @@ impl WasmEngine {
 
     /// Render a 256×256 PNG tile from a Zarr v2/v3 variable via [`ZarrReader::render`].
     #[cfg(feature = "zarr")]
-    pub async fn render_zarr_tile(&self, url: &str, z: u8, x: u32, y: u32, opts: &ZarrRenderOptions) -> Result<Bytes, WasmError> {
-        self.render_zarr_inline_fmt(url, z, x, y, opts, OutputFormat::Png).await
+    pub async fn render_zarr_tile(
+        &self,
+        url: &str,
+        z: u8,
+        x: u32,
+        y: u32,
+        opts: &ZarrRenderOptions,
+    ) -> Result<Bytes, WasmError> {
+        self.render_zarr_inline_fmt(url, z, x, y, opts, OutputFormat::Png)
+            .await
     }
 
     /// Render a 256×256 uncompressed RGBA8 tile from a Zarr v2/v3 variable.
     #[cfg(feature = "zarr")]
-    pub async fn render_zarr_tile_rgba(&self, url: &str, z: u8, x: u32, y: u32, opts: &ZarrRenderOptions) -> Result<Bytes, WasmError> {
-        self.render_zarr_inline_fmt(url, z, x, y, opts, OutputFormat::RawRgba).await
+    pub async fn render_zarr_tile_rgba(
+        &self,
+        url: &str,
+        z: u8,
+        x: u32,
+        y: u32,
+        opts: &ZarrRenderOptions,
+    ) -> Result<Bytes, WasmError> {
+        self.render_zarr_inline_fmt(url, z, x, y, opts, OutputFormat::RawRgba)
+            .await
     }
 
     #[cfg(feature = "zarr")]
@@ -2056,8 +2127,8 @@ impl WasmEngine {
     ) -> Result<Bytes, WasmError> {
         let opts = call.opts();
         let tms = call.resolve_tms(|o| o.tms.as_deref())?;
-        let geobox = resolve_tile_geobox_with_tms(tms, z, x, y, 256)
-            .map_err(WasmError::bad_request)?;
+        let geobox =
+            resolve_tile_geobox_with_tms(tms, z, x, y, 256).map_err(WasmError::bad_request)?;
         let style = ZarrStyle::resolve(&call)?;
 
         let vector = Self::vector_options(opts)?;
@@ -2139,7 +2210,9 @@ impl WasmEngine {
 
     fn lookup_render_handle(&self, handle: u32) -> Result<Arc<Compiled<RenderOptions>>, WasmError> {
         self.with_tables(|t| t.compiled_render_opts.get(&handle).cloned())
-            .ok_or_else(|| WasmError::bad_request(format!("unknown render options handle {handle}")))
+            .ok_or_else(|| {
+                WasmError::bad_request(format!("unknown render options handle {handle}"))
+            })
     }
 
     pub(crate) async fn render_tile_handle_fmt(
@@ -2156,12 +2229,28 @@ impl WasmEngine {
             .await
     }
 
-    pub async fn render_tile_with_handle(&self, url: &str, z: u8, x: u32, y: u32, handle: u32) -> Result<Bytes, WasmError> {
-        self.render_tile_handle_fmt(url, z, x, y, handle, OutputFormat::Png).await
+    pub async fn render_tile_with_handle(
+        &self,
+        url: &str,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> Result<Bytes, WasmError> {
+        self.render_tile_handle_fmt(url, z, x, y, handle, OutputFormat::Png)
+            .await
     }
 
-    pub async fn render_tile_rgba_with_handle(&self, url: &str, z: u8, x: u32, y: u32, handle: u32) -> Result<Bytes, WasmError> {
-        self.render_tile_handle_fmt(url, z, x, y, handle, OutputFormat::RawRgba).await
+    pub async fn render_tile_rgba_with_handle(
+        &self,
+        url: &str,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> Result<Bytes, WasmError> {
+        self.render_tile_handle_fmt(url, z, x, y, handle, OutputFormat::RawRgba)
+            .await
     }
 
     /// Render a horizontal `K×1` row strip (`min_x..=max_x` at row `y`, `K <= 8`) into one
@@ -2194,8 +2283,16 @@ impl WasmEngine {
         .await
     }
 
-    pub async fn render_tile_f32_with_handle(&self, url: &str, z: u8, x: u32, y: u32, handle: u32) -> Result<Bytes, WasmError> {
-        self.render_tile_handle_fmt(url, z, x, y, handle, OutputFormat::RawF32).await
+    pub async fn render_tile_f32_with_handle(
+        &self,
+        url: &str,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> Result<Bytes, WasmError> {
+        self.render_tile_handle_fmt(url, z, x, y, handle, OutputFormat::RawF32)
+            .await
     }
 
     /// Render a batch of `[z, x, y]` viewport tiles for a COG, multi-COG expression, or mosaic
@@ -2347,19 +2444,37 @@ impl WasmEngine {
     ) -> Result<Bytes, WasmError> {
         let compiled = self
             .with_tables(|t| t.compiled_zarr_opts.get(&handle).cloned())
-            .ok_or_else(|| WasmError::bad_request(format!("unknown zarr options handle {handle}")))?;
+            .ok_or_else(|| {
+                WasmError::bad_request(format!("unknown zarr options handle {handle}"))
+            })?;
         self.render_zarr_tile_with_format(url, z, x, y, Call::Compiled(&compiled), format)
             .await
     }
 
     #[cfg(feature = "zarr")]
-    pub async fn render_zarr_tile_with_handle(&self, url: &str, z: u8, x: u32, y: u32, handle: u32) -> Result<Bytes, WasmError> {
-        self.render_zarr_handle_fmt(url, z, x, y, handle, OutputFormat::Png).await
+    pub async fn render_zarr_tile_with_handle(
+        &self,
+        url: &str,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> Result<Bytes, WasmError> {
+        self.render_zarr_handle_fmt(url, z, x, y, handle, OutputFormat::Png)
+            .await
     }
 
     #[cfg(feature = "zarr")]
-    pub async fn render_zarr_tile_rgba_with_handle(&self, url: &str, z: u8, x: u32, y: u32, handle: u32) -> Result<Bytes, WasmError> {
-        self.render_zarr_handle_fmt(url, z, x, y, handle, OutputFormat::RawRgba).await
+    pub async fn render_zarr_tile_rgba_with_handle(
+        &self,
+        url: &str,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> Result<Bytes, WasmError> {
+        self.render_zarr_handle_fmt(url, z, x, y, handle, OutputFormat::RawRgba)
+            .await
     }
 
     /// Render a batch of `[z, x, y]` Zarr viewport tiles using a pre-compiled handle from
@@ -2464,7 +2579,9 @@ impl WasmEngine {
             #[cfg(feature = "zarr")]
             t.opened_zarr.clear();
             #[cfg(feature = "zarr")]
-            { t.zarr_clear_epoch = t.zarr_clear_epoch.wrapping_add(1); }
+            {
+                t.zarr_clear_epoch = t.zarr_clear_epoch.wrapping_add(1);
+            }
             t.compiled_render_opts.clear();
             #[cfg(feature = "zarr")]
             t.compiled_zarr_opts.clear();
@@ -2540,9 +2657,19 @@ impl WasmEngine {
         )
         .map_err(WasmError::from)?;
         let (gu, gv) = (&ru.asset.geo, &rv.asset.geo);
-        if (gu.width, gu.height, gu.bounds, gu.lon_wrap_shift, &gu.crs.model)
-            != (gv.width, gv.height, gv.bounds, gv.lon_wrap_shift, &gv.crs.model)
-        {
+        if (
+            gu.width,
+            gu.height,
+            gu.bounds,
+            gu.lon_wrap_shift,
+            &gu.crs.model,
+        ) != (
+            gv.width,
+            gv.height,
+            gv.bounds,
+            gv.lon_wrap_shift,
+            &gv.crs.model,
+        ) {
             return Err(AttemptError::Fatal(WasmError::bad_request(format!(
                 "variables '{}' and '{}' are not on the same grid or CRS",
                 opts.variables[0], opts.variables[1]
@@ -2562,12 +2689,12 @@ impl WasmEngine {
         y: u32,
         opts: &TerrainTileOptions,
     ) -> Result<Option<Bytes>, WasmError> {
+        use cogzilla_tiler::TileCoord;
         use cogzilla_tiler::ortho::OrthoOptions;
         use cogzilla_tiler::terrain::{
             DEFAULT_MESH_MAX_ERROR, TerrainTileRequest, parse_terrain_grid_size,
             render_cog_terrain_tile, terrain_flip_y,
         };
-        use cogzilla_tiler::TileCoord;
 
         let y = match opts.scheme.as_deref().map(str::trim) {
             Some("tms") => terrain_flip_y(z, y).map_err(WasmError::from)?,

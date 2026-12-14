@@ -12,13 +12,11 @@ use cogzilla_proj::{CrsModel, tile_bounds_3857};
 use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
 
+use crate::array_type::{DtypeRule, default_rescale_for_dtype};
 use crate::block_store::CogBlockStore;
 use crate::cog::{TileRequest, TilerContext};
 use crate::error::TilerError;
-use crate::array_type::{DtypeRule, default_rescale_for_dtype};
-use crate::mosaic::fold::{
-    FoldStep, OpenFold, initial_mosaic_ahead, ramp_mosaic_ahead,
-};
+use crate::mosaic::fold::{FoldStep, OpenFold, initial_mosaic_ahead, ramp_mosaic_ahead};
 use crate::mosaic::loader::{OrderedLoads, headers::MosaicHeaders};
 use crate::mosaic::{FoldGpuExt as _, MOSAIC_SCENES_AHEAD, wanted_bands};
 
@@ -30,8 +28,8 @@ use super::warp_io::{
     warp_nearest_typed,
 };
 use super::warp_math::{
-    AssetSpec, MAX_PART_SIDE, PartSize, WarpPath, engine_gathers_too_little,
-    create_fold, FoldMemory, part_dims, resize_nearest, warped_resolution,
+    AssetSpec, FoldMemory, MAX_PART_SIDE, PartSize, WarpPath, create_fold,
+    engine_gathers_too_little, part_dims, resize_nearest, warped_resolution,
 };
 
 /// The most values, bands times pixels, one item's assets may be read into for an image.
@@ -44,7 +42,8 @@ pub const MAX_BANDS_PER_ITEM: usize = 32;
 pub type PartMask = (Arc<PolygonMask>, tokio::sync::OnceCell<Vec<bool>>);
 
 /// Burn callback turning a WGS84 [`PolygonMask`] into a boolean inside-mask on an output grid.
-pub type BurnMaskFn = fn(&PolygonMask, [f64; 4], (usize, usize), bool) -> Result<Vec<bool>, TilerError>;
+pub type BurnMaskFn =
+    fn(&PolygonMask, [f64; 4], (usize, usize), bool) -> Result<Vec<bool>, TilerError>;
 
 /// What a mosaic of planes is read over.
 #[derive(Debug)]
@@ -153,27 +152,63 @@ impl Window {
         headers: &MosaicHeaders,
     ) -> Result<(Vec<Vec<T>>, SampleType, Option<f64>), TilerError> {
         let WindowReadParams {
-            href, bands_1based, resampling, reproject, max_values, pool, nodata,
+            href,
+            bands_1based,
+            resampling,
+            reproject,
+            max_values,
+            pool,
+            nodata,
         } = *p;
         let cog = headers.open(tiler, href, nodata).await?;
-        let source_nodata = cog.index.nodata_f64.or_else(|| cog.index.nodata.map(f64::from));
+        let source_nodata = cog
+            .index
+            .nodata_f64
+            .or_else(|| cog.index.nodata.map(f64::from));
         let full = cog.index.full_res();
         let sample_type = full.sample_type;
         let (bbox, mercator, width, height, size, mask, burn_mask, unscale) = match self {
             Window::Tile(request) => {
                 let crs = tiler.get_or_build_crs(&cog)?;
-                let resample = if matches!(crs, CrsModel::WEB_MERCATOR) { resampling } else { reproject };
-                let wanted = wanted_bands(full.samples_per_pixel, full.extra_samples.len(), bands_1based)?;
+                let resample = if matches!(crs, CrsModel::WEB_MERCATOR) {
+                    resampling
+                } else {
+                    reproject
+                };
+                let wanted = wanted_bands(
+                    full.samples_per_pixel,
+                    full.extra_samples.len(),
+                    bands_1based,
+                )?;
                 let [w, s, e, n] = tile_bounds_3857(request.tile).to_array();
                 let side = request.tile_size as usize;
-                let Some(res) = warped_resolution(&crs, &cog, true).filter(|_| resample == ResampleMode::Nearest) else {
+                let Some(res) = warped_resolution(&crs, &cog, true)
+                    .filter(|_| resample == ResampleMode::Nearest)
+                else {
                     if T::USE_RASTER_PLANES_FAST_PATH
                         && nodata.is_none()
                         && matches!(request.tile_size, 256 | 512)
                         && !engine_gathers_too_little(&crs, &cog, resample, request.tile.z)
                     {
-                        let (planes, sample_type) = tiler.raster_planes(href, bands_1based, request, resampling, reproject, nodata).await?;
-                        return Ok((T::in_raster_type(T::from_f32_planes(planes), sample_type, request.unscale), sample_type, source_nodata));
+                        let (planes, sample_type) = tiler
+                            .raster_planes(
+                                href,
+                                bands_1based,
+                                request,
+                                resampling,
+                                reproject,
+                                nodata,
+                            )
+                            .await?;
+                        return Ok((
+                            T::in_raster_type(
+                                T::from_f32_planes(planes),
+                                sample_type,
+                                request.unscale,
+                            ),
+                            sample_type,
+                            source_nodata,
+                        ));
                     }
                     if wanted.len() * side * side > max_values {
                         return Err(TilerError::BadRequest(format!(
@@ -198,10 +233,16 @@ impl Window {
                     .await
                     {
                         Ok(planes) => planes,
-                        Err(TilerError::NotFound(_)) => vec![vec![T::NAN; side * side]; wanted.len()],
+                        Err(TilerError::NotFound(_)) => {
+                            vec![vec![T::NAN; side * side]; wanted.len()]
+                        }
                         Err(e) => return Err(e),
                     };
-                    return Ok((T::in_raster_type(planes, full.sample_type, request.unscale), full.sample_type, source_nodata));
+                    return Ok((
+                        T::in_raster_type(planes, full.sample_type, request.unscale),
+                        full.sample_type,
+                        source_nodata,
+                    ));
                 };
                 if wanted.len() * side * side > max_values {
                     return Err(TilerError::BadRequest(format!(
@@ -237,11 +278,24 @@ impl Window {
                 }
                 return Ok((planes, full.sample_type, source_nodata));
             }
-            Window::Part { bbox, mercator, width, height, size, mask, burn_mask, unscale } => {
-                (*bbox, *mercator, *width, *height, *size, mask, *burn_mask, *unscale)
-            }
+            Window::Part {
+                bbox,
+                mercator,
+                width,
+                height,
+                size,
+                mask,
+                burn_mask,
+                unscale,
+            } => (
+                *bbox, *mercator, *width, *height, *size, mask, *burn_mask, *unscale,
+            ),
         };
-        let wanted = wanted_bands(full.samples_per_pixel, full.extra_samples.len(), bands_1based)?;
+        let wanted = wanted_bands(
+            full.samples_per_pixel,
+            full.extra_samples.len(),
+            bands_1based,
+        )?;
         let pixels = self.pixels();
         if wanted.len() * pixels > max_values {
             return Err(TilerError::BadRequest(format!(
@@ -254,7 +308,9 @@ impl Window {
             CrsModel::WEB_MERCATOR if mercator => resampling,
             _ => reproject,
         };
-        let lines_or_points = mask.as_ref().is_some_and(|(m, _)| !m.lines().is_empty() || !m.points().is_empty());
+        let lines_or_points = mask
+            .as_ref()
+            .is_some_and(|(m, _)| !m.lines().is_empty() || !m.points().is_empty());
         if resample == ResampleMode::Nearest || mercator || lines_or_points {
             let out = (width as usize, height as usize);
             let mut planes: Vec<Vec<T>> = if resample != ResampleMode::Nearest {
@@ -280,12 +336,24 @@ impl Window {
                 }
             } else {
                 let crs = tiler.get_or_build_crs(&cog)?;
-                let res = warped_resolution(&crs, &cog, mercator)
-                    .ok_or_else(|| TilerError::BadRequest("cannot place an asset in WGS84".into()))?;
-                let native = part_dims(PartSize::Query { max_size: None, width: None, height: None }, bbox, res);
+                let res = warped_resolution(&crs, &cog, mercator).ok_or_else(|| {
+                    TilerError::BadRequest("cannot place an asset in WGS84".into())
+                })?;
+                let native = part_dims(
+                    PartSize::Query {
+                        max_size: None,
+                        width: None,
+                        height: None,
+                    },
+                    bbox,
+                    res,
+                );
                 let (w, h) = part_dims(size, bbox, res);
                 let all = usize::from(full.samples_per_pixel);
-                let own = if w > u64::from(MAX_PART_SIDE) || h > u64::from(MAX_PART_SIDE) || all as u64 * w * h > max_values as u64 {
+                let own = if w > u64::from(MAX_PART_SIDE)
+                    || h > u64::from(MAX_PART_SIDE)
+                    || all as u64 * w * h > max_values as u64
+                {
                     (width as usize, height as usize)
                 } else {
                     (w as usize, h as usize)
@@ -365,7 +433,11 @@ impl Window {
             },
         )
         .await?;
-        Ok((T::in_raster_type(planes, sample_type, unscale), sample_type, source_nodata))
+        Ok((
+            T::in_raster_type(planes, sample_type, unscale),
+            sample_type,
+            source_nodata,
+        ))
     }
 
     /// Bands of one raster over the window, each a plane of `f32` on the window's grid.
@@ -374,7 +446,9 @@ impl Window {
         tiler: &TilerContext<S>,
         p: &WindowReadParams<'_>,
     ) -> Result<(Vec<Vec<f32>>, SampleType), TilerError> {
-        self.read_typed::<f32, S>(tiler, p, &MosaicHeaders::default()).await.map(|(p, st, _)| (p, st))
+        self.read_typed::<f32, S>(tiler, p, &MosaicHeaders::default())
+            .await
+            .map(|(p, st, _)| (p, st))
     }
 
     /// `f64` twin of [`Self::read`], preserving full precision for wide rasters.
@@ -383,17 +457,27 @@ impl Window {
         tiler: &TilerContext<S>,
         p: &WindowReadParams<'_>,
     ) -> Result<(Vec<Vec<f64>>, SampleType), TilerError> {
-        self.read_typed::<f64, S>(tiler, p, &MosaicHeaders::default()).await.map(|(p, st, _)| (p, st))
+        self.read_typed::<f64, S>(tiler, p, &MosaicHeaders::default())
+            .await
+            .map(|(p, st, _)| (p, st))
     }
 }
 
 impl PlanesTile {
     /// The type an array of this job is written in: `widest` read, or what band math makes of it.
     pub fn array_kind(&self, widest: SampleType, math: bool) -> SampleType {
-        let math_of = || self.expression.iter().chain(self.assets.iter().filter_map(|a| a.expression.as_ref()));
-        crate::array_type::ArrayRule::Selection { unscale: self.window.unscale(), selection: self.selection, index: self.index }
-            .kind_with_exprs(&[widest], math.then(math_of))
-            .unwrap_or(widest)
+        let math_of = || {
+            self.expression
+                .iter()
+                .chain(self.assets.iter().filter_map(|a| a.expression.as_ref()))
+        };
+        crate::array_type::ArrayRule::Selection {
+            unscale: self.window.unscale(),
+            selection: self.selection,
+            index: self.index,
+        }
+        .kind_with_exprs(&[widest], math.then(math_of))
+        .unwrap_or(widest)
     }
 
     async fn asset_typed<T: PlaneFloat, S: CogBlockStore>(
@@ -428,9 +512,14 @@ impl PlanesTile {
             None => planes,
         };
         if self.as_band && planes.len() != 1 {
-            return Err(TilerError::BadRequest("Can't use `asset_as_band` for multibands asset".into()));
+            return Err(TilerError::BadRequest(
+                "Can't use `asset_as_band` for multibands asset".into(),
+            ));
         }
-        Ok(((planes, sample_type, spec.expression.is_none()), source_nodata))
+        Ok((
+            (planes, sample_type, spec.expression.is_none()),
+            source_nodata,
+        ))
     }
 
     pub async fn asset<S: CogBlockStore>(
@@ -439,7 +528,9 @@ impl PlanesTile {
         href: &str,
         spec: &AssetSpec,
     ) -> Result<AssetRead, TilerError> {
-        self.asset_typed::<f32, S>(tiler, href, spec, &MosaicHeaders::default()).await.map(|(r, _)| r)
+        self.asset_typed::<f32, S>(tiler, href, spec, &MosaicHeaders::default())
+            .await
+            .map(|(r, _)| r)
     }
 
     #[allow(clippy::type_complexity)]
@@ -448,7 +539,9 @@ impl PlanesTile {
         parts: Vec<(AssetRead<T>, Option<f64>)>,
         eval_math: fn(&str, &[Vec<T>]) -> Result<Vec<Vec<T>>, TilerError>,
     ) -> Result<ItemBands<T>, TilerError> {
-        let sample_type = parts.first().map_or(SampleType::Uint8, |((_, st, _), _)| *st);
+        let sample_type = parts
+            .first()
+            .map_or(SampleType::Uint8, |((_, st, _), _)| *st);
         let dtype_rule: DtypeRule = parts.iter().map(|((_, st, _), _)| *st).collect();
         let widest = dtype_rule.resolve().unwrap_or(sample_type);
         let source_nodata = parts.last().and_then(|(_, nd)| *nd);
@@ -462,7 +555,10 @@ impl PlanesTile {
                 "{stacked} bands per item are too many for a tile (at most {MAX_BANDS_PER_ITEM}); choose bands with `bidx`"
             )));
         }
-        let mut bands: Vec<Vec<T>> = parts.into_iter().flat_map(|((planes, _, _), _)| planes).collect();
+        let mut bands: Vec<Vec<T>> = parts
+            .into_iter()
+            .flat_map(|((planes, _, _), _)| planes)
+            .collect();
         let score_bands = if let Some(expression) = &self.expression {
             if self.selection.accepts_quality_expr() {
                 let raw = bands;
@@ -493,16 +589,24 @@ impl PlanesTile {
         hrefs: &[String],
         headers: &MosaicHeaders,
     ) -> Result<ItemBands<T>, TilerError> {
-        let mut reads: Vec<Reading<'_, (AssetRead<T>, Option<f64>)>> = Vec::with_capacity(hrefs.len());
+        let mut reads: Vec<Reading<'_, (AssetRead<T>, Option<f64>)>> =
+            Vec::with_capacity(hrefs.len());
         for (href, spec) in hrefs.iter().zip(&self.assets) {
-            reads.push(Box::pin(self.asset_typed::<T, S>(tiler, href, spec, headers)));
+            reads.push(Box::pin(
+                self.asset_typed::<T, S>(tiler, href, spec, headers),
+            ));
         }
         let parts = futures_util::future::try_join_all(reads).await?;
         self.assemble_item(parts, T::eval_band_math)
     }
 
-    pub async fn item<S: CogBlockStore>(&self, tiler: &TilerContext<S>, hrefs: &[String]) -> Result<ItemBands, TilerError> {
-        self.item_typed::<f32, S>(tiler, hrefs, &MosaicHeaders::default()).await
+    pub async fn item<S: CogBlockStore>(
+        &self,
+        tiler: &TilerContext<S>,
+        hrefs: &[String],
+    ) -> Result<ItemBands, TilerError> {
+        self.item_typed::<f32, S>(tiler, hrefs, &MosaicHeaders::default())
+            .await
     }
 
     async fn mosaic_items<T, F, I>(
@@ -529,8 +633,9 @@ impl PlanesTile {
                 let max_ahead = if small {
                     max_read_ahead
                 } else {
-                    (2 * MAX_PLANE_VALUES / (item.stacked.max(item.bands.len()).max(1) * pixels).max(1))
-                        .clamp(1, max_read_ahead)
+                    (2 * MAX_PLANE_VALUES
+                        / (item.stacked.max(item.bands.len()).max(1) * pixels).max(1))
+                    .clamp(1, max_read_ahead)
                 };
                 let open = match fold_step.take() {
                     Some(FoldStep::Continue(open)) => open,
@@ -557,7 +662,11 @@ impl PlanesTile {
                             &mut memory,
                         )?;
                         let absent = self.nodata.or(item.source_nodata).unwrap_or(0.0);
-                        OpenFold::new(new.absent_as(T::from_f64(absent)), item.sample_type, item.dtype_rule)
+                        OpenFold::new(
+                            new.absent_as(T::from_f64(absent)),
+                            item.sample_type,
+                            item.dtype_rule,
+                        )
                     }
                 };
                 if item.bands.len() != open.bands()
@@ -583,7 +692,11 @@ impl PlanesTile {
                         item.integer,
                     )
                 } else {
-                    open.push_scene(item.bands.iter().flatten().copied(), item.dtype_rule, item.integer)
+                    open.push_scene(
+                        item.bands.iter().flatten().copied(),
+                        item.dtype_rule,
+                        item.integer,
+                    )
                 };
                 match step {
                     done @ FoldStep::Done(_) => {
@@ -612,7 +725,13 @@ impl PlanesTile {
         tiler: &TilerContext<S>,
         scenes: &[Vec<String>],
     ) -> Result<Option<(Selected, SampleType, SampleType)>, TilerError> {
-        self.mosaic_f32(tiler, scenes, &MosaicHeaders::default(), MOSAIC_SCENES_AHEAD).await
+        self.mosaic_f32(
+            tiler,
+            scenes,
+            &MosaicHeaders::default(),
+            MOSAIC_SCENES_AHEAD,
+        )
+        .await
     }
 
     async fn mosaic_f32<S: CogBlockStore>(
@@ -628,7 +747,10 @@ impl PlanesTile {
             FoldMemory::for_context(tiler.working_mem_configured, &mut fold_lease),
             (0..scenes.len()).map(|i| self.item_typed::<f32, S>(tiler, &scenes[i], headers)),
             max_read_ahead,
-            |fold| fold.try_gpu_composite(tiler, w, h).or_else(|| fold.finish()),
+            |fold| {
+                fold.try_gpu_composite(tiler, w, h)
+                    .or_else(|| fold.finish())
+            },
         )
         .await
     }
@@ -660,8 +782,16 @@ impl PlanesTile {
         if headers.needs_f64() {
             return self.item_typed::<f64, S>(tiler, used, &headers).await;
         }
-        let ItemBands { bands, score_bands, stacked, integer, sample_type, widest, dtype_rule, source_nodata } =
-            self.item_typed::<f32, S>(tiler, used, &headers).await?;
+        let ItemBands {
+            bands,
+            score_bands,
+            stacked,
+            integer,
+            sample_type,
+            widest,
+            dtype_rule,
+            source_nodata,
+        } = self.item_typed::<f32, S>(tiler, used, &headers).await?;
         // Keep the f32 sampling and expression semantics for narrow sources.
         Ok(ItemBands {
             bands: f64::from_f32_planes(bands),
@@ -687,16 +817,22 @@ impl PlanesTile {
         resolve_kind: impl Fn(SampleType, bool) -> SampleType,
     ) -> Result<(Bytes, &'static str), TilerError> {
         for expression in self.assets.iter().filter_map(|a| a.expression.as_deref()) {
-            if Program::parse(expression, usize::from(u16::MAX)).is_ok_and(|p| !p.arithmetic_only()) {
+            if Program::parse(expression, usize::from(u16::MAX)).is_ok_and(|p| !p.arithmetic_only())
+            {
                 return Err(TilerError::BadRequest(format!(
                     "expression '{expression}' is read on points and statistics; pictures and arrays take arithmetic and the functions of one argument"
                 )));
             }
         }
         let pixels = width * height;
-        let shown = !look.rescale.is_empty() || look.mapped || look.custom.is_some() || look.formula.is_some();
+        let shown = !look.rescale.is_empty()
+            || look.mapped
+            || look.custom.is_some()
+            || look.formula.is_some();
         let raw_npy = match look.asked {
-            Some((OutputFormat::Npy, content_type)) if !shown && !self.window.unscale() => Some(content_type),
+            Some((OutputFormat::Npy, content_type)) if !shown && !self.window.unscale() => {
+                Some(content_type)
+            }
             _ => None,
         };
         // A first-valid fold only needs the headers of the scenes it actually reads.
@@ -719,14 +855,16 @@ impl PlanesTile {
                     (0..scenes.len()).map(|i| self.first_item(tiler, &scenes[i])),
                     1,
                     Fold::finish,
-                ).await?
+                )
+                .await?
             } else if headers.needs_f64() {
                 self.mosaic_f64(tiler, scenes, &headers).await?
             } else {
                 None
             };
             if let Some((selected, _sample_type, widest)) = selected {
-                let math = self.expression.is_some() || self.assets.iter().any(|a| a.expression.is_some());
+                let math =
+                    self.expression.is_some() || self.assets.iter().any(|a| a.expression.is_some());
                 let kind = resolve_kind(widest, math);
                 return Ok((
                     cogzilla_kernel::encode_npy_typed_f64(
@@ -744,10 +882,14 @@ impl PlanesTile {
         }
         let mut formula = look.formula;
         let max_read_ahead = if first { 1 } else { MOSAIC_SCENES_AHEAD };
-        let (rgba, bands) = match self.mosaic_f32(tiler, scenes, &headers, max_read_ahead).await? {
+        let (rgba, bands) = match self
+            .mosaic_f32(tiler, scenes, &headers, max_read_ahead)
+            .await?
+        {
             None => (vec![0u8; pixels * 4], 1),
             Some((selected, sample_type, widest)) => {
-                let math = self.expression.is_some() || self.assets.iter().any(|a| a.expression.is_some());
+                let math =
+                    self.expression.is_some() || self.assets.iter().any(|a| a.expression.is_some());
                 let default = match (math, selected.bands) {
                     (false, bands) => default_rescale_for_dtype(sample_type, bands == 1),
                     (true, 3) => default_rescale_for_dtype(widest, false),
@@ -757,12 +899,28 @@ impl PlanesTile {
                 if (look.custom.is_some() || look.mapped) && selected.bands != 1 {
                     return Err(TilerError::BadRequest("Source data must be 1 band".into()));
                 }
-                let shown = !look.rescale.is_empty() || look.mapped || look.custom.is_some() || look.formula.is_some();
-                if let (Some((OutputFormat::Png, content_type)), false, 1..=4) =
-                    (look.asked, shown, selected.bands + usize::from(look.return_mask))
-                    && matches!(resolve_kind(widest, math), SampleType::Uint12 | SampleType::Uint16)
-                {
-                    return Ok((png_of_16_bits(&selected.values, selected.bands, width, height, look.return_mask), content_type));
+                let shown = !look.rescale.is_empty()
+                    || look.mapped
+                    || look.custom.is_some()
+                    || look.formula.is_some();
+                if let (Some((OutputFormat::Png, content_type)), false, 1..=4) = (
+                    look.asked,
+                    shown,
+                    selected.bands + usize::from(look.return_mask),
+                ) && matches!(
+                    resolve_kind(widest, math),
+                    SampleType::Uint12 | SampleType::Uint16
+                ) {
+                    return Ok((
+                        png_of_16_bits(
+                            &selected.values,
+                            selected.bands,
+                            width,
+                            height,
+                            look.return_mask,
+                        ),
+                        content_type,
+                    ));
                 }
                 if let (
                     Some((
@@ -790,9 +948,24 @@ impl PlanesTile {
                 }
                 if let (Some((OutputFormat::Npy, content_type)), false) = (look.asked, shown) {
                     let kind = resolve_kind(widest, math);
-                    return Ok((npy_array(&selected.values, selected.bands, width, height, kind, look.return_mask, self.nodata.map(|v| v as f32)), content_type));
+                    return Ok((
+                        npy_array(
+                            &selected.values,
+                            selected.bands,
+                            width,
+                            height,
+                            kind,
+                            look.return_mask,
+                            self.nodata.map(|v| v as f32),
+                        ),
+                        content_type,
+                    ));
                 }
-                if matches!(look.asked, Some((OutputFormat::Npy, _))) && !look.mapped && look.custom.is_none() && look.formula.is_none() {
+                if matches!(look.asked, Some((OutputFormat::Npy, _)))
+                    && !look.mapped
+                    && look.custom.is_none()
+                    && look.formula.is_none()
+                {
                     let range = |band: usize| match look.rescale {
                         [] => default,
                         several if several.len() == selected.bands => several[band],
@@ -804,13 +977,31 @@ impl PlanesTile {
                         .enumerate()
                         .flat_map(|(band, plane)| {
                             let (min, max) = range(band);
-                            plane.iter().map(move |v| if v.is_nan() { f32::NAN } else { f32::from(rescale_byte(*v, min, max)) })
+                            plane.iter().map(move |v| {
+                                if v.is_nan() {
+                                    f32::NAN
+                                } else {
+                                    f32::from(rescale_byte(*v, min, max))
+                                }
+                            })
                         })
                         .collect();
                     let content_type = look.asked.map_or("application/x-binary", |(_, ct)| ct);
-                    return Ok((npy_array(&values, selected.bands, width, height, SampleType::Uint8, look.return_mask, None), content_type));
+                    return Ok((
+                        npy_array(
+                            &values,
+                            selected.bands,
+                            width,
+                            height,
+                            SampleType::Uint8,
+                            look.return_mask,
+                            None,
+                        ),
+                        content_type,
+                    ));
                 }
-                let before_map = formula.filter(|_| selected.bands == 1 && (look.mapped || look.custom.is_some()));
+                let before_map = formula
+                    .filter(|_| selected.bands == 1 && (look.mapped || look.custom.is_some()));
                 if before_map.is_some() {
                     formula = None;
                 }
@@ -835,14 +1026,34 @@ impl PlanesTile {
         if let Some((OutputFormat::Npy, content_type)) = look.asked {
             let mut rgba = rgba;
             if let Some(formula) = formula {
-                formula.apply_rgba(rgba.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
+                formula.apply_rgba(
+                    rgba.as_chunks_mut::<4>().0,
+                    cogzilla_kernel::color_formula::Transparent::Skip,
+                );
             }
             let shown = if grey { 1 } else { 3 };
             let mut values = Vec::with_capacity(shown * pixels);
             for band in 0..shown {
-                values.extend(rgba.chunks_exact(4).map(|p| if p[3] == 0 { f32::NAN } else { f32::from(p[band]) }));
+                values.extend(rgba.chunks_exact(4).map(|p| {
+                    if p[3] == 0 {
+                        f32::NAN
+                    } else {
+                        f32::from(p[band])
+                    }
+                }));
             }
-            return Ok((npy_array(&values, shown, width, height, SampleType::Uint8, look.return_mask, None), content_type));
+            return Ok((
+                npy_array(
+                    &values,
+                    shown,
+                    width,
+                    height,
+                    SampleType::Uint8,
+                    look.return_mask,
+                    None,
+                ),
+                content_type,
+            ));
         }
         encode_picture(
             rgba,

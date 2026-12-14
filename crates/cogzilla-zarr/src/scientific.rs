@@ -34,20 +34,28 @@ fn ensure_numeric_zarr_dtype(
     codec: &str,
     chunk_key: &str,
 ) -> Result<(), ZarrError> {
-    if matches!(dtype, SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12)
-        || dtype.is_complex()
+    if matches!(
+        dtype,
+        SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12
+    ) || dtype.is_complex()
     {
         return Err(codec_err(
             codec,
             chunk_key,
-            format!("sample type {} is not supported by codec {codec}", dtype.numpy_name()),
+            format!(
+                "sample type {} is not supported by codec {codec}",
+                dtype.numpy_name()
+            ),
         ));
     }
     Ok(())
 }
 
 fn is_float_dtype(dtype: SampleType) -> bool {
-    matches!(dtype, SampleType::Float16 | SampleType::Float32 | SampleType::Float64)
+    matches!(
+        dtype,
+        SampleType::Float16 | SampleType::Float32 | SampleType::Float64
+    )
 }
 
 fn parse_optional_dtype_field(
@@ -62,9 +70,9 @@ fn parse_optional_dtype_field(
     if val.is_null() {
         return Ok(None);
     }
-    let s = val.as_str().ok_or_else(|| {
-        codec_err(codec, chunk_key, format!("{field} must be a dtype string"))
-    })?;
+    let s = val
+        .as_str()
+        .ok_or_else(|| codec_err(codec, chunk_key, format!("{field} must be a dtype string")))?;
     let parsed = parse_codec_dtype(s).map_err(|e| codec_err(codec, chunk_key, e.to_string()))?;
     ensure_numeric_zarr_dtype(parsed.0, codec, chunk_key)?;
     Ok(Some(parsed))
@@ -94,11 +102,15 @@ pub(crate) fn bitround_wire_dtype(
         }
     };
     let Some(kb_val) = cfg.get("keepbits") else {
-        return Err(codec_err("bitround", chunk_key, "missing required keepbits"));
+        return Err(codec_err(
+            "bitround",
+            chunk_key,
+            "missing required keepbits",
+        ));
     };
-    let keepbits = kb_val.as_u64().ok_or_else(|| {
-        codec_err("bitround", chunk_key, format!("invalid keepbits: {kb_val}"))
-    })?;
+    let keepbits = kb_val
+        .as_u64()
+        .ok_or_else(|| codec_err("bitround", chunk_key, format!("invalid keepbits: {kb_val}")))?;
     if keepbits > max_bits {
         return Err(codec_err(
             "bitround",
@@ -109,7 +121,11 @@ pub(crate) fn bitround_wire_dtype(
             ),
         ));
     }
-    Ok(if v2 && keepbits < max_bits { rounded_dtype } else { logical_dtype })
+    Ok(if v2 && keepbits < max_bits {
+        rounded_dtype
+    } else {
+        logical_dtype
+    })
 }
 
 fn validate_stage_dtype_field(
@@ -125,7 +141,10 @@ fn validate_stage_dtype_field(
             return Err(codec_err(
                 codec,
                 chunk_key,
-                format!("{codec} {field} must be floating-point, got {}", dt.numpy_name()),
+                format!(
+                    "{codec} {field} must be floating-point, got {}",
+                    dt.numpy_name()
+                ),
             ));
         }
         if dt != logical_dtype {
@@ -156,7 +175,10 @@ fn resolve_optional_wire_dtype(
             return Err(codec_err(
                 codec,
                 chunk_key,
-                format!("{codec} astype must be floating-point, got {}", ast.numpy_name()),
+                format!(
+                    "{codec} astype must be floating-point, got {}",
+                    ast.numpy_name()
+                ),
             ));
         }
         return Ok((ast, ast_end.unwrap_or_else(native_endian)));
@@ -175,7 +197,10 @@ pub(crate) fn parse_quantize_config(
         return Err(codec_err(
             "quantize",
             chunk_key,
-            format!("quantize requires floating-point dtype, got {}", logical_dtype.numpy_name()),
+            format!(
+                "quantize requires floating-point dtype, got {}",
+                logical_dtype.numpy_name()
+            ),
         ));
     }
     let Some(digits_val) = cfg.get("digits") else {
@@ -189,7 +214,14 @@ pub(crate) fn parse_quantize_config(
         ));
     }
     validate_stage_dtype_field(cfg, "dtype", "quantize", logical_dtype, chunk_key, true)?;
-    resolve_optional_wire_dtype(cfg, "quantize", logical_dtype, logical_endian, chunk_key, true)
+    resolve_optional_wire_dtype(
+        cfg,
+        "quantize",
+        logical_dtype,
+        logical_endian,
+        chunk_key,
+        true,
+    )
 }
 
 /// Validated `fixedscaleoffset` parameters and resolved wire `(dtype, endian)`.
@@ -229,7 +261,14 @@ pub(crate) fn parse_fixedscaleoffset_config(
             format!("offset must be finite, got {offset}"),
         ));
     }
-    validate_stage_dtype_field(cfg, "dtype", "fixedscaleoffset", logical_dtype, chunk_key, false)?;
+    validate_stage_dtype_field(
+        cfg,
+        "dtype",
+        "fixedscaleoffset",
+        logical_dtype,
+        chunk_key,
+        false,
+    )?;
     let (wire_dtype, wire_endian) = resolve_optional_wire_dtype(
         cfg,
         "fixedscaleoffset",
@@ -239,7 +278,12 @@ pub(crate) fn parse_fixedscaleoffset_config(
         false,
     )?;
 
-    Ok(FixedScaleOffsetConfig { scale, offset, wire_dtype, wire_endian })
+    Ok(FixedScaleOffsetConfig {
+        scale,
+        offset,
+        wire_dtype,
+        wire_endian,
+    })
 }
 
 /// Validated `delta` wire `(dtype, endian)`.
@@ -251,10 +295,21 @@ pub(crate) fn parse_delta_config(
 ) -> Result<(SampleType, Endianness), ZarrError> {
     ensure_numeric_zarr_dtype(logical_dtype, "delta", chunk_key)?;
     if logical_dtype == SampleType::Bool {
-        return Err(codec_err("delta", chunk_key, "delta does not support bool dtype"));
+        return Err(codec_err(
+            "delta",
+            chunk_key,
+            "delta does not support bool dtype",
+        ));
     }
     validate_stage_dtype_field(cfg, "dtype", "delta", logical_dtype, chunk_key, false)?;
-    resolve_optional_wire_dtype(cfg, "delta", logical_dtype, logical_endian, chunk_key, false)
+    resolve_optional_wire_dtype(
+        cfg,
+        "delta",
+        logical_dtype,
+        logical_endian,
+        chunk_key,
+        false,
+    )
 }
 
 /// Validated `astype` wire `(dtype, endian)`.
@@ -264,11 +319,22 @@ pub(crate) fn parse_astype_config(
     chunk_key: &str,
 ) -> Result<(SampleType, Endianness), ZarrError> {
     ensure_numeric_zarr_dtype(logical_dtype, "astype", chunk_key)?;
-    validate_stage_dtype_field(cfg, "decode_dtype", "astype", logical_dtype, chunk_key, false)?;
+    validate_stage_dtype_field(
+        cfg,
+        "decode_dtype",
+        "astype",
+        logical_dtype,
+        chunk_key,
+        false,
+    )?;
     let Some((enc, enc_end)) =
         parse_optional_dtype_field(cfg, "encode_dtype", "astype", chunk_key)?
     else {
-        return Err(codec_err("astype", chunk_key, "missing required encode_dtype"));
+        return Err(codec_err(
+            "astype",
+            chunk_key,
+            "missing required encode_dtype",
+        ));
     };
     Ok((enc, enc_end.unwrap_or_else(native_endian)))
 }
@@ -404,9 +470,11 @@ fn write_scalar_ne(out: &mut Vec<u8>, dtype: SampleType, val: Scalar) {
     // NumPy narrows 8- and 16-bit integer outputs via a signed 32-bit conversion.
     let val = match val {
         Scalar::F16(_) | Scalar::F32(_) | Scalar::F64(_) => match dtype {
-            SampleType::Uint8 | SampleType::Int8 | SampleType::Uint16 | SampleType::Int16 | SampleType::Int32 => {
-                Scalar::I64(i64::from(val.as_f64() as i32))
-            }
+            SampleType::Uint8
+            | SampleType::Int8
+            | SampleType::Uint16
+            | SampleType::Int16
+            | SampleType::Int32 => Scalar::I64(i64::from(val.as_f64() as i32)),
             SampleType::Uint32 => Scalar::U64(u64::from(val.as_f64() as u32)),
             _ => val,
         },
@@ -492,8 +560,13 @@ pub(crate) fn decode_fixedscaleoffset(
             format!("invalid scale={scale} or offset={offset}"),
         ));
     }
-    let Some((in_bps, mut out)) =
-        prepare_output(src.len(), in_dtype, out_dtype, "fixedscaleoffset", chunk_key)?
+    let Some((in_bps, mut out)) = prepare_output(
+        src.len(),
+        in_dtype,
+        out_dtype,
+        "fixedscaleoffset",
+        chunk_key,
+    )?
     else {
         return Ok(Vec::new());
     };
@@ -539,7 +612,11 @@ pub(crate) fn decode_delta(
     chunk_key: &str,
 ) -> Result<Vec<u8>, ZarrError> {
     if out_dtype == SampleType::Bool {
-        return Err(codec_err("delta", chunk_key, "delta does not support bool dtype"));
+        return Err(codec_err(
+            "delta",
+            chunk_key,
+            "delta does not support bool dtype",
+        ));
     }
     let Some((in_bps, mut out)) =
         prepare_output(src.len(), in_dtype, out_dtype, "delta", chunk_key)?
@@ -554,7 +631,9 @@ pub(crate) fn decode_delta(
         | (Int32 | Uint32 | Int64 | Uint64, Float16 | Float32)
         | (Uint64, Int8 | Int16 | Int32 | Int64)
         | (Int8 | Int16 | Int32 | Int64, Uint64) => Float64,
-        (Float32, _) | (_, Float32) | (Float16, Int16 | Uint16) | (Int16 | Uint16, Float16) => Float32,
+        (Float32, _) | (_, Float32) | (Float16, Int16 | Uint16) | (Int16 | Uint16, Float16) => {
+            Float32
+        }
         (Float16, _) | (_, Float16) => Float16,
         _ => out_dtype,
     };
@@ -684,13 +763,14 @@ where
     T: Number,
     F: Fn(&mut Vec<u8>, T),
 {
-    let max_bytes = expected_elems
-        .checked_mul(elem_bytes)
-        .ok_or_else(|| ZarrError::ChunkTooLarge {
-            chunk_key: chunk_key.to_string(),
-            bytes: usize::MAX,
-            cap: MAX_DECODED_CHUNK_BYTES,
-        })?;
+    let max_bytes =
+        expected_elems
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| ZarrError::ChunkTooLarge {
+                chunk_key: chunk_key.to_string(),
+                bytes: usize::MAX,
+                cap: MAX_DECODED_CHUNK_BYTES,
+            })?;
     if max_bytes > MAX_DECODED_CHUNK_BYTES {
         return Err(ZarrError::ChunkTooLarge {
             chunk_key: chunk_key.to_string(),
@@ -707,7 +787,9 @@ where
         return Err(codec_err(
             "pcodec",
             chunk_key,
-            format!("pcodec uniform type {uniform:?} does not match expected {expected_num_type:?}"),
+            format!(
+                "pcodec uniform type {uniform:?} does not match expected {expected_num_type:?}"
+            ),
         ));
     }
 
@@ -735,13 +817,14 @@ where
                         ),
                     ));
                 }
-                let new_bytes = new_total.checked_mul(elem_bytes).ok_or_else(|| {
-                    ZarrError::ChunkTooLarge {
-                        chunk_key: chunk_key.to_string(),
-                        bytes: usize::MAX,
-                        cap: MAX_DECODED_CHUNK_BYTES,
-                    }
-                })?;
+                let new_bytes =
+                    new_total
+                        .checked_mul(elem_bytes)
+                        .ok_or_else(|| ZarrError::ChunkTooLarge {
+                            chunk_key: chunk_key.to_string(),
+                            bytes: usize::MAX,
+                            cap: MAX_DECODED_CHUNK_BYTES,
+                        })?;
                 if new_bytes > MAX_DECODED_CHUNK_BYTES {
                     return Err(ZarrError::ChunkTooLarge {
                         chunk_key: chunk_key.to_string(),
@@ -821,51 +904,96 @@ pub(crate) fn decode_pcodec(
     let elem_bytes = dtype.bytes_per_sample();
 
     match dtype {
-        SampleType::Uint16 => {
-            decode_pco_typed::<u16, _>(src, num_type, expected_elems, elem_bytes, chunk_key, |o, v| {
+        SampleType::Uint16 => decode_pco_typed::<u16, _>(
+            src,
+            num_type,
+            expected_elems,
+            elem_bytes,
+            chunk_key,
+            |o, v| {
                 o.extend_from_slice(&v.to_ne_bytes());
-            })
-        }
-        SampleType::Uint32 => {
-            decode_pco_typed::<u32, _>(src, num_type, expected_elems, elem_bytes, chunk_key, |o, v| {
+            },
+        ),
+        SampleType::Uint32 => decode_pco_typed::<u32, _>(
+            src,
+            num_type,
+            expected_elems,
+            elem_bytes,
+            chunk_key,
+            |o, v| {
                 o.extend_from_slice(&v.to_ne_bytes());
-            })
-        }
-        SampleType::Uint64 => {
-            decode_pco_typed::<u64, _>(src, num_type, expected_elems, elem_bytes, chunk_key, |o, v| {
+            },
+        ),
+        SampleType::Uint64 => decode_pco_typed::<u64, _>(
+            src,
+            num_type,
+            expected_elems,
+            elem_bytes,
+            chunk_key,
+            |o, v| {
                 o.extend_from_slice(&v.to_ne_bytes());
-            })
-        }
-        SampleType::Int16 => {
-            decode_pco_typed::<i16, _>(src, num_type, expected_elems, elem_bytes, chunk_key, |o, v| {
+            },
+        ),
+        SampleType::Int16 => decode_pco_typed::<i16, _>(
+            src,
+            num_type,
+            expected_elems,
+            elem_bytes,
+            chunk_key,
+            |o, v| {
                 o.extend_from_slice(&v.to_ne_bytes());
-            })
-        }
-        SampleType::Int32 => {
-            decode_pco_typed::<i32, _>(src, num_type, expected_elems, elem_bytes, chunk_key, |o, v| {
+            },
+        ),
+        SampleType::Int32 => decode_pco_typed::<i32, _>(
+            src,
+            num_type,
+            expected_elems,
+            elem_bytes,
+            chunk_key,
+            |o, v| {
                 o.extend_from_slice(&v.to_ne_bytes());
-            })
-        }
-        SampleType::Int64 => {
-            decode_pco_typed::<i64, _>(src, num_type, expected_elems, elem_bytes, chunk_key, |o, v| {
+            },
+        ),
+        SampleType::Int64 => decode_pco_typed::<i64, _>(
+            src,
+            num_type,
+            expected_elems,
+            elem_bytes,
+            chunk_key,
+            |o, v| {
                 o.extend_from_slice(&v.to_ne_bytes());
-            })
-        }
-        SampleType::Float16 => {
-            decode_pco_typed::<f16, _>(src, num_type, expected_elems, elem_bytes, chunk_key, |o, v| {
+            },
+        ),
+        SampleType::Float16 => decode_pco_typed::<f16, _>(
+            src,
+            num_type,
+            expected_elems,
+            elem_bytes,
+            chunk_key,
+            |o, v| {
                 o.extend_from_slice(&v.to_bits().to_ne_bytes());
-            })
-        }
-        SampleType::Float32 => {
-            decode_pco_typed::<f32, _>(src, num_type, expected_elems, elem_bytes, chunk_key, |o, v| {
+            },
+        ),
+        SampleType::Float32 => decode_pco_typed::<f32, _>(
+            src,
+            num_type,
+            expected_elems,
+            elem_bytes,
+            chunk_key,
+            |o, v| {
                 o.extend_from_slice(&v.to_ne_bytes());
-            })
-        }
-        SampleType::Float64 => {
-            decode_pco_typed::<f64, _>(src, num_type, expected_elems, elem_bytes, chunk_key, |o, v| {
+            },
+        ),
+        SampleType::Float64 => decode_pco_typed::<f64, _>(
+            src,
+            num_type,
+            expected_elems,
+            elem_bytes,
+            chunk_key,
+            |o, v| {
                 o.extend_from_slice(&v.to_ne_bytes());
-            })
-        }
+            },
+        ),
         _ => unreachable!(),
     }
 }

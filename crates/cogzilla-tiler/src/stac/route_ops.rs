@@ -3,18 +3,18 @@
 
 use std::sync::Arc;
 
+use crate::ExprProgram;
 use cogzilla_io::{ByteStore, OpenedCog};
 use cogzilla_kernel::ResampleMode;
-use crate::ExprProgram;
 use cogzilla_proj::{CrsModel, TileCoord};
 use cogzilla_zonal::{PolygonMask, StatsOptions};
 use serde_json::Value;
 
+use crate::bbox::grid::cogs_share_base_grid;
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::encode::GEOTIFF_CONTENT_TYPE;
 use crate::error::TilerError;
-use crate::bbox::grid::cogs_share_base_grid;
 use crate::ortho::{OrthoOptions, resolve_cog_rpc};
 use crate::plan::RenderStyle;
 use crate::stac::item::EpochFootprintMode;
@@ -185,7 +185,8 @@ pub fn check_stac_tile_bounds_native<S: CogBlockStore>(
 ) -> Result<(), TilerError> {
     let tms_def = cogzilla_tms::lookup_tms(tms);
     let tile_bbox_chk = if !all_cog {
-        let td = tms_def.ok_or_else(|| TilerError::BadRequest(format!("unsupported TMS '{tms}'")))?;
+        let td =
+            tms_def.ok_or_else(|| TilerError::BadRequest(format!("unsupported TMS '{tms}'")))?;
         td.tile_bounds(coord.z, coord.x, coord.y, buffer, tile_size)
             .ok_or_else(|| {
                 TilerError::NotFound(format!(
@@ -305,11 +306,26 @@ pub async fn eval_stac_post_polygon_stats_native<S: CogBlockStore>(
         .await;
     }
     let ordered = fanout_per_asset_stats_native(
-        tiler, assets.to_vec(), entry_opts, stats_opts, max_size, Some(mask), area_weighted,
-        unscale, nodata, Some(ortho), true,
+        tiler,
+        assets.to_vec(),
+        entry_opts,
+        stats_opts,
+        max_size,
+        Some(mask),
+        area_weighted,
+        unscale,
+        nodata,
+        Some(ortho),
+        true,
     )
     .await?;
-    Ok(merge_per_asset_stats(names, ordered, entry_opts, asset_as_band, bidx))
+    Ok(merge_per_asset_stats(
+        names,
+        ordered,
+        entry_opts,
+        asset_as_band,
+        bidx,
+    ))
 }
 
 /// Assemble the `/stac/asset_statistics` JSON object from per-asset fanout results.
@@ -357,7 +373,11 @@ pub struct ResolvedMultiEpoch<S: ByteStore = cogzilla_io::CogStore> {
 
 impl<S: ByteStore> ResolvedMultiEpoch<S> {
     pub fn slot_epochs(&self) -> Vec<usize> {
-        self.plan.selections.iter().map(|s| s.epoch_1based).collect()
+        self.plan
+            .selections
+            .iter()
+            .map(|s| s.epoch_1based)
+            .collect()
     }
 
     pub fn selection_opts(&self) -> Vec<(Option<String>, Option<Vec<u16>>)> {
@@ -384,27 +404,53 @@ pub enum ResolvedStacRaw<S: ByteStore = cogzilla_io::CogStore> {
 /// Open selected assets for one item or a planned stack of epochs.
 #[allow(clippy::too_many_arguments)]
 pub async fn resolve_epoch_assets<S: CogBlockStore>(
-    ctx: &TilerContext<S>, store: &Arc<S>,
-    items: Vec<Arc<crate::stac::StacItem>>, names: &[String],
+    ctx: &TilerContext<S>,
+    store: &Arc<S>,
+    items: Vec<Arc<crate::stac::StacItem>>,
+    names: &[String],
     open: crate::stac::OpenStacAssetsOpts<'_>,
     slot_options: impl FnOnce(&[String]) -> Vec<crate::stac::StacZarrSlotOpts>,
     specs: impl FnOnce() -> Vec<crate::stac::AssetSpec>,
-    named_bands: &[(String, Vec<u16>)], bands: &[u16],
+    named_bands: &[(String, Vec<u16>)],
+    bands: &[u16],
 ) -> Result<ResolvedStacRaw<S>, TilerError> {
     match <[_; 1]>::try_from(items) {
         Ok([item]) => {
             let selected = crate::stac::select_stac_asset_names(&item, names, open.expr_raw)?;
             let slots = slot_options(&selected);
-            let opts = crate::stac::OpenStacAssetsOpts { slot_zarr_opts: &slots, ..open };
+            let opts = crate::stac::OpenStacAssetsOpts {
+                slot_zarr_opts: &slots,
+                ..open
+            };
             let (names, resolved, rewritten_expr) =
                 crate::stac::open_stac_assets_with_store(ctx, store, &item, names, &opts).await?;
-            Ok(ResolvedStacRaw::Single { item, names, resolved, rewritten_expr })
+            Ok(ResolvedStacRaw::Single {
+                item,
+                names,
+                resolved,
+                rewritten_expr,
+            })
         }
         Err(items) => {
-            let plan = crate::stac::plan_multi_epoch_stac(&items, &specs(), named_bands, open.expr_raw, bands)?;
-            let opts = crate::stac::OpenStacAssetsOpts { expr_raw: None, ..open };
-            let resolved = crate::stac::open_multi_epoch_assets_with_store(ctx, store, &items, &plan, &opts).await?;
-            Ok(ResolvedStacRaw::Multi(ResolvedMultiEpoch { items, resolved, plan }))
+            let plan = crate::stac::plan_multi_epoch_stac(
+                &items,
+                &specs(),
+                named_bands,
+                open.expr_raw,
+                bands,
+            )?;
+            let opts = crate::stac::OpenStacAssetsOpts {
+                expr_raw: None,
+                ..open
+            };
+            let resolved =
+                crate::stac::open_multi_epoch_assets_with_store(ctx, store, &items, &plan, &opts)
+                    .await?;
+            Ok(ResolvedStacRaw::Multi(ResolvedMultiEpoch {
+                items,
+                resolved,
+                plan,
+            }))
         }
     }
 }
@@ -472,8 +518,7 @@ impl<S: ByteStore> ResolvedStacExpanded<S> {
     /// Whether global `bidx` selectors were superseded by a rewritten expression or per-asset
     /// `bidx` selections during expansion.
     pub fn clears_global_bidx(&self) -> bool {
-        self.rewritten_expr.is_some()
-            || self.selection_opts.iter().any(|(_, bidx)| bidx.is_some())
+        self.rewritten_expr.is_some() || self.selection_opts.iter().any(|(_, bidx)| bidx.is_some())
     }
 }
 
@@ -492,11 +537,20 @@ pub fn resolve_stac_header_assets(
     if let Some(item) = pgstac_item {
         return crate::stac::select_stac_asset_names(item, req_assets, req_expr).ok();
     }
-    let items = urls.iter().map(|u| stac_cache.get(u)).collect::<Option<Vec<_>>>()?;
+    let items = urls
+        .iter()
+        .map(|u| stac_cache.get(u))
+        .collect::<Option<Vec<_>>>()?;
     if urls.len() > 1 {
-        return crate::stac::plan_multi_epoch_stac(&items, req_specs, req_bidx_by_name, req_expr, req_bidx)
-            .ok()
-            .map(|p| p.qualified_names);
+        return crate::stac::plan_multi_epoch_stac(
+            &items,
+            req_specs,
+            req_bidx_by_name,
+            req_expr,
+            req_bidx,
+        )
+        .ok()
+        .map(|p| p.qualified_names);
     }
     items
         .first()
@@ -528,7 +582,9 @@ pub async fn load_stac_urls_cached<S: ByteStore>(
     urls: &[String],
 ) -> Result<Vec<Arc<crate::stac::StacItem>>, TilerError> {
     if urls.is_empty() {
-        return Err(TilerError::BadRequest("missing required 'url' parameter".into()));
+        return Err(TilerError::BadRequest(
+            "missing required 'url' parameter".into(),
+        ));
     }
     if urls.len() > crate::stac::MAX_STAC_EPOCHS {
         return Err(TilerError::BadRequest(format!(
@@ -538,7 +594,8 @@ pub async fn load_stac_urls_cached<S: ByteStore>(
         )));
     }
     futures_util::future::try_join_all(
-        urls.iter().map(|u| crate::stac::native_assets::load_stac_item_cached(cache, store, u)),
+        urls.iter()
+            .map(|u| crate::stac::native_assets::load_stac_item_cached(cache, store, u)),
     )
     .await
 }
@@ -591,7 +648,10 @@ pub fn build_stac_info_geojson(
         crate::stac::server_helpers::bounds_polygon(b.unwrap_or([-180.0, -90.0, 180.0, 90.0]))
     };
     let geom = if items.len() == 1 {
-        items[0].geometry.clone().unwrap_or_else(|| fallback(items[0].bbox))
+        items[0]
+            .geometry
+            .clone()
+            .unwrap_or_else(|| fallback(items[0].bbox))
     } else {
         fallback(multi_epoch_bounds)
     };
@@ -609,7 +669,11 @@ pub fn finalize_multi_epoch_render(
     let slot_epochs = crate::stac::multi_epoch_slot_epochs(&raw.plan, &pre_assets, asset_as_band);
     let (assets, slot_bands, rewritten_expr, slot_descriptions) =
         crate::stac::finalize_multi_epoch_expr(
-            &raw.items, &raw.plan, pre_assets, expr_orig, asset_as_band,
+            &raw.items,
+            &raw.plan,
+            pre_assets,
+            expr_orig,
+            asset_as_band,
         )?;
     Ok(ResolvedStacExpanded {
         items: raw.items,

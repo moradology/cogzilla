@@ -15,8 +15,8 @@ pub use cogzilla_tiler::auto_rescale::{
 use cogzilla_tiler::auto_rescale::{RescaleInput, resolve_cog_rescale_core};
 
 use crate::engine::TileEngine;
-use cogzilla_tiler::TilerError;
 use crate::http::query::{ParsedQuery, RescaleSpec};
+use cogzilla_tiler::TilerError;
 
 pub(crate) async fn resolve_cog_rescale(
     engine: &TileEngine,

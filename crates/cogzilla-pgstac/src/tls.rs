@@ -90,13 +90,16 @@ impl ServerCertVerifier for CustomCertVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider.signature_verification_algorithms.supported_schemes()
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
 fn load_root_file(path: &str) -> Result<RootCertStore, PgStacError> {
-    let pem = std::fs::read(path)
-        .map_err(|e| PgStacError::Config(format!("cannot read root certificate file '{path}': {e}")))?;
+    let pem = std::fs::read(path).map_err(|e| {
+        PgStacError::Config(format!("cannot read root certificate file '{path}': {e}"))
+    })?;
     let mut store = RootCertStore::empty();
     let mut found = 0usize;
     for der in pem_certificates(&pem) {
@@ -134,10 +137,7 @@ fn decode_pem_base64(input: &str) -> Option<Vec<u8>> {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
 
-    let stripped: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let stripped: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     STANDARD.decode(&stripped).ok()
 }
 

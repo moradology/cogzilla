@@ -14,7 +14,9 @@ async fn send_get(
         builder = builder.header("if-none-match", inm);
     }
     let req = builder.body(Full::new(Bytes::new())).unwrap();
-    let resp = crate::http::router::handle_request(Arc::clone(engine), req).await.unwrap();
+    let resp = crate::http::router::handle_request(Arc::clone(engine), req)
+        .await
+        .unwrap();
     let status = resp.status();
     let headers = resp.headers().clone();
     let body = resp.into_body().collect().await.unwrap().to_bytes();
@@ -91,7 +93,12 @@ async fn stac_url_tile_revalidates_edited_item_and_busts_tile_cache() {
 
     // 1. Cold render of old.tif through /stac/tiles + warm cache hit check.
     let (st1, hdrs1, body1) = send_get(&engine, &stac_uri, None).await;
-    assert_eq!(st1, StatusCode::OK, "body={}", String::from_utf8_lossy(&body1));
+    assert_eq!(
+        st1,
+        StatusCode::OK,
+        "body={}",
+        String::from_utf8_lossy(&body1)
+    );
     assert!(body1.starts_with(b"\x89PNG"));
     let etag1 = hdrs1
         .get("etag")
@@ -107,14 +114,25 @@ async fn stac_url_tile_revalidates_edited_item_and_busts_tile_cache() {
     assert_eq!(engine.tile_cache.hits.load(Ordering::Relaxed), 1);
 
     // 2. Edit item.json in place to point at new.tif (without modifying old.tif or new.tif).
-    std::fs::write(&item_path, make_item("item-new-updated", &new_tif).to_string()).unwrap();
+    std::fs::write(
+        &item_path,
+        make_item("item-new-updated", &new_tif).to_string(),
+    )
+    .unwrap();
 
     // 3. Re-request the exact same URL (even with old If-None-Match): must re-read item.json,
     //    produce a distinct TileCache key, render new.tif's pixels, and return a new ETag.
     let (st2, hdrs2, body2) = send_get(&engine, &stac_uri, Some(&etag1)).await;
-    assert_eq!(st2, StatusCode::OK, "edited STAC item must not return 304 for stale ETag");
+    assert_eq!(
+        st2,
+        StatusCode::OK,
+        "edited STAC item must not return 304 for stale ETag"
+    );
     assert!(body2.starts_with(b"\x89PNG"));
-    assert_ne!(body2, body1, "edited STAC item must serve new.tif pixels, not cached old.tif");
+    assert_ne!(
+        body2, body1,
+        "edited STAC item must serve new.tif pixels, not cached old.tif"
+    );
     let etag2 = hdrs2
         .get("etag")
         .expect("re-rendered tile must return ETag")

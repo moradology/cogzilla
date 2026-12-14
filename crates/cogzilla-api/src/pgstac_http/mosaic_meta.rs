@@ -3,15 +3,15 @@
 
 use serde_json::{Value, json};
 
-use crate::api::ogc_docs::{
-    OgcTilesetSpec, TILING_SCHEME_REL, build_ogc_tileset_doc, build_ogc_tilesets_list_doc,
-};
-use crate::api::parsing::QueryParseError;
 use super::query_params::{ParamError, parse_bool_strict, query_value, tile_bounds_error};
 use super::search_meta::{
     PgStacWmtsRenderSpec, encoded_query, info_links, is_doc_negotiation_param, quote_plus,
     render_wmts_xml, search_json, unknown_asset_message,
 };
+use crate::api::ogc_docs::{
+    OgcTilesetSpec, TILING_SCHEME_REL, build_ogc_tileset_doc, build_ogc_tilesets_list_doc,
+};
+use crate::api::parsing::QueryParseError;
 use cogzilla_pgstac::{MosaicItem, PgStac, PgStacError, SearchRecord};
 
 /// Parameters for [`build_wmts_xml`].
@@ -43,8 +43,11 @@ pub fn build_wmts_xml(
         maxzoom,
     } = *req;
     const TMS: &str = "WebMercatorQuad";
-    let of_tiles: Vec<(String, String)> =
-        pairs.iter().filter(|(k, _)| k != "tilesize").cloned().collect();
+    let of_tiles: Vec<(String, String)> = pairs
+        .iter()
+        .filter(|(k, _)| k != "tilesize")
+        .cloned()
+        .collect();
     if tile_bounds_error(&of_tiles).is_some() {
         return Err(ParamError::BadRequest(
             "a parameter of the tiles this document describes is not valid".into(),
@@ -86,7 +89,11 @@ pub fn build_wmts_xml(
     for (_, v) in pairs.iter().filter(|(k, _)| k == "zooms") {
         let parsed = v.split_once("::").and_then(|(tms, range)| {
             let (lo, hi) = range.split_once(',')?;
-            Some((tms, lo.trim().parse::<i64>().ok()?, hi.trim().parse::<i64>().ok()?))
+            Some((
+                tms,
+                lo.trim().parse::<i64>().ok()?,
+                hi.trim().parse::<i64>().ok()?,
+            ))
         });
         match parsed {
             Some((TMS, lo, hi)) => zoom_override = Some((lo, hi)),
@@ -106,14 +113,25 @@ pub fn build_wmts_xml(
         .map(|(name, qs)| {
             let qs: Vec<&str> = qs
                 .split('&')
-                .filter(|kv| kv.split_once('=').is_none_or(|(k, _)| query_key_norm(k) != "tilesize"))
+                .filter(|kv| {
+                    kv.split_once('=')
+                        .is_none_or(|(k, _)| query_key_norm(k) != "tilesize")
+                })
                 .collect();
             (name, qs.join("&"), (minzoom, maxzoom))
         })
         .collect();
     const NOT_TILE_PARAMS: [&str; 10] = [
-        "tile_format", "use_epsg", "tilesize", "zooms", "service", "request", "acceptversions",
-        "sections", "updatesequence", "acceptformats",
+        "tile_format",
+        "use_epsg",
+        "tilesize",
+        "zooms",
+        "service",
+        "request",
+        "acceptversions",
+        "sections",
+        "updatesequence",
+        "acceptformats",
     ];
     if query_value(pairs, "assets").is_some() {
         let qs: Vec<String> = pairs
@@ -121,7 +139,11 @@ pub fn build_wmts_xml(
             .filter(|(k, _)| !NOT_TILE_PARAMS.contains(&k.to_ascii_lowercase().as_str()))
             .map(|(k, v)| format!("{}={}", quote_plus(k), quote_plus(v)))
             .collect();
-        layers.push(("default".into(), qs.join("&"), zoom_override.unwrap_or((minzoom, maxzoom))));
+        layers.push((
+            "default".into(),
+            qs.join("&"),
+            zoom_override.unwrap_or((minzoom, maxzoom)),
+        ));
     }
     if layers.is_empty() {
         return Err(ParamError::BadRequest(
@@ -154,7 +176,13 @@ fn build_pgstac_tileset_entry(
     qs: &str,
     limits: Option<Vec<Value>>,
 ) -> Value {
-    let with_qs = |url: String| if qs.is_empty() { url } else { format!("{url}?{qs}") };
+    let with_qs = |url: String| {
+        if qs.is_empty() {
+            url
+        } else {
+            format!("{url}?{qs}")
+        }
+    };
     let is_detail = limits.is_some();
     let self_href = format!("{host}{base}/tiles/{tms}");
     let tile_href = with_qs(format!("{host}{base}/tiles/{tms}/%7Bz%7D/%7Bx%7D/%7By%7D"));
@@ -208,11 +236,9 @@ pub fn build_tilesets_doc<'a>(
     pairs: &[(String, String)],
 ) -> Value {
     let qs = encoded_query(pairs);
-    build_ogc_tilesets_list_doc(
-        tms_entries
-            .into_iter()
-            .map(|(tms, crs_uri)| build_pgstac_tileset_entry(host, base, tms, crs_uri, bounds, &qs, None)),
-    )
+    build_ogc_tilesets_list_doc(tms_entries.into_iter().map(|(tms, crs_uri)| {
+        build_pgstac_tileset_entry(host, base, tms, crs_uri, bounds, &qs, None)
+    }))
 }
 
 /// Build the TileJSON 3.0.0 document for `GET {base}/{tms}/tilejson.json`.
@@ -225,7 +251,13 @@ pub fn build_tilejson_doc(
     bounds: [f64; 4],
     pairs: &[(String, String)],
 ) -> Value {
-    let dropped = ["tilematrixsetid", "tile_format", "tile_scale", "minzoom", "maxzoom"];
+    let dropped = [
+        "tilematrixsetid",
+        "tile_format",
+        "tile_scale",
+        "minzoom",
+        "maxzoom",
+    ];
     let mut qs: Vec<String> = pairs
         .iter()
         .filter(|(k, v)| {
@@ -241,7 +273,10 @@ pub fn build_tilejson_doc(
         _ => String::new(),
     };
     let origin = crate::api::normalize_http_origin(host);
-    let tiles = format!("{origin}{base}/tiles/{tms}/{{z}}/{{x}}/{{y}}{ext}?{}", qs.join("&"));
+    let tiles = format!(
+        "{origin}{base}/tiles/{tms}/{{z}}/{{x}}/{{y}}{ext}?{}",
+        qs.join("&")
+    );
     crate::api::ogc_docs::build_tilejson_3(crate::api::ogc_docs::TileJsonSpec {
         name: None,
         version: "1.0.0",
@@ -275,7 +310,12 @@ pub fn build_statistics_feature(
 ) -> Value {
     let mut properties = serde_json::Map::new();
     properties.insert("statistics".into(), stats);
-    for (k, v) in feature.get("properties").and_then(Value::as_object).into_iter().flatten() {
+    for (k, v) in feature
+        .get("properties")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
         if k != "statistics" && k != "used_assets" {
             properties.insert(k.clone(), v.clone());
         }
@@ -285,7 +325,10 @@ pub fn build_statistics_feature(
     }
     let mut one = serde_json::Map::new();
     one.insert("type".into(), json!("Feature"));
-    one.insert("geometry".into(), posted_geom.unwrap_or(&feature["geometry"]).clone());
+    one.insert(
+        "geometry".into(),
+        posted_geom.unwrap_or(&feature["geometry"]).clone(),
+    );
     one.insert("properties".into(), Value::Object(properties));
     if copy_id_bbox {
         for key in ["id", "bbox"] {
@@ -381,7 +424,9 @@ pub fn validate_mosaic_query_raw(
         && !map.is_empty()
         && !map.trim_start().starts_with(['{', '['])
     {
-        return Err(ParamError::BadRequest("Could not parse the colormap value.".into()));
+        return Err(ParamError::BadRequest(
+            "Could not parse the colormap value.".into(),
+        ));
     }
     if let Some(err) = super::query_params::validate_colormap_name(pairs, is_valid_colormap) {
         return Err(err);
@@ -396,7 +441,11 @@ pub fn validate_mosaic_query_raw(
     }
     for flag in ["unscale", "return_mask"] {
         if query_value(pairs, flag).is_some_and(|v| parse_bool_strict(v).is_none()) {
-            return Err(ParamError::invalid("query", flag, "Input should be a valid boolean"));
+            return Err(ParamError::invalid(
+                "query",
+                flag,
+                "Input should be a valid boolean",
+            ));
         }
     }
     let assets = super::query_params::parse_assets_raw(pairs)?;
@@ -405,8 +454,9 @@ pub fn validate_mosaic_query_raw(
     }
     let asset_as_band = match query_value(pairs, "asset_as_band") {
         None => false,
-        Some(v) => parse_bool_strict(v)
-            .ok_or_else(|| ParamError::invalid("query", "asset_as_band", "Input should be a valid boolean"))?,
+        Some(v) => parse_bool_strict(v).ok_or_else(|| {
+            ParamError::invalid("query", "asset_as_band", "Input should be a valid boolean")
+        })?,
     };
     if assets.len() > max_assets_per_item {
         return Err(ParamError::BadRequest(format!(
@@ -415,7 +465,9 @@ pub fn validate_mosaic_query_raw(
         )));
     }
     if buffer > 0.0 {
-        return Err(ParamError::BadRequest("parameter 'buffer' is for tiles".into()));
+        return Err(ParamError::BadRequest(
+            "parameter 'buffer' is for tiles".into(),
+        ));
     }
     if unscale && assets.len() > 1 {
         return Err(ParamError::BadRequest(
@@ -559,15 +611,26 @@ pub fn validate_item_path_errors(
     decode_seg: impl Fn(&str) -> String,
 ) -> Option<ParamError> {
     let unknown_tms = |tms: &str| {
-        (!is_known_tms(tms))
-            .then(|| ParamError::invalid("path", "tileMatrixSetId", "Input should be a supported TileMatrixSet"))
+        (!is_known_tms(tms)).then(|| {
+            ParamError::invalid(
+                "path",
+                "tileMatrixSetId",
+                "Input should be a supported TileMatrixSet",
+            )
+        })
     };
     let of_path = match rest {
         ["tiles", tms, zs, xs, ys] => unknown_tms(tms).or_else(|| match parse_y_ext(ys) {
-            None => Some(ParamError::invalid("path", "y", "Input should be a valid integer")),
+            None => Some(ParamError::invalid(
+                "path",
+                "y",
+                "Input should be a valid integer",
+            )),
             Some((y, ext)) => super::query_params::parse_zxy_raw(zs, xs, y)
                 .err()
-                .or_else(|| super::query_params::validate_format_ext(ext.filter(|_| ys.contains('.')))),
+                .or_else(|| {
+                    super::query_params::validate_format_ext(ext.filter(|_| ys.contains('.')))
+                }),
         }),
         ["tiles", tms] | [tms, "tilejson.json" | "map.html"] => unknown_tms(tms),
         ["point", at] => super::query_params::parse_point_coords(&decode_seg(at)).err(),
@@ -575,8 +638,12 @@ pub fn validate_item_path_errors(
             Err(e @ ParamError::Invalid { .. }) => Some(e),
             _ => super::query_params::validate_format_ext(dims.split_once('.').map(|(_, ext)| ext)),
         },
-        ["preview", dims] => super::query_params::validate_format_ext(dims.split_once('.').map(|(_, ext)| ext)),
-        [one] if one.starts_with("preview.") => super::query_params::validate_format_ext(one.strip_prefix("preview.")),
+        ["preview", dims] => {
+            super::query_params::validate_format_ext(dims.split_once('.').map(|(_, ext)| ext))
+        }
+        [one] if one.starts_with("preview.") => {
+            super::query_params::validate_format_ext(one.strip_prefix("preview."))
+        }
         _ => None,
     };
     of_path.or_else(|| {
@@ -595,7 +662,9 @@ pub fn validate_item_path_errors(
                     "width" => "width",
                     _ => "height",
                 };
-                return unread.then(|| ParamError::invalid("query", static_name, "Input should be a valid value"));
+                return unread.then(|| {
+                    ParamError::invalid("query", static_name, "Input should be a valid value")
+                });
             }
             e.is_invalid_value()
                 .then(|| super::query_params::classify_parse_error(e))

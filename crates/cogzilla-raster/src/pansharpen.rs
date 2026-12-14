@@ -173,7 +173,11 @@ impl PansharpenParams {
         if self.method != PansharpenMethod::Hpm {
             return 0;
         }
-        let ratio = if self.hpm_ratio >= 1.0 { self.hpm_ratio } else { 2.0 };
+        let ratio = if self.hpm_ratio >= 1.0 {
+            self.hpm_ratio
+        } else {
+            2.0
+        };
         ((ratio * 0.5).round() as usize).clamp(1, 16)
     }
 

@@ -15,7 +15,9 @@
 //!    using Sutherland-Hodgman clipping against convex cell pieces plus exact x-slab trapezoidal
 //!    integration when holes or multiple overlapping parts touch the same cell.
 
-use cogzilla_rt::{WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySite, checked_working_bytes};
+use cogzilla_rt::{
+    WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySite, checked_working_bytes,
+};
 use cogzilla_zarr::{ArrangedDims, ArrayMeta, CurvilinearGrid2D, ZarrError, ZarrGeo};
 use cogzilla_zonal::{
     COV_EPS, CellAreas, Coverage, PolygonMask, Window, ZoneGeometry, finite_points_bounds,
@@ -168,7 +170,9 @@ pub(crate) fn prepare_curvilinear_into_lease(
     let px_lp_projected = if !px_lines.is_empty() || !px_points.is_empty() {
         let mut geoms = Vec::with_capacity(px_lines.len() + px_points.len());
         for line in &px_lines {
-            geoms.push(ZoneGeometry::LineString(line.iter().map(|&(x, y)| [x, y]).collect()));
+            geoms.push(ZoneGeometry::LineString(
+                line.iter().map(|&(x, y)| [x, y]).collect(),
+            ));
         }
         for &(x, y) in &px_points {
             geoms.push(ZoneGeometry::Point([x, y]));
@@ -185,13 +189,19 @@ pub(crate) fn prepare_curvilinear_into_lease(
             let lw = lp_cov.window();
             for ly in 0..lw.height {
                 let gy = lw.row0 + ly;
-                if gy < r0 || gy >= r0 + win_h { continue; }
+                if gy < r0 || gy >= r0 + win_h {
+                    continue;
+                }
                 for lx in 0..lw.width {
                     let gx = lw.col0 + lx;
-                    if gx < c0 || gx >= c0 + win_w { continue; }
+                    if gx < c0 || gx >= c0 + win_w {
+                        continue;
+                    }
                     let v = lp_cov.at(lx, ly);
                     let idx = (gy - r0) * win_w + (gx - c0);
-                    if v > cov[idx] { cov[idx] = v; }
+                    if v > cov[idx] {
+                        cov[idx] = v;
+                    }
                 }
             }
         }
@@ -245,7 +255,8 @@ pub(crate) fn prepare_curvilinear_into_lease(
     };
     let geom = if has_effective_polygons {
         let grid = zarr_pixel_grid(ifd_w, ifd_h)?;
-        let cells = CellAreas::from_mapping(&grid, final_win, |px, py| zarr_pixel_to_lonlat(geo, px, py));
+        let cells =
+            CellAreas::from_mapping(&grid, final_win, |px, py| zarr_pixel_to_lonlat(geo, px, py));
         ZarrZoneGeom::Polygon {
             areas: ZarrZoneAreas::Cells(cells),
             total_area_px: Some(poly_cov_sum),
@@ -260,11 +271,16 @@ pub(crate) fn prepare_curvilinear_into_lease(
                 .map_err(zonal_err)?;
             for ly in 0..lw.height {
                 let gy = lw.row0 + ly;
-                if gy < final_r0 || gy >= final_r0 + final_h { continue; }
+                if gy < final_r0 || gy >= final_r0 + final_h {
+                    continue;
+                }
                 for lx in 0..lw.width {
                     let gx = lw.col0 + lx;
-                    if gx < final_c0 || gx >= final_c0 + final_w { continue; }
-                    line_len_m[(gy - final_r0) * final_w + (gx - final_c0)] = raw[ly * lw.width + lx];
+                    if gx < final_c0 || gx >= final_c0 + final_w {
+                        continue;
+                    }
+                    line_len_m[(gy - final_r0) * final_w + (gx - final_c0)] =
+                        raw[ly * lw.width + lx];
                 }
             }
         }

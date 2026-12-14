@@ -5,21 +5,20 @@
 
 use std::sync::Arc;
 
+use cogzilla_io::OpenedCog;
 #[cfg(feature = "mosaic")]
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
-use cogzilla_io::OpenedCog;
 use cogzilla_proj::CrsModel;
 use cogzilla_rt::WorkingMemorySite;
 use cogzilla_tiff::PlanarConfig;
 use cogzilla_tms::GeoBox;
 use cogzilla_zonal::{BurnMode, BurnedLabels, ZoneFeature};
-use cogzilla_zonal::{
-    HistDtype, PolygonMask, StatsOptions, geom_kind_for_mask,
-};
+use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions, geom_kind_for_mask};
 use futures_util::future::try_join_all;
 
 #[cfg(feature = "mosaic")]
 use crate::array_type::DtypeRule;
+use crate::bbox::grid::validate_multi_cog_grid;
 use crate::block_store::CogBlockStore;
 use crate::cog::block_in_place_if_multithread;
 use crate::context::TilerContext;
@@ -31,13 +30,12 @@ use crate::work::resize_lease_checked;
 use crate::work::{
     Admitted, acquire_lease_checked, exact_zonal_eval_bytes, ifd_decoded_blocks_bytes,
 };
-use crate::bbox::grid::validate_multi_cog_grid;
-#[cfg(feature = "mosaic")]
-use crate::zonal_native::{MAX_EXACT_BLOCKS, band_description, select_default_bands};
 use crate::zonal_native::{
     ExactGeomContext, ExactWindowAdmission, ExactWindowCaps, TileWindow, admit_exact_window,
     empty_zonal_stats_json, needed_expr_bands, scale_offset, stitch_parallel,
 };
+#[cfg(feature = "mosaic")]
+use crate::zonal_native::{MAX_EXACT_BLOCKS, band_description, select_default_bands};
 
 pub use crate::zonal_native::compute_native_exact_polygon_stats;
 
@@ -79,11 +77,13 @@ fn estimate_multi_cog_expr_working_bytes(
     }
     let stitched_bytes =
         cogzilla_rt::checked_working_bytes(&[win.n_px, ref_slots.len().max(1), 4])?;
-    let eval_planes_bytes =
-        cogzilla_rt::checked_working_bytes(&[win.n_px, expr_count.max(1), 4])?;
-    let eval_bytes = exact_zonal_eval_bytes(win.win_w, win.r1.saturating_sub(win.r0), area_weighted)?;
+    let eval_planes_bytes = cogzilla_rt::checked_working_bytes(&[win.n_px, expr_count.max(1), 4])?;
+    let eval_bytes =
+        exact_zonal_eval_bytes(win.win_w, win.r1.saturating_sub(win.r0), area_weighted)?;
     let fetch_peak = pinned_tiles_bytes.checked_add(stitched_bytes)?;
-    let stats_peak = stitched_bytes.checked_add(eval_planes_bytes)?.checked_add(eval_bytes)?;
+    let stats_peak = stitched_bytes
+        .checked_add(eval_planes_bytes)?
+        .checked_add(eval_bytes)?;
     Some(fetch_peak.max(stats_peak))
 }
 
@@ -124,8 +124,11 @@ fn estimate_mosaic_fold_working_bytes(
         .checked_add(fold_working)?
         .checked_add(fold_held)?
         .checked_add(max_asset_tile_bytes)?;
-    let eval_peak = scene_bytes
-        .checked_add(exact_zonal_eval_bytes(win.win_w, win.r1.saturating_sub(win.r0), area_weighted)?)?;
+    let eval_peak = scene_bytes.checked_add(exact_zonal_eval_bytes(
+        win.win_w,
+        win.r1.saturating_sub(win.r0),
+        area_weighted,
+    )?)?;
     Some(fold_peak.max(eval_peak))
 }
 
@@ -175,7 +178,14 @@ pub async fn compute_native_exact_multi_cog_expr_stats<S: CogBlockStore>(
         let mut opts_e = opts.clone();
         opts_e.expressions = Some(crate::ExprProgram::unwrap_all(exprs.to_vec()));
         return compute_native_exact_polygon_stats(
-            ctx, primary, &crs, pm, max_size, unscale, nodata_override, &opts_e,
+            ctx,
+            primary,
+            &crs,
+            pm,
+            max_size,
+            unscale,
+            nodata_override,
+            &opts_e,
         )
         .await;
     }
@@ -189,8 +199,15 @@ pub async fn compute_native_exact_multi_cog_expr_stats<S: CogBlockStore>(
     let ref_slots = needed_expr_bands(exprs);
 
     let (ifd_idx, proj) = match admit_exact_window(
-        &primary.index.ifds, pm, &crs, max_size, opts,
-        ExactWindowCaps { block_multiplier: Some(ref_slots.len().max(1)), retained_bands: Some(ref_slots.len()) },
+        &primary.index.ifds,
+        pm,
+        &crs,
+        max_size,
+        opts,
+        ExactWindowCaps {
+            block_multiplier: Some(ref_slots.len().max(1)),
+            retained_bands: Some(ref_slots.len()),
+        },
         |i| validate_multi_cog_grid(cogs, i).is_ok(),
     )? {
         ExactWindowAdmission::Empty => {
@@ -252,23 +269,38 @@ pub async fn compute_native_exact_multi_cog_expr_stats<S: CogBlockStore>(
     let fetched = try_join_all(fetch_futs).await?;
 
     let probe = crate::work::current_cancel_probe();
-    let band_bufs: Vec<(u16, Vec<f32>)> = stitch_parallel(&fetched, win.n_px, &|_, (b1, slot, tiles)| {
-        let asset_cog = &cogs[*slot];
-        let asset_ifd = &asset_cog.index.ifds[ifd_idx];
-        let b0 = slot_band(*slot);
-        let in_block =
-            if slot_bands.is_none() || matches!(asset_ifd.planar_config, PlanarConfig::Planar) { 0 } else { b0 };
-        let px = win.stitch_tiles(
-            &probe, tiles, crate::zonal_native::StitchTileSpec {
-                band_in_tile: in_block,
-                tile_w: asset_ifd.tile_width as usize,
-                tile_h: asset_ifd.tile_height as usize,
-                eff_nodata: nodata_override.or_else(|| asset_cog.index.nodata_f64.or_else(|| asset_cog.index.nodata.map(f64::from))),
-                scale_off: scale_offset(asset_cog, b0, unscale),
-            },
-        )?;
-        Ok::<_, cogzilla_rt::WorkError>((*b1, px))
-    }).into_iter().collect::<Result<_, _>>()?;
+    let band_bufs: Vec<(u16, Vec<f32>)> =
+        stitch_parallel(&fetched, win.n_px, &|_, (b1, slot, tiles)| {
+            let asset_cog = &cogs[*slot];
+            let asset_ifd = &asset_cog.index.ifds[ifd_idx];
+            let b0 = slot_band(*slot);
+            let in_block = if slot_bands.is_none()
+                || matches!(asset_ifd.planar_config, PlanarConfig::Planar)
+            {
+                0
+            } else {
+                b0
+            };
+            let px = win.stitch_tiles(
+                &probe,
+                tiles,
+                crate::zonal_native::StitchTileSpec {
+                    band_in_tile: in_block,
+                    tile_w: asset_ifd.tile_width as usize,
+                    tile_h: asset_ifd.tile_height as usize,
+                    eff_nodata: nodata_override.or_else(|| {
+                        asset_cog
+                            .index
+                            .nodata_f64
+                            .or_else(|| asset_cog.index.nodata.map(f64::from))
+                    }),
+                    scale_off: scale_offset(asset_cog, b0, unscale),
+                },
+            )?;
+            Ok::<_, cogzilla_rt::WorkError>((*b1, px))
+        })
+        .into_iter()
+        .collect::<Result<_, _>>()?;
     drop(fetched);
     // Shrink lease now that decoded source tiles are dropped; keep planes + eval + reducer
     // bound to the CPU worker job via `Admitted<J>` until evaluation completes (#1904).
@@ -293,7 +325,8 @@ pub async fn compute_native_exact_multi_cog_expr_stats<S: CogBlockStore>(
     let opts_owned = opts.clone();
     let exprs_owned = exprs.to_vec();
     let band_dtype = if cogs.iter().all(|c| {
-        cogzilla_zonal::hist_dtype_for(c.index.ifds[ifd_idx].sample_type, unscale) == HistDtype::Float32
+        cogzilla_zonal::hist_dtype_for(c.index.ifds[ifd_idx].sample_type, unscale)
+            == HistDtype::Float32
     }) {
         HistDtype::Float32
     } else {
@@ -379,7 +412,14 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
         )
     {
         let Some(stats) = compute_native_exact_polygon_stats(
-            ctx, primary, &crs, pm, max_size, unscale, nodata_override, opts,
+            ctx,
+            primary,
+            &crs,
+            pm,
+            max_size,
+            unscale,
+            nodata_override,
+            opts,
         )
         .await?
         else {
@@ -390,7 +430,10 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
 
     let cogs: Vec<Arc<OpenedCog>> = assets.iter().map(|(_, c)| c.clone()).collect();
     if cogs.iter().any(|c| c.index.full_res().gcp_poly.is_some())
-        || (!unscale && cogs.iter().any(|c| c.index.full_res().sample_type.needs_f64()))
+        || (!unscale
+            && cogs
+                .iter()
+                .any(|c| c.index.full_res().sample_type.needs_f64()))
         || validate_multi_cog_grid(&cogs, 0).is_err()
     {
         return Ok(None);
@@ -421,7 +464,10 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
         ));
     }
 
-    let band_descs: Vec<String> = sel_bands.iter().map(|&b| band_description(primary, b)).collect();
+    let band_descs: Vec<String> = sel_bands
+        .iter()
+        .map(|&b| band_description(primary, b))
+        .collect();
     let geom_kind = geom_kind_for_mask(pm);
     let out_key_desc = |bi: usize| {
         if method == Selection::Count {
@@ -442,8 +488,15 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
     };
 
     let (ifd_idx, proj) = match admit_exact_window(
-        &primary.index.ifds, pm, &crs, max_size, opts,
-        ExactWindowCaps { block_multiplier: None, retained_bands: None },
+        &primary.index.ifds,
+        pm,
+        &crs,
+        max_size,
+        opts,
+        ExactWindowCaps {
+            block_multiplier: None,
+            retained_bands: None,
+        },
         |i| validate_multi_cog_grid(&cogs, i).is_ok(),
     )? {
         ExactWindowAdmission::Empty => return Ok(Some((empty_result(), Vec::new()))),
@@ -468,8 +521,21 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
             max_fold_bytes / (1024 * 1024)
         )));
     }
-    Fold::<f32>::check_working_limit(method, nb, win.n_px, max_fold_bytes, "max_size or band count")?;
-    Fold::<f32>::check_held_limit(method, 1, nb, win.n_px, max_fold_bytes, "max_size or band count")?;
+    Fold::<f32>::check_working_limit(
+        method,
+        nb,
+        win.n_px,
+        max_fold_bytes,
+        "max_size or band count",
+    )?;
+    Fold::<f32>::check_held_limit(
+        method,
+        1,
+        nb,
+        win.n_px,
+        max_fold_bytes,
+        "max_size or band count",
+    )?;
 
     let grid_blocks = win.blocks_x.saturating_mul(win.blocks_y);
     let any_planar = cogs
@@ -498,8 +564,7 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
         .or_else(|| primary.index.nodata.map(f64::from))
         .unwrap_or(0.0) as f32;
     let mut fold_step = FoldStep::Continue(OpenFold::new(
-        Fold::<f32>::try_new(method, nb, win.n_px, quality_expr)?
-            .absent_as(absent),
+        Fold::<f32>::try_new(method, nb, win.n_px, quality_expr)?.absent_as(absent),
         ifd.sample_type,
         DtypeRule::of(ifd.sample_type),
     ));
@@ -520,7 +585,14 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
         let scene_rule = DtypeRule::of(asset_ifd.sample_type);
         let scene_integer = !unscale && scene_rule.is_all_integer();
         let scene_count = used_assets.len() + 1;
-        Fold::<f32>::check_held_limit(method, scene_count, nb, win.n_px, max_fold_bytes, "max_size or band count")?;
+        Fold::<f32>::check_held_limit(
+            method,
+            scene_count,
+            nb,
+            win.n_px,
+            max_fold_bytes,
+            "max_size or band count",
+        )?;
         if scene_count > 1 {
             resize_lease_checked(
                 &ctx.working_mem,
@@ -537,13 +609,23 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
             )?;
         }
         scene_buf.fill(f32::NAN);
-        let eff_nodata = nodata_override.or_else(|| asset_cog.index.nodata_f64.or_else(|| asset_cog.index.nodata.map(f64::from)));
-        let (all_tiles, is_planar) = win.fetch_cog_tiles(ctx, asset_cog, ifd_idx, &sel_bands).await?;
+        let eff_nodata = nodata_override.or_else(|| {
+            asset_cog
+                .index
+                .nodata_f64
+                .or_else(|| asset_cog.index.nodata.map(f64::from))
+        });
+        let (all_tiles, is_planar) = win
+            .fetch_cog_tiles(ctx, asset_cog, ifd_idx, &sel_bands)
+            .await?;
         let per_plane = win.blocks_x * win.blocks_y;
         for (plane_i, &b1) in sel_bands.iter().enumerate() {
             let b0 = (b1 - 1) as usize;
             let (slice, band_in_tile) = if is_planar {
-                (&all_tiles[plane_i * per_plane..(plane_i + 1) * per_plane], 0)
+                (
+                    &all_tiles[plane_i * per_plane..(plane_i + 1) * per_plane],
+                    0,
+                )
             } else {
                 (&all_tiles[..], b0)
             };

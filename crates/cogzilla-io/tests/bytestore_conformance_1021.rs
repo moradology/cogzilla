@@ -553,7 +553,8 @@ async fn bytestore_conformance_middleware_layers_and_full_stack() {
     run_bytestore_conformance(&coalesced_win, existing, missing, &payload).await;
 
     let disk_dir = TempDir::new("disk_mw_1021");
-    let disk_cache = DiskBlockCache::open(disk_dir.path(), 4 * 1024 * 1024).expect("open disk cache");
+    let disk_cache =
+        DiskBlockCache::open(disk_dir.path(), 4 * 1024 * 1024).expect("open disk cache");
     let disk_cached = mem.clone().with_disk_cache(Arc::clone(&disk_cache));
     assert_ne!(disk_cached.store_id(), 0);
     run_bytestore_conformance(&disk_cached, existing, missing, &payload).await;

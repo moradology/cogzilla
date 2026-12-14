@@ -5,15 +5,40 @@ use crate::MemoryStore;
 async fn padded_edge_chunk_ends_exceed_u32() {
     use serde_json::json;
     for (shape, chunk, key, window) in [
-        ([u32::MAX as u64, 1], [2, 1], [u32::MAX as usize / 2, 0], PixelWindow::new(0..1, u32::MAX - 1..u32::MAX)),
-        ([1, u32::MAX as u64], [1, 2], [0, u32::MAX as usize / 2], PixelWindow::new(u32::MAX - 1..u32::MAX, 0..1)),
+        (
+            [u32::MAX as u64, 1],
+            [2, 1],
+            [u32::MAX as usize / 2, 0],
+            PixelWindow::new(0..1, u32::MAX - 1..u32::MAX),
+        ),
+        (
+            [1, u32::MAX as u64],
+            [1, 2],
+            [0, u32::MAX as usize / 2],
+            PixelWindow::new(u32::MAX - 1..u32::MAX, 0..1),
+        ),
     ] {
         let store = crate::fixture::ZarrFixtureBuilder::v3()
-            .array_meta("a", &shape, &chunk, "uint8", &["y", "x"], json!(0), json!({}))
+            .array_meta(
+                "a",
+                &shape,
+                &chunk,
+                "uint8",
+                &["y", "x"],
+                json!(0),
+                json!({}),
+            )
             .chunk("a", &key, vec![7, 0])
             .build_memory();
         let array = ZarrArray::open(&store, "a").await.unwrap();
-        assert_eq!(array.read_window(window.unwrap()).await.unwrap().as_u8_slice(), Some(&[7][..]));
+        assert_eq!(
+            array
+                .read_window(window.unwrap())
+                .await
+                .unwrap()
+                .as_u8_slice(),
+            Some(&[7][..])
+        );
     }
 }
 
@@ -23,9 +48,33 @@ async fn exact_integer_unpacking_and_single_round_half_fill() {
     let base = 1i64 << 53;
     let fill = 1.0 + 2f64.powi(-11) + 2f64.powi(-40);
     let store = crate::fixture::ZarrFixtureBuilder::v3()
-        .array_meta("wide", &[1, 1], &[1, 1], "int64", &["y", "x"], json!(0), json!({"add_offset":-base}))
-        .array_meta("offset", &[1, 1], &[1, 1], "int64", &["y", "x"], json!(-base), json!({"add_offset":[base+1]}))
-        .array_meta("half", &[1, 3], &[1, 1], "float16", &["y", "x"], json!(fill), json!({"_FillValue":fill}))
+        .array_meta(
+            "wide",
+            &[1, 1],
+            &[1, 1],
+            "int64",
+            &["y", "x"],
+            json!(0),
+            json!({"add_offset":-base}),
+        )
+        .array_meta(
+            "offset",
+            &[1, 1],
+            &[1, 1],
+            "int64",
+            &["y", "x"],
+            json!(-base),
+            json!({"add_offset":[base+1]}),
+        )
+        .array_meta(
+            "half",
+            &[1, 3],
+            &[1, 1],
+            "float16",
+            &["y", "x"],
+            json!(fill),
+            json!({"_FillValue":fill}),
+        )
         .chunk("wide", &[0, 0], (base + 1).to_le_bytes().to_vec())
         .chunk("half", &[0, 0], 0x3c00u16.to_le_bytes().to_vec())
         .chunk("half", &[0, 1], 0x3c01u16.to_le_bytes().to_vec())
@@ -33,12 +82,18 @@ async fn exact_integer_unpacking_and_single_round_half_fill() {
     for name in ["wide", "offset"] {
         let a = ZarrArray::open(&store, name).await.unwrap();
         assert_eq!(
-            a.read_cf_window(PixelWindow::new(0..1, 0..1).unwrap()).await.unwrap().as_f64_slice(),
+            a.read_cf_window(PixelWindow::new(0..1, 0..1).unwrap())
+                .await
+                .unwrap()
+                .as_f64_slice(),
             Some(&[1.][..])
         );
     }
     let a = ZarrArray::open(&store, "half").await.unwrap();
-    let w = a.read_cf_window(PixelWindow::new(0..3, 0..1).unwrap()).await.unwrap();
+    let w = a
+        .read_cf_window(PixelWindow::new(0..3, 0..1).unwrap())
+        .await
+        .unwrap();
     assert_eq!(w.validity().unwrap(), [true, false, false]);
     assert_eq!(w.as_f32_slice().unwrap(), [1., 1.0009766, 1.0009766]);
 }
@@ -56,16 +111,56 @@ fn window_data_and_window_accessors_cover_all_variants_and_bounds() {
     let win = PixelWindow::new(2..4, 3..4).unwrap();
 
     let cases: Vec<(SampleType, ZarrWindowData, SampleValue)> = vec![
-        (SampleType::Uint8, ZarrWindowData::U8(vec![1, 2]), SampleValue::U8(2)),
-        (SampleType::Int8, ZarrWindowData::I8(vec![-1, 2]), SampleValue::I8(2)),
-        (SampleType::Uint16, ZarrWindowData::U16(vec![1, 2]), SampleValue::U16(2)),
-        (SampleType::Int16, ZarrWindowData::I16(vec![-1, 2]), SampleValue::I16(2)),
-        (SampleType::Uint32, ZarrWindowData::U32(vec![1, 2]), SampleValue::U32(2)),
-        (SampleType::Int32, ZarrWindowData::I32(vec![-1, 2]), SampleValue::I32(2)),
-        (SampleType::Uint64, ZarrWindowData::U64(vec![1, 2]), SampleValue::U64(2)),
-        (SampleType::Int64, ZarrWindowData::I64(vec![-1, 2]), SampleValue::I64(2)),
-        (SampleType::Float32, ZarrWindowData::F32(vec![1.0, 2.5]), SampleValue::F32(2.5)),
-        (SampleType::Float64, ZarrWindowData::F64(vec![1.0, 2.5]), SampleValue::F64(2.5)),
+        (
+            SampleType::Uint8,
+            ZarrWindowData::U8(vec![1, 2]),
+            SampleValue::U8(2),
+        ),
+        (
+            SampleType::Int8,
+            ZarrWindowData::I8(vec![-1, 2]),
+            SampleValue::I8(2),
+        ),
+        (
+            SampleType::Uint16,
+            ZarrWindowData::U16(vec![1, 2]),
+            SampleValue::U16(2),
+        ),
+        (
+            SampleType::Int16,
+            ZarrWindowData::I16(vec![-1, 2]),
+            SampleValue::I16(2),
+        ),
+        (
+            SampleType::Uint32,
+            ZarrWindowData::U32(vec![1, 2]),
+            SampleValue::U32(2),
+        ),
+        (
+            SampleType::Int32,
+            ZarrWindowData::I32(vec![-1, 2]),
+            SampleValue::I32(2),
+        ),
+        (
+            SampleType::Uint64,
+            ZarrWindowData::U64(vec![1, 2]),
+            SampleValue::U64(2),
+        ),
+        (
+            SampleType::Int64,
+            ZarrWindowData::I64(vec![-1, 2]),
+            SampleValue::I64(2),
+        ),
+        (
+            SampleType::Float32,
+            ZarrWindowData::F32(vec![1.0, 2.5]),
+            SampleValue::F32(2.5),
+        ),
+        (
+            SampleType::Float64,
+            ZarrWindowData::F64(vec![1.0, 2.5]),
+            SampleValue::F64(2.5),
+        ),
         (
             SampleType::CFloat32,
             ZarrWindowData::ComplexF32(vec![(1.0, 0.0), (3.0, 4.0)]),
@@ -176,11 +271,19 @@ fn cf_validity_and_scaling_handle_nodata_valid_range_exact_int64_and_complex() {
     assert_eq!(valid_u64, vec![false, true]);
 
     // Complex validity checks finiteness and scaling uses hypot magnitude
-    let data_c = ZarrWindowData::ComplexF32(vec![(3.0, 4.0), (f32::NAN, 1.0), (1.0, f32::INFINITY)]);
+    let data_c =
+        ZarrWindowData::ComplexF32(vec![(3.0, 4.0), (f32::NAN, 1.0), (1.0, f32::INFINITY)]);
     let valid_c = cf_validity(&cf_meta("<c8", serde_json::Value::Null), &data_c);
     assert_eq!(valid_c, vec![true, false, false]);
-    let scaled_c =
-        scale_window_to_f64(&data_c, &valid_c, CfPacking { scale: 2.0, offset: 1.0, integers: Some((2, 1)) });
+    let scaled_c = scale_window_to_f64(
+        &data_c,
+        &valid_c,
+        CfPacking {
+            scale: 2.0,
+            offset: 1.0,
+            integers: Some((2, 1)),
+        },
+    );
     assert_eq!(scaled_c[0], 11.0);
     assert!(scaled_c[1].is_nan());
     assert!(scaled_c[2].is_nan());
@@ -289,7 +392,10 @@ async fn open_select_and_read_window_and_cf_window_end_to_end() {
     let raw = plane.read_window(win.clone()).await.unwrap();
     assert_eq!(raw.dtype(), SampleType::Int16);
     assert_eq!(raw.validity(), None);
-    assert_eq!(raw.as_i16_slice(), Some(&[10, -999, -100, 200, 20, -100][..]));
+    assert_eq!(
+        raw.as_i16_slice(),
+        Some(&[10, -999, -100, 200, 20, -100][..])
+    );
 
     // CF read_cf_window:
     // -999 -> invalid (_FillValue), 200 -> invalid (> valid_max 100),
@@ -346,9 +452,21 @@ async fn root_v2_array_read_cf_window_treats_storage_fill_value_as_nodata() {
 #[tokio::test]
 async fn read_cf_window_float32_packed_precision_bounds_and_sentinels_1882() {
     let make_store = |attrs: serde_json::Value, row: [f32; 4]| {
-        let chunk: Vec<u8> = row.into_iter().chain(row).flat_map(f32::to_le_bytes).collect();
+        let chunk: Vec<u8> = row
+            .into_iter()
+            .chain(row)
+            .flat_map(f32::to_le_bytes)
+            .collect();
         crate::fixture::ZarrFixtureBuilder::v3()
-            .array_meta("elev", &[2, 4], &[2, 4], "float32", &["y", "x"], serde_json::json!(0), attrs)
+            .array_meta(
+                "elev",
+                &[2, 4],
+                &[2, 4],
+                "float32",
+                &["y", "x"],
+                serde_json::json!(0),
+                attrs,
+            )
             .chunk("elev", &[0, 0], chunk)
             .build_memory()
     };
@@ -364,7 +482,11 @@ async fn read_cf_window_float32_packed_precision_bounds_and_sentinels_1882() {
     assert_eq!(raw.validity(), None);
     assert_eq!(
         raw.as_f32_slice(),
-        Some(&[row[0], row[1], row[2], row[3], row[0], row[1], row[2], row[3]][..])
+        Some(
+            &[
+                row[0], row[1], row[2], row[3], row[0], row[1], row[2], row[3]
+            ][..]
+        )
     );
     let cf = arr.read_cf_window(win.clone()).await.unwrap();
     assert_eq!(cf.dtype(), SampleType::Float32);
@@ -444,7 +566,15 @@ async fn read_cf_window_float16_packed_precision_bounds_and_sentinels_1882() {
             .flat_map(half::f16::to_le_bytes)
             .collect();
         crate::fixture::ZarrFixtureBuilder::v3()
-            .array_meta("elev", &[2, 4], &[2, 4], "float16", &["y", "x"], serde_json::json!(0), attrs)
+            .array_meta(
+                "elev",
+                &[2, 4],
+                &[2, 4],
+                "float16",
+                &["y", "x"],
+                serde_json::json!(0),
+                attrs,
+            )
             .chunk("elev", &[0, 0], chunk)
             .build_memory()
     };
@@ -534,7 +664,15 @@ async fn read_cf_window_float16_packed_precision_bounds_and_sentinels_1882() {
     // stays valid without CF _FillValue, and is masked when CF _FillValue = 0.3 is set
     let make_unwritten_f16_store = |attrs: serde_json::Value| {
         crate::fixture::ZarrFixtureBuilder::v3()
-            .array_meta("elev", &[2, 2], &[2, 2], "float16", &["y", "x"], serde_json::json!(0.3), attrs)
+            .array_meta(
+                "elev",
+                &[2, 2],
+                &[2, 2],
+                "float16",
+                &["y", "x"],
+                serde_json::json!(0.3),
+                attrs,
+            )
             .build_memory()
     };
     let hole_win = PixelWindow::new(0..2, 0..2).unwrap();

@@ -4,19 +4,19 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use crate::api::statistics as core_stats;
 use bytes::Bytes;
 use cogzilla_tiler::CrsModel;
-use crate::api::statistics as core_stats;
 use cogzilla_tiler::zonal_ext::ZoneStreamOptions;
 use cogzilla_tiler::zonal_ext::zones as core_zones;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 
 use crate::engine::TileEngine;
-use cogzilla_tiler::TilerError;
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{fc_worker_count, plain_resp, read_limited_body};
 use crate::stats::PolygonMask;
+use cogzilla_tiler::TilerError;
 
 use super::{Resp, RespBody, StreamBody};
 
@@ -34,7 +34,10 @@ impl FailedAssetSink {
         if failed.is_empty() {
             return;
         }
-        let mut guard = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (order, seen) = &mut *guard;
         for label in failed {
             if !seen.contains(&label) {
@@ -45,7 +48,10 @@ impl FailedAssetSink {
     }
 
     pub(super) fn attach(&self, resp: &mut Resp) {
-        let guard = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::tile_cache::attach_failed_assets(resp, &guard.0);
     }
 }
@@ -82,7 +88,11 @@ pub(super) fn json_stats_with_assets_resp(
     used: &[String],
     failed: &[String],
 ) -> Resp {
-    let mut resp = plain_resp(StatusCode::OK, Bytes::from(json.to_string()), "application/json");
+    let mut resp = plain_resp(
+        StatusCode::OK,
+        Bytes::from(json.to_string()),
+        "application/json",
+    );
     crate::http::array_resolve::attach_x_assets(&mut resp, used);
     crate::tile_cache::attach_failed_assets(&mut resp, failed);
     resp
@@ -143,8 +153,10 @@ pub(super) fn format_statistics_response(
 ) -> Resp {
     let (body, ct) = core_stats::format_statistics_payload(geojson, return_geometry, ndjson);
     let mut resp = Response::new(RespBody::Full(http_body_util::Full::new(body)));
-    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(ct));
-    resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(ct));
+    resp.headers_mut()
+        .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     if let Some(assets) = x_assets {
         crate::http::array_resolve::attach_x_assets(&mut resp, assets);
     }
@@ -172,15 +184,31 @@ where
     };
     if geojson.get("type").and_then(|v| v.as_str()) == Some("FeatureCollection") {
         let cfm = Arc::clone(&compute_for_mask);
-        let used_batches =
-            super::request_helpers::run_feature_collection_stats(&mut geojson, fc_crs.as_ref(), move |mask, bbox| cfm(mask, bbox)).await?;
-        let x_assets = attach_assets.then(|| cogzilla_tiler::mosaic::catalog_ops::flatten_grouped_hrefs(&used_batches));
-        Ok(format_statistics_response(geojson, return_geometry, ndjson, x_assets.as_deref()))
+        let used_batches = super::request_helpers::run_feature_collection_stats(
+            &mut geojson,
+            fc_crs.as_ref(),
+            move |mask, bbox| cfm(mask, bbox),
+        )
+        .await?;
+        let x_assets = attach_assets
+            .then(|| cogzilla_tiler::mosaic::catalog_ops::flatten_grouped_hrefs(&used_batches));
+        Ok(format_statistics_response(
+            geojson,
+            return_geometry,
+            ndjson,
+            x_assets.as_deref(),
+        ))
     } else {
-        let (mask, bbox) = super::request_helpers::parse_feature_mask_or_null(&geojson, fc_crs.as_ref())?;
+        let (mask, bbox) =
+            super::request_helpers::parse_feature_mask_or_null(&geojson, fc_crs.as_ref())?;
         let (stats, used) = compute_for_mask(Arc::new(mask), bbox).await?;
         let feat = cogzilla_tiler::stac::server_render::attach_feature_statistics(geojson, stats);
-        Ok(format_statistics_response(feat, return_geometry, ndjson, attach_assets.then_some(used.as_slice())))
+        Ok(format_statistics_response(
+            feat,
+            return_geometry,
+            ndjson,
+            attach_assets.then_some(used.as_slice()),
+        ))
     }
 }
 
@@ -226,15 +254,20 @@ where
     )
     .await?
     {
-        core_zones::ZonesStatsOutput::NdjsonStream { stream, x_assets } => {
-            (RespBody::Stream(StreamBody::new(stream)), "application/x-ndjson", x_assets)
-        }
-        core_zones::ZonesStatsOutput::GeoJson { body, x_assets } => {
-            (RespBody::Full(http_body_util::Full::new(body)), "application/geo+json", x_assets)
-        }
+        core_zones::ZonesStatsOutput::NdjsonStream { stream, x_assets } => (
+            RespBody::Stream(StreamBody::new(stream)),
+            "application/x-ndjson",
+            x_assets,
+        ),
+        core_zones::ZonesStatsOutput::GeoJson { body, x_assets } => (
+            RespBody::Full(http_body_util::Full::new(body)),
+            "application/geo+json",
+            x_assets,
+        ),
     };
     let mut resp = Response::new(body);
-    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(ct));
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(ct));
     resp.headers_mut()
         .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     crate::http::array_resolve::attach_x_assets(&mut resp, &x_assets);

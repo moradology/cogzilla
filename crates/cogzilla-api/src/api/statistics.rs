@@ -21,10 +21,7 @@ pub fn wants_ndjson(accept_header: Option<&str>, format_param: Option<&str>) -> 
 }
 
 /// Reject ambiguous POST requests that provide both `?zones_url=` and a non-empty body.
-pub fn reject_zones_url_with_body(
-    zones_url: Option<&str>,
-    body: &[u8],
-) -> Result<(), TilerError> {
+pub fn reject_zones_url_with_body(zones_url: Option<&str>, body: &[u8]) -> Result<(), TilerError> {
     if zones_url.is_some() && !body.is_empty() {
         return Err(TilerError::BadRequest(
             "cannot specify both 'zones_url' query parameter and a POST GeoJSON body".into(),

@@ -1,8 +1,8 @@
 use super::*;
 
-use cogzilla_io::{MemoryByteStore, OpenedCog};
 #[cfg(feature = "expr-vm")]
 use crate::ExprProgram;
+use cogzilla_io::{MemoryByteStore, OpenedCog};
 use cogzilla_kernel::{ColormapName, SpectralExpr};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{Affine2D, SampleType};
@@ -64,26 +64,56 @@ fn make_synthetic_cog(
 #[test]
 fn aspect_preserving_dims_covers_landscape_portrait_square_degenerate_and_clamping() {
     // Landscape, portrait, square
-    assert_eq!(aspect_preserving_dims([0.0, 0.0, 20.0, 10.0], 512), (512, 256));
-    assert_eq!(aspect_preserving_dims([0.0, 0.0, 10.0, 20.0], 512), (256, 512));
-    assert_eq!(aspect_preserving_dims([0.0, 0.0, 10.0, 10.0], 512), (512, 512));
+    assert_eq!(
+        aspect_preserving_dims([0.0, 0.0, 20.0, 10.0], 512),
+        (512, 256)
+    );
+    assert_eq!(
+        aspect_preserving_dims([0.0, 0.0, 10.0, 20.0], 512),
+        (256, 512)
+    );
+    assert_eq!(
+        aspect_preserving_dims([0.0, 0.0, 10.0, 10.0], 512),
+        (512, 512)
+    );
 
     // Reversed coordinates use .abs()
-    assert_eq!(aspect_preserving_dims([20.0, 10.0, 0.0, 0.0], 200), (200, 100));
+    assert_eq!(
+        aspect_preserving_dims([20.0, 10.0, 0.0, 0.0], 200),
+        (200, 100)
+    );
 
     // Degenerate zero-width or zero-height bbox returns square (clamped, clamped)
-    assert_eq!(aspect_preserving_dims([5.0, 0.0, 5.0, 10.0], 256), (256, 256));
-    assert_eq!(aspect_preserving_dims([0.0, 5.0, 10.0, 5.0], 256), (256, 256));
+    assert_eq!(
+        aspect_preserving_dims([5.0, 0.0, 5.0, 10.0], 256),
+        (256, 256)
+    );
+    assert_eq!(
+        aspect_preserving_dims([0.0, 5.0, 10.0, 5.0], 256),
+        (256, 256)
+    );
     assert_eq!(aspect_preserving_dims([5.0, 5.0, 5.0, 5.0], 0), (1, 1));
-    assert_eq!(aspect_preserving_dims([5.0, 5.0, 5.0, 5.0], 99_999), (4096, 4096));
+    assert_eq!(
+        aspect_preserving_dims([5.0, 5.0, 5.0, 5.0], 99_999),
+        (4096, 4096)
+    );
 
     // Extreme aspect ratios clamp the short side to at least 1
-    assert_eq!(aspect_preserving_dims([0.0, 0.0, 100_000.0, 1.0], 256), (256, 1));
-    assert_eq!(aspect_preserving_dims([0.0, 0.0, 1.0, 100_000.0], 256), (1, 256));
+    assert_eq!(
+        aspect_preserving_dims([0.0, 0.0, 100_000.0, 1.0], 256),
+        (256, 1)
+    );
+    assert_eq!(
+        aspect_preserving_dims([0.0, 0.0, 1.0, 100_000.0], 256),
+        (1, 256)
+    );
 
     // max_size clamping at 0 and > 4096
     assert_eq!(aspect_preserving_dims([0.0, 0.0, 4.0, 2.0], 0), (1, 1));
-    assert_eq!(aspect_preserving_dims([0.0, 0.0, 4.0, 2.0], u32::MAX), (4096, 2048));
+    assert_eq!(
+        aspect_preserving_dims([0.0, 0.0, 4.0, 2.0], u32::MAX),
+        (4096, 2048)
+    );
 }
 
 #[test]
@@ -401,17 +431,12 @@ fn resolve_resample_distinguishes_same_crs_cross_crs_and_user_defined_epsg() {
     );
 
     // Projected 3857 matching 3857 -> resample; targeting 4326 -> reproject
-    let cog_3857 = make_synthetic_cog(
-        256,
-        256,
-        aff,
-        {
-            let mut gk = GeoKeys::default();
-            gk.model_type = Some(1);
-            gk.projected_cs_type = Some(3857);
-            gk
-        },
-    );
+    let cog_3857 = make_synthetic_cog(256, 256, aff, {
+        let mut gk = GeoKeys::default();
+        gk.model_type = Some(1);
+        gk.projected_cs_type = Some(3857);
+        gk
+    });
     assert_eq!(
         resolve_resample(
             Some(&tiler),
@@ -434,17 +459,12 @@ fn resolve_resample_distinguishes_same_crs_cross_crs_and_user_defined_epsg() {
     );
 
     // Geographic 4326 matching 4326 -> resample; targeting 3857 -> reproject
-    let cog_4326 = make_synthetic_cog(
-        256,
-        256,
-        aff,
-        {
-            let mut gk = GeoKeys::default();
-            gk.model_type = Some(2);
-            gk.geographic_type = Some(4326);
-            gk
-        },
-    );
+    let cog_4326 = make_synthetic_cog(256, 256, aff, {
+        let mut gk = GeoKeys::default();
+        gk.model_type = Some(2);
+        gk.geographic_type = Some(4326);
+        gk
+    });
     assert_eq!(
         resolve_resample::<MemoryByteStore>(
             None,
@@ -467,18 +487,13 @@ fn resolve_resample_distinguishes_same_crs_cross_crs_and_user_defined_epsg() {
     );
 
     // Projected UTM with geographic_type=4326 targeting 4326 must NOT match geographic_type
-    let cog_utm = make_synthetic_cog(
-        256,
-        256,
-        aff,
-        {
-            let mut gk = GeoKeys::default();
-            gk.model_type = Some(1);
-            gk.geographic_type = Some(4326);
-            gk.projected_cs_type = Some(32610);
-            gk
-        },
-    );
+    let cog_utm = make_synthetic_cog(256, 256, aff, {
+        let mut gk = GeoKeys::default();
+        gk.model_type = Some(1);
+        gk.geographic_type = Some(4326);
+        gk.projected_cs_type = Some(32610);
+        gk
+    });
     assert_eq!(
         resolve_resample(
             Some(&tiler),
@@ -501,17 +516,12 @@ fn resolve_resample_distinguishes_same_crs_cross_crs_and_user_defined_epsg() {
     );
 
     // User-defined EPSG 32767 must not falsely match target_epsg == 32767
-    let cog_user_def = make_synthetic_cog(
-        256,
-        256,
-        aff,
-        {
-            let mut gk = GeoKeys::default();
-            gk.model_type = Some(1);
-            gk.projected_cs_type = Some(32767);
-            gk
-        },
-    );
+    let cog_user_def = make_synthetic_cog(256, 256, aff, {
+        let mut gk = GeoKeys::default();
+        gk.model_type = Some(1);
+        gk.projected_cs_type = Some(32767);
+        gk
+    });
     assert_eq!(
         resolve_resample::<MemoryByteStore>(
             None,
@@ -570,7 +580,9 @@ fn resolve_input_bbox_validates_normalizes_and_handles_antimeridian_and_projecte
         .unwrap(),
         [500_000.0, 4_000_000.0, 501_000.0, 4_001_000.0]
     );
-    assert!(resolve_input_bbox([170.0, -10.0, -170.0, 10.0], Some(&CrsModel::WEB_MERCATOR)).is_err());
+    assert!(
+        resolve_input_bbox([170.0, -10.0, -170.0, 10.0], Some(&CrsModel::WEB_MERCATOR)).is_err()
+    );
 }
 
 #[test]
@@ -638,16 +650,34 @@ fn reads_whole_numbers_checks_unscale_style_and_sample_type() {
 #[test]
 fn resolve_query_dims_and_zoom_range_handle_overrides_and_edge_cases() {
     // Both axes specified: clamped to [1, 4096]
-    assert_eq!(resolve_query_dims_f64(100.0, 50.0, Some(0), Some(5000)), (1, 4096));
-    assert_eq!(resolve_query_dims(100, 50, Some(300), Some(150)), (300, 150));
+    assert_eq!(
+        resolve_query_dims_f64(100.0, 50.0, Some(0), Some(5000)),
+        (1, 4096)
+    );
+    assert_eq!(
+        resolve_query_dims(100, 50, Some(300), Some(150)),
+        (300, 150)
+    );
 
     // Single axis preserves exact unrounded float aspect ratio
-    assert_eq!(resolve_query_dims_f64(100.4, 50.2, Some(200), None), (200, 100));
-    assert_eq!(resolve_query_dims_f64(100.4, 50.2, None, Some(100)), (200, 100));
+    assert_eq!(
+        resolve_query_dims_f64(100.4, 50.2, Some(200), None),
+        (200, 100)
+    );
+    assert_eq!(
+        resolve_query_dims_f64(100.4, 50.2, None, Some(100)),
+        (200, 100)
+    );
 
     // Zero default axis does not divide by zero or panic; result clamps into [1, 4096]
-    assert_eq!(resolve_query_dims_f64(0.0, 50.0, Some(100), None), (100, 4096));
-    assert_eq!(resolve_query_dims_f64(50.0, 0.0, None, Some(100)), (4096, 100));
+    assert_eq!(
+        resolve_query_dims_f64(0.0, 50.0, Some(100), None),
+        (100, 4096)
+    );
+    assert_eq!(
+        resolve_query_dims_f64(50.0, 0.0, None, Some(100)),
+        (4096, 100)
+    );
     assert_eq!(resolve_query_dims_f64(0.0, 0.0, None, None), (1, 1));
     assert_eq!(resolve_query_dims_f64(9000.6, 0.2, None, None), (4096, 1));
 

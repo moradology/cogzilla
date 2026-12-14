@@ -1,11 +1,11 @@
 //! Shared CPU band-sampling and spatial-stencil evaluators for bbox/preview renders.
 
-use std::cell::OnceCell;
 use rustc_hash::FxHashMap;
+use std::cell::OnceCell;
 use std::sync::Arc;
 
-use cogzilla_codec::{DecodedBand, DecodedTile};
 use crate::shims::ExprProgram;
+use cogzilla_codec::{DecodedBand, DecodedTile};
 use cogzilla_kernel::{
     BandSource, ColormapName, CustomColormapLookup, DemAlgorithm, PansharpenMethod,
     PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr, WidenedSampler,
@@ -122,13 +122,20 @@ impl NearestGrid {
             }
             let op = match &mut seen {
                 RowSeen::Empty => {
-                    seen = RowSeen::Ascending { last_y: yi, first_out_row: py };
+                    seen = RowSeen::Ascending {
+                        last_y: yi,
+                        first_out_row: py,
+                    };
                     NearestRowOp::Gather(yi)
                 }
-                RowSeen::Ascending { last_y, first_out_row } if yi == *last_y => {
-                    NearestRowOp::Copy(*first_out_row)
-                }
-                RowSeen::Ascending { last_y, first_out_row } => {
+                RowSeen::Ascending {
+                    last_y,
+                    first_out_row,
+                } if yi == *last_y => NearestRowOp::Copy(*first_out_row),
+                RowSeen::Ascending {
+                    last_y,
+                    first_out_row,
+                } => {
                     *last_y = yi;
                     *first_out_row = py;
                     NearestRowOp::Gather(yi)
@@ -385,7 +392,13 @@ impl<'a> BboxSampler<'a> {
         });
     }
 
-    pub(super) fn sample_mode(&self, src: &BandSource<'_>, u: f32, v: f32, mode: ResampleMode) -> f32 {
+    pub(super) fn sample_mode(
+        &self,
+        src: &BandSource<'_>,
+        u: f32,
+        v: f32,
+        mode: ResampleMode,
+    ) -> f32 {
         if !u.is_finite() || !v.is_finite() {
             return f32::NAN;
         }
@@ -405,10 +418,19 @@ impl<'a> BboxSampler<'a> {
         {
             return fp.sample(src, f64::from(u), f64::from(v), mode) as f32;
         }
-        if mode.convolution_radius() != 0 && let Some(wide) = self.wide_for(mode) {
+        if mode.convolution_radius() != 0
+            && let Some(wide) = self.wide_for(mode)
+        {
             return wide.sample(src, u, v);
         }
-        cogzilla_kernel::sample_general_unwidened(src, u, v, self.footprint_sx, self.footprint_sy, mode)
+        cogzilla_kernel::sample_general_unwidened(
+            src,
+            u,
+            v,
+            self.footprint_sx,
+            self.footprint_sy,
+            mode,
+        )
     }
 
     pub(super) fn sample(&self, src: &BandSource<'_>, u: f32, v: f32) -> f32 {
@@ -484,7 +506,10 @@ impl<'a> BboxSampler<'a> {
     }
 
     /// Evaluate a terrain/DEM band-math program block-by-block once on CPU fallback.
-    pub(super) fn dem_math_refs(&self, math: Option<&ExprProgram>) -> Option<Vec<Option<&DecodedBand>>> {
+    pub(super) fn dem_math_refs(
+        &self,
+        math: Option<&ExprProgram>,
+    ) -> Option<Vec<Option<&DecodedBand>>> {
         let prog = math?;
         let blocks = self.dem_math_cell.get_or_init(|| {
             let reads: Vec<_> = prog.used_bands.iter().map(|&b| self.band_refs(b)).collect();
@@ -523,7 +548,10 @@ impl<'a> BboxSampler<'a> {
         (g.dx_m, g.dy_m)
     }
 
-    pub(super) fn sample_continuous_alpha(&self, alpha_band_info: Option<(u16, f32)>) -> Option<Vec<f32>> {
+    pub(super) fn sample_continuous_alpha(
+        &self,
+        alpha_band_info: Option<(u16, f32)>,
+    ) -> Option<Vec<f32>> {
         let (alpha_b1, full_opaque) = alpha_band_info?;
         let (refs, _) = self.band_refs(alpha_b1);
         let alpha_src = self
@@ -572,7 +600,8 @@ impl<'a> BboxSampler<'a> {
         let srcs: Vec<_> = ref_vecs.iter().map(|r| self.make_src(r)).collect();
         let halo = prog.halo_pixels();
         let (ifd_w, ifd_h) = (self.ifd_width as f32, self.ifd_height as f32);
-        let in_bounds = |u: f32, v: f32| u >= -0.5 && u < ifd_w - 0.5 && v >= -0.5 && v < ifd_h - 0.5;
+        let in_bounds =
+            |u: f32, v: f32| u >= -0.5 && u < ifd_w - 0.5 && v >= -0.5 && v < ifd_h - 0.5;
         if halo > 0 {
             let rw = self.w + 2 * halo;
             let rh = self.h + 2 * halo;
@@ -707,7 +736,11 @@ impl<'a> BboxSampler<'a> {
         plane
     }
 
-    pub(super) fn eval_complex_coherence_plane(&self, bands_1based: [u16; 2], window: u8) -> Vec<f32> {
+    pub(super) fn eval_complex_coherence_plane(
+        &self,
+        bands_1based: [u16; 2],
+        window: u8,
+    ) -> Vec<f32> {
         let halo = usize::from(window) / 2;
         let r1 = self.band_refs(bands_1based[0]);
         let r2 = self.band_refs(bands_1based[1]);

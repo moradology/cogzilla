@@ -354,10 +354,7 @@ pub(crate) fn cog_index(v: ch::CogIndex) -> Result<CogIndex, TiffError> {
     for level in parts.overviews {
         let poly = base_poly.as_ref().map(|p| {
             let (w, h) = level.size();
-            p.scaled_for_overview(
-                f64::from(bw) / f64::from(w),
-                f64::from(bh) / f64::from(h),
-            )
+            p.scaled_for_overview(f64::from(bw) / f64::from(w), f64::from(bh) / f64::from(h))
         });
         ifds_vec.push(ifd(level, poly)?);
     }

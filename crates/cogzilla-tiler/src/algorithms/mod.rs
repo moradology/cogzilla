@@ -16,10 +16,10 @@ use crate::error::TilerError;
 
 pub use self::dem::{
     DEFAULT_ALTITUDE_DEG, DEFAULT_AMBIENT_SVF, DEFAULT_AZIMUTH_DEG, DEFAULT_BITONAL_THRESHOLD,
-    DEFAULT_BLEND_INTENSITY, DEFAULT_CAST_SHADOWS, DEFAULT_CONTOUR_INCREMENT,
-    DEFAULT_CONTOUR_MAXZ, DEFAULT_CONTOUR_MINZ, DEFAULT_CONTOUR_THICKNESS, DEFAULT_DEM_BUFFER,
-    DEFAULT_DEM_NORMALIZE, DEFAULT_DIRECTIONS, DEFAULT_HORIZON_RADIUS, DEFAULT_LUPTON_Q,
-    DEFAULT_LUPTON_STRETCH, DEFAULT_MULTI_HILLSHADE_ALTITUDE_DEG, DEFAULT_MULTIDIRECTIONAL, DEFAULT_PENUMBRA_DEG,
+    DEFAULT_BLEND_INTENSITY, DEFAULT_CAST_SHADOWS, DEFAULT_CONTOUR_INCREMENT, DEFAULT_CONTOUR_MAXZ,
+    DEFAULT_CONTOUR_MINZ, DEFAULT_CONTOUR_THICKNESS, DEFAULT_DEM_BUFFER, DEFAULT_DEM_NORMALIZE,
+    DEFAULT_DIRECTIONS, DEFAULT_HORIZON_RADIUS, DEFAULT_LUPTON_Q, DEFAULT_LUPTON_STRETCH,
+    DEFAULT_MULTI_HILLSHADE_ALTITUDE_DEG, DEFAULT_MULTIDIRECTIONAL, DEFAULT_PENUMBRA_DEG,
     DEFAULT_SHADED_RELIEF_MAXZ, DEFAULT_SHADED_RELIEF_MINZ, DEFAULT_SHADOW_RADIUS,
     DEFAULT_SHADOWS_ALTITUDE_DEG, DEFAULT_SPECKLE_LOOKS, DEFAULT_SPECKLE_TO_DB,
     DEFAULT_SPECKLE_WINDOW, DEFAULT_TERRAINRGB_BASEVAL, DEFAULT_TERRAINRGB_INTERVAL,
@@ -106,9 +106,21 @@ impl AlgorithmId {
         to_db: bool,
     ) -> Option<cogzilla_raster::SpeckleAlgorithm> {
         match self {
-            Self::Lee => Some(cogzilla_raster::SpeckleAlgorithm::Lee { window, looks, to_db }),
-            Self::GammaMap => Some(cogzilla_raster::SpeckleAlgorithm::GammaMap { window, looks, to_db }),
-            Self::RefinedLee => Some(cogzilla_raster::SpeckleAlgorithm::RefinedLee { window, looks, to_db }),
+            Self::Lee => Some(cogzilla_raster::SpeckleAlgorithm::Lee {
+                window,
+                looks,
+                to_db,
+            }),
+            Self::GammaMap => Some(cogzilla_raster::SpeckleAlgorithm::GammaMap {
+                window,
+                looks,
+                to_db,
+            }),
+            Self::RefinedLee => Some(cogzilla_raster::SpeckleAlgorithm::RefinedLee {
+                window,
+                looks,
+                to_db,
+            }),
             _ => None,
         }
     }
@@ -191,23 +203,76 @@ impl ParamDef {
         min: f64,
         max: f64,
     ) -> Self {
-        Self { name, title, description: None, kind, default, min, max }
+        Self {
+            name,
+            title,
+            description: None,
+            kind,
+            default,
+            min,
+            max,
+        }
     }
 
-    pub(crate) const fn int(name: &'static str, title: &'static str, default: i64, min: f64, max: f64) -> Self {
-        Self::new(name, title, ParamKind::Int, ParamDefault::Int(default), min, max)
+    pub(crate) const fn int(
+        name: &'static str,
+        title: &'static str,
+        default: i64,
+        min: f64,
+        max: f64,
+    ) -> Self {
+        Self::new(
+            name,
+            title,
+            ParamKind::Int,
+            ParamDefault::Int(default),
+            min,
+            max,
+        )
     }
 
-    pub(crate) const fn float(name: &'static str, title: &'static str, default: f64, min: f64, max: f64) -> Self {
-        Self::new(name, title, ParamKind::Float, ParamDefault::Float(default), min, max)
+    pub(crate) const fn float(
+        name: &'static str,
+        title: &'static str,
+        default: f64,
+        min: f64,
+        max: f64,
+    ) -> Self {
+        Self::new(
+            name,
+            title,
+            ParamKind::Float,
+            ParamDefault::Float(default),
+            min,
+            max,
+        )
     }
 
     pub(crate) const fn bool_param(name: &'static str, title: &'static str, default: bool) -> Self {
-        Self::new(name, title, ParamKind::Bool, ParamDefault::Bool(default), 0.0, 1.0)
+        Self::new(
+            name,
+            title,
+            ParamKind::Bool,
+            ParamDefault::Bool(default),
+            0.0,
+            1.0,
+        )
     }
 
-    pub(crate) const fn opt_float(name: &'static str, title: &'static str, min: f64, max: f64) -> Self {
-        Self::new(name, title, ParamKind::OptionalFloat, ParamDefault::Null, min, max)
+    pub(crate) const fn opt_float(
+        name: &'static str,
+        title: &'static str,
+        min: f64,
+        max: f64,
+    ) -> Self {
+        Self::new(
+            name,
+            title,
+            ParamKind::OptionalFloat,
+            ParamDefault::Null,
+            min,
+            max,
+        )
     }
 
     pub(crate) const fn desc(mut self, description: &'static str) -> Self {
@@ -246,13 +311,24 @@ impl OutputDtype {
             Self::Fixed(t) => Some(t),
             Self::SameAsInput => Some(read),
             Self::SumWiden => Some(match read {
-                T::Bool | T::Uint1 | T::Uint4 | T::Uint8 | T::Uint12 | T::Uint16 | T::Uint32 | T::Uint64 => T::Uint64,
+                T::Bool
+                | T::Uint1
+                | T::Uint4
+                | T::Uint8
+                | T::Uint12
+                | T::Uint16
+                | T::Uint32
+                | T::Uint64 => T::Uint64,
                 T::Int8 | T::Int16 | T::Int32 | T::Int64 => T::Int64,
                 T::Float16 | T::CInt16 | T::CFloat32 => T::Float32,
                 T::CInt32 | T::CFloat64 => T::Float64,
                 T::Float32 | T::Float64 => read,
             }),
-            Self::MedianWiden => Some(if matches!(read, T::Float32) { T::Float32 } else { T::Float64 }),
+            Self::MedianWiden => Some(if matches!(read, T::Float32) {
+                T::Float32
+            } else {
+                T::Float64
+            }),
             Self::AspectNative => None,
         }
     }
@@ -348,12 +424,16 @@ impl AlgorithmDef {
 
     /// True for algorithms that directly emit 3-band colorized RGB/RGBA bytes.
     pub const fn emits_color_bytes(&self) -> bool {
-        matches!(self.out_bands, Some(3)) && matches!(self.out_dtype, OutputDtype::Fixed(SampleType::Uint8))
+        matches!(self.out_bands, Some(3))
+            && matches!(self.out_dtype, OutputDtype::Fixed(SampleType::Uint8))
     }
 
     /// True for visual cartographic RGB composites and glyph overlays whose outputs are not quantitative inputs for `/statistics`.
     pub const fn is_visual_only(&self) -> bool {
-        matches!(self.id, AlgorithmId::ShadedRelief | AlgorithmId::WindBarbs | AlgorithmId::Quiver)
+        matches!(
+            self.id,
+            AlgorithmId::ShadedRelief | AlgorithmId::WindBarbs | AlgorithmId::Quiver
+        )
     }
 
     /// True for terrain/DEM algorithms that do not support `rescale=auto` / percentile rescaling.
@@ -364,7 +444,10 @@ impl AlgorithmDef {
     /// Whether `query` matches this algorithm's canonical name or any of its aliases (ASCII case-insensitive).
     pub fn matches_name(&self, query: &str) -> bool {
         self.name.eq_ignore_ascii_case(query)
-            || self.aliases.iter().any(|alias| alias.eq_ignore_ascii_case(query))
+            || self
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(query))
     }
 
     /// Build the TiTiler 2.4 `GET /algorithms/{algorithmId}` JSON payload from this definition.
@@ -400,7 +483,10 @@ impl AlgorithmDef {
                         "string"
                     }
                     ParamKind::FloatList => {
-                        obj.insert("items".into(), json!({"type": "number", "minimum": p.min, "maximum": p.max}));
+                        obj.insert(
+                            "items".into(),
+                            json!({"type": "number", "minimum": p.min, "maximum": p.max}),
+                        );
                         "array"
                     }
                     ParamKind::OptionalFloat => unreachable!(),
@@ -451,7 +537,11 @@ pub fn is_supported_algorithm(name: &str) -> bool {
 
 /// Comma-separated canonical algorithm names for error messages.
 pub fn supported_algorithms_display() -> String {
-    ALGORITHMS.iter().map(|a| a.name).collect::<Vec<_>>().join(", ")
+    ALGORITHMS
+        .iter()
+        .map(|a| a.name)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// TiTiler 2.4 `AlgorithmFactory` `GET /algorithms/{algorithmId}` response.

@@ -53,9 +53,9 @@ impl<'a> StacZarrOpenOpts<'a> {
         }
     }
 }
+pub use crate::api::list_colormaps_json;
 pub(crate) use cogzilla_tiler::stac::finalize_multi_epoch_expr;
 pub use cogzilla_tiler::stac::native_assets::load_stac_item_cached as load_stac_item;
-pub use crate::api::list_colormaps_json;
 pub use cogzilla_tiler::stac::{
     AVAILABLE_COLORMAPS, AssetFormat, AssetSpec, EpochAssetSelection, EpochFootprintMode,
     MAX_STAC_EPOCHS, MAX_STAC_EXPR_SLOTS, MAX_STAC_JSON_BYTES, MultiEpochPlan, StacAssetMeta,
@@ -73,11 +73,25 @@ pub enum StacSource {
 
 impl StacSource {
     pub fn from_urls(urls: Vec<String>) -> Result<Self, TilerError> {
-        if urls.len() > MAX_STAC_EPOCHS { return Err(TilerError::BadRequest(format!("too many STAC ?url= items ({}; max {MAX_STAC_EPOCHS})", urls.len()))); }
+        if urls.len() > MAX_STAC_EPOCHS {
+            return Err(TilerError::BadRequest(format!(
+                "too many STAC ?url= items ({}; max {MAX_STAC_EPOCHS})",
+                urls.len()
+            )));
+        }
         Ok(Self::Urls(urls))
     }
-    #[inline] pub fn urls(&self) -> &[String] { match self { Self::Urls(u) => u.as_slice(), Self::Item(_) => &[] } }
-    #[inline] pub fn is_multi_epoch(&self) -> bool { matches!(self, Self::Urls(u) if u.len() > 1) }
+    #[inline]
+    pub fn urls(&self) -> &[String] {
+        match self {
+            Self::Urls(u) => u.as_slice(),
+            Self::Item(_) => &[],
+        }
+    }
+    #[inline]
+    pub fn is_multi_epoch(&self) -> bool {
+        matches!(self, Self::Urls(u) if u.len() > 1)
+    }
 
     pub async fn load(self, engine: &TileEngine) -> Result<Arc<StacItem>, TilerError> {
         match self {
@@ -85,7 +99,10 @@ impl StacSource {
             StacSource::Urls(urls) => match urls.as_slice() {
                 [] => Err(TilerError::BadRequest("missing ?url=".into())),
                 [url] => load_stac_item(&engine.stac_cache, &engine.store, url).await,
-                _ => Err(TilerError::BadRequest(format!("this endpoint requires a single STAC ?url= (got {})", urls.len()))),
+                _ => Err(TilerError::BadRequest(format!(
+                    "this endpoint requires a single STAC ?url= (got {})",
+                    urls.len()
+                ))),
             },
         }
     }
@@ -93,15 +110,22 @@ impl StacSource {
     pub async fn load_epochs(&self, engine: &TileEngine) -> Result<Vec<Arc<StacItem>>, TilerError> {
         match self {
             StacSource::Item(item) => Ok(vec![item.clone()]),
-            StacSource::Urls(urls) => cogzilla_tiler::stac::route_ops::load_stac_urls_cached(&engine.stac_cache, &engine.store, urls).await,
+            StacSource::Urls(urls) => {
+                cogzilla_tiler::stac::route_ops::load_stac_urls_cached(
+                    &engine.stac_cache,
+                    &engine.store,
+                    urls,
+                )
+                .await
+            }
         }
     }
 }
 
+pub(crate) use cogzilla_tiler::stac::rewrite_stac_expr;
 pub use cogzilla_tiler::stac::{
     get_colormap_image, get_colormap_json, get_colormap_png, select_stac_asset_names,
 };
-pub(crate) use cogzilla_tiler::stac::rewrite_stac_expr;
 
 pub(crate) async fn resolve_stac_assets_poly(
     engine: &TileEngine,
@@ -122,30 +146,61 @@ pub(crate) async fn resolve_stac_assets_poly(
 }
 
 pub async fn resolve_stac_assets(
-    engine: &TileEngine, item: &StacItem, requested_assets: &[String], expr_raw: Option<&str>, nodata: Option<f64>,
+    engine: &TileEngine,
+    item: &StacItem,
+    requested_assets: &[String],
+    expr_raw: Option<&str>,
+    nodata: Option<f64>,
 ) -> Result<(Vec<String>, Vec<Arc<OpenedCog>>, Option<String>), TilerError> {
     let (names, resolved, rewritten_expr) = resolve_stac_assets_poly(
-        engine, item, requested_assets, &[], expr_raw, &StacZarrOpenOpts { nodata, ..Default::default() },
-    ).await?;
+        engine,
+        item,
+        requested_assets,
+        &[],
+        expr_raw,
+        &StacZarrOpenOpts {
+            nodata,
+            ..Default::default()
+        },
+    )
+    .await?;
     match resolved {
         ResolvedAssets::AllCog(cogs) => Ok((names, cogs, rewritten_expr)),
-        ResolvedAssets::Mixed(_) => Err(TilerError::BadRequest("this operation requires COG/GeoTIFF assets; found a Zarr asset".into())),
+        ResolvedAssets::Mixed(_) => Err(TilerError::BadRequest(
+            "this operation requires COG/GeoTIFF assets; found a Zarr asset".into(),
+        )),
     }
 }
 
 pub(crate) fn asset_specs(asset_entries: &[crate::http::query::AssetEntry]) -> Vec<AssetSpec> {
-    asset_entries.iter().map(|e| AssetSpec {
-        name: e.name.clone(), bands: e.bands.clone(), expression: e.expression.clone(),
-        variable: e.variable.clone(), group: e.group.clone(), sel: e.sel.clone(),
-    }).collect()
+    asset_entries
+        .iter()
+        .map(|e| AssetSpec {
+            name: e.name.clone(),
+            bands: e.bands.clone(),
+            expression: e.expression.clone(),
+            variable: e.variable.clone(),
+            group: e.group.clone(),
+            sel: e.sel.clone(),
+        })
+        .collect()
 }
 
 pub(crate) fn plan_multi_epoch_stac(
-    items: &[Arc<StacItem>], asset_entries: &[crate::http::query::AssetEntry],
-    asset_bidx_by_name: &[(String, Vec<u16>)], expr_raw: Option<&str>, top_bidx: &[u16],
+    items: &[Arc<StacItem>],
+    asset_entries: &[crate::http::query::AssetEntry],
+    asset_bidx_by_name: &[(String, Vec<u16>)],
+    expr_raw: Option<&str>,
+    top_bidx: &[u16],
 ) -> Result<MultiEpochPlan, TilerError> {
     let specs = asset_specs(asset_entries);
-    cogzilla_tiler::stac::plan_multi_epoch_stac(items, &specs, asset_bidx_by_name, expr_raw, top_bidx)
+    cogzilla_tiler::stac::plan_multi_epoch_stac(
+        items,
+        &specs,
+        asset_bidx_by_name,
+        expr_raw,
+        top_bidx,
+    )
 }
 
 pub(crate) async fn open_multi_epoch_assets(
@@ -164,8 +219,12 @@ pub(crate) async fn open_multi_epoch_assets(
     .await
 }
 
-pub fn list_tms_json(host: &str) -> serde_json::Value { crate::api::list_all_tms_json(host) }
-pub fn get_tms_json(id: &str) -> Result<serde_json::Value, TilerError> { Ok(cogzilla_tiler::get_tms_def_json(id)?) }
+pub fn list_tms_json(host: &str) -> serde_json::Value {
+    crate::api::list_all_tms_json(host)
+}
+pub fn get_tms_json(id: &str) -> Result<serde_json::Value, TilerError> {
+    Ok(cogzilla_tiler::get_tms_def_json(id)?)
+}
 
 #[cfg(test)]
 mod tests;

@@ -7,7 +7,6 @@ use cogzilla_catalog::catalog::{DatetimeRange, wgs84_bbox_to_3857};
 use cogzilla_catalog::coverage::SampleGrid;
 use cogzilla_io::MemoryByteStore;
 
-
 #[derive(Clone)]
 struct TimedScene {
     uri: String,
@@ -101,26 +100,80 @@ async fn temporal_point_and_batch_share_integer_mean_and_header_score_nodata() {
     let bbox = [0.0, 0.0, 1.0, 1.0];
     let store = MemoryByteStore::new();
     let mut scenes = Vec::new();
-    for (i, (month, values)) in [(1, vec![1]), (1, vec![2]), (2, vec![2]), (3, vec![10, -2]), (3, vec![20, -9999])].into_iter().enumerate() {
+    for (i, (month, values)) in [
+        (1, vec![1]),
+        (1, vec![2]),
+        (2, vec![2]),
+        (3, vec![10, -2]),
+        (3, vec![20, -9999]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let uri = format!("mem://points/{i}.tif");
-        let kind = if month == 3 { cogzilla_raster::SampleType::Int16 } else { cogzilla_raster::SampleType::Uint8 };
-        let bytes = cogzilla_tiff::fixture::GeoTiffBuilder::new(1, 1).bounds(bbox)
+        let kind = if month == 3 {
+            cogzilla_raster::SampleType::Int16
+        } else {
+            cogzilla_raster::SampleType::Uint8
+        };
+        let bytes = cogzilla_tiff::fixture::GeoTiffBuilder::new(1, 1)
+            .bounds(bbox)
             .nodata((month == 3).then_some(-9999.0))
-            .build_typed_f64(kind, values.len(), &values.into_iter().map(f64::from).collect::<Vec<_>>());
+            .build_typed_f64(
+                kind,
+                values.len(),
+                &values.into_iter().map(f64::from).collect::<Vec<_>>(),
+            );
         store.insert(&uri, bytes);
-        scenes.push(TimedScene { uri, bbox_3857: wgs84_bbox_to_3857(bbox), ts_ns: ts_ns(&format!("2024-0{month}-15T00:00:00Z")) });
+        scenes.push(TimedScene {
+            uri,
+            bbox_3857: wgs84_bbox_to_3857(bbox),
+            ts_ns: ts_ns(&format!("2024-0{month}-15T00:00:00Z")),
+        });
     }
     let ctx = TilerContext::new(store, 1 << 20);
     let catalog = TemporalPointCatalog::new(scenes);
-    let windows = [make_window("2024-01", Selection::Mean), make_window("2024-02", Selection::First),
-        make_window("2024-03", Selection::LastBandHigh)];
+    let windows = [
+        make_window("2024-01", Selection::Mean),
+        make_window("2024-02", Selection::First),
+        make_window("2024-03", Selection::LastBandHigh),
+    ];
     let pt = (0.5, 0.5);
     let expr = "t2_b1-t1_b1;t3_b1";
-    let (one, _, _) = query_temporal_mosaic_point_native(&ctx, &catalog, &windows, &[], expr,
-        pt, pt, lonlat_deg_to_mercator(pt.0, pt.1), &[], false, None, None).await.unwrap();
+    let (one, _, _) = query_temporal_mosaic_point_native(
+        &ctx,
+        &catalog,
+        &windows,
+        &[],
+        expr,
+        pt,
+        pt,
+        lonlat_deg_to_mercator(pt.0, pt.1),
+        &[],
+        false,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(one["values"], json!([1.0, 10.0]));
-    let (mat, _, _, _) = sample_temporal_mosaic_matrix_native(&ctx, &catalog, &windows, &[], expr,
-        &[pt], &[], ResampleMode::Nearest, false, None, None, 0, None).await.unwrap();
+    let (mat, _, _, _) = sample_temporal_mosaic_matrix_native(
+        &ctx,
+        &catalog,
+        &windows,
+        &[],
+        expr,
+        &[pt],
+        &[],
+        ResampleMode::Nearest,
+        false,
+        None,
+        None,
+        0,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(mat.rows[0], [1.0, 2.0, 10.0]);
 }
 
@@ -229,7 +282,10 @@ async fn query_temporal_mosaic_point_selection_modes_union_and_errors() {
     let u2_nd = "mem://bitemp_pts/sel_t2_nd.tif";
     store.insert(u1a, make_const_wgs84_cog(4, 4, bbox, &[10.0], None));
     store.insert(u1b, make_const_wgs84_cog(4, 4, bbox, &[30.0], None));
-    store.insert(u2_nd, make_const_wgs84_cog(4, 4, bbox, &[-9999.0], Some(-9999.0)));
+    store.insert(
+        u2_nd,
+        make_const_wgs84_cog(4, 4, bbox, &[-9999.0], Some(-9999.0)),
+    );
     let ctx = TilerContext::new(store, 16 * 1024 * 1024);
 
     let cat_t1_only = TemporalPointCatalog::new(vec![
@@ -576,17 +632,19 @@ async fn discretize_temporal_profile_native_grid_and_geodesic_paths() {
         bbox_3857,
         ts_ns: ts_ns("2024-01-15T00:00:00Z"),
     }]);
-    assert!(discretize_temporal_profile_native(
-        &ctx,
-        &broken_cat,
-        &first_win,
-        &[],
-        &in_bounds,
-        false,
-        ProfileSampling::NativeGrid,
-    )
-    .await
-    .is_err());
+    assert!(
+        discretize_temporal_profile_native(
+            &ctx,
+            &broken_cat,
+            &first_win,
+            &[],
+            &in_bounds,
+            false,
+            ProfileSampling::NativeGrid,
+        )
+        .await
+        .is_err()
+    );
 
     // 4. Geodesic FixedSamples does not need catalog scenes and returns Some(avg_step_m).
     let empty_cat = TemporalPointCatalog::new(vec![]);
@@ -644,8 +702,13 @@ async fn quality_high_without_quality_expr_errors_even_on_empty_windows() {
         None,
     )
     .await
-    .expect_err("quality_high without quality_expr must return BadRequest before empty-window check");
-    assert!(matches!(err_pt, TilerError::BadRequest(_)), "expected BadRequest, got {err_pt:?}");
+    .expect_err(
+        "quality_high without quality_expr must return BadRequest before empty-window check",
+    );
+    assert!(
+        matches!(err_pt, TilerError::BadRequest(_)),
+        "expected BadRequest, got {err_pt:?}"
+    );
 
     let err_mat = sample_temporal_mosaic_matrix_native(
         &ctx,
@@ -663,14 +726,17 @@ async fn quality_high_without_quality_expr_errors_even_on_empty_windows() {
         None,
     )
     .await
-    .expect_err("quality_high without quality_expr must return BadRequest before empty-window check");
-    assert!(matches!(err_mat, TilerError::BadRequest(_)), "expected BadRequest, got {err_mat:?}");
+    .expect_err(
+        "quality_high without quality_expr must return BadRequest before empty-window check",
+    );
+    assert!(
+        matches!(err_mat, TilerError::BadRequest(_)),
+        "expected BadRequest, got {err_mat:?}"
+    );
 
     // Whitespace-only quality_expr must also be rejected for quality_high.
-    let err_ws = validate_window_quality_expr(
-        [Selection::QualityHigh, Selection::First],
-        Some("   "),
-    )
-    .expect_err("whitespace-only quality_expr must fail");
+    let err_ws =
+        validate_window_quality_expr([Selection::QualityHigh, Selection::First], Some("   "))
+            .expect_err("whitespace-only quality_expr must fail");
     assert!(matches!(err_ws, TilerError::BadRequest(_)));
 }

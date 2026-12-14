@@ -1,10 +1,8 @@
 use super::*;
+use crate::error::TilerError;
 use cogzilla_kernel::ResampleMode;
 #[cfg(feature = "writer")]
-use cogzilla_tiff::geotiff::{
-    encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options,
-};
-use crate::error::TilerError;
+use cogzilla_tiff::geotiff::{encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options};
 
 #[test]
 fn wide_dtypes_select_exact_f64_for_mode_and_average() {
@@ -121,8 +119,14 @@ fn default_inputs() -> OutputInputs<'static> {
 
 #[test]
 fn parse_ext_format_covers_supported_and_rejects_unknown() {
-    assert_eq!(parse_ext_format("png", None, 85).unwrap(), (OutputFormat::Png, "image/png"));
-    assert_eq!(parse_ext_format("pngraw", None, 85).unwrap(), (OutputFormat::Png, "image/png"));
+    assert_eq!(
+        parse_ext_format("png", None, 85).unwrap(),
+        (OutputFormat::Png, "image/png")
+    );
+    assert_eq!(
+        parse_ext_format("pngraw", None, 85).unwrap(),
+        (OutputFormat::Png, "image/png")
+    );
     let empty_err = parse_ext_format("", None, 85).unwrap_err();
     assert!(matches!(empty_err, TilerError::BadRequest(msg) if msg.contains("empty")));
     assert_eq!(
@@ -135,7 +139,12 @@ fn parse_ext_format_covers_supported_and_rejects_unknown() {
     );
     assert_eq!(
         parse_ext_format("webp", Some(80.0), 85).unwrap(),
-        (OutputFormat::Webp { quality: Some(80.0) }, "image/webp")
+        (
+            OutputFormat::Webp {
+                quality: Some(80.0)
+            },
+            "image/webp"
+        )
     );
     assert_eq!(
         parse_ext_format("jpg", None, 72).unwrap(),
@@ -166,15 +175,31 @@ fn reads_type_and_widest_sample_type_promote_and_default() {
     assert_eq!(widest_sample_type(&empty), SampleType::Uint8);
 
     let mixed = [
-        MockAsset { bands: 1, sample_type: SampleType::Uint8, nodata: None },
-        MockAsset { bands: 1, sample_type: SampleType::Int16, nodata: None },
+        MockAsset {
+            bands: 1,
+            sample_type: SampleType::Uint8,
+            nodata: None,
+        },
+        MockAsset {
+            bands: 1,
+            sample_type: SampleType::Int16,
+            nodata: None,
+        },
     ];
     assert_eq!(reads_type(&mixed), SampleType::Int16);
     assert_eq!(widest_sample_type(&mixed), SampleType::Int16);
 
     let float_mix = [
-        MockAsset { bands: 1, sample_type: SampleType::Uint16, nodata: None },
-        MockAsset { bands: 1, sample_type: SampleType::Float32, nodata: None },
+        MockAsset {
+            bands: 1,
+            sample_type: SampleType::Uint16,
+            nodata: None,
+        },
+        MockAsset {
+            bands: 1,
+            sample_type: SampleType::Float32,
+            nodata: None,
+        },
     ];
     assert_eq!(reads_type(&float_mix), SampleType::Float32);
     assert_eq!(widest_sample_type(&float_mix), SampleType::Float32);
@@ -216,18 +241,60 @@ fn wants_f32_geotiff_respects_visual_overrides_and_styles() {
         colormap: cogzilla_kernel::ColormapName::Grayscale,
     };
     let q = default_inputs();
-    assert!(!wants_f32_geotiff("image/png", &q, None, &single, SampleType::Float32));
-    assert!(wants_f32_geotiff(GEOTIFF_CONTENT_TYPE, &q, None, &single, SampleType::Float32));
-    assert!(!wants_f32_geotiff(GEOTIFF_CONTENT_TYPE, &q, None, &single, SampleType::Uint8));
+    assert!(!wants_f32_geotiff(
+        "image/png",
+        &q,
+        None,
+        &single,
+        SampleType::Float32
+    ));
+    assert!(wants_f32_geotiff(
+        GEOTIFF_CONTENT_TYPE,
+        &q,
+        None,
+        &single,
+        SampleType::Float32
+    ));
+    assert!(!wants_f32_geotiff(
+        GEOTIFF_CONTENT_TYPE,
+        &q,
+        None,
+        &single,
+        SampleType::Uint8
+    ));
 
     let q_unscale = OutputInputs { unscale: true, ..q };
-    assert!(wants_f32_geotiff(GEOTIFF_CONTENT_TYPE, &q_unscale, None, &single, SampleType::Uint8));
+    assert!(wants_f32_geotiff(
+        GEOTIFF_CONTENT_TYPE,
+        &q_unscale,
+        None,
+        &single,
+        SampleType::Uint8
+    ));
 
-    let q_rescale = OutputInputs { has_rescale: true, ..q };
-    assert!(!wants_f32_geotiff(GEOTIFF_CONTENT_TYPE, &q_rescale, None, &single, SampleType::Float32));
+    let q_rescale = OutputInputs {
+        has_rescale: true,
+        ..q
+    };
+    assert!(!wants_f32_geotiff(
+        GEOTIFF_CONTENT_TYPE,
+        &q_rescale,
+        None,
+        &single,
+        SampleType::Float32
+    ));
 
-    let q_cmap = OutputInputs { colormap_explicit: true, ..q };
-    assert!(!wants_f32_geotiff(GEOTIFF_CONTENT_TYPE, &q_cmap, None, &single, SampleType::Float32));
+    let q_cmap = OutputInputs {
+        colormap_explicit: true,
+        ..q
+    };
+    assert!(!wants_f32_geotiff(
+        GEOTIFF_CONTENT_TYPE,
+        &q_cmap,
+        None,
+        &single,
+        SampleType::Float32
+    ));
 
     let hillshade = RenderStyle::Dem {
         band_1based: 1,
@@ -240,7 +307,13 @@ fn wants_f32_geotiff_respects_visual_overrides_and_styles() {
         rescale: (0.0, 255.0),
         colormap: cogzilla_kernel::ColormapName::Grayscale,
     };
-    assert!(!wants_f32_geotiff(GEOTIFF_CONTENT_TYPE, &q, None, &hillshade, SampleType::Float32));
+    assert!(!wants_f32_geotiff(
+        GEOTIFF_CONTENT_TYPE,
+        &q,
+        None,
+        &hillshade,
+        SampleType::Float32
+    ));
 
     let slope = RenderStyle::Dem {
         band_1based: 1,
@@ -249,10 +322,24 @@ fn wants_f32_geotiff_respects_visual_overrides_and_styles() {
         rescale: (0.0, 90.0),
         colormap: cogzilla_kernel::ColormapName::Grayscale,
     };
-    assert!(wants_f32_geotiff(GEOTIFF_CONTENT_TYPE, &q, None, &slope, SampleType::Float32));
+    assert!(wants_f32_geotiff(
+        GEOTIFF_CONTENT_TYPE,
+        &q,
+        None,
+        &slope,
+        SampleType::Float32
+    ));
 
-    let multi = RenderStyle::MultiBand { bands_1based: vec![1, 2] };
-    assert!(wants_f32_geotiff(GEOTIFF_CONTENT_TYPE, &q, None, &multi, SampleType::Uint8));
+    let multi = RenderStyle::MultiBand {
+        bands_1based: vec![1, 2],
+    };
+    assert!(wants_f32_geotiff(
+        GEOTIFF_CONTENT_TYPE,
+        &q,
+        None,
+        &multi,
+        SampleType::Uint8
+    ));
 }
 
 #[test]
@@ -263,18 +350,70 @@ fn wants_u16_png_and_render_output_format_select_raw_f32_for_u16() {
         colormap: cogzilla_kernel::ColormapName::Grayscale,
     };
     let q = default_inputs();
-    assert!(wants_u16_png(OutputFormat::Png, "image/png", &q, &single, SampleType::Uint16));
-    assert!(wants_u16_png(OutputFormat::Png, "image/png", &q, &single, SampleType::Uint12));
-    assert!(!wants_u16_png(OutputFormat::Png, "image/png", &q, &single, SampleType::Uint8));
-    assert!(!wants_u16_png(OutputFormat::Png, "image/png", &OutputInputs { has_rescale: true, ..q }, &single, SampleType::Uint16));
-    assert!(!wants_u16_png(OutputFormat::Png, "image/png", &OutputInputs { has_embedded_palette: true, ..q }, &single, SampleType::Uint16));
+    assert!(wants_u16_png(
+        OutputFormat::Png,
+        "image/png",
+        &q,
+        &single,
+        SampleType::Uint16
+    ));
+    assert!(wants_u16_png(
+        OutputFormat::Png,
+        "image/png",
+        &q,
+        &single,
+        SampleType::Uint12
+    ));
+    assert!(!wants_u16_png(
+        OutputFormat::Png,
+        "image/png",
+        &q,
+        &single,
+        SampleType::Uint8
+    ));
+    assert!(!wants_u16_png(
+        OutputFormat::Png,
+        "image/png",
+        &OutputInputs {
+            has_rescale: true,
+            ..q
+        },
+        &single,
+        SampleType::Uint16
+    ));
+    assert!(!wants_u16_png(
+        OutputFormat::Png,
+        "image/png",
+        &OutputInputs {
+            has_embedded_palette: true,
+            ..q
+        },
+        &single,
+        SampleType::Uint16
+    ));
 
     assert_eq!(
-        render_output_format(OutputFormat::Png, "image/png", &q, None, &single, SampleType::Uint16, true),
+        render_output_format(
+            OutputFormat::Png,
+            "image/png",
+            &q,
+            None,
+            &single,
+            SampleType::Uint16,
+            true
+        ),
         OutputFormat::RawF32
     );
     assert_eq!(
-        render_output_format(OutputFormat::Png, "image/png", &q, None, &single, SampleType::Uint8, true),
+        render_output_format(
+            OutputFormat::Png,
+            "image/png",
+            &q,
+            None,
+            &single,
+            SampleType::Uint8,
+            true
+        ),
         OutputFormat::Png
     );
 }
@@ -284,22 +423,61 @@ fn wrap_geotiff_fmt_round_trips_rgba_f32_f64_npy_and_16bit_png() {
     let bbox = [-10.0, 40.0, -9.0, 41.0];
     let opts = GeoTiffWriteOptions::default();
 
-    let f32_bytes: Vec<u8> = [1.0f32, 2.0, 3.0, f32::NAN].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let f32_bytes: Vec<u8> = [1.0f32, 2.0, 3.0, f32::NAN]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
 
     #[cfg(feature = "writer")]
     {
         // RawRgba -> GeoTIFF
         let rgba = Bytes::from([255u8, 0, 128, 255].repeat(4));
-        let tif_rgba = try_wrap_geotiff_fmt(rgba, GEOTIFF_CONTENT_TYPE, OutputFormat::RawRgba, 2, 2, bbox, 4326, true, opts).unwrap();
+        let tif_rgba = try_wrap_geotiff_fmt(
+            rgba,
+            GEOTIFF_CONTENT_TYPE,
+            OutputFormat::RawRgba,
+            2,
+            2,
+            bbox,
+            4326,
+            true,
+            opts,
+        )
+        .unwrap();
         assert!(tif_rgba.starts_with(b"II*\0"));
 
         // RawF32 -> GeoTIFF
-        let tif_f32 = try_wrap_geotiff_fmt(Bytes::from(f32_bytes.clone()), GEOTIFF_CONTENT_TYPE, OutputFormat::RawF32, 2, 2, bbox, 4326, true, opts).unwrap();
+        let tif_f32 = try_wrap_geotiff_fmt(
+            Bytes::from(f32_bytes.clone()),
+            GEOTIFF_CONTENT_TYPE,
+            OutputFormat::RawF32,
+            2,
+            2,
+            bbox,
+            4326,
+            true,
+            opts,
+        )
+        .unwrap();
         assert!(tif_f32.starts_with(b"II*\0"));
 
         // RawF64 -> GeoTIFF
-        let f64_bytes: Vec<u8> = [10.5f64, 20.5, 30.5, 40.5].iter().flat_map(|v| v.to_le_bytes()).collect();
-        let tif_f64 = try_wrap_geotiff_fmt(Bytes::from(f64_bytes), GEOTIFF_CONTENT_TYPE, OutputFormat::RawF64, 2, 2, bbox, 4326, false, opts).unwrap();
+        let f64_bytes: Vec<u8> = [10.5f64, 20.5, 30.5, 40.5]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let tif_f64 = try_wrap_geotiff_fmt(
+            Bytes::from(f64_bytes),
+            GEOTIFF_CONTENT_TYPE,
+            OutputFormat::RawF64,
+            2,
+            2,
+            bbox,
+            4326,
+            false,
+            opts,
+        )
+        .unwrap();
         assert!(tif_f64.starts_with(b"II*\0"));
 
         // Npy (f32) -> GeoTIFF
@@ -307,14 +485,39 @@ fn wrap_geotiff_fmt_round_trips_rgba_f32_f64_npy_and_16bit_png() {
         let mut npy = Vec::with_capacity(hdr.len() + f32_bytes.len());
         npy.extend_from_slice(&hdr);
         npy.extend_from_slice(&f32_bytes);
-        let tif_npy = try_wrap_geotiff_fmt(Bytes::from(npy), GEOTIFF_CONTENT_TYPE, OutputFormat::Npy, 2, 2, bbox, 4326, false, opts).unwrap();
+        let tif_npy = try_wrap_geotiff_fmt(
+            Bytes::from(npy),
+            GEOTIFF_CONTENT_TYPE,
+            OutputFormat::Npy,
+            2,
+            2,
+            bbox,
+            4326,
+            false,
+            opts,
+        )
+        .unwrap();
         assert!(tif_npy.starts_with(b"II*\0"));
     }
     let _ = f32_bytes;
 
     // RawF32 + image/png -> 16-bit PNG
-    let u16_f32: Vec<u8> = [0.0f32, 1000.0, 32768.0, 65535.0].iter().flat_map(|v| v.to_le_bytes()).collect();
-    let png16 = try_wrap_geotiff_fmt(Bytes::from(u16_f32), "image/png", OutputFormat::RawF32, 2, 2, bbox, 4326, false, opts).unwrap();
+    let u16_f32: Vec<u8> = [0.0f32, 1000.0, 32768.0, 65535.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let png16 = try_wrap_geotiff_fmt(
+        Bytes::from(u16_f32),
+        "image/png",
+        OutputFormat::RawF32,
+        2,
+        2,
+        bbox,
+        4326,
+        false,
+        opts,
+    )
+    .unwrap();
     assert!(png16.starts_with(b"\x89PNG"));
 
     // Npy + image/png with continuous alpha preserves intermediate 16-bit alpha (#1675)
@@ -328,18 +531,44 @@ fn wrap_geotiff_fmt_round_trips_rgba_f32_f64_npy_and_16bit_png() {
         Some(&alpha_1px),
         true,
     );
-    let png16_alpha = try_wrap_geotiff_fmt(npy_alpha, "image/png", OutputFormat::Npy, 1, 1, bbox, 4326, true, opts).unwrap();
-    let expected = crate::encode::png_of_16_bits_with_alpha(&[1234.0], 1, 1, 1, Some(&alpha_1px), true);
+    let png16_alpha = try_wrap_geotiff_fmt(
+        npy_alpha,
+        "image/png",
+        OutputFormat::Npy,
+        1,
+        1,
+        bbox,
+        4326,
+        true,
+        opts,
+    )
+    .unwrap();
+    let expected =
+        crate::encode::png_of_16_bits_with_alpha(&[1234.0], 1, 1, 1, Some(&alpha_1px), true);
     let binary = crate::encode::png_of_16_bits(&[1234.0], 1, 1, 1, true);
     assert!(png16_alpha.starts_with(b"\x89PNG"));
     assert_eq!(png16_alpha[24], 16, "16-bit PNG depth");
     assert_eq!(png16_alpha[25], 4, "Grayscale+Alpha color type");
     assert_eq!(png16_alpha, expected);
-    assert_ne!(png16_alpha, binary, "partial alpha must not binarize to 65535");
+    assert_ne!(
+        png16_alpha, binary,
+        "partial alpha must not binarize to 65535"
+    );
 
     // Npy + image/png with RawF32 fallback bytes still encodes a valid 16-bit PNG (not blank)
     let raw_fb: Vec<u8> = [1234.0f32].iter().flat_map(|v| v.to_le_bytes()).collect();
-    let png16_fb = try_wrap_geotiff_fmt(Bytes::from(raw_fb), "image/png", OutputFormat::Npy, 1, 1, bbox, 4326, true, opts).unwrap();
+    let png16_fb = try_wrap_geotiff_fmt(
+        Bytes::from(raw_fb),
+        "image/png",
+        OutputFormat::Npy,
+        1,
+        1,
+        bbox,
+        4326,
+        true,
+        opts,
+    )
+    .unwrap();
     assert_eq!(png16_fb, binary);
 
     // Unified npy_absent_fill single source of truth
@@ -350,7 +579,18 @@ fn wrap_geotiff_fmt_round_trips_rgba_f32_f64_npy_and_16bit_png() {
     // Non-GeoTIFF / non-RawF32 passes through untouched
     let raw_pass = Bytes::from_static(b"passthrough");
     assert_eq!(
-        try_wrap_geotiff_fmt(raw_pass.clone(), "image/webp", OutputFormat::Webp { quality: None }, 2, 2, bbox, 4326, false, opts).unwrap(),
+        try_wrap_geotiff_fmt(
+            raw_pass.clone(),
+            "image/webp",
+            OutputFormat::Webp { quality: None },
+            2,
+            2,
+            bbox,
+            4326,
+            false,
+            opts
+        )
+        .unwrap(),
         raw_pass
     );
 }
@@ -398,7 +638,15 @@ fn array_in_its_type_retypes_npy_and_geotiff_with_nodata_and_rounding() {
     let npy_bytes = Bytes::from(npy);
 
     // kind = None returns original bytes unchanged
-    assert_eq!(array_in_its_type(npy_bytes.clone(), None, true, GeoTiffWriteOptions::default()), npy_bytes);
+    assert_eq!(
+        array_in_its_type(
+            npy_bytes.clone(),
+            None,
+            true,
+            GeoTiffWriteOptions::default()
+        ),
+        npy_bytes
+    );
 
     // Retype float32 NPY (data + mask) -> uint8 with rounding and mask preservation
     let retyped = array_in_its_type_rounded(
@@ -428,7 +676,12 @@ fn array_in_its_type_retypes_npy_and_geotiff_with_nodata_and_rounding() {
             false,
             GeoTiffWriteOptions::default(),
         );
-        let tif_u16 = array_in_its_type(tif_f32, Some(SampleType::Uint16), false, GeoTiffWriteOptions::default());
+        let tif_u16 = array_in_its_type(
+            tif_f32,
+            Some(SampleType::Uint16),
+            false,
+            GeoTiffWriteOptions::default(),
+        );
         assert!(tif_u16.starts_with(b"II*\0"));
     }
 }

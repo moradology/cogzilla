@@ -138,7 +138,11 @@ async fn cog_reader_runs_over_composed_custom_bytestore_without_cogblockstore_im
         format!("{err}").contains("allowlist") || format!("{err:?}").contains("Forbidden"),
         "expected Forbidden error, got {err:?}"
     );
-    assert_eq!(custom.requests(), 0, "forbidden open must not hit custom store");
+    assert_eq!(
+        custom.requests(),
+        0,
+        "forbidden open must not hit custom store"
+    );
 
     // 2. Allowed URI opens and reads cleanly through CogReader + DatasetReader.
     let reader = CogReader::open(Arc::clone(&ctx), allowed_uri)
@@ -149,8 +153,8 @@ async fn cog_reader_runs_over_composed_custom_bytestore_without_cogblockstore_im
     assert_eq!(info.height, 64);
     assert_eq!(info.band_count, 1);
 
-    let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, 32, 32)
-        .expect("valid GeoBox");
+    let geobox =
+        GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, 32, 32).expect("valid GeoBox");
     let raster = reader
         .read(&geobox, &ReadOpts::default())
         .await

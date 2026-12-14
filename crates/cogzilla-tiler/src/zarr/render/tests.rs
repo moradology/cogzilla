@@ -85,7 +85,11 @@ async fn zarr_uint64_nearest_preview_npy_and_tif_are_bit_exact() {
 
         let (hdr, body) = parse_npy_header_and_body(&npy);
         assert!(hdr.contains("'descr': '<u8'"), "unexpected header: {hdr}");
-        let expected_shape = if return_mask { "(2, 2, 2)" } else { "(1, 2, 2)" };
+        let expected_shape = if return_mask {
+            "(2, 2, 2)"
+        } else {
+            "(1, 2, 2)"
+        };
         assert!(
             hdr.contains(expected_shape),
             "expected shape {expected_shape}, got {hdr}"
@@ -126,12 +130,9 @@ async fn zarr_uint64_nearest_preview_npy_and_tif_are_bit_exact() {
             let mask_ifd = ifd.mask_ifd.as_ref().expect("Uint64 internal mask IFD");
             let moff = mask_ifd.tile_offsets[0] as usize;
             let mlen = mask_ifd.tile_byte_counts[0] as usize;
-            let mask = cogzilla_codec::decode_mask_tile_rows(
-                &tif[moff..moff + mlen],
-                &mask_ifd.layout,
-                2,
-            )
-            .unwrap();
+            let mask =
+                cogzilla_codec::decode_mask_tile_rows(&tif[moff..moff + mlen], &mask_ifd.layout, 2)
+                    .unwrap();
             assert_eq!(mask, vec![0, 255, 255, 255]);
         } else {
             assert!(ifd.mask_ifd.is_none());
@@ -229,12 +230,8 @@ async fn zarr_int64_nearest_preview_npy_and_tif_are_bit_exact() {
     let mask_ifd = ifd.mask_ifd.as_ref().expect("Int64 internal mask IFD");
     let moff = mask_ifd.tile_offsets[0] as usize;
     let mlen = mask_ifd.tile_byte_counts[0] as usize;
-    let mask = cogzilla_codec::decode_mask_tile_rows(
-        &tif[moff..moff + mlen],
-        &mask_ifd.layout,
-        2,
-    )
-    .unwrap();
+    let mask = cogzilla_codec::decode_mask_tile_rows(&tif[moff..moff + mlen], &mask_ifd.layout, 2)
+        .unwrap();
     assert_eq!(mask, vec![0, 255, 255, 255]);
 }
 
@@ -261,7 +258,10 @@ fn zarr_exact_int64_dtype_guards_non_nearest_and_styled_requests() {
         resample: ResampleMode::Nearest,
         ..ZarrRenderOpts::default()
     };
-    assert_eq!(zarr_exact_int64_dtype(&meta, &nearest, &spec, &sel), Some(SampleType::Int64));
+    assert_eq!(
+        zarr_exact_int64_dtype(&meta, &nearest, &spec, &sel),
+        Some(SampleType::Int64)
+    );
 
     let bilinear = ZarrRenderOpts {
         resample: ResampleMode::Bilinear,
@@ -347,8 +347,8 @@ fn zarr_gpu_source_key_preserves_temporal_pinned_params_and_freshness_guard() {
 
     // Mutable Zarr stores lacking immutable snapshot / chunk-level freshness evidence
     // must return None so GPU renders bypass the persistent slab cache.
-    use std::sync::Arc;
     use crate::zarr::cache::{DataGeneration, RootObject, ZarrRootRevision, ZarrSourceRevision};
+    use std::sync::Arc;
     let non_immutable_revs = [
         ZarrSourceRevision::Virtual,
         ZarrSourceRevision::Root(ZarrRootRevision::Local {
@@ -451,8 +451,14 @@ fn zarr_gpu_source_key_preserves_temporal_pinned_params_and_freshness_guard() {
             &src,
         )
         .expect("immutable snapshot produces SlabKey");
-        assert_ne!(k_a, k_other_snap, "different snapshots must produce distinct SlabKeys");
-        assert_ne!(k_a, k_other_cfg, "different Icechunk configs must produce distinct SlabKeys");
+        assert_ne!(
+            k_a, k_other_snap,
+            "different snapshots must produce distinct SlabKeys"
+        );
+        assert_ne!(
+            k_a, k_other_cfg,
+            "different Icechunk configs must produce distinct SlabKeys"
+        );
         let k_b = make_zarr_slab_key(
             "s3://bucket/cube.zarr",
             &imm,
@@ -491,7 +497,10 @@ fn zarr_gpu_source_key_preserves_temporal_pinned_params_and_freshness_guard() {
             &src,
         )
         .expect("immutable snapshot produces MultiBandSlabKey");
-        assert_ne!(mb_a, mb_other_cfg, "different Icechunk configs must produce distinct MultiBandSlabKeys");
+        assert_ne!(
+            mb_a, mb_other_cfg,
+            "different Icechunk configs must produce distinct MultiBandSlabKeys"
+        );
         let mb_b = make_zarr_multiband_key(
             "s3://bucket/cube.zarr",
             &imm,
@@ -578,13 +587,20 @@ fn try_build_zarr_render_plan_handles_formats_epsg_and_complex_flag() {
     let single = try_build_zarr_render_plan(&opts, &spec, false, OutputFormat::Png, 3857).unwrap();
     assert!(matches!(
         single.style,
-        crate::plan::RenderStyle::SingleBand { band_1based: 1, rescale: (0.0, 255.0), .. }
+        crate::plan::RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 255.0),
+            ..
+        }
     ));
 
     let complex = try_build_zarr_render_plan(&opts, &spec, true, OutputFormat::Png, 4326).unwrap();
     assert!(matches!(
         complex.style,
-        crate::plan::RenderStyle::Complex { mode: ComplexMode::Amplitude, .. }
+        crate::plan::RenderStyle::Complex {
+            mode: ComplexMode::Amplitude,
+            ..
+        }
     ));
 
     // When both a point-wise expression and complex_mode are set, RenderStyle::ExprVm cannot
@@ -598,8 +614,7 @@ fn try_build_zarr_render_plan_handles_formats_epsg_and_complex_flag() {
         ..ZarrRenderSpec::default()
     };
     assert!(
-        try_build_zarr_render_plan(&opts_cm, &spec_expr, true, OutputFormat::Png, 3857)
-            .is_none()
+        try_build_zarr_render_plan(&opts_cm, &spec_expr, true, OutputFormat::Png, 3857).is_none()
     );
 
     // Spatial expressions (e.g. focal_mean) must NOT fall back to per-pixel render_rect

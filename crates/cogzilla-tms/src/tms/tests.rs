@@ -126,7 +126,10 @@ fn matrix_lookup_matches_string_scan_across_all_tms_and_out_of_range_zooms() {
     );
     assert_eq!(CUSTOM_TMS.matrix(35).map(|m| m.id), Some("35"));
     assert!(CUSTOM_TMS.matrix(34).is_none());
-    assert_eq!(CUSTOM_TMS.matrix_by_id("custom-a").map(|m| m.id), Some("custom-a"));
+    assert_eq!(
+        CUSTOM_TMS.matrix_by_id("custom-a").map(|m| m.id),
+        Some("custom-a")
+    );
 }
 
 #[test]
@@ -200,14 +203,18 @@ fn tiles_covering_wgs84_handles_normal_antimeridian_and_edge_cases() {
     let wm = TmsDef::by_id("WebMercatorQuad").unwrap();
 
     // Normal bbox around null island at z=2 (4x4): touches (1,1), (2,1), (1,2), (2,2)
-    let iter = wm.tiles_covering_wgs84([-10.0, -10.0, 10.0, 10.0], 2).unwrap();
+    let iter = wm
+        .tiles_covering_wgs84([-10.0, -10.0, 10.0, 10.0], 2)
+        .unwrap();
     assert_eq!(iter.size_hint(), (4, Some(4)));
     let tiles: Vec<(u32, u32)> = iter.collect();
     assert_eq!(tiles, vec![(1, 1), (2, 1), (1, 2), (2, 2)]);
 
     // Antimeridian crossing (RFC 7946 w > e) at z=4 (16x16):
     // Should ONLY yield columns 0 and 15 across rows 7..=8 (4 tiles, not 32!)
-    let am_iter = wm.tiles_covering_wgs84([170.0, -10.0, -170.0, 10.0], 4).unwrap();
+    let am_iter = wm
+        .tiles_covering_wgs84([170.0, -10.0, -170.0, 10.0], 4)
+        .unwrap();
     assert_eq!(am_iter.size_hint(), (4, Some(4)));
     let am_tiles: Vec<(u32, u32)> = am_iter.collect();
     assert_eq!(am_tiles, vec![(0, 7), (15, 7), (0, 8), (15, 8)]);
@@ -240,9 +247,18 @@ fn tiles_covering_wgs84_handles_normal_antimeridian_and_edge_cases() {
     assert!(polar_empty.is_empty());
 
     // Unknown zoom, inverted latitude, or NaN returns None
-    assert!(wm.tiles_covering_wgs84([-10.0, -10.0, 10.0, 10.0], 30).is_none());
-    assert!(wm.tiles_covering_wgs84([-10.0, 20.0, 10.0, 10.0], 2).is_none());
-    assert!(wm.tiles_covering_wgs84([f64::NAN, -10.0, 10.0, 10.0], 2).is_none());
+    assert!(
+        wm.tiles_covering_wgs84([-10.0, -10.0, 10.0, 10.0], 30)
+            .is_none()
+    );
+    assert!(
+        wm.tiles_covering_wgs84([-10.0, 20.0, 10.0, 10.0], 2)
+            .is_none()
+    );
+    assert!(
+        wm.tiles_covering_wgs84([f64::NAN, -10.0, 10.0, 10.0], 2)
+            .is_none()
+    );
 }
 
 #[test]
@@ -393,14 +409,25 @@ fn tile_bounds_buffer_tile_at_lonlat_and_zoom_range_for_cog() {
     // 1024x1024 @ 100 m/px in EPSG:3035 (~102.4 km square):
     // Verify a non-degenerate zoom range (`0 < min_z < max_z`) plus monotonicity across grids.
     let wm_range = wm.zoom_range_for_cog(&laea_crs, &affine, 1024, 1024, 4.0);
-    assert!(wm_range.0 > 0 && wm_range.0 < wm_range.1, "wm_range={wm_range:?}");
-    for tms_id in ["WebMercatorQuad", "WorldCRS84Quad", "EuropeanETRS89_LAEAQuad"] {
+    assert!(
+        wm_range.0 > 0 && wm_range.0 < wm_range.1,
+        "wm_range={wm_range:?}"
+    );
+    for tms_id in [
+        "WebMercatorQuad",
+        "WorldCRS84Quad",
+        "EuropeanETRS89_LAEAQuad",
+    ] {
         let tms = TmsDef::by_id(tms_id).unwrap();
         let (min_z, max_z) = tms.zoom_range_for_cog(&laea_crs, &affine, 1024, 1024, 4.0);
         assert!(min_z <= max_z, "{tms_id}: min_z={min_z} > max_z={max_z}");
     }
     // Halving pixel size (doubling resolution) must raise max_z by 1 on WebMercatorQuad.
-    let affine_2x = Affine2D { a: 50.0, e: -50.0, ..affine };
+    let affine_2x = Affine2D {
+        a: 50.0,
+        e: -50.0,
+        ..affine
+    };
     let wm_range_2x = wm.zoom_range_for_cog(&laea_crs, &affine_2x, 2048, 2048, 4.0);
     assert_eq!(wm_range_2x.1, wm_range.1 + 1);
 }

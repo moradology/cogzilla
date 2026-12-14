@@ -66,10 +66,7 @@ impl ZarrHierarchy {
     }
 
     /// Open a Zarr v3 hierarchy from already-fetched root `zarr.json` bytes.
-    pub async fn open_v3_from_bytes(
-        store: &dyn ZarrStore,
-        raw: &[u8],
-    ) -> Result<Self, ZarrError> {
+    pub async fn open_v3_from_bytes(store: &dyn ZarrStore, raw: &[u8]) -> Result<Self, ZarrError> {
         let root_val: Value = serde_json::from_slice(raw)?;
         Self::open_v3(store, &root_val).await
     }
@@ -111,7 +108,10 @@ impl ZarrHierarchy {
             validate_v2_group(&raw)?;
             let attrs = fetch_v2_attrs(store, "").await?;
             let mut nodes = BTreeMap::new();
-            nodes.insert(String::new(), ZarrNode::Group(GroupMeta { attributes: attrs }));
+            nodes.insert(
+                String::new(),
+                ZarrNode::Group(GroupMeta { attributes: attrs }),
+            );
             let unlistable_groups = walk_root_group(store, ZarrVersion::V2, &mut nodes).await?;
             let open_mode = if unlistable_groups.is_empty() {
                 OpenMode::V2Walked
@@ -182,7 +182,10 @@ impl ZarrHierarchy {
             });
         }
 
-        let root_attrs = root_val.get("attributes").map(object_map).unwrap_or_default();
+        let root_attrs = root_val
+            .get("attributes")
+            .map(object_map)
+            .unwrap_or_default();
         let mut nodes = BTreeMap::new();
         nodes.insert(
             String::new(),
@@ -294,7 +297,11 @@ impl ZarrHierarchy {
 
         let mut nodes = BTreeMap::new();
         for path in zgroups {
-            let attributes = zattrs.get(&path).copied().map(object_map).unwrap_or_default();
+            let attributes = zattrs
+                .get(&path)
+                .copied()
+                .map(object_map)
+                .unwrap_or_default();
             nodes.insert(path, ZarrNode::Group(GroupMeta { attributes }));
         }
         for (path, zarr_val) in zarrays {
@@ -466,8 +473,10 @@ impl ZarrHierarchy {
                         });
                     }
                     let attrs = val.get("attributes").map(object_map).unwrap_or_default();
-                    self.nodes
-                        .insert(group_norm.clone(), ZarrNode::Group(GroupMeta { attributes: attrs }));
+                    self.nodes.insert(
+                        group_norm.clone(),
+                        ZarrNode::Group(GroupMeta { attributes: attrs }),
+                    );
                     self.unlistable_groups.insert(group_norm.clone());
                 }
                 ZarrVersion::V2 => {
@@ -480,8 +489,10 @@ impl ZarrHierarchy {
                     charge_hierarchy_meta_bytes(&mut total_meta_bytes, raw.len())?;
                     validate_v2_group(&raw)?;
                     let attrs = fetch_v2_attrs(store, &group_norm).await?;
-                    self.nodes
-                        .insert(group_norm.clone(), ZarrNode::Group(GroupMeta { attributes: attrs }));
+                    self.nodes.insert(
+                        group_norm.clone(),
+                        ZarrNode::Group(GroupMeta { attributes: attrs }),
+                    );
                     self.unlistable_groups.insert(group_norm.clone());
                 }
             }
@@ -525,7 +536,11 @@ impl ZarrHierarchy {
             }
             _ => {}
         }
-        if let Some(gm_str) = var_meta.attributes.get("grid_mapping").and_then(Value::as_str) {
+        if let Some(gm_str) = var_meta
+            .attributes
+            .get("grid_mapping")
+            .and_then(Value::as_str)
+        {
             for gm_name in parse_grid_mapping_names(gm_str) {
                 if is_safe_relative_name(gm_name) {
                     candidates.insert(gm_name.to_string());
@@ -538,9 +553,8 @@ impl ZarrHierarchy {
         candidates.remove(var_name);
 
         let version = self.version;
-        let max_siblings = MAX_PROBE_SIBLINGS.min(
-            MAX_HIERARCHY_NODES.saturating_sub(self.nodes.len().saturating_add(1)),
-        );
+        let max_siblings = MAX_PROBE_SIBLINGS
+            .min(MAX_HIERARCHY_NODES.saturating_sub(self.nodes.len().saturating_add(1)));
         let sibling_paths: Vec<String> = candidates
             .into_iter()
             .map(|name| join_group_child(&group_norm, &name))
@@ -599,9 +613,9 @@ fn is_safe_relative_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
-        && !name.chars().any(|c| {
-            matches!(c, '/' | '\\' | '?' | '#' | '%') || c.is_control()
-        })
+        && !name
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | '?' | '#' | '%') || c.is_control())
 }
 
 fn is_safe_relative_path(path: &str) -> bool {
@@ -659,8 +673,13 @@ async fn probe_array_meta(
             };
             let zattrs_key = format!("{array_path}/.zattrs");
             let zattrs = store.get(&zattrs_key).await?;
-            let bytes = raw.len().saturating_add(zattrs.as_ref().map_or(0, Vec::len));
-            Ok(Some((ArrayMeta::from_v2_listed(&raw, zattrs.as_deref())?, bytes)))
+            let bytes = raw
+                .len()
+                .saturating_add(zattrs.as_ref().map_or(0, Vec::len));
+            Ok(Some((
+                ArrayMeta::from_v2_listed(&raw, zattrs.as_deref())?,
+                bytes,
+            )))
         }
     }
 }
@@ -786,8 +805,16 @@ impl<'a> GroupView<'a> {
                 || (meta.rank() == 2
                     && matches!(
                         name,
-                        "lat" | "LAT" | "latitude" | "LATITUDE" | "lon" | "LON" | "longitude"
-                            | "LONGITUDE" | "nav_lat" | "nav_lon"
+                        "lat"
+                            | "LAT"
+                            | "latitude"
+                            | "LATITUDE"
+                            | "lon"
+                            | "LON"
+                            | "longitude"
+                            | "LONGITUDE"
+                            | "nav_lat"
+                            | "nav_lon"
                     ))
         };
         let mut candidates = Vec::new();
@@ -1087,7 +1114,10 @@ impl ZarrStore for MemoryStore {
                 if s > e || e > all.len() {
                     Err(ZarrError::Io {
                         key: norm,
-                        message: format!("range {start}..{end} out of bounds for len {}", all.len()),
+                        message: format!(
+                            "range {start}..{end} out of bounds for len {}",
+                            all.len()
+                        ),
                     })
                 } else {
                     self.bytes_read.fetch_add(e - s, Ordering::Relaxed);
@@ -1594,7 +1624,9 @@ impl ZarrStore for FsStore {
                 let mut f = std::fs::File::open(&path).map_err(|e| fs_io_err(&uri_owned, e))?;
                 let mut out = Vec::with_capacity(validated.len());
                 for (offset, len_usize) in validated {
-                    out.push(Some(read_fs_exact_at(&mut f, &uri_owned, offset, len_usize)?));
+                    out.push(Some(read_fs_exact_at(
+                        &mut f, &uri_owned, offset, len_usize,
+                    )?));
                 }
                 Ok(out)
             })

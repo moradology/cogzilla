@@ -35,14 +35,11 @@ fn server_limits_parses_max_connections_env() {
     let default = ServerLimits::from_lookup(&|_| None);
     assert_eq!(default.max_connections, DEFAULT_MAX_CONNECTIONS);
 
-    let custom = ServerLimits::from_lookup(&|k| {
-        (k == MAX_CONNECTIONS_ENV).then(|| "512".to_string())
-    });
+    let custom =
+        ServerLimits::from_lookup(&|k| (k == MAX_CONNECTIONS_ENV).then(|| "512".to_string()));
     assert_eq!(custom.max_connections, 512);
 
-    let zero = ServerLimits::from_lookup(&|k| {
-        (k == MAX_CONNECTIONS_ENV).then(|| "0".to_string())
-    });
+    let zero = ServerLimits::from_lookup(&|k| (k == MAX_CONNECTIONS_ENV).then(|| "0".to_string()));
     assert_eq!(zero.max_connections, DEFAULT_MAX_CONNECTIONS);
 
     let invalid = ServerLimits::from_lookup(&|k| {
@@ -68,7 +65,10 @@ fn response_write_timeout_accepts_positive_seconds() {
 fn server_limits_default_matches_constants() {
     let limits = ServerLimits::default();
     assert_eq!(limits.header_read_timeout, DEFAULT_HEADER_READ_TIMEOUT);
-    assert_eq!(limits.h2_keep_alive_interval, DEFAULT_H2_KEEP_ALIVE_INTERVAL);
+    assert_eq!(
+        limits.h2_keep_alive_interval,
+        DEFAULT_H2_KEEP_ALIVE_INTERVAL
+    );
     assert_eq!(limits.h2_keep_alive_timeout, DEFAULT_H2_KEEP_ALIVE_TIMEOUT);
     assert_eq!(
         limits.h2_max_concurrent_streams,
@@ -79,29 +79,24 @@ fn server_limits_default_matches_constants() {
 
 #[test]
 fn server_limits_from_lookup_trims_whitespace_and_rejects_edge_cases() {
-    let trimmed = ServerLimits::from_lookup(&|k| {
-        (k == MAX_CONNECTIONS_ENV).then(|| "  256 \n".to_string())
-    });
+    let trimmed =
+        ServerLimits::from_lookup(&|k| (k == MAX_CONNECTIONS_ENV).then(|| "  256 \n".to_string()));
     assert_eq!(trimmed.max_connections, 256);
 
-    let one = ServerLimits::from_lookup(&|k| {
-        (k == MAX_CONNECTIONS_ENV).then(|| "1".to_string())
-    });
+    let one = ServerLimits::from_lookup(&|k| (k == MAX_CONNECTIONS_ENV).then(|| "1".to_string()));
     assert_eq!(one.max_connections, 1);
 
     for bad in ["", "   ", "-5", "12.5", "99999999999999999999999999999"] {
-        let parsed = ServerLimits::from_lookup(&|k| {
-            (k == MAX_CONNECTIONS_ENV).then(|| bad.to_string())
-        });
+        let parsed =
+            ServerLimits::from_lookup(&|k| (k == MAX_CONNECTIONS_ENV).then(|| bad.to_string()));
         assert_eq!(
             parsed.max_connections, DEFAULT_MAX_CONNECTIONS,
             "input: {bad:?}"
         );
     }
 
-    let unrelated = ServerLimits::from_lookup(&|k| {
-        (k == "COGZILLA_OTHER_SETTING").then(|| "99".to_string())
-    });
+    let unrelated =
+        ServerLimits::from_lookup(&|k| (k == "COGZILLA_OTHER_SETTING").then(|| "99".to_string()));
     assert_eq!(unrelated, ServerLimits::default());
 }
 
@@ -194,7 +189,10 @@ async fn serve_listener_drops_silent_connection_after_header_read_timeout() {
     let read_res = tokio::time::timeout(Duration::from_secs(2), silent.read(&mut buf))
         .await
         .expect("silent connection should be closed promptly");
-    assert!(matches!(read_res, Ok(0) | Err(_)), "unexpected read: {read_res:?}");
+    assert!(
+        matches!(read_res, Ok(0) | Err(_)),
+        "unexpected read: {read_res:?}"
+    );
 
     // Server remains healthy for normal requests.
     let resp = reqwest::Client::new()
@@ -244,7 +242,10 @@ async fn serve_listener_wakes_silent_connection_on_shutdown() {
     let read_res = tokio::time::timeout(Duration::from_secs(2), silent.read(&mut buf))
         .await
         .expect("silent peer should observe EOF after shutdown");
-    assert!(matches!(read_res, Ok(0) | Err(_)), "unexpected read: {read_res:?}");
+    assert!(
+        matches!(read_res, Ok(0) | Err(_)),
+        "unexpected read: {read_res:?}"
+    );
 }
 
 #[tokio::test]

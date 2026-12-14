@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
+use crate::vector_grid::{ContourGrid, ScalarGridValues};
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
-use cogzilla_proj::{CrsModel, TileCoord};
 use cogzilla_kernel::vector::mvt::DEFAULT_EXTENT as DEFAULT_MVT_EXTENT;
-use crate::vector_grid::{ContourGrid, ScalarGridValues};
+use cogzilla_proj::{CrsModel, TileCoord};
 
 /// Default MVT clip buffer, in tile extent units (the `isoline` layer default).
 const DEFAULT_MVT_BUFFER: i32 = cogzilla_kernel::vector::mvt::DEFAULT_BUFFER as i32;
@@ -15,12 +15,12 @@ use cogzilla_tms::TmsDef;
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
-use crate::plan::RenderStyle;
 use crate::error::TilerError;
 use crate::geo::{
     bbox_to_wgs84, normalize_render_bbox, reproject_wgs84_bounds, tile_intersects_cog_with_ortho,
 };
 use crate::ortho::OrthoOptions;
+use crate::plan::RenderStyle;
 pub use crate::vector::VectorTileFormat;
 use crate::vector::{
     ContourExtractSpec, VectorExtractMode, expanded_corner_bbox,
@@ -123,7 +123,12 @@ pub fn build_vector_tile_plan(
             let stb = tms_def
                 .tile_bounds(coord.z, coord.x, coord.y, actual_px_buf, base_ts)
                 .unwrap_or(unbuffered_tb);
-            (stb, mvt_buf, n_cells.saturating_add(2 * pad_cells), actual_px_buf)
+            (
+                stb,
+                mvt_buf,
+                n_cells.saturating_add(2 * pad_cells),
+                actual_px_buf,
+            )
         }
         VectorTileFormat::GeoJson => {
             let stb = tms_def
@@ -251,7 +256,16 @@ pub fn encode_pixel_center_contours_values(
     spec: &ContourExtractSpec,
     fmt: VectorTileFormat,
 ) -> Result<(Bytes, &'static str), TilerError> {
-    encode_pixel_center_values(dst_bbox, dst_crs, out_w, out_h, values.into(), mode, spec, fmt)
+    encode_pixel_center_values(
+        dst_bbox,
+        dst_crs,
+        out_w,
+        out_h,
+        values.into(),
+        mode,
+        spec,
+        fmt,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -265,22 +279,11 @@ fn encode_pixel_center_values(
     spec: &ContourExtractSpec,
     fmt: VectorTileFormat,
 ) -> Result<(Bytes, &'static str), TilerError> {
-    let grid = ContourGrid::from_pixel_centers_values(
-        dst_bbox,
-        out_w as usize,
-        out_h as usize,
-        values,
-    )
-    .map_err(TilerError::BadRequest)?;
+    let grid =
+        ContourGrid::from_pixel_centers_values(dst_bbox, out_w as usize, out_h as usize, values)
+            .map_err(TilerError::BadRequest)?;
     let bytes = crate::vector::encode_vector_grid_bytes(
-        &grid,
-        dst_bbox,
-        dst_crs,
-        dst_crs,
-        mode,
-        spec,
-        0,
-        fmt,
+        &grid, dst_bbox, dst_crs, dst_crs, mode, spec, 0, fmt,
     )?;
     Ok((Bytes::from(bytes), fmt.content_type()))
 }
@@ -314,8 +317,7 @@ pub fn decode_scalar_f32_bytes(
     out_h: u32,
     label: &str,
 ) -> Result<Vec<f64>, TilerError> {
-    decode_scalar_f32_vec(raw, out_w, out_h, label)
-        .map(|v| v.into_iter().map(f64::from).collect())
+    decode_scalar_f32_vec(raw, out_w, out_h, label).map(|v| v.into_iter().map(f64::from).collect())
 }
 
 /// Resolve both WGS84 and destination-CRS bounding boxes for a contour extraction request.
@@ -343,8 +345,13 @@ pub fn resolve_contour_wgs_and_dst_bbox(
             reproject_wgs84_bounds(wgs, dst_crs)?
         } else {
             in_crs
-                .transformer_to(dst_crs).bounds(cogzilla_proj::Bounds::from_array(raw_bbox)).ok().map(cogzilla_proj::Bounds::to_array)
-                .ok_or_else(|| TilerError::BadRequest("bounds could not be projected to target CRS".into()))?
+                .transformer_to(dst_crs)
+                .bounds(cogzilla_proj::Bounds::from_array(raw_bbox))
+                .ok()
+                .map(cogzilla_proj::Bounds::to_array)
+                .ok_or_else(|| {
+                    TilerError::BadRequest("bounds could not be projected to target CRS".into())
+                })?
         };
         Ok((wgs, dst_b))
     } else {

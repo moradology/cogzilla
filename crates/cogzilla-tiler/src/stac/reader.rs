@@ -20,8 +20,8 @@ use crate::cog_reader::raster_buffer_to_statistics;
 use crate::error::TilerError;
 use crate::multi_cog::MultiCogReader;
 use crate::plan::{
-    BandSelection, DatasetInfo, EncodedOutput, PointOpts,
-    PointResult, ReadOpts, RenderPath, RenderPlan, RenderStyle,
+    BandSelection, DatasetInfo, EncodedOutput, PointOpts, PointResult, ReadOpts, RenderPath,
+    RenderPlan, RenderStyle,
 };
 #[cfg(feature = "zonal")]
 use crate::plan::{DatasetStatistics, DatasetStatsOpts};
@@ -31,23 +31,25 @@ use crate::stac::assets::{
     open_multi_epoch_assets, open_stac_assets,
 };
 use crate::stac::item::{
-    AssetSpec, EpochFootprintMode, MultiEpochPlan, StacItem, load_stac_epochs,
-    load_stac_item, plan_multi_epoch_stac,
+    AssetSpec, EpochFootprintMode, MultiEpochPlan, StacItem, load_stac_epochs, load_stac_item,
+    plan_multi_epoch_stac,
 };
 use crate::stac::multi_asset::read_mixed_raster_geobox;
 use crate::stac::server_helpers::expression_parts;
-use cogzilla_io::ByteStore;
-#[cfg(feature = "zarr")]
-use crate::zarr::query_zarr_point_value;
 #[cfg(all(feature = "zarr", feature = "zonal"))]
 use crate::zarr::compute_zarr_asset_stats_typed;
+#[cfg(feature = "zarr")]
+use crate::zarr::query_zarr_point_value;
+use cogzilla_io::ByteStore;
 
 fn asset_dataset_info<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
     ctx: &Arc<TilerContext<S>>,
     asset: &StacRasterAsset<Z>,
 ) -> DatasetInfo {
     match asset {
-        StacRasterAsset::Cog(cog) => CogReader::from_opened(Arc::clone(ctx), Arc::clone(cog)).info(),
+        StacRasterAsset::Cog(cog) => {
+            CogReader::from_opened(Arc::clone(ctx), Arc::clone(cog)).info()
+        }
         #[cfg(feature = "zarr")]
         StacRasterAsset::Zarr(z) => z.dataset_info(),
         #[cfg(not(feature = "zarr"))]
@@ -127,16 +129,24 @@ fn combine_asset_infos(
         }
         bounds = Some(match (bounds, mode) {
             (None, _) => ab,
-            (Some(cur), EpochFootprintMode::Union) => {
-                [cur[0].min(ab[0]), cur[1].min(ab[1]), cur[2].max(ab[2]), cur[3].max(ab[3])]
-            }
-            (Some(cur), EpochFootprintMode::Intersection) => {
-                [cur[0].max(ab[0]), cur[1].max(ab[1]), cur[2].min(ab[2]), cur[3].min(ab[3])]
-            }
+            (Some(cur), EpochFootprintMode::Union) => [
+                cur[0].min(ab[0]),
+                cur[1].min(ab[1]),
+                cur[2].max(ab[2]),
+                cur[3].max(ab[3]),
+            ],
+            (Some(cur), EpochFootprintMode::Intersection) => [
+                cur[0].max(ab[0]),
+                cur[1].max(ab[1]),
+                cur[2].min(ab[2]),
+                cur[3].min(ab[3]),
+            ],
         });
     }
 
-    let bounds_wgs84 = bounds.or(fallback_bbox).unwrap_or([-180.0, -90.0, 180.0, 90.0]);
+    let bounds_wgs84 = bounds
+        .or(fallback_bbox)
+        .unwrap_or([-180.0, -90.0, 180.0, 90.0]);
     match first_info {
         Some(base) => DatasetInfo {
             bounds_wgs84,
@@ -199,12 +209,20 @@ async fn sample_assets_point_values<S: CogBlockStore, Z: ByteStore>(
                     let pr = CogReader::from_opened(ctx, Arc::clone(cog))
                         .point(lon, lat, &opts)
                         .await?;
-                    Ok::<_, TilerError>(pr.values.get((band_1based - 1) as usize).copied().flatten())
+                    Ok::<_, TilerError>(
+                        pr.values.get((band_1based - 1) as usize).copied().flatten(),
+                    )
                 }
                 #[cfg(feature = "zarr")]
                 StacRasterAsset::Zarr(z) => {
                     let pr = query_zarr_point_value(
-                        z, lon, lat, lon, lat, opts.unscale, opts.nodata_override,
+                        z,
+                        lon,
+                        lat,
+                        lon,
+                        lat,
+                        opts.unscale,
+                        opts.nodata_override,
                     )
                     .await?;
                     Ok::<_, TilerError>(pr.values.first().copied().flatten())
@@ -252,7 +270,15 @@ impl<S: CogBlockStore, Z: ByteStore> StacReader<S, Z> {
         slot_bands: Option<Vec<u16>>,
         rewritten_expr: Option<String>,
     ) -> Self {
-        Self { ctx, item, asset_names, assets, slot_bands, rewritten_expr, default_nodata: None }
+        Self {
+            ctx,
+            item,
+            asset_names,
+            assets,
+            slot_bands,
+            rewritten_expr,
+            default_nodata: None,
+        }
     }
 
     /// Nodata applied to `read`/`render`/`point`/`statistics` calls whose options leave
@@ -303,12 +329,20 @@ impl<S: CogBlockStore, Z: ByteStore> StacReader<S, Z> {
             async move {
                 match asset {
                     StacRasterAsset::Cog(cog) => {
-                        CogReader::from_opened(ctx, cog).point(lon, lat, &opts).await
+                        CogReader::from_opened(ctx, cog)
+                            .point(lon, lat, &opts)
+                            .await
                     }
                     #[cfg(feature = "zarr")]
                     StacRasterAsset::Zarr(z) => {
                         query_zarr_point_value(
-                            &z, lon, lat, lon, lat, opts.unscale, opts.nodata_override,
+                            &z,
+                            lon,
+                            lat,
+                            lon,
+                            lat,
+                            opts.unscale,
+                            opts.nodata_override,
                         )
                         .await
                     }
@@ -366,7 +400,14 @@ impl<S: CogBlockStore> StacReader<S, S> {
     ) -> Result<Self, TilerError> {
         let (asset_names, assets, rewritten_expr) =
             open_stac_assets(&ctx, &item, requested_assets, opts).await?;
-        Ok(Self::from_opened(ctx, item, asset_names, assets, slot_bands, rewritten_expr))
+        Ok(Self::from_opened(
+            ctx,
+            item,
+            asset_names,
+            assets,
+            slot_bands,
+            rewritten_expr,
+        ))
     }
 }
 
@@ -377,7 +418,13 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
 
     fn info(&self) -> DatasetInfo {
         let poly = self.assets.as_polymorphic();
-        compute_assets_info(&self.ctx, &poly, &self.asset_names, self.item.bbox, EpochFootprintMode::Union)
+        compute_assets_info(
+            &self.ctx,
+            &poly,
+            &self.asset_names,
+            self.item.bbox,
+            EpochFootprintMode::Union,
+        )
     }
 
     fn try_info(&self) -> Result<DatasetInfo, TilerError> {
@@ -411,7 +458,15 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
                     .await;
             }
             let poly = assets.as_polymorphic();
-            read_mixed_raster_geobox(&ctx, &poly, slot_bands.as_deref(), &asset_names, &geobox, &opts).await
+            read_mixed_raster_geobox(
+                &ctx,
+                &poly,
+                slot_bands.as_deref(),
+                &asset_names,
+                &geobox,
+                &opts,
+            )
+            .await
         }
     }
 
@@ -450,13 +505,8 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
                         .await;
                 }
                 if poly.len() > 1 && poly.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) {
-                    let cogs = poly
-                        .iter()
-                        .filter_map(|a| a.as_cog().cloned())
-                        .collect();
-                    return MultiCogReader::new(ctx, cogs)
-                        .render(&geobox, &plan)
-                        .await;
+                    let cogs = poly.iter().filter_map(|a| a.as_cog().cloned()).collect();
+                    return MultiCogReader::new(ctx, cogs).render(&geobox, &plan).await;
                 }
             }
 
@@ -536,21 +586,22 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
                                 | SampleType::Int64
                                 | SampleType::Float64
                         );
-                    let raw = crate::bbox::mixed_grid::render_asset_slots_bbox_with_ortho_and_affine(
-                        &ctx,
-                        &poly,
-                        &crate::bbox::BboxRenderRequest {
-                            format: if use_wide_f64 {
-                                cogzilla_kernel::OutputFormat::RawF64
-                            } else {
-                                cogzilla_kernel::OutputFormat::RawF32
+                    let raw =
+                        crate::bbox::mixed_grid::render_asset_slots_bbox_with_ortho_and_affine(
+                            &ctx,
+                            &poly,
+                            &crate::bbox::BboxRenderRequest {
+                                format: if use_wide_f64 {
+                                    cogzilla_kernel::OutputFormat::RawF64
+                                } else {
+                                    cogzilla_kernel::OutputFormat::RawF32
+                                },
+                                ..base_req
                             },
-                            ..base_req
-                        },
-                        slot_bands.as_deref(),
-                        dst_affine,
-                    )
-                    .await?;
+                            slot_bands.as_deref(),
+                            dst_affine,
+                        )
+                        .await?;
                     let nodata = if plan.unscale {
                         None
                     } else {
@@ -666,8 +717,13 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
         }
         async move {
             let values =
-                sample_assets_point_values(&ctx, &poly, slot_bands.as_deref(), lon, lat, &opts).await?;
-            Ok(PointResult { coordinates: [lon, lat], values, band_names: names })
+                sample_assets_point_values(&ctx, &poly, slot_bands.as_deref(), lon, lat, &opts)
+                    .await?;
+            Ok(PointResult {
+                coordinates: [lon, lat],
+                values,
+                band_names: names,
+            })
         }
     }
 
@@ -688,10 +744,15 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
         async move {
             let mut stats = DatasetStatistics::new();
             for (idx, asset) in poly.iter().enumerate() {
-                let name = names.get(idx).cloned().unwrap_or_else(|| format!("b{}", idx + 1));
+                let name = names
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| format!("b{}", idx + 1));
                 let sub = match asset {
                     StacRasterAsset::Cog(cog) => {
-                        CogReader::from_opened(Arc::clone(&ctx), Arc::clone(cog)).statistics(&opts).await?
+                        CogReader::from_opened(Arc::clone(&ctx), Arc::clone(cog))
+                            .statistics(&opts)
+                            .await?
                     }
                     #[cfg(feature = "zarr")]
                     StacRasterAsset::Zarr(z) => {
@@ -794,14 +855,22 @@ impl<S: CogBlockStore> StacMultiEpochReader<S> {
             nodata,
             asset_as_band,
         } = *opts;
-        let plan = plan_multi_epoch_stac(&items, asset_specs, asset_bidx_by_name, expr_raw, top_bidx)?;
+        let plan =
+            plan_multi_epoch_stac(&items, asset_specs, asset_bidx_by_name, expr_raw, top_bidx)?;
         let resolved = open_multi_epoch_assets(&ctx, &items, &plan, None, None, nodata).await?;
         let pre_assets = resolved.into_raster_assets();
         let slot_epochs = multi_epoch_slot_epochs(&plan, &pre_assets, asset_as_band);
         let (assets, slot_bands, rewritten_expr, slot_descriptions) =
             finalize_multi_epoch_expr(&items, &plan, pre_assets, expr_raw, asset_as_band)?;
         Ok(Self {
-            ctx, items, plan, assets, slot_bands, slot_epochs, rewritten_expr, slot_descriptions,
+            ctx,
+            items,
+            plan,
+            assets,
+            slot_bands,
+            slot_epochs,
+            rewritten_expr,
+            slot_descriptions,
         })
     }
 
@@ -851,7 +920,10 @@ impl<S: CogBlockStore> DatasetReader for StacMultiEpochReader<S> {
             self.plan.footprint_mode,
             &crate::ortho::OrthoOptions::default(),
         )?;
-        Ok(apply_multi_epoch_expr_info(info, self.rewritten_expr.as_deref()))
+        Ok(apply_multi_epoch_expr_info(
+            info,
+            self.rewritten_expr.as_deref(),
+        ))
     }
 
     fn read(
@@ -869,7 +941,15 @@ impl<S: CogBlockStore> DatasetReader for StacMultiEpochReader<S> {
         let mut opts = opts.clone();
         async move {
             apply_rewritten_expr_selection(rewritten_expr.as_deref(), &mut opts.bands)?;
-            read_mixed_raster_geobox(&ctx, &assets, slot_bands.as_deref(), &slot_descriptions, &geobox, &opts).await
+            read_mixed_raster_geobox(
+                &ctx,
+                &assets,
+                slot_bands.as_deref(),
+                &slot_descriptions,
+                &geobox,
+                &opts,
+            )
+            .await
         }
     }
 
@@ -902,7 +982,8 @@ impl<S: CogBlockStore> DatasetReader for StacMultiEpochReader<S> {
         let opts = opts.clone();
         async move {
             let slot_vals =
-                sample_assets_point_values(&ctx, &assets, slot_bands.as_deref(), lon, lat, &opts).await?;
+                sample_assets_point_values(&ctx, &assets, slot_bands.as_deref(), lon, lat, &opts)
+                    .await?;
             if let Some(ref expr_str) = rewritten_expr {
                 let mut expr_vals = Vec::new();
                 let mut expr_names = Vec::new();
@@ -921,13 +1002,24 @@ impl<S: CogBlockStore> DatasetReader for StacMultiEpochReader<S> {
                             }
                         }
                     }
-                    let out_v = all_valid.then(|| prog.eval(&b_vals)).filter(|r| r.is_finite()).map(f64::from);
+                    let out_v = all_valid
+                        .then(|| prog.eval(&b_vals))
+                        .filter(|r| r.is_finite())
+                        .map(f64::from);
                     expr_vals.push(out_v);
                     expr_names.push(format!("b{}", ei + 1));
                 }
-                return Ok(PointResult { coordinates: [lon, lat], values: expr_vals, band_names: expr_names });
+                return Ok(PointResult {
+                    coordinates: [lon, lat],
+                    values: expr_vals,
+                    band_names: expr_names,
+                });
             }
-            Ok(PointResult { coordinates: [lon, lat], values: slot_vals, band_names: names })
+            Ok(PointResult {
+                coordinates: [lon, lat],
+                values: slot_vals,
+                band_names: names,
+            })
         }
     }
 
@@ -956,7 +1048,12 @@ impl<S: CogBlockStore> DatasetReader for StacMultiEpochReader<S> {
             };
             apply_rewritten_expr_selection(rewritten_expr.as_deref(), &mut read_opts.bands)?;
             let buf = read_mixed_raster_geobox(
-                &ctx, &assets, slot_bands.as_deref(), &slot_descriptions, &geobox, &read_opts,
+                &ctx,
+                &assets,
+                slot_bands.as_deref(),
+                &slot_descriptions,
+                &geobox,
+                &read_opts,
             )
             .await?;
             Ok(raster_buffer_to_statistics(&buf, &opts.stats))

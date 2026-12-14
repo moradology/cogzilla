@@ -1,7 +1,7 @@
 use super::*;
+use crate::ExprProgram;
 use cogzilla_catalog::{InMemoryCatalog, SceneEntry};
 use cogzilla_io::MemoryByteStore;
-use crate::ExprProgram;
 
 use serde_json::json;
 
@@ -74,13 +74,7 @@ fn make_f64_cog(
         .build_f64_planes(planes)
 }
 
-fn make_u8_cog(
-    planes: &[Vec<u8>],
-    w: u32,
-    h: u32,
-    bbox: [f64; 4],
-    nodata: Option<u8>,
-) -> Vec<u8> {
+fn make_u8_cog(planes: &[Vec<u8>], w: u32, h: u32, bbox: [f64; 4], nodata: Option<u8>) -> Vec<u8> {
     cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
         .bounds(bbox)
         .nodata(nodata.map(f64::from))
@@ -239,7 +233,10 @@ async fn bbox_composite_empty_scenes_and_all_unreadable_return_errors() {
     // Opened scene rendering OutOfBounds succeeds cleanly across all 4 composite arms.
     let store_oob = MemoryByteStore::new();
     let oob_uri = "mem://composite_ops_oob_scene.tif";
-    store_oob.insert(oob_uri, make_f32_cog(&[vec![5.0; 16]], 4, 4, [0.0, 0.0, 2.0, 2.0], None));
+    store_oob.insert(
+        oob_uri,
+        make_f32_cog(&[vec![5.0; 16]], 4, 4, [0.0, 0.0, 2.0, 2.0], None),
+    );
     let tiler_oob = TilerContext::new(store_oob, 4 * 1024 * 1024);
     let oob_scenes = vec![vec![oob_uri.to_string()], vec![oob_uri.to_string()]];
     for (sel, fmt) in [
@@ -249,22 +246,51 @@ async fn bbox_composite_empty_scenes_and_all_unreadable_return_errors() {
         (Selection::First, OutputFormat::RawRgba),
     ] {
         let (out, used, failed) = render_mosaic_scenes_bbox_composite(
-            &tiler_oob, &oob_scenes, [50.0, 50.0, 52.0, 52.0], &CrsModel::WGS84,
-            2, 2, None, &default_bbox_opts(sel), fmt, "application/octet-stream",
-            |_, _| Ok(single_band_style()), |_, _, _| fmt, |_, _| {}, |_, _| Ok(None),
-            |_| ResampleMode::Nearest, simple_paint_fn, |b, _, _| b,
+            &tiler_oob,
+            &oob_scenes,
+            [50.0, 50.0, 52.0, 52.0],
+            &CrsModel::WGS84,
+            2,
+            2,
+            None,
+            &default_bbox_opts(sel),
+            fmt,
+            "application/octet-stream",
+            |_, _| Ok(single_band_style()),
+            |_, _, _| fmt,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            simple_paint_fn,
+            |b, _, _| b,
         )
         .await
         .unwrap();
         assert!(!out.is_empty() && used.is_empty() && failed.is_empty());
 
         // A fetch failure is not hidden by another scene missing the bbox.
-        let with_missing = vec![vec![oob_uri.to_string()], vec!["mem://gone.tif".to_string()]];
+        let with_missing = vec![
+            vec![oob_uri.to_string()],
+            vec!["mem://gone.tif".to_string()],
+        ];
         let err = render_mosaic_scenes_bbox_composite(
-            &tiler_oob, &with_missing, [50.0, 50.0, 52.0, 52.0], &CrsModel::WGS84,
-            2, 2, None, &default_bbox_opts(sel), fmt, "application/octet-stream",
-            |_, _| Ok(single_band_style()), |_, _, _| fmt, |_, _| {}, |_, _| Ok(None),
-            |_| ResampleMode::Nearest, simple_paint_fn, |b, _, _| b,
+            &tiler_oob,
+            &with_missing,
+            [50.0, 50.0, 52.0, 52.0],
+            &CrsModel::WGS84,
+            2,
+            2,
+            None,
+            &default_bbox_opts(sel),
+            fmt,
+            "application/octet-stream",
+            |_, _| Ok(single_band_style()),
+            |_, _, _| fmt,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            simple_paint_fn,
+            |b, _, _| b,
         )
         .await
         .unwrap_err();
@@ -911,10 +937,7 @@ async fn bbox_composite_by_last_band_auto_promotes_and_selects_highest() {
 
     let vals = decode_f32_le(&raw);
     assert_eq!(vals.len(), 8, "quality band must be dropped from output");
-    let expected_grid: [[f32; 4]; 2] = [
-        [100.0, 11.0, 102.0, 13.0],
-        [20.0, 21.0, 112.0, 113.0],
-    ];
+    let expected_grid: [[f32; 4]; 2] = [[100.0, 11.0, 102.0, 13.0], [20.0, 21.0, 112.0, 113.0]];
     for (y, row) in expected_grid.iter().enumerate() {
         for (x, &expected) in row.iter().enumerate() {
             assert!(
@@ -934,7 +957,13 @@ async fn resolve_mosaic_stats_bands_expr_bidx_bounds_and_descriptions() {
     let u2 = "mem://composite_ops_resolve_bands_2.tif";
     store.insert(
         u1,
-        make_f32_cog(&[vec![1.0; 4], vec![2.0; 4], vec![3.0; 4]], 2, 2, bbox, None),
+        make_f32_cog(
+            &[vec![1.0; 4], vec![2.0; 4], vec![3.0; 4]],
+            2,
+            2,
+            bbox,
+            None,
+        ),
     );
     store.insert(u2, make_f32_cog(&[vec![4.0; 4]], 2, 2, bbox, None));
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
@@ -1016,12 +1045,8 @@ async fn resolve_mosaic_stats_bands_expr_bidx_bounds_and_descriptions() {
     let mut opts_expr = default_stats_opts(Selection::First);
     opts_expr.expr_raw = Some("b1+b2;b2-b1;b3");
     opts_expr.orig_expr_raw = Some(" sum ; ; diff ");
-    let (bidx, descs, tmpl) = resolve_mosaic_stats_bands(
-        &[c1],
-        3,
-        SampleType::Float32,
-        &opts_expr,
-        &|_, _| {
+    let (bidx, descs, tmpl) =
+        resolve_mosaic_stats_bands(&[c1], 3, SampleType::Float32, &opts_expr, &|_, _| {
             Ok(RenderStyle::ExprMulti {
                 progs: vec![
                     ExprProgram::compile("b1+b2").unwrap(),
@@ -1029,9 +1054,8 @@ async fn resolve_mosaic_stats_bands_expr_bidx_bounds_and_descriptions() {
                     ExprProgram::compile("b3").unwrap(),
                 ],
             })
-        },
-    )
-    .unwrap();
+        })
+        .unwrap();
     assert_eq!(bidx, vec![1, 2, 3]);
     assert_eq!(descs, vec!["sum", "diff", "b3"]);
     assert!(tmpl.is_some());
@@ -1540,11 +1564,29 @@ async fn composite_bbox_and_stats_parity_quality_expr_mixed_dtype_and_last_asset
         fmt: OutputFormat,
         style: RenderStyle,
     ) -> bytes::Bytes {
-        let ct = if matches!(fmt, OutputFormat::NpyF64) { "application/x-npy" } else { "application/octet-stream" };
+        let ct = if matches!(fmt, OutputFormat::NpyF64) {
+            "application/x-npy"
+        } else {
+            "application/octet-stream"
+        };
         render_mosaic_scenes_bbox_composite(
-            tiler, scenes, bbox, &CrsModel::WGS84, 4, 4, None, opts, fmt, ct,
-            |_, _| Ok(style.clone()), |_, _, _| fmt, |_, _| {}, |_, _| Ok(None),
-            |_| ResampleMode::Nearest, simple_paint_fn, |b, _, _| b,
+            tiler,
+            scenes,
+            bbox,
+            &CrsModel::WGS84,
+            4,
+            4,
+            None,
+            opts,
+            fmt,
+            ct,
+            |_, _| Ok(style.clone()),
+            |_, _, _| fmt,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            simple_paint_fn,
+            |b, _, _| b,
         )
         .await
         .unwrap()
@@ -1557,15 +1599,31 @@ async fn composite_bbox_and_stats_parity_quality_expr_mixed_dtype_and_last_asset
     let put_const = |uri: &str, b: [f64; 4], st: SampleType, nd: Option<f64>, v: f64| {
         store.insert(
             uri.to_string(),
-            GeoTiffBuilder::new(4, 4).bounds(b).nodata(nd).build_typed_f64_fn(st, 1, |_, _, _| v),
+            GeoTiffBuilder::new(4, 4)
+                .bounds(b)
+                .nodata(nd)
+                .build_typed_f64_fn(st, 1, |_, _, _| v),
         );
     };
     let tiler = TilerContext::new(store.clone(), 0);
 
     // 1. Raw quality_expr + expression parity (narrowing b1/b2 + equal-band-count 100-b1 + plain bidx).
-    store.insert("mem://q_a.tif".to_string(), GeoTiffBuilder::new(4, 4).bounds(bbox).build_f32_const(&[20.0, 90.0]));
-    store.insert("mem://q_b.tif".to_string(), GeoTiffBuilder::new(4, 4).bounds(bbox).build_f32_const(&[80.0, 10.0]));
-    let q_scenes = vec![vec!["mem://q_a.tif".to_string()], vec!["mem://q_b.tif".to_string()]];
+    store.insert(
+        "mem://q_a.tif".to_string(),
+        GeoTiffBuilder::new(4, 4)
+            .bounds(bbox)
+            .build_f32_const(&[20.0, 90.0]),
+    );
+    store.insert(
+        "mem://q_b.tif".to_string(),
+        GeoTiffBuilder::new(4, 4)
+            .bounds(bbox)
+            .build_f32_const(&[80.0, 10.0]),
+    );
+    let q_scenes = vec![
+        vec!["mem://q_a.tif".to_string()],
+        vec!["mem://q_b.tif".to_string()],
+    ];
     let expr_style = RenderStyle::ExprVm {
         prog: ExprProgram::compile("100 - b1").unwrap(),
         rescale: (0.0, 255.0),
@@ -1585,8 +1643,14 @@ async fn composite_bbox_and_stats_parity_quality_expr_mixed_dtype_and_last_asset
         let mut opts = default_bbox_opts(Selection::QualityHigh);
         opts.has_expr = has_expr;
         opts.quality_expr = Some(qexpr);
-        let vals = decode_f32_le(&run_bbox_4x4(&tiler, &q_scenes, bbox, &opts, OutputFormat::RawF32, style).await);
-        assert!(vals.iter().all(|&v| (v - want).abs() < 1e-4), "bbox {label}: got {:?}", &vals[..4]);
+        let vals = decode_f32_le(
+            &run_bbox_4x4(&tiler, &q_scenes, bbox, &opts, OutputFormat::RawF32, style).await,
+        );
+        assert!(
+            vals.iter().all(|&v| (v - want).abs() < 1e-4),
+            "bbox {label}: got {:?}",
+            &vals[..4]
+        );
     }
 
     // Same narrowing + equal-count parity through fallback mosaic statistics (forced via expr_raw).
@@ -1601,13 +1665,22 @@ async fn composite_bbox_and_stats_parity_quality_expr_mixed_dtype_and_last_asset
         sopts.orig_expr_raw = Some(expr_raw);
         sopts.quality_expr = Some(qexpr);
         let (json, _, _) = compute_mosaic_scenes_statistics_with_fold(
-            &tiler, &q_scenes, bbox, Some(&mask), &sopts, &stats_opts,
-            |_, _| Ok(style.clone()), |_, _, _| (4, 4),
+            &tiler,
+            &q_scenes,
+            bbox,
+            Some(&mask),
+            &sopts,
+            &stats_opts,
+            |_, _| Ok(style.clone()),
+            |_, _, _| (4, 4),
         )
         .await
         .unwrap();
         let mean = json["b1"]["mean"].as_f64().unwrap();
-        assert!((mean - want).abs() < 1e-4, "{label}: expected {want}, got {mean}");
+        assert!(
+            (mean - want).abs() < 1e-4,
+            "{label}: expected {want}, got {mean}"
+        );
     }
 
     // 2. Mixed-dtype [Uint16, Float32] same-scene Mean preserves fractional mean (2.5),
@@ -1618,35 +1691,108 @@ async fn composite_bbox_and_stats_parity_quality_expr_mixed_dtype_and_last_asset
         vec!["mem://m_u16.tif".to_string(), "mem://m_f32.tif".to_string()],
         vec!["mem://m_u16.tif".to_string(), "mem://m_f32.tif".to_string()],
     ];
-    let mb12 = RenderStyle::MultiBand { bands_1based: vec![1, 2] };
+    let mb12 = RenderStyle::MultiBand {
+        bands_1based: vec![1, 2],
+    };
     let mvals = decode_f32_le(
-        &run_bbox_4x4(&tiler, &mixed_scenes, bbox, &default_bbox_opts(Selection::Mean), OutputFormat::RawF32, mb12.clone()).await,
+        &run_bbox_4x4(
+            &tiler,
+            &mixed_scenes,
+            bbox,
+            &default_bbox_opts(Selection::Mean),
+            OutputFormat::RawF32,
+            mb12.clone(),
+        )
+        .await,
     );
-    assert!(mvals[16..].iter().all(|&v| (v - 2.5).abs() < 1e-4), "mixed f32 band: {:?}", &mvals[16..20]);
+    assert!(
+        mvals[16..].iter().all(|&v| (v - 2.5).abs() < 1e-4),
+        "mixed f32 band: {:?}",
+        &mvals[16..20]
+    );
 
     put_const("mem://m_u32.tif", bbox, SampleType::Uint32, None, 7.0);
-    put_const("mem://oob_f64.tif", oob_bbox, SampleType::Float64, None, 9.5);
-    let oob_scenes = vec![vec!["mem://oob_f64.tif".to_string()], vec!["mem://m_u32.tif".to_string()]];
+    put_const(
+        "mem://oob_f64.tif",
+        oob_bbox,
+        SampleType::Float64,
+        None,
+        9.5,
+    );
+    let oob_scenes = vec![
+        vec!["mem://oob_f64.tif".to_string()],
+        vec!["mem://m_u32.tif".to_string()],
+    ];
     let npy_out = run_bbox_4x4(
-        &tiler, &oob_scenes, bbox, &default_bbox_opts(Selection::Highest), OutputFormat::NpyF64, single_band_style(),
+        &tiler,
+        &oob_scenes,
+        bbox,
+        &default_bbox_opts(Selection::Highest),
+        OutputFormat::NpyF64,
+        single_band_style(),
     )
     .await;
     let hdr = std::str::from_utf8(&npy_out[10..80]).unwrap_or("");
-    assert!(hdr.contains("<u4"), "OOB Float64 must not promote Uint32 NPY dtype: {hdr}");
+    assert!(
+        hdr.contains("<u4"),
+        "OOB Float64 must not promote Uint32 NPY dtype: {hdr}"
+    );
 
     // 3. Last-asset absent_as: data nodata=0, quality nodata=-9999; missing quality loses to -5.
-    put_const("mem://a_data.tif", bbox, SampleType::Float32, Some(0.0), 100.0);
-    put_const("mem://a_qual_missing.tif", bbox, SampleType::Float32, Some(-9999.0), -9999.0);
-    put_const("mem://b_data.tif", bbox, SampleType::Float32, Some(0.0), 42.0);
-    put_const("mem://b_qual_neg.tif", bbox, SampleType::Float32, Some(-9999.0), -5.0);
+    put_const(
+        "mem://a_data.tif",
+        bbox,
+        SampleType::Float32,
+        Some(0.0),
+        100.0,
+    );
+    put_const(
+        "mem://a_qual_missing.tif",
+        bbox,
+        SampleType::Float32,
+        Some(-9999.0),
+        -9999.0,
+    );
+    put_const(
+        "mem://b_data.tif",
+        bbox,
+        SampleType::Float32,
+        Some(0.0),
+        42.0,
+    );
+    put_const(
+        "mem://b_qual_neg.tif",
+        bbox,
+        SampleType::Float32,
+        Some(-9999.0),
+        -5.0,
+    );
     let abs_scenes = vec![
-        vec!["mem://a_data.tif".to_string(), "mem://a_qual_missing.tif".to_string()],
-        vec!["mem://b_data.tif".to_string(), "mem://b_qual_neg.tif".to_string()],
+        vec![
+            "mem://a_data.tif".to_string(),
+            "mem://a_qual_missing.tif".to_string(),
+        ],
+        vec![
+            "mem://b_data.tif".to_string(),
+            "mem://b_qual_neg.tif".to_string(),
+        ],
     ];
     let avals = decode_f32_le(
-        &run_bbox_4x4(&tiler, &abs_scenes, bbox, &default_bbox_opts(Selection::LastBandHigh), OutputFormat::RawF32, mb12).await,
+        &run_bbox_4x4(
+            &tiler,
+            &abs_scenes,
+            bbox,
+            &default_bbox_opts(Selection::LastBandHigh),
+            OutputFormat::RawF32,
+            mb12,
+        )
+        .await,
     );
-    assert!(avals.iter().all(|&v| (v - 42.0).abs() < 1e-4), "last-asset absent_as: {:?}", &avals[..4]);
+    assert!(
+        avals.iter().all(|&v| (v - 42.0).abs() < 1e-4),
+        "last-asset absent_as: {:?}",
+        &avals[..4]
+    );
 }
 
 #[tokio::test]

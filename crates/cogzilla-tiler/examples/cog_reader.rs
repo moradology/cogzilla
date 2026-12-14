@@ -46,7 +46,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let info = reader.info();
     println!(
         "info: {}x{} ({} band, {:?}) bounds={:?} zoom={}..={}",
-        info.width, info.height, info.band_count, info.sample_type, info.bounds_wgs84, info.minzoom, info.maxzoom
+        info.width,
+        info.height,
+        info.band_count,
+        info.sample_type,
+        info.bounds_wgs84,
+        info.minzoom,
+        info.maxzoom
     );
 
     // 2. Render an XYZ WebMercatorQuad tile with Viridis colormap -> PNG
@@ -71,7 +77,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 3. Read a typed GeoBox window
     let window = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, 16, 16)?;
     let buf = reader.read(&window, &ReadOpts::default()).await?;
-    println!("window: {}x{} ({} band)", buf.width(), buf.height(), buf.bands());
+    println!(
+        "window: {}x{} ({} band)",
+        buf.width(),
+        buf.height(),
+        buf.bands()
+    );
 
     // 4. Sample a point at the dataset center
     let pt = reader.point(-9.5, 40.5, &PointOpts::default()).await?;

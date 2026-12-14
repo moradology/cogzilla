@@ -11,13 +11,11 @@ use futures_util::stream::{self, StreamExt};
 
 use crate::ZarrError;
 use crate::codec_primitives::MAX_DECODED_CHUNK_BYTES;
-pub use crate::store::{
-    ChunkLocation, VirtualChunkResolver, is_local_or_non_remote_uri,
-};
 use crate::store::{
     BoxFuture, RangeWithValidator, ShardIndexTail, SuffixWithSize, SuffixWithSizeAndValidator,
     ZarrStore, checked_range_end,
 };
+pub use crate::store::{ChunkLocation, VirtualChunkResolver, is_local_or_non_remote_uri};
 
 /// Reject a virtual `offset + length` byte range that overflows `u64`.
 fn check_virtual_range(chunk_key: &str, offset: u64, length: u64) -> Result<(), ZarrError> {
@@ -38,11 +36,7 @@ fn check_virtual_range(chunk_key: &str, offset: u64, length: u64) -> Result<(), 
 /// `ChunkTooLarge`, `CapExceeded`, `UnsupportedOperation`, `Codec`) so HTTP status codes remain
 /// accurate, while wrapping missing-target / I/O / upstream failures into a
 /// [`ZarrError::UpstreamError`] that names the chunk key, target path/URL, and upstream reason.
-pub fn virtual_target_error(
-    chunk_key: &str,
-    target: &str,
-    err: Option<ZarrError>,
-) -> ZarrError {
+pub fn virtual_target_error(chunk_key: &str, target: &str, err: Option<ZarrError>) -> ZarrError {
     match err {
         None => ZarrError::UpstreamError {
             key: chunk_key.to_string(),
@@ -98,23 +92,22 @@ pub fn fetch_chunk_payloads<'a>(
 
         // Zero-overhead native Zarr fast path.
         let Some(resolver) = store.virtual_resolver() else {
-            let fetched: Vec<Result<SlotChunk, ZarrError>> =
-                stream::iter(0..keys.len())
-                    .map(|slot| async move {
-                        let key = &keys[slot];
-                        let Some(raw) = store.get(key).await? else {
-                            if has_fill {
-                                return Ok((slot, None));
-                            }
-                            return Err(ZarrError::MissingChunk {
-                                chunk_key: key.clone(),
-                            });
-                        };
-                        Ok((slot, Some(raw)))
-                    })
-                    .buffer_unordered(concurrency)
-                    .collect()
-                    .await;
+            let fetched: Vec<Result<SlotChunk, ZarrError>> = stream::iter(0..keys.len())
+                .map(|slot| async move {
+                    let key = &keys[slot];
+                    let Some(raw) = store.get(key).await? else {
+                        if has_fill {
+                            return Ok((slot, None));
+                        }
+                        return Err(ZarrError::MissingChunk {
+                            chunk_key: key.clone(),
+                        });
+                    };
+                    Ok((slot, Some(raw)))
+                })
+                .buffer_unordered(concurrency)
+                .collect()
+                .await;
             let mut out = vec![None; keys.len()];
             for item in fetched {
                 let (slot, bytes) = item?;
@@ -168,10 +161,12 @@ pub fn fetch_chunk_payloads<'a>(
                     if !range_groups.contains_key(&uri) {
                         store.check_external_uri(&uri)?;
                     }
-                    range_groups
-                        .entry(uri)
-                        .or_default()
-                        .push((slot, offset, length, orig_key.clone()));
+                    range_groups.entry(uri).or_default().push((
+                        slot,
+                        offset,
+                        length,
+                        orig_key.clone(),
+                    ));
                 }
             }
         }
@@ -190,7 +185,9 @@ pub fn fetch_chunk_payloads<'a>(
                                 })
                             }
                         }
-                        Err(ZarrError::UpstreamError { key, detail }) if key == k && k != orig_key => {
+                        Err(ZarrError::UpstreamError { key, detail })
+                            if key == k && k != orig_key =>
+                        {
                             Err(ZarrError::UpstreamError {
                                 key: orig_key,
                                 detail,
@@ -230,46 +227,41 @@ pub fn fetch_chunk_payloads<'a>(
         }
 
         if !range_groups.is_empty() {
-            let batches: Vec<Result<Vec<SlotChunk>, ZarrError>> =
-                stream::iter(range_groups)
-                    .map(|(uri, items)| async move {
-                        let reqs: Vec<(u64, u64)> = items.iter().map(|&(_, o, l, _)| (o, l)).collect();
-                        let payloads = match store.get_external_ranges(&uri, &reqs).await {
-                            Ok(p) => p,
-                            Err(err) => {
-                                let first_key = items
-                                    .first()
-                                    .map(|(_, _, _, k)| k.as_str())
-                                    .unwrap_or("");
-                                return Err(virtual_target_error(first_key, &uri, Some(err)));
-                            }
-                        };
-                        if payloads.len() != items.len() {
-                            return Err(ZarrError::Io {
-                                key: uri.to_string(),
-                                message: format!(
-                                    "external range fetch returned {} items, expected {}",
-                                    payloads.len(),
-                                    items.len()
-                                ),
-                            });
+            let batches: Vec<Result<Vec<SlotChunk>, ZarrError>> = stream::iter(range_groups)
+                .map(|(uri, items)| async move {
+                    let reqs: Vec<(u64, u64)> = items.iter().map(|&(_, o, l, _)| (o, l)).collect();
+                    let payloads = match store.get_external_ranges(&uri, &reqs).await {
+                        Ok(p) => p,
+                        Err(err) => {
+                            let first_key =
+                                items.first().map(|(_, _, _, k)| k.as_str()).unwrap_or("");
+                            return Err(virtual_target_error(first_key, &uri, Some(err)));
                         }
-                        let mut pairs = Vec::with_capacity(items.len());
-                        for ((slot, _, _, orig_key), payload_opt) in
-                            items.into_iter().zip(payloads)
-                        {
-                            match payload_opt {
-                                Some(bytes) => pairs.push((slot, Some(bytes))),
-                                None => {
-                                    return Err(virtual_target_error(&orig_key, &uri, None));
-                                }
+                    };
+                    if payloads.len() != items.len() {
+                        return Err(ZarrError::Io {
+                            key: uri.to_string(),
+                            message: format!(
+                                "external range fetch returned {} items, expected {}",
+                                payloads.len(),
+                                items.len()
+                            ),
+                        });
+                    }
+                    let mut pairs = Vec::with_capacity(items.len());
+                    for ((slot, _, _, orig_key), payload_opt) in items.into_iter().zip(payloads) {
+                        match payload_opt {
+                            Some(bytes) => pairs.push((slot, Some(bytes))),
+                            None => {
+                                return Err(virtual_target_error(&orig_key, &uri, None));
                             }
                         }
-                        Ok(pairs)
-                    })
-                    .buffer_unordered(concurrency)
-                    .collect()
-                    .await;
+                    }
+                    Ok(pairs)
+                })
+                .buffer_unordered(concurrency)
+                .collect()
+                .await;
             for item in batches {
                 for (slot, bytes) in item? {
                     out[slot] = bytes;
@@ -373,7 +365,12 @@ fn translate_slice_ranges(
     Ok(out)
 }
 
-fn slice_inline(logical_key: &str, bytes: &[u8], start: u64, end: u64) -> Result<Vec<u8>, ZarrError> {
+fn slice_inline(
+    logical_key: &str,
+    bytes: &[u8],
+    start: u64,
+    end: u64,
+) -> Result<Vec<u8>, ZarrError> {
     let len = bytes.len() as u64;
     if start > end || end > len {
         return Err(ZarrError::Io {
@@ -485,7 +482,10 @@ pub async fn fetch_target_get(
         }
         ChunkTarget::ExternalWholeObject { uri } => {
             outer.check_external_uri(&uri)?;
-            match outer.get_external_object(&uri, MAX_DECODED_CHUNK_BYTES).await {
+            match outer
+                .get_external_object(&uri, MAX_DECODED_CHUNK_BYTES)
+                .await
+            {
                 Ok(Some(raw)) => Ok(Some(raw)),
                 Ok(None) => Err(virtual_target_error(logical_key, &uri, None)),
                 Err(err) => Err(virtual_target_error(logical_key, &uri, Some(err))),
@@ -625,9 +625,11 @@ pub async fn fetch_target_range_with_validator(
 ) -> Result<Option<RangeWithValidator>, ZarrError> {
     match target {
         ChunkTarget::StoreKey(k) => inner.get_range_with_validator(&k, start, end).await,
-        other => Ok(fetch_target_range(outer, inner, logical_key, other, start, end)
-            .await?
-            .map(|b| (b, None))),
+        other => Ok(
+            fetch_target_range(outer, inner, logical_key, other, start, end)
+                .await?
+                .map(|b| (b, None)),
+        ),
     }
 }
 
@@ -1146,16 +1148,12 @@ impl<S: ZarrStore, R: VirtualChunkResolver> VirtualZarrStore<S, R> {
         &'a str,
         impl std::future::Future<Output = Result<Option<ChunkTarget>, ZarrError>> + 'a,
     ) {
-        (
-            &self.inner,
-            key,
-            async move {
-                match self.resolver.resolve_chunk(key).await? {
-                    Some(loc) => Ok(Some(ChunkTarget::from(loc))),
-                    None => Ok(Some(ChunkTarget::StoreKey(key.to_string()))),
-                }
-            },
-        )
+        (&self.inner, key, async move {
+            match self.resolver.resolve_chunk(key).await? {
+                Some(loc) => Ok(Some(ChunkTarget::from(loc))),
+                None => Ok(Some(ChunkTarget::StoreKey(key.to_string()))),
+            }
+        })
     }
 }
 

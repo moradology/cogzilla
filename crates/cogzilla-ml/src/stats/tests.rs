@@ -30,7 +30,15 @@ fn welford_excludes_nodata_nan_and_inf_and_handles_empty() {
     assert!(empty.p02.is_none() && empty.p50.is_none() && empty.p98.is_none());
 
     // Mixed valid, masked, NaN, +Inf, -Inf
-    let vals = [10.0f32, 20.0, 30.0, 999.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+    let vals = [
+        10.0f32,
+        20.0,
+        30.0,
+        999.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
     let mask = [1u8, 1, 1, 0, 1, 1, 1];
     let mut ch = WelfordChannel::new("b2".into());
     let mut rng = SplitMix64::new(7);
@@ -51,7 +59,10 @@ fn welford_excludes_nodata_nan_and_inf_and_handles_empty() {
 fn welford_numerical_stability_with_large_offset() {
     // Large offset where naive E[X^2] - E[X]^2 suffers catastrophic cancellation.
     let base = 10_000_000.0f32;
-    let vals: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0].iter().map(|&d| base + d).collect();
+    let vals: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0]
+        .iter()
+        .map(|&d| base + d)
+        .collect();
     let mask = vec![1u8; vals.len()];
     let mut ch = WelfordChannel::new("stable".into());
     let mut rng = SplitMix64::new(42);
@@ -133,8 +144,14 @@ fn median_frequency_uses_only_patches_containing_the_class() {
         labels.add_patch(&patch);
     }
     let report = labels.finalize();
-    assert_eq!(report.median_frequency_weights, BTreeMap::from([(0, 1.0), (1, 1.0)]));
-    assert_eq!(report.inverse_frequency_weights, BTreeMap::from([(0, 0.75), (1, 1.5)]));
+    assert_eq!(
+        report.median_frequency_weights,
+        BTreeMap::from([(0, 1.0), (1, 1.0)])
+    );
+    assert_eq!(
+        report.inverse_frequency_weights,
+        BTreeMap::from([(0, 0.75), (1, 1.5)])
+    );
 }
 
 #[test]

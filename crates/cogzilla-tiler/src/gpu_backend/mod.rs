@@ -7,34 +7,37 @@ mod init;
 mod mosaic;
 mod speckle_rgb;
 mod stats;
-mod tile;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
 mod tests;
+mod tile;
 
 pub use crate::gpu_types::*;
 pub use init::InitSlot;
 use std::hash::{BuildHasher as _, Hasher as _};
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 
+use crate::ExprProgram;
 use cogzilla_gpu::{
     CoalescedJob, DispatchPolicy, DispatchReason, DispatchRequest, GpuCoalescer, GpuColormapMode,
     GpuContext, GpuError, GpuJpegEncoder, GpuMosaicCompositor, GpuMultiBandCache, GpuOp,
     GpuPixelOutput, GpuSlab, GpuSlabCache, GpuStatsReducer, GpuTemporalGrid, GpuTemporalReducer,
-    GpuTileBatcher, GpuWeightedStatsReducer, JpegDctPipeline, OwnedCoordPlan, PolicyOverride,
-    MultiBandSlabKey, SlabKey, StatsPipeline,
+    GpuTileBatcher, GpuWeightedStatsReducer, JpegDctPipeline, MultiBandSlabKey, OwnedCoordPlan,
+    PolicyOverride, SlabKey, StatsPipeline,
 };
+#[cfg(test)]
+use cogzilla_kernel::DemAlgorithm;
 use cogzilla_kernel::png_fast::{
     encode_filtered_png, encode_indexed_png, filter_sub_ga_row, filter_sub_u8_row,
 };
-use cogzilla_kernel::{BandSource, ColorFormula, ColormapName, CustomColormapLookup, LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm, SpectralExpr, encode_rgba_tile};
-use crate::ExprProgram;
-#[cfg(test)]
-use cogzilla_kernel::DemAlgorithm;
+use cogzilla_kernel::{
+    BandSource, ColorFormula, ColormapName, CustomColormapLookup, LuptonParams, OutputFormat,
+    ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm, SpectralExpr, encode_rgba_tile,
+};
 
 /// Cost-policy dispatch gate inputs shared by single-band and multi-band slab resolution.
 #[derive(Debug, Clone, Copy)]
@@ -146,7 +149,6 @@ pub(super) struct LuptonRenderOpts<'a> {
     pub color_formula: Option<&'a ColorFormula>,
     pub return_mask: bool,
 }
-
 
 /// Reason [`DispatchPolicy::decide`] declined GPU offload in favor of CPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -330,7 +332,9 @@ impl GpuBackend {
     /// Lock-free snapshot of GPU policy decline and fallback counters for `/metrics`.
     pub fn fallback_snapshot(&self) -> GpuFallbackSnapshot {
         GpuFallbackSnapshot {
-            policy_declines: std::array::from_fn(|i| self.policy_declines[i].load(Ordering::Relaxed)),
+            policy_declines: std::array::from_fn(|i| {
+                self.policy_declines[i].load(Ordering::Relaxed)
+            }),
             fallbacks: std::array::from_fn(|i| self.fallbacks[i].load(Ordering::Relaxed)),
         }
     }
@@ -673,10 +677,8 @@ impl Drop for PooledNpyBytes {
                     .saturating_add(cap)
                     > MAX_POOLED_NPY_TOTAL_BYTES
             {
-                if let Some((oldest_idx, _)) = pool
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.returned_at)
+                if let Some((oldest_idx, _)) =
+                    pool.iter().enumerate().min_by_key(|(_, e)| e.returned_at)
                 {
                     pool.swap_remove(oldest_idx);
                 } else {
@@ -737,10 +739,24 @@ pub(super) const MAX_GPU_MOSAIC_SCENES: usize = 32;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum GpuEligibilityError {
     UnsupportedResample(ResampleMode),
-    ScaleExceedsCap { scale_x: f32, scale_y: f32, max: f32 },
-    KernelWidensFixedTap { scale_x: f32, scale_y: f32 },
-    BandCountOutOfRange { count: usize, max: usize },
-    MosaicScenesOutOfRange { count: usize, min: usize, max: usize },
+    ScaleExceedsCap {
+        scale_x: f32,
+        scale_y: f32,
+        max: f32,
+    },
+    KernelWidensFixedTap {
+        scale_x: f32,
+        scale_y: f32,
+    },
+    BandCountOutOfRange {
+        count: usize,
+        max: usize,
+    },
+    MosaicScenesOutOfRange {
+        count: usize,
+        min: usize,
+        max: usize,
+    },
     UnsupportedColorFormula,
     ExprFallback(GpuExprFallback),
 }
@@ -806,8 +822,9 @@ impl<'a> GpuEligibility<'a> {
             let sp = cf
                 .as_single_pass()
                 .ok_or(GpuEligibilityError::UnsupportedColorFormula)?;
-            let rgb_lut =
-                sp.luts.map(|[r, g, b]| cogzilla_gpu::GpuColorFormula::pack_rgb_luts(r, g, b));
+            let rgb_lut = sp
+                .luts
+                .map(|[r, g, b]| cogzilla_gpu::GpuColorFormula::pack_rgb_luts(r, g, b));
             out.formula = Some(cogzilla_gpu::GpuColorFormula {
                 rgb_lut,
                 saturation: sp.saturation,
@@ -815,8 +832,8 @@ impl<'a> GpuEligibility<'a> {
         }
 
         if let Some(prog) = self.expr {
-            let instrs = GpuBackend::compile_expr_to_gpu(prog)
-                .map_err(GpuEligibilityError::ExprFallback)?;
+            let instrs =
+                GpuBackend::compile_expr_to_gpu(prog).map_err(GpuEligibilityError::ExprFallback)?;
             out.instrs = Some(instrs);
         }
 
@@ -833,7 +850,10 @@ impl<'a> GpuEligibility<'a> {
             ..Self::default()
         }
         .check()
-        .and_then(|ok| ok.mode.ok_or(GpuEligibilityError::UnsupportedResample(mode)))
+        .and_then(|ok| {
+            ok.mode
+                .ok_or(GpuEligibilityError::UnsupportedResample(mode))
+        })
     }
 
     #[inline]
@@ -846,7 +866,10 @@ impl<'a> GpuEligibility<'a> {
             ..Self::default()
         }
         .check()
-        .and_then(|ok| ok.mode.ok_or(GpuEligibilityError::UnsupportedResample(mode)))
+        .and_then(|ok| {
+            ok.mode
+                .ok_or(GpuEligibilityError::UnsupportedResample(mode))
+        })
     }
 
     #[inline]
@@ -885,7 +908,10 @@ impl<'a> GpuEligibility<'a> {
                 ..Self::default()
             }
             .check()
-            .and_then(|ok| ok.formula.ok_or(GpuEligibilityError::UnsupportedColorFormula)),
+            .and_then(|ok| {
+                ok.formula
+                    .ok_or(GpuEligibilityError::UnsupportedColorFormula)
+            }),
         }
     }
 
@@ -899,8 +925,9 @@ impl<'a> GpuEligibility<'a> {
         }
         .check()
         .and_then(|ok| {
-            ok.instrs
-                .ok_or(GpuEligibilityError::ExprFallback(GpuExprFallback::EmptyProgram))
+            ok.instrs.ok_or(GpuEligibilityError::ExprFallback(
+                GpuExprFallback::EmptyProgram,
+            ))
         })
     }
 }
@@ -947,7 +974,11 @@ fn styled_pixel_output_for_lut(
     force_rgba: bool,
     rgb: &[[u8; 3]; 256],
 ) -> Option<GpuPixelOutput> {
-    styled_pixel_output(format, return_mask, force_rgba || !lut_supports_indexed_u8(rgb))
+    styled_pixel_output(
+        format,
+        return_mask,
+        force_rgba || !lut_supports_indexed_u8(rgb),
+    )
 }
 
 fn build_plte_nodata(rgb: &[[u8; 3]; 256]) -> [u8; 768] {
@@ -1002,7 +1033,6 @@ fn encode_indexed_u8_png(idx_bytes: &[u8], width: u32, height: u32, rgb: &[[u8; 
     let trns = [0u8];
     encode_indexed_png(width, height, &plte, Some(&trns), &filtered)
 }
-
 
 fn to_owned_plan(coords: BboxCoordSource<'_>, bc: f32, br: f32) -> OwnedCoordPlan {
     match coords {
@@ -1066,7 +1096,10 @@ fn to_owned_plan(coords: BboxCoordSource<'_>, bc: f32, br: f32) -> OwnedCoordPla
                 std::thread::scope(|s| {
                     let hu = s.spawn(|| shift_slice(&u_map[..n], bc));
                     let v = shift_slice(&v_map[..n], br);
-                    (hu.join().unwrap_or_else(|_| shift_slice(&u_map[..n], bc)), v)
+                    (
+                        hu.join().unwrap_or_else(|_| shift_slice(&u_map[..n], bc)),
+                        v,
+                    )
                 })
             } else {
                 (shift_slice(&u_map[..n], bc), shift_slice(&v_map[..n], br))
@@ -1249,7 +1282,6 @@ fn source_slab_key(
     GpuBackend::cog_slab_key(cog_id, ifd_idx, decode_mask, band0, src)
 }
 
-
 /// Longest a caller that needs a GPU answer now waits for initialization before using CPU.
 pub const DEFAULT_GPU_INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -1279,7 +1311,10 @@ impl GpuBackend {
         if options.policy == PolicyOverride::Never {
             return None;
         }
-        gpu_init_worker().run_with_timeout(DEFAULT_GPU_INIT_TIMEOUT, Self::init_job(slab_cache_bytes, options))
+        gpu_init_worker().run_with_timeout(
+            DEFAULT_GPU_INIT_TIMEOUT,
+            Self::init_job(slab_cache_bytes, options),
+        )
     }
 
     /// Queue GPU init and return at once. The returned slot is empty until init finishes, then
@@ -1387,17 +1422,19 @@ impl GpuBackend {
         if src.grid_w() == 0 || src.grid_h() == 0 || ifd_idx > u16::MAX as usize {
             return None;
         }
-        Some(SlabCacheKey { raw: SlabKey {
-            domain: SlabKey::DOMAIN_COG,
-            dataset_id: fold_cog_overrides(cog_id, &[src]),
-            ifd_idx: ifd_idx as u16,
-            decode_mask,
-            band: band0,
-            tx: src.tx0(),
-            ty: src.ty0(),
-            grid_w: src.grid_w(),
-            grid_h: src.grid_h(),
-        } })
+        Some(SlabCacheKey {
+            raw: SlabKey {
+                domain: SlabKey::DOMAIN_COG,
+                dataset_id: fold_cog_overrides(cog_id, &[src]),
+                ifd_idx: ifd_idx as u16,
+                decode_mask,
+                band: band0,
+                tx: src.tx0(),
+                ty: src.ty0(),
+                grid_w: src.grid_w(),
+                grid_h: src.grid_h(),
+            },
+        })
     }
 
     /// Build a collision-free cache key for a Zarr `GpuSlab` keyed on store URL, validator,
@@ -1412,17 +1449,19 @@ impl GpuBackend {
         if src.grid_w() == 0 || src.grid_h() == 0 {
             return None;
         }
-        Some(SlabCacheKey { raw: SlabKey {
-            domain: SlabKey::DOMAIN_ZARR,
-            dataset_id: zarr_dataset_id(zarr, &[src]),
-            ifd_idx: 0,
-            decode_mask: DecodeMask::Apply,
-            band: band0,
-            tx: src.tx0(),
-            ty: src.ty0(),
-            grid_w: src.grid_w(),
-            grid_h: src.grid_h(),
-        } })
+        Some(SlabCacheKey {
+            raw: SlabKey {
+                domain: SlabKey::DOMAIN_ZARR,
+                dataset_id: zarr_dataset_id(zarr, &[src]),
+                ifd_idx: 0,
+                decode_mask: DecodeMask::Apply,
+                band: band0,
+                tx: src.tx0(),
+                ty: src.ty0(),
+                grid_w: src.grid_w(),
+                grid_h: src.grid_h(),
+            },
+        })
     }
 
     /// Resolve `(Arc<GpuSlab>, base_col, base_row)` for either a single-block flat `f32` source
@@ -1502,7 +1541,8 @@ impl GpuBackend {
         }
         let w = (src.grid_w() * src.tile_w()) as usize;
         let h = (src.grid_h() * src.tile_h()) as usize;
-        w.saturating_mul(h).saturating_mul(std::mem::size_of::<f32>())
+        w.saturating_mul(h)
+            .saturating_mul(std::mem::size_of::<f32>())
     }
 
     #[inline]
@@ -1523,13 +1563,16 @@ impl GpuBackend {
         }
         let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k.raw));
         let upload_bytes = Self::estimate_upload_bytes(&warm_slab, src) + gate.coord_upload_bytes;
-        if !self.decide_at_load(gate.active, GateRequest {
-            op: gate.op,
-            dst_pixels: gate.dst_pixels,
-            upload_bytes,
-            readback_bytes: gate.readback_bytes,
-            batch_size: gate.active.min(IN_FLIGHT_UNIT),
-        }) {
+        if !self.decide_at_load(
+            gate.active,
+            GateRequest {
+                op: gate.op,
+                dst_pixels: gate.dst_pixels,
+                upload_bytes,
+                readback_bytes: gate.readback_bytes,
+                batch_size: gate.active.min(IN_FLIGHT_UNIT),
+            },
+        ) {
             return None;
         }
         self.resolve_source_slab(cache_key, warm_slab, src)
@@ -1559,13 +1602,16 @@ impl GpuBackend {
                 .map(|s| Self::estimate_upload_bytes(&None, s))
                 .sum()
         };
-        if !self.decide_at_load(gate.active, GateRequest {
-            op: gate.op,
-            dst_pixels: gate.dst_pixels,
-            upload_bytes: band_upload_bytes + gate.coord_upload_bytes,
-            readback_bytes: gate.readback_bytes,
-            batch_size: gate.active.min(IN_FLIGHT_UNIT),
-        }) {
+        if !self.decide_at_load(
+            gate.active,
+            GateRequest {
+                op: gate.op,
+                dst_pixels: gate.dst_pixels,
+                upload_bytes: band_upload_bytes + gate.coord_upload_bytes,
+                readback_bytes: gate.readback_bytes,
+                batch_size: gate.active.min(IN_FLIGHT_UNIT),
+            },
+        ) {
             return None;
         }
         self.resolve_multiband_slab(cache_key, warm_slab, srcs)
@@ -1867,13 +1913,12 @@ impl GpuBackend {
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.map_gpu_result(self.coalescer.submit_cancellable(
-            job,
-            cancelled,
-            move |res| {
-                let _ = tx.send(res);
-            },
-        ))?;
+        self.map_gpu_result(
+            self.coalescer
+                .submit_cancellable(job, cancelled, move |res| {
+                    let _ = tx.send(res);
+                }),
+        )?;
         match rx.await {
             Ok(res) => self.map_gpu_result(res),
             Err(_) => {
@@ -1896,7 +1941,9 @@ impl GpuBackend {
             // Match TiTiler / rio-tiler CPU rule: apply `color_formula` to the rescaled
             // grayscale byte `[i, i, i]` BEFORE looking up the built-in colormap.
             let base = *colormap.lut().rgb();
-            let Some(cf) = color_formula else { return Some(base) };
+            let Some(cf) = color_formula else {
+                return Some(base);
+            };
             return Some(std::array::from_fn(|i| {
                 let [r, _, _] = cf.apply([i as u8; 3]);
                 base[usize::from(r)]
@@ -2011,9 +2058,7 @@ impl GpuBackend {
         return_mask: bool,
     ) -> Option<Bytes> {
         if let Some(quality) = self.fused_jpeg_quality(dst_w, dst_h, format) {
-            let coeffs = self
-                .submit_coalesced_async(job.with_jpeg(quality))
-                .await?;
+            let coeffs = self.submit_coalesced_async(job.with_jpeg(quality)).await?;
             return Some(Bytes::from(cogzilla_gpu::huffman_encode_coeffs(
                 &coeffs,
                 dst_w as u32,
@@ -2037,7 +2082,13 @@ impl GpuBackend {
         out: StyledOutput<'_>,
     ) -> Option<Bytes> {
         if out_kind == GpuPixelOutput::Rgba8 {
-            return self.submit_rgba(job, dst_dims.0, dst_dims.1, out.style.format, out.return_mask);
+            return self.submit_rgba(
+                job,
+                dst_dims.0,
+                dst_dims.1,
+                out.style.format,
+                out.return_mask,
+            );
         }
         let raw = self.submit_coalesced_sync(job)?;
         Some(self.finish_styled_output(raw, out_kind, dst_dims, out))
@@ -2052,7 +2103,13 @@ impl GpuBackend {
     ) -> Option<Bytes> {
         if out_kind == GpuPixelOutput::Rgba8 {
             return self
-                .submit_rgba_async(job, dst_dims.0, dst_dims.1, out.style.format, out.return_mask)
+                .submit_rgba_async(
+                    job,
+                    dst_dims.0,
+                    dst_dims.1,
+                    out.style.format,
+                    out.return_mask,
+                )
                 .await;
         }
         let raw = self.submit_coalesced_async(job).await?;
@@ -2173,7 +2230,6 @@ impl GpuBackend {
         }
         Some((slab, base_col, base_row))
     }
-
 }
 
 /// Compute the strip height for bulk RawF32 GPU bbox reads when the output exceeds the
@@ -2277,16 +2333,18 @@ fn build_multiband_key_common(
         *dst = b;
     }
     let src_refs: Vec<&BandSource<'_>> = srcs.iter().collect();
-    Some(MultiBandCacheKey { raw: MultiBandSlabKey {
-        domain,
-        dataset_id: dataset_id(&src_refs),
-        ifd_idx,
-        decode_mask,
-        num_bands: srcs.len() as u8,
-        bands,
-        tx: s0.tx0(),
-        ty: s0.ty0(),
-        grid_w: s0.grid_w(),
-        grid_h: s0.grid_h(),
-    } })
+    Some(MultiBandCacheKey {
+        raw: MultiBandSlabKey {
+            domain,
+            dataset_id: dataset_id(&src_refs),
+            ifd_idx,
+            decode_mask,
+            num_bands: srcs.len() as u8,
+            bands,
+            tx: s0.tx0(),
+            ty: s0.ty0(),
+            grid_w: s0.grid_w(),
+            grid_h: s0.grid_h(),
+        },
+    })
 }

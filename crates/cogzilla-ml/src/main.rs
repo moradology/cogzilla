@@ -5,7 +5,6 @@ use std::io::BufWriter;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use cogzilla_tiler::CogStore;
 use cogzilla_ml::MlError;
 use cogzilla_ml::chip::{ChipConfig, ChipFormat, run_chip_with_store, run_pipe_with_store};
 use cogzilla_ml::inspect::{InspectOptions, format_inspect_human, inspect_uri_with_store};
@@ -16,6 +15,7 @@ use cogzilla_ml::stats::{StatsConfig, run_stats_with_store};
 use cogzilla_ml::stitch::{
     BlendMode, StitchConfig, StitchOutputFormat, load_stitch_patches, stitch_patches,
 };
+use cogzilla_tiler::CogStore;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -259,12 +259,8 @@ async fn run(cli: Cli) -> Result<(), MlError> {
             variable,
             group,
         } => {
-            let val = inspect_uri_with_store(
-                store,
-                &uri,
-                &InspectOptions { variable, group },
-            )
-            .await?;
+            let val =
+                inspect_uri_with_store(store, &uri, &InspectOptions { variable, group }).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&val)?);
             } else {

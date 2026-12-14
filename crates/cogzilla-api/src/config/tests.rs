@@ -14,8 +14,14 @@ fn lookup(pairs: &[(&str, &str)]) -> (Config, Vec<ConfigWarning>) {
 fn defaults_and_zarr_cache_control_fallback() {
     let (cfg, warnings) = lookup(&[]);
     assert!(warnings.is_empty());
-    assert_eq!(cfg.cache_control_max_age_secs, DEFAULT_CACHE_CONTROL_MAX_AGE_SECS);
-    assert_eq!(cfg.zarr_cache_control_max_age_secs, DEFAULT_CACHE_CONTROL_MAX_AGE_SECS);
+    assert_eq!(
+        cfg.cache_control_max_age_secs,
+        DEFAULT_CACHE_CONTROL_MAX_AGE_SECS
+    );
+    assert_eq!(
+        cfg.zarr_cache_control_max_age_secs,
+        DEFAULT_CACHE_CONTROL_MAX_AGE_SECS
+    );
     assert_eq!(cfg.cache_control_header(), "public, max-age=3600");
     assert_eq!(cfg.zarr_cache_control_header(), "public, max-age=3600");
     assert_eq!(cfg.max_statistics_features, DEFAULT_MAX_STATISTICS_FEATURES);
@@ -49,7 +55,10 @@ fn admin_token_is_trimmed_and_redacted_in_diagnostics() {
     assert!(warnings.is_empty());
     assert_eq!(cfg.admin_token.as_deref(), Some("super-secret-token"));
     let dbg = format!("{cfg:?}");
-    assert!(!dbg.contains("super-secret-token"), "Debug output must redact admin_token");
+    assert!(
+        !dbg.contains("super-secret-token"),
+        "Debug output must redact admin_token"
+    );
     let entry = cfg
         .effective_entries_with_sources()
         .into_iter()
@@ -127,15 +136,23 @@ fn unparseable_values_emit_named_warnings_and_use_defaults() {
             AIMD_MAX_LIMIT_ENV,
         ]
     );
-    assert_eq!(cfg.cache_control_max_age_secs, DEFAULT_CACHE_CONTROL_MAX_AGE_SECS);
-    assert_eq!(cfg.zarr_cache_control_max_age_secs, DEFAULT_CACHE_CONTROL_MAX_AGE_SECS);
+    assert_eq!(
+        cfg.cache_control_max_age_secs,
+        DEFAULT_CACHE_CONTROL_MAX_AGE_SECS
+    );
+    assert_eq!(
+        cfg.zarr_cache_control_max_age_secs,
+        DEFAULT_CACHE_CONTROL_MAX_AGE_SECS
+    );
     assert_eq!(cfg.max_statistics_features, DEFAULT_MAX_STATISTICS_FEATURES);
     assert!(cfg.aimd_enabled);
 }
 
 /// Recursively collect all `.rs` files under `dir`.
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() {
@@ -240,8 +257,15 @@ fn legacy_zarr_cache_control_var_falls_back_with_warning_and_aimd_max_clamps() {
         _ => None,
     });
     assert_eq!(cfg.zarr_cache_control_max_age_secs, 60);
-    assert_eq!(cfg.zarr_cache_control.to_str().unwrap(), "public, max-age=60");
-    assert!(warnings.iter().any(|w| w.var == "COGZILLA_ZARR_CACHE_CONTROL_MAX_AGE"));
+    assert_eq!(
+        cfg.zarr_cache_control.to_str().unwrap(),
+        "public, max-age=60"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.var == "COGZILLA_ZARR_CACHE_CONTROL_MAX_AGE")
+    );
     assert_eq!(cfg.aimd_min_limit, Some(100));
     assert_eq!(cfg.aimd_max_limit, 100);
 }
@@ -259,7 +283,8 @@ fn max_tilesize_defaults_overrides_and_clamps_to_hard_bounds() {
     let (def_z, w2) = Config::from_lookup(&|_| None);
     assert_eq!(def_z.max_zones_bytes, DEFAULT_MAX_ZONES_BYTES);
     assert!(w2.is_empty());
-    let (cfg_z, w3) = Config::from_lookup(&|k| (k == MAX_ZONES_BYTES_ENV).then(|| "1048576".into()));
+    let (cfg_z, w3) =
+        Config::from_lookup(&|k| (k == MAX_ZONES_BYTES_ENV).then(|| "1048576".into()));
     assert_eq!(cfg_z.max_zones_bytes, 1_048_576);
     assert!(w3.is_empty());
 
@@ -289,7 +314,10 @@ fn cli_overrides_precedence_sources_and_disk_cache_warning() {
         .collect();
     assert_eq!(env_map[CACHE_MB_ENV], ("512".into(), ConfigSource::Env));
     assert_eq!(env_map[TILE_CACHE_MB_ENV], ("64".into(), ConfigSource::Env));
-    assert_eq!(env_map[DISK_CACHE_MB_ENV], ("0".into(), ConfigSource::Default));
+    assert_eq!(
+        env_map[DISK_CACHE_MB_ENV],
+        ("0".into(), ConfigSource::Default)
+    );
     assert_eq!(
         env_map[DISK_CACHE_DIR_ENV],
         ("/var/cache/cogzilla".into(), ConfigSource::Env)
@@ -322,12 +350,18 @@ fn cli_overrides_precedence_sources_and_disk_cache_warning() {
         .collect();
     assert_eq!(eff_map[CACHE_MB_ENV], ("1024".into(), ConfigSource::Flag));
     assert_eq!(eff_map[TILE_CACHE_MB_ENV], ("64".into(), ConfigSource::Env));
-    assert_eq!(eff_map[DISK_CACHE_MB_ENV], ("256".into(), ConfigSource::Flag));
+    assert_eq!(
+        eff_map[DISK_CACHE_MB_ENV],
+        ("256".into(), ConfigSource::Flag)
+    );
     assert_eq!(
         eff_map[DISK_CACHE_DIR_ENV],
         ("/var/cache/cogzilla".into(), ConfigSource::Env)
     );
-    assert_eq!(eff_map[MOSAIC_ENV], ("c=/c.json".into(), ConfigSource::Flag));
+    assert_eq!(
+        eff_map[MOSAIC_ENV],
+        ("c=/c.json".into(), ConfigSource::Flag)
+    );
     assert!(
         effective.disk_cache_noop_warning().is_none(),
         "disk_cache_mb > 0 clears the no-op warning"
@@ -360,7 +394,10 @@ fn trust_proxy_headers_and_public_url_parsing() {
     ]);
     assert!(w1.is_empty(), "unexpected warnings: {w1:?}");
     assert!(cfg.trust_proxy_headers);
-    assert_eq!(cfg.public_url.as_deref(), Some("https://cdn.example.com/tiles"));
+    assert_eq!(
+        cfg.public_url.as_deref(),
+        Some("https://cdn.example.com/tiles")
+    );
     assert_eq!(
         split_public_url(cfg.public_url.as_deref().unwrap()),
         Some(("https://cdn.example.com/tiles".into(), "/tiles".into()))
@@ -369,7 +406,10 @@ fn trust_proxy_headers_and_public_url_parsing() {
     // Root public_url has empty prefix.
     let (root_cfg, w2) = lookup(&[(PUBLIC_URL_ENV, "https://tiles.example.com/")]);
     assert!(w2.is_empty());
-    assert_eq!(root_cfg.public_url.as_deref(), Some("https://tiles.example.com"));
+    assert_eq!(
+        root_cfg.public_url.as_deref(),
+        Some("https://tiles.example.com")
+    );
     assert_eq!(
         split_public_url(root_cfg.public_url.as_deref().unwrap()),
         Some(("https://tiles.example.com".into(), String::new()))
@@ -424,7 +464,11 @@ fn accept_negotiation_env_defaults_off() {
     assert!(!def.accept_negotiation && !def.engine_boot_config().accept_negotiation);
     let (on, w) = lookup(&[(ACCEPT_NEGOTIATION_ENV, "true")]);
     assert!(w.is_empty() && on.engine_boot_config().accept_negotiation);
-    let entry = on.effective_entries_with_sources().into_iter().find(|(k, _, _)| *k == ACCEPT_NEGOTIATION_ENV).unwrap();
+    let entry = on
+        .effective_entries_with_sources()
+        .into_iter()
+        .find(|(k, _, _)| *k == ACCEPT_NEGOTIATION_ENV)
+        .unwrap();
     assert_eq!((entry.1.as_str(), entry.2), ("true", ConfigSource::Env));
 }
 
@@ -463,8 +507,14 @@ fn working_memory_budget_env_and_auto_sizing_tiers_1755() {
         2048 * mib
     );
     // Explicit override & 0 (unlimited).
-    assert_eq!(resolve_working_mem_bytes(Some(2048), 256, 0, 144, 80), 2048 * mib);
-    assert_eq!(resolve_working_mem_bytes(Some(0), 256, 0, 144, 80), u64::MAX);
+    assert_eq!(
+        resolve_working_mem_bytes(Some(2048), 256, 0, 144, 80),
+        2048 * mib
+    );
+    assert_eq!(
+        resolve_working_mem_bytes(Some(0), 256, 0, 144, 80),
+        u64::MAX
+    );
 
     let (cfg, warnings) = lookup(&[(MAX_WORKING_MEM_MB_ENV, "2048")]);
     assert!(warnings.is_empty());
@@ -521,7 +571,13 @@ fn zarr_and_pmtiles_cache_budgets_env_and_flag_1022() {
     assert_eq!((cfg.zarr_cache_mb, cfg.pmtiles_cache_mb), (288, 32));
     let entries = cfg.effective_entries_with_sources();
     let find = |k| entries.iter().find(|e| e.0 == k).unwrap();
-    assert_eq!((find(ZARR_CACHE_MB_ENV).1.as_str(), find(ZARR_CACHE_MB_ENV).2), ("288", ConfigSource::Flag));
+    assert_eq!(
+        (
+            find(ZARR_CACHE_MB_ENV).1.as_str(),
+            find(ZARR_CACHE_MB_ENV).2
+        ),
+        ("288", ConfigSource::Flag)
+    );
     assert_eq!(find(PMTILES_CACHE_MB_ENV).2, ConfigSource::Env);
 }
 
@@ -535,10 +591,16 @@ fn zarr_and_pmtiles_budgets_reach_tiler_context_1022() {
     ]);
     let engine = crate::TileEngine::boot(cfg.engine_boot_config());
     assert_eq!(engine.tiler.zarr_caches.remote_chunks.max_bytes(), 32 * mib);
-    assert_eq!(engine.tiler.zarr_caches.decoded_chunks.max_bytes(), 32 * mib);
+    assert_eq!(
+        engine.tiler.zarr_caches.decoded_chunks.max_bytes(),
+        32 * mib
+    );
     assert_eq!(engine.tiler.zarr_caches.shard_indexes.max_bytes(), 8 * mib);
     assert_eq!(engine.tiler.pmtiles.leaf_dir_cache.max_bytes(), 8 * mib);
-    assert_eq!(engine.tiler.pmtiles.decoded_tile_cache.max_bytes(), 32 * mib);
+    assert_eq!(
+        engine.tiler.pmtiles.decoded_tile_cache.max_bytes(),
+        32 * mib
+    );
 
     let (cfg, _) = lookup(&[
         (CACHE_MB_ENV, "0"),
@@ -561,13 +623,19 @@ fn proj_data_and_datum_grids() {
 
     let (cfg, warnings) = lookup(&[
         (PROJ_DATA_ENV, " /opt/proj "),
-        (DATUM_GRIDS_ENV, "4267=us_noaa_conus.tif, EPSG:4283 = au_icsm_GDA94_GDA2020_conformal.tif,"),
+        (
+            DATUM_GRIDS_ENV,
+            "4267=us_noaa_conus.tif, EPSG:4283 = au_icsm_GDA94_GDA2020_conformal.tif,",
+        ),
     ]);
     assert!(warnings.is_empty());
     assert_eq!(cfg.proj_data_dir, Some(PathBuf::from("/opt/proj")));
     assert_eq!(
         cfg.datum_grids,
-        vec![(4267, "us_noaa_conus.tif".into()), (4283, "au_icsm_GDA94_GDA2020_conformal.tif".into())]
+        vec![
+            (4267, "us_noaa_conus.tif".into()),
+            (4283, "au_icsm_GDA94_GDA2020_conformal.tif".into())
+        ]
     );
     assert_eq!(cfg.engine_boot_config().datum_grids, cfg.datum_grids);
 

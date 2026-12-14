@@ -74,13 +74,11 @@ fn cached_speculative_tail(
     expected_total_size: u64,
     expected_validator: Option<&str>,
 ) -> Option<(Bytes, u64, Option<String>)> {
-    let packed = caches
-        .remote_chunks
-        .get(&scoped_whole_shard_cache_key(
-            uri,
-            revision,
-            expected_validator,
-        ))?;
+    let packed = caches.remote_chunks.get(&scoped_whole_shard_cache_key(
+        uri,
+        revision,
+        expected_validator,
+    ))?;
     if packed.len() < 20 {
         return None;
     }
@@ -130,8 +128,9 @@ pub(super) async fn fetch_suffix_with_size_retry<S: ByteStore>(
     uri: &str,
     probe_bytes: u64,
     index_bytes: u64,
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    credit: Option<crate::zarr::cache::SpeculativeCreditGuard<'_>>,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))] credit: Option<
+        crate::zarr::cache::SpeculativeCreditGuard<'_>,
+    >,
 ) -> Result<Option<SuffixFetch>, IoError> {
     let suffix_res = {
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -247,10 +246,16 @@ pub(super) async fn resolve_or_claim_shard_tail_flight<S: ByteStore>(
     let root_scope = revision.map(ZarrSourceRevision::root_scope_key);
     let generation = revision.map_or(0, ZarrSourceRevision::data_generation_u64);
     let size_key = scoped_cache_key(uri, full_scope.as_deref());
-    let canonical_key: Arc<str> =
-        Arc::from(scoped_suffix_cache_key(uri, full_scope.as_deref(), index_bytes));
-    let index_key: Arc<str> =
-        Arc::from(scoped_suffix_cache_key(uri, root_scope.as_deref(), index_bytes));
+    let canonical_key: Arc<str> = Arc::from(scoped_suffix_cache_key(
+        uri,
+        full_scope.as_deref(),
+        index_bytes,
+    ));
+    let index_key: Arc<str> = Arc::from(scoped_suffix_cache_key(
+        uri,
+        root_scope.as_deref(),
+        index_bytes,
+    ));
 
     let resolve_confirmed = |footer: Bytes, total_size: u64, validator: Option<String>| {
         if speculative.is_some()
@@ -290,13 +295,12 @@ pub(super) async fn resolve_or_claim_shard_tail_flight<S: ByteStore>(
                 } else {
                     let (probe_bytes, credit, array_size_hint_key) = if let Some(spec) = speculative
                     {
-                        let hint_key = uri
-                            .rsplit_once("/c/")
-                            .or_else(|| uri.rsplit_once('/'))
-                            .map(|(prefix, _)| {
+                        let hint_key = uri.rsplit_once("/c/").or_else(|| uri.rsplit_once('/')).map(
+                            |(prefix, _)| {
                                 let base = format!("{prefix}/#shard_size_hint");
                                 scoped_cache_key(&base, root_scope.as_deref())
-                            });
+                            },
+                        );
                         let known_or_hint_sz =
                             caches.remote_chunks.cached_size(&size_key).or_else(|| {
                                 hint_key
@@ -354,9 +358,7 @@ pub(super) async fn resolve_or_claim_shard_tail_flight<S: ByteStore>(
                                     Some(total_size),
                                     size_epoch,
                                 );
-                                if from_suffix
-                                    && let Some(ref hint_key) = array_size_hint_key
-                                {
+                                if from_suffix && let Some(ref hint_key) = array_size_hint_key {
                                     caches.remote_chunks.record_size_if_epoch(
                                         hint_key,
                                         Some(total_size),

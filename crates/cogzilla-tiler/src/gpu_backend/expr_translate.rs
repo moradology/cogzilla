@@ -1,13 +1,10 @@
 //! Expression VM / spectral index translation to GPU instructions and bbox eval.
 
-
+use crate::ExprProgram;
 use bytes::Bytes;
-use cogzilla_gpu::{
-    CoalescedJob, CoalescedOutput, GpuInstr, GpuOp, GpuPixelOutput, pack_rgb_lut,
-};
+use cogzilla_gpu::{CoalescedJob, CoalescedOutput, GpuInstr, GpuOp, GpuPixelOutput, pack_rgb_lut};
 use cogzilla_kernel::expr_vm::{GPU_MAX_BANDS, GPU_MAX_OPS, Op};
 use cogzilla_kernel::{BandSource, ResampleMode, SpectralExpr};
-use crate::ExprProgram;
 
 use super::*;
 
@@ -108,7 +105,8 @@ impl GpuBackend {
         if dst_w == 0 || dst_h == 0 {
             return None;
         }
-        let out_kind = styled_pixel_output_for_lut(out.style.format, out.return_mask, false, out.rgb_lut)?;
+        let out_kind =
+            styled_pixel_output_for_lut(out.style.format, out.return_mask, false, out.rgb_lut)?;
         let readback_bytes = match out_kind {
             GpuPixelOutput::IndexedU8 => dst_w * dst_h,
             GpuPixelOutput::Rgba8 => dst_w * dst_h * 4,
@@ -258,7 +256,6 @@ impl GpuBackend {
         Some(Bytes::from(raw))
     }
 
-
     /// Compile 3 `ExprProgram`s (`[R, G, B]`) into a single packed GPU instruction buffer
     /// referencing a unified deduplicated `unique_bands` slice (`<= 8` bands, `<= 256` total ops).
     pub(crate) fn compile_expr_rgb_to_gpu(
@@ -287,5 +284,4 @@ impl GpuBackend {
         }
         Some((packed, lens))
     }
-
 }

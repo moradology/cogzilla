@@ -68,10 +68,8 @@ fn fork_safe_survives_locked_parent_mutex_and_child_drop() {
 
 #[test]
 fn context_fork_rebuilds_tiler_and_disables_disk_cache() {
-    let dir = std::env::temp_dir().join(format!(
-        "cogzilla_py_ctx_fork_disk_{}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("cogzilla_py_ctx_fork_disk_{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("create disk cache dir");
 
     let ctx = ContextInner::new(16, Some(dir.clone()), 4, false).expect("context");

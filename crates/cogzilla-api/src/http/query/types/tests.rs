@@ -1,7 +1,7 @@
 use super::*;
-use cogzilla_tiler::style::resolve::{PERCENTILE_RESCALE_ERR, numeric_rescale_at};
 use crate::http::query::parse_query;
 use cogzilla_tiff::{Compression, Predictor};
+use cogzilla_tiler::style::resolve::{PERCENTILE_RESCALE_ERR, numeric_rescale_at};
 
 fn empty_query() -> ParsedQuery {
     parse_query(None)
@@ -23,7 +23,12 @@ fn has_explicit_tile_size_detects_all_size_keys() {
     let mut pq = empty_query();
     assert!(!pq.has_explicit_tile_size());
 
-    pq.keys = vec!["assets".into(), "bidx".into(), "width".into(), "height".into()];
+    pq.keys = vec![
+        "assets".into(),
+        "bidx".into(),
+        "width".into(),
+        "height".into(),
+    ];
     assert!(!pq.has_explicit_tile_size());
 
     for key in ["tile_size", "tilesize", "size", "scale"] {
@@ -37,7 +42,10 @@ fn has_explicit_tile_size_detects_all_size_keys() {
 fn forget_asset_entries_clears_structured_entries_but_keeps_asset_names() {
     let mut pq = empty_query();
     pq.assets = vec!["red".into(), "nir".into()];
-    pq.asset_entries.push(AssetEntry { name: "red".into(), ..Default::default() });
+    pq.asset_entries.push(AssetEntry {
+        name: "red".into(),
+        ..Default::default()
+    });
     pq.asset_bidx_by_name.push(("red".into(), vec![1]));
 
     pq.forget_asset_entries();
@@ -110,7 +118,11 @@ fn temporal_windows_validates_named_and_repeatable_forms() {
     let mut only_a = empty_query();
     only_a.datetime_a = Some("2023-01-01T00:00:00Z".into());
     let err = only_a.temporal_windows().unwrap_err();
-    assert!(err.to_string().contains("requires both datetime_a and datetime_b"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("requires both datetime_a and datetime_b"),
+        "{err}"
+    );
 
     // Gap (datetime_a + datetime_c without datetime_b) -> error
     let mut gap = empty_query();
@@ -142,7 +154,11 @@ fn temporal_windows_validates_named_and_repeatable_forms() {
     let mut too_many = empty_query();
     too_many.datetimes = vec!["2023-01-01T00:00:00Z".into(); 5];
     let err = too_many.temporal_windows().unwrap_err();
-    assert!(err.to_string().contains("too many temporal windows (5; max 4)"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("too many temporal windows (5; max 4)"),
+        "{err}"
+    );
 
     // Invalid datetime in repeatable list reports 1-based window index
     let mut bad_dt = empty_query();
@@ -184,7 +200,10 @@ fn geotiff_write_options_and_ortho_options_map_fields() {
     let ortho = pq.ortho_options();
     assert_eq!(ortho.rpc_override, Some(true));
     assert_eq!(ortho.rpc_height, Some(123.5));
-    assert_eq!(ortho.dem_url.as_deref(), Some("https://example.invalid/dem.tif"));
+    assert_eq!(
+        ortho.dem_url.as_deref(),
+        Some("https://example.invalid/dem.tif")
+    );
     assert_eq!(ortho.rpc_height_offset, -12.25);
 }
 
@@ -197,7 +216,10 @@ fn parse_color_formula_accepts_valid_and_rejects_invalid() {
     assert!(pq.parse_color_formula().unwrap().is_some());
 
     pq.color_formula = Some("NotARealOp RGB 1.5".into());
-    assert!(matches!(pq.parse_color_formula(), Err(TilerError::BadRequest(_))));
+    assert!(matches!(
+        pq.parse_color_formula(),
+        Err(TilerError::BadRequest(_))
+    ));
 }
 
 #[test]
@@ -208,28 +230,59 @@ fn numeric_rescale_extractors_handle_empty_numeric_and_percentile() {
     assert_eq!(pq.numeric_rescales().unwrap(), vec![]);
     assert!(pq.numeric_rescale_pairs().is_ok());
 
-    pq.rescale = vec![RescaleSpec::Numeric(0.0, 100.0), RescaleSpec::Numeric(10.0, 200.0)];
+    pq.rescale = vec![
+        RescaleSpec::Numeric(0.0, 100.0),
+        RescaleSpec::Numeric(10.0, 200.0),
+    ];
     assert!(!pq.has_percentile_rescale());
-    assert_eq!(numeric_rescale_at(&pq.rescale, 0).unwrap(), Some((0.0, 100.0)));
-    assert_eq!(numeric_rescale_at(&pq.rescale, 1).unwrap(), Some((10.0, 200.0)));
+    assert_eq!(
+        numeric_rescale_at(&pq.rescale, 0).unwrap(),
+        Some((0.0, 100.0))
+    );
+    assert_eq!(
+        numeric_rescale_at(&pq.rescale, 1).unwrap(),
+        Some((10.0, 200.0))
+    );
     assert_eq!(numeric_rescale_at(&pq.rescale, 2).unwrap(), None);
-    assert_eq!(pq.numeric_rescales().unwrap(), vec![(0.0, 100.0), (10.0, 200.0)]);
+    assert_eq!(
+        pq.numeric_rescales().unwrap(),
+        vec![(0.0, 100.0), (10.0, 200.0)]
+    );
     assert!(pq.numeric_rescale_pairs().is_ok());
 
-    pq.rescale = vec![RescaleSpec::Numeric(0.0, 100.0), RescaleSpec::Percentile(2.0, 98.0)];
+    pq.rescale = vec![
+        RescaleSpec::Numeric(0.0, 100.0),
+        RescaleSpec::Percentile(2.0, 98.0),
+    ];
     assert!(pq.has_percentile_rescale());
-    assert_eq!(numeric_rescale_at(&pq.rescale, 0).unwrap(), Some((0.0, 100.0)));
-    assert!(matches!(numeric_rescale_at(&pq.rescale, 1), Err(TilerError::BadRequest(_))));
-    assert!(matches!(pq.numeric_rescales(), Err(TilerError::BadRequest(_))));
-    assert_eq!(pq.numeric_rescale_pairs().unwrap_err(), PERCENTILE_RESCALE_ERR);
+    assert_eq!(
+        numeric_rescale_at(&pq.rescale, 0).unwrap(),
+        Some((0.0, 100.0))
+    );
+    assert!(matches!(
+        numeric_rescale_at(&pq.rescale, 1),
+        Err(TilerError::BadRequest(_))
+    ));
+    assert!(matches!(
+        pq.numeric_rescales(),
+        Err(TilerError::BadRequest(_))
+    ));
+    assert_eq!(
+        pq.numeric_rescale_pairs().unwrap_err(),
+        PERCENTILE_RESCALE_ERR
+    );
 }
 
 #[test]
 fn parse_bool_and_parse_bool_encoded_cover_all_tokens() {
-    for truthy in ["true", "TRUE", "1", "yes", "Yes", "on", "ON", "t", "T", "y", "Y"] {
+    for truthy in [
+        "true", "TRUE", "1", "yes", "Yes", "on", "ON", "t", "T", "y", "Y",
+    ] {
         assert_eq!(parse_bool(truthy), Some(true), "{truthy}");
     }
-    for falsy in ["false", "FALSE", "0", "no", "No", "off", "OFF", "f", "F", "n", "N"] {
+    for falsy in [
+        "false", "FALSE", "0", "no", "No", "off", "OFF", "f", "F", "n", "N",
+    ] {
         assert_eq!(parse_bool(falsy), Some(false), "{falsy}");
     }
     for invalid in ["", "2", "maybe", " true ", "false "] {
@@ -259,9 +312,18 @@ fn parse_nodata_value_handles_special_floats_and_rejects_bad_input() {
 
 #[test]
 fn parse_histogram_bins_spec_validates_counts_and_edges() {
-    assert_eq!(parse_histogram_bins_spec("10", 1000, 1001, true), Ok(HistogramBinsSpec::Count(10)));
-    assert_eq!(parse_histogram_bins_spec(" 1 ", 1000, 1001, true), Ok(HistogramBinsSpec::Count(1)));
-    assert_eq!(parse_histogram_bins_spec("100", 100, 101, true), Ok(HistogramBinsSpec::Count(100)));
+    assert_eq!(
+        parse_histogram_bins_spec("10", 1000, 1001, true),
+        Ok(HistogramBinsSpec::Count(10))
+    );
+    assert_eq!(
+        parse_histogram_bins_spec(" 1 ", 1000, 1001, true),
+        Ok(HistogramBinsSpec::Count(1))
+    );
+    assert_eq!(
+        parse_histogram_bins_spec("100", 100, 101, true),
+        Ok(HistogramBinsSpec::Count(100))
+    );
     assert!(parse_histogram_bins_spec("0", 1000, 1001, true).is_err());
     assert!(parse_histogram_bins_spec("101", 100, 101, true).is_err());
     assert!(parse_histogram_bins_spec("-5", 1000, 1001, true).is_err());
@@ -286,7 +348,10 @@ fn parse_histogram_bins_spec_validates_counts_and_edges() {
 #[test]
 fn parse_histogram_range_spec_and_strict() {
     assert_eq!(parse_histogram_range_spec("0,100", false), Ok((0.0, 100.0)));
-    assert_eq!(parse_histogram_range_spec("[ -5.5 , 12.5 ]", false), Ok((-5.5, 12.5)));
+    assert_eq!(
+        parse_histogram_range_spec("[ -5.5 , 12.5 ]", false),
+        Ok((-5.5, 12.5))
+    );
     assert!(parse_histogram_range_spec("5,5", false).is_err());
     assert_eq!(parse_histogram_range_spec("5,5", true), Ok((5.0, 5.0)));
     assert!(parse_histogram_range_spec("10,5", true).is_err());
@@ -294,7 +359,10 @@ fn parse_histogram_range_spec_and_strict() {
     assert!(parse_histogram_range_spec("10", false).is_err());
     assert!(parse_histogram_range_spec("0,inf", false).is_err());
 
-    assert_eq!(parse_histogram_range_strict("0,100", false), Ok((0.0, 100.0)));
+    assert_eq!(
+        parse_histogram_range_strict("0,100", false),
+        Ok((0.0, 100.0))
+    );
     assert_eq!(parse_histogram_range_strict("5,5", true), Ok((5.0, 5.0)));
     assert!(parse_histogram_range_strict("5,5", false).is_err());
     assert!(parse_histogram_range_strict("[0,100]", false).is_err());
@@ -314,7 +382,10 @@ fn validate_stac_datetime_range_accepts_rfc3339_and_open_intervals() {
         "2023-01-01T00:00:00Z/",
         "/2023-12-31T23:59:59Z",
     ] {
-        assert!(validate_stac_datetime_range(valid), "expected valid: {valid}");
+        assert!(
+            validate_stac_datetime_range(valid),
+            "expected valid: {valid}"
+        );
     }
 
     for invalid in [
@@ -329,7 +400,10 @@ fn validate_stac_datetime_range_accepts_rfc3339_and_open_intervals() {
         "2023-01-01T00:00:00Z/not-a-date",
         "2023-01-01T00:00:00Z/2023-06-01T00:00:00Z/2023-12-31T00:00:00Z",
     ] {
-        assert!(!validate_stac_datetime_range(invalid), "expected invalid: {invalid}");
+        assert!(
+            !validate_stac_datetime_range(invalid),
+            "expected invalid: {invalid}"
+        );
     }
 }
 
@@ -365,13 +439,25 @@ fn parse_resample_mode_covers_all_modes_and_rejects_unknown() {
 fn parse_resample_mode_strict_enforces_parameter_specific_allowlists() {
     use super::super::dialect::parse_resample_mode_strict;
     // cubicspline alias is rejected for both parameters, while cubic_spline is accepted
-    assert_eq!(parse_resample_mode_strict("resampling", "cubicspline"), None);
+    assert_eq!(
+        parse_resample_mode_strict("resampling", "cubicspline"),
+        None
+    );
     assert_eq!(parse_resample_mode_strict("reproject", "cubicspline"), None);
-    assert_eq!(parse_resample_mode_strict("resampling", "cubic_spline"), Some(ResampleMode::CubicSpline));
-    assert_eq!(parse_resample_mode_strict("reproject", "cubic_spline"), Some(ResampleMode::CubicSpline));
+    assert_eq!(
+        parse_resample_mode_strict("resampling", "cubic_spline"),
+        Some(ResampleMode::CubicSpline)
+    );
+    assert_eq!(
+        parse_resample_mode_strict("reproject", "cubic_spline"),
+        Some(ResampleMode::CubicSpline)
+    );
 
     // gauss is valid for resampling, rejected for reproject
-    assert_eq!(parse_resample_mode_strict("resampling", "gauss"), Some(ResampleMode::Gauss));
+    assert_eq!(
+        parse_resample_mode_strict("resampling", "gauss"),
+        Some(ResampleMode::Gauss)
+    );
     assert_eq!(parse_resample_mode_strict("reproject", "gauss"), None);
 
     // warp-only aggregate modes are valid for reproject, rejected for resampling
@@ -383,14 +469,30 @@ fn parse_resample_mode_strict_enforces_parameter_specific_allowlists() {
         ("q3", ResampleMode::Q3),
         ("sum", ResampleMode::Sum),
     ] {
-        assert_eq!(parse_resample_mode_strict("reproject", name), Some(expected), "reproject/{name}");
-        assert_eq!(parse_resample_mode_strict("resampling", name), None, "resampling/{name}");
+        assert_eq!(
+            parse_resample_mode_strict("reproject", name),
+            Some(expected),
+            "reproject/{name}"
+        );
+        assert_eq!(
+            parse_resample_mode_strict("resampling", name),
+            None,
+            "resampling/{name}"
+        );
     }
 
     // common modes accepted for both
-    for name in ["nearest", "bilinear", "cubic", "lanczos", "average", "mode", "rms"] {
-        assert!(parse_resample_mode_strict("resampling", name).is_some(), "resampling/{name}");
-        assert!(parse_resample_mode_strict("reproject", name).is_some(), "reproject/{name}");
+    for name in [
+        "nearest", "bilinear", "cubic", "lanczos", "average", "mode", "rms",
+    ] {
+        assert!(
+            parse_resample_mode_strict("resampling", name).is_some(),
+            "resampling/{name}"
+        );
+        assert!(
+            parse_resample_mode_strict("reproject", name).is_some(),
+            "reproject/{name}"
+        );
     }
     assert_eq!(parse_resample_mode_strict("resampling", "invalid"), None);
     assert_eq!(parse_resample_mode_strict("reproject", "invalid"), None);

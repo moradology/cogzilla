@@ -35,12 +35,7 @@ fn combine_asset_infos_union_intersection_and_fallbacks() {
     assert_eq!(union.sample_type, SampleType::Uint16);
     assert_eq!((union.width, union.height), (64, 64));
 
-    let inter = combine_asset_infos(
-        vec![a, b],
-        &names,
-        None,
-        EpochFootprintMode::Intersection,
-    );
+    let inter = combine_asset_infos(vec![a, b], &names, None, EpochFootprintMode::Intersection);
     assert_eq!(inter.bounds_wgs84, [10.0, 15.0, 20.0, 25.0]);
     assert_eq!(inter.band_count, 2);
 
@@ -294,7 +289,10 @@ mod async_tests {
         assert!(png.bytes.starts_with(b"\x89PNG"));
 
         // point() returns first band (slot default 1), while point_per_asset() preserves all bands.
-        let pt = reader.point(10.5, 20.5, &PointOpts::default()).await.unwrap();
+        let pt = reader
+            .point(10.5, 20.5, &PointOpts::default())
+            .await
+            .unwrap();
         assert_eq!(pt.band_names, vec!["spectral"]);
         assert!((pt.values[0].unwrap() - 42.0).abs() < 1e-3);
 
@@ -308,7 +306,10 @@ mod async_tests {
         assert!((per_asset[0].values[1].unwrap() - 84.0).abs() < 1e-3);
 
         // Multi-band COG without slot_bands prefixes statistics keys as `{name}_{band_key}`.
-        let stats = reader.statistics(&DatasetStatsOpts::default()).await.unwrap();
+        let stats = reader
+            .statistics(&DatasetStatsOpts::default())
+            .await
+            .unwrap();
         let s1 = stats.bands.get("spectral_b1").expect("spectral_b1");
         let s2 = stats.bands.get("spectral_b2").expect("spectral_b2");
         assert!((s1.mean.unwrap() - 42.0).abs() < 1e-3);
@@ -458,7 +459,10 @@ mod async_tests {
         assert!((pt.values[0].unwrap() - 75.0).abs() < 1e-3);
 
         // Statistics with slot_bands keys directly by asset name using selected band.
-        let stats = reader.statistics(&DatasetStatsOpts::default()).await.unwrap();
+        let stats = reader
+            .statistics(&DatasetStatsOpts::default())
+            .await
+            .unwrap();
         let m_stat = stats.bands.get("multi").expect("multi band 2 stat");
         assert!((m_stat.mean.unwrap() - 75.0).abs() < 1e-3);
         assert!(stats.bands.contains_key("ramp"));
@@ -546,7 +550,10 @@ mod async_tests {
         assert!((buf.band_to_f32(0).unwrap()[0] - 0.5).abs() < 1e-4);
 
         // Single-band COGs without slot_bands key statistics directly by asset name.
-        let stats = reader.statistics(&DatasetStatsOpts::default()).await.unwrap();
+        let stats = reader
+            .statistics(&DatasetStatsOpts::default())
+            .await
+            .unwrap();
         assert!((stats.bands["red"].mean.unwrap() - 100.0).abs() < 1e-3);
         assert!((stats.bands["nir"].mean.unwrap() - 300.0).abs() < 1e-3);
 
@@ -662,7 +669,10 @@ mod async_tests {
         assert!(gt.bytes.starts_with(b"II*\0") || gt.bytes.starts_with(b"MM\0*"));
 
         // Point & point_per_asset & statistics.
-        let pt = reader.point(-4.5, 35.5, &PointOpts::default()).await.unwrap();
+        let pt = reader
+            .point(-4.5, 35.5, &PointOpts::default())
+            .await
+            .unwrap();
         assert_eq!(pt.values.len(), 2);
         assert!((pt.values[0].unwrap() - 50.0).abs() < 1e-3);
         assert!((pt.values[1].unwrap() - 20.0).abs() < 1e-3);
@@ -674,7 +684,10 @@ mod async_tests {
         assert_eq!(per_asset.len(), 2);
         assert!((per_asset[1].values[0].unwrap() - 20.0).abs() < 1e-3);
 
-        let stats = reader.statistics(&DatasetStatsOpts::default()).await.unwrap();
+        let stats = reader
+            .statistics(&DatasetStatsOpts::default())
+            .await
+            .unwrap();
         assert!((stats.bands["cog"].mean.unwrap() - 50.0).abs() < 1e-3);
         assert!((stats.bands["zarr"].mean.unwrap() - 20.0).abs() < 1e-3);
     }
@@ -757,7 +770,10 @@ mod async_tests {
         .unwrap();
 
         assert!(format!("{diff_reader:?}").contains("StacMultiEpochReader"));
-        assert_eq!(diff_reader.footprint_mode(), EpochFootprintMode::Intersection);
+        assert_eq!(
+            diff_reader.footprint_mode(),
+            EpochFootprintMode::Intersection
+        );
         assert!(diff_reader.rewritten_expr().is_some());
 
         let info = diff_reader.info();
@@ -886,10 +902,7 @@ mod async_tests {
             "mem://stac-vec/multi.tif",
             make_cog_f32(16, 16, bounds, &[15.0, 75.0]),
         );
-        store.insert(
-            "mem://stac-vec/ramp.tif",
-            make_ramp_cog_f32(16, 16, bounds),
-        );
+        store.insert("mem://stac-vec/ramp.tif", make_ramp_cog_f32(16, 16, bounds));
         let item = serde_json::json!({
             "type": "Feature",
             "id": "stac-vec-item",
@@ -902,7 +915,9 @@ mod async_tests {
         store.insert("mem://stac-vec/item.json", item.to_string().into_bytes());
 
         let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
-        let parsed = load_stac_item(&ctx, "mem://stac-vec/item.json").await.unwrap();
+        let parsed = load_stac_item(&ctx, "mem://stac-vec/item.json")
+            .await
+            .unwrap();
         // Explicit slot_bands forces the polymorphic StacReader render path.
         let reader = StacReader::from_item_with_opts(
             Arc::clone(&ctx),
@@ -915,7 +930,13 @@ mod async_tests {
         .unwrap();
 
         let geobox_8x8 = |a, b, c, d, e, f| {
-            GeoBox::new(CrsModel::WGS84, cogzilla_raster::Affine2D { a, b, c, d, e, f }, 8, 8).unwrap()
+            GeoBox::new(
+                CrsModel::WGS84,
+                cogzilla_raster::Affine2D { a, b, c, d, e, f },
+                8,
+                8,
+            )
+            .unwrap()
         };
         let north_up = geobox_8x8(0.125, 0.0, 2.0, 0.0, -0.125, 4.0);
         let south_up = geobox_8x8(0.125, 0.0, 2.0, 0.0, 0.125, 3.0);
@@ -961,8 +982,18 @@ mod async_tests {
             rescale: (0.0, 100.0),
             colormap: ColormapName::Grayscale,
         };
-        let raster_plan = RenderPlan::new(single_b1.clone(), TilerOutputFormat::Raster(OutputFormat::Png));
-        assert!(reader.render(&south_up, &raster_plan).await.unwrap().bytes.starts_with(b"\x89PNG"));
+        let raster_plan = RenderPlan::new(
+            single_b1.clone(),
+            TilerOutputFormat::Raster(OutputFormat::Png),
+        );
+        assert!(
+            reader
+                .render(&south_up, &raster_plan)
+                .await
+                .unwrap()
+                .bytes
+                .starts_with(b"\x89PNG")
+        );
 
         // Remapped GeoTIFF on rotated GeoBox preserves exact affine and remapped band 2 (75.0).
         let gt_plan = RenderPlan::new(single_b1, TilerOutputFormat::GeoTiff(Default::default()));
@@ -975,16 +1006,32 @@ mod async_tests {
         let reopened = gt_ctx.open_cog("mem://rot_stac_out.tif").await.unwrap();
         let got_aff = reopened.index.full_res().pixel_to_crs;
         let diffs = [
-            got_aff.a - rotated.affine.a, got_aff.b - rotated.affine.b, got_aff.c - rotated.affine.c,
-            got_aff.d - rotated.affine.d, got_aff.e - rotated.affine.e, got_aff.f - rotated.affine.f,
+            got_aff.a - rotated.affine.a,
+            got_aff.b - rotated.affine.b,
+            got_aff.c - rotated.affine.c,
+            got_aff.d - rotated.affine.d,
+            got_aff.e - rotated.affine.e,
+            got_aff.f - rotated.affine.f,
         ];
-        assert!(diffs.iter().all(|d| d.abs() < 1e-6), "rotated STAC GeoTIFF affine mismatch: got {got_aff:?}");
+        assert!(
+            diffs.iter().all(|d| d.abs() < 1e-6),
+            "rotated STAC GeoTIFF affine mismatch: got {got_aff:?}"
+        );
         let rt = CogReader::from_opened(Arc::clone(&gt_ctx), reopened)
-            .read(&north_up, &ReadOpts { resample: ResampleMode::Nearest, ..ReadOpts::default() })
+            .read(
+                &north_up,
+                &ReadOpts {
+                    resample: ResampleMode::Nearest,
+                    ..ReadOpts::default()
+                },
+            )
             .await
             .unwrap();
         assert!(
-            rt.band_f32_slice(0).unwrap().iter().all(|&v| (v - 75.0).abs() < 1e-4),
+            rt.band_f32_slice(0)
+                .unwrap()
+                .iter()
+                .all(|&v| (v - 75.0).abs() < 1e-4),
             "reopened rotated STAC GeoTIFF pixels did not match remapped band 2"
         );
 
@@ -1004,7 +1051,10 @@ mod async_tests {
             Some(vec![1]),
             None,
         );
-        let f64_err = f64_reader.render(&south_up, &rot_gt_plan).await.unwrap_err();
+        let f64_err = f64_reader
+            .render(&south_up, &rot_gt_plan)
+            .await
+            .unwrap_err();
         assert!(
             matches!(f64_err, TilerError::NotImplemented(_)),
             "expected NotImplemented for south-up wide f64 GeoTIFF, got {f64_err:?}"

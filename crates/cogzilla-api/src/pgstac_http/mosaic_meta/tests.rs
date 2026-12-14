@@ -107,7 +107,10 @@ fn pgstac_tileset_detail_and_list_wire_parity() {
     let list = build_tilesets_doc(
         "https://h",
         "/searches/s1",
-        [("WebMercatorQuad", "http://www.opengis.net/def/crs/EPSG/0/3857")],
+        [(
+            "WebMercatorQuad",
+            "http://www.opengis.net/def/crs/EPSG/0/3857",
+        )],
         bounds,
         &pairs,
     );

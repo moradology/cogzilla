@@ -172,7 +172,10 @@ fn dem_and_expression_compose_instead_of_dropping_algorithm() {
                 }
             );
             assert_eq!(rescale, (0.0, 255.0));
-            assert_eq!(colormap, cogzilla_kernel::parse_catalog_name("gray").unwrap());
+            assert_eq!(
+                colormap,
+                cogzilla_kernel::parse_catalog_name("gray").unwrap()
+            );
             assert!(math.is_some(), "pre-DEM math expression must be preserved");
         }
         other => panic!("expected Dem with math, got {other:?}"),
@@ -201,7 +204,10 @@ fn dem_and_expression_compose_instead_of_dropping_algorithm() {
         }
         .into_render_plan(|| 1)
         .unwrap_err();
-        assert!(matches!(err, TilerError::BadRequest(_)), "{expr}: got {err:?}");
+        assert!(
+            matches!(err, TilerError::BadRequest(_)),
+            "{expr}: got {err:?}"
+        );
     }
     assert!(matches!(
         RenderOptions {
@@ -483,8 +489,14 @@ fn into_read_opts_algorithm_precedence_and_unsupported_ops() {
         bands: Some(vec![4]),
         ..Default::default()
     };
-    assert!(matches!(short_speckle.into_read_opts(), Err(TilerError::BadRequest(_))));
-    assert!(matches!(short_speckle.into_render_plan(|| 4), Err(TilerError::BadRequest(_))));
+    assert!(matches!(
+        short_speckle.into_read_opts(),
+        Err(TilerError::BadRequest(_))
+    ));
+    assert!(matches!(
+        short_speckle.into_render_plan(|| 4),
+        Err(TilerError::BadRequest(_))
+    ));
 
     let surplus_speckle = RenderOptions {
         algorithm: Some("gamma_map".into()),

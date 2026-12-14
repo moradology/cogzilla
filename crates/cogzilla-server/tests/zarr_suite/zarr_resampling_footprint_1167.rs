@@ -50,8 +50,16 @@ fn write_v3_2d_array(dir: &Path, spec: &V3ArraySpec<'_>, raw_row_major: &[u8]) {
         .map(|j| lat_bounds[1] - (j as f64 + 0.5) * dy)
         .collect();
     let mut b = ZarrFixtureBuilder::v3()
-        .coord_f64("lat", &lats, json!({"standard_name": "latitude", "units": "degrees_north"}))
-        .coord_f64("lon", &lons, json!({"standard_name": "longitude", "units": "degrees_east"}))
+        .coord_f64(
+            "lat",
+            &lats,
+            json!({"standard_name": "latitude", "units": "degrees_north"}),
+        )
+        .coord_f64(
+            "lon",
+            &lons,
+            json!({"standard_name": "longitude", "units": "degrees_east"}),
+        )
         .array_meta(
             var_name,
             &[height as u64, width as u64],
@@ -149,10 +157,7 @@ async fn issue_1167_zarr_bbox_float32_4x4_footprint_modes_and_checkerboard() {
     //   q3   = pos 0.75*15 = 11.25 -> 20*0.75 + 24*0.25 = 21.0
     //   rms  = sqrt(sum(x^2)/16)
     let block_pattern: [f32; 16] = [
-        42.0, 10.0, 4.0, 14.0,
-        10.0, 24.0, 10.0, 6.0,
-        2.0, 16.0, 32.0, 10.0,
-        28.0, 10.0, 20.0, 12.0,
+        42.0, 10.0, 4.0, 14.0, 10.0, 24.0, 10.0, 6.0, 2.0, 16.0, 32.0, 10.0, 28.0, 10.0, 20.0, 12.0,
     ];
     let mut sorted = block_pattern;
     sorted.sort_by(f32::total_cmp);
@@ -426,7 +431,10 @@ async fn issue_1167_zarr_2x_tile_average_uses_true_footprint() {
     )
     .await;
     let (hdr, vals) = decode_npy_f32(&crs84_body);
-    assert!(hdr.contains("(1, 512, 512)"), "unexpected @2x header: {hdr}");
+    assert!(
+        hdr.contains("(1, 512, 512)"),
+        "unexpected @2x header: {hdr}"
+    );
     assert_eq!(vals.len(), 512 * 512);
     for (i, &v) in vals.iter().enumerate() {
         assert!(
@@ -480,23 +488,21 @@ async fn issue_1167_zarr_int32_and_float64_wide_dtype_mode_min_max_average() {
     //   even (bx+by): 9x 77, 3x 30, 2x 20, 2x 10 => mode = 77, min = 10, max = 77
     //   odd  (bx+by): 9x 20, 3x 30, 2x 10, 2x 77 => mode = 20, min = 10, max = 77
     let pat_even: [i32; 16] = [
-        77, 10, 77, 30,
-        20, 77, 77, 77,
-        30, 77, 10, 77,
-        77, 20, 30, 77,
+        77, 10, 77, 30, 20, 77, 77, 77, 30, 77, 10, 77, 77, 20, 30, 77,
     ];
     let pat_odd: [i32; 16] = [
-        20, 10, 20, 30,
-        77, 20, 20, 20,
-        30, 20, 10, 20,
-        20, 77, 30, 20,
+        20, 10, 20, 30, 77, 20, 20, 20, 30, 20, 10, 20, 20, 77, 30, 20,
     ];
     let allowed: HashSet<i32> = [10, 20, 30, 77].into_iter().collect();
 
     let mut classes = vec![0i32; src_w * src_h];
     for by in 0..out_h {
         for bx in 0..out_w {
-            let pat = if (bx + by) % 2 == 0 { &pat_even } else { &pat_odd };
+            let pat = if (bx + by) % 2 == 0 {
+                &pat_even
+            } else {
+                &pat_odd
+            };
             for dy in 0..4 {
                 for dx in 0..4 {
                     classes[(by * 4 + dy) * src_w + (bx * 4 + dx)] = pat[dy * 4 + dx];
@@ -543,7 +549,13 @@ async fn issue_1167_zarr_int32_and_float64_wide_dtype_mode_min_max_average() {
                     "bbox int32 {mode_name} invented non-source value {got} at ({bx},{by})"
                 );
                 let expected = match mode_name {
-                    "mode" => if (bx + by) % 2 == 0 { 77 } else { 20 },
+                    "mode" => {
+                        if (bx + by) % 2 == 0 {
+                            77
+                        } else {
+                            20
+                        }
+                    }
                     "min" => 10,
                     "max" => 77,
                     _ => unreachable!(),
@@ -575,10 +587,7 @@ async fn issue_1167_zarr_int32_and_float64_wide_dtype_mode_min_max_average() {
 
     // C. /zarr/tiles (1x 256px AND @2x 512px) on WebMercatorQuad with mode, min, max:
     //    Every valid pixel (where mask != 0) MUST be strictly in {10, 20, 30, 77}.
-    for tile_path in [
-        "WebMercatorQuad/0/0/0.npy",
-        "WebMercatorQuad/0/0/0@2x.npy",
-    ] {
+    for tile_path in ["WebMercatorQuad/0/0/0.npy", "WebMercatorQuad/0/0/0@2x.npy"] {
         for mode_name in ["mode", "min", "max"] {
             let body = get_ok_bytes(
                 &engine,
@@ -612,10 +621,22 @@ async fn issue_1167_zarr_int32_and_float64_wide_dtype_mode_min_max_average() {
     //    Block values: 10x 16_777_217.0, 6x 16_777_219.0
     //    => exact mode = 16_777_217.0, exact average = (10*16777217 + 6*16777219)/16 = 16_777_217.75
     let f64_pat: [f64; 16] = [
-        16_777_217.0, 16_777_219.0, 16_777_217.0, 16_777_217.0,
-        16_777_219.0, 16_777_217.0, 16_777_219.0, 16_777_217.0,
-        16_777_217.0, 16_777_219.0, 16_777_217.0, 16_777_219.0,
-        16_777_217.0, 16_777_217.0, 16_777_219.0, 16_777_217.0,
+        16_777_217.0,
+        16_777_219.0,
+        16_777_217.0,
+        16_777_217.0,
+        16_777_219.0,
+        16_777_217.0,
+        16_777_219.0,
+        16_777_217.0,
+        16_777_217.0,
+        16_777_219.0,
+        16_777_217.0,
+        16_777_219.0,
+        16_777_217.0,
+        16_777_217.0,
+        16_777_219.0,
+        16_777_217.0,
     ];
     let mut f64_data = vec![0.0f64; src_w * src_h];
     for by in 0..out_h {

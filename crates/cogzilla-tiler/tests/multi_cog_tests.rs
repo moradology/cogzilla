@@ -4,21 +4,19 @@
 use std::sync::Arc;
 
 use cogzilla_io::MemoryByteStore;
-#[cfg(feature = "expr-vm")]
-use cogzilla_tiler::ExprProgram;
-use cogzilla_kernel::{
-    ColormapName, OutputFormat, ResampleMode, SpectralExpr, f32_npy_shape,
-};
+use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode, SpectralExpr, f32_npy_shape};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::TileCoord;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
-use cogzilla_tiler::{
-    BandSelection, DatasetReader, MultiCogReader, PointOpts,
-    ReadOpts, RenderPlan, RenderStyle, TileRequest, TilerContext, TilerError, TilerOutputFormat,
-    cogs_share_base_grid, validate_multi_cog_grid,
-};
 #[cfg(feature = "zonal")]
 use cogzilla_tiler::DatasetStatsOpts;
+#[cfg(feature = "expr-vm")]
+use cogzilla_tiler::ExprProgram;
+use cogzilla_tiler::{
+    BandSelection, DatasetReader, MultiCogReader, PointOpts, ReadOpts, RenderPlan, RenderStyle,
+    TileRequest, TilerContext, TilerError, TilerOutputFormat, cogs_share_base_grid,
+    validate_multi_cog_grid,
+};
 use cogzilla_tms::GeoBox;
 
 fn make_single_band_cog(vals: &[f32], w: u32, h: u32, bbox: [f64; 4], epsg: u16) -> Vec<u8> {
@@ -41,9 +39,18 @@ fn tile_covering_wgs84(lon: f64, lat: f64, z: u8) -> TileCoord {
 async fn validate_multi_cog_grid_accepts_coregistered_and_rejects_mismatched_grids() {
     let bbox = [-10.0, 40.0, -9.0, 41.0];
     let store = MemoryByteStore::new();
-    store.insert("mem://a.tif", make_single_band_cog(&[1.0; 256], 16, 16, bbox, 4326));
-    store.insert("mem://b.tif", make_single_band_cog(&[2.0; 256], 16, 16, bbox, 4326));
-    store.insert("mem://small.tif", make_single_band_cog(&[3.0; 64], 8, 8, bbox, 4326));
+    store.insert(
+        "mem://a.tif",
+        make_single_band_cog(&[1.0; 256], 16, 16, bbox, 4326),
+    );
+    store.insert(
+        "mem://b.tif",
+        make_single_band_cog(&[2.0; 256], 16, 16, bbox, 4326),
+    );
+    store.insert(
+        "mem://small.tif",
+        make_single_band_cog(&[3.0; 64], 8, 8, bbox, 4326),
+    );
     store.insert(
         "mem://shifted.tif",
         make_single_band_cog(&[4.0; 256], 16, 16, [-9.5, 40.0, -8.5, 41.0], 4326),
@@ -87,9 +94,18 @@ async fn validate_multi_cog_grid_accepts_coregistered_and_rejects_mismatched_gri
 async fn multi_cog_band_mapping_and_missing_band_error() {
     let bbox = [-10.0, 40.0, -9.0, 41.0];
     let store = MemoryByteStore::new();
-    store.insert("mem://b1.tif", make_single_band_cog(&[10.0; 256], 16, 16, bbox, 4326));
-    store.insert("mem://b2.tif", make_single_band_cog(&[20.0; 256], 16, 16, bbox, 4326));
-    store.insert("mem://b3.tif", make_single_band_cog(&[30.0; 256], 16, 16, bbox, 4326));
+    store.insert(
+        "mem://b1.tif",
+        make_single_band_cog(&[10.0; 256], 16, 16, bbox, 4326),
+    );
+    store.insert(
+        "mem://b2.tif",
+        make_single_band_cog(&[20.0; 256], 16, 16, bbox, 4326),
+    );
+    store.insert(
+        "mem://b3.tif",
+        make_single_band_cog(&[30.0; 256], 16, 16, bbox, 4326),
+    );
 
     let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
     let cogs = vec![
@@ -134,8 +150,14 @@ async fn multi_cog_band_mapping_and_missing_band_error() {
 async fn multi_cog_expression_compilation_and_spectral_render_round_trip() {
     let bbox = [-10.0, 40.0, -9.0, 41.0];
     let store = MemoryByteStore::new();
-    store.insert("mem://nir.tif", make_single_band_cog(&[0.8; 256], 16, 16, bbox, 4326));
-    store.insert("mem://red.tif", make_single_band_cog(&[0.2; 256], 16, 16, bbox, 4326));
+    store.insert(
+        "mem://nir.tif",
+        make_single_band_cog(&[0.8; 256], 16, 16, bbox, 4326),
+    );
+    store.insert(
+        "mem://red.tif",
+        make_single_band_cog(&[0.2; 256], 16, 16, bbox, 4326),
+    );
 
     let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
     let cogs = vec![
@@ -183,7 +205,10 @@ async fn multi_cog_expression_compilation_and_spectral_render_round_trip() {
     let tile_bytes = reader.render_tile(&req).await.unwrap();
     assert_eq!(tile_bytes.len(), 256 * 256 * 4);
     let tile_val = f32::from_le_bytes(tile_bytes[0..4].try_into().unwrap());
-    assert!((tile_val - 0.6).abs() < 1e-3, "expected tile NDVI ~0.6, got {tile_val}");
+    assert!(
+        (tile_val - 0.6).abs() < 1e-3,
+        "expected tile NDVI ~0.6, got {tile_val}"
+    );
 
     // Invalid expression fails compilation cleanly
     assert!(ExprProgram::compile("b1 + * b2").is_err());
@@ -193,9 +218,18 @@ async fn multi_cog_expression_compilation_and_spectral_render_round_trip() {
 async fn multi_cog_tile_render_formats_png_raw_f32_raw_f64_and_npy() {
     let bbox = [-10.0, 40.0, -9.0, 41.0];
     let store = MemoryByteStore::new();
-    store.insert("mem://r.tif", make_single_band_cog(&[50.0; 256], 16, 16, bbox, 4326));
-    store.insert("mem://g.tif", make_single_band_cog(&[100.0; 256], 16, 16, bbox, 4326));
-    store.insert("mem://b.tif", make_single_band_cog(&[150.0; 256], 16, 16, bbox, 4326));
+    store.insert(
+        "mem://r.tif",
+        make_single_band_cog(&[50.0; 256], 16, 16, bbox, 4326),
+    );
+    store.insert(
+        "mem://g.tif",
+        make_single_band_cog(&[100.0; 256], 16, 16, bbox, 4326),
+    );
+    store.insert(
+        "mem://b.tif",
+        make_single_band_cog(&[150.0; 256], 16, 16, bbox, 4326),
+    );
 
     let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
     let cogs = vec![
@@ -231,11 +265,7 @@ async fn multi_cog_tile_render_formats_png_raw_f32_raw_f64_and_npy() {
         assert_eq!(rgba.len(), 256 * 256 * 4);
         // R=50, G=100, B=150 rescaled linearly across [0, 255] -> exact RGBA [50, 100, 150, 255].
         for (idx, px) in rgba.chunks_exact(4).enumerate() {
-            assert_eq!(
-                px,
-                [50, 100, 150, 255],
-                "decoded PNG pixel {idx} mismatch"
-            );
+            assert_eq!(px, [50, 100, 150, 255], "decoded PNG pixel {idx} mismatch");
         }
     }
 
@@ -257,7 +287,11 @@ async fn multi_cog_tile_render_formats_png_raw_f32_raw_f64_and_npy() {
     assert_eq!(raw_f64.len(), 3 * plane_bytes);
     let b1 = f64::from_le_bytes(raw_f64[0..8].try_into().unwrap());
     let b2 = f64::from_le_bytes(raw_f64[plane_bytes..plane_bytes + 8].try_into().unwrap());
-    let b3 = f64::from_le_bytes(raw_f64[2 * plane_bytes..2 * plane_bytes + 8].try_into().unwrap());
+    let b3 = f64::from_le_bytes(
+        raw_f64[2 * plane_bytes..2 * plane_bytes + 8]
+            .try_into()
+            .unwrap(),
+    );
     assert!((b1 - 50.0).abs() < 1e-4);
     assert!((b2 - 100.0).abs() < 1e-4);
     assert!((b3 - 150.0).abs() < 1e-4);
@@ -294,8 +328,14 @@ async fn multi_cog_reader_point_statistics_and_nodata_handling() {
         *v = f32::NAN;
     }
     let store = MemoryByteStore::new();
-    store.insert("mem://c1.tif", make_single_band_cog(&b1_vals, 16, 16, bbox, 4326));
-    store.insert("mem://c2.tif", make_single_band_cog(&[40.0; 256], 16, 16, bbox, 4326));
+    store.insert(
+        "mem://c1.tif",
+        make_single_band_cog(&b1_vals, 16, 16, bbox, 4326),
+    );
+    store.insert(
+        "mem://c2.tif",
+        make_single_band_cog(&[40.0; 256], 16, 16, bbox, 4326),
+    );
 
     let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
     let cogs = vec![
@@ -305,13 +345,19 @@ async fn multi_cog_reader_point_statistics_and_nodata_handling() {
     let reader = MultiCogReader::new(ctx, cogs);
 
     // Point query inside bounds
-    let pt = reader.point(-9.5, 40.5, &PointOpts::default()).await.unwrap();
+    let pt = reader
+        .point(-9.5, 40.5, &PointOpts::default())
+        .await
+        .unwrap();
     assert_eq!(pt.values.len(), 2);
     assert!((pt.values[0].unwrap() - 10.0).abs() < 1e-3);
     assert!((pt.values[1].unwrap() - 40.0).abs() < 1e-3);
 
     // Statistics exclude NaN pixels in b1 while keeping 100% valid in b2
-    let stats = reader.statistics(&DatasetStatsOpts::default()).await.unwrap();
+    let stats = reader
+        .statistics(&DatasetStatsOpts::default())
+        .await
+        .unwrap();
     assert!((stats.bands["b1"].mean.unwrap() - 10.0).abs() < 1e-3);
     assert!(stats.bands["b1"].valid_percent < 95.0);
     assert!((stats.bands["b2"].mean.unwrap() - 40.0).abs() < 1e-3);

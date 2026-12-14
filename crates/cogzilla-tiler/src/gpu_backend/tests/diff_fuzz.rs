@@ -9,11 +9,15 @@
 //! - `COGZILLA_GPU_FUZZ_CASES` — total randomized cases across the 6 pipelines (default `180`)
 
 use super::super::*;
+use crate::ExprProgram;
 use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
 use cogzilla_gpu::GpuPixelSelection;
 use cogzilla_kernel::pixel_selection::{Fold, Selection};
-use cogzilla_kernel::{ColorFormula, ColormapName, DemAlgorithm, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm, render_dem_algorithm, render_speckle_tile, render_terrain_tile};
-use crate::ExprProgram;
+use cogzilla_kernel::{
+    ColorFormula, ColormapName, DemAlgorithm, OutputFormat, ResampleMode, RgbStyle,
+    SingleBandStyle, SpeckleAlgorithm, render_dem_algorithm, render_speckle_tile,
+    render_terrain_tile,
+};
 use cogzilla_proj::CoordPlan;
 
 // ---------------------------------------------------------------------------
@@ -160,16 +164,30 @@ fn make_u16_band(w: u32, h: u32, vals: Vec<u16>, nodata: Option<u16>) -> Decoded
     }
 }
 
-fn sep_coords(src_w: u32, src_h: u32, dst_w: usize, dst_h: usize, jitter: f32) -> (Vec<f32>, Vec<f32>) {
+fn sep_coords(
+    src_w: u32,
+    src_h: u32,
+    dst_w: usize,
+    dst_h: usize,
+    jitter: f32,
+) -> (Vec<f32>, Vec<f32>) {
     let u = (0..dst_w)
         .map(|i| {
-            let t = if dst_w <= 1 { 0.0 } else { i as f32 / (dst_w - 1) as f32 };
+            let t = if dst_w <= 1 {
+                0.0
+            } else {
+                i as f32 / (dst_w - 1) as f32
+            };
             (1.0 + jitter + t * (src_w as f32 - 3.0)).clamp(0.5, src_w as f32 - 1.5)
         })
         .collect();
     let v = (0..dst_h)
         .map(|j| {
-            let t = if dst_h <= 1 { 0.0 } else { j as f32 / (dst_h - 1) as f32 };
+            let t = if dst_h <= 1 {
+                0.0
+            } else {
+                j as f32 / (dst_h - 1) as f32
+            };
             (1.0 + jitter + t * (src_h as f32 - 3.0)).clamp(0.5, src_h as f32 - 1.5)
         })
         .collect();
@@ -183,14 +201,7 @@ fn decode_f32_le(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-fn assert_rgba_parity(
-    gpu: &[u8],
-    cpu: &[u8],
-    w: usize,
-    h: usize,
-    max_rgb_tol: i32,
-    ctx: &str,
-) {
+fn assert_rgba_parity(gpu: &[u8], cpu: &[u8], w: usize, h: usize, max_rgb_tol: i32, ctx: &str) {
     assert_eq!(gpu.len(), w * h * 4, "{ctx}: gpu RGBA length mismatch");
     assert_eq!(cpu.len(), w * h * 4, "{ctx}: cpu RGBA length mismatch");
     for y in 0..h {
@@ -198,7 +209,8 @@ fn assert_rgba_parity(
             let off = (y * w + x) * 4;
             let (ga, ca) = (gpu[off + 3], cpu[off + 3]);
             assert_eq!(
-                ga, ca,
+                ga,
+                ca,
                 "{ctx}: alpha/nodata flip at ({x},{y}): gpu_rgba={:?} cpu_rgba={:?}",
                 &gpu[off..off + 4],
                 &cpu[off..off + 4]
@@ -228,16 +240,25 @@ fn assert_terrain_height_parity(gpu: &[u8], cpu: &[u8], alg: DemAlgorithm, ctx: 
             1.0 / 256.0,
         ),
         _ => (
-            |p| (f64::from(p[0]) * 65536.0 + f64::from(p[1]) * 256.0 + f64::from(p[2])) * 0.1 - 10000.0,
+            |p| {
+                (f64::from(p[0]) * 65536.0 + f64::from(p[1]) * 256.0 + f64::from(p[2])) * 0.1
+                    - 10000.0
+            },
             0.1,
         ),
     };
     assert_eq!(gpu.len(), cpu.len(), "{ctx}: RGBA length mismatch");
     for (i, (g, c)) in gpu.chunks_exact(4).zip(cpu.chunks_exact(4)).enumerate() {
-        assert_eq!(g[3], c[3], "{ctx}: alpha/nodata flip at {i}: gpu_rgba={g:?} cpu_rgba={c:?}");
+        assert_eq!(
+            g[3], c[3],
+            "{ctx}: alpha/nodata flip at {i}: gpu_rgba={g:?} cpu_rgba={c:?}"
+        );
         if c[3] > 0 {
             let d = (decode(g) - decode(c)).abs();
-            assert!(d <= step + 1e-9, "{ctx}: height drift {d} > {step} at {i}: gpu_rgba={g:?} cpu_rgba={c:?}");
+            assert!(
+                d <= step + 1e-9,
+                "{ctx}: height drift {d} > {step} at {i}: gpu_rgba={g:?} cpu_rgba={c:?}"
+            );
         }
     }
 }
@@ -303,7 +324,11 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
         let h = 19u32;
         let mut vals = vec![0.0f32; (w * h) as usize];
         for i in 0..vals.len() {
-            vals[i] = if i % 17 == 0 { f32::NAN } else { (i % 8) as f32 };
+            vals[i] = if i % 17 == 0 {
+                f32::NAN
+            } else {
+                (i % 8) as f32
+            };
         }
         let band = make_f32_band(w, h, &vals);
         let grid = [Some(&band)];
@@ -336,10 +361,18 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
             )
             .expect("pin1: GPU must dispatch Accent IndexedU8 PNG");
         // Verify PNG color_type == 3 (indexed-color PLTE, proving IndexedU8 shader path ran!)
-        assert!(png_bytes.len() > 26 && &png_bytes[..8] == b"\x89PNG\r\n\x1a\n", "pin1: valid PNG");
-        assert_eq!(png_bytes[25], 3, "pin1: expected indexed-color PNG (color_type=3), got {}", png_bytes[25]);
-        let decoded = cogzilla_codec::decode_image(&png_bytes, cogzilla_codec::ImageFormatHint::Png)
-            .expect("pin1: decode Accent PNG");
+        assert!(
+            png_bytes.len() > 26 && &png_bytes[..8] == b"\x89PNG\r\n\x1a\n",
+            "pin1: valid PNG"
+        );
+        assert_eq!(
+            png_bytes[25], 3,
+            "pin1: expected indexed-color PNG (color_type=3), got {}",
+            png_bytes[25]
+        );
+        let decoded =
+            cogzilla_codec::decode_image(&png_bytes, cogzilla_codec::ImageFormatHint::Png)
+                .expect("pin1: decode Accent PNG");
         assert_eq!(decoded.channels, 4, "pin1: expected RGBA decoded PNG");
         let gpu_rgba = &decoded.pixels;
         let mut cpu_rgba = vec![0u8; (w * h * 4) as usize];
@@ -351,7 +384,14 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
                 cpu_rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
             }
         }
-        assert_rgba_parity(gpu_rgba, &cpu_rgba, w as usize, h as usize, 0, "pin1 accent IndexedU8 PNG");
+        assert_rgba_parity(
+            gpu_rgba,
+            &cpu_rgba,
+            w as usize,
+            h as usize,
+            0,
+            "pin1 accent IndexedU8 PNG",
+        );
     }
 
     // Pin 2: viridis + color_formula=Gamma RGB 2.0 (dispatch + readback parity)
@@ -365,7 +405,8 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
         let u: Vec<f32> = (0..w).map(|i| i as f32).collect();
         let v: Vec<f32> = (0..h).map(|i| i as f32).collect();
         let cf = ColorFormula::parse("Gamma RGB 2.0").unwrap();
-        let lut = GpuBackend::resolve_styled_rgb_lut(ColormapName::Viridis, None, Some(&cf)).unwrap();
+        let lut =
+            GpuBackend::resolve_styled_rgb_lut(ColormapName::Viridis, None, Some(&cf)).unwrap();
         let style = SingleBandStyle {
             rescale_min: 0.0,
             rescale_max: 255.0,
@@ -393,7 +434,14 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
             let [r, g, bl] = viridis[mapped as usize];
             cpu_rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, bl, 255]);
         }
-        assert_rgba_parity(&gpu_rgba, &cpu_rgba, w as usize, h as usize, 1, "pin2 viridis+Gamma2");
+        assert_rgba_parity(
+            &gpu_rgba,
+            &cpu_rgba,
+            w as usize,
+            h as usize,
+            1,
+            "pin2 viridis+Gamma2",
+        );
     }
 
     // Pin 3: mosaic.wgsl Median near 3.4e38 AND Mean with four 1e38f32 scenes (no Inf overflow!)
@@ -415,7 +463,10 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
             .and_then(MosaicCompositeResult::into_f32)
             .expect("pin3a: GPU must dispatch mosaic Median near 3.4e38");
         for (i, &v) in gpu_med.iter().enumerate() {
-            assert!(v.is_finite() && (v - 3.4e38).abs() <= 1e33, "pin3a median overflow at {i}: {v:?}");
+            assert!(
+                v.is_finite() && (v - 3.4e38).abs() <= 1e33,
+                "pin3a median overflow at {i}: {v:?}"
+            );
         }
 
         let m0 = vec![1.0e38f32; npix];
@@ -466,7 +517,9 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
     {
         let w = 16u32;
         let h = 16u32;
-        let vals_extreme: Vec<f32> = (0..256).map(|i| (-2.5e38f64 + (i as f64 / 255.0) * 5.0e38f64) as f32).collect();
+        let vals_extreme: Vec<f32> = (0..256)
+            .map(|i| (-2.5e38f64 + (i as f64 / 255.0) * 5.0e38f64) as f32)
+            .collect();
         let vals_unit: Vec<f32> = (0..256).map(|i| (i as f32 / 255.0) * 100.0).collect();
         let u: Vec<f32> = (0..w).map(|i| i as f32).collect();
         let v: Vec<f32> = (0..h).map(|i| i as f32).collect();
@@ -499,14 +552,25 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
                 )
                 .unwrap_or_else(|| panic!("pin4 ({label}): GPU must dispatch"));
             let denom = cogzilla_raster::safe_rescale_denom(rmin, rmax);
-            let inv = if denom.is_finite() { 255.0 / denom } else { 0.0 };
+            let inv = if denom.is_finite() {
+                255.0 / denom
+            } else {
+                0.0
+            };
             let mut cpu_rgba = vec![0u8; 256 * 4];
             for (i, &val) in vals.iter().enumerate() {
                 let idx = (((val - rmin) * inv).clamp(0.0, 255.0) as usize).min(255);
                 let [r, g, b] = lut[idx];
                 cpu_rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
             }
-            assert_rgba_parity(&gpu_rgba, &cpu_rgba, w as usize, h as usize, 1, &format!("pin4 {label}"));
+            assert_rgba_parity(
+                &gpu_rgba,
+                &cpu_rgba,
+                w as usize,
+                h as usize,
+                1,
+                &format!("pin4 {label}"),
+            );
         }
     }
 
@@ -533,7 +597,9 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
                 BboxCoordSource::Separable { u: &u, v: &v },
                 &src,
                 TerrainOutputParams {
-                    algorithm: DemAlgorithm::TerrainRgb { nodata_height: None },
+                    algorithm: DemAlgorithm::TerrainRgb {
+                        nodata_height: None,
+                    },
                     resample: ResampleMode::Nearest,
                     format: OutputFormat::RawRgba,
                 },
@@ -600,7 +666,14 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
             let [rr, gg, bb] = cf.apply([r_v[i] as u8, g_v[i] as u8, b_v[i] as u8]);
             cpu_rgba[i * 4..i * 4 + 4].copy_from_slice(&[rr, gg, bb, 255]);
         }
-        assert_rgba_parity(&gpu_rgba, &cpu_rgba, w as usize, h as usize, 3, "pin6 Saturation 2");
+        assert_rgba_parity(
+            &gpu_rgba,
+            &cpu_rgba,
+            w as usize,
+            h as usize,
+            3,
+            "pin6 Saturation 2",
+        );
     }
 }
 
@@ -650,14 +723,26 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
             0 => {
                 let nd = if rng.bool() { Some(0u8) } else { None };
                 let data: Vec<u8> = (0..(sw * sh) as usize)
-                    .map(|i| if nd.is_some() && i % 23 == 0 { 0 } else { (10 + (i * 11) % 240) as u8 })
+                    .map(|i| {
+                        if nd.is_some() && i % 23 == 0 {
+                            0
+                        } else {
+                            (10 + (i * 11) % 240) as u8
+                        }
+                    })
                     .collect();
                 (make_u8_band(sw, sh, data, nd), 0.0f32, 255.0f32)
             }
             1 => {
                 let nd = if rng.bool() { Some(0u16) } else { None };
                 let data: Vec<u16> = (0..(sw * sh) as usize)
-                    .map(|i| if nd.is_some() && i % 29 == 0 { 0 } else { (100 + (i * 97) % 4000) as u16 })
+                    .map(|i| {
+                        if nd.is_some() && i % 29 == 0 {
+                            0
+                        } else {
+                            (100 + (i * 97) % 4000) as u16
+                        }
+                    })
                     .collect();
                 (make_u16_band(sw, sh, data, nd), 0.0f32, 4200.0f32)
             }
@@ -686,7 +771,9 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
             format: OutputFormat::RawRgba,
         };
         let lut = *colormap.lut().rgb();
-        let ctx = format!("seed={seed} pipe=colormap case={case} dim={dw}x{dh} rs={resample:?} cm={colormap:?} rm={return_mask}");
+        let ctx = format!(
+            "seed={seed} pipe=colormap case={case} dim={dw}x{dh} rs={resample:?} cm={colormap:?} rm={return_mask}"
+        );
         let gpu_rgba = gpu
             .try_render_bbox_single_band_with_lut(
                 None,
@@ -700,18 +787,34 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
             )
             .unwrap_or_else(|| panic!("{ctx}: GPU failed to dispatch"));
         let inv = 255.0 / cogzilla_raster::safe_rescale_denom(rmin, rmax);
-        let sx = if dw > 1 { (u[dw - 1] - u[0]).abs() / (dw - 1) as f32 } else { 1.0 };
-        let sy = if dh > 1 { (v[dh - 1] - v[0]).abs() / (dh - 1) as f32 } else { 1.0 };
+        let sx = if dw > 1 {
+            (u[dw - 1] - u[0]).abs() / (dw - 1) as f32
+        } else {
+            1.0
+        };
+        let sy = if dh > 1 {
+            (v[dh - 1] - v[0]).abs() / (dh - 1) as f32
+        } else {
+            1.0
+        };
         let is_qual = colormap == accent_cm || colormap == tab10_cm;
         for py in 0..dh {
             for px in 0..dw {
                 let off = (py * dw + px) * 4;
-                let s = cogzilla_kernel::sample_general_scaled(&src, u[px], v[py], sx, sy, resample);
+                let s =
+                    cogzilla_kernel::sample_general_scaled(&src, u[px], v[py], sx, sy, resample);
                 let gpx = &gpu_rgba[off..off + 4];
                 if s.is_finite() {
-                    assert_eq!(gpx[3], 255, "{ctx}: valid pixel became transparent at ({px},{py})");
+                    assert_eq!(
+                        gpx[3], 255,
+                        "{ctx}: valid pixel became transparent at ({px},{py})"
+                    );
                     let cpu_idx = (((s - rmin) * inv).clamp(0.0, 255.0) as usize).min(255);
-                    let max_bin_delta = if resample == ResampleMode::Nearest { 0usize } else { 1usize };
+                    let max_bin_delta = if resample == ResampleMode::Nearest {
+                        0usize
+                    } else {
+                        1usize
+                    };
                     if !is_qual || resample == ResampleMode::Nearest {
                         let lo = cpu_idx.saturating_sub(max_bin_delta);
                         let hi = (cpu_idx + max_bin_delta).min(255);
@@ -724,11 +827,15 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
                         assert!(
                             matched,
                             "{ctx}: pixel ({px},{py}) gpu_rgb={:?} not within {max_bin_delta} LUT bin(s) of cpu_idx={cpu_idx} ({:?})",
-                            &gpx[..3], lut[cpu_idx]
+                            &gpx[..3],
+                            lut[cpu_idx]
                         );
                     }
                 } else {
-                    assert_eq!(gpx[3], 0, "{ctx}: nodata pixel became opaque at ({px},{py})");
+                    assert_eq!(
+                        gpx[3], 0,
+                        "{ctx}: nodata pixel became opaque at ({px},{py})"
+                    );
                 }
             }
         }
@@ -745,7 +852,11 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
     for case in 0..per_pipe {
         let (dw, dh) = *rng.pick(odd_dims);
         let (sw, sh) = (32u32, 32u32);
-        let resample = *rng.pick(&[ResampleMode::Nearest, ResampleMode::Bilinear, ResampleMode::Cubic]);
+        let resample = *rng.pick(&[
+            ResampleMode::Nearest,
+            ResampleMode::Bilinear,
+            ResampleMode::Cubic,
+        ]);
         let formula_s = *rng.pick(&formulas);
         let cf = formula_s.map(|s| ColorFormula::parse(s).unwrap());
         let return_mask = rng.bool();
@@ -776,7 +887,9 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
             resample,
             format: OutputFormat::RawRgba,
         };
-        let ctx = format!("seed={seed} pipe=rgb case={case} dim={dw}x{dh} rs={resample:?} cf={formula_s:?} rm={return_mask}");
+        let ctx = format!(
+            "seed={seed} pipe=rgb case={case} dim={dw}x{dh} rs={resample:?} cf={formula_s:?} rm={return_mask}"
+        );
         let gpu_rgba = gpu
             .try_render_bbox_rgb(
                 None,
@@ -790,15 +903,29 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
                 return_mask,
             )
             .unwrap_or_else(|| panic!("{ctx}: GPU failed to dispatch"));
-        let sx = if dw > 1 { (u[dw - 1] - u[0]).abs() / (dw - 1) as f32 } else { 1.0 };
-        let sy = if dh > 1 { (v[dh - 1] - v[0]).abs() / (dh - 1) as f32 } else { 1.0 };
+        let sx = if dw > 1 {
+            (u[dw - 1] - u[0]).abs() / (dw - 1) as f32
+        } else {
+            1.0
+        };
+        let sy = if dh > 1 {
+            (v[dh - 1] - v[0]).abs() / (dh - 1) as f32
+        } else {
+            1.0
+        };
         let mut cpu_rgba = vec![0u8; dw * dh * 4];
         for py in 0..dh {
             for px in 0..dw {
                 let off = (py * dw + px) * 4;
-                let r = cogzilla_kernel::sample_general_scaled(&srcs[0], u[px], v[py], sx, sy, resample);
-                let g = cogzilla_kernel::sample_general_scaled(&srcs[1], u[px], v[py], sx, sy, resample);
-                let b = cogzilla_kernel::sample_general_scaled(&srcs[2], u[px], v[py], sx, sy, resample);
+                let r = cogzilla_kernel::sample_general_scaled(
+                    &srcs[0], u[px], v[py], sx, sy, resample,
+                );
+                let g = cogzilla_kernel::sample_general_scaled(
+                    &srcs[1], u[px], v[py], sx, sy, resample,
+                );
+                let b = cogzilla_kernel::sample_general_scaled(
+                    &srcs[2], u[px], v[py], sx, sy, resample,
+                );
                 if r.is_finite() && g.is_finite() && b.is_finite() {
                     let (mut rb, mut gb, mut bb) = (
                         r.clamp(0.0, 255.0) as u8,
@@ -828,13 +955,29 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
         let (sw, sh) = (32u32, 32u32);
         let expr_s = *rng.pick(&exprs);
         let prog = ExprProgram::compile(expr_s).unwrap();
-        let resample = *rng.pick(&[ResampleMode::Nearest, ResampleMode::Bilinear, ResampleMode::Cubic]);
+        let resample = *rng.pick(&[
+            ResampleMode::Nearest,
+            ResampleMode::Bilinear,
+            ResampleMode::Cubic,
+        ]);
         let (u, v) = sep_coords(sw, sh, dw, dh, rng.f32_range(0.0, 0.4));
         let d1: Vec<f32> = (0..(sw * sh) as usize)
-            .map(|i| if i % 37 == 0 { f32::NAN } else { 15.0 + (i % 100) as f32 })
+            .map(|i| {
+                if i % 37 == 0 {
+                    f32::NAN
+                } else {
+                    15.0 + (i % 100) as f32
+                }
+            })
             .collect();
         let d2: Vec<f32> = (0..(sw * sh) as usize)
-            .map(|i| if i % 43 == 0 { f32::NAN } else { 25.0 + ((i * 3) % 120) as f32 })
+            .map(|i| {
+                if i % 43 == 0 {
+                    f32::NAN
+                } else {
+                    25.0 + ((i * 3) % 120) as f32
+                }
+            })
             .collect();
         let b1 = make_f32_band(sw, sh, &d1);
         let b2 = make_f32_band(sw, sh, &d2);
@@ -843,7 +986,9 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
         let s1 = BandSource::new(sw, sh, sw, sh, 0, 0, 1, 1, &g1);
         let s2 = BandSource::new(sw, sh, sw, sh, 0, 0, 1, 1, &g2);
         let srcs = [s1, s2];
-        let ctx = format!("seed={seed} pipe=expr case={case} dim={dw}x{dh} rs={resample:?} expr={expr_s:?}");
+        let ctx = format!(
+            "seed={seed} pipe=expr case={case} dim={dw}x{dh} rs={resample:?} expr={expr_s:?}"
+        );
         let gpu_raw = gpu
             .try_render_bbox_expr_f32(
                 None,
@@ -854,13 +999,25 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
             )
             .unwrap_or_else(|| panic!("{ctx}: GPU failed to dispatch"));
         let gpu_vals = decode_f32_le(&gpu_raw);
-        let sx = if dw > 1 { (u[dw - 1] - u[0]).abs() / (dw - 1) as f32 } else { 1.0 };
-        let sy = if dh > 1 { (v[dh - 1] - v[0]).abs() / (dh - 1) as f32 } else { 1.0 };
+        let sx = if dw > 1 {
+            (u[dw - 1] - u[0]).abs() / (dw - 1) as f32
+        } else {
+            1.0
+        };
+        let sy = if dh > 1 {
+            (v[dh - 1] - v[0]).abs() / (dh - 1) as f32
+        } else {
+            1.0
+        };
         let mut cpu_vals = vec![f32::NAN; dw * dh];
         for py in 0..dh {
             for px in 0..dw {
-                let c1 = cogzilla_kernel::sample_general_scaled(&srcs[0], u[px], v[py], sx, sy, resample);
-                let c2 = cogzilla_kernel::sample_general_scaled(&srcs[1], u[px], v[py], sx, sy, resample);
+                let c1 = cogzilla_kernel::sample_general_scaled(
+                    &srcs[0], u[px], v[py], sx, sy, resample,
+                );
+                let c2 = cogzilla_kernel::sample_general_scaled(
+                    &srcs[1], u[px], v[py], sx, sy, resample,
+                );
                 cpu_vals[py * dw + px] = prog.eval(&[c1, c2]);
             }
         }
@@ -872,12 +1029,24 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
     let dem_algs: &[DemAlgorithm] = &[
         DemAlgorithm::Slope { z_factor: 1.0 },
         DemAlgorithm::Aspect,
-        DemAlgorithm::Hillshade { azimuth_deg: 315.0, altitude_deg: 45.0, z_factor: 1.0 },
-        DemAlgorithm::Tpi { radius: 4, radius_m: None, normalize: false },
+        DemAlgorithm::Hillshade {
+            azimuth_deg: 315.0,
+            altitude_deg: 45.0,
+            z_factor: 1.0,
+        },
+        DemAlgorithm::Tpi {
+            radius: 4,
+            radius_m: None,
+            normalize: false,
+        },
         DemAlgorithm::Tri { normalize: false },
         DemAlgorithm::Roughness { normalize: false },
-        DemAlgorithm::Terrarium { nodata_height: None },
-        DemAlgorithm::TerrainRgb { nodata_height: None },
+        DemAlgorithm::Terrarium {
+            nodata_height: None,
+        },
+        DemAlgorithm::TerrainRgb {
+            nodata_height: None,
+        },
     ];
     for case in 0..per_pipe {
         let (sw, sh) = (34u32, 34u32);
@@ -910,11 +1079,17 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
             pixel_size_y_m: 30.0,
         };
         let ctx = format!("seed={seed} pipe=terrain case={case} alg={alg:?}");
-        if matches!(alg, DemAlgorithm::Terrarium { .. } | DemAlgorithm::TerrainRgb { .. }) {
+        if matches!(
+            alg,
+            DemAlgorithm::Terrarium { .. } | DemAlgorithm::TerrainRgb { .. }
+        ) {
             let gpu_rgba = gpu
                 .try_render_bbox_terrain(
                     None,
-                    BboxCoordSource::Separable { u: &u_vec, v: &v_vec },
+                    BboxCoordSource::Separable {
+                        u: &u_vec,
+                        v: &v_vec,
+                    },
                     &src,
                     TerrainOutputParams {
                         algorithm: alg,
@@ -943,7 +1118,10 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
             let gpu_rgba = gpu
                 .try_render_bbox_dem_with_lut(
                     None,
-                    BboxCoordSource::Separable { u: &u_vec, v: &v_vec },
+                    BboxCoordSource::Separable {
+                        u: &u_vec,
+                        v: &v_vec,
+                    },
                     &src,
                     dem_params,
                     StyledOutput {
@@ -966,7 +1144,10 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
             let gpu_raw = gpu
                 .try_render_bbox_dem_f32(
                     None,
-                    BboxCoordSource::Separable { u: &u_vec, v: &v_vec },
+                    BboxCoordSource::Separable {
+                        u: &u_vec,
+                        v: &v_vec,
+                    },
                     &src,
                     dem_params,
                     ResampleMode::Bilinear,
@@ -982,11 +1163,20 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
             };
             if matches!(alg, DemAlgorithm::Aspect) {
                 for i in 0..DEM_N * DEM_N {
-                    assert_eq!(gv[i].is_finite(), cv[i].is_finite(), "{ctx}: aspect finiteness at {i}");
+                    assert_eq!(
+                        gv[i].is_finite(),
+                        cv[i].is_finite(),
+                        "{ctx}: aspect finiteness at {i}"
+                    );
                     if gv[i].is_finite() {
                         let raw_d = (gv[i] - cv[i]).abs();
                         let circ = raw_d.min(360.0 - raw_d);
-                        assert!(circ <= tol, "{ctx}: aspect circular drift {circ} > {tol} at {i} (gpu={} cpu={})", gv[i], cv[i]);
+                        assert!(
+                            circ <= tol,
+                            "{ctx}: aspect circular drift {circ} > {tol} at {i} (gpu={} cpu={})",
+                            gv[i],
+                            cv[i]
+                        );
                     }
                 }
             } else {
@@ -997,10 +1187,26 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
 
     // 5. SAR Speckle pipeline (speckle.wgsl — Lee & GammaMap, linear & dB)
     let speckle_algs = [
-        SpeckleAlgorithm::Lee { window: 5, looks: 4.4, to_db: false },
-        SpeckleAlgorithm::Lee { window: 7, looks: 4.4, to_db: true },
-        SpeckleAlgorithm::GammaMap { window: 5, looks: 4.4, to_db: false },
-        SpeckleAlgorithm::GammaMap { window: 7, looks: 4.4, to_db: true },
+        SpeckleAlgorithm::Lee {
+            window: 5,
+            looks: 4.4,
+            to_db: false,
+        },
+        SpeckleAlgorithm::Lee {
+            window: 7,
+            looks: 4.4,
+            to_db: true,
+        },
+        SpeckleAlgorithm::GammaMap {
+            window: 5,
+            looks: 4.4,
+            to_db: false,
+        },
+        SpeckleAlgorithm::GammaMap {
+            window: 7,
+            looks: 4.4,
+            to_db: true,
+        },
     ];
     for case in 0..per_pipe {
         let (sw, sh) = (34u32, 34u32);
@@ -1032,9 +1238,15 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
         let gpu_raw = gpu
             .try_render_bbox_speckle_f32(
                 None,
-                BboxCoordSource::Separable { u: &u_vec, v: &v_vec },
+                BboxCoordSource::Separable {
+                    u: &u_vec,
+                    v: &v_vec,
+                },
                 &[src],
-                SpeckleFilterSpec { algorithm: alg, post: None },
+                SpeckleFilterSpec {
+                    algorithm: alg,
+                    post: None,
+                },
                 ResampleMode::Nearest,
             )
             .unwrap_or_else(|| panic!("{ctx}: GPU failed to dispatch"));
@@ -1094,7 +1306,9 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
             scenes.push(s);
         }
         let refs: Vec<&[f32]> = scenes.iter().map(Vec::as_slice).collect();
-        let ctx = format!("seed={seed} pipe=mosaic case={case} dim={dw}x{dh} scenes={n_scenes} sel={gpu_sel:?}");
+        let ctx = format!(
+            "seed={seed} pipe=mosaic case={case} dim={dw}x{dh} scenes={n_scenes} sel={gpu_sel:?}"
+        );
         let gpu_vals = gpu
             .try_composite_mosaic(&MosaicCompositeRequest {
                 width: dw as u32,

@@ -147,7 +147,9 @@ impl<S: ByteStore> ErasedByteStore for S {
         len: u64,
         validator: Option<&'a RemoteValidator>,
     ) -> IoBoxFuture<'a, Result<RangeResponse, IoError>> {
-        Box::pin(ByteStore::get_range_validated(self, uri, offset, len, validator))
+        Box::pin(ByteStore::get_range_validated(
+            self, uri, offset, len, validator,
+        ))
     }
 
     fn get_ranges<'a>(
@@ -554,7 +556,10 @@ mod tests {
         let _validator = store.head_uri_validator("mem://allowed/scene.tif").await;
         // Disallowed URI returns None from head_uri_validator without touching inner store.
         let before = mem.requests();
-        assert_eq!(store.head_uri_validator("mem://secret/scene.tif").await, None);
+        assert_eq!(
+            store.head_uri_validator("mem://secret/scene.tif").await,
+            None
+        );
         assert_eq!(mem.requests(), before);
 
         // CogStore::from_byte_store convenience one-liner works for arbitrary URIs.

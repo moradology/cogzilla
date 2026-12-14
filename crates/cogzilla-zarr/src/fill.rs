@@ -201,9 +201,8 @@ pub(super) fn decode_complex_fill_value(
     };
     match v {
         Value::Array(parts) if parts.len() == 2 => {
-            let re = decode_fill_value(&parts[0], comp_dtype, endianness)?.ok_or_else(|| {
-                "complex fill_value real component cannot be null".to_string()
-            })?;
+            let re = decode_fill_value(&parts[0], comp_dtype, endianness)?
+                .ok_or_else(|| "complex fill_value real component cannot be null".to_string())?;
             let im = decode_fill_value(&parts[1], comp_dtype, endianness)?.ok_or_else(|| {
                 "complex fill_value imaginary component cannot be null".to_string()
             })?;
@@ -287,15 +286,25 @@ pub(super) fn decode_storage_fill_value(
                 Value::Bool(b) => Some(i128::from(*b)),
                 _ => None,
             };
-            integer.and_then(|i| {
-                if dtype == SampleType::Int64 {
-                    i64::try_from(i).ok().map(StorageFillValue::Int64)
-                } else if cf_unsigned && i < 0 {
-                    i64::try_from(i).ok().map(|i| StorageFillValue::Uint64(i as u64))
-                } else {
-                    u64::try_from(i).ok().map(StorageFillValue::Uint64)
-                }
-            }).map(Some).ok_or_else(|| format!("fill value {v} is not representable as {}", dtype.numpy_name()))
+            integer
+                .and_then(|i| {
+                    if dtype == SampleType::Int64 {
+                        i64::try_from(i).ok().map(StorageFillValue::Int64)
+                    } else if cf_unsigned && i < 0 {
+                        i64::try_from(i)
+                            .ok()
+                            .map(|i| StorageFillValue::Uint64(i as u64))
+                    } else {
+                        u64::try_from(i).ok().map(StorageFillValue::Uint64)
+                    }
+                })
+                .map(Some)
+                .ok_or_else(|| {
+                    format!(
+                        "fill value {v} is not representable as {}",
+                        dtype.numpy_name()
+                    )
+                })
         }
         _ => {
             let raw = decode_fill_value(v, dtype, endianness)?;
@@ -398,16 +407,28 @@ fn decode_float_bytes(bytes: &[u8], endianness: Endianness, raw: &str) -> Result
     let le = endianness == Endianness::Little;
     match bytes {
         &[b0, b1] => {
-            let f = if le { half::f16::from_le_bytes([b0, b1]) } else { half::f16::from_be_bytes([b0, b1]) };
+            let f = if le {
+                half::f16::from_le_bytes([b0, b1])
+            } else {
+                half::f16::from_be_bytes([b0, b1])
+            };
             Ok(f64::from(f.to_f32()))
         }
         &[b0, b1, b2, b3] => {
             let arr = [b0, b1, b2, b3];
-            Ok(f64::from(if le { f32::from_le_bytes(arr) } else { f32::from_be_bytes(arr) }))
+            Ok(f64::from(if le {
+                f32::from_le_bytes(arr)
+            } else {
+                f32::from_be_bytes(arr)
+            }))
         }
         &[b0, b1, b2, b3, b4, b5, b6, b7] => {
             let arr = [b0, b1, b2, b3, b4, b5, b6, b7];
-            Ok(if le { f64::from_le_bytes(arr) } else { f64::from_be_bytes(arr) })
+            Ok(if le {
+                f64::from_le_bytes(arr)
+            } else {
+                f64::from_be_bytes(arr)
+            })
         }
         other => Err(format!(
             "cannot decode base64 fill value {raw:?}: decoded {} bytes, expected 2, 4, or 8 bytes for IEEE 754 float",

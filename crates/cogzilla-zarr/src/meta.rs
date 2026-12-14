@@ -409,23 +409,24 @@ impl ArrayMeta {
                             // The serialized dtype is the one the last array-to-array codec encodes to.
                             // When that codec declares an explicit byte order (even if the array dtype is
                             // 1-byte `|u1` widened via `astype` to `>i2`), it wins over the array dtype's.
-                            let wire_end_override = codecs[..index].iter().rev().find_map(|codec| {
-                                let keys: &[&str] = match codec.name.as_str() {
-                                    "fixedscaleoffset" | "delta" | "quantize" => {
-                                        &["astype", "dtype"]
-                                    }
-                                    "astype" => &["encode_dtype"],
-                                    _ => return None,
-                                };
-                                keys.iter().find_map(|key| {
-                                    let dtype = codec.configuration.get(key)?.as_str()?;
-                                    match dtype.as_bytes().first() {
-                                        Some(b'<') => Some(Endianness::Little),
-                                        Some(b'>') => Some(Endianness::Big),
-                                        _ => None,
-                                    }
-                                })
-                            });
+                            let wire_end_override =
+                                codecs[..index].iter().rev().find_map(|codec| {
+                                    let keys: &[&str] = match codec.name.as_str() {
+                                        "fixedscaleoffset" | "delta" | "quantize" => {
+                                            &["astype", "dtype"]
+                                        }
+                                        "astype" => &["encode_dtype"],
+                                        _ => return None,
+                                    };
+                                    keys.iter().find_map(|key| {
+                                        let dtype = codec.configuration.get(key)?.as_str()?;
+                                        match dtype.as_bytes().first() {
+                                            Some(b'<') => Some(Endianness::Little),
+                                            Some(b'>') => Some(Endianness::Big),
+                                            _ => None,
+                                        }
+                                    })
+                                });
                             let configuration = match wire_end_override {
                                 Some(wire_end) => {
                                     let endian = match wire_end {
@@ -755,8 +756,8 @@ impl ArrayMeta {
         };
 
         let attributes = v.get("attributes").map(object_map).unwrap_or_default();
-        let dimension_names = dimension_names
-            .or_else(|| parse_v3_legacy_array_dimensions(&attributes, shape.len()));
+        let dimension_names =
+            dimension_names.or_else(|| parse_v3_legacy_array_dimensions(&attributes, shape.len()));
         ArrayMeta {
             version: ZarrVersion::V3,
             shape,
@@ -824,9 +825,7 @@ impl ArrayMeta {
         }
 
         let chunk_key = match meta.chunk_key {
-            zarr_virtual::ChunkKeyEncoding::V2 { separator } => {
-                ChunkKeyEncoding::V2 { separator }
-            }
+            zarr_virtual::ChunkKeyEncoding::V2 { separator } => ChunkKeyEncoding::V2 { separator },
             zarr_virtual::ChunkKeyEncoding::Default { separator } => {
                 ChunkKeyEncoding::Default { separator }
             }
@@ -910,7 +909,10 @@ impl ArrayMeta {
     pub fn storage_fill_i64(&self) -> Option<i64> {
         self.fill_value_typed
             .and_then(StorageFillValue::as_i64)
-            .or_else(|| self.fill_value.and_then(cogzilla_raster::exact_i64_from_f64))
+            .or_else(|| {
+                self.fill_value
+                    .and_then(cogzilla_raster::exact_i64_from_f64)
+            })
     }
 
     /// Exact unsigned 64-bit storage `fill_value` (preserving values `>= 2^53` up to `u64::MAX`),
@@ -919,7 +921,10 @@ impl ArrayMeta {
     pub fn storage_fill_u64(&self) -> Option<u64> {
         self.fill_value_typed
             .and_then(StorageFillValue::as_u64)
-            .or_else(|| self.fill_value.and_then(cogzilla_raster::exact_u64_from_f64))
+            .or_else(|| {
+                self.fill_value
+                    .and_then(cogzilla_raster::exact_u64_from_f64)
+            })
     }
 
     /// Number of chunks along each dimension, rounding up: the last chunk of a dimension may hang
@@ -1081,7 +1086,11 @@ impl ArrayMeta {
             .flatten();
         self.attributes
             .get("_FillValue")
-            .and_then(|v| decode_fill_value(v, self.dtype, self.endianness).ok().flatten())
+            .and_then(|v| {
+                decode_fill_value(v, self.dtype, self.endianness)
+                    .ok()
+                    .flatten()
+            })
             .map(|v| self.reinterpret_cf_f64(v))
             .or_else(|| {
                 self.attributes
@@ -1148,7 +1157,11 @@ impl ArrayMeta {
             .flatten();
         self.collect_nodata(
             storage_fallback,
-            |v| decode_complex_fill_value(v, self.dtype, self.endianness).ok().flatten(),
+            |v| {
+                decode_complex_fill_value(v, self.dtype, self.endianness)
+                    .ok()
+                    .flatten()
+            },
             |v| decode_complex_fill_values_list(v, self.dtype, self.endianness).unwrap_or_default(),
             push_unique_complex,
         )

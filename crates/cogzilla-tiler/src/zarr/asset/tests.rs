@@ -1,5 +1,5 @@
-use cogzilla_zonal::PolygonMaskCrsExt;
 use super::*;
+use cogzilla_zonal::PolygonMaskCrsExt;
 
 #[test]
 fn zarr_open_opts_defaults_and_pinned() {
@@ -20,12 +20,15 @@ fn zarr_open_opts_defaults_and_pinned() {
 
 #[test]
 fn temporal_raster_cube_dimension_accessors() {
-    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 6, 5)
-        .expect("geobox");
+    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 6, 5).expect("geobox");
     let cube = TemporalRasterCube {
         geobox,
         time_dimension: "time".into(),
-        times: vec![json!("2024-01-01"), json!("2024-01-02"), json!("2024-01-03")],
+        times: vec![
+            json!("2024-01-01"),
+            json!("2024-01-02"),
+            json!("2024-01-03"),
+        ],
         channels: 1,
         data: RasterPlanes::F32(cogzilla_codec::AlignedF32Slab::filled(3 * 6 * 5, 0.0)),
         mask: RasterMask::AllValid,
@@ -63,9 +66,25 @@ mod async_tests {
         let b = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
             .consolidated(true)
             .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
-            .array_meta("temp", &[4, 4], &[4, 4], "<f4", &["y", "x"], json!("NaN"), json!({"valid_min": 0.0, "valid_max": 200.0}))
+            .array_meta(
+                "temp",
+                &[4, 4],
+                &[4, 4],
+                "<f4",
+                &["y", "x"],
+                json!("NaN"),
+                json!({"valid_min": 0.0, "valid_max": 200.0}),
+            )
             .chunk("temp", &[0, 0], f32_le(&grid))
-            .array_meta("scaled", &[4, 4], &[4, 4], "<f4", &["y", "x"], json!(null), json!({"scale_factor": 0.5, "add_offset": 100.0}))
+            .array_meta(
+                "scaled",
+                &[4, 4],
+                &[4, 4],
+                "<f4",
+                &["y", "x"],
+                json!(null),
+                json!({"scale_factor": 0.5, "add_offset": 100.0}),
+            )
             .chunk("scaled", &[0, 0], f32_le(&grid));
         insert_fixture(mem, base, b);
     }
@@ -77,9 +96,21 @@ mod async_tests {
         }
         let b = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
             .consolidated(true)
-            .coord_f64("time", &[0.0, 1.0, 2.0], json!({"units": "days since 2024-01-01"}))
+            .coord_f64(
+                "time",
+                &[0.0, 1.0, 2.0],
+                json!({"units": "days since 2024-01-01"}),
+            )
             .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
-            .array_meta("temp", &[3, 4, 4], &[3, 4, 4], "<f4", &["time", "y", "x"], json!("NaN"), json!({}))
+            .array_meta(
+                "temp",
+                &[3, 4, 4],
+                &[3, 4, 4],
+                "<f4",
+                &["time", "y", "x"],
+                json!("NaN"),
+                json!({}),
+            )
             .chunk("temp", &[0, 0, 0], f32_le(&vals));
         insert_fixture(mem, base, b);
     }
@@ -109,7 +140,10 @@ mod async_tests {
         assert!(format!("{asset:?}").contains("temp"));
 
         let ds_info = asset.dataset_info();
-        assert_eq!((ds_info.width, ds_info.height, ds_info.band_count), (4, 4, 1));
+        assert_eq!(
+            (ds_info.width, ds_info.height, ds_info.band_count),
+            (4, 4, 1)
+        );
         assert_eq!(ds_info.bounds_wgs84, [0.0, 0.0, 4.0, 4.0]);
         assert_eq!(ds_info.band_descriptions, vec!["temp"]);
 
@@ -202,21 +236,45 @@ mod async_tests {
         let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").expect("WebMercatorQuad");
         let (minz, maxz) = zarr_zoom_range(tms, &temp);
         assert!(minz <= maxz);
-        assert!(zarr_asset_covers_bbox(&temp, &CrsModel::WGS84, [1.0, 1.0, 2.0, 2.0]));
-        assert!(!zarr_asset_covers_bbox(&temp, &CrsModel::WGS84, [50.0, 50.0, 60.0, 60.0]));
+        assert!(zarr_asset_covers_bbox(
+            &temp,
+            &CrsModel::WGS84,
+            [1.0, 1.0, 2.0, 2.0]
+        ));
+        assert!(!zarr_asset_covers_bbox(
+            &temp,
+            &CrsModel::WGS84,
+            [50.0, 50.0, 60.0, 60.0]
+        ));
 
         // Footprint checks inside and outside bounds.
-        let fp_in = sample_zarr_footprint(&temp, [0.0, 0.0, 4.0, 4.0], &CrsModel::WGS84, 4, 4, None);
+        let fp_in =
+            sample_zarr_footprint(&temp, [0.0, 0.0, 4.0, 4.0], &CrsModel::WGS84, 4, 4, None);
         assert_eq!(fp_in.len(), 16);
         assert!(fp_in.iter().all(|&v| v));
 
-        let fp_out = sample_zarr_footprint(&temp, [50.0, 50.0, 54.0, 54.0], &CrsModel::WGS84, 2, 2, None);
+        let fp_out = sample_zarr_footprint(
+            &temp,
+            [50.0, 50.0, 54.0, 54.0],
+            &CrsModel::WGS84,
+            2,
+            2,
+            None,
+        );
         assert_eq!(fp_out, vec![false; 4]);
 
         // sample_zarr_plane in-bounds, out-of-bounds, and with nodata_override.
         let plane = sample_zarr_plane(
-            &temp, [0.0, 0.0, 4.0, 4.0], &CrsModel::WGS84, 4, 4, None,
-            ResampleMode::Nearest, None, true, false,
+            &temp,
+            [0.0, 0.0, 4.0, 4.0],
+            &CrsModel::WGS84,
+            4,
+            4,
+            None,
+            ResampleMode::Nearest,
+            None,
+            true,
+            false,
         )
         .await
         .expect("sample plane");
@@ -224,16 +282,32 @@ mod async_tests {
         assert!((plane[15] - 160.0).abs() < 1e-3);
 
         let plane_oob = sample_zarr_plane(
-            &temp, [50.0, 50.0, 54.0, 54.0], &CrsModel::WGS84, 2, 2, None,
-            ResampleMode::Nearest, None, true, false,
+            &temp,
+            [50.0, 50.0, 54.0, 54.0],
+            &CrsModel::WGS84,
+            2,
+            2,
+            None,
+            ResampleMode::Nearest,
+            None,
+            true,
+            false,
         )
         .await
         .expect("sample oob");
         assert!(plane_oob.iter().all(|v| v.is_nan()));
 
         let plane_nd = sample_zarr_plane(
-            &temp, [0.0, 0.0, 4.0, 4.0], &CrsModel::WGS84, 4, 4, None,
-            ResampleMode::Nearest, Some(10.0), true, false,
+            &temp,
+            [0.0, 0.0, 4.0, 4.0],
+            &CrsModel::WGS84,
+            4,
+            4,
+            None,
+            ResampleMode::Nearest,
+            Some(10.0),
+            true,
+            false,
         )
         .await
         .expect("sample nodata_override");
@@ -312,7 +386,13 @@ mod async_tests {
 
         // Full-res f32 stats.
         let st_full = compute_zarr_asset_stats_json(
-            None, None, &temp, 0, true, None, &StatsOptions::default(),
+            None,
+            None,
+            &temp,
+            0,
+            true,
+            None,
+            &StatsOptions::default(),
         )
         .await
         .expect("full stats");
@@ -321,18 +401,22 @@ mod async_tests {
 
         // Downsampled f32 stats (max_size = 2 on 4x4 grid).
         let st_ds = compute_zarr_asset_stats_json(
-            None, None, &temp, 2, true, None, &StatsOptions::default(),
+            None,
+            None,
+            &temp,
+            2,
+            true,
+            None,
+            &StatsOptions::default(),
         )
         .await
         .expect("downsampled stats");
         assert_eq!(st_ds["b1"]["valid_pixels"], 4);
 
         // Typed DatasetStatistics.
-        let typed = compute_zarr_asset_stats_typed(
-            None, None, &temp, &DatasetStatsOpts::default(),
-        )
-        .await
-        .expect("typed stats");
+        let typed = compute_zarr_asset_stats_typed(None, None, &temp, &DatasetStatsOpts::default())
+            .await
+            .expect("typed stats");
         let b1 = typed.bands.get("b1").expect("b1");
         assert!(matches!(b1.valid_pixels, StatCount::Int(16)));
         assert!((b1.mean.unwrap() - 85.0).abs() < 1e-3);
@@ -351,7 +435,13 @@ mod async_tests {
         .await
         .expect("open scaled");
         let st_scaled = compute_zarr_asset_stats_json(
-            None, None, &scaled, 0, true, None, &StatsOptions::default(),
+            None,
+            None,
+            &scaled,
+            0,
+            true,
+            None,
+            &StatsOptions::default(),
         )
         .await
         .expect("scaled full stats");
@@ -359,7 +449,13 @@ mod async_tests {
         assert!((st_scaled["b1"]["mean"].as_f64().unwrap() - 142.5).abs() < 1e-6);
 
         let st_scaled_ds = compute_zarr_asset_stats_json(
-            None, None, &scaled, 2, true, None, &StatsOptions::default(),
+            None,
+            None,
+            &scaled,
+            2,
+            true,
+            None,
+            &StatsOptions::default(),
         )
         .await
         .expect("scaled downsampled stats");
@@ -373,7 +469,14 @@ mod async_tests {
         });
         let (mask, _) = PolygonMask::from_geojson_in_crs(&poly, None).expect("mask");
         let zstats = compute_zarr_polygon_stats(
-            None, None, &temp, &mask, false, true, None, &StatsOptions::default(),
+            None,
+            None,
+            &temp,
+            &mask,
+            false,
+            true,
+            None,
+            &StatsOptions::default(),
         )
         .await
         .expect("polygon stats");

@@ -1,18 +1,16 @@
 //! Encoding, colormap, and band-painting helpers for pgSTAC mosaics.
 
-use cogzilla_kernel::pixel_selection::Selected;
 use cogzilla_kernel::colormap::ColormapView;
+use cogzilla_kernel::pixel_selection::Selected;
 use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormap};
 use serde_json::Value;
 
-use crate::plan::RenderStyle;
 use crate::error::TilerError;
+use crate::plan::RenderStyle;
 use crate::style::paint::Paint;
 
 pub use crate::encode::{GEOTIFF_CONTENT_TYPE, as_geotiff, encode_picture};
-pub use crate::encode::{
-    grey_png, npy_array, npy_as_geotiff, png_of_16_bits, rgba_to_npy_u8,
-};
+pub use crate::encode::{grey_png, npy_array, npy_as_geotiff, png_of_16_bits, rgba_to_npy_u8};
 pub use crate::style::paint::{formula_levels, rescale_byte};
 
 /// The most intervals a colour map may have: each pixel is tried against them all.
@@ -61,7 +59,9 @@ impl MosaicColormap {
         };
         let map = match CustomColormap::from_json(json, kind) {
             Ok(map) => map,
-            Err(e) if e.kind() == cogzilla_kernel::colormap::ColormapErrorKind::Empty => return Ok(None),
+            Err(e) if e.kind() == cogzilla_kernel::colormap::ColormapErrorKind::Empty => {
+                return Ok(None);
+            }
             Err(e) => return Err(TilerError::BadRequest(e.to_string())),
         };
         Ok(Some(Self { map, every_byte }))
@@ -84,12 +84,18 @@ impl MosaicColormap {
                 }
             }
             ColormapView::Intervals(spans) => {
-                let x = f64::from(scaled.map_or(v, |(min, max)| f32::from(rescale_byte(v, min, max))));
-                spans.iter().rev().find(|(low, high, _)| x >= *low && x < *high).map_or(NOTHING, |span| span.2)
+                let x =
+                    f64::from(scaled.map_or(v, |(min, max)| f32::from(rescale_byte(v, min, max))));
+                spans
+                    .iter()
+                    .rev()
+                    .find(|(low, high, _)| x >= *low && x < *high)
+                    .map_or(NOTHING, |span| span.2)
             }
             ColormapView::Linear { .. } => {
                 let (min, max) = scaled.unwrap_or((0.0, 255.0));
-                let rescale = cogzilla_kernel::colormap::Rescale::new(f64::from(min), f64::from(max));
+                let rescale =
+                    cogzilla_kernel::colormap::Rescale::new(f64::from(min), f64::from(max));
                 self.map.color_at(rescale.to_byte(f64::from(v)))
             }
             _ => NOTHING,
@@ -113,10 +119,18 @@ impl MapAfterFormula {
             | RenderStyle::ComplexCoherence { colormap, .. }
             | RenderStyle::Spectral { colormap, .. }
             | RenderStyle::ExprVm { colormap, .. } => colormap,
-            RenderStyle::Dem { algorithm, colormap, .. } if !algorithm.is_colorized_rgba() => colormap,
-            RenderStyle::Speckle { post, bands_1based, colormap, .. }
-                if !matches!(post, Some(cogzilla_kernel::SpectralExpr::SarRgb))
-                    && (post.is_some() || bands_1based.len() < 3) =>
+            RenderStyle::Dem {
+                algorithm,
+                colormap,
+                ..
+            } if !algorithm.is_colorized_rgba() => colormap,
+            RenderStyle::Speckle {
+                post,
+                bands_1based,
+                colormap,
+                ..
+            } if !matches!(post, Some(cogzilla_kernel::SpectralExpr::SarRgb))
+                && (post.is_some() || bands_1based.len() < 3) =>
             {
                 colormap
             }
@@ -126,7 +140,10 @@ impl MapAfterFormula {
             return None;
         }
         let taken = std::mem::replace(colormap, ColormapName::Grayscale);
-        Some(Self { levels: formula_levels(formula), colormap: taken })
+        Some(Self {
+            levels: formula_levels(formula),
+            colormap: taken,
+        })
     }
 
     /// The grey picture as the coloured one.
@@ -145,12 +162,26 @@ impl MapAfterFormula {
 pub fn one_grey_band(bands: &RenderStyle) -> bool {
     matches!(
         bands,
-        RenderStyle::SingleBand { colormap: ColormapName::Grayscale, .. }
-            | RenderStyle::Complex { colormap: ColormapName::Grayscale, .. }
-            | RenderStyle::ComplexCoherence { colormap: ColormapName::Grayscale, .. }
-            | RenderStyle::Spectral { colormap: ColormapName::Grayscale, .. }
-            | RenderStyle::ExprVm { colormap: ColormapName::Grayscale, .. }
-            | RenderStyle::Speckle { post: Some(cogzilla_kernel::SpectralExpr::Db), colormap: ColormapName::Grayscale, .. }
+        RenderStyle::SingleBand {
+            colormap: ColormapName::Grayscale,
+            ..
+        } | RenderStyle::Complex {
+            colormap: ColormapName::Grayscale,
+            ..
+        } | RenderStyle::ComplexCoherence {
+            colormap: ColormapName::Grayscale,
+            ..
+        } | RenderStyle::Spectral {
+            colormap: ColormapName::Grayscale,
+            ..
+        } | RenderStyle::ExprVm {
+            colormap: ColormapName::Grayscale,
+            ..
+        } | RenderStyle::Speckle {
+            post: Some(cogzilla_kernel::SpectralExpr::Db),
+            colormap: ColormapName::Grayscale,
+            ..
+        }
     ) || matches!(
         bands,
         RenderStyle::Speckle { post: None, bands_1based, colormap: ColormapName::Grayscale, .. } if bands_1based.len() == 1
@@ -191,7 +222,10 @@ pub fn paint_bands(
             for (px, v) in out.chunks_exact_mut(4).zip(&selected.values) {
                 if !v.is_nan() {
                     px.copy_from_slice(&match &levels {
-                        Some(lv) => custom.colour(f32::from(lv[usize::from(rescale_byte(*v, min, max))]), Some((0.0, 255.0))),
+                        Some(lv) => custom.colour(
+                            f32::from(lv[usize::from(rescale_byte(*v, min, max))]),
+                            Some((0.0, 255.0)),
+                        ),
                         None => custom.colour(*v, scaled),
                     });
                 }
@@ -200,10 +234,20 @@ pub fn paint_bands(
         }
         3 => {
             let (r, g, b) = (range(0), range(1), range(2));
-            Ok(Paint::Rgb { min: [r.0, g.0, b.0], max: [r.1, g.1, b.1] }.rgba(selected, pixels))
+            Ok(Paint::Rgb {
+                min: [r.0, g.0, b.0],
+                max: [r.1, g.1, b.1],
+            }
+            .rgba(selected, pixels))
         }
         2 => {
-            let byte = |v: f32, (min, max): (f32, f32)| if v.is_nan() { 0 } else { rescale_byte(v, min, max) };
+            let byte = |v: f32, (min, max): (f32, f32)| {
+                if v.is_nan() {
+                    0
+                } else {
+                    rescale_byte(v, min, max)
+                }
+            };
             let mut out = vec![255u8; pixels * 4];
             for (i, px) in out.chunks_exact_mut(4).enumerate() {
                 let (a, b) = (selected.values[i], selected.values[pixels + i]);

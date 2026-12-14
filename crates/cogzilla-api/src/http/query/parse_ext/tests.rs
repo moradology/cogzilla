@@ -1,16 +1,23 @@
 use super::*;
 use crate::http::query::HistogramBinsSpec;
 use crate::http::query::parse_query;
-use cogzilla_tiler::Selection;
-use cogzilla_tiler::CrsModel;
 use cogzilla_tiff::{Compression, Predictor};
+use cogzilla_tiler::CrsModel;
+use cogzilla_tiler::Selection;
 
 fn run_ext(pairs: &[(&str, &str)]) -> (ParsedQuery, Vec<QueryParseError>) {
     let mut pq = parse_query(None);
     let mut errors = Vec::new();
     let mut colormap = ColormapChoice::default();
     for &(k, v) in pairs {
-        parse_extended_param(k, v, QueryDialect::StandardCogzilla, &mut colormap, &mut pq, &mut errors);
+        parse_extended_param(
+            k,
+            v,
+            QueryDialect::StandardCogzilla,
+            &mut colormap,
+            &mut pq,
+            &mut errors,
+        );
     }
     colormap.apply(&mut pq);
     (pq, errors)
@@ -18,9 +25,18 @@ fn run_ext(pairs: &[(&str, &str)]) -> (ParsedQuery, Vec<QueryParseError>) {
 
 #[test]
 fn checked_scale_tilesize_enforces_range_and_max_limit() {
-    assert_eq!(checked_scale_tilesize(0, 1024), Err(ScaleTileSizeError::OutOfRange));
-    assert_eq!(checked_scale_tilesize(5, 4096), Err(ScaleTileSizeError::OutOfRange));
-    assert_eq!(ScaleTileSizeError::OutOfRange.to_string(), "expected scale in 1..=4");
+    assert_eq!(
+        checked_scale_tilesize(0, 1024),
+        Err(ScaleTileSizeError::OutOfRange)
+    );
+    assert_eq!(
+        checked_scale_tilesize(5, 4096),
+        Err(ScaleTileSizeError::OutOfRange)
+    );
+    assert_eq!(
+        ScaleTileSizeError::OutOfRange.to_string(),
+        "expected scale in 1..=4"
+    );
 
     assert_eq!(checked_scale_tilesize(1, 1024), Ok(256));
     assert_eq!(checked_scale_tilesize(2, 1024), Ok(512));
@@ -30,16 +46,21 @@ fn checked_scale_tilesize_enforces_range_and_max_limit() {
     let err = checked_scale_tilesize(3, 512).unwrap_err();
     assert_eq!(
         err,
-        ScaleTileSizeError::ExceedsMax { scale: 3, tile_size: 768, max_tile_size: 512 }
+        ScaleTileSizeError::ExceedsMax {
+            scale: 3,
+            tile_size: 768,
+            max_tile_size: 512
+        }
     );
     assert!(err.to_string().contains("768") && err.to_string().contains("512"));
 }
 
 #[test]
 fn rescale_parses_numeric_percentile_auto_and_rejects_invalid() {
-    let (pq, errs) = run_ext(&[
-        ("rescale", "0,100;[ -10.5 , 250.25 ];auto;p0,p100;P2.5,P97.5"),
-    ]);
+    let (pq, errs) = run_ext(&[(
+        "rescale",
+        "0,100;[ -10.5 , 250.25 ];auto;p0,p100;P2.5,P97.5",
+    )]);
     assert!(errs.is_empty(), "unexpected errors: {errs:?}");
     assert_eq!(
         pq.rescale,
@@ -70,11 +91,17 @@ fn rescale_parses_numeric_percentile_auto_and_rejects_invalid() {
 fn colormap_and_colormap_name_handle_json_names_empty_and_unknown() {
     let (pq_json, errs_json) = run_ext(&[("colormap", "%7B%220%22%3A%5B0%2C0%2C0%2C255%5D%7D")]);
     assert!(errs_json.is_empty());
-    assert_eq!(pq_json.custom_colormap_json.as_deref(), Some("{\"0\":[0,0,0,255]}"));
+    assert_eq!(
+        pq_json.custom_colormap_json.as_deref(),
+        Some("{\"0\":[0,0,0,255]}")
+    );
 
     let (pq_arr, errs_arr) = run_ext(&[("colormap", "[[[0,10],[255,0,0,255]]]")]);
     assert!(errs_arr.is_empty());
-    assert_eq!(pq_arr.custom_colormap_json.as_deref(), Some("[[[0,10],[255,0,0,255]]]"));
+    assert_eq!(
+        pq_arr.custom_colormap_json.as_deref(),
+        Some("[[[0,10],[255,0,0,255]]]")
+    );
 
     let (pq_named, errs_named) = run_ext(&[("colormap", "[[1,2]]"), ("colormap", "viridis")]);
     assert!(errs_named.is_empty());
@@ -132,7 +159,10 @@ fn nodata_booleans_urls_columns_and_buffer_parsing() {
     assert!(pq.tiff_tiled && pq.tiff_overviews);
     assert_eq!(pq.rpc_override, Some(false));
     assert_eq!(pq.sort_by_datetime, Some(true));
-    assert_eq!(pq.zones_url.as_deref(), Some("https://example.com/zones.geojson"));
+    assert_eq!(
+        pq.zones_url.as_deref(),
+        Some("https://example.com/zones.geojson")
+    );
     assert_eq!(pq.dem_url.as_deref(), Some("https://example.com/dem.tif"));
     assert_eq!(pq.id_field.as_deref(), Some("parcel_id"));
     assert_eq!(pq.zarr_variable.as_deref(), Some("temperature"));
@@ -318,7 +348,10 @@ fn stats_pixel_selection_datetime_zarr_and_tiff_params() {
     assert_eq!(pq.datetime_d.as_deref(), Some("../2025-05-01"));
     assert!(pq.colormap_type_linear);
     assert_eq!(pq.zarr_group.as_deref(), Some("measurements"));
-    assert_eq!(pq.zarr_sel, vec!["time=2025-01-01".to_string(), "band=red".to_string()]);
+    assert_eq!(
+        pq.zarr_sel,
+        vec!["time=2025-01-01".to_string(), "band=red".to_string()]
+    );
     assert!(!pq.zarr_decode_times);
     assert_eq!(pq.rpc_height, Some(125.5));
     assert_eq!(pq.rpc_height_offset, -10.25);
@@ -337,7 +370,10 @@ fn stats_pixel_selection_datetime_zarr_and_tiff_params() {
         ("tiff_predictor", "auto"),
     ]);
     assert!(errs_edges.is_empty());
-    assert_eq!(pq_edges.histogram_bins, Some(HistogramBinsSpec::Edges(vec![0.0, 10.0, 20.0])));
+    assert_eq!(
+        pq_edges.histogram_bins,
+        Some(HistogramBinsSpec::Edges(vec![0.0, 10.0, 20.0]))
+    );
     assert!(!pq_edges.colormap_type_linear);
     assert_eq!(pq_edges.tiff_compression, Compression::Deflate);
     assert_eq!(pq_edges.tiff_predictor, None);

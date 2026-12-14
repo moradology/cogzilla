@@ -221,7 +221,9 @@ async fn short_lzw_deflate_and_zstd_tiles_return_502_on_tiles_point_and_statisti
             vec![
                 CompressionCodec::Deflate.compress(&strip_full, 6).unwrap(),
                 CompressionCodec::Deflate.compress(&strip_full, 6).unwrap(),
-                CompressionCodec::Deflate.compress(&strip_partial, 6).unwrap(),
+                CompressionCodec::Deflate
+                    .compress(&strip_partial, 6)
+                    .unwrap(),
             ],
         ),
         (
@@ -237,7 +239,11 @@ async fn short_lzw_deflate_and_zstd_tiles_return_502_on_tiles_point_and_statisti
 
     for (name, compression, strips) in strip_cases {
         let path = tmp.join(name);
-        std::fs::write(&path, build_stripped_geotiff(64, 37, 16, compression, strips)).unwrap();
+        std::fs::write(
+            &path,
+            build_stripped_geotiff(64, 37, 16, compression, strips),
+        )
+        .unwrap();
         let url = path.to_string_lossy();
 
         // Point near the bottom (lat=0.5) hits the 5-row partial final strip.

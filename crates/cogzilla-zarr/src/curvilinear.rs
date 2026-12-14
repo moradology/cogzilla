@@ -120,7 +120,9 @@ impl CurvilinearGrid2D {
             return Err(ZarrError::IrregularGrid {
                 dim: x_dim.to_string(),
                 index: 0,
-                detail: format!("2D curvilinear grid requires at least 2x2 cells, got {width}x{height}"),
+                detail: format!(
+                    "2D curvilinear grid requires at least 2x2 cells, got {width}x{height}"
+                ),
             });
         }
         let expected = (width as usize) * (height as usize);
@@ -143,9 +145,8 @@ impl CurvilinearGrid2D {
         for i in 0..expected {
             let x = xs[i];
             let y = ys[i];
-            let valid = x.is_finite()
-                && y.is_finite()
-                && (!is_geographic || y.abs() <= 90.0 + 1e-6);
+            let valid =
+                x.is_finite() && y.is_finite() && (!is_geographic || y.abs() <= 90.0 + 1e-6);
             if !valid {
                 xs[i] = f64::NAN;
                 ys[i] = f64::NAN;
@@ -179,8 +180,16 @@ impl CurvilinearGrid2D {
                 {
                     valid_quads[iy * qw + ix] = 1;
                     any_valid_quad = true;
-                    min_raw_lon = min_raw_lon.min(xs[i00]).min(xs[i10]).min(xs[i01]).min(xs[i11]);
-                    max_raw_lon = max_raw_lon.max(xs[i00]).max(xs[i10]).max(xs[i01]).max(xs[i11]);
+                    min_raw_lon = min_raw_lon
+                        .min(xs[i00])
+                        .min(xs[i10])
+                        .min(xs[i01])
+                        .min(xs[i11]);
+                    max_raw_lon = max_raw_lon
+                        .max(xs[i00])
+                        .max(xs[i10])
+                        .max(xs[i01])
+                        .max(xs[i11]);
                     if step_samples.len() < 256 && (iy + ix) % ((qw + qh) / 32).max(1) == 0 {
                         let dx = if is_geographic {
                             unwrap_lon_near(xs[i10], xs[i00]) - xs[i00]
@@ -274,7 +283,8 @@ impl CurvilinearGrid2D {
         );
 
         // Compute outer bounds with 0.5-cell extrapolation around valid boundary centers.
-        let (bounds, crosses_antimeridian) = compute_outer_bounds(&patches, is_geographic, lon_0_360);
+        let (bounds, crosses_antimeridian) =
+            compute_outer_bounds(&patches, is_geographic, lon_0_360);
 
         Ok(Self {
             width,
@@ -315,7 +325,9 @@ impl CurvilinearGrid2D {
     /// Evaluate forward bilinear coordinate `(x, y)` at fractional pixel `(col, row)` where
     /// `(0.5, 0.5)` is the center of pixel `(0, 0)`. Returns NaNs outside the grid footprint.
     pub fn pixel_to_crs(&self, col: f64, row: f64) -> (f64, f64) {
-        if !(0.0..=f64::from(self.width)).contains(&col) || !(0.0..=f64::from(self.height)).contains(&row) {
+        if !(0.0..=f64::from(self.width)).contains(&col)
+            || !(0.0..=f64::from(self.height)).contains(&row)
+        {
             return (f64::NAN, f64::NAN);
         }
         let w = self.width as usize;
@@ -389,7 +401,13 @@ impl CurvilinearGrid2D {
         }
     }
 
-    fn find_nearest_valid_quad(&self, ix0: usize, iy0: usize, u: f64, v: f64) -> Option<(usize, usize)> {
+    fn find_nearest_valid_quad(
+        &self,
+        ix0: usize,
+        iy0: usize,
+        u: f64,
+        v: f64,
+    ) -> Option<(usize, usize)> {
         let mut best: Option<(f64, usize, usize)> = None;
         for dy in -1isize..=1 {
             for dx in -1isize..=1 {
@@ -570,13 +588,7 @@ impl CurvilinearGrid2D {
         best
     }
 
-    fn search_patch_leaf(
-        &self,
-        leaf: &PatchLeaf,
-        sx: f64,
-        sy: f64,
-        best: &mut Option<QuadHit>,
-    ) {
+    fn search_patch_leaf(&self, leaf: &PatchLeaf, sx: f64, sy: f64, best: &mut Option<QuadHit>) {
         let qw = (self.width - 1) as usize;
         let view = self.view();
         let mut spherical_query = None;
@@ -587,9 +599,14 @@ impl CurvilinearGrid2D {
                     continue;
                 }
                 let domain = view.domain(ix, iy);
-                let Some((s, t, res_sq, scale)) =
-                    view.quad(ix, iy).inverse(sx, sy, self.is_geographic, &mut spherical_query, domain, true)
-                else {
+                let Some((s, t, res_sq, scale)) = view.quad(ix, iy).inverse(
+                    sx,
+                    sy,
+                    self.is_geographic,
+                    &mut spherical_query,
+                    domain,
+                    true,
+                ) else {
                     continue;
                 };
 
@@ -782,7 +799,8 @@ impl CurvilinearGrid2D {
             }
         };
         let [p00, p10, p01, _] = self.view().corners(ix, iy);
-        crs.ground_resolution_m(p00.into(), p10.into(), p01.into()).unwrap_or(0.0)
+        crs.ground_resolution_m(p00.into(), p10.into(), p01.into())
+            .unwrap_or(0.0)
     }
 }
 
@@ -842,7 +860,10 @@ fn domain_corners<const N: usize>(p: &[[f64; N]; 4], d: Domain) -> [[f64; N]; 4]
 }
 
 fn limits<const N: usize>(p: &[[f64; N]; 4], k: usize) -> (f64, f64) {
-    p.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v[k]), hi.max(v[k])))
+    p.iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+            (lo.min(v[k]), hi.max(v[k]))
+        })
 }
 
 fn planar_bounds(p: &[[f64; 2]; 4]) -> [f64; 4] {
@@ -1092,7 +1113,9 @@ fn solve_bilinear_quad(
             }
         }
     }
-    final_res_sq.is_finite().then_some((s, t, final_res_sq, scale))
+    final_res_sq
+        .is_finite()
+        .then_some((s, t, final_res_sq, scale))
 }
 
 #[derive(Clone, Copy)]
@@ -1158,7 +1181,12 @@ fn build_patch_leaf(
     py1: usize,
 ) -> Option<PatchLeaf> {
     let mut ref_lon = None;
-    let mut tight_2d = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut tight_2d = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
     let mut tight_3d = [f64::INFINITY; 6];
     tight_3d[3..].fill(f64::NEG_INFINITY);
     let (mut aabb_2d, mut aabb_3d) = (tight_2d, tight_3d);
@@ -1172,7 +1200,8 @@ fn build_patch_leaf(
             let quad = grid.quad(ix, iy);
             use_tangent |= matches!(quad, Quad::Spherical(..));
             let lon = grid.xs[iy * grid.w + ix];
-            let shift = unwrap_lon_near_if(lon, *ref_lon.get_or_insert(lon), grid.is_geographic) - lon;
+            let shift =
+                unwrap_lon_near_if(lon, *ref_lon.get_or_insert(lon), grid.is_geographic) - lon;
             let bounds = |domain| {
                 let (mut b, xyz) = quad.bounds(domain, grid.is_geographic);
                 b[0] += shift;
@@ -1184,7 +1213,11 @@ fn build_patch_leaf(
             union_bounds(&mut tight_2d, b);
             union_bounds(&mut tight_3d, xyz);
             let domain = grid.domain(ix, iy);
-            let (b, xyz) = if domain == UNIT { (b, xyz) } else { bounds(domain) };
+            let (b, xyz) = if domain == UNIT {
+                (b, xyz)
+            } else {
+                bounds(domain)
+            };
             union_bounds(&mut aabb_2d, b);
             union_bounds(&mut aabb_3d, xyz);
         }
@@ -1193,15 +1226,18 @@ fn build_patch_leaf(
     // Sweep unextrapolated quad boxes. Neighbors share vertices by construction.
     boxes.sort_unstable_by(|a, b| a.2[0].total_cmp(&b.2[0]));
     let may_overlap = boxes.iter().enumerate().any(|(i, (x, y, a, a2))| {
-        boxes[i + 1..].iter().take_while(|(_, _, b, _)| b[0] <= a[3]).any(|(xx, yy, b, b2)| {
-            (x.abs_diff(*xx) > 1 || y.abs_diff(*yy) > 1)
-                && aabb3_intersects(a, b)
-                && (!grid.is_geographic || {
-                    let center = b2[0].midpoint(b2[2]);
-                    let shift = unwrap_lon_near(center, a2[0].midpoint(a2[2])) - center;
-                    aabb2_intersects(b2[0] + shift, b2[1], b2[2] + shift, b2[3], a2)
-                })
-        })
+        boxes[i + 1..]
+            .iter()
+            .take_while(|(_, _, b, _)| b[0] <= a[3])
+            .any(|(xx, yy, b, b2)| {
+                (x.abs_diff(*xx) > 1 || y.abs_diff(*yy) > 1)
+                    && aabb3_intersects(a, b)
+                    && (!grid.is_geographic || {
+                        let center = b2[0].midpoint(b2[2]);
+                        let shift = unwrap_lon_near(center, a2[0].midpoint(a2[2])) - center;
+                        aabb2_intersects(b2[0] + shift, b2[1], b2[2] + shift, b2[3], a2)
+                    })
+            })
     });
     Some(PatchLeaf {
         px0: px0 as u32,
@@ -1234,7 +1270,12 @@ fn mark_overlapping_patches(
     if bvh.is_empty() || patches.is_empty() {
         return;
     }
-    let CurvilinearGridView { qw, valid_quads, is_geographic, .. } = *grid;
+    let CurvilinearGridView {
+        qw,
+        valid_quads,
+        is_geographic,
+        ..
+    } = *grid;
 
     // 1. Compute per-patch Jacobian orientation sign (`1` = all positive, `-1` = all negative,
     //    `0` = mixed/degenerate/folded) and detect any invalid/NaN quads inside the patch.
@@ -1255,12 +1296,15 @@ fn mark_overlapping_patches(
                 }
                 let dets = match grid.quad(ix, iy) {
                     Quad::Spherical([u00, u10, u01, u11], _) => {
-                        let sub3 = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-                        let cross3 = |a: &[f64; 3], b: &[f64; 3]| [
-                            a[1] * b[2] - a[2] * b[1],
-                            a[2] * b[0] - a[0] * b[2],
-                            a[0] * b[1] - a[1] * b[0],
-                        ];
+                        let sub3 =
+                            |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+                        let cross3 = |a: &[f64; 3], b: &[f64; 3]| {
+                            [
+                                a[1] * b[2] - a[2] * b[1],
+                                a[2] * b[0] - a[0] * b[2],
+                                a[0] * b[1] - a[1] * b[0],
+                            ]
+                        };
                         let e01 = sub3(u10, u00);
                         let e02 = sub3(u01, u00);
                         let e13 = sub3(u11, u10);
@@ -1393,7 +1437,8 @@ fn mark_overlapping_patches(
                     // edge; skip them UNLESS either patch wraps widely around the globe (> ~100° on
                     // the unit sphere, e.g. a 33x17 grid winding 400° across 2 patches where
                     // `use_tangent` is true) so overlapping copies across the wrap are never certified.
-                    let max_3d_span = |b: &[f64; 6]| (b[3] - b[0]).max(b[4] - b[1]).max(b[5] - b[2]);
+                    let max_3d_span =
+                        |b: &[f64; 6]| (b[3] - b[0]).max(b[4] - b[1]).max(b[5] - b[2]);
                     let wraps_globe = is_geographic
                         && (max_3d_span(&a3) > 1.5
                             || max_3d_span(&patches[q].tight_3d) > 1.5
@@ -1402,7 +1447,11 @@ fn mark_overlapping_patches(
                                 && ((patches[p_idx].tight_2d[2] - patches[p_idx].tight_2d[0])
                                     > 120.0
                                     || (patches[q].tight_2d[2] - patches[q].tight_2d[0]) > 120.0)));
-                    if wraps_globe || gx_a.abs_diff(gx_b) > 1 || gy_a.abs_diff(gy_b) > 1 || has_invalid[q] {
+                    if wraps_globe
+                        || gx_a.abs_diff(gx_b) > 1
+                        || gy_a.abs_diff(gy_b) > 1
+                        || has_invalid[q]
+                    {
                         let tight_hit = if is_geographic {
                             aabb3_intersects(&a3, &patches[q].tight_3d)
                         } else {
@@ -1455,7 +1504,9 @@ fn build_bvh_recursive(
         } else {
             2
         };
-        indices.sort_by(|&a, &b| patches[a].centroid_3d[axis].total_cmp(&patches[b].centroid_3d[axis]));
+        indices.sort_by(|&a, &b| {
+            patches[a].centroid_3d[axis].total_cmp(&patches[b].centroid_3d[axis])
+        });
     } else {
         let mut mn = [f64::INFINITY; 2];
         let mut mx = [f64::NEG_INFINITY; 2];
@@ -1467,7 +1518,9 @@ fn build_bvh_recursive(
             }
         }
         let axis = if mx[0] - mn[0] >= mx[1] - mn[1] { 0 } else { 1 };
-        indices.sort_by(|&a, &b| patches[a].centroid_2d[axis].total_cmp(&patches[b].centroid_2d[axis]));
+        indices.sort_by(|&a, &b| {
+            patches[a].centroid_2d[axis].total_cmp(&patches[b].centroid_2d[axis])
+        });
     }
 
     let mid = indices.len() / 2;
@@ -1503,7 +1556,11 @@ fn build_bvh_recursive(
     id
 }
 
-fn compute_outer_bounds(patches: &[PatchLeaf], is_geographic: bool, lon_0_360: bool) -> ([f64; 4], bool) {
+fn compute_outer_bounds(
+    patches: &[PatchLeaf],
+    is_geographic: bool,
+    lon_0_360: bool,
+) -> ([f64; 4], bool) {
     let first = &patches[0];
     let mut bounds = first.aabb_2d;
     for patch in &patches[1..] {
@@ -1592,12 +1649,7 @@ fn point_in_aabb2(x: f64, y: f64, b: &[f64; 4]) -> bool {
 
 #[inline]
 fn point_in_aabb3(p: &[f64; 3], b: &[f64; 6]) -> bool {
-    p[0] >= b[0]
-        && p[0] <= b[3]
-        && p[1] >= b[1]
-        && p[1] <= b[4]
-        && p[2] >= b[2]
-        && p[2] <= b[5]
+    p[0] >= b[0] && p[0] <= b[3] && p[1] >= b[1] && p[1] <= b[4] && p[2] >= b[2] && p[2] <= b[5]
 }
 
 #[inline]
@@ -1607,12 +1659,7 @@ fn aabb2_intersects(min_x: f64, min_y: f64, max_x: f64, max_y: f64, b: &[f64; 4]
 
 #[inline]
 fn aabb3_intersects(a: &[f64; 6], b: &[f64; 6]) -> bool {
-    a[3] >= b[0]
-        && a[0] <= b[3]
-        && a[4] >= b[1]
-        && a[1] <= b[4]
-        && a[5] >= b[2]
-        && a[2] <= b[5]
+    a[3] >= b[0] && a[0] <= b[3] && a[4] >= b[1] && a[1] <= b[4] && a[5] >= b[2] && a[2] <= b[5]
 }
 
 fn sphere_aabb_for_lonlat_bbox(min_lon: f64, min_lat: f64, max_lon: f64, max_lat: f64) -> [f64; 6] {
@@ -1660,10 +1707,26 @@ fn sphere_aabb_for_lonlat_bbox(min_lon: f64, min_lat: f64, max_lon: f64, max_lat
         (cmin, cmax, smin, smax)
     };
 
-    let min_x = if cos_min < 0.0 { r_max * cos_min } else { r_min * cos_min };
-    let max_x = if cos_max > 0.0 { r_max * cos_max } else { r_min * cos_max };
-    let min_y = if sin_min < 0.0 { r_max * sin_min } else { r_min * sin_min };
-    let max_y = if sin_max > 0.0 { r_max * sin_max } else { r_min * sin_max };
+    let min_x = if cos_min < 0.0 {
+        r_max * cos_min
+    } else {
+        r_min * cos_min
+    };
+    let max_x = if cos_max > 0.0 {
+        r_max * cos_max
+    } else {
+        r_min * cos_max
+    };
+    let min_y = if sin_min < 0.0 {
+        r_max * sin_min
+    } else {
+        r_min * sin_min
+    };
+    let max_y = if sin_max > 0.0 {
+        r_max * sin_max
+    } else {
+        r_min * sin_max
+    };
 
     const EPS: f64 = 1e-6;
     [

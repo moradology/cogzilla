@@ -9,8 +9,7 @@ use bytes::Bytes;
 use cogzilla_tiler::style::paint::masked_npy_planes;
 use cogzilla_tiler::vector_field::VectorFieldOpts;
 use cogzilla_tiler::{
-    CrsModel, GeoBox, OutputFormat, RenderPlan, TilerError,
-    TilerOutputFormat, VectorAlgorithm,
+    CrsModel, GeoBox, OutputFormat, RenderPlan, TilerError, TilerOutputFormat, VectorAlgorithm,
 };
 
 use crate::engine::TileEngine;
@@ -45,26 +44,36 @@ pub(in crate::http) fn vector_options(
 }
 
 /// Whether `fmt` / `ct` is an output a vector-field algorithm can produce.
-pub(in crate::http) fn check_output(alg: VectorAlgorithm, fmt: OutputFormat, ct: &str) -> Result<(), TilerError> {
+pub(in crate::http) fn check_output(
+    alg: VectorAlgorithm,
+    fmt: OutputFormat,
+    ct: &str,
+) -> Result<(), TilerError> {
     // GeoTIFF shares the raw-RGBA/NPY formats internally; reject it before they would match.
     let ok = ct != GEOTIFF_CONTENT_TYPE
         && match fmt {
             OutputFormat::Png | OutputFormat::RawRgba => true,
             OutputFormat::Npy => alg.glyph().is_none(),
-            OutputFormat::Webp { .. }
-            | OutputFormat::Avif { .. }
-            | OutputFormat::Jxl { .. } => alg != VectorAlgorithm::WindPng,
+            OutputFormat::Webp { .. } | OutputFormat::Avif { .. } | OutputFormat::Jxl { .. } => {
+                alg != VectorAlgorithm::WindPng
+            }
             OutputFormat::Jpeg { .. } => alg.is_kinematic(),
             _ => false,
         };
     if ok {
         Ok(())
     } else if alg == VectorAlgorithm::WindPng {
-        Err(TilerError::BadRequest("algorithm 'wind_png' requires .png or .npy output".into()))
+        Err(TilerError::BadRequest(
+            "algorithm 'wind_png' requires .png or .npy output".into(),
+        ))
     } else if alg.glyph().is_some() {
-        Err(TilerError::BadRequest(format!("algorithm '{alg}' draws transparent RGBA: request .png or .webp")))
+        Err(TilerError::BadRequest(format!(
+            "algorithm '{alg}' draws transparent RGBA: request .png or .webp"
+        )))
     } else {
-        Err(TilerError::BadRequest(format!("algorithm '{alg}' requires .png, .webp, .jpg, or .npy output")))
+        Err(TilerError::BadRequest(format!(
+            "algorithm '{alg}' requires .png, .webp, .jpg, or .npy output"
+        )))
     }
 }
 
@@ -74,9 +83,16 @@ pub(in crate::http) fn check_output(alg: VectorAlgorithm, fmt: OutputFormat, ct:
 /// components come from, whose frames must agree when `uv_frame` rotates them.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::http) async fn render_cog_vector_tile<F, Fut>(
-    engine: &TileEngine, cogs: &[Arc<cogzilla_tiler::OpenedCog>], tms_def: &'static cogzilla_tiler::TmsDef,
-    tile: (&str, u8, u32, u32, u32), buffer: f32, mut plan: RenderPlan, pq: &ParsedQuery, alg: VectorAlgorithm,
-    fmt: OutputFormat, read: F,
+    engine: &TileEngine,
+    cogs: &[Arc<cogzilla_tiler::OpenedCog>],
+    tms_def: &'static cogzilla_tiler::TmsDef,
+    tile: (&str, u8, u32, u32, u32),
+    buffer: f32,
+    mut plan: RenderPlan,
+    pq: &ParsedQuery,
+    alg: VectorAlgorithm,
+    fmt: OutputFormat,
+    read: F,
 ) -> Result<(Bytes, &'static str), TilerError>
 where
     F: FnOnce(GeoBox, RenderPlan) -> Fut,
@@ -85,8 +101,14 @@ where
     let (tms, z, x, y, tile_size) = tile;
     let opts = vector_options(alg, pq)?;
     let halo = opts.halo();
-    let TileGridPlan { geobox, buffer_px, .. } = build_tile_geobox(tms_def, tms, z, x, y, tile_size, buffer + halo as f32)?;
-    let grid = if buffer_px > 0 { geobox.pad_pixels(buffer_px)? } else { geobox.clone() };
+    let TileGridPlan {
+        geobox, buffer_px, ..
+    } = build_tile_geobox(tms_def, tms, z, x, y, tile_size, buffer + halo as f32)?;
+    let grid = if buffer_px > 0 {
+        geobox.pad_pixels(buffer_px)?
+    } else {
+        geobox.clone()
+    };
     plan.buffer_px = buffer_px;
     plan.format = TilerOutputFormat::Raster(OutputFormat::Npy);
     plan.return_mask = true;
@@ -94,7 +116,9 @@ where
     let (w, h) = (grid.width as usize, grid.height as usize);
     let mut sources = Vec::with_capacity(cogs.len());
     for cog in cogs {
-        sources.push(super::geo::dataset_native_crs_and_bounds_with_ortho(engine, cog, &plan.ortho)?.0);
+        sources.push(
+            super::geo::dataset_native_crs_and_bounds_with_ortho(engine, cog, &plan.ortho)?.0,
+        );
     }
     let source = sources[0].clone();
     // Each component is rotated by one frame: grid-relative components from differently

@@ -83,12 +83,20 @@ fn run_with_init_timeout_second_caller_behind_stalled_init_returns_without_queue
         elapsed < Duration::from_millis(20),
         "second caller should not wait behind a stalled init, elapsed={elapsed:?}"
     );
-    assert_eq!(WORKER.queued(), 0, "second caller must not queue another init");
+    assert_eq!(
+        WORKER.queued(),
+        0,
+        "second caller must not queue another init"
+    );
 
     // A background start is refused too: its slot resolves to no GPU instead of waiting forever.
     let background = WORKER.start(|fill| fill.set(Some(3u32)));
     assert!(!background.is_pending() && background.is_none());
-    assert_eq!(WORKER.queued(), 0, "a stalled worker must not queue background inits");
+    assert_eq!(
+        WORKER.queued(),
+        0,
+        "a stalled worker must not queue background inits"
+    );
 
     release_gate(&gate);
 }
@@ -128,19 +136,33 @@ fn background_init_finishing_late_is_kept_and_later_callers_share_its_thread() {
     let later: Vec<_> = (2..5u32)
         .map(|i| WORKER.start(move |fill| fill.set(Some((std::thread::current().id(), i)))))
         .collect();
-    assert!(start.elapsed() < Duration::from_millis(40), "start must not block");
+    assert!(
+        start.elapsed() < Duration::from_millis(40),
+        "start must not block"
+    );
     assert!(first.is_pending() && first.is_none());
-    assert!(later.iter().all(|s| s.is_pending()), "later inits queue behind the first");
+    assert!(
+        later.iter().all(|s| s.is_pending()),
+        "later inits queue behind the first"
+    );
 
     // A short wait gives up without discarding anything.
     assert!(first.wait(Duration::from_millis(20)).is_none());
     release_gate(&gate);
 
-    let (thread, value) = *first.wait(Duration::from_secs(5)).expect("late init must be kept");
+    let (thread, value) = *first
+        .wait(Duration::from_secs(5))
+        .expect("late init must be kept");
     assert_eq!(value, 1);
     for (slot, want) in later.iter().zip(2..) {
-        let (t, v) = *slot.wait(Duration::from_secs(5)).expect("queued init must run");
-        assert_eq!((t, v), (thread, want), "all inits run on the one init thread");
+        let (t, v) = *slot
+            .wait(Duration::from_secs(5))
+            .expect("queued init must run");
+        assert_eq!(
+            (t, v),
+            (thread, want),
+            "all inits run on the one init thread"
+        );
     }
     // The init thread released the slot before waking waiters, so its owner can take it.
     assert_eq!(first.take().map(|(_, v)| v), Some(1));
@@ -182,7 +204,8 @@ fn abandoned_delegated_init_serializes_teardown_with_next_device_creation() {
     creation_rx.recv_timeout(timeout).unwrap();
 
     let in_teardown = Arc::clone(&teardown_gate);
-    let finisher = std::thread::spawn(move || delegated.set(Some(Backend(teardown_tx, in_teardown))));
+    let finisher =
+        std::thread::spawn(move || delegated.set(Some(Backend(teardown_tx, in_teardown))));
     let during_creation = teardown_rx.recv_timeout(Duration::from_millis(50));
     release_gate(&creation_gate);
     let after_creation = if during_creation == Ok(()) {

@@ -168,7 +168,10 @@ pub fn select_variables<'a>(
 /// Check that the two `(U, V)` variables a vector field reads (`variables=u,v`), as their readers
 /// selected them (after any multiscale level resolution), lie on the same grid: same shape and
 /// dimension names.
-pub fn check_vector_pair(u: &SelectedVariable<'_>, v: &SelectedVariable<'_>) -> Result<(), ZarrError> {
+pub fn check_vector_pair(
+    u: &SelectedVariable<'_>,
+    v: &SelectedVariable<'_>,
+) -> Result<(), ZarrError> {
     if u.meta.shape != v.meta.shape || u.meta.dimension_names != v.meta.dimension_names {
         return Err(ZarrError::InvalidSelection {
             detail: format!(
@@ -221,10 +224,9 @@ pub fn arrange_dims(meta: &ArrayMeta) -> Result<ArrangedDims, ZarrError> {
         .unwrap_or_else(|| vec![None; rank]);
 
     let find_axis = |candidates: &[&str]| -> Option<usize> {
-        dim_names.iter().position(|opt| {
-            opt.as_deref()
-                .is_some_and(|n| candidates.contains(&n))
-        })
+        dim_names
+            .iter()
+            .position(|opt| opt.as_deref().is_some_and(|n| candidates.contains(&n)))
     };
 
     let (y_axis, x_axis) = match (find_axis(Y_NAMES), find_axis(X_NAMES)) {
@@ -282,7 +284,10 @@ impl ExactValidBound {
 
     /// Reinterpret a signed integer bound as unsigned at `effective_dtype`'s storage width
     /// for CF `_Unsigned = "true"` arrays (#1857).
-    pub(crate) fn reinterpret_cf_unsigned(self, effective_dtype: cogzilla_raster::SampleType) -> Self {
+    pub(crate) fn reinterpret_cf_unsigned(
+        self,
+        effective_dtype: cogzilla_raster::SampleType,
+    ) -> Self {
         use cogzilla_raster::SampleType;
         match self {
             Self::Int(v) if v < 0 => match effective_dtype {
@@ -334,7 +339,10 @@ pub(crate) fn exact_valid_min_max(
 /// `[min, max]` when only the range form is present.
 pub fn valid_min_max(meta: &ArrayMeta) -> (Option<f64>, Option<f64>) {
     let (vmin, vmax) = exact_valid_min_max(meta);
-    (vmin.map(ExactValidBound::as_f64), vmax.map(ExactValidBound::as_f64))
+    (
+        vmin.map(ExactValidBound::as_f64),
+        vmax.map(ExactValidBound::as_f64),
+    )
 }
 
 #[cfg(test)]

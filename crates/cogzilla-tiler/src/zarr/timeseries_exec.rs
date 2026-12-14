@@ -21,7 +21,8 @@ use crate::error::TilerError;
 use crate::point_batch::PointResample;
 use crate::zarr::cache::ZarrCaches;
 use crate::zarr::timeseries::{
-    PreparedPointTimeseries, consume_timeseries_slabs, open_timeseries_slab_stream, slice_time_label,
+    PreparedPointTimeseries, consume_timeseries_slabs, open_timeseries_slab_stream,
+    slice_time_label,
 };
 #[cfg(feature = "zonal")]
 use crate::zarr::timeseries::{PreparedZonesTimeseries, eval_zone_slice_stats};
@@ -130,18 +131,22 @@ async fn run_points_ts_impl(
     let val_key = if is_batch { "values" } else { "value" };
 
     if ndjson {
-        return Ok(stream_timeseries_ndjson(slab_stream, caches, move |slab, out| {
-            for sl in &slab.slices {
-                let val = eval_points_slice(&prepared, slab, &plan, sl.lz, is_batch);
-                let mut obj = serde_json::Map::with_capacity(4);
-                obj.insert("index".into(), json!(sl.slice_idx));
-                obj.insert("time".into(), slice_time_label(&time_labels, sl.slice_idx));
-                obj.insert("coordinates".into(), coords_json.clone());
-                obj.insert(val_key.into(), val);
-                out.push_str(&Value::Object(obj).to_string());
-                out.push('\n');
-            }
-        }));
+        return Ok(stream_timeseries_ndjson(
+            slab_stream,
+            caches,
+            move |slab, out| {
+                for sl in &slab.slices {
+                    let val = eval_points_slice(&prepared, slab, &plan, sl.lz, is_batch);
+                    let mut obj = serde_json::Map::with_capacity(4);
+                    obj.insert("index".into(), json!(sl.slice_idx));
+                    obj.insert("time".into(), slice_time_label(&time_labels, sl.slice_idx));
+                    obj.insert("coordinates".into(), coords_json.clone());
+                    obj.insert(val_key.into(), val);
+                    out.push_str(&Value::Object(obj).to_string());
+                    out.push('\n');
+                }
+            },
+        ));
     }
 
     let mut series = Vec::with_capacity(num_slices);
@@ -228,13 +233,8 @@ pub async fn run_batch_points_timeseries(
     mode: PointResample,
     ndjson: bool,
 ) -> Result<TimeseriesOutput, TilerError> {
-    let prepared = PreparedPointTimeseries::prepare_batch(
-        sel_var.meta,
-        &sel_var.dims,
-        geo,
-        lonlat_pts,
-        mode,
-    )?;
+    let prepared =
+        PreparedPointTimeseries::prepare_batch(sel_var.meta, &sel_var.dims, geo, lonlat_pts, mode)?;
     run_points_ts_impl(PointsTimeseriesExecParams {
         caches,
         store,
@@ -317,40 +317,51 @@ pub async fn run_zones_timeseries(
     let mut acc = StreamingZonalAcc::new(cogzilla_zonal::GeomKind::Polygon);
 
     if ndjson {
-        return Ok(stream_timeseries_ndjson(slab_stream, caches, move |slab, out| {
-            let _keep_lease = &_work_lease;
-            for sl in &slab.slices {
-                let time_val = slice_time_label(&time_labels, sl.slice_idx);
-                if is_fc {
-                    for (fi, feat) in features_slots.iter().enumerate() {
-                        let b1 = eval_zone_slice_stats(feat, slab, &plan, sl.lz, &var_name, &mut acc);
-                        let (ref id_opt, ref props) = fc_meta[fi];
-                        let mut obj = serde_json::Map::with_capacity(6);
-                        obj.insert("index".into(), json!(sl.slice_idx));
-                        obj.insert("time".into(), time_val.clone());
-                        obj.insert("feature_index".into(), json!(fi));
-                        if let Some(id) = id_opt {
-                            obj.insert("id".into(), id.clone());
+        return Ok(stream_timeseries_ndjson(
+            slab_stream,
+            caches,
+            move |slab, out| {
+                let _keep_lease = &_work_lease;
+                for sl in &slab.slices {
+                    let time_val = slice_time_label(&time_labels, sl.slice_idx);
+                    if is_fc {
+                        for (fi, feat) in features_slots.iter().enumerate() {
+                            let b1 = eval_zone_slice_stats(
+                                feat, slab, &plan, sl.lz, &var_name, &mut acc,
+                            );
+                            let (ref id_opt, ref props) = fc_meta[fi];
+                            let mut obj = serde_json::Map::with_capacity(6);
+                            obj.insert("index".into(), json!(sl.slice_idx));
+                            obj.insert("time".into(), time_val.clone());
+                            obj.insert("feature_index".into(), json!(fi));
+                            if let Some(id) = id_opt {
+                                obj.insert("id".into(), id.clone());
+                            }
+                            obj.insert("properties".into(), props.clone());
+                            obj.insert("statistics".into(), json!({ "b1": b1 }));
+                            out.push_str(&Value::Object(obj).to_string());
+                            out.push('\n');
                         }
-                        obj.insert("properties".into(), props.clone());
-                        obj.insert("statistics".into(), json!({ "b1": b1 }));
-                        out.push_str(&Value::Object(obj).to_string());
+                    } else {
+                        let b1 = eval_zone_slice_stats(
+                            &features_slots[0],
+                            slab,
+                            &plan,
+                            sl.lz,
+                            &var_name,
+                            &mut acc,
+                        );
+                        let line = json!({
+                            "index": sl.slice_idx,
+                            "time": time_val,
+                            "statistics": { "b1": b1 },
+                        });
+                        out.push_str(&line.to_string());
                         out.push('\n');
                     }
-                } else {
-                    let b1 = eval_zone_slice_stats(
-                        &features_slots[0], slab, &plan, sl.lz, &var_name, &mut acc,
-                    );
-                    let line = json!({
-                        "index": sl.slice_idx,
-                        "time": time_val,
-                        "statistics": { "b1": b1 },
-                    });
-                    out.push_str(&line.to_string());
-                    out.push('\n');
                 }
-            }
-        }));
+            },
+        ));
     }
 
     let mut per_feature_series: Vec<Vec<Value>> =

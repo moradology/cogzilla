@@ -312,9 +312,10 @@ pub(crate) fn collect_stencil_tiles_with(
     let th = grid.tile_h as i64;
     match mode {
         PointResample::Nearest => {
-            let (Some(col), Some(row)) =
-                (nearest_point_cell(col_f, ifd_w), nearest_point_cell(row_f, ifd_h))
-            else {
+            let (Some(col), Some(row)) = (
+                nearest_point_cell(col_f, ifd_w),
+                nearest_point_cell(row_f, ifd_h),
+            ) else {
                 return false;
             };
             emit(((col / tw) as u32, (row / th) as u32));
@@ -326,7 +327,11 @@ pub(crate) fn collect_stencil_tiles_with(
             if u < -0.5 || u > ifd_w as f64 - 0.5 || v < -0.5 || v > ifd_h as f64 - 0.5 {
                 return false;
             }
-            let kernel = if mode == PointResample::Cubic { ResampleMode::Cubic } else { ResampleMode::Bilinear };
+            let kernel = if mode == PointResample::Cubic {
+                ResampleMode::Cubic
+            } else {
+                ResampleMode::Bilinear
+            };
             let (lo, hi) = kernel.fetch_margin(1.0, false, 0);
             let indices = |c: f64, dim| {
                 let base = c.floor() as i64;
@@ -370,9 +375,10 @@ pub(crate) fn eval_stencil_f64(
     };
     match mode {
         PointResample::Nearest => {
-            let (Some(col), Some(row)) =
-                (nearest_point_cell(col_f, ifd_w), nearest_point_cell(row_f, ifd_h))
-            else {
+            let (Some(col), Some(row)) = (
+                nearest_point_cell(col_f, ifd_w),
+                nearest_point_cell(row_f, ifd_h),
+            ) else {
                 return f64::NAN;
             };
             read_px(col, row)
@@ -486,13 +492,10 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
         0
     };
     let count = ifd.samples_per_pixel as usize;
-    let (data_bands, band_names) = select_cog_bands(count, &ifd.extra_samples, selected_bands_1based)?;
+    let (data_bands, band_names) =
+        select_cog_bands(count, &ifd.extra_samples, selected_bands_1based)?;
     if lonlat_pts.is_empty() {
-        return Ok(SampledPointMatrix::empty(
-            band_names.clone(),
-            band_names,
-            0,
-        ));
+        return Ok(SampledPointMatrix::empty(band_names.clone(), band_names, 0));
     }
 
     let lon_domain = crs.lon_domain(&ifd.pixel_to_crs, ifd.width);
@@ -533,13 +536,9 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
                 .as_ref()
                 .and_then(|d| d.sample_lonlat(norm_lon, lat))
                 .unwrap_or(resolved.base_height);
-            resolved.model.forward_to_ifd_corner(
-                norm_lon,
-                lat,
-                elev,
-                rpc_scale_x,
-                rpc_scale_y,
-            )
+            resolved
+                .model
+                .forward_to_ifd_corner(norm_lon, lat, elev, rpc_scale_x, rpc_scale_y)
         } else {
             let (sx, sy) = crs.from_lonlat_deg(norm_lon, lat);
             let sx = lon_domain.wrap(sx);
@@ -664,11 +663,8 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
                 }
             }
             let tiles = engine.get_blocks(cog, effective_ifd, &indices).await?;
-            let tile_map = TileLookup::from_pairs(
-                keys.iter()
-                    .copied()
-                    .zip(tiles.iter().map(Option::as_ref)),
-            );
+            let tile_map =
+                TileLookup::from_pairs(keys.iter().copied().zip(tiles.iter().map(Option::as_ref)));
 
             let mut out_rows = Vec::with_capacity(lonlat_pts.len());
             for pc in pixel_coords {
@@ -934,10 +930,7 @@ pub async fn sample_zarr_points_bands(
         caps.max_chunks_per_request = usize::MAX;
     }
 
-    let eff_nodata = crate::zarr::effective_zarr_nodata(
-        meta.dtype,
-        nodata_override,
-    );
+    let eff_nodata = crate::zarr::effective_zarr_nodata(meta.dtype, nodata_override);
     let mut out_rows: Vec<Vec<f64>> = (0..lonlat_pts.len())
         .map(|_| Vec::with_capacity(bands.len()))
         .collect();
@@ -982,8 +975,13 @@ pub async fn sample_zarr_points_bands(
                 out_rows[pt_i].push(f64::NAN);
                 continue;
             };
-            let v =
-                eval_stencil_f64(col_f, row_f, cw_full as i64, ch_full as i64, mode, |px, py| {
+            let v = eval_stencil_f64(
+                col_f,
+                row_f,
+                cw_full as i64,
+                ch_full as i64,
+                mode,
+                |px, py| {
                     let tx = (px / tw) as u32;
                     let ty = (py / th) as u32;
                     let pidx = ((py % th) as usize) * tw_usize + ((px % tw) as usize);
@@ -992,7 +990,8 @@ pub async fn sample_zarr_points_bands(
                         .and_then(|opt| opt.as_ref())
                         .map(|band| read_band_val(band, pidx))
                         .unwrap_or(f64::NAN)
-                });
+                },
+            );
             out_rows[pt_i].push(v);
         }
     }
@@ -1020,7 +1019,8 @@ pub(crate) async fn sample_single_cog_point<S: CogBlockStore>(
     nodata_override: Option<f64>,
     ortho: &crate::ortho::OrthoOptions,
 ) -> Result<SampledPointMatrix, TilerError> {
-    let outside = || TilerError::NotFound(format!("point ({lon}, {lat}) is outside dataset bounds"));
+    let outside =
+        || TilerError::NotFound(format!("point ({lon}, {lat}) is outside dataset bounds"));
     let norm_lon = normalize_geographic_lon(lon).ok_or_else(outside)?;
     let sampled = sample_cog_points_at_ifd_with_ortho(
         ctx,

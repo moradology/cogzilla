@@ -5,12 +5,18 @@
 //! cannot be dropped prematurely before computation starts.
 
 use std::future::Future;
-#[cfg(any(test, feature = "polygon-stats", all(feature = "native-io", not(target_arch = "wasm32"))))]
+#[cfg(any(
+    test,
+    feature = "polygon-stats",
+    all(feature = "native-io", not(target_arch = "wasm32"))
+))]
 use std::sync::Arc;
 
 use cogzilla_io::{MaybeSend, MaybeSync};
 #[cfg(any(test, feature = "polygon-stats"))]
-use cogzilla_rt::{WorkError, WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySite, checked_working_bytes};
+use cogzilla_rt::{
+    WorkError, WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySite, checked_working_bytes,
+};
 #[cfg(feature = "zonal")]
 use cogzilla_tiff::{IfdMeta, PlanarConfig};
 
@@ -97,7 +103,8 @@ pub(crate) fn acquire_lease_checked(
 #[cfg(any(test, feature = "polygon-stats"))]
 pub(crate) fn exact_coverage_burn_bytes(win_w: usize, win_h: usize) -> Option<u64> {
     let n = checked_working_bytes(&[win_w, win_h])?;
-    n.checked_mul(24)?.checked_add((win_h as u64).checked_mul(8)?)
+    n.checked_mul(24)?
+        .checked_add((win_h as u64).checked_mul(8)?)
 }
 
 /// Peak CPU weighted-stats reducer scratch bytes (`2 * 24 = 48` B/covered pixel when
@@ -133,8 +140,11 @@ pub(crate) fn exact_grid_stats_bytes(
     bands: usize,
     area_weighted: bool,
 ) -> Option<u64> {
-    checked_working_bytes(&[width, height, bands, 4])?
-        .checked_add(exact_zonal_eval_bytes(width, height, area_weighted)?)
+    checked_working_bytes(&[width, height, bands, 4])?.checked_add(exact_zonal_eval_bytes(
+        width,
+        height,
+        area_weighted,
+    )?)
 }
 
 /// Decoded source-block working bytes for `n_blocks` tiles/strips of `ifd` at native sample width.
@@ -185,7 +195,9 @@ where
                 && let Some((i, retries)) = pending.pop_front()
             {
                 let run = Arc::clone(&run);
-                set.spawn(cancellation::worker(probe.clone(), async move { (i, retries, run(i).await) }));
+                set.spawn(cancellation::worker(probe.clone(), async move {
+                    (i, retries, run(i).await)
+                }));
             }
             let Some(joined) = set.join_next().await else {
                 break;
@@ -207,14 +219,18 @@ where
         deferred.sort_unstable();
         for i in deferred {
             let run = Arc::clone(&run);
-            set.spawn(cancellation::worker(probe.clone(), async move { (i, 0, run(i).await) }));
+            set.spawn(cancellation::worker(probe.clone(), async move {
+                (i, 0, run(i).await)
+            }));
             if let Some(joined) = set.join_next().await {
                 slots[i] = Some(joined.map_err(|e| on_join_err(e.to_string()))?.2?);
             }
         }
         return slots
             .into_iter()
-            .map(|s| s.ok_or_else(|| on_join_err("batch slot missing after worker completion".into())))
+            .map(|s| {
+                s.ok_or_else(|| on_join_err("batch slot missing after worker completion".into()))
+            })
             .collect();
     }
 

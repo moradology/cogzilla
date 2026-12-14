@@ -1,5 +1,6 @@
 //! Zarr rectangular coordinate maps (`ZarrRectCoords`), polygon mask packing, and CPU samplers.
 
+use crate::PolygonMask;
 use cogzilla_kernel::{
     BandSource, ResampleMode, exact_coord_scale, kernel_widens, sample_complex_general_scaled,
     sample_f64_scaled, sample_general_scaled,
@@ -7,7 +8,6 @@ use cogzilla_kernel::{
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_zarr::{ZarrExactInt64Window, ZarrGeo};
-use crate::PolygonMask;
 
 use super::grid::{ZarrRectUvParams, plan_zarr_rect_uv};
 
@@ -47,7 +47,10 @@ pub(crate) fn axis_steps_1d(coords: &[f32], len: usize, src_dim: u32, fallback: 
         }
         let d_prev = (i > 0 && coords[i - 1].is_finite()).then(|| (c - coords[i - 1]).abs());
         let d_next = (i + 1 < n && coords[i + 1].is_finite()).then(|| (coords[i + 1] - c).abs());
-        steps[i] = match (d_prev.filter(|&d| usable_step(d)), d_next.filter(|&d| usable_step(d))) {
+        steps[i] = match (
+            d_prev.filter(|&d| usable_step(d)),
+            d_next.filter(|&d| usable_step(d)),
+        ) {
             (Some(dp), Some(dn)) => {
                 if dn > 4.0 * dp && dn > jump_thresh {
                     dp
@@ -239,7 +242,11 @@ impl ZarrRectCoords {
                 }
             }
             Self::Exact2D { u_map, v_map } => {
-                for (i, (&u, &v)) in u_map.iter().zip(v_map.iter()).enumerate().take(grid_w * grid_h)
+                for (i, (&u, &v)) in u_map
+                    .iter()
+                    .zip(v_map.iter())
+                    .enumerate()
+                    .take(grid_w * grid_h)
                 {
                     if u.is_finite() && v.is_finite() {
                         f(i, u, v);
@@ -335,12 +342,10 @@ impl ZarrRectCoords {
         fallback_scale: (f32, f32),
     ) -> (f32, f32) {
         match self {
-            Self::Separable { u_cols, v_rows } | Self::SeparableMasked { u_cols, v_rows, .. } => {
-                (
-                    max_axis_step(u_cols, grid_w, src_w, fallback_scale.0),
-                    max_axis_step(v_rows, grid_h, src_h, fallback_scale.1),
-                )
-            }
+            Self::Separable { u_cols, v_rows } | Self::SeparableMasked { u_cols, v_rows, .. } => (
+                max_axis_step(u_cols, grid_w, src_w, fallback_scale.0),
+                max_axis_step(v_rows, grid_h, src_h, fallback_scale.1),
+            ),
             Self::Exact2D { u_map, v_map } => {
                 let mut max_sx = usable_or(fallback_scale.0, 1.0);
                 let mut max_sy = usable_or(fallback_scale.1, 1.0);
@@ -549,7 +554,10 @@ impl std::fmt::Display for WindowLayoutError {
                 "window layout overflow for core {core_w}x{core_h} with halo {halo}"
             ),
             Self::LengthMismatch { expected, actual } => {
-                write!(f, "window plane length mismatch: expected {expected}, got {actual}")
+                write!(
+                    f,
+                    "window plane length mismatch: expected {expected}, got {actual}"
+                )
             }
             Self::HaloMismatch { expected, actual } => {
                 write!(f, "window halo mismatch: expected {expected}, got {actual}")
@@ -766,12 +774,17 @@ pub struct BuiltZarrRectCoords {
 }
 
 impl BuiltZarrRectCoords {
-    fn sample_footprints<T: Copy>(&self, missing: T, sample: impl Fn(f32, f32, f32, f32) -> T) -> Option<Vec<T>> {
+    fn sample_footprints<T: Copy>(
+        &self,
+        missing: T,
+        sample: impl Fn(f32, f32, f32, f32) -> T,
+    ) -> Option<Vec<T>> {
         let (widths, heights) = self.footprint_sizes.as_ref()?;
         let mut plane = vec![missing; self.layout.sampled_len()];
-        self.coords.for_each_uv(self.grid_w, self.grid_h, |i, u, v| {
-            plane[i] = sample(u, v, widths[i % self.grid_w], heights[i / self.grid_w]);
-        });
+        self.coords
+            .for_each_uv(self.grid_w, self.grid_h, |i, u, v| {
+                plane[i] = sample(u, v, widths[i % self.grid_w], heights[i / self.grid_w]);
+            });
         Some(plane)
     }
 
@@ -837,8 +850,7 @@ fn estimate_fallback_scale(
     let step_y = (max_y - min_y) / (out_h.max(1) as f64);
     let cx = 0.5 * (min_x + max_x);
     let cy = 0.5 * (min_y + max_y);
-    let same_3857 =
-        *dst_crs == CrsModel::WEB_MERCATOR && geo.crs.model == CrsModel::WEB_MERCATOR;
+    let same_3857 = *dst_crs == CrsModel::WEB_MERCATOR && geo.crs.model == CrsModel::WEB_MERCATOR;
     let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
     let project = |dx: f64, dy: f64| -> Option<(f64, f64)> {
         let (sx, sy) = if same_3857 || same_geo {
@@ -852,11 +864,17 @@ fn estimate_fallback_scale(
         };
         geo.crs_to_pixel(sx, sy)
     };
-    let sx = match (project(cx - 0.5 * step_x, cy), project(cx + 0.5 * step_x, cy)) {
+    let sx = match (
+        project(cx - 0.5 * step_x, cy),
+        project(cx + 0.5 * step_x, cy),
+    ) {
         (Some((c0, r0)), Some((c1, r1))) => usable_or((c1 - c0).hypot(r1 - r0) as f32, 1.0),
         _ => 1.0,
     };
-    let sy = match (project(cx, cy + 0.5 * step_y), project(cx, cy - 0.5 * step_y)) {
+    let sy = match (
+        project(cx, cy + 0.5 * step_y),
+        project(cx, cy - 0.5 * step_y),
+    ) {
         (Some((c0, r0)), Some((c1, r1))) => usable_or((c1 - c0).hypot(r1 - r0) as f32, 1.0),
         _ => 1.0,
     };
@@ -865,8 +883,13 @@ fn estimate_fallback_scale(
 
 // Each destination interval maps to a generally asymmetric interval about its mapped
 // centre. Use the midpoint and width of its mapped edges for the footprint kernel.
-fn rectilinear_footprints(p: &ZarrRectCoordsParams<'_>, layout: WindowLayout) -> Option<BuiltZarrRectCoords> {
-    let cogzilla_zarr::ZarrGrid::Rectilinear1D(rect) = &p.geo.grid else { return None };
+fn rectilinear_footprints(
+    p: &ZarrRectCoordsParams<'_>,
+    layout: WindowLayout,
+) -> Option<BuiltZarrRectCoords> {
+    let cogzilla_zarr::ZarrGrid::Rectilinear1D(rect) = &p.geo.grid else {
+        return None;
+    };
     let same = p.dst_crs == &p.geo.crs.model;
     if !same && !super::grid::is_separable_crs_pair(p.dst_crs, &p.geo.crs.model) {
         return None;
@@ -888,7 +911,11 @@ fn rectilinear_footprints(p: &ZarrRectCoordsParams<'_>, layout: WindowLayout) ->
             }
             let a = a.clamp(0.0, f64::from(size));
             let b = b.clamp(0.0, f64::from(size));
-            centers.push(if a == b { f32::NAN } else { (a.midpoint(b) - 0.5) as f32 });
+            centers.push(if a == b {
+                f32::NAN
+            } else {
+                (a.midpoint(b) - 0.5) as f32
+            });
             widths.push((b - a).abs() as f32);
             if a != b {
                 lo = lo.min(a.min(b).floor() as u32);
@@ -897,21 +924,32 @@ fn rectilinear_footprints(p: &ZarrRectCoordsParams<'_>, layout: WindowLayout) ->
         }
         Some((centers, widths, lo, hi))
     };
-    let x_edges = (0..=layout.sampled_w()).map(|i| {
-        let x = edge(x0, dx, i);
-        if same {
-            let x = if (rect.x.min_val..=rect.x.max_val).contains(&x) { x } else { lon_domain.wrap(x) };
-            rect.x.coord_to_pixel(x)
-        } else {
-            super::grid::map_separable_x_val(p.geo, p.dst_crs, x).unwrap_or(f64::NAN)
-        }
-    }).collect();
-    let y_edges = (0..=layout.sampled_h()).map(|i| {
-        let y = edge(y1, dy, i);
-        if same { rect.y.coord_to_pixel(y) } else {
-            super::grid::map_separable_y_val(p.geo, p.dst_crs, x0.midpoint(x1), y).unwrap_or(f64::NAN)
-        }
-    }).collect();
+    let x_edges = (0..=layout.sampled_w())
+        .map(|i| {
+            let x = edge(x0, dx, i);
+            if same {
+                let x = if (rect.x.min_val..=rect.x.max_val).contains(&x) {
+                    x
+                } else {
+                    lon_domain.wrap(x)
+                };
+                rect.x.coord_to_pixel(x)
+            } else {
+                super::grid::map_separable_x_val(p.geo, p.dst_crs, x).unwrap_or(f64::NAN)
+            }
+        })
+        .collect();
+    let y_edges = (0..=layout.sampled_h())
+        .map(|i| {
+            let y = edge(y1, dy, i);
+            if same {
+                rect.y.coord_to_pixel(y)
+            } else {
+                super::grid::map_separable_y_val(p.geo, p.dst_crs, x0.midpoint(x1), y)
+                    .unwrap_or(f64::NAN)
+            }
+        })
+        .collect();
     let (u_cols, widths, wx0, wx1) = axis(x_edges, p.geo.width, rect.x.ascending == (dx > 0.0))?;
     let (v_rows, heights, wy0, wy1) = axis(y_edges, p.geo.height, rect.y.ascending == (dy > 0.0))?;
     #[cfg(not(feature = "zonal"))]
@@ -933,13 +971,25 @@ fn rectilinear_footprints(p: &ZarrRectCoordsParams<'_>, layout: WindowLayout) ->
         if mask_bits.iter().all(|&bits| bits == 0) {
             return None;
         }
-        ZarrRectCoords::SeparableMasked { u_cols, v_rows, mask_bits }
+        ZarrRectCoords::SeparableMasked {
+            u_cols,
+            v_rows,
+            mask_bits,
+        }
     } else {
         ZarrRectCoords::Separable { u_cols, v_rows }
     };
     Some(BuiltZarrRectCoords {
-        coords, layout, grid_w: layout.sampled_w(), grid_h: layout.sampled_h(),
-        wx0, wy0, wx1, wy1, lon_wrap_shift: p.geo.lon_0_360, fallback_scale: (1.0, 1.0),
+        coords,
+        layout,
+        grid_w: layout.sampled_w(),
+        grid_h: layout.sampled_h(),
+        wx0,
+        wy0,
+        wx1,
+        wy1,
+        lon_wrap_shift: p.geo.lon_0_360,
+        fallback_scale: (1.0, 1.0),
         footprint_sizes: Some((widths, heights)),
     })
 }
@@ -969,22 +1019,25 @@ pub(super) fn build_rect_coords(
             detail: e.to_string(),
         }
     })?;
-    if !native_preview && resample.is_footprint()
+    if !native_preview
+        && resample.is_footprint()
         && let Some(built) = rectilinear_footprints(params, layout)
     {
         return Ok((built.wx0 < built.wx1 && built.wy0 < built.wy1).then_some(built));
     }
-    let Some((coords, (mut wx0, mut wy0, mut wx1, mut wy1))) = plan_zarr_rect_uv(&ZarrRectUvParams {
-        geo,
-        dst_crs,
-        dst_bounds,
-        out_w,
-        out_h,
-        halo,
-        poly_mask,
-        native_preview,
-        pad: 2,
-    }) else {
+    let Some((coords, (mut wx0, mut wy0, mut wx1, mut wy1))) =
+        plan_zarr_rect_uv(&ZarrRectUvParams {
+            geo,
+            dst_crs,
+            dst_bounds,
+            out_w,
+            out_h,
+            halo,
+            poly_mask,
+            native_preview,
+            pad: 2,
+        })
+    else {
         return Ok(None);
     };
     let grid_w = layout.sampled_w();
@@ -1020,4 +1073,3 @@ pub(super) fn build_rect_coords(
 
 #[cfg(test)]
 mod tests;
-

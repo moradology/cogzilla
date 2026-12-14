@@ -1,7 +1,7 @@
 //! OGC API Tiles JSON builders and STAC render entry builders.
 
-pub use cogzilla_tiler::text::percent_encode_component;
 pub use cogzilla_tiler::stac::server_helpers::apply_point_filters;
+pub use cogzilla_tiler::text::percent_encode_component;
 
 use super::ogc_docs::{
     CRS84_URI, OgcTilesetSpec, TILING_SCHEME_REL, build_ogc_tileset_doc,

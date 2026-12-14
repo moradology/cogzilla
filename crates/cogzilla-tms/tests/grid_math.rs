@@ -83,7 +83,11 @@ fn narrow_seam_crossing_covers_only_the_two_edge_columns() {
 fn global_eastern_endpoint_belongs_to_the_last_column() {
     let grid = TmsDef::by_id("WorldCRS84Quad").unwrap();
     assert_eq!(grid.tile_at(180., 0., 20), Some((2097151, 524288)));
-    for (w, e, column) in [(180., 180., 2097151), (180., -180., 2097151), (-180., -180., 0)] {
+    for (w, e, column) in [
+        (180., 180., 2097151),
+        (180., -180., 2097151),
+        (-180., -180., 0),
+    ] {
         let point = grid.tiles_covering_wgs84([w, 0., e, 0.], 20).unwrap();
         assert!(point.eq([(column, 524288)]));
     }
@@ -102,8 +106,9 @@ fn world_mercator_rejects_points_beyond_its_grid() {
 fn both_zoom_endpoints_use_multiplicative_distance() {
     let grid = TmsDef::by_id("WorldMercatorWGS84Quad").unwrap();
     let affine = Affine2D::from_gdal([0., 125., 0., 32000., 0., -125.]);
-    let zoom =
-        |overviews| grid.zoom_range_for_cog(&CrsModel::WORLD_MERCATOR, &affine, 256, 256, overviews);
+    let zoom = |overviews| {
+        grid.zoom_range_for_cog(&CrsModel::WORLD_MERCATOR, &affine, 256, 256, overviews)
+    };
     assert_eq!(zoom(1.), (10, 10));
     assert_eq!(zoom(3.), (9, 10));
 }

@@ -27,7 +27,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let body = resp.into_body().collect().await?.to_bytes();
     let body_text = String::from_utf8_lossy(&body);
 
-    println!("GET /healthz -> {status} ({} bytes): {body_text}", body.len());
+    println!(
+        "GET /healthz -> {status} ({} bytes): {body_text}",
+        body.len()
+    );
     assert_eq!(status, StatusCode::OK);
 
     Ok(())

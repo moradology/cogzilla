@@ -14,7 +14,9 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
-use cogzilla_kernel::render::{VIEWSHED_NODATA, VIEWSHED_VISIBLE, ViewshedParams, compute_viewshed, encode_npy_header};
+use cogzilla_kernel::render::{
+    VIEWSHED_NODATA, VIEWSHED_VISIBLE, ViewshedParams, compute_viewshed, encode_npy_header,
+};
 use cogzilla_proj::{CrsModel, Ellipsoid, LambertAzimuthalEqualArea};
 
 use crate::block_store::CogBlockStore;
@@ -46,7 +48,9 @@ impl ViewshedFormat {
             "png" => Ok(Self::Png),
             "npy" => Ok(Self::Npy),
             "tif" | "tiff" | "geotiff" => Ok(Self::Tif),
-            other => Err(TilerError::BadRequest(format!("unsupported viewshed format {other:?} (png, npy, tif)"))),
+            other => Err(TilerError::BadRequest(format!(
+                "unsupported viewshed format {other:?} (png, npy, tif)"
+            ))),
         }
     }
 }
@@ -78,7 +82,9 @@ impl ViewshedRequest {
         if !(self.radius_m > 0.0 && self.radius_m <= MAX_VIEWSHED_RADIUS_M) {
             return bad("radius must be > 0 and <= 200000 metres");
         }
-        if !(2..=MAX_VIEWSHED_SIZE).contains(&self.width) || !(2..=MAX_VIEWSHED_SIZE).contains(&self.height) {
+        if !(2..=MAX_VIEWSHED_SIZE).contains(&self.width)
+            || !(2..=MAX_VIEWSHED_SIZE).contains(&self.height)
+        {
             return bad("width and height must be within [2, 1024]");
         }
         if !(self.observer_height_m.is_finite() && self.target_height_m.is_finite()) {
@@ -106,7 +112,10 @@ pub async fn compute_cog_viewshed<S: CogBlockStore>(
     req.validate()?;
     let [minx, miny, maxx, maxy] = dataset_wgs84;
     if !lon_in_bounds(req.lon, minx, maxx) || !(miny..=maxy).contains(&req.lat) {
-        return Err(TilerError::NotFound(format!("observer ({}, {}) lies outside the dataset bounds", req.lon, req.lat)));
+        return Err(TilerError::NotFound(format!(
+            "observer ({}, {}) lies outside the dataset bounds",
+            req.lon, req.lat
+        )));
     }
     let (w, h) = (req.width as usize, req.height as usize);
     let cell = viewshed_cell_size(req.radius_m, req.width, req.height);
@@ -141,7 +150,8 @@ pub async fn compute_cog_viewshed<S: CogBlockStore>(
         refraction_k: req.refraction_k,
         observer_elevation_override: None,
     };
-    let mask = compute_viewshed(&dem, w, h, &params).map_err(|e| TilerError::BadRequest(e.to_string()))?;
+    let mask =
+        compute_viewshed(&dem, w, h, &params).map_err(|e| TilerError::BadRequest(e.to_string()))?;
     match req.format {
         ViewshedFormat::Png => Ok((encode_png(&mask, req.width, req.height), "image/png")),
         ViewshedFormat::Npy => {
@@ -159,7 +169,9 @@ fn lon_in_bounds(lon: f64, west: f64, east: f64) -> bool {
     if west > east {
         return lon >= west || lon <= east;
     }
-    [lon, lon + 360.0, lon - 360.0].iter().any(|l| (west..=east).contains(l))
+    [lon, lon + 360.0, lon - 360.0]
+        .iter()
+        .any(|l| (west..=east).contains(l))
 }
 
 /// Ground size of one output cell: the shorter side spans the full diameter, so the whole
@@ -194,19 +206,37 @@ fn encode_wgs84_tif(
     cell: f64,
     [ex, ey]: [f64; 2],
 ) -> Result<(Bytes, &'static str), TilerError> {
-    use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, try_write_geotiff};
+    use cogzilla_tiff::geotiff::{
+        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, try_write_geotiff,
+    };
     let (w, h) = (req.width as usize, req.height as usize);
     let bbox = crs
-        .transformer_to(&cogzilla_proj::CrsModel::WGS84).bounds(cogzilla_proj::Bounds::from_array([-ex, -ey, ex, ey])).ok().map(cogzilla_proj::Bounds::to_array)
+        .transformer_to(&cogzilla_proj::CrsModel::WGS84)
+        .bounds(cogzilla_proj::Bounds::from_array([-ex, -ey, ex, ey]))
+        .ok()
+        .map(cogzilla_proj::Bounds::to_array)
         .ok_or_else(|| TilerError::BadRequest("viewshed extent has no WGS84 bounds".into()))?;
-    let (dlon, dlat) = ((bbox[2] - bbox[0]) / w as f64, (bbox[3] - bbox[1]) / h as f64);
+    let (dlon, dlat) = (
+        (bbox[2] - bbox[0]) / w as f64,
+        (bbox[3] - bbox[1]) / h as f64,
+    );
     let mut out = Vec::with_capacity(w * h);
     for r in 0..h {
         for c in 0..w {
-            let (x, y) = crs.from_lonlat_deg(bbox[0] + (c as f64 + 0.5) * dlon, bbox[3] - (r as f64 + 0.5) * dlat);
-            let (col, row) = (((x + ex) / cell - 0.5).round(), ((ey - y) / cell - 0.5).round());
+            let (x, y) = crs.from_lonlat_deg(
+                bbox[0] + (c as f64 + 0.5) * dlon,
+                bbox[3] - (r as f64 + 0.5) * dlat,
+            );
+            let (col, row) = (
+                ((x + ex) / cell - 0.5).round(),
+                ((ey - y) / cell - 0.5).round(),
+            );
             let inside = col >= 0.0 && row >= 0.0 && (col as usize) < w && (row as usize) < h;
-            out.push(if inside { mask[row as usize * w + col as usize] } else { VIEWSHED_NODATA });
+            out.push(if inside {
+                mask[row as usize * w + col as usize]
+            } else {
+                VIEWSHED_NODATA
+            });
         }
     }
     let spec = GeoTiffSpec {
@@ -222,7 +252,8 @@ fn encode_wgs84_tif(
         bbox,
         epsg: 4326,
     };
-    let bytes = try_write_geotiff(&spec, |b| b.extend_from_slice(&out)).map_err(|e| TilerError::BadRequest(e.to_string()))?;
+    let bytes = try_write_geotiff(&spec, |b| b.extend_from_slice(&out))
+        .map_err(|e| TilerError::BadRequest(e.to_string()))?;
     Ok((bytes, "image/tiff; application=geotiff"))
 }
 
@@ -234,7 +265,9 @@ fn encode_wgs84_tif(
     _: f64,
     _: [f64; 2],
 ) -> Result<(Bytes, &'static str), TilerError> {
-    Err(TilerError::BadRequest("GeoTIFF encoding requires the `writer` feature".into()))
+    Err(TilerError::BadRequest(
+        "GeoTIFF encoding requires the `writer` feature".into(),
+    ))
 }
 
 #[cfg(test)]
@@ -259,15 +292,33 @@ mod tests {
     fn viewshed_request_validation() {
         assert!(req().validate().is_ok());
         for bad in [
-            ViewshedRequest { radius_m: 250_000.0, ..req() },
-            ViewshedRequest { radius_m: 0.0, ..req() },
-            ViewshedRequest { width: 2048, ..req() },
+            ViewshedRequest {
+                radius_m: 250_000.0,
+                ..req()
+            },
+            ViewshedRequest {
+                radius_m: 0.0,
+                ..req()
+            },
+            ViewshedRequest {
+                width: 2048,
+                ..req()
+            },
             ViewshedRequest { lat: 91.0, ..req() },
-            ViewshedRequest { refraction_k: f64::NAN, ..req() },
+            ViewshedRequest {
+                refraction_k: f64::NAN,
+                ..req()
+            },
         ] {
-            assert!(matches!(bad.validate(), Err(TilerError::BadRequest(_))), "{bad:?}");
+            assert!(
+                matches!(bad.validate(), Err(TilerError::BadRequest(_))),
+                "{bad:?}"
+            );
         }
-        assert_eq!(ViewshedFormat::from_ext("TIF").unwrap(), ViewshedFormat::Tif);
+        assert_eq!(
+            ViewshedFormat::from_ext("TIF").unwrap(),
+            ViewshedFormat::Tif
+        );
         assert!(ViewshedFormat::from_ext("jpg").is_err());
     }
 

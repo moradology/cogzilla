@@ -1,19 +1,18 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::style::resolve`] and [`cogzilla_tiler::plan::dims`].
 
-use cogzilla_tiler::ResampleMode;
-use cogzilla_tiler::RenderStyle;
 use crate::engine::TileEngine;
-use cogzilla_tiler::TilerError;
 use crate::http::query::ParsedQuery;
 #[cfg(test)]
 use crate::http::query::RescaleSpec;
+use cogzilla_tiler::RenderStyle;
+use cogzilla_tiler::ResampleMode;
+use cogzilla_tiler::TilerError;
 use cogzilla_tiler::plan::dims as core_dims;
 use cogzilla_tiler::style::resolve as core_style;
 
 #[cfg(test)]
 pub(super) use cogzilla_tiler::array_type::default_rescale_for_dtype;
 pub(super) use core_dims::{apply_unscale_cogs, aspect_preserving_dims};
-
 
 pub(super) fn to_style_inputs(pq: &ParsedQuery) -> core_style::StyleInputs<'_> {
     core_style::StyleInputs {
@@ -36,7 +35,9 @@ pub(super) fn to_style_inputs(pq: &ParsedQuery) -> core_style::StyleInputs<'_> {
         colormap_explicit: pq.colormap_explicit,
         colormap_name_set: pq.colormap_name_set,
         has_custom_colormap: pq.custom_colormap_json.is_some() || pq.registered_colormap.is_some(),
-        rescale_vals: pq.numeric_rescale_pairs().map_err(std::borrow::Cow::Borrowed),
+        rescale_vals: pq
+            .numeric_rescale_pairs()
+            .map_err(std::borrow::Cow::Borrowed),
         has_any_rescale: !pq.rescale.is_empty(),
         dem_params: cogzilla_tiler::algorithms::DemParams {
             azimuth: pq.azimuth,
@@ -141,7 +142,6 @@ pub(super) fn build_render_style(
     core_style::build_render_style(&inputs, default_bands, sample_type)
 }
 
-
 pub(super) fn resolve_resample(
     engine: Option<&TileEngine>,
     pq: &ParsedQuery,
@@ -157,7 +157,9 @@ pub(super) fn resolve_resample(
     )
 }
 
-pub(crate) fn to_auto_channel_query(pq: &ParsedQuery) -> cogzilla_tiler::auto_rescale::AutoChannelQuery {
+pub(crate) fn to_auto_channel_query(
+    pq: &ParsedQuery,
+) -> cogzilla_tiler::auto_rescale::AutoChannelQuery {
     cogzilla_tiler::auto_rescale::AutoChannelQuery {
         algorithm: pq.algorithm.clone(),
         expr_raw: pq.expr_raw.clone(),

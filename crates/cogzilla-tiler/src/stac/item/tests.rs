@@ -12,7 +12,10 @@ fn remote_stac_item_rejects_local_file_asset_and_sidecar() {
     });
     let item = stac_item_from_json(&doc, "https://evil.example/item.json");
     let err = validate_stac_item_hrefs(&item, "https://evil.example/item.json").unwrap_err();
-    assert!(matches!(err, TilerError::Io(IoError::Forbidden(_))), "{err:?}");
+    assert!(
+        matches!(err, TilerError::Io(IoError::Forbidden(_))),
+        "{err:?}"
+    );
 
     // Same STAC item loaded from a local path is allowed.
     let local_item = stac_item_from_json(&doc, "/data/item.json");
@@ -29,7 +32,10 @@ fn remote_stac_item_rejects_local_file_asset_and_sidecar() {
     });
     let sidecar_item = stac_item_from_json(&sidecar_doc, "s3://bucket/item.json");
     let err = validate_stac_item_hrefs(&sidecar_item, "s3://bucket/item.json").unwrap_err();
-    assert!(matches!(err, TilerError::Io(IoError::Forbidden(_))), "{err:?}");
+    assert!(
+        matches!(err, TilerError::Io(IoError::Forbidden(_))),
+        "{err:?}"
+    );
 
     // Remote STAC item with relative asset resolves to remote origin and succeeds.
     let rel_doc = serde_json::json!({
@@ -40,7 +46,10 @@ fn remote_stac_item_rejects_local_file_asset_and_sidecar() {
         }
     });
     let good_item = stac_item_from_json(&rel_doc, "https://cdn.example/items/1.json");
-    assert_eq!(good_item.asset_href("visual"), Some("https://cdn.example/items/band.tif"));
+    assert_eq!(
+        good_item.asset_href("visual"),
+        Some("https://cdn.example/items/band.tif")
+    );
     validate_stac_item_hrefs(&good_item, "https://cdn.example/items/1.json").unwrap();
 }
 
@@ -51,7 +60,10 @@ async fn load_stac_item_revalidates_local_file_on_inplace_modification() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let path = std::env::temp_dir().join(format!("cogzilla-stac-reval-{}-{nanos}.json", std::process::id()));
+    let path = std::env::temp_dir().join(format!(
+        "cogzilla-stac-reval-{}-{nanos}.json",
+        std::process::id()
+    ));
     let uri = path.to_str().unwrap();
 
     let v1 = serde_json::json!({
@@ -80,7 +92,12 @@ async fn load_stac_item_revalidates_local_file_on_inplace_modification() {
     let item2 = load_stac_item(&ctx, uri).await.unwrap();
     let _ = std::fs::remove_file(&path);
     assert_eq!(item2.id, "stac-v2-modified");
-    assert!(item2.asset_href("visual").unwrap().ends_with("b_updated.tif"));
+    assert!(
+        item2
+            .asset_href("visual")
+            .unwrap()
+            .ends_with("b_updated.tif")
+    );
 }
 
 #[test]
@@ -102,12 +119,21 @@ fn bounded_stac_cache_evicts_lru_without_clear_all_storm() {
     // Insert 1025th entry: only item 1 should be evicted, leaving 1024 entries warm.
     let key_new = format!("https://example.com/items/{MAX_STAC_CACHE_ENTRIES}.json");
     let doc_new = serde_json::json!({ "type": "Feature", "id": "item-new", "assets": {} });
-    cache.insert(key_new.clone(), Arc::new(stac_item_from_json(&doc_new, &key_new)));
+    cache.insert(
+        key_new.clone(),
+        Arc::new(stac_item_from_json(&doc_new, &key_new)),
+    );
 
     assert_eq!(cache.len(), MAX_STAC_CACHE_ENTRIES);
-    assert!(cache.contains_key(key0), "recently accessed item must stay cached");
+    assert!(
+        cache.contains_key(key0),
+        "recently accessed item must stay cached"
+    );
     assert!(!cache.contains_key(key1), "LRU item must be evicted");
-    assert!(cache.contains_key(&key_new), "newly inserted item must be cached");
+    assert!(
+        cache.contains_key(&key_new),
+        "newly inserted item must be cached"
+    );
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]

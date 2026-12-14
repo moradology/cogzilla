@@ -48,9 +48,7 @@ fn apply_unscale_cogs_inner<A: StacAssetLike>(
         let i = b1.saturating_sub(1) as usize;
         if let Some(sb) = slot_bands {
             let slot = i.min(cogs.len() - 1);
-            let band = sb
-                .get(slot)
-                .map_or(0, |b| usize::from(b.saturating_sub(1)));
+            let band = sb.get(slot).map_or(0, |b| usize::from(b.saturating_sub(1)));
             cogs[slot].asset_scale_offset(band)
         } else if cogs.len() > 1 {
             cogs[i.min(cogs.len() - 1)].asset_scale_offset(0)
@@ -178,9 +176,8 @@ pub fn resolve_resample<S: CogBlockStore>(
         return resample;
     };
     let gk = &cog.index.geo_keys;
-    let is_projected = gk.model_type == Some(1)
-        || gk.projected_cs_type.is_some()
-        || gk.proj_coord_trans.is_some();
+    let is_projected =
+        gk.model_type == Some(1) || gk.projected_cs_type.is_some() || gk.proj_coord_trans.is_some();
     if (target_epsg != 32767 && gk.projected_cs_type == Some(target_epsg))
         || (!is_projected && gk.geographic_type == Some(target_epsg))
     {
@@ -193,8 +190,10 @@ pub fn resolve_resample<S: CogBlockStore>(
     };
     let same_crs = match crs_res {
         Some(cogzilla_proj::CrsModel::WEB_MERCATOR) => target_epsg == 3857,
-        Some(ref c) if c.is_wgs84_degrees() => cogzilla_proj::CrsModel::from_epsg(u32::from(target_epsg))
-            .is_ok_and(|t| t.is_wgs84_degrees()),
+        Some(ref c) if c.is_wgs84_degrees() => {
+            cogzilla_proj::CrsModel::from_epsg(u32::from(target_epsg))
+                .is_ok_and(|t| t.is_wgs84_degrees())
+        }
         _ => false,
     };
     if same_crs { resample } else { reproject }
@@ -258,7 +257,9 @@ pub fn reads_whole_numbers(
     !unscale
         && matches!(
             bands,
-            RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. } | RenderStyle::MultiBand { .. }
+            RenderStyle::SingleBand { .. }
+                | RenderStyle::Rgb { .. }
+                | RenderStyle::MultiBand { .. }
         )
         && sample_type.storable_range().is_some()
 }
@@ -280,7 +281,10 @@ pub fn has_embedded_palette(
 
 /// How a request's custom colormap JSON is read: `colormap_type=linear` makes an object a
 /// linear ramp blended in `space` (`colormap_space=`); otherwise it is a discrete class map.
-pub fn colormap_json_kind(linear: bool, space: cogzilla_kernel::ColormapSpace) -> cogzilla_kernel::colormap::JsonKind {
+pub fn colormap_json_kind(
+    linear: bool,
+    space: cogzilla_kernel::ColormapSpace,
+) -> cogzilla_kernel::colormap::JsonKind {
     if linear {
         cogzilla_kernel::colormap::JsonKind::Linear(space)
     } else {
@@ -294,7 +298,8 @@ pub fn parse_custom_colormap(
     json: &str,
     rescale_explicit: bool,
     kind: cogzilla_kernel::colormap::JsonKind,
-) -> Result<Option<cogzilla_kernel::CustomColormapLookup>, cogzilla_kernel::colormap::ColormapError> {
+) -> Result<Option<cogzilla_kernel::CustomColormapLookup>, cogzilla_kernel::colormap::ColormapError>
+{
     cogzilla_kernel::CustomColormapLookup::from_json(
         json,
         kind,
@@ -319,7 +324,9 @@ pub fn resolve_custom_lut(
         && has_embedded_palette(false, colormap_explicit, has_rescale, cog, bands)
         && let Some(pal) = &cog.index.color_map
     {
-        return Ok(Some(cogzilla_kernel::CustomColormapLookup::from_rgba_palette(pal)));
+        return Ok(Some(
+            cogzilla_kernel::CustomColormapLookup::from_rgba_palette(pal),
+        ));
     }
     Ok(None)
 }
@@ -336,14 +343,12 @@ pub fn resolve_query_dims_f64(
         (Some(w), Some(h)) => (w.clamp(1, 4096), h.clamp(1, 4096)),
         (Some(w), None) => {
             let w = w.clamp(1, 4096);
-            let h = ((w as f64 * (default_h / default_w.max(1e-9))).round() as u32)
-                .clamp(1, 4096);
+            let h = ((w as f64 * (default_h / default_w.max(1e-9))).round() as u32).clamp(1, 4096);
             (w, h)
         }
         (None, Some(h)) => {
             let h = h.clamp(1, 4096);
-            let w = ((h as f64 * (default_w / default_h.max(1e-9))).round() as u32)
-                .clamp(1, 4096);
+            let w = ((h as f64 * (default_w / default_h.max(1e-9))).round() as u32).clamp(1, 4096);
             (w, h)
         }
         (None, None) => (

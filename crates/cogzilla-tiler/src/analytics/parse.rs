@@ -16,7 +16,10 @@ use crate::profile::{
 
 pub(crate) use crate::algorithm_math::expression_parts;
 
-pub(super) fn expand_batch_spectral_presets(expr: &str, n_bands: usize) -> Result<String, TilerError> {
+pub(super) fn expand_batch_spectral_presets(
+    expr: &str,
+    n_bands: usize,
+) -> Result<String, TilerError> {
     let mut out = Vec::new();
     for part in expression_parts(expr) {
         if let Some(preset) = SpectralExpr::from_str_opt(part) {
@@ -63,7 +66,8 @@ pub fn apply_batch_expression(
     };
     let n_bands = matrix.band_names.len();
     let expanded = expand_batch_spectral_presets(expr, n_bands)?;
-    let prog = PointProgram::parse(&expanded, n_bands).map_err(|e| TilerError::BadRequest(e.to_string()))?;
+    let prog = PointProgram::parse(&expanded, n_bands)
+        .map_err(|e| TilerError::BadRequest(e.to_string()))?;
     let out_len = prog.outputs().len();
     let descs = crate::shims::point_describe(&prog, &matrix.band_descriptions);
     let names: Vec<String> = (1..=out_len).map(|i| format!("b{i}")).collect();
@@ -94,12 +98,19 @@ pub fn select_matrix_bands(
             return Err(TilerError::band_out_of_range(usize::from(b), nb));
         }
     }
-    let band_names: Vec<String> =
-        bidx.iter().map(|&b| matrix.band_names[(b - 1) as usize].clone()).collect();
-    let band_descriptions: Vec<String> =
-        bidx.iter().map(|&b| matrix.band_descriptions[(b - 1) as usize].clone()).collect();
-    let rows: Vec<Vec<f64>> =
-        matrix.rows.iter().map(|r| bidx.iter().map(|&b| r[(b - 1) as usize]).collect()).collect();
+    let band_names: Vec<String> = bidx
+        .iter()
+        .map(|&b| matrix.band_names[(b - 1) as usize].clone())
+        .collect();
+    let band_descriptions: Vec<String> = bidx
+        .iter()
+        .map(|&b| matrix.band_descriptions[(b - 1) as usize].clone())
+        .collect();
+    let rows: Vec<Vec<f64>> = matrix
+        .rows
+        .iter()
+        .map(|r| bidx.iter().map(|&b| r[(b - 1) as usize]).collect())
+        .collect();
     Ok(SampledPointMatrix {
         band_names,
         band_descriptions,
@@ -130,7 +141,11 @@ pub fn build_profile_response_json(
             "profile transect is completely outside dataset bounds".into(),
         ));
     }
-    let coords: Vec<[f64; 2]> = prof.lonlat_pts.iter().map(|&(lon, lat)| [lon, lat]).collect();
+    let coords: Vec<[f64; 2]> = prof
+        .lonlat_pts
+        .iter()
+        .map(|&(lon, lat)| [lon, lat])
+        .collect();
     let mut obj = serde_json::json!({
         "length_m": prof.length_m,
         "distances_m": prof.distances_m,

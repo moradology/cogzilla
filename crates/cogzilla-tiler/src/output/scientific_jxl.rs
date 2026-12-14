@@ -1,7 +1,9 @@
 //! Integer scientific JXL data and straight alpha from band-major f32 planes.
 
 use cogzilla_codec::CodecError;
-use cogzilla_codec::jxl_encode::{AlphaMode, JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_planes};
+use cogzilla_codec::jxl_encode::{
+    AlphaMode, JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_planes,
+};
 
 pub(crate) enum IntegerDepth {
     U8,

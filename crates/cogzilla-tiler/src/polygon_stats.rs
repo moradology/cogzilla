@@ -2,8 +2,8 @@
 
 use cogzilla_proj::CrsModel;
 use cogzilla_tms::GeoBox;
-pub use cogzilla_zonal::{PolygonMask, StatsOptions};
 use cogzilla_zonal::compute_exact_grid_polygon_stats;
+pub use cogzilla_zonal::{PolygonMask, StatsOptions};
 
 use crate::error::TilerError;
 use crate::plan::ReadOpts;
@@ -100,8 +100,11 @@ pub async fn compute_dataset_polygon_stats_with_mode<R: DatasetReader>(
         )?;
     }
     let alpha = buf.mask.as_alpha_slice();
-    let (mut planes, mut keys, mut names) =
-        (Vec::with_capacity(buf.bands()), Vec::with_capacity(buf.bands()), Vec::with_capacity(buf.bands()));
+    let (mut planes, mut keys, mut names) = (
+        Vec::with_capacity(buf.bands()),
+        Vec::with_capacity(buf.bands()),
+        Vec::with_capacity(buf.bands()),
+    );
     for b in 0..buf.bands() {
         let mut p = buf
             .band_to_f32(b)
@@ -114,7 +117,12 @@ pub async fn compute_dataset_polygon_stats_with_mode<R: DatasetReader>(
             }
         }
         let key = format!("b{}", b + 1);
-        let name = buf.band_meta.get(b).map(|m| m.name.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| key.clone());
+        let name = buf
+            .band_meta
+            .get(b)
+            .map(|m| m.name.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| key.clone());
         planes.push(p);
         keys.push(key);
         names.push(name);
@@ -140,18 +148,32 @@ pub async fn compute_dataset_polygon_stats_with_mode<R: DatasetReader>(
                     *v = f32::NAN;
                 }
             }
-            out.insert(key, cogzilla_zonal::compute_f32_band_stats(&p, &name, stats_opts));
+            out.insert(
+                key,
+                cogzilla_zonal::compute_f32_band_stats(&p, &name, stats_opts),
+            );
         }
         return Ok(serde_json::Value::Object(out));
     }
     let stats_peak = crate::work::exact_grid_stats_bytes(
-        w as usize, h as usize, n_bands.max(1), stats_opts.area_weighted,
-    ).unwrap_or(u64::MAX);
+        w as usize,
+        h as usize,
+        n_bands.max(1),
+        stats_opts.area_weighted,
+    )
+    .unwrap_or(u64::MAX);
     work_lease.shrink_to(stats_peak);
     let band_slices: Vec<(&str, &str, &[f32])> = planes
         .iter()
         .enumerate()
         .map(|(i, p)| (keys[i].as_str(), names[i].as_str(), p.as_slice()))
         .collect();
-    Ok(compute_exact_grid_polygon_stats(&band_slices, bbox_wgs84, w as usize, h as usize, pm, stats_opts)?)
+    Ok(compute_exact_grid_polygon_stats(
+        &band_slices,
+        bbox_wgs84,
+        w as usize,
+        h as usize,
+        pm,
+        stats_opts,
+    )?)
 }

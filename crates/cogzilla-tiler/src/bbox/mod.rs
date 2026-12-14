@@ -18,11 +18,11 @@ pub use self::coord_map::BboxCoordMap;
 pub use self::core::BboxRenderRequest;
 pub use self::geom::select_ifd_for_bbox;
 pub(crate) use self::geom::select_ifd_for_bbox_with_affine;
-pub use crate::exact_f64::{ExactF64RenderRequest, render_exact_f64_array_with_ortho};
 pub use self::grid::{
     affines_match, cogs_share_base_grid, geo_keys_match, validate_multi_cog_grid,
 };
 pub use self::resolved_grid::{ResolveCogGridRequest, ResolvedCogGrid, resolve_cog_grid_for_bbox};
+pub use crate::exact_f64::{ExactF64RenderRequest, render_exact_f64_array_with_ortho};
 
 use std::sync::Arc;
 
@@ -180,7 +180,9 @@ pub async fn render_bbox_with_request<S: CogBlockStore>(
     cogs: &[Arc<OpenedCog>],
     req: &BboxRenderRequest<'_>,
 ) -> Result<Bytes, TilerError> {
-    Ok(render_bbox_with_request_and_path(engine, cogs, req).await?.0)
+    Ok(render_bbox_with_request_and_path(engine, cogs, req)
+        .await?
+        .0)
 }
 
 pub(crate) async fn render_bbox_style_with_ortho_and_affine<S: CogBlockStore>(
@@ -190,9 +192,11 @@ pub(crate) async fn render_bbox_style_with_ortho_and_affine<S: CogBlockStore>(
     dst_affine: Option<cogzilla_raster::Affine2D>,
 ) -> Result<(Bytes, crate::dispatch::ExecutionReceipt), TilerError> {
     if cogs.len() > 1 && !self::grid::cogs_share_base_grid(cogs) {
-        let bytes = Box::pin(self::mixed_grid::render_asset_slots_bbox_with_ortho_and_affine(
-            engine, cogs, req, None, dst_affine,
-        ))
+        let bytes = Box::pin(
+            self::mixed_grid::render_asset_slots_bbox_with_ortho_and_affine(
+                engine, cogs, req, None, dst_affine,
+            ),
+        )
         .await?;
         return Ok((
             bytes,
@@ -209,7 +213,13 @@ pub(crate) async fn render_bbox_to_slab_with_ortho_and_affine<S: CogBlockStore>(
     cogs: &[Arc<OpenedCog>],
     req: &BboxRenderRequest<'_>,
     dst_affine: Option<cogzilla_raster::Affine2D>,
-) -> Result<(cogzilla_codec::AlignedF32Slab, crate::dispatch::ExecutionReceipt), TilerError> {
+) -> Result<
+    (
+        cogzilla_codec::AlignedF32Slab,
+        crate::dispatch::ExecutionReceipt,
+    ),
+    TilerError,
+> {
     if cogs.len() > 1 && !self::grid::cogs_share_base_grid(cogs) {
         let slab = Box::pin(
             self::mixed_grid::render_asset_slots_bbox_to_slab_with_ortho_and_affine(
@@ -236,7 +246,8 @@ pub(crate) async fn render_bbox_with_request_and_path<S: CogBlockStore>(
         height: req.height.clamp(1, crate::reader::MAX_GEOTIFF_RENDER_DIM),
         ..*req
     };
-    let (b, receipt) = render_bbox_style_with_ortho_and_affine(engine, cogs, &clamped, None).await?;
+    let (b, receipt) =
+        render_bbox_style_with_ortho_and_affine(engine, cogs, &clamped, None).await?;
     Ok((b, receipt.to_render_path()))
 }
 

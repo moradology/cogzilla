@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
+use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
@@ -12,7 +12,6 @@ use serde_json::Value;
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
-use crate::plan::RenderStyle;
 use crate::error::TilerError;
 use crate::mosaic::bitemporal::{
     PointWindowAcc, TemporalComposite, TemporalRasterSpec, TemporalRasterWindow, WindowByteLimits,
@@ -20,6 +19,7 @@ use crate::mosaic::bitemporal::{
 };
 use crate::mosaic::fold::SceneErrorTracker;
 use crate::ortho::OrthoOptions;
+use crate::plan::RenderStyle;
 use crate::point_batch::{CogPointSampleOptions, sample_cog_points_at_ifd_with_ortho};
 use crate::stac::EpochFootprintMode;
 
@@ -158,7 +158,11 @@ pub async fn composite_windows_point<S: CogBlockStore>(
             let mut integer = !unscale;
             let mut absent = 0.0;
             for (spec, href) in assets.iter().zip(hrefs) {
-                let cog = match tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata)) {
+                let cog = match tiler
+                    .open_cog(href)
+                    .await
+                    .map(|c| tiler.store.with_nodata(&c, nodata))
+                {
                     Ok(c) => c,
                     Err(err) => {
                         tracker.record_open_error(std::slice::from_ref(href), err, true, false)?;
@@ -203,7 +207,10 @@ pub async fn composite_windows_point<S: CogBlockStore>(
             }
             probe.check()?;
             tracker.rendered_any = true;
-            if acc.push(&scene_vals, integer, absent)?.record(&mut used_assets, w_idx, item_label) {
+            if acc
+                .push(&scene_vals, integer, absent)?
+                .record(&mut used_assets, w_idx, item_label)
+            {
                 break;
             }
         }
@@ -225,7 +232,11 @@ pub fn temporal_window_cache_sig(entries: &[(String, String, Vec<String>)]) -> S
         .iter()
         .enumerate()
         .map(|(i, (dt_key, sel_name, ids))| {
-            format!("t{}:dt={dt_key}:ps={sel_name}:items=[{}]", i + 1, ids.join(","))
+            format!(
+                "t{}:dt={dt_key}:ps={sel_name}:items=[{}]",
+                i + 1,
+                ids.join(",")
+            )
         })
         .collect::<Vec<_>>()
         .join(";")
@@ -296,7 +307,9 @@ pub fn resolve_temporal_tile_geom(
             dst_crs: CrsModel::WEB_MERCATOR,
         }))
     } else {
-        let Some((matrix, x, y)) = super::tms_ops::parse_tms_tile_addr(tms_def, zs, xs, y).map_err(Ok)? else {
+        let Some((matrix, x, y)) =
+            super::tms_ops::parse_tms_tile_addr(tms_def, zs, xs, y).map_err(Ok)?
+        else {
             return Ok(None);
         };
         let Some(geom) = super::tms_ops::tms_tile_polygon_wgs84(tms_def, matrix, x, y) else {
@@ -306,7 +319,14 @@ pub fn resolve_temporal_tile_geom(
             return Ok(None);
         };
         let dst_crs = tms_def.crs_model().map_err(|e| Err(TilerError::from(e)))?;
-        Ok(Some(TemporalTileGeom { z: 0, x, y, geom, buf_bbox, dst_crs }))
+        Ok(Some(TemporalTileGeom {
+            z: 0,
+            x,
+            y,
+            geom,
+            buf_bbox,
+            dst_crs,
+        }))
     }
 }
 

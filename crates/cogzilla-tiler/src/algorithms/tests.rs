@@ -36,5 +36,8 @@ fn table_and_supported_names_are_in_lockstep() {
     assert_eq!(curv["outputs"]["dtype"], "float32");
     assert_eq!(curv["parameters"]["kind"]["type"], "string");
     assert_eq!(curv["parameters"]["kind"]["default"], "mean");
-    assert_eq!(curv["parameters"]["kind"]["enum"], json!(["mean", "profile", "planform", "tangential", "gaussian"]));
+    assert_eq!(
+        curv["parameters"]["kind"]["enum"],
+        json!(["mean", "profile", "planform", "tangential", "gaussian"])
+    );
 }

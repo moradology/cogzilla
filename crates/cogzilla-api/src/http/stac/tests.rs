@@ -2,7 +2,10 @@ use super::stac_allowed_methods;
 
 #[test]
 fn stac_allowed_methods_get_post_head_routes() {
-    assert_eq!(stac_allowed_methods(&["statistics"]), Some("GET, POST, HEAD"));
+    assert_eq!(
+        stac_allowed_methods(&["statistics"]),
+        Some("GET, POST, HEAD")
+    );
 }
 
 #[test]
@@ -46,7 +49,11 @@ fn stac_allowed_methods_get_head_routes() {
         &["WMTSCapabilities.xml"][..],
         &["WebMercatorQuad", "WMTSCapabilities.xml"][..],
     ] {
-        assert_eq!(stac_allowed_methods(route), Some("GET, HEAD"), "route={route:?}");
+        assert_eq!(
+            stac_allowed_methods(route),
+            Some("GET, HEAD"),
+            "route={route:?}"
+        );
     }
 }
 

@@ -189,7 +189,8 @@ pub(super) struct CogStoreInner {
     pub(super) azure_token_cache: Arc<crate::cloud::AzureTokenCache>,
     /// Custom URI scheme stores (lowercased scheme name without `://`) registered via
     /// [`crate::CogStoreBuilder::register_scheme_store`] or [`CogStore::register_scheme_store`].
-    pub(super) scheme_stores: DashMap<String, Arc<dyn crate::erased::ErasedByteStore>, ahash::RandomState>,
+    pub(super) scheme_stores:
+        DashMap<String, Arc<dyn crate::erased::ErasedByteStore>, ahash::RandomState>,
     /// Optional catch-all fallback [`crate::ByteStore`] for any URI whose scheme is not
     /// explicitly matched in `scheme_stores` (configured via [`crate::CogStoreBuilder::fallback_store`]
     /// or [`CogStore::from_byte_store`]). Still subject to `CogStore::allowlist`.

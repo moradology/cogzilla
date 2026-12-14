@@ -5,8 +5,8 @@
 //! query/header parsing, ETag caching, and response encoding.
 
 use bytes::Bytes;
-use cogzilla_tiler::{OutputFormat, wrap_raw_f32_as_npy_with_mask};
 use cogzilla_tiler::TilerError;
+use cogzilla_tiler::{OutputFormat, wrap_raw_f32_as_npy_with_mask};
 use hyper::StatusCode;
 
 use super::html::append_vary_accept;
@@ -43,11 +43,18 @@ fn finalize_pmtiles_output(
     bbox_3857: [f64; 4],
     pq: &ParsedQuery,
 ) -> Result<Bytes, TilerError> {
-    let raw_bytes = if matches!(eff_fmt, OutputFormat::Npy) && !raw_bytes.starts_with(b"\x93NUMPY") {
+    let raw_bytes = if matches!(eff_fmt, OutputFormat::Npy) && !raw_bytes.starts_with(b"\x93NUMPY")
+    {
         if content_type != GEOTIFF_CONTENT_TYPE && content_type != "image/jxl" {
             let n_px = (out_dim as usize).saturating_mul(out_dim as usize).max(1);
             let bands = (raw_bytes.len() / (n_px * 4)).max(1);
-            return Ok(wrap_raw_f32_as_npy_with_mask(raw_bytes, bands, out_dim, out_dim, pq.return_mask));
+            return Ok(wrap_raw_f32_as_npy_with_mask(
+                raw_bytes,
+                bands,
+                out_dim,
+                out_dim,
+                pq.return_mask,
+            ));
         } else if content_type == "image/jxl" {
             let n_px = (out_dim as usize).saturating_mul(out_dim as usize).max(1);
             let bands = (raw_bytes.len() / (n_px * 4)).max(1);

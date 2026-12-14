@@ -3,7 +3,9 @@ use std::sync::Arc;
 use cogzilla_io::{MemoryByteStore, OpenedCog};
 use cogzilla_raster::{Affine2D, SampleType};
 use cogzilla_tiff::GeoKeys;
-use cogzilla_tiff::geotiff::{GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
+use cogzilla_tiff::geotiff::{
+    GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
+};
 
 use crate::cog::TilerContext;
 
@@ -70,14 +72,7 @@ async fn cogs_share_base_grid_and_validate_multi_cog_grid_detect_mismatches() {
     let a = open_mem_cog("mem://a.tif", 16, 16, [0.0, 0.0, 1.0, 1.0], 4326).await;
     let b = open_mem_cog("mem://b.tif", 16, 16, [0.0, 0.0, 1.0, 1.0], 4326).await;
     let diff_size = open_mem_cog("mem://c.tif", 8, 8, [0.0, 0.0, 1.0, 1.0], 4326).await;
-    let diff_crs = open_mem_cog(
-        "mem://d.tif",
-        16,
-        16,
-        [0.0, 0.0, 1000.0, 1000.0],
-        3857,
-    )
-    .await;
+    let diff_crs = open_mem_cog("mem://d.tif", 16, 16, [0.0, 0.0, 1000.0, 1000.0], 3857).await;
 
     // Single COG always shares grid with itself
     assert!(cogs_share_base_grid(std::slice::from_ref(&a)));
@@ -143,13 +138,7 @@ fn affines_match_uses_pixel_coordinates_on_large_origins_and_rotated_grids() {
         }
     ));
     // Basis mismatch on rotated grid is rejected
-    assert!(!affines_match(
-        &rotated,
-        &Affine2D {
-            b: 3.01,
-            ..rotated
-        }
-    ));
+    assert!(!affines_match(&rotated, &Affine2D { b: 3.01, ..rotated }));
 }
 
 #[cfg(feature = "mosaic")]

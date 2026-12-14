@@ -1,5 +1,5 @@
-use cogzilla_zonal::PolygonMaskCrsExt;
 use super::*;
+use cogzilla_zonal::PolygonMaskCrsExt;
 
 #[test]
 fn parse_dims_ext_valid_and_invalid_cases() {
@@ -42,11 +42,17 @@ fn split_bbox_ext_handles_decimals_extensions_and_edge_cases() {
 
 #[test]
 fn compute_preview_dims_respects_explicit_max_size_and_caps() {
-    assert_eq!(compute_preview_dims(4000, 2000, Some((320, 240)), Some(100)), (320, 240));
+    assert_eq!(
+        compute_preview_dims(4000, 2000, Some((320, 240)), Some(100)),
+        (320, 240)
+    );
     assert_eq!(compute_preview_dims(100, 50, None, None), (100, 50));
     assert_eq!(compute_preview_dims(4000, 2000, None, None), (1024, 512));
     assert_eq!(compute_preview_dims(1000, 4000, None, None), (256, 1024));
-    assert_eq!(compute_preview_dims(3000, 1500, None, Some(0)), (2048, 1500));
+    assert_eq!(
+        compute_preview_dims(3000, 1500, None, Some(0)),
+        (2048, 1500)
+    );
     assert_eq!(compute_preview_dims(500, 300, None, Some(0)), (500, 300));
     assert_eq!(compute_preview_dims(10_000, 1, None, Some(100)), (100, 1));
 }
@@ -133,11 +139,7 @@ mod async_tests {
         }
     }
 
-    fn insert_v2_2d_f32_store(
-        mem: &MemoryByteStore,
-        base: &str,
-        scaled: bool,
-    ) {
+    fn insert_v2_2d_f32_store(mem: &MemoryByteStore, base: &str, scaled: bool) {
         let temp_attrs = if scaled {
             json!({ "scale_factor": 0.5, "add_offset": 100.0 })
         } else {
@@ -147,7 +149,15 @@ mod async_tests {
         let b = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
             .consolidated(true)
             .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
-            .array_meta("temp", &[4, 4], &[4, 4], "<f4", &["y", "x"], json!("NaN"), temp_attrs)
+            .array_meta(
+                "temp",
+                &[4, 4],
+                &[4, 4],
+                "<f4",
+                &["y", "x"],
+                json!("NaN"),
+                temp_attrs,
+            )
             .chunk("temp", &[0, 0], f32_bytes(&grid));
         insert_fixture(mem, base, b);
     }
@@ -157,7 +167,15 @@ mod async_tests {
         let b = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
             .consolidated(true)
             .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
-            .array_meta("elev", &[4, 4], &[4, 4], "<f8", &["y", "x"], json!("NaN"), json!({}))
+            .array_meta(
+                "elev",
+                &[4, 4],
+                &[4, 4],
+                "<f8",
+                &["y", "x"],
+                json!("NaN"),
+                json!({}),
+            )
             .chunk("elev", &[0, 0], f64_bytes(&grid));
         insert_fixture(mem, base, b);
     }
@@ -172,7 +190,15 @@ mod async_tests {
         let b = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
             .consolidated(true)
             .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
-            .array_meta("slc", &[4, 4], &[4, 4], "<c8", &["y", "x"], json!(null), json!({}))
+            .array_meta(
+                "slc",
+                &[4, 4],
+                &[4, 4],
+                "<c8",
+                &["y", "x"],
+                json!(null),
+                json!({}),
+            )
             .chunk("slc", &[0, 0], raw);
         insert_fixture(mem, base, b);
     }
@@ -186,7 +212,15 @@ mod async_tests {
             .consolidated(true)
             .coord_f64("time", &[0.0, 1.0], json!({}))
             .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
-            .array_meta("temp", &[2, 4, 4], &[2, 4, 4], "<f4", &["time", "y", "x"], json!("NaN"), json!({}))
+            .array_meta(
+                "temp",
+                &[2, 4, 4],
+                &[2, 4, 4],
+                "<f4",
+                &["time", "y", "x"],
+                json!("NaN"),
+                json!({}),
+            )
             .chunk("temp", &[0, 0, 0], f32_bytes(&data));
         insert_fixture(mem, base, b);
     }
@@ -367,7 +401,10 @@ mod async_tests {
         insert_v2_2d_f32_store(&mem, uri, true);
         let asset = open_test_asset(&mem, uri, "temp").await;
         let sel_var = asset.selected_variable();
-        let single = [("b1".to_string(), ZarrBandSelection::Single(asset.pinned.clone()))];
+        let single = [(
+            "b1".to_string(),
+            ZarrBandSelection::Single(asset.pinned.clone()),
+        )];
         let var_ctx = ZarrVarCtx {
             caches: &asset.caches,
             store: &asset.store,
@@ -384,9 +421,10 @@ mod async_tests {
             nodata: None,
             complex_mode: None,
         };
-        let pt = query_zarr_point_bands_with_ctx(var_ctx, &asset.geo, &target, &caps, &single, None)
-            .await
-            .unwrap();
+        let pt =
+            query_zarr_point_bands_with_ctx(var_ctx, &asset.geo, &target, &caps, &single, None)
+                .await
+                .unwrap();
         assert_eq!(pt.band_names, vec!["b1"]);
         assert!((pt.values[0].unwrap() - 10.0).abs() < 1e-4);
 
@@ -394,7 +432,10 @@ mod async_tests {
         let scaled_pt = query_zarr_point_bands_with_ctx(
             var_ctx,
             &asset.geo,
-            &ZarrPointTarget { unscale: true, ..target },
+            &ZarrPointTarget {
+                unscale: true,
+                ..target
+            },
             &caps,
             &single,
             None,
@@ -404,9 +445,7 @@ mod async_tests {
         assert!((scaled_pt.values[0].unwrap() - 105.0).abs() < 1e-4);
 
         // 3. Reprojected point from EPSG:3857 corresponding to (0.5, 3.5) deg.
-        let (mx, my) = CrsModel::from_epsg(3857)
-            .unwrap()
-            .from_lonlat_deg(0.5, 3.5);
+        let (mx, my) = CrsModel::from_epsg(3857).unwrap().from_lonlat_deg(0.5, 3.5);
         let proj_pt = query_zarr_point_bands_with_ctx(
             var_ctx,
             &asset.geo,
@@ -478,7 +517,10 @@ mod async_tests {
         insert_v2_2d_complex64_store(&mem, c_uri);
         let c_asset = open_test_asset(&mem, c_uri, "slc").await;
         let c_var = c_asset.selected_variable();
-        let c_single = [("b1".to_string(), ZarrBandSelection::Single(c_asset.pinned.clone()))];
+        let c_single = [(
+            "b1".to_string(),
+            ZarrBandSelection::Single(c_asset.pinned.clone()),
+        )];
         let c_ctx = ZarrVarCtx {
             caches: &c_asset.caches,
             store: &c_asset.store,
@@ -615,7 +657,10 @@ mod async_tests {
         insert_v2_2d_f64_store(&mem, uri_f64);
         let asset_f64 = open_test_asset(&mem, uri_f64, "elev").await;
         let sel_var_f64 = asset_f64.selected_variable();
-        let single_f64 = [("b1".to_string(), ZarrBandSelection::Single(asset_f64.pinned.clone()))];
+        let single_f64 = [(
+            "b1".to_string(),
+            ZarrBandSelection::Single(asset_f64.pinned.clone()),
+        )];
         let exec_ctx_f64 = ZarrExecCtx {
             var: ZarrVarCtx {
                 caches: &asset_f64.caches,
@@ -655,9 +700,25 @@ mod async_tests {
             .consolidated(true)
             .array_meta("time", &[2], &[2], "int64", &["time"], json!(0), json!({}))
             .chunk("time", &[0], t_bytes)
-            .coord_f64("x", &[-1.5, -0.5, 0.5, 1.5], json!({"standard_name": "longitude", "units": "degrees_east"}))
-            .coord_f64("y", &[0.5, -0.5], json!({"standard_name": "latitude", "units": "degrees_north"}))
-            .array_meta("elev", &[2, 2, 4], &[1, 2, 4], "float64", &["time", "y", "x"], json!("NaN"), json!({}))
+            .coord_f64(
+                "x",
+                &[-1.5, -0.5, 0.5, 1.5],
+                json!({"standard_name": "longitude", "units": "degrees_east"}),
+            )
+            .coord_f64(
+                "y",
+                &[0.5, -0.5],
+                json!({"standard_name": "latitude", "units": "degrees_north"}),
+            )
+            .array_meta(
+                "elev",
+                &[2, 2, 4],
+                &[1, 2, 4],
+                "float64",
+                &["time", "y", "x"],
+                json!("NaN"),
+                json!({}),
+            )
             .chunk("elev", &[0, 0, 0], f64_bytes(&[slice0_val; 8]))
             .chunk("elev", &[1, 0, 0], f64_bytes(&[slice1_val; 8]));
         insert_fixture(mem, base, b);
@@ -748,11 +809,31 @@ mod async_tests {
             .await
             .unwrap();
             let whole_b1 = &whole["b1"];
-            assert_eq!(whole_b1["valid_pixels"].as_u64(), Some(8), "{label} whole valid_pixels");
-            assert_eq!(whole_b1["masked_pixels"].as_u64(), Some(0), "{label} whole masked_pixels");
-            assert_f64_close(whole_b1["min"].as_f64(), expected, &format!("{label} whole min"));
-            assert_f64_close(whole_b1["max"].as_f64(), expected, &format!("{label} whole max"));
-            assert_f64_close(whole_b1["mean"].as_f64(), expected, &format!("{label} whole mean"));
+            assert_eq!(
+                whole_b1["valid_pixels"].as_u64(),
+                Some(8),
+                "{label} whole valid_pixels"
+            );
+            assert_eq!(
+                whole_b1["masked_pixels"].as_u64(),
+                Some(0),
+                "{label} whole masked_pixels"
+            );
+            assert_f64_close(
+                whole_b1["min"].as_f64(),
+                expected,
+                &format!("{label} whole min"),
+            );
+            assert_f64_close(
+                whole_b1["max"].as_f64(),
+                expected,
+                &format!("{label} whole max"),
+            );
+            assert_f64_close(
+                whole_b1["mean"].as_f64(),
+                expected,
+                &format!("{label} whole mean"),
+            );
             if expected.abs() < (1u64 << 53) as f64 {
                 let whole_hist_sum: f64 = whole_b1["histogram"][0]
                     .as_array()
@@ -794,11 +875,31 @@ mod async_tests {
             .await
             .unwrap();
             let poly_b1 = &poly["b1"];
-            assert_eq!(poly_b1["valid_pixels"].as_f64(), Some(8.0), "{label} poly valid_pixels");
-            assert_eq!(poly_b1["masked_pixels"].as_f64(), Some(0.0), "{label} poly masked_pixels");
-            assert_f64_close(poly_b1["min"].as_f64(), expected, &format!("{label} poly min"));
-            assert_f64_close(poly_b1["max"].as_f64(), expected, &format!("{label} poly max"));
-            assert_f64_close(poly_b1["mean"].as_f64(), expected, &format!("{label} poly mean"));
+            assert_eq!(
+                poly_b1["valid_pixels"].as_f64(),
+                Some(8.0),
+                "{label} poly valid_pixels"
+            );
+            assert_eq!(
+                poly_b1["masked_pixels"].as_f64(),
+                Some(0.0),
+                "{label} poly masked_pixels"
+            );
+            assert_f64_close(
+                poly_b1["min"].as_f64(),
+                expected,
+                &format!("{label} poly min"),
+            );
+            assert_f64_close(
+                poly_b1["max"].as_f64(),
+                expected,
+                &format!("{label} poly max"),
+            );
+            assert_f64_close(
+                poly_b1["mean"].as_f64(),
+                expected,
+                &format!("{label} poly mean"),
+            );
             if expected.abs() < (1u64 << 53) as f64 {
                 let poly_hist_sum: f64 = poly_b1["histogram"][0]
                     .as_array()

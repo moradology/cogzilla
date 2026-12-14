@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
+use crate::shims::GeoTiffWriteOptions;
 use bytes::Bytes;
 use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_raster::SampleType;
-use crate::shims::GeoTiffWriteOptions;
 
 use crate::algorithm_math::expression_parts;
 use crate::array_type::astype;
@@ -32,11 +32,7 @@ pub use compat::{
 /// - Otherwise (`return_mask == false && !unscale`), absent pixels carry the explicit `nodata`.
 #[inline]
 pub const fn npy_absent_fill(unscale: bool, return_mask: bool, nodata: Option<f64>) -> Option<f64> {
-    if unscale || return_mask {
-        None
-    } else {
-        nodata
-    }
+    if unscale || return_mask { None } else { nodata }
 }
 
 /// Single source of truth for which [`ResampleMode`] variants are supported natively by the
@@ -154,13 +150,16 @@ pub fn array_in_its_type_rounded(
     tiff_options: GeoTiffWriteOptions,
 ) -> Bytes {
     #[cfg(feature = "writer")]
-    let fallback = |data| cogzilla_tiff::geotiff::reencode_staged_geotiff_if_needed(data, tiff_options);
+    let fallback =
+        |data| cogzilla_tiff::geotiff::reencode_staged_geotiff_if_needed(data, tiff_options);
     #[cfg(not(feature = "writer"))]
     let fallback = |data| {
         let _ = tiff_options;
         data
     };
-    let Some(kind) = kind else { return fallback(data) };
+    let Some(kind) = kind else {
+        return fallback(data);
+    };
     let prepare = |v: f64| match rounding {
         Some(round) => astype(kind, round(v)),
         None => v,
@@ -196,10 +195,7 @@ pub fn array_in_its_type_rounded(
 /// instead invert visual grayscale rendering while preserving exact raw numeric reads.
 pub(crate) fn miniswhite_visual_max(cog: &cogzilla_io::OpenedCog) -> Option<f32> {
     let full = cog.index.full_res();
-    if full.photometric == 0
-        && full.samples_per_pixel == 1
-        && cog.index.color_map.is_none()
-    {
+    if full.photometric == 0 && full.samples_per_pixel == 1 && cog.index.color_map.is_none() {
         match full.sample_type {
             SampleType::Uint16 => Some(65_535.0),
             SampleType::Uint12 => Some(4_095.0),
@@ -242,10 +238,10 @@ pub(crate) fn apply_miniswhite_visual_rescale(
 mod compat {
     use std::sync::Arc;
 
+    use crate::shims::GeoTiffWriteOptions;
     use bytes::Bytes;
     use cogzilla_kernel::{OutputFormat, ResampleMode};
     use cogzilla_raster::SampleType;
-    use crate::shims::GeoTiffWriteOptions;
     #[cfg(feature = "writer")]
     use cogzilla_tiff::geotiff::{
         encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options,
@@ -281,7 +277,12 @@ mod compat {
                 },
                 "image/webp",
             )),
-            "jpg" | "jpeg" => Ok((OutputFormat::Jpeg { quality: jpeg_quality }, "image/jpeg")),
+            "jpg" | "jpeg" => Ok((
+                OutputFormat::Jpeg {
+                    quality: jpeg_quality,
+                },
+                "image/jpeg",
+            )),
             #[cfg(feature = "avif-encode")]
             "avif" => Ok((
                 OutputFormat::Avif {
@@ -342,7 +343,9 @@ mod compat {
             )
         }
         fn asset_nodata_f64(&self) -> Option<f64> {
-            self.index.nodata_f64.or_else(|| self.index.nodata.map(f64::from))
+            self.index
+                .nodata_f64
+                .or_else(|| self.index.nodata.map(f64::from))
         }
         fn asset_as_cog(&self) -> Option<&cogzilla_io::OpenedCog> {
             Some(self)
@@ -361,7 +364,9 @@ mod compat {
             match self {
                 crate::stac::StacRasterAsset::Cog(cog) => cog.asset_scale_offset(band_0based),
                 #[cfg(feature = "zarr")]
-                crate::stac::StacRasterAsset::Zarr(z) => z.meta.scale_offset().unwrap_or((1.0, 0.0)),
+                crate::stac::StacRasterAsset::Zarr(z) => {
+                    z.meta.scale_offset().unwrap_or((1.0, 0.0))
+                }
                 #[cfg(not(feature = "zarr"))]
                 crate::stac::StacRasterAsset::_Phantom(_, never) => match *never {},
             }
@@ -497,7 +502,8 @@ mod compat {
 
     /// Whether the source COG carries a colormap or MinIsWhite photometric that renders visually.
     pub fn has_source_palette(source_cog: Option<&cogzilla_io::OpenedCog>) -> bool {
-        source_cog.is_some_and(|c| c.index.color_map.is_some() || miniswhite_visual_max(c).is_some())
+        source_cog
+            .is_some_and(|c| c.index.color_map.is_some() || miniswhite_visual_max(c).is_some())
     }
 
     /// Whether a request keeps raw sample values as scientific JPEG-XL: a `.jxl` response with
@@ -700,7 +706,10 @@ mod compat {
             && q.algorithm.is_none()
             && !q.has_expr_raw
             && !q.has_embedded_palette
-            && matches!(bands, RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. })
+            && matches!(
+                bands,
+                RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. }
+            )
             && (bands.output_bands() + usize::from(q.return_mask)) <= 4
     }
 
@@ -789,7 +798,17 @@ mod compat {
         let out = if ct == GEOTIFF_CONTENT_TYPE {
             #[cfg(not(feature = "writer"))]
             {
-                let _ = (data, fmt, w, h, bbox, epsg, return_mask, nodata, tiff_options);
+                let _ = (
+                    data,
+                    fmt,
+                    w,
+                    h,
+                    bbox,
+                    epsg,
+                    return_mask,
+                    nodata,
+                    tiff_options,
+                );
                 return Ok(Bytes::new());
             }
             #[cfg(feature = "writer")]
@@ -920,12 +939,21 @@ mod compat {
             let kind = jxl_kind.ok_or_else(|| {
                 TilerError::Io(
                     cogzilla_codec::CodecError::Jxl(
-                        "missing explicit ScientificJxlKind for staged scientific JXL output".into(),
+                        "missing explicit ScientificJxlKind for staged scientific JXL output"
+                            .into(),
                     )
                     .into(),
                 )
             })?;
-            return try_encode_scientific_jxl_from_staged(&data, fmt, kind, w, h, return_mask, nodata);
+            return try_encode_scientific_jxl_from_staged(
+                &data,
+                fmt,
+                kind,
+                w,
+                h,
+                return_mask,
+                nodata,
+            );
         } else {
             data
         };
@@ -958,7 +986,11 @@ mod compat {
         let integer = |vals: &[f32], alpha: Option<&[f32]>| {
             let bands: Vec<_> = vals.chunks_exact(n_px).collect();
             encode_integer_planes(
-                &bands, (w, h), IntegerDepth::U16, alpha, return_mask,
+                &bands,
+                (w, h),
+                IntegerDepth::U16,
+                alpha,
+                return_mask,
                 nodata.and_then(|s| s.parse().ok()),
             )
             .map(Bytes::from)
@@ -985,10 +1017,9 @@ mod compat {
                     .ok_or_else(|| {
                         jxl_err("scientific JXL NPY staging buffer size overflow".into())
                     })?;
-                let Some(body) = data
-                    .get(start..)
-                    .filter(|b| nh == h as usize && nw == w as usize && planes >= 1 && b.len() == row_bytes)
-                else {
+                let Some(body) = data.get(start..).filter(|b| {
+                    nh == h as usize && nw == w as usize && planes >= 1 && b.len() == row_bytes
+                }) else {
                     return Err(jxl_err(format!(
                         "NPY staging shape {shape:?} / payload length mismatch for {w}x{h} scientific JXL"
                     )));
@@ -1072,9 +1103,9 @@ mod compat {
             OutputFormat::RawF32 => {
                 // Strictly interpret `data` as raw little-endian `f32` CHW planes — NEVER sniff
                 // `\x93NUMPY` magic, which collides with valid finite `f32` pixels (`0x4D55_4E93`, `0x3F00_5950`).
-                let band_bytes = n_px.checked_mul(4).ok_or_else(|| {
-                    jxl_err("scientific JXL RawF32 band size overflow".into())
-                })?;
+                let band_bytes = n_px
+                    .checked_mul(4)
+                    .ok_or_else(|| jxl_err("scientific JXL RawF32 band size overflow".into()))?;
                 if data.is_empty() || !data.len().is_multiple_of(band_bytes) {
                     return Err(jxl_err(format!(
                         "malformed RawF32 staging buffer length {} for {w}x{h} scientific JXL (expected non-zero multiple of {band_bytes})",
@@ -1141,7 +1172,13 @@ mod compat {
                 .iter()
                 .map(|&c| f32::from_le_bytes(c))
                 .collect();
-            return Some(png_of_16_bits(&vals, n_bands, w as usize, h as usize, return_mask));
+            return Some(png_of_16_bits(
+                &vals,
+                n_bands,
+                w as usize,
+                h as usize,
+                return_mask,
+            ));
         }
         None
     }

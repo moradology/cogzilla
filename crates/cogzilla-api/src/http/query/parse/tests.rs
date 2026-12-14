@@ -17,9 +17,13 @@ fn helper_primitives_validate_booleans_bands_and_ranges() {
 
     errs.clear();
     let mut opt_flag = None;
-    set_opt_bool(&mut opt_flag, "yes", &mut &mut |m: &str| errs.push(m.to_string()));
+    set_opt_bool(&mut opt_flag, "yes", &mut &mut |m: &str| {
+        errs.push(m.to_string())
+    });
     assert_eq!(opt_flag, Some(true));
-    set_opt_bool(&mut opt_flag, "invalid", &mut |m: &str| errs.push(m.to_string()));
+    set_opt_bool(&mut opt_flag, "invalid", &mut |m: &str| {
+        errs.push(m.to_string())
+    });
     assert_eq!(opt_flag, Some(true));
     assert_eq!(errs, vec!["expected boolean"]);
 
@@ -27,10 +31,18 @@ fn helper_primitives_validate_booleans_bands_and_ranges() {
     push_bidx_entry(&mut map, "red", &[1, 2]);
     push_bidx_entry(&mut map, "nir", &[3]);
     push_bidx_entry(&mut map, "red", &[4]);
-    assert_eq!(map, vec![("red".to_string(), vec![1, 2, 4]), ("nir".to_string(), vec![3])]);
+    assert_eq!(
+        map,
+        vec![
+            ("red".to_string(), vec![1, 2, 4]),
+            ("nir".to_string(), vec![3])
+        ]
+    );
 
     errs.clear();
-    let bands = parse_pos_u16s("1, 0, 3, abc, -1, 65535", "bad band", &mut |m| errs.push(m.to_string()));
+    let bands = parse_pos_u16s("1, 0, 3, abc, -1, 65535", "bad band", &mut |m| {
+        errs.push(m.to_string())
+    });
     assert_eq!(bands, vec![1, 3, 65535]);
     assert_eq!(errs, vec!["bad band", "bad band", "bad band"]);
 
@@ -41,18 +53,45 @@ fn helper_primitives_validate_booleans_bands_and_ranges() {
     assert_eq!(parse_f32_fin("nope"), None);
 
     errs.clear();
-    assert_eq!(parse_f32_range("0.0", 0.0, 10.0, "oob", &mut |m| errs.push(m.to_string())), Some(0.0));
-    assert_eq!(parse_f32_range("10.0", 0.0, 10.0, "oob", &mut |m| errs.push(m.to_string())), Some(10.0));
-    assert_eq!(parse_f32_range("-0.1", 0.0, 10.0, "oob", &mut |m| errs.push(m.to_string())), None);
-    assert_eq!(parse_f32_range("NaN", 0.0, 10.0, "oob", &mut |m| errs.push(m.to_string())), None);
+    assert_eq!(
+        parse_f32_range("0.0", 0.0, 10.0, "oob", &mut |m| errs.push(m.to_string())),
+        Some(0.0)
+    );
+    assert_eq!(
+        parse_f32_range("10.0", 0.0, 10.0, "oob", &mut |m| errs.push(m.to_string())),
+        Some(10.0)
+    );
+    assert_eq!(
+        parse_f32_range("-0.1", 0.0, 10.0, "oob", &mut |m| errs.push(m.to_string())),
+        None
+    );
+    assert_eq!(
+        parse_f32_range("NaN", 0.0, 10.0, "oob", &mut |m| errs.push(m.to_string())),
+        None
+    );
     assert_eq!(errs, vec!["oob", "oob"]);
 
     errs.clear();
-    assert_eq!(parse_u8_range("1", 1, 64, "bad u8", &mut |m| errs.push(m.to_string())), Some(1));
-    assert_eq!(parse_u8_range("64", 1, 64, "bad u8", &mut |m| errs.push(m.to_string())), Some(64));
-    assert_eq!(parse_u8_range("0", 1, 64, "bad u8", &mut |m| errs.push(m.to_string())), None);
-    assert_eq!(parse_u8_range("65", 1, 64, "bad u8", &mut |m| errs.push(m.to_string())), None);
-    assert_eq!(parse_u8_range("1.5", 1, 64, "bad u8", &mut |m| errs.push(m.to_string())), None);
+    assert_eq!(
+        parse_u8_range("1", 1, 64, "bad u8", &mut |m| errs.push(m.to_string())),
+        Some(1)
+    );
+    assert_eq!(
+        parse_u8_range("64", 1, 64, "bad u8", &mut |m| errs.push(m.to_string())),
+        Some(64)
+    );
+    assert_eq!(
+        parse_u8_range("0", 1, 64, "bad u8", &mut |m| errs.push(m.to_string())),
+        None
+    );
+    assert_eq!(
+        parse_u8_range("65", 1, 64, "bad u8", &mut |m| errs.push(m.to_string())),
+        None
+    );
+    assert_eq!(
+        parse_u8_range("1.5", 1, 64, "bad u8", &mut |m| errs.push(m.to_string())),
+        None
+    );
     assert_eq!(errs, vec!["bad u8", "bad u8", "bad u8"]);
 }
 
@@ -100,7 +139,10 @@ fn assets_comma_and_pipe_options_preserve_plus_and_merge_bidx() {
     assert_eq!(vis.group.as_deref(), Some("grp"));
     assert_eq!(vis.sel, vec!["time=2024-01-01", "level=500"]);
 
-    assert_eq!(pq.asset_exprs, vec![("visual".to_string(), "b1+b2".to_string())]);
+    assert_eq!(
+        pq.asset_exprs,
+        vec![("visual".to_string(), "b1+b2".to_string())]
+    );
     // Repeated pipe entries for the same asset merge band indices via push_bidx_entry.
     assert_eq!(pq.asset_bidx, vec![("visual".to_string(), vec![1, 2, 3])]);
 }
@@ -132,27 +174,51 @@ fn asset_bidx_adds_unlisted_asset_merges_existing_and_rejects_malformed() {
     assert!(!pq.asset_entries[1].listed);
     assert_eq!(
         pq.asset_bidx_by_name,
-        vec![("red".to_string(), vec![1, 2]), ("blue".to_string(), vec![3, 4])]
+        vec![
+            ("red".to_string(), vec![1, 2]),
+            ("blue".to_string(), vec![3, 4])
+        ]
     );
     assert_eq!(pq.asset_bidx, pq.asset_bidx_by_name);
 
     let bad_pq = parse_query(Some("asset_bidx=red&asset_bidx=red|0,nope"));
     assert_eq!(bad_pq.errors.len(), 3, "errors: {:?}", bad_pq.errors);
-    assert!(bad_pq.errors[0].message.contains("expected asset_bidx=name|1,2,3"));
-    assert!(bad_pq.errors[1].message.contains("positive integer band indices"));
+    assert!(
+        bad_pq.errors[0]
+            .message
+            .contains("expected asset_bidx=name|1,2,3")
+    );
+    assert!(
+        bad_pq.errors[1]
+            .message
+            .contains("positive integer band indices")
+    );
 }
 
 #[test]
 fn format_aliases_booleans_and_bbox_parsing_and_errors() {
-    assert_eq!(parse_query(Some("format=%20GeoTIFF%20")).format_param.as_deref(), Some("tif"));
-    assert_eq!(parse_query(Some("f=RAW_F32")).format_param.as_deref(), Some("f32"));
-    assert_eq!(parse_query(Some("f=PNG")).format_param.as_deref(), Some("png"));
+    assert_eq!(
+        parse_query(Some("format=%20GeoTIFF%20"))
+            .format_param
+            .as_deref(),
+        Some("tif")
+    );
+    assert_eq!(
+        parse_query(Some("f=RAW_F32")).format_param.as_deref(),
+        Some("f32")
+    );
+    assert_eq!(
+        parse_query(Some("f=PNG")).format_param.as_deref(),
+        Some("png")
+    );
 
     let bools = parse_query(Some(
         "asset_as_band=1&multidirectional=yes&normalize=true&cast_shadows=on",
     ));
     assert!(bools.errors.is_empty());
-    assert!(bools.asset_as_band && bools.multidirectional && bools.dem_normalize && bools.cast_shadows);
+    assert!(
+        bools.asset_as_band && bools.multidirectional && bools.dem_normalize && bools.cast_shadows
+    );
 
     let bad_bools = parse_query(Some(
         "asset_as_band=nope&multidirectional=2&normalize=maybe&cast_shadows=x",
@@ -163,7 +229,12 @@ fn format_aliases_booleans_and_bbox_parsing_and_errors() {
     assert!(ok_bbox.errors.is_empty());
     assert_eq!(ok_bbox.bbox_param, Some([-10.5, 20.0, 10.5, 40.0]));
 
-    for bad_qs in ["bbox=1,2,3", "bbox=1,2,3,4,5", "bbox=a,b,c,d", "bbox=0,0,NaN,1"] {
+    for bad_qs in [
+        "bbox=1,2,3",
+        "bbox=1,2,3,4,5",
+        "bbox=a,b,c,d",
+        "bbox=0,0,NaN,1",
+    ] {
         let p = parse_query(Some(bad_qs));
         assert_eq!(p.bbox_param, None, "{bad_qs}");
         assert!(!p.errors.is_empty(), "expected error for {bad_qs}");
@@ -237,8 +308,15 @@ fn algorithm_params_json_object_populates_all_fields_and_handles_malformed() {
     assert!(pq.algorithm_params.is_some());
 
     // Non-string output_dtype records an error.
-    let bad_dtype = parse_query(Some("algorithm=cast&algorithm_params=%7B%22output_dtype%22%3A123%7D"));
-    assert!(bad_dtype.errors.iter().any(|e| e.message.contains("output_dtype must be a string")));
+    let bad_dtype = parse_query(Some(
+        "algorithm=cast&algorithm_params=%7B%22output_dtype%22%3A123%7D",
+    ));
+    assert!(
+        bad_dtype
+            .errors
+            .iter()
+            .any(|e| e.message.contains("output_dtype must be a string"))
+    );
 
     // Non-object JSON sets algorithm_error when algorithm is present, cleared when absent.
     let non_obj_with_alg = parse_query(Some("algorithm=hillshade&algorithm_params=%5B1%2C2%5D"));
@@ -254,7 +332,9 @@ fn algorithm_params_json_object_populates_all_fields_and_handles_malformed() {
     assert_eq!(unread.algorithm_params_unread.as_deref(), Some("{not-json"));
 
     // Repeated algorithm_params uses only the effective (last) occurrence at its position.
-    let dup_non_obj = parse_query(Some("algorithm=hillshade&algorithm_params={}&algorithm_params=[]"));
+    let dup_non_obj = parse_query(Some(
+        "algorithm=hillshade&algorithm_params={}&algorithm_params=[]",
+    ));
     assert_eq!(
         dup_non_obj.algorithm_error.as_deref(),
         Some("algorithm_params should be a JSON object")
@@ -262,12 +342,19 @@ fn algorithm_params_json_object_populates_all_fields_and_handles_malformed() {
     assert!(dup_non_obj.algorithm_params.is_none());
     assert!(dup_non_obj.algorithm_params_unread.is_none());
 
-    let dup_reset = parse_query(Some("algorithm_params=%7B%22azimuth%22%3A180%7D&algorithm_params={}"));
-    assert_eq!(dup_reset.azimuth, cogzilla_tiler::algorithms::DemParams::default().azimuth);
+    let dup_reset = parse_query(Some(
+        "algorithm_params=%7B%22azimuth%22%3A180%7D&algorithm_params={}",
+    ));
+    assert_eq!(
+        dup_reset.azimuth,
+        cogzilla_tiler::algorithms::DemParams::default().azimuth
+    );
     assert_eq!(dup_reset.azimuth_param, None);
     assert_eq!(dup_reset.algorithm_params, Some(serde_json::Map::new()));
 
-    let ordered = parse_query(Some("azimuth=120&algorithm_params=%7B%22azimuth%22%3A180%7D&algorithm_params={}"));
+    let ordered = parse_query(Some(
+        "azimuth=120&algorithm_params=%7B%22azimuth%22%3A180%7D&algorithm_params={}",
+    ));
     assert_eq!(ordered.azimuth, 120.0);
     assert_eq!(ordered.azimuth_param, None);
 }
@@ -313,9 +400,17 @@ fn top_level_dem_sar_contour_and_bidx_params_validate_and_clamp() {
         "&increment=0&minz=inf&maxz=NaN&bidx=0,xyz",
     )));
     assert_eq!(bad.errors.len(), 17, "errors: {:?}", bad.errors);
-    assert!(bad.complex_mode_error.as_deref().is_some_and(|m| m.contains("unsupported complex_mode")));
+    assert!(
+        bad.complex_mode_error
+            .as_deref()
+            .is_some_and(|m| m.contains("unsupported complex_mode"))
+    );
     assert!(bad.errors.iter().any(|e| e.message.contains("1-based")));
-    assert!(bad.errors.iter().any(|e| e.message.contains("expected band numbers")));
+    assert!(
+        bad.errors
+            .iter()
+            .any(|e| e.message.contains("expected band numbers"))
+    );
 }
 
 #[test]
@@ -353,17 +448,26 @@ fn statistics_and_tile_algorithm_params_agree() {
 
     for (params, altitude, z) in [
         (json!({"angle_altitude": "21", "z_factor": 3}), 21.0, 3.0),
-        (json!({"altitude": 35, "angle_altitude": 21, "zfactor": 4}), 35.0, 4.0),
+        (
+            json!({"altitude": 35, "angle_altitude": 21, "zfactor": 4}),
+            35.0,
+            4.0,
+        ),
     ] {
         let name = "multidirectional_hillshade";
         let pq = parse_query(Some(&format!("algorithm_params={params}&algorithm={name}")));
         assert!(pq.algorithm_error.is_none());
         assert_eq!((pq.altitude, pq.z_factor), (Some(altitude), z));
         let stats = BandAlgorithm::from_checked_params(
-            cogzilla_tiler::algorithms::lookup_algorithm(name).unwrap(), params.as_object().unwrap(),
-        ).unwrap().unwrap();
-        assert!(matches!(stats, BandAlgorithm::MultidirectionalHillshade { altitude: a, z: v, .. }
-            if a == f64::from(altitude) && v == f64::from(z)));
+            cogzilla_tiler::algorithms::lookup_algorithm(name).unwrap(),
+            params.as_object().unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            matches!(stats, BandAlgorithm::MultidirectionalHillshade { altitude: a, z: v, .. }
+            if a == f64::from(altitude) && v == f64::from(z))
+        );
     }
     let pq = parse_query(Some(r#"algorithm=lee&algorithm_params={"enl":"6"}"#));
     assert_eq!(pq.speckle_looks, 6.0);

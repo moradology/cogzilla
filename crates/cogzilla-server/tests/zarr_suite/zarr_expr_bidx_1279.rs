@@ -24,10 +24,7 @@ fn parse_npy(bytes: &[u8]) -> (String, Vec<usize>, &[u8]) {
 /// Also writes matching GeoTIFFs (`single.tif`, `stack.tif`) on `[0.0, 0.0, 4.0, 4.0]` EPSG:4326.
 fn build_fixtures(tmp: &TempDir) -> (String, String, String) {
     let single_u16: Vec<u16> = vec![
-        38900, 1000, 500, 250,
-        100, 200, 300, 400,
-        500, 600, 700, 800,
-        900, 1000, 32768, 65535,
+        38900, 1000, 500, 250, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 32768, 65535,
     ];
     let band1_u16 = single_u16.clone();
     let band2_u16: Vec<u16> = (0..16).map(|i| 12345 + i * 10).collect();
@@ -46,9 +43,25 @@ fn build_fixtures(tmp: &TempDir) -> (String, String, String) {
         .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
         .array_meta("band", &[3], &[3], "<i4", &["band"], Value::Null, json!({}))
         .chunk("band", &[0], i32_le(&[1, 2, 3]))
-        .array_meta("single", &[4, 4], &[4, 4], "<u2", &["y", "x"], Value::Null, json!({}))
+        .array_meta(
+            "single",
+            &[4, 4],
+            &[4, 4],
+            "<u2",
+            &["y", "x"],
+            Value::Null,
+            json!({}),
+        )
         .chunk("single", &[0, 0], u16_le(&single_u16))
-        .array_meta("stack", &[3, 4, 4], &[3, 4, 4], "<u2", &["band", "y", "x"], Value::Null, json!({}))
+        .array_meta(
+            "stack",
+            &[3, 4, 4],
+            &[3, 4, 4],
+            "<u2",
+            &["band", "y", "x"],
+            Value::Null,
+            json!({}),
+        )
         .chunk("stack", &[0, 0, 0], u16_le(&stack_u16))
         .write_to_dir(&zdir);
 
@@ -92,7 +105,12 @@ async fn issue_1279_zarr_expression_on_point_points_and_statistics() {
         &format!("/zarr/point/0.5,3.5?url={zurl}&variable=single&expression=b1*2"),
     )
     .await;
-    assert_eq!(r_zarr_pt.status, StatusCode::OK, "body={}", String::from_utf8_lossy(&r_zarr_pt.body));
+    assert_eq!(
+        r_zarr_pt.status,
+        StatusCode::OK,
+        "body={}",
+        String::from_utf8_lossy(&r_zarr_pt.body)
+    );
     let zarr_pt: Value = serde_json::from_slice(&r_zarr_pt.body).unwrap();
     let r_cog_pt = get(
         &engine,
@@ -102,7 +120,10 @@ async fn issue_1279_zarr_expression_on_point_points_and_statistics() {
     assert_eq!(r_cog_pt.status, StatusCode::OK);
     let cog_pt: Value = serde_json::from_slice(&r_cog_pt.body).unwrap();
     assert!((zarr_pt["values"][0].as_f64().unwrap() - 77800.0).abs() < 1e-3);
-    assert!((zarr_pt["values"][0].as_f64().unwrap() - cog_pt["values"][0].as_f64().unwrap()).abs() < 1e-3);
+    assert!(
+        (zarr_pt["values"][0].as_f64().unwrap() - cog_pt["values"][0].as_f64().unwrap()).abs()
+            < 1e-3
+    );
 
     // 2. POST /zarr/points?expression=b1*2 -> doubled values
     let pts_body = json!({ "coordinates": [[0.5, 3.5], [1.5, 3.5]] });
@@ -117,7 +138,11 @@ async fn issue_1279_zarr_expression_on_point_points_and_statistics() {
     assert!((zarr_pts["values"][1][0].as_f64().unwrap() - 2000.0).abs() < 1e-3);
 
     // 3. GET /zarr/statistics?expression=b1*2 -> doubled min/max/mean (matching /cog)
-    let r_zarr_raw = get(&engine, &format!("/zarr/statistics?url={zurl}&variable=single")).await;
+    let r_zarr_raw = get(
+        &engine,
+        &format!("/zarr/statistics?url={zurl}&variable=single"),
+    )
+    .await;
     assert_eq!(r_zarr_raw.status, StatusCode::OK);
     let zarr_raw: Value = serde_json::from_slice(&r_zarr_raw.body).unwrap();
 
@@ -126,7 +151,12 @@ async fn issue_1279_zarr_expression_on_point_points_and_statistics() {
         &format!("/zarr/statistics?url={zurl}&variable=single&expression=b1*2"),
     )
     .await;
-    assert_eq!(r_zarr_expr.status, StatusCode::OK, "body={}", String::from_utf8_lossy(&r_zarr_expr.body));
+    assert_eq!(
+        r_zarr_expr.status,
+        StatusCode::OK,
+        "body={}",
+        String::from_utf8_lossy(&r_zarr_expr.body)
+    );
     let zarr_expr: Value = serde_json::from_slice(&r_zarr_expr.body).unwrap();
 
     let r_cog_expr = get(
@@ -176,8 +206,12 @@ async fn issue_1279_zarr_expression_on_point_points_and_statistics() {
     .await;
     assert_eq!(st_post_expr, StatusCode::OK, "post_expr={post_expr}");
     for metric in ["min", "max", "mean"] {
-        let raw_v = post_raw["properties"]["statistics"]["b1"][metric].as_f64().unwrap();
-        let expr_v = post_expr["properties"]["statistics"]["b1"][metric].as_f64().unwrap();
+        let raw_v = post_raw["properties"]["statistics"]["b1"][metric]
+            .as_f64()
+            .unwrap();
+        let expr_v = post_expr["properties"]["statistics"]["b1"][metric]
+            .as_f64()
+            .unwrap();
         assert!(
             (expr_v - raw_v * 2.0).abs() < 1e-2,
             "POST /zarr/statistics {metric}: expected {}, got {expr_v}",
@@ -197,7 +231,10 @@ async fn issue_1279_zarr_expression_on_point_points_and_statistics() {
     let fc_max = post_fc["features"][0]["properties"]["statistics"]["b1"]["max"]
         .as_f64()
         .unwrap();
-    assert!((fc_max - 77800.0).abs() < 1e-2, "expected 77800, got {fc_max}");
+    assert!(
+        (fc_max - 77800.0).abs() < 1e-2,
+        "expected 77800, got {fc_max}"
+    );
 
     // 5. Invalid expression syntax returns 400 on all routes
     let r_bad_pt = get(
@@ -236,7 +273,12 @@ async fn issue_1279_zarr_repeated_bidx_on_point_points_and_statistics() {
             &format!("/zarr/point/0.5,3.5?url={zurl}&variable=stack&{bidx_qs}"),
         )
         .await;
-        assert_eq!(r_zarr.status, StatusCode::OK, "body={}", String::from_utf8_lossy(&r_zarr.body));
+        assert_eq!(
+            r_zarr.status,
+            StatusCode::OK,
+            "body={}",
+            String::from_utf8_lossy(&r_zarr.body)
+        );
         let zarr_pt: Value = serde_json::from_slice(&r_zarr.body).unwrap();
 
         let r_cog = get(
@@ -299,10 +341,16 @@ async fn issue_1279_zarr_repeated_bidx_on_point_points_and_statistics() {
     let cog_stats: Value = serde_json::from_slice(&r_cog_stats.body).unwrap();
 
     for key in ["b1", "b2", "b3"] {
-        assert!(zarr_stats.get(key).is_some(), "missing {key} in {zarr_stats}");
+        assert!(
+            zarr_stats.get(key).is_some(),
+            "missing {key} in {zarr_stats}"
+        );
         let zm = zarr_stats[key]["mean"].as_f64().unwrap();
         let cm = cog_stats[key]["mean"].as_f64().unwrap();
-        assert!((zm - cm).abs() < 1e-2, "{key} mean mismatch: zarr={zm}, cog={cm}");
+        assert!(
+            (zm - cm).abs() < 1e-2,
+            "{key} mean mismatch: zarr={zm}, cog={cm}"
+        );
     }
 
     // 4. POST /zarr/statistics?bidx=1&bidx=2&bidx=3 -> 3 band objects
@@ -351,7 +399,12 @@ async fn issue_1279_zarr_npy_rescale_matches_cog_and_refuses_unsupported_params(
         &format!("/zarr/bbox/0,0,4,4/4x4.npy?url={zurl}&variable=single&rescale=0,1000&resampling=nearest"),
     )
     .await;
-    assert_eq!(r_zarr_npy.status, StatusCode::OK, "body={}", String::from_utf8_lossy(&r_zarr_npy.body));
+    assert_eq!(
+        r_zarr_npy.status,
+        StatusCode::OK,
+        "body={}",
+        String::from_utf8_lossy(&r_zarr_npy.body)
+    );
     let r_cog_npy = get(
         &engine,
         &format!("/cog/bbox/0,0,4,4/4x4.npy?url={cog_single}&rescale=0,1000&resampling=nearest"),
@@ -365,7 +418,10 @@ async fn issue_1279_zarr_npy_rescale_matches_cog_and_refuses_unsupported_params(
     assert_eq!(z_descr, c_descr);
     assert_eq!(z_shape, vec![2, 4, 4]);
     assert_eq!(z_shape, c_shape);
-    assert_eq!(z_data, c_data, "rescaled Zarr .npy bytes must match /cog .npy bytes");
+    assert_eq!(
+        z_data, c_data,
+        "rescaled Zarr .npy bytes must match /cog .npy bytes"
+    );
 
     // 2. return_mask=false -> shape [1, 4, 4], |u1
     let r_nomask = get(
@@ -413,7 +469,9 @@ async fn issue_1279_zarr_npy_rescale_matches_cog_and_refuses_unsupported_params(
     // 5. Unsupported parameters on Zarr routes return 4xx instead of silently ignoring
     let unsupported_gets = [
         format!("/zarr/bbox/0,0,4,4/4x4.png?url={zurl}&variable=stack&bidx=1&bidx=2&bidx=3"),
-        format!("/zarr/tiles/WebMercatorQuad/0/0/0.png?url={zurl}&variable=stack&bidx=1&bidx=2&bidx=3"),
+        format!(
+            "/zarr/tiles/WebMercatorQuad/0/0/0.png?url={zurl}&variable=stack&bidx=1&bidx=2&bidx=3"
+        ),
         format!("/zarr/preview.png?url={zurl}&variable=stack&bidx=1&bidx=2&bidx=3"),
         format!("/zarr/statistics?url={zurl}&variable=single&algorithm=hillshade"),
         format!("/zarr/point/0.5,3.5?url={zurl}&variable=single&algorithm=hillshade"),
@@ -434,5 +492,8 @@ async fn issue_1279_zarr_npy_rescale_matches_cog_and_refuses_unsupported_params(
         &json!({ "coordinates": [[0.5, 3.5]] }),
     )
     .await;
-    assert!(st_alg_pts.is_client_error(), "expected 4xx, got {st_alg_pts}");
+    assert!(
+        st_alg_pts.is_client_error(),
+        "expected 4xx, got {st_alg_pts}"
+    );
 }

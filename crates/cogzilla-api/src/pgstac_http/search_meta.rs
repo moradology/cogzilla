@@ -24,7 +24,10 @@ pub fn py_str(v: &Value) -> String {
         Value::Object(o) => {
             let mut keys: Vec<String> = o.keys().cloned().collect();
             jsonb_key_order(&mut keys);
-            let body: Vec<String> = keys.iter().map(|k| format!("'{k}': {}", repr(&o[k]))).collect();
+            let body: Vec<String> = keys
+                .iter()
+                .map(|k| format!("'{k}': {}", repr(&o[k])))
+                .collect();
             format!("{{{}}}", body.join(", "))
         }
     }
@@ -33,7 +36,10 @@ pub fn py_str(v: &Value) -> String {
 /// Python's `json.dumps` with its default separators, keys in Postgres' jsonb order.
 pub fn py_json_dumps(v: &Value) -> String {
     match v {
-        Value::Array(a) => format!("[{}]", a.iter().map(py_json_dumps).collect::<Vec<_>>().join(", ")),
+        Value::Array(a) => format!(
+            "[{}]",
+            a.iter().map(py_json_dumps).collect::<Vec<_>>().join(", ")
+        ),
         Value::Object(o) => {
             let mut keys: Vec<String> = o.keys().cloned().collect();
             jsonb_key_order(&mut keys);
@@ -105,7 +111,13 @@ pub(crate) fn merge_asset_pipe_options(
         assets
             .iter()
             .zip(&options)
-            .map(|(a, o)| if o.is_empty() { json!(a) } else { json!(format!("{a}|{}", o.join("|"))) })
+            .map(|(a, o)| {
+                if o.is_empty() {
+                    json!(a)
+                } else {
+                    json!(format!("{a}|{}", o.join("|")))
+                }
+            })
             .collect(),
     )
 }
@@ -123,8 +135,10 @@ pub fn layer_queries(metadata: &Value, adapt: bool) -> Vec<(String, String)> {
         };
         let mut keys: Vec<String> = values.keys().cloned().collect();
         jsonb_key_order(&mut keys);
-        let mut params: Vec<(String, Value)> =
-            keys.into_iter().map(|k| (k.clone(), values[&k].clone())).collect();
+        let mut params: Vec<(String, Value)> = keys
+            .into_iter()
+            .map(|k| (k.clone(), values[&k].clone()))
+            .collect();
         for key in ["rescale", "colormap", "assets", "asset_bidx"] {
             let Some(pos) = params.iter().position(|(k, _)| k == key) else {
                 continue;
@@ -174,7 +188,11 @@ pub fn layer_queries(metadata: &Value, adapt: bool) -> Vec<(String, String)> {
         for (k, v) in &params {
             match v {
                 Value::Array(items) => {
-                    qs.extend(items.iter().map(|i| format!("{}={}", quote_plus(k), quote_plus(&py_str(i)))));
+                    qs.extend(
+                        items
+                            .iter()
+                            .map(|i| format!("{}={}", quote_plus(k), quote_plus(&py_str(i)))),
+                    );
                 }
                 other => qs.push(format!("{}={}", quote_plus(k), quote_plus(&py_str(other)))),
             }
@@ -237,11 +255,16 @@ pub fn split_register_body(body: Value) -> Result<(Value, Value), (&'static str,
     };
     let mut metadata: serde_json::Map<String, Value> =
         metadata.into_iter().filter(|(_, v)| !v.is_null()).collect();
-    metadata.entry("type".to_string()).or_insert_with(|| json!("mosaic"));
+    metadata
+        .entry("type".to_string())
+        .or_insert_with(|| json!("mosaic"));
 
     obj.retain(|_, v| !v.is_null());
     if obj.contains_key("bbox") && obj.contains_key("intersects") {
-        return Err(("intersects", "Value error, intersects and bbox parameters are mutually exclusive"));
+        return Err((
+            "intersects",
+            "Value error, intersects and bbox parameters are mutually exclusive",
+        ));
     }
     match obj.get("filter-lang").and_then(Value::as_str) {
         None | Some("cql2-json") => {}
@@ -254,7 +277,8 @@ pub fn split_register_body(body: Value) -> Result<(Value, Value), (&'static str,
 /// Returns true for content-negotiation query parameters (`f=...` or `format=html|json`).
 pub fn is_doc_negotiation_param(k: &str, v: &str) -> bool {
     k.eq_ignore_ascii_case("f")
-        || (k.eq_ignore_ascii_case("format") && matches!(v.to_ascii_lowercase().as_str(), "html" | "json"))
+        || (k.eq_ignore_ascii_case("format")
+            && matches!(v.to_ascii_lowercase().as_str(), "html" | "json"))
 }
 
 /// The request's query string, re-encoded the way TiTiler writes it into links.
@@ -280,7 +304,10 @@ pub fn unknown_asset_message(asset: &str, item: &MosaicItem) -> String {
     let mut names: Vec<String> = item.assets.keys().cloned().collect();
     jsonb_key_order(&mut names);
     let known: Vec<String> = names.iter().map(|k| format!("'{k}'")).collect();
-    format!("'{asset}' is not valid, should be one of [{}]", known.join(", "))
+    format!(
+        "'{asset}' is not valid, should be one of [{}]",
+        known.join(", ")
+    )
 }
 
 /// Build a closed WGS84 GeoJSON Polygon from `[west, south, east, north]`.
@@ -292,7 +319,10 @@ pub fn bbox_polygon([w, s, e, n]: [f64; 4]) -> Value {
 pub fn collection_metadata(id: &str, collection: &Value, bbox: Option<Vec<f64>>) -> Value {
     let mut metadata = serde_json::Map::new();
     metadata.insert("type".into(), json!("mosaic"));
-    metadata.insert("name".into(), json!(format!("Mosaic for '{id}' Collection")));
+    metadata.insert(
+        "name".into(),
+        json!(format!("Mosaic for '{id}' Collection")),
+    );
     let extent = collection
         .pointer("/extent/spatial/bbox/0")
         .and_then(Value::as_array)
@@ -308,7 +338,9 @@ pub fn collection_metadata(id: &str, collection: &Value, bbox: Option<Vec<f64>>)
     if let Some(renders) = collection.get("renders").and_then(Value::as_object) {
         let mut defaults = serde_json::Map::new();
         for (name, render) in renders {
-            let Some(render) = render.as_object() else { continue };
+            let Some(render) = render.as_object() else {
+                continue;
+            };
             let mut render = render.clone();
             render.remove("title");
             render.remove("tilematrixsets");
@@ -351,7 +383,10 @@ pub fn tile_limits(z: i64, bounds: [f64; 4]) -> Value {
     } else {
         (col(bounds[0]), col(bounds[2] - EPS))
     };
-    tile_matrix_limit_json(&z.to_string(), (min_col, max_col, row(bounds[3]), row(bounds[1] + EPS)))
+    tile_matrix_limit_json(
+        &z.to_string(),
+        (min_col, max_col, row(bounds[3]), row(bounds[1] + EPS)),
+    )
 }
 
 /// Compute `tileMatrixSetLimits` JSON entries for a pgSTAC tileset over `minzoom..=maxzoom`.
@@ -481,15 +516,29 @@ pub fn build_collection_search<E: std::fmt::Display>(
                 bbox = Some(n);
             }
             _ => {
-                return Err(ParamError::invalid("query", "bbox", "Value error, Bounding box must have 4 or 6 numbers"));
+                return Err(ParamError::invalid(
+                    "query",
+                    "bbox",
+                    "Value error, Bounding box must have 4 or 6 numbers",
+                ));
             }
         }
     }
     if let Some(v) = query_value(pairs, "datetime") {
         let open = |part: &str| matches!(part, "" | "..");
-        let dated = |part: &str| looks_like_datetime(part) || (!part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()));
-        if !v.split('/').all(|part| open(part) || dated(part)) || v.split('/').all(open) || v.split('/').count() > 2 {
-            return Err(ParamError::invalid("query", "datetime", "Input should be a valid datetime"));
+        let dated = |part: &str| {
+            looks_like_datetime(part)
+                || (!part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
+        };
+        if !v.split('/').all(|part| open(part) || dated(part))
+            || v.split('/').all(open)
+            || v.split('/').count() > 2
+        {
+            return Err(ParamError::invalid(
+                "query",
+                "datetime",
+                "Input should be a valid datetime",
+            ));
         }
         search.insert("datetime".into(), json!(v));
     }
@@ -512,24 +561,34 @@ pub fn build_collection_search<E: std::fmt::Display>(
     }
     let filter_lang = query_value(pairs, "filter-lang").unwrap_or("cql2-text");
     if !matches!(filter_lang, "cql2-text" | "cql2-json") {
-        return Err(ParamError::invalid("query", "filter-lang", "Input should be 'cql2-text' or 'cql2-json'"));
+        return Err(ParamError::invalid(
+            "query",
+            "filter-lang",
+            "Input should be 'cql2-text' or 'cql2-json'",
+        ));
     }
     if let Some(v) = query_value(pairs, "filter") {
         let parsed: Value = if filter_lang == "cql2-json" {
             serde_json::from_str(v)
                 .map_err(|_| ParamError::invalid("query", "filter", "Input should be valid JSON"))?
         } else if v.starts_with('{') {
-            let given: Value = serde_json::from_str(v)
-                .map_err(|e| ParamError::invalid("query", "filter", format!("invalid CQL2 JSON filter: {e}")))?;
-            cql2_json_to_json(&given)
-                .map_err(|e| ParamError::invalid("query", "filter", format!("invalid CQL2 JSON filter: {e}")))?
+            let given: Value = serde_json::from_str(v).map_err(|e| {
+                ParamError::invalid("query", "filter", format!("invalid CQL2 JSON filter: {e}"))
+            })?;
+            cql2_json_to_json(&given).map_err(|e| {
+                ParamError::invalid("query", "filter", format!("invalid CQL2 JSON filter: {e}"))
+            })?
         } else {
-            cql2_text_to_json(v)
-                .map_err(|e| ParamError::invalid("query", "filter", format!("invalid CQL2 text filter: {e}")))?
+            cql2_text_to_json(v).map_err(|e| {
+                ParamError::invalid("query", "filter", format!("invalid CQL2 text filter: {e}"))
+            })?
         };
         search.insert("filter".into(), parsed);
     }
-    Ok((Value::Object(search), collection_metadata(id, collection, bbox)))
+    Ok((
+        Value::Object(search),
+        collection_metadata(id, collection, bbox),
+    ))
 }
 
 /// Zoom range and bounds of a mosaic: query string, then search metadata, then WebMercatorQuad defaults.
@@ -544,17 +603,30 @@ pub fn mosaic_extent(
             Some(v) => py_number(v)
                 .filter(|_| py_whole(v))
                 .map(|n| Some(n as i64))
-                .ok_or_else(|| ParamError::invalid("query", name, "Input should be a valid integer")),
+                .ok_or_else(|| {
+                    ParamError::invalid("query", name, "Input should be a valid integer")
+                }),
         }
     };
     let meta_i64 = |k: &str| metadata.get(k).and_then(Value::as_i64);
-    let minzoom = zoom("minzoom")?.or_else(|| meta_i64("minzoom")).unwrap_or(0);
-    let maxzoom = zoom("maxzoom")?.or_else(|| meta_i64("maxzoom")).unwrap_or(24);
+    let minzoom = zoom("minzoom")?
+        .or_else(|| meta_i64("minzoom"))
+        .unwrap_or(0);
+    let maxzoom = zoom("maxzoom")?
+        .or_else(|| meta_i64("maxzoom"))
+        .unwrap_or(24);
     let bounds: [f64; 4] = metadata
         .get("bounds")
         .and_then(Value::as_array)
         .filter(|a| a.len() == 4)
-        .and_then(|a| Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?, a[3].as_f64()?]))
+        .and_then(|a| {
+            Some([
+                a[0].as_f64()?,
+                a[1].as_f64()?,
+                a[2].as_f64()?,
+                a[3].as_f64()?,
+            ])
+        })
         .unwrap_or([
             -180.0,
             -cogzilla_tiler::WEB_MERCATOR_MAX_LAT,

@@ -126,7 +126,11 @@ pub fn dataset_heights(gk: &GeoKeys) -> Result<SourceHeights, TilerError> {
         .flatten()
         .find_map(|code| DatumCode::of_crs_epsg(u32::from(code)))
         .map(DatumCode::epsg);
-    let mut frame = if horizontal == Some(1116) { EllipsoidFrame::Nad83_2011 } else { EllipsoidFrame::Wgs84 };
+    let mut frame = if horizontal == Some(1116) {
+        EllipsoidFrame::Nad83_2011
+    } else {
+        EllipsoidFrame::Wgs84
+    };
     let datum = match gk.vertical_type {
         None => VerticalDatum::Ellipsoid,
         // 3D geographic CRSs: ellipsoidal heights in that frame.
@@ -142,9 +146,17 @@ pub fn dataset_heights(gk: &GeoKeys) -> Result<SourceHeights, TilerError> {
         None | Some(9001) => 1.0,
         Some(9002) => 0.3048,
         Some(9003) => 1200.0 / 3937.0,
-        Some(other) => return Err(refuse(format!("unsupported vertical unit (EPSG:{other}); only metres and feet"))),
+        Some(other) => {
+            return Err(refuse(format!(
+                "unsupported vertical unit (EPSG:{other}); only metres and feet"
+            )));
+        }
     };
-    Ok(SourceHeights { datum, frame, unit_m })
+    Ok(SourceHeights {
+        datum,
+        frame,
+        unit_m,
+    })
 }
 
 /// The ellipsoidal frame a datum's heights relate to; the ellipsoid itself takes `ellipsoid`.
@@ -160,7 +172,11 @@ impl ShiftGridRegistry {
     /// Geoid undulations of `datum` at `points` (lon/lat degrees), from `COGZILLA_PROJ_DATA`
     /// first, then (only when networked) from the trusted grid store. Memory stays bounded by
     /// the number of points whatever area they span. `400` when no grid is available.
-    pub async fn geoid_undulations(&self, datum: VerticalDatum, points: &[(f64, f64)]) -> Result<Vec<Option<f64>>, TilerError> {
+    pub async fn geoid_undulations(
+        &self,
+        datum: VerticalDatum,
+        points: &[(f64, f64)],
+    ) -> Result<Vec<Option<f64>>, TilerError> {
         let Some(file) = datum.grid_name() else {
             return Ok(vec![Some(0.0); points.len()]);
         };
@@ -168,7 +184,9 @@ impl ShiftGridRegistry {
             let mut plan = local.header.geoid_plan(points)?;
             let whole = Blocks::Whole(&local.bytes);
             for (off, len) in plan.blocks() {
-                let b = whole.get(off, len).ok_or_else(|| refuse(format!("geoid grid '{file}' is truncated")))?;
+                let b = whole
+                    .get(off, len)
+                    .ok_or_else(|| refuse(format!("geoid grid '{file}' is truncated")))?;
                 plan.absorb(&local.header, off, b)?;
             }
             return Ok(plan.finish());
@@ -177,15 +195,30 @@ impl ShiftGridRegistry {
         if let Some(net) = &self.sources().network {
             return net.geoid_points(file, points).await;
         }
-        Err(refuse(format!("{datum} needs the geoid grid '{file}' in COGZILLA_PROJ_DATA or COGZILLA_PROJ_NETWORK=true")))
+        Err(refuse(format!(
+            "{datum} needs the geoid grid '{file}' in COGZILLA_PROJ_DATA or COGZILLA_PROJ_NETWORK=true"
+        )))
     }
 
-    fn local_geoid(&self, datum: VerticalDatum, file: &str) -> Result<Option<Arc<LocalGtg>>, TilerError> {
-        if let Some(l) = self.vertical.local.lock().ok().and_then(|m| m.get(&datum).cloned()) {
+    fn local_geoid(
+        &self,
+        datum: VerticalDatum,
+        file: &str,
+    ) -> Result<Option<Arc<LocalGtg>>, TilerError> {
+        if let Some(l) = self
+            .vertical
+            .local
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&datum).cloned())
+        {
             return Ok(Some(l));
         }
-        let Some(path) = self.sources().local_path(file) else { return Ok(None) };
-        let bytes = std::fs::read(&path).map_err(|e| refuse(format!("geoid grid '{}': {e}", path.display())))?;
+        let Some(path) = self.sources().local_path(file) else {
+            return Ok(None);
+        };
+        let bytes = std::fs::read(&path)
+            .map_err(|e| refuse(format!("geoid grid '{}': {e}", path.display())))?;
         let header = GtgHeader::parse_whole(&bytes)?;
         let l = Arc::new(LocalGtg { bytes, header });
         if let Ok(mut m) = self.vertical.local.lock() {
@@ -211,7 +244,8 @@ impl ShiftGridRegistry {
             return Err(refuse(format!(
                 "converting {} heights to {to} needs a WGS84 ↔ NAD83(2011) frame transformation, which is not supported",
                 match from.datum {
-                    VerticalDatum::Ellipsoid if src == EllipsoidFrame::Wgs84 => "WGS84 ellipsoidal".to_string(),
+                    VerticalDatum::Ellipsoid if src == EllipsoidFrame::Wgs84 =>
+                        "WGS84 ellipsoidal".to_string(),
                     VerticalDatum::Ellipsoid => "NAD83(2011) ellipsoidal".to_string(),
                     d => d.to_string(),
                 }
@@ -219,7 +253,13 @@ impl ShiftGridRegistry {
         }
         let n_from = self.geoid_undulations(from.datum, points).await?;
         let n_to = self.geoid_undulations(to, points).await?;
-        Ok(Some(n_from.into_iter().zip(n_to).map(|(a, b)| Some(a? - b?)).collect()))
+        Ok(Some(
+            n_from
+                .into_iter()
+                .zip(n_to)
+                .map(|(a, b)| Some(a? - b?))
+                .collect(),
+        ))
     }
 }
 
@@ -269,7 +309,11 @@ pub fn shift_elevation_output(
                 _ => cogzilla_kernel::encode_terrain_rgb(v as f32),
             };
             let img = cogzilla_codec::decode_png_image(&data).map_err(|e| refuse(e.to_string()))?;
-            let (iw, ih, ch) = (img.width as usize, img.height as usize, usize::from(img.channels));
+            let (iw, ih, ch) = (
+                img.width as usize,
+                img.height as usize,
+                usize::from(img.channels),
+            );
             if !matches!(ch, 3 | 4) || iw * ih * ch != img.pixels.len() {
                 return Err(refuse("unexpected terrain PNG layout"));
             }
@@ -292,7 +336,9 @@ pub fn shift_elevation_output(
                         (None, Some(nd)) => p[..3].copy_from_slice(&nd),
                         // Opaque RGB with no nodata encoding: keeping the source height would
                         // mix datums in one tile.
-                        (None, None) => return Err(refuse("the geoid grid does not cover the whole tile")),
+                        (None, None) => {
+                            return Err(refuse("the geoid grid does not cover the whole tile"));
+                        }
                     }
                 }
             }
@@ -302,7 +348,9 @@ pub fn shift_elevation_output(
                 filtered.push(0);
                 filtered.extend_from_slice(row);
             }
-            Ok(cogzilla_kernel::png_fast::encode_filtered_png(iw as u32, ih as u32, color_type, &filtered))
+            Ok(cogzilla_kernel::png_fast::encode_filtered_png(
+                iw as u32, ih as u32, color_type, &filtered,
+            ))
         }
         ElevationOutput::RawF32 | ElevationOutput::RawF64 | ElevationOutput::Npy => {
             let (start, f64s, planes) = match kind {
@@ -316,7 +364,14 @@ pub fn shift_elevation_output(
             }
             // Nodata compares at the precision of the output plane.
             let is_nodata = |v: f64| {
-                !v.is_finite() || opts.nodata.is_some_and(|nd| if f64s { v == nd } else { (v as f32) == (nd as f32) })
+                !v.is_finite()
+                    || opts.nodata.is_some_and(|nd| {
+                        if f64s {
+                            v == nd
+                        } else {
+                            (v as f32) == (nd as f32)
+                        }
+                    })
             };
             let missing = opts.nodata.filter(|v| v.is_finite()).unwrap_or(f64::NAN);
             let mask_at = (opts.mask_plane && planes > 1).then(|| start + (planes - 1) * n * size);
@@ -325,7 +380,9 @@ pub fn shift_elevation_output(
                 if f64s {
                     f64::from_le_bytes(out[at..at + 8].try_into().unwrap_or_default())
                 } else {
-                    f64::from(f32::from_le_bytes(out[at..at + 4].try_into().unwrap_or_default()))
+                    f64::from(f32::from_le_bytes(
+                        out[at..at + 4].try_into().unwrap_or_default(),
+                    ))
                 }
             };
             let write = |out: &mut [u8], at: usize, v: f64| {
@@ -363,7 +420,10 @@ fn npy_body(data: &[u8]) -> Option<(usize, bool, usize)> {
     }
     let (hlen, at) = match data[6] {
         1 => (usize::from(u16::from_le_bytes([data[8], data[9]])), 10),
-        _ => (u32::from_le_bytes(data.get(8..12)?.try_into().ok()?) as usize, 12),
+        _ => (
+            u32::from_le_bytes(data.get(8..12)?.try_into().ok()?) as usize,
+            12,
+        ),
     };
     let header = std::str::from_utf8(data.get(at..at + hlen)?).ok()?;
     if header.contains("'fortran_order': True") {
@@ -376,8 +436,17 @@ fn npy_body(data: &[u8]) -> Option<(usize, bool, usize)> {
     } else {
         return None;
     };
-    let shape = header.split("'shape':").nth(1)?.split(')').next()?.trim().trim_start_matches('(');
-    let dims: Vec<usize> = shape.split(',').filter_map(|d| d.trim().parse().ok()).collect();
+    let shape = header
+        .split("'shape':")
+        .nth(1)?
+        .split(')')
+        .next()?
+        .trim()
+        .trim_start_matches('(');
+    let dims: Vec<usize> = shape
+        .split(',')
+        .filter_map(|d| d.trim().parse().ok())
+        .collect();
     let planes = if dims.len() == 3 { dims[0] } else { 1 };
     Some((at + hlen, f64s, planes))
 }

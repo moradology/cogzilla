@@ -6,14 +6,14 @@
 use cogzilla_zonal::PolygonMaskCrsExt;
 use std::sync::Arc;
 
+#[cfg(feature = "zonal")]
+use crate::PolygonMask;
 use cogzilla_kernel::ColorFormula;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::ComplexMode;
 use cogzilla_zarr::{
     ArrayMeta, SelectedVariable, ZarrError, ZarrGeo, ZarrHierarchy, ZarrStore, select_variable,
 };
-#[cfg(feature = "zonal")]
-use crate::PolygonMask;
 use serde_json::{Value, json};
 
 use crate::algorithms::{DemParams, lookup_algorithm};
@@ -98,13 +98,14 @@ pub fn build_zarr_render_spec(p: ZarrRenderSpecParams<'_>) -> Result<ZarrRenderS
         Some(j) => crate::plan::dims::parse_custom_colormap(
             j,
             p.has_rescale,
-            crate::plan::dims::colormap_json_kind(p.colormap_type_linear, cogzilla_kernel::ColormapSpace::Srgb),
+            crate::plan::dims::colormap_json_kind(
+                p.colormap_type_linear,
+                cogzilla_kernel::ColormapSpace::Srgb,
+            ),
         )
-        .map_err(
-            |e| ZarrError::InvalidSelection {
-                detail: format!("invalid colormap JSON: {e}"),
-            },
-        )?,
+        .map_err(|e| ZarrError::InvalidSelection {
+            detail: format!("invalid colormap JSON: {e}"),
+        })?,
         None => None,
     };
     let color_formula = match p.color_formula {
@@ -166,14 +167,11 @@ pub fn compile_zarr_pointwise_expressions(
     }
     let mut out = Vec::with_capacity(parts.len());
     for part in parts {
-        let prog = crate::algorithm_math::compile_expr_or_preset(
-            part,
-            crate::ExprProgram::MAX_OPS,
-            &[],
-        )
-        .map_err(|e| ZarrError::InvalidSelection {
-            detail: e.to_string(),
-        })?;
+        let prog =
+            crate::algorithm_math::compile_expr_or_preset(part, crate::ExprProgram::MAX_OPS, &[])
+                .map_err(|e| ZarrError::InvalidSelection {
+                detail: e.to_string(),
+            })?;
         if prog.halo_pixels() > 0 {
             return Err(ZarrError::InvalidSelection {
                 detail: format!(
@@ -184,7 +182,11 @@ pub fn compile_zarr_pointwise_expressions(
         }
         for &b in &prog.used_bands {
             if b == 0 || usize::from(b) > available_bands {
-                let noun = if available_bands == 1 { "band" } else { "bands" };
+                let noun = if available_bands == 1 {
+                    "band"
+                } else {
+                    "bands"
+                };
                 return Err(ZarrError::InvalidSelection {
                     detail: format!(
                         "expression references b{b} but query only has {available_bands} {noun}"
@@ -201,11 +203,9 @@ pub fn compile_zarr_pointwise_expressions(
 pub fn zarr_expression_max_band(raw_expr: &str) -> u16 {
     let mut max_b = 1u16;
     for part in crate::algorithm_math::expression_parts(raw_expr) {
-        if let Ok(prog) = crate::algorithm_math::compile_expr_or_preset(
-            part,
-            crate::ExprProgram::MAX_OPS,
-            &[],
-        ) {
+        if let Ok(prog) =
+            crate::algorithm_math::compile_expr_or_preset(part, crate::ExprProgram::MAX_OPS, &[])
+        {
             for &b in &prog.used_bands {
                 max_b = max_b.max(b);
             }
@@ -316,10 +316,11 @@ pub fn resolve_zarr_bbox_request(
     }
     let (minx, miny, mut maxx, maxy) = (parts[0], parts[1], parts[2], parts[3]);
     let coord_epsg = coord_crs_epsg.unwrap_or(4326);
-    let coord_crs = CrsModel::from_epsg(u32::from(coord_epsg)).map_err(|e| ZarrError::UnsupportedCrs {
-        crs: format!("EPSG:{coord_epsg}"),
-        detail: e.to_string(),
-    })?;
+    let coord_crs =
+        CrsModel::from_epsg(u32::from(coord_epsg)).map_err(|e| ZarrError::UnsupportedCrs {
+            crs: format!("EPSG:{coord_epsg}"),
+            detail: e.to_string(),
+        })?;
     if coord_crs.is_geographic() && minx > maxx {
         maxx += 360.0;
     }
@@ -354,18 +355,21 @@ pub fn resolve_zarr_contours_bounds(
     dst_crs_epsg: Option<u16>,
 ) -> Result<(CrsModel, u16, [f64; 4]), ZarrError> {
     let dst_epsg = dst_crs_epsg.unwrap_or(4326);
-    let dst_crs = CrsModel::from_epsg(u32::from(dst_epsg)).map_err(|e| ZarrError::UnsupportedCrs {
-        crs: format!("EPSG:{dst_epsg}"),
-        detail: e.to_string(),
-    })?;
+    let dst_crs =
+        CrsModel::from_epsg(u32::from(dst_epsg)).map_err(|e| ZarrError::UnsupportedCrs {
+            crs: format!("EPSG:{dst_epsg}"),
+            detail: e.to_string(),
+        })?;
     let dst_bounds = if let Some(mut raw_bbox) = bbox_param {
         let (in_crs, in_epsg) = match bbox_crs {
             Some((c, e)) => (c.clone(), *e),
             None => match coord_crs_epsg {
                 Some(code) => (
-                    CrsModel::from_epsg(u32::from(code)).map_err(|e| ZarrError::UnsupportedCrs {
-                        crs: format!("EPSG:{code}"),
-                        detail: e.to_string(),
+                    CrsModel::from_epsg(u32::from(code)).map_err(|e| {
+                        ZarrError::UnsupportedCrs {
+                            crs: format!("EPSG:{code}"),
+                            detail: e.to_string(),
+                        }
                     })?,
                     code,
                 ),
@@ -410,10 +414,11 @@ pub fn resolve_zarr_feature_bounds(
     dst_crs_epsg: Option<u16>,
 ) -> Result<(CrsModel, u16, [f64; 4]), ZarrError> {
     let dst_epsg = dst_crs_epsg.or(coord_crs_epsg).unwrap_or(4326);
-    let dst_crs = CrsModel::from_epsg(u32::from(dst_epsg)).map_err(|e| ZarrError::UnsupportedCrs {
-        crs: format!("EPSG:{dst_epsg}"),
-        detail: e.to_string(),
-    })?;
+    let dst_crs =
+        CrsModel::from_epsg(u32::from(dst_epsg)).map_err(|e| ZarrError::UnsupportedCrs {
+            crs: format!("EPSG:{dst_epsg}"),
+            detail: e.to_string(),
+        })?;
     let dst_bounds = if coord_crs_epsg == Some(dst_epsg) {
         mask.raw_bbox
     } else if dst_crs.is_wgs84_degrees() {
@@ -500,8 +505,7 @@ pub async fn resolve_zarr_profile_target<'a, Z: ZarrStore>(
                 base_geo: &out.geo,
                 ds_m: d,
             })
-        && let Ok(lvl_var) =
-            select_variable(hierarchy, Some(&lvl.group_path), Some(&lvl.variable))
+        && let Ok(lvl_var) = select_variable(hierarchy, Some(&lvl.group_path), Some(&lvl.variable))
         && let Ok(lvl_group) = hierarchy.group(Some(&lvl.group_path))
         && let Ok(lvl_geo) = caches
             .resolve_geo_cached(&crate::zarr::cache::ZarrGeoResolveParams {

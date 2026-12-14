@@ -57,9 +57,8 @@ pub fn dataset_native_crs_and_bounds_with_ortho<S: CogBlockStore>(
 /// along the 4 edges plus an interior lattice so curved/limited-domain projections (e.g. UTM,
 /// NZTM, LAEA on global COGs) preserve their full projected envelope.
 pub fn reproject_wgs84_bounds(wgs84: [f64; 4], dst: &CrsModel) -> Result<[f64; 4], TilerError> {
-    project_wgs84_bounds(wgs84, dst).ok_or_else(|| {
-        TilerError::BadRequest("bounds could not be projected to target CRS".into())
-    })
+    project_wgs84_bounds(wgs84, dst)
+        .ok_or_else(|| TilerError::BadRequest("bounds could not be projected to target CRS".into()))
 }
 
 /// Shared core of [`reproject_wgs84_bounds`]; `None` when the envelope cannot be projected.
@@ -87,7 +86,11 @@ pub(crate) fn project_wgs84_bounds(wgs84: [f64; 4], dst: &CrsModel) -> Option<[f
     let mut acc = EdgeBoundsAcc::new(f64::INFINITY);
     for (west, east) in span.parts() {
         if matches!(dst.projection(), Projection::PolarStereographic(_)) {
-            let [x0, y0, x1, y1] = CrsModel::WGS84.transformer_to(dst).bounds(cogzilla_proj::Bounds::from_array([west, s, east, n])).ok().map(cogzilla_proj::Bounds::to_array)?;
+            let [x0, y0, x1, y1] = CrsModel::WGS84
+                .transformer_to(dst)
+                .bounds(cogzilla_proj::Bounds::from_array([west, s, east, n]))
+                .ok()
+                .map(cogzilla_proj::Bounds::to_array)?;
             acc.push_point(Some((x0, y0)));
             acc.push_point(Some((x1, y1)));
             continue;
@@ -97,7 +100,10 @@ pub(crate) fn project_wgs84_bounds(wgs84: [f64; 4], dst: &CrsModel) -> Option<[f
         acc.walk_edges(width, height, 16, project);
         for iy in 1..8 {
             for ix in 1..8 {
-                acc.push_point(project(width * (f64::from(ix) / 8.0), height * (f64::from(iy) / 8.0)));
+                acc.push_point(project(
+                    width * (f64::from(ix) / 8.0),
+                    height * (f64::from(iy) / 8.0),
+                ));
             }
         }
     }
@@ -105,10 +111,7 @@ pub(crate) fn project_wgs84_bounds(wgs84: [f64; 4], dst: &CrsModel) -> Option<[f
 }
 
 /// Validate a render rectangle, unwrapping geographic longitudes from the requested west.
-pub fn normalize_render_bbox(
-    bbox: [f64; 4],
-    dst_crs: &CrsModel,
-) -> Result<[f64; 4], TilerError> {
+pub fn normalize_render_bbox(bbox: [f64; 4], dst_crs: &CrsModel) -> Result<[f64; 4], TilerError> {
     cogzilla_tms::geobox::normalize_bbox(bbox, dst_crs)
         .map_err(|_| TilerError::invalid_bbox(format!("{bbox:?}")))
 }
@@ -128,7 +131,11 @@ pub fn cog_standard_epsg(gk: &cogzilla_tiff::GeoKeys) -> Option<u16> {
     if gk.geographic_type == Some(4326) && gk.vertical_type == Some(4979) {
         return Some(4979);
     }
-    Some(gk.geographic_type.filter(|&c| c > 0 && c != 32767).unwrap_or(4326))
+    Some(
+        gk.geographic_type
+            .filter(|&c| c > 0 && c != 32767)
+            .unwrap_or(4326),
+    )
 }
 
 /// Return the COG's native `(standard_epsg_opt, [minx, miny, maxx, maxy])` in its own CRS.
@@ -144,9 +151,15 @@ pub fn cog_native_epsg_and_bounds(cog: &cogzilla_io::OpenedCog) -> (Option<u16>,
         full.pixel_to_crs.forward(w, h),
     ];
     let min_x = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
-    let max_x = corners.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
+    let max_x = corners
+        .iter()
+        .map(|c| c.0)
+        .fold(f64::NEG_INFINITY, f64::max);
     let min_y = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
-    let max_y = corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
+    let max_y = corners
+        .iter()
+        .map(|c| c.1)
+        .fold(f64::NEG_INFINITY, f64::max);
     (epsg, [min_x, min_y, max_x, max_y])
 }
 
@@ -195,10 +208,7 @@ pub fn coord_to_lonlat(
     Ok((norm_lon, lat))
 }
 
-pub fn bbox_to_wgs84(
-    bbox: [f64; 4],
-    coord_crs: Option<&CrsModel>,
-) -> Result<[f64; 4], TilerError> {
+pub fn bbox_to_wgs84(bbox: [f64; 4], coord_crs: Option<&CrsModel>) -> Result<[f64; 4], TilerError> {
     let Some(crs) = coord_crs else {
         return Ok(bbox);
     };
@@ -206,9 +216,16 @@ pub fn bbox_to_wgs84(
         return Ok(bbox);
     }
     if matches!(crs.projection(), Projection::Mollweide(_)) {
-        return crs.transformer_to(&cogzilla_proj::CrsModel::WGS84).bounds(cogzilla_proj::Bounds::from_array(bbox)).ok().map(cogzilla_proj::Bounds::to_array).ok_or_else(|| {
-            TilerError::NotFound(format!("bbox {bbox:?} is outside Mollweide projection domain"))
-        });
+        return crs
+            .transformer_to(&cogzilla_proj::CrsModel::WGS84)
+            .bounds(cogzilla_proj::Bounds::from_array(bbox))
+            .ok()
+            .map(cogzilla_proj::Bounds::to_array)
+            .ok_or_else(|| {
+                TilerError::NotFound(format!(
+                    "bbox {bbox:?} is outside Mollweide projection domain"
+                ))
+            });
     }
     unproject_bbox_to_wgs84(bbox, crs).ok_or_else(|| {
         TilerError::BadRequest("bbox coordinates could not be transformed to WGS84".into())
@@ -278,12 +295,7 @@ pub(crate) fn unproject_bbox_to_wgs84(bbox: [f64; 4], crs: &CrsModel) -> Option<
         let (by0, by1) = (y0.min(y1), y0.max(y1));
         for pole_lat in [90.0_f64, -90.0_f64] {
             let (px, py) = crs.from_lonlat_deg(0.0, pole_lat);
-            if px.is_finite()
-                && py.is_finite()
-                && px >= bx0
-                && px <= bx1
-                && py >= by0
-                && py <= by1
+            if px.is_finite() && py.is_finite() && px >= bx0 && px <= bx1 && py >= by0 && py <= by1
             {
                 min_lon = -180.0;
                 max_lon = 180.0;
@@ -446,7 +458,12 @@ pub fn tile_intersects_cog_with_ortho<S: CogBlockStore>(
                 CrsModel::WEB_MERCATOR => {
                     let (lon0, lat0) = mercator_to_lonlat_deg(tb[0], tb[1]);
                     let (lon1, lat1) = mercator_to_lonlat_deg(tb[2], tb[3]);
-                    let tw = [lon0.min(lon1), lat0.min(lat1), lon0.max(lon1), lat0.max(lat1)];
+                    let tw = [
+                        lon0.min(lon1),
+                        lat0.min(lat1),
+                        lon0.max(lon1),
+                        lat0.max(lat1),
+                    ];
                     if !wgs84_bboxes_intersect(tw, [cw, cs, ce, cn]) {
                         return Ok(false);
                     }
@@ -484,13 +501,23 @@ pub fn tile_intersects_cog_with_ortho<S: CogBlockStore>(
         let (lon0, lat0) = mercator_to_lonlat_deg(tb[0], tb[1]);
         let (lon1, lat1) = mercator_to_lonlat_deg(tb[2], tb[3]);
         if !wgs84_bboxes_intersect(
-            [lon0.min(lon1), lat0.min(lat1), lon0.max(lon1), lat0.max(lat1)],
+            [
+                lon0.min(lon1),
+                lat0.min(lat1),
+                lon0.max(lon1),
+                lat0.max(lat1),
+            ],
             [cw, cs, ce, cn],
         ) {
             return Ok(false);
         }
     }
-    Ok(tile_box_intersects_cog(&crs, full, &CrsModel::WEB_MERCATOR, tb))
+    Ok(tile_box_intersects_cog(
+        &crs,
+        full,
+        &CrsModel::WEB_MERCATOR,
+        tb,
+    ))
 }
 
 /// Compute the unrounded float native pixel dimensions `(w_f, h_f)` for a bounding box against
@@ -502,19 +529,19 @@ pub fn native_bbox_dims_in_crs_f64(
     wgs_bbox: [f64; 4],
     dst_bbox: [f64; 4],
 ) -> (f64, f64) {
-    let dx = if dst_bbox[2] < dst_bbox[0]
-        && dst_bbox[0].abs() <= 180.0
-        && dst_bbox[2].abs() <= 180.0
-    {
-        (dst_bbox[2] + 360.0) - dst_bbox[0]
-    } else {
-        (dst_bbox[2] - dst_bbox[0]).abs()
-    };
+    let dx =
+        if dst_bbox[2] < dst_bbox[0] && dst_bbox[0].abs() <= 180.0 && dst_bbox[2].abs() <= 180.0 {
+            (dst_bbox[2] + 360.0) - dst_bbox[0]
+        } else {
+            (dst_bbox[2] - dst_bbox[0]).abs()
+        };
     let dy = (dst_bbox[3] - dst_bbox[1]).abs();
 
     if dx > 1e-12 && dy > 1e-12 && ifd.width > 0 && ifd.height > 0 && ifd.gcp_poly.is_none() {
         let (sx0, sy0) = ifd.pixel_to_crs.forward(0.0, 0.0);
-        let (sx1, sy1) = ifd.pixel_to_crs.forward(ifd.width as f64, ifd.height as f64);
+        let (sx1, sy1) = ifd
+            .pixel_to_crs
+            .forward(ifd.width as f64, ifd.height as f64);
         let both_geographic = src_crs.is_geographic() && dst_crs.is_geographic();
         if both_geographic {
             let w_res = ifd.pixel_to_crs.a.hypot(ifd.pixel_to_crs.d);
@@ -691,10 +718,15 @@ impl PixelFootprint {
             let (dx, dy) = if src == dst {
                 (dx, dy)
             } else {
-                let project = |x, y| dst_to_src_crs(dst, src, cogzilla_proj::LonDomain::Unwrapped, x, y);
+                let project =
+                    |x, y| dst_to_src_crs(dst, src, cogzilla_proj::LonDomain::Unwrapped, x, y);
                 let (sx, sy) = project(x, y);
                 let (ex, ey) = project(x + dx, y + dy);
-                let ex = if src.is_geographic() { cogzilla_proj::unwrap_lon_near(ex, sx) } else { ex };
+                let ex = if src.is_geographic() {
+                    cogzilla_proj::unwrap_lon_near(ex, sx)
+                } else {
+                    ex
+                };
                 (ex - sx, ey - sy)
             };
             let a = &ifd.crs_to_pixel;
@@ -702,11 +734,17 @@ impl PixelFootprint {
         };
         let col = basis(dx, 0.0);
         let row = basis(0.0, -dy);
-        [col.0, col.1, row.0, row.1].iter().all(|v| v.is_finite()).then_some(Self { col, row })
+        [col.0, col.1, row.0, row.1]
+            .iter()
+            .all(|v| v.is_finite())
+            .then_some(Self { col, row })
     }
 
     pub(crate) fn extent(self) -> (f64, f64) {
-        (self.col.0.abs() + self.row.0.abs(), self.col.1.abs() + self.row.1.abs())
+        (
+            self.col.0.abs() + self.row.0.abs(),
+            self.col.1.abs() + self.row.1.abs(),
+        )
     }
 
     pub(crate) fn oblique(self) -> bool {
@@ -722,13 +760,21 @@ impl PixelFootprint {
         let (sx, sy) = self.extent();
         let cols = footprint_cells(u, sx, src.ifd_w());
         let rows = footprint_cells(v, sy, src.ifd_h());
-        let corners = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)]
-            .map(|(x, y)| [x * self.col.0 + y * self.row.0, x * self.col.1 + y * self.row.1]);
+        let corners = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(x, y)| {
+            [
+                x * self.col.0 + y * self.row.0,
+                x * self.col.1 + y * self.row.1,
+            ]
+        });
         rows.flat_map(move |row| {
             cols.clone().filter_map(move |col| {
                 // Clip in cell-local coordinates to avoid cancellation at large raster offsets.
-                let ring =
-                    corners.map(|[x, y]| [x + (u - f64::from(col)) + 0.5, y + (v - f64::from(row)) + 0.5]);
+                let ring = corners.map(|[x, y]| {
+                    [
+                        x + (u - f64::from(col)) + 0.5,
+                        y + (v - f64::from(row)) + 0.5,
+                    ]
+                });
                 let area = unit_square_overlap_area(&ring);
                 (area > 0.0).then_some((col, row, area))
             })
@@ -772,10 +818,18 @@ impl PixelFootprint {
             Average | Rms => {
                 let (mut total, mut weight) = (0.0_f64, 0.0);
                 for (v, a) in samples {
-                    total = if mode == Rms { total.hypot(v * a.sqrt()) } else { total + v * a };
+                    total = if mode == Rms {
+                        total.hypot(v * a.sqrt())
+                    } else {
+                        total + v * a
+                    };
                     weight += a;
                 }
-                if mode == Rms { total / weight.sqrt() } else { total / weight }
+                if mode == Rms {
+                    total / weight.sqrt()
+                } else {
+                    total / weight
+                }
             }
             Mode => {
                 let mut bins: Vec<(f64, f64)> = Vec::new();
@@ -786,7 +840,9 @@ impl PixelFootprint {
                         bins.push((v, a));
                     }
                 }
-                bins.into_iter().reduce(|a, b| if b.1 > a.1 { b } else { a }).map_or(f64::NAN, |bin| bin.0)
+                bins.into_iter()
+                    .reduce(|a, b| if b.1 > a.1 { b } else { a })
+                    .map_or(f64::NAN, |bin| bin.0)
             }
             Med | Q1 | Q3 => {
                 let mut values: Vec<_> = samples.map(|s| s.0).collect();
@@ -800,7 +856,11 @@ impl PixelFootprint {
                 };
                 let pos = q * (values.len() - 1) as f64;
                 let (lo, hi) = (values[pos.floor() as usize], values[pos.ceil() as usize]);
-                if lo == hi { lo } else { lo * (1.0 - pos.fract()) + hi * pos.fract() }
+                if lo == hi {
+                    lo
+                } else {
+                    lo * (1.0 - pos.fract()) + hi * pos.fract()
+                }
             }
             _ => unreachable!("point kernel used with an area footprint"),
         }
@@ -896,7 +956,10 @@ fn unit_square_overlap_area(ring: &[[f64; 2]]) -> f64 {
 #[cfg(not(feature = "vector"))]
 fn unit_square_overlap_area(ring: &[[f64; 2]]) -> f64 {
     let mut poly: Vec<[f64; 2]> = ring.to_vec();
-    let clip_axis = |pts: &[[f64; 2]], inside: &dyn Fn([f64; 2]) -> bool, intersect: &dyn Fn([f64; 2], [f64; 2]) -> [f64; 2]| -> Vec<[f64; 2]> {
+    let clip_axis = |pts: &[[f64; 2]],
+                     inside: &dyn Fn([f64; 2]) -> bool,
+                     intersect: &dyn Fn([f64; 2], [f64; 2]) -> [f64; 2]|
+     -> Vec<[f64; 2]> {
         if pts.is_empty() {
             return Vec::new();
         }
@@ -918,11 +981,20 @@ fn unit_square_overlap_area(ring: &[[f64; 2]]) -> f64 {
         }
         out
     };
-    let lerp = |a: [f64; 2], b: [f64; 2], t: f64| [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
-    poly = clip_axis(&poly, &|p| p[0] >= 0.0, &|a, b| lerp(a, b, (0.0 - a[0]) / (b[0] - a[0])));
-    poly = clip_axis(&poly, &|p| p[0] <= 1.0, &|a, b| lerp(a, b, (1.0 - a[0]) / (b[0] - a[0])));
-    poly = clip_axis(&poly, &|p| p[1] >= 0.0, &|a, b| lerp(a, b, (0.0 - a[1]) / (b[1] - a[1])));
-    poly = clip_axis(&poly, &|p| p[1] <= 1.0, &|a, b| lerp(a, b, (1.0 - a[1]) / (b[1] - a[1])));
+    let lerp =
+        |a: [f64; 2], b: [f64; 2], t: f64| [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+    poly = clip_axis(&poly, &|p| p[0] >= 0.0, &|a, b| {
+        lerp(a, b, (0.0 - a[0]) / (b[0] - a[0]))
+    });
+    poly = clip_axis(&poly, &|p| p[0] <= 1.0, &|a, b| {
+        lerp(a, b, (1.0 - a[0]) / (b[0] - a[0]))
+    });
+    poly = clip_axis(&poly, &|p| p[1] >= 0.0, &|a, b| {
+        lerp(a, b, (0.0 - a[1]) / (b[1] - a[1]))
+    });
+    poly = clip_axis(&poly, &|p| p[1] <= 1.0, &|a, b| {
+        lerp(a, b, (1.0 - a[1]) / (b[1] - a[1]))
+    });
     if poly.len() < 3 {
         return 0.0;
     }

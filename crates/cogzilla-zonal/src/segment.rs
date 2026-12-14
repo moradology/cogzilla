@@ -177,4 +177,3 @@ pub fn visit_segment_cells(
         entry = exit;
     }
 }
-

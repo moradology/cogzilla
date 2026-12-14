@@ -6,7 +6,6 @@ use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::DemAlgorithm;
 use cogzilla_raster::SpeckleAlgorithm;
 
-
 use crate::stac::{StacAssetMeta, StacItem};
 
 fn make_f32_cog(
@@ -136,7 +135,10 @@ async fn query_cog_point_json_in_bounds_oob_nan_and_nodata() {
     let err_nan = query_cog_point_json(&ctx, &cog, f64::NAN, 40.5, false, None, &ortho)
         .await
         .expect_err("NaN lon should fail");
-    assert!(matches!(err_nan, TilerError::NotFound(_)), "got {err_nan:?}");
+    assert!(
+        matches!(err_nan, TilerError::NotFound(_)),
+        "got {err_nan:?}"
+    );
 
     // nodata_override masks matching value to null
     let masked = query_cog_point_json(&ctx, &cog, -9.5, 40.5, false, Some(42.0), &ortho)
@@ -166,7 +168,10 @@ async fn fanout_stac_point_queries_preserves_order_and_footprint_modes() {
     // Overlap point (0.75, 0.5) hits both in order [a, b]
     let both = fanout_stac_point_queries(
         &ctx,
-        vec![NativeStacAsset::Cog(Arc::clone(&cog_a)), NativeStacAsset::Cog(Arc::clone(&cog_b))],
+        vec![
+            NativeStacAsset::Cog(Arc::clone(&cog_a)),
+            NativeStacAsset::Cog(Arc::clone(&cog_b)),
+        ],
         (0.75, 0.5),
         (0.75, 0.5),
         false,
@@ -184,7 +189,10 @@ async fn fanout_stac_point_queries_preserves_order_and_footprint_modes() {
     // Union tolerates missing asset B and returns [Some, None]
     let union_res = fanout_stac_point_queries(
         &ctx,
-        vec![NativeStacAsset::Cog(Arc::clone(&cog_a)), NativeStacAsset::Cog(Arc::clone(&cog_b))],
+        vec![
+            NativeStacAsset::Cog(Arc::clone(&cog_a)),
+            NativeStacAsset::Cog(Arc::clone(&cog_b)),
+        ],
         (0.25, 0.5),
         (0.25, 0.5),
         false,
@@ -200,7 +208,10 @@ async fn fanout_stac_point_queries_preserves_order_and_footprint_modes() {
     // Intersection fails on partial miss
     let inter_err = fanout_stac_point_queries(
         &ctx,
-        vec![NativeStacAsset::Cog(Arc::clone(&cog_a)), NativeStacAsset::Cog(Arc::clone(&cog_b))],
+        vec![
+            NativeStacAsset::Cog(Arc::clone(&cog_a)),
+            NativeStacAsset::Cog(Arc::clone(&cog_b)),
+        ],
         (0.25, 0.5),
         (0.25, 0.5),
         false,
@@ -251,7 +262,10 @@ async fn fanout_per_asset_stats_native_handles_bidx_expr_and_spatial_rejection()
     // Asset A selects band 2; Asset B evaluates expression b1 * 4
     let res = fanout_per_asset_stats_native(
         &ctx,
-        vec![NativeStacAsset::Cog(Arc::clone(&cog_a)), NativeStacAsset::Cog(Arc::clone(&cog_b))],
+        vec![
+            NativeStacAsset::Cog(Arc::clone(&cog_a)),
+            NativeStacAsset::Cog(Arc::clone(&cog_b)),
+        ],
         &[(None, Some(vec![2])), (Some("b1 * 4".into()), None)],
         &opts,
         64,
@@ -288,7 +302,10 @@ async fn fanout_per_asset_stats_native_handles_bidx_expr_and_spatial_rejection()
     )
     .await
     .expect_err("spatial expr should be rejected");
-    assert!(matches!(spatial_err, TilerError::BadRequest(_)), "got {spatial_err:?}");
+    assert!(
+        matches!(spatial_err, TilerError::BadRequest(_)),
+        "got {spatial_err:?}"
+    );
 
     // Syntax error rejected with BadRequest
     let syntax_err = fanout_per_asset_stats_native(
@@ -350,22 +367,62 @@ async fn asset_and_epoch_tile_intersection_checks() {
     let slot_epochs = [1usize, 2usize];
     let refs = [1usize, 2usize];
 
-    assert!(check_epochs_intersect_tile_native(
-        &ctx, &assets, &slot_epochs, &refs, EpochFootprintMode::Union, &hit_only_1
-    ).unwrap());
-    assert!(!check_epochs_intersect_tile_native(
-        &ctx, &assets, &slot_epochs, &refs, EpochFootprintMode::Intersection, &hit_only_1
-    ).unwrap());
-    assert!(check_epochs_intersect_tile_native(
-        &ctx, &assets, &slot_epochs, &refs, EpochFootprintMode::Intersection, &hit_both
-    ).unwrap());
-    assert!(!check_epochs_intersect_tile_native(
-        &ctx, &assets, &slot_epochs, &refs, EpochFootprintMode::Union, &hit_none
-    ).unwrap());
+    assert!(
+        check_epochs_intersect_tile_native(
+            &ctx,
+            &assets,
+            &slot_epochs,
+            &refs,
+            EpochFootprintMode::Union,
+            &hit_only_1
+        )
+        .unwrap()
+    );
+    assert!(
+        !check_epochs_intersect_tile_native(
+            &ctx,
+            &assets,
+            &slot_epochs,
+            &refs,
+            EpochFootprintMode::Intersection,
+            &hit_only_1
+        )
+        .unwrap()
+    );
+    assert!(
+        check_epochs_intersect_tile_native(
+            &ctx,
+            &assets,
+            &slot_epochs,
+            &refs,
+            EpochFootprintMode::Intersection,
+            &hit_both
+        )
+        .unwrap()
+    );
+    assert!(
+        !check_epochs_intersect_tile_native(
+            &ctx,
+            &assets,
+            &slot_epochs,
+            &refs,
+            EpochFootprintMode::Union,
+            &hit_none
+        )
+        .unwrap()
+    );
     // Empty referenced_epochs cannot satisfy Intersection
-    assert!(!check_epochs_intersect_tile_native(
-        &ctx, &assets, &slot_epochs, &[], EpochFootprintMode::Intersection, &hit_both
-    ).unwrap());
+    assert!(
+        !check_epochs_intersect_tile_native(
+            &ctx,
+            &assets,
+            &slot_epochs,
+            &[],
+            EpochFootprintMode::Intersection,
+            &hit_both
+        )
+        .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -385,8 +442,14 @@ async fn eval_compiled_expr_stats_native_fast_and_general_paths() {
 
     // Fast native-preview path (native_preview=true, slot_bands=None)
     let compiled_fast = vec![
-        ("sum".to_string(), ExprProgram::compile("b1 + b2").expect("compile")),
-        ("diff".to_string(), ExprProgram::compile("b2 - b1").expect("compile")),
+        (
+            "sum".to_string(),
+            ExprProgram::compile("b1 + b2").expect("compile"),
+        ),
+        (
+            "diff".to_string(),
+            ExprProgram::compile("b2 - b1").expect("compile"),
+        ),
     ];
     let fast = eval_compiled_expr_stats_native(
         &ctx,
@@ -443,7 +506,9 @@ async fn eval_post_dem_polygon_stats_native_empty_fast_and_fallback() {
     // Linear ramp along x so slope is strictly positive and deterministic
     store.insert(
         uri,
-        make_f32_cog(1, 16, 16, bbox, 4326, |_, x, y| (x as f32) * 100.0 + (y as f32) * 50.0),
+        make_f32_cog(1, 16, 16, bbox, 4326, |_, x, y| {
+            (x as f32) * 100.0 + (y as f32) * 50.0
+        }),
     );
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let cog = ctx.open_cog(uri).await.expect("open dem");
@@ -648,8 +713,14 @@ async fn union_native_assets_bounds_and_compute_epochs_wgs84_bounds() {
     let store = MemoryByteStore::new();
     let uri_1 = "mem://stac_server_ops_bounds_1.tif";
     let uri_2 = "mem://stac_server_ops_bounds_2.tif";
-    store.insert(uri_1, make_f32_cog(1, 8, 8, [0.0, 10.0, 2.0, 12.0], 4326, |_, _, _| 1.0));
-    store.insert(uri_2, make_f32_cog(1, 8, 8, [1.0, 11.0, 4.0, 15.0], 4326, |_, _, _| 2.0));
+    store.insert(
+        uri_1,
+        make_f32_cog(1, 8, 8, [0.0, 10.0, 2.0, 12.0], 4326, |_, _, _| 1.0),
+    );
+    store.insert(
+        uri_2,
+        make_f32_cog(1, 8, 8, [1.0, 11.0, 4.0, 15.0], 4326, |_, _, _| 2.0),
+    );
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let a1 = NativeStacAsset::Cog(ctx.open_cog(uri_1).await.expect("open 1"));
     let a2 = NativeStacAsset::Cog(ctx.open_cog(uri_2).await.expect("open 2"));
@@ -745,7 +816,12 @@ async fn union_native_assets_bounds_and_compute_epochs_wgs84_bounds() {
     let inter = compute_epochs_wgs84_bounds_native(
         &ctx,
         &[Arc::clone(&ep1), Arc::clone(&ep2)],
-        Some((&pre_assets, &slot_epochs, &refs, EpochFootprintMode::Intersection)),
+        Some((
+            &pre_assets,
+            &slot_epochs,
+            &refs,
+            EpochFootprintMode::Intersection,
+        )),
         &[],
         &[],
         &[],
@@ -780,9 +856,15 @@ async fn strict_vs_preview_bounds_union_error_and_partial_success() {
     let store = MemoryByteStore::new();
     let good_uri = "mem://stac_server_ops_bounds_good.tif";
     let bad_uri = "mem://stac_server_ops_bounds_bad_crs.tif";
-    store.insert(good_uri, make_f32_cog(1, 8, 8, [2.0, 10.0, 5.0, 14.0], 4326, |_, _, _| 1.0));
+    store.insert(
+        good_uri,
+        make_f32_cog(1, 8, 8, [2.0, 10.0, 5.0, 14.0], 4326, |_, _, _| 1.0),
+    );
     // Unsupported EPSG forces `wgs84_bounds_with_ortho` to return `Err`.
-    store.insert(bad_uri, make_f32_cog(1, 8, 8, [0.0, 0.0, 1.0, 1.0], 65535, |_, _, _| 1.0));
+    store.insert(
+        bad_uri,
+        make_f32_cog(1, 8, 8, [0.0, 0.0, 1.0, 1.0], 65535, |_, _, _| 1.0),
+    );
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let good = NativeStacAsset::Cog(ctx.open_cog(good_uri).await.expect("open good"));
     let bad = NativeStacAsset::Cog(ctx.open_cog(bad_uri).await.expect("open bad"));
@@ -807,8 +889,12 @@ async fn strict_vs_preview_bounds_union_error_and_partial_success() {
     assert_eq!(non_finite.finish(), None);
     let calls = AtomicUsize::new(0);
     let prog = ExprProgram::compile("b1 + 1").expect("compile");
-    let _ = build_expr_stats_style(prog.clone(), false, &|_| { calls.fetch_add(1, Ordering::SeqCst); });
+    let _ = build_expr_stats_style(prog.clone(), false, &|_| {
+        calls.fetch_add(1, Ordering::SeqCst);
+    });
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    let _ = build_expr_stats_style(prog, true, &|_| { calls.fetch_add(1, Ordering::SeqCst); });
+    let _ = build_expr_stats_style(prog, true, &|_| {
+        calls.fetch_add(1, Ordering::SeqCst);
+    });
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

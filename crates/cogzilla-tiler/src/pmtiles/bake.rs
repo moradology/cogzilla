@@ -62,7 +62,11 @@ fn lon_intervals(bounds: [f64; 4]) -> (Vec<(f64, f64)>, (f64, f64)) {
     }
     let w0 = (w + 180.0).rem_euclid(360.0) - 180.0;
     let e0 = w0 + (e - w);
-    let lons = if e0 <= 180.0 { vec![(w0, e0)] } else { vec![(w0, 180.0), (-180.0, e0 - 360.0)] };
+    let lons = if e0 <= 180.0 {
+        vec![(w0, e0)]
+    } else {
+        vec![(w0, 180.0), (-180.0, e0 - 360.0)]
+    };
     (lons, lat)
 }
 
@@ -89,7 +93,12 @@ struct HilbertTiles {
 
 impl HilbertTiles {
     fn new(z: u8, xs: Vec<(u32, u32)>, ys: (u32, u32)) -> Self {
-        Self { z, xs, ys, stack: vec![(0, 0, 1u32 << z)] }
+        Self {
+            z,
+            xs,
+            ys,
+            stack: vec![(0, 0, 1u32 << z)],
+        }
     }
 
     fn intersects(&self, x: u32, y: u32, size: u32) -> bool {
@@ -114,7 +123,8 @@ impl Iterator for HilbertTiles {
             let mut kids = [(x, y), (x + h, y), (x, y + h), (x + h, y + h)]
                 .map(|(cx, cy)| (zxy_to_tile_id(z, cx, cy).unwrap_or(u64::MAX), cx, cy));
             kids.sort_unstable_by_key(|k| std::cmp::Reverse(k.0));
-            self.stack.extend(kids.iter().map(|&(_, cx, cy)| (cx, cy, h)));
+            self.stack
+                .extend(kids.iter().map(|&(_, cx, cy)| (cx, cy, h)));
         }
         None
     }
@@ -123,15 +133,22 @@ impl Iterator for HilbertTiles {
 /// XYZ tiles intersecting `bounds` for zooms `min_zoom..=max_zoom`, in ascending `tile_id` order.
 ///
 /// Lazy, O(z) memory; longitudes outside `[-180, 180]` wrap across the antimeridian.
-pub fn bake_tiles(bounds: [f64; 4], min_zoom: u8, max_zoom: u8) -> impl Iterator<Item = (u64, TileCoord)> {
+pub fn bake_tiles(
+    bounds: [f64; 4],
+    min_zoom: u8,
+    max_zoom: u8,
+) -> impl Iterator<Item = (u64, TileCoord)> {
     let (lons, (s, nn)) = lon_intervals(bounds);
     (min_zoom..=max_zoom).flat_map(move |z| {
         let n = 1u64 << z;
         let last = (n - 1) as f64;
         let col = |lon: f64| ((lon + 180.0) / 360.0 * n as f64).clamp(0.0, last) as u32;
         let row = |lat: f64| {
-            let lat = lat.clamp(-WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_MAX_LAT).to_radians();
-            ((1.0 - lat.tan().asinh() / std::f64::consts::PI) / 2.0 * n as f64).clamp(0.0, last) as u32
+            let lat = lat
+                .clamp(-WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_MAX_LAT)
+                .to_radians();
+            ((1.0 - lat.tan().asinh() / std::f64::consts::PI) / 2.0 * n as f64).clamp(0.0, last)
+                as u32
         };
         let xs = lons.iter().map(|&(w, e)| (col(w), col(e))).collect();
         HilbertTiles::new(z, xs, (row(nn), row(s)))
@@ -164,14 +181,26 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Exclusively create a fresh hidden sibling of `output` (never opening an existing path or
 /// symlink) and register it for cleanup only once it is ours.
-fn create_unique_temp(output: &Path, name: &str, kind: &str, cleanup: &mut TempFiles) -> Result<(File, PathBuf), TilerError> {
+fn create_unique_temp(
+    output: &Path,
+    name: &str,
+    kind: &str,
+    cleanup: &mut TempFiles,
+) -> Result<(File, PathBuf), TilerError> {
     let pid = std::process::id();
     let mut last_err = None;
     for _ in 0..64 {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
         let path = output.with_file_name(format!(".{name}.{pid}.{seq}.{nanos:08x}.{kind}.tmp"));
-        match OpenOptions::new().read(true).write(true).create_new(true).open(&path) {
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
             Ok(f) => {
                 cleanup.0.push(path.clone());
                 return Ok((f, path));
@@ -180,14 +209,20 @@ fn create_unique_temp(output: &Path, name: &str, kind: &str, cleanup: &mut TempF
             Err(e) => return Err(fs_err(e)),
         }
     }
-    Err(fs_err(last_err.unwrap_or_else(|| std::io::Error::other("no unique temp path"))))
+    Err(fs_err(last_err.unwrap_or_else(|| {
+        std::io::Error::other("no unique temp path")
+    })))
 }
 
 /// Bake a WebMercatorQuad pyramid into `output`.
 ///
 /// `render` returns an interleaved RGBA8 square tile, or `None` when the tile has no coverage.
 /// Tiles whose alpha channel is all zero are omitted from the archive.
-pub async fn bake_pmtiles<F, Fut>(output: &Path, opts: &BakeOptions, render: F) -> Result<BakeSummary, TilerError>
+pub async fn bake_pmtiles<F, Fut>(
+    output: &Path,
+    opts: &BakeOptions,
+    render: F,
+) -> Result<BakeSummary, TilerError>
 where
     F: Fn(TileCoord) -> Fut,
     Fut: Future<Output = Result<Option<Vec<u8>>, TilerError>>,
@@ -211,7 +246,10 @@ where
     }
     let [w, s, e, n] = opts.bounds;
     if !(w < e && s < n) || opts.bounds.iter().any(|v| !v.is_finite()) {
-        return Err(TilerError::BadRequest(format!("invalid bake bounds {:?}", opts.bounds)));
+        return Err(TilerError::BadRequest(format!(
+            "invalid bake bounds {:?}",
+            opts.bounds
+        )));
     }
 
     let header_bounds = normalized_bounds(opts.bounds);
@@ -247,7 +285,9 @@ where
         .map(|(id, tile)| {
             let rendered = render(tile);
             async move {
-                let Some(rgba) = rendered.await? else { return Ok((id, None)) };
+                let Some(rgba) = rendered.await? else {
+                    return Ok((id, None));
+                };
                 tokio::task::spawn_blocking(move || encode_non_empty(&rgba, format))
                     .await
                     .map_err(|e| TilerError::Upstream(format!("tile encode task failed: {e}")))?
@@ -274,7 +314,11 @@ where
     let archive_bytes = file.metadata().map_err(fs_err)?.len();
     drop(file);
     fs::rename(&tmp_out, output).map_err(fs_err)?;
-    Ok(BakeSummary { tiles_rendered, tiles_written, archive_bytes })
+    Ok(BakeSummary {
+        tiles_rendered,
+        tiles_written,
+        archive_bytes,
+    })
 }
 
 /// Encode a square RGBA8 tile, or `None` when every pixel is fully transparent.

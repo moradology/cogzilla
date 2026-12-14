@@ -25,7 +25,11 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         };
         let fast_check = crate::plan::XyzFastPathCheck::from_plan(
             plan,
-            if npy && fmt == OutputFormat::Npy { OutputFormat::RawF32 } else { fmt },
+            if npy && fmt == OutputFormat::Npy {
+                OutputFormat::RawF32
+            } else {
+                fmt
+            },
             geobox.width,
             plan.nodata_override.is_some(),
             true,
@@ -71,7 +75,11 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             tile_size,
             style: &plan.style,
             resample: plan.resample,
-            format: if needs_rgba_post { OutputFormat::RawRgba } else { fmt },
+            format: if needs_rgba_post {
+                OutputFormat::RawRgba
+            } else {
+                fmt
+            },
             unscale: plan.unscale,
         };
         let (raw, failed_assets, path) = if with_report {
@@ -94,22 +102,36 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             (raw, Vec::new(), path)
         };
         let output = if !needs_rgba_post {
-            EncodedOutput { bytes: raw, content_type: raster_content_type(fmt), path }
+            EncodedOutput {
+                bytes: raw,
+                content_type: raster_content_type(fmt),
+                path,
+            }
         } else {
             let dim = tile_size as usize;
             let mut buf = Vec::new();
             let rgba = match plan.color_formula.as_ref() {
                 Some(cf) => {
                     buf.extend_from_slice(&raw);
-                    cf.apply_rgba(buf.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
+                    cf.apply_rgba(
+                        buf.as_chunks_mut::<4>().0,
+                        cogzilla_kernel::color_formula::Transparent::Skip,
+                    );
                     &buf[..]
                 }
                 None => &raw[..],
             };
             let bytes = crate::encode::encode_rgba_output(dim, dim, rgba, fmt, plan.return_mask);
-            EncodedOutput { bytes, content_type: raster_content_type(fmt), path }
+            EncodedOutput {
+                bytes,
+                content_type: raster_content_type(fmt),
+                path,
+            }
         };
-        Ok(MosaicRenderReport { output, failed_assets })
+        Ok(MosaicRenderReport {
+            output,
+            failed_assets,
+        })
     }
 
     /// Fast-path front-to-back WebMercator XYZ tile render over pre-resolved `scenes`.
@@ -168,10 +190,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             sort_by_datetime: self.query.sort_by_datetime,
             allow_coverage_pruning: false,
         };
-        let scenes = self
-            .catalog
-            .lookup_scenes_3857(&cq)
-            .await?;
+        let scenes = self.catalog.lookup_scenes_3857(&cq).await?;
 
         let mut out = Vec::new();
         let mut last_asset_err: Option<TilerError> = None;
@@ -279,7 +298,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         plan: &RenderPlan,
     ) -> Result<Option<MosaicRenderReport>, TilerError> {
         match scenes {
-            Some(scenes) => self.try_render_integer_selection_inner(scenes, grid, plan).await,
+            Some(scenes) => {
+                self.try_render_integer_selection_inner(scenes, grid, plan)
+                    .await
+            }
             None => {
                 // Check cheap eligibility before querying the catalog.
                 let method = self.query.pixel_selection;
@@ -303,7 +325,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     return Ok(None);
                 }
                 let (queried, _) = self.catalog_scene_hrefs(grid, false).await?;
-                self.try_render_integer_selection_inner(&queried, grid, plan).await
+                self.try_render_integer_selection_inner(&queried, grid, plan)
+                    .await
             }
         }
     }
@@ -396,7 +419,12 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 Ok(cogs) if cogs.is_empty() => continue,
                 Ok(cogs) => cogs,
                 Err(err) => {
-                    tracker.record_open_error(hrefs, err, self.query.tolerate_asset_failure, false)?;
+                    tracker.record_open_error(
+                        hrefs,
+                        err,
+                        self.query.tolerate_asset_failure,
+                        false,
+                    )?;
                     continue;
                 }
             };
@@ -410,7 +438,14 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             let limit = self.query.max_fold_bytes;
             type WideFold = Fold<Option<i64>>;
             WideFold::check_working_limit(method, bands.len(), pixels, limit, "mosaic dimensions")?;
-            WideFold::check_held_limit(method, taken + 1, bands.len(), pixels, limit, "mosaic scenes")?;
+            WideFold::check_held_limit(
+                method,
+                taken + 1,
+                bands.len(),
+                pixels,
+                limit,
+                "mosaic scenes",
+            )?;
             // The coordinate maps, sampled planes and fold coexist while reading a scene.
             let bytes = pixels
                 .saturating_mul(16 + bands.len() * size_of::<Option<i64>>())
@@ -435,7 +470,9 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     .collect::<Result<Vec<_>, _>>()?;
                 sample_exact_stack(&self.ctx, &cogs, &slots, req, false).await
             };
-            let Some(scene) = tracker.observe_render(res, hrefs, self.query.tolerate_asset_failure)? else {
+            let Some(scene) =
+                tracker.observe_render(res, hrefs, self.query.tolerate_asset_failure)?
+            else {
                 continue;
             };
             taken += 1;
@@ -445,12 +482,17 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             } else {
                 let quality = self.query.quality_expr.as_deref();
                 fold.insert(match kind {
-                    SampleType::Int64 => IntegerFold::Signed(Fold::try_new(method, bands.len(), pixels, quality)?),
-                    _ => IntegerFold::Unsigned(Fold::try_new(method, bands.len(), pixels, quality)?),
+                    SampleType::Int64 => {
+                        IntegerFold::Signed(Fold::try_new(method, bands.len(), pixels, quality)?)
+                    }
+                    _ => {
+                        IntegerFold::Unsigned(Fold::try_new(method, bands.len(), pixels, quality)?)
+                    }
                 })
             };
             let last_index = if cogs.len() > 1 {
-                bands.last()
+                bands
+                    .last()
                     .and_then(|&b| cogs.get(usize::from(b.saturating_sub(1))))
                     .map_or(&cogs[0].index, |c| &c.index)
             } else {
@@ -565,36 +607,50 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             .collect();
                         scene_rule = Some(rule);
                         scene_round = rule.resolve().and_then(|kind| {
-                            let whole = crate::plan::dims::reads_whole_numbers(plan.unscale, &scene_style, kind);
+                            let whole = crate::plan::dims::reads_whole_numbers(
+                                plan.unscale,
+                                &scene_style,
+                                kind,
+                            );
                             SceneRounding::of(whole, kind, plan.resample)
                         });
                     }
-                    let folded_scene = (plan.unscale && !scene_style.needs_source_unscale(scene_fmt))
-                        .then(|| {
+                    let folded_scene =
+                        (plan.unscale && !scene_style.needs_source_unscale(scene_fmt)).then(|| {
                             let mut s = Box::new(scene_style.as_ref().clone());
                             crate::plan::dims::apply_unscale_cogs(&mut s, &cogs, None);
                             s
                         });
-                    let eff_scene_style: &RenderStyle = folded_scene.as_deref().unwrap_or(scene_style.as_ref());
+                    let eff_scene_style: &RenderStyle =
+                        folded_scene.as_deref().unwrap_or(scene_style.as_ref());
                     let render_res = if cogs.len() == 1 || on_one_grid(&cogs) {
                         render_bbox_with_request(
                             &self.ctx,
                             &cogs,
-                            &BboxRenderRequest::new(target_geobox.bounds(), target_geobox.width, target_geobox.height, eff_scene_style, scene_fmt)
-                                .dst_crs(&target_geobox.crs)
-                                .resample(plan.resample)
-                                .styling(if is_f32_out {
-                                None
-                            } else {
-                                plan.custom_colormap.as_ref()
-                            }, if is_f32_out {
-                                None
-                            } else {
-                                plan.color_formula.as_ref()
-                            })
-                                .return_mask(true)
-                                .unscale(plan.unscale)
-                                .ortho(&plan.ortho),
+                            &BboxRenderRequest::new(
+                                target_geobox.bounds(),
+                                target_geobox.width,
+                                target_geobox.height,
+                                eff_scene_style,
+                                scene_fmt,
+                            )
+                            .dst_crs(&target_geobox.crs)
+                            .resample(plan.resample)
+                            .styling(
+                                if is_f32_out {
+                                    None
+                                } else {
+                                    plan.custom_colormap.as_ref()
+                                },
+                                if is_f32_out {
+                                    None
+                                } else {
+                                    plan.color_formula.as_ref()
+                                },
+                            )
+                            .return_mask(true)
+                            .unscale(plan.unscale)
+                            .ortho(&plan.ortho),
                         )
                         .await
                     } else {
@@ -634,7 +690,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         render_res,
                         hrefs,
                         self.query.tolerate_asset_failure,
-                    )? else {
+                    )?
+                    else {
                         continue;
                     };
 
@@ -652,10 +709,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     }
                 }
             }
-            if acc.is_complete()
-                || n_px == 0
-                || !std::mem::take(&mut can_retry_unpruned)
-            {
+            if acc.is_complete() || n_px == 0 || !std::mem::take(&mut can_retry_unpruned) {
                 break;
             }
             scene_hrefs = self.unpruned_remainder(target_geobox, scene_hrefs).await?;
@@ -691,13 +745,11 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     content_type: raster_content_type(OutputFormat::NpyF64),
                     path: RenderPath::FusedCpu,
                 }),
-                _ => {
-                    Ok(EncodedOutput {
-                        bytes: crate::encode::f64_slice_to_le_bytes(&vals),
-                        content_type: raster_content_type(OutputFormat::RawF64),
-                        path: RenderPath::FusedCpu,
-                    })
-                }
+                _ => Ok(EncodedOutput {
+                    bytes: crate::encode::f64_slice_to_le_bytes(&vals),
+                    content_type: raster_content_type(OutputFormat::RawF64),
+                    path: RenderPath::FusedCpu,
+                }),
             };
         }
 

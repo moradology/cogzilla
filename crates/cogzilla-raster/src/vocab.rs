@@ -281,7 +281,12 @@ impl PixelWindow {
     /// Return this window as half-open `[col_start, row_start, col_end, row_end]` (`[x0, y0, x1, y1]`).
     #[inline]
     pub const fn to_xy_bounds(&self) -> [u32; 4] {
-        [self.cols.start, self.rows.start, self.cols.end, self.rows.end]
+        [
+            self.cols.start,
+            self.rows.start,
+            self.cols.end,
+            self.rows.end,
+        ]
     }
 
     /// Half-open column range `col_start..col_end`.

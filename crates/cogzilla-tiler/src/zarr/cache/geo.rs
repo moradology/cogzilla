@@ -104,10 +104,21 @@ impl ZarrGeoCache {
         })
     }
 
-    pub(crate) fn insert_if_epoch(&self, expected_epoch: u64, key: (String, String), value: Arc<ZarrGeo>) -> bool {
+    pub(crate) fn insert_if_epoch(
+        &self,
+        expected_epoch: u64,
+        key: (String, String),
+        value: Arc<ZarrGeo>,
+    ) -> bool {
         let Some(stamp) = self.epoch_gate.publish_if(expected_epoch, || {
             let stamp = self.budget.touch();
-            self.map.insert(key, ZarrGeoEntry { value, last_used: AtomicU64::new(stamp) });
+            self.map.insert(
+                key,
+                ZarrGeoEntry {
+                    value,
+                    last_used: AtomicU64::new(stamp),
+                },
+            );
             stamp
         }) else {
             return false;
@@ -118,7 +129,12 @@ impl ZarrGeoCache {
         true
     }
 
-    pub(crate) fn insert_multiscale_if_epoch(&self, expected_epoch: u64, var_key: String, value: Option<Arc<MultiscalePyramid>>) {
+    pub(crate) fn insert_multiscale_if_epoch(
+        &self,
+        expected_epoch: u64,
+        var_key: String,
+        value: Option<Arc<MultiscalePyramid>>,
+    ) {
         self.epoch_gate.publish_exclusive_if(expected_epoch, || {
             if self.multiscales.len() < MAX_ZARR_GEO_CACHE_ENTRIES {
                 self.multiscales.insert(var_key, value);
@@ -151,7 +167,11 @@ impl ZarrCaches {
             let discovered = hierarchy
                 .group(None)
                 .ok()
-                .and_then(|root_g| MultiscalePyramid::discover(hierarchy, &root_g, variable).ok().flatten())
+                .and_then(|root_g| {
+                    MultiscalePyramid::discover(hierarchy, &root_g, variable)
+                        .ok()
+                        .flatten()
+                })
                 .map(Arc::new);
             gc.insert_multiscale_if_epoch(start_epoch, var_key.to_string(), discovered.clone());
             return discovered;
@@ -159,7 +179,11 @@ impl ZarrCaches {
         hierarchy
             .group(None)
             .ok()
-            .and_then(|root_g| MultiscalePyramid::discover(hierarchy, &root_g, variable).ok().flatten())
+            .and_then(|root_g| {
+                MultiscalePyramid::discover(hierarchy, &root_g, variable)
+                    .ok()
+                    .flatten()
+            })
             .map(Arc::new)
     }
 
@@ -317,7 +341,10 @@ impl ZarrCaches {
         if est <= MAX_CACHED_COORD_1D_BYTES {
             gc.coord_gate.publish_exclusive_if(start_epoch, || {
                 if gc.coord_1d.len() < MAX_ZARR_GEO_CACHE_ENTRIES
-                    && gc.coord_1d_bytes.load(Ordering::Relaxed).saturating_add(est)
+                    && gc
+                        .coord_1d_bytes
+                        .load(Ordering::Relaxed)
+                        .saturating_add(est)
                         <= MAX_CACHED_COORD_1D_TOTAL_BYTES
                     && !gc.coord_1d.contains_key(&key)
                 {

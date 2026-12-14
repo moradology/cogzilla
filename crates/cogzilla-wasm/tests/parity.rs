@@ -12,20 +12,19 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use cogzilla_tiler::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
-use cogzilla_tiler::{
-    ALGORITHMS, AlgorithmId, ColormapName, CurvatureKind, DemAlgorithm, DemParams,
-    RenderStyle, ResampleMode, SampleType, SpeckleAlgorithm, lookup_algorithm,
-    resolve_dem_spec,
-};
 #[cfg(feature = "mosaic")]
 use cogzilla_tiler::Selection;
+use cogzilla_tiler::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
+use cogzilla_tiler::{
+    ALGORITHMS, AlgorithmId, ColormapName, CurvatureKind, DemAlgorithm, DemParams, RenderStyle,
+    ResampleMode, SampleType, SpeckleAlgorithm, lookup_algorithm, resolve_dem_spec,
+};
+#[cfg(feature = "mosaic")]
+use cogzilla_wasm::parse_pixel_selection;
 use cogzilla_wasm::{
     RenderOptions, WasmByteStore, WasmEngine, WasmError, build_dem_params, parse_colormap,
     parse_resample, resolve_render_style, resolve_tile_geobox,
 };
-#[cfg(feature = "mosaic")]
-use cogzilla_wasm::parse_pixel_selection;
 #[cfg(feature = "zarr")]
 use cogzilla_wasm::{ZarrRenderOptions, split_zarr_sel_shorthands};
 
@@ -114,7 +113,10 @@ fn dem_defaults_match_cogzilla_tiler_algorithms_818() {
                 } => {
                     assert_eq!(band_1based, 1);
                     assert_eq!(algorithm, expected_alg, "algorithm mismatch for {name}");
-                    assert_eq!(rescale, expected_defs.rescale, "rescale mismatch for {name}");
+                    assert_eq!(
+                        rescale, expected_defs.rescale,
+                        "rescale mismatch for {name}"
+                    );
                     assert_eq!(
                         colormap,
                         expected_defs.colormap.unwrap_or(ColormapName::Grayscale),
@@ -320,7 +322,10 @@ fn speckle_and_demo_options_parsing() {
             Some(Selection::Lowest)
         );
     }
-    assert_eq!(parse_resample(Some("lanczos")).unwrap(), ResampleMode::Lanczos);
+    assert_eq!(
+        parse_resample(Some("lanczos")).unwrap(),
+        ResampleMode::Lanczos
+    );
     assert_eq!(
         parse_colormap(Some("viridis"), ColormapName::Grayscale).unwrap(),
         ColormapName::Viridis
@@ -353,7 +358,10 @@ async fn local_cog_overlay_invalidation_and_telemetry() {
     engine.register_local_cog("local://rainier.tif".into(), tif_v1);
 
     let meta1 = engine.open_cog("local://rainier.tif").await.unwrap();
-    assert_eq!((meta1.width, meta1.height, meta1.bands, meta1.epsg), (32, 32, 1, 3857));
+    assert_eq!(
+        (meta1.width, meta1.height, meta1.bands, meta1.epsg),
+        (32, 32, 1, 3857)
+    );
 
     let png = engine
         .render_tile(
@@ -487,7 +495,10 @@ async fn remote_cog_multi_cog_and_mosaic_parity_over_memory_store() {
     }
 
     let stats = engine.cache_stats();
-    assert_eq!(stats.tiles_rendered, 3 + u64::from(cfg!(feature = "mosaic")));
+    assert_eq!(
+        stats.tiles_rendered,
+        3 + u64::from(cfg!(feature = "mosaic"))
+    );
     assert!(stats.remote_bytes_fetched > 0);
     assert!(stats.opened_cogs >= 3 + usize::from(cfg!(feature = "mosaic")));
 }
@@ -617,7 +628,11 @@ async fn zarr_v3_subgroup_shorthands_resolve_in_asset_group_path() {
 
     let engine = WasmEngine::new(store);
     let meta_latest = engine
-        .open_zarr(base, "subgroup/temperature_2m", &["init_time=latest".into()])
+        .open_zarr(
+            base,
+            "subgroup/temperature_2m",
+            &["init_time=latest".into()],
+        )
         .await
         .unwrap();
     assert_eq!(meta_latest.variable, "subgroup/temperature_2m");
@@ -655,7 +670,13 @@ async fn zarr_v3_subgroup_shorthands_resolve_in_asset_group_path() {
         .await
         .unwrap();
     let png_explicit = engine
-        .render_zarr_tile(base, 0, 0, 0, &render("init_time=nearest::2023-11-15T04:13:20Z"))
+        .render_zarr_tile(
+            base,
+            0,
+            0,
+            0,
+            &render("init_time=nearest::2023-11-15T04:13:20Z"),
+        )
         .await
         .unwrap();
     let png_first = engine
@@ -666,7 +687,12 @@ async fn zarr_v3_subgroup_shorthands_resolve_in_asset_group_path() {
     assert_ne!(png_latest, png_first);
 
     // Malformed variable paths with empty segments must be rejected.
-    for bad_var in ["/", "/temperature_2m", "subgroup/", "subgroup//temperature_2m"] {
+    for bad_var in [
+        "/",
+        "/temperature_2m",
+        "subgroup/",
+        "subgroup//temperature_2m",
+    ] {
         let err = engine
             .open_zarr(base, bad_var, &["init_time=latest".into()])
             .await
@@ -827,8 +853,18 @@ fn zarr_v3_array_json(shape: &str, chunks: &str, dims: &str, body_fields: &str) 
 fn zarr_v3_lat_lon_jsons() -> (String, String) {
     let f64_tail = r#""data_type":"float64","fill_value":"NaN","codecs":[{"name":"bytes","configuration":{"endian":"little"}}]"#;
     (
-        zarr_v3_array_json("[4]", "[4]", r#"["latitude"]"#, &format!(r#"{f64_tail},"attributes":{{"standard_name":"latitude"}}"#)),
-        zarr_v3_array_json("[4]", "[4]", r#"["longitude"]"#, &format!(r#"{f64_tail},"attributes":{{"standard_name":"longitude"}}"#)),
+        zarr_v3_array_json(
+            "[4]",
+            "[4]",
+            r#"["latitude"]"#,
+            &format!(r#"{f64_tail},"attributes":{{"standard_name":"latitude"}}"#),
+        ),
+        zarr_v3_array_json(
+            "[4]",
+            "[4]",
+            r#"["longitude"]"#,
+            &format!(r#"{f64_tail},"attributes":{{"standard_name":"longitude"}}"#),
+        ),
     )
 }
 
@@ -849,19 +885,33 @@ fn seed_zarr_v3_3d(
         r#"["init_time","latitude","longitude"]"#,
         r#""data_type":"float32","fill_value":"NaN","codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"attributes":{}"#,
     );
-    let time_json = zarr_v3_array_json(&format!("[{n}]"), &format!("[{n}]"), r#"["init_time"]"#, time_fields);
+    let time_json = zarr_v3_array_json(
+        &format!("[{n}]"),
+        &format!("[{n}]"),
+        r#"["init_time"]"#,
+        time_fields,
+    );
     let root_json = format!(
         r#"{{"zarr_format":3,"node_type":"group","attributes":{{}},"consolidated_metadata":{{"kind":"inline","must_understand":false,"metadata":{{"temperature_2m":{var_json},"latitude":{lat_json},"longitude":{lon_json},"init_time":{time_json}}}}}}}"#
     );
     store.insert_remote(format!("{base}/zarr.json"), Bytes::from(root_json));
-    let lats: Vec<u8> = [60.0_f64, 20.0, -20.0, -60.0].into_iter().flat_map(f64::to_le_bytes).collect();
-    let lons: Vec<u8> = [-120.0_f64, -40.0, 40.0, 120.0].into_iter().flat_map(f64::to_le_bytes).collect();
+    let lats: Vec<u8> = [60.0_f64, 20.0, -20.0, -60.0]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    let lons: Vec<u8> = [-120.0_f64, -40.0, 40.0, 120.0]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
     store.insert_remote(format!("{base}/latitude/c/0"), Bytes::from(lats));
     store.insert_remote(format!("{base}/longitude/c/0"), Bytes::from(lons));
     store.insert_remote(format!("{base}/init_time/c/0"), time_bytes);
     for (idx, vals) in slices.iter().enumerate() {
         let chunk: Vec<u8> = vals.iter().copied().flat_map(f32::to_le_bytes).collect();
-        store.insert_remote(format!("{base}/temperature_2m/c/{idx}/0/0"), Bytes::from(chunk));
+        store.insert_remote(
+            format!("{base}/temperature_2m/c/{idx}/0/0"),
+            Bytes::from(chunk),
+        );
     }
 }
 
@@ -1002,7 +1052,10 @@ async fn zarr_v3_latest_resolves_most_recent_on_ascending_and_descending_numeric
         .open_zarr(num_desc, "temperature_2m", &["init_time=latest".into()])
         .await
         .unwrap();
-    assert_eq!((m_num_desc.time_steps, m_num_desc.selected_time_idx), (3, 0));
+    assert_eq!(
+        (m_num_desc.time_steps, m_num_desc.selected_time_idx),
+        (3, 0)
+    );
     let png_num_desc_latest = engine
         .render_zarr_tile(num_desc, 0, 0, 0, &render_opts("init_time=latest"))
         .await
@@ -1037,7 +1090,10 @@ async fn zarr_v3_latest_resolves_most_recent_on_ascending_and_descending_numeric
         .open_zarr(str_desc, "temperature_2m", &["init_time=latest".into()])
         .await
         .unwrap();
-    assert_eq!((m_str_desc.time_steps, m_str_desc.selected_time_idx), (3, 0));
+    assert_eq!(
+        (m_str_desc.time_steps, m_str_desc.selected_time_idx),
+        (3, 0)
+    );
     let png_str_desc_latest = engine
         .render_zarr_tile(str_desc, 0, 0, 0, &render_opts("init_time=latest"))
         .await
@@ -1065,7 +1121,7 @@ async fn zarr_v3_latest_resolves_most_recent_on_ascending_and_descending_numeric
 #[cfg(feature = "zarr")]
 #[tokio::test]
 async fn zarr_v3_latest_discovers_appended_slice_at_same_url_while_caching_immutable_and_within_ttl()
-{
+ {
     let store = WasmByteStore::new();
     let base = "https://example.test/live-gfs.zarr";
     let t0 = 1_700_000_000_i64; // 2023-11-14T22:13:20Z
@@ -1318,7 +1374,10 @@ async fn zarr_v3_latest_rollover_reused_chunk_url_reloads_once_and_updates_pixel
 async fn compiled_render_options_handle_lifecycle_and_parity() {
     let store = WasmByteStore::new();
     let engine = WasmEngine::new(store);
-    engine.register_local_cog("local://handle.tif".into(), make_synthetic_geotiff(32, 32, 1, 100.0));
+    engine.register_local_cog(
+        "local://handle.tif".into(),
+        make_synthetic_geotiff(32, 32, 1, 100.0),
+    );
 
     let opts = RenderOptions {
         algorithm: Some("hillshade".into()),
@@ -1439,7 +1498,6 @@ async fn wasm_multi_cog_self_heal_on_etag_rotation_1820() {
         "expected rotated b2 >= 190, got {}",
         multi_rgba[center]
     );
-
 }
 
 #[cfg(feature = "mosaic")]
@@ -1521,7 +1579,8 @@ async fn wasm_mosaic_self_heals_on_etag_rotation_1820() {
     assert_eq!(bands_rgba[center + 3], 255);
     // 3-band synthetic GeoTIFF has R=base, G=base+10, B=base+20 -> distinct RGB channels!
     assert!(
-        bands_rgba[center + 1] > bands_rgba[center] && bands_rgba[center + 2] > bands_rgba[center + 1],
+        bands_rgba[center + 1] > bands_rgba[center]
+            && bands_rgba[center + 2] > bands_rgba[center + 1],
         "expected distinct RGB channels after 1-band -> 3-band rotation, got {:?}",
         &bands_rgba[center..center + 4]
     );
@@ -1548,9 +1607,17 @@ async fn wasm_opens_and_renders_non_consolidated_zarr_v3_store_1830() {
     store.insert_remote(format!("{base}/temp/zarr.json"), Bytes::from(temp_json));
     store.insert_remote(format!("{base}/latitude/zarr.json"), Bytes::from(lat_json));
     store.insert_remote(format!("{base}/longitude/zarr.json"), Bytes::from(lon_json));
-    let lat_bytes: Vec<u8> = [60.0_f64, 20.0, -20.0, -60.0].into_iter().flat_map(f64::to_le_bytes).collect();
-    let lon_bytes: Vec<u8> = [-135.0_f64, -45.0, 45.0, 135.0].into_iter().flat_map(f64::to_le_bytes).collect();
-    let data_bytes: Vec<u8> = std::iter::repeat_n(128.0_f32, 16).flat_map(f32::to_le_bytes).collect();
+    let lat_bytes: Vec<u8> = [60.0_f64, 20.0, -20.0, -60.0]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    let lon_bytes: Vec<u8> = [-135.0_f64, -45.0, 45.0, 135.0]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    let data_bytes: Vec<u8> = std::iter::repeat_n(128.0_f32, 16)
+        .flat_map(f32::to_le_bytes)
+        .collect();
     store.insert_remote(format!("{base}/latitude/c/0"), lat_bytes);
     store.insert_remote(format!("{base}/longitude/c/0"), lon_bytes);
     store.insert_remote(format!("{base}/temp/c/0/0"), data_bytes);
@@ -1573,7 +1640,11 @@ async fn wasm_opens_and_renders_non_consolidated_zarr_v3_store_1830() {
     assert_eq!(rgba.len(), 256 * 256 * 4);
     let center = (128 * 256 + 128) * 4;
     assert_eq!(rgba[center + 3], 255);
-    assert!((rgba[center] as i32 - 128).abs() <= 2, "got {}", rgba[center]);
+    assert!(
+        (rgba[center] as i32 - 128).abs() <= 2,
+        "got {}",
+        rgba[center]
+    );
 }
 
 #[cfg(feature = "vector")]
@@ -1669,7 +1740,12 @@ async fn render_tiles_batch_parity_across_formats_multiband_tms_and_partial_erro
     };
     let h_dem = engine.compile_render_options(dem_opts.clone()).unwrap();
     let empty_batch = engine
-        .render_tiles_batch_with_handle("local://missing_never_opened.tif", &[], h_dem, BatchTileFormat::Rgba)
+        .render_tiles_batch_with_handle(
+            "local://missing_never_opened.tif",
+            &[],
+            h_dem,
+            BatchTileFormat::Rgba,
+        )
         .await
         .unwrap();
     assert_eq!(empty_batch.len(), 0);
@@ -1701,7 +1777,11 @@ async fn render_tiles_batch_parity_across_formats_multiband_tms_and_partial_erro
     }
     coords.push([2, 1, 2]); // intentional duplicate coordinate
 
-    for fmt in [BatchTileFormat::Png, BatchTileFormat::Rgba, BatchTileFormat::F32] {
+    for fmt in [
+        BatchTileFormat::Png,
+        BatchTileFormat::Rgba,
+        BatchTileFormat::F32,
+    ] {
         let batch = engine
             .render_tiles_batch_with_handle("local://batch_dem.tif", &coords, h_dem, fmt)
             .await
@@ -1714,24 +1794,18 @@ async fn render_tiles_batch_parity_across_formats_multiband_tms_and_partial_erro
         for (i, &[z_u32, x, y]) in coords.iter().enumerate() {
             let z = z_u32 as u8;
             let single = match fmt {
-                BatchTileFormat::Png => {
-                    engine
-                        .render_tile_with_handle("local://batch_dem.tif", z, x, y, h_dem)
-                        .await
-                        .unwrap()
-                }
-                BatchTileFormat::Rgba => {
-                    engine
-                        .render_tile_rgba_with_handle("local://batch_dem.tif", z, x, y, h_dem)
-                        .await
-                        .unwrap()
-                }
-                BatchTileFormat::F32 => {
-                    engine
-                        .render_tile_f32_with_handle("local://batch_dem.tif", z, x, y, h_dem)
-                        .await
-                        .unwrap()
-                }
+                BatchTileFormat::Png => engine
+                    .render_tile_with_handle("local://batch_dem.tif", z, x, y, h_dem)
+                    .await
+                    .unwrap(),
+                BatchTileFormat::Rgba => engine
+                    .render_tile_rgba_with_handle("local://batch_dem.tif", z, x, y, h_dem)
+                    .await
+                    .unwrap(),
+                BatchTileFormat::F32 => engine
+                    .render_tile_f32_with_handle("local://batch_dem.tif", z, x, y, h_dem)
+                    .await
+                    .unwrap(),
             };
             let slice = batch.tile_bytes(i).unwrap();
             assert_eq!(slice, single.as_ref(), "mismatch at slot {i} ({fmt:?})");
@@ -1750,7 +1824,12 @@ async fn render_tiles_batch_parity_across_formats_multiband_tms_and_partial_erro
     let h_mb = engine.compile_render_options(mb_opts).unwrap();
     let crs84_coords = [[0, 0, 0], [0, 1, 0]];
     let mb_batch = engine
-        .render_tiles_batch_with_handle("local://batch_rgb.tif", &crs84_coords, h_mb, BatchTileFormat::F32)
+        .render_tiles_batch_with_handle(
+            "local://batch_rgb.tif",
+            &crs84_coords,
+            h_mb,
+            BatchTileFormat::F32,
+        )
         .await
         .unwrap();
     assert_eq!(mb_batch.ok_count(), 2);
@@ -1774,7 +1853,12 @@ async fn render_tiles_batch_parity_across_formats_multiband_tms_and_partial_erro
         [1, 1, 1],     // slot 3: valid
     ];
     let mixed_batch = engine
-        .render_tiles_batch_with_handle("local://batch_dem.tif", &mixed_coords, h_dem, BatchTileFormat::Rgba)
+        .render_tiles_batch_with_handle(
+            "local://batch_dem.tif",
+            &mixed_coords,
+            h_dem,
+            BatchTileFormat::Rgba,
+        )
         .await
         .unwrap();
     assert_eq!(mixed_batch.len(), 4);
@@ -1802,7 +1886,12 @@ async fn render_tiles_batch_parity_across_formats_multiband_tms_and_partial_erro
     let over_tiles = vec![[0_u32, 0, 0]; MAX_BATCH_TILES + 1];
     assert_eq!(
         engine
-            .render_tiles_batch_with_handle("local://batch_dem.tif", &over_tiles, h_dem, BatchTileFormat::Rgba)
+            .render_tiles_batch_with_handle(
+                "local://batch_dem.tif",
+                &over_tiles,
+                h_dem,
+                BatchTileFormat::Rgba
+            )
             .await
             .unwrap_err()
             .code,
@@ -1939,7 +2028,11 @@ async fn zarr_batch_parity_across_formats_and_latest_rollover() {
     let zh = engine.compile_zarr_options(zopts).unwrap();
     let coords = [[1, 0, 0], [1, 1, 0], [1, 0, 1], [1, 1, 1]];
 
-    for fmt in [BatchTileFormat::Png, BatchTileFormat::Rgba, BatchTileFormat::F32] {
+    for fmt in [
+        BatchTileFormat::Png,
+        BatchTileFormat::Rgba,
+        BatchTileFormat::F32,
+    ] {
         let batch = engine
             .render_zarr_tiles_batch_with_handle(base, &coords, zh, fmt)
             .await

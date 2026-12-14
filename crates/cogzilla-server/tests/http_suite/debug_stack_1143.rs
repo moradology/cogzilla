@@ -119,7 +119,11 @@ async fn debug_server_handles_cog_tile_request_without_rust_min_stack() {
     );
 
     assert!(
-        guard.0.try_wait().expect("poll child after request").is_none(),
+        guard
+            .0
+            .try_wait()
+            .expect("poll child after request")
+            .is_none(),
         "cogzilla-server should still be running after serving the tile"
     );
 }

@@ -6,7 +6,8 @@ fn projected_contour_bounds_follow_original_perimeter() {
     let dst = CrsModel::from_epsg(3995).unwrap();
     let bbox = [100000., -1000000., 110000., -500000.];
     let (_, bounds) =
-        resolve_contour_wgs_and_dst_bbox([0.; 4], Some(bbox), Some((&src, 3413)), &dst, 3995).unwrap();
+        resolve_contour_wgs_and_dst_bbox([0.; 4], Some(bbox), Some((&src, 3413)), &dst, 3995)
+            .unwrap();
     assert!((bounds[1] + 787244.).abs() < 1.);
     assert!((bounds[3] + 425537.).abs() < 1.);
 }
@@ -112,7 +113,13 @@ fn vector_tile_plan_allows_valid_buffers_within_sample_cap() {
     let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
     let coord = TileCoord::new(8, 41, 90);
 
-    for (ts, buf) in [(256, 0.0), (256, 4.0), (256, 16.0), (256, 256.0), (512, 16.0)] {
+    for (ts, buf) in [
+        (256, 0.0),
+        (256, 4.0),
+        (256, 16.0),
+        (256, 256.0),
+        (512, 16.0),
+    ] {
         let plan = build_vector_tile_plan(
             tms,
             "WebMercatorQuad",

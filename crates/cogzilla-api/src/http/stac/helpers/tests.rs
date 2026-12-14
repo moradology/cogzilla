@@ -4,8 +4,6 @@ use crate::stac::stac_item_from_json;
 use cogzilla_tiler::CrsModel;
 use cogzilla_tiler::SampleType;
 
-
-
 fn parse_query(raw: &str) -> ParsedQuery {
     parse_query_opt((!raw.is_empty()).then_some(raw))
 }
@@ -116,20 +114,34 @@ async fn plan_stac_tile_assets_single_epoch_handles_cogs_zarr_dedup_expr_and_err
 
     // Zarr asset goes to zarr_urls
     let pq_zarr = parse_query("assets=temp");
-    let plan_zarr = plan_stac_tile_assets(&engine, &src, &pq_zarr).await.unwrap();
+    let plan_zarr = plan_stac_tile_assets(&engine, &src, &pq_zarr)
+        .await
+        .unwrap();
     assert_eq!(plan_zarr.zarr_urls, vec!["https://example.com/temp.zarr"]);
     assert!(plan_zarr.cog_urls.is_empty());
 
     // Expression resolves referenced assets without explicit assets=
     let pq_expr = parse_query("expression=(nir-red)/(nir+red)");
-    let plan_expr = plan_stac_tile_assets(&engine, &src, &pq_expr).await.unwrap();
+    let plan_expr = plan_stac_tile_assets(&engine, &src, &pq_expr)
+        .await
+        .unwrap();
     assert_eq!(plan_expr.cog_urls.len(), 2);
-    assert!(plan_expr.cog_urls.contains(&"https://example.com/red.tif".to_string()));
-    assert!(plan_expr.cog_urls.contains(&"https://example.com/nir.tif".to_string()));
+    assert!(
+        plan_expr
+            .cog_urls
+            .contains(&"https://example.com/red.tif".to_string())
+    );
+    assert!(
+        plan_expr
+            .cog_urls
+            .contains(&"https://example.com/nir.tif".to_string())
+    );
 
     // Unknown asset name leaves cog_urls/zarr_urls empty; item with no assets errors when none requested
     let pq_missing = parse_query("assets=does_not_exist");
-    let plan_missing = plan_stac_tile_assets(&engine, &src, &pq_missing).await.unwrap();
+    let plan_missing = plan_stac_tile_assets(&engine, &src, &pq_missing)
+        .await
+        .unwrap();
     assert!(plan_missing.cog_urls.is_empty() && plan_missing.zarr_urls.is_empty());
 
     let empty_json = serde_json::json!({
@@ -143,7 +155,11 @@ async fn plan_stac_tile_assets_single_epoch_handles_cogs_zarr_dedup_expr_and_err
     });
     let empty_item = Arc::new(stac_item_from_json(&empty_json, "/tmp/empty.json"));
     let pq_empty = parse_query("");
-    assert!(plan_stac_tile_assets(&engine, &StacSource::Item(empty_item), &pq_empty).await.is_err());
+    assert!(
+        plan_stac_tile_assets(&engine, &StacSource::Item(empty_item), &pq_empty)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -166,10 +182,7 @@ async fn plan_stac_tile_assets_multi_epoch_loads_local_items_offline() {
     let f1 = write_item_json("multi_plan_1", &j1);
     let f2 = write_item_json("multi_plan_2", &j2);
 
-    let src = StacSource::Urls(vec![
-        f1.url(),
-        f2.url(),
-    ]);
+    let src = StacSource::Urls(vec![f1.url(), f2.url()]);
     let pq = parse_query("assets=red&assets=temp");
     let plan = plan_stac_tile_assets(&engine, &src, &pq).await.unwrap();
     assert_eq!(plan.items.len(), 2);
@@ -210,9 +223,10 @@ async fn single_and_multi_epoch_cog_helpers_work_offline_with_synthetic_tiffs() 
     // Single-epoch resolve + plan + open + metadata/style/dims/resample helpers
     let src1 = StacSource::Item(Arc::clone(&item1));
     let mut pq1 = parse_query("assets=red&resampling=bilinear");
-    let expanded1 = resolve_stac_epochs_for_render(&engine, &src1, &mut pq1, StacRouteMode::Stac, false)
-        .await
-        .expect("single-epoch resolve");
+    let expanded1 =
+        resolve_stac_epochs_for_render(&engine, &src1, &mut pq1, StacRouteMode::Stac, false)
+            .await
+            .expect("single-epoch resolve");
     assert_eq!(expanded1.assets.len(), 1);
     assert_eq!(expanded1.slot_epochs, vec![1]);
 
@@ -220,7 +234,10 @@ async fn single_and_multi_epoch_cog_helpers_work_offline_with_synthetic_tiffs() 
     let ortho = cogzilla_tiler::ortho::OrthoOptions::default();
 
     // primary_resample & primary_query_dims_with_ortho
-    assert_eq!(primary_resample(&engine, &pq1, asset0, 4326), ResampleMode::Bilinear);
+    assert_eq!(
+        primary_resample(&engine, &pq1, asset0, 4326),
+        ResampleMode::Bilinear
+    );
     let dims = primary_query_dims_with_ortho(
         &engine,
         asset0,
@@ -239,7 +256,13 @@ async fn single_and_multi_epoch_cog_helpers_work_offline_with_synthetic_tiffs() 
     // asset_info_json (default WGS84 + explicit EPSG:3857 bounds_crs)
     let info_wgs = asset_info_json(&engine, asset0, None, &ortho).unwrap();
     assert!(info_wgs.get("bounds").is_some());
-    let info_3857 = asset_info_json(&engine, asset0, Some(&(CrsModel::WEB_MERCATOR, 3857)), &ortho).unwrap();
+    let info_3857 = asset_info_json(
+        &engine,
+        asset0,
+        Some(&(CrsModel::WEB_MERCATOR, 3857)),
+        &ortho,
+    )
+    .unwrap();
     assert!(info_3857.get("bounds").is_some());
 
     // build_resolved_style_for_assets & target_grid_asset & stac_reader_from_assets
@@ -283,16 +306,14 @@ async fn single_and_multi_epoch_cog_helpers_work_offline_with_synthetic_tiffs() 
     let j2 = item_json_with_assets("synth-2", [1.0, 1.0, 3.0, 3.0], &href2, &href2, None);
     let f1 = write_item_json("synth_item_1", &j1);
     let f2 = write_item_json("synth_item_2", &j2);
-    let src2 = StacSource::Urls(vec![
-        f1.url(),
-        f2.url(),
-    ]);
+    let src2 = StacSource::Urls(vec![f1.url(), f2.url()]);
 
     let mut pq2 = parse_query("assets=red");
     let plan2 = plan_stac_tile_assets(&engine, &src2, &pq2).await.unwrap();
-    let expanded2 = open_stac_tile_plan_for_render(&engine, plan2, &mut pq2, StacRouteMode::Stac, false)
-        .await
-        .expect("multi-epoch open");
+    let expanded2 =
+        open_stac_tile_plan_for_render(&engine, plan2, &mut pq2, StacRouteMode::Stac, false)
+            .await
+            .expect("multi-epoch open");
     assert_eq!(expanded2.items.len(), 2);
     assert_eq!(expanded2.assets.len(), 2);
 
@@ -314,7 +335,10 @@ async fn single_and_multi_epoch_cog_helpers_work_offline_with_synthetic_tiffs() 
         EpochFootprintMode::Union => [0.0, 0.0, 3.0, 3.0],
     };
     for (got, want) in epoch_bounds.iter().zip(expected_bounds.iter()) {
-        assert!((got - want).abs() < 1e-6, "got {epoch_bounds:?}, want {expected_bounds:?}");
+        assert!(
+            (got - want).abs() < 1e-6,
+            "got {epoch_bounds:?}, want {expected_bounds:?}"
+        );
     }
 
     // Overlapping query succeeds; disjoint query fails
@@ -351,11 +375,21 @@ struct MockAsset {
 }
 
 impl StacAssetLike for MockAsset {
-    fn asset_band_count(&self) -> u16 { self.bands }
-    fn asset_sample_type(&self) -> cogzilla_tiler::SampleType { self.sample_type }
-    fn asset_scale_offset(&self, _band_0based: usize) -> (f32, f32) { (1.0, 0.0) }
-    fn asset_nodata_f64(&self) -> Option<f64> { None }
-    fn asset_as_cog(&self) -> Option<&cogzilla_tiler::OpenedCog> { None }
+    fn asset_band_count(&self) -> u16 {
+        self.bands
+    }
+    fn asset_sample_type(&self) -> cogzilla_tiler::SampleType {
+        self.sample_type
+    }
+    fn asset_scale_offset(&self, _band_0based: usize) -> (f32, f32) {
+        (1.0, 0.0)
+    }
+    fn asset_nodata_f64(&self) -> Option<f64> {
+        None
+    }
+    fn asset_as_cog(&self) -> Option<&cogzilla_tiler::OpenedCog> {
+        None
+    }
 }
 
 #[test]
@@ -396,29 +430,50 @@ fn stac_zarr_slot_opts_aligned_and_fallback_lookup() {
 
 #[test]
 fn stac_slots_consume_reordered_duplicates_and_apply_named_band_defaults() {
-    let mut pq = crate::http::query::parse_query(Some("assets=A|sel=t=0|expression=b1&assets=A|sel=t=1|bidx=3&assets=B&asset_bidx=A|2"));
+    let mut pq = crate::http::query::parse_query(Some(
+        "assets=A|sel=t=0|expression=b1&assets=A|sel=t=1|bidx=3&assets=B&asset_bidx=A|2",
+    ));
     let names = ["B".into(), "A".into(), "A".into()];
     let zarr = stac_zarr_slot_opts(&pq, &names);
-    assert_eq!((&zarr[1].sel[..], zarr[1].bidx_0based), (&["t=0".to_string()][..], Some(1)));
-    assert_eq!((&zarr[2].sel[..], zarr[2].bidx_0based), (&["t=1".to_string()][..], Some(2)));
-    assert_eq!(stac_entry_options(&pq, &names), [(None, None), (Some("b1".into()), Some(vec![2])), (None, Some(vec![3]))]);
+    assert_eq!(
+        (&zarr[1].sel[..], zarr[1].bidx_0based),
+        (&["t=0".to_string()][..], Some(1))
+    );
+    assert_eq!(
+        (&zarr[2].sel[..], zarr[2].bidx_0based),
+        (&["t=1".to_string()][..], Some(2))
+    );
+    assert_eq!(
+        stac_entry_options(&pq, &names),
+        [
+            (None, None),
+            (Some("b1".into()), Some(vec![2])),
+            (None, Some(vec![3]))
+        ]
+    );
     assert_eq!(stac_asset_selected_bands(&pq, "A"), Some([3, 2].as_slice()));
     assert_eq!(stac_asset_selected_bands(&pq, "B"), None);
     pq.asset_entries.clear();
     pq.asset_bidx_by_name.clear();
-    assert_eq!(stac_entry_options(&pq, &names)[2], (Some("b1".into()), Some(vec![3, 2])));
+    assert_eq!(
+        stac_entry_options(&pq, &names)[2],
+        (Some("b1".into()), Some(vec![3, 2]))
+    );
 }
 
 #[test]
 fn expand_stac_asset_bidx_and_stats_band_math_work() {
-    use cogzilla_tiler::stac::statistics::StatsQuery;
     use crate::http::query::parse_query;
     use cogzilla_tiler::SampleType;
+    use cogzilla_tiler::stac::statistics::StatsQuery;
     let mut pq_single = parse_query(Some("asset_bidx=visual|1,2"));
     let (single_cogs, single_slots) = expand_stac_asset_bidx(
         &mut pq_single,
         &["visual".to_string()],
-        vec![MockAsset { bands: 3, sample_type: SampleType::Uint8 }],
+        vec![MockAsset {
+            bands: 3,
+            sample_type: SampleType::Uint8,
+        }],
         None,
         true,
     )
@@ -430,33 +485,43 @@ fn expand_stac_asset_bidx_and_stats_band_math_work() {
     let mut pq_multi = parse_query(Some("asset_bidx=visual|1,2"));
     let names = vec!["visual".to_string(), "nir".to_string()];
     let cogs = vec![
-        MockAsset { bands: 3, sample_type: SampleType::Uint8 },
-        MockAsset { bands: 1, sample_type: SampleType::Uint8 },
+        MockAsset {
+            bands: 3,
+            sample_type: SampleType::Uint8,
+        },
+        MockAsset {
+            bands: 1,
+            sample_type: SampleType::Uint8,
+        },
     ];
-    let (expanded, slot_bands) = expand_stac_asset_bidx(&mut pq_multi, &names, cogs, None, true).unwrap();
+    let (expanded, slot_bands) =
+        expand_stac_asset_bidx(&mut pq_multi, &names, cogs, None, true).unwrap();
     assert_eq!(expanded.len(), 3);
     assert_eq!(slot_bands, Some(vec![1, 2, 1]));
 
     let pq_plain = parse_query(None);
     let names = vec!["red".to_string(), "nir".to_string()];
     let cogs = vec![
-        MockAsset { bands: 1, sample_type: SampleType::Uint16 },
-        MockAsset { bands: 1, sample_type: SampleType::Uint16 },
+        MockAsset {
+            bands: 1,
+            sample_type: SampleType::Uint16,
+        },
+        MockAsset {
+            bands: 1,
+            sample_type: SampleType::Uint16,
+        },
     ];
-    let (out_cogs, slots, compiled) =
-        pq_plain.band_math(&names, cogs.clone(), None, true).unwrap();
+    let (out_cogs, slots, compiled) = pq_plain
+        .band_math(&names, cogs.clone(), None, true)
+        .unwrap();
     assert_eq!(out_cogs.len(), 2);
     assert!(slots.is_none());
     assert!(compiled.is_none());
 
     let pq_expr = parse_query(Some("expression=(nir-red)/(nir+red)"));
-    let (out_cogs2, slots2, compiled2) = pq_expr.band_math(
-        &names,
-        cogs,
-        Some("(b2-b1)/(b2+b1)".into()),
-        true,
-    )
-    .unwrap();
+    let (out_cogs2, slots2, compiled2) = pq_expr
+        .band_math(&names, cogs, Some("(b2-b1)/(b2+b1)".into()), true)
+        .unwrap();
     assert_eq!(out_cogs2.len(), 2);
     assert!(slots2.is_none());
     assert!(compiled2.is_some());
@@ -466,13 +531,32 @@ fn expand_stac_asset_bidx_and_stats_band_math_work() {
 fn resolve_bbox_dst_crs_and_parse_dims_and_ext_work() {
     use crate::http::query::parse_query;
     assert!(resolve_bbox_dst_crs(&parse_query(None)).is_none());
-    assert_eq!(resolve_bbox_dst_crs(&parse_query(Some("coord_crs=EPSG:4326"))).unwrap().1, 4326);
     assert_eq!(
-        resolve_bbox_dst_crs(&parse_query(Some("coord_crs=EPSG:4326&dst_crs=EPSG:3857"))).unwrap().1,
+        resolve_bbox_dst_crs(&parse_query(Some("coord_crs=EPSG:4326")))
+            .unwrap()
+            .1,
+        4326
+    );
+    assert_eq!(
+        resolve_bbox_dst_crs(&parse_query(Some("coord_crs=EPSG:4326&dst_crs=EPSG:3857")))
+            .unwrap()
+            .1,
         3857
     );
-    assert_eq!(parse_dims_and_ext(Some("256x128.png"), Some("jpg")).unwrap(), (Some((256, 128)), Some("png")));
-    assert_eq!(parse_dims_and_ext(Some("512x512"), Some("jpg")).unwrap(), (Some((512, 512)), None));
-    assert_eq!(parse_dims_and_ext(None, Some("webp")).unwrap(), (None, Some("webp")));
-    assert!(matches!(parse_dims_and_ext(Some("badxdims"), None), Err(TilerError::BadRequest(_))));
+    assert_eq!(
+        parse_dims_and_ext(Some("256x128.png"), Some("jpg")).unwrap(),
+        (Some((256, 128)), Some("png"))
+    );
+    assert_eq!(
+        parse_dims_and_ext(Some("512x512"), Some("jpg")).unwrap(),
+        (Some((512, 512)), None)
+    );
+    assert_eq!(
+        parse_dims_and_ext(None, Some("webp")).unwrap(),
+        (None, Some("webp"))
+    );
+    assert!(matches!(
+        parse_dims_and_ext(Some("badxdims"), None),
+        Err(TilerError::BadRequest(_))
+    ));
 }

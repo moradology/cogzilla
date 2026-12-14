@@ -69,7 +69,10 @@ fn assert_matches_analytic(label: &str, grid: &AnalyticGrid<'_>, vals: &[f32], m
             valid_count += 1;
             let x = bbox[0] + (px as f64 + 0.5) * dlx;
             let (lon, lat) = dst_crs.to_lonlat_deg(x, y);
-            assert!(lon.is_finite() && lat.is_finite(), "{label}: non-finite analytic lon/lat at ({px},{py})");
+            assert!(
+                lon.is_finite() && lat.is_finite(),
+                "{label}: non-finite analytic lon/lat at ({px},{py})"
+            );
             let actual = vals[idx] as f64;
             let exp0 = 3.0 * lon + 100.0 * lat;
             // Right on the ±180° seam, +180° and -180° are the same geographic point.
@@ -117,7 +120,9 @@ async fn polar_tiles_and_crops_have_no_antimeridian_seam_strip() {
     for &(tms_id, z, x, y) in tms_cases {
         let tms = lookup_tms(tms_id).expect("known TMS");
         let dst_crs = CrsModel::from_epsg(tms.epsg).expect("known TMS EPSG");
-        let bbox = tms.tile_bounds(z, x, y, 0.0, 256).expect("valid tile bounds");
+        let bbox = tms
+            .tile_bounds(z, x, y, 0.0, 256)
+            .expect("valid tile bounds");
 
         for &(resampling, tol) in &[("bilinear", 2.0), ("nearest", 7.0)] {
             let uri = format!(
@@ -148,8 +153,16 @@ async fn polar_tiles_and_crops_have_no_antimeridian_seam_strip() {
 
     // 2. Polar bbox crops straddling the antimeridian (x = 0):
     let bbox_cases: &[(&str, u16, [f64; 4])] = &[
-        ("EPSG:3995", 3995, [-400_000.0, 500_000.0, 400_000.0, 1_300_000.0]),
-        ("EPSG:3031", 3031, [-400_000.0, -1_300_000.0, 400_000.0, -500_000.0]),
+        (
+            "EPSG:3995",
+            3995,
+            [-400_000.0, 500_000.0, 400_000.0, 1_300_000.0],
+        ),
+        (
+            "EPSG:3031",
+            3031,
+            [-400_000.0, -1_300_000.0, 400_000.0, -500_000.0],
+        ),
     ];
 
     for &(crs_str, epsg, bbox) in bbox_cases {

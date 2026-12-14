@@ -86,7 +86,8 @@ pub(crate) async fn resolve_where_orderby(
         (Some(w), Some(o)) if !o.trim().is_empty() => (Some(w.clone()), Some(o.clone())),
         _ => {
             let tx = client.transaction().await?;
-            tx.execute("SELECT set_config('pgstac.readonly', 'true', true)", &[]).await?;
+            tx.execute("SELECT set_config('pgstac.readonly', 'true', true)", &[])
+                .await?;
             let row = tx
                 .query_one(
                     "SELECT s._where, s.orderby FROM search_query($1::jsonb, false, $2::jsonb) s",
@@ -94,7 +95,10 @@ pub(crate) async fn resolve_where_orderby(
                 )
                 .await?;
             tx.commit().await?;
-            (row.try_get(0).map_err(shape)?, row.try_get(1).map_err(shape)?)
+            (
+                row.try_get(0).map_err(shape)?,
+                row.try_get(1).map_err(shape)?,
+            )
         }
     };
     let where_clause = where_opt
@@ -121,8 +125,7 @@ pub(crate) async fn reference_items_for_search(
     let shape = |e: tokio_postgres::Error| PgStacError::Shape(e.to_string());
     let (where_clause, orderby) = resolve_where_orderby(client, search).await?;
     let geometry_text = geometry.to_string();
-    let fields =
-        serde_json::json!({ "include": ["assets", "id", "bbox", "collection", "links"] });
+    let fields = serde_json::json!({ "include": ["assets", "id", "bbox", "collection", "links"] });
 
     let meta_row = client
         .query_one(
@@ -155,7 +158,10 @@ pub(crate) async fn reference_items_for_search(
                 .await?;
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
-                out.push((row.try_get(0).map_err(shape)?, row.try_get(1).map_err(shape)?));
+                out.push((
+                    row.try_get(0).map_err(shape)?,
+                    row.try_get(1).map_err(shape)?,
+                ));
             }
             Some(out)
         }
@@ -189,7 +195,11 @@ pub(crate) async fn reference_items_for_search(
         None
     };
 
-    let geom_col = if needs_geom { ", st_asbinary(i.geometry)" } else { "" };
+    let geom_col = if needs_geom {
+        ", st_asbinary(i.geometry)"
+    } else {
+        ""
+    };
     let bounds_iter: Vec<Option<(Bound, Bound)>> = match chunks {
         Some(cs) => cs.into_iter().map(Some).collect(),
         None => vec![None],
@@ -236,7 +246,9 @@ pub(crate) async fn reference_items_for_search(
                 if let Some(ref ustmt) = union_stmt {
                     let item_wkb: Option<Vec<u8>> = row.try_get(1).map_err(shape)?;
                     if let Some(wkb) = item_wkb {
-                        let urow = tx.query_one(ustmt, &[&union_wkb, &geometry_text, &wkb]).await?;
+                        let urow = tx
+                            .query_one(ustmt, &[&union_wkb, &geometry_text, &wkb])
+                            .await?;
                         union_wkb = urow.try_get(0).map_err(shape)?;
                         union_area = urow.try_get(1).map_err(shape)?;
                     }
@@ -341,7 +353,11 @@ impl Plan {
              FROM items WHERE {bounds}({where_clause} AND st_intersects(geometry, st_geomfromgeojson($1::text))) \
              ORDER BY {orderby} LIMIT $2 OFFSET $4"
         );
-        Ok(Self { sql, chunks, descending: direction == Some("DESC") })
+        Ok(Self {
+            sql,
+            chunks,
+            descending: direction == Some("DESC"),
+        })
     }
 
     /// The items of the search that add to `geometry`, in the search's order.
@@ -387,7 +403,11 @@ impl Plan {
         // chunks are read in runs of one, two, four and so on, each run one query over its
         // whole stretch of time: the rows come in the same order, a tile that fills early
         // costs one small query, and one that never fills costs a handful, not one per chunk.
-        let mut runs = Runs { plan: self, next: 0, span: 1 };
+        let mut runs = Runs {
+            plan: self,
+            next: 0,
+            span: 1,
+        };
         let mut step = Step::On;
         // pgSTAC gives its first chunk the whole scan limit and every later one what its
         // counter, which starts at one, leaves of it: one fewer. A first run that opens
@@ -431,7 +451,9 @@ impl Plan {
                 let query = (geometry_text.as_str(), asset_keys.as_slice());
                 if more_in_run {
                     let rest = first_limit - page;
-                    step = self.read(&tx, &mut walk, query, (start, end), page, rest).await?;
+                    step = self
+                        .read(&tx, &mut walk, query, (start, end), page, rest)
+                        .await?;
                 }
                 while matches!(step, Step::On) {
                     // As pgSTAC limits each chunk's query: what the counter leaves of the scan limit.
@@ -487,7 +509,10 @@ impl Plan {
         // Prepared afresh each time, so Postgres plans it for these bounds and prunes to
         // their partitions instead of reusing a plan over all of them.
         let portal = tx
-            .bind(self.sql.as_str(), &[&geometry, &limit, &asset_keys, &offset, start, end, &false])
+            .bind(
+                self.sql.as_str(),
+                &[&geometry, &limit, &asset_keys, &offset, start, end, &false],
+            )
             .await?;
         walk.queries += 1;
         loop {
@@ -541,8 +566,11 @@ struct Runs<'a> {
 
 impl<'a> Runs<'a> {
     fn chunks(&self) -> &'a [(Bound, Bound, bool)] {
-        const UNBOUNDED: &[(Bound, Bound, bool)] =
-            &[(Timestamp::Value(SystemTime::UNIX_EPOCH), Timestamp::Value(SystemTime::UNIX_EPOCH), true)];
+        const UNBOUNDED: &[(Bound, Bound, bool)] = &[(
+            Timestamp::Value(SystemTime::UNIX_EPOCH),
+            Timestamp::Value(SystemTime::UNIX_EPOCH),
+            true,
+        )];
         self.plan.chunks.as_deref().unwrap_or(UNBOUNDED)
     }
 
@@ -562,7 +590,11 @@ impl<'a> Runs<'a> {
         self.span *= 2;
         // Chunks follow one another in time, so a run's bounds are its two ends'.
         let (first, last) = (chunks.get(from)?, &chunks[self.next - 1]);
-        Some(if self.plan.descending { (&last.0, &first.1) } else { (&first.0, &last.1) })
+        Some(if self.plan.descending {
+            (&last.0, &first.1)
+        } else {
+            (&first.0, &last.1)
+        })
     }
 }
 
@@ -618,7 +650,10 @@ impl Walk<'_> {
                 assets: Default::default(),
                 self_href: None,
             };
-            match row.try_get::<_, Option<Vec<Option<String>>>>(3).map_err(shape)? {
+            match row
+                .try_get::<_, Option<Vec<Option<String>>>>(3)
+                .map_err(shape)?
+            {
                 Some(hrefs) => {
                     let self_href: Option<String> = row.try_get(5).map_err(shape)?;
                     if !set_hrefs(&mut item, self.assets, hrefs, self_href) {
@@ -684,7 +719,8 @@ fn set_hrefs(
                 }
             }
         }
-        item.assets.insert(key.clone(), serde_json::json!({ "href": href }));
+        item.assets
+            .insert(key.clone(), serde_json::json!({ "href": href }));
     }
     true
 }

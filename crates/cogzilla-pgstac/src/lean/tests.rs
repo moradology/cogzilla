@@ -6,9 +6,18 @@ fn ts(secs: u64) -> Bound {
 
 #[test]
 fn deterministic_orderby_appends_missing_pk_tiebreakers() {
-    assert_eq!(deterministic_orderby("datetime DESC, id DESC"), "datetime DESC, id DESC, collection ASC");
-    assert_eq!(deterministic_orderby("datetime ASC, collection DESC, id ASC"), "datetime ASC, collection DESC, id ASC");
-    assert_eq!(deterministic_orderby("datetime DESC"), "datetime DESC, collection ASC, id ASC");
+    assert_eq!(
+        deterministic_orderby("datetime DESC, id DESC"),
+        "datetime DESC, id DESC, collection ASC"
+    );
+    assert_eq!(
+        deterministic_orderby("datetime ASC, collection DESC, id ASC"),
+        "datetime ASC, collection DESC, id ASC"
+    );
+    assert_eq!(
+        deterministic_orderby("datetime DESC"),
+        "datetime DESC, collection ASC, id ASC"
+    );
 }
 
 #[test]
@@ -32,7 +41,10 @@ fn set_hrefs_validates_length_presence_and_absoluteness() {
         ],
         None,
     ));
-    assert_eq!(item.asset_href("visual").as_deref(), Some("https://example.test/v.tif"));
+    assert_eq!(
+        item.asset_href("visual").as_deref(),
+        Some("https://example.test/v.tif")
+    );
     assert_eq!(item.asset_href("nir").as_deref(), Some("/data/nir.tif"));
 
     // /vsi* paths also count as absolute.
@@ -66,13 +78,19 @@ fn set_hrefs_validates_length_presence_and_absoluteness() {
     assert!(!set_hrefs(
         &mut item,
         &assets,
-        vec![Some("./relative.tif".into()), Some("https://example.test/n.tif".into())],
+        vec![
+            Some("./relative.tif".into()),
+            Some("https://example.test/n.tif".into())
+        ],
         None,
     ));
     assert!(!set_hrefs(
         &mut item,
         &assets,
-        vec![Some("relative.tif".into()), Some("https://example.test/n.tif".into())],
+        vec![
+            Some("relative.tif".into()),
+            Some("https://example.test/n.tif".into())
+        ],
         None,
     ));
 
@@ -153,11 +171,21 @@ fn issue_1704_w2_lean_malformed_remote_self_href_rejects_root_relative_asset() {
     assert!(set_hrefs(
         &mut mixed,
         &["visual".to_string(), "evil".to_string()],
-        vec![Some("/tiles/1.tif".into()), Some("file:///etc/passwd".into())],
+        vec![
+            Some("/tiles/1.tif".into()),
+            Some("file:///etc/passwd".into())
+        ],
         Some("HTTP://example.com/stac/items/mixed.json".into()),
     ));
-    assert_eq!(mixed.asset_href("visual").as_deref(), Some("HTTP://example.com/tiles/1.tif"));
-    assert!(mixed.check_asset_href_remote_policy("HTTP://example.com/tiles/1.tif").is_ok());
+    assert_eq!(
+        mixed.asset_href("visual").as_deref(),
+        Some("HTTP://example.com/tiles/1.tif")
+    );
+    assert!(
+        mixed
+            .check_asset_href_remote_policy("HTTP://example.com/tiles/1.tif")
+            .is_ok()
+    );
     assert!(matches!(
         mixed.check_asset_href_remote_policy("file:///etc/passwd"),
         Err(PgStacError::ForbiddenLocalAsset(_))
@@ -172,7 +200,11 @@ fn runs_groups_chunks_exponentially_folding_empty_chunks() {
         chunks: None,
         descending: false,
     };
-    let mut runs = Runs { plan: &unbounded, next: 0, span: 1 };
+    let mut runs = Runs {
+        plan: &unbounded,
+        next: 0,
+        span: 1,
+    };
     assert!(runs.more());
     assert!(runs.next().is_some());
     assert!(!runs.more());
@@ -191,7 +223,11 @@ fn runs_groups_chunks_exponentially_folding_empty_chunks() {
         ]),
         descending: false,
     };
-    let mut runs = Runs { plan: &asc, next: 0, span: 1 };
+    let mut runs = Runs {
+        plan: &asc,
+        next: 0,
+        span: 1,
+    };
     assert_eq!(runs.next(), Some((&ts(0), &ts(30))));
     assert_eq!(runs.next(), Some((&ts(30), &ts(50))));
     assert_eq!(runs.next(), Some((&ts(50), &ts(60))));
@@ -208,7 +244,11 @@ fn runs_groups_chunks_exponentially_folding_empty_chunks() {
         ]),
         descending: true,
     };
-    let mut runs = Runs { plan: &desc, next: 0, span: 1 };
+    let mut runs = Runs {
+        plan: &desc,
+        next: 0,
+        span: 1,
+    };
     assert_eq!(runs.next(), Some((&ts(40), &ts(60))));
     assert_eq!(runs.next(), Some((&ts(20), &ts(40))));
     assert_eq!(runs.next(), None);

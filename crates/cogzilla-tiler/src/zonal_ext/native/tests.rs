@@ -1,10 +1,10 @@
-use cogzilla_zonal::PolygonMaskCrsExt;
 use super::*;
-use std::collections::BTreeMap;
-use cogzilla_io::MemoryByteStore;
 use crate::ExprProgram;
+use cogzilla_io::MemoryByteStore;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_zonal::PolygonMaskCrsExt;
 use cogzilla_zonal::zone_types::{ZoneFeature, ZoneGeometry, ZoneValue};
+use std::collections::BTreeMap;
 
 fn make_cog(vals: &[f32], w: u32, h: u32, bbox: [f64; 4]) -> Vec<u8> {
     GeoTiffBuilder::new(w, h)
@@ -13,13 +13,7 @@ fn make_cog(vals: &[f32], w: u32, h: u32, bbox: [f64; 4]) -> Vec<u8> {
 }
 
 fn square_poly(x0: f64, y0: f64, x1: f64, y1: f64) -> ZoneGeometry {
-    ZoneGeometry::Polygon(vec![vec![
-        [x0, y0],
-        [x1, y0],
-        [x1, y1],
-        [x0, y1],
-        [x0, y0],
-    ]])
+    ZoneGeometry::Polygon(vec![vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]])
 }
 
 #[test]
@@ -43,7 +37,11 @@ fn burn_zones_to_geobox_rasterizes_polygon_labels() {
     )
     .unwrap();
     match burned {
-        BurnedLabels::I32 { data, width, height } => {
+        BurnedLabels::I32 {
+            data,
+            width,
+            height,
+        } => {
             assert_eq!((width, height), (8, 8));
             assert_eq!(data.len(), 64);
             let non_zero = data.iter().filter(|&&l| l != 0).count();
@@ -71,7 +69,9 @@ async fn compute_native_exact_multi_cog_expr_stats_covers_ndvi_nodata_empty_and_
     let c_red = ctx.open_cog("mem://red.tif").await.unwrap();
     let c_other = ctx.open_cog("mem://other.tif").await.unwrap();
 
-    let (pm, _) = PolygonMask::from_zone_geometry_in_crs(&square_poly(-10.0, 40.0, -9.0, 41.0), None).unwrap();
+    let (pm, _) =
+        PolygonMask::from_zone_geometry_in_crs(&square_poly(-10.0, 40.0, -9.0, 41.0), None)
+            .unwrap();
     let prog = ExprProgram::compile("(b1-b2)/(b1+b2)").unwrap();
     let exprs = vec![("ndvi".to_string(), prog)];
     let stats_opts = StatsOptions::default();
@@ -115,7 +115,8 @@ async fn compute_native_exact_multi_cog_expr_stats_covers_ndvi_nodata_empty_and_
     assert!(res["b1"]["valid_percent"].as_f64().unwrap() < 95.0);
 
     // Disjoint polygon -> empty stats (valid_pixels == 0)
-    let (pm_out, _) = PolygonMask::from_zone_geometry_in_crs(&square_poly(5.0, 5.0, 6.0, 6.0), None).unwrap();
+    let (pm_out, _) =
+        PolygonMask::from_zone_geometry_in_crs(&square_poly(5.0, 5.0, 6.0, 6.0), None).unwrap();
     let empty = compute_native_exact_multi_cog_expr_stats(
         &ctx,
         &[c_nir.clone(), c_red],
@@ -166,7 +167,9 @@ async fn compute_native_exact_mosaic_fold_stats_covers_mean_count_errors_and_het
     let s2 = ctx.open_cog("mem://s2.tif").await.unwrap();
     let other = ctx.open_cog("mem://other.tif").await.unwrap();
 
-    let (pm, _) = PolygonMask::from_zone_geometry_in_crs(&square_poly(-10.0, 40.0, -9.0, 41.0), None).unwrap();
+    let (pm, _) =
+        PolygonMask::from_zone_geometry_in_crs(&square_poly(-10.0, 40.0, -9.0, 41.0), None)
+            .unwrap();
     let stats_opts = StatsOptions::default();
 
     // Empty assets -> Ok(None)
@@ -193,7 +196,10 @@ async fn compute_native_exact_mosaic_fold_stats_covers_mean_count_errors_and_het
     // Two co-registered scenes with Mean -> 20.0
     let (mean_val, used) = compute_native_exact_mosaic_fold_stats(
         &ctx,
-        &[("mem://s1.tif".into(), s1.clone()), ("mem://s2.tif".into(), s2.clone())],
+        &[
+            ("mem://s1.tif".into(), s1.clone()),
+            ("mem://s2.tif".into(), s2.clone()),
+        ],
         &MosaicFoldStatsParams {
             pm: &pm,
             max_size: 64,
@@ -214,7 +220,10 @@ async fn compute_native_exact_mosaic_fold_stats_covers_mean_count_errors_and_het
     // Selection::Count -> 2.0
     let (cnt_val, _) = compute_native_exact_mosaic_fold_stats(
         &ctx,
-        &[("mem://s1.tif".into(), s1.clone()), ("mem://s2.tif".into(), s2.clone())],
+        &[
+            ("mem://s1.tif".into(), s1.clone()),
+            ("mem://s2.tif".into(), s2.clone()),
+        ],
         &MosaicFoldStatsParams {
             pm: &pm,
             max_size: 64,
@@ -234,7 +243,10 @@ async fn compute_native_exact_mosaic_fold_stats_covers_mean_count_errors_and_het
     // LastBandLow on 1-band scenes -> BadRequest
     let err = compute_native_exact_mosaic_fold_stats(
         &ctx,
-        &[("mem://s1.tif".into(), s1.clone()), ("mem://s2.tif".into(), s2)],
+        &[
+            ("mem://s1.tif".into(), s1.clone()),
+            ("mem://s2.tif".into(), s2),
+        ],
         &MosaicFoldStatsParams {
             pm: &pm,
             max_size: 64,
@@ -254,7 +266,10 @@ async fn compute_native_exact_mosaic_fold_stats_covers_mean_count_errors_and_het
     assert!(
         compute_native_exact_mosaic_fold_stats(
             &ctx,
-            &[("mem://s1.tif".into(), s1), ("mem://other.tif".into(), other)],
+            &[
+                ("mem://s1.tif".into(), s1),
+                ("mem://other.tif".into(), other)
+            ],
             &MosaicFoldStatsParams {
                 pm: &pm,
                 max_size: 64,
@@ -350,7 +365,10 @@ async fn multi_cog_and_mosaic_fold_enforce_working_mem_and_preserve_400_caps_190
         // 3. Mosaic fold: route-specific 400 cap (`max_fold_bytes`) MUST stay BadRequest even on tight budget.
         let err_400 = compute_native_exact_mosaic_fold_stats(
             &ctx1,
-            &[("mem://a.tif".into(), a1.clone()), ("mem://b.tif".into(), b1.clone())],
+            &[
+                ("mem://a.tif".into(), a1.clone()),
+                ("mem://b.tif".into(), b1.clone()),
+            ],
             &MosaicFoldStatsParams {
                 pm: &pm,
                 max_size: 2048,
@@ -419,7 +437,8 @@ async fn multi_cog_and_mosaic_fold_enforce_working_mem_and_preserve_400_caps_190
 }
 
 #[tokio::test]
-async fn cross_pipeline_exact_coverage_parity_with_varying_values_fractional_edges_and_nodata_1904() {
+async fn cross_pipeline_exact_coverage_parity_with_varying_values_fractional_edges_and_nodata_1904()
+{
     use crate::cog_reader::CogReader;
     use crate::plan::ReadOpts;
     use crate::statistics::compute_statistics_with_options;
@@ -462,8 +481,14 @@ async fn cross_pipeline_exact_coverage_parity_with_varying_values_fractional_edg
         })
         .build_f32_planes(&[fine]);
     store.insert("mem://pyramid.tif", pyramid);
-    store.insert("mem://parity.tif", make_cog(&pixels, w as u32, h as u32, bbox));
-    store.insert("mem://dummy.tif", make_cog(&vec![1.0f32; w * h], w as u32, h as u32, bbox));
+    store.insert(
+        "mem://parity.tif",
+        make_cog(&pixels, w as u32, h as u32, bbox),
+    );
+    store.insert(
+        "mem://dummy.tif",
+        make_cog(&vec![1.0f32; w * h], w as u32, h as u32, bbox),
+    );
     let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
     let cog = ctx.open_cog("mem://parity.tif").await.unwrap();
     let dummy = ctx.open_cog("mem://dummy.tif").await.unwrap();
@@ -471,32 +496,17 @@ async fn cross_pipeline_exact_coverage_parity_with_varying_values_fractional_edg
     let stats_opts = StatsOptions::default();
 
     // Route 1: zonal_native::compute_native_exact_polygon_stats (ExactAreaFraction)
-    let r_native = compute_native_exact_polygon_stats(
-        &ctx,
-        &cog,
-        &crs,
-        &pm,
-        64,
-        false,
-        None,
-        &stats_opts,
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let r_native =
+        compute_native_exact_polygon_stats(&ctx, &cog, &crs, &pm, 64, false, None, &stats_opts)
+            .await
+            .unwrap()
+            .unwrap();
 
     // Route 2: statistics::compute_statistics_with_options (ExactAreaFraction, no explicit dims)
-    let r_stats = compute_statistics_with_options(
-        &ctx,
-        &cog,
-        64,
-        Some(&pm),
-        false,
-        None,
-        &stats_opts,
-    )
-    .await
-    .unwrap();
+    let r_stats =
+        compute_statistics_with_options(&ctx, &cog, 64, Some(&pm), false, None, &stats_opts)
+            .await
+            .unwrap();
 
     // Route 3: zonal_ext::native::compute_native_exact_multi_cog_expr_stats (`b1`, ExactAreaFraction)
     let exprs = vec![("b1".to_string(), ExprProgram::compile("b1").unwrap())];
@@ -518,24 +528,34 @@ async fn cross_pipeline_exact_coverage_parity_with_varying_values_fractional_edg
     .unwrap();
 
     // Route 4: zonal_ext::dataset::compute_dataset_polygon_stats (ExactAreaFraction on full 16x16 grid)
-    let reader = CogReader::open(Arc::clone(&ctx), "mem://parity.tif").await.unwrap();
-    let r_dataset = compute_dataset_polygon_stats(
-        &reader,
-        &pm,
-        bbox,
-        16,
-        &ReadOpts::default(),
-        &stats_opts,
-    )
-    .await
-    .unwrap();
+    let reader = CogReader::open(Arc::clone(&ctx), "mem://parity.tif")
+        .await
+        .unwrap();
+    let r_dataset =
+        compute_dataset_polygon_stats(&reader, &pm, bbox, 16, &ReadOpts::default(), &stats_opts)
+            .await
+            .unwrap();
 
-    let assert_same_stats = |name: &str, actual: &serde_json::Value, expected: &serde_json::Value| {
-        for metric in ["count", "min", "max", "mean", "std", "sum", "percentile_2", "percentile_98"] {
-            let expected = expected["b1"][metric].as_f64().unwrap();
-            assert_eq!(actual["b1"][metric].as_f64(), Some(expected), "{name}: {metric}");
-        }
-    };
+    let assert_same_stats =
+        |name: &str, actual: &serde_json::Value, expected: &serde_json::Value| {
+            for metric in [
+                "count",
+                "min",
+                "max",
+                "mean",
+                "std",
+                "sum",
+                "percentile_2",
+                "percentile_98",
+            ] {
+                let expected = expected["b1"][metric].as_f64().unwrap();
+                assert_eq!(
+                    actual["b1"][metric].as_f64(),
+                    Some(expected),
+                    "{name}: {metric}"
+                );
+            }
+        };
     let reference = &r_native["b1"];
     let ref_count = reference["count"].as_f64().unwrap();
     let ref_sum = reference["sum"].as_f64().unwrap();
@@ -557,26 +577,62 @@ async fn cross_pipeline_exact_coverage_parity_with_varying_values_fractional_edg
     ];
 
     let pyramid = ctx.open_cog("mem://pyramid.tif").await.unwrap();
-    assert_eq!((pyramid.index.ifds[1].width, pyramid.index.ifds[1].height), (16, 16));
-    let overview_opts = StatsOptions { max_size_explicit: true, ..stats_opts.clone() };
+    assert_eq!(
+        (pyramid.index.ifds[1].width, pyramid.index.ifds[1].height),
+        (16, 16)
+    );
+    let overview_opts = StatsOptions {
+        max_size_explicit: true,
+        ..stats_opts.clone()
+    };
     // The native single-COG path declines downsampling. Give the polygon a
     // full-extent shell so its fallback grid aligns with the reader grid.
     let ZoneGeometry::Polygon(mut shell) = square_poly(bbox[0], bbox[1], bbox[2], bbox[3]) else {
         unreachable!();
     };
-    let ZoneGeometry::Polygon(hole) = poly.clone() else { unreachable!() };
+    let ZoneGeometry::Polygon(hole) = poly.clone() else {
+        unreachable!()
+    };
     shell.extend(hole);
-    let (cutout, _) = PolygonMask::from_zone_geometry_in_crs(&ZoneGeometry::Polygon(shell), None).unwrap();
+    let (cutout, _) =
+        PolygonMask::from_zone_geometry_in_crs(&ZoneGeometry::Polygon(shell), None).unwrap();
     let overview_stats = compute_statistics_with_options(
-        &ctx, &pyramid, 16, Some(&cutout), false, None, &overview_opts,
-    ).await.unwrap();
+        &ctx,
+        &pyramid,
+        16,
+        Some(&cutout),
+        false,
+        None,
+        &overview_opts,
+    )
+    .await
+    .unwrap();
     let overview_native = compute_native_exact_polygon_stats(
-        &ctx, &cog, &crs, &cutout, 16, false, None, &overview_opts,
-    ).await.unwrap().unwrap();
-    let pyramid_reader = CogReader::open(Arc::clone(&ctx), "mem://pyramid.tif").await.unwrap();
+        &ctx,
+        &cog,
+        &crs,
+        &cutout,
+        16,
+        false,
+        None,
+        &overview_opts,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let pyramid_reader = CogReader::open(Arc::clone(&ctx), "mem://pyramid.tif")
+        .await
+        .unwrap();
     let overview_stream = compute_dataset_polygon_stats(
-        &pyramid_reader, &cutout, bbox, 16, &ReadOpts::default(), &overview_opts,
-    ).await.unwrap();
+        &pyramid_reader,
+        &cutout,
+        bbox,
+        16,
+        &ReadOpts::default(),
+        &overview_opts,
+    )
+    .await
+    .unwrap();
     assert_eq!(overview_native["b1"]["count"].as_f64(), Some(165.5));
     assert_same_stats("overview", &overview_stats, &overview_native);
     assert_same_stats("stream pyramid", &overview_stream, &overview_native);
@@ -611,14 +667,14 @@ async fn cross_pipeline_exact_coverage_parity_with_varying_values_fractional_edg
     #[cfg(feature = "zarr")]
     {
         // Route 6: zarr::zonal::compute_zarr_mask_stats_bands_with_ctx on identical 16x16 WGS84 grid & pixel values.
-        use cogzilla_raster::Affine2D;
-        use cogzilla_zarr::{
-            ArrangedDims, ArrayMeta, MemoryStore, SelectedVariable, ZarrCrs, ZarrGeo, ZarrGrid,
-        };
         use crate::zarr::cache::ZarrCaches;
         use crate::zarr::ctx::ZarrVarCtx;
         use crate::zarr::render::ZarrBandSelection;
         use crate::zarr::zonal::{ZarrMaskStatsRequest, compute_zarr_mask_stats_bands_with_ctx};
+        use cogzilla_raster::Affine2D;
+        use cogzilla_zarr::{
+            ArrangedDims, ArrayMeta, MemoryStore, SelectedVariable, ZarrCrs, ZarrGeo, ZarrGrid,
+        };
 
         let mut zstore = MemoryStore::new();
         let raw_bytes: Vec<u8> = pixels.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -713,19 +769,18 @@ async fn cross_pipeline_exact_coverage_parity_with_varying_values_fractional_edg
         height: Some(16),
         ..StatsOptions::default()
     };
-    let r_binary = compute_statistics_with_options(
-        &ctx,
-        &cog,
-        64,
-        Some(&pm),
-        false,
-        None,
-        &explicit_opts,
-    )
-    .await
-    .unwrap();
-    assert_eq!(crate::CoverageModel::for_statistics(&stats_opts), crate::CoverageModel::ExactAreaFraction);
-    assert_eq!(crate::CoverageModel::for_statistics(&explicit_opts), crate::CoverageModel::AllTouchedBinary);
+    let r_binary =
+        compute_statistics_with_options(&ctx, &cog, 64, Some(&pm), false, None, &explicit_opts)
+            .await
+            .unwrap();
+    assert_eq!(
+        crate::CoverageModel::for_statistics(&stats_opts),
+        crate::CoverageModel::ExactAreaFraction
+    );
+    assert_eq!(
+        crate::CoverageModel::for_statistics(&explicit_opts),
+        crate::CoverageModel::AllTouchedBinary
+    );
     let binary_count = r_binary["b1"]["count"].as_f64().unwrap();
     assert!(
         binary_count > ref_count + 5.0,
@@ -736,12 +791,22 @@ async fn cross_pipeline_exact_coverage_parity_with_varying_values_fractional_edg
     // half-pixel edge hits two sub-cells, giving 28 x 31 touched sub-cells.
     #[cfg(feature = "mosaic")]
     {
-        assert_eq!(crate::CoverageModel::for_pgstac(3), Ok(crate::CoverageModel::SubCellGrid(3)));
+        assert_eq!(
+            crate::CoverageModel::for_pgstac(3),
+            Ok(crate::CoverageModel::SubCellGrid(3))
+        );
         let shape = crate::pgstac_ops::rings_on_grid(&pm, bbox, (w, h), false);
         let subcell = crate::pgstac_ops::compute_band_statistics_from_planes(
             vec![pixels.iter().copied().map(f64::from).collect()],
-            &["b1".into()], &shape, w, h, &crate::zonal_grid::StatsOptions::default(), 3, false,
-        ).unwrap();
+            &["b1".into()],
+            &shape,
+            w,
+            h,
+            &crate::zonal_grid::StatsOptions::default(),
+            3,
+            false,
+        )
+        .unwrap();
         // Exclude the interior nodata pixel (9 cells) and the edge nodata pixel (6).
         let count = subcell["b1"]["count"].as_f64().unwrap();
         assert!(ref_count < count && count < binary_count);
@@ -759,8 +824,13 @@ async fn mosaic_median_fold_grows_working_mem_lease_across_scenes_1904() {
     // - 14-scene Median estimate: max(fold 16 MiB, eval 13 MiB) = 16 MiB
     let (w, h) = (512u32, 512u32);
     let bbox = [-10.0, 40.0, -9.0, 41.0];
-    let (pm, _) = PolygonMask::from_zone_geometry_in_crs(&square_poly(-10.0, 40.0, -9.0, 41.0), None).unwrap();
-    let stats_opts = StatsOptions { area_weighted: false, ..StatsOptions::default() };
+    let (pm, _) =
+        PolygonMask::from_zone_geometry_in_crs(&square_poly(-10.0, 40.0, -9.0, 41.0), None)
+            .unwrap();
+    let stats_opts = StatsOptions {
+        area_weighted: false,
+        ..StatsOptions::default()
+    };
 
     let store = MemoryByteStore::new();
     for i in 0..14usize {
@@ -773,8 +843,8 @@ async fn mosaic_median_fold_grows_working_mem_lease_across_scenes_1904() {
 
     // The 14 MiB budget fits one scene. Fourteen scenes require 16 MiB.
     let mid_budget = Arc::new(WorkingMemoryBudget::new(14 * 1024 * 1024));
-    let ctx_mid = TilerContext::new(store.clone(), 4 * 1024 * 1024)
-        .with_working_mem(Arc::clone(&mid_budget));
+    let ctx_mid =
+        TilerContext::new(store.clone(), 4 * 1024 * 1024).with_working_mem(Arc::clone(&mid_budget));
     let mut cogs_mid = Vec::with_capacity(14);
     for i in 0..14usize {
         let url = format!("mem://s{i}.tif");
@@ -828,8 +898,8 @@ async fn mosaic_median_fold_grows_working_mem_lease_across_scenes_1904() {
 
     // 3. Generous 32 MiB budget succeeds for all 14 scenes (median of 1..=14 is 7.5).
     let big_budget = Arc::new(WorkingMemoryBudget::new(32 * 1024 * 1024));
-    let ctx_big = TilerContext::new(store, 4 * 1024 * 1024)
-        .with_working_mem(Arc::clone(&big_budget));
+    let ctx_big =
+        TilerContext::new(store, 4 * 1024 * 1024).with_working_mem(Arc::clone(&big_budget));
     let mut cogs_big = Vec::with_capacity(14);
     for i in 0..14usize {
         let url = format!("mem://s{i}.tif");

@@ -14,14 +14,9 @@ fn vector_tile_plan_unifies_tile_size_aliases_with_raster() {
         ("algorithm=contours&scale=2", 512),
     ] {
         let pq = parse_query(Some(qs));
-        let (plan, _, _) = plan_vector_tile_from_query(
-            &pq,
-            "WebMercatorQuad",
-            coord,
-            None,
-            VectorTileFormat::Mvt,
-        )
-        .unwrap();
+        let (plan, _, _) =
+            plan_vector_tile_from_query(&pq, "WebMercatorQuad", coord, None, VectorTileFormat::Mvt)
+                .unwrap();
         assert_eq!(plan.base_ts, expected_ts, "query: {qs}");
     }
 
@@ -54,14 +49,9 @@ fn vector_tile_plan_unifies_tile_size_aliases_with_raster() {
         "algorithm=contours&size=1&buffer=256",
     ] {
         let pq = parse_query(Some(qs));
-        let err = plan_vector_tile_from_query(
-            &pq,
-            "WebMercatorQuad",
-            coord,
-            None,
-            VectorTileFormat::Mvt,
-        )
-        .unwrap_err();
+        let err =
+            plan_vector_tile_from_query(&pq, "WebMercatorQuad", coord, None, VectorTileFormat::Mvt)
+                .unwrap_err();
         assert!(
             matches!(err, TilerError::BadRequest(_)),
             "expected BadRequest for {qs}, got {err:?}"
@@ -91,9 +81,7 @@ async fn stac_contours_preserves_exact_f64_precision_and_rejects_complex() {
         &grid_vals,
         1,
         cogzilla_tiler::SampleType::Float64,
-        cogzilla_tiff::geotiff::GeoTiffGridSpec::uncompressed(
-            w, h, bbox, 4326, false,
-        ),
+        cogzilla_tiff::geotiff::GeoTiffGridSpec::uncompressed(w, h, bbox, 4326, false),
     );
     let dir = std::env::temp_dir().join(format!(
         "cogzilla_stac_f64_contours_{}_{}",
@@ -161,7 +149,9 @@ async fn stac_contours_preserves_exact_f64_precision_and_rejects_complex() {
         .collect();
     assert!(
         elevs.iter().any(|&e| (e - (base + step)).abs() < 1e-12)
-            && elevs.iter().any(|&e| (e - (base + 2.0 * step)).abs() < 1e-12),
+            && elevs
+                .iter()
+                .any(|&e| (e - (base + 2.0 * step)).abs() < 1e-12),
         "expected f64 contours at 1024.00001 and 1024.00002, got {elevs:?}"
     );
 
@@ -170,7 +160,11 @@ async fn stac_contours_preserves_exact_f64_precision_and_rejects_complex() {
     complex_ifd.sample_type = cogzilla_tiler::SampleType::CFloat32;
     let mut complex_index = (*stac.cogs[0].index).clone();
     complex_index.ifds = vec![complex_ifd].into();
-    let complex_cog = Arc::new(OpenedCog::from_index(999, "mem://complex.tif", complex_index));
+    let complex_cog = Arc::new(OpenedCog::from_index(
+        999,
+        "mem://complex.tif",
+        complex_index,
+    ));
     let err = scalar_band_request_for_contours(
         &parse_query(Some("complex_mode=magnitude")),
         &[complex_cog],

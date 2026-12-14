@@ -21,7 +21,8 @@ fn wmts_builder_escapes_and_handles_antimeridian() {
         minzoom: 1,
         maxzoom: 2,
         media_type: wmts_media_type("jpg"),
-        tile_template: "http://host/tiles/WebMercatorQuad/{TileMatrix}/{TileCol}/{TileRow}.jpg?a=1&b=2".into(),
+        tile_template:
+            "http://host/tiles/WebMercatorQuad/{TileMatrix}/{TileCol}/{TileRow}.jpg?a=1&b=2".into(),
     };
     let xml = build_wmts_capabilities_xml(&WmtsCapabilitiesSpec {
         service_title: "Svc & Co",
@@ -136,7 +137,13 @@ fn ogc_tileset_doc_omits_none_fields_and_preserves_empty_limits() {
         limits: None,
         links: vec![],
     });
-    for absent in ["id", "tileMatrixSetId", "tileMatrixSetURI", "accessConstraints", "tileMatrixSetLimits"] {
+    for absent in [
+        "id",
+        "tileMatrixSetId",
+        "tileMatrixSetURI",
+        "accessConstraints",
+        "tileMatrixSetLimits",
+    ] {
         assert!(minimal.get(absent).is_none(), "unexpected {absent}");
     }
 
@@ -153,5 +160,11 @@ fn ogc_tileset_doc_omits_none_fields_and_preserves_empty_limits() {
         links: vec![],
     });
     assert_eq!(with_empty_limits["tileMatrixSetLimits"], json!([]));
-    assert_eq!((&with_empty_limits["id"], &with_empty_limits["tileMatrixSetId"]), (&json!("T"), &json!("T")));
+    assert_eq!(
+        (
+            &with_empty_limits["id"],
+            &with_empty_limits["tileMatrixSetId"]
+        ),
+        (&json!("T"), &json!("T"))
+    );
 }

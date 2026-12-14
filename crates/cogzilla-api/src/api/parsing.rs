@@ -196,8 +196,15 @@ pub fn route_supports_pixel_selection(segs: &[&str]) -> bool {
         ["mosaic" | "mosaicjson", "points"] => true,
         ["mosaic" | "mosaicjson", "profile"] => true,
         ["mosaic" | "mosaicjson", "viewer"] => true,
-        ["mosaic" | "mosaicjson", _, "tilejson.json" | "map.html" | "WMTSCapabilities.xml"]
-        | ["mosaic" | "mosaicjson", "tilejson.json" | "map.html" | "WMTSCapabilities.xml"] => true,
+        [
+            "mosaic" | "mosaicjson",
+            _,
+            "tilejson.json" | "map.html" | "WMTSCapabilities.xml",
+        ]
+        | [
+            "mosaic" | "mosaicjson",
+            "tilejson.json" | "map.html" | "WMTSCapabilities.xml",
+        ] => true,
         _ => false,
     }
 }
@@ -209,12 +216,18 @@ pub fn route_applies_algorithm(segs: &[&str]) -> bool {
     if segs.first() == Some(&"tiles") && segs.len() == 5 {
         return true;
     }
-    if !matches!(segs.first(), Some(&("cog" | "stac" | "mosaicjson" | "mosaic" | "pmtiles"))) {
+    if !matches!(
+        segs.first(),
+        Some(&("cog" | "stac" | "mosaicjson" | "mosaic" | "pmtiles"))
+    ) {
         return false;
     }
     let named = |route: &str| {
-        segs.get(1)
-            .is_some_and(|s| *s == route || s.strip_prefix(route).is_some_and(|ext| ext.starts_with('.')))
+        segs.get(1).is_some_and(|s| {
+            *s == route
+                || s.strip_prefix(route)
+                    .is_some_and(|ext| ext.starts_with('.'))
+        })
     };
     matches!(
         segs.last(),
@@ -343,7 +356,15 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
     let family = segs.first().copied().unwrap_or("");
     if !matches!(
         family,
-        "cog" | "stac" | "mosaicjson" | "mosaic" | "tiles" | "colorMaps" | "zarr" | "pmtiles" | "datasets"
+        "cog"
+            | "stac"
+            | "mosaicjson"
+            | "mosaic"
+            | "tiles"
+            | "colorMaps"
+            | "zarr"
+            | "pmtiles"
+            | "datasets"
     ) {
         return Ok(());
     }
@@ -399,13 +420,23 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
     let only_on = |k: &str, routes: &str| {
         unsupported(k, format!("parameter '{k}' is only supported on {routes}"))
     };
-    let has = |names: &[&str]| pq.keys.iter().find(|k| names.contains(&k.as_str())).map(String::as_str);
-    let is_dataset_family = matches!(segs[0], "cog" | "stac" | "mosaicjson" | "mosaic" | "zarr" | "pmtiles");
+    let has = |names: &[&str]| {
+        pq.keys
+            .iter()
+            .find(|k| names.contains(&k.as_str()))
+            .map(String::as_str)
+    };
+    let is_dataset_family = matches!(
+        segs[0],
+        "cog" | "stac" | "mosaicjson" | "mosaic" | "zarr" | "pmtiles"
+    );
     let route = |name: &str| {
         is_dataset_family
-            && segs
-                .get(1)
-                .is_some_and(|s| *s == name || s.strip_prefix(name).is_some_and(|rest| rest.starts_with('.')))
+            && segs.get(1).is_some_and(|s| {
+                *s == name
+                    || s.strip_prefix(name)
+                        .is_some_and(|rest| rest.starts_with('.'))
+            })
     };
     let is_ogc_map = is_dataset_family && segs.get(1) == Some(&"map");
     let is_tileset_meta = is_dataset_family && segs.get(1) == Some(&"tiles") && segs.len() <= 3;
@@ -498,7 +529,9 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
     {
         return Err(unsupported(
             k,
-            format!("parameter '{k}' is not supported when explicit {{w}}x{{h}} dimensions are given"),
+            format!(
+                "parameter '{k}' is not supported when explicit {{w}}x{{h}} dimensions are given"
+            ),
         ));
     }
     let last_seg = segs.last().copied().unwrap_or("");
@@ -570,10 +603,7 @@ pub struct TileJsonOverrideParams<'a> {
 
 /// Apply TiTiler `minzoom`, `maxzoom`, `tile_format`, and `tile_scale` query overrides to a
 /// TileJSON document, stripping those TileJSON-only params from the forwarded tile URL template.
-pub fn apply_tilejson_overrides(
-    tj: &mut serde_json::Value,
-    params: &TileJsonOverrideParams<'_>,
-) {
+pub fn apply_tilejson_overrides(tj: &mut serde_json::Value, params: &TileJsonOverrideParams<'_>) {
     let TileJsonOverrideParams {
         tile_scale,
         tile_format,
@@ -590,9 +620,7 @@ pub fn apply_tilejson_overrides(
         Some(sc) if sc > 1 => format!("@{sc}x"),
         _ => String::new(),
     };
-    let ext_suffix = tile_format
-        .map(|f| format!(".{f}"))
-        .unwrap_or_default();
+    let ext_suffix = tile_format.map(|f| format!(".{f}")).unwrap_or_default();
     let tile_url = if filtered_query.is_empty() {
         format!("{origin}/{route_prefix}/tiles/{tms}/{{z}}/{{x}}/{{y}}{scale_suffix}{ext_suffix}")
     } else {
@@ -603,7 +631,8 @@ pub fn apply_tilejson_overrides(
     tj["tiles"] = serde_json::json!([tile_url]);
     let cur_min = tj.get("minzoom").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
     let cur_max = tj.get("maxzoom").and_then(|v| v.as_u64()).unwrap_or(22) as u8;
-    let (new_min, new_max) = cogzilla_tiler::plan::dims::resolve_zoom_range(cur_min, cur_max, minzoom, maxzoom);
+    let (new_min, new_max) =
+        cogzilla_tiler::plan::dims::resolve_zoom_range(cur_min, cur_max, minzoom, maxzoom);
     tj["minzoom"] = serde_json::json!(new_min);
     tj["maxzoom"] = serde_json::json!(new_max);
     if let Some(center) = tj.get_mut("center").and_then(|v| v.as_array_mut())
@@ -638,12 +667,13 @@ pub fn project_bounds_to_crs(
                 return Ok(wgs84_bounds);
             }
             return native_crs
-                .transformer_to(dst_crs).bounds(cogzilla_tiler::Bounds::from_array(native_bounds)).ok().map(cogzilla_tiler::Bounds::to_array)
+                .transformer_to(dst_crs)
+                .bounds(cogzilla_tiler::Bounds::from_array(native_bounds))
+                .ok()
+                .map(cogzilla_tiler::Bounds::to_array)
                 .filter(|b| b.iter().all(|v| v.is_finite()) && b[0] < b[2] && b[1] < b[3])
                 .ok_or_else(|| {
-                    TilerError::BadRequest(
-                        "bounds could not be projected to target CRS".into(),
-                    )
+                    TilerError::BadRequest("bounds could not be projected to target CRS".into())
                 });
         }
     }
@@ -661,9 +691,8 @@ pub fn apply_info_bounds_crs_with_native(
     if let Some((dst_crs, dst_epsg)) = bounds_crs {
         let proj_bounds = project_bounds_to_crs(wgs84_bounds, native, dst_crs, *dst_epsg)?;
         info["bounds"] = serde_json::json!(proj_bounds);
-        info["crs"] = serde_json::json!(format!(
-            "http://www.opengis.net/def/crs/EPSG/0/{dst_epsg}"
-        ));
+        info["crs"] =
+            serde_json::json!(format!("http://www.opengis.net/def/crs/EPSG/0/{dst_epsg}"));
     }
     Ok(())
 }
@@ -682,7 +711,9 @@ pub fn parse_profile_params(
     parsed_resample: ResampleMode,
     resample_explicit: bool,
 ) -> Result<cogzilla_tiler::profile::ProfileParams, TilerError> {
-    let pairs = raw_query.split('&').map(|pair| pair.split_once('=').unwrap_or((pair, "")));
+    let pairs = raw_query
+        .split('&')
+        .map(|pair| pair.split_once('=').unwrap_or((pair, "")));
     profile_params_from_pairs(pairs, parsed_resample, resample_explicit)
 }
 
@@ -804,11 +835,7 @@ fn extract_line_ring(val: &serde_json::Value, ctx: &str) -> Result<Vec<[f64; 2]>
 }
 
 /// Parsed GeoJSON polyline parts, multi-part flag, and optional CRS from [`parse_profile_body`].
-pub type ParsedProfileBody = (
-    Vec<Vec<[f64; 2]>>,
-    bool,
-    Option<cogzilla_tiler::CrsModel>,
-);
+pub type ParsedProfileBody = (Vec<Vec<[f64; 2]>>, bool, Option<cogzilla_tiler::CrsModel>);
 
 /// Parse GeoJSON `LineString`, `MultiLineString`, or `Feature` wrapping one into polyline parts.
 pub fn parse_profile_body(body_bytes: &[u8]) -> Result<ParsedProfileBody, TilerError> {
@@ -817,17 +844,16 @@ pub fn parse_profile_body(body_bytes: &[u8]) -> Result<ParsedProfileBody, TilerE
 
     if body_bytes.is_empty() {
         return Err(TilerError::BadRequest(
-            "missing JSON payload: expected GeoJSON LineString, MultiLineString, or Feature"
-                .into(),
+            "missing JSON payload: expected GeoJSON LineString, MultiLineString, or Feature".into(),
         ));
     }
     let v: Value = serde_json::from_slice(body_bytes)
         .map_err(|e| TilerError::BadRequest(format!("invalid JSON body: {e}")))?;
     let body_crs = cogzilla_tiler::extract_geojson_crs(&v);
     let geom = match v.get("type").and_then(Value::as_str) {
-        Some("Feature") => v.get("geometry").ok_or_else(|| {
-            TilerError::BadRequest("GeoJSON Feature missing 'geometry'".into())
-        })?,
+        Some("Feature") => v
+            .get("geometry")
+            .ok_or_else(|| TilerError::BadRequest("GeoJSON Feature missing 'geometry'".into()))?,
         Some("LineString" | "MultiLineString") => &v,
         Some(other) => {
             return Err(TilerError::BadRequest(format!(
@@ -843,10 +869,13 @@ pub fn parse_profile_body(body_bytes: &[u8]) -> Result<ParsedProfileBody, TilerE
 
     let (parts, is_multi) = match geom.get("type").and_then(Value::as_str) {
         Some("LineString") => {
-            let coords = geom.get("coordinates").ok_or_else(|| {
-                TilerError::BadRequest("LineString missing 'coordinates'".into())
-            })?;
-            (vec![extract_line_ring(coords, "LineString.coordinates")?], false)
+            let coords = geom
+                .get("coordinates")
+                .ok_or_else(|| TilerError::BadRequest("LineString missing 'coordinates'".into()))?;
+            (
+                vec![extract_line_ring(coords, "LineString.coordinates")?],
+                false,
+            )
         }
         Some("MultiLineString") => {
             let lines = geom
@@ -875,7 +904,9 @@ pub fn parse_profile_body(body_bytes: &[u8]) -> Result<ParsedProfileBody, TilerE
             )));
         }
         None => {
-            return Err(TilerError::BadRequest("GeoJSON geometry missing 'type'".into()));
+            return Err(TilerError::BadRequest(
+                "GeoJSON geometry missing 'type'".into(),
+            ));
         }
     };
 
@@ -947,9 +978,12 @@ pub fn parse_points_body(
             coords.push(parse_xy(c, 0)?);
         }
         Some("MultiPoint") => {
-            let list = val.get("coordinates").and_then(|v| v.as_array()).ok_or_else(|| {
-                TilerError::BadRequest("GeoJSON MultiPoint missing 'coordinates' array".into())
-            })?;
+            let list = val
+                .get("coordinates")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    TilerError::BadRequest("GeoJSON MultiPoint missing 'coordinates' array".into())
+                })?;
             parse_coord_list(list, &mut coords)?;
         }
         Some("Feature") => {
@@ -959,9 +993,14 @@ pub fn parse_points_body(
             extract_geom_coords(geom, &parse_xy, &parse_coord_list, &mut coords)?;
         }
         Some("FeatureCollection") => {
-            let feats = val.get("features").and_then(|v| v.as_array()).ok_or_else(|| {
-                TilerError::BadRequest("GeoJSON FeatureCollection missing 'features' array".into())
-            })?;
+            let feats = val
+                .get("features")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    TilerError::BadRequest(
+                        "GeoJSON FeatureCollection missing 'features' array".into(),
+                    )
+                })?;
             for feat in feats {
                 let geom = feat.get("geometry").unwrap_or(feat);
                 extract_geom_coords(geom, &parse_xy, &parse_coord_list, &mut coords)?;
@@ -1006,15 +1045,20 @@ fn extract_geom_coords(
             Ok(())
         }
         Some("MultiPoint") => {
-            let list = geom.get("coordinates").and_then(|v| v.as_array()).ok_or_else(|| {
-                TilerError::BadRequest("GeoJSON MultiPoint missing 'coordinates' array".into())
-            })?;
+            let list = geom
+                .get("coordinates")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    TilerError::BadRequest("GeoJSON MultiPoint missing 'coordinates' array".into())
+                })?;
             parse_coord_list(list, out)
         }
         Some(other) => Err(TilerError::BadRequest(format!(
             "unsupported Feature geometry '{other}' in /points (expected Point or MultiPoint)"
         ))),
-        None => Err(TilerError::BadRequest("GeoJSON geometry missing 'type'".into())),
+        None => Err(TilerError::BadRequest(
+            "GeoJSON geometry missing 'type'".into(),
+        )),
     }
 }
 

@@ -21,8 +21,18 @@ struct ResampleName {
     strict_warp: bool,
 }
 
-const fn n(name: &'static str, mode: ResampleMode, strict_read: bool, strict_warp: bool) -> ResampleName {
-    ResampleName { name, mode, strict_read, strict_warp }
+const fn n(
+    name: &'static str,
+    mode: ResampleMode,
+    strict_read: bool,
+    strict_warp: bool,
+) -> ResampleName {
+    ResampleName {
+        name,
+        mode,
+        strict_read,
+        strict_warp,
+    }
 }
 
 const RESAMPLE_NAMES: &[ResampleName] = &[
@@ -46,7 +56,10 @@ const RESAMPLE_NAMES: &[ResampleName] = &[
 
 /// Every resampling name Cogzilla's standard dialect accepts (lowercase).
 pub(in crate::http) fn parse_standard(name: &str) -> Option<ResampleMode> {
-    RESAMPLE_NAMES.iter().find(|r| r.name == name).map(|r| r.mode)
+    RESAMPLE_NAMES
+        .iter()
+        .find(|r| r.name == name)
+        .map(|r| r.mode)
 }
 
 /// titiler-pgstac's allowlist: `reproject` is a warp, anything else a read.
@@ -89,7 +102,9 @@ impl ParamSurface {
     fn accepts(self, r: &ResampleName) -> bool {
         match self {
             Self::Raster | Self::NumericRaster | Self::Vector => true,
-            Self::Point | Self::ZarrTimeseriesPost | Self::Profile => PointResample::from_mode(r.mode).is_ok(),
+            Self::Point | Self::ZarrTimeseriesPost | Self::Profile => {
+                PointResample::from_mode(r.mode).is_ok()
+            }
             #[cfg(feature = "pgstac")]
             Self::PgStac | Self::PgRenderCheck => r.strict_read,
             #[cfg(feature = "pgstac")]
@@ -115,7 +130,11 @@ impl ParamSurface {
             #[cfg(feature = "pgstac")]
             Self::PgItem => format!("Resampling method (case-insensitive; default '{default}')"),
         };
-        let names: Vec<&str> = RESAMPLE_NAMES.iter().filter(|r| self.accepts(r)).map(|r| r.name).collect();
+        let names: Vec<&str> = RESAMPLE_NAMES
+            .iter()
+            .filter(|r| self.accepts(r))
+            .map(|r| r.name)
+            .collect();
         let schema = if self == Self::Vector {
             json!({ "type": "string", "enum": names })
         } else {
@@ -128,7 +147,11 @@ impl ParamSurface {
 
     pub(crate) fn rescale_param(self) -> Value {
         let (description, examples) = match self {
-            Self::Raster | Self::Vector | Self::Point | Self::ZarrTimeseriesPost | Self::Profile => (
+            Self::Raster
+            | Self::Vector
+            | Self::Point
+            | Self::ZarrTimeseriesPost
+            | Self::Profile => (
                 "Repeatable numeric min,max rescale range(s) (comma- or semicolon-separated, optional brackets), or overview-backed quantile stretch 'auto' / p<lo>,p<hi> (e.g. p2,p98) on /cog, /stac, and /zarr",
                 json!({
                     "single_range": { "summary": "Single numeric range", "value": ["0,10"] },
@@ -176,7 +199,11 @@ impl ParamSurface {
                 }),
             ),
         };
-        let mut p = query_param("rescale", description, json!({ "type": "array", "items": { "type": "string" } }));
+        let mut p = query_param(
+            "rescale",
+            description,
+            json!({ "type": "array", "items": { "type": "string" } }),
+        );
         p["examples"] = examples;
         p
     }
@@ -186,7 +213,11 @@ pub(crate) fn return_mask_param() -> Value {
     let description = format!(
         "Include alpha/validity mask in output (default {DEFAULT_RETURN_MASK}; accepts true/false, 1/0, yes/no, on/off, t/f, y/n)"
     );
-    let mut p = query_param("return_mask", &description, json!({ "type": "boolean", "default": DEFAULT_RETURN_MASK }));
+    let mut p = query_param(
+        "return_mask",
+        &description,
+        json!({ "type": "boolean", "default": DEFAULT_RETURN_MASK }),
+    );
     p["example"] = json!(false);
     p
 }

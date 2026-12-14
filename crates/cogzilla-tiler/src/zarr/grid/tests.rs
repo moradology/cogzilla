@@ -103,10 +103,19 @@ fn is_separable_crs_pair_classifies_separable_and_non_separable_pairs() {
     let eq_earth = CrsModel::from_epsg(8857).expect("EqualEarth");
     let eqc = CrsModel::from_epsg(32662).expect("Equirectangular");
 
-    assert!(is_separable_crs_pair(&CrsModel::WEB_MERCATOR, &CrsModel::WEB_MERCATOR));
+    assert!(is_separable_crs_pair(
+        &CrsModel::WEB_MERCATOR,
+        &CrsModel::WEB_MERCATOR
+    ));
     assert!(is_separable_crs_pair(&CrsModel::WGS84, &CrsModel::WGS84));
-    assert!(is_separable_crs_pair(&CrsModel::WEB_MERCATOR, &CrsModel::WGS84));
-    assert!(is_separable_crs_pair(&CrsModel::WGS84, &CrsModel::WORLD_MERCATOR));
+    assert!(is_separable_crs_pair(
+        &CrsModel::WEB_MERCATOR,
+        &CrsModel::WGS84
+    ));
+    assert!(is_separable_crs_pair(
+        &CrsModel::WGS84,
+        &CrsModel::WORLD_MERCATOR
+    ));
     assert!(is_separable_crs_pair(&CrsModel::WEB_MERCATOR, &eqc));
 
     assert!(!is_separable_crs_pair(&CrsModel::WEB_MERCATOR, &utm31n));
@@ -155,10 +164,7 @@ fn map_separable_x_and_y_handle_regular_rectilinear_curvilinear_and_singular() {
     let reg = regular_geo_wgs84(4, 4, 10.0, 24.0, 1.0, -1.0);
     // Center of pixel (0, 0) is (10.5, 23.5) -> col=0.5, row=0.5.
     assert!((map_separable_x_val(&reg, &CrsModel::WGS84, 10.5).unwrap() - 0.5).abs() < 1e-9);
-    assert!(
-        (map_separable_y_val(&reg, &CrsModel::WGS84, 12.0, 23.5).unwrap() - 0.5).abs()
-            < 1e-9
-    );
+    assert!((map_separable_y_val(&reg, &CrsModel::WGS84, 12.0, 23.5).unwrap() - 0.5).abs() < 1e-9);
 
     // Cross-CRS (EPSG:3857 -> Geographic) maps the same point accurately.
     let (mx, my) = CrsModel::WEB_MERCATOR.from_lonlat_deg(12.5, 21.5);
@@ -170,10 +176,7 @@ fn map_separable_x_and_y_handle_regular_rectilinear_curvilinear_and_singular() {
     // Rectilinear1D maps non-uniform spacing via binary search.
     let rect = rectilinear_geo_wgs84(&[0.0, 1.0, 4.0, 10.0], &[10.0, 6.0, 3.0, 1.0]);
     assert!((map_separable_x_val(&rect, &CrsModel::WGS84, 2.5).unwrap() - 2.0).abs() < 1e-9);
-    assert!(
-        (map_separable_y_val(&rect, &CrsModel::WGS84, 2.0, 4.5).unwrap() - 2.0).abs()
-            < 1e-9
-    );
+    assert!((map_separable_y_val(&rect, &CrsModel::WGS84, 2.0, 4.5).unwrap() - 2.0).abs() < 1e-9);
 
     // Curvilinear2D is not separable -> returns None.
     let curv = curvilinear_geo_wgs84(4, 4);
@@ -197,10 +200,7 @@ fn map_separable_x_and_y_handle_regular_rectilinear_curvilinear_and_singular() {
     let mut geo_360 = regular_geo_wgs84(10, 4, 180.0, 4.0, 1.0, -1.0);
     geo_360.lon_0_360 = true;
     // -175.5° wraps to 184.5° -> col = 4.5.
-    assert!(
-        (map_separable_x_val(&geo_360, &CrsModel::WGS84, -175.5).unwrap() - 4.5).abs()
-            < 1e-9
-    );
+    assert!((map_separable_x_val(&geo_360, &CrsModel::WGS84, -175.5).unwrap() - 4.5).abs() < 1e-9);
 }
 
 #[test]

@@ -5,13 +5,13 @@
 use cogzilla_zonal::PolygonMaskCrsExt;
 use std::sync::Arc;
 
+use crate::PolygonMask;
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ResampleMode, footprint_cells, nearest_index_f64};
 use cogzilla_proj::LonDomain;
 use cogzilla_raster::SampleType;
 use cogzilla_tiff::PlanarConfig;
-use crate::PolygonMask;
 
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
@@ -100,31 +100,56 @@ async fn for_each_band_source<S: CogBlockStore>(
             .flat_map(|ty| (tx0..=tx1).map(move |tx| Some(ifd.tile_index(tx, ty, plane) as u32)))
             .collect()
     };
-    let mut run_band = |bi: usize, b0: usize, band_refs: &[Option<&cogzilla_codec::DecodedBand>]| {
+    let mut run_band = |bi: usize,
+                        b0: usize,
+                        band_refs: &[Option<&cogzilla_codec::DecodedBand>]| {
         let mut src = cogzilla_kernel::BandSource::new(
-            ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
-            tx0, ty0, gw, gh, band_refs,
+            ifd.width,
+            ifd.height,
+            ifd.tile_width,
+            ifd.tile_height,
+            tx0,
+            ty0,
+            gw,
+            gh,
+            band_refs,
         )
         .with_nodata_override(nodata_override);
         if unscale {
-            src = src.with_scale_offset_f64(cog.index.band_scale_f64(b0), cog.index.band_offset_f64(b0));
+            src = src
+                .with_scale_offset_f64(cog.index.band_scale_f64(b0), cog.index.band_offset_f64(b0));
         }
         on_band(bi, &src);
     };
     match ifd.planar_config {
         PlanarConfig::Chunky => {
-            let tiles = fetch_blocks_for_mask_mode(engine, cog, ifd_idx, &tile_indices(0), return_mask).await?;
+            let tiles =
+                fetch_blocks_for_mask_mode(engine, cog, ifd_idx, &tile_indices(0), return_mask)
+                    .await?;
             for (bi, &b1) in bands_1based.iter().enumerate() {
                 let b0 = (b1 - 1) as usize;
-                let band_refs: Vec<_> = tiles.iter().map(|t| t.as_ref().and_then(|dt| dt.bands.get(b0))).collect();
+                let band_refs: Vec<_> = tiles
+                    .iter()
+                    .map(|t| t.as_ref().and_then(|dt| dt.bands.get(b0)))
+                    .collect();
                 run_band(bi, b0, &band_refs);
             }
         }
         PlanarConfig::Planar => {
             for (bi, &b1) in bands_1based.iter().enumerate() {
                 let b0 = (b1 - 1) as usize;
-                let tiles = fetch_blocks_for_mask_mode(engine, cog, ifd_idx, &tile_indices(b0 as u16), return_mask).await?;
-                let band_refs: Vec<_> = tiles.iter().map(|t| t.as_ref().and_then(|dt| dt.bands.first())).collect();
+                let tiles = fetch_blocks_for_mask_mode(
+                    engine,
+                    cog,
+                    ifd_idx,
+                    &tile_indices(b0 as u16),
+                    return_mask,
+                )
+                .await?;
+                let band_refs: Vec<_> = tiles
+                    .iter()
+                    .map(|t| t.as_ref().and_then(|dt| dt.bands.first()))
+                    .collect();
                 run_band(bi, b0, &band_refs);
             }
         }
@@ -148,13 +173,19 @@ fn sample_integer_band<'a, T: Ord>(
         *slot = if mode == ResampleMode::Nearest {
             sample(src, nearest_index_f64(u), nearest_index_f64(v))
         } else if let Some(fp) = oblique {
-            fp.extrema(u, v, src, mode == ResampleMode::Min, |x, y| sample(src, x, y))
+            fp.extrema(u, v, src, mode == ResampleMode::Min, |x, y| {
+                sample(src, x, y)
+            })
         } else {
             let cols = footprint_cells(u, scale.0, src.ifd_w());
             let rows = footprint_cells(v, scale.1, src.ifd_h());
             let cells = rows.flat_map(|y| cols.clone().map(move |x| (x, y)));
             let values = cells.filter_map(|(x, y)| sample(src, x, y));
-            if mode == ResampleMode::Min { values.min() } else { values.max() }
+            if mode == ResampleMode::Min {
+                values.min()
+            } else {
+                values.max()
+            }
         };
     }
 }
@@ -169,13 +200,19 @@ fn resolve_exact_nodata<T>(
     if return_mask {
         return None;
     }
-    nodata_override.map_or_else(|| native_nodata.or_else(|| nodata_f64.and_then(&convert)), &convert)
+    nodata_override.map_or_else(
+        || native_nodata.or_else(|| nodata_f64.and_then(&convert)),
+        &convert,
+    )
 }
 
 fn validate_bands(bands_1based: &[u16], samples_per_pixel: u16) -> Result<(), TilerError> {
     for &b in bands_1based {
         if b == 0 || b > samples_per_pixel {
-            return Err(TilerError::band_out_of_range(usize::from(b), usize::from(samples_per_pixel)));
+            return Err(TilerError::band_out_of_range(
+                usize::from(b),
+                usize::from(samples_per_pixel),
+            ));
         }
     }
     Ok(())
@@ -226,7 +263,10 @@ impl ExactSamples {
         fill: Option<&cogzilla_tiff::CogIndex>,
         bands: usize,
     ) -> Bytes {
-        let (w, h) = (req.width.clamp(1, 4096) as usize, req.height.clamp(1, 4096) as usize);
+        let (w, h) = (
+            req.width.clamp(1, 4096) as usize,
+            req.height.clamp(1, 4096) as usize,
+        );
         let mask = req.return_mask;
         let nd = fill.and(req.nodata_override);
         let native_nd = fill.and_then(|index| index.nodata_f64);
@@ -264,7 +304,8 @@ impl ExactSamples {
                 let absent = crate::output::select::npy_absent_fill(
                     req.unscale,
                     mask,
-                    nd.or(native_nd).or_else(|| fill.and_then(|index| index.nodata).map(f64::from)),
+                    nd.or(native_nd)
+                        .or_else(|| fill.and_then(|index| index.nodata).map(f64::from)),
                 );
                 let round = crate::array_type::ArrayRule::Data {
                     unscale: req.unscale,
@@ -291,7 +332,10 @@ impl ExactF64RenderRequest<'_> {
         matches!(self.out_kind, SampleType::Uint64 | SampleType::Int64)
             && !self.as_raw_f64
             && !self.unscale
-            && matches!(self.resample, ResampleMode::Nearest | ResampleMode::Min | ResampleMode::Max)
+            && matches!(
+                self.resample,
+                ResampleMode::Nearest | ResampleMode::Min | ResampleMode::Max
+            )
     }
 }
 
@@ -336,7 +380,10 @@ pub(crate) async fn sample_exact_stack<S: CogBlockStore>(
     let pixels = req.width.clamp(1, 4096) as usize * req.height.clamp(1, 4096) as usize;
     for (plane, &(slot, band)) in slots.iter().enumerate() {
         let cog = &cogs[slot];
-        let sub = ExactF64RenderRequest { bands_1based: &[band], ..req };
+        let sub = ExactF64RenderRequest {
+            bands_1based: &[band],
+            ..req
+        };
         sample_exact_into(engine, cog, &sub, &mut stack, plane).await?;
         if let ExactSamples::Float(vals) = &mut stack
             && let Some(round) = crate::array_type::SceneRounding::of(
@@ -367,7 +414,7 @@ async fn sample_exact_into<S: CogBlockStore>(
         #[cfg(feature = "zonal")]
         poly_mask,
         #[cfg(not(feature = "zonal"))]
-        poly_mask: _,
+            poly_mask: _,
         bands_1based,
         resample,
         nodata_override,
@@ -400,8 +447,10 @@ async fn sample_exact_into<S: CogBlockStore>(
         let full = cog.index.full_res();
         let rx0 = full.pixel_to_crs.a.hypot(full.pixel_to_crs.d);
         let ry0 = full.pixel_to_crs.b.hypot(full.pixel_to_crs.e);
-        cog.index
-            .select_ifd(rx0 * (full.width as f64) / (w as f64), ry0 * (full.height as f64) / (h as f64))
+        cog.index.select_ifd(
+            rx0 * (full.width as f64) / (w as f64),
+            ry0 * (full.height as f64) / (h as f64),
+        )
     } else if let Some(ref resolved) = rpc_ctx {
         let (rx, ry) = crate::ortho::target_deg_res_for_bbox(dst_crs, bbox, w, h);
         target_res = Some((rx, ry));
@@ -410,8 +459,10 @@ async fn sample_exact_into<S: CogBlockStore>(
         let cx = 0.5 * (bbox[0] + bbox[2]);
         let cy = 0.5 * (bbox[1] + bbox[3]);
         let (s0x, s0y) = crate::geo::dst_to_src_crs(dst_crs, &crs, LonDomain::Unwrapped, cx, cy);
-        let (s1x, s1y) = crate::geo::dst_to_src_crs(dst_crs, &crs, LonDomain::Unwrapped, cx + dlx, cy);
-        let (s2x, s2y) = crate::geo::dst_to_src_crs(dst_crs, &crs, LonDomain::Unwrapped, cx, cy + dly);
+        let (s1x, s1y) =
+            crate::geo::dst_to_src_crs(dst_crs, &crs, LonDomain::Unwrapped, cx + dlx, cy);
+        let (s2x, s2y) =
+            crate::geo::dst_to_src_crs(dst_crs, &crs, LonDomain::Unwrapped, cx, cy + dly);
         let rx = (s1x - s0x).hypot(s1y - s0y);
         let ry = (s2x - s0x).hypot(s2y - s0y);
         if rx.is_finite() && ry.is_finite() && rx > 0.0 && ry > 0.0 {
@@ -582,11 +633,18 @@ async fn sample_exact_into<S: CogBlockStore>(
             let scale = (scale_x_f64, scale_y_f64);
             match out {
                 ExactSamples::Signed(dst) => sample_integer_band(
-                    src, (&us, &vs), scale, resample, oblique, &mut dst[range],
-                    |src, x, y| if ifd.sample_type == SampleType::Int64 {
-                        src.sample_i64_checked(x, y)
-                    } else {
-                        cogzilla_raster::exact_i64_from_f64(src.sample_f64_checked(x, y))
+                    src,
+                    (&us, &vs),
+                    scale,
+                    resample,
+                    oblique,
+                    &mut dst[range],
+                    |src, x, y| {
+                        if ifd.sample_type == SampleType::Int64 {
+                            src.sample_i64_checked(x, y)
+                        } else {
+                            cogzilla_raster::exact_i64_from_f64(src.sample_f64_checked(x, y))
+                        }
                     },
                 ),
                 ExactSamples::Unsigned(dst) => sample_integer_band(

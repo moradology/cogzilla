@@ -154,7 +154,8 @@ async fn main() {
     // 1. Bare custom store (limited to 8 concurrent connections to simulate origin pool)
     let bare_limited = base.clone().with_limiter(OriginLimiterPool::new(4, 8));
     base.reset();
-    let (d_bare, bytes_bare, _) = run_burst(&bare_limited, uri, tile_count, tile_bytes, gap_bytes).await;
+    let (d_bare, bytes_bare, _) =
+        run_burst(&bare_limited, uri, tile_count, tile_bytes, gap_bytes).await;
     let reqs_bare = base.requests();
     let wire_bare = base.bytes_read();
     println!(

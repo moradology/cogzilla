@@ -19,8 +19,13 @@ impl WasmByteStore {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if matches!(self.reload_policy, ReloadPolicy::AlwaysReload | ReloadPolicy::ReloadEvictedCog) {
-                self.backend.reload_uris.write(|uris| uris.push(uri.to_owned()));
+            if matches!(
+                self.reload_policy,
+                ReloadPolicy::AlwaysReload | ReloadPolicy::ReloadEvictedCog
+            ) {
+                self.backend
+                    .reload_uris
+                    .write(|uris| uris.push(uri.to_owned()));
             }
             let response = self.backend.inner.get_range(uri, 0, len).await?;
             #[cfg(test)]

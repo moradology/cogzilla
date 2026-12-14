@@ -12,22 +12,15 @@ use std::time::Duration;
 use cogzilla_api::TileEngine;
 use cogzilla_io::{CogStore, DiskBlockCache, S3Config};
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
-use common::{
-    GeoTiffBuilder, MockHttpRangeServer, TempDir, get, get_ok_json, parse_u8_npy_band0,
-};
+use common::{GeoTiffBuilder, MockHttpRangeServer, TempDir, get, get_ok_json, parse_u8_npy_band0};
 use hyper::StatusCode;
 use serde_json::json;
 
-fn s3_engine(
-    endpoint_url: &str,
-    ttl: Duration,
-    disk_cache_dir: Option<&Path>,
-) -> Arc<TileEngine> {
+fn s3_engine(endpoint_url: &str, ttl: Duration, disk_cache_dir: Option<&Path>) -> Arc<TileEngine> {
     let mut builder = CogStore::builder().cache_mb(32);
     if let Some(dir) = disk_cache_dir {
-        builder = builder.disk_cache(
-            DiskBlockCache::open(dir, 16 * 1024 * 1024).expect("open DiskBlockCache"),
-        );
+        builder = builder
+            .disk_cache(DiskBlockCache::open(dir, 16 * 1024 * 1024).expect("open DiskBlockCache"));
     }
     let mut store = builder.build();
     store.remote_cache_ttl = ttl;
@@ -126,7 +119,8 @@ async fn s3_deflate_cog_overwrite_updates_seen_and_unseen_tiles_ttl0_and_mid_ttl
     let v2 = build_tiled_3857_cog(base, 1024, 256, true, &[200; 16]);
 
     // --- Sub-case A: TTL = 0 (revalidates on every request) ---
-    srv.put("/bucket/deflate_ttl0.tif", v1.clone(), "\"deflate-v1\"").await;
+    srv.put("/bucket/deflate_ttl0.tif", v1.clone(), "\"deflate-v1\"")
+        .await;
     let engine_ttl0 = s3_engine(&srv.base_url, Duration::ZERO, None);
     let url_ttl0 = "s3://bucket/deflate_ttl0.tif";
 
@@ -138,7 +132,10 @@ async fn s3_deflate_cog_overwrite_updates_seen_and_unseen_tiles_ttl0_and_mid_ttl
     assert_eq!(t1_seen.status, StatusCode::OK);
     let etag1 = t1_seen.etag().expect("ETag on v1 tile").to_string();
     let px1 = parse_u8_npy_band0(&t1_seen.body);
-    assert!(px1.iter().all(|&p| p == 10 || p == 11), "expected v1 pixels (10/11)");
+    assert!(
+        px1.iter().all(|&p| p == 10 || p == 11),
+        "expected v1 pixels (10/11)"
+    );
 
     let pt1 = get_ok_json(
         &engine_ttl0,
@@ -146,11 +143,15 @@ async fn s3_deflate_cog_overwrite_updates_seen_and_unseen_tiles_ttl0_and_mid_ttl
     )
     .await;
     let p1_val = pt1["values"][0].as_f64().unwrap();
-    assert!((p1_val - 10.0).abs() <= 1.0, "expected v1 point ~10, got {p1_val}");
+    assert!(
+        (p1_val - 10.0).abs() <= 1.0,
+        "expected v1 point ~10, got {p1_val}"
+    );
 
     // Overwrite in place on S3 with v2.
     srv.stats.reset();
-    srv.put("/bucket/deflate_ttl0.tif", v2.clone(), "\"deflate-v2\"").await;
+    srv.put("/bucket/deflate_ttl0.tif", v2.clone(), "\"deflate-v2\"")
+        .await;
 
     // Previously seen tile must return v2 pixels and a new ETag (TileCache invalidated).
     let t2_seen = get(
@@ -190,12 +191,16 @@ async fn s3_deflate_cog_overwrite_updates_seen_and_unseen_tiles_ttl0_and_mid_ttl
     )
     .await;
     let p2_val = pt2["values"][0].as_f64().unwrap();
-    assert!((p2_val - 200.0).abs() <= 1.0, "expected v2 point ~200, got {p2_val}");
+    assert!(
+        (p2_val - 200.0).abs() <= 1.0,
+        "expected v2 point ~200, got {p2_val}"
+    );
 
     {
         let reqs = srv.stats.request_log.lock().unwrap();
         assert!(
-            reqs.iter().any(|(m, _, r)| m == "GET" && *r == Some((0, 0))),
+            reqs.iter()
+                .any(|(m, _, r)| m == "GET" && *r == Some((0, 0))),
             "TTL=0 S3 revalidation must issue Range: bytes=0-0 GET, got {reqs:?}"
         );
     }
@@ -211,7 +216,11 @@ async fn s3_deflate_cog_overwrite_updates_seen_and_unseen_tiles_ttl0_and_mid_ttl
     )
     .await;
     assert_eq!(m1.status, StatusCode::OK);
-    assert!(parse_u8_npy_band0(&m1.body).iter().all(|&p| p == 10 || p == 11));
+    assert!(
+        parse_u8_npy_band0(&m1.body)
+            .iter()
+            .all(|&p| p == 10 || p == 11)
+    );
 
     // Overwrite BEFORE the 300s TTL expires.
     srv.put("/bucket/deflate_mid.tif", v2, "\"mid-v2\"").await;
@@ -263,7 +272,10 @@ async fn s3_cog_overwrite_with_smaller_dimensions_updates_info_without_416_or_50
     let url = "s3://bucket/shrink.tif";
 
     let info1 = get_ok_json(&engine, &format!("/cog/info?url={url}")).await;
-    assert_eq!((&info1["width"], &info1["height"]), (&json!(512), &json!(512)));
+    assert_eq!(
+        (&info1["width"], &info1["height"]),
+        (&json!(512), &json!(512))
+    );
 
     // Warm one tile from the 512x512 COG.
     let r1 = get(
@@ -277,7 +289,10 @@ async fn s3_cog_overwrite_with_smaller_dimensions_updates_info_without_416_or_50
     srv.put("/bucket/shrink.tif", small, "\"shrink-v2\"").await;
 
     let info2 = get_ok_json(&engine, &format!("/cog/info?url={url}")).await;
-    assert_eq!((&info2["width"], &info2["height"]), (&json!(256), &json!(256)));
+    assert_eq!(
+        (&info2["width"], &info2["height"]),
+        (&json!(256), &json!(256))
+    );
 
     let r2 = get(
         &engine,

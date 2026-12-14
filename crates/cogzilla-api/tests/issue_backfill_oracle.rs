@@ -71,14 +71,16 @@ async fn coverages_accept_does_not_match_apng_as_png_2838() {
         .body(Full::new(Bytes::new()))
         .unwrap();
     let resp = api.handle(req).await;
+    let status = resp.status();
     let ct = resp
         .headers()
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     assert!(
-        !ct.contains("image/png"),
-        "Accept: image/apng must not falsely negotiate image/png via substring match, got {ct:?}"
+        status == StatusCode::NOT_ACCEPTABLE
+            || (status == StatusCode::OK && ct.contains("image/tiff")),
+        "Accept: image/apng must either return 406 or default to 200 image/tiff, got status={status} ct={ct:?}"
     );
 }
 

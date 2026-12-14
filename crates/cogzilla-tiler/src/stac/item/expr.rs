@@ -328,7 +328,11 @@ fn scan_epoch_expr(
                 if epoch == 0 || epoch > n_epochs {
                     return Err(TilerError::BadRequest(format!(
                         "expression references {epoch_range_label} t{epoch}, but only {n_epochs} {} were provided",
-                        if epoch_range_label == "epoch" { "STAC items" } else { "windows" }
+                        if epoch_range_label == "epoch" {
+                            "STAC items"
+                        } else {
+                            "windows"
+                        }
                     )));
                 }
                 if !referenced_epochs.contains(&epoch) {
@@ -511,10 +515,9 @@ pub fn inspect_temporal_window_expr(
     n_epochs: usize,
 ) -> Result<(EpochFootprintMode, Vec<usize>), TilerError> {
     let bytes = expr.as_bytes();
-    let (_, mode, refs) =
-        scan_temporal_window_expr(expr, n_epochs, |_, _, after_off| {
-            Ok((1, scan_ident_end(bytes, after_off)))
-        })?;
+    let (_, mode, refs) = scan_temporal_window_expr(expr, n_epochs, |_, _, after_off| {
+        Ok((1, scan_ident_end(bytes, after_off)))
+    })?;
     Ok((mode, refs))
 }
 
@@ -541,8 +544,7 @@ pub fn rewrite_temporal_window_expr(
             off
         })
         .collect();
-    let sorted_assets =
-        sorted_indexed_names(asset_names.unwrap_or(&[]).iter().map(String::as_str));
+    let sorted_assets = sorted_indexed_names(asset_names.unwrap_or(&[]).iter().map(String::as_str));
     let bytes = expr.as_bytes();
 
     scan_temporal_window_expr(expr, n_epochs, |epoch, tok_start, after_off| {

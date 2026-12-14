@@ -13,11 +13,11 @@ use cogzilla_kernel::{
 
 use super::build_pmtiles_coord_plan;
 use crate::cog::{run_cpu_render_with_semaphore, run_heavy_cpu_render_with_semaphore};
-use crate::plan::RenderStyle;
-use crate::engine_stats::EngineStats;
 use crate::encode::encode_rgba_output;
+use crate::engine_stats::EngineStats;
 use crate::error::TilerError;
 use crate::gpu::GpuBackend;
+use crate::plan::RenderStyle;
 
 /// Tile-grid layout for fixed-size (`N x N`) PMTiles tile rendering.
 #[derive(Debug, Clone, Copy)]
@@ -156,7 +156,16 @@ pub async fn dispatch_terrain_n<const N: usize>(
     let TerrainDispatchParams {
         src,
         bands,
-        layout: PmTilesGridLayout { tile_px, tile_size, buffer, ox, oy, grid_w, grid_h },
+        layout:
+            PmTilesGridLayout {
+                tile_px,
+                tile_size,
+                buffer,
+                ox,
+                oy,
+                grid_w,
+                grid_h,
+            },
         pixel_size_m,
         resample,
         format,
@@ -191,10 +200,12 @@ pub async fn dispatch_terrain_n<const N: usize>(
                 stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
                 return Ok(bytes);
             }
-            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
-                render_dem_algorithm::<N>(&plan, src, *algorithm, pixel_size_m, &style)
-            })
-            .await)
+            Ok(
+                run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
+                    render_dem_algorithm::<N>(&plan, src, *algorithm, pixel_size_m, &style)
+                })
+                .await,
+            )
         }
         RenderStyle::Terrain { algorithm, .. } => {
             if let Some(gpu) = gpu
@@ -214,19 +225,23 @@ pub async fn dispatch_terrain_n<const N: usize>(
                 stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
                 return Ok(bytes);
             }
-            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
-                render_terrain_tile::<N>(&plan, src, *algorithm, resample, format)
-            })
-            .await)
+            Ok(
+                run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
+                    render_terrain_tile::<N>(&plan, src, *algorithm, resample, format)
+                })
+                .await,
+            )
         }
         RenderStyle::SingleBand {
             rescale, colormap, ..
         } => {
             let style = make_style(*rescale, *colormap);
-            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
-                render_single_band::<N>(&plan, src, &style)
-            })
-            .await)
+            Ok(
+                run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
+                    render_single_band::<N>(&plan, src, &style)
+                })
+                .await,
+            )
         }
         RenderStyle::ExprVm {
             prog,
@@ -298,7 +313,11 @@ impl<'a> RasterSourcePrep<'a> {
     ) -> Vec<cogzilla_kernel::BandSource<'b>> {
         ref_vecs
             .iter()
-            .map(|r| self.params.layout.band_source(r, self.params.nodata_override))
+            .map(|r| {
+                self.params
+                    .layout
+                    .band_source(r, self.params.nodata_override)
+            })
             .collect()
     }
 
@@ -345,9 +364,20 @@ pub async fn dispatch_raster_n<const N: usize>(
         format,
         ..
     } = *params;
-    let PmTilesGridLayout { tile_px, tile_size, buffer, ox, oy, grid_w, grid_h } = layout;
+    let PmTilesGridLayout {
+        tile_px,
+        tile_size,
+        buffer,
+        ox,
+        oy,
+        grid_w,
+        grid_h,
+    } = layout;
     let plan = build_pmtiles_coord_plan::<N>(tile_px, tile_size, buffer, ox, oy, grid_w, grid_h);
-    let prep = RasterSourcePrep { params, cpu_render_sem };
+    let prep = RasterSourcePrep {
+        params,
+        cpu_render_sem,
+    };
     let single_style = |rescale: (f32, f32), colormap| SingleBandStyle {
         rescale_min: rescale.0,
         rescale_max: rescale.1,
@@ -462,7 +492,8 @@ pub async fn dispatch_raster_n<const N: usize>(
                     ch_ref_vecs[ch] = prep.collect_refs_1based(&progs[ch].used_bands)?;
                 }
             }
-            let ch_srcs: [Vec<_>; 3] = std::array::from_fn(|ch| prep.band_sources(&ch_ref_vecs[ch]));
+            let ch_srcs: [Vec<_>; 3] =
+                std::array::from_fn(|ch| prep.band_sources(&ch_ref_vecs[ch]));
             let ifd_dims = (grid_w * tile_px, grid_h * tile_px);
             Ok(run_heavy_cpu_render_with_semaphore(cpu_render_sem, || {
                 let planes: [Vec<f32>; 3] = std::array::from_fn(|ch| {
@@ -504,7 +535,15 @@ pub(super) fn render_alpha_plane_n<const N: usize>(
     layout: PmTilesGridLayout,
     resample: ResampleMode,
 ) -> Bytes {
-    let PmTilesGridLayout { tile_px, tile_size, buffer, ox, oy, grid_w, grid_h } = layout;
+    let PmTilesGridLayout {
+        tile_px,
+        tile_size,
+        buffer,
+        ox,
+        oy,
+        grid_w,
+        grid_h,
+    } = layout;
     let plan = build_pmtiles_coord_plan::<N>(tile_px, tile_size, buffer, ox, oy, grid_w, grid_h);
     let st = SingleBandStyle {
         rescale_min: 0.0,

@@ -18,22 +18,50 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 
 /// Build a valid uncompressed single-band uint8 EPSG:4326 GeoTIFF covering `[0, 0, w, h]`.
 fn make_minimal_geotiff(width: u32, height: u32, fill: u8) -> Vec<u8> {
-    cogzilla_tiff::fixture::GeoTiffBuilder::new(width, height)
-        .build_raw_ifd(1, 8, 1, &vec![fill; (width * height) as usize])
+    cogzilla_tiff::fixture::GeoTiffBuilder::new(width, height).build_raw_ifd(
+        1,
+        8,
+        1,
+        &vec![fill; (width * height) as usize],
+    )
 }
 
 /// Write a 3D `(time=4, y=4, x=4)` Zarr v2 consolidated store on disk where slice `t` has
 /// constant value `10.0 + 10.0 * t`.
 fn write_temporal_zarr_v2(root: &Path) {
-    let f32_bytes = |vals: &[f32]| vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
-    let c0: Vec<f32> = (0..2).flat_map(|t| vec![10.0 + 10.0 * (t as f32); 16]).collect();
-    let c1: Vec<f32> = (2..4).flat_map(|t| vec![10.0 + 10.0 * (t as f32); 16]).collect();
+    let f32_bytes = |vals: &[f32]| {
+        vals.iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let c0: Vec<f32> = (0..2)
+        .flat_map(|t| vec![10.0 + 10.0 * (t as f32); 16])
+        .collect();
+    let c1: Vec<f32> = (2..4)
+        .flat_map(|t| vec![10.0 + 10.0 * (t as f32); 16])
+        .collect();
     cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
         .consolidated(true)
         .coord_f64("time", &[0.0, 1.0, 2.0, 3.0], serde_json::json!({}))
-        .coord_f64("x", &[0.5, 1.5, 2.5, 3.5], serde_json::json!({ "standard_name": "longitude" }))
-        .coord_f64("y", &[3.5, 2.5, 1.5, 0.5], serde_json::json!({ "standard_name": "latitude" }))
-        .array_meta("temp", &[4, 4, 4], &[2, 4, 4], "<f4", &["time", "y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+        .coord_f64(
+            "x",
+            &[0.5, 1.5, 2.5, 3.5],
+            serde_json::json!({ "standard_name": "longitude" }),
+        )
+        .coord_f64(
+            "y",
+            &[3.5, 2.5, 1.5, 0.5],
+            serde_json::json!({ "standard_name": "latitude" }),
+        )
+        .array_meta(
+            "temp",
+            &[4, 4, 4],
+            &[2, 4, 4],
+            "<f4",
+            &["time", "y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
         .chunk("temp", &[0, 0, 0], f32_bytes(&c0))
         .chunk("temp", &[1, 0, 0], f32_bytes(&c1))
         .write_to_dir(root);
@@ -71,7 +99,10 @@ fn uniform_reader_api_point_statistics_render_and_zarr_sel() {
         };
         let buf_bytes = PyBytes::new(py, &raw_tif);
         let cog_buf = open_cog(py, buf_bytes.as_any(), Some(&custom_ctx)).unwrap();
-        assert_eq!(cog_buf.bind(py).borrow().as_super().ctx.cache_bytes, 16 * 1024 * 1024);
+        assert_eq!(
+            cog_buf.bind(py).borrow().as_super().ctx.cache_bytes,
+            16 * 1024 * 1024
+        );
         assert!(cog_buf.bind(py).is_instance_of::<PyDatasetReader>());
         assert!(cog_buf.bind(py).is_instance_of::<PyCogReader>());
 
@@ -127,7 +158,9 @@ fn uniform_reader_api_point_statistics_render_and_zarr_sel() {
         let stac_item = PyDict::new(py);
         stac_item.set_item("type", "Feature").unwrap();
         stac_item.set_item("id", "item-1").unwrap();
-        stac_item.set_item("bbox", vec![0.0, 0.0, 16.0, 16.0]).unwrap();
+        stac_item
+            .set_item("bbox", vec![0.0, 0.0, 16.0, 16.0])
+            .unwrap();
         let assets_dict = PyDict::new(py);
         let data_asset = PyDict::new(py);
         data_asset
@@ -350,7 +383,9 @@ fn readers_reopen_against_fresh_tiler_context_on_simulated_fork() {
         let stac_item = PyDict::new(py);
         stac_item.set_item("type", "Feature").unwrap();
         stac_item.set_item("id", "item-1").unwrap();
-        stac_item.set_item("bbox", vec![0.0, 0.0, 16.0, 16.0]).unwrap();
+        stac_item
+            .set_item("bbox", vec![0.0, 0.0, 16.0, 16.0])
+            .unwrap();
         let assets_dict = PyDict::new(py);
         let data_asset = PyDict::new(py);
         data_asset
@@ -439,13 +474,18 @@ fn readers_reopen_against_fresh_tiler_context_on_simulated_fork() {
             .extract()
             .unwrap();
         assert!(cog_png.starts_with(b"\x89PNG"));
-        let cog_pt = cog.bind(py).call_method1("point", (8.0f64, 8.0f64)).unwrap();
+        let cog_pt = cog
+            .bind(py)
+            .call_method1("point", (8.0f64, 8.0f64))
+            .unwrap();
         let cog_vals: Vec<Option<f64>> = cog_pt.get_item("values").unwrap().extract().unwrap();
         assert!((cog_vals[0].unwrap() - 88.0).abs() < 1e-4);
 
-        let zarr_pt = zarr.bind(py).call_method1("point", (2.0f64, 2.0f64)).unwrap();
-        let zarr_vals: Vec<Option<f64>> =
-            zarr_pt.get_item("values").unwrap().extract().unwrap();
+        let zarr_pt = zarr
+            .bind(py)
+            .call_method1("point", (2.0f64, 2.0f64))
+            .unwrap();
+        let zarr_vals: Vec<Option<f64>> = zarr_pt.get_item("values").unwrap().extract().unwrap();
         assert!((zarr_vals[0].unwrap() - 30.0).abs() < 1e-4);
         let zarr_png: Vec<u8> = zarr
             .bind(py)
@@ -538,8 +578,8 @@ fn parse_resample_accepts_all_modes_and_rejects_unknown() {
             ("sum", ResampleMode::Sum),
         ];
         for (name, expected) in canonical {
-            let parsed = parse_resample(name)
-                .unwrap_or_else(|e| panic!("canonical '{name}' failed: {e}"));
+            let parsed =
+                parse_resample(name).unwrap_or_else(|e| panic!("canonical '{name}' failed: {e}"));
             assert_eq!(parsed, expected);
             assert_eq!(parsed.as_str(), name);
         }
@@ -574,7 +614,9 @@ fn parse_resample_accepts_all_modes_and_rejects_unknown() {
             );
             let msg = err.to_string();
             assert!(
-                msg.contains("unknown resample mode") && msg.contains("nearest") && msg.contains("sum"),
+                msg.contains("unknown resample mode")
+                    && msg.contains("nearest")
+                    && msg.contains("sum"),
                 "expected clear ValueError listing valid modes for '{bad}', got: {msg}"
             );
         }
@@ -593,9 +635,10 @@ fn parse_output_format_accepts_canonical_aliases_and_rejects_unknown() {
             ("png", |f| {
                 matches!(f, TilerOutputFormat::Raster(OutputFormat::Png))
             }),
-            ("webp", |f| {
-                matches!(f, TilerOutputFormat::Raster(OutputFormat::Webp { quality: Some(q) }) if (*q - 85.0).abs() < 1e-6)
-            }),
+            (
+                "webp",
+                |f| matches!(f, TilerOutputFormat::Raster(OutputFormat::Webp { quality: Some(q) }) if (*q - 85.0).abs() < 1e-6),
+            ),
             ("jpeg", |f| {
                 matches!(f, TilerOutputFormat::Raster(OutputFormat::Jpeg { .. }))
             }),
@@ -619,14 +662,18 @@ fn parse_output_format_accepts_canonical_aliases_and_rejects_unknown() {
             }),
             ("GeoTiff", |f| matches!(f, TilerOutputFormat::GeoTiff(_))),
             (" TiFf\t", |f| matches!(f, TilerOutputFormat::GeoTiff(_))),
-            (" WebP ", |f| {
-                matches!(f, TilerOutputFormat::Raster(OutputFormat::Webp { quality: Some(q) }) if (*q - 85.0).abs() < 1e-6)
-            }),
+            (
+                " WebP ",
+                |f| matches!(f, TilerOutputFormat::Raster(OutputFormat::Webp { quality: Some(q) }) if (*q - 85.0).abs() < 1e-6),
+            ),
         ];
         for (raw, check) in valid {
-            let parsed = parse_output_format(raw)
-                .unwrap_or_else(|e| panic!("format '{raw}' failed: {e}"));
-            assert!(check(&parsed), "unexpected parsed format for '{raw}': {parsed:?}");
+            let parsed =
+                parse_output_format(raw).unwrap_or_else(|e| panic!("format '{raw}' failed: {e}"));
+            assert!(
+                check(&parsed),
+                "unexpected parsed format for '{raw}': {parsed:?}"
+            );
         }
 
         for bad in ["", "   ", "bmp", "gif", "bmp_unsupported"] {
@@ -637,7 +684,9 @@ fn parse_output_format_accepts_canonical_aliases_and_rejects_unknown() {
             );
             let msg = err.to_string();
             assert!(
-                msg.contains("unknown tiler output format") && msg.contains("png") && msg.contains("geotiff"),
+                msg.contains("unknown tiler output format")
+                    && msg.contains("png")
+                    && msg.contains("geotiff"),
                 "expected clear error listing valid formats for '{bad}', got: {msg}"
             );
         }
@@ -703,9 +752,15 @@ fn parse_pixel_selection_accepts_canonical_aliases_and_rejects_unknown() {
 fn parse_colormap_name_accepts_canonical_and_rejects_unknown() {
     Python::initialize();
     Python::attach(|py| {
-        for raw in ["viridis", "MAGMA", "  terrain ", "rdylgn", "grayscale", "gray"] {
-            parse_colormap_name(raw)
-                .unwrap_or_else(|e| panic!("colormap '{raw}' failed: {e}"));
+        for raw in [
+            "viridis",
+            "MAGMA",
+            "  terrain ",
+            "rdylgn",
+            "grayscale",
+            "gray",
+        ] {
+            parse_colormap_name(raw).unwrap_or_else(|e| panic!("colormap '{raw}' failed: {e}"));
         }
 
         for bad in ["", "   ", "nonexistent_colormap_xyz"] {
@@ -761,14 +816,19 @@ fn build_read_opts_validates_bands_expression_nodata_resample_and_ortho() {
         assert!(matches!(empty_bands.bands, BandSelection::All));
 
         // Single and multi-band expressions
-        let single_expr =
-            build_read_opts(None, Some("(b2 - b1) / (b2 + b1)"), "bilinear", false, None, None)
-                .unwrap();
+        let single_expr = build_read_opts(
+            None,
+            Some("(b2 - b1) / (b2 + b1)"),
+            "bilinear",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(matches!(single_expr.bands, BandSelection::Expr(_)));
 
         let multi_expr =
-            build_read_opts(None, Some("b1 * 2; b2 + 1"), "bilinear", false, None, None)
-                .unwrap();
+            build_read_opts(None, Some("b1 * 2; b2 + 1"), "bilinear", false, None, None).unwrap();
         assert!(matches!(multi_expr.bands, BandSelection::ExprMulti(ref p) if p.len() == 2));
 
         // Empty / whitespace-only expression -> ValueError
@@ -998,7 +1058,10 @@ fn build_render_plan_validates_format_rescale_colormap_bands_and_nodata() {
         ));
         for rejected in ["pbf", "raw_f32", "raw_f64", "npy_f64", "raw_rgba"] {
             let err = parse_output_format(rejected).expect_err("must reject unsupported format");
-            assert!(err.is_instance_of::<BadRequestError>(py), "format={rejected}");
+            assert!(
+                err.is_instance_of::<BadRequestError>(py),
+                "format={rejected}"
+            );
         }
     });
 }
@@ -1109,16 +1172,23 @@ fn any_reader_forwards_working_mem_and_try_info() {
         let bad_tif = cogzilla_tiff::fixture::GeoTiffBuilder::new(8, 8)
             .epsg(2)
             .build_raw_ifd(1, 8, 1, &[0u8; 64]);
-        let bad_store = PyByteStore::from_memory_bytes("mem://any_reader_bad_crs.tif", Bytes::from(bad_tif));
+        let bad_store =
+            PyByteStore::from_memory_bytes("mem://any_reader_bad_crs.tif", Bytes::from(bad_tif));
         let bad_ctx = Arc::new(TilerContext::new(bad_store, 4 * 1024 * 1024));
         let bad_cog = Arc::new(
             CogReader::open(Arc::clone(&bad_ctx), "mem://any_reader_bad_crs.tif")
                 .await
                 .unwrap(),
         );
-        assert!(bad_cog.try_info().is_err(), "unsupported EPSG must fail try_info");
+        assert!(
+            bad_cog.try_info().is_err(),
+            "unsupported EPSG must fail try_info"
+        );
         let bad_wrapped = AnyReader::Cog(Arc::clone(&bad_cog));
-        assert!(bad_wrapped.try_info().is_err(), "AnyReader must forward try_info errors");
+        assert!(
+            bad_wrapped.try_info().is_err(),
+            "AnyReader must forward try_info errors"
+        );
     });
 }
 
@@ -1138,7 +1208,9 @@ fn python_canonical_option_names_table_parity_973() {
             .build_raw_ifd(2, 8, 1, &[42u8; 8 * 8 * 2]);
         let locals = PyDict::new(py);
         locals.set_item("cz", &m).unwrap();
-        locals.set_item("tif_bytes", PyBytes::new(py, &raw_tif)).unwrap();
+        locals
+            .set_item("tif_bytes", PyBytes::new(py, &raw_tif))
+            .unwrap();
 
         let catalog_json = serde_json::json!([
             {
@@ -1280,8 +1352,9 @@ except ValueError:
             };
 
             let code = std::ffi::CString::new(script).unwrap();
-            py.run(&code, None, Some(&locals))
-                .unwrap_or_else(|e| panic!("Python parity check failed for '{}': {e}", spec.concept));
+            py.run(&code, None, Some(&locals)).unwrap_or_else(|e| {
+                panic!("Python parity check failed for '{}': {e}", spec.concept)
+            });
         }
 
         let _ = std::fs::remove_file(&cat_path);

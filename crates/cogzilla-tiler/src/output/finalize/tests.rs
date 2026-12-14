@@ -15,22 +15,52 @@ fn staged_geotiff_preserves_encoding_when_retype_returns_input() {
         ..Default::default()
     };
     // Without retype, or for visual formats / non-GeoTIFF content-type, base options pass through.
-    assert!(geotiff_stage_options(options, OutputFormat::RawF32, GEOTIFF_CONTENT_TYPE, false).overviews);
-    assert!(geotiff_stage_options(options, OutputFormat::RawRgba, GEOTIFF_CONTENT_TYPE, true).overviews);
+    assert!(
+        geotiff_stage_options(options, OutputFormat::RawF32, GEOTIFF_CONTENT_TYPE, false).overviews
+    );
+    assert!(
+        geotiff_stage_options(options, OutputFormat::RawRgba, GEOTIFF_CONTENT_TYPE, true).overviews
+    );
     assert!(geotiff_stage_options(options, OutputFormat::RawF32, "image/png", true).overviews);
 
     let mut typed_npy = cogzilla_kernel::encode_npy_header("<i2", &[1, 2, 2]);
     typed_npy.extend(7i16.to_le_bytes().repeat(4));
     for (fmt, payload, target, expected_type) in [
-        (OutputFormat::RawF32, 7f32.to_le_bytes().repeat(4), None, SampleType::Float32),
-        (OutputFormat::RawF64, 7f64.to_le_bytes().repeat(4), None, SampleType::Float64),
-        (OutputFormat::Npy, typed_npy, Some(SampleType::Int16), SampleType::Int16),
+        (
+            OutputFormat::RawF32,
+            7f32.to_le_bytes().repeat(4),
+            None,
+            SampleType::Float32,
+        ),
+        (
+            OutputFormat::RawF64,
+            7f64.to_le_bytes().repeat(4),
+            None,
+            SampleType::Float64,
+        ),
+        (
+            OutputFormat::Npy,
+            typed_npy,
+            Some(SampleType::Int16),
+            SampleType::Int16,
+        ),
     ] {
         let (stage, _) = try_finalize_image_output_with_nodata(
-            payload.into(), GEOTIFF_CONTENT_TYPE, fmt, None, false, 2, 2,
-            [10.0, 20.0, 30.0, 40.0], 3857, 85, false, Some("-9999"),
+            payload.into(),
+            GEOTIFF_CONTENT_TYPE,
+            fmt,
+            None,
+            false,
+            2,
+            2,
+            [10.0, 20.0, 30.0, 40.0],
+            3857,
+            85,
+            false,
+            Some("-9999"),
             geotiff_stage_options(options, fmt, GEOTIFF_CONTENT_TYPE, true),
-        ).unwrap();
+        )
+        .unwrap();
         let result = array_in_its_type(stage.clone(), target, false, options);
         let staged = cogzilla_tiff::parse_cog(&stage).unwrap();
         assert!(staged.full_res().is_stripped);
@@ -38,15 +68,22 @@ fn staged_geotiff_preserves_encoding_when_retype_returns_input() {
         let ifd = index.full_res();
         assert_eq!(index.epsg(), Some(3857));
         assert_eq!(ifd.pixel_to_crs, staged.full_res().pixel_to_crs);
-        assert_eq!(index.nodata_f64.map(f64::to_bits), staged.nodata_f64.map(f64::to_bits));
+        assert_eq!(
+            index.nodata_f64.map(f64::to_bits),
+            staged.nodata_f64.map(f64::to_bits)
+        );
         assert_eq!(ifd.sample_type, expected_type);
         assert_eq!(ifd.compression, Compression::Deflate);
         assert!(!ifd.is_stripped);
         assert_eq!((ifd.tile_width, ifd.tile_height), (16, 16));
         let (off, len) = ifd.tile_byte_range(0, 0, 0).unwrap();
         let tile = cogzilla_codec::decode_tile_rows_exact_unmasked(
-            &result[off as usize..off as usize + len as usize], &ifd.layout, None, 16,
-        ).unwrap();
+            &result[off as usize..off as usize + len as usize],
+            &ifd.layout,
+            None,
+            16,
+        )
+        .unwrap();
         for i in [0, 1, 16, 17] {
             assert_eq!(tile.bands[0].data.get_f64(i), 7.0);
         }
@@ -72,10 +109,20 @@ fn typed_retype_from_single_strip_writes_exact_tiled_pyramid() {
         .collect();
     let fmt = OutputFormat::RawF32;
     let (stage, _) = try_finalize_image_output(
-        pixels.into(), GEOTIFF_CONTENT_TYPE, fmt, None, false, 32, 32,
-        [10.0, 20.0, 42.0, 52.0], 3857, 85, false,
+        pixels.into(),
+        GEOTIFF_CONTENT_TYPE,
+        fmt,
+        None,
+        false,
+        32,
+        32,
+        [10.0, 20.0, 42.0, 52.0],
+        3857,
+        85,
+        false,
         geotiff_stage_options(options, fmt, GEOTIFF_CONTENT_TYPE, true),
-    ).unwrap();
+    )
+    .unwrap();
     let staged = cogzilla_tiff::parse_cog(&stage).unwrap();
     let strip = staged.full_res();
     assert_eq!(staged.ifds.len(), 1);
@@ -97,8 +144,12 @@ fn typed_retype_from_single_strip_writes_exact_tiled_pyramid() {
             for tx in 0..ifd.tiles_across {
                 let (off, len) = ifd.tile_byte_range(tx, ty, 0).unwrap();
                 let tile = cogzilla_codec::decode_tile_rows_exact_unmasked(
-                    &result[off as usize..off as usize + len as usize], &ifd.layout, None, 16,
-                ).unwrap();
+                    &result[off as usize..off as usize + len as usize],
+                    &ifd.layout,
+                    None,
+                    16,
+                )
+                .unwrap();
                 for i in 0..256 {
                     let expected = value((16 * tx + i % 16) * scale, (16 * ty + i / 16) * scale);
                     assert_eq!(tile.bands[0].data.get_f64(i as usize), f64::from(expected));
@@ -124,7 +175,8 @@ fn finalize_image_output_auto_fmt_picks_jpeg_when_opaque_and_png_when_transparen
         85,
         true,
         GeoTiffWriteOptions::default(),
-    ).unwrap();
+    )
+    .unwrap();
     // Builds without a JPEG encoder fall back to PNG.
     let (want_ct, magic): (_, &[u8]) = if cfg!(any(feature = "mozjpeg", feature = "full-codecs")) {
         ("image/jpeg", &[0xFF, 0xD8])
@@ -149,7 +201,8 @@ fn finalize_image_output_auto_fmt_picks_jpeg_when_opaque_and_png_when_transparen
         85,
         true,
         GeoTiffWriteOptions::default(),
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(png_ct, "image/png");
     assert!(png_bytes.starts_with(b"\x89PNG"));
 }
@@ -171,7 +224,8 @@ fn finalize_image_output_non_auto_wraps_geotiff_and_passes_through_png() {
         85,
         true,
         GeoTiffWriteOptions::default(),
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(ct, GEOTIFF_CONTENT_TYPE);
     assert!(tif.starts_with(b"II*\0"));
 
@@ -189,7 +243,8 @@ fn finalize_image_output_non_auto_wraps_geotiff_and_passes_through_png() {
         85,
         false,
         GeoTiffWriteOptions::default(),
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(pass_ct, "image/png");
     assert_eq!(passed, fake_png);
 }
@@ -198,7 +253,13 @@ fn finalize_image_output_non_auto_wraps_geotiff_and_passes_through_png() {
 #[test]
 fn finalize_image_output_with_nodata_writes_gdal_nodata_for_typed_npy_dtypes() {
     for (descr, payload, nd_str, exp_i64, exp_f64) in [
-        ("<i2", (-9999i16).to_le_bytes().repeat(4), "-9999", Some(-9999), Some(-9999.0)),
+        (
+            "<i2",
+            (-9999i16).to_le_bytes().repeat(4),
+            "-9999",
+            Some(-9999),
+            Some(-9999.0),
+        ),
         (
             "<i8",
             9_007_199_254_740_993i64.to_le_bytes().repeat(4),
@@ -206,7 +267,13 @@ fn finalize_image_output_with_nodata_writes_gdal_nodata_for_typed_npy_dtypes() {
             Some(9_007_199_254_740_993),
             Some(9_007_199_254_740_992.0),
         ),
-        ("<f8", (-32768.25f64).to_le_bytes().repeat(4), "-32768.25", None, Some(-32768.25)),
+        (
+            "<f8",
+            (-32768.25f64).to_le_bytes().repeat(4),
+            "-32768.25",
+            None,
+            Some(-32768.25),
+        ),
     ] {
         let mut npy = cogzilla_kernel::encode_npy_header(descr, &[1, 2, 2]);
         npy.extend_from_slice(&payload);
@@ -224,7 +291,8 @@ fn finalize_image_output_with_nodata_writes_gdal_nodata_for_typed_npy_dtypes() {
             false,
             Some(nd_str),
             GeoTiffWriteOptions::default(),
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(ct, GEOTIFF_CONTENT_TYPE);
         let idx = cogzilla_tiff::parse_cog(&tif).expect("parse geotiff");
         assert_eq!(idx.nodata_i64, exp_i64, "dtype {descr}");

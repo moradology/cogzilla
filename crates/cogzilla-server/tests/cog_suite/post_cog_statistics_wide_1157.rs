@@ -26,8 +26,11 @@ fn write_epsg4326_geotiff(
     if let Some(nd) = nodata {
         b = b.nodata_str(nd);
     }
-    fs::write(path, b.build_raw(1, sample, layout, |buf| buf.extend_from_slice(raw)))
-        .expect("write geotiff");
+    fs::write(
+        path,
+        b.build_raw(1, sample, layout, |buf| buf.extend_from_slice(raw)),
+    )
+    .expect("write geotiff");
 }
 
 fn full_footprint_feature(width: u32, height: u32) -> Value {
@@ -51,7 +54,11 @@ async fn get_and_post_b1(
 ) -> (Value, Value) {
     let url = path.to_string_lossy();
     let get_resp = get(engine, &format!("/cog/statistics?url={url}")).await;
-    assert_eq!(get_resp.status, StatusCode::OK, "GET /cog/statistics failed");
+    assert_eq!(
+        get_resp.status,
+        StatusCode::OK,
+        "GET /cog/statistics failed"
+    );
     let get_json: Value = serde_json::from_slice(&get_resp.body).expect("GET json");
 
     let (post_status, post_json_body) = post_json(
@@ -61,7 +68,8 @@ async fn get_and_post_b1(
     )
     .await;
     assert_eq!(
-        post_status, StatusCode::OK,
+        post_status,
+        StatusCode::OK,
         "POST /cog/statistics failed: {post_json_body}"
     );
     (
@@ -94,7 +102,11 @@ async fn post_cog_statistics_uint32_exact_nodata_and_sum_1157() {
 
         let (get_b1, post_b1) = get_and_post_b1(&engine, &path, 3, 2).await;
         for (label, b1) in [("GET", &get_b1), ("POST", &post_b1)] {
-            assert_eq!(b1["count"].as_f64(), Some(5.0), "{name} {label} count: {b1}");
+            assert_eq!(
+                b1["count"].as_f64(),
+                Some(5.0),
+                "{name} {label} count: {b1}"
+            );
             assert_eq!(
                 b1["masked_pixels"].as_f64(),
                 Some(1.0),
@@ -138,7 +150,11 @@ async fn post_cog_statistics_int32_exact_max_and_sum_1157() {
 
         let (get_b1, post_b1) = get_and_post_b1(&engine, &path, 2, 2).await;
         for (label, b1) in [("GET", &get_b1), ("POST", &post_b1)] {
-            assert_eq!(b1["count"].as_f64(), Some(4.0), "{name} {label} count: {b1}");
+            assert_eq!(
+                b1["count"].as_f64(),
+                Some(4.0),
+                "{name} {label} count: {b1}"
+            );
             assert_eq!(
                 b1["masked_pixels"].as_f64(),
                 Some(0.0),
@@ -188,7 +204,11 @@ async fn post_cog_statistics_float64_sub_f32_precision_1157() {
 
         let (get_b1, post_b1) = get_and_post_b1(&engine, &path, 2, 2).await;
         for (label, b1) in [("GET", &get_b1), ("POST", &post_b1)] {
-            assert_eq!(b1["count"].as_f64(), Some(4.0), "{name} {label} count: {b1}");
+            assert_eq!(
+                b1["count"].as_f64(),
+                Some(4.0),
+                "{name} {label} count: {b1}"
+            );
             assert_eq!(
                 b1["masked_pixels"].as_f64(),
                 Some(0.0),

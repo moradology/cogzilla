@@ -2,24 +2,29 @@
 
 use std::sync::Arc;
 
+use super::StatsOptions;
+use crate::PolygonMask;
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColorFormula, CustomColormapLookup, OutputFormat, ResampleMode};
-use crate::PolygonMask;
-use super::StatsOptions;
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::dispatch::{ExecutionReceipt, GpuDecision};
-use crate::plan::RenderStyle;
 use crate::error::TilerError;
+use crate::plan::RenderStyle;
 
-use crate::exact_f64::{ExactF64RenderRequest, render_exact_f64_array_with_ortho};
 use super::geom::{BboxGridGeomParams, build_bbox_grid_geom};
 use super::grid::validate_multi_cog_grid;
-use super::render::{BboxOutputTarget, BboxRenderOutput, BboxResolvedRender, render_bbox_with_geom};
+use super::render::{
+    BboxOutputTarget, BboxRenderOutput, BboxResolvedRender, render_bbox_with_geom,
+};
+use crate::exact_f64::{ExactF64RenderRequest, render_exact_f64_array_with_ortho};
 
-type BboxReservation = (Option<crate::context::BulkExportPermit>, cogzilla_rt::WorkingMemoryLease);
+type BboxReservation = (
+    Option<crate::context::BulkExportPermit>,
+    cogzilla_rt::WorkingMemoryLease,
+);
 
 /// Shared only across large CPU stages. A preleased child must finish before
 /// returning control to the caller that owns its reservation.
@@ -30,13 +35,17 @@ impl BboxAdmission {
     pub(super) async fn run<S: CogBlockStore, R: cogzilla_io::MaybeSend + 'static>(
         &self,
         engine: &TilerContext<S>,
-        job: impl FnOnce(&cogzilla_rt::work::CancelProbe) -> Result<R, TilerError> + cogzilla_io::MaybeSend + 'static,
+        job: impl FnOnce(&cogzilla_rt::work::CancelProbe) -> Result<R, TilerError>
+        + cogzilla_io::MaybeSend
+        + 'static,
     ) -> Result<R, TilerError> {
         if let Some(admission) = self.0.clone() {
-            engine.run_heavy_cpu_owned(move |probe| {
-                let _admission = admission;
-                job(probe)
-            }).await
+            engine
+                .run_heavy_cpu_owned(move |probe| {
+                    let _admission = admission;
+                    job(probe)
+                })
+                .await
         } else {
             let probe = crate::work::current_cancel_probe();
             engine.run_heavy_cpu(|| job(&probe)).await
@@ -90,28 +99,79 @@ static NO_ORTHO: crate::ortho::OrthoOptions = crate::ortho::OrthoOptions {
 impl<'a> BboxRenderRequest<'a> {
     /// WGS84 bbox request with bilinear resampling, no mask/nodata/LUT/unscale, and default ortho;
     /// refine with the chainable setters below.
-    pub fn new(bbox: [f64; 4], width: u32, height: u32, style: &'a RenderStyle, format: OutputFormat) -> Self {
+    pub fn new(
+        bbox: [f64; 4],
+        width: u32,
+        height: u32,
+        style: &'a RenderStyle,
+        format: OutputFormat,
+    ) -> Self {
         Self {
-            bbox, dst_crs: &WGS84, native_preview: false, width, height, poly_mask: None, style,
-            resample: ResampleMode::Bilinear, format, nodata_override: None, custom_lut: None,
-            color_formula: None, return_mask: false, unscale: false, ortho: &NO_ORTHO,
+            bbox,
+            dst_crs: &WGS84,
+            native_preview: false,
+            width,
+            height,
+            poly_mask: None,
+            style,
+            resample: ResampleMode::Bilinear,
+            format,
+            nodata_override: None,
+            custom_lut: None,
+            color_formula: None,
+            return_mask: false,
+            unscale: false,
+            ortho: &NO_ORTHO,
         }
     }
-    pub fn dst_crs(self, dst_crs: &'a cogzilla_proj::CrsModel) -> Self { Self { dst_crs, ..self } }
+    pub fn dst_crs(self, dst_crs: &'a cogzilla_proj::CrsModel) -> Self {
+        Self { dst_crs, ..self }
+    }
     /// Render in native source pixel space (`bbox` is WGS84 and only sets the extent); CRS and
     /// polygon mask do not apply there and are reset.
     pub fn native_preview(self) -> Self {
-        Self { native_preview: true, dst_crs: &WGS84, poly_mask: None, ..self }
+        Self {
+            native_preview: true,
+            dst_crs: &WGS84,
+            poly_mask: None,
+            ..self
+        }
     }
-    pub fn poly_mask(self, poly_mask: Option<&'a PolygonMask>) -> Self { Self { poly_mask, ..self } }
-    pub fn resample(self, resample: ResampleMode) -> Self { Self { resample, ..self } }
-    pub fn nodata(self, nodata_override: Option<f64>) -> Self { Self { nodata_override, ..self } }
-    pub fn styling(self, custom_lut: Option<&'a CustomColormapLookup>, color_formula: Option<&'a ColorFormula>) -> Self {
-        Self { custom_lut, color_formula, ..self }
+    pub fn poly_mask(self, poly_mask: Option<&'a PolygonMask>) -> Self {
+        Self { poly_mask, ..self }
     }
-    pub fn return_mask(self, return_mask: bool) -> Self { Self { return_mask, ..self } }
-    pub fn unscale(self, unscale: bool) -> Self { Self { unscale, ..self } }
-    pub fn ortho(self, ortho: &'a crate::ortho::OrthoOptions) -> Self { Self { ortho, ..self } }
+    pub fn resample(self, resample: ResampleMode) -> Self {
+        Self { resample, ..self }
+    }
+    pub fn nodata(self, nodata_override: Option<f64>) -> Self {
+        Self {
+            nodata_override,
+            ..self
+        }
+    }
+    pub fn styling(
+        self,
+        custom_lut: Option<&'a CustomColormapLookup>,
+        color_formula: Option<&'a ColorFormula>,
+    ) -> Self {
+        Self {
+            custom_lut,
+            color_formula,
+            ..self
+        }
+    }
+    pub fn return_mask(self, return_mask: bool) -> Self {
+        Self {
+            return_mask,
+            ..self
+        }
+    }
+    pub fn unscale(self, unscale: bool) -> Self {
+        Self { unscale, ..self }
+    }
+    pub fn ortho(self, ortho: &'a crate::ortho::OrthoOptions) -> Self {
+        Self { ortho, ..self }
+    }
 }
 
 /// Render a single-COG or already-validated same-grid multi-COG bbox directly without
@@ -321,14 +381,15 @@ pub(crate) fn reserve_multi_asset_planes_working_mem(
     h: usize,
     n_planes: usize,
 ) -> Result<cogzilla_rt::WorkingMemoryLease, TilerError> {
-    let est = cogzilla_rt::checked_working_bytes(&[w, h, n_planes.max(1), 4, 2]).ok_or_else(
-        || {
-            TilerError::Work(budget.reject_too_large_at(
-                cogzilla_rt::WorkingMemorySite::MultiAssetPlanes,
-                u64::MAX,
-            ))
-        },
-    )?;
+    let est =
+        cogzilla_rt::checked_working_bytes(&[w, h, n_planes.max(1), 4, 2]).ok_or_else(|| {
+            TilerError::Work(
+                budget.reject_too_large_at(
+                    cogzilla_rt::WorkingMemorySite::MultiAssetPlanes,
+                    u64::MAX,
+                ),
+            )
+        })?;
     if est > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
         Ok(budget.try_acquire_at(
             cogzilla_rt::WorkingMemorySite::MultiAssetPlanes,
@@ -375,11 +436,7 @@ pub(crate) fn estimate_bbox_working_bytes_with_mask_width(
     // 2× render planes covers simultaneous rendered slab + encoded output buffer overlap.
     // When widening f32 compute output to RawF64/NpyF64, the f32 slab (4 B/sample) and
     // widened f64 output (8 B/sample) overlap simultaneously (3× f32 plane bytes).
-    let overlap_mult: u64 = if !use_exact_f64 && widen_to_f64 {
-        3
-    } else {
-        2
-    };
+    let overlap_mult: u64 = if !use_exact_f64 && widen_to_f64 { 3 } else { 2 };
     render_plane_bytes
         .checked_mul(overlap_mult)?
         .checked_add(mask_bytes)?
@@ -394,7 +451,8 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
     output_target: BboxOutputTarget,
     fused_stats: Option<(&StatsOptions, &str)>,
 ) -> Result<BboxRenderOutput, TilerError> {
-    render_bbox_core_with_ortho_inner(engine, cogs, req, None, output_target, fused_stats, true).await
+    render_bbox_core_with_ortho_inner(engine, cogs, req, None, output_target, fused_stats, true)
+        .await
 }
 
 async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
@@ -447,7 +505,9 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
     // Compute the exact-f64 condition first so the working-memory reservation uses the exact same
     // predicate that selects `Vec<f64>` planes (#1759).
     if let Some(aff) = dst_affine {
-        let has_wide = cogs.iter().any(|c| c.index.full_res().sample_type.needs_f64());
+        let has_wide = cogs
+            .iter()
+            .any(|c| c.index.full_res().sample_type.needs_f64());
         check_general_affine_render(aff, &BboxRenderRequest { bbox: *bbox, ..req }, has_wide)?;
     }
     let exact_f64_bands: Option<&[u16]> = if dst_affine.is_none()
@@ -518,10 +578,11 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
             }
         })
         .ok_or_else(|| {
-            TilerError::Work(engine.working_mem.reject_too_large_at(
-                cogzilla_rt::WorkingMemorySite::BboxRender,
-                u64::MAX,
-            ))
+            TilerError::Work(
+                engine
+                    .working_mem
+                    .reject_too_large_at(cogzilla_rt::WorkingMemorySite::BboxRender, u64::MAX),
+            )
         })?;
         let bulk_permit =
             if width.saturating_mul(height) > crate::context::BULK_EXPORT_PIXEL_THRESHOLD {
@@ -556,7 +617,10 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
                 .collect::<Result<Vec<_>, _>>()?;
             crate::exact_f64::render_exact_stack(engine, cogs, &slots, exact, false).await?
         };
-        return Ok(BboxRenderOutput::Bytes(bytes, ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted)));
+        return Ok(BboxRenderOutput::Bytes(
+            bytes,
+            ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted),
+        ));
     }
     let bbox = *bbox;
     let w = width.clamp(1, 4096) as usize;
@@ -574,17 +638,18 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
         None
     };
 
-    let (crs, ifd_idx, dlx, dly, target_rx, target_ry) = super::geom::select_ifd_for_bbox_with_affine(
-        engine,
-        primary,
-        bbox,
-        dst_affine,
-        dst_crs,
-        native_preview,
-        w,
-        h,
-        rpc_ctx.as_ref(),
-    )?;
+    let (crs, ifd_idx, dlx, dly, target_rx, target_ry) =
+        super::geom::select_ifd_for_bbox_with_affine(
+            engine,
+            primary,
+            bbox,
+            dst_affine,
+            dst_crs,
+            native_preview,
+            w,
+            h,
+            rpc_ctx.as_ref(),
+        )?;
     #[cfg(feature = "zonal")]
     if let Some(pm) = poly_mask {
         pm.check_work_budget(w.saturating_mul(h))?;

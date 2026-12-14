@@ -9,7 +9,9 @@ use std::fs;
 use std::path::Path;
 
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
-use common::{StrippedGeoTiffSpec, TempDir, decode_png_rgba, get, test_engine, write_stripped_geotiff};
+use common::{
+    StrippedGeoTiffSpec, TempDir, decode_png_rgba, get, test_engine, write_stripped_geotiff,
+};
 use hyper::StatusCode;
 use serde_json::json;
 
@@ -85,7 +87,18 @@ async fn uint16_single_band_png_parity_across_routes() {
         }
     }
     let cog_path = dir.join("u16_single.tif");
-    write_stripped_geotiff(&cog_path, &StrippedGeoTiffSpec { width: 16, height: 16, bbox, epsg: 3857, bits_per_sample: 16, sample_format: 1 }, &pixels);
+    write_stripped_geotiff(
+        &cog_path,
+        &StrippedGeoTiffSpec {
+            width: 16,
+            height: 16,
+            bbox,
+            epsg: 3857,
+            bits_per_sample: 16,
+            sample_format: 1,
+        },
+        &pixels,
+    );
     let mj_path = dir.join("u16_single.json");
     write_single_scene_mosaicjson(&mj_path, tile, &cog_path);
 
@@ -96,23 +109,59 @@ async fn uint16_single_band_png_parity_across_routes() {
     let mj_url = mj_path.to_string_lossy();
 
     let routes = [
-        ("cog", format!("/cog/tiles/WebMercatorQuad/{}/{}/{}.png?url={cog_url}", tile.z, tile.x, tile.y)),
-        ("registered", format!("/tiles/u16ds/{}/{}/{}.png", tile.z, tile.x, tile.y)),
-        ("mosaicjson", format!("/mosaicjson/tiles/WebMercatorQuad/{}/{}/{}.png?url={mj_url}", tile.z, tile.x, tile.y)),
-        ("mosaic", format!("/mosaic/tiles/WebMercatorQuad/{}/{}/{}.png?url={cog_url}", tile.z, tile.x, tile.y)),
+        (
+            "cog",
+            format!(
+                "/cog/tiles/WebMercatorQuad/{}/{}/{}.png?url={cog_url}",
+                tile.z, tile.x, tile.y
+            ),
+        ),
+        (
+            "registered",
+            format!("/tiles/u16ds/{}/{}/{}.png", tile.z, tile.x, tile.y),
+        ),
+        (
+            "mosaicjson",
+            format!(
+                "/mosaicjson/tiles/WebMercatorQuad/{}/{}/{}.png?url={mj_url}",
+                tile.z, tile.x, tile.y
+            ),
+        ),
+        (
+            "mosaic",
+            format!(
+                "/mosaic/tiles/WebMercatorQuad/{}/{}/{}.png?url={cog_url}",
+                tile.z, tile.x, tile.y
+            ),
+        ),
     ];
 
     let mut reference: Option<Vec<u8>> = None;
     for (label, uri) in &routes {
         let r = get(&engine, uri).await;
-        assert_eq!(r.status, StatusCode::OK, "{label} GET {uri} failed: {}", String::from_utf8_lossy(&r.body));
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "{label} GET {uri} failed: {}",
+            String::from_utf8_lossy(&r.body)
+        );
         assert_eq!(r.content_type(), Some("image/png"), "{label} content-type");
         let (w, h, bit_depth, color_type) = png_ihdr(&r.body);
         assert_eq!((w, h), (256, 256), "{label} dims");
-        assert_eq!(bit_depth, 16, "{label} expected 16-bit PNG, got {bit_depth}-bit (color_type={color_type})");
-        assert!(matches!(color_type, 0 | 4), "{label} expected greyscale PNG color_type 0 or 4, got {color_type}");
+        assert_eq!(
+            bit_depth, 16,
+            "{label} expected 16-bit PNG, got {bit_depth}-bit (color_type={color_type})"
+        );
+        assert!(
+            matches!(color_type, 0 | 4),
+            "{label} expected greyscale PNG color_type 0 or 4, got {color_type}"
+        );
         if let Some(ref ref_body) = reference {
-            assert_eq!(r.body.as_ref(), ref_body.as_slice(), "{label} 16-bit PNG bytes diverged from /cog");
+            assert_eq!(
+                r.body.as_ref(),
+                ref_body.as_slice(),
+                "{label} 16-bit PNG bytes diverged from /cog"
+            );
         } else {
             reference = Some(r.body.to_vec());
         }
@@ -162,25 +211,62 @@ async fn rgba_alpha_zero_return_mask_false_parity_across_routes() {
     let mj_url = mj_path.to_string_lossy();
 
     let routes = [
-        ("cog", format!("/cog/tiles/WebMercatorQuad/{}/{}/{}.png?url={cog_url}&return_mask=false&resampling=nearest", tile.z, tile.x, tile.y)),
-        ("registered", format!("/tiles/rgbads/{}/{}/{}.png?return_mask=false&resampling=nearest", tile.z, tile.x, tile.y)),
-        ("mosaicjson", format!("/mosaicjson/tiles/WebMercatorQuad/{}/{}/{}.png?url={mj_url}&return_mask=false&resampling=nearest", tile.z, tile.x, tile.y)),
-        ("mosaic", format!("/mosaic/tiles/WebMercatorQuad/{}/{}/{}.png?url={cog_url}&return_mask=false&resampling=nearest", tile.z, tile.x, tile.y)),
+        (
+            "cog",
+            format!(
+                "/cog/tiles/WebMercatorQuad/{}/{}/{}.png?url={cog_url}&return_mask=false&resampling=nearest",
+                tile.z, tile.x, tile.y
+            ),
+        ),
+        (
+            "registered",
+            format!(
+                "/tiles/rgbads/{}/{}/{}.png?return_mask=false&resampling=nearest",
+                tile.z, tile.x, tile.y
+            ),
+        ),
+        (
+            "mosaicjson",
+            format!(
+                "/mosaicjson/tiles/WebMercatorQuad/{}/{}/{}.png?url={mj_url}&return_mask=false&resampling=nearest",
+                tile.z, tile.x, tile.y
+            ),
+        ),
+        (
+            "mosaic",
+            format!(
+                "/mosaic/tiles/WebMercatorQuad/{}/{}/{}.png?url={cog_url}&return_mask=false&resampling=nearest",
+                tile.z, tile.x, tile.y
+            ),
+        ),
     ];
 
     let mut ref_rgba: Option<Vec<u8>> = None;
     for (label, uri) in &routes {
         let r = get(&engine, uri).await;
-        assert_eq!(r.status, StatusCode::OK, "{label} GET {uri} failed: {}", String::from_utf8_lossy(&r.body));
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "{label} GET {uri} failed: {}",
+            String::from_utf8_lossy(&r.body)
+        );
         assert_eq!(r.content_type(), Some("image/png"), "{label} content-type");
         let (w, h, bit_depth, color_type) = png_ihdr(&r.body);
-        assert_eq!((w, h, bit_depth, color_type), (256, 256, 8, 2), "{label} expected 8-bit RGB PNG (no alpha)");
+        assert_eq!(
+            (w, h, bit_depth, color_type),
+            (256, 256, 8, 2),
+            "{label} expected 8-bit RGB PNG (no alpha)"
+        );
         let (dw, dh, rgba) = decode_png_rgba(&r.body);
         assert_eq!((dw, dh), (256, 256));
         // Sample left half (row 128, col 32) and right half (row 128, col 224)
         let left_idx = (128 * 256 + 32) * 4;
         let right_idx = (128 * 256 + 224) * 4;
-        assert_eq!(&rgba[left_idx..left_idx + 4], &[200, 100, 50, 255], "{label} left pixel");
+        assert_eq!(
+            &rgba[left_idx..left_idx + 4],
+            &[200, 100, 50, 255],
+            "{label} left pixel"
+        );
         assert_eq!(
             &rgba[right_idx..right_idx + 4],
             &[20, 180, 240, 255],
@@ -196,16 +282,48 @@ async fn rgba_alpha_zero_return_mask_false_parity_across_routes() {
     // With omitted extension and default return_mask=true, all routes must auto-select PNG
     // because the tile has alpha=0 pixels.
     let auto_masked_routes = [
-        ("cog", format!("/cog/tiles/WebMercatorQuad/{}/{}/{}?url={cog_url}", tile.z, tile.x, tile.y)),
-        ("registered", format!("/tiles/rgbads/{}/{}/{}", tile.z, tile.x, tile.y)),
-        ("mosaicjson", format!("/mosaicjson/tiles/WebMercatorQuad/{}/{}/{}?url={mj_url}", tile.z, tile.x, tile.y)),
-        ("mosaic", format!("/mosaic/tiles/WebMercatorQuad/{}/{}/{}?url={cog_url}", tile.z, tile.x, tile.y)),
+        (
+            "cog",
+            format!(
+                "/cog/tiles/WebMercatorQuad/{}/{}/{}?url={cog_url}",
+                tile.z, tile.x, tile.y
+            ),
+        ),
+        (
+            "registered",
+            format!("/tiles/rgbads/{}/{}/{}", tile.z, tile.x, tile.y),
+        ),
+        (
+            "mosaicjson",
+            format!(
+                "/mosaicjson/tiles/WebMercatorQuad/{}/{}/{}?url={mj_url}",
+                tile.z, tile.x, tile.y
+            ),
+        ),
+        (
+            "mosaic",
+            format!(
+                "/mosaic/tiles/WebMercatorQuad/{}/{}/{}?url={cog_url}",
+                tile.z, tile.x, tile.y
+            ),
+        ),
     ];
     for (label, uri) in &auto_masked_routes {
         let r = get(&engine, uri).await;
-        assert_eq!(r.status, StatusCode::OK, "{label} auto-masked GET {uri} failed");
-        assert_eq!(r.content_type(), Some("image/png"), "{label} auto-format should select PNG when alpha=0 present");
-        assert!(r.body.starts_with(b"\x89PNG"), "{label} expected PNG signature");
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "{label} auto-masked GET {uri} failed"
+        );
+        assert_eq!(
+            r.content_type(),
+            Some("image/png"),
+            "{label} auto-format should select PNG when alpha=0 present"
+        );
+        assert!(
+            r.body.starts_with(b"\x89PNG"),
+            "{label} expected PNG signature"
+        );
     }
 }
 
@@ -245,20 +363,57 @@ async fn opaque_rgb_omitted_extension_auto_jpeg_parity_across_routes() {
     let mj_url = mj_path.to_string_lossy();
 
     let routes = [
-        ("cog", format!("/cog/tiles/WebMercatorQuad/{}/{}/{}?url={cog_url}", tile.z, tile.x, tile.y)),
-        ("registered", format!("/tiles/opaqueds/{}/{}/{}", tile.z, tile.x, tile.y)),
-        ("mosaicjson", format!("/mosaicjson/tiles/WebMercatorQuad/{}/{}/{}?url={mj_url}", tile.z, tile.x, tile.y)),
-        ("mosaic", format!("/mosaic/tiles/WebMercatorQuad/{}/{}/{}?url={cog_url}", tile.z, tile.x, tile.y)),
+        (
+            "cog",
+            format!(
+                "/cog/tiles/WebMercatorQuad/{}/{}/{}?url={cog_url}",
+                tile.z, tile.x, tile.y
+            ),
+        ),
+        (
+            "registered",
+            format!("/tiles/opaqueds/{}/{}/{}", tile.z, tile.x, tile.y),
+        ),
+        (
+            "mosaicjson",
+            format!(
+                "/mosaicjson/tiles/WebMercatorQuad/{}/{}/{}?url={mj_url}",
+                tile.z, tile.x, tile.y
+            ),
+        ),
+        (
+            "mosaic",
+            format!(
+                "/mosaic/tiles/WebMercatorQuad/{}/{}/{}?url={cog_url}",
+                tile.z, tile.x, tile.y
+            ),
+        ),
     ];
 
     let mut ref_jpeg: Option<Vec<u8>> = None;
     for (label, uri) in &routes {
         let r = get(&engine, uri).await;
-        assert_eq!(r.status, StatusCode::OK, "{label} GET {uri} failed: {}", String::from_utf8_lossy(&r.body));
-        assert_eq!(r.content_type(), Some("image/jpeg"), "{label} omitted ext on opaque RGB must auto-select image/jpeg");
-        assert!(r.body.starts_with(&[0xFF, 0xD8, 0xFF]), "{label} expected JPEG SOI header");
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "{label} GET {uri} failed: {}",
+            String::from_utf8_lossy(&r.body)
+        );
+        assert_eq!(
+            r.content_type(),
+            Some("image/jpeg"),
+            "{label} omitted ext on opaque RGB must auto-select image/jpeg"
+        );
+        assert!(
+            r.body.starts_with(&[0xFF, 0xD8, 0xFF]),
+            "{label} expected JPEG SOI header"
+        );
         if let Some(ref expected) = ref_jpeg {
-            assert_eq!(r.body.as_ref(), expected.as_slice(), "{label} auto-JPEG bytes diverged from /cog");
+            assert_eq!(
+                r.body.as_ref(),
+                expected.as_slice(),
+                "{label} auto-JPEG bytes diverged from /cog"
+            );
         } else {
             ref_jpeg = Some(r.body.to_vec());
         }
@@ -294,7 +449,18 @@ async fn multi_cog_first_grey_alpha_keeps_second_cog() {
     // Second COG: single-band grey (samples_per_pixel = 1), value = 99.
     let g_pixels = vec![99u8; 16 * 16];
     let cog2 = dir.join("second.tif");
-    write_stripped_geotiff(&cog2, &StrippedGeoTiffSpec { width: 16, height: 16, bbox, epsg: 3857, bits_per_sample: 8, sample_format: 1 }, &g_pixels);
+    write_stripped_geotiff(
+        &cog2,
+        &StrippedGeoTiffSpec {
+            width: 16,
+            height: 16,
+            bbox,
+            epsg: 3857,
+            bits_per_sample: 8,
+            sample_format: 1,
+        },
+        &g_pixels,
+    );
 
     let engine = test_engine();
     let uri = format!(
@@ -306,7 +472,12 @@ async fn multi_cog_first_grey_alpha_keeps_second_cog() {
         cog2.to_string_lossy(),
     );
     let r = get(&engine, &uri).await;
-    assert_eq!(r.status, StatusCode::OK, "GET {uri} failed: {}", String::from_utf8_lossy(&r.body));
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "GET {uri} failed: {}",
+        String::from_utf8_lossy(&r.body)
+    );
 
     // Parse NPY header to confirm shape is (2, 256, 256) — second COG must not be dropped!
     assert_eq!(&r.body[..6], b"\x93NUMPY");

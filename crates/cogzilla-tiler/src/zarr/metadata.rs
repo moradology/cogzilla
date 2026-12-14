@@ -151,15 +151,27 @@ fn coord_values_to_json(vals: CoordValues, cf: Option<&CfTimeUnits>) -> Value {
         }
         (CoordValues::Numeric(v), None) => json!(v),
         (CoordValues::Int64(v), Some(cf)) => {
-            json!(v.iter().map(|&x| cf.decode_i128_to_iso(i128::from(x))).collect::<Vec<_>>())
+            json!(
+                v.iter()
+                    .map(|&x| cf.decode_i128_to_iso(i128::from(x)))
+                    .collect::<Vec<_>>()
+            )
         }
         (CoordValues::Int64(v), None) => json!(v),
         (CoordValues::Uint64(v), Some(cf)) => {
-            json!(v.iter().map(|&x| cf.decode_i128_to_iso(i128::from(x))).collect::<Vec<_>>())
+            json!(
+                v.iter()
+                    .map(|&x| cf.decode_i128_to_iso(i128::from(x)))
+                    .collect::<Vec<_>>()
+            )
         }
         (CoordValues::Uint64(v), None) => json!(v),
         (CoordValues::MaskedInteger(v), Some(cf)) => {
-            json!(v.iter().map(|n| n.and_then(|n| cf.decode_i128_to_iso(n))).collect::<Vec<_>>())
+            json!(
+                v.iter()
+                    .map(|n| n.and_then(|n| cf.decode_i128_to_iso(n)))
+                    .collect::<Vec<_>>()
+            )
         }
         (CoordValues::MaskedInteger(v), None) => json!(v),
         (CoordValues::String(v), _) => json!(v),
@@ -231,9 +243,8 @@ pub async fn build_zarr_info_json<Z: ZarrStore>(
                 && let Some(spec) = specs.iter().find(|s| s.dim == dname)
                 && let Some(coord_meta) = group.array(dname)
             {
-                let len =
-                    resolve_sel_axis_len(store, group, dname, spec, coord_meta, decode_times)
-                        .await?;
+                let len = resolve_sel_axis_len(store, group, dname, spec, coord_meta, decode_times)
+                    .await?;
                 prod = prod.saturating_mul(len as u64);
             } else if ns.len == 1 {
                 prod = prod.saturating_mul(1);
@@ -390,7 +401,12 @@ pub async fn build_zarr_validate_json<Z: ZarrStore>(
         OpenMode::V2RootArray => "v2_root_array",
     };
     let sharding = ShardingConfig::from_meta(sel_var.meta)?;
-    let codecs: Vec<&str> = sel_var.meta.codecs.iter().map(|c| c.name.as_str()).collect();
+    let codecs: Vec<&str> = sel_var
+        .meta
+        .codecs
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
     let geo_res = caches
         .resolve_geo_cached(&crate::zarr::cache::ZarrGeoResolveParams {
             url,
@@ -499,14 +515,10 @@ pub async fn build_zarr_coordinate_json<Z: ZarrStore>(
         let caps = ZarrCaps::from_env();
         let (w, _h, vals) =
             read_coord_2d(store, &group.child_prefix(coord_name), meta, &caps).await?;
-        let rows: Vec<Vec<f64>> = vals
-            .chunks(w.max(1) as usize)
-            .map(|r| r.to_vec())
-            .collect();
+        let rows: Vec<Vec<f64>> = vals.chunks(w.max(1) as usize).map(|r| r.to_vec()).collect();
         json!(rows)
     } else {
-        let coord_vals =
-            read_coord_1d_values(store, &group.child_prefix(coord_name), meta).await?;
+        let coord_vals = read_coord_1d_values(store, &group.child_prefix(coord_name), meta).await?;
         let cf = if decode_times && !matches!(coord_vals, CoordValues::String(_)) {
             CfTimeUnits::from_meta(meta)?
         } else {

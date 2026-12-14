@@ -5,8 +5,7 @@ use bytes::Bytes;
 #[cfg(any(test, feature = "zonal"))]
 use cogzilla_kernel::ResampleMode;
 use cogzilla_kernel::{
-    ColormapName, OutputFormat, SingleBandStyle, render_complex_tile,
-    render_single_band,
+    ColormapName, OutputFormat, SingleBandStyle, render_complex_tile, render_single_band,
 };
 use cogzilla_proj::{CoordPlan, CrsModel, TileCoord, normalize_geographic_lon};
 use cogzilla_raster::ComplexMode;
@@ -27,14 +26,13 @@ use crate::point_batch::ZarrPointProjection;
 use crate::shims::DEFAULT_CONTOUR_MAX_SIZE;
 use crate::zarr::ctx::{ZarrExecCtx, ZarrVarCtx};
 use crate::zarr::grid_plan::build_zarr_tile_plan;
-#[cfg(feature = "zonal")]
-use crate::zarr::render_encode::{sample_window_f32, sample_window_f64, zarr_meta_needs_f64};
 use crate::zarr::render::{
     ZarrBandSelection, ZarrCoordsTarget, ZarrRenderOpts, ZarrRenderSpec, configure_band_source,
     encode_zarr_npy, encode_zarr_raw_tif, make_zarr_slab_key, render_zarr_coords_with_ctx,
-    resolve_zarr_tif_dtype, zarr_scientific_jxl_kind,
-    zarr_wide_f64_dtype,
+    resolve_zarr_tif_dtype, zarr_scientific_jxl_kind, zarr_wide_f64_dtype,
 };
+#[cfg(feature = "zonal")]
+use crate::zarr::render_encode::{sample_window_f32, sample_window_f64, zarr_meta_needs_f64};
 
 pub(crate) struct ZarrTileTarget<'a> {
     pub geo: &'a ZarrGeo,
@@ -167,7 +165,14 @@ async fn render_zarr_tile_fast_256_with_ctx<Z: ZarrStore>(
     let wy1 = ((r1.max(0) as u32) + 1 + pad_y).min(ifd_h);
 
     let wb = ctx
-        .read_window(selection, (wx0, wy0, wx1, wy1), 16, caps, opts.nodata, opts.unscale)
+        .read_window(
+            selection,
+            (wx0, wy0, wx1, wy1),
+            16,
+            caps,
+            opts.nodata,
+            opts.unscale,
+        )
         .await?;
     let refs = wb.block_refs();
     let src = configure_band_source(
@@ -191,26 +196,25 @@ async fn render_zarr_tile_fast_256_with_ctx<Z: ZarrStore>(
             &src,
         )
     });
-    let render_256 = |p: &CoordPlan<256>,
-                      s: &cogzilla_kernel::BandSource<'_>,
-                      st: &SingleBandStyle|
-     -> Bytes {
-        if s.is_complex() {
-            let cm = opts.complex_mode.unwrap_or(ComplexMode::Amplitude);
-            let mut eff = *st;
-            if opts.rescale.is_none() {
-                let (r0, r1) = cm.default_rescale();
-                eff.rescale_min = r0;
-                eff.rescale_max = r1;
+    let render_256 =
+        |p: &CoordPlan<256>, s: &cogzilla_kernel::BandSource<'_>, st: &SingleBandStyle| -> Bytes {
+            if s.is_complex() {
+                let cm = opts.complex_mode.unwrap_or(ComplexMode::Amplitude);
+                let mut eff = *st;
+                if opts.rescale.is_none() {
+                    let (r0, r1) = cm.default_rescale();
+                    eff.rescale_min = r0;
+                    eff.rescale_max = r1;
+                }
+                if !opts.colormap_explicit && cm == ComplexMode::Phase {
+                    eff.colormap = cogzilla_kernel::parse_catalog_name("twilight")
+                        .unwrap_or(ColormapName::Viridis);
+                }
+                render_complex_tile::<256>(p, s, &eff, cm)
+            } else {
+                render_single_band::<256>(p, s, st)
             }
-            if !opts.colormap_explicit && cm == ComplexMode::Phase {
-                eff.colormap = cogzilla_kernel::parse_catalog_name("twilight").unwrap_or(ColormapName::Viridis);
-            }
-            render_complex_tile::<256>(p, s, &eff, cm)
-        } else {
-            render_single_band::<256>(p, s, st)
-        }
-    };
+        };
 
     match fmt {
         OutputFormat::RawF32 | OutputFormat::Npy => {
@@ -224,7 +228,14 @@ async fn render_zarr_tile_fast_256_with_ctx<Z: ZarrStore>(
                 (gpu_raw, RenderPath::Gpu)
             } else {
                 (
-                    render_256(&plan, &src, &SingleBandStyle { format: OutputFormat::RawF32, ..style }),
+                    render_256(
+                        &plan,
+                        &src,
+                        &SingleBandStyle {
+                            format: OutputFormat::RawF32,
+                            ..style
+                        },
+                    ),
                     RenderPath::FusedCpu,
                 )
             };
@@ -295,10 +306,11 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
         None => None,
     };
     let (lon, lat) = if let Some(epsg) = coord_crs {
-        let src_crs = CrsModel::from_epsg(u32::from(epsg)).map_err(|e| ZarrError::UnsupportedCrs {
-            crs: format!("EPSG:{epsg}"),
-            detail: e.to_string(),
-        })?;
+        let src_crs =
+            CrsModel::from_epsg(u32::from(epsg)).map_err(|e| ZarrError::UnsupportedCrs {
+                crs: format!("EPSG:{epsg}"),
+                detail: e.to_string(),
+            })?;
         let (lon, lat) = src_crs.to_lonlat_deg(px, py);
         let norm = normalize_geographic_lon(lon).ok_or_else(|| ZarrError::NotFound {
             key: format!("longitude {px} out of range"),
@@ -514,15 +526,23 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
                 .read_window(selection, (0, 0, ifd_w, ifd_h), 16, caps, nodata, unscale)
                 .await?;
             let refs = wb.block_refs();
-            let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, unscale, nodata, selection);
-            band_planes.push(sample_window_f32(&src, 0, 0, ifd_w as usize, ifd_h as usize));
+            let src =
+                configure_band_source(&wb, &refs, sel_var.meta.dtype, unscale, nodata, selection);
+            band_planes.push(sample_window_f32(
+                &src,
+                0,
+                0,
+                ifd_w as usize,
+                ifd_h as usize,
+            ));
         }
         let mut out = serde_json::Map::with_capacity(exprs.len());
         let mut expr_opts = opts.clone();
         expr_opts.hist_dtype = Some(HistDtype::Float32);
         for (idx, (expr_name, prog)) in exprs.iter().enumerate() {
             let eval_pixels = crate::zarr::ops::eval_zarr_expr_plane(prog, &band_planes, n_pix);
-            let stat = compute_f32_band_stats_with_gpu(ctx.gpu, &eval_pixels, expr_name, &expr_opts);
+            let stat =
+                compute_f32_band_stats_with_gpu(ctx.gpu, &eval_pixels, expr_name, &expr_opts);
             out.insert(format!("b{}", idx + 1), stat);
         }
         return Ok(Value::Object(out));
@@ -623,7 +643,10 @@ pub fn parse_dims_ext(seg: &str) -> Result<((u32, u32), Option<&str>), ZarrError
     let (dims_part, ext) = seg
         .rfind('.')
         .map_or((seg, None), |p| (&seg[..p], Some(&seg[p + 1..])));
-    let Some((ws, hs)) = dims_part.split_once('x').or_else(|| dims_part.split_once('X')) else {
+    let Some((ws, hs)) = dims_part
+        .split_once('x')
+        .or_else(|| dims_part.split_once('X'))
+    else {
         return Err(ZarrError::InvalidSelection {
             detail: format!("invalid dimensions segment {seg:?} (expected WxH)"),
         });
@@ -654,4 +677,3 @@ pub fn split_bbox_ext(seg: &str) -> (String, Option<String>) {
 
 #[cfg(test)]
 mod tests;
-

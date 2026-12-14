@@ -18,7 +18,11 @@ fn resolved_dem_grid_matches_mean_spacing_ground_meters_and_f64_tie() {
     );
     assert_eq!(
         rect.algorithm,
-        DemAlgorithm::Tpi { radius: 2, radius_m: None, normalize: false }
+        DemAlgorithm::Tpi {
+            radius: 2,
+            radius_m: None,
+            normalize: false
+        }
     );
     assert_eq!(rect.halo, 2);
 
@@ -33,23 +37,25 @@ fn resolved_dem_grid_matches_mean_spacing_ground_meters_and_f64_tie() {
     );
     assert_eq!(
         merc60.algorithm,
-        DemAlgorithm::Tpi { radius: 4, radius_m: None, normalize: false }
+        DemAlgorithm::Tpi {
+            radius: 4,
+            radius_m: None,
+            normalize: false
+        }
     );
     assert_eq!(merc60.halo, 4);
     assert!((merc60.dx_m - 50.0).abs() < 0.05);
 
     // 3. f64 tie-break: dx = 1, dy = 1 + 2^-23 => mean > 1 => 2.5 / mean < 2.5 => r = 2.
-    let tie = ResolvedDemGrid::from_scaled(
-        tpi(2.5),
-        1.0,
-        1.0 + 2.0_f64.powi(-23),
-        false,
-        None,
-        1e-9,
-    );
+    let tie =
+        ResolvedDemGrid::from_scaled(tpi(2.5), 1.0, 1.0 + 2.0_f64.powi(-23), false, None, 1e-9);
     assert_eq!(
         tie.algorithm,
-        DemAlgorithm::Tpi { radius: 2, radius_m: None, normalize: false }
+        DemAlgorithm::Tpi {
+            radius: 2,
+            radius_m: None,
+            normalize: false
+        }
     );
     assert_eq!(tie.halo, 2);
 }

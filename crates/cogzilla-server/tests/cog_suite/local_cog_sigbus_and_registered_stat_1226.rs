@@ -41,7 +41,10 @@ fn write_two_tile_geotiff_u8(path: &Path, tile_size: u32, bbox: [f64; 4], fill: 
 
 fn engine_with_tile_cache() -> Arc<TileEngine> {
     let store = Arc::new(CogStore::new(16 * 1024 * 1024));
-    Arc::new(TileEngine::with_store_and_tile_cache(store, 4 * 1024 * 1024))
+    Arc::new(TileEngine::with_store_and_tile_cache(
+        store,
+        4 * 1024 * 1024,
+    ))
 }
 
 #[tokio::test]
@@ -55,7 +58,18 @@ async fn registered_dataset_truncate_in_place_returns_error_and_server_keeps_run
     let other_path = dir.join("other.tif");
     let v1 = write_two_tile_geotiff_u8(&reg_path, 64, bbox, 42);
     assert!(v1.len() > 8192);
-    write_stripped_geotiff(&other_path, &StrippedGeoTiffSpec { width: 16, height: 16, bbox, epsg: 3857, bits_per_sample: 8, sample_format: 1 }, &vec![99u8; 16 * 16]);
+    write_stripped_geotiff(
+        &other_path,
+        &StrippedGeoTiffSpec {
+            width: 16,
+            height: 16,
+            bbox,
+            epsg: 3857,
+            bits_per_sample: 8,
+            sample_format: 1,
+        },
+        &vec![99u8; 16 * 16],
+    );
 
     let engine = engine_with_tile_cache();
     engine.store.register_local("d", &reg_path).unwrap();
@@ -92,7 +106,11 @@ async fn registered_dataset_truncate_in_place_returns_error_and_server_keeps_run
     let v2 = write_two_tile_geotiff_u8(&reg_path, 64, bbox, 180);
     assert!(v2.len() > 8192);
     let r3 = get(&engine, &tile_uri).await;
-    assert_eq!(r3.status, StatusCode::OK, "restored registered dataset should recover");
+    assert_eq!(
+        r3.status,
+        StatusCode::OK,
+        "restored registered dataset should recover"
+    );
     let (_, _, rgba) = decode_png_rgba(&r3.body);
     assert!(
         rgba.chunks_exact(4).all(|px| px[0] == 180 && px[3] == 255),
@@ -113,7 +131,11 @@ async fn registered_dataset_same_size_inplace_rewrite_updates_pixels_and_etag_wi
     // Prepare v2 bytes of identical length in a temp file, then overwrite reg.tif in place.
     let scratch_v2 = dir.join("v2.tif");
     let v2 = write_two_tile_geotiff_u8(&scratch_v2, 64, bbox, 200);
-    assert_eq!(v1.len(), v2.len(), "test requires same-size in-place rewrite");
+    assert_eq!(
+        v1.len(),
+        v2.len(),
+        "test requires same-size in-place rewrite"
+    );
 
     let engine = engine_with_tile_cache();
     engine.store.register_local("d", &reg_path).unwrap();

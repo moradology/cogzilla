@@ -1,25 +1,33 @@
-
-use cogzilla_tiler::{OutputFormat, ResampleMode};
-use cogzilla_tiler::Selection;
-use cogzilla_pgstac::PgStac;
-use cogzilla_tiler::{TileCoord, tile_bounds_3857};
-use cogzilla_tiler::SampleType;
-use cogzilla_tiler::pgstac_ops::{CrsMosaicParams, MosaicColormap, PartSize, WebMercatorTileParams, render_crs_bbox_mosaic, render_web_mercator_mosaic_tile};
 use crate::engine::TileEngine;
-use cogzilla_tiler::TilerError;
 use crate::http::Resp;
 use crate::http::array_type::ArrayRule;
 use crate::http::band_request::to_style_inputs;
 use crate::http::ogc::tile_inputs;
 use crate::http::parsing::parse_pq_ext_format;
-use crate::http::pgstac::{Ctx, MosaicSource, PixelItemsQuery, db_error, detail, engine_error, no_content, pixel_items, placed, placed_as, source_identity};
 use crate::http::pgstac::part::{PartImageSpec, part_image_of};
 use crate::http::pgstac::search::{collect_scenes, tile_polygon, tms_tile_polygon};
-use crate::http::pgstac::validation::{TmsTileAddr, check_mosaic_query, expression_names, normalized_index_as_band_math, planes_read_all, renderer_assets, tile_grid, wants_planes};
+use crate::http::pgstac::validation::{
+    TmsTileAddr, check_mosaic_query, expression_names, normalized_index_as_band_math,
+    planes_read_all, renderer_assets, tile_grid, wants_planes,
+};
+use crate::http::pgstac::{
+    Ctx, MosaicSource, PixelItemsQuery, db_error, detail, engine_error, no_content, pixel_items,
+    placed, placed_as, source_identity,
+};
 use crate::http::query::ParsedQuery;
 use crate::http::responses::to_http_response_cached;
 use crate::tile_cache::{CachedTile, SourceValidator};
 use bytes::Bytes;
+use cogzilla_pgstac::PgStac;
+use cogzilla_tiler::SampleType;
+use cogzilla_tiler::Selection;
+use cogzilla_tiler::TilerError;
+use cogzilla_tiler::pgstac_ops::{
+    CrsMosaicParams, MosaicColormap, PartSize, WebMercatorTileParams, render_crs_bbox_mosaic,
+    render_web_mercator_mosaic_tile,
+};
+use cogzilla_tiler::{OutputFormat, ResampleMode};
+use cogzilla_tiler::{TileCoord, tile_bounds_3857};
 use hyper::StatusCode;
 use std::future::Future;
 
@@ -35,7 +43,12 @@ pub(super) fn checked_tile_side_with_max(
         Some(s) if (1..=8).contains(&s) => s
             .checked_mul(256)
             .ok_or_else(|| detail(StatusCode::BAD_REQUEST, "a tile's scale is from @1x to @8x"))?,
-        Some(_) => return Err(detail(StatusCode::BAD_REQUEST, "a tile's scale is from @1x to @8x")),
+        Some(_) => {
+            return Err(detail(
+                StatusCode::BAD_REQUEST,
+                "a tile's scale is from @1x to @8x",
+            ));
+        }
     };
     if side == 0 || side > max_ts {
         return Err(detail(
@@ -49,7 +62,11 @@ pub(super) fn checked_tile_side_with_max(
 /// Validate request-derived `@scale` (`1..=8`) and compute the tile side in pixels, enforcing
 /// `Config::global().max_tilesize`.
 pub(super) fn checked_tile_side(scale: Option<u32>, default_tile_size: u32) -> Result<u32, Resp> {
-    checked_tile_side_with_max(scale, default_tile_size, crate::config::Config::global().max_tilesize)
+    checked_tile_side_with_max(
+        scale,
+        default_tile_size,
+        crate::config::Config::global().max_tilesize,
+    )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -59,15 +76,25 @@ pub(super) struct PgTileReq<'a> {
     pub(super) ext: &'a str,
 }
 
-fn tile_output_dtype(source: MosaicSource<'_>, pq: &ParsedQuery, ext: &str) -> Result<Option<SampleType>, TilerError> {
+fn tile_output_dtype(
+    source: MosaicSource<'_>,
+    pq: &ParsedQuery,
+    ext: &str,
+) -> Result<Option<SampleType>, TilerError> {
     use crate::http::mosaic_render::{registered_output_dtype, resolve_output_dtype};
-    let default = registered_output_dtype(source.record().metadata.pointer("/cogzilla/output_dtype"))?;
+    let default =
+        registered_output_dtype(source.record().metadata.pointer("/cogzilla/output_dtype"))?;
     resolve_output_dtype(pq, Some(ext), default)
 }
 
 pub(super) async fn render_non_mercator_tms_tile(
-    ctx: &Ctx<'_>, pg: &PgStac, tms_def: &'static cogzilla_tiler::TmsDef,
-    addr: TmsTileAddr, req: &PgTileReq<'_>, mut pq: ParsedQuery, pairs: &[(String, String)],
+    ctx: &Ctx<'_>,
+    pg: &PgStac,
+    tms_def: &'static cogzilla_tiler::TmsDef,
+    addr: TmsTileAddr,
+    req: &PgTileReq<'_>,
+    mut pq: ParsedQuery,
+    pairs: &[(String, String)],
 ) -> Resp {
     let PgTileReq { source, scale, ext } = *req;
     let res: Result<Resp, Resp> = async {
@@ -120,7 +147,9 @@ pub(super) async fn render_non_mercator_tms_tile(
         let made = render_crs_bbox_mosaic(&ctx.engine.tiler, &params).await.map_err(|e| engine_error(&e))?;
         Ok(placed(crate::http::responses::to_http_response(ctx.engine, Ok(made), ctx.if_none_match), bbox, u16::try_from(tms_def.epsg).unwrap_or(0)))
     }.await;
-    match res { Ok(r) | Err(r) => r }
+    match res {
+        Ok(r) | Err(r) => r,
+    }
 }
 
 async fn cached_first_tile<F, Fut>(
@@ -133,23 +162,32 @@ where
     Fut: Future<Output = Result<(Bytes, &'static str), TilerError>>,
 {
     engine.sync_tile_cache_epoch();
-    let validate: &SourceValidator<'_> = &|sources| Box::pin(async move {
-        let fresh = engine.store.revalidate_cog_sources(&sources).await;
-        engine.sync_tile_cache_epoch();
-        fresh
-    });
-    engine.tile_cache.get_or_render_with_sources(key, validate, || async {
-        let (result, sources) = engine.store.capture_cog_reads(render()).await;
-        engine.sync_tile_cache_epoch();
-        let (bytes, content_type) = result?;
-        let sources = sources.filter(|sources| engine.store.cog_sources_are_current(sources));
-        Ok((bytes, content_type, sources))
-    }).await
+    let validate: &SourceValidator<'_> = &|sources| {
+        Box::pin(async move {
+            let fresh = engine.store.revalidate_cog_sources(&sources).await;
+            engine.sync_tile_cache_epoch();
+            fresh
+        })
+    };
+    engine
+        .tile_cache
+        .get_or_render_with_sources(key, validate, || async {
+            let (result, sources) = engine.store.capture_cog_reads(render()).await;
+            engine.sync_tile_cache_epoch();
+            let (bytes, content_type) = result?;
+            let sources = sources.filter(|sources| engine.store.cog_sources_are_current(sources));
+            Ok((bytes, content_type, sources))
+        })
+        .await
 }
 
 pub(super) async fn tile(
-    ctx: &Ctx<'_>, pg: &PgStac, tile: TileCoord, req: &PgTileReq<'_>,
-    mut pq: ParsedQuery, pairs: &[(String, String)],
+    ctx: &Ctx<'_>,
+    pg: &PgStac,
+    tile: TileCoord,
+    req: &PgTileReq<'_>,
+    mut pq: ParsedQuery,
+    pairs: &[(String, String)],
 ) -> Resp {
     let PgTileReq { source, scale, ext } = *req;
     let res: Result<Resp, Resp> = async {
@@ -235,7 +273,9 @@ pub(super) async fn tile(
         let [west, south, east, north] = tile_bounds_3857(tile).to_array();
         Ok(placed(to_http_response_cached(engine, Ok(made), ctx.if_none_match), [west, south, east, north], 3857))
     }.await;
-    match res { Ok(r) | Err(r) => r }
+    match res {
+        Ok(r) | Err(r) => r,
+    }
 }
 
 #[cfg(test)]

@@ -23,7 +23,12 @@ pub fn build_polygon_fgb(
     index_node_size: u16,
 ) -> Vec<u8> {
     let mut encoded_feats: Vec<([f64; 4], Vec<u8>)> = Vec::with_capacity(features.len());
-    let mut global_env = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut global_env = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
 
     for (bbox, rings, props) in features {
         for k in 0..2 {
@@ -95,7 +100,10 @@ pub fn build_polygon_fgb(
             let cn = r.push_str(cname);
             let ct = r.push_table(
                 2,
-                &[(0, TableField::Offset(cn)), (1, TableField::U8(ctype as u8))],
+                &[
+                    (0, TableField::Offset(cn)),
+                    (1, TableField::U8(ctype as u8)),
+                ],
             );
             col_offs.push(ct);
         }
@@ -140,7 +148,8 @@ pub fn build_polygon_fgb(
     out.extend_from_slice(&hdr_buf);
 
     if index_node_size > 0 && !encoded_feats.is_empty() {
-        let Ok(levels) = packed_rtree_level_bounds(encoded_feats.len() as u64, index_node_size) else {
+        let Ok(levels) = packed_rtree_level_bounds(encoded_feats.len() as u64, index_node_size)
+        else {
             unreachable!("test tree size fits in u64");
         };
         let b = usize::from(index_node_size.max(2));
@@ -160,7 +169,12 @@ pub fn build_polygon_fgb(
             for k in 0..(pe - ps) as usize {
                 let c0 = (cs as usize) + k * b;
                 let c1 = ((cs as usize) + (k + 1) * b).min(ce as usize);
-                let mut pb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+                let mut pb = [
+                    f64::INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                ];
                 for child in &nodes[c0..c1] {
                     pb[0] = pb[0].min(child.0[0]);
                     pb[1] = pb[1].min(child.0[1]);

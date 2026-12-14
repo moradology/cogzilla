@@ -244,7 +244,6 @@ impl ShardingConfig {
             })
             .unwrap_or(Endianness::Little)
     }
-
 }
 
 /// Parsed shard index: `(offset, nbytes)` per inner chunk (`None` for empty sentinel holes),
@@ -256,11 +255,7 @@ pub struct ShardIndex {
 }
 
 impl ShardIndex {
-    pub fn parse(
-        cfg: &ShardingConfig,
-        raw: &[u8],
-        shard_key: &str,
-    ) -> Result<Self, ZarrError> {
+    pub fn parse(cfg: &ShardingConfig, raw: &[u8], shard_key: &str) -> Result<Self, ZarrError> {
         let expected_len_u64 = cfg.index_encoded_bytes(shard_key)?;
         let expected_len =
             usize::try_from(expected_len_u64).map_err(|_| ZarrError::ChunkTooLarge {
@@ -282,32 +277,42 @@ impl ShardIndex {
         let mut payload = raw;
         for codec in cfg.index_codecs.iter().rev() {
             if codec.name == "crc32c" {
-                payload = (crate::codecs::Checksum::Crc32c { prefix: false }).verify(payload, shard_key)?;
+                payload = (crate::codecs::Checksum::Crc32c { prefix: false })
+                    .verify(payload, shard_key)?;
             }
         }
 
         let endian = cfg.index_endian();
-        let count = cfg.checked_inner_chunk_count().ok_or_else(|| ZarrError::Codec {
-            codec: "sharding_indexed".into(),
-            chunk_key: shard_key.into(),
-            detail: "shard inner chunk count overflow".into(),
-        })?;
+        let count = cfg
+            .checked_inner_chunk_count()
+            .ok_or_else(|| ZarrError::Codec {
+                codec: "sharding_indexed".into(),
+                chunk_key: shard_key.into(),
+                detail: "shard inner chunk count overflow".into(),
+            })?;
         if count.checked_mul(16) != Some(payload.len()) {
             return Err(ZarrError::Codec {
                 codec: "sharding_indexed".into(),
                 chunk_key: shard_key.into(),
-                detail: format!("decoded shard index has {} bytes for {count} entries", payload.len()),
+                detail: format!(
+                    "decoded shard index has {} bytes for {count} entries",
+                    payload.len()
+                ),
             });
         }
         let mut entries = Vec::new();
-        entries.try_reserve_exact(count).map_err(|_| ZarrError::CapExceeded {
-            kind: "shard index entries",
-            computed: count.saturating_mul(std::mem::size_of::<Option<(u64, u64)>>()),
-            cap: MAX_DECODED_CHUNK_BYTES,
-        })?;
+        entries
+            .try_reserve_exact(count)
+            .map_err(|_| ZarrError::CapExceeded {
+                kind: "shard index entries",
+                computed: count.saturating_mul(std::mem::size_of::<Option<(u64, u64)>>()),
+                cap: MAX_DECODED_CHUNK_BYTES,
+            })?;
         for &[off_bytes, len_bytes] in payload.as_chunks::<8>().0.as_chunks::<2>().0 {
             let (off, len) = match endian {
-                Endianness::Little => (u64::from_le_bytes(off_bytes), u64::from_le_bytes(len_bytes)),
+                Endianness::Little => {
+                    (u64::from_le_bytes(off_bytes), u64::from_le_bytes(len_bytes))
+                }
                 Endianness::Big => (u64::from_be_bytes(off_bytes), u64::from_be_bytes(len_bytes)),
             };
             if off == EMPTY_SENTINEL && len == EMPTY_SENTINEL {
@@ -442,13 +447,15 @@ impl ShardIndexCache {
                 }
                 if len > 0 && cfg.index_location == IndexLocation::End {
                     let index_start =
-                        total_size.checked_sub(index_bytes).ok_or_else(|| ZarrError::Codec {
-                            codec: "sharding_indexed".into(),
-                            chunk_key: shard_key.into(),
-                            detail: format!(
-                                "shard size {total_size} smaller than index size {index_bytes}"
-                            ),
-                        })?;
+                        total_size
+                            .checked_sub(index_bytes)
+                            .ok_or_else(|| ZarrError::Codec {
+                                codec: "sharding_indexed".into(),
+                                chunk_key: shard_key.into(),
+                                detail: format!(
+                                    "shard size {total_size} smaller than index size {index_bytes}"
+                                ),
+                            })?;
                     if end > index_start {
                         return Err(ZarrError::Codec {
                             codec: "sharding_indexed".into(),
@@ -532,7 +539,8 @@ impl ShardIndexCache {
             Some(sz) => Some(sz),
             None => store.size(shard_key).await?,
         };
-        let parsed = self.parse_validate_and_cache(shard_key, cfg, &raw, total_size_opt, validator)?;
+        let parsed =
+            self.parse_validate_and_cache(shard_key, cfg, &raw, total_size_opt, validator)?;
         Ok(Some(parsed))
     }
 }
@@ -647,7 +655,13 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
     index_cache: &ShardIndexCache,
     inner_indices: &[Vec<u64>],
     max_concurrency: usize,
-) -> Result<(Vec<Option<(Vec<u8>, String)>>, FxHashMap<String, ShardFetchMeta>), ZarrError> {
+) -> Result<
+    (
+        Vec<Option<(Vec<u8>, String)>>,
+        FxHashMap<String, ShardFetchMeta>,
+    ),
+    ZarrError,
+> {
     let (chunks, meta_map) = fetch_sharded_raw_batch_with_meta_and_prefix(
         store,
         array_prefix,
@@ -678,7 +692,13 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta_and_prefix(
     inner_indices: &[Vec<u64>],
     max_concurrency: usize,
     max_prefix_bytes: Option<u64>,
-) -> Result<(Vec<Option<ShardedRawChunk>>, FxHashMap<String, ShardFetchMeta>), ZarrError> {
+) -> Result<
+    (
+        Vec<Option<ShardedRawChunk>>,
+        FxHashMap<String, ShardFetchMeta>,
+    ),
+    ZarrError,
+> {
     if inner_indices.is_empty() {
         return Ok((Vec::new(), FxHashMap::default()));
     }
@@ -700,7 +720,10 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta_and_prefix(
 
     for (slot, inner_idx) in inner_indices.iter().enumerate() {
         let ndim = inner_idx.len();
-        if ndim != meta.rank() || ndim != cfg.inner_chunk_shape.len() || ndim != cfg.chunks_per_shard.len() {
+        if ndim != meta.rank()
+            || ndim != cfg.inner_chunk_shape.len()
+            || ndim != cfg.chunks_per_shard.len()
+        {
             return Err(ZarrError::InvalidSelection {
                 detail: format!("invalid shard index rank {ndim} for shape {:?}", meta.shape),
             });

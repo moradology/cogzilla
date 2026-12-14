@@ -1,9 +1,9 @@
-use cogzilla_io::MemoryByteStore;
 #[cfg(feature = "expr-vm")]
 use crate::ExprProgram;
+use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::{
-    ColorFormula, ColormapName, CustomColormapLookup, DemAlgorithm, LuptonParams,
-    OutputFormat, SpeckleAlgorithm, SpectralExpr, fast_db_from_power,
+    ColorFormula, ColormapName, CustomColormapLookup, DemAlgorithm, LuptonParams, OutputFormat,
+    SpeckleAlgorithm, SpectralExpr, fast_db_from_power,
 };
 use cogzilla_raster::ComplexMode;
 
@@ -74,10 +74,8 @@ fn encode_raw_or_npy_single_complex_rgb_multi_dem_and_terrain() {
     assert_eq!(vals[..3], [1.0, 2.0, 3.0]);
     assert!(vals[3].is_nan());
 
-    let npy_nomask =
-        encode_raw_or_npy(&ctx, &single, &ev, 2, 2, OutputFormat::Npy, false).unwrap();
-    let npy_mask =
-        encode_raw_or_npy(&ctx, &single, &ev, 2, 2, OutputFormat::Npy, true).unwrap();
+    let npy_nomask = encode_raw_or_npy(&ctx, &single, &ev, 2, 2, OutputFormat::Npy, false).unwrap();
+    let npy_mask = encode_raw_or_npy(&ctx, &single, &ev, 2, 2, OutputFormat::Npy, true).unwrap();
     assert!(npy_nomask.starts_with(b"\x93NUMPY"));
     assert!(npy_mask.starts_with(b"\x93NUMPY"));
     // Mask plane adds an extra band (16 bytes for 2x2 f32)
@@ -113,7 +111,10 @@ fn encode_raw_or_npy_single_complex_rgb_multi_dem_and_terrain() {
     let m_vals = bytes_to_f32s(
         &encode_raw_or_npy(&ctx, &multi, &ev, 2, 2, OutputFormat::RawF32, false).unwrap(),
     );
-    assert_eq!(m_vals, vec![100.0, 200.0, 300.0, 400.0, 10.0, 20.0, 30.0, 40.0]);
+    assert_eq!(
+        m_vals,
+        vec![100.0, 200.0, 300.0, 400.0, 10.0, 20.0, 30.0, 40.0]
+    );
 
     // DEM: fallback to band, dem_derived, and dem_shaded_rgba (alpha=0 -> NaN)
     let dem = RenderStyle::Dem {
@@ -167,7 +168,10 @@ fn encode_raw_or_npy_single_complex_rgb_multi_dem_and_terrain() {
         &encode_raw_or_npy(&ctx, &terrain, &ev_t, 2, 2, OutputFormat::RawF32, false).unwrap(),
     );
     let [er, eg, eb] = cogzilla_kernel::encode_terrain_pixel(alg, 100.0);
-    assert_eq!([t_vals[0], t_vals[4], t_vals[8]], [er as f32, eg as f32, eb as f32]);
+    assert_eq!(
+        [t_vals[0], t_vals[4], t_vals[8]],
+        [er as f32, eg as f32, eb as f32]
+    );
     let [mr, mg, mb] = cogzilla_kernel::terrain_missing_planes(alg);
     assert!(t_vals[1].to_bits() == mr.to_bits() || (t_vals[1].is_nan() && mr.is_nan()));
     assert!(t_vals[5].to_bits() == mg.to_bits() || (t_vals[5].is_nan() && mg.is_nan()));

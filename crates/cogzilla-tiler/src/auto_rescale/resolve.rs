@@ -2,17 +2,17 @@
 
 use std::sync::Arc;
 
-use cogzilla_io::{CoarseBlockSample, OpenedCog};
 use crate::shims::ExprProgram;
+use cogzilla_io::{CoarseBlockSample, OpenedCog};
 use cogzilla_kernel::SpectralExpr;
 use cogzilla_raster::SampleType;
 
+use crate::algorithm_math::{self, AlgorithmExprChannels};
 use crate::algorithms::lookup_algorithm;
+use crate::array_type::default_rescale_for_dtype;
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
 use crate::error::TilerError;
-use crate::array_type::default_rescale_for_dtype;
-use crate::algorithm_math::{self, AlgorithmExprChannels};
 use crate::style::resolve::compose_algorithm_over_expression;
 
 use super::{
@@ -100,13 +100,24 @@ fn build_auto_channels(
                 let mut ch = Vec::with_capacity(3);
                 for (raw, fallback) in channels {
                     let prog = ExprProgram::compile(&raw).map_err(TilerError::BadRequest)?;
-                    ch.push(AutoChannel::Expr { raw, prog, fallback });
+                    ch.push(AutoChannel::Expr {
+                        raw,
+                        prog,
+                        fallback,
+                    });
                 }
                 Ok((ch, true))
             }
             AlgorithmExprChannels::Single(raw, fallback) => {
                 let prog = ExprProgram::compile(&raw).map_err(TilerError::BadRequest)?;
-                Ok((vec![AutoChannel::Expr { raw, prog, fallback }], false))
+                Ok((
+                    vec![AutoChannel::Expr {
+                        raw,
+                        prog,
+                        fallback,
+                    }],
+                    false,
+                ))
             }
         };
     }
@@ -114,12 +125,28 @@ fn build_auto_channels(
     if let Some(raw_expr) = &pq.expr_raw {
         if let Some(preset) = SpectralExpr::from_str_opt(raw_expr) {
             if preset == SpectralExpr::SarRgb {
-                let bs = if pq.bidx.len() >= 2 { [pq.bidx[0], pq.bidx[1]] } else { [1, 2] };
+                let bs = if pq.bidx.len() >= 2 {
+                    [pq.bidx[0], pq.bidx[1]]
+                } else {
+                    [1, 2]
+                };
                 return Ok((
                     vec![
-                        AutoChannel::SarRgb { bands: bs, component: 0, fallback: (-20.0, 0.0) },
-                        AutoChannel::SarRgb { bands: bs, component: 1, fallback: (-25.0, -5.0) },
-                        AutoChannel::SarRgb { bands: bs, component: 2, fallback: (0.0, 15.0) },
+                        AutoChannel::SarRgb {
+                            bands: bs,
+                            component: 0,
+                            fallback: (-20.0, 0.0),
+                        },
+                        AutoChannel::SarRgb {
+                            bands: bs,
+                            component: 1,
+                            fallback: (-25.0, -5.0),
+                        },
+                        AutoChannel::SarRgb {
+                            bands: bs,
+                            component: 2,
+                            fallback: (0.0, 15.0),
+                        },
                     ],
                     true,
                 ));
@@ -127,8 +154,16 @@ fn build_auto_channels(
             let fallback = preset.default_rescale();
             let band = |i: usize| pq.bidx.get(i).copied().unwrap_or((i + 1) as u16);
             let ch = match preset.required_bands() {
-                1 => AutoChannel::Spectral1 { expr: preset, band_1based: band(0), fallback },
-                2 => AutoChannel::Spectral2 { expr: preset, bands: [band(0), band(1)], fallback },
+                1 => AutoChannel::Spectral1 {
+                    expr: preset,
+                    band_1based: band(0),
+                    fallback,
+                },
+                2 => AutoChannel::Spectral2 {
+                    expr: preset,
+                    bands: [band(0), band(1)],
+                    fallback,
+                },
                 3 => AutoChannel::Spectral3 {
                     expr: preset,
                     bands: [band(0), band(1), band(2)],

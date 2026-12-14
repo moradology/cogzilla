@@ -55,9 +55,33 @@ fn build_v3_consolidated_root_json(revision: u32) -> Vec<u8> {
     cogzilla_zarr::fixture::ZarrFixtureBuilder::v3()
         .consolidated(true)
         .group_attrs(json!({"revision": revision}))
-        .array_meta("lat", &[4], &[4], "float64", &["lat"], json!("NaN"), json!({"standard_name": "latitude", "units": "degrees_north"}))
-        .array_meta("lon", &[4], &[4], "float64", &["lon"], json!("NaN"), json!({"standard_name": "longitude", "units": "degrees_east"}))
-        .array_meta("data", &[4, 4], &[4, 4], "float32", &["lat", "lon"], json!("NaN"), json!({}))
+        .array_meta(
+            "lat",
+            &[4],
+            &[4],
+            "float64",
+            &["lat"],
+            json!("NaN"),
+            json!({"standard_name": "latitude", "units": "degrees_north"}),
+        )
+        .array_meta(
+            "lon",
+            &[4],
+            &[4],
+            "float64",
+            &["lon"],
+            json!("NaN"),
+            json!({"standard_name": "longitude", "units": "degrees_east"}),
+        )
+        .array_meta(
+            "data",
+            &[4, 4],
+            &[4, 4],
+            "float32",
+            &["lat", "lon"],
+            json!("NaN"),
+            json!({}),
+        )
         .build_files()
         .into_iter()
         .find(|(k, _)| k == "zarr.json")
@@ -77,7 +101,12 @@ async fn remote_zarr_v3_revalidation_refetches_metadata_and_chunks_on_root_etag_
     let lats: Vec<f64> = (0..4).map(|i| 67.5 - (i as f64) * 45.0).collect();
     let lons: Vec<f64> = (0..4).map(|i| -135.0 + (i as f64) * 90.0).collect();
 
-    put_with_content_etag(&srv, "/store.zarr/zarr.json", build_v3_consolidated_root_json(1)).await;
+    put_with_content_etag(
+        &srv,
+        "/store.zarr/zarr.json",
+        build_v3_consolidated_root_json(1),
+    )
+    .await;
     put_with_content_etag(&srv, "/store.zarr/lat/c/0", f64_le(&lats)).await;
     put_with_content_etag(&srv, "/store.zarr/lon/c/0", f64_le(&lons)).await;
     put_with_content_etag(&srv, "/store.zarr/data/c/0/0", f32_le(&[21.0; 16])).await;
@@ -108,7 +137,12 @@ async fn remote_zarr_v3_revalidation_refetches_metadata_and_chunks_on_root_etag_
 
     // 2. Overwrite chunk to 99.0 and mutate root zarr.json (new content-derived origin ETag).
     put_with_content_etag(&srv, "/store.zarr/data/c/0/0", f32_le(&[99.0; 16])).await;
-    put_with_content_etag(&srv, "/store.zarr/zarr.json", build_v3_consolidated_root_json(2)).await;
+    put_with_content_etag(
+        &srv,
+        "/store.zarr/zarr.json",
+        build_v3_consolidated_root_json(2),
+    )
+    .await;
 
     let r2 = get(&engine, &preview_uri).await;
     assert_eq!(r2.status, StatusCode::OK);
@@ -183,10 +217,17 @@ async fn remote_zarr_v3_revalidation_refetches_metadata_and_chunks_on_root_etag_
     let chunk_gets_4 = count_get_requests(&srv.stats, "/store.zarr/data/c/0/0");
 
     // Updating root metadata publishes the new generation and re-fetches metadata + chunks.
-    put_with_content_etag(&srv, "/store.zarr/zarr.json", build_v3_consolidated_root_json(3)).await;
+    put_with_content_etag(
+        &srv,
+        "/store.zarr/zarr.json",
+        build_v3_consolidated_root_json(3),
+    )
+    .await;
     let r5 = get(&engine, &preview_uri).await;
     assert_eq!(r5.status, StatusCode::OK);
-    let etag5 = r5.etag().expect("third generation response must include ETag");
+    let etag5 = r5
+        .etag()
+        .expect("third generation response must include ETag");
     assert_ne!(etag5, etag2);
     let vals5 = decode_npy_f32(&r5.body);
     assert!(
@@ -213,7 +254,12 @@ async fn remote_zarr_v3_revalidation_busts_tile_cache_and_updates_pixels() {
     let lats: Vec<f64> = (0..4).map(|i| 67.5 - (i as f64) * 45.0).collect();
     let lons: Vec<f64> = (0..4).map(|i| -135.0 + (i as f64) * 90.0).collect();
 
-    put_with_content_etag(&srv, "/store.zarr/zarr.json", build_v3_consolidated_root_json(1)).await;
+    put_with_content_etag(
+        &srv,
+        "/store.zarr/zarr.json",
+        build_v3_consolidated_root_json(1),
+    )
+    .await;
     put_with_content_etag(&srv, "/store.zarr/lat/c/0", f64_le(&lats)).await;
     put_with_content_etag(&srv, "/store.zarr/lon/c/0", f64_le(&lons)).await;
     put_with_content_etag(&srv, "/store.zarr/data/c/0/0", f32_le(&[10.0; 16])).await;
@@ -242,7 +288,12 @@ async fn remote_zarr_v3_revalidation_busts_tile_cache_and_updates_pixels() {
 
     // Overwrite chunk to 220.0 + mutate root zarr.json.
     put_with_content_etag(&srv, "/store.zarr/data/c/0/0", f32_le(&[220.0; 16])).await;
-    put_with_content_etag(&srv, "/store.zarr/zarr.json", build_v3_consolidated_root_json(2)).await;
+    put_with_content_etag(
+        &srv,
+        "/store.zarr/zarr.json",
+        build_v3_consolidated_root_json(2),
+    )
+    .await;
 
     let t2 = get(&engine, &tile_uri).await;
     assert_eq!(t2.status, StatusCode::OK);

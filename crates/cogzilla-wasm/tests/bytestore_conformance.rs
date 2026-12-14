@@ -19,9 +19,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_tiler::{
-    ByteStore, IoError, MemoryByteStore, RemoteValidator, TileByteReq,
-};
+use cogzilla_tiler::{ByteStore, IoError, MemoryByteStore, RemoteValidator, TileByteReq};
 use cogzilla_wasm::WasmByteStore;
 
 /// Deterministic payload large enough to exercise multi-range coalescing, interior slices,
@@ -766,18 +764,29 @@ async fn wasm_bytestore_distinct_uris_isolation_replacement_and_overlay_shadowin
         bytes_b.as_slice()
     );
     assert_eq!(
-        store.get_bytes_capped(local_a, 4096).await.unwrap().as_ref(),
+        store
+            .get_bytes_capped(local_a, 4096)
+            .await
+            .unwrap()
+            .as_ref(),
         bytes_local_a1.as_slice()
     );
     assert_eq!(
-        store.get_bytes_capped(local_b, 4096).await.unwrap().as_ref(),
+        store
+            .get_bytes_capped(local_b, 4096)
+            .await
+            .unwrap()
+            .as_ref(),
         bytes_local_b.as_slice()
     );
 
     // Mid-session replacement of uri_a updates uri_a (including via cloned handle) without
     // affecting uri_b or local overlays.
     store.insert_remote(uri_a, bytes_a2.clone());
-    assert_eq!(cloned.get_size(uri_a).await.unwrap(), Some(bytes_a2.len() as u64));
+    assert_eq!(
+        cloned.get_size(uri_a).await.unwrap(),
+        Some(bytes_a2.len() as u64)
+    );
     assert_eq!(
         cloned.get_bytes_capped(uri_a, 4096).await.unwrap().as_ref(),
         bytes_a2.as_slice()
@@ -794,11 +803,19 @@ async fn wasm_bytestore_distinct_uris_isolation_replacement_and_overlay_shadowin
         Some(bytes_local_a2.len() as u64)
     );
     assert_eq!(
-        cloned.get_bytes_capped(local_a, 4096).await.unwrap().as_ref(),
+        cloned
+            .get_bytes_capped(local_a, 4096)
+            .await
+            .unwrap()
+            .as_ref(),
         bytes_local_a2.as_slice()
     );
     assert_eq!(
-        cloned.get_bytes_capped(local_b, 4096).await.unwrap().as_ref(),
+        cloned
+            .get_bytes_capped(local_b, 4096)
+            .await
+            .unwrap()
+            .as_ref(),
         bytes_local_b.as_slice()
     );
 
@@ -926,7 +943,11 @@ async fn wasm_bytestore_empty_object_and_memory_store_edge_parity() {
     for suffix_len in [0u64, 1, 32, 256, 1024] {
         let m = mem.get_suffix(uri, suffix_len).await.unwrap().unwrap();
         let wr = wasm.get_suffix(uri, suffix_len).await.unwrap().unwrap();
-        let wl = wasm.get_suffix(local_uri, suffix_len).await.unwrap().unwrap();
+        let wl = wasm
+            .get_suffix(local_uri, suffix_len)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(wr.bytes, m.bytes, "remote suffix({suffix_len}) mismatch");
         assert_eq!(wr.total_size, m.total_size);
         assert_eq!(wl.bytes, m.bytes, "local suffix({suffix_len}) mismatch");

@@ -21,6 +21,7 @@ pub use parse::{apply_batch_expression, discretize_cog_profile, select_matrix_ba
 #[doc(hidden)]
 pub use parse::{build_points_response_json, build_profile_response_json};
 
+pub use sample::sample_cog_matrix;
 #[cfg(feature = "mosaic")]
 pub use sample::{MosaicSampleOpts, sample_mosaic_matrix};
 #[cfg(feature = "stac")]
@@ -29,4 +30,3 @@ pub use sample::{StacSampleOpts, sample_stac_matrix};
 #[cfg(feature = "zarr")]
 #[doc(hidden)]
 pub use sample::{finish_zarr_profile_bands_json, sample_zarr_points_bands_json};
-pub use sample::sample_cog_matrix;

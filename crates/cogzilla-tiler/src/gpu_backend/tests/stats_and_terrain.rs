@@ -1,7 +1,7 @@
 use super::super::*;
+use crate::ExprProgram;
 use cogzilla_codec::{BandData, BlockStats, DecodedBand};
 use cogzilla_kernel::{ColormapName, LuptonParams};
-use crate::ExprProgram;
 use cogzilla_proj::CoordPlan;
 
 #[test]
@@ -41,8 +41,12 @@ fn multiband_and_expr_rgb_raw_f32_match_cpu() {
         .map(|r| BandSource::new(w, h, w, h, 0, 0, 1, 1, r))
         .collect();
     let n = 512usize;
-    let u_coords: Vec<f32> = (0..n).map(|i| 4.0 + i as f32 * (246.0 / n as f32)).collect();
-    let v_coords: Vec<f32> = (0..n).map(|i| 4.0 + i as f32 * (246.0 / n as f32)).collect();
+    let u_coords: Vec<f32> = (0..n)
+        .map(|i| 4.0 + i as f32 * (246.0 / n as f32))
+        .collect();
+    let v_coords: Vec<f32> = (0..n)
+        .map(|i| 4.0 + i as f32 * (246.0 / n as f32))
+        .collect();
 
     // 1. 4-band planar RawF32 cube
     if let Some(raw) = gpu.try_render_bbox_multiband_f32(
@@ -60,12 +64,8 @@ fn multiband_and_expr_rgb_raw_f32_match_cpu() {
             for py in (8..n - 8).step_by(37) {
                 for px in (8..n - 8).step_by(37) {
                     let off = (band * n * n + py * n + px) * 4;
-                    let gv = f32::from_le_bytes([
-                        raw[off],
-                        raw[off + 1],
-                        raw[off + 2],
-                        raw[off + 3],
-                    ]);
+                    let gv =
+                        f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
                     let cv = cogzilla_kernel::sample_general_scaled(
                         &srcs[band],
                         u_coords[px],
@@ -78,7 +78,10 @@ fn multiband_and_expr_rgb_raw_f32_match_cpu() {
                 }
             }
         }
-        assert!(max_err < 1e-2, "4-band MultiBand RawF32 max err {max_err} >= 1e-2");
+        assert!(
+            max_err < 1e-2,
+            "4-band MultiBand RawF32 max err {max_err} >= 1e-2"
+        );
     }
 
     // 2. 3-expression CustomExprRgb planar RawF32 cube
@@ -105,28 +108,42 @@ fn multiband_and_expr_rgb_raw_f32_match_cpu() {
         for py in (8..n - 8).step_by(37) {
             for px in (8..n - 8).step_by(37) {
                 let s0 = cogzilla_kernel::sample_general_scaled(
-                    &srcs[0], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Lanczos,
+                    &srcs[0],
+                    u_coords[px],
+                    v_coords[py],
+                    1.0,
+                    1.0,
+                    ResampleMode::Lanczos,
                 );
                 let s1 = cogzilla_kernel::sample_general_scaled(
-                    &srcs[1], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Lanczos,
+                    &srcs[1],
+                    u_coords[px],
+                    v_coords[py],
+                    1.0,
+                    1.0,
+                    ResampleMode::Lanczos,
                 );
                 let s2 = cogzilla_kernel::sample_general_scaled(
-                    &srcs[2], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Lanczos,
+                    &srcs[2],
+                    u_coords[px],
+                    v_coords[py],
+                    1.0,
+                    1.0,
+                    ResampleMode::Lanczos,
                 );
                 let expected = [(s0 - s1) / (s0 + s1), s1 * 0.001, s2.sqrt()];
                 for (c, &exp) in expected.iter().enumerate() {
                     let off = (c * n * n + py * n + px) * 4;
-                    let gv = f32::from_le_bytes([
-                        raw[off],
-                        raw[off + 1],
-                        raw[off + 2],
-                        raw[off + 3],
-                    ]);
+                    let gv =
+                        f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
                     max_err = max_err.max((gv - exp).abs());
                 }
             }
         }
-        assert!(max_err < 1e-2, "CustomExprRgb RawF32 max err {max_err} >= 1e-2");
+        assert!(
+            max_err < 1e-2,
+            "CustomExprRgb RawF32 max err {max_err} >= 1e-2"
+        );
     }
 }
 
@@ -169,8 +186,12 @@ fn nearest_resample_and_fused_bbox_stats_match_cpu() {
     let s1 = BandSource::new(sw as u32, sh as u32, sw as u32, sh as u32, 0, 0, 1, 1, &g1);
 
     let n = 1024usize;
-    let u_coords: Vec<f32> = (0..n).map(|i| (i as f32 / n as f32) * (sw as f32 - 1.0)).collect();
-    let v_coords: Vec<f32> = (0..n).map(|i| (i as f32 / n as f32) * (sh as f32 - 1.0)).collect();
+    let u_coords: Vec<f32> = (0..n)
+        .map(|i| (i as f32 / n as f32) * (sw as f32 - 1.0))
+        .collect();
+    let v_coords: Vec<f32> = (0..n)
+        .map(|i| (i as f32 / n as f32) * (sh as f32 - 1.0))
+        .collect();
 
     // 1. Verify bit-exact ResampleMode::Nearest via try_render_bbox_single_band_f32
     if let Some(raw) = gpu.try_render_bbox_single_band_f32(
@@ -195,7 +216,11 @@ fn nearest_resample_and_fused_bbox_stats_match_cpu() {
                 );
                 let off = (py * n + px) * 4;
                 let gv = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
-                assert_eq!(gv.to_bits(), expected.to_bits(), "Nearest mismatch at ({px},{py})");
+                assert_eq!(
+                    gv.to_bits(),
+                    expected.to_bits(),
+                    "Nearest mismatch at ({px},{py})"
+                );
             }
         }
     }
@@ -280,7 +305,8 @@ fn slab_key_folds_overrides_and_supports_large_grids() {
 
     let with_unscale =
         BandSource::new(256, 256, 256, 256, 0, 0, 1, 1, &blocks).with_scale_offset(0.001, 10.0);
-    let k_unscale = source_slab_key(42, 0, DecodeMask::Apply, 0, &with_unscale).expect("unscale key");
+    let k_unscale =
+        source_slab_key(42, 0, DecodeMask::Apply, 0, &with_unscale).expect("unscale key");
     assert_ne!(k_base, k_unscale);
     assert_ne!(k_nd, k_unscale);
 
@@ -289,7 +315,8 @@ fn slab_key_folds_overrides_and_supports_large_grids() {
 
     let huge_blocks: Vec<Option<&cogzilla_codec::DecodedBand>> = vec![None; 256];
     let huge_grid = BandSource::new(256, 2048, 256, 8, 0, 0, 1, 256, &huge_blocks);
-    let k_huge = source_slab_key(42, 0, DecodeMask::Apply, 0, &huge_grid).expect("grid >= 256 supported");
+    let k_huge =
+        source_slab_key(42, 0, DecodeMask::Apply, 0, &huge_grid).expect("grid >= 256 supported");
     assert_eq!(k_huge.raw.grid_h, 256);
 
     let z0 = ZarrGpuSourceKey {
@@ -338,16 +365,25 @@ fn encode_indexed_u8_png_emits_l_and_la_for_grayscale_lut() {
     // Opaque grayscale -> PNG color_type 0 (L)
     let opaque = encode_indexed_u8_png(&[1, 128, 200, 255], 2, 2, &gray);
     assert_eq!(&opaque[..8], b"\x89PNG\r\n\x1a\n");
-    assert_eq!(opaque[25], 0, "opaque grayscale PNG must use color_type 0 (L)");
+    assert_eq!(
+        opaque[25], 0,
+        "opaque grayscale PNG must use color_type 0 (L)"
+    );
 
     // Masked grayscale -> PNG color_type 4 (LA)
     let masked = encode_indexed_u8_png(&[0, 128, 200, 255], 2, 2, &gray);
-    assert_eq!(masked[25], 4, "masked grayscale PNG must use color_type 4 (LA)");
+    assert_eq!(
+        masked[25], 4,
+        "masked grayscale PNG must use color_type 4 (LA)"
+    );
 
     // Colored LUT -> PNG color_type 3 (Indexed P)
     let viridis = *ColormapName::Viridis.lut().rgb();
     let colored = encode_indexed_u8_png(&[0, 128, 200, 255], 2, 2, &viridis);
-    assert_eq!(colored[25], 3, "colored LUT PNG must use color_type 3 (Indexed P)");
+    assert_eq!(
+        colored[25], 3,
+        "colored LUT PNG must use color_type 3 (Indexed P)"
+    );
 }
 
 #[tokio::test]
@@ -397,7 +433,9 @@ async fn derived_terrain_and_dem_with_no_source_id_match_cpu_and_bypass_slab_cac
             &plan,
             &src,
             TerrainOutputParams {
-                algorithm: DemAlgorithm::Terrarium { nodata_height: None },
+                algorithm: DemAlgorithm::Terrarium {
+                    nodata_height: None,
+                },
                 resample: ResampleMode::Lanczos,
                 format: OutputFormat::RawRgba,
             },
@@ -407,7 +445,9 @@ async fn derived_terrain_and_dem_with_no_source_id_match_cpu_and_bypass_slab_cac
     let cpu_terr = cogzilla_kernel::render_terrain_tile::<N>(
         &plan,
         &src,
-        DemAlgorithm::Terrarium { nodata_height: None },
+        DemAlgorithm::Terrarium {
+            nodata_height: None,
+        },
         ResampleMode::Lanczos,
         OutputFormat::RawRgba,
     );
@@ -465,12 +505,31 @@ async fn derived_terrain_and_dem_with_no_source_id_match_cpu_and_bypass_slab_cac
             OutputFormat::RawRgba,
         );
         let missing = cogzilla_kernel::terrain_missing_rgba(algorithm);
-        assert_eq!(missing, if nodata_height.is_some() { [128, 250, 0, 255] } else { [0, 0, 0, 0] });
+        assert_eq!(
+            missing,
+            if nodata_height.is_some() {
+                [128, 250, 0, 255]
+            } else {
+                [0, 0, 0, 0]
+            }
+        );
         let last = (N / 2 * N + N - 1) * 4;
-        assert_eq!(gpu_east[last..last + 4], missing, "GPU pixel east of the DEM ({nodata_height:?})");
-        assert_eq!(cpu_east[last..last + 4], missing, "CPU pixel east of the DEM ({nodata_height:?})");
+        assert_eq!(
+            gpu_east[last..last + 4],
+            missing,
+            "GPU pixel east of the DEM ({nodata_height:?})"
+        );
+        assert_eq!(
+            cpu_east[last..last + 4],
+            missing,
+            "CPU pixel east of the DEM ({nodata_height:?})"
+        );
         let first = (N / 2 * N) * 4;
-        assert_eq!((gpu_east[first + 3], cpu_east[first + 3]), (255, 255), "pixel over the DEM is data");
+        assert_eq!(
+            (gpu_east[first + 3], cpu_east[first + 3]),
+            (255, 255),
+            "pixel over the DEM is data"
+        );
     }
 
     let style = SingleBandStyle {
@@ -515,7 +574,10 @@ async fn derived_terrain_and_dem_with_no_source_id_match_cpu_and_bypass_slab_cac
         .map(|(&a, &b)| a.abs_diff(b))
         .max()
         .unwrap_or(0);
-    assert!(max_diff <= 1, "derived DEM GPU output must match CPU within 1 ULP (got {max_diff})");
+    assert!(
+        max_diff <= 1,
+        "derived DEM GPU output must match CPU within 1 ULP (got {max_diff})"
+    );
 
     let after = gpu.slab_cache.stats();
     assert_eq!(
@@ -616,10 +678,19 @@ async fn shaded_relief_cpu_gpu_parity() {
             }
         }
         mse /= gpu_rgba.len() as f64;
-        let psnr = if mse == 0.0 { 99.0 } else { 10.0 * (255.0f64 * 255.0 / mse).log10() };
-        eprintln!("ShadedRelief (multidirectional={multi}) GPU vs CPU: max_diff={max_diff}, PSNR={psnr:.2} dB");
+        let psnr = if mse == 0.0 {
+            99.0
+        } else {
+            10.0 * (255.0f64 * 255.0 / mse).log10()
+        };
+        eprintln!(
+            "ShadedRelief (multidirectional={multi}) GPU vs CPU: max_diff={max_diff}, PSNR={psnr:.2} dB"
+        );
         assert_eq!(mask_mismatches, 0);
-        assert!(max_diff <= 1, "ShadedRelief CPU/GPU max_diff={max_diff} > 1");
+        assert!(
+            max_diff <= 1,
+            "ShadedRelief CPU/GPU max_diff={max_diff} > 1"
+        );
         assert!(psnr > 55.0, "ShadedRelief PSNR={psnr:.2} <= 55 dB");
     }
 }
@@ -714,12 +785,18 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
         OutputFormat::RawRgba,
     );
     let mut contour_mismatches = 0usize;
-    for (gp, cp) in gpu_contours.chunks_exact(4).zip(cpu_contours.chunks_exact(4)) {
+    for (gp, cp) in gpu_contours
+        .chunks_exact(4)
+        .zip(cpu_contours.chunks_exact(4))
+    {
         if gp != cp {
             contour_mismatches += 1;
         }
     }
-    assert_eq!(contour_mismatches, 0, "Contours RGBA8 mismatch count {contour_mismatches}");
+    assert_eq!(
+        contour_mismatches, 0,
+        "Contours RGBA8 mismatch count {contour_mismatches}"
+    );
 
     let gpu_contours_f32 = gpu
         .try_render_bbox_terrain_f32(None, coords, &src0, contours, ResampleMode::Nearest)
@@ -776,8 +853,12 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
         )
         .expect("GPU must execute ShadedRelief + ColorFormula");
     assert_eq!(sr_cf_rgba.len(), N * N * 4);
-    let mut sr_cpu_rgba = cogzilla_kernel::render_dem_algorithm::<N>(&plan, &src0, sr, 30.0, &sr_style).to_vec();
-    cf.apply_rgba(sr_cpu_rgba.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
+    let mut sr_cpu_rgba =
+        cogzilla_kernel::render_dem_algorithm::<N>(&plan, &src0, sr, 30.0, &sr_style).to_vec();
+    cf.apply_rgba(
+        sr_cpu_rgba.as_chunks_mut::<4>().0,
+        cogzilla_kernel::color_formula::Transparent::Skip,
+    );
     let (mut max_cf_diff, mut worst_info) = (0u8, (0usize, [0u8; 4], [0u8; 4]));
     let mut cf_mse = 0.0f64;
     for i in (0..sr_cf_rgba.len().min(sr_cpu_rgba.len())).step_by(4) {
@@ -787,8 +868,18 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
                 max_cf_diff = d;
                 worst_info = (
                     i / 4,
-                    [sr_cf_rgba[i], sr_cf_rgba[i + 1], sr_cf_rgba[i + 2], sr_cf_rgba[i + 3]],
-                    [sr_cpu_rgba[i], sr_cpu_rgba[i + 1], sr_cpu_rgba[i + 2], sr_cpu_rgba[i + 3]],
+                    [
+                        sr_cf_rgba[i],
+                        sr_cf_rgba[i + 1],
+                        sr_cf_rgba[i + 2],
+                        sr_cf_rgba[i + 3],
+                    ],
+                    [
+                        sr_cpu_rgba[i],
+                        sr_cpu_rgba[i + 1],
+                        sr_cpu_rgba[i + 2],
+                        sr_cpu_rgba[i + 3],
+                    ],
                 );
             }
             let df = f64::from(sr_cf_rgba[i + c]) - f64::from(sr_cpu_rgba[i + c]);
@@ -796,7 +887,11 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
         }
     }
     cf_mse /= sr_cf_rgba.len().max(1) as f64;
-    let cf_psnr = if cf_mse == 0.0 { 99.0 } else { 10.0 * (255.0f64 * 255.0 / cf_mse).log10() };
+    let cf_psnr = if cf_mse == 0.0 {
+        99.0
+    } else {
+        10.0 * (255.0f64 * 255.0 / cf_mse).log10()
+    };
     assert!(
         max_cf_diff <= 4 && cf_psnr > 50.0,
         "ShadedRelief + ColorFormula max diff {max_cf_diff}, psnr={cf_psnr:.2}, worst={worst_info:?}"
@@ -819,7 +914,10 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
         let cv = f32::from_le_bytes([cc[0], cc[1], cc[2], cc[3]]);
         max_sr_f32_diff = max_sr_f32_diff.max((gv - cv).abs());
     }
-    assert!(max_sr_f32_diff <= 2.0, "ShadedRelief RawF32 max diff {max_sr_f32_diff} > 2.0");
+    assert!(
+        max_sr_f32_diff <= 2.0,
+        "ShadedRelief RawF32 max diff {max_sr_f32_diff} > 2.0"
+    );
 
     // 3. LuptonRgb RawF32 + try_eval_lupton_rgb_planes
     let lup_params = LuptonParams {
@@ -831,13 +929,7 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
     let mk_src1 = || BandSource::new(N as u32, N as u32, N as u32, N as u32, 0, 0, 1, 1, &g1);
     let rgb_srcs = [mk_src0(), mk_src1(), mk_src0()];
     let gpu_lup_f32 = gpu
-        .try_render_bbox_lupton_rgb_f32(
-            None,
-            coords,
-            &rgb_srcs,
-            &lup_params,
-            ResampleMode::Nearest,
-        )
+        .try_render_bbox_lupton_rgb_f32(None, coords, &rgb_srcs, &lup_params, ResampleMode::Nearest)
         .expect("GPU must execute LuptonRgb RawF32");
     let cpu_lup_f32 = cogzilla_kernel::render_lupton_rgb::<N>(
         &plan,
@@ -853,7 +945,10 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
         let cv = f32::from_le_bytes([cc[0], cc[1], cc[2], cc[3]]);
         max_lup_err = max_lup_err.max((gv - cv).abs());
     }
-    assert!(max_lup_err <= 1.0, "LuptonRgb RawF32 max err {max_lup_err} > 1.0");
+    assert!(
+        max_lup_err <= 1.0,
+        "LuptonRgb RawF32 max err {max_lup_err} > 1.0"
+    );
 
     // 4. DemFromExpr & TerrainFromExpr VRAM chaining
     let prog = ExprProgram::compile("b1 - b2").unwrap();
@@ -875,9 +970,21 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
         )
         .await
         .expect("GPU must execute DemFromExpr");
-    let cpu_math_blocks = cogzilla_kernel::band_math_blocks(&prog, &[(&g0[..], None, None), (&g1[..], None, None)]);
-    let cpu_math_refs: Vec<Option<&DecodedBand>> = cpu_math_blocks.iter().map(Option::as_ref).collect();
-    let cpu_math_src = BandSource::new(N as u32, N as u32, N as u32, N as u32, 0, 0, 1, 1, &cpu_math_refs);
+    let cpu_math_blocks =
+        cogzilla_kernel::band_math_blocks(&prog, &[(&g0[..], None, None), (&g1[..], None, None)]);
+    let cpu_math_refs: Vec<Option<&DecodedBand>> =
+        cpu_math_blocks.iter().map(Option::as_ref).collect();
+    let cpu_math_src = BandSource::new(
+        N as u32,
+        N as u32,
+        N as u32,
+        N as u32,
+        0,
+        0,
+        1,
+        1,
+        &cpu_math_refs,
+    );
     let cpu_dem_expr = cogzilla_kernel::render_dem_algorithm::<N>(
         &plan,
         &cpu_math_src,
@@ -897,7 +1004,10 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
         .map(|(&a, &b)| a.abs_diff(b))
         .max()
         .unwrap_or(0);
-    assert!(max_dem_expr_diff <= 1, "DemFromExpr max diff {max_dem_expr_diff} > 1");
+    assert!(
+        max_dem_expr_diff <= 1,
+        "DemFromExpr max diff {max_dem_expr_diff} > 1"
+    );
 
     let gpu_terr_expr = gpu
         .try_render_terrain_from_expr::<N>(
@@ -906,7 +1016,9 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
             &expr_srcs,
             &prog,
             TerrainOutputParams {
-                algorithm: DemAlgorithm::Terrarium { nodata_height: None },
+                algorithm: DemAlgorithm::Terrarium {
+                    nodata_height: None,
+                },
                 resample: ResampleMode::Bilinear,
                 format: OutputFormat::RawRgba,
             },
@@ -916,17 +1028,24 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
     let cpu_terr_expr = cogzilla_kernel::render_terrain_tile::<N>(
         &plan,
         &cpu_math_src,
-        DemAlgorithm::Terrarium { nodata_height: None },
+        DemAlgorithm::Terrarium {
+            nodata_height: None,
+        },
         ResampleMode::Bilinear,
         OutputFormat::RawRgba,
     );
     let mut max_terr_m_diff = 0.0f64;
-    for (gc, cc) in gpu_terr_expr.chunks_exact(4).zip(cpu_terr_expr.chunks_exact(4)) {
+    for (gc, cc) in gpu_terr_expr
+        .chunks_exact(4)
+        .zip(cpu_terr_expr.chunks_exact(4))
+    {
         assert_eq!(gc[3], cc[3]);
         let gm = (gc[0] as f64) * 256.0 + (gc[1] as f64) + (gc[2] as f64) / 256.0 - 32768.0;
         let cm = (cc[0] as f64) * 256.0 + (cc[1] as f64) + (cc[2] as f64) / 256.0 - 32768.0;
         max_terr_m_diff = max_terr_m_diff.max((gm - cm).abs());
     }
-    assert!(max_terr_m_diff <= 0.02, "TerrainFromExpr decoded m diff {max_terr_m_diff} > 0.02");
+    assert!(
+        max_terr_m_diff <= 0.02,
+        "TerrainFromExpr decoded m diff {max_terr_m_diff} > 0.02"
+    );
 }
-

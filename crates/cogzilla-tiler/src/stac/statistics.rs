@@ -1,28 +1,40 @@
 //! Statistics planning and execution for resolved native STAC assets.
 use std::sync::Arc;
 
-use cogzilla_io::{CogStore, OpenedCog};
 use crate::ExprProgram;
+use cogzilla_io::{CogStore, OpenedCog};
 use cogzilla_proj::CrsModel;
 use cogzilla_zonal::{PolygonMask, StatsOptions};
 use serde_json::Value;
 
 use super::native_assets::{NativeResolvedAssets, NativeStacAsset as Asset};
 use super::route_ops::{
-    ResolvedStacExpanded, ResolvedStacRaw, assemble_asset_statistics_map, describe_multi_epoch_expr_parts,
-    eval_stac_post_polygon_stats_native, finalize_multi_epoch_render,
+    ResolvedStacExpanded, ResolvedStacRaw, assemble_asset_statistics_map,
+    describe_multi_epoch_expr_parts, eval_stac_post_polygon_stats_native,
+    finalize_multi_epoch_render,
 };
-use super::server_helpers::{StacRouteMode, check_stats_algorithm, merge_per_asset_stats, raw_f32_planes_to_stats_map};
-use super::server_ops::{eval_compiled_expr_stats_native, fanout_per_asset_stats_native, raw_f32_stats_render_req};
-use super::server_render::{preview_scaled_dims, select_multi_epoch_stats_grid, target_grid_asset_index};
+use super::server_helpers::{
+    StacRouteMode, check_stats_algorithm, merge_per_asset_stats, raw_f32_planes_to_stats_map,
+};
+use super::server_ops::{
+    eval_compiled_expr_stats_native, fanout_per_asset_stats_native, raw_f32_stats_render_req,
+};
+use super::server_render::{
+    preview_scaled_dims, select_multi_epoch_stats_grid, target_grid_asset_index,
+};
 use super::tile_helpers::{
-    eval_single_epoch_spatial_alg_stats_native, expression_parts, render_stac_raster_bbox_opt_with_ortho, union_assets_wgs84_bounds,
+    eval_single_epoch_spatial_alg_stats_native, expression_parts,
+    render_stac_raster_bbox_opt_with_ortho, union_assets_wgs84_bounds,
 };
 use super::{EpochFootprintMode, StacItem};
 use crate::ortho::OrthoOptions;
-use crate::output::select::{StacAssetLike, default_band_count, item_stack_names, reads_type, widest_sample_type};
+use crate::output::select::{
+    StacAssetLike, default_band_count, item_stack_names, reads_type, widest_sample_type,
+};
 use crate::plan::dims::apply_unscale_cogs;
-use crate::statistics::options::{CompiledStatsParts, StatsInputs, build_stats_options_with_bands, compile_stats_parts};
+use crate::statistics::options::{
+    CompiledStatsParts, StatsInputs, build_stats_options_with_bands, compile_stats_parts,
+};
 use crate::style::resolve::{StyleInputs, build_render_style};
 use crate::{RenderStyle, TilerContext, TilerError};
 
@@ -74,7 +86,10 @@ pub trait StatsQuery: Clone {
         }
         let counts: Vec<u16> = cogs.iter().map(StacAssetLike::asset_band_count).collect();
         let stack_names = item_stack_names(names, &counts, &options, self.settings().asset_as_band);
-        let one_band_each = counts.iter().all(|&c| c == 1) && options.iter().all(|(own, sel)| own.is_none() && sel.is_none());
+        let one_band_each = counts.iter().all(|&c| c == 1)
+            && options
+                .iter()
+                .all(|(own, sel)| own.is_none() && sel.is_none());
         let (mut slot_bands, mut expanded) = (None, None);
         let (cogs, expr) = if one_band_each {
             (cogs, rewritten_expr.unwrap_or_default())
@@ -82,13 +97,27 @@ pub trait StatsQuery: Clone {
             let mut stacked = self.clone();
             let (cogs, slots) = stacked.expand(names, cogs, rewritten_expr, on_stac)?;
             slot_bands = slots;
-            let expr = stacked.settings().stats.expr_raw.unwrap_or_default().to_owned();
+            let expr = stacked
+                .settings()
+                .stats
+                .expr_raw
+                .unwrap_or_default()
+                .to_owned();
             expanded = Some(stacked);
             (cogs, expr)
         };
-        let described =
-            super::tile_helpers::describe_stac_stats_expr_parts(names, stack_names, self.settings().stats.expr_raw, &expr, on_stac)?;
-        let compiled = compile_stats_parts(&expanded.as_ref().unwrap_or(self).settings().stats, described, Some(reads_type(&cogs)))?;
+        let described = super::tile_helpers::describe_stac_stats_expr_parts(
+            names,
+            stack_names,
+            self.settings().stats.expr_raw,
+            &expr,
+            on_stac,
+        )?;
+        let compiled = compile_stats_parts(
+            &expanded.as_ref().unwrap_or(self).settings().stats,
+            described,
+            Some(reads_type(&cogs)),
+        )?;
         Ok((cogs, slot_bands, Some(compiled)))
     }
     fn apply_epoch_selection(&mut self, expanded: &ResolvedStacExpanded);
@@ -151,38 +180,86 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
                 let assets = m.resolved.as_polymorphic();
                 let bounds = if polygon {
                     resolver
-                        .epoch_bounds(&query, &m.items, &assets, &m.slot_epochs(), &m.plan.referenced_epochs, m.plan.footprint_mode)
+                        .epoch_bounds(
+                            &query,
+                            &m.items,
+                            &assets,
+                            &m.slot_epochs(),
+                            &m.plan.referenced_epochs,
+                            m.plan.footprint_mode,
+                        )
                         .await
                         .ok()
                 } else {
                     None
                 };
-                (m.plan.qualified_names, assets, entries, None, true, false, bounds)
+                (
+                    m.plan.qualified_names,
+                    assets,
+                    entries,
+                    None,
+                    true,
+                    false,
+                    bounds,
+                )
             }
             ResolvedStacRaw::Multi(m) => {
                 let r = finalize_multi_epoch_render(m, q.expr_raw, settings.asset_as_band)?;
                 query.apply_epoch_selection(&r);
                 let settings = query.settings();
                 let q = &settings.stats;
-                let bounds =
-                    resolver.epoch_bounds(&query, &r.items, &r.assets, &r.slot_epochs, &r.referenced_epochs, r.footprint_mode).await;
+                let bounds = resolver
+                    .epoch_bounds(
+                        &query,
+                        &r.items,
+                        &r.assets,
+                        &r.slot_epochs,
+                        &r.referenced_epochs,
+                        r.footprint_mode,
+                    )
+                    .await;
                 let bounds = if polygon { bounds.ok() } else { Some(bounds?) };
                 if let Some(bounds) = bounds
                     && !polygon
                 {
-                    let (crs, _, _, _, _, epsg, _) = r.assets[0].crs_and_bounds_with_ortho(ctx, &OrthoOptions::default())?;
-                    grid = Some(select_multi_epoch_stats_grid(bounds, settings.dst_crs, crs, epsg, settings.max_size, q.width, q.height)?);
+                    let (crs, _, _, _, _, epsg, _) =
+                        r.assets[0].crs_and_bounds_with_ortho(ctx, &OrthoOptions::default())?;
+                    grid = Some(select_multi_epoch_stats_grid(
+                        bounds,
+                        settings.dst_crs,
+                        crs,
+                        epsg,
+                        settings.max_size,
+                        q.width,
+                        q.height,
+                    )?);
                 }
                 spatial = check_stats_algorithm(q.algorithm, !polygon)?.1;
                 if let Some(expr) = &r.rewritten_expr
                     && (polygon || !spatial)
                 {
-                    let parts = describe_multi_epoch_expr_parts(expr, r.slot_descriptions.as_deref().unwrap_or_default());
+                    let parts = describe_multi_epoch_expr_parts(
+                        expr,
+                        r.slot_descriptions.as_deref().unwrap_or_default(),
+                    );
                     math = Some(compile_stats_parts(q, parts, Some(reads_type(&r.assets)))?);
                 }
-                (r.names, r.assets, r.selection_opts, r.slot_bands, true, false, bounds)
+                (
+                    r.names,
+                    r.assets,
+                    r.selection_opts,
+                    r.slot_bands,
+                    true,
+                    false,
+                    bounds,
+                )
             }
-            ResolvedStacRaw::Single { names, item, resolved, rewritten_expr } => {
+            ResolvedStacRaw::Single {
+                names,
+                item,
+                resolved,
+                rewritten_expr,
+            } => {
                 let all_cog = matches!(resolved, NativeResolvedAssets::AllCog(_));
                 let mut assets = resolved.as_polymorphic();
                 let mut slots = None;
@@ -192,20 +269,29 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
                     let named = !mode.is_pgstac_item();
                     if spatial {
                         if polygon && let Some(expr) = &rewritten_expr {
-                            let parts = expression_parts(expr).map(|p| (p.to_owned(), p.to_owned())).collect();
+                            let parts = expression_parts(expr)
+                                .map(|p| (p.to_owned(), p.to_owned()))
+                                .collect();
                             math = Some(compile_stats_parts(q, parts, Some(reads_type(&assets)))?);
                         }
                         let has_expr = q.expr_raw.is_some() || settings.has_asset_expr;
                         if (polygon && has_expr) || (!polygon && (!all_cog || dem && has_expr)) {
-                            (assets, slots) = query.expand(&names, assets, rewritten_expr, named)?;
+                            (assets, slots) =
+                                query.expand(&names, assets, rewritten_expr, named)?;
                         } else if !polygon && let Some(expr) = rewritten_expr {
                             query.set_expression(expr);
                         }
                     } else {
-                        (assets, slots, math) = query.band_math(&names, assets, rewritten_expr, named)?;
+                        (assets, slots, math) =
+                            query.band_math(&names, assets, rewritten_expr, named)?;
                     }
                 }
-                let bounds = if polygon { item.bbox.or_else(|| union_assets_wgs84_bounds(ctx, &assets)) } else { None };
+                let bounds = if polygon {
+                    item.bbox
+                        .or_else(|| union_assets_wgs84_bounds(ctx, &assets))
+                } else {
+                    None
+                };
                 let entries = query.entry_options(&names);
                 (names, assets, entries, slots, false, all_cog, bounds)
             }
@@ -214,10 +300,25 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
         let q = &settings.stats;
         let (expressions, hist) = if let Some((compiled, hist)) = math {
             (Some(compiled), hist)
-        } else if route != StatsRoute::Asset && !spatial && (q.algorithm.is_some() || grid.is_some()) {
-            let opts = build_stats_options_with_bands(q, true, default_band_count(&assets), Some(reads_type(&assets)))?;
-            let wrapped = opts.expressions.as_deref().map(crate::ExprProgram::wrap_all);
-            if grid.is_some() { (Some(wrapped.unwrap_or_default()), opts.hist_dtype) } else { (wrapped, None) }
+        } else if route != StatsRoute::Asset
+            && !spatial
+            && (q.algorithm.is_some() || grid.is_some())
+        {
+            let opts = build_stats_options_with_bands(
+                q,
+                true,
+                default_band_count(&assets),
+                Some(reads_type(&assets)),
+            )?;
+            let wrapped = opts
+                .expressions
+                .as_deref()
+                .map(crate::ExprProgram::wrap_all);
+            if grid.is_some() {
+                (Some(wrapped.unwrap_or_default()), opts.hist_dtype)
+            } else {
+                (wrapped, None)
+            }
         } else {
             (None, None)
         };
@@ -225,8 +326,27 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
         if hist.is_some() {
             options.hist_dtype = hist;
         }
-        let cogs = if polygon { assets.iter().map(|a| a.as_cog().cloned()).collect() } else { None };
-        Ok(Self { query, route, cogs, names, assets, entries, slots, expressions, options, spatial, all_cog, multi, bounds, grid })
+        let cogs = if polygon {
+            assets.iter().map(|a| a.as_cog().cloned()).collect()
+        } else {
+            None
+        };
+        Ok(Self {
+            query,
+            route,
+            cogs,
+            names,
+            assets,
+            entries,
+            slots,
+            expressions,
+            options,
+            spatial,
+            all_cog,
+            multi,
+            bounds,
+            grid,
+        })
     }
 
     pub async fn summary(self, ctx: &Arc<Context>) -> Result<Value, TilerError> {
@@ -249,20 +369,39 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
             )
             .await?;
             return Ok(if asset_map {
-                assemble_asset_statistics_map(self.names, ordered, &self.entries, |name| self.query.selected_bands(name))
+                assemble_asset_statistics_map(self.names, ordered, &self.entries, |name| {
+                    self.query.selected_bands(name)
+                })
             } else {
-                let fallback = if !self.multi || s.multiple_entries { q.bidx } else { &[] };
-                merge_per_asset_stats(&self.names, ordered, &self.entries, s.asset_as_band, fallback)
+                let fallback = if !self.multi || s.multiple_entries {
+                    q.bidx
+                } else {
+                    &[]
+                };
+                merge_per_asset_stats(
+                    &self.names,
+                    ordered,
+                    &self.entries,
+                    s.asset_as_band,
+                    fallback,
+                )
             });
         }
         let slots = self.slots.as_deref();
         let ortho = OrthoOptions::default();
-        let style = if self.spatial { Some(spatial_style(&s, &self.assets, slots, false)?) } else { None };
+        let style = if self.spatial {
+            Some(spatial_style(&s, &self.assets, slots, false)?)
+        } else {
+            None
+        };
         let (crs, bbox, w, h) = match self.grid {
             Some(grid) => grid,
             None => {
-                let i = style.as_ref().map_or(0, |b| target_grid_asset_index(self.assets.len(), b));
-                let (_, w, h, bbox, _, _, _) = self.assets[i].crs_and_bounds_with_ortho(ctx, &ortho)?;
+                let i = style
+                    .as_ref()
+                    .map_or(0, |b| target_grid_asset_index(self.assets.len(), b));
+                let (_, w, h, bbox, _, _, _) =
+                    self.assets[i].crs_and_bounds_with_ortho(ctx, &ortho)?;
                 let (w, h) = preview_scaled_dims(w, h, s.max_size, q.width, q.height);
                 (CrsModel::WGS84, bbox, w, h)
             }
@@ -287,9 +426,27 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
                 )
                 .await;
             }
-            let req = raw_f32_stats_render_req(bbox, &crs, false, (w, h), None, &style, q.resample, s.nodata, q.unscale, &ortho);
-            let raw = render_stac_raster_bbox_opt_with_ortho(ctx, &self.assets, slots, &req).await?;
-            return Ok(raw_f32_planes_to_stats_map(ctx, &raw, w as usize * h as usize, alg, &self.options));
+            let req = raw_f32_stats_render_req(
+                bbox,
+                &crs,
+                false,
+                (w, h),
+                None,
+                &style,
+                q.resample,
+                s.nodata,
+                q.unscale,
+                &ortho,
+            );
+            let raw =
+                render_stac_raster_bbox_opt_with_ortho(ctx, &self.assets, slots, &req).await?;
+            return Ok(raw_f32_planes_to_stats_map(
+                ctx,
+                &raw,
+                w as usize * h as usize,
+                alg,
+                &self.options,
+            ));
         }
         eval_compiled_expr_stats_native(
             ctx,
@@ -315,8 +472,17 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
     }
 }
 
-fn spatial_style(s: &StatsSettings<'_>, assets: &[Asset], slots: Option<&[u16]>, polygon: bool) -> Result<RenderStyle, TilerError> {
-    let ty = if polygon { assets[0].sample_type() } else { widest_sample_type(assets) };
+fn spatial_style(
+    s: &StatsSettings<'_>,
+    assets: &[Asset],
+    slots: Option<&[u16]>,
+    polygon: bool,
+) -> Result<RenderStyle, TilerError> {
+    let ty = if polygon {
+        assets[0].sample_type()
+    } else {
+        widest_sample_type(assets)
+    };
     let mut bands = build_render_style(&s.style, default_band_count(assets), ty)?;
     if s.stats.unscale {
         apply_unscale_cogs(&mut bands, assets, slots);
@@ -325,12 +491,25 @@ fn spatial_style(s: &StatsSettings<'_>, assets: &[Asset], slots: Option<&[u16]>,
 }
 
 impl<Q: StatsQuery> ResolvedStatsInput<Q> {
-    pub async fn evaluate(&self, ctx: &Arc<Context>, mask: Arc<PolygonMask>, bbox: [f64; 4]) -> Result<Value, TilerError> {
+    pub async fn evaluate(
+        &self,
+        ctx: &Arc<Context>,
+        mask: Arc<PolygonMask>,
+        bbox: [f64; 4],
+    ) -> Result<Value, TilerError> {
         let s = self.query.settings();
         let q = &s.stats;
         let slots = self.slots.as_deref();
-        let (slots, dem_slots) = if self.spatial { (None, slots) } else { (slots, None) };
-        let style = if self.spatial { Some(spatial_style(&s, &self.assets, dem_slots, true)?) } else { None };
+        let (slots, dem_slots) = if self.spatial {
+            (None, slots)
+        } else {
+            (slots, None)
+        };
+        let style = if self.spatial {
+            Some(spatial_style(&s, &self.assets, dem_slots, true)?)
+        } else {
+            None
+        };
         eval_stac_post_polygon_stats_native(
             ctx,
             &self.assets,

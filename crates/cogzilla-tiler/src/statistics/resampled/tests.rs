@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use cogzilla_io::{MemoryByteStore, OpenedCog};
-use cogzilla_kernel::{ResampleMode};
 use crate::ExprProgram;
+use cogzilla_io::{MemoryByteStore, OpenedCog};
+use cogzilla_kernel::ResampleMode;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample};
 use cogzilla_zonal::{HistDtype, StatsOptions};
@@ -118,10 +118,26 @@ fn build_scaled_u16_geotiff(
 #[tokio::test]
 async fn wide_preview_and_native_expression_preserve_low_bit() {
     let raw = 16_777_217.0;
-    let bytes = GeoTiffBuilder::new(2, 2).build_typed_f64(cogzilla_raster::SampleType::Uint32, 1, &[raw; 4]);
+    let bytes = GeoTiffBuilder::new(2, 2).build_typed_f64(
+        cogzilla_raster::SampleType::Uint32,
+        1,
+        &[raw; 4],
+    );
     let (ctx, cog) = open_cog_bytes("mem://wide-preview", bytes).await;
-    let stats = compute_statistics_with_options(&ctx, &cog, 1, None, false, None,
-        &StatsOptions { resample: ResampleMode::Average, ..Default::default() }).await.unwrap();
+    let stats = compute_statistics_with_options(
+        &ctx,
+        &cog,
+        1,
+        None,
+        false,
+        None,
+        &StatsOptions {
+            resample: ResampleMode::Average,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     for key in ["min", "max", "mean"] {
         assert_eq!(stats["b1"][key].as_f64(), Some(raw));
     }
@@ -131,19 +147,43 @@ async fn wide_preview_and_native_expression_preserve_low_bit() {
         .gdal_metadata(r#"<GDALMetadata><Item name="OFFSET" role="offset" sample="0">-16777216</Item></GDALMetadata>"#)
         .build_raw_ifd(1, 64, 3, &raw.to_le_bytes());
     let (ctx, cog) = open_cog_bytes("mem://wide-expr", bytes).await;
-    let opts = StatsOptions { expressions: Some(vec![("b1".into(), ExprProgram::compile("b1").unwrap().into_program())]),
-        ..Default::default() };
-    let stats = compute_statistics_with_options(&ctx, &cog, 0, None, true, Some(raw - 1.0), &opts).await.unwrap();
+    let opts = StatsOptions {
+        expressions: Some(vec![(
+            "b1".into(),
+            ExprProgram::compile("b1").unwrap().into_program(),
+        )]),
+        ..Default::default()
+    };
+    let stats = compute_statistics_with_options(&ctx, &cog, 0, None, true, Some(raw - 1.0), &opts)
+        .await
+        .unwrap();
     assert_eq!(stats["b1"]["mean"].as_f64(), Some(1.0));
 }
 
 #[tokio::test]
 async fn resampled_where_keeps_selected_valid_branch() {
-    let (ctx, cog) = open_f32_cog("mem://where", 2, 2, 2, &[7.0, -9999.0].repeat(4), Some("-9999"), &[0]).await;
+    let (ctx, cog) = open_f32_cog(
+        "mem://where",
+        2,
+        2,
+        2,
+        &[7.0, -9999.0].repeat(4),
+        Some("-9999"),
+        &[0],
+    )
+    .await;
     let expr = "where(b1>0,b1,b2)";
-    let opts = StatsOptions { expressions: Some(vec![(expr.into(), ExprProgram::compile(expr).unwrap().into_program())]),
-        resample: ResampleMode::Average, ..Default::default() };
-    let stats = compute_statistics_with_options(&ctx, &cog, 1, None, false, None, &opts).await.unwrap();
+    let opts = StatsOptions {
+        expressions: Some(vec![(
+            expr.into(),
+            ExprProgram::compile(expr).unwrap().into_program(),
+        )]),
+        resample: ResampleMode::Average,
+        ..Default::default()
+    };
+    let stats = compute_statistics_with_options(&ctx, &cog, 1, None, false, None, &opts)
+        .await
+        .unwrap();
     assert_eq!(stats["b1"]["mean"].as_f64(), Some(7.0));
     assert_eq!(stats["b1"]["count"], 1);
 }
@@ -157,8 +197,7 @@ async fn resampled_statistics_average_and_bilinear_preserve_f32_fractions() {
             vals.push(if x % 2 == 0 { 1.0f32 } else { 2.0f32 });
         }
     }
-    let (ctx, cog) =
-        open_f32_cog("mem://resampled_f32_frac.tif", 8, 8, 1, &vals, None, &[]).await;
+    let (ctx, cog) = open_f32_cog("mem://resampled_f32_frac.tif", 8, 8, 1, &vals, None, &[]).await;
     let crs = ctx.get_or_build_crs(&cog).unwrap();
 
     for mode in [ResampleMode::Average, ResampleMode::Bilinear] {
@@ -189,7 +228,10 @@ async fn resampled_statistics_average_and_bilinear_preserve_f32_fractions() {
         let min = b1["min"].as_f64().unwrap();
         let max = b1["max"].as_f64().unwrap();
         assert!((mean - 1.5).abs() < 1e-4, "mode={mode:?} mean={mean}");
-        assert!((b1["sum"].as_f64().unwrap() - 24.0).abs() < 1e-3, "mode={mode:?}");
+        assert!(
+            (b1["sum"].as_f64().unwrap() - 24.0).abs() < 1e-3,
+            "mode={mode:?}"
+        );
         if mode == ResampleMode::Average {
             assert!((min - 1.5).abs() < 1e-4, "mode={mode:?} min={min}");
             assert!((max - 1.5).abs() < 1e-4, "mode={mode:?} max={max}");
@@ -218,8 +260,7 @@ async fn resampled_statistics_all_resampling_modes() {
             vals[y * 8 + x] = v;
         }
     }
-    let (ctx, cog) =
-        open_f32_cog("mem://resampled_modes.tif", 8, 8, 1, &vals, None, &[]).await;
+    let (ctx, cog) = open_f32_cog("mem://resampled_modes.tif", 8, 8, 1, &vals, None, &[]).await;
     let crs = ctx.get_or_build_crs(&cog).unwrap();
 
     let all_modes = [
@@ -269,7 +310,10 @@ async fn resampled_statistics_all_resampling_modes() {
             ResampleMode::Sum => assert!((mean - 20.0).abs() < 1e-4, "sum={mean}"),
             ResampleMode::Rms => {
                 let expected = 39.0_f64.sqrt();
-                assert!((mean - expected).abs() < 1e-3, "rms={mean} expected={expected}");
+                assert!(
+                    (mean - expected).abs() < 1e-3,
+                    "rms={mean} expected={expected}"
+                );
             }
             _ => assert!(mean.is_finite(), "mode={mode:?} mean={mean}"),
         }
@@ -339,8 +383,7 @@ async fn resampled_statistics_integer_rounding_clamping_and_nodata_masking() {
             i16_vals.push(if x % 2 == 0 { -10i16 } else { -11i16 });
         }
     }
-    let (ctx_i16, cog_i16) =
-        open_i16_cog("mem://resampled_i16.tif", 8, 8, &i16_vals, None).await;
+    let (ctx_i16, cog_i16) = open_i16_cog("mem://resampled_i16.tif", 8, 8, &i16_vals, None).await;
     let crs_i16 = ctx_i16.get_or_build_crs(&cog_i16).unwrap();
     let opts_avg = StatsOptions {
         resample: ResampleMode::Average,
@@ -630,14 +673,7 @@ async fn resampled_statistics_unscale_raw_vs_scaled_and_expressions() {
             vals.extend_from_slice(&[b1, 40u16]);
         }
     }
-    let bytes = build_scaled_u16_geotiff(
-        8,
-        8,
-        2,
-        &vals,
-        &[(0.1, 10.0), (0.5, -5.0)],
-        Some("0"),
-    );
+    let bytes = build_scaled_u16_geotiff(8, 8, 2, &vals, &[(0.1, 10.0), (0.5, -5.0)], Some("0"));
     let (ctx, cog) = open_cog_bytes("mem://resampled_unscale.tif", bytes).await;
     let crs = ctx.get_or_build_crs(&cog).unwrap();
 
@@ -718,7 +754,10 @@ async fn resampled_statistics_keep_f64_for_scale_offset_f32_cannot_hold() {
     let bytes = build_scaled_u16_geotiff(8, 8, 1, &[1000; 64], &[(scale, offset)], None);
     let (ctx, cog) = open_cog_bytes("mem://resampled_unscale_f64.tif", bytes).await;
     let crs = ctx.get_or_build_crs(&cog).unwrap();
-    let opts = StatsOptions { resample: ResampleMode::Bilinear, ..StatsOptions::default() };
+    let opts = StatsOptions {
+        resample: ResampleMode::Bilinear,
+        ..StatsOptions::default()
+    };
     let json = compute_resampled_statistics(
         &ctx,
         &ResampledStatsParams {
@@ -738,7 +777,12 @@ async fn resampled_statistics_keep_f64_for_scale_offset_f32_cannot_hold() {
     assert_eq!(json["b1"]["max"].as_f64(), Some(expected));
     // Float32 edges would round below the f64 value and leave every bin empty.
     let hist_total = |b: &serde_json::Value| -> f64 {
-        b["histogram"][0].as_array().unwrap().iter().filter_map(|c| c.as_f64()).sum()
+        b["histogram"][0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c.as_f64())
+            .sum()
     };
     assert_eq!(hist_total(&json["b1"]), 16.0);
 
@@ -749,13 +793,30 @@ async fn resampled_statistics_keep_f64_for_scale_offset_f32_cannot_hold() {
     }))
     .unwrap();
     for pm in [Some(&pm), None] {
-        let json =
-            compute_statistics_with_options(&ctx, &cog, 64, pm, true, None, &StatsOptions::default())
-                .await
-                .unwrap();
+        let json = compute_statistics_with_options(
+            &ctx,
+            &cog,
+            64,
+            pm,
+            true,
+            None,
+            &StatsOptions::default(),
+        )
+        .await
+        .unwrap();
         let b1 = &json["b1"];
-        assert_eq!(b1["max"].as_f64(), Some(expected), "polygon: {}", pm.is_some());
-        assert_eq!(Some(hist_total(b1)), b1["count"].as_f64(), "polygon: {}", pm.is_some());
+        assert_eq!(
+            b1["max"].as_f64(),
+            Some(expected),
+            "polygon: {}",
+            pm.is_some()
+        );
+        assert_eq!(
+            Some(hist_total(b1)),
+            b1["count"].as_f64(),
+            "polygon: {}",
+            pm.is_some()
+        );
     }
 }
 
@@ -775,8 +836,7 @@ async fn resampled_statistics_percentiles_histograms_and_categorical() {
             vals.push(v);
         }
     }
-    let (ctx, cog) =
-        open_f32_cog("mem://resampled_hist.tif", 8, 8, 1, &vals, None, &[]).await;
+    let (ctx, cog) = open_f32_cog("mem://resampled_hist.tif", 8, 8, 1, &vals, None, &[]).await;
     let crs = ctx.get_or_build_crs(&cog).unwrap();
 
     let opts = StatsOptions {
@@ -878,8 +938,7 @@ async fn resampled_statistics_heavy_cpu_offload_and_public_dispatch() {
     // 4x4 constant F32 raster upsampled to 257x257 (66049 > 256*256) exercises
     // the `engine.run_heavy_cpu(compute).await` branch.
     let vals = vec![7.5f32; 16];
-    let (ctx, cog) =
-        open_f32_cog("mem://resampled_heavy.tif", 4, 4, 1, &vals, None, &[]).await;
+    let (ctx, cog) = open_f32_cog("mem://resampled_heavy.tif", 4, 4, 1, &vals, None, &[]).await;
     let crs = ctx.get_or_build_crs(&cog).unwrap();
 
     let opts = StatsOptions {
@@ -913,10 +972,9 @@ async fn resampled_statistics_heavy_cpu_offload_and_public_dispatch() {
         resample: ResampleMode::Average,
         ..StatsOptions::default()
     };
-    let dispatched =
-        compute_statistics_with_options(&ctx8, &cog8, 4, None, false, None, &opts_avg)
-            .await
-            .unwrap();
+    let dispatched = compute_statistics_with_options(&ctx8, &cog8, 4, None, false, None, &opts_avg)
+        .await
+        .unwrap();
     assert_eq!(dispatched["b1"]["valid_pixels"].as_u64(), Some(16));
     assert!((dispatched["b1"]["mean"].as_f64().unwrap() - 12.25).abs() < 1e-4);
 }
@@ -924,8 +982,7 @@ async fn resampled_statistics_heavy_cpu_offload_and_public_dispatch() {
 #[tokio::test]
 async fn resampled_statistics_out_of_range_band_errors() {
     let vals = vec![1.0f32; 16];
-    let (ctx, cog) =
-        open_f32_cog("mem://resampled_oob.tif", 4, 4, 1, &vals, None, &[]).await;
+    let (ctx, cog) = open_f32_cog("mem://resampled_oob.tif", 4, 4, 1, &vals, None, &[]).await;
     let crs = ctx.get_or_build_crs(&cog).unwrap();
     let opts = StatsOptions {
         resample: ResampleMode::Bilinear,

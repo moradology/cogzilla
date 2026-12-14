@@ -103,7 +103,11 @@ impl ZarrCaches {
         let shard_index_bytes = total_bytes / 9;
         let chunk_bytes = total_bytes - shard_index_bytes;
         let decoded_chunk_bytes = chunk_bytes / 2;
-        Self::with_split_budgets(chunk_bytes - decoded_chunk_bytes, decoded_chunk_bytes, shard_index_bytes)
+        Self::with_split_budgets(
+            chunk_bytes - decoded_chunk_bytes,
+            decoded_chunk_bytes,
+            shard_index_bytes,
+        )
     }
 
     pub fn with_budgets(remote_chunk_bytes: u64, shard_index_bytes: u64) -> Self {
@@ -135,10 +139,7 @@ impl ZarrCaches {
     }
 
     /// Attach a shared transient [`cogzilla_rt::WorkingMemoryBudget`] to this cache bundle.
-    pub fn with_working_mem(
-        mut self,
-        budget: Arc<cogzilla_rt::WorkingMemoryBudget>,
-    ) -> Self {
+    pub fn with_working_mem(mut self, budget: Arc<cogzilla_rt::WorkingMemoryBudget>) -> Self {
         self.working_mem = budget;
         self
     }
@@ -182,26 +183,43 @@ impl ZarrCaches {
                 None => holes += 1,
             }
         }
-        self.metrics.chunks_fetched.fetch_add(present, Ordering::Relaxed);
+        self.metrics
+            .chunks_fetched
+            .fetch_add(present, Ordering::Relaxed);
         self.metrics.chunk_holes.fetch_add(holes, Ordering::Relaxed);
-        self.metrics.bytes_decoded.fetch_add(decoded_bytes, Ordering::Relaxed);
+        self.metrics
+            .bytes_decoded
+            .fetch_add(decoded_bytes, Ordering::Relaxed);
     }
 
     /// Record chunk/hole/decoded-byte metrics for a completed Zarr window read.
     pub(crate) fn record_window_metrics(&self, wb: &ZarrWindowBlocks) {
-        self.record_chunk_metrics(wb.blocks.iter().map(|b| b.as_ref().map(|b| b.data.byte_len() as u64)));
+        self.record_chunk_metrics(
+            wb.blocks
+                .iter()
+                .map(|b| b.as_ref().map(|b| b.data.byte_len() as u64)),
+        );
     }
 
     /// Record chunk/hole/decoded-byte metrics for an exact 64-bit integer Zarr window read.
-    pub(crate) fn record_exact_int64_window_metrics(&self, wb: &cogzilla_zarr::ZarrExactInt64Window) {
+    pub(crate) fn record_exact_int64_window_metrics(
+        &self,
+        wb: &cogzilla_zarr::ZarrExactInt64Window,
+    ) {
         self.record_chunk_metrics(
-            wb.blocks.iter().map(|b| b.as_ref().map(|b| (b.data.len() as u64).saturating_mul(8))),
+            wb.blocks
+                .iter()
+                .map(|b| b.as_ref().map(|b| (b.data.len() as u64).saturating_mul(8))),
         );
     }
 
     /// Record chunk/hole/decoded-byte metrics for a streamed timeseries `tz` slab.
     pub(crate) fn record_timeseries_slab_metrics(&self, slab: &TimeseriesTzSlab) {
-        self.record_chunk_metrics(slab.chunks.iter().map(|b| b.as_ref().map(|b| b.len() as u64)));
+        self.record_chunk_metrics(
+            slab.chunks
+                .iter()
+                .map(|b| b.as_ref().map(|b| b.len() as u64)),
+        );
     }
 
     /// Record a Zarr cap refusal (called when `ZarrError::CapExceeded` / `ChunkTooLarge` is hit).

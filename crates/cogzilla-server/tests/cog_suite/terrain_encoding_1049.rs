@@ -73,7 +73,14 @@ fn write_dem(path: &Path, full: bool) {
     let [x0, y0, x1, y1] = tile_bounds_3857(TILE).to_array();
     let east = if full { x1 } else { (x0 + x1) / 2.0 };
     let (w, h) = (if full { 64 } else { 32 }, 64);
-    write_stripped_f32_geotiff(path, w, h, [x0, y0, east, y1], 3857, &vec![ELEV_M; (w * h) as usize]);
+    write_stripped_f32_geotiff(
+        path,
+        w,
+        h,
+        [x0, y0, east, y1],
+        3857,
+        &vec![ELEV_M; (w * h) as usize],
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -86,24 +93,52 @@ async fn the_output_format_is_the_clients_to_name_as_in_titiler() {
     let (z, x, y) = (TILE.z, TILE.x, TILE.y);
     let nodata_0 = "&algorithm_params=%7B%22nodata_height%22%3A0%7D";
     let kind = |cog: &Path, ext: &str, alg: &str, more: &str| {
-        let uri = format!("/cog/tiles/WebMercatorQuad/{z}/{x}/{y}{ext}?url={}&algorithm={alg}{more}", cog.to_string_lossy());
+        let uri = format!(
+            "/cog/tiles/WebMercatorQuad/{z}/{x}/{y}{ext}?url={}&algorithm={alg}{more}",
+            cog.to_string_lossy()
+        );
         let engine = &engine;
         async move {
             let r = get(engine, &uri).await;
-            assert_eq!(r.status, StatusCode::OK, "GET {uri}: {}", String::from_utf8_lossy(&r.body));
+            assert_eq!(
+                r.status,
+                StatusCode::OK,
+                "GET {uri}: {}",
+                String::from_utf8_lossy(&r.body)
+            );
             r.content_type().map(str::to_string)
         }
     };
 
     for alg in ["terrarium", "terrainrgb"] {
         // Named: what was asked for.
-        assert_eq!(kind(&full, ".png", alg, "").await.as_deref(), Some("image/png"), "{alg}");
-        assert_eq!(kind(&full, "", alg, "&format=png").await.as_deref(), Some("image/png"), "{alg}");
+        assert_eq!(
+            kind(&full, ".png", alg, "").await.as_deref(),
+            Some("image/png"),
+            "{alg}"
+        );
+        assert_eq!(
+            kind(&full, "", alg, "&format=png").await.as_deref(),
+            Some("image/png"),
+            "{alg}"
+        );
         // Not named: JPEG when nothing is masked, PNG otherwise.
-        assert_eq!(kind(&full, "", alg, "").await.as_deref(), Some("image/jpeg"), "{alg} nothing masked");
-        assert_eq!(kind(&west, "", alg, "").await.as_deref(), Some("image/png"), "{alg} east half masked");
+        assert_eq!(
+            kind(&full, "", alg, "").await.as_deref(),
+            Some("image/jpeg"),
+            "{alg} nothing masked"
+        );
+        assert_eq!(
+            kind(&west, "", alg, "").await.as_deref(),
+            Some("image/png"),
+            "{alg} east half masked"
+        );
         // A `nodata_height` leaves nothing masked.
-        assert_eq!(kind(&west, "", alg, nodata_0).await.as_deref(), Some("image/jpeg"), "{alg} east half filled");
+        assert_eq!(
+            kind(&west, "", alg, nodata_0).await.as_deref(),
+            Some("image/jpeg"),
+            "{alg} east half filled"
+        );
     }
 }
 
@@ -124,33 +159,97 @@ async fn pixels_without_elevation_are_masked_or_take_nodata_height() {
 
     for alg in ["terrarium", "terrainrgb"] {
         let routes = [
-            ("cog tile", format!("/cog/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url={cog_url}&algorithm={alg}")),
-            ("cog tile, format=png", format!("/cog/tiles/WebMercatorQuad/{z}/{x}/{y}?url={cog_url}&algorithm={alg}&format=png")),
-            ("cog tile, bilinear", format!("/cog/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url={cog_url}&algorithm={alg}&resampling=bilinear")),
-            ("registered tile", format!("/tiles/demwest/{z}/{x}/{y}.png?algorithm={alg}")),
-            ("mosaicjson tile", format!("/mosaicjson/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url={mj_url}&algorithm={alg}")),
-            ("mosaic tile", format!("/mosaic/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url={cog_url}&algorithm={alg}")),
-            ("cog bbox", format!("/cog/bbox/{}/256x256.png?url={cog_url}&algorithm={alg}", tile_lonlat_bbox())),
+            (
+                "cog tile",
+                format!("/cog/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url={cog_url}&algorithm={alg}"),
+            ),
+            (
+                "cog tile, format=png",
+                format!(
+                    "/cog/tiles/WebMercatorQuad/{z}/{x}/{y}?url={cog_url}&algorithm={alg}&format=png"
+                ),
+            ),
+            (
+                "cog tile, bilinear",
+                format!(
+                    "/cog/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url={cog_url}&algorithm={alg}&resampling=bilinear"
+                ),
+            ),
+            (
+                "registered tile",
+                format!("/tiles/demwest/{z}/{x}/{y}.png?algorithm={alg}"),
+            ),
+            (
+                "mosaicjson tile",
+                format!(
+                    "/mosaicjson/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url={mj_url}&algorithm={alg}"
+                ),
+            ),
+            (
+                "mosaic tile",
+                format!(
+                    "/mosaic/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url={cog_url}&algorithm={alg}"
+                ),
+            ),
+            (
+                "cog bbox",
+                format!(
+                    "/cog/bbox/{}/256x256.png?url={cog_url}&algorithm={alg}",
+                    tile_lonlat_bbox()
+                ),
+            ),
         ];
         for (label, uri) in &routes {
             // Unasked: masked, transparent black.
             let r = get(&engine, uri).await;
-            assert_eq!(r.status, StatusCode::OK, "{alg} {label} GET {uri}: {}", String::from_utf8_lossy(&r.body));
+            assert_eq!(
+                r.status,
+                StatusCode::OK,
+                "{alg} {label} GET {uri}: {}",
+                String::from_utf8_lossy(&r.body)
+            );
             assert_eq!(r.content_type(), Some("image/png"), "{alg} {label}");
             let (w, h, rgba) = decode_png_rgba(&r.body);
             assert_eq!((w, h), (256, 256), "{alg} {label}");
-            assert!((decode_m(alg, &rgba[west..west + 4]) - f64::from(ELEV_M)).abs() <= 0.05, "{alg} {label} west");
+            assert!(
+                (decode_m(alg, &rgba[west..west + 4]) - f64::from(ELEV_M)).abs() <= 0.05,
+                "{alg} {label} west"
+            );
             assert_eq!(rgba[west + 3], 255, "{alg} {label} west is data");
-            assert_eq!(rgba[east..east + 4], [0, 0, 0, 0], "{alg} {label} east is masked");
+            assert_eq!(
+                rgba[east..east + 4],
+                [0, 0, 0, 0],
+                "{alg} {label} east is masked"
+            );
 
             // `nodata_height` writes that height and marks the pixel as data.
             let r = get(&engine, &format!("{uri}{nodata_250}")).await;
-            assert_eq!(r.status, StatusCode::OK, "{alg} {label} nodata_height: {}", String::from_utf8_lossy(&r.body));
-            assert_eq!(r.content_type(), Some("image/png"), "{alg} {label} nodata_height");
+            assert_eq!(
+                r.status,
+                StatusCode::OK,
+                "{alg} {label} nodata_height: {}",
+                String::from_utf8_lossy(&r.body)
+            );
+            assert_eq!(
+                r.content_type(),
+                Some("image/png"),
+                "{alg} {label} nodata_height"
+            );
             let (_, _, rgba) = decode_png_rgba(&r.body);
-            assert!((decode_m(alg, &rgba[east..east + 4]) - 250.0).abs() <= 0.05, "{alg} {label} nodata_height east decodes to {}", decode_m(alg, &rgba[east..east + 4]));
-            assert_eq!(rgba[east + 3], 255, "{alg} {label} nodata_height east is data");
-            assert!((decode_m(alg, &rgba[west..west + 4]) - f64::from(ELEV_M)).abs() <= 0.05, "{alg} {label} nodata_height west");
+            assert!(
+                (decode_m(alg, &rgba[east..east + 4]) - 250.0).abs() <= 0.05,
+                "{alg} {label} nodata_height east decodes to {}",
+                decode_m(alg, &rgba[east..east + 4])
+            );
+            assert_eq!(
+                rgba[east + 3],
+                255,
+                "{alg} {label} nodata_height east is data"
+            );
+            assert!(
+                (decode_m(alg, &rgba[west..west + 4]) - f64::from(ELEV_M)).abs() <= 0.05,
+                "{alg} {label} nodata_height west"
+            );
         }
     }
 
@@ -170,7 +269,14 @@ async fn nodata_height_fills_only_what_no_mosaic_scene_covers() {
     let west = dir.join("dem_west.tif");
     write_dem(&west, false);
     let east = dir.join("dem_east.tif");
-    write_stripped_f32_geotiff(&east, 16, 64, [x0 + (x1 - x0) * 0.75, y0, x1, y1], 3857, &vec![EAST_M; 16 * 64]);
+    write_stripped_f32_geotiff(
+        &east,
+        16,
+        64,
+        [x0 + (x1 - x0) * 0.75, y0, x1, y1],
+        3857,
+        &vec![EAST_M; 16 * 64],
+    );
     let mj = dir.join("dem_two.json");
     write_mosaicjson(&mj, &[&west, &east]);
     let engine = test_engine();
@@ -181,21 +287,63 @@ async fn nodata_height_fills_only_what_no_mosaic_scene_covers() {
 
     for alg in ["terrarium", "terrainrgb"] {
         let routes = [
-            ("mosaicjson tile", format!("/mosaicjson/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url={mj_url}&algorithm={alg}")),
-            ("mosaicjson tile, format=png", format!("/mosaicjson/tiles/WebMercatorQuad/{z}/{x}/{y}?url={mj_url}&algorithm={alg}&format=png")),
-            ("mosaicjson bbox", format!("/mosaicjson/bbox/{}/256x256.png?url={mj_url}&algorithm={alg}", tile_lonlat_bbox())),
+            (
+                "mosaicjson tile",
+                format!(
+                    "/mosaicjson/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url={mj_url}&algorithm={alg}"
+                ),
+            ),
+            (
+                "mosaicjson tile, format=png",
+                format!(
+                    "/mosaicjson/tiles/WebMercatorQuad/{z}/{x}/{y}?url={mj_url}&algorithm={alg}&format=png"
+                ),
+            ),
+            (
+                "mosaicjson bbox",
+                format!(
+                    "/mosaicjson/bbox/{}/256x256.png?url={mj_url}&algorithm={alg}",
+                    tile_lonlat_bbox()
+                ),
+            ),
         ];
         for (label, uri) in &routes {
-            for (asked, gap) in [("", [0u8, 0, 0, 0]), ("&algorithm_params=%7B%22nodata_height%22%3A250%7D", nodata_250(alg))] {
+            for (asked, gap) in [
+                ("", [0u8, 0, 0, 0]),
+                (
+                    "&algorithm_params=%7B%22nodata_height%22%3A250%7D",
+                    nodata_250(alg),
+                ),
+            ] {
                 let r = get(&engine, &format!("{uri}{asked}")).await;
-                assert_eq!(r.status, StatusCode::OK, "{alg} {label}{asked}: {}", String::from_utf8_lossy(&r.body));
+                assert_eq!(
+                    r.status,
+                    StatusCode::OK,
+                    "{alg} {label}{asked}: {}",
+                    String::from_utf8_lossy(&r.body)
+                );
                 assert_eq!(r.content_type(), Some("image/png"), "{alg} {label}{asked}");
                 let (_, _, rgba) = decode_png_rgba(&r.body);
-                let at = |col: usize| (decode_m(alg, &rgba[px(col)..px(col) + 4]), rgba[px(col) + 3]);
-                let near = |(m, a): (f64, u8), want_m: f64, want_a: u8| (m - want_m).abs() <= 0.05 && a == want_a;
-                assert!(near(at(32), f64::from(ELEV_M), 255), "{alg} {label}{asked} first scene: {:?}", at(32));
+                let at = |col: usize| {
+                    (
+                        decode_m(alg, &rgba[px(col)..px(col) + 4]),
+                        rgba[px(col) + 3],
+                    )
+                };
+                let near = |(m, a): (f64, u8), want_m: f64, want_a: u8| {
+                    (m - want_m).abs() <= 0.05 && a == want_a
+                };
+                assert!(
+                    near(at(32), f64::from(ELEV_M), 255),
+                    "{alg} {label}{asked} first scene: {:?}",
+                    at(32)
+                );
                 assert_eq!(rgba[px(160)..px(160) + 4], gap, "{alg} {label}{asked} gap");
-                assert!(near(at(224), f64::from(EAST_M), 255), "{alg} {label}{asked} second scene: {:?}", at(224));
+                assert!(
+                    near(at(224), f64::from(EAST_M), 255),
+                    "{alg} {label}{asked} second scene: {:?}",
+                    at(224)
+                );
             }
         }
     }
@@ -209,7 +357,10 @@ async fn nodata_height_fills_a_mosaic_tile_no_scene_reaches() {
     let west = dir.join("dem_west.tif");
     write_dem(&west, false);
     // The tile east of the DEM's, listed as if the DEM reached it.
-    let beside = TileCoord { x: TILE.x + 1, ..TILE };
+    let beside = TileCoord {
+        x: TILE.x + 1,
+        ..TILE
+    };
     let mj = dir.join("dem_beside.json");
     write_mosaicjson_for(&mj, beside, &[&west]);
     let engine = test_engine();
@@ -217,12 +368,22 @@ async fn nodata_height_fills_a_mosaic_tile_no_scene_reaches() {
     let (z, x, y) = (beside.z, beside.x, beside.y);
 
     for alg in ["terrarium", "terrainrgb"] {
-        let uri = format!("/mosaicjson/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url={mj_url}&algorithm={alg}&algorithm_params=%7B%22nodata_height%22%3A250%7D");
+        let uri = format!(
+            "/mosaicjson/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url={mj_url}&algorithm={alg}&algorithm_params=%7B%22nodata_height%22%3A250%7D"
+        );
         let r = get(&engine, &uri).await;
-        assert_eq!(r.status, StatusCode::OK, "{alg} GET {uri}: {}", String::from_utf8_lossy(&r.body));
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "{alg} GET {uri}: {}",
+            String::from_utf8_lossy(&r.body)
+        );
         assert_eq!(r.content_type(), Some("image/png"), "{alg}");
         let (w, h, rgba) = decode_png_rgba(&r.body);
         assert_eq!((w, h), (256, 256), "{alg}");
-        assert!(rgba.chunks_exact(4).all(|p| p == nodata_250(alg)), "{alg}: every pixel is 250 m, as data");
+        assert!(
+            rgba.chunks_exact(4).all(|p| p == nodata_250(alg)),
+            "{alg}: every pixel is 250 m, as data"
+        );
     }
 }

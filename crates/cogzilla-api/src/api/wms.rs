@@ -2,9 +2,9 @@
 
 use cogzilla_tiler::OutputFormat;
 
+use super::parsing::query_key;
 use cogzilla_tiler::TilerError;
 use cogzilla_tiler::output::select::parse_ext_format_with_quality;
-use super::parsing::query_key;
 
 /// Strip WMS protocol parameters (case-insensitively) from a query string so `OnlineResource`
 /// in `GetCapabilities` retains only dataset/rendering parameters (e.g. `url`, `bidx`, `rescale`)
@@ -17,17 +17,48 @@ pub fn wms_online_resource(host: &str, raw_query: &str) -> String {
 pub fn wms_online_resource_at(host: &str, path: &str, raw_query: &str) -> String {
     let base_url = format!("{}{path}", super::normalize_http_origin(host));
     let kept = wms_dataset_query(raw_query);
-    if kept.is_empty() { format!("{base_url}?") } else { format!("{base_url}?{kept}&") }
+    if kept.is_empty() {
+        format!("{base_url}?")
+    } else {
+        format!("{base_url}?{kept}&")
+    }
 }
 
 /// The pairs of `raw_query` that are not WMS protocol parameters, joined with `&`: the dataset
 /// and rendering parameters (e.g. `url`, `bidx`, `rescale`).
 pub fn wms_dataset_query(raw_query: &str) -> String {
     const WMS_STRIP: &[&str] = &[
-        "service", "request", "version", "wmtver", "layers", "styles", "crs", "srs", "bbox",
-        "width", "height", "format", "transparent", "bgcolor", "exceptions", "time", "elevation",
-        "query_layers", "info_format", "feature_count", "i", "j", "x", "y",
-        "updatesequence", "minzoom", "maxzoom", "tile_format", "tile_scale", "use_epsg", "zooms",
+        "service",
+        "request",
+        "version",
+        "wmtver",
+        "layers",
+        "styles",
+        "crs",
+        "srs",
+        "bbox",
+        "width",
+        "height",
+        "format",
+        "transparent",
+        "bgcolor",
+        "exceptions",
+        "time",
+        "elevation",
+        "query_layers",
+        "info_format",
+        "feature_count",
+        "i",
+        "j",
+        "x",
+        "y",
+        "updatesequence",
+        "minzoom",
+        "maxzoom",
+        "tile_format",
+        "tile_scale",
+        "use_epsg",
+        "zooms",
     ];
     let kept: Vec<&str> = raw_query
         .split('&')
@@ -68,7 +99,11 @@ pub fn negotiate_wms_version(requested: Option<&str>) -> Result<WmsVersion, Tile
             }
         }
     }
-    Ok(if parts >= [1, 3, 0] { WmsVersion::V1_3_0 } else { WmsVersion::V1_1_1 })
+    Ok(if parts >= [1, 3, 0] {
+        WmsVersion::V1_3_0
+    } else {
+        WmsVersion::V1_1_1
+    })
 }
 
 /// A dataset's own CRS as a WMS layer CRS: its EPSG code, the dataset's extent in it as
@@ -97,7 +132,11 @@ pub struct WmsNativeCrs {
 pub fn wms_layer_crs(native: Option<WmsNativeCrs>, version: WmsVersion) -> Vec<String> {
     let mut codes: Vec<u16> = vec![4326, 3857];
     codes.extend(native.map(|c| c.epsg));
-    codes.extend(cogzilla_tiler::ALL_TMS.iter().filter_map(|tms| u16::try_from(tms.epsg).ok()));
+    codes.extend(
+        cogzilla_tiler::ALL_TMS
+            .iter()
+            .filter_map(|tms| u16::try_from(tms.epsg).ok()),
+    );
     let mut offered = Vec::with_capacity(codes.len() + 1);
     if version == WmsVersion::V1_3_0 {
         offered.push("CRS:84".to_string());
@@ -117,7 +156,10 @@ pub fn wms_layer_crs(native: Option<WmsNativeCrs>, version: WmsVersion) -> Vec<S
 /// (ETRS89-LAEA, NZTM2000 and the Ross Sea grid are northing, easting); any other projected
 /// reference system is taken easting first.
 pub fn wms_projected_crs_is_northing_first(epsg: u16) -> bool {
-    epsg != 4326 && cogzilla_tiler::ALL_TMS.iter().any(|tms| tms.epsg == u32::from(epsg) && tms.invert_axis)
+    epsg != 4326
+        && cogzilla_tiler::ALL_TMS
+            .iter()
+            .any(|tms| tms.epsg == u32::from(epsg) && tms.invert_axis)
 }
 
 /// Build the OGC WMS `GetCapabilities` document for a COG dataset: `WMS_Capabilities` for
@@ -130,7 +172,12 @@ pub fn build_wms_capabilities(
     native: Option<WmsNativeCrs>,
     version: WmsVersion,
 ) -> String {
-    let layer = WmsLayer { path: "/cog/wms", name: WMS_COG_LAYER, title: "Cloud Optimized GeoTIFF", service: "COG" };
+    let layer = WmsLayer {
+        path: "/cog/wms",
+        name: WMS_COG_LAYER,
+        title: "Cloud Optimized GeoTIFF",
+        service: "COG",
+    };
     build_wms_layer_capabilities(&layer, host, raw_query, bounds, native, version)
 }
 
@@ -154,7 +201,10 @@ pub fn build_wms_layer_capabilities(
     native: Option<WmsNativeCrs>,
     version: WmsVersion,
 ) -> String {
-    let (layer_name, service) = (cogzilla_tiler::metadata::xml_escape(layer.name), layer.service);
+    let (layer_name, service) = (
+        cogzilla_tiler::metadata::xml_escape(layer.name),
+        layer.service,
+    );
     let layer_title = cogzilla_tiler::metadata::xml_escape(layer.title);
     let bounds = if bounds.iter().all(|v| v.is_finite()) {
         bounds
@@ -166,8 +216,10 @@ pub fn build_wms_layer_capabilities(
     let [w, s, e, n] = bounds;
     let [mw, ms, me, mn] = cogzilla_tiler::wgs84_bbox_to_3857(bounds);
     let native = native.filter(|c| c.epsg != 4326 && c.epsg != 3857);
-    let info_formats: String =
-        WMS_INFO_FORMATS.iter().map(|format| format!("        <Format>{format}</Format>\n")).collect();
+    let info_formats: String = WMS_INFO_FORMATS
+        .iter()
+        .map(|format| format!("        <Format>{format}</Format>\n"))
+        .collect();
     let avif_fmt = if cfg!(feature = "avif-encode") {
         "        <Format>image/avif</Format>\n"
     } else {
@@ -178,7 +230,11 @@ pub fn build_wms_layer_capabilities(
     } else {
         ""
     };
-    let element = if version == WmsVersion::V1_1_1 { "SRS" } else { "CRS" };
+    let element = if version == WmsVersion::V1_1_1 {
+        "SRS"
+    } else {
+        "CRS"
+    };
     let crs_lines: String = wms_layer_crs(native, version)
         .iter()
         .map(|crs| format!("      <{element}>{crs}</{element}>\n"))
@@ -186,8 +242,14 @@ pub fn build_wms_layer_capabilities(
     if version == WmsVersion::V1_1_1 {
         // WMS 1.1.1 has no CRS:84, and every bounding box is east or longitude first (§6.5.5.1).
         let native_bbox = match native {
-            Some(WmsNativeCrs { epsg, bounds: [x0, y0, x1, y1], .. }) => {
-                format!("      <BoundingBox SRS=\"EPSG:{epsg}\" minx=\"{x0}\" miny=\"{y0}\" maxx=\"{x1}\" maxy=\"{y1}\"/>\n")
+            Some(WmsNativeCrs {
+                epsg,
+                bounds: [x0, y0, x1, y1],
+                ..
+            }) => {
+                format!(
+                    "      <BoundingBox SRS=\"EPSG:{epsg}\" minx=\"{x0}\" miny=\"{y0}\" maxx=\"{x1}\" maxy=\"{y1}\"/>\n"
+                )
             }
             None => String::new(),
         };
@@ -233,9 +295,19 @@ pub fn build_wms_layer_capabilities(
     }
     // WMS 1.3.0 §6.7.4: x is the first axis of the layer CRS and y the second.
     let native_bbox = match native {
-        Some(WmsNativeCrs { epsg, bounds: [x0, y0, x1, y1], latitude_first }) => {
-            let [minx, miny, maxx, maxy] = if latitude_first { [y0, x0, y1, x1] } else { [x0, y0, x1, y1] };
-            format!("      <BoundingBox CRS=\"EPSG:{epsg}\" minx=\"{minx}\" miny=\"{miny}\" maxx=\"{maxx}\" maxy=\"{maxy}\"/>\n")
+        Some(WmsNativeCrs {
+            epsg,
+            bounds: [x0, y0, x1, y1],
+            latitude_first,
+        }) => {
+            let [minx, miny, maxx, maxy] = if latitude_first {
+                [y0, x0, y1, x1]
+            } else {
+                [x0, y0, x1, y1]
+            };
+            format!(
+                "      <BoundingBox CRS=\"EPSG:{epsg}\" minx=\"{minx}\" miny=\"{miny}\" maxx=\"{maxx}\" maxy=\"{maxy}\"/>\n"
+            )
         }
         None => String::new(),
     };
@@ -291,7 +363,12 @@ pub fn build_wms_layer_capabilities(
 /// The formats `GetFeatureInfo` answers in, as `<GetFeatureInfo><Format>` lists them: the one
 /// TiTiler's WMS advertises first (the default of a 1.1.1 request), then plain text and
 /// GeoJSON.
-pub const WMS_INFO_FORMATS: &[&str] = &["text/html", "text/plain", "application/json", "application/geo+json"];
+pub const WMS_INFO_FORMATS: &[&str] = &[
+    "text/html",
+    "text/plain",
+    "application/json",
+    "application/geo+json",
+];
 
 /// The single layer name advertised by `GET /cog/wms` `GetCapabilities`.
 pub const WMS_COG_LAYER: &str = "cog";
@@ -308,11 +385,15 @@ pub fn validate_wms_layers(raw: Option<&str>) -> Result<(), String> {
 /// [`validate_wms_layers`] for a service whose one layer is named `layer`.
 pub fn validate_wms_layer_names(raw: Option<&str>, layer: &str) -> Result<(), String> {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Err(format!("WMS GetMap requires LAYERS (available layer: {layer})"));
+        return Err(format!(
+            "WMS GetMap requires LAYERS (available layer: {layer})"
+        ));
     };
     for name in raw.split(',').map(str::trim) {
         if name != layer {
-            return Err(format!("unknown WMS layer '{name}' (available layer: {layer})"));
+            return Err(format!(
+                "unknown WMS layer '{name}' (available layer: {layer})"
+            ));
         }
     }
     Ok(())
@@ -324,7 +405,9 @@ pub fn build_wms_service_exception(
     message: &str,
     version: WmsVersion,
 ) -> (String, &'static str) {
-    let code_attr = code.map_or(String::new(), |c| format!(" code=\"{}\"", cogzilla_tiler::metadata::xml_escape(c)));
+    let code_attr = code.map_or(String::new(), |c| {
+        format!(" code=\"{}\"", cogzilla_tiler::metadata::xml_escape(c))
+    });
     let msg_esc = cogzilla_tiler::metadata::xml_escape(message);
     match version {
         WmsVersion::V1_1_1 => (
@@ -381,7 +464,13 @@ pub fn parse_wms_format_with_quality(
             )));
         }
     };
-    parse_ext_format_with_quality(ext, webp_quality, jpeg_quality, jxl_quality, quality_lossless)
+    parse_ext_format_with_quality(
+        ext,
+        webp_quality,
+        jpeg_quality,
+        jxl_quality,
+        quality_lossless,
+    )
 }
 
 #[cfg(test)]

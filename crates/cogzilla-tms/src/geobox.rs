@@ -176,11 +176,11 @@ impl GeoBox {
         let (min_x, max_y, span_x, span_y) =
             tms.tile_origin_span_for_matrix(m, x, y)
                 .ok_or_else(|| TmsError::InvalidTileCoord {
-                tms: tms.id.to_string(),
-                z,
-                x,
-                y,
-            })?;
+                    tms: tms.id.to_string(),
+                    z,
+                    x,
+                    y,
+                })?;
         let out_w = tile_size.unwrap_or(m.tile_width);
         let out_h = tile_size.unwrap_or(m.tile_height);
         if out_w == 0 || out_h == 0 {
@@ -305,10 +305,7 @@ impl GeoBox {
                 "snapped origin is non-finite ({origin_x}, {origin_y})"
             )));
         }
-        if !w_f.is_finite()
-            || !h_f.is_finite()
-            || w_f > (max_dim as f64)
-            || h_f > (max_dim as f64)
+        if !w_f.is_finite() || !h_f.is_finite() || w_f > (max_dim as f64) || h_f > (max_dim as f64)
         {
             return Err(TmsError::InvalidGeoBox(format!(
                 "computed dimensions exceed max_dim {max_dim} ({w_f}x{h_f})"
@@ -349,8 +346,7 @@ impl GeoBox {
         }
         let epsg = auto_utm_epsg(lon, lat)?;
         let crs = CrsModel::from_epsg(epsg)?;
-        let lon_norm =
-            normalize_geographic_lon(lon).ok_or(TmsError::InvalidCoord { lon, lat })?;
+        let lon_norm = normalize_geographic_lon(lon).ok_or(TmsError::InvalidCoord { lon, lat })?;
         let (cx, cy) = crs.from_lonlat_deg(lon_norm, lat);
         if !cx.is_finite() || !cy.is_finite() {
             return Err(TmsError::InvalidGeoBox(format!(

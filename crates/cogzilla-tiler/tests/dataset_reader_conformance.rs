@@ -18,15 +18,15 @@ use std::sync::Arc;
 
 use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::{ColormapName, DemAlgorithm, OutputFormat};
-use cogzilla_tiler::ExprProgram;
 use cogzilla_proj::CrsModel;
-use cogzilla_tiler::{
-    CogReader, DatasetReader, MultiCogReader, PointOpts, ReadOpts, RenderPlan,
-    RenderStyle, TilerContext, TilerError, TilerOutputFormat,
-};
-use cogzilla_tms::GeoBox;
 #[cfg(feature = "zonal")]
 use cogzilla_tiler::DatasetStatsOpts;
+use cogzilla_tiler::ExprProgram;
+use cogzilla_tiler::{
+    CogReader, DatasetReader, MultiCogReader, PointOpts, ReadOpts, RenderPlan, RenderStyle,
+    TilerContext, TilerError, TilerOutputFormat,
+};
+use cogzilla_tms::GeoBox;
 #[cfg(feature = "zonal")]
 use cogzilla_zonal::{StatCount, StatScalar};
 
@@ -228,19 +228,41 @@ async fn assert_dataset_reader_conformance<R: DatasetReader>(reader: &R, label: 
         colormap: ColormapName::Terrain,
         math: Some(ExprProgram::compile("5").unwrap()),
     };
-    let mb = RenderStyle::MultiBand { bands_1based: vec![1] };
-    let em = RenderStyle::ExprMulti { progs: vec![ExprProgram::compile("b1").unwrap()] };
+    let mb = RenderStyle::MultiBand {
+        bands_1based: vec![1],
+    };
+    let em = RenderStyle::ExprMulti {
+        progs: vec![ExprProgram::compile("b1").unwrap()],
+    };
     let png = TilerOutputFormat::Raster(OutputFormat::Png);
     for (name, gb, p) in [
         ("MultiBand+PNG", &geobox, RenderPlan::new(mb, png.clone())),
-        ("ExprMulti+Auto", &geobox, RenderPlan::new(em, TilerOutputFormat::Auto)),
-        ("SingleBand+MVT", &geobox, RenderPlan::new(plan.style.clone(), TilerOutputFormat::Mvt)),
+        (
+            "ExprMulti+Auto",
+            &geobox,
+            RenderPlan::new(em, TilerOutputFormat::Auto),
+        ),
+        (
+            "SingleBand+MVT",
+            &geobox,
+            RenderPlan::new(plan.style.clone(), TilerOutputFormat::Mvt),
+        ),
         ("const DEM math", &geobox, RenderPlan::new(dem_const, png)),
         ("zero width+pad", &zero_w, padded),
-        ("pad overflow", &geobox, RenderPlan { buffer_px: u32::MAX, ..plan.clone() }),
+        (
+            "pad overflow",
+            &geobox,
+            RenderPlan {
+                buffer_px: u32::MAX,
+                ..plan.clone()
+            },
+        ),
     ] {
         let res = reader.render(gb, &p).await;
-        assert!(matches!(res, Err(TilerError::BadRequest(_))), "{label}: {name} got {res:?}");
+        assert!(
+            matches!(res, Err(TilerError::BadRequest(_))),
+            "{label}: {name} got {res:?}"
+        );
     }
 
     // 3c. A grid rotated 90 degrees over the same extent either renders at the requested size
@@ -248,7 +270,14 @@ async fn assert_dataset_reader_conformance<R: DatasetReader>(reader: &R, label: 
     let aff = geobox.affine;
     let rotated = GeoBox::new(
         CrsModel::WGS84,
-        cogzilla_tms::Affine2D { a: 0.0, b: aff.a, c: aff.c, d: aff.e, e: 0.0, f: aff.f },
+        cogzilla_tms::Affine2D {
+            a: 0.0,
+            b: aff.a,
+            c: aff.c,
+            d: aff.e,
+            e: 0.0,
+            f: aff.f,
+        },
         geobox.height,
         geobox.width,
     )
@@ -256,9 +285,16 @@ async fn assert_dataset_reader_conformance<R: DatasetReader>(reader: &R, label: 
     match reader.render(&rotated, &plan).await {
         Ok(out) => {
             // PNG IHDR: big-endian width and height at bytes 16..24.
-            assert!(out.bytes.starts_with(PNG_MAGIC), "{label}: rotated render must be PNG");
+            assert!(
+                out.bytes.starts_with(PNG_MAGIC),
+                "{label}: rotated render must be PNG"
+            );
             let dim = |i: usize| u32::from_be_bytes(out.bytes[i..i + 4].try_into().unwrap());
-            assert_eq!((dim(16), dim(20)), (rotated.width, rotated.height), "{label}");
+            assert_eq!(
+                (dim(16), dim(20)),
+                (rotated.width, rotated.height),
+                "{label}"
+            );
         }
         Err(TilerError::NotImplemented(_)) => {}
         Err(e) => panic!("{label}: rotated grid must render or return NotImplemented, got {e:?}"),
@@ -981,7 +1017,10 @@ async fn custom_dataset_reader_conformance_and_hooks() {
         .with_format(TilerOutputFormat::Raster(OutputFormat::RawF32));
     let out_custom = dataset.render(&geobox, &custom_plan).await.unwrap();
     let sample = f32::from_le_bytes(out_custom.bytes[0..4].try_into().unwrap());
-    assert!((sample - 60.0).abs() < 1e-4, "expected 25*2+10=60, got {sample}");
+    assert!(
+        (sample - 60.0).abs() < 1e-4,
+        "expected 25*2+10=60, got {sample}"
+    );
 
     // Verify on built-in CogReader: fast path without custom_algorithm, custom hook with it.
     let store = MemoryByteStore::new();

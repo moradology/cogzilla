@@ -166,7 +166,11 @@ async fn failing_origin_does_not_throttle_healthy_origin_and_stats_stay_valid() 
     // 2. Explicit throttling (503 + Retry-After and 429) on Origin A shrinks Origin A's limit,
     //    leaving Origin B completely untouched at full concurrency (16).
     for path in ["/throttled503-a.tif", "/throttled503-b.tif", "/429-c.tif"] {
-        let r = get(&engine, &format!("/cog/info?url=http://{failing_addr}{path}")).await;
+        let r = get(
+            &engine,
+            &format!("/cog/info?url=http://{failing_addr}{path}"),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::BAD_GATEWAY);
     }
     assert!(
@@ -275,7 +279,11 @@ async fn trickle_origin_hits_total_fetch_deadline_without_stalling_healthy_origi
         "trickle suite took too long ({:?})",
         start.elapsed()
     );
-    assert_eq!(pool.in_flight(), 0, "all permits must be released after timeout");
+    assert_eq!(
+        pool.in_flight(),
+        0,
+        "all permits must be released after timeout"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -298,13 +306,21 @@ async fn saturated_origin_permit_wait_times_out_with_504_while_other_origin_succ
     let h1 = {
         let eng = engine.clone();
         tokio::spawn(async move {
-            get(&eng, &format!("/cog/info?url=http://{slow_addr}/hold-1.tif")).await
+            get(
+                &eng,
+                &format!("/cog/info?url=http://{slow_addr}/hold-1.tif"),
+            )
+            .await
         })
     };
     let h2 = {
         let eng = engine.clone();
         tokio::spawn(async move {
-            get(&eng, &format!("/cog/info?url=http://{slow_addr}/hold-2.tif")).await
+            get(
+                &eng,
+                &format!("/cog/info?url=http://{slow_addr}/hold-2.tif"),
+            )
+            .await
         })
     };
 

@@ -8,13 +8,13 @@ use crate::shims::ExprProgram;
 use cogzilla_kernel::{ColormapName, ResampleMode, SpectralExpr};
 use cogzilla_raster::{ComplexMode, SampleType};
 
+use crate::algorithm_math::expression_parts;
 use crate::algorithms::{AlgorithmDef, AlgorithmId, DemParams, lookup_algorithm, resolve_dem_spec};
 use crate::array_type::ArrayRule;
+use crate::array_type::default_rescale_for_dtype;
 use crate::context::BoundedLruMap;
 use crate::error::TilerError;
-use crate::array_type::default_rescale_for_dtype;
 use crate::plan::RenderStyle;
-use crate::algorithm_math::expression_parts;
 
 use crate::algorithm_math;
 use crate::algorithms::params as algorithm_params;
@@ -86,7 +86,11 @@ pub(crate) fn preset_program(preset: SpectralExpr) -> Option<ExprProgram> {
     #[cfg(feature = "expr-vm")]
     {
         let ops = preset.to_ops()?;
-        ExprProgram::from_pointwise_ops(ops.to_vec(), (1..=preset.required_bands() as u16).collect()).ok()
+        ExprProgram::from_pointwise_ops(
+            ops.to_vec(),
+            (1..=preset.required_bands() as u16).collect(),
+        )
+        .ok()
     }
     #[cfg(not(feature = "expr-vm"))]
     {
@@ -97,7 +101,10 @@ pub(crate) fn preset_program(preset: SpectralExpr) -> Option<ExprProgram> {
 
 /// Split a `;`-delimited multi-output expression into trimmed, non-empty sub-expressions,
 /// rejecting empty inputs or expressions exceeding `max_outputs`.
-pub(crate) fn split_expression_outputs(raw: &str, max_outputs: usize) -> Result<Vec<&str>, TilerError> {
+pub(crate) fn split_expression_outputs(
+    raw: &str,
+    max_outputs: usize,
+) -> Result<Vec<&str>, TilerError> {
     let parts: Vec<&str> = expression_parts(raw).collect();
     if parts.is_empty() {
         return Err(TilerError::BadRequest("empty expression".into()));
@@ -264,10 +271,16 @@ impl RescaleSpec {
 }
 
 /// The numeric pair at `idx`, `None` past the end, an error for a percentile.
-pub fn numeric_rescale_at(rescale: &[RescaleSpec], idx: usize) -> Result<Option<(f32, f32)>, TilerError> {
+pub fn numeric_rescale_at(
+    rescale: &[RescaleSpec],
+    idx: usize,
+) -> Result<Option<(f32, f32)>, TilerError> {
     rescale
         .get(idx)
-        .map(|r| r.as_numeric().ok_or_else(|| TilerError::BadRequest(PERCENTILE_RESCALE_ERR.into())))
+        .map(|r| {
+            r.as_numeric()
+                .ok_or_else(|| TilerError::BadRequest(PERCENTILE_RESCALE_ERR.into()))
+        })
         .transpose()
 }
 
@@ -275,7 +288,10 @@ pub fn numeric_rescale_at(rescale: &[RescaleSpec], idx: usize) -> Result<Option<
 pub fn numeric_rescales(rescale: &[RescaleSpec]) -> Result<Vec<(f32, f32)>, TilerError> {
     rescale
         .iter()
-        .map(|r| r.as_numeric().ok_or_else(|| TilerError::BadRequest(PERCENTILE_RESCALE_ERR.into())))
+        .map(|r| {
+            r.as_numeric()
+                .ok_or_else(|| TilerError::BadRequest(PERCENTILE_RESCALE_ERR.into()))
+        })
         .collect()
 }
 
@@ -442,7 +458,9 @@ fn dtype_rgb_rescale(
 ) -> Result<([f32; 3], [f32; 3]), TilerError> {
     let (lo, hi) = default_rescale_for_dtype(sample_type, false);
     resolve_rgb_rescale(rescale_vals, ([lo; 3], [hi; 3]), |n| {
-        format!("rescale count ({n}) does not match {band_label} (3); expected 1 or 3 rescale ranges")
+        format!(
+            "rescale count ({n}) does not match {band_label} (3); expected 1 or 3 rescale ranges"
+        )
     })
 }
 
@@ -587,9 +605,13 @@ pub fn build_selection_read_style(
         }
         if method == Selection::Count {
             let band = bands.first().copied().unwrap_or(1);
-            return Ok(RenderStyle::MultiBand { bands_1based: vec![band] });
+            return Ok(RenderStyle::MultiBand {
+                bands_1based: vec![band],
+            });
         }
-        return Ok(RenderStyle::MultiBand { bands_1based: bands });
+        return Ok(RenderStyle::MultiBand {
+            bands_1based: bands,
+        });
     }
 
     let mut read = inputs.clone();
@@ -602,13 +624,26 @@ pub fn build_selection_read_style(
 }
 
 /// The `(U, V)` read of a vector-field algorithm: two `bidx` bands, or both bands of a 2-band source.
-fn vector_field_style(name: &str, bidx: &[u16], has_expr: bool, default_bands: u16) -> Result<RenderStyle, TilerError> {
+fn vector_field_style(
+    name: &str,
+    bidx: &[u16],
+    has_expr: bool,
+    default_bands: u16,
+) -> Result<RenderStyle, TilerError> {
     match bidx {
-        [u, v] if !has_expr => Ok(RenderStyle::MultiBand { bands_1based: vec![*u, *v] }),
-        [] if !has_expr && default_bands == 2 => Ok(RenderStyle::MultiBand { bands_1based: vec![1, 2] }),
+        [u, v] if !has_expr => Ok(RenderStyle::MultiBand {
+            bands_1based: vec![*u, *v],
+        }),
+        [] if !has_expr && default_bands == 2 => Ok(RenderStyle::MultiBand {
+            bands_1based: vec![1, 2],
+        }),
         _ => Err(TilerError::BadRequest(format!(
             "algorithm '{name}' requires exactly 2 (U, V) bands: a 2-band source or bidx=u&bidx=v (got {} band(s))",
-            if bidx.is_empty() { default_bands as usize } else { bidx.len() }
+            if bidx.is_empty() {
+                default_bands as usize
+            } else {
+                bidx.len()
+            }
         ))),
     }
 }
@@ -683,15 +718,20 @@ pub fn build_render_style(
                     def.name
                 )));
             }
-            AlgorithmId::Divergence | AlgorithmId::Vorticity | AlgorithmId::ShearStrain | AlgorithmId::WindPng
-            | AlgorithmId::WindBarbs | AlgorithmId::Quiver => {
+            AlgorithmId::Divergence
+            | AlgorithmId::Vorticity
+            | AlgorithmId::ShearStrain
+            | AlgorithmId::WindPng
+            | AlgorithmId::WindBarbs
+            | AlgorithmId::Quiver => {
                 return vector_field_style(def.name, pq.bidx, pq.expr_raw.is_some(), default_bands);
             }
             AlgorithmId::Lee | AlgorithmId::GammaMap | AlgorithmId::RefinedLee => {
-                let Some(algorithm) = def
-                    .id
-                    .to_speckle_algorithm(pq.speckle_window, pq.speckle_looks, pq.speckle_to_db)
-                else {
+                let Some(algorithm) = def.id.to_speckle_algorithm(
+                    pq.speckle_window,
+                    pq.speckle_looks,
+                    pq.speckle_to_db,
+                ) else {
                     return Err(TilerError::BadRequest(format!(
                         "invalid speckle algorithm '{}'",
                         def.name
@@ -1078,7 +1118,6 @@ pub fn build_render_style(
         })
     }
 }
-
 
 #[cfg(test)]
 mod tests;

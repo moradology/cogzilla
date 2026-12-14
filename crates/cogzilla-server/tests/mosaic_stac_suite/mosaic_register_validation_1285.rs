@@ -228,6 +228,10 @@ async fn mosaic_register_rejects_thumbnail_only_and_prefers_geotiff_over_thumbna
     assert_eq!(st, StatusCode::OK, "body: {body}");
     assert_eq!(body["scenes"], 1);
 
-    let assets = get_ok_json(&engine, "/mosaic/thumb_plus_cog_cat/point/-122.3,37.7/assets").await;
+    let assets = get_ok_json(
+        &engine,
+        "/mosaic/thumb_plus_cog_cat/point/-122.3,37.7/assets",
+    )
+    .await;
     assert_eq!(assets, json!(["https://cdn.example/analytic.tif"]));
 }

@@ -101,7 +101,10 @@ fn hilbert_curve_is_bijective_and_step_adjacent_within_zoom() {
             let (rz, x, y) = tile_id_to_zxy(id).unwrap();
             assert_eq!(rz, z);
             assert_eq!(zxy_to_tile_id(rz, x, y).unwrap(), id);
-            assert!(seen.insert((x, y)), "duplicate coordinate ({x}, {y}) at z={z}");
+            assert!(
+                seen.insert((x, y)),
+                "duplicate coordinate ({x}, {y}) at z={z}"
+            );
 
             if let Some((px, py)) = prev {
                 let dist = px.abs_diff(x) + py.abs_diff(y);

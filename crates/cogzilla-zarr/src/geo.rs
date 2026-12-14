@@ -15,12 +15,24 @@ use serde_json::Value;
 use crate::crs::{ZarrCrs, resolve_crs, resolve_crs_with_units_inner};
 use crate::curvilinear::CurvilinearGrid2D;
 use crate::{
-    ArrayMeta, ArrangedDims, GroupView, SampleType, ZarrCaps, ZarrError, ZarrStore, arrange_dims,
+    ArrangedDims, ArrayMeta, GroupView, SampleType, ZarrCaps, ZarrError, ZarrStore, arrange_dims,
     decode_chunk_bytes, decode_string_chunk,
 };
 
-const X_NAMES: &[&str] = &["x", "X", "lon", "LON", "longitude", "LONGITUDE", "long", "nav_lon", "xc"];
-const Y_NAMES: &[&str] = &["y", "Y", "lat", "LAT", "latitude", "LATITUDE", "nav_lat", "yc"];
+const X_NAMES: &[&str] = &[
+    "x",
+    "X",
+    "lon",
+    "LON",
+    "longitude",
+    "LONGITUDE",
+    "long",
+    "nav_lon",
+    "xc",
+];
+const Y_NAMES: &[&str] = &[
+    "y", "Y", "lat", "LAT", "latitude", "LATITUDE", "nav_lat", "yc",
+];
 
 const X_STD_NAMES: &[&str] = &["longitude", "projection_x_coordinate", "grid_longitude"];
 const Y_STD_NAMES: &[&str] = &["latitude", "projection_y_coordinate", "grid_latitude"];
@@ -63,7 +75,10 @@ impl RectilinearAxis {
             return Err(ZarrError::IrregularGrid {
                 dim: dim.to_string(),
                 index: 1,
-                detail: format!("duplicate or invalid coordinate spacing ({} -> {})", vals[0], vals[1]),
+                detail: format!(
+                    "duplicate or invalid coordinate spacing ({} -> {})",
+                    vals[0], vals[1]
+                ),
             });
         }
         let ascending = d0 > 0.0;
@@ -81,7 +96,11 @@ impl RectilinearAxis {
                         i + 1,
                         vals[i],
                         vals[i + 1],
-                        if ascending { "strictly increasing" } else { "strictly decreasing" }
+                        if ascending {
+                            "strictly increasing"
+                        } else {
+                            "strictly decreasing"
+                        }
                     ),
                 });
             }
@@ -110,18 +129,33 @@ impl RectilinearAxis {
         self.with_bounds_with_dtype(dim, bounds, SampleType::Float64)
     }
 
-    fn with_bounds_with_dtype(mut self, dim: &str, bounds: &[f64], dtype: SampleType) -> Result<Self, ZarrError> {
+    fn with_bounds_with_dtype(
+        mut self,
+        dim: &str,
+        bounds: &[f64],
+        dtype: SampleType,
+    ) -> Result<Self, ZarrError> {
         if bounds.len() / 2 != self.centers.len() || !bounds.len().is_multiple_of(2) {
-            return Err(ZarrError::InvalidSelection { detail: format!("invalid cell bounds length for {dim}") });
+            return Err(ZarrError::InvalidSelection {
+                detail: format!("invalid cell bounds length for {dim}"),
+            });
         }
         let (eps, min_subnormal) = match dtype {
-            SampleType::Float16 => (half::f16::EPSILON.to_f64(), half::f16::from_bits(1).to_f64()),
+            SampleType::Float16 => (
+                half::f16::EPSILON.to_f64(),
+                half::f16::from_bits(1).to_f64(),
+            ),
             SampleType::Float32 => (f32::EPSILON as f64, f32::from_bits(1) as f64),
             _ => (f64::EPSILON, f64::from_bits(1)),
         };
         let mut edges: Vec<f64> = Vec::with_capacity(self.centers.len() + 1);
         let mut prev_width: Option<f64> = None;
-        for (i, (&center, &[a, b])) in self.centers.iter().zip(bounds.as_chunks::<2>().0).enumerate() {
+        for (i, (&center, &[a, b])) in self
+            .centers
+            .iter()
+            .zip(bounds.as_chunks::<2>().0)
+            .enumerate()
+        {
             let (lo, hi) = (a.min(b), a.max(b));
             let width = hi - lo;
             let (start, end) = if self.ascending { (lo, hi) } else { (hi, lo) };
@@ -139,7 +173,9 @@ impl RectilinearAxis {
                 return Err(ZarrError::IrregularGrid {
                     dim: dim.into(),
                     index: i,
-                    detail: format!("invalid or non-contiguous CF bounds [{a}, {b}] for center {center}"),
+                    detail: format!(
+                        "invalid or non-contiguous CF bounds [{a}, {b}] for center {center}"
+                    ),
                 });
             }
             if i == 0 {
@@ -158,7 +194,11 @@ impl RectilinearAxis {
 
     /// Shift all coordinate centers and edges uniformly by `delta`.
     pub fn shift(&mut self, delta: f64) {
-        for v in self.centers.iter_mut().chain(self.edges.iter_mut().flatten()) {
+        for v in self
+            .centers
+            .iter_mut()
+            .chain(self.edges.iter_mut().flatten())
+        {
             *v += delta;
         }
         self.edge_lo += delta;
@@ -189,13 +229,18 @@ impl RectilinearAxis {
         if let Some(edges) = &self.edges {
             let i = (pos.floor() as usize).min(n - 1);
             let t = pos - i as f64 - 0.5;
-            let half = if t < 0.0 { self.centers[i] - edges[i] } else { edges[i + 1] - self.centers[i] };
+            let half = if t < 0.0 {
+                self.centers[i] - edges[i]
+            } else {
+                edges[i + 1] - self.centers[i]
+            };
             return self.centers[i] + 2.0 * t * half;
         }
         if pos <= 0.5 {
             self.centers[0] + (pos - 0.5) * (self.centers[1] - self.centers[0])
         } else if pos >= (n as f64) - 0.5 {
-            self.centers[n - 1] + (pos - ((n as f64) - 0.5)) * (self.centers[n - 1] - self.centers[n - 2])
+            self.centers[n - 1]
+                + (pos - ((n as f64) - 0.5)) * (self.centers[n - 1] - self.centers[n - 2])
         } else {
             let i = ((pos - 0.5).floor() as usize).min(n - 2);
             let t = (pos - 0.5) - (i as f64);
@@ -209,9 +254,16 @@ impl RectilinearAxis {
         let n = self.centers.len();
         if let Some(edges) = &self.edges {
             let precedes = |x| if self.ascending { x <= val } else { x >= val };
-            let i = edges.partition_point(|&x| precedes(x)).saturating_sub(1).min(n - 1);
+            let i = edges
+                .partition_point(|&x| precedes(x))
+                .saturating_sub(1)
+                .min(n - 1);
             let center = self.centers[i];
-            let half = if precedes(center) { edges[i + 1] - center } else { center - edges[i] };
+            let half = if precedes(center) {
+                edges[i + 1] - center
+            } else {
+                center - edges[i]
+            };
             if half == 0.0 {
                 return i as f64 + (val - edges[i]) / (edges[i + 1] - edges[i]);
             }
@@ -345,7 +397,10 @@ impl ZarrGeo {
             ZarrGrid::Regular(aff) => self.crs.model.lon_domain(aff, self.width),
             ZarrGrid::Rectilinear1D(rect) => {
                 if !self.crs.model.is_geographic()
-                    && !matches!(self.crs.model.projection(), cogzilla_proj::Projection::RotatedPole(_))
+                    && !matches!(
+                        self.crs.model.projection(),
+                        cogzilla_proj::Projection::RotatedPole(_)
+                    )
                 {
                     return LonDomain::Unwrapped;
                 }
@@ -457,9 +512,18 @@ impl ZarrGeo {
                 .into_iter()
                 .filter_map(|x| {
                     let (a, b) = (x.max(lo), (x + width).min(hi));
-                    (a < b).then(|| self.cover_unwrapped(a, min_y, b, max_y)).flatten()
+                    (a < b)
+                        .then(|| self.cover_unwrapped(a, min_y, b, max_y))
+                        .flatten()
                 })
-                .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
+                .reduce(|a, b| {
+                    [
+                        a[0].min(b[0]),
+                        a[1].min(b[1]),
+                        a[2].max(b[2]),
+                        a[3].max(b[3]),
+                    ]
+                });
         }
         let domain = self.lon_domain();
         self.cover_unwrapped(domain.wrap(min_x), min_y, domain.wrap(max_x), max_y)
@@ -523,20 +587,32 @@ impl ZarrGeo {
         }
         let cx = (self.width as f64) * 0.5;
         let cy = (self.height as f64) * 0.5;
-        self.crs.model.ground_resolution_m(
-            self.pixel_to_crs(cx, cy),
-            self.pixel_to_crs(cx + 1.0, cy),
-            self.pixel_to_crs(cx, cy + 1.0),
-        ).unwrap_or(0.0)
+        self.crs
+            .model
+            .ground_resolution_m(
+                self.pixel_to_crs(cx, cy),
+                self.pixel_to_crs(cx + 1.0, cy),
+                self.pixel_to_crs(cx, cy + 1.0),
+            )
+            .unwrap_or(0.0)
     }
 
     /// Outer WGS84 geographic bounding box `[min_lon, min_lat, max_lon, max_lat]`.
     pub fn wgs84_bounds(&self) -> [f64; 4] {
-        if self.crs.model.is_wgs84_degrees() && self.native_x_span().is_some_and(|(lo, hi)| hi - lo >= 360.0 - 1e-6) {
+        if self.crs.model.is_wgs84_degrees()
+            && self
+                .native_x_span()
+                .is_some_and(|(lo, hi)| hi - lo >= 360.0 - 1e-6)
+        {
             return [-180.0, self.bounds[1], 180.0, self.bounds[3]];
         }
         match &self.grid {
-            ZarrGrid::Regular(aff) => self.crs.model.wgs84_bounds(aff, None, self.width, self.height).to_unwrapped_bounds().to_array(),
+            ZarrGrid::Regular(aff) => self
+                .crs
+                .model
+                .wgs84_bounds(aff, None, self.width, self.height)
+                .to_unwrapped_bounds()
+                .to_array(),
             ZarrGrid::Rectilinear1D(_) if self.crs.model.is_wgs84_degrees() => self.bounds,
             ZarrGrid::Rectilinear1D(_) => self.sample_edge_wgs84_bounds(),
             ZarrGrid::Curvilinear2D(curv) => curv.wgs84_bounds(&self.crs.model),
@@ -573,10 +649,26 @@ impl ZarrGeo {
                 }
             }
         };
-        visit_edge((0..=steps).map(|i| (i as f64 / steps as f64 * w, 0.0)).collect());
-        visit_edge((0..=steps).map(|i| (i as f64 / steps as f64 * w, h)).collect());
-        visit_edge((0..=steps).map(|i| (0.0, i as f64 / steps as f64 * h)).collect());
-        visit_edge((0..=steps).map(|i| (w, i as f64 / steps as f64 * h)).collect());
+        visit_edge(
+            (0..=steps)
+                .map(|i| (i as f64 / steps as f64 * w, 0.0))
+                .collect(),
+        );
+        visit_edge(
+            (0..=steps)
+                .map(|i| (i as f64 / steps as f64 * w, h))
+                .collect(),
+        );
+        visit_edge(
+            (0..=steps)
+                .map(|i| (0.0, i as f64 / steps as f64 * h))
+                .collect(),
+        );
+        visit_edge(
+            (0..=steps)
+                .map(|i| (w, i as f64 / steps as f64 * h))
+                .collect(),
+        );
         if !min_lon.is_finite() || !min_lat.is_finite() {
             return [
                 -180.0,
@@ -611,7 +703,10 @@ pub async fn resolve_geo_with_caps(
     caps: &ZarrCaps,
 ) -> Result<ZarrGeo, ZarrError> {
     let dims = arrange_dims(meta)?;
-    let (h, w) = (meta.shape[dims.y_axis] as usize, meta.shape[dims.x_axis] as usize);
+    let (h, w) = (
+        meta.shape[dims.y_axis] as usize,
+        meta.shape[dims.x_axis] as usize,
+    );
 
     if let Some(geo) = try_resolve_spatial_convention_geo(group, meta, &dims, h, w)? {
         return Ok(geo);
@@ -629,12 +724,16 @@ pub async fn resolve_geo_with_caps(
         .and_then(|a| a.attributes.get("units"))
         .and_then(serde_json::Value::as_str);
     let (crs, crs_defaulted) = resolve_crs_with_units_inner(group, meta, x_units, y_units)?;
-    let y_meta = group.array(&y_name).ok_or_else(|| ZarrError::InvalidSelection {
-        detail: format!("Y coordinate array {y_name:?} not found in group"),
-    })?;
-    let x_meta = group.array(&x_name).ok_or_else(|| ZarrError::InvalidSelection {
-        detail: format!("X coordinate array {x_name:?} not found in group"),
-    })?;
+    let y_meta = group
+        .array(&y_name)
+        .ok_or_else(|| ZarrError::InvalidSelection {
+            detail: format!("Y coordinate array {y_name:?} not found in group"),
+        })?;
+    let x_meta = group
+        .array(&x_name)
+        .ok_or_else(|| ZarrError::InvalidSelection {
+            detail: format!("X coordinate array {x_name:?} not found in group"),
+        })?;
 
     if y_meta.rank() == 1 && x_meta.rank() == 1 {
         let (y_vals, x_vals) = futures_util::future::try_join(
@@ -668,8 +767,18 @@ pub async fn resolve_geo_with_caps(
         .await?;
         return derive_1d_geo(
             crs,
-            AxisCoordinates { name: x_name, centers: &x_vals, dtype: x_meta.dtype, bounds: x_bounds },
-            AxisCoordinates { name: y_name, centers: &y_vals, dtype: y_meta.dtype, bounds: y_bounds },
+            AxisCoordinates {
+                name: x_name,
+                centers: &x_vals,
+                dtype: x_meta.dtype,
+                bounds: x_bounds,
+            },
+            AxisCoordinates {
+                name: y_name,
+                centers: &y_vals,
+                dtype: y_meta.dtype,
+                bounds: y_bounds,
+            },
         );
     }
 
@@ -706,13 +815,7 @@ pub async fn resolve_geo_with_caps(
 
         let is_geo = crs.model.is_geographic();
         let grid = Arc::new(CurvilinearGrid2D::new(
-            &x_name,
-            &y_name,
-            w as u32,
-            h as u32,
-            xs,
-            ys,
-            is_geo,
+            &x_name, &y_name, w as u32, h as u32, xs, ys, is_geo,
         )?);
         let bounds = grid.bounds;
         let lon_0_360 = grid.lon_0_360;
@@ -780,7 +883,9 @@ fn try_resolve_spatial_convention_geo(
             "spatial:crs",
             "crs",
         ];
-        if VAR_CRS_KEYS.iter().any(|k| meta.attributes.contains_key(*k))
+        if VAR_CRS_KEYS
+            .iter()
+            .any(|k| meta.attributes.contains_key(*k))
             || !attrs.contains_key("spatial:shape")
         {
             return Ok(None);
@@ -829,10 +934,7 @@ fn try_resolve_spatial_convention_geo(
         let Some(sh) = sh_val.as_array() else {
             return Ok(None);
         };
-        if sh.len() != 2
-            || sh[0].as_u64() != Some(h as u64)
-            || sh[1].as_u64() != Some(w as u64)
-        {
+        if sh.len() != 2 || sh[0].as_u64() != Some(h as u64) || sh[1].as_u64() != Some(w as u64) {
             return Ok(None);
         }
     }
@@ -895,10 +997,18 @@ fn try_resolve_spatial_convention_geo(
 
     let mut lon_0_360 = false;
     let mut lon_wrap_shift = 0u32;
-    if crs.model.is_geographic() || matches!(crs.model.projection(), cogzilla_proj::Projection::RotatedPole(_)) {
+    if crs.model.is_geographic()
+        || matches!(
+            crs.model.projection(),
+            cogzilla_proj::Projection::RotatedPole(_)
+        )
+    {
         let x_min = x_first.min(x_last);
         let x_max = x_first.max(x_last);
-        let max_allowed = if matches!(crs.model.projection(), cogzilla_proj::Projection::RotatedPole(_)) {
+        let max_allowed = if matches!(
+            crs.model.projection(),
+            cogzilla_proj::Projection::RotatedPole(_)
+        ) {
             540.0
         } else {
             360.0 + a.abs()
@@ -924,9 +1034,19 @@ fn try_resolve_spatial_convention_geo(
         }
     }
 
-    let affine = Affine2D { a, b: 0.0, c: x_origin, d: 0.0, e, f: y_origin };
+    let affine = Affine2D {
+        a,
+        b: 0.0,
+        c: x_origin,
+        d: 0.0,
+        e,
+        f: y_origin,
+    };
     let bounds = if lon_0_360 && lon_wrap_shift > 0 {
-        crs.model.wgs84_bounds(&affine, None, width, height).to_unwrapped_bounds().to_array()
+        crs.model
+            .wgs84_bounds(&affine, None, width, height)
+            .to_unwrapped_bounds()
+            .to_array()
     } else {
         let (x0, y0) = affine.forward(0.0, 0.0);
         let (x1, y1) = affine.forward(w as f64, h as f64);
@@ -987,7 +1107,12 @@ pub fn derive_regular_geo(
     y_dim: String,
     y_vals: &[f64],
 ) -> Result<ZarrGeo, ZarrError> {
-    let axis = |name, centers| AxisCoordinates { name, centers, dtype: SampleType::Float64, bounds: None };
+    let axis = |name, centers| AxisCoordinates {
+        name,
+        centers,
+        dtype: SampleType::Float64,
+        bounds: None,
+    };
     derive_1d_geo(crs, axis(x_dim, x_vals), axis(y_dim, y_vals))
 }
 
@@ -1017,13 +1142,19 @@ impl AxisCoordinates<'_> {
     fn rectilinear(&self) -> Result<RectilinearAxis, ZarrError> {
         let axis = RectilinearAxis::from_centers(&self.name, self.centers)?;
         match &self.bounds {
-            Some((bounds, bounds_dtype)) => axis.with_bounds_with_dtype(&self.name, bounds, *bounds_dtype),
+            Some((bounds, bounds_dtype)) => {
+                axis.with_bounds_with_dtype(&self.name, bounds, *bounds_dtype)
+            }
             None => Ok(axis),
         }
     }
 }
 
-fn derive_1d_geo(crs: ZarrCrs, x: AxisCoordinates<'_>, y: AxisCoordinates<'_>) -> Result<ZarrGeo, ZarrError> {
+fn derive_1d_geo(
+    crs: ZarrCrs,
+    x: AxisCoordinates<'_>,
+    y: AxisCoordinates<'_>,
+) -> Result<ZarrGeo, ZarrError> {
     if let (Some(dx), Some(dy)) = (x.affine_step(), y.affine_step()) {
         let (x_vals, y_vals) = (x.centers, y.centers);
         let w = x_vals.len() as f64;
@@ -1033,10 +1164,26 @@ fn derive_1d_geo(crs: ZarrCrs, x: AxisCoordinates<'_>, y: AxisCoordinates<'_>) -
 
         let mut lon_0_360 = false;
         let mut lon_wrap_shift = 0u32;
-        if crs.model.is_geographic() || matches!(crs.model.projection(), cogzilla_proj::Projection::RotatedPole(_)) {
-            let x_min = x_vals.first().copied().unwrap_or(0.0).min(x_vals.last().copied().unwrap_or(0.0));
-            let x_max = x_vals.first().copied().unwrap_or(0.0).max(x_vals.last().copied().unwrap_or(0.0));
-            let max_allowed = if matches!(crs.model.projection(), cogzilla_proj::Projection::RotatedPole(_)) {
+        if crs.model.is_geographic()
+            || matches!(
+                crs.model.projection(),
+                cogzilla_proj::Projection::RotatedPole(_)
+            )
+        {
+            let x_min = x_vals
+                .first()
+                .copied()
+                .unwrap_or(0.0)
+                .min(x_vals.last().copied().unwrap_or(0.0));
+            let x_max = x_vals
+                .first()
+                .copied()
+                .unwrap_or(0.0)
+                .max(x_vals.last().copied().unwrap_or(0.0));
+            let max_allowed = if matches!(
+                crs.model.projection(),
+                cogzilla_proj::Projection::RotatedPole(_)
+            ) {
                 540.0
             } else {
                 360.0 + dx.abs()
@@ -1065,7 +1212,10 @@ fn derive_1d_geo(crs: ZarrCrs, x: AxisCoordinates<'_>, y: AxisCoordinates<'_>) -
         };
 
         let bounds = if lon_0_360 && lon_wrap_shift > 0 {
-            crs.model.wgs84_bounds(&affine, None, x_vals.len() as u32, y_vals.len() as u32).to_unwrapped_bounds().to_array()
+            crs.model
+                .wgs84_bounds(&affine, None, x_vals.len() as u32, y_vals.len() as u32)
+                .to_unwrapped_bounds()
+                .to_array()
         } else {
             let (x0, y0) = affine.forward(0.0, 0.0);
             let (x1, y1) = affine.forward(w, h);
@@ -1092,13 +1242,32 @@ fn derive_1d_geo(crs: ZarrCrs, x: AxisCoordinates<'_>, y: AxisCoordinates<'_>) -
     let y_axis = y.rectilinear()?;
     let mut lon_0_360 = false;
     let mut lon_wrap_shift = 0u32;
-    if crs.model.is_geographic() || matches!(crs.model.projection(), cogzilla_proj::Projection::RotatedPole(_)) {
-        let x_min = x_axis.centers.first().copied().unwrap_or(0.0).min(x_axis.centers.last().copied().unwrap_or(0.0));
-        let x_max = x_axis.centers.first().copied().unwrap_or(0.0).max(x_axis.centers.last().copied().unwrap_or(0.0));
-        let end_step = (x_axis.centers[1] - x_axis.centers[0])
-            .abs()
-            .max((x_axis.centers[x_axis.centers.len() - 1] - x_axis.centers[x_axis.centers.len() - 2]).abs());
-        let max_allowed = if matches!(crs.model.projection(), cogzilla_proj::Projection::RotatedPole(_)) {
+    if crs.model.is_geographic()
+        || matches!(
+            crs.model.projection(),
+            cogzilla_proj::Projection::RotatedPole(_)
+        )
+    {
+        let x_min = x_axis
+            .centers
+            .first()
+            .copied()
+            .unwrap_or(0.0)
+            .min(x_axis.centers.last().copied().unwrap_or(0.0));
+        let x_max = x_axis
+            .centers
+            .first()
+            .copied()
+            .unwrap_or(0.0)
+            .max(x_axis.centers.last().copied().unwrap_or(0.0));
+        let end_step = (x_axis.centers[1] - x_axis.centers[0]).abs().max(
+            (x_axis.centers[x_axis.centers.len() - 1] - x_axis.centers[x_axis.centers.len() - 2])
+                .abs(),
+        );
+        let max_allowed = if matches!(
+            crs.model.projection(),
+            cogzilla_proj::Projection::RotatedPole(_)
+        ) {
             540.0
         } else {
             360.0 + end_step
@@ -1115,17 +1284,26 @@ fn derive_1d_geo(crs: ZarrCrs, x: AxisCoordinates<'_>, y: AxisCoordinates<'_>) -
         }
     }
 
-    let bounds = if crs.model.is_wgs84_degrees() && x_axis.max_val - x_axis.min_val >= 360.0 - 1e-6 {
+    let bounds = if crs.model.is_wgs84_degrees() && x_axis.max_val - x_axis.min_val >= 360.0 - 1e-6
+    {
         [-180.0, y_axis.min_val, 180.0, y_axis.max_val]
     } else {
-        [x_axis.min_val, y_axis.min_val, x_axis.max_val, y_axis.max_val]
+        [
+            x_axis.min_val,
+            y_axis.min_val,
+            x_axis.max_val,
+            y_axis.max_val,
+        ]
     };
     let width = x_axis.centers.len() as u32;
     let height = y_axis.centers.len() as u32;
 
     Ok(ZarrGeo {
         crs,
-        grid: ZarrGrid::Rectilinear1D(RectilinearGrid { x: x_axis, y: y_axis }),
+        grid: ZarrGrid::Rectilinear1D(RectilinearGrid {
+            x: x_axis,
+            y: y_axis,
+        }),
         width,
         height,
         bounds,
@@ -1145,18 +1323,25 @@ async fn read_axis_bounds(
     let Some(attr) = meta.attributes.get("bounds") else {
         return Ok(None);
     };
-    let name = attr
-        .as_str()
-        .ok_or_else(|| ZarrError::InvalidSelection { detail: "bounds attribute must name an array".into() })?;
+    let name = attr.as_str().ok_or_else(|| ZarrError::InvalidSelection {
+        detail: "bounds attribute must name an array".into(),
+    })?;
     let bounds = group
         .array(name)
-        .ok_or_else(|| ZarrError::InvalidSelection { detail: format!("missing bounds array {name:?}") })?;
+        .ok_or_else(|| ZarrError::InvalidSelection {
+            detail: format!("missing bounds array {name:?}"),
+        })?;
     if bounds.shape != [meta.shape[0], 2] {
         return Err(ZarrError::InvalidSelection {
-            detail: format!("expected {name} bounds shape [{}, 2], got {:?}", meta.shape[0], bounds.shape),
+            detail: format!(
+                "expected {name} bounds shape [{}, 2], got {:?}",
+                meta.shape[0], bounds.shape
+            ),
         });
     }
-    let bytes = usize::try_from(meta.shape[0]).unwrap_or(usize::MAX).saturating_mul(16);
+    let bytes = usize::try_from(meta.shape[0])
+        .unwrap_or(usize::MAX)
+        .saturating_mul(16);
     if bytes > caps.max_curvilinear_coord_bytes {
         return Err(ZarrError::CapExceeded {
             kind: "coordinate bounds bytes",
@@ -1165,8 +1350,16 @@ async fn read_axis_bounds(
         });
     }
     // CF bounds use (coordinate, vertex), including when the coordinate is X.
-    let dims = ArrangedDims { rank: 2, y_axis: 0, x_axis: 1, y_name: None, x_name: None, non_spatial: vec![] };
-    let values = read_coord_2d_with_dims(store, &group.child_prefix(name), bounds, &dims, caps).await?;
+    let dims = ArrangedDims {
+        rank: 2,
+        y_axis: 0,
+        x_axis: 1,
+        y_name: None,
+        x_name: None,
+        non_spatial: vec![],
+    };
+    let values =
+        read_coord_2d_with_dims(store, &group.child_prefix(name), bounds, &dims, caps).await?;
     Ok(Some((values, bounds.dtype)))
 }
 
@@ -1207,7 +1400,10 @@ fn check_regular_axis_with_dtype(
         return Err(ZarrError::IrregularGrid {
             dim: dim.to_string(),
             index: 1,
-            detail: format!("zero or invalid initial spacing ({} -> {})", vals[0], vals[1]),
+            detail: format!(
+                "zero or invalid initial spacing ({} -> {})",
+                vals[0], vals[1]
+            ),
         });
     }
     let max_abs = vals.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
@@ -1272,7 +1468,9 @@ pub async fn read_coord_1d_values_with_caps(
     }
     let len_u64 = meta.shape[0];
     let sharding = crate::ShardingConfig::from_meta(meta)?;
-    let chunk_u64 = sharding.as_ref().map_or(meta.chunk_shape[0], |cfg| cfg.inner_chunk_shape[0]);
+    let chunk_u64 = sharding
+        .as_ref()
+        .map_or(meta.chunk_shape[0], |cfg| cfg.inner_chunk_shape[0]);
     if chunk_u64 == 0 {
         return Err(ZarrError::InvalidSelection {
             detail: "1D coordinate array has chunk_shape 0".into(),
@@ -1338,7 +1536,11 @@ pub async fn read_coord_1d_values_with_caps(
     let keys: Vec<_> = (0..n_chunks)
         .map(|ci| {
             let key = meta.chunk_key(&[ci as u64]);
-            if prefix.is_empty() { key } else { format!("{prefix}/{key}") }
+            if prefix.is_empty() {
+                key
+            } else {
+                format!("{prefix}/{key}")
+            }
         })
         .collect();
     let batch_size =
@@ -1435,7 +1637,11 @@ fn coord_buffer<T>(len: usize, caps: &ZarrCaps) -> Result<Vec<T>, ZarrError> {
     Ok(out)
 }
 
-fn decode_coord_cf(meta: &ArrayMeta, mut out: CoordValues, caps: &ZarrCaps) -> Result<CoordValues, ZarrError> {
+fn decode_coord_cf(
+    meta: &ArrayMeta,
+    mut out: CoordValues,
+    caps: &ZarrCaps,
+) -> Result<CoordValues, ZarrError> {
     use crate::ZarrWindowData;
     use crate::array::{CfPacking, cf_validity};
     use crate::validity::PackedValidity as P;
@@ -1456,12 +1662,17 @@ fn decode_coord_cf(meta: &ArrayMeta, mut out: CoordValues, caps: &ZarrCaps) -> R
                     P::I32(r) => r.accepts(*v as i32),
                     P::F16(r) | P::F32(r) => r.accepts(*v as f32),
                     P::F64(r) => r.accepts(*v),
-                    _ => unreachable!("numeric coordinate buffer contains only narrow integers or reals"),
+                    _ => unreachable!(
+                        "numeric coordinate buffer contains only narrow integers or reals"
+                    ),
                 };
                 if !valid {
                     *v = f64::NAN;
                 } else if let Some(p) = packing {
-                    *v = if matches!(meta.dtype, SampleType::Float16 | SampleType::Float32 | SampleType::Float64) {
+                    *v = if matches!(
+                        meta.dtype,
+                        SampleType::Float16 | SampleType::Float32 | SampleType::Float64
+                    ) {
                         p.unpack(*v)
                     } else {
                         p.unpack_int(*v as i128)
@@ -1488,15 +1699,23 @@ fn integer_axis<T: Into<i128>>(
     native: impl FnOnce(Vec<T>) -> CoordValues,
 ) -> Result<CoordValues, ZarrError> {
     if let Some(p) = packing {
-        let values =
-            values.into_iter().zip(valid).map(|(n, ok)| if ok { p.unpack_int(n.into()) } else { f64::NAN }).collect();
+        let values = values
+            .into_iter()
+            .zip(valid)
+            .map(|(n, ok)| if ok { p.unpack_int(n.into()) } else { f64::NAN })
+            .collect();
         return Ok(CoordValues::Numeric(values));
     }
     if valid.iter().all(|&ok| ok) {
         return Ok(native(values));
     }
     let mut masked = coord_buffer(values.len(), caps)?;
-    masked.extend(values.into_iter().zip(valid).map(|(n, ok)| ok.then(|| n.into())));
+    masked.extend(
+        values
+            .into_iter()
+            .zip(valid)
+            .map(|(n, ok)| ok.then(|| n.into())),
+    );
     Ok(CoordValues::MaskedInteger(masked))
 }
 
@@ -1520,7 +1739,9 @@ pub async fn read_coord_1d_with_caps(
         CoordValues::Numeric(v) => Ok(v),
         CoordValues::Int64(v) => Ok(v.into_iter().map(|x| x as f64).collect()),
         CoordValues::Uint64(v) => Ok(v.into_iter().map(|x| x as f64).collect()),
-        v => v.to_f64_vec().ok_or_else(|| ZarrError::UnsupportedSampleType(meta.dtype_label())),
+        v => v
+            .to_f64_vec()
+            .ok_or_else(|| ZarrError::UnsupportedSampleType(meta.dtype_label())),
     }
 }
 
@@ -1564,14 +1785,22 @@ async fn read_coord_2d_with_dims(
 ) -> Result<Vec<f64>, ZarrError> {
     use crate::array::{CfPacking, cf_validity, read_window_data, scale_window_to_f64};
     let extent = |axis: usize| {
-        u32::try_from(meta.shape[axis])
-            .map_err(|_| ZarrError::InvalidSelection { detail: format!("coordinate axis {axis} exceeds u32") })
+        u32::try_from(meta.shape[axis]).map_err(|_| ZarrError::InvalidSelection {
+            detail: format!("coordinate axis {axis} exceeds u32"),
+        })
     };
-    let window = cogzilla_raster::PixelWindow::new(0..extent(dims.x_axis)?, 0..extent(dims.y_axis)?)
-        .ok_or_else(|| ZarrError::InvalidSelection { detail: "empty coordinate plane".into() })?;
+    let window =
+        cogzilla_raster::PixelWindow::new(0..extent(dims.x_axis)?, 0..extent(dims.y_axis)?)
+            .ok_or_else(|| ZarrError::InvalidSelection {
+                detail: "empty coordinate plane".into(),
+            })?;
     let data = read_window_data(store, array_prefix, meta, dims, &[], caps, &window).await?;
     let valid = cf_validity(meta, &data);
-    Ok(scale_window_to_f64(&data, &valid, CfPacking::from_meta(meta).unwrap_or(CfPacking::IDENTITY)))
+    Ok(scale_window_to_f64(
+        &data,
+        &valid,
+        CfPacking::from_meta(meta).unwrap_or(CfPacking::IDENTITY),
+    ))
 }
 
 fn resolve_2d_coord_dims(
@@ -1585,7 +1814,10 @@ fn resolve_2d_coord_dims(
         return Err(ZarrError::IrregularGrid {
             dim: coord_name.to_string(),
             index: 0,
-            detail: format!("expected 2D coordinate array, got rank {}", coord_meta.rank()),
+            detail: format!(
+                "expected 2D coordinate array, got rank {}",
+                coord_meta.rank()
+            ),
         });
     }
     let (s0, s1) = (coord_meta.shape[0] as usize, coord_meta.shape[1] as usize);
@@ -1620,7 +1852,10 @@ fn resolve_2d_coord_dims(
             ),
         });
     }
-    let dn = coord_meta.dimension_names.clone().unwrap_or_else(|| vec![None, None]);
+    let dn = coord_meta
+        .dimension_names
+        .clone()
+        .unwrap_or_else(|| vec![None, None]);
     Ok(ArrangedDims {
         rank: 2,
         y_axis,
@@ -1644,15 +1879,31 @@ fn push_native_chunks<const N: usize>(
 fn append_native_as_f64(bytes: &[u8], dtype: SampleType, count: usize, out: &mut Vec<f64>) {
     match dtype {
         SampleType::Float64 => push_native_chunks::<8>(bytes, count, out, f64::from_ne_bytes),
-        SampleType::Float32 => push_native_chunks::<4>(bytes, count, out, |c| f32::from_ne_bytes(c) as f64),
-        SampleType::Int64 => push_native_chunks::<8>(bytes, count, out, |c| i64::from_ne_bytes(c) as f64),
-        SampleType::Uint64 => push_native_chunks::<8>(bytes, count, out, |c| u64::from_ne_bytes(c) as f64),
-        SampleType::Int32 => push_native_chunks::<4>(bytes, count, out, |c| i32::from_ne_bytes(c) as f64),
-        SampleType::Uint32 => push_native_chunks::<4>(bytes, count, out, |c| u32::from_ne_bytes(c) as f64),
-        SampleType::Int16 => push_native_chunks::<2>(bytes, count, out, |c| i16::from_ne_bytes(c) as f64),
-        SampleType::Uint16 => push_native_chunks::<2>(bytes, count, out, |c| u16::from_ne_bytes(c) as f64),
+        SampleType::Float32 => {
+            push_native_chunks::<4>(bytes, count, out, |c| f32::from_ne_bytes(c) as f64)
+        }
+        SampleType::Int64 => {
+            push_native_chunks::<8>(bytes, count, out, |c| i64::from_ne_bytes(c) as f64)
+        }
+        SampleType::Uint64 => {
+            push_native_chunks::<8>(bytes, count, out, |c| u64::from_ne_bytes(c) as f64)
+        }
+        SampleType::Int32 => {
+            push_native_chunks::<4>(bytes, count, out, |c| i32::from_ne_bytes(c) as f64)
+        }
+        SampleType::Uint32 => {
+            push_native_chunks::<4>(bytes, count, out, |c| u32::from_ne_bytes(c) as f64)
+        }
+        SampleType::Int16 => {
+            push_native_chunks::<2>(bytes, count, out, |c| i16::from_ne_bytes(c) as f64)
+        }
+        SampleType::Uint16 => {
+            push_native_chunks::<2>(bytes, count, out, |c| u16::from_ne_bytes(c) as f64)
+        }
         SampleType::Int8 => out.extend(bytes[..count].iter().map(|&b| (b as i8) as f64)),
-        SampleType::Uint8 | SampleType::Bool => out.extend(bytes[..count].iter().map(|&b| b as f64)),
+        SampleType::Uint8 | SampleType::Bool => {
+            out.extend(bytes[..count].iter().map(|&b| b as f64))
+        }
         SampleType::Float16 => push_native_chunks::<2>(bytes, count, out, |c| {
             half::f16::from_bits(u16::from_ne_bytes(c)).to_f64()
         }),
@@ -1759,7 +2010,10 @@ fn fallback_coord_pair(
     matches: impl Fn(&ArrayMeta) -> bool,
 ) -> Option<(String, String)> {
     let find = |names: &[&str]| {
-        names.iter().find(|&&n| group.array(n).is_some_and(&matches)).map(|&n| n.to_owned())
+        names
+            .iter()
+            .find(|&&n| group.array(n).is_some_and(&matches))
+            .map(|&n| n.to_owned())
     };
     Some((find(Y_NAMES)?, find(X_NAMES)?))
 }
@@ -1788,7 +2042,9 @@ fn discover_xy_coord_names(
                     || dims.y_name.as_deref() == Some(d.as_str())
             })
         });
-        if arr.rank() >= 3 && (role.is_some() || spans_spatial_dims || arr.dimension_names.is_none()) {
+        if arr.rank() >= 3
+            && (role.is_some() || spans_spatial_dims || arr.dimension_names.is_none())
+        {
             return Err(ZarrError::IrregularGrid {
                 dim: name.clone(),
                 index: 0,
@@ -1812,7 +2068,9 @@ fn discover_xy_coord_names(
                 }
                 None => {}
             }
-        } else if arr.rank() == 1 && let Some(role) = role {
+        } else if arr.rank() == 1
+            && let Some(role) = role
+        {
             attr_1d.record(role, name);
         }
     }

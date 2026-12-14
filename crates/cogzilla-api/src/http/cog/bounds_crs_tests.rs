@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
 use cogzilla_tiler::CrsModel;
 use cogzilla_tiler::SampleType;
-use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 
@@ -39,9 +39,21 @@ async fn cog_bounds_and_info_return_exact_native_bounds_for_native_crs() {
     let pid = std::process::id();
 
     let cases: &[(u16, [f64; 4], u16)] = &[
-        (3035, [4_000_000.0, 2_800_000.0, 4_100_000.0, 2_900_000.0], 3857),
-        (2193, [1_700_000.0, 5_400_000.0, 1_800_000.0, 5_500_000.0], 3857),
-        (26711, [400_000.0, 3_700_000.0, 500_000.0, 3_800_000.0], 3857),
+        (
+            3035,
+            [4_000_000.0, 2_800_000.0, 4_100_000.0, 2_900_000.0],
+            3857,
+        ),
+        (
+            2193,
+            [1_700_000.0, 5_400_000.0, 1_800_000.0, 5_500_000.0],
+            3857,
+        ),
+        (
+            26711,
+            [400_000.0, 3_700_000.0, 500_000.0, 3_800_000.0],
+            3857,
+        ),
     ];
 
     for &(epsg, native_bounds, other_epsg) in cases {
@@ -76,8 +88,11 @@ async fn cog_bounds_and_info_return_exact_native_bounds_for_native_crs() {
         );
 
         // 3. /cog/info.geojson?crs=EPSG:{epsg} returns exact native bounds in properties.
-        let gj_native =
-            get_json(&engine, &format!("/cog/info.geojson?url={url}&crs=EPSG:{epsg}")).await;
+        let gj_native = get_json(
+            &engine,
+            &format!("/cog/info.geojson?url={url}&crs=EPSG:{epsg}"),
+        )
+        .await;
         assert_eq!(
             json_bounds(&gj_native["properties"]["bounds"]),
             native_bounds,
@@ -89,12 +104,20 @@ async fn cog_bounds_and_info_return_exact_native_bounds_for_native_crs() {
         );
 
         // 4. /cog/bounds?crs=EPSG:{other_epsg} transforms native footprint directly.
-        let b_other =
-            get_json(&engine, &format!("/cog/bounds?url={url}&crs=EPSG:{other_epsg}")).await;
+        let b_other = get_json(
+            &engine,
+            &format!("/cog/bounds?url={url}&crs=EPSG:{other_epsg}"),
+        )
+        .await;
         let native_crs = CrsModel::from_epsg(u32::from(epsg)).unwrap();
         let other_crs = CrsModel::from_epsg(u32::from(other_epsg)).unwrap();
         let got_other = json_bounds(&b_other["bounds"]);
-        let want_other = native_crs.transformer_to(&other_crs).bounds(cogzilla_proj::Bounds::from_array(native_bounds)).ok().map(cogzilla_proj::Bounds::to_array).unwrap();
+        let want_other = native_crs
+            .transformer_to(&other_crs)
+            .bounds(cogzilla_proj::Bounds::from_array(native_bounds))
+            .ok()
+            .map(cogzilla_proj::Bounds::to_array)
+            .unwrap();
         for (g, w) in got_other.iter().zip(&want_other) {
             assert!(
                 (g - w).abs() <= 1e-9,
@@ -105,7 +128,10 @@ async fn cog_bounds_and_info_return_exact_native_bounds_for_native_crs() {
         // 5. /cog/bounds?crs=EPSG:4326 matches default /cog/bounds (WGS84).
         let b_default = get_json(&engine, &format!("/cog/bounds?url={url}")).await;
         let b_wgs84 = get_json(&engine, &format!("/cog/bounds?url={url}&crs=EPSG:4326")).await;
-        assert_eq!(json_bounds(&b_wgs84["bounds"]), json_bounds(&b_default["bounds"]));
+        assert_eq!(
+            json_bounds(&b_wgs84["bounds"]),
+            json_bounds(&b_default["bounds"])
+        );
 
         let _ = std::fs::remove_file(&tmp);
     }

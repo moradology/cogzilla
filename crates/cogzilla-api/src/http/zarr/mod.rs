@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_tiler::ZarrError;
 use cogzilla_tiler::ByteStore;
+use cogzilla_tiler::ZarrError;
 use cogzilla_tiler::zarr::ZarrCaches;
 use http_body_util::Full;
 use hyper::{Response, StatusCode};
@@ -37,7 +37,8 @@ pub(super) use self::routes::handle;
 
 /// Store adapter bridging local filesystem paths, remote URIs, and Kerchunk/Icechunk virtual
 /// stores into [`ZarrStore`] via [`cogzilla_tiler::zarr::ByteStoreZarrAdapter`] (#855).
-pub(crate) type ServerZarrStore = cogzilla_tiler::zarr::ByteStoreZarrAdapter<Arc<cogzilla_tiler::CogStore>>;
+pub(crate) type ServerZarrStore =
+    cogzilla_tiler::zarr::ByteStoreZarrAdapter<Arc<cogzilla_tiler::CogStore>>;
 
 /// Server-backed [`cogzilla_tiler::ZarrReader`] (`DatasetReader`) for `/zarr/*` routes (#869).
 pub(super) type ServerZarrReader = cogzilla_tiler::ZarrReader<Arc<cogzilla_tiler::CogStore>>;
@@ -69,22 +70,17 @@ pub(crate) fn classify_zarr_error(err: &ZarrError) -> super::HttpErrorClass {
         | ZarrError::UnsupportedCrs { .. }
         | ZarrError::CapExceeded { .. }
         | ZarrError::ChunkTooLarge { .. } => HttpErrorClass::ClientFault,
-        ZarrError::MissingChunk { .. }
-        | ZarrError::Codec { .. }
-        | ZarrError::Io { .. } => HttpErrorClass::UpstreamFault,
-        ZarrError::SourceChanged { .. }
-        | ZarrError::Work(cogzilla_tiler::WorkError::Busy { .. }) => {
-            HttpErrorClass::Internal
+        ZarrError::MissingChunk { .. } | ZarrError::Codec { .. } | ZarrError::Io { .. } => {
+            HttpErrorClass::UpstreamFault
         }
+        ZarrError::SourceChanged { .. }
+        | ZarrError::Work(cogzilla_tiler::WorkError::Busy { .. }) => HttpErrorClass::Internal,
         _ => HttpErrorClass::from_kind(err.kind()),
     }
 }
 
 pub(super) fn zarr_error_status(err: &ZarrError) -> StatusCode {
-    if matches!(
-        err,
-        ZarrError::Work(cogzilla_tiler::WorkError::Busy { .. })
-    ) {
+    if matches!(err, ZarrError::Work(cogzilla_tiler::WorkError::Busy { .. })) {
         return StatusCode::SERVICE_UNAVAILABLE;
     }
     classify_zarr_error(err).status()
@@ -154,7 +150,10 @@ fn redact_zarr_error_detail(err: &ZarrError) -> String {
 }
 
 pub(super) fn record_zarr_cap_refusal(caches: &ZarrCaches, err: &ZarrError) {
-    if matches!(err, ZarrError::CapExceeded { .. } | ZarrError::ChunkTooLarge { .. }) {
+    if matches!(
+        err,
+        ZarrError::CapExceeded { .. } | ZarrError::ChunkTooLarge { .. }
+    ) {
         caches.record_cap_refusal();
     }
 }
@@ -165,11 +164,12 @@ pub(super) fn zarr_error_to_response(err: &ZarrError) -> Response<Full<Bytes>> {
     }
     let detail = redact_zarr_error_detail(err);
     let body = serde_json::to_vec(&json!({ "detail": detail })).unwrap_or_default();
-    let mut resp = crate::http::request_helpers::plain_full_resp(zarr_error_status(err), Bytes::from(body), "application/json");
-    if matches!(
-        err,
-        ZarrError::Work(cogzilla_tiler::WorkError::Busy { .. })
-    ) {
+    let mut resp = crate::http::request_helpers::plain_full_resp(
+        zarr_error_status(err),
+        Bytes::from(body),
+        "application/json",
+    );
+    if matches!(err, ZarrError::Work(cogzilla_tiler::WorkError::Busy { .. })) {
         resp.headers_mut().insert(
             hyper::header::RETRY_AFTER,
             hyper::header::HeaderValue::from_static("1"),

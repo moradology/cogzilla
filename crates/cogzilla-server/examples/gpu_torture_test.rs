@@ -14,14 +14,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_io::CogStore;
+use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::{ColormapName, DemAlgorithm, OutputFormat, ResampleMode};
-use cogzilla_tiler::ExprProgram;
 use cogzilla_proj::TileCoord;
 use cogzilla_server::engine::{RenderStyle, TileEngine, TileRequest};
 use cogzilla_server::stats::{PolygonMask, StatsOptions};
-use cogzilla_tiler::bbox::{BboxRenderRequest, BboxStatsRequest, render_bbox_with_request, render_wgs84_bbox_stats_style_with_ortho};
+use cogzilla_tiler::ExprProgram;
+use cogzilla_tiler::bbox::{
+    BboxRenderRequest, BboxStatsRequest, render_bbox_with_request,
+    render_wgs84_bbox_stats_style_with_ortho,
+};
 use cogzilla_tiler::ortho::OrthoOptions;
 use cogzilla_tiler::zonal_ext::compute_native_exact_polygon_stats;
 
@@ -136,7 +139,9 @@ async fn main() {
     // =========================================================================
     // TEST 1: Edge / Degenerate Geometry, All-NaN, Zero Rescale, Oversized Stack
     // =========================================================================
-    print!("[1/5] Edge / degenerate geometry, all-NaN, [0,0] rescale, oversized 768 MiB mosaic... ");
+    print!(
+        "[1/5] Edge / degenerate geometry, all-NaN, [0,0] rescale, oversized 768 MiB mosaic... "
+    );
     {
         let main_cogs = [Arc::clone(&main_cog)];
         let nan_cogs = [Arc::clone(&nan_cog)];
@@ -150,12 +155,18 @@ async fn main() {
             let b = render_bbox_with_request(
                 &engine.tiler,
                 &main_cogs,
-                &BboxRenderRequest::new(sub_bbox, ew, eh, &RenderStyle::Rgb {
-                    bands_1based: [1, 2, 3],
-                    rescale_min: [0.0, 0.0, 0.0],
-                    rescale_max: [0.0, 0.0, 0.0], // degenerate zero range!
-                }, OutputFormat::Jpeg { quality: 85 })
-                    .resample(ResampleMode::Lanczos),
+                &BboxRenderRequest::new(
+                    sub_bbox,
+                    ew,
+                    eh,
+                    &RenderStyle::Rgb {
+                        bands_1based: [1, 2, 3],
+                        rescale_min: [0.0, 0.0, 0.0],
+                        rescale_max: [0.0, 0.0, 0.0], // degenerate zero range!
+                    },
+                    OutputFormat::Jpeg { quality: 85 },
+                )
+                .resample(ResampleMode::Lanczos),
             )
             .await
             .expect("degenerate bbox JPEG ok");
@@ -170,10 +181,10 @@ async fn main() {
                     height: eh,
                     poly_mask: None,
                     style: &RenderStyle::SingleBand {
-                    band_1based: 1,
-                    rescale: (0.0, 1.0),
-                    colormap: ColormapName::Viridis,
-                },
+                        band_1based: 1,
+                        rescale: (0.0, 1.0),
+                        colormap: ColormapName::Viridis,
+                    },
                     resample: ResampleMode::Lanczos,
                     nodata_override: None,
                     unscale: false,
@@ -432,7 +443,9 @@ async fn main() {
     // =========================================================================
     // TEST 5: Full Cross-Subsystem Chaos (Coalescer + 4096² Bbox + Zonal + Mosaic RGB JPEG)
     // =========================================================================
-    print!("[5/5] Full cross-subsystem chaos (64 tile + 4x 4096² bbox + 4x zonal + 4x mosaic RGB JPEG, 8s)... ");
+    print!(
+        "[5/5] Full cross-subsystem chaos (64 tile + 4x 4096² bbox + 4x zonal + 4x mosaic RGB JPEG, 8s)... "
+    );
     {
         let deadline = Instant::now() + Duration::from_secs(8);
         let tile_n = Arc::new(AtomicUsize::new(0));
@@ -484,12 +497,18 @@ async fn main() {
                     let b = render_bbox_with_request(
                         &eng.tiler,
                         &cogs,
-                        &BboxRenderRequest::new(sub_bbox, 4096, 4096, &RenderStyle::Rgb {
-                            bands_1based: [1, 2, 3],
-                            rescale_min: [0.0; 3],
-                            rescale_max: [2000.0; 3],
-                        }, OutputFormat::Jpeg { quality: 85 })
-                            .resample(ResampleMode::Lanczos),
+                        &BboxRenderRequest::new(
+                            sub_bbox,
+                            4096,
+                            4096,
+                            &RenderStyle::Rgb {
+                                bands_1based: [1, 2, 3],
+                                rescale_min: [0.0; 3],
+                                rescale_max: [2000.0; 3],
+                            },
+                            OutputFormat::Jpeg { quality: 85 },
+                        )
+                        .resample(ResampleMode::Lanczos),
                     )
                     .await
                     .expect("chaos 4096^2 bbox ok");
@@ -519,13 +538,24 @@ async fn main() {
                 let opts = StatsOptions {
                     area_weighted: true,
                     expressions: Some(vec![
-                        ("(b1-b2)/(b1+b2)".into(), ExprProgram::compile("(b1-b2)/(b1+b2)").unwrap().into_program()),
-                        ("(b2-b3)/(b2+b3)".into(), ExprProgram::compile("(b2-b3)/(b2+b3)").unwrap().into_program()),
+                        (
+                            "(b1-b2)/(b1+b2)".into(),
+                            ExprProgram::compile("(b1-b2)/(b1+b2)")
+                                .unwrap()
+                                .into_program(),
+                        ),
+                        (
+                            "(b2-b3)/(b2+b3)".into(),
+                            ExprProgram::compile("(b2-b3)/(b2+b3)")
+                                .unwrap()
+                                .into_program(),
+                        ),
                     ]),
                     ..StatsOptions::default()
                 };
                 while Instant::now() < deadline {
-                    let j = compute_native_exact_polygon_stats(&eng.tiler, &cog, &crs, &pm, 2048, false, None, &opts,
+                    let j = compute_native_exact_polygon_stats(
+                        &eng.tiler, &cog, &crs, &pm, 2048, false, None, &opts,
                     )
                     .await
                     .expect("chaos zonal ok")
@@ -558,22 +588,18 @@ async fn main() {
                             .gpu
                             .get()
                             .unwrap()
-                            .try_composite_mosaic(
-                                &cogzilla_tiler::gpu::MosaicCompositeRequest {
-                                    width: 1024,
-                                    height: 1024,
-                                    input: cogzilla_tiler::gpu::MosaicCompositeInput::Rgb(
-                                        &rgb,
-                                    ),
-                                    method: Selection::Median,
-                                    output: cogzilla_tiler::gpu::MosaicCompositeOutput::RgbStyled {
-                                        rescale_min: [0.0; 3],
-                                        rescale_max: [255.0; 3],
-                                        format: OutputFormat::Jpeg { quality: 85 },
-                                        return_mask: false,
-                                    },
+                            .try_composite_mosaic(&cogzilla_tiler::gpu::MosaicCompositeRequest {
+                                width: 1024,
+                                height: 1024,
+                                input: cogzilla_tiler::gpu::MosaicCompositeInput::Rgb(&rgb),
+                                method: Selection::Median,
+                                output: cogzilla_tiler::gpu::MosaicCompositeOutput::RgbStyled {
+                                    rescale_min: [0.0; 3],
+                                    rescale_max: [255.0; 3],
+                                    format: OutputFormat::Jpeg { quality: 85 },
+                                    return_mask: false,
                                 },
-                            )
+                            })
                             .and_then(cogzilla_tiler::gpu::MosaicCompositeResult::into_bytes)
                         {
                             assert!(jpg.starts_with(&[0xff, 0xd8]));
@@ -657,12 +683,18 @@ async fn main() {
                     let b = render_bbox_with_request(
                         &eng.tiler,
                         &cogs,
-                        &BboxRenderRequest::new(sub_bbox, 4096, 4096, &RenderStyle::Rgb {
-                            bands_1based: [1, 2, 3],
-                            rescale_min: [0.0; 3],
-                            rescale_max: [2000.0; 3],
-                        }, OutputFormat::Jpeg { quality: 85 })
-                            .resample(ResampleMode::Lanczos),
+                        &BboxRenderRequest::new(
+                            sub_bbox,
+                            4096,
+                            4096,
+                            &RenderStyle::Rgb {
+                                bands_1based: [1, 2, 3],
+                                rescale_min: [0.0; 3],
+                                rescale_max: [2000.0; 3],
+                            },
+                            OutputFormat::Jpeg { quality: 85 },
+                        )
+                        .resample(ResampleMode::Lanczos),
                     )
                     .await
                     .expect("8x 4096^2 bbox ok");

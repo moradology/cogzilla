@@ -147,65 +147,74 @@ pub(super) fn compute_expression_statistics_cpu(
             };
             let hist_bins = opts.histogram_bins.clamp(1, 1000);
             let n_tiles = (ifd.tiles_across * ifd.tiles_down) as usize;
-            if let Some(gpu_val) = super::cpu::run_parallel_gpu_stats(exprs, |i, (expr_str, prog)| {
-                type BandBlocksWithScale<'a> = (Vec<Option<&'a cogzilla_codec::DecodedBand>>, (f64, f64));
-                let ref_vecs: Vec<BandBlocksWithScale<'_>> = prog
-                    .used_bands
-                    .iter()
-                    .map(|&b1| {
-                        let bi = b1.saturating_sub(1) as usize;
-                        let so = if unscale {
-                            (cog.index.band_scale_f64(bi), cog.index.band_offset_f64(bi))
-                        } else {
-                            (1.0, 0.0)
-                        };
-                        (stats_band_blocks(&fetched, n_tiles, bi), so)
-                    })
-                    .collect();
-                let srcs: Vec<BandSource<'_>> = ref_vecs
-                    .iter()
-                    .map(|(blocks, (sc, off))| {
-                        super::cpu::build_full_ifd_band_source(ifd, blocks, nodata_override, *sc, *off)
-                    })
-                    .collect();
-                let cache_key = crate::gpu::GpuBackend::multiband_key(
-                    cog.id,
-                    ifd_idx,
-                    cogzilla_raster::DecodeMask::Apply,
-                    &prog.used_bands,
-                    &srcs,
-                );
-                let gs = gpu_ref
-                    .try_render_bbox(
-                        coords,
-                        &crate::gpu::GpuBboxBands::Expr {
-                            cache_key,
-                            srcs: &srcs,
-                            prog,
-                        },
-                        &crate::gpu::GpuBboxOutput::Stats {
-                            resample: ResampleMode::Nearest,
-                            num_bins: hist_bins,
-                            hist_range: opts.histogram_range,
-                            percentiles: &opts.percentiles,
-                        },
-                    )
-                    .and_then(crate::gpu::GpuBboxResult::into_stats)?;
-                Some((
-                    format!("b{}", i + 1),
-                    gpu_band_stats_to_json(
-                        &gs,
-                        denom_pixels,
-                        expr_str,
-                        opts,
-                        HistDtype::for_expression(
+            if let Some(gpu_val) =
+                super::cpu::run_parallel_gpu_stats(exprs, |i, (expr_str, prog)| {
+                    type BandBlocksWithScale<'a> =
+                        (Vec<Option<&'a cogzilla_codec::DecodedBand>>, (f64, f64));
+                    let ref_vecs: Vec<BandBlocksWithScale<'_>> = prog
+                        .used_bands
+                        .iter()
+                        .map(|&b1| {
+                            let bi = b1.saturating_sub(1) as usize;
+                            let so = if unscale {
+                                (cog.index.band_scale_f64(bi), cog.index.band_offset_f64(bi))
+                            } else {
+                                (1.0, 0.0)
+                            };
+                            (stats_band_blocks(&fetched, n_tiles, bi), so)
+                        })
+                        .collect();
+                    let srcs: Vec<BandSource<'_>> = ref_vecs
+                        .iter()
+                        .map(|(blocks, (sc, off))| {
+                            super::cpu::build_full_ifd_band_source(
+                                ifd,
+                                blocks,
+                                nodata_override,
+                                *sc,
+                                *off,
+                            )
+                        })
+                        .collect();
+                    let cache_key = crate::gpu::GpuBackend::multiband_key(
+                        cog.id,
+                        ifd_idx,
+                        cogzilla_raster::DecodeMask::Apply,
+                        &prog.used_bands,
+                        &srcs,
+                    );
+                    let gs = gpu_ref
+                        .try_render_bbox(
+                            coords,
+                            &crate::gpu::GpuBboxBands::Expr {
+                                cache_key,
+                                srcs: &srcs,
+                                prog,
+                            },
+                            &crate::gpu::GpuBboxOutput::Stats {
+                                resample: ResampleMode::Nearest,
+                                num_bins: hist_bins,
+                                hist_range: opts.histogram_range,
+                                percentiles: &opts.percentiles,
+                            },
+                        )
+                        .and_then(crate::gpu::GpuBboxResult::into_stats)?;
+                    Some((
+                        format!("b{}", i + 1),
+                        gpu_band_stats_to_json(
+                            &gs,
+                            denom_pixels,
                             expr_str,
-                            cogzilla_zonal::hist_dtype_for(ifd.sample_type, unscale),
-                        ),
-                        None,
-                    )?,
-                ))
-            }) {
+                            opts,
+                            HistDtype::for_expression(
+                                expr_str,
+                                cogzilla_zonal::hist_dtype_for(ifd.sample_type, unscale),
+                            ),
+                            None,
+                        )?,
+                    ))
+                })
+            {
                 return gpu_val;
             }
         }
@@ -368,7 +377,10 @@ pub(super) fn compute_expression_statistics_cpu(
     let mut out = serde_json::Map::new();
     for (i, ((expr_str, _), vals)) in exprs.iter().zip(accs).enumerate() {
         let dtype = opts.hist_dtype.unwrap_or_else(|| {
-            HistDtype::for_expression(expr_str, cogzilla_zonal::hist_dtype_for(ifd.sample_type, unscale))
+            HistDtype::for_expression(
+                expr_str,
+                cogzilla_zonal::hist_dtype_for(ifd.sample_type, unscale),
+            )
         });
         let val = super::cpu::finalize_acc_with_optional_gpu(
             BandStatsAcc::from_f32_values(vals),

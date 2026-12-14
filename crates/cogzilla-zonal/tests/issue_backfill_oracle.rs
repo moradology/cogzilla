@@ -5,16 +5,17 @@ use cogzilla_zonal::{BandStatsAcc, BandStatsFinalize, StatCount, StatsOptions};
 #[test]
 fn from_u8_slice_applies_finalize_scale_offset_and_nodata_2845() {
     let opts = StatsOptions::default();
-    let stats = BandStatsAcc::from_u8_slice(&[1, 2, 255], None).finalize_typed(&BandStatsFinalize {
-        denom_pixels: 3,
-        unscale: true,
-        scale: 2.0,
-        offset: 1.0,
-        nodata_override: Some(255.0),
-        description: "b1",
-        opts: &opts,
-        dtype: None,
-    });
+    let stats =
+        BandStatsAcc::from_u8_slice(&[1, 2, 255], None).finalize_typed(&BandStatsFinalize {
+            denom_pixels: 3,
+            unscale: true,
+            scale: 2.0,
+            offset: 1.0,
+            nodata_override: Some(255.0),
+            description: "b1",
+            opts: &opts,
+            dtype: None,
+        });
     assert_eq!(
         stats.count,
         StatCount::Int(2),
@@ -30,17 +31,16 @@ fn from_u8_slice_applies_finalize_scale_offset_and_nodata_2845() {
 #[test]
 fn from_bool_slice_applies_finalize_scale_offset_2845() {
     let opts = StatsOptions::default();
-    let stats =
-        BandStatsAcc::from_bool_slice(&[0, 5], None).finalize_typed(&BandStatsFinalize {
-            denom_pixels: 2,
-            unscale: true,
-            scale: 10.0,
-            offset: 2.0,
-            nodata_override: None,
-            description: "b1",
-            opts: &opts,
-            dtype: None,
-        });
+    let stats = BandStatsAcc::from_bool_slice(&[0, 5], None).finalize_typed(&BandStatsFinalize {
+        denom_pixels: 2,
+        unscale: true,
+        scale: 10.0,
+        offset: 2.0,
+        nodata_override: None,
+        description: "b1",
+        opts: &opts,
+        dtype: None,
+    });
     let mean = stats.mean.expect("mean must be present");
     assert!(
         (mean - 7.0).abs() < 1e-6,

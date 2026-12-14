@@ -14,14 +14,14 @@
 
 use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::{ColormapName, OutputFormat};
-use cogzilla_tiler::ExprProgram;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 #[cfg(feature = "zonal")]
 use cogzilla_tiler::DatasetStatsOpts;
+use cogzilla_tiler::ExprProgram;
 use cogzilla_tiler::{
-    BandSelection, DatasetReader, PointOpts, RasterMask, ReadOpts, RenderPlan,
-    RenderStyle, TilerContext, TilerError, TilerOutputFormat, ZarrError, ZarrOpenOpts, ZarrReader,
+    BandSelection, DatasetReader, PointOpts, RasterMask, ReadOpts, RenderPlan, RenderStyle,
+    TilerContext, TilerError, TilerOutputFormat, ZarrError, ZarrOpenOpts, ZarrReader,
 };
 use cogzilla_tms::GeoBox;
 use cogzilla_zarr::fixture::ZarrFixtureBuilder;
@@ -54,7 +54,15 @@ fn insert_v2_2d_store(mem: &MemoryByteStore, base: &str, values: &[f32; 16]) {
     let b = ZarrFixtureBuilder::v2()
         .consolidated(true)
         .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
-        .array_meta("temp", &[4, 4], &[4, 4], "<f4", &["y", "x"], json!("NaN"), json!({}))
+        .array_meta(
+            "temp",
+            &[4, 4],
+            &[4, 4],
+            "<f4",
+            &["y", "x"],
+            json!("NaN"),
+            json!({}),
+        )
         .chunk("temp", &[0, 0], f32_le_bytes(values));
     insert_fixture(mem, base, b);
 }
@@ -65,7 +73,15 @@ fn insert_v3_2d_store(mem: &MemoryByteStore, base: &str, values: &[f32; 16]) {
     let b = ZarrFixtureBuilder::v3()
         .consolidated(true)
         .lat_lon_f64(&[35.0, 34.0, 33.0, 32.0], &[-120.0, -119.0, -118.0, -117.0])
-        .array_meta("temp", &[4, 4], &[4, 4], "float32", &["y", "x"], json!("NaN"), json!({}))
+        .array_meta(
+            "temp",
+            &[4, 4],
+            &[4, 4],
+            "float32",
+            &["y", "x"],
+            json!("NaN"),
+            json!({}),
+        )
         .chunk("temp", &[0, 0], f32_le_bytes(values));
     insert_fixture(mem, base, b);
 }
@@ -82,9 +98,21 @@ fn insert_v2_3d_temporal_store(mem: &MemoryByteStore, base: &str) {
     };
     let b = ZarrFixtureBuilder::v2()
         .consolidated(true)
-        .coord_f64("time", &[0.0, 1.0, 2.0, 3.0], json!({ "units": "days since 2024-01-01" }))
+        .coord_f64(
+            "time",
+            &[0.0, 1.0, 2.0, 3.0],
+            json!({ "units": "days since 2024-01-01" }),
+        )
         .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
-        .array_meta("temp", &[4, 4, 4], &[2, 4, 4], "<f4", &["time", "y", "x"], json!("NaN"), json!({}))
+        .array_meta(
+            "temp",
+            &[4, 4, 4],
+            &[2, 4, 4],
+            "<f4",
+            &["time", "y", "x"],
+            json!("NaN"),
+            json!({}),
+        )
         .chunk("temp", &[0, 0, 0], slice_chunk(0))
         .chunk("temp", &[1, 0, 0], slice_chunk(2));
     insert_fixture(mem, base, b);
@@ -112,7 +140,10 @@ async fn zarr_v2_open_info_windowed_read_and_band_selection() {
     .expect("open v2 zarr");
 
     assert_eq!(reader.variables(), vec!["temp"]);
-    assert_eq!(reader.dims(), vec![("y".to_string(), 4), ("x".to_string(), 4)]);
+    assert_eq!(
+        reader.dims(),
+        vec![("y".to_string(), 4), ("x".to_string(), 4)]
+    );
     let mut coords = reader.coordinates();
     coords.sort();
     assert_eq!(coords, vec!["x", "y"]);
@@ -124,22 +155,28 @@ async fn zarr_v2_open_info_windowed_read_and_band_selection() {
     assert_eq!(info.bounds_wgs84, [0.0, 0.0, 4.0, 4.0]);
 
     // Full-extent read
-    let full_box = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 4)
-        .expect("full geobox");
+    let full_box =
+        GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 4).expect("full geobox");
     let full_buf = reader
         .read(&full_box, &ReadOpts::default())
         .await
         .expect("full read");
-    assert_eq!((full_buf.width(), full_buf.height(), full_buf.bands()), (4, 4, 1));
+    assert_eq!(
+        (full_buf.width(), full_buf.height(), full_buf.bands()),
+        (4, 4, 1)
+    );
     assert!(matches!(full_buf.mask(), RasterMask::AllValid));
     let full_vals = full_buf.band_f32_slice(0).expect("f32 band");
     for (got, expected) in full_vals.iter().zip(values.iter()) {
-        assert!((got - expected).abs() < 1e-4, "got {got}, expected {expected}");
+        assert!(
+            (got - expected).abs() < 1e-4,
+            "got {got}, expected {expected}"
+        );
     }
 
     // Spatial sub-windowing: top-right 2x2 quadrant ([2.0, 2.0, 4.0, 4.0]) -> rows 0..2, cols 2..4
-    let sub_box = GeoBox::from_bbox([2.0, 2.0, 4.0, 4.0], CrsModel::WGS84, 2, 2)
-        .expect("sub geobox");
+    let sub_box =
+        GeoBox::from_bbox([2.0, 2.0, 4.0, 4.0], CrsModel::WGS84, 2, 2).expect("sub geobox");
     let sub_buf = reader
         .read(
             &sub_box,
@@ -150,12 +187,18 @@ async fn zarr_v2_open_info_windowed_read_and_band_selection() {
         )
         .await
         .expect("sub-window read");
-    assert_eq!((sub_buf.width(), sub_buf.height(), sub_buf.bands()), (2, 2, 1));
+    assert_eq!(
+        (sub_buf.width(), sub_buf.height(), sub_buf.bands()),
+        (2, 2, 1)
+    );
     let sub_vals = sub_buf.band_f32_slice(0).expect("f32 sub band");
     // Row 0 cols 2,3 = [30, 40]; Row 1 cols 2,3 = [70, 80]
     let expected_sub = [30.0f32, 40.0, 70.0, 80.0];
     for (got, expected) in sub_vals.iter().zip(expected_sub.iter()) {
-        assert!((got - expected).abs() < 1e-4, "got {got}, expected {expected}");
+        assert!(
+            (got - expected).abs() < 1e-4,
+            "got {got}, expected {expected}"
+        );
     }
 
     // Band expression evaluation via BandSelection::Expr
@@ -173,7 +216,10 @@ async fn zarr_v2_open_info_windowed_read_and_band_selection() {
     let expr_vals = expr_buf.band_f32_slice(0).expect("f32 expr band");
     for (got, base) in expr_vals.iter().zip(expected_sub.iter()) {
         let expected = base * 2.0 + 5.0;
-        assert!((got - expected).abs() < 1e-3, "got {got}, expected {expected}");
+        assert!(
+            (got - expected).abs() < 1e-3,
+            "got {got}, expected {expected}"
+        );
     }
 }
 
@@ -200,8 +246,7 @@ async fn zarr_v3_open_info_read_point_and_statistics() {
     assert_eq!(info.sample_type, SampleType::Float32);
     assert_eq!(info.bounds_wgs84, [-120.5, 31.5, -116.5, 35.5]);
 
-    let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, 4, 4)
-        .expect("v3 geobox");
+    let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, 4, 4).expect("v3 geobox");
     let buf = reader
         .read(&geobox, &ReadOpts::default())
         .await
@@ -246,8 +291,7 @@ async fn zarr_render_png_raw_f32_and_format_validation() {
         )
         .await
         .expect("open v2 zarr");
-    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 4)
-        .expect("geobox");
+    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 4).expect("geobox");
 
     // 1. Render PNG
     let png_plan = RenderPlan::new(
@@ -436,8 +480,7 @@ async fn zarr_3d_temporal_and_coordinate_slicing() {
     let mem = MemoryByteStore::new();
     insert_v2_3d_temporal_store(&mem, "mem://v2_cube.zarr");
     let ctx = TilerContext::new(mem, 4 * 1024 * 1024);
-    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 4)
-        .expect("geobox");
+    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 4).expect("geobox");
 
     // 1. Coordinate slicing via ISO-8601 `sel` ("time=2024-01-03" -> t=2 -> value 30.0)
     let sel_opts = ZarrOpenOpts {
@@ -542,10 +585,7 @@ async fn zarr_error_handling_missing_store_invalid_variable_group_and_oob_read()
             &ZarrOpenOpts::default_pinned(),
         )
         .await;
-    assert!(
-        bad_var.is_err(),
-        "opening a nonexistent variable must fail"
-    );
+    assert!(bad_var.is_err(), "opening a nonexistent variable must fail");
 
     // 3. Invalid group path
     let bad_group = ctx
@@ -583,8 +623,8 @@ async fn zarr_error_handling_missing_store_invalid_variable_group_and_oob_read()
         )
         .await
         .expect("open valid store");
-    let oob_box = GeoBox::from_bbox([100.0, 50.0, 104.0, 54.0], CrsModel::WGS84, 4, 4)
-        .expect("oob geobox");
+    let oob_box =
+        GeoBox::from_bbox([100.0, 50.0, 104.0, 54.0], CrsModel::WGS84, 4, 4).expect("oob geobox");
     let oob_buf = reader
         .read(&oob_box, &ReadOpts::default())
         .await
@@ -626,8 +666,8 @@ async fn zarr_render_preserves_utm_epsg_geokey_and_rejects_unsupported_style_and
     let utm31 = CrsModel::from_epsg(32631).expect("EPSG:32631");
     let (minx, miny) = utm31.from_lonlat_deg(0.5, 0.5);
     let (maxx, maxy) = utm31.from_lonlat_deg(3.5, 3.5);
-    let utm_box = GeoBox::from_bbox_epsg([minx, miny, maxx, maxy], 32631, 4, 4)
-        .expect("utm geobox");
+    let utm_box =
+        GeoBox::from_bbox_epsg([minx, miny, maxx, maxy], 32631, 4, 4).expect("utm geobox");
     let tif_plan = RenderPlan::new(
         RenderStyle::SingleBand {
             band_1based: 1,
@@ -780,14 +820,15 @@ async fn zarr_render_raw_f32_terrain_rgb_dem_nan_and_oob_parity() {
         )
         .await
         .expect("open v2 store");
-    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 4)
-        .expect("geobox");
+    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 4).expect("geobox");
 
     // 1. TerrainRgb (Terrarium) + RawF32 -> 3 * 4 * 4 * 4 = 192 LE f32 bytes (not 48 u8 bytes).
     let mut terrain_plan = RenderPlan::new(
         RenderStyle::Terrain {
             band_1based: 1,
-            algorithm: cogzilla_kernel::DemAlgorithm::Terrarium { nodata_height: None },
+            algorithm: cogzilla_kernel::DemAlgorithm::Terrarium {
+                nodata_height: None,
+            },
             math: None,
         },
         TilerOutputFormat::Raster(OutputFormat::RawF32),
@@ -862,8 +903,8 @@ async fn zarr_render_raw_f32_terrain_rgb_dem_nan_and_oob_parity() {
     );
 
     // 3. Disjoint GeoBox on RawF32 returns OutOfBounds (parity with PNG/GeoTIFF).
-    let oob_geobox = GeoBox::from_bbox([100.0, 10.0, 104.0, 14.0], CrsModel::WGS84, 4, 4)
-        .expect("oob geobox");
+    let oob_geobox =
+        GeoBox::from_bbox([100.0, 10.0, 104.0, 14.0], CrsModel::WGS84, 4, 4).expect("oob geobox");
     let raw_plan = RenderPlan::new(
         RenderStyle::SingleBand {
             band_1based: 1,

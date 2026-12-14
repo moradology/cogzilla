@@ -14,10 +14,7 @@ use crate::stac::item::{
     EpochFootprintMode, StacItem, rewrite_stac_expr_to, rewrite_stac_expr_with,
 };
 
-
-pub use crate::geo::{
-    reproject_wgs84_bounds, wgs84_bboxes_intersect as wgs84_boxes_intersect,
-};
+pub use crate::geo::{reproject_wgs84_bounds, wgs84_bboxes_intersect as wgs84_boxes_intersect};
 pub use crate::plan::dims::{aspect_preserving_dims, resolve_query_dims};
 
 pub fn bounds_polygon(b: [f64; 4]) -> Value {
@@ -31,13 +28,20 @@ pub fn combined_item_id(items: &[Arc<StacItem>]) -> String {
     if items.len() == 1 {
         items[0].id.clone()
     } else {
-        items.iter().map(|it| it.id.as_str()).collect::<Vec<_>>().join("+")
+        items
+            .iter()
+            .map(|it| it.id.as_str())
+            .collect::<Vec<_>>()
+            .join("+")
     }
 }
 
 pub fn list_item_asset_keys(items: &[Arc<StacItem>]) -> Vec<String> {
     if items.len() <= 1 {
-        items.first().map(|it| it.assets.keys().cloned().collect()).unwrap_or_default()
+        items
+            .first()
+            .map(|it| it.assets.keys().cloned().collect())
+            .unwrap_or_default()
     } else {
         items
             .iter()
@@ -52,17 +56,39 @@ pub fn combine_epoch_bboxes(
     mode: EpochFootprintMode,
 ) -> Result<[f64; 4], TilerError> {
     let mut acc = match mode {
-        EpochFootprintMode::Intersection => [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY],
-        EpochFootprintMode::Union => [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+        EpochFootprintMode::Intersection => [
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::INFINITY,
+        ],
+        EpochFootprintMode::Union => [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ],
     };
     for b in per_epoch {
         acc = match mode {
-            EpochFootprintMode::Intersection => [acc[0].max(b[0]), acc[1].max(b[1]), acc[2].min(b[2]), acc[3].min(b[3])],
-            EpochFootprintMode::Union => [acc[0].min(b[0]), acc[1].min(b[1]), acc[2].max(b[2]), acc[3].max(b[3])],
+            EpochFootprintMode::Intersection => [
+                acc[0].max(b[0]),
+                acc[1].max(b[1]),
+                acc[2].min(b[2]),
+                acc[3].min(b[3]),
+            ],
+            EpochFootprintMode::Union => [
+                acc[0].min(b[0]),
+                acc[1].min(b[1]),
+                acc[2].max(b[2]),
+                acc[3].max(b[3]),
+            ],
         };
     }
     if !acc.iter().all(|v| v.is_finite()) || acc[0] >= acc[2] || acc[1] >= acc[3] {
-        return Err(TilerError::NotFound("multi-epoch STAC items have no spatial overlap".into()));
+        return Err(TilerError::NotFound(
+            "multi-epoch STAC items have no spatial overlap".into(),
+        ));
     }
     Ok(acc)
 }
@@ -134,11 +160,20 @@ fn empty_band_stats_entry(desc: &str, stats_opts: &StatsOptions) -> Value {
 
 #[cfg(feature = "zonal")]
 pub fn empty_alg_stats_map(alg_name: &str, stats_opts: &StatsOptions) -> Value {
-    let nb = lookup_algorithm(alg_name).and_then(|d| d.out_bands).unwrap_or(1) as usize;
+    let nb = lookup_algorithm(alg_name)
+        .and_then(|d| d.out_bands)
+        .unwrap_or(1) as usize;
     let mut map = Map::new();
     for b in 0..nb {
-        let desc = if nb == 1 { alg_name.to_string() } else { format!("{alg_name}_b{}", b + 1) };
-        map.insert(format!("b{}", b + 1), empty_band_stats_entry(&desc, stats_opts));
+        let desc = if nb == 1 {
+            alg_name.to_string()
+        } else {
+            format!("{alg_name}_b{}", b + 1)
+        };
+        map.insert(
+            format!("b{}", b + 1),
+            empty_band_stats_entry(&desc, stats_opts),
+        );
     }
     Value::Object(map)
 }
@@ -150,7 +185,10 @@ pub fn empty_expr_stats_map(
 ) -> Value {
     let mut map = Map::new();
     for (idx, (desc, _)) in compiled.iter().enumerate() {
-        map.insert(format!("b{}", idx + 1), empty_band_stats_entry(desc, stats_opts));
+        map.insert(
+            format!("b{}", idx + 1),
+            empty_band_stats_entry(desc, stats_opts),
+        );
     }
     Value::Object(map)
 }
@@ -173,7 +211,9 @@ pub fn merge_per_asset_stats(
             match sel.as_deref() {
                 Some(sel) => sel.iter().map(|&b| b as usize).collect(),
                 None if asset_as_band => vec![1],
-                None if !fallback_bidx.is_empty() => fallback_bidx.iter().map(|&b| b as usize).collect(),
+                None if !fallback_bidx.is_empty() => {
+                    fallback_bidx.iter().map(|&b| b as usize).collect()
+                }
                 None => (1..=nb).collect(),
             }
         };
@@ -181,7 +221,11 @@ pub fn merge_per_asset_stats(
             if let Some(v) = obj.get(&format!("b{i}")) {
                 let mut band_val = v.clone();
                 if let Some(bobj) = band_val.as_object_mut() {
-                    let desc = if asset_as_band { name.clone() } else { format!("{name}_b{i}") };
+                    let desc = if asset_as_band {
+                        name.clone()
+                    } else {
+                        format!("{name}_b{i}")
+                    };
                     bobj.insert("description".to_string(), json!(desc));
                 }
                 map.insert(format!("b{band_idx}"), band_val);
@@ -207,9 +251,7 @@ pub fn filter_asset_stats_bands(st: Value, sel: &[u16]) -> Value {
     }
 }
 
-pub use crate::algorithm_math::{
-    compile_expr_or_preset, expression_parts, substitute_band_tokens,
-};
+pub use crate::algorithm_math::{compile_expr_or_preset, expression_parts, substitute_band_tokens};
 
 pub fn names_in_expression(expr: &str, names: &[String]) -> bool {
     let found = std::cell::Cell::new(false);
@@ -252,7 +294,11 @@ pub fn apply_point_filters(
     let Some(vals) = pt.get("values").and_then(|v| v.as_array()).cloned() else {
         return Ok(());
     };
-    let names: Vec<Value> = pt.get("band_names").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let names: Vec<Value> = pt
+        .get("band_names")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
     let descs: Vec<Value> = pt
         .get("band_descriptions")
         .and_then(|v| v.as_array())
@@ -279,7 +325,9 @@ pub fn apply_point_filters(
             })?);
             out_names.push(json!(expr));
         }
-        let band_names: Vec<Value> = (1..=out_vals.len()).map(|i| json!(format!("b{i}"))).collect();
+        let band_names: Vec<Value> = (1..=out_vals.len())
+            .map(|i| json!(format!("b{i}")))
+            .collect();
         pt["values"] = Value::Array(out_vals);
         pt["band_names"] = Value::Array(band_names);
         pt["band_descriptions"] = Value::Array(out_names);
@@ -288,16 +336,29 @@ pub fn apply_point_filters(
 
     if !bidx.is_empty() {
         let n_bands = vals.len();
-        let (mut f_vals, mut f_names, mut f_descs) =
-            (Vec::with_capacity(bidx.len()), Vec::with_capacity(bidx.len()), Vec::with_capacity(bidx.len()));
+        let (mut f_vals, mut f_names, mut f_descs) = (
+            Vec::with_capacity(bidx.len()),
+            Vec::with_capacity(bidx.len()),
+            Vec::with_capacity(bidx.len()),
+        );
         for &b in bidx {
             if b == 0 || (b as usize) > n_bands {
                 return Err(TilerError::band_out_of_range(usize::from(b), n_bands));
             }
             let i = (b - 1) as usize;
             f_vals.push(vals[i].clone());
-            f_names.push(names.get(i).cloned().unwrap_or_else(|| json!(format!("b{b}"))));
-            f_descs.push(descs.get(i).cloned().unwrap_or_else(|| json!(format!("b{b}"))));
+            f_names.push(
+                names
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| json!(format!("b{b}"))),
+            );
+            f_descs.push(
+                descs
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| json!(format!("b{b}"))),
+            );
         }
         pt["values"] = Value::Array(f_vals);
         pt["band_names"] = Value::Array(f_names);
@@ -362,14 +423,22 @@ impl PointStackMode {
     ) -> Result<Self, TilerError> {
         if names.len() == 1 && has_rewritten_expr {
             match entry_opts {
-                [(None, Some(sel))] => return Ok(Self::SingleAsset { pick: Some(sel.clone()) }),
-                _ if entry_opts.iter().all(|(own, sel)| own.is_none() && sel.is_none()) => {
+                [(None, Some(sel))] => {
+                    return Ok(Self::SingleAsset {
+                        pick: Some(sel.clone()),
+                    });
+                }
+                _ if entry_opts
+                    .iter()
+                    .all(|(own, sel)| own.is_none() && sel.is_none()) =>
+                {
                     return Ok(Self::SingleAsset { pick: None });
                 }
                 _ => {}
             }
         }
-        if !route_mode.is_pgstac_item() && names.len() > 1
+        if !route_mode.is_pgstac_item()
+            && names.len() > 1
             && expr_raw.is_some_and(|expr| names_in_expression(expr, names))
         {
             if entry_opts.iter().any(|(own, _)| own.is_some()) {
@@ -422,7 +491,9 @@ pub(crate) fn rewrite_named_stac_point_expr(
     rewrite_stac_expr_to(expr, asset_names, |asset, name, band| {
         let place = match band {
             None => Some(0),
-            Some(k) => stacked_bands[asset - 1].iter().position(|&b| usize::from(b) == k),
+            Some(k) => stacked_bands[asset - 1]
+                .iter()
+                .position(|&b| usize::from(b) == k),
         };
         place.map(|p| offsets[asset - 1] + p + 1).ok_or_else(|| {
             TilerError::BadRequest(format!(
@@ -472,7 +543,10 @@ pub fn assemble_single_epoch_stac_point(
                 for expr in expression_parts(expr_str) {
                     let prog = ExprProgram::compile(expr).map_err(TilerError::BadRequest)?;
                     let val = eval_point_expr_prog(&prog, vs, |b| {
-                        format!("expression references b{b} out of range for asset '{name}' (dataset has {} bands)", vs.len())
+                        format!(
+                            "expression references b{b} out of range for asset '{name}' (dataset has {} bands)",
+                            vs.len()
+                        )
                     })?;
                     all_vals.push(val);
                     all_names.push(format!("{name}_{expr}"));
@@ -482,7 +556,11 @@ pub fn assemble_single_epoch_stac_point(
                 && let Some(sel) = sel.as_deref()
             {
                 used_asset_bidx = true;
-                let iter_sel = if asset_as_band { &sel[..sel.len().min(1)] } else { sel };
+                let iter_sel = if asset_as_band {
+                    &sel[..sel.len().min(1)]
+                } else {
+                    sel
+                };
                 for &b in iter_sel {
                     if b == 0 || (b as usize) > vs.len() {
                         return Err(TilerError::BadRequest(format!(
@@ -491,7 +569,11 @@ pub fn assemble_single_epoch_stac_point(
                         )));
                     }
                     all_vals.push(vs[(b as usize) - 1].clone());
-                    all_names.push(if asset_as_band { name.clone() } else { format!("{name}_b{b}") });
+                    all_names.push(if asset_as_band {
+                        name.clone()
+                    } else {
+                        format!("{name}_b{b}")
+                    });
                     on_stack.push(b);
                 }
             } else if asset_as_band && mode.pick().is_none() {
@@ -503,7 +585,11 @@ pub fn assemble_single_epoch_stac_point(
             } else {
                 for (i, v) in vs.iter().enumerate() {
                     all_vals.push(v.clone());
-                    all_names.push(if asset_as_band { name.clone() } else { format!("{name}_b{}", i + 1) });
+                    all_names.push(if asset_as_band {
+                        name.clone()
+                    } else {
+                        format!("{name}_b{}", i + 1)
+                    });
                     on_stack.push((i + 1) as u16);
                 }
             }
@@ -512,9 +598,15 @@ pub fn assemble_single_epoch_stac_point(
     }
     let stack_names = all_names.clone();
     let rewritten_expr = match (expr_raw, &mode) {
-        (Some(expr), PointStackMode::Named) => Some(rewrite_named_stac_point_expr(expr, &asset_names, &stacked)?),
+        (Some(expr), PointStackMode::Named) => {
+            Some(rewrite_named_stac_point_expr(expr, &asset_names, &stacked)?)
+        }
         (Some(expr), PointStackMode::SingleAsset { pick: Some(sel) }) => {
-            let read: &[String] = if !route_mode.is_pgstac_item() { &asset_names } else { &[] };
+            let read: &[String] = if !route_mode.is_pgstac_item() {
+                &asset_names
+            } else {
+                &[]
+            };
             Some(rewrite_stac_expr_with(
                 expr,
                 read,
@@ -523,7 +615,8 @@ pub fn assemble_single_epoch_stac_point(
                     Some(&b) => Ok(Some(usize::from(b))),
                     None => Err(TilerError::BadRequest(format!(
                         "band {k} out of range for asset '{}' ({} bands chosen)",
-                        asset_names[0], sel.len()
+                        asset_names[0],
+                        sel.len()
                     ))),
                 },
             )?)
@@ -537,14 +630,25 @@ pub fn assemble_single_epoch_stac_point(
         "band_names": band_names,
         "band_descriptions": all_names,
     });
-    let point_bidx: &[u16] = if used_asset_bidx && rewritten_expr.is_none() { &[] } else { bidx };
+    let point_bidx: &[u16] = if used_asset_bidx && rewritten_expr.is_none() {
+        &[]
+    } else {
+        bidx
+    };
     apply_point_filters(&mut pt_json, rewritten_expr.as_deref(), point_bidx)?;
-    if let Some(request) = if mode.pick().is_some() { rewritten_expr.as_deref() } else { expr_raw } {
+    if let Some(request) = if mode.pick().is_some() {
+        rewritten_expr.as_deref()
+    } else {
+        expr_raw
+    } {
         let described: Vec<Value> = expression_parts(request)
             .map(|part| {
                 json!(substitute_band_tokens(part, |k| {
                     let token = format!("b{k}");
-                    if mode.pick().is_none() && !route_mode.is_pgstac_item() && asset_names.contains(&token) {
+                    if mode.pick().is_none()
+                        && !route_mode.is_pgstac_item()
+                        && asset_names.contains(&token)
+                    {
                         return None;
                     }
                     stack_names.get(k.wrapping_sub(1)).cloned()
@@ -570,7 +674,10 @@ pub fn assemble_multi_epoch_stac_point(
 ) -> Result<Value, TilerError> {
     let mut all_vals = Vec::with_capacity(slot_descriptions.len());
     for (idx, (explicit_bidx, pt_opt)) in explicit_bidxs.iter().zip(ordered).enumerate() {
-        let vs_opt = pt_opt.as_ref().and_then(|p| p.get("values")).and_then(|v| v.as_array());
+        let vs_opt = pt_opt
+            .as_ref()
+            .and_then(|p| p.get("values"))
+            .and_then(|v| v.as_array());
         let nb = band_counts[idx].max(1);
         let picked: Vec<u16> = match explicit_bidx {
             Some(b) => b.clone(),
@@ -579,7 +686,10 @@ pub fn assemble_multi_epoch_stac_point(
         };
         for b in picked {
             all_vals.push(
-                vs_opt.and_then(|vs| vs.get((b - 1) as usize)).cloned().unwrap_or(Value::Null),
+                vs_opt
+                    .and_then(|vs| vs.get((b - 1) as usize))
+                    .cloned()
+                    .unwrap_or(Value::Null),
             );
         }
     }
@@ -594,7 +704,9 @@ pub fn assemble_multi_epoch_stac_point(
     if let Some(rw) = rewritten_expr {
         let described: Vec<Value> = expression_parts(rw)
             .map(|part| {
-                json!(substitute_band_tokens(part, |k| slot_descriptions.get(k.wrapping_sub(1)).cloned()))
+                json!(substitute_band_tokens(part, |k| slot_descriptions
+                    .get(k.wrapping_sub(1))
+                    .cloned()))
             })
             .collect();
         pt_json["band_descriptions"] = Value::Array(described);

@@ -15,7 +15,10 @@ fn param_error_implements_std_error_and_display() {
     assert!(err2.to_string().contains("too large"));
 
     assert_eq!(ParamError::NotFound.to_string(), "not found");
-    assert_eq!(cogzilla_pgstac::Lookup::default(), cogzilla_pgstac::Lookup::Configured);
+    assert_eq!(
+        cogzilla_pgstac::Lookup::default(),
+        cogzilla_pgstac::Lookup::Configured
+    );
 }
 
 #[test]
@@ -29,17 +32,28 @@ fn parse_feature_or_fc_capped_rejects_oversized_fc() {
     assert!(!single);
 
     let err = parse_feature_or_fc_capped(Some(&bytes), 2).unwrap_err();
-    assert!(matches!(err, ParamError::BadRequest(ref msg) if msg.contains("max 2 features") && msg.contains("got 3")));
+    assert!(
+        matches!(err, ParamError::BadRequest(ref msg) if msg.contains("max 2 features") && msg.contains("got 3"))
+    );
 
     // 0 means unlimited
-    assert_eq!(parse_feature_or_fc_capped(Some(&bytes), 0).unwrap().0.len(), 3);
+    assert_eq!(
+        parse_feature_or_fc_capped(Some(&bytes), 0).unwrap().0.len(),
+        3
+    );
 }
 
 #[test]
 fn parse_part_size_from_query_rejects_width_height_over_4096() {
     let pairs = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
-    assert_eq!(parse_part_size_from_query(&pairs("width", "4096")).unwrap(), (None, Some(4096), None));
-    assert_eq!(parse_part_size_from_query(&pairs("height", "4096")).unwrap(), (None, None, Some(4096)));
+    assert_eq!(
+        parse_part_size_from_query(&pairs("width", "4096")).unwrap(),
+        (None, Some(4096), None)
+    );
+    assert_eq!(
+        parse_part_size_from_query(&pairs("height", "4096")).unwrap(),
+        (None, None, Some(4096))
+    );
 
     for key in ["width", "height"] {
         let err = parse_part_size_from_query(&pairs(key, "4097")).unwrap_err();
@@ -104,7 +118,9 @@ fn typed_parse_error_classification_is_message_invariant() {
     assert!(!own_error(&nodata_tricky));
 
     assert!(own_size_error(&width_err));
-    assert!(own_size_error(&QueryParseError::invalid_value("height", "reworded")));
+    assert!(own_size_error(&QueryParseError::invalid_value(
+        "height", "reworded"
+    )));
     assert!(!own_size_error(&nodata_tricky));
 
     assert!(matches!(

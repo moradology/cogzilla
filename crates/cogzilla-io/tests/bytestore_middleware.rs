@@ -55,8 +55,14 @@ fn sample_bytes(len: usize) -> Bytes {
 #[tokio::test]
 async fn allowlist_rejects_forbidden_uris_before_hitting_inner_store() {
     let mem = MemoryByteStore::new();
-    mem.insert("https://allowed.example.com/data/scene.tif", sample_bytes(512));
-    mem.insert("https://allowed.example.com.evil.test/scene.tif", sample_bytes(512));
+    mem.insert(
+        "https://allowed.example.com/data/scene.tif",
+        sample_bytes(512),
+    );
+    mem.insert(
+        "https://allowed.example.com.evil.test/scene.tif",
+        sample_bytes(512),
+    );
     mem.insert("https://secret.internal/meta", sample_bytes(128));
 
     let allowlist = UrlAllowlist::new(vec!["https://allowed.example.com/data/".into()], false);
@@ -72,7 +78,10 @@ async fn allowlist_rejects_forbidden_uris_before_hitting_inner_store() {
     ];
 
     for bad in forbidden_uris {
-        let err = store.get_range(bad, 0, 16).await.expect_err("must forbid get_range");
+        let err = store
+            .get_range(bad, 0, 16)
+            .await
+            .expect_err("must forbid get_range");
         assert!(matches!(err.root(), IoError::Forbidden(_)), "got {err:?}");
 
         let err = store
@@ -81,14 +90,20 @@ async fn allowlist_rejects_forbidden_uris_before_hitting_inner_store() {
             .expect_err("must forbid get_range_validated");
         assert!(matches!(err.root(), IoError::Forbidden(_)));
 
-        let err = store.get_suffix(bad, 16).await.expect_err("must forbid get_suffix");
+        let err = store
+            .get_suffix(bad, 16)
+            .await
+            .expect_err("must forbid get_suffix");
         assert!(matches!(err.root(), IoError::Forbidden(_)));
 
         let err = store.get_size(bad).await.expect_err("must forbid get_size");
         assert!(matches!(err.root(), IoError::Forbidden(_)));
 
         // Even an empty `get_ranges` batch must reject a forbidden URI.
-        let err = store.get_ranges(bad, &[], 4).await.expect_err("must forbid get_ranges");
+        let err = store
+            .get_ranges(bad, &[], 4)
+            .await
+            .expect_err("must forbid get_ranges");
         assert!(matches!(err.root(), IoError::Forbidden(_)));
 
         let err = store
@@ -124,7 +139,11 @@ async fn allowlist_rejects_forbidden_uris_before_hitting_inner_store() {
     }
 
     // Zero inner requests must have been issued for any forbidden URI.
-    assert_eq!(mem.requests(), 0, "forbidden URIs must never reach inner store");
+    assert_eq!(
+        mem.requests(),
+        0,
+        "forbidden URIs must never reach inner store"
+    );
 
     // Allowed URI succeeds normally.
     let resp = store
@@ -157,7 +176,11 @@ async fn cached_store_zero_copy_hits_partial_batches_and_validator_refresh() {
 
     // Second read: hit -> zero-copy (exact same buffer pointer!), 0 additional inner requests.
     let r2 = store.get_range(uri, 100, 256).await.expect("r2");
-    assert_eq!(r2.bytes.as_ptr(), r1.bytes.as_ptr(), "cached hit must be zero-copy");
+    assert_eq!(
+        r2.bytes.as_ptr(),
+        r1.bytes.as_ptr(),
+        "cached hit must be zero-copy"
+    );
     assert_eq!(mem.requests(), 1);
     assert_eq!(store.hits(), 1);
 
@@ -174,10 +197,21 @@ async fn cached_store_zero_copy_hits_partial_batches_and_validator_refresh() {
             len: 128,
         },
     ];
-    let batch = store.get_ranges(uri, &reqs, 4).await.expect("partial batch");
-    assert_eq!(batch[0].as_ptr(), r1.bytes.as_ptr(), "slot 0 must hit zero-copy");
+    let batch = store
+        .get_ranges(uri, &reqs, 4)
+        .await
+        .expect("partial batch");
+    assert_eq!(
+        batch[0].as_ptr(),
+        r1.bytes.as_ptr(),
+        "slot 0 must hit zero-copy"
+    );
     assert_eq!(batch[1].as_ref(), &data_v1[1000..1128]);
-    assert_eq!(mem.requests(), 2, "only the 1 missing range should hit inner");
+    assert_eq!(
+        mem.requests(),
+        2,
+        "only the 1 missing range should hit inner"
+    );
 
     // Second call to get_ranges: 100% cache hit, 0 inner calls!
     let batch2 = store.get_ranges(uri, &reqs, 4).await.expect("warm batch");
@@ -207,19 +241,29 @@ async fn cached_store_zero_copy_hits_partial_batches_and_validator_refresh() {
         .await
         .expect("v2 refresh");
     assert_eq!(r_v2.bytes.as_ref(), &data_v2[100..356]);
-    assert_eq!(mem.requests(), 1, "stale v1 entry must miss and refresh for v2");
+    assert_eq!(
+        mem.requests(),
+        1,
+        "stale v1 entry must miss and refresh for v2"
+    );
 
     // Requesting with old v1 now must fail with SourceChanged (not serve stale data).
     let err = store
         .get_range_validated(uri, 100, 256, Some(&v1))
         .await
         .expect_err("old v1 must fail with SourceChanged");
-    assert!(matches!(err.root(), IoError::SourceChanged { .. }), "got {err:?}");
+    assert!(
+        matches!(err.root(), IoError::SourceChanged { .. }),
+        "got {err:?}"
+    );
 
     // invalidate_uri clears entries cleanly.
     store.invalidate_uri(uri);
     mem.reset_counters();
-    let _ = store.get_range(uri, 100, 256).await.expect("after invalidate");
+    let _ = store
+        .get_range(uri, 100, 256)
+        .await
+        .expect("after invalidate");
     assert_eq!(mem.requests(), 1);
 }
 
@@ -407,7 +451,8 @@ async fn limited_store_bounds_concurrency_and_isolates_throttled_origins() {
     for _ in 0..12 {
         let s = store.clone();
         handles.push(tokio::spawn(async move {
-            s.get_range("https://origin-a.example/file.bin", 0, 64).await
+            s.get_range("https://origin-a.example/file.bin", 0, 64)
+                .await
         }));
     }
     for h in handles {
@@ -425,7 +470,10 @@ async fn limited_store_bounds_concurrency_and_isolates_throttled_origins() {
         .get_range("https://origin-b.example/file.bin", 0, 64)
         .await
         .expect_err("origin-b returns 429");
-    assert!(matches!(err.root(), IoError::HttpStatus { status: 429, .. }));
+    assert!(matches!(
+        err.root(),
+        IoError::HttpStatus { status: 429, .. }
+    ));
 
     let lim_a = store
         .pool()
@@ -435,7 +483,11 @@ async fn limited_store_bounds_concurrency_and_isolates_throttled_origins() {
         .pool()
         .get_origin("https://origin-b.example")
         .expect("origin-b tracked");
-    assert_eq!(lim_a.current_limit(), 3, "healthy origin-a must stay at max_limit");
+    assert_eq!(
+        lim_a.current_limit(),
+        3,
+        "healthy origin-a must stay at max_limit"
+    );
     assert!(
         lim_b.current_limit() < 3 && lim_b.throttle_events() == 1,
         "throttled origin-b must back off"
@@ -523,10 +575,17 @@ async fn coalesced_store_isolates_distinct_validators() {
     );
     assert!(r_ok.is_ok(), "matching validator must succeed");
     assert!(
-        matches!(r_err.expect_err("wrong validator").root(), IoError::SourceChanged { .. }),
+        matches!(
+            r_err.expect_err("wrong validator").root(),
+            IoError::SourceChanged { .. }
+        ),
         "mismatched validator must fail with SourceChanged without poisoning matching sibling"
     );
-    assert_eq!(mem.requests(), 2, "distinct validators must not merge into one span");
+    assert_eq!(
+        mem.requests(),
+        2,
+        "distinct validators must not merge into one span"
+    );
 }
 
 /// Custom store that can inject truncated responses with known or unknown `total_size`.
@@ -607,7 +666,10 @@ async fn coalesced_store_enforces_eof_and_truncation_invariants() {
     );
     assert_eq!(a.expect("covered prefix ok").bytes.len(), 100);
     assert!(
-        matches!(b.expect_err("truncated tail must fail").root(), IoError::Transport(_)),
+        matches!(
+            b.expect_err("truncated tail must fail").root(),
+            IoError::Transport(_)
+        ),
         "mid-file truncation with known total_size must fail with Transport"
     );
 
@@ -623,7 +685,10 @@ async fn coalesced_store_enforces_eof_and_truncation_invariants() {
         trunc_unknown.get_range("mem://trunc-unknown", 120, 100),
     );
     assert!(
-        matches!(b.expect_err("short unknown-size span must fail").root(), IoError::Transport(_)),
+        matches!(
+            b.expect_err("short unknown-size span must fail").root(),
+            IoError::Transport(_)
+        ),
         "short span with unknown total_size must fail with Transport"
     );
 }
@@ -772,7 +837,10 @@ async fn coalesced_store_cancellation_aborts_only_when_last_waiter_drops() {
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(observed, "dropping all waiters must abort the in-flight inner fetch");
+    assert!(
+        observed,
+        "dropping all waiters must abort the in-flight inner fetch"
+    );
 }
 
 #[tokio::test]
@@ -784,9 +852,12 @@ async fn coalesced_store_respects_batching_budget_already_batched() {
     // Configure a long 5-second window; `BatchingBudget::already_batched()` must bypass it!
     let store = mem.with_coalescing(CoalesceConfig::fixed(Duration::from_secs(5)));
     let t0 = std::time::Instant::now();
-    let resp = with_batching_budget(BatchingBudget::already_batched(), store.get_range(uri, 0, 64))
-        .await
-        .expect("already_batched read");
+    let resp = with_batching_budget(
+        BatchingBudget::already_batched(),
+        store.get_range(uri, 0, 64),
+    )
+    .await
+    .expect("already_batched read");
     assert_eq!(resp.bytes.len(), 64);
     assert!(
         t0.elapsed() < Duration::from_secs(1),
@@ -810,7 +881,10 @@ async fn disk_cached_store_persists_across_reopen_and_refreshes_validators() {
     let v1 = {
         let cache = DiskBlockCache::open(&tmp.path, 4 * 1024 * 1024).expect("open disk 1");
         let store = mem.clone().with_disk_cache(cache);
-        let r = store.get_range(uri, 128, 256).await.expect("cold disk read");
+        let r = store
+            .get_range(uri, 128, 256)
+            .await
+            .expect("cold disk read");
         assert_eq!(r.bytes.as_ref(), &v1_data[128..384]);
         assert_eq!(mem.requests(), 1);
         store.flush();
@@ -827,7 +901,11 @@ async fn disk_cached_store_persists_across_reopen_and_refreshes_validators() {
         .expect("warm disk hit across restart");
     assert_eq!(r_hit.bytes.as_ref(), &v1_data[128..384]);
     assert_eq!(r_hit.total_size, Some(2048));
-    assert_eq!(mem.requests(), 0, "reopened DiskCachedStore must hit disk without inner I/O");
+    assert_eq!(
+        mem.requests(),
+        0,
+        "reopened DiskCachedStore must hit disk without inner I/O"
+    );
 
     // Update inner object to v2; requesting with v2 must miss stale disk entry and overwrite.
     let v2_data = Bytes::from(vec![0x55; 2048]);
@@ -955,8 +1033,14 @@ async fn cached_store_unified_budget_and_singleflight_objects() {
 
     // Part B: singleflight dedup on get_bytes_capped (e.g., cold Zarr `.zmetadata`).
     let meta_mem = MemoryByteStore::new();
-    meta_mem.insert("mem://zarr/.zmetadata", Bytes::from_static(b"{\"zarr_format\":2}"));
-    meta_mem.insert("mem://zarr/zarr.json", Bytes::from_static(b"{\"zarr_format\":3}"));
+    meta_mem.insert(
+        "mem://zarr/.zmetadata",
+        Bytes::from_static(b"{\"zarr_format\":2}"),
+    );
+    meta_mem.insert(
+        "mem://zarr/zarr.json",
+        Bytes::from_static(b"{\"zarr_format\":3}"),
+    );
 
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
@@ -982,7 +1066,10 @@ async fn cached_store_unified_budget_and_singleflight_objects() {
     tokio::time::sleep(Duration::from_millis(10)).await;
     release.notify_waiters();
     for h in handles {
-        assert_eq!(h.await.expect("join").expect("ok").as_ref(), b"{\"zarr_format\":2}");
+        assert_eq!(
+            h.await.expect("join").expect("ok").as_ref(),
+            b"{\"zarr_format\":2}"
+        );
     }
     assert_eq!(
         object_calls.load(Ordering::SeqCst),
@@ -1006,10 +1093,7 @@ async fn cached_store_unified_budget_and_singleflight_objects() {
         match h.await.expect("join").expect("ok") {
             ConditionalBytes::Modified { bytes, validator } => {
                 assert_eq!(bytes.as_ref(), b"{\"zarr_format\":3}");
-                assert_eq!(
-                    validator.and_then(|v| v.etag),
-                    Some("\"zmeta-v1\"".into())
-                );
+                assert_eq!(validator.and_then(|v| v.etag), Some("\"zmeta-v1\"".into()));
             }
             ConditionalBytes::NotModified => panic!("expected Modified"),
         }

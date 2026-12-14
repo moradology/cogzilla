@@ -180,9 +180,8 @@ async fn stac_uint32_per_asset_bidx_exact_across_preview_bbox_tiles() {
         assert_eq!(pt_vals, expected, "{case_name}: /stac/point mismatch");
 
         for return_mask in [false, true] {
-            let suffix = format!(
-                "url={item_url}&{sel_query}&resampling=nearest&return_mask={return_mask}"
-            );
+            let suffix =
+                format!("url={item_url}&{sel_query}&resampling=nearest&return_mask={return_mask}");
 
             // 1. /stac/preview/4x4.npy
             let prev_uri = format!("/stac/preview/4x4.npy?{suffix}");
@@ -320,15 +319,23 @@ async fn stac_all_wide_dtypes_per_asset_bidx_exact() {
             .iter()
             .map(|v| v.as_f64().expect("numeric point value"))
             .collect();
-        assert_eq!(pt_vals, case.expected, "{}: /stac/point mismatch", case.name);
+        assert_eq!(
+            pt_vals, case.expected,
+            "{}: /stac/point mismatch",
+            case.name
+        );
 
         for return_mask in [false, true] {
-            let suffix = format!(
-                "url={item_url}&{sel_query}&resampling=nearest&return_mask={return_mask}"
-            );
+            let suffix =
+                format!("url={item_url}&{sel_query}&resampling=nearest&return_mask={return_mask}");
 
             let prev_resp = get(&engine, &format!("/stac/preview/4x4.npy?{suffix}")).await;
-            assert_eq!(prev_resp.status, StatusCode::OK, "{} preview failed", case.name);
+            assert_eq!(
+                prev_resp.status,
+                StatusCode::OK,
+                "{} preview failed",
+                case.name
+            );
             verify_npy_planes(
                 &format!("{} preview mask={return_mask}", case.name),
                 &prev_resp.body,
@@ -338,9 +345,17 @@ async fn stac_all_wide_dtypes_per_asset_bidx_exact() {
                 return_mask,
             );
 
-            let bbox_resp =
-                get(&engine, &format!("/stac/bbox/-10,-10,10,10/4x4.npy?{suffix}")).await;
-            assert_eq!(bbox_resp.status, StatusCode::OK, "{} bbox failed", case.name);
+            let bbox_resp = get(
+                &engine,
+                &format!("/stac/bbox/-10,-10,10,10/4x4.npy?{suffix}"),
+            )
+            .await;
+            assert_eq!(
+                bbox_resp.status,
+                StatusCode::OK,
+                "{} bbox failed",
+                case.name
+            );
             verify_npy_planes(
                 &format!("{} bbox mask={return_mask}", case.name),
                 &bbox_resp.body,
@@ -350,9 +365,17 @@ async fn stac_all_wide_dtypes_per_asset_bidx_exact() {
                 return_mask,
             );
 
-            let tile_resp =
-                get(&engine, &format!("/stac/tiles/WebMercatorQuad/5/16/15.npy?{suffix}")).await;
-            assert_eq!(tile_resp.status, StatusCode::OK, "{} tile failed", case.name);
+            let tile_resp = get(
+                &engine,
+                &format!("/stac/tiles/WebMercatorQuad/5/16/15.npy?{suffix}"),
+            )
+            .await;
+            assert_eq!(
+                tile_resp.status,
+                StatusCode::OK,
+                "{} tile failed",
+                case.name
+            );
             verify_npy_planes(
                 &format!("{} tile mask={return_mask}", case.name),
                 &tile_resp.body,

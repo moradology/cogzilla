@@ -101,16 +101,26 @@ impl StatsOptions {
 
     fn core_with(&self, categorical: bool, dtype: Option<HistDtype>) -> exactcover::StatsOptions {
         let histogram = if categorical {
-            HistogramSpec::Categorical { categories: self.categories.clone() }
+            HistogramSpec::Categorical {
+                categories: self.categories.clone(),
+            }
         } else if let Some(edges) = self.histogram_edges.as_ref().filter(|e| e.len() >= 2) {
             HistogramSpec::Edges(edges.clone())
         } else {
-            HistogramSpec::Bins { count: self.histogram_bins, range: self.histogram_range, dtype }
+            HistogramSpec::Bins {
+                count: self.histogram_bins,
+                range: self.histogram_range,
+                dtype,
+            }
         };
         exactcover::StatsOptions::new()
             .with_percentiles(self.percentiles.clone())
             .with_histogram(histogram)
-            .with_weighting(if self.area_weighted { Weighting::Area } else { Weighting::Coverage })
+            .with_weighting(if self.area_weighted {
+                Weighting::Area
+            } else {
+                Weighting::Coverage
+            })
     }
 
     /// numpy's histogram bin edges for this request over data spanning `min_max`.
@@ -215,7 +225,9 @@ impl StatsFlavor {
         } else if matches!(stats.count, StatCount::Int(_)) {
             Self::Dense
         } else {
-            Self::WeightedStep { integral_values: false }
+            Self::WeightedStep {
+                integral_values: false,
+            }
         }
     }
 }
@@ -334,10 +346,18 @@ impl BandStats {
                 }
                 StatsFlavor::Zonal => false,
             };
-            if as_int { serde_json::json!(v as i64) } else { serde_json::json!(v) }
+            if as_int {
+                serde_json::json!(v as i64)
+            } else {
+                serde_json::json!(v)
+            }
         };
         let count = |c: f64| -> serde_json::Value {
-            if int_counts { serde_json::json!(c as u64) } else { serde_json::json!(c) }
+            if int_counts {
+                serde_json::json!(c as u64)
+            } else {
+                serde_json::json!(c)
+            }
         };
         let histogram = match stats.histogram {
             Some(Histogram::Numeric { counts, edges }) => {
@@ -357,8 +377,15 @@ impl BandStats {
                 HistogramSpec::Categorical { .. } => {
                     BandHistogram::Categorical(serde_json::json!([[], []]))
                 }
-                HistogramSpec::Bins { count: bins, range, dtype: spec_dtype } => {
-                    let min_max = stats.min.zip(stats.max).map(|(a, b)| (a.as_f64(), b.as_f64()));
+                HistogramSpec::Bins {
+                    count: bins,
+                    range,
+                    dtype: spec_dtype,
+                } => {
+                    let min_max = stats
+                        .min
+                        .zip(stats.max)
+                        .map(|(a, b)| (a.as_f64(), b.as_f64()));
                     let dt = spec_dtype.or(dtype).unwrap_or(HistDtype::Float64);
                     let msg = exactcover::histogram::bin_edges(
                         (*bins).clamp(1, 1000),
@@ -380,7 +407,11 @@ impl BandStats {
         let (categories, category_areas) = match (&stats.categories, flavor) {
             (_, StatsFlavor::WeightedStep { .. }) | (None, _) => (None, None),
             (Some(cats), StatsFlavor::Dense) => (
-                Some(cats.iter().map(|c| (format_category_key(c.value), count(c.count))).collect()),
+                Some(
+                    cats.iter()
+                        .map(|c| (format_category_key(c.value), count(c.count)))
+                        .collect(),
+                ),
                 None,
             ),
             (Some(cats), StatsFlavor::Zonal) => {
@@ -462,10 +493,18 @@ impl BandStats {
                 }
                 StatsFlavor::Zonal => false,
             };
-            if as_int { serde_json::json!(v as i64) } else { serde_json::json!(v) }
+            if as_int {
+                serde_json::json!(v as i64)
+            } else {
+                serde_json::json!(v)
+            }
         };
         let count = |c: f64| -> serde_json::Value {
-            if int_counts { serde_json::json!(c as u64) } else { serde_json::json!(c) }
+            if int_counts {
+                serde_json::json!(c as u64)
+            } else {
+                serde_json::json!(c)
+            }
         };
         let histogram = match &stats.histogram {
             Some(Histogram::Numeric { counts, edges }) => {
@@ -488,8 +527,15 @@ impl BandStats {
                 HistogramSpec::Categorical { .. } => {
                     BandHistogram::Categorical(serde_json::json!([[], []]))
                 }
-                HistogramSpec::Bins { count: bins, range, dtype: spec_dtype } => {
-                    let min_max = stats.min.zip(stats.max).map(|(a, b)| (a.as_f64(), b.as_f64()));
+                HistogramSpec::Bins {
+                    count: bins,
+                    range,
+                    dtype: spec_dtype,
+                } => {
+                    let min_max = stats
+                        .min
+                        .zip(stats.max)
+                        .map(|(a, b)| (a.as_f64(), b.as_f64()));
                     let dt = spec_dtype.or(dtype).unwrap_or(HistDtype::Float64);
                     let msg = exactcover::histogram::bin_edges(
                         (*bins).clamp(1, 1000),
@@ -511,7 +557,11 @@ impl BandStats {
         let (categories, category_areas) = match (&stats.categories, flavor) {
             (_, StatsFlavor::WeightedStep { .. }) | (None, _) => (None, None),
             (Some(cats), StatsFlavor::Dense) => (
-                Some(cats.iter().map(|c| (format_category_key(c.value), count(c.count))).collect()),
+                Some(
+                    cats.iter()
+                        .map(|c| (format_category_key(c.value), count(c.count)))
+                        .collect(),
+                ),
                 None,
             ),
             (Some(cats), StatsFlavor::Zonal) => {
@@ -585,7 +635,10 @@ impl BandStats {
         obj.insert("majority".into(), stat_scalar_json(self.majority));
         obj.insert("minority".into(), stat_scalar_json(self.minority));
         obj.insert("unique".into(), stat_count_json(self.unique));
-        obj.insert("valid_percent".into(), serde_json::json!(self.valid_percent));
+        obj.insert(
+            "valid_percent".into(),
+            serde_json::json!(self.valid_percent),
+        );
         obj.insert("masked_pixels".into(), stat_count_json(self.masked_pixels));
         obj.insert("valid_pixels".into(), stat_count_json(self.valid_pixels));
         for &(p, val) in &self.percentiles {
@@ -596,7 +649,10 @@ impl BandStats {
             obj.insert("categories".into(), serde_json::Value::Object(cats.clone()));
         }
         if let Some(ref cat_areas) = self.category_areas {
-            obj.insert("category_areas".into(), serde_json::Value::Object(cat_areas.clone()));
+            obj.insert(
+                "category_areas".into(),
+                serde_json::Value::Object(cat_areas.clone()),
+            );
         }
         if let Some(area_opt) = self.area {
             obj.insert("area".into(), serde_json::json!(area_opt));
@@ -615,8 +671,14 @@ impl BandStats {
 /// (see [`StatsFlavor::infer`]).
 pub fn to_titiler_json(stats: &exactcover::BandStats, description: &str) -> serde_json::Value {
     let flavor = StatsFlavor::infer(stats);
-    BandStats::from_engine_ref(stats, description, flavor, &exactcover::StatsOptions::new(), None)
-        .to_json()
+    BandStats::from_engine_ref(
+        stats,
+        description,
+        flavor,
+        &exactcover::StatsOptions::new(),
+        None,
+    )
+    .to_json()
 }
 
 /// The reduced JSON object of a [`exactcover::StreamingZonalAcc`] result (datacube time
@@ -632,7 +694,10 @@ pub fn streaming_stats_json(stats: &exactcover::BandStats, description: &str) ->
         obj.insert("sum".into(), serde_json::json!(0.0));
         obj.insert("std".into(), serde_json::Value::Null);
         obj.insert("valid_percent".into(), serde_json::json!(0.0));
-        obj.insert("masked_pixels".into(), serde_json::json!(stats.masked_pixels.as_f64()));
+        obj.insert(
+            "masked_pixels".into(),
+            serde_json::json!(stats.masked_pixels.as_f64()),
+        );
         obj.insert("valid_pixels".into(), serde_json::json!(0));
     } else {
         let scalar = |v: Option<StatScalar>| serde_json::json!(v.map(StatScalar::as_f64));
@@ -642,9 +707,18 @@ pub fn streaming_stats_json(stats: &exactcover::BandStats, description: &str) ->
         obj.insert("count".into(), serde_json::json!(stats.count.as_f64()));
         obj.insert("sum".into(), serde_json::json!(stats.sum));
         obj.insert("std".into(), serde_json::json!(stats.std));
-        obj.insert("valid_percent".into(), serde_json::json!(stats.valid_percent));
-        obj.insert("masked_pixels".into(), serde_json::json!(stats.masked_pixels.as_f64()));
-        obj.insert("valid_pixels".into(), serde_json::json!(stats.valid_pixels.as_f64()));
+        obj.insert(
+            "valid_percent".into(),
+            serde_json::json!(stats.valid_percent),
+        );
+        obj.insert(
+            "masked_pixels".into(),
+            serde_json::json!(stats.masked_pixels.as_f64()),
+        );
+        obj.insert(
+            "valid_pixels".into(),
+            serde_json::json!(stats.valid_pixels.as_f64()),
+        );
     }
     match stats.measure {
         GeomMeasure::Polygon { area_m2 } => {
@@ -667,12 +741,20 @@ pub fn streaming_stats_json(stats: &exactcover::BandStats, description: &str) ->
 
 /// Format a requested percentile as a statistics object key.
 pub fn percentile_key(p: f64) -> String {
-    if p.fract() == 0.0 { format!("percentile_{}", p as i64) } else { format!("percentile_{p}") }
+    if p.fract() == 0.0 {
+        format!("percentile_{}", p as i64)
+    } else {
+        format!("percentile_{p}")
+    }
 }
 
 /// Format a numeric category as a statistics object key.
 pub fn format_category_key(v: f64) -> String {
-    if v.fract() == 0.0 && v.abs() < 1e15 { format!("{}", v as i64) } else { format!("{v}") }
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
 }
 
 /// Serialize an empty band with the requested percentile and histogram layout.
@@ -682,8 +764,13 @@ pub fn empty_band_stats_json(
     opts: &StatsOptions,
     dtype: HistDtype,
 ) -> serde_json::Value {
-    BandStats::empty(StatCount::Int(masked_px), Some(description.to_string()), opts, dtype)
-        .to_json()
+    BandStats::empty(
+        StatCount::Int(masked_px),
+        Some(description.to_string()),
+        opts,
+        dtype,
+    )
+    .to_json()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -703,9 +790,13 @@ fn dense_typed<T: exactcover::Sample>(
 ) -> BandStats {
     let core = opts.core();
     match exactcover::dense_stats(pixels, &core) {
-        Ok(stats) => {
-            BandStats::from_engine(stats, description, StatsFlavor::Dense, &core, opts.hist_dtype)
-        }
+        Ok(stats) => BandStats::from_engine(
+            stats,
+            description,
+            StatsFlavor::Dense,
+            &core,
+            opts.hist_dtype,
+        ),
         Err(err) => invalid_request_stats(pixels.len(), description, opts, &err),
     }
 }
@@ -765,7 +856,10 @@ pub fn compute_weighted_step_band_stats(
 ) -> BandStats {
     // rio-tiler builds weighted-step bin edges in float64.
     let core = opts.core_with_dtype(None);
-    let integral_values = values.iter().filter(|v| v.is_finite()).all(|v| v.fract() == 0.0);
+    let integral_values = values
+        .iter()
+        .filter(|v| v.is_finite())
+        .all(|v| v.fract() == 0.0);
     match exactcover::weighted_step_stats(values, coverage, &core) {
         Ok(stats) => BandStats::from_engine(
             stats,
@@ -865,7 +959,10 @@ impl BandStatsFinalize<'_> {
 #[derive(Debug)]
 enum AccState {
     /// No tile pushed yet: the engine accumulator binds its transform on the first push.
-    Pending { sample: exactcover::SampleType, capacity: usize },
+    Pending {
+        sample: exactcover::SampleType,
+        capacity: usize,
+    },
     /// Tile accumulator whose transform was bound when the first tile was pushed.
     Engine(exactcover::BandStatsAcc),
     /// Raw 8- or 16-bit integer histogram accumulated with [`ValueTransform::IDENTITY`];
@@ -889,7 +986,12 @@ pub struct BandStatsAcc {
 impl BandStatsAcc {
     /// Accumulator for samples of the engine type `st`.
     pub fn for_sample_type(st: exactcover::SampleType, capacity_hint: usize) -> Self {
-        Self { state: AccState::Pending { sample: st, capacity: capacity_hint } }
+        Self {
+            state: AccState::Pending {
+                sample: st,
+                capacity: capacity_hint,
+            },
+        }
     }
 
     /// Accumulator collecting samples in `f64` (wide integers, `float64`, or an `f64` unscale).
@@ -899,12 +1001,16 @@ impl BandStatsAcc {
 
     /// Accumulator over already-transformed finite `f32` values.
     pub fn from_f32_values(values: Vec<f32>) -> Self {
-        Self { state: AccState::Floats(values) }
+        Self {
+            state: AccState::Floats(values),
+        }
     }
 
     /// Accumulator over already-transformed finite `f64` values.
     pub fn from_f64_values(values: Vec<f64>) -> Self {
-        Self { state: AccState::Floats64(values) }
+        Self {
+            state: AccState::Floats64(values),
+        }
     }
 
     /// Stream a `u8` slice (with optional alpha mask) directly into a 256-bin histogram accumulator.
@@ -926,7 +1032,9 @@ impl BandStatsAcc {
                 Some(a) => acc.push_tile_masked(&data, region, &a[..n]),
             };
         }
-        Self { state: AccState::RawHistogram(acc) }
+        Self {
+            state: AccState::RawHistogram(acc),
+        }
     }
 
     /// Stream a boolean byte slice (`0` -> `0`, non-zero -> `1`, with optional alpha mask)
@@ -958,7 +1066,9 @@ impl BandStatsAcc {
                 offset += len;
             }
         }
-        Self { state: AccState::RawHistogram(acc) }
+        Self {
+            state: AccState::RawHistogram(acc),
+        }
     }
 
     /// Stream a `u16` slice (with optional alpha mask) directly into a 65,536-bin histogram
@@ -981,7 +1091,9 @@ impl BandStatsAcc {
                 Some(a) => acc.push_tile_masked(&data, region, &a[..n]),
             };
         }
-        Self { state: AccState::RawHistogram(acc) }
+        Self {
+            state: AccState::RawHistogram(acc),
+        }
     }
 
     /// The collected `f32` values, when this accumulator holds them directly.
@@ -992,7 +1104,10 @@ impl BandStatsAcc {
         }
     }
 
-    fn engine(&mut self, transform: TileTransformParams) -> Result<&mut exactcover::BandStatsAcc, ZonalError> {
+    fn engine(
+        &mut self,
+        transform: TileTransformParams,
+    ) -> Result<&mut exactcover::BandStatsAcc, ZonalError> {
         if let AccState::Pending { sample, capacity } = self.state {
             self.state = AccState::Engine(exactcover::BandStatsAcc::new(
                 sample,
@@ -1020,7 +1135,8 @@ impl BandStatsAcc {
         if x_max == 0 || y_max == 0 {
             return Ok(());
         }
-        self.engine(transform)?.push_tile(data, TileRegion::new(tw, x_max, y_max))
+        self.engine(transform)?
+            .push_tile(data, TileRegion::new(tw, x_max, y_max))
     }
 
     /// [`Self::push_tile_unmasked`] keeping only pixels whose mask byte (`x_max` per row) is
@@ -1037,7 +1153,8 @@ impl BandStatsAcc {
         if x_max == 0 || y_max == 0 {
             return Ok(());
         }
-        self.engine(transform)?.push_tile_masked(data, TileRegion::new(tw, x_max, y_max), mask_bits)
+        self.engine(transform)?
+            .push_tile_masked(data, TileRegion::new(tw, x_max, y_max), mask_bits)
     }
 
     /// Accumulate every `step`-th pixel of a tile window, optionally masked by one byte per
@@ -1055,11 +1172,8 @@ impl BandStatsAcc {
         if window.lx0 >= window.x_max || window.ly0 >= window.y_max {
             return Ok(());
         }
-        let region = TileRegion::new(window.tile_width, window.x_max, window.y_max).strided(
-            window.lx0,
-            window.ly0,
-            step,
-        );
+        let region = TileRegion::new(window.tile_width, window.x_max, window.y_max)
+            .strided(window.lx0, window.ly0, step);
         let acc = self.engine(transform)?;
         match mask_bits {
             None => acc.push_tile(data, region),
@@ -1149,13 +1263,9 @@ impl BandStatsAcc {
             }
         };
         match result {
-            Ok(stats) => BandStats::from_engine(
-                stats,
-                params.description,
-                StatsFlavor::Dense,
-                &core,
-                dtype,
-            ),
+            Ok(stats) => {
+                BandStats::from_engine(stats, params.description, StatsFlavor::Dense, &core, dtype)
+            }
             Err(err) => invalid_request_stats(params.denom_pixels, params.description, opts, &err),
         }
     }
@@ -1205,19 +1315,37 @@ pub fn band_data(data: &BandData) -> exactcover::BandData<'_> {
     match data {
         BandData::F32(slab) => E::F32(Cow::Borrowed(slab.as_slice())),
         BandData::F64(s) => E::F64(Cow::Borrowed(s)),
-        BandData::U16 { data, nodata } => E::U16 { data: Cow::Borrowed(data), nodata: *nodata },
-        BandData::U8 { data, nodata } => E::U8 { data: Cow::Borrowed(data), nodata: *nodata },
-        BandData::I64 { data, nodata, valid } => E::I64 {
+        BandData::U16 { data, nodata } => E::U16 {
+            data: Cow::Borrowed(data),
+            nodata: *nodata,
+        },
+        BandData::U8 { data, nodata } => E::U8 {
+            data: Cow::Borrowed(data),
+            nodata: *nodata,
+        },
+        BandData::I64 {
+            data,
+            nodata,
+            valid,
+        } => E::I64 {
             data: Cow::Borrowed(data),
             nodata: *nodata,
             valid: valid.as_deref().map(Cow::Borrowed),
         },
-        BandData::U64 { data, nodata, valid } => E::U64 {
+        BandData::U64 {
+            data,
+            nodata,
+            valid,
+        } => E::U64 {
             data: Cow::Borrowed(data),
             nodata: *nodata,
             valid: valid.as_deref().map(Cow::Borrowed),
         },
-        BandData::RgbU8Channel { rgb, channel, nodata } => E::RgbU8Channel {
+        BandData::RgbU8Channel {
+            rgb,
+            channel,
+            nodata,
+        } => E::RgbU8Channel {
             rgb: Cow::Borrowed(rgb),
             channel: *channel,
             nodata: *nodata,
@@ -1226,13 +1354,25 @@ pub fn band_data(data: &BandData) -> exactcover::BandData<'_> {
             re.as_slice()
                 .iter()
                 .zip(im.as_slice())
-                .map(|(&r, &i)| if r.is_finite() && i.is_finite() { r.hypot(i) } else { f32::NAN })
+                .map(|(&r, &i)| {
+                    if r.is_finite() && i.is_finite() {
+                        r.hypot(i)
+                    } else {
+                        f32::NAN
+                    }
+                })
                 .collect(),
         )),
         BandData::ComplexF64 { re, im } => E::F64(Cow::Owned(
             re.iter()
                 .zip(im.iter())
-                .map(|(&r, &i)| if r.is_finite() && i.is_finite() { r.hypot(i) } else { f64::NAN })
+                .map(|(&r, &i)| {
+                    if r.is_finite() && i.is_finite() {
+                        r.hypot(i)
+                    } else {
+                        f64::NAN
+                    }
+                })
                 .collect(),
         )),
     }

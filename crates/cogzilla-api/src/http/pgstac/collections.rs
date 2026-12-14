@@ -1,19 +1,21 @@
-use bytes::Bytes;
-use cogzilla_pgstac::{PgStac, SearchRecord};
-use crate::pgstac_http::query_params::query_value;
-use crate::pgstac_http::search_meta::{build_collection_search, pgstac_tile_matrix_set_limits};
-use cogzilla_tiler::pgstac_ops::tms_tilejson_extent;
 use crate::http::Resp;
-use crate::http::pgstac::{Ctx, db_error, detail, invalid_param, json_resp, missing_query_param, param_error};
-use http_body_util::Full;
-use hyper::{Response, StatusCode};
-use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
-use serde_json::Value;
-use std::sync::Arc;
+use crate::http::pgstac::{
+    Ctx, db_error, detail, invalid_param, json_resp, missing_query_param, param_error,
+};
 use crate::http::query::looks_like_rfc3339_datetime as looks_like_datetime;
 use crate::pgstac_http::mosaic_meta::{
     build_tilejson_doc, build_tileset_doc, build_tilesets_doc, build_wmts_xml,
 };
+use crate::pgstac_http::query_params::query_value;
+use crate::pgstac_http::search_meta::{build_collection_search, pgstac_tile_matrix_set_limits};
+use bytes::Bytes;
+use cogzilla_pgstac::{PgStac, SearchRecord};
+use cogzilla_tiler::pgstac_ops::tms_tilejson_extent;
+use http_body_util::Full;
+use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
+use hyper::{Response, StatusCode};
+use serde_json::Value;
+use std::sync::Arc;
 
 pub(super) fn collection_search(
     id: &str,
@@ -31,8 +33,15 @@ pub(super) fn collection_search(
     .map_err(param_error)
 }
 
-const COLLECTION_SEARCH_NARROWING_KEYS: [&str; 7] =
-    ["ids", "bbox", "datetime", "sortby", "query", "filter", "filter-lang"];
+const COLLECTION_SEARCH_NARROWING_KEYS: [&str; 7] = [
+    "ids",
+    "bbox",
+    "datetime",
+    "sortby",
+    "query",
+    "filter",
+    "filter-lang",
+];
 
 /// Build an unambiguous, length-prefixed cache key for a collection's derived pgSTAC search.
 pub(super) fn collection_search_cache_key(
@@ -77,7 +86,12 @@ pub(super) async fn collection_mosaic(
 ) -> Result<Arc<SearchRecord>, Resp> {
     let collection = match pg.get_collection_cached(id).await {
         Ok(Some(c)) => c,
-        Ok(None) => return Err(detail(StatusCode::NOT_FOUND, format!("CollectionId `{id}` not found"))),
+        Ok(None) => {
+            return Err(detail(
+                StatusCode::NOT_FOUND,
+                format!("CollectionId `{id}` not found"),
+            ));
+        }
         Err(e) => return Err(db_error(&e)),
     };
     let (search, metadata) = collection_search(id, &collection, pairs)?;
@@ -102,7 +116,11 @@ pub(super) fn tileset(
     pairs: &[(String, String)],
 ) -> Resp {
     let Some(tms_def) = cogzilla_tiler::lookup_tms(tms) else {
-        return invalid_param("path", "tileMatrixSetId", "Input should be a supported TileMatrixSet");
+        return invalid_param(
+            "path",
+            "tileMatrixSetId",
+            "Input should be a supported TileMatrixSet",
+        );
     };
     let (minzoom, maxzoom, bounds) = match mosaic_extent(metadata, pairs) {
         Ok(e) => e,
@@ -115,16 +133,28 @@ pub(super) fn tileset(
     )
 }
 
-pub(super) fn tilesets(ctx: &Ctx<'_>, base: &str, metadata: &Value, pairs: &[(String, String)]) -> Resp {
+pub(super) fn tilesets(
+    ctx: &Ctx<'_>,
+    base: &str,
+    metadata: &Value,
+    pairs: &[(String, String)],
+) -> Resp {
     let (_, _, bounds) = match mosaic_extent(metadata, &[]) {
         Ok(e) => e,
         Err(r) => return r,
     };
     let ordered = cogzilla_tiler::lookup_tms("WebMercatorQuad")
         .into_iter()
-        .chain(cogzilla_tiler::ALL_TMS.iter().filter(|t| t.id != "WebMercatorQuad"))
+        .chain(
+            cogzilla_tiler::ALL_TMS
+                .iter()
+                .filter(|t| t.id != "WebMercatorQuad"),
+        )
         .map(|t| (t.id, t.crs_uri));
-    json_resp(StatusCode::OK, &build_tilesets_doc(ctx.host, base, ordered, bounds, pairs))
+    json_resp(
+        StatusCode::OK,
+        &build_tilesets_doc(ctx.host, base, ordered, bounds, pairs),
+    )
 }
 
 pub(super) struct WmtsSource<'a> {
@@ -135,7 +165,12 @@ pub(super) struct WmtsSource<'a> {
     pub(super) default_layers: Vec<(String, String)>,
 }
 
-pub(super) fn wmts(ctx: &Ctx<'_>, base: &str, source: WmtsSource<'_>, pairs: &[(String, String)]) -> Resp {
+pub(super) fn wmts(
+    ctx: &Ctx<'_>,
+    base: &str,
+    source: WmtsSource<'_>,
+    pairs: &[(String, String)],
+) -> Resp {
     let xml = match build_wmts_xml(
         &crate::pgstac_http::mosaic_meta::PgStacWmtsRequest {
             host: ctx.host,
@@ -154,8 +189,10 @@ pub(super) fn wmts(ctx: &Ctx<'_>, base: &str, source: WmtsSource<'_>, pairs: &[(
         Err(e) => return param_error(e),
     };
     let mut resp = Response::new(crate::http::RespBody::Full(Full::new(Bytes::from(xml))));
-    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
-    resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+    resp.headers_mut()
+        .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     resp
 }
 
@@ -190,7 +227,10 @@ pub(super) fn tilejson(
             |b, crs| crate::http::geo::bbox_to_wgs84(b, Some(crs)).ok(),
         );
     }
-    json_resp(StatusCode::OK, &build_tilejson_doc(ctx.host, base, tms, minzoom, maxzoom, bounds, pairs))
+    json_resp(
+        StatusCode::OK,
+        &build_tilejson_doc(ctx.host, base, tms, minzoom, maxzoom, bounds, pairs),
+    )
 }
 
 #[cfg(test)]

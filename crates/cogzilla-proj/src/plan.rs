@@ -3,9 +3,9 @@
 use crate::Affine2D;
 
 use crate::sensor::{ElevationSampler, RpcModel};
-use crate::{TileCoord, mercator_to_lonlat_deg, mercator_to_lonlat_rad, tile_bounds_3857};
 use crate::tiles::from_3857;
 use crate::{CrsModel, Projection};
+use crate::{TileCoord, mercator_to_lonlat_deg, mercator_to_lonlat_rad, tile_bounds_3857};
 
 /// Configuration for adaptive quadtree coordinate-grid filling ([`fill_cell`] / [`fill_adaptive_grid`]).
 #[derive(Debug, Clone, Copy)]
@@ -665,10 +665,18 @@ pub(crate) fn grid2d_touches_raster<const N: usize>(
     for gy in 0..GRID_DIM - 1 {
         for gx in 0..GRID_DIM - 1 {
             let i00 = gy * GRID_DIM + gx;
-            let (u00, u10, u01, u11) =
-                (grid_u[i00], grid_u[i00 + 1], grid_u[i00 + GRID_DIM], grid_u[i00 + GRID_DIM + 1]);
-            let (v00, v10, v01, v11) =
-                (grid_v[i00], grid_v[i00 + 1], grid_v[i00 + GRID_DIM], grid_v[i00 + GRID_DIM + 1]);
+            let (u00, u10, u01, u11) = (
+                grid_u[i00],
+                grid_u[i00 + 1],
+                grid_u[i00 + GRID_DIM],
+                grid_u[i00 + GRID_DIM + 1],
+            );
+            let (v00, v10, v01, v11) = (
+                grid_v[i00],
+                grid_v[i00 + 1],
+                grid_v[i00 + GRID_DIM],
+                grid_v[i00 + GRID_DIM + 1],
+            );
             if u00.max(u10).max(u01).max(u11) < -0.5
                 || u00.min(u10).min(u01).min(u11) > max_u_in
                 || v00.max(v10).max(v01).max(v11) < -0.5
@@ -683,7 +691,11 @@ pub(crate) fn grid2d_touches_raster<const N: usize>(
                 let fy = py as f32 * inv;
                 let (ul, ur) = (u00 + (u01 - u00) * fy, u10 + (u11 - u10) * fy);
                 let (vl, vr) = (v00 + (v01 - v00) * fy, v10 + (v11 - v10) * fy);
-                if ul.max(ur) < -0.5 || ul.min(ur) > max_u_in || vl.max(vr) < -0.5 || vl.min(vr) > max_v_in {
+                if ul.max(ur) < -0.5
+                    || ul.min(ur) > max_u_in
+                    || vl.max(vr) < -0.5
+                    || vl.min(vr) > max_v_in
+                {
                     continue;
                 }
                 for px in 0..cell {
@@ -747,10 +759,8 @@ pub fn grid2d_has_seam_or_curvature(
     for gy in 0..GRID_DIM {
         let row = gy * GRID_DIM;
         for gx in 1..(GRID_DIM - 1) {
-            let d2u =
-                (grid_u[row + gx + 1] - 2.0 * grid_u[row + gx] + grid_u[row + gx - 1]).abs();
-            let d2v =
-                (grid_v[row + gx + 1] - 2.0 * grid_v[row + gx] + grid_v[row + gx - 1]).abs();
+            let d2u = (grid_u[row + gx + 1] - 2.0 * grid_u[row + gx] + grid_u[row + gx - 1]).abs();
+            let d2v = (grid_v[row + gx + 1] - 2.0 * grid_v[row + gx] + grid_v[row + gx - 1]).abs();
             if d2u > MAX_D2 || d2v > MAX_D2 {
                 return true;
             }
@@ -977,7 +987,11 @@ impl<const N: usize> CoordPlan<N> {
                 _ => unreachable!(),
             };
 
-            if max_u < -0.5 || min_u > (ifd_w as f32 - 0.5) || max_v < -0.5 || min_v > (ifd_h as f32 - 0.5) {
+            if max_u < -0.5
+                || min_u > (ifd_w as f32 - 0.5)
+                || max_v < -0.5
+                || min_v > (ifd_h as f32 - 0.5)
+            {
                 return None;
             }
             let (src_min_col, src_max_col, src_min_row, src_max_row) =
@@ -1000,7 +1014,8 @@ impl<const N: usize> CoordPlan<N> {
             // If all 289 control points are finite, return `Grid2D` (or `None` if strictly outside
             // the raster); if any control point hits a projection domain boundary, fall through
             // to adaptive `Exact2D` so boundary 16x16 blocks are never dropped or smeared.
-            let tile_center = || mercator_to_lonlat_rad(0.5 * (min_x + max_x), 0.5 * (min_y + max_y));
+            let tile_center =
+                || mercator_to_lonlat_rad(0.5 * (min_x + max_x), 0.5 * (min_y + max_y));
             // Projection centres come from inverting the false origin (the projection structs
             // keep their internal radians private).
             let near_singularity = match crs.projection() {
@@ -1010,8 +1025,8 @@ impl<const N: usize> CoordPlan<N> {
                     let polar = (lat0.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-9;
                     !polar && {
                         let (lon_c, lat_c) = tile_center();
-                        let cos_dist =
-                            lat0.sin() * lat_c.sin() + lat0.cos() * lat_c.cos() * (lon_c - lon0).cos();
+                        let cos_dist = lat0.sin() * lat_c.sin()
+                            + lat0.cos() * lat_c.cos() * (lon_c - lon0).cos();
                         1.0 + cos_dist < 0.02
                     }
                 }
@@ -1067,7 +1082,8 @@ impl<const N: usize> CoordPlan<N> {
                 }
                 if all_finite && matches!(crs.projection(), Projection::RotatedPole(_)) {
                     // Reject Grid2D if adjacent control knots jump across the rotated ±180° antimeridian.
-                    let max_step_px = (180.0 * crs_to_pixel.a.hypot(crs_to_pixel.b)).max(1.0) as f32;
+                    let max_step_px =
+                        (180.0 * crs_to_pixel.a.hypot(crs_to_pixel.b)).max(1.0) as f32;
                     'rot_check: for gy in 0..GRID_DIM {
                         for gx in 0..GRID_DIM {
                             let u0 = grid_u[gy * GRID_DIM + gx];
@@ -1108,7 +1124,10 @@ impl<const N: usize> CoordPlan<N> {
                             let cu_max = u00.max(u10).max(u01).max(u11);
                             let cv_min = v00.min(v10).min(v01).min(v11);
                             let cv_max = v00.max(v10).max(v01).max(v11);
-                            if cu_max < -4.0 || cu_min > fw + 4.0 || cv_max < -4.0 || cv_min > fh + 4.0
+                            if cu_max < -4.0
+                                || cu_min > fw + 4.0
+                                || cv_max < -4.0
+                                || cv_min > fh + 4.0
                             {
                                 continue;
                             }
@@ -1336,8 +1355,14 @@ impl<const N: usize> CoordPlan<N> {
         if !bounds.any_in {
             return None;
         }
-        let (src_min_col, src_max_col, src_min_row, src_max_row) =
-            checked_src_bounds(bounds.min_u, bounds.max_u, bounds.min_v, bounds.max_v, ifd_w, ifd_h)?;
+        let (src_min_col, src_max_col, src_min_row, src_max_row) = checked_src_bounds(
+            bounds.min_u,
+            bounds.max_u,
+            bounds.min_v,
+            bounds.max_v,
+            ifd_w,
+            ifd_h,
+        )?;
 
         Some(Self::Exact2D {
             u,
@@ -1400,7 +1425,11 @@ impl<const N: usize> CoordPlan<N> {
     /// Returns `None` when the footprint does not intersect `[0..width) × [0..height)` or either
     /// dimension is zero.
     #[inline]
-    pub fn src_pixel_window(&self, width: u32, height: u32) -> Option<cogzilla_raster::PixelWindow> {
+    pub fn src_pixel_window(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Option<cogzilla_raster::PixelWindow> {
         if width == 0 || height == 0 {
             return None;
         }
@@ -1442,4 +1471,3 @@ impl<const N: usize> CoordPlan<N> {
 
 #[cfg(test)]
 mod rpc_plan_tests;
-

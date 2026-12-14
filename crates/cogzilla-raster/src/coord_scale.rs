@@ -60,7 +60,11 @@ pub fn exact_coord_scale(u: &[f32], v: &[f32], w: usize, h: usize) -> (f32, f32)
         let i01 = if h > 1 { i00 + w } else { i00 };
         let scale = |c: &[f32]| (c[i10] - c[i00]).hypot(c[i01] - c[i00]);
         let (sx, sy) = (scale(u), scale(v));
-        let step = if w == 1 || h == 1 { sx.max(sy) } else { sx.min(sy) };
+        let step = if w == 1 || h == 1 {
+            sx.max(sy)
+        } else {
+            sx.min(sy)
+        };
         (sx.is_finite() && sy.is_finite() && step > 1e-4)
             .then(|| (usable_scale(sx), usable_scale(sy)))
     };

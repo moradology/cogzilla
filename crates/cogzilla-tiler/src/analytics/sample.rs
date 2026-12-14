@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 #[cfg(feature = "mosaic")]
 use cogzilla_catalog::catalog::{CatalogQuery, SceneCatalog};
+use cogzilla_io::OpenedCog;
+use cogzilla_kernel::ResampleMode;
 #[cfg(feature = "mosaic")]
 use cogzilla_kernel::pixel_selection::{Fold, Selection};
 #[cfg(any(feature = "stac", feature = "mosaic"))]
 use cogzilla_kernel::point_expr::NumexprProgram as PointProgram;
-use cogzilla_io::OpenedCog;
-use cogzilla_kernel::ResampleMode;
 #[cfg(feature = "zarr")]
 use cogzilla_proj::CrsModel;
 #[cfg(feature = "zarr")]
@@ -20,26 +20,26 @@ use futures_util::future::try_join_all;
 
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
+use crate::error::TilerError;
 #[cfg(feature = "mosaic")]
 use crate::error::asset_fetch_error;
-use crate::error::TilerError;
 use crate::ortho::OrthoOptions;
-#[cfg(feature = "zarr")]
-use crate::point_batch::{normalize_batch_coords, sample_zarr_points_bands};
 use crate::point_batch::{
     CogPointSampleOptions, SampledPointMatrix, sample_cog_points_at_ifd_with_ortho,
 };
+#[cfg(feature = "zarr")]
+use crate::point_batch::{normalize_batch_coords, sample_zarr_points_bands};
 #[cfg(feature = "zarr")]
 use crate::profile::DiscretizedProfile;
 use crate::profile::select_cog_profile_ifd;
 #[cfg(feature = "stac")]
 use crate::stac::server_helpers::PointStackMode;
 
-#[cfg(feature = "zarr")]
-use super::parse::{build_points_response_json, build_profile_response_json};
 #[cfg(any(feature = "stac", feature = "mosaic"))]
 use super::parse::expression_parts;
 use super::parse::{apply_batch_expression, select_matrix_bands};
+#[cfg(feature = "zarr")]
+use super::parse::{build_points_response_json, build_profile_response_json};
 
 /// Sample one or more COGs at `lonlat_pts`, applying `expr_raw` or `bidx` selection.
 #[allow(clippy::too_many_arguments)]
@@ -179,7 +179,11 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
 
     let n_assets = names.len();
     let futs = cogs.into_iter().enumerate().map(|(idx, cog)| {
-        let sel = if mode.is_single_asset() { None } else { entry_opts[idx].1.clone() };
+        let sel = if mode.is_single_asset() {
+            None
+        } else {
+            entry_opts[idx].1.clone()
+        };
         let ortho_ref = &opts.ortho;
         let unscale = opts.unscale;
         let nodata = opts.nodata;
@@ -231,8 +235,11 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
                 nb,
             )?;
         }
-        if !mode.is_single_asset() && let Some(own_expr) = own.as_deref() {
-            let prog = PointProgram::parse(own_expr, nb).map_err(|e| TilerError::BadRequest(e.to_string()))?;
+        if !mode.is_single_asset()
+            && let Some(own_expr) = own.as_deref()
+        {
+            let prog = PointProgram::parse(own_expr, nb)
+                .map_err(|e| TilerError::BadRequest(e.to_string()))?;
             for (r_i, row) in mat.rows.iter().enumerate() {
                 for part in 0..prog.outputs().len() {
                     stack_rows[r_i].push(crate::shims::point_eval(&prog, part, row));
@@ -243,8 +250,11 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
                 on_stack.push(0);
             }
         } else {
-            let keep_cols: usize =
-                if opts.asset_as_band && mode.pick().is_none() { nb.min(1) } else { nb };
+            let keep_cols: usize = if opts.asset_as_band && mode.pick().is_none() {
+                nb.min(1)
+            } else {
+                nb
+            };
             for c in 0..keep_cols {
                 let orig_b = if let Some(sel) = sel.as_deref()
                     && !mode.is_single_asset()
@@ -253,7 +263,11 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
                 } else {
                     (c + 1) as u16
                 };
-                let desc = if opts.asset_as_band { name.clone() } else { format!("{name}_b{orig_b}") };
+                let desc = if opts.asset_as_band {
+                    name.clone()
+                } else {
+                    format!("{name}_b{orig_b}")
+                };
                 stack_descs.push(desc);
                 on_stack.push(orig_b);
             }
@@ -265,11 +279,13 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
     }
 
     let effective_expr = match opts.expr_raw {
-        Some(expr) if matches!(mode, PointStackMode::Named) => Some(crate::stac::server_helpers::rewrite_named_stac_point_expr(
-            expr,
-            &names,
-            &stacked_bands,
-        )?),
+        Some(expr) if matches!(mode, PointStackMode::Named) => {
+            Some(crate::stac::server_helpers::rewrite_named_stac_point_expr(
+                expr,
+                &names,
+                &stacked_bands,
+            )?)
+        }
         _ => rewritten_expr,
     };
 
@@ -358,8 +374,15 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
                 if seen_assets.insert(asset_url.clone()) {
                     ordered_assets.push(asset_url.clone());
                 }
-                if asset_seen_pts.entry(asset_url.clone()).or_default().insert(idx) {
-                    asset_point_indices.entry(asset_url.clone()).or_default().push(idx);
+                if asset_seen_pts
+                    .entry(asset_url.clone())
+                    .or_default()
+                    .insert(idx)
+                {
+                    asset_point_indices
+                        .entry(asset_url.clone())
+                        .or_default()
+                        .push(idx);
                 }
             }
             point_scene_order[idx].push(hrefs);
@@ -378,7 +401,10 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
         return Ok(empty);
     }
 
-    let is_multi_asset_scene = point_scene_order.iter().flatten().any(|scene| scene.len() > 1);
+    let is_multi_asset_scene = point_scene_order
+        .iter()
+        .flatten()
+        .any(|scene| scene.len() > 1);
     let single_band_slice = [1u16];
     let band_sel = if is_multi_asset_scene {
         Some(single_band_slice.as_slice())
@@ -462,20 +488,27 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
         }
     }
 
-    if !opened_any
-        && let Some(err) = last_open_err
-    {
+    if !opened_any && let Some(err) = last_open_err {
         return Err(err);
     }
 
     let (mut band_names, mut band_descriptions) = if is_multi_asset_scene {
-        let n_assets = opts
-            .assets
-            .len()
-            .max(point_scene_order.iter().flatten().map(Vec::len).max().unwrap_or(1));
+        let n_assets = opts.assets.len().max(
+            point_scene_order
+                .iter()
+                .flatten()
+                .map(Vec::len)
+                .max()
+                .unwrap_or(1),
+        );
         let bnames: Vec<String> = (1..=n_assets).map(|i| format!("b{i}")).collect();
         let bdescs: Vec<String> = (0..n_assets)
-            .map(|i| opts.assets.get(i).cloned().unwrap_or_else(|| format!("b{}", i + 1)))
+            .map(|i| {
+                opts.assets
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| format!("b{}", i + 1))
+            })
             .collect();
         (bnames, bdescs)
     } else {
@@ -524,13 +557,8 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
     let mut out_rows: Vec<Vec<f64>> = Vec::with_capacity(n_pts);
     let mut expr_row: Vec<f64> = Vec::with_capacity(fold_nb);
     for (pt_i, scenes) in point_scene_order.iter().enumerate() {
-        let mut fold = Fold::<f64>::try_new(
-            opts.pixel_selection,
-            fold_nb,
-            1,
-            opts.quality_expr,
-        )
-        .map_err(|e| TilerError::BadRequest(e.to_string()))?;
+        let mut fold = Fold::<f64>::try_new(opts.pixel_selection, fold_nb, 1, opts.quality_expr)
+            .map_err(|e| TilerError::BadRequest(e.to_string()))?;
         if let Some(nd) = opts.nodata {
             fold = fold.absent_as(nd);
         }

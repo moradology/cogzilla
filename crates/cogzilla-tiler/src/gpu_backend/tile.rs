@@ -1,11 +1,11 @@
 //! Fixed-size XYZ tile and micro-batch GPU rendering entrypoints.
 
-use bytes::Bytes;
-use cogzilla_gpu::{
-    BatchRenderOptions, GpuPixelOutput, TileCoordSlice, pack_rgb_lut,
-};
-use cogzilla_kernel::{BandSource, LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpectralExpr};
 use crate::ExprProgram;
+use bytes::Bytes;
+use cogzilla_gpu::{BatchRenderOptions, GpuPixelOutput, TileCoordSlice, pack_rgb_lut};
+use cogzilla_kernel::{
+    BandSource, LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpectralExpr,
+};
 use cogzilla_proj::CoordPlan;
 
 use super::*;
@@ -185,8 +185,13 @@ impl GpuBackend {
         let cache_key = source_id.and_then(|id| {
             source_slab_key(id.cog_id, id.ifd_idx, DecodeMask::Apply, id.band0, src)
         });
-        self.try_render_dem_input(super::dem_terrain::DemInput::Single { cache_key, src }, plan, dem, style)
-            .await
+        self.try_render_dem_input(
+            super::dem_terrain::DemInput::Single { cache_key, src },
+            plan,
+            dem,
+            style,
+        )
+        .await
     }
 
     /// Attempt GPU-accelerated VRAM-only `ExprVM -> DEM` tile rendering (non-blocking async coalesced).
@@ -200,7 +205,11 @@ impl GpuBackend {
         style: &SingleBandStyle,
     ) -> Option<Bytes> {
         self.try_render_dem_input(
-            super::dem_terrain::DemInput::Expr(ExprBands { cache_key, srcs, prog }),
+            super::dem_terrain::DemInput::Expr(ExprBands {
+                cache_key,
+                srcs,
+                prog,
+            }),
             plan,
             dem,
             style,
@@ -216,7 +225,8 @@ impl GpuBackend {
     ) -> Option<Bytes> {
         let coords = BboxCoordSource::from_coord_plan(plan);
         let (active, _guard) = self.enter_in_flight();
-        let (job, dst_w, dst_h) = self.prepare_bbox_terrain_input(input, coords, terrain, active)?;
+        let (job, dst_w, dst_h) =
+            self.prepare_bbox_terrain_input(input, coords, terrain, active)?;
         self.submit_rgba_async(job, dst_w, dst_h, terrain.format, true)
             .await
     }
@@ -234,8 +244,12 @@ impl GpuBackend {
         let cache_key = source_id.and_then(|id| {
             source_slab_key(id.cog_id, id.ifd_idx, DecodeMask::Apply, id.band0, src)
         });
-        self.try_render_terrain_input(super::dem_terrain::DemInput::Single { cache_key, src }, plan, terrain)
-            .await
+        self.try_render_terrain_input(
+            super::dem_terrain::DemInput::Single { cache_key, src },
+            plan,
+            terrain,
+        )
+        .await
     }
 
     /// Attempt GPU-accelerated VRAM-only `ExprVM -> Terrain` tile rendering (non-blocking async coalesced).
@@ -248,7 +262,11 @@ impl GpuBackend {
         terrain: TerrainOutputParams,
     ) -> Option<Bytes> {
         self.try_render_terrain_input(
-            super::dem_terrain::DemInput::Expr(ExprBands { cache_key, srcs, prog }),
+            super::dem_terrain::DemInput::Expr(ExprBands {
+                cache_key,
+                srcs,
+                prog,
+            }),
             plan,
             terrain,
         )
@@ -375,7 +393,8 @@ impl GpuBackend {
             },
             active,
         )?;
-        self.submit_rgba_async(job, dst_w, dst_h, format, true).await
+        self.submit_rgba_async(job, dst_w, dst_h, format, true)
+            .await
     }
 
     /// Attempt 3D micro-batched GPU single-band rendering of `K >= 2` separable tiles sharing the
@@ -406,9 +425,7 @@ impl GpuBackend {
             | OutputFormat::Avif { .. }
             | OutputFormat::Jxl { .. }
             | OutputFormat::Jpeg { .. }
-            | OutputFormat::RawRgba => {
-                GpuPixelOutput::Rgba8
-            }
+            | OutputFormat::RawRgba => GpuPixelOutput::Rgba8,
             _ => return None,
         };
 
@@ -459,19 +476,17 @@ impl GpuBackend {
 
         let lut = style.colormap.lut();
         let lut_u32 = pack_rgb_lut(lut.rgb());
-        let raw = self.map_gpu_result(
-            self.lock_or_fallback(&self.batcher)?.render_batch(
-                &slab,
-                &slices,
-                BatchRenderOptions {
-                    mode: gpu_mode,
-                    rescale_min: style.rescale_min,
-                    rescale_max: style.rescale_max,
-                    lut_rgba_u32: &lut_u32,
-                    output: out_kind,
-                },
-            ),
-        )?;
+        let raw = self.map_gpu_result(self.lock_or_fallback(&self.batcher)?.render_batch(
+            &slab,
+            &slices,
+            BatchRenderOptions {
+                mode: gpu_mode,
+                rescale_min: style.rescale_min,
+                rescale_max: style.rescale_max,
+                lut_rgba_u32: &lut_u32,
+                output: out_kind,
+            },
+        ))?;
 
         if raw.len() != per_tile_bytes * batch_size {
             return None;
@@ -482,7 +497,12 @@ impl GpuBackend {
             GpuPixelOutput::IndexedU8 => {
                 for i in 0..batch_size {
                     let chunk = &raw[i * per_tile_bytes..(i + 1) * per_tile_bytes];
-                    out.push(encode_indexed_u8_png(chunk, tile_size as u32, tile_size as u32, lut.rgb()));
+                    out.push(encode_indexed_u8_png(
+                        chunk,
+                        tile_size as u32,
+                        tile_size as u32,
+                        lut.rgb(),
+                    ));
                 }
             }
             GpuPixelOutput::Rgba8 => {
@@ -494,7 +514,12 @@ impl GpuBackend {
                 } else {
                     for i in 0..batch_size {
                         let chunk = &raw[i * per_tile_bytes..(i + 1) * per_tile_bytes];
-                        out.push(encode_rgba_tile(chunk, tile_size as u32, false, style.format));
+                        out.push(encode_rgba_tile(
+                            chunk,
+                            tile_size as u32,
+                            false,
+                            style.format,
+                        ));
                     }
                 }
             }

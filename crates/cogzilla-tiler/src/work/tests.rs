@@ -41,7 +41,10 @@ fn admitted_retains_working_memory_lease_until_job_drops() {
         resize_lease(&budget, &mut lease, site, thr + 1),
         Err(WorkError::Busy { .. })
     ));
-    assert_eq!((lease.bytes(), budget.live_bytes()), (thr / 2, thr / 2 + thr));
+    assert_eq!(
+        (lease.bytes(), budget.live_bytes()),
+        (thr / 2, thr / 2 + thr)
+    );
     drop(_other);
 
     let admitted = Admitted::with_lease(vec![1u8; 64], lease);

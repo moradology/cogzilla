@@ -346,7 +346,10 @@ impl GpuBackend {
             DemInput::Single { cache_key, src },
             coords,
             dem,
-            StyledDemOutput { styled: out, color_formula: None },
+            StyledDemOutput {
+                styled: out,
+                color_formula: None,
+            },
         )
     }
 

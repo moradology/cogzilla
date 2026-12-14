@@ -59,10 +59,7 @@ pub(super) fn byte_range_overflow_err(uri: &str, start: u64, len: u64) -> ZarrEr
 /// True when `err` is a cooperative cancellation of the calling request.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub(super) fn is_cancelled_io_err(err: &IoError) -> bool {
-    matches!(
-        err.root(),
-        IoError::Work(cogzilla_rt::WorkError::Cancelled)
-    )
+    matches!(err.root(), IoError::Work(cogzilla_rt::WorkError::Cancelled))
 }
 
 pub(super) fn map_range_fetch_err(
@@ -197,8 +194,7 @@ async fn store_get_ranges_validated<S: ByteStore>(
                     .iter()
                     .map(|(u, _)| (unique_ranges[*u].0, unique_ranges[*u].1))
                     .collect();
-                match fetch_ranges_validated(store, uri, &reqs, remote_val.as_ref()).await
-                {
+                match fetch_ranges_validated(store, uri, &reqs, remote_val.as_ref()).await {
                     Ok(fetched) => {
                         if fetched.len() != owned.len() {
                             let err = Arc::new(IoError::Fs(std::io::Error::new(
@@ -321,8 +317,7 @@ async fn store_get_ranges_validated<S: ByteStore>(
                 .iter()
                 .map(|&u| (unique_ranges[u].0, unique_ranges[u].1))
                 .collect();
-            match fetch_ranges_validated(store, uri, &reqs, remote_val.as_ref()).await
-            {
+            match fetch_ranges_validated(store, uri, &reqs, remote_val.as_ref()).await {
                 Ok(fetched) => {
                     for (u_idx, data) in misses.into_iter().zip(fetched) {
                         let compact = Bytes::copy_from_slice(&data);

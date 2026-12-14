@@ -10,8 +10,16 @@ fn stub_covers_all_public_module_and_class_attributes_and_py_typed_exists() {
     let pkg_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("python/cogzilla");
     let py_typed = pkg_dir.join("py.typed");
     let pyi_path = pkg_dir.join("_cogzilla.pyi");
-    assert!(py_typed.exists(), "missing PEP 561 marker: {}", py_typed.display());
-    assert!(pyi_path.exists(), "missing type stub: {}", pyi_path.display());
+    assert!(
+        py_typed.exists(),
+        "missing PEP 561 marker: {}",
+        py_typed.display()
+    );
+    assert!(
+        pyi_path.exists(),
+        "missing type stub: {}",
+        pyi_path.display()
+    );
 
     let pyi_source = std::fs::read_to_string(&pyi_path).expect("read _cogzilla.pyi");
 

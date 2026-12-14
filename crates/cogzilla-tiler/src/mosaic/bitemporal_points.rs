@@ -4,20 +4,20 @@
 use std::collections::{HashMap, HashSet};
 
 use cogzilla_catalog::catalog::SceneCatalog;
-use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::ResampleMode;
+use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_proj::lonlat_deg_to_mercator;
 use serde_json::{Value, json};
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::{TilerError, asset_fetch_error};
-use crate::mosaic::fold::SceneErrorTracker;
 use crate::mosaic::bitemporal::{
     PointWindowAcc, TemporalWindow, check_windows_availability, eval_temporal_window_point,
     query_catalog_window_with_assets_wgs84, query_catalog_windows_with_assets_wgs84,
     validate_temporal_assets, validate_window_quality_expr,
 };
+use crate::mosaic::fold::SceneErrorTracker;
 use crate::ortho::OrthoOptions;
 use crate::point_batch::{SampledPointMatrix, sample_cog_points_at_ifd};
 use crate::profile::{
@@ -29,7 +29,11 @@ use crate::stac::item::{
 };
 use crate::stac::server_ops::query_cog_point_json;
 
-fn point_fold_metadata(cog: &cogzilla_io::OpenedCog, unscale: bool, nodata: Option<f64>) -> (bool, f64) {
+fn point_fold_metadata(
+    cog: &cogzilla_io::OpenedCog,
+    unscale: bool,
+    nodata: Option<f64>,
+) -> (bool, f64) {
     let integer = !unscale && cog.index.full_res().sample_type.storable_range().is_some();
     (integer, crate::mosaic::fold::scene_absent_f64(nodata, cog))
 }
@@ -114,7 +118,10 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
                 out
             };
             let (integer, absent) = point_fold_metadata(&cog, unscale, nodata);
-            if acc.push(&sel_vals, integer, absent)?.record(&mut used_assets, w_idx, u) {
+            if acc
+                .push(&sel_vals, integer, absent)?
+                .record(&mut used_assets, w_idx, u)
+            {
                 break;
             }
         }
@@ -161,8 +168,7 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
     let n_pts = lonlat_pts.len();
     let eps = 1e-6;
     type WindowSampleMatrix = (Vec<String>, Vec<Vec<f64>>);
-    let mut per_window_mats: Vec<Option<WindowSampleMatrix>> =
-        Vec::with_capacity(windows.len());
+    let mut per_window_mats: Vec<Option<WindowSampleMatrix>> = Vec::with_capacity(windows.len());
     let mut used_assets = Vec::new();
     let mut failed_assets = Vec::new();
     let mut ref_nb: Option<usize> = None;
@@ -190,7 +196,10 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
                 if seen_assets.insert(url.clone()) {
                     ordered_assets.push(url.clone());
                 }
-                asset_point_indices.entry(url.clone()).or_default().push(pt_i);
+                asset_point_indices
+                    .entry(url.clone())
+                    .or_default()
+                    .push(pt_i);
             }
             point_scene_order[pt_i] = capped;
         }
@@ -279,7 +288,9 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
                     && let Some(&local_i) = scene_local_pos.get(url).and_then(|m| m.get(&pt_i))
                 {
                     let row = &mat.rows[local_i];
-                    if row.len() == raw_nb && acc.push(row, *integer, *absent)? == super::bitemporal::SceneStep::Done {
+                    if row.len() == raw_nb
+                        && acc.push(row, *integer, *absent)? == super::bitemporal::SceneStep::Done
+                    {
                         break;
                     }
                 }
@@ -406,13 +417,10 @@ pub async fn discretize_temporal_profile_native<S: CogBlockStore>(
             let first_url = candidates.first().ok_or_else(|| {
                 TilerError::NotFound("profile transect is completely outside mosaic bounds".into())
             })?;
-            let cog = ctx
-                .open_cog(first_url)
-                .await
-                .map_err(|e| match e {
-                    TilerError::Io(io_err) => asset_fetch_error(first_url, io_err),
-                    other => other,
-                })?;
+            let cog = ctx.open_cog(first_url).await.map_err(|e| match e {
+                TilerError::Io(io_err) => asset_fetch_error(first_url, io_err),
+                other => other,
+            })?;
             let crs = ctx.get_or_build_crs(&cog)?;
             let ifd0 = cog.index.full_res();
             let p = discretize_native_profile(

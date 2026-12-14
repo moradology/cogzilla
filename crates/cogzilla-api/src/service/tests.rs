@@ -152,9 +152,23 @@ async fn api_handle_head_options_404_405_and_request_id_echo() {
         .await;
     assert_eq!(head.status(), StatusCode::OK);
     assert_eq!(head.headers().get("x-request-id").unwrap(), "svc-head-1");
-    let cl: usize = head.headers().get(CONTENT_LENGTH).unwrap().to_str().unwrap().parse().unwrap();
+    let cl: usize = head
+        .headers()
+        .get(CONTENT_LENGTH)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
     assert!(cl > 0);
-    assert!(head.into_body().collect().await.unwrap().to_bytes().is_empty());
+    assert!(
+        head.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
 
     // Unknown route returns 404 Not Found.
     let not_found = api
@@ -199,16 +213,38 @@ async fn api_instances_isolate_engine_policies() {
     use hyper::header::CONTENT_TYPE;
 
     let html_enabled = Api::new(Arc::new(TileEngine::new(1024 * 1024)));
-    let html_disabled = Api::new(Arc::new(TileEngine::new(1024 * 1024).with_disable_html_ui(true)));
+    let html_disabled = Api::new(Arc::new(
+        TileEngine::new(1024 * 1024).with_disable_html_ui(true),
+    ));
 
     let docs_enabled = html_enabled
-        .handle(Request::builder().method(Method::GET).uri("/docs").body(Full::new(Bytes::new())).unwrap())
+        .handle(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/docs")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
         .await;
     assert_eq!(docs_enabled.status(), StatusCode::OK);
-    assert!(docs_enabled.headers().get(CONTENT_TYPE).unwrap().to_str().unwrap().starts_with("text/html"));
+    assert!(
+        docs_enabled
+            .headers()
+            .get(CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
 
     let docs_disabled = html_disabled
-        .handle(Request::builder().method(Method::GET).uri("/docs").body(Full::new(Bytes::new())).unwrap())
+        .handle(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/docs")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
         .await;
     assert_eq!(docs_disabled.status(), StatusCode::NOT_FOUND);
 
@@ -234,7 +270,15 @@ async fn api_instances_isolate_engine_policies() {
         )
         .await;
     assert_eq!(conf_json_disabled.status(), StatusCode::OK);
-    assert!(conf_json_disabled.headers().get(CONTENT_TYPE).unwrap().to_str().unwrap().starts_with("application/json"));
+    assert!(
+        conf_json_disabled
+            .headers()
+            .get(CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("application/json")
+    );
 }
 
 #[cfg(feature = "tower")]
@@ -245,13 +289,17 @@ async fn api_tower_service_clone_and_policy_isolation() {
 
     let mut svc_enabled = Api::new(Arc::new(TileEngine::new(1024 * 1024)));
     let mut svc_cloned = svc_enabled.clone();
-    let mut svc_disabled = Api::new(Arc::new(TileEngine::new(1024 * 1024).with_disable_html_ui(true)));
+    let mut svc_disabled = Api::new(Arc::new(
+        TileEngine::new(1024 * 1024).with_disable_html_ui(true),
+    ));
 
     assert!(Arc::ptr_eq(svc_enabled.engine(), svc_cloned.engine()));
     assert!(!Arc::ptr_eq(svc_enabled.engine(), svc_disabled.engine()));
 
     for svc in [&mut svc_enabled, &mut svc_cloned, &mut svc_disabled] {
-        poll_fn(|cx| Service::<Request<Full<Bytes>>>::poll_ready(svc, cx)).await.unwrap();
+        poll_fn(|cx| Service::<Request<Full<Bytes>>>::poll_ready(svc, cx))
+            .await
+            .unwrap();
     }
 
     let r1 = svc_cloned

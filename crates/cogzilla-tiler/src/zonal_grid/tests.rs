@@ -10,11 +10,26 @@ fn grid(counts: &[u32], width: usize) -> Vec<String> {
 
 #[test]
 fn all_touched_takes_centres_and_edges() {
-    let square = vec![vec![(1.2, 1.2), (3.6, 1.2), (3.6, 3.6), (1.2, 3.6), (1.2, 1.2)]];
+    let square = vec![vec![
+        (1.2, 1.2),
+        (3.6, 1.2),
+        (3.6, 3.6),
+        (1.2, 3.6),
+        (1.2, 1.2),
+    ]];
     let mask = cover_counts(std::slice::from_ref(&square), 5, 5, 1).unwrap();
-    assert_eq!(grid(&mask, 5), [".....", ".###.", ".###.", ".###.", "....."]);
+    assert_eq!(
+        grid(&mask, 5),
+        [".....", ".###.", ".###.", ".###.", "....."]
+    );
 
-    let sliver = vec![vec![(0.1, 0.1), (3.9, 2.2), (3.9, 2.3), (0.1, 0.2), (0.1, 0.1)]];
+    let sliver = vec![vec![
+        (0.1, 0.1),
+        (3.9, 2.2),
+        (3.9, 2.3),
+        (0.1, 0.2),
+        (0.1, 0.1),
+    ]];
     let mask = cover_counts(std::slice::from_ref(&sliver), 4, 3, 1).unwrap();
     assert_eq!(grid(&mask, 4), ["##..", ".###", "...#"]);
 
@@ -31,16 +46,42 @@ fn all_touched_takes_centres_and_edges() {
 
 #[test]
 fn coverage_is_the_share_of_sub_cells() {
-    let ring = vec![vec![(0.0, 0.0), (1.1, 0.0), (1.1, 1.0), (0.0, 1.0), (0.0, 0.0)]];
+    let ring = vec![vec![
+        (0.0, 0.0),
+        (1.1, 0.0),
+        (1.1, 1.0),
+        (0.0, 1.0),
+        (0.0, 0.0),
+    ]];
     let counts = cover_counts(std::slice::from_ref(&ring), 2, 1, 10).unwrap();
     assert_eq!(counts[0], 100);
     assert_eq!(counts[1], 20);
-    let huge = vec![vec![(-1.0e9, -1.0e9), (2.0e9, -1.0e9), (0.0, 2.0e9), (-1.0e9, -1.0e9)]];
-    assert_eq!(cover_counts(std::slice::from_ref(&huge), 2, 1, 10).unwrap(), [100, 100]);
+    let huge = vec![vec![
+        (-1.0e9, -1.0e9),
+        (2.0e9, -1.0e9),
+        (0.0, 2.0e9),
+        (-1.0e9, -1.0e9),
+    ]];
+    assert_eq!(
+        cover_counts(std::slice::from_ref(&huge), 2, 1, 10).unwrap(),
+        [100, 100]
+    );
     let far = vec![vec![(10.0, 10.0), (12.0, 10.0), (12.0, 12.0), (10.0, 10.0)]];
-    assert!(cover_counts(std::slice::from_ref(&far), 2, 1, 10).unwrap().iter().all(|c| *c == 0));
+    assert!(
+        cover_counts(std::slice::from_ref(&far), 2, 1, 10)
+            .unwrap()
+            .iter()
+            .all(|c| *c == 0)
+    );
     let comb: Vec<Ring> = (0..4096)
-        .map(|i| vec![(0.0, i as f64), (64.0, i as f64), (64.0, i as f64 + 0.5), (0.0, i as f64)])
+        .map(|i| {
+            vec![
+                (0.0, i as f64),
+                (64.0, i as f64),
+                (64.0, i as f64 + 0.5),
+                (0.0, i as f64),
+            ]
+        })
         .collect();
     assert!(cover_counts(std::slice::from_ref(&comb), 64, 64, 1).is_ok());
     assert!(cover_counts(std::slice::from_ref(&comb), 64, 64, 1000).is_err());
@@ -77,11 +118,21 @@ fn statistics_follow_rio_tiler() {
     assert_eq!(s["count"], 1.0);
     assert_eq!(s["median"], 3.0);
 
-    let opts = StatsOptions { categorical: true, categories: vec![2.0, 4.0], ..Default::default() };
+    let opts = StatsOptions {
+        categorical: true,
+        categories: vec![2.0, 4.0],
+        ..Default::default()
+    };
     let s = band_statistics(&values, &coverage, "x", &opts);
     assert_eq!(s["histogram"], json!([[2, 0], [2, 4]]));
-    let opts = StatsOptions { bins: Bins::Edges(vec![0.0, 2.0, 10.0]), ..Default::default() };
-    assert_eq!(band_statistics(&values, &coverage, "x", &opts)["histogram"][0], json!([1, 7]));
+    let opts = StatsOptions {
+        bins: Bins::Edges(vec![0.0, 2.0, 10.0]),
+        ..Default::default()
+    };
+    assert_eq!(
+        band_statistics(&values, &coverage, "x", &opts)["histogram"][0],
+        json!([1, 7])
+    );
     let opts = StatsOptions {
         bins: Bins::Count(2),
         range: Some((0.0, 4.0)),
@@ -107,16 +158,28 @@ fn diagonal_burn_owns_interior_corners_and_excludes_terminal_corner() {
     ] {
         let b = (2.0, 2.0);
         for line in [vec![a, b], vec![b, a]] {
-            let shape = GridShape { lines: vec![line], ..Default::default() };
-            assert_eq!(grid(&shape_cover_counts(&shape, 5, 5, 1).unwrap(), 5), expected);
+            let shape = GridShape {
+                lines: vec![line],
+                ..Default::default()
+            };
+            assert_eq!(
+                grid(&shape_cover_counts(&shape, 5, 5, 1).unwrap(), 5),
+                expected
+            );
         }
     }
 }
 
 #[test]
 fn short_lines_crossing_a_grid_edge_burn_both_cells() {
-    for (a, b, w, h) in [((0.998, 0.5), (1.002, 0.5), 2, 1), ((0.5, 0.998), (0.5, 1.002), 1, 2)] {
-        let shape = GridShape { lines: vec![vec![a, b]], ..Default::default() };
+    for (a, b, w, h) in [
+        ((0.998, 0.5), (1.002, 0.5), 2, 1),
+        ((0.5, 0.998), (0.5, 1.002), 1, 2),
+    ] {
+        let shape = GridShape {
+            lines: vec![vec![a, b]],
+            ..Default::default()
+        };
         assert_eq!(shape_cover_counts(&shape, w, h, 1).unwrap(), [1, 1]);
     }
 }
@@ -124,7 +187,13 @@ fn short_lines_crossing_a_grid_edge_burn_both_cells() {
 #[test]
 fn lines_and_points_burn_the_cells_they_touch() {
     let shape = GridShape {
-        polygons: vec![vec![vec![(3.2, 0.2), (4.8, 0.2), (4.8, 1.8), (3.2, 1.8), (3.2, 0.2)]]],
+        polygons: vec![vec![vec![
+            (3.2, 0.2),
+            (4.8, 0.2),
+            (4.8, 1.8),
+            (3.2, 1.8),
+            (3.2, 0.2),
+        ]]],
         lines: vec![vec![(0.2, 0.5), (2.8, 0.5)], vec![(3.5, 0.5), (4.5, 1.5)]],
         points: vec![(0.5, 2.5)],
     };
@@ -167,5 +236,13 @@ fn cover_counts(
     height: usize,
     scale: usize,
 ) -> Result<Vec<u32>, String> {
-    shape_cover_counts(&GridShape { polygons: polygons.to_vec(), ..Default::default() }, width, height, scale)
+    shape_cover_counts(
+        &GridShape {
+            polygons: polygons.to_vec(),
+            ..Default::default()
+        },
+        width,
+        height,
+        scale,
+    )
 }

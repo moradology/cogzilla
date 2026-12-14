@@ -17,7 +17,10 @@ pub(super) use cogzilla_tiler::geo::{
 
 /// A `/bounds` document as TiTiler wrote it from 0.19 until it dropped the route in 0.25:
 /// the bounds and the CRS they are in, which is WGS84 unless `crs=` asked for another.
-pub(super) fn bounds_document(bounds: [f64; 4], asked: Option<&(CrsModel, u16)>) -> serde_json::Value {
+pub(super) fn bounds_document(
+    bounds: [f64; 4],
+    asked: Option<&(CrsModel, u16)>,
+) -> serde_json::Value {
     serde_json::json!({ "bounds": bounds, "crs": crs_uri(asked.map_or(4326, |(_, epsg)| *epsg)) })
 }
 

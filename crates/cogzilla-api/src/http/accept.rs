@@ -4,7 +4,9 @@ use crate::api::parsing::parse_y_scale_ext;
 
 /// Whether `segs` is a `.../tiles/[{tms}/]{z}/{x}/{y}` route with no format extension.
 pub(super) fn is_extensionless_tile(segs: &[&str]) -> bool {
-    let Some(i) = segs.iter().rposition(|s| *s == "tiles") else { return false };
+    let Some(i) = segs.iter().rposition(|s| *s == "tiles") else {
+        return false;
+    };
     let rest = &segs[i + 1..];
     let n = rest.len();
     matches!(n, 3 | 4)
@@ -93,7 +95,11 @@ pub(crate) struct TileVariantKey<'a> {
 
 impl<'a> TileVariantKey<'a> {
     pub(crate) fn new(path: &'a str, negotiation: &Negotiation, grids_gen: Option<u64>) -> Self {
-        Self { path, accept: negotiation.cache_salt(), grids_gen }
+        Self {
+            path,
+            accept: negotiation.cache_salt(),
+            grids_gen,
+        }
     }
 
     /// The path salted with the negotiated format (`{path}|accept={fmt}`); borrowed when unsalted.
@@ -116,8 +122,11 @@ impl<'a> TileVariantKey<'a> {
 
 /// All `Accept` header lines joined with `", "` (RFC 9110 §5.3 list combination).
 pub(super) fn joined_accept(headers: &hyper::HeaderMap) -> Option<String> {
-    let parts: Vec<&str> =
-        headers.get_all(hyper::header::ACCEPT).iter().filter_map(|v| v.to_str().ok()).collect();
+    let parts: Vec<&str> = headers
+        .get_all(hyper::header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
@@ -183,7 +192,11 @@ pub(super) fn negotiate(accept: &str) -> Option<&'static str> {
     let jpeg_explicit = q[4].unwrap_or(0.0);
     let baseline = png.max(jpeg_explicit);
     // Builds without the AVIF or JXL encoder never offer them.
-    let avif = if cfg!(feature = "avif-encode") { q[0].unwrap_or(0.0) } else { 0.0 };
+    let avif = if cfg!(feature = "avif-encode") {
+        q[0].unwrap_or(0.0)
+    } else {
+        0.0
+    };
     let jxl = if cogzilla_tiler::JXL_ENCODE_ENABLED {
         q[1].unwrap_or(0.0)
     } else {
@@ -214,7 +227,10 @@ mod tests {
     #[test]
     fn negotiate_respects_explicit_types_and_q() {
         assert_eq!(negotiate("image/avif, image/webp, image/png"), Some("avif"));
-        assert_eq!(negotiate("image/avif,image/webp,image/apng,image/*,*/*;q=0.8"), Some("avif"));
+        assert_eq!(
+            negotiate("image/avif,image/webp,image/apng,image/*,*/*;q=0.8"),
+            Some("avif")
+        );
         assert_eq!(negotiate("image/avif;q=0.5, image/webp"), Some("webp"));
         assert_eq!(negotiate("image/webp;q=0.5, image/png"), Some("png"));
         assert_eq!(negotiate("image/avif;q=0, image/png"), Some("png"));
@@ -229,7 +245,10 @@ mod tests {
         assert_eq!(negotiate("image/jxl;q=0.7, image/webp;q=0.9"), Some("webp"));
         assert_eq!(negotiate("image/jxl;q=0, image/webp;q=0.8"), Some("webp"));
         assert_eq!(negotiate("image/jxl;q=0, image/*;q=0.8"), None);
-        assert_eq!(negotiate("image/jxl;profile=foo;q=1, image/png;q=0.8"), Some("png"));
+        assert_eq!(
+            negotiate("image/jxl;profile=foo;q=1, image/png;q=0.8"),
+            Some("png")
+        );
         assert_eq!(negotiate("image/jpeg;q=1, image/jxl;q=0.1"), Some("jpg"));
         assert_eq!(
             negotiate("image/jpeg, image/jxl;q=0.5, image/png;q=0"),
@@ -248,39 +267,96 @@ mod tests {
         assert_eq!(negotiate("*/*"), None);
         assert_eq!(negotiate("image/*"), None);
         assert_eq!(negotiate("image/png, image/jpeg;q=0"), Some("png"));
-        assert_eq!(negotiate("image/png;q=0, image/*;q=1, image/webp;q=0.5"), Some("webp"));
+        assert_eq!(
+            negotiate("image/png;q=0, image/*;q=1, image/webp;q=0.5"),
+            Some("webp")
+        );
         assert_eq!(negotiate("image/png;q=0, */*"), None);
     }
 
     #[test]
     fn negotiable_paths() {
-        assert!(is_negotiable_tile_path(&["cog", "tiles", "WebMercatorQuad", "1", "2", "3"]));
-        assert!(is_negotiable_tile_path(&["cog", "tiles", "WebMercatorQuad", "1", "2", "3@2x"]));
-        assert!(!is_negotiable_tile_path(&["cog", "tiles", "WebMercatorQuad", "1", "2", "3.png"]));
-        assert!(!is_negotiable_tile_path(&["cog", "tiles", "WebMercatorQuad"]));
-        assert!(!is_negotiable_tile_path(&["pmtiles", "tiles", "WebMercatorQuad", "1", "2", "3"]));
+        assert!(is_negotiable_tile_path(&[
+            "cog",
+            "tiles",
+            "WebMercatorQuad",
+            "1",
+            "2",
+            "3"
+        ]));
+        assert!(is_negotiable_tile_path(&[
+            "cog",
+            "tiles",
+            "WebMercatorQuad",
+            "1",
+            "2",
+            "3@2x"
+        ]));
+        assert!(!is_negotiable_tile_path(&[
+            "cog",
+            "tiles",
+            "WebMercatorQuad",
+            "1",
+            "2",
+            "3.png"
+        ]));
+        assert!(!is_negotiable_tile_path(&[
+            "cog",
+            "tiles",
+            "WebMercatorQuad"
+        ]));
+        assert!(!is_negotiable_tile_path(&[
+            "pmtiles",
+            "tiles",
+            "WebMercatorQuad",
+            "1",
+            "2",
+            "3"
+        ]));
     }
 
     #[test]
     fn negotiation_states() {
         let off = Negotiation::resolve(false, false, Some("image/png"));
         assert_eq!(off, Negotiation::Off);
-        assert_eq!((off.vary(), off.cache_salt(), off.is_chosen()), (None, None, false));
+        assert_eq!(
+            (off.vary(), off.cache_salt(), off.is_chosen()),
+            (None, None, false)
+        );
 
         let none = Negotiation::resolve(true, true, Some("*/*"));
-        assert_eq!(none, Negotiation::NoMatch { explicit_auto: true });
-        assert_eq!(Negotiation::resolve(true, false, None), Negotiation::NoMatch { explicit_auto: false });
-        assert_eq!((none.vary(), none.cache_salt(), none.chosen_format()), (Some("Accept"), None, None));
+        assert_eq!(
+            none,
+            Negotiation::NoMatch {
+                explicit_auto: true
+            }
+        );
+        assert_eq!(
+            Negotiation::resolve(true, false, None),
+            Negotiation::NoMatch {
+                explicit_auto: false
+            }
+        );
+        assert_eq!(
+            (none.vary(), none.cache_salt(), none.chosen_format()),
+            (Some("Accept"), None, None)
+        );
 
         let png = Negotiation::resolve(true, false, Some("image/png"));
         assert_eq!(png, Negotiation::Chosen { fmt: "png" });
-        assert_eq!((png.vary(), png.cache_salt(), png.is_chosen()), (Some("Accept"), Some("png"), true));
+        assert_eq!(
+            (png.vary(), png.cache_salt(), png.is_chosen()),
+            (Some("Accept"), Some("png"), true)
+        );
     }
 
     #[test]
     fn tile_variant_keys_are_distinct() {
         let off = TileVariantKey::new("/cog/tiles/1/2/3", &Negotiation::Off, None);
-        assert!(matches!(off.salted_path(), std::borrow::Cow::Borrowed("/cog/tiles/1/2/3")));
+        assert!(matches!(
+            off.salted_path(),
+            std::borrow::Cow::Borrowed("/cog/tiles/1/2/3")
+        ));
         assert_eq!(off.cache_key("url=a"), "/cog/tiles/1/2/3?url=a");
         let keys = [
             off.cache_key("url=a"),
@@ -291,7 +367,14 @@ mod tests {
         ];
         // `NoMatch` serves the default output: same key as `Off` for the same path and query.
         assert_eq!(
-            TileVariantKey::new("/p", &Negotiation::NoMatch { explicit_auto: true }, None).cache_key("q"),
+            TileVariantKey::new(
+                "/p",
+                &Negotiation::NoMatch {
+                    explicit_auto: true
+                },
+                None
+            )
+            .cache_key("q"),
             TileVariantKey::new("/p", &Negotiation::Off, None).cache_key("q"),
         );
         assert_eq!(keys[3], "/p|accept=webp?q#grids=1");
@@ -304,7 +387,10 @@ mod tests {
         let mut h = hyper::HeaderMap::new();
         h.append(hyper::header::ACCEPT, "image/png;q=0.5".parse().unwrap());
         h.append(hyper::header::ACCEPT, "image/webp".parse().unwrap());
-        assert_eq!(joined_accept(&h).as_deref(), Some("image/png;q=0.5, image/webp"));
+        assert_eq!(
+            joined_accept(&h).as_deref(),
+            Some("image/png;q=0.5, image/webp")
+        );
         assert_eq!(negotiate(&joined_accept(&h).unwrap()), Some("webp"));
     }
 }

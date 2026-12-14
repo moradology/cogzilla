@@ -79,7 +79,11 @@ fn array_meta_chunk_count_does_not_overflow_2842() {
     });
     let meta = ArrayMeta::from_v3_value(&meta_json).expect("v3 meta parses");
     let count = meta.chunk_count();
-    assert_eq!(count, u64::MAX, "chunk_count must saturate instead of panicking/wrapping");
+    assert_eq!(
+        count,
+        u64::MAX,
+        "chunk_count must saturate instead of panicking/wrapping"
+    );
 }
 
 #[test]

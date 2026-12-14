@@ -124,11 +124,16 @@ fn per_site_denials_track_busy_too_large_growth_and_match_aggregates() {
     let budget = Arc::new(WorkingMemoryBudget::new(1024));
 
     // Zero-byte and successful reservations must not increment denials.
-    let _z = budget.try_acquire_at(WorkingMemorySite::BboxRender, 0).unwrap();
+    let _z = budget
+        .try_acquire_at(WorkingMemorySite::BboxRender, 0)
+        .unwrap();
     let mut lease = budget
         .try_acquire_at(WorkingMemorySite::BboxRender, 700)
         .unwrap();
-    assert_eq!(budget.denial_snapshot(), WorkingMemoryDenialSnapshot::default());
+    assert_eq!(
+        budget.denial_snapshot(),
+        WorkingMemoryDenialSnapshot::default()
+    );
 
     // Busy denial on tagged site.
     assert!(matches!(
@@ -142,14 +147,29 @@ fn per_site_denials_track_busy_too_large_growth_and_match_aggregates() {
     ));
     let _ = budget.reject_too_large_at(WorkingMemorySite::MixedGridBbox, u64::MAX);
     // Failed lease growth uses Unspecified.
-    assert!(matches!(lease.try_grow_to(2048), Err(WorkError::TooLarge { .. })));
+    assert!(matches!(
+        lease.try_grow_to(2048),
+        Err(WorkError::TooLarge { .. })
+    ));
 
     let snap = budget.snapshot();
     let denials = budget.denial_snapshot();
-    assert_eq!(denials.sites[WorkingMemorySite::NativeZonal.index()].busy, 1);
-    assert_eq!(denials.sites[WorkingMemorySite::Pansharpen.index()].too_large, 1);
-    assert_eq!(denials.sites[WorkingMemorySite::MixedGridBbox.index()].too_large, 1);
-    assert_eq!(denials.sites[WorkingMemorySite::Unspecified.index()].too_large, 1);
+    assert_eq!(
+        denials.sites[WorkingMemorySite::NativeZonal.index()].busy,
+        1
+    );
+    assert_eq!(
+        denials.sites[WorkingMemorySite::Pansharpen.index()].too_large,
+        1
+    );
+    assert_eq!(
+        denials.sites[WorkingMemorySite::MixedGridBbox.index()].too_large,
+        1
+    );
+    assert_eq!(
+        denials.sites[WorkingMemorySite::Unspecified.index()].too_large,
+        1
+    );
 
     let sum_busy: u64 = denials.sites.iter().map(|s| s.busy).sum();
     let sum_too_large: u64 = denials.sites.iter().map(|s| s.too_large).sum();
@@ -244,7 +264,10 @@ fn busy_burst_closes_only_when_rejected_request_would_fit() {
 fn busy_burst_unlimited_overflow_stays_open_until_headroom_fits() {
     let budget = Arc::new(WorkingMemoryBudget::unlimited());
     let held = budget.try_acquire(10).unwrap();
-    assert!(matches!(budget.try_acquire(u64::MAX), Err(WorkError::Busy { .. })));
+    assert!(matches!(
+        budget.try_acquire(u64::MAX),
+        Err(WorkError::Busy { .. })
+    ));
     assert!(budget.snapshot().busy_active);
     drop(held);
     let s = budget.snapshot();

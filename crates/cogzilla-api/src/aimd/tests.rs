@@ -46,7 +46,10 @@ fn aimd_additive_increase_and_multiplicative_decrease() {
     }
     drop(guards);
     let after_inc = lim.current_limit();
-    assert!(after_inc > 20, "expected additive increase, got {after_inc}");
+    assert!(
+        after_inc > 20,
+        "expected additive increase, got {after_inc}"
+    );
 
     // Simulate overload -> multiplicative decrease (after 100ms cooldown)
     std::thread::sleep(Duration::from_millis(105));
@@ -118,7 +121,10 @@ fn aimd_recovers_to_initial_limit_after_overload_subsides() {
     let lim = AimdLimiter::new(true, 16, 4, 64, 50);
     lim.record_overload();
     let decreased = lim.current_limit();
-    assert!(decreased < 16, "expected decrease below 16, got {decreased}");
+    assert!(
+        decreased < 16,
+        "expected decrease below 16, got {decreased}"
+    );
 
     // Wait past the 100ms post-decrease cooldown, then complete fast sequential requests.
     std::thread::sleep(Duration::from_millis(105));
@@ -182,7 +188,11 @@ fn aimd_concurrent_increase_and_decrease_stay_in_bounds() {
 #[test]
 fn aimd_high_upstream_wait_with_low_cpu_work_does_not_shrink_limit() {
     let lim = AimdLimiter::new(true, 16, 4, 64, 15);
-    for class in [WorkloadClass::Metadata, WorkloadClass::Tile, WorkloadClass::Heavy] {
+    for class in [
+        WorkloadClass::Metadata,
+        WorkloadClass::Tile,
+        WorkloadClass::Heavy,
+    ] {
         let initial = lim.current_limit_for(class);
         let mut p1 = lim.try_acquire_class(class).unwrap();
         let mut p2 = lim.try_acquire_class(class).unwrap();
@@ -273,56 +283,194 @@ fn aimd_default_limits_for_cpu_and_gpu() {
 fn workload_class_path_classification() {
     // Control plane / catalog / metadata
     assert_eq!(WorkloadClass::classify_path("/"), WorkloadClass::Metadata);
-    assert_eq!(WorkloadClass::classify_path("/healthz"), WorkloadClass::Metadata);
-    assert_eq!(WorkloadClass::classify_path("/metrics"), WorkloadClass::Metadata);
-    assert_eq!(WorkloadClass::classify_path("/openapi.json"), WorkloadClass::Metadata);
-    assert_eq!(WorkloadClass::classify_path("/colorMaps/viridis"), WorkloadClass::Metadata);
-    assert_eq!(WorkloadClass::classify_path("/tileMatrixSets/WebMercatorQuad"), WorkloadClass::Metadata);
-    assert_eq!(WorkloadClass::classify_path("/algorithms/hillshade"), WorkloadClass::Metadata);
-    assert_eq!(WorkloadClass::classify_path("/cog/info"), WorkloadClass::Metadata);
-    assert_eq!(WorkloadClass::classify_path("/cog/bounds"), WorkloadClass::Metadata);
-    assert_eq!(WorkloadClass::classify_path("/cog/tilejson.json"), WorkloadClass::Metadata);
-    assert_eq!(WorkloadClass::classify_path("/cog/WebMercatorQuad/map.html"), WorkloadClass::Metadata);
-    assert_eq!(WorkloadClass::classify_path("/cog/WebMercatorQuad/WMTSCapabilities.xml"), WorkloadClass::Metadata);
-    assert_eq!(WorkloadClass::classify_path("/stac/assets"), WorkloadClass::Metadata);
-    assert_eq!(WorkloadClass::classify_path("/stac/renders/rgb"), WorkloadClass::Metadata);
-    assert_eq!(WorkloadClass::classify_path("/zarr/dataset/coordinates/time"), WorkloadClass::Metadata);
-    assert_eq!(WorkloadClass::classify_path("/pmtiles/info"), WorkloadClass::Metadata);
-    assert_eq!(WorkloadClass::classify_path("/mosaicjson/"), WorkloadClass::Metadata);
-    assert_eq!(WorkloadClass::classify_path("/mosaic/register"), WorkloadClass::Metadata);
-    assert_eq!(WorkloadClass::classify_path("/mosaic/mycat/info"), WorkloadClass::Metadata);
-    assert_eq!(WorkloadClass::classify_path("/mosaic/mycat/bbox/0,0,1,1/assets"), WorkloadClass::Metadata);
-    assert_eq!(WorkloadClass::classify_path("/searches/abc123/info"), WorkloadClass::Metadata);
-    assert_eq!(WorkloadClass::classify_path("/collections/c1/items/i1/info"), WorkloadClass::Metadata);
+    assert_eq!(
+        WorkloadClass::classify_path("/healthz"),
+        WorkloadClass::Metadata
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/metrics"),
+        WorkloadClass::Metadata
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/openapi.json"),
+        WorkloadClass::Metadata
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/colorMaps/viridis"),
+        WorkloadClass::Metadata
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/tileMatrixSets/WebMercatorQuad"),
+        WorkloadClass::Metadata
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/algorithms/hillshade"),
+        WorkloadClass::Metadata
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/cog/info"),
+        WorkloadClass::Metadata
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/cog/bounds"),
+        WorkloadClass::Metadata
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/cog/tilejson.json"),
+        WorkloadClass::Metadata
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/cog/WebMercatorQuad/map.html"),
+        WorkloadClass::Metadata
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/cog/WebMercatorQuad/WMTSCapabilities.xml"),
+        WorkloadClass::Metadata
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/stac/assets"),
+        WorkloadClass::Metadata
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/stac/renders/rgb"),
+        WorkloadClass::Metadata
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/zarr/dataset/coordinates/time"),
+        WorkloadClass::Metadata
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/pmtiles/info"),
+        WorkloadClass::Metadata
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/mosaicjson/"),
+        WorkloadClass::Metadata
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/mosaic/register"),
+        WorkloadClass::Metadata
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/mosaic/mycat/info"),
+        WorkloadClass::Metadata
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/mosaic/mycat/bbox/0,0,1,1/assets"),
+        WorkloadClass::Metadata
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/searches/abc123/info"),
+        WorkloadClass::Metadata
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/collections/c1/items/i1/info"),
+        WorkloadClass::Metadata
+    );
 
     // Tile / point renders
-    assert_eq!(WorkloadClass::classify_path("/cog/tiles/WebMercatorQuad/10/512/341.png"), WorkloadClass::Tile);
-    assert_eq!(WorkloadClass::classify_path("/cog/point/-122.4,37.8"), WorkloadClass::Tile);
-    assert_eq!(WorkloadClass::classify_path("/tiles/statistics/3/1/2.png"), WorkloadClass::Tile);
-    assert_eq!(WorkloadClass::classify_path("/zarr/tiles/WebMercatorQuad/5/10/12.png"), WorkloadClass::Tile);
-    assert_eq!(WorkloadClass::classify_path("/pmtiles/tiles/WebMercatorQuad/5/10/12.mvt"), WorkloadClass::Tile);
-    assert_eq!(WorkloadClass::classify_path("/stac/tiles/WebMercatorQuad/5/10/12.png"), WorkloadClass::Tile);
-    assert_eq!(WorkloadClass::classify_path("/mosaic/mycat/tiles/WebMercatorQuad/5/10/12.png"), WorkloadClass::Tile);
-    assert_eq!(WorkloadClass::classify_path("/collections/c1/items/i1/tiles/WebMercatorQuad/5/10/12.png"), WorkloadClass::Tile);
+    assert_eq!(
+        WorkloadClass::classify_path("/cog/tiles/WebMercatorQuad/10/512/341.png"),
+        WorkloadClass::Tile
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/cog/point/-122.4,37.8"),
+        WorkloadClass::Tile
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/tiles/statistics/3/1/2.png"),
+        WorkloadClass::Tile
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/zarr/tiles/WebMercatorQuad/5/10/12.png"),
+        WorkloadClass::Tile
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/pmtiles/tiles/WebMercatorQuad/5/10/12.mvt"),
+        WorkloadClass::Tile
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/stac/tiles/WebMercatorQuad/5/10/12.png"),
+        WorkloadClass::Tile
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/mosaic/mycat/tiles/WebMercatorQuad/5/10/12.png"),
+        WorkloadClass::Tile
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/collections/c1/items/i1/tiles/WebMercatorQuad/5/10/12.png"),
+        WorkloadClass::Tile
+    );
 
     // Heavy analytics / extraction / arbitrary-size renders
-    assert_eq!(WorkloadClass::classify_path("/cog/statistics"), WorkloadClass::Heavy);
-    assert_eq!(WorkloadClass::classify_path("/cog/preview.png"), WorkloadClass::Heavy);
-    assert_eq!(WorkloadClass::classify_path("/cog/preview/512x512.png"), WorkloadClass::Heavy);
-    assert_eq!(WorkloadClass::classify_path("/cog/wms"), WorkloadClass::Heavy);
-    assert_eq!(WorkloadClass::classify_path("/cog/map"), WorkloadClass::Heavy);
-    assert_eq!(WorkloadClass::classify_path("/stac/map"), WorkloadClass::Heavy);
-    assert_eq!(WorkloadClass::classify_path("/cog/bbox/-122,37,-121,38.png"), WorkloadClass::Heavy);
-    assert_eq!(WorkloadClass::classify_path("/cog/feature"), WorkloadClass::Heavy);
-    assert_eq!(WorkloadClass::classify_path("/cog/points"), WorkloadClass::Heavy);
-    assert_eq!(WorkloadClass::classify_path("/cog/profile"), WorkloadClass::Heavy);
-    assert_eq!(WorkloadClass::classify_path("/cog/contours"), WorkloadClass::Heavy);
-    assert_eq!(WorkloadClass::classify_path("/stac/asset_statistics"), WorkloadClass::Heavy);
-    assert_eq!(WorkloadClass::classify_path("/zarr/timeseries/-122,37"), WorkloadClass::Heavy);
-    assert_eq!(WorkloadClass::classify_path("/mosaic/mycat/statistics"), WorkloadClass::Heavy);
-    assert_eq!(WorkloadClass::classify_path("/mosaic/mycat/bbox/-122,37,-121,38.png"), WorkloadClass::Heavy);
-    assert_eq!(WorkloadClass::classify_path("/searches/abc123/statistics"), WorkloadClass::Heavy);
-    assert_eq!(WorkloadClass::classify_path("/collections/c1/items/i1/bbox/-122,37,-121,38.png"), WorkloadClass::Heavy);
+    assert_eq!(
+        WorkloadClass::classify_path("/cog/statistics"),
+        WorkloadClass::Heavy
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/cog/preview.png"),
+        WorkloadClass::Heavy
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/cog/preview/512x512.png"),
+        WorkloadClass::Heavy
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/cog/wms"),
+        WorkloadClass::Heavy
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/cog/map"),
+        WorkloadClass::Heavy
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/stac/map"),
+        WorkloadClass::Heavy
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/cog/bbox/-122,37,-121,38.png"),
+        WorkloadClass::Heavy
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/cog/feature"),
+        WorkloadClass::Heavy
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/cog/points"),
+        WorkloadClass::Heavy
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/cog/profile"),
+        WorkloadClass::Heavy
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/cog/contours"),
+        WorkloadClass::Heavy
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/stac/asset_statistics"),
+        WorkloadClass::Heavy
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/zarr/timeseries/-122,37"),
+        WorkloadClass::Heavy
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/mosaic/mycat/statistics"),
+        WorkloadClass::Heavy
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/mosaic/mycat/bbox/-122,37,-121,38.png"),
+        WorkloadClass::Heavy
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/searches/abc123/statistics"),
+        WorkloadClass::Heavy
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/collections/c1/items/i1/bbox/-122,37,-121,38.png"),
+        WorkloadClass::Heavy
+    );
 }
 
 #[test]

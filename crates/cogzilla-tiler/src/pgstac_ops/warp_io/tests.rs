@@ -1,10 +1,10 @@
-use cogzilla_zonal::PolygonMaskCrsExt;
 use super::*;
 use cogzilla_io::MemoryByteStore;
 use cogzilla_raster::SampleType;
 use cogzilla_tiff::geotiff::{
     GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
 };
+use cogzilla_zonal::PolygonMaskCrsExt;
 
 fn lonlat_to_mercator_m(lon: f64, lat: f64) -> (f64, f64) {
     CrsModel::WEB_MERCATOR.from_lonlat_deg(lon, lat)
@@ -44,7 +44,16 @@ async fn warp_nearest_rejects_unrepresentable_nodata_and_handles_out_of_bounds()
     let vals: Vec<f64> = (0..32).map(|i| f64::from(i % 200)).collect();
     store.insert(
         "mem://warp_io_u8_oob.tif",
-        make_cog(&vals, 2, 4, 4, SampleType::Uint8, None, [0.0, 0.0, 4.0, 4.0], 4326),
+        make_cog(
+            &vals,
+            2,
+            4,
+            4,
+            SampleType::Uint8,
+            None,
+            [0.0, 0.0, 4.0, 4.0],
+            4326,
+        ),
     );
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
     let cog = tiler.open_cog("mem://warp_io_u8_oob.tif").await.unwrap();
@@ -237,7 +246,16 @@ async fn warp_nearest_f64_preserves_double_precision_and_handles_oob_and_nodata(
     let vals: Vec<f64> = (0..16).map(|i| base + f64::from(i)).collect();
     store.insert(
         "mem://warp_io_f64_prec.tif",
-        make_cog(&vals, 1, 4, 4, SampleType::Float64, None, [0.0, 0.0, 4.0, 4.0], 4326),
+        make_cog(
+            &vals,
+            1,
+            4,
+            4,
+            SampleType::Float64,
+            None,
+            [0.0, 0.0, 4.0, 4.0],
+            4326,
+        ),
     );
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
     let cog = tiler.open_cog("mem://warp_io_f64_prec.tif").await.unwrap();
@@ -306,18 +324,42 @@ async fn resampled_planes_and_f64_support_wgs84_mercator_and_polygon_mask() {
     }
     store.insert(
         "mem://warp_io_resampled_wgs84.tif",
-        make_cog(&vals, 2, 4, 4, SampleType::Float64, None, [0.0, 0.0, 4.0, 4.0], 4326),
+        make_cog(
+            &vals,
+            2,
+            4,
+            4,
+            SampleType::Float64,
+            None,
+            [0.0, 0.0, 4.0, 4.0],
+            4326,
+        ),
     );
     let (x0, y0) = lonlat_to_mercator_m(0.0, 0.0);
     let (x1, y1) = lonlat_to_mercator_m(4.0, 4.0);
     store.insert(
         "mem://warp_io_resampled_merc.tif",
-        make_cog(&vals, 2, 4, 4, SampleType::Float64, None, [x0, y0, x1, y1], 3857),
+        make_cog(
+            &vals,
+            2,
+            4,
+            4,
+            SampleType::Float64,
+            None,
+            [x0, y0, x1, y1],
+            3857,
+        ),
     );
 
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
-    let cog_wgs = tiler.open_cog("mem://warp_io_resampled_wgs84.tif").await.unwrap();
-    let cog_merc = tiler.open_cog("mem://warp_io_resampled_merc.tif").await.unwrap();
+    let cog_wgs = tiler
+        .open_cog("mem://warp_io_resampled_wgs84.tif")
+        .await
+        .unwrap();
+    let cog_merc = tiler
+        .open_cog("mem://warp_io_resampled_merc.tif")
+        .await
+        .unwrap();
 
     // WGS84 f32 resampled_planes with Bilinear
     let p32 = resampled_planes(
@@ -569,11 +611,20 @@ async fn warp_nearest_and_f64_unscale_with_and_without_nodata_override() {
     )
     .await
     .unwrap();
-    assert!(p32_ovr[0][0].is_nan(), "OOB pixel must remain NaN under post_nodata");
-    assert!(p32_ovr[1][0].is_nan(), "OOB pixel must remain NaN in band 2");
+    assert!(
+        p32_ovr[0][0].is_nan(),
+        "OOB pixel must remain NaN under post_nodata"
+    );
+    assert!(
+        p32_ovr[1][0].is_nan(),
+        "OOB pixel must remain NaN in band 2"
+    );
     assert!((p32_ovr[0][1] - (-489.5)).abs() < 1e-3);
     assert!((p32_ovr[0][2] - 10.5).abs() < 1e-4);
-    assert!(p32_ovr[0][3].is_nan(), "overridden nodata pixel must be NaN");
+    assert!(
+        p32_ovr[0][3].is_nan(),
+        "overridden nodata pixel must be NaN"
+    );
     assert!((p32_ovr[1][1] - 15.0).abs() < 1e-4);
 
     let p64_ovr = warp_nearest_f64(
@@ -890,14 +941,34 @@ async fn warp_nearest_and_f64_mercator_fast_path_cross_crs_int32_precision_and_n
     let i32_vals: Vec<f64> = (0..16).map(|i| base_i32 + f64::from(i)).collect();
     store.insert(
         "mem://warp_io_3857_i32.tif",
-        make_cog(&i32_vals, 1, 4, 4, SampleType::Int32, None, [x0, y0, x1, y1], 3857),
+        make_cog(
+            &i32_vals,
+            1,
+            4,
+            4,
+            SampleType::Int32,
+            None,
+            [x0, y0, x1, y1],
+            3857,
+        ),
     );
 
     // Float32 COG with own nodata = NaN.
-    let nan_vals: Vec<f64> = (0..16).map(|i| if i == 0 { f64::NAN } else { f64::from(i) }).collect();
+    let nan_vals: Vec<f64> = (0..16)
+        .map(|i| if i == 0 { f64::NAN } else { f64::from(i) })
+        .collect();
     store.insert(
         "mem://warp_io_nan_nodata.tif",
-        make_cog(&nan_vals, 1, 4, 4, SampleType::Float32, Some(f64::NAN), [0.0, 0.0, 4.0, 4.0], 4326),
+        make_cog(
+            &nan_vals,
+            1,
+            4,
+            4,
+            SampleType::Float32,
+            Some(f64::NAN),
+            [0.0, 0.0, 4.0, 4.0],
+            4326,
+        ),
     );
 
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
@@ -975,7 +1046,10 @@ async fn warp_nearest_and_f64_mercator_fast_path_cross_crs_int32_precision_and_n
     assert!(matches!(err, TilerError::BadRequest(_)));
 
     // 4. Own nodata = NaN: nodata=Some(NaN) matches own; nodata=Some(5.0) keeps original NaN as NaN.
-    let cog_nan = tiler.open_cog("mem://warp_io_nan_nodata.tif").await.unwrap();
+    let cog_nan = tiler
+        .open_cog("mem://warp_io_nan_nodata.tif")
+        .await
+        .unwrap();
     let crs_4326 = tiler.get_or_build_crs(&cog_nan).unwrap();
     let same_nan = warp_nearest(
         &tiler,
@@ -1035,16 +1109,37 @@ async fn resampled_planes_and_f64_unscale_nodata_mask_empty_bands_oob_and_errors
     }
     store.insert(
         "mem://warp_io_res_scaled.tif",
-        make_cog(&vals, 2, 4, 4, SampleType::Float64, None, [0.0, 0.0, 4.0, 4.0], 4326),
+        make_cog(
+            &vals,
+            2,
+            4,
+            4,
+            SampleType::Float64,
+            None,
+            [0.0, 0.0, 4.0, 4.0],
+            4326,
+        ),
     );
     let u8_vals: Vec<f64> = (0..16).map(f64::from).collect();
     store.insert(
         "mem://warp_io_res_u8.tif",
-        make_cog(&u8_vals, 1, 4, 4, SampleType::Uint8, None, [0.0, 0.0, 4.0, 4.0], 4326),
+        make_cog(
+            &u8_vals,
+            1,
+            4,
+            4,
+            SampleType::Uint8,
+            None,
+            [0.0, 0.0, 4.0, 4.0],
+            4326,
+        ),
     );
 
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
-    let raw_cog = tiler.open_cog("mem://warp_io_res_scaled.tif").await.unwrap();
+    let raw_cog = tiler
+        .open_cog("mem://warp_io_res_scaled.tif")
+        .await
+        .unwrap();
     let cog = with_scales_offsets(&raw_cog, 9201, vec![2.0, 0.5], vec![1.0, 100.0]);
     let cog_u8 = tiler.open_cog("mem://warp_io_res_u8.tif").await.unwrap();
 

@@ -26,7 +26,14 @@ pub use exactcover::BurnMerge;
 /// Convert a Cogzilla [`Affine2D`] into the `exactcover` copy of the same six coefficients.
 #[inline]
 pub fn ec_affine(a: &Affine2D) -> exactcover::Affine2D {
-    exactcover::Affine2D { a: a.a, b: a.b, c: a.c, d: a.d, e: a.e, f: a.f }
+    exactcover::Affine2D {
+        a: a.a,
+        b: a.b,
+        c: a.c,
+        d: a.d,
+        e: a.e,
+        f: a.f,
+    }
 }
 
 /// Longitude period (in pixels) of a geographic grid whose columns map linearly to longitude.
@@ -44,7 +51,11 @@ pub fn ec_grid(
     height: u32,
     geographic: bool,
 ) -> Result<Grid, ZonalError> {
-    let kind = if geographic { GridKind::Geographic } else { GridKind::Planar };
+    let kind = if geographic {
+        GridKind::Geographic
+    } else {
+        GridKind::Planar
+    };
     Grid::new(ec_affine(pixel_to_crs), width, height, kind)
 }
 
@@ -66,7 +77,9 @@ pub struct GridDesc<'a> {
 pub fn extract_geojson_crs(val: &serde_json::Value) -> Result<Option<CrsModel>, ZonalError> {
     let crs_val = val.get("crs").filter(|v| !v.is_null()).or_else(|| {
         if val.get("type").and_then(|v| v.as_str()) == Some("Feature") {
-            val.get("geometry").and_then(|g| g.get("crs")).filter(|v| !v.is_null())
+            val.get("geometry")
+                .and_then(|g| g.get("crs"))
+                .filter(|v| !v.is_null())
         } else {
             None
         }
@@ -82,15 +95,21 @@ pub fn extract_geojson_crs(val: &serde_json::Value) -> Result<Option<CrsModel>, 
     if let Some(s) = crs_obj.as_str() {
         return parse(s);
     }
-    let crs_type =
-        crs_obj.get("type").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+    let crs_type = crs_obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let props = crs_obj.get("properties");
     if crs_type == "name" {
-        let name = props.and_then(|p| p.get("name")).and_then(|v| v.as_str()).ok_or_else(|| {
-            ZonalError::InvalidInput(
-                "invalid GeoJSON crs: type 'name' requires properties.name string".into(),
-            )
-        })?;
+        let name = props
+            .and_then(|p| p.get("name"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                ZonalError::InvalidInput(
+                    "invalid GeoJSON crs: type 'name' requires properties.name string".into(),
+                )
+            })?;
         return parse(name);
     }
     if crs_type == "epsg" {
@@ -171,13 +190,19 @@ struct RawBounds(Cell<[f64; 4]>);
 
 impl RawBounds {
     fn new() -> Self {
-        Self(Cell::new([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY]))
+        Self(Cell::new([
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ]))
     }
 
     fn see(&self, x: f64, y: f64) {
         if x.is_finite() && y.is_finite() {
             let b = self.0.get();
-            self.0.set([b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]);
+            self.0
+                .set([b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]);
         }
     }
 
@@ -196,7 +221,16 @@ impl PolygonMask {
     fn wrap(inner: exactcover::PolygonMask, raw: Option<[f64; 4]>) -> (Self, [f64; 4]) {
         let bbox = inner.bbox().unwrap_or([0.0; 4]);
         let raw_bbox = raw.unwrap_or(bbox);
-        (Self { inner, planar: None, bbox, raw_bbox, coord_crs_projected: false }, bbox)
+        (
+            Self {
+                inner,
+                planar: None,
+                bbox,
+                raw_bbox,
+                coord_crs_projected: false,
+            },
+            bbox,
+        )
     }
 
     /// The engine mask.
@@ -231,7 +265,9 @@ impl PolygonMask {
             1 => parts.remove(0),
             _ => ZoneGeometry::GeometryCollection(parts),
         };
-        Ok(Self::from_core(exactcover::PolygonMask::from_lonlat_geometry(&geom)?))
+        Ok(Self::from_core(
+            exactcover::PolygonMask::from_lonlat_geometry(&geom)?,
+        ))
     }
 
     /// Parse a GeoJSON `Geometry`, `Feature`, or `FeatureCollection` in WGS84 degrees. Returns
@@ -262,7 +298,10 @@ impl PolygonMask {
 
     /// Build a mask from a [`ZoneGeometry`] in WGS84 degrees.
     pub fn from_zone_geometry(geom: &ZoneGeometry) -> Result<(Self, [f64; 4]), ZonalError> {
-        Ok(Self::wrap(exactcover::PolygonMask::from_lonlat_geometry(geom)?, None))
+        Ok(Self::wrap(
+            exactcover::PolygonMask::from_lonlat_geometry(geom)?,
+            None,
+        ))
     }
 
     /// [`Self::from_zone_geometry`] for coordinates mapped to WGS84 `(lon, lat)` by `to_lonlat`.
@@ -293,7 +332,11 @@ impl PolygonMask {
         geographic: bool,
     ) -> Vec<bool> {
         let n = w.saturating_mul(h);
-        let kind = if geographic { GridKind::Geographic } else { GridKind::Planar };
+        let kind = if geographic {
+            GridKind::Geographic
+        } else {
+            GridKind::Planar
+        };
         let (Ok(wu), Ok(hu)) = (u32::try_from(w), u32::try_from(h)) else {
             return vec![false; n];
         };
@@ -366,13 +409,19 @@ impl PolygonMaskCrsExt for PolygonMask {
         val: &serde_json::Value,
         coord_crs: Option<&CrsModel>,
     ) -> Result<(Self, [f64; 4]), ZonalError> {
-        let owned_geojson_crs = if coord_crs.is_none() { extract_geojson_crs(val)? } else { None };
+        let owned_geojson_crs = if coord_crs.is_none() {
+            extract_geojson_crs(val)?
+        } else {
+            None
+        };
         let effective = coord_crs.or(owned_geojson_crs.as_ref());
         let built = match effective {
             Some(crs) => Self::from_geojson_with(val, |x, y| Some(crs.to_lonlat_deg(x, y))),
             None => Self::from_geojson(val),
         };
-        finish_crs_mask(built, effective, || exactcover::PolygonMask::from_planar_geojson(val))
+        finish_crs_mask(built, effective, || {
+            exactcover::PolygonMask::from_planar_geojson(val)
+        })
     }
 
     fn from_zone_geometry_in_crs(
@@ -380,12 +429,12 @@ impl PolygonMaskCrsExt for PolygonMask {
         effective_crs: Option<&CrsModel>,
     ) -> Result<(Self, [f64; 4]), ZonalError> {
         let built = match effective_crs {
-            Some(crs) => {
-                Self::from_zone_geometry_with(geom, |x, y| Some(crs.to_lonlat_deg(x, y)))
-            }
+            Some(crs) => Self::from_zone_geometry_with(geom, |x, y| Some(crs.to_lonlat_deg(x, y))),
             None => Self::from_zone_geometry(geom),
         };
-        finish_crs_mask(built, effective_crs, || exactcover::PolygonMask::from_planar_geometry(geom))
+        finish_crs_mask(built, effective_crs, || {
+            exactcover::PolygonMask::from_planar_geometry(geom)
+        })
     }
 
     fn bbox_in_crs(&self, dst_crs: &CrsModel) -> Option<[f64; 4]> {
@@ -403,7 +452,11 @@ impl PolygonMaskCrsExt for PolygonMask {
             return self.rasterize_all_touched_bbox(w, h, bbox, true);
         }
         let n = w.saturating_mul(h);
-        let kind = if dst_crs.is_geographic() { GridKind::Geographic } else { GridKind::Planar };
+        let kind = if dst_crs.is_geographic() {
+            GridKind::Geographic
+        } else {
+            GridKind::Planar
+        };
         let (Ok(wu), Ok(hu)) = (u32::try_from(w), u32::try_from(h)) else {
             return vec![false; n];
         };
@@ -532,18 +585,36 @@ pub fn project_mask_to_grid(
         None => {
             let ec = ec_grid(&grid.pixel_to_crs, grid.width, grid.height, is_geo)?;
             let is_wgs84_geo = crs.is_wgs84_degrees();
-            if let Some((_, original)) = pm.planar.as_deref().filter(|(source, _)| same_crs(source, crs)) {
+            if let Some((_, original)) = pm
+                .planar
+                .as_deref()
+                .filter(|(source, _)| same_crs(source, crs))
+            {
                 Ok(original.project(&ec))
             } else if is_geo && is_wgs84_geo {
                 Ok(pm.project(&ec))
             } else {
                 Ok(pm.project_with(&ec, |lon, lat| {
-                    Some(lonlat_to_dataset_crs(crs, is_geo, is_wgs84_geo, 0.0, lon, lat))
+                    Some(lonlat_to_dataset_crs(
+                        crs,
+                        is_geo,
+                        is_wgs84_geo,
+                        0.0,
+                        lon,
+                        lat,
+                    ))
                 }))
             }
         }
         Some(poly) => {
-            let identity = Affine2D { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: 1.0, f: 0.0 };
+            let identity = Affine2D {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 0.0,
+                e: 1.0,
+                f: 0.0,
+            };
             let ec = ec_grid(&identity, grid.width, grid.height, false)?;
             Ok(pm.project_with(&ec, |lon, lat| {
                 let (sx, sy) = crs.from_lonlat_deg(lon, lat);
@@ -573,7 +644,10 @@ impl std::fmt::Debug for GroundMapping<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Crs(c) => f.debug_tuple("Crs").field(c).finish(),
-            Self::Gcp { crs, .. } => f.debug_struct("Gcp").field("crs", crs).finish_non_exhaustive(),
+            Self::Gcp { crs, .. } => f
+                .debug_struct("Gcp")
+                .field("crs", crs)
+                .finish_non_exhaustive(),
             Self::Mapped(_) => f.write_str("Mapped(..)"),
         }
     }
@@ -641,8 +715,9 @@ impl ZonalGeom {
                     GroundMapping::Crs(crs) => cell_areas_in_crs(crs, &grid, window),
                     other => CellAreas::from_mapping(&grid, window, |x, y| other.to_lonlat(x, y)),
                 };
-                let covered =
-                    covered_areas_for_with(&projected, &cells, &coverage, |x, y| ground.to_lonlat(x, y))?;
+                let covered = covered_areas_for_with(&projected, &cells, &coverage, |x, y| {
+                    ground.to_lonlat(x, y)
+                })?;
                 let full_cells = covered.matches_cell_product().then_some(cells);
                 let total_area_px = projected.union_area_px_for(&coverage);
                 (Some(covered), full_cells, None, Some(total_area_px))
@@ -659,7 +734,14 @@ impl ZonalGeom {
             }
             _ => (None, None, None, None),
         };
-        Ok(Self { projected, coverage, covered, full_cells, line_len_m, total_area_px })
+        Ok(Self {
+            projected,
+            coverage,
+            covered,
+            full_cells,
+            line_len_m,
+            total_area_px,
+        })
     }
 
     /// The projected mask.
@@ -746,7 +828,13 @@ impl ZonalGeom {
     ) -> Result<BandStats, ZonalError> {
         let core = opts.zonal_core();
         let stats = exactcover::weighted_stats(pixels, &self.coverage, self.weights(), &core)?;
-        Ok(BandStats::from_engine(stats, description, StatsFlavor::Zonal, &core, opts.hist_dtype))
+        Ok(BandStats::from_engine(
+            stats,
+            description,
+            StatsFlavor::Zonal,
+            &core,
+            opts.hist_dtype,
+        ))
     }
 
     /// [`Self::stats`] as TiTiler JSON.
@@ -817,17 +905,44 @@ pub const DEFAULT_MAX_BURN_BYTES: usize = exactcover::Burner::DEFAULT_MAX_BYTES;
 impl<'a> BurnMode<'a> {
     fn engine(&self) -> Result<(exactcover::BurnMode<'a>, Option<usize>), ZonalError> {
         Ok(match *self {
-            Self::Constant { fill_value, background, all_touched } => {
-                (exactcover::BurnMode::Constant { fill_value, background, all_touched }, None)
-            }
-            Self::ClassId { attribute, class_map, background, all_touched, merge } => (
-                exactcover::BurnMode::ClassId { attribute, class_map, background, all_touched, merge },
+            Self::Constant {
+                fill_value,
+                background,
+                all_touched,
+            } => (
+                exactcover::BurnMode::Constant {
+                    fill_value,
+                    background,
+                    all_touched,
+                },
                 None,
             ),
-            Self::InstanceId { all_touched, merge } => {
-                (exactcover::BurnMode::InstanceId { all_touched, merge }, None)
-            }
-            Self::ExactFractional { attribute, num_classes, class_map, max_bytes } => {
+            Self::ClassId {
+                attribute,
+                class_map,
+                background,
+                all_touched,
+                merge,
+            } => (
+                exactcover::BurnMode::ClassId {
+                    attribute,
+                    class_map,
+                    background,
+                    all_touched,
+                    merge,
+                },
+                None,
+            ),
+            Self::InstanceId { all_touched, merge } => (
+                exactcover::BurnMode::InstanceId { all_touched, merge },
+                None,
+            ),
+            Self::ExactFractional {
+                attribute,
+                num_classes,
+                class_map,
+                max_bytes,
+            } => {
                 let mode = match attribute {
                     None => exactcover::BurnMode::FractionalForeground,
                     Some(attribute) => exactcover::BurnMode::FractionalClasses {
@@ -850,25 +965,53 @@ impl<'a> BurnMode<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum BurnedLabels {
     /// Row-major `(H, W)` labels from `Constant` / `ClassId`.
-    I32 { data: Vec<i32>, width: u32, height: u32 },
+    I32 {
+        data: Vec<i32>,
+        width: u32,
+        height: u32,
+    },
     /// Row-major `(H, W)` instance ids from `InstanceId`.
-    U32 { data: Vec<u32>, width: u32, height: u32 },
+    U32 {
+        data: Vec<u32>,
+        width: u32,
+        height: u32,
+    },
     /// Plane-major `(K, H, W)` coverage in `[0, 1]` from `ExactFractional`.
-    FractionalF32 { data: Vec<f32>, classes: usize, width: u32, height: u32 },
+    FractionalF32 {
+        data: Vec<f32>,
+        classes: usize,
+        width: u32,
+        height: u32,
+    },
 }
 
 impl From<exactcover::Labels> for BurnedLabels {
     fn from(l: exactcover::Labels) -> Self {
         let (width, height) = (l.width, l.height);
         match l.data {
-            exactcover::LabelData::I32(data) => Self::I32 { data, width, height },
-            exactcover::LabelData::U32(data) => Self::U32 { data, width, height },
-            exactcover::LabelData::Fractions { data, classes } => {
-                Self::FractionalF32 { data, classes, width, height }
-            }
+            exactcover::LabelData::I32(data) => Self::I32 {
+                data,
+                width,
+                height,
+            },
+            exactcover::LabelData::U32(data) => Self::U32 {
+                data,
+                width,
+                height,
+            },
+            exactcover::LabelData::Fractions { data, classes } => Self::FractionalF32 {
+                data,
+                classes,
+                width,
+                height,
+            },
             // `LabelData` is non-exhaustive; every current variant is handled above.
             #[allow(unreachable_patterns)]
-            _ => Self::I32 { data: Vec::new(), width, height },
+            _ => Self::I32 {
+                data: Vec::new(),
+                width,
+                height,
+            },
         }
     }
 }
@@ -950,7 +1093,15 @@ pub fn burn_zone_iter_to_grid(
     source_crs: &CrsModel,
     mode: BurnMode<'_>,
 ) -> Result<BurnedLabels, ZonalError> {
-    burn_with(target_crs, target_affine, width, height, features, source_crs, mode)
+    burn_with(
+        target_crs,
+        target_affine,
+        width,
+        height,
+        features,
+        source_crs,
+        mode,
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -969,7 +1120,11 @@ fn exact_grid_stats<T: exactcover::Sample>(
     grid_crs: Option<&CrsModel>,
     empty_stats: impl Fn(&str, &StatsOptions) -> serde_json::Value,
 ) -> Result<serde_json::Value, ZonalError> {
-    let kind = if geographic { GridKind::Geographic } else { GridKind::Planar };
+    let kind = if geographic {
+        GridKind::Geographic
+    } else {
+        GridKind::Planar
+    };
     let grid = match (u32::try_from(win_w), u32::try_from(win_h)) {
         (Ok(w), Ok(h)) => Grid::from_bbox(grid_bbox, w, h, kind).ok(),
         _ => None,
@@ -988,8 +1143,10 @@ fn exact_grid_stats<T: exactcover::Sample>(
         Some(crs) => {
             let to_grid = |lon: f64, lat: f64| Some(crs.from_lonlat_deg(lon, lat));
             let to_lonlat = |x: f64, y: f64| crs.to_lonlat_deg(x, y);
-            let mapping =
-                exactcover::CrsMapping { lonlat_to_grid: &to_grid, grid_to_lonlat: &to_lonlat };
+            let mapping = exactcover::CrsMapping {
+                lonlat_to_grid: &to_grid,
+                grid_to_lonlat: &to_lonlat,
+            };
             exactcover::zonal_stats(&grid, pm, &bands, &core, Some(mapping))?
         }
     };
@@ -1014,9 +1171,17 @@ pub fn compute_exact_grid_polygon_stats(
     pm: &PolygonMask,
     opts: &StatsOptions,
 ) -> Result<serde_json::Value, ZonalError> {
-    exact_grid_stats(planes, wgs_bbox, true, win_w, win_h, pm, opts, None, |d, o| {
-        crate::band_stats::compute_f32_band_stats(&[], d, o)
-    })
+    exact_grid_stats(
+        planes,
+        wgs_bbox,
+        true,
+        win_w,
+        win_h,
+        pm,
+        opts,
+        None,
+        |d, o| crate::band_stats::compute_f32_band_stats(&[], d, o),
+    )
 }
 
 /// `f64` twin of [`compute_exact_grid_polygon_stats`].
@@ -1028,9 +1193,17 @@ pub fn compute_exact_grid_polygon_stats_f64(
     pm: &PolygonMask,
     opts: &StatsOptions,
 ) -> Result<serde_json::Value, ZonalError> {
-    exact_grid_stats(planes, wgs_bbox, true, win_w, win_h, pm, opts, None, |d, o| {
-        crate::band_stats::compute_f32_band_stats(&[], d, o)
-    })
+    exact_grid_stats(
+        planes,
+        wgs_bbox,
+        true,
+        win_w,
+        win_h,
+        pm,
+        opts,
+        None,
+        |d, o| crate::band_stats::compute_f32_band_stats(&[], d, o),
+    )
 }
 
 /// [`compute_exact_grid_polygon_stats`] on a grid in `grid_crs` covering `grid_bbox`, preserving
@@ -1046,9 +1219,17 @@ pub fn compute_exact_grid_polygon_stats_in_crs(
 ) -> Result<serde_json::Value, ZonalError> {
     let mapped = (!grid_crs.is_wgs84_degrees()).then_some(grid_crs);
     let geographic = mapped.is_none_or(CrsModel::is_geographic);
-    exact_grid_stats(planes, grid_bbox, geographic, win_w, win_h, pm, opts, mapped, |d, o| {
-        crate::band_stats::compute_f32_band_stats(&[], d, o)
-    })
+    exact_grid_stats(
+        planes,
+        grid_bbox,
+        geographic,
+        win_w,
+        win_h,
+        pm,
+        opts,
+        mapped,
+        |d, o| crate::band_stats::compute_f32_band_stats(&[], d, o),
+    )
 }
 
 /// `f64` twin of [`compute_exact_grid_polygon_stats_in_crs`].
@@ -1063,9 +1244,17 @@ pub fn compute_exact_grid_polygon_stats_in_crs_f64(
 ) -> Result<serde_json::Value, ZonalError> {
     let mapped = (!grid_crs.is_wgs84_degrees()).then_some(grid_crs);
     let geographic = mapped.is_none_or(CrsModel::is_geographic);
-    exact_grid_stats(planes, grid_bbox, geographic, win_w, win_h, pm, opts, mapped, |d, o| {
-        crate::band_stats::compute_f32_band_stats(&[], d, o)
-    })
+    exact_grid_stats(
+        planes,
+        grid_bbox,
+        geographic,
+        win_w,
+        win_h,
+        pm,
+        opts,
+        mapped,
+        |d, o| crate::band_stats::compute_f32_band_stats(&[], d, o),
+    )
 }
 
 /// Serialize a [`ZoneGeometry`] directly to RFC 7946 GeoJSON (reprojected to WGS84 when
@@ -1086,10 +1275,10 @@ pub fn zone_value_to_json(val: &exactcover::ZoneValue) -> serde_json::Value {
 }
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod burn_tests;
 #[cfg(test)]
 mod coverage_tests;
 #[cfg(test)]
 mod reducers_tests;
+#[cfg(test)]
+mod tests;

@@ -79,8 +79,14 @@ fn tpi_resolve_for_pixel_size_clamps_and_handles_invalid_inputs() {
         );
     }
     // Without radius_m, or non-Tpi variants, returned unchanged
-    assert_eq!(tpi(4, None, true).resolve_for_pixel_size(10.0), tpi(4, None, true));
-    assert_eq!(DemAlgorithm::Aspect.resolve_for_pixel_size(10.0), DemAlgorithm::Aspect);
+    assert_eq!(
+        tpi(4, None, true).resolve_for_pixel_size(10.0),
+        tpi(4, None, true)
+    );
+    assert_eq!(
+        DemAlgorithm::Aspect.resolve_for_pixel_size(10.0),
+        DemAlgorithm::Aspect
+    );
 
     // gpu_mode for Tpi boundaries
     assert_eq!(tpi(0, None, false).gpu_mode(), None);
@@ -89,7 +95,12 @@ fn tpi_resolve_for_pixel_size_clamps_and_handles_invalid_inputs() {
     assert_eq!(tpi(32, None, false).gpu_mode(), Some(15));
     assert_eq!(tpi(33, None, false).gpu_mode(), None);
     assert_eq!(tpi(1, Some(100.0), false).gpu_mode(), None);
-    assert_eq!(tpi(1, Some(100.0), false).resolve_for_pixel_size(25.0).gpu_mode(), Some(15));
+    assert_eq!(
+        tpi(1, Some(100.0), false)
+            .resolve_for_pixel_size(25.0)
+            .gpu_mode(),
+        Some(15)
+    );
 }
 
 #[test]
@@ -113,11 +124,15 @@ fn shaded_relief_halo_clamping_and_horizon_flags() {
 
 #[test]
 fn nodata_height_and_classification_predicates() {
-    let terrarium = DemAlgorithm::Terrarium { nodata_height: Some(0.0) };
+    let terrarium = DemAlgorithm::Terrarium {
+        nodata_height: Some(0.0),
+    };
     assert_eq!(terrarium.nodata_height(), Some(0.0));
     assert_eq!(
         terrarium.without_nodata_height(),
-        DemAlgorithm::Terrarium { nodata_height: None }
+        DemAlgorithm::Terrarium {
+            nodata_height: None
+        }
     );
     assert!(terrarium.is_terrain_rgb_encoding());
     assert!(terrarium.is_pointwise_terrain());
@@ -126,11 +141,15 @@ fn nodata_height_and_classification_predicates() {
     assert_eq!(terrarium.output_channels(), 3);
     assert_eq!(terrarium.halo_pixels(), 0);
 
-    let trgb = DemAlgorithm::TerrainRgb { nodata_height: Some(-500.0) };
+    let trgb = DemAlgorithm::TerrainRgb {
+        nodata_height: Some(-500.0),
+    };
     assert_eq!(trgb.nodata_height(), Some(-500.0));
     assert_eq!(
         trgb.without_nodata_height(),
-        DemAlgorithm::TerrainRgb { nodata_height: None }
+        DemAlgorithm::TerrainRgb {
+            nodata_height: None
+        }
     );
     assert!(trgb.is_terrain_rgb_encoding());
     assert!(trgb.is_pointwise_terrain());
@@ -150,7 +169,11 @@ fn nodata_height_and_classification_predicates() {
     assert!(contours.is_colorized_rgba());
     assert_eq!(contours.halo_pixels(), 0);
 
-    let svf = DemAlgorithm::Svf { radius: 16, directions: 8, z_factor: 1.0 };
+    let svf = DemAlgorithm::Svf {
+        radius: 16,
+        directions: 8,
+        z_factor: 1.0,
+    };
     let openness = DemAlgorithm::Openness {
         kind: OpennessKind::Positive,
         radius: 12,
@@ -180,7 +203,26 @@ fn nodata_height_and_classification_predicates() {
 
     // Non-normalized vs normalized gpu_submode
     assert_eq!(DemAlgorithm::Tri { normalize: false }.gpu_submode(), 0);
-    assert_eq!(DemAlgorithm::Roughness { normalize: false }.gpu_submode(), 0);
-    assert_eq!(DemAlgorithm::Tpi { radius: 1, radius_m: None, normalize: true }.gpu_submode(), 1);
-    assert_eq!(DemAlgorithm::Tpi { radius: 1, radius_m: None, normalize: false }.gpu_submode(), 0);
+    assert_eq!(
+        DemAlgorithm::Roughness { normalize: false }.gpu_submode(),
+        0
+    );
+    assert_eq!(
+        DemAlgorithm::Tpi {
+            radius: 1,
+            radius_m: None,
+            normalize: true
+        }
+        .gpu_submode(),
+        1
+    );
+    assert_eq!(
+        DemAlgorithm::Tpi {
+            radius: 1,
+            radius_m: None,
+            normalize: false
+        }
+        .gpu_submode(),
+        0
+    );
 }

@@ -15,9 +15,7 @@ use crate::api::metadata::{TileJsonSpec, build_tilejson_3};
 use crate::engine::TileEngine;
 use crate::http::band_request::build_render_style;
 use crate::http::geo::coord_to_lonlat;
-use crate::http::ogc::{
-    build_stats_options, effective_bbox_max_size, method_not_allowed_resp,
-};
+use crate::http::ogc::{build_stats_options, effective_bbox_max_size, method_not_allowed_resp};
 use crate::http::parsing::{
     ParsedTilePath, apply_tilejson_overrides, parse_bbox4, parse_point_coord, parse_pq_ext_format,
     parse_tile_path, parse_wxh_ext, resolve_input_bbox, resolve_query_dims,
@@ -132,22 +130,17 @@ pub(super) async fn handle_registered_dataset_tile_cached(
                 })?;
                 let tile_size = scale_opt.map_or(pq_owned.tile_size, |sc| sc.saturating_mul(256));
                 let TileGridPlan {
-                    geobox,
-                    buffer_px,
-                    ..
-                } = build_tile_geobox(
-                    tms_def,
-                    &tms_owned,
-                    z,
-                    x,
-                    y,
-                    tile_size,
-                    pq_owned.buffer,
-                )?;
+                    geobox, buffer_px, ..
+                } = build_tile_geobox(tms_def, &tms_owned, z, x, y, tile_size, pq_owned.buffer)?;
                 let info = dataset.try_info()?;
                 let auto_fmt = ext_owned.is_none() && pq_owned.format_param.is_none();
-                let (plan, _) =
-                    build_dataset_plan(&pq_owned, &info, ext_owned.as_deref(), auto_fmt, buffer_px)?;
+                let (plan, _) = build_dataset_plan(
+                    &pq_owned,
+                    &info,
+                    ext_owned.as_deref(),
+                    auto_fmt,
+                    buffer_px,
+                )?;
                 let out = dataset.render(&geobox, &plan).await?;
                 Ok((out.bytes, out.content_type, None))
             })
@@ -211,9 +204,7 @@ pub(super) async fn handle(
         return error_to_http_response(&TilerError::NotFound(ctx.path.to_string()));
     };
     let Some(dataset) = engine.dataset(name) else {
-        return error_to_http_response(&TilerError::NotFound(format!(
-            "unknown dataset '{name}'"
-        )));
+        return error_to_http_response(&TilerError::NotFound(format!("unknown dataset '{name}'")));
     };
 
     if let ["tiles", tms, zs, xs, ys] = rest {
@@ -285,7 +276,10 @@ pub(super) async fn handle(
                         maxzoom: i64::from(info.maxzoom),
                         bounds: info.bounds_wgs84,
                         center: None,
-                        extras: vec![("data_type", serde_json::json!(info.sample_type.numpy_name()))],
+                        extras: vec![(
+                            "data_type",
+                            serde_json::json!(info.sample_type.numpy_name()),
+                        )],
                     });
                     let family = format!("datasets/{name}");
                     apply_tilejson_overrides(&mut json, &pq, host, &family, tms, raw_query);
@@ -294,88 +288,94 @@ pub(super) async fn handle(
                 Err(e) => Err(e),
             }
         }
-        [p] if *p == "preview" || p.starts_with("preview.") => async {
-            let info = dataset.try_info()?;
-            let ext_opt = p.strip_prefix("preview.");
-            let auto_fmt = ext_opt.is_none() && pq.format_param.is_none();
-            let (plan, _) = build_dataset_plan(&pq, &info, ext_opt, auto_fmt, 0)?;
-            let out = match (pq.width, pq.height) {
-                (Some(w), Some(h)) => {
-                    let geobox = GeoBox::from_bbox(
-                        info.bounds_wgs84,
-                        cogzilla_tiler::CrsModel::WGS84,
-                        w.max(1),
-                        h.max(1),
-                    )?;
-                    dataset.render(&geobox, &plan).await?
-                }
-                _ => {
-                    let target = Target::Preview {
-                        max_size: pq.max_size.max(1),
-                    };
-                    dataset.render_target(&target, &plan).await?
-                }
-            };
-            Ok((out.bytes, out.content_type))
+        [p] if *p == "preview" || p.starts_with("preview.") => {
+            async {
+                let info = dataset.try_info()?;
+                let ext_opt = p.strip_prefix("preview.");
+                let auto_fmt = ext_opt.is_none() && pq.format_param.is_none();
+                let (plan, _) = build_dataset_plan(&pq, &info, ext_opt, auto_fmt, 0)?;
+                let out = match (pq.width, pq.height) {
+                    (Some(w), Some(h)) => {
+                        let geobox = GeoBox::from_bbox(
+                            info.bounds_wgs84,
+                            cogzilla_tiler::CrsModel::WGS84,
+                            w.max(1),
+                            h.max(1),
+                        )?;
+                        dataset.render(&geobox, &plan).await?
+                    }
+                    _ => {
+                        let target = Target::Preview {
+                            max_size: pq.max_size.max(1),
+                        };
+                        dataset.render_target(&target, &plan).await?
+                    }
+                };
+                Ok((out.bytes, out.content_type))
+            }
+            .await
         }
-        .await,
-        ["preview", dims_ext] => async {
-            let (w, h, ext_opt) = parse_wxh_ext(dims_ext)
-                .map_err(|e| TilerError::BadRequest(e.to_string()))?;
-            let info = dataset.try_info()?;
-            let auto_fmt = ext_opt.is_none() && pq.format_param.is_none();
-            let (plan, _) = build_dataset_plan(&pq, &info, ext_opt, auto_fmt, 0)?;
-            let geobox = GeoBox::from_bbox(
-                info.bounds_wgs84,
-                cogzilla_tiler::CrsModel::WGS84,
-                w,
-                h,
-            )?;
-            let out = dataset.render(&geobox, &plan).await?;
-            Ok((out.bytes, out.content_type))
+        ["preview", dims_ext] => {
+            async {
+                let (w, h, ext_opt) =
+                    parse_wxh_ext(dims_ext).map_err(|e| TilerError::BadRequest(e.to_string()))?;
+                let info = dataset.try_info()?;
+                let auto_fmt = ext_opt.is_none() && pq.format_param.is_none();
+                let (plan, _) = build_dataset_plan(&pq, &info, ext_opt, auto_fmt, 0)?;
+                let geobox =
+                    GeoBox::from_bbox(info.bounds_wgs84, cogzilla_tiler::CrsModel::WGS84, w, h)?;
+                let out = dataset.render(&geobox, &plan).await?;
+                Ok((out.bytes, out.content_type))
+            }
+            .await
         }
-        .await,
-        ["bbox", bbox_str, dims_ext] => async {
-            let (w, h, ext_opt) = parse_wxh_ext(dims_ext)
-                .map_err(|e| TilerError::BadRequest(e.to_string()))?;
-            render_dataset_bbox(&dataset, &pq, bbox_str, Some((w, h)), ext_opt).await
+        ["bbox", bbox_str, dims_ext] => {
+            async {
+                let (w, h, ext_opt) =
+                    parse_wxh_ext(dims_ext).map_err(|e| TilerError::BadRequest(e.to_string()))?;
+                render_dataset_bbox(&dataset, &pq, bbox_str, Some((w, h)), ext_opt).await
+            }
+            .await
         }
-        .await,
-        ["bbox", bbox_ext] => async {
-            render_dataset_bbox(&dataset, &pq, bbox_ext, None, None).await
+        ["bbox", bbox_ext] => {
+            async { render_dataset_bbox(&dataset, &pq, bbox_ext, None, None).await }.await
         }
-        .await,
-        ["point", coord] => async {
-            let (x, y) = parse_point_coord(coord)
-                .ok_or_else(|| TilerError::BadRequest(format!("invalid point coordinate '{coord}'")))?;
-            let (lon, lat) = coord_to_lonlat(x, y, pq.coord_crs.as_ref())?;
-            let opts = PointOpts {
-                unscale: pq.unscale,
-                nodata_override: pq.nodata,
-                ortho: pq.ortho_options(),
-            };
-            let res = dataset.point(lon, lat, &opts).await?;
-            let body = serde_json::json!({
-                "coordinates": res.coordinates,
-                "values": res.values,
-                "band_names": res.band_names,
-            });
-            Ok((Bytes::from(body.to_string()), "application/json"))
+        ["point", coord] => {
+            async {
+                let (x, y) = parse_point_coord(coord).ok_or_else(|| {
+                    TilerError::BadRequest(format!("invalid point coordinate '{coord}'"))
+                })?;
+                let (lon, lat) = coord_to_lonlat(x, y, pq.coord_crs.as_ref())?;
+                let opts = PointOpts {
+                    unscale: pq.unscale,
+                    nodata_override: pq.nodata,
+                    ortho: pq.ortho_options(),
+                };
+                let res = dataset.point(lon, lat, &opts).await?;
+                let body = serde_json::json!({
+                    "coordinates": res.coordinates,
+                    "values": res.values,
+                    "band_names": res.band_names,
+                });
+                Ok((Bytes::from(body.to_string()), "application/json"))
+            }
+            .await
         }
-        .await,
-        ["statistics"] => async {
-            let stats_opts = build_stats_options(&pq, false)?;
-            let opts = cogzilla_tiler::DatasetStatsOpts {
-                stats: stats_opts,
-                max_size: pq.max_size,
-                unscale: pq.unscale,
-                nodata_override: pq.nodata,
-                ortho: pq.ortho_options(),
-            };
-            let stats = dataset.statistics(&opts).await?;
-            Ok((Bytes::from(stats.to_json().to_string()), "application/json"))
+        ["statistics"] => {
+            async {
+                let stats_opts = build_stats_options(&pq, false)?;
+                let opts = cogzilla_tiler::DatasetStatsOpts {
+                    stats: stats_opts,
+                    max_size: pq.max_size,
+                    unscale: pq.unscale,
+                    nodata_override: pq.nodata,
+                    ortho: pq.ortho_options(),
+                };
+                let stats = dataset.statistics(&opts).await?;
+                Ok((Bytes::from(stats.to_json().to_string()), "application/json"))
+            }
+            .await
         }
-        .await,
         _ => Err(TilerError::NotFound(ctx.path.to_string())),
     };
 
@@ -392,7 +392,11 @@ async fn render_dataset_bbox(
     let (raw_bbox, seg_ext) = parse_bbox4(bbox_seg)
         .ok_or_else(|| TilerError::BadRequest(format!("invalid bbox '{bbox_seg}'")))?;
     let ext_opt = ext_override.or(seg_ext);
-    let in_crs = pq.bbox_crs.as_ref().map(|(c, _)| c).or(pq.coord_crs.as_ref());
+    let in_crs = pq
+        .bbox_crs
+        .as_ref()
+        .map(|(c, _)| c)
+        .or(pq.coord_crs.as_ref());
     let wgs_bbox = resolve_input_bbox(raw_bbox, in_crs)?;
     let (dst_crs, dst_bbox) = match pq.dst_crs.as_ref() {
         Some((crs, _)) => {

@@ -92,8 +92,8 @@ impl<'a> FbTable<'a> {
             .checked_sub(soff as isize)
             .and_then(|v| usize::try_from(v).ok())
             .ok_or_else(|| FbError::new("FlatBuffers vtable offset out of bounds"))?;
-        let vtable_len = u16::from_le_bytes(read_le_bytes::<2>(buf, vtable, "vtable header")?)
-            as usize;
+        let vtable_len =
+            u16::from_le_bytes(read_le_bytes::<2>(buf, vtable, "vtable header")?) as usize;
         if vtable_len < 4 || vtable.checked_add(vtable_len).is_none_or(|e| e > buf.len()) {
             return Err(FbError::new("FlatBuffers vtable length out of bounds"));
         }
@@ -173,7 +173,10 @@ impl<'a> FbTable<'a> {
     }
 
     /// Read an inline fixed-size struct field of `N` bytes, or `None` if absent.
-    pub fn get_bytes_inline<const N: usize>(&self, slot: usize) -> Result<Option<[u8; N]>, FbError> {
+    pub fn get_bytes_inline<const N: usize>(
+        &self,
+        slot: usize,
+    ) -> Result<Option<[u8; N]>, FbError> {
         match self.field_pos(slot)? {
             Some(p) => Ok(Some(read_le_bytes::<N>(self.buf, p, "inline struct")?)),
             None => Ok(None),
@@ -238,7 +241,9 @@ impl<'a> FbTable<'a> {
 
     /// Read a byte vector field, or `None` if absent.
     pub fn get_bytes_vec(&self, slot: usize) -> Result<Option<&'a [u8]>, FbError> {
-        Ok(self.follow_vec_bytes(slot, 1, "byte vector")?.map(|(_, s)| s))
+        Ok(self
+            .follow_vec_bytes(slot, 1, "byte vector")?
+            .map(|(_, s)| s))
     }
 
     /// Read a vector of `u32` values (empty if absent).
@@ -293,7 +298,9 @@ impl<'a> FbTable<'a> {
         elem_size: usize,
     ) -> Result<Vec<&'a [u8]>, FbError> {
         if elem_size == 0 {
-            return Err(FbError::new("FlatBuffers struct elem_size must be non-zero"));
+            return Err(FbError::new(
+                "FlatBuffers struct elem_size must be non-zero",
+            ));
         }
         let Some((_, slice)) = self.follow_vec_bytes(slot, elem_size, "struct vec")? else {
             return Ok(Vec::new());

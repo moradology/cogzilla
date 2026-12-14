@@ -69,19 +69,15 @@ impl PgStacSearchCatalog {
 }
 
 impl PgStacSearchCatalog {
-    fn query_dedup_uris(
-        &self,
-        min_x: f64,
-        min_y: f64,
-        max_x: f64,
-        max_y: f64,
-    ) -> Vec<Arc<str>> {
+    fn query_dedup_uris(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<Arc<str>> {
         let mut hits = self.index.query_bbox_3857_uris(min_x, min_y, max_x, max_y);
         if hits.len() > 1 {
             if hits.len() <= 16 {
                 let mut write = 1usize;
                 for read in 1..hits.len() {
-                    let dup = hits[..write].iter().any(|u| u.as_ref() == hits[read].as_ref());
+                    let dup = hits[..write]
+                        .iter()
+                        .any(|u| u.as_ref() == hits[read].as_ref());
                     if !dup {
                         if write != read {
                             hits.swap(write, read);
@@ -128,7 +124,10 @@ impl SceneCatalog for PgStacSearchCatalog {
         CatalogLookup::ok(self.query_dedup_uris(min_x, min_y, max_x, max_y))
     }
 
-    fn lookup_scenes_3857<'a>(&'a self, q: &'a CatalogQuery) -> CatalogLookup<'a, Vec<CatalogScene>> {
+    fn lookup_scenes_3857<'a>(
+        &'a self,
+        q: &'a CatalogQuery,
+    ) -> CatalogLookup<'a, Vec<CatalogScene>> {
         if q.filter.is_some() || !q.collections.is_empty() {
             return CatalogLookup::err(cogzilla_catalog::CatalogError::BadRequest(
                 "catalog backend does not support CQL2 / collection filtering".into(),
@@ -227,13 +226,21 @@ mod tests {
             id: "fiji".into(),
             collection: None,
             bbox: Some([170., -10., -170., 10.]),
-            assets: [("red".into(), json!({"href": "https://example.org/fiji.tif"}))].into(),
+            assets: [(
+                "red".into(),
+                json!({"href": "https://example.org/fiji.tif"}),
+            )]
+            .into(),
             self_href: None,
         };
         let split = PgStacSearchCatalog::from_items(&[antimeridian], "red").unwrap();
         assert_eq!(split.len(), 1);
         // Greenwich (0 lon) must not false-match a dateline-crossing scene.
-        assert!(split.query_bbox_3857(-1000., -1000., 1000., 1000.).is_empty());
+        assert!(
+            split
+                .query_bbox_3857(-1000., -1000., 1000., 1000.)
+                .is_empty()
+        );
         // Full-world query must return the scene once, not twice.
         assert_eq!(
             split.query_bbox_3857(-20_037_508., -1_000_000., 20_037_508., 1_000_000.),

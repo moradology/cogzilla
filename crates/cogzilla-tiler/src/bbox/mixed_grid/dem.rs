@@ -191,8 +191,7 @@ pub(super) fn eval_dem_planes<'a>(
         None => get_plane(*band_1based).to_vec(),
     };
 
-    let dem_grid =
-        crate::algorithms::ResolvedDemGrid::from_bbox(resolved, eff_bbox, eff_crs, w, h);
+    let dem_grid = crate::algorithms::ResolvedDemGrid::from_bbox(resolved, eff_bbox, eff_crs, w, h);
     let grid = cogzilla_kernel::DemPlaneGrid {
         w,
         h,

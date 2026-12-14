@@ -42,8 +42,7 @@ fn asset_spec_named_and_zarr_opts_defaults() {
 
 #[test]
 fn rejects_zero_and_too_many_epochs_and_accepts_bounds() {
-    let err = plan_multi_epoch_stac(&[], &[AssetSpec::named("red")], &[], None, &[])
-        .unwrap_err();
+    let err = plan_multi_epoch_stac(&[], &[AssetSpec::named("red")], &[], None, &[]).unwrap_err();
     assert!(
         matches!(err, TilerError::BadRequest(ref msg) if msg.contains("missing STAC items")),
         "unexpected error: {err:?}"
@@ -52,8 +51,8 @@ fn rejects_zero_and_too_many_epochs_and_accepts_bounds() {
     let too_many: Vec<Arc<StacItem>> = (1..=MAX_STAC_EPOCHS + 1)
         .map(|i| make_item(&format!("item-{i}"), &["red"]))
         .collect();
-    let err = plan_multi_epoch_stac(&too_many, &[AssetSpec::named("red")], &[], None, &[])
-        .unwrap_err();
+    let err =
+        plan_multi_epoch_stac(&too_many, &[AssetSpec::named("red")], &[], None, &[]).unwrap_err();
     assert!(
         matches!(err, TilerError::BadRequest(ref msg) if msg.contains("too many STAC items")),
         "unexpected error: {err:?}"
@@ -61,8 +60,7 @@ fn rejects_zero_and_too_many_epochs_and_accepts_bounds() {
 
     // 1 epoch (lower bound) succeeds.
     let one = vec![make_item("item-1", &["red"])];
-    let plan_one =
-        plan_multi_epoch_stac(&one, &[AssetSpec::named("red")], &[], None, &[]).unwrap();
+    let plan_one = plan_multi_epoch_stac(&one, &[AssetSpec::named("red")], &[], None, &[]).unwrap();
     assert_eq!(plan_one.referenced_epochs, vec![1]);
     assert_eq!(plan_one.qualified_names, vec!["t1:red"]);
 
@@ -150,7 +148,8 @@ fn infers_sole_asset_for_positional_tokens_and_rejects_ambiguous_or_empty_items(
     let expr = "(t2_b1 + t2_b2) - (t1_b1 + t1_b2)";
     let plan = plan_multi_epoch_stac(&single_asset_items, &[], &[], Some(expr), &[]).unwrap();
     assert_eq!(plan.qualified_names, vec!["t1:visual", "t2:visual"]);
-    let bound = bind_multi_epoch_slots(&single_asset_items, &plan, &[2, 2], Some(expr), false).unwrap();
+    let bound =
+        bind_multi_epoch_slots(&single_asset_items, &plan, &[2, 2], Some(expr), false).unwrap();
     assert_eq!(
         bound.rewritten_expr.as_deref(),
         Some("(b3 + b4) - (b1 + b2)")
@@ -161,8 +160,7 @@ fn infers_sole_asset_for_positional_tokens_and_rejects_ambiguous_or_empty_items(
         make_item("e1", &["visual"]),
         make_item("e2", &["red", "nir"]),
     ];
-    let err =
-        plan_multi_epoch_stac(&ambiguous, &[], &[], Some("t2_b1 - t1_b1"), &[]).unwrap_err();
+    let err = plan_multi_epoch_stac(&ambiguous, &[], &[], Some("t2_b1 - t1_b1"), &[]).unwrap_err();
     assert!(
         matches!(err, TilerError::BadRequest(ref msg) if msg.contains("missing 'assets' for positional band token")),
         "unexpected error: {err:?}"
@@ -183,20 +181,22 @@ fn expands_all_wildcard_deterministically_and_rejects_empty_resolution() {
         make_item("e1", &["nir", "blue", "red"]),
         make_item("e2", &["swir"]),
     ];
-    let plan =
-        plan_multi_epoch_stac(&items, &[AssetSpec::named(":all:")], &[], None, &[]).unwrap();
+    let plan = plan_multi_epoch_stac(&items, &[AssetSpec::named(":all:")], &[], None, &[]).unwrap();
     // BTreeMap guarantees alphabetical ordering per epoch.
     assert_eq!(
         plan.qualified_names,
         vec!["t1:blue", "t1:nir", "t1:red", "t2:swir"]
     );
-    assert!(plan.selections.iter().all(|s| s.zarr_opts.variable.is_none()));
+    assert!(
+        plan.selections
+            .iter()
+            .all(|s| s.zarr_opts.variable.is_none())
+    );
 
     // `:all:` across items with no raster assets produces empty selections -> BadRequest.
     let empty_items = vec![make_item("e1", &[]), make_item("e2", &[])];
-    let err =
-        plan_multi_epoch_stac(&empty_items, &[AssetSpec::named(":all:")], &[], None, &[])
-            .unwrap_err();
+    let err = plan_multi_epoch_stac(&empty_items, &[AssetSpec::named(":all:")], &[], None, &[])
+        .unwrap_err();
     assert!(
         matches!(err, TilerError::BadRequest(ref msg) if msg.contains("no STAC assets resolved")),
         "unexpected error: {err:?}"
@@ -208,10 +208,10 @@ fn epoch_specific_asset_prefix_routing_and_literal_name_collision() {
     // Epoch-specific prefixes route each entry to its target epoch.
     let items = vec![make_item("e1", &["red"]), make_item("e2", &["nir"])];
     let assets = vec![AssetSpec::named("t1_red"), AssetSpec::named("t2_nir")];
-    let plan =
-        plan_multi_epoch_stac(&items, &assets, &[], Some("t2_nir - t1_red"), &[]).unwrap();
+    let plan = plan_multi_epoch_stac(&items, &assets, &[], Some("t2_nir - t1_red"), &[]).unwrap();
     assert_eq!(plan.qualified_names, vec!["t1:red", "t2:nir"]);
-    let bound = bind_multi_epoch_slots(&items, &plan, &[1, 1], Some("t2_nir - t1_red"), false).unwrap();
+    let bound =
+        bind_multi_epoch_slots(&items, &plan, &[1, 1], Some("t2_nir - t1_red"), false).unwrap();
     assert_eq!(bound.rewritten_expr.as_deref(), Some("b2 - b1"));
 
     // When every item literally has an asset named `t1_red`, treat it as a shared asset.
@@ -231,8 +231,7 @@ fn epoch_specific_asset_prefix_routing_and_literal_name_collision() {
 
     // Out-of-range epoch prefix (`t3_red` with 2 items) falls back to shared lookup -> NotFound.
     let err =
-        plan_multi_epoch_stac(&items, &[AssetSpec::named("t3_red")], &[], None, &[])
-            .unwrap_err();
+        plan_multi_epoch_stac(&items, &[AssetSpec::named("t3_red")], &[], None, &[]).unwrap_err();
     assert!(
         matches!(err, TilerError::NotFound(ref msg) if msg.contains("t3_red")),
         "unexpected error: {err:?}"
@@ -277,20 +276,13 @@ fn band_selection_precedence_own_expr_and_zarr_opts() {
     assert_eq!(sel.zarr_opts.bidx_0based, Some(2));
 
     // 2. `asset_bidx_by_name` wins over `top_bidx` when `entry.bands` is None, and feeds `bidx_0based`.
-    let plan = plan_multi_epoch_stac(
-        &items,
-        &[AssetSpec::named("red")],
-        &by_name,
-        None,
-        &[4],
-    )
-    .unwrap();
+    let plan =
+        plan_multi_epoch_stac(&items, &[AssetSpec::named("red")], &by_name, None, &[4]).unwrap();
     assert_eq!(plan.selections[0].explicit_bidx, Some(vec![2]));
     assert_eq!(plan.selections[0].zarr_opts.bidx_0based, Some(1));
 
     // 3. `top_bidx` applies when `asset_entries.len() == 1` and neither higher source is set.
-    let plan =
-        plan_multi_epoch_stac(&items, &[AssetSpec::named("red")], &[], None, &[1]).unwrap();
+    let plan = plan_multi_epoch_stac(&items, &[AssetSpec::named("red")], &[], None, &[1]).unwrap();
     assert_eq!(plan.selections[0].explicit_bidx, Some(vec![1]));
     assert_eq!(plan.selections[0].zarr_opts.bidx_0based, Some(0));
 
@@ -365,8 +357,10 @@ fn rewrites_positional_bands_for_single_and_multi_asset_epochs() {
         ..Default::default()
     }];
     let single_expr = "t1_b1 + t1_b2 + t2_b1 + t2_b2";
-    let plan = plan_multi_epoch_stac(&single_items, &single_assets, &[], Some(single_expr), &[]).unwrap();
-    let bound = bind_multi_epoch_slots(&single_items, &plan, &[3, 3], Some(single_expr), false).unwrap();
+    let plan =
+        plan_multi_epoch_stac(&single_items, &single_assets, &[], Some(single_expr), &[]).unwrap();
+    let bound =
+        bind_multi_epoch_slots(&single_items, &plan, &[3, 3], Some(single_expr), false).unwrap();
     assert_eq!(bound.rewritten_expr.as_deref(), Some("b1 + b2 + b3 + b4"));
 
     // Multiple assets per epoch with heterogeneous band counts (2 + 1 = 3 bands per epoch):
@@ -384,14 +378,27 @@ fn rewrites_positional_bands_for_single_and_multi_asset_epochs() {
         AssetSpec::named("nir"),
     ];
     let multi_expr = "t1_b1 + t1_b2 + t1_b3 + t2_b1 + t2_b3";
-    let plan = plan_multi_epoch_stac(&multi_items, &multi_assets, &[], Some(multi_expr), &[]).unwrap();
-    let bound = bind_multi_epoch_slots(&multi_items, &plan, &[3, 1, 3, 1], Some(multi_expr), false).unwrap();
-    assert_eq!(bound.rewritten_expr.as_deref(), Some("b1 + b2 + b3 + b4 + b6"));
+    let plan =
+        plan_multi_epoch_stac(&multi_items, &multi_assets, &[], Some(multi_expr), &[]).unwrap();
+    let bound = bind_multi_epoch_slots(&multi_items, &plan, &[3, 1, 3, 1], Some(multi_expr), false)
+        .unwrap();
+    assert_eq!(
+        bound.rewritten_expr.as_deref(),
+        Some("b1 + b2 + b3 + b4 + b6")
+    );
 
     // Out-of-range positional band for multi-asset epoch -> BadRequest during post-open bind.
     let oob_expr = "t1_b4 - t2_b1";
-    let oob_plan = plan_multi_epoch_stac(&multi_items, &multi_assets, &[], Some(oob_expr), &[]).unwrap();
-    let err = bind_multi_epoch_slots(&multi_items, &oob_plan, &[3, 1, 3, 1], Some(oob_expr), false).unwrap_err();
+    let oob_plan =
+        plan_multi_epoch_stac(&multi_items, &multi_assets, &[], Some(oob_expr), &[]).unwrap();
+    let err = bind_multi_epoch_slots(
+        &multi_items,
+        &oob_plan,
+        &[3, 1, 3, 1],
+        Some(oob_expr),
+        false,
+    )
+    .unwrap_err();
     assert!(
         matches!(err, TilerError::BadRequest(ref msg) if msg.contains("out of range")),
         "unexpected error: {err:?}"
@@ -403,15 +410,17 @@ fn classifies_footprint_mode_intersection_vs_union_and_validates_expr_syntax() {
     let items = vec![make_item("e1", &["red"]), make_item("e2", &["red"])];
     let assets = vec![AssetSpec::named("red")];
 
-    let inter =
-        plan_multi_epoch_stac(&items, &assets, &[], Some("t2_red - t1_red"), &[]).unwrap();
+    let inter = plan_multi_epoch_stac(&items, &assets, &[], Some("t2_red - t1_red"), &[]).unwrap();
     assert_eq!(inter.footprint_mode, EpochFootprintMode::Intersection);
 
     let union_expr = "where(t1_red > 0, t1_red, t2_red)";
     let union = plan_multi_epoch_stac(&items, &assets, &[], Some(union_expr), &[]).unwrap();
     assert_eq!(union.footprint_mode, EpochFootprintMode::Union);
     let bound = bind_multi_epoch_slots(&items, &union, &[1, 1], Some(union_expr), false).unwrap();
-    assert_eq!(bound.rewritten_expr.as_deref(), Some("where(b1 > 0, b1, b2)"));
+    assert_eq!(
+        bound.rewritten_expr.as_deref(),
+        Some("where(b1 > 0, b1, b2)")
+    );
 
     // Multi-part semicolon expression where any part uses `where(...)` upgrades to Union.
     let multi_part = plan_multi_epoch_stac(
@@ -431,10 +440,7 @@ fn classifies_footprint_mode_intersection_vs_union_and_validates_expr_syntax() {
 
 #[test]
 fn rejects_missing_unincluded_unqualified_and_invalid_band_tokens() {
-    let items = vec![
-        make_item("e1", &["red", "nir"]),
-        make_item("e2", &["red"]),
-    ];
+    let items = vec![make_item("e1", &["red", "nir"]), make_item("e2", &["red"])];
 
     // Shared asset missing in epoch 2 -> NotFound.
     let err =
@@ -469,14 +475,8 @@ fn rejects_missing_unincluded_unqualified_and_invalid_band_tokens() {
     .unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(_)), "{err:?}");
 
-    let err = plan_multi_epoch_stac(
-        &items,
-        &[AssetSpec::named("red")],
-        &[],
-        Some("t0_red"),
-        &[],
-    )
-    .unwrap_err();
+    let err = plan_multi_epoch_stac(&items, &[AssetSpec::named("red")], &[], Some("t0_red"), &[])
+        .unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(_)), "{err:?}");
 
     // Unqualified bare band or asset identifier -> BadRequest.
@@ -520,14 +520,8 @@ fn rejects_missing_unincluded_unqualified_and_invalid_band_tokens() {
         "unexpected error: {err:?}"
     );
 
-    let err = plan_multi_epoch_stac(
-        &items,
-        &[AssetSpec::named("red")],
-        &[],
-        Some("t1_b0"),
-        &[],
-    )
-    .unwrap_err();
+    let err = plan_multi_epoch_stac(&items, &[AssetSpec::named("red")], &[], Some("t1_b0"), &[])
+        .unwrap_err();
     assert!(
         matches!(err, TilerError::BadRequest(ref msg) if msg.contains("must be >= 1")),
         "unexpected error: {err:?}"

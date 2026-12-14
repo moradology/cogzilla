@@ -428,7 +428,11 @@ pub fn parse_content_range_total_str(content_range: &str) -> Option<u64> {
         return None;
     }
     let (_, total_str) = cr.rsplit_once('/')?;
-    total_str.trim().parse::<u64>().ok()
+    let t = total_str.trim();
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    t.parse::<u64>().ok()
 }
 
 #[cfg(test)]

@@ -1,11 +1,14 @@
 use super::*;
+use crate::ExprProgram;
 use crate::bbox::core::BboxRenderRequest;
 use crate::ortho::OrthoOptions;
 use crate::plan::RenderStyle;
 use crate::stac::multi_asset::le_bytes_to_f32_vec;
 use cogzilla_io::MemoryByteStore;
-use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormapLookup, DemAlgorithm, LuptonParams, OutputFormat, PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr};
-use crate::ExprProgram;
+use cogzilla_kernel::{
+    ColorFormula, ColormapName, CustomColormapLookup, DemAlgorithm, LuptonParams, OutputFormat,
+    PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr,
+};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::ComplexMode;
 #[cfg(feature = "zonal")]
@@ -48,12 +51,7 @@ fn make_f64_cog_bytes(
     b.build_raw_ifd(1, 64, 3, &raw)
 }
 
-fn make_cfloat32_cog_bytes(
-    w: u32,
-    h: u32,
-    bbox: [f64; 4],
-    band_vals: &[(f32, f32)],
-) -> Vec<u8> {
+fn make_cfloat32_cog_bytes(w: u32, h: u32, bbox: [f64; 4], band_vals: &[(f32, f32)]) -> Vec<u8> {
     let bands = band_vals.len() as u16;
     let mut raw = Vec::with_capacity((w * h) as usize * band_vals.len() * 8);
     for _ in 0..(w * h) {
@@ -157,8 +155,14 @@ fn rect_poly_mask(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> PolygonMask
 async fn render_multi_asset_bbox_with_ortho_band_selection_formats_and_errors() {
     let bounds = [0.0, 0.0, 8.0, 8.0];
     let store = MemoryByteStore::new();
-    store.insert("mem://c1.tif", make_const_cog_bytes(8, 8, bounds, &[10.0, 50.0]));
-    store.insert("mem://c2.tif", make_const_cog_bytes(4, 4, bounds, &[20.0, 80.0]));
+    store.insert(
+        "mem://c1.tif",
+        make_const_cog_bytes(8, 8, bounds, &[10.0, 50.0]),
+    );
+    store.insert(
+        "mem://c2.tif",
+        make_const_cog_bytes(4, 4, bounds, &[20.0, 80.0]),
+    );
     store.insert("mem://c3.tif", make_const_cog_bytes(4, 4, bounds, &[30.0]));
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let cogs = vec![
@@ -188,7 +192,10 @@ async fn render_multi_asset_bbox_with_ortho_band_selection_formats_and_errors() 
         &ctx,
         &cogs,
         &[2, 2, 1],
-        &BboxRenderRequest { format: OutputFormat::Png, ..req },
+        &BboxRenderRequest {
+            format: OutputFormat::Png,
+            ..req
+        },
     )
     .await
     .unwrap();
@@ -200,11 +207,17 @@ async fn render_multi_asset_bbox_with_ortho_band_selection_formats_and_errors() 
         &ctx,
         &cogs,
         &[2, 2, 1],
-        &BboxRenderRequest { format: OutputFormat::Jpeg { quality: 85 }, ..req },
+        &BboxRenderRequest {
+            format: OutputFormat::Jpeg { quality: 85 },
+            ..req
+        },
     )
     .await
     .unwrap();
-    assert!(jpeg.len() > 2 && jpeg[0] == 0xFF && jpeg[1] == 0xD8, "expected JPEG SOI");
+    assert!(
+        jpeg.len() > 2 && jpeg[0] == 0xFF && jpeg[1] == 0xD8,
+        "expected JPEG SOI"
+    );
 
     // Out-of-range band errors with BadRequest
     let bad_style = RenderStyle::SingleBand {
@@ -216,11 +229,17 @@ async fn render_multi_asset_bbox_with_ortho_band_selection_formats_and_errors() 
         &ctx,
         &cogs,
         &[1, 1, 1],
-        &BboxRenderRequest { style: &bad_style, ..req },
+        &BboxRenderRequest {
+            style: &bad_style,
+            ..req
+        },
     )
     .await
     .unwrap_err();
-    assert!(matches!(err, TilerError::BadRequest(_)), "expected BadRequest, got {err:?}");
+    assert!(
+        matches!(err, TilerError::BadRequest(_)),
+        "expected BadRequest, got {err:?}"
+    );
 }
 
 #[cfg(feature = "zonal")]
@@ -230,8 +249,9 @@ async fn render_mixed_raster_dimension_clamping_poly_budget_and_validation_error
     let store = MemoryByteStore::new();
     store.insert("mem://a1.tif", make_const_cog_bytes(4, 4, bounds, &[42.0]));
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
-    let assets: Vec<StacRasterAsset<MemoryByteStore>> =
-        vec![StacRasterAsset::Cog(ctx.open_cog("mem://a1.tif").await.unwrap())];
+    let assets: Vec<StacRasterAsset<MemoryByteStore>> = vec![StacRasterAsset::Cog(
+        ctx.open_cog("mem://a1.tif").await.unwrap(),
+    )];
     let ortho = OrthoOptions::default();
     let style = RenderStyle::SingleBand {
         band_1based: 1,
@@ -277,7 +297,12 @@ async fn render_mixed_raster_dimension_clamping_poly_budget_and_validation_error
         let err_empty = render_mixed_raster_bbox_with_ortho(
             &ctx,
             &empty,
-            &BboxRenderRequest { width: 4, height: 4, native_preview, ..req_zero },
+            &BboxRenderRequest {
+                width: 4,
+                height: 4,
+                native_preview,
+                ..req_zero
+            },
             None,
         )
         .await
@@ -295,7 +320,12 @@ async fn render_mixed_raster_dimension_clamping_poly_budget_and_validation_error
         let err = render_mixed_raster_bbox_with_ortho(
             &ctx,
             &assets,
-            &BboxRenderRequest { width: 4, height: 4, style: &bad_style, ..req_zero },
+            &BboxRenderRequest {
+                width: 4,
+                height: 4,
+                style: &bad_style,
+                ..req_zero
+            },
             None,
         )
         .await
@@ -317,13 +347,18 @@ async fn render_mixed_raster_all_cog_dem_and_exact_f64_fast_paths() {
     );
     // High-precision f64 value that loses precision if quantized through f32
     let exact_val: f64 = 1_000_000.123_456_789;
-    store.insert("mem://prec64.tif", make_f64_cog_bytes(4, 4, bounds, exact_val, None));
+    store.insert(
+        "mem://prec64.tif",
+        make_f64_cog_bytes(4, 4, bounds, exact_val, None),
+    );
 
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
-    let dem_assets: Vec<StacRasterAsset<MemoryByteStore>> =
-        vec![StacRasterAsset::Cog(ctx.open_cog("mem://dem2b.tif").await.unwrap())];
-    let f64_assets: Vec<StacRasterAsset<MemoryByteStore>> =
-        vec![StacRasterAsset::Cog(ctx.open_cog("mem://prec64.tif").await.unwrap())];
+    let dem_assets: Vec<StacRasterAsset<MemoryByteStore>> = vec![StacRasterAsset::Cog(
+        ctx.open_cog("mem://dem2b.tif").await.unwrap(),
+    )];
+    let f64_assets: Vec<StacRasterAsset<MemoryByteStore>> = vec![StacRasterAsset::Cog(
+        ctx.open_cog("mem://prec64.tif").await.unwrap(),
+    )];
     let ortho = OrthoOptions::default();
 
     // 1. All-COG DEM fast path selecting band 2 via asset_bands
@@ -335,10 +370,9 @@ async fn render_mixed_raster_all_cog_dem_and_exact_f64_fast_paths() {
         math: None,
     };
     let req_dem = base_req(bounds, wgs84_ref(), 6, 6, &dem_style, &ortho);
-    let slope_raw =
-        render_mixed_raster_bbox_with_ortho(&ctx, &dem_assets, &req_dem, Some(&[2]))
-            .await
-            .unwrap();
+    let slope_raw = render_mixed_raster_bbox_with_ortho(&ctx, &dem_assets, &req_dem, Some(&[2]))
+        .await
+        .unwrap();
     let slope_vals = le_bytes_to_f32_vec(&slope_raw, 36);
     assert!(
         slope_vals.iter().any(|&v| v.is_finite() && v > 0.0),
@@ -360,7 +394,11 @@ async fn render_mixed_raster_all_cog_dem_and_exact_f64_fast_paths() {
     let hs_png = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &dem_assets,
-        &BboxRenderRequest { style: &hs_style, format: OutputFormat::Png, ..req_dem },
+        &BboxRenderRequest {
+            style: &hs_style,
+            format: OutputFormat::Png,
+            ..req_dem
+        },
         Some(&[2]),
     )
     .await
@@ -392,7 +430,10 @@ async fn render_mixed_raster_all_cog_dem_and_exact_f64_fast_paths() {
     let npy_f64 = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &f64_assets,
-        &BboxRenderRequest { format: OutputFormat::NpyF64, ..req_f64 },
+        &BboxRenderRequest {
+            format: OutputFormat::NpyF64,
+            ..req_f64
+        },
         None,
     )
     .await
@@ -403,10 +444,22 @@ async fn render_mixed_raster_all_cog_dem_and_exact_f64_fast_paths() {
 #[tokio::test]
 async fn render_mixed_raster_native_preview_target_grid_and_single_asset() {
     let store = MemoryByteStore::new();
-    store.insert("mem://c1.tif", make_const_cog_bytes(4, 4, [0.0, 0.0, 4.0, 4.0], &[10.0]));
-    store.insert("mem://c2.tif", make_const_cog_bytes(4, 4, [0.0, 0.0, 4.0, 4.0], &[25.0]));
-    store.insert("mem://c3.tif", make_const_cog_bytes(4, 4, [0.0, 0.0, 4.0, 4.0], &[40.0]));
-    store.insert("mem://pan.tif", make_const_cog_bytes(8, 8, [1.0, 1.0, 3.0, 3.0], &[60.0]));
+    store.insert(
+        "mem://c1.tif",
+        make_const_cog_bytes(4, 4, [0.0, 0.0, 4.0, 4.0], &[10.0]),
+    );
+    store.insert(
+        "mem://c2.tif",
+        make_const_cog_bytes(4, 4, [0.0, 0.0, 4.0, 4.0], &[25.0]),
+    );
+    store.insert(
+        "mem://c3.tif",
+        make_const_cog_bytes(4, 4, [0.0, 0.0, 4.0, 4.0], &[40.0]),
+    );
+    store.insert(
+        "mem://pan.tif",
+        make_const_cog_bytes(8, 8, [1.0, 1.0, 3.0, 3.0], &[60.0]),
+    );
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let a1 = StacRasterAsset::<MemoryByteStore>::Cog(ctx.open_cog("mem://c1.tif").await.unwrap());
     let a2 = StacRasterAsset::<MemoryByteStore>::Cog(ctx.open_cog("mem://c2.tif").await.unwrap());
@@ -443,12 +496,19 @@ async fn render_mixed_raster_native_preview_target_grid_and_single_asset() {
     let raw_pan = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &[a1.clone(), a2, a3, pan],
-        &BboxRenderRequest { style: &pan_style, ..req },
+        &BboxRenderRequest {
+            style: &pan_style,
+            ..req
+        },
         None,
     )
     .await
     .unwrap();
-    assert!(le_bytes_to_f32_vec(&raw_pan, 3 * 16).iter().all(|v| v.is_finite()));
+    assert!(
+        le_bytes_to_f32_vec(&raw_pan, 3 * 16)
+            .iter()
+            .all(|v| v.is_finite())
+    );
 
     // Single-asset native_preview=true exercises `native_preview && assets.len() == 1`
     let sb1 = RenderStyle::SingleBand {
@@ -464,7 +524,11 @@ async fn render_mixed_raster_native_preview_target_grid_and_single_asset() {
     )
     .await
     .unwrap();
-    assert!(le_bytes_to_f32_vec(&raw_single, 16).iter().all(|&v| (v - 10.0).abs() < 1e-4));
+    assert!(
+        le_bytes_to_f32_vec(&raw_single, 16)
+            .iter()
+            .all(|&v| (v - 10.0).abs() < 1e-4)
+    );
 }
 
 #[tokio::test]
@@ -477,7 +541,10 @@ async fn render_mixed_raster_styles_colormaps_nodata_alpha_formula_and_formats()
         make_fn_cog_bytes(8, 8, bounds, 4326, &[&split_fn]),
     );
     store.insert("mem://nir.tif", make_const_cog_bytes(8, 8, bounds, &[30.0]));
-    store.insert("mem://blue.tif", make_const_cog_bytes(8, 8, bounds, &[50.0]));
+    store.insert(
+        "mem://blue.tif",
+        make_const_cog_bytes(8, 8, bounds, &[50.0]),
+    );
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let assets: Vec<StacRasterAsset<MemoryByteStore>> = vec![
         StacRasterAsset::Cog(ctx.open_cog("mem://split.tif").await.unwrap()),
@@ -509,7 +576,10 @@ async fn render_mixed_raster_styles_colormaps_nodata_alpha_formula_and_formats()
     let png_vir = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &BboxRenderRequest { style: &sb_vir, ..req_gray },
+        &BboxRenderRequest {
+            style: &sb_vir,
+            ..req_gray
+        },
         None,
     )
     .await
@@ -522,7 +592,11 @@ async fn render_mixed_raster_styles_colormaps_nodata_alpha_formula_and_formats()
     let png_no_mask = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &BboxRenderRequest { style: &sb_vir, return_mask: false, ..req_gray },
+        &BboxRenderRequest {
+            style: &sb_vir,
+            return_mask: false,
+            ..req_gray
+        },
         None,
     )
     .await
@@ -533,7 +607,10 @@ async fn render_mixed_raster_styles_colormaps_nodata_alpha_formula_and_formats()
     let raw_nd = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &BboxRenderRequest { format: OutputFormat::RawF32, ..req_gray },
+        &BboxRenderRequest {
+            format: OutputFormat::RawF32,
+            ..req_gray
+        },
         None,
     )
     .await
@@ -559,12 +636,18 @@ async fn render_mixed_raster_styles_colormaps_nodata_alpha_formula_and_formats()
     let png_gamma = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &BboxRenderRequest { color_formula: Some(&formula), ..req_rgb },
+        &BboxRenderRequest {
+            color_formula: Some(&formula),
+            ..req_rgb
+        },
         None,
     )
     .await
     .unwrap();
-    assert_ne!(png_plain, png_gamma, "color_formula must alter rendered RGB PNG");
+    assert_ne!(
+        png_plain, png_gamma,
+        "color_formula must alter rendered RGB PNG"
+    );
 
     // 3. Spectral NDVI: (b2 - b1)/(b2 + b1) on left half = (30 - 10)/(30 + 10) = 0.5
     let ndvi = RenderStyle::Spectral {
@@ -593,7 +676,11 @@ async fn render_mixed_raster_styles_colormaps_nodata_alpha_formula_and_formats()
     let sar_png = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &BboxRenderRequest { style: &sar, format: OutputFormat::Png, ..req_rgb },
+        &BboxRenderRequest {
+            style: &sar,
+            format: OutputFormat::Png,
+            ..req_rgb
+        },
         None,
     )
     .await
@@ -607,7 +694,11 @@ async fn render_mixed_raster_styles_colormaps_nodata_alpha_formula_and_formats()
     let lupton_png = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &BboxRenderRequest { style: &lupton, format: OutputFormat::Png, ..req_rgb },
+        &BboxRenderRequest {
+            style: &lupton,
+            format: OutputFormat::Png,
+            ..req_rgb
+        },
         None,
     )
     .await
@@ -616,20 +707,28 @@ async fn render_mixed_raster_styles_colormaps_nodata_alpha_formula_and_formats()
 
     let terrain = RenderStyle::Terrain {
         band_1based: 2,
-        algorithm: DemAlgorithm::TerrainRgb { nodata_height: Some(0.0) },
+        algorithm: DemAlgorithm::TerrainRgb {
+            nodata_height: Some(0.0),
+        },
         math: None,
     };
     let terrain_png = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &BboxRenderRequest { style: &terrain, format: OutputFormat::Png, ..req_rgb },
+        &BboxRenderRequest {
+            style: &terrain,
+            format: OutputFormat::Png,
+            ..req_rgb
+        },
         None,
     )
     .await
     .unwrap();
     assert_eq!(png_ihdr_info(&terrain_png).0, 4);
 
-    let mb = RenderStyle::MultiBand { bands_1based: vec![3, 2] };
+    let mb = RenderStyle::MultiBand {
+        bands_1based: vec![3, 2],
+    };
     let mb_raw = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
@@ -648,10 +747,14 @@ async fn render_mixed_raster_unscale_and_direct_lookup_custom_lut() {
     let bounds = [0.0, 0.0, 4.0, 4.0];
     let xml = r#"<GDALMetadata><Item name="SCALE" role="scale" sample="0">2.0</Item><Item name="OFFSET" role="offset" sample="0">10.0</Item></GDALMetadata>"#;
     let store = MemoryByteStore::new();
-    store.insert("mem://scaled.tif", make_f64_cog_bytes(4, 4, bounds, 5.0, Some(xml)));
+    store.insert(
+        "mem://scaled.tif",
+        make_f64_cog_bytes(4, 4, bounds, 5.0, Some(xml)),
+    );
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
-    let assets: Vec<StacRasterAsset<MemoryByteStore>> =
-        vec![StacRasterAsset::Cog(ctx.open_cog("mem://scaled.tif").await.unwrap())];
+    let assets: Vec<StacRasterAsset<MemoryByteStore>> = vec![StacRasterAsset::Cog(
+        ctx.open_cog("mem://scaled.tif").await.unwrap(),
+    )];
     let ortho = OrthoOptions::default();
     let sb = RenderStyle::SingleBand {
         band_1based: 1,
@@ -661,19 +764,32 @@ async fn render_mixed_raster_unscale_and_direct_lookup_custom_lut() {
     let req = base_req(bounds, wgs84_ref(), 4, 4, &sb, &ortho);
 
     // unscale=false -> raw value 5.0
-    let raw_no = render_mixed_raster_bbox_with_ortho(&ctx, &assets, &req, None).await.unwrap();
-    assert!(le_bytes_to_f32_vec(&raw_no, 16).iter().all(|&v| (v - 5.0).abs() < 1e-4));
+    let raw_no = render_mixed_raster_bbox_with_ortho(&ctx, &assets, &req, None)
+        .await
+        .unwrap();
+    assert!(
+        le_bytes_to_f32_vec(&raw_no, 16)
+            .iter()
+            .all(|&v| (v - 5.0).abs() < 1e-4)
+    );
 
     // unscale=true -> 5.0 * 2.0 + 10.0 = 20.0
     let raw_yes = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &BboxRenderRequest { unscale: true, ..req },
+        &BboxRenderRequest {
+            unscale: true,
+            ..req
+        },
         None,
     )
     .await
     .unwrap();
-    assert!(le_bytes_to_f32_vec(&raw_yes, 16).iter().all(|&v| (v - 20.0).abs() < 1e-4));
+    assert!(
+        le_bytes_to_f32_vec(&raw_yes, 16)
+            .iter()
+            .all(|&v| (v - 20.0).abs() < 1e-4)
+    );
 
     // Direct-lookup CustomColormapLookup with unscale=true vs unscale=false produces distinct PNGs
     // (raw 5 -> red [255,0,0,255], unscaled 20 -> green [0,255,0,255])
@@ -718,9 +834,18 @@ async fn render_mixed_raster_unscale_and_direct_lookup_custom_lut() {
 async fn render_mixed_raster_pansharpen_cog_path() {
     let bounds = [0.0, 0.0, 8.0, 8.0];
     let store = MemoryByteStore::new();
-    store.insert("mem://ms_r.tif", make_const_cog_bytes(4, 4, bounds, &[20.0]));
-    store.insert("mem://ms_g.tif", make_const_cog_bytes(4, 4, bounds, &[40.0]));
-    store.insert("mem://ms_b.tif", make_const_cog_bytes(4, 4, bounds, &[60.0]));
+    store.insert(
+        "mem://ms_r.tif",
+        make_const_cog_bytes(4, 4, bounds, &[20.0]),
+    );
+    store.insert(
+        "mem://ms_g.tif",
+        make_const_cog_bytes(4, 4, bounds, &[40.0]),
+    );
+    store.insert(
+        "mem://ms_b.tif",
+        make_const_cog_bytes(4, 4, bounds, &[60.0]),
+    );
     store.insert("mem://pan.tif", make_const_cog_bytes(8, 8, bounds, &[80.0]));
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let assets: Vec<StacRasterAsset<MemoryByteStore>> = vec![
@@ -742,14 +867,19 @@ async fn render_mixed_raster_pansharpen_cog_path() {
     let png = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &BboxRenderRequest { format: OutputFormat::Png, ..req },
+        &BboxRenderRequest {
+            format: OutputFormat::Png,
+            ..req
+        },
         None,
     )
     .await
     .unwrap();
     assert_eq!(png_ihdr_info(&png).0, 8);
 
-    let raw = render_mixed_raster_bbox_with_ortho(&ctx, &assets, &req, None).await.unwrap();
+    let raw = render_mixed_raster_bbox_with_ortho(&ctx, &assets, &req, None)
+        .await
+        .unwrap();
     let vals = le_bytes_to_f32_vec(&raw, 3 * 64);
     assert!(vals.iter().all(|v| v.is_finite() && *v > 0.0));
 }
@@ -771,7 +901,11 @@ async fn render_mixed_raster_speckle_halo_post_to_db_and_poly_mask() {
     // 1. Speckle Lee (to_db=false, post=None) on constant 100.0 -> ~100.0
     let sp_lin = RenderStyle::Speckle {
         bands_1based: vec![1],
-        algorithm: SpeckleAlgorithm::Lee { window: 3, looks: 1.0, to_db: false },
+        algorithm: SpeckleAlgorithm::Lee {
+            window: 3,
+            looks: 1.0,
+            to_db: false,
+        },
         post: None,
         rescale_min: [0.0; 3],
         rescale_max: [200.0; 3],
@@ -781,12 +915,20 @@ async fn render_mixed_raster_speckle_halo_post_to_db_and_poly_mask() {
     let raw_lin = render_mixed_raster_bbox_with_ortho(&ctx, &assets, &req, None)
         .await
         .unwrap();
-    assert!(le_bytes_to_f32_vec(&raw_lin, 16).iter().all(|&v| (v - 100.0).abs() < 1e-3));
+    assert!(
+        le_bytes_to_f32_vec(&raw_lin, 16)
+            .iter()
+            .all(|&v| (v - 100.0).abs() < 1e-3)
+    );
 
     // 2. Speckle Lee (to_db=true, post=None) on constant 100.0 -> 10*log10(100) = 20.0 dB
     let sp_db = RenderStyle::Speckle {
         bands_1based: vec![1],
-        algorithm: SpeckleAlgorithm::Lee { window: 3, looks: 1.0, to_db: true },
+        algorithm: SpeckleAlgorithm::Lee {
+            window: 3,
+            looks: 1.0,
+            to_db: true,
+        },
         post: None,
         rescale_min: [-30.0; 3],
         rescale_max: [30.0; 3],
@@ -795,17 +937,28 @@ async fn render_mixed_raster_speckle_halo_post_to_db_and_poly_mask() {
     let raw_db = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &BboxRenderRequest { style: &sp_db, ..req },
+        &BboxRenderRequest {
+            style: &sp_db,
+            ..req
+        },
         None,
     )
     .await
     .unwrap();
-    assert!(le_bytes_to_f32_vec(&raw_db, 16).iter().all(|&v| (v - 20.0).abs() < 1e-2));
+    assert!(
+        le_bytes_to_f32_vec(&raw_db, 16)
+            .iter()
+            .all(|&v| (v - 20.0).abs() < 1e-2)
+    );
 
     // 3. Speckle with post=Some(SarRgb) AND algorithm.to_db()==true strips to_db before filter
     let sp_post = RenderStyle::Speckle {
         bands_1based: vec![1, 2],
-        algorithm: SpeckleAlgorithm::Lee { window: 3, looks: 1.0, to_db: true },
+        algorithm: SpeckleAlgorithm::Lee {
+            window: 3,
+            looks: 1.0,
+            to_db: true,
+        },
         post: Some(SpectralExpr::SarRgb),
         rescale_min: [-25.0, -30.0, -5.0],
         rescale_max: [25.0, 20.0, 20.0],
@@ -814,7 +967,11 @@ async fn render_mixed_raster_speckle_halo_post_to_db_and_poly_mask() {
     let png_post = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &BboxRenderRequest { style: &sp_post, format: OutputFormat::Png, ..req },
+        &BboxRenderRequest {
+            style: &sp_post,
+            format: OutputFormat::Png,
+            ..req
+        },
         None,
     )
     .await
@@ -826,7 +983,10 @@ async fn render_mixed_raster_speckle_halo_post_to_db_and_poly_mask() {
     let raw_pm = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &BboxRenderRequest { poly_mask: Some(&pm), ..req },
+        &BboxRenderRequest {
+            poly_mask: Some(&pm),
+            ..req
+        },
         None,
     )
     .await
@@ -841,11 +1001,20 @@ async fn render_mixed_raster_speckle_halo_post_to_db_and_poly_mask() {
 async fn render_mixed_raster_complex_and_complex_coherence_with_poly_mask() {
     let bounds = [0.0, 0.0, 8.0, 8.0];
     let store = MemoryByteStore::new();
-    let (cos45, sin45) = (std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2);
+    let (cos45, sin45) = (
+        std::f32::consts::FRAC_1_SQRT_2,
+        std::f32::consts::FRAC_1_SQRT_2,
+    );
     let (re1, im1) = (3.0f32, 4.0f32);
     let (re2, im2) = (re1 * cos45 - im1 * sin45, re1 * sin45 + im1 * cos45);
-    store.insert("mem://slc1.tif", make_cfloat32_cog_bytes(8, 8, bounds, &[(re1, im1)]));
-    store.insert("mem://slc2.tif", make_cfloat32_cog_bytes(8, 8, bounds, &[(re2, im2)]));
+    store.insert(
+        "mem://slc1.tif",
+        make_cfloat32_cog_bytes(8, 8, bounds, &[(re1, im1)]),
+    );
+    store.insert(
+        "mem://slc2.tif",
+        make_cfloat32_cog_bytes(8, 8, bounds, &[(re2, im2)]),
+    );
     store.insert(
         "mem://slc_2b.tif",
         make_cfloat32_cog_bytes(8, 8, bounds, &[(re1, im1), (re2, im2)]),
@@ -890,8 +1059,7 @@ async fn render_mixed_raster_complex_and_complex_coherence_with_poly_mask() {
         rescale: (0.0, 1.0),
         colormap: ColormapName::Viridis,
     };
-    let req_coh =
-        base_req([1.0, 1.0, 7.0, 7.0], wgs84_ref(), 4, 4, &coh_style, &ortho);
+    let req_coh = base_req([1.0, 1.0, 7.0, 7.0], wgs84_ref(), 4, 4, &coh_style, &ortho);
     let raw_coh = render_mixed_raster_bbox_with_ortho(&ctx, &assets, &req_coh, None)
         .await
         .unwrap();
@@ -907,7 +1075,10 @@ async fn render_mixed_raster_complex_and_complex_coherence_with_poly_mask() {
     let raw_coh_pm = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &BboxRenderRequest { poly_mask: Some(&pm), ..req_coh },
+        &BboxRenderRequest {
+            poly_mask: Some(&pm),
+            ..req_coh
+        },
         None,
     )
     .await
@@ -917,15 +1088,15 @@ async fn render_mixed_raster_complex_and_complex_coherence_with_poly_mask() {
     assert!(coh_pm[3].is_nan());
 
     // 4. ComplexCoherence with asset_bands selecting bands 1 and 2 from a 2-band SLC COG
-    let raw_coh_ab = render_mixed_raster_bbox_with_ortho(
-        &ctx,
-        &[s2b.clone(), s2b],
-        &req_coh,
-        Some(&[1, 2]),
-    )
-    .await
-    .unwrap();
-    assert!(le_bytes_to_f32_vec(&raw_coh_ab, 16).iter().all(|&v| v > 0.99));
+    let raw_coh_ab =
+        render_mixed_raster_bbox_with_ortho(&ctx, &[s2b.clone(), s2b], &req_coh, Some(&[1, 2]))
+            .await
+            .unwrap();
+    assert!(
+        le_bytes_to_f32_vec(&raw_coh_ab, 16)
+            .iter()
+            .all(|&v| v > 0.99)
+    );
 }
 
 #[cfg(feature = "zonal")]
@@ -934,7 +1105,10 @@ async fn render_mixed_raster_expr_vm_rgb_multi_footprint_masks_and_focal_halo() 
     let store = MemoryByteStore::new();
     // Left covers [0..4, 0..4] (val=10), Right covers [2..6, 0..4] (val=30)
     // Over [0..6, 0..4] at 6x2: cols 0..2 left-only, 2..4 overlap, 4..6 right-only
-    store.insert("mem://left.tif", make_const_cog_bytes(16, 16, [0.0, 0.0, 4.0, 4.0], &[10.0]));
+    store.insert(
+        "mem://left.tif",
+        make_const_cog_bytes(16, 16, [0.0, 0.0, 4.0, 4.0], &[10.0]),
+    );
     store.insert(
         "mem://right.tif",
         make_const_cog_bytes(16, 16, [2.0, 0.0, 6.0, 4.0], &[30.0]),
@@ -1037,7 +1211,10 @@ async fn render_mixed_raster_expr_vm_rgb_multi_footprint_masks_and_focal_halo() 
     .unwrap();
     let v_halo = le_bytes_to_f32_vec(&raw_vm_halo, 16);
     assert!((v_halo[0] - 10.0).abs() < 1e-4);
-    assert!(v_halo[3].is_nan(), "poly_mask must mask focal halo output outside polygon");
+    assert!(
+        v_halo[3].is_nan(),
+        "poly_mask must mask focal halo output outside polygon"
+    );
 
     let rgb_halo = RenderStyle::ExprRgb {
         progs: [
@@ -1144,13 +1321,19 @@ async fn render_mixed_raster_zarr_dem_halo_native_preview_and_pansharpen_error()
     let raw_slope_pm = render_mixed_raster_bbox_with_ortho(
         &ctx,
         std::slice::from_ref(&zarr_asset),
-        &BboxRenderRequest { poly_mask: Some(&pm), ..req_dem },
+        &BboxRenderRequest {
+            poly_mask: Some(&pm),
+            ..req_dem
+        },
         None,
     )
     .await
     .unwrap();
     let slopes_pm = le_bytes_to_f32_vec(&raw_slope_pm, 16);
-    assert!(slopes_pm[3].is_nan(), "outside polygon must be NaN on Zarr DEM");
+    assert!(
+        slopes_pm[3].is_nan(),
+        "outside polygon must be NaN on Zarr DEM"
+    );
 
     // 2. Zarr native_preview=true uses Zarr's native bounds/CRS
     let sb = RenderStyle::SingleBand {

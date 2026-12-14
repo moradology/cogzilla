@@ -1,19 +1,27 @@
-use cogzilla_tiler::ResampleMode;
-use cogzilla_tiler::Selection;
-use cogzilla_pgstac::{Lookup, SampleGrid, SearchLimits};
-use crate::pgstac_http::query_params::{own_error, parse_point_coords, query_value};
-use cogzilla_tiler::{CrsModel, TileCoord};
-use cogzilla_tiler::pgstac_ops::{AssetSpec, PartSize, PixelSelectionParamError, coords_in_degrees, parse_pixel_selection_with_quality, parse_tms_tile_addr, planes_read_all_exprs, resolve_part_bboxes, validate_renderer_assets, wants_planes_mosaic};
-use cogzilla_tiler::TilerError;
 use crate::http::Resp;
-use crate::http::pgstac::{MAX_ASSETS_PER_ITEM, MAX_ASSETS_PER_SCENE, detail, engine_error, invalid_param, param_error};
-use crate::http::query::{ParsedQuery, QueryDialect, RescaleSpec, StrictRenderScope, strict_render_error};
-use hyper::StatusCode;
+use crate::http::pgstac::{
+    MAX_ASSETS_PER_ITEM, MAX_ASSETS_PER_SCENE, detail, engine_error, invalid_param, param_error,
+};
+use crate::http::query::{
+    ParsedQuery, QueryDialect, RescaleSpec, StrictRenderScope, strict_render_error,
+};
 use crate::pgstac_http::mosaic_meta::validate_mosaic_query_raw;
 use crate::pgstac_http::query_params::{
     check_expression_names, classify_parse_error, parse_zxy_raw, validate_format_ext,
     validate_tileset_format,
 };
+use crate::pgstac_http::query_params::{own_error, parse_point_coords, query_value};
+use cogzilla_pgstac::{Lookup, SampleGrid, SearchLimits};
+use cogzilla_tiler::ResampleMode;
+use cogzilla_tiler::Selection;
+use cogzilla_tiler::TilerError;
+use cogzilla_tiler::pgstac_ops::{
+    AssetSpec, PartSize, PixelSelectionParamError, coords_in_degrees,
+    parse_pixel_selection_with_quality, parse_tms_tile_addr, planes_read_all_exprs,
+    resolve_part_bboxes, validate_renderer_assets, wants_planes_mosaic,
+};
+use cogzilla_tiler::{CrsModel, TileCoord};
+use hyper::StatusCode;
 
 pub(super) fn tile_bounds_error(pairs: &[(String, String)]) -> Option<Resp> {
     crate::pgstac_http::query_params::tile_bounds_error(pairs).map(param_error)
@@ -42,35 +50,81 @@ pub(super) fn tile_grid(scale: Option<u32>, pq: &ParsedQuery) -> Option<SampleGr
 
 pub(super) fn part_grid(size: PartSize, bbox: [f64; 4]) -> Option<SampleGrid> {
     match size {
-        PartSize::Exact(w, h) => crate::pgstac_http::query_params::sample_grid_for_part(Some((w, h)), None, None, None, bbox),
-        PartSize::Query { max_size, width, height } => crate::pgstac_http::query_params::sample_grid_for_part(None, width, height, max_size, bbox),
+        PartSize::Exact(w, h) => crate::pgstac_http::query_params::sample_grid_for_part(
+            Some((w, h)),
+            None,
+            None,
+            None,
+            bbox,
+        ),
+        PartSize::Query {
+            max_size,
+            width,
+            height,
+        } => crate::pgstac_http::query_params::sample_grid_for_part(
+            None, width, height, max_size, bbox,
+        ),
     }
 }
 
 pub(super) fn check_coord_crs(pq: &ParsedQuery, pairs: &[(String, String)]) -> Result<(), Resp> {
     match pq.coord_crs_epsg {
         None | Some(4326) => Ok(()),
-        Some(_) => Err(detail(StatusCode::BAD_REQUEST, format!(
-            "coord_crs '{}' is not supported on pgSTAC mosaic routes (use epsg:4326)",
-            query_value(pairs, "coord_crs").unwrap_or_default().to_ascii_lowercase()
-        ))),
+        Some(_) => Err(detail(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "coord_crs '{}' is not supported on pgSTAC mosaic routes (use epsg:4326)",
+                query_value(pairs, "coord_crs")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+            ),
+        )),
     }
 }
 
-pub(super) fn in_degrees(pq: &ParsedQuery, pairs: &[(String, String)], x: f64, y: f64) -> Result<(f64, f64), Resp> {
-    coords_in_degrees(pq.coord_crs_3857, pq.coord_crs.as_ref(), query_value(pairs, "coord_crs"), x, y, |raw| {
-        crate::http::parse_coord_crs_with_epsg(raw).ok().and_then(|(c, e)| Some((c, u16::try_from(e).ok()?)))
-    }).map_err(|e| engine_error(&e))
+pub(super) fn in_degrees(
+    pq: &ParsedQuery,
+    pairs: &[(String, String)],
+    x: f64,
+    y: f64,
+) -> Result<(f64, f64), Resp> {
+    coords_in_degrees(
+        pq.coord_crs_3857,
+        pq.coord_crs.as_ref(),
+        query_value(pairs, "coord_crs"),
+        x,
+        y,
+        |raw| {
+            crate::http::parse_coord_crs_with_epsg(raw)
+                .ok()
+                .and_then(|(c, e)| Some((c, u16::try_from(e).ok()?)))
+        },
+    )
+    .map_err(|e| engine_error(&e))
 }
 
 pub(super) fn check_tms(tms: &str) -> Result<(), Resp> {
-    cogzilla_tiler::lookup_tms(tms).map(|_| ())
-        .ok_or_else(|| invalid_param("path", "tileMatrixSetId", "Input should be a supported TileMatrixSet"))
+    cogzilla_tiler::lookup_tms(tms).map(|_| ()).ok_or_else(|| {
+        invalid_param(
+            "path",
+            "tileMatrixSetId",
+            "Input should be a supported TileMatrixSet",
+        )
+    })
 }
 
 pub(super) fn parse_assets(pairs: &[(String, String)]) -> Result<Vec<AssetSpec>, Resp> {
     crate::pgstac_http::query_params::parse_assets_raw(pairs)
-        .map(|items| items.into_iter().map(|(name, indexes, expression)| AssetSpec { name, indexes, expression }).collect())
+        .map(|items| {
+            items
+                .into_iter()
+                .map(|(name, indexes, expression)| AssetSpec {
+                    name,
+                    indexes,
+                    expression,
+                })
+                .collect()
+        })
         .map_err(param_error)
 }
 
@@ -95,7 +149,11 @@ pub(super) fn parse_resample(pairs: &[(String, String)], name: &str) -> Result<R
 }
 
 pub(super) fn read_resampling(pairs: &[(String, String)]) -> Result<ResampleMode, Resp> {
-    let name = if query_value(pairs, "resampling").is_some() { "resampling" } else { "resample" };
+    let name = if query_value(pairs, "resampling").is_some() {
+        "resampling"
+    } else {
+        "resample"
+    };
     parse_resample(pairs, name)
 }
 
@@ -103,7 +161,10 @@ pub(super) fn tileset_format_error(pairs: &[(String, String)]) -> Option<Resp> {
     validate_tileset_format(pairs).map(param_error)
 }
 
-pub(super) fn check_mosaic_query(pq: &ParsedQuery, pairs: &[(String, String)]) -> Result<MosaicQuery, Resp> {
+pub(super) fn check_mosaic_query(
+    pq: &ParsedQuery,
+    pairs: &[(String, String)],
+) -> Result<MosaicQuery, Resp> {
     check_mosaic_query_inner(pq, pairs, None)
 }
 
@@ -130,8 +191,13 @@ fn check_mosaic_query_inner(
             max_assets_per_item: MAX_ASSETS_PER_ITEM,
         },
         pairs,
-        |n| QueryDialect::StrictTiTilerPgStac.parse_colormap_name(n).is_some(),
-    ).map_err(param_error)?;
+        |n| {
+            QueryDialect::StrictTiTilerPgStac
+                .parse_colormap_name(n)
+                .is_some()
+        },
+    )
+    .map_err(param_error)?;
     let selection = match temporal_windows {
         None => {
             let sel = parse_pixel_selection_with_quality(
@@ -139,8 +205,12 @@ fn check_mosaic_query_inner(
                 pq.quality_expr.as_deref(),
             )
             .map_err(|err| match err {
-                PixelSelectionParamError::InvalidSelection(msg) => invalid_param("query", "pixel_selection", msg),
-                PixelSelectionParamError::IncompatibleQualityExpr(msg) => detail(StatusCode::BAD_REQUEST, msg),
+                PixelSelectionParamError::InvalidSelection(msg) => {
+                    invalid_param("query", "pixel_selection", msg)
+                }
+                PixelSelectionParamError::IncompatibleQualityExpr(msg) => {
+                    detail(StatusCode::BAD_REQUEST, msg)
+                }
             })?;
             if pq.quality_expr.is_none()
                 && pq.keys.iter().any(|k| k == "quality_expr")
@@ -149,7 +219,9 @@ fn check_mosaic_query_inner(
                 let name = sel.map_or_else(|| "first".into(), Selection::name);
                 return Err(detail(
                     StatusCode::BAD_REQUEST,
-                    format!("quality_expr requires pixel_selection=quality_high or quality_low (got {name})"),
+                    format!(
+                        "quality_expr requires pixel_selection=quality_high or quality_low (got {name})"
+                    ),
                 ));
             }
             sel
@@ -160,7 +232,9 @@ fn check_mosaic_query_inner(
                 Some(name) => match name.parse::<Selection>() {
                     Ok(Selection::First) => None,
                     Ok(method) => Some(method),
-                    Err(err) => return Err(invalid_param("query", "pixel_selection", err.to_string())),
+                    Err(err) => {
+                        return Err(invalid_param("query", "pixel_selection", err.to_string()));
+                    }
                 },
             };
             crate::http::mosaic_bitemporal::validate_bitemporal_quality_selection(pq, num_windows)
@@ -169,15 +243,28 @@ fn check_mosaic_query_inner(
         }
     };
     Ok(MosaicQuery {
-        assets: raw.assets.into_iter().map(|(name, indexes, expression)| AssetSpec { name, indexes, expression }).collect(),
-        asset_as_band: raw.asset_as_band, limits: raw.limits, lookup: raw.lookup, selection,
+        assets: raw
+            .assets
+            .into_iter()
+            .map(|(name, indexes, expression)| AssetSpec {
+                name,
+                indexes,
+                expression,
+            })
+            .collect(),
+        asset_as_band: raw.asset_as_band,
+        limits: raw.limits,
+        lookup: raw.lookup,
+        selection,
         quality_expr: pq.quality_expr.clone(),
         resampling: read_resampling(pairs)?,
         reproject: parse_resample(pairs, "reproject")?,
     })
 }
 
-pub(super) fn parse_error(e: &crate::http::query::QueryParseError) -> Resp { param_error(classify_parse_error(e)) }
+pub(super) fn parse_error(e: &crate::http::query::QueryParseError) -> Resp {
+    param_error(classify_parse_error(e))
+}
 
 pub(super) fn expression_names(pq: &ParsedQuery, query: &MosaicQuery) -> Result<Vec<String>, Resp> {
     let names: Vec<String> = query.assets.iter().map(|a| a.name.clone()).collect();
@@ -186,27 +273,45 @@ pub(super) fn expression_names(pq: &ParsedQuery, query: &MosaicQuery) -> Result<
 }
 
 pub(super) fn wants_planes(pq: &ParsedQuery, query: &MosaicQuery) -> bool {
-    wants_planes_mosaic(pq.expr_raw.as_deref(), query.selection, &query.assets, MAX_ASSETS_PER_SCENE)
+    wants_planes_mosaic(
+        pq.expr_raw.as_deref(),
+        query.selection,
+        &query.assets,
+        MAX_ASSETS_PER_SCENE,
+    )
 }
 
 pub(super) fn planes_read_all(pq: &ParsedQuery, query: &MosaicQuery) -> bool {
     planes_read_all_exprs(pq.expr_raw.as_ref(), &query.assets)
 }
 
-pub(super) fn renderer_assets(pq: &mut ParsedQuery, query: &MosaicQuery) -> Result<Vec<String>, Resp> {
+pub(super) fn renderer_assets(
+    pq: &mut ParsedQuery,
+    query: &MosaicQuery,
+) -> Result<Vec<String>, Resp> {
     pq.bidx.clear();
     let names = expression_names(pq, query)?;
     pq.assets = names.clone();
     let (expr_override, bidx_override) = validate_renderer_assets(
-        pq.expr_raw.as_deref(), query.selection, &query.assets, MAX_ASSETS_PER_SCENE,
-    ).map_err(|e| engine_error(&e))?;
-    if let Some(expr) = expr_override { pq.expr_raw = Some(expr); }
-    if let Some(bidx) = bidx_override { pq.bidx = bidx; }
+        pq.expr_raw.as_deref(),
+        query.selection,
+        &query.assets,
+        MAX_ASSETS_PER_SCENE,
+    )
+    .map_err(|e| engine_error(&e))?;
+    if let Some(expr) = expr_override {
+        pq.expr_raw = Some(expr);
+    }
+    if let Some(bidx) = bidx_override {
+        pq.bidx = bidx;
+    }
     Ok(names)
 }
 
 pub(super) fn parse_zxy(zs: &str, xs: &str, y: u32) -> Result<Option<TileCoord>, Resp> {
-    parse_zxy_raw(zs, xs, y).map(|opt| opt.map(|(z, x, y)| TileCoord::new(z, x, y))).map_err(param_error)
+    parse_zxy_raw(zs, xs, y)
+        .map(|opt| opt.map(|(z, x, y)| TileCoord::new(z, x, y)))
+        .map_err(param_error)
 }
 
 #[derive(Clone, Copy)]
@@ -216,7 +321,12 @@ pub(super) struct TmsTileAddr {
     pub(super) y: u32,
 }
 
-pub(super) fn parse_tms_addr(tms_def: &'static cogzilla_tiler::TmsDef, zs: &str, xs: &str, y: u32) -> Result<Option<TmsTileAddr>, Resp> {
+pub(super) fn parse_tms_addr(
+    tms_def: &'static cogzilla_tiler::TmsDef,
+    zs: &str,
+    xs: &str,
+    y: u32,
+) -> Result<Option<TmsTileAddr>, Resp> {
     parse_tms_tile_addr(tms_def, zs, xs, y)
         .map(|opt| opt.map(|(matrix, x, y)| TmsTileAddr { matrix, x, y }))
         .map_err(|name| invalid_param("path", name, "Input should be a valid integer"))
@@ -226,30 +336,64 @@ pub(super) fn point_coords(seg: &str) -> Result<(f64, f64), Resp> {
     parse_point_coords(&crate::http::parsing::percent_decode(seg)).map_err(param_error)
 }
 
-pub(super) fn path_size<'a>(dims: &'a str, pairs: &[(String, String)]) -> Result<(PartSize, Option<&'a str>), Resp> {
-    let ((max_size, width, height, exact), ext) = crate::pgstac_http::query_params::parse_path_size(dims, pairs).map_err(param_error)?;
-    Ok((if exact { PartSize::Exact(width.unwrap_or(0), height.unwrap_or(0)) } else { PartSize::Query { max_size, width, height } }, ext))
+pub(super) fn path_size<'a>(
+    dims: &'a str,
+    pairs: &[(String, String)],
+) -> Result<(PartSize, Option<&'a str>), Resp> {
+    let ((max_size, width, height, exact), ext) =
+        crate::pgstac_http::query_params::parse_path_size(dims, pairs).map_err(param_error)?;
+    Ok((
+        if exact {
+            PartSize::Exact(width.unwrap_or(0), height.unwrap_or(0))
+        } else {
+            PartSize::Query {
+                max_size,
+                width,
+                height,
+            }
+        },
+        ext,
+    ))
 }
 
-pub(super) fn format_error(ext: Option<&str>) -> Option<Resp> { validate_format_ext(ext).map(param_error) }
+pub(super) fn format_error(ext: Option<&str>) -> Option<Resp> {
+    validate_format_ext(ext).map(param_error)
+}
 
 pub(super) fn part_size_from_query(pairs: &[(String, String)]) -> Result<PartSize, Resp> {
-    let (max_size, width, height) = crate::pgstac_http::query_params::parse_part_size_from_query(pairs).map_err(param_error)?;
-    Ok(PartSize::Query { max_size, width, height })
+    let (max_size, width, height) =
+        crate::pgstac_http::query_params::parse_part_size_from_query(pairs).map_err(param_error)?;
+    Ok(PartSize::Query {
+        max_size,
+        width,
+        height,
+    })
 }
 
 pub(super) fn drawn_in_mercator(pairs: &[(String, String)], unset: bool) -> Result<bool, Resp> {
-    match query_value(pairs, "dst_crs").map(|dst| (dst, crate::http::parse_coord_crs_with_epsg(dst))) {
+    match query_value(pairs, "dst_crs")
+        .map(|dst| (dst, crate::http::parse_coord_crs_with_epsg(dst)))
+    {
         None => Ok(unset),
         Some((_, Ok((_, 4326)))) => Ok(false),
         Some((_, Ok((_, 3857)))) => Ok(true),
-        Some((dst, _)) => Err(detail(StatusCode::BAD_REQUEST, format!("dst_crs '{dst}' is not supported on pgSTAC mosaic routes (use epsg:4326 or epsg:3857)"))),
+        Some((dst, _)) => Err(detail(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "dst_crs '{dst}' is not supported on pgSTAC mosaic routes (use epsg:4326 or epsg:3857)"
+            ),
+        )),
     }
 }
 
 pub(super) fn normalized_index_as_band_math(pq: &mut ParsedQuery, ext: Option<&str>) -> bool {
     let asked = ext.or(pq.format_param.as_deref());
-    if pq.algorithm.as_deref() != Some("normalizedindex") || pq.expr_raw.is_some() || !pq.asset_exprs.is_empty() || pq.assets.len() < 2 || matches!(asked, Some("bin" | "raw" | "f32")) {
+    if pq.algorithm.as_deref() != Some("normalizedindex")
+        || pq.expr_raw.is_some()
+        || !pq.asset_exprs.is_empty()
+        || pq.assets.len() < 2
+        || matches!(asked, Some("bin" | "raw" | "f32"))
+    {
         return false;
     }
     pq.algorithm = None;
@@ -261,7 +405,10 @@ pub(super) fn normalized_index_as_band_math(pq: &mut ParsedQuery, ext: Option<&s
 }
 
 /// Resolve input `coord_crs` on pgSTAC bbox/part routes (defaults to WGS84 / EPSG:4326).
-pub(super) fn resolve_coord_crs(pq: &ParsedQuery, pairs: &[(String, String)]) -> Result<(CrsModel, u16), Resp> {
+pub(super) fn resolve_coord_crs(
+    pq: &ParsedQuery,
+    pairs: &[(String, String)],
+) -> Result<(CrsModel, u16), Resp> {
     if pq.coord_crs_3857 {
         Ok((CrsModel::WEB_MERCATOR, 3857))
     } else if let (Some(crs), Some(epsg)) = (pq.coord_crs.clone(), pq.coord_crs_epsg) {
@@ -272,7 +419,10 @@ pub(super) fn resolve_coord_crs(pq: &ParsedQuery, pairs: &[(String, String)]) ->
             .map_err(|_| {
                 detail(
                     StatusCode::BAD_REQUEST,
-                    format!("coord_crs '{}' is not supported on pgSTAC mosaic routes", raw.to_ascii_lowercase()),
+                    format!(
+                        "coord_crs '{}' is not supported on pgSTAC mosaic routes",
+                        raw.to_ascii_lowercase()
+                    ),
                 )
             })
     } else {
@@ -281,7 +431,10 @@ pub(super) fn resolve_coord_crs(pq: &ParsedQuery, pairs: &[(String, String)]) ->
 }
 
 /// Resolve output `dst_crs` on pgSTAC bbox/part routes, defaulting to `default`.
-pub(super) fn resolve_dst_crs(pairs: &[(String, String)], default: (CrsModel, u16)) -> Result<(CrsModel, u16), Resp> {
+pub(super) fn resolve_dst_crs(
+    pairs: &[(String, String)],
+    default: (CrsModel, u16),
+) -> Result<(CrsModel, u16), Resp> {
     match query_value(pairs, "dst_crs") {
         None => Ok(default),
         Some(dst) => crate::http::parse_coord_crs_with_epsg(dst)
@@ -314,8 +467,14 @@ pub(super) fn resolve_pg_part_bboxes(
         drawn_epsg,
         drawn_crs,
         has_mask,
-        |b, c| crate::http::geo::bbox_to_wgs84(b, Some(c)).map_err(|e| TilerError::BadRequest(e.to_string())),
-        |b, c| crate::http::geo::reproject_wgs84_bounds(b, c).map_err(|e| TilerError::BadRequest(e.to_string())),
+        |b, c| {
+            crate::http::geo::bbox_to_wgs84(b, Some(c))
+                .map_err(|e| TilerError::BadRequest(e.to_string()))
+        },
+        |b, c| {
+            crate::http::geo::reproject_wgs84_bounds(b, c)
+                .map_err(|e| TilerError::BadRequest(e.to_string()))
+        },
     )
     .map_err(|e| engine_error(&e))
 }
@@ -327,7 +486,9 @@ pub(super) fn parse_feature_path<'a>(
 ) -> Result<(PartSize, Option<&'a str>), Resp> {
     match rest {
         ["feature"] => Ok((part_size_from_query(pairs)?, None)),
-        [one] if one.starts_with("feature.") => Ok((part_size_from_query(pairs)?, one.strip_prefix("feature."))),
+        [one] if one.starts_with("feature.") => {
+            Ok((part_size_from_query(pairs)?, one.strip_prefix("feature.")))
+        }
         ["feature", dims] => path_size(dims, pairs),
         _ => Err(detail(StatusCode::NOT_FOUND, "Not Found")),
     }
@@ -336,7 +497,8 @@ pub(super) fn parse_feature_path<'a>(
 /// Validate that a POST `/feature` request body is a GeoJSON `Feature` with an object `geometry`.
 pub(super) fn parse_feature_body(body: Option<&bytes::Bytes>) -> Result<serde_json::Value, Resp> {
     let not_a_feature = || invalid_param("body", "body", "Input should be a valid GeoJSON Feature");
-    let Some(geojson) = body.and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok()) else {
+    let Some(geojson) = body.and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+    else {
         return Err(not_a_feature());
     };
     if geojson.get("type").and_then(serde_json::Value::as_str) != Some("Feature")

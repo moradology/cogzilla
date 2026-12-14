@@ -4,23 +4,21 @@
 
 use std::sync::Arc;
 
-use cogzilla_io::OpenedCog;
 use crate::ExprProgram;
+use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
-use cogzilla_zonal::{
-    PolygonMask, StatsOptions, compute_exact_grid_polygon_stats_in_crs,
-};
+use cogzilla_zonal::{PolygonMask, StatsOptions, compute_exact_grid_polygon_stats_in_crs};
 use serde_json::{Map, Value, json};
 
 use crate::band_stats::compute_f32_band_stats_with_context;
 use crate::bbox::{render_native_preview_stats_style, render_wgs84_bbox_stats_style_with_ortho};
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
-use crate::plan::RenderStyle;
 use crate::error::TilerError;
 use crate::geo::tile_box_intersects_cog;
 use crate::ortho::{OrthoOptions, resolve_cog_rpc, tile_box_intersects_rpc};
+use crate::plan::RenderStyle;
 use crate::point_batch::sample_single_cog_point;
 use crate::stac::item::EpochFootprintMode;
 use crate::stac::multi_asset::{le_bytes_to_f32_vec, render_mixed_raster_bbox_with_ortho};
@@ -48,7 +46,10 @@ async fn render_expr_f32_plane<S: CogBlockStore>(
     slot_bands: Option<&[u16]>,
 ) -> Result<Vec<f32>, TilerError> {
     let raw = render_mixed_raster_bbox_with_ortho(ctx, tiler_assets, req, slot_bands).await?;
-    Ok(le_bytes_to_f32_vec(&raw, (req.width as usize) * (req.height as usize)))
+    Ok(le_bytes_to_f32_vec(
+        &raw,
+        (req.width as usize) * (req.height as usize),
+    ))
 }
 
 /// Query a single WGS84 point against a COG, returning `{coordinates, values, band_names, band_descriptions}`.
@@ -61,13 +62,18 @@ pub async fn query_cog_point_json<S: CogBlockStore>(
     nodata_override: Option<f64>,
     ortho: &OrthoOptions,
 ) -> Result<Value, TilerError> {
-    let sampled = sample_single_cog_point(ctx, cog, (lon, lat), unscale, nodata_override, ortho).await?;
+    let sampled =
+        sample_single_cog_point(ctx, cog, (lon, lat), unscale, nodata_override, ortho).await?;
     if sampled.blocks_fetched == 0 {
         return Err(TilerError::NotFound(format!(
             "point ({lon}, {lat}) is outside dataset bounds"
         )));
     }
-    let values = sampled.values_as_json_rows().into_iter().next().unwrap_or_default();
+    let values = sampled
+        .values_as_json_rows()
+        .into_iter()
+        .next()
+        .unwrap_or_default();
     Ok(json!({
         "coordinates": [lon, lat],
         "values": values,
@@ -126,7 +132,9 @@ pub async fn fanout_stac_point_queries<S: CogBlockStore>(
         }
     }
     if tolerate_not_found.is_some() && ordered.iter().all(Option::is_none) {
-        return Err(TilerError::NotFound("Point is outside all STAC epoch bounds".into()));
+        return Err(TilerError::NotFound(
+            "Point is outside all STAC epoch bounds".into(),
+        ));
     }
     Ok(ordered)
 }
@@ -171,12 +179,25 @@ pub async fn fanout_per_asset_stats_native<S: CogBlockStore>(
                     let nb = cog.index.full_res().samples_per_pixel as usize;
                     let st = if let Some(ref o) = ortho_i {
                         compute_statistics_with_options_and_ortho(
-                            &ctx_c, &cog, max_size, mask_c.as_deref(), unscale, None, &opts_c, o,
+                            &ctx_c,
+                            &cog,
+                            max_size,
+                            mask_c.as_deref(),
+                            unscale,
+                            None,
+                            &opts_c,
+                            o,
                         )
                         .await?
                     } else {
                         compute_statistics_with_options(
-                            &ctx_c, &cog, max_size, mask_c.as_deref(), unscale, None, &opts_c,
+                            &ctx_c,
+                            &cog,
+                            max_size,
+                            mask_c.as_deref(),
+                            unscale,
+                            None,
+                            &opts_c,
                         )
                         .await?
                     };
@@ -186,14 +207,25 @@ pub async fn fanout_per_asset_stats_native<S: CogBlockStore>(
                 NativeStacAsset::Zarr(zarr) => {
                     let st = if let Some(ref m) = mask_c {
                         compute_zarr_polygon_stats(
-                            ctx_c.gpu.as_deref(), Some(&ctx_c.stats), &zarr, m, area_weighted,
-                            unscale, nodata, &opts_c,
+                            ctx_c.gpu.as_deref(),
+                            Some(&ctx_c.stats),
+                            &zarr,
+                            m,
+                            area_weighted,
+                            unscale,
+                            nodata,
+                            &opts_c,
                         )
                         .await?
                     } else {
                         compute_zarr_asset_stats_json(
-                            ctx_c.gpu.as_deref(), Some(&ctx_c.stats), &zarr, max_size, unscale,
-                            nodata, &opts_c,
+                            ctx_c.gpu.as_deref(),
+                            Some(&ctx_c.stats),
+                            &zarr,
+                            max_size,
+                            unscale,
+                            nodata,
+                            &opts_c,
                         )
                         .await?
                     };
@@ -210,7 +242,8 @@ pub async fn fanout_per_asset_stats_native<S: CogBlockStore>(
     }
     let mut ordered: Vec<Option<(usize, Value)>> = vec![None; n];
     while let Some(res) = set.join_next().await {
-        let (idx, nb, st) = res.map_err(|e| TilerError::BadRequest(format!("join error: {e}")))??;
+        let (idx, nb, st) =
+            res.map_err(|e| TilerError::BadRequest(format!("join error: {e}")))??;
         ordered[idx] = Some((nb, st));
     }
     Ok(ordered)
@@ -234,7 +267,11 @@ pub fn asset_intersects_tile_native<S: CogBlockStore>(
     asset: &NativeStacAsset<S>,
     check: &StacTileCheck<'_>,
 ) -> Result<bool, TilerError> {
-    let StacTileCheck { dst_crs, tile_bbox, ortho } = *check;
+    let StacTileCheck {
+        dst_crs,
+        tile_bbox,
+        ortho,
+    } = *check;
     match asset {
         NativeStacAsset::Cog(cog) => {
             let full = cog.index.full_res();
@@ -340,7 +377,12 @@ impl Default for BoundsUnionAccumulator {
 impl BoundsUnionAccumulator {
     pub(crate) const fn new() -> Self {
         Self {
-            acc: [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+            acc: [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ],
         }
     }
 
@@ -414,12 +456,19 @@ pub(crate) async fn eval_spatial_alg_stats_core<S: CogBlockStore>(
         return Ok(json!({ "b1": stat }));
     }
     let raw = if req.native_preview {
-        crate::stac::tile_helpers::render_stac_raster_bbox_opt_with_ortho(ctx, assets, dem_slots, req).await?
+        crate::stac::tile_helpers::render_stac_raster_bbox_opt_with_ortho(
+            ctx, assets, dem_slots, req,
+        )
+        .await?
     } else {
         render_mixed_raster_bbox_with_ortho(ctx, assets, req, dem_slots).await?
     };
     Ok(raw_f32_planes_to_stats_map(
-        ctx, &raw, (req.width as usize) * (req.height as usize), alg_name, stats_opts,
+        ctx,
+        &raw,
+        (req.width as usize) * (req.height as usize),
+        alg_name,
+        stats_opts,
     ))
 }
 
@@ -442,15 +491,24 @@ pub async fn eval_compiled_expr_stats_native<S: CogBlockStore>(
     apply_unscale: impl Fn(&mut RenderStyle),
 ) -> Result<Value, TilerError> {
     let all_cog = assets.iter().all(|a| matches!(a, NativeStacAsset::Cog(_)));
-    let cogs_fast: Option<Vec<Arc<OpenedCog>>> = (native_preview && all_cog && slot_bands.is_none())
-        .then(|| assets.iter().filter_map(|a| a.as_cog().cloned()).collect());
+    let cogs_fast: Option<Vec<Arc<OpenedCog>>> =
+        (native_preview && all_cog && slot_bands.is_none())
+            .then(|| assets.iter().filter_map(|a| a.as_cog().cloned()).collect());
     let default_ortho = OrthoOptions::default();
     let mut map = Map::new();
     for (idx, (desc, prog)) in compiled.into_iter().enumerate() {
         let bands = build_expr_stats_style(prog, unscale, &apply_unscale);
         let req = raw_f32_stats_render_req(
-            bbox, eval_crs, native_preview, (out_w, out_h), None,
-            &bands, resample, nodata, unscale, &default_ortho,
+            bbox,
+            eval_crs,
+            native_preview,
+            (out_w, out_h),
+            None,
+            &bands,
+            resample,
+            nodata,
+            unscale,
+            &default_ortho,
         );
         let stat = if let Some(ref cogs) = cogs_fast {
             let stats_req = bbox_stats_req_from_render(&req, &desc, stats_opts);
@@ -526,8 +584,16 @@ pub async fn eval_post_dem_polygon_stats_native<S: CogBlockStore>(
     let dims = resolve_query_dims(def_w, def_h, width, height);
     let wgs84 = CrsModel::WGS84;
     let req = raw_f32_stats_render_req(
-        poly_bbox, &wgs84, false, dims, Some(mask),
-        bands, resample, nodata, unscale, ortho,
+        poly_bbox,
+        &wgs84,
+        false,
+        dims,
+        Some(mask),
+        bands,
+        resample,
+        nodata,
+        unscale,
+        ortho,
     );
     eval_spatial_alg_stats_core(ctx, assets, cogs_opt, dem_slots, alg_name, stats_opts, &req).await
 }
@@ -666,8 +732,16 @@ pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore>(
     for (idx, (desc, prog)) in compiled.into_iter().enumerate() {
         let bands = build_expr_stats_style(prog, unscale, &apply_unscale);
         let req = raw_f32_stats_render_req(
-            eval_bbox, &eval_crs, false, (out_w, out_h), None,
-            &bands, resample, nodata, unscale, ortho,
+            eval_bbox,
+            &eval_crs,
+            false,
+            (out_w, out_h),
+            None,
+            &bands,
+            resample,
+            nodata,
+            unscale,
+            ortho,
         );
         let pixels = render_expr_f32_plane(ctx, assets, &req, slots).await?;
         rendered.push((expr_band_key(idx), desc, pixels));
@@ -677,7 +751,13 @@ pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore>(
         .map(|(k, d, p)| (k.as_str(), d.as_str(), p.as_slice()))
         .collect();
     Ok(compute_exact_grid_polygon_stats_in_crs(
-        &plane_refs, eval_bbox, &eval_crs, out_w as usize, out_h as usize, mask, stats_opts,
+        &plane_refs,
+        eval_bbox,
+        &eval_crs,
+        out_w as usize,
+        out_h as usize,
+        mask,
+        stats_opts,
     )?)
 }
 
@@ -697,8 +777,12 @@ pub fn union_native_assets_bounds<S: CogBlockStore>(
 }
 
 /// Pre-resolved epoch assets and slot-to-epoch mapping for [`compute_epochs_wgs84_bounds_native`].
-pub type PreResolvedEpochAssets<'a, S> =
-    (&'a [NativeStacAsset<S>], &'a [usize], &'a [usize], EpochFootprintMode);
+pub type PreResolvedEpochAssets<'a, S> = (
+    &'a [NativeStacAsset<S>],
+    &'a [usize],
+    &'a [usize],
+    EpochFootprintMode,
+);
 
 /// Compute single- or multi-epoch WGS84 bounds for STAC items, resolving fallback assets lazily
 /// when items omit top-level `bbox`.
@@ -742,11 +826,18 @@ where
         (mode, refs.to_vec())
     } else if !requested_assets.is_empty() || expr_raw.is_some() {
         let plan = crate::stac::plan_multi_epoch_stac(
-            items, asset_specs, asset_bidx_by_name, expr_raw, top_bidx,
+            items,
+            asset_specs,
+            asset_bidx_by_name,
+            expr_raw,
+            top_bidx,
         )?;
         (plan.footprint_mode, plan.referenced_epochs)
     } else {
-        (EpochFootprintMode::Intersection, (1..=items.len()).collect())
+        (
+            EpochFootprintMode::Intersection,
+            (1..=items.len()).collect(),
+        )
     };
 
     let mut per_epoch = Vec::with_capacity(referenced_epochs.len());
@@ -771,8 +862,9 @@ where
             ep_assets = resolve_item_assets(Arc::clone(item), names).await?;
         }
         per_epoch.push(
-            union_native_assets_bounds(ctx, &ep_assets, ortho)
-                .map_err(|_| TilerError::BadRequest(format!("STAC epoch t{epoch} has no valid bounds")))?,
+            union_native_assets_bounds(ctx, &ep_assets, ortho).map_err(|_| {
+                TilerError::BadRequest(format!("STAC epoch t{epoch} has no valid bounds"))
+            })?,
         );
     }
     crate::stac::server_helpers::combine_epoch_bboxes(&per_epoch, mode)

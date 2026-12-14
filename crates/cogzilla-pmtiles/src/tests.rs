@@ -25,7 +25,12 @@ fn hilbert_curve_matches_pmtiles_v3_spec_vectors_and_roundtrips() {
 
 #[test]
 fn builder_and_reader_roundtrip_across_compressions_runs_and_leaf_dirs() {
-    for comp in [Compression::None, Compression::Gzip, Compression::Brotli, Compression::Zstd] {
+    for comp in [
+        Compression::None,
+        Compression::Gzip,
+        Compression::Brotli,
+        Compression::Zstd,
+    ] {
         let mut b = PmTilesBuilder::new(TileType::Png)
             .with_internal_compression(comp)
             .with_tile_compression(comp)
@@ -63,8 +68,8 @@ fn builder_and_reader_roundtrip_across_compressions_runs_and_leaf_dirs() {
         let meta = PmTilesMetadata::from_compressed(meta_slice, hdr.internal_compression).unwrap();
         assert_eq!(meta.terrain_encoding, Some(TerrainEncoding::Terrarium));
 
-        let root_slice = &archive[hdr.root_dir_offset as usize
-            ..(hdr.root_dir_offset + hdr.root_dir_bytes) as usize];
+        let root_slice = &archive
+            [hdr.root_dir_offset as usize..(hdr.root_dir_offset + hdr.root_dir_bytes) as usize];
         let root = parse_directory(root_slice, hdr.internal_compression).unwrap();
 
         for x in 0..16u32 {
@@ -74,7 +79,11 @@ fn builder_and_reader_roundtrip_across_compressions_runs_and_leaf_dirs() {
                     DirLookup::Tile { offset, length } => (offset, length),
                     DirLookup::Leaf { offset, length } => {
                         let ls = (hdr.leaf_dirs_offset + offset) as usize;
-                        let leaf = parse_directory(&archive[ls..ls + length as usize], hdr.internal_compression).unwrap();
+                        let leaf = parse_directory(
+                            &archive[ls..ls + length as usize],
+                            hdr.internal_compression,
+                        )
+                        .unwrap();
                         match lookup_entry(&leaf, tid) {
                             DirLookup::Tile { offset, length } => (offset, length),
                             other => panic!("expected tile in leaf for {x},{y}, got {other:?}"),
@@ -150,7 +159,10 @@ fn lookup_entry_byte_range_and_tile_step_use_distinct_base_offsets() {
     .unwrap();
 
     // Verify lookup_entry_byte_range directly on a leaf entry vs tile entry.
-    let leaf_entry = root.iter().find(|e| e.run_length == 0).expect("expected leaf entry");
+    let leaf_entry = root
+        .iter()
+        .find(|e| e.run_length == 0)
+        .expect("expected leaf entry");
     assert_eq!(
         lookup_entry_byte_range(&hdr, leaf_entry).unwrap(),
         TileLookupStep::Leaf {
@@ -367,11 +379,10 @@ fn lookup_error_kind_classifies_every_variant() {
         LookupError::PmTiles(PmTilesError::InvalidTileCoord("z=32".into()));
     assert_eq!(wrapped_oob.kind(), ErrorKind::OutOfBounds);
 
-    let wrapped_cap: LookupError<&'static str> = LookupError::PmTiles(
-        PmTilesError::SizeCapExceeded {
+    let wrapped_cap: LookupError<&'static str> =
+        LookupError::PmTiles(PmTilesError::SizeCapExceeded {
             limit: 64,
             actual: 128,
-        },
-    );
+        });
     assert_eq!(wrapped_cap.kind(), ErrorKind::LimitExceeded);
 }

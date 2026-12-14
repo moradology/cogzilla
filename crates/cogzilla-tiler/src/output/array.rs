@@ -3,19 +3,19 @@
 
 use std::future::Future;
 
+use crate::shims::GeoTiffWriteOptions;
 use bytes::Bytes;
 use cogzilla_kernel::pixel_selection::{Selected, Selection};
-use crate::shims::GeoTiffWriteOptions;
 use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormapLookup, encode_npy_header, f32_npy_shape,
 };
 use cogzilla_raster::SampleType;
 
-use crate::plan::RenderStyle;
 use crate::array_type::{ArrayRule, ArrayRuleQuery};
 use crate::output::select::{
     StacAssetLike, array_in_its_type, array_in_its_type_rounded, may_be_f32_array,
 };
+use crate::plan::RenderStyle;
 use crate::style::paint;
 
 /// What a `/cog`, `/stac`, or `/mosaicjson` array is decided by.
@@ -43,7 +43,9 @@ impl<Q> ArrayAsked<Q> {
     pub fn fallback(&self, data: Bytes, options: impl FnOnce(&Q) -> GeoTiffWriteOptions) -> Bytes {
         match self {
             #[cfg(feature = "writer")]
-            Self::Typed(.., pq) => cogzilla_tiff::geotiff::reencode_staged_geotiff_if_needed(data, options(pq)),
+            Self::Typed(.., pq) => {
+                cogzilla_tiff::geotiff::reencode_staged_geotiff_if_needed(data, options(pq))
+            }
             #[cfg(not(feature = "writer"))]
             Self::Typed(.., pq) => {
                 let _ = options(pq);
@@ -204,7 +206,11 @@ pub fn shown_array_bytes(
             .enumerate()
             .map(|(i, v)| {
                 let m = there[i % pixels];
-                if !m.is_finite() || m == 0.0 { f32::NAN } else { *v }
+                if !m.is_finite() || m == 0.0 {
+                    f32::NAN
+                } else {
+                    *v
+                }
             })
             .collect()
     } else {
@@ -264,7 +270,11 @@ pub fn shown_array_bytes(
         Some(s) => Some(ColorFormula::parse(s).ok()?),
         None => None,
     };
-    let rescales = if spec.has_rescale { spec.rescale_ranges.as_slice() } else { &[] };
+    let rescales = if spec.has_rescale {
+        spec.rescale_ranges.as_slice()
+    } else {
+        &[]
+    };
     let rgba = paint::paint_selected(
         selected,
         pixels,
@@ -274,7 +284,9 @@ pub fn shown_array_bytes(
         custom.as_ref(),
         formula.as_ref(),
     );
-    Some(crate::encode::rgba_to_npy_u8(&rgba, width, height, grey, mask))
+    Some(crate::encode::rgba_to_npy_u8(
+        &rgba, width, height, grey, mask,
+    ))
 }
 
 /// Apply [`ArrayAsked`] over already-opened `assets`.
@@ -294,7 +306,10 @@ pub fn apply_array_asked<Q, A: StacAssetLike>(
     }
     match asked {
         ArrayAsked::Typed(rule, _, expression, mask, stages, query_nodata, pq) => {
-            let reads: Vec<_> = assets.iter().map(StacAssetLike::asset_sample_type).collect();
+            let reads: Vec<_> = assets
+                .iter()
+                .map(StacAssetLike::asset_sample_type)
+                .collect();
             let kind = match &stages {
                 Some((own, request)) if own.len() == reads.len() => {
                     rule.staged_kind(&reads, own, request)
@@ -309,19 +324,14 @@ pub fn apply_array_asked<Q, A: StacAssetLike>(
             } else {
                 None
             };
-            array_in_its_type_rounded(
-                data,
-                kind,
-                mask,
-                nodata_fill,
-                rounding,
-                geotiff_opts(&pq),
-            )
+            array_in_its_type_rounded(data, kind, mask, nodata_fill, rounding, geotiff_opts(&pq))
         }
-        ArrayAsked::Shown(pq) => {
-            paint_shown(&pq, assets.first().and_then(StacAssetLike::asset_as_cog), &data)
-                .unwrap_or(data)
-        }
+        ArrayAsked::Shown(pq) => paint_shown(
+            &pq,
+            assets.first().and_then(StacAssetLike::asset_as_cog),
+            &data,
+        )
+        .unwrap_or(data),
     }
 }
 

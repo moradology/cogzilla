@@ -4,50 +4,100 @@ use super::*;
 fn openapi_spec_covers_all_families_with_parameters_and_responses() {
     let spec = build_openapi_spec();
     let paths = spec["paths"].as_object().unwrap();
-    assert!(paths.len() >= 80, "expected >= 80 documented TiTiler paths, got {}", paths.len());
+    assert!(
+        paths.len() >= 80,
+        "expected >= 80 documented TiTiler paths, got {}",
+        paths.len()
+    );
     for required in [
-        "/cog/info", "/cog/preview", "/cog/feature", "/cog/map", "/cog/stac",
-        "/cog/WMTSCapabilities.xml", "/stac/renders", "/stac/renders/{render_id}",
-        "/mosaicjson/", "/mosaicjson/validate", "/mosaicjson/WMTSCapabilities.xml",
+        "/cog/info",
+        "/cog/preview",
+        "/cog/feature",
+        "/cog/map",
+        "/cog/stac",
+        "/cog/WMTSCapabilities.xml",
+        "/stac/renders",
+        "/stac/renders/{render_id}",
+        "/mosaicjson/",
+        "/mosaicjson/validate",
+        "/mosaicjson/WMTSCapabilities.xml",
         "/tileMatrixSets/{tileMatrixSetId}",
     ] {
         assert!(paths.contains_key(required), "missing path {required}");
     }
     for (path, item) in paths {
         for (method, op_val) in item.as_object().unwrap() {
-            assert!(op_val.get("responses").is_some(), "{method} {path} missing responses");
-            assert!(op_val.get("parameters").is_some(), "{method} {path} missing parameters");
+            assert!(
+                op_val.get("responses").is_some(),
+                "{method} {path} missing responses"
+            );
+            assert!(
+                op_val.get("parameters").is_some(),
+                "{method} {path} missing parameters"
+            );
         }
     }
-    let tile_params = paths["/cog/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}"]["get"]["parameters"].as_array().unwrap();
-    for p in ["url", "rescale", "colormap_name", "rpc", "rpc_height", "dem_url", "rpc_height_offset"] {
-        assert!(tile_params.iter().any(|x| x["name"] == p), "missing OpenAPI parameter {p}");
+    let tile_params =
+        paths["/cog/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}"]["get"]["parameters"]
+            .as_array()
+            .unwrap();
+    for p in [
+        "url",
+        "rescale",
+        "colormap_name",
+        "rpc",
+        "rpc_height",
+        "dem_url",
+        "rpc_height_offset",
+    ] {
+        assert!(
+            tile_params.iter().any(|x| x["name"] == p),
+            "missing OpenAPI parameter {p}"
+        );
     }
 }
 
 fn fill_path_params(path: &str) -> String {
     let mut out = path.to_string();
     for (pat, val) in [
-        ("{tileMatrixSetId}", "WebMercatorQuad"), ("{z}", "0"), ("{x}", "0"), ("{y}", "0"),
-        ("{scale}", "1"), ("{format}", "png"), ("{lon}", "0"), ("{lat}", "0"),
-        ("{minx}", "0"), ("{miny}", "0"), ("{maxx}", "1"), ("{maxy}", "1"),
-        ("{width}", "64"), ("{height}", "64"), ("{algorithmId}", "hillshade"),
-        ("{colorMapId}", "viridis"), ("{colorMap2dId}", "joshua_stevens"), ("{render_id}", "default"), ("{name}", "x"),
+        ("{tileMatrixSetId}", "WebMercatorQuad"),
+        ("{z}", "0"),
+        ("{x}", "0"),
+        ("{y}", "0"),
+        ("{scale}", "1"),
+        ("{format}", "png"),
+        ("{lon}", "0"),
+        ("{lat}", "0"),
+        ("{minx}", "0"),
+        ("{miny}", "0"),
+        ("{maxx}", "1"),
+        ("{maxy}", "1"),
+        ("{width}", "64"),
+        ("{height}", "64"),
+        ("{algorithmId}", "hillshade"),
+        ("{colorMapId}", "viridis"),
+        ("{colorMap2dId}", "joshua_stevens"),
+        ("{render_id}", "default"),
+        ("{name}", "x"),
     ] {
         out = out.replace(pat, val);
     }
-    assert!(!out.contains('{') && !out.contains('}'), "unhandled path placeholder in {path} -> {out}");
+    assert!(
+        !out.contains('{') && !out.contains('}'),
+        "unhandled path placeholder in {path} -> {out}"
+    );
     out
 }
 
 #[tokio::test]
 async fn every_documented_path_is_routed() {
-    use std::sync::Arc;
     use http_body_util::Full;
     use hyper::{Method, Request, StatusCode};
+    use std::sync::Arc;
 
     let engine = Arc::new(crate::engine::TileEngine::new(8 * 1024 * 1024));
-    let tmp_tif = std::env::temp_dir().join(format!("cogzilla_openapi_x_{}.tif", std::process::id()));
+    let tmp_tif =
+        std::env::temp_dir().join(format!("cogzilla_openapi_x_{}.tif", std::process::id()));
     let tif_bytes = cogzilla_tiff::geotiff::write_geotiff_typed_f64(
         &[1.0f64; 16],
         1,
@@ -61,11 +111,13 @@ async fn every_documented_path_is_routed() {
         ),
     );
     std::fs::write(&tmp_tif, tif_bytes.as_ref()).unwrap();
-    let cat = cogzilla_catalog::catalog::InMemoryCatalog::new(vec![cogzilla_catalog::catalog::SceneEntry {
-        uri: tmp_tif.to_string_lossy().to_string(),
-        bbox_3857: cogzilla_catalog::catalog::wgs84_bbox_to_3857([-10.0, -10.0, 10.0, 10.0]),
-        priority: 1,
-    }]);
+    let cat = cogzilla_catalog::catalog::InMemoryCatalog::new(vec![
+        cogzilla_catalog::catalog::SceneEntry {
+            uri: tmp_tif.to_string_lossy().to_string(),
+            bbox_3857: cogzilla_catalog::catalog::wgs84_bbox_to_3857([-10.0, -10.0, 10.0, 10.0]),
+            priority: 1,
+        },
+    ]);
     engine.register_catalog("x", Arc::new(cat));
     let spec = build_openapi_spec();
     let paths = spec["paths"].as_object().unwrap();
@@ -75,20 +127,42 @@ async fn every_documented_path_is_routed() {
         let concrete = fill_path_params(path);
         for method_str in item.as_object().unwrap().keys() {
             let method = match method_str.as_str() {
-                "get" => Method::GET, "post" => Method::POST,
-                "put" => Method::PUT, "delete" => Method::DELETE,
+                "get" => Method::GET,
+                "post" => Method::POST,
+                "put" => Method::PUT,
+                "delete" => Method::DELETE,
                 other => panic!("unexpected HTTP method {other} for {path}"),
             };
-            let req = Request::builder().method(method).uri(&concrete).body(Full::new(Bytes::new())).unwrap();
-            let resp = crate::http::handle_request(Arc::clone(&engine), req).await.unwrap();
+            let req = Request::builder()
+                .method(method)
+                .uri(&concrete)
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let resp = crate::http::handle_request(Arc::clone(&engine), req)
+                .await
+                .unwrap();
             let status = resp.status();
-            if matches!(status, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED) || status.is_server_error() {
-                unrouted.push(format!("{} {} (via {}) -> {}", method_str.to_uppercase(), path, concrete, status.as_u16()));
+            if matches!(
+                status,
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+            ) || status.is_server_error()
+            {
+                unrouted.push(format!(
+                    "{} {} (via {}) -> {}",
+                    method_str.to_uppercase(),
+                    path,
+                    concrete,
+                    status.as_u16()
+                ));
             }
         }
     }
     let _ = std::fs::remove_file(&tmp_tif);
-    assert!(unrouted.is_empty(), "OpenAPI advertises unrouted/disallowed/5xx paths:\n{}", unrouted.join("\n"));
+    assert!(
+        unrouted.is_empty(),
+        "OpenAPI advertises unrouted/disallowed/5xx paths:\n{}",
+        unrouted.join("\n")
+    );
 }
 
 #[test]
@@ -104,14 +178,26 @@ fn parameter_builder_emits_expected_locations_required_and_schemas() {
     ]);
     assert_eq!(params.len(), 7);
 
-    assert_eq!(params[0], json!({ "name": "id", "in": "path", "required": true, "description": "Identifier", "schema": { "type": "string" } }));
-    assert_eq!(params[1], json!({ "name": "opt", "in": "query", "required": false, "description": "Optional string", "schema": { "type": "string" } }));
-    assert_eq!(params[2], json!({ "name": "url", "in": "query", "required": true, "description": "Required URL", "schema": { "type": "string" } }));
+    assert_eq!(
+        params[0],
+        json!({ "name": "id", "in": "path", "required": true, "description": "Identifier", "schema": { "type": "string" } })
+    );
+    assert_eq!(
+        params[1],
+        json!({ "name": "opt", "in": "query", "required": false, "description": "Optional string", "schema": { "type": "string" } })
+    );
+    assert_eq!(
+        params[2],
+        json!({ "name": "url", "in": "query", "required": true, "description": "Required URL", "schema": { "type": "string" } })
+    );
     assert_eq!(params[3]["schema"], json!({ "type": "integer" }));
     assert_eq!(params[3]["required"], json!(false));
     assert_eq!(params[4]["schema"], json!({ "type": "number" }));
     assert_eq!(params[5]["schema"], json!({ "type": "boolean" }));
-    assert_eq!(params[6]["schema"], json!({ "type": "array", "items": { "type": "integer" } }));
+    assert_eq!(
+        params[6]["schema"],
+        json!({ "type": "array", "items": { "type": "integer" } })
+    );
 }
 
 #[test]
@@ -138,14 +224,33 @@ fn openapi_top_level_metadata_and_component_schemas_are_valid() {
     assert_eq!(spec["openapi"], "3.1.0");
     assert_eq!(spec["info"]["title"], "cogzilla");
     assert_eq!(spec["info"]["version"], env!("CARGO_PKG_VERSION"));
-    assert!(!spec["info"]["description"].as_str().unwrap_or("").is_empty());
+    assert!(
+        !spec["info"]["description"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+    );
 
     let schemas = spec["components"]["schemas"].as_object().unwrap();
-    for name in ["HTTPValidationError", "ValidationError", "GeoJSONFeature", "MosaicJSON"] {
-        assert!(schemas.contains_key(name), "missing component schema {name}");
+    for name in [
+        "HTTPValidationError",
+        "ValidationError",
+        "GeoJSONFeature",
+        "MosaicJSON",
+    ] {
+        assert!(
+            schemas.contains_key(name),
+            "missing component schema {name}"
+        );
     }
-    assert_eq!(schemas["ValidationError"]["required"], json!(["loc", "msg", "type"]));
-    assert_eq!(schemas["MosaicJSON"]["required"], json!(["mosaicjson", "minzoom", "maxzoom", "tiles"]));
+    assert_eq!(
+        schemas["ValidationError"]["required"],
+        json!(["loc", "msg", "type"])
+    );
+    assert_eq!(
+        schemas["MosaicJSON"]["required"],
+        json!(["mosaicjson", "minzoom", "maxzoom", "tiles"])
+    );
 
     // Every $ref anywhere in the spec must resolve to a defined component schema.
     fn collect_refs<'a>(val: &'a Value, out: &mut Vec<&'a str>) {
@@ -168,11 +273,14 @@ fn openapi_top_level_metadata_and_component_schemas_are_valid() {
     }
     let mut refs = Vec::new();
     collect_refs(&spec, &mut refs);
-    assert!(!refs.is_empty(), "expected at least one $ref in OpenAPI spec");
+    assert!(
+        !refs.is_empty(),
+        "expected at least one $ref in OpenAPI spec"
+    );
     for r in refs {
-        let schema_name = r.strip_prefix("#/components/schemas/").unwrap_or_else(|| {
-            panic!("unexpected $ref format: {r}")
-        });
+        let schema_name = r
+            .strip_prefix("#/components/schemas/")
+            .unwrap_or_else(|| panic!("unexpected $ref format: {r}"));
         assert!(schemas.contains_key(schema_name), "dangling $ref {r}");
     }
 }
@@ -197,14 +305,33 @@ fn openapi_path_templates_match_declared_path_parameters_and_post_bodies() {
             for p in params {
                 let name = p["name"].as_str().unwrap();
                 let loc = p["in"].as_str().unwrap();
-                assert!(matches!(loc, "path" | "query"), "{method} {path}: unexpected param in={loc}");
+                assert!(
+                    matches!(loc, "path" | "query"),
+                    "{method} {path}: unexpected param in={loc}"
+                );
                 assert!(!name.is_empty(), "{method} {path}: empty param name");
-                assert!(!p["description"].as_str().unwrap_or("").is_empty(), "{method} {path} param {name}: empty description");
-                assert!(p["required"].is_boolean(), "{method} {path} param {name}: required must be bool");
-                assert!(p["schema"]["type"].is_string(), "{method} {path} param {name}: schema.type must be string");
-                assert!(seen.insert((loc, name)), "{method} {path}: duplicate ({loc}, {name}) parameter");
+                assert!(
+                    !p["description"].as_str().unwrap_or("").is_empty(),
+                    "{method} {path} param {name}: empty description"
+                );
+                assert!(
+                    p["required"].is_boolean(),
+                    "{method} {path} param {name}: required must be bool"
+                );
+                assert!(
+                    p["schema"]["type"].is_string(),
+                    "{method} {path} param {name}: schema.type must be string"
+                );
+                assert!(
+                    seen.insert((loc, name)),
+                    "{method} {path}: duplicate ({loc}, {name}) parameter"
+                );
                 if loc == "path" {
-                    assert_eq!(p["required"], json!(true), "{method} {path}: path param {name} must be required");
+                    assert_eq!(
+                        p["required"],
+                        json!(true),
+                        "{method} {path}: path param {name} must be required"
+                    );
                     declared_path_vars.insert(name);
                 }
             }
@@ -216,12 +343,20 @@ fn openapi_path_templates_match_declared_path_parameters_and_post_bodies() {
             // Every operation must declare 200, 400, 404, and 422 responses.
             let responses = op_val["responses"].as_object().unwrap();
             for code in ["200", "400", "404", "422"] {
-                assert!(responses.contains_key(code), "{method} {path}: missing {code} response");
+                assert!(
+                    responses.contains_key(code),
+                    "{method} {path}: missing {code} response"
+                );
             }
             if method == "post" {
-                assert_eq!(op_val["requestBody"]["required"], json!(true), "POST {path} missing required requestBody");
+                assert_eq!(
+                    op_val["requestBody"]["required"],
+                    json!(true),
+                    "POST {path} missing required requestBody"
+                );
                 assert!(
-                    op_val["requestBody"]["content"]["application/json"]["schema"]["$ref"].is_string(),
+                    op_val["requestBody"]["content"]["application/json"]["schema"]["$ref"]
+                        .is_string(),
                     "POST {path} missing JSON schema $ref"
                 );
             }
@@ -243,19 +378,40 @@ fn openapi_content_types_and_family_capabilities_match_contracts() {
             .unwrap()
             .clone()
     };
-    assert_eq!(content_type_of("/api", "get"), "application/vnd.oai.openapi+json");
+    assert_eq!(
+        content_type_of("/api", "get"),
+        "application/vnd.oai.openapi+json"
+    );
     assert_eq!(content_type_of("/openapi.json", "get"), "application/json");
     assert_eq!(content_type_of("/docs", "get"), "text/html");
     assert_eq!(content_type_of("/api.html", "get"), "text/html");
     assert_eq!(content_type_of("/cog/map.html", "get"), "text/html");
     assert_eq!(content_type_of("/cog/viewer", "get"), "text/html");
-    assert_eq!(content_type_of("/cog/WMTSCapabilities.xml", "get"), "application/xml");
-    assert_eq!(content_type_of("/pmtiles/WMTSCapabilities.xml", "get"), "application/xml");
-    assert_eq!(content_type_of("/cog/info.geojson", "get"), "application/geo+json");
+    assert_eq!(
+        content_type_of("/cog/WMTSCapabilities.xml", "get"),
+        "application/xml"
+    );
+    assert_eq!(
+        content_type_of("/pmtiles/WMTSCapabilities.xml", "get"),
+        "application/xml"
+    );
+    assert_eq!(
+        content_type_of("/cog/info.geojson", "get"),
+        "application/geo+json"
+    );
     assert_eq!(content_type_of("/cog/stac", "get"), "application/geo+json");
-    assert_eq!(content_type_of("/cog/contours", "get"), "application/geo+json");
-    assert_eq!(content_type_of("/cog/statistics", "get"), "application/json");
-    assert_eq!(content_type_of("/cog/statistics", "post"), "application/geo+json");
+    assert_eq!(
+        content_type_of("/cog/contours", "get"),
+        "application/geo+json"
+    );
+    assert_eq!(
+        content_type_of("/cog/statistics", "get"),
+        "application/json"
+    );
+    assert_eq!(
+        content_type_of("/cog/statistics", "post"),
+        "application/geo+json"
+    );
     assert_eq!(content_type_of("/cog/wms", "get"), "image/png");
     assert_eq!(content_type_of("/cog/map", "get"), "image/png");
 
@@ -343,7 +499,10 @@ fn pgstac_paths_have_matching_path_params_and_valid_methods() {
                 .filter(|p| p["in"] == "path")
                 .map(|p| p["name"].as_str().unwrap())
                 .collect();
-            assert_eq!(declared, template_vars, "{method} {path}: pgSTAC path params mismatch");
+            assert_eq!(
+                declared, template_vars,
+                "{method} {path}: pgSTAC path params mismatch"
+            );
         }
     }
 }
@@ -354,10 +513,17 @@ fn openapi_viewshed_requires_observer_and_lists_formats() {
     for path in ["/cog/viewshed", "/cog/viewshed.{format}"] {
         let params = spec["paths"][path]["get"]["parameters"].as_array().unwrap();
         for name in ["url", "lon", "lat"] {
-            assert!(params.iter().any(|p| p["name"] == name && p["required"] == true), "{path} {name}");
+            assert!(
+                params
+                    .iter()
+                    .any(|p| p["name"] == name && p["required"] == true),
+                "{path} {name}"
+            );
         }
     }
-    let content = spec["paths"]["/cog/viewshed.{format}"]["get"]["responses"]["200"]["content"].as_object().unwrap();
+    let content = spec["paths"]["/cog/viewshed.{format}"]["get"]["responses"]["200"]["content"]
+        .as_object()
+        .unwrap();
     let mut types: Vec<_> = content.keys().map(String::as_str).collect();
     types.sort_unstable();
     assert_eq!(types, ["application/x-binary", "image/png", "image/tiff"]);
@@ -367,10 +533,16 @@ fn openapi_viewshed_requires_observer_and_lists_formats() {
 fn colormap_2d_is_documented_only_on_cog_tile_routes() {
     let spec = build_openapi_spec();
     let has = |path: &str| {
-        spec["paths"][path]["get"]["parameters"].as_array().is_some_and(|ps| ps.iter().any(|p| p["name"] == "colormap_2d"))
+        spec["paths"][path]["get"]["parameters"]
+            .as_array()
+            .is_some_and(|ps| ps.iter().any(|p| p["name"] == "colormap_2d"))
     };
     assert!(has("/cog/tiles/{tileMatrixSetId}/{z}/{x}/{y}"));
-    for path in ["/cog/preview", "/cog/bbox/{minx},{miny},{maxx},{maxy}.{format}", "/stac/tiles/{tileMatrixSetId}/{z}/{x}/{y}"] {
+    for path in [
+        "/cog/preview",
+        "/cog/bbox/{minx},{miny},{maxx},{maxy}.{format}",
+        "/stac/tiles/{tileMatrixSetId}/{z}/{x}/{y}",
+    ] {
         assert!(spec["paths"].get(path).is_some(), "{path} missing");
         assert!(!has(path), "{path} advertises colormap_2d");
     }

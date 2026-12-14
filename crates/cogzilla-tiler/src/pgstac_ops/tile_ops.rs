@@ -3,13 +3,17 @@
 use crate::mosaic::fold::selection_sample_type;
 use bytes::Bytes;
 use cogzilla_kernel::pixel_selection::{Selected, Selection};
-use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 use cogzilla_kernel::{ColorFormula, ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, TileCoord, tile_bounds_3857};
 use cogzilla_raster::SampleType;
+use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 
-use crate::cog::{TileRequest, TilerContext};
 use crate::array_type::ArrayRule;
+use crate::array_type::SceneRounding;
+use crate::cog::{TileRequest, TilerContext};
+use crate::error::TilerError;
+use crate::mosaic::fold::{add_f32_le_bytes_to_fold, add_f64_le_bytes_to_fold, rgba_is_grey};
+use crate::mosaic::{FoldGpuExt as _, MOSAIC_SCENES_AHEAD, on_one_grid, value_bands};
 use crate::output::select::{
     JxlStyling, ScientificJxlKind, has_source_palette, is_unstyled, parse_ext_format_with_quality,
     try_wrap_geotiff_fmt_with_nodata,
@@ -19,19 +23,13 @@ use crate::plan::dims::{has_embedded_palette, reads_whole_numbers};
 use crate::plan::tile::{TileInputs, build_tile_request_for_tms};
 use crate::style::Paint;
 use crate::style::resolve::{RescaleSpec, numeric_rescale_at, numeric_rescales};
-use crate::error::TilerError;
-use crate::array_type::SceneRounding;
-use crate::mosaic::fold::{add_f32_le_bytes_to_fold, add_f64_le_bytes_to_fold, rgba_is_grey};
-use crate::mosaic::{FoldGpuExt as _, MOSAIC_SCENES_AHEAD, on_one_grid, value_bands};
 
 use super::encoding::{
     MapAfterFormula, MosaicColormap, as_geotiff, encode_picture, npy_array, one_grey_band,
     rescale_byte,
 };
 use super::planes::{Look, PlanesTile, Window, encode_planes_scientific_jxl};
-use super::warp_math::{
-    AssetSpec, engine_gathers_too_little, f32s, create_fold, FoldMemory,
-};
+use super::warp_math::{AssetSpec, FoldMemory, create_fold, engine_gathers_too_little, f32s};
 
 /// Parameters for [`render_web_mercator_mosaic_tile`].
 #[derive(Debug)]
@@ -87,9 +85,11 @@ fn encode_tile_npy(
     if !rescale.is_empty() {
         let fallback = numeric_rescale_at(rescale, 0)?.unwrap_or((0.0, 255.0));
         let range = |band: usize| match req_bands {
-            RenderStyle::Rgb { rescale_min, rescale_max, .. } => {
-                (rescale_min[band.min(2)], rescale_max[band.min(2)])
-            }
+            RenderStyle::Rgb {
+                rescale_min,
+                rescale_max,
+                ..
+            } => (rescale_min[band.min(2)], rescale_max[band.min(2)]),
             RenderStyle::SingleBand { rescale, .. } => *rescale,
             _ => fallback,
         };
@@ -100,7 +100,15 @@ fn encode_tile_npy(
                 *v = f32::from(rescale_byte(*v, min, max));
             }
         }
-        return Ok(npy_array(&values, bands, dim, dim, SampleType::Uint8, return_mask, None));
+        return Ok(npy_array(
+            &values,
+            bands,
+            dim,
+            dim,
+            SampleType::Uint8,
+            return_mask,
+            None,
+        ));
     }
     Ok(npy_array(&values, bands, dim, dim, kind, return_mask, None))
 }

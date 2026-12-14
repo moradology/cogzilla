@@ -13,7 +13,13 @@ fn wide_ring_overlaps_shifted_dateline_leaf() {
     assert!(!grid.intersects_crs_bbox(-160.0, -2.0, 160.0, 2.0));
 }
 
-fn make_rotated_swath(w: u32, h: u32, origin_lon: f64, origin_lat: f64, theta_deg: f64) -> CurvilinearGrid2D {
+fn make_rotated_swath(
+    w: u32,
+    h: u32,
+    origin_lon: f64,
+    origin_lat: f64,
+    theta_deg: f64,
+) -> CurvilinearGrid2D {
     let th = theta_deg.to_radians();
     let (st, ct) = th.sin_cos();
     let mut xs = Vec::with_capacity((w * h) as usize);
@@ -53,7 +59,10 @@ fn planar_quads_in_wide_geographic_patch_round_trip() {
     assert_eq!(g.pixel_to_crs(1., 1.), (30., 65.));
     let mut cursor = CurvilinearCursor::new();
     for _ in 0..2 {
-        assert_eq!(g.crs_to_pixel_with_cursor(30., 65., &mut cursor), Some((1., 1.)));
+        assert_eq!(
+            g.crs_to_pixel_with_cursor(30., 65., &mut cursor),
+            Some((1., 1.))
+        );
     }
     assert_eq!(g.crs_to_pixel(30., 65.), Some((1., 1.)));
 }
@@ -71,9 +80,15 @@ fn overlapping_quads_in_one_patch_ignore_cursor_history() {
     )
     .unwrap();
     let mut cursor = CurvilinearCursor::new();
-    assert_eq!(g.crs_to_pixel_with_cursor(1.125, 1.125, &mut cursor), Some((5., 1.25)));
+    assert_eq!(
+        g.crs_to_pixel_with_cursor(1.125, 1.125, &mut cursor),
+        Some((5., 1.25))
+    );
     assert_eq!(g.crs_to_pixel(0.875, 0.875), Some((1., 1.25)));
-    assert_eq!(g.crs_to_pixel_with_cursor(0.875, 0.875, &mut cursor), Some((1., 1.25)));
+    assert_eq!(
+        g.crs_to_pixel_with_cursor(0.875, 0.875, &mut cursor),
+        Some((1., 1.25))
+    );
 }
 
 #[test]
@@ -92,22 +107,41 @@ fn spherical_bounds_include_edge_and_interior_latitude_extrema() {
     assert!((lat - 87.746525).abs() < 1e-6);
     for row in [0., 1., 2.] {
         let (x, y) = g.pixel_to_crs(1., row);
-        assert!(point_in_aabb2(x, y, &g.bounds), "{x}, {y} outside {:?}", g.bounds);
+        assert!(
+            point_in_aabb2(x, y, &g.bounds),
+            "{x}, {y} outside {:?}",
+            g.bounds
+        );
         assert!(g.intersects_crs_bbox(x, y, x, y));
         let (c, r) = g.crs_to_pixel(x, y).unwrap();
         assert!((c - 1.).hypot(r - row) < 1e-8);
     }
     // The pole lies strictly inside this quad and none of its edges reaches it.
-    let polar =
-        CurvilinearGrid2D::new("lon", "lat", 2, 2, vec![-135., -45., 135., 45.], vec![85.; 4], true)
-            .unwrap();
+    let polar = CurvilinearGrid2D::new(
+        "lon",
+        "lat",
+        2,
+        2,
+        vec![-135., -45., 135., 45.],
+        vec![85.; 4],
+        true,
+    )
+    .unwrap();
     assert_eq!(polar.bounds, [-180., polar.bounds[1], 180., 90.]);
 }
 
 #[test]
 fn boundary_bounds_follow_bilinear_half_cell_extrapolation() {
-    let g = CurvilinearGrid2D::new("x", "y", 2, 2, vec![0., 0.01, 0., 1.], vec![0., 0., 1., 1.], false)
-        .unwrap();
+    let g = CurvilinearGrid2D::new(
+        "x",
+        "y",
+        2,
+        2,
+        vec![0., 0.01, 0., 1.],
+        vec![0., 0., 1., 1.],
+        false,
+    )
+    .unwrap();
     let (x, y) = g.pixel_to_crs(1.99, 1.99);
     assert!((x - 2.212799).abs() < 1e-12 && (y - 1.49).abs() < 1e-12);
     assert!(g.intersects_crs_bbox(x, y, x, y));
@@ -170,7 +204,8 @@ fn rotated_and_curved_swath_round_trips_under_1e4_px() {
         (39.8, 35.8), // far outer half-cell margin
     ] {
         let (lon, lat) = g.pixel_to_crs(col, row);
-        let (ic, ir) = g.crs_to_pixel(lon, lat)
+        let (ic, ir) = g
+            .crs_to_pixel(lon, lat)
             .unwrap_or_else(|| panic!("missed ({col}, {row}) -> ({lon}, {lat})"));
         let err = (ic - col).hypot(ir - row);
         assert!(
@@ -201,8 +236,9 @@ fn antimeridian_crossing_swath_does_not_span_earth_and_inverts_under_1e4_px() {
         let lon_neg180 = normalize_geographic_lon(lon_raw).unwrap();
         let lon_0_360 = lon_neg180.rem_euclid(360.0);
         for &qlon in &[lon_neg180, lon_0_360] {
-            let (ic, ir) = g.crs_to_pixel(qlon, lat)
-                .unwrap_or_else(|| panic!("missed antimeridian point ({col}, {row}) at qlon={qlon}"));
+            let (ic, ir) = g.crs_to_pixel(qlon, lat).unwrap_or_else(|| {
+                panic!("missed antimeridian point ({col}, {row}) at qlon={qlon}")
+            });
             let err = (ic - col).hypot(ir - row);
             assert!(err < 1e-4, "antimeridian error {err:.2e} px at qlon={qlon}");
         }
@@ -274,10 +310,14 @@ fn high_latitude_polar_curvilinear_swath_round_trips_via_tangent_plane() {
     for &(col, row) in &[(5.3, 6.7), (9.8, 9.6), (13.4, 14.1), (10.5, 4.5)] {
         let (lon, lat) = g.pixel_to_crs(col, row);
         assert!(lat > 80.0);
-        let (ic, ir) = g.crs_to_pixel(lon, lat)
+        let (ic, ir) = g
+            .crs_to_pixel(lon, lat)
             .unwrap_or_else(|| panic!("polar miss at ({col}, {row}) -> ({lon}, {lat})"));
         let err = (ic - col).hypot(ir - row);
-        assert!(err < 1e-4, "polar error {err:.2e} px at ({col}, {row}) -> ({ic}, {ir})");
+        assert!(
+            err < 1e-4,
+            "polar error {err:.2e} px at ({col}, {row}) -> ({ic}, {ir})"
+        );
     }
 }
 
@@ -286,15 +326,9 @@ fn self_folding_bowtie_quad_resolves_deterministically_without_nan() {
     // Quad corners flip/cross inside a 3x3 grid; valid non-folded interior must still invert cleanly
     // and any query inside overlapping region must stay finite & deterministic.
     let xs = vec![
-        0.0, 1.0, 2.0,
-        0.0, 1.5, 2.0,
-        0.0, 0.5, 2.0, // twisted quad at bottom row
+        0.0, 1.0, 2.0, 0.0, 1.5, 2.0, 0.0, 0.5, 2.0, // twisted quad at bottom row
     ];
-    let ys = vec![
-        2.0, 2.0, 2.0,
-        1.0, 1.0, 1.0,
-        0.0, 0.0, 0.0,
-    ];
+    let ys = vec![2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0];
     let g = CurvilinearGrid2D::new("x", "y", 3, 3, xs, ys, false).unwrap();
     let (sx, sy) = g.pixel_to_crs(0.75, 0.75);
     let r1 = g.crs_to_pixel(sx, sy);
@@ -372,7 +406,9 @@ fn cursor_matches_bvh_on_rotated_and_polar_swaths() {
                     );
                 }
                 (None, None) => {}
-                _ => panic!("polar presence mismatch at ({ix},{iy}): ref={ref_px:?} cur={cur_px:?}"),
+                _ => {
+                    panic!("polar presence mismatch at ({ix},{iy}): ref={ref_px:?} cur={cur_px:?}")
+                }
             }
         }
     }
@@ -443,11 +479,7 @@ fn cursor_matches_bvh_on_bowtie_scan_boundary_overlap() {
     for r in 0..h {
         for c in 0..w {
             let x = c as f64;
-            let y = if r <= 16 {
-                r as f64
-            } else {
-                (r as f64) - 3.5
-            };
+            let y = if r <= 16 { r as f64 } else { (r as f64) - 3.5 };
             xs.push(x);
             ys.push(y);
         }
@@ -485,7 +517,11 @@ fn winding_400deg_two_patch_grid_is_not_certified_and_cursor_matches_bvh() {
         let lat = -10.0 + (r as f64) * 1.25;
         for c in 0..w {
             let raw_lon = (c as f64) * (400.0 / 32.0);
-            let lon = if raw_lon > 180.0 { raw_lon - 360.0 } else { raw_lon };
+            let lon = if raw_lon > 180.0 {
+                raw_lon - 360.0
+            } else {
+                raw_lon
+            };
             lons.push(lon);
             lats.push(lat);
         }
@@ -580,9 +616,9 @@ fn polar_curvilinear_grid_certification_and_warm_start_accuracy() {
             let col = ix as f64 + 0.37;
             let row = iy as f64 + 0.63;
             let (lon, lat) = g.pixel_to_crs(col, row);
-            let ref_px = g
-                .crs_to_pixel(lon, lat)
-                .unwrap_or_else(|| panic!("polar cold BVH miss at ({col}, {row}) -> ({lon}, {lat})"));
+            let ref_px = g.crs_to_pixel(lon, lat).unwrap_or_else(|| {
+                panic!("polar cold BVH miss at ({col}, {row}) -> ({lon}, {lat})")
+            });
             let cur_px = g
                 .crs_to_pixel_with_cursor(lon, lat, &mut cursor)
                 .unwrap_or_else(|| panic!("polar cursor miss at ({col}, {row}) -> ({lon}, {lat})"));
@@ -670,12 +706,14 @@ fn antimeridian_curvilinear_grid_certification_and_warm_start_accuracy() {
                 (lon_neg180, &mut cursor_neg180),
                 (lon_0_360, &mut cursor_0_360),
             ] {
-                let ref_px = g
-                    .crs_to_pixel(qlon, lat)
-                    .unwrap_or_else(|| panic!("antimeridian ref miss at ({col}, {row}) qlon={qlon}"));
+                let ref_px = g.crs_to_pixel(qlon, lat).unwrap_or_else(|| {
+                    panic!("antimeridian ref miss at ({col}, {row}) qlon={qlon}")
+                });
                 let cur_px = g
                     .crs_to_pixel_with_cursor(qlon, lat, cursor)
-                    .unwrap_or_else(|| panic!("antimeridian cursor miss at ({col}, {row}) qlon={qlon}"));
+                    .unwrap_or_else(|| {
+                        panic!("antimeridian cursor miss at ({col}, {row}) qlon={qlon}")
+                    });
                 let ref_err = (ref_px.0 - col).hypot(ref_px.1 - row);
                 let cur_err = (cur_px.0 - col).hypot(cur_px.1 - row);
                 let diff = (ref_px.0 - cur_px.0).hypot(ref_px.1 - cur_px.1);
@@ -698,6 +736,12 @@ fn antimeridian_curvilinear_grid_certification_and_warm_start_accuracy() {
 
     // Opposite hemisphere (Prime Meridian) must never snap onto the Pacific swath.
     assert!(g.crs_to_pixel(0.0, 2.0).is_none());
-    assert!(g.crs_to_pixel_with_cursor(0.0, 2.0, &mut cursor_neg180).is_none());
-    assert!(g.crs_to_pixel_with_cursor(0.0, 2.0, &mut cursor_0_360).is_none());
+    assert!(
+        g.crs_to_pixel_with_cursor(0.0, 2.0, &mut cursor_neg180)
+            .is_none()
+    );
+    assert!(
+        g.crs_to_pixel_with_cursor(0.0, 2.0, &mut cursor_0_360)
+            .is_none()
+    );
 }

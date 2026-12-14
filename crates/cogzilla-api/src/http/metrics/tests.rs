@@ -27,7 +27,10 @@ fn parse_and_validate_prometheus(text: &str) -> ParsedExposition {
             let name = parts.next().unwrap();
             let desc = parts.next().unwrap_or("").trim();
             assert!(!desc.is_empty(), "empty # HELP description for {name}");
-            assert!(helps.insert(name.to_string()), "duplicate # HELP for {name}");
+            assert!(
+                helps.insert(name.to_string()),
+                "duplicate # HELP for {name}"
+            );
         } else if let Some(rest) = line.strip_prefix("# TYPE ") {
             let mut parts = rest.split_whitespace();
             let name = parts.next().unwrap();
@@ -193,18 +196,42 @@ fn stats_json_and_prometheus_metrics_have_valid_structure_and_parity() {
     let text = render_prometheus_metrics(&engine);
     let parsed = parse_and_validate_prometheus(&text);
     assert!(parsed.sample_families.contains("cogzilla_aimd_limit"));
-    assert!(parsed.sample_families.contains("cogzilla_zarr_hierarchy_cache_entries"));
-    assert!(parsed.sample_families.contains("cogzilla_zarr_remote_chunk_cache_bytes"));
-    assert!(parsed.sample_families.contains("cogzilla_pmtiles_archives_opened_total"));
-    assert!(parsed.sample_families.contains("cogzilla_pmtiles_decoded_tile_cache_bytes"));
+    assert!(
+        parsed
+            .sample_families
+            .contains("cogzilla_zarr_hierarchy_cache_entries")
+    );
+    assert!(
+        parsed
+            .sample_families
+            .contains("cogzilla_zarr_remote_chunk_cache_bytes")
+    );
+    assert!(
+        parsed
+            .sample_families
+            .contains("cogzilla_pmtiles_archives_opened_total")
+    );
+    assert!(
+        parsed
+            .sample_families
+            .contains("cogzilla_pmtiles_decoded_tile_cache_bytes")
+    );
 
     // An engine without an initialized GPU must omit all GPU metric families.
     let mut cpu_engine = TileEngine::new(8 * 1024 * 1024);
     cpu_engine.gpu = cogzilla_tiler::GpuSlot::none();
     let cpu_parsed = parse_and_validate_prometheus(&render_prometheus_metrics(&cpu_engine));
     assert!(!cpu_parsed.sample_families.contains("cogzilla_gpu_healthy"));
-    assert!(!cpu_parsed.sample_families.contains("cogzilla_gpu_coalescer_batch_size"));
-    assert!(!cpu_parsed.sample_families.contains("cogzilla_gpu_fallbacks_total"));
+    assert!(
+        !cpu_parsed
+            .sample_families
+            .contains("cogzilla_gpu_coalescer_batch_size")
+    );
+    assert!(
+        !cpu_parsed
+            .sample_families
+            .contains("cogzilla_gpu_fallbacks_total")
+    );
     // All non-GPU extended families (HTTP, AIMD, working memory, origin, Zarr) must be present on CPU-only too.
     for fam in [
         "cogzilla_http_handler_duration_seconds",
@@ -226,7 +253,12 @@ fn stats_json_and_prometheus_metrics_have_valid_structure_and_parity() {
             "missing extended metric family `{fam}`"
         );
     }
-    let _ = (&parsed.helps, &parsed.types, parsed.series_count, &parsed.raw_series);
+    let _ = (
+        &parsed.helps,
+        &parsed.types,
+        parsed.series_count,
+        &parsed.raw_series,
+    );
 }
 
 #[tokio::test]
@@ -296,9 +328,8 @@ async fn http_telemetry_records_classes_outcomes_probes_bypass_and_compression_d
     // 4. Optional compression denial under tight working memory: uncompressed response served,
     //    only optional denial increments (mandatory working-memory denials stay 0).
     let tight_store = Arc::new(
-        cogzilla_tiler::CogStore::new(1024 * 1024).with_working_mem(Arc::new(
-            cogzilla_rt::WorkingMemoryBudget::new(1024),
-        )),
+        cogzilla_tiler::CogStore::new(1024 * 1024)
+            .with_working_mem(Arc::new(cogzilla_rt::WorkingMemoryBudget::new(1024))),
     );
     let tight_engine = Arc::new(TileEngine::with_store(tight_store));
     let r_comp = crate::http::handle_bytes_request(
@@ -312,7 +343,12 @@ async fn http_telemetry_records_classes_outcomes_probes_bypass_and_compression_d
     )
     .await;
     assert_eq!(r_comp.status(), StatusCode::OK);
-    assert!(r_comp.headers().get(hyper::header::CONTENT_ENCODING).is_none());
+    assert!(
+        r_comp
+            .headers()
+            .get(hyper::header::CONTENT_ENCODING)
+            .is_none()
+    );
     let tight_parsed = parse_and_validate_prometheus(&render_prometheus_metrics(&tight_engine));
     assert_eq!(
         tight_parsed.raw_series.get(
@@ -321,7 +357,9 @@ async fn http_telemetry_records_classes_outcomes_probes_bypass_and_compression_d
         Some(&1.0)
     );
     assert_eq!(
-        tight_parsed.raw_series.get("cogzilla_working_memory_rejected_too_large_total"),
+        tight_parsed
+            .raw_series
+            .get("cogzilla_working_memory_rejected_too_large_total"),
         Some(&0.0)
     );
 
@@ -333,19 +371,21 @@ async fn http_telemetry_records_classes_outcomes_probes_bypass_and_compression_d
         Some(&2.0)
     );
     assert_eq!(
-        parsed.raw_series.get(
-            "cogzilla_http_handler_duration_seconds_count{class=\"tile\",outcome=\"4xx\"}"
-        ),
+        parsed
+            .raw_series
+            .get("cogzilla_http_handler_duration_seconds_count{class=\"tile\",outcome=\"4xx\"}"),
         Some(&1.0)
     );
     assert_eq!(
-        parsed.raw_series.get(
-            "cogzilla_http_handler_duration_seconds_count{class=\"tile\",outcome=\"5xx\"}"
-        ),
+        parsed
+            .raw_series
+            .get("cogzilla_http_handler_duration_seconds_count{class=\"tile\",outcome=\"5xx\"}"),
         Some(&0.0)
     );
     assert_eq!(
-        parsed.raw_series.get("cogzilla_http_probe_duration_seconds_count"),
+        parsed
+            .raw_series
+            .get("cogzilla_http_probe_duration_seconds_count"),
         Some(&1.0)
     );
 }
@@ -486,10 +526,9 @@ fn zarr_and_pmtiles_prometheus_text_matches_exact_exposition_format() {
 
 #[test]
 fn working_memory_busy_burst_and_site_denials_render_on_metrics_and_stats() {
-    let store = std::sync::Arc::new(
-        cogzilla_tiler::CogStore::new(1024 * 1024)
-            .with_working_mem(std::sync::Arc::new(cogzilla_rt::WorkingMemoryBudget::new(1024))),
-    );
+    let store = std::sync::Arc::new(cogzilla_tiler::CogStore::new(1024 * 1024).with_working_mem(
+        std::sync::Arc::new(cogzilla_rt::WorkingMemoryBudget::new(1024)),
+    ));
     let engine = TileEngine::with_store(store);
     let budget = std::sync::Arc::clone(&engine.tiler.working_mem);
     let limit = budget.limit_bytes();
@@ -497,32 +536,68 @@ fn working_memory_busy_burst_and_site_denials_render_on_metrics_and_stats() {
     budget
         .try_acquire_at(cogzilla_rt::WorkingMemorySite::BboxRender, 1)
         .unwrap_err();
-    budget
-        .reject_too_large_at(cogzilla_rt::WorkingMemorySite::NativeZonal, limit + 1);
+    budget.reject_too_large_at(cogzilla_rt::WorkingMemorySite::NativeZonal, limit + 1);
 
     let open = parse_and_validate_prometheus(&render_prometheus_metrics(&engine));
     let get = |p: &ParsedExposition, k: &str| p.raw_series.get(k).copied();
     assert_eq!(get(&open, "cogzilla_working_memory_busy_active"), Some(1.0));
-    assert_eq!(get(&open, "cogzilla_working_memory_busy_bursts_total"), Some(0.0));
-    assert_eq!(get(&open, "cogzilla_working_memory_rejected_busy_total"), Some(1.0));
     assert_eq!(
-        get(&open, "cogzilla_working_memory_reservation_denials_total{site=\"bbox_render\",reason=\"busy\"}"),
+        get(&open, "cogzilla_working_memory_busy_bursts_total"),
+        Some(0.0)
+    );
+    assert_eq!(
+        get(&open, "cogzilla_working_memory_rejected_busy_total"),
         Some(1.0)
     );
     assert_eq!(
-        get(&open, "cogzilla_working_memory_reservation_denials_total{site=\"native_zonal\",reason=\"too_large\"}"),
+        get(
+            &open,
+            "cogzilla_working_memory_reservation_denials_total{site=\"bbox_render\",reason=\"busy\"}"
+        ),
+        Some(1.0)
+    );
+    assert_eq!(
+        get(
+            &open,
+            "cogzilla_working_memory_reservation_denials_total{site=\"native_zonal\",reason=\"too_large\"}"
+        ),
         Some(1.0)
     );
 
     std::thread::sleep(std::time::Duration::from_millis(5));
     drop(held);
     let closed = parse_and_validate_prometheus(&render_prometheus_metrics(&engine));
-    assert_eq!(get(&closed, "cogzilla_working_memory_busy_active"), Some(0.0));
-    assert_eq!(get(&closed, "cogzilla_working_memory_busy_bursts_total"), Some(1.0));
-    assert!(get(&closed, "cogzilla_working_memory_busy_burst_duration_seconds_total").unwrap() >= 0.005);
-    assert!(get(&closed, "cogzilla_working_memory_busy_burst_duration_seconds_max").unwrap() >= 0.005);
+    assert_eq!(
+        get(&closed, "cogzilla_working_memory_busy_active"),
+        Some(0.0)
+    );
+    assert_eq!(
+        get(&closed, "cogzilla_working_memory_busy_bursts_total"),
+        Some(1.0)
+    );
+    assert!(
+        get(
+            &closed,
+            "cogzilla_working_memory_busy_burst_duration_seconds_total"
+        )
+        .unwrap()
+            >= 0.005
+    );
+    assert!(
+        get(
+            &closed,
+            "cogzilla_working_memory_busy_burst_duration_seconds_max"
+        )
+        .unwrap()
+            >= 0.005
+    );
     let stats: serde_json::Value = serde_json::from_str(&render_stats_json(&engine)).unwrap();
     assert_eq!(stats["working_memory"]["busy_bursts"], 1);
     assert_eq!(stats["working_memory"]["busy_active"], 0);
-    assert!(stats["working_memory"]["busy_burst_duration_seconds_total"].as_f64().unwrap() >= 0.005);
+    assert!(
+        stats["working_memory"]["busy_burst_duration_seconds_total"]
+            .as_f64()
+            .unwrap()
+            >= 0.005
+    );
 }

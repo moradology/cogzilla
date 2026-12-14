@@ -12,21 +12,23 @@ use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
 use common::{ParsedNpy, TempDir, get, parse_npy, test_engine};
 use hyper::StatusCode;
 
-fn write_epsg4326_geotiff(
-    path: &Path,
-    width: u32,
-    height: u32,
-    sample: GeoTiffSample,
-    raw: &[u8],
-) {
-    let bytes = GeoTiffBuilder::new(width, height)
-        .build_raw(1, sample, GeoTiffLayout::Planar, |buf| buf.extend_from_slice(raw));
+fn write_epsg4326_geotiff(path: &Path, width: u32, height: u32, sample: GeoTiffSample, raw: &[u8]) {
+    let bytes =
+        GeoTiffBuilder::new(width, height).build_raw(1, sample, GeoTiffLayout::Planar, |buf| {
+            buf.extend_from_slice(raw)
+        });
     fs::write(path, bytes).expect("write geotiff");
 }
 
-fn read_u32_plane(npy: &ParsedNpy<'_>) -> Vec<u32> { npy.as_u32() }
-fn read_i32_plane(npy: &ParsedNpy<'_>) -> Vec<i32> { npy.as_i32() }
-fn read_f64_plane(npy: &ParsedNpy<'_>) -> Vec<f64> { npy.as_f64() }
+fn read_u32_plane(npy: &ParsedNpy<'_>) -> Vec<u32> {
+    npy.as_u32()
+}
+fn read_i32_plane(npy: &ParsedNpy<'_>) -> Vec<i32> {
+    npy.as_i32()
+}
+fn read_f64_plane(npy: &ParsedNpy<'_>) -> Vec<f64> {
+    npy.as_f64()
+}
 
 #[tokio::test]
 async fn cog_uint32_mode_and_average_preserve_native_grid_and_reduced_mode() {
@@ -40,12 +42,7 @@ async fn cog_uint32_mode_and_average_preserve_native_grid_and_reduced_mode() {
     //   BR 2x2: 2x A + 2x B (first seen A)
     let a: u32 = 16_777_217;
     let b: u32 = 16_777_219;
-    let grid: [u32; 16] = [
-        a, a, b, b,
-        a, b, b, b,
-        a, a, a, b,
-        a, a, a, b,
-    ];
+    let grid: [u32; 16] = [a, a, b, b, a, b, b, b, a, a, a, b, a, a, a, b];
     let raw: Vec<u8> = grid.iter().flat_map(|v| v.to_le_bytes()).collect();
     write_epsg4326_geotiff(&cog_path, 4, 4, GeoTiffSample::U32, &raw);
 

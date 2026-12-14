@@ -2,17 +2,18 @@
 
 use std::collections::HashMap;
 
-use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
-use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormapLookup, DemAlgorithm, ResampleMode, SpeckleAlgorithm};
 use crate::ExprProgram;
+use cogzilla_kernel::{
+    ColorFormula, ColormapName, CustomColormapLookup, DemAlgorithm, ResampleMode, SpeckleAlgorithm,
+};
 use cogzilla_raster::{ComplexMode, SampleType};
+use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 use cogzilla_zarr::{
     ArrangedDims, ArrayMeta, CfTimeUnits, CoordValues, GroupView, MAX_THEIL_SEN_SLICES,
-    SelectedVariable, TemporalOp, TemporalParams, TemporalSlice, TrendUnit,
-    ZarrError, ZarrHierarchy, ZarrStore, harmonic_angular_freq,
-    normalize_temporal_slices, parse_sel_params, parse_temporal_op,
-    read_coord_1d_values, resolve_sel_indices_values,
-    resolve_sel_range_indices, resolve_trend_unit,
+    SelectedVariable, TemporalOp, TemporalParams, TemporalSlice, TrendUnit, ZarrError,
+    ZarrHierarchy, ZarrStore, harmonic_angular_freq, normalize_temporal_slices, parse_sel_params,
+    parse_temporal_op, read_coord_1d_values, resolve_sel_indices_values, resolve_sel_range_indices,
+    resolve_trend_unit,
 };
 use serde_json::{Value, json};
 
@@ -120,7 +121,9 @@ impl ZarrAlg {
             AlgorithmId::Isobands => Ok(Self::Vector("isobands")),
             AlgorithmId::Polygonize => Ok(Self::Vector("polygonize")),
             _ => Err(ZarrError::InvalidSelection {
-                detail: format!("algorithm '{raw_name}' is not supported on single-band Zarr variables"),
+                detail: format!(
+                    "algorithm '{raw_name}' is not supported on single-band Zarr variables"
+                ),
             }),
         }
     }
@@ -277,8 +280,10 @@ pub async fn coord_range_hint<Z: ZarrStore>(
                 let min = nums.iter().copied().min().unwrap_or(0);
                 let max = nums.iter().copied().max().unwrap_or(0);
                 if let Some(ref cf) = cf
-                    && let (Some(lo), Some(hi)) =
-                        (cf.decode_i128_to_iso(i128::from(min)), cf.decode_i128_to_iso(i128::from(max)))
+                    && let (Some(lo), Some(hi)) = (
+                        cf.decode_i128_to_iso(i128::from(min)),
+                        cf.decode_i128_to_iso(i128::from(max)),
+                    )
                 {
                     return format!("[{lo}..{hi}] (len={len})");
                 }
@@ -288,8 +293,10 @@ pub async fn coord_range_hint<Z: ZarrStore>(
                 let min = nums.iter().copied().min().unwrap_or(0);
                 let max = nums.iter().copied().max().unwrap_or(0);
                 if let Some(ref cf) = cf
-                    && let (Some(lo), Some(hi)) =
-                        (cf.decode_i128_to_iso(i128::from(min)), cf.decode_i128_to_iso(i128::from(max)))
+                    && let (Some(lo), Some(hi)) = (
+                        cf.decode_i128_to_iso(i128::from(min)),
+                        cf.decode_i128_to_iso(i128::from(max)),
+                    )
                 {
                     return format!("[{lo}..{hi}] (len={len})");
                 }
@@ -347,7 +354,11 @@ fn parse_and_validate_sel(
     } else {
         parse_sel_params(sel_params)?
     };
-    if !allow_ranges && specs.iter().any(|s| s.values.iter().any(|v| v.contains(".."))) {
+    if !allow_ranges
+        && specs
+            .iter()
+            .any(|s| s.values.iter().any(|v| v.contains("..")))
+    {
         return Err(ZarrError::InvalidSel {
             detail: "sel range syntax '..' requires 'temporal_op'".into(),
         });
@@ -410,7 +421,10 @@ async fn resolve_pinned_dim_index<Z: ZarrStore>(
     let idxs = resolve_sel_indices_values(spec, &vals, cf.as_ref())?;
     if idxs.len() > 1 {
         return Err(ZarrError::InvalidSelection {
-            detail: format!("dimension {dim:?} matched {} slices {multi_err_suffix}", idxs.len()),
+            detail: format!(
+                "dimension {dim:?} matched {} slices {multi_err_suffix}",
+                idxs.len()
+            ),
         });
     }
     Ok(idxs[0] as u64)
@@ -469,7 +483,11 @@ pub(crate) async fn resolve_non_spatial_slices_with_pins_cached<Z: ZarrStore>(
     } = *params;
     let specs = parse_and_validate_sel(sel_params, dims, false)?;
     if !pinned_indices.is_empty() {
-        let selectable: Vec<&str> = dims.non_spatial.iter().filter_map(|ns| ns.name.as_deref()).collect();
+        let selectable: Vec<&str> = dims
+            .non_spatial
+            .iter()
+            .filter_map(|ns| ns.name.as_deref())
+            .collect();
         for (i, (dim, idx)) in pinned_indices.iter().enumerate() {
             if !selectable.contains(&dim.as_str()) {
                 return Err(ZarrError::InvalidSelection {
@@ -485,7 +503,10 @@ pub(crate) async fn resolve_non_spatial_slices_with_pins_cached<Z: ZarrStore>(
                     ),
                 });
             }
-            if pinned_indices[..i].iter().any(|(d, p)| d == dim && p != idx) {
+            if pinned_indices[..i]
+                .iter()
+                .any(|(d, p)| d == dim && p != idx)
+            {
                 return Err(ZarrError::InvalidSelection {
                     detail: format!("conflicting pinned indices for dimension {dim:?}"),
                 });
@@ -518,20 +539,36 @@ pub(crate) async fn resolve_non_spatial_slices_with_pins_cached<Z: ZarrStore>(
                 });
             }
             plans.push(DimPlan::Fixed(ns.axis, idx));
-        } else if let Some(spec) = ns.name.as_deref().and_then(|d| specs.iter().find(|s| s.dim == d)) {
+        } else if let Some(spec) = ns
+            .name
+            .as_deref()
+            .and_then(|d| specs.iter().find(|s| s.dim == d))
+        {
             plans.push(DimPlan::Resolve(ns.axis, spec));
         } else if rank == 3 {
             plans.push(DimPlan::Fixed(ns.axis, bidx_0based.unwrap_or(0)));
         } else if ns.len == 1 {
             plans.push(DimPlan::Fixed(ns.axis, 0));
         } else {
-            missing.push((ns.name.clone().unwrap_or_else(|| format!("axis_{}", ns.axis)), ns.len));
+            missing.push((
+                ns.name
+                    .clone()
+                    .unwrap_or_else(|| format!("axis_{}", ns.axis)),
+                ns.len,
+            ));
         }
     }
     if !missing.is_empty() {
-        return Err(
-            format_missing_pins_err(store, group, rank, var_name, &missing, decode_times, "non-spatial").await,
-        );
+        return Err(format_missing_pins_err(
+            store,
+            group,
+            rank,
+            var_name,
+            &missing,
+            decode_times,
+            "non-spatial",
+        )
+        .await);
     }
     let resolved = futures_util::future::try_join_all(plans.into_iter().map(|plan| async move {
         match plan {
@@ -668,7 +705,11 @@ pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
         if ns.axis == time_axis {
             continue;
         }
-        if let Some(spec) = ns.name.as_deref().and_then(|d| specs.iter().find(|s| s.dim == d)) {
+        if let Some(spec) = ns
+            .name
+            .as_deref()
+            .and_then(|d| specs.iter().find(|s| s.dim == d))
+        {
             let idx = resolve_pinned_dim_index(
                 store,
                 hierarchy,
@@ -683,7 +724,12 @@ pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
         } else if ns.len == 1 {
             pinned.push((ns.axis, 0));
         } else {
-            missing.push((ns.name.clone().unwrap_or_else(|| format!("axis_{}", ns.axis)), ns.len));
+            missing.push((
+                ns.name
+                    .clone()
+                    .unwrap_or_else(|| format!("axis_{}", ns.axis)),
+                ns.len,
+            ));
         }
     }
     if !missing.is_empty() {
@@ -764,7 +810,10 @@ pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
                             .collect()
                     }
                 } else if let CoordValues::MaskedInteger(nums) = &vals {
-                    nums.iter().enumerate().filter_map(|(i, n)| n.map(|n| (i, n as f64))).collect()
+                    nums.iter()
+                        .enumerate()
+                        .filter_map(|(i, n)| n.map(|n| (i, n as f64)))
+                        .collect()
                 } else {
                     fnums.iter().copied().enumerate().collect()
                 };
@@ -812,9 +861,7 @@ pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
             .unwrap_or(1)
             .max(1);
         let distinct_t_chunks = depth_u64.div_ceil(time_chunk);
-        let max_t_chunks = caps
-            .max_chunks_per_request
-            .max(caps.max_timeseries_chunks) as u64;
+        let max_t_chunks = caps.max_chunks_per_request.max(caps.max_timeseries_chunks) as u64;
         if distinct_t_chunks > max_t_chunks {
             return Err(ZarrError::CapExceeded {
                 kind: "implicit temporal axis chunks",

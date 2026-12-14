@@ -4,14 +4,13 @@ use cogzilla_raster::hash::{FNV1A64_OFFSET_BASIS, fnv1a64_update};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use crate::shims::render_expr_vm;
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
-use crate::shims::render_expr_vm;
 use cogzilla_kernel::{
     BandSource, ResampleMode, RgbStyle, SingleBandStyle, render_bandmath,
-    render_complex_coherence_tile, render_complex_tile, render_dem_algorithm,
-    render_lupton_rgb, render_rgb_bands, render_sar_rgb, render_single_band, render_speckle_tile,
-    render_terrain_tile,
+    render_complex_coherence_tile, render_complex_tile, render_dem_algorithm, render_lupton_rgb,
+    render_rgb_bands, render_sar_rgb, render_single_band, render_speckle_tile, render_terrain_tile,
 };
 use cogzilla_proj::{CoordPlan, tile_bounds_3857};
 use cogzilla_tiff::{IfdMeta, PlanarConfig};
@@ -98,7 +97,6 @@ impl FetchedTileBands {
                 .collect(),
         }
     }
-
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -122,8 +120,18 @@ impl FetchedTileBands {
         let band = self.b0[slot_idx];
         let (sc, off) = if apply_unscale {
             (
-                grid.cog.index.scales.get(band as usize).copied().unwrap_or(1.0),
-                grid.cog.index.offsets.get(band as usize).copied().unwrap_or(0.0),
+                grid.cog
+                    .index
+                    .scales
+                    .get(band as usize)
+                    .copied()
+                    .unwrap_or(1.0),
+                grid.cog
+                    .index
+                    .offsets
+                    .get(band as usize)
+                    .copied()
+                    .unwrap_or(0.0),
             )
         } else {
             (1.0, 0.0)
@@ -228,8 +236,19 @@ impl<'a> TileSourceKind<'a> {
         }
     }
 
-    fn make_multi_src(&self, b_1based: u16, apply_unscale: bool) -> Result<BandSource<'a>, TilerError> {
-        let Self::Multi { cogs, ifd, tile_range: (tx0, tx1, ty0, ty1), all_refs, .. } = *self else {
+    fn make_multi_src(
+        &self,
+        b_1based: u16,
+        apply_unscale: bool,
+    ) -> Result<BandSource<'a>, TilerError> {
+        let Self::Multi {
+            cogs,
+            ifd,
+            tile_range: (tx0, tx1, ty0, ty1),
+            all_refs,
+            ..
+        } = *self
+        else {
             unreachable!("make_multi_src only called on Multi")
         };
         let idx = b_1based.saturating_sub(1) as usize;
@@ -248,8 +267,15 @@ impl<'a> TileSourceKind<'a> {
             (1.0, 0.0)
         };
         Ok(BandSource::new(
-            ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
-            tx0, ty0, tx1 - tx0 + 1, ty1 - ty0 + 1, &all_refs[idx],
+            ifd.width,
+            ifd.height,
+            ifd.tile_width,
+            ifd.tile_height,
+            tx0,
+            ty0,
+            tx1 - tx0 + 1,
+            ty1 - ty0 + 1,
+            &all_refs[idx],
         )
         .with_scale_offset(sc, off))
     }
@@ -276,15 +302,24 @@ impl<'a> ResolvedBandBatch<'a> {
         }
     }
 
-    fn sources<'b>(&'b self, refs: &'b [Vec<Option<&'b cogzilla_codec::DecodedBand>>]) -> Vec<BandSource<'b>>
+    fn sources<'b>(
+        &'b self,
+        refs: &'b [Vec<Option<&'b cogzilla_codec::DecodedBand>>],
+    ) -> Vec<BandSource<'b>>
     where
         'a: 'b,
     {
         match self {
-            Self::Single { fetched, grid, apply_unscale } => {
-                fetched.band_sources(*grid, refs, *apply_unscale)
-            }
-            Self::Multi { source, bands_1based, apply_unscale } => bands_1based
+            Self::Single {
+                fetched,
+                grid,
+                apply_unscale,
+            } => fetched.band_sources(*grid, refs, *apply_unscale),
+            Self::Multi {
+                source,
+                bands_1based,
+                apply_unscale,
+            } => bands_1based
                 .iter()
                 .map(|&b| {
                     source
@@ -306,9 +341,20 @@ impl<S: CogBlockStore> TilerContext<S> {
         expr_err_fmt: bool,
     ) -> Result<ResolvedBandBatch<'a>, TilerError> {
         match *source {
-            TileSourceKind::Single { cog, ifd_idx, tile_range } => {
+            TileSourceKind::Single {
+                cog,
+                ifd_idx,
+                tile_range,
+            } => {
                 let fetched = self
-                    .fetch_tile_bands(cog, ifd_idx, tile_range, bands_1based, require_nonzero, expr_err_fmt)
+                    .fetch_tile_bands(
+                        cog,
+                        ifd_idx,
+                        tile_range,
+                        bands_1based,
+                        require_nonzero,
+                        expr_err_fmt,
+                    )
                     .await?;
                 let (tx0, tx1, ty0, ty1) = tile_range;
                 let grid = BandSourceGrid {
@@ -319,7 +365,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                     grid_h: ty1 - ty0 + 1,
                     cog,
                 };
-                Ok(ResolvedBandBatch::Single { fetched, grid, apply_unscale })
+                Ok(ResolvedBandBatch::Single {
+                    fetched,
+                    grid,
+                    apply_unscale,
+                })
             }
             TileSourceKind::Multi { .. } => {
                 for &b in bands_1based {
@@ -432,24 +482,44 @@ impl<S: CogBlockStore> TilerContext<S> {
                     ))
                     .await?;
                     if let Some(gpu) = gpu {
-                        let ref_vecs: Vec<_> = prog.used_bands.iter().map(|&b| fetched.band(b)).collect();
+                        let ref_vecs: Vec<_> =
+                            prog.used_bands.iter().map(|&b| fetched.band(b)).collect();
                         let srcs: Vec<BandSource<'_>> = prog
                             .used_bands
                             .iter()
                             .zip(&ref_vecs)
                             .map(|(&b, refs)| {
-                                let (sc, off) = if req.unscale { band_scale_offset(cog, b) } else { (1.0, 0.0) };
+                                let (sc, off) = if req.unscale {
+                                    band_scale_offset(cog, b)
+                                } else {
+                                    (1.0, 0.0)
+                                };
                                 BandSource::new(
-                                    ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
-                                    tx0, ty0, grid_w, grid_h, refs,
+                                    ifd.width,
+                                    ifd.height,
+                                    ifd.tile_width,
+                                    ifd.tile_height,
+                                    tx0,
+                                    ty0,
+                                    grid_w,
+                                    grid_h,
+                                    refs,
                                 )
                                 .with_scale_offset(sc, off)
                             })
                             .collect();
                         let cache_key = crate::gpu::GpuBackend::multiband_key(
-                            cog.id, ifd_idx, cogzilla_raster::DecodeMask::Apply, &prog.used_bands, &srcs,
+                            cog.id,
+                            ifd_idx,
+                            cogzilla_raster::DecodeMask::Apply,
+                            &prog.used_bands,
+                            &srcs,
                         );
-                        if let Some(bytes) = Self::try_gpu_elevation_expr::<N>(gpu, cache_key, plan, &srcs, prog, req, &elev.mode).await {
+                        if let Some(bytes) = Self::try_gpu_elevation_expr::<N>(
+                            gpu, cache_key, plan, &srcs, prog, req, &elev.mode,
+                        )
+                        .await
+                        {
                             self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
                             return Ok((bytes, ExecutionReceipt::gpu()));
                         }
@@ -464,7 +534,10 @@ impl<S: CogBlockStore> TilerContext<S> {
                         .map(|&b| source.make_multi_src(b, apply_unscale))
                         .collect::<Result<Vec<_>, _>>()?;
                     if let Some(gpu) = gpu
-                        && let Some(bytes) = Self::try_gpu_elevation_expr::<N>(gpu, None, plan, &srcs, prog, req, &elev.mode).await
+                        && let Some(bytes) = Self::try_gpu_elevation_expr::<N>(
+                            gpu, None, plan, &srcs, prog, req, &elev.mode,
+                        )
+                        .await
                     {
                         self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
                         return Ok((bytes, ExecutionReceipt::gpu()));
@@ -501,13 +574,22 @@ impl<S: CogBlockStore> TilerContext<S> {
         let src = if let Some(blocks) = &math_blocks {
             math_refs = blocks.iter().map(Option::as_ref).collect::<Vec<_>>();
             BandSource::new(
-                ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
-                tx0, ty0, grid_w, grid_h, &math_refs,
+                ifd.width,
+                ifd.height,
+                ifd.tile_width,
+                ifd.tile_height,
+                tx0,
+                ty0,
+                grid_w,
+                grid_h,
+                &math_refs,
             )
         } else {
             let apply_unscale = match source {
                 TileSourceKind::Single { .. } => req.unscale,
-                TileSourceKind::Multi { .. } => req.unscale && req.style.needs_source_unscale(req.format),
+                TileSourceKind::Multi { .. } => {
+                    req.unscale && req.style.needs_source_unscale(req.format)
+                }
             };
             batch = self
                 .prepare_tile_bands(source, &[elev.band_1based], apply_unscale, false, false)
@@ -517,7 +599,9 @@ impl<S: CogBlockStore> TilerContext<S> {
         };
 
         if matches!(source, TileSourceKind::Single { .. }) && src.all_nodata() {
-            self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .empty_short_circuits
+                .fetch_add(1, Ordering::Relaxed);
         }
 
         if elev.math.is_none()
@@ -538,7 +622,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                     )
                     .await
                 }
-                ElevationMode::Dem { algorithm, pixel_size_m, style } => {
+                ElevationMode::Dem {
+                    algorithm,
+                    pixel_size_m,
+                    style,
+                } => {
                     gpu.try_render_dem::<N>(
                         source_id,
                         plan,
@@ -563,7 +651,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                 })
                 .await
             }
-            ElevationMode::Dem { algorithm, pixel_size_m, style } => {
+            ElevationMode::Dem {
+                algorithm,
+                pixel_size_m,
+                style,
+            } => {
                 self.run_cpu_render(N, style.resample, || {
                     render_dem_algorithm::<N>(plan, &src, algorithm, pixel_size_m, &style)
                 })
@@ -597,7 +689,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                 )
                 .await
             }
-            ElevationMode::Dem { algorithm, pixel_size_m, style } => {
+            ElevationMode::Dem {
+                algorithm,
+                pixel_size_m,
+                style,
+            } => {
                 gpu.try_render_dem_from_expr::<N>(
                     cache_key,
                     plan,
@@ -630,7 +726,10 @@ impl<S: CogBlockStore> TilerContext<S> {
             },
             None => GpuDecision::NotAttempted,
         };
-        Ok((cpu_fallback().await, ExecutionReceipt::fused_cpu(gpu_decision)))
+        Ok((
+            cpu_fallback().await,
+            ExecutionReceipt::fused_cpu(gpu_decision),
+        ))
     }
 
     #[cfg(test)]
@@ -654,10 +753,13 @@ impl<S: CogBlockStore> TilerContext<S> {
     ) -> Result<(Bytes, ExecutionReceipt), TilerError> {
         let rpc_active = crate::ortho::resolve_cog_rpc(cog, ortho)?.is_some();
         let (ifd_idx, plan) = if rpc_active {
-            let Some((_crs, ifd_idx, plan)) =
-                self.build_tile_plan_with_ortho::<N>(cog, req.tile, ortho).await?
+            let Some((_crs, ifd_idx, plan)) = self
+                .build_tile_plan_with_ortho::<N>(cog, req.tile, ortho)
+                .await?
             else {
-                self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .empty_short_circuits
+                    .fetch_add(1, Ordering::Relaxed);
                 return Ok((
                     crate::encode::empty_tile_for_style(N as u32, req.format, req.style),
                     ExecutionReceipt::synthesized_empty(),
@@ -666,7 +768,8 @@ impl<S: CogBlockStore> TilerContext<S> {
             (ifd_idx, plan)
         } else {
             let crs = self.get_or_build_crs_arc(cog)?;
-            let (target_rx, target_ry) = cogzilla_proj::target_resolution_for_tile(&crs, req.tile, N as u32);
+            let (target_rx, target_ry) =
+                cogzilla_proj::target_resolution_for_tile(&crs, req.tile, N as u32);
             let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
             let ifd = &cog.index.ifds[ifd_idx];
 
@@ -689,7 +792,9 @@ impl<S: CogBlockStore> TilerContext<S> {
                 ifd.height,
                 req.tile,
             ) else {
-                self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .empty_short_circuits
+                    .fetch_add(1, Ordering::Relaxed);
                 return Ok((
                     crate::encode::empty_tile_for_style(N as u32, req.format, req.style),
                     ExecutionReceipt::synthesized_empty(),
@@ -707,14 +812,20 @@ impl<S: CogBlockStore> TilerContext<S> {
             req.style.halo_out_px_for_pixel_size(tile_pixel_size_m),
             ifd,
         ) else {
-            self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .empty_short_circuits
+                .fetch_add(1, Ordering::Relaxed);
             return Ok((
                 crate::encode::empty_tile_for_style(N as u32, req.format, req.style),
                 ExecutionReceipt::synthesized_empty(),
             ));
         };
         self.dispatch_tile_style::<N>(
-            TileSourceKind::Single { cog, ifd_idx, tile_range },
+            TileSourceKind::Single {
+                cog,
+                ifd_idx,
+                tile_range,
+            },
             &plan,
             req,
             tile_pixel_size_m,
@@ -733,7 +844,11 @@ impl<S: CogBlockStore> TilerContext<S> {
         let ifd_idx = source.ifd_idx();
         let is_single = matches!(source, TileSourceKind::Single { .. });
         let apply_unscale_visual = req.unscale && req.style.needs_source_unscale(req.format);
-        let apply_unscale_math = if is_single { req.unscale } else { apply_unscale_visual };
+        let apply_unscale_math = if is_single {
+            req.unscale
+        } else {
+            apply_unscale_visual
+        };
 
         match req.style {
             RenderStyle::SingleBand { band_1based, rescale, colormap } => {
@@ -1048,18 +1163,30 @@ impl<S: CogBlockStore> TilerContext<S> {
         resample: ResampleMode,
         unscale: bool,
     ) -> Result<
-        Option<(cogzilla_codec::AlignedF32Slab, cogzilla_rt::WorkingMemoryLease)>,
+        Option<(
+            cogzilla_codec::AlignedF32Slab,
+            cogzilla_rt::WorkingMemoryLease,
+        )>,
         TilerError,
     > {
         #[cfg(not(target_arch = "wasm32"))]
         match tile_size {
-            256 => self.read_xyz_bands_to_slab_sized::<256>(cog, tile, bands_1based, resample, unscale).await,
-            512 => self.read_xyz_bands_to_slab_sized::<512>(cog, tile, bands_1based, resample, unscale).await,
+            256 => {
+                self.read_xyz_bands_to_slab_sized::<256>(cog, tile, bands_1based, resample, unscale)
+                    .await
+            }
+            512 => {
+                self.read_xyz_bands_to_slab_sized::<512>(cog, tile, bands_1based, resample, unscale)
+                    .await
+            }
             _ => Ok(None),
         }
         #[cfg(target_arch = "wasm32")]
         match tile_size {
-            256 => self.read_xyz_bands_to_slab_sized::<256>(cog, tile, bands_1based, resample, unscale).await,
+            256 => {
+                self.read_xyz_bands_to_slab_sized::<256>(cog, tile, bands_1based, resample, unscale)
+                    .await
+            }
             _ => Ok(None),
         }
     }
@@ -1072,7 +1199,10 @@ impl<S: CogBlockStore> TilerContext<S> {
         resample: ResampleMode,
         unscale: bool,
     ) -> Result<
-        Option<(cogzilla_codec::AlignedF32Slab, cogzilla_rt::WorkingMemoryLease)>,
+        Option<(
+            cogzilla_codec::AlignedF32Slab,
+            cogzilla_rt::WorkingMemoryLease,
+        )>,
         TilerError,
     > {
         if bands_1based.is_empty()
@@ -1081,7 +1211,8 @@ impl<S: CogBlockStore> TilerContext<S> {
             return Ok(None);
         }
         let crs = self.get_or_build_crs_arc(cog)?;
-        let (target_rx, target_ry) = cogzilla_proj::target_resolution_for_tile(&crs, tile, N as u32);
+        let (target_rx, target_ry) =
+            cogzilla_proj::target_resolution_for_tile(&crs, tile, N as u32);
         let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
         let ifd = &cog.index.ifds[ifd_idx];
         if ifd.sample_type.is_complex() {
@@ -1106,10 +1237,10 @@ impl<S: CogBlockStore> TilerContext<S> {
             Some((total, est))
         })()
         .ok_or_else(|| {
-            TilerError::Work(self.working_mem.reject_too_large_at(
-                cogzilla_rt::WorkingMemorySite::BboxRender,
-                u64::MAX,
-            ))
+            TilerError::Work(
+                self.working_mem
+                    .reject_too_large_at(cogzilla_rt::WorkingMemorySite::BboxRender, u64::MAX),
+            )
         })?;
         let lease = if est_working_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
             self.working_mem.try_acquire_at(
@@ -1128,13 +1259,17 @@ impl<S: CogBlockStore> TilerContext<S> {
             ifd.height,
             tile,
         ) else {
-            self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .empty_short_circuits
+                .fetch_add(1, Ordering::Relaxed);
             let mut slab = cogzilla_codec::AlignedF32Slab::new_uninit(total);
             slab.as_mut_slice().fill(f32::NAN);
             return Ok(Some((slab, lease)));
         };
         let Some(tile_range) = tile_fetch_range_for_plan(&plan, resample, 0, ifd) else {
-            self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .empty_short_circuits
+                .fetch_add(1, Ordering::Relaxed);
             let mut slab = cogzilla_codec::AlignedF32Slab::new_uninit(total);
             slab.as_mut_slice().fill(f32::NAN);
             return Ok(Some((slab, lease)));
@@ -1154,7 +1289,9 @@ impl<S: CogBlockStore> TilerContext<S> {
         let refs = fetched.band_refs();
         let srcs = fetched.band_sources(grid, &refs, unscale);
         if srcs.iter().all(BandSource::all_nodata) {
-            self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .empty_short_circuits
+                .fetch_add(1, Ordering::Relaxed);
         }
         let slab = self
             .run_cpu_render(N, resample, || {

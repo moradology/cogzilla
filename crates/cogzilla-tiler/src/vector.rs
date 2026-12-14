@@ -11,23 +11,23 @@
 
 use std::sync::Arc;
 
+use crate::vector_grid::polygon_rings;
+pub use crate::vector_grid::{ContourGrid, ScalarGridValues};
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::vector::mvt::{self, Layer as MvtLayer, Value as MvtValue};
 use cogzilla_kernel::vector::orient_ring_y_up;
-pub use crate::vector_grid::{ContourGrid, ScalarGridValues};
-use crate::vector_grid::polygon_rings;
 use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, normalize_geographic_lon};
 use cogzilla_raster::SampleType;
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
-#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
-use cogzilla_tms::GeoBox;
+use crate::error::TilerError;
+use crate::plan::RenderStyle;
 #[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
 use crate::plan::{EncodedOutput, RenderPath, RenderPlan, TilerOutputFormat};
-use crate::plan::RenderStyle;
-use crate::error::TilerError;
+#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
+use cogzilla_tms::GeoBox;
 
 use super::bbox::{
     ExactF64RenderRequest, render_bbox_with_request, render_exact_f64_array_with_ortho,
@@ -452,7 +452,9 @@ pub fn resolve_isoband_breaks(
         )));
     }
 
-    Ok((k_start..=k_end).map(|k| round_contour_level(k, inc)).collect())
+    Ok((k_start..=k_end)
+        .map(|k| round_contour_level(k, inc))
+        .collect())
 }
 
 /// Validate `spec` and encode `grid` to either GeoJSON or MVT bytes.
@@ -535,7 +537,9 @@ pub fn extract_contours_geojson(
         return Ok(empty_fc());
     }
 
-    let extracted = grid.contours(&levels, MAX_CONTOUR_VERTICES).map_err(TilerError::BadRequest)?;
+    let extracted = grid
+        .contours(&levels, MAX_CONTOUR_VERTICES)
+        .map_err(TilerError::BadRequest)?;
     if extracted.is_empty() {
         return Ok(empty_fc());
     }
@@ -626,7 +630,9 @@ pub fn extract_vector_geojson(
             if breaks.len() < 2 {
                 return Ok(empty_fc());
             }
-            let bands = grid.isobands(&breaks, MAX_CONTOUR_VERTICES).map_err(TilerError::BadRequest)?;
+            let bands = grid
+                .isobands(&breaks, MAX_CONTOUR_VERTICES)
+                .map_err(TilerError::BadRequest)?;
             let mut features = Vec::with_capacity(bands.len());
             for band in bands {
                 let polygons = band.polygons.into_iter().map(polygon_rings).collect();
@@ -648,7 +654,9 @@ pub fn extract_vector_geojson(
             serialize_geojson_fc(features)
         }
         VectorExtractMode::Polygonize => {
-            let classes = grid.polygonize(MAX_CONTOUR_VERTICES).map_err(TilerError::BadRequest)?;
+            let classes = grid
+                .polygonize(MAX_CONTOUR_VERTICES)
+                .map_err(TilerError::BadRequest)?;
             let mut features = Vec::with_capacity(classes.len());
             for cls in classes {
                 let polygons = cls.polygons.into_iter().map(polygon_rings).collect();
@@ -691,8 +699,9 @@ pub fn extract_vector_mvt(
             VectorExtractMode::Contours => {
                 let levels = resolve_contour_levels(data_min, data_max, spec)?;
                 if !levels.is_empty() {
-                    let extracted =
-                        grid.contours(&levels, MAX_CONTOUR_VERTICES).map_err(TilerError::BadRequest)?;
+                    let extracted = grid
+                        .contours(&levels, MAX_CONTOUR_VERTICES)
+                        .map_err(TilerError::BadRequest)?;
                     for (idx, lvl) in extracted.into_iter().enumerate() {
                         if !lvl.lines.is_empty() {
                             layer.push_lines_in_bbox(
@@ -708,8 +717,9 @@ pub fn extract_vector_mvt(
             VectorExtractMode::Isobands => {
                 let breaks = resolve_isoband_breaks(data_min, data_max, spec)?;
                 if breaks.len() >= 2 {
-                    let bands =
-                        grid.isobands(&breaks, MAX_CONTOUR_VERTICES).map_err(TilerError::BadRequest)?;
+                    let bands = grid
+                        .isobands(&breaks, MAX_CONTOUR_VERTICES)
+                        .map_err(TilerError::BadRequest)?;
                     for (idx, band) in bands.into_iter().enumerate() {
                         if !band.polygons.is_empty() {
                             layer.push_polygons_in_bbox(
@@ -726,7 +736,9 @@ pub fn extract_vector_mvt(
                 }
             }
             VectorExtractMode::Polygonize => {
-                let classes = grid.polygonize(MAX_CONTOUR_VERTICES).map_err(TilerError::BadRequest)?;
+                let classes = grid
+                    .polygonize(MAX_CONTOUR_VERTICES)
+                    .map_err(TilerError::BadRequest)?;
                 for (idx, cls) in classes.into_iter().enumerate() {
                     if !cls.polygons.is_empty() {
                         let mvt_val = MvtValue::from(cls.class);

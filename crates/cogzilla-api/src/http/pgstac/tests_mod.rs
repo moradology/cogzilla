@@ -1,7 +1,7 @@
 use super::*;
 use cogzilla_tiler::ResampleMode;
-use cogzilla_tiler::Selection;
 use cogzilla_tiler::SampleType;
+use cogzilla_tiler::Selection;
 use cogzilla_tiler::pgstac_ops::{PlanesTile, Window};
 use http_body_util::BodyExt;
 
@@ -85,7 +85,10 @@ async fn param_error_maps_every_variant_to_expected_status_and_shape() {
     .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(doc["detail"][0]["type"], json!("literal_error"));
-    assert_eq!(doc["detail"][0]["ctx"]["expected"], json!("'first' or 'highest'"));
+    assert_eq!(
+        doc["detail"][0]["ctx"]["expected"],
+        json!("'first' or 'highest'")
+    );
 
     // Literal without expected -> omits ctx
     let (st, _, doc) = read_body_json(param_error(ParamError::Literal {
@@ -105,7 +108,10 @@ async fn param_error_maps_every_variant_to_expected_status_and_shape() {
     assert_eq!(doc["detail"], json!("bad bbox"));
 
     // Forbidden -> 403
-    let (st, _, doc) = read_body_json(param_error(ParamError::Forbidden("local href denied".into()))).await;
+    let (st, _, doc) = read_body_json(param_error(ParamError::Forbidden(
+        "local href denied".into(),
+    )))
+    .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(doc["detail"], json!("local href denied"));
 
@@ -115,7 +121,10 @@ async fn param_error_maps_every_variant_to_expected_status_and_shape() {
     assert_eq!(doc["detail"], json!("Not Found"));
 
     // NotFoundMsg -> 404 custom message
-    let (st, _, doc) = read_body_json(param_error(ParamError::NotFoundMsg("search missing".into()))).await;
+    let (st, _, doc) = read_body_json(param_error(ParamError::NotFoundMsg(
+        "search missing".into(),
+    )))
+    .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     assert_eq!(doc["detail"], json!("search missing"));
 }
@@ -170,25 +179,33 @@ fn placed_and_placed_as_set_ogc_bbox_and_crs_headers_only_on_200_ok() {
     // Default EPSG URI on 200 OK
     let resp = placed(ok_resp(), [-180.0, -85.0, 180.0, 85.0], 3857);
     assert_eq!(
-        resp.headers().get("content-bbox").and_then(|v| v.to_str().ok()),
+        resp.headers()
+            .get("content-bbox")
+            .and_then(|v| v.to_str().ok()),
         Some("-180.0,-85.0,180.0,85.0"),
     );
     assert_eq!(
-        resp.headers().get("content-crs").and_then(|v| v.to_str().ok()),
+        resp.headers()
+            .get("content-crs")
+            .and_then(|v| v.to_str().ok()),
         Some("<http://www.opengis.net/def/crs/EPSG/0/3857>"),
     );
 
     // EPSG:4326 with CRS84 spelling -> OGC CRS84 URI (case-insensitive)
     let resp = placed_as(ok_resp(), [0.0, 10.0, 20.0, 30.0], 4326, Some("OGC:CRS84"));
     assert_eq!(
-        resp.headers().get("content-crs").and_then(|v| v.to_str().ok()),
+        resp.headers()
+            .get("content-crs")
+            .and_then(|v| v.to_str().ok()),
         Some("<http://www.opengis.net/def/crs/OGC/0/CRS84>"),
     );
 
     // Non-4326 EPSG ignores CRS84 spelling and keeps EPSG URI
     let resp = placed_as(ok_resp(), [0.0, 10.0, 20.0, 30.0], 3857, Some("OGC:CRS84"));
     assert_eq!(
-        resp.headers().get("content-crs").and_then(|v| v.to_str().ok()),
+        resp.headers()
+            .get("content-crs")
+            .and_then(|v| v.to_str().ok()),
         Some("<http://www.opengis.net/def/crs/EPSG/0/3857>"),
     );
 
@@ -243,30 +260,44 @@ fn resolve_planes_kind_respects_math_expressions_and_unscale() {
 
     // Without math or unscale, preserves widest integer sample type.
     let plain = make_job(None, false);
-    assert_eq!(plain.array_kind(SampleType::Uint16, false), SampleType::Uint16);
+    assert_eq!(
+        plain.array_kind(SampleType::Uint16, false),
+        SampleType::Uint16
+    );
 
     // With unscale, promotes integer to Float32.
     let unscaled = make_job(None, true);
-    assert_eq!(unscaled.array_kind(SampleType::Uint16, false), SampleType::Float32);
+    assert_eq!(
+        unscaled.array_kind(SampleType::Uint16, false),
+        SampleType::Float32
+    );
 
     // With division expression and math=true, promotes to float.
     let with_expr = make_job(Some("b1/2"), false);
     let kind_with_math = with_expr.array_kind(SampleType::Uint8, true);
     assert_eq!(kind_with_math, SampleType::Float64);
     // When math=false, expression is ignored and widest is kept.
-    assert_eq!(with_expr.array_kind(SampleType::Uint8, false), SampleType::Uint8);
+    assert_eq!(
+        with_expr.array_kind(SampleType::Uint8, false),
+        SampleType::Uint8
+    );
 }
 
 #[test]
 fn band_algorithm_parse_ext_validates_params() {
     // Unknown algorithm returns Ok(None).
-    assert!(BandAlgorithm::parse("definitely_not_a_real_alg", None).unwrap().is_none());
+    assert!(
+        BandAlgorithm::parse("definitely_not_a_real_alg", None)
+            .unwrap()
+            .is_none()
+    );
 
     // Known algorithm with valid params parses cleanly.
     let parsed = BandAlgorithm::parse("hillshade", Some(r#"{"azimuth": 315}"#)).unwrap();
     assert!(parsed.is_some());
 
     // Known algorithm with malformed/invalid params fails with BadRequest.
-    let err = BandAlgorithm::parse("hillshade", Some(r#"{"azimuth": "not_a_number"}"#)).unwrap_err();
+    let err =
+        BandAlgorithm::parse("hillshade", Some(r#"{"azimuth": "not_a_number"}"#)).unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(_)));
 }

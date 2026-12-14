@@ -63,10 +63,16 @@ async fn plain_crop_preserves_native_u16_dtype_bounds_nodata_and_overviews() {
     assert_eq!(reopened.index.full_res().width, 512);
     assert_eq!(reopened.index.full_res().height, 512);
     assert_eq!(reopened.index.full_res().sample_type, SampleType::Uint16);
-    assert!(reopened.index.ifds.len() > 1, "512x512 COG must include internal overviews");
+    assert!(
+        reopened.index.ifds.len() > 1,
+        "512x512 COG must include internal overviews"
+    );
     assert_eq!(reopened.index.nodata_f64, Some(0.0));
 
-    let meta = engine.open_cog("local://reopened.tif").await.expect("open_cog metadata");
+    let meta = engine
+        .open_cog("local://reopened.tif")
+        .await
+        .expect("open_cog metadata");
     assert_eq!(meta.width, 512);
     assert_eq!(meta.height, 512);
     assert!((meta.bounds[0] - (-122.5)).abs() < 1e-4);
@@ -138,7 +144,10 @@ async fn derived_ndvi_expression_exports_float32_cog_with_expected_pixels() {
         .unwrap();
     let vals = buf.band_to_f32(0).unwrap();
     let center = vals[8 * 16 + 8];
-    assert!((center - 0.5).abs() < 1e-3, "expected NDVI ~0.5, got {center}");
+    assert!(
+        (center - 0.5).abs() < 1e-3,
+        "expected NDVI ~0.5, got {center}"
+    );
 }
 
 #[tokio::test]
@@ -169,7 +178,11 @@ async fn encode_cog_buffer_supports_masked_f32_product_with_affine() {
     for y in 0..h {
         for x in 0..w {
             let valid = !(x < 16 && y < 16);
-            let v: f32 = if valid { (x + y) as f32 * 0.25 } else { f32::NAN };
+            let v: f32 = if valid {
+                (x + y) as f32 * 0.25
+            } else {
+                f32::NAN
+            };
             raw.extend_from_slice(&v.to_le_bytes());
             mask.push(if valid { 255 } else { 0 });
         }
@@ -199,7 +212,11 @@ async fn encode_cog_buffer_supports_masked_f32_product_with_affine() {
         .open_cog(&engine.resolve_uri("local://masked_f32.tif"))
         .await
         .expect("parse masked f32 COG");
-    assert_eq!(cog.index.full_res().samples_per_pixel, 2, "1 data band + 1 alpha mask band");
+    assert_eq!(
+        cog.index.full_res().samples_per_pixel,
+        2,
+        "1 data band + 1 alpha mask band"
+    );
     assert_eq!(cog.index.full_res().sample_type, SampleType::Float32);
 }
 
@@ -250,8 +267,8 @@ fn encode_cog_spec_accepts_nan_string_rejects_singular_affine_and_huge_tile_size
         max_pixels: None,
         write: CogWriteOptions::default(),
     };
-    let short_err = encode_cog_buffer(&[0u8; 1], None, &short_u16)
-        .expect_err("short u16 buffer must fail");
+    let short_err =
+        encode_cog_buffer(&[0u8; 1], None, &short_u16).expect_err("short u16 buffer must fail");
     assert_eq!(short_err.code, WasmError::BAD_REQUEST);
     assert_eq!(
         short_err.message,

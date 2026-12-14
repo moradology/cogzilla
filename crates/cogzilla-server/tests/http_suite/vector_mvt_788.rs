@@ -2,10 +2,12 @@
 //! polygonize across `/cog`, `/stac`, and `/zarr` (#788).
 
 use crate::common;
-use common::{Grid4326, TempDir, get, get_hdrs, test_engine, write_f32_cog_4326, write_zarr_v3_f32_4326};
+use common::{
+    Grid4326, TempDir, get, get_hdrs, test_engine, write_f32_cog_4326, write_zarr_v3_f32_4326,
+};
 
-use cogzilla_proj::{TileCoord, mercator_to_lonlat_deg, tile_bounds_3857};
 use cogzilla_kernel::vector::{shoelace_2x_f64, shoelace_2x_i64};
+use cogzilla_proj::{TileCoord, mercator_to_lonlat_deg, tile_bounds_3857};
 use hyper::StatusCode;
 use serde_json::json;
 
@@ -183,13 +185,40 @@ async fn mvt_contours_isobands_and_polygonize_across_cog_stac_and_zarr() {
     let (px_w, px_h) = (span_lon / 128.0, span_lat / 128.0);
 
     let hill_tif = tmp.join("hill.tif");
-    write_f32_cog_4326(&hill_tif, Grid4326 { width: 128, height: 128, origin_lon: orig_lon, origin_lat: orig_lat, px_w, px_h }, hill_fn);
+    write_f32_cog_4326(
+        &hill_tif,
+        Grid4326 {
+            width: 128,
+            height: 128,
+            origin_lon: orig_lon,
+            origin_lat: orig_lat,
+            px_w,
+            px_h,
+        },
+        hill_fn,
+    );
     let cog_url = hill_tif.to_string_lossy().to_string();
 
     let zarr_dir = tmp.join("hill.zarr");
-    write_zarr_v3_f32_4326(&zarr_dir, "elev", Grid4326 { width: 128, height: 128, origin_lon: orig_lon, origin_lat: orig_lat, px_w, px_h }, (128, 128), |gx, gy| {
-        hill_fn(orig_lon + (gx as f64 + 0.5) * px_w, orig_lat - (gy as f64 + 0.5) * px_h)
-    });
+    write_zarr_v3_f32_4326(
+        &zarr_dir,
+        "elev",
+        Grid4326 {
+            width: 128,
+            height: 128,
+            origin_lon: orig_lon,
+            origin_lat: orig_lat,
+            px_w,
+            px_h,
+        },
+        (128, 128),
+        |gx, gy| {
+            hill_fn(
+                orig_lon + (gx as f64 + 0.5) * px_w,
+                orig_lat - (gy as f64 + 0.5) * px_h,
+            )
+        },
+    );
     let zarr_url = zarr_dir.to_string_lossy().to_string();
 
     let stac_path = tmp.join("item.json");
@@ -220,10 +249,18 @@ async fn mvt_contours_isobands_and_polygonize_across_cog_stac_and_zarr() {
 
     // Verify .mvt & .pbf contour tiles across /cog, /stac, /zarr + gzip/br compression
     for tile_uri in [
-        format!("/cog/tiles/WebMercatorQuad/8/41/90.mvt?url={cog_url}&algorithm=contours&increment=5"),
-        format!("/cog/tiles/WebMercatorQuad/8/41/90.pbf?url={cog_url}&algorithm=contours&increment=5"),
-        format!("/stac/tiles/WebMercatorQuad/8/41/90.mvt?url={stac_url}&assets=dem&algorithm=contours&increment=5"),
-        format!("/zarr/tiles/WebMercatorQuad/8/41/90.mvt?url={zarr_url}&variable=elev&algorithm=contours&increment=5"),
+        format!(
+            "/cog/tiles/WebMercatorQuad/8/41/90.mvt?url={cog_url}&algorithm=contours&increment=5"
+        ),
+        format!(
+            "/cog/tiles/WebMercatorQuad/8/41/90.pbf?url={cog_url}&algorithm=contours&increment=5"
+        ),
+        format!(
+            "/stac/tiles/WebMercatorQuad/8/41/90.mvt?url={stac_url}&assets=dem&algorithm=contours&increment=5"
+        ),
+        format!(
+            "/zarr/tiles/WebMercatorQuad/8/41/90.mvt?url={zarr_url}&variable=elev&algorithm=contours&increment=5"
+        ),
     ] {
         let r = get_hdrs(&engine, &tile_uri, &[("Accept-Encoding", "identity")]).await;
         assert_eq!(r.status, StatusCode::OK, "{tile_uri}");
@@ -242,7 +279,9 @@ async fn mvt_contours_isobands_and_polygonize_across_cog_stac_and_zarr() {
     }
 
     // Verify dynamic .mvt compression via Accept-Encoding: gzip & br
-    let mvt_big_uri = format!("/cog/tiles/WebMercatorQuad/8/41/90.mvt?url={cog_url}&algorithm=contours&increment=2");
+    let mvt_big_uri = format!(
+        "/cog/tiles/WebMercatorQuad/8/41/90.mvt?url={cog_url}&algorithm=contours&increment=2"
+    );
     let r_gz = get_hdrs(&engine, &mvt_big_uri, &[("Accept-Encoding", "gzip")]).await;
     assert_eq!(r_gz.status, StatusCode::OK);
     if r_gz.header("content-encoding") == Some("gzip") {
@@ -266,13 +305,20 @@ async fn mvt_contours_isobands_and_polygonize_across_cog_stac_and_zarr() {
     ys_left.sort_unstable();
     ys_right.sort_unstable();
     assert!(!ys_left.is_empty());
-    assert_eq!(ys_left, ys_right, "adjacent .mvt tiles must align at seam x=4096 / x=0");
+    assert_eq!(
+        ys_left, ys_right,
+        "adjacent .mvt tiles must align at seam x=4096 / x=0"
+    );
 
     // 2. Filled isobands: GeoJSON (RFC 7946 CCW ext / CW hole) + MVT (CW ext / CCW hole) across /cog, /stac, /zarr
     for isobands_gj_uri in [
         format!("/cog/contours?url={cog_url}&algorithm=isobands&increment=20&width=64&height=64"),
-        format!("/stac/contours?url={stac_url}&assets=dem&algorithm=isobands&increment=20&width=64&height=64"),
-        format!("/zarr/contours?url={zarr_url}&variable=elev&algorithm=isobands&increment=20&width=64&height=64"),
+        format!(
+            "/stac/contours?url={stac_url}&assets=dem&algorithm=isobands&increment=20&width=64&height=64"
+        ),
+        format!(
+            "/zarr/contours?url={zarr_url}&variable=elev&algorithm=isobands&increment=20&width=64&height=64"
+        ),
     ] {
         let r = get(&engine, &isobands_gj_uri).await;
         let gj = r.json();
@@ -282,26 +328,45 @@ async fn mvt_contours_isobands_and_polygonize_across_cog_stac_and_zarr() {
         assert!(feats.len() >= 4);
         for feat in feats {
             assert_eq!(feat["geometry"]["type"], "MultiPolygon");
-            assert!(feat["properties"]["max_elevation"].as_f64().unwrap() > feat["properties"]["min_elevation"].as_f64().unwrap());
+            assert!(
+                feat["properties"]["max_elevation"].as_f64().unwrap()
+                    > feat["properties"]["min_elevation"].as_f64().unwrap()
+            );
             for poly in feat["geometry"]["coordinates"].as_array().unwrap() {
                 let rings = poly.as_array().unwrap();
                 let to_pts = |ring: &serde_json::Value| -> Vec<[f64; 2]> {
-                    ring.as_array().unwrap().iter().map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap()]).collect()
+                    ring.as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap()])
+                        .collect()
                 };
                 let ext = to_pts(&rings[0]);
-                assert!(shoelace_2x_f64(&ext[..ext.len() - 1]) > 0.0, "GeoJSON exterior must be CCW");
+                assert!(
+                    shoelace_2x_f64(&ext[..ext.len() - 1]) > 0.0,
+                    "GeoJSON exterior must be CCW"
+                );
                 for h in &rings[1..] {
                     let hole = to_pts(h);
-                    assert!(shoelace_2x_f64(&hole[..hole.len() - 1]) < 0.0, "GeoJSON hole must be CW");
+                    assert!(
+                        shoelace_2x_f64(&hole[..hole.len() - 1]) < 0.0,
+                        "GeoJSON hole must be CW"
+                    );
                 }
             }
         }
     }
 
     for isobands_mvt_uri in [
-        format!("/cog/tiles/WebMercatorQuad/8/41/90.mvt?url={cog_url}&algorithm=isobands&increment=20"),
-        format!("/stac/tiles/WebMercatorQuad/8/41/90.mvt?url={stac_url}&assets=dem&algorithm=isobands&increment=20"),
-        format!("/zarr/tiles/WebMercatorQuad/8/41/90.pbf?url={zarr_url}&variable=elev&algorithm=isobands&increment=20"),
+        format!(
+            "/cog/tiles/WebMercatorQuad/8/41/90.mvt?url={cog_url}&algorithm=isobands&increment=20"
+        ),
+        format!(
+            "/stac/tiles/WebMercatorQuad/8/41/90.mvt?url={stac_url}&assets=dem&algorithm=isobands&increment=20"
+        ),
+        format!(
+            "/zarr/tiles/WebMercatorQuad/8/41/90.pbf?url={zarr_url}&variable=elev&algorithm=isobands&increment=20"
+        ),
     ] {
         let r = get(&engine, &isobands_mvt_uri).await;
         assert_eq!(r.status, StatusCode::OK, "{isobands_mvt_uri}");
@@ -328,16 +393,34 @@ async fn mvt_contours_isobands_and_polygonize_across_cog_stac_and_zarr() {
     let cat_tif = tmp.join("classes.tif");
     let cat_fn = |lon: f64, lat: f64| -> f32 {
         let (u, v) = ((lon - orig_lon) / span_lon, (orig_lat - lat) / span_lat);
-        if (0.3..=0.7).contains(&u) && (0.3..=0.7).contains(&v) && !((0.45..=0.55).contains(&u) && (0.45..=0.55).contains(&v)) {
+        if (0.3..=0.7).contains(&u)
+            && (0.3..=0.7).contains(&v)
+            && !((0.45..=0.55).contains(&u) && (0.45..=0.55).contains(&v))
+        {
             2.0
         } else {
             1.0
         }
     };
-    write_f32_cog_4326(&cat_tif, Grid4326 { width: 128, height: 128, origin_lon: orig_lon, origin_lat: orig_lat, px_w, px_h }, cat_fn);
+    write_f32_cog_4326(
+        &cat_tif,
+        Grid4326 {
+            width: 128,
+            height: 128,
+            origin_lon: orig_lon,
+            origin_lat: orig_lat,
+            px_w,
+            px_h,
+        },
+        cat_fn,
+    );
     let cat_url = cat_tif.to_string_lossy().to_string();
 
-    let r_pg = get(&engine, &format!("/cog/contours?url={cat_url}&algorithm=polygonize&width=128&height=128")).await;
+    let r_pg = get(
+        &engine,
+        &format!("/cog/contours?url={cat_url}&algorithm=polygonize&width=128&height=128"),
+    )
+    .await;
     let gj_pg = r_pg.json();
     assert_eq!(r_pg.status, StatusCode::OK, "{gj_pg}");
     let pg_feats = gj_pg["features"].as_array().unwrap();
@@ -346,7 +429,11 @@ async fn mvt_contours_isobands_and_polygonize_across_cog_stac_and_zarr() {
     assert_eq!(pg_feats[0]["properties"]["class"], 1);
     assert_eq!(pg_feats[1]["properties"]["value"], 2);
 
-    let r_pg_mvt = get(&engine, &format!("/cog/tiles/WebMercatorQuad/8/41/90.mvt?url={cat_url}&algorithm=polygonize")).await;
+    let r_pg_mvt = get(
+        &engine,
+        &format!("/cog/tiles/WebMercatorQuad/8/41/90.mvt?url={cat_url}&algorithm=polygonize"),
+    )
+    .await;
     assert_eq!(r_pg_mvt.status, StatusCode::OK);
     let pg_layers = parse_mvt_layers(&r_pg_mvt.body);
     assert_eq!(pg_layers[0].name, "polygonize");
@@ -358,8 +445,14 @@ async fn mvt_contours_isobands_and_polygonize_across_cog_stac_and_zarr() {
     for bad_raster in [
         format!("/cog/tiles/WebMercatorQuad/8/41/90.png?url={cog_url}&algorithm=isobands"),
         format!("/cog/tiles/WebMercatorQuad/8/41/90.png?url={cat_url}&algorithm=polygonize"),
-        format!("/zarr/tiles/WebMercatorQuad/8/41/90.png?url={zarr_url}&variable=elev&algorithm=isobands"),
+        format!(
+            "/zarr/tiles/WebMercatorQuad/8/41/90.png?url={zarr_url}&variable=elev&algorithm=isobands"
+        ),
     ] {
-        assert_eq!(get(&engine, &bad_raster).await.status, StatusCode::BAD_REQUEST, "expected 400 for {bad_raster}");
+        assert_eq!(
+            get(&engine, &bad_raster).await.status,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {bad_raster}"
+        );
     }
 }

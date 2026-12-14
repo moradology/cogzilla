@@ -100,14 +100,22 @@ fn zonal_stats_honours_exact_and_resample() {
             None,
         );
         assert!(bad_resample.is_err());
-        assert!(bad_resample.err().unwrap().is_instance_of::<PyValueError>(py));
+        assert!(
+            bad_resample
+                .err()
+                .unwrap()
+                .is_instance_of::<PyValueError>(py)
+        );
     });
 }
 
 #[test]
 fn build_stats_options_parses_valid_percentiles_and_ignores_invalid() {
     let default_opts = build_stats_options(None);
-    assert_eq!(default_opts.percentiles, StatsOptions::default().percentiles);
+    assert_eq!(
+        default_opts.percentiles,
+        StatsOptions::default().percentiles
+    );
 
     let requested = vec![
         "mean".to_string(),
@@ -135,12 +143,13 @@ fn flatten_zone_record_handles_single_and_multi_band_and_filters_stats() {
         }),
         geometry: None,
     };
-    let flat_single = flatten_zone_record(
-        single_rec,
-        Some(&["MEAN".to_string(), "count".to_string()]),
-    );
+    let flat_single =
+        flatten_zone_record(single_rec, Some(&["MEAN".to_string(), "count".to_string()]));
     assert_eq!(flat_single.get("id"), Some(&serde_json::json!(7)));
-    assert_eq!(flat_single.get("name"), Some(&serde_json::json!("parcel-1")));
+    assert_eq!(
+        flat_single.get("name"),
+        Some(&serde_json::json!("parcel-1"))
+    );
     assert_eq!(flat_single.get("mean"), Some(&serde_json::json!(12.5)));
     assert_eq!(flat_single.get("count"), Some(&serde_json::json!(4)));
     assert!(!flat_single.contains_key("histogram"));

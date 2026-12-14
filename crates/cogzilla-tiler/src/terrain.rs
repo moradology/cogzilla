@@ -16,7 +16,9 @@ use crate::error::TilerError;
 use crate::geo::tile_intersects_cog_with_ortho;
 use crate::ortho::OrthoOptions;
 use crate::plan::RenderStyle;
-use crate::vector::{CogScalarGridRequest, expanded_corner_bbox, sample_cog_scalar_grid_with_ortho};
+use crate::vector::{
+    CogScalarGridRequest, expanded_corner_bbox, sample_cog_scalar_grid_with_ortho,
+};
 
 /// `.terrain` response media type.
 pub const QUANTIZED_MESH_CONTENT_TYPE: &str = "application/vnd.quantized-mesh;extensions=none";
@@ -46,7 +48,9 @@ pub struct TerrainTileRequest<'a> {
 pub fn parse_terrain_grid_size(v: Option<u32>) -> Result<u32, TilerError> {
     match v.unwrap_or(65) {
         g @ (17 | 33 | 65 | 129 | 257) => Ok(g),
-        g => Err(TilerError::BadRequest(format!("grid_size must be one of 17, 33, 65, 129, 257 (got {g})"))),
+        g => Err(TilerError::BadRequest(format!(
+            "grid_size must be one of 17, 33, 65, 129, 257 (got {g})"
+        ))),
     }
 }
 
@@ -67,12 +71,13 @@ pub async fn render_cog_terrain_tile<S: CogBlockStore>(
 ) -> Result<Option<Bytes>, TilerError> {
     let tms_def = terrain_tms()?;
     let TileCoord { z, x, y } = req.tile;
-    let tb = tms_def
-        .tile_bounds(z, x, y, 0.0, 256)
-        .ok_or_else(|| TilerError::NotFound(format!("tile {z}/{x}/{y} is outside {TERRAIN_TMS}")))?;
+    let tb = tms_def.tile_bounds(z, x, y, 0.0, 256).ok_or_else(|| {
+        TilerError::NotFound(format!("tile {z}/{x}/{y} is outside {TERRAIN_TMS}"))
+    })?;
     let mut any = false;
     for c in cogs {
-        any |= tile_intersects_cog_with_ortho(tiler, c, TERRAIN_TMS, req.tile, 0.0, 256, req.ortho)?;
+        any |=
+            tile_intersects_cog_with_ortho(tiler, c, TERRAIN_TMS, req.tile, 0.0, 256, req.ortho)?;
     }
     if !any {
         return Ok(None);
@@ -99,7 +104,8 @@ pub async fn render_cog_terrain_tile<S: CogBlockStore>(
 }
 
 fn terrain_tms() -> Result<&'static cogzilla_tms::TmsDef, TilerError> {
-    crate::lookup_tms(TERRAIN_TMS).ok_or_else(|| TilerError::NotFound(format!("unknown TileMatrixSet '{TERRAIN_TMS}'")))
+    crate::lookup_tms(TERRAIN_TMS)
+        .ok_or_else(|| TilerError::NotFound(format!("unknown TileMatrixSet '{TERRAIN_TMS}'")))
 }
 
 /// Cesium terrain `layer.json` for a dataset with WGS84 `bounds` served at zooms `0..=maxzoom`.
@@ -108,10 +114,14 @@ pub fn terrain_layer_json(bounds: [f64; 4], maxzoom: u8, tiles_url: String) -> V
     let available: Vec<Value> = (0..=maxzoom)
         .map(|z| {
             let (cols, rows) = (2f64 * f64::from(1u32 << z), f64::from(1u32 << z));
-            let col = |lon: f64| (((lon + 180.0) / 360.0 * cols).floor()).clamp(0.0, cols - 1.0) as u64;
-            let row = |lat: f64| (((lat + 90.0) / 180.0 * rows).floor()).clamp(0.0, rows - 1.0) as u64;
+            let col =
+                |lon: f64| (((lon + 180.0) / 360.0 * cols).floor()).clamp(0.0, cols - 1.0) as u64;
+            let row =
+                |lat: f64| (((lat + 90.0) / 180.0 * rows).floor()).clamp(0.0, rows - 1.0) as u64;
             // Exclusive end: an east/north edge exactly on a tile boundary does not spill over.
-            let end = |v: f64, n: f64, start: u64| ((v.ceil() as i64 - 1).max(start as i64) as u64).min(n as u64 - 1);
+            let end = |v: f64, n: f64, start: u64| {
+                ((v.ceil() as i64 - 1).max(start as i64) as u64).min(n as u64 - 1)
+            };
             let (sx, sy) = (col(w), row(s));
             let ex = end((e + 180.0) / 360.0 * cols, cols, sx);
             let ey = end((n + 90.0) / 180.0 * rows, rows, sy);
@@ -141,10 +151,19 @@ mod tests {
     #[test]
     fn layer_json_availability_and_flip() {
         let j = terrain_layer_json([-10.0, -5.0, 10.0, 5.0], 1, "t".into());
-        assert_eq!(j["available"][0][0], json!({ "startX": 0, "startY": 0, "endX": 1, "endY": 0 }));
-        assert_eq!(j["available"][1][0], json!({ "startX": 1, "startY": 0, "endX": 2, "endY": 1 }));
+        assert_eq!(
+            j["available"][0][0],
+            json!({ "startX": 0, "startY": 0, "endX": 1, "endY": 0 })
+        );
+        assert_eq!(
+            j["available"][1][0],
+            json!({ "startX": 1, "startY": 0, "endX": 2, "endY": 1 })
+        );
         let j = terrain_layer_json([-180.0, -90.0, 0.0, 0.0], 1, "t".into());
-        assert_eq!(j["available"][1][0], json!({ "startX": 0, "startY": 0, "endX": 1, "endY": 0 }));
+        assert_eq!(
+            j["available"][1][0],
+            json!({ "startX": 0, "startY": 0, "endX": 1, "endY": 0 })
+        );
         assert_eq!(terrain_flip_y(1, 0).unwrap(), 1);
         assert!(terrain_flip_y(0, 1).is_err());
     }

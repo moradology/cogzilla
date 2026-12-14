@@ -9,11 +9,35 @@ async fn discovers_geozarr_layout_and_selects_by_ground_resolution() {
             "multiscales": {"layout": [{"asset": "0"}, {"asset": "1"}, {"asset": "2"}]}
         }))
         .group("0", serde_json::json!({}))
-        .array_meta("0/band", &[512, 512], &[256, 256], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+        .array_meta(
+            "0/band",
+            &[512, 512],
+            &[256, 256],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
         .group("1", serde_json::json!({}))
-        .array_meta("1/band", &[256, 256], &[256, 256], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+        .array_meta(
+            "1/band",
+            &[256, 256],
+            &[256, 256],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
         .group("2", serde_json::json!({}))
-        .array_meta("2/band", &[128, 128], &[128, 128], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+        .array_meta(
+            "2/band",
+            &[128, 128],
+            &[128, 128],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
         .build_memory();
     let h = ZarrHierarchy::open(&store).await.unwrap();
     let g = h.group(None).unwrap();
@@ -30,15 +54,28 @@ async fn discovers_geozarr_layout_and_selects_by_ground_resolution() {
 async fn discovery_preserves_large_shapes_and_selects_anisotropic_factors() {
     use serde_json::json;
     async fn discover(shapes: &[[u64; 2]]) -> MultiscalePyramid {
-        let paths: Vec<_> = (0..shapes.len()).map(|i| json!({"path": i.to_string()})).collect();
-        let mut fixture =
-            ZarrFixtureBuilder::v3().consolidated(true).group_attrs(json!({"multiscales":[{"datasets":paths}]}));
+        let paths: Vec<_> = (0..shapes.len())
+            .map(|i| json!({"path": i.to_string()}))
+            .collect();
+        let mut fixture = ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .group_attrs(json!({"multiscales":[{"datasets":paths}]}));
         for (i, shape) in shapes.iter().enumerate() {
-            fixture = fixture.array_meta(&i.to_string(), shape, &[1, 1], "uint8", &["y", "x"], json!(0), json!({}));
+            fixture = fixture.array_meta(
+                &i.to_string(),
+                shape,
+                &[1, 1],
+                "uint8",
+                &["y", "x"],
+                json!(0),
+                json!({}),
+            );
         }
         let store = fixture.build_memory();
         let h = ZarrHierarchy::open(&store).await.unwrap();
-        MultiscalePyramid::discover(&h, &h.group(None).unwrap(), None).unwrap().unwrap()
+        MultiscalePyramid::discover(&h, &h.group(None).unwrap(), None)
+            .unwrap()
+            .unwrap()
     }
     let large = discover(&[[1, 1024], [2, 4_294_967_297]]).await;
     assert_eq!(large.levels[0].width, 4_294_967_297);
@@ -72,10 +109,7 @@ fn extract_dataset_paths_supports_ome_ngff_and_geozarr_forms() {
             {"other": "ignored"}
         ]
     });
-    assert_eq!(
-        extract_dataset_paths(&geozarr),
-        vec!["level_0", "level_1"]
-    );
+    assert_eq!(extract_dataset_paths(&geozarr), vec!["level_0", "level_1"]);
 
     // GeoZarr object with datasets directly
     let obj_ds = serde_json::json!({
@@ -103,11 +137,43 @@ async fn discovers_ome_zarr_sorts_finest_first_and_honors_requested_variable() {
             }),
         )
         .group("pyr/coarse", serde_json::json!({}))
-        .array_meta("pyr/coarse/red", &[100, 50], &[100, 50], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
-        .array_meta("pyr/coarse/nir", &[100, 50], &[100, 50], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+        .array_meta(
+            "pyr/coarse/red",
+            &[100, 50],
+            &[100, 50],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
+        .array_meta(
+            "pyr/coarse/nir",
+            &[100, 50],
+            &[100, 50],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
         .group("pyr/fine", serde_json::json!({}))
-        .array_meta("pyr/fine/red", &[200, 200], &[200, 200], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
-        .array_meta("pyr/fine/nir", &[200, 200], &[200, 200], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+        .array_meta(
+            "pyr/fine/red",
+            &[200, 200],
+            &[200, 200],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
+        .array_meta(
+            "pyr/fine/nir",
+            &[200, 200],
+            &[200, 200],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
         .build_memory();
     let h = ZarrHierarchy::open(&store).await.unwrap();
     let g = h.group(Some("pyr")).unwrap();
@@ -139,9 +205,20 @@ async fn discover_returns_none_when_no_multiscales_or_fewer_than_two_levels() {
     let store = ZarrFixtureBuilder::v3()
         .consolidated(true)
         .group("plain", serde_json::json!({}))
-        .group("single", serde_json::json!({"multiscales": {"layout": [{"asset": "0"}]}}))
+        .group(
+            "single",
+            serde_json::json!({"multiscales": {"layout": [{"asset": "0"}]}}),
+        )
         .group("single/0", serde_json::json!({}))
-        .array_meta("single/0/b", &[64, 64], &[64, 64], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+        .array_meta(
+            "single/0/b",
+            &[64, 64],
+            &[64, 64],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
         .build_memory();
     let h = ZarrHierarchy::open(&store).await.unwrap();
 
@@ -249,8 +326,16 @@ async fn discovers_ome_ngff_04_v2_direct_arrays_and_transforms() {
     assert_eq!(pyr.max_downsample_factor(), 2.0);
 
     // Requesting one of the pyramid's arrays succeeds; requesting an unrelated variable returns None.
-    assert!(MultiscalePyramid::discover(&h, &g, Some("0")).unwrap().is_some());
-    assert!(MultiscalePyramid::discover(&h, &g, Some("other")).unwrap().is_none());
+    assert!(
+        MultiscalePyramid::discover(&h, &g, Some("0"))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        MultiscalePyramid::discover(&h, &g, Some("other"))
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -373,7 +458,9 @@ async fn rejects_wrong_rank_and_negative_scales_and_composes_multiscale_transfor
 
     let ch = ZarrHierarchy::open(&comp_store).await.unwrap();
     let cg = ch.group(None).unwrap();
-    let cpyr = MultiscalePyramid::discover(&ch, &cg, None).unwrap().unwrap();
+    let cpyr = MultiscalePyramid::discover(&ch, &cg, None)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         cpyr.levels[0].transform,
         Some(MultiscaleTransform {

@@ -4,34 +4,34 @@ use crate::mosaic::fold::selection_sample_type;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_io::OpenedCog;
-use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
+use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_kernel::{ColorFormula, CustomColormapLookup, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
+use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 use cogzilla_zonal::PolygonMask;
 
+use crate::array_type::ArrayRule;
 use crate::array_type::{DtypeRule, SceneRounding};
 use crate::bbox::render_bbox_with_request;
-use crate::ortho::OrthoOptions;
 use crate::cog::TilerContext;
-use crate::array_type::ArrayRule;
+use crate::encode::encode_rgba_output_colour;
+use crate::error::TilerError;
+use crate::mosaic::fold::{
+    FirstAccumulator, add_f32_le_bytes_to_fold, decode_f64_or_f32_samples,
+    feed_f64_or_widened_f32_to_fold, rgba_is_all_opaque, rgba_is_grey, scene_absent_f64,
+    style_is_full_identity_bands,
+};
+use crate::mosaic::loader::headers::MosaicHeaders;
+use crate::mosaic::render_ops::scene_data_bands_and_dtype;
+use crate::mosaic::value_bands;
+use crate::ortho::OrthoOptions;
 use crate::output::select::data_band_count;
 use crate::plan::RenderStyle;
 use crate::plan::dims::{apply_unscale_cogs, has_embedded_palette, reads_whole_numbers};
 use crate::style::Paint;
 use crate::style::resolve::{StyleInputs, build_render_style};
-use crate::encode::encode_rgba_output_colour;
-use crate::error::TilerError;
-use crate::mosaic::loader::headers::MosaicHeaders;
-use crate::mosaic::fold::{
-    FirstAccumulator, add_f32_le_bytes_to_fold,
-    style_is_full_identity_bands, decode_f64_or_f32_samples, feed_f64_or_widened_f32_to_fold,
-    rgba_is_all_opaque, rgba_is_grey, scene_absent_f64,
-};
-use crate::mosaic::render_ops::scene_data_bands_and_dtype;
-use crate::mosaic::value_bands;
 
 use super::encoding::{
     GEOTIFF_CONTENT_TYPE, MapAfterFormula, as_geotiff, encode_picture, npy_array, one_grey_band,
@@ -89,7 +89,11 @@ impl CrsMosaicParams<'_> {
     fn raw_sample_type(&self, raw_reads: &[SampleType]) -> SampleType {
         self.output_dtype
             .or_else(|| self.selection.and_then(selection_sample_type))
-            .or_else(|| self.array_rule.as_ref().and_then(|rule| rule.kind(raw_reads, self.array_expr)))
+            .or_else(|| {
+                self.array_rule
+                    .as_ref()
+                    .and_then(|rule| rule.kind(raw_reads, self.array_expr))
+            })
             .unwrap_or(SampleType::Float32)
     }
 }
@@ -97,24 +101,55 @@ impl CrsMosaicParams<'_> {
 enum MosaicAcc {
     Unstarted,
     Rgba(FirstAccumulator),
-    FoldF32 { fold: Fold, paint_bands: Option<Box<RenderStyle>>, count: usize, widen_on_wide: bool },
-    FoldF64 { fold: Fold<f64>, count: usize },
+    FoldF32 {
+        fold: Fold,
+        paint_bands: Option<Box<RenderStyle>>,
+        count: usize,
+        widen_on_wide: bool,
+    },
+    FoldF64 {
+        fold: Fold<f64>,
+        count: usize,
+    },
 }
 
 impl MosaicAcc {
     fn widen_if_needed<S: crate::block_store::CogBlockStore>(
-        &mut self, wide_in: bool, scenes: usize, px: usize,
-        tiler: &TilerContext<S>, fold_lease: &mut cogzilla_rt::WorkingMemoryLease,
+        &mut self,
+        wide_in: bool,
+        scenes: usize,
+        px: usize,
+        tiler: &TilerContext<S>,
+        fold_lease: &mut cogzilla_rt::WorkingMemoryLease,
     ) -> Result<(), TilerError> {
-        if !wide_in || !matches!(self, Self::FoldF32 { widen_on_wide: true, .. }) {
+        if !wide_in
+            || !matches!(
+                self,
+                Self::FoldF32 {
+                    widen_on_wide: true,
+                    ..
+                }
+            )
+        {
             return Ok(());
         }
-        let Self::FoldF32 { fold: narrow, count, .. } = std::mem::replace(self, Self::Unstarted) else {
+        let Self::FoldF32 {
+            fold: narrow,
+            count,
+            ..
+        } = std::mem::replace(self, Self::Unstarted)
+        else {
             unreachable!()
         };
         let mut wide_lease = tiler.working_mem.try_acquire(0)?;
         let mut wide = create_fold::<f64>(
-            Selection::First, None, scenes, count, count, px, false,
+            Selection::First,
+            None,
+            scenes,
+            count,
+            count,
+            px,
+            false,
             &mut FoldMemory::for_context(tiler.working_mem_configured, &mut wide_lease),
         )?;
         if let Some(selected) = narrow.finish() {
@@ -165,7 +200,9 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
         }
         let full = cogs[0].index.full_res();
         if p.asset_as_band && full.samples_per_pixel > 1 {
-            return Err(TilerError::BadRequest("Can't use `asset_as_band` for multibands asset".into()));
+            return Err(TilerError::BadRequest(
+                "Can't use `asset_as_band` for multibands asset".into(),
+            ));
         }
         let crs = if p.fixed_dims.is_none() || p.dst_epsg == 4326 || p.dst_epsg == 3857 {
             Some(tiler.get_or_build_crs(&cogs[0])?)
@@ -189,11 +226,19 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
             }
             (width, height) = (w as usize, h as usize);
         }
-        let default_bands = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(full) };
+        let default_bands = if cogs.len() > 1 {
+            cogs.len() as u16
+        } else {
+            data_band_count(full)
+        };
         let mut bands = build_render_style(&p.style, default_bands, full.sample_type)?;
         bands.ensure_raster()?;
         let has_palette = has_embedded_palette(
-            p.style.has_custom_colormap, p.style.colormap_explicit, p.style.has_any_rescale, &cogs[0], &bands,
+            p.style.has_custom_colormap,
+            p.style.colormap_explicit,
+            p.style.has_any_rescale,
+            &cogs[0],
+            &bands,
         );
         let reads_whole = reads_whole_numbers(p.style.unscale, &bands, full.sample_type);
         let scene_dtype_rule: DtypeRule = cogs
@@ -238,10 +283,14 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
         };
         let (data_bands, _) = scene_data_bands_and_dtype(&cogs);
         let needs_raw_score = |m: Selection| {
-            p.has_expr && m.accepts_quality_expr() && data_bands >= 1 && !style_is_full_identity_bands(&bands, data_bands)
+            p.has_expr
+                && m.accepts_quality_expr()
+                && data_bands >= 1
+                && !style_is_full_identity_bands(&bands, data_bands)
         };
         if matches!(acc, MosaicAcc::Unstarted) {
-            let exact = formula.is_some() && one_grey_band(&bands) && (map_after.is_some() || one_grey);
+            let exact =
+                formula.is_some() && one_grey_band(&bands) && (map_after.is_some() || one_grey);
             let raw_values = if p.tiff_raw_values {
                 ((p.want_array && !visual_array) || (p.tiff && !p.has_algorithm))
                     && !matches!(bands, RenderStyle::Terrain { .. })
@@ -251,14 +300,26 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
                     && !matches!(bands, RenderStyle::Terrain { .. })
                     && !matches!(bands, RenderStyle::Dem { algorithm, .. } if algorithm.is_colorized_rgba())
             };
-            acc = if let Some(method) = p.selection.or((exact || raw_values).then_some(Selection::First)) {
+            acc = if let Some(method) = p
+                .selection
+                .or((exact || raw_values).then_some(Selection::First))
+            {
                 let count = value_bands(&bands);
-                let score_count = if needs_raw_score(method) { usize::from(data_bands) } else { count };
+                let score_count = if needs_raw_score(method) {
+                    usize::from(data_bands)
+                } else {
+                    count
+                };
                 let absent = scene_absent_f64(p.nodata, cogs.last().unwrap_or(&cogs[0]));
                 let can_use_f64 = raw_values
                     && !p.unscale
                     && crate::output::select::supports_exact_f64_resample(resample)
-                    && matches!(bands, RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. } | RenderStyle::MultiBand { .. });
+                    && matches!(
+                        bands,
+                        RenderStyle::SingleBand { .. }
+                            | RenderStyle::Rgb { .. }
+                            | RenderStyle::MultiBand { .. }
+                    );
                 // First can switch precision on demand, using only scenes that
                 // can still contribute a value.
                 let widen_on_wide = can_use_f64 && method == Selection::First;
@@ -268,7 +329,13 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
                 }
                 if headers.needs_f64() || (widen_on_wide && scene_dtype_rule.has_wide_input()) {
                     let fold = create_fold::<f64>(
-                        method, p.quality_expr, p.scenes.len(), count, score_count, width * height, false,
+                        method,
+                        p.quality_expr,
+                        p.scenes.len(),
+                        count,
+                        score_count,
+                        width * height,
+                        false,
                         &mut FoldMemory::for_context(tiler.working_mem_configured, &mut fold_lease),
                     )?
                     .absent_as(absent);
@@ -277,7 +344,16 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
                     let paint_bands = if raw_values {
                         None
                     } else {
-                        if Paint::rgba_for(&bands, &Selected { bands: 0, values: Vec::new() }, 0).is_none() {
+                        if Paint::rgba_for(
+                            &bands,
+                            &Selected {
+                                bands: 0,
+                                values: Vec::new(),
+                            },
+                            0,
+                        )
+                        .is_none()
+                        {
                             return Err(TilerError::BadRequest(
                                 "pixel_selection other than 'first' cannot be used with a terrain encoding".into(),
                             ));
@@ -285,25 +361,46 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
                         Some(Box::new(bands.clone()))
                     };
                     let fold = create_fold(
-                        method, p.quality_expr, p.scenes.len(), count, score_count, width * height, false,
+                        method,
+                        p.quality_expr,
+                        p.scenes.len(),
+                        count,
+                        score_count,
+                        width * height,
+                        false,
                         &mut FoldMemory::for_context(tiler.working_mem_configured, &mut fold_lease),
                     )?
                     .absent_as(absent as f32);
-                    MosaicAcc::FoldF32 { fold, paint_bands, count, widen_on_wide }
+                    MosaicAcc::FoldF32 {
+                        fold,
+                        paint_bands,
+                        count,
+                        widen_on_wide,
+                    }
                 }
             } else {
                 MosaicAcc::Rgba(FirstAccumulator::rgba(width * height))
             };
         }
-        acc.widen_if_needed(scene_dtype_rule.has_wide_input(), p.scenes.len(), width * height, tiler, &mut fold_lease)?;
+        acc.widen_if_needed(
+            scene_dtype_rule.has_wide_input(),
+            p.scenes.len(),
+            width * height,
+            tiler,
+            &mut fold_lease,
+        )?;
         if let MosaicAcc::Rgba(first_acc) = &mut acc {
             if p.unscale {
                 apply_unscale_cogs(&mut bands, &cogs, None);
             }
-            let rgba = render_bbox_with_request(tiler, &cogs, &make_req(&bands, OutputFormat::RawRgba)).await?;
+            let rgba =
+                render_bbox_with_request(tiler, &cogs, &make_req(&bands, OutputFormat::RawRgba))
+                    .await?;
             probe.check()?;
             if !first_acc.push_rgba(&rgba) {
-                return Err(TilerError::BadRequest("unexpected image size from the renderer".into()));
+                return Err(TilerError::BadRequest(
+                    "unexpected image size from the renderer".into(),
+                ));
             }
             if first_acc.is_complete() {
                 break;
@@ -316,13 +413,17 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
             MosaicAcc::Rgba(_) | MosaicAcc::Unstarted => unreachable!(),
         };
         let raw_score = needs_raw_score(method);
-        if value_bands(&bands) != expected_count || (raw_score && usize::from(data_bands) != expected_score_bands) {
+        if value_bands(&bands) != expected_count
+            || (raw_score && usize::from(data_bands) != expected_score_bands)
+        {
             continue;
         }
         let kind = scene_dtype_rule.resolve();
         let round = kind.and_then(|k| SceneRounding::of(reads_whole, k, resample));
         // The score bands are the bands as read, which round whatever `bands` is.
-        let score_round = kind.and_then(|k| SceneRounding::of(!p.unscale && scene_dtype_rule.is_all_integer(), k, resample));
+        let score_round = kind.and_then(|k| {
+            SceneRounding::of(!p.unscale && scene_dtype_rule.is_all_integer(), k, resample)
+        });
         match &mut acc {
             MosaicAcc::FoldF64 { fold, .. } => {
                 let format = if method == Selection::First && !scene_dtype_rule.has_wide_input() {
@@ -330,12 +431,23 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
                 } else {
                     OutputFormat::RawF64
                 };
-                let values = render_bbox_with_request(tiler, &cogs, &make_req(&bands, format)).await?;
+                let values =
+                    render_bbox_with_request(tiler, &cogs, &make_req(&bands, format)).await?;
                 let score_vals = if raw_score {
-                    let raw_bands = RenderStyle::MultiBand { bands_1based: (1..=data_bands).collect() };
-                    let score_bytes =
-                        render_bbox_with_request(tiler, &cogs, &make_req(&raw_bands, OutputFormat::RawF64)).await?;
-                    let Some(sv) = decode_f64_or_f32_samples(&score_bytes, expected_score_bands * width * height, score_round) else {
+                    let raw_bands = RenderStyle::MultiBand {
+                        bands_1based: (1..=data_bands).collect(),
+                    };
+                    let score_bytes = render_bbox_with_request(
+                        tiler,
+                        &cogs,
+                        &make_req(&raw_bands, OutputFormat::RawF64),
+                    )
+                    .await?;
+                    let Some(sv) = decode_f64_or_f32_samples(
+                        &score_bytes,
+                        expected_score_bands * width * height,
+                        score_round,
+                    ) else {
                         continue;
                     };
                     Some(sv)
@@ -343,31 +455,60 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
                     None
                 };
                 probe.check()?;
-                if feed_f64_or_widened_f32_to_fold(fold, &values, expected_count * width * height, round, score_vals.as_deref(), reads_whole) {
+                if feed_f64_or_widened_f32_to_fold(
+                    fold,
+                    &values,
+                    expected_count * width * height,
+                    round,
+                    score_vals.as_deref(),
+                    reads_whole,
+                ) {
                     break;
                 }
             }
             MosaicAcc::FoldF32 { fold, .. } => {
-                let values = render_bbox_with_request(tiler, &cogs, &make_req(&bands, OutputFormat::RawF32)).await?;
+                let values =
+                    render_bbox_with_request(tiler, &cogs, &make_req(&bands, OutputFormat::RawF32))
+                        .await?;
                 if values.len() != expected_count * width * height * 4 {
                     continue;
                 }
                 let score_vals = if raw_score {
-                    let raw_bands = RenderStyle::MultiBand { bands_1based: (1..=data_bands).collect() };
-                    let score_bytes =
-                        render_bbox_with_request(tiler, &cogs, &make_req(&raw_bands, OutputFormat::RawF32)).await?;
+                    let raw_bands = RenderStyle::MultiBand {
+                        bands_1based: (1..=data_bands).collect(),
+                    };
+                    let score_bytes = render_bbox_with_request(
+                        tiler,
+                        &cogs,
+                        &make_req(&raw_bands, OutputFormat::RawF32),
+                    )
+                    .await?;
                     if score_bytes.len() != expected_score_bands * width * height * 4 {
                         continue;
                     }
-                    Some(score_bytes.as_chunks::<4>().0.iter().map(|&c| {
-                        let v = f32::from_le_bytes(c);
-                        score_round.map_or(v, |r| r.apply_to(v))
-                    }).collect::<Vec<f32>>())
+                    Some(
+                        score_bytes
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|&c| {
+                                let v = f32::from_le_bytes(c);
+                                score_round.map_or(v, |r| r.apply_to(v))
+                            })
+                            .collect::<Vec<f32>>(),
+                    )
                 } else {
                     None
                 };
                 probe.check()?;
-                add_f32_le_bytes_to_fold(fold, &values, round, score_vals.as_deref(), reads_whole, &mut Vec::new());
+                add_f32_le_bytes_to_fold(
+                    fold,
+                    &values,
+                    round,
+                    score_vals.as_deref(),
+                    reads_whole,
+                    &mut Vec::new(),
+                );
                 if fold.is_done() {
                     break;
                 }
@@ -376,10 +517,20 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
         }
     }
 
-    let raw_reads: Vec<SampleType> = raw_read_rules.into_iter().filter_map(DtypeRule::resolve).collect();
+    let raw_reads: Vec<SampleType> = raw_read_rules
+        .into_iter()
+        .filter_map(DtypeRule::resolve)
+        .collect();
     let wrap_tiff = |made| {
         if p.tiff_raw_values {
-            as_geotiff(made, p.tiff, p.bbox, p.dst_epsg, p.return_mask, p.geotiff_opts)
+            as_geotiff(
+                made,
+                p.tiff,
+                p.bbox,
+                p.dst_epsg,
+                p.return_mask,
+                p.geotiff_opts,
+            )
         } else {
             made
         }
@@ -392,29 +543,55 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
                 None => (
                     vec![f64::NAN; count.saturating_mul(width).saturating_mul(height)],
                     count,
-                    if p.tiff_raw_values { raw_st } else { SampleType::Float32 },
+                    if p.tiff_raw_values {
+                        raw_st
+                    } else {
+                        SampleType::Float32
+                    },
                 ),
             };
-            let npy = cogzilla_kernel::encode_npy_typed_f64(&vals, bands, height, width, st, None, p.return_mask);
+            let npy = cogzilla_kernel::encode_npy_typed_f64(
+                &vals,
+                bands,
+                height,
+                width,
+                st,
+                None,
+                p.return_mask,
+            );
             return Ok(wrap_tiff((npy, "application/x-binary")));
         }
-        MosaicAcc::FoldF32 { fold, paint_bands, count, .. } => {
+        MosaicAcc::FoldF32 {
+            fold,
+            paint_bands,
+            count,
+            ..
+        } => {
             let selected = fold.finish();
-            if (p.want_array && !visual_array) || (p.tiff_raw_values && p.tiff && !p.has_algorithm) {
+            if (p.want_array && !visual_array) || (p.tiff_raw_values && p.tiff && !p.has_algorithm)
+            {
                 let raw_st = p.raw_sample_type(&raw_reads);
                 let (vals, bands, st) = match selected {
                     Some(s) => (s.values, s.bands, raw_st),
                     None => (
                         vec![f32::NAN; count.saturating_mul(width).saturating_mul(height)],
                         count,
-                        if p.tiff_raw_values { raw_st } else { SampleType::Float32 },
+                        if p.tiff_raw_values {
+                            raw_st
+                        } else {
+                            SampleType::Float32
+                        },
                     ),
                 };
                 let npy = npy_array(&vals, bands, width, height, st, p.return_mask, None);
                 return Ok(wrap_tiff((npy, "application/x-binary")));
             }
             selected
-                .and_then(|s| paint_bands.as_deref().and_then(|pb| Paint::rgba_for(pb, &s, width * height)))
+                .and_then(|s| {
+                    paint_bands
+                        .as_deref()
+                        .and_then(|pb| Paint::rgba_for(pb, &s, width * height))
+                })
                 .unwrap_or_else(|| vec![0u8; width * height * 4])
         }
         MosaicAcc::Rgba(first_acc) => first_acc.into_rgba().0,
@@ -425,18 +602,28 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
         (Some(map_after), _) => map_after.colour(&mut canvas),
         (None, Some(formula)) => {
             let grey = is_grey(&canvas);
-            formula.apply_rgba(canvas.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
+            formula.apply_rgba(
+                canvas.as_chunks_mut::<4>().0,
+                cogzilla_kernel::color_formula::Transparent::Skip,
+            );
             if grey {
-                canvas.chunks_exact_mut(4).for_each(|px| (px[1], px[2]) = (px[0], px[0]));
+                canvas
+                    .chunks_exact_mut(4)
+                    .for_each(|px| (px[1], px[2]) = (px[0], px[0]));
             }
         }
         (None, None) => {}
     }
     let grey = is_grey(&canvas);
     if p.want_array {
-        return Ok((rgba_to_npy_u8(&canvas, width, height, grey, p.return_mask), "application/x-binary"));
+        return Ok((
+            rgba_to_npy_u8(&canvas, width, height, grey, p.return_mask),
+            "application/x-binary",
+        ));
     }
-    let asked = p.format.map(|(f, ct)| (f, if p.explicit_jpg { "image/jpg" } else { ct }));
+    let asked = p
+        .format
+        .map(|(f, ct)| (f, if p.explicit_jpg { "image/jpg" } else { ct }));
     let made = if p.tiff_raw_values || grey {
         encode_picture(
             canvas,
@@ -457,17 +644,31 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
             None => {
                 let opaque = rgba_is_all_opaque(&canvas);
                 if opaque {
-                    (OutputFormat::Jpeg { quality: p.jpeg_quality }, "image/jpeg")
+                    (
+                        OutputFormat::Jpeg {
+                            quality: p.jpeg_quality,
+                        },
+                        "image/jpeg",
+                    )
                 } else {
                     (OutputFormat::Png, "image/png")
                 }
             }
         };
-        (encode_rgba_output_colour(width, height, &canvas, fmt, p.return_mask), ct)
+        (
+            encode_rgba_output_colour(width, height, &canvas, fmt, p.return_mask),
+            ct,
+        )
     };
     if made.1 == GEOTIFF_CONTENT_TYPE && made.0.len() == width * height * 4 {
         let body = cogzilla_tiff::geotiff::encode_geotiff_rgba_with_options(
-            width as u32, height as u32, &made.0, p.bbox, p.dst_epsg, p.return_mask, p.geotiff_opts,
+            width as u32,
+            height as u32,
+            &made.0,
+            p.bbox,
+            p.dst_epsg,
+            p.return_mask,
+            p.geotiff_opts,
         );
         return Ok((body, made.1));
     }
@@ -485,9 +686,16 @@ pub async fn open_first_scene_cogs<S: crate::block_store::CogBlockStore>(
     let probe = crate::work::current_cancel_probe();
     for href in hrefs {
         probe.check()?;
-        first.push(tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata))?);
+        first.push(
+            tiler
+                .open_cog(href)
+                .await
+                .map(|c| tiler.store.with_nodata(&c, nodata))?,
+        );
     }
-    let alpha = first.iter().any(|cog| !cog.index.full_res().extra_samples.is_empty())
+    let alpha = first
+        .iter()
+        .any(|cog| !cog.index.full_res().extra_samples.is_empty())
         || (first.len() == 1 && !matches!(first[0].index.full_res().samples_per_pixel, 1 | 3));
     Ok((first, alpha))
 }
@@ -504,10 +712,14 @@ pub fn compute_part_planes_dims<S: crate::block_store::CogBlockStore>(
     for cog in first {
         let crs = tiler.get_or_build_crs(cog)?;
         let own = super::warp_math::warped_resolution(&crs, cog, mercator);
-        res = res.min(own.ok_or_else(|| TilerError::BadRequest("cannot place the first item in WGS84".into()))?);
+        res = res.min(own.ok_or_else(|| {
+            TilerError::BadRequest("cannot place the first item in WGS84".into())
+        })?);
     }
     let (w, h) = super::warp_math::part_dims(size, bbox, res);
-    if w > u64::from(super::warp_math::MAX_PART_SIDE) || h > u64::from(super::warp_math::MAX_PART_SIDE) {
+    if w > u64::from(super::warp_math::MAX_PART_SIDE)
+        || h > u64::from(super::warp_math::MAX_PART_SIDE)
+    {
         return Err(TilerError::BadRequest(format!(
             "the image would be {w}x{h} pixels; the limit is {} per side (pass max_size, or width and height)",
             super::warp_math::MAX_PART_SIDE

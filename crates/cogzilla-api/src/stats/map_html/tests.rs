@@ -3,9 +3,11 @@ use super::build_map_html;
 #[test]
 fn embeds_tilejson_url_as_js_string() {
     let html = build_map_html("https://example.com/cog/WebMercatorQuad/tilejson.json?url=a&b=1");
-    assert!(html.contains(
-        r#"fetch("https://example.com/cog/WebMercatorQuad/tilejson.json?url=a&b=1")"#
-    ));
+    assert!(
+        html.contains(
+            r#"fetch("https://example.com/cog/WebMercatorQuad/tilejson.json?url=a&b=1")"#
+        )
+    );
 }
 
 #[test]

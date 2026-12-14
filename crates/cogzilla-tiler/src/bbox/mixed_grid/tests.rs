@@ -1,8 +1,7 @@
 use super::*;
 use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::{
-    DemAlgorithm, LuptonParams, PansharpenMethod, PansharpenParams, SpeckleAlgorithm,
-    SpectralExpr,
+    DemAlgorithm, LuptonParams, PansharpenMethod, PansharpenParams, SpeckleAlgorithm, SpectralExpr,
 };
 use cogzilla_raster::{ComplexMode, SampleType};
 use cogzilla_tiff::geotiff::{
@@ -43,10 +42,22 @@ async fn setup_mixed_cogs() -> (
 ) {
     let store = MemoryByteStore::new();
     // Deliberately differing native resolutions over the same geographic extent [0, 0, 8, 8]
-    store.insert("mem://mg_b1.tif", make_const_cog_bytes(8, 8, [0.0, 0.0, 8.0, 8.0], 10.0));
-    store.insert("mem://mg_b2.tif", make_const_cog_bytes(4, 4, [0.0, 0.0, 8.0, 8.0], 30.0));
-    store.insert("mem://mg_b3.tif", make_const_cog_bytes(4, 4, [0.0, 0.0, 8.0, 8.0], 50.0));
-    store.insert("mem://mg_pan.tif", make_const_cog_bytes(8, 8, [0.0, 0.0, 8.0, 8.0], 40.0));
+    store.insert(
+        "mem://mg_b1.tif",
+        make_const_cog_bytes(8, 8, [0.0, 0.0, 8.0, 8.0], 10.0),
+    );
+    store.insert(
+        "mem://mg_b2.tif",
+        make_const_cog_bytes(4, 4, [0.0, 0.0, 8.0, 8.0], 30.0),
+    );
+    store.insert(
+        "mem://mg_b3.tif",
+        make_const_cog_bytes(4, 4, [0.0, 0.0, 8.0, 8.0], 50.0),
+    );
+    store.insert(
+        "mem://mg_pan.tif",
+        make_const_cog_bytes(8, 8, [0.0, 0.0, 8.0, 8.0], 40.0),
+    );
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let c1 = ctx.open_cog("mem://mg_b1.tif").await.unwrap();
     let c2 = ctx.open_cog("mem://mg_b2.tif").await.unwrap();
@@ -65,7 +76,13 @@ async fn tpi_radius_uses_ground_metres_in_web_mercator() {
         cogzilla_tiff::fixture::GeoTiffBuilder::new(5, 5)
             .bounds([-250., y - 250., 250., y + 250.])
             .epsg(3857)
-            .build_f32_fn(1, |_, x, y| if x == 0 || y == 0 || x == 4 || y == 4 { 9. } else { 0. }),
+            .build_f32_fn(1, |_, x, y| {
+                if x == 0 || y == 0 || x == 4 || y == 4 {
+                    9.
+                } else {
+                    0.
+                }
+            }),
     );
     let ctx = TilerContext::new(store, 1024 * 1024);
     let cogs = [ctx.open_cog("mem://tpi").await.unwrap()];
@@ -97,7 +114,9 @@ async fn tpi_radius_uses_ground_metres_in_web_mercator() {
         unscale: false,
         ortho: &Default::default(),
     };
-    let raw = render_mixed_grid_bbox_with_ortho(&ctx, &cogs, &req, None).await.unwrap();
+    let raw = render_mixed_grid_bbox_with_ortho(&ctx, &cogs, &req, None)
+        .await
+        .unwrap();
     assert_eq!(le_bytes_to_f32_vec(&raw, 1), [-6.]);
 }
 
@@ -196,8 +215,7 @@ fn pure_array_bbox_mask_crop_and_wrap_helpers() {
         wrap_raw_or_npy(raw_f32.clone(), 1, 2, 2, OutputFormat::RawF32, false).unwrap(),
         raw_f32
     );
-    let raw_f64 =
-        wrap_raw_or_npy(raw_f32.clone(), 1, 2, 2, OutputFormat::RawF64, false).unwrap();
+    let raw_f64 = wrap_raw_or_npy(raw_f32.clone(), 1, 2, 2, OutputFormat::RawF64, false).unwrap();
     assert_eq!(raw_f64.len(), 32);
     let f64_vals: Vec<f64> = raw_f64
         .as_chunks::<8>()
@@ -391,7 +409,9 @@ fn collect_needed_bands_covers_all_styles_dedup_and_bounds() {
         collect_needed_bands(
             &RenderStyle::Terrain {
                 band_1based: 2,
-                algorithm: DemAlgorithm::TerrainRgb { nodata_height: None },
+                algorithm: DemAlgorithm::TerrainRgb {
+                    nodata_height: None
+                },
                 math: None,
             },
             3
@@ -487,7 +507,12 @@ async fn cog_native_crs_and_bbox_and_exact_f64_multi_cog_guards_and_roundtrip() 
         try_render_exact_f64_multi_cog_bbox(
             &ctx,
             &[],
-            &make_req(&multi_style, OutputFormat::RawF64, ResampleMode::Nearest, &ortho),
+            &make_req(
+                &multi_style,
+                OutputFormat::RawF64,
+                ResampleMode::Nearest,
+                &ortho
+            ),
             None,
         )
         .await
@@ -500,7 +525,12 @@ async fn cog_native_crs_and_bbox_and_exact_f64_multi_cog_guards_and_roundtrip() 
         try_render_exact_f64_multi_cog_bbox(
             &ctx,
             &[c1.clone(), c2.clone()],
-            &make_req(&multi_style, OutputFormat::RawF32, ResampleMode::Nearest, &ortho),
+            &make_req(
+                &multi_style,
+                OutputFormat::RawF32,
+                ResampleMode::Nearest,
+                &ortho
+            ),
             None,
         )
         .await
@@ -513,7 +543,12 @@ async fn cog_native_crs_and_bbox_and_exact_f64_multi_cog_guards_and_roundtrip() 
         try_render_exact_f64_multi_cog_bbox(
             &ctx,
             &[c1.clone(), c2.clone()],
-            &make_req(&multi_style, OutputFormat::RawF64, ResampleMode::Cubic, &ortho),
+            &make_req(
+                &multi_style,
+                OutputFormat::RawF64,
+                ResampleMode::Cubic,
+                &ortho
+            ),
             None,
         )
         .await
@@ -524,7 +559,12 @@ async fn cog_native_crs_and_bbox_and_exact_f64_multi_cog_guards_and_roundtrip() 
         try_render_exact_f64_multi_cog_bbox(
             &ctx,
             &[c1.clone(), c2.clone()],
-            &make_req(&multi_style, OutputFormat::RawF64, ResampleMode::Rms, &ortho),
+            &make_req(
+                &multi_style,
+                OutputFormat::RawF64,
+                ResampleMode::Rms,
+                &ortho
+            ),
             None,
         )
         .await
@@ -539,7 +579,12 @@ async fn cog_native_crs_and_bbox_and_exact_f64_multi_cog_guards_and_roundtrip() 
     let err = try_render_exact_f64_multi_cog_bbox(
         &ctx,
         &[c1.clone(), c2.clone()],
-        &make_req(&bad_style, OutputFormat::RawF64, ResampleMode::Nearest, &ortho),
+        &make_req(
+            &bad_style,
+            OutputFormat::RawF64,
+            ResampleMode::Nearest,
+            &ortho,
+        ),
         None,
     )
     .await
@@ -550,7 +595,12 @@ async fn cog_native_crs_and_bbox_and_exact_f64_multi_cog_guards_and_roundtrip() 
     let raw_f64 = try_render_exact_f64_multi_cog_bbox(
         &ctx,
         &[c1.clone(), c2.clone()],
-        &make_req(&multi_style, OutputFormat::RawF64, ResampleMode::Nearest, &ortho),
+        &make_req(
+            &multi_style,
+            OutputFormat::RawF64,
+            ResampleMode::Nearest,
+            &ortho,
+        ),
         None,
     )
     .await
@@ -570,7 +620,12 @@ async fn cog_native_crs_and_bbox_and_exact_f64_multi_cog_guards_and_roundtrip() 
     let npy_f64 = try_render_exact_f64_multi_cog_bbox(
         &ctx,
         &[c1, c2],
-        &make_req(&multi_style, OutputFormat::NpyF64, ResampleMode::Nearest, &ortho),
+        &make_req(
+            &multi_style,
+            OutputFormat::NpyF64,
+            ResampleMode::Nearest,
+            &ortho,
+        ),
         None,
     )
     .await
@@ -668,7 +723,9 @@ async fn render_mixed_grid_bbox_with_ortho_evaluates_spectral_expr_terrain_pansh
     // 4. Terrain with math = Some(b1 + b2) encoded to PNG
     let terrain_style = RenderStyle::Terrain {
         band_1based: 1,
-        algorithm: DemAlgorithm::TerrainRgb { nodata_height: None },
+        algorithm: DemAlgorithm::TerrainRgb {
+            nodata_height: None,
+        },
         math: Some(ExprProgram::compile("b1 + b2").unwrap()),
     };
     let png_terrain = render_mixed_grid_bbox_with_ortho(

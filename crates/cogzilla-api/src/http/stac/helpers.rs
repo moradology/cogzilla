@@ -1,35 +1,38 @@
 //! Thin `/stac/*` asset-resolution, bounds, and multi-epoch planning glue over [`cogzilla_tiler::stac`].
 
 use super::StacRouteMode;
-use crate::stac::{EpochFootprintMode, StacRasterAsset, select_stac_asset_names};
-use bytes::Bytes;
-use cogzilla_tiler::ResampleMode;
-use cogzilla_tiler::RenderStyle;
-use cogzilla_tiler::metadata::build_cog_info_with_ortho;
 use crate::engine::TileEngine;
-use cogzilla_tiler::TilerError;
-use crate::http::band_request::{BboxDimsQuery, aspect_preserving_dims, resolve_bbox_query_dims_with_ortho, resolve_resample};
+use crate::http::band_request::{
+    BboxDimsQuery, aspect_preserving_dims, resolve_bbox_query_dims_with_ortho, resolve_resample,
+};
 use crate::http::format::StacAssetLike;
 use crate::http::geo::dataset_native_crs_and_bounds_with_ortho;
-use crate::http::ogc::{
-    OutputStyleSpec, build_resolved_style_for_output, build_style_for_output,
-};
+use crate::http::ogc::{OutputStyleSpec, build_resolved_style_for_output, build_style_for_output};
 use crate::http::parsing::{apply_info_bounds_crs_with_native, parse_wxh_ext, resolve_query_dims};
 use crate::http::query::ParsedQuery;
+use crate::stac::{EpochFootprintMode, StacRasterAsset, select_stac_asset_names};
 use crate::stac::{StacItem, StacSource};
-use cogzilla_tiler::stac::tile_helpers;
-use std::sync::Arc;
+use bytes::Bytes;
+use cogzilla_tiler::GeoBox;
+use cogzilla_tiler::RenderStyle;
+use cogzilla_tiler::ResampleMode;
+use cogzilla_tiler::TilerError;
+use cogzilla_tiler::metadata::build_cog_info_with_ortho;
 use cogzilla_tiler::stac::route_ops::{ResolvedMultiEpoch, ResolvedStacExpanded, ResolvedStacRaw};
 use cogzilla_tiler::stac::server_helpers::check_epoch_bounds_overlap;
 use cogzilla_tiler::stac::server_ops::compute_epochs_wgs84_bounds_native;
 use cogzilla_tiler::stac::server_render::target_grid_asset_index;
+use cogzilla_tiler::stac::tile_helpers;
 use cogzilla_tiler::{CogReader, DatasetReader, RenderPath, RenderPlan, StacReader};
-use cogzilla_tiler::GeoBox;
+use std::sync::Arc;
 
-use crate::stac::resolve_stac_assets_poly;
 use crate::http::query::AssetEntry;
+use crate::stac::resolve_stac_assets_poly;
 
-fn stac_slots<'a>(pq: &'a ParsedQuery, names: &'a [String]) -> impl Iterator<Item = (Option<&'a AssetEntry>, Option<&'a Vec<u16>>)> {
+fn stac_slots<'a>(
+    pq: &'a ParsedQuery,
+    names: &'a [String],
+) -> impl Iterator<Item = (Option<&'a AssetEntry>, Option<&'a Vec<u16>>)> {
     use std::collections::{HashMap, VecDeque};
     let mut entries = HashMap::<_, VecDeque<_>>::new();
     for entry in &pq.asset_entries {
@@ -37,45 +40,87 @@ fn stac_slots<'a>(pq: &'a ParsedQuery, names: &'a [String]) -> impl Iterator<Ite
     }
     names.iter().map(move |name| {
         let entry = entries.get_mut(name).and_then(VecDeque::pop_front);
-        let bands = entry.and_then(|e| e.bands.as_ref())
-            .or_else(|| pq.asset_bidx_by_name.iter().find(|(n, _)| n == name).map(|(_, b)| b));
+        let bands = entry.and_then(|e| e.bands.as_ref()).or_else(|| {
+            pq.asset_bidx_by_name
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, b)| b)
+        });
         (entry, bands)
     })
 }
 
-pub(in crate::http) fn stac_zarr_slot_opts(pq: &ParsedQuery, names: &[String]) -> Vec<crate::stac::StacZarrSlotOpts> {
-    stac_slots(pq, names).map(|(entry, bands)| crate::stac::StacZarrSlotOpts {
-        variable: entry.and_then(|e| e.variable.clone()),
-        group: entry.and_then(|e| e.group.clone()),
-        sel: entry.map(|e| e.sel.clone()).unwrap_or_default(),
-        bidx_0based: bands.and_then(|b| b.first()).map(|v| u64::from(v.saturating_sub(1))),
-    }).collect()
+pub(in crate::http) fn stac_zarr_slot_opts(
+    pq: &ParsedQuery,
+    names: &[String],
+) -> Vec<crate::stac::StacZarrSlotOpts> {
+    stac_slots(pq, names)
+        .map(|(entry, bands)| crate::stac::StacZarrSlotOpts {
+            variable: entry.and_then(|e| e.variable.clone()),
+            group: entry.and_then(|e| e.group.clone()),
+            sel: entry.map(|e| e.sel.clone()).unwrap_or_default(),
+            bidx_0based: bands
+                .and_then(|b| b.first())
+                .map(|v| u64::from(v.saturating_sub(1))),
+        })
+        .collect()
 }
 
-pub(in crate::http) fn stac_entry_options(pq: &ParsedQuery, names: &[String]) -> Vec<(Option<String>, Option<Vec<u16>>)> {
+pub(in crate::http) fn stac_entry_options(
+    pq: &ParsedQuery,
+    names: &[String],
+) -> Vec<(Option<String>, Option<Vec<u16>>)> {
     // pgSTAC item routes can discard structured entries after resolving per-name selections.
     if pq.asset_entries.is_empty() && !(pq.asset_exprs.is_empty() && pq.asset_bidx.is_empty()) {
-        return names.iter().zip(tile_helpers::occurrences(names)).map(|(name, nth)| {
-            let mut exprs = pq.asset_exprs.iter().filter(|(n, _)| n == name);
-            let expr = exprs.clone().nth(nth).or_else(|| exprs.next_back()).map(|(_, e)| e.clone());
-            (expr, stac_asset_selected_bands(pq, name).map(<[u16]>::to_vec))
-        }).collect();
+        return names
+            .iter()
+            .zip(tile_helpers::occurrences(names))
+            .map(|(name, nth)| {
+                let mut exprs = pq.asset_exprs.iter().filter(|(n, _)| n == name);
+                let expr = exprs
+                    .clone()
+                    .nth(nth)
+                    .or_else(|| exprs.next_back())
+                    .map(|(_, e)| e.clone());
+                (
+                    expr,
+                    stac_asset_selected_bands(pq, name).map(<[u16]>::to_vec),
+                )
+            })
+            .collect();
     }
-    stac_slots(pq, names).map(|(entry, bands)| (entry.and_then(|e| e.expression.clone()), bands.cloned())).collect()
+    stac_slots(pq, names)
+        .map(|(entry, bands)| (entry.and_then(|e| e.expression.clone()), bands.cloned()))
+        .collect()
 }
 
 pub(in crate::http) fn expand_stac_asset_bidx<A: StacAssetLike>(
-    pq: &mut ParsedQuery, names: &[String], cogs: Vec<A>, rewritten: Option<String>, read_names: bool,
+    pq: &mut ParsedQuery,
+    names: &[String],
+    cogs: Vec<A>,
+    rewritten: Option<String>,
+    read_names: bool,
 ) -> Result<(Vec<A>, Option<Vec<u16>>), TilerError> {
     let options = stac_entry_options(pq, names);
     let band_counts: Vec<u16> = cogs.iter().map(StacAssetLike::asset_band_count).collect();
-    let sample_types: Vec<cogzilla_tiler::SampleType> = cogs.iter().map(StacAssetLike::asset_sample_type).collect();
+    let sample_types: Vec<cogzilla_tiler::SampleType> =
+        cogs.iter().map(StacAssetLike::asset_sample_type).collect();
     let plan = tile_helpers::expand_stac_asset_bidx_plan(
-        names, &band_counts, &sample_types, &options, pq.expr_raw.clone(), rewritten,
-        pq.asset_as_band, pq.unscale, pq.bidx.is_empty(), read_names,
+        names,
+        &band_counts,
+        &sample_types,
+        &options,
+        pq.expr_raw.clone(),
+        rewritten,
+        pq.asset_as_band,
+        pq.unscale,
+        pq.bidx.is_empty(),
+        read_names,
     )?;
     pq.expr_raw = plan.expr_raw;
-    if plan.band_math_type.is_some() { pq.band_math_type = plan.band_math_type; }
+    if plan.band_math_type.is_some() {
+        pq.band_math_type = plan.band_math_type;
+    }
     match plan.query_edit {
         tile_helpers::AssetQueryEdit::Keep => {}
         tile_helpers::AssetQueryEdit::ReplaceGlobalBands(bidx) => pq.bidx = bidx,
@@ -89,17 +134,30 @@ pub(in crate::http) fn expand_stac_asset_bidx<A: StacAssetLike>(
             pq.bidx.clear();
         }
     }
-    let Some(slots) = plan.expanded_slots else { return Ok((cogs, None)); };
-    let (expanded_cogs, slot_bands): (Vec<_>, Vec<_>) = slots.into_iter().map(|(i, b)| (cogs[i].clone(), b)).unzip();
+    let Some(slots) = plan.expanded_slots else {
+        return Ok((cogs, None));
+    };
+    let (expanded_cogs, slot_bands): (Vec<_>, Vec<_>) =
+        slots.into_iter().map(|(i, b)| (cogs[i].clone(), b)).unzip();
     Ok((expanded_cogs, Some(slot_bands)))
 }
 
-pub(in crate::http) fn resolve_bbox_dst_crs(pq: &ParsedQuery) -> Option<(cogzilla_tiler::CrsModel, u16)> {
-    pq.dst_crs.clone().or_else(|| pq.coord_crs.clone().zip(pq.coord_crs_epsg))
+pub(in crate::http) fn resolve_bbox_dst_crs(
+    pq: &ParsedQuery,
+) -> Option<(cogzilla_tiler::CrsModel, u16)> {
+    pq.dst_crs
+        .clone()
+        .or_else(|| pq.coord_crs.clone().zip(pq.coord_crs_epsg))
 }
 
-pub(in crate::http) fn stac_asset_selected_bands<'a>(pq: &'a ParsedQuery, asset_name: &str) -> Option<&'a [u16]> {
-    pq.asset_bidx.iter().find(|(n, _)| n == asset_name).map(|(_, bands)| bands.as_slice())
+pub(in crate::http) fn stac_asset_selected_bands<'a>(
+    pq: &'a ParsedQuery,
+    asset_name: &str,
+) -> Option<&'a [u16]> {
+    pq.asset_bidx
+        .iter()
+        .find(|(n, _)| n == asset_name)
+        .map(|(_, bands)| bands.as_slice())
 }
 
 pub(in crate::http) type ParsedDimsAndExt<'a> = (Option<(u32, u32)>, Option<&'a str>);
@@ -110,7 +168,8 @@ pub(in crate::http) fn parse_dims_and_ext<'a>(
 ) -> Result<ParsedDimsAndExt<'a>, TilerError> {
     match dims_ext_opt {
         Some(de) => {
-            let (w, h, e) = parse_wxh_ext(de).map_err(|err| TilerError::BadRequest(err.to_string()))?;
+            let (w, h, e) =
+                parse_wxh_ext(de).map_err(|err| TilerError::BadRequest(err.to_string()))?;
             Ok((Some((w, h)), e))
         }
         None => Ok((None, fallback_ext)),
@@ -167,11 +226,22 @@ pub(super) fn primary_query_dims_with_ortho(
     }
 }
 
-pub(super) fn primary_resample(engine: &TileEngine, pq: &ParsedQuery, asset: &StacRasterAsset, dst_epsg: u16) -> ResampleMode {
-    match asset { StacRasterAsset::Cog(cog) => resolve_resample(Some(engine), pq, Some(cog), dst_epsg), StacRasterAsset::Zarr(_) => pq.resample }
+pub(super) fn primary_resample(
+    engine: &TileEngine,
+    pq: &ParsedQuery,
+    asset: &StacRasterAsset,
+    dst_epsg: u16,
+) -> ResampleMode {
+    match asset {
+        StacRasterAsset::Cog(cog) => resolve_resample(Some(engine), pq, Some(cog), dst_epsg),
+        StacRasterAsset::Zarr(_) => pq.resample,
+    }
 }
 
-pub(super) fn target_grid_asset<'a>(assets: &'a [StacRasterAsset], style: &RenderStyle) -> &'a StacRasterAsset {
+pub(super) fn target_grid_asset<'a>(
+    assets: &'a [StacRasterAsset],
+    style: &RenderStyle,
+) -> &'a StacRasterAsset {
     &assets[target_grid_asset_index(assets.len(), style)]
 }
 
@@ -190,22 +260,33 @@ pub(super) async fn build_resolved_style_for_assets(
 }
 
 pub(super) fn asset_info_json(
-    engine: &TileEngine, asset: &StacRasterAsset, bounds_crs: Option<&(cogzilla_tiler::CrsModel, u16)>, ortho: &cogzilla_tiler::ortho::OrthoOptions,
+    engine: &TileEngine,
+    asset: &StacRasterAsset,
+    bounds_crs: Option<&(cogzilla_tiler::CrsModel, u16)>,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, TilerError> {
     let (mut info, wgs84, native) = match asset {
         StacRasterAsset::Cog(cog) => {
             let native = if bounds_crs.is_some() && cog.index.full_res().gcp_poly.is_none() {
-                Some(dataset_native_crs_and_bounds_with_ortho(engine, cog, ortho)?)
+                Some(dataset_native_crs_and_bounds_with_ortho(
+                    engine, cog, ortho,
+                )?)
             } else {
                 None
             };
             (
                 build_cog_info_with_ortho(&engine.tiler, cog, ortho)?,
-                CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(cog)).info_with_ortho(ortho)?.bounds_wgs84,
+                CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(cog))
+                    .info_with_ortho(ortho)?
+                    .bounds_wgs84,
                 native,
             )
         }
-        StacRasterAsset::Zarr(z) => (crate::http::zarr::build_zarr_asset_info_value(z), z.wgs84_bounds, None),
+        StacRasterAsset::Zarr(z) => (
+            crate::http::zarr::build_zarr_asset_info_value(z),
+            z.wgs84_bounds,
+            None,
+        ),
     };
     if bounds_crs.is_some() {
         let native_ref = native.as_ref().map(|(c, e, b)| (c, *e, *b));
@@ -214,72 +295,150 @@ pub(super) fn asset_info_json(
     Ok(info)
 }
 
-pub(super) type PreResolvedStacEpochAssets<'a> =
-    (&'a [StacRasterAsset], &'a [usize], &'a [usize], EpochFootprintMode);
+pub(super) type PreResolvedStacEpochAssets<'a> = (
+    &'a [StacRasterAsset],
+    &'a [usize],
+    &'a [usize],
+    EpochFootprintMode,
+);
 
 pub(super) async fn compute_epochs_wgs84_bounds(
-    engine: &TileEngine, items: &[Arc<StacItem>],
-    pre_resolved: Option<PreResolvedStacEpochAssets<'_>>, pq: &ParsedQuery,
+    engine: &TileEngine,
+    items: &[Arc<StacItem>],
+    pre_resolved: Option<PreResolvedStacEpochAssets<'_>>,
+    pq: &ParsedQuery,
 ) -> Result<[f64; 4], TilerError> {
     let ortho = pq.ortho_options();
     let specs = crate::stac::asset_specs(&pq.asset_entries);
     compute_epochs_wgs84_bounds_native(
-        &engine.tiler, items, pre_resolved, &pq.assets, &specs, &pq.asset_bidx_by_name,
-        pq.expr_raw.as_deref(), &pq.bidx, &ortho,
+        &engine.tiler,
+        items,
+        pre_resolved,
+        &pq.assets,
+        &specs,
+        &pq.asset_bidx_by_name,
+        pq.expr_raw.as_deref(),
+        &pq.bidx,
+        &ortho,
         |item, names| async move {
             let slot_opts = stac_zarr_slot_opts(pq, &names);
             let (_, resolved, _) = resolve_stac_assets_poly(
-                engine, &item, &names, &slot_opts, None, &pq.stac_zarr_open_opts(None, false),
-            ).await?;
+                engine,
+                &item,
+                &names,
+                &slot_opts,
+                None,
+                &pq.stac_zarr_open_opts(None, false),
+            )
+            .await?;
             Ok(resolved.as_polymorphic())
         },
-    ).await
+    )
+    .await
 }
 
 pub(super) fn check_epochs_intersect_wgs84(
-    engine: &TileEngine, items: &[Arc<StacItem>], assets: &[StacRasterAsset],
-    slot_epochs: &[usize], referenced_epochs: &[usize], footprint_mode: EpochFootprintMode, query_wgs: [f64; 4],
+    engine: &TileEngine,
+    items: &[Arc<StacItem>],
+    assets: &[StacRasterAsset],
+    slot_epochs: &[usize],
+    referenced_epochs: &[usize],
+    footprint_mode: EpochFootprintMode,
+    query_wgs: [f64; 4],
 ) -> Result<(), TilerError> {
-    if items.len() <= 1 { return Ok(()); }
+    if items.len() <= 1 {
+        return Ok(());
+    }
     let ortho = cogzilla_tiler::ortho::OrthoOptions::default();
-    let bounds: Vec<_> = assets.iter().map(|a| a.wgs84_bounds_with_ortho(&engine.tiler, &ortho).ok()).collect();
-    check_epoch_bounds_overlap(&bounds, slot_epochs, referenced_epochs, footprint_mode, query_wgs)
+    let bounds: Vec<_> = assets
+        .iter()
+        .map(|a| a.wgs84_bounds_with_ortho(&engine.tiler, &ortho).ok())
+        .collect();
+    check_epoch_bounds_overlap(
+        &bounds,
+        slot_epochs,
+        referenced_epochs,
+        footprint_mode,
+        query_wgs,
+    )
 }
 
 async fn open_multi_epoch_raw(
-    engine: &TileEngine, items: Vec<Arc<StacItem>>, plan: crate::stac::MultiEpochPlan,
-    pq: &ParsedQuery, nodata: Option<f64>, require_pinned: bool,
+    engine: &TileEngine,
+    items: Vec<Arc<StacItem>>,
+    plan: crate::stac::MultiEpochPlan,
+    pq: &ParsedQuery,
+    nodata: Option<f64>,
+    require_pinned: bool,
 ) -> Result<ResolvedMultiEpoch, TilerError> {
     let resolved = crate::stac::open_multi_epoch_assets(
-        engine, &items, &plan, &pq.stac_zarr_open_opts(nodata, require_pinned),
-    ).await?;
-    Ok(ResolvedMultiEpoch { items, resolved, plan })
+        engine,
+        &items,
+        &plan,
+        &pq.stac_zarr_open_opts(nodata, require_pinned),
+    )
+    .await?;
+    Ok(ResolvedMultiEpoch {
+        items,
+        resolved,
+        plan,
+    })
 }
 
 pub(super) fn apply_epoch_selection(pq: &mut ParsedQuery, expanded: &ResolvedStacExpanded) {
     pq.expr_raw = expanded.rewritten_expr.clone();
     pq.asset_exprs.clear();
     pq.asset_bidx.clear();
-    if expanded.clears_global_bidx() { pq.bidx.clear(); }
+    if expanded.clears_global_bidx() {
+        pq.bidx.clear();
+    }
 }
 
 fn expand_raw_stac_for_render(
-    raw: ResolvedStacRaw, pq: &mut ParsedQuery, route_mode: StacRouteMode<'_>,
+    raw: ResolvedStacRaw,
+    pq: &mut ParsedQuery,
+    route_mode: StacRouteMode<'_>,
 ) -> Result<ResolvedStacExpanded, TilerError> {
     match raw {
-        ResolvedStacRaw::Single { item, names, resolved, rewritten_expr } => {
-            let rewritten_expr = if route_mode.is_pgstac_item() { pq.expr_raw.clone() } else { rewritten_expr };
+        ResolvedStacRaw::Single {
+            item,
+            names,
+            resolved,
+            rewritten_expr,
+        } => {
+            let rewritten_expr = if route_mode.is_pgstac_item() {
+                pq.expr_raw.clone()
+            } else {
+                rewritten_expr
+            };
             let selection_opts = stac_entry_options(pq, &names);
-            let (assets, slot_bands) = expand_stac_asset_bidx(pq, &names, resolved.as_polymorphic(), rewritten_expr, !route_mode.is_pgstac_item())?;
+            let (assets, slot_bands) = expand_stac_asset_bidx(
+                pq,
+                &names,
+                resolved.as_polymorphic(),
+                rewritten_expr,
+                !route_mode.is_pgstac_item(),
+            )?;
             let slot_epochs = vec![1usize; assets.len()];
             Ok(ResolvedStacExpanded {
-                items: vec![item], names, assets, slot_bands, slot_epochs,
-                referenced_epochs: vec![1], footprint_mode: EpochFootprintMode::Union,
-                slot_descriptions: None, selection_opts, rewritten_expr: pq.expr_raw.clone(),
+                items: vec![item],
+                names,
+                assets,
+                slot_bands,
+                slot_epochs,
+                referenced_epochs: vec![1],
+                footprint_mode: EpochFootprintMode::Union,
+                slot_descriptions: None,
+                selection_opts,
+                rewritten_expr: pq.expr_raw.clone(),
             })
         }
         ResolvedStacRaw::Multi(multi) => {
-            let expanded = cogzilla_tiler::stac::route_ops::finalize_multi_epoch_render(multi, pq.expr_raw.as_deref(), pq.asset_as_band)?;
+            let expanded = cogzilla_tiler::stac::route_ops::finalize_multi_epoch_render(
+                multi,
+                pq.expr_raw.as_deref(),
+                pq.asset_as_band,
+            )?;
             apply_epoch_selection(pq, &expanded);
             Ok(expanded)
         }
@@ -287,20 +446,35 @@ fn expand_raw_stac_for_render(
 }
 
 pub(super) async fn resolve_stac_epochs_raw_from_items(
-    engine: &TileEngine, items: Vec<Arc<crate::stac::StacItem>>, pq: &ParsedQuery,
-    expr_raw: Option<&str>, nodata: Option<f64>, require_pinned: bool,
+    engine: &TileEngine,
+    items: Vec<Arc<crate::stac::StacItem>>,
+    pq: &ParsedQuery,
+    expr_raw: Option<&str>,
+    nodata: Option<f64>,
+    require_pinned: bool,
 ) -> Result<ResolvedStacRaw, TilerError> {
     cogzilla_tiler::stac::route_ops::resolve_epoch_assets(
-        &engine.tiler, &engine.store, items, &pq.assets,
-        pq.stac_zarr_open_opts(nodata, require_pinned).to_tiler_opts(&[], expr_raw),
-        |names| stac_zarr_slot_opts(pq, names), || crate::stac::asset_specs(&pq.asset_entries),
-        &pq.asset_bidx_by_name, &pq.bidx,
-    ).await
+        &engine.tiler,
+        &engine.store,
+        items,
+        &pq.assets,
+        pq.stac_zarr_open_opts(nodata, require_pinned)
+            .to_tiler_opts(&[], expr_raw),
+        |names| stac_zarr_slot_opts(pq, names),
+        || crate::stac::asset_specs(&pq.asset_entries),
+        &pq.asset_bidx_by_name,
+        &pq.bidx,
+    )
+    .await
 }
 
 pub(super) async fn resolve_stac_epochs_raw(
-    engine: &TileEngine, stac_source: &StacSource, pq: &ParsedQuery,
-    expr_raw: Option<&str>, nodata: Option<f64>, require_pinned: bool,
+    engine: &TileEngine,
+    stac_source: &StacSource,
+    pq: &ParsedQuery,
+    expr_raw: Option<&str>,
+    nodata: Option<f64>,
+    require_pinned: bool,
 ) -> Result<ResolvedStacRaw, TilerError> {
     let items = stac_source.load_epochs(engine).await?;
     resolve_stac_epochs_raw_from_items(engine, items, pq, expr_raw, nodata, require_pinned).await
@@ -398,27 +572,53 @@ pub(super) async fn open_stac_tile_plan_for_render(
                 &pq.stac_zarr_open_opts(pq.nodata, require_pinned),
             )
             .await?;
-            ResolvedStacRaw::Single { item, names, resolved, rewritten_expr }
+            ResolvedStacRaw::Single {
+                item,
+                names,
+                resolved,
+                rewritten_expr,
+            }
         }
         Err(items) => {
             let Some(multi_plan) = plan.multi_epoch_plan else {
-                return Err(TilerError::BadRequest("internal error: multi-epoch plan missing".into()));
+                return Err(TilerError::BadRequest(
+                    "internal error: multi-epoch plan missing".into(),
+                ));
             };
-            ResolvedStacRaw::Multi(open_multi_epoch_raw(engine, items, multi_plan, pq, pq.nodata, require_pinned).await?)
+            ResolvedStacRaw::Multi(
+                open_multi_epoch_raw(engine, items, multi_plan, pq, pq.nodata, require_pinned)
+                    .await?,
+            )
         }
     };
     expand_raw_stac_for_render(raw, pq, route_mode)
 }
 
 pub(in crate::http) async fn resolve_stac_epochs_for_render_items(
-    engine: &TileEngine, items: Vec<Arc<crate::stac::StacItem>>, pq: &mut ParsedQuery, route_mode: StacRouteMode<'_>, require_pinned: bool,
+    engine: &TileEngine,
+    items: Vec<Arc<crate::stac::StacItem>>,
+    pq: &mut ParsedQuery,
+    route_mode: StacRouteMode<'_>,
+    require_pinned: bool,
 ) -> Result<ResolvedStacExpanded, TilerError> {
-    let raw = resolve_stac_epochs_raw_from_items(engine, items, pq, pq.expr_raw.as_deref(), pq.nodata, require_pinned).await?;
+    let raw = resolve_stac_epochs_raw_from_items(
+        engine,
+        items,
+        pq,
+        pq.expr_raw.as_deref(),
+        pq.nodata,
+        require_pinned,
+    )
+    .await?;
     expand_raw_stac_for_render(raw, pq, route_mode)
 }
 
 pub(in crate::http) async fn resolve_stac_epochs_for_render(
-    engine: &TileEngine, stac_source: &StacSource, pq: &mut ParsedQuery, route_mode: StacRouteMode<'_>, require_pinned: bool,
+    engine: &TileEngine,
+    stac_source: &StacSource,
+    pq: &mut ParsedQuery,
+    route_mode: StacRouteMode<'_>,
+    require_pinned: bool,
 ) -> Result<ResolvedStacExpanded, TilerError> {
     let items = stac_source.load_epochs(engine).await?;
     resolve_stac_epochs_for_render_items(engine, items, pq, route_mode, require_pinned).await

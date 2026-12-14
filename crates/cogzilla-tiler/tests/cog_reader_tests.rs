@@ -6,31 +6,32 @@
 use std::sync::Arc;
 
 use cogzilla_io::MemoryByteStore;
-use cogzilla_tiff::fixture::GeoTiffBuilder;
-#[cfg(feature = "writer")]
-use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
-#[cfg(feature = "expr-vm")]
-use cogzilla_tiler::ExprProgram;
 use cogzilla_kernel::{
-    ColormapName, DemAlgorithm, OpennessKind, OutputFormat, ResampleMode,
-    SpeckleAlgorithm,
+    ColormapName, DemAlgorithm, OpennessKind, OutputFormat, ResampleMode, SpeckleAlgorithm,
 };
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
-use cogzilla_tms::GeoBox;
+use cogzilla_tiff::fixture::GeoTiffBuilder;
+#[cfg(feature = "writer")]
+use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 #[cfg(feature = "zonal")]
 use cogzilla_tiler::DatasetStatsOpts;
+#[cfg(feature = "expr-vm")]
+use cogzilla_tiler::ExprProgram;
 use cogzilla_tiler::{
     ALGORITHMS, AlgorithmId, AlgorithmKind, BandSelection, CogReader, ContourExtractSpec,
-    DatasetReader, DemParams, PointOpts, RasterPlanes, RasterStorage, ReadOpts,
-    RenderPlan, RenderStyle, TilerContext, TilerOutputFormat, VectorExtractMode, resolve_dem_spec,
+    DatasetReader, DemParams, PointOpts, RasterPlanes, RasterStorage, ReadOpts, RenderPlan,
+    RenderStyle, TilerContext, TilerOutputFormat, VectorExtractMode, resolve_dem_spec,
 };
+use cogzilla_tms::GeoBox;
 
 /// Synthesize a 3-band 32×32 Float32 GeoTIFF in WGS84 (`[-10, 40, -9, 41]`) in memory.
 fn make_synthetic_3band_cog_bytes() -> Vec<u8> {
     GeoTiffBuilder::new(32, 32)
         .bounds([-10.0, 40.0, -9.0, 41.0])
-        .build_f32_fn(3, |b, x, y| (b as f32) * 100.0 + (x as f32) * 2.0 + (y as f32) * 3.0 + 10.0)
+        .build_f32_fn(3, |b, x, y| {
+            (b as f32) * 100.0 + (x as f32) * 2.0 + (y as f32) * 3.0 + 10.0
+        })
 }
 
 #[tokio::test]
@@ -288,12 +289,18 @@ async fn cog_reader_render_formats_dem_sar_vector_point_and_typed_stats() {
     assert_eq!(&sar.bytes[..4], b"\x89PNG");
 
     // 8. Point query
-    let pt = reader.point(-9.5, 40.5, &PointOpts::default()).await.unwrap();
+    let pt = reader
+        .point(-9.5, 40.5, &PointOpts::default())
+        .await
+        .unwrap();
     assert_eq!(pt.values.len(), 3);
     assert!(pt.values[0].is_some());
 
     // 9. Typed DatasetStatistics
-    let stats = reader.statistics(&DatasetStatsOpts::default()).await.unwrap();
+    let stats = reader
+        .statistics(&DatasetStatsOpts::default())
+        .await
+        .unwrap();
     assert_eq!(stats.bands.len(), 3);
     assert!(stats.bands.contains_key("b1"));
     let json = stats.to_json();
@@ -311,7 +318,10 @@ fn canonical_dem_decision_table_matches_all_algorithms_848() {
         let resolved = resolve_dem_spec(def.id, &default_p);
         if def.kind == AlgorithmKind::Dem {
             let (alg, defs) = resolved.unwrap_or_else(|| {
-                panic!("DEM algorithm {:?} ({}) missing from resolve_dem_spec", def.id, def.name)
+                panic!(
+                    "DEM algorithm {:?} ({}) missing from resolve_dem_spec",
+                    def.id, def.name
+                )
             });
             dem_count += 1;
             match def.id {

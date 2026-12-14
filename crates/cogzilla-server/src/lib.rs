@@ -26,18 +26,18 @@
 pub mod http_server;
 
 pub use cogzilla_api::{
-    AimdLimiter, AimdPermit, AimdSnapshot, BakeRequest, RenderStyle, CachedTile, CatalogQuery, CatalogScene,
-    CliOverrides, Config, ConfigSource, ConfigWarning, EngineBootConfig, TilerError, EngineStats,
-    InMemoryCatalog, MosaicJsonCatalog, SceneCatalog, SceneEntry, TileCache, TileEngine,
-    TileRequest, aimd, api, bake_cog_pmtiles, boot_engine, config, engine, handle_bytes_request, handle_request,
-    is_binary_content_type, load_catalog_json_file, load_catalog_json_str, openapi, stac, stats,
-    tile_cache, tile_to_quadkey, wgs84_bbox_to_3857,
+    AimdLimiter, AimdPermit, AimdSnapshot, BakeRequest, CachedTile, CatalogQuery, CatalogScene,
+    CliOverrides, Config, ConfigSource, ConfigWarning, EngineBootConfig, EngineStats,
+    InMemoryCatalog, MosaicJsonCatalog, RenderStyle, SceneCatalog, SceneEntry, TileCache,
+    TileEngine, TileRequest, TilerError, aimd, api, bake_cog_pmtiles, boot_engine, config, engine,
+    handle_bytes_request, handle_request, is_binary_content_type, load_catalog_json_file,
+    load_catalog_json_str, openapi, stac, stats, tile_cache, tile_to_quadkey, wgs84_bbox_to_3857,
 };
 pub use http_server::{serve, serve_listener, serve_listener_with_shutdown};
 
 pub mod http {
-    pub use cogzilla_api::http::*;
     pub use crate::http_server::{serve, serve_listener, serve_listener_with_shutdown};
+    pub use cogzilla_api::http::*;
 }
 
 #[cfg(test)]

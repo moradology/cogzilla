@@ -66,7 +66,11 @@ fn tile_bbox(tile: TileCoord) -> [f64; 4] {
 fn build_in_memory_fixture(scene_count: usize) -> (InMemoryCatalog, [f64; 4], [f64; 4]) {
     let mut entries = Vec::with_capacity(scene_count);
     // 4 overlapping scenes covering tile (z=10, x=512, y=512)
-    let hot_tile = tile_bbox(TileCoord { z: 10, x: 512, y: 512 });
+    let hot_tile = tile_bbox(TileCoord {
+        z: 10,
+        x: 512,
+        y: 512,
+    });
     for p in 0..4 {
         entries.push(SceneEntry {
             uri: format!(
@@ -90,9 +94,7 @@ fn build_in_memory_fixture(scene_count: usize) -> (InMemoryCatalog, [f64; 4], [f
         let x0 = -ORIGIN_SHIFT * 0.5 + gx as f64 * step;
         let y0 = -ORIGIN_SHIFT * 0.5 + gy as f64 * step;
         entries.push(SceneEntry {
-            uri: format!(
-                "s3://sentinel-cogs/sentinel-s2-l2a-cogs/world/scene_{i:06}/B04.tif"
-            ),
+            uri: format!("s3://sentinel-cogs/sentinel-s2-l2a-cogs/world/scene_{i:06}/B04.tif"),
             bbox_3857: [x0, y0, x0 + step * 0.8, y0 + step * 0.8],
             priority: i as i64,
         });
@@ -101,7 +103,11 @@ fn build_in_memory_fixture(scene_count: usize) -> (InMemoryCatalog, [f64; 4], [f
     (InMemoryCatalog::new(entries), hot_tile, miss_tile)
 }
 
-fn build_mosaicjson_fixture(qz: u8, grid_dim: u32, scenes_per_tile: usize) -> (MosaicJsonCatalog, [f64; 4], [f64; 4], [f64; 4]) {
+fn build_mosaicjson_fixture(
+    qz: u8,
+    grid_dim: u32,
+    scenes_per_tile: usize,
+) -> (MosaicJsonCatalog, [f64; 4], [f64; 4], [f64; 4]) {
     let mut tiles_map = serde_json::Map::with_capacity((grid_dim * grid_dim) as usize);
     let base_x = 100u32;
     let base_y = 100u32;
@@ -142,7 +148,11 @@ fn build_mosaicjson_fixture(qz: u8, grid_dim: u32, scenes_per_tile: usize) -> (M
         y: base_y / 4,
     });
     // Miss tile outside indexed region
-    let miss_tile = tile_bbox(TileCoord { z: qz + 2, x: 0, y: 0 });
+    let miss_tile = tile_bbox(TileCoord {
+        z: qz + 2,
+        x: 0,
+        y: 0,
+    });
     (catalog, single_tile, multi_tile, miss_tile)
 }
 
@@ -175,7 +185,10 @@ fn in_memory_catalog_hot_query_allocations_and_interning() {
     );
     // Verify Arc<str> interning (identical pointers across queries — zero String clones).
     for (a, b) in first.iter().zip(second.iter()) {
-        assert!(Arc::ptr_eq(&a[0], &b[0]), "expected interned Arc<str> pointer equality");
+        assert!(
+            Arc::ptr_eq(&a[0], &b[0]),
+            "expected interned Arc<str> pointer equality"
+        );
     }
 
     // 2. Miss query: 0 allocations!
@@ -249,7 +262,10 @@ fn mosaicjson_catalog_hot_query_allocations_and_interning() {
         "MosaicJsonCatalog single-quadkey lookup_scene_uris_3857 should do exactly 1 allocation, got {allocs_single}"
     );
     for (a, b) in first.iter().zip(second.iter()) {
-        assert!(Arc::ptr_eq(&a[0], &b[0]), "expected interned Arc<str> pointer equality");
+        assert!(
+            Arc::ptr_eq(&a[0], &b[0]),
+            "expected interned Arc<str> pointer equality"
+        );
     }
 
     // 2. Single-quadkey miss: 0 allocations!
@@ -334,7 +350,10 @@ fn edge_cases_small_hits_spill_and_large_uri_pool_and_zoomed_out_order() {
     let zoomed_out = poll_once(mj.lookup_scene_uris_3857(&world_q)).unwrap();
     let got: Vec<&str> = zoomed_out.iter().filter_map(SceneUris::first_str).collect();
     let expected: Vec<&str> = expected_qks.iter().map(|(_, u)| u.as_str()).collect();
-    assert_eq!(got, expected, "zoomed-out Morton order must match lexicographical quadkey order");
+    assert_eq!(
+        got, expected,
+        "zoomed-out Morton order must match lexicographical quadkey order"
+    );
 
     // 3. CatalogLookup & SceneUris API helpers.
     let ready = CatalogLookup::ok(42usize);
@@ -347,7 +366,8 @@ fn edge_cases_small_hits_spill_and_large_uri_pool_and_zoomed_out_order() {
     assert_eq!(single.len(), 1);
     assert_eq!(single.to_strings(), vec!["s3://a.tif"]);
 
-    let multi = SceneUris::from_vec(vec![Arc::from("s3://a.tif"), Arc::from("s3://b.tif")]).unwrap();
+    let multi =
+        SceneUris::from_vec(vec![Arc::from("s3://a.tif"), Arc::from("s3://b.tif")]).unwrap();
     assert!(matches!(multi, SceneUris::Multi(_)));
     assert_eq!(multi.len(), 2);
     assert_eq!(multi.to_strings(), vec!["s3://a.tif", "s3://b.tif"]);

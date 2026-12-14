@@ -143,7 +143,9 @@ fn square_mask(west: f64, south: f64, east: f64, north: f64) -> PolygonMask {
             [west, south]
         ]]
     });
-    PolygonMask::from_geojson(&gj).expect("valid polygon mask").0
+    PolygonMask::from_geojson(&gj)
+        .expect("valid polygon mask")
+        .0
 }
 
 #[test]
@@ -166,7 +168,10 @@ fn cache_key_for_windows_formats_and_caps_at_64_urls() {
     let key_alt = cache_key_for_windows(
         "tile:z0",
         &[w1, w2_alt],
-        &[vec!["mem://bitemp/u0.tif".into()], vec!["mem://bitemp/v0.tif".into()]],
+        &[
+            vec!["mem://bitemp/u0.tif".into()],
+            vec!["mem://bitemp/v0.tif".into()],
+        ],
     );
     assert_ne!(key, key_alt);
 }
@@ -179,13 +184,15 @@ fn check_windows_availability_intersection_and_union() {
     let all_empty: Vec<Vec<String>> = vec![vec![], vec![]];
 
     // Intersection requires every referenced epoch to have scenes.
-    assert!(check_windows_availability(
-        &both_present,
-        &[1, 2],
-        EpochFootprintMode::Intersection,
-        empty_err,
-    )
-    .is_ok());
+    assert!(
+        check_windows_availability(
+            &both_present,
+            &[1, 2],
+            EpochFootprintMode::Intersection,
+            empty_err,
+        )
+        .is_ok()
+    );
     assert!(matches!(
         check_windows_availability(
             &second_empty,
@@ -196,13 +203,15 @@ fn check_windows_availability_intersection_and_union() {
         Err(TilerError::NotFound(_))
     ));
     // Unreferenced empty epoch does not fail Intersection.
-    assert!(check_windows_availability(
-        &second_empty,
-        &[1],
-        EpochFootprintMode::Intersection,
-        empty_err,
-    )
-    .is_ok());
+    assert!(
+        check_windows_availability(
+            &second_empty,
+            &[1],
+            EpochFootprintMode::Intersection,
+            empty_err,
+        )
+        .is_ok()
+    );
     // Out-of-bounds epoch index fails Intersection.
     assert!(matches!(
         check_windows_availability(
@@ -215,13 +224,10 @@ fn check_windows_availability_intersection_and_union() {
     ));
 
     // Union succeeds as long as at least one referenced epoch has scenes.
-    assert!(check_windows_availability(
-        &second_empty,
-        &[1, 2],
-        EpochFootprintMode::Union,
-        empty_err,
-    )
-    .is_ok());
+    assert!(
+        check_windows_availability(&second_empty, &[1, 2], EpochFootprintMode::Union, empty_err,)
+            .is_ok()
+    );
     assert!(matches!(
         check_windows_availability(&all_empty, &[1, 2], EpochFootprintMode::Union, empty_err),
         Err(TilerError::NotFound(_))
@@ -272,16 +278,9 @@ fn compute_temporal_feature_stats_computes_exact_zonal_values() {
     };
     // Only supply one description so band 2 exercises the fallback `b2` description.
     let descs = vec!["t2_b1 - t1_b1".to_string()];
-    let stats = compute_temporal_feature_stats(
-        &sel,
-        &descs,
-        2,
-        2,
-        bbox,
-        &mask,
-        &StatsOptions::default(),
-    )
-    .unwrap();
+    let stats =
+        compute_temporal_feature_stats(&sel, &descs, 2, 2, bbox, &mask, &StatsOptions::default())
+            .unwrap();
     assert_eq!(stats["b1"]["min"].as_f64().unwrap(), 10.0);
     assert_eq!(stats["b1"]["max"].as_f64().unwrap(), 40.0);
     assert!((stats["b1"]["mean"].as_f64().unwrap() - 25.0).abs() < 1e-6);
@@ -319,8 +318,14 @@ async fn query_catalog_windows_forwards_grid_only_for_first_and_propagates_error
 
     let recorded = cat.recorded_grids();
     assert_eq!(recorded.len(), 2);
-    assert!(recorded[0].is_some(), "Selection::First should receive SampleGrid");
-    assert!(recorded[1].is_none(), "Selection::Mean should not receive SampleGrid");
+    assert!(
+        recorded[0].is_some(),
+        "Selection::First should receive SampleGrid"
+    );
+    assert!(
+        recorded[1].is_none(),
+        "Selection::Mean should not receive SampleGrid"
+    );
 
     // Catalog without datetime support wraps CatalogError::BadRequest as TilerError::Catalog.
     let err = query_catalog_windows(&UnsupportedDatetimeCatalog, &windows, bbox_3857, grid)
@@ -367,20 +372,9 @@ async fn prepare_temporal_tile_plan_validates_inputs_and_resolves_3857_and_4326(
     assert!(matches!(err, TilerError::BadRequest(_)));
 
     // Unknown TMS -> NotFound
-    let err = prepare_temporal_tile_plan(
-        &cat,
-        &windows,
-        &[],
-        "NoSuchTms",
-        0,
-        0,
-        0,
-        None,
-        256,
-        0.0,
-    )
-    .await
-    .unwrap_err();
+    let err = prepare_temporal_tile_plan(&cat, &windows, &[], "NoSuchTms", 0, 0, 0, None, 256, 0.0)
+        .await
+        .unwrap_err();
     assert!(matches!(err, TilerError::NotFound(_)));
 
     // Out-of-range tile coordinate -> NotFound
@@ -418,7 +412,10 @@ async fn prepare_temporal_tile_plan_validates_inputs_and_resolves_3857_and_4326(
     assert_eq!(plan.dst_epsg, 3857);
     assert_eq!(plan.out_dim, 520);
     assert_eq!(plan.window_urls.len(), 2);
-    assert_eq!(plan.all_urls, vec!["mem://bitemp/plan_t1.tif", "mem://bitemp/plan_t2.tif"]);
+    assert_eq!(
+        plan.all_urls,
+        vec!["mem://bitemp/plan_t1.tif", "mem://bitemp/plan_t2.tif"]
+    );
 
     // Scale outside 1..=4 falls back to tile_size.
     let plan_fallback = prepare_temporal_tile_plan(
@@ -465,24 +462,65 @@ async fn temporal_change_retains_uint32_low_bit_and_ignores_physical_alpha() {
     let store = MemoryByteStore::new();
     let builder = || GeoTiffBuilder::new(1, 1).bounds(bbox);
     for (uri, value) in [("mem://t1", 16_777_216.0), ("mem://t2", 16_777_217.0)] {
-        store.insert(uri, builder().build_typed_f64(cogzilla_raster::SampleType::Uint32, 1, &[value]));
+        store.insert(
+            uri,
+            builder().build_typed_f64(cogzilla_raster::SampleType::Uint32, 1, &[value]),
+        );
     }
     for (uri, pixel) in [("mem://gray1", [10, 255, 1]), ("mem://gray2", [20, 255, 9])] {
-        store.insert(uri, builder().photometric(GeoTiffPhotometric::MinIsBlack).extra_samples(&[2, 0])
-            .build_raw(3, GeoTiffSample::U8, GeoTiffLayout::Chunky, |buf| buf.extend_from_slice(&pixel)));
+        store.insert(
+            uri,
+            builder()
+                .photometric(GeoTiffPhotometric::MinIsBlack)
+                .extra_samples(&[2, 0])
+                .build_raw(3, GeoTiffSample::U8, GeoTiffLayout::Chunky, |buf| {
+                    buf.extend_from_slice(&pixel)
+                }),
+        );
     }
     let ctx = TilerContext::new(store, 1 << 20);
-    let windows = [make_window("2024-01", Selection::First), make_window("2024-02", Selection::First),
-        make_window("2024-03", Selection::LastBandHigh)];
-    let urls = [vec!["mem://t1".into()], vec!["mem://t2".into()], vec!["mem://gray1".into(), "mem://gray2".into()]];
-    let comp = composite_temporal_windows_raster(&ctx, &make_default_opts("t2_b1-t1_b1;t3_b1"), &windows,
-        &urls, bbox, &CrsModel::WGS84, 1, 1, None, || TilerError::Empty,
-        |_| ResampleMode::Nearest, |_, _| {}).await.unwrap();
+    let windows = [
+        make_window("2024-01", Selection::First),
+        make_window("2024-02", Selection::First),
+        make_window("2024-03", Selection::LastBandHigh),
+    ];
+    let urls = [
+        vec!["mem://t1".into()],
+        vec!["mem://t2".into()],
+        vec!["mem://gray1".into(), "mem://gray2".into()],
+    ];
+    let comp = composite_temporal_windows_raster(
+        &ctx,
+        &make_default_opts("t2_b1-t1_b1;t3_b1"),
+        &windows,
+        &urls,
+        bbox,
+        &CrsModel::WGS84,
+        1,
+        1,
+        None,
+        || TilerError::Empty,
+        |_| ResampleMode::Nearest,
+        |_, _| {},
+    )
+    .await
+    .unwrap();
     assert_eq!(comp.selected.values, [1.0, 20.0]);
 
     let cog = ctx.open_cog("mem://gray1").await.unwrap();
-    let mut style = RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [255.0; 3] };
-    super::super::fold::promote_by_last_band_style(&mut style, Selection::LastBandHigh, true, false, false, &[cog]);
+    let mut style = RenderStyle::Rgb {
+        bands_1based: [1, 2, 3],
+        rescale_min: [0.0; 3],
+        rescale_max: [255.0; 3],
+    };
+    super::super::fold::promote_by_last_band_style(
+        &mut style,
+        Selection::LastBandHigh,
+        true,
+        false,
+        false,
+        &[cog],
+    );
     assert_eq!(style.direct_band_indices(), Some([1, 3].as_slice()));
 }
 
@@ -523,7 +561,10 @@ async fn composite_temporal_windows_raster_two_window_diff_and_multipart_expr() 
     assert_eq!(comp.selected.bands, 2);
     assert_eq!(comp.selected.values.len(), 2 * 16);
     assert_eq!(comp.expr_descs, vec!["t2_b1 - t1_b1", "t2_b1 + t1_b1"]);
-    assert_eq!(comp.used_assets, vec![format!("t1:{u1}"), format!("t2:{u2}")]);
+    assert_eq!(
+        comp.used_assets,
+        vec![format!("t1:{u1}"), format!("t2:{u2}")]
+    );
 
     for &v in &comp.selected.values[..16] {
         assert!((v - 75.0).abs() < 1e-4, "expected 75.0, got {v}");
@@ -543,18 +584,34 @@ async fn bitemporal_evaluation_peak_and_retry() {
     for (window, value) in urls.iter().zip([30.0, 105.0]) {
         store.insert(&window[0], make_const_wgs84_cog(4, 4, bbox, &[value], None));
     }
-    let windows = [make_window("2024-01", Selection::First), make_window("2024-07", Selection::First)];
+    let windows = [
+        make_window("2024-01", Selection::First),
+        make_window("2024-07", Selection::First),
+    ];
     let opts = make_default_opts("t1_b1;t2_b1;t2_b1-t1_b1");
     let run = async |ctx: &TilerContext<_>| {
         composite_temporal_windows_raster(
-            ctx, &opts, &windows, &urls, bbox, &CrsModel::WGS84, 4, 4, None,
-            || TilerError::Empty, |_| ResampleMode::Nearest, |_, _| {},
-        ).await
+            ctx,
+            &opts,
+            &windows,
+            &urls,
+            bbox,
+            &CrsModel::WGS84,
+            4,
+            4,
+            None,
+            || TilerError::Empty,
+            |_| ResampleMode::Nearest,
+            |_, _| {},
+        )
+        .await
     };
     // Both f64 windows coexist with three f32 outputs during evaluation.
     let peak = 16 * (2 * 8 + 3 * 4);
-    let context = |limit| TilerContext::new(store.clone(), 1024 * 1024)
-        .with_working_mem(Arc::new(WorkingMemoryBudget::new(limit)));
+    let context = |limit| {
+        TilerContext::new(store.clone(), 1024 * 1024)
+            .with_working_mem(Arc::new(WorkingMemoryBudget::new(limit)))
+    };
     let tight = context(peak - 1);
     let err = run(&tight).await.unwrap_err();
     assert!(matches!(err, TilerError::Work(WorkError::TooLarge { needed, .. }) if needed == peak));
@@ -571,8 +628,13 @@ async fn bitemporal_evaluation_peak_and_retry() {
 
     let retry = run(&ctx).await.unwrap();
     assert_eq!(ctx.working_mem.snapshot().live_bytes, 0);
-    assert!(retry.selected.values.iter().map(|v| v.to_bits())
-        .eq(control.selected.values.iter().map(|v| v.to_bits())));
+    assert!(
+        retry.selected.values.iter().map(|v| v.to_bits()).eq(control
+            .selected
+            .values
+            .iter()
+            .map(|v| v.to_bits()))
+    );
 }
 
 #[tokio::test]
@@ -588,8 +650,14 @@ async fn composite_temporal_windows_raster_mean_and_quality_high_selection() {
     store.insert(u1b, make_const_wgs84_cog(4, 4, bbox, &[30.0, 60.0], None));
     // Window 2 (QualityHigh with `b2 - b1`):
     // u2_low: score = 50 - 40 = 10; u2_high: score = 200 - 50 = 150 -> picks u2_high (b1=50)
-    store.insert(u2_low, make_const_wgs84_cog(4, 4, bbox, &[40.0, 50.0], None));
-    store.insert(u2_high, make_const_wgs84_cog(4, 4, bbox, &[50.0, 200.0], None));
+    store.insert(
+        u2_low,
+        make_const_wgs84_cog(4, 4, bbox, &[40.0, 50.0], None),
+    );
+    store.insert(
+        u2_high,
+        make_const_wgs84_cog(4, 4, bbox, &[50.0, 200.0], None),
+    );
     let ctx = TilerContext::new(store, 16 * 1024 * 1024);
 
     let windows = vec![
@@ -793,29 +861,34 @@ async fn composite_temporal_windows_raster_validation_and_error_handling() {
     .await
     .expect("missing scene should be skipped when fallback succeeds");
     assert!((comp.selected.values[0] - 10.0).abs() < 1e-4);
-    assert_eq!(comp.failed_assets, vec!["t1:mem://bitemp/does_not_exist.tif"]);
+    assert_eq!(
+        comp.failed_assets,
+        vec!["t1:mem://bitemp/does_not_exist.tif"]
+    );
 
     // 6. All scenes in a window fail to open -> surfaces error.
     let urls_all_missing = vec![
         vec!["mem://bitemp/does_not_exist.tif".into()],
         vec![u2.to_string()],
     ];
-    assert!(composite_temporal_windows_raster(
-        &ctx,
-        &opts_plain,
-        &windows_first,
-        &urls_all_missing,
-        bbox,
-        &CrsModel::WGS84,
-        4,
-        4,
-        None,
-        || TilerError::NotFound("empty".into()),
-        |_| ResampleMode::Nearest,
-        |_, _| {},
-    )
-    .await
-    .is_err());
+    assert!(
+        composite_temporal_windows_raster(
+            &ctx,
+            &opts_plain,
+            &windows_first,
+            &urls_all_missing,
+            bbox,
+            &CrsModel::WGS84,
+            4,
+            4,
+            None,
+            || TilerError::NotFound("empty".into()),
+            |_| ResampleMode::Nearest,
+            |_, _| {},
+        )
+        .await
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -921,35 +994,72 @@ fn f64_le_bytes(vals: &[f64]) -> Vec<u8> {
 fn raster_window_acc_admission_and_independent_limits() {
     let pixels = 2;
     let two_scene_held = Fold::<f64>::held_bytes(Selection::Median, 2, 2, pixels);
-    let limits = WindowByteLimits { working: 1024 * 1024, held: two_scene_held };
+    let limits = WindowByteLimits {
+        working: 1024 * 1024,
+        held: two_scene_held,
+    };
     let mut acc = RasterWindowAcc::new(Selection::Median, None, pixels, limits);
     let mut used = Vec::new();
 
     let s1 = f64_le_bytes(&[1.0, 2.0, 3.0, 4.0]); // 2 bands x 2 px
     let wrong_w = f64_le_bytes(&[9.0, 9.0]); // 1 band x 2 px
-    assert!(!acc.push(&s1, 0.0, false).unwrap().record(&mut used, 0, "s1"));
-    assert!(!acc.push(&wrong_w, 0.0, false).unwrap().record(&mut used, 0, "s_bad"));
-    assert!(!acc.push(&s1, 0.0, false).unwrap().record(&mut used, 0, "s2"));
-    assert!(matches!(acc.push(&s1, 0.0, false), Err(TilerError::BadRequest(_))));
+    assert!(
+        !acc.push(&s1, 0.0, false)
+            .unwrap()
+            .record(&mut used, 0, "s1")
+    );
+    assert!(
+        !acc.push(&wrong_w, 0.0, false)
+            .unwrap()
+            .record(&mut used, 0, "s_bad")
+    );
+    assert!(
+        !acc.push(&s1, 0.0, false)
+            .unwrap()
+            .record(&mut used, 0, "s2")
+    );
+    assert!(matches!(
+        acc.push(&s1, 0.0, false),
+        Err(TilerError::BadRequest(_))
+    ));
     assert_eq!(used, vec!["t1:s1", "t1:s2"]);
 
-    let tight_work = WindowByteLimits { working: 0, held: 1024 * 1024 };
+    let tight_work = WindowByteLimits {
+        working: 0,
+        held: 1024 * 1024,
+    };
     let acc_pre = RasterWindowAcc::new(Selection::Mean, None, pixels, tight_work);
-    assert!(matches!(acc_pre.check_planned_bands(2), Err(TilerError::BadRequest(_))));
+    assert!(matches!(
+        acc_pre.check_planned_bands(2),
+        Err(TilerError::BadRequest(_))
+    ));
 }
 
 #[test]
 fn temporal_window_missing_leading_epoch_infers_output_width() {
     // Raster: t1 empty, t2 LastBandHigh on 3 raw bands -> 2 output bands.
-    let limits = WindowByteLimits { working: 1024 * 1024, held: 1024 * 1024 };
+    let limits = WindowByteLimits {
+        working: 1024 * 1024,
+        held: 1024 * 1024,
+    };
     let mut r_acc = RasterWindowAcc::new(Selection::LastBandHigh, None, 1, limits);
-    r_acc.push(&f64_le_bytes(&[10.0, 20.0, 5.0]), 0.0, false).unwrap();
-    r_acc.push(&f64_le_bytes(&[30.0, 40.0, 9.0]), 0.0, false).unwrap();
+    r_acc
+        .push(&f64_le_bytes(&[10.0, 20.0, 5.0]), 0.0, false)
+        .unwrap();
+    r_acc
+        .push(&f64_le_bytes(&[30.0, 40.0, 9.0]), 0.0, false)
+        .unwrap();
     let t2_sel = r_acc.finish().expect("t2 finished");
     assert_eq!(t2_sel.bands, 2);
 
     let (sel, _) = eval_temporal_window_planes(
-        vec![None, Some(Selected { bands: t2_sel.bands, values: t2_sel.values.clone() })],
+        vec![
+            None,
+            Some(Selected {
+                bands: t2_sel.bands,
+                values: t2_sel.values.clone(),
+            }),
+        ],
         1,
         "where(isfinite(t1_b2), t1_b2, t2_b2); t2_b1",
         None,
@@ -1011,15 +1121,24 @@ fn scene_error_tracker_temporal_window_precedence() {
 
     // Unreadable scene + OOB observation still returns recorded error (!rendered_any).
     let mut t1 = SceneErrorTracker::default();
-    t1.record_open_error(&bad, TilerError::NotFound("404".into()), true, false).unwrap();
-    assert!(t1.observe_render::<()>(Err(TilerError::NotFound("oob".into())), &oob, true).unwrap().is_none());
+    t1.record_open_error(&bad, TilerError::NotFound("404".into()), true, false)
+        .unwrap();
+    assert!(
+        t1.observe_render::<()>(Err(TilerError::NotFound("oob".into())), &oob, true)
+            .unwrap()
+            .is_none()
+    );
     let mut failed = Vec::new();
-    assert!(matches!(t1.finish_temporal_window(1, &mut failed), Err(TilerError::NotFound(_))));
+    assert!(matches!(
+        t1.finish_temporal_window(1, &mut failed),
+        Err(TilerError::NotFound(_))
+    ));
     assert!(failed.is_empty());
 
     // Unreadable scene + successful render commits window and prefixes failed label.
     let mut t2 = SceneErrorTracker::default();
-    t2.record_open_error(&bad, TilerError::NotFound("404".into()), true, false).unwrap();
+    t2.record_open_error(&bad, TilerError::NotFound("404".into()), true, false)
+        .unwrap();
     assert!(t2.observe_render(Ok(()), &ok, true).unwrap().is_some());
     t2.finish_temporal_window(1, &mut failed).unwrap();
     assert_eq!(failed, vec!["t2:bad.tif"]);

@@ -1,8 +1,8 @@
 use super::{StacRouteMode, stats_input};
 use crate::engine::TileEngine;
-use cogzilla_tiler::TilerError;
 use crate::http::query::ParsedQuery;
 use crate::stac::StacSource;
+use cogzilla_tiler::TilerError;
 use cogzilla_tiler::stac::statistics::StatsRoute;
 use hyper::{Method, Request};
 use std::sync::Arc;
@@ -19,9 +19,12 @@ where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
 {
-    let (ndjson, body_bytes) = crate::http::statistics::prepare_statistics_request(method, &pq, req).await?;
+    let (ndjson, body_bytes) =
+        crate::http::statistics::prepare_statistics_request(method, &pq, req).await?;
 
-    let plan = Arc::new(stats_input::resolve(engine, stac_source, route_mode, pq, StatsRoute::Polygon).await?);
+    let plan = Arc::new(
+        stats_input::resolve(engine, stac_source, route_mode, pq, StatsRoute::Polygon).await?,
+    );
     let compute_plan = Arc::clone(&plan);
     let pq = plan.query();
     let tiler = Arc::clone(&engine.tiler);

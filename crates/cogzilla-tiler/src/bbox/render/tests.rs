@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
-use cogzilla_io::MemoryByteStore;
 #[cfg(feature = "expr-vm")]
 use crate::ExprProgram;
+use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::{
-    ColormapName, DemAlgorithm, LuptonParams, OutputFormat, PansharpenParams,
-    ResampleMode, SpeckleAlgorithm, SpectralExpr,
+    ColormapName, DemAlgorithm, LuptonParams, OutputFormat, PansharpenParams, ResampleMode,
+    SpeckleAlgorithm, SpectralExpr,
 };
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{ComplexMode, SampleType};
@@ -85,8 +85,15 @@ fn validate_and_collect_planar_bands_covers_all_styles_dedup_and_bounds() {
         rescale: (0.0, 1.0),
         colormap: ColormapName::Grayscale,
     };
-    assert!(validate_and_collect_planar_bands(&single, 3, false).unwrap().is_empty());
-    assert_eq!(validate_and_collect_planar_bands(&single, 3, true).unwrap(), vec![1]);
+    assert!(
+        validate_and_collect_planar_bands(&single, 3, false)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        validate_and_collect_planar_bands(&single, 3, true).unwrap(),
+        vec![1]
+    );
 
     // Out-of-range: 0 and > max_bands
     let band0 = RenderStyle::SingleBand {
@@ -109,21 +116,30 @@ fn validate_and_collect_planar_bands_covers_all_styles_dedup_and_bounds() {
         rescale_min: [0.0; 3],
         rescale_max: [1.0; 3],
     };
-    assert_eq!(validate_and_collect_planar_bands(&rgb, 4, true).unwrap(), vec![2, 0]);
+    assert_eq!(
+        validate_and_collect_planar_bands(&rgb, 4, true).unwrap(),
+        vec![2, 0]
+    );
 
     // LuptonRgb, SarRgb, Complex, ComplexCoherence
     let lupton = RenderStyle::LuptonRgb {
         bands_1based: [1, 2, 3],
         params: LuptonParams::default(),
     };
-    assert_eq!(validate_and_collect_planar_bands(&lupton, 3, true).unwrap(), vec![0, 1, 2]);
+    assert_eq!(
+        validate_and_collect_planar_bands(&lupton, 3, true).unwrap(),
+        vec![0, 1, 2]
+    );
 
     let sar = RenderStyle::SarRgb {
         bands_1based: [2, 1],
         rescale_min: [0.0; 3],
         rescale_max: [1.0; 3],
     };
-    assert_eq!(validate_and_collect_planar_bands(&sar, 2, true).unwrap(), vec![1, 0]);
+    assert_eq!(
+        validate_and_collect_planar_bands(&sar, 2, true).unwrap(),
+        vec![1, 0]
+    );
 
     let complex = RenderStyle::Complex {
         band_1based: 1,
@@ -131,7 +147,10 @@ fn validate_and_collect_planar_bands_covers_all_styles_dedup_and_bounds() {
         rescale: (0.0, 1.0),
         colormap: ColormapName::Grayscale,
     };
-    assert_eq!(validate_and_collect_planar_bands(&complex, 2, true).unwrap(), vec![0]);
+    assert_eq!(
+        validate_and_collect_planar_bands(&complex, 2, true).unwrap(),
+        vec![0]
+    );
 
     let coh = RenderStyle::ComplexCoherence {
         bands_1based: [1, 2],
@@ -139,7 +158,10 @@ fn validate_and_collect_planar_bands_covers_all_styles_dedup_and_bounds() {
         rescale: (0.0, 1.0),
         colormap: ColormapName::Grayscale,
     };
-    assert_eq!(validate_and_collect_planar_bands(&coh, 2, true).unwrap(), vec![0, 1]);
+    assert_eq!(
+        validate_and_collect_planar_bands(&coh, 2, true).unwrap(),
+        vec![0, 1]
+    );
 
     // Spectral checks only required_bands (NDVI needs 2, trailing 0s ignored)
     let spec = RenderStyle::Spectral {
@@ -148,7 +170,10 @@ fn validate_and_collect_planar_bands_covers_all_styles_dedup_and_bounds() {
         rescale: (-1.0, 1.0),
         colormap: ColormapName::Grayscale,
     };
-    assert_eq!(validate_and_collect_planar_bands(&spec, 4, true).unwrap(), vec![3, 1]);
+    assert_eq!(
+        validate_and_collect_planar_bands(&spec, 4, true).unwrap(),
+        vec![3, 1]
+    );
 
     // Pansharpen checks only ..band_count (trailing 0 ignored)
     let pan = RenderStyle::Pansharpen {
@@ -172,7 +197,10 @@ fn validate_and_collect_planar_bands_covers_all_styles_dedup_and_bounds() {
         colormap: ColormapName::Grayscale,
         math: None,
     };
-    assert_eq!(validate_and_collect_planar_bands(&dem_nomath, 3, true).unwrap(), vec![1]);
+    assert_eq!(
+        validate_and_collect_planar_bands(&dem_nomath, 3, true).unwrap(),
+        vec![1]
+    );
 
     let dem_math = RenderStyle::Dem {
         band_1based: 99, // ignored when math is Some
@@ -181,7 +209,10 @@ fn validate_and_collect_planar_bands_covers_all_styles_dedup_and_bounds() {
         colormap: ColormapName::Grayscale,
         math: Some(ExprProgram::compile("b1 + b3").unwrap()),
     };
-    assert_eq!(validate_and_collect_planar_bands(&dem_math, 3, true).unwrap(), vec![0, 2]);
+    assert_eq!(
+        validate_and_collect_planar_bands(&dem_math, 3, true).unwrap(),
+        vec![0, 2]
+    );
 
     let terrain_math = RenderStyle::Terrain {
         band_1based: 99,
@@ -201,7 +232,10 @@ fn validate_and_collect_planar_bands_covers_all_styles_dedup_and_bounds() {
         rescale: (0.0, 1.0),
         colormap: ColormapName::Grayscale,
     };
-    assert_eq!(validate_and_collect_planar_bands(&evm, 3, true).unwrap(), vec![0, 2]);
+    assert_eq!(
+        validate_and_collect_planar_bands(&evm, 3, true).unwrap(),
+        vec![0, 2]
+    );
 
     let ergb = RenderStyle::ExprRgb {
         progs: [
@@ -212,7 +246,10 @@ fn validate_and_collect_planar_bands_covers_all_styles_dedup_and_bounds() {
         rescale_min: [0.0; 3],
         rescale_max: [1.0; 3],
     };
-    assert_eq!(validate_and_collect_planar_bands(&ergb, 3, true).unwrap(), vec![0, 1, 2]);
+    assert_eq!(
+        validate_and_collect_planar_bands(&ergb, 3, true).unwrap(),
+        vec![0, 1, 2]
+    );
 
     let emulti = RenderStyle::ExprMulti {
         progs: vec![
@@ -220,12 +257,18 @@ fn validate_and_collect_planar_bands_covers_all_styles_dedup_and_bounds() {
             ExprProgram::compile("b4").unwrap(),
         ],
     };
-    assert_eq!(validate_and_collect_planar_bands(&emulti, 4, true).unwrap(), vec![1, 3]);
+    assert_eq!(
+        validate_and_collect_planar_bands(&emulti, 4, true).unwrap(),
+        vec![1, 3]
+    );
 
     let multi = RenderStyle::MultiBand {
         bands_1based: vec![3, 1, 3],
     };
-    assert_eq!(validate_and_collect_planar_bands(&multi, 3, true).unwrap(), vec![2, 0]);
+    assert_eq!(
+        validate_and_collect_planar_bands(&multi, 3, true).unwrap(),
+        vec![2, 0]
+    );
 
     let speckle = RenderStyle::Speckle {
         bands_1based: vec![2, 1],
@@ -239,7 +282,10 @@ fn validate_and_collect_planar_bands_covers_all_styles_dedup_and_bounds() {
         rescale_max: [1.0; 3],
         colormap: ColormapName::Grayscale,
     };
-    assert_eq!(validate_and_collect_planar_bands(&speckle, 2, true).unwrap(), vec![1, 0]);
+    assert_eq!(
+        validate_and_collect_planar_bands(&speckle, 2, true).unwrap(),
+        vec![1, 0]
+    );
 
     // Vector with and without math
     let spec = ContourExtractSpec {
@@ -257,7 +303,10 @@ fn validate_and_collect_planar_bands_covers_all_styles_dedup_and_bounds() {
         mvt_buffer: 64,
         corner_lattice: false,
     };
-    assert_eq!(validate_and_collect_planar_bands(&vec_nomath, 3, true).unwrap(), vec![1]);
+    assert_eq!(
+        validate_and_collect_planar_bands(&vec_nomath, 3, true).unwrap(),
+        vec![1]
+    );
 
     let vec_math = RenderStyle::Vector {
         band_1based: 99,
@@ -268,7 +317,10 @@ fn validate_and_collect_planar_bands_covers_all_styles_dedup_and_bounds() {
         mvt_buffer: 64,
         corner_lattice: false,
     };
-    assert_eq!(validate_and_collect_planar_bands(&vec_math, 3, true).unwrap(), vec![0, 1]);
+    assert_eq!(
+        validate_and_collect_planar_bands(&vec_math, 3, true).unwrap(),
+        vec![0, 1]
+    );
 }
 
 #[tokio::test]
@@ -276,7 +328,10 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
     let store = MemoryByteStore::new();
     let vals: Vec<f32> = (0..16).map(|i| i as f32 * 10.0).collect();
     let uri = "mem://bbox_render_single_4326.tif";
-    store.insert(uri, make_f32_cog_bytes(4, 4, [0.0, 0.0, 4.0, 4.0], 4326, &vals));
+    store.insert(
+        uri,
+        make_f32_cog_bytes(4, 4, [0.0, 0.0, 4.0, 4.0], 4326, &vals),
+    );
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let cog = ctx.open_cog(uri).await.unwrap();
     let cogs = vec![Arc::clone(&cog)];
@@ -320,7 +375,10 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
     let BboxRenderOutput::Bytes(bytes, receipt) = out else {
         panic!("expected Bytes output");
     };
-    assert!(matches!(receipt.to_render_path(), RenderPath::FusedCpu | RenderPath::Gpu));
+    assert!(matches!(
+        receipt.to_render_path(),
+        RenderPath::FusedCpu | RenderPath::Gpu
+    ));
     assert_eq!(bytes_to_f32s(&bytes), vals);
 
     // 2. Npy (without and with return_mask)
@@ -339,8 +397,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
         None,
     )
     .await
-    .unwrap()
-    else {
+    .unwrap() else {
         panic!("expected Bytes");
     };
     assert!(npy0.starts_with(b"\x93NUMPY"));
@@ -360,8 +417,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
         None,
     )
     .await
-    .unwrap()
-    else {
+    .unwrap() else {
         panic!("expected Bytes");
     };
     assert!(npy1.starts_with(b"\x93NUMPY"));
@@ -383,11 +439,13 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
         None,
     )
     .await
-    .unwrap()
-    else {
+    .unwrap() else {
         panic!("expected Bytes");
     };
-    assert!(matches!(receipt_rgba.to_render_path(), RenderPath::FusedCpu | RenderPath::Gpu));
+    assert!(matches!(
+        receipt_rgba.to_render_path(),
+        RenderPath::FusedCpu | RenderPath::Gpu
+    ));
     assert_eq!(rgba.len(), 16 * 4);
     assert_eq!(&rgba[0..4], &[0, 0, 0, 255]);
     assert_eq!(&rgba[15 * 4..16 * 4], &[255, 255, 255, 255]);
@@ -460,8 +518,7 @@ async fn render_bbox_with_geom_zero_band_expr_skips_tile_fetch() {
         None,
     )
     .await
-    .unwrap()
-    else {
+    .unwrap() else {
         panic!("expected Bytes");
     };
     assert_eq!(bytes_to_f32s(&bytes), vec![42.0; 16]);
@@ -525,8 +582,7 @@ async fn render_bbox_with_geom_multi_cog_rgb_raw_and_rgba() {
         None,
     )
     .await
-    .unwrap()
-    else {
+    .unwrap() else {
         panic!("expected Bytes");
     };
     let f32s = bytes_to_f32s(&raw);
@@ -550,8 +606,7 @@ async fn render_bbox_with_geom_multi_cog_rgb_raw_and_rgba() {
         None,
     )
     .await
-    .unwrap()
-    else {
+    .unwrap() else {
         panic!("expected Bytes");
     };
     assert_eq!(&rgba[0..4], &[255, 128, 64, 255]);
@@ -612,8 +667,7 @@ async fn render_bbox_with_geom_native_preview_and_3857_ground_meters_scale() {
         None,
     )
     .await
-    .unwrap()
-    else {
+    .unwrap() else {
         panic!("expected Bytes");
     };
     assert_eq!(bytes_to_f32s(&b1).len(), 16);
@@ -635,8 +689,7 @@ async fn render_bbox_with_geom_native_preview_and_3857_ground_meters_scale() {
         None,
     )
     .await
-    .unwrap()
-    else {
+    .unwrap() else {
         panic!("expected Bytes");
     };
     assert_eq!(bytes_to_f32s(&b2).len(), 16);
@@ -656,15 +709,15 @@ async fn render_bbox_with_geom_native_preview_and_3857_ground_meters_scale() {
         None,
     )
     .await
-    .unwrap()
-    else {
+    .unwrap() else {
         panic!("expected Bytes");
     };
     assert_eq!(bytes_to_f32s(&b3).len(), 16);
 }
 
 #[tokio::test]
-async fn geographic_dem_slope_and_hillshade_scale_degrees_to_meters_while_3857_stays_projected_1823() {
+async fn geographic_dem_slope_and_hillshade_scale_degrees_to_meters_while_3857_stays_projected_1823()
+ {
     let store = MemoryByteStore::new();
     let src_w = 64usize;
     let src_h = 64usize;
@@ -784,13 +837,10 @@ async fn geographic_dem_slope_and_hillshade_scale_degrees_to_meters_while_3857_s
     );
 
     // 3. North-facing geographic plane at 60°N -> ~26.565° (proves separate X cos(lat) and Y scaling)
-    let bytes_north = crate::bbox::core::render_same_grid_bbox_with_ortho(
-        &ctx,
-        &[cog_north],
-        &req_east,
-    )
-    .await
-    .unwrap();
+    let bytes_north =
+        crate::bbox::core::render_same_grid_bbox_with_ortho(&ctx, &[cog_north], &req_east)
+            .await
+            .unwrap();
     let vals_north = bytes_to_f32s(&bytes_north);
     let mid_north = vals_north[(out_h as usize / 2) * out_w as usize + (out_w as usize / 2)];
     assert!(
@@ -816,13 +866,9 @@ async fn geographic_dem_slope_and_hillshade_scale_degrees_to_meters_while_3857_s
         style: &hs_style,
         ..req_east
     };
-    let bytes_hs = crate::bbox::core::render_same_grid_bbox_with_ortho(
-        &ctx,
-        &[cog_east],
-        &req_hs,
-    )
-    .await
-    .unwrap();
+    let bytes_hs = crate::bbox::core::render_same_grid_bbox_with_ortho(&ctx, &[cog_east], &req_hs)
+        .await
+        .unwrap();
     let vals_hs = bytes_to_f32s(&bytes_hs);
     let mid_hs = vals_hs[(out_h as usize / 2) * out_w as usize + (out_w as usize / 2)];
     let dz_per_px = (0.5 * ((req_bbox[2] - req_bbox[0]) / out_w as f64) * 111_320.0 * cos60) as f32;
@@ -844,13 +890,10 @@ async fn geographic_dem_slope_and_hillshade_scale_degrees_to_meters_while_3857_s
         native_preview: false,
         ..req_east
     };
-    let bytes_3857 = crate::bbox::core::render_same_grid_bbox_with_ortho(
-        &ctx,
-        &[cog_3857],
-        &req_3857,
-    )
-    .await
-    .unwrap();
+    let bytes_3857 =
+        crate::bbox::core::render_same_grid_bbox_with_ortho(&ctx, &[cog_3857], &req_3857)
+            .await
+            .unwrap();
     let vals_3857 = bytes_to_f32s(&bytes_3857);
     let mid_3857 = vals_3857[(out_h as usize / 2) * out_w as usize + (out_w as usize / 2)];
     assert!(

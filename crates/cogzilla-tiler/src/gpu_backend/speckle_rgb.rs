@@ -38,7 +38,12 @@ impl GpuBackend {
         pixel_mult: usize,
         readback_bpp: usize,
         active: usize,
-    ) -> Option<(Arc<cogzilla_gpu::GpuMultiBandSlab>, OwnedCoordPlan, usize, usize)> {
+    ) -> Option<(
+        Arc<cogzilla_gpu::GpuMultiBandSlab>,
+        OwnedCoordPlan,
+        usize,
+        usize,
+    )> {
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             return None;
@@ -137,7 +142,8 @@ impl GpuBackend {
         out: StyledOutput<'_>,
         active: usize,
     ) -> Option<(CoalescedJob, GpuPixelOutput, usize, usize)> {
-        let out_kind = styled_pixel_output_for_lut(out.style.format, out.return_mask, false, out.rgb_lut)?;
+        let out_kind =
+            styled_pixel_output_for_lut(out.style.format, out.return_mask, false, out.rgb_lut)?;
         let bpp = match out_kind {
             GpuPixelOutput::IndexedU8 => 1,
             GpuPixelOutput::Rgba8 => 4,
@@ -360,7 +366,11 @@ impl GpuBackend {
                 mode: gpu_mode,
                 rescale_min,
                 rescale_max,
-                nodata_fill: [srcs[0].nodata_fill(), srcs[1].nodata_fill(), srcs[2].nodata_fill()],
+                nodata_fill: [
+                    srcs[0].nodata_fill(),
+                    srcs[1].nodata_fill(),
+                    srcs[2].nodata_fill(),
+                ],
                 formula: gpu_formula,
                 lupton: lupton_pair,
                 output: CoalescedOutput::Rgba8,
@@ -396,7 +406,11 @@ impl GpuBackend {
                 mode: gpu_mode,
                 rescale_min: params.minimum,
                 rescale_max: [0.0; 3],
-                nodata_fill: [srcs[0].nodata_fill(), srcs[1].nodata_fill(), srcs[2].nodata_fill()],
+                nodata_fill: [
+                    srcs[0].nodata_fill(),
+                    srcs[1].nodata_fill(),
+                    srcs[2].nodata_fill(),
+                ],
                 formula: NO_FORMULA,
                 lupton: Some([params.q, params.stretch]),
                 output: CoalescedOutput::RawF32,
@@ -434,7 +448,9 @@ impl GpuBackend {
         };
 
         let (active, _guard) = self.enter_in_flight();
-        let warm_ms = req.ms_cache_key.and_then(|k| self.multi_slab_cache.get(&k.raw));
+        let warm_ms = req
+            .ms_cache_key
+            .and_then(|k| self.multi_slab_cache.get(&k.raw));
         let pan_key = source_slab_key(
             req.pan_cog_id,
             req.pan_ifd_idx,
@@ -459,13 +475,16 @@ impl GpuBackend {
         } else {
             dst_w * dst_h * 4
         };
-        if !self.decide_at_load(active, GateRequest {
-            op: GpuOp::Pansharpen,
-            dst_pixels: dst_w * dst_h,
-            upload_bytes: ms_upload + pan_upload + ms_coord_bytes + pan_coord_bytes,
-            readback_bytes,
-            batch_size: active.min(IN_FLIGHT_UNIT),
-        }) {
+        if !self.decide_at_load(
+            active,
+            GateRequest {
+                op: GpuOp::Pansharpen,
+                dst_pixels: dst_w * dst_h,
+                upload_bytes: ms_upload + pan_upload + ms_coord_bytes + pan_coord_bytes,
+                readback_bytes,
+                batch_size: active.min(IN_FLIGHT_UNIT),
+            },
+        ) {
             return None;
         }
 
@@ -518,24 +537,27 @@ impl GpuBackend {
         };
         let (active, _guard) = self.enter_in_flight();
         let readback_bytes = if is_float { npix * 12 } else { npix * 4 };
-        if !self.decide_at_load(active, GateRequest {
-            op: GpuOp::Rgb(GpuColormapMode::Bilinear),
-            dst_pixels: npix,
-            upload_bytes: npix * 12 + (req.w + req.h) * 4,
-            readback_bytes,
-            batch_size: active.min(IN_FLIGHT_UNIT),
-        }) {
+        if !self.decide_at_load(
+            active,
+            GateRequest {
+                op: GpuOp::Rgb(GpuColormapMode::Bilinear),
+                dst_pixels: npix,
+                upload_bytes: npix * 12 + (req.w + req.h) * 4,
+                readback_bytes,
+                batch_size: active.min(IN_FLIGHT_UNIT),
+            },
+        ) {
             return None;
         }
-        let slab = Arc::new(self.map_gpu_result(
-            cogzilla_gpu::GpuMultiBandSlab::upload_bands(
+        let slab = Arc::new(
+            self.map_gpu_result(cogzilla_gpu::GpuMultiBandSlab::upload_bands(
                 &self.ctx.device,
                 &req.planes,
                 req.w as u32,
                 req.h as u32,
                 req.w as u32,
-            ),
-        )?);
+            ))?,
+        );
         let plan = OwnedCoordPlan::Separable1D {
             u: (0..req.w).map(|x| x as f32).collect(),
             v: (0..req.h).map(|y| y as f32).collect(),
@@ -730,7 +752,13 @@ impl GpuBackend {
         .ok()?;
         let gpu_mode = eligible.mode?;
         let (slab, plan, _, _) = self.resolve_multiband_plan(
-            cache_key, coords, srcs, gpu_mode.to_policy_op(), nb, nb * 4, active,
+            cache_key,
+            coords,
+            srcs,
+            gpu_mode.to_policy_op(),
+            nb,
+            nb * 4,
+            active,
         )?;
         Some(CoalescedJob::MultiBandF32 {
             slab,
@@ -787,5 +815,4 @@ impl GpuBackend {
             .ok()
             .map(Bytes::from)
     }
-
 }

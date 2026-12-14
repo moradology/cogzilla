@@ -157,10 +157,7 @@ pub enum DemAlgorithm {
         z_factor: f32,
     },
     /// Four-azimuth aspect-weighted multidirectional hillshade (`225°`, `270°`, `315°`, `360°`) in `[0.0, 255.0]`.
-    MultidirectionalHillshade {
-        altitude_deg: f32,
-        z_factor: f32,
-    },
+    MultidirectionalHillshade { altitude_deg: f32, z_factor: f32 },
     /// Fused hypsometric colormapped elevation with OKLab lightness hillshade modulation (3-band RGBA8),
     /// optionally fused with ray-marched cast shadows and Sky-View Factor ambient occlusion.
     ShadedRelief {
@@ -179,10 +176,7 @@ pub enum DemAlgorithm {
     /// Compass aspect in degrees `[0.0, 360.0)` clockwise from North (`0=N, 90=E, 180=S, 270=W`).
     Aspect,
     /// Surface curvature (`mean`, `profile`, `planform`, `tangential`, `gaussian`) in `m^-1`.
-    Curvature {
-        kind: CurvatureKind,
-        z_factor: f32,
-    },
+    Curvature { kind: CurvatureKind, z_factor: f32 },
     /// Terrain Ruggedness Index (Riley 1999): `sqrt(sum_{i != c}(z_i - z_c)^2)` over 3x3 window.
     /// When `normalize` is true, divides by ground pixel size `dx` for zoom-invariant dimensionless relief.
     Tri { normalize: bool },
@@ -281,15 +275,13 @@ impl DemAlgorithm {
                 radius_m: Some(rm),
                 normalize,
             } => {
-                let resolved_radius = if rm.is_finite()
-                    && rm > 0.0
-                    && pixel_size_m.is_finite()
-                    && pixel_size_m > 0.0
-                {
-                    ((rm as f64) / pixel_size_m).round().clamp(1.0, 32.0) as u8
-                } else {
-                    radius.clamp(1, 32)
-                };
+                let resolved_radius =
+                    if rm.is_finite() && rm > 0.0 && pixel_size_m.is_finite() && pixel_size_m > 0.0
+                    {
+                        ((rm as f64) / pixel_size_m).round().clamp(1.0, 32.0) as u8
+                    } else {
+                        radius.clamp(1, 32)
+                    };
                 Self::Tpi {
                     radius: resolved_radius,
                     radius_m: None,
@@ -349,7 +341,10 @@ impl DemAlgorithm {
     #[inline(always)]
     pub const fn output_channels(self) -> usize {
         match self {
-            Self::Terrarium { .. } | Self::TerrainRgb { .. } | Self::Contours { .. } | Self::ShadedRelief { .. } => 3,
+            Self::Terrarium { .. }
+            | Self::TerrainRgb { .. }
+            | Self::Contours { .. }
+            | Self::ShadedRelief { .. } => 3,
             Self::Hillshade { .. }
             | Self::MultidirectionalHillshade { .. }
             | Self::Slope { .. }
@@ -396,8 +391,12 @@ impl DemAlgorithm {
             | Self::Shadows { .. }
             | Self::Tri { normalize: true }
             | Self::Roughness { normalize: true }
-            | Self::Tpi { normalize: true, .. }
-            | Self::Tpi { radius_m: Some(_), .. } => true,
+            | Self::Tpi {
+                normalize: true, ..
+            }
+            | Self::Tpi {
+                radius_m: Some(_), ..
+            } => true,
             Self::ShadedRelief {
                 cast_shadows,
                 ambient_svf,
@@ -458,8 +457,12 @@ impl DemAlgorithm {
     #[inline(always)]
     pub const fn without_nodata_height(self) -> Self {
         match self {
-            Self::Terrarium { .. } => Self::Terrarium { nodata_height: None },
-            Self::TerrainRgb { .. } => Self::TerrainRgb { nodata_height: None },
+            Self::Terrarium { .. } => Self::Terrarium {
+                nodata_height: None,
+            },
+            Self::TerrainRgb { .. } => Self::TerrainRgb {
+                nodata_height: None,
+            },
             other => other,
         }
     }
@@ -474,7 +477,10 @@ impl DemAlgorithm {
     /// evaluated via `dem_terrain_rgb` / `dem_terrain_rgb_f32` without a 3x3 stencil halo.
     #[inline(always)]
     pub const fn is_pointwise_terrain(self) -> bool {
-        matches!(self, Self::Terrarium { .. } | Self::TerrainRgb { .. } | Self::Contours { .. })
+        matches!(
+            self,
+            Self::Terrarium { .. } | Self::TerrainRgb { .. } | Self::Contours { .. }
+        )
     }
 }
 

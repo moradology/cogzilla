@@ -3,7 +3,10 @@ use crate::pgstac_http::query_params::ParamError;
 use std::collections::BTreeMap;
 
 fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
-    items.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
+    items
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect()
 }
 
 fn sample_record(metadata: Value) -> SearchRecord {
@@ -98,11 +101,19 @@ fn layer_queries_formats_defaults_with_and_without_adapt() {
     assert!(raw[0].1.contains("assets=red&assets=green"));
     assert!(raw[0].1.contains("asset_bidx=red%7C1"));
     assert!(raw[0].1.contains("rescale=0%2C255&rescale=0%2C100"));
-    assert!(raw[0].1.contains("colormap=%7B%221%22%3A+%5B255%2C+0%2C+0%2C+255%5D%7D"));
+    assert!(
+        raw[0]
+            .1
+            .contains("colormap=%7B%221%22%3A+%5B255%2C+0%2C+0%2C+255%5D%7D")
+    );
 
     let adapted = layer_queries(&meta, true);
     assert_eq!(adapted.len(), 1);
-    assert!(adapted[0].1.contains("assets=red%7Cbidx%3D1&assets=green%7Cexpression%3Db1%2A2"));
+    assert!(
+        adapted[0]
+            .1
+            .contains("assets=red%7Cbidx%3D1&assets=green%7Cexpression%3Db1%2A2")
+    );
     assert!(!adapted[0].1.contains("asset_bidx="));
     assert!(!adapted[0].1.contains("asset_expression="));
 }
@@ -121,14 +132,24 @@ fn register_info_and_list_links_structure() {
     assert_eq!(reg_arr[0]["rel"], "metadata");
     assert_eq!(reg_arr[3]["rel"], "wmts");
     // register_links uses adapt=false so asset_bidx stays separate
-    assert!(reg_arr[4]["href"].as_str().unwrap().contains("asset_bidx=red%7C1"));
+    assert!(
+        reg_arr[4]["href"]
+            .as_str()
+            .unwrap()
+            .contains("asset_bidx=red%7C1")
+    );
 
     let info = info_links("https://api.example.com", "/searches/abc123", &rec);
     let info_arr = info.as_array().unwrap();
     assert_eq!(info_arr.len(), 6);
     assert_eq!(info_arr[0]["rel"], "self");
     // info_links uses adapt=true so asset_bidx is merged into assets
-    assert!(info_arr[2]["href"].as_str().unwrap().contains("assets=red%7Cbidx%3D1"));
+    assert!(
+        info_arr[2]["href"]
+            .as_str()
+            .unwrap()
+            .contains("assets=red%7Cbidx%3D1")
+    );
     assert_eq!(info_arr[4]["rel"], "map");
     assert_eq!(info_arr[5]["rel"], "wmts");
 
@@ -138,20 +159,23 @@ fn register_info_and_list_links_structure() {
 
 #[test]
 fn split_register_body_validates_and_normalizes() {
+    assert_eq!(split_register_body(json!([1, 2])).unwrap_err().0, "");
     assert_eq!(
-        split_register_body(json!([1, 2])).unwrap_err().0,
-        ""
-    );
-    assert_eq!(
-        split_register_body(json!({"metadata": "nope"})).unwrap_err().0,
+        split_register_body(json!({"metadata": "nope"}))
+            .unwrap_err()
+            .0,
         "metadata"
     );
     assert_eq!(
-        split_register_body(json!({"bbox": [0, 0, 1, 1], "intersects": {}})).unwrap_err().0,
+        split_register_body(json!({"bbox": [0, 0, 1, 1], "intersects": {}}))
+            .unwrap_err()
+            .0,
         "intersects"
     );
     assert_eq!(
-        split_register_body(json!({"filter-lang": "cql2-text"})).unwrap_err().0,
+        split_register_body(json!({"filter-lang": "cql2-text"}))
+            .unwrap_err()
+            .0,
         "filter-lang"
     );
 
@@ -207,7 +231,10 @@ fn item_name_unknown_asset_and_bbox_polygon() {
         "'nir' is not valid, should be one of ['b2', 'b10', 'visual']"
     );
 
-    let no_col = MosaicItem { collection: None, ..item };
+    let no_col = MosaicItem {
+        collection: None,
+        ..item
+    };
     assert_eq!(item_name(&no_col), "scene1");
 
     let poly = bbox_polygon([-10.0, 20.0, 30.0, 40.0]);
@@ -246,7 +273,10 @@ fn collection_metadata_prefers_explicit_bbox_and_transforms_renders() {
     assert!(meta["defaults"].get("skip").is_none());
 
     let meta_default_bbox = collection_metadata("s2", &col, None);
-    assert_eq!(meta_default_bbox["bounds"], json!([-180.0, -90.0, 180.0, 90.0]));
+    assert_eq!(
+        meta_default_bbox["bounds"],
+        json!([-180.0, -90.0, 180.0, 90.0])
+    );
 }
 
 #[test]
@@ -273,7 +303,10 @@ fn tile_limits_and_bounding_box_handle_normal_antimeridian_and_fallback_zoom() {
     let wmq = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
     let trans = pgstac_tile_matrix_set_limits(wmq, 24, 26, [0.0, 0.0, 1.0, 1.0]);
     assert_eq!(trans.len(), 3);
-    assert_eq!((&trans[0]["tileMatrix"], &trans[2]["tileMatrix"]), (&json!("24"), &json!("26")));
+    assert_eq!(
+        (&trans[0]["tileMatrix"], &trans[2]["tileMatrix"]),
+        (&json!("24"), &json!("26"))
+    );
     let clamped = pgstac_tile_matrix_set_limits(wmq, 30, 35, [0.0, 0.0, 1.0, 1.0]);
     assert_eq!(clamped.len(), 1);
     assert_eq!(clamped[0]["tileMatrix"], "30");
@@ -375,20 +408,54 @@ fn build_collection_search_parses_all_params_and_validates_errors() {
 
     // Error cases
     assert!(matches!(
-        build_collection_search("s2", &col, &pairs(&[("bbox", "1,2,3")]), ok_dt, cql_text, cql_json),
+        build_collection_search(
+            "s2",
+            &col,
+            &pairs(&[("bbox", "1,2,3")]),
+            ok_dt,
+            cql_text,
+            cql_json
+        ),
         Err(ParamError::Invalid { name: "bbox", .. })
     ));
     assert!(matches!(
-        build_collection_search("s2", &col, &pairs(&[("datetime", "../..")]), ok_dt, cql_text, cql_json),
-        Err(ParamError::Invalid { name: "datetime", .. })
+        build_collection_search(
+            "s2",
+            &col,
+            &pairs(&[("datetime", "../..")]),
+            ok_dt,
+            cql_text,
+            cql_json
+        ),
+        Err(ParamError::Invalid {
+            name: "datetime",
+            ..
+        })
     ));
     assert!(matches!(
-        build_collection_search("s2", &col, &pairs(&[("query", "{bad")]), ok_dt, cql_text, cql_json),
+        build_collection_search(
+            "s2",
+            &col,
+            &pairs(&[("query", "{bad")]),
+            ok_dt,
+            cql_text,
+            cql_json
+        ),
         Err(ParamError::Invalid { name: "query", .. })
     ));
     assert!(matches!(
-        build_collection_search("s2", &col, &pairs(&[("filter-lang", "sql")]), ok_dt, cql_text, cql_json),
-        Err(ParamError::Invalid { name: "filter-lang", .. })
+        build_collection_search(
+            "s2",
+            &col,
+            &pairs(&[("filter-lang", "sql")]),
+            ok_dt,
+            cql_text,
+            cql_json
+        ),
+        Err(ParamError::Invalid {
+            name: "filter-lang",
+            ..
+        })
     ));
     assert!(matches!(
         build_collection_search(
@@ -426,10 +493,16 @@ fn mosaic_extent_precedence_and_validation() {
 
     assert!(matches!(
         mosaic_extent(&meta, &pairs(&[("minzoom", "3.5")])),
-        Err(ParamError::Invalid { name: "minzoom", .. })
+        Err(ParamError::Invalid {
+            name: "minzoom",
+            ..
+        })
     ));
     assert!(matches!(
         mosaic_extent(&meta, &pairs(&[("maxzoom", "nope")])),
-        Err(ParamError::Invalid { name: "maxzoom", .. })
+        Err(ParamError::Invalid {
+            name: "maxzoom",
+            ..
+        })
     ));
 }

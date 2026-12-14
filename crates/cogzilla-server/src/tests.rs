@@ -3,7 +3,13 @@ use super::*;
 #[test]
 fn reexports_expose_core_types_and_helpers() {
     let engine = TileEngine::new(4 * 1024 * 1024);
-    assert_eq!(engine.stats.tiles_served.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(
+        engine
+            .stats
+            .tiles_served
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
 
     let overrides = CliOverrides::default();
     let (cfg, warnings) = Config::from_lookup(&|_| None);

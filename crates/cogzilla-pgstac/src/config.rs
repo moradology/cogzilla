@@ -62,7 +62,9 @@ impl std::fmt::Debug for PgStacConfig {
 }
 
 fn env_nonempty(get: &dyn Fn(&str) -> Option<String>, key: &str) -> Option<String> {
-    get(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    get(key)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 fn invalid_connection_string() -> PgStacError {
@@ -142,10 +144,12 @@ impl ConnParts {
             "sslrootcert" => self.sslrootcert = given(),
             _ if PASSED_ON.contains(&key) => return Ok(true),
             _ => {
-                return Err(PgStacError::Config(match NOT_SUPPORTED.iter().find(|k| **k == key) {
-                    Some(known) => format!("connection parameter '{known}' is not supported"),
-                    None => "unknown parameter in the database connection string".into(),
-                }));
+                return Err(PgStacError::Config(
+                    match NOT_SUPPORTED.iter().find(|k| **k == key) {
+                        Some(known) => format!("connection parameter '{known}' is not supported"),
+                        None => "unknown parameter in the database connection string".into(),
+                    },
+                ));
             }
         }
         Ok(false)
@@ -171,7 +175,10 @@ fn split_url(conn: &str) -> Result<ConnParts, PgStacError> {
     let after_credentials = conn[after_scheme..path_start]
         .find('@')
         .map_or(after_scheme, |i| after_scheme + i + 1);
-    let Some(question) = conn[after_credentials..].find('?').map(|i| after_credentials + i) else {
+    let Some(question) = conn[after_credentials..]
+        .find('?')
+        .map(|i| after_credentials + i)
+    else {
         return Ok(ConnParts {
             conn: conn.to_string(),
             ..ConnParts::default()
@@ -240,7 +247,9 @@ fn split_keyword_value(conn: &str) -> Result<ConnParts, PgStacError> {
             // Written back quoted, which holds any value.
             parts.conn.push_str(&key);
             parts.conn.push_str("='");
-            parts.conn.push_str(&value.replace('\\', "\\\\").replace('\'', "\\'"));
+            parts
+                .conn
+                .push_str(&value.replace('\\', "\\\\").replace('\'', "\\'"));
             parts.conn.push('\'');
         }
     }
@@ -272,7 +281,9 @@ fn tls_plan(
         None => "prefer",
     };
     if system && mode != "verify-full" {
-        return Err(PgStacError::Config("sslrootcert=system needs sslmode=verify-full".into()));
+        return Err(PgStacError::Config(
+            "sslrootcert=system needs sslmode=verify-full".into(),
+        ));
     }
     let root_cert = root_cert.filter(|_| !system);
     // Without the host name checked, the public web roots vouch for anyone who holds a
@@ -307,13 +318,19 @@ impl PgStacConfig {
     fn build(conn: &str, get: &dyn Fn(&str) -> Option<String>) -> Result<Self, PgStacError> {
         let parts = split_connection_string(conn)?;
         // The parse error can echo the string, password included, so it is not passed on.
-        let mut pg: tokio_postgres::Config = parts.conn.parse().map_err(|_| invalid_connection_string())?;
+        let mut pg: tokio_postgres::Config = parts
+            .conn
+            .parse()
+            .map_err(|_| invalid_connection_string())?;
         let mode = parts.sslmode.or_else(|| env_nonempty(get, "PGSSLMODE"));
-        let root_cert = parts.sslrootcert.or_else(|| env_nonempty(get, "PGSSLROOTCERT"));
+        let root_cert = parts
+            .sslrootcert
+            .or_else(|| env_nonempty(get, "PGSSLROOTCERT"));
         let (ssl_mode, verify, root_cert) = tls_plan(mode.as_deref(), root_cert)?;
         pg.ssl_mode(ssl_mode);
         // pgSTAC's functions and tables are found through the search path, as in titiler-pgstac.
-        let schemas = env_nonempty(get, "PGSTAC_SEARCH_PATH").unwrap_or_else(|| "pgstac,public".into());
+        let schemas =
+            env_nonempty(get, "PGSTAC_SEARCH_PATH").unwrap_or_else(|| "pgstac,public".into());
         if !schemas
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b',' | b' ' | b'$'))
@@ -342,8 +359,9 @@ impl PgStacConfig {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n > 0)
             .unwrap_or(10);
-        let cache_disabled = env_nonempty(get, "TITILER_PGSTAC_CACHE_DISABLE")
-            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+        let cache_disabled = env_nonempty(get, "TITILER_PGSTAC_CACHE_DISABLE").is_some_and(|v| {
+            matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+        });
         let cache_ttl_secs = env_nonempty(get, "TITILER_PGSTAC_CACHE_TTL")
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(300);
@@ -356,14 +374,17 @@ impl PgStacConfig {
             root_cert,
             max_connections,
             acquire_timeout: Duration::from_secs(10),
-            lean: match env_nonempty(get, "COGZILLA_PGSTAC_LEAN").map(|v| v.to_ascii_lowercase()).as_deref() {
+            lean: match env_nonempty(get, "COGZILLA_PGSTAC_LEAN")
+                .map(|v| v.to_ascii_lowercase())
+                .as_deref()
+            {
                 None | Some("auto") => LeanMode::Auto,
                 Some("on" | "1" | "true" | "yes") => LeanMode::On,
                 Some("off" | "0" | "false" | "no") => LeanMode::Off,
                 Some(_) => {
                     return Err(PgStacError::Config(
                         "invalid 'lean' mode: expected 'auto', 'on', or 'off'".into(),
-                    ))
+                    ));
                 }
             },
             cache_disabled,

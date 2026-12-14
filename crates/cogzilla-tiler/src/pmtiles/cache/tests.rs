@@ -93,8 +93,15 @@ fn archive_cache_evicts_cold_entries_and_preserves_hot_entries() {
     assert!(cache.get_entry(1, "e.pmtiles").is_some());
 
     let url = "f.pmtiles";
-    cache.insert_and_evict(archive_cache_key(1, url), dummy_opened(1, url, cache.budget.touch()), 0);
-    assert!(cache.is_empty(), "a zero store limit drains all retained entries");
+    cache.insert_and_evict(
+        archive_cache_key(1, url),
+        dummy_opened(1, url, cache.budget.touch()),
+        0,
+    );
+    assert!(
+        cache.is_empty(),
+        "a zero store limit drains all retained entries"
+    );
 
     cache.clear();
     assert_eq!(cache.len(), 0);
@@ -252,7 +259,12 @@ async fn pmtiles_instance_scoped_eviction_preserves_newer_entry() {
             .await
             .expect("Revalidatable freshness check matches v1")
     );
-    assert!(pmtiles.archive_cache.get_entry(store.store_id(), uri).is_some());
+    assert!(
+        pmtiles
+            .archive_cache
+            .get_entry(store.store_id(), uri)
+            .is_some()
+    );
 
     // Instance-scoped eviction: install B, then trigger SourceChanged on late A -> B stays!
     *live_etag.write().unwrap() = Some("\"v2\"".to_string());
@@ -289,7 +301,12 @@ async fn pmtiles_instance_scoped_eviction_preserves_newer_entry() {
             .archive_cache
             .remove_if_same(store.store_id(), uri, &remote_b)
     );
-    assert!(pmtiles.archive_cache.get_entry(store.store_id(), uri).is_none());
+    assert!(
+        pmtiles
+            .archive_cache
+            .get_entry(store.store_id(), uri)
+            .is_none()
+    );
 }
 
 #[tokio::test]

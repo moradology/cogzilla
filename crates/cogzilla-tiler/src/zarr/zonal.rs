@@ -11,8 +11,7 @@ use std::sync::atomic::Ordering;
 use cogzilla_raster::Affine2D;
 use cogzilla_rt::WorkingMemorySite;
 use cogzilla_zarr::{
-    ArrangedDims, ArrayMeta, TemporalCubeGpu, ZarrCaps, ZarrError, ZarrGeo,
-    ZarrGrid, ZarrStore,
+    ArrangedDims, ArrayMeta, TemporalCubeGpu, ZarrCaps, ZarrError, ZarrGeo, ZarrGrid, ZarrStore,
 };
 use cogzilla_zonal::{
     AreaWeights, COV_EPS, CellAreas, CellAreasView, Coverage, CoveredAreas, GeomKind, GridDesc,
@@ -99,14 +98,19 @@ impl ZarrZoneGeom {
     /// Engine weights for [`cogzilla_zonal::weighted_stats`].
     pub fn weights(&self) -> ZonalWeights<'_> {
         match self {
-            Self::Polygon { areas, total_area_px } => ZonalWeights::Polygon {
+            Self::Polygon {
+                areas,
+                total_area_px,
+            } => ZonalWeights::Polygon {
                 areas: match areas {
                     ZarrZoneAreas::Cells(cells) => AreaWeights::Cells(cells),
                     ZarrZoneAreas::Covered { covered, .. } => AreaWeights::Covered(covered),
                 },
                 total_area_px: *total_area_px,
             },
-            Self::Line { line_len_m } => ZonalWeights::Line { length_m: line_len_m },
+            Self::Line { line_len_m } => ZonalWeights::Line {
+                length_m: line_len_m,
+            },
             Self::Point => ZonalWeights::Point,
         }
     }
@@ -120,20 +124,28 @@ impl ZarrZoneGeom {
     /// Full-cell areas usable by the GPU reduction (covered area == coverage * cell area).
     fn full_cell_areas(&self) -> Option<&CellAreas> {
         match self {
-            Self::Polygon { areas: ZarrZoneAreas::Cells(c), .. } => Some(c),
-            Self::Polygon { areas: ZarrZoneAreas::Covered { full_cells, .. }, .. } => {
-                full_cells.as_ref()
-            }
+            Self::Polygon {
+                areas: ZarrZoneAreas::Cells(c),
+                ..
+            } => Some(c),
+            Self::Polygon {
+                areas: ZarrZoneAreas::Covered { full_cells, .. },
+                ..
+            } => full_cells.as_ref(),
             _ => None,
         }
     }
 
     fn covered_area_at(&self, dx: usize, dy: usize, c: f64) -> f64 {
         match self {
-            Self::Polygon { areas: ZarrZoneAreas::Cells(cells), .. } => c * cells.at(dx, dy),
-            Self::Polygon { areas: ZarrZoneAreas::Covered { covered, .. }, .. } => {
-                covered.at(dx, dy)
-            }
+            Self::Polygon {
+                areas: ZarrZoneAreas::Cells(cells),
+                ..
+            } => c * cells.at(dx, dy),
+            Self::Polygon {
+                areas: ZarrZoneAreas::Covered { covered, .. },
+                ..
+            } => covered.at(dx, dy),
             _ => 0.0,
         }
     }
@@ -147,12 +159,20 @@ impl ZarrZoneGeom {
             }
         };
         match self {
-            Self::Polygon { areas: ZarrZoneAreas::Cells(c), .. } => cells_bytes(c),
-            Self::Polygon { areas: ZarrZoneAreas::Covered { covered, full_cells }, .. } => {
-                (covered.as_slice().len() as u64)
-                    .saturating_mul(8)
-                    .saturating_add(full_cells.as_ref().map_or(0, cells_bytes))
-            }
+            Self::Polygon {
+                areas: ZarrZoneAreas::Cells(c),
+                ..
+            } => cells_bytes(c),
+            Self::Polygon {
+                areas:
+                    ZarrZoneAreas::Covered {
+                        covered,
+                        full_cells,
+                    },
+                ..
+            } => (covered.as_slice().len() as u64)
+                .saturating_mul(8)
+                .saturating_add(full_cells.as_ref().map_or(0, cells_bytes)),
             Self::Line { line_len_m } => (line_len_m.len() as u64).saturating_mul(8),
             Self::Point => 0,
         }
@@ -172,7 +192,9 @@ pub struct PreparedZarrZone {
 }
 
 #[inline]
-pub(super) fn outside_result(empty_if_outside: bool) -> Result<Option<PreparedZarrZone>, ZarrError> {
+pub(super) fn outside_result(
+    empty_if_outside: bool,
+) -> Result<Option<PreparedZarrZone>, ZarrError> {
     if empty_if_outside {
         Ok(None)
     } else {
@@ -184,7 +206,9 @@ pub(super) fn outside_result(empty_if_outside: bool) -> Result<Option<PreparedZa
 
 #[inline]
 pub(super) fn zonal_err(e: ZonalError) -> ZarrError {
-    ZarrError::InvalidSelection { detail: e.to_string() }
+    ZarrError::InvalidSelection {
+        detail: e.to_string(),
+    }
 }
 
 type PixelPath = Vec<(f64, f64)>;
@@ -231,11 +255,25 @@ pub(super) fn zarr_pixel_to_lonlat(geo: &ZarrGeo, px: f64, py: f64) -> (f64, f64
 }
 
 /// An identity (pixel == grid coordinate) planar exactcover grid of the dataset's size.
-pub(super) fn zarr_pixel_grid(ifd_w: usize, ifd_h: usize) -> Result<cogzilla_zonal::Grid, ZarrError> {
-    let identity = Affine2D { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: 1.0, f: 0.0 };
+pub(super) fn zarr_pixel_grid(
+    ifd_w: usize,
+    ifd_h: usize,
+) -> Result<cogzilla_zonal::Grid, ZarrError> {
+    let identity = Affine2D {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 0.0,
+        e: 1.0,
+        f: 0.0,
+    };
     let (w, h) = (
-        u32::try_from(ifd_w).map_err(|_| ZarrError::InvalidSelection { detail: "Zarr grid too wide".into() })?,
-        u32::try_from(ifd_h).map_err(|_| ZarrError::InvalidSelection { detail: "Zarr grid too tall".into() })?,
+        u32::try_from(ifd_w).map_err(|_| ZarrError::InvalidSelection {
+            detail: "Zarr grid too wide".into(),
+        })?,
+        u32::try_from(ifd_h).map_err(|_| ZarrError::InvalidSelection {
+            detail: "Zarr grid too tall".into(),
+        })?,
     );
     ec_grid(&identity, w, h, false).map_err(zonal_err)
 }
@@ -263,7 +301,11 @@ fn replicate_for_lon_span(
     let mut polygons = Vec::new();
     for poly in mask.polygons() {
         for shift in shifts_of(poly.first().map(Vec::as_slice).unwrap_or(&[])) {
-            polygons.push(poly.iter().map(|r| shift_ring(r, shift)).collect::<Vec<_>>());
+            polygons.push(
+                poly.iter()
+                    .map(|r| shift_ring(r, shift))
+                    .collect::<Vec<_>>(),
+            );
         }
     }
     let mut lines = Vec::new();
@@ -272,7 +314,11 @@ fn replicate_for_lon_span(
             lines.push(shift_ring(line, shift));
         }
     }
-    let (lo, hi) = if x_span.0 <= x_span.1 { x_span } else { (x_span.1, x_span.0) };
+    let (lo, hi) = if x_span.0 <= x_span.1 {
+        x_span
+    } else {
+        (x_span.1, x_span.0)
+    };
     let points: Vec<[f64; 2]> = mask
         .points()
         .iter()
@@ -329,8 +375,12 @@ pub(super) fn prepare_engine_zone(
             return Ok(None);
         };
         reserve(window)?;
-        let geom = ZonalGeom::new(projected, GroundMapping::Crs(crs), Coverage::DEFAULT_MAX_CELLS)
-            .map_err(zonal_err)?;
+        let geom = ZonalGeom::new(
+            projected,
+            GroundMapping::Crs(crs),
+            Coverage::DEFAULT_MAX_CELLS,
+        )
+        .map_err(zonal_err)?;
         return Ok(Some((window, geom.into_parts())));
     }
 
@@ -366,8 +416,12 @@ pub(super) fn prepare_engine_zone(
     };
     reserve(window)?;
     let ground = |px: f64, py: f64| zarr_pixel_to_lonlat(geo, px, py);
-    let geom = ZonalGeom::new(projected, GroundMapping::Mapped(&ground), Coverage::DEFAULT_MAX_CELLS)
-        .map_err(zonal_err)?;
+    let geom = ZonalGeom::new(
+        projected,
+        GroundMapping::Mapped(&ground),
+        Coverage::DEFAULT_MAX_CELLS,
+    )
+    .map_err(zonal_err)?;
     let mut parts = geom.into_parts();
     if total_area_px.is_some() {
         parts.total_area_px = total_area_px;
@@ -383,8 +437,10 @@ impl PreparedZarrZone {
         mask: &PolygonMask,
         empty_if_outside: bool,
     ) -> Result<Option<Self>, ZarrError> {
-        Ok(Self::prepare_with_working_mem(var_meta, dims, geo, mask, empty_if_outside, None)?
-            .map(|(zone, _)| zone))
+        Ok(
+            Self::prepare_with_working_mem(var_meta, dims, geo, mask, empty_if_outside, None)?
+                .map(|(zone, _)| zone),
+        )
     }
 
     /// Like [`Self::prepare`], but reserves checked peak rasterization working memory from
@@ -417,7 +473,10 @@ impl PreparedZarrZone {
         let geom = match parts.kind {
             GeomKind::Polygon => ZarrZoneGeom::Polygon {
                 areas: match (parts.covered, parts.full_cells) {
-                    (Some(covered), full_cells) => ZarrZoneAreas::Covered { covered, full_cells },
+                    (Some(covered), full_cells) => ZarrZoneAreas::Covered {
+                        covered,
+                        full_cells,
+                    },
                     (None, Some(cells)) => ZarrZoneAreas::Cells(cells),
                     (None, None) => {
                         return Err(ZarrError::InvalidSelection {
@@ -565,8 +624,9 @@ impl PreparedZarrZone {
         let mut opts = opts.clone();
         opts.area_weighted = area_weighted;
         let core = opts.zonal_core();
-        let stats = cogzilla_zonal::weighted_stats(pixels, &self.coverage, self.geom.weights(), &core)
-            .map_err(zonal_err)?;
+        let stats =
+            cogzilla_zonal::weighted_stats(pixels, &self.coverage, self.geom.weights(), &core)
+                .map_err(zonal_err)?;
         Ok(cogzilla_zonal::BandStats::from_engine(
             stats,
             description,
@@ -616,18 +676,15 @@ impl PreparedZarrZone {
                     ZarrZoneGeom::Point => (0.0, 0.0, c),
                 };
                 let in_pixel_set = c > PIXEL_SET_EPS;
-                by_chunk
-                    .entry((ty, tx))
-                    .or_default()
-                    .push(ZoneChunkPixel {
-                        lx,
-                        ly,
-                        cov: c,
-                        weight,
-                        area_m2,
-                        length_m,
-                        in_pixel_set,
-                    });
+                by_chunk.entry((ty, tx)).or_default().push(ZoneChunkPixel {
+                    lx,
+                    ly,
+                    cov: c,
+                    weight,
+                    area_m2,
+                    length_m,
+                    in_pixel_set,
+                });
             }
         }
         by_chunk
@@ -646,7 +703,6 @@ impl PreparedZarrZone {
             .collect()
     }
 }
-
 
 pub(crate) struct ZarrMaskStatsRequest<'a> {
     pub gpu_backend: Option<&'a GpuBackend>,
@@ -729,23 +785,30 @@ pub(crate) async fn compute_zarr_mask_stats_bands_with_ctx<Z: ZarrStore>(
     );
 
     let is_wide_f64 = compiled_exprs.is_none() && zarr_meta_needs_f64(var_meta, unscale);
-    let live_planes = if compiled_exprs.is_some() { bands.len().saturating_add(1) } else { 1 };
+    let live_planes = if compiled_exprs.is_some() {
+        bands.len().saturating_add(1)
+    } else {
+        1
+    };
     let base_bytes = cogzilla_rt::checked_working_bytes(&[
         win_len,
         live_planes,
         if is_wide_f64 { 8 } else { 4 },
     ])
     .and_then(|b| zone.retained_bytes().checked_add(b));
-    let with_cpu_bytes = base_bytes
-        .and_then(|b| b.checked_add(zone.cpu_stats_scratch_bytes(area_weighted)?));
-    let runs_cpu_upfront = is_wide_f64
-        || gpu_backend.is_none()
-        || !matches!(zone.geom, ZarrZoneGeom::Polygon { .. });
+    let with_cpu_bytes =
+        base_bytes.and_then(|b| b.checked_add(zone.cpu_stats_scratch_bytes(area_weighted)?));
+    let runs_cpu_upfront =
+        is_wide_f64 || gpu_backend.is_none() || !matches!(zone.geom, ZarrZoneGeom::Polygon { .. });
     resize_lease_checked(
         &caches.working_mem,
         &mut zone_lease,
         WorkingMemorySite::NativeZonal,
-        if runs_cpu_upfront { with_cpu_bytes } else { base_bytes },
+        if runs_cpu_upfront {
+            with_cpu_bytes
+        } else {
+            base_bytes
+        },
     )?;
 
     if let Some(exprs) = compiled_exprs {
@@ -756,7 +819,9 @@ pub(crate) async fn compute_zarr_mask_stats_bands_with_ctx<Z: ZarrStore>(
                 .await?;
             let refs = wb.block_refs();
             let src = configure_band_source(&wb, &refs, var_meta.dtype, unscale, nodata, selection);
-            band_planes.push(sample_window_f32(&src, zone.c0, zone.r0, zone.win_w, zone.win_h));
+            band_planes.push(sample_window_f32(
+                &src, zone.c0, zone.r0, zone.win_w, zone.win_h,
+            ));
         }
         let mut expr_opts = opts.clone();
         expr_opts.hist_dtype = Some(HistDtype::Float32);
@@ -831,7 +896,6 @@ pub(crate) async fn compute_zarr_mask_stats_bands_with_ctx<Z: ZarrStore>(
     }
     Ok(Value::Object(out))
 }
-
 
 #[allow(clippy::too_many_arguments)]
 fn compute_zonal_f32_band_stat(

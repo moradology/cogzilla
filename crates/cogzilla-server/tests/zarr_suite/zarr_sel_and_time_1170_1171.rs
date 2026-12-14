@@ -30,9 +30,25 @@ fn write_3d_numeric_store(
     ZarrFixtureBuilder::v2()
         .consolidated(true)
         .coord_f64(dim_name, coords, dim_attrs)
-        .coord_f64("lat", &[1.5, 0.5], json!({"standard_name": "latitude", "units": "degrees_north"}))
-        .coord_f64("lon", &[0.5, 1.5], json!({"standard_name": "longitude", "units": "degrees_east"}))
-        .array_meta("v", &[n, 2, 2], &[n, 2, 2], "<f4", &[dim_name, "lat", "lon"], json!("NaN"), json!({}))
+        .coord_f64(
+            "lat",
+            &[1.5, 0.5],
+            json!({"standard_name": "latitude", "units": "degrees_north"}),
+        )
+        .coord_f64(
+            "lon",
+            &[0.5, 1.5],
+            json!({"standard_name": "longitude", "units": "degrees_east"}),
+        )
+        .array_meta(
+            "v",
+            &[n, 2, 2],
+            &[n, 2, 2],
+            "<f4",
+            &[dim_name, "lat", "lon"],
+            json!("NaN"),
+            json!({}),
+        )
         .chunk("v", &[0, 0, 0], data)
         .write_to_dir(dir);
 }

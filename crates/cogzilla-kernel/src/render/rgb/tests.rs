@@ -225,14 +225,7 @@ fn sample_rgb_bilinear_row_clean_renders_two_row_partial_edge_block_via_fallback
         all_in_bounds: true,
     };
     let mut out = [0u8; 4 * 3];
-    sample_rgb_bilinear_row_clean::<4>(
-        &plan,
-        0,
-        &srcs,
-        [1.0, 1.0, 1.0],
-        [0.0, 0.0, 0.0],
-        &mut out,
-    );
+    sample_rgb_bilinear_row_clean::<4>(&plan, 0, &srcs, [1.0, 1.0, 1.0], [0.0, 0.0, 0.0], &mut out);
     assert_eq!(out, [10, 20, 30, 10, 20, 30, 10, 20, 30, 10, 20, 30]);
 }
 

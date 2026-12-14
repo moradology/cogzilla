@@ -6,9 +6,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
-use crate::arrow_ffi::{
-    ArrowColumn, ArrowColumnData, ArrowTable, arrow_table_to_c_stream_capsule,
-};
+use crate::arrow_ffi::{ArrowColumn, ArrowColumnData, ArrowTable, arrow_table_to_c_stream_capsule};
 
 /// Convert a [`serde_json::Value`] into a native Python object (`None`, `bool`, `int`, `float`,
 /// `str`, `list`, `dict`).
@@ -50,8 +48,9 @@ pub fn json_to_py(py: Python<'_>, val: &serde_json::Value) -> PyResult<Py<PyAny>
 pub fn py_to_json(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
     let json_mod = py.import("json")?;
     let dumped: String = json_mod.call_method1("dumps", (obj,))?.extract()?;
-    serde_json::from_str(&dumped)
-        .map_err(|e| PyValueError::new_err(format!("failed to serialize Python object as JSON: {e}")))
+    serde_json::from_str(&dumped).map_err(|e| {
+        PyValueError::new_err(format!("failed to serialize Python object as JSON: {e}"))
+    })
 }
 
 /// Tabular output from `zonal_stats` and `Catalog.search` implementing the Arrow PyCapsule

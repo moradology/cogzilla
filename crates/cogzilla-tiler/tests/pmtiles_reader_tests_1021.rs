@@ -95,9 +95,18 @@ fn pmtiles_header_and_tile_type_validation_helpers() {
     assert!(ext_matches_tile_type("pbf", TileType::Mvt));
     assert!(!ext_matches_tile_type("png", TileType::Mvt));
 
-    assert_eq!(resolve_pmtiles_tile_size(256, None, false, 256, 2048).unwrap(), 256);
-    assert_eq!(resolve_pmtiles_tile_size(256, Some(2), false, 256, 2048).unwrap(), 512);
-    assert_eq!(resolve_pmtiles_tile_size(256, None, true, 512, 2048).unwrap(), 512);
+    assert_eq!(
+        resolve_pmtiles_tile_size(256, None, false, 256, 2048).unwrap(),
+        256
+    );
+    assert_eq!(
+        resolve_pmtiles_tile_size(256, Some(2), false, 256, 2048).unwrap(),
+        512
+    );
+    assert_eq!(
+        resolve_pmtiles_tile_size(256, None, true, 512, 2048).unwrap(),
+        512
+    );
     assert!(matches!(
         resolve_pmtiles_tile_size(256, None, true, 0, 2048),
         Err(TilerError::BadRequest(_))
@@ -126,7 +135,7 @@ mod io_tests {
         lookup_tile_byte_range, open_pmtiles, pmtiles_stats_json, render_pmtiles_decoded,
         sample_pmtiles_point_elevation,
     };
-    use cogzilla_tiler::{RenderStyle, EngineStats, TilerError, encode_rgba_output};
+    use cogzilla_tiler::{EngineStats, RenderStyle, TilerError, encode_rgba_output};
     use serde_json::json;
 
     use super::base_valid_header;
@@ -409,16 +418,7 @@ mod io_tests {
 
         // Point elevation query past WebMercator latitude limit -> NotFound
         let oob_sample = sample_pmtiles_point_elevation(
-            &store,
-            &state,
-            uri,
-            0.0,
-            89.0,
-            0.0,
-            89.0,
-            None,
-            None,
-            None,
+            &store, &state, uri, 0.0, 89.0, 0.0, 89.0, None, None, None,
         )
         .await
         .unwrap_err();
@@ -547,7 +547,10 @@ mod io_tests {
         assert!(matches!(missing_err, TilerError::Io(_)));
 
         // 3. Truncated header (< 127 bytes) -> BadRequest
-        store.insert("mem://pmtiles/truncated.pmtiles", b"PMTiles\x03short".to_vec());
+        store.insert(
+            "mem://pmtiles/truncated.pmtiles",
+            b"PMTiles\x03short".to_vec(),
+        );
         let trunc_err = open_pmtiles(&store, &state, "mem://pmtiles/truncated.pmtiles")
             .await
             .unwrap_err();
@@ -585,12 +588,18 @@ mod io_tests {
         // 7. Truncated root directory (declared root_dir_bytes extends past EOF)
         let mut trunc_dir = base_valid_header();
         trunc_dir.root_dir_bytes = 512;
-        store.insert("mem://pmtiles/trunc_dir.pmtiles", trunc_dir.encode().to_vec());
+        store.insert(
+            "mem://pmtiles/trunc_dir.pmtiles",
+            trunc_dir.encode().to_vec(),
+        );
         let dir_err = open_pmtiles(&store, &state, "mem://pmtiles/trunc_dir.pmtiles")
             .await
             .unwrap_err();
         assert!(
-            matches!(dir_err, TilerError::Upstream(_) | TilerError::BadRequest(_) | TilerError::Io(_)),
+            matches!(
+                dir_err,
+                TilerError::Upstream(_) | TilerError::BadRequest(_) | TilerError::Io(_)
+            ),
             "expected error for truncated root directory, got {dir_err:?}"
         );
     }

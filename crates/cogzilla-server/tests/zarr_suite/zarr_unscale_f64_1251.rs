@@ -13,9 +13,21 @@ use std::path::Path;
 fn write_v3_int16_cube(dir: &Path, scale_factor: f64, add_offset: f64) {
     let raw: Vec<u8> = (1i16..=12i16).flat_map(i16::to_le_bytes).collect();
     ZarrFixtureBuilder::v3()
-        .coord_f64("time", &[0.0, 1.0], json!({"units": "days since 2020-01-01"}))
-        .coord_f64("lat", &[1.5, 0.5], json!({"standard_name": "latitude", "units": "degrees_north"}))
-        .coord_f64("lon", &[0.5, 1.5, 2.5], json!({"standard_name": "longitude", "units": "degrees_east"}))
+        .coord_f64(
+            "time",
+            &[0.0, 1.0],
+            json!({"units": "days since 2020-01-01"}),
+        )
+        .coord_f64(
+            "lat",
+            &[1.5, 0.5],
+            json!({"standard_name": "latitude", "units": "degrees_north"}),
+        )
+        .coord_f64(
+            "lon",
+            &[0.5, 1.5, 2.5],
+            json!({"standard_name": "longitude", "units": "degrees_east"}),
+        )
         .array_meta(
             "v",
             &[2, 2, 3],
@@ -53,11 +65,7 @@ async fn get_ok_bytes(
     r.body
 }
 
-async fn assert_all_routes_match_f64(
-    dir_name: &str,
-    scale_factor: f64,
-    add_offset: f64,
-) {
+async fn assert_all_routes_match_f64(dir_name: &str, scale_factor: f64, add_offset: f64) {
     let tmp = TempDir::new(dir_name);
     let zdir = tmp.path().join("cube.zarr");
     write_v3_int16_cube(&zdir, scale_factor, add_offset);
@@ -97,7 +105,11 @@ async fn assert_all_routes_match_f64(
         &pts_body,
     )
     .await;
-    assert_eq!(pts_status, StatusCode::OK, "POST /zarr/points failed: {pts_json}");
+    assert_eq!(
+        pts_status,
+        StatusCode::OK,
+        "POST /zarr/points failed: {pts_json}"
+    );
     let pts_val = pts_json["values"][0][0]
         .as_f64()
         .expect("batch point value f64");
@@ -143,12 +155,13 @@ async fn assert_all_routes_match_f64(
         cogzilla_raster::SampleType::Float64,
         "expected Float64 GeoTIFF"
     );
-    let (off, cnt) = ifd.tile_byte_range(0, 0, 0).expect("first block byte range");
+    let (off, cnt) = ifd
+        .tile_byte_range(0, 0, 0)
+        .expect("first block byte range");
     let slice = &preview_tif[off as usize..(off as usize + cnt as usize)];
     let tile_h = ifd.block_height(0);
-    let decoded =
-        cogzilla_codec::decode_tile_rows_exact_unmasked(slice, &ifd.layout, None, tile_h)
-            .expect("decode GeoTIFF block");
+    let decoded = cogzilla_codec::decode_tile_rows_exact_unmasked(slice, &ifd.layout, None, tile_h)
+        .expect("decode GeoTIFF block");
     let tif_vals: Vec<f64> = (0..6).map(|i| decoded.bands[0].data.get_f64(i)).collect();
     assert_eq!(tif_vals, expected_slice0, "preview .tif mismatch");
 
