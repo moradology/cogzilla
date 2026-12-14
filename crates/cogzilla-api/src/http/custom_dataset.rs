@@ -102,6 +102,32 @@ pub(super) async fn handle_registered_dataset_tile_cached(
     raw_query: &str,
     if_none_match: Option<&str>,
 ) -> Resp {
+    handle_dataset_tile_cached_inner(
+        engine,
+        None,
+        Some(dataset),
+        tms,
+        parsed,
+        pq,
+        path,
+        raw_query,
+        if_none_match,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_dataset_tile_cached_inner(
+    engine: &Arc<TileEngine>,
+    dataset_name: Option<&str>,
+    pre_resolved: Option<&cogzilla_tiler::DynDatasetReader>,
+    tms: &str,
+    parsed: Option<ParsedTilePath<'_>>,
+    pq: &ParsedQuery,
+    path: &str,
+    raw_query: &str,
+    if_none_match: Option<&str>,
+) -> Resp {
     let Some((z, x, y, scale_opt, ext_opt)) = parsed else {
         return to_http_response(
             engine,
@@ -117,7 +143,9 @@ pub(super) async fn handle_registered_dataset_tile_cached(
     } else {
         format!("{path}?{raw_query}")
     };
-    let dataset = Arc::clone(dataset);
+    let engine_owned = Arc::clone(engine);
+    let dataset_name_owned = dataset_name.map(str::to_string);
+    let pre_resolved_owned = pre_resolved.map(Arc::clone);
     let tms_owned = tms.to_string();
     let ext_owned = ext_opt.map(str::to_string);
     let pq_owned = pq.clone();
@@ -125,6 +153,18 @@ pub(super) async fn handle_registered_dataset_tile_cached(
         .tile_cache
         .get_or_render(cache_key, || {
             Box::pin(async move {
+                // Re-resolve by name inside `get_or_render` (after `EpochGate` has captured
+                // the flight epoch) so a request paused between pre-dispatch resolution and
+                // cache admission cannot publish pixels from a superseded local COG reader.
+                let dataset = match (&dataset_name_owned, pre_resolved_owned) {
+                    (Some(name), _) => engine_owned
+                        .dataset(name)
+                        .ok_or_else(|| TilerError::NotFound(format!("unknown dataset '{name}'")))?,
+                    (None, Some(ds)) => ds,
+                    (None, None) => {
+                        return Err(TilerError::NotFound("unknown dataset".into()));
+                    }
+                };
                 let tms_def = cogzilla_tiler::lookup_tms(&tms_owned).ok_or_else(|| {
                     TilerError::NotFound(format!("unknown TileMatrixSet '{tms_owned}'"))
                 })?;
@@ -206,11 +246,15 @@ pub(super) async fn handle(
     let Some(dataset) = engine.dataset(name) else {
         return error_to_http_response(&TilerError::NotFound(format!("unknown dataset '{name}'")));
     };
+    // `engine.dataset` may have detected a replaced local COG and advanced the store epoch;
+    // flush stale tiles before any encoded-cache lookup or conditional 304.
+    engine.sync_tile_cache_epoch();
 
     if let ["tiles", tms, zs, xs, ys] = rest {
-        return handle_registered_dataset_tile_cached(
+        return handle_dataset_tile_cached_inner(
             engine,
-            &dataset,
+            Some(name),
+            None,
             tms,
             parse_tile_path(zs, xs, ys),
             &pq,
@@ -221,9 +265,10 @@ pub(super) async fn handle(
         .await;
     }
     if let ["tiles", zs, xs, ys] = rest {
-        return handle_registered_dataset_tile_cached(
+        return handle_dataset_tile_cached_inner(
             engine,
-            &dataset,
+            Some(name),
+            None,
             "WebMercatorQuad",
             parse_tile_path(zs, xs, ys),
             &pq,

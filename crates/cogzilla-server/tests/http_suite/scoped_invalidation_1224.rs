@@ -276,3 +276,74 @@ async fn overwritten_source_evicts_tile_requested_with_escaped_key() {
     );
     srv.abort();
 }
+
+/// Issue #2773: the `/datasets/{id}/tiles/...` route resolves the dataset (which may advance
+/// the store epoch on a replaced local COG) after the router's pre-dispatch epoch sync, so it
+/// must re-sync before the encoded-cache lookup. Otherwise the first request after
+/// replacement serves stale pixels or a false `304`.
+#[tokio::test]
+async fn scoped_invalidation_datasets_route_first_request_after_local_replace_2773() {
+    use std::time::SystemTime;
+
+    let dir = common::TempDir::new("datasets_replace_2773");
+    let tile = TileCoord::new(10, 163, 395);
+    let path = dir.join("d.tif");
+    std::fs::write(&path, build_tiled_3857_cog(tile, 256, 256, 11)).unwrap();
+
+    let store = Arc::new(CogStore::new(16 * 1024 * 1024));
+    let engine = Arc::new(TileEngine::with_store_and_tile_cache(
+        store,
+        4 * 1024 * 1024,
+    ));
+    engine.store.register_local("d", &path).unwrap();
+    let uri = format!(
+        "/datasets/d/tiles/WebMercatorQuad/{}/{}/{}.png",
+        tile.z, tile.x, tile.y
+    );
+    let px_all = |r: &common::TestResp, v: u8| {
+        let (_, _, rgba) = common::decode_png_rgba(&r.body);
+        rgba.chunks_exact(4).all(|px| px[0] == v && px[3] == 255)
+    };
+    let etag = |r: &common::TestResp| r.headers["etag"].to_str().unwrap().to_string();
+    let replace = |val: u8, ahead: u64| {
+        std::fs::write(&path, build_tiled_3857_cog(tile, 256, 256, val)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(ahead))
+            .unwrap();
+    };
+
+    let r1 = get(&engine, &uri).await;
+    assert_eq!(r1.status, StatusCode::OK);
+    assert!(px_all(&r1, 11));
+    let etag1 = etag(&r1);
+    let r1_warm = common::get_hdrs(&engine, &uri, &[("if-none-match", &etag1)]).await;
+    assert_eq!(
+        r1_warm.status,
+        StatusCode::NOT_MODIFIED,
+        "tile should be warm in TileCache before replacement"
+    );
+
+    // Conditional request with the old ETag is the very first request after replacement.
+    replace(22, 2);
+    let r2 = common::get_hdrs(&engine, &uri, &[("if-none-match", &etag1)]).await;
+    assert_eq!(
+        r2.status,
+        StatusCode::OK,
+        "false 304 after local COG replacement"
+    );
+    assert!(px_all(&r2, 22));
+    assert_ne!(etag(&r2), etag1);
+
+    // Unconditional first request after another replacement serves new pixels; the new
+    // ETag then revalidates.
+    replace(33, 4);
+    let r3 = get(&engine, &uri).await;
+    assert_eq!(r3.status, StatusCode::OK);
+    assert!(px_all(&r3, 33), "stale pixels after local COG replacement");
+    let etag3 = etag(&r3);
+    let r4 = common::get_hdrs(&engine, &uri, &[("if-none-match", &etag3)]).await;
+    assert_eq!(r4.status, StatusCode::NOT_MODIFIED);
+}
