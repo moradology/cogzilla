@@ -1234,6 +1234,20 @@ impl InMemoryCatalog {
         hits
     }
 
+    /// For `sort_by_datetime=true`, reorder hits newest-first by acquisition start, with
+    /// undated scenes last and priority order breaking ties (matching the GeoParquet backend).
+    fn datetime_order(&self, hits: &[u32], q: &CatalogQuery) -> Option<Vec<u32>> {
+        if q.sort_by_datetime != Some(true) {
+            return None;
+        }
+        let mut v = hits.to_vec();
+        v.sort_by_key(|&i| {
+            let ts = self.datetimes_ns.get(i as usize).copied().flatten();
+            (std::cmp::Reverse(ts.map(|(lo, _)| lo)), i)
+        });
+        Some(v)
+    }
+
     fn query_scenes_3857_sync(
         &self,
         q: &CatalogQuery,
@@ -1250,8 +1264,13 @@ impl InMemoryCatalog {
         }
         let [min_x, min_y, max_x, max_y] = q.bbox_3857;
         let mut hits = self.query_hits_3857(min_x, min_y, max_x, max_y);
-        let hit_slice = hits.finish();
         let limit = q.scan_limit.unwrap_or(usize::MAX);
+        let mut hit_slice = hits.finish();
+        let sorted;
+        if let Some(v) = self.datetime_order(hit_slice, q) {
+            sorted = v;
+            hit_slice = &sorted;
+        }
         if hit_slice.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
@@ -1320,8 +1339,13 @@ impl InMemoryCatalog {
         }
         let [min_x, min_y, max_x, max_y] = q.bbox_3857;
         let mut hits = self.query_hits_3857(min_x, min_y, max_x, max_y);
-        let hit_slice = hits.finish();
         let limit = q.scan_limit.unwrap_or(usize::MAX);
+        let mut hit_slice = hits.finish();
+        let sorted;
+        if let Some(v) = self.datetime_order(hit_slice, q) {
+            sorted = v;
+            hit_slice = &sorted;
+        }
         if hit_slice.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }

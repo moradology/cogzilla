@@ -1320,3 +1320,69 @@ fn mosaicjson_rejects_mismatched_quadkey_lengths() {
         );
     }
 }
+
+#[tokio::test]
+async fn in_memory_sort_by_datetime_orders_newest_first_before_scan_limit() {
+    let day = |y: i32| -> Option<(i128, i128)> {
+        let (lo, hi) = parse_iso_datetime_bounds_ns(&format!("{y}-01-01T00:00:00Z")).unwrap();
+        Some((lo, hi))
+    };
+    // (uri, priority, datetime): priority order A, B, C, D conflicts with datetime order.
+    let spec = [
+        ("/a.tif", 100, day(2020)),
+        ("/b.tif", 1, day(2025)),
+        ("/c.tif", 50, day(2025)),
+        ("/d.tif", 200, None),
+    ];
+    let bbox = [-100.0, -100.0, 100.0, 100.0];
+    let mem = InMemoryCatalog::new_with_datetimes(
+        spec.iter()
+            .map(|&(uri, priority, dt)| {
+                let entry = SceneEntry {
+                    uri: uri.into(),
+                    bbox_3857: bbox,
+                    priority,
+                };
+                (entry, dt)
+            })
+            .collect(),
+    );
+
+    for sort in [None, Some(false), Some(true)] {
+        // Oracle: priority-descending, or (newest start, undated last, higher priority) when sorting.
+        let mut oracle: Vec<_> = spec.to_vec();
+        if sort == Some(true) {
+            oracle.sort_by_key(|&(_, p, dt)| (std::cmp::Reverse(dt.map(|(lo, _)| lo)), -p));
+        } else {
+            oracle.sort_by_key(|&(_, p, _)| -p);
+        }
+        for limit in [Some(0), Some(1), Some(2), Some(3), None] {
+            let q = CatalogQuery {
+                bbox_3857: [-50.0, -50.0, 50.0, 50.0],
+                scan_limit: limit,
+                sort_by_datetime: sort,
+                ..Default::default()
+            };
+            let want: Vec<&str> = oracle
+                .iter()
+                .take(limit.unwrap_or(usize::MAX))
+                .map(|&(u, _, _)| u)
+                .collect();
+            let scenes = mem.query_scenes_3857_async(&q).await.unwrap();
+            let scene_uris: Vec<&str> = scenes.iter().map(|s| s.primary_href().unwrap()).collect();
+            let uris = mem.query_scene_uris_3857_sync(&q).unwrap();
+            let uri_only: Vec<&str> = uris.iter().map(|u| u.as_slice()[0].as_ref()).collect();
+            assert_eq!(scene_uris, want, "scenes sort={sort:?} limit={limit:?}");
+            assert_eq!(uri_only, want, "uris sort={sort:?} limit={limit:?}");
+        }
+    }
+
+    let newest = CatalogQuery {
+        bbox_3857: [-50.0, -50.0, 50.0, 50.0],
+        scan_limit: Some(1),
+        sort_by_datetime: Some(true),
+        ..Default::default()
+    };
+    let scenes = mem.query_scenes_3857_async(&newest).await.unwrap();
+    assert_eq!(scenes[0].primary_href(), Some("/c.tif"));
+}
