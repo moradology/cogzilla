@@ -1894,3 +1894,114 @@ async fn bench_issue_2720_direct_slab_and_stats() {
         band_to_ns / band_as_ns.max(0.1),
     );
 }
+
+/// #3005: a raster read in its own CRS is decimated on its exact affine grid, so a target pixel
+/// centre lying on a source pixel edge takes the higher index, whatever the projection family.
+#[tokio::test]
+async fn read_nearest_same_crs_decimation_takes_the_higher_index_on_exact_ties() {
+    // (EPSG, min_x, min_y, pixel size): Web Mercator, WGS84, UTM 31N, LAEA Europe, Albers
+    // CONUS, Lambert-93 (LCC). Through lon/lat and back, this UTM raster read `[1, 3, 5, 7]`.
+    let cases: [(u16, f64, f64, f64); 6] = [
+        (3857, 0.0, 0.0, 10.0),
+        (4326, 0.0, 0.0, 1.0),
+        (32631, 600_000.0, 7_654_320.0, 10.0),
+        (3035, 4_321_000.0, 3_210_000.0, 10.0),
+        (5070, 100_000.0, 1_500_000.0, 10.0),
+        (2154, 700_000.0, 6_600_000.0, 10.0),
+    ];
+    let store = MemoryByteStore::new();
+    for &(epsg, x0, y0, px) in &cases {
+        // Row 0 is 1..=8 and row 1 is 11..=18.
+        let row = |base: u8| (1..=8u8).map(|v| base + v).collect::<Vec<u8>>();
+        let plane = [row(0), row(10)].concat();
+        let bytes = GeoTiffBuilder::new(8, 2)
+            .epsg(epsg)
+            .bounds([x0, y0, x0 + 8.0 * px, y0 + 2.0 * px])
+            .build_u8_planes(&[plane]);
+        store.insert(format!("mem://ties_{epsg}.tif"), bytes);
+    }
+    let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
+    let opts = ReadOpts {
+        resample: ResampleMode::Nearest,
+        ..ReadOpts::default()
+    };
+    for &(epsg, x0, y0, px) in &cases {
+        let reader = CogReader::open(ctx.clone(), &format!("mem://ties_{epsg}.tif"))
+            .await
+            .unwrap();
+        let crs = CrsModel::from_epsg(u32::from(epsg)).unwrap();
+        let bbox = [x0, y0, x0 + 8.0 * px, y0 + 2.0 * px];
+        // 8 -> 4 columns and 2 -> 1 rows: every target centre is an exact source pixel edge.
+        let half = GeoBox::from_bbox(bbox, crs.clone(), 4, 1).unwrap();
+        let out = reader.read(&half, &opts).await.unwrap();
+        assert_eq!(
+            out.band_f32_slice(0).unwrap(),
+            [12.0, 14.0, 16.0, 18.0],
+            "EPSG:{epsg} 8x2 -> 4x1"
+        );
+        // 8 -> 2 columns, keeping both rows.
+        let quarter = GeoBox::from_bbox(bbox, crs, 2, 2).unwrap();
+        let out = reader.read(&quarter, &opts).await.unwrap();
+        assert_eq!(
+            out.band_f32_slice(0).unwrap(),
+            [3.0, 7.0, 13.0, 17.0],
+            "EPSG:{epsg} 8x2 -> 2x2"
+        );
+    }
+}
+
+/// #3005: an alpha band is the mask, not data. `BandSelection::All` reads the data bands, as
+/// `point()` and `statistics()` do; naming the alpha band's index still reads it.
+#[tokio::test]
+async fn rgba_band_selection_all_reads_data_bands_and_masks_by_alpha() {
+    use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
+    // 2x2 chunky RGBA: pixel (col 0, row 1) is fully transparent.
+    let bytes = GeoTiffBuilder::new(2, 2)
+        .bounds([0.0, 0.0, 2.0, 2.0])
+        .extra_samples(&[2])
+        .build_raw(4, GeoTiffSample::U8, GeoTiffLayout::Chunky, |buf| {
+            for alpha in [255u8, 255, 0, 255] {
+                buf.extend_from_slice(&[10, 20, 30, alpha]);
+            }
+        });
+    let store = MemoryByteStore::new();
+    store.insert("mem://rgba.tif", bytes);
+    let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
+    let reader = CogReader::open(ctx, "mem://rgba.tif").await.unwrap();
+    assert_eq!(reader.info().band_count, 4);
+
+    let gbox = GeoBox::from_bbox([0.0, 0.0, 2.0, 2.0], CrsModel::WGS84, 2, 2).unwrap();
+    let read = |bands| {
+        let opts = ReadOpts {
+            bands,
+            resample: ResampleMode::Nearest,
+            ..ReadOpts::default()
+        };
+        let (reader, gbox) = (&reader, &gbox);
+        async move { reader.read(gbox, &opts).await.unwrap() }
+    };
+    let all = read(BandSelection::All).await;
+    assert_eq!(all.bands(), 3);
+    let names: Vec<&str> = all.band_meta.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["b1", "b2", "b3"]);
+    assert!(matches!(all.mask(), RasterMask::AlphaU8(m) if m == &[255, 255, 0, 255]));
+    assert_eq!(all.band_f32_slice(2).unwrap()[..2], [30.0, 30.0]);
+
+    let with_alpha = read(BandSelection::Indices(vec![1, 2, 3, 4])).await;
+    assert_eq!(with_alpha.bands(), 4);
+    assert_eq!(
+        with_alpha.band_f32_slice(3).unwrap(),
+        [255.0, 255.0, 0.0, 255.0]
+    );
+
+    let pt = reader.point(0.5, 1.5, &PointOpts::default()).await.unwrap();
+    assert_eq!(pt.values, [Some(10.0), Some(20.0), Some(30.0)]);
+    #[cfg(feature = "zonal")]
+    {
+        let stats = reader
+            .statistics(&DatasetStatsOpts::default())
+            .await
+            .unwrap();
+        assert_eq!(stats.bands.keys().collect::<Vec<_>>(), ["b1", "b2", "b3"]);
+    }
+}

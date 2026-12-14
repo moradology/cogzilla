@@ -221,14 +221,14 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
             (Some(w), None) => {
                 let w = w.clamp(1, 4096);
                 let h = ((nat_h as f64 / nat_w.max(1) as f64) * w as f64)
-                    .round()
+                    .ceil()
                     .clamp(1.0, 4096.0) as u32;
                 (w, h)
             }
             (None, Some(h)) => {
                 let h = h.clamp(1, 4096);
                 let w = ((nat_w as f64 / nat_h.max(1) as f64) * h as f64)
-                    .round()
+                    .ceil()
                     .clamp(1.0, 4096.0) as u32;
                 (w, h)
             }
@@ -238,19 +238,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 } else {
                     4096
                 };
-                if nat_w.max(nat_h) <= cap {
-                    (nat_w.max(1), nat_h.max(1))
-                } else if nat_w >= nat_h {
-                    let h = ((nat_h as f64 / nat_w as f64) * cap as f64)
-                        .round()
-                        .clamp(1.0, 4096.0) as u32;
-                    (cap, h)
-                } else {
-                    let w = ((nat_w as f64 / nat_h as f64) * cap as f64)
-                        .round()
-                        .clamp(1.0, 4096.0) as u32;
-                    (w, cap)
-                }
+                crate::plan::dims::max_size_dims(nat_w, nat_h, cap)
             }
         };
         let cogs = [cog.clone()];
@@ -419,7 +407,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 let pct = ((vp / feature_covered_px as f64) * 100.0).min(100.0);
                 obj.insert(
                     "valid_percent".into(),
-                    serde_json::json!((pct * 100.0).round() / 100.0),
+                    serde_json::json!((pct * 100.0).round_ties_even() / 100.0),
                 );
             }
             stat
@@ -551,36 +539,23 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
     // Unmasked full-image statistics: match rio-tiler's exact `max_size` target dimensions
     // and select the coarsest IFD that is >= target dimensions (falling back to IFD 0).
     let full = cog.index.full_res();
+    // rio-tiler rounds a derived side up (`math.ceil`), from the `height / width` ratio.
+    let ratio = f64::from(full.height.max(1)) / f64::from(full.width.max(1));
     let (out_w, out_h) = match (opts.width, opts.height) {
         (Some(w), Some(h)) => (w.clamp(1, 4096) as usize, h.clamp(1, 4096) as usize),
         (Some(w), None) => {
-            let w = w.clamp(1, 4096) as usize;
-            let h = ((full.height as f64 / full.width.max(1) as f64) * w as f64)
-                .round()
-                .clamp(1.0, 4096.0) as usize;
-            (w, h)
+            let w = w.clamp(1, 4096);
+            let h = (f64::from(w) * ratio).ceil().clamp(1.0, 4096.0);
+            (w as usize, h as usize)
         }
         (None, Some(h)) => {
-            let h = h.clamp(1, 4096) as usize;
-            let w = ((full.width as f64 / full.height.max(1) as f64) * h as f64)
-                .round()
-                .clamp(1.0, 4096.0) as usize;
-            (w, h)
+            let h = h.clamp(1, 4096);
+            let w = (f64::from(h) / ratio).ceil().clamp(1.0, 4096.0);
+            (w as usize, h as usize)
         }
         (None, None) => {
-            if full.width.max(full.height) <= max_size {
-                (full.width as usize, full.height as usize)
-            } else if full.width >= full.height {
-                let h = ((full.height as f64 / full.width as f64) * max_size as f64)
-                    .round()
-                    .max(1.0) as usize;
-                (max_size as usize, h)
-            } else {
-                let w = ((full.width as f64 / full.height as f64) * max_size as f64)
-                    .round()
-                    .max(1.0) as usize;
-                (w, max_size as usize)
-            }
+            let (w, h) = crate::plan::dims::max_size_dims(full.width, full.height, max_size);
+            (w as usize, h as usize)
         }
     };
     let mut ifd_idx = 0usize;

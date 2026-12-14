@@ -928,17 +928,26 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 );
             }
 
-            let (style, out_bands, band_meta) = crate::reader::resolve_band_selection(
-                &opts.bands,
-                full.samples_per_pixel.max(1),
-                |indices| band_meta_builder.build_band_meta(indices),
-            )?;
-
             let has_extra_alpha = cogzilla_codec::alpha_channel_index(
                 full.samples_per_pixel as usize,
                 &full.extra_samples,
             )
             .is_some();
+            // An alpha band is the mask, not data: `All` reads the data bands, as `point()`,
+            // `statistics()` and rio-tiler do. Naming its index still reads it as a band.
+            let data_bands;
+            let selection = match &opts.bands {
+                BandSelection::All if has_extra_alpha => {
+                    data_bands = BandSelection::Indices(select_default_bands(full, None));
+                    &data_bands
+                }
+                other => other,
+            };
+            let (style, out_bands, band_meta) = crate::reader::resolve_band_selection(
+                selection,
+                full.samples_per_pixel.max(1),
+                |indices| band_meta_builder.build_band_meta(indices),
+            )?;
             if let Some(bands_1based) = style.direct_band_indices()
                 && opts.return_mask
                 && !has_extra_alpha

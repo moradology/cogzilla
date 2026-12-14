@@ -35,7 +35,9 @@ pub use crate::shims::MAX_CONTOUR_LEVELS;
 pub enum BandSelection {
     /// Explicit list of 1-based band indices to read in order.
     Indices(Vec<u16>),
-    /// Read all bands in dataset order (default).
+    /// Read all data bands in dataset order (default). A raster's alpha band (`ExtraSamples`
+    /// alpha, as in RGBA or Gray+Alpha) is its validity mask and is left out, as in `point()`
+    /// and `statistics()`; name its index in [`BandSelection::Indices`] to read it as a band.
     #[default]
     All,
     /// Single point-wise or multi-stage focal [`ExprProgram`]. Readers automatically sample

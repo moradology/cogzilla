@@ -426,15 +426,24 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
             max_v,
         )
     } else {
+        // A raster read in its own projected CRS (UTM, LAEA, Albers, LCC, ...) is the plain
+        // affine of its grid: no round trip through lon/lat, so exact nearest ties stay exact.
+        let same_projected_crs = !crs.is_geographic() && dst_crs == crs;
         let is_separable_fast = dst_affine.is_none()
             && rpc_ctx.is_none()
             && ifd.gcp_poly.is_none()
             && ifd.crs_to_pixel.is_axis_aligned()
-            && is_separable_crs(dst_crs)
-            && is_separable_crs(crs);
+            && (same_projected_crs || (is_separable_crs(dst_crs) && is_separable_crs(crs)));
         if is_separable_fast {
             let lon_domain = crs.lon_domain(&ifd.pixel_to_crs, ifd.width);
             let crs_to_pixel = ifd.crs_to_pixel;
+            let to_src = |x: f64, y: f64| {
+                if same_projected_crs {
+                    (x, y)
+                } else {
+                    dst_to_src_crs(dst_crs, crs, lon_domain, x, y)
+                }
+            };
             let (origin_x, origin_y) = match dst_crs.projection() {
                 Projection::CylindricalEqualArea(cea) => {
                     (cea.false_easting(), cea.false_northing())
@@ -446,7 +455,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
             let mut max_u = f32::NEG_INFINITY;
             for (px, slot) in u_cols.iter_mut().enumerate() {
                 let x_coord = bbox[0] + (px as f64 + 0.5) * dlx;
-                let (sx, _) = dst_to_src_crs(dst_crs, crs, lon_domain, x_coord, origin_y);
+                let (sx, _) = to_src(x_coord, origin_y);
                 if sx.is_finite() {
                     let uu = compact(crs_to_pixel.a * sx + crs_to_pixel.c - 0.5);
                     if uu >= -margin_x && uu <= u_limit {
@@ -461,7 +470,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
             let mut max_v = f32::NEG_INFINITY;
             for (py, slot) in v_rows.iter_mut().enumerate() {
                 let y_coord = bbox[3] - (py as f64 + 0.5) * dly;
-                let (_, sy) = dst_to_src_crs(dst_crs, crs, lon_domain, origin_x, y_coord);
+                let (_, sy) = to_src(origin_x, y_coord);
                 if sy.is_finite() {
                     let vv = compact(crs_to_pixel.e * sy + crs_to_pixel.f - 0.5);
                     if vv >= -margin_y && vv <= v_limit {
