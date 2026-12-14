@@ -163,6 +163,7 @@ fn a_pixel_selection_is_painted_by_rio_tilers_rules() {
         .unwrap(),
         [10, 20, 30, 255, 0, 20, 0, 255, 0, 0, 0, 0]
     );
+    // Non-finite samples (±Inf) are treated as transparent nodata (#2785).
     assert_eq!(
         paint_selected_from_pq(
             selected(1, &[f32::INFINITY, f32::NEG_INFINITY]),
@@ -172,7 +173,7 @@ fn a_pixel_selection_is_painted_by_rio_tilers_rules() {
             None
         )
         .unwrap(),
-        [255, 255, 255, 255, 0, 0, 0, 255]
+        [0, 0, 0, 0, 0, 0, 0, 0]
     );
     assert_eq!(
         paint_selected_from_pq(

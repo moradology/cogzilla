@@ -33,6 +33,46 @@ fn lupton_preserves_hue_ratios_without_bright_channel_clipping() {
 }
 
 #[test]
+fn lupton_matches_the_asinh_formula_and_is_black_where_intensity_is_not_finite() {
+    let p = LuptonParams {
+        q: 8.0,
+        stretch: 0.5,
+        minimum: [0.1, 0.0, 0.2],
+    };
+    // Lupton et al. (2004): x' = x * asinh(Q I / s) / (Q I), I the mean, scaled down by the max past 1.
+    let oracle = |rgb: [f64; 3]| {
+        let x: [f64; 3] = std::array::from_fn(|c| (rgb[c] - f64::from(p.minimum[c])).max(0.0));
+        let i = (x[0] + x[1] + x[2]) / 3.0;
+        let k = (8.0 * i / 0.5).asinh() / (8.0 * i);
+        let m = x.iter().map(|v| v * k).fold(1.0, f64::max);
+        x.map(|v| (v * k / m * 255.0).round())
+    };
+    for rgb in [
+        [0.3, 0.2, 0.25],
+        [5.0, 1.0, 0.2],
+        [0.11, 0.0, 0.2],
+        [1e30, 2e30, 3e30],
+    ] {
+        assert_eq!(lupton_rgb_f64(rgb, &p), oracle(rgb), "{rgb:?}");
+    }
+    let (inf, nan) = (f64::INFINITY, f64::NAN);
+    for rgb in [
+        [0.0, 0.0, 0.2],
+        [inf; 3],
+        [inf, 1.0, 1.0],
+        [inf, -inf, 1.0],
+        [nan, inf, -inf],
+        [1e308; 3],
+    ] {
+        assert_eq!(lupton_rgb_f64(rgb, &p), [0.0; 3], "{rgb:?}");
+    }
+    // A negative infinity, or a NaN, is under the pedestal as far as the clamp to 0 goes.
+    for rgb in [[-inf, 1.0, 1.0], [nan, 1.0, 1.0]] {
+        assert_eq!(lupton_rgb_f64(rgb, &p), oracle([0.0, 1.0, 1.0]), "{rgb:?}");
+    }
+}
+
+#[test]
 #[allow(clippy::manual_is_multiple_of)] // keep MSRV 1.88 compatible
 fn fused_nonclean_rgb_matches_scalar_reference_nearest_and_bilinear() {
     use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};

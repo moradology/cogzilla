@@ -1957,7 +1957,8 @@ pub fn lupton_rgb_f32(r: f32, g: f32, b: f32, params: &LuptonParams) -> [f32; 3]
 fn lupton_rgb_f64(rgb: [f64; 3], params: &LuptonParams) -> [f64; 3] {
     let [rl, gl, bl] = std::array::from_fn(|c| (rgb[c] - f64::from(params.minimum[c])).max(0.0));
     let intensity = (rl + gl + bl) * (1.0 / 3.0);
-    if intensity <= 0.0 || intensity.is_nan() {
+    // An infinite channel, or finite ones whose sum overflows, would give `asinh(inf) / inf = NaN`.
+    if !(intensity > 0.0 && intensity.is_finite()) {
         return [0.0, 0.0, 0.0];
     }
     let q = f64::from(params.q).max(1e-6);
