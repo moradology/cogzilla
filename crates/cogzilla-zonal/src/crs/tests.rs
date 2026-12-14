@@ -288,3 +288,203 @@ fn matching_utm_grid_preserves_straight_pixel_edges() {
         assert_eq!((window.width, window.height), (3, 3));
     }
 }
+
+fn assert_mask_grid(
+    mask: &PolygonMask,
+    dst: &CrsModel,
+    bounds: [f64; 4],
+    oracle: &exactcover::PolygonMask,
+) {
+    let grid = Grid::from_bbox(bounds, 65, 63, GridKind::Planar).unwrap();
+    let expected = oracle.rasterize_all_touched(&grid).unwrap();
+    let actual = mask.rasterize_all_touched_in_crs(65, 63, bounds, dst);
+    let differences = actual.iter().zip(&expected).filter(|(a, b)| a != b).count();
+    assert_eq!((mask.bbox_in_crs(dst), differences), (oracle.bbox(), 0));
+    assert_eq!(actual.len(), expected.len());
+    let (bits, count) = mask.rasterize_all_touched_bits_in_crs(65, 63, bounds, dst);
+    assert_eq!(count, expected.iter().filter(|&&v| v).count());
+    assert_eq!(bits.len(), expected.len().div_ceil(32));
+    for (i, on) in expected.into_iter().enumerate() {
+        assert_eq!(bits[i / 32] & (1 << (i % 32)) != 0, on, "pixel {i}");
+    }
+}
+
+fn check_planar(code: u32, bounds: [f64; 4], geometry: ZoneGeometry) {
+    let source = CrsModel::from_epsg(code).unwrap();
+    let dst = CrsModel::from_wkt(&format!(r#"PROJCRS["test",ID["EPSG",{code}]]"#))
+        .unwrap()
+        .0;
+    assert!(same_crs(&source, &dst));
+    let oracle = exactcover::PolygonMask::from_geometry(&geometry).unwrap();
+    for (mask, _) in [
+        PolygonMask::from_zone_geometry_in_crs(&geometry, Some(&source)).unwrap(),
+        PolygonMask::from_geojson_in_crs(&geometry.to_geojson(), Some(&source)).unwrap(),
+    ] {
+        assert_mask_grid(&mask, &dst, bounds, &oracle);
+    }
+}
+
+fn pole_box() -> ZoneGeometry {
+    ZoneGeometry::Polygon(vec![vec![
+        [-1200000., -800000.],
+        [1200000., -800000.],
+        [1200000., 1100000.],
+        [-1200000., 1100000.],
+        [-1200000., -800000.],
+    ]])
+}
+
+#[test]
+fn planar_north_pole() {
+    check_planar(3413, [-2000000., -2000000., 2000000., 2000000.], pole_box());
+}
+
+#[test]
+fn planar_south_pole() {
+    check_planar(3031, [-2000000., -2000000., 2000000., 2000000.], pole_box());
+}
+
+fn long_edges(scale: f64) -> ZoneGeometry {
+    let ring = |points: &[(f64, f64)]| {
+        points
+            .iter()
+            .map(|&(x, y)| [500000. + x * scale, y * 1000000.])
+            .collect()
+    };
+    ZoneGeometry::MultiPolygon(vec![
+        vec![
+            ring(&[(-3., 1.), (2., 6.), (-3., 6.), (-3., 1.)]),
+            ring(&[(-2., 3.), (-2., 5.), (-1., 5.), (-2., 3.)]),
+        ],
+        vec![ring(&[(1., 1.), (3., 1.), (3., 4.), (1., 1.)])],
+    ])
+}
+
+#[test]
+fn planar_utm() {
+    check_planar(32633, [100000., 0., 900000., 7000000.], long_edges(100000.));
+}
+
+#[test]
+fn planar_mercator() {
+    check_planar(
+        3857,
+        [-3500000., 0., 4500000., 7000000.],
+        long_edges(1000000.),
+    );
+}
+
+#[test]
+fn planar_empty_and_cross_crs() {
+    let src = CrsModel::from_epsg(32633).unwrap();
+    let dst = CrsModel::from_epsg(3857).unwrap();
+    let bounds = [900000., 0., 2400000., 8000000.];
+    assert_mask_grid(
+        &PolygonMask::empty(),
+        &dst,
+        bounds,
+        &exactcover::PolygonMask::default(),
+    );
+    let geometry = long_edges(100000.);
+    let mask = PolygonMask::from_zone_geometry_in_crs(&geometry, Some(&src))
+        .unwrap()
+        .0;
+    let wgs = exactcover::PolygonMask::from_geometry_with(&geometry, |x, y| {
+        Some(src.to_lonlat_deg(x, y))
+    })
+    .unwrap();
+    let convert = |x, y| Some(dst.from_lonlat_deg(x, y));
+    let grid = Grid::from_bbox(bounds, 65, 63, GridKind::Planar).unwrap();
+    let expected = wgs.rasterize_all_touched_with(&grid, convert).unwrap();
+    assert!(expected.contains(&true) && expected.contains(&false));
+    assert_eq!(mask.bbox_in_crs(&dst), wgs.bbox_in_grid(convert));
+    assert_eq!(
+        mask.rasterize_all_touched_in_crs(65, 63, bounds, &dst),
+        expected
+    );
+}
+
+#[test]
+fn planar_grid_stats_preserve_coverage() {
+    let crs = CrsModel::from_epsg(3857).unwrap();
+    let geometry = long_edges(1000000.);
+    let mask = PolygonMask::from_zone_geometry_in_crs(&geometry, Some(&crs))
+        .unwrap()
+        .0;
+    let bounds = [-3500000., 0., 4500000., 7000000.];
+    let grid = Grid::from_bbox(bounds, 16, 14, GridKind::Planar).unwrap();
+    let area = exactcover::PolygonMask::from_geometry(&geometry)
+        .unwrap()
+        .project(&grid)
+        .area_px();
+    let opts = StatsOptions::default();
+    for stats in [
+        compute_exact_grid_polygon_stats_in_crs(
+            &[("b", "", &[1.; 224])],
+            bounds,
+            &crs,
+            16,
+            14,
+            &mask,
+            &opts,
+        ),
+        compute_exact_grid_polygon_stats_in_crs_f64(
+            &[("b", "", &[1.; 224])],
+            bounds,
+            &crs,
+            16,
+            14,
+            &mask,
+            &opts,
+        ),
+    ] {
+        assert_eq!(stats.unwrap()["b"]["count"], area);
+    }
+}
+
+#[test]
+fn planar_gcp_warps_source_edges() {
+    let crs = CrsModel::from_epsg(3413).unwrap();
+    let geometry = pole_box();
+    let mask = PolygonMask::from_zone_geometry_in_crs(&geometry, Some(&crs))
+        .unwrap()
+        .0;
+    let mut ties = Vec::new();
+    for x in [-2., 0., 2.] {
+        for y in [-2., 0., 2.] {
+            ties.extend([
+                20. + 10. * x,
+                20. - 10. * y + x * x,
+                0.,
+                x * 1000000.,
+                y * 1000000.,
+                0.,
+            ]);
+        }
+    }
+    let fit = cogzilla_raster::fit_gcps(&ties, false).unwrap();
+    let poly = fit.poly().unwrap();
+    let desc = GridDesc {
+        width: 48,
+        height: 48,
+        pixel_to_crs: Affine2D {
+            a: 1.,
+            b: 0.,
+            c: 0.,
+            d: 0.,
+            e: 1.,
+            f: 0.,
+        },
+        gcp_poly: Some(poly),
+    };
+    let grid = ec_grid(&desc.pixel_to_crs, 48, 48, false).unwrap();
+    let oracle = exactcover::PolygonMask::from_geometry(&geometry)
+        .unwrap()
+        .project_with(&grid, |x, y| Some(poly.crs_to_pixel(x, y)));
+    assert_eq!(
+        project_mask_to_grid(&mask, &crs, &desc, false)
+            .unwrap()
+            .area_px(),
+        oracle.area_px()
+    );
+}
