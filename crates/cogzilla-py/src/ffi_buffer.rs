@@ -22,6 +22,7 @@ struct RawPlaneInfo {
     npy_type: NPY_TYPES,
     itemsize: usize,
     len_elems: usize,
+    len_bytes: usize,
 }
 
 fn plane_raw_info(planes: &RasterPlanes) -> RawPlaneInfo {
@@ -48,47 +49,71 @@ fn plane_raw_info(planes: &RasterPlanes) -> RawPlaneInfo {
         | SampleType::CInt16
         | SampleType::CInt32 => unreachable!("RasterPlanes does not store {st:?}"),
     };
+    let raw = planes.as_raw_bytes();
     RawPlaneInfo {
-        ptr: planes.as_raw_bytes().as_ptr(),
+        ptr: raw.as_ptr(),
+        len_bytes: raw.len(),
         npy_type,
         itemsize: st.bytes_per_sample(),
         len_elems: planes.len(),
     }
 }
 
+/// C-contiguous NumPy dims/strides for `dims` x `itemsize`, rejecting any layout whose byte size
+/// overflows `usize`/`npy_intp` or exceeds `backing_bytes`.
+fn checked_view_layout(
+    dims: &[usize],
+    itemsize: usize,
+    backing_bytes: usize,
+) -> Result<(Vec<npy_intp>, Vec<npy_intp>), String> {
+    let required = dims
+        .iter()
+        .try_fold(itemsize, |acc, &d| acc.checked_mul(d))
+        .ok_or("array byte size overflows usize")?;
+    if required > backing_bytes {
+        return Err(format!(
+            "backing buffer too small for array view: {backing_bytes} < {required} bytes"
+        ));
+    }
+    let npy_dims = dims
+        .iter()
+        .map(|&d| npy_intp::try_from(d).map_err(|_| "dimension exceeds npy_intp::MAX"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut npy_strides: Vec<npy_intp> = vec![0; dims.len()];
+    let mut stride = npy_intp::try_from(itemsize).map_err(|_| "itemsize exceeds npy_intp::MAX")?;
+    for i in (0..dims.len()).rev() {
+        npy_strides[i] = stride;
+        stride = stride
+            .checked_mul(npy_dims[i])
+            .ok_or("array stride overflow")?;
+    }
+    Ok((npy_dims, npy_strides))
+}
+
 /// Construct a read-only (`WRITEABLE = false`, `OWNDATA = false`) NumPy array backed by a
 /// `PyCapsule` owning `owner`.
 ///
+/// Fails with `ValueError` (before calling into NumPy) when `dims.iter().product() * itemsize`
+/// overflows or exceeds `backing_bytes`.
+///
 /// # Safety
 /// `data_ptr` must remain valid and immutable for as long as `owner` is alive, and must point
-/// to at least `dims.iter().product() * itemsize` readable bytes with C-contiguous layout.
+/// to at least `backing_bytes` readable bytes.
+#[allow(clippy::too_many_arguments)]
 unsafe fn build_readonly_numpy_view<T: Send + 'static>(
     py: Python<'_>,
     owner: T,
     capsule_name: &'static std::ffi::CStr,
     data_ptr: *const u8,
+    backing_bytes: usize,
     npy_type: NPY_TYPES,
     itemsize: usize,
     dims: &[usize],
 ) -> PyResult<Py<PyAny>> {
     let nd = i32::try_from(dims.len())
         .map_err(|_| PyValueError::new_err("array rank exceeds i32::MAX"))?;
-    let mut npy_dims: Vec<npy_intp> = Vec::with_capacity(dims.len());
-    for &d in dims {
-        npy_dims.push(
-            npy_intp::try_from(d)
-                .map_err(|_| PyValueError::new_err("dimension exceeds npy_intp::MAX"))?,
-        );
-    }
-    let mut npy_strides: Vec<npy_intp> = vec![0; dims.len()];
-    let mut stride = npy_intp::try_from(itemsize)
-        .map_err(|_| PyValueError::new_err("itemsize exceeds npy_intp::MAX"))?;
-    for i in (0..dims.len()).rev() {
-        npy_strides[i] = stride;
-        stride = stride
-            .checked_mul(npy_dims[i])
-            .ok_or_else(|| PyValueError::new_err("array stride overflow"))?;
-    }
+    let (mut npy_dims, mut npy_strides) =
+        checked_view_layout(dims, itemsize, backing_bytes).map_err(PyValueError::new_err)?;
 
     let capsule = PyCapsule::new_with_value(py, owner, capsule_name)?;
 
@@ -166,6 +191,7 @@ pub fn raster_buffer_to_numpy(py: Python<'_>, buf: Arc<RasterBuffer>) -> PyResul
                     buf,
                     c"cogzilla.RasterBuffer",
                     ptr,
+                    info.len_bytes,
                     info.npy_type,
                     info.itemsize,
                     &[c, h, w],
@@ -182,6 +208,7 @@ pub fn raster_buffer_to_numpy(py: Python<'_>, buf: Arc<RasterBuffer>) -> PyResul
                 flat.extend_from_slice(&plane);
             }
             let ptr = flat.as_ptr().cast::<u8>();
+            let backing = std::mem::size_of_val(flat.as_slice());
             // SAFETY: `flat` is moved into the `PyCapsule` base and stays valid & immutable
             // for the lifetime of the read-only NumPy array.
             unsafe {
@@ -190,6 +217,7 @@ pub fn raster_buffer_to_numpy(py: Python<'_>, buf: Arc<RasterBuffer>) -> PyResul
                     flat,
                     c"cogzilla.RasterBufferF32",
                     ptr,
+                    backing,
                     NPY_TYPES::NPY_FLOAT,
                     std::mem::size_of::<f32>(),
                     &[c, h, w],
@@ -234,6 +262,7 @@ pub fn raster_band_to_numpy(
             // SAFETY: `elem_off + pixels <= info.len_elems`, so `info.ptr.add(byte_off)` is
             // within the same allocation owned by `buf` (`Arc<RasterBuffer>`).
             let ptr = unsafe { info.ptr.add(byte_off) };
+            let backing = info.len_bytes.saturating_sub(byte_off);
             // SAFETY: `buf` is moved into the `PyCapsule` base; `ptr` points to `h * w` valid
             // immutable elements of `info.itemsize` bytes.
             unsafe {
@@ -242,6 +271,7 @@ pub fn raster_band_to_numpy(
                     buf,
                     c"cogzilla.RasterBand",
                     ptr,
+                    backing,
                     info.npy_type,
                     info.itemsize,
                     &[h, w],
@@ -263,6 +293,7 @@ pub fn raster_band_to_numpy(
                         buf,
                         c"cogzilla.RasterBand",
                         ptr,
+                        info.len_bytes,
                         info.npy_type,
                         info.itemsize,
                         &[h, w],
@@ -275,6 +306,7 @@ pub fn raster_band_to_numpy(
                     interleaved.push([r, i]);
                 }
                 let ptr = interleaved.as_ptr().cast::<u8>();
+                let backing = std::mem::size_of_val(interleaved.as_slice());
                 // SAFETY: `interleaved` is moved into the `PyCapsule` base.
                 unsafe {
                     build_readonly_numpy_view(
@@ -282,6 +314,7 @@ pub fn raster_band_to_numpy(
                         interleaved,
                         c"cogzilla.ComplexBandF32",
                         ptr,
+                        backing,
                         NPY_TYPES::NPY_CFLOAT,
                         std::mem::size_of::<[f32; 2]>(),
                         &[h, w],
@@ -294,6 +327,7 @@ pub fn raster_band_to_numpy(
                     interleaved.push([r, i]);
                 }
                 let ptr = interleaved.as_ptr().cast::<u8>();
+                let backing = std::mem::size_of_val(interleaved.as_slice());
                 // SAFETY: `interleaved` is moved into the `PyCapsule` base.
                 unsafe {
                     build_readonly_numpy_view(
@@ -301,6 +335,7 @@ pub fn raster_band_to_numpy(
                         interleaved,
                         c"cogzilla.ComplexBandF64",
                         ptr,
+                        backing,
                         NPY_TYPES::NPY_CDOUBLE,
                         std::mem::size_of::<[f64; 2]>(),
                         &[h, w],
@@ -323,6 +358,7 @@ pub fn raster_mask_to_numpy(py: Python<'_>, buf: Arc<RasterBuffer>) -> PyResult<
                 return Err(PyValueError::new_err("mask buffer smaller than H*W"));
             }
             let ptr = alpha.as_ptr();
+            let backing = alpha.len();
             // SAFETY: `buf` owns `RasterMask::AlphaU8(alpha)` and is moved into the `PyCapsule`
             // base of the read-only NumPy array.
             unsafe {
@@ -331,6 +367,7 @@ pub fn raster_mask_to_numpy(py: Python<'_>, buf: Arc<RasterBuffer>) -> PyResult<
                     buf,
                     c"cogzilla.RasterMask",
                     ptr,
+                    backing,
                     NPY_TYPES::NPY_UBYTE,
                     std::mem::size_of::<u8>(),
                     &[h, w],
@@ -340,6 +377,7 @@ pub fn raster_mask_to_numpy(py: Python<'_>, buf: Arc<RasterBuffer>) -> PyResult<
         RasterMask::AllValid => {
             let valid = vec![255u8; pixels];
             let ptr = valid.as_ptr();
+            let backing = valid.len();
             // SAFETY: `valid` is moved into the `PyCapsule` base of the read-only NumPy array.
             unsafe {
                 build_readonly_numpy_view(
@@ -347,6 +385,7 @@ pub fn raster_mask_to_numpy(py: Python<'_>, buf: Arc<RasterBuffer>) -> PyResult<
                     valid,
                     c"cogzilla.RasterMaskAllValid",
                     ptr,
+                    backing,
                     NPY_TYPES::NPY_UBYTE,
                     std::mem::size_of::<u8>(),
                     &[h, w],
@@ -366,6 +405,7 @@ pub fn burned_labels_to_numpy(py: Python<'_>, labels: BurnedLabels) -> PyResult<
             height,
         } => {
             let ptr = data.as_ptr().cast::<u8>();
+            let backing = std::mem::size_of_val(&data[..]);
             let dims = [*height as usize, *width as usize];
             // SAFETY: `labels` (`Arc<BurnedLabels>`) owns `data` and is moved into the `PyCapsule` base.
             unsafe {
@@ -374,6 +414,7 @@ pub fn burned_labels_to_numpy(py: Python<'_>, labels: BurnedLabels) -> PyResult<
                     labels,
                     c"cogzilla.BurnedLabelsI32",
                     ptr,
+                    backing,
                     NPY_TYPES::NPY_INT,
                     std::mem::size_of::<i32>(),
                     &dims,
@@ -386,6 +427,7 @@ pub fn burned_labels_to_numpy(py: Python<'_>, labels: BurnedLabels) -> PyResult<
             height,
         } => {
             let ptr = data.as_ptr().cast::<u8>();
+            let backing = std::mem::size_of_val(&data[..]);
             let dims = [*height as usize, *width as usize];
             // SAFETY: `labels` (`Arc<BurnedLabels>`) owns `data` and is moved into the `PyCapsule` base.
             unsafe {
@@ -394,6 +436,7 @@ pub fn burned_labels_to_numpy(py: Python<'_>, labels: BurnedLabels) -> PyResult<
                     labels,
                     c"cogzilla.BurnedLabelsU32",
                     ptr,
+                    backing,
                     NPY_TYPES::NPY_UINT,
                     std::mem::size_of::<u32>(),
                     &dims,
@@ -407,6 +450,7 @@ pub fn burned_labels_to_numpy(py: Python<'_>, labels: BurnedLabels) -> PyResult<
             height,
         } => {
             let ptr = data.as_ptr().cast::<u8>();
+            let backing = std::mem::size_of_val(&data[..]);
             let dims = [*classes, *height as usize, *width as usize];
             // SAFETY: `labels` (`Arc<BurnedLabels>`) owns `data` and is moved into the `PyCapsule` base.
             unsafe {
@@ -415,6 +459,7 @@ pub fn burned_labels_to_numpy(py: Python<'_>, labels: BurnedLabels) -> PyResult<
                     labels,
                     c"cogzilla.BurnedLabelsF32",
                     ptr,
+                    backing,
                     NPY_TYPES::NPY_FLOAT,
                     std::mem::size_of::<f32>(),
                     &dims,
@@ -511,4 +556,52 @@ pub fn py_buffer_to_bytes(obj: &Bound<'_, PyAny>) -> PyResult<Bytes> {
     Err(PyBufferError::new_err(
         "expected a str path/URL, bytes, bytearray, or memoryview",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::checked_view_layout;
+
+    /// Exact-arithmetic oracle: required bytes as `u128` (cannot overflow for these inputs).
+    fn oracle_bytes(dims: &[usize], itemsize: usize) -> u128 {
+        dims.iter()
+            .fold(itemsize as u128, |acc, &d| acc * d as u128)
+    }
+
+    #[test]
+    fn layout_matches_exact_oracle_and_rejects_short_buffers() {
+        let shapes: &[&[usize]] = &[
+            &[],
+            &[0],
+            &[7],
+            &[3, 0],
+            &[256, 256],
+            &[4, 3, 5],
+            &[1, 1, 1],
+        ];
+        // bool/u8, i16, f32, f64/complex64, complex128.
+        for &itemsize in &[1usize, 2, 4, 8, 16] {
+            for &dims in shapes {
+                let required = usize::try_from(oracle_bytes(dims, itemsize)).unwrap();
+                let (npy_dims, strides) = checked_view_layout(dims, itemsize, required)
+                    .unwrap_or_else(|e| panic!("{dims:?} x {itemsize}: {e}"));
+                assert_eq!(npy_dims.len(), dims.len());
+                if let Some(&last) = strides.last() {
+                    assert_eq!(last as usize, itemsize);
+                }
+                assert!(checked_view_layout(dims, itemsize, required + 1).is_ok());
+                if required > 0 {
+                    assert!(checked_view_layout(dims, itemsize, required - 1).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn layout_rejects_overflowing_dims() {
+        assert!(checked_view_layout(&[usize::MAX, 2], 1, usize::MAX).is_err());
+        assert!(checked_view_layout(&[usize::MAX / 8 + 1], 8, usize::MAX).is_err());
+        // Fits `usize` and the backing size, but the dimension exceeds `npy_intp::MAX`.
+        assert!(checked_view_layout(&[usize::MAX], 1, usize::MAX).is_err());
+    }
 }
