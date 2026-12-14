@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
 
@@ -93,6 +94,11 @@ pub struct CachedStore<S> {
     cache: Arc<SingleflightLruCache<CachedValue>>,
     hits: Arc<AtomicU64>,
     misses: Arc<AtomicU64>,
+    /// Monotonic ticket source for conditional refreshes (ordered by issue time).
+    refresh_seq: Arc<AtomicU64>,
+    /// Highest refresh ticket published per object key, so an older in-flight conditional
+    /// refresh can never overwrite a newer publication.
+    published_seq: Arc<Mutex<HashMap<Arc<str>, u64>>>,
     store_id: u64,
 }
 
@@ -124,6 +130,8 @@ impl<S> CachedStore<S> {
             )),
             hits: Arc::new(AtomicU64::new(0)),
             misses: Arc::new(AtomicU64::new(0)),
+            refresh_seq: Arc::new(AtomicU64::new(0)),
+            published_seq: Arc::new(Mutex::new(HashMap::new())),
             store_id: super::next_middleware_store_id(),
         }
     }
@@ -155,6 +163,25 @@ impl<S> CachedStore<S> {
     /// Clear all cached ranges, suffixes, and objects.
     pub fn clear(&self) {
         self.cache.clear();
+        self.published_seq
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Publish a conditional-refresh result for `key` unless a refresh with a newer ticket has
+    /// already been published (an older, slower refresh must not clobber newer metadata).
+    fn publish_refresh(&self, key: Arc<str>, entry: CachedValue, seq: u64, epoch: u64) {
+        let weight = CachedValue::entry_bytes(&key, &entry);
+        let mut published = self
+            .published_seq
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let last = published.entry(key.clone()).or_insert(0);
+        if seq > *last {
+            *last = seq;
+            self.cache.put_if_epoch(key, entry, weight, epoch);
+        }
     }
 
     /// Evict all cached entries associated with `uri`.
@@ -174,6 +201,20 @@ impl<S> CachedStore<S> {
     pub fn into_inner(self) -> S {
         self.inner
     }
+}
+
+/// Single validator shared by every cached range in `hits`, or `None` when any range lacks
+/// validator metadata or the ranges disagree (revision consistency cannot be established).
+fn consistent_validator(hits: &[(Option<String>, Option<String>)]) -> Option<RemoteValidator> {
+    let (first, rest) = hits.split_first()?;
+    if rest.iter().any(|h| h != first) {
+        return None;
+    }
+    let v = RemoteValidator {
+        etag: first.0.clone(),
+        last_modified: first.1.clone(),
+    };
+    v.is_present().then_some(v)
 }
 
 #[inline]
@@ -387,6 +428,8 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
             let mut missing_slots = Vec::new();
             let mut missing_reqs = Vec::new();
             let mut hit_count = 0u64;
+            // Validators carried by the cached ranges served in this batch.
+            let mut hit_validators: Vec<(Option<String>, Option<String>)> = Vec::new();
 
             for (idx, req) in reqs_owned.iter().enumerate() {
                 let key = range_key(&uri_owned, req.offset, u64::from(req.len));
@@ -396,6 +439,7 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                         None => entry.as_range().is_some(),
                     };
                     if valid && let CachedValue::Range { resp, .. } = entry {
+                        hit_validators.push((resp.etag.clone(), resp.last_modified.clone()));
                         results[idx] = resp.bytes;
                         hit_count += 1;
                         continue;
@@ -409,23 +453,80 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                 });
             }
 
-            if hit_count > 0 {
-                store.hits.fetch_add(hit_count, Ordering::Relaxed);
-            }
             if missing_reqs.is_empty() {
+                if hit_count > 0 {
+                    store.hits.fetch_add(hit_count, Ordering::Relaxed);
+                }
                 return Ok(results);
             }
 
+            // Validator used to fetch the missing ranges. For unvalidated batches that mix cache
+            // hits with misses, the missing ranges must come from the same revision as the hits:
+            // pin to the hits' validator, or refetch the whole batch if it cannot be established.
+            let mut pin = val_owned.clone();
+            let mut refetch_all = false;
+            if val_owned.is_none() && hit_count > 0 {
+                match consistent_validator(&hit_validators) {
+                    Some(v) => pin = Some(v),
+                    None => refetch_all = true,
+                }
+            }
+            if refetch_all {
+                missing_slots = (0..reqs_owned.len()).collect();
+                missing_reqs = reqs_owned
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| TileByteReq {
+                        slot: i,
+                        offset: r.offset,
+                        len: r.len,
+                    })
+                    .collect();
+                hit_count = 0;
+            }
+
+            if hit_count > 0 {
+                store.hits.fetch_add(hit_count, Ordering::Relaxed);
+            }
             store
                 .misses
                 .fetch_add(missing_reqs.len() as u64, Ordering::Relaxed);
             let epoch = store.cache.clear_epoch();
-            let fetched = match val_owned.as_ref() {
+            let fetched = match pin.as_ref() {
                 Some(v) => {
-                    store
+                    match store
                         .inner
                         .get_ranges_validated(&uri_owned, &missing_reqs, max_concurrency, Some(v))
-                        .await?
+                        .await
+                    {
+                        Ok(f) => f,
+                        Err(e)
+                            if val_owned.is_none()
+                                && matches!(e.root(), IoError::SourceChanged { .. }) =>
+                        {
+                            // The object was replaced since the hits were cached: the hits are
+                            // stale, so refetch the complete batch from the current revision.
+                            pin = None;
+                            missing_slots = (0..reqs_owned.len()).collect();
+                            missing_reqs = reqs_owned
+                                .iter()
+                                .enumerate()
+                                .map(|(i, r)| TileByteReq {
+                                    slot: i,
+                                    offset: r.offset,
+                                    len: r.len,
+                                })
+                                .collect();
+                            store
+                                .misses
+                                .fetch_add(missing_reqs.len() as u64, Ordering::Relaxed);
+                            store
+                                .inner
+                                .get_ranges(&uri_owned, &missing_reqs, max_concurrency)
+                                .await?
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
                 None => {
                     store
@@ -434,6 +535,7 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                         .await?
                 }
             };
+            let val_owned = pin;
 
             for ((slot, req), bytes) in missing_slots
                 .into_iter()
@@ -539,6 +641,7 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
             // Conditional requests with a pinned validator must revalidate with the inner store.
             if let Some(val) = val_owned {
                 let epoch = store.cache.clear_epoch();
+                let seq = store.refresh_seq.fetch_add(1, Ordering::AcqRel) + 1;
                 let res = store
                     .inner
                     .get_object_conditional(&uri_owned, max_bytes, Some(&val))
@@ -555,8 +658,7 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                         validator: validator.clone(),
                         from_conditional: true,
                     };
-                    let weight = CachedValue::entry_bytes(&key, &entry);
-                    store.cache.put_if_epoch(key, entry, weight, epoch);
+                    store.publish_refresh(key, entry, seq, epoch);
                 }
                 return Ok(res);
             }
@@ -662,5 +764,230 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
 
     fn store_id(&self) -> u64 {
         self.store_id
+    }
+}
+
+#[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use tokio::sync::Notify;
+
+    use super::*;
+    use crate::ByteStore;
+
+    const URI: &str = "mem://cache-consistency/obj";
+
+    /// Minimal origin: a single object whose revision (`etag` + fill byte) can be swapped, and
+    /// whose pinned conditional reads can be held open to force completion reordering.
+    #[derive(Clone)]
+    struct RevStore {
+        rev: Arc<Mutex<(String, u8)>>,
+        started: Arc<AtomicUsize>,
+        gates: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+    }
+
+    impl RevStore {
+        fn new(etag: &str, fill: u8) -> Self {
+            Self {
+                rev: Arc::new(Mutex::new((etag.into(), fill))),
+                started: Arc::new(AtomicUsize::new(0)),
+                gates: Arc::new(Mutex::new(HashMap::new())),
+            }
+        }
+
+        fn set_rev(&self, etag: &str, fill: u8) {
+            *self.rev.lock().unwrap() = (etag.into(), fill);
+        }
+    }
+
+    impl ByteStore for RevStore {
+        fn get_range(
+            &self,
+            _uri: &str,
+            _offset: u64,
+            len: u64,
+        ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+            let (etag, fill) = self.rev.lock().unwrap().clone();
+            async move {
+                Ok(RangeResponse {
+                    bytes: Bytes::from(vec![fill; len as usize]),
+                    etag: Some(etag),
+                    last_modified: None,
+                    total_size: Some(1024),
+                })
+            }
+        }
+
+        fn get_suffix(
+            &self,
+            _uri: &str,
+            _suffix_len: u64,
+        ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + MaybeSend {
+            async { Ok(None) }
+        }
+
+        fn get_size(
+            &self,
+            _uri: &str,
+        ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
+            async { Ok(Some(1024)) }
+        }
+
+        fn get_bytes_capped(
+            &self,
+            _uri: &str,
+            _max_bytes: usize,
+        ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
+            async { Err(IoError::Transport("unexpected unconditional read".into())) }
+        }
+
+        fn get_object_conditional(
+            &self,
+            _uri: &str,
+            _max_bytes: usize,
+            validator: Option<&RemoteValidator>,
+        ) -> impl Future<Output = Result<ConditionalBytes, IoError>> + MaybeSend {
+            let pinned = validator.and_then(|v| v.etag.clone());
+            let gates = self.gates.clone();
+            let started = self.started.clone();
+            async move {
+                let Some(pinned) = pinned else {
+                    return Err(IoError::Transport("unexpected unconditional read".into()));
+                };
+                let gate = gates
+                    .lock()
+                    .unwrap()
+                    .entry(pinned.clone())
+                    .or_insert_with(|| Arc::new(Notify::new()))
+                    .clone();
+                started.fetch_add(1, Ordering::SeqCst);
+                gate.notified().await;
+                // The pinned etag names the revision this read observes.
+                Ok(ConditionalBytes::Modified {
+                    bytes: Bytes::from(pinned.clone().into_bytes()),
+                    validator: Some(RemoteValidator {
+                        etag: Some(pinned),
+                        last_modified: None,
+                    }),
+                })
+            }
+        }
+    }
+
+    async fn wait_started(store: &RevStore, n: usize) {
+        while store.started.load(Ordering::SeqCst) < n {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn gate(store: &RevStore, name: &str) -> Arc<Notify> {
+        store
+            .gates
+            .lock()
+            .unwrap()
+            .entry(name.into())
+            .or_insert_with(|| Arc::new(Notify::new()))
+            .clone()
+    }
+
+    fn pin(etag: &str) -> RemoteValidator {
+        RemoteValidator {
+            etag: Some(etag.into()),
+            last_modified: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn older_conditional_refresh_cannot_overwrite_newer_publication() {
+        let origin = RevStore::new("unused", 0);
+        let store = CachedStore::new(origin.clone(), 1 << 20);
+
+        let (s1, s2) = (store.clone(), store.clone());
+        let b =
+            tokio::spawn(async move { s1.get_object_conditional(URI, 64, Some(&pin("B"))).await });
+        wait_started(&origin, 1).await;
+        let c =
+            tokio::spawn(async move { s2.get_object_conditional(URI, 64, Some(&pin("C"))).await });
+        wait_started(&origin, 2).await;
+
+        // Newer read (C) publishes first; older read (B) completes last.
+        gate(&origin, "C").notify_one();
+        c.await.unwrap().unwrap();
+        gate(&origin, "B").notify_one();
+        b.await.unwrap().unwrap();
+
+        match store.cache.get(&object_key(URI)) {
+            Some(CachedValue::Object {
+                bytes, validator, ..
+            }) => {
+                assert_eq!(bytes.as_ref(), b"C", "stale B must not overwrite C");
+                assert_eq!(validator.and_then(|v| v.etag).as_deref(), Some("C"));
+            }
+            _ => panic!("expected cached object"),
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_range_hit_refetches_whole_batch_after_replacement() {
+        let origin = RevStore::new("\"A\"", b'A');
+        let store = CachedStore::new(origin.clone(), 1 << 20);
+
+        // Cache [0,4) from revision A (full response, carries etag "A").
+        let r = store.get_range(URI, 0, 4).await.unwrap();
+        assert_eq!(r.bytes.as_ref(), b"AAAA");
+
+        // Object is replaced before the batch is issued.
+        origin.set_rev("\"B\"", b'B');
+        let reqs = [
+            TileByteReq {
+                slot: 0,
+                offset: 0,
+                len: 4,
+            },
+            TileByteReq {
+                slot: 1,
+                offset: 8,
+                len: 4,
+            },
+        ];
+        let out = store.get_ranges(URI, &reqs, 4).await.unwrap();
+        assert_eq!(
+            out[0].as_ref(),
+            b"BBBB",
+            "hit from revision A must be discarded"
+        );
+        assert_eq!(out[1].as_ref(), b"BBBB");
+    }
+
+    #[tokio::test]
+    async fn partial_range_hit_without_validator_refetches_whole_batch() {
+        let origin = RevStore::new("\"A\"", b'A');
+        let store = CachedStore::new(origin.clone(), 1 << 20);
+
+        // Populate via an unvalidated batch: cached entries carry no validator.
+        let warm = [TileByteReq {
+            slot: 0,
+            offset: 0,
+            len: 4,
+        }];
+        store.get_ranges(URI, &warm, 4).await.unwrap();
+
+        origin.set_rev("\"B\"", b'B');
+        let reqs = [
+            TileByteReq {
+                slot: 0,
+                offset: 0,
+                len: 4,
+            },
+            TileByteReq {
+                slot: 1,
+                offset: 8,
+                len: 4,
+            },
+        ];
+        let out = store.get_ranges(URI, &reqs, 4).await.unwrap();
+        assert_eq!(out[0].as_ref(), b"BBBB");
+        assert_eq!(out[1].as_ref(), b"BBBB");
     }
 }
