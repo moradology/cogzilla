@@ -1133,6 +1133,12 @@ fn partition_matches(
                 .get(prop)
                 .or_else(|| part.properties_bounds.get(norm))
             {
+                // Lexical bounds are unsafe once RFC 3339 strings compare as instants.
+                if matches!(norm.rsplit('.').next(), Some("datetime" | "timestamp"))
+                    && matches!(st.bound, Some(PropertyBound::StrRange(..)))
+                {
+                    return None;
+                }
                 return Some(st.clone());
             }
             if matches!(norm, "datetime" | "properties.datetime")
@@ -1217,8 +1223,11 @@ pub(super) fn surviving_rgs_in_partition(
                 }
             }
             if let Some(filter) = cql_filter {
-                let dec = filter
-                    .prune_row_group(part.meta(), rg, &|prop| part.prop_leaves.get(prop).copied());
+                let dec = filter.prune_row_group(part.meta(), rg, &|prop| {
+                    let li = *part.prop_leaves.get(prop)?;
+                    (!super::decode::is_datetime_string_leaf(&part.meta().leaves()[li]))
+                        .then_some(li)
+                });
                 if dec == PruneDecision::DefiniteSkip {
                     return None;
                 }

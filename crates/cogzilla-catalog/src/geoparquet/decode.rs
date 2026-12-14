@@ -267,7 +267,7 @@ pub(super) fn decoded_column_to_row_values(
     leaf: &parqour::LeafColumn,
     n_rows: usize,
 ) -> Result<Vec<RowValue>, parqour::ParquetError> {
-    decoded_column_to_row_values_with_dt(dc, leaf, n_rows, false)
+    decoded_column_to_row_values_with_dt(dc, leaf, n_rows, is_datetime_string_leaf(leaf))
 }
 
 pub(super) trait TakeColumn {

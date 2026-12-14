@@ -958,3 +958,50 @@ async fn row_group_scan_preserves_parquet_column_errors() {
         "{err:?}"
     );
 }
+
+#[tokio::test]
+async fn iceberg_only_identity_is_an_exact_partition_value() {
+    let store = MemoryByteStore::new();
+    let filter = Cql2Filter::parse("cloud_cover = 27", None).unwrap();
+    let mut survivors = Vec::new();
+    for (transform, value) in [
+        ("identity", 20),
+        ("identity", 27),
+        ("truncate[10]", 20),
+        ("bucket[16]", 20),
+        ("bucket[16]", 3),
+        ("void", 20),
+    ] {
+        let meta = serde_json::json!({
+            "format-version": 2, "location":"mem://wh/stac",
+            "schema":{"fields":[{"id":1,"name":"cloud_cover","type":"int"}]},
+            "partition-spec":[{"name":"cloud_cover","source-id":1,"transform":transform}],
+            "current-snapshot-id":1,
+            "snapshots":[{"snapshot-id":1,"data-files":[{
+                "file_path":"items.parquet","record_count":1,"partition":{"cloud_cover":value}
+            }]}]
+        });
+        let parts = super::super::partitions::parse_iceberg_metadata(
+            &store,
+            "mem://wh/stac/metadata.json",
+            false,
+            &meta,
+        )
+        .await
+        .unwrap();
+        if partition_matches(&parts[0], [0., 0., 1., 1.], None, &[], Some(&filter)) {
+            survivors.push((transform, value));
+        }
+    }
+    // Only the identity partition with value 20 rules out the source value 27.
+    assert_eq!(
+        survivors,
+        [
+            ("identity", 27),
+            ("truncate[10]", 20),
+            ("bucket[16]", 20),
+            ("bucket[16]", 3),
+            ("void", 20)
+        ]
+    );
+}

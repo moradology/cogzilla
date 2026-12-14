@@ -463,24 +463,27 @@ fn parse_properties(
     Ok(map)
 }
 
-fn split_xy_pairs(xy: &[f64]) -> Vec<[f64; 2]> {
-    xy.chunks_exact(2).map(|c| [c[0], c[1]]).collect()
+fn split_xy_pairs(xy: &[f64]) -> Result<&[[f64; 2]], IoError> {
+    let (pairs, tail) = xy.as_chunks::<2>();
+    if !tail.is_empty() {
+        return Err(IoError::InvalidZone("odd FlatGeobuf xy length".into()));
+    }
+    Ok(pairs)
 }
 
-fn split_rings(xy: &[f64], ends: &[u32]) -> Result<Vec<Vec<[f64; 2]>>, IoError> {
-    let pts = split_xy_pairs(xy);
+fn split_rings(pts: &[[f64; 2]], ends: &[u32]) -> Result<Vec<Vec<[f64; 2]>>, IoError> {
     if ends.is_empty() {
         return Ok(if pts.is_empty() {
             Vec::new()
         } else {
-            vec![pts]
+            vec![pts.to_vec()]
         });
     }
     let mut rings = Vec::with_capacity(ends.len());
     let mut start = 0usize;
     for &end_u32 in ends {
         let end = end_u32 as usize;
-        if end < start || end > pts.len() {
+        if end <= start || end > pts.len() {
             return Err(IoError::InvalidZone(format!(
                 "invalid FlatGeobuf geometry ring end {end} (len {})",
                 pts.len()
@@ -488,6 +491,11 @@ fn split_rings(xy: &[f64], ends: &[u32]) -> Result<Vec<Vec<[f64; 2]>>, IoError> 
         }
         rings.push(pts[start..end].to_vec());
         start = end;
+    }
+    if start != pts.len() {
+        return Err(IoError::InvalidZone(
+            "FlatGeobuf ring ends do not cover all points".into(),
+        ));
     }
     Ok(rings)
 }
@@ -511,22 +519,20 @@ fn parse_geometry(
     };
     let ends = tbl.get_u32_vec(0).map_err(fb_to_io)?;
     let xy = tbl.get_f64_vec(1).map_err(fb_to_io)?;
+    let pts = split_xy_pairs(&xy)?;
     let parts = tbl.get_table_vec(7).map_err(fb_to_io)?;
 
     match gtype {
-        GeometryType::Point => {
-            if xy.len() < 2 {
-                Ok(ZoneGeometry::Null)
-            } else {
-                Ok(ZoneGeometry::Point([xy[0], xy[1]]))
-            }
-        }
-        GeometryType::MultiPoint => Ok(ZoneGeometry::MultiPoint(split_xy_pairs(&xy))),
-        GeometryType::LineString => Ok(ZoneGeometry::LineString(split_xy_pairs(&xy))),
+        GeometryType::Point => Ok(pts
+            .first()
+            .copied()
+            .map_or(ZoneGeometry::Null, ZoneGeometry::Point)),
+        GeometryType::MultiPoint => Ok(ZoneGeometry::MultiPoint(pts.to_vec())),
+        GeometryType::LineString => Ok(ZoneGeometry::LineString(pts.to_vec())),
         GeometryType::MultiLineString => {
-            Ok(ZoneGeometry::MultiLineString(split_rings(&xy, &ends)?))
+            Ok(ZoneGeometry::MultiLineString(split_rings(pts, &ends)?))
         }
-        GeometryType::Polygon => Ok(ZoneGeometry::Polygon(split_rings(&xy, &ends)?)),
+        GeometryType::Polygon => Ok(ZoneGeometry::Polygon(split_rings(pts, &ends)?)),
         GeometryType::MultiPolygon => {
             if !parts.is_empty() {
                 let mut polys = Vec::with_capacity(parts.len());
@@ -542,8 +548,8 @@ fn parse_geometry(
                     }
                 }
                 Ok(ZoneGeometry::MultiPolygon(polys))
-            } else if !xy.is_empty() {
-                Ok(ZoneGeometry::MultiPolygon(vec![split_rings(&xy, &ends)?]))
+            } else if !pts.is_empty() || !ends.is_empty() {
+                Ok(ZoneGeometry::MultiPolygon(vec![split_rings(pts, &ends)?]))
             } else {
                 Ok(ZoneGeometry::MultiPolygon(Vec::new()))
             }
@@ -562,10 +568,10 @@ fn parse_geometry(
                     geoms.push(parse_geometry(pt, GeometryType::Unknown, depth + 1)?);
                 }
                 Ok(ZoneGeometry::GeometryCollection(geoms))
-            } else if !ends.is_empty() || xy.len() >= 6 {
-                Ok(ZoneGeometry::Polygon(split_rings(&xy, &ends)?))
-            } else if xy.len() >= 2 {
-                Ok(ZoneGeometry::Point([xy[0], xy[1]]))
+            } else if !ends.is_empty() || pts.len() >= 3 {
+                Ok(ZoneGeometry::Polygon(split_rings(pts, &ends)?))
+            } else if let Some(&point) = pts.first() {
+                Ok(ZoneGeometry::Point(point))
             } else {
                 Ok(ZoneGeometry::Null)
             }

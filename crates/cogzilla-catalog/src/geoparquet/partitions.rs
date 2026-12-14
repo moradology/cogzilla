@@ -600,10 +600,7 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
                 .filter_map(|f| {
                     let name = f.get("name")?.as_str()?;
                     let src_id = f.get("source-id")?.as_i64()?;
-                    let transform = f
-                        .get("transform")
-                        .and_then(Value::as_str)
-                        .unwrap_or("identity");
+                    let transform = f.get("transform").and_then(Value::as_str).unwrap_or("");
                     Some((name, src_id, transform))
                 })
                 .collect()
@@ -923,13 +920,16 @@ fn apply_iceberg_partition_kv(
     ctx: &IcebergPartitionCtx<'_>,
     acc: &mut IcebergPartitionAcc<'_>,
 ) {
-    let spec_match = ctx.spec_fields.iter().find(|(n, _, _)| *n == key);
-    if let Some((_, src_id, transform)) = spec_match {
-        let src_name = ctx
-            .id_to_name
-            .get(src_id)
-            .map(String::as_str)
-            .unwrap_or(key);
+    let Some((_, src_id, transform)) = ctx.spec_fields.iter().find(|(n, _, _)| *n == key) else {
+        return;
+    };
+    let src_name = ctx
+        .id_to_name
+        .get(src_id)
+        .map(String::as_str)
+        .unwrap_or(key);
+    // Transformed values describe groups, not constants in the source column.
+    if *transform != "identity" {
         if matches!(*transform, "year" | "month" | "day")
             && matches!(src_name, "datetime" | "properties.datetime")
             && let Some(n) = val.as_i64()
@@ -951,14 +951,15 @@ fn apply_iceberg_partition_kv(
             };
             *acc.datetime_ns = range.or(*acc.datetime_ns);
         }
+        return;
     }
-    if key == "collection"
+    if src_name == "collection"
         && let Some(s) = val.as_str()
     {
         *acc.collections = Some(vec![s.to_string()]);
     }
-    if let Some(sum) = parse_min_max_pair(key, val, val, Some(0), ctx.nr) {
-        acc.props.insert(key.to_string(), sum);
+    if let Some(sum) = parse_min_max_pair(src_name, val, val, Some(0), ctx.nr) {
+        acc.props.insert(src_name.to_string(), sum);
     }
 }
 
