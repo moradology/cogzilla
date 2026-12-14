@@ -945,7 +945,7 @@ fn normalize_wgs84_lon_intervals(w: f64, e: f64) -> ((f64, f64), Option<(f64, f6
     } else {
         (
             (w_norm.clamp(-180.0, 180.0), 180.0),
-            Some((-180.0, (e_norm - 360.0).clamp(-180.0, 180.0))),
+            Some((-180.0, (e - (shift + 360.0)).clamp(-180.0, 180.0))),
         )
     }
 }

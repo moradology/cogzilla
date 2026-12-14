@@ -118,7 +118,7 @@ fn oracle_lon_intervals(w: f64, e: f64) -> Vec<(f64, f64)> {
     if en <= 180.0 {
         vec![(wn, en)]
     } else {
-        vec![(wn, 180.0), (-180.0, en - 360.0)]
+        vec![(wn, 180.0), (-180.0, e - (shift + 360.0))]
     }
 }
 
@@ -216,6 +216,19 @@ fn shifted_and_ulp_excursion_longitudes_do_not_consume_greenwich_scan_limit() {
     assert!(
         run(&cat_neg, &query([-180.0, 0.0, -180.0, 0.0], Some(1), None)).is_empty(),
         "[-190, -180] should normalize to [170, 180] without a degenerate [-180, -180] sliver"
+    );
+
+    // Exact inclusive eastern endpoint for negative shifted crossings (e.g. [-190, 0.2]):
+    // shift = -360, so e - (shift + 360) == 0.2 exactly (not (0.2 + 360) - 360).
+    let neg_cross = catalog(&[(
+        "/neg_cross.tif".into(),
+        [-190.0, -10.0, 0.2, 10.0],
+        10,
+        None,
+    )]);
+    assert_eq!(
+        run(&neg_cross, &query([0.2, 0.0, 0.2, 0.0], Some(1), None)),
+        ["/neg_cross.tif"]
     );
 }
 
