@@ -51,9 +51,6 @@ jobs:
       RUSTUP_TOOLCHAIN: nightly
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup-private-crates
-        with:
-          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
         with:
@@ -88,9 +85,6 @@ jobs:
       SECONDS_TO_RUN: ${{ inputs.seconds }}
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup-private-crates
-        with:
-          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
         with:
