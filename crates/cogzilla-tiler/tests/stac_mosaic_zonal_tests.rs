@@ -677,3 +677,226 @@ async fn zonal_ext_native_multi_cog_mosaic_fold_and_burn_geobox() {
         other => panic!("expected BurnedLabels::I32, got {other:?}"),
     }
 }
+
+// #3015 oracle: rio-tiler 9.6.1 Reader.statistics(max_size=None / 1024)
+// and ImageData.create_from_list of nearest Reader.part calls on these grids.
+fn issue_3015_context() -> Arc<TilerContext<MemoryByteStore>> {
+    let store = MemoryByteStore::new();
+    for (name, x, start, width) in [
+        ("red", 15., 1, 8),
+        ("nir", 15.05, 100, 8),
+        ("wide", 15., 1, 2048),
+    ] {
+        let pixels = (start..start + width * 8).map(|v| v as u8).collect();
+        store.insert(
+            format!("mem://scene/{name}.tif"),
+            GeoTiffBuilder::new(width, 8)
+                .bounds([x, 45., x + 0.1, 45.1])
+                .build_u8_planes(&[pixels]),
+        );
+    }
+    store.insert(
+        "mem://scene/item.json",
+        serde_json::json!({
+            "type":"Feature","id":"scene","bbox":[15.,45.,15.15,45.1],
+            "assets":{"red":{"href":"./red.tif"},"nir":{"href":"./nir.tif"}}
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    Arc::new(TilerContext::new(store, 16 * 1024 * 1024))
+}
+
+#[tokio::test]
+async fn issue_3015_native_statistics() {
+    let ctx = issue_3015_context();
+    let red = cogzilla_tiler::CogReader::open(ctx.clone(), "mem://scene/red.tif")
+        .await
+        .unwrap();
+    let wide = cogzilla_tiler::CogReader::open(ctx.clone(), "mem://scene/wide.tif")
+        .await
+        .unwrap();
+    let stac = StacReader::open(
+        ctx,
+        "mem://scene/item.json",
+        &["red".into(), "nir".into()],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    for (max_size, count, max) in [(1024, 4096., 254.), (0, 16384., 255.)] {
+        let opts = DatasetStatsOpts {
+            max_size,
+            ..Default::default()
+        };
+        let single = red.statistics(&opts).await.unwrap().to_json();
+        let both = stac.statistics(&opts).await.unwrap().to_json();
+        for (stats, lo, hi) in [
+            (&single["b1"], 1., 64.),
+            (&both["red"], 1., 64.),
+            (&both["nir"], 100., 163.),
+        ] {
+            assert_eq!(stats["count"].as_f64(), Some(64.));
+            assert_eq!(stats["min"].as_f64(), Some(lo));
+            assert_eq!(stats["max"].as_f64(), Some(hi));
+        }
+        let large = wide.statistics(&opts).await.unwrap().to_json();
+        assert_eq!(large["b1"]["count"].as_f64(), Some(count));
+        assert_eq!(large["b1"]["max"].as_f64(), Some(max));
+    }
+    for (width, height, count) in [
+        (Some(4), None, 16.),
+        (None, Some(2), 4.),
+        (Some(3), Some(4), 12.),
+    ] {
+        let opts = DatasetStatsOpts {
+            max_size: 0,
+            stats: StatsOptions {
+                width,
+                height,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            red.statistics(&opts).await.unwrap().to_json()["b1"]["count"].as_f64(),
+            Some(count)
+        );
+    }
+}
+
+#[tokio::test]
+async fn issue_3015_partial_overlap() {
+    use cogzilla_tiler::{BandSelection, RasterMask, TilerError};
+    let ctx = issue_3015_context();
+    let names = ["red".into(), "nir".into()];
+    let reader = StacReader::open(ctx.clone(), "mem://scene/item.json", &names, None, None)
+        .await
+        .unwrap();
+    let grid = GeoBox::from_bbox([15., 45., 15.04, 45.1], CrsModel::WGS84, 4, 8).unwrap();
+    let opts = ReadOpts {
+        resample: ResampleMode::Nearest,
+        return_mask: true,
+        ..Default::default()
+    };
+    let buf = reader.read(&grid, &opts).await.unwrap();
+    assert_eq!(
+        buf.band_meta().iter().map(|m| &m.name).collect::<Vec<_>>(),
+        names.iter().collect::<Vec<_>>()
+    );
+    let expected: Vec<_> = (0..8)
+        .flat_map(|r| [1, 2, 3, 3].map(|v| (8 * r + v) as f32))
+        .collect();
+    assert_eq!(buf.band_to_f32(0).unwrap(), expected);
+    assert!(buf.band_to_f32(1).unwrap().iter().all(|v| v.is_nan()));
+    assert!(matches!(buf.mask(), RasterMask::AllValid));
+    let outside = GeoBox::from_bbox([16., 45., 16.04, 45.1], CrsModel::WGS84, 4, 8).unwrap();
+    assert!(matches!(
+        reader.read(&outside, &opts).await,
+        Err(TilerError::NotFound(_))
+    ));
+    assert!(matches!(
+        reader
+            .read(
+                &grid,
+                &ReadOpts {
+                    bands: BandSelection::Indices(vec![2]),
+                    ..opts.clone()
+                }
+            )
+            .await,
+        Err(TilerError::NotFound(_))
+    ));
+    for format in [OutputFormat::RawF32, OutputFormat::RawF64] {
+        let plan = RenderPlan::multi_band(vec![1, 2])
+            .with_resample(ResampleMode::Nearest)
+            .with_format(TilerOutputFormat::Raster(format));
+        let rendered = reader.render(&grid, &plan).await.unwrap();
+        let values: Vec<f32> = if format == OutputFormat::RawF32 {
+            rendered
+                .bytes
+                .chunks_exact(4)
+                .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+                .collect()
+        } else {
+            rendered
+                .bytes
+                .chunks_exact(8)
+                .map(|v| f64::from_le_bytes(v.try_into().unwrap()) as f32)
+                .collect()
+        };
+        assert_eq!(&values[..32], expected, "{format:?}");
+        assert!(values[32..64].iter().all(|v| v.is_nan()));
+        assert!(
+            matches!(
+                reader.render(&outside, &plan).await,
+                Err(TilerError::NotFound(_))
+            ),
+            "{format:?}"
+        );
+    }
+    let ndvi = StacReader::open(
+        ctx,
+        "mem://scene/item.json",
+        &names,
+        Some("(nir - red) / (nir + red)"),
+        None,
+    )
+    .await
+    .unwrap();
+    let expr = ndvi.read(&grid, &opts).await.unwrap();
+    assert!(expr.band_to_f32(0).unwrap().iter().all(|v| v.is_nan()));
+    assert!(matches!(expr.mask(), RasterMask::AlphaU8(a) if a.as_slice() == [0;32]));
+    let fallback = reader
+        .read(
+            &grid,
+            &ReadOpts {
+                bands: BandSelection::Expr(ExprProgram::compile("where(b1 > 0, b1, b2)").unwrap()),
+                ..opts.clone()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(fallback.band_to_f32(0).unwrap(), expected);
+    let point = reader
+        .point(15.005, 45.095, &PointOpts::default())
+        .await
+        .unwrap();
+    assert_eq!(point.values, vec![Some(1.), None]);
+    assert!(matches!(
+        reader.point(16., 45.095, &PointOpts::default()).await,
+        Err(TilerError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn issue_3015_mosaic_and_polygon_native_grid() {
+    let ctx = issue_3015_context();
+    let bounds = [15., 45., 15.1, 45.1];
+    let catalog = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
+        uri: "mem://scene/red.tif".into(),
+        bbox_3857: wgs84_bbox_to_3857(bounds),
+        priority: 1,
+    }]));
+    let mosaic =
+        MosaicReader::new(ctx.clone(), catalog, MosaicQuery::default()).with_bounds_wgs84(bounds);
+    let opts = DatasetStatsOpts {
+        max_size: 0,
+        ..Default::default()
+    };
+    let stats = mosaic.statistics(&opts).await.unwrap().to_json();
+    assert_eq!(stats["b1"]["count"].as_f64(), Some(64.));
+    let reader = cogzilla_tiler::CogReader::open(ctx, "mem://scene/red.tif")
+        .await
+        .unwrap();
+    let (poly, bbox) = PolygonMask::from_geojson(&serde_json::json!({
+        "type":"Polygon","coordinates":[[[15.,45.],[15.05,45.],[15.05,45.1],[15.,45.1],[15.,45.]]]
+    }))
+    .unwrap();
+    let stats =
+        compute_dataset_polygon_stats(&reader, &poly, bbox, 0, &ReadOpts::default(), &opts.stats)
+            .await
+            .unwrap();
+    assert!((stats["b1"]["count"].as_f64().unwrap() - 32.).abs() < 1e-6);
+}

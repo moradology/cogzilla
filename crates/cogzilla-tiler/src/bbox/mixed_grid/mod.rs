@@ -467,6 +467,30 @@ impl AssetSlotSource for Arc<OpenedCog> {
     }
 }
 
+/// Preserve slot order and fail fast on errors other than spatial misses. An intersecting
+/// slot can itself be entirely nodata, so never infer intersection from finite samples.
+pub(crate) async fn join_asset_samples<T>(
+    samples: impl IntoIterator<Item = impl std::future::Future<Output = Result<T, TilerError>>>,
+    missing: impl Fn(usize) -> T,
+) -> Result<Vec<T>, TilerError> {
+    let results =
+        futures_util::future::try_join_all(samples.into_iter().map(|sample| async move {
+            match sample.await {
+                Err(e) if !matches!(e, TilerError::NotFound(_)) => Err(e),
+                result => Ok(result),
+            }
+        }))
+        .await?;
+    if !results.is_empty() && results.iter().all(Result::is_err) {
+        return results.into_iter().collect();
+    }
+    Ok(results
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| r.unwrap_or_else(|_| missing(i)))
+        .collect())
+}
+
 /// Combined slot footprint mask across all bands referenced by `prog`, using
 /// [`FootprintCombine::Union`] (OR) or [`FootprintCombine::Intersection`] (AND),
 /// with per-slot memoization in `cache`.
@@ -506,7 +530,12 @@ pub(crate) async fn resolve_expr_footprint_mask<S: CogBlockStore, A: AssetSlotSo
         let cached_idx = match cache.iter().position(|(k, _)| *k == slot) {
             Some(pos) => pos,
             None => {
-                let mask_vec = slots[slot].sample_footprint_preleased(ctx, p).await?;
+                let mask_vec = match slots[slot].sample_footprint_preleased(ctx, p).await {
+                    Err(TilerError::NotFound(_)) if !prog.used_bands.is_empty() => {
+                        vec![false; p.w * p.h]
+                    }
+                    result => result?,
+                };
                 cache.push((slot, mask_vec));
                 cache.len() - 1
             }
@@ -812,7 +841,7 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
         out_kind: crate::exact_f64::exact_output_kind(cogs, bands_1based),
         return_mask: req.return_mask,
         as_raw_f64: req.format == OutputFormat::RawF64,
-        allow_empty: cogs.len() > 1,
+        allow_empty: false,
         ortho: req.ortho,
     };
     // Include the validity slot for exact integer planes and the two f64 coordinate maps.
@@ -1135,8 +1164,8 @@ async fn render_asset_slots_bbox_inner<S: CogBlockStore, A: AssetSlotSource>(
     {
         let halo = usize::from(*window) / 2;
         let (pad_bbox, pad_aff, pw, ph) = pad_affine_and_bbox(eff_bbox, slot_affine, w, h, halo);
-        let comp_pairs: Vec<(Vec<f32>, Vec<f32>)> =
-            futures_util::future::try_join_all(bands_1based.iter().map(|&b1| async move {
+        let comp_pairs: Vec<(Vec<f32>, Vec<f32>)> = join_asset_samples(
+            bands_1based.iter().map(|&b1| async move {
                 let src_band = slot_band_at(asset_bands, b1);
                 let slot = &slots[(b1 - 1) as usize];
                 let slot_params = SlotPlaneParams {
@@ -1169,8 +1198,10 @@ async fn render_asset_slots_bbox_inner<S: CogBlockStore, A: AssetSlotSource>(
                 )
                 .await?;
                 Ok::<_, TilerError>((re, im))
-            }))
-            .await?;
+            }),
+            |_| (vec![f32::NAN; pw * ph], vec![f32::NAN; pw * ph]),
+        )
+        .await?;
         let coh = cogzilla_kernel::eval_coherence_plane(
             &comp_pairs[0].0,
             &comp_pairs[0].1,
@@ -1196,8 +1227,8 @@ async fn render_asset_slots_bbox_inner<S: CogBlockStore, A: AssetSlotSource>(
         } else {
             (eff_bbox, slot_affine, w, h)
         };
-        let fetched: Vec<(u16, Vec<f32>)> =
-            futures_util::future::try_join_all(needed.iter().map(|&b1| {
+        let fetched: Vec<(u16, Vec<f32>)> = join_asset_samples(
+            needed.iter().map(|&b1| {
                 let halo_poly_keep = halo_poly_keep.as_ref();
                 async move {
                     let slot = &slots[(b1 - 1) as usize];
@@ -1235,8 +1266,10 @@ async fn render_asset_slots_bbox_inner<S: CogBlockStore, A: AssetSlotSource>(
                     }
                     Ok::<_, TilerError>((b1, vals))
                 }
-            }))
-            .await?;
+            }),
+            |i| (needed[i], vec![f32::NAN; sw * sh]),
+        )
+        .await?;
         planes.extend(fetched);
     }
 

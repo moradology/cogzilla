@@ -261,7 +261,13 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffRea
         let bounds = self.info().bounds_wgs84;
         let opts = opts.clone();
         async move {
-            let (geobox, read_opts) = stats_query_geobox_and_opts(bounds, &opts)?;
+            let mut query = self.base_query.clone();
+            if let Some(first) = self.windows.first() {
+                query.datetime = Some(first.datetime.clone());
+            }
+            let reference = MosaicReader::new(self.ctx.clone(), self.catalog.clone(), query);
+            let (geobox, read_opts) =
+                stats_query_geobox_and_opts(&reference, bounds, &opts).await?;
             let buf = self.read(&geobox, &read_opts).await?;
             Ok(raster_buffer_to_statistics(&buf, &opts.stats))
         }

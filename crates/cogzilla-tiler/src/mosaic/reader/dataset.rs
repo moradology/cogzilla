@@ -193,7 +193,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
         let bounds = self.info().bounds_wgs84;
         let opts = opts.clone();
         async move {
-            let (geobox, read_opts) = stats_query_geobox_and_opts(bounds, &opts)?;
+            let (geobox, read_opts) = stats_query_geobox_and_opts(self, bounds, &opts).await?;
             let (buf, _, _) = self.composite_geobox(&geobox, &read_opts).await?;
             Ok(raster_buffer_to_statistics(&buf, &opts.stats))
         }

@@ -60,7 +60,20 @@ pub async fn compute_dataset_polygon_stats_with_mode<R: DatasetReader>(
     let dim = max_size.clamp(16, 4096);
     let dx = (bbox_wgs84[2] - bbox_wgs84[0]).abs().max(1e-9);
     let dy = (bbox_wgs84[3] - bbox_wgs84[1]).abs().max(1e-9);
-    let (w, h) = if dx >= dy {
+    let (w, h) = if max_size == 0 {
+        let info = reader.try_info()?;
+        let (w, h) = if info.width == 0 || info.height == 0 {
+            crate::plan::dims::aspect_preserving_dims(bbox_wgs84, 4096)
+        } else {
+            crate::plan::dims::native_window_dims(
+                bbox_wgs84,
+                info.bounds_wgs84,
+                info.width,
+                info.height,
+            )
+        };
+        crate::plan::dims::resolve_query_dims(w, h, stats_opts.width, stats_opts.height)
+    } else if dx >= dy {
         (dim, ((dim as f64 * (dy / dx)).round() as u32).clamp(1, dim))
     } else {
         (((dim as f64 * (dx / dy)).round() as u32).clamp(1, dim), dim)

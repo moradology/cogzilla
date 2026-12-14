@@ -62,7 +62,7 @@ pub fn choose_stac_preview_plan<S: CogBlockStore>(
     resolve_dst_dims: impl FnOnce(&CrsModel, [f64; 4]) -> (u32, u32),
 ) -> Result<StacPreviewPlan, TilerError> {
     let first_cog = grid_asset.as_cog().map(|c| c.as_ref());
-    let (crs, full_w, full_h, _, _, nat_epsg, nat_bbox_opt) =
+    let (crs, full_w, full_h, source, _, nat_epsg, nat_bbox_opt) =
         grid_asset.crs_and_bounds_with_ortho(tiler, ortho)?;
     let rpc_active = first_cog
         .map(|c| resolve_cog_rpc(c, ortho))
@@ -98,7 +98,11 @@ pub fn choose_stac_preview_plan<S: CogBlockStore>(
         };
         let eval_bbox = reproject_wgs84_bounds(bbox, &eval_crs)?;
         let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
-            let (dw, dh) = aspect_preserving_dims(eval_bbox, max_size);
+            let (dw, dh) = if max_size == 0 {
+                crate::plan::dims::native_window_dims(bbox, source, full_w, full_h)
+            } else {
+                aspect_preserving_dims(eval_bbox, max_size)
+            };
             resolve_query_dims(dw, dh, req_w, req_h)
         });
         return Ok(StacPreviewPlan {

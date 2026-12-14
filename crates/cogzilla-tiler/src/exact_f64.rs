@@ -378,13 +378,19 @@ pub(crate) async fn sample_exact_stack<S: CogBlockStore>(
     }
     let mut stack = ExactSamples::new(&req, slots.len(), true);
     let pixels = req.width.clamp(1, 4096) as usize * req.height.clamp(1, 4096) as usize;
+    let mut hits = 0;
     for (plane, &(slot, band)) in slots.iter().enumerate() {
         let cog = &cogs[slot];
         let sub = ExactF64RenderRequest {
             bands_1based: &[band],
             ..req
         };
-        sample_exact_into(engine, cog, &sub, &mut stack, plane).await?;
+        match sample_exact_into(engine, cog, &sub, &mut stack, plane).await {
+            // The stack starts with NaN/None planes. Leave missed slots untouched.
+            Err(TilerError::NotFound(_)) if hits > 0 || plane + 1 < slots.len() => continue,
+            result => result?,
+        }
+        hits += 1;
         if let ExactSamples::Float(vals) = &mut stack
             && let Some(round) = crate::array_type::SceneRounding::of(
                 round_each_asset && !req.as_raw_f64,
@@ -572,6 +578,24 @@ async fn sample_exact_into<S: CogBlockStore>(
             rpc_scale_x,
             rpc_scale_y,
         };
+        let snap_edges = resample == ResampleMode::Nearest
+            && rpc_ctx.is_none()
+            && ifd.gcp_poly.is_none()
+            && crs == *dst_crs
+            && ifd.crs_to_pixel.is_axis_aligned();
+        // Subtracting a large affine origin can put an exact interior pixel
+        // edge a few ulps below the nearest-neighbor tie (e.g. 15.025°).
+        let edge = |value: f64, offset: f64, size: u32| {
+            let i = (value + 0.5).round();
+            if i > 0.
+                && i < f64::from(size)
+                && (value + 0.5 - i).abs() <= 2. * f64::EPSILON * offset.abs()
+            {
+                i - 0.5
+            } else {
+                value
+            }
+        };
         for py in 0..h {
             let y = bbox[3] - (py as f64 + 0.5) * dly;
             for px in 0..w {
@@ -579,7 +603,11 @@ async fn sample_exact_into<S: CogBlockStore>(
                     continue;
                 }
                 let x = bbox[0] + (px as f64 + 0.5) * dlx;
-                let (u, v) = crate::geo::project_dst_to_ifd_uv(&uv_ctx, x, y);
+                let (mut u, mut v) = crate::geo::project_dst_to_ifd_uv(&uv_ctx, x, y);
+                if snap_edges {
+                    u = edge(u, ifd.crs_to_pixel.c, ifd.width);
+                    v = edge(v, ifd.crs_to_pixel.f, ifd.height);
+                }
                 if u.is_finite() && v.is_finite() {
                     us[py * w + px] = u;
                     vs[py * w + px] = v;

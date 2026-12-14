@@ -836,8 +836,30 @@ async fn composite_temporal_for_bbox<S: CogBlockStore>(
         opts.assets,
     )
     .await?;
-    let (def_w, def_h) = aspect_preserving_dims(bbox, max_size);
-    let (out_w, out_h) = resolve_query_dims(def_w, def_h, width, height);
+    let (out_w, out_h) = if max_size == 0 {
+        let cog = crate::mosaic::engine::stats_reference_cog(
+            ctx,
+            window_urls
+                .iter()
+                .flat_map(|urls| urls.iter().take(64).map(String::as_str)),
+            true,
+        )
+        .await?;
+        crate::plan::dims::resolve_bbox_query_dims_with_ortho(
+            ctx,
+            &cog,
+            &CrsModel::WGS84,
+            bbox,
+            bbox,
+            0,
+            width,
+            height,
+            &OrthoOptions::default(),
+        )
+    } else {
+        let (def_w, def_h) = aspect_preserving_dims(bbox, max_size);
+        resolve_query_dims(def_w, def_h, width, height)
+    };
     let comp = composite_temporal_windows_raster(
         ctx,
         opts,

@@ -222,16 +222,23 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
                 if let Some(bounds) = bounds
                     && !polygon
                 {
-                    let (crs, _, _, _, _, epsg, _) =
+                    let (crs, w, h, source, _, epsg, _) =
                         r.assets[0].crs_and_bounds_with_ortho(ctx, &OrthoOptions::default())?;
+                    let (width, height) = if settings.max_size == 0 {
+                        let (w, h) = crate::plan::dims::native_window_dims(bounds, source, w, h);
+                        let (w, h) = crate::plan::dims::resolve_query_dims(w, h, q.width, q.height);
+                        (Some(w), Some(h))
+                    } else {
+                        (q.width, q.height)
+                    };
                     grid = Some(select_multi_epoch_stats_grid(
                         bounds,
                         settings.dst_crs,
                         crs,
                         epsg,
                         settings.max_size,
-                        q.width,
-                        q.height,
+                        width,
+                        height,
                     )?);
                 }
                 spatial = check_stats_algorithm(q.algorithm, !polygon)?.1;

@@ -29,9 +29,10 @@ pub fn aspect_preserving_dims(bbox: [f64; 4], max_size: u32) -> (u32, u32) {
 /// Output `(width, height)` of a `width × height` raster read under `max_size`, as rio-tiler's
 /// `_get_width_height` has it: the long side becomes `max_size` and the short side is
 /// `ceil`ed from the `height / width` ratio. A raster already within `max_size` keeps its size.
+/// Zero leaves the native dimensions unchanged.
 pub fn max_size_dims(width: u32, height: u32, max_size: u32) -> (u32, u32) {
-    let (width, height, max_size) = (width.max(1), height.max(1), max_size.max(1));
-    if width.max(height) <= max_size {
+    let (width, height) = (width.max(1), height.max(1));
+    if max_size == 0 || width.max(height) <= max_size {
         return (width, height);
     }
     let max_s = f64::from(max_size);
@@ -42,6 +43,23 @@ pub fn max_size_dims(width: u32, height: u32, max_size: u32) -> (u32, u32) {
     } else {
         (max_size, short(max_s * ratio))
     }
+}
+
+/// Size a WGS84 window at the reference raster's resolution. Composite grids
+/// use the first source as their reference and retain the 4096 render limit.
+pub(crate) fn native_window_dims(
+    bounds: [f64; 4],
+    source: [f64; 4],
+    width: u32,
+    height: u32,
+) -> (u32, u32) {
+    let side = |axis: usize, pixels: u32| {
+        let span = |b: [f64; 4]| (b[axis + 2] - b[axis]).abs();
+        (span(bounds) / span(source).max(f64::EPSILON) * f64::from(pixels))
+            .round()
+            .max(1.) as u32
+    };
+    max_size_dims(side(0, width), side(1, height), 4096)
 }
 
 /// Fold GDAL `scale`/`offset` into rescale bounds when unscaling is enabled (zero per-pixel cost!).
@@ -84,9 +102,8 @@ fn capped_native_bbox_dims<S: CogBlockStore>(
     dst_crs: &cogzilla_proj::CrsModel,
     wgs_bbox: [f64; 4],
     dst_bbox: [f64; 4],
-    max_dim: u32,
+    cap: u32,
 ) -> (u32, u32) {
-    let cap = max_dim.clamp(1, 4096);
     let Ok(crs) = tiler.get_or_build_crs(cog) else {
         return aspect_preserving_dims(dst_bbox, cap);
     };
@@ -109,8 +126,12 @@ pub fn resolve_bbox_query_dims_with_ortho<S: CogBlockStore>(
     q_h: Option<u32>,
     ortho: &OrthoOptions,
 ) -> (u32, u32) {
+    let cap = if max_dim == 0 {
+        4096
+    } else {
+        max_dim.min(4096)
+    };
     if let Ok(Some(resolved)) = crate::ortho::resolve_cog_rpc(cog, ortho) {
-        let cap = max_dim.clamp(1, 4096);
         let (rx0, ry0) = resolved.model.nominal_deg_per_px();
         let [w, s, mut e, n] = wgs_bbox;
         if e < w {
@@ -148,7 +169,7 @@ pub fn resolve_bbox_query_dims_with_ortho<S: CogBlockStore>(
     }
     match (q_w, q_h) {
         (Some(w), Some(h)) => (w.clamp(1, 4096), h.clamp(1, 4096)),
-        (None, None) => capped_native_bbox_dims(tiler, cog, dst_crs, wgs_bbox, dst_bbox, max_dim),
+        (None, None) => capped_native_bbox_dims(tiler, cog, dst_crs, wgs_bbox, dst_bbox, cap),
         (q_w, q_h) => {
             if let Ok(crs) = tiler.get_or_build_crs(cog) {
                 let (nat_w, nat_h) = native_bbox_dims_in_crs_f64(
@@ -163,7 +184,7 @@ pub fn resolve_bbox_query_dims_with_ortho<S: CogBlockStore>(
                 }
             }
             let (def_w, def_h) =
-                capped_native_bbox_dims(tiler, cog, dst_crs, wgs_bbox, dst_bbox, max_dim);
+                capped_native_bbox_dims(tiler, cog, dst_crs, wgs_bbox, dst_bbox, cap);
             resolve_query_dims(def_w, def_h, q_w, q_h)
         }
     }

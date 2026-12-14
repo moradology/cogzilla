@@ -153,12 +153,38 @@ pub(super) fn raster_buffer_to_point_result(
 }
 
 #[cfg(feature = "zonal")]
-pub(super) fn stats_query_geobox_and_opts(
+pub(super) async fn stats_query_geobox_and_opts<S: CogBlockStore, C: SceneCatalog + ?Sized>(
+    reader: &MosaicReader<S, C>,
     bounds: [f64; 4],
     opts: &DatasetStatsOpts,
 ) -> Result<(GeoBox, ReadOpts), TilerError> {
-    let dim = opts.max_size.clamp(16, 1024);
-    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, dim, dim)?;
+    let (w, h) = if opts.max_size == 0 {
+        let probe = GeoBox::from_bbox(bounds, CrsModel::WGS84, 1, 1)?;
+        let (scenes, _) = reader.catalog_scene_hrefs(&probe, false).await?;
+        let cog = crate::mosaic::engine::stats_reference_cog(
+            &reader.ctx,
+            scenes
+                .iter()
+                .filter_map(|scene| scene.first().map(|uri| uri.as_ref())),
+            reader.query.tolerate_asset_failure,
+        )
+        .await?;
+        crate::plan::dims::resolve_bbox_query_dims_with_ortho(
+            &reader.ctx,
+            &cog,
+            &CrsModel::WGS84,
+            bounds,
+            bounds,
+            0,
+            opts.stats.width,
+            opts.stats.height,
+            &opts.ortho,
+        )
+    } else {
+        let dim = opts.max_size.clamp(16, 1024);
+        (dim, dim)
+    };
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, w, h)?;
     let read_opts = ReadOpts {
         bands: BandSelection::All,
         unscale: opts.unscale,
