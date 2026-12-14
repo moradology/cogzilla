@@ -153,7 +153,7 @@ rastermath = { version = "0.1", git = "ssh://git@github.com/moradology/rastermat
 # (members wanting defaults pass `default-features = true`).
 cogzilla-rt = { version = "0.15.0", path = "crates/cogzilla-rt" }
 cogzilla-raster = { version = "0.15.0", path = "crates/cogzilla-raster" }
-blosc-decode = { version = "0.1", git = "https://github.com/moradology/blosc-decode", rev = "5abe97fa3b7c2e59965449ce2bdf873904232d51" }
+blosc-decode = { version = "0.1", git = "https://github.com/moradology/blosc-decode", rev = "4aafdf6d97aebee3b665d9a90696f8f41db3e91b" }
 cogzilla-codec = { version = "0.15.0", path = "crates/cogzilla-codec", default-features = false }
 cogzilla-proj = { version = "0.15.0", path = "crates/cogzilla-proj" }
 cogzilla-tiff = { version = "0.15.0", path = "crates/cogzilla-tiff", default-features = false }

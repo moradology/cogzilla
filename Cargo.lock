@@ -444,12 +444,7 @@ dependencies = [
 [[package]]
 name = "blosc-decode"
 version = "0.1.0"
-source = "git+https://github.com/moradology/blosc-decode?rev=5abe97fa3b7c2e59965449ce2bdf873904232d51#5abe97fa3b7c2e59965449ce2bdf873904232d51"
-
-[[package]]
-name = "blosc-decode"
-version = "0.1.0"
-source = "git+https://github.com/moradology/blosc-decode?rev=86eef47a172ae6d7da7d82faed42d5bdc1a47566#86eef47a172ae6d7da7d82faed42d5bdc1a47566"
+source = "git+https://github.com/moradology/blosc-decode?rev=4aafdf6d97aebee3b665d9a90696f8f41db3e91b#4aafdf6d97aebee3b665d9a90696f8f41db3e91b"
 
 [[package]]
 name = "borsh"
@@ -1099,7 +1094,7 @@ name = "cogzilla-zarr"
 version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
- "blosc-decode 0.1.0 (git+https://github.com/moradology/blosc-decode?rev=5abe97fa3b7c2e59965449ce2bdf873904232d51)",
+ "blosc-decode",
  "bytes",
  "cogzilla-codec",
  "cogzilla-kernel",
@@ -3097,9 +3092,9 @@ dependencies = [
 [[package]]
 name = "parqour"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/parqour.git?branch=main#7d61ef54cbcd36271497b1c45afeafd8075a5b8a"
+source = "git+ssh://git@github.com/moradology/parqour.git?branch=main#18f736c5658140ed89e505815014136278f2e901"
 dependencies = [
- "blosc-decode 0.1.0 (git+https://github.com/moradology/blosc-decode?rev=86eef47a172ae6d7da7d82faed42d5bdc1a47566)",
+ "blosc-decode",
  "brotli",
  "serde_json",
  "snap",
@@ -5410,7 +5405,7 @@ dependencies = [
 [[package]]
 name = "zarr-virtual"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/zarr-virtual.git?branch=main#851ef9be6fe4bad6a8bbc611403bbd1747b99aa2"
+source = "git+ssh://git@github.com/moradology/zarr-virtual.git?branch=main#b9e993356c49cac6a4aecc6726410b3bff4ae85c"
 dependencies = [
  "base64 0.22.1",
  "bytes",
