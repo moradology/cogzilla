@@ -16,70 +16,105 @@ fn stage_remainder<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-/// Strip a leading `/{stage}` prefix added by API Gateway v1 (REST) or API Gateway v2 named stages
-/// (anything other than `$default`), preserving any query string and mapping `/{stage}` -> `/`.
-/// Returns `(rewritten_uri, Some("/{stage}"))` when a stage prefix was stripped so downstream
-/// URL builders (TileJSON, `/docs`, `/colorMaps`, etc.) preserve the public stage prefix.
-fn strip_stage_prefix(
-    uri: &lambda_http::http::Uri,
-    stage: Option<&str>,
-) -> (lambda_http::http::Uri, Option<String>) {
-    let Some(s) = stage.filter(|s| !s.is_empty() && *s != "$default") else {
-        return (uri.clone(), None);
-    };
-    let path = uri.path();
-    let prefix = format!("/{s}");
-    let Some(stripped) = stage_remainder(path, &prefix) else {
-        return (uri.clone(), None);
-    };
-    let new_pq = match uri.query() {
-        Some(q) => format!("{stripped}?{q}"),
-        None => stripped.to_string(),
-    };
-    let mut parts = uri.clone().into_parts();
-    if let Ok(pq) = new_pq.parse() {
-        parts.path_and_query = Some(pq);
-        if let Ok(u) = lambda_http::http::Uri::from_parts(parts) {
-            return (u, Some(prefix));
-        }
-    }
-    (uri.clone(), None)
+/// Whether `lambda_http` prepended `/{stage}` to the event path when building `uri()`
+/// (mirrors `lambda_http::request::apigw_path_with_stage`, which only skips the prepend when the
+/// raw path already starts with `/{stage}/` or `AWS_LAMBDA_HTTP_IGNORE_STAGE_IN_PATH` is set).
+fn lambda_http_prepended_stage(raw_path: &str, stage: &str) -> bool {
+    std::env::var_os("AWS_LAMBDA_HTTP_IGNORE_STAGE_IN_PATH").is_none()
+        && !raw_path.starts_with(&format!("/{stage}/"))
 }
 
-/// Core AWS Lambda HTTP handler: translates `lambda_http::Request` into `cogzilla-api`'s
-/// shared `handle_bytes_request` and encodes binary image/raster payloads as `Body::Binary`
-/// (automatic `isBase64Encoded: true` for Function URLs, API Gateway v1/v2, and ALB).
-async fn lambda_handler(engine: Arc<TileEngine>, event: Request) -> Result<Response<Body>, Error> {
-    let (stage, public_path) = match event.request_context_ref() {
-        Some(RequestContext::ApiGatewayV1(c)) => (c.stage.clone(), c.path.clone()),
-        Some(RequestContext::ApiGatewayV2(c)) => (c.stage.clone(), c.http.path.clone()),
-        _ => (None, None),
+/// Resolve the application route path and public stage prefix for an API Gateway event.
+///
+/// `uri_path` is the (percent-encoded) path `lambda_http` built, `raw_path` the event path.
+/// - v1 REST: `event.path` is always stage-relative, so the route is the raw path; the prefix
+///   `/{stage}` is public only when `requestContext.path` is exactly `/{stage}` + route (the
+///   execute-api domain), not on custom domains whose `requestContext.path` omits the stage.
+/// - v2 HTTP: `rawPath` carries `/{stage}` on the execute-api domain only, so a named stage is
+///   stripped there and left alone on custom domains.
+///
+/// Returns `None` when the URI should be forwarded unchanged.
+fn resolve_stage_route(
+    uri_path: &str,
+    raw_path: &str,
+    ctx: &RequestContext,
+) -> Option<(String, Option<String>)> {
+    let (stage, public_v1_path, execute_api) = match ctx {
+        RequestContext::ApiGatewayV1(c) => (c.stage.as_deref(), Some(c.path.as_deref()), false),
+        RequestContext::ApiGatewayV2(c) => (
+            c.stage.as_deref(),
+            None,
+            c.domain_name
+                .as_deref()
+                .is_none_or(|d| d.contains(".execute-api.")),
+        ),
+        _ => return None,
     };
-    let (mut parts, body) = event.into_parts();
-    let (mut new_uri, stage_prefix) = strip_stage_prefix(&parts.uri, stage.as_deref());
-    // API GW v2 stage root without trailing slash (`rawPath == "/{stage}"`): `lambda_http`
-    // prepends `/{stage}` to produce `/{stage}/{stage}`, so strip the second copy cleanly.
-    if let Some(ref prefix) = stage_prefix
-        && public_path.as_deref() == Some(prefix.as_str())
-        && new_uri.path() == prefix.as_str()
-    {
-        let (norm_uri, _) = strip_stage_prefix(&new_uri, stage.as_deref());
-        new_uri = norm_uri;
+    let stage = stage.filter(|s| *s != "$default")?;
+    let prefix = format!("/{stage}");
+    // Undo `lambda_http`'s own prepend on the encoded path, keeping its percent-encoding
+    // (an empty stage is prepended too, yielding `//path`).
+    let route = if lambda_http_prepended_stage(raw_path, stage) {
+        stage_remainder(uri_path, &prefix)?
+    } else {
+        uri_path
+    };
+    if stage.is_empty() {
+        return Some((route.to_string(), None));
     }
-    parts.uri = new_uri;
-    // Only inject `x-forwarded-prefix: /{stage}` when the public request path actually begins
-    // with `/{stage}` (avoids breaking custom domains mapped to a named stage).
-    if let Some(prefix) = stage_prefix {
-        let public_has_stage = public_path
-            .as_deref()
-            .is_none_or(|path| stage_remainder(path, &prefix).is_some());
-        if public_has_stage
+    match public_v1_path {
+        Some(public) => {
+            let public_has_stage = public
+                .and_then(|p| stage_remainder(p, &prefix))
+                .is_some_and(|rest| rest == raw_path);
+            Some((route.to_string(), public_has_stage.then_some(prefix)))
+        }
+        None if execute_api => match stage_remainder(route, &prefix) {
+            Some(rest) => Some((rest.to_string(), Some(prefix))),
+            None => Some((route.to_string(), None)),
+        },
+        None => Some((route.to_string(), None)),
+    }
+}
+
+/// Replace the path of `uri`, keeping scheme, authority, and query string.
+fn with_path(uri: &lambda_http::http::Uri, path: &str) -> Option<lambda_http::http::Uri> {
+    let pq = match uri.query() {
+        Some(q) => format!("{path}?{q}"),
+        None => path.to_string(),
+    };
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = Some(pq.parse().ok()?);
+    lambda_http::http::Uri::from_parts(parts).ok()
+}
+
+/// Rewrite an API Gateway event to its stage-relative route and inject the public stage prefix.
+fn apply_stage_routing(event: Request) -> (lambda_http::http::request::Parts, Body) {
+    let resolved = event
+        .request_context_ref()
+        .and_then(|ctx| resolve_stage_route(event.uri().path(), event.raw_http_path(), ctx));
+    let (mut parts, body) = event.into_parts();
+    if let Some((route, stage_prefix)) = resolved {
+        if let Some(uri) = with_path(&parts.uri, &route) {
+            parts.uri = uri;
+        }
+        // Inject `x-forwarded-prefix: /{stage}` only when the public URL carries the stage, and
+        // never override a caller-supplied value (trust is decided by the engine downstream).
+        if let Some(prefix) = stage_prefix
             && !parts.headers.contains_key("x-forwarded-prefix")
             && let Ok(hv) = lambda_http::http::HeaderValue::from_str(&prefix)
         {
             parts.headers.insert("x-forwarded-prefix", hv);
         }
     }
+    (parts, body)
+}
+
+/// Core AWS Lambda HTTP handler: translates `lambda_http::Request` into `cogzilla-api`'s
+/// shared `handle_bytes_request` and encodes binary image/raster payloads as `Body::Binary`
+/// (automatic `isBase64Encoded: true` for Function URLs, API Gateway v1/v2, and ALB).
+async fn lambda_handler(engine: Arc<TileEngine>, event: Request) -> Result<Response<Body>, Error> {
+    let (parts, body) = apply_stage_routing(event);
     let req_bytes = match body {
         Body::Empty => Bytes::new(),
         Body::Text(s) => Bytes::from(s),
