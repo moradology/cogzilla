@@ -78,7 +78,7 @@ async fn icechunk_http_versioning_caching_etag_and_security() {
             "zarr_format": 3, "node_type": "array", "shape": [dim], "data_type": "float64",
             "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [dim] } },
             "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-            "dimension_names": [name], "attributes": { "units": units }
+            "dimension_names": [name], "fill_value": "NaN", "attributes": { "units": units }
         }))
         .unwrap()
     };
@@ -319,7 +319,7 @@ async fn reopen_same_icechunk_snapshot_after_config_yaml_change_sees_updated_con
             "zarr_format": 3, "node_type": "array", "shape": [2], "data_type": "float64",
             "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [2] } },
             "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-            "dimension_names": [name]
+            "dimension_names": [name], "fill_value": "NaN"
         }))
         .unwrap()
     };
