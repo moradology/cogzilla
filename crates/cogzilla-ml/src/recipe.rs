@@ -384,19 +384,26 @@ pub fn parse_simple_toml_recipe(src: &str) -> Result<DatasetRecipe, MlError> {
 }
 
 fn strip_toml_comment(line: &str) -> &str {
-    let mut in_str = false;
+    let mut in_basic = false;
+    let mut in_literal = false;
     let mut escaped = false;
     for (i, ch) in line.char_indices() {
-        if in_str {
+        if in_basic {
             if escaped {
                 escaped = false;
             } else if ch == '\\' {
                 escaped = true;
             } else if ch == '"' {
-                in_str = false;
+                in_basic = false;
+            }
+        } else if in_literal {
+            if ch == '\'' {
+                in_literal = false;
             }
         } else if ch == '"' {
-            in_str = true;
+            in_basic = true;
+        } else if ch == '\'' {
+            in_literal = true;
         } else if ch == '#' {
             return &line[..i];
         }
@@ -405,21 +412,288 @@ fn strip_toml_comment(line: &str) -> &str {
 }
 
 fn parse_toml_value(s: &str, lineno: usize) -> Result<serde_json::Value, MlError> {
-    if s.starts_with('"') || s.starts_with('[') || s.starts_with('{') || s == "true" || s == "false"
-    {
-        return serde_json::from_str(s).map_err(|e| {
-            MlError::InvalidArgument(format!("invalid TOML value at line {lineno}: {e}"))
-        });
+    let mut parser = TomlValueParser::new(s, lineno);
+    let val = parser.parse_value()?;
+    parser.skip_ws();
+    if !parser.is_eof() {
+        return Err(MlError::InvalidArgument(format!(
+            "unexpected trailing tokens in TOML value at line {lineno}: {:?}",
+            parser.rest()
+        )));
     }
-    if let Ok(i) = s.parse::<i64>() {
-        return Ok(serde_json::Value::from(i));
+    Ok(val)
+}
+
+struct TomlValueParser<'a> {
+    src: &'a str,
+    pos: usize,
+    lineno: usize,
+}
+
+impl<'a> TomlValueParser<'a> {
+    fn new(src: &'a str, lineno: usize) -> Self {
+        Self {
+            src,
+            pos: 0,
+            lineno,
+        }
     }
-    if let Ok(f) = s.parse::<f64>() {
-        return Ok(serde_json::Value::from(f));
+
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
     }
-    Err(MlError::InvalidArgument(format!(
-        "unsupported TOML value at line {lineno}: {s:?}"
-    )))
+
+    fn is_eof(&self) -> bool {
+        self.pos >= self.src.len()
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn next_char(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(ch) = self.peek() {
+            if ch == ' ' || ch == '\t' {
+                self.pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn err(&self, msg: impl fmt::Display) -> MlError {
+        MlError::InvalidArgument(format!("invalid TOML value at line {}: {msg}", self.lineno))
+    }
+
+    fn parse_value(&mut self) -> Result<serde_json::Value, MlError> {
+        self.skip_ws();
+        match self.peek() {
+            Some('"') => self.parse_basic_string().map(serde_json::Value::String),
+            Some('\'') => self.parse_literal_string().map(serde_json::Value::String),
+            Some('[') => self.parse_array(),
+            Some('{') => self.parse_inline_table(),
+            Some(_) => self.parse_scalar(),
+            None => Err(self.err("expected value")),
+        }
+    }
+
+    fn parse_basic_string(&mut self) -> Result<String, MlError> {
+        if self.next_char() != Some('"') {
+            return Err(self.err("expected '\"'"));
+        }
+        let mut out = String::new();
+        while let Some(ch) = self.next_char() {
+            match ch {
+                '"' => return Ok(out),
+                '\\' => {
+                    let esc = self
+                        .next_char()
+                        .ok_or_else(|| self.err("unterminated string escape"))?;
+                    match esc {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        'b' => out.push('\u{0008}'),
+                        'f' => out.push('\u{000C}'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'u' => out.push(self.parse_unicode_escape(4)?),
+                        'U' => out.push(self.parse_unicode_escape(8)?),
+                        other => {
+                            return Err(self.err(format!("invalid escape sequence '\\{other}'")));
+                        }
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        Err(self.err("unterminated basic string"))
+    }
+
+    fn parse_unicode_escape(&mut self, digits: usize) -> Result<char, MlError> {
+        if self.rest().len() < digits {
+            return Err(self.err("truncated unicode escape"));
+        }
+        let hex = &self.rest()[..digits];
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(self.err(format!("invalid unicode escape {hex:?}")));
+        }
+        self.pos += digits;
+        let code = u32::from_str_radix(hex, 16)
+            .map_err(|_| self.err(format!("invalid unicode escape {hex:?}")))?;
+        char::from_u32(code).ok_or_else(|| self.err(format!("invalid unicode scalar U+{code:04X}")))
+    }
+
+    fn parse_literal_string(&mut self) -> Result<String, MlError> {
+        if self.next_char() != Some('\'') {
+            return Err(self.err("expected '\\''"));
+        }
+        let start = self.pos;
+        while let Some(ch) = self.next_char() {
+            if ch == '\'' {
+                return Ok(self.src[start..self.pos - 1].to_string());
+            }
+        }
+        Err(self.err("unterminated literal string"))
+    }
+
+    fn parse_array(&mut self) -> Result<serde_json::Value, MlError> {
+        if self.next_char() != Some('[') {
+            return Err(self.err("expected '['"));
+        }
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(']') {
+                self.next_char();
+                return Ok(serde_json::Value::Array(items));
+            }
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(',') => {
+                    self.next_char();
+                }
+                Some(']') => {
+                    self.next_char();
+                    return Ok(serde_json::Value::Array(items));
+                }
+                Some(ch) => {
+                    return Err(self.err(format!("expected ',' or ']' in array, found {ch:?}")));
+                }
+                None => return Err(self.err("unterminated array")),
+            }
+        }
+    }
+
+    fn parse_inline_table(&mut self) -> Result<serde_json::Value, MlError> {
+        if self.next_char() != Some('{') {
+            return Err(self.err("expected '{'"));
+        }
+        let mut map = serde_json::Map::new();
+        loop {
+            self.skip_ws();
+            if self.peek() == Some('}') {
+                self.next_char();
+                return Ok(serde_json::Value::Object(map));
+            }
+            let (key, quoted) = self.parse_table_key()?;
+            self.skip_ws();
+            match self.peek() {
+                Some('=') => {
+                    self.next_char();
+                }
+                // Backwards compatibility with legacy JSON-style inline objects such as
+                // `class_map = {"forest": 1, "water": 2}`.
+                Some(':') if quoted => {
+                    self.next_char();
+                }
+                Some(ch) => {
+                    return Err(self.err(format!(
+                        "expected '=' after inline table key {key:?}, found {ch:?}"
+                    )));
+                }
+                None => {
+                    return Err(self.err(format!("expected '=' after inline table key {key:?}")));
+                }
+            }
+            let val = self.parse_value()?;
+            if map.insert(key.clone(), val).is_some() {
+                return Err(self.err(format!("duplicate key {key:?} in inline table")));
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(',') => {
+                    self.next_char();
+                }
+                Some('}') => {
+                    self.next_char();
+                    return Ok(serde_json::Value::Object(map));
+                }
+                Some(ch) => {
+                    return Err(self.err(format!(
+                        "expected ',' or '}}' in inline table, found {ch:?}"
+                    )));
+                }
+                None => return Err(self.err("unterminated inline table")),
+            }
+        }
+    }
+
+    fn parse_table_key(&mut self) -> Result<(String, bool), MlError> {
+        self.skip_ws();
+        match self.peek() {
+            Some('"') => Ok((self.parse_basic_string()?, true)),
+            Some('\'') => Ok((self.parse_literal_string()?, true)),
+            Some(_) => {
+                let start = self.pos;
+                while let Some(ch) = self.peek() {
+                    if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if self.pos == start {
+                    return Err(
+                        self.err(format!("invalid inline table key near {:?}", self.rest()))
+                    );
+                }
+                Ok((self.src[start..self.pos].to_string(), false))
+            }
+            None => Err(self.err("expected inline table key")),
+        }
+    }
+
+    fn parse_scalar(&mut self) -> Result<serde_json::Value, MlError> {
+        let start = self.pos;
+        while let Some(ch) = self.peek() {
+            if matches!(ch, ' ' | '\t' | ',' | ']' | '}') {
+                break;
+            }
+            self.pos += ch.len_utf8();
+        }
+        let tok = &self.src[start..self.pos];
+        if tok == "true" {
+            return Ok(serde_json::Value::Bool(true));
+        }
+        if tok == "false" {
+            return Ok(serde_json::Value::Bool(false));
+        }
+        if let Some(clean) = clean_toml_number(tok) {
+            if let Ok(i) = clean.parse::<i64>() {
+                return Ok(serde_json::Value::from(i));
+            }
+            if let Ok(f) = clean.parse::<f64>()
+                && let Some(num) = serde_json::Number::from_f64(f)
+            {
+                return Ok(serde_json::Value::Number(num));
+            }
+        }
+        Err(MlError::InvalidArgument(format!(
+            "unsupported TOML value at line {}: {tok:?}",
+            self.lineno
+        )))
+    }
+}
+
+fn clean_toml_number(tok: &str) -> Option<String> {
+    if tok.is_empty() || tok.starts_with('_') || tok.ends_with('_') || tok.contains("__") {
+        return None;
+    }
+    let bytes = tok.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'_' && (!bytes[i - 1].is_ascii_digit() || !bytes[i + 1].is_ascii_digit()) {
+            return None;
+        }
+    }
+    Some(tok.replace('_', ""))
 }
 
 #[cfg(test)]

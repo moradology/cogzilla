@@ -204,3 +204,185 @@ fn zonal_error_ext_maps_kinds() {
         ErrorKind::LimitExceeded
     );
 }
+
+#[test]
+fn raw_histogram_slice_constructors_match_tile_ingestion() {
+    let opts = StatsOptions {
+        histogram_bins: 4,
+        percentiles: vec![25.0, 50.0, 75.0],
+        ..Default::default()
+    };
+
+    // 1. from_u8_slice with alpha mask, unscale/scale/offset, and nodata_override.
+    let u8_vals = [10u8, 20, 255, 30, 40, 255];
+    let alpha = [255u8, 255, 255, 0, 255, 0];
+    let t_u8 = TileTransformParams {
+        unscale: true,
+        scale: 0.5,
+        offset: -5.0,
+        nodata_override: Some(255.0),
+    };
+    let fin_u8 = BandStatsFinalize {
+        denom_pixels: u8_vals.len(),
+        unscale: t_u8.unscale,
+        scale: t_u8.scale,
+        offset: t_u8.offset,
+        nodata_override: t_u8.nodata_override,
+        description: "u8",
+        opts: &opts,
+        dtype: None,
+    };
+    let from_slice = BandStatsAcc::from_u8_slice(&u8_vals, Some(&alpha)).finalize(&fin_u8);
+    let mut from_tile_acc = band_stats_acc_for(SampleType::Uint8, u8_vals.len());
+    let u8_tile = exactcover::BandData::U8 {
+        data: Cow::Borrowed(&u8_vals),
+        nodata: None,
+    };
+    from_tile_acc
+        .push_tile_masked(&u8_tile, u8_vals.len(), u8_vals.len(), 1, &alpha, t_u8)
+        .unwrap();
+    let from_tile = from_tile_acc.finalize(&fin_u8);
+    assert_eq!(from_slice, from_tile);
+    assert_eq!(from_slice["count"], serde_json::json!(3));
+
+    // 2. from_bool_slice with alpha mask, unscale/scale/offset, and nodata_override.
+    let raw_bool = [0u8, 7, 0, 42, 1, 9];
+    let norm_bool: Vec<u8> = raw_bool.iter().map(|&b| u8::from(b != 0)).collect();
+    let t_bool = TileTransformParams {
+        unscale: true,
+        scale: 10.0,
+        offset: 2.0,
+        nodata_override: Some(0.0),
+    };
+    let fin_bool = BandStatsFinalize {
+        denom_pixels: raw_bool.len(),
+        unscale: t_bool.unscale,
+        scale: t_bool.scale,
+        offset: t_bool.offset,
+        nodata_override: t_bool.nodata_override,
+        description: "bool",
+        opts: &opts,
+        dtype: None,
+    };
+    let from_slice = BandStatsAcc::from_bool_slice(&raw_bool, Some(&alpha)).finalize(&fin_bool);
+    let mut from_tile_acc = band_stats_acc_for(SampleType::Uint8, norm_bool.len());
+    let bool_tile = exactcover::BandData::U8 {
+        data: Cow::Borrowed(&norm_bool),
+        nodata: None,
+    };
+    from_tile_acc
+        .push_tile_masked(
+            &bool_tile,
+            norm_bool.len(),
+            norm_bool.len(),
+            1,
+            &alpha,
+            t_bool,
+        )
+        .unwrap();
+    let from_tile = from_tile_acc.finalize(&fin_bool);
+    assert_eq!(from_slice, from_tile);
+    assert_eq!(from_slice["count"], serde_json::json!(2));
+    assert_eq!(from_slice["mean"], serde_json::json!(12.0));
+
+    // 3. from_u16_slice with alpha mask, unscale/scale/offset, and nodata_override.
+    let u16_vals = [100u16, 200, 65535, 300, 400, 65535];
+    let t_u16 = TileTransformParams {
+        unscale: true,
+        scale: 0.1,
+        offset: 5.0,
+        nodata_override: Some(65535.0),
+    };
+    let fin_u16 = BandStatsFinalize {
+        denom_pixels: u16_vals.len(),
+        unscale: t_u16.unscale,
+        scale: t_u16.scale,
+        offset: t_u16.offset,
+        nodata_override: t_u16.nodata_override,
+        description: "u16",
+        opts: &opts,
+        dtype: None,
+    };
+    let from_slice = BandStatsAcc::from_u16_slice(&u16_vals, Some(&alpha)).finalize(&fin_u16);
+    let mut from_tile_acc = band_stats_acc_for(SampleType::Uint16, u16_vals.len());
+    let u16_tile = exactcover::BandData::U16 {
+        data: Cow::Borrowed(&u16_vals),
+        nodata: None,
+    };
+    from_tile_acc
+        .push_tile_masked(&u16_tile, u16_vals.len(), u16_vals.len(), 1, &alpha, t_u16)
+        .unwrap();
+    let from_tile = from_tile_acc.finalize(&fin_u16);
+    assert_eq!(from_slice, from_tile);
+    assert_eq!(from_slice["count"], serde_json::json!(3));
+}
+
+#[test]
+fn engine_tile_accumulator_never_double_applies_finalize_transform() {
+    let opts = StatsOptions::default();
+    let vals = [1u8, 2, 3, 255];
+    let tile = exactcover::BandData::U8 {
+        data: Cow::Borrowed(&vals),
+        nodata: None,
+    };
+    let t = TileTransformParams {
+        unscale: true,
+        scale: 2.0,
+        offset: 1.0,
+        nodata_override: Some(255.0),
+    };
+    let mut acc = band_stats_acc_for(SampleType::Uint8, vals.len());
+    acc.push_tile_unmasked(&tile, vals.len(), vals.len(), 1, t)
+        .unwrap();
+    let stats = acc.finalize_typed(&BandStatsFinalize {
+        denom_pixels: vals.len(),
+        unscale: true,
+        scale: 2.0,
+        offset: 1.0,
+        nodata_override: Some(255.0),
+        description: "u8",
+        opts: &opts,
+        dtype: None,
+    });
+    // [1, 2, 3] * 2 + 1 = [3, 5, 7], mean = 5.0 (double-applying would give 11.0).
+    assert_eq!(stats.count, StatCount::Int(3));
+    assert_eq!(stats.min.map(StatScalar::as_f64), Some(3.0));
+    assert_eq!(stats.max.map(StatScalar::as_f64), Some(7.0));
+    assert_eq!(stats.mean, Some(5.0));
+
+    // Empty slices and tile-push rejection on raw histogram accumulators.
+    let empty_fin = BandStatsFinalize {
+        denom_pixels: 0,
+        unscale: true,
+        scale: 2.0,
+        offset: 1.0,
+        nodata_override: Some(0.0),
+        description: "empty",
+        opts: &opts,
+        dtype: None,
+    };
+    assert_eq!(
+        BandStatsAcc::from_u8_slice(&[], None)
+            .finalize_typed(&empty_fin)
+            .count,
+        StatCount::Int(0)
+    );
+    assert_eq!(
+        BandStatsAcc::from_bool_slice(&[], None)
+            .finalize_typed(&empty_fin)
+            .count,
+        StatCount::Int(0)
+    );
+    assert_eq!(
+        BandStatsAcc::from_u16_slice(&[], None)
+            .finalize_typed(&empty_fin)
+            .count,
+        StatCount::Int(0)
+    );
+
+    let mut raw = BandStatsAcc::from_u8_slice(&[1, 2], None);
+    assert!(
+        raw.push_tile_unmasked(&tile, vals.len(), vals.len(), 1, t)
+            .is_err()
+    );
+}

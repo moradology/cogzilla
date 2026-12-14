@@ -43,6 +43,8 @@ pub(super) enum PreferredEncoding {
     None,
     Gzip,
     Brotli,
+    /// Client forbade every supported coding including `identity` (RFC 9110 §12.5.3 -> 406).
+    NotAcceptable,
 }
 
 pub(super) fn negotiate_encoding<'a>(vals: impl IntoIterator<Item = &'a str>) -> PreferredEncoding {
@@ -87,8 +89,15 @@ pub(super) fn negotiate_encoding<'a>(vals: impl IntoIterator<Item = &'a str>) ->
     }
     let eff_br = br_q.or(star_q).unwrap_or(0.0);
     let eff_gzip = gzip_q.or(star_q).unwrap_or(0.0);
+    let eff_identity = identity_q.or(star_q).unwrap_or(1.0);
     let best = eff_br.max(eff_gzip);
-    if best <= 0.0 || identity_q.is_some_and(|iq| iq > best) {
+    if best <= 0.0 {
+        if eff_identity <= 0.0 {
+            PreferredEncoding::NotAcceptable
+        } else {
+            PreferredEncoding::None
+        }
+    } else if identity_q.is_some_and(|iq| iq > best) {
         PreferredEncoding::None
     } else if eff_br > eff_gzip || (eff_br == eff_gzip && br_q.is_some()) {
         PreferredEncoding::Brotli
@@ -146,7 +155,7 @@ fn compress_body_sync(raw: &[u8], enc: PreferredEncoding) -> Option<(Vec<u8>, &'
     match enc {
         PreferredEncoding::Brotli => cogzilla_tiler::compress_brotli(raw).ok().map(|b| (b, "br")),
         PreferredEncoding::Gzip => cogzilla_tiler::compress_gzip(raw).ok().map(|b| (b, "gzip")),
-        PreferredEncoding::None => None,
+        PreferredEncoding::None | PreferredEncoding::NotAcceptable => None,
     }
 }
 
@@ -411,44 +420,58 @@ where
     }
     let retry_headers = (is_get_or_head && !is_control_plane).then(|| {
         let hdrs = req.headers();
-        std::array::from_fn::<Option<HeaderValue>, 6, _>(|i| {
-            hdrs.get(&RETRY_HEADER_NAMES[i]).cloned()
+        std::array::from_fn::<Vec<HeaderValue>, 6, _>(|i| {
+            hdrs.get_all(&RETRY_HEADER_NAMES[i])
+                .iter()
+                .cloned()
+                .collect()
         })
     });
-    let mut resp = match upstream_wait.clone() {
-        Some(t) => {
-            Box::pin(cogzilla_tiler::scope_upstream_wait(
-                t,
-                handle_request_inner(&engine, req, is_head),
-            ))
-            .await?
-        }
-        None => Box::pin(handle_request_inner(&engine, req, is_head)).await?,
-    };
-    if resp.headers_mut().remove("x-cogzilla-retry").is_some()
-        && let Some(saved_headers) = retry_headers
-    {
-        engine.sync_tile_cache_epoch();
-        let mut retry_req = Request::new(Full::new(Bytes::new()));
-        *retry_req.method_mut() = req_method.clone();
-        *retry_req.uri_mut() = req_uri.clone();
-        for (name, val) in RETRY_HEADER_NAMES.into_iter().zip(saved_headers) {
-            if let Some(v) = val {
-                retry_req.headers_mut().insert(name, v);
+    let mut resp =
+        if preferred_enc == PreferredEncoding::NotAcceptable && req_method != Method::OPTIONS {
+            let mut r = crate::http::responses::json_error_resp(
+                StatusCode::NOT_ACCEPTABLE,
+                "no acceptable content-encoding (supported: br, gzip, identity)",
+            );
+            append_vary_accept_encoding(r.headers_mut());
+            r
+        } else {
+            let mut r = match upstream_wait.clone() {
+                Some(t) => {
+                    Box::pin(cogzilla_tiler::scope_upstream_wait(
+                        t,
+                        handle_request_inner(&engine, req, is_head),
+                    ))
+                    .await?
+                }
+                None => Box::pin(handle_request_inner(&engine, req, is_head)).await?,
+            };
+            if r.headers_mut().remove("x-cogzilla-retry").is_some()
+                && let Some(saved_headers) = retry_headers
+            {
+                engine.sync_tile_cache_epoch();
+                let mut retry_req = Request::new(Full::new(Bytes::new()));
+                *retry_req.method_mut() = req_method.clone();
+                *retry_req.uri_mut() = req_uri.clone();
+                for (name, vals) in RETRY_HEADER_NAMES.into_iter().zip(saved_headers) {
+                    for v in vals {
+                        retry_req.headers_mut().append(&name, v);
+                    }
+                }
+                r = match upstream_wait {
+                    Some(t) => {
+                        Box::pin(cogzilla_tiler::scope_upstream_wait(
+                            t,
+                            handle_request_inner(&engine, retry_req, is_head),
+                        ))
+                        .await?
+                    }
+                    None => Box::pin(handle_request_inner(&engine, retry_req, is_head)).await?,
+                };
+                r.headers_mut().remove("x-cogzilla-retry");
             }
-        }
-        resp = match upstream_wait {
-            Some(t) => {
-                Box::pin(cogzilla_tiler::scope_upstream_wait(
-                    t,
-                    handle_request_inner(&engine, retry_req, is_head),
-                ))
-                .await?
-            }
-            None => Box::pin(handle_request_inner(&engine, retry_req, is_head)).await?,
+            r
         };
-        resp.headers_mut().remove("x-cogzilla-retry");
-    }
     if let Some(permit) = aimd_permit.as_mut()
         && (resp.status().is_client_error()
             || resp.status().is_server_error()

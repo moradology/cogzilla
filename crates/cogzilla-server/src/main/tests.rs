@@ -80,11 +80,15 @@ fn print_config_reflects_cli_overrides_and_sources() {
         "COGZILLA_ZARR_MAX_CHUNKS_PER_REQUEST" => Some("512".into()),
         "COGZILLA_RANGE_GAP_KB" => Some("64".into()),
         "COGZILLA_GPU_POLICY" => Some("never".into()),
+        "COGZILLA_MAX_CONNECTIONS" => Some("2048".into()),
         _ => None,
     };
     let (env_cfg, warnings) = Config::from_lookup(&lookup);
-    let library_entries =
+    let mut library_entries =
         cogzilla_server::config::library_entries_with_sources_from_lookup(&lookup);
+    library_entries.extend(
+        cogzilla_server::http_server::ServerLimits::entries_with_sources_from_lookup(&lookup),
+    );
     let args = Args::try_parse_from([
         "cogzilla-server",
         "--print-config",
@@ -124,6 +128,14 @@ fn print_config_reflects_cli_overrides_and_sources() {
     );
     assert!(
         stdout.contains("COGZILLA_RANGE_GAP_KB=64 (env)\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("COGZILLA_MAX_CONNECTIONS=2048 (env)\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("COGZILLA_RESPONSE_WRITE_TIMEOUT_SECS=30 (default)\n"),
         "{stdout}"
     );
     #[cfg(feature = "gpu")]

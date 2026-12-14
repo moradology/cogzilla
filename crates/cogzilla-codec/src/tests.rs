@@ -1480,3 +1480,206 @@ fn zstd_prefix_into_decodes_single_segment_prefix_on_all_backends() {
         None
     );
 }
+
+#[cfg(feature = "deflate")]
+#[test]
+fn gzip_multi_member_concatenated_and_empty_members() {
+    let m1 = compress_gzip(b"first-member:").unwrap();
+    let m2 = compress_gzip(b"second-member:").unwrap();
+    let m3 = compress_gzip(b"third-member").unwrap();
+    let empty = compress_gzip(b"").unwrap();
+
+    // Multi-member concatenation across CompressionCodec::Gzip, decompress_gzip_limited,
+    // inflate_into, and inflate_to_vec.
+    let mut three = Vec::new();
+    three.extend_from_slice(&m1);
+    three.extend_from_slice(&m2);
+    three.extend_from_slice(&m3);
+    let expected = b"first-member:second-member:third-member";
+
+    assert_eq!(
+        CompressionCodec::Gzip
+            .decompress(&three, expected.len())
+            .unwrap(),
+        expected
+    );
+    assert_eq!(
+        decompress_gzip_limited(&three, expected.len()).unwrap(),
+        expected
+    );
+    assert_eq!(
+        inflate_to_vec(&three, expected.len(), DeflateWrapper::Gzip).unwrap(),
+        expected
+    );
+    let mut dst = vec![0u8; expected.len() + 8];
+    let n = inflate_into(&three, &mut dst, DeflateWrapper::Gzip).unwrap();
+    assert_eq!(&dst[..n], expected);
+
+    // Concatenated empty members decode to empty output.
+    let mut two_empty = Vec::new();
+    two_empty.extend_from_slice(&empty);
+    two_empty.extend_from_slice(&empty);
+    assert_eq!(
+        CompressionCodec::Gzip.decompress(&two_empty, 0).unwrap(),
+        b""
+    );
+    assert_eq!(decompress_gzip_limited(&two_empty, 16).unwrap(), b"");
+    assert_eq!(
+        inflate_into(&two_empty, &mut [], DeflateWrapper::Gzip).unwrap(),
+        0
+    );
+
+    // Empty members interspersed with non-empty members.
+    let mut mixed = Vec::new();
+    mixed.extend_from_slice(&empty);
+    mixed.extend_from_slice(&m1);
+    mixed.extend_from_slice(&empty);
+    mixed.extend_from_slice(&m3);
+    mixed.extend_from_slice(&empty);
+    let expected_mixed = b"first-member:third-member";
+    assert_eq!(
+        CompressionCodec::Gzip
+            .decompress(&mixed, expected_mixed.len())
+            .unwrap(),
+        expected_mixed
+    );
+    assert_eq!(
+        inflate_to_vec(&mixed, expected_mixed.len(), DeflateWrapper::Gzip).unwrap(),
+        expected_mixed
+    );
+}
+
+#[cfg(feature = "deflate")]
+#[test]
+fn gzip_multi_member_cumulative_output_limit_and_bomb_protection() {
+    // Two members whose individual sizes fit under the limit, but cumulative size exceeds it.
+    let chunk = vec![b'A'; 12_000];
+    let member = compress_gzip(&chunk).unwrap();
+    let mut two_members = Vec::new();
+    two_members.extend_from_slice(&member);
+    two_members.extend_from_slice(&member);
+
+    // Exact cumulative boundary succeeds.
+    let decoded = CompressionCodec::Gzip
+        .decompress(&two_members, 24_000)
+        .unwrap();
+    assert_eq!(decoded.len(), 24_000);
+
+    // Off-by-one below cumulative total fails with SizeMismatch / OutputLimitExceeded.
+    assert!(matches!(
+        CompressionCodec::Gzip.decompress(&two_members, 23_999),
+        Err(CodecError::SizeMismatch {
+            expected: 23_999,
+            ..
+        })
+    ));
+    assert!(matches!(
+        decompress_gzip_limited(&two_members, 23_999),
+        Err(CodecError::OutputLimitExceeded { limit: 23_999 })
+    ));
+    assert!(matches!(
+        inflate_to_vec(&two_members, 23_999, DeflateWrapper::Gzip),
+        Err(CodecError::SizeMismatch {
+            expected: 23_999,
+            got: 24_000,
+        })
+    ));
+
+    // Limit equal to first member still rejects when second member emits bytes.
+    assert!(matches!(
+        CompressionCodec::Gzip.decompress(&two_members, 12_000),
+        Err(CodecError::SizeMismatch {
+            expected: 12_000,
+            ..
+        })
+    ));
+    assert!(matches!(
+        decompress_gzip_limited(&two_members, 12_000),
+        Err(CodecError::OutputLimitExceeded { limit: 12_000 })
+    ));
+
+    // Multi-member decompression bomb: 64 members * 64 KiB = 4 MiB total, capped at 100 KiB.
+    let bomb_chunk = vec![0u8; 64 * 1024];
+    let bomb_member = compress_gzip(&bomb_chunk).unwrap();
+    let mut bomb = Vec::with_capacity(bomb_member.len() * 64);
+    for _ in 0..64 {
+        bomb.extend_from_slice(&bomb_member);
+    }
+    assert!(matches!(
+        CompressionCodec::Gzip.decompress(&bomb, 100 * 1024),
+        Err(CodecError::SizeMismatch {
+            expected: 102_400,
+            ..
+        })
+    ));
+    assert!(matches!(
+        decompress_gzip_limited(&bomb, 100 * 1024),
+        Err(CodecError::OutputLimitExceeded { limit: 102_400 })
+    ));
+}
+
+#[cfg(feature = "deflate")]
+#[test]
+fn gzip_multi_member_corrupt_second_member_propagates_error() {
+    let m1 = compress_gzip(b"valid-first").unwrap();
+    let m2 = compress_gzip(b"second-payload").unwrap();
+
+    // 1. Trailing non-gzip garbage after a valid first member.
+    let mut trailing_garbage = m1.clone();
+    trailing_garbage.extend_from_slice(b"not-a-gzip-member");
+    assert!(matches!(
+        CompressionCodec::Gzip.decompress(&trailing_garbage, 1024),
+        Err(CodecError::Deflate(_))
+    ));
+    assert!(matches!(
+        decompress_gzip_limited(&trailing_garbage, 1024),
+        Err(CodecError::Deflate(_))
+    ));
+    assert!(matches!(
+        inflate_to_vec(&trailing_garbage, 1024, DeflateWrapper::Gzip),
+        Err(CodecError::Deflate(_))
+    ));
+
+    // 2. Truncated second member:
+    //    - truncated mid-stream with generous cap propagates Deflate error,
+    //    - truncated second header propagates Deflate error even when cap equals member 1's length.
+    let mut truncated_second_body = m1.clone();
+    truncated_second_body.extend_from_slice(&m2[..m2.len() / 2]);
+    assert!(matches!(
+        CompressionCodec::Gzip.decompress(&truncated_second_body, 1024),
+        Err(CodecError::Deflate(_))
+    ));
+    let mut truncated_second_header = m1.clone();
+    truncated_second_header.extend_from_slice(&m2[..5]);
+    assert!(matches!(
+        CompressionCodec::Gzip.decompress(&truncated_second_header, b"valid-first".len()),
+        Err(CodecError::Deflate(_))
+    ));
+    assert!(matches!(
+        inflate_to_vec(
+            &truncated_second_header,
+            b"valid-first".len(),
+            DeflateWrapper::Gzip
+        ),
+        Err(CodecError::Deflate(_))
+    ));
+
+    // 3. Corrupted CRC32 trailer in the second member.
+    let mut bad_crc_second = m1.clone();
+    let mut m2_bad_crc = m2.clone();
+    let crc_idx = m2_bad_crc.len() - 6;
+    m2_bad_crc[crc_idx] ^= 0xFF;
+    bad_crc_second.extend_from_slice(&m2_bad_crc);
+    assert!(matches!(
+        CompressionCodec::Gzip.decompress(&bad_crc_second, 1024),
+        Err(CodecError::Deflate(_))
+    ));
+    assert!(matches!(
+        decompress_gzip_limited(&bad_crc_second, 1024),
+        Err(CodecError::Deflate(_))
+    ));
+    assert!(matches!(
+        inflate_to_vec(&bad_crc_second, 1024, DeflateWrapper::Gzip),
+        Err(CodecError::Deflate(_))
+    ));
+}

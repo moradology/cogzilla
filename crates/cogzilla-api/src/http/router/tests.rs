@@ -562,12 +562,28 @@ async fn search_register_respects_metadata_aimd_while_healthz_stays_exempt_1691(
 
 #[test]
 fn negotiate_encoding_additional_edge_cases() {
-    // Explicit zero quality for everything or wildcard q=0 yields None.
+    // Explicit zero quality for br/gzip leaves identity acceptable; wildcard q=0 or identity;q=0
+    // with no acceptable coding yields NotAcceptable (RFC 9110 §12.5.3 -> 406).
     assert_eq!(
         negotiate_encoding(["br;q=0, gzip;q=0"]),
         PreferredEncoding::None
     );
-    assert_eq!(negotiate_encoding(["*;q=0"]), PreferredEncoding::None);
+    assert_eq!(
+        negotiate_encoding(["*;q=0"]),
+        PreferredEncoding::NotAcceptable
+    );
+    assert_eq!(
+        negotiate_encoding(["identity;q=0, gzip;q=0, br;q=0"]),
+        PreferredEncoding::NotAcceptable
+    );
+    assert_eq!(
+        negotiate_encoding(["identity;q=0"]),
+        PreferredEncoding::NotAcceptable
+    );
+    assert_eq!(
+        negotiate_encoding(["identity;q=1, *;q=0"]),
+        PreferredEncoding::None
+    );
     // Wildcard fallback selects the non-zero encoding when the other is explicitly disabled.
     assert_eq!(
         negotiate_encoding(["br;q=0.0, *;q=0.5"]),
@@ -735,7 +751,7 @@ async fn handle_request_post_strips_cache_control_and_etag() {
         "maxzoom": 4,
         "quadkey_zoom": 0,
         "bounds": [-180.0, -85.0, 180.0, 85.0],
-        "tiles": { "0": ["https://example.com/a.tif"] }
+        "tiles": { "": ["https://example.com/a.tif"] }
     });
     let validate = handle_bytes_request(
         Arc::clone(&engine),

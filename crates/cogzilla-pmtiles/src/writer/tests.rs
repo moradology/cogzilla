@@ -28,11 +28,16 @@ fn build_rejects_empty_archive_duplicate_tiles_and_invalid_coords() {
 
 #[test]
 fn build_rejects_empty_stored_payload() {
-    let mut b = PmTilesBuilder::new(TileType::Mvt).with_tile_compression(Compression::None);
+    let mvt_meta = serde_json::json!({"vector_layers": [{"id": "test", "fields": {}}]});
+    let mut b = PmTilesBuilder::new(TileType::Mvt)
+        .with_tile_compression(Compression::None)
+        .with_metadata(mvt_meta.clone());
     b.add_tile(0, 0, 0, vec![]).unwrap();
     assert!(matches!(b.build(), Err(PmTilesError::InvalidDirectory(_))));
 
-    let mut b = PmTilesBuilder::new(TileType::Mvt).with_tile_compression(Compression::Gzip);
+    let mut b = PmTilesBuilder::new(TileType::Mvt)
+        .with_tile_compression(Compression::Gzip)
+        .with_metadata(mvt_meta);
     b.add_tile(0, 0, 0, vec![]).unwrap();
     let hdr = PmTilesHeader::parse(&b.build().unwrap()).unwrap();
     assert!(hdr.tile_data_bytes > 0);
@@ -137,7 +142,11 @@ fn unsorted_insertion_sorts_by_hilbert_and_populates_header_and_metadata() {
     let mut b = PmTilesBuilder::new(TileType::Mvt)
         .with_internal_compression(Compression::Gzip)
         .with_tile_compression(Compression::Gzip)
-        .with_metadata(serde_json::json!({"name": "multi-zoom", "format": "pbf"}));
+        .with_metadata(serde_json::json!({
+            "name": "multi-zoom",
+            "format": "pbf",
+            "vector_layers": [{"id": "roads", "fields": {}}]
+        }));
 
     let tiles = [
         (4u8, 10u32, 6u32, b"tile-4-10-6".to_vec()),
@@ -375,4 +384,41 @@ fn stream_writer_dedup_verifies_bytes_on_hash_hit() {
         (read(0), read(1), read(2)),
         (b"aaaa".to_vec(), b"bbbb".to_vec(), b"aaaa".to_vec())
     );
+}
+
+#[test]
+fn writers_reject_non_object_metadata_and_invalid_mvt_vector_layers() {
+    for bad_meta in [
+        serde_json::json!([1, 2, 3]),
+        serde_json::json!("not-an-object"),
+        serde_json::json!(42),
+        serde_json::json!(null),
+    ] {
+        let mut b = PmTilesBuilder::new(TileType::Png).with_metadata(bad_meta.clone());
+        b.add_tile(0, 0, 0, vec![1]).unwrap();
+        assert!(matches!(b.build(), Err(PmTilesError::InvalidMetadata(_))));
+
+        let mut w =
+            PmTilesStreamWriter::new(Vec::new(), std::io::Cursor::new(Vec::new()), TileType::Png)
+                .with_metadata(bad_meta);
+        w.add_tile(0, b"a").unwrap();
+        assert!(matches!(w.finish(), Err(PmTilesError::InvalidMetadata(_))));
+    }
+
+    for bad_mvt_meta in [
+        serde_json::json!({}),
+        serde_json::json!({"vector_layers": null}),
+        serde_json::json!({"vector_layers": "roads"}),
+        serde_json::json!({"vector_layers": {}}),
+    ] {
+        let mut b = PmTilesBuilder::new(TileType::Mvt).with_metadata(bad_mvt_meta.clone());
+        b.add_tile(0, 0, 0, vec![0x1a, 0x00]).unwrap();
+        assert!(matches!(b.build(), Err(PmTilesError::InvalidMetadata(_))));
+
+        let mut w =
+            PmTilesStreamWriter::new(Vec::new(), std::io::Cursor::new(Vec::new()), TileType::Mvt)
+                .with_metadata(bad_mvt_meta);
+        w.add_tile(0, &[0x1a, 0x00]).unwrap();
+        assert!(matches!(w.finish(), Err(PmTilesError::InvalidMetadata(_))));
+    }
 }

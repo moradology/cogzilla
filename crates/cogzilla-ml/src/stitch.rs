@@ -257,6 +257,40 @@ fn load_patches_from_tar_bytes(
     Ok(())
 }
 
+fn is_auxiliary_mask_tensor(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(lower.as_str(), "valid_mask" | "mask" | "nodata_mask")
+        || lower.ends_with("_mask")
+        || lower.ends_with(".mask")
+}
+
+fn affine_from_bbox(
+    bbox: [f64; 4],
+    width: u32,
+    height: u32,
+    patch_id: &str,
+) -> Result<[f64; 6], MlError> {
+    let [xmin, ymin, xmax, ymax] = bbox;
+    if width == 0
+        || height == 0
+        || !bbox.iter().all(|v| v.is_finite())
+        || xmax <= xmin
+        || ymax <= ymin
+    {
+        return Err(MlError::InvalidArgument(format!(
+            "invalid bbox {bbox:?} for patch {patch_id} ({width}x{height})"
+        )));
+    }
+    Ok([
+        (xmax - xmin) / f64::from(width),
+        0.0,
+        xmin,
+        0.0,
+        -(ymax - ymin) / f64::from(height),
+        ymax,
+    ])
+}
+
 fn decode_patch_safetensors(
     patch_id: &str,
     raw: &[u8],
@@ -268,15 +302,35 @@ fn decode_patch_safetensors(
         dec.tensors.get(tn).ok_or_else(|| {
             MlError::InvalidArgument(format!("tensor {tn:?} not found in {patch_id}"))
         })?
+    } else if let Some(entry) = dec
+        .tensors
+        .get("data")
+        .or_else(|| dec.tensors.get("pred"))
+        .or_else(|| dec.tensors.get("label"))
+    {
+        entry
     } else {
-        dec.tensors
-            .get("data")
-            .or_else(|| dec.tensors.get("pred"))
-            .or_else(|| dec.tensors.get("label"))
-            .or_else(|| dec.tensors.values().next())
-            .ok_or_else(|| {
-                MlError::InvalidArgument(format!("SafeTensors {patch_id} contains no tensors"))
-            })?
+        let mut candidates = dec
+            .tensors
+            .iter()
+            .filter(|(name, _)| !is_auxiliary_mask_tensor(name));
+        let Some((_, first)) = candidates.next() else {
+            return Err(MlError::InvalidArgument(format!(
+                "SafeTensors {patch_id} contains no prediction tensor"
+            )));
+        };
+        if candidates.next().is_some() {
+            let names: Vec<&str> = dec
+                .tensors
+                .keys()
+                .filter(|name| !is_auxiliary_mask_tensor(name))
+                .map(String::as_str)
+                .collect();
+            return Err(MlError::InvalidArgument(format!(
+                "SafeTensors {patch_id} contains multiple prediction tensor candidates {names:?}; specify tensor_name"
+            )));
+        }
+        first
     };
 
     let (channels, h, w) = match shape.as_slice() {
@@ -342,6 +396,12 @@ fn decode_patch_safetensors(
         serde_json::from_value(arr.clone())?
     } else if let Some(s) = dec.metadata.get("affine") {
         serde_json::from_str(s)?
+    } else if let Some(arr) = sidecar.and_then(|v| v.get("bbox")) {
+        let bbox: [f64; 4] = serde_json::from_value(arr.clone())?;
+        affine_from_bbox(bbox, width, height, patch_id)?
+    } else if let Some(s) = dec.metadata.get("bbox") {
+        let bbox: [f64; 4] = serde_json::from_str(s)?;
+        affine_from_bbox(bbox, width, height, patch_id)?
     } else {
         return Err(MlError::InvalidArgument(format!(
             "missing affine metadata for patch {patch_id}"

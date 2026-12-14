@@ -1286,3 +1286,37 @@ fn geojson_geometry_bbox_enforces_depth_limit_and_strict_siblings() {
     });
     assert_eq!(geojson_geometry_bbox(&mixed), None);
 }
+
+#[test]
+fn tile_to_quadkey_handles_zoom_above_32_without_overflow() {
+    let qk33 = tile_to_quadkey(33, 0, 0);
+    assert_eq!(qk33.len(), 33);
+    assert!(qk33.bytes().all(|b| b == b'0'));
+
+    let qk34 = tile_to_quadkey(34, 1, 2);
+    assert_eq!(qk34.len(), 34);
+    assert!(qk34.starts_with("00"));
+    assert_eq!(&qk34[2..], tile_to_quadkey(32, 1, 2));
+}
+
+#[test]
+fn mosaicjson_rejects_mismatched_quadkey_lengths() {
+    for bad in [
+        // Shorter than explicit quadkey_zoom
+        r#"{"mosaicjson":"0.0.3","minzoom":0,"maxzoom":4,"quadkey_zoom":2,"tiles":{"0":["a.tif"]}}"#,
+        // Longer than explicit quadkey_zoom
+        r#"{"mosaicjson":"0.0.3","minzoom":0,"maxzoom":4,"quadkey_zoom":2,"tiles":{"012":["a.tif"]}}"#,
+        // Empty URI array still checked against quadkey_zoom
+        r#"{"mosaicjson":"0.0.3","minzoom":0,"maxzoom":4,"quadkey_zoom":2,"tiles":{"0":[]}}"#,
+        // Mixed lengths when quadkey_zoom is inferred
+        r#"{"mosaicjson":"0.0.3","minzoom":0,"maxzoom":4,"tiles":{"0":["a.tif"],"01":["b.tif"]}}"#,
+    ] {
+        assert!(
+            matches!(
+                MosaicJsonCatalog::from_json_str(bad),
+                Err(crate::CatalogError::InvalidJson(_))
+            ),
+            "expected InvalidJson for mismatched quadkey length: {bad}"
+        );
+    }
+}

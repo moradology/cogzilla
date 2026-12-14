@@ -18,7 +18,7 @@ fn dummy_stac_item() -> Arc<crate::stac::StacItem> {
 fn dummy_mosaicjson() -> Arc<MosaicJsonCatalog> {
     Arc::new(
         MosaicJsonCatalog::from_json_str(
-            r#"{"mosaicjson":"0.0.2","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{"0":["a.tif"]}}"#,
+            r#"{"mosaicjson":"0.0.2","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{"":["a.tif"]}}"#,
         )
         .expect("valid dummy MosaicJSON"),
     )
@@ -214,8 +214,8 @@ async fn async_catalog_refresh_does_not_resurrect_deleted_or_overwrite_replaced_
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::Notify;
 
-    let body_v1 = r#"{"mosaicjson":"0.0.2","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{"0":["https://example.com/v1.tif"]}}"#;
-    let body_v2 = r#"{"mosaicjson":"0.0.2","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{"0":["https://example.com/v2.tif"]}}"#;
+    let body_v1 = r#"{"mosaicjson":"0.0.2","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{"":["https://example.com/v1.tif"]}}"#;
+    let body_v2 = r#"{"mosaicjson":"0.0.2","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{"":["https://example.com/v2.tif"]}}"#;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

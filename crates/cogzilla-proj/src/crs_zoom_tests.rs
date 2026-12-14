@@ -442,8 +442,16 @@ fn antimeridian_utm_bounds_and_zoom_range_are_accurate() {
     let b = crs
         .wgs84_bounds(&aff, None, 10_000, 10_000)
         .to_unwrapped_bounds();
-    assert_eq!(b.min_x, -180.0);
-    assert_eq!(b.max_x, 180.0);
+    assert!(
+        b.min_x > 179.0 && b.min_x < 180.0,
+        "expected narrow west edge near 179.55°E, got {}",
+        b.min_x
+    );
+    assert!(
+        b.max_x > 180.0 && b.max_x < 181.0,
+        "expected narrow unwrapped east edge near 180.45°E, got {}",
+        b.max_x
+    );
     let (_minz, maxz) = crs.web_mercator_zoom_range(&aff, 10_000, 10_000, 16.0);
     assert!(
         maxz >= 13,

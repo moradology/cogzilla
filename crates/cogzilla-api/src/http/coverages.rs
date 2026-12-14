@@ -36,6 +36,184 @@ pub(super) async fn handle_coverage(
     }
 }
 
+fn not_acceptable(msg: impl AsRef<str>) -> Box<Resp> {
+    let mut resp = json_error_resp(StatusCode::NOT_ACCEPTABLE, msg.as_ref());
+    resp.headers_mut().append(
+        hyper::header::VARY,
+        hyper::header::HeaderValue::from_static("Accept"),
+    );
+    Box::new(resp)
+}
+
+/// Negotiate a coverage representation (`"tif"`, `"png"`, or `"npy"`) from an RFC 9110 §12.5.1
+/// `Accept` header.
+///
+/// Matches exact media types/subtypes (`image/tiff`, `image/tiff; application=geotiff`,
+/// `image/png`, `application/x-npy`), type wildcards (`image/*`, `application/*`), and `*/*`.
+/// Applies RFC 9110 specificity (exact+param > exact > `type/*` > `*/*`) so explicit `q=0`
+/// exclusions override broader wildcards, and never uses substring matching.
+///
+/// Returns `Ok(ext)` when at least one offered representation has `q > 0` (or when `Accept` is
+/// empty/blank, defaulting to `"tif"`), and `Err(406)` when `Accept` excludes all offered formats.
+fn negotiate_coverage_accept(accept: &str) -> Result<&'static str, Box<Resp>> {
+    if accept.trim().is_empty() {
+        return Ok("tif");
+    }
+
+    // Track best (q, earliest_pos) at each specificity tier:
+    //   geotiff_param: image/tiff; application=geotiff (spec 3)
+    //   exact:         image/tiff, image/png, application/x-npy (spec 2)
+    //   type wild:     image/*, application/* (spec 1)
+    //   any wild:      */* (spec 0)
+    let mut best_geotiff: Option<(f32, usize)> = None;
+    let mut best_tiff: Option<(f32, usize)> = None;
+    let mut best_png: Option<(f32, usize)> = None;
+    let mut best_npy: Option<(f32, usize)> = None;
+    let mut best_img_wild: Option<(f32, usize)> = None;
+    let mut best_app_wild: Option<(f32, usize)> = None;
+    let mut best_any_wild: Option<(f32, usize)> = None;
+
+    let record = |slot: &mut Option<(f32, usize)>, q: f32, idx: usize| {
+        if slot.is_none_or(|(prev_q, _)| q > prev_q) {
+            *slot = Some((q, idx));
+        }
+    };
+
+    for (idx, raw_item) in accept.split(',').enumerate() {
+        let item = raw_item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let mut parts = item.split(';');
+        let media = parts.next().unwrap_or("").trim();
+        let Some((ty, sub)) = media.split_once('/') else {
+            continue;
+        };
+        let ty = ty.trim();
+        let sub = sub.trim();
+        if ty.is_empty() || sub.is_empty() || sub.contains('/') || (ty == "*" && sub != "*") {
+            continue;
+        }
+
+        let mut q = 1.0f32;
+        let mut seen_q = false;
+        let mut valid_q = true;
+        let mut geotiff_param = false;
+        let mut other_media_param = false;
+
+        for raw_param in parts {
+            let p = raw_param.trim();
+            if p.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = p.split_once('=') else {
+                if !seen_q {
+                    other_media_param = true;
+                }
+                continue;
+            };
+            let k = k.trim();
+            let v = v.trim();
+            if !seen_q && k.eq_ignore_ascii_case("q") {
+                seen_q = true;
+                match v.parse::<f32>() {
+                    Ok(parsed) if parsed.is_finite() && (0.0..=1.0).contains(&parsed) => q = parsed,
+                    _ => {
+                        valid_q = false;
+                        break;
+                    }
+                }
+            } else if !seen_q {
+                let unquoted_v = v.trim_matches('"');
+                if ty.eq_ignore_ascii_case("image")
+                    && sub.eq_ignore_ascii_case("tiff")
+                    && k.eq_ignore_ascii_case("application")
+                    && unquoted_v.eq_ignore_ascii_case("geotiff")
+                {
+                    geotiff_param = true;
+                } else {
+                    other_media_param = true;
+                }
+            }
+        }
+
+        if !valid_q || other_media_param {
+            continue;
+        }
+
+        if ty.eq_ignore_ascii_case("image") && sub.eq_ignore_ascii_case("tiff") {
+            if geotiff_param {
+                record(&mut best_geotiff, q, idx);
+            } else {
+                record(&mut best_tiff, q, idx);
+            }
+        } else if ty.eq_ignore_ascii_case("image") && sub.eq_ignore_ascii_case("png") {
+            record(&mut best_png, q, idx);
+        } else if ty.eq_ignore_ascii_case("application") && sub.eq_ignore_ascii_case("x-npy") {
+            record(&mut best_npy, q, idx);
+        } else if ty.eq_ignore_ascii_case("image") && sub == "*" {
+            record(&mut best_img_wild, q, idx);
+        } else if ty.eq_ignore_ascii_case("application") && sub == "*" {
+            record(&mut best_app_wild, q, idx);
+        } else if ty == "*" && sub == "*" {
+            record(&mut best_any_wild, q, idx);
+        }
+    }
+
+    // Effective (q, specificity, client_pos) from the most-specific matching media range.
+    let eff = |tiers: &[(Option<(f32, usize)>, u8)]| -> Option<(f32, u8, usize)> {
+        for &(slot, spec) in tiers {
+            if let Some((q, pos)) = slot {
+                return (q > 0.0).then_some((q, spec, pos));
+            }
+        }
+        None
+    };
+
+    // Server preference order on exact ties: tif > png > npy.
+    let candidates = [
+        (
+            "tif",
+            eff(&[
+                (best_geotiff, 3),
+                (best_tiff, 2),
+                (best_img_wild, 1),
+                (best_any_wild, 0),
+            ]),
+        ),
+        (
+            "png",
+            eff(&[(best_png, 2), (best_img_wild, 1), (best_any_wild, 0)]),
+        ),
+        (
+            "npy",
+            eff(&[(best_npy, 2), (best_app_wild, 1), (best_any_wild, 0)]),
+        ),
+    ];
+
+    let mut winner: Option<(&'static str, (f32, u8, usize))> = None;
+    for (ext, score) in candidates {
+        let Some((q, spec, pos)) = score else {
+            continue;
+        };
+        let better = match winner {
+            None => true,
+            Some((_, (wq, wspec, wpos))) => {
+                q > wq || (q == wq && (spec > wspec || (spec == wspec && pos < wpos)))
+            }
+        };
+        if better {
+            winner = Some((ext, (q, spec, pos)));
+        }
+    }
+
+    winner.map(|(ext, _)| ext).ok_or_else(|| {
+        not_acceptable(
+            "no acceptable coverage representation (supported: image/tiff, image/png, application/x-npy)",
+        )
+    })
+}
+
 fn bad(msg: impl AsRef<str>) -> Box<Resp> {
     Box::new(json_error_resp(StatusCode::BAD_REQUEST, msg.as_ref()))
 }
@@ -180,24 +358,21 @@ async fn coverage(
         }
     }
     let accept_selects = format.is_none();
-    let asked = format.as_deref().or(accept.and_then(|a| {
-        ["tiff", "png", "npy"]
-            .iter()
-            .find(|t| a.contains(*t))
-            .copied()
-    }));
-    let ext = match asked.map(|f| f.trim().to_ascii_lowercase()).as_deref() {
-        None
-        | Some("tif" | "tiff" | "geotiff" | "image/tiff" | "image/tiff; application=geotiff") => {
-            "tif"
+    let ext = if let Some(f) = format.as_deref() {
+        match f.trim().to_ascii_lowercase().as_str() {
+            "tif" | "tiff" | "geotiff" | "image/tiff" | "image/tiff; application=geotiff" => "tif",
+            "png" | "image/png" => "png",
+            "npy" | "application/x-npy" => "npy",
+            other => {
+                return Err(bad(format!(
+                    "unsupported coverage format '{other}' (use tif, png or npy)"
+                )));
+            }
         }
-        Some("png" | "image/png") => "png",
-        Some("npy" | "application/x-npy") => "npy",
-        Some(other) => {
-            return Err(bad(format!(
-                "unsupported coverage format '{other}' (use tif, png or npy)"
-            )));
-        }
+    } else if let Some(a) = accept {
+        negotiate_coverage_accept(a)?
+    } else {
+        "tif"
     };
     let passed = passed.join("&");
     let crs = crs.map(|c| encode_component(c.trim()));
@@ -331,7 +506,7 @@ async fn description(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_subset;
+    use super::{negotiate_coverage_accept, parse_subset};
 
     #[test]
     fn subset_keeps_colons_and_commas_inside_quotes() {
@@ -350,6 +525,62 @@ mod tests {
                 .1
                 .len(),
             2
+        );
+    }
+
+    #[test]
+    fn coverage_accept_negotiation_follows_rfc9110() {
+        assert_eq!(negotiate_coverage_accept("").unwrap(), "tif");
+        assert_eq!(negotiate_coverage_accept("*/*").unwrap(), "tif");
+        assert_eq!(negotiate_coverage_accept("image/*").unwrap(), "tif");
+        assert_eq!(negotiate_coverage_accept("image/png").unwrap(), "png");
+        assert_eq!(
+            negotiate_coverage_accept("application/x-npy").unwrap(),
+            "npy"
+        );
+        assert_eq!(
+            negotiate_coverage_accept("image/tiff; application=geotiff").unwrap(),
+            "tif"
+        );
+        assert_eq!(
+            negotiate_coverage_accept("image/tiff;q=0, image/png").unwrap(),
+            "png"
+        );
+        assert_eq!(
+            negotiate_coverage_accept("image/tiff;q=0, image/*").unwrap(),
+            "png"
+        );
+        assert_eq!(
+            negotiate_coverage_accept("image/tiff;q=0, image/png;q=0, */*").unwrap(),
+            "npy"
+        );
+        assert_eq!(
+            negotiate_coverage_accept("image/tiff;q=0.5, image/png;q=0.8").unwrap(),
+            "png"
+        );
+        assert_eq!(
+            negotiate_coverage_accept("image/png, image/tiff").unwrap(),
+            "png"
+        );
+        assert_eq!(
+            negotiate_coverage_accept("image/tiff; application=geotiff; q=0, image/png").unwrap(),
+            "png"
+        );
+        assert_eq!(
+            negotiate_coverage_accept("image/apng")
+                .unwrap_err()
+                .status(),
+            hyper::StatusCode::NOT_ACCEPTABLE
+        );
+        assert_eq!(
+            negotiate_coverage_accept("image/tiff;q=0, image/png;q=0, application/x-npy;q=0")
+                .unwrap_err()
+                .status(),
+            hyper::StatusCode::NOT_ACCEPTABLE
+        );
+        assert_eq!(
+            negotiate_coverage_accept("*/*;q=0").unwrap_err().status(),
+            hyper::StatusCode::NOT_ACCEPTABLE
         );
     }
 }

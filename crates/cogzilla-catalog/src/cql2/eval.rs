@@ -385,6 +385,17 @@ fn parse_ts_or_date_obj(map: &serde_json::Map<String, Value>) -> Option<i128> {
     parse_rfc3339_to_utc_ns(raw).map(|(ns, _)| ns)
 }
 
+fn parse_ts_or_date_literal(map: &serde_json::Map<String, Value>) -> Option<Literal> {
+    if let Some(raw) = map.get("timestamp").and_then(Value::as_str) {
+        return parse_rfc3339_to_utc_ns(raw).map(|(ns, _)| Literal::TimestampNs(ns));
+    }
+    if let Some(raw) = map.get("date").and_then(Value::as_str) {
+        let (ns, _) = parse_rfc3339_to_utc_ns(raw)?;
+        return Some(Literal::Interval(Some(ns), Some(ns + NS_PER_DAY - 1)));
+    }
+    None
+}
+
 fn parse_interval(ends: &[Value], lookup: &impl Fn(&str) -> Option<RowValue>) -> Option<Literal> {
     let side = |v: &Value, upper: bool| -> Option<Option<i128>> {
         let parse = |s: &str| {
@@ -424,8 +435,8 @@ fn parse_literal(v: &Value) -> Option<Literal> {
         }
         Value::String(s) => Some(Literal::Str(s.clone())),
         Value::Object(map) => {
-            if let Some(ns) = parse_ts_or_date_obj(map) {
-                return Some(Literal::TimestampNs(ns));
+            if let Some(lit) = parse_ts_or_date_literal(map) {
+                return Some(lit);
             }
             if let Some(ends) = map.get("interval").and_then(Value::as_array) {
                 return parse_interval(ends, &|_| None);

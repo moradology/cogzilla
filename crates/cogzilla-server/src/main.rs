@@ -261,9 +261,10 @@ async fn async_main() {
     if args.print_config {
         let (env_cfg, warnings) = Config::from_env();
         let effective_cfg = env_cfg.with_cli_overrides(&overrides);
-        let library_entries = cogzilla_server::config::library_entries_with_sources();
+        let mut extra_entries = cogzilla_server::config::library_entries_with_sources();
+        extra_entries.extend(cogzilla_server::http_server::ServerLimits::entries_with_sources());
         let (stdout, stderr_warnings) =
-            format_print_config(&effective_cfg, &warnings, &library_entries);
+            format_print_config(&effective_cfg, &warnings, &extra_entries);
         print!("{stdout}");
         for w in &stderr_warnings {
             eprintln!("{w}");

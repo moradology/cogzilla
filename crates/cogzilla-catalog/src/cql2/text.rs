@@ -924,10 +924,15 @@ impl Parser<'_> {
             let text = self.rest()[..end]
                 .trim_start_matches('+')
                 .trim_end_matches('.');
-            numbers.push(
-                text.parse()
-                    .map_err(|_| CatalogError::InvalidCql2(format!("'{text}' is not a number")))?,
-            );
+            let value: f64 = text
+                .parse()
+                .map_err(|_| CatalogError::InvalidCql2(format!("'{text}' is not a number")))?;
+            if !value.is_finite() {
+                return Err(CatalogError::InvalidCql2(format!(
+                    "WKT coordinate '{text}' is not finite"
+                )));
+            }
+            numbers.push(value);
             self.pos += end;
         }
         let keep = match (measure, numbers.len()) {
@@ -989,7 +994,17 @@ fn all_digits(text: &str, lengths: &[usize], separators: &[u8]) -> bool {
 }
 
 fn is_date(text: &str) -> bool {
-    all_digits(text, &[4, 2, 2], b"--")
+    if !all_digits(text, &[4, 2, 2], b"--") {
+        return false;
+    }
+    let (Ok(year), Ok(month), Ok(day)) = (
+        text[0..4].parse::<i64>(),
+        text[5..7].parse::<u32>(),
+        text[8..10].parse::<u32>(),
+    ) else {
+        return false;
+    };
+    crate::datetime::checked_civil_date(year, month, day).is_some()
 }
 
 /// `YYYY-MM-DDTHH:MM:SS[.fff]Z`, the only form the CQL2 schema takes.

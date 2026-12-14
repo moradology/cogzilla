@@ -43,10 +43,15 @@ fn test_header() -> PmTilesHeader {
 }
 
 #[test]
-fn encode_and_parse_empty_contiguous_and_noncontiguous_directories() {
-    let empty = encode_uncompressed_directory(&[]).unwrap();
-    assert_eq!(empty, vec![0]);
-    assert!(parse_uncompressed_directory(&empty).unwrap().is_empty());
+fn encode_and_parse_contiguous_and_noncontiguous_directories() {
+    assert!(matches!(
+        encode_uncompressed_directory(&[]),
+        Err(PmTilesError::InvalidDirectory(_))
+    ));
+    assert!(matches!(
+        parse_uncompressed_directory(&[0]),
+        Err(PmTilesError::InvalidDirectory(_))
+    ));
 
     let entries = vec![
         DirEntry {
@@ -199,6 +204,22 @@ fn parse_uncompressed_directory_rejects_corrupt_and_overflow_inputs() {
     id_overflow.extend_from_slice(&[1, 1, 1, 1, 1, 1]);
     assert!(matches!(
         parse_uncompressed_directory(&id_overflow),
+        Err(PmTilesError::InvalidDirectory(_))
+    ));
+
+    // Duplicate tile_id (delta == 0 after first entry) is rejected on read.
+    let mut dup_ids = Vec::new();
+    write_varint(&mut dup_ids, 2); // count
+    write_varint(&mut dup_ids, 5); // tile_id[0] = 5
+    write_varint(&mut dup_ids, 0); // tile_id[1] = 5 (duplicate)
+    write_varint(&mut dup_ids, 1); // run_length[0]
+    write_varint(&mut dup_ids, 1); // run_length[1]
+    write_varint(&mut dup_ids, 4); // length[0]
+    write_varint(&mut dup_ids, 4); // length[1]
+    write_varint(&mut dup_ids, 1); // offset[0] = 0
+    write_varint(&mut dup_ids, 0); // offset[1] = contiguous
+    assert!(matches!(
+        parse_uncompressed_directory(&dup_ids),
         Err(PmTilesError::InvalidDirectory(_))
     ));
 
@@ -394,6 +415,9 @@ fn find_tile_and_find_tile_async_cover_hits_misses_errors_and_leaf_depth() {
     let mut b = PmTilesBuilder::new(TileType::Mvt)
         .with_internal_compression(Compression::None)
         .with_tile_compression(Compression::Gzip)
+        .with_metadata(serde_json::json!({
+            "vector_layers": [{"id": "test", "fields": {}}]
+        }))
         .with_max_root_bytes(16);
     for x in 0..8u32 {
         for y in 0..4u32 {

@@ -423,6 +423,40 @@ fn malformed_syntax_wkt_and_json_normalization_errors() {
     ));
 }
 
+#[test]
+fn cql2_date_calendar_validation_and_finite_wkt_coords() {
+    // Leap years and valid end-of-month dates are accepted.
+    for valid in ["2024-02-29", "2000-02-29", "2024-01-31", "2024-04-30"] {
+        assert!(
+            to_json_exact(&format!("d = DATE('{valid}')")).is_ok(),
+            "expected valid calendar date {valid} to be accepted"
+        );
+    }
+    // Impossible calendar dates are rejected in both CQL2-Text and CQL2-JSON.
+    for invalid in [
+        "2024-02-30",
+        "2023-02-29",
+        "1900-02-29",
+        "2024-04-31",
+        "2024-13-01",
+        "2024-00-10",
+    ] {
+        assert!(
+            to_json_exact(&format!("d = DATE('{invalid}')")).is_err(),
+            "expected impossible calendar date {invalid} to be rejected in CQL2-Text"
+        );
+        let j = json!({ "op": "=", "args": [{ "property": "d" }, { "date": invalid }] });
+        assert!(
+            json_to_json_exact(&j).is_err(),
+            "expected impossible calendar date {invalid} to be rejected in CQL2-JSON"
+        );
+    }
+    // Overflowing positive and negative WKT coordinates are rejected before JSON serialization.
+    let huge = "9".repeat(310);
+    assert!(to_json_exact(&format!("S_INTERSECTS(g, POINT({huge} 0))")).is_err());
+    assert!(to_json_exact(&format!("S_INTERSECTS(g, POINT(-{huge} 0))")).is_err());
+}
+
 /// Used by the tests: the JSON whether or not it passes the schema check.
 fn parse_only(text: &str) -> Result<(Value, bool), CatalogError> {
     let mut parser = Parser {

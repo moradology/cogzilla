@@ -9,7 +9,6 @@ fn slab_from(vals: &[f32]) -> AlignedF32Slab {
 }
 
 #[test]
-#[ignore = "tracks #2844: get_complex_f32 returns raw (NaN, 5.0)/(Inf, 5.0) instead of (NaN, NaN)"]
 fn get_complex_f32_normalizes_non_finite_pairs_to_nan_nan_2844() {
     let band = BandData::ComplexF32 {
         re: slab_from(&[f32::NAN, f32::INFINITY]),
@@ -28,7 +27,6 @@ fn get_complex_f32_normalizes_non_finite_pairs_to_nan_nan_2844() {
 }
 
 #[test]
-#[ignore = "tracks #2844: get_complex_f64 returns raw (NaN, 5.0)/(Inf, 5.0) instead of (NaN, NaN)"]
 fn get_complex_f64_normalizes_non_finite_pairs_to_nan_nan_2844() {
     let band = BandData::ComplexF64 {
         re: vec![f64::NAN, f64::INFINITY].into_boxed_slice(),

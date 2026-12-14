@@ -150,6 +150,8 @@ pub struct TmsDef {
     pub ordered_axes: [&'static str; 2],
     /// Whether OGC JSON `pointOfOrigin` swaps `(origin_x, origin_y)` to `[origin_y, origin_x]`.
     pub invert_axis: bool,
+    /// Optional OGC Well-Known Scale Set URI emitted in OGC JSON (`wellKnownScaleSet`).
+    pub well_known_scale_set: Option<&'static str>,
     /// Ordered slice of tile matrices (zoom levels) belonging to this TileMatrixSet.
     pub matrices: &'static [TileMatrixDef],
     zoom_index: [Option<usize>; MAX_INDEXED_ZOOM + 1],
@@ -3268,7 +3270,8 @@ pub const ALL_TMS: &[TmsDef] = &[
         ["Lat", "Lon"],
         true,
         MATRICES_GNOSISGLOBALGRID,
-    ),
+    )
+    .with_well_known_scale_set("http://www.opengis.net/def/wkss/OGC/1.0/GoogleCRS84Quad"),
     TmsDef::new(
         "LINZAntarticaMapTilegrid",
         "LINZ Antarctic Map Tile Grid (Ross Sea Region)",
@@ -3322,7 +3325,8 @@ pub const ALL_TMS: &[TmsDef] = &[
         ["Lat", "Lon"],
         true,
         MATRICES_GEOGRAPHIC_WGS84_QUAD,
-    ),
+    )
+    .with_well_known_scale_set("http://www.opengis.net/def/wkss/OGC/1.0/GoogleCRS84Quad"),
     TmsDef::new(
         "WebMercatorQuad",
         "Google Maps Compatible for the World",
@@ -3331,7 +3335,8 @@ pub const ALL_TMS: &[TmsDef] = &[
         ["X", "Y"],
         false,
         MATRICES_WEBMERCATORQUAD,
-    ),
+    )
+    .with_well_known_scale_set("http://www.opengis.net/def/wkss/OGC/1.0/GoogleMapsCompatible"),
     TmsDef::new(
         "WorldCRS84Quad",
         "CRS84 for the World",
@@ -3340,7 +3345,8 @@ pub const ALL_TMS: &[TmsDef] = &[
         ["Lon", "Lat"],
         false,
         MATRICES_GEOGRAPHIC_WGS84_QUAD,
-    ),
+    )
+    .with_well_known_scale_set("http://www.opengis.net/def/wkss/OGC/1.0/GoogleCRS84Quad"),
     TmsDef::new(
         "WorldMercatorWGS84Quad",
         "World Mercator WGS84 (ellipsoid)",
@@ -3349,7 +3355,8 @@ pub const ALL_TMS: &[TmsDef] = &[
         ["E", "N"],
         false,
         MATRICES_WORLDMERCATORWGS84QUAD,
-    ),
+    )
+    .with_well_known_scale_set("http://www.opengis.net/def/wkss/OGC/1.0/WorldMercatorWGS84"),
 ];
 
 /// Look up a built-in OGC TileMatrixSet by its canonical identifier, returning `None` if unknown.
@@ -3512,6 +3519,49 @@ fn projected_bounds(crs: &CrsModel, [w, s, e, n]: [f64; 4], tile_span: f64) -> O
 type TileLimits = (u64, u64, u64, u64);
 
 impl TmsDef {
+    /// Authoritative nominal tile span `[span_x, span_y]` in native CRS units, before column
+    /// coalescence.
+    ///
+    /// For global grids whose full-world extent is fixed by definition, deriving the span from
+    /// the authoritative extent and matrix dimensions avoids cumulative drift from rounded
+    /// decimal `cellSize` values in published OGC TileMatrixSet definitions.
+    pub(crate) fn matrix_tile_span(&self, m: &TileMatrixDef) -> [f64; 2] {
+        if m.matrix_width > 0 && m.matrix_height > 0 {
+            match self.id {
+                "WorldCRS84Quad" | "WGS1984Quad" | "GNOSISGlobalGrid" | "CDB1GlobalGrid" => {
+                    return [
+                        360.0 / m.matrix_width as f64,
+                        180.0 / m.matrix_height as f64,
+                    ];
+                }
+                "WebMercatorQuad" | "WorldMercatorWGS84Quad" => {
+                    return [
+                        (-2.0 * m.origin_x) / m.matrix_width as f64,
+                        (2.0 * m.origin_y) / m.matrix_height as f64,
+                    ];
+                }
+                _ => {}
+            }
+        }
+        m.tile_span()
+    }
+
+    pub(crate) fn tile_origin_span_for_matrix(
+        &self,
+        m: &TileMatrixDef,
+        x: u32,
+        y: u32,
+    ) -> Option<(f64, f64, f64, f64)> {
+        if (x as u64) >= m.matrix_width || (y as u64) >= m.matrix_height {
+            return None;
+        }
+        let [span_x, span_y] = self.matrix_tile_span(m);
+        let (_, stride) = m.band_at(y.into());
+        let origin_x = m.origin_x + f64::from(x - x % stride) * span_x;
+        let origin_y = m.origin_y - (y as f64) * span_y;
+        Some((origin_x, origin_y, span_x * f64::from(stride), span_y))
+    }
+
     fn coverage(
         &self,
         m: &TileMatrixDef,
@@ -3519,7 +3569,7 @@ impl TmsDef {
         [w, s, e, n]: [f64; 4],
         clamp_to_grid: bool,
     ) -> [Option<TileLimits>; 2] {
-        let [sx, sy] = m.tile_span();
+        let [sx, sy] = self.matrix_tile_span(m);
         let limit = latitude_limit(crs);
         if !sx.is_finite()
             || !sy.is_finite()
@@ -3559,9 +3609,12 @@ impl TmsDef {
         let indices = |lo: f64, hi: f64, count: u64| {
             let end = count.saturating_sub(1);
             let first = (lo.floor() as u64).min(end);
-            // Half-open maximum, except for point and line requests.
-            let last = ((hi - 1e-9).floor() as u64).clamp(first, end);
+            // Half-open upper bound [lo, hi), except for degenerate point/line requests.
+            let last = (hi.ceil() as u64).saturating_sub(1).clamp(first, end);
             (first, last)
+        };
+        let disjoint_axis = |lo: f64, hi: f64, limit: f64| {
+            hi < 0.0 || lo > limit || (lo < hi && (hi <= 0.0 || lo >= limit))
         };
         longitude_spans(w, e).map(|span| {
             let (west, east) = span?;
@@ -3578,10 +3631,8 @@ impl TmsDef {
             let (y0, y1) = (row(top, n), row(bottom, s));
             if !global
                 && !clamp_to_grid
-                && (x1 < -1e-9
-                    || y1 < -1e-9
-                    || x0 > m.matrix_width as f64 + 1e-9
-                    || y0 > m.matrix_height as f64 + 1e-9)
+                && (disjoint_axis(x0, x1, m.matrix_width as f64)
+                    || disjoint_axis(y0, y1, m.matrix_height as f64))
             {
                 return None;
             }
@@ -3616,9 +3667,16 @@ impl TmsDef {
             epsg,
             ordered_axes,
             invert_axis,
+            well_known_scale_set: None,
             matrices,
             zoom_index: build_zoom_index(matrices),
         }
+    }
+
+    /// Attach an OGC Well-Known Scale Set URI to this TileMatrixSet definition.
+    pub const fn with_well_known_scale_set(mut self, well_known_scale_set: &'static str) -> Self {
+        self.well_known_scale_set = Some(well_known_scale_set);
+        self
     }
 
     /// Resolve this TileMatrixSet's [`CrsModel`] from [`Self::epsg`].
@@ -3683,7 +3741,7 @@ impl TmsDef {
         if tile_size == 0 || !buffer.is_finite() {
             return None;
         }
-        let (tile_min_x, tile_max_y, span_x, span_y) = tile_origin_span(m, x, y)?;
+        let (tile_min_x, tile_max_y, span_x, span_y) = self.tile_origin_span_for_matrix(m, x, y)?;
         let pad_x = span_x * (buffer as f64 / tile_size as f64);
         let pad_y = span_y * (buffer as f64 / tile_size as f64);
         let min_x = tile_min_x - pad_x;
@@ -3911,23 +3969,18 @@ impl TmsDef {
                 matrix
             })
             .collect();
-        let wkss = match self.id {
-            "WebMercatorQuad" => "http://www.opengis.net/def/wkss/OGC/1.0/GoogleMapsCompatible",
-            "WorldCRS84Quad" => "http://www.opengis.net/def/wkss/OGC/1.0/GoogleCRS84Quad",
-            "WorldMercatorWGS84Quad" => {
-                "http://www.opengis.net/def/wkss/OGC/1.0/WorldMercatorWGS84"
-            }
-            _ => "http://www.opengis.net/def/wkss/OGC/1.0/GoogleMapsCompatible",
-        };
-        serde_json::json!({
+        let mut obj = serde_json::json!({
             "id": self.id,
             "title": self.title,
             "uri": format!("http://www.opengis.net/def/tilematrixset/OGC/1.0/{}", self.id),
-            "wellKnownScaleSet": wkss,
             "crs": self.crs_uri,
             "orderedAxes": self.ordered_axes,
             "tileMatrices": matrices,
-        })
+        });
+        if let Some(wkss) = self.well_known_scale_set {
+            obj["wellKnownScaleSet"] = serde_json::json!(wkss);
+        }
+        obj
     }
 }
 

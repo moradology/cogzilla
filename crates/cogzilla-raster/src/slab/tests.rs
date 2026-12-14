@@ -665,3 +665,75 @@ fn make_f32_mut_panics_on_invalid_rgb_channel() {
     };
     let _ = band.make_f32_mut();
 }
+
+#[test]
+fn get_complex_normalizes_non_finite_and_preserves_finite_zeros() {
+    let mut cf32_re = AlignedF32Slab::filled(6, 0.0);
+    let mut cf32_im = AlignedF32Slab::filled(6, 0.0);
+    cf32_re
+        .as_mut_slice()
+        .copy_from_slice(&[0.0, -0.0, f32::NAN, 5.0, f32::NEG_INFINITY, 2.0]);
+    cf32_im
+        .as_mut_slice()
+        .copy_from_slice(&[0.0, 3.0, 5.0, f32::NAN, 1.0, f32::INFINITY]);
+    let cf32 = BandData::ComplexF32 {
+        re: cf32_re,
+        im: cf32_im,
+    };
+    assert_eq!(cf32.get_complex_f32(0), (0.0, 0.0));
+    assert_eq!(cf32.get_complex_f64(0), (0.0, 0.0));
+    assert_eq!(cf32.get_complex_f32(1), (-0.0, 3.0));
+    assert_eq!(cf32.get_complex_f64(1), (-0.0, 3.0));
+    for idx in 2..6 {
+        let (r32, i32) = cf32.get_complex_f32(idx);
+        let (r64, i64) = cf32.get_complex_f64(idx);
+        assert!(r32.is_nan() && i32.is_nan(), "cf32 f32 idx {idx}");
+        assert!(r64.is_nan() && i64.is_nan(), "cf32 f64 idx {idx}");
+    }
+
+    let cf64 = BandData::ComplexF64 {
+        re: vec![0.0, 1e300, f64::NAN, 5.0, f64::INFINITY, 2.0].into_boxed_slice(),
+        im: vec![0.0, 1.0, 5.0, f64::NAN, 1.0, f64::NEG_INFINITY].into_boxed_slice(),
+    };
+    assert_eq!(cf64.get_complex_f64(0), (0.0, 0.0));
+    assert_eq!(cf64.get_complex_f32(0), (0.0, 0.0));
+    // Finite in f64, overflows f32 to Inf -> normalized to (NaN, NaN) in f32 only.
+    assert_eq!(cf64.get_complex_f64(1), (1e300, 1.0));
+    let (ov_r, ov_i) = cf64.get_complex_f32(1);
+    assert!(ov_r.is_nan() && ov_i.is_nan());
+    for idx in 2..6 {
+        let (r32, i32) = cf64.get_complex_f32(idx);
+        let (r64, i64) = cf64.get_complex_f64(idx);
+        assert!(r32.is_nan() && i32.is_nan(), "cf64 f32 idx {idx}");
+        assert!(r64.is_nan() && i64.is_nan(), "cf64 f64 idx {idx}");
+    }
+
+    // Scalar bands: finite 0.0 preserved, Inf/NaN/nodata/masked normalized to (NaN, NaN).
+    let mut f32_slab = AlignedF32Slab::filled(3, 0.0);
+    f32_slab
+        .as_mut_slice()
+        .copy_from_slice(&[0.0, f32::INFINITY, f32::NAN]);
+    let scalar_f32 = BandData::F32(f32_slab);
+    assert_eq!(scalar_f32.get_complex_f32(0), (0.0, 0.0));
+    assert_eq!(scalar_f32.get_complex_f64(0), (0.0, 0.0));
+    for idx in 1..3 {
+        let (r32, i32) = scalar_f32.get_complex_f32(idx);
+        let (r64, i64) = scalar_f32.get_complex_f64(idx);
+        assert!(r32.is_nan() && i32.is_nan());
+        assert!(r64.is_nan() && i64.is_nan());
+    }
+
+    let masked_i64 = BandData::I64 {
+        data: vec![0, -999, 7].into_boxed_slice(),
+        nodata: Some(-999),
+        valid: Some(vec![1, 1, 0].into_boxed_slice()),
+    };
+    assert_eq!(masked_i64.get_complex_f32(0), (0.0, 0.0));
+    assert_eq!(masked_i64.get_complex_f64(0), (0.0, 0.0));
+    for idx in 1..3 {
+        let (r32, i32) = masked_i64.get_complex_f32(idx);
+        let (r64, i64) = masked_i64.get_complex_f64(idx);
+        assert!(r32.is_nan() && i32.is_nan());
+        assert!(r64.is_nan() && i64.is_nan());
+    }
+}

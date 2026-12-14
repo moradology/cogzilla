@@ -121,7 +121,8 @@ async fn can_zero_decode_passthrough_checks_format_and_all_disqualifiers() {
         .unwrap();
     let png_file = TempPmTiles::write("passthrough_png", &png_builder.build().unwrap());
 
-    let mut mvt_builder = PmTilesBuilder::new(TileType::Mvt);
+    let mut mvt_builder = PmTilesBuilder::new(TileType::Mvt)
+        .with_metadata(json!({"vector_layers": [{"id": "test", "fields": {}}]}));
     mvt_builder.add_tile(0, 0, 0, vec![0x1a, 0x00]).unwrap();
     let mvt_file = TempPmTiles::write("passthrough_mvt", &mvt_builder.build().unwrap());
 
@@ -952,7 +953,8 @@ async fn handle_point_rgb_rgba_mvt_and_filters_issue_1875() {
     assert_eq!(pt_trans["band_names"], json!(["b1", "b2", "b3"]));
 
     // 3. MVT vector archive -> 400 Bad Request
-    let mut mvt_builder = PmTilesBuilder::new(TileType::Mvt);
+    let mut mvt_builder = PmTilesBuilder::new(TileType::Mvt)
+        .with_metadata(json!({"vector_layers": [{"id": "test", "fields": {}}]}));
     mvt_builder.add_tile(0, 0, 0, vec![0x1a, 0x00]).unwrap();
     let mvt_file = TempPmTiles::write("routes_point_mvt_1875", &mvt_builder.build().unwrap());
     let mvt_url = mvt_file.url();

@@ -5,7 +5,6 @@ use cogzilla_catalog::zones::geojson_str_to_zone_features;
 use cogzilla_catalog::{InMemoryCatalog, MosaicJsonCatalog, SceneCatalog, tile_to_quadkey};
 
 #[test]
-#[ignore = "tracks #2828: DATE('YYYY-MM-DD') collapses to midnight instant instead of full-day interval"]
 fn cql2_date_during_matches_midday_timestamp_2828() {
     let filter = Cql2Filter::parse("T_DURING(datetime, DATE('2024-06-01'))", Some("cql2-text"))
         .expect("CQL2 filter parses");
@@ -21,7 +20,6 @@ fn cql2_date_during_matches_midday_timestamp_2828() {
 }
 
 #[test]
-#[ignore = "tracks #2828: CQL2-Text is_date accepts impossible calendar dates like 2024-02-30"]
 fn cql2_text_rejects_impossible_calendar_date_2828() {
     let res = cql2::to_json_exact("datetime = DATE('2024-02-30')");
     assert!(
@@ -31,7 +29,6 @@ fn cql2_text_rejects_impossible_calendar_date_2828() {
 }
 
 #[test]
-#[ignore = "tracks #2828: CQL2 WKT parser accepts overflowing decimal coordinates as f64::INFINITY and emits JSON null"]
 fn cql2_wkt_rejects_non_finite_coordinates_2828() {
     let huge = "9".repeat(310);
     let expr = format!("S_INTERSECTS(geometry, POINT({huge} 0))");
@@ -43,7 +40,6 @@ fn cql2_wkt_rejects_non_finite_coordinates_2828() {
 }
 
 #[test]
-#[ignore = "tracks #2831: RFC 8142 GeoJSONSeq parser rejects multiline pretty-printed records"]
 fn geojson_seq_accepts_multiline_rfc8142_records_2831() {
     let rfc8142 = "\u{001e}{\n  \"type\": \"Point\",\n  \"coordinates\": [1.0, 2.0]\n}\n\u{001e}{\n  \"type\": \"Point\",\n  \"coordinates\": [3.0, 4.0]\n}\n";
     let features = geojson_str_to_zone_features(rfc8142, None)
@@ -52,7 +48,6 @@ fn geojson_seq_accepts_multiline_rfc8142_records_2831() {
 }
 
 #[test]
-#[ignore = "tracks #2833: InMemoryCatalog inherits supports_named_assets() == false despite storing named assets"]
 fn in_memory_catalog_reports_named_assets_2833() {
     let fc = r#"{
         "type": "FeatureCollection",
@@ -79,7 +74,6 @@ fn in_memory_catalog_reports_named_assets_2833() {
 }
 
 #[test]
-#[ignore = "tracks #2833: MosaicJsonCatalog silently drops quadkeys whose length != quadkey_zoom"]
 fn mosaic_json_rejects_mismatched_length_quadkey_2833() {
     let mosaic = r#"{
         "mosaicjson": "0.0.3",
@@ -99,7 +93,6 @@ fn mosaic_json_rejects_mismatched_length_quadkey_2833() {
 }
 
 #[test]
-#[ignore = "tracks #2833: tile_to_quadkey panics on z > 32 due to shift overflow"]
 fn tile_to_quadkey_does_not_panic_for_z_gt_32_2833() {
     let qk = tile_to_quadkey(33, 0, 0);
     assert!(!qk.is_empty());

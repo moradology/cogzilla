@@ -3206,7 +3206,7 @@ fn build_ic_two_commit_fixtures() -> IcTwoCommitFixtures {
 
     let coord_json = |name: &str, units: &str| {
         serde_json::to_vec(&json!({
-            "zarr_format": 3, "node_type": "array", "shape": [dim], "data_type": "float64",
+            "zarr_format": 3, "node_type": "array", "shape": [dim], "data_type": "float64", "fill_value": "NaN",
             "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [dim] } },
             "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
             "dimension_names": [name], "attributes": { "units": units }

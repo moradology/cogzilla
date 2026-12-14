@@ -11,7 +11,7 @@ use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 
 use crate::MlError;
-use crate::chip::{EvaluatedPatch, evaluate_patch, preload_labels};
+use crate::chip::{EvaluatedPatch, MosaicCatalogCache, evaluate_patch_inner, preload_labels};
 use crate::manifest::{ManifestPatch, write_atomic};
 use crate::morton::SplitMix64;
 use crate::recipe::DatasetRecipe;
@@ -200,6 +200,7 @@ where
 
     let ctx = Arc::new(TilerContext::new(store.clone(), 64 * 1024 * 1024));
     let zarr_caches = Arc::new(ZarrCaches::default());
+    let mosaic_catalogs = Arc::new(MosaicCatalogCache::default());
     let loaded_labels = preload_labels(store, &cfg.recipe).await?;
     let recipe = Arc::new(cfg.recipe.clone());
 
@@ -207,14 +208,18 @@ where
     let mut labels = LabelCounts::default();
     let mut patches_sampled = 0usize;
 
-    let mut st = stream::iter(selected.into_iter().map(move |patch| {
-        let ctx_c = ctx.clone();
-        let zc = zarr_caches.clone();
-        let rec = recipe.clone();
-        let lbl = loaded_labels.clone();
-        async move { evaluate_patch(ctx_c, zc, &patch, &rec, lbl.as_ref(), 0.0).await }
-    }))
-    .buffered(cfg.concurrency.max(1));
+    let mut st =
+        stream::iter(selected.into_iter().map(move |patch| {
+            let ctx_c = ctx.clone();
+            let zc = zarr_caches.clone();
+            let mc = mosaic_catalogs.clone();
+            let rec = recipe.clone();
+            let lbl = loaded_labels.clone();
+            async move {
+                evaluate_patch_inner(ctx_c, zc, Some(mc), &patch, &rec, lbl.as_ref(), 0.0).await
+            }
+        }))
+        .buffered(cfg.concurrency.max(1));
 
     while let Some(res) = st.next().await {
         let Some(ep) = res? else {

@@ -3,7 +3,6 @@
 use cogzilla_zonal::{BandStatsAcc, BandStatsFinalize, StatCount, StatsOptions};
 
 #[test]
-#[ignore = "tracks #2845: from_u8_slice ignores unscale/scale/offset and nodata_override supplied at finalize_typed"]
 fn from_u8_slice_applies_finalize_scale_offset_and_nodata_2845() {
     let opts = StatsOptions::default();
     let stats =
@@ -30,7 +29,6 @@ fn from_u8_slice_applies_finalize_scale_offset_and_nodata_2845() {
 }
 
 #[test]
-#[ignore = "tracks #2845: from_bool_slice ignores unscale/scale/offset supplied at finalize_typed"]
 fn from_bool_slice_applies_finalize_scale_offset_2845() {
     let opts = StatsOptions::default();
     let stats = BandStatsAcc::from_bool_slice(&[0, 5], None).finalize_typed(&BandStatsFinalize {
@@ -51,7 +49,6 @@ fn from_bool_slice_applies_finalize_scale_offset_2845() {
 }
 
 #[test]
-#[ignore = "tracks #2845: from_u16_slice ignores unscale/scale/offset and nodata_override supplied at finalize_typed"]
 fn from_u16_slice_applies_finalize_scale_offset_and_nodata_2845() {
     let opts = StatsOptions::default();
     let stats =

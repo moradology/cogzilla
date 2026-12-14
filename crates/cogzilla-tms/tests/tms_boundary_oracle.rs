@@ -3,7 +3,6 @@
 use cogzilla_tms::TmsDef;
 
 #[test]
-#[ignore = "tracks #2847: rounded geographic cell sizes mis-index prime meridian at z18-22"]
 fn world_crs84_quad_prime_meridian_col_at_z18_to_z22_2847() {
     let tms = TmsDef::by_id("WorldCRS84Quad").unwrap();
     for z in [18u8, 19, 22] {
@@ -17,7 +16,6 @@ fn world_crs84_quad_prime_meridian_col_at_z18_to_z22_2847() {
 }
 
 #[test]
-#[ignore = "tracks #2847: fixed 1e-9 epsilon drops tiles with small positive intersection"]
 fn world_crs84_quad_small_crossing_includes_east_tile_2847() {
     let tms = TmsDef::by_id("WorldCRS84Quad").unwrap();
     let tiles: Vec<_> = tms
@@ -32,7 +30,6 @@ fn world_crs84_quad_small_crossing_includes_east_tile_2847() {
 }
 
 #[test]
-#[ignore = "tracks #2847: to_ogc_json emits GoogleMapsCompatible for non-Mercator TMSs"]
 fn ogc_json_does_not_emit_google_maps_scale_set_for_canadian_lcc_2847() {
     let tms = TmsDef::by_id("CanadianNAD83_LCC").unwrap();
     let json = tms.to_ogc_json();

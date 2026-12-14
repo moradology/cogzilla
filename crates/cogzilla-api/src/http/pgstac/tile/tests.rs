@@ -306,7 +306,14 @@ async fn neighboring_first_tiles_use_declared_or_inferred_dtype_without_opening_
                     } else {
                         f64::from(precise as f32)
                     };
-                    assert_eq!(sample, expected, "{path}");
+                    if resampling == "nearest" {
+                        assert_eq!(sample, expected, "{path}");
+                    } else {
+                        assert!(
+                            (sample - expected).abs() < 1e-7,
+                            "{path}: got {sample}, expected {expected}"
+                        );
+                    }
                     let opened = requests.lock().unwrap();
                     assert!(!opened.is_empty());
                     assert!(

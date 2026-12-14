@@ -963,7 +963,11 @@ enum AccState {
         sample: exactcover::SampleType,
         capacity: usize,
     },
+    /// Tile accumulator whose transform was bound when the first tile was pushed.
     Engine(exactcover::BandStatsAcc),
+    /// Raw 8- or 16-bit integer histogram accumulated with [`ValueTransform::IDENTITY`];
+    /// the finalization transform is bound once in [`BandStatsAcc::finalize_typed`].
+    RawHistogram(exactcover::BandStatsAcc),
     /// Already-transformed `f32` values.
     Floats(Vec<f32>),
     /// Already-transformed `f64` values.
@@ -1011,39 +1015,38 @@ impl BandStatsAcc {
 
     /// Stream a `u8` slice (with optional alpha mask) directly into a 256-bin histogram accumulator.
     pub fn from_u8_slice(slice: &[u8], alpha: Option<&[u8]>) -> Self {
-        let mut acc = Self::for_sample_type(exactcover::SampleType::Uint8, slice.len());
+        let mut acc = exactcover::BandStatsAcc::new(
+            exactcover::SampleType::Uint8,
+            ValueTransform::IDENTITY,
+            slice.len(),
+        );
         let n = alpha.map_or(slice.len(), |a| slice.len().min(a.len()));
         if n > 0 {
             let data = exactcover::BandData::U8 {
                 data: std::borrow::Cow::Borrowed(&slice[..n]),
                 nodata: None,
             };
-            let identity = TileTransformParams {
-                unscale: false,
-                scale: 1.0,
-                offset: 0.0,
-                nodata_override: None,
-            };
+            let region = TileRegion::new(n, n, 1);
             let _ = match alpha {
-                None => acc.push_tile_unmasked(&data, n, n, 1, identity),
-                Some(a) => acc.push_tile_masked(&data, n, n, 1, &a[..n], identity),
+                None => acc.push_tile(&data, region),
+                Some(a) => acc.push_tile_masked(&data, region, &a[..n]),
             };
         }
-        acc
+        Self {
+            state: AccState::RawHistogram(acc),
+        }
     }
 
     /// Stream a boolean byte slice (`0` -> `0`, non-zero -> `1`, with optional alpha mask)
     /// directly into a 256-bin histogram accumulator without heap allocation.
     pub fn from_bool_slice(slice: &[u8], alpha: Option<&[u8]>) -> Self {
-        let mut acc = Self::for_sample_type(exactcover::SampleType::Uint8, slice.len());
+        let mut acc = exactcover::BandStatsAcc::new(
+            exactcover::SampleType::Uint8,
+            ValueTransform::IDENTITY,
+            slice.len(),
+        );
         let n = alpha.map_or(slice.len(), |a| slice.len().min(a.len()));
         if n > 0 {
-            let identity = TileTransformParams {
-                unscale: false,
-                scale: 1.0,
-                offset: 0.0,
-                nodata_override: None,
-            };
             let mut buf = [0u8; 4096];
             let mut offset = 0;
             while offset < n {
@@ -1055,40 +1058,42 @@ impl BandStatsAcc {
                     data: std::borrow::Cow::Borrowed(&buf[..len]),
                     nodata: None,
                 };
+                let region = TileRegion::new(len, len, 1);
                 let _ = match alpha {
-                    None => acc.push_tile_unmasked(&data, len, len, 1, identity),
-                    Some(a) => {
-                        acc.push_tile_masked(&data, len, len, 1, &a[offset..offset + len], identity)
-                    }
+                    None => acc.push_tile(&data, region),
+                    Some(a) => acc.push_tile_masked(&data, region, &a[offset..offset + len]),
                 };
                 offset += len;
             }
         }
-        acc
+        Self {
+            state: AccState::RawHistogram(acc),
+        }
     }
 
     /// Stream a `u16` slice (with optional alpha mask) directly into a 65,536-bin histogram
     /// accumulator.
     pub fn from_u16_slice(slice: &[u16], alpha: Option<&[u8]>) -> Self {
-        let mut acc = Self::for_sample_type(exactcover::SampleType::Uint16, slice.len());
+        let mut acc = exactcover::BandStatsAcc::new(
+            exactcover::SampleType::Uint16,
+            ValueTransform::IDENTITY,
+            slice.len(),
+        );
         let n = alpha.map_or(slice.len(), |a| slice.len().min(a.len()));
         if n > 0 {
             let data = exactcover::BandData::U16 {
                 data: std::borrow::Cow::Borrowed(&slice[..n]),
                 nodata: None,
             };
-            let identity = TileTransformParams {
-                unscale: false,
-                scale: 1.0,
-                offset: 0.0,
-                nodata_override: None,
-            };
+            let region = TileRegion::new(n, n, 1);
             let _ = match alpha {
-                None => acc.push_tile_unmasked(&data, n, n, 1, identity),
-                Some(a) => acc.push_tile_masked(&data, n, n, 1, &a[..n], identity),
+                None => acc.push_tile(&data, region),
+                Some(a) => acc.push_tile_masked(&data, region, &a[..n]),
             };
         }
-        acc
+        Self {
+            state: AccState::RawHistogram(acc),
+        }
     }
 
     /// The collected `f32` values, when this accumulator holds them directly.
@@ -1211,36 +1216,53 @@ impl BandStatsAcc {
     /// Finish accumulation and return the statistics for this band.
     pub fn finalize_typed(self, params: &BandStatsFinalize<'_>) -> BandStats {
         let opts = params.opts;
-        let (acc, dtype) = match self.state {
-            AccState::Pending { sample, capacity } => (
-                exactcover::BandStatsAcc::new(
-                    sample,
+        let (result, core, dtype) = match self.state {
+            AccState::RawHistogram(acc) => {
+                let dtype = params.dtype;
+                let core = opts.core_with_dtype(dtype);
+                let result = acc.finish_raw_histogram(
                     params.transform().value_transform(),
-                    capacity,
-                ),
-                params.dtype,
-            ),
-            AccState::Engine(acc) => (acc, params.dtype),
-            AccState::Floats(vals) => {
-                let dtype = params.dtype.unwrap_or_else(|| {
-                    if vals.is_empty() {
-                        HistDtype::Float64
-                    } else {
-                        HistDtype::infer(vals.iter().copied())
-                    }
-                });
-                (
-                    exactcover::BandStatsAcc::from_f32_vec(vals, ValueTransform::IDENTITY),
-                    Some(dtype),
-                )
+                    params.denom_pixels,
+                    &core,
+                );
+                (result, core, dtype)
             }
-            AccState::Floats64(vals) => (
-                exactcover::BandStatsAcc::from_f64_vec(vals, ValueTransform::IDENTITY),
-                Some(params.dtype.unwrap_or(HistDtype::Float64)),
-            ),
+            state => {
+                let (acc, dtype) = match state {
+                    AccState::Pending { sample, capacity } => (
+                        exactcover::BandStatsAcc::new(
+                            sample,
+                            params.transform().value_transform(),
+                            capacity,
+                        ),
+                        params.dtype,
+                    ),
+                    AccState::Engine(acc) => (acc, params.dtype),
+                    AccState::Floats(vals) => {
+                        let dtype = params.dtype.unwrap_or_else(|| {
+                            if vals.is_empty() {
+                                HistDtype::Float64
+                            } else {
+                                HistDtype::infer(vals.iter().copied())
+                            }
+                        });
+                        (
+                            exactcover::BandStatsAcc::from_f32_vec(vals, ValueTransform::IDENTITY),
+                            Some(dtype),
+                        )
+                    }
+                    AccState::Floats64(vals) => (
+                        exactcover::BandStatsAcc::from_f64_vec(vals, ValueTransform::IDENTITY),
+                        Some(params.dtype.unwrap_or(HistDtype::Float64)),
+                    ),
+                    AccState::RawHistogram(_) => unreachable!(),
+                };
+                let core = opts.core_with_dtype(dtype);
+                let result = acc.finish(params.denom_pixels, &core);
+                (result, core, dtype)
+            }
         };
-        let core = opts.core_with_dtype(dtype);
-        match acc.finish(params.denom_pixels, &core) {
+        match result {
             Ok(stats) => {
                 BandStats::from_engine(stats, params.description, StatsFlavor::Dense, &core, dtype)
             }

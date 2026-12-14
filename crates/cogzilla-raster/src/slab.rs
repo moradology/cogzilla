@@ -845,37 +845,67 @@ impl BandData {
         }
     }
 
-    /// Bounds-checked read of pixel `idx` as `(re, im)` `f32` (`nodata` normalized to `(NaN, NaN)`).
+    /// Bounds-checked read of pixel `idx` as `(re, im)` `f32` (`nodata` / non-finite pairs normalized to `(NaN, NaN)`).
     #[inline(always)]
     pub fn get_complex_f32(&self, idx: usize) -> (f32, f32) {
         match self {
-            Self::ComplexF32 { re, im } => (re.as_slice()[idx], im.as_slice()[idx]),
-            Self::ComplexF64 { re, im } => (re[idx] as f32, im[idx] as f32),
+            Self::ComplexF32 { re, im } => {
+                let r = re.as_slice()[idx];
+                let i = im.as_slice()[idx];
+                if r.is_finite() && i.is_finite() {
+                    (r, i)
+                } else {
+                    (f32::NAN, f32::NAN)
+                }
+            }
+            Self::ComplexF64 { re, im } => {
+                let r = re[idx] as f32;
+                let i = im[idx] as f32;
+                if r.is_finite() && i.is_finite() {
+                    (r, i)
+                } else {
+                    (f32::NAN, f32::NAN)
+                }
+            }
             _ => {
                 let v = self.get_f32(idx);
-                if v.is_nan() {
-                    (f32::NAN, f32::NAN)
-                } else {
+                if v.is_finite() {
                     (v, 0.0)
+                } else {
+                    (f32::NAN, f32::NAN)
                 }
             }
         }
     }
 
-    /// Bounds-checked read of pixel `idx` as `(re, im)` `f64` (`nodata` normalized to `(NaN, NaN)`).
+    /// Bounds-checked read of pixel `idx` as `(re, im)` `f64` (`nodata` / non-finite pairs normalized to `(NaN, NaN)`).
     #[inline(always)]
     pub fn get_complex_f64(&self, idx: usize) -> (f64, f64) {
         match self {
-            Self::ComplexF64 { re, im } => (re[idx], im[idx]),
+            Self::ComplexF64 { re, im } => {
+                let r = re[idx];
+                let i = im[idx];
+                if r.is_finite() && i.is_finite() {
+                    (r, i)
+                } else {
+                    (f64::NAN, f64::NAN)
+                }
+            }
             Self::ComplexF32 { re, im } => {
-                (f64::from(re.as_slice()[idx]), f64::from(im.as_slice()[idx]))
+                let r = f64::from(re.as_slice()[idx]);
+                let i = f64::from(im.as_slice()[idx]);
+                if r.is_finite() && i.is_finite() {
+                    (r, i)
+                } else {
+                    (f64::NAN, f64::NAN)
+                }
             }
             _ => {
                 let v = self.get_f64(idx);
-                if v.is_nan() {
-                    (f64::NAN, f64::NAN)
-                } else {
+                if v.is_finite() {
                     (v, 0.0)
+                } else {
+                    (f64::NAN, f64::NAN)
                 }
             }
         }

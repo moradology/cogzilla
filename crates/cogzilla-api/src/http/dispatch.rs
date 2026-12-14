@@ -15,7 +15,9 @@ use crate::http::request_helpers::read_limited_body;
 use crate::http::request_helpers::{CogSource, plain_resp};
 #[cfg(feature = "pgstac")]
 use crate::http::responses::pgstac_cacheable;
-use crate::http::responses::{fastapi_detail_resp, json_error_resp, to_http_response};
+use crate::http::responses::{
+    fastapi_detail_resp, json_error_resp, to_http_response, to_http_response_tagged,
+};
 use crate::http::{
     RequestCtx, Resp, build_git_sha, cog, html, metrics, mosaicjson, pmtiles, query, stac, zarr,
 };
@@ -792,7 +794,7 @@ fn handle_catalog_route<B>(
         },
         _ => Err(TilerError::NotFound(req_ctx.path.to_string())),
     };
-    to_http_response(req_ctx.engine, res, req_ctx.if_none_match)
+    to_http_response_tagged(res, req_ctx.if_none_match)
 }
 
 #[cfg(feature = "pgstac")]
@@ -1200,10 +1202,18 @@ where
     };
     let raw_query_orig: &str = raw_query_braced.as_ref();
 
-    let if_none_match_hv = (method != Method::POST)
-        .then(|| req.headers().get(IF_NONE_MATCH).cloned())
+    let if_none_match_joined = (method != Method::POST)
+        .then(|| {
+            let parts: Vec<&str> = req
+                .headers()
+                .get_all(IF_NONE_MATCH)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .collect();
+            (!parts.is_empty()).then(|| parts.join(", "))
+        })
         .flatten();
-    let if_none_match = if_none_match_hv.as_ref().and_then(|v| v.to_str().ok());
+    let if_none_match = if_none_match_joined.as_deref();
 
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
     let host_and_prefix = route_needs_host_and_prefix(&segs).then(|| {
@@ -1219,10 +1229,7 @@ where
         None => ("", ""),
     };
     if method == Method::GET {
-        let accept = req
-            .headers()
-            .get(hyper::header::ACCEPT)
-            .and_then(|v| v.to_str().ok());
+        let accept = crate::http::accept::joined_accept(req.headers());
         let routed = if let Some(layer) = super::wms::route_wms_layer(&segs) {
             Some(
                 Box::pin(super::wms::handle_route_wms(
@@ -1241,7 +1248,7 @@ where
                     segs[0],
                     rest,
                     raw_query_orig,
-                    accept,
+                    accept.as_deref(),
                 ))
                 .await,
             )

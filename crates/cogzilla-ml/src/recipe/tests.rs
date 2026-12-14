@@ -466,3 +466,55 @@ fn ml_recipe_canonical_option_names_table_parity_973() {
         }
     }
 }
+
+#[test]
+fn parse_simple_toml_recipe_parses_toml_inline_tables_and_literal_strings() {
+    let toml = r#"
+version = 1
+
+[[modalities]]
+name = 'rgb'
+uri = 's3://bucket/path#not_comment.tif' # trailing comment
+bands = [1, 2, 3,]
+
+[labels]
+uri = "mem://labels.parquet"
+mode = "class_id"
+attribute = "landcover"
+class_map = { forest = 1, "open water" = 2, 'urban-1' = 3, bare_soil = 4 }
+"#;
+    let rec = parse_simple_toml_recipe(toml).unwrap();
+    assert_eq!(rec.modalities[0].name, "rgb");
+    assert_eq!(rec.modalities[0].uri, "s3://bucket/path#not_comment.tif");
+    assert_eq!(rec.modalities[0].bands, vec![1, 2, 3]);
+    let cmap = rec.labels.as_ref().unwrap().class_map.as_ref().unwrap();
+    assert_eq!(cmap.get("forest"), Some(&1));
+    assert_eq!(cmap.get("open water"), Some(&2));
+    assert_eq!(cmap.get("urban-1"), Some(&3));
+    assert_eq!(cmap.get("bare_soil"), Some(&4));
+
+    // Empty inline table is valid.
+    let empty_tbl = "[labels]\nuri = \"l.parquet\"\nclass_map = {}\n";
+    let rec_empty = parse_simple_toml_recipe(empty_tbl).unwrap();
+    assert!(
+        rec_empty
+            .labels
+            .as_ref()
+            .unwrap()
+            .class_map
+            .as_ref()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Duplicate key in inline table is rejected with line number.
+    let dup = "[labels]\nuri = \"l.parquet\"\nclass_map = { water = 1, water = 2 }\n";
+    let err = parse_simple_toml_recipe(dup).unwrap_err().to_string();
+    assert!(err.contains("line 3"), "got: {err}");
+    assert!(err.contains("duplicate"), "got: {err}");
+
+    // Bare key with ':' instead of '=' is rejected.
+    let bad_sep = "[labels]\nuri = \"l.parquet\"\nclass_map = { water: 1 }\n";
+    let err = parse_simple_toml_recipe(bad_sep).unwrap_err().to_string();
+    assert!(err.contains("line 3"), "got: {err}");
+}

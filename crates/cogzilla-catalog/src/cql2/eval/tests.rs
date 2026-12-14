@@ -1318,6 +1318,39 @@ fn cql2_numeric_coercion_arithmetic_and_parse_errors() {
     assert!(auto_json.eval_row(&|_| Some(RowValue::Str("s2b".into()))));
 }
 
+#[test]
+fn cql2_date_literal_evaluates_as_full_day_interval() {
+    let (before_ns, _) = parse_rfc3339_to_utc_ns("2024-05-31T23:59:59Z").unwrap();
+    let (start_ns, _) = parse_rfc3339_to_utc_ns("2024-06-01T00:00:00Z").unwrap();
+    let (midday_ns, _) = parse_rfc3339_to_utc_ns("2024-06-01T12:00:00Z").unwrap();
+    let (end_ns, _) = parse_rfc3339_to_utc_ns("2024-06-01T23:59:59.999999999Z").unwrap();
+    let (after_ns, _) = parse_rfc3339_to_utc_ns("2024-06-02T00:00:00Z").unwrap();
+
+    let eval_at = |f: &Cql2Filter, ns: i128| {
+        f.eval_row(&|prop| (prop == "datetime").then_some(RowValue::TimestampNs(ns)))
+    };
+
+    let during =
+        Cql2Filter::parse("T_DURING(datetime, DATE('2024-06-01'))", Some("cql2-text")).unwrap();
+    assert!(!eval_at(&during, before_ns));
+    assert!(eval_at(&during, start_ns));
+    assert!(eval_at(&during, midday_ns));
+    assert!(eval_at(&during, end_ns));
+    assert!(!eval_at(&during, after_ns));
+
+    let after =
+        Cql2Filter::parse("T_AFTER(datetime, DATE('2024-06-01'))", Some("cql2-text")).unwrap();
+    assert!(!eval_at(&after, midday_ns));
+    assert!(!eval_at(&after, end_ns));
+    assert!(eval_at(&after, after_ns));
+
+    let before =
+        Cql2Filter::parse("T_BEFORE(datetime, DATE('2024-06-01'))", Some("cql2-text")).unwrap();
+    assert!(eval_at(&before, before_ns));
+    assert!(!eval_at(&before, start_ns));
+    assert!(!eval_at(&before, midday_ns));
+}
+
 #[cfg(feature = "parquet")]
 #[test]
 fn parquet_timestamp_scaling() {

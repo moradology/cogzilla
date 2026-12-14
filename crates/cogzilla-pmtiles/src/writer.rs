@@ -13,8 +13,11 @@ use serde_json::Value;
 
 use crate::PmTilesError;
 use crate::directory::{DirEntry, compress_pmtiles_bytes, encode_directory};
-use crate::header::{Compression, PMTILES_HEADER_LEN, PmTilesHeader, TileType, xyz_wgs84_bounds};
+use crate::header::{
+    Compression, PMTILES_HEADER_LEN, PmTilesHeader, TileType, check_root_dir_span, xyz_wgs84_bounds,
+};
 use crate::hilbert::{tile_id_to_zxy, zxy_to_tile_id};
+use crate::metadata::{MAX_METADATA_BYTES, validate_archive_metadata};
 
 const MAX_ROOT_BYTES: usize = 16_384 - PMTILES_HEADER_LEN;
 
@@ -191,9 +194,16 @@ impl ArchiveLayout {
         metadata: &Value,
         tile_data_len: u64,
     ) -> Result<(PmTilesHeader, Vec<u8>), PmTilesError> {
+        validate_archive_metadata(metadata, self.tile_type)?;
         let comp = self.internal_compression;
         let meta_json = serde_json::to_vec(metadata)
             .map_err(|e| PmTilesError::InvalidMetadata(e.to_string()))?;
+        if meta_json.len() > MAX_METADATA_BYTES {
+            return Err(PmTilesError::SizeCapExceeded {
+                limit: MAX_METADATA_BYTES,
+                actual: meta_json.len(),
+            });
+        }
         let compressed_meta = compress_pmtiles_bytes(&meta_json, comp)?;
 
         // Build root directory; if larger than `max_root_bytes`, split into leaf directories.
@@ -224,6 +234,7 @@ impl ArchiveLayout {
         }
 
         let root_dir_offset = PMTILES_HEADER_LEN as u64;
+        check_root_dir_span(root_dir_offset, root_bytes.len() as u64)?;
         let json_metadata_offset = root_dir_offset + root_bytes.len() as u64;
         let leaf_dirs_offset = json_metadata_offset + compressed_meta.len() as u64;
         let tile_data_offset = leaf_dirs_offset + leaf_dirs_bytes.len() as u64;

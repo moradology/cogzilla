@@ -1,7 +1,7 @@
 use cogzilla_proj::{CrsModel, normalize_geographic_lon};
 use cogzilla_raster::{Affine2D, Bounds, DEFAULT_SUBPIXEL_TOLERANCE, LonSpan, PixelWindow, Size};
 
-use crate::{TmsDef, TmsError, auto_utm_epsg, tile_origin_span};
+use crate::{TmsDef, TmsError, auto_utm_epsg};
 
 /// Subpixel tolerance (in pixels) used by [`GeoBox::window_of`] when checking pixel-basis
 /// compatibility and integer lattice alignment, independent of absolute CRS origin coordinates.
@@ -174,12 +174,13 @@ impl GeoBox {
             y,
         })?;
         let (min_x, max_y, span_x, span_y) =
-            tile_origin_span(m, x, y).ok_or_else(|| TmsError::InvalidTileCoord {
-                tms: tms.id.to_string(),
-                z,
-                x,
-                y,
-            })?;
+            tms.tile_origin_span_for_matrix(m, x, y)
+                .ok_or_else(|| TmsError::InvalidTileCoord {
+                    tms: tms.id.to_string(),
+                    z,
+                    x,
+                    y,
+                })?;
         let out_w = tile_size.unwrap_or(m.tile_width);
         let out_h = tile_size.unwrap_or(m.tile_height);
         if out_w == 0 || out_h == 0 {

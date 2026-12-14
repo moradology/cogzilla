@@ -244,6 +244,30 @@ fn read_i32_le(buf: &[u8], off: usize) -> i32 {
     i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
+/// Validate that the root directory span is non-empty, does not overlap the 127-byte header,
+/// does not overflow `u64`, and fits within the 16 KiB initial speculative read window.
+pub(crate) fn check_root_dir_span(offset: u64, bytes: u64) -> Result<(), PmTilesError> {
+    if bytes == 0 {
+        return Err(PmTilesError::InvalidHeader(
+            "root_dir_bytes must be > 0".into(),
+        ));
+    }
+    if offset < PMTILES_HEADER_LEN as u64 {
+        return Err(PmTilesError::InvalidHeader(format!(
+            "root_dir offset {offset} overlaps 127-byte PMTiles header"
+        )));
+    }
+    let end = offset.checked_add(bytes).ok_or_else(|| {
+        PmTilesError::InvalidHeader(format!("root_dir span ({offset} + {bytes}) overflows u64"))
+    })?;
+    if end > SPECULATIVE_OPEN_BYTES {
+        return Err(PmTilesError::InvalidHeader(format!(
+            "root directory ({offset}..{end}) exceeds {SPECULATIVE_OPEN_BYTES}-byte initial read window"
+        )));
+    }
+    Ok(())
+}
+
 impl PmTilesHeader {
     /// Parse and validate a PMTiles v3 127-byte header from the leading bytes of an archive.
     pub fn parse(buf: &[u8]) -> Result<Self, PmTilesError> {
@@ -284,16 +308,10 @@ impl PmTilesHeader {
             }
             Ok(())
         };
-        check_span("root_dir", root_dir_offset, root_dir_bytes)?;
+        check_root_dir_span(root_dir_offset, root_dir_bytes)?;
         check_span("json_metadata", json_metadata_offset, json_metadata_bytes)?;
         check_span("leaf_dirs", leaf_dirs_offset, leaf_dirs_bytes)?;
         check_span("tile_data", tile_data_offset, tile_data_bytes)?;
-
-        if root_dir_bytes == 0 {
-            return Err(PmTilesError::InvalidHeader(
-                "root_dir_bytes must be > 0".into(),
-            ));
-        }
 
         let min_zoom = buf[100];
         let max_zoom = buf[101];

@@ -15,7 +15,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use cogzilla_api::config::Config;
+use cogzilla_api::config::{Config, ConfigSource};
 use cogzilla_api::engine::TileEngine;
 use cogzilla_api::handle_request;
 
@@ -80,12 +80,50 @@ impl ServerLimits {
         Self::from_lookup(&|k| std::env::var(k).ok())
     }
 
+    /// Resolve active HTTP listener [`ServerLimits`] env options from the process environment,
+    /// formatted as `(ENV_VAR, effective_value, source)` triples for `--print-config`.
+    pub fn entries_with_sources() -> Vec<(&'static str, String, ConfigSource)> {
+        Self::entries_with_sources_from_lookup(&|k| std::env::var(k).ok())
+    }
+
+    /// Resolve active HTTP listener [`ServerLimits`] env options from an arbitrary lookup function,
+    /// formatted as `(ENV_VAR, effective_value, source)` triples for `--print-config` and tests.
+    pub fn entries_with_sources_from_lookup(
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Vec<(&'static str, String, ConfigSource)> {
+        let (limits, max_connections_source, response_write_timeout_source) =
+            Self::resolve_with_sources(lookup);
+        vec![
+            (
+                MAX_CONNECTIONS_ENV,
+                limits.max_connections.to_string(),
+                max_connections_source,
+            ),
+            (
+                RESPONSE_WRITE_TIMEOUT_ENV,
+                limits.response_write_timeout.as_secs().to_string(),
+                response_write_timeout_source,
+            ),
+        ]
+    }
+
     fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Self {
+        Self::resolve_with_sources(lookup).0
+    }
+
+    fn resolve_with_sources(
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> (Self, ConfigSource, ConfigSource) {
         let mut limits = Self::default();
+        let mut max_connections_source = ConfigSource::Default;
+        let mut response_write_timeout_source = ConfigSource::Default;
         if let Some(raw) = lookup(MAX_CONNECTIONS_ENV) {
             let trimmed = raw.trim();
             match trimmed.parse::<usize>() {
-                Ok(n) if n > 0 => limits.max_connections = n,
+                Ok(n) if n > 0 => {
+                    limits.max_connections = n;
+                    max_connections_source = ConfigSource::Env;
+                }
                 _ => {
                     tracing::warn!(
                         env = MAX_CONNECTIONS_ENV,
@@ -98,7 +136,10 @@ impl ServerLimits {
         }
         if let Some(raw) = lookup(RESPONSE_WRITE_TIMEOUT_ENV) {
             match raw.trim().parse::<u64>() {
-                Ok(secs) if secs > 0 => limits.response_write_timeout = Duration::from_secs(secs),
+                Ok(secs) if secs > 0 => {
+                    limits.response_write_timeout = Duration::from_secs(secs);
+                    response_write_timeout_source = ConfigSource::Env;
+                }
                 _ => tracing::warn!(
                     env = RESPONSE_WRITE_TIMEOUT_ENV,
                     value = %raw,
@@ -106,7 +147,11 @@ impl ServerLimits {
                 ),
             }
         }
-        limits
+        (
+            limits,
+            max_connections_source,
+            response_write_timeout_source,
+        )
     }
 }
 

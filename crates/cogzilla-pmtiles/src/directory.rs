@@ -34,6 +34,45 @@ fn check_entry_length(length: u64) -> Result<(), PmTilesError> {
     Ok(())
 }
 
+/// Shared PMTiles v3 directory invariants enforced symmetrically on both read and write.
+fn validate_directory_entries(entries: &[DirEntry]) -> Result<(), PmTilesError> {
+    if entries.is_empty() {
+        return Err(PmTilesError::InvalidDirectory(
+            "directory must contain at least one entry".into(),
+        ));
+    }
+    if entries.len() > MAX_DIR_ENTRIES {
+        return Err(PmTilesError::SizeCapExceeded {
+            limit: MAX_DIR_ENTRIES,
+            actual: entries.len(),
+        });
+    }
+    let mut prev_id: Option<u64> = None;
+    for e in entries {
+        if let Some(prev) = prev_id {
+            if e.tile_id == prev {
+                return Err(PmTilesError::InvalidDirectory(format!(
+                    "duplicate tile_id {} in PMTiles directory",
+                    e.tile_id
+                )));
+            }
+            if e.tile_id < prev {
+                return Err(PmTilesError::InvalidDirectory(
+                    "directory entries must be sorted by ascending tile_id".into(),
+                ));
+            }
+        }
+        prev_id = Some(e.tile_id);
+        check_entry_length(e.length)?;
+        if e.offset.checked_add(e.length).is_none() {
+            return Err(PmTilesError::InvalidDirectory(
+                "PMTiles directory entry offset + length overflow".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Result of looking up `tile_id` inside one directory table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirLookup {
@@ -144,6 +183,11 @@ pub fn parse_uncompressed_directory(raw: &[u8]) -> Result<Vec<DirEntry>, PmTiles
     let count = usize::try_from(count_u64).map_err(|_| {
         PmTilesError::InvalidDirectory(format!("directory entry count {count_u64} overflows usize"))
     })?;
+    if count == 0 {
+        return Err(PmTilesError::InvalidDirectory(
+            "directory must contain at least one entry".into(),
+        ));
+    }
     if count > MAX_DIR_ENTRIES {
         return Err(PmTilesError::SizeCapExceeded {
             limit: MAX_DIR_ENTRIES,
@@ -203,6 +247,7 @@ pub fn parse_uncompressed_directory(raw: &[u8]) -> Result<Vec<DirEntry>, PmTiles
         entries[i].offset = offset;
     }
 
+    validate_directory_entries(&entries)?;
     Ok(entries)
 }
 
@@ -217,16 +262,13 @@ pub fn encode_directory(
 
 /// Encode sorted [`DirEntry`] rows into an uncompressed PMTiles v3 binary directory buffer.
 pub fn encode_uncompressed_directory(entries: &[DirEntry]) -> Result<Vec<u8>, PmTilesError> {
+    validate_directory_entries(entries)?;
+
     let mut out = Vec::with_capacity(entries.len() * 6 + 8);
     write_varint(&mut out, entries.len() as u64);
 
     let mut last_id = 0u64;
     for e in entries {
-        if e.tile_id < last_id {
-            return Err(PmTilesError::InvalidDirectory(
-                "directory entries must be sorted by ascending tile_id".into(),
-            ));
-        }
         write_varint(&mut out, e.tile_id - last_id);
         last_id = e.tile_id;
     }
@@ -234,11 +276,10 @@ pub fn encode_uncompressed_directory(entries: &[DirEntry]) -> Result<Vec<u8>, Pm
         write_varint(&mut out, e.run_length);
     }
     for e in entries {
-        check_entry_length(e.length)?;
         write_varint(&mut out, e.length);
     }
     for (i, e) in entries.iter().enumerate() {
-        if i > 0 && e.offset == entries[i - 1].offset.saturating_add(entries[i - 1].length) {
+        if i > 0 && Some(e.offset) == entries[i - 1].offset.checked_add(entries[i - 1].length) {
             write_varint(&mut out, 0);
         } else {
             let encoded = e.offset.checked_add(1).ok_or_else(|| {
@@ -265,7 +306,10 @@ pub fn lookup_entry(entries: &[DirEntry], tile_id: u64) -> DirLookup {
             offset: e.offset,
             length: e.length,
         }
-    } else if tile_id < e.tile_id.saturating_add(e.run_length) {
+    } else if tile_id
+        .checked_sub(e.tile_id)
+        .is_some_and(|delta| delta < e.run_length)
+    {
         if e.length == 0 {
             DirLookup::Missing
         } else {

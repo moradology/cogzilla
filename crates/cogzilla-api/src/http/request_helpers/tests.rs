@@ -19,7 +19,7 @@ async fn load_mosaicjson_revalidates_local_file_on_inplace_modification() {
         "maxzoom": 4,
         "quadkey_zoom": 0,
         "bounds": [-180.0, -85.0, 180.0, 85.0],
-        "tiles": { "0": ["scene_a.tif"] }
+        "tiles": { "": ["scene_a.tif"] }
     });
     std::fs::write(&path, v1.to_string()).unwrap();
 
@@ -38,7 +38,7 @@ async fn load_mosaicjson_revalidates_local_file_on_inplace_modification() {
         "maxzoom": 8,
         "quadkey_zoom": 0,
         "bounds": [-180.0, -85.0, 180.0, 85.0],
-        "tiles": { "0": ["scene_b_updated.tif", "scene_c_updated.tif"] }
+        "tiles": { "": ["scene_b_updated.tif", "scene_c_updated.tif"] }
     });
     std::fs::write(&path, v2.to_string()).unwrap();
 

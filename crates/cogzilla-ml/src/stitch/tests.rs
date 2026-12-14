@@ -739,3 +739,93 @@ fn vectorize_isobands_rejects_f64_step_overflow() {
     };
     assert!(extract_vector_features(&grid, &CrsModel::WGS84, &cfg).is_err());
 }
+
+#[test]
+fn decode_patch_skips_auxiliary_masks_and_requires_unambiguous_fallback() {
+    use crate::tensor::{TensorEntry, encode_safetensors, f32_slice_to_le_bytes};
+
+    let mask_bytes = vec![1u8; 4];
+    let pred_bytes = f32_slice_to_le_bytes(&[9.5f32, 9.5, 9.5, 9.5]);
+    let other_bytes = f32_slice_to_le_bytes(&[3.0f32, 3.0, 3.0, 3.0]);
+    let mut meta = BTreeMap::new();
+    meta.insert("crs".into(), "EPSG:32610".into());
+    meta.insert("affine".into(), "[10.0,0.0,0.0,0.0,-10.0,20.0]".into());
+
+    // Multiple auxiliary mask tensors that sort before `z_logits` must all be skipped.
+    let st = encode_safetensors(
+        &[
+            TensorEntry {
+                name: "cloud_mask",
+                dtype: SafeTensorDtype::U8,
+                shape: &[2, 2],
+                data: &mask_bytes,
+            },
+            TensorEntry {
+                name: "mask",
+                dtype: SafeTensorDtype::U8,
+                shape: &[2, 2],
+                data: &mask_bytes,
+            },
+            TensorEntry {
+                name: "nodata_mask",
+                dtype: SafeTensorDtype::U8,
+                shape: &[2, 2],
+                data: &mask_bytes,
+            },
+            TensorEntry {
+                name: "valid_mask",
+                dtype: SafeTensorDtype::U8,
+                shape: &[2, 2],
+                data: &mask_bytes,
+            },
+            TensorEntry {
+                name: "z_logits",
+                dtype: SafeTensorDtype::F32,
+                shape: &[1, 2, 2],
+                data: &pred_bytes,
+            },
+        ],
+        &meta,
+    )
+    .unwrap();
+    let patch = decode_patch_safetensors("p_masks", &st, None, None).unwrap();
+    assert_eq!(patch.data, vec![9.5; 4]);
+    assert_eq!(patch.valid_mask.as_deref(), Some(mask_bytes.as_slice()));
+
+    // Mask-only SafeTensors must fail when no explicit tensor_name is requested.
+    let mask_only = encode_safetensors(
+        &[TensorEntry {
+            name: "valid_mask",
+            dtype: SafeTensorDtype::U8,
+            shape: &[2, 2],
+            data: &mask_bytes,
+        }],
+        &meta,
+    )
+    .unwrap();
+    assert!(decode_patch_safetensors("p_only_mask", &mask_only, None, None).is_err());
+
+    // Multiple non-mask custom tensors must fail without explicit tensor_name,
+    // and succeed when tensor_name is explicitly specified.
+    let ambiguous = encode_safetensors(
+        &[
+            TensorEntry {
+                name: "alpha_scores",
+                dtype: SafeTensorDtype::F32,
+                shape: &[1, 2, 2],
+                data: &other_bytes,
+            },
+            TensorEntry {
+                name: "z_logits",
+                dtype: SafeTensorDtype::F32,
+                shape: &[1, 2, 2],
+                data: &pred_bytes,
+            },
+        ],
+        &meta,
+    )
+    .unwrap();
+    assert!(decode_patch_safetensors("p_ambig", &ambiguous, None, None).is_err());
+    let explicit = decode_patch_safetensors("p_ambig", &ambiguous, None, Some("z_logits")).unwrap();
+    assert_eq!(explicit.data, vec![9.5; 4]);
+}

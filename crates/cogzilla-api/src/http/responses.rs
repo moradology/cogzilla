@@ -57,10 +57,23 @@ pub(super) fn etag_matches(if_none_match: &str, etag: &str) -> bool {
         return true;
     }
     let target = etag.strip_prefix("W/").unwrap_or(etag);
-    trimmed.split(',').any(|part| {
-        let p = part.trim();
-        p.strip_prefix("W/").unwrap_or(p) == target
-    })
+    let mut in_quotes = false;
+    let mut start = 0;
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                let p = trimmed[start..idx].trim();
+                if p == "*" || p.strip_prefix("W/").unwrap_or(p) == target {
+                    return true;
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let p = trimmed[start..].trim();
+    p == "*" || p.strip_prefix("W/").unwrap_or(p) == target
 }
 
 pub(super) fn attach_geo_headers<B>(
@@ -289,6 +302,26 @@ pub(in crate::http) fn tagged_binary_response(
     resp.headers_mut()
         .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     resp
+}
+
+pub(super) fn to_http_response_tagged(
+    res: Result<(Bytes, &'static str), TilerError>,
+    if_none_match: Option<&str>,
+) -> Resp {
+    match res {
+        Ok((bytes, content_type)) => {
+            let etag = crate::tile_cache::compute_tile_etag(None, &bytes);
+            tagged_binary_response(
+                bytes,
+                content_type,
+                etag,
+                cache_control_header().clone(),
+                if_none_match,
+            )
+            .map(RespBody::Full)
+        }
+        Err(e) => error_to_http_response(&e),
+    }
 }
 
 pub(super) fn to_http_response(
