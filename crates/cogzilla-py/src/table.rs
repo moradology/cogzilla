@@ -137,21 +137,27 @@ enum ColKind {
 ///
 /// Integers stay `Int64` unless a value exceeds `i64::MAX`, which makes the column `UInt64`
 /// when every other integer is non-negative, or `Utf8` when it also holds a negative value
-/// (no 64-bit integer type covers both). Any non-integer number promotes to `Float64`.
-/// Mixing numbers, bools, strings, arrays or objects falls back to `Utf8`.
+/// (no 64-bit integer type covers both). Any non-integer number promotes to `Float64` when
+/// every integer in the column is exactly representable in `f64`, or falls back to `Utf8`
+/// otherwise so no integer is silently rounded. Mixing numbers, bools, strings, arrays or
+/// objects falls back to `Utf8`.
 fn infer_col_kind<'a>(values: impl Iterator<Item = &'a serde_json::Value>) -> ColKind {
     let (mut bool_, mut number, mut other) = (false, false, false);
-    let (mut negative, mut above_i64, mut float) = (false, false, false);
+    let (mut negative, mut above_i64, mut float, mut inexact_f64) = (false, false, false, false);
     for val in values {
         match val {
             serde_json::Value::Null => {}
             serde_json::Value::Bool(_) => bool_ = true,
             serde_json::Value::Number(n) => {
                 number = true;
-                match n.as_i64() {
-                    Some(i) => negative |= i < 0,
-                    None if n.is_u64() => above_i64 = true,
-                    None => float = true,
+                if let Some(i) = n.as_i64() {
+                    negative |= i < 0;
+                    inexact_f64 |= ((i as f64) as i128) != i128::from(i);
+                } else if let Some(u) = n.as_u64() {
+                    above_i64 = true;
+                    inexact_f64 |= ((u as f64) as u128) != u128::from(u);
+                } else {
+                    float = true;
                 }
             }
             _ => other = true,
@@ -160,7 +166,8 @@ fn infer_col_kind<'a>(values: impl Iterator<Item = &'a serde_json::Value>) -> Co
     match (bool_, number, other) {
         (false, false, false) => ColKind::Unknown,
         (true, false, false) => ColKind::Bool,
-        (false, true, false) if float => ColKind::Float64,
+        (false, true, false) if float && !inexact_f64 => ColKind::Float64,
+        (false, true, false) if float => ColKind::Utf8,
         (false, true, false) if above_i64 && negative => ColKind::Utf8,
         (false, true, false) if above_i64 => ColKind::UInt64,
         (false, true, false) => ColKind::Int64,

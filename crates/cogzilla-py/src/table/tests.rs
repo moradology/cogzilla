@@ -93,7 +93,17 @@ fn oracle(values: &[serde_json::Value]) -> ArrowColumnData {
     if present.iter().all(|v| v.is_u64()) {
         return ArrowColumnData::UInt64(values.iter().map(Value::as_u64).collect());
     }
-    if present.iter().any(|v| v.is_f64()) {
+    if present.iter().any(|v| v.is_f64())
+        && present.iter().all(|v| {
+            if let Some(i) = v.as_i64() {
+                ((i as f64) as i128) == i128::from(i)
+            } else if let Some(u) = v.as_u64() {
+                ((u as f64) as u128) == u128::from(u)
+            } else {
+                true
+            }
+        })
+    {
         return ArrowColumnData::Float64(values.iter().map(Value::as_f64).collect());
     }
     utf8()
@@ -104,10 +114,12 @@ fn same(a: &ArrowColumnData, b: &ArrowColumnData) -> bool {
     match (a, b) {
         (Int64(a), Int64(b)) => a == b,
         (UInt64(a), UInt64(b)) => a == b,
-        (Float64(a), Float64(b)) => a
-            .iter()
-            .zip(b)
-            .all(|(x, y)| x.map(f64::to_bits) == y.map(f64::to_bits)),
+        (Float64(a), Float64(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(x, y)| x.map(f64::to_bits) == y.map(f64::to_bits))
+        }
         (Utf8(a), Utf8(b)) => a == b,
         _ => false,
     }
@@ -172,8 +184,12 @@ fn integer_columns_infer_lossless_types() {
         ArrowColumnData::Int64(vec![Some(0), Some(42), Some(i64::MAX)]),
     );
     expect(
+        &[json!(1.5), json!(42)],
+        ArrowColumnData::Float64(vec![Some(1.5), Some(42.0)]),
+    );
+    expect(
         &[json!(1.5), big.clone()],
-        ArrowColumnData::Float64(vec![Some(1.5), Some(9_223_372_036_854_775_808.0)]),
+        ArrowColumnData::Utf8(vec![Some("1.5".into()), Some("9223372036854775809".into())]),
     );
     expect(
         &[big, json!("x")],
