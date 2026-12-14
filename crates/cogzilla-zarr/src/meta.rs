@@ -932,9 +932,24 @@ impl ArrayMeta {
             .collect()
     }
 
-    /// Total number of chunks the array would have if every one were written.
+    /// Checked total number of chunks the array would have if every one were written, returning
+    /// `None` if the product overflows `u64`.
+    pub fn checked_chunk_count(&self) -> Option<u64> {
+        let dims = self.chunks_per_dim();
+        if dims.contains(&0) {
+            return Some(0);
+        }
+        dims.into_iter().try_fold(1u64, u64::checked_mul)
+    }
+
+    /// Total number of chunks the array would have if every one were written, saturating at
+    /// `u64::MAX` on overflow.
+    ///
+    /// This value is informational only; allocation and traversal paths must use
+    /// [`Self::checked_chunk_count`] or bounded windows and never trust a saturated count as
+    /// tractable.
     pub fn chunk_count(&self) -> u64 {
-        self.chunks_per_dim().iter().product()
+        self.checked_chunk_count().unwrap_or(u64::MAX)
     }
 
     /// The store key for one chunk, relative to the array prefix.
@@ -1261,7 +1276,6 @@ fn validate_shape_and_chunks(shape: &[u64], chunk_shape: &[u64]) -> Result<(), Z
             ),
         });
     }
-    let mut total_chunks: u64 = 1;
     for (ax, (&s, &c)) in shape.iter().zip(chunk_shape).enumerate() {
         if s > 0 && c == 0 {
             return Err(ZarrError::BadField {
@@ -1269,15 +1283,7 @@ fn validate_shape_and_chunks(shape: &[u64], chunk_shape: &[u64]) -> Result<(), Z
                 detail: format!("chunk dimension {ax} is 0 for non-empty axis of size {s}"),
             });
         }
-        if c > 0 {
-            let n = s.div_ceil(c);
-            total_chunks = total_chunks.checked_mul(n).ok_or_else(|| ZarrError::BadField {
-                field: "chunks",
-                detail: "total chunk count overflows u64".into(),
-            })?;
-        }
     }
-    let _ = total_chunks;
     Ok(())
 }
 

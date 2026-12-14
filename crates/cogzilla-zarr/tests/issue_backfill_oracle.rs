@@ -66,7 +66,6 @@ fn sharding_index_codecs_requires_bytes_codec_2842() {
 }
 
 #[test]
-#[ignore = "tracks #2842: ArrayMeta::chunk_count overflows u64 product on huge shapes"]
 fn array_meta_chunk_count_does_not_overflow_2842() {
     let meta_json = json!({
         "zarr_format": 3,
