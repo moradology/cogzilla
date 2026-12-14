@@ -99,7 +99,7 @@ Mount the same routes directly inside your own `axum` or `tower` app via [`cogzi
 
 ```toml
 [dependencies]
-cogzilla-api = "0.15"
+cogzilla-api = { version = "0.15", features = ["tower"] }
 ```
 
 ## What it does

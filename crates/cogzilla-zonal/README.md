@@ -57,12 +57,12 @@ let zone = ZoneFeature {
 };
 let affine = Affine2D { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: -1.0, f: 2.0 };
 let burned = burn_zones_to_grid(
-    &CrsModel::Geographic,
+    &CrsModel::WGS84,
     affine,
     2,
     2,
     &[zone],
-    &CrsModel::Geographic,
+    &CrsModel::WGS84,
     BurnMode::Constant { fill_value: 1, background: 0, all_touched: false },
 ).unwrap();
 assert_eq!(burned, BurnedLabels::I32 { data: vec![1, 1, 1, 1], width: 2, height: 2 });

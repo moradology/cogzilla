@@ -845,6 +845,16 @@ impl RenderPlan {
         })
     }
 
+    /// Compile band-math `expr` into [`RenderPlan::expr`] so callers need not import `ExprProgram`.
+    ///
+    /// # Errors
+    /// Returns [`TilerError::BadRequest`] if the expression fails to compile.
+    pub fn expr_str(expr: &str) -> Result<Self, TilerError> {
+        ExprProgram::compile(expr)
+            .map(Self::expr)
+            .map_err(TilerError::BadRequest)
+    }
+
     /// Linear `(min, max)` rescale (applied to every channel of RGB-style plans). No-op on styles
     /// without a rescale knob (e.g. [`RenderStyle::MultiBand`]).
     pub fn with_rescale(mut self, min: f32, max: f32) -> Self {
