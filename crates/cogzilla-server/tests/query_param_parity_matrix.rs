@@ -344,8 +344,6 @@ fn matrix_1_invalid_and_conflicting_params_rejected() {
 
         // Shared invalid mutations that EVERY raster tile family must reject (400/422, never 200/500),
         // AND whose JSON error detail must name the mutated parameter (not an unrelated failure).
-        // Note: finite negative `buffer` is intentionally clamped to `0.0` (pinned in `parse_ext.rs`),
-        // whereas non-finite `buffer=nan` / `buffer=inf` must be rejected everywhere.
         let universal_tile_muts: &[(&str, &str, &[&str])] = &[
             (
                 "resampling=bogus",
@@ -373,6 +371,10 @@ fn matrix_1_invalid_and_conflicting_params_rejected() {
                 "nodata=notanumber",
                 &["nodata", "notanumber"],
             ),
+            ("buffer=-1", "buffer=-1", &["buffer"]),
+            ("buffer=0", "buffer=0", &["buffer"]),
+            ("buffer=0.3", "buffer=0.3", &["buffer"]),
+            ("buffer=300", "buffer=300", &["buffer"]),
             ("buffer=nan", "buffer=nan", &["buffer", "finite"]),
             ("buffer=inf", "buffer=inf", &["buffer", "finite"]),
             (

@@ -315,7 +315,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
     "{\"description\":\"Target CRS for statistics resampling\",\"in\":\"query\",\"name\":\"dst_crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Target height above ground in metres (default 0)\",\"in\":\"query\",\"name\":\"target_height\",\"required\":false,\"schema\":{\"type\":\"number\"}}",
     "{\"description\":\"Terrain elevation encoding override (terrarium or terrainrgb)\",\"in\":\"query\",\"name\":\"terrain_encoding\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
-    "{\"description\":\"Tile buffer in pixels\",\"in\":\"query\",\"name\":\"buffer\",\"required\":false,\"schema\":{\"type\":\"number\"}}",
+    "{\"description\":\"Tile buffer in pixels per side. Omit for no buffer.\",\"in\":\"query\",\"name\":\"buffer\",\"required\":false,\"schema\":{\"exclusiveMinimum\":0,\"maximum\":256,\"multipleOf\":0.5,\"type\":\"number\"}}",
     "{\"description\":\"Tile column\",\"in\":\"path\",\"name\":\"x\",\"required\":true,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Tile image format (png, jpg, webp, avif, jxl, tif)\",\"in\":\"query\",\"name\":\"tile_format\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Tile output format (png, jpg, webp, avif, jxl, tif, npy, mvt, pbf, geojson)\",\"in\":\"query\",\"name\":\"tile_format\",\"required\":false,\"schema\":{\"type\":\"string\"}}",

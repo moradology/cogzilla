@@ -149,7 +149,7 @@ fn nodata_booleans_urls_columns_and_buffer_parsing() {
         ("columns", "b, c"),
         ("cover_scale", "2"),
         ("all_touched", "true"),
-        ("buffer", "500"),
+        ("buffer", "256"),
     ]);
     assert!(errs.is_empty(), "unexpected errors: {errs:?}");
     assert_eq!(pq.color_formula.as_deref(), Some("Gamma RGB 1.5"));
@@ -171,7 +171,7 @@ fn nodata_booleans_urls_columns_and_buffer_parsing() {
     assert_eq!(pq.buffer, 256.0);
 
     let (pq_neg_buf, errs_neg) = run_ext(&[("buffer", "-12.0"), ("nodata", "nan")]);
-    assert!(errs_neg.is_empty());
+    assert_eq!(errs_neg.len(), 1);
     assert_eq!(pq_neg_buf.buffer, 0.0);
     assert!(pq_neg_buf.nodata.unwrap().is_nan());
 
@@ -184,6 +184,30 @@ fn nodata_booleans_urls_columns_and_buffer_parsing() {
         ("buffer", "nan"),
     ]);
     assert_eq!(errs_bad.len(), 6);
+}
+
+#[test]
+fn tile_buffer_validates_before_narrowing_to_f32() {
+    assert_eq!(parse_query(None).buffer, 0.0);
+    for half_pixels in 1..=512 {
+        let expected = half_pixels as f32 / 2.0;
+        let (pq, errors) = run_ext(&[("buffer", &expected.to_string())]);
+        assert!(errors.is_empty(), "{expected}: {errors:?}");
+        assert_eq!(pq.buffer, expected);
+    }
+    for value in [
+        "-1",
+        "0",
+        "0.3",
+        "300",
+        "NaN",
+        "inf",
+        "256.000001",
+        "0.50000001",
+        "256.5",
+    ] {
+        assert_eq!(run_ext(&[("buffer", value)]).1.len(), 1, "{value}");
+    }
 }
 
 #[test]

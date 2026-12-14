@@ -450,7 +450,7 @@ fn parse_single_part(
     if let Some(pp) = opts.pmtiles.as_deref_mut() {
         apply_pmtiles_param(pp, k, v);
     }
-    if value.is_none() {
+    if value.is_none() && k != "buffer" {
         return;
     }
     let dialect = opts.dialect;

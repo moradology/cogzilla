@@ -468,11 +468,11 @@ pub fn tile_bounds_error(pairs: &[(String, String)]) -> Option<ParamError> {
         let Some((_, value)) = pairs.iter().rev().find(|(k, _)| k == key) else {
             continue;
         };
-        let positive = py_number(value).is_some_and(|n| n > 0.0);
+        let number = py_number(value);
         let wrong = match key {
-            "tilesize" | "padding" => (!(py_whole(value) && positive))
+            "tilesize" | "padding" => (!(py_whole(value) && number.is_some_and(|n| n > 0.0)))
                 .then_some("Input should be a whole number greater than 0"),
-            "buffer" => (!positive).then_some("Input should be a number greater than 0"),
+            "buffer" => crate::api::parsing::tile_buffer(number).err(),
             _ => None,
         };
         if let Some(msg) = wrong {

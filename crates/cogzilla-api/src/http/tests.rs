@@ -4806,3 +4806,96 @@ async fn dynamic_metatile_cog_route_matches_direct_tiles_across_formats() {
     );
     std::fs::remove_file(path).unwrap();
 }
+
+fn buffer_test_source() -> crate::http::test_support::TempTestFile {
+    crate::http::test_support::TempTestFile::write_geotiff(
+        "buffer",
+        4326,
+        [-180., -90., 180., 90.],
+        1,
+        cogzilla_tiler::SampleType::Uint8,
+        &[42.; 256],
+        16,
+        16,
+    )
+}
+
+const INVALID_TILE_BUFFERS: &[&str] = &[
+    "-1",
+    "0",
+    "0.3",
+    "300",
+    "NaN",
+    "inf",
+    "256.000001",
+    "0.50000001",
+    "",
+];
+
+#[tokio::test]
+async fn tile_buffer_http_dimensions_and_errors() {
+    let source = buffer_test_source();
+    let engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
+    let url = source.url();
+    let tile = format!("/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}");
+    for (query, side) in [
+        ("", 256u32),
+        ("&buffer=0.5", 257),
+        ("&buffer=1", 258),
+        ("&buffer=1.5", 259),
+        ("&buffer=255.5", 767),
+        ("&buffer=256", 768),
+    ] {
+        let (status, _, body) = get_req(&engine, &format!("{tile}{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{query}");
+        assert!(body.starts_with(b"\x89PNG\r\n\x1a\n"));
+        for dim in [&body[16..20], &body[20..24]] {
+            assert_eq!(dim, side.to_be_bytes(), "{query}");
+        }
+    }
+    for value in INVALID_TILE_BUFFERS {
+        let (status, _, body) = get_req(&engine, &format!("{tile}&buffer={value}")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+        let err: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            err["detail"][0]["loc"],
+            serde_json::json!(["query", "buffer"]),
+            "{err}"
+        );
+    }
+}
+
+#[cfg(feature = "pgstac")]
+#[tokio::test]
+async fn tile_buffer_http_search_rejects_before_database_access() {
+    let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+    let cfg =
+        cogzilla_pgstac::PgStacConfig::from_connection_string("postgresql://127.0.0.1:1/dummy")
+            .unwrap();
+    engine.set_pgstac(Arc::new(cogzilla_pgstac::PgStac::new(cfg).unwrap()));
+    for value in INVALID_TILE_BUFFERS {
+        let uri =
+            format!("/searches/abc/tiles/WebMercatorQuad/0/0/0.png?assets=red&buffer={value}");
+        let (status, _, body) = get_req(&engine, &uri).await;
+        let err: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{uri}: {err}");
+        assert_eq!(
+            err["detail"][0]["loc"],
+            serde_json::json!(["query", "buffer"]),
+            "{err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unknown_preview_extension_lists_numeric_formats() {
+    let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+    let source = buffer_test_source();
+    let (status, _, body) =
+        get_req(&engine, &format!("/cog/preview.bogus?url={}", source.url())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let err: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    for ext in [".bogus", ".npy", ".tif"] {
+        assert!(err["detail"].to_string().contains(ext), "{err}");
+    }
+}

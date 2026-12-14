@@ -62,6 +62,34 @@ async fn extensionless_mosaic_tile_selects_format_from_coverage() {
             ext: "",
         };
         let resp = tile(&ctx, &pg, coord, &req, q.common, &q.pairs).await;
+        if bands == 1 {
+            for (suffix, side) in [
+                ("", 256u32),
+                ("&buffer=0.5", 257),
+                ("&buffer=1", 258),
+                ("&buffer=1.5", 259),
+                ("&buffer=255.5", 767),
+                ("&buffer=256", 768),
+            ] {
+                let raw = format!("{raw_query}{suffix}");
+                let parsed = crate::http::query::parse_searches_request(&raw);
+                assert!(
+                    crate::http::pgstac::validation::tile_bounds_error(&parsed.pairs).is_none()
+                );
+                let ctx = Ctx {
+                    raw_query: &raw,
+                    query_pairs: &parsed.pairs,
+                    ..ctx
+                };
+                let png = PgTileReq { ext: "png", ..req };
+                let response = tile(&ctx, &pg, coord, &png, parsed.common, &parsed.pairs).await;
+                assert_eq!(response.status(), StatusCode::OK, "{raw}");
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+                assert_eq!(&bytes[16..20], side.to_be_bytes(), "{raw}");
+                assert_eq!(&bytes[20..24], side.to_be_bytes(), "{raw}");
+            }
+        }
         std::fs::remove_file(file).unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.headers()["content-type"], mime);

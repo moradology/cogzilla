@@ -257,9 +257,9 @@ pub(super) fn parse_extended_param(
             }
         }
         "cover_scale" | "all_touched" => {}
-        "buffer" => match v.parse::<f32>() {
-            Ok(buf) if buf.is_finite() => pq.buffer = buf.clamp(0.0, 256.0),
-            _ => bad("expected a finite number"),
+        "buffer" => match crate::api::parsing::tile_buffer(percent_decode(v).parse().ok()) {
+            Ok(buf) => pq.buffer = buf,
+            Err(msg) => bad(msg),
         },
         "coord_crs" => match parse_coord_crs_with_epsg(&percent_decode(v)) {
             Ok((crs, epsg)) => {
@@ -392,9 +392,12 @@ pub(super) fn parse_extended_param(
             {
                 pq.tile_format = Some(fmt);
             } else {
-                bad(
-                    "unsupported tile_format (use png, webp, jpg, avif, jxl, f32, npy, mvt, pbf, or geojson)",
-                );
+                let formats = crate::http::parsing::raster_extensions()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bad(&format!(
+                    "unsupported tile_format (use {formats}, mvt, pbf, or geojson)"
+                ));
             }
         }
         "orientation" => match v.to_ascii_lowercase().as_str() {

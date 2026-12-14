@@ -9,6 +9,13 @@ pub(super) use cogzilla_tiler::output::select::{parse_ext_format, parse_ext_form
 pub(super) use cogzilla_tiler::plan::dims::reads_whole_numbers;
 pub(crate) use core_parsing::query_key;
 
+/// List the canonical extensions accepted by this build, including optional encoders.
+pub(super) fn raster_extensions() -> impl Iterator<Item = &'static str> {
+    ["png", "webp", "jpg", "avif", "jxl", "f32", "npy", "tif"]
+        .into_iter()
+        .filter(|ext| parse_ext_format(ext, None, 85).is_ok())
+}
+
 pub(super) fn parse_pq_ext_format(
     ext: &str,
     pq: &ParsedQuery,
@@ -19,7 +26,16 @@ pub(super) fn parse_pq_ext_format(
         pq.jpeg_quality,
         pq.jxl_quality,
         pq.quality_lossless,
-    )?;
+    )
+    .map_err(|err| {
+        if ext.is_empty() {
+            return err;
+        }
+        let formats = raster_extensions().collect::<Vec<_>>().join(", .");
+        cogzilla_tiler::TilerError::BadRequest(format!(
+            "unsupported format '.{ext}' (use .{formats})"
+        ))
+    })?;
     // An `Accept`-negotiated `.jxl` is always a visual image.
     Ok((
         if pq.negotiation.is_chosen() {

@@ -85,6 +85,11 @@ where
             if let Some(Err(r)) = tms.map(check_tms) {
                 return r;
             }
+            if matches!(rest, ["tiles", _, _, _, _])
+                && let Some(err) = tile_bounds_error(pairs)
+            {
+                return err;
+            }
             let rec = match if *family == "searches" {
                 find_search(pg, id).await
             } else {
@@ -410,9 +415,6 @@ pub(super) async fn mosaic_route(
                     Ok(None) => json_resp(StatusCode::OK, &json!([])),
                 }
             }
-        }
-        ["tiles", _, _, _, _] if tile_bounds_error(pairs).is_some() => {
-            tile_bounds_error(pairs).unwrap_or_else(not_found)
         }
         ["tiles", tms, zs, xs, ys] => {
             let Some(tms_def) = cogzilla_tiler::lookup_tms(tms) else {

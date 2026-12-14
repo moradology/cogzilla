@@ -1273,7 +1273,7 @@ async fn issue_1215_zarr_query_validation_and_bidx_bounds() {
     // Valid Zarr queries across routes must still succeed with 200 OK.
     let valid_uris = [
         format!(
-            "/zarr/tiles/WebMercatorQuad/0/0/0.png?url={url}&variable=temp&colormap_name=viridis&rescale=0,100&nodata=-9999&return_mask=true&unscale=false&buffer=0&bidx=1&resampling=bilinear&tilesize=256&padding=16"
+            "/zarr/tiles/WebMercatorQuad/0/0/0.png?url={url}&variable=temp&colormap_name=viridis&rescale=0,100&nodata=-9999&return_mask=true&unscale=false&buffer=0.5&bidx=1&resampling=bilinear&tilesize=256&padding=16"
         ),
         format!("/zarr/tiles/WebMercatorQuad/0/0/0.png?url={url}&variable=stack&bidx=2"),
         format!(

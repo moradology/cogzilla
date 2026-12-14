@@ -290,8 +290,8 @@ async fn mvt_contours_isobands_and_polygonize_across_cog_stac_and_zarr() {
     }
 
     // Verify adjacent .mvt contour tiles (41 and 42) share matching seam Y coordinates at x=4096 / x=0
-    let r_left = get(&engine, &format!("/cog/tiles/WebMercatorQuad/8/41/90.mvt?url={cog_url}&algorithm=contours&increment=15&buffer=0")).await;
-    let r_right = get(&engine, &format!("/cog/tiles/WebMercatorQuad/8/42/90.mvt?url={cog_url}&algorithm=contours&increment=15&buffer=0")).await;
+    let r_left = get(&engine, &format!("/cog/tiles/WebMercatorQuad/8/41/90.mvt?url={cog_url}&algorithm=contours&increment=15&buffer=1")).await;
+    let r_right = get(&engine, &format!("/cog/tiles/WebMercatorQuad/8/42/90.mvt?url={cog_url}&algorithm=contours&increment=15&buffer=1")).await;
     let seam_ys = |body: &[u8], x_target: i32| -> Vec<i32> {
         parse_mvt_layers(body)[0]
             .features
