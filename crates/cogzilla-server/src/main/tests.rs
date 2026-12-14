@@ -538,3 +538,31 @@ fn bake_subcommand_parses_into_a_request() {
         .is_err()
     );
 }
+
+#[test]
+fn shutdown_bounds_running_blocking_work() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (started, running) = std::sync::mpsc::channel();
+    rt.spawn_blocking(move || {
+        started.send(()).unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+    });
+    running.recv().unwrap();
+    let start = std::time::Instant::now();
+    shutdown_runtime(rt);
+    assert!(start.elapsed() < BLOCKING_SHUTDOWN_GRACE + Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn only_second_signal_forces_exit() {
+    let signals = std::cell::Cell::new(0);
+    let mut exits = Vec::new();
+    force_exit_on_second_signal(
+        async || signals.set(signals.get() + 1),
+        |code| exits.push((signals.get(), code)),
+    )
+    .await;
+    assert_eq!(exits, [(2, 130)]);
+}

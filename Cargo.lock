@@ -1010,6 +1010,7 @@ dependencies = [
  "libdeflater",
  "mimalloc",
  "parqour",
+ "pin-project-lite",
  "reqwest",
  "serde_json",
  "tokio",

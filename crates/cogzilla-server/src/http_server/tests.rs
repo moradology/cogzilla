@@ -462,3 +462,77 @@ async fn stalled_response_drops_connection_and_releases_permit() {
     );
     assert_eq!(slots.available_permits(), 1);
 }
+
+#[tokio::test]
+async fn h2_watchdog_closes_stalled_connections_and_allows_progress() {
+    use http_body_util::{BodyExt, Empty};
+    use hyper::body::Bytes;
+
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let graceful = hyper_util::server::graceful::GracefulShutdown::new();
+    let limits = ServerLimits {
+        header_read_timeout: Duration::from_millis(500),
+        response_write_timeout: Duration::from_secs(1),
+        h2_keep_alive_interval: Duration::from_millis(100),
+        ..ServerLimits::default()
+    };
+    let connect = || {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(serve_connection(
+            server,
+            engine.clone(),
+            graceful.watcher(),
+            limits,
+            tokio::time::Instant::now() + limits.header_read_timeout,
+        ));
+        TokioIo::new(client)
+    };
+    let request = || {
+        hyper::Request::get("http://localhost/openapi.json")
+            .body(Empty::<Bytes>::new())
+            .unwrap()
+    };
+    let expected = crate::handle_bytes_request(engine.clone(), request().map(|_| Bytes::new()))
+        .await
+        .into_body();
+    assert!(expected.len() > 16 * 1024);
+
+    let h2 = async |window: u32| {
+        let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .initial_stream_window_size(window)
+            .handshake(connect())
+            .await
+            .unwrap();
+        let driver = tokio::spawn(conn);
+        let response = sender.send_request(request()).await.unwrap();
+        assert_eq!(response.status(), 200);
+        (response.into_body(), sender, driver)
+    };
+    let stalled = async |window| {
+        // Keep ACKing PINGs without releasing stream capacity.
+        let (body, sender, driver) = h2(window).await;
+        let start = tokio::time::Instant::now();
+        let _ = tokio::time::timeout(Duration::from_secs(2), driver)
+            .await
+            .expect("stalled connection stayed open")
+            .unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(900));
+        drop((body, sender));
+    };
+    tokio::join!(stalled(0), stalled(1));
+
+    let (mut body, _sender, _driver) = h2(16 * 1024).await;
+    let mut received = Vec::new();
+    while let Some(frame) = body.frame().await {
+        received.extend_from_slice(&frame.unwrap().into_data().unwrap());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(received == expected);
+
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(connect())
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let response = sender.send_request(request()).await.unwrap();
+    assert!(response.collect().await.unwrap().to_bytes() == expected);
+}

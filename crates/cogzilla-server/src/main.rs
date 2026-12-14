@@ -7,6 +7,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use cogzilla_server::{
@@ -222,6 +223,49 @@ fn format_print_config(
 /// platforms incurs zero physical RSS until pages are actually faulted in.
 const WORKER_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 
+const BLOCKING_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+fn shutdown_runtime(rt: tokio::runtime::Runtime) {
+    // Blocking work already in progress cannot be aborted by Tokio.
+    rt.shutdown_timeout(BLOCKING_SHUTDOWN_GRACE);
+}
+
+async fn force_exit_on_second_signal(mut next_signal: impl AsyncFnMut(), exit: impl FnOnce(i32)) {
+    next_signal().await;
+    next_signal().await;
+    exit(130);
+}
+
+fn install_force_exit() {
+    // Keep both listeners subscribed throughout the graceful drain.
+    #[cfg(unix)]
+    let next_signal = {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut interrupt), Ok(mut terminate)) = (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+        ) else {
+            tracing::warn!("could not install second-signal handler");
+            return;
+        };
+        async move || {
+            tokio::select! {
+                Some(()) = interrupt.recv() => {},
+                Some(()) = terminate.recv() => {},
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let next_signal = async || {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::spawn(force_exit_on_second_signal(next_signal, |code| {
+        std::process::exit(code)
+    }));
+}
+
 fn main() {
     alloc_tune::configure_mimalloc_defaults();
     let cores = std::thread::available_parallelism()
@@ -236,6 +280,7 @@ fn main() {
         .build()
         .expect("failed to build Tokio runtime");
     rt.block_on(async_main());
+    shutdown_runtime(rt);
 }
 
 async fn async_main() {
@@ -339,6 +384,7 @@ async fn async_main() {
     tracing::info!(bind = %args.bind, cache_mb = effective_cfg.cache_mb, "cogzilla-server listening");
     let open_url = format_open_url(args.bind);
     eprintln!("\n  Open {open_url} for a map with live demos.\n");
+    install_force_exit();
     if let Err(e) = serve(engine, args.bind).await {
         eprintln!("server error: {e}");
         std::process::exit(1);
