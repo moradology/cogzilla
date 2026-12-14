@@ -164,14 +164,19 @@ fn bbox_in_crs_projects_wgs84_polygon_to_web_mercator() {
 }
 
 #[test]
-fn bbox_in_crs_returns_none_for_single_point() {
+fn bbox_in_crs_returns_degenerate_bbox_for_single_point() {
     let (mask, _) = PolygonMask::from_geojson_in_crs(&json!({
         "type": "Point",
         "coordinates": [5.0, 10.0]
     }), None)
     .unwrap();
     let merc = cogzilla_proj::CrsModel::from_epsg(3857).unwrap();
-    assert!(mask.bbox_in_crs(&merc).is_none());
+    let proj_bbox = mask.bbox_in_crs(&merc).expect("point mask yields degenerate projected bbox");
+    let (x, y) = web_mercator_xy(5.0, 10.0);
+    assert!((proj_bbox[0] - x).abs() < 1e-4);
+    assert!((proj_bbox[1] - y).abs() < 1e-4);
+    assert!((proj_bbox[2] - x).abs() < 1e-4);
+    assert!((proj_bbox[3] - y).abs() < 1e-4);
 }
 
 #[test]
