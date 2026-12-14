@@ -279,7 +279,11 @@ fn import_attribute_schema_matches_oracle() {
     ];
     for (value_type, supported) in expected_supported_datatype {
         let encoded = Dictionary(Box::new(Int32), Box::new(value_type.clone()));
-        for dt in [&value_type, &encoded] {
+        for (dt, expect_ok) in [
+            (&value_type, supported),
+            // Dictionary-encoded Null values remain rejected (matching test_arrow_stream.py).
+            (&encoded, supported && value_type != Null),
+        ] {
             // No batches: rejection must happen during schema validation.
             let schema = Arc::new(Schema::new(vec![
                 Field::new("geometry", Binary, true),
@@ -287,7 +291,7 @@ fn import_attribute_schema_matches_oracle() {
             ]));
             let reader = RecordBatchIterator::new(std::iter::empty(), schema);
             let result = import_reader(reader, Some("zone_id"));
-            assert_eq!(result.is_ok(), supported, "{dt}: {result:?}");
+            assert_eq!(result.is_ok(), expect_ok, "{dt}: {result:?}");
             if let Err(err) = result {
                 assert!(
                     err.contains("zone_id") && err.contains(&value_type.to_string()),
@@ -382,10 +386,8 @@ fn import_string_and_null_attributes() {
         row(Some(b"last"), None, None),
     ];
     let keys = Int32Array::from(vec![Some(0), None, Some(0), Some(0)]);
-    assert_eq!(
-        import_attribute(dictionary(keys, Arc::new(NullArray::new(1)))).unwrap(),
-        expected
-    );
+    let err = import_attribute(dictionary(keys, Arc::new(NullArray::new(1)))).unwrap_err();
+    assert!(err.contains("unsupported value type"), "{err}");
     let batch = geometry_and_attribute(Arc::new(NullArray::new(4)));
     for attribute in [Some("attr"), None, Some("missing")] {
         assert_eq!(

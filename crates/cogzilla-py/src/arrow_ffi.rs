@@ -203,19 +203,19 @@ pub fn read_arrow_c_stream_wkb(
 }
 
 fn validate_attribute_data_type(dt: &DataType) -> Result<(), String> {
-    let value_type = match dt {
+    match dt {
         DataType::Dictionary(keys, values) => {
             if !keys.is_integer() {
                 return Err(format!("unsupported index type '{keys}'"));
             }
-            values.as_ref()
+            if values.is_integer() || values.is_string() {
+                Ok(())
+            } else {
+                Err(format!("unsupported value type '{values}'"))
+            }
         }
-        other => other,
-    };
-    if value_type.is_integer() || value_type.is_string() || *value_type == DataType::Null {
-        Ok(())
-    } else {
-        Err(format!("unsupported value type '{value_type}'"))
+        other if other.is_integer() || other.is_string() || *other == DataType::Null => Ok(()),
+        other => Err(format!("unsupported value type '{other}'")),
     }
 }
 
