@@ -365,7 +365,7 @@ pub use cogzilla_zarr::{
 pub use cogzilla_zonal::{
     BurnMerge, BurnMode, BurnedLabels, MAX_POLYGON_VERTICES, PolygonMask, PolygonMaskCrsExt,
     StatsOptions, ZonalError, ZonalErrorExt, burn_zones_to_grid, compute_f32_band_stats,
-    extract_geojson_crs, quantile_linear_type7_f32, zone_value_to_json,
+    extract_geojson_crs, percentile_key, quantile_linear_type7_f32, zone_value_to_json,
 };
 
 pub use crate::algorithms::{

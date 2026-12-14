@@ -638,6 +638,35 @@ def test_zonal_stats_exact_vs_non_exact_and_resample():
         cogzilla.zonal_stats(ds, tri, resample="bogus_mode")
 
 
+def test_zonal_stats_returns_requested_percentiles():
+    """Percentile selectors (`p95`, `P99.5`, `percentile_75`) reach the output table (#2821)."""
+    raw = _make_minimal_geotiff_bytes(16, 16, fill=50)
+    ds = cogzilla.open_cog(raw)
+    square = {
+        "type": "Feature",
+        "id": "sq",
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[2.0, 2.0], [14.0, 2.0], [14.0, 14.0], [2.0, 14.0], [2.0, 2.0]]],
+        },
+    }
+    row = cogzilla.zonal_stats(
+        ds, square, stats=["mean", "p50", "p95.0", "P99.5", "percentile_75"], max_size=16
+    ).to_dicts()[0]
+
+    assert set(row) == {
+        "id",
+        "mean",
+        "percentile_50",
+        "percentile_75",
+        "percentile_95",
+        "percentile_99.5",
+    }
+    for key in ("percentile_50", "percentile_75", "percentile_95", "percentile_99.5"):
+        assert row[key] == pytest.approx(50.0, abs=1e-9)
+
+
 def test_stub_covers_cogzilla_public_api_and_py_typed():
     """Verify every public attribute of cogzilla._cogzilla appears in _cogzilla.pyi."""
     import ast
