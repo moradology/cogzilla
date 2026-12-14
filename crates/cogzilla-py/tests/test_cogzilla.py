@@ -882,6 +882,49 @@ def test_rotated_sheared_geobox_to_cog_bytes_and_to_xarray():
     assert np.allclose(axis_da.coords["y"].values, [3.0, 1.0])
 
 
+def test_to_xarray_valid_mask_and_masked_reductions():
+    """Regression test for #2763: to_xarray() must expose validity and mask=True must apply it."""
+    xr = pytest.importorskip("xarray")
+
+    src = np.array([[0, 5, 0, 7], [1, 0, 3, 0], [0, 0, 9, 2], [4, 6, 0, 8]], dtype=np.uint8)[None]
+    gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 4.0, 4.0], crs="EPSG:4326", width=4, height=4)
+    full = cogzilla.RasterArray.from_numpy(src, gbox)
+
+    # All-valid: no valid_mask coordinate and both mask settings stay zero-copy.
+    for flag in (False, True):
+        da = full.to_xarray(mask=flag)
+        assert "valid_mask" not in da.coords
+        assert da.dtype == np.uint8
+        assert np.shares_memory(da.values, full.data)
+    assert "nodata" not in full.to_xarray().attrs
+
+    # Reading one pixel beyond the image on every side leaves a ring of invalid pixels.
+    ds = cogzilla.open_cog(full.to_cog_bytes(tile_size=16, overviews=False))
+    padded = cogzilla.GeoBox.from_bbox([-1.0, -1.0, 5.0, 5.0], crs="EPSG:4326", width=6, height=6)
+    arr = ds.read(padded, resample="nearest")
+    valid = np.zeros((6, 6), dtype=bool)
+    valid[1:5, 1:5] = True
+    oracle = np.ma.masked_array(np.zeros((1, 6, 6)), mask=~valid[None])
+    oracle[0, 1:5, 1:5] = src[0]
+
+    da = arr.to_xarray()
+    assert isinstance(da, xr.DataArray)
+    assert da.coords["valid_mask"].dims == ("y", "x")
+    assert da.coords["valid_mask"].dtype == np.bool_
+    assert np.array_equal(da.coords["valid_mask"].values, valid)
+    assert np.array_equal(da.coords["valid_mask"].values, arr.mask != 0)
+    assert np.shares_memory(da.values, arr.data)
+
+    masked = arr.to_xarray(mask=True)
+    assert masked.dims == ("band", "y", "x")
+    assert np.array_equal(np.isnan(masked.values[0]), ~valid)
+    assert np.array_equal(masked.values[0][valid], src[0].ravel())
+    assert int(masked.count()) == oracle.count() == 16
+    assert float(masked.sum()) == oracle.sum() == 45.0
+    assert float(masked.mean()) == oracle.mean()
+    assert masked.attrs == da.attrs
+
+
 def test_to_cog_bytes_rejects_non_multiple_of_16_tile_size():
     """Regression test for #1241: to_cog_bytes() must reject tile_size values that violate TIFF 6.0 §15."""
     gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 32.0, 32.0], crs="EPSG:4326", width=32, height=32)

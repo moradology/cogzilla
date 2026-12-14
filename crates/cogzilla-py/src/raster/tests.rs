@@ -110,3 +110,184 @@ fn cog_band_indices_match_one_based_range() {
         }
     }
 }
+
+fn meta_with_nodata(nodata: &[Option<f64>]) -> Vec<BandMeta> {
+    nodata
+        .iter()
+        .map(|&nodata| BandMeta {
+            nodata,
+            ..BandMeta::default()
+        })
+        .collect()
+}
+
+#[test]
+fn shared_nodata_requires_every_band_to_agree() {
+    // (per-band nodata, expected shared scalar)
+    let cases: [(&[Option<f64>], Option<f64>); 9] = [
+        (&[], None),
+        (&[None], None),
+        (&[Some(-9999.0)], Some(-9999.0)),
+        (&[Some(0.0), Some(0.0), Some(0.0)], Some(0.0)),
+        (&[Some(0.0), Some(-9999.0)], None),
+        (&[Some(0.0), None], None),
+        (&[None, Some(0.0)], None),
+        (&[Some(0.0), Some(0.0), Some(1.0)], None),
+        (&[Some(f64::NAN), Some(0.0)], None),
+    ];
+    for (nodata, expected) in cases {
+        assert_eq!(
+            shared_nodata(&meta_with_nodata(nodata)),
+            expected,
+            "{nodata:?}"
+        );
+    }
+    let nan = shared_nodata(&meta_with_nodata(&[Some(f64::NAN), Some(f64::NAN)]));
+    assert!(
+        nan.is_some_and(f64::is_nan),
+        "identical NaN sentinels agree"
+    );
+}
+
+#[test]
+fn nontrivial_valid_mask_matches_per_pixel_alpha() {
+    assert_eq!(nontrivial_valid_mask(&RasterMask::AllValid, 4), None);
+    // An alpha plane with no invalid pixel is trivial: no coordinate, zero-copy export kept.
+    assert_eq!(
+        nontrivial_valid_mask(&RasterMask::AlphaU8(vec![255, 255, 1, 255]), 4),
+        None
+    );
+    let alpha = vec![255u8, 0, 0, 255, 128, 0];
+    let oracle: Vec<bool> = alpha.iter().map(|&a| a > 0).collect();
+    assert_eq!(
+        nontrivial_valid_mask(&RasterMask::AlphaU8(alpha), 6),
+        Some(oracle)
+    );
+}
+
+fn u8_raster(values: Vec<u8>, mask: RasterMask, nodata: &[Option<f64>]) -> PyRasterArray {
+    let gbox = GeoBox::from_bbox([0.0, 0.0, 3.0, 2.0], CrsModel::WGS84, 3, 2).unwrap();
+    PyRasterArray::from_buffer(
+        RasterBuffer::try_new(
+            gbox,
+            RasterStorage::ContiguousChw {
+                bands: nodata.len(),
+                data: RasterPlanes::U8(values),
+            },
+            mask,
+            meta_with_nodata(nodata),
+        )
+        .unwrap(),
+    )
+}
+
+/// Regression test for #2763. Mask-backed rasters with zero-filled invalid pixels and
+/// per-band nodata cannot be built through the Python API, so the Rust-built rasters are
+/// checked against NumPy oracles in the embedded interpreter (needs `numpy` and `xarray`
+/// importable, e.g. via `PYTHONPATH`; skipped otherwise).
+#[test]
+fn to_xarray_exposes_validity_and_only_shared_nodata() {
+    Python::initialize();
+    Python::attach(|py| {
+        if py.import("numpy").is_err() || py.import("xarray").is_err() {
+            eprintln!(
+                "skipping to_xarray_exposes_validity_and_only_shared_nodata: numpy/xarray not importable"
+            );
+            return;
+        }
+        // Two bands over 2x3 pixels; zeros sit under both valid and invalid mask cells.
+        let values = vec![0u8, 5, 0, 7, 0, 9, 3, 0, 0, 4, 0, 6];
+        let alpha = vec![255u8, 255, 0, 0, 255, 128];
+        let locals = PyDict::new(py);
+        let put = |name: &str, arr: PyRasterArray| {
+            locals.set_item(name, Py::new(py, arr).unwrap()).unwrap();
+        };
+        put(
+            "masked",
+            u8_raster(
+                values.clone(),
+                RasterMask::AlphaU8(alpha.clone()),
+                &[None, None],
+            ),
+        );
+        put(
+            "all_valid",
+            u8_raster(values.clone(), RasterMask::AllValid, &[None, None]),
+        );
+        let nodata_cases: [(&str, &[Option<f64>]); 6] = [
+            ("nd_same", &[Some(-9999.0), Some(-9999.0)]),
+            ("nd_nan", &[Some(f64::NAN), Some(f64::NAN)]),
+            ("nd_differ", &[Some(0.0), Some(-9999.0)]),
+            ("nd_first_only", &[Some(0.0), None]),
+            ("nd_second_only", &[None, Some(0.0)]),
+            ("nd_none", &[None, None]),
+        ];
+        for (name, nodata) in nodata_cases {
+            put(
+                name,
+                u8_raster(values.clone(), RasterMask::AllValid, nodata),
+            );
+        }
+        locals.set_item("values", values).unwrap();
+        locals.set_item("alpha", alpha).unwrap();
+        let code = cr#"
+import numpy as np
+
+raw = np.frombuffer(values, dtype=np.uint8).reshape(2, 2, 3)
+valid = np.frombuffer(alpha, dtype=np.uint8).reshape(2, 3) != 0
+oracle = np.ma.masked_array(raw.astype(np.float64), mask=np.broadcast_to(~valid, raw.shape))
+assert (raw[:, valid] == 0).any() and (raw[:, ~valid] == 0).any()
+
+# Default export: raw samples untouched and zero-copy, validity alongside as a coordinate.
+da = masked.to_xarray()
+assert da.dtype == np.uint8 and np.array_equal(da.values, raw)
+assert np.shares_memory(da.values, masked.data)
+assert da.coords["valid_mask"].dims == ("y", "x")
+assert da.coords["valid_mask"].dtype == np.bool_
+assert np.array_equal(da.coords["valid_mask"].values, valid)
+assert "nodata" not in da.attrs and "band_nodata" not in da.coords
+
+# mask=True: invalid pixels are NaN, valid zeros stay 0, reductions match masked NumPy.
+m = masked.to_xarray(mask=True)
+assert np.array_equal(np.isnan(m.values), np.broadcast_to(~valid, raw.shape))
+assert np.array_equal(m.values[:, valid], raw[:, valid])
+assert np.array_equal(m.coords["valid_mask"].values, valid)
+assert int(m.count()) == oracle.count() == 8
+assert float(m.sum()) == oracle.sum() == 23.0
+assert float(m.mean()) == oracle.mean() == 2.875
+assert np.array_equal(m.count("band").values, oracle.count(axis=0))
+assert np.array_equal(m.sum(("y", "x")).values, oracle.sum(axis=(1, 2)))
+assert np.array_equal(m.mean(("y", "x")).values, oracle.mean(axis=(1, 2)))
+assert m.attrs["crs"] == da.attrs["crs"]
+# The unmasked export cannot tell the zeros apart.
+assert float(da.mean()) != oracle.mean()
+
+# All-valid rasters: no coordinate, and mask=True stays zero-copy.
+for flag in (False, True):
+    av = all_valid.to_xarray(mask=flag)
+    assert "valid_mask" not in av.coords
+    assert av.dtype == np.uint8 and np.shares_memory(av.values, all_valid.data)
+
+# Scalar nodata only when every band agrees.
+assert nd_same.to_xarray().attrs["nodata"] == -9999.0
+assert np.isnan(nd_nan.to_xarray().attrs["nodata"])
+for arr in (nd_same, nd_nan, nd_none):
+    assert "band_nodata" not in arr.to_xarray().coords
+assert "nodata" not in nd_none.to_xarray().attrs
+for arr, expected in (
+    (nd_differ, [0.0, -9999.0]),
+    (nd_first_only, [0.0, np.nan]),
+    (nd_second_only, [np.nan, 0.0]),
+):
+    het = arr.to_xarray()
+    assert "nodata" not in het.attrs and "_FillValue" not in het.attrs
+    assert het.coords["band_nodata"].dims == ("band",)
+    assert np.array_equal(het.coords["band_nodata"].values, expected, equal_nan=True)
+    assert np.shares_memory(het.values, arr.data)
+"#;
+        py.run(code, Some(&locals), None).unwrap_or_else(|e| {
+            e.print(py);
+            panic!("to_xarray oracle check failed: {e}")
+        });
+    });
+}
