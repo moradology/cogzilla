@@ -747,6 +747,42 @@ pub(crate) fn validate_modality_names<'a>(
     Ok(())
 }
 
+/// Reject manifests where one patch's outputs would overwrite another's: patch `a` writes
+/// `a.<modality>.*` and `a.mask.*`, so a patch with ID `a.mask` or `a.<modality>` collides
+/// with it (case-insensitively, for case-insensitive filesystems), as do repeated IDs.
+fn reject_output_name_collisions(
+    patches: &[ManifestPatch],
+    recipe: &DatasetRecipe,
+) -> Result<(), MlError> {
+    let mut ids = HashSet::new();
+    for p in patches {
+        if !ids.insert(p.patch_id.to_lowercase()) {
+            return Err(MlError::InvalidArgument(format!(
+                "duplicate patch_id {:?}: patch IDs must be unique (case-insensitive)",
+                p.patch_id
+            )));
+        }
+    }
+    let suffixes: Vec<&str> = recipe
+        .modalities
+        .iter()
+        .map(|m| m.name.as_str())
+        .chain(recipe.labels.is_some().then_some(LABEL_SUFFIX))
+        .collect();
+    for p in patches {
+        for suffix in &suffixes {
+            let derived = format!("{}.{suffix}", p.patch_id);
+            if ids.contains(&derived.to_lowercase()) {
+                return Err(MlError::InvalidArgument(format!(
+                    "patch_id {derived:?} collides with the {suffix:?} output of patch {:?}",
+                    p.patch_id
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Write a single [`EvaluatedPatch`] into a [`TarWriter`] as WebDataset entries.
 pub fn write_patch_to_tar<W: Write>(
     tw: &mut TarWriter<W>,
@@ -976,6 +1012,7 @@ impl<S: CogBlockStore + ByteStore + Clone + 'static> ChipRuntime<S> {
         cfg: &ChipConfig,
     ) -> Result<(Self, Vec<ManifestPatch>), MlError> {
         validate_modality_names(cfg.recipe.modalities.iter().map(|m| m.name.as_str()))?;
+        reject_output_name_collisions(patches, &cfg.recipe)?;
         let ordered =
             select_and_order_patches(patches, cfg.seed, cfg.shuffle, cfg.shard.as_deref())?;
         for p in &ordered {
@@ -992,11 +1029,15 @@ impl<S: CogBlockStore + ByteStore + Clone + 'static> ChipRuntime<S> {
         Ok((rt, ordered))
     }
 
+    /// Evaluate `patches` in order, keeping up to `lookahead` results queued but never more
+    /// than `concurrency` evaluations in flight.
     fn eval_stream(
         &self,
         patches: Vec<ManifestPatch>,
-        buffered: usize,
+        lookahead: usize,
+        concurrency: usize,
     ) -> impl futures_util::Stream<Item = (String, Result<Option<EvaluatedPatch>, MlError>)> {
+        let permits = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
         let ctx_s = self.ctx.clone();
         let zc_s = self.zarr_caches.clone();
         let mc_s = self.mosaic_catalogs.clone();
@@ -1010,7 +1051,12 @@ impl<S: CogBlockStore + ByteStore + Clone + 'static> ChipRuntime<S> {
             let rec_c = rec_s.clone();
             let lbl_c = lbl_s.clone();
             let pid = patch.patch_id.clone();
+            let permits = permits.clone();
             async move {
+                let _permit = permits
+                    .acquire_owned()
+                    .await
+                    .expect("semaphore never closed");
                 let res = evaluate_patch_inner(
                     ctx_c,
                     zc,
@@ -1024,7 +1070,7 @@ impl<S: CogBlockStore + ByteStore + Clone + 'static> ChipRuntime<S> {
                 (pid, res)
             }
         }))
-        .buffered(buffered)
+        .buffered(lookahead.max(concurrency).max(1))
     }
 }
 
@@ -1185,7 +1231,7 @@ where
                 let mut failed_ids: Vec<String> = Vec::new();
                 let mut newly_emitted_in_shard = 0usize;
 
-                let mut st = rt.eval_stream(pending, concurrency);
+                let mut st = rt.eval_stream(pending, concurrency, concurrency);
 
                 while let Some((patch_id, res)) = st.next().await {
                     summary.patches_processed += 1;
@@ -1264,7 +1310,7 @@ where
 
             // Stream directory outputs incrementally so peak RAM stays O(concurrency) instead of
             // buffering every pending patch in memory.
-            let mut st = rt.eval_stream(todo, concurrency);
+            let mut st = rt.eval_stream(todo, concurrency, concurrency);
 
             while let Some((patch_id, res)) = st.next().await {
                 summary.patches_processed += 1;
@@ -1504,13 +1550,14 @@ where
     W: Write,
 {
     let (rt, ordered) = ChipRuntime::prepare(store, patches, cfg).await?;
-    let prefetch = cfg.prefetch.max(1).min(cfg.concurrency.max(1) * 4);
+    let concurrency = cfg.concurrency.max(1);
+    let prefetch = cfg.prefetch.max(1).min(concurrency * 4);
 
     let mut tw = TarWriter::new(writer);
     let mut summary = ChipSummary::default();
 
     // Bounded ordered lookahead stream preserves deterministic patch order while overlapping fetches.
-    let mut st = rt.eval_stream(ordered, prefetch);
+    let mut st = rt.eval_stream(ordered, prefetch, concurrency);
 
     while let Some((patch_id, res)) = st.next().await {
         summary.patches_processed += 1;

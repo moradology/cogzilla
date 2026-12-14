@@ -844,3 +844,122 @@ async fn reserved_and_duplicate_modality_names_rejected_before_writing() {
         );
     }
 }
+
+/// Delegates to a memory store, recording the most fetches ever in flight at once.
+#[derive(Clone)]
+struct HighWaterStore {
+    inner: cogzilla_tiler::MemoryByteStore,
+    active: Arc<std::sync::atomic::AtomicUsize>,
+    peak: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl HighWaterStore {
+    async fn track<T>(&self, fut: impl Future<Output = T>) -> T {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = self.active.fetch_add(1, SeqCst) + 1;
+        self.peak.fetch_max(now, SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let out = fut.await;
+        self.active.fetch_sub(1, SeqCst);
+        out
+    }
+}
+
+impl ByteStore for HighWaterStore {
+    async fn get_range(
+        &self,
+        uri: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<cogzilla_tiler::RangeResponse, cogzilla_tiler::IoError> {
+        self.track(self.inner.get_range(uri, offset, len)).await
+    }
+
+    async fn get_suffix(
+        &self,
+        uri: &str,
+        suffix_len: u64,
+    ) -> Result<Option<cogzilla_tiler::RangeResponse>, cogzilla_tiler::IoError> {
+        self.track(self.inner.get_suffix(uri, suffix_len)).await
+    }
+
+    async fn get_size(&self, uri: &str) -> Result<Option<u64>, cogzilla_tiler::IoError> {
+        self.track(self.inner.get_size(uri)).await
+    }
+
+    async fn get_bytes_capped(
+        &self,
+        uri: &str,
+        max_bytes: usize,
+    ) -> Result<bytes::Bytes, cogzilla_tiler::IoError> {
+        self.track(self.inner.get_bytes_capped(uri, max_bytes))
+            .await
+    }
+}
+
+impl CogBlockStore for HighWaterStore {}
+
+#[tokio::test]
+async fn run_pipe_never_exceeds_concurrency_even_with_deeper_prefetch() {
+    let patch = dummy_patch("p");
+    let cog = encode_modality_geotiff(&patch, &dummy_modality("image", 1, 4, 4)).unwrap();
+    let patches: Vec<_> = (0..16).map(|i| dummy_patch(&format!("p{i}"))).collect();
+    for concurrency in [1, 2] {
+        let store = HighWaterStore {
+            inner: cogzilla_tiler::MemoryByteStore::new(),
+            active: Arc::default(),
+            peak: Arc::default(),
+        };
+        let uri = format!("mem://hw-{concurrency}.tif");
+        store.inner.insert(&uri, cog.to_vec());
+        let cfg = ChipConfig {
+            recipe: single_cog_recipe(&uri),
+            format: ChipFormat::WebDatasetTar,
+            concurrency,
+            prefetch: 32,
+            ..ChipConfig::default()
+        };
+        let summary = run_pipe_with_store(store.clone(), &patches, &cfg, Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(summary.patches_emitted, 16);
+        let peak = store.peak.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            (1..=concurrency).contains(&peak),
+            "{peak} fetches in flight with --concurrency {concurrency}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn patch_ids_that_collide_with_another_patch_outputs_are_rejected() {
+    use cogzilla_tiler::MemoryByteStore;
+
+    let mut labelled = single_cog_recipe("mem://missing.tif");
+    labelled.labels = Some(serde_json::from_value(json!({"uri": "mem://labels.geojson"})).unwrap());
+    let cases = [
+        (single_cog_recipe("mem://missing.tif"), ["a", "a.image"]),
+        (single_cog_recipe("mem://missing.tif"), ["a", "A"]),
+        (labelled, ["a", "a.MASK"]),
+    ];
+    for (recipe, ids) in cases {
+        for format in [ChipFormat::WebDatasetTar, ChipFormat::GeoTiffDir] {
+            let tmp = TestTempDir::new("pid_collide");
+            let cfg = ChipConfig {
+                recipe: recipe.clone(),
+                format,
+                out_dir: tmp.path().to_path_buf(),
+                ..ChipConfig::default()
+            };
+            let patches = ids.map(dummy_patch);
+            let err = run_chip_with_store(MemoryByteStore::new(), &patches, &cfg)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("patch_id"), "{ids:?}: {err}");
+            assert!(
+                sorted_entry_names(tmp.path()).is_empty(),
+                "{ids:?} wrote files"
+            );
+        }
+    }
+}

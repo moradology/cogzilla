@@ -935,21 +935,30 @@ mod dotted_patch_ids {
     use crate::tensor::{TarWriter, TensorEntry, encode_safetensors, f32_slice_to_le_bytes};
 
     /// Sorted `(patch_id, x origin, pixel value)` per loaded patch, or the load error.
-    type Loaded = Result<Vec<(String, f64, f32)>, String>;
+    pub(super) type Loaded = Result<Vec<(String, f64, f32)>, String>;
 
     /// 2x2 one-band tensor filled with `value`; `embedded_x` adds embedded georeferencing.
     fn tensor(value: f32, embedded_x: Option<f64>) -> Vec<u8> {
+        tensor_with(value, 1, embedded_x)
+    }
+
+    /// `channels`-band 2x2 tensor filled with `value`, without embedded georeferencing.
+    pub(super) fn tensor_c(value: f32, channels: usize) -> Vec<u8> {
+        tensor_with(value, channels, None)
+    }
+
+    fn tensor_with(value: f32, channels: usize, embedded_x: Option<f64>) -> Vec<u8> {
         let mut meta = BTreeMap::new();
         if let Some(x) = embedded_x {
             meta.insert("crs".into(), "EPSG:3857".into());
             meta.insert("affine".into(), json!(affine_at(x)).to_string());
         }
-        let raw = f32_slice_to_le_bytes(&[value; 4]);
+        let raw = f32_slice_to_le_bytes(&vec![value; 4 * channels]);
         encode_safetensors(
             &[TensorEntry {
                 name: "data",
                 dtype: SafeTensorDtype::F32,
-                shape: &[1, 2, 2],
+                shape: &[channels, 2, 2],
                 data: &raw,
             }],
             &meta,
@@ -969,7 +978,7 @@ mod dotted_patch_ids {
     }
 
     /// Sidecar as `cogzilla-ml chip` writes it: georeferencing plus the modality list.
-    fn chip_sidecar(x: f64, modalities: &[&str], has_label: bool) -> Vec<u8> {
+    pub(super) fn chip_sidecar(x: f64, modalities: &[&str], has_label: bool) -> Vec<u8> {
         let mods: Vec<Value> = modalities.iter().map(|m| json!({"name": m})).collect();
         json!({"epsg": 3857, "affine": affine_at(x), "modalities": mods, "has_label": has_label})
             .to_string()
@@ -978,7 +987,11 @@ mod dotted_patch_ids {
 
     /// Load `files` from a directory and from a TAR, returning sorted
     /// `(patch_id, x origin, pixel value)` per loaded patch for each.
-    fn load_both(case: &str, files: &[(&str, Vec<u8>)], modality: Option<&str>) -> [Loaded; 2] {
+    pub(super) fn load_both(
+        case: &str,
+        files: &[(&str, Vec<u8>)],
+        modality: Option<&str>,
+    ) -> [Loaded; 2] {
         let root = std::env::temp_dir().join(format!(
             "cogzilla_ml_test_stitch_dotted_{case}_{}",
             std::process::id()
@@ -1020,6 +1033,16 @@ mod dotted_patch_ids {
         }
     }
 
+    fn expect_mixed(got: [Loaded; 2], modality: &str) {
+        for (source, got) in ["directory", "tar"].into_iter().zip(got) {
+            let err = got.expect_err(source);
+            assert!(
+                err.contains("--modality") && err.contains(modality),
+                "{source} input: {err}"
+            );
+        }
+    }
+
     fn expect_ambiguous(got: [Loaded; 2], stem: &str) {
         for (source, got) in ["directory", "tar"].into_iter().zip(got) {
             let err = got.expect_err(source);
@@ -1054,16 +1077,8 @@ mod dotted_patch_ids {
         for (case, make_sidecar) in [("plain", plain), ("chip", chip_sidecar)] {
             let files = issue_files(make_sidecar);
 
-            // No filter: every prediction tensor, never the label mask.
-            expect(
-                load_both(case, &files, None),
-                &[
-                    ("field", 0.0, 1.0),
-                    ("field.2025", 2.0, 2.0),
-                    ("field.2025", 2.0, 4.0),
-                    ("site.a.2025", 4.0, 3.0),
-                ],
-            );
+            // No filter: the unsuffixed tensors and `s2` are different modalities.
+            expect_mixed(load_both(case, &files, None), "s2");
             // `s2` is the modality of `field.2025`, not of `field`.
             expect(
                 load_both(case, &files, Some("s2")),
@@ -1242,5 +1257,115 @@ mod dotted_patch_ids {
         let mut filtered = Vec::new();
         load_patches_from_tar_bytes(&tar, None, Some("v1/field"), &mut filtered).unwrap();
         assert!(filtered.is_empty());
+    }
+}
+
+mod modality_selection {
+    use super::dotted_patch_ids::{chip_sidecar, load_both, tensor_c};
+    use super::*;
+
+    #[test]
+    fn unfiltered_multi_modality_input_is_rejected_not_blended() {
+        // Equal channel counts would blend silently; unequal ones used to fail on channels.
+        for (case, s2_channels) in [("equal", 1), ("unequal", 3)] {
+            // `image` is the primary: unsuffixed in a directory, absent here.
+            let files = vec![
+                ("a.json", chip_sidecar(0.0, &["image", "s1", "s2"], false)),
+                ("a.s1.safetensors", tensor_c(1.0, 1)),
+                ("a.s2.safetensors", tensor_c(2.0, s2_channels)),
+            ];
+            for (source, got) in ["directory", "tar"].into_iter().zip(load_both(
+                &format!("mixed_{case}"),
+                &files,
+                None,
+            )) {
+                let err = got.expect_err(source);
+                assert!(
+                    err.contains("--modality") && err.contains("s1, s2"),
+                    "{source} {case}: {err}"
+                );
+            }
+            for (pick, value) in [("s1", 1.0), ("s2", 2.0)] {
+                for got in load_both(&format!("pick_{case}_{pick}"), &files, Some(pick)) {
+                    assert_eq!(got, Ok(vec![("a".to_string(), 0.0, value)]));
+                }
+            }
+        }
+
+        // Directory `chip` output: unsuffixed primary beside a suffixed secondary.
+        let files = vec![
+            ("a.json", chip_sidecar(0.0, &["s1", "s2"], false)),
+            ("a.safetensors", tensor_c(1.0, 1)),
+            ("a.s2.safetensors", tensor_c(2.0, 1)),
+        ];
+        let [dir, _] = load_both("mixed_primary", &files, None);
+        let err = dir.unwrap_err();
+        assert!(err.contains("--modality") && err.contains("s2"), "{err}");
+        // ...and `--modality <primary>` selects the unsuffixed tensor.
+        let [dir, _] = load_both("pick_primary", &files, Some("s1"));
+        assert_eq!(dir, Ok(vec![("a".to_string(), 0.0, 1.0)]));
+    }
+
+    #[test]
+    fn unfiltered_single_modality_input_still_loads() {
+        let files = vec![
+            ("a.json", chip_sidecar(0.0, &["pred"], false)),
+            ("a.pred.safetensors", tensor_c(1.0, 1)),
+            ("b.json", chip_sidecar(2.0, &["pred"], true)),
+            ("b.pred.safetensors", tensor_c(2.0, 1)),
+            ("b.mask.safetensors", tensor_c(9.0, 1)),
+        ];
+        let [_, tar] = load_both("single_suffixed", &files, None);
+        assert_eq!(
+            tar,
+            Ok(vec![
+                ("a".to_string(), 0.0, 1.0),
+                ("b".to_string(), 2.0, 2.0)
+            ])
+        );
+        let files = vec![
+            ("a.json", chip_sidecar(0.0, &["pred"], false)),
+            ("a.safetensors", tensor_c(1.0, 1)),
+            ("b.json", chip_sidecar(2.0, &["pred"], false)),
+            ("b.safetensors", tensor_c(2.0, 1)),
+        ];
+        for got in load_both("single_plain", &files, None) {
+            assert_eq!(
+                got,
+                Ok(vec![
+                    ("a".to_string(), 0.0, 1.0),
+                    ("b".to_string(), 2.0, 2.0)
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn single_file_resolves_patch_sidecar_like_directory_mode() {
+        let root = std::env::temp_dir().join(format!(
+            "cogzilla_ml_test_stitch_single_file_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for (stem, pid, x) in [("a.pred", "a", 4.0), ("tile.1.pred", "tile.1", 6.0)] {
+            std::fs::write(
+                root.join(format!("{pid}.json")),
+                json!({"epsg": 3857, "affine": [1.0, 0.0, x, 0.0, -1.0, 2.0]}).to_string(),
+            )
+            .unwrap();
+            let file = root.join(format!("{stem}.safetensors"));
+            std::fs::write(&file, tensor_c(1.0, 1)).unwrap();
+            let single = load_stitch_patches(&file, None, None).unwrap();
+            assert_eq!(single.len(), 1);
+            assert_eq!((single[0].patch_id.as_str(), single[0].affine[2]), (pid, x));
+            let dir = load_stitch_patches(&root, None, Some("pred")).unwrap();
+            let same = dir.iter().find(|p| p.patch_id == pid).unwrap();
+            assert_eq!(
+                (same.affine, &same.data),
+                (single[0].affine, &single[0].data)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
