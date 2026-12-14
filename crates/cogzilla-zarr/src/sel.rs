@@ -738,14 +738,27 @@ pub fn resolve_sel_indices(
     Ok(indices)
 }
 
-/// Resolve an inclusive range selector (`start..end`, `start..`, or `..end`) into matching
-/// `(slice_index, raw_coordinate_value)` pairs for temporal reductions.
-pub fn resolve_sel_range_indices(
+fn numeric_bound(s: &str, spec: &SelDimSpec) -> Result<f64, ZarrError> {
+    let parsed = s.parse::<f64>().map_err(|_| ZarrError::InvalidSel {
+        detail: format!(
+            "cannot parse range bound {s:?} as number for dimension {:?}",
+            spec.dim
+        ),
+    })?;
+    if !parsed.is_finite() {
+        return Err(ZarrError::InvalidSel {
+            detail: format!("non-finite range bound {s:?} for dimension {:?}", spec.dim),
+        });
+    }
+    Ok(parsed)
+}
+
+fn range_bounds<T: PartialOrd>(
     spec: &SelDimSpec,
-    coords: &[f64],
-    cf_time: Option<&CfTimeUnits>,
-) -> Result<Vec<(usize, f64)>, ZarrError> {
-    if coords.is_empty() {
+    empty: bool,
+    parse: impl Fn(&str) -> Result<T, ZarrError>,
+) -> Result<(Option<T>, Option<T>), ZarrError> {
+    if empty {
         return Err(ZarrError::InvalidSel {
             detail: format!("coordinate array for dimension {:?} is empty", spec.dim),
         });
@@ -788,40 +801,9 @@ pub fn resolve_sel_range_indices(
         });
     }
 
-    let parse_bound = |s: &str| -> Result<f64, ZarrError> {
-        match cf_time {
-            Some(cf) => cf.encode_iso(s),
-            None => {
-                let parsed = s.parse::<f64>().map_err(|_| ZarrError::InvalidSel {
-                    detail: format!(
-                        "cannot parse range bound {s:?} as number for dimension {:?}",
-                        spec.dim
-                    ),
-                })?;
-                if !parsed.is_finite() {
-                    return Err(ZarrError::InvalidSel {
-                        detail: format!(
-                            "non-finite range bound {s:?} for dimension {:?}",
-                            spec.dim
-                        ),
-                    });
-                }
-                Ok(parsed)
-            }
-        }
-    };
-
-    let lo = if start_s.is_empty() {
-        f64::NEG_INFINITY
-    } else {
-        parse_bound(start_s)?
-    };
-    let hi = if end_s.is_empty() {
-        f64::INFINITY
-    } else {
-        parse_bound(end_s)?
-    };
-    if lo > hi {
+    let lo = (!start_s.is_empty()).then(|| parse(start_s)).transpose()?;
+    let hi = (!end_s.is_empty()).then(|| parse(end_s)).transpose()?;
+    if matches!((&lo, &hi), (Some(l), Some(h)) if l > h) {
         return Err(ZarrError::InvalidSel {
             detail: format!(
                 "range start {start_s:?} must be <= end {end_s:?} on dimension {:?}",
@@ -830,6 +812,146 @@ pub fn resolve_sel_range_indices(
         });
     }
 
+    Ok((lo, hi))
+}
+
+// Compare normalized decimal magnitudes by decimal point position, then significant
+// digits. This also orders reversed fractional bounds within the same integer gap.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum DecimalBound {
+    Negative(std::cmp::Reverse<(i128, String)>),
+    Zero,
+    Positive((i128, String)),
+}
+
+impl DecimalBound {
+    fn parse(s: &str, spec: &SelDimSpec) -> Result<Self, ZarrError> {
+        // Use the same finite-number grammar as floating axes, but never use the
+        // rounded result for ordering or membership.
+        numeric_bound(s, spec)?;
+        let unsigned = s.strip_prefix(['-', '+']).unwrap_or(s);
+        let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+        let exponent = exponent
+            .parse::<i128>()
+            .map_err(|_| ZarrError::InvalidSel {
+                detail: format!("range exponent out of bounds in {s:?}"),
+            })?;
+        let point = mantissa.find('.').unwrap_or(mantissa.len());
+        let digits = mantissa.replace('.', "");
+        let significant = digits.trim_start_matches('0');
+        if significant.is_empty() {
+            return Ok(Self::Zero);
+        }
+        let leading = digits.len() - significant.len();
+        let position = exponent
+            .checked_add(point as i128 - leading as i128)
+            .ok_or_else(|| ZarrError::InvalidSel {
+                detail: format!("range exponent out of bounds in {s:?}"),
+            })?;
+        let magnitude = (position, significant.trim_end_matches('0').to_owned());
+        Ok(if s.starts_with('-') {
+            Self::Negative(std::cmp::Reverse(magnitude))
+        } else {
+            Self::Positive(magnitude)
+        })
+    }
+
+    // Round lower bounds up and upper bounds down. Any magnitude with more
+    // than 20 whole digits is strictly outside every signed or unsigned 64-bit axis.
+    fn integer_limit(&self, lower: bool) -> i128 {
+        let (negative, (position, digits)) = match self {
+            Self::Zero => return 0,
+            Self::Negative(std::cmp::Reverse(n)) => (true, n),
+            Self::Positive(n) => (false, n),
+        };
+        let whole = (*position).clamp(0, 21) as usize;
+        let mut magnitude = digits
+            .bytes()
+            .chain(std::iter::repeat(b'0'))
+            .take(whole)
+            .fold(0_i128, |n, d| n * 10 + i128::from(d - b'0'));
+        if digits.len() > whole && lower != negative {
+            magnitude += 1;
+        }
+        if negative { -magnitude } else { magnitude }
+    }
+}
+
+/// Resolve an inclusive temporal range, preserving raw integer precision until
+/// the selected values are returned. Decoded CF times use the floating resolver.
+pub fn resolve_sel_range_indices_values(
+    spec: &SelDimSpec,
+    coords: &CoordValues,
+    cf_time: Option<&CfTimeUnits>,
+) -> Result<Vec<(usize, f64)>, ZarrError> {
+    match coords {
+        CoordValues::Numeric(v) => resolve_sel_range_indices(spec, v, cf_time),
+        CoordValues::String(_) => Err(ZarrError::InvalidSel {
+            detail: format!(
+                "range '..' is not supported on string coordinate {:?}",
+                spec.dim
+            ),
+        }),
+        _ if cf_time.is_some() => {
+            resolve_sel_range_indices(spec, &coords.to_f64_vec().unwrap_or_default(), cf_time)
+        }
+        CoordValues::Int64(v) => integer_range(spec, v.iter().map(|&n| Some(i128::from(n)))),
+        CoordValues::Uint64(v) => integer_range(spec, v.iter().map(|&n| Some(i128::from(n)))),
+        CoordValues::MaskedInteger(v) => integer_range(spec, v.iter().copied()),
+    }
+}
+
+fn integer_range(
+    spec: &SelDimSpec,
+    coords: impl ExactSizeIterator<Item = Option<i128>>,
+) -> Result<Vec<(usize, f64)>, ZarrError> {
+    let (start, end) = range_bounds(spec, coords.len() == 0, |s| DecimalBound::parse(s, spec))?;
+    let lo = start.map_or(i128::MIN, |v| v.integer_limit(true));
+    let hi = end.map_or(i128::MAX, |v| v.integer_limit(false));
+    let mut matched = Vec::new();
+    let mut min = i128::MAX;
+    let mut max = i128::MIN;
+    for (i, value) in coords.enumerate() {
+        let Some(n) = value else { continue };
+        min = min.min(n);
+        max = max.max(n);
+        if (lo..=hi).contains(&n) {
+            matched.push((i, n as f64));
+        }
+    }
+    if matched.is_empty() {
+        return Err(ZarrError::SelOutOfRange {
+            dim: spec.dim.clone(),
+            requested: spec.values[0].clone(),
+            min: if min > max {
+                "inf".into()
+            } else {
+                min.to_string()
+            },
+            max: if min > max {
+                "-inf".into()
+            } else {
+                max.to_string()
+            },
+        });
+    }
+    Ok(matched)
+}
+
+/// Resolve an inclusive range selector (`start..end`, `start..`, or `..end`) into matching
+/// `(slice_index, raw_coordinate_value)` pairs for temporal reductions.
+pub fn resolve_sel_range_indices(
+    spec: &SelDimSpec,
+    coords: &[f64],
+    cf_time: Option<&CfTimeUnits>,
+) -> Result<Vec<(usize, f64)>, ZarrError> {
+    let (lo, hi) = range_bounds(spec, coords.is_empty(), |s| match cf_time {
+        Some(cf) => cf.encode_iso(s),
+        None => numeric_bound(s, spec),
+    })?;
+    let lo = lo.unwrap_or(f64::NEG_INFINITY);
+    let hi = hi.unwrap_or(f64::INFINITY);
+    let raw = &spec.values[0];
     let c_min = coords.iter().copied().fold(f64::INFINITY, f64::min);
     let c_max = coords.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let fmt_bound = |v: f64| match cf_time {

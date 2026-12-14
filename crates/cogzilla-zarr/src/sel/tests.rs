@@ -968,3 +968,147 @@ fn iso_parse_fraction_offset_and_negative_year() {
     assert!(parse_iso_datetime("2000-01-01T00:00:60").is_err());
     assert!(parse_iso_datetime("2000-01-01T").is_err());
 }
+
+#[test]
+fn integer_ranges_match_scaled_i128_oracle_2755() {
+    const B: i128 = 1 << 53;
+    const NS: i128 = 1_700_000_000_000_000_000;
+    const U: i128 = 1 << 63;
+    const MAX: i128 = u64::MAX as i128;
+
+    // The oracle compares twice each label with independent half-unit endpoints.
+    // Open ends use sentinels beyond all possible coordinates.
+    let mut cases = vec![
+        ("9007199254740992.5..".into(), 2 * B + 1, i128::MAX),
+        ("..9007199254740992.5".into(), i128::MIN, 2 * B + 1),
+        (
+            "9.007199254740993e15..90071992547409940E-1".into(),
+            2 * B + 2,
+            2 * B + 4,
+        ),
+        (
+            "-9007199254740993.5..-9007199254740992.5".into(),
+            -2 * B - 3,
+            -2 * B - 1,
+        ),
+        (
+            "9223372036854775808.5..18446744073709551614.5".into(),
+            2 * U + 1,
+            2 * MAX - 1,
+        ),
+        ("-1e100..1e100".into(), i128::MIN, i128::MAX),
+        ("1e-400..".into(), 1, i128::MAX),
+        ("..-1e-400".into(), i128::MIN, -1),
+        ("..-9223372036854775808.5".into(), i128::MIN, -2 * U - 1),
+        ("18446744073709551616..".into(), 2 * MAX + 2, i128::MAX),
+        (
+            "9007199254740992.5..9007199254740992.5".into(),
+            2 * B + 1,
+            2 * B + 1,
+        ),
+    ];
+    for n in [-U, -B - 1, 0, B, B + 1, B + 2, NS, U - 1, U + 1, MAX] {
+        cases.push((format!("{n}..{n}"), 2 * n, 2 * n));
+        cases.push((format!("{n}.."), 2 * n, i128::MAX));
+        cases.push((format!("..{n}"), i128::MIN, 2 * n));
+    }
+    for mut axis in [
+        vec![
+            -U,
+            -U + 1,
+            -B - 2,
+            -B - 1,
+            -B,
+            0,
+            B,
+            B + 1,
+            B + 2,
+            NS,
+            NS + 1,
+            U - 1,
+        ],
+        vec![
+            0,
+            B,
+            B + 1,
+            B + 2,
+            NS,
+            NS + 1,
+            U,
+            U + 1,
+            U + 2,
+            MAX - 1,
+            MAX,
+        ],
+    ] {
+        let signed = axis[0] < 0;
+        for _ in 0..2 {
+            let native = if signed {
+                CoordValues::Int64(axis.iter().map(|&n| i64::try_from(n).unwrap()).collect())
+            } else {
+                CoordValues::Uint64(axis.iter().map(|&n| u64::try_from(n).unwrap()).collect())
+            };
+            let labels: Vec<_> = axis.iter().copied().map(Some).collect();
+            let mut masked = labels.clone();
+            masked[1] = None;
+            masked[4] = None;
+            for (coords, oracle) in [
+                (native, labels),
+                (CoordValues::MaskedInteger(masked.clone()), masked),
+            ] {
+                for (raw, lo, hi) in &cases {
+                    let spec = parse_sel_params(&[format!("time={raw}")]).unwrap();
+                    let expected: Vec<_> = oracle
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, n)| {
+                            let n = (*n)?;
+                            (*lo <= 2 * n && 2 * n <= *hi).then_some((i, n as f64))
+                        })
+                        .collect();
+                    let got = resolve_sel_range_indices_values(&spec[0], &coords, None);
+                    if expected.is_empty() {
+                        assert!(
+                            matches!(got, Err(ZarrError::SelOutOfRange { .. })),
+                            "{raw}: {got:?}"
+                        );
+                    } else {
+                        assert_eq!(got.unwrap(), expected, "{raw} on {coords:?}");
+                    }
+                }
+            }
+            axis.reverse();
+        }
+    }
+}
+
+#[test]
+fn integer_range_validation_and_cf_parity_2755() {
+    let coords = CoordValues::Int64(vec![3, 2, 1]);
+    for raw in [
+        "..",
+        "9007199254740993..9007199254740992",
+        "1.02..1.01",
+        "-1.01..-1.02",
+        "NaN..",
+        "..inf",
+        "nearest::1..2",
+    ] {
+        let spec = parse_sel_params(&[format!("time={raw}")]).unwrap();
+        assert!(
+            matches!(
+                resolve_sel_range_indices_values(&spec[0], &coords, None),
+                Err(ZarrError::InvalidSel { .. })
+            ),
+            "{raw}"
+        );
+    }
+    let cf = CfTimeUnits::from_meta(&time_meta("days since 2024-01-01", None))
+        .unwrap()
+        .unwrap();
+    let spec = parse_sel_params(&["time=2024-01-02..2024-01-03".into()]).unwrap();
+    assert_eq!(
+        resolve_sel_range_indices_values(&spec[0], &coords, Some(&cf)).unwrap(),
+        vec![(1, 2.), (2, 1.)]
+    );
+}
