@@ -717,6 +717,7 @@ fn decode_bytes_to_i64(
 struct MosaicLayout {
     epsg: u16,
     channels: usize,
+    samples: usize,
     res_x: f64,
     res_y: f64,
     origin_x: f64,
@@ -726,6 +727,33 @@ struct MosaicLayout {
     bbox: [f64; 4],
     /// `(off_x, off_y)` in mosaic pixels for each patch.
     offsets: Vec<(usize, usize)>,
+}
+
+const DEFAULT_MAX_WORKING_BYTES: u64 = 16 << 30;
+
+impl MosaicLayout {
+    // Widen before multiplying so even a usize-sized sample count can be priced.
+    fn grid_bytes(&self, blend: BlendMode) -> u128 {
+        let samples = self.samples as u128;
+        match blend {
+            BlendMode::Hann => samples * 20,
+            BlendMode::CenterCrop => {
+                let pixels = u128::from(self.width) * u128::from(self.height);
+                pixels * 32
+            }
+        }
+    }
+
+    fn check_budget(&self, bytes: u128, max_working_bytes: u64) -> Result<(), MlError> {
+        let limit = max_working_bytes.min(isize::MAX as u64);
+        if bytes > u128::from(limit) {
+            return Err(MlError::InvalidArgument(format!(
+                "stitched mosaic ({}x{}x{}) needs an estimated {bytes} working bytes, exceeding the memory budget of {limit} bytes (--max-memory-mb)",
+                self.width, self.height, self.channels
+            )));
+        }
+        Ok(())
+    }
 }
 
 fn validate_stitch_patch(p: &StitchPatch) -> Result<(), MlError> {
@@ -891,6 +919,14 @@ fn compute_mosaic_layout(patches: &[StitchPatch]) -> Result<MosaicLayout, MlErro
     }
     let width = width_f as u32;
     let height = height_f as u32;
+    let samples = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(channels))
+        .ok_or_else(|| {
+            MlError::InvalidArgument(format!(
+                "stitched mosaic sample count overflows usize ({width}x{height}x{channels})"
+            ))
+        })?;
     let mut offsets = Vec::with_capacity(patches.len());
     for p in patches {
         let ox_f = ((p.affine[2] - min_x) / res_x).round().max(0.0);
@@ -911,6 +947,7 @@ fn compute_mosaic_layout(patches: &[StitchPatch]) -> Result<MosaicLayout, MlErro
     Ok(MosaicLayout {
         epsg,
         channels,
+        samples,
         res_x,
         res_y,
         origin_x: min_x,
@@ -1121,6 +1158,10 @@ pub fn stitch_to_f32_grid(
     nodata_fill: f32,
 ) -> Result<StitchedF32Grid, MlError> {
     let layout = compute_mosaic_layout(patches)?;
+    // Unlike band-zero vectorization, center-crop here retains all f32 bands
+    // and their f64 distances.
+    let bytes = layout.grid_bytes(blend).max(layout.samples as u128 * 12);
+    layout.check_budget(bytes, DEFAULT_MAX_WORKING_BYTES)?;
     let data = blend_strip(
         patches,
         &layout,
@@ -1203,6 +1244,15 @@ pub fn stitch_patches(
     patches: &[StitchPatch],
     cfg: &StitchConfig,
 ) -> Result<StitchSummary, MlError> {
+    stitch_patches_with_budget(patches, cfg, DEFAULT_MAX_WORKING_BYTES)
+}
+
+/// Stitch with an explicit byte limit for the estimated mosaic working set.
+pub fn stitch_patches_with_budget(
+    patches: &[StitchPatch],
+    cfg: &StitchConfig,
+    max_working_bytes: u64,
+) -> Result<StitchSummary, MlError> {
     let layout = compute_mosaic_layout(patches)?;
 
     let features_emitted = match cfg.format {
@@ -1234,6 +1284,12 @@ pub fn stitch_patches(
                     fill,
                 )
             };
+            let strip = layout.channels as u128
+                * u128::from(layout.width)
+                * u128::from(ts.min(layout.height))
+                * 24;
+            let output = layout.samples as u128 * sample.byte_width() as u128 * 4 / 3;
+            layout.check_budget(strip + output, max_working_bytes)?;
             let extra_samples = vec![0u16; layout.channels.saturating_sub(1)];
             let bands = u16::try_from(layout.channels).map_err(|_| {
                 MlError::InvalidArgument(format!(
@@ -1335,6 +1391,7 @@ pub fn stitch_patches(
         StitchOutputFormat::GeoParquet
         | StitchOutputFormat::GeoJsonSeq
         | StitchOutputFormat::GeoJson => {
+            layout.check_budget(layout.grid_bytes(cfg.blend), max_working_bytes)?;
             let bbox = [
                 layout.origin_x,
                 layout.origin_y - f64::from(layout.height) * layout.res_y,
@@ -1350,15 +1407,26 @@ pub fn stitch_patches(
                     values,
                 )
             } else {
-                let mut blended = blend_strip(
-                    patches,
-                    &layout,
-                    0,
-                    layout.height as usize,
-                    cfg.blend,
-                    f32::NAN,
-                    &mut Vec::new(),
-                );
+                let mut blended = if cfg.blend == BlendMode::CenterCrop {
+                    center_crop_strip(
+                        patches,
+                        &layout,
+                        0..layout.height as usize,
+                        1,
+                        f32::NAN,
+                        |patch, i| patch.data[i].is_finite().then_some(patch.data[i]),
+                    )
+                } else {
+                    blend_strip(
+                        patches,
+                        &layout,
+                        0,
+                        layout.height as usize,
+                        cfg.blend,
+                        f32::NAN,
+                        &mut Vec::new(),
+                    )
+                };
                 let pixels = (layout.width as usize) * (layout.height as usize);
                 blended.truncate(pixels);
                 ContourGrid::from_pixel_classes_f32(

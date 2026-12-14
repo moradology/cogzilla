@@ -13,7 +13,7 @@ use cogzilla_ml::recipe::{DatasetRecipe, LabelSpec, ModalityKind, ModalitySpec, 
 use cogzilla_ml::sample::{SampleConfig, sample_patches_with_store};
 use cogzilla_ml::stats::{StatsConfig, run_stats_with_store};
 use cogzilla_ml::stitch::{
-    BlendMode, StitchConfig, StitchOutputFormat, load_stitch_patches, stitch_patches,
+    BlendMode, StitchConfig, StitchOutputFormat, load_stitch_patches, stitch_patches_with_budget,
 };
 use cogzilla_tiler::CogStore;
 
@@ -208,6 +208,9 @@ enum Commands {
         /// Optional modality suffix filter for multi-modal WebDataset tar inputs (e.g. "image")
         #[arg(long)]
         modality: Option<String>,
+        /// Maximum estimated mosaic working set in MiB
+        #[arg(long, env = "COGZILLA_ML_MAX_MEMORY_MB", default_value_t = 16384)]
+        max_memory_mb: u64,
         /// Output COG tile size
         #[arg(long, default_value_t = 256)]
         tile_size: u32,
@@ -421,11 +424,15 @@ async fn run(cli: Cli) -> Result<(), MlError> {
             blend,
             tensor,
             modality,
+            max_memory_mb,
             tile_size,
             nodata,
             isobands,
             ignore_class,
         } => {
+            let max_working_bytes = max_memory_mb.checked_mul(1 << 20).ok_or_else(|| {
+                MlError::InvalidArgument("--max-memory-mb exceeds u64 bytes".into())
+            })?;
             let patches = load_stitch_patches(&input, tensor.as_deref(), modality.as_deref())?;
             let format = infer_stitch_format(&out);
             let cfg = StitchConfig {
@@ -440,7 +447,7 @@ async fn run(cli: Cli) -> Result<(), MlError> {
                 ignore_class,
                 out: out.clone(),
             };
-            let summary = stitch_patches(&patches, &cfg)?;
+            let summary = stitch_patches_with_budget(&patches, &cfg, max_working_bytes)?;
             eprintln!(
                 "stitched {} patches -> {} ({}x{}x{}, EPSG:{})",
                 summary.patches_stitched,

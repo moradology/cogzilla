@@ -902,6 +902,145 @@ impl ResumeState {
     }
 }
 
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+// Match only names produced by the shard writer, including orphaned markers and
+// TempFileGuard's .part.<pid>.<seq> files. The unranked prefix also starts ranked names.
+fn shard_index(name: &str, prefix: &str) -> Option<usize> {
+    let (digits, suffix) = name.strip_prefix(prefix)?.split_once(".tar")?;
+    let idx = digits.parse::<usize>().ok()?;
+    if digits != format!("{idx:05}") {
+        return None;
+    }
+    match suffix {
+        "" | INCOMPLETE_SHARD_SUFFIX | ".part" => Some(idx),
+        _ => {
+            let (pid, seq) = suffix.strip_prefix(".part.")?.split_once('.')?;
+            pid.parse::<u32>().ok()?;
+            seq.parse::<u64>().ok()?;
+            Some(idx)
+        }
+    }
+}
+
+fn output_namespace(cfg: &ChipConfig) -> Result<(String, PathBuf), MlError> {
+    let legacy = cfg.out_dir.join(RESUME_FINGERPRINT_FILE);
+    let Some(spec) = &cfg.shard else {
+        return Ok(("shard-".into(), legacy));
+    };
+    let (rank, world) = parse_shard_spec(spec).map_err(MlError::InvalidArgument)?;
+    let pad = world.to_string().len();
+    let prefix = format!("shard-r{rank:0pad$}of{world}-");
+    let path = cfg
+        .out_dir
+        .join(format!(".cogzilla-ml-resume.r{rank}of{world}.json"));
+    if !path.try_exists()? {
+        let raw = match std::fs::read(&legacy) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((prefix, path)),
+            Err(e) => return Err(e.into()),
+        };
+        if let Ok(ResumeState::Resumable(old)) = serde_json::from_slice(&raw)
+            && old.shard == cfg.shard
+        {
+            // Move the fingerprint last so interrupted migrations can be retried.
+            if old.format == ChipFormat::WebDatasetTar.as_str() {
+                for entry in std::fs::read_dir(&cfg.out_dir)? {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str() else { continue };
+                    if shard_index(name, "shard-").is_some()
+                        && (name.ends_with(".tar") || name.ends_with(INCOMPLETE_SHARD_SUFFIX))
+                    {
+                        let dest = cfg.out_dir.join(name.replacen("shard-", &prefix, 1));
+                        if dest.try_exists()? {
+                            return Err(MlError::InvalidArgument(format!(
+                                "cannot migrate legacy shard over {}",
+                                dest.display()
+                            )));
+                        }
+                        std::fs::rename(entry.path(), dest)?;
+                    }
+                }
+            }
+            std::fs::rename(legacy, &path)?;
+        }
+    }
+    Ok((prefix, path))
+}
+
+fn is_resume_stem(stem: &str) -> bool {
+    let stem = stem.to_ascii_lowercase();
+    stem == ".cogzilla-ml-resume"
+        || stem
+            .strip_prefix(".cogzilla-ml-resume.r")
+            .and_then(|s| s.split_once("of"))
+            .is_some_and(|(r, w)| r.parse::<usize>().is_ok() && w.parse::<usize>().is_ok())
+}
+
+fn clean_directory(
+    cfg: &ChipConfig,
+    patches: &[ManifestPatch],
+    ext: &str,
+    not_emitted: &HashSet<String>,
+) -> Result<(), MlError> {
+    // Remove completion markers first, even for patches with missing data.
+    for id in not_emitted {
+        remove_if_present(&cfg.out_dir.join(format!("{id}.json")))?;
+    }
+    // All ranks share this directory. Keep other ranks' primary and auxiliary files.
+    let keep: HashSet<_> = patches
+        .iter()
+        .map(|p| p.patch_id.as_str())
+        .filter(|id| !not_emitted.contains(*id))
+        .collect();
+    let auxiliary: Vec<_> = cfg
+        .recipe
+        .modalities
+        .iter()
+        .skip(1)
+        .map(|m| format!(".{}", m.name))
+        .chain(
+            cfg.recipe
+                .labels
+                .is_some()
+                .then(|| format!(".{LABEL_SUFFIX}")),
+        )
+        .collect();
+    let suffix = format!(".{ext}");
+    for entry in std::fs::read_dir(&cfg.out_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(&suffix)) else {
+            continue;
+        };
+        if keep.contains(stem)
+            || auxiliary.iter().any(|suffix| {
+                stem.strip_suffix(suffix)
+                    .is_some_and(|id| keep.contains(id))
+            })
+        {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(kind) if !kind.is_file() => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+            Ok(_) => {}
+        }
+        if !is_resume_stem(stem) {
+            remove_if_present(&cfg.out_dir.join(format!("{stem}.json")))?;
+        }
+        remove_if_present(&entry.path())?;
+    }
+    Ok(())
+}
+
 /// A replacement publishes its new fingerprint only after all old completion markers
 /// for the current run have been superseded.
 fn prepare_resume_state(
@@ -983,7 +1122,7 @@ fn prepare_resume_state(
             "cannot --resume in {}: input configuration changed since existing outputs were written ({}); use a fresh --out directory or remove {} to override",
             cfg.out_dir.display(),
             diffs.join(", "),
-            RESUME_FINGERPRINT_FILE
+            fp_path.display()
         )));
     } else if !cfg.resume
         && std::fs::read_dir(&cfg.out_dir)?
@@ -1129,9 +1268,7 @@ where
 {
     let (rt, ordered) = ChipRuntime::prepare(store, patches, cfg).await?;
     if !matches!(cfg.format, ChipFormat::WebDatasetTar)
-        && let Some(p) = ordered
-            .iter()
-            .find(|p| format!("{}.json", p.patch_id).eq_ignore_ascii_case(RESUME_FINGERPRINT_FILE))
+        && let Some(p) = patches.iter().find(|p| is_resume_stem(&p.patch_id))
     {
         return Err(MlError::InvalidArgument(format!(
             "patch metadata {}.json conflicts with the resume sidecar",
@@ -1139,7 +1276,7 @@ where
         )));
     }
     std::fs::create_dir_all(&cfg.out_dir)?;
-    let fp_path = cfg.out_dir.join(RESUME_FINGERPRINT_FILE);
+    let (prefix, fp_path) = output_namespace(cfg)?;
     let replacement = prepare_resume_state(&ordered, cfg, &fp_path)?;
     let resume = cfg.resume && replacement.is_none();
 
@@ -1158,7 +1295,7 @@ where
             let expect_label = cfg.recipe.labels.is_some();
 
             for (shard_idx, chunk) in ordered.chunks(shard_size).enumerate() {
-                let final_path = cfg.out_dir.join(format!("shard-{shard_idx:05}.tar"));
+                let final_path = cfg.out_dir.join(format!("{prefix}{shard_idx:05}.tar"));
                 let incomplete_path = incomplete_shard_path(&final_path);
 
                 if resume && final_path.exists() && !incomplete_path.exists() {
@@ -1306,12 +1443,23 @@ where
                     summary.shards_written += 1;
                 } else {
                     drop(tw);
-                    if empty && final_path.try_exists()? {
-                        std::fs::remove_file(&final_path)?;
+                    if empty {
+                        remove_if_present(&final_path)?;
                     }
                 }
-                if !has_failures && incomplete_path.exists() {
-                    std::fs::remove_file(&incomplete_path)?;
+                if !has_failures {
+                    remove_if_present(&incomplete_path)?;
+                }
+            }
+            if replacement.is_some() {
+                let chunk_count = ordered.len().div_ceil(shard_size);
+                for entry in std::fs::read_dir(&cfg.out_dir)? {
+                    let entry = entry?;
+                    if let Some(name) = entry.file_name().to_str()
+                        && shard_index(name, &prefix).is_some_and(|idx| idx >= chunk_count)
+                    {
+                        remove_if_present(&entry.path())?;
+                    }
                 }
             }
         }
@@ -1321,6 +1469,7 @@ where
                 ChipFormat::GeoTiffDir => "tif",
                 ChipFormat::WebDatasetTar => unreachable!(),
             };
+            let mut not_emitted = HashSet::new();
             let mut todo = Vec::new();
             for p in &ordered {
                 let data_path = cfg.out_dir.join(format!("{}.{ext}", p.patch_id));
@@ -1339,10 +1488,7 @@ where
             while let Some((patch_id, res)) = st.next().await {
                 summary.patches_processed += 1;
                 if replacement.is_some() && !matches!(res, Ok(Some(_))) {
-                    let marker = cfg.out_dir.join(format!("{patch_id}.json"));
-                    if marker.try_exists()? {
-                        std::fs::remove_file(marker)?;
-                    }
+                    not_emitted.insert(patch_id.clone());
                 }
                 match res {
                     Ok(Some(ep)) => {
@@ -1356,6 +1502,9 @@ where
                         handle_patch_error(&mut summary, cfg.continue_on_error, patch_id, e)?;
                     }
                 }
+            }
+            if replacement.is_some() {
+                clean_directory(cfg, patches, ext, &not_emitted)?;
             }
         }
     }
