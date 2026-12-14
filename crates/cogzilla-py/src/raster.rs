@@ -9,7 +9,9 @@ use cogzilla_tiler::{
     TilerOutputFormat, encode_raster_buffer,
 };
 use cogzilla_tiler::{Compression, Predictor};
-use numpy::{PyArrayMethods, PyReadonlyArray3};
+use numpy::{
+    PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray3, PyUntypedArray, PyUntypedArrayMethods,
+};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
@@ -68,26 +70,59 @@ fn nontrivial_valid_mask(mask: &RasterMask, pixels: usize) -> Option<Vec<bool>> 
         .then(|| alpha.iter().map(|&a| a != 0).collect())
 }
 
-/// Copy a 3D `(C, H, W)` NumPy array into a contiguous C-order `Vec<T>`.
+const FROM_NUMPY_DTYPE_ERR: &str =
+    "expected a 3D (C, H, W) NumPy array with dtype bool/int/uint/float32/float64";
+
+/// Normalize a NumPy input into a C-contiguous, aligned, native-byte-order array that is
+/// safe to view as `&[T]`, or `None` when `data` is not an `ndarray`.
 ///
-/// Takes the fast slice copy when the input is already standard-layout
-/// (C-contiguous), and iterates in logical `(band, row, col)` order for
-/// Fortran-contiguous or strided views.
+/// `numpy`'s `as_array()` integer-divides byte strides by `size_of::<T>()` and never checks
+/// pointer alignment, so strides that are not a multiple of the itemsize silently read the
+/// wrong samples and unaligned buffers create misaligned references. `np.require` copies
+/// only when a requirement is unmet. Bool arrays come back as their raw `uint8` bytes and the
+/// flag is `true`: NumPy treats any non-zero byte as `True`, and reading such a byte as Rust
+/// `bool` is undefined behavior, so callers must map `b != 0` themselves.
+fn normalize_numpy_input<'py>(
+    data: &Bound<'py, PyAny>,
+) -> PyResult<Option<(Bound<'py, PyAny>, bool)>> {
+    let Ok(arr) = data.cast::<PyUntypedArray>() else {
+        return Ok(None);
+    };
+    let py = data.py();
+    let np = py.import("numpy")?;
+    let dtype = arr.dtype();
+    let is_bool = dtype.kind() == b'b';
+    let (src, target) = if is_bool {
+        let u8_dtype = np.getattr("uint8")?;
+        (arr.call_method1("view", (&u8_dtype,))?, u8_dtype)
+    } else {
+        (
+            arr.clone().into_any(),
+            dtype.call_method1("newbyteorder", ("=",))?,
+        )
+    };
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("dtype", target)?;
+    kwargs.set_item("requirements", ("C", "A"))?;
+    Ok(Some((
+        np.call_method("require", (src,), Some(&kwargs))?,
+        is_bool,
+    )))
+}
+
+/// Copy a 3D `(C, H, W)` array produced by [`normalize_numpy_input`] into a `Vec<T>`.
 fn copy_chw_vec<T: Copy + numpy::Element>(arr: &PyReadonlyArray3<'_, T>) -> Vec<T> {
     let view = arr.as_array();
-    if let Some(slice) = view.as_slice() {
-        slice.to_vec()
-    } else {
-        let mut out = Vec::with_capacity(view.len());
-        out.extend(view.iter().copied());
-        out
+    match view.as_slice() {
+        Some(slice) => slice.to_vec(),
+        None => view.iter().copied().collect(),
     }
 }
 
 #[pymethods]
 impl PyRasterArray {
-    /// Construct a [`PyRasterArray`] by copying a 3D `(C, H, W)` NumPy array
-    /// (C-contiguous, Fortran-contiguous, or strided) and [`PyGeoBox`].
+    /// Construct a [`PyRasterArray`] by copying a 3D `(C, H, W)` NumPy array (any layout,
+    /// alignment, or byte order; see [`normalize_numpy_input`]) and [`PyGeoBox`].
     #[classmethod]
     fn from_numpy(
         _cls: &Bound<'_, pyo3::types::PyType>,
@@ -123,6 +158,16 @@ impl PyRasterArray {
         }
 
         let gbox = geobox.inner.clone();
+        let Some((data, is_bool)) = normalize_numpy_input(data)? else {
+            return Err(PyValueError::new_err(FROM_NUMPY_DTYPE_ERR));
+        };
+        let data = &data;
+
+        if is_bool && let Ok(arr) = data.extract::<PyReadonlyArray3<'_, u8>>() {
+            return build_from_array(arr, gbox, |a| {
+                RasterPlanes::Bool(a.as_array().iter().map(|&b| u8::from(b != 0)).collect())
+            });
+        }
 
         macro_rules! try_extract {
             ($ty:ty, $variant:ident) => {
@@ -159,23 +204,7 @@ impl PyRasterArray {
             });
         }
 
-        if let Ok(arr) = data.extract::<PyReadonlyArray3<'_, bool>>() {
-            return build_from_array(arr, gbox, |a| {
-                let view = a.as_array();
-                let raw: Vec<u8> = if let Some(slice) = view.as_slice() {
-                    slice.iter().map(|&b| u8::from(b)).collect()
-                } else {
-                    let mut out = Vec::with_capacity(view.len());
-                    out.extend(view.iter().map(|&b| u8::from(b)));
-                    out
-                };
-                RasterPlanes::Bool(raw)
-            });
-        }
-
-        Err(PyValueError::new_err(
-            "expected a 3D (C, H, W) NumPy array with dtype bool/int/uint/float32/float64",
-        ))
+        Err(PyValueError::new_err(FROM_NUMPY_DTYPE_ERR))
     }
 
     /// `(C, H, W)` read-only NumPy array backed by `Arc<RasterBuffer>` (zero-copy for contiguous

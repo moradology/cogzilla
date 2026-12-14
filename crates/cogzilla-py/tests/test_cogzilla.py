@@ -805,6 +805,68 @@ def test_from_numpy_fortran_and_strided_layouts(dtype):
     assert np.array_equal(res_flip.data, flipped)
 
 
+def _from_numpy_values(arr):
+    """Round-trip `arr` through `RasterArray.from_numpy` and return the stored values."""
+    _, h, w = arr.shape
+    gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, float(w), float(h)], crs="EPSG:4326", width=w, height=h)
+    return cogzilla.RasterArray.from_numpy(arr, gbox).data
+
+
+def test_from_numpy_byte_strides_and_unaligned_storage():
+    """Strides that are not a multiple of the itemsize, unaligned buffers, and non-native byte
+    order must be read as NumPy reads them (#2968)."""
+    # uint16 with a 3-byte column stride over [1, 0, 9, 2, 0] is [1, 2] in NumPy.
+    odd = np.ndarray((1, 1, 2), dtype=np.uint16, buffer=bytearray([1, 0, 9, 2, 0]), strides=(6, 6, 3))
+    assert odd.tolist() == [[[1, 2]]]
+    out = _from_numpy_values(odd)
+    assert out.dtype == np.uint16 and out.tolist() == [[[1, 2]]]
+
+    # float32 with a 5-byte column stride.
+    raw = bytearray(5 * 3)
+    for i, v in enumerate([1.5, -2.25, 3.0]):
+        raw[5 * i : 5 * i + 4] = np.float32(v).tobytes()
+    odd_f = np.ndarray((1, 1, 3), dtype=np.float32, buffer=raw, strides=(15, 15, 5))
+    assert _from_numpy_values(odd_f).tolist() == odd_f.tolist() == [[[1.5, -2.25, 3.0]]]
+
+    # Contiguous but unaligned storage (offset=1 into a bytearray).
+    for dtype, value in [(np.uint16, 0xBEEF), (np.uint32, 0xDEADBEEF), (np.float32, 1.25), (np.float64, -6.5)]:
+        itemsize = np.dtype(dtype).itemsize
+        unaligned = np.ndarray((1, 1, 2), dtype=dtype, buffer=bytearray(2 * itemsize + 1), offset=1)
+        unaligned[...] = value
+        assert not unaligned.flags["ALIGNED"]
+        out = _from_numpy_values(unaligned)
+        assert out.dtype == np.dtype(dtype) and out.tolist() == unaligned.tolist()
+
+    # Non-native byte order is converted by value, not reinterpreted.
+    for dtype in [">u2", ">i4", ">f4", ">f8"]:
+        swapped = np.arange(1, 7).astype(dtype).reshape(1, 2, 3)
+        out = _from_numpy_values(swapped)
+        assert out.dtype == np.dtype(dtype).newbyteorder("=")
+        assert out.tolist() == swapped.tolist()
+
+    # Negative strides on every axis, and zero bands.
+    neg = np.arange(24, dtype=np.uint16).reshape(2, 3, 4)[::-1, ::-1, ::-1]
+    assert _from_numpy_values(neg).tolist() == neg.tolist()
+    assert _from_numpy_values(np.zeros((0, 1, 1), dtype=np.float32)).shape == (0, 1, 1)
+
+
+def test_from_numpy_bool_views_with_non_canonical_bytes():
+    """NumPy bools are any non-zero byte; they must come back as plain True/False (#2968)."""
+    raw = np.array([0, 1, 2, 127, 255], dtype=np.uint8)
+    view = raw.view(np.bool_).reshape(1, 1, 5)
+    expected = [[[False, True, True, True, True]]]
+    out = _from_numpy_values(view)
+    assert out.dtype == np.bool_
+    assert out.tolist() == expected
+    assert out.view(np.uint8).tolist() == [[[0, 1, 1, 1, 1]]]
+
+    strided = np.array([0, 9, 2, 9, 0, 9, 255], dtype=np.uint8).view(np.bool_)[::2].reshape(1, 1, 4)
+    assert _from_numpy_values(strided).view(np.uint8).tolist() == [[[0, 1, 0, 1]]]
+
+    flipped = view[:, :, ::-1]
+    assert _from_numpy_values(flipped).view(np.uint8).tolist() == [[[1, 1, 1, 1, 0]]]
+
+
 @pytest.mark.parametrize(
     ("dtype", "value", "expected_dtype"),
     [
