@@ -1846,3 +1846,245 @@ fn bilinear_preserves_negative_zero_bits_and_handles_i32_max_saturated_coords() 
         }
     }
 }
+
+// Expected samples are computed from the original typed arrays, independently of
+// BandData accessors and the generic renderer. Both rows are identical.
+fn check_wide_samples(blk: &DecodedBand, nd: f64, raw: [Option<f64>; 8]) {
+    let blocks = [Some(blk)];
+    let xs = std::array::from_fn::<_, 8, _>(|i| i as f32);
+    for scale in [
+        None,
+        Some((1.0, -16_777_216.0)),
+        Some((1.0 + 2.0_f64.powi(-25), -16_777_216.25)),
+    ] {
+        let mut src =
+            BandSource::new(8, 2, 8, 2, 0, 0, 1, 1, &blocks).with_nodata_override(Some(nd));
+        if let Some((s, o)) = scale {
+            src = src.with_scale_offset_f64(s, o);
+        }
+        let expected = raw.map(|v| v.map_or(f64::NAN, |v| scale.map_or(v, |(s, o)| v * s + o)));
+        let mut row = [0.; 8];
+        src.read_row_segment(0, 0, &mut row);
+        let mut nearest = [0.; 8];
+        SeparableNearestPlan::build::<false>(&xs, &src).sample_row::<false>(&src, 0., &mut nearest);
+        let mut bilinear = [0.; 8];
+        SeparableBilinearPlan::build(&xs, &src).sample_row::<false>(&src, &xs, 0.5, &mut bilinear);
+        let mut rect = [0.; 8];
+        let mut wide = [0.; 8];
+        crate::copy_band_data_rect_to_f64(
+            &blk.data,
+            8,
+            0,
+            0,
+            8,
+            1,
+            &mut wide,
+            8,
+            0,
+            0,
+            Some(nd),
+            scale,
+            false,
+        );
+        crate::copy_band_data_rect_to_f32(
+            &blk.data,
+            8,
+            0,
+            0,
+            8,
+            1,
+            &mut rect,
+            8,
+            0,
+            0,
+            Some(nd),
+            scale.map(|(s, o)| (s as f32, o as f32)),
+            false,
+        );
+        for (i, v) in expected.into_iter().enumerate() {
+            let x = i as u32;
+            let (re, im) = src.sample_complex_inbounds(x, 0);
+            for got in [
+                src.sample_f64_checked(i as i32, 0),
+                src.sample_complex_f64_checked(i as i32, 0).0,
+                wide[i],
+            ] {
+                assert!(
+                    got.to_bits() == v.to_bits() || (got.is_nan() && v.is_nan()),
+                    "x={i} nd={nd} got={got} expected={v}"
+                );
+            }
+            assert!(if v.is_nan() { im.is_nan() } else { im == 0. });
+            let want = v as f32;
+            for got in [src.sample_inbounds(x, 0), re, row[i], nearest[i]] {
+                assert!(
+                    got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+                    "x={i} nd={nd} scale={scale:?} got={got} expected={want}"
+                );
+            }
+            assert!(
+                bilinear[i] == want || (bilinear[i].is_nan() && want.is_nan()),
+                "bilinear x={i} nd={nd} got={} expected={want}",
+                bilinear[i]
+            );
+            let want = raw[i].map_or(f32::NAN, |v| {
+                scale.map_or(v, |(s, o)| v * f64::from(s as f32) + f64::from(o as f32)) as f32
+            });
+            assert!(rect[i].to_bits() == want.to_bits() || (rect[i].is_nan() && want.is_nan()));
+        }
+    }
+}
+
+#[test]
+fn wide_float_native_oracle() {
+    let values = [
+        16_777_216.,
+        16_777_217.,
+        16_777_215.,
+        16_777_216.75,
+        0.1,
+        f64::from(0.1f32),
+        -0.,
+        f64::NAN,
+    ];
+    let blk = f64_band(8, 2, false, |x, _| values[x as usize]);
+    for nd in [16_777_216., 16_777_217., 0.1, 0., f64::NAN] {
+        check_wide_samples(
+            &blk,
+            nd,
+            values.map(|v| (v != nd && !v.is_nan()).then_some(v)),
+        );
+    }
+}
+
+#[test]
+fn wide_integer_native_oracle() {
+    let signed = [
+        1 << 24,
+        (1 << 24) + 1,
+        1 << 53,
+        (1 << 53) + 1,
+        i64::MIN,
+        i64::MIN + 1,
+        i64::MAX,
+        0,
+    ];
+    let unsigned = [
+        1 << 24,
+        (1 << 24) + 1,
+        1 << 53,
+        (1 << 53) + 1,
+        u64::MAX,
+        u64::MAX - 1,
+        0,
+        1,
+    ];
+    for nd in [
+        1i128 << 24,
+        (1 << 24) + 1,
+        1 << 53,
+        -(1 << 63),
+        1 << 63,
+        1 << 64,
+        0,
+    ] {
+        let blk = i64_band(8, 2, None, None, |x, _| signed[x as usize]);
+        check_wide_samples(
+            &blk,
+            nd as f64,
+            signed.map(|v| (i128::from(v) != nd).then_some(v as f64)),
+        );
+        let blk = u64_band(8, 2, None, |x, _| unsigned[x as usize]);
+        check_wide_samples(
+            &blk,
+            nd as f64,
+            unsigned.map(|v| (i128::from(v) != nd).then_some(v as f64)),
+        );
+    }
+    let blk = u64_band(8, 2, Some(u64::MAX), |x, _| unsigned[x as usize]);
+    check_wide_samples(
+        &blk,
+        0.1,
+        unsigned.map(|v| (v != u64::MAX).then_some(v as f64)),
+    );
+}
+
+#[test]
+fn wide_render_matches_native_taps() {
+    let base = 16_777_216.;
+    let blk = f64_band(8, 8, true, |x, y| base + 1. + f64::from((x + y) % 2) * 0.5);
+    let blocks = [Some(&blk)];
+    let plan = sep_plan::<4>(
+        |i| 0.5 + 2. * i as f32,
+        |i| 0.5 + 2. * i as f32,
+        (0, 7, 0, 7),
+        true,
+    );
+    for nd in [None, Some(base), Some(base + 1.)] {
+        let src = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &blocks)
+            .with_nodata_override(nd)
+            .with_scale_offset_f64(1., -base);
+        // Materialize independent f32 taps *after* exact comparison and subtraction.
+        let reference = f32_band(8, 8, nd != Some(base + 1.), |x, y| {
+            if (x + y) % 2 == 1 {
+                1.5
+            } else if nd == Some(base + 1.) {
+                f32::NAN
+            } else {
+                1.
+            }
+        });
+        let refs = [Some(&reference)];
+        let oracle = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &refs);
+        for mode in [
+            ResampleMode::Nearest,
+            ResampleMode::Bilinear,
+            ResampleMode::Cubic,
+            ResampleMode::Lanczos,
+            ResampleMode::Average,
+            ResampleMode::Mode,
+        ] {
+            let style = SingleBandStyle::default()
+                .resample(mode)
+                .format(OutputFormat::RawF32);
+            let actual = bytes_to_f32s(&render_single_band(&plan, &src, &style));
+            let expected = bytes_to_f32s(&render_single_band(&plan, &oracle, &style));
+            assert_f32_slice_close(&actual, &expected, 1e-5, &format!("{mode:?} nd={nd:?}"));
+        }
+    }
+}
+
+#[test]
+fn wide_partial_nearest_keeps_direct_integer_rounding_and_masks() {
+    // One unit above an f32 midpoint. Rounding via f64 loses that unit.
+    let v = (1i64 << 53) + (1 << 29) + 1;
+    assert_ne!(v as f32, v as f64 as f32);
+    let values = [v, i64::MAX, i64::MAX - 1, 1 << 53, (1 << 53) + 1, v];
+    let blk = i64_band(
+        6,
+        1,
+        Some(i64::MAX),
+        Some(Box::new([1, 1, 1, 1, 1, 0])),
+        |x, _| values[x as usize],
+    );
+    let blocks = [Some(&blk)];
+    // Last two requested columns are missing, forcing the partial-block loop.
+    let src = BandSource::new(8, 1, 8, 1, 0, 0, 1, 1, &blocks)
+        .with_nodata_override(Some((1i64 << 53) as f64));
+    let xs = std::array::from_fn::<_, 8, _>(|i| i as f32);
+    let mut row = [0.; 8];
+    SeparableNearestPlan::build::<false>(&xs, &src).sample_row::<false>(&src, 0., &mut row);
+    let expected = [
+        v as f32,
+        f32::NAN,
+        (i64::MAX - 1) as f32,
+        f32::NAN,
+        ((1i64 << 53) + 1) as f32,
+        f32::NAN,
+        f32::NAN,
+        f32::NAN,
+    ];
+    assert_f32_slice_close(&row, &expected, 0., "partial nearest");
+    assert_eq!(src.sample_inbounds(0, 0), v as f32);
+    assert_eq!(src.sample_complex_inbounds(0, 0), (v as f32, 0.));
+}

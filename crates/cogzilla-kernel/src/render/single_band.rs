@@ -11,7 +11,7 @@ use crate::png_fast::{
     encode_filtered_png_from_scratch, encode_indexed_png_from_scratch, filter_sub_ga_row,
     filter_sub_u8_row, prepare_png_scratch,
 };
-use crate::source::BandSource;
+use crate::source::{BandSource, sample_at, transform_wide};
 
 use super::{
     AxisTapTable, OutputFormat, ResampleMode, SCRATCH, SeparableTables, SingleBandStyle,
@@ -56,7 +56,7 @@ fn div_mod(coord: u32, tile_dim: u32, shift: Option<u32>, mask: u32) -> (u32, u3
 }
 
 #[inline(always)]
-fn apply_nd_scale(v: f32, nd_ov: Option<f64>, sc_off: Option<(f32, f32)>) -> f32 {
+fn apply_nd_scale(v: f32, nd_ov: Option<f64>, sc_off: Option<(f64, f64)>) -> f32 {
     if let Some(nd) = nd_ov
         && f64::from(v) == nd
     {
@@ -65,7 +65,7 @@ fn apply_nd_scale(v: f32, nd_ov: Option<f64>, sc_off: Option<(f32, f32)>) -> f32
     if let Some((sc, off)) = sc_off
         && !v.is_nan()
     {
-        return v * sc + off;
+        return v * sc as f32 + off as f32;
     }
     v
 }
@@ -161,7 +161,7 @@ impl<const N: usize> SeparableNearestPlan<N> {
         let row_off = (ly as usize) * (src.tile_w() as usize);
         let row_blocks = &src.blocks()[(gy * src.grid_w()) as usize..];
         let nd_ov = src.nodata_override();
-        let sc_off = src.scale_offset();
+        let sc_off = src.scale_offset_f64();
 
         for run in &self.runs {
             let dst = &mut out[run.start..run.end];
@@ -187,8 +187,7 @@ impl<const N: usize> SeparableNearestPlan<N> {
                 Some(blk) => {
                     for (o, &lx) in dst.iter_mut().zip(lx_slice.iter()) {
                         *o = if lx < blk.width {
-                            let v = unsafe { blk.data.get_f32_unchecked(row_off + lx as usize) };
-                            apply_nd_scale(v, nd_ov, sc_off)
+                            sample_at(&blk.data, row_off + lx as usize, nd_ov, sc_off)
                         } else {
                             f32::NAN
                         };
@@ -206,7 +205,7 @@ fn sample_nearest_block_run(
     max_lx: usize,
     lx: &[u32],
     nd_ov: Option<f64>,
-    sc_off: Option<(f32, f32)>,
+    sc_off: Option<(f64, f64)>,
     dst: &mut [f32],
 ) {
     let row_end = row_off + max_lx + 1;
@@ -255,14 +254,10 @@ fn sample_nearest_block_run(
         BandData::F64(s) => {
             let row = &s[row_off..row_end];
             for (o, &x) in dst.iter_mut().zip(lx.iter()) {
-                let v = unsafe { *row.get_unchecked(x as usize) };
-                *o = if nd_ov == Some(v) { f32::NAN } else { v as f32 };
+                // SAFETY: x <= max_lx, as for the F32 run.
+                *o = transform_wide(unsafe { *row.get_unchecked(x as usize) }, nd_ov, sc_off);
             }
-        }
-        BandData::I64 { .. } | BandData::U64 { .. } => {
-            for (o, &x) in dst.iter_mut().zip(lx.iter()) {
-                *o = unsafe { data.get_f32_unchecked(row_off + x as usize) };
-            }
+            return;
         }
         BandData::RgbU8Channel {
             rgb,
@@ -286,12 +281,15 @@ fn sample_nearest_block_run(
             }
         }
         _ => {
+            // Wide samples are already filtered and scaled before narrowing.
             for (o, &x) in dst.iter_mut().zip(lx.iter()) {
-                *o = unsafe { data.get_f32_unchecked(row_off + x as usize) };
+                *o = sample_at(data, row_off + x as usize, nd_ov, sc_off);
             }
+            return;
         }
     }
 
+    let sc_off = sc_off.map(|(s, o)| (s as f32, o as f32));
     match (nd_ov, sc_off) {
         (Some(nd), Some((sc, off))) => {
             for o in dst.iter_mut() {
@@ -426,7 +424,7 @@ impl<const N: usize> SeparableBilinearPlan<N> {
         let row1_off = row0_off + tw;
         let row_blocks = &src.blocks()[(gy * src.grid_w()) as usize..];
         let nd_ov = src.nodata_override();
-        let sc_off = src.scale_offset();
+        let sc_off = src.scale_offset_f64();
 
         for run in &self.runs {
             if run.gx == u32::MAX {
@@ -452,7 +450,7 @@ impl<const N: usize> SeparableBilinearPlan<N> {
                         },
                         &mut out[run.start..run.end],
                     );
-                    if CLEAN && let Some((sc, off)) = sc_off {
+                    if CLEAN && let Some((sc, off)) = src.scale_offset() {
                         for value in &mut out[run.start..run.end] {
                             *value = *value * sc + off;
                         }
@@ -515,7 +513,7 @@ struct BilinearRunParams<'a> {
     fx: &'a [f32],
     fy: f32,
     nd_ov: Option<f64>,
-    sc_off: Option<(f32, f32)>,
+    sc_off: Option<(f64, f64)>,
 }
 
 #[inline(always)]
@@ -631,19 +629,14 @@ fn sample_bilinear_block_run<const CLEAN: bool>(
             bilinear_typed_loop::<CLEAN, f64>(
                 &s[row0_off..row0_off + span],
                 &s[row1_off..row1_off + span],
-                run,
+                BilinearRunParams {
+                    nd_ov: None,
+                    sc_off: None,
+                    ..run
+                },
                 dst,
-                |v| v as f32,
+                |v| transform_wide(v, nd_ov, sc_off),
             );
-        }
-        BandData::I64 { .. } | BandData::U64 { .. } => {
-            let r0: Vec<f32> = (0..span)
-                .map(|i| unsafe { data.get_f32_unchecked(row0_off + i) })
-                .collect();
-            let r1: Vec<f32> = (0..span)
-                .map(|i| unsafe { data.get_f32_unchecked(row1_off + i) })
-                .collect();
-            bilinear_typed_loop::<CLEAN, f32>(&r0, &r1, run, dst, |v| v);
         }
         BandData::RgbU8Channel {
             rgb,
@@ -691,26 +684,10 @@ fn sample_bilinear_block_run<const CLEAN: bool>(
         _ => {
             for i in 0..dst.len() {
                 let x = lx[i] as usize;
-                let v00 = apply_nd_scale(
-                    unsafe { data.get_f32_unchecked(row0_off + x) },
-                    nd_ov,
-                    sc_off,
-                );
-                let v10 = apply_nd_scale(
-                    unsafe { data.get_f32_unchecked(row0_off + x + 1) },
-                    nd_ov,
-                    sc_off,
-                );
-                let v01 = apply_nd_scale(
-                    unsafe { data.get_f32_unchecked(row1_off + x) },
-                    nd_ov,
-                    sc_off,
-                );
-                let v11 = apply_nd_scale(
-                    unsafe { data.get_f32_unchecked(row1_off + x + 1) },
-                    nd_ov,
-                    sc_off,
-                );
+                let v00 = sample_at(data, row0_off + x, nd_ov, sc_off);
+                let v10 = sample_at(data, row0_off + x + 1, nd_ov, sc_off);
+                let v01 = sample_at(data, row1_off + x, nd_ov, sc_off);
+                let v11 = sample_at(data, row1_off + x + 1, nd_ov, sc_off);
                 dst[i] = blend_quad::<CLEAN>(v00, v10, v01, v11, fx[i], fy);
             }
         }
