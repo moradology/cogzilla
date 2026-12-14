@@ -1082,6 +1082,10 @@ pub fn validate_zstd_header(src: &[u8], max_out: usize) -> Result<(), CodecError
     let Some(&fhd) = src.get(4) else {
         return Err(CodecError::ZstdHeader("truncated zstd frame"));
     };
+    // RFC 8878 §3.1.1.1.1: Reserved_Bit (bit 3) MUST be zero.
+    if (fhd & 0x08) != 0 {
+        return Err(CodecError::ZstdHeader("corrupt zstd frame header"));
+    }
     let fcs_flag = fhd >> 6;
     let single_segment = (fhd & 0x20) != 0;
     let dict_id_flag = fhd & 0x03;

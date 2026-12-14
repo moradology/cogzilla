@@ -782,6 +782,22 @@ fn decompress_zstd_limited_reports_limit_not_corruption_2767() {
         "huge declared single-segment frame: {err:?}"
     );
     assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+
+    // RFC 8878 §3.1.1.1.1: reserved FHD bit 0x08 must be rejected as Corrupt before
+    // comparing declared Frame_Content_Size against max_out_bytes == 0.
+    let valid_1b = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x01, 0x09, 0x00, 0x00, 0x41];
+    let reserved_bit_1b = [0x28, 0xB5, 0x2F, 0xFD, 0x28, 0x01, 0x09, 0x00, 0x00, 0x41];
+    let err_valid = decompress_zstd_limited(&valid_1b, 0).unwrap_err();
+    assert!(
+        matches!(err_valid, CodecError::OutputLimitExceeded { limit: 0 }),
+        "valid 1B frame at max=0: {err_valid:?}"
+    );
+    let err_reserved = decompress_zstd_limited(&reserved_bit_1b, 0).unwrap_err();
+    assert_eq!(
+        err_reserved.kind(),
+        ErrorKind::Corrupt,
+        "reserved-bit 1B frame at max=0: {err_reserved:?}"
+    );
 }
 
 #[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
