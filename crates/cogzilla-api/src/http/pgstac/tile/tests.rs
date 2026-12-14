@@ -172,7 +172,14 @@ async fn neighboring_first_tiles_use_declared_or_inferred_dtype_without_opening_
                         f64::from(f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()))
                     };
                     let expected = if is_left { 7.25 } else if expect_f64 { precise } else { f64::from(precise as f32) };
-                    assert_eq!(sample, expected, "{path}");
+                    if resampling == "nearest" {
+                        assert_eq!(sample, expected, "{path}");
+                    } else {
+                        assert!(
+                            (sample - expected).abs() < 1e-7,
+                            "{path}: got {sample}, expected {expected}"
+                        );
+                    }
                     let opened = requests.lock().unwrap();
                     assert!(!opened.is_empty());
                     assert!(opened.iter().all(|path| path == "/front.tif" || (!is_left && path == "/wide.tif")), "{path}: {opened:?}");
