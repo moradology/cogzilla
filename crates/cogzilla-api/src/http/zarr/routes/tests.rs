@@ -91,7 +91,7 @@ async fn finish_engine_resp_maps_errors_and_records_cap_refusals() {
         cap: 10,
     });
     let err_r = finish_engine_resp(caches, Err(cap_err));
-    assert_eq!(err_r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(err_r.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(
         caches.metrics.cap_refusals.load(Ordering::Relaxed),
         before + 1
@@ -104,7 +104,7 @@ async fn finish_engine_resp_maps_errors_and_records_cap_refusals() {
     })));
     assert_eq!(
         finish_engine_resp(caches, Err(shared_cap)).status(),
-        StatusCode::BAD_REQUEST
+        StatusCode::PAYLOAD_TOO_LARGE
     );
     assert_eq!(
         caches.metrics.cap_refusals.load(Ordering::Relaxed),

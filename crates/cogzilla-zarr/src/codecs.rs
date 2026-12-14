@@ -388,10 +388,28 @@ fn decompress_bytes_stage(
 }
 
 fn blosc_err(chunk_key: &str, e: blosc_decode::Error) -> ZarrError {
-    ZarrError::Codec {
-        codec: "blosc".into(),
-        chunk_key: chunk_key.into(),
-        detail: e.to_string(),
+    use blosc_decode::Error as E;
+    match e {
+        E::DecodedLimitExceeded { declared, limit } => ZarrError::ChunkTooLarge {
+            chunk_key: chunk_key.into(),
+            bytes: declared,
+            cap: limit,
+        },
+        E::WorkingLimitExceeded { required, limit } => ZarrError::CapExceeded {
+            kind: "Blosc working memory (bytes)",
+            computed: required,
+            cap: limit,
+        },
+        E::Unsupported(_) => ZarrError::UnsupportedCodec {
+            codec: format!("blosc ({e})"),
+            chunk_key: chunk_key.into(),
+            supported: SUPPORTED_CODECS,
+        },
+        _ => ZarrError::Codec {
+            codec: "blosc".into(),
+            chunk_key: chunk_key.into(),
+            detail: e.to_string(),
+        },
     }
 }
 

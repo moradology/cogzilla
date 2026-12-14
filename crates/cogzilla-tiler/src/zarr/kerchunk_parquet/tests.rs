@@ -1085,3 +1085,59 @@ async fn parquet_ref_store_clear_during_decode_cannot_refill_cleared_cache_1986(
         Some(b"FRESH_PARQ".as_slice())
     );
 }
+
+#[test]
+fn parquet_bridge_preserves_store_and_work_errors() {
+    use cogzilla_rt::{ErrorKind as K, WorkError};
+    use parqour::{MemoryError, ParquetError as E};
+    for (source, kind) in [
+        (
+            E::Corrupt {
+                stage: parqour::Stage::Footer,
+                msg: "truncated".into(),
+            },
+            K::Corrupt,
+        ),
+        (
+            E::Unsupported(parqour::Unsupported::EncryptedFooter),
+            K::Unsupported,
+        ),
+        (E::InvalidInput("bad range".into()), K::InvalidInput),
+        (E::LimitExceeded("page".into()), K::LimitExceeded),
+        (
+            E::UnknownColumn {
+                path: vec!["url".into()],
+            },
+            K::NotFound,
+        ),
+    ] {
+        let detail = source.to_string();
+        let err = parquet_err("refs", source);
+        assert_eq!(err.kind(), kind);
+        assert!(
+            matches!(err, ZarrError::StoreFormat { key, message, .. } if key == "refs" && message == detail)
+        );
+    }
+    let err = parquet_err("refs", E::Memory(MemoryError::too_large(8, 4)));
+    assert_eq!(err.kind(), K::LimitExceeded);
+    assert!(matches!(
+        err,
+        ZarrError::Work(WorkError::TooLarge {
+            needed: 8,
+            limit: 4
+        })
+    ));
+    let err = parquet_err("refs", E::Memory(MemoryError::busy(3, 4)));
+    assert_eq!(err.kind(), K::LimitExceeded);
+    assert!(matches!(
+        err,
+        ZarrError::Work(WorkError::Busy {
+            needed: 3,
+            available: 0,
+            limit: 4
+        })
+    ));
+    let err = parquet_err("refs", E::Cancelled);
+    assert_eq!(err.kind(), K::Cancelled);
+    assert!(matches!(err, ZarrError::Work(WorkError::Cancelled)));
+}

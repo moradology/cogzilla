@@ -23,6 +23,8 @@ pub enum TilerError {
     Zarr(ZarrError),
     #[error("invalid request: {0}")]
     BadRequest(String),
+    #[error("internal error: {0}")]
+    Internal(String),
     #[error("limit exceeded: {0}")]
     LimitExceeded(String),
     #[error("request timeout: {0}")]
@@ -134,6 +136,7 @@ impl TilerError {
             Self::Tms(t) => t.kind(),
             #[cfg(feature = "zarr")]
             Self::Zarr(z) => z.kind(),
+            Self::Internal(_) => ErrorKind::Internal,
             Self::BadRequest(_) => ErrorKind::InvalidInput,
             #[cfg(feature = "polygon-stats")]
             Self::Zonal(z) => cogzilla_zonal::ZonalErrorExt::error_kind(z),
