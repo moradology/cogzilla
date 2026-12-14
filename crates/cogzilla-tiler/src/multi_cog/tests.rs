@@ -383,8 +383,8 @@ async fn build_band_meta_handles_empty_in_range_zero_and_out_of_range() {
     let c0 = ctx.open_cog("mem://u8.tif").await.unwrap();
     let c1 = ctx.open_cog("mem://f32.tif").await.unwrap();
     let cogs = vec![
-        ctx.store.with_nodata(&c0, Some(255.0)),
-        ctx.store.with_nodata(&c1, Some(-9999.0)),
+        ctx.with_nodata(&c0, Some(255.0)),
+        ctx.with_nodata(&c1, Some(-9999.0)),
     ];
     let reader = MultiCogReader::new(ctx, cogs);
     let meta = reader.build_band_meta(&[1, 2, 0, 99]);

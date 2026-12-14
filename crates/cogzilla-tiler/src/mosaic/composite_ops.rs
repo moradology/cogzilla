@@ -746,7 +746,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             match tiler
                 .open_cog(u)
                 .await
-                .map(|c| tiler.store.with_nodata(&c, opts.nodata))
+                .map(|c| tiler.with_nodata(&c, opts.nodata))
             {
                 Ok(c) => opened.push((u.clone(), c)),
                 Err(e) => tracker.record_open_error(scene, e, true, false)?,

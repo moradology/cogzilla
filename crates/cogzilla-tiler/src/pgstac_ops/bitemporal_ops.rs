@@ -161,7 +161,7 @@ pub async fn composite_windows_point<S: CogBlockStore>(
                 let cog = match tiler
                     .open_cog(href)
                     .await
-                    .map(|c| tiler.store.with_nodata(&c, nodata))
+                    .map(|c| tiler.with_nodata(&c, nodata))
                 {
                     Ok(c) => c,
                     Err(err) => {

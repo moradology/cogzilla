@@ -394,7 +394,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
             let pixels = (w as usize).saturating_mul(h as usize);
             let cogs: Vec<Arc<OpenedCog>> = cogs
                 .iter()
-                .map(|c| ctx.store.with_nodata(c, opts.nodata_override))
+                .map(|c| ctx.with_nodata(c, opts.nodata_override))
                 .collect();
 
             let (style, out_bands, band_meta) =
@@ -504,7 +504,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 let cog = Arc::clone(cog);
                 let opts = opts.clone();
                 async move {
-                    let cog = ctx.store.with_nodata(&cog, opts.nodata_override);
+                    let cog = ctx.with_nodata(&cog, opts.nodata_override);
                     crate::point_batch::sample_cog_points_at_ifd_with_ortho(
                         &ctx,
                         &cog,
@@ -574,7 +574,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 let cog = Arc::clone(cog);
                 let opts = opts.clone();
                 async move {
-                    let cog = ctx.store.with_nodata(&cog, opts.nodata_override);
+                    let cog = ctx.with_nodata(&cog, opts.nodata_override);
                     crate::statistics::compute_statistics_with_options_and_ortho(
                         &ctx,
                         &cog,

@@ -690,7 +690,7 @@ pub async fn open_first_scene_cogs<S: crate::block_store::CogBlockStore>(
             tiler
                 .open_cog(href)
                 .await
-                .map(|c| tiler.store.with_nodata(&c, nodata))?,
+                .map(|c| tiler.with_nodata(&c, nodata))?,
         );
     }
     let alpha = first

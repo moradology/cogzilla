@@ -82,11 +82,7 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
 
         for u in urls {
             let scene = std::slice::from_ref(u);
-            let cog = match ctx
-                .open_cog(u)
-                .await
-                .map(|c| ctx.store.with_nodata(&c, nodata))
-            {
+            let cog = match ctx.open_cog(u).await.map(|c| ctx.with_nodata(&c, nodata)) {
                 Ok(c) => c,
                 Err(e) => {
                     tracker.record_open_error(scene, e, true, false)?;
@@ -219,7 +215,7 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
             let cog = match ctx
                 .open_cog(&asset_url)
                 .await
-                .map(|c| ctx.store.with_nodata(&c, nodata))
+                .map(|c| ctx.with_nodata(&c, nodata))
             {
                 Ok(c) => c,
                 Err(e) => {

@@ -388,6 +388,53 @@ async fn with_nodata_and_with_rpc_reuse_or_clone_views_correctly() {
     assert!(Arc::ptr_eq(&with_rpc, &same_rpc));
 }
 
+#[tokio::test]
+async fn context_memoizes_nodata_and_rpc_views_on_generic_store() {
+    let store = MemoryByteStore::new();
+    store.insert(
+        "mem://nd.tif",
+        make_u8_cog(
+            16,
+            16,
+            1,
+            GeoTiffLayout::Chunky,
+            &[],
+            Some("0"),
+            Some(16),
+            &vec![1u8; 256],
+        ),
+    );
+    let ctx = crate::context::TilerContext::new(store, 1024 * 1024);
+    let cog = ctx.open_cog("mem://nd.tif").await.unwrap();
+
+    // The raw trait default mints a fresh id per call (the bug this memo avoids).
+    assert_ne!(
+        ctx.store.with_nodata(&cog, Some(255.0)).id,
+        ctx.store.with_nodata(&cog, Some(255.0)).id
+    );
+
+    let a = ctx.with_nodata(&cog, Some(255.0));
+    let b = ctx.with_nodata(&cog, Some(255.0));
+    assert_eq!(a.id, b.id);
+    assert!(Arc::ptr_eq(&a, &b));
+    assert_ne!(a.id, cog.id);
+    let c = ctx.with_nodata(&cog, Some(7.0));
+    assert_ne!(c.id, a.id);
+    assert_ne!(c.id, cog.id);
+    // Identity overrides stay the parent.
+    assert!(Arc::ptr_eq(&cog, &ctx.with_nodata(&cog, Some(0.0))));
+    assert!(Arc::ptr_eq(&cog, &ctx.with_nodata(&cog, None)));
+
+    let r1 = ctx.with_rpc(&cog, valid_rpc());
+    let r2 = ctx.with_rpc(&cog, valid_rpc());
+    assert_eq!(r1.id, r2.id);
+    assert_ne!(r1.id, cog.id);
+
+    // Evicting the parent drops its views: the next call mints a new id.
+    assert!(ctx.evict_cog_by_uri("mem://nd.tif"));
+    assert_ne!(ctx.with_nodata(&cog, Some(255.0)).id, a.id);
+}
+
 #[cfg(feature = "native-io")]
 #[test]
 fn cog_store_trait_metadata_overrides() {

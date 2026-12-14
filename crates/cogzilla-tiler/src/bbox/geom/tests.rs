@@ -668,3 +668,103 @@ fn wgs84_ref() -> &'static CrsModel {
     static W: std::sync::OnceLock<CrsModel> = std::sync::OnceLock::new();
     W.get_or_init(|| CrsModel::WGS84)
 }
+
+#[tokio::test]
+async fn antimeridian_read_on_global_cog_splits_into_two_column_runs() {
+    // Small real COG, then patched to look like a global 86,400 x 43,200 EPSG:4326 raster with
+    // 512-px blocks (169 x 85 blocks) so only planning (not fetching) is exercised.
+    let (ctx, cog) = open_cog(
+        "mem://global.tif",
+        make_cog(64, 64, [-180.0, -90.0, 180.0, 90.0], 4326, Some(16), false),
+    )
+    .await;
+    let mut idx = (*cog.index).clone();
+    let mut ifds = (*idx.ifds).to_vec();
+    let ifd = &mut ifds[0];
+    ifd.width = 86_400;
+    ifd.height = 43_200;
+    ifd.tile_width = 512;
+    ifd.tile_height = 512;
+    ifd.tiles_across = 86_400u32.div_ceil(512);
+    ifd.tiles_down = 43_200u32.div_ceil(512);
+    ifd.pixel_to_crs.a = 360.0 / 86_400.0;
+    ifd.pixel_to_crs.c = -180.0;
+    ifd.pixel_to_crs.e = -180.0 / 43_200.0;
+    ifd.pixel_to_crs.f = 90.0;
+    ifd.crs_to_pixel.a = 240.0;
+    ifd.crs_to_pixel.c = 43_200.0;
+    ifd.crs_to_pixel.e = -240.0;
+    ifd.crs_to_pixel.f = 21_600.0;
+    let tiles_across = ifd.tiles_across;
+    idx.ifds = ifds.into();
+    let cog = Arc::new(cogzilla_io::OpenedCog::from_index(
+        777_001,
+        "mem://global.tif",
+        idx,
+    ));
+
+    let bbox = [179.0, -5.0, 181.0, 0.0];
+    let (crs, ifd_idx, dlx, dly, target_rx, target_ry) =
+        select_ifd_for_bbox(&ctx, &cog, bbox, wgs84_ref(), false, 480, 1200).unwrap();
+    let ortho = OrthoOptions::default();
+    let geom = build_bbox_grid_geom(
+        &ctx,
+        &Default::default(),
+        &cog,
+        BboxGridGeomParams {
+            crs: &crs,
+            ifd_idx,
+            bbox,
+            dst_affine: None,
+            dst_crs: wgs84_ref(),
+            native_preview: false,
+            w: 480,
+            h: 1200,
+            dlx,
+            dly,
+            target_rx,
+            target_ry,
+            poly_mask: None,
+            resample: ResampleMode::Nearest,
+            halo_out_px: 0,
+            ortho: &ortho,
+            rpc_ctx: None,
+        },
+    )
+    .await
+    .expect("antimeridian geom");
+
+    // The single [tx0, tx1] rectangle spans the globe (500+ blocks, right at the 512 cap)...
+    assert!(
+        geom.grid_w * geom.grid_h > 500,
+        "{}x{}",
+        geom.grid_w,
+        geom.grid_h
+    );
+    // ...but only the two edge runs are actually fetched.
+    let (a, b) = geom.hole_cols.expect("hole between the two edge runs");
+    assert_eq!((geom.tx0, geom.tx1), (0, tiles_across - 1));
+    assert!(a > 0 && b < tiles_across - 1);
+    let fetched = (geom.grid_w - (b - a + 1)) * geom.grid_h;
+    assert!((4..=16).contains(&fetched), "fetched {fetched} blocks");
+}
+
+#[test]
+fn antimeridian_hole_ignores_small_gaps_and_contiguous_reads() {
+    let bounds = |u: f32| (u as u32, u as u32);
+    // Two edge runs on a 100-column raster (tile width 1): gap of 98 > 50.
+    assert_eq!(
+        super::antimeridian_hole(&[0.0, 1.0, 98.0, 99.0], (0, 99), 100, 1, bounds),
+        Some((2, 97))
+    );
+    // Contiguous read: no hole.
+    assert_eq!(
+        super::antimeridian_hole(&[10.0, 11.0, 12.0], (10, 12), 100, 1, bounds),
+        None
+    );
+    // Gap not exceeding half the columns: no hole.
+    assert_eq!(
+        super::antimeridian_hole(&[0.0, 40.0], (0, 40), 100, 1, bounds),
+        None
+    );
+}

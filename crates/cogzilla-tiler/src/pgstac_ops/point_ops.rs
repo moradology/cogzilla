@@ -157,7 +157,7 @@ pub async fn sample_mosaic_points<S: crate::block_store::CogBlockStore>(
                 let cog = tiler
                     .open_cog(href)
                     .await
-                    .map(|c| tiler.store.with_nodata(&c, nodata))?;
+                    .map(|c| tiler.with_nodata(&c, nodata))?;
                 let sampled = match sample_cog_points_at_ifd_with_ortho(
                     &tiler,
                     &cog,

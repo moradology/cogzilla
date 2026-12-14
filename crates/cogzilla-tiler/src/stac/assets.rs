@@ -278,14 +278,14 @@ async fn apply_cog_nodata_and_rpc<S: CogBlockStore>(
     let mut cog = cog;
     if cog.index.rpc.is_none() {
         if let Some(rpc) = meta_rpc.or(item_rpc) {
-            cog = ctx.store.with_rpc(&cog, rpc);
+            cog = ctx.with_rpc(&cog, rpc);
         } else if let Some(rpb_href) = sidecar_href
             && let Some(rpc) = load_rpb_sidecar_cached(ctx, rpb_href).await
         {
-            cog = ctx.store.with_rpc(&cog, (*rpc).clone());
+            cog = ctx.with_rpc(&cog, (*rpc).clone());
         }
     }
-    ctx.store.with_nodata(&cog, nodata)
+    ctx.with_nodata(&cog, nodata)
 }
 
 #[derive(Debug, Clone)]

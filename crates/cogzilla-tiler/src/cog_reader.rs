@@ -73,7 +73,7 @@ impl<S: CogBlockStore> CogReader<S> {
         }
         let (_, geobox) = crate::reader::prepare_render_target(geobox, plan)?;
         let grid = crate::plan::grid::ValidatedGrid::try_new(&geobox)?;
-        let cog = self.ctx.store.with_nodata(&self.cog, plan.nodata_override);
+        let cog = self.ctx.with_nodata(&self.cog, plan.nodata_override);
         let nodata = normalize_nodata_override(&cog, plan.nodata_override);
         let rpc = crate::ortho::resolve_cog_rpc(&cog, &plan.ortho)?;
         if crate::plan::XyzFastPathCheck::from_plan(
@@ -522,7 +522,7 @@ pub(crate) async fn render_cog_slice_with_receipt<S: CogBlockStore>(
     }
     let cogs: Vec<Arc<OpenedCog>> = raw_cogs
         .iter()
-        .map(|c| ctx.store.with_nodata(c, plan.nodata_override))
+        .map(|c| ctx.with_nodata(c, plan.nodata_override))
         .collect();
     let effective_nodata = match mode {
         CogRenderMode::Single => normalize_nodata_override(&cogs[0], plan.nodata_override),
@@ -815,7 +815,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
             let w = grid.width();
             let h = grid.height();
             let pixels = grid.pixel_count();
-            let cog = ctx.store.with_nodata(&cog, opts.nodata_override);
+            let cog = ctx.with_nodata(&cog, opts.nodata_override);
             let nodata_f32 = normalize_nodata_override(&cog, opts.nodata_override);
 
             // Handle raw Complex SAR (re, im) read -> contiguous interleaved `RasterPlanes::ComplexF32`.
@@ -1051,7 +1051,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         let cog = Arc::clone(&self.cog);
         let opts = opts.clone();
         async move {
-            let cog = ctx.store.with_nodata(&cog, opts.nodata_override);
+            let cog = ctx.with_nodata(&cog, opts.nodata_override);
             let sampled = sample_single_cog_point(
                 &ctx,
                 &cog,
@@ -1086,7 +1086,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         let cog = Arc::clone(&self.cog);
         let opts = opts.clone();
         async move {
-            let cog = ctx.store.with_nodata(&cog, opts.nodata_override);
+            let cog = ctx.with_nodata(&cog, opts.nodata_override);
             let json = compute_statistics_with_options_and_ortho(
                 &ctx,
                 &cog,

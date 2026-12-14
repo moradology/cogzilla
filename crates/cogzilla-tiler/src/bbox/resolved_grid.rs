@@ -191,6 +191,7 @@ pub(super) async fn resolve_grid_with_ortho<S: CogBlockStore>(
         &planar_bands,
         Some(&multi_slot_bands),
         return_mask,
+        geom.hole_cols,
     )
     .await?;
     let decode_mask = decode_mask_for_ifd(ifd, return_mask);
@@ -228,11 +229,17 @@ pub(super) async fn fetch_bbox_cog_tiles<S: CogBlockStore>(
     planar_bands: &[u16],
     multi_slot_bands: Option<&[u16]>,
     return_mask: bool,
+    hole_cols: Option<(u32, u32)>,
 ) -> Result<Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>, TilerError> {
+    let in_hole = |tx: u32| hole_cols.is_some_and(|(a, b)| (a..=b).contains(&tx));
+    let hole_w = hole_cols.map_or(0, |(a, b)| b - a + 1).min(tx1 - tx0 + 1);
+    // Only blocks actually fetched count against MAX_BLOCKS_PER_REQUEST; the indices vectors
+    // stay full-grid-shaped (hole columns are `None`) so tile lookup is unchanged.
     let grid_len = ((tx1 - tx0 + 1) * (ty1 - ty0 + 1)) as usize;
+    let fetched_len = ((tx1 - tx0 + 1 - hole_w) * (ty1 - ty0 + 1)) as usize;
     let ifd = &cogs[0].index.ifds[ifd_idx];
     if cogs.len() == 1 {
-        let planned_blocks = grid_len.saturating_mul(if is_single_planar {
+        let planned_blocks = fetched_len.saturating_mul(if is_single_planar {
             planar_bands.len().max(1)
         } else {
             1
@@ -243,12 +250,12 @@ pub(super) async fn fetch_bbox_cog_tiles<S: CogBlockStore>(
                 cogzilla_io::MAX_BLOCKS_PER_REQUEST
             )));
         }
-        let mut indices = Vec::with_capacity(planned_blocks);
+        let mut indices = Vec::with_capacity(grid_len);
         let bands: &[u16] = if is_single_planar { planar_bands } else { &[0] };
         for &band in bands {
             for ty in ty0..=ty1 {
                 for tx in tx0..=tx1 {
-                    indices.push(Some(ifd.tile_index(tx, ty, band) as u32));
+                    indices.push((!in_hole(tx)).then(|| ifd.tile_index(tx, ty, band) as u32));
                 }
             }
         }
@@ -256,9 +263,9 @@ pub(super) async fn fetch_bbox_cog_tiles<S: CogBlockStore>(
             fetch_blocks_for_mask_mode(engine, &cogs[0], ifd_idx, &indices, return_mask).await?,
         ]);
     }
-    if grid_len > cogzilla_io::MAX_BLOCKS_PER_REQUEST {
+    if fetched_len > cogzilla_io::MAX_BLOCKS_PER_REQUEST {
         return Err(TilerError::BadRequest(format!(
-            "bbox request spans {grid_len} source blocks per asset, exceeding limit ({})",
+            "bbox request spans {fetched_len} source blocks per asset, exceeding limit ({})",
             cogzilla_io::MAX_BLOCKS_PER_REQUEST
         )));
     }
@@ -271,7 +278,7 @@ pub(super) async fn fetch_bbox_cog_tiles<S: CogBlockStore>(
         let mut indices = Vec::with_capacity(grid_len);
         for ty in ty0..=ty1 {
             for tx in tx0..=tx1 {
-                indices.push(Some(c_ifd.tile_index(tx, ty, plane) as u32));
+                indices.push((!in_hole(tx)).then(|| c_ifd.tile_index(tx, ty, plane) as u32));
             }
         }
         per_cog_indices.push(indices);

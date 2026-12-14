@@ -30,6 +30,54 @@ pub(super) struct BboxGridGeom {
     pub(super) ty1: u32,
     pub(super) grid_w: u32,
     pub(super) grid_h: u32,
+    /// Inclusive block-column run inside `tx0..=tx1` that no output column samples. Set when an
+    /// antimeridian-crossing read touches both raster edges so the single `[min_u, max_u]`
+    /// rectangle would otherwise span the whole globe; those columns are fetched as `None`.
+    pub(super) hole_cols: Option<(u32, u32)>,
+}
+
+/// Largest run of block columns in `tx0..=tx1` that no sampled `u` touches, when that run is
+/// wider than half the raster's block columns (an antimeridian wrap, not an ordinary gap).
+fn antimeridian_hole(
+    u_cols: &[f32],
+    (tx0, tx1): (u32, u32),
+    tiles_across: u32,
+    tile_width: u32,
+    mut col_bounds: impl FnMut(f32) -> (u32, u32),
+) -> Option<(u32, u32)> {
+    if tiles_across < 2 || tx1 <= tx0 {
+        return None;
+    }
+    let mut covered = vec![false; (tx1 - tx0 + 1) as usize];
+    let mut last = f32::NAN;
+    for &u in u_cols.iter().filter(|u| u.is_finite()) {
+        if u == last {
+            continue;
+        }
+        last = u;
+        let (c0, c1) = col_bounds(u);
+        let lo = (c0 / tile_width).clamp(tx0, tx1);
+        let hi = (c1 / tile_width).clamp(tx0, tx1);
+        for t in lo..=hi {
+            covered[(t - tx0) as usize] = true;
+        }
+    }
+    let (mut best, mut run_start) = (None::<(u32, u32)>, None::<u32>);
+    for (i, &c) in covered.iter().chain(std::iter::once(&true)).enumerate() {
+        let t = tx0 + i as u32;
+        match (c, run_start) {
+            (false, None) => run_start = Some(t),
+            (true, Some(a)) => {
+                let len = t - a;
+                if best.is_none_or(|(x, y)| len > y - x + 1) {
+                    best = Some((a, t - 1));
+                }
+                run_start = None;
+            }
+            _ => {}
+        }
+    }
+    best.filter(|&(a, b)| b - a + 1 > tiles_across / 2)
 }
 
 pub fn select_ifd_for_bbox<S: CogBlockStore>(
@@ -963,6 +1011,19 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
     let tx0 = (c0 / ifd.tile_width).min(tx1);
     let ty1 = (r1 / ifd.tile_height).min(ifd.tiles_down.saturating_sub(1));
     let ty0 = (r0 / ifd.tile_height).min(ty1);
+    let hole_cols = if empty_but_overlapping {
+        None
+    } else {
+        match &coord_map {
+            BboxCoordMap::Separable { u_cols, .. }
+            | BboxCoordMap::SeparableMasked { u_cols, .. } => {
+                antimeridian_hole(u_cols, (tx0, tx1), ifd.tiles_across, ifd.tile_width, |u| {
+                    bounds(u, u, footprint_sx, ifd.width)
+                })
+            }
+            _ => None,
+        }
+    };
     Ok(BboxGridGeom {
         coord_map,
         footprint_sx,
@@ -975,6 +1036,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         ty1,
         grid_w: tx1 - tx0 + 1,
         grid_h: ty1 - ty0 + 1,
+        hole_cols,
     })
 }
 

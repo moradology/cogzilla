@@ -183,6 +183,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         ty1,
         grid_w,
         grid_h,
+        hole_cols,
     } = geom;
     let primary = &cogs[0];
     let ifd = &primary.index.ifds[ifd_idx];
@@ -244,6 +245,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             &planar_bands,
             None,
             return_mask,
+            hole_cols,
         )
         .await?
     };
