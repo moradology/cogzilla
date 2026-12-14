@@ -259,12 +259,87 @@ fn compression_helpers_enforce_size_caps_and_reject_corrupt_or_unsupported() {
         let compressed = compress_pmtiles_bytes(&payload, comp).unwrap();
         assert!(matches!(
             decompress_pmtiles_bytes(&compressed, comp, 32),
-            Err(PmTilesError::Decompress(_))
+            Err(PmTilesError::SizeCapExceeded { limit: 32, .. })
         ));
         assert!(matches!(
             decompress_pmtiles_bytes(b"not-a-valid-stream", comp, 1024),
             Err(PmTilesError::Decompress(_))
         ));
+    }
+}
+
+/// Encoder-independent RFC 8878 Zstd frame using raw blocks, so tests run even without `c-codecs`.
+fn zstd_raw_frame(payload: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x50];
+    if payload.is_empty() {
+        frame.extend_from_slice(&[0x01, 0x00, 0x00]);
+        return frame;
+    }
+    let chunks: Vec<&[u8]> = payload.chunks(3_000).collect();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let last = u32::from(i + 1 == chunks.len());
+        let header = ((chunk.len() as u32) << 3) | last;
+        frame.extend_from_slice(&header.to_le_bytes()[..3]);
+        frame.extend_from_slice(chunk);
+    }
+    frame
+}
+
+#[test]
+fn decompress_keeps_limit_and_corrupt_error_kinds_for_every_compression_2767() {
+    use cogzilla_codec::ErrorKind;
+    let payload: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+    let len = payload.len();
+    for comp in [
+        Compression::None,
+        Compression::Gzip,
+        Compression::Brotli,
+        Compression::Zstd,
+    ] {
+        let (stored, empty_stored) = if comp == Compression::Zstd {
+            (zstd_raw_frame(&payload), zstd_raw_frame(&[]))
+        } else {
+            (
+                compress_pmtiles_bytes(&payload, comp).unwrap(),
+                compress_pmtiles_bytes(&[], comp).unwrap(),
+            )
+        };
+        assert_eq!(
+            decompress_pmtiles_bytes(&stored, comp, len).unwrap(),
+            payload,
+            "{comp:?}"
+        );
+        assert!(
+            decompress_pmtiles_bytes(&empty_stored, comp, 0)
+                .unwrap()
+                .is_empty(),
+            "{comp:?} empty max=0"
+        );
+        for max in [len - 1, 0] {
+            let err = decompress_pmtiles_bytes(&stored, comp, max).unwrap_err();
+            assert!(
+                matches!(err, PmTilesError::SizeCapExceeded { limit, actual } if limit == max && actual > max),
+                "{comp:?} max={max}: {err:?}"
+            );
+            assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{comp:?} max={max}");
+        }
+        if comp == Compression::None {
+            continue; // stored bytes are the payload: nothing to corrupt
+        }
+        for bytes in [&b"not-a-valid-stream"[..], &stored[..stored.len() / 2]] {
+            let err = decompress_pmtiles_bytes(bytes, comp, len).unwrap_err();
+            assert!(
+                matches!(err, PmTilesError::Decompress(_)),
+                "{comp:?}: {err:?}"
+            );
+            assert_eq!(err.kind(), ErrorKind::Corrupt, "{comp:?}");
+        }
+        let err0 = decompress_pmtiles_bytes(b"not-a-valid-stream", comp, 0).unwrap_err();
+        assert!(
+            matches!(err0, PmTilesError::Decompress(_)),
+            "{comp:?} max=0: {err0:?}"
+        );
+        assert_eq!(err0.kind(), ErrorKind::Corrupt, "{comp:?} max=0");
     }
 }
 

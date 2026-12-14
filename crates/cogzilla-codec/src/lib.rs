@@ -517,9 +517,6 @@ pub fn decompress_brotli_limited(
     input: &[u8],
     max_out_bytes: usize,
 ) -> Result<Vec<u8>, CodecError> {
-    if max_out_bytes == 0 {
-        return Err(CodecError::OutputLimitExceeded { limit: 0 });
-    }
     let mut reader = brotli::Decompressor::new(input, 4096);
     read_to_vec_capped(
         &mut reader,
@@ -554,9 +551,6 @@ pub fn decompress_gzip_limited(input: &[u8], max_out_bytes: usize) -> Result<Vec
     }
     #[cfg(feature = "deflate")]
     {
-        if max_out_bytes == 0 {
-            return Err(CodecError::OutputLimitExceeded { limit: 0 });
-        }
         decompress_deflate_capped(input, max_out_bytes, DeflateWrapper::Gzip).map_err(|e| match e {
             CodecError::SizeMismatch { .. } => CodecError::OutputLimitExceeded {
                 limit: max_out_bytes,
@@ -865,10 +859,14 @@ impl ThreadCodecState {
         src: &[u8],
         max_out_bytes: usize,
     ) -> Result<Vec<u8>, CodecError> {
-        if max_out_bytes == 0 {
-            return Err(CodecError::ZstdHeader("zstd payload exceeds 0 B limit"));
+        let limit_exceeded = CodecError::OutputLimitExceeded {
+            limit: max_out_bytes,
+        };
+        // A declared content size above the cap is a limit violation, not a corrupt frame.
+        match validate_zstd_header(src, max_out_bytes) {
+            Err(CodecError::SizeMismatch { .. }) => return Err(limit_exceeded),
+            other => other?,
         }
-        validate_zstd_header(src, max_out_bytes)?;
         // SAFETY: `validate_zstd_header` checked `src.len() >= 4` and a valid non-error header.
         let content_size =
             unsafe { zstd_sys::ZSTD_getFrameContentSize(src.as_ptr().cast(), src.len()) };
@@ -886,7 +884,13 @@ impl ThreadCodecState {
                 .saturating_mul(8)
                 .clamp(4096usize.min(max_out_bytes), max_out_bytes)
         };
+        // `decompress_zstd_capped_vec` reports `SizeMismatch` only when zstd still returns
+        // `dstSize_tooSmall` with the buffer already grown to `max_out_bytes`.
         self.decompress_zstd_capped_vec(src, max_out_bytes, initial_cap)
+            .map_err(|e| match e {
+                CodecError::SizeMismatch { .. } => limit_exceeded,
+                other => other,
+            })
     }
 
     #[cfg(all(
@@ -1060,14 +1064,65 @@ pub fn validate_zstd_header(src: &[u8], max_out: usize) -> Result<(), CodecError
 }
 
 #[cfg(not(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32"))))]
-pub fn validate_zstd_header(src: &[u8], _max_out: usize) -> Result<(), CodecError> {
+pub fn validate_zstd_header(src: &[u8], max_out: usize) -> Result<(), CodecError> {
     if src.len() < 4 {
         return Err(CodecError::ZstdHeader("truncated zstd frame"));
     }
     // Zstd magic number: 0xFD2FB528 (little-endian) or skippable frame 0x184D2A50..=0x184D2A5F
     let magic = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
-    if magic != 0xFD2F_B528 && (magic & 0xFFFF_FFF0) != 0x184D_2A50 {
+    if (magic & 0xFFFF_FFF0) == 0x184D_2A50 {
+        return Ok(());
+    }
+    if magic != 0xFD2F_B528 {
         return Err(CodecError::ZstdHeader("corrupt zstd frame header"));
+    }
+    // Parse RFC 8878 §3.1.1.1 Frame_Header_Descriptor to check declared Frame_Content_Size
+    // before initializing ruzstd (whose default 128 MiB window cap would otherwise report
+    // single-segment oversized frames as ZstdHeader instead of SizeMismatch/OutputLimitExceeded).
+    let Some(&fhd) = src.get(4) else {
+        return Err(CodecError::ZstdHeader("truncated zstd frame"));
+    };
+    // RFC 8878 §3.1.1.1.1: Reserved_Bit (bit 3) MUST be zero.
+    if (fhd & 0x08) != 0 {
+        return Err(CodecError::ZstdHeader("corrupt zstd frame header"));
+    }
+    let fcs_flag = fhd >> 6;
+    let single_segment = (fhd & 0x20) != 0;
+    let dict_id_flag = fhd & 0x03;
+    let window_len = usize::from(!single_segment);
+    let dict_id_len = match dict_id_flag {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        _ => 4,
+    };
+    let fcs_len = match (fcs_flag, single_segment) {
+        (0, false) => 0,
+        (0, true) => 1,
+        (1, _) => 2,
+        (2, _) => 4,
+        _ => 8,
+    };
+    let fcs_off = 5 + window_len + dict_id_len;
+    if src.len() < fcs_off + fcs_len {
+        return Err(CodecError::ZstdHeader("truncated zstd frame"));
+    }
+    if fcs_len > 0 {
+        let fcs = &src[fcs_off..fcs_off + fcs_len];
+        let content_size = match fcs_len {
+            1 => u64::from(fcs[0]),
+            2 => u64::from(u16::from_le_bytes([fcs[0], fcs[1]])) + 256,
+            4 => u64::from(u32::from_le_bytes([fcs[0], fcs[1], fcs[2], fcs[3]])),
+            _ => u64::from_le_bytes([
+                fcs[0], fcs[1], fcs[2], fcs[3], fcs[4], fcs[5], fcs[6], fcs[7],
+            ]),
+        };
+        if content_size > max_out as u64 {
+            return Err(CodecError::SizeMismatch {
+                expected: max_out,
+                got: usize::try_from(content_size).unwrap_or(usize::MAX),
+            });
+        }
     }
     Ok(())
 }
@@ -1536,6 +1591,9 @@ pub fn brotli_to_vec(_src: &[u8], _max_bytes: usize) -> Result<Vec<u8>, CodecErr
 
 /// Decompress a Zstd frame with an upper bound `max_out_bytes`, using an exponential growth loop
 /// when the frame header omits `content_size` (`ZSTD_CONTENTSIZE_UNKNOWN`).
+///
+/// Output larger than `max_out_bytes` (declared in the header or found while decoding) returns
+/// [`CodecError::OutputLimitExceeded`]; malformed frames keep their corrupt-data errors.
 #[cfg(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32")))]
 pub fn decompress_zstd_limited(src: &[u8], max_out_bytes: usize) -> Result<Vec<u8>, CodecError> {
     CODEC_STATE.with(|cell| {
@@ -1549,10 +1607,14 @@ pub fn decompress_zstd_limited(src: &[u8], max_out_bytes: usize) -> Result<Vec<u
     not(all(feature = "c-codecs", not(target_arch = "wasm32")))
 ))]
 pub fn decompress_zstd_limited(src: &[u8], max_out_bytes: usize) -> Result<Vec<u8>, CodecError> {
-    if max_out_bytes == 0 {
-        return Err(CodecError::ZstdHeader("zstd payload exceeds 0 B limit"));
+    match validate_zstd_header(src, max_out_bytes) {
+        Err(CodecError::SizeMismatch { .. }) => {
+            return Err(CodecError::OutputLimitExceeded {
+                limit: max_out_bytes,
+            });
+        }
+        other => other?,
     }
-    validate_zstd_header(src, max_out_bytes)?;
     let mut dec = ruzstd::decoding::StreamingDecoder::new(src)
         .map_err(|_| CodecError::ZstdHeader("corrupt zstd frame header"))?;
     read_to_vec_capped(
@@ -1560,9 +1622,8 @@ pub fn decompress_zstd_limited(src: &[u8], max_out_bytes: usize) -> Result<Vec<u
         src.len(),
         max_out_bytes,
         |_| CodecError::Zstd(1),
-        |got| CodecError::SizeMismatch {
-            expected: max_out_bytes,
-            got,
+        |_| CodecError::OutputLimitExceeded {
+            limit: max_out_bytes,
         },
     )
 }
@@ -2588,7 +2649,15 @@ fn decode_tile_rows_exact_impl(
                         let max_cap = expected_bytes
                             .saturating_mul(2)
                             .clamp(65_536, MAX_DECODED_TILE_BYTES);
-                        Some(st.decompress_zstd_limited_vec(compressed, max_cap)?)
+                        Some(
+                            st.decompress_zstd_limited_vec(compressed, max_cap)
+                                .map_err(|e| match e {
+                                    CodecError::OutputLimitExceeded { .. } => CodecError::Lerc(
+                                        "LERC_ZSTD payload exceeds tile size cap".into(),
+                                    ),
+                                    other => other,
+                                })?,
+                        )
                     }
                     _ => None,
                 };
