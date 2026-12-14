@@ -27,13 +27,6 @@ on:
         type: choice
         options: [generic, native]
         default: generic
-      runner:
-        description: >-
-          Where to run. "self-hosted" targets the dedicated `thales` runner
-          for strict, low-noise regression ratchets.
-        type: choice
-        options: [ubuntu-24.04, self-hosted]
-        default: ubuntu-24.04
       fail_regression_pct:
         description: >-
           Fail if any case is more than this percent slower than the baseline
@@ -78,7 +71,7 @@ jobs:
       DETERMINISTIC_ONLY: ${{ inputs.deterministic_only }}
     outputs:
       ratchet: ${{ steps.ratchet.outcome }}
-    runs-on: ${{ github.event_name != 'pull_request' && (inputs.runner || vars.COGMARK_RUNNER) == 'self-hosted' && fromJSON('["self-hosted","thales"]') || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 180
     services:
       pgstac:
