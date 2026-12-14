@@ -921,6 +921,30 @@ pub fn resolve_sel_range_indices_values(
     }
 }
 
+/// Resolve a range using the source dtype to distinguish narrow integers from
+/// floats in [`CoordValues::Numeric`]. Packing and CF time change the label domain.
+pub fn resolve_sel_range_indices_for_array(
+    spec: &SelDimSpec,
+    coords: &CoordValues,
+    meta: &ArrayMeta,
+    cf_time: Option<&CfTimeUnits>,
+) -> Result<Vec<(usize, f64)>, ZarrError> {
+    use cogzilla_raster::SampleType::*;
+    if let CoordValues::Numeric(values) = coords
+        && cf_time.is_none()
+        && matches!(meta.dtype, Int8 | Uint8 | Int16 | Uint16 | Int32 | Uint32)
+        && meta.scale_offset_f64().is_none()
+    {
+        // Widening these coordinates was lossless, but parsing decimal bounds
+        // through f64 can round a fractional endpoint onto an integer label.
+        return integer_range(
+            spec,
+            values.iter().map(|&v| v.is_finite().then_some(v as i128)),
+        );
+    }
+    resolve_sel_range_indices_values(spec, coords, cf_time)
+}
+
 fn integer_range(
     spec: &SelDimSpec,
     coords: impl ExactSizeIterator<Item = Option<i128>>,

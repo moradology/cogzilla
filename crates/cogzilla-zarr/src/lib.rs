@@ -201,7 +201,7 @@ pub use reader::{
 pub use sel::{
     CfCalendar, CfTimeUnits, CoordValues, SelDimSpec, SelMethod, parse_sel_params,
     resolve_sel_indices, resolve_sel_indices_values, resolve_sel_range_indices,
-    resolve_sel_range_indices_values,
+    resolve_sel_range_indices_for_array, resolve_sel_range_indices_values,
 };
 pub use select::{
     ArrangedDims, NonSpatialAxis, SelectedVariable, arrange_dims, check_vector_pair,

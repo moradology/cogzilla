@@ -486,6 +486,20 @@ async fn resolve_zarr_profile_target_falls_back_or_selects_coarser_pyramid_level
             &[7.5, 6.5, 5.5, 4.5, 3.5, 2.5, 1.5, 0.5],
             json!({"_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude"}),
         )
+        .coord_f64(
+            "0/time",
+            &[10., 20., 30.],
+            json!({"_ARRAY_DIMENSIONS":["time"]}),
+        )
+        .array_meta(
+            "0/cube",
+            &[3, 8, 8],
+            &[1, 8, 8],
+            "<f4",
+            &["time", "y", "x"],
+            json!("NaN"),
+            json!({}),
+        )
         .array_meta(
             "0/dem",
             &[8, 8],
@@ -505,6 +519,20 @@ async fn resolve_zarr_profile_target_falls_back_or_selects_coarser_pyramid_level
             "1/y",
             &[7.0, 5.0, 3.0, 1.0],
             json!({"_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude"}),
+        )
+        .coord_f64(
+            "1/time",
+            &[10., 30., 40.],
+            json!({"_ARRAY_DIMENSIONS":["time"]}),
+        )
+        .array_meta(
+            "1/cube",
+            &[3, 4, 4],
+            &[1, 4, 4],
+            "<f4",
+            &["time", "y", "x"],
+            json!("NaN"),
+            json!({}),
         )
         .array_meta(
             "1/dem",
@@ -570,7 +598,7 @@ async fn resolve_zarr_profile_target_falls_back_or_selects_coarser_pyramid_level
         &hierarchy,
         None,
         &sel_var,
-        base_geo,
+        Arc::clone(&base_geo),
         None,
         &[],
         None,
@@ -583,4 +611,33 @@ async fn resolve_zarr_profile_target_falls_back_or_selects_coarser_pyramid_level
     .await;
     assert_eq!(coarse_target.store_prefix, "1/dem");
     assert_eq!(coarse_target.geo.width, 4);
+
+    // Each level has its own time index. Index 1 means 20 at base and 30 at overview.
+    let cube = select_variable(&hierarchy, Some("0"), Some("cube")).unwrap();
+    for (time, base_band, prefix, width) in [(30, 2, "1/cube", 4), (20, 1, "0/cube", 8)] {
+        let target = resolve_zarr_profile_target(
+            &caches,
+            Some(base),
+            &revision,
+            &adapter,
+            &hierarchy,
+            None,
+            &cube,
+            Arc::clone(&base_geo),
+            Some(base_band),
+            &[format!("time={time}")],
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(500_000.0),
+        )
+        .await;
+        assert_eq!(target.store_prefix, prefix, "time={time}");
+        assert_eq!(target.band_idx, Some(1));
+        assert_eq!(target.geo.width, width);
+        assert_eq!(target.meta.shape, [3, width as u64, width as u64]);
+        assert_eq!((target.x_axis, target.y_axis), (2, 1));
+    }
 }
