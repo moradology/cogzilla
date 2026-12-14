@@ -373,19 +373,6 @@ fn column_type_from_u8_maps_all_15_variants() {
 }
 
 #[test]
-fn geometry_type_from_u8_maps_all_variants() {
-    assert_eq!(GeometryType::from_u8(0), GeometryType::Unknown);
-    assert_eq!(GeometryType::from_u8(1), GeometryType::Point);
-    assert_eq!(GeometryType::from_u8(2), GeometryType::LineString);
-    assert_eq!(GeometryType::from_u8(3), GeometryType::Polygon);
-    assert_eq!(GeometryType::from_u8(4), GeometryType::MultiPoint);
-    assert_eq!(GeometryType::from_u8(5), GeometryType::MultiLineString);
-    assert_eq!(GeometryType::from_u8(6), GeometryType::MultiPolygon);
-    assert_eq!(GeometryType::from_u8(7), GeometryType::GeometryCollection);
-    assert_eq!(GeometryType::from_u8(99), GeometryType::Unknown);
-}
-
-#[test]
 fn packed_rtree_level_bounds_clamps_node_size_one_to_two() {
     // With node_size=1 clamped to b=2: 4 leaves -> 2 parents -> 1 root => 7 nodes total.
     assert_eq!(
@@ -892,6 +879,96 @@ fn parse_geometry_rejects_depth_exceeding_8() {
 // ------------------------------------------------------------------------
 // FlatGeobuf header & feature parsing
 // ------------------------------------------------------------------------
+
+#[test]
+fn fgb_omitted_byte_type_preserves_following_int() {
+    let mut fb = FbBuilder::new();
+    let first = fb.push_str("delta");
+    let second = fb.push_str("count");
+    // header.fbs: Byte is the zero default, so its vtable ends after name.
+    let byte = fb.push_table(1, &[(0, FbField::Offset(first))]);
+    let int = fb.push_table(2, &[(0, FbField::Offset(second)), (1, FbField::U8(5))]);
+    let columns = fb.push_offset_vec(&[byte, int]);
+    let root = fb.push_table(8, &[(7, FbField::Offset(columns))]);
+    let header = parse_header_bytes(&fb.finish(root), 0, None).unwrap();
+    assert_eq!(header.geometry_type, GeometryType::Unknown);
+    assert_eq!(header.features_count, 0);
+    assert_eq!(header.index_node_size, 16);
+
+    let mut fb = FbBuilder::new();
+    // Little-endian u16 indices, signed byte -42, then i32 0x12345678.
+    let props = fb.push_bytes(&[0, 0, 0xd6, 1, 0, 0x78, 0x56, 0x34, 0x12]);
+    let root = fb.push_table(2, &[(1, FbField::Offset(props))]);
+    let feature = parse_feature_bytes(&fb.finish(root), &header, None).unwrap();
+    assert_eq!(
+        feature.properties,
+        BTreeMap::from([
+            ("delta".into(), ZoneValue::Int(-42)),
+            ("count".into(), ZoneValue::Int(0x12345678)),
+        ])
+    );
+}
+
+#[test]
+fn fgb_geometry_codes_in_header_feature_and_collection() {
+    fn decode(header: Option<u8>, code: Option<u8>, nested: bool) -> Result<ZoneGeometry, IoError> {
+        let bytes = match header {
+            Some(h) => make_single_table_fb(&[(2, &[h])]),
+            None => make_single_table_fb(&[]),
+        };
+        let header = parse_header_bytes(&bytes, 0, None)?;
+        let mut fb = FbBuilder::new();
+        let xy = fb.push_f64_vec(&[1., 2., 3., 4., 5., 2.]);
+        let mut fields = vec![(1, FbField::Offset(xy))];
+        if let Some(c) = code {
+            fields.push((6, FbField::U8(c)));
+        }
+        let mut geom = fb.push_table(8, &fields);
+        if nested {
+            let parts = fb.push_offset_vec(&[geom]);
+            geom = fb.push_table(8, &[(6, FbField::U8(7)), (7, FbField::Offset(parts))]);
+        }
+        let root = fb.push_table(1, &[(0, FbField::Offset(geom))]);
+        Ok(parse_feature_bytes(&fb.finish(root), &header, None)?.geometry)
+    }
+
+    // Wire order from FlatGeobuf header.fbs, independent of GeometryType.
+    // Unknown infers a polygon from three points when no type is inherited.
+    let pts = vec![[1., 2.], [3., 4.], [5., 2.]];
+    let expected = [
+        ZoneGeometry::Polygon(vec![pts.clone()]),
+        ZoneGeometry::Point(pts[0]),
+        ZoneGeometry::LineString(pts.clone()),
+        ZoneGeometry::Polygon(vec![pts.clone()]),
+        ZoneGeometry::MultiPoint(pts.clone()),
+        ZoneGeometry::MultiLineString(vec![pts.clone()]),
+        ZoneGeometry::MultiPolygon(vec![vec![pts]]),
+        ZoneGeometry::GeometryCollection(vec![]),
+    ];
+    assert_eq!(decode(Some(2), Some(0), false).unwrap(), expected[2]);
+    for code in 0..=u8::MAX {
+        for (path, result) in [
+            ("header", decode(Some(code), None, false)),
+            ("feature", decode(None, Some(code), false)),
+            ("collection", decode(None, Some(code), true)),
+        ] {
+            match expected.get(usize::from(code)) {
+                Some(g) => {
+                    let want = if path == "collection" {
+                        ZoneGeometry::GeometryCollection(vec![g.clone()])
+                    } else {
+                        g.clone()
+                    };
+                    assert_eq!(result.unwrap(), want, "{path} code {code}");
+                }
+                None => assert!(
+                    matches!(result, Err(IoError::InvalidZone(_))),
+                    "{path} code {code}: {result:?}"
+                ),
+            }
+        }
+    }
+}
 
 #[test]
 fn parse_header_bytes_extracts_crs_metadata_and_envelope() {
