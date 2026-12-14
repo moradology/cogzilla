@@ -2,7 +2,6 @@
 //! vector contour extraction, and whole-array statistics helpers.
 
 use bytes::Bytes;
-#[cfg(any(test, feature = "zonal"))]
 use cogzilla_kernel::{
     ColormapName, OutputFormat, SingleBandStyle, render_complex_tile, render_single_band,
 };
