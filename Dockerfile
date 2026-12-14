@@ -29,8 +29,11 @@ COPY --from=planner /src/recipe.json recipe.json
 # source edits do not recompile the dependency graph.
 RUN --mount=type=secret,id=private_crates_token \
     set -e; \
+    TOKEN=""; \
     if [ -s /run/secrets/private_crates_token ]; then \
         TOKEN="$(tr -d '\r\n' < /run/secrets/private_crates_token)"; \
+    fi; \
+    if [ -n "${TOKEN}" ]; then \
         export GIT_CONFIG_COUNT=2 \
                GIT_CONFIG_KEY_0="url.https://x-access-token:${TOKEN}@github.com/moradology/.insteadOf" \
                GIT_CONFIG_VALUE_0="ssh://git@github.com/moradology/" \
@@ -42,8 +45,11 @@ RUN --mount=type=secret,id=private_crates_token \
 COPY . .
 RUN --mount=type=secret,id=private_crates_token \
     set -e; \
+    TOKEN=""; \
     if [ -s /run/secrets/private_crates_token ]; then \
         TOKEN="$(tr -d '\r\n' < /run/secrets/private_crates_token)"; \
+    fi; \
+    if [ -n "${TOKEN}" ]; then \
         export GIT_CONFIG_COUNT=2 \
                GIT_CONFIG_KEY_0="url.https://x-access-token:${TOKEN}@github.com/moradology/.insteadOf" \
                GIT_CONFIG_VALUE_0="ssh://git@github.com/moradology/" \

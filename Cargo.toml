@@ -137,15 +137,15 @@ needless_range_loop = "allow"
 isoline = { version = "0.1", git = "ssh://git@github.com/moradology/isoline.git", branch = "main" }
 cmaps = { version = "0.1", git = "ssh://git@github.com/moradology/cmaps.git", branch = "main" }
 zarr-virtual = { version = "0.1", git = "ssh://git@github.com/moradology/zarr-virtual.git", branch = "main" }
-cog-header = { version = "0.2", git = "ssh://git@github.com/moradology/cog-header.git", rev = "2e82612d8204d2cd1bc19b2a0fd0aa9e38e1166c" }
+cog-header = { version = "0.2", git = "ssh://git@github.com/moradology/cog-header.git", rev = "dd506b32cc32120ac957822f769a0fe32a5cada0" }
 deltiff = { version = "0.1", git = "ssh://git@github.com/moradology/deltiff.git", branch = "main" }
 tifflzw = { version = "0.1", git = "ssh://git@github.com/moradology/tifflzw.git", branch = "main" }
 jxlite = { version = "0.1", git = "ssh://git@github.com/moradology/jxlite.git", branch = "main" }
 pnjet = { version = "0.1", git = "ssh://git@github.com/moradology/pnjet.git", branch = "main", default-features = false }
-pure-proj = { version = "0.1", git = "ssh://git@github.com/moradology/pure-proj.git", rev = "b73d35ace3811904d16e057e76d87d188f38970e" }
-pure-proj-core = { version = "0.1", git = "ssh://git@github.com/moradology/pure-proj.git", rev = "b73d35ace3811904d16e057e76d87d188f38970e", features = ["std"] }
-pure-proj-sensor = { version = "0.1", git = "ssh://git@github.com/moradology/pure-proj.git", rev = "b73d35ace3811904d16e057e76d87d188f38970e", features = ["std"] }
-exactcover = { version = "0.1", git = "ssh://git@github.com/moradology/exactcover.git", rev = "b71c38f4f56472c0516a979c5d0f5fc76a9819ed", default-features = false }
+pure-proj = { version = "0.1", git = "ssh://git@github.com/moradology/pure-proj.git", rev = "9f4f84d7bd86c6ab6e7919ae5919e640d21d1f29" }
+pure-proj-core = { version = "0.1", git = "ssh://git@github.com/moradology/pure-proj.git", rev = "9f4f84d7bd86c6ab6e7919ae5919e640d21d1f29", features = ["std"] }
+pure-proj-sensor = { version = "0.1", git = "ssh://git@github.com/moradology/pure-proj.git", rev = "9f4f84d7bd86c6ab6e7919ae5919e640d21d1f29", features = ["std"] }
+exactcover = { version = "0.1", git = "ssh://git@github.com/moradology/exactcover.git", rev = "1a265588d03aa77c6b246942dc1a9159ad103eeb", default-features = false }
 rastermath = { version = "0.1", git = "ssh://git@github.com/moradology/rastermath.git", branch = "main" }
 # Internal publishable workspace crates (lockstep version with [workspace.package]).
 # Crates with default features set `default-features = false` here so members can
@@ -153,7 +153,7 @@ rastermath = { version = "0.1", git = "ssh://git@github.com/moradology/rastermat
 # (members wanting defaults pass `default-features = true`).
 cogzilla-rt = { version = "0.15.0", path = "crates/cogzilla-rt" }
 cogzilla-raster = { version = "0.15.0", path = "crates/cogzilla-raster" }
-blosc-decode = { version = "0.1", git = "https://github.com/moradology/blosc-decode", rev = "5abe97fa3b7c2e59965449ce2bdf873904232d51" }
+blosc-decode = { version = "0.1", git = "https://github.com/moradology/blosc-decode", rev = "4aafdf6d97aebee3b665d9a90696f8f41db3e91b" }
 cogzilla-codec = { version = "0.15.0", path = "crates/cogzilla-codec", default-features = false }
 cogzilla-proj = { version = "0.15.0", path = "crates/cogzilla-proj" }
 cogzilla-tiff = { version = "0.15.0", path = "crates/cogzilla-tiff", default-features = false }

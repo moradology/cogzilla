@@ -174,7 +174,7 @@ jobs:
           build-args: |
             GIT_SHA=${{ github.sha }}
           secrets: |
-            private_crates_token=${{ secrets.PRIVATE_CRATES_TOKEN }}
+            "private_crates_token=${{ secrets.PRIVATE_CRATES_TOKEN }}"
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
       - name: Export digest

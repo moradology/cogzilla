@@ -37,11 +37,12 @@ concurrency:
   group: pages
   cancel-in-progress: false
 
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
 jobs:
   build:
     runs-on: ubuntu-latest
-    env:
-      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup-private-crates

@@ -262,7 +262,9 @@ async fn mvt_contours_isobands_and_polygonize_across_cog_stac_and_zarr() {
             .map(|p| p[1])
             .collect()
     };
-    let (ys_left, ys_right) = (seam_ys(&r_left.body, 4096), seam_ys(&r_right.body, 0));
+    let (mut ys_left, mut ys_right) = (seam_ys(&r_left.body, 4096), seam_ys(&r_right.body, 0));
+    ys_left.sort_unstable();
+    ys_right.sort_unstable();
     assert!(!ys_left.is_empty());
     assert_eq!(ys_left, ys_right, "adjacent .mvt tiles must align at seam x=4096 / x=0");
 
