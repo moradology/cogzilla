@@ -97,9 +97,11 @@ fn european_laea_quad_covers_whole_grid_for_global_bboxes() {
         covering(tms, [5.0, 45.0, 15.0, 55.0], 3),
         BTreeSet::from([(3, 3), (3, 4), (3, 5), (4, 3), (4, 4), (4, 5)])
     );
-    // Bboxes around the antipode (-170, -52), inside or on an edge, stay away from Europe.
+    // Bboxes around or just beside the antipode (-170, -52) stay away from Europe.
     for bbox in [
         [-171.0, -53.0, -169.0, -51.0],
+        [-171.0, -51.99, -169.0, -51.0],
+        [-171.0, -53.0, -169.0, -52.01],
         [-170.0, -60.0, -160.0, -40.0],
     ] {
         assert!(covering(tms, bbox, 2).is_empty(), "{bbox:?}");

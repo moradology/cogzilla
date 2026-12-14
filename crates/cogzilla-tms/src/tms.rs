@@ -3805,6 +3805,14 @@ fn domain_bounds(
         acc.min_y -= pad_y;
         acc.max_y += pad_y;
     }
+    // Near the LAEA antipode the perimeter wraps around the grid, so its bounds can
+    // enclose a grid the bbox never reaches. Clip to the grid once they leave it.
+    let [gx0, gy0, gx1, gy1] = grid;
+    if singular_point(crs).is_some()
+        && (!acc.all_ok || acc.min_x < gx0 || acc.min_y < gy0 || acc.max_x > gx1 || acc.max_y > gy1)
+    {
+        return singular_bounds(crs, [w, s, e, n], spans, grid);
+    }
     Some(if acc.all_ok {
         acc.bounds()
     } else {
