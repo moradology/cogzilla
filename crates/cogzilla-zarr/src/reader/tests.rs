@@ -977,6 +977,7 @@ async fn sharded_v3_fixedscaleoffset_and_holes_and_widening_zarr_caps() {
     // Python-generated 4x4 float64 sharded array (inner chunks 2x2) with numcodecs.fixedscaleoffset
     let zjson = br#"{
             "shape":[4,4],
+            "node_type":"array",
             "data_type":"float64",
             "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[4,4]}},
             "chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},
@@ -1062,6 +1063,7 @@ async fn sharded_v3_fixedscaleoffset_and_holes_and_widening_zarr_caps() {
                     "index_location":"end"
                 }
             }],
+            "node_type":"array",
             "zarr_format":3
         }"#;
     let wide_meta = ArrayMeta::from_v3(wide_shard_json).unwrap();
@@ -1102,6 +1104,7 @@ async fn sharded_v3_fixedscaleoffset_and_holes_and_widening_zarr_caps() {
                         "index_location":"end"
                     }
                 }],
+                "node_type":"array",
                 "zarr_format":3
             }"#;
         let dp_meta = ArrayMeta::from_v3(delta_pco_json).unwrap();
@@ -2921,7 +2924,7 @@ fn chunk_window_u64_count_prevents_32bit_overflow_1687() {
     };
     assert_eq!(win.chunk_count_u64(), 1u64 << 32);
     let meta = ArrayMeta::from_v3(
-        br#"{"zarr_format":3,"node_type":"array","shape":[65536,65536],"data_type":"float32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1,1]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["y","x"],"attributes":{}}"#,
+        br#"{"zarr_format":3,"node_type":"array","shape":[65536,65536],"data_type":"float32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1,1]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0.0,"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["y","x"],"attributes":{}}"#,
     )
     .unwrap();
     let err = win.check_caps(&meta, &ZarrCaps::default()).unwrap_err();
@@ -2932,7 +2935,7 @@ fn chunk_window_u64_count_prevents_32bit_overflow_1687() {
 async fn valid_range_handles_exact_int64_cf_unsigned_f32_endpoint_and_cap_1857() {
     // 1. Exact int64 window export applies valid_max without f64 conversion.
     let i64_meta = ArrayMeta::from_v3(
-        br#"{"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"int64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["y","x"],"attributes":{"valid_max":100}}"#,
+        br#"{"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"int64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0,"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["y","x"],"attributes":{"valid_max":100}}"#,
     )
     .unwrap();
     let mut i64_store = MemoryStore::new();
@@ -2952,7 +2955,7 @@ async fn valid_range_handles_exact_int64_cf_unsigned_f32_endpoint_and_cap_1857()
 
     // 2. CF `_Unsigned: "true"` int16 with valid_range [0, -2] -> [0, 65534].
     let u16_meta = ArrayMeta::from_v3(
-        br#"{"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"int16","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["y","x"],"attributes":{"_Unsigned":"true","valid_range":[0,-2]}}"#,
+        br#"{"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"int16","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0,"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["y","x"],"attributes":{"_Unsigned":"true","valid_range":[0,-2]}}"#,
     )
     .unwrap();
     let PackedValidity::U16(vr_u16) = PackedValidity::from_meta(&u16_meta, None) else {
@@ -2964,7 +2967,7 @@ async fn valid_range_handles_exact_int64_cf_unsigned_f32_endpoint_and_cap_1857()
 
     // 3. Float32 inclusive endpoint `valid_max: 0.1` accepts `0.1f32` and rejects next representable f32.
     let f32_meta = ArrayMeta::from_v3(
-        br#"{"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"float32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["y","x"],"attributes":{"valid_max":0.1}}"#,
+        br#"{"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"float32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0.0,"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["y","x"],"attributes":{"valid_max":0.1}}"#,
     )
     .unwrap();
     let PackedValidity::F32(vr_f32) = PackedValidity::from_meta(&f32_meta, None) else {
@@ -2980,7 +2983,7 @@ async fn valid_range_handles_exact_int64_cf_unsigned_f32_endpoint_and_cap_1857()
 
     // 4. `check_caps` accounts for U8 -> F32 promotion (4 bytes/sample) when valid_range is active.
     let u8_meta = ArrayMeta::from_v3(
-        br#"{"zarr_format":3,"node_type":"array","shape":[4,4],"data_type":"uint8","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[4,4]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["y","x"],"attributes":{"valid_range":[1,250]}}"#,
+        br#"{"zarr_format":3,"node_type":"array","shape":[4,4],"data_type":"uint8","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[4,4]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0,"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["y","x"],"attributes":{"valid_range":[1,250]}}"#,
     )
     .unwrap();
     let win = ChunkWindow::from_pixel_window(&u8_meta, 0, 0, 4, 4).unwrap();

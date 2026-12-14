@@ -413,7 +413,7 @@ fn complex_big_endian_swaps_per_component_not_across_re_im() {
 
     // v3 complex128 with big-endian bytes codec + transpose
     let meta_v3 = ArrayMeta::from_v3(
-        br#"{"zarr_format":3,"shape":[2,2],"data_type":"complex128","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":[{"name":"bytes","configuration":{"endian":"big"}}]}"#,
+        br#"{"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"complex128","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"fill_value":[0.0,0.0],"codecs":[{"name":"bytes","configuration":{"endian":"big"}}]}"#,
     )
     .unwrap();
     let dpairs: [(f64, f64); 4] = [(1.5, -2.5), (3.25, -4.75), (5.5, 6.5), (-7.25, 8.125)];
@@ -451,6 +451,7 @@ fn v2_and_v3_metadata_decode_identically() {
             "shape": v2["shape"],
             "data_type": dtype,
             "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": v2["chunks"]}},
+            "fill_value": v2.get("fill_value").cloned().unwrap_or(Value::Null),
             "codecs": codecs,
         });
         let v2_meta = ArrayMeta::from_v2_value(&v2, None).unwrap();
@@ -590,7 +591,7 @@ fn python_parity_fixedscaleoffset_v2_shuffle_zstd_and_v3_be_blosc() {
     assert_eq!(v2_vals, expected);
 
     // 2. V3 numcodecs.fixedscaleoffset(f8->i2) + bytes(big) + blosc(zstd+shuffle)
-    let v3_json = br#"{"shape":[2,3],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,3]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0.0,"codecs":[{"name":"numcodecs.fixedscaleoffset","configuration":{"offset":250.0,"scale":100.0,"dtype":"float64","astype":"int16"}},{"name":"bytes","configuration":{"endian":"big"}},{"name":"blosc","configuration":{"typesize":2,"cname":"zstd","clevel":3,"shuffle":"shuffle","blocksize":0}}],"zarr_format":3}"#;
+    let v3_json = br#"{"node_type":"array","shape":[2,3],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,3]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0.0,"codecs":[{"name":"numcodecs.fixedscaleoffset","configuration":{"offset":250.0,"scale":100.0,"dtype":"float64","astype":"int16"}},{"name":"bytes","configuration":{"endian":"big"}},{"name":"blosc","configuration":{"typesize":2,"cname":"zstd","clevel":3,"shuffle":"shuffle","blocksize":0}}],"zarr_format":3}"#;
     let v3_meta = ArrayMeta::from_v3(v3_json).unwrap();
     let v3_raw = b64_decode("AgGTAgwAAAAMAAAAHAAAAAAMAIb/oQkLAAD/mw==");
     let v3_dec = decode_chunk_bytes(&v3_meta, &v3_raw, "c/0/0").unwrap();
@@ -688,7 +689,7 @@ fn python_parity_v2_order_f_delta_crossing_i32_max_and_omitted_astype() {
 #[test]
 fn python_parity_bitround_quantize_and_astype_v2_and_v3() {
     // V3 numcodecs.bitround + numcodecs.astype + bytes + zstd
-    let v3_json = br#"{"shape":[2,2],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0.0,"codecs":[{"name":"numcodecs.bitround","configuration":{"keepbits":10}},{"name":"numcodecs.astype","configuration":{"encode_dtype":"<f4","decode_dtype":"<f8"}},{"name":"bytes","configuration":{"endian":"little"}},{"name":"zstd","configuration":{"level":3,"checksum":false}}],"zarr_format":3}"#;
+    let v3_json = br#"{"node_type":"array","shape":[2,2],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0.0,"codecs":[{"name":"numcodecs.bitround","configuration":{"keepbits":10}},{"name":"numcodecs.astype","configuration":{"encode_dtype":"<f4","decode_dtype":"<f8"}},{"name":"bytes","configuration":{"endian":"little"}},{"name":"zstd","configuration":{"level":3,"checksum":false}}],"zarr_format":3}"#;
     let v3_meta = ArrayMeta::from_v3(v3_json).unwrap();
     let v3_raw = b64_decode("KLUv/SAQgQAAAACePwBgGsYAgAE5AAAqQg==");
     let v3_bits: Vec<u64> = decode_chunk_bytes(&v3_meta, &v3_raw, "c/0/0")
@@ -938,7 +939,7 @@ fn python_parity_pcodec_all_dtypes_multichunk_v2_v3_and_fso() {
     assert_eq!(mc_got, mc_exp);
 
     // V3 numcodecs.fixedscaleoffset + numcodecs.pcodec + zstd (no bytes codec)
-    let v3_fso_pco_json = br#"{"shape":[2,3],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,3]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0.0,"codecs":[{"name":"numcodecs.fixedscaleoffset","configuration":{"offset":20.0,"scale":10.0,"dtype":"float64","astype":"int16"}},{"name":"numcodecs.pcodec","configuration":{"level":4}},{"name":"zstd","configuration":{"level":0,"checksum":false}}],"zarr_format":3}"#;
+    let v3_fso_pco_json = br#"{"node_type":"array","shape":[2,3],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,3]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0.0,"codecs":[{"name":"numcodecs.fixedscaleoffset","configuration":{"offset":20.0,"scale":10.0,"dtype":"float64","astype":"int16"}},{"name":"numcodecs.pcodec","configuration":{"level":4}},{"name":"zstd","configuration":{"level":0,"checksum":false}}],"zarr_format":3}"#;
     let v3_fso_pco_meta = ArrayMeta::from_v3(v3_fso_pco_json).unwrap();
     let v3_fso_pco_raw = b64_decode("KLUv/SAb2QAAcGNvIQMAggEEAQgFAAAAEACA/zuRj0MIAQAA");
     let v3_fso_pco_got: Vec<f64> = decode_chunk_bytes(&v3_fso_pco_meta, &v3_fso_pco_raw, "c/0/0")
