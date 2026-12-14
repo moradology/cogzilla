@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use cogzilla_proj::CrsModel;
-use cogzilla_tms::{GeoBox, TmsDef, VariableMatrixWidth};
+use cogzilla_tms::{GeoBox, TmsDef, VariableMatrixWidth, tile_origin_span};
 
 fn covering(tms: &TmsDef, bbox: [f64; 4], z: u8) -> BTreeSet<(u32, u32)> {
     tms.tiles_covering_wgs84(bbox, z).unwrap().collect()
@@ -53,6 +53,13 @@ fn gnosis_global_grid_coalesces_polar_rows() {
     ] {
         assert_eq!(tms.tile_bounds(z, x, y, 0.0, 256), Some(expected));
     }
+    // Polar tiles at the deepest level span exactly a quarter of the globe.
+    let (ox, oy, sx, sy) = tile_origin_span(deepest, 0, 0).unwrap();
+    assert_eq!(
+        tms.tile_bounds(28, 0, 0, 0.0, 256),
+        Some([ox, oy - sy, ox + sx, oy])
+    );
+    assert_eq!(sx, 90.0);
 
     let json = tms.to_ogc_json();
     assert!(
@@ -90,6 +97,27 @@ fn european_laea_quad_covers_whole_grid_for_global_bboxes() {
         covering(tms, [5.0, 45.0, 15.0, 55.0], 3),
         BTreeSet::from([(3, 3), (3, 4), (3, 5), (4, 3), (4, 4), (4, 5)])
     );
+    // Bboxes around the antipode (-170, -52), inside or on an edge, stay away from Europe.
+    for bbox in [
+        [-171.0, -53.0, -169.0, -51.0],
+        [-170.0, -60.0, -160.0, -40.0],
+    ] {
+        assert!(covering(tms, bbox, 2).is_empty(), "{bbox:?}");
+    }
+    // One reaching Europe covers only the tiles west of 15E and south of 60N.
+    let west: BTreeSet<_> = all.iter().copied().filter(|&(x, _)| x <= 2).collect();
+    assert_eq!(covering(tms, [-180.0, -60.0, 15.0, 60.0], 2), west);
+}
+
+#[test]
+fn transverse_mercator_bboxes_beyond_its_domain_cover_nothing_there() {
+    let tms = TmsDef::by_id("UTM31WGS84Quad").unwrap();
+    // Around the singular point 90 degrees from the central meridian, and around its antipode.
+    for bbox in [[-88.0, -2.0, -86.0, 2.0], [-178.0, -1.0, -176.0, 1.0]] {
+        assert!(covering(tms, bbox, 3).is_empty(), "{bbox:?}");
+    }
+    let domain: BTreeSet<_> = (0..4).flat_map(|x| (2..6).map(move |y| (x, y))).collect();
+    assert_eq!(covering(tms, [-180.0, -90.0, 180.0, 90.0], 3), domain);
 }
 
 #[test]
@@ -140,8 +168,17 @@ fn unsnapped_geobox_ignores_float_noise_in_pixel_counts() {
         ([0.1, 0.2, 0.7, 0.9], 0.1, (6, 7)),
         ([1.1, 2.2, 3.3, 4.4], 1.1, (2, 2)),
         ([0.3, 0.6, 0.9, 1.2], 0.3, (2, 2)),
+        // Endpoint rounding far from zero dwarfs the extent's own.
+        ([5.0, 5.0, 5.2, 5.2], 0.1, (2, 2)),
+        ([500_000.0, 500_000.0, 500_000.2, 500_000.2], 0.1, (2, 2)),
         // A real partial pixel still rounds up.
         ([0.0, 0.0, 0.35, 0.35], 0.1, (4, 4)),
+        ([0.0, 0.0, 0.3001, 0.3001], 0.1, (4, 4)),
+        (
+            [500_000.0, 500_000.0, 500_000.200_1, 500_000.200_1],
+            0.1,
+            (3, 3),
+        ),
     ] {
         let gb = GeoBox::from_bbox_resolution(bbox, CrsModel::WGS84, res, res, false).unwrap();
         assert_eq!((gb.width, gb.height), expected, "{bbox:?} @ {res}");

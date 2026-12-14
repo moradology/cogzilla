@@ -274,12 +274,15 @@ impl GeoBox {
             )));
         }
         let [min_x, min_y, max_x, max_y] = normalize_bbox(bbox, &crs)?;
-        // A grid point multiplied by its resolution can divide back one ULP off.
-        let grid_index = |coordinate: f64, resolution: f64| {
+        // A grid point multiplied by its resolution can divide back a few ULPs off. `scale` is
+        // the largest coordinate magnitude that fed `coordinate`: an extent between two large
+        // coordinates inherits their rounding error, not just its own.
+        let grid_index = |coordinate: f64, resolution: f64, scale: f64| {
             let i = coordinate / resolution;
             let nearest = i.round();
+            let noise = 2.0 * f64::EPSILON * (scale / resolution + i.abs());
             if nearest * resolution == coordinate
-                || (i - nearest).abs() <= (f64::EPSILON * i.abs()).min(SUBPIXEL_TOLERANCE)
+                || (i - nearest).abs() <= noise.min(SUBPIXEL_TOLERANCE)
             {
                 nearest
             } else {
@@ -287,17 +290,17 @@ impl GeoBox {
             }
         };
         let (origin_x, origin_y, w_f, h_f) = if snap_origin {
-            let left = grid_index(min_x, res_x).floor();
-            let top = grid_index(max_y, res_y).ceil();
-            let right = grid_index(max_x, res_x).ceil();
-            let bottom = grid_index(min_y, res_y).floor();
+            let left = grid_index(min_x, res_x, min_x.abs()).floor();
+            let top = grid_index(max_y, res_y, max_y.abs()).ceil();
+            let right = grid_index(max_x, res_x, max_x.abs()).ceil();
+            let bottom = grid_index(min_y, res_y, min_y.abs()).floor();
             (left * res_x, top * res_y, right - left, top - bottom)
         } else {
             (
                 min_x,
                 max_y,
-                grid_index(max_x - min_x, res_x).ceil(),
-                grid_index(max_y - min_y, res_y).ceil(),
+                grid_index(max_x - min_x, res_x, min_x.abs().max(max_x.abs())).ceil(),
+                grid_index(max_y - min_y, res_y, min_y.abs().max(max_y.abs())).ceil(),
             )
         };
         if !origin_x.is_finite() || !origin_y.is_finite() {
