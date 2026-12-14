@@ -213,7 +213,7 @@ fn status_table_covers_every_row_of_issue_388() {
                 chunk_key: "data/c/0/0".into(),
                 detail: "crc32c mismatch".into(),
             },
-            StatusCode::BAD_GATEWAY,
+            StatusCode::BAD_REQUEST,
             "data/c/0/0",
         ),
         (
@@ -222,7 +222,7 @@ fn status_table_covers_every_row_of_issue_388() {
                 computed: 512,
                 cap: 256,
             },
-            StatusCode::BAD_REQUEST,
+            StatusCode::PAYLOAD_TOO_LARGE,
             "512",
         ),
     ];
@@ -946,6 +946,27 @@ async fn zarr_http_routes_f32_gif_scale_and_resampling_parity() {
 fn issue_937_zarr_err_to_tiler_err_and_classify_zarr_error_agree() {
     use cogzilla_tiler::zarr::zarr_err_to_tiler_err;
 
+    use cogzilla_tiler::ErrorKind;
+    for (kind, status) in [
+        (ErrorKind::Corrupt, StatusCode::BAD_REQUEST),
+        (ErrorKind::InvalidInput, StatusCode::BAD_REQUEST),
+        (ErrorKind::LimitExceeded, StatusCode::PAYLOAD_TOO_LARGE),
+        (ErrorKind::Unsupported, StatusCode::NOT_IMPLEMENTED),
+        (ErrorKind::NotFound, StatusCode::NOT_FOUND),
+    ] {
+        let err = ZarrError::StoreFormat {
+            key: "refs.parquet".into(),
+            kind,
+            message: "parquet failure".into(),
+        };
+        assert_eq!(zarr_error_status(&err), status);
+        let adapted = zarr_err_to_tiler_err(err);
+        assert_eq!(
+            crate::http::responses::error_to_http_response(&adapted).status(),
+            status
+        );
+    }
+
     type ZarrErrCase<'a> = (fn() -> ZarrError, StatusCode, &'a str);
     let cases: Vec<ZarrErrCase<'_>> = vec![
         (
@@ -998,7 +1019,7 @@ fn issue_937_zarr_err_to_tiler_err_and_classify_zarr_error_agree() {
                 chunk_key: "data/c/0/0".into(),
                 detail: "crc mismatch".into(),
             },
-            StatusCode::BAD_GATEWAY,
+            StatusCode::BAD_REQUEST,
             "Codec",
         ),
         (
@@ -1030,7 +1051,7 @@ fn issue_937_zarr_err_to_tiler_err_and_classify_zarr_error_agree() {
                 computed: 512,
                 cap: 256,
             },
-            StatusCode::BAD_REQUEST,
+            StatusCode::PAYLOAD_TOO_LARGE,
             "CapExceeded",
         ),
         (
@@ -1039,7 +1060,7 @@ fn issue_937_zarr_err_to_tiler_err_and_classify_zarr_error_agree() {
                 bytes: 999,
                 cap: 100,
             },
-            StatusCode::BAD_REQUEST,
+            StatusCode::PAYLOAD_TOO_LARGE,
             "ChunkTooLarge",
         ),
         (

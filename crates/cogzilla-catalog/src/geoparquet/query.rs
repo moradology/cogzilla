@@ -443,8 +443,7 @@ fn extract_row_bboxes(
             Some(n) => Ok(cols
                 .take(li)
                 .map(|c| c.into_flat_f64())
-                .transpose()
-                .map_err(|e| CatalogError::BadRequest(e.to_string()))?
+                .transpose()?
                 .unwrap_or_else(|| vec![None; n])),
             None => {
                 let dc = cols
@@ -848,8 +847,6 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 Err(e) => return Err(e),
             };
 
-        let parse_err = |e: parqour::ParquetError| CatalogError::BadRequest(e.to_string());
-
         // Pre-decode CQL2 extra property columns into RowValues (before removing bbox/asset leaves)
         let mut cql_cols: HashMap<String, Vec<RowValue>> = HashMap::new();
         if !extra_props.is_empty() {
@@ -858,8 +855,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                     && let Some(dc) = col_map.column(li)
                 {
                     let leaf = &part.meta().leaves()[li];
-                    let row_vals =
-                        decoded_column_to_row_values(dc, leaf, n_rows).map_err(parse_err)?;
+                    let row_vals = decoded_column_to_row_values(dc, leaf, n_rows)?;
                     cql_cols.insert(prop.clone(), row_vals);
                 }
             }
@@ -873,12 +869,12 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
 
         let geom_col = part.geometry_leaf.and_then(|li| col_map.take(li));
         let wkbs: Vec<Option<&[u8]>> = match geom_col.as_ref() {
-            Some(dc) => dc.iter_flat_bytes().map_err(parse_err)?.collect(),
+            Some(dc) => dc.iter_flat_bytes()?.collect(),
             None => vec![None; n_rows],
         };
 
         let ids = match part.id_leaf.and_then(|li| col_map.take(li)) {
-            Some(dc) => dc.into_flat_strings().map_err(parse_err)?,
+            Some(dc) => dc.into_flat_strings()?,
             None => vec![None; n_rows],
         };
 
@@ -888,7 +884,6 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                     .and_then(|li| col_map.take(li).map(|dc| (li, dc)))
                     .map(|(li, dc)| {
                         decode_datetime_intervals_column(dc, &part.meta().leaves()[li], n_rows)
-                            .map_err(parse_err)
                     })
                     .transpose()
             };
@@ -918,7 +913,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         };
 
         let colls = match part.collection_leaf.and_then(|li| col_map.take(li)) {
-            Some(dc) => dc.into_flat_strings().map_err(parse_err)?,
+            Some(dc) => dc.into_flat_strings()?,
             None => vec![None; n_rows],
         };
 

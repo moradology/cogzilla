@@ -67,12 +67,8 @@ pub(crate) fn classify_zarr_error(err: &ZarrError) -> super::HttpErrorClass {
         | ZarrError::UnsupportedSampleType(_)
         | ZarrError::UnsupportedVersion(_)
         | ZarrError::IrregularGrid { .. }
-        | ZarrError::UnsupportedCrs { .. }
-        | ZarrError::CapExceeded { .. }
-        | ZarrError::ChunkTooLarge { .. } => HttpErrorClass::ClientFault,
-        ZarrError::MissingChunk { .. } | ZarrError::Codec { .. } | ZarrError::Io { .. } => {
-            HttpErrorClass::UpstreamFault
-        }
+        | ZarrError::UnsupportedCrs { .. } => HttpErrorClass::ClientFault,
+        ZarrError::MissingChunk { .. } | ZarrError::Io { .. } => HttpErrorClass::UpstreamFault,
         ZarrError::SourceChanged { .. }
         | ZarrError::Work(cogzilla_tiler::WorkError::Busy { .. }) => HttpErrorClass::Internal,
         _ => HttpErrorClass::from_kind(err.kind()),
@@ -110,6 +106,11 @@ fn redact_zarr_error_detail(err: &ZarrError) -> String {
             "origin error or truncated response reading {:?}: {}",
             cogzilla_tiler::redact_http_url(key),
             redact_urls_in_text(detail)
+        ),
+        ZarrError::StoreFormat { key, message, .. } => format!(
+            "store format error on key {:?}: {}",
+            cogzilla_tiler::redact_http_url(key),
+            redact_urls_in_text(message)
         ),
         ZarrError::Io { key, message } => format!(
             "store I/O error on key {:?}: {}",

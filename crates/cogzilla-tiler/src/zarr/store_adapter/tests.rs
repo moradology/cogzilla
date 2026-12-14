@@ -308,11 +308,6 @@ fn zarr_err_to_tiler_err_preserves_error_classes_and_fatality() {
         ZarrError::MissingChunk {
             chunk_key: "c/0/0".into(),
         },
-        ZarrError::Codec {
-            codec: "zstd".into(),
-            chunk_key: "c/0/0".into(),
-            detail: "corrupt".into(),
-        },
         ZarrError::Io {
             key: "c/0/0".into(),
             message: "eof".into(),
@@ -337,6 +332,11 @@ fn zarr_err_to_tiler_err_preserves_error_classes_and_fatality() {
     ));
 
     for err in [
+        ZarrError::Codec {
+            codec: "zstd".into(),
+            chunk_key: "c/0/0".into(),
+            detail: "corrupt".into(),
+        },
         ZarrError::CapExceeded {
             kind: "chunks",
             computed: 512,
@@ -347,6 +347,17 @@ fn zarr_err_to_tiler_err_preserves_error_classes_and_fatality() {
             bytes: 999,
             cap: 100,
         },
+    ] {
+        let kind = err.kind();
+        let mapped = zarr_err_to_tiler_err(err);
+        assert!(matches!(
+            mapped,
+            TilerError::Zarr(ZarrError::Codec { .. }) | TilerError::LimitExceeded(_)
+        ));
+        assert_eq!(mapped.kind(), kind);
+    }
+
+    for err in [
         ZarrError::GroupNotFound {
             path: "missing".into(),
         },

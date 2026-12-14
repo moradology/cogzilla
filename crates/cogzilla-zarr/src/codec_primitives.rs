@@ -21,10 +21,18 @@ pub fn decompress_lz4_block(
     }
     blosc_decode::lz4::decompress_append(src, out, max_out)
         .map(|_| ())
-        .map_err(|error| ZarrError::Codec {
-            codec: "lz4".into(),
-            chunk_key: chunk_key.into(),
-            detail: error.to_string(),
+        .map_err(|error| match error {
+            // The raw decoder reports only that the cap was crossed.
+            blosc_decode::lz4::Error::OutputTooSmall => ZarrError::ChunkTooLarge {
+                chunk_key: chunk_key.into(),
+                bytes: max_out.saturating_add(1),
+                cap: max_out,
+            },
+            _ => ZarrError::Codec {
+                codec: "lz4".into(),
+                chunk_key: chunk_key.into(),
+                detail: error.to_string(),
+            },
         })
 }
 

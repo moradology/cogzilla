@@ -447,22 +447,15 @@ impl HttpErrorClass {
     }
 }
 
-pub(crate) fn classify_tiff_error(err: &cogzilla_tiler::TiffError) -> HttpErrorClass {
-    use cogzilla_tiler::TiffError;
-    match err {
-        TiffError::UnsupportedCompression(_)
-        | TiffError::UnsupportedPredictor(_)
-        | TiffError::UnsupportedSampleFormat { .. }
-        | TiffError::UnsupportedGcpGeoreferencing(_) => HttpErrorClass::NotImplemented,
-        _ => HttpErrorClass::ClientFault,
-    }
-}
-
 pub(crate) fn classify_io_error(io_e: &cogzilla_tiler::IoError) -> HttpErrorClass {
     use cogzilla_tiler::CodecError;
     use cogzilla_tiler::IoError;
     match io_e.root() {
-        IoError::Tiff(e) => classify_tiff_error(e),
+        // Invalid TIFF tile coordinates remain a client input error.
+        IoError::Tiff(cogzilla_tiler::TiffError::TileOutOfRange { .. }) => {
+            HttpErrorClass::ClientFault
+        }
+        IoError::Tiff(e) => HttpErrorClass::from_kind(e.kind()),
         IoError::Fs(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             HttpErrorClass::Internal
         }

@@ -43,7 +43,7 @@ async fn record_zarr_cap_refusal_and_response_with_caches() {
     record_zarr_cap_refusal(&caches, &chunk_err);
     let resp = zarr_error_to_response(&chunk_err);
     assert_eq!(zarr_stats_json(&caches)["cap_refusals"], json!(2));
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(
         resp.headers()
             .get(hyper::header::CONTENT_TYPE)
@@ -92,6 +92,11 @@ fn redact_zarr_error_detail_scrubs_every_arm() {
         ZarrError::UpstreamError {
             key: secret_url.into(),
             detail: secret_msg.into(),
+        },
+        ZarrError::StoreFormat {
+            kind: cogzilla_tiler::ErrorKind::Corrupt,
+            key: secret_url.into(),
+            message: secret_msg.into(),
         },
         ZarrError::Io {
             key: secret_url.into(),
@@ -179,8 +184,8 @@ fn classify_zarr_error_and_status_cover_additional_variants() {
                 bytes: 10,
                 cap: 5,
             },
-            HttpErrorClass::ClientFault,
-            StatusCode::BAD_REQUEST,
+            HttpErrorClass::PayloadTooLarge,
+            StatusCode::PAYLOAD_TOO_LARGE,
         ),
         (
             ZarrError::MissingField { field: "shape" },

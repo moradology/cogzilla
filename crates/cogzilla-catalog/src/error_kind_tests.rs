@@ -1,8 +1,6 @@
 use super::*;
 use cogzilla_codec::CodecError;
 use cogzilla_io::IoError;
-#[cfg(feature = "parquet")]
-use parqour::ParquetError;
 
 #[test]
 fn catalog_error_kind_classifies_every_variant() {
@@ -21,51 +19,6 @@ fn catalog_error_kind_classifies_every_variant() {
     assert_eq!(
         CatalogError::NotFound("collection".into()).kind(),
         ErrorKind::NotFound
-    );
-
-    // ParquetError variants
-    #[cfg(feature = "parquet")]
-    assert_eq!(
-        CatalogError::Parquet(ParquetError::Unsupported(parqour::Unsupported::Encoding(
-            "v2".into()
-        )))
-        .kind(),
-        ErrorKind::Unsupported
-    );
-    #[cfg(feature = "parquet")]
-    assert_eq!(
-        CatalogError::Parquet(ParquetError::UnknownColumn {
-            path: vec!["assets".into()],
-        })
-        .kind(),
-        ErrorKind::InvalidInput
-    );
-    #[cfg(feature = "parquet")]
-    assert_eq!(
-        CatalogError::Parquet(ParquetError::Corrupt {
-            stage: parqour::Stage::Footer,
-            msg: "bad magic".into()
-        })
-        .kind(),
-        ErrorKind::Corrupt
-    );
-    #[cfg(feature = "parquet")]
-    assert_eq!(
-        CatalogError::Parquet(ParquetError::Corrupt {
-            stage: parqour::Stage::PageHeader,
-            msg: "truncated".into()
-        })
-        .kind(),
-        ErrorKind::Corrupt
-    );
-    #[cfg(feature = "parquet")]
-    assert_eq!(
-        CatalogError::Parquet(ParquetError::Corrupt {
-            stage: parqour::Stage::Codec,
-            msg: "bad page".into()
-        })
-        .kind(),
-        ErrorKind::Corrupt
     );
 
     // CodecError variants
@@ -107,4 +60,48 @@ fn catalog_error_kind_classifies_every_variant() {
         .kind(),
         ErrorKind::LimitExceeded
     );
+}
+
+#[cfg(feature = "parquet")]
+#[test]
+fn parquet_bridge_preserves_source_and_kind() {
+    use super::ErrorKind as K;
+    use parqour::{MemoryError, ParquetError as E};
+    let corrupt = |stage| {
+        (
+            E::Corrupt {
+                stage,
+                msg: "truncated".into(),
+            },
+            K::Corrupt,
+        )
+    };
+    for (source, kind) in [
+        corrupt(parqour::Stage::Footer),
+        corrupt(parqour::Stage::PageHeader),
+        corrupt(parqour::Stage::Codec),
+        (
+            E::Unsupported(parqour::Unsupported::Encoding("v2".into())),
+            K::Unsupported,
+        ),
+        (
+            E::Unsupported(parqour::Unsupported::EncryptedFooter),
+            K::Unsupported,
+        ),
+        (E::InvalidInput("bad range".into()), K::InvalidInput),
+        (E::LimitExceeded("page".into()), K::LimitExceeded),
+        (
+            E::UnknownColumn {
+                path: vec!["url".into()],
+            },
+            K::InvalidInput,
+        ),
+        (E::Memory(MemoryError::too_large(8, 4)), K::LimitExceeded),
+        (E::Memory(MemoryError::busy(3, 4)), K::LimitExceeded),
+        (E::Cancelled, K::Cancelled),
+    ] {
+        let err = CatalogError::from(source.clone());
+        assert_eq!(err.kind(), kind);
+        assert!(matches!(err, CatalogError::Parquet(inner) if inner == source));
+    }
 }

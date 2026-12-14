@@ -583,3 +583,33 @@ fn working_mem_rejections_emit_structured_warn_logs_for_tiler_and_zarr() {
         Some("900")
     );
 }
+
+#[test]
+fn breakout_errors_reach_http_with_their_original_kind() {
+    use cogzilla_tiler::{IoError, TiffError, TilerError};
+    let tiff = |e| TilerError::Io(IoError::Tiff(e));
+    for (err, status) in [
+        (
+            tiff(TiffError::LimitExceeded {
+                limit: "tags",
+                actual: 5,
+                max: 4,
+            }),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        (
+            tiff(TiffError::Unsupported("heterogeneous bands")),
+            StatusCode::NOT_IMPLEMENTED,
+        ),
+        (
+            TilerError::Internal("topology".into()),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            TilerError::LimitExceeded("vertices".into()),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        assert_eq!(error_to_full_http_response(&err).status(), status);
+    }
+}

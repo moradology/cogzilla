@@ -116,16 +116,6 @@ pub fn zarr_err_to_tiler_err(err: ZarrError) -> TilerError {
                 "chunk '{safe}' is missing and array has no fill value"
             ))
         }
-        ZarrError::Codec {
-            codec,
-            chunk_key,
-            detail,
-        } => {
-            let safe = cogzilla_io::redact_http_url(&chunk_key);
-            TilerError::Upstream(format!(
-                "codec {codec:?} failed on chunk '{safe}': {detail}"
-            ))
-        }
         ZarrError::Io { key, message } => {
             let safe = cogzilla_io::redact_http_url(&key);
             TilerError::Upstream(format!(
@@ -144,19 +134,9 @@ pub fn zarr_err_to_tiler_err(err: ZarrError) -> TilerError {
                 redact_urls_in_text(&detail)
             ))
         }
-        ZarrError::CapExceeded {
-            kind,
-            computed,
-            cap,
-        } => TilerError::BadRequest(format!("Zarr cap exceeded ({kind}: {computed} > {cap})")),
-        ZarrError::ChunkTooLarge {
-            chunk_key,
-            bytes,
-            cap,
-        } => TilerError::BadRequest(format!(
-            "Zarr chunk '{}' too large ({bytes} > {cap})",
-            cogzilla_io::redact_http_url(&chunk_key)
-        )),
+        e @ (ZarrError::CapExceeded { .. } | ZarrError::ChunkTooLarge { .. }) => {
+            TilerError::LimitExceeded(redact_urls_in_text(&e.to_string()))
+        }
         err @ (ZarrError::NotAZarrStore { .. }
         | ZarrError::GroupNotFound { .. }
         | ZarrError::VariableNotFound { .. }

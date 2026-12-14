@@ -23,6 +23,13 @@ pub enum ZarrError {
     GroupNotFound { path: String },
     #[error("store I/O error on key {key:?}: {message}")]
     Io { key: String, message: String },
+    /// A store adapter failed to interpret its backing format (e.g. Kerchunk Parquet).
+    #[error("store format error on key {key:?}: {message}")]
+    StoreFormat {
+        key: String,
+        kind: ZarrErrorKind,
+        message: String,
+    },
     /// The metadata names a codec this build does not implement (HTTP 501), as opposed to
     /// malformed metadata ([`ZarrError::BadField`], HTTP 400).
     #[error(
@@ -142,6 +149,7 @@ impl ZarrError {
             | Self::BadField { .. }
             | Self::Codec { .. } => ZarrErrorKind::Corrupt,
             Self::UpstreamError { .. } | Self::SourceChanged { .. } => ZarrErrorKind::Upstream,
+            Self::StoreFormat { kind, .. } => *kind,
             Self::Io { .. } => ZarrErrorKind::Io,
         }
     }

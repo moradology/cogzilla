@@ -60,6 +60,7 @@ pub(crate) fn is_skippable_scene_error(err: &TilerError) -> bool {
         #[cfg(feature = "polygon-stats")]
         TilerError::Zonal(_) => false,
         TilerError::BadRequest(_)
+        | TilerError::Internal(_)
         | TilerError::LimitExceeded(_)
         | TilerError::NotImplemented(_)
         | TilerError::Tms(_)

@@ -844,7 +844,8 @@ fn parquet_err(key: &str, err: ParquetError) -> ZarrError {
     if let Some(w) = cogzilla_io::parquet_bridge::work_error(&err) {
         return ZarrError::Work(w);
     }
-    ZarrError::Io {
+    ZarrError::StoreFormat {
+        kind: cogzilla_io::parquet_bridge::error_kind(err.kind()),
         key: key.to_string(),
         message: err.to_string(),
     }
