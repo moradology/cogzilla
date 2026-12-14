@@ -123,6 +123,7 @@ async fn gcs_and_azure_range_fetches_retry_503_and_send_auth_headers() {
     assert_eq!(limiter.throttle_events(), 1);
 
     let az_cfg = AzureConfig {
+        account: None,
         endpoint_override: Some(format!("http://{addr}")),
         no_sign: false,
         sas_token: Some("sv=2020-10-02&sig=test".into()),
@@ -457,6 +458,7 @@ async fn issue_939_cloud_token_errors_and_403_diagnostic_surfacing() {
         last_error: Some(az_status_err.clone()),
     });
     let az_cfg = AzureConfig {
+        account: None,
         endpoint_override: Some(format!("http://{addr}")),
         no_sign: false,
         sas_token: None,
@@ -605,6 +607,7 @@ async fn cloud_auth_diagnostic_preserves_attempt_error_across_concurrent_cache_u
         last_error: Some(az_initial_err.clone()),
     });
     let az_cfg = AzureConfig {
+        account: None,
         endpoint_override: Some(format!("http://{az_addr}")),
         no_sign: false,
         sas_token: None,
@@ -1107,4 +1110,70 @@ mod json_fields {
     fn leading_space_in_numeric_string() {
         check_u64("expires_in", r#"{"expires_in":" 3599"}"#, None);
     }
+}
+
+#[test]
+fn azure_endpoint_override_rejects_other_account() {
+    let cfg = AzureConfig {
+        endpoint_override: Some("http://127.0.0.1:10000/devstoreaccount1".into()),
+        account: Some("devstoreaccount1".into()),
+        ..Default::default()
+    };
+    let mk = |account: &str| AzureTarget {
+        account: account.into(),
+        container: "c".into(),
+        blob: "b.tif".into(),
+    };
+    let (clean, _) = build_azure_blob_urls(&cfg, &mk("devstoreaccount1")).unwrap();
+    assert_eq!(clean, "http://127.0.0.1:10000/devstoreaccount1/c/b.tif");
+    assert!(build_azure_blob_urls(&cfg, &mk("otheracct")).is_err());
+    assert!(azure_base_url(&cfg, &mk("otheracct")).is_err());
+    // No override: per-account default host regardless of configured account.
+    let cfg = AzureConfig {
+        account: Some("devstoreaccount1".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        azure_base_url(&cfg, &mk("otheracct")).unwrap(),
+        "https://otheracct.blob.core.windows.net"
+    );
+}
+
+#[test]
+fn azure_shared_key_includes_endpoint_path_prefix() {
+    let key = STANDARD.encode(b"secret-key");
+    let sign = |prefix: &str| {
+        sign_azure_shared_key_with_conditionals(&AzureSharedKeySignRequest {
+            account: "devstoreaccount1",
+            path_prefix: prefix,
+            container: "c",
+            blob: "b.tif",
+            range_hdr: "bytes=0-9",
+            if_modified_since: "",
+            if_match: "",
+            if_none_match: "",
+            x_ms_date: "Mon, 01 Jan 2024 00:00:00 GMT",
+            access_key_b64: &key,
+        })
+        .unwrap()
+    };
+    let expected = {
+        let sts = format!(
+            "GET\n\n\n\n\n\n\n\n\n\n\nbytes=0-9\nx-ms-date:Mon, 01 Jan 2024 00:00:00 GMT\nx-ms-version:{AZURE_API_VERSION}\n/devstoreaccount1/devstoreaccount1/c/b.tif"
+        );
+        let mut mac = HmacSha256::new_from_slice(b"secret-key").unwrap();
+        mac.update(sts.as_bytes());
+        format!(
+            "SharedKey devstoreaccount1:{}",
+            STANDARD.encode(mac.finalize().into_bytes())
+        )
+    };
+    assert_eq!(sign("/devstoreaccount1"), expected);
+    assert_ne!(sign(""), expected);
+    let cfg = AzureConfig {
+        endpoint_override: Some("http://127.0.0.1:10000/devstoreaccount1/".into()),
+        ..Default::default()
+    };
+    assert_eq!(azure_endpoint_path_prefix(&cfg), "/devstoreaccount1");
+    assert_eq!(azure_endpoint_path_prefix(&AzureConfig::default()), "");
 }

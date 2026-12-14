@@ -123,6 +123,7 @@ async fn remote_range_requests_counts_attempts_uniformly_across_all_backends() {
     let m_az = Arc::new(IoMetrics::default());
     let lim_az = Arc::new(AimdLimiter::new(1, 8));
     let az_cfg = AzureConfig {
+        account: None,
         endpoint_override: Some(ep_az),
         no_sign: true,
         sas_token: None,
@@ -279,6 +280,7 @@ async fn cloud_backends_capture_etag_enforce_if_match_and_revalidate() {
         },
         client: client.clone(),
         cfg: AzureConfig {
+            account: None,
             endpoint_override: Some(ep.clone()),
             no_sign: true,
             sas_token: None,
