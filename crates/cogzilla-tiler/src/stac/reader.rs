@@ -3,13 +3,13 @@
 use std::sync::Arc;
 
 use crate::ExprProgram;
+use crate::bbox::mixed_grid::join_asset_samples;
 #[cfg(any(test, feature = "zonal"))]
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 #[cfg(test)]
 use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
 use cogzilla_tms::GeoBox;
-use futures_util::future::try_join_all;
 
 use crate::block_store::CogBlockStore;
 use crate::buffer::RasterBuffer;
@@ -198,6 +198,7 @@ async fn sample_assets_point_values<S: CogBlockStore, Z: ByteStore>(
     lon: f64,
     lat: f64,
     opts: &PointOpts,
+    mode: EpochFootprintMode,
 ) -> Result<Vec<Option<f64>>, TilerError> {
     let futs = assets.iter().enumerate().map(|(idx, asset)| {
         let ctx = Arc::clone(ctx);
@@ -232,7 +233,10 @@ async fn sample_assets_point_values<S: CogBlockStore, Z: ByteStore>(
             }
         }
     });
-    try_join_all(futs).await
+    match mode {
+        EpochFootprintMode::Union => join_asset_samples(futs, |_| None).await,
+        EpochFootprintMode::Intersection => futures_util::future::try_join_all(futs).await,
+    }
 }
 
 /// Evaluate a rewritten (slot-indexed) expression over per-slot point samples.
@@ -355,7 +359,7 @@ impl<S: CogBlockStore, Z: ByteStore> StacReader<S, Z> {
     ) -> Result<Vec<PointResult>, TilerError> {
         let poly = self.assets.as_polymorphic();
         let default_nodata = self.default_nodata;
-        let futs = poly.into_iter().map(|asset| {
+        let futs = poly.iter().cloned().map(|asset| {
             let ctx = Arc::clone(&self.ctx);
             let mut opts = opts.clone();
             if opts.nodata_override.is_none() {
@@ -386,7 +390,15 @@ impl<S: CogBlockStore, Z: ByteStore> StacReader<S, Z> {
                 }
             }
         });
-        try_join_all(futs).await
+        join_asset_samples(futs, |i| {
+            let count = poly[i].band_count() as usize;
+            PointResult {
+                coordinates: [lon, lat],
+                values: vec![None; count],
+                band_names: (1..=count).map(|b| format!("b{b}")).collect(),
+            }
+        })
+        .await
     }
 }
 
@@ -752,9 +764,16 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
             opts.nodata_override = self.default_nodata;
         }
         async move {
-            let values =
-                sample_assets_point_values(&ctx, &poly, slot_bands.as_deref(), lon, lat, &opts)
-                    .await?;
+            let values = sample_assets_point_values(
+                &ctx,
+                &poly,
+                slot_bands.as_deref(),
+                lon,
+                lat,
+                &opts,
+                EpochFootprintMode::Union,
+            )
+            .await?;
             if let Some(ref expr_str) = rewritten_expr {
                 let (values, band_names) = eval_point_expression(expr_str, &values)?;
                 return Ok(PointResult {
@@ -1025,9 +1044,16 @@ impl<S: CogBlockStore> DatasetReader for StacMultiEpochReader<S> {
         let rewritten_expr = self.rewritten_expr.clone();
         let opts = opts.clone();
         async move {
-            let slot_vals =
-                sample_assets_point_values(&ctx, &assets, slot_bands.as_deref(), lon, lat, &opts)
-                    .await?;
+            let slot_vals = sample_assets_point_values(
+                &ctx,
+                &assets,
+                slot_bands.as_deref(),
+                lon,
+                lat,
+                &opts,
+                self.footprint_mode(),
+            )
+            .await?;
             if let Some(ref expr_str) = rewritten_expr {
                 let (values, band_names) = eval_point_expression(expr_str, &slot_vals)?;
                 return Ok(PointResult {
@@ -1058,8 +1084,22 @@ impl<S: CogBlockStore> DatasetReader for StacMultiEpochReader<S> {
         let rewritten_expr = self.rewritten_expr.clone();
         let opts = opts.clone();
         async move {
-            let dim = opts.max_size.clamp(16, 1024);
-            let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, dim, dim)?;
+            let (w, h) = if opts.max_size == 0
+                && let Some(first) = assets.first()
+            {
+                let reference = asset_dataset_info_with_ortho(&ctx, first, &opts.ortho)?;
+                let (w, h) = crate::plan::dims::native_window_dims(
+                    info.bounds_wgs84,
+                    reference.bounds_wgs84,
+                    reference.width,
+                    reference.height,
+                );
+                crate::plan::dims::resolve_query_dims(w, h, opts.stats.width, opts.stats.height)
+            } else {
+                let dim = opts.max_size.clamp(16, 1024);
+                (dim, dim)
+            };
+            let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, w, h)?;
             let mut read_opts = ReadOpts {
                 bands: BandSelection::All,
                 unscale: opts.unscale,

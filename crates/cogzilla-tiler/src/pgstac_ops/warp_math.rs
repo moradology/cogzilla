@@ -54,7 +54,7 @@ pub fn part_dims(size: PartSize, bbox: [f64; 4], res: f64) -> (u64, u64) {
         } => ((f64::from(h) / ratio).ceil(), f64::from(h)),
         PartSize::Query {
             max_size: Some(m), ..
-        } if native_w.max(native_h) >= f64::from(m) => {
+        } if m > 0 && native_w.max(native_h) >= f64::from(m) => {
             if ratio > 1.0 {
                 ((f64::from(m) / ratio).ceil(), f64::from(m))
             } else {

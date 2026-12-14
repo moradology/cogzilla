@@ -378,13 +378,19 @@ pub(crate) async fn sample_exact_stack<S: CogBlockStore>(
     }
     let mut stack = ExactSamples::new(&req, slots.len(), true);
     let pixels = req.width.clamp(1, 4096) as usize * req.height.clamp(1, 4096) as usize;
+    let mut hits = 0;
     for (plane, &(slot, band)) in slots.iter().enumerate() {
         let cog = &cogs[slot];
         let sub = ExactF64RenderRequest {
             bands_1based: &[band],
             ..req
         };
-        sample_exact_into(engine, cog, &sub, &mut stack, plane).await?;
+        match sample_exact_into(engine, cog, &sub, &mut stack, plane).await {
+            // The stack starts with NaN/None planes. Leave missed slots untouched.
+            Err(TilerError::NotFound(_)) if hits > 0 || plane + 1 < slots.len() => continue,
+            result => result?,
+        }
+        hits += 1;
         if let ExactSamples::Float(vals) = &mut stack
             && let Some(round) = crate::array_type::SceneRounding::of(
                 round_each_asset && !req.as_raw_f64,
@@ -572,29 +578,77 @@ async fn sample_exact_into<S: CogBlockStore>(
             rpc_scale_x,
             rpc_scale_y,
         };
-        for py in 0..h {
-            let y = bbox[3] - (py as f64 + 0.5) * dly;
-            for px in 0..w {
-                if touched_mask.as_ref().is_some_and(|mask| !mask[py * w + px]) {
-                    continue;
+        let mut record = |idx: usize, u: f64, v: f64| {
+            if u.is_finite() && v.is_finite() {
+                us[idx] = u;
+                vs[idx] = v;
+                let overlaps = if is_footprint_mode {
+                    !footprint_cells(u, scale_x_f64, ifd.width as i32).is_empty()
+                        && !footprint_cells(v, scale_y_f64, ifd.height as i32).is_empty()
+                } else {
+                    u >= -1.0 && v >= -1.0 && u <= ifd.width as f64 && v <= ifd.height as f64
+                };
+                if overlaps {
+                    min_u = min_u.min(u);
+                    max_u = max_u.max(u);
+                    min_v = min_v.min(v);
+                    max_v = max_v.max(v);
                 }
-                let x = bbox[0] + (px as f64 + 0.5) * dlx;
-                let (u, v) = crate::geo::project_dst_to_ifd_uv(&uv_ctx, x, y);
-                if u.is_finite() && v.is_finite() {
-                    us[py * w + px] = u;
-                    vs[py * w + px] = v;
-                    let overlaps = if is_footprint_mode {
-                        !footprint_cells(u, scale_x_f64, ifd.width as i32).is_empty()
-                            && !footprint_cells(v, scale_y_f64, ifd.height as i32).is_empty()
+            }
+        };
+        // As in bbox::geom, same-CRS projected reads need only the affine.
+        // Geographic grids still need longitude wrapping.
+        if resample == ResampleMode::Nearest
+            && rpc_ctx.is_none()
+            && ifd.gcp_poly.is_none()
+            && crs == *dst_crs
+            && ifd.crs_to_pixel.is_axis_aligned()
+        {
+            // Subtracting a large affine origin can put an exact interior pixel
+            // edge a few ulps below the nearest-neighbor tie (e.g. 15.025°).
+            let edge = |value: f64, offset: f64, size: u32| {
+                let i = (value + 0.5).round();
+                if i > 0.
+                    && i < f64::from(size)
+                    && (value + 0.5 - i).abs() <= 2. * f64::EPSILON * offset.abs()
+                {
+                    i - 0.5
+                } else {
+                    value
+                }
+            };
+            let affine = &ifd.crs_to_pixel;
+            let columns: Vec<_> = (0..w)
+                .map(|px| {
+                    let x = bbox[0] + (px as f64 + 0.5) * dlx;
+                    let sx = if crs.is_geographic() {
+                        crate::geo::dst_to_src_crs(dst_crs, &crs, lon_domain, x, 0.).0
                     } else {
-                        u >= -1.0 && v >= -1.0 && u <= ifd.width as f64 && v <= ifd.height as f64
+                        x
                     };
-                    if overlaps {
-                        min_u = min_u.min(u);
-                        max_u = max_u.max(u);
-                        min_v = min_v.min(v);
-                        max_v = max_v.max(v);
+                    edge(affine.a * sx + affine.c - 0.5, affine.c, ifd.width)
+                })
+                .collect();
+            for py in 0..h {
+                let y = bbox[3] - (py as f64 + 0.5) * dly;
+                let v = edge(affine.e * y + affine.f - 0.5, affine.f, ifd.height);
+                for (px, &u) in columns.iter().enumerate() {
+                    let idx = py * w + px;
+                    if touched_mask.as_ref().is_none_or(|mask| mask[idx]) {
+                        record(idx, u, v);
                     }
+                }
+            }
+        } else {
+            for py in 0..h {
+                let y = bbox[3] - (py as f64 + 0.5) * dly;
+                for px in 0..w {
+                    if touched_mask.as_ref().is_some_and(|mask| !mask[py * w + px]) {
+                        continue;
+                    }
+                    let x = bbox[0] + (px as f64 + 0.5) * dlx;
+                    let (u, v) = crate::geo::project_dst_to_ifd_uv(&uv_ctx, x, y);
+                    record(py * w + px, u, v);
                 }
             }
         }

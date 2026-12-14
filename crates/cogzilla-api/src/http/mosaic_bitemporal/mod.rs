@@ -143,6 +143,7 @@ pub(super) fn temporal_raster_opts(pq: &ParsedQuery) -> Result<TemporalRasterOpt
         )
     })?;
     Ok(TemporalRasterOpts {
+        tolerate_asset_failure: true,
         expr_raw,
         bidx: &pq.bidx,
         assets: &pq.assets,

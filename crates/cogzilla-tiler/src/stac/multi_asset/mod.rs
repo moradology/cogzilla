@@ -7,11 +7,11 @@ use std::future::Future;
 use std::sync::Arc;
 
 use crate::ExprProgram;
+use crate::bbox::mixed_grid::join_asset_samples;
 use cogzilla_io::{MaybeSend, OpenedCog};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{Affine2D, SampleType};
 use cogzilla_tms::GeoBox;
-use futures_util::future::try_join_all;
 
 use crate::bbox::core::reserve_multi_asset_planes_working_mem;
 pub use crate::bbox::mixed_grid::SlotPlaneParams;
@@ -25,7 +25,7 @@ use crate::bbox::mixed_grid::{
 };
 pub(crate) use crate::bbox::mixed_grid::{SlotFootprintParams, crop_2d_f32};
 use crate::block_store::CogBlockStore;
-use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
+use crate::buffer::{BandMeta, RasterBuffer, RasterPlanes, RasterStorage};
 use crate::cog::{TilerContext, block_in_place_if_multithread};
 use crate::error::TilerError;
 use crate::plan::{BandSelection, ReadOpts};
@@ -38,32 +38,25 @@ pub(crate) fn f32_planes_to_raster_buffer(
     geobox: GeoBox,
     planes: Vec<Vec<f32>>,
     band_meta: Vec<BandMeta>,
+    return_mask: bool,
 ) -> RasterBuffer {
     let n = (geobox.width as usize) * (geobox.height as usize);
-    let mut alpha = vec![255u8; n];
-    let mut all_valid = true;
-    for (i, a) in alpha.iter_mut().enumerate() {
-        if planes
-            .iter()
-            .any(|p| !p.get(i).copied().unwrap_or(f32::NAN).is_finite())
-        {
-            *a = 0;
-            all_valid = false;
-        }
+    let mut slab = cogzilla_raster::AlignedF32Slab::new_uninit(planes.len() * n);
+    for (dst, src) in slab.as_mut_slice().chunks_exact_mut(n).zip(&planes) {
+        let len = n.min(src.len());
+        dst[..len].copy_from_slice(&src[..len]);
+        dst[len..].fill(f32::NAN);
     }
-    let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
-    let data = RasterPlanes::from_f32_planes(&refs);
+    // The shared mask is the union of valid output bands. Each plane retains its NaNs.
+    let mask =
+        crate::cog_reader::derive_slab_finite_mask(slab.as_slice(), planes.len(), n, return_mask);
     RasterBuffer {
         geobox,
         storage: RasterStorage::ContiguousChw {
             bands: planes.len(),
-            data,
+            data: RasterPlanes::F32(slab),
         },
-        mask: if all_valid {
-            RasterMask::AllValid
-        } else {
-            RasterMask::AlphaU8(alpha)
-        },
+        mask,
         band_meta,
     }
 }
@@ -165,6 +158,17 @@ async fn sample_slot_plane_mode_inner<S: CogBlockStore, Z: cogzilla_io::ByteStor
             if dst_affine.is_some() {
                 return Err(TilerError::NotImplemented(
                     "non-north-up GeoBox is not supported for Zarr assets".into(),
+                ));
+            }
+            // Zarr sampling otherwise returns an all-NaN plane even for disjoint bounds.
+            if !params.native_preview
+                && !crate::ortho::wgs84_boxes_intersect(
+                    zarr.wgs84_bounds,
+                    crate::ortho::wgs84_bounds_for_dst_bbox(params.eff_crs, params.eff_bbox),
+                )
+            {
+                return Err(TilerError::NotFound(
+                    "request is outside Zarr asset bounds".into(),
                 ));
             }
             crate::zarr::sample_zarr_plane(
@@ -412,7 +416,7 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: cogzilla_io::ByteStor
             Ok::<_, TilerError>((slot, plane))
         }
     });
-    let sampled = try_join_all(sample_futs).await?;
+    let sampled = join_asset_samples(sample_futs, |i| (needed_slots[i], vec![f32::NAN; n])).await?;
 
     let (dst_w, dst_h) = (geobox.width as usize, geobox.height as usize);
     let (out_planes, band_meta): (Vec<Vec<f32>>, Vec<BandMeta>) = if let Some(exprs) = progs {
@@ -527,6 +531,7 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: cogzilla_io::ByteStor
         geobox.clone(),
         out_planes,
         band_meta,
+        opts.return_mask,
     ))
 }
 

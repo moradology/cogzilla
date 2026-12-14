@@ -41,6 +41,16 @@ pub trait ErasedDatasetReader: MaybeSend + MaybeSync + 'static {
     /// Fallible version of [`Self::info`].
     fn try_info(&self) -> Result<DatasetInfo, TilerError>;
 
+    /// Resolve the underlying reader’s native statistics grid.
+    #[cfg(feature = "polygon-stats")]
+    fn native_stats_dims<'a>(
+        &'a self,
+        bounds: [f64; 4],
+        width: Option<u32>,
+        height: Option<u32>,
+        ortho: &'a crate::ortho::OrthoOptions,
+    ) -> TilerBoxFuture<'a, Result<(u32, u32), TilerError>>;
+
     /// Band count without necessarily computing full [`DatasetInfo`].
     fn band_count(&self) -> u16 {
         self.info().band_count
@@ -93,6 +103,19 @@ impl<R: DatasetReader + 'static> ErasedDatasetReader for R {
 
     fn try_info(&self) -> Result<DatasetInfo, TilerError> {
         DatasetReader::try_info(self)
+    }
+
+    #[cfg(feature = "polygon-stats")]
+    fn native_stats_dims<'a>(
+        &'a self,
+        bounds: [f64; 4],
+        width: Option<u32>,
+        height: Option<u32>,
+        ortho: &'a crate::ortho::OrthoOptions,
+    ) -> TilerBoxFuture<'a, Result<(u32, u32), TilerError>> {
+        Box::pin(DatasetReader::native_stats_dims(
+            self, bounds, width, height, ortho,
+        ))
     }
 
     fn read<'a>(
@@ -151,6 +174,19 @@ impl DatasetReader for DynDatasetReader {
 
     fn try_info(&self) -> Result<DatasetInfo, TilerError> {
         (**self).try_info()
+    }
+
+    #[cfg(feature = "polygon-stats")]
+    async fn native_stats_dims(
+        &self,
+        bounds: [f64; 4],
+        width: Option<u32>,
+        height: Option<u32>,
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<(u32, u32), TilerError> {
+        (**self)
+            .native_stats_dims(bounds, width, height, ortho)
+            .await
     }
 
     fn read(

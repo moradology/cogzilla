@@ -14,6 +14,14 @@ use crate::stac::{
     native_assets::NativeResolvedAssets, plan_multi_epoch_stac,
 };
 
+#[test]
+fn preview_zero_max_size_keeps_native_grid_and_explicit_dimensions() {
+    assert_eq!(preview_scaled_dims(2048, 8, 0, None, None), (2048, 8));
+    assert_eq!(preview_scaled_dims(8192, 512, 0, None, None), (4096, 256));
+    assert_eq!(preview_scaled_dims(20, 10, 0, Some(6), None), (6, 3));
+    assert_eq!(preview_scaled_dims(20, 10, 0, None, Some(4)), (8, 4));
+}
+
 fn make_f32_cog(
     bands: usize,
     w: u32,

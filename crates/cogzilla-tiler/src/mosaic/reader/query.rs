@@ -153,12 +153,20 @@ pub(super) fn raster_buffer_to_point_result(
 }
 
 #[cfg(feature = "zonal")]
-pub(super) fn stats_query_geobox_and_opts(
+pub(super) async fn stats_query_geobox_and_opts<S: CogBlockStore, C: SceneCatalog + ?Sized>(
+    reader: &MosaicReader<S, C>,
     bounds: [f64; 4],
     opts: &DatasetStatsOpts,
 ) -> Result<(GeoBox, ReadOpts), TilerError> {
-    let dim = opts.max_size.clamp(16, 1024);
-    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, dim, dim)?;
+    let (w, h) = if opts.max_size == 0 {
+        reader
+            .native_stats_dims(bounds, opts.stats.width, opts.stats.height, &opts.ortho)
+            .await?
+    } else {
+        let dim = opts.max_size.clamp(16, 1024);
+        (dim, dim)
+    };
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, w, h)?;
     let read_opts = ReadOpts {
         bands: BandSelection::All,
         unscale: opts.unscale,

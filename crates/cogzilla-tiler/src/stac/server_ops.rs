@@ -95,6 +95,7 @@ pub async fn fanout_stac_point_queries<S: CogBlockStore>(
     tolerate_not_found: Option<EpochFootprintMode>,
 ) -> Result<Vec<Option<Value>>, TilerError> {
     let n = assets.len();
+    let counts: Vec<_> = assets.iter().map(|a| a.band_count() as usize).collect();
     let mut set = tokio::task::JoinSet::new();
     for (idx, asset) in assets.into_iter().enumerate() {
         let ctx_c = Arc::clone(ctx);
@@ -124,17 +125,28 @@ pub async fn fanout_stac_point_queries<S: CogBlockStore>(
         let (idx, pt_res) = res.map_err(|e| TilerError::BadRequest(format!("join error: {e}")))?;
         match pt_res {
             Ok(pt) => ordered[idx] = Some(pt),
-            Err(e @ TilerError::NotFound(_)) => match tolerate_not_found {
-                Some(EpochFootprintMode::Union) => {}
-                Some(EpochFootprintMode::Intersection) | None => return Err(e),
-            },
+            Err(TilerError::NotFound(_))
+                if tolerate_not_found != Some(EpochFootprintMode::Intersection) => {}
             Err(e) => return Err(e),
         }
     }
-    if tolerate_not_found.is_some() && ordered.iter().all(Option::is_none) {
+    if !ordered.is_empty() && ordered.iter().all(Option::is_none) {
         return Err(TilerError::NotFound(
-            "Point is outside all STAC epoch bounds".into(),
+            "Point is outside all STAC asset bounds".into(),
         ));
+    }
+    if tolerate_not_found.is_none() {
+        for (entry, count) in ordered.iter_mut().zip(counts) {
+            entry.get_or_insert_with(|| {
+                let names: Vec<_> = (1..=count).map(|b| format!("b{b}")).collect();
+                json!({
+                    "coordinates": [lon, lat],
+                    "values": vec![Value::Null; count],
+                    "band_names": names,
+                    "band_descriptions": names,
+                })
+            });
+        }
     }
     Ok(ordered)
 }
@@ -555,6 +567,23 @@ pub struct PostDemPolygonStatsParams<'a> {
     pub ortho: &'a OrthoOptions,
 }
 
+fn stats_grid_dims<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    assets: &[NativeStacAsset<S>],
+    ortho: &OrthoOptions,
+    wgs: [f64; 4],
+    bbox: [f64; 4],
+    max_size: u32,
+) -> Result<(u32, u32), TilerError> {
+    if max_size == 0
+        && let Some(first) = assets.first()
+    {
+        let (_, w, h, source, _, _, _) = first.crs_and_bounds_with_ortho(ctx, ortho)?;
+        return Ok(crate::plan::dims::native_window_dims(wgs, source, w, h));
+    }
+    Ok(aspect_preserving_dims(bbox, max_size))
+}
+
 /// Evaluate a DEM/spatial algorithm over a polygon mask for `POST /stac/statistics`.
 pub async fn eval_post_dem_polygon_stats_native<S: CogBlockStore>(
     ctx: &TilerContext<S>,
@@ -580,7 +609,7 @@ pub async fn eval_post_dem_polygon_stats_native<S: CogBlockStore>(
     if mask.is_empty() {
         return Ok(empty_alg_stats_map(alg_name, stats_opts));
     }
-    let (def_w, def_h) = aspect_preserving_dims(poly_bbox, max_size);
+    let (def_w, def_h) = stats_grid_dims(ctx, assets, ortho, poly_bbox, poly_bbox, max_size)?;
     let dims = resolve_query_dims(def_w, def_h, width, height);
     let wgs84 = CrsModel::WGS84;
     let req = raw_f32_stats_render_req(
@@ -726,7 +755,7 @@ pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore>(
             eval_bbox[3] += 0.5 * px_dy;
         }
     }
-    let (def_w, def_h) = aspect_preserving_dims(eval_bbox, max_size);
+    let (def_w, def_h) = stats_grid_dims(ctx, assets, ortho, poly_bbox, eval_bbox, max_size)?;
     let (out_w, out_h) = resolve_query_dims(def_w, def_h, width, height);
     let mut rendered = Vec::with_capacity(compiled.len());
     for (idx, (desc, prog)) in compiled.into_iter().enumerate() {

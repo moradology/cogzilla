@@ -205,6 +205,32 @@ async fn fanout_stac_point_queries_preserves_order_and_footprint_modes() {
     assert!(union_res[0].is_some());
     assert!(union_res[1].is_none());
 
+    let single = fanout_stac_point_queries(
+        &ctx,
+        vec![
+            NativeStacAsset::Cog(cog_a.clone()),
+            NativeStacAsset::Cog(cog_b.clone()),
+        ],
+        (25000., 50000.),
+        (0.25, 0.5),
+        false,
+        None,
+        &ortho,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(single[0], union_res[0]);
+    assert_eq!(
+        single[1].as_ref().unwrap(),
+        &serde_json::json!({
+            "coordinates": [0.25, 0.5],
+            "values": [null],
+            "band_names": ["b1"],
+            "band_descriptions": ["b1"],
+        })
+    );
+
     // Intersection fails on partial miss
     let inter_err = fanout_stac_point_queries(
         &ctx,

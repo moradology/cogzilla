@@ -31,6 +31,23 @@ pub const MAX_PLANES_PER_RASTER: usize = 32;
 /// Maximum scenes rendered by the WebMercator XYZ tile mosaic engine.
 pub const MAX_MOSAIC_SCENES_PER_TILE: usize = 64;
 
+/// Catalogs have bounds but no single pixel grid. Use the first usable source,
+/// preserving lazy scene opening and the caller's failure policy.
+#[cfg(feature = "polygon-stats")]
+pub(crate) async fn stats_reference_cog<'a, S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    uris: impl Iterator<Item = &'a str>,
+    tolerate: bool,
+) -> Result<Arc<OpenedCog>, TilerError> {
+    for uri in uris {
+        match ctx.open_cog(uri).await {
+            Err(e) if tolerate && is_skippable_scene_error(&e) => continue,
+            result => return result,
+        }
+    }
+    Err(TilerError::NotFound("no mosaic reference scene".into()))
+}
+
 enum SceneFailure {
     Unopened(TilerError),
     Unread(TilerError),

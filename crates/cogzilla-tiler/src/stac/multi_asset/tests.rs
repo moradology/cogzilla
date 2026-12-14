@@ -1,4 +1,5 @@
 use super::*;
+use crate::RasterMask;
 use crate::bbox::mixed_grid::FootprintCombine;
 use crate::stac::item::EpochFootprintMode;
 
@@ -151,7 +152,7 @@ fn f32_planes_to_raster_buffer_all_valid_and_metadata() {
         },
     ];
 
-    let buf = f32_planes_to_raster_buffer(geobox.clone(), planes, meta);
+    let buf = f32_planes_to_raster_buffer(geobox.clone(), planes, meta, true);
     assert_eq!(buf.geobox, geobox);
     assert!(matches!(buf.mask, RasterMask::AllValid));
     assert_eq!(buf.band_meta.len(), 2);
@@ -163,18 +164,21 @@ fn f32_planes_to_raster_buffer_all_valid_and_metadata() {
 }
 
 #[test]
-fn f32_planes_to_raster_buffer_marks_non_finite_and_short_planes_invalid() {
+fn f32_planes_to_raster_buffer_masks_only_pixels_without_a_finite_band() {
     let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 1.0], CrsModel::WGS84, 4, 1).unwrap();
-    // Pixel 0: finite in both; Pixel 1: NaN in band 0; Pixel 2: +Inf in band 1; Pixel 3: short plane
-    let planes = vec![vec![1.0, f32::NAN, 3.0, 4.0], vec![5.0, 6.0, f32::INFINITY]];
-    let buf = f32_planes_to_raster_buffer(geobox.clone(), planes, Vec::new());
+    // Pixel 0: finite in both; Pixel 1: NaN in band 0; Pixel 2: +Inf in band 1; Pixel 3: NaN and short plane
+    let planes = vec![
+        vec![1.0, f32::NAN, 3.0, f32::NAN],
+        vec![5.0, 6.0, f32::INFINITY],
+    ];
+    let buf = f32_planes_to_raster_buffer(geobox.clone(), planes, Vec::new(), true);
     match &buf.mask {
-        RasterMask::AlphaU8(alpha) => assert_eq!(alpha, &[255, 0, 0, 0]),
+        RasterMask::AlphaU8(alpha) => assert_eq!(alpha, &[255, 255, 255, 0]),
         other => panic!("expected AlphaU8 mask, got {other:?}"),
     }
 
     // Empty plane list -> AllValid with 0 bands
-    let empty = f32_planes_to_raster_buffer(geobox, Vec::new(), Vec::new());
+    let empty = f32_planes_to_raster_buffer(geobox, Vec::new(), Vec::new(), true);
     assert!(matches!(empty.mask, RasterMask::AllValid));
     assert!(matches!(
         empty.storage,
@@ -595,7 +599,7 @@ async fn read_mixed_raster_geobox_all_indices_slot_bands_and_names() {
             .all(|&v| (v - 75.0).abs() < 1e-4)
     );
 
-    // BandSelection::Indices([2, 1]) reorders output and nodata_override masks 99.0 -> AlphaU8
+    // BandSelection::Indices([2, 1]) reorders output and nodata_override masks 99.0 in SCL
     let opts_idx = ReadOpts {
         bands: BandSelection::Indices(vec![2, 1]),
         resample: ResampleMode::Nearest,
@@ -614,14 +618,11 @@ async fn read_mixed_raster_geobox_all_indices_slot_bands_and_names() {
     .unwrap();
     assert_eq!(buf_idx.band_meta[0].name, "scl");
     assert_eq!(buf_idx.band_meta[1].name, "nir");
-    match &buf_idx.mask {
-        RasterMask::AlphaU8(alpha) => {
-            // Left half (val=20.0) valid, right half (val=99.0 == nodata) invalid
-            assert_eq!(alpha[0], 255);
-            assert_eq!(alpha[3], 0);
-        }
-        other => panic!("expected AlphaU8 mask with nodata_override, got {other:?}"),
-    }
+    // The valid NIR band keeps the shared pixel mask valid even where SCL is nodata.
+    assert!(matches!(buf_idx.mask, RasterMask::AllValid));
+    assert_eq!(buffer_band_f32(&buf_idx, 0)[0], 20.);
+    assert!(buffer_band_f32(&buf_idx, 0)[3].is_nan());
+    assert_eq!(buffer_band_f32(&buf_idx, 1)[3], 75.);
 }
 
 #[tokio::test]
@@ -1052,6 +1053,12 @@ async fn zarr_and_mixed_cog_zarr_sampling_footprint_read_and_render() {
             .iter()
             .all(|&v| (v - 35.0).abs() < 1e-4)
     );
+
+    let outside = GeoBox::from_bbox([40., 40., 41., 41.], CrsModel::WGS84, 4, 4).unwrap();
+    assert!(matches!(
+        read_mixed_raster_geobox(&ctx, &assets, None, &[], &outside, &ReadOpts::default()).await,
+        Err(TilerError::NotFound(_))
+    ));
 
     // 4. Mixed COG + Zarr render_mixed_raster_bbox_with_ortho (ExprVm + native_preview on Zarr)
     let style_add = RenderStyle::ExprVm {

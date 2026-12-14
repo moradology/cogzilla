@@ -83,8 +83,8 @@ pub(crate) fn estimate_all_touched_burn_bytes(
 /// TiTiler-compatible `/cog/statistics` computed from the finest overview whose target window
 /// fits within `max_size` (for `POST /statistics` with a polygon, sized to the polygon's pixel
 /// window rather than the whole raster so small polygons sample at full native resolution).
-/// When the coarsest IFD still exceeds `max_size` (e.g. an overview-less GeoTIFF), stride-decimates
-/// by `step = ceil(win_max_dim / max_size)` so memory and I/O stay bounded to `<= max_size^2` samples.
+/// Zero disables the size limit. Explicit output dimensions still take precedence, and
+/// native reads are subject to the same block and working-memory limits as sampled reads.
 pub async fn compute_statistics_with_options<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &Arc<OpenedCog>,
@@ -535,7 +535,6 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         }
         return Ok(serde_json::Value::Object(out));
     }
-    let max_size = max_size.max(1);
     // Unmasked full-image statistics: match rio-tiler's exact `max_size` target dimensions
     // and select the coarsest IFD that is >= target dimensions (falling back to IFD 0).
     let full = cog.index.full_res();

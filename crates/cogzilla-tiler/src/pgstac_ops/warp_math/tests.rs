@@ -1,6 +1,16 @@
 use super::*;
 
 #[test]
+fn part_zero_max_size_uses_native_resolution() {
+    let query = PartSize::Query {
+        width: None,
+        height: None,
+        max_size: Some(0),
+    };
+    assert_eq!(part_dims(query, [0., 0., 8., 4.], 0.5), (16, 8));
+}
+
+#[test]
 fn diagonal_resolution_keeps_dateline_and_full_world_spans() {
     use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
     for (width, west) in [(2, 179.), (360, -180.)] {

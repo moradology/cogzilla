@@ -84,6 +84,7 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
         })
         .collect();
     let spec = TemporalRasterSpec {
+        tolerate_asset_failure: true,
         expr_raw: p.expr_raw,
         quality_expr: p.quality_expr,
         bidx: p.bidx,

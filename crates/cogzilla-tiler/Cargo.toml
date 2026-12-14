@@ -89,7 +89,7 @@ browser-parquet = ["parquet", "dep:cogzilla-catalog", "cogzilla-catalog/browser-
 zarr = ["dep:cogzilla-zarr", "expr-vm", "writer"]
 pmtiles = ["dep:cogzilla-pmtiles"]
 stac = []
-mosaic = ["stac", "dep:cogzilla-catalog"]
+mosaic = ["stac", "dep:cogzilla-catalog", "writer"]
 test-util = ["cogzilla-io/test-util", "cogzilla-tiff/test-util", "writer"]
 
 [dependencies]

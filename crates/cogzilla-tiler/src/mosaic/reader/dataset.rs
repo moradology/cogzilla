@@ -21,6 +21,37 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
         )
     }
 
+    #[cfg(feature = "polygon-stats")]
+    async fn native_stats_dims(
+        &self,
+        bounds: [f64; 4],
+        width: Option<u32>,
+        height: Option<u32>,
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<(u32, u32), TilerError> {
+        let probe = GeoBox::from_bbox(bounds, CrsModel::WGS84, 1, 1)?;
+        let (scenes, _) = self.catalog_scene_hrefs(&probe, false).await?;
+        let cog = crate::mosaic::engine::stats_reference_cog(
+            &self.ctx,
+            scenes
+                .iter()
+                .filter_map(|scene| scene.first().map(|uri| uri.as_ref())),
+            self.query.tolerate_asset_failure,
+        )
+        .await?;
+        Ok(crate::plan::dims::resolve_bbox_query_dims_with_ortho(
+            &self.ctx,
+            &cog,
+            &CrsModel::WGS84,
+            bounds,
+            bounds,
+            0,
+            width,
+            height,
+            ortho,
+        ))
+    }
+
     fn read(
         &self,
         geobox: &GeoBox,
@@ -193,7 +224,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
         let bounds = self.info().bounds_wgs84;
         let opts = opts.clone();
         async move {
-            let (geobox, read_opts) = stats_query_geobox_and_opts(bounds, &opts)?;
+            let (geobox, read_opts) = stats_query_geobox_and_opts(self, bounds, &opts).await?;
             let (buf, _, _) = self.composite_geobox(&geobox, &read_opts).await?;
             Ok(raster_buffer_to_statistics(&buf, &opts.stats))
         }

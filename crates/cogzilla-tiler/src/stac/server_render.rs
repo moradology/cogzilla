@@ -101,11 +101,10 @@ pub fn preview_scaled_dims(
     req_w: Option<u32>,
     req_h: Option<u32>,
 ) -> (u32, u32) {
-    let scale = (max_size as f64) / (full_w.max(full_h) as f64);
-    crate::stac::server_helpers::resolve_query_dims(
-        ((full_w as f64 * scale.min(1.0)).ceil() as u32).max(1),
-        ((full_h as f64 * scale.min(1.0)).ceil() as u32).max(1),
-        req_w,
-        req_h,
-    )
+    let (w, h) = crate::plan::dims::max_size_dims(
+        full_w,
+        full_h,
+        if max_size == 0 { 4096 } else { max_size },
+    );
+    crate::stac::server_helpers::resolve_query_dims(w, h, req_w, req_h)
 }
