@@ -1423,3 +1423,73 @@ mod modality_selection {
         );
     }
 }
+
+fn budget_patch(offset: f64, channels: usize) -> StitchPatch {
+    StitchPatch {
+        patch_id: offset.to_string(),
+        epsg: 3857,
+        affine: [1., 0., offset, 0., -1., 4.],
+        width: 4,
+        height: 4,
+        channels,
+        data: vec![1.; 16 * channels],
+        exact_i64: None,
+        valid_mask: None,
+    }
+}
+
+#[test]
+fn sparse_mosaics_fail_before_allocating() {
+    let patches = [budget_patch(0., 1), budget_patch(1e9, 1)];
+    for format in [StitchOutputFormat::Cog, StitchOutputFormat::GeoJson] {
+        let cfg = StitchConfig {
+            format,
+            ..Default::default()
+        };
+        assert!(matches!(
+            stitch_patches(&patches, &cfg),
+            Err(MlError::InvalidArgument(_))
+        ));
+    }
+    assert!(matches!(
+        stitch_to_f32_grid(&patches, BlendMode::Hann, 0.),
+        Err(MlError::InvalidArgument(_))
+    ));
+
+    let far = f64::from(u32::MAX) - 4.;
+    let mut corner = budget_patch(far, 2);
+    corner.affine[5] -= far;
+    assert!(
+        matches!(compute_mosaic_layout(&[budget_patch(0., 2), corner]),
+        Err(MlError::InvalidArgument(msg)) if msg.contains("overflows"))
+    );
+}
+
+#[test]
+fn mosaic_budget_is_inclusive() {
+    let out = std::env::temp_dir().join(format!("ml-budget-{}", std::process::id()));
+    for (format, blend, bytes) in [
+        (
+            StitchOutputFormat::Cog,
+            BlendMode::Hann,
+            16 * 24 + 16 * 4 * 4 / 3,
+        ),
+        (StitchOutputFormat::GeoJson, BlendMode::Hann, 16 * 20),
+        (StitchOutputFormat::GeoJson, BlendMode::CenterCrop, 16 * 32),
+    ] {
+        let cfg = StitchConfig {
+            format,
+            blend,
+            out: out.clone(),
+            ..Default::default()
+        };
+        let patches = [budget_patch(0., 1)];
+        assert!(
+            matches!(stitch_patches_with_budget(&patches, &cfg, bytes - 1),
+            Err(MlError::InvalidArgument(msg)) if msg.contains("budget"))
+        );
+        assert!(!out.exists());
+        stitch_patches_with_budget(&patches, &cfg, bytes).unwrap();
+        std::fs::remove_file(&out).unwrap();
+    }
+}

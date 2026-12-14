@@ -999,3 +999,179 @@ async fn bounded_ordered_respects_prefetch_depth_and_concurrency() {
         );
     }
 }
+
+fn replacement_fixture(
+    dir: &Path,
+) -> (
+    cogzilla_tiler::MemoryByteStore,
+    Vec<ManifestPatch>,
+    ChipConfig,
+) {
+    let patches: Vec<_> = (0..10).map(|i| dummy_patch(&format!("p{i}"))).collect();
+    let store = cogzilla_tiler::MemoryByteStore::new();
+    let bytes = encode_modality_geotiff(&patches[0], &dummy_modality("image", 1, 4, 4)).unwrap();
+    store.insert("mem://tiny.tif", bytes.to_vec());
+    let cfg = ChipConfig {
+        recipe: single_cog_recipe("mem://tiny.tif"),
+        format: ChipFormat::WebDatasetTar,
+        out_dir: dir.to_owned(),
+        shard_size: 1,
+        ..Default::default()
+    };
+    (store, patches, cfg)
+}
+
+fn tar_members(dir: &Path, prefix: &str) -> BTreeMap<String, Vec<u8>> {
+    let mut members = BTreeMap::new();
+    for name in sorted_entry_names(dir) {
+        if name.starts_with(prefix) && name.ends_with(".tar") {
+            let bytes = std::fs::read(dir.join(name)).unwrap();
+            for (key, data) in parse_tar_entries(&bytes).unwrap() {
+                assert!(members.insert(key, data).is_none());
+            }
+        }
+    }
+    members
+}
+
+#[tokio::test]
+async fn ranks_share_directory_and_resume_independently() {
+    let tmp = TestTempDir::new("ranks");
+    let dir = tmp.path();
+    let (store, patches, mut cfg) = replacement_fixture(dir);
+    cfg.out_dir = dir.join("baseline");
+    run_chip_with_store(store.clone(), &patches, &cfg)
+        .await
+        .unwrap();
+    let expected = tar_members(&cfg.out_dir, "shard-");
+    cfg.out_dir = dir.to_owned();
+    for resume in [false, true] {
+        cfg.resume = resume;
+        for rank in 0..2 {
+            cfg.shard = Some(format!("{rank}/2"));
+            let summary = run_chip_with_store(store.clone(), &patches, &cfg)
+                .await
+                .unwrap();
+            assert_eq!(summary.patches_skipped_resume, if resume { 5 } else { 0 });
+            assert!(
+                dir.join(format!(".cogzilla-ml-resume.r{rank}of2.json"))
+                    .exists()
+            );
+            assert_eq!(
+                tar_members(dir, &format!("shard-r{rank}of2-")).len(),
+                expected.len() / 2
+            );
+        }
+    }
+    assert_eq!(tar_members(dir, "shard-"), expected);
+    let other = tar_members(dir, "shard-r1of2-");
+    cfg.resume = false;
+    cfg.shard = Some("0/2".into());
+    run_chip_with_store(store, &patches[..4], &cfg)
+        .await
+        .unwrap();
+    assert_eq!(tar_members(dir, "shard-r1of2-"), other);
+    assert!(!dir.join("shard-r0of2-00002.tar").exists());
+}
+
+#[tokio::test]
+async fn legacy_shards_migrate_only_for_matching_rank() {
+    let tmp = TestTempDir::new("legacy_rank");
+    let dir = tmp.path();
+    let (store, patches, mut cfg) = replacement_fixture(dir);
+    cfg.shard = Some("0/2".into());
+    let ordered = select_and_order_patches(&patches, cfg.seed, cfg.shuffle, Some("0/2")).unwrap();
+    let legacy = dir.join(RESUME_FINGERPRINT_FILE);
+    ResumeState::Resumable(build_resume_fingerprint(&ordered, &cfg).unwrap())
+        .write(&legacy)
+        .unwrap();
+    std::fs::write(dir.join("shard-00000.tar"), b"complete").unwrap();
+    let marker = dir.join("shard-00001.tar.incomplete.json");
+    let state = IncompleteShardState {
+        version: 1,
+        emitted_patch_ids: vec![],
+        skipped_valid_patch_ids: vec![ordered[1].patch_id.clone()],
+        failed_patch_ids: vec![],
+    };
+    std::fs::write(&marker, serde_json::to_vec(&state).unwrap()).unwrap();
+    cfg.resume = true;
+    cfg.shard = Some("1/2".into());
+    run_chip_with_store(store.clone(), &patches, &cfg)
+        .await
+        .unwrap();
+    assert!(legacy.exists());
+    cfg.shard = Some("0/2".into());
+    let summary = run_chip_with_store(store, &patches, &cfg).await.unwrap();
+    // One complete tar and one intentional skip recorded only in the marker.
+    assert_eq!(summary.patches_skipped_resume, 2);
+    assert!(dir.join(".cogzilla-ml-resume.r0of2.json").exists());
+    assert!(!legacy.exists() && !marker.exists() && !dir.join("shard-00000.tar").exists());
+    assert_eq!(
+        std::fs::read(dir.join("shard-r0of2-00000.tar")).unwrap(),
+        b"complete"
+    );
+}
+
+#[tokio::test]
+async fn interrupted_tar_replacement_resumes_and_prunes_tail() {
+    let tmp = TestTempDir::new("replace_tar");
+    let dir = tmp.path();
+    let (store, patches, mut cfg) = replacement_fixture(dir);
+    run_chip_with_store(store.clone(), &patches, &cfg)
+        .await
+        .unwrap();
+    for suffix in [".incomplete.json", ".part", ".part.123.4"] {
+        std::fs::write(dir.join(format!("shard-00009.tar{suffix}")), []).unwrap();
+    }
+    let mut bad = patches[..6].to_vec();
+    bad[1].epsg = 9999;
+    assert!(
+        run_chip_with_store(store.clone(), &bad, &cfg)
+            .await
+            .is_err()
+    );
+    cfg.resume = true;
+    let summary = run_chip_with_store(store.clone(), &patches[..6], &cfg)
+        .await
+        .unwrap();
+    assert_eq!(summary.shards_written, 6);
+    assert_eq!(sorted_entry_names(dir).len(), 7);
+    let summary = run_chip_with_store(store, &patches[..6], &cfg)
+        .await
+        .unwrap();
+    assert_eq!(summary.patches_skipped_resume, 6);
+}
+
+#[tokio::test]
+async fn directory_replacement_removes_dropped_and_failed_pairs_only() {
+    for format in [ChipFormat::SafeTensorsDir, ChipFormat::GeoTiffDir] {
+        let tmp = TestTempDir::new("replace_dir");
+        let dir = tmp.path();
+        let (store, mut patches, mut cfg) = replacement_fixture(dir);
+        cfg.format = format;
+        for rank in ["0/2", "1/2"] {
+            cfg.shard = Some(rank.into());
+            run_chip_with_store(store.clone(), &patches, &cfg)
+                .await
+                .unwrap();
+        }
+        std::fs::write(dir.join("notes.json"), b"notes").unwrap();
+        patches[0].epsg = 9999;
+        cfg.shard = Some("0/2".into());
+        cfg.continue_on_error = true;
+        let summary = run_chip_with_store(store, &patches[..8], &cfg)
+            .await
+            .unwrap();
+        assert_eq!(summary.patches_failed, 1);
+        for ext in ["json", format.as_str()] {
+            for i in 0..10 {
+                assert_eq!(
+                    dir.join(format!("p{i}.{ext}")).exists(),
+                    (1..8).contains(&i)
+                );
+            }
+        }
+        assert_eq!(std::fs::read(dir.join("notes.json")).unwrap(), b"notes");
+        assert!(dir.join(".cogzilla-ml-resume.r1of2.json").exists());
+    }
+}
