@@ -242,7 +242,7 @@ fn ml_cli_canonical_option_names_table_parity_973() {
                     Commands::Stitch {
                         nodata: Some(v),
                         ..
-                    } if (v + 9999.0).abs() < 1e-3
+                    } if v == "-9999"
                 ));
             }
             "bands" | "resampling" | "colormap" | "rescale" | "return_mask" => {
@@ -293,5 +293,37 @@ fn ml_cli_canonical_option_names_table_parity_973() {
                 ..
             } if (v - 10.5).abs() < 1e-4
         ));
+    }
+}
+
+#[test]
+fn explicit_nodata_cli_preserves_tokens() {
+    for token in [
+        "16777217",
+        "2147483647",
+        "-2147483648",
+        "4294967295",
+        "NaN",
+        "-9999.5",
+    ] {
+        let args = Cli::try_parse_from([
+            "cogzilla-ml",
+            "stitch",
+            "--input",
+            "preds",
+            "--out",
+            "out.tif",
+            "--nodata",
+            token,
+        ])
+        .unwrap();
+        let Commands::Stitch {
+            nodata: Some(value),
+            ..
+        } = args.command
+        else {
+            panic!("missing nodata")
+        };
+        assert_eq!(value, token);
     }
 }

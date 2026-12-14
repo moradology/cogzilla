@@ -211,9 +211,9 @@ enum Commands {
         /// Output COG tile size
         #[arg(long, default_value_t = 256)]
         tile_size: u32,
-        /// Optional explicit nodata fill value
+        /// COG fill value (use an unused decimal integer for integer center-crop)
         #[arg(long, allow_hyphen_values = true)]
-        nodata: Option<f32>,
+        nodata: Option<String>,
         /// Optional isoband increment (uses isobands for vector output; aliases: `--increment`, `--interval`)
         #[arg(long, aliases = ["increment", "interval"])]
         isobands: Option<f32>,

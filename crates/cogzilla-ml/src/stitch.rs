@@ -56,7 +56,8 @@ pub struct StitchConfig {
     pub blend: BlendMode,
     pub format: StitchOutputFormat,
     pub tile_size: u32,
-    pub nodata: Option<f32>,
+    /// COG fill token. Integer center-crop requires an unused decimal i64.
+    pub nodata: Option<String>,
     /// Optional isoband increment (when set on vector output, uses `ContourGrid::isobands` instead of
     /// discrete `ContourGrid::polygonize`).
     pub isoband_increment: Option<f32>,
@@ -924,32 +925,42 @@ pub fn stitch_to_f32_grid(
 /// Choose an exact signed output type. Reserve an unused fill when none is supplied.
 fn integer_cog_type(
     patches: &[StitchPatch],
-    nodata: Option<f32>,
+    nodata: Option<&str>,
 ) -> Result<(GeoTiffSample, i64), MlError> {
+    let explicit = nodata
+        .map(|token| {
+            token.parse::<i64>().map_err(|_| {
+                MlError::InvalidArgument(format!(
+                    "integer COG requires integer nodata in i64 range, got {token:?}"
+                ))
+            })
+        })
+        .transpose()?;
     let mut min = i64::MAX;
     let mut max = i64::MIN;
-    for &id in patches
-        .iter()
-        .filter_map(|p| p.exact_i64.as_ref())
-        .flatten()
-    {
-        min = min.min(id);
-        max = max.max(id);
+    for patch in patches {
+        let Some(ids) = &patch.exact_i64 else {
+            continue;
+        };
+        for (i, &id) in ids.iter().enumerate() {
+            if explicit == Some(id)
+                && patch
+                    .valid_mask
+                    .as_ref()
+                    .is_none_or(|mask| mask[i % mask.len()] != 0)
+            {
+                return Err(MlError::InvalidArgument(format!(
+                    "nodata {id} collides with a valid prediction in patch {:?}",
+                    patch.patch_id
+                )));
+            }
+            min = min.min(id);
+            max = max.max(id);
+        }
     }
     let fits_i32 = i32::try_from(min).is_ok() && i32::try_from(max).is_ok();
-    let fill = match nodata {
-        Some(v)
-            if v.is_finite()
-                && v.fract() == 0.0
-                && (-2.0_f64.powi(63)..2.0_f64.powi(63)).contains(&f64::from(v)) =>
-        {
-            v as i64
-        }
-        Some(_) => {
-            return Err(MlError::InvalidArgument(
-                "integer COG requires integer nodata in i64 range".into(),
-            ));
-        }
+    let fill = match explicit {
+        Some(v) => v,
         None if fits_i32 && min > i64::from(i32::MIN) => i64::from(i32::MIN),
         None if fits_i32 && max < i64::from(i32::MAX) => i64::from(i32::MAX),
         None if min > i64::MIN => i64::MIN,
@@ -975,22 +986,34 @@ pub fn stitch_patches(
     cfg: &StitchConfig,
 ) -> Result<StitchSummary, MlError> {
     let layout = compute_mosaic_layout(patches)?;
-    let nodata_fill = cfg.nodata.unwrap_or(f32::NAN);
 
     let features_emitted = match cfg.format {
         StitchOutputFormat::Cog => {
             let ts = cfg.tile_size.max(16);
             let integer = (cfg.blend == BlendMode::CenterCrop
                 && patches.iter().all(|p| p.exact_i64.is_some()))
-            .then(|| integer_cog_type(patches, cfg.nodata))
+            .then(|| integer_cog_type(patches, cfg.nodata.as_deref()))
             .transpose()?;
-            let (sample, nodata_str, pad) = if let Some((sample, fill)) = integer {
-                (sample, fill.to_string(), fill.to_le_bytes().to_vec())
+            let (sample, nodata_str, pad, nodata_fill) = if let Some((sample, fill)) = integer {
+                (
+                    sample,
+                    fill.to_string(),
+                    fill.to_le_bytes().to_vec(),
+                    f32::NAN,
+                )
             } else {
+                let nodata = cfg
+                    .nodata
+                    .as_deref()
+                    .map(str::parse::<f32>)
+                    .transpose()
+                    .map_err(|_| MlError::InvalidArgument("invalid float COG nodata".into()))?;
+                let fill = nodata.unwrap_or(f32::NAN);
                 (
                     GeoTiffSample::F32,
-                    cfg.nodata.map_or_else(|| "nan".into(), |v| v.to_string()),
-                    nodata_fill.to_le_bytes().to_vec(),
+                    nodata.map_or_else(|| "nan".into(), |v| v.to_string()),
+                    fill.to_le_bytes().to_vec(),
+                    fill,
                 )
             };
             let extra_samples = vec![0u16; layout.channels.saturating_sub(1)];
