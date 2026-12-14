@@ -186,6 +186,9 @@ pub async fn resolve_multiscale_group_for_tile<Z: ZarrStore>(
     resolve_multiscale_target_for_tile(params).await.0
 }
 
+/// Upper bound on the `/info` band count so huge non-spatial dims cannot force giant allocations.
+const MAX_INFO_BAND_COUNT: u32 = 1024;
+
 /// Build `/zarr/info` metadata JSON and WGS84 bounds for a selected Zarr variable.
 #[allow(clippy::too_many_arguments)]
 pub async fn build_zarr_info_json<Z: ZarrStore>(
@@ -231,7 +234,7 @@ pub async fn build_zarr_info_json<Z: ZarrStore>(
                     .await? as u32;
             }
         }
-        c
+        c.clamp(1, MAX_INFO_BAND_COUNT)
     } else {
         // For N >= 4, compute selected count when every non-spatial axis is explicitly resolved
         // via ?sel= (or singleton), capping default unpinned /info band count at 1 to avoid
@@ -254,7 +257,7 @@ pub async fn build_zarr_info_json<Z: ZarrStore>(
             }
         }
         if all_pinned {
-            (prod as u32).clamp(1, 1024)
+            (prod as u32).clamp(1, MAX_INFO_BAND_COUNT)
         } else {
             1
         }

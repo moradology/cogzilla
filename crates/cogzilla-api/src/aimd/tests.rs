@@ -281,6 +281,18 @@ fn aimd_default_limits_for_cpu_and_gpu() {
 
 #[test]
 fn workload_class_path_classification() {
+    // Named dataset routes take the op from the 3rd segment; coverage is heavy.
+    for (path, want) in [
+        ("/datasets/foo/statistics", WorkloadClass::Heavy),
+        ("/datasets/foo/bbox/0,0,1,1/64x64.png", WorkloadClass::Heavy),
+        ("/datasets/foo/preview.png", WorkloadClass::Heavy),
+        ("/cog/coverage", WorkloadClass::Heavy),
+        ("/datasets", WorkloadClass::Metadata),
+        ("/datasets/foo", WorkloadClass::Metadata),
+        ("/datasets/foo/info", WorkloadClass::Metadata),
+    ] {
+        assert_eq!(WorkloadClass::classify_path(path), want, "{path}");
+    }
     // Control plane / catalog / metadata
     assert_eq!(WorkloadClass::classify_path("/"), WorkloadClass::Metadata);
     assert_eq!(

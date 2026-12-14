@@ -1183,3 +1183,28 @@ fn hostile_pcodec_oversized_counts_truncated_and_dtype_mismatch_fail_safely() {
         "{err_u8}"
     );
 }
+
+#[test]
+fn blosc_prefix_extract_zero_blocksize_header_falls_back_instead_of_dividing_by_zero() {
+    // Crafted 16-byte Blosc header: nbytes = 0, blocksize = 0, cbytes = 16.
+    let mut header = [0u8; 16];
+    header[0] = 2; // version
+    header[1] = 1; // versionlz
+    header[3] = 1; // typesize
+    header[12..16].copy_from_slice(&16u32.to_le_bytes());
+    let plan = PlaneSlicePlan {
+        outer_checksums: Vec::new(),
+        compressor: Some(Compressor::Blosc),
+        wire_total_bytes: 64,
+        swap_from: None,
+        dtype: SampleType::Uint8,
+        elem_size: 1,
+        ch: 4,
+        cw: 4,
+        base_bytes: 16,
+        y_stride_bytes: 4,
+        x_stride_bytes: 1,
+    };
+    let got = plan.try_extract_plane_from_prefix(&header, 16, "c/0/0/0");
+    assert!(matches!(got, Ok(None)), "expected Ok(None), got {got:?}");
+}
