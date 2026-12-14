@@ -829,3 +829,101 @@ fn decode_patch_skips_auxiliary_masks_and_requires_unambiguous_fallback() {
     let explicit = decode_patch_safetensors("p_ambig", &ambiguous, None, Some("z_logits")).unwrap();
     assert_eq!(explicit.data, vec![9.5; 4]);
 }
+
+fn integer_patch(class: i64, masked: i64) -> StitchPatch {
+    StitchPatch {
+        patch_id: "classes".into(),
+        epsg: 3857,
+        affine: [1.0, 0.0, 0.0, 0.0, -1.0, 1.0],
+        width: 2,
+        height: 1,
+        channels: 1,
+        data: vec![class as f32, masked as f32],
+        exact_i64: Some(vec![class, masked]),
+        valid_mask: Some(vec![1, 0]),
+    }
+}
+
+#[tokio::test]
+async fn explicit_nodata_round_trips_integer_tag_pixels_and_padding() {
+    use cogzilla_tiler::{CogReader, MemoryByteStore, SampleType, TilerContext};
+    let out = std::env::temp_dir().join(format!("ml-nodata-{}.tif", std::process::id()));
+    for (class, fill, sample) in [
+        (16_777_216, 16_777_217_i64, SampleType::Int32),
+        (16_777_217, 16_777_216, SampleType::Int32),
+        (2_147_483_646, 2_147_483_647, SampleType::Int32),
+        (-2_147_483_647, -2_147_483_648, SampleType::Int32),
+        (4_294_967_294, 4_294_967_295, SampleType::Int64),
+        (i64::MAX - 1, i64::MAX, SampleType::Int64),
+        (i64::MIN + 1, i64::MIN, SampleType::Int64),
+    ] {
+        let cfg = StitchConfig {
+            blend: BlendMode::CenterCrop,
+            nodata: Some(fill.to_string()),
+            tile_size: 16,
+            out: out.clone(),
+            ..Default::default()
+        };
+        stitch_patches(&[integer_patch(class, fill)], &cfg).unwrap();
+        let store = MemoryByteStore::new();
+        store.insert("mem://nodata.tif", std::fs::read(&out).unwrap());
+        std::fs::remove_file(&out).unwrap();
+        let reader = CogReader::open(
+            std::sync::Arc::new(TilerContext::new(store, 1 << 20)),
+            "mem://nodata.tif",
+        )
+        .await
+        .unwrap();
+        let index = &reader.cog.index;
+        assert_eq!(index.nodata_i64, Some(fill));
+        assert_eq!(index.full_res().sample_type, sample);
+        let tiles = reader
+            .ctx
+            .get_blocks(&reader.cog, 0, &[Some(0)])
+            .await
+            .unwrap();
+        let band = &tiles[0].as_ref().unwrap().bands[0].data;
+        if sample == SampleType::Int64 {
+            assert_eq!(&band.as_i64_slice().unwrap()[..3], &[class, fill, fill]);
+            assert_eq!(band.get_i64(0), Some(class));
+        } else {
+            // The reader decodes I32 exactly into F64 and maps the tagged fill to NaN.
+            assert_eq!(band.get_f64(0), class as f64);
+        }
+        assert!(band.get_f64(1).is_nan());
+        assert!(band.get_f64(2).is_nan());
+    }
+}
+
+#[test]
+fn explicit_nodata_rejects_invalid_integer_and_valid_class_collision() {
+    let patch = integer_patch(16_777_217, 0);
+    for token in [
+        "16777217",
+        "NaN",
+        "-9999.5",
+        "16777217.1",
+        "9223372036854775808",
+        "-9223372036854775809",
+    ] {
+        assert!(
+            matches!(
+                integer_cog_type(std::slice::from_ref(&patch), Some(token)),
+                Err(MlError::InvalidArgument(_))
+            ),
+            "{token}"
+        );
+    }
+}
+
+#[test]
+fn explicit_nodata_checks_valid_pixels_in_every_band() {
+    let mut patch = integer_patch(1, 0);
+    patch.channels = 2;
+    patch.data.extend([2.0, 0.0]);
+    patch.exact_i64.as_mut().unwrap().extend([2, 0]);
+    let patches = [patch];
+    assert!(integer_cog_type(&patches, Some("0")).is_ok());
+    let err = integer_cog_type(&patches, Some("2")).unwrap_err();
+    assert!(err.to_string().contains("collides"));
+}
