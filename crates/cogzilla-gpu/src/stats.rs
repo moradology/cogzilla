@@ -30,14 +30,70 @@ const SRC_BUF_SPEC: BufSpec = BufSpec {
     max_retained: MAX_RETAINED_SRC_ELEMS,
 };
 
-/// Membership is inclusive in the original f64 range. Keep the original rounded
-/// edges separately for bin spacing when the nearest f32 lies outside that range.
-fn membership_bounds(lo: f64, hi: f64) -> (f32, f32) {
+/// Inclusive membership in the original f64 range.
+pub(crate) fn membership_bounds(lo: f64, hi: f64) -> (f32, f32) {
     let (a, b) = (lo as f32, hi as f32);
     (
         if f64::from(a) < lo { a.next_up() } else { a },
         if f64::from(b) > hi { b.next_down() } else { b },
     )
+}
+
+pub(crate) fn histogram_edges(
+    range: Option<(f64, f64)>,
+    min: f64,
+    max: f64,
+    bins: usize,
+) -> Vec<f64> {
+    let (lo, hi) = range.unwrap_or((min, max));
+    let n = bins as f64;
+    let mut edges = Vec::with_capacity(bins + 1);
+    edges.push(lo);
+    for i in 1..bins {
+        let k = i as f64;
+        let edge = if range.is_some() {
+            let span = hi - lo;
+            if (span * k).is_finite() {
+                lo + span * k / n
+            } else {
+                lo * ((n - k) / n) + hi * (k / n)
+            }
+        } else {
+            // Auto endpoints are f32. Both integer products are exact in f64.
+            // Match the shader's cross multiplication even if a very small
+            // addend would disappear at an exactly representable f32 sample.
+            let a = lo * (n - k);
+            let b = hi * k;
+            let sum = a + b;
+            let edge = sum / n;
+            let (large, small) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
+            let residual = small - (sum - large);
+            if residual > 0.0 && edge == f64::from(edge as f32) && sum == edge * n {
+                edge.next_up()
+            } else {
+                edge
+            }
+        };
+        edges.push(edge);
+    }
+    edges.push(hi);
+    edges
+}
+
+/// The least f32 >= each interior edge implements exactly the f64 comparison.
+/// Pack four per vector for WGSL uniform array alignment.
+pub(crate) fn histogram_thresholds(
+    range: Option<(f64, f64)>,
+    bins: usize,
+) -> [[f32; 4]; CDF_BINS / 4] {
+    let mut out = [[0.0; 4]; CDF_BINS / 4];
+    if range.is_some() {
+        let edges = histogram_edges(range, 0.0, 0.0, bins);
+        for i in 1..bins {
+            out[i / 4][i % 4] = membership_bounds(edges[i], edges[i]).0;
+        }
+    }
+    out
 }
 
 #[repr(C)]
@@ -55,6 +111,7 @@ pub(crate) struct StatsParams {
     pub(crate) nodata_val: f32,
     pub(crate) h_min: f32,
     pub(crate) h_max: f32,
+    pub(crate) thresholds: [[f32; 4]; CDF_BINS / 4],
 }
 
 impl StatsParams {
@@ -82,6 +139,7 @@ impl StatsParams {
             nodata_val: nodata.unwrap_or_default(),
             h_min: lo as f32,
             h_max: hi as f32,
+            thresholds: histogram_thresholds(hist_range, num_bins.clamp(1, CDF_BINS)),
         })
     }
 }
@@ -592,13 +650,11 @@ pub fn decode_stats_readback(
             )
         })
         .collect();
-    let (h_min, h_max) = hist_range.unwrap_or((min_v, max_v));
-    // Mirror the shader: bins span the observed `[h_min, h_max]` exactly; only a degenerate
-    // (constant) range falls back to a tiny positive width so the edges stay increasing.
-    let h_span = if h_max > h_min { h_max - h_min } else { 1e-12 };
-    let hist_edges: Vec<f64> = (0..=n_bins)
-        .map(|i| h_min + h_span * (i as f64 / n_bins as f64))
-        .collect();
+    let hist_edges = if hist_range.is_none() && min_v == max_v {
+        histogram_edges(Some((min_v, min_v + 1e-12)), min_v, max_v, n_bins)
+    } else {
+        histogram_edges(hist_range, min_v, max_v, n_bins)
+    };
     let masked_pixels = total_pixels.saturating_sub(valid_px);
     let valid_percent = if total_pixels > 0 {
         ((valid_px as f64 / total_pixels as f64) * 100.0 * 100.0).round() / 100.0

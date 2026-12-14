@@ -17,7 +17,9 @@ fn pack_weighted_readback(
         hist[3 * CDF_BINS + i] = value.to_bits() + 1;
     }
     words.extend_from_slice(&hist);
-    words.extend_from_slice(bytemuck::cast_slice(var_partials));
+    for &second in var_partials {
+        words.extend([0, second.to_bits()]);
+    }
     words
 }
 
@@ -32,11 +34,11 @@ fn weighted_expr_params_pod_layout() {
 
 #[test]
 fn weighted_stats_params_pod_layout() {
-    assert_eq!(std::mem::size_of::<WeightedStatsParams>(), 48);
+    assert_eq!(std::mem::size_of::<WeightedStatsParams>(), 4144);
     assert_eq!(std::mem::align_of::<WeightedStatsParams>(), 4);
     assert_eq!(std::mem::size_of::<WeightedStatsParams>() % 16, 0);
     let zeroed: WeightedStatsParams = Zeroable::zeroed();
-    assert_eq!(bytemuck::bytes_of(&zeroed), &[0u8; 48]);
+    assert_eq!(bytemuck::bytes_of(&zeroed), &[0u8; 4144]);
 }
 
 #[test]
@@ -54,8 +56,8 @@ fn weighted_resolved_pod_layout() {
     assert_eq!(std::mem::size_of::<WeightedResolved>() % 16, 0);
     assert_eq!(RESOLVED_BYTES, 64);
     assert_eq!(HIST_BYTES, 16392);
-    assert_eq!(VAR_BYTES, 4096);
-    assert_eq!(READBACK_BYTES, 20552);
+    assert_eq!(VAR_BYTES, 8192);
+    assert_eq!(READBACK_BYTES, 24648);
     let zeroed: WeightedResolved = Zeroable::zeroed();
     assert_eq!(bytemuck::bytes_of(&zeroed), &[0u8; 64]);
 }
@@ -701,4 +703,178 @@ fn readback_staging_unmaps_on_decode_panic_so_subsequent_reduce_succeeds() {
     let after = red.reduce_weighted_bands(&[&vals], req).unwrap();
     assert_eq!(after[0].valid_pixels, 4);
     assert!((after[0].mean - 25.0).abs() < 1e-5);
+}
+
+fn precision_request(
+    covs: &[f32],
+    num_bins: usize,
+    hist_range: Option<(f64, f64)>,
+) -> WeightedStatsRequest<'_> {
+    WeightedStatsRequest {
+        covs,
+        win_w: covs.len(),
+        row_areas: &[1.0],
+        area_weighted: false,
+        cov_eps: 0.0,
+        pixel_set_eps: 0.0,
+        num_bins,
+        hist_range,
+        percentiles: &[],
+    }
+}
+
+#[test]
+fn precision_weighted_variance() {
+    let mut gpu = crate::context::test_gpu_context("precision_weighted_variance")
+        .map(|ctx| GpuWeightedStatsReducer::new(&ctx));
+    for (lo, weights, copies) in [
+        (16_777_216.0f32, [1.0, 1.0], 1),
+        (10_000_001.0, [1.0, 1.0], 1),
+        (16_777_216.0, [0.25, 0.75], 1),
+        (16_777_216.0, [1.0, 1.0], 4097),
+        (16_777_216.0, [0.75, 0.25], 4097),
+    ] {
+        let values = [lo, lo + 2.0].repeat(copies);
+        let covs = weights.repeat(copies);
+        let total = covs.iter().map(|&w| f64::from(w)).sum::<f64>();
+        let mean = values
+            .iter()
+            .zip(&covs)
+            .map(|(&v, &w)| f64::from(v) * f64::from(w))
+            .sum::<f64>()
+            / total;
+        let variance = values
+            .iter()
+            .zip(&covs)
+            .map(|(&v, &w)| (f64::from(v) - mean).powi(2) * f64::from(w))
+            .sum::<f64>()
+            / total;
+        // Exercise the real packed decoder even without an adapter. Use
+        // the nearest f32 anchor and one pair of moments per workgroup.
+        let res = WeightedResolved {
+            mean: mean as f32,
+            w_total: total as f32,
+            valid_px: values.len() as u32,
+            ..Zeroable::zeroed()
+        };
+        let mut words = pack_weighted_readback(res, &[], &[], &[]);
+        for (vs, ws) in values.chunks(256).zip(covs.chunks(256)) {
+            let mut first = 0.0f32;
+            let mut second = 0.0f32;
+            for (&v, &w) in vs.iter().zip(ws) {
+                let d = v - res.mean;
+                first += w * d;
+                second += w * d * d;
+            }
+            words.extend([first.to_bits(), second.to_bits()]);
+        }
+        let cpu = decode_weighted_readback(
+            bytemuck::cast_slice(&words),
+            values.len().div_ceil(256),
+            2,
+            None,
+            &[],
+        );
+        assert_eq!(cpu.std, variance.sqrt());
+        assert_eq!(cpu.mean, mean);
+        if let Some(reducer) = &mut gpu {
+            let got = reducer
+                .reduce_weighted_bands(&[&values], precision_request(&covs, 2, None))
+                .unwrap();
+            assert_eq!(got[0].std, cpu.std);
+            assert_eq!(got[0].mean, cpu.mean);
+        }
+    }
+}
+
+fn check_precision_histograms(
+    gpu: &mut Option<(crate::stats::GpuStatsReducer, GpuWeightedStatsReducer)>,
+    values: &[f32],
+    bins: usize,
+    range: Option<(f64, f64)>,
+) {
+    let (lo, hi) = range.unwrap_or((f64::from(values[0]), f64::from(values[values.len() - 1])));
+    let mut edges: Vec<_> = (0..=bins)
+        .map(|i| lo + (hi - lo) * i as f64 / bins as f64)
+        .collect();
+    edges[bins] = hi;
+    let mut counts = vec![0u64; bins];
+    for &v in values {
+        let x = f64::from(v);
+        if (lo..=hi).contains(&x) {
+            counts[edges[1..bins].partition_point(|&e| e <= x)] += 1;
+        }
+    }
+    let params = crate::stats::StatsParams::new(values.len(), (1, 1), None, bins, range).unwrap();
+    assert_eq!(histogram_edges(range, lo, hi, bins), edges);
+    let mut cpu = vec![0u64; bins];
+    for &v in values {
+        if range.is_some() && !(params.member_min..=params.member_max).contains(&v) {
+            continue;
+        }
+        let bin = (1..bins)
+            .take_while(|&k| {
+                if range.is_some() {
+                    v >= params.thresholds[k / 4][k % 4]
+                } else {
+                    f64::from(v) * bins as f64 >= lo * (bins - k) as f64 + hi * k as f64
+                }
+            })
+            .count();
+        cpu[bin] += 1;
+    }
+    assert_eq!(cpu, counts);
+    let Some((plain, weighted)) = gpu else { return };
+    let a = plain.reduce_f32(values, None, bins, range, &[]).unwrap();
+    let b = weighted
+        .reduce_weighted_bands(
+            &[values],
+            precision_request(&vec![1.0; values.len()], bins, range),
+        )
+        .unwrap();
+    assert_eq!(a.hist_counts, counts);
+    assert_eq!(
+        b[0].hist_counts,
+        counts.iter().map(|&c| c as f64).collect::<Vec<_>>()
+    );
+    assert_eq!(a.hist_edges, edges);
+    assert_eq!(b[0].hist_edges, edges);
+}
+
+fn histogram_reducers() -> Option<(crate::stats::GpuStatsReducer, GpuWeightedStatsReducer)> {
+    let ctx = crate::context::test_gpu_context("precision_histograms")?;
+    Some((
+        crate::stats::GpuStatsReducer::new(&ctx),
+        GpuWeightedStatsReducer::new(&ctx),
+    ))
+}
+
+#[test]
+fn precision_histogram_edges() {
+    let mut gpu = histogram_reducers();
+    check_precision_histograms(&mut gpu, &[-5.0, -2.0, 0.0, 1.0, 8.0], 13, None);
+    check_precision_histograms(&mut gpu, &[0.0, 7.0, 57.0, 100.0], 100, Some((0.0, 100.0)));
+    check_precision_histograms(&mut gpu, &[1.0], 8, Some((1.0 - 1e-9, 1.0 + 1e-9)));
+    for lo in [16_777_216.0f32, -16_777_218.0, 1.0] {
+        check_precision_histograms(&mut gpu, &[lo, lo.next_up()], 2, None);
+        let data: Vec<_> = (0..=5)
+            .scan(lo, |x, _| {
+                let v = *x;
+                *x = x.next_up();
+                Some(v)
+            })
+            .collect();
+        check_precision_histograms(&mut gpu, &data, 3, None);
+        check_precision_histograms(&mut gpu, &data, 7, Some((lo.into(), data[5].into())));
+    }
+}
+
+#[test]
+fn precision_histogram_membership() {
+    let mut gpu = histogram_reducers();
+    for hi in [0.1f64, 0.2, 0.3] {
+        let v = hi as f32;
+        check_precision_histograms(&mut gpu, &[0.0, v.next_down(), v], 2, Some((0.0, hi)));
+        check_precision_histograms(&mut gpu, &[-v, -v.next_down(), 0.0], 2, Some((-hi, 0.0)));
+    }
 }

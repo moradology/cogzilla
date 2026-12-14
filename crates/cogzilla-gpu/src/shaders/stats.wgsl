@@ -20,6 +20,7 @@ struct StatsParams {
     nodata_val: f32,
     h_min: f32,
     h_max: f32,
+    thresholds: array<vec4<f32>, 256>,
 }
 
 struct PartialStats {
@@ -205,16 +206,9 @@ fn stats_hist_pass2(
     let stride = num_wg.x * 256u;
     var idx = wgid.x * 256u + tid;
     var local_var: f32 = 0.0;
-    let n_bins_f = f32(params.num_bins);
-    let max_bin = params.num_bins - 1u;
     let avg = resolved.mean;
     let p_min = resolved.min_val;
     let p_inv = resolved.p_inv_span;
-    let h_min = resolved.h_min;
-    let h_max = resolved.h_max;
-    let h_inv = resolved.h_inv_span;
-    let h_step = (h_max - h_min) / n_bins_f;
-
     while (idx < params.len) {
         let v = logical_pixel(idx);
         if (is_valid_pixel(v)) {
@@ -227,18 +221,7 @@ fn stats_hist_pass2(
             atomicAdd(&sh_cdf[cdf_bin], 1u);
 
             if (params.has_hist_range == 0u || (v >= params.member_min && v <= params.member_max)) {
-                let hf = floor((v - h_min) * h_inv * n_bins_f);
-                var hbin = u32(clamp(hf, 0.0, f32(max_bin)));
-                // Match numpy.histogram (`edges[i] <= v < edges[i + 1]`, last bin closed):
-                // correct 1-ULP rounding of `1.0 / (h_max - h_min)` at exact inner bin edges (#626).
-                if (h_inv <= 0.0) {
-                    hbin = 0u;
-                } else if (hbin < max_bin && v >= f32(hbin + 1u) * h_step + h_min) {
-                    hbin = hbin + 1u;
-                } else if (hbin > 0u && v < f32(hbin) * h_step + h_min) {
-                    hbin = hbin - 1u;
-                }
-                atomicAdd(&sh_hist[hbin], 1u);
+                atomicAdd(&sh_hist[histogram_bin(v)], 1u);
             }
         }
         idx = idx + stride;

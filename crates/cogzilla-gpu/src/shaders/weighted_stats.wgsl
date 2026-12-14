@@ -19,8 +19,9 @@ struct WeightedStatsParams {
     h_max: f32,
     cov_eps: f32,
     pixel_set_eps: f32,
-    _pad0: u32,
-    _pad1: u32,
+    member_min: f32,
+    member_max: f32,
+    thresholds: array<vec4<f32>, 256>,
 }
 
 struct WeightedPartial {
@@ -62,7 +63,7 @@ struct WeightedResolved {
 @group(0) @binding(4) var<storage, read_write> partials: array<WeightedPartial>;
 @group(0) @binding(5) var<storage, read_write> resolved: WeightedResolved;
 @group(0) @binding(6) var<storage, read_write> hist_out: array<atomic<u32>>;
-@group(0) @binding(7) var<storage, read_write> var_partials: array<f32>;
+@group(0) @binding(7) var<storage, read_write> var_partials: array<vec2<f32>>;
 
 var<workgroup> sh_min: array<vec2<f32>, 256>;
 var<workgroup> sh_max: array<vec2<f32>, 256>;
@@ -115,7 +116,7 @@ fn value_slot(bin: u32, v: f32) -> u32 {
     return bin;
 }
 
-var<workgroup> sh_var: array<f32, 256>;
+var<workgroup> sh_var: array<vec2<f32>, 256>;
 
 fn reduce_partials(tid: u32) {
     workgroupBarrier();
@@ -293,7 +294,9 @@ fn wstats_finalize_pass1(@builtin(local_invocation_id) lid: vec3<u32>) {
         } else {
             let mn = sh_min[0][selected_set];
             let mx = sh_max[0][selected_set];
-            let mean = sh_wsum[0] / wtot;
+            // Keep the anchor in the full covered range, even when the
+            // weighted sum of a constant band rounds away from that value.
+            let mean = clamp(sh_wsum[0] / wtot, sh_min[0].y, sh_max[0].y);
             let p_span = mx - mn;
             let p_inv_span = select(0.0, 1.0 / p_span, p_span > 0.0 && is_finite_f32(1.0 / p_span));
             let h_min = select(mn, params.h_min, params.has_hist_range != 0u);
@@ -331,12 +334,11 @@ fn wstats_hist_pass2(
     let tid = lid.x;
     if (resolved.valid_px == 0u || resolved.w_total <= 0.0) {
         if (tid == 0u) {
-            var_partials[wgid.x] = 0.0;
+            var_partials[wgid.x] = vec2<f32>(0.0);
         }
         return;
     }
 
-    let n_bins = params.num_bins;
     var b = tid;
     while (b < 3072u) {
         atomicStore(&sh_mass[b], 0u);
@@ -346,18 +348,11 @@ fn wstats_hist_pass2(
 
     let stride = num_wg.x * 256u;
     var idx = wgid.x * 256u + tid;
-    var l_var: f32 = 0.0;
-    var l_var_c: f32 = 0.0;
+    var l_var = vec2<f32>(0.0);
+    var l_var_c = vec2<f32>(0.0);
     let mean = resolved.mean;
     let mn = resolved.min_val;
     let p_inv = resolved.p_inv_span;
-    let h_min = resolved.h_min;
-    let h_max = resolved.h_max;
-    let h_inv = resolved.h_inv_span;
-    let n_bins_f = f32(n_bins);
-    let last_bin = n_bins - 1u;
-    let h_step = (h_max - h_min) / n_bins_f;
-
     while (idx < params.len) {
         let c = covs[idx];
         if (c > params.cov_eps) {
@@ -366,9 +361,9 @@ fn wstats_hist_pass2(
                 let py = idx / params.win_w;
                 let w = select(c, c * row_areas[py], params.area_weighted != 0u);
 
-                // Exact centered weighted variance
+                // The rounded mean is an anchor. Return both centered moments for f64 correction.
                 let d = v - mean;
-                let y = w * d * d - l_var_c;
+                let y = vec2<f32>(w * d, w * d * d) - l_var_c;
                 let t = l_var + y;
                 l_var_c = (t - l_var) - y;
                 l_var = t;
@@ -384,18 +379,10 @@ fn wstats_hist_pass2(
                 if (c > resolved.set_eps) { add_local_mass(2048u + cb, c); }
 
                 // User N-bin coverage-weighted histogram (always in coverage units, matching zonal.rs)
-                if (v >= h_min && v <= h_max) {
-                    var hb: u32 = 0u;
-                    if (h_inv > 0.0) {
-                        let hf = (v - h_min) * h_inv;
-                        hb = min(u32(hf * n_bins_f), last_bin);
-                        if (hb < last_bin && v >= f32(hb + 1u) * h_step + h_min) {
-                            hb = hb + 1u;
-                        } else if (hb > 0u && v < f32(hb) * h_step + h_min) {
-                            hb = hb - 1u;
-                        }
-                    }
-                    add_local_mass(hb, c);
+                let lo = select(resolved.min_val, params.member_min, params.has_hist_range != 0u);
+                let hi = select(resolved.max_val, params.member_max, params.has_hist_range != 0u);
+                if (v >= lo && v <= hi) {
+                    add_local_mass(histogram_bin(v), c);
                 }
             }
         }
