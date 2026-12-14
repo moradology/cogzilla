@@ -259,6 +259,52 @@ mod async_tests {
     }
 
     #[tokio::test]
+    async fn build_zarr_info_json_caps_3d_band_count_for_huge_non_spatial_dim() {
+        let mem = MemoryByteStore::new();
+        let base = "mem://huge3d.zarr";
+        let b = ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
+            .array_meta(
+                "huge3d",
+                &[3_000_000, 4, 4],
+                &[1, 4, 4],
+                "<f4",
+                &["band", "y", "x"],
+                json!("NaN"),
+                json!({}),
+            );
+        insert_fixture(&mem, base, b);
+        let caches = Arc::new(ZarrCaches::new());
+        let (adapter, hierarchy, revision) = open_store_and_hierarchy_url(&mem, &caches, base)
+            .await
+            .expect("open");
+        let group = hierarchy.group(None).expect("root group");
+        let sel = select_variable(&hierarchy, None, Some("huge3d")).expect("huge3d");
+        let geo = caches
+            .resolve_geo_cached(&crate::zarr::cache::ZarrGeoResolveParams {
+                url: Some(base),
+                revision: &revision,
+                store: &adapter,
+                group: &group,
+                group_path: None,
+                variable: "huge3d",
+                meta: sel.meta,
+            })
+            .await
+            .expect("geo");
+        let (info, _) =
+            build_zarr_info_json(&adapter, None, &sel, &group, &geo, &[], None, false, false)
+                .await
+                .expect("info");
+        assert_eq!(info["count"], 1024);
+        assert_eq!(
+            info["band_descriptions"].as_array().map(|a| a.len()),
+            Some(1024)
+        );
+    }
+
+    #[tokio::test]
     async fn build_zarr_info_json_handles_3d_4d_sel_times_and_errors() {
         let mem = MemoryByteStore::new();
         let base = "mem://nd.zarr";

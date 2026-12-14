@@ -1776,3 +1776,11 @@ async fn alpha_mask_propagation_web_mercator_multitile_and_edge_errors() {
         Err(TilerError::BadRequest(_))
     ));
 }
+
+#[test]
+fn antimeridian_unwrap_dx_folds_360_degree_jumps() {
+    assert!((antimeridian_unwrap_dx(-359.9) - 0.1).abs() < 1e-9);
+    assert!((antimeridian_unwrap_dx(359.9) + 0.1).abs() < 1e-9);
+    assert_eq!(antimeridian_unwrap_dx(0.25), 0.25);
+    assert_eq!(antimeridian_unwrap_dx(-90.0), -90.0);
+}

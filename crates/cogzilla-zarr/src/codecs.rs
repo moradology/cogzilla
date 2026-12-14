@@ -1728,6 +1728,11 @@ impl PlaneSlicePlan {
                     blosc_decode::PrefixOpen::NeedMore { .. } => return Ok(None),
                 };
                 let bsize = dec.header().blocksize();
+                // A crafted header can claim `blocksize == 0` or an `nbytes` that disagrees with
+                // the expected chunk size; defer to the validating full path instead of dividing.
+                if bsize == 0 || dec.header().nbytes() != self.wire_total_bytes {
+                    return Ok(None);
+                }
                 if self.ch == 0
                     || self.cw == 0
                     || self.y_stride_bytes == 0

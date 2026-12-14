@@ -398,6 +398,11 @@ pub(crate) async fn sample_exact_stack<S: CogBlockStore>(
     Ok(stack)
 }
 
+/// Wrap a longitude delta into `[-180, 180)` so a step across the antimeridian is small.
+fn antimeridian_unwrap_dx(dx: f64) -> f64 {
+    (dx + 180.0).rem_euclid(360.0) - 180.0
+}
+
 async fn sample_exact_into<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &OpenedCog,
@@ -463,7 +468,12 @@ async fn sample_exact_into<S: CogBlockStore>(
             crate::geo::dst_to_src_crs(dst_crs, &crs, LonDomain::Unwrapped, cx + dlx, cy);
         let (s2x, s2y) =
             crate::geo::dst_to_src_crs(dst_crs, &crs, LonDomain::Unwrapped, cx, cy + dly);
-        let rx = (s1x - s0x).hypot(s1y - s0y);
+        let mut dsx = s1x - s0x;
+        if crs.is_geographic() {
+            // Unwrap across the antimeridian so a ±180° straddling step is not read as ~360°.
+            dsx = antimeridian_unwrap_dx(dsx);
+        }
+        let rx = dsx.hypot(s1y - s0y);
         let ry = (s2x - s0x).hypot(s2y - s0y);
         if rx.is_finite() && ry.is_finite() && rx > 0.0 && ry > 0.0 {
             target_res = Some((rx, ry));

@@ -136,6 +136,13 @@ impl WorkloadClass {
                     None => return Self::Metadata,
                 },
             },
+            "datasets" => match second {
+                None | Some("list" | "register") => return Self::Metadata,
+                Some(_) => match third {
+                    Some(op) => op,
+                    None => return Self::Metadata,
+                },
+            },
             "mosaicjson" => match second {
                 Some(op) => op,
                 None => return Self::Metadata,
@@ -175,6 +182,7 @@ impl WorkloadClass {
                 | "timeseries"
                 | "profile"
                 | "contours"
+                | "coverage"
         ) || op.starts_with("preview")
             || op.starts_with("viewshed")
             || op.starts_with("feature.")
