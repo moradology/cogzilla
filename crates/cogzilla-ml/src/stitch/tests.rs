@@ -1307,6 +1307,36 @@ mod modality_selection {
     }
 
     #[test]
+    fn unsuffixed_directory_tensors_resolve_to_their_sidecar_primary() {
+        // Different primaries across patches are mixed modalities without a filter.
+        let files = vec![
+            ("a.json", chip_sidecar(0.0, &["s1"], false)),
+            ("a.safetensors", tensor_c(1.0, 1)),
+            ("b.json", chip_sidecar(2.0, &["s2"], false)),
+            ("b.safetensors", tensor_c(2.0, 1)),
+        ];
+        let [dir, _] = load_both("diff_primary", &files, None);
+        let err = dir.unwrap_err();
+        assert!(err.contains("--modality") && err.contains("s2"), "{err}");
+
+        // An unsuffixed `s1` primary beside an explicit `*.s1` tensor is one modality.
+        let files = vec![
+            ("a.json", chip_sidecar(0.0, &["s1"], false)),
+            ("a.safetensors", tensor_c(1.0, 1)),
+            ("b.json", chip_sidecar(2.0, &["s0", "s1"], false)),
+            ("b.s1.safetensors", tensor_c(2.0, 1)),
+        ];
+        let [dir, _] = load_both("same_primary", &files, None);
+        assert_eq!(
+            dir,
+            Ok(vec![
+                ("a".to_string(), 0.0, 1.0),
+                ("b".to_string(), 2.0, 2.0)
+            ])
+        );
+    }
+
+    #[test]
     fn unfiltered_single_modality_input_still_loads() {
         let files = vec![
             ("a.json", chip_sidecar(0.0, &["pred"], false)),

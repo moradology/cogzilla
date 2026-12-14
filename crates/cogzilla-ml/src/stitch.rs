@@ -214,6 +214,7 @@ pub fn load_stitch_patches(
     entries.sort();
 
     let mut modalities = BTreeSet::new();
+    let mut primaries = BTreeSet::new();
     for path in entries {
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             continue;
@@ -229,14 +230,17 @@ pub fn load_stitch_patches(
             )?;
         } else if ext.eq_ignore_ascii_case("safetensors") {
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("patch");
-            let Some((patch_id, modality, sidecar)) =
+            let Some((patch_id, modality, sidecar, is_primary)) =
                 select_patch_stem(stem, modality_filter, false, |id| {
                     load_optional_sidecar(&input.join(format!("{id}.json")))
                 })?
             else {
                 continue;
             };
-            modalities.insert(modality.to_owned());
+            if is_primary {
+                primaries.insert(modality.clone());
+            }
+            modalities.insert(modality);
             let raw = std::fs::read(&path)?;
             patches.push(decode_patch_safetensors(
                 patch_id,
@@ -247,14 +251,26 @@ pub fn load_stitch_patches(
         }
     }
 
-    reject_mixed_modalities(&modalities)?;
+    reject_mixed_modalities(&modalities, &primaries)?;
     Ok(patches)
 }
 
 /// Without `--modality`, every kept tensor must belong to one modality: blending `s1` and
-/// `s2` patches into one mosaic is never what the caller meant.
-fn reject_mixed_modalities(found: &BTreeSet<String>) -> Result<(), MlError> {
-    if found.len() > 1 {
+/// `s2` patches into one mosaic is never what the caller meant. Unsuffixed tensors whose
+/// modality no sidecar names count as the primary when every named modality is one some
+/// directory sidecar declares as its primary (`primaries`).
+fn reject_mixed_modalities(
+    found: &BTreeSet<String>,
+    primaries: &BTreeSet<String>,
+) -> Result<(), MlError> {
+    let named = || found.iter().filter(|m| *m != UNSUFFIXED_MODALITY);
+    let unnamed_is_primary = named().next().is_some() && named().all(|m| primaries.contains(m));
+    let kept: Vec<&str> = found
+        .iter()
+        .map(String::as_str)
+        .filter(|m| *m != UNSUFFIXED_MODALITY || !unnamed_is_primary)
+        .collect();
+    if kept.len() > 1 {
         let names: Vec<&str> = found.iter().map(String::as_str).collect();
         return Err(MlError::InvalidArgument(format!(
             "stitch input holds several modalities ({}); pass --modality <name> to pick one",
@@ -348,12 +364,13 @@ fn resolve_patch_stem<V: Borrow<Value>>(
     })
 }
 
-/// A kept stem: `(patch_id, modality, sidecar)`.
-type SelectedStem<'a, V> = (&'a str, &'a str, Option<V>);
+/// A kept stem: `(patch_id, modality, sidecar, modality_is_sidecar_primary)`.
+type SelectedStem<'a, V> = (&'a str, String, Option<V>, bool);
 
-/// Resolve `stem` and apply the modality filter: `Some((patch_id, modality, sidecar))` when
+/// Resolve `stem` and apply the modality filter: `Some((patch_id, modality, sidecar, ..))` when
 /// the file should be loaded as a prediction patch, `None` when it is filtered out. The
-/// modality is the name used to detect mixed inputs.
+/// modality is the name used to detect mixed inputs: the suffix, or for an unsuffixed
+/// directory tensor the primary modality its sidecar declares.
 fn select_patch_stem<'a, V: Borrow<Value>>(
     stem: &'a str,
     modality_filter: Option<&str>,
@@ -385,8 +402,12 @@ fn select_patch_stem<'a, V: Borrow<Value>>(
             .is_none_or(|(_, last)| wanted(last))
             .then_some(stem),
     };
-    let name = modality.unwrap_or(UNSUFFIXED_MODALITY);
-    Ok(selected.map(|id| (id, name, sidecar)))
+    let is_primary = modality.is_none() && primary.is_some();
+    let name = modality
+        .or(primary)
+        .unwrap_or(UNSUFFIXED_MODALITY)
+        .to_owned();
+    Ok(selected.map(|id| (id, name, sidecar, is_primary)))
 }
 
 fn load_optional_sidecar(path: &Path) -> Result<Option<Value>, MlError> {
@@ -409,7 +430,7 @@ fn load_patches_from_tar_bytes(
 ) -> Result<(), MlError> {
     let mut modalities = BTreeSet::new();
     load_tar_shard(raw, tensor_name, modality_filter, out, &mut modalities)?;
-    reject_mixed_modalities(&modalities)
+    reject_mixed_modalities(&modalities, &BTreeSet::new())
 }
 
 /// Load one TAR shard, recording the modality of every kept tensor in `modalities`.
@@ -434,7 +455,7 @@ fn load_tar_shard(
     }
 
     for (stem, data) in tensors {
-        let Some((patch_id, modality, sidecar)) =
+        let Some((patch_id, modality, sidecar, _)) =
             select_patch_stem(&stem, modality_filter, true, |id| match jsons.get(id) {
                 None => Ok(None),
                 Some(Ok(v)) => Ok(Some(v)),
@@ -445,7 +466,7 @@ fn load_tar_shard(
         else {
             continue;
         };
-        modalities.insert(modality.to_owned());
+        modalities.insert(modality);
         out.push(decode_patch_safetensors(
             patch_id,
             &data,

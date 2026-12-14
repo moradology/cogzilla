@@ -3,7 +3,7 @@
 //! zero-disk WebDataset `.tar` streaming to `stdout`.
 
 use cogzilla_tiler::hash::{FNV1A64_OFFSET_BASIS, fnv1a64_update};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -747,36 +747,40 @@ pub(crate) fn validate_modality_names<'a>(
     Ok(())
 }
 
-/// Reject manifests where one patch's outputs would overwrite another's: patch `a` writes
-/// `a.<modality>.*` and `a.mask.*`, so a patch with ID `a.mask` or `a.<modality>` collides
-/// with it (case-insensitively, for case-insensitive filesystems), as do repeated IDs.
+/// Reject manifests where one patch's outputs would overwrite another's. Patch `a` writes
+/// the stems `a` (sidecar), `a.<modality>` and `a.mask`; any stem produced by two patches
+/// (compared case-insensitively, for case-insensitive filesystems) is a collision. This
+/// covers repeated IDs, `a` vs `a.mask`, and indirect clashes such as `a` + modality `b.c`
+/// vs `a.b` + modality `c`.
 fn reject_output_name_collisions(
     patches: &[ManifestPatch],
     recipe: &DatasetRecipe,
 ) -> Result<(), MlError> {
-    let mut ids = HashSet::new();
-    for p in patches {
-        if !ids.insert(p.patch_id.to_lowercase()) {
-            return Err(MlError::InvalidArgument(format!(
-                "duplicate patch_id {:?}: patch IDs must be unique (case-insensitive)",
-                p.patch_id
-            )));
-        }
-    }
     let suffixes: Vec<&str> = recipe
         .modalities
         .iter()
         .map(|m| m.name.as_str())
         .chain(recipe.labels.is_some().then_some(LABEL_SUFFIX))
         .collect();
+    let mut owners: HashMap<String, &str> = HashMap::new();
     for p in patches {
-        for suffix in &suffixes {
-            let derived = format!("{}.{suffix}", p.patch_id);
-            if ids.contains(&derived.to_lowercase()) {
-                return Err(MlError::InvalidArgument(format!(
-                    "patch_id {derived:?} collides with the {suffix:?} output of patch {:?}",
-                    p.patch_id
-                )));
+        let pid = p.patch_id.as_str();
+        let stems = std::iter::once(pid.to_lowercase())
+            .chain(suffixes.iter().map(|s| format!("{pid}.{s}").to_lowercase()));
+        for stem in stems {
+            if let Some(other) = owners.insert(stem.clone(), pid) {
+                return Err(MlError::InvalidArgument(
+                    if other.to_lowercase() == pid.to_lowercase() {
+                        format!(
+                            "duplicate patch_id {pid:?}: patch IDs must be unique (case-insensitive)"
+                        )
+                    } else {
+                        format!(
+                            "patch_id {pid:?} and {other:?} both produce output {stem:?} \
+                         (case-insensitive)"
+                        )
+                    },
+                ));
             }
         }
     }
@@ -1037,26 +1041,19 @@ impl<S: CogBlockStore + ByteStore + Clone + 'static> ChipRuntime<S> {
         lookahead: usize,
         concurrency: usize,
     ) -> impl futures_util::Stream<Item = (String, Result<Option<EvaluatedPatch>, MlError>)> {
-        let permits = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
         let ctx_s = self.ctx.clone();
         let zc_s = self.zarr_caches.clone();
         let mc_s = self.mosaic_catalogs.clone();
         let rec_s = self.recipe.clone();
         let lbl_s = self.loaded_labels.clone();
         let min_valid = self.min_valid;
-        stream::iter(patches.into_iter().map(move |patch| {
+        bounded_ordered(patches, lookahead, concurrency, move |patch| {
             let ctx_c = ctx_s.clone();
             let zc = zc_s.clone();
             let mc = mc_s.clone();
             let rec_c = rec_s.clone();
             let lbl_c = lbl_s.clone();
-            let pid = patch.patch_id.clone();
-            let permits = permits.clone();
             async move {
-                let _permit = permits
-                    .acquire_owned()
-                    .await
-                    .expect("semaphore never closed");
                 let res = evaluate_patch_inner(
                     ctx_c,
                     zc,
@@ -1067,11 +1064,38 @@ impl<S: CogBlockStore + ByteStore + Clone + 'static> ChipRuntime<S> {
                     min_valid,
                 )
                 .await;
-                (pid, res)
+                (patch.patch_id, res)
             }
-        }))
-        .buffered(lookahead.max(concurrency).max(1))
+        })
     }
+}
+
+/// Map `items` through `f` in order, polling at most `lookahead` futures at once and letting
+/// at most `concurrency` of them run their body concurrently. `lookahead` alone sets the
+/// queue depth, so a small prefetch is never widened by a larger concurrency.
+fn bounded_ordered<T, F, Fut>(
+    items: Vec<T>,
+    lookahead: usize,
+    concurrency: usize,
+    f: F,
+) -> impl futures_util::Stream<Item = Fut::Output>
+where
+    F: Fn(T) -> Fut,
+    Fut: std::future::Future,
+{
+    let permits = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
+    stream::iter(items.into_iter().map(move |item| {
+        let permits = permits.clone();
+        let fut = f(item);
+        async move {
+            let _permit = permits
+                .acquire_owned()
+                .await
+                .expect("semaphore never closed");
+            fut.await
+        }
+    }))
+    .buffered(lookahead.max(1))
 }
 
 fn handle_patch_error(

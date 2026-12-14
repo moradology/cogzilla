@@ -937,10 +937,18 @@ async fn patch_ids_that_collide_with_another_patch_outputs_are_rejected() {
 
     let mut labelled = single_cog_recipe("mem://missing.tif");
     labelled.labels = Some(serde_json::from_value(json!({"uri": "mem://labels.geojson"})).unwrap());
+    // `a` + modality `b.c` and `a.b` + modality `c` both write `a.b.c.*`.
+    let mut dotted = single_cog_recipe("mem://missing.tif");
+    for name in ["b.c", "c"] {
+        let mut m = dotted.modalities[0].clone();
+        m.name = name.into();
+        dotted.modalities.push(m);
+    }
     let cases = [
         (single_cog_recipe("mem://missing.tif"), ["a", "a.image"]),
         (single_cog_recipe("mem://missing.tif"), ["a", "A"]),
         (labelled, ["a", "a.MASK"]),
+        (dotted, ["a", "a.b"]),
     ];
     for (recipe, ids) in cases {
         for format in [ChipFormat::WebDatasetTar, ChipFormat::GeoTiffDir] {
@@ -961,5 +969,33 @@ async fn patch_ids_that_collide_with_another_patch_outputs_are_rejected() {
                 "{ids:?} wrote files"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn bounded_ordered_respects_prefetch_depth_and_concurrency() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for (lookahead, concurrency, expected_peak) in [(1, 4, 1), (32, 2, 2)] {
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let out: Vec<usize> = bounded_ordered((0..16).collect(), lookahead, concurrency, |i| {
+            let (active, peak) = (active.clone(), peak.clone());
+            async move {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                i
+            }
+        })
+        .collect()
+        .await;
+        assert_eq!(out, (0..16).collect::<Vec<_>>());
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            expected_peak,
+            "prefetch={lookahead} concurrency={concurrency}"
+        );
     }
 }
