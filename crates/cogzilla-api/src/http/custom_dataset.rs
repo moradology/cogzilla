@@ -206,6 +206,9 @@ pub(super) async fn handle(
     let Some(dataset) = engine.dataset(name) else {
         return error_to_http_response(&TilerError::NotFound(format!("unknown dataset '{name}'")));
     };
+    // `engine.dataset` may have detected a replaced local COG and advanced the store epoch;
+    // flush stale tiles before any encoded-cache lookup or conditional 304.
+    engine.sync_tile_cache_epoch();
 
     if let ["tiles", tms, zs, xs, ys] = rest {
         return handle_registered_dataset_tile_cached(
