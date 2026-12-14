@@ -117,8 +117,10 @@ impl ShardingConfig {
         }
         let index_codecs =
             parse_codec_list(cfg.get("index_codecs"), "sharding_indexed.index_codecs")?;
+        let mut index_bytes_codecs = 0usize;
         for c in &index_codecs {
             if c.name == "bytes" {
+                index_bytes_codecs += 1;
                 // Shard index entries are always uint64 (offset, nbytes) pairs, so byte order
                 // always matters.
                 crate::parse_bytes_codec_endian(
@@ -127,6 +129,19 @@ impl ShardingConfig {
                     "sharding_indexed.index_codecs[].configuration.endian",
                 )?;
             }
+        }
+        if index_bytes_codecs != 1 {
+            return Err(ZarrError::BadField {
+                field: "sharding_indexed.index_codecs",
+                detail: if index_bytes_codecs == 0 {
+                    "sharding_indexed.index_codecs must include a \"bytes\" array-to-bytes codec"
+                        .into()
+                } else {
+                    format!(
+                        "sharding_indexed.index_codecs must contain exactly one \"bytes\" codec, got {index_bytes_codecs}"
+                    )
+                },
+            });
         }
 
         let index_location = match cfg.get("index_location").and_then(Value::as_str) {

@@ -29,6 +29,7 @@ async fn five_index_checksums_and_inner_index_bounds() {
     let meta = ArrayMeta::from_v3_value(&json!({
         "zarr_format":3, "node_type":"array", "data_type":"uint8", "shape":[1,1],
         "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1,1]}},
+        "fill_value":0,
         "codecs":[{"name":"sharding_indexed","configuration":{
             "chunk_shape":[1,1], "codecs":["bytes"], "index_codecs":codecs
         }}]

@@ -158,6 +158,7 @@ async fn sharded_axis_reads_two_inner_chunks() {
     use serde_json::json;
     let meta = ArrayMeta::from_v3_value(&json!({"zarr_format":3,"node_type":"array","shape":[2],
         "data_type":"uint8","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2]}},
+        "fill_value":0,
         "codecs":[{"name":"sharding_indexed","configuration":{"chunk_shape":[1],"codecs":["bytes"],
         "index_codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"index_location":"end"}}]}))
     .unwrap();
@@ -517,6 +518,7 @@ async fn coord_1d_rejects_hostile_shape_and_chunk_count_before_allocating() {
         "data_type": "float64",
         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1_000_000_000_000u64]}},
         "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+        "fill_value": "NaN",
         "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]
     });
     let meta_bytes = ArrayMeta::from_v3_value(&hostile_bytes_json).unwrap();
@@ -543,6 +545,7 @@ async fn coord_1d_rejects_hostile_shape_and_chunk_count_before_allocating() {
         "data_type": "float64",
         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1u64]}},
         "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+        "fill_value": "NaN",
         "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]
     });
     let meta_chunks = ArrayMeta::from_v3_value(&hostile_chunks_json).unwrap();
@@ -569,6 +572,7 @@ async fn coord_1d_rejects_hostile_shape_and_chunk_count_before_allocating() {
         "data_type": "string",
         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1_000_000_000_000u64]}},
         "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+        "fill_value": "",
         "codecs": [{"name": "vlen-utf8"}]
     });
     let meta_str = ArrayMeta::from_v3_value(&hostile_str_json).unwrap();

@@ -652,7 +652,14 @@ pub fn resolve_sel_indices(
             }
         };
 
-        if target < c_min - coord_tol(c_min, target) || target > c_max + coord_tol(c_max, target) {
+        let out_of_bounds = match spec.method {
+            SelMethod::Pad | SelMethod::Backfill => target < c_min || target > c_max,
+            SelMethod::Exact | SelMethod::Nearest => {
+                target < c_min - coord_tol(c_min, target)
+                    || target > c_max + coord_tol(c_max, target)
+            }
+        };
+        if out_of_bounds {
             return Err(ZarrError::SelOutOfRange {
                 dim: spec.dim.clone(),
                 requested: raw_val.clone(),
@@ -696,45 +703,33 @@ pub fn resolve_sel_indices(
                 })
                 .map(|(i, _)| i)
                 .ok_or_else(out_of_range)?,
-            SelMethod::Pad if descending => exact_match()
-                .or_else(|| {
-                    coords
-                        .iter()
-                        .enumerate()
-                        .filter(|&(_, &v)| v.is_finite() && v >= target)
-                        .min_by(|(ia, a), (ib, b)| a.total_cmp(b).then_with(|| ib.cmp(ia)))
-                        .map(|(i, _)| i)
-                })
+            SelMethod::Pad if descending => coords
+                .iter()
+                .enumerate()
+                .filter(|&(_, &v)| v.is_finite() && v >= target)
+                .min_by(|(ia, a), (ib, b)| a.total_cmp(b).then_with(|| ib.cmp(ia)))
+                .map(|(i, _)| i)
                 .ok_or_else(out_of_range)?,
-            SelMethod::Pad => exact_match()
-                .or_else(|| {
-                    coords
-                        .iter()
-                        .enumerate()
-                        .filter(|&(_, &v)| v.is_finite() && v <= target)
-                        .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                        .map(|(i, _)| i)
-                })
+            SelMethod::Pad => coords
+                .iter()
+                .enumerate()
+                .filter(|&(_, &v)| v.is_finite() && v <= target)
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map(|(i, _)| i)
                 .ok_or_else(out_of_range)?,
-            SelMethod::Backfill if descending => exact_match()
-                .or_else(|| {
-                    coords
-                        .iter()
-                        .enumerate()
-                        .filter(|&(_, &v)| v.is_finite() && v <= target)
-                        .min_by(|(ia, a), (ib, b)| b.total_cmp(a).then_with(|| ia.cmp(ib)))
-                        .map(|(i, _)| i)
-                })
+            SelMethod::Backfill if descending => coords
+                .iter()
+                .enumerate()
+                .filter(|&(_, &v)| v.is_finite() && v <= target)
+                .min_by(|(ia, a), (ib, b)| b.total_cmp(a).then_with(|| ia.cmp(ib)))
+                .map(|(i, _)| i)
                 .ok_or_else(out_of_range)?,
-            SelMethod::Backfill => exact_match()
-                .or_else(|| {
-                    coords
-                        .iter()
-                        .enumerate()
-                        .filter(|&(_, &v)| v.is_finite() && v >= target)
-                        .min_by(|(_, a), (_, b)| a.total_cmp(b))
-                        .map(|(i, _)| i)
-                })
+            SelMethod::Backfill => coords
+                .iter()
+                .enumerate()
+                .filter(|&(_, &v)| v.is_finite() && v >= target)
+                .min_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map(|(i, _)| i)
                 .ok_or_else(out_of_range)?,
         };
         indices.push(idx);

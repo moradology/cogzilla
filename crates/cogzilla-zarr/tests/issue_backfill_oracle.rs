@@ -4,7 +4,6 @@ use cogzilla_zarr::{ArrayMeta, SelDimSpec, SelMethod, ShardingConfig, resolve_se
 use serde_json::json;
 
 #[test]
-#[ignore = "tracks #2842: Zarr v3 non-empty storage_transformers are silently ignored"]
 fn v3_non_empty_storage_transformers_rejected_2842() {
     let meta_json = json!({
         "zarr_format": 3,
@@ -24,7 +23,6 @@ fn v3_non_empty_storage_transformers_rejected_2842() {
 }
 
 #[test]
-#[ignore = "tracks #2842: Zarr v3 omits mandatory fill_value validation"]
 fn v3_missing_fill_value_rejected_2842() {
     let meta_json = json!({
         "zarr_format": 3,
@@ -42,7 +40,6 @@ fn v3_missing_fill_value_rejected_2842() {
 }
 
 #[test]
-#[ignore = "tracks #2842: ShardingConfig::from_meta accepts empty index_codecs (missing bytes codec)"]
 fn sharding_index_codecs_requires_bytes_codec_2842() {
     let meta_json = json!({
         "zarr_format": 3,
@@ -69,7 +66,6 @@ fn sharding_index_codecs_requires_bytes_codec_2842() {
 }
 
 #[test]
-#[ignore = "tracks #2842: ArrayMeta::chunk_count overflows u64 product on huge shapes"]
 fn array_meta_chunk_count_does_not_overflow_2842() {
     let meta_json = json!({
         "zarr_format": 3,
@@ -91,7 +87,6 @@ fn array_meta_chunk_count_does_not_overflow_2842() {
 }
 
 #[test]
-#[ignore = "tracks #2843: sel=pad picks wrong side (> target) on large coordinates due to 1e-12 relative tolerance"]
 fn sel_pad_respects_direction_on_large_coordinates_2843() {
     let coords = [1e12_f64, 1e12_f64 + 1.0];
     let spec = SelDimSpec {
