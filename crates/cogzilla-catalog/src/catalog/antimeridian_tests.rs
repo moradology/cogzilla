@@ -92,19 +92,82 @@ fn antimeridian_scene_does_not_consume_scan_limit_outside_footprint() {
 }
 
 /// Closed longitude intervals on `[-180, 180]` covered by a WGS84 west/east pair, with
-/// `±180` treated as distinct edges (matching EPSG:3857 x extents).
+/// `±180` treated as distinct edges (matching EPSG:3857 x extents) and shifted boxes
+/// normalized by whole 360° turns.
 fn oracle_lon_intervals(w: f64, e: f64) -> Vec<(f64, f64)> {
-    if e - w >= 360.0 {
-        vec![(-180.0, 180.0)]
-    } else if w > e {
-        vec![(w, 180.0), (-180.0, e)]
-    } else if w < -180.0 {
-        vec![(w + 360.0, 180.0), (-180.0, e)]
-    } else if e > 180.0 {
-        vec![(w, 180.0), (-180.0, e - 360.0)]
-    } else {
-        vec![(w, e)]
+    if w > e {
+        return vec![(w, 180.0), (-180.0, e)];
     }
+    let span = e - w;
+    if span >= 360.0 - 1e-9 {
+        return vec![(-180.0, 180.0)];
+    }
+    if (-180.0..=180.0).contains(&w) && (-180.0..=180.0).contains(&e) {
+        return vec![(w, e)];
+    }
+    let mut wn = w - ((w + 180.0) / 360.0).floor() * 360.0;
+    if wn >= 180.0 {
+        wn -= 360.0;
+    } else if wn < -180.0 {
+        wn += 360.0;
+    }
+    let en = wn + span;
+    if en <= 180.0 {
+        vec![(wn, en)]
+    } else {
+        vec![(wn, 180.0), (-180.0, en - 360.0)]
+    }
+}
+
+#[test]
+fn shifted_and_ulp_excursion_longitudes_do_not_consume_greenwich_scan_limit() {
+    let one_ulp_past_180 = f64::from_bits(180.0_f64.to_bits() + 1);
+    let shifted_cases: &[([f64; 4], [f64; 4])] = &[
+        ([550.0, -10.0, 560.0, 10.0], [-165.0, 0.0, -165.0, 0.0]),
+        ([-560.0, -10.0, -550.0, 10.0], [165.0, 0.0, 165.0, 0.0]),
+        ([180.0, -10.0, 190.0, 10.0], [-175.0, 0.0, -175.0, 0.0]),
+        ([-190.0, -10.0, -180.0, 10.0], [175.0, 0.0, 175.0, 0.0]),
+        ([530.0, -10.0, 550.0, 10.0], [175.0, 0.0, 175.0, 0.0]),
+        (
+            [one_ulp_past_180, -10.0, one_ulp_past_180, 10.0],
+            [-180.0, -10.0, -179.0, 10.0],
+        ),
+    ];
+
+    for &(shifted_bbox, hit_query) in shifted_cases {
+        let cat = catalog(&[
+            ("/shifted.tif".into(), shifted_bbox, 10, None),
+            ("/greenwich.tif".into(), [-5.0, -10.0, 5.0, 10.0], 1, None),
+        ]);
+        // Must not consume scan_limit=1 at Greenwich.
+        assert_eq!(
+            run(&cat, &query([0.0, 0.0, 0.0, 0.0], Some(1), None)),
+            ["/greenwich.tif"],
+            "shifted_bbox={shifted_bbox:?} leaked into Greenwich"
+        );
+        // Must still match inside its normalized footprint.
+        assert_eq!(
+            run(&cat, &query(hit_query, Some(1), None)),
+            ["/shifted.tif"],
+            "shifted_bbox={shifted_bbox:?} missed hit_query={hit_query:?}"
+        );
+    }
+
+    // Boundary check: [180, 190] normalizes to [-180, -170], NOT [180, 180].
+    let cat = catalog(&[(
+        "/shifted_east.tif".into(),
+        [180.0, -10.0, 190.0, 10.0],
+        10,
+        None,
+    )]);
+    assert_eq!(
+        run(&cat, &query([-180.0, 0.0, -180.0, 0.0], Some(1), None)),
+        ["/shifted_east.tif"]
+    );
+    assert!(
+        run(&cat, &query([180.0, 0.0, 180.0, 0.0], Some(1), None)).is_empty(),
+        "[180, 190] should normalize to [-180, -170] without a degenerate [180, 180] sliver"
+    );
 }
 
 fn oracle_intersects(a: [f64; 4], b: [f64; 4]) -> bool {

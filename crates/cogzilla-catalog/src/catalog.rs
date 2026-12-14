@@ -901,53 +901,68 @@ pub fn wgs84_bbox_to_3857(bbox: [f64; 4]) -> [f64; 4] {
     ]
 }
 
-/// Normalized `(west, east)` longitudes in `[-180, 180]` with `west > east` when `[w, e]`
-/// crosses the antimeridian (written as `w > e`, or as an extent spilling past `±180`
-/// by less than a full turn). `None` for ordinary, full-globe, or non-finite extents.
-fn antimeridian_split_lons(w: f64, e: f64) -> Option<(f64, f64)> {
+/// Normalize a WGS84 longitude extent `[w, e]` into one or two closed intervals on `[-180, 180]`.
+///
+/// Handles canonical `[-180, 180]` boxes, explicit antimeridian crossings (`w > e`), multi-turn
+/// shifted boxes (e.g. `[550, 560]`, `[-560, -550]`, `[180, 190]`, `[-190, -180]`), and
+/// boxes spilling past `±180` (e.g. `[170, 190]`, `[530, 550]`). Full-globe and non-finite
+/// extents map to `[(-180, 180)]`.
+fn normalize_wgs84_lon_intervals(w: f64, e: f64) -> ((f64, f64), Option<(f64, f64)>) {
     if !(w.is_finite() && e.is_finite()) {
-        return None;
+        return ((-180.0, 180.0), None);
     }
-    let (mut w, mut e) = (w, e);
-    if w <= e {
-        if e - w >= 360.0 - 1e-9 {
-            return None;
+    if w > e {
+        if (-180.0..=180.0).contains(&w) && (-180.0..=180.0).contains(&e) {
+            return ((w, 180.0), Some((-180.0, e)));
         }
-        // Same whole-box shifts as `wgs84_bbox_to_3857`.
-        if w >= 180.0 - 1e-9 && e > 180.0 + 1e-9 {
-            w -= 360.0;
-            e -= 360.0;
-        } else if e <= -180.0 + 1e-9 && w < -180.0 - 1e-9 {
-            w += 360.0;
-            e += 360.0;
-        }
-        if w < -180.0 {
-            w += 360.0;
-        } else if e > 180.0 {
-            e -= 360.0;
-        } else {
-            return None;
-        }
+        return ((-180.0, 180.0), None);
     }
-    ((-180.0..=180.0).contains(&w) && (-180.0..=180.0).contains(&e) && w > e).then_some((w, e))
+    let span = e - w;
+    if span >= 360.0 - 1e-9 {
+        return ((-180.0, 180.0), None);
+    }
+    if (-180.0..=180.0).contains(&w) && (-180.0..=180.0).contains(&e) {
+        return ((w, e), None);
+    }
+    // Shift by whole 360-degree turns so `w_norm` lands in `[-180, 180)`.
+    let turns = ((w + 180.0) / 360.0).floor();
+    let mut w_norm = w - turns * 360.0;
+    if w_norm >= 180.0 {
+        w_norm -= 360.0;
+    } else if w_norm < -180.0 {
+        w_norm += 360.0;
+    }
+    let e_norm = w_norm + span;
+    if e_norm <= 180.0 {
+        (
+            (w_norm.clamp(-180.0, 180.0), e_norm.clamp(-180.0, 180.0)),
+            None,
+        )
+    } else {
+        (
+            (w_norm.clamp(-180.0, 180.0), 180.0),
+            Some((-180.0, (e_norm - 360.0).clamp(-180.0, 180.0))),
+        )
+    }
 }
 
 /// Exact EPSG:3857 footprint of a WGS84 bbox: one rectangle, or for antimeridian-crossing
 /// boxes the eastern-hemisphere part `[x(west), +MAX]` plus the western part `[-MAX, x(east)]`.
-///
-/// Whenever the second part is `None`, the first equals [`wgs84_bbox_to_3857`].
 pub(crate) fn wgs84_bbox_to_3857_parts(bbox: [f64; 4]) -> ([f64; 4], Option<[f64; 4]>) {
-    let full = wgs84_bbox_to_3857(bbox);
-    match antimeridian_split_lons(bbox[0], bbox[2]) {
-        Some((w, e)) => {
-            let [_, min_y, _, max_y] = full;
-            (
-                [lon_to_3857_x(w), min_y, ORIGIN_SHIFT, max_y],
-                Some([-ORIGIN_SHIFT, min_y, lon_to_3857_x(e), max_y]),
-            )
-        }
-        None => (full, None),
-    }
+    let lat_to_y = |lat: f64| -> f64 {
+        let clamped = lat
+            .clamp(-WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_MAX_LAT)
+            .to_radians();
+        ((std::f64::consts::FRAC_PI_4 + clamped * 0.5).tan().ln() * WEB_MERCATOR_R)
+            .clamp(-ORIGIN_SHIFT, ORIGIN_SHIFT)
+    };
+    let y0 = lat_to_y(bbox[1]);
+    let y1 = lat_to_y(bbox[3]);
+    let (min_y, max_y) = (y0.min(y1), y0.max(y1));
+    let ((w0, e0), second) = normalize_wgs84_lon_intervals(bbox[0], bbox[2]);
+    let first = [lon_to_3857_x(w0), min_y, lon_to_3857_x(e0), max_y];
+    let second = second.map(|(w1, e1)| [lon_to_3857_x(w1), min_y, lon_to_3857_x(e1), max_y]);
+    (first, second)
 }
 
 #[inline]
