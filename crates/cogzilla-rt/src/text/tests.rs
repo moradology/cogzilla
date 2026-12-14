@@ -159,26 +159,40 @@ fn decode_percent_once_preserves_utf8_2848() {
         assert_eq!(ascii_percent_decode_oracle(input), want, "{input}");
     }
     let alphabet = [
-        "%", "2", "e", "F", "f", "0", "8", "/", ".", "é", "中", "🛰", "G", "a",
+        "%", "2", "e", "F", "f", "0", "8", "/", ".", "é", "中", "🛰", "G", "a", "%2e", "%00", "%C3",
     ];
     let mut seed = 0x2848_u64;
+    let mut next_u64 = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        seed
+    };
+    let mut decoded_count = 0usize;
+    let mut unchanged_count = 0usize;
     for _ in 0..5000 {
         let mut s = String::new();
-        for _ in 0..(seed % 12) {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            s.push_str(alphabet[(seed >> 33) as usize % alphabet.len()]);
+        let len = (next_u64() >> 33) as usize % 12;
+        for _ in 0..len {
+            let r = (next_u64() >> 33) as usize;
+            s.push_str(alphabet[r % alphabet.len()]);
         }
         let got = decode_percent_once(&s);
         assert_eq!(got, ascii_percent_decode_oracle(&s), "{s:?}");
         if got.len() == s.len() {
+            unchanged_count += 1;
             assert_eq!(
                 got, s,
                 "no escape decoded, so output must equal input: {s:?}"
             );
+        } else {
+            decoded_count += 1;
         }
     }
+    assert!(
+        decoded_count > 100 && unchanged_count > 1000,
+        "generator coverage too narrow: decoded={decoded_count}, unchanged={unchanged_count}"
+    );
 }
 
 #[test]
