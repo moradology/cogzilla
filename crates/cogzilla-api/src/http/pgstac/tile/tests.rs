@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::TileEngine;
 use std::sync::Arc;
 
 #[tokio::test]

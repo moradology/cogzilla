@@ -491,7 +491,7 @@ async fn dependency_validation_only_applies_to_the_entry_it_checked() {
         let cache = TileCache::new(64 * 1024);
         cache
             .get_or_render_with_sources(key.into(), always_fresh, || async {
-                Ok((Bytes::from_static(b"old"), "image/png", sources(1)))
+                Ok(((Bytes::from_static(b"old"), "image/png").into(), sources(1)))
             })
             .await
             .unwrap();
@@ -526,7 +526,7 @@ async fn dependency_validation_only_applies_to_the_entry_it_checked() {
         cache.evict_uris(&[uri]);
         cache
             .get_or_render_with_sources(key.into(), always_fresh, || async {
-                Ok((Bytes::from_static(b"new"), "image/png", sources(2)))
+                Ok(((Bytes::from_static(b"new"), "image/png").into(), sources(2)))
             })
             .await
             .unwrap();
@@ -554,7 +554,7 @@ async fn invalidated_source_render_cannot_replace_new_ready_tile() {
     let old = cache.get_or_render_with_sources(key.into(), validate, || async {
         started.notify_one();
         release.notified().await;
-        Ok((Bytes::from_static(b"old"), "image/png", sources(1)))
+        Ok(((Bytes::from_static(b"old"), "image/png").into(), sources(1)))
     });
     tokio::pin!(old);
     tokio::select! {
@@ -565,7 +565,7 @@ async fn invalidated_source_render_cannot_replace_new_ready_tile() {
     cache.evict_uris(&[uri]);
     let new = cache
         .get_or_render_with_sources(key.into(), validate, || async {
-            Ok((Bytes::from_static(b"new"), "image/png", sources(2)))
+            Ok(((Bytes::from_static(b"new"), "image/png").into(), sources(2)))
         })
         .await
         .unwrap();
@@ -591,7 +591,7 @@ async fn source_checked_render_without_a_complete_trace_is_not_retained() {
     for (bytes, sources) in [(b"one", None), (b"two", Some(Vec::new()))] {
         let tile = cache
             .get_or_render_with_sources(key.into(), validate, || async {
-                Ok((Bytes::from_static(bytes), "image/png", sources))
+                Ok(((Bytes::from_static(bytes), "image/png").into(), sources))
             })
             .await
             .unwrap();

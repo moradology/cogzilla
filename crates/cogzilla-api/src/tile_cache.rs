@@ -529,7 +529,6 @@ impl TileCache {
 
     /// Validate an exact ready entry's source generations before serving it.
     /// An incomplete source trace can be shared by waiters but is never retained.
-    #[cfg(any(feature = "pgstac", test))]
     pub(crate) async fn get_or_render_with_sources<F, Fut>(
         &self,
         key: String,
@@ -538,9 +537,7 @@ impl TileCache {
     ) -> Result<CachedTile, TilerError>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<
-            Output = Result<(Bytes, &'static str, Option<Vec<CogSourceVersion>>), TilerError>,
-        >,
+        Fut: Future<Output = Result<(RenderedTile, Option<Vec<CogSourceVersion>>), TilerError>>,
     {
         self.get_or_render_full(
             key,
@@ -548,11 +545,9 @@ impl TileCache {
             CachePolicy::CacheAndCoalesce,
             Some(validate),
             || async move {
-                let (bytes, ct, sources) = render_fn().await?;
-                Ok(RenderedTile {
-                    output: (bytes, ct, None, TileHeaders::default()),
-                    sources: sources.filter(|sources| !sources.is_empty()).map(Arc::from),
-                })
+                let (mut tile, sources) = render_fn().await?;
+                tile.sources = sources.filter(|sources| !sources.is_empty()).map(Arc::from);
+                Ok(tile)
             },
         )
         .await

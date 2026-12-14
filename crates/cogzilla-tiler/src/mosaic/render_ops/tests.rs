@@ -479,6 +479,31 @@ fn push_raw_f64_scene_to_fold_preserves_wide_values_1281() {
 }
 
 #[tokio::test]
+async fn open_scene_cogs_captures_every_asset_version() {
+    let tile = TileCoord::new(0, 0, 0);
+    let paths = ["capture-a", "capture-b"].map(|name| write_temp_cog(name, tile, 1, 42.0));
+    let scene = paths
+        .each_ref()
+        .map(|path| path.to_string_lossy().into_owned());
+    let store = cogzilla_io::CogStore::new(1024 * 1024);
+    let (opened, sources) = store
+        .capture_cog_reads(open_scene_cogs(&store, &scene, None))
+        .await;
+    let sources = sources.unwrap();
+    assert_eq!(sources.len(), scene.len());
+    for (uri, cog) in scene.iter().zip(opened.unwrap()) {
+        assert!(
+            sources
+                .iter()
+                .any(|s| s.uri == *uri && s.source_id == cog.source_id)
+        );
+    }
+    for path in paths {
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn open_scene_cogs_validates_bounds_and_reports_failing_asset_uri() {
     let store = cogzilla_io::MemoryByteStore::new();
 
