@@ -13,6 +13,7 @@ use cogzilla_tiler::{
     extract_geojson_crs, open_zone_stream, percentile_key, wkb_to_zone_geometry,
     zone_value_to_json,
 };
+use futures_util::{StreamExt, TryStreamExt};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -127,7 +128,8 @@ pub fn burn_zones(
     let (features, detected_crs): (Vec<ZoneFeature>, Option<CrsModel>) = if zones
         .hasattr("__arrow_c_stream__")?
     {
-        let wkb_rows = read_arrow_c_stream_wkb(zones, attribute.as_deref())?;
+        let (wkb_rows, arrow_crs) =
+            read_arrow_c_stream_wkb(zones, attribute.as_deref(), explicit_crs.is_some())?;
         let mut feats = Vec::with_capacity(wkb_rows.len());
         for (idx, row) in wkb_rows.into_iter().enumerate() {
             let (geom, srid) = match row.wkb {
@@ -152,8 +154,12 @@ pub fn burn_zones(
                 srid,
             });
         }
-        let detected = resolve_batch_srid(&feats, explicit_crs.is_none(), "Arrow zone stream")?;
-        (feats, detected)
+        let srid_crs = resolve_batch_srid(
+            &feats,
+            explicit_crs.is_none() && arrow_crs.is_none(),
+            "Arrow zone stream",
+        )?;
+        (feats, arrow_crs.or(srid_crs))
     } else if let Ok(s) = zones.extract::<String>() {
         let trimmed = s.trim();
         if trimmed.starts_with('{') {
@@ -371,6 +377,9 @@ async fn eval_zone_features<R: DatasetReader>(
     exact: bool,
     records: &mut Vec<ZoneStatsRecord>,
 ) -> Result<(), cogzilla_tiler::TilerError> {
+    // Resolve ids / properties sequentially so row numbering is deterministic, then evaluate
+    // the zones concurrently while preserving input order.
+    let mut prepared = Vec::new();
     for feat in features {
         let props: serde_json::Map<String, serde_json::Value> = feat
             .properties
@@ -392,20 +401,28 @@ async fn eval_zone_features<R: DatasetReader>(
         } else {
             None
         };
-        let eff_crs = crs.or(feat_crs.as_ref());
-        let (pm, bbox) = PolygonMask::from_zone_geometry_in_crs(&feat.geometry, eff_crs)
-            .map_err(|e| cogzilla_tiler::TilerError::BadRequest(e.to_string()))?;
-        let statistics = compute_dataset_polygon_stats_with_mode(
-            reader, &pm, bbox, max_size, read_opts, stats_opts, exact,
-        )
-        .await?;
-        records.push(ZoneStatsRecord {
-            id,
-            properties: props,
-            geometry: None,
-            statistics,
-        });
+        prepared.push((id, props, feat.geometry, feat_crs));
     }
+    let results: Vec<ZoneStatsRecord> = futures_util::stream::iter(prepared)
+        .map(|(id, props, geometry, feat_crs)| async move {
+            let eff_crs = crs.or(feat_crs.as_ref());
+            let (pm, bbox) = PolygonMask::from_zone_geometry_in_crs(&geometry, eff_crs)
+                .map_err(|e| cogzilla_tiler::TilerError::BadRequest(e.to_string()))?;
+            let statistics = compute_dataset_polygon_stats_with_mode(
+                reader, &pm, bbox, max_size, read_opts, stats_opts, exact,
+            )
+            .await?;
+            Ok::<_, cogzilla_tiler::TilerError>(ZoneStatsRecord {
+                id,
+                properties: props,
+                geometry: None,
+                statistics,
+            })
+        })
+        .buffered(4)
+        .try_collect()
+        .await?;
+    records.extend(results);
     Ok(())
 }
 

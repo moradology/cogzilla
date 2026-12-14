@@ -160,13 +160,21 @@ fn export_rejects_mismatched_child_length() {
     });
 }
 
+fn import_reader_crs(
+    reader: impl RecordBatchReader + Send + 'static,
+    attribute: Option<&str>,
+    has_explicit_crs: bool,
+) -> Result<(Vec<ArrowWkbRow>, Option<CrsModel>), String> {
+    let stream = FFI_ArrowArrayStream::new(Box::new(reader));
+    let reader = RecordBatchStreamReader::try_new(stream).map_err(|err| err.to_string())?;
+    read_arrow_stream_wkb(reader, attribute, has_explicit_crs)
+}
+
 fn import_reader(
     reader: impl RecordBatchReader + Send + 'static,
     attribute: Option<&str>,
 ) -> Result<Vec<ArrowWkbRow>, String> {
-    let stream = FFI_ArrowArrayStream::new(Box::new(reader));
-    let reader = RecordBatchStreamReader::try_new(stream).map_err(|err| err.to_string())?;
-    read_arrow_stream_wkb(reader, attribute)
+    import_reader_crs(reader, attribute, false).map(|(rows, _)| rows)
 }
 
 fn import_batches(
@@ -389,7 +397,7 @@ fn import_string_and_null_attributes() {
     let err = import_attribute(dictionary(keys, Arc::new(NullArray::new(1)))).unwrap_err();
     assert!(err.contains("unsupported value type"), "{err}");
     let batch = geometry_and_attribute(Arc::new(NullArray::new(4)));
-    for attribute in [Some("attr"), None, Some("missing")] {
+    for attribute in [Some("attr"), None] {
         assert_eq!(
             import_batches(vec![batch.clone()], attribute).unwrap(),
             expected
@@ -564,4 +572,59 @@ fn import_returns_second_batch_error_and_drops_reader() {
     assert!(err.contains("second batch failed"), "{err}");
     assert_eq!(next_calls.load(Ordering::Relaxed), 2);
     assert_eq!(Arc::strong_count(&next_calls), 1);
+}
+
+fn batch_with_extension_metadata(meta: Option<&str>) -> RecordBatch {
+    let geometry: ArrayRef = Arc::new(BinaryArray::from(vec![Some(b"g".as_slice())]));
+    let mut field = Field::new("geometry", DataType::Binary, true);
+    if let Some(meta) = meta {
+        field.set_metadata([("ARROW:extension:metadata".to_string(), meta.to_string())]);
+    }
+    RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![geometry]).unwrap()
+}
+
+fn import_crs(meta: Option<&str>, has_explicit_crs: bool) -> Result<Option<CrsModel>, String> {
+    let batch = batch_with_extension_metadata(meta);
+    let schema = batch.schema();
+    import_reader_crs(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        None,
+        has_explicit_crs,
+    )
+    .map(|(_, crs)| crs)
+}
+
+#[test]
+fn import_detects_geoarrow_crs() {
+    assert_eq!(import_crs(None, false).unwrap(), None);
+    assert_eq!(import_crs(Some("{}"), false).unwrap(), None);
+    assert_eq!(import_crs(Some(r#"{"crs":null}"#), false).unwrap(), None);
+    let web_mercator = Some(CrsModel::from_epsg(3857).unwrap());
+    assert_eq!(
+        import_crs(Some(r#"{"crs":"EPSG:3857"}"#), false).unwrap(),
+        web_mercator
+    );
+    let projjson = r#"{"crs":{"type":"ProjectedCRS","id":{"authority":"EPSG","code":3857}}}"#;
+    assert_eq!(import_crs(Some(projjson), false).unwrap(), web_mercator);
+}
+
+#[test]
+fn import_rejects_unparseable_geoarrow_crs_unless_explicit() {
+    for meta in [
+        r#"{"crs":{"type":"ProjectedCRS"}}"#,
+        r#"{"crs":"not a crs"}"#,
+        r#"{"crs":42}"#,
+        "not json",
+    ] {
+        let err = import_crs(Some(meta), false).unwrap_err();
+        assert!(err.contains("geometry"), "{err}");
+        assert_eq!(import_crs(Some(meta), true).unwrap(), None);
+    }
+}
+
+#[test]
+fn import_rejects_missing_attribute_column() {
+    let batch = geometry_and_attribute(Arc::new(Int32Array::from(vec![1, 2, 3, 4])));
+    let err = import_batches(vec![batch], Some("attrr")).unwrap_err();
+    assert!(err.contains("'attrr' not found"), "{err}");
 }
