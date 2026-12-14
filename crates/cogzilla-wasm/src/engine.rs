@@ -1361,7 +1361,8 @@ impl WasmEngine {
             width: info.width,
             height: info.height,
             bands: info.band_count,
-            dtype: format!("{:?}", info.sample_type),
+            // Not `{:?}`: `WASM_SIZE_OPT=1` builds with `-Z fmt-debug=none`, which empties it.
+            dtype: info.sample_type.variant_name().to_string(),
             epsg,
         })
     }
