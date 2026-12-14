@@ -1208,3 +1208,14 @@ fn integer_range_validation_and_cf_parity_2755() {
         vec![(1, 2.), (2, 1.)]
     );
 }
+
+#[test]
+fn cf_range_errors_preserve_adjacent_integer_labels() {
+    let cf = CfTimeUnits::from_meta(&time_meta("seconds since 2000-01-01", None))
+        .unwrap()
+        .unwrap();
+    let coords = CoordValues::Int64(vec![9007199254740992, 9007199254740993]);
+    let spec = parse_sel_params(&["time=..2000-01-01".into()]).unwrap();
+    let err = resolve_sel_range_indices_values(&spec[0], &coords, Some(&cf)).unwrap_err();
+    assert!(matches!(err, ZarrError::SelOutOfRange { min, max, .. } if min != max));
+}

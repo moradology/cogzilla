@@ -2,6 +2,35 @@ use super::*;
 use crate::fixture::ZarrFixtureBuilder;
 
 #[tokio::test]
+async fn subgroup_levels_must_share_the_requested_or_inferred_variable() {
+    use serde_json::json;
+    let mut fixture = ZarrFixtureBuilder::v3()
+        .consolidated(true)
+        .group_attrs(json!({"multiscales": {"layout": [{"asset": "0"}, {"asset": "1"}]}}));
+    for (level, name, size) in [("0", "temperature", 8), ("1", "precipitation", 4)] {
+        fixture = fixture.group(level, json!({})).array_meta(
+            &format!("{level}/{name}"),
+            &[size, size],
+            &[4, 4],
+            "float32",
+            &["y", "x"],
+            json!("NaN"),
+            json!({}),
+        );
+    }
+    let store = fixture.build_memory();
+    let h = ZarrHierarchy::open(&store).await.unwrap();
+    let group = h.group(None).unwrap();
+    for variable in [Some("temperature"), None] {
+        assert!(
+            MultiscalePyramid::discover(&h, &group, variable)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
 async fn discovers_geozarr_layout_and_selects_by_ground_resolution() {
     let store = ZarrFixtureBuilder::v3()
         .consolidated(true)

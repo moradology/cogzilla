@@ -21,6 +21,34 @@ fn sample_v3_array_json() -> &'static [u8] {
 }
 
 #[tokio::test]
+async fn required_storage_transformers_only_block_their_own_array() {
+    use serde_json::json;
+    let mut array: Value = serde_json::from_slice(sample_v3_array_json()).unwrap();
+    array["storage_transformers"] = json!([{"name":"optional", "must_understand":false}]);
+    let mut store = MemoryStore::new();
+    store.insert(
+        "zarr.json",
+        br#"{"zarr_format":3,"node_type":"group"}"#.to_vec(),
+    );
+    store.insert("plain/zarr.json", sample_v3_array_json().to_vec());
+    store.insert("optional/zarr.json", serde_json::to_vec(&array).unwrap());
+    array["storage_transformers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"custom"}));
+    store.insert("required/zarr.json", serde_json::to_vec(&array).unwrap());
+
+    let h = ZarrHierarchy::open(&store).await.unwrap();
+    for name in ["plain", "optional"] {
+        h.array(name).unwrap().require_readable().unwrap();
+    }
+    assert!(matches!(
+        h.array("required").unwrap().require_readable(),
+        Err(ZarrError::UnsupportedOperation { detail }) if detail.contains("custom")
+    ));
+}
+
+#[tokio::test]
 async fn v3_consolidated_opens_in_exactly_one_get() {
     let mut b = crate::fixture::ZarrFixtureBuilder::v3()
         .consolidated(true)

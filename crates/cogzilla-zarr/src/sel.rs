@@ -773,11 +773,7 @@ fn numeric_bound(s: &str, spec: &SelDimSpec) -> Result<f64, ZarrError> {
     Ok(parsed)
 }
 
-fn range_bounds<T: PartialOrd>(
-    spec: &SelDimSpec,
-    empty: bool,
-    parse: impl Fn(&str) -> Result<T, ZarrError>,
-) -> Result<(Option<T>, Option<T>), ZarrError> {
+fn range_parts(spec: &SelDimSpec, empty: bool) -> Result<(&str, &str), ZarrError> {
     if empty {
         return Err(ZarrError::InvalidSel {
             detail: format!("coordinate array for dimension {:?} is empty", spec.dim),
@@ -821,6 +817,14 @@ fn range_bounds<T: PartialOrd>(
         });
     }
 
+    Ok((start_s, end_s))
+}
+
+fn range_bounds<T: PartialOrd>(
+    spec: &SelDimSpec,
+    (start_s, end_s): (&str, &str),
+    parse: impl Fn(&str) -> Result<T, ZarrError>,
+) -> Result<(Option<T>, Option<T>), ZarrError> {
     let lo = (!start_s.is_empty()).then(|| parse(start_s)).transpose()?;
     let hi = (!end_s.is_empty()).then(|| parse(end_s)).transpose()?;
     if matches!((&lo, &hi), (Some(l), Some(h)) if l > h) {
@@ -898,7 +902,7 @@ impl DecimalBound {
 }
 
 /// Resolve an inclusive temporal range, preserving raw integer precision until
-/// the selected values are returned. Decoded CF times use the floating resolver.
+/// the selected values are returned. CF bounds are expressed as ISO timestamps.
 pub fn resolve_sel_range_indices_values(
     spec: &SelDimSpec,
     coords: &CoordValues,
@@ -912,12 +916,13 @@ pub fn resolve_sel_range_indices_values(
                 spec.dim
             ),
         }),
-        _ if cf_time.is_some() => {
-            resolve_sel_range_indices(spec, &coords.to_f64_vec().unwrap_or_default(), cf_time)
+        CoordValues::Int64(v) => {
+            integer_range(spec, v.iter().map(|&n| Some(i128::from(n))), cf_time)
         }
-        CoordValues::Int64(v) => integer_range(spec, v.iter().map(|&n| Some(i128::from(n)))),
-        CoordValues::Uint64(v) => integer_range(spec, v.iter().map(|&n| Some(i128::from(n)))),
-        CoordValues::MaskedInteger(v) => integer_range(spec, v.iter().copied()),
+        CoordValues::Uint64(v) => {
+            integer_range(spec, v.iter().map(|&n| Some(i128::from(n))), cf_time)
+        }
+        CoordValues::MaskedInteger(v) => integer_range(spec, v.iter().copied(), cf_time),
     }
 }
 
@@ -940,18 +945,51 @@ pub fn resolve_sel_range_indices_for_array(
         return integer_range(
             spec,
             values.iter().map(|&v| v.is_finite().then_some(v as i128)),
+            None,
         );
     }
     resolve_sel_range_indices_values(spec, coords, cf_time)
 }
 
+fn integer_limits(
+    spec: &SelDimSpec,
+    parts: (&str, &str),
+    cf_time: Option<&CfTimeUnits>,
+) -> Result<(i128, i128), ZarrError> {
+    if let Some(cf) = cf_time {
+        let (lo, hi) = range_bounds(spec, parts, |s| cf.encode_iso(s))?;
+        return Ok((
+            lo.map_or(i128::MIN, |n| n.ceil() as i128),
+            hi.map_or(i128::MAX, |n| n.floor() as i128),
+        ));
+    }
+    let parse_int = |s: &str, default| {
+        if s.is_empty() {
+            Ok(default)
+        } else {
+            s.parse::<i128>()
+        }
+    };
+    if let (Ok(lo), Ok(hi)) = (parse_int(parts.0, i128::MIN), parse_int(parts.1, i128::MAX))
+        && lo <= hi
+    {
+        return Ok((lo, hi));
+    }
+    // Decimal and scientific notation need exact ordering before rounding.
+    let (start, end) = range_bounds(spec, parts, |s| DecimalBound::parse(s, spec))?;
+    Ok((
+        start.map_or(i128::MIN, |v| v.integer_limit(true)),
+        end.map_or(i128::MAX, |v| v.integer_limit(false)),
+    ))
+}
+
 fn integer_range(
     spec: &SelDimSpec,
     coords: impl ExactSizeIterator<Item = Option<i128>>,
+    cf_time: Option<&CfTimeUnits>,
 ) -> Result<Vec<(usize, f64)>, ZarrError> {
-    let (start, end) = range_bounds(spec, coords.len() == 0, |s| DecimalBound::parse(s, spec))?;
-    let lo = start.map_or(i128::MIN, |v| v.integer_limit(true));
-    let hi = end.map_or(i128::MAX, |v| v.integer_limit(false));
+    let parts = range_parts(spec, coords.len() == 0)?;
+    let (lo, hi) = integer_limits(spec, parts, cf_time)?;
     let mut matched = Vec::new();
     let mut min = i128::MAX;
     let mut max = i128::MIN;
@@ -964,19 +1002,16 @@ fn integer_range(
         }
     }
     if matched.is_empty() {
+        let label = |n: i128| {
+            cf_time
+                .and_then(|cf| cf.decode_i128_to_iso(n))
+                .unwrap_or_else(|| n.to_string())
+        };
         return Err(ZarrError::SelOutOfRange {
             dim: spec.dim.clone(),
             requested: spec.values[0].clone(),
-            min: if min > max {
-                "inf".into()
-            } else {
-                min.to_string()
-            },
-            max: if min > max {
-                "-inf".into()
-            } else {
-                max.to_string()
-            },
+            min: if min > max { "inf".into() } else { label(min) },
+            max: if min > max { "-inf".into() } else { label(max) },
         });
     }
     Ok(matched)
@@ -989,7 +1024,8 @@ pub fn resolve_sel_range_indices(
     coords: &[f64],
     cf_time: Option<&CfTimeUnits>,
 ) -> Result<Vec<(usize, f64)>, ZarrError> {
-    let (lo, hi) = range_bounds(spec, coords.is_empty(), |s| match cf_time {
+    let parts = range_parts(spec, coords.is_empty())?;
+    let (lo, hi) = range_bounds(spec, parts, |s| match cf_time {
         Some(cf) => cf.encode_iso(s),
         None => numeric_bound(s, spec),
     })?;
