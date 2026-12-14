@@ -684,7 +684,8 @@ fn sel_pad_backfill_follow_index_order_and_nearest_prefers_larger_label_1877() {
         vec![0],
     );
 
-    // P1 regression: f64 Pad/Backfill must not skip an exact hit when coord_tol spans a grid step
+    // P1 regression: f64 Pad/Backfill use exact ordered comparisons without coord_tol, so large
+    // magnitudes neither skip an exact hit nor cross to the wrong side when coord_tol spans a step.
     let large_desc = [1e12 + 1.0, 1e12, 1e12 - 1.0];
     let large_asc = [1e12 - 1.0, 1e12, 1e12 + 1.0];
     for coords in [&large_desc, &large_asc] {
@@ -696,6 +697,23 @@ fn sel_pad_backfill_follow_index_order_and_nearest_prefers_larger_label_1877() {
             );
         }
     }
+    let large_mid = format!("{}", 1e12_f64 + 0.75);
+    assert_eq!(
+        resolve_sel_indices(&sel(&format!("x=pad::{large_mid}")), &large_asc, None).unwrap(),
+        vec![1],
+    );
+    assert_eq!(
+        resolve_sel_indices(&sel(&format!("x=backfill::{large_mid}")), &large_asc, None).unwrap(),
+        vec![2],
+    );
+    assert_eq!(
+        resolve_sel_indices(&sel(&format!("x=pad::{large_mid}")), &large_desc, None).unwrap(),
+        vec![0],
+    );
+    assert_eq!(
+        resolve_sel_indices(&sel(&format!("x=backfill::{large_mid}")), &large_desc, None).unwrap(),
+        vec![1],
+    );
 
     // P2 regression: f64 Nearest tie-break must pick the strictly closer same-side label when
     // (v - target).abs() rounds equally in IEEE-754 f64

@@ -83,7 +83,6 @@ fn array_meta_chunk_count_does_not_overflow_2842() {
 }
 
 #[test]
-#[ignore = "tracks #2843: sel=pad picks wrong side (> target) on large coordinates due to 1e-12 relative tolerance"]
 fn sel_pad_respects_direction_on_large_coordinates_2843() {
     let coords = [1e12_f64, 1e12_f64 + 1.0];
     let spec = SelDimSpec {
