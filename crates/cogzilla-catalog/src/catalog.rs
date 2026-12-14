@@ -1234,6 +1234,20 @@ impl InMemoryCatalog {
         hits
     }
 
+    /// For `sort_by_datetime=true`, reorder hits newest-first by acquisition start, with
+    /// undated scenes last and priority order breaking ties (matching the GeoParquet backend).
+    fn datetime_order(&self, hits: &[u32], q: &CatalogQuery) -> Option<Vec<u32>> {
+        if q.sort_by_datetime != Some(true) {
+            return None;
+        }
+        let mut v = hits.to_vec();
+        v.sort_by_key(|&i| {
+            let ts = self.datetimes_ns.get(i as usize).copied().flatten();
+            (std::cmp::Reverse(ts.map(|(lo, _)| lo)), i)
+        });
+        Some(v)
+    }
+
     fn query_scenes_3857_sync(
         &self,
         q: &CatalogQuery,
@@ -1248,12 +1262,20 @@ impl InMemoryCatalog {
         if dt_range.is_some() && !self.has_datetimes {
             return Ok(Vec::new());
         }
+        let limit = q.scan_limit.unwrap_or(usize::MAX);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let [min_x, min_y, max_x, max_y] = q.bbox_3857;
         let mut hits = self.query_hits_3857(min_x, min_y, max_x, max_y);
-        let hit_slice = hits.finish();
-        let limit = q.scan_limit.unwrap_or(usize::MAX);
-        if hit_slice.is_empty() || limit == 0 {
+        let mut hit_slice = hits.finish();
+        if hit_slice.is_empty() {
             return Ok(Vec::new());
+        }
+        let sorted;
+        if let Some(v) = self.datetime_order(hit_slice, q) {
+            sorted = v;
+            hit_slice = &sorted;
         }
         let mut out = Vec::with_capacity(hit_slice.len().min(limit));
         for &idx in hit_slice {
@@ -1318,12 +1340,20 @@ impl InMemoryCatalog {
         if dt_range.is_some() && !self.has_datetimes {
             return Ok(Vec::new());
         }
+        let limit = q.scan_limit.unwrap_or(usize::MAX);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let [min_x, min_y, max_x, max_y] = q.bbox_3857;
         let mut hits = self.query_hits_3857(min_x, min_y, max_x, max_y);
-        let hit_slice = hits.finish();
-        let limit = q.scan_limit.unwrap_or(usize::MAX);
-        if hit_slice.is_empty() || limit == 0 {
+        let mut hit_slice = hits.finish();
+        if hit_slice.is_empty() {
             return Ok(Vec::new());
+        }
+        let sorted;
+        if let Some(v) = self.datetime_order(hit_slice, q) {
+            sorted = v;
+            hit_slice = &sorted;
         }
         // Hot fast path: no datetime filter and either no named assets requested or flat catalog.
         if dt_range.is_none() && (q.assets.is_empty() || self.named_assets.is_empty()) {
