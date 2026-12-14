@@ -242,9 +242,13 @@ pub(super) fn zarr_render_spec_from_query(q: &ZarrQuery) -> Result<ZarrRenderSpe
     RENDER_SPEC_BUILDS.set(RENDER_SPEC_BUILDS.get() + 1);
     q.validate_resample()?;
     let c = &q.common;
-    if !c.buffer.is_finite() || c.buffer < 0.0 || c.buffer > 256.0 {
+    // The effective buffer can be zero after omission, vector clipping or algorithm cropping.
+    if !(0.0..=256.0).contains(&c.buffer) {
         return Err(ZarrError::InvalidSelection {
-            detail: format!("buffer {} out of range [0, 256]", c.buffer),
+            detail: format!(
+                "effective buffer {} out of range (expected 0 to 256 pixels)",
+                c.buffer
+            ),
         });
     }
     if let Some(bad) = c.algorithm_params_unread.as_deref() {

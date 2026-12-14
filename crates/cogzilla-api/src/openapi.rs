@@ -11,6 +11,7 @@ enum P<'a> {
     ReqNum(&'a str, &'a str),
     Int(&'a str, &'a str),
     Num(&'a str, &'a str),
+    Buffer,
     Bool(&'a str, &'a str),
     Arr(&'a str, &'a str, &'a str),
 }
@@ -22,6 +23,13 @@ impl P<'_> {
             P::Str(n, d) => (n, "query", false, d, json!({ "type": "string" })),
             P::ReqStr(n, d) => (n, "query", true, d, json!({ "type": "string" })),
             P::Int(n, d) => (n, "query", false, d, json!({ "type": "integer" })),
+            P::Buffer => (
+                "buffer",
+                "query",
+                false,
+                "Tile buffer in pixels per side. Omit for no buffer.",
+                json!({"type":"number","exclusiveMinimum":0,"maximum":256,"multipleOf":0.5}),
+            ),
             P::Num(n, d) => (n, "query", false, d, json!({ "type": "number" })),
             P::ReqNum(n, d) => (n, "query", true, d, json!({ "type": "number" })),
             P::Bool(n, d) => (n, "query", false, d, json!({ "type": "boolean" })),
@@ -285,7 +293,7 @@ fn tms_tilejson_params() -> Vec<Value> {
         ),
         P::Int("tile_scale", "Tile scale factor (1..4)"),
         P::Int("tilesize", "Tile pixel dimension"),
-        P::Num("buffer", "Tile buffer in pixels"),
+        P::Buffer,
         P::Int(
             "padding",
             "Accepted (0..=64) for TiTiler compatibility (no-op; ignored)",
@@ -303,7 +311,7 @@ fn wmts_params() -> Vec<Value> {
             "Tile image format (png, jpg, webp, avif, jxl, tif)",
         ),
         P::Int("tile_scale", "Tile scale factor (1..4)"),
-        P::Num("buffer", "Tile buffer in pixels"),
+        P::Buffer,
         P::Int(
             "padding",
             "Accepted (0..=64) for TiTiler compatibility (no-op; ignored)",
@@ -695,7 +703,7 @@ fn add_family_routes(
         &extra_render,
         &ps(&[
             P::Int("tilesize", "Tile pixel dimension"),
-            P::Num("buffer", "Tile buffer in pixels"),
+            P::Buffer,
             P::Int(
                 "padding",
                 "Accepted (0..=64) for TiTiler compatibility (no-op; ignored)",

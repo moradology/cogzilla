@@ -9,7 +9,7 @@ use crate::http::query::types::{
     parse_histogram_bins_spec, parse_histogram_range_spec, parse_nodata_value, parse_resample_mode,
     validate_stac_datetime_range,
 };
-use crate::http::query::{QueryDialect, decode_non_empty, push_sel_spec};
+use crate::http::query::{decode_non_empty, push_sel_spec};
 use cogzilla_tiler::ColormapName;
 #[cfg(test)]
 use cogzilla_tiler::ResampleMode;
@@ -88,8 +88,7 @@ impl ColormapChoice {
 pub(super) fn parse_extended_param(
     k: &str,
     v: &str,
-    dialect: QueryDialect,
-    colormap: &mut ColormapChoice,
+    opts: &mut super::parse::ParseOpts<'_>,
     pq: &mut ParsedQuery,
     pq_errors: &mut Vec<QueryParseError>,
 ) {
@@ -142,13 +141,13 @@ pub(super) fn parse_extended_param(
             let dec = percent_decode(v);
             let trimmed = dec.trim();
             if trimmed.starts_with('{') || trimmed.starts_with('[') {
-                *colormap = match serde_json::from_str::<serde_json::Value>(trimmed) {
+                opts.colormap = match serde_json::from_str::<serde_json::Value>(trimmed) {
                     Ok(serde_json::Value::Object(m)) if m.is_empty() => ColormapChoice::Default,
                     Ok(serde_json::Value::Array(a)) if a.is_empty() => ColormapChoice::Default,
                     _ => ColormapChoice::Custom(dec),
                 };
             } else if let Ok(cm) = trimmed.parse::<ColormapName>() {
-                *colormap = ColormapChoice::Named(cm);
+                opts.colormap = ColormapChoice::Named(cm);
             } else if dec.is_empty() {
                 pq_errors.push(QueryParseError::with_kind(
                     "colormap",
@@ -164,7 +163,7 @@ pub(super) fn parse_extended_param(
         }
         "colormap_name" => {
             let dec = percent_decode(v);
-            match dialect.parse_colormap_name(&dec) {
+            match opts.dialect.parse_colormap_name(&dec) {
                 Some(cm) => {
                     pq.colormap = cm;
                     pq.colormap_explicit = true;
@@ -257,10 +256,13 @@ pub(super) fn parse_extended_param(
             }
         }
         "cover_scale" | "all_touched" => {}
-        "buffer" => match v.parse::<f32>() {
-            Ok(buf) if buf.is_finite() => pq.buffer = buf.clamp(0.0, 256.0),
-            _ => bad("expected a finite number"),
-        },
+        "buffer" => {
+            match crate::api::parsing::tile_buffer(percent_decode(v).parse().ok(), opts.vector_tile)
+            {
+                Ok(buf) => pq.buffer = buf,
+                Err(msg) => bad(msg),
+            }
+        }
         "coord_crs" => match parse_coord_crs_with_epsg(&percent_decode(v)) {
             Ok((crs, epsg)) => {
                 pq.coord_crs_3857 = matches!(crs, cogzilla_tiler::CrsModel::WEB_MERCATOR);
@@ -280,7 +282,7 @@ pub(super) fn parse_extended_param(
                 &mut pq.resample
             };
             let dec = percent_decode(v);
-            match dialect.parse_resample(k, &dec) {
+            match opts.dialect.parse_resample(k, &dec) {
                 Some(m) => *dst = m,
                 None => {
                     // Strict-only rejections (cubicspline, gauss-on-reproject, warp-only on read)
@@ -392,9 +394,12 @@ pub(super) fn parse_extended_param(
             {
                 pq.tile_format = Some(fmt);
             } else {
-                bad(
-                    "unsupported tile_format (use png, webp, jpg, avif, jxl, f32, npy, mvt, pbf, or geojson)",
-                );
+                let formats = crate::http::parsing::raster_extensions()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bad(&format!(
+                    "unsupported tile_format (use {formats}, mvt, pbf, or geojson)"
+                ));
             }
         }
         "orientation" => match v.to_ascii_lowercase().as_str() {

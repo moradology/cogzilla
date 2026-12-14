@@ -191,7 +191,7 @@ mod tests {
 
     #[test]
     fn bake_rejects_nonzero_buffer() {
-        assert!(check_bake_query(&parse_query(Some("url=a.tif&buffer=0"))).is_ok());
+        assert!(check_bake_query(&parse_query(Some("url=a.tif"))).is_ok());
         let err = check_bake_query(&parse_query(Some("url=a.tif&buffer=8"))).unwrap_err();
         assert!(matches!(err, TilerError::BadRequest(m) if m.contains("buffer")));
     }

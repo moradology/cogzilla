@@ -612,9 +612,10 @@ async fn handle_tile(
             "invalid tile scale @{sc}x (expected 1..=4)"
         )));
     }
-    if !pq.buffer.is_finite() || pq.buffer < 0.0 || pq.buffer > 256.0 {
+    // Omission and algorithm cropping can yield an effective buffer of zero.
+    if !(0.0..=256.0).contains(&pq.buffer) {
         return Err(TilerError::BadRequest(format!(
-            "buffer {} out of allowed range 0..=256",
+            "effective buffer {} out of range (expected 0 to 256 pixels)",
             pq.buffer
         )));
     }

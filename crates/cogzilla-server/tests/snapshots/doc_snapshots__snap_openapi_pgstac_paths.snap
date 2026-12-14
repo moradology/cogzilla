@@ -86,7 +86,7 @@ expression: digest
     "{\"description\":\"Styles for GetMap (required); empty for the default style, the only one\",\"in\":\"query\",\"name\":\"STYLES\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"TRUE or FALSE (default FALSE): whether pixels without data are transparent, in the formats that can be\",\"in\":\"query\",\"name\":\"TRANSPARENT\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Target CRS for statistics resampling\",\"in\":\"query\",\"name\":\"dst_crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
-    "{\"description\":\"Tile buffer in pixels\",\"in\":\"query\",\"name\":\"buffer\",\"required\":false,\"schema\":{\"type\":\"number\"}}",
+    "{\"description\":\"Tile buffer in pixels per side. Omit for no buffer.\",\"in\":\"query\",\"name\":\"buffer\",\"required\":false,\"schema\":{\"exclusiveMinimum\":0,\"maximum\":256,\"multipleOf\":0.5,\"type\":\"number\"}}",
     "{\"description\":\"Tile column\",\"in\":\"path\",\"name\":\"x\",\"required\":true,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Tile output format (png, jpg, webp, avif, jxl, tif, npy, mvt, pbf, geojson)\",\"in\":\"query\",\"name\":\"tile_format\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Tile pixel dimension\",\"in\":\"query\",\"name\":\"tilesize\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",

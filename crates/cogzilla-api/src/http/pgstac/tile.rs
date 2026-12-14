@@ -97,7 +97,6 @@ pub(super) async fn render_non_mercator_tms_tile(
     let res: Result<Resp, Resp> = async {
         let output_dtype = tile_output_dtype(source, &pq, ext).map_err(|e| engine_error(&e))?;
         let side = checked_tile_side(scale, pq.tile_size)?;
-        if (pq.buffer * 2.0).fract() != 0.0 { return Err(detail(StatusCode::BAD_REQUEST, "`buffer` must be a multiple of `0.5`")); }
         let grown = (side as f32 + 2.0 * pq.buffer).round() as u32;
         let Some(bbox) = tms_def.tile_bounds_for_matrix(addr.matrix, addr.x, addr.y, pq.buffer, side) else { return Ok(no_content()); };
         let Some(under) = tms_tile_polygon(tms_def, addr) else { return Ok(no_content()); };

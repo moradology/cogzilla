@@ -327,6 +327,7 @@ fn apply_algorithm_params_obj(
 
 #[derive(Default)]
 pub(super) struct ParseOpts<'a> {
+    pub(super) vector_tile: bool,
     pub(super) dialect: QueryDialect,
     pub(super) colormap: ColormapChoice,
     pub(super) zarr: Option<&'a mut ZarrParams>,
@@ -450,10 +451,9 @@ fn parse_single_part(
     if let Some(pp) = opts.pmtiles.as_deref_mut() {
         apply_pmtiles_param(pp, k, v);
     }
-    if value.is_none() {
+    if value.is_none() && k != "buffer" {
         return;
     }
-    let dialect = opts.dialect;
     pq.keys.push(k.to_string());
     let mut bad = |what: &str| {
         pq_errors.push(QueryParseError::invalid_value(
@@ -741,7 +741,7 @@ fn parse_single_part(
                 }
             }
         }
-        _ => parse_extended_param(k, v, dialect, &mut opts.colormap, pq, pq_errors),
+        _ => parse_extended_param(k, v, opts, pq, pq_errors),
     }
 }
 

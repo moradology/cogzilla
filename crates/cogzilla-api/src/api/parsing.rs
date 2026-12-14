@@ -5,6 +5,24 @@ use cogzilla_tiler::Selection;
 
 use cogzilla_tiler::{ResampleMode, TilerError};
 
+/// Validate an explicit tile buffer before narrowing to f32. Every allowed half-pixel
+/// step is exactly representable in both types. Omission bypasses this check.
+pub(crate) fn tile_buffer(value: Option<f64>, allow_zero: bool) -> Result<f32, &'static str> {
+    let buf = value
+        .filter(|n| n.is_finite())
+        .ok_or("expected a finite number")?;
+    if buf < 0.0 || (buf == 0.0 && !allow_zero) {
+        return Err("Input should be a number greater than 0");
+    }
+    if buf > 256.0 {
+        return Err("buffer must be at most 256 pixels");
+    }
+    if (buf * 2.0).fract() != 0.0 {
+        return Err("buffer must be a multiple of 0.5");
+    }
+    Ok(buf as f32)
+}
+
 pub fn percent_decode(input: &str) -> String {
     percent_decode_opts(input, true)
 }

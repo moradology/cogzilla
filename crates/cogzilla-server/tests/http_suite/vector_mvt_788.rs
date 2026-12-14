@@ -278,6 +278,36 @@ async fn mvt_contours_isobands_and_polygonize_across_cog_stac_and_zarr() {
         }
     }
 
+    // Zero disables clipping padding on MVT and is also valid on GeoJSON tiles.
+    for (family, query) in [
+        ("cog", format!("url={cog_url}")),
+        ("stac", format!("url={stac_url}&assets=dem")),
+        ("zarr", format!("url={zarr_url}&variable=elev")),
+    ] {
+        for ext in ["mvt", "pbf", "geojson"] {
+            let uri = format!(
+                "/{family}/tiles/WebMercatorQuad/8/41/90.{ext}?{query}&algorithm=contours&increment=15&buffer=0"
+            );
+            let r = get(&engine, &uri).await;
+            assert_eq!(r.status, StatusCode::OK, "{uri}");
+            if ext == "geojson" {
+                assert!(!r.json()["features"].as_array().unwrap().is_empty());
+            } else {
+                let layers = parse_mvt_layers(&r.body);
+                assert!(!layers[0].features.is_empty());
+                assert!(
+                    layers[0]
+                        .features
+                        .iter()
+                        .flat_map(|(_, chains)| chains.iter().flatten())
+                        .flatten()
+                        .all(|v| (0..=4096).contains(v)),
+                    "{uri}"
+                );
+            }
+        }
+    }
+
     // Verify dynamic .mvt compression via Accept-Encoding: gzip & br
     let mvt_big_uri = format!(
         "/cog/tiles/WebMercatorQuad/8/41/90.mvt?url={cog_url}&algorithm=contours&increment=2"

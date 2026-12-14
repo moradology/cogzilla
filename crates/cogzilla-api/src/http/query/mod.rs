@@ -201,9 +201,24 @@ pub(super) struct FamilyRequestParams {
     pub(super) normalized_query: Option<String>,
 }
 
-fn parse_simple_family(raw_query: &str, family: FamilyParams) -> FamilyRequestParams {
+fn parse_simple_family(
+    raw_query: &str,
+    mut family: FamilyParams,
+    vector_tile: bool,
+) -> FamilyRequestParams {
+    let common = parse::parse_query_with_opts(
+        (!raw_query.is_empty()).then_some(raw_query),
+        parse::ParseOpts {
+            vector_tile,
+            zarr: match &mut family {
+                FamilyParams::Zarr(zp) => Some(zp),
+                _ => None,
+            },
+            ..Default::default()
+        },
+    );
     FamilyRequestParams {
-        common: parse_query((!raw_query.is_empty()).then_some(raw_query)),
+        common,
         family,
         dialect: QueryDialect::StandardCogzilla,
         #[cfg(feature = "pgstac")]
@@ -211,18 +226,6 @@ fn parse_simple_family(raw_query: &str, family: FamilyParams) -> FamilyRequestPa
         #[cfg(feature = "pgstac")]
         normalized_query: None,
     }
-}
-
-pub(super) fn parse_cog_request(raw_query: &str) -> FamilyRequestParams {
-    parse_simple_family(raw_query, FamilyParams::Cog)
-}
-
-pub(super) fn parse_stac_request(raw_query: &str) -> FamilyRequestParams {
-    parse_simple_family(raw_query, FamilyParams::Stac)
-}
-
-pub(super) fn parse_mosaic_request(raw_query: &str) -> FamilyRequestParams {
-    parse_simple_family(raw_query, FamilyParams::MosaicJson)
 }
 
 #[cfg(any(feature = "pgstac", test))]
@@ -259,26 +262,44 @@ fn parse_searches_request_with_norm(
     #[cfg(not(feature = "pgstac"))]
     {
         let _ = normalize_numbers;
-        parse_simple_family(raw_query, FamilyParams::Searches)
+        parse_simple_family(raw_query, FamilyParams::Searches, false)
     }
 }
 
 pub(super) fn parse_family_request(
     path: &str,
-    family_segment: Option<&str>,
+    segs: &[&str],
     raw_query: &str,
 ) -> FamilyRequestParams {
-    match family_segment {
-        Some("stac") => parse_stac_request(raw_query),
-        Some("mosaicjson" | "mosaic") => parse_mosaic_request(raw_query),
+    // Explicit zero disables the default MVT clip buffer. Use the renderer's
+    // extension parser so aliases such as .pbf follow the same rules.
+    let vector_tile = match segs {
+        ["cog" | "stac" | "zarr", "tiles", z, x, y]
+        | ["cog" | "stac" | "zarr", "tiles", _, z, x, y] => {
+            super::parsing::parse_tile_path(z, x, y)
+                .and_then(|(_, _, _, _, ext)| ext)
+                .and_then(cogzilla_tiler::vector::VectorTileFormat::from_ext)
+                .is_some()
+        }
+        _ => false,
+    };
+    match segs.first().copied() {
+        Some("stac") => parse_simple_family(raw_query, FamilyParams::Stac, vector_tile),
+        Some("mosaicjson" | "mosaic") => {
+            parse_simple_family(raw_query, FamilyParams::MosaicJson, vector_tile)
+        }
         Some("searches" | "collections") => {
             let normalize_numbers =
                 path.starts_with("/searches/") || path.starts_with("/collections/");
             parse_searches_request_with_norm(raw_query, normalize_numbers)
         }
-        Some("zarr") => parse_zarr_request(raw_query),
+        Some("zarr") => parse_simple_family(
+            raw_query,
+            FamilyParams::Zarr(Default::default()),
+            vector_tile,
+        ),
         Some("pmtiles") => parse_pmtiles_request(raw_query),
-        _ => parse_cog_request(raw_query),
+        _ => parse_simple_family(raw_query, FamilyParams::Cog, vector_tile),
     }
 }
 
@@ -302,24 +323,9 @@ pub(super) fn parse_pmtiles_request(raw_query: &str) -> FamilyRequestParams {
     }
 }
 
+#[cfg(test)]
 pub(super) fn parse_zarr_request(raw_query: &str) -> FamilyRequestParams {
-    let mut zp = ZarrParams::default();
-    let common = parse::parse_query_with_opts(
-        (!raw_query.is_empty()).then_some(raw_query),
-        parse::ParseOpts {
-            zarr: Some(&mut zp),
-            ..parse::ParseOpts::default()
-        },
-    );
-    FamilyRequestParams {
-        common,
-        family: FamilyParams::Zarr(Box::new(zp)),
-        dialect: QueryDialect::StandardCogzilla,
-        #[cfg(feature = "pgstac")]
-        pairs: Vec::new(),
-        #[cfg(feature = "pgstac")]
-        normalized_query: None,
-    }
+    parse_simple_family(raw_query, FamilyParams::Zarr(Default::default()), false)
 }
 
 /// FastAPI-compatible 422 response for syntactically invalid `algorithm_params` JSON.
