@@ -1002,6 +1002,14 @@ enum CatalogBackend {
     Geoparquet(Arc<AsyncHandle<Arc<dyn SceneCatalog>>>),
 }
 
+fn mosaic_query_boxes(bbox: [f64; 4]) -> Vec<[f64; 4]> {
+    match cogzilla_tiler::normalize_query_bbox(bbox) {
+        Some([w, s, e, n]) if w > e => vec![[w, s, 180., n], [-180., s, e, n]],
+        Some(bounds) => vec![bounds],
+        None => Vec::new(),
+    }
+}
+
 #[pyclass(name = "Catalog")]
 #[derive(Clone)]
 pub struct PyCatalog {
@@ -1080,18 +1088,10 @@ impl PyCatalog {
         let (s_min, n_max) = (s.min(n), s.max(n));
         // Scene catalogs normalize longitude, deduplicate and rank both halves
         // together before applying scan_limit.
-        let query_boxes = if !matches!(self.backend, CatalogBackend::MosaicJson(_)) {
-            vec![[w, s_min, e, n_max]]
-        } else if e > 180.0 || w > e || w < -180.0 {
-            let (w1, e2) = if e > 180.0 || w > e {
-                let e_wrapped = if e > 180.0 { e - 360.0 } else { e };
-                (w.clamp(-180.0, 180.0), e_wrapped.clamp(-180.0, 180.0))
-            } else {
-                ((w + 360.0).clamp(-180.0, 180.0), e.clamp(-180.0, 180.0))
-            };
-            vec![[w1, s_min, 180.0, n_max], [-180.0, s_min, e2, n_max]]
+        let query_boxes = if matches!(self.backend, CatalogBackend::MosaicJson(_)) {
+            mosaic_query_boxes([w, s_min, e, n_max])
         } else {
-            vec![[w.min(e), s_min, w.max(e), n_max]]
+            vec![[w, s_min, e, n_max]]
         };
         let cat = self.current_catalog(py)?;
         let assets_vec = assets.unwrap_or_default();

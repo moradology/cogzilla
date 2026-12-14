@@ -1122,7 +1122,9 @@ async fn open_partitions_bounded<'a, S: ByteStore>(
 // parqour splits west > east into [west, 180] and [-180, east] at every
 // pruning tier. One scan visits each matching row once, in catalog order,
 // with a single datetime heap and scan limit across the two intervals.
-pub(super) fn normalize_query_bbox(bbox: [f64; 4]) -> Option<[f64; 4]> {
+/// Wrap longitudes and clip latitude to WGS84 bounds. A normalized west
+/// greater than east denotes an antimeridian crossing.
+pub fn normalize_query_bbox(bbox: [f64; 4]) -> Option<[f64; 4]> {
     let [west, south, east, north] = bbox;
     let south = south.max(-90.0);
     let north = north.min(90.0);

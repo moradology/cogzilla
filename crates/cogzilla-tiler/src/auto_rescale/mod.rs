@@ -14,8 +14,8 @@ use std::sync::atomic::AtomicU64;
 use crate::zarr::{ZarrAlg, ZarrRenderSpec};
 #[cfg(feature = "zarr")]
 use cogzilla_zarr::{
-    MultiscalePyramid, SelectedVariable, ZarrCaps, ZarrError, ZarrHierarchy, ZarrStore,
-    read_strided_chunk_sample_with_nodata_and_probe,
+    ChunkWindow, MultiscalePyramid, SelectedVariable, SparseChunksRequest, ZarrCaps, ZarrError,
+    ZarrHierarchy, ZarrStore,
 };
 
 use crate::error::TilerError;
@@ -416,6 +416,43 @@ pub fn range_from_sketch(sorted: &[f64], p_lo: f64, p_hi: f64, fallback: (f32, f
     (lo_f, hi_f)
 }
 
+/// Assemble the clipped halo, leaving absent chunks masked. Expose only
+/// coordinates relative to the sampled chunk so halo pixels never count twice.
+#[cfg(feature = "zarr")]
+fn filter_sample_chunk(
+    sampled: &cogzilla_zarr::ZarrSparseChunks,
+    (tx, ty): (u32, u32),
+    xs: std::ops::Range<u32>,
+    ys: std::ops::Range<u32>,
+    alg: crate::SpeckleAlgorithm,
+    source: impl Fn(&cogzilla_codec::DecodedBand, usize, usize) -> f64,
+) -> impl Fn(usize, usize) -> f64 {
+    let width = xs.len();
+    let height = ys.len();
+    let offset = (ty * sampled.tile_h - ys.start) as usize * width
+        + (tx * sampled.tile_w - xs.start) as usize;
+    let mut plane = vec![f32::NAN; width * height];
+    for (row, y) in ys.enumerate() {
+        for cx in xs.start / sampled.tile_w..xs.end.div_ceil(sampled.tile_w) {
+            let Some(block) = sampled
+                .chunks
+                .get(&(cx, y / sampled.tile_h))
+                .and_then(Option::as_ref)
+            else {
+                continue;
+            };
+            let left = cx * sampled.tile_w;
+            let right = left.saturating_add(block.width).min(xs.end);
+            for x in xs.start.max(left)..right {
+                plane[row * width + (x - xs.start) as usize] =
+                    source(block, (x - left) as usize, (y % sampled.tile_h) as usize) as f32;
+            }
+        }
+    }
+    let filtered = cogzilla_kernel::speckle_filter_unpadded(&plane, width, height, alg);
+    move |x, y| f64::from(filtered[offset + y * width + x])
+}
+
 /// Store-generic Zarr percentile rescale resolver accepting `&dyn ZarrStore` (zero back-edges to
 /// `cogzilla-server`). Returns `(lo, hi, etag_salt)`.
 #[cfg(feature = "zarr")]
@@ -484,55 +521,78 @@ pub async fn resolve_zarr_rescale(
     let sketch = cache
         .get_or_sample(key, || async move {
             let cancel_probe = crate::work::current_cancel_probe();
-            let sampled = read_strided_chunk_sample_with_nodata_and_probe(
-                store,
-                &sample_prefix,
-                &sample_meta,
-                band_idx,
-                crate::zarr::effective_zarr_nodata(sample_meta.dtype, nodata),
-                MAX_SAMPLE_BLOCKS,
-                16,
-                &caps,
-                &cancel_probe,
-            )
-            .await
-            .map_err(crate::zarr::store_adapter::zarr_err_to_tiler_err)?;
-
-            let tile_w = sampled.tile_w as usize;
-            let (sc, off) = sampled.scale_offset.unwrap_or((1.0, 0.0));
-            let mut total_px = 0usize;
-            for b in sampled.blocks.iter().flatten() {
-                total_px += (b.width as usize) * (b.height as usize);
+            let grid = ChunkWindow::from_pixel_window(&sample_meta, 0, 0, 1, 1)
+                .map_err(crate::zarr::store_adapter::zarr_err_to_tiler_err)?;
+            let centers = grid.strided_sample_coords(MAX_SAMPLE_BLOCKS);
+            let pad = speckle.map_or(0, |alg| alg.halo_pixels() as u32);
+            let bounds = |tx: u32, ty: u32| {
+                let x = tx * grid.tile_w;
+                let y = ty * grid.tile_h;
+                let right = x
+                    .saturating_add(grid.tile_w)
+                    .saturating_add(pad)
+                    .min(grid.ifd_w);
+                let bottom = y
+                    .saturating_add(grid.tile_h)
+                    .saturating_add(pad)
+                    .min(grid.ifd_h);
+                (x.saturating_sub(pad)..right, y.saturating_sub(pad)..bottom)
+            };
+            // Fetch shared halo chunks once, including neighbors omitted by the stride.
+            let mut coords = Vec::new();
+            for &(tx, ty) in &centers {
+                let (xs, ys) = bounds(tx, ty);
+                for cy in ys.start / grid.tile_h..ys.end.div_ceil(grid.tile_h) {
+                    for cx in xs.start / grid.tile_w..xs.end.div_ceil(grid.tile_w) {
+                        coords.push((cx, cy));
+                    }
+                }
             }
+            coords.sort_unstable();
+            coords.dedup();
+            let sampled = SparseChunksRequest::new(&sample_prefix, &sample_meta, &coords)
+                .with_band(band_idx)
+                .with_nodata_override(crate::zarr::effective_zarr_nodata(
+                    sample_meta.dtype,
+                    nodata,
+                ))
+                .with_concurrency(16)
+                .with_caps(caps)
+                .with_probe(cancel_probe)
+                .read_sparse_chunks(store)
+                .await
+                .map_err(crate::zarr::store_adapter::zarr_err_to_tiler_err)?;
+
+            let (sc, off) = sampled.scale_offset.unwrap_or((1.0, 0.0));
+            let chunk = |coord| sampled.chunks.get(&coord).and_then(Option::as_ref);
+            let total_px: usize = centers
+                .iter()
+                .copied()
+                .filter_map(chunk)
+                .map(|b| b.width as usize * b.height as usize)
+                .sum();
             if total_px == 0 {
                 return Ok(Vec::new());
             }
             let stride = total_px.div_ceil(MAX_SKETCH_SAMPLES);
             let mut out = Vec::with_capacity(total_px.min(MAX_SKETCH_SAMPLES));
             let mut counter = 0usize;
-            for b in sampled.blocks.iter().flatten() {
+            let source = |b: &cogzilla_codec::DecodedBand, x: usize, y: usize| {
+                let row_stride = cog::row_stride(b, grid.tile_w as usize);
+                let raw = sample_block_value(&b.data, y * row_stride + x, complex_mode);
+                if b.data.is_complex() || !raw.is_finite() {
+                    raw
+                } else {
+                    apply_unscale_val(raw, unscale, sc, off)
+                }
+            };
+            for (tx, ty) in centers {
+                let Some(b) = chunk((tx, ty)) else { continue };
                 let vw = b.width as usize;
                 let vh = b.height as usize;
-                let row_stride = if tile_w > 0 && vh * tile_w <= b.data.len() {
-                    tile_w
-                } else {
-                    vw
-                };
-                let source = |x, y| {
-                    let raw = sample_block_value(&b.data, y * row_stride + x, complex_mode);
-                    if b.data.is_complex() || !raw.is_finite() {
-                        raw
-                    } else {
-                        apply_unscale_val(raw, unscale, sc, off)
-                    }
-                };
-                // Sampled chunks may be disjoint. Filter each valid rectangle before
-                // decimating so the kernel sees real neighbors, never row padding.
                 let filtered = speckle.map(|alg| {
-                    let plane: Vec<f32> = (0..vh)
-                        .flat_map(|y| (0..vw).map(move |x| source(x, y) as f32))
-                        .collect();
-                    cogzilla_kernel::speckle_filter_unpadded(&plane, vw, vh, alg)
+                    let (xs, ys) = bounds(tx, ty);
+                    filter_sample_chunk(&sampled, (tx, ty), xs, ys, alg, source)
                 });
                 for ly in 0..vh {
                     for lx in 0..vw {
@@ -542,8 +602,8 @@ pub async fn resolve_zarr_rescale(
                             continue;
                         }
                         let val = match &filtered {
-                            Some(plane) => f64::from(plane[ly * vw + lx]),
-                            None => source(lx, ly),
+                            Some(filtered) => filtered(lx, ly),
+                            None => source(b, lx, ly),
                         };
                         if !val.is_finite() {
                             continue;

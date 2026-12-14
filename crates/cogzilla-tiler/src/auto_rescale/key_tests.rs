@@ -247,3 +247,87 @@ async fn zarr_speckle_sketch_matches_rendered_percentiles() {
     }
     assert_eq!(cache.len(), 5);
 }
+
+#[cfg(all(feature = "zarr", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn zarr_speckle_sketch_matches_full_plane_across_chunks() {
+    for (width, height, window, values) in [
+        (2, 2, 3, vec![10.0f32, 30., 10., 30.]),
+        (17, 1, 3, (1..=17).map(|v| v as f32).collect()),
+        (
+            4,
+            3,
+            5,
+            vec![1., 2., f32::NAN, 4., 5., -999., 7., 8., 9., 10., 11., 12.],
+        ),
+    ] {
+        let mut builder = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .array_meta(
+                "sar",
+                &[height, width],
+                &[1, 1],
+                "<f4",
+                &["y", "x"],
+                serde_json::json!(null),
+                serde_json::json!({}),
+            );
+        for (idx, value) in values.iter().enumerate() {
+            let w = width as usize;
+            builder = builder.chunk("sar", &[idx / w, idx % w], value.to_le_bytes().to_vec());
+        }
+        let store = builder.build_memory();
+        let hierarchy = ZarrHierarchy::open(&store).await.unwrap();
+        let var = cogzilla_zarr::select_variable(&hierarchy, None, Some("sar")).unwrap();
+        let cache = AutoRescaleCache::new();
+        let alg = crate::SpeckleAlgorithm::Lee {
+            window,
+            looks: 1.,
+            to_db: false,
+        };
+        let spec = ZarrRenderSpec {
+            alg: Some(ZarrAlg::Speckle(alg)),
+            ..Default::default()
+        };
+        let nodata = Some(-999.);
+        resolve_zarr_rescale(
+            &cache,
+            &store,
+            &hierarchy,
+            &var,
+            None,
+            Some("sar"),
+            None,
+            2.,
+            98.,
+            None,
+            &spec,
+            false,
+            nodata,
+            None,
+            "chunks",
+        )
+        .await
+        .unwrap();
+        let key = zarr_rescale_cache_key(
+            "chunks", None, "sar", None, false, nodata, None, &spec, None,
+        );
+        let masked: Vec<_> = values
+            .into_iter()
+            .map(|v| if v == -999. { f32::NAN } else { v })
+            .collect();
+        let mut filtered =
+            cogzilla_kernel::speckle_filter_unpadded(&masked, width as usize, height as usize, alg);
+        // At the 16-chunk limit, column 15 contributes to its neighbors only.
+        if width == 17 {
+            filtered.remove(15);
+        }
+        let mut expected: Vec<_> = filtered
+            .into_iter()
+            .filter(|v| v.is_finite())
+            .map(f64::from)
+            .collect();
+        expected.sort_by(f64::total_cmp);
+        assert_eq!(*cache.get_cached(&key).unwrap(), expected);
+    }
+}

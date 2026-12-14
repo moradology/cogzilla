@@ -1399,3 +1399,17 @@ fn catalog_search_ranks_antimeridian_hits_before_limiting() {
     });
     std::fs::remove_dir_all(tmp).unwrap();
 }
+
+#[test]
+fn mosaic_query_wraps_longitudes_before_splitting() {
+    let canonical = [-170., -5., -160., 5.];
+    assert_eq!(mosaic_query_boxes(canonical), vec![canonical]);
+    assert_eq!(
+        mosaic_query_boxes([190., -5., 200., 5.]),
+        mosaic_query_boxes(canonical)
+    );
+    assert_eq!(
+        mosaic_query_boxes([170., -5., 200., 5.]),
+        vec![[170., -5., 180., 5.], [-180., -5., -160., 5.]]
+    );
+}

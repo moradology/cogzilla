@@ -262,7 +262,8 @@ pub use cogzilla_catalog::{
 ))]
 pub use cogzilla_catalog::{
     GeoparquetCatalog, GeoparquetOptions, SceneExtent, decoded_column_to_row_values_with_dt,
-    is_geoparquet_catalog_uri, is_geoparquet_path, query_geoparquet_extents,
+    geoparquet::normalize_query_bbox, is_geoparquet_catalog_uri, is_geoparquet_path,
+    query_geoparquet_extents,
 };
 pub use cogzilla_codec::{
     CodecError, compress_brotli, compress_gzip, decode_png_rgba, decompress_gzip_limited,
