@@ -1005,3 +1005,49 @@ async fn iceberg_only_identity_is_an_exact_partition_value() {
         ]
     );
 }
+
+#[tokio::test]
+async fn partition_level_collection_applies_when_parquet_has_no_collection_column() {
+    let store = Arc::new(MemoryByteStore::new());
+    let (pfile, _) =
+        build_custom_stac_geoparquet(&[([0.0, 0.0, 1.5, 1.5], "https://cdn.example/p.tif")]);
+    store.insert("mem://nocol/p.parquet", pfile);
+    let manifest = serde_json::json!({ "partitions": [{
+        "href": "p.parquet",
+        "bbox": [0.0, 0.0, 1.5, 1.5],
+        "collections": ["s2"],
+        "num_rows": 1
+    }]});
+    store.insert(
+        "mem://nocol/manifest.json",
+        serde_json::to_vec(&manifest).unwrap(),
+    );
+    let cat = GeoparquetCatalog::open(
+        Arc::clone(&store),
+        "mem://nocol/manifest.json",
+        GeoparquetOptions {
+            assets: vec!["visual".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    for (want, expected) in [("s2", 1usize), ("other", 0)] {
+        let scenes = cat
+            .query_scenes_wgs84_with_opts(
+                [0.0, 0.0, 2.0, 2.0],
+                None,
+                &CatalogQuery {
+                    collections: vec![want.to_string()],
+                    allow_coverage_pruning: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(scenes.len(), expected, "collection {want}");
+        for s in &scenes {
+            assert_eq!(s.collection.as_deref(), Some("s2"));
+        }
+    }
+}

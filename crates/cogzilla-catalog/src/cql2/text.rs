@@ -369,6 +369,17 @@ impl Parser<'_> {
         out
     }
 
+    /// Left-associative operator chains build a left-deep tree; bound them like nesting.
+    fn chain_step(&self, chain: &mut usize) -> Result<(), CatalogError> {
+        *chain += 1;
+        if self.depth + *chain > MAX_DEPTH {
+            return Err(CatalogError::InvalidCql2(
+                "the filter is nested too deeply".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn expr(&mut self) -> Result<Value, CatalogError> {
         self.nested(|p| p.chain("OR", "or", Self::and))
     }
@@ -484,6 +495,7 @@ impl Parser<'_> {
 
     fn arith(&mut self) -> Result<Value, CatalogError> {
         let mut left = self.term()?;
+        let mut chain = 0usize;
         loop {
             let name = if self.eat("+") {
                 "+"
@@ -492,12 +504,14 @@ impl Parser<'_> {
             } else {
                 return Ok(left);
             };
+            self.chain_step(&mut chain)?;
             left = op(name, vec![left, self.term()?]);
         }
     }
 
     fn term(&mut self) -> Result<Value, CatalogError> {
         let mut left = self.power()?;
+        let mut chain = 0usize;
         loop {
             let name = if self.eat("*") {
                 "*"
@@ -510,13 +524,16 @@ impl Parser<'_> {
             } else {
                 return Ok(left);
             };
+            self.chain_step(&mut chain)?;
             left = op(name, vec![left, self.power()?]);
         }
     }
 
     fn power(&mut self) -> Result<Value, CatalogError> {
         let mut left = self.unary()?;
+        let mut chain = 0usize;
         while self.eat("^") {
+            self.chain_step(&mut chain)?;
             left = op("^", vec![left, self.unary()?]);
         }
         Ok(left)

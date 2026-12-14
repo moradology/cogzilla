@@ -500,11 +500,22 @@ fn split_rings(pts: &[[f64; 2]], ends: &[u32]) -> Result<Vec<Vec<[f64; 2]>>, IoE
     Ok(rings)
 }
 
+/// Total geometry tables parsed per feature; FlatBuffers offsets may alias, so a tiny buffer
+/// could otherwise expand exponentially through `parts`.
+const MAX_GEOMETRY_NODES: usize = 262_144;
+
 fn parse_geometry(
     tbl: FbTable<'_>,
     default_type: GeometryType,
     depth: usize,
+    budget: &mut usize,
 ) -> Result<ZoneGeometry, IoError> {
+    if *budget == 0 {
+        return Err(IoError::InvalidZone(
+            "FlatGeobuf feature exceeds geometry node limit".into(),
+        ));
+    }
+    *budget -= 1;
     if depth > 8 {
         return Err(IoError::InvalidZone(
             "FlatGeobuf nested geometry depth exceeds limit".into(),
@@ -537,7 +548,7 @@ fn parse_geometry(
             if !parts.is_empty() {
                 let mut polys = Vec::with_capacity(parts.len());
                 for pt in parts {
-                    match parse_geometry(pt, GeometryType::Polygon, depth + 1)? {
+                    match parse_geometry(pt, GeometryType::Polygon, depth + 1, budget)? {
                         ZoneGeometry::Polygon(rings) => polys.push(rings),
                         ZoneGeometry::Null => {}
                         _ => {
@@ -557,7 +568,12 @@ fn parse_geometry(
         GeometryType::GeometryCollection => {
             let mut geoms = Vec::with_capacity(parts.len());
             for pt in parts {
-                geoms.push(parse_geometry(pt, GeometryType::Unknown, depth + 1)?);
+                geoms.push(parse_geometry(
+                    pt,
+                    GeometryType::Unknown,
+                    depth + 1,
+                    budget,
+                )?);
             }
             Ok(ZoneGeometry::GeometryCollection(geoms))
         }
@@ -565,7 +581,12 @@ fn parse_geometry(
             if !parts.is_empty() {
                 let mut geoms = Vec::with_capacity(parts.len());
                 for pt in parts {
-                    geoms.push(parse_geometry(pt, GeometryType::Unknown, depth + 1)?);
+                    geoms.push(parse_geometry(
+                        pt,
+                        GeometryType::Unknown,
+                        depth + 1,
+                        budget,
+                    )?);
                 }
                 Ok(ZoneGeometry::GeometryCollection(geoms))
             } else if !ends.is_empty() || pts.len() >= 3 {
@@ -585,8 +606,9 @@ fn parse_feature_bytes(
     id_field: Option<&str>,
 ) -> Result<ZoneFeature, IoError> {
     let tbl = FbTable::root(feat_buf).map_err(fb_to_io)?;
+    let mut budget = MAX_GEOMETRY_NODES;
     let geom = match tbl.get_table(0).map_err(fb_to_io)? {
-        Some(gt) => parse_geometry(gt, header.geometry_type, 0)?,
+        Some(gt) => parse_geometry(gt, header.geometry_type, 0, &mut budget)?,
         None => ZoneGeometry::Null,
     };
     let feat_cols_tbls = tbl.get_table_vec(2).map_err(fb_to_io)?;
@@ -1823,6 +1845,24 @@ mod tests;
 mod overflow_regression_tests {
     //! Regression tests for #2830: unchecked arithmetic on untrusted FlatGeobuf fields.
     use super::*;
+    use cogzilla_raster::flatbuffers::{FbBuilder, FbField};
+
+    #[test]
+    fn aliased_geometry_collection_parts_hit_node_budget() {
+        let mut b = FbBuilder::new();
+        let ty = FbField::U8(GeometryType::GeometryCollection as u8);
+        let mut cur = b.push_table(8, &[(6, ty)]);
+        // 8 nested levels, each aliasing the previous table 16 times: 16^8 parses unbounded.
+        for _ in 0..8 {
+            let vec = b.push_offset_vec(&[cur; 16]);
+            cur = b.push_table(8, &[(6, ty), (7, FbField::Offset(vec))]);
+        }
+        let buf = b.finish(cur);
+        let tbl = FbTable::root(&buf).unwrap();
+        let mut budget = MAX_GEOMETRY_NODES;
+        let err = parse_geometry(tbl, GeometryType::Unknown, 0, &mut budget).unwrap_err();
+        assert!(err.to_string().contains("node limit"), "{err}");
+    }
 
     #[test]
     fn checked_slice_rejects_overflowing_and_huge_lengths() {

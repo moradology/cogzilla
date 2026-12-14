@@ -72,7 +72,7 @@ pub(super) fn check_child_uri_allowed(
 }
 
 pub(super) fn uri_is_remote(uri: &str) -> bool {
-    !is_local_or_non_remote_uri(uri) && !uri.starts_with("file://") && !uri.starts_with('/')
+    cogzilla_io::is_remote_uri(uri)
 }
 
 pub(super) fn resolve_child_uri(base_uri: &str, child: &str) -> String {

@@ -81,6 +81,11 @@ fn uri_is_remote_and_resolve_child_uri_edge_cases() {
     assert!(uri_is_remote("s3://bucket/prefix/cat.parquet"));
     assert!(uri_is_remote("gs://bucket/cat.parquet"));
     assert!(!uri_is_remote("/local/cat.parquet"));
+    assert!(uri_is_remote("/vsicurl/https://cdn.example/cat.parquet"));
+    assert!(uri_is_remote("/vsis3/bucket/cat.parquet"));
+    assert!(uri_is_remote("/vsigs/bucket/cat.parquet"));
+    assert!(uri_is_remote("/vsiaz/container/cat.parquet"));
+    assert!(check_child_uri_allowed(uri_is_remote("/vsis3/b/cat.parquet"), "/etc/passwd").is_err());
     assert!(!uri_is_remote("file:///local/cat.parquet"));
     assert!(!uri_is_remote("relative/cat.parquet"));
 
