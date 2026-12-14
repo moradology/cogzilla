@@ -41,6 +41,8 @@ pub struct TemporalComposite {
 /// Request options for temporal window raster compositing.
 #[derive(Debug, Clone)]
 pub struct TemporalRasterOpts<'a> {
+    /// Skip recoverable scene failures during reference selection and compositing.
+    pub tolerate_asset_failure: bool,
     pub expr_raw: &'a str,
     pub bidx: &'a [u16],
     pub assets: &'a [String],
@@ -543,6 +545,7 @@ pub(crate) struct TemporalRasterWindow<'a> {
 }
 
 pub(crate) struct TemporalRasterSpec<'a> {
+    pub(crate) tolerate_asset_failure: bool,
     pub(crate) expr_raw: &'a str,
     pub(crate) quality_expr: Option<&'a str>,
     pub(crate) bidx: &'a [u16],
@@ -607,7 +610,12 @@ pub(crate) async fn composite_temporal_raster_core<S: CogBlockStore>(
                 {
                     Ok(c) => cogs.push(c),
                     Err(e) => {
-                        tracker.record_open_error(std::slice::from_ref(h), e, true, false)?;
+                        tracker.record_open_error(
+                            std::slice::from_ref(h),
+                            e,
+                            spec.tolerate_asset_failure,
+                            false,
+                        )?;
                         continue 'scene;
                     }
                 }
@@ -687,8 +695,11 @@ pub(crate) async fn composite_temporal_raster_core<S: CogBlockStore>(
                     },
                 )
                 .await;
-                let Some(raw) =
-                    tracker.observe_render(rendered, std::slice::from_ref(href), true)?
+                let Some(raw) = tracker.observe_render(
+                    rendered,
+                    std::slice::from_ref(href),
+                    spec.tolerate_asset_failure,
+                )?
                 else {
                     tracker.rendered_any = prev_rendered;
                     continue 'scene;
@@ -786,6 +797,7 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
         })
         .collect();
     let spec = TemporalRasterSpec {
+        tolerate_asset_failure: opts.tolerate_asset_failure,
         expr_raw: opts.expr_raw,
         quality_expr: opts.quality_expr,
         bidx: opts.bidx,
@@ -836,13 +848,16 @@ async fn composite_temporal_for_bbox<S: CogBlockStore>(
         opts.assets,
     )
     .await?;
+    let empty_err = || TilerError::NotFound("no matching scenes in temporal windows".into());
     let (out_w, out_h) = if max_size == 0 {
+        let (mode, epochs) = inspect_temporal_window_expr(opts.expr_raw, windows.len())?;
+        check_windows_availability(&window_urls, &epochs, mode, empty_err)?;
         let cog = crate::mosaic::engine::stats_reference_cog(
             ctx,
             window_urls
                 .iter()
                 .flat_map(|urls| urls.iter().take(64).map(String::as_str)),
-            true,
+            opts.tolerate_asset_failure,
         )
         .await?;
         crate::plan::dims::resolve_bbox_query_dims_with_ortho(
@@ -870,7 +885,7 @@ async fn composite_temporal_for_bbox<S: CogBlockStore>(
         out_w,
         out_h,
         None,
-        || TilerError::NotFound("no matching scenes in temporal windows".into()),
+        empty_err,
         resolve_resample_for_cog,
         apply_unscale_for_cog,
     )

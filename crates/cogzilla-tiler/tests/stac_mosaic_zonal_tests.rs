@@ -894,6 +894,11 @@ async fn issue_3015_mosaic_and_polygon_native_grid() {
         "type":"Polygon","coordinates":[[[15.,45.],[15.05,45.],[15.05,45.1],[15.,45.1],[15.,45.]]]
     }))
     .unwrap();
+    let mosaic_stats =
+        compute_dataset_polygon_stats(&mosaic, &poly, bbox, 0, &ReadOpts::default(), &opts.stats)
+            .await
+            .unwrap();
+    assert!((mosaic_stats["b1"]["count"].as_f64().unwrap() - 32.).abs() < 1e-6);
     let stats =
         compute_dataset_polygon_stats(&reader, &poly, bbox, 0, &ReadOpts::default(), &opts.stats)
             .await

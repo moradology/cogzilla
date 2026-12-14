@@ -122,6 +122,7 @@ fn make_const_wgs84_cog(
 
 fn make_default_opts<'a>(expr_raw: &'a str) -> TemporalRasterOpts<'a> {
     TemporalRasterOpts {
+        tolerate_asset_failure: true,
         expr_raw,
         bidx: &[],
         assets: &[],
@@ -889,6 +890,55 @@ async fn composite_temporal_windows_raster_validation_and_error_handling() {
         .await
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn issue_3015_temporal_native_window_errors_and_tolerance() {
+    let bbox = [-10.0, 40.0, -9.0, 41.0];
+    let store = MemoryByteStore::new();
+    let good = "mem://bitemp/good.tif";
+    store.insert(good, make_const_wgs84_cog(8, 8, bbox, &[25.0], None));
+    let ctx = TilerContext::new(store, 16 * 1024 * 1024);
+    let windows = [
+        make_window("2024-02", Selection::First),
+        make_window("2024-08", Selection::First),
+    ];
+    let query = async |catalog: &TemporalTestCatalog, tolerate| {
+        let mut opts = make_default_opts("t2_b1 - t1_b1");
+        opts.tolerate_asset_failure = tolerate;
+        composite_temporal_for_bbox(
+            &ctx,
+            catalog,
+            &windows,
+            &opts,
+            bbox,
+            0,
+            None,
+            None,
+            |_| ResampleMode::Nearest,
+            |_, _| {},
+        )
+        .await
+    };
+    let empty = TemporalTestCatalog::new(vec![]);
+    assert!(matches!(query(&empty, false).await,
+        Err(TilerError::NotFound(msg)) if msg == "no matching scenes in temporal windows"));
+    let scene = |uri: &str, date: &str| TimedScene {
+        uri: uri.into(),
+        bbox_3857: wgs84_bbox_to_3857(bbox),
+        ts_ns: ts_ns(date),
+    };
+    let catalog = TemporalTestCatalog::new(vec![
+        scene("mem://bitemp/missing.tif", "2024-02-01T00:00:00Z"),
+        scene(good, "2024-02-02T00:00:00Z"),
+        scene(good, "2024-08-01T00:00:00Z"),
+    ]);
+    assert!(matches!(
+        query(&catalog, false).await,
+        Err(TilerError::Io(_))
+    ));
+    let (_, w, h) = query(&catalog, true).await.unwrap();
+    assert_eq!((w, h), (8, 8));
 }
 
 #[tokio::test]

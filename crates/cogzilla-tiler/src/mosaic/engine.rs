@@ -33,7 +33,7 @@ pub const MAX_MOSAIC_SCENES_PER_TILE: usize = 64;
 
 /// Catalogs have bounds but no single pixel grid. Use the first usable source,
 /// preserving lazy scene opening and the caller's failure policy.
-#[cfg(feature = "zonal")]
+#[cfg(feature = "polygon-stats")]
 pub(crate) async fn stats_reference_cog<'a, S: CogBlockStore>(
     ctx: &TilerContext<S>,
     uris: impl Iterator<Item = &'a str>,

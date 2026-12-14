@@ -211,7 +211,7 @@ async fn fanout_stac_point_queries_preserves_order_and_footprint_modes() {
             NativeStacAsset::Cog(cog_a.clone()),
             NativeStacAsset::Cog(cog_b.clone()),
         ],
-        (0.25, 0.5),
+        (25000., 50000.),
         (0.25, 0.5),
         false,
         None,
@@ -222,8 +222,13 @@ async fn fanout_stac_point_queries_preserves_order_and_footprint_modes() {
     .unwrap();
     assert_eq!(single[0], union_res[0]);
     assert_eq!(
-        single[1].as_ref().unwrap()["values"],
-        serde_json::json!([null])
+        single[1].as_ref().unwrap(),
+        &serde_json::json!({
+            "coordinates": [0.25, 0.5],
+            "values": [null],
+            "band_names": ["b1"],
+            "band_descriptions": ["b1"],
+        })
     );
 
     // Intersection fails on partial miss

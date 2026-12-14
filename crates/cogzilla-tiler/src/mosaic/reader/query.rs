@@ -159,27 +159,9 @@ pub(super) async fn stats_query_geobox_and_opts<S: CogBlockStore, C: SceneCatalo
     opts: &DatasetStatsOpts,
 ) -> Result<(GeoBox, ReadOpts), TilerError> {
     let (w, h) = if opts.max_size == 0 {
-        let probe = GeoBox::from_bbox(bounds, CrsModel::WGS84, 1, 1)?;
-        let (scenes, _) = reader.catalog_scene_hrefs(&probe, false).await?;
-        let cog = crate::mosaic::engine::stats_reference_cog(
-            &reader.ctx,
-            scenes
-                .iter()
-                .filter_map(|scene| scene.first().map(|uri| uri.as_ref())),
-            reader.query.tolerate_asset_failure,
-        )
-        .await?;
-        crate::plan::dims::resolve_bbox_query_dims_with_ortho(
-            &reader.ctx,
-            &cog,
-            &CrsModel::WGS84,
-            bounds,
-            bounds,
-            0,
-            opts.stats.width,
-            opts.stats.height,
-            &opts.ortho,
-        )
+        reader
+            .native_stats_dims(bounds, opts.stats.width, opts.stats.height, &opts.ortho)
+            .await?
     } else {
         let dim = opts.max_size.clamp(16, 1024);
         (dim, dim)

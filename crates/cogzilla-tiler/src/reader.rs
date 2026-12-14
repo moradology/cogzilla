@@ -53,6 +53,32 @@ pub trait DatasetReader: MaybeSend + MaybeSync {
     /// Required (no default) so a wrapper cannot silently drop a delegate's error reporting.
     fn try_info(&self) -> Result<DatasetInfo, TilerError>;
 
+    /// Resolve a native WGS84 statistics window, allowing catalogs to select a reference scene.
+    #[cfg(feature = "polygon-stats")]
+    fn native_stats_dims(
+        &self,
+        bounds: [f64; 4],
+        width: Option<u32>,
+        height: Option<u32>,
+        _ortho: &crate::ortho::OrthoOptions,
+    ) -> impl std::future::Future<Output = Result<(u32, u32), TilerError>> + cogzilla_io::MaybeSend
+    {
+        async move {
+            let info = self.try_info()?;
+            let (w, h) = if info.width == 0 || info.height == 0 {
+                crate::plan::dims::aspect_preserving_dims(bounds, 4096)
+            } else {
+                crate::plan::dims::native_window_dims(
+                    bounds,
+                    info.bounds_wgs84,
+                    info.width,
+                    info.height,
+                )
+            };
+            Ok(crate::plan::dims::resolve_query_dims(w, h, width, height))
+        }
+    }
+
     /// Read a typed `(C, H, W)` [`RasterBuffer`] aligned to `geobox`.
     fn read(
         &self,

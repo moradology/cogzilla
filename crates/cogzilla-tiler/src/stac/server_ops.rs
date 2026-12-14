@@ -138,8 +138,13 @@ pub async fn fanout_stac_point_queries<S: CogBlockStore>(
     if tolerate_not_found.is_none() {
         for (entry, count) in ordered.iter_mut().zip(counts) {
             entry.get_or_insert_with(|| {
-                json!({"coordinates":[x,y],"values":vec![Value::Null;count],
-                "band_names": (1..=count).map(|b| format!("b{b}")).collect::<Vec<_>>() })
+                let names: Vec<_> = (1..=count).map(|b| format!("b{b}")).collect();
+                json!({
+                    "coordinates": [lon, lat],
+                    "values": vec![Value::Null; count],
+                    "band_names": names,
+                    "band_descriptions": names,
+                })
             });
         }
     }
