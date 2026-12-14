@@ -978,7 +978,7 @@ async fn header_forwarding_accept_if_none_match_cache_control_and_proxy_trust() 
     // 5. Untrusted engine ignores x-forwarded-* headers
     let forged_req = lambda_http::http::Request::builder()
         .method("GET")
-        .uri("http://origin.local/?f=json")
+        .uri("/?f=json")
         .header("host", "origin.local")
         .header("x-forwarded-host", "evil.example.com")
         .header("x-forwarded-proto", "https")
@@ -1084,71 +1084,77 @@ async fn alb_multi_value_scheme_and_query() {
     }
 }
 
+async fn serialized_len(response: &Response<Body>, origin: &RequestOrigin) -> usize {
+    let envelope = transform(origin.clone(), response.clone()).await.unwrap();
+    serde_json::to_vec(&envelope).unwrap().len()
+}
+
+async fn guarded(response: Response<Body>, origin: RequestOrigin) -> serde_json::Value {
+    serde_json::to_value(guard_response(response, origin).await.unwrap()).unwrap()
+}
+
 #[tokio::test]
-async fn text_decision_matches_lambda_http() {
-    use lambda_http::IntoResponse;
-    for ct in [
-        None,
-        Some("text/plain"),
-        Some("application/json; charset=utf-8"),
-        Some("application/javascript"),
-        Some("application/xml"),
-        Some("application/yaml"),
-        Some("image/svg+xml"),
-        Some("application/problem+json; charset=utf-8"),
-        Some("application/x+yaml"),
-        Some("image/png"),
-        Some("application/octet-stream"),
+async fn alb_accepts_newline_heavy_text() {
+    let response = Response::builder()
+        .header("content-type", "text/plain")
+        .body(Body::Text("\n".repeat(200_000)))
+        .unwrap();
+    assert!(serialized_len(&response, &RequestOrigin::Alb).await < 1_048_576);
+    let result = guarded(response, RequestOrigin::Alb).await;
+    assert_eq!(result["statusCode"], 200);
+    assert_eq!(result["body"], "\n".repeat(200_000));
+}
+
+#[tokio::test]
+async fn envelope_limits_include_headers_and_encoded_body() {
+    for (origin, limit) in [
+        (RequestOrigin::Alb, 1_048_576),
+        (RequestOrigin::ApiGatewayV1, 6_291_456),
+        (RequestOrigin::ApiGatewayV2, 6_291_456),
     ] {
-        for encoding in [None, Some("gzip")] {
-            let mut response = Response::new(Body::Text("abc".into()));
-            if let Some(ct) = ct {
-                response
-                    .headers_mut()
-                    .insert("content-type", ct.parse().unwrap());
-            }
-            if let Some(enc) = encoding {
-                response
-                    .headers_mut()
-                    .insert("content-encoding", enc.parse().unwrap());
-            }
-            let text = lambda_http_sends_text(response.headers());
+        let text = |n| {
+            Response::builder()
+                .header("content-type", "text/plain")
+                .header("x-escaped", "\"\\".repeat(1024))
+                .header("x-escaped", "second\\\"")
+                .body(Body::Text(format!(
+                    "{}\"\\\x01\n\t\r\x08\x0c",
+                    "x".repeat(n)
+                )))
+                .unwrap()
+        };
+        let binary = |n| {
+            Response::builder()
+                .header("content-type", "image/png")
+                .body(Body::Binary(vec![0; n]))
+                .unwrap()
+        };
+        let text_room = limit - serialized_len(&text(0), &origin).await;
+        // Three binary bytes occupy one base64 quartet.
+        let binary_room = 3 + (limit - serialized_len(&binary(3), &origin).await) / 4 * 3;
+        for extra in [0, 1] {
+            let expected = if extra == 0 { 200 } else { 413 };
+            let response = text(text_room + extra);
+            assert_eq!(serialized_len(&response, &origin).await, limit + extra);
             assert_eq!(
-                text,
-                matches!(response.into_response().await.body(), Body::Text(_)),
-                "{ct:?} {encoding:?}"
+                guarded(response, origin.clone()).await["statusCode"],
+                expected
+            );
+            let response = binary(binary_room + extra);
+            assert_eq!(
+                serialized_len(&response, &origin).await <= limit,
+                extra == 0
+            );
+            assert_eq!(
+                guarded(response, origin.clone()).await["statusCode"],
+                expected
             );
         }
     }
 }
 
-#[test]
-fn envelope_limits_include_headers_and_encoded_body() {
-    for (alb, limit, copies) in [(true, 1_048_576, 2), (false, 6_291_456, 1)] {
-        for extra in [0, 1] {
-            let expected = if extra == 0 { 200 } else { 413 };
-            // 29 bytes for content-type plus 11 for pad, aligned to a base64 quartet.
-            let n = (limit - 512 - copies * 40) / 4 * 3 + extra;
-            let binary = Response::builder()
-                .header("content-type", "image/png")
-                .header("pad", "")
-                .body(Body::Binary(vec![0; n]))
-                .unwrap();
-            assert_eq!(guard_response(binary, alb).unwrap().status(), expected);
-
-            // The quote, backslash and control byte contribute ten encoded bytes.
-            let n = limit - 512 - copies * 30 - 10 + extra;
-            let text = Response::builder()
-                .header("content-type", "text/plain")
-                .body(Body::Text(format!("{}\"\\\x01", "x".repeat(n))))
-                .unwrap();
-            assert_eq!(guard_response(text, alb).unwrap().status(), expected);
-        }
-    }
-}
-
-#[test]
-fn gzip_json_counts_as_base64_and_413_retains_cors_only() {
+#[tokio::test]
+async fn gzip_json_counts_as_base64_and_413_retains_cors_only() {
     let response = Response::builder()
         .header("content-type", "application/json")
         .header("content-encoding", "gzip")
@@ -1157,17 +1163,15 @@ fn gzip_json_counts_as_base64_and_413_retains_cors_only() {
         .header("vary", "Origin")
         .body(Body::Binary(vec![b'a'; 800_000]))
         .unwrap();
-    let error = guard_response(response, true).unwrap();
-    assert_eq!(error.status(), 413);
-    assert_eq!(error.headers().len(), 4);
-    assert_eq!(error.headers()["content-type"], "application/json");
-    assert_eq!(error.headers()["cache-control"], "no-store");
-    assert_eq!(error.headers()["access-control-allow-origin"], "*");
-    assert_eq!(error.headers()["vary"], "Origin");
-    assert!(
-        serde_json::from_slice::<serde_json::Value>(error.body().as_ref()).unwrap()["detail"]
-            .is_string()
-    );
+    let error = guarded(response, RequestOrigin::Alb).await;
+    assert_eq!(error["statusCode"], 413);
+    let headers = &error["headers"];
+    assert_eq!(headers.as_object().unwrap().len(), 4);
+    assert_eq!(headers["content-type"], "application/json");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(headers["access-control-allow-origin"], "*");
+    assert_eq!(headers["vary"], "Origin");
+    assert!(serde_json::from_str::<serde_json::Value>(error["body"].as_str().unwrap()).unwrap()["detail"].is_string());
 }
 
 #[tokio::test]
@@ -1185,8 +1189,8 @@ async fn malformed_event_returns_json_bad_request() {
     );
 }
 
-#[test]
-fn head_and_304_count_only_the_transmitted_body() {
+#[tokio::test]
+async fn head_and_304_count_only_the_transmitted_body() {
     for status in [200, 304] {
         let response = Response::builder()
             .status(status)
@@ -1194,9 +1198,9 @@ fn head_and_304_count_only_the_transmitted_body() {
             .header("etag", "original")
             .body(Body::Empty)
             .unwrap();
-        let guarded = guard_response(response, true).unwrap();
-        assert_eq!(guarded.status(), status);
-        assert_eq!(guarded.headers()["etag"], "original");
-        assert_eq!(guarded.body(), &Body::Empty);
+        let result = guarded(response, RequestOrigin::Alb).await;
+        assert_eq!(result["statusCode"], status);
+        assert_eq!(result["headers"]["etag"], "original");
+        assert_eq!(result["body"], "");
     }
 }

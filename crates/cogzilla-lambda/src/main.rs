@@ -10,7 +10,7 @@ use lambda_http::{
     aws_lambda_events::query_map::QueryMap,
     http::{self, HeaderMap, Uri},
     lambda_runtime,
-    request::{LambdaRequest, RequestContext},
+    request::{LambdaRequest, RequestContext, RequestOrigin},
     service_fn,
 };
 use url::Url;
@@ -252,7 +252,10 @@ fn apply_stage_routing(event: Request) -> (lambda_http::http::request::Parts, Bo
         }
     }
     // ALB multi-value headers are merged only after lambda_http builds the URI.
-    if parts.uri.scheme().is_none()
+    if matches!(
+        parts.extensions.get::<RequestContext>(),
+        Some(RequestContext::Alb(_))
+    ) && parts.uri.scheme().is_none()
         && let Some(host) = parts.headers.get("host").and_then(|v| v.to_str().ok())
     {
         let proto = parts
@@ -275,59 +278,43 @@ fn apply_stage_routing(event: Request) -> (lambda_http::http::request::Parts, Bo
     (parts, body)
 }
 
-/// Keep in sync with lambda_http 0.14.0's ConvertBody, which reclassifies
-/// even Body::Text and Body::Binary based on the response headers.
-fn lambda_http_sends_text(headers: &HeaderMap) -> bool {
-    if headers.contains_key("content-encoding") {
-        return false;
-    }
-    let Some(ct) = headers.get("content-type") else {
-        return true;
-    };
-    let ct = ct.to_str().unwrap_or_default();
-    let mime = ct.trim().split(';').next().unwrap_or_default();
-    [
-        "text",
-        "application/json",
-        "application/javascript",
-        "application/xml",
-        "application/yaml",
-    ]
-    .iter()
-    .any(|p| ct.starts_with(p))
-        || ["+xml", "+yaml", "+json"].iter().any(|s| mime.ends_with(s))
-        || headers
-            .get("x-lambda-http-content-encoding")
-            .is_some_and(|v| v == "text")
+// lambda_http exposes its serialized envelope type through this future's output.
+type EnvelopeFuture = TransformResponse<'static, Response<Body>, Error>;
+
+fn transform(origin: RequestOrigin, response: Response<Body>) -> EnvelopeFuture {
+    TransformResponse::Request(origin, Box::pin(std::future::ready(Ok(response))))
 }
 
-fn guard_response(response: Response<Body>, is_alb: bool) -> Result<Response<Body>, Error> {
-    let headers = response.headers();
-    let bytes = response.body().as_ref();
-    let encoded_len = if lambda_http_sends_text(headers) {
-        bytes
-            .iter()
-            .map(|b| match b {
-                b'"' | b'\\' => 2,
-                0..=0x1f => 6,
-                _ => 1,
-            })
-            .sum::<usize>()
+#[derive(Default)]
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn guard_response(
+    response: Response<Body>,
+    origin: RequestOrigin,
+) -> <EnvelopeFuture as Future>::Output {
+    let limit = if matches!(origin, RequestOrigin::Alb) {
+        1_048_576
     } else {
-        4 * bytes.len().div_ceil(3)
+        6_291_456
     };
-    // ALB emits both headers and multiValueHeaders.
-    let (limit, copies) = if is_alb {
-        (1_048_576, 2)
-    } else {
-        (6_291_456, 1)
-    };
-    let header_len: usize = headers
-        .iter()
-        .map(|(k, v)| k.as_str().len() + v.len() + 8)
-        .sum();
-    if encoded_len + copies * header_len + 512 <= limit {
-        return Ok(response);
+    let headers = response.headers().clone();
+    let envelope = transform(origin.clone(), response).await?;
+    // Count the exact wire representation without buffering a second copy.
+    let mut size = ByteCount::default();
+    serde_json::to_writer(&mut size, &envelope)?;
+    if size.0 <= limit {
+        return Ok(envelope);
     }
     let mut error = Response::builder()
         .status(413)
@@ -336,12 +323,12 @@ fn guard_response(response: Response<Body>, is_alb: bool) -> Result<Response<Bod
         .body(Body::Text(
             r#"{"detail":"Response exceeds the Lambda payload limit"}"#.into(),
         ))?;
-    for (name, value) in headers {
+    for (name, value) in &headers {
         if name == "vary" || name.as_str().starts_with("access-control-") {
             error.headers_mut().append(name, value.clone());
         }
     }
-    Ok(error)
+    transform(origin, error).await
 }
 
 /// Core AWS Lambda HTTP handler: translates `lambda_http::Request` into `cogzilla-api`'s
@@ -349,10 +336,6 @@ fn guard_response(response: Response<Body>, is_alb: bool) -> Result<Response<Bod
 /// (automatic `isBase64Encoded: true` for Function URLs, API Gateway v1/v2, and ALB).
 async fn lambda_handler(engine: Arc<TileEngine>, event: Request) -> Result<Response<Body>, Error> {
     let (parts, body) = apply_stage_routing(event);
-    let is_alb = matches!(
-        parts.extensions.get::<RequestContext>(),
-        Some(RequestContext::Alb(_))
-    );
     let req_bytes = match body {
         Body::Empty => Bytes::new(),
         Body::Text(s) => Bytes::from(s),
@@ -379,7 +362,7 @@ async fn lambda_handler(engine: Arc<TileEngine>, event: Request) -> Result<Respo
         }
     };
 
-    guard_response(Response::from_parts(rparts, out_body), is_alb)
+    Ok(Response::from_parts(rparts, out_body))
 }
 
 async fn handle_event(
@@ -417,10 +400,11 @@ async fn main() -> Result<(), Error> {
     );
 
     lambda_runtime::run(service_fn(move |ev: LambdaEvent<LambdaRequest>| {
-        TransformResponse::Request(
-            ev.payload.request_origin(),
-            Box::pin(handle_event(engine.clone(), ev)),
-        )
+        let engine = engine.clone();
+        async move {
+            let origin = ev.payload.request_origin();
+            guard_response(handle_event(engine, ev).await?, origin).await
+        }
     }))
     .await
 }
