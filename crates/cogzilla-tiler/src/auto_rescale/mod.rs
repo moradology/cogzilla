@@ -475,6 +475,47 @@ pub async fn resolve_zarr_rescale(
     complex_mode: Option<cogzilla_raster::ComplexMode>,
     validator: &str,
 ) -> Result<(f32, f32, String), ZarrError> {
+    resolve_zarr_rescale_with_caps(
+        cache,
+        store,
+        hierarchy,
+        sel_var,
+        group_path,
+        variable,
+        band_idx,
+        p_lo,
+        p_hi,
+        expression,
+        spec,
+        unscale,
+        nodata,
+        complex_mode,
+        validator,
+        ZarrCaps::from_env(),
+    )
+    .await
+}
+
+#[cfg(feature = "zarr")]
+#[allow(clippy::too_many_arguments)]
+async fn resolve_zarr_rescale_with_caps(
+    cache: &AutoRescaleCache,
+    store: &dyn ZarrStore,
+    hierarchy: &ZarrHierarchy,
+    sel_var: &SelectedVariable<'_>,
+    group_path: Option<&str>,
+    variable: Option<&str>,
+    band_idx: Option<u64>,
+    p_lo: f64,
+    p_hi: f64,
+    expression: Option<&str>,
+    spec: &ZarrRenderSpec,
+    unscale: bool,
+    nodata: Option<f64>,
+    complex_mode: Option<cogzilla_raster::ComplexMode>,
+    validator: &str,
+    caps: ZarrCaps,
+) -> Result<(f32, f32, String), ZarrError> {
     if matches!(
         spec.alg,
         Some(ZarrAlg::DemStencil { .. } | ZarrAlg::ShadedRelief { .. } | ZarrAlg::TerrainRgb(_))
@@ -514,7 +555,6 @@ pub async fn resolve_zarr_rescale(
         complex_mode,
     );
 
-    let caps = ZarrCaps::from_env();
     let sample_prefix = target_var.store_prefix.clone();
     let sample_meta = target_var.meta.clone();
 
@@ -538,97 +578,119 @@ pub async fn resolve_zarr_rescale(
                     .min(grid.ifd_h);
                 (x.saturating_sub(pad)..right, y.saturating_sub(pad)..bottom)
             };
-            // Fetch shared halo chunks once, including neighbors omitted by the stride.
-            let mut coords = Vec::new();
-            for &(tx, ty) in &centers {
-                let (xs, ys) = bounds(tx, ty);
-                for cy in ys.start / grid.tile_h..ys.end.div_ceil(grid.tile_h) {
-                    for cx in xs.start / grid.tile_w..xs.end.div_ceil(grid.tile_w) {
-                        coords.push((cx, cy));
-                    }
-                }
-            }
-            coords.sort_unstable();
-            coords.dedup();
-            let sampled = SparseChunksRequest::new(&sample_prefix, &sample_meta, &coords)
-                .with_band(band_idx)
-                .with_nodata_override(crate::zarr::effective_zarr_nodata(
-                    sample_meta.dtype,
-                    nodata,
-                ))
-                .with_concurrency(16)
-                .with_caps(caps)
-                .with_probe(cancel_probe)
-                .read_sparse_chunks(store)
-                .await
-                .map_err(crate::zarr::store_adapter::zarr_err_to_tiler_err)?;
-
-            let (sc, off) = sampled.scale_offset.unwrap_or((1.0, 0.0));
-            let chunk = |coord| sampled.chunks.get(&coord).and_then(Option::as_ref);
-            let total_px: usize = centers
+            let read = async |coords: &[(u32, u32)]| {
+                SparseChunksRequest::new(&sample_prefix, &sample_meta, coords)
+                    .with_band(band_idx)
+                    .with_nodata_override(crate::zarr::effective_zarr_nodata(
+                        sample_meta.dtype,
+                        nodata,
+                    ))
+                    .with_concurrency(16)
+                    .with_caps(caps)
+                    .with_probe(cancel_probe.clone())
+                    .read_sparse_chunks(store)
+                    .await
+            };
+            // Keep a single sketch stride across requests. Count only center pixels,
+            // including clipped edges, before decoding any halos.
+            let total_px = centers
                 .iter()
-                .copied()
-                .filter_map(chunk)
-                .map(|b| b.width as usize * b.height as usize)
-                .sum();
-            if total_px == 0 {
-                return Ok(Vec::new());
-            }
-            let stride = total_px.div_ceil(MAX_SKETCH_SAMPLES);
+                .map(|&(tx, ty)| {
+                    let (w, h) = grid.valid_chunk_dims(tx, ty);
+                    (w as usize).saturating_mul(h as usize)
+                })
+                .fold(0usize, usize::saturating_add);
             let mut out = Vec::with_capacity(total_px.min(MAX_SKETCH_SAMPLES));
             let mut counter = 0usize;
-            let source = |b: &cogzilla_codec::DecodedBand, x: usize, y: usize| {
-                let row_stride = cog::row_stride(b, grid.tile_w as usize);
-                let raw = sample_block_value(&b.data, y * row_stride + x, complex_mode);
-                if b.data.is_complex() || !raw.is_finite() {
-                    raw
-                } else {
-                    apply_unscale_val(raw, unscale, sc, off)
-                }
+            let batch_size = if speckle.is_some() {
+                1
+            } else {
+                MAX_SAMPLE_BLOCKS
             };
-            for (tx, ty) in centers {
-                let Some(b) = chunk((tx, ty)) else { continue };
-                let vw = b.width as usize;
-                let vh = b.height as usize;
-                let filtered = speckle.map(|alg| {
+            for batch in centers.chunks(batch_size) {
+                let mut coords = Vec::new();
+                if speckle.is_some() {
+                    let (tx, ty) = batch[0];
                     let (xs, ys) = bounds(tx, ty);
-                    filter_sample_chunk(&sampled, (tx, ty), xs, ys, alg, source)
-                });
-                for ly in 0..vh {
-                    for lx in 0..vw {
-                        let idx = counter;
-                        counter += 1;
-                        if !idx.is_multiple_of(stride) {
-                            continue;
+                    for cy in ys.start / grid.tile_h..ys.end.div_ceil(grid.tile_h) {
+                        for cx in xs.start / grid.tile_w..xs.end.div_ceil(grid.tile_w) {
+                            coords.push((cx, cy));
                         }
-                        let val = match &filtered {
-                            Some(filtered) => filtered(lx, ly),
-                            None => source(b, lx, ly),
-                        };
-                        if !val.is_finite() {
-                            continue;
-                        }
-                        let mut final_v = if let Some(prog) = &spec.expr {
-                            f64::from(prog.eval(&[val as f32]))
-                        } else {
-                            val
-                        };
-                        if final_v.is_finite() {
-                            final_v = match spec.alg {
-                                Some(ZarrAlg::Ceil) => final_v.ceil(),
-                                Some(ZarrAlg::Floor) => final_v.floor(),
-                                Some(ZarrAlg::Bitonal { threshold }) => {
-                                    if final_v > f64::from(threshold) {
-                                        255.0
-                                    } else {
-                                        0.0
-                                    }
-                                }
-                                _ => final_v,
+                    }
+                }
+                let sampled = match read(if coords.is_empty() { batch } else { &coords }).await {
+                    // Let the reader account for promoted dtypes and sharded chunks.
+                    // Missing neighbors remain masked in the filter plane.
+                    Err(ZarrError::CapExceeded { .. }) if coords.len() > 1 => read(batch).await,
+                    result => result,
+                }
+                .map_err(crate::zarr::store_adapter::zarr_err_to_tiler_err)?;
+                let (sc, off) = sampled.scale_offset.unwrap_or((1.0, 0.0));
+                let chunk = |coord| sampled.chunks.get(&coord).and_then(Option::as_ref);
+                let pixels = if speckle.is_some() {
+                    total_px
+                } else {
+                    batch
+                        .iter()
+                        .copied()
+                        .filter_map(chunk)
+                        .map(|b| b.width as usize * b.height as usize)
+                        .sum()
+                };
+                let stride = pixels.div_ceil(MAX_SKETCH_SAMPLES).max(1);
+                let source = |b: &cogzilla_codec::DecodedBand, x: usize, y: usize| {
+                    let row_stride = cog::row_stride(b, grid.tile_w as usize);
+                    let raw = sample_block_value(&b.data, y * row_stride + x, complex_mode);
+                    if b.data.is_complex() || !raw.is_finite() {
+                        raw
+                    } else {
+                        apply_unscale_val(raw, unscale, sc, off)
+                    }
+                };
+                for &(tx, ty) in batch {
+                    let Some(b) = chunk((tx, ty)) else { continue };
+                    let vw = b.width as usize;
+                    let vh = b.height as usize;
+                    let filtered = speckle.map(|alg| {
+                        let (xs, ys) = bounds(tx, ty);
+                        filter_sample_chunk(&sampled, (tx, ty), xs, ys, alg, source)
+                    });
+                    for ly in 0..vh {
+                        for lx in 0..vw {
+                            let idx = counter;
+                            counter += 1;
+                            if !idx.is_multiple_of(stride) {
+                                continue;
+                            }
+                            let val = match &filtered {
+                                Some(filtered) => filtered(lx, ly),
+                                None => source(b, lx, ly),
                             };
-                        }
-                        if final_v.is_finite() {
-                            out.push(final_v);
+                            if !val.is_finite() {
+                                continue;
+                            }
+                            let mut final_v = if let Some(prog) = &spec.expr {
+                                f64::from(prog.eval(&[val as f32]))
+                            } else {
+                                val
+                            };
+                            if final_v.is_finite() {
+                                final_v = match spec.alg {
+                                    Some(ZarrAlg::Ceil) => final_v.ceil(),
+                                    Some(ZarrAlg::Floor) => final_v.floor(),
+                                    Some(ZarrAlg::Bitonal { threshold }) => {
+                                        if final_v > f64::from(threshold) {
+                                            255.0
+                                        } else {
+                                            0.0
+                                        }
+                                    }
+                                    _ => final_v,
+                                };
+                            }
+                            if final_v.is_finite() {
+                                out.push(final_v);
+                            }
                         }
                     }
                 }

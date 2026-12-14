@@ -251,13 +251,17 @@ async fn zarr_speckle_sketch_matches_rendered_percentiles() {
 #[cfg(all(feature = "zarr", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn zarr_speckle_sketch_matches_full_plane_across_chunks() {
-    for (width, height, window, values) in [
-        (2, 2, 3, vec![10.0f32, 30., 10., 30.]),
-        (17, 1, 3, (1..=17).map(|v| v as f32).collect()),
+    for (width, height, window, byte_cap, values) in [
+        (2, 2, 3, 16, vec![10.0f32, 30., 10., 30.]),
+        // Only one f32 fits, so every center must fall back independently.
+        (2, 2, 3, 4, vec![10., 30., 10., 30.]),
+        // All 17 chunks require 68 bytes, but each three-chunk halo fits.
+        (17, 1, 3, 12, (1..=17).map(|v| v as f32).collect()),
         (
             4,
             3,
             5,
+            48,
             vec![1., 2., f32::NAN, 4., 5., -999., 7., 8., 9., 10., 11., 12.],
         ),
     ] {
@@ -290,7 +294,7 @@ async fn zarr_speckle_sketch_matches_full_plane_across_chunks() {
             ..Default::default()
         };
         let nodata = Some(-999.);
-        resolve_zarr_rescale(
+        resolve_zarr_rescale_with_caps(
             &cache,
             &store,
             &hierarchy,
@@ -306,6 +310,10 @@ async fn zarr_speckle_sketch_matches_full_plane_across_chunks() {
             nodata,
             None,
             "chunks",
+            ZarrCaps {
+                max_decoded_window_bytes: byte_cap,
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -316,8 +324,11 @@ async fn zarr_speckle_sketch_matches_full_plane_across_chunks() {
             .into_iter()
             .map(|v| if v == -999. { f32::NAN } else { v })
             .collect();
-        let mut filtered =
-            cogzilla_kernel::speckle_filter_unpadded(&masked, width as usize, height as usize, alg);
+        let mut filtered = if byte_cap == 4 {
+            masked
+        } else {
+            cogzilla_kernel::speckle_filter_unpadded(&masked, width as usize, height as usize, alg)
+        };
         // At the 16-chunk limit, column 15 contributes to its neighbors only.
         if width == 17 {
             filtered.remove(15);
