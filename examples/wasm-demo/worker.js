@@ -123,12 +123,13 @@ self.onmessage = async (event) => {
     if (!entry) return;
     pendingFetches.delete(msg.fetchId);
     if (msg.ok) {
-      entry.resolve(
-        new Response(msg.body, {
-          status: msg.status,
-          headers: msg.headers,
-        }),
-      );
+      try {
+        const { status, headers } = msg;
+        const body = [101, 204, 205, 304].includes(status) ? null : msg.body;
+        entry.resolve(new Response(body, { status, headers }));
+      } catch (err) {
+        entry.reject(err);
+      }
     } else {
       const err = new Error(msg.error || 'Proxy fetch failed');
       if (msg.aborted) err.name = 'AbortError';

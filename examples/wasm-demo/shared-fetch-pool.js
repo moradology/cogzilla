@@ -77,6 +77,19 @@ async function readBounded200ForRange(resp, maxBytes) {
   return { bytes: out, capped: false, contentLength: total };
 }
 
+function isNullBodyStatus(status) {
+  return status === 101 || status === 204 || status === 205 || status === 304;
+}
+
+// Once a consumer is detached, only its own reject callback can report build failures.
+function resolveResponse(resolve, reject, build) {
+  try {
+    resolve(build());
+  } catch (err) {
+    reject(err);
+  }
+}
+
 function makeAbortError() {
   const err = new Error('The operation was aborted.');
   err.name = 'AbortError';
@@ -717,6 +730,9 @@ export class SharedFetchPool {
   }
 
   _buildResponse(rec) {
+    if (isNullBodyStatus(rec.status)) {
+      return new Response(null, { status: rec.status, headers: rec.headers });
+    }
     const headers = new Headers();
     if (rec.status === 206 && rec.start !== null && rec.end !== null) {
       headers.set('content-range', `bytes ${rec.start}-${rec.end}/${rec.total ?? '*'}`);
@@ -1205,6 +1221,7 @@ export class SharedFetchPool {
                   : unsatisfiableTotal,
             bytes: buf,
             status: resp.status,
+            headers: isNullBodyStatus(resp.status) ? resp.headers : undefined,
             etag: resp.headers.get('etag'),
             lastModified: resp.headers.get('last-modified'),
             validator,
@@ -1283,11 +1300,13 @@ export class SharedFetchPool {
           if (isFollower) {
             this._stats.bytesSavedByDedup += record.bytes.byteLength;
           }
-          if (typeof init._isStreamingComplete === 'function' && init._isStreamingComplete()) {
-            resolve(new Response(null, { status: record.status }));
-          } else {
-            resolve(this._buildResponse(record));
-          }
+          resolveResponse(resolve, reject, () => {
+            if (typeof init._isStreamingComplete === 'function' && init._isStreamingComplete()) {
+              return new Response(null, { status: record.status });
+            } else {
+              return this._buildResponse(record);
+            }
+          });
         },
         (err) => {
           signal?.removeEventListener('abort', onAbort);
@@ -1335,16 +1354,18 @@ export class SharedFetchPool {
           consumer.settled = true;
           signal?.removeEventListener('abort', onAbort);
           flight.removeConsumer(consumer);
-          const slice = buf.slice(relStart, Math.min(relEnd, buf.byteLength));
-          const outHdrs = new Headers();
-          outHdrs.set('content-length', String(slice.byteLength));
-          outHdrs.set(
-            'content-range',
-            `bytes ${explicitRange.start}-${explicitRange.start + slice.byteLength - 1}/${meta.totalStr}`,
-          );
-          if (meta.etag) outHdrs.set('etag', meta.etag);
-          if (meta.lm) outHdrs.set('last-modified', meta.lm);
-          resolve(new Response(slice, { status: 206, headers: outHdrs }));
+          resolveResponse(resolve, reject, () => {
+            const slice = buf.slice(relStart, Math.min(relEnd, buf.byteLength));
+            const outHdrs = new Headers();
+            outHdrs.set('content-length', String(slice.byteLength));
+            outHdrs.set(
+              'content-range',
+              `bytes ${explicitRange.start}-${explicitRange.start + slice.byteLength - 1}/${meta.totalStr}`,
+            );
+            if (meta.etag) outHdrs.set('etag', meta.etag);
+            if (meta.lm) outHdrs.set('last-modified', meta.lm);
+            return new Response(slice, { status: 206, headers: outHdrs });
+          });
         },
       };
 
@@ -1366,22 +1387,24 @@ export class SharedFetchPool {
           consumer.settled = true;
           signal?.removeEventListener('abort', onAbort);
           flight.removeConsumer(consumer);
-          if (record.status === 206 && record.start !== null) {
-            const rStart = explicitRange.start - record.start;
-            const rEnd = rStart + len;
-            const slice = record.bytes.slice(rStart, Math.min(rEnd, record.bytes.byteLength));
-            const outHdrs = new Headers();
-            outHdrs.set('content-length', String(slice.byteLength));
-            outHdrs.set(
-              'content-range',
-              `bytes ${explicitRange.start}-${explicitRange.start + slice.byteLength - 1}/${record.total ?? '*'}`,
-            );
-            if (record.etag) outHdrs.set('etag', record.etag);
-            if (record.lastModified) outHdrs.set('last-modified', record.lastModified);
-            resolve(new Response(slice, { status: 206, headers: outHdrs }));
-          } else {
-            resolve(this._buildResponse(record));
-          }
+          resolveResponse(resolve, reject, () => {
+            if (record.status === 206 && record.start !== null) {
+              const rStart = explicitRange.start - record.start;
+              const rEnd = rStart + len;
+              const slice = record.bytes.slice(rStart, Math.min(rEnd, record.bytes.byteLength));
+              const outHdrs = new Headers();
+              outHdrs.set('content-length', String(slice.byteLength));
+              outHdrs.set(
+                'content-range',
+                `bytes ${explicitRange.start}-${explicitRange.start + slice.byteLength - 1}/${record.total ?? '*'}`,
+              );
+              if (record.etag) outHdrs.set('etag', record.etag);
+              if (record.lastModified) outHdrs.set('last-modified', record.lastModified);
+              return new Response(slice, { status: 206, headers: outHdrs });
+            } else {
+              return this._buildResponse(record);
+            }
+          });
         },
         (err) => {
           if (waiter.settled) return;
@@ -2094,7 +2117,7 @@ export class SharedFetchPool {
         if (cached) {
           it._cleanup?.();
           it.resolved = true;
-          it.resolve(this._buildResponse(cached));
+          resolveResponse(it.resolve, it.reject, () => this._buildResponse(cached));
         } else {
           uncached.push(it);
         }
@@ -2316,8 +2339,10 @@ export class SharedFetchPool {
           it.start >= total &&
           acc.parts.every((pr) => pr.received === 0)
         ) {
-          const outHdrs = new Headers({ 'content-range': `bytes */${total}` });
-          it.resolve(new Response(null, { status: 416, headers: outHdrs }));
+          resolveResponse(it.resolve, it.reject, () => {
+            const outHdrs = new Headers({ 'content-range': `bytes */${total}` });
+            return new Response(null, { status: 416, headers: outHdrs });
+          });
           return;
         }
         let validLen = 0;
@@ -2348,12 +2373,14 @@ export class SharedFetchPool {
         }
         const raw = acc.buf || new Uint8Array(0);
         const out = validLen < raw.byteLength ? raw.subarray(0, validLen) : raw;
-        const outHdrs = new Headers();
-        outHdrs.set('content-length', String(out.byteLength));
-        outHdrs.set('content-range', `bytes ${it.start}-${it.start + out.byteLength - 1}/${acc.totalStr}`);
-        if (acc.etag) outHdrs.set('etag', acc.etag);
-        if (acc.lm) outHdrs.set('last-modified', acc.lm);
-        it.resolve(new Response(out, { status: 206, headers: outHdrs }));
+        resolveResponse(it.resolve, it.reject, () => {
+          const outHdrs = new Headers();
+          outHdrs.set('content-length', String(out.byteLength));
+          outHdrs.set('content-range', `bytes ${it.start}-${it.start + out.byteLength - 1}/${acc.totalStr}`);
+          if (acc.etag) outHdrs.set('etag', acc.etag);
+          if (acc.lm) outHdrs.set('last-modified', acc.lm);
+          return new Response(out, { status: 206, headers: outHdrs });
+        });
       };
 
       const part = {
@@ -2460,13 +2487,15 @@ export class SharedFetchPool {
         it._onSlice(buf.subarray(relStart, relEnd), etag, lm, totalStr);
         return;
       }
-      const slice = buf.slice(relStart, relEnd);
-      const outHdrs = new Headers();
-      outHdrs.set('content-length', String(slice.byteLength));
-      outHdrs.set('content-range', `bytes ${it.start}-${it.start + slice.byteLength - 1}/${totalStr}`);
-      if (etag) outHdrs.set('etag', etag);
-      if (lm) outHdrs.set('last-modified', lm);
-      it.resolve(new Response(slice, { status: 206, headers: outHdrs }));
+      resolveResponse(it.resolve, it.reject, () => {
+        const slice = buf.slice(relStart, relEnd);
+        const outHdrs = new Headers();
+        outHdrs.set('content-length', String(slice.byteLength));
+        outHdrs.set('content-range', `bytes ${it.start}-${it.start + slice.byteLength - 1}/${totalStr}`);
+        if (etag) outHdrs.set('etag', etag);
+        if (lm) outHdrs.set('last-modified', lm);
+        return new Response(slice, { status: 206, headers: outHdrs });
+      });
     };
 
     let streamMeta = null;
@@ -2535,7 +2564,9 @@ export class SharedFetchPool {
             it.resolved = true;
             livePending -= 1;
             it._cleanup?.();
-            it.resolve(new Response(buf.slice(), { status, headers: resp.headers }));
+            resolveResponse(it.resolve, it.reject, () =>
+              new Response(isNullBodyStatus(status) ? null : buf.slice(), { status, headers: resp.headers }),
+            );
           }
         }
       })
