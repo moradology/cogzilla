@@ -261,10 +261,7 @@ fn build_zarr_tileset_entry(
         bbox_crs: CRS84_URI,
         id: Some(tms.id),
         tile_matrix_set_id: Some(tms.id),
-        tile_matrix_set_uri: Some(format!(
-            "http://www.opengis.net/def/tilematrixset/OGC/1.0/{}",
-            tms.id
-        )),
+        tile_matrix_set_uri: tms.uri.map(str::to_owned),
         access_constraints: Some("unclassified"),
         limits,
         links: vec![

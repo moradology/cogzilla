@@ -1,6 +1,8 @@
 //! All 13 OGC TileMatrixSet 2.0 definitions matching TiTiler 2.4 / `morecantile`.
 //! Auto-generated from `morecantile` so every matrix's `scaleDenominator`, `cellSize`,
-//! `pointOfOrigin`, `matrixWidth`, and `matrixHeight` matches TiTiler bit-for-bit.
+//! `pointOfOrigin`, `matrixWidth`, and `matrixHeight` matches TiTiler bit-for-bit, except
+//! `GNOSISGlobalGrid` `cellSize`, which is the exact power of two `0.3515625 / 2^z` that the
+//! published decimals round, so tile footprints tile the globe without drift.
 
 use cogzilla_proj::edge_bounds::EdgeBoundsAcc;
 use cogzilla_proj::{CrsModel, CrsZoomExt, Projection};
@@ -152,6 +154,8 @@ pub struct TmsDef {
     pub invert_axis: bool,
     /// Optional OGC Well-Known Scale Set URI emitted in OGC JSON (`wellKnownScaleSet`).
     pub well_known_scale_set: Option<&'static str>,
+    /// Registered OGC TileMatrixSet URI emitted in OGC JSON (`uri`), if any.
+    pub uri: Option<&'static str>,
     /// Ordered slice of tile matrices (zoom levels) belonging to this TileMatrixSet.
     pub matrices: &'static [TileMatrixDef],
     zoom_index: [Option<usize>; MAX_INDEXED_ZOOM + 1],
@@ -1139,7 +1143,40 @@ const MATRICES_EUROPEANETRS89_LAEAQUAD: &[TileMatrixDef] = fixed_width_matrices!
     },
 ];
 
-const MATRICES_GNOSISGLOBALGRID: &[TileMatrixDef] = fixed_width_matrices![
+/// GNOSIS Global Grid coalescence at level `z = N / 2`: row 0 spans `2^z` columns and rows
+/// `2^(k-1)..2^k` span `2^(z-k)` for `k` in `1..z`, mirrored in the southern half.
+const fn gnosis_widths<const N: usize>() -> [VariableMatrixWidth; N] {
+    let z = (N / 2) as u32;
+    let height = 2u32 << z;
+    let mut out = [VariableMatrixWidth {
+        coalesce: 1,
+        min_tile_row: 0,
+        max_tile_row: 0,
+    }; N];
+    let mut k = 0;
+    while k < z {
+        let (min, max) = if k == 0 {
+            (0, 0)
+        } else {
+            (1 << (k - 1), (1 << k) - 1)
+        };
+        let coalesce = 1 << (z - k);
+        out[k as usize] = VariableMatrixWidth {
+            coalesce,
+            min_tile_row: min,
+            max_tile_row: max,
+        };
+        out[N - 1 - k as usize] = VariableMatrixWidth {
+            coalesce,
+            min_tile_row: height - 1 - max,
+            max_tile_row: height - 1 - min,
+        };
+        k += 1;
+    }
+    out
+}
+
+const MATRICES_GNOSISGLOBALGRID: &[TileMatrixDef] = &[
     TileMatrixDef {
         id: "0",
         scale_denominator: 139770566.00717944_f64,
@@ -1149,7 +1186,8 @@ const MATRICES_GNOSISGLOBALGRID: &[TileMatrixDef] = fixed_width_matrices![
         tile_width: 256,
         tile_height: 256,
         matrix_width: 4,
-        matrix_height: 2
+        matrix_height: 2,
+        variable_matrix_widths: &[],
     },
     TileMatrixDef {
         id: "1",
@@ -1160,7 +1198,8 @@ const MATRICES_GNOSISGLOBALGRID: &[TileMatrixDef] = fixed_width_matrices![
         tile_width: 256,
         tile_height: 256,
         matrix_width: 8,
-        matrix_height: 4
+        matrix_height: 4,
+        variable_matrix_widths: &gnosis_widths::<2>(),
     },
     TileMatrixDef {
         id: "2",
@@ -1171,7 +1210,8 @@ const MATRICES_GNOSISGLOBALGRID: &[TileMatrixDef] = fixed_width_matrices![
         tile_width: 256,
         tile_height: 256,
         matrix_width: 16,
-        matrix_height: 8
+        matrix_height: 8,
+        variable_matrix_widths: &gnosis_widths::<4>(),
     },
     TileMatrixDef {
         id: "3",
@@ -1182,7 +1222,8 @@ const MATRICES_GNOSISGLOBALGRID: &[TileMatrixDef] = fixed_width_matrices![
         tile_width: 256,
         tile_height: 256,
         matrix_width: 32,
-        matrix_height: 16
+        matrix_height: 16,
+        variable_matrix_widths: &gnosis_widths::<6>(),
     },
     TileMatrixDef {
         id: "4",
@@ -1193,7 +1234,8 @@ const MATRICES_GNOSISGLOBALGRID: &[TileMatrixDef] = fixed_width_matrices![
         tile_width: 256,
         tile_height: 256,
         matrix_width: 64,
-        matrix_height: 32
+        matrix_height: 32,
+        variable_matrix_widths: &gnosis_widths::<8>(),
     },
     TileMatrixDef {
         id: "5",
@@ -1204,7 +1246,8 @@ const MATRICES_GNOSISGLOBALGRID: &[TileMatrixDef] = fixed_width_matrices![
         tile_width: 256,
         tile_height: 256,
         matrix_width: 128,
-        matrix_height: 64
+        matrix_height: 64,
+        variable_matrix_widths: &gnosis_widths::<10>(),
     },
     TileMatrixDef {
         id: "6",
@@ -1215,249 +1258,272 @@ const MATRICES_GNOSISGLOBALGRID: &[TileMatrixDef] = fixed_width_matrices![
         tile_width: 256,
         tile_height: 256,
         matrix_width: 256,
-        matrix_height: 128
+        matrix_height: 128,
+        variable_matrix_widths: &gnosis_widths::<12>(),
     },
     TileMatrixDef {
         id: "7",
         scale_denominator: 1091957.5469310894_f64,
-        cell_size: 0.0027465820312_f64,
+        cell_size: 0.00274658203125_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
         tile_height: 256,
         matrix_width: 512,
-        matrix_height: 256
+        matrix_height: 256,
+        variable_matrix_widths: &gnosis_widths::<14>(),
     },
     TileMatrixDef {
         id: "8",
         scale_denominator: 545978.7734655447_f64,
-        cell_size: 0.0013732910156_f64,
+        cell_size: 0.001373291015625_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
         tile_height: 256,
         matrix_width: 1024,
-        matrix_height: 512
+        matrix_height: 512,
+        variable_matrix_widths: &gnosis_widths::<16>(),
     },
     TileMatrixDef {
         id: "9",
         scale_denominator: 272989.38673277234_f64,
-        cell_size: 0.0006866455078_f64,
+        cell_size: 0.0006866455078125_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
         tile_height: 256,
         matrix_width: 2048,
-        matrix_height: 1024
+        matrix_height: 1024,
+        variable_matrix_widths: &gnosis_widths::<18>(),
     },
     TileMatrixDef {
         id: "10",
         scale_denominator: 136494.69336638617_f64,
-        cell_size: 0.0003433227539_f64,
+        cell_size: 0.00034332275390625_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
         tile_height: 256,
         matrix_width: 4096,
-        matrix_height: 2048
+        matrix_height: 2048,
+        variable_matrix_widths: &gnosis_widths::<20>(),
     },
     TileMatrixDef {
         id: "11",
         scale_denominator: 68247.34668319309_f64,
-        cell_size: 0.000171661377_f64,
+        cell_size: 0.000171661376953125_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
         tile_height: 256,
         matrix_width: 8192,
-        matrix_height: 4096
+        matrix_height: 4096,
+        variable_matrix_widths: &gnosis_widths::<22>(),
     },
     TileMatrixDef {
         id: "12",
         scale_denominator: 34123.67334159654_f64,
-        cell_size: 8.58306885e-05_f64,
+        cell_size: 8.58306884765625e-05_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
         tile_height: 256,
         matrix_width: 16384,
-        matrix_height: 8192
+        matrix_height: 8192,
+        variable_matrix_widths: &gnosis_widths::<24>(),
     },
     TileMatrixDef {
         id: "13",
         scale_denominator: 17061.83667079827_f64,
-        cell_size: 4.29153442e-05_f64,
+        cell_size: 4.291534423828125e-05_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
         tile_height: 256,
         matrix_width: 32768,
-        matrix_height: 16384
+        matrix_height: 16384,
+        variable_matrix_widths: &gnosis_widths::<26>(),
     },
     TileMatrixDef {
         id: "14",
         scale_denominator: 8530.918335399136_f64,
-        cell_size: 2.14576721e-05_f64,
+        cell_size: 2.1457672119140625e-05_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
         tile_height: 256,
         matrix_width: 65536,
-        matrix_height: 32768
+        matrix_height: 32768,
+        variable_matrix_widths: &gnosis_widths::<28>(),
     },
     TileMatrixDef {
         id: "15",
         scale_denominator: 4265.459167699568_f64,
-        cell_size: 1.07288361e-05_f64,
+        cell_size: 1.0728836059570312e-05_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
         tile_height: 256,
         matrix_width: 131072,
-        matrix_height: 65536
+        matrix_height: 65536,
+        variable_matrix_widths: &gnosis_widths::<30>(),
     },
     TileMatrixDef {
         id: "16",
         scale_denominator: 2132.729583849784_f64,
-        cell_size: 5.364418e-06_f64,
+        cell_size: 5.364418029785156e-06_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
         tile_height: 256,
         matrix_width: 262144,
-        matrix_height: 131072
+        matrix_height: 131072,
+        variable_matrix_widths: &gnosis_widths::<32>(),
     },
     TileMatrixDef {
         id: "17",
         scale_denominator: 1066.364791924892_f64,
-        cell_size: 2.682209e-06_f64,
+        cell_size: 2.682209014892578e-06_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
         tile_height: 256,
         matrix_width: 524288,
-        matrix_height: 262144
+        matrix_height: 262144,
+        variable_matrix_widths: &gnosis_widths::<34>(),
     },
     TileMatrixDef {
         id: "18",
         scale_denominator: 533.182395962446_f64,
-        cell_size: 1.3411045e-06_f64,
+        cell_size: 1.341104507446289e-06_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
         tile_height: 256,
         matrix_width: 1048576,
-        matrix_height: 524288
+        matrix_height: 524288,
+        variable_matrix_widths: &gnosis_widths::<36>(),
     },
     TileMatrixDef {
         id: "19",
         scale_denominator: 266.591197981223_f64,
-        cell_size: 6.705523e-07_f64,
+        cell_size: 6.705522537231445e-07_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
         tile_height: 256,
         matrix_width: 2097152,
-        matrix_height: 1048576
+        matrix_height: 1048576,
+        variable_matrix_widths: &gnosis_widths::<38>(),
     },
     TileMatrixDef {
         id: "20",
         scale_denominator: 133.2955989906115_f64,
-        cell_size: 3.352761e-07_f64,
+        cell_size: 3.3527612686157227e-07_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
         tile_height: 256,
         matrix_width: 4194304,
-        matrix_height: 2097152
+        matrix_height: 2097152,
+        variable_matrix_widths: &gnosis_widths::<40>(),
     },
     TileMatrixDef {
         id: "21",
         scale_denominator: 66.6477994953057_f64,
-        cell_size: 1.676381e-07_f64,
+        cell_size: 1.6763806343078613e-07_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
         tile_height: 256,
         matrix_width: 8388608,
-        matrix_height: 4194304
+        matrix_height: 4194304,
+        variable_matrix_widths: &gnosis_widths::<42>(),
     },
     TileMatrixDef {
         id: "22",
         scale_denominator: 33.3238997476529_f64,
-        cell_size: 8.3819e-08_f64,
+        cell_size: 8.381903171539307e-08_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
         tile_height: 256,
         matrix_width: 16777216,
-        matrix_height: 8388608
+        matrix_height: 8388608,
+        variable_matrix_widths: &gnosis_widths::<44>(),
     },
     TileMatrixDef {
         id: "23",
         scale_denominator: 16.6619498738264_f64,
-        cell_size: 4.19095e-08_f64,
+        cell_size: 4.190951585769653e-08_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
         tile_height: 256,
         matrix_width: 33554432,
-        matrix_height: 16777216
+        matrix_height: 16777216,
+        variable_matrix_widths: &gnosis_widths::<46>(),
     },
     TileMatrixDef {
         id: "24",
         scale_denominator: 8.3309749369132_f64,
-        cell_size: 2.09548e-08_f64,
+        cell_size: 2.0954757928848267e-08_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
         tile_height: 256,
         matrix_width: 67108864,
-        matrix_height: 33554432
+        matrix_height: 33554432,
+        variable_matrix_widths: &gnosis_widths::<48>(),
     },
     TileMatrixDef {
         id: "25",
         scale_denominator: 4.1654874684566_f64,
-        cell_size: 1.04774e-08_f64,
+        cell_size: 1.0477378964424133e-08_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
         tile_height: 256,
         matrix_width: 134217728,
-        matrix_height: 67108864
+        matrix_height: 67108864,
+        variable_matrix_widths: &gnosis_widths::<50>(),
     },
     TileMatrixDef {
         id: "26",
         scale_denominator: 2.0827437342283_f64,
-        cell_size: 5.2387e-09_f64,
+        cell_size: 5.238689482212067e-09_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
         tile_height: 256,
         matrix_width: 268435456,
-        matrix_height: 134217728
+        matrix_height: 134217728,
+        variable_matrix_widths: &gnosis_widths::<52>(),
     },
     TileMatrixDef {
         id: "27",
         scale_denominator: 1.0413718671142_f64,
-        cell_size: 2.6193e-09_f64,
+        cell_size: 2.6193447411060333e-09_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
         tile_height: 256,
         matrix_width: 536870912,
-        matrix_height: 268435456
+        matrix_height: 268435456,
+        variable_matrix_widths: &gnosis_widths::<54>(),
     },
     TileMatrixDef {
         id: "28",
         scale_denominator: 0.5206859335571_f64,
-        cell_size: 1.3097e-09_f64,
+        cell_size: 1.3096723705530167e-09_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
         tile_height: 256,
         matrix_width: 1073741824,
-        matrix_height: 536870912
+        matrix_height: 536870912,
+        variable_matrix_widths: &gnosis_widths::<56>(),
     },
 ];
 
@@ -3243,7 +3309,8 @@ pub const ALL_TMS: &[TmsDef] = &[
         ["Lat", "Lon"],
         true,
         MATRICES_CDB1GLOBALGRID,
-    ),
+    )
+    .with_uri("http://www.opengis.net/def/tilematrixset/OGC/1.0/CDB1GlobalGrid"),
     TmsDef::new(
         "CanadianNAD83_LCC",
         "Lambert conformal conic NAD83 for Canada",
@@ -3252,7 +3319,8 @@ pub const ALL_TMS: &[TmsDef] = &[
         ["E", "N"],
         false,
         MATRICES_CANADIANNAD83_LCC,
-    ),
+    )
+    .with_uri("http://www.opengis.net/def/tilematrixset/OGC/1.0/CanadianNAD83_LCC"),
     TmsDef::new(
         "EuropeanETRS89_LAEAQuad",
         "Lambert Azimuthal Equal Area ETRS89 for Europe",
@@ -3261,7 +3329,8 @@ pub const ALL_TMS: &[TmsDef] = &[
         ["Y", "X"],
         true,
         MATRICES_EUROPEANETRS89_LAEAQUAD,
-    ),
+    )
+    .with_uri("http://www.opengis.net/def/tilematrixset/OGC/1.0/EuropeanETRS89_LAEAQuad"),
     TmsDef::new(
         "GNOSISGlobalGrid",
         "GNOSIS Global Grid",
@@ -3271,6 +3340,7 @@ pub const ALL_TMS: &[TmsDef] = &[
         true,
         MATRICES_GNOSISGLOBALGRID,
     )
+    .with_uri("http://www.opengis.net/def/tilematrixset/OGC/1.0/GNOSISGlobalGrid")
     .with_well_known_scale_set("http://www.opengis.net/def/wkss/OGC/1.0/GoogleCRS84Quad"),
     TmsDef::new(
         "LINZAntarticaMapTilegrid",
@@ -3298,7 +3368,8 @@ pub const ALL_TMS: &[TmsDef] = &[
         ["E", "N"],
         false,
         MATRICES_UPS_WGS84_QUAD,
-    ),
+    )
+    .with_uri("http://www.opengis.net/def/tilematrixset/OGC/1.0/UPSAntarcticWGS84Quad"),
     TmsDef::new(
         "UPSArcticWGS84Quad",
         "Universal Polar Stereographic WGS 84 Quad for Arctic",
@@ -3307,7 +3378,8 @@ pub const ALL_TMS: &[TmsDef] = &[
         ["E", "N"],
         false,
         MATRICES_UPS_WGS84_QUAD,
-    ),
+    )
+    .with_uri("http://www.opengis.net/def/tilematrixset/OGC/1.0/UPSArcticWGS84Quad"),
     TmsDef::new(
         "UTM31WGS84Quad",
         "Universal Transverse Mercator Zone 31 WGS84 Quad",
@@ -3316,7 +3388,8 @@ pub const ALL_TMS: &[TmsDef] = &[
         ["E", "N"],
         false,
         MATRICES_UTM31WGS84QUAD,
-    ),
+    )
+    .with_uri("http://www.opengis.net/def/tilematrixset/OGC/1.0/UTM31WGS84Quad"),
     TmsDef::new(
         "WGS1984Quad",
         "EPSG:4326 for the World",
@@ -3326,6 +3399,7 @@ pub const ALL_TMS: &[TmsDef] = &[
         true,
         MATRICES_GEOGRAPHIC_WGS84_QUAD,
     )
+    .with_uri("http://www.opengis.net/def/tilematrixset/OGC/1.0/WorldCRS84Quad")
     .with_well_known_scale_set("http://www.opengis.net/def/wkss/OGC/1.0/GoogleCRS84Quad"),
     TmsDef::new(
         "WebMercatorQuad",
@@ -3336,6 +3410,7 @@ pub const ALL_TMS: &[TmsDef] = &[
         false,
         MATRICES_WEBMERCATORQUAD,
     )
+    .with_uri("http://www.opengis.net/def/tilematrixset/OGC/1.0/WebMercatorQuad")
     .with_well_known_scale_set("http://www.opengis.net/def/wkss/OGC/1.0/GoogleMapsCompatible"),
     TmsDef::new(
         "WorldCRS84Quad",
@@ -3346,6 +3421,7 @@ pub const ALL_TMS: &[TmsDef] = &[
         false,
         MATRICES_GEOGRAPHIC_WGS84_QUAD,
     )
+    .with_uri("http://www.opengis.net/def/tilematrixset/OGC/1.0/WorldCRS84Quad")
     .with_well_known_scale_set("http://www.opengis.net/def/wkss/OGC/1.0/GoogleCRS84Quad"),
     TmsDef::new(
         "WorldMercatorWGS84Quad",
@@ -3356,6 +3432,7 @@ pub const ALL_TMS: &[TmsDef] = &[
         false,
         MATRICES_WORLDMERCATORWGS84QUAD,
     )
+    .with_uri("http://www.opengis.net/def/tilematrixset/OGC/1.0/WorldMercatorWGS84Quad")
     .with_well_known_scale_set("http://www.opengis.net/def/wkss/OGC/1.0/WorldMercatorWGS84"),
 ];
 
@@ -3411,7 +3488,228 @@ fn latitude_limit(crs: &CrsModel) -> f64 {
     }
 }
 
-fn projected_bounds(crs: &CrsModel, [w, s, e, n]: [f64; 4], tile_span: f64) -> Option<[f64; 4]> {
+/// Inward nudge in degrees applied to non-degenerate bbox edges, matching `morecantile`'s
+/// `LL_EPSILON`, so an edge on a tile boundary does not pull in the neighbouring tile.
+const LL_EPSILON: f64 = 1e-11;
+
+fn nudge_inward(lo: f64, hi: f64) -> (f64, f64) {
+    if hi - lo > 2.0 * LL_EPSILON {
+        (lo + LL_EPSILON, hi - LL_EPSILON)
+    } else {
+        (lo, hi)
+    }
+}
+
+/// Lon/lat point where the projection is singular, mapping to the whole edge of its domain. A
+/// bbox containing it projects onto everything outside the image of its perimeter.
+fn singular_point(crs: &CrsModel) -> Option<(f64, f64)> {
+    let Projection::Laea(p) = crs.projection() else {
+        return None;
+    };
+    let (_, lat0) = crs.to_lonlat_deg(p.false_easting(), p.false_northing());
+    Some((p.lon0_deg() + 180.0, -lat0))
+}
+
+// Edges nudged inward by `LL_EPSILON` still count as passing through the singular point.
+fn contains_singular_point(crs: &CrsModel, [w, s, e, n]: [f64; 4]) -> bool {
+    let tol = 2.0 * LL_EPSILON;
+    singular_point(crs).is_some_and(|(lon, lat)| {
+        let lon = (lon + 180.0).rem_euclid(360.0) - 180.0;
+        (s - tol..=n + tol).contains(&lat)
+            && [lon - 360.0, lon, lon + 360.0]
+                .iter()
+                .any(|l| (w - tol..=e + tol).contains(l))
+    })
+}
+
+/// `pure-proj`'s Transverse Mercator forward returns NaN beyond these geodetic limits in
+/// radians, well short of its singular points 90 degrees from the central meridian.
+const TM_MAX_DLON_RAD: f64 = 1.32;
+const TM_MAX_LAT_RAD: f64 = 1.56;
+
+/// Intersect `[w, s, e, n]` (with `w <= e` in `-180..=180`) with the Transverse Mercator
+/// forward domain around `lon0`, which may straddle the antimeridian.
+fn tm_domain_pieces(lon0: f64, [w, s, e, n]: [f64; 4]) -> [Option<[f64; 4]>; 2] {
+    // Stay a hair inside so radian conversion cannot round a domain edge outside.
+    let half = TM_MAX_DLON_RAD.to_degrees() - 1e-9;
+    let max_lat = TM_MAX_LAT_RAD.to_degrees() - 1e-9;
+    let (s, n) = (s.max(-max_lat), n.min(max_lat));
+    let lon0 = (lon0 + 180.0).rem_euclid(360.0) - 180.0;
+    let mut pieces = [-360.0, 0.0, 360.0].into_iter().filter_map(|shift| {
+        let (lo, hi) = (w.max(lon0 + shift - half), e.min(lon0 + shift + half));
+        (lo <= hi && s <= n).then_some([lo, s, hi, n])
+    });
+    [pieces.next(), pieces.next()]
+}
+
+/// Clip segment `a`-`b` to `[x0, y0, x1, y1]` (Liang-Barsky), returning the clipped endpoints.
+fn clip_segment(
+    a: (f64, f64),
+    b: (f64, f64),
+    [x0, y0, x1, y1]: [f64; 4],
+) -> Option<[(f64, f64); 2]> {
+    if ![a.0, a.1, b.0, b.1].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+    for (p, q) in [
+        (-dx, a.0 - x0),
+        (dx, x1 - a.0),
+        (-dy, a.1 - y0),
+        (dy, y1 - a.1),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else if p < 0.0 {
+            t0 = t0.max(q / p);
+        } else {
+            t1 = t1.min(q / p);
+        }
+    }
+    (t0 <= t1).then_some([
+        (a.0 + t0 * dx, a.1 + t0 * dy),
+        (a.0 + t1 * dx, a.1 + t1 * dy),
+    ])
+}
+
+/// Projected bounds of the part of `grid` covered by the WGS84 bbox `[w, s, e, n]`, which
+/// contains a singular point of `crs`, or `None` if they are disjoint.
+///
+/// Such a bbox projects onto everything outside the image of its perimeter, so the perimeter's
+/// own bounds can enclose a grid the bbox never reaches. The covered part's boundary is the
+/// perimeter's image inside the grid plus the grid edges whose inverse lies in the bbox.
+fn singular_bounds(
+    crs: &CrsModel,
+    [w, s, e, n]: [f64; 4],
+    [span_x, span_y]: [f64; 2],
+    grid: [f64; 4],
+) -> Option<[f64; 4]> {
+    let tile_span = span_x.min(span_y);
+    let [gx0, gy0, gx1, gy1] = grid;
+    let in_grid = |(x, y): (f64, f64)| (gx0..=gx1).contains(&x) && (gy0..=gy1).contains(&y);
+    let mut acc = EdgeBoundsAcc::new(f64::INFINITY);
+    let (mut pad_x, mut pad_y) = (0.0_f64, 0.0_f64);
+    let deviation = |[a, mid, b]: [(f64, f64); 3]| {
+        let d = (
+            (mid.0 - a.0.midpoint(b.0)).abs(),
+            (mid.1 - a.1.midpoint(b.1)).abs(),
+        );
+        (d.0.is_finite() && d.1.is_finite()).then_some(d)
+    };
+    let corners = [(w, s), (e, s), (e, n), (w, n)];
+    for i in 0..4 {
+        let (x0, y0) = corners[i];
+        let (x1, y1) = corners[(i + 1) % 4];
+        let sample = |t: f64| crs.from_lonlat_deg(x0 + t * (x1 - x0), y0 + t * (y1 - y0));
+        // Samples at or next to the singular point project to no finite position or jump
+        // across the plane, so refinement there can stop short of the tolerance.
+        let mut steps = 8_u32;
+        let points = loop {
+            let points: Vec<_> = (0..=2 * steps)
+                .map(|k| sample(f64::from(k) / f64::from(2 * steps)))
+                .collect();
+            let worst = points
+                .windows(3)
+                .step_by(2)
+                .filter_map(|t| deviation([t[0], t[1], t[2]]))
+                .fold(0.0_f64, |m, (dx, dy)| m.max(dx).max(dy));
+            if worst <= tile_span / 256.0 || steps == 4096 {
+                break points;
+            }
+            steps *= 2;
+        };
+        for t in points.windows(3).step_by(2) {
+            match deviation([t[0], t[1], t[2]]) {
+                // Trust chords only where they follow the curve.
+                Some((dx, dy)) if dx.max(dy) <= tile_span => {
+                    pad_x = pad_x.max(dx);
+                    pad_y = pad_y.max(dy);
+                    for (a, b) in [(t[0], t[1]), (t[1], t[2])] {
+                        if let Some(clipped) = clip_segment(a, b, grid) {
+                            clipped.into_iter().for_each(|p| acc.push_point(Some(p)));
+                        }
+                    }
+                }
+                _ => t
+                    .iter()
+                    .filter(|&&p| in_grid(p))
+                    .for_each(|&p| acc.push_point(Some(p))),
+            }
+        }
+    }
+    // Sample the grid edges just inside the grid, a few points per tile on small matrices.
+    let stations = |span: f64, lo: f64, hi: f64| {
+        let tiles = ((hi - lo) / span).round().max(1.0);
+        let inset = 1e-3 * span;
+        let count = (3.0 * tiles).min(192.0) as u32;
+        (0..=count).map(move |k| {
+            (lo + (hi - lo) * f64::from(k) / f64::from(count)).clamp(lo + inset, hi - inset)
+        })
+    };
+    let (inset_x, inset_y) = (1e-3 * span_x, 1e-3 * span_y);
+    let horizontal =
+        stations(span_x, gx0, gx1).flat_map(|x| [(x, gy0 + inset_y), (x, gy1 - inset_y)]);
+    let vertical =
+        stations(span_y, gy0, gy1).flat_map(|y| [(gx0 + inset_x, y), (gx1 - inset_x, y)]);
+    for (x, y) in horizontal.chain(vertical) {
+        let (lon, lat) = crs.to_lonlat_deg(x, y);
+        let (rx, ry) = crs.from_lonlat_deg(lon, lat);
+        let in_lon = [lon - 360.0, lon, lon + 360.0]
+            .iter()
+            .any(|l| (w..=e).contains(l));
+        if in_lon
+            && (s..=n).contains(&lat)
+            && (rx - x).abs() <= inset_x
+            && (ry - y).abs() <= inset_y
+        {
+            acc.push_point(Some((x, y)));
+        }
+    }
+    acc.is_valid().then_some([
+        acc.min_x - pad_x,
+        acc.min_y - pad_y,
+        acc.max_x + pad_x,
+        acc.max_y + pad_y,
+    ])
+}
+
+/// Bounds in `crs` of the WGS84 bbox `[w, s, e, n]`, refined to 1/256 of the smaller of the
+/// nominal tile spans `[span_x, span_y]`. `grid` is the matrix extent
+/// `[min_x, min_y, max_x, max_y]`, used when the bbox contains a singular point.
+fn projected_bounds(
+    crs: &CrsModel,
+    bbox: [f64; 4],
+    spans: [f64; 2],
+    grid: [f64; 4],
+) -> Option<[f64; 4]> {
+    let Projection::TransverseMercator(tm) = crs.projection() else {
+        return domain_bounds(crs, bbox, spans, grid);
+    };
+    tm_domain_pieces(tm.lon0_deg(), bbox)
+        .into_iter()
+        .flatten()
+        .filter_map(|piece| domain_bounds(crs, piece, spans, grid))
+        .reduce(|a, b| {
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]
+        })
+}
+
+/// [`projected_bounds`] for a bbox inside the forward domain of `crs`.
+fn domain_bounds(
+    crs: &CrsModel,
+    [w, s, e, n]: [f64; 4],
+    spans: [f64; 2],
+    grid: [f64; 4],
+) -> Option<[f64; 4]> {
+    let tile_span = spans[0].min(spans[1]);
     let corners = [(w, s), (e, s), (e, n), (w, n)];
     let mut acc = EdgeBoundsAcc::new(f64::INFINITY);
     if let Projection::PolarStereographic(ps) = crs.projection()
@@ -3451,6 +3749,9 @@ fn projected_bounds(crs: &CrsModel, [w, s, e, n]: [f64; 4], tile_span: f64) -> O
         }
         return Some(bounds);
     }
+    if contains_singular_point(crs, [w, s, e, n]) {
+        return singular_bounds(crs, [w, s, e, n], spans, grid);
+    }
     for (lon, lat) in corners {
         acc.push_point(Some(crs.from_lonlat_deg(lon, lat)));
     }
@@ -3486,7 +3787,7 @@ fn projected_bounds(crs: &CrsModel, [w, s, e, n]: [f64; 4], tile_span: f64) -> O
                     pad_y = pad_y.max(err_y);
                     break;
                 }
-                // An unresolved edge or a projection singularity can span the grid.
+                // An unresolved edge can span the grid.
                 if steps == 4096 {
                     if !err_x.is_finite() || !err_y.is_finite() || err_x.max(err_y) > tile_span {
                         acc.all_ok = false;
@@ -3503,6 +3804,14 @@ fn projected_bounds(crs: &CrsModel, [w, s, e, n]: [f64; 4], tile_span: f64) -> O
         acc.max_x += pad_x;
         acc.min_y -= pad_y;
         acc.max_y += pad_y;
+    }
+    // Near the LAEA antipode the perimeter wraps around the grid, so its bounds can
+    // enclose a grid the bbox never reaches. Clip to the grid once they leave it.
+    let [gx0, gy0, gx1, gy1] = grid;
+    if singular_point(crs).is_some()
+        && (!acc.all_ok || acc.min_x < gx0 || acc.min_y < gy0 || acc.max_x > gx1 || acc.max_y > gy1)
+    {
+        return singular_bounds(crs, [w, s, e, n], spans, grid);
     }
     Some(if acc.all_ok {
         acc.bounds()
@@ -3528,7 +3837,7 @@ impl TmsDef {
     pub(crate) fn matrix_tile_span(&self, m: &TileMatrixDef) -> [f64; 2] {
         if m.matrix_width > 0 && m.matrix_height > 0 {
             match self.id {
-                "WorldCRS84Quad" | "WGS1984Quad" | "GNOSISGlobalGrid" | "CDB1GlobalGrid" => {
+                "WorldCRS84Quad" | "WGS1984Quad" | "CDB1GlobalGrid" => {
                     return [
                         360.0 / m.matrix_width as f64,
                         180.0 / m.matrix_height as f64,
@@ -3616,16 +3925,31 @@ impl TmsDef {
         let disjoint_axis = |lo: f64, hi: f64, limit: f64| {
             hi < 0.0 || lo > limit || (lo < hi && (hi <= 0.0 || lo >= limit))
         };
-        longitude_spans(w, e).map(|span| {
+        let (s_in, n_in) = nudge_inward(s, n);
+        // Nudge before splitting so an east edge a few ULPs past 180 does not wrap around.
+        let (w_in, e_in) = if w <= e {
+            nudge_inward(w, e)
+        } else {
+            let (w_in, e_in) = nudge_inward(w, e + 360.0);
+            (w_in, e_in - 360.0)
+        };
+        let point = w == e && s == n;
+        longitude_spans(w_in, e_in).map(|span| {
             let (west, east) = span?;
-            let [left, bottom, right, top] = if west == east && s == n {
+            let [left, bottom, right, top] = if point {
                 let (x, y) = crs.from_lonlat_deg(west, s);
                 if !x.is_finite() || !y.is_finite() {
                     return None;
                 }
                 [x, y, x, y]
             } else {
-                projected_bounds(crs, [west, s, east, n], sx.min(sy))?
+                let grid = [
+                    m.origin_x,
+                    m.origin_y - sy * m.matrix_height as f64,
+                    m.origin_x + sx * m.matrix_width as f64,
+                    m.origin_y,
+                ];
+                projected_bounds(crs, [west, s_in, east, n_in], [sx, sy], grid)?
             };
             let (x0, x1) = (col(left, west), col(right, east));
             let (y0, y1) = (row(top, n), row(bottom, s));
@@ -3668,6 +3992,7 @@ impl TmsDef {
             ordered_axes,
             invert_axis,
             well_known_scale_set: None,
+            uri: None,
             matrices,
             zoom_index: build_zoom_index(matrices),
         }
@@ -3676,6 +4001,12 @@ impl TmsDef {
     /// Attach an OGC Well-Known Scale Set URI to this TileMatrixSet definition.
     pub const fn with_well_known_scale_set(mut self, well_known_scale_set: &'static str) -> Self {
         self.well_known_scale_set = Some(well_known_scale_set);
+        self
+    }
+
+    /// Attach the registered OGC TileMatrixSet URI to this TileMatrixSet definition.
+    pub const fn with_uri(mut self, uri: &'static str) -> Self {
+        self.uri = Some(uri);
         self
     }
 
@@ -3728,6 +4059,9 @@ impl TmsDef {
     /// Return `[minx, miny, maxx, maxy]` for tile `(x, y)` in matrix `m`, expanded by `buffer`
     /// pixels on all 4 sides.
     ///
+    /// Returns `None` when a negative `buffer` would shrink the tile to zero or inverted extent
+    /// (`buffer <= -tile_size / 2`).
+    ///
     /// Coordinates are always returned in `(x/lon, y/lat)` order regardless of
     /// [`Self::ordered_axes`] or [`Self::invert_axis`].
     pub fn tile_bounds_for_matrix(
@@ -3738,7 +4072,9 @@ impl TmsDef {
         buffer: f32,
         tile_size: u32,
     ) -> Option<[f64; 4]> {
-        if tile_size == 0 || !buffer.is_finite() {
+        // A negative buffer of half the tile or more would collapse or invert the bounds.
+        if tile_size == 0 || !buffer.is_finite() || 2.0 * f64::from(buffer) <= -f64::from(tile_size)
+        {
             return None;
         }
         let (tile_min_x, tile_max_y, span_x, span_y) = self.tile_origin_span_for_matrix(m, x, y)?;
@@ -3972,11 +4308,13 @@ impl TmsDef {
         let mut obj = serde_json::json!({
             "id": self.id,
             "title": self.title,
-            "uri": format!("http://www.opengis.net/def/tilematrixset/OGC/1.0/{}", self.id),
             "crs": self.crs_uri,
             "orderedAxes": self.ordered_axes,
             "tileMatrices": matrices,
         });
+        if let Some(uri) = self.uri {
+            obj["uri"] = serde_json::json!(uri);
+        }
         if let Some(wkss) = self.well_known_scale_set {
             obj["wellKnownScaleSet"] = serde_json::json!(wkss);
         }

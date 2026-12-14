@@ -63,10 +63,7 @@ pub fn build_ogc_tileset_json(params: &OgcTilesetParams<'_>) -> serde_json::Valu
         bbox_crs: CRS84_URI,
         id: Some(tms_def.id),
         tile_matrix_set_id: Some(tms_def.id),
-        tile_matrix_set_uri: Some(format!(
-            "http://www.opengis.net/def/tilematrixset/OGC/1.0/{}",
-            tms_def.id
-        )),
+        tile_matrix_set_uri: tms_def.uri.map(str::to_owned),
         access_constraints: Some("unclassified"),
         limits: Some(limits),
         links: vec![
