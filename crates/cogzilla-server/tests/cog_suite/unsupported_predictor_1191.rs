@@ -74,8 +74,8 @@ async fn predictor_3_on_integer_cogs_is_rejected_on_open() {
             let resp = get(&engine, &req_path).await;
             assert_eq!(
                 resp.status,
-                StatusCode::BAD_REQUEST,
-                "expected 400 for {name} on {req_path}, got {} ({})",
+                StatusCode::NOT_IMPLEMENTED,
+                "expected 501 for {name} on {req_path}, got {} ({})",
                 resp.status,
                 String::from_utf8_lossy(&resp.body)
             );
@@ -115,8 +115,8 @@ async fn predictor_2_on_subbyte_and_12bit_cogs_is_rejected_on_open() {
             let resp = get(&engine, &req_path).await;
             assert_eq!(
                 resp.status,
-                StatusCode::BAD_REQUEST,
-                "expected 400 for {name} on {req_path}, got {} ({})",
+                StatusCode::NOT_IMPLEMENTED,
+                "expected 501 for {name} on {req_path}, got {} ({})",
                 resp.status,
                 String::from_utf8_lossy(&resp.body)
             );
