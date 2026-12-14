@@ -483,7 +483,7 @@ async fn parse_iceberg_metadata_inline_bounds_transforms_and_manifests() {
             .get("acq_date")
             .and_then(|s| s.bound.as_ref()),
         Some(PropertyBound::TimestampNs(a, b))
-            if *a == 19723 * NS_PER_DAY && *b == 19724 * NS_PER_DAY
+            if *a == 19723 * NS_PER_DAY && *b == 19725 * NS_PER_DAY - 1
     ));
 
     // Second partition gets full calendar year 2024 from dt_year transform
