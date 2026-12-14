@@ -16,6 +16,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema};
 use cogzilla_tiler::ffi_abi::{select_wkb_geometry_field, validate_arrow_32bit_offset_bytes};
+use cogzilla_tiler::{CrsModel, parse_crs_identifier};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
@@ -184,20 +185,25 @@ fn take_arrow_c_stream(obj: &Bound<'_, PyAny>) -> PyResult<FFI_ArrowArrayStream>
 /// field with one of those types if neither name matches. String attributes can be Utf8,
 /// LargeUtf8 or Utf8View. Selected columns are validated with `validate_full()` before use.
 ///
+/// The CRS is read from the geometry field's `ARROW:extension:metadata` JSON (`"crs"` as an
+/// authority string or PROJJSON with an `id`). It is `None` when absent (GeoArrow default
+/// OGC:CRS84). An unparseable CRS is an error unless `has_explicit_crs` is set.
+///
 /// Releases the Python GIL via `py.detach` before reading the stream schema, iterating batches
 /// (`get_next`), and releasing the stream so Python-backed or multi-threaded Arrow producers can
 /// acquire the GIL without deadlocking.
 pub fn read_arrow_c_stream_wkb(
     obj: &Bound<'_, PyAny>,
     attribute: Option<&str>,
-) -> PyResult<Vec<ArrowWkbRow>> {
+    has_explicit_crs: bool,
+) -> PyResult<(Vec<ArrowWkbRow>, Option<CrsModel>)> {
     let py = obj.py();
     let owned_stream = take_arrow_c_stream(obj)?;
     let attr_owned = attribute.map(str::to_owned);
     py.detach(move || {
         let reader = RecordBatchStreamReader::try_new(owned_stream)
             .map_err(|err| format!("Could not read Arrow stream struct schema: {err}"))?;
-        read_arrow_stream_wkb(reader, attr_owned.as_deref())
+        read_arrow_stream_wkb(reader, attr_owned.as_deref(), has_explicit_crs)
     })
     .map_err(PyValueError::new_err)
 }
@@ -219,10 +225,50 @@ fn validate_attribute_data_type(dt: &DataType) -> Result<(), String> {
     }
 }
 
+/// Extract the CRS from a GeoArrow field's `ARROW:extension:metadata` JSON, if any.
+fn geoarrow_field_crs(field: &Field) -> Result<Option<CrsModel>, String> {
+    let Some(meta) = field.metadata().get("ARROW:extension:metadata") else {
+        return Ok(None);
+    };
+    let name = field.name();
+    let value: serde_json::Value = serde_json::from_str(meta).map_err(|err| {
+        format!("Arrow geometry field '{name}' has invalid ARROW:extension:metadata JSON: {err}")
+    })?;
+    let crs = match value.get("crs") {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(crs) => crs,
+    };
+    let unsupported = || {
+        format!(
+            "Arrow geometry field '{name}' has an unsupported CRS in its GeoArrow metadata: {crs}"
+        )
+    };
+    let ident = match crs {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Object(obj) => {
+            let id = obj.get("id").ok_or_else(unsupported)?;
+            let authority = id.get("authority").and_then(|v| v.as_str());
+            let code = id.get("code").map(|c| match c {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            });
+            match (authority, code) {
+                (Some(a), Some(c)) => format!("{a}:{c}"),
+                _ => return Err(unsupported()),
+            }
+        }
+        _ => return Err(unsupported()),
+    };
+    parse_crs_identifier(&ident)
+        .map(Some)
+        .map_err(|err| format!("{}: {err}", unsupported()))
+}
+
 fn read_arrow_stream_wkb(
     reader: RecordBatchStreamReader,
     attribute: Option<&str>,
-) -> Result<Vec<ArrowWkbRow>, String> {
+    has_explicit_crs: bool,
+) -> Result<(Vec<ArrowWkbRow>, Option<CrsModel>), String> {
     let schema = reader.schema();
     let geom_idx = select_wkb_geometry_field(schema.fields().iter().map(|field| {
         (
@@ -242,10 +288,22 @@ fn read_arrow_stream_wkb(
             attr_idx = Some(idx);
         }
     }
+    if let Some(name) = attribute
+        && attr_idx.is_none()
+    {
+        return Err(format!(
+            "Arrow attribute column '{name}' not found in the zone stream"
+        ));
+    }
     let geom_idx = geom_idx.ok_or_else(|| {
         "Arrow stream does not contain a WKB binary geometry column (Binary, LargeBinary or BinaryView)"
             .to_string()
     })?;
+    let detected_crs = match geoarrow_field_crs(schema.field(geom_idx)) {
+        Ok(crs) => crs,
+        Err(_) if has_explicit_crs => None,
+        Err(err) => return Err(err),
+    };
 
     let mut rows = Vec::new();
     for batch in reader {
@@ -279,7 +337,7 @@ fn read_arrow_stream_wkb(
             }?;
         }
     }
-    Ok(rows)
+    Ok((rows, detected_crs))
 }
 
 fn append_wkb_rows<'a>(
