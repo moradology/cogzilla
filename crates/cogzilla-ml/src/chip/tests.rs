@@ -770,3 +770,77 @@ async fn run_pipe_with_store_honors_continue_on_error() {
         vec!["patch_good.image.safetensors", "patch_good.json"]
     );
 }
+
+#[tokio::test]
+async fn reserved_and_duplicate_modality_names_rejected_before_writing() {
+    use cogzilla_tiler::MemoryByteStore;
+
+    let label = || {
+        Some(BurnedLabels::I32 {
+            data: vec![1; 16],
+            width: 4,
+            height: 4,
+        })
+    };
+    let cases: [&[&str]; 4] = [
+        &["mask"],
+        &["image", "mask"],
+        &["s2", "s2"],
+        &["image", "dem", "dem"],
+    ];
+    for names in cases {
+        let ep = EvaluatedPatch {
+            patch: dummy_patch("p"),
+            modalities: names.iter().map(|n| dummy_modality(n, 1, 4, 4)).collect(),
+            label: label(),
+        };
+
+        let mut sink = Vec::new();
+        assert!(
+            write_patch_to_tar(&mut TarWriter::new(&mut sink), &ep).is_err(),
+            "tar {names:?}"
+        );
+        assert!(
+            sink.is_empty(),
+            "tar {names:?} wrote members before rejecting"
+        );
+
+        for format in [ChipFormat::SafeTensorsDir, ChipFormat::GeoTiffDir] {
+            let tmp = TestTempDir::new("dir_names");
+            assert!(
+                write_dir_patch(tmp.path(), &ep, format).is_err(),
+                "dir {names:?}"
+            );
+            assert!(
+                sorted_entry_names(tmp.path()).is_empty(),
+                "dir {names:?} wrote files"
+            );
+        }
+
+        // `prepare` rejects the recipe before any patch is evaluated.
+        let tmp = TestTempDir::new("prepare_names");
+        let mut recipe = single_cog_recipe("mem://missing.tif");
+        let proto = recipe.modalities.pop().unwrap();
+        recipe.modalities = names
+            .iter()
+            .map(|n| ModalitySpec {
+                name: (*n).into(),
+                ..proto.clone()
+            })
+            .collect();
+        let cfg = ChipConfig {
+            recipe,
+            format: ChipFormat::SafeTensorsDir,
+            out_dir: tmp.path().to_path_buf(),
+            continue_on_error: true,
+            ..ChipConfig::default()
+        };
+        let err = run_chip_with_store(MemoryByteStore::new(), &[dummy_patch("p")], &cfg)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MlError::InvalidArgument(_)),
+            "prepare {names:?}: {err:?}"
+        );
+    }
+}

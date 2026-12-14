@@ -719,6 +719,34 @@ fn validate_filename_component(field: &str, value: &str) -> Result<(), MlError> 
     Ok(())
 }
 
+/// Suffix reserved for burned labels (`<id>.mask.<ext>`).
+const LABEL_SUFFIX: &str = "mask";
+
+/// Validate the full set of modality names that become output filename suffixes:
+/// each must be a safe filename component, none may be the reserved label suffix
+/// `mask`, and no two may be equal. Reserved/duplicate checks are case-insensitive
+/// so outputs cannot collide on case-insensitive filesystems either.
+pub(crate) fn validate_modality_names<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<(), MlError> {
+    let mut seen = HashSet::new();
+    for name in names {
+        validate_filename_component("modality name", name)?;
+        let folded = name.to_lowercase();
+        if folded == LABEL_SUFFIX {
+            return Err(MlError::InvalidArgument(format!(
+                "invalid modality name {name:?}: '{LABEL_SUFFIX}' is reserved for burned labels"
+            )));
+        }
+        if !seen.insert(folded) {
+            return Err(MlError::InvalidArgument(format!(
+                "duplicate modality name {name:?}: modality names must be unique (case-insensitive)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Write a single [`EvaluatedPatch`] into a [`TarWriter`] as WebDataset entries.
 pub fn write_patch_to_tar<W: Write>(
     tw: &mut TarWriter<W>,
@@ -726,8 +754,8 @@ pub fn write_patch_to_tar<W: Write>(
 ) -> Result<(), MlError> {
     let pid = &ep.patch.patch_id;
     validate_patch_id(pid)?;
+    validate_modality_names(ep.modalities.iter().map(|m| m.name.as_str()))?;
     for m in &ep.modalities {
-        validate_filename_component("modality name", &m.name)?;
         let st = encode_modality_safetensors(&ep.patch, m)?;
         let entry_name = format!("{pid}.{}.safetensors", m.name);
         tw.write_entry(&entry_name, &st)?;
@@ -947,9 +975,7 @@ impl<S: CogBlockStore + ByteStore + Clone + 'static> ChipRuntime<S> {
         patches: &[ManifestPatch],
         cfg: &ChipConfig,
     ) -> Result<(Self, Vec<ManifestPatch>), MlError> {
-        for m in &cfg.recipe.modalities {
-            validate_filename_component("modality name", &m.name)?;
-        }
+        validate_modality_names(cfg.recipe.modalities.iter().map(|m| m.name.as_str()))?;
         let ordered =
             select_and_order_patches(patches, cfg.seed, cfg.shuffle, cfg.shard.as_deref())?;
         for p in &ordered {
@@ -1441,6 +1467,7 @@ fn write_dir_patch(out_dir: &Path, ep: &EvaluatedPatch, format: ChipFormat) -> R
         ChipFormat::GeoTiffDir => ("tif", encode_modality_geotiff, encode_label_geotiff),
         ChipFormat::WebDatasetTar => unreachable!(),
     };
+    validate_modality_names(ep.modalities.iter().map(|m| m.name.as_str()))?;
     if let Some(primary) = ep.modalities.first() {
         write_atomic(
             &out_dir.join(format!("{pid}.{ext}")),
@@ -1448,7 +1475,6 @@ fn write_dir_patch(out_dir: &Path, ep: &EvaluatedPatch, format: ChipFormat) -> R
         )?;
     }
     for extra in ep.modalities.iter().skip(1) {
-        validate_filename_component("modality name", &extra.name)?;
         write_atomic(
             &out_dir.join(format!("{pid}.{}.{ext}", extra.name)),
             &encode_mod(&ep.patch, extra)?,
