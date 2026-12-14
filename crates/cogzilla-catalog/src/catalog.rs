@@ -2391,8 +2391,21 @@ impl MosaicJsonCatalog {
                 let tile = (normalize(min).floor() as u32).min(n - 1);
                 return Some((tile, tile));
             }
-            let start = normalize(min).floor().max(0.0);
-            let end = normalize(max).ceil().min(f64::from(n));
+            let mut start = normalize(min).floor();
+            let mut end = normalize(max).ceil();
+            if start == end {
+                // Both endpoints rounded to one edge. Recover the sides touched in
+                // meters, before adding the world offset loses the interval.
+                let edge = (start - f64::from(n) / 2.0) * tile_span;
+                if min < edge {
+                    start -= 1.0;
+                }
+                if max > edge {
+                    end += 1.0;
+                }
+            }
+            let start = start.max(0.0);
+            let end = end.min(f64::from(n));
             (start < end).then(|| (start as u32, end as u32 - 1))
         };
         let (x0, x1) = axis_range(min_x, max_x)?;

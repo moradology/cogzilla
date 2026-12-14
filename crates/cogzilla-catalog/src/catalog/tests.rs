@@ -1406,6 +1406,18 @@ fn mosaicjson_half_open_bounds_preserve_submeter_overlaps() {
     }"#,
     )
     .unwrap();
+    for delta in [1e-8, 1e-12] {
+        assert_eq!(
+            cat.query_bbox_3857(-delta, 1., delta, 2.),
+            ["/west.tif", "/east.tif"]
+        );
+        assert_eq!(
+            cat.query_bbox_3857(1., -delta, 2., delta),
+            ["/east.tif", "/south.tif"]
+        );
+        assert_eq!(cat.query_bbox_3857(-delta, 1., 0., 2.), ["/west.tif"]);
+        assert_eq!(cat.query_bbox_3857(0., 1., delta, 2.), ["/east.tif"]);
+    }
     for east in [0.5, 0.000_000_5] {
         assert_eq!(
             cat.query_bbox_3857(-1_000_000.0, 100.0, east, 1_000_100.0),

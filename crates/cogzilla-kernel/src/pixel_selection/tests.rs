@@ -200,6 +200,33 @@ fn first_keeps_the_first_value_and_knows_when_it_is_done() {
 }
 
 #[test]
+fn last_band_finite_score_beats_nan_in_either_order() {
+    let missing = [10., N];
+    let valid = [30., 5.];
+    for method in [Selection::LastBandLow, Selection::LastBandHigh] {
+        for scenes in [[missing, valid], [valid, missing]] {
+            let mut ordinary = Fold::try_new(method, 2, 1, None).unwrap().absent_as(N);
+            let mut independent = Fold::try_new(method, 2, 1, None).unwrap();
+            for [value, score] in scenes {
+                ordinary.add([value, score].into_iter(), false);
+                let scores = [(!score.is_nan()).then_some(LastBandScore::Float(f64::from(score)))];
+                independent.add_last_band(
+                    [value, N].into_iter(),
+                    false,
+                    N,
+                    Some(LastBandScores {
+                        values: &scores,
+                        absent: LastBandScore::Float(f64::NAN),
+                    }),
+                );
+            }
+            assert_eq!(ordinary.finish().unwrap().values, [30.]);
+            assert_eq!(independent.finish().unwrap().values, [30.]);
+        }
+    }
+}
+
+#[test]
 fn last_band_scores_follow_valid_samples_per_band() {
     for (method, [first, best, middle]) in [
         (Selection::LastBandHigh, [5., 100., 50.]),

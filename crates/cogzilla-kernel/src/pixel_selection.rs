@@ -189,6 +189,10 @@ pub enum LastBandScore {
 }
 
 impl LastBandScore {
+    fn is_nan(self) -> bool {
+        matches!(self, Self::Float(value) if value.is_nan())
+    }
+
     fn compare(self, other: Self) -> Option<std::cmp::Ordering> {
         use std::cmp::Ordering;
         fn compare_int_float(integer: i128, float: f64) -> Option<Ordering> {
@@ -760,7 +764,11 @@ impl<T: Sample> Fold<T> {
             };
             for index in (pixel..last).step_by(self.pixels) {
                 if !scene[index].is_nan()
-                    && (kept[index].is_nan() || score.compare(scores[index]) == Some(order))
+                    && (kept[index].is_nan()
+                        || match score.compare(scores[index]) {
+                            Some(cmp) => cmp == order,
+                            None => scores[index].is_nan() && !score.is_nan(),
+                        })
                 {
                     kept[index] = scene[index];
                     scores[index] = score;
