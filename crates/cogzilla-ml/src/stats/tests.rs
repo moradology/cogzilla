@@ -245,3 +245,34 @@ fn accumulate_patch_tracks_modalities_and_label_variants() {
     assert_eq!(class_counts[&1], 3);
     assert_eq!(class_counts[&2], 4);
 }
+
+#[tokio::test]
+async fn run_stats_with_store_rejects_duplicate_and_reserved_modality_names() {
+    use crate::recipe::{DatasetRecipe, ModalitySpec};
+    use cogzilla_tiler::MemoryByteStore;
+
+    let make_mod = |name: &str| -> ModalitySpec {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "uri": "mem://unused.tif"
+        }))
+        .unwrap()
+    };
+
+    for names in [&["dem", "dem"][..], &["dem", "DEM"], &["image", "mask"]] {
+        let cfg = StatsConfig {
+            recipe: DatasetRecipe {
+                modalities: names.iter().map(|n| make_mod(n)).collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let err = run_stats_with_store(MemoryByteStore::new(), &[], &cfg)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MlError::InvalidArgument(_)),
+            "names={names:?}: expected InvalidArgument, got {err:?}"
+        );
+    }
+}

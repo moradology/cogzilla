@@ -518,3 +518,36 @@ class_map = { forest = 1, "open water" = 2, 'urban-1' = 3, bare_soil = 4 }
     let err = parse_simple_toml_recipe(bad_sep).unwrap_err().to_string();
     assert!(err.contains("line 3"), "got: {err}");
 }
+
+#[test]
+fn validate_recipe_reserves_mask_and_rejects_duplicate_modality_names() {
+    let recipe = |names: &[&str], labels: bool| {
+        let mut toml = String::from("version = 1\n");
+        for n in names {
+            toml.push_str(&format!(
+                "[[modalities]]\nname = \"{n}\"\nkind = \"cog\"\nuri = \"mem://{n}.tif\"\n"
+            ));
+        }
+        if labels {
+            toml.push_str("[labels]\nuri = \"mem://labels.geojson\"\n");
+        }
+        parse_simple_toml_recipe(&toml)
+    };
+    for labels in [false, true] {
+        for names in [
+            &["mask"][..],
+            &["image", "mask"],
+            &["image", "Mask"],
+            &["s2", "s2"],
+            &["image", "dem", "dem"],
+            &["dem", "DEM"],
+        ] {
+            let err = recipe(names, labels).unwrap_err();
+            assert!(
+                matches!(err, MlError::InvalidArgument(ref m) if m.contains("reserved") || m.contains("duplicate")),
+                "{names:?} labels={labels}: {err:?}"
+            );
+        }
+        recipe(&["image", "dem", "masks"], labels).unwrap();
+    }
+}

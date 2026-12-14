@@ -189,6 +189,7 @@ pub async fn run_stats_with_store<S>(
 where
     S: CogBlockStore + ByteStore + Clone + 'static,
 {
+    crate::chip::validate_modality_names(cfg.recipe.modalities.iter().map(|m| m.name.as_str()))?;
     let mut selected = patches.to_vec();
     let mut rng = SplitMix64::new(cfg.seed);
     if let Some(max_n) = cfg.max_patches
