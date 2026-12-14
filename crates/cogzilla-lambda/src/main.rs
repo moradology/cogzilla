@@ -20,18 +20,36 @@ fn stage_remainder<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
 /// (mirrors `lambda_http::request::apigw_path_with_stage`, which only skips the prepend when the
 /// raw path already starts with `/{stage}/` or `AWS_LAMBDA_HTTP_IGNORE_STAGE_IN_PATH` is set).
 fn lambda_http_prepended_stage(raw_path: &str, stage: &str) -> bool {
-    std::env::var_os("AWS_LAMBDA_HTTP_IGNORE_STAGE_IN_PATH").is_none()
+    std::env::var("AWS_LAMBDA_HTTP_IGNORE_STAGE_IN_PATH").is_err()
         && !raw_path.starts_with(&format!("/{stage}/"))
+}
+
+/// Whether `domain` is an AWS API Gateway default `execute-api` endpoint (across commercial,
+/// China, and GovCloud/IC partitions), rather than a custom domain name.
+fn is_execute_api_domain(domain: &str) -> bool {
+    let host = domain
+        .split(':')
+        .next()
+        .unwrap_or(domain)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let Some((_, after)) = host.split_once(".execute-api.") else {
+        return false;
+    };
+    after.ends_with(".amazonaws.com")
+        || after.ends_with(".amazonaws.com.cn")
+        || after.ends_with(".c2s.ic.gov")
+        || after.ends_with(".sc2s.sgov.gov")
 }
 
 /// Resolve the application route path and public stage prefix for an API Gateway event.
 ///
 /// `uri_path` is the (percent-encoded) path `lambda_http` built, `raw_path` the event path.
 /// - v1 REST: `event.path` is always stage-relative, so the route is the raw path; the prefix
-///   `/{stage}` is public only when `requestContext.path` is exactly `/{stage}` + route (the
-///   execute-api domain), not on custom domains whose `requestContext.path` omits the stage.
-/// - v2 HTTP: `rawPath` carries `/{stage}` on the execute-api domain only, so a named stage is
-///   stripped there and left alone on custom domains.
+///   `/{stage}` is public when `requestContext.path` is `/{stage}` + route (or, when
+///   `requestContext.path` is absent, when `domainName` is absent or an AWS `execute-api` host).
+/// - v2 HTTP: `rawPath` carries `/{stage}` on the execute-api domain only (or when `domainName`
+///   is absent), so a named stage is stripped there and left alone on custom domains.
 ///
 /// Returns `None` when the URI should be forwarded unchanged.
 fn resolve_stage_route(
@@ -40,13 +58,15 @@ fn resolve_stage_route(
     ctx: &RequestContext,
 ) -> Option<(String, Option<String>)> {
     let (stage, public_v1_path, execute_api) = match ctx {
-        RequestContext::ApiGatewayV1(c) => (c.stage.as_deref(), Some(c.path.as_deref()), false),
+        RequestContext::ApiGatewayV1(c) => (
+            c.stage.as_deref(),
+            Some(c.path.as_deref()),
+            c.domain_name.as_deref().is_none_or(is_execute_api_domain),
+        ),
         RequestContext::ApiGatewayV2(c) => (
             c.stage.as_deref(),
             None,
-            c.domain_name
-                .as_deref()
-                .is_none_or(|d| d.contains(".execute-api.")),
+            c.domain_name.as_deref().is_none_or(is_execute_api_domain),
         ),
         _ => return None,
     };
@@ -63,12 +83,12 @@ fn resolve_stage_route(
         return Some((route.to_string(), None));
     }
     match public_v1_path {
-        Some(public) => {
-            let public_has_stage = public
-                .and_then(|p| stage_remainder(p, &prefix))
-                .is_some_and(|rest| rest == raw_path);
+        Some(Some(public)) => {
+            let public_has_stage =
+                stage_remainder(public, &prefix).is_some_and(|rest| rest == raw_path);
             Some((route.to_string(), public_has_stage.then_some(prefix)))
         }
+        Some(None) => Some((route.to_string(), execute_api.then_some(prefix))),
         None if execute_api => match stage_remainder(route, &prefix) {
             Some(rest) => Some((rest.to_string(), Some(prefix))),
             None => Some((route.to_string(), None)),

@@ -292,6 +292,22 @@ fn stage_routing_matches_aws_api_gateway_oracle() {
             None,
         ),
         ("/colorMaps", "", "colorMaps", custom, "/colorMaps", None),
+        (
+            "/colorMaps/viridis",
+            "",
+            "colorMaps",
+            "maps.execute-api.example.com",
+            "/colorMaps/viridis",
+            None,
+        ),
+        (
+            "/colorMaps/viridis",
+            "f=json",
+            "$default",
+            "abc123.lambda-url.us-east-1.on.aws",
+            "/colorMaps/viridis?f=json",
+            None,
+        ),
         ("/", "f=json", "prod", custom, "/?f=json", None),
     ];
     for (raw, query, stage, domain, want, want_prefix) in v2_cases {
@@ -303,6 +319,19 @@ fn stage_routing_matches_aws_api_gateway_oracle() {
             "v2 prefix {stage} {raw} {domain}"
         );
     }
+
+    // v1 missing `requestContext.path`: fall back to execute-api domain detection.
+    let v1_no_ctx_path_exec = apigw_v1_event_json("/colorMaps", null, "prod", "/prod/colorMaps")
+        .replace(r#""path": "/prod/colorMaps","#, "");
+    let req = lambda_http::request::from_str(&v1_no_ctx_path_exec).expect("valid v1 event");
+    assert_eq!(
+        routed(req),
+        ("/colorMaps".to_string(), Some("/prod".to_string()))
+    );
+    let v1_no_ctx_path_custom =
+        v1_no_ctx_path_exec.replace("api-id.execute-api.us-east-1.amazonaws.com", custom);
+    let req = lambda_http::request::from_str(&v1_no_ctx_path_custom).expect("valid v1 event");
+    assert_eq!(routed(req), ("/colorMaps".to_string(), None));
 
     // ALB: no stage concept, path and query forwarded unchanged.
     let alb = r#"{
@@ -320,7 +349,7 @@ fn stage_routing_matches_aws_api_gateway_oracle() {
         ("/prod/colorMaps/viridis?f=json".to_string(), None)
     );
 
-    // Function URL / bare request without API Gateway context: pass-through.
+    // Bare request without RequestContext: pass-through.
     let bare = lambda_http::http::Request::builder()
         .uri("/colorMaps/viridis?f=json")
         .body(Body::Empty)
