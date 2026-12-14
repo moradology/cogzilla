@@ -171,6 +171,18 @@ fn bad_filters_are_errors() {
         to_json(&deep),
         Err(CatalogError::InvalidCql2(ref msg)) if msg == "the filter is nested too deeply"
     ));
+    // Long left-associative operator chains are refused too, not recursed into.
+    for opr in ["-", "+", "*", "/", "^"] {
+        let chain = format!("a=1{}", format!("{opr}1").repeat(1000));
+        assert!(
+            matches!(
+                to_json(&chain),
+                Err(CatalogError::InvalidCql2(ref msg)) if msg == "the filter is nested too deeply"
+            ),
+            "{opr}"
+        );
+    }
+    assert!(to_json("a=1-1-1-1").is_ok());
     assert!(parse_only("a").is_ok_and(|(_, valid)| !valid));
 }
 

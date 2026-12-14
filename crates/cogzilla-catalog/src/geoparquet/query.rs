@@ -766,6 +766,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             wanted_assets,
             need_datetime,
         } = params;
+        let part_source = self.partitions.get(part_idx);
         let rg = &part.meta().row_groups()[rg_idx];
         let n_rows = rg.num_rows() as usize;
         if n_rows == 0 {
@@ -894,9 +895,18 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                     })
                     .transpose()
             };
-            let primary = take_dt_col(part.datetime_leaf)?.unwrap_or_else(|| vec![None; n_rows]);
+            let primary_col = take_dt_col(part.datetime_leaf)?;
             let starts = take_dt_col(part.start_datetime_leaf)?;
             let ends = take_dt_col(part.end_datetime_leaf)?;
+            // No datetime column at all: fall back to the Hive path's partition-level range.
+            let primary = primary_col.unwrap_or_else(|| {
+                let fallback = if starts.is_none() && ends.is_none() {
+                    part_source.and_then(|p| p.datetime_ns)
+                } else {
+                    None
+                };
+                vec![fallback; n_rows]
+            });
             if starts.is_none() && ends.is_none() {
                 primary
             } else {
@@ -921,7 +931,16 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
 
         let colls = match part.collection_leaf.and_then(|li| col_map.take(li)) {
             Some(dc) => dc.into_flat_strings()?,
-            None => vec![None; n_rows],
+            None => {
+                // No collection column: use the single partition-level value from the Hive path.
+                let fallback = part_source
+                    .and_then(|p| p.collections.as_deref())
+                    .and_then(|c| match c {
+                        [one] => Some(one.clone()),
+                        _ => None,
+                    });
+                vec![fallback; n_rows]
+            }
         };
 
         let row_assets = extract_row_assets(

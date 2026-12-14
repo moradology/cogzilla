@@ -711,12 +711,23 @@ fn build_geom_fb(gtype: u8, xy: &[f64], ends: &[u32]) -> Vec<u8> {
 #[test]
 fn parse_geometry_decodes_point_and_empty_point_as_null() {
     let pt_buf = build_geom_fb(GeometryType::Point as u8, &[12.5, -3.25], &[]);
-    let pt = parse_geometry(FbTable::root(&pt_buf).unwrap(), GeometryType::Unknown, 0).unwrap();
+    let pt = parse_geometry(
+        FbTable::root(&pt_buf).unwrap(),
+        GeometryType::Unknown,
+        0,
+        &mut test_budget(),
+    )
+    .unwrap();
     assert_eq!(pt, ZoneGeometry::Point([12.5, -3.25]));
 
     let empty_buf = build_geom_fb(GeometryType::Point as u8, &[], &[]);
-    let empty =
-        parse_geometry(FbTable::root(&empty_buf).unwrap(), GeometryType::Unknown, 0).unwrap();
+    let empty = parse_geometry(
+        FbTable::root(&empty_buf).unwrap(),
+        GeometryType::Unknown,
+        0,
+        &mut test_budget(),
+    )
+    .unwrap();
     assert_eq!(empty, ZoneGeometry::Null);
 }
 
@@ -724,13 +735,25 @@ fn parse_geometry_decodes_point_and_empty_point_as_null() {
 fn parse_geometry_decodes_multipoint_and_linestring() {
     let mp_buf = build_geom_fb(GeometryType::MultiPoint as u8, &[1.0, 2.0, 3.0, 4.0], &[]);
     assert_eq!(
-        parse_geometry(FbTable::root(&mp_buf).unwrap(), GeometryType::Unknown, 0).unwrap(),
+        parse_geometry(
+            FbTable::root(&mp_buf).unwrap(),
+            GeometryType::Unknown,
+            0,
+            &mut test_budget()
+        )
+        .unwrap(),
         ZoneGeometry::MultiPoint(vec![[1.0, 2.0], [3.0, 4.0]])
     );
 
     let ls_buf = build_geom_fb(GeometryType::LineString as u8, &[0.0, 0.0, 5.0, 5.0], &[]);
     assert_eq!(
-        parse_geometry(FbTable::root(&ls_buf).unwrap(), GeometryType::Unknown, 0).unwrap(),
+        parse_geometry(
+            FbTable::root(&ls_buf).unwrap(),
+            GeometryType::Unknown,
+            0,
+            &mut test_budget()
+        )
+        .unwrap(),
         ZoneGeometry::LineString(vec![[0.0, 0.0], [5.0, 5.0]])
     );
 }
@@ -743,7 +766,13 @@ fn parse_geometry_decodes_multilinestring() {
         &[2, 4],
     );
     assert_eq!(
-        parse_geometry(FbTable::root(&mls_buf).unwrap(), GeometryType::Unknown, 0).unwrap(),
+        parse_geometry(
+            FbTable::root(&mls_buf).unwrap(),
+            GeometryType::Unknown,
+            0,
+            &mut test_budget()
+        )
+        .unwrap(),
         ZoneGeometry::MultiLineString(vec![
             vec![[0.0, 0.0], [1.0, 1.0]],
             vec![[2.0, 2.0], [3.0, 3.0]],
@@ -779,7 +808,13 @@ fn parse_geometry_decodes_multipolygon_from_parts() {
         ],
     );
     let bytes = fb.finish(root);
-    let geom = parse_geometry(FbTable::root(&bytes).unwrap(), GeometryType::Unknown, 0).unwrap();
+    let geom = parse_geometry(
+        FbTable::root(&bytes).unwrap(),
+        GeometryType::Unknown,
+        0,
+        &mut test_budget(),
+    )
+    .unwrap();
     match geom {
         ZoneGeometry::MultiPolygon(polys) => {
             assert_eq!(polys.len(), 2);
@@ -811,7 +846,12 @@ fn parse_geometry_rejects_non_polygon_part_inside_multipolygon() {
     );
     let bytes = fb.finish(root);
     assert!(matches!(
-        parse_geometry(FbTable::root(&bytes).unwrap(), GeometryType::Unknown, 0),
+        parse_geometry(
+            FbTable::root(&bytes).unwrap(),
+            GeometryType::Unknown,
+            0,
+            &mut test_budget()
+        ),
         Err(IoError::InvalidZone(_))
     ));
 }
@@ -824,7 +864,13 @@ fn parse_geometry_decodes_multipolygon_from_flat_xy_and_empty() {
         &[],
     );
     assert_eq!(
-        parse_geometry(FbTable::root(&flat).unwrap(), GeometryType::Unknown, 0).unwrap(),
+        parse_geometry(
+            FbTable::root(&flat).unwrap(),
+            GeometryType::Unknown,
+            0,
+            &mut test_budget()
+        )
+        .unwrap(),
         ZoneGeometry::MultiPolygon(vec![vec![vec![
             [0.0, 0.0],
             [1.0, 0.0],
@@ -835,7 +881,13 @@ fn parse_geometry_decodes_multipolygon_from_flat_xy_and_empty() {
 
     let empty = build_geom_fb(GeometryType::MultiPolygon as u8, &[], &[]);
     assert_eq!(
-        parse_geometry(FbTable::root(&empty).unwrap(), GeometryType::Unknown, 0).unwrap(),
+        parse_geometry(
+            FbTable::root(&empty).unwrap(),
+            GeometryType::Unknown,
+            0,
+            &mut test_budget()
+        )
+        .unwrap(),
         ZoneGeometry::MultiPolygon(Vec::new())
     );
 }
@@ -843,7 +895,13 @@ fn parse_geometry_decodes_multipolygon_from_flat_xy_and_empty() {
 #[test]
 fn parse_geometry_inherits_header_default_type_when_raw_type_is_zero() {
     let buf = build_geom_fb(0, &[3.0, 4.0], &[]);
-    let geom = parse_geometry(FbTable::root(&buf).unwrap(), GeometryType::Point, 0).unwrap();
+    let geom = parse_geometry(
+        FbTable::root(&buf).unwrap(),
+        GeometryType::Point,
+        0,
+        &mut test_budget(),
+    )
+    .unwrap();
     assert_eq!(geom, ZoneGeometry::Point([3.0, 4.0]));
 }
 
@@ -851,19 +909,37 @@ fn parse_geometry_inherits_header_default_type_when_raw_type_is_zero() {
 fn parse_geometry_unknown_type_infers_geometry_from_xy_count() {
     let pt_buf = build_geom_fb(0, &[1.0, 2.0], &[]);
     assert_eq!(
-        parse_geometry(FbTable::root(&pt_buf).unwrap(), GeometryType::Unknown, 0).unwrap(),
+        parse_geometry(
+            FbTable::root(&pt_buf).unwrap(),
+            GeometryType::Unknown,
+            0,
+            &mut test_budget()
+        )
+        .unwrap(),
         ZoneGeometry::Point([1.0, 2.0])
     );
 
     let poly_buf = build_geom_fb(0, &[0.0, 0.0, 1.0, 0.0, 1.0, 1.0], &[]);
     assert_eq!(
-        parse_geometry(FbTable::root(&poly_buf).unwrap(), GeometryType::Unknown, 0).unwrap(),
+        parse_geometry(
+            FbTable::root(&poly_buf).unwrap(),
+            GeometryType::Unknown,
+            0,
+            &mut test_budget()
+        )
+        .unwrap(),
         ZoneGeometry::Polygon(vec![vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]])
     );
 
     let empty_buf = build_geom_fb(0, &[], &[]);
     assert_eq!(
-        parse_geometry(FbTable::root(&empty_buf).unwrap(), GeometryType::Unknown, 0).unwrap(),
+        parse_geometry(
+            FbTable::root(&empty_buf).unwrap(),
+            GeometryType::Unknown,
+            0,
+            &mut test_budget()
+        )
+        .unwrap(),
         ZoneGeometry::Null
     );
 }
@@ -872,7 +948,12 @@ fn parse_geometry_unknown_type_infers_geometry_from_xy_count() {
 fn parse_geometry_rejects_depth_exceeding_8() {
     let pt_buf = build_geom_fb(GeometryType::Point as u8, &[0.0, 0.0], &[]);
     assert!(matches!(
-        parse_geometry(FbTable::root(&pt_buf).unwrap(), GeometryType::Unknown, 9),
+        parse_geometry(
+            FbTable::root(&pt_buf).unwrap(),
+            GeometryType::Unknown,
+            9,
+            &mut test_budget()
+        ),
         Err(IoError::InvalidZone(_))
     ));
 }
@@ -1095,7 +1176,12 @@ fn malformed_geometry_rejects_odd_xy() {
         let buf = build_geom_fb(ty as u8, &[0., 0., 1., 1., 2.], &[]);
         assert!(
             matches!(
-                parse_geometry(FbTable::root(&buf).unwrap(), GeometryType::Unknown, 0),
+                parse_geometry(
+                    FbTable::root(&buf).unwrap(),
+                    GeometryType::Unknown,
+                    0,
+                    &mut test_budget()
+                ),
                 Err(IoError::InvalidZone(_))
             ),
             "{ty:?}"
@@ -1110,10 +1196,19 @@ fn malformed_geometry_requires_complete_increasing_ends() {
         let buf = build_geom_fb(GeometryType::Polygon as u8, &xy, ends);
         assert!(
             matches!(
-                parse_geometry(FbTable::root(&buf).unwrap(), GeometryType::Unknown, 0),
+                parse_geometry(
+                    FbTable::root(&buf).unwrap(),
+                    GeometryType::Unknown,
+                    0,
+                    &mut test_budget()
+                ),
                 Err(IoError::InvalidZone(_))
             ),
             "{ends:?}"
         );
     }
+}
+
+fn test_budget() -> usize {
+    MAX_GEOMETRY_NODES
 }
