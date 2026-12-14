@@ -667,6 +667,25 @@ def test_zonal_stats_returns_requested_percentiles():
         assert row[key] == pytest.approx(50.0, abs=1e-9)
 
 
+def test_zonal_stats_id_field_not_overwritten_by_id_property():
+    """A property named "id" must not replace the resolved zone id (#2822)."""
+    ds = cogzilla.open_cog(_make_minimal_geotiff_bytes(8, 8, fill=50))
+    feat = {
+        "type": "Feature",
+        "id": "feat-A",
+        "properties": {"id": 17, "parcel_id": 9001},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[1.0, 1.0], [7.0, 1.0], [7.0, 7.0], [1.0, 7.0], [1.0, 1.0]]],
+        },
+    }
+    row = cogzilla.zonal_stats(ds, feat, id_field="parcel_id", max_size=8).to_dicts()[0]
+    assert row["id"] == 9001
+    assert row["parcel_id"] == 9001
+    row = cogzilla.zonal_stats(ds, feat, max_size=8).to_dicts()[0]
+    assert row["id"] == "feat-A"
+
+
 def test_stub_covers_cogzilla_public_api_and_py_typed():
     """Verify every public attribute of cogzilla._cogzilla appears in _cogzilla.pyi."""
     import ast

@@ -289,12 +289,11 @@ fn flatten_zone_record(
     rec: ZoneStatsRecord,
     requested_keys: Option<&[String]>,
 ) -> serde_json::Map<String, serde_json::Value> {
-    let mut row = serde_json::Map::new();
+    let mut row = rec.properties;
+    // The resolved zone identifier (`id_field`, feature id, or row index) owns the `"id"`
+    // column; a feature property that happens to be named `"id"` must not replace it.
     if !rec.id.is_null() {
         row.insert("id".to_string(), rec.id);
-    }
-    for (k, v) in rec.properties {
-        row.insert(k, v);
     }
     if let Some(bands_obj) = rec.statistics.as_object() {
         let single_band = bands_obj.len() == 1;
