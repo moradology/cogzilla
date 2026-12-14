@@ -383,9 +383,10 @@ impl TileCache {
             let affected = match &entry.sources {
                 Some(sources) => {
                     include_versioned
-                        && sources
+                        && (sources
                             .iter()
                             .any(|source| uris.contains(&source.uri.as_str()))
+                            || tile_key_url_param_matches(key, uris) == Some(true))
                 }
                 None => tile_key_affected_by_uris(key, uris),
             };
@@ -788,15 +789,8 @@ impl EvictTarget for TileCache {
 /// query parameters (`url=`, `dem_url=`, etc.), so an unrelated `/cog/` entry is guaranteed
 /// unaffected and stays cached. Multi-asset or registered-name routes (`/stac/`, `/mosaicjson/`,
 /// `/pgstac/`, `/datasets/`, `/tiles/`) are conservatively evicted so stale tiles are never served.
-fn tile_key_affected_by_uris(key: &str, uris: &[&str]) -> bool {
-    let path_part = key.split('?').next().unwrap_or(key);
-    let is_cog_route = path_part.starts_with("/cog/") || path_part.starts_with("GET:/cog/");
-    if !is_cog_route {
-        return true;
-    }
-    let Some((_, rest)) = key.split_once('?') else {
-        return true;
-    };
+fn tile_key_url_param_matches(key: &str, uris: &[&str]) -> Option<bool> {
+    let (_, rest) = key.split_once('?')?;
     let query = rest.split('#').next().unwrap_or(rest);
     let mut saw_url_param = false;
     for pair in query.split('&') {
@@ -808,17 +802,26 @@ fn tile_key_affected_by_uris(key: &str, uris: &[&str]) -> bool {
         if k.eq_ignore_ascii_case("url") || k.to_ascii_lowercase().ends_with("_url") {
             saw_url_param = true;
             if uris.contains(&v) {
-                return true;
+                return Some(true);
             }
             if v.contains('%') || v.contains('+') {
                 let decoded = crate::api::parsing::percent_decode(v);
                 if uris.iter().any(|u| *u == decoded) {
-                    return true;
+                    return Some(true);
                 }
             }
         }
     }
-    !saw_url_param
+    saw_url_param.then_some(false)
+}
+
+fn tile_key_affected_by_uris(key: &str, uris: &[&str]) -> bool {
+    let path_part = key.split('?').next().unwrap_or(key);
+    let is_cog_route = path_part.starts_with("/cog/") || path_part.starts_with("GET:/cog/");
+    if !is_cog_route {
+        return true;
+    }
+    tile_key_url_param_matches(key, uris).unwrap_or(true)
 }
 
 #[cfg(test)]

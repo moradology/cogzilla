@@ -27,7 +27,9 @@ use crate::http::ogc::{
 };
 use crate::http::parsing::parse_tile_path;
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, cached_mosaic_tile};
+use crate::http::request_helpers::{
+    TileGridPlan, build_tile_geobox, cached_mosaic_tile, ensure_sources_fresh_for_cache,
+};
 use crate::http::responses::{attach_tile_geo_headers, to_http_response, to_http_response_cached};
 use crate::http::statistics::FailedAssetSink;
 use crate::stats::{PolygonMask, encode_auto_image};
@@ -338,6 +340,10 @@ pub(super) async fn render_mosaic_endpoint_tile(
         ),
         None => format!("{path}?{raw_query}{source_id}"),
     };
+
+    if pq.dem_url.is_some() {
+        let _ = ensure_sources_fresh_for_cache(engine, &[], pq.dem_url.as_deref()).await;
+    }
 
     // Empty tiles depend only on the catalog revision already in the key.
     let empty = match &plan {
