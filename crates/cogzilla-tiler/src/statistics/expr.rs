@@ -1,86 +1,18 @@
 //! Expression-based statistics computation (CPU + GPU fast paths).
 
 use cogzilla_io::OpenedCog;
-use cogzilla_kernel::{BandSource, ResampleMode};
 use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions};
 
-use crate::band_stats::{BandStatsAcc, BandStatsFinalize, gpu_band_stats_to_json};
+use crate::band_stats::{BandStatsAcc, BandStatsFinalize};
 
-use super::band_unscale_needs_f64;
 use super::tiles::StatsTiles;
-
-pub(super) fn build_stats_separable_coords(
-    ifd: &cogzilla_tiff::IfdMeta,
-    step: usize,
-    tile_xs: &Option<Vec<Vec<usize>>>,
-    tile_ys: &Option<Vec<Vec<usize>>>,
-) -> (Vec<f32>, Vec<f32>) {
-    if let (Some(xs_all), Some(ys_all)) = (tile_xs, tile_ys) {
-        let mut u = Vec::new();
-        for (tx, xs) in xs_all.iter().enumerate() {
-            let base_x = tx as u32 * ifd.tile_width;
-            for &lx in xs {
-                u.push((base_x + lx as u32) as f32);
-            }
-        }
-        let mut v = Vec::new();
-        for (ty, ys) in ys_all.iter().enumerate() {
-            let base_y = ty as u32 * ifd.tile_height;
-            for &ly in ys {
-                v.push((base_y + ly as u32) as f32);
-            }
-        }
-        (u, v)
-    } else {
-        let st = step.max(1);
-        let u = (0..ifd.width as usize)
-            .step_by(st)
-            .map(|x| x as f32)
-            .collect();
-        let v = (0..ifd.height as usize)
-            .step_by(st)
-            .map(|y| y as f32)
-            .collect();
-        (u, v)
-    }
-}
-
-pub(super) fn stats_band_blocks(
-    fetched: &StatsTiles,
-    n_tiles: usize,
-    bi: usize,
-) -> Vec<Option<&cogzilla_codec::DecodedBand>> {
-    match fetched {
-        StatsTiles::Chunky { tiles, .. } => tiles
-            .iter()
-            .take(n_tiles)
-            .map(|o| {
-                o.as_ref()
-                    .and_then(|t| t.bands.get(bi))
-                    .filter(|tb| !tb.stats.all_nodata)
-            })
-            .collect(),
-        StatsTiles::Planar { band_tiles, .. } => {
-            if let Some(bt) = band_tiles.get(bi) {
-                bt.iter()
-                    .take(n_tiles)
-                    .map(|o| {
-                        o.as_ref()
-                            .and_then(|t| t.bands.first())
-                            .filter(|tb| !tb.stats.all_nodata)
-                    })
-                    .collect()
-            } else {
-                vec![None; n_tiles]
-            }
-        }
-    }
-}
 
 pub(super) struct ExprStatsParams<'a> {
     pub(super) cog: &'a OpenedCog,
+    #[allow(dead_code)] // retained for callers; GPU fast path that used it was removed
     pub(super) ifd_idx: usize,
     pub(super) ifd: &'a cogzilla_tiff::IfdMeta,
+    #[allow(dead_code)]
     pub(super) poly_mask: Option<&'a PolygonMask>,
     pub(super) unscale: bool,
     pub(super) nodata_override: Option<f64>,
@@ -99,9 +31,9 @@ pub(super) fn compute_expression_statistics_cpu(
 ) -> serde_json::Value {
     let ExprStatsParams {
         cog,
-        ifd_idx,
         ifd,
-        poly_mask,
+        ifd_idx: _,
+        poly_mask: _,
         unscale,
         nodata_override,
         step,
@@ -115,110 +47,6 @@ pub(super) fn compute_expression_statistics_cpu(
     let tile_masks = match &fetched {
         StatsTiles::Chunky { tile_masks, .. } | StatsTiles::Planar { tile_masks, .. } => tile_masks,
     };
-
-    // 1-pass fused GPU fast path for unmasked `/cog/statistics?expression=...`:
-    // evaluates each expression + 3-stage histogram/percentile reduction directly on the GPU
-    // (12 KB readback, zero CPU pixel loop, zero 67 MB Vec<f32> alloc/upload).
-    // The GPU unscales in f32, so a scale/offset f32 cannot hold takes the CPU's f64 unscale.
-    if poly_mask.is_none()
-        && tile_masks.is_none()
-        && !ifd.sample_type.needs_f64()
-        && !opts.categorical
-        && opts.histogram_edges.is_none()
-        && let Some(gpu_ref) = gpu
-        && exprs
-            .iter()
-            .all(|(_, prog)| !prog.used_bands.is_empty() && prog.used_bands.len() <= 8)
-        && !(unscale
-            && exprs.iter().any(|(_, prog)| {
-                prog.used_bands
-                    .iter()
-                    .any(|&b1| band_unscale_needs_f64(cog, usize::from(b1.saturating_sub(1))))
-            }))
-    {
-        let (u_cols, v_rows) = build_stats_separable_coords(ifd, step, tile_xs, tile_ys);
-        if u_cols.len().saturating_mul(v_rows.len()) == denom_pixels
-            && !u_cols.is_empty()
-            && !v_rows.is_empty()
-        {
-            let coords = crate::gpu::BboxCoordSource::Separable {
-                u: &u_cols,
-                v: &v_rows,
-            };
-            let hist_bins = opts.histogram_bins.clamp(1, 1000);
-            let n_tiles = (ifd.tiles_across * ifd.tiles_down) as usize;
-            if let Some(gpu_val) =
-                super::cpu::run_parallel_gpu_stats(exprs, |i, (expr_str, prog)| {
-                    type BandBlocksWithScale<'a> =
-                        (Vec<Option<&'a cogzilla_codec::DecodedBand>>, (f64, f64));
-                    let ref_vecs: Vec<BandBlocksWithScale<'_>> = prog
-                        .used_bands
-                        .iter()
-                        .map(|&b1| {
-                            let bi = b1.saturating_sub(1) as usize;
-                            let so = if unscale {
-                                (cog.index.band_scale_f64(bi), cog.index.band_offset_f64(bi))
-                            } else {
-                                (1.0, 0.0)
-                            };
-                            (stats_band_blocks(&fetched, n_tiles, bi), so)
-                        })
-                        .collect();
-                    let srcs: Vec<BandSource<'_>> = ref_vecs
-                        .iter()
-                        .map(|(blocks, (sc, off))| {
-                            super::cpu::build_full_ifd_band_source(
-                                ifd,
-                                blocks,
-                                nodata_override,
-                                *sc,
-                                *off,
-                            )
-                        })
-                        .collect();
-                    let cache_key = crate::gpu::GpuBackend::multiband_key(
-                        cog.id,
-                        ifd_idx,
-                        cogzilla_raster::DecodeMask::Apply,
-                        &prog.used_bands,
-                        &srcs,
-                    );
-                    let gs = gpu_ref
-                        .try_render_bbox(
-                            coords,
-                            &crate::gpu::GpuBboxBands::Expr {
-                                cache_key,
-                                srcs: &srcs,
-                                prog,
-                            },
-                            &crate::gpu::GpuBboxOutput::Stats {
-                                resample: ResampleMode::Nearest,
-                                num_bins: hist_bins,
-                                hist_range: opts.histogram_range,
-                                percentiles: &opts.percentiles,
-                            },
-                        )
-                        .and_then(crate::gpu::GpuBboxResult::into_stats)?;
-                    Some((
-                        format!("b{}", i + 1),
-                        gpu_band_stats_to_json(
-                            &gs,
-                            denom_pixels,
-                            expr_str,
-                            opts,
-                            HistDtype::for_expression(
-                                expr_str,
-                                cogzilla_zonal::hist_dtype_for(ifd.sample_type, unscale),
-                            ),
-                            None,
-                        )?,
-                    ))
-                })
-            {
-                return gpu_val;
-            }
-        }
-    }
 
     let mut accs: Vec<Vec<f32>> = (0..exprs.len())
         .map(|_| Vec::with_capacity(denom_pixels.min(1 << 20)))

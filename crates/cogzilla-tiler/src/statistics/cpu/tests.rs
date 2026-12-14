@@ -7,6 +7,7 @@ use cogzilla_codec::{
 use cogzilla_raster::{GeoKeys, SampleType};
 
 use super::*;
+use crate::statistics::scale_offset_needs_f64;
 
 fn make_f32_band(w: u32, h: u32, vals: &[f32], all_nodata: bool) -> DecodedBand {
     assert_eq!(vals.len(), (w * h) as usize);

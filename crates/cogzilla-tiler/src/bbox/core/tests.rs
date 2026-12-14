@@ -1785,9 +1785,6 @@ async fn render_bbox_core_multi_cog_homogeneous_fused_stats_and_rpc00b() {
     .await
     .unwrap();
     match out {
-        BboxRenderOutput::Stats(val) => {
-            assert!(val.is_object(), "expected JSON object stats: {val}");
-        }
         BboxRenderOutput::Bytes(raw, _) => {
             let vals = decode_f32s(&raw);
             assert_eq!(vals.len(), 16);

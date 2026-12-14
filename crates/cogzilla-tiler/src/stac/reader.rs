@@ -235,6 +235,41 @@ async fn sample_assets_point_values<S: CogBlockStore, Z: ByteStore>(
     try_join_all(futs).await
 }
 
+/// Evaluate a rewritten (slot-indexed) expression over per-slot point samples.
+///
+/// A slot that is missing or non-finite yields `None` unless the expression contains
+/// `where`, in which case it is treated as NaN, matching the raster `read` path.
+fn eval_point_expression(
+    expr_str: &str,
+    slot_vals: &[Option<f64>],
+) -> Result<(Vec<Option<f64>>, Vec<String>), TilerError> {
+    let mut expr_vals = Vec::new();
+    let mut expr_names = Vec::new();
+    for (ei, part) in expression_parts(expr_str).enumerate() {
+        let prog = ExprProgram::compile(part).map_err(TilerError::BadRequest)?;
+        let allow_nan = prog.contains_where();
+        let mut b_vals = Vec::with_capacity(prog.used_bands.len());
+        let mut all_valid = true;
+        for &b1 in &prog.used_bands {
+            match slot_vals.get((b1 - 1) as usize).copied().flatten() {
+                Some(v) if v.is_finite() => b_vals.push(v as f32),
+                _ if allow_nan => b_vals.push(f32::NAN),
+                _ => {
+                    all_valid = false;
+                    break;
+                }
+            }
+        }
+        let out_v = all_valid
+            .then(|| prog.eval(&b_vals))
+            .filter(|r| r.is_finite())
+            .map(f64::from);
+        expr_vals.push(out_v);
+        expr_names.push(format!("b{}", ei + 1));
+    }
+    Ok((expr_vals, expr_names))
+}
+
 /// Single-item STAC dataset reader supporting homogeneous COG, mixed-resolution COG+COG,
 /// and mixed COG+Zarr assets.
 pub struct StacReader<S: CogBlockStore, Z: ByteStore = S> {
@@ -711,6 +746,7 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
         let poly = self.assets.as_polymorphic();
         let slot_bands = self.slot_bands.clone();
         let names = self.asset_names.clone();
+        let rewritten_expr = self.rewritten_expr.clone();
         let mut opts = opts.clone();
         if opts.nodata_override.is_none() {
             opts.nodata_override = self.default_nodata;
@@ -719,6 +755,14 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
             let values =
                 sample_assets_point_values(&ctx, &poly, slot_bands.as_deref(), lon, lat, &opts)
                     .await?;
+            if let Some(ref expr_str) = rewritten_expr {
+                let (values, band_names) = eval_point_expression(expr_str, &values)?;
+                return Ok(PointResult {
+                    coordinates: [lon, lat],
+                    values,
+                    band_names,
+                });
+            }
             Ok(PointResult {
                 coordinates: [lon, lat],
                 values,
@@ -985,34 +1029,11 @@ impl<S: CogBlockStore> DatasetReader for StacMultiEpochReader<S> {
                 sample_assets_point_values(&ctx, &assets, slot_bands.as_deref(), lon, lat, &opts)
                     .await?;
             if let Some(ref expr_str) = rewritten_expr {
-                let mut expr_vals = Vec::new();
-                let mut expr_names = Vec::new();
-                for (ei, part) in expression_parts(expr_str).enumerate() {
-                    let prog = ExprProgram::compile(part).map_err(TilerError::BadRequest)?;
-                    let allow_nan = prog.contains_where();
-                    let mut b_vals = Vec::with_capacity(prog.used_bands.len());
-                    let mut all_valid = true;
-                    for &b1 in &prog.used_bands {
-                        match slot_vals.get((b1 - 1) as usize).copied().flatten() {
-                            Some(v) if v.is_finite() => b_vals.push(v as f32),
-                            _ if allow_nan => b_vals.push(f32::NAN),
-                            _ => {
-                                all_valid = false;
-                                break;
-                            }
-                        }
-                    }
-                    let out_v = all_valid
-                        .then(|| prog.eval(&b_vals))
-                        .filter(|r| r.is_finite())
-                        .map(f64::from);
-                    expr_vals.push(out_v);
-                    expr_names.push(format!("b{}", ei + 1));
-                }
+                let (values, band_names) = eval_point_expression(expr_str, &slot_vals)?;
                 return Ok(PointResult {
                     coordinates: [lon, lat],
-                    values: expr_vals,
-                    band_names: expr_names,
+                    values,
+                    band_names,
                 });
             }
             Ok(PointResult {
