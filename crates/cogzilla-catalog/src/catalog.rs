@@ -864,8 +864,8 @@ fn lon_to_3857_x(lon: f64) -> f64 {
 
 /// Convert WGS84 `[min_lon, min_lat, max_lon, max_lat]` (degrees) to EPSG:3857 meters.
 ///
-/// Antimeridian-crossing boxes collapse to the full Web Mercator X span; use
-/// [`wgs84_bbox_to_3857_parts`] where the exact two-sided footprint matters.
+/// Antimeridian-crossing boxes collapse to the full Web Mercator X span; internal
+/// callers needing the exact two-sided footprint use `wgs84_bbox_to_3857_parts`.
 pub fn wgs84_bbox_to_3857(bbox: [f64; 4]) -> [f64; 4] {
     let lon_to_x = lon_to_3857_x;
     let lat_to_y = |lat: f64| -> f64 {
