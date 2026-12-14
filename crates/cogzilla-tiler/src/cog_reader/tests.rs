@@ -1996,9 +1996,12 @@ async fn rgba_band_selection_all_reads_data_bands_and_masks_by_alpha() {
 
     let pt = reader.point(0.5, 1.5, &PointOpts::default()).await.unwrap();
     assert_eq!(pt.values, [Some(10.0), Some(20.0), Some(30.0)]);
-    let stats = reader
-        .statistics(&DatasetStatsOpts::default())
-        .await
-        .unwrap();
-    assert_eq!(stats.bands.keys().collect::<Vec<_>>(), ["b1", "b2", "b3"]);
+    #[cfg(feature = "zonal")]
+    {
+        let stats = reader
+            .statistics(&DatasetStatsOpts::default())
+            .await
+            .unwrap();
+        assert_eq!(stats.bands.keys().collect::<Vec<_>>(), ["b1", "b2", "b3"]);
+    }
 }
