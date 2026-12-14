@@ -108,3 +108,100 @@ fn traversal_guard_backslash_policy() {
         }
     }
 }
+
+/// Byte-level oracle: decode `%XX` (RFC 3986 hex pair) only when the byte is ASCII,
+/// copy every other byte verbatim.
+fn ascii_percent_decode_oracle(s: &str) -> String {
+    fn hex(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
+            && h < 8
+        {
+            out.push(h << 4 | l);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(out).expect("ASCII-only decoding preserves UTF-8")
+}
+
+#[test]
+fn decode_percent_once_preserves_utf8_2848() {
+    let cases = [
+        ("café/中/🛰️", "café/中/🛰️"),
+        ("caf%C3%A9", "caf%C3%A9"),
+        ("%F0%9F%9B%B0%EF%B8%8F", "%F0%9F%9B%B0%EF%B8%8F"),
+        ("%80%FF%C0%AF", "%80%FF%C0%AF"),
+        ("%ZZ %2 %", "%ZZ %2 %"),
+        ("%2e%2E%2f", "../"),
+        ("%252e", "%2e"),
+        ("é%41ü%00", "éAü\0"),
+        ("日本語/%2e%2e/etc", "日本語/../etc"),
+        ("caf%C3%A9/%2e%2e", "caf%C3%A9/.."),
+        ("%é%41", "%éA"),
+    ];
+    for (input, want) in cases {
+        assert_eq!(decode_percent_once(input), want, "{input}");
+        assert_eq!(ascii_percent_decode_oracle(input), want, "{input}");
+    }
+    let alphabet = [
+        "%", "2", "e", "F", "f", "0", "8", "/", ".", "é", "中", "🛰", "G", "a",
+    ];
+    let mut seed = 0x2848_u64;
+    for _ in 0..5000 {
+        let mut s = String::new();
+        for _ in 0..(seed % 12) {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            s.push_str(alphabet[(seed >> 33) as usize % alphabet.len()]);
+        }
+        let got = decode_percent_once(&s);
+        assert_eq!(got, ascii_percent_decode_oracle(&s), "{s:?}");
+        if got.len() == s.len() {
+            assert_eq!(
+                got, s,
+                "no escape decoded, so output must equal input: {s:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn traversal_guard_non_ascii_paths_2848() {
+    for benign in [
+        "datos/españa/café.tif",
+        "日本語/データ.tif",
+        "🛰️/scene.tif",
+        "caf%C3%A9.tif",
+        "%FF%C0%AF",
+    ] {
+        assert!(!has_encoded_traversal_or_control(benign, true), "{benign}");
+    }
+    for bad in [
+        "café/../secret",
+        "café/%2e%2e/secret",
+        "café/%252e%252e/secret",
+        "日本語/%2e%2e/etc",
+        "caf%C3%A9/%2e%2e",
+        "é%00",
+        "é%0a",
+        "é%2500",
+    ] {
+        assert!(has_encoded_traversal_or_control(bad, false), "{bad}");
+    }
+}

@@ -78,9 +78,14 @@ pub fn percent_decode_utf8(
     String::from_utf8(percent_decode_bytes(input, plus_as_space))
 }
 
+/// Decode only `%XX` escapes that yield an ASCII byte; everything else (including
+/// non-ASCII escapes like `%C3` and literal multi-byte UTF-8) is copied verbatim.
+/// Each decoded escape replaces three ASCII bytes with one, so every slice boundary
+/// is a char boundary and the result is always valid UTF-8.
 fn decode_percent_once(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
+    let mut copied = 0;
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%'
@@ -92,14 +97,16 @@ fn decode_percent_once(s: &str) -> String {
         {
             let byte = ((h1 << 4) | h2) as u8;
             if byte.is_ascii() {
+                out.push_str(&s[copied..i]);
                 out.push(byte as char);
                 i += 3;
+                copied = i;
                 continue;
             }
         }
-        out.push(b[i] as char);
         i += 1;
     }
+    out.push_str(&s[copied..]);
     out
 }
 
