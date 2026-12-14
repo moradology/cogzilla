@@ -248,7 +248,105 @@ fn import_integer_attributes() {
     check_integer_attribute!(Int32Array, -1, i32::MIN, -1, -2_147_483_648);
     check_integer_attribute!(UInt32Array, 1, u32::MAX, 1, 4_294_967_295);
     check_integer_attribute!(Int64Array, -1, i64::MIN, -1, i64::MIN);
-    check_integer_attribute!(UInt64Array, 1, u64::MAX, 1, -1);
+    check_integer_attribute!(UInt64Array, 1, i64::MAX as u64, 1, i64::MAX);
+}
+
+#[test]
+fn import_attribute_schema_matches_oracle() {
+    use DataType::*;
+    let expected_supported_datatype = [
+        (Int8, true),
+        (Int16, true),
+        (Int32, true),
+        (Int64, true),
+        (UInt8, true),
+        (UInt16, true),
+        (UInt32, true),
+        (UInt64, true),
+        (Utf8, true),
+        (LargeUtf8, true),
+        (Utf8View, true),
+        (Null, true),
+        (Float32, false),
+        (Float64, false),
+        (Boolean, false),
+        (Binary, false),
+        (LargeBinary, false),
+        (FixedSizeBinary(4), false),
+        (Date32, false),
+        (List(Arc::new(Field::new("item", Int32, true))), false),
+        (Struct(vec![Field::new("x", Int32, true)].into()), false),
+    ];
+    for (value_type, supported) in expected_supported_datatype {
+        let encoded = Dictionary(Box::new(Int32), Box::new(value_type.clone()));
+        for dt in [&value_type, &encoded] {
+            // No batches: rejection must happen during schema validation.
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("geometry", Binary, true),
+                Field::new("zone_id", dt.clone(), true),
+            ]));
+            let reader = RecordBatchIterator::new(std::iter::empty(), schema);
+            let result = import_reader(reader, Some("zone_id"));
+            assert_eq!(result.is_ok(), supported, "{dt}: {result:?}");
+            if let Err(err) = result {
+                assert!(
+                    err.contains("zone_id") && err.contains(&value_type.to_string()),
+                    "{err}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn import_uint64_boundaries() {
+    let max = i64::MAX as u64;
+    let direct = Arc::new(UInt64Array::from(vec![Some(0), None, None, Some(max)]));
+    // The null key and the key referencing a null value both produce null.
+    // The out-of-range value at index zero is never selected.
+    let encoded = dictionary(
+        Int32Array::from(vec![Some(3), None, Some(1), Some(2)]),
+        Arc::new(UInt64Array::from(vec![
+            Some(u64::MAX),
+            None,
+            Some(max),
+            Some(0),
+        ])),
+    );
+    for values in [encoded, direct] {
+        assert_eq!(
+            import_attribute(values).unwrap(),
+            [
+                row(Some(b"first"), Some(0), None),
+                row(None, None, None),
+                row(Some(b""), None, None),
+                row(Some(b"last"), Some(i64::MAX), None),
+            ]
+        );
+    }
+}
+
+#[test]
+fn import_rejects_uint64_overflow() {
+    for overflow in [1 << 63, u64::MAX] {
+        let values: ArrayRef = Arc::new(UInt64Array::from(vec![
+            Some(0),
+            None,
+            Some(overflow),
+            Some(1),
+        ]));
+        let encoded = dictionary(
+            Int32Array::from(vec![Some(0), None, Some(1), Some(2)]),
+            Arc::clone(&values),
+        );
+        for attr in [values, encoded] {
+            let err = import_attribute(attr).unwrap_err();
+            assert!(
+                err.contains(&overflow.to_string()) && err.contains("i64"),
+                "{err}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -283,6 +381,11 @@ fn import_string_and_null_attributes() {
         row(Some(b""), None, None),
         row(Some(b"last"), None, None),
     ];
+    let keys = Int32Array::from(vec![Some(0), None, Some(0), Some(0)]);
+    assert_eq!(
+        import_attribute(dictionary(keys, Arc::new(NullArray::new(1)))).unwrap(),
+        expected
+    );
     let batch = geometry_and_attribute(Arc::new(NullArray::new(4)));
     for attribute in [Some("attr"), None, Some("missing")] {
         assert_eq!(
@@ -325,8 +428,10 @@ fn import_two_batches_with_offset_and_zero_rows() {
     ])));
     let sliced = batch.slice(1, 2);
     assert_eq!(sliced.column(1).offset(), 1);
+    let err = import_batches(vec![sliced.clone()], Some("attr")).unwrap_err();
+    assert!(err.contains("Boolean"), "{err}");
     assert_eq!(
-        import_batches(vec![sliced], Some("attr")).unwrap(),
+        import_batches(vec![sliced], None).unwrap(),
         [row(None, None, None), row(Some(b""), None, None)],
     );
 }
