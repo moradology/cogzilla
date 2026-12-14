@@ -221,14 +221,14 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
             (Some(w), None) => {
                 let w = w.clamp(1, 4096);
                 let h = ((nat_h as f64 / nat_w.max(1) as f64) * w as f64)
-                    .round()
+                    .ceil()
                     .clamp(1.0, 4096.0) as u32;
                 (w, h)
             }
             (None, Some(h)) => {
                 let h = h.clamp(1, 4096);
                 let w = ((nat_w as f64 / nat_h.max(1) as f64) * h as f64)
-                    .round()
+                    .ceil()
                     .clamp(1.0, 4096.0) as u32;
                 (w, h)
             }
@@ -238,19 +238,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 } else {
                     4096
                 };
-                if nat_w.max(nat_h) <= cap {
-                    (nat_w.max(1), nat_h.max(1))
-                } else if nat_w >= nat_h {
-                    let h = ((nat_h as f64 / nat_w as f64) * cap as f64)
-                        .round()
-                        .clamp(1.0, 4096.0) as u32;
-                    (cap, h)
-                } else {
-                    let w = ((nat_w as f64 / nat_h as f64) * cap as f64)
-                        .round()
-                        .clamp(1.0, 4096.0) as u32;
-                    (w, cap)
-                }
+                crate::plan::dims::max_size_dims(nat_w, nat_h, cap)
             }
         };
         let cogs = [cog.clone()];
