@@ -39,6 +39,14 @@ pub enum TiffError {
         "file is georeferenced by {0} ground control points (GCPs), which is not supported yet"
     )]
     UnsupportedGcpGeoreferencing(usize),
+    #[error("TIFF {limit} ({actual}) exceeds maximum ({max})")]
+    LimitExceeded {
+        limit: &'static str,
+        actual: u64,
+        max: u64,
+    },
+    #[error("unsupported TIFF feature: {0}")]
+    Unsupported(&'static str),
     #[error("corrupt TIFF structure: {0}")]
     Corrupt(&'static str),
     #[error(
@@ -60,7 +68,9 @@ impl TiffError {
     /// Classify this error into a high-level [`ErrorKind`] cause.
     pub fn kind(&self) -> ErrorKind {
         match self {
-            Self::UnsupportedSampleFormat { .. }
+            Self::LimitExceeded { .. } => ErrorKind::LimitExceeded,
+            Self::Unsupported(_)
+            | Self::UnsupportedSampleFormat { .. }
             | Self::UnsupportedCompression(_)
             | Self::UnsupportedPredictor(_)
             | Self::UnsupportedPredictorForSampleType { .. }

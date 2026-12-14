@@ -934,3 +934,27 @@ async fn scan_limit_zero_matches_in_memory_catalog_and_stays_out_of_the_cache() 
     // One entry each for `Some(1)`, `Some(2)` and the default limit; none for `Some(0)`.
     assert_eq!(cache_len(), 3);
 }
+
+#[tokio::test]
+async fn row_group_scan_preserves_parquet_column_errors() {
+    let (_, cat) = open_four_scene_catalog(&[four_scene_catalog_rows()]).await;
+    // Simulate a catalog whose ID column is numeric instead of a string.
+    {
+        let mut state = cat.state.write().unwrap();
+        let epoch = Arc::get_mut(&mut state.current_epoch).unwrap();
+        let part = Arc::get_mut(epoch.opened_partitions[0].get_mut().unwrap()).unwrap();
+        part.id_leaf = Some(part.datetime_leaf.unwrap());
+    }
+    let err = cat
+        .query_scenes_wgs84_with_opts([0., 0., 10., 2.], None, &CatalogQuery::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), crate::ErrorKind::InvalidInput);
+    assert!(
+        matches!(
+            err,
+            CatalogError::Parquet(parqour::ParquetError::InvalidInput(_))
+        ),
+        "{err:?}"
+    );
+}

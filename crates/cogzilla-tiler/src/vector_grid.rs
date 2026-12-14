@@ -7,7 +7,35 @@
 //! [`isoline`](cogzilla_kernel::vector) as a node grid (contours / isobands) or a cell grid
 //! (polygonize).
 
-use cogzilla_kernel::vector::{CellGrid, ClassPolygons, Contour, Isoband, Limits, NodeGrid};
+use crate::error::TilerError;
+use cogzilla_kernel::vector::{
+    CellGrid, ClassPolygons, Contour, Error as ExtractionError, GridError, Isoband, Limits,
+    NodeGrid,
+};
+
+// Preserve the public string errors while keeping extraction failures typed for the encoders.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum VectorError {
+    #[error(transparent)]
+    Grid(#[from] GridError),
+    #[error(transparent)]
+    Extraction(#[from] ExtractionError),
+}
+
+impl From<VectorError> for TilerError {
+    fn from(err: VectorError) -> Self {
+        match err {
+            VectorError::Grid(_)
+            | VectorError::Extraction(
+                ExtractionError::NonFiniteLevel { .. } | ExtractionError::UnsortedBreaks { .. },
+            ) => Self::BadRequest(err.to_string()),
+            VectorError::Extraction(ExtractionError::LimitExceeded { .. }) => {
+                Self::LimitExceeded(err.to_string())
+            }
+            VectorError::Extraction(_) => Self::Internal(err.to_string()),
+        }
+    }
+}
 
 /// Vertex cap used when a caller passes `0` ("default") for `max_vertices`.
 pub const DEFAULT_MAX_CONTOUR_VERTICES: usize = 500_000;
@@ -248,28 +276,53 @@ impl ContourGrid {
     /// Marching-squares isolines at `levels`, in grid coordinates. `max_vertices == 0` uses
     /// [`DEFAULT_MAX_CONTOUR_VERTICES`].
     pub fn contours(&self, levels: &[f64], max_vertices: usize) -> Result<Vec<Contour>, String> {
+        self.try_contours(levels, max_vertices)
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn try_contours(
+        &self,
+        levels: &[f64],
+        max_vertices: usize,
+    ) -> Result<Vec<Contour>, VectorError> {
         let lim = limits(max_vertices);
         match &self.values {
             ScalarGridValues::F64(v) => self.node_grid_f64(v)?.contours_with_limits(levels, lim),
             ScalarGridValues::F32(v) => self.node_grid_f32(v)?.contours_with_limits(levels, lim),
         }
-        .map_err(|e| e.to_string())
+        .map_err(VectorError::from)
     }
 
     /// Filled bands between consecutive `breaks`, in grid coordinates. `max_vertices == 0`
     /// uses [`DEFAULT_MAX_CONTOUR_VERTICES`].
     pub fn isobands(&self, breaks: &[f64], max_vertices: usize) -> Result<Vec<Isoband>, String> {
+        self.try_isobands(breaks, max_vertices)
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn try_isobands(
+        &self,
+        breaks: &[f64],
+        max_vertices: usize,
+    ) -> Result<Vec<Isoband>, VectorError> {
         let lim = limits(max_vertices);
         match &self.values {
             ScalarGridValues::F64(v) => self.node_grid_f64(v)?.isobands_with_limits(breaks, lim),
             ScalarGridValues::F32(v) => self.node_grid_f32(v)?.isobands_with_limits(breaks, lim),
         }
-        .map_err(|e| e.to_string())
+        .map_err(VectorError::from)
     }
 
     /// One multipolygon per distinct finite class value, tracing pixel edges. `max_vertices ==
     /// 0` uses [`DEFAULT_MAX_CONTOUR_VERTICES`].
     pub fn polygonize(&self, max_vertices: usize) -> Result<Vec<ClassPolygons>, String> {
+        self.try_polygonize(max_vertices).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn try_polygonize(
+        &self,
+        max_vertices: usize,
+    ) -> Result<Vec<ClassPolygons>, VectorError> {
         let bbox = match self.layout {
             Layout::PixelCenters | Layout::PixelClasses => self.bbox,
             // Each vertex sample owns the cell centred on it.
@@ -282,29 +335,27 @@ impl ContourGrid {
         };
         let lim = limits(max_vertices);
         match &self.values {
-            ScalarGridValues::F64(v) => CellGrid::new(bbox, self.width, self.height, v.as_slice())
-                .map_err(|e| e.to_string())?
+            ScalarGridValues::F64(v) => CellGrid::new(bbox, self.width, self.height, v.as_slice())?
                 .polygonize_with_limits(lim),
             ScalarGridValues::F32(v) => {
-                CellGrid::from_f32(bbox, self.width, self.height, v.as_slice())
-                    .map_err(|e| e.to_string())?
+                CellGrid::from_f32(bbox, self.width, self.height, v.as_slice())?
                     .polygonize_with_limits(lim)
             }
         }
-        .map_err(|e| e.to_string())
+        .map_err(VectorError::from)
     }
 
-    fn node_grid_f64<'a>(&self, values: &'a [f64]) -> Result<NodeGrid<'a, f64>, String> {
+    fn node_grid_f64<'a>(&self, values: &'a [f64]) -> Result<NodeGrid<'a, f64>, VectorError> {
         match self.layout {
             Layout::PixelCenters | Layout::PixelClasses => {
                 NodeGrid::pixel_centers(self.bbox, self.width, self.height, values)
             }
             Layout::VertexCorners => NodeGrid::vertices(self.bbox, self.width, self.height, values),
         }
-        .map_err(|e| e.to_string())
+        .map_err(VectorError::from)
     }
 
-    fn node_grid_f32<'a>(&self, values: &'a [f32]) -> Result<NodeGrid<'a, f32>, String> {
+    fn node_grid_f32<'a>(&self, values: &'a [f32]) -> Result<NodeGrid<'a, f32>, VectorError> {
         match self.layout {
             Layout::PixelCenters | Layout::PixelClasses => {
                 NodeGrid::pixel_centers_f32(self.bbox, self.width, self.height, values)
@@ -313,7 +364,7 @@ impl ContourGrid {
                 NodeGrid::vertices_f32(self.bbox, self.width, self.height, values)
             }
         }
-        .map_err(|e| e.to_string())
+        .map_err(VectorError::from)
     }
 }
 
@@ -331,3 +382,6 @@ pub fn polygon_rings(polygon: cogzilla_kernel::vector::Polygon) -> Vec<Vec<[f64;
         .chain(polygon.holes)
         .collect()
 }
+
+#[cfg(test)]
+mod tests;

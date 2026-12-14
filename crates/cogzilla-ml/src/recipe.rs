@@ -183,6 +183,7 @@ pub fn validate_recipe(recipe: &DatasetRecipe) -> Result<(), MlError> {
             "unsupported recipe version {v} (supported: {SUPPORTED_RECIPE_VERSION})"
         )));
     }
+    crate::chip::validate_modality_names(recipe.modalities.iter().map(|m| m.name.as_str()))?;
     for m in &recipe.modalities {
         parse_resample_mode(&m.resample)?;
         if m.kind == ModalityKind::Stac

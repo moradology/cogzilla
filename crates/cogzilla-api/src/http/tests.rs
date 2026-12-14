@@ -979,7 +979,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
                 code: 8,
                 name: "CIELab",
             }),
-            StatusCode::BAD_REQUEST,
+            StatusCode::NOT_IMPLEMENTED,
         ),
         (
             cogzilla_tiler::IoError::Tiff(
@@ -989,7 +989,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
                     sample_type: "uint16 (16-bit unsigned integer)",
                 },
             ),
-            StatusCode::BAD_REQUEST,
+            StatusCode::NOT_IMPLEMENTED,
         ),
         (
             cogzilla_tiler::IoError::Tiff(cogzilla_tiff::TiffError::UnsupportedCompression(34712)),
@@ -1028,7 +1028,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
             cogzilla_tiler::IoError::Tiff(cogzilla_tiff::TiffError::Codec(
                 cogzilla_tiler::CodecError::OutputLimitExceeded { limit: 1024 },
             )),
-            StatusCode::BAD_REQUEST,
+            StatusCode::PAYLOAD_TOO_LARGE,
         ),
         (
             cogzilla_tiler::IoError::Fs(std::io::Error::new(
@@ -3573,7 +3573,7 @@ async fn gdal_nodata_parsing_and_unsupported_photometric_1288() {
     );
     let _ = std::fs::remove_file(&p_none);
 
-    // 4. Unsupported photometric interpretations are refused with HTTP 400 naming the color space.
+    // 4. Unsupported photometric interpretations are refused with HTTP 501 naming the color space.
     for (code, expected_name) in [
         (8u16, "CIELab"),
         (9, "ICCLab"),
@@ -3596,13 +3596,13 @@ async fn gdal_nodata_parsing_and_unsupported_photometric_1288() {
             let (st, _, b) = get_req(&engine, &ep).await;
             assert_eq!(
                 st,
-                StatusCode::BAD_REQUEST,
-                "expected 400 for {expected_name} on {ep}"
+                StatusCode::NOT_IMPLEMENTED,
+                "expected 501 for {expected_name} on {ep}"
             );
             let body_str = std::str::from_utf8(&b).unwrap();
             assert!(
                 body_str.contains(expected_name),
-                "expected 400 body to name {expected_name}, got: {body_str}"
+                "expected 501 body to name {expected_name}, got: {body_str}"
             );
         }
         let _ = std::fs::remove_file(&p);

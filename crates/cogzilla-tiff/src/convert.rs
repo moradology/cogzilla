@@ -459,7 +459,7 @@ pub(crate) fn tiff_error(v: ch::TiffError) -> TiffError {
         },
         E::InvalidHeader { .. } => TiffError::InvalidHeader,
         E::Corrupt { what, .. } => TiffError::Corrupt(what),
-        E::LimitExceeded { limit, .. } => TiffError::Corrupt(limit),
+        E::LimitExceeded { limit, actual, max } => TiffError::LimitExceeded { limit, actual, max },
         E::InvalidRpc { .. } => TiffError::Corrupt("invalid RPC00B coefficients"),
         E::TileOutOfRange {
             tx,
@@ -478,9 +478,9 @@ pub(crate) fn tiff_error(v: ch::TiffError) -> TiffError {
         },
         E::Unsupported(u) => match u {
             U::SampleFormat { format, bits } => TiffError::UnsupportedSampleFormat { format, bits },
-            U::HeterogeneousBands => TiffError::Corrupt(
-                "heterogeneous BitsPerSample or SampleFormat across bands is not supported",
-            ),
+            U::HeterogeneousBands => {
+                TiffError::Unsupported("heterogeneous BitsPerSample or SampleFormat across bands")
+            }
             U::Predictor(code) => TiffError::UnsupportedPredictor(code),
             U::PredictorForSampleType {
                 predictor: p,
@@ -496,8 +496,11 @@ pub(crate) fn tiff_error(v: ch::TiffError) -> TiffError {
             },
             U::NotTiled => TiffError::NotTiled,
             U::TooFewGcps(n) => TiffError::UnsupportedGcpGeoreferencing(n),
-            _ => TiffError::Corrupt("unsupported TIFF feature"),
+            _ => TiffError::Unsupported("unrecognized cog-header feature"),
         },
         _ => TiffError::Corrupt("unrecognized cog-header error"),
     }
 }
+
+#[cfg(test)]
+mod tests;

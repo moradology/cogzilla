@@ -384,7 +384,7 @@ fn hdf5_fletcher32_matches_spec_odd_even_multiblock_and_rejects_corruption() {
     let decoded = decode_chunk_bytes(&meta, &compressed, "c/0/0").expect("valid zlib+fletcher32");
     assert_eq!(decoded, vals);
 
-    // Flip 1 bit in raw fletcher32 stream -> ZarrError::Codec (maps to 502)
+    // Flip 1 bit in raw fletcher32 stream -> ZarrError::Codec (maps to 400)
     let mut corrupt_f = raw_f.clone();
     corrupt_f[2] ^= 0x80;
     let meta_only_f = make_meta(
@@ -1207,4 +1207,100 @@ fn blosc_prefix_extract_zero_blocksize_header_falls_back_instead_of_dividing_by_
     };
     let got = plan.try_extract_plane_from_prefix(&header, 16, "c/0/0/0");
     assert!(matches!(got, Ok(None)), "expected Ok(None), got {got:?}");
+}
+
+#[test]
+fn blosc_bridge_preserves_variant_and_kind() {
+    use crate::ZarrErrorKind as K;
+    use blosc_decode::{Compressor, Error as E, HeaderError, Unsupported, lz4};
+
+    let err = blosc_err(
+        "c",
+        E::DecodedLimitExceeded {
+            declared: 101,
+            limit: 99,
+        },
+    );
+    assert_eq!(err.kind(), K::LimitExceeded);
+    assert!(
+        matches!(err, ZarrError::ChunkTooLarge { chunk_key, bytes: 101, cap: 99 } if chunk_key == "c")
+    );
+    let err = blosc_err(
+        "c",
+        E::WorkingLimitExceeded {
+            required: 200,
+            limit: 150,
+        },
+    );
+    assert_eq!(err.kind(), K::LimitExceeded);
+    assert!(matches!(
+        err,
+        ZarrError::CapExceeded {
+            computed: 200,
+            cap: 150,
+            ..
+        }
+    ));
+
+    for feature in [
+        Unsupported::FormatVersion(9),
+        Unsupported::CodecVersion(9),
+        Unsupported::Snappy,
+        Unsupported::DeltaFilter,
+        Unsupported::CodecDisabled(Compressor::Zstd),
+        Unsupported::UnknownCompressor(7),
+    ] {
+        let source = E::Unsupported(feature);
+        let err = blosc_err("c", source);
+        assert_eq!(err.kind(), K::Unsupported);
+        assert!(
+            matches!(err, ZarrError::UnsupportedCodec { codec, chunk_key, .. }
+            if chunk_key == "c" && codec.contains(&source.to_string()))
+        );
+    }
+    // Caller buffer mismatches and malformed blocks are distinct from configured limits.
+    for source in [
+        E::InvalidHeader(HeaderError::ZeroTypesize),
+        E::Corrupt {
+            block: None,
+            reason: "bad table",
+        },
+        E::Codec {
+            compressor: Compressor::Lz4,
+            block: 1,
+            reason: "bad stream",
+        },
+        E::OutOfPrefix {
+            block: 1,
+            available: 2,
+        },
+        E::BlockOutOfRange {
+            index: 1,
+            nblocks: 1,
+        },
+        E::OutputTooSmall { needed: 3, got: 2 },
+        E::ScratchTooSmall { needed: 3, got: 2 },
+        E::Lz4(lz4::Error::Malformed),
+        E::Lz4(lz4::Error::OutputTooSmall),
+        E::InvalidArgument("bad argument"),
+    ] {
+        let err = blosc_err("c", source);
+        assert_eq!(err.kind(), K::Corrupt);
+        assert!(matches!(err, ZarrError::Codec { codec, chunk_key, detail }
+            if codec == "blosc" && chunk_key == "c" && detail == source.to_string()));
+    }
+}
+
+#[test]
+fn raw_lz4_bridge_distinguishes_limit_from_malformed() {
+    use crate::ZarrErrorKind as K;
+    let err = decompress_lz4_block(&[0x20, 1, 2], &mut Vec::new(), 1, "c").unwrap_err();
+    assert_eq!(err.kind(), K::LimitExceeded);
+    assert!(
+        matches!(err, ZarrError::ChunkTooLarge { chunk_key, bytes: 2, cap: 1 } if chunk_key == "c")
+    );
+    let err = decompress_lz4_block(&[0x20, 1], &mut Vec::new(), 2, "c").unwrap_err();
+    assert_eq!(err.kind(), K::Corrupt);
+    assert!(matches!(err, ZarrError::Codec { codec, chunk_key, detail }
+        if codec == "lz4" && chunk_key == "c" && detail == blosc_decode::lz4::Error::Malformed.to_string()));
 }

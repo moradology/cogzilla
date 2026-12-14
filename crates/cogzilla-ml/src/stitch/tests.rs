@@ -829,3 +829,418 @@ fn decode_patch_skips_auxiliary_masks_and_requires_unambiguous_fallback() {
     let explicit = decode_patch_safetensors("p_ambig", &ambiguous, None, Some("z_logits")).unwrap();
     assert_eq!(explicit.data, vec![9.5; 4]);
 }
+
+fn integer_patch(class: i64, masked: i64) -> StitchPatch {
+    StitchPatch {
+        patch_id: "classes".into(),
+        epsg: 3857,
+        affine: [1.0, 0.0, 0.0, 0.0, -1.0, 1.0],
+        width: 2,
+        height: 1,
+        channels: 1,
+        data: vec![class as f32, masked as f32],
+        exact_i64: Some(vec![class, masked]),
+        valid_mask: Some(vec![1, 0]),
+    }
+}
+
+#[tokio::test]
+async fn explicit_nodata_round_trips_integer_tag_pixels_and_padding() {
+    use cogzilla_tiler::{CogReader, MemoryByteStore, SampleType, TilerContext};
+    let out = std::env::temp_dir().join(format!("ml-nodata-{}.tif", std::process::id()));
+    for (class, fill, sample) in [
+        (16_777_216, 16_777_217_i64, SampleType::Int32),
+        (16_777_217, 16_777_216, SampleType::Int32),
+        (2_147_483_646, 2_147_483_647, SampleType::Int32),
+        (-2_147_483_647, -2_147_483_648, SampleType::Int32),
+        (4_294_967_294, 4_294_967_295, SampleType::Int64),
+        (i64::MAX - 1, i64::MAX, SampleType::Int64),
+        (i64::MIN + 1, i64::MIN, SampleType::Int64),
+    ] {
+        let cfg = StitchConfig {
+            blend: BlendMode::CenterCrop,
+            nodata: Some(fill.to_string()),
+            tile_size: 16,
+            out: out.clone(),
+            ..Default::default()
+        };
+        stitch_patches(&[integer_patch(class, fill)], &cfg).unwrap();
+        let store = MemoryByteStore::new();
+        store.insert("mem://nodata.tif", std::fs::read(&out).unwrap());
+        std::fs::remove_file(&out).unwrap();
+        let reader = CogReader::open(
+            std::sync::Arc::new(TilerContext::new(store, 1 << 20)),
+            "mem://nodata.tif",
+        )
+        .await
+        .unwrap();
+        let index = &reader.cog.index;
+        assert_eq!(index.nodata_i64, Some(fill));
+        assert_eq!(index.full_res().sample_type, sample);
+        let tiles = reader
+            .ctx
+            .get_blocks(&reader.cog, 0, &[Some(0)])
+            .await
+            .unwrap();
+        let band = &tiles[0].as_ref().unwrap().bands[0].data;
+        if sample == SampleType::Int64 {
+            assert_eq!(&band.as_i64_slice().unwrap()[..3], &[class, fill, fill]);
+            assert_eq!(band.get_i64(0), Some(class));
+        } else {
+            // The reader decodes I32 exactly into F64 and maps the tagged fill to NaN.
+            assert_eq!(band.get_f64(0), class as f64);
+        }
+        assert!(band.get_f64(1).is_nan());
+        assert!(band.get_f64(2).is_nan());
+    }
+}
+
+#[test]
+fn explicit_nodata_rejects_invalid_integer_and_valid_class_collision() {
+    let patch = integer_patch(16_777_217, 0);
+    for token in [
+        "16777217",
+        "NaN",
+        "-9999.5",
+        "16777217.1",
+        "9223372036854775808",
+        "-9223372036854775809",
+    ] {
+        assert!(
+            matches!(
+                integer_cog_type(std::slice::from_ref(&patch), Some(token)),
+                Err(MlError::InvalidArgument(_))
+            ),
+            "{token}"
+        );
+    }
+}
+
+#[test]
+fn explicit_nodata_checks_valid_pixels_in_every_band() {
+    let mut patch = integer_patch(1, 0);
+    patch.channels = 2;
+    patch.data.extend([2.0, 0.0]);
+    patch.exact_i64.as_mut().unwrap().extend([2, 0]);
+    let patches = [patch];
+    assert!(integer_cog_type(&patches, Some("0")).is_ok());
+    let err = integer_cog_type(&patches, Some("2")).unwrap_err();
+    assert!(err.to_string().contains("collides"));
+}
+
+/// Fixture for the dotted patch ID loader tests (#2759): the same named files are written
+/// once as a directory and once as a TAR, and both must load identically.
+mod dotted_patch_ids {
+    use super::*;
+    use crate::tensor::{TarWriter, TensorEntry, encode_safetensors, f32_slice_to_le_bytes};
+
+    /// Sorted `(patch_id, x origin, pixel value)` per loaded patch, or the load error.
+    type Loaded = Result<Vec<(String, f64, f32)>, String>;
+
+    /// 2x2 one-band tensor filled with `value`; `embedded_x` adds embedded georeferencing.
+    fn tensor(value: f32, embedded_x: Option<f64>) -> Vec<u8> {
+        let mut meta = BTreeMap::new();
+        if let Some(x) = embedded_x {
+            meta.insert("crs".into(), "EPSG:3857".into());
+            meta.insert("affine".into(), json!(affine_at(x)).to_string());
+        }
+        let raw = f32_slice_to_le_bytes(&[value; 4]);
+        encode_safetensors(
+            &[TensorEntry {
+                name: "data",
+                dtype: SafeTensorDtype::F32,
+                shape: &[1, 2, 2],
+                data: &raw,
+            }],
+            &meta,
+        )
+        .unwrap()
+    }
+
+    fn affine_at(x: f64) -> [f64; 6] {
+        [1.0, 0.0, x, 0.0, -1.0, 2.0]
+    }
+
+    /// Sidecar as third-party tooling writes it: georeferencing only.
+    fn sidecar(x: f64) -> Vec<u8> {
+        json!({"epsg": 3857, "affine": affine_at(x)})
+            .to_string()
+            .into_bytes()
+    }
+
+    /// Sidecar as `cogzilla-ml chip` writes it: georeferencing plus the modality list.
+    fn chip_sidecar(x: f64, modalities: &[&str], has_label: bool) -> Vec<u8> {
+        let mods: Vec<Value> = modalities.iter().map(|m| json!({"name": m})).collect();
+        json!({"epsg": 3857, "affine": affine_at(x), "modalities": mods, "has_label": has_label})
+            .to_string()
+            .into_bytes()
+    }
+
+    /// Load `files` from a directory and from a TAR, returning sorted
+    /// `(patch_id, x origin, pixel value)` per loaded patch for each.
+    fn load_both(case: &str, files: &[(&str, Vec<u8>)], modality: Option<&str>) -> [Loaded; 2] {
+        let root = std::env::temp_dir().join(format!(
+            "cogzilla_ml_test_stitch_dotted_{case}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let tar_path = root.join("shard.tar");
+        let mut tw = TarWriter::new(std::fs::File::create(&tar_path).unwrap());
+        for (name, bytes) in files {
+            std::fs::write(dir.join(name), bytes).unwrap();
+            tw.write_entry(name, bytes).unwrap();
+        }
+        tw.finish().unwrap();
+
+        let out = [dir, tar_path].map(|input| {
+            load_stitch_patches(&input, None, modality)
+                .map(|patches| {
+                    let mut got: Vec<_> = patches
+                        .into_iter()
+                        .map(|p| (p.patch_id, p.affine[2], p.data[0]))
+                        .collect();
+                    got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    got
+                })
+                .map_err(|e| e.to_string())
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        out
+    }
+
+    fn expect(got: [Loaded; 2], want: &[(&str, f64, f32)]) {
+        let want: Vec<_> = want
+            .iter()
+            .map(|&(id, x, v)| (id.to_string(), x, v))
+            .collect();
+        for (source, got) in ["directory", "tar"].into_iter().zip(got) {
+            assert_eq!(got.as_ref(), Ok(&want), "{source} input");
+        }
+    }
+
+    fn expect_ambiguous(got: [Loaded; 2], stem: &str) {
+        for (source, got) in ["directory", "tar"].into_iter().zip(got) {
+            let err = got.expect_err(source);
+            assert!(
+                err.contains(&format!("ambiguous patch file {stem}.safetensors")),
+                "{source} input: {err}"
+            );
+        }
+    }
+
+    /// The issue's layout: `field` beside `field.2025`, a multi-dot ID, and suffixed
+    /// modality/label files of the dotted patch. Embedded metadata points at x=900 so any
+    /// patch that misses its sidecar is visible.
+    fn issue_files(
+        make_sidecar: fn(f64, &[&str], bool) -> Vec<u8>,
+    ) -> Vec<(&'static str, Vec<u8>)> {
+        vec![
+            ("field.safetensors", tensor(1.0, Some(900.0))),
+            ("field.json", make_sidecar(0.0, &["image"], false)),
+            ("field.2025.safetensors", tensor(2.0, Some(900.0))),
+            ("field.2025.json", make_sidecar(2.0, &["image", "s2"], true)),
+            ("field.2025.s2.safetensors", tensor(4.0, Some(900.0))),
+            ("field.2025.mask.safetensors", tensor(9.0, Some(900.0))),
+            ("site.a.2025.safetensors", tensor(3.0, Some(900.0))),
+            ("site.a.2025.json", make_sidecar(4.0, &["image"], false)),
+        ]
+    }
+
+    #[test]
+    fn each_dotted_patch_is_stitched_at_its_own_sidecar_location() {
+        let plain: fn(f64, &[&str], bool) -> Vec<u8> = |x, _, _| sidecar(x);
+        for (case, make_sidecar) in [("plain", plain), ("chip", chip_sidecar)] {
+            let files = issue_files(make_sidecar);
+
+            // No filter: every prediction tensor, never the label mask.
+            expect(
+                load_both(case, &files, None),
+                &[
+                    ("field", 0.0, 1.0),
+                    ("field.2025", 2.0, 2.0),
+                    ("field.2025", 2.0, 4.0),
+                    ("site.a.2025", 4.0, 3.0),
+                ],
+            );
+            // `s2` is the modality of `field.2025`, not of `field`.
+            expect(
+                load_both(case, &files, Some("s2")),
+                &[("field.2025", 2.0, 4.0)],
+            );
+            // `2025` is part of the patch IDs, so it selects no modality; nor does `mask`.
+            expect(load_both(case, &files, Some("2025")), &[]);
+            expect(load_both(case, &files, Some("mask")), &[]);
+        }
+
+        // End to end: the three unsuffixed patches tile x = 0..6 side by side.
+        let root = std::env::temp_dir().join(format!(
+            "cogzilla_ml_test_stitch_dotted_mosaic_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for (name, bytes) in issue_files(chip_sidecar) {
+            if !name.contains(".s2.") {
+                std::fs::write(root.join(name), bytes).unwrap();
+            }
+        }
+        let patches = load_stitch_patches(&root, None, None).unwrap();
+        let (grid, w, h, c, _, _) =
+            stitch_to_f32_grid(&patches, BlendMode::CenterCrop, f32::NAN).unwrap();
+        assert_eq!((w, h, c), (6, 2, 1));
+        assert_eq!(grid, [[1.0f32, 1.0, 2.0, 2.0, 3.0, 3.0]; 2].concat());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dotted_patch_without_sidecar_falls_back_to_embedded_metadata() {
+        // `field.json` lists its modalities, so `field.2025` is provably not one of them.
+        let files = vec![
+            ("field.safetensors", tensor(1.0, None)),
+            ("field.json", chip_sidecar(0.0, &["image"], false)),
+            ("field.2025.safetensors", tensor(2.0, Some(6.0))),
+            ("field.2025.s2.safetensors", tensor(4.0, Some(8.0))),
+        ];
+        expect(
+            load_both("fallback", &files, None),
+            &[
+                ("field", 0.0, 1.0),
+                ("field.2025", 6.0, 2.0),
+                ("field.2025.s2", 8.0, 4.0),
+            ],
+        );
+        expect(
+            load_both("fallback_s2", &files, Some("s2")),
+            &[("field.2025", 8.0, 4.0)],
+        );
+
+        // A sidecar with no modality list cannot rule the suffix out: last-period split.
+        let files = vec![
+            ("field.json", sidecar(0.0)),
+            ("field.2025.safetensors", tensor(2.0, Some(6.0))),
+        ];
+        expect(load_both("lastsplit", &files, None), &[("field", 0.0, 2.0)]);
+        expect(
+            load_both("lastsplit_f", &files, Some("2025")),
+            &[("field", 0.0, 2.0)],
+        );
+    }
+
+    #[test]
+    fn stems_claimed_by_two_sidecars_are_rejected() {
+        // `field.json` lists a modality `2025` while a patch `field.2025` also exists.
+        let files = vec![
+            ("field.json", chip_sidecar(0.0, &["image", "2025"], false)),
+            ("field.2025.json", sidecar(2.0)),
+            ("field.2025.safetensors", tensor(2.0, None)),
+        ];
+        expect_ambiguous(load_both("exact", &files, None), "field.2025");
+        expect_ambiguous(load_both("exact_f", &files, Some("2025")), "field.2025");
+
+        // Two sidecars each list the remainder of the stem as a secondary (dotted) modality.
+        let files = vec![
+            ("a.json", chip_sidecar(0.0, &["image", "b.c"], false)),
+            ("a.b.json", chip_sidecar(2.0, &["image", "c"], false)),
+            ("a.b.c.safetensors", tensor(2.0, None)),
+        ];
+        expect_ambiguous(load_both("declared", &files, None), "a.b.c");
+
+        // One listing settles it, whichever way it points.
+        let files = vec![
+            ("a.json", chip_sidecar(0.0, &["image", "b.c"], false)),
+            ("a.b.json", sidecar(2.0)),
+            ("a.b.c.safetensors", tensor(2.0, None)),
+        ];
+        expect(load_both("settled", &files, None), &[("a", 0.0, 2.0)]);
+    }
+
+    #[test]
+    fn corrupt_matching_sidecar_is_rejected_not_silently_reassigned() {
+        let files = vec![
+            ("field.json", sidecar(0.0)),
+            ("field.2025.json", b"{not valid json".to_vec()),
+            ("field.2025.safetensors", tensor(2.0, Some(100.0))),
+        ];
+        let [dir_res, tar_res] = load_both("corrupt_exact", &files, None);
+        for (kind, res) in [("dir", dir_res), ("tar", tar_res)] {
+            let err = res.expect_err(&format!("{kind} should reject malformed exact sidecar"));
+            assert!(err.contains("malformed sidecar JSON"), "{kind}: {err}");
+        }
+
+        // An unrelated corrupt JSON file must not block valid patches from loading.
+        let files = vec![
+            ("unrelated.json", b"{not valid json".to_vec()),
+            ("field.2025.json", sidecar(10.0)),
+            ("field.2025.safetensors", tensor(2.0, None)),
+        ];
+        expect(
+            load_both("corrupt_unrelated", &files, None),
+            &[("field.2025", 10.0, 2.0)],
+        );
+    }
+
+    #[test]
+    fn directory_primary_modality_does_not_falsely_collide_with_dotted_patch_id() {
+        // In directory output, the primary modality (`s2`, modalities[0]) is written as
+        // `field.safetensors`, never `field.s2.safetensors`. So `field` and `field.s2` both
+        // declaring primary `s2` must not be rejected as ambiguous in a directory.
+        let files = vec![
+            ("field.json", chip_sidecar(0.0, &["s2", "dem"], false)),
+            ("field.safetensors", tensor(1.0, None)),
+            ("field.s2.json", chip_sidecar(20.0, &["s2", "dem"], false)),
+            ("field.s2.safetensors", tensor(2.0, None)),
+        ];
+        let root = std::env::temp_dir().join(format!(
+            "cogzilla_ml_2759_dir_primary_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for (name, bytes) in &files {
+            std::fs::write(root.join(name), bytes).unwrap();
+        }
+        let mut got: Vec<(String, f64, f32)> = load_stitch_patches(&root, None, None)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.patch_id, p.affine[2], p.data[0]))
+            .collect();
+        got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            got,
+            vec![
+                ("field".to_string(), 0.0, 1.0),
+                ("field.s2".to_string(), 20.0, 2.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn tar_nested_directory_dots_do_not_split_into_root_sidecar() {
+        let files = vec![
+            ("region.json", sidecar(0.0)),
+            ("region.v1/field.safetensors", tensor(5.0, Some(100.0))),
+        ];
+        let mut tar = Vec::new();
+        {
+            let mut tw = TarWriter::new(&mut tar);
+            for (name, bytes) in &files {
+                tw.write_entry(name, bytes).unwrap();
+            }
+            tw.finish().unwrap();
+        }
+        let mut patches = Vec::new();
+        load_patches_from_tar_bytes(&tar, None, None, &mut patches).unwrap();
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].patch_id, "region.v1/field");
+        assert_eq!(patches[0].affine[2], 100.0);
+        assert_eq!(patches[0].data[0], 5.0);
+
+        // Filtered fallback must match basename only and never panic on a slash-bearing filter.
+        let mut filtered = Vec::new();
+        load_patches_from_tar_bytes(&tar, None, Some("v1/field"), &mut filtered).unwrap();
+        assert!(filtered.is_empty());
+    }
+}

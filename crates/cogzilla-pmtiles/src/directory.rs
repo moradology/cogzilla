@@ -135,14 +135,32 @@ pub fn decompress_pmtiles_bytes(
             Ok(src.to_vec())
         }
         Compression::Gzip => cogzilla_codec::decompress_gzip_limited(src, max_out_bytes)
-            .map_err(|e| PmTilesError::Decompress(e.to_string())),
+            .map_err(|e| decompress_error(e, comp)),
         Compression::Brotli => cogzilla_codec::decompress_brotli_limited(src, max_out_bytes)
-            .map_err(|e| PmTilesError::Decompress(e.to_string())),
+            .map_err(|e| decompress_error(e, comp)),
         Compression::Zstd => cogzilla_codec::decompress_zstd_limited(src, max_out_bytes)
-            .map_err(|e| PmTilesError::Decompress(e.to_string())),
+            .map_err(|e| decompress_error(e, comp)),
         Compression::Unknown | Compression::Other(_) => {
             Err(PmTilesError::UnsupportedCompression(comp))
         }
+    }
+}
+
+/// Map a bounded-decompression failure onto the matching [`PmTilesError`], keeping its
+/// [`ErrorKind`](cogzilla_codec::ErrorKind): cap overruns stay `LimitExceeded`, codecs compiled
+/// out stay `Unsupported`, and everything else is a corrupt payload.
+fn decompress_error(err: cogzilla_codec::CodecError, comp: Compression) -> PmTilesError {
+    match err {
+        // The decoder stops at the cap, so the true size is unknown: report the smallest
+        // size that proves the overrun.
+        cogzilla_codec::CodecError::OutputLimitExceeded { limit } => {
+            PmTilesError::SizeCapExceeded {
+                limit,
+                actual: limit.saturating_add(1),
+            }
+        }
+        cogzilla_codec::CodecError::Unsupported(_) => PmTilesError::UnsupportedCompression(comp),
+        other => PmTilesError::Decompress(other.to_string()),
     }
 }
 
