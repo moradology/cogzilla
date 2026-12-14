@@ -12,8 +12,8 @@ use cogzilla_zarr::{
     ArrangedDims, ArrayMeta, CfTimeUnits, CoordValues, GroupView, MAX_THEIL_SEN_SLICES,
     SelectedVariable, TemporalOp, TemporalParams, TemporalSlice, TrendUnit, ZarrError,
     ZarrHierarchy, ZarrStore, harmonic_angular_freq, normalize_temporal_slices, parse_sel_params,
-    parse_temporal_op, read_coord_1d_values, resolve_sel_indices_values, resolve_sel_range_indices,
-    resolve_trend_unit,
+    parse_temporal_op, read_coord_1d_values, resolve_sel_indices_values,
+    resolve_sel_range_indices_values, resolve_trend_unit,
 };
 use serde_json::{Value, json};
 
@@ -796,26 +796,28 @@ pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
                 } else {
                     None
                 };
-                let fnums: std::borrow::Cow<'_, [f64]> = match &vals {
-                    CoordValues::Numeric(nums) => std::borrow::Cow::Borrowed(nums),
-                    _ => std::borrow::Cow::Owned(vals.to_f64_vec().unwrap_or_default()),
-                };
-                let pairs: Vec<(usize, f64)> = if let Some(spec) = matching_spec {
-                    if spec.values.iter().any(|v| v.contains("..")) {
-                        resolve_sel_range_indices(spec, &fnums, cf.as_ref())?
-                    } else {
+                let pairs = if let Some(spec) =
+                    matching_spec.filter(|spec| spec.values.iter().any(|v| v.contains("..")))
+                {
+                    resolve_sel_range_indices_values(spec, &vals, cf.as_ref())?
+                } else {
+                    let fnums: std::borrow::Cow<'_, [f64]> = match &vals {
+                        CoordValues::Numeric(nums) => std::borrow::Cow::Borrowed(nums),
+                        _ => std::borrow::Cow::Owned(vals.to_f64_vec().unwrap_or_default()),
+                    };
+                    if let Some(spec) = matching_spec {
                         resolve_sel_indices_values(spec, &vals, cf.as_ref())?
                             .into_iter()
                             .map(|i| (i, fnums[i]))
                             .collect()
+                    } else if let CoordValues::MaskedInteger(nums) = &vals {
+                        nums.iter()
+                            .enumerate()
+                            .filter_map(|(i, n)| n.map(|n| (i, n as f64)))
+                            .collect()
+                    } else {
+                        fnums.iter().copied().enumerate().collect()
                     }
-                } else if let CoordValues::MaskedInteger(nums) = &vals {
-                    nums.iter()
-                        .enumerate()
-                        .filter_map(|(i, n)| n.map(|n| (i, n as f64)))
-                        .collect()
-                } else {
-                    fnums.iter().copied().enumerate().collect()
                 };
                 for &(idx, val) in &pairs {
                     let lbl = match (&cf, &vals) {

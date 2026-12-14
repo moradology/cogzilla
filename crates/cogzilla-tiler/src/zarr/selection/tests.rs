@@ -772,9 +772,36 @@ mod async_tests {
     #[tokio::test]
     async fn resolve_temporal_axis_int64_uint64_string_and_unlabeled_coords() {
         // Int64 & Uint64 coordinate arrays.
-        for (dtype, raw_bytes, expected_label_1) in [
-            ("<i8", i64_le(&[10, 20, 30]), json!(20_i64)),
-            ("<u8", u64_le(&[10, 20, 30]), json!(20_u64)),
+        let adjacent = [9007199254740992, 9007199254740993, 9007199254740994];
+        for (dtype, raw_bytes, range, expected_slices, expected_label_1) in [
+            (
+                "<i8",
+                i64_le(&[10, 20, 30]),
+                "10..20",
+                vec![(0, 10.0), (1, 20.0)],
+                json!(20_i64),
+            ),
+            (
+                "<u8",
+                u64_le(&[10, 20, 30]),
+                "10..20",
+                vec![(0, 10.0), (1, 20.0)],
+                json!(20_u64),
+            ),
+            (
+                "<i8",
+                i64_le(&adjacent),
+                "9007199254740993..9007199254740993",
+                vec![(1, adjacent[1] as f64)],
+                json!(adjacent[1]),
+            ),
+            (
+                "<u8",
+                u64_le(&[u64::MAX, u64::MAX - 1, u64::MAX - 2]),
+                "18446744073709551613.5..18446744073709551614",
+                vec![(1, (u64::MAX - 1) as f64)],
+                json!(u64::MAX - 1),
+            ),
         ] {
             let store = ZarrFixtureBuilder::v2()
                 .consolidated(true)
@@ -800,13 +827,13 @@ mod async_tests {
                 &h,
                 &g,
                 &sv,
-                &["time=10..20".to_string()],
+                &[format!("time={range}")],
                 false,
                 true,
             )
             .await
             .unwrap();
-            assert_eq!(res.raw_slices, vec![(0, 10.0), (1, 20.0)]);
+            assert_eq!(res.raw_slices, expected_slices, "{range}");
             assert_eq!(res.time_labels[&1], expected_label_1);
         }
 
