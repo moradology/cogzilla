@@ -466,7 +466,7 @@ async fn query_rejects_degenerate_bboxes_without_io_and_handles_missing_asset_er
     let reqs_after_open = store.requests();
 
     for bad_bbox in [
-        [5.0, -5.0, -5.0, 5.0],     // west > east
+        [-5.0, -95.0, 5.0, -91.0],  // entirely south of the pole
         [-5.0, 5.0, 5.0, -5.0],     // south > north
         [f64::NAN, -1.0, 1.0, 1.0], // NaN
         [f64::NEG_INFINITY, -1.0, 1.0, 1.0],
@@ -480,6 +480,10 @@ async fn query_rejects_degenerate_bboxes_without_io_and_handles_missing_asset_er
         reqs_after_open,
         "degenerate bboxes must short-circuit before any store I/O"
     );
+
+    // A crossing query touches this scene at both closed endpoints.
+    let hits = cat.query_wgs84([5.0, -5.0, -5.0, 5.0], None).await.unwrap();
+    assert_eq!(hits.len(), 1);
 
     // Requesting an asset not present in the StructHrefs schema yields BadRequest
     let err = cat

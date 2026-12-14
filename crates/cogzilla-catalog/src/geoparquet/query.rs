@@ -198,6 +198,15 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
     query_bbox: Option<[f64; 4]>,
     cql2: Option<&Cql2Filter>,
 ) -> Result<Vec<SceneExtent>, CatalogError> {
+    let query_bbox = match query_bbox {
+        Some(bbox) => {
+            let Some(bounds) = normalize_query_bbox(bbox) else {
+                return Ok(Vec::new());
+            };
+            Some(bounds)
+        }
+        None => None,
+    };
     let part = open_parquet_partition_inner(io, uri, false).await?;
     if part.bbox_cols.is_none() && part.geometry_leaf.is_none() {
         return Err(CatalogError::BadRequest(format!(
@@ -513,6 +522,9 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             .collect())
     }
 
+    /// Query a WGS84 box, accepting wrapped and unwrapped antimeridian crossings.
+    /// Latitude is clipped to the poles. Non-finite, inverted-latitude or wholly
+    /// out-of-latitude-range boxes return no scenes.
     pub async fn query_scenes_wgs84_with_opts(
         &self,
         wgs84_bbox: [f64; 4],
@@ -535,22 +547,15 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         q: &CatalogQuery,
         dt_range: Option<DatetimeRange>,
     ) -> Result<Vec<CatalogScene>, CatalogError> {
-        let [west, south, east, north] = wgs84_bbox;
-        if !(west <= east
-            && south <= north
-            && [west, south, east, north].iter().all(|v| v.is_finite()))
-        {
+        let Some(wgs84_bbox) = normalize_query_bbox(wgs84_bbox) else {
             return Ok(Vec::new());
-        }
+        };
+        let [west, south, east, north] = wgs84_bbox;
         // An explicit zero limit asks for no scenes, as in the other catalogs; returning here
         // keeps it out of the query cache, where clamping would alias it with `Some(1)`.
         if q.scan_limit == Some(0) {
             return Ok(Vec::new());
         }
-
-        let west = world_edge_longitude(west);
-        let east = world_edge_longitude(east);
-        let wgs84_bbox = [west, south, east, north];
 
         let eff_assets: Vec<String> = if q.assets.is_empty() {
             self.opts.assets.clone()
@@ -573,7 +578,9 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             .map(|f| Cql2Filter::parse(f, q.filter_lang.as_deref()))
             .transpose()?;
 
-        let coverage_grid = q.allow_coverage_pruning.then(|| {
+        // A planar sample grid between reversed endpoints covers the complement
+        // of the requested arc. Keep both sides eligible for the global limit.
+        let coverage_grid = (q.allow_coverage_pruning && west <= east).then(|| {
             grid.unwrap_or(SampleGrid {
                 cols: 256,
                 rows: 256,
@@ -1093,9 +1100,34 @@ async fn open_partitions_bounded<'a, S: ByteStore>(
     Ok(results.into_iter().flatten().collect())
 }
 
+// parqour splits west > east into [west, 180] and [-180, east] at every
+// pruning tier. One scan visits each matching row once, in catalog order,
+// with a single datetime heap and scan limit across the two intervals.
+pub(super) fn normalize_query_bbox(bbox: [f64; 4]) -> Option<[f64; 4]> {
+    let [west, south, east, north] = bbox;
+    let south = south.max(-90.0);
+    let north = north.min(90.0);
+    if !bbox.into_iter().all(f64::is_finite) || south > north {
+        return None;
+    }
+    if east - west >= 360.0 {
+        return Some([-180.0, south, 180.0, north]);
+    }
+    let wrap = |lon| {
+        let lon = world_edge_longitude(lon) % 360.0;
+        if lon > 180.0 {
+            lon - 360.0
+        } else if lon < -180.0 {
+            lon + 360.0
+        } else {
+            lon
+        }
+    };
+    Some([wrap(west), south, wrap(east), north])
+}
+
 // Inverse Web Mercator can put a world-edge tile one ULP outside
-// [-180, 180]. Restore that endpoint before geographic pruning. Larger
-// excursions must stay unmodified so parqour treats them conservatively.
+// [-180, 180]. Restore that endpoint before wrapping larger excursions.
 fn world_edge_longitude(lon: f64) -> f64 {
     if lon.abs() == 180.0_f64.next_up() {
         180.0_f64.copysign(lon)
