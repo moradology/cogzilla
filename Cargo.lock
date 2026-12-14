@@ -1474,7 +1474,7 @@ dependencies = [
 [[package]]
 name = "exactcover"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/exactcover.git?rev=1b4b7f29f632d08e8551f6a3b0bc8abf5e027585#1b4b7f29f632d08e8551f6a3b0bc8abf5e027585"
+source = "git+ssh://git@github.com/moradology/exactcover.git?rev=1a265588d03aa77c6b246942dc1a9159ad103eeb#1a265588d03aa77c6b246942dc1a9159ad103eeb"
 dependencies = [
  "isoline",
  "pure-proj",

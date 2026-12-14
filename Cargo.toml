@@ -145,7 +145,7 @@ pnjet = { version = "0.1", git = "ssh://git@github.com/moradology/pnjet.git", br
 pure-proj = { version = "0.1", git = "ssh://git@github.com/moradology/pure-proj.git", rev = "9f4f84d7bd86c6ab6e7919ae5919e640d21d1f29" }
 pure-proj-core = { version = "0.1", git = "ssh://git@github.com/moradology/pure-proj.git", rev = "9f4f84d7bd86c6ab6e7919ae5919e640d21d1f29", features = ["std"] }
 pure-proj-sensor = { version = "0.1", git = "ssh://git@github.com/moradology/pure-proj.git", rev = "9f4f84d7bd86c6ab6e7919ae5919e640d21d1f29", features = ["std"] }
-exactcover = { version = "0.1", git = "ssh://git@github.com/moradology/exactcover.git", rev = "1b4b7f29f632d08e8551f6a3b0bc8abf5e027585", default-features = false }
+exactcover = { version = "0.1", git = "ssh://git@github.com/moradology/exactcover.git", rev = "1a265588d03aa77c6b246942dc1a9159ad103eeb", default-features = false }
 rastermath = { version = "0.1", git = "ssh://git@github.com/moradology/rastermath.git", branch = "main" }
 # Internal publishable workspace crates (lockstep version with [workspace.package]).
 # Crates with default features set `default-features = false` here so members can
