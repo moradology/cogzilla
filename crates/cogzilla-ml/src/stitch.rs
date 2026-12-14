@@ -1289,7 +1289,10 @@ pub fn stitch_patches_with_budget(
                 * u128::from(ts.min(layout.height))
                 * 24;
             let output = layout.samples as u128 * sample.byte_width() as u128 * 4 / 3;
-            layout.check_budget(strip + output, max_working_bytes)?;
+            // The planar writer reuses one full padded tile across bands and
+            // a compression buffer. Widen before squaring even for u32::MAX.
+            let tile = u128::from(ts).pow(2) * sample.byte_width() as u128;
+            layout.check_budget(strip + output + 2 * tile, max_working_bytes)?;
             let extra_samples = vec![0u16; layout.channels.saturating_sub(1)];
             let bands = u16::try_from(layout.channels).map_err(|_| {
                 MlError::InvalidArgument(format!(

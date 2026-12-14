@@ -1466,13 +1466,26 @@ fn sparse_mosaics_fail_before_allocating() {
 }
 
 #[test]
+fn padded_cog_tile_exceeds_budget_on_tiny_mosaic() {
+    let cfg = StitchConfig {
+        format: StitchOutputFormat::Cog,
+        tile_size: 32768,
+        ..Default::default()
+    };
+    assert!(matches!(
+        stitch_patches_with_budget(&[budget_patch(0., 1)], &cfg, 1 << 30),
+        Err(MlError::InvalidArgument(msg)) if msg.contains("memory budget")
+    ));
+}
+
+#[test]
 fn mosaic_budget_is_inclusive() {
     let out = std::env::temp_dir().join(format!("ml-budget-{}", std::process::id()));
     for (format, blend, bytes) in [
         (
             StitchOutputFormat::Cog,
             BlendMode::Hann,
-            16 * 24 + 16 * 4 * 4 / 3,
+            16 * 24 + 16 * 4 * 4 / 3 + 2 * 256 * 256 * 4,
         ),
         (StitchOutputFormat::GeoJson, BlendMode::Hann, 16 * 20),
         (StitchOutputFormat::GeoJson, BlendMode::CenterCrop, 16 * 32),
