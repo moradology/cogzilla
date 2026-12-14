@@ -1067,25 +1067,118 @@ pub fn write_geotiff_with_options(
     )
 }
 
+/// Sizes of the full-resolution image followed by every `2×` overview the tiled writer emits:
+/// halve (rounding up) until a level fits in one `tile_size` tile.
+fn pyramid_dims(width: u32, height: u32, tile_size: u32, overviews: bool) -> Vec<(u32, u32)> {
+    let tile_size = tile_size.max(1);
+    let (mut w, mut h) = (width, height);
+    let mut dims = vec![(w, h)];
+    while overviews && (w > tile_size || h > tile_size) {
+        w = w.div_ceil(2).max(1);
+        h = h.div_ceil(2).max(1);
+        dims.push((w, h));
+    }
+    dims
+}
+
+/// Upper bound on the bytes of a Classic TIFF holding `levels` (`(width, height, has_mask)` per
+/// image IFD), laid out as `tile_size` square tiles or, for `None`, as strips.
+///
+/// Counts every level's padded payload, its internal 1-bit mask payload, the IFDs and their
+/// offset / byte-count tables, plus an allowance for incompressible data growing when compressed.
+/// `u128` cannot overflow here: the largest level is below `2^86` bytes.
+fn worst_case_classic_bytes(
+    spec: &GeoTiffSpec<'_>,
+    options: GeoTiffWriteOptions,
+    tile_size: Option<u32>,
+    levels: impl IntoIterator<Item = (u32, u32, bool)>,
+) -> u128 {
+    // Bounds on a Classic IFD without its chunk tables: at most 20 entries (246 bytes), a
+    // 128-byte transformation matrix, a 40-byte GeoKey directory, and the per-band arrays.
+    const RASTER_IFD_BYTES: u128 = 512;
+    const MASK_IFD_BYTES: u128 = 256;
+    // Offset + byte count, 4 bytes each.
+    const CHUNK_TABLE_BYTES: u128 = 8;
+    // Fixed cost of a deflate / zstd frame around a chunk that does not compress.
+    const COMPRESSED_CHUNK_BYTES: u128 = 64;
+
+    let bands = u128::from(spec.bands);
+    let planes = if spec.layout == GeoTiffLayout::Planar {
+        bands
+    } else {
+        1
+    };
+    let pixel_bytes = bands * spec.sample.byte_width() as u128;
+    let raster_ifd_bytes =
+        RASTER_IFD_BYTES + 8 * bands + spec.nodata.map_or(0, |nd| nd.len() as u128);
+
+    let (mut payload, mut chunks, mut ifds) = (0u128, 0u128, 0u128);
+    for (width, height, has_mask) in levels {
+        let (width, height) = (u128::from(width), u128::from(height));
+        // Chunks per plane, and the pixel size each one is stored at.
+        let (n, chunk_w, chunk_h) = match tile_size {
+            Some(ts) => {
+                let ts = u128::from(ts.max(1));
+                (width.div_ceil(ts) * height.div_ceil(ts), ts, ts)
+            }
+            None => (1, width, height),
+        };
+        payload = payload.saturating_add(n * chunk_w * chunk_h * pixel_bytes);
+        chunks = chunks.saturating_add(n * planes);
+        ifds = ifds.saturating_add(raster_ifd_bytes);
+        if has_mask {
+            payload = payload.saturating_add(n * chunk_w.div_ceil(8) * chunk_h);
+            chunks = chunks.saturating_add(n);
+            ifds = ifds.saturating_add(MASK_IFD_BYTES);
+        }
+    }
+
+    let per_chunk = if options.is_compressed() {
+        CHUNK_TABLE_BYTES + COMPRESSED_CHUNK_BYTES
+    } else {
+        CHUNK_TABLE_BYTES
+    };
+    8u128
+        .saturating_add(ifds)
+        .saturating_add(chunks.saturating_mul(per_chunk))
+        .saturating_add(payload)
+        .saturating_add(payload / 100)
+}
+
+/// Whether a file of up to `worst_case_bytes` must be BigTIFF under `mode`.
+fn bigtiff_for_size(mode: BigTiffMode, worst_case_bytes: u128) -> bool {
+    mode == BigTiffMode::Force || worst_case_bytes >= u128::from(u32::MAX) - 65_536
+}
+
+/// Upper bound on the Classic TIFF bytes the raw-pixel writer produces for `spec` and `options`:
+/// the full-resolution image, the overview pyramid when tiled with `options.overviews`, and an
+/// internal mask IFD on every level when `has_mask`.
+fn planned_classic_bytes(
+    spec: &GeoTiffSpec<'_>,
+    options: GeoTiffWriteOptions,
+    has_mask: bool,
+) -> u128 {
+    let dims = match options.tile_size {
+        Some(ts) => pyramid_dims(spec.width, spec.height, ts, options.overviews),
+        None => vec![(spec.width, spec.height)],
+    };
+    worst_case_classic_bytes(
+        spec,
+        options,
+        options.tile_size,
+        dims.into_iter().map(|(w, h)| (w, h, has_mask)),
+    )
+}
+
 fn should_use_bigtiff(
     spec: &GeoTiffSpec<'_>,
     options: GeoTiffWriteOptions,
-    ifd_bytes: u64,
+    has_mask: bool,
 ) -> bool {
-    if options.bigtiff == BigTiffMode::Force {
-        return true;
-    }
-    let pixel_u64 = spec.pixel_bytes_u64();
-    let padded_u64 = if let Some(ts) = options.tile_size {
-        let ts = ts.max(1);
-        let tw = u64::from(spec.width.div_ceil(ts)) * u64::from(ts);
-        let th = u64::from(spec.height.div_ceil(ts)) * u64::from(ts);
-        tw * th * u64::from(spec.bands) * (spec.sample.byte_width() as u64)
-    } else {
-        pixel_u64
-    };
-    let worst_case = 16 + ifd_bytes + padded_u64.saturating_add(padded_u64 / 100);
-    worst_case >= (u32::MAX as u64) - 65_536
+    bigtiff_for_size(
+        options.bigtiff,
+        planned_classic_bytes(spec, options, has_mask),
+    )
 }
 
 /// Write a GeoTIFF using explicit [`GeoTiffPlacement`] georeferencing and [`GeoTiffWriteOptions`],
@@ -1258,10 +1351,9 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
         })?;
     let planar = spec.layout == GeoTiffLayout::Planar && bands > 1;
     let internal_mask = internal_mask.filter(|m| m.len() == pixels);
-    let est_ifd_bytes = u64::from(spec.bands) * 16 + 512;
     let fast_uncompressed_strip = options.is_uncompressed_strip()
         && internal_mask.is_none()
-        && !should_use_bigtiff(spec, options, est_ifd_bytes);
+        && !should_use_bigtiff(spec, options, false);
 
     // Zero-scratch fast path for default uncompressed Classic single-strip TIFFs.
     if fast_uncompressed_strip {
@@ -1301,7 +1393,8 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
             mask: internal_mask,
         }];
         let mut pixels = vec![raw_pixels.freeze()];
-        if options.overviews && (spec.width > ts || spec.height > ts) {
+        let overview_dims = pyramid_dims(spec.width, spec.height, ts, options.overviews);
+        if overview_dims.len() > 1 {
             let alpha_band = alpha_band_index(spec);
             let nodata = parse_overview_nodata(spec.sample, spec.nodata);
             let mut prev_valid = overview_validity
@@ -1312,8 +1405,7 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
                         .as_deref()
                         .map(|m| expand_pixel_mask_to_samples(m, bands, planar))
                 });
-            let mut i = 0;
-            while levels[i].width > ts || levels[i].height > ts {
+            for (i, &(next_w, next_h)) in overview_dims[1..].iter().enumerate() {
                 let PyramidLevel {
                     width,
                     height,
@@ -1333,15 +1425,14 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
                     },
                 );
                 levels.push(PyramidLevel {
-                    width: width.div_ceil(2).max(1),
-                    height: height.div_ceil(2).max(1),
+                    width: next_w,
+                    height: next_h,
                     mask: mask
                         .as_deref()
                         .map(|m| downsample_2x_mask(m, *width as usize, *height as usize)),
                 });
                 pixels.push(Bytes::from(next_buf));
                 prev_valid = next_valid;
-                i += 1;
             }
         }
 
@@ -1382,10 +1473,7 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
     // Single-strip (or planar per-band strips) with compression / predictor / BigTIFF / internal mask IFD.
     let n_strips = if planar { bands } else { 1 };
     let strip_bytes = pixel_bytes / n_strips;
-    let mask_extra_bytes = internal_mask.as_ref().map_or(0u64, |_| {
-        512 + u64::from(spec.width.div_ceil(8)) * u64::from(spec.height)
-    });
-    let is_bigtiff = should_use_bigtiff(spec, options, 512 + mask_extra_bytes);
+    let is_bigtiff = should_use_bigtiff(spec, options, internal_mask.is_some());
     let ifd = build_raster_ifd(RasterIfdParams {
         is_bigtiff,
         is_overview: false,
@@ -1551,19 +1639,20 @@ where
             ))
         })?;
     let mut total_tiles_all = 0;
-    let mut total_mask_tiles = 0;
-    let mut ifd_count = levels.len();
     for level in levels {
         let tiles = u64::from(level.width.div_ceil(tile_size))
             * u64::from(level.height.div_ceil(tile_size));
         total_tiles_all += tiles * planes as u64;
-        if level.mask.is_some() {
-            total_mask_tiles += tiles;
-            ifd_count += 1;
-        }
     }
-    let est_ifd_bytes = (ifd_count as u64) * 512 + (total_tiles_all + total_mask_tiles) * 16;
-    let is_bigtiff = should_use_bigtiff(spec, options, est_ifd_bytes);
+    let is_bigtiff = bigtiff_for_size(
+        options.bigtiff,
+        worst_case_classic_bytes(
+            spec,
+            options,
+            Some(tile_size),
+            levels.iter().map(|l| (l.width, l.height, l.mask.is_some())),
+        ),
+    );
 
     let est_data_cap = if options.is_compressed() {
         (spec.pixel_bytes() / 2).clamp(64 * 1024, 32 * 1024 * 1024)

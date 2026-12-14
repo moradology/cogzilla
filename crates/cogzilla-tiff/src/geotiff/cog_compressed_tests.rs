@@ -2140,3 +2140,285 @@ fn retype_and_chw_geotiff_return_mask_false_preserves_nodata_and_tag_1670() {
     let aff = parse_cog(&rot_out).unwrap().full_res().pixel_to_crs;
     assert_eq!([aff.a, aff.b, aff.c, aff.d, aff.e, aff.f], rot);
 }
+
+/// Bytes below which `BigTiffMode::Auto` keeps Classic TIFF.
+const CLASSIC_LIMIT_2836: u128 = (u32::MAX as u128) - 65_536;
+
+fn sizing_spec_2836<'a>(
+    (width, height): (u32, u32),
+    bands: u16,
+    sample: GeoTiffSample,
+    layout: GeoTiffLayout,
+    nodata: Option<&'a str>,
+) -> GeoTiffSpec<'a> {
+    GeoTiffSpec {
+        width,
+        height,
+        bands,
+        sample,
+        sample_format_tag: true,
+        layout,
+        photometric: GeoTiffPhotometric::MinIsBlack,
+        extra_samples: &[],
+        nodata,
+        bbox: [0.0, 0.0, 1.0, 1.0],
+        epsg: 3857,
+    }
+}
+
+fn sizing_options_2836(tile_size: Option<u32>, overviews: bool) -> GeoTiffWriteOptions {
+    GeoTiffWriteOptions {
+        tile_size,
+        overviews,
+        ..GeoTiffWriteOptions::default()
+    }
+}
+
+/// Independent `u128` restatement of the Classic worst-case file size. The first
+/// `masked_levels` pyramid levels carry an internal 1-bit mask IFD.
+fn oracle_classic_bytes_2836(
+    spec: &GeoTiffSpec<'_>,
+    options: GeoTiffWriteOptions,
+    masked_levels: usize,
+) -> u128 {
+    let bands = spec.bands as u128;
+    let sample_bytes = (spec.sample.bits() / 8) as u128;
+    let planes = match spec.layout {
+        GeoTiffLayout::Planar => bands,
+        GeoTiffLayout::Chunky => 1,
+    };
+
+    let mut levels = vec![(spec.width as u128, spec.height as u128)];
+    if let (Some(ts), true) = (options.tile_size, options.overviews) {
+        loop {
+            let (w, h) = levels[levels.len() - 1];
+            if w <= ts as u128 && h <= ts as u128 {
+                break;
+            }
+            levels.push((w.div_ceil(2), h.div_ceil(2)));
+        }
+    }
+
+    let mut data = 0u128;
+    let mut mask = 0u128;
+    let mut chunks = 0u128;
+    let mut ifds = 0u128;
+    for (i, &(w, h)) in levels.iter().enumerate() {
+        let (tiles, stored_w, stored_h) = match options.tile_size {
+            Some(ts) => {
+                let ts = ts as u128;
+                (w.div_ceil(ts) * h.div_ceil(ts), ts, ts)
+            }
+            None => (1, w, h),
+        };
+        data += tiles * stored_w * stored_h * bands * sample_bytes;
+        chunks += tiles * planes;
+        ifds += 512 + 8 * bands + spec.nodata.map_or(0, str::len) as u128;
+        if i < masked_levels {
+            mask += tiles * stored_w.div_ceil(8) * stored_h;
+            chunks += tiles;
+            ifds += 256;
+        }
+    }
+    let payload = data + mask;
+    let frame = if options.compression == Compression::None {
+        0
+    } else {
+        64
+    };
+    8 + ifds + chunks * (8 + frame) + payload + payload / 100
+}
+
+/// Check the writer's estimate against the oracle and return the Auto-mode decision.
+fn auto_bigtiff_2836(spec: &GeoTiffSpec<'_>, options: GeoTiffWriteOptions, has_mask: bool) -> bool {
+    let masked_levels = if has_mask { usize::MAX } else { 0 };
+    let oracle = oracle_classic_bytes_2836(spec, options, masked_levels);
+    assert_eq!(planned_classic_bytes(spec, options, has_mask), oracle);
+    let decision = should_use_bigtiff(spec, options, has_mask);
+    assert_eq!(decision, oracle >= CLASSIC_LIMIT_2836);
+    assert!(should_use_bigtiff(
+        spec,
+        GeoTiffWriteOptions {
+            bigtiff: BigTiffMode::Force,
+            ..options
+        },
+        has_mask
+    ));
+    decision
+}
+
+#[test]
+fn auto_bigtiff_counts_overview_pyramid_payload_2836() {
+    // 65536 x 53248 u8 is exactly 3.25 GiB; its overview pyramid adds another third.
+    let spec = sizing_spec_2836(
+        (65_536, 53_248),
+        1,
+        GeoTiffSample::U8,
+        GeoTiffLayout::Chunky,
+        None,
+    );
+    assert_eq!(spec.pixel_bytes_u64(), 13 << 28);
+    assert!(!auto_bigtiff_2836(
+        &spec,
+        sizing_options_2836(Some(512), false),
+        false
+    ));
+    assert!(auto_bigtiff_2836(
+        &spec,
+        sizing_options_2836(Some(512), true),
+        false
+    ));
+}
+
+#[test]
+fn auto_bigtiff_counts_internal_mask_payload_2836() {
+    // Strip and tiled 3.75 GiB images fit Classic until the full-resolution mask is added.
+    let spec = sizing_spec_2836(
+        (65_536, 61_440),
+        1,
+        GeoTiffSample::U8,
+        GeoTiffLayout::Chunky,
+        None,
+    );
+    for tile_size in [None, Some(512)] {
+        let options = sizing_options_2836(tile_size, false);
+        assert!(!auto_bigtiff_2836(&spec, options, false));
+        assert!(auto_bigtiff_2836(&spec, options, true));
+    }
+
+    // With overviews, the full-resolution mask alone still fits; the overview masks do not.
+    let spec = sizing_spec_2836(
+        (65_536, 44_032),
+        1,
+        GeoTiffSample::U8,
+        GeoTiffLayout::Chunky,
+        None,
+    );
+    let options = sizing_options_2836(Some(512), true);
+    assert!(!auto_bigtiff_2836(&spec, options, false));
+    assert!(oracle_classic_bytes_2836(&spec, options, 1) < CLASSIC_LIMIT_2836);
+    assert!(auto_bigtiff_2836(&spec, options, true));
+}
+
+#[test]
+fn auto_bigtiff_keeps_ordinary_rasters_classic_2836() {
+    for dims in [(1, 1), (256, 256), (1000, 37), (4096, 4096)] {
+        for layout in [GeoTiffLayout::Chunky, GeoTiffLayout::Planar] {
+            for compression in [Compression::None, Compression::Deflate] {
+                for tile_size in [None, Some(16), Some(256)] {
+                    let spec = sizing_spec_2836(dims, 4, GeoTiffSample::F32, layout, Some("-9999"));
+                    let options = GeoTiffWriteOptions {
+                        compression,
+                        ..sizing_options_2836(tile_size, true)
+                    };
+                    assert!(!auto_bigtiff_2836(&spec, options, true));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn auto_bigtiff_saturates_for_extreme_dimensions_2836() {
+    for layout in [GeoTiffLayout::Chunky, GeoTiffLayout::Planar] {
+        for tile_size in [None, Some(16), Some(u32::MAX - 15)] {
+            let spec = sizing_spec_2836(
+                (u32::MAX, u32::MAX),
+                u16::MAX,
+                GeoTiffSample::F64,
+                layout,
+                None,
+            );
+            let options = GeoTiffWriteOptions {
+                compression: Compression::Deflate,
+                ..sizing_options_2836(tile_size, true)
+            };
+            assert!(auto_bigtiff_2836(&spec, options, true));
+        }
+    }
+    // Far more levels than any pyramid has still cannot wrap the estimate.
+    let spec = sizing_spec_2836(
+        (u32::MAX, u32::MAX),
+        u16::MAX,
+        GeoTiffSample::F64,
+        GeoTiffLayout::Planar,
+        None,
+    );
+    let huge = worst_case_classic_bytes(
+        &spec,
+        sizing_options_2836(Some(16), true),
+        Some(16),
+        std::iter::repeat_n((u32::MAX, u32::MAX, true), 1 << 20),
+    );
+    assert!(huge > u128::from(u64::MAX));
+    assert!(bigtiff_for_size(BigTiffMode::Auto, huge));
+}
+
+#[test]
+fn classic_size_estimate_bounds_real_writer_output_2836() {
+    let nodata = "-9999";
+    for (dims, bands, sample) in [
+        ((100, 37), 3, GeoTiffSample::U16),
+        ((16, 16), 1, GeoTiffSample::U8),
+        ((17, 129), 2, GeoTiffSample::F64),
+    ] {
+        for layout in [GeoTiffLayout::Chunky, GeoTiffLayout::Planar] {
+            for compression in [Compression::None, Compression::Deflate] {
+                for (tile_size, overviews) in [(None, false), (Some(16), false), (Some(16), true)] {
+                    for has_mask in [false, true] {
+                        let spec = sizing_spec_2836(dims, bands, sample, layout, Some(nodata));
+                        let options = GeoTiffWriteOptions {
+                            compression,
+                            ..sizing_options_2836(tile_size, overviews)
+                        };
+                        // Pseudo-random bytes, so deflate cannot shrink the payload.
+                        let mut state = 0x2836_u32;
+                        let mut noise = || {
+                            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                            (state >> 24) as u8
+                        };
+                        let pixels: Vec<u8> = (0..spec.pixel_bytes()).map(|_| noise()).collect();
+                        let mask: Vec<u8> = (0..dims.0 * dims.1).map(|_| noise() & 1).collect();
+                        let (pixel_size, corner) = spec.pixel_size_and_corner();
+                        let file = try_write_geotiff_placed_with_options_and_mask(
+                            &spec,
+                            GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
+                            options,
+                            None,
+                            has_mask.then_some(mask),
+                            |buf| buf.put_slice(&pixels),
+                        )
+                        .expect("write geotiff");
+
+                        let case = format!(
+                            "{dims:?} {bands}x{sample:?} {layout:?} {compression:?} tile={tile_size:?} overviews={overviews} mask={has_mask}"
+                        );
+                        let (is_big, ifds) = walk_ifd_tags_ascending(&file);
+                        assert!(!is_big, "{case}");
+                        let levels = match tile_size {
+                            Some(ts) => pyramid_dims(dims.0, dims.1, ts, overviews).len(),
+                            None => 1,
+                        };
+                        assert_eq!(ifds.len(), levels * (1 + usize::from(has_mask)), "{case}");
+                        if overviews && dims == (100, 37) {
+                            assert_eq!(levels, 4, "{case}"); // 100x37, 50x19, 25x10, 13x5
+                        }
+
+                        let estimate = planned_classic_bytes(&spec, options, has_mask);
+                        let masked_levels = if has_mask { usize::MAX } else { 0 };
+                        assert_eq!(
+                            estimate,
+                            oracle_classic_bytes_2836(&spec, options, masked_levels),
+                            "{case}"
+                        );
+                        assert!(
+                            estimate >= file.len() as u128,
+                            "{case}: estimate {estimate} < written {}",
+                            file.len()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
