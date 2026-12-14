@@ -555,3 +555,102 @@ fn render_batch_declines_widened_scale_above_max_limit() {
     );
     assert!(ok.is_ok(), "Nearest batch at 8x must succeed: {ok:?}");
 }
+
+// --- #2840: checked arithmetic + workgroup-limit validation in render_batch ---
+
+#[test]
+fn batch_layout_computes_sizes_and_workgroups() {
+    let l = batch_layout(33, 17, 3, GpuPixelOutput::Rgba8, 65_535).unwrap();
+    assert_eq!((l.tile_w, l.tile_h, l.words_per_row), (33, 17, 33));
+    assert_eq!(l.total_words, 33 * 17 * 3);
+    assert_eq!(l.out_bytes, (33 * 17 * 3 * 4) as u64);
+    assert_eq!((l.u_total, l.v_total), (34 * 3, 18 * 3));
+    assert_eq!(l.workgroups, (3, 2, 3));
+
+    let l = batch_layout(33, 17, 3, GpuPixelOutput::IndexedU8, 65_535).unwrap();
+    assert_eq!(l.words_per_row, 9);
+    assert_eq!(l.total_words, 9 * 17 * 3);
+    assert_eq!(l.workgroups, (1, 2, 3));
+}
+
+#[test]
+fn batch_layout_rejects_batch_size_over_workgroup_limit() {
+    assert!(batch_layout(1, 1, 65_535, GpuPixelOutput::Rgba8, 65_535).is_ok());
+    let err = batch_layout(1, 1, 65_536, GpuPixelOutput::Rgba8, 65_535).unwrap_err();
+    assert!(
+        matches!(err, GpuError::InvalidDimensions(ref m) if m.contains("max_compute_workgroups_per_dimension"))
+    );
+}
+
+#[test]
+fn batch_layout_rejects_tile_dims_over_workgroup_limit() {
+    let max_ok = 65_535 * 16;
+    assert!(batch_layout(max_ok, 1, 1, GpuPixelOutput::Rgba8, 65_535).is_ok());
+    for (w, h) in [(max_ok + 1, 1), (1, max_ok + 1)] {
+        let err = batch_layout(w, h, 1, GpuPixelOutput::Rgba8, 65_535).unwrap_err();
+        assert!(matches!(err, GpuError::InvalidDimensions(ref m) if m.contains("exceeds")));
+    }
+    // IndexedU8 packs 4 px/word, so a 4x wider tile still fits the x limit.
+    assert!(batch_layout(max_ok * 4, 1, 1, GpuPixelOutput::IndexedU8, 65_535).is_ok());
+    // A lower device limit is honored rather than the 65_535 default.
+    assert!(batch_layout(1, 1, 9, GpuPixelOutput::Rgba8, 8).is_err());
+}
+
+#[test]
+fn batch_layout_rejects_size_overflow_with_checked_arithmetic() {
+    let cases = [
+        (usize::MAX, 2, 1),
+        (2, usize::MAX, 1),
+        (1 << 20, 1 << 20, usize::MAX / (1 << 30)),
+        (usize::MAX, 1, 1), // (tile_w + 1) overflow
+    ];
+    for (w, h, b) in cases {
+        let err = batch_layout(w, h, b, GpuPixelOutput::Rgba8, u32::MAX).unwrap_err();
+        assert!(
+            matches!(err, GpuError::InvalidDimensions(ref m) if m.contains("overflow")),
+            "{w}x{h}x{b}: {err}"
+        );
+    }
+    // Fits usize but not u32 dispatch dims.
+    let err =
+        batch_layout(1, 1, u32::MAX as usize + 1, GpuPixelOutput::Rgba8, u32::MAX).unwrap_err();
+    assert!(matches!(err, GpuError::InvalidDimensions(ref m) if m.contains("batch size")));
+}
+
+#[test]
+fn render_batch_rejects_over_limit_batch_without_poisoning_health() {
+    let Some(ctx) = crate::context::test_gpu_context(
+        "render_batch_rejects_over_limit_batch_without_poisoning_health",
+    ) else {
+        return;
+    };
+    let mut batcher = GpuTileBatcher::new(&ctx);
+    let slab = GpuSlab::upload(&ctx.device, &[1.0f32; 16], 4, 4, 4).unwrap();
+    let lut = [0xff00_00ffu32; 256];
+    let max_z = ctx.device.limits().max_compute_workgroups_per_dimension as usize;
+    let coord = [0.5f32];
+    let tiles = vec![
+        TileCoordSlice {
+            u_coords: &coord,
+            v_coords: &coord,
+        };
+        max_z + 1
+    ];
+    let opts = BatchRenderOptions {
+        mode: GpuColormapMode::Nearest,
+        rescale_min: 0.0,
+        rescale_max: 1.0,
+        lut_rgba_u32: &lut,
+        output: GpuPixelOutput::Rgba8,
+    };
+    let err = batcher.render_batch(&slab, &tiles, opts).unwrap_err();
+    assert!(matches!(err, GpuError::InvalidDimensions(_)));
+    assert!(
+        ctx.is_healthy(),
+        "rejected dispatch must not poison GpuHealth"
+    );
+    // The batcher remains usable afterwards.
+    let out = batcher.render_batch(&slab, &tiles[..1], opts).unwrap();
+    assert_eq!(out.len(), 4);
+    assert!(ctx.is_healthy());
+}

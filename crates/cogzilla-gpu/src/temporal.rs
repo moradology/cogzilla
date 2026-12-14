@@ -64,6 +64,60 @@ const STAGING_SPEC: BufSpec = BufSpec {
     max_retained: MAX_RETAINED_STAGING_ELEMS,
 };
 
+/// Validated finalize-pass geometry for [`GpuTemporalReducer::finish_grid_buf`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FinalizeDispatch {
+    /// Logical dispatch width written to `TemporalParams::width`.
+    width: u32,
+    /// Logical dispatch height written to `TemporalParams::height`.
+    height: u32,
+    /// `(x, y, z)` workgroup counts, already checked against the device limit.
+    workgroups: (u32, u32, u32),
+    /// Bytes to copy from the output buffer into staging.
+    copy_bytes: u64,
+}
+
+/// Compute the finalize dispatch for `total_out_elems` outputs with row width hint `tw`.
+///
+/// Returns `Ok(None)` for an empty grid. When `total_out_elems` is a multiple of `tw` the
+/// dispatch is an exact `tw x (total / tw)` rectangle; otherwise it falls back to a
+/// `min(total, 65_535)`-wide layout whose trailing threads are culled in the shader by
+/// `arrayLength(&out_f32)`.
+fn finalize_dispatch(
+    total_out_elems: usize,
+    tw: u32,
+    max_workgroups_per_dim: u32,
+) -> Result<Option<FinalizeDispatch>, GpuError> {
+    if total_out_elems == 0 {
+        return Ok(None);
+    }
+    let too_large = || {
+        GpuError::InvalidDimensions(format!(
+            "temporal finalize grid of {total_out_elems} elements overflows u32 dispatch"
+        ))
+    };
+    let total = u32::try_from(total_out_elems).map_err(|_| too_large())?;
+    let tw = tw.max(1);
+    let (width, height) = if total.is_multiple_of(tw) {
+        (tw, total / tw)
+    } else {
+        let fin_w = total.min(65_535);
+        (fin_w, total.div_ceil(fin_w))
+    };
+    let workgroups = crate::wgpu_util::check_dispatch_workgroups(
+        "temporal finalize",
+        (width.div_ceil(16), height.div_ceil(16), 1),
+        max_workgroups_per_dim,
+    )?;
+    let copy_bytes = u64::from(total).checked_mul(4).ok_or_else(too_large)?;
+    Ok(Some(FinalizeDispatch {
+        width,
+        height,
+        workgroups,
+        copy_bytes,
+    }))
+}
+
 fn build_slice_metas(t_vals: &[f32], is_last: &[bool]) -> Vec<SliceMeta> {
     t_vals
         .iter()
@@ -359,6 +413,12 @@ impl GpuTemporalReducer {
             ));
         }
 
+        let (wg_x, wg_y, _) = crate::wgpu_util::check_dispatch_workgroups(
+            "temporal push",
+            (width.div_ceil(16), height.div_ceil(16), 1),
+            self.device.limits().max_compute_workgroups_per_dimension,
+        )?;
+
         let max_batch_bytes = self.max_binding_bytes().min(64 * 1024 * 1024);
         let max_t_per_batch = (max_batch_bytes / (plane * 4)).max(1).min(t_count);
         let mut t0 = 0usize;
@@ -396,8 +456,6 @@ impl GpuTemporalReducer {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("cogzilla-temporal-push-enc"),
                 });
-            let wg_x = width.div_ceil(16);
-            let wg_y = height.div_ceil(16);
             encode_compute_pass(
                 &mut encoder,
                 "cogzilla-temporal-push-shift-pass",
@@ -446,24 +504,20 @@ impl GpuTemporalReducer {
             GpuError::Unsupported(format!("unsupported GPU temporal op '{}'", op.as_str()))
         })?;
         let total_out_elems = grid.total_state_elems;
+        let max_wg = self.device.limits().max_compute_workgroups_per_dimension;
+        let Some(disp) = finalize_dispatch(total_out_elems, tw, max_wg)? else {
+            return Ok(Vec::new());
+        };
         let bg = self.create_bg_for(&grid.state_buf, &grid.out_buf);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("cogzilla-temporal-fin-enc"),
             });
-        let fin_w = total_out_elems.min(65_535) as u32;
-        let fin_h = (total_out_elems as u32).div_ceil(fin_w);
-        let tw = tw.max(1);
-        let (disp_w, disp_h) = if total_out_elems.is_multiple_of(tw as usize) {
-            (tw, (total_out_elems / (tw as usize)) as u32)
-        } else {
-            (fin_w, fin_h)
-        };
         let params = TemporalParams {
-            width: disp_w,
-            height: disp_h,
-            state_row_stride: disp_w,
+            width: disp.width,
+            height: disp.height,
+            state_row_stride: disp.width,
             state_base: 0,
             num_slices: 0,
             merge_mode: 0,
@@ -481,9 +535,9 @@ impl GpuTemporalReducer {
             "cogzilla-temporal-fin-pass",
             &self.pipe_finalize,
             &bg,
-            (disp_w.div_ceil(16), disp_h.div_ceil(16), 1),
+            disp.workgroups,
         );
-        let copy_bytes = (total_out_elems * 4) as u64;
+        let copy_bytes = disp.copy_bytes;
         encoder.copy_buffer_to_buffer(&grid.out_buf, 0, &grid.staging_buf, 0, copy_bytes);
         self.queue.submit(Some(encoder.finish()));
 
