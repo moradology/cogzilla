@@ -259,12 +259,51 @@ fn compression_helpers_enforce_size_caps_and_reject_corrupt_or_unsupported() {
         let compressed = compress_pmtiles_bytes(&payload, comp).unwrap();
         assert!(matches!(
             decompress_pmtiles_bytes(&compressed, comp, 32),
-            Err(PmTilesError::Decompress(_))
+            Err(PmTilesError::SizeCapExceeded { limit: 32, .. })
         ));
         assert!(matches!(
             decompress_pmtiles_bytes(b"not-a-valid-stream", comp, 1024),
             Err(PmTilesError::Decompress(_))
         ));
+    }
+}
+
+#[test]
+fn decompress_keeps_limit_and_corrupt_error_kinds_for_every_compression_2767() {
+    use cogzilla_codec::ErrorKind;
+    let payload: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+    let len = payload.len();
+    for comp in [
+        Compression::None,
+        Compression::Gzip,
+        Compression::Brotli,
+        Compression::Zstd,
+    ] {
+        let stored = compress_pmtiles_bytes(&payload, comp).unwrap();
+        assert_eq!(
+            decompress_pmtiles_bytes(&stored, comp, len).unwrap(),
+            payload,
+            "{comp:?}"
+        );
+        for max in [len - 1, 0] {
+            let err = decompress_pmtiles_bytes(&stored, comp, max).unwrap_err();
+            assert!(
+                matches!(err, PmTilesError::SizeCapExceeded { limit, actual } if limit == max && actual > max),
+                "{comp:?} max={max}: {err:?}"
+            );
+            assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{comp:?} max={max}");
+        }
+        if comp == Compression::None {
+            continue; // stored bytes are the payload: nothing to corrupt
+        }
+        for bytes in [&b"not-a-valid-stream"[..], &stored[..stored.len() / 2]] {
+            let err = decompress_pmtiles_bytes(bytes, comp, len).unwrap_err();
+            assert!(
+                matches!(err, PmTilesError::Decompress(_)),
+                "{comp:?}: {err:?}"
+            );
+            assert_eq!(err.kind(), ErrorKind::Corrupt, "{comp:?}");
+        }
     }
 }
 

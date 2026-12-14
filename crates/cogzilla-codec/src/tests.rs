@@ -679,6 +679,121 @@ fn decompress_zstd_limited_roundtrip_and_bounds() {
     assert!(decompress_zstd_limited(&zs, 0).is_err());
 }
 
+/// Hand-assemble a Zstd frame (RFC 8878) from raw blocks of `block` bytes, with or without a
+/// declared `Frame_Content_Size`. Independent of any encoder, so it works on both backends.
+#[cfg(feature = "zstd")]
+fn zstd_raw_frame(payload: &[u8], known_size: bool, block: usize) -> Vec<u8> {
+    let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD];
+    if known_size {
+        // Single_Segment_flag + 4-byte Frame_Content_Size.
+        frame.push(0xA0);
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    } else {
+        // No Frame_Content_Size; Window_Descriptor 0x50 = 1 MiB window.
+        frame.extend_from_slice(&[0x00, 0x50]);
+    }
+    let chunks: Vec<&[u8]> = payload.chunks(block).collect();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let last = u32::from(i + 1 == chunks.len());
+        let header = ((chunk.len() as u32) << 3) | last; // Block_Type 0 = Raw_Block
+        frame.extend_from_slice(&header.to_le_bytes()[..3]);
+        frame.extend_from_slice(chunk);
+    }
+    frame
+}
+
+#[cfg(feature = "zstd")]
+#[test]
+fn decompress_zstd_limited_reports_limit_not_corruption_2767() {
+    let payload: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+    let len = payload.len();
+    for (known_size, block) in [(true, len), (true, 3_000), (false, len), (false, 3_000)] {
+        let frame = zstd_raw_frame(&payload, known_size, block);
+        let ctx = format!("known_size={known_size} block={block}");
+        assert_eq!(
+            decompress_zstd_limited(&frame, len).unwrap(),
+            payload,
+            "{ctx}"
+        );
+        assert_eq!(
+            decompress_zstd_limited(&frame, len + 1).unwrap(),
+            payload,
+            "{ctx}"
+        );
+        for max in [len - 1, len / 2, 1, 0] {
+            let err = decompress_zstd_limited(&frame, max).unwrap_err();
+            assert!(
+                matches!(err, CodecError::OutputLimitExceeded { limit } if limit == max),
+                "{ctx} max={max}: {err:?}"
+            );
+            assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{ctx} max={max}");
+        }
+
+        // Genuine corruption stays `Corrupt`, with room to spare and at a tight cap alike.
+        let mut bad_block = frame.clone();
+        let first_block = if known_size { 9 } else { 6 };
+        bad_block[first_block] |= 0x06; // Block_Type 3 = Reserved
+        let truncated = &frame[..frame.len() - 100];
+        for (what, bytes) in [
+            ("bad magic", &b"not-a-zstd-frame"[..]),
+            ("short", &frame[..3]),
+            ("reserved block type", &bad_block[..]),
+            ("truncated", truncated),
+        ] {
+            let err = decompress_zstd_limited(bytes, len).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Corrupt, "{ctx} {what}: {err:?}");
+        }
+    }
+}
+
+#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
+#[test]
+fn limited_decompressors_agree_on_limit_and_corruption_kinds_2767() {
+    type Limited = fn(&[u8], usize) -> Result<Vec<u8>, CodecError>;
+    let payload: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+    let len = payload.len();
+    let mut cases: Vec<(&str, Vec<u8>, Limited)> = Vec::new();
+    #[cfg(feature = "deflate")]
+    cases.push((
+        "gzip",
+        compress_gzip(&payload).unwrap(),
+        decompress_gzip_limited,
+    ));
+    #[cfg(feature = "brotli")]
+    cases.push((
+        "brotli",
+        compress_brotli(&payload).unwrap(),
+        decompress_brotli_limited,
+    ));
+    #[cfg(feature = "zstd")]
+    cases.push((
+        "zstd",
+        zstd_raw_frame(&payload, false, 3_000),
+        decompress_zstd_limited,
+    ));
+    #[cfg(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32")))]
+    cases.push((
+        "zstd-encoder",
+        compress_zstd(&payload, 3).unwrap(),
+        decompress_zstd_limited,
+    ));
+    for (name, stream, decode) in cases {
+        assert_eq!(decode(&stream, len).unwrap(), payload, "{name}");
+        for max in [len - 1, 0] {
+            let err = decode(&stream, max).unwrap_err();
+            assert!(
+                matches!(err, CodecError::OutputLimitExceeded { limit } if limit == max),
+                "{name} max={max}: {err:?}"
+            );
+            assert_eq!(err.kind(), ErrorKind::LimitExceeded, "{name} max={max}");
+        }
+        for bytes in [&b"not-a-valid-stream"[..], &stream[..stream.len() / 2]] {
+            let err = decode(bytes, len).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Corrupt, "{name}: {err:?}");
+        }
+    }
+}
+
 #[cfg(feature = "deflate")]
 #[test]
 fn compress_zlib_into_and_zstd_into_reuse_buffers_and_roundtrip() {
