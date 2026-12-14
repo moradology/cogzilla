@@ -217,9 +217,12 @@ fn all_five_families_share_identical_common_parameters() {
         "&max_size=512&tilesize=512&format=webp&coord_crs=EPSG:3857&algorithm=hillshade&pixel_selection=median",
     );
     let families = [
-        ("cog", parse_cog_request(qs)),
-        ("stac", parse_stac_request(qs)),
-        ("mosaicjson", parse_mosaic_request(qs)),
+        ("cog", parse_simple_family(qs, FamilyParams::Cog, false)),
+        ("stac", parse_simple_family(qs, FamilyParams::Stac, false)),
+        (
+            "mosaicjson",
+            parse_simple_family(qs, FamilyParams::MosaicJson, false),
+        ),
         ("searches", parse_searches_request(qs)),
         ("zarr", parse_zarr_request(qs)),
     ];
@@ -624,7 +627,7 @@ fn pmtiles_single_pass_parses_encoding_zoom_and_error_recovery() {
 fn pgstac_single_pass_normalizes_numbers_and_captures_pairs() {
     let req = parse_family_request(
         "/searches/abc/tiles/WebMercatorQuad/0/0/0.png",
-        Some("searches"),
+        &["searches"],
         "tilesize=256.0&padding=100&width=0&buffer=1_0.5&bare&assets=red",
     );
     assert_eq!(req.dialect, QueryDialect::StrictTiTilerPgStac);
@@ -641,7 +644,7 @@ fn pgstac_single_pass_normalizes_numbers_and_captures_pairs() {
     assert!(!req.pairs.iter().any(|(k, _)| k == "width"));
 
     // `/searches` without trailing slash does not rewrite numbers, but still captures pairs.
-    let list_req = parse_family_request("/searches", Some("searches"), "limit=10&width=0");
+    let list_req = parse_family_request("/searches", &["searches"], "limit=10&width=0");
     assert_eq!(list_req.dialect, QueryDialect::StrictTiTilerPgStac);
     assert!(list_req.normalized_query.is_none());
     assert!(list_req.pairs.iter().any(|(k, v)| k == "width" && v == "0"));
@@ -650,7 +653,7 @@ fn pgstac_single_pass_normalizes_numbers_and_captures_pairs() {
     // and encoded `&` delimiter inside a value.
     let exact = parse_family_request(
         "/collections/demo/tiles/WebMercatorQuad/0/0/0.png",
-        Some("collections"),
+        &["collections"],
         "w%69dth=0&&bare&x=a%26b&padding=100&",
     );
     assert_eq!(

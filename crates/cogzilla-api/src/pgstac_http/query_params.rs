@@ -472,7 +472,7 @@ pub fn tile_bounds_error(pairs: &[(String, String)]) -> Option<ParamError> {
         let wrong = match key {
             "tilesize" | "padding" => (!(py_whole(value) && number.is_some_and(|n| n > 0.0)))
                 .then_some("Input should be a whole number greater than 0"),
-            "buffer" => crate::api::parsing::tile_buffer(number).err(),
+            "buffer" => crate::api::parsing::tile_buffer(number, false).err(),
             _ => None,
         };
         if let Some(msg) = wrong {

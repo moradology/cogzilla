@@ -4865,6 +4865,40 @@ async fn tile_buffer_http_dimensions_and_errors() {
     }
 }
 
+#[tokio::test]
+async fn tile_buffer_zero_is_vector_only() {
+    let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+    let source = buffer_test_source();
+    for family in ["cog", "stac", "zarr", "mosaicjson"] {
+        for ext in ["png", "mvt", "geojson", "pbf"] {
+            let vector = ext != "png";
+            if vector && family == "mosaicjson" {
+                continue;
+            }
+            let tile = format!("/{family}/tiles/WebMercatorQuad/0/0/0.{ext}");
+            for value in ["0", "-1", "0.3", "300", "NaN"] {
+                let uri = format!("{tile}?url={}&buffer={value}", source.url());
+                if vector && value == "0" {
+                    continue;
+                }
+                let (status, _, body) = get_req(&engine, &uri).await;
+                assert_eq!(
+                    status,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{uri}: {}",
+                    String::from_utf8_lossy(&body)
+                );
+                let err: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(
+                    err["detail"][0]["loc"],
+                    serde_json::json!(["query", "buffer"]),
+                    "{uri}: {err}"
+                );
+            }
+        }
+    }
+}
+
 #[cfg(feature = "pgstac")]
 #[tokio::test]
 async fn tile_buffer_http_search_rejects_before_database_access() {

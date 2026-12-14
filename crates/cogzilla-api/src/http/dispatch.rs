@@ -1267,13 +1267,13 @@ where
         dialect: req_dialect,
         pairs: req_pairs,
         normalized_query,
-    } = query::parse_family_request(path, segs.first().copied(), raw_query_orig);
+    } = query::parse_family_request(path, &segs, raw_query_orig);
     #[cfg(not(feature = "pgstac"))]
     let query::FamilyRequestParams {
         common: mut pq,
         family: req_family,
         dialect: req_dialect,
-    } = query::parse_family_request(path, segs.first().copied(), raw_query_orig);
+    } = query::parse_family_request(path, &segs, raw_query_orig);
     #[cfg(feature = "pgstac")]
     let raw_query: &str = normalized_query.as_deref().unwrap_or(raw_query_orig);
     #[cfg(not(feature = "pgstac"))]

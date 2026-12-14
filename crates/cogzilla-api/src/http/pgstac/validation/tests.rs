@@ -27,7 +27,7 @@ fn query_pairs_decodes_and_skips_empty_segments() {
 fn plain_numbers_normalizes_python_spelled_numbers_and_drops_zero_dims() {
     let parsed = crate::http::query::parse_family_request(
         "/searches/abc/tiles/WebMercatorQuad/0/0/0.png",
-        Some("searches"),
+        &["searches"],
         "tilesize=256.0&padding=100&width=0&buffer=1_0.5&assets=red",
     );
     let out = parsed.normalized_query.expect("expected normalized query");

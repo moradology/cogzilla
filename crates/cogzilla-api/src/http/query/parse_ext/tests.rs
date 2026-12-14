@@ -8,18 +8,11 @@ use cogzilla_tiler::Selection;
 fn run_ext(pairs: &[(&str, &str)]) -> (ParsedQuery, Vec<QueryParseError>) {
     let mut pq = parse_query(None);
     let mut errors = Vec::new();
-    let mut colormap = ColormapChoice::default();
+    let mut opts = super::super::parse::ParseOpts::default();
     for &(k, v) in pairs {
-        parse_extended_param(
-            k,
-            v,
-            QueryDialect::StandardCogzilla,
-            &mut colormap,
-            &mut pq,
-            &mut errors,
-        );
+        parse_extended_param(k, v, &mut opts, &mut pq, &mut errors);
     }
-    colormap.apply(&mut pq);
+    opts.colormap.apply(&mut pq);
     (pq, errors)
 }
 
