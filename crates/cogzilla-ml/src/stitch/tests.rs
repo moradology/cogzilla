@@ -1139,20 +1139,103 @@ mod dotted_patch_ids {
         expect_ambiguous(load_both("exact", &files, None), "field.2025");
         expect_ambiguous(load_both("exact_f", &files, Some("2025")), "field.2025");
 
-        // Two sidecars each list the remainder of the stem as a (dotted) modality.
+        // Two sidecars each list the remainder of the stem as a secondary (dotted) modality.
         let files = vec![
-            ("a.json", chip_sidecar(0.0, &["b.c"], false)),
-            ("a.b.json", chip_sidecar(2.0, &["c"], false)),
+            ("a.json", chip_sidecar(0.0, &["image", "b.c"], false)),
+            ("a.b.json", chip_sidecar(2.0, &["image", "c"], false)),
             ("a.b.c.safetensors", tensor(2.0, None)),
         ];
         expect_ambiguous(load_both("declared", &files, None), "a.b.c");
 
         // One listing settles it, whichever way it points.
         let files = vec![
-            ("a.json", chip_sidecar(0.0, &["b.c"], false)),
+            ("a.json", chip_sidecar(0.0, &["image", "b.c"], false)),
             ("a.b.json", sidecar(2.0)),
             ("a.b.c.safetensors", tensor(2.0, None)),
         ];
         expect(load_both("settled", &files, None), &[("a", 0.0, 2.0)]);
+    }
+
+    #[test]
+    fn corrupt_matching_sidecar_is_rejected_not_silently_reassigned() {
+        let files = vec![
+            ("field.json", sidecar(0.0)),
+            ("field.2025.json", b"{not valid json".to_vec()),
+            ("field.2025.safetensors", tensor(2.0, Some(100.0))),
+        ];
+        let [dir_res, tar_res] = load_both("corrupt_exact", &files, None);
+        for (kind, res) in [("dir", dir_res), ("tar", tar_res)] {
+            let err = res.expect_err(&format!("{kind} should reject malformed exact sidecar"));
+            assert!(err.contains("malformed sidecar JSON"), "{kind}: {err}");
+        }
+
+        // An unrelated corrupt JSON file must not block valid patches from loading.
+        let files = vec![
+            ("unrelated.json", b"{not valid json".to_vec()),
+            ("field.2025.json", sidecar(10.0)),
+            ("field.2025.safetensors", tensor(2.0, None)),
+        ];
+        expect(
+            load_both("corrupt_unrelated", &files, None),
+            &[("field.2025", 10.0, 2.0)],
+        );
+    }
+
+    #[test]
+    fn directory_primary_modality_does_not_falsely_collide_with_dotted_patch_id() {
+        // In directory output, the primary modality (`s2`, modalities[0]) is written as
+        // `field.safetensors`, never `field.s2.safetensors`. So `field` and `field.s2` both
+        // declaring primary `s2` must not be rejected as ambiguous in a directory.
+        let files = vec![
+            ("field.json", chip_sidecar(0.0, &["s2", "dem"], false)),
+            ("field.safetensors", tensor(1.0, None)),
+            ("field.s2.json", chip_sidecar(20.0, &["s2", "dem"], false)),
+            ("field.s2.safetensors", tensor(2.0, None)),
+        ];
+        let root = std::env::temp_dir().join(format!(
+            "cogzilla_ml_2759_dir_primary_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for (name, bytes) in &files {
+            std::fs::write(root.join(name), bytes).unwrap();
+        }
+        let mut got: Vec<(String, f64, f32)> = load_stitch_patches(&root, None, None)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.patch_id, p.affine[2], p.data[0]))
+            .collect();
+        got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            got,
+            vec![
+                ("field".to_string(), 0.0, 1.0),
+                ("field.s2".to_string(), 20.0, 2.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn tar_nested_directory_dots_do_not_split_into_root_sidecar() {
+        let files = vec![
+            ("region.json", sidecar(0.0)),
+            ("region.v1/field.safetensors", tensor(5.0, Some(100.0))),
+        ];
+        let mut tar = Vec::new();
+        {
+            let mut tw = TarWriter::new(&mut tar);
+            for (name, bytes) in &files {
+                tw.write_entry(name, bytes).unwrap();
+            }
+            tw.finish().unwrap();
+        }
+        let mut patches = Vec::new();
+        load_patches_from_tar_bytes(&tar, None, None, &mut patches).unwrap();
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].patch_id, "region.v1/field");
+        assert_eq!(patches[0].affine[2], 100.0);
+        assert_eq!(patches[0].data[0], 5.0);
     }
 }
