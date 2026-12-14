@@ -203,6 +203,11 @@ pub enum PgStacError {
     /// PostgreSQL rejected the operation or the connection failed.
     #[error("database error: {0}")]
     Db(#[from] tokio_postgres::Error),
+    /// A [`PgStacError::Db`] shared by concurrent requests coalesced onto one query. It
+    /// reports the same [`kind`](Self::kind), [`server_message`](Self::server_message),
+    /// message and source as the error it shares.
+    #[error("database error: {0}")]
+    SharedDb(#[source] Arc<tokio_postgres::Error>),
     /// A write was requested on a read-only database.
     #[error("pgSTAC is in read-only mode, so searches cannot be registered")]
     ReadOnly,
@@ -235,7 +240,7 @@ impl PgStacError {
         match self {
             Self::Config(_) => ErrorKind::InvalidInput,
             Self::Unavailable(_) => ErrorKind::Upstream,
-            Self::Db(e) => match e.as_db_error() {
+            Self::Db(_) | Self::SharedDb(_) => match self.as_db_error() {
                 Some(db) => classify_sql_state(db.code()),
                 None => ErrorKind::Upstream,
             },
@@ -247,8 +252,14 @@ impl PgStacError {
     /// The message Postgres itself raised, when the failure came from the server (a bad
     /// filter, an unknown queryable). These describe the request, not the deployment.
     pub fn server_message(&self) -> Option<&str> {
+        self.as_db_error().map(|d| d.message())
+    }
+
+    /// The error Postgres raised, plain or shared between coalesced requests.
+    fn as_db_error(&self) -> Option<&tokio_postgres::error::DbError> {
         match self {
-            Self::Db(e) => e.as_db_error().map(|d| d.message()),
+            Self::Db(e) => e.as_db_error(),
+            Self::SharedDb(e) => e.as_db_error(),
             _ => None,
         }
     }
@@ -519,16 +530,56 @@ pub struct SearchOrder {
     pub descending: bool,
 }
 
+/// The `ORDER BY` of a page of searches. Metadata keys are parameters numbered from
+/// `params_before + 1` in the order they appear. `hash`, the primary key, always ends the
+/// order, so `LIMIT`/`OFFSET` pages neither repeat nor skip rows that tie on the rest.
+fn searches_order_by(order: &[SearchOrder], params_before: usize) -> String {
+    let mut next = params_before;
+    let mut terms: Vec<String> = order
+        .iter()
+        .map(|term| {
+            let column = match &term.field {
+                SearchField::LastUsed => "lastused".to_string(),
+                SearchField::UseCount => "usecount".to_string(),
+                SearchField::Metadata(_) => {
+                    next += 1;
+                    format!("metadata->>(${next}::text)")
+                }
+            };
+            format!("{column} {}", if term.descending { "DESC" } else { "ASC" })
+        })
+        .collect();
+    terms.push("hash ASC".into());
+    format!("ORDER BY {}", terms.join(", "))
+}
+
 trait ShareableError: Send + Sync + 'static {
+    /// The form of a leader's error that both the leader and its waiters receive. Errors
+    /// that cannot be cloned are moved behind an `Arc` here, so waiters see the same error.
+    fn into_shareable(self) -> Self
+    where
+        Self: Sized,
+    {
+        self
+    }
     fn share_for_waiter(&self) -> Self;
 }
 
 impl ShareableError for PgStacError {
+    fn into_shareable(self) -> Self {
+        match self {
+            Self::Db(e) => Self::SharedDb(Arc::new(e)),
+            other => other,
+        }
+    }
+
     fn share_for_waiter(&self) -> Self {
         match self {
             Self::Config(s) => Self::Config(s.clone()),
             Self::Unavailable(s) => Self::Unavailable(s.clone()),
+            // Unreachable from the single-flight path, which shares `into_shareable` output.
             Self::Db(e) => Self::Unavailable(format!("coalesced query failed: {e}")),
+            Self::SharedDb(e) => Self::SharedDb(Arc::clone(e)),
             Self::ReadOnly => Self::ReadOnly,
             Self::Shape(s) => Self::Shape(s.clone()),
             Self::ForbiddenLocalAsset(s) => Self::ForbiddenLocalAsset(s.clone()),
@@ -752,6 +803,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone, E: ShareableError> TtlCache<K, V
                             return Ok(None);
                         }
                         Err(err) => {
+                            let err = err.into_shareable();
                             guard.finish(Err(err.share_for_waiter()));
                             return Err(err);
                         }
@@ -1511,26 +1563,12 @@ impl PgStac {
                 .await?
                 .try_get(0)
                 .map_err(|e| PgStacError::Shape(e.to_string()))?;
-            let mut terms = Vec::with_capacity(order.len());
+            let order_sql = searches_order_by(order, params.len());
             for term in order {
-                let column = match &term.field {
-                    SearchField::LastUsed => "lastused".to_string(),
-                    SearchField::UseCount => "usecount".to_string(),
-                    SearchField::Metadata(key) => {
-                        params.push(key);
-                        format!("metadata->>(${}::text)", params.len())
-                    }
-                };
-                terms.push(format!(
-                    "{column} {}",
-                    if term.descending { "DESC" } else { "ASC" }
-                ));
+                if let SearchField::Metadata(key) = &term.field {
+                    params.push(key);
+                }
             }
-            let order_sql = if terms.is_empty() {
-                String::new()
-            } else {
-                format!("ORDER BY {}", terms.join(", "))
-            };
             let sql = format!(
                 "SELECT {SEARCH_COLUMNS} FROM searches {filter} {order_sql} LIMIT ${} OFFSET ${}",
                 params.len() + 1,
@@ -1752,10 +1790,12 @@ impl PgStac {
                 classify_lean_version_probe(match &probe {
                     Ok(version) => Ok(version.as_str()),
                     Err(PgStacError::Shape(_)) => Err(LeanProbeFailure::Shape),
-                    Err(PgStacError::Db(e)) => match e.as_db_error() {
-                        Some(db) => Err(LeanProbeFailure::SqlState(db.code())),
-                        None => Err(LeanProbeFailure::Transient),
-                    },
+                    Err(e @ (PgStacError::Db(_) | PgStacError::SharedDb(_))) => {
+                        match e.as_db_error() {
+                            Some(db) => Err(LeanProbeFailure::SqlState(db.code())),
+                            None => Err(LeanProbeFailure::Transient),
+                        }
+                    }
                     Err(_) => Err(LeanProbeFailure::Transient),
                 })
             })

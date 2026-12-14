@@ -1729,3 +1729,133 @@ impl ShareableError for String {
         self.clone()
     }
 }
+
+/// A real [`tokio_postgres::Error`] carrying a server error: a fake server answers the
+/// startup message with an `ErrorResponse` of `code` and `message`.
+async fn server_error(code: &str, message: &str) -> tokio_postgres::Error {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut body = Vec::new();
+    for (field, value) in [(b'S', "ERROR"), (b'C', code), (b'M', message)] {
+        body.push(field);
+        body.extend_from_slice(value.as_bytes());
+        body.push(0);
+    }
+    body.push(0);
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let len = socket.read_u32().await.unwrap();
+        let mut startup = vec![0; len as usize - 4];
+        socket.read_exact(&mut startup).await.unwrap();
+        socket.write_u8(b'E').await.unwrap();
+        socket.write_u32(body.len() as u32 + 4).await.unwrap();
+        socket.write_all(&body).await.unwrap();
+        socket.flush().await.unwrap();
+    });
+    let config = format!("host=127.0.0.1 port={port} user=u sslmode=disable");
+    let err = tokio_postgres::connect(&config, tokio_postgres::NoTls)
+        .await
+        .err()
+        .expect("the fake server refuses every connection");
+    server.await.unwrap();
+    err
+}
+
+#[tokio::test]
+async fn issue_2827_coalesced_waiters_keep_the_leaders_db_error() {
+    for (code, message, kind) in [
+        (
+            "57014",
+            "canceling statement due to statement timeout",
+            ErrorKind::Timeout,
+        ),
+        (
+            "42501",
+            "permission denied for table items",
+            ErrorKind::Forbidden,
+        ),
+        (
+            "22P02",
+            "invalid input syntax for type json",
+            ErrorKind::InvalidInput,
+        ),
+        (
+            "42703",
+            "column \"nope\" does not exist",
+            ErrorKind::InvalidInput,
+        ),
+        ("XX000", "internal error", ErrorKind::Upstream),
+    ] {
+        let cache = Arc::new(
+            TtlCache::<String, usize, PgStacError>::new(Duration::from_secs(60), 16).unwrap(),
+        );
+        let (release, released) = tokio::sync::watch::channel(false);
+        let mut callers = Vec::new();
+        for _ in 0..8 {
+            let cache = Arc::clone(&cache);
+            let released = released.clone();
+            callers.push(tokio::spawn(async move {
+                cache
+                    .get_or_try_init("key".into(), || {
+                        let mut released = released.clone();
+                        async move {
+                            released.wait_for(|r| *r).await.unwrap();
+                            Err(PgStacError::Db(server_error(code, message).await))
+                        }
+                    })
+                    .await
+                    .unwrap_err()
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release.send(true).unwrap();
+        let mut errors = Vec::new();
+        for caller in callers {
+            errors.push(caller.await.unwrap());
+        }
+        for err in &errors {
+            assert_eq!(err.kind(), kind, "{code}: {err:?}");
+            assert_eq!(err.server_message(), Some(message), "{code}");
+            assert_eq!(err.to_string(), errors[0].to_string(), "{code}");
+            let source = std::error::Error::source(err).expect("the Postgres error");
+            let db = source
+                .downcast_ref::<Arc<tokio_postgres::Error>>()
+                .map(AsRef::as_ref)
+                .or_else(|| source.downcast_ref::<tokio_postgres::Error>())
+                .expect("a tokio_postgres error");
+            assert_eq!(db.code().map(|c| c.code()), Some(code));
+        }
+        // A lone, uncoalesced error reads the same.
+        let plain = PgStacError::Db(server_error(code, message).await);
+        assert_eq!(plain.kind(), kind);
+        assert_eq!(plain.to_string(), errors[0].to_string());
+    }
+}
+
+#[test]
+fn issue_2827_search_pages_end_in_a_hash_tie_breaker() {
+    let by = |field, descending| SearchOrder { field, descending };
+    assert_eq!(searches_order_by(&[], 0), "ORDER BY hash ASC");
+    assert_eq!(
+        searches_order_by(&[by(SearchField::LastUsed, true)], 0),
+        "ORDER BY lastused DESC, hash ASC"
+    );
+    assert_eq!(
+        searches_order_by(&[by(SearchField::UseCount, false)], 0),
+        "ORDER BY usecount ASC, hash ASC"
+    );
+    // Metadata keys are numbered after the parameters the filter already uses, including
+    // a metadata key named "hash", which is not the primary key.
+    assert_eq!(
+        searches_order_by(
+            &[
+                by(SearchField::Metadata("name".into()), false),
+                by(SearchField::UseCount, true),
+                by(SearchField::Metadata("hash".into()), true),
+            ],
+            2,
+        ),
+        "ORDER BY metadata->>($3::text) ASC, usecount DESC, metadata->>($4::text) DESC, hash ASC"
+    );
+}

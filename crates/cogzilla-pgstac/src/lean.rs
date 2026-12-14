@@ -110,6 +110,12 @@ pub(crate) async fn resolve_where_orderby(
     Ok((where_clause, orderby))
 }
 
+/// Limits under which both lookups return no items without asking the database. `Walk`
+/// keeps a row before it compares its counter, which starts at one, against the limits.
+fn selects_nothing(limits: &SearchLimits) -> bool {
+    limits.items_limit <= 0 || limits.scan_limit <= 0
+}
+
 /// Evaluate an unregistered search with the exact PostGIS coverage semantics of pgSTAC's
 /// `geojsonsearch`/`geometrysearch` (`st_intersection`, `st_union`, `st_area`, `content_hydrate`),
 /// without inserting or updating any row in `pgstac.searches`.
@@ -119,7 +125,7 @@ pub(crate) async fn reference_items_for_search(
     geometry: &Value,
     limits: SearchLimits,
 ) -> Result<Vec<MosaicItem>, PgStacError> {
-    if limits.items_limit <= 0 || limits.scan_limit <= 0 {
+    if selects_nothing(&limits) {
         return Ok(Vec::new());
     }
     let shape = |e: tokio_postgres::Error| PgStacError::Shape(e.to_string());
@@ -369,6 +375,9 @@ impl Plan {
         assets: &[String],
         grid: Option<SampleGrid>,
     ) -> Result<Outcome, PgStacError> {
+        if selects_nothing(&limits) {
+            return Ok(Outcome::Items(Vec::new()));
+        }
         // As in `geometrysearch`: no coverage arithmetic for a point or a line, and
         // skipping covered items implies stopping when full.
         let area = polygons_from_geojson(geometry);

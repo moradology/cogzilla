@@ -253,3 +253,20 @@ fn runs_groups_chunks_exponentially_folding_empty_chunks() {
     assert_eq!(runs.next(), Some((&ts(20), &ts(40))));
     assert_eq!(runs.next(), None);
 }
+
+#[test]
+fn issue_2827_non_positive_limits_select_nothing_in_both_lookups() {
+    let with = |items_limit, scan_limit| SearchLimits {
+        items_limit,
+        scan_limit,
+        ..SearchLimits::default()
+    };
+    for items_limit in [0, -1, i32::MIN] {
+        assert!(selects_nothing(&with(items_limit, 10_000)), "{items_limit}");
+    }
+    for scan_limit in [0, -1, i32::MIN] {
+        assert!(selects_nothing(&with(100, scan_limit)), "{scan_limit}");
+    }
+    assert!(!selects_nothing(&with(1, 1)));
+    assert!(!selects_nothing(&SearchLimits::default()));
+}
