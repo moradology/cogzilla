@@ -3,7 +3,7 @@ use crate::ortho::OrthoOptions;
 use cogzilla_io::MemoryByteStore;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
-use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiff::fixture::{GeoTiffBuilder, RawTiffBuilder};
 use cogzilla_tiff::geotiff::{
     GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffWriteOptions,
 };
@@ -1777,10 +1777,78 @@ async fn alpha_mask_propagation_web_mercator_multitile_and_edge_errors() {
     ));
 }
 
-#[test]
-fn antimeridian_unwrap_dx_folds_360_degree_jumps() {
-    assert!((antimeridian_unwrap_dx(-359.9) - 0.1).abs() < 1e-9);
-    assert!((antimeridian_unwrap_dx(359.9) + 0.1).abs() < 1e-9);
-    assert_eq!(antimeridian_unwrap_dx(0.25), 0.25);
-    assert_eq!(antimeridian_unwrap_dx(-90.0), -90.0);
+async fn render_row(
+    tiff: Vec<u8>,
+    bbox: [f64; 4],
+    width: u32,
+    native_preview: bool,
+    resample: ResampleMode,
+) -> Vec<f64> {
+    let store = MemoryByteStore::new();
+    store.insert("mem://row.tif", Bytes::from(tiff));
+    let ctx = TilerContext::new(store, 1024 * 1024);
+    let cog = ctx.open_cog("mem://row.tif").await.unwrap();
+    let req = ExactF64RenderRequest {
+        bbox,
+        dst_crs: &CrsModel::WGS84,
+        native_preview,
+        width,
+        height: 1,
+        poly_mask: None,
+        bands_1based: &[1],
+        resample,
+        nodata_override: None,
+        unscale: false,
+        out_kind: SampleType::Float64,
+        return_mask: true,
+        as_raw_f64: true,
+        allow_empty: false,
+        ortho: &OrthoOptions::default(),
+    };
+    decode_raw_f64(
+        &render_exact_f64_array_with_ortho(&ctx, &cog, &req)
+            .await
+            .unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn average_across_antimeridian_keeps_one_pixel_footprint() {
+    let tif = RawTiffBuilder::new(4, 1)
+        .geo_4326_bbox([177.75, 0., 181.75, 1.])
+        .pixels_f64(&[0., 10., 20., 30.])
+        .build();
+    let row = render_row(
+        tif,
+        [178.75, 0., 180.75, 1.],
+        2,
+        false,
+        ResampleMode::Average,
+    )
+    .await;
+    assert_eq!(row, [10., 20.]);
+}
+
+#[tokio::test]
+async fn complex_average_cancels_opposite_phases() {
+    let bbox = [0., 0., 2., 1.];
+    let tif = RawTiffBuilder::new(2, 1)
+        .geo_4326_bbox(bbox)
+        .pixels_f64(&[1., 0., -1., 0.])
+        .bps(128)
+        .sample_format(6)
+        .build();
+    assert_eq!(
+        render_row(tif, bbox, 1, false, ResampleMode::Average).await,
+        [0.]
+    );
+}
+
+#[tokio::test]
+async fn native_max_excludes_cell_on_right_edge() {
+    let mut values = [0.; 14];
+    values[7] = 1000.;
+    let tif = RawTiffBuilder::new(14, 1).pixels_f64(&values).build();
+    let row = render_row(tif, [0.; 4], 6, true, ResampleMode::Max).await;
+    assert_eq!(&row[2..4], &[0., 1000.]);
 }

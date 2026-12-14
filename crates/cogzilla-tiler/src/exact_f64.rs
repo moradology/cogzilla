@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::PolygonMask;
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
+use cogzilla_kernel::render::NativeFootprint;
 use cogzilla_kernel::{ResampleMode, footprint_cells, nearest_index_f64};
 use cogzilla_proj::LonDomain;
 use cogzilla_raster::SampleType;
@@ -160,13 +161,13 @@ async fn for_each_band_source<S: CogBlockStore>(
 fn sample_integer_band<'a, T: Ord>(
     src: &cogzilla_kernel::BandSource<'a>,
     coords: (&[f64], &[f64]),
-    scale: (f64, f64),
+    cells: impl Fn(usize) -> (std::ops::Range<i32>, std::ops::Range<i32>),
     mode: ResampleMode,
     oblique: Option<crate::geo::PixelFootprint>,
     dst: &mut [Option<T>],
     sample: impl Fn(&cogzilla_kernel::BandSource<'a>, i32, i32) -> Option<T>,
 ) {
-    for ((&u, &v), slot) in coords.0.iter().zip(coords.1).zip(dst) {
+    for (i, ((&u, &v), slot)) in coords.0.iter().zip(coords.1).zip(dst).enumerate() {
         if !u.is_finite() || !v.is_finite() {
             continue;
         }
@@ -177,8 +178,7 @@ fn sample_integer_band<'a, T: Ord>(
                 sample(src, x, y)
             })
         } else {
-            let cols = footprint_cells(u, scale.0, src.ifd_w());
-            let rows = footprint_cells(v, scale.1, src.ifd_h());
+            let (cols, rows) = cells(i);
             let cells = rows.flat_map(|y| cols.clone().map(move |x| (x, y)));
             let values = cells.filter_map(|(x, y)| sample(src, x, y));
             if mode == ResampleMode::Min {
@@ -404,11 +404,6 @@ pub(crate) async fn sample_exact_stack<S: CogBlockStore>(
     Ok(stack)
 }
 
-/// Wrap a longitude delta into `[-180, 180)` so a step across the antimeridian is small.
-fn antimeridian_unwrap_dx(dx: f64) -> f64 {
-    (dx + 180.0).rem_euclid(360.0) - 180.0
-}
-
 async fn sample_exact_into<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &OpenedCog,
@@ -474,13 +469,16 @@ async fn sample_exact_into<S: CogBlockStore>(
             crate::geo::dst_to_src_crs(dst_crs, &crs, LonDomain::Unwrapped, cx + dlx, cy);
         let (s2x, s2y) =
             crate::geo::dst_to_src_crs(dst_crs, &crs, LonDomain::Unwrapped, cx, cy + dly);
-        let mut dsx = s1x - s0x;
-        if crs.is_geographic() {
-            // Unwrap across the antimeridian so a ±180° straddling step is not read as ~360°.
-            dsx = antimeridian_unwrap_dx(dsx);
-        }
-        let rx = dsx.hypot(s1y - s0y);
-        let ry = (s2x - s0x).hypot(s2y - s0y);
+        let distance = |x: f64, y: f64| {
+            let x = if crs.is_geographic() && (x - s0x).abs() > 180.0 {
+                cogzilla_proj::unwrap_lon_near(x, s0x)
+            } else {
+                x
+            };
+            (x - s0x).hypot(y - s0y)
+        };
+        let rx = distance(s1x, s1y);
+        let ry = distance(s2x, s2y);
         if rx.is_finite() && ry.is_finite() && rx > 0.0 && ry > 0.0 {
             target_res = Some((rx, ry));
             cog.index.select_ifd(rx, ry)
@@ -694,12 +692,21 @@ async fn sample_exact_into<S: CogBlockStore>(
         |bi, src| {
             let start = (first_plane + bi) * pixels;
             let range = start..start + pixels;
-            let scale = (scale_x_f64, scale_y_f64);
+            let cells = |i: usize| {
+                if native_preview {
+                    NativeFootprint::new(src, i, w, h).cells()
+                } else {
+                    (
+                        footprint_cells(us[i], scale_x_f64, src.ifd_w()),
+                        footprint_cells(vs[i], scale_y_f64, src.ifd_h()),
+                    )
+                }
+            };
             match out {
                 ExactSamples::Signed(dst) => sample_integer_band(
                     src,
                     (&us, &vs),
-                    scale,
+                    cells,
                     resample,
                     oblique,
                     &mut dst[range],
@@ -714,7 +721,7 @@ async fn sample_exact_into<S: CogBlockStore>(
                 ExactSamples::Unsigned(dst) => sample_integer_band(
                     src,
                     (&us, &vs),
-                    scale,
+                    cells,
                     resample,
                     oblique,
                     &mut dst[range],
@@ -729,7 +736,19 @@ async fn sample_exact_into<S: CogBlockStore>(
                 ExactSamples::Float(dst) => {
                     let dst = &mut dst[range];
                     for i in 0..pixels {
-                        dst[i] = if let Some(fp) = oblique {
+                        dst[i] = if src.is_complex() {
+                            cogzilla_kernel::sample_complex_f64_general_scaled(
+                                src,
+                                us[i] as f32,
+                                vs[i] as f32,
+                                scale_x,
+                                scale_y,
+                                resample,
+                                cogzilla_raster::ComplexMode::Amplitude,
+                            )
+                        } else if native_preview && is_footprint_mode {
+                            NativeFootprint::new(src, i, w, h).sample_f64(src, resample)
+                        } else if let Some(fp) = oblique {
                             fp.sample(src, us[i], vs[i], resample)
                         } else if widen_kernel {
                             cogzilla_kernel::sample_f64_kernel_widened(

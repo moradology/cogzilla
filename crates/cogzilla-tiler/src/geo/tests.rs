@@ -34,6 +34,13 @@ fn multi_turn_render_bbox_keeps_the_requested_west() {
 }
 
 #[test]
+fn polar_bounds_include_closest_point_to_pole() {
+    let polar = CrsModel::from_epsg(3413).unwrap();
+    let bounds = unproject_bbox_to_wgs84([-1e6, -2e6, 2e6, -1e6], &polar).unwrap();
+    assert!(bounds[3] >= 80.78, "{bounds:?}");
+}
+
+#[test]
 fn polar_bounds_include_the_cardinal_meridian_between_edge_samples() {
     let polar = CrsModel::from_epsg(3413).unwrap();
     let bb = [-87.0, 70.0, 90.0, 75.0];

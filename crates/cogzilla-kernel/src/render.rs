@@ -1269,10 +1269,8 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
     if mode.is_footprint() {
         return sample_footprint_exact_impl::<T>(
             src,
-            u.to_f64(),
-            v.to_f64(),
-            scale_x,
-            scale_y,
+            support::footprint_axis(u.to_f64(), scale_x, src.ifd_w()),
+            support::footprint_axis(v.to_f64(), scale_y, src.ifd_h()),
             mode,
         );
     }
@@ -1686,22 +1684,43 @@ impl ResampleFloat for f64 {
     }
 }
 
-/// Area-exact footprint sampler for `Average`, `Mode`, `Rms`, `Min`, `Max`, `Med`, `Q1`, `Q3`, `Sum`.
-///
-/// Maps destination pixel center `(u, v)` and footprint width/height `(scale_x, scale_y)` to
-/// source corner box `[x0, x1] x [y0, y1]` (where source pixel `(ix, iy)` spans `[ix, ix+1] x
-/// [iy, iy+1]`) and weights every overlapped valid source pixel by its exact overlap area.
+/// Exact source edges for one pixel of a full-raster native preview.
+#[derive(Debug)]
+pub struct NativeFootprint {
+    x: support::AxisBounds,
+    y: support::AxisBounds,
+}
+
+impl NativeFootprint {
+    pub fn new(src: &BandSource<'_>, index: usize, width: usize, height: usize) -> Self {
+        // Multiply before dividing so integral edges stay integral even for repeating scales.
+        let axis = |i: usize, size: i32, count: usize| {
+            let edge = |n: usize| n as f64 * f64::from(size) / count as f64;
+            support::axis_bounds(edge(i), edge(i + 1))
+        };
+        Self {
+            x: axis(index % width, src.ifd_w(), width),
+            y: axis(index / width, src.ifd_h(), height),
+        }
+    }
+
+    pub fn cells(self) -> (std::ops::Range<i32>, std::ops::Range<i32>) {
+        (self.x.2, self.y.2)
+    }
+
+    pub fn sample_f64(self, src: &BandSource<'_>, mode: ResampleMode) -> f64 {
+        sample_footprint_exact_impl(src, self.x, self.y, mode)
+    }
+}
+
+/// Weight each valid source pixel by its exact overlap with the source corner box.
 #[inline(always)]
 fn sample_footprint_exact_impl<T: ResampleFloat>(
     src: &BandSource<'_>,
-    u: f64,
-    v: f64,
-    scale_x: f64,
-    scale_y: f64,
+    (x0, x1, cols): support::AxisBounds,
+    (y0, y1, rows): support::AxisBounds,
     mode: ResampleMode,
 ) -> T {
-    let (x0, x1, cols) = support::footprint_axis(u, scale_x, src.ifd_w());
-    let (y0, y1, rows) = support::footprint_axis(v, scale_y, src.ifd_h());
     if x1 <= x0 || y1 <= y0 {
         return T::NAN;
     }

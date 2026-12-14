@@ -109,16 +109,19 @@ pub fn footprint_cells(center: f64, scale: f64, size: i32) -> std::ops::Range<i3
     footprint_axis(center, scale, size).2
 }
 
+pub(super) type AxisBounds = (f64, f64, std::ops::Range<i32>);
+
 #[inline]
-pub(super) fn footprint_axis(
-    center: f64,
-    scale: f64,
-    size: i32,
-) -> (f64, f64, std::ops::Range<i32>) {
+pub(super) fn footprint_axis(center: f64, scale: f64, size: i32) -> AxisBounds {
     let edge = center + 0.5;
     let half = 0.5 * scale.abs().max(1e-6);
     let limit = f64::from(size.max(0));
-    let lo = (edge - half).clamp(0.0, limit);
-    let hi = (edge + half).clamp(0.0, limit);
+    axis_bounds(
+        (edge - half).clamp(0.0, limit),
+        (edge + half).clamp(0.0, limit),
+    )
+}
+
+pub(super) fn axis_bounds(lo: f64, hi: f64) -> AxisBounds {
     (lo, hi, lo.floor() as i32..hi.ceil() as i32)
 }

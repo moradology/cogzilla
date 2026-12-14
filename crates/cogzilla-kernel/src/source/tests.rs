@@ -821,6 +821,37 @@ fn single_block_views_reject_two_row_partial_edge_blocks_shorter_than_two_stride
 }
 
 #[test]
+fn wide_override_precedes_f32_rounding_for_points_and_rows() {
+    let values = [16_777_216.0_f64, 16_777_217.0];
+    let block = DecodedBand {
+        width: 2,
+        height: 1,
+        data: BandData::F64(Box::new(values)),
+        stats: BlockStats {
+            all_nodata: false,
+            no_nodata: true,
+            min: values[0] as f32,
+            max: values[1] as f32,
+        },
+    };
+    let blocks = [Some(&block)];
+    for nd in values {
+        let src = BandSource::new(2, 1, 2, 1, 0, 0, 1, 1, &blocks).with_nodata_override(Some(nd));
+        let mut row = [0.; 2];
+        src.read_row_segment(0, 0, &mut row);
+        for (i, value) in values.into_iter().enumerate() {
+            for sample in [src.sample_inbounds(i as u32, 0), row[i]] {
+                if value == nd {
+                    assert!(sample.is_nan());
+                } else {
+                    assert_eq!(sample, value as f32);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn wide_raw_reads_and_transformed_quads_across_blocks() {
     let base = 16_777_216.;
     let block = DecodedBand {
