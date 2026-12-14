@@ -305,3 +305,106 @@ fn zonal_stats_returns_requested_percentiles() {
         }
     });
 }
+
+/// Expected `"id"` column, derived independently from the zone-id contract: the `id_field`
+/// property, else the GeoJSON feature id, else the row index. A property named `"id"` only
+/// wins when it is the explicitly selected `id_field`.
+fn expected_zone_id(
+    id_field: Option<&str>,
+    feature_id: Option<&serde_json::Value>,
+    props: &serde_json::Map<String, serde_json::Value>,
+    row_idx: u64,
+) -> serde_json::Value {
+    if let Some(v) = id_field.and_then(|f| props.get(f)) {
+        return v.clone();
+    }
+    feature_id
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!(row_idx))
+}
+
+#[test]
+fn zonal_stats_resolved_id_is_not_overwritten_by_id_property() {
+    use serde_json::json;
+    Python::initialize();
+    let raw_tif = make_geotiff(8, 8, 50);
+
+    let feature_ids = [None, Some(json!("feat-A")), Some(json!(42))];
+    let id_props = [None, Some(json!(17)), Some(json!("prop-id"))];
+    let id_fields = [None, Some("parcel_id"), Some("id"), Some("missing")];
+
+    Python::attach(|py| {
+        let bytes = PyBytes::new(py, &raw_tif);
+        let ds = open_cog(py, bytes.as_any(), None).unwrap();
+        for feature_id in &feature_ids {
+            for id_prop in &id_props {
+                for &id_field in &id_fields {
+                    let mut props = serde_json::Map::new();
+                    props.insert("parcel_id".into(), json!(9001));
+                    props.insert("name".into(), json!("alpha"));
+                    if let Some(v) = id_prop {
+                        props.insert("id".into(), v.clone());
+                    }
+                    let mut feat = json!({
+                        "type": "Feature",
+                        "properties": props.clone(),
+                        "geometry": {
+                            "type": "Polygon",
+                            "coordinates": [[[1.0, 1.0], [7.0, 1.0], [7.0, 7.0], [1.0, 7.0], [1.0, 1.0]]]
+                        }
+                    });
+                    if let Some(fid) = feature_id {
+                        feat["id"] = fid.clone();
+                    }
+                    let zones = PyString::new(py, &feat.to_string());
+                    let tbl = zonal_stats(
+                        py,
+                        ds.bind(py).as_any(),
+                        zones.as_any(),
+                        Some(vec!["mean".to_string()]),
+                        true,
+                        None,
+                        None,
+                        false,
+                        None,
+                        8,
+                        id_field.map(str::to_string),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+
+                    let ctx = format!(
+                        "feature_id={feature_id:?} id_prop={id_prop:?} id_field={id_field:?}"
+                    );
+                    let row = &tbl.rows[0];
+                    assert_eq!(
+                        row["id"],
+                        expected_zone_id(id_field, feature_id.as_ref(), &props, 0),
+                        "{ctx}"
+                    );
+                    // Every other property passes through untouched.
+                    for (k, v) in props.iter().filter(|(k, _)| k.as_str() != "id") {
+                        assert_eq!(&row[k], v, "{ctx} key={k}");
+                    }
+                    assert_eq!(row["mean"], json!(50.0), "{ctx}");
+                    let keys: Vec<&String> = row.keys().collect();
+                    assert!(keys.is_sorted(), "{ctx} columns not sorted: {keys:?}");
+                }
+            }
+        }
+    });
+
+    // Without a resolved id, an `"id"` property is kept as-is.
+    let mut props = serde_json::Map::new();
+    props.insert("id".into(), json!(17));
+    let rec = ZoneStatsRecord {
+        id: serde_json::Value::Null,
+        properties: props,
+        statistics: json!({ "b1": { "mean": 1.0 } }),
+        geometry: None,
+    };
+    assert_eq!(flatten_zone_record(rec, None).get("id"), Some(&json!(17)));
+}
