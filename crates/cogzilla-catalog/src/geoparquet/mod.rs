@@ -391,6 +391,9 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         let Some(part) = epoch.opened_partitions.first().and_then(|slot| slot.get()) else {
             return Vec::new();
         };
+        let Some(wgs84_bbox) = query::normalize_query_bbox(wgs84_bbox) else {
+            return Vec::new();
+        };
         surviving_rgs_in_partition(part, wgs84_bbox, None, &[], None)
     }
 

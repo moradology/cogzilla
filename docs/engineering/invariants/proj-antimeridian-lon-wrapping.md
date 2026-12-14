@@ -27,9 +27,10 @@ Tile, bbox, point, Zarr, and statistics paths all rely on `LonDomain` (re-export
 
 Inverse Web Mercator can put a world-edge tile one representable step outside
 ±180°. After validating a query, the catalog restores that endpoint before
-cache lookup and pruning. Preserve larger excursions so the reader can fall
-back to conservative selection. Keep partition and row group queries on the
-same bounds.
+cache lookup and pruning. Wrap larger query excursions into
+[-180°, 180°] and treat spans of at least 360° as global. Use the same bounds
+for partitions, row groups and rows. For west > east, parqour tests both
+antimeridian intervals in one scan. Stored bounds remain conservative.
 
 ## Verify
 

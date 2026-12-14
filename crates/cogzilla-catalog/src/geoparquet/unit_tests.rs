@@ -456,3 +456,150 @@ async fn query_scenes_3857_async_honors_wgs84_bbox_for_polar_scenes_1884() {
         .unwrap();
     assert!(miss.is_empty());
 }
+
+#[tokio::test]
+async fn pacific_queries_match_closed_rectangle_union() {
+    let row = |id, bbox, day: i64, cloud_cover| RichStacRow {
+        id,
+        bbox,
+        collection: "s2",
+        platform: "s2a",
+        datetime_ms: (day - 1) * 86_400_000,
+        cloud_cover,
+        red_href: "https://example.com/red.tif",
+        nir_href: "https://example.com/nir.tif",
+    };
+    let groups = [
+        vec![row("west", [-176., -1., -174., 1.], 3, 5.)],
+        vec![row("unrelated", [62., -1., 67., 1.], 6, 1.)],
+        vec![
+            row("both", [-180., -10., 180., 10.], 1, 2.),
+            row("middle", [0., 0., 1., 1.], 7, 1.),
+        ],
+        vec![
+            row("east", [175., -1., 177., 1.], 4, 30.),
+            row("near", [166., -1., 168., 1.], 2, 4.),
+        ],
+        vec![row("north", [175., 40., 177., 41.], 5, 1.)],
+    ];
+    let store = Arc::new(MemoryByteStore::new());
+    let uri = "mem://pacific/items.parquet";
+    store.insert(uri, build_rich_stac_geoparquet(&groups, false).0);
+    let cat = GeoparquetCatalog::open(
+        store.clone(),
+        uri,
+        GeoparquetOptions {
+            assets: vec!["red".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let crossing = [174.66, -34.14, -160.81, 4.75];
+    let east = [174.66, -34.14, 180., 4.75];
+    let west = [-180., -34.14, -160.81, 4.75];
+    let q = CatalogQuery::default();
+    // Independent oracle: intersect the original rows with explicit, planar rectangles.
+    for (bbox, intervals) in [
+        (crossing, vec![(174.66, 180.), (-180., -160.81)]),
+        (
+            [164.4, -53.1, 189.4, 28.5],
+            vec![(164.4, 180.), (-180., -170.6)],
+        ),
+        (
+            [-195., -10., -170., 10.],
+            vec![(165., 180.), (-180., -170.)],
+        ),
+        ([184., -10., 187., 10.], vec![(-176., -173.)]),
+        ([-195., -10., 165., 10.], vec![(-180., 180.)]),
+        ([0., -10., 720., 10.], vec![(-180., 180.)]),
+    ] {
+        let expected: Vec<_> = groups
+            .iter()
+            .flatten()
+            .filter(|r| {
+                let [w, s, e, n] = r.bbox;
+                s <= bbox[3] && n >= bbox[1] && intervals.iter().any(|&(a, b)| w <= b && e >= a)
+            })
+            .map(|r| r.id)
+            .collect();
+        let scenes = cat
+            .query_scenes_wgs84_with_opts(bbox, None, &q)
+            .await
+            .unwrap();
+        assert_eq!(scene_ids(&scenes), expected, "{bbox:?}");
+        let extents = query_geoparquet_extents(store.as_ref(), uri, Some(bbox), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            extents.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            cat.query_wgs84(bbox, None).await.unwrap().len(),
+            expected.len()
+        );
+    }
+    assert_eq!(
+        cat.surviving_row_group_indices([164.4, -53.1, 189.4, 28.5]),
+        [0, 2, 3]
+    );
+    let mut union = std::collections::BTreeSet::new();
+    for half in [east, west] {
+        let hits = cat
+            .query_scenes_wgs84_with_opts(half, None, &q)
+            .await
+            .unwrap();
+        union.extend(scene_ids(&hits).into_iter().map(str::to_owned));
+    }
+    let mut actual = cat
+        .query_scenes_wgs84_with_opts(crossing, None, &q)
+        .await
+        .unwrap();
+    actual.sort_by(|a, b| a.id.cmp(&b.id));
+    assert_eq!(scene_ids(&actual), union.into_iter().collect::<Vec<_>>());
+
+    for (sorted, limit, expected) in [
+        (false, 0, vec![]),
+        (false, 2, vec!["west", "both"]),
+        (true, 2, vec!["east", "west"]),
+    ] {
+        let opts = CatalogQuery {
+            wgs84_bbox: Some(crossing),
+            sort_by_datetime: Some(sorted),
+            scan_limit: Some(limit),
+            allow_coverage_pruning: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            scene_ids(&cat.query_scenes_3857_async(&opts).await.unwrap()),
+            expected
+        );
+    }
+    let filtered = CatalogQuery {
+        datetime: Some("1970-01-02/1970-01-04".into()),
+        filter: Some(r#"{"op":"<","args":[{"property":"eo:cloud_cover"},10]}"#.into()),
+        filter_lang: Some("cql2-json".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        scene_ids(
+            &cat.query_scenes_wgs84_with_opts(crossing, None, &filtered)
+                .await
+                .unwrap()
+        ),
+        ["west"]
+    );
+    for invalid in [
+        [0., 1., 2., -1.],
+        [f64::NAN, 0., 1., 2.],
+        [0., 0., f64::INFINITY, 1.],
+        [0., 91., 2., 95.],
+    ] {
+        assert!(cat.query_wgs84(invalid, None).await.unwrap().is_empty());
+    }
+}
+
+fn scene_ids(scenes: &[CatalogScene]) -> Vec<&str> {
+    scenes.iter().map(|s| s.id.as_deref().unwrap()).collect()
+}
