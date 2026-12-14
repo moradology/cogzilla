@@ -22,27 +22,41 @@ ENV RUSTFLAGS="${RUSTFLAGS}"
 # Default to the full LTO `release` profile for published images. CI PR smoke
 # builds pass `--build-arg CARGO_PROFILE=ci-release` to skip fat LTO.
 ARG CARGO_PROFILE="release"
+ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 
 COPY --from=planner /src/recipe.json recipe.json
 # Build and cache third-party dependencies in an exportable Docker layer so
 # source edits do not recompile the dependency graph.
 RUN --mount=type=secret,id=private_crates_token \
-    TOKEN="" && \
+    set -e; \
+    TOKEN=""; \
     if [ -s /run/secrets/private_crates_token ]; then \
         TOKEN="$(tr -d '\r\n' < /run/secrets/private_crates_token)"; \
-    fi && \
+    fi; \
     if [ -n "${TOKEN}" ]; then \
         export GIT_CONFIG_COUNT=2 \
                GIT_CONFIG_KEY_0="url.https://x-access-token:${TOKEN}@github.com/moradology/.insteadOf" \
                GIT_CONFIG_VALUE_0="ssh://git@github.com/moradology/" \
                GIT_CONFIG_KEY_1="url.https://x-access-token:${TOKEN}@github.com/moradology/.insteadOf" \
-               GIT_CONFIG_VALUE_1="https://github.com/moradology/" \
-               CARGO_NET_GIT_FETCH_WITH_CLI=true; \
-    fi && \
+               GIT_CONFIG_VALUE_1="https://github.com/moradology/"; \
+    fi; \
     cargo chef cook --profile "${CARGO_PROFILE}" --locked --package cogzilla-server --recipe-path recipe.json
 
 COPY . .
-RUN cargo build --profile "${CARGO_PROFILE}" --locked -p cogzilla-server \
+RUN --mount=type=secret,id=private_crates_token \
+    set -e; \
+    TOKEN=""; \
+    if [ -s /run/secrets/private_crates_token ]; then \
+        TOKEN="$(tr -d '\r\n' < /run/secrets/private_crates_token)"; \
+    fi; \
+    if [ -n "${TOKEN}" ]; then \
+        export GIT_CONFIG_COUNT=2 \
+               GIT_CONFIG_KEY_0="url.https://x-access-token:${TOKEN}@github.com/moradology/.insteadOf" \
+               GIT_CONFIG_VALUE_0="ssh://git@github.com/moradology/" \
+               GIT_CONFIG_KEY_1="url.https://x-access-token:${TOKEN}@github.com/moradology/.insteadOf" \
+               GIT_CONFIG_VALUE_1="https://github.com/moradology/"; \
+    fi; \
+    cargo build --profile "${CARGO_PROFILE}" --locked -p cogzilla-server \
     && mkdir -p /out-bin /out-lib /out-doc \
     && cp "/src/target/${CARGO_PROFILE}/cogzilla-server" /out-bin/cogzilla-server \
     && cp -a /usr/lib/*-linux-gnu/libvulkan.so.1* /out-lib/ \
