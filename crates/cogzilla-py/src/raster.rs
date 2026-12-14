@@ -90,20 +90,20 @@ fn normalize_numpy_input<'py>(
     };
     let py = data.py();
     let np = py.import("numpy")?;
+    // Strip any `ndarray` subclass (e.g. custom `.view()` overrides) to a base `ndarray`
+    // before invoking NumPy methods; zero-copy when `arr` is already a base `ndarray`.
+    let base = np.call_method1("asarray", (arr,))?;
     let dtype = arr.dtype();
     let is_bool = dtype.kind() == b'b';
     let (src, target) = if is_bool {
         let u8_dtype = np.getattr("uint8")?;
-        (arr.call_method1("view", (&u8_dtype,))?, u8_dtype)
+        (base.call_method1("view", (&u8_dtype,))?, u8_dtype)
     } else {
-        (
-            arr.clone().into_any(),
-            dtype.call_method1("newbyteorder", ("=",))?,
-        )
+        (base, dtype.call_method1("newbyteorder", ("=",))?)
     };
     let kwargs = PyDict::new(py);
     kwargs.set_item("dtype", target)?;
-    kwargs.set_item("requirements", ("C", "A"))?;
+    kwargs.set_item("requirements", ("C", "A", "E"))?;
     Ok(Some((
         np.call_method("require", (src,), Some(&kwargs))?,
         is_bool,

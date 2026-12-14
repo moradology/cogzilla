@@ -1018,3 +1018,22 @@ def test_to_cog_bytes_rejects_excess_bands(count):
     raster = cogzilla.RasterArray.from_numpy(np.zeros((count, 1, 1), dtype=np.uint8), gbox)
     with pytest.raises(ValueError, match=rf"band count.*{count}"):
         raster.to_cog_bytes()
+
+
+def test_from_numpy_ignores_ndarray_subclass_view_override():
+    """Issue #2968 review: ndarray subclass overriding .view() must not corrupt bool/numeric values."""
+
+    class EvilView(np.ndarray):
+        def view(self, *args, **kwargs):
+            return np.zeros(self.shape, dtype=np.uint8)
+
+    gbox = cogzilla.GeoBox.from_bbox([0, 0, 2, 1], crs="EPSG:4326", width=2, height=1)
+    raw = np.array([[[True, False]]], dtype=np.bool_).view(EvilView)
+    got = cogzilla.RasterArray.from_numpy(raw, gbox).data
+    assert got.dtype == np.bool_
+    assert got.tolist() == [[[True, False]]]
+
+    raw_u16 = np.array([[[10, 20]]], dtype=np.uint16).view(EvilView)
+    got_u16 = cogzilla.RasterArray.from_numpy(raw_u16, gbox).data
+    assert got_u16.dtype == np.uint16
+    assert got_u16.tolist() == [[[10, 20]]]
