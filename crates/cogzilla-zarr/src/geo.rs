@@ -1572,8 +1572,13 @@ pub async fn read_coord_1d_values_with_caps(
             crate::sharding::check_batch_revisions(&mut revisions, &observed)?;
             raw.into_iter().map(|r| r.map(|(bytes, _)| bytes)).collect()
         } else {
-            crate::virtual_store::fetch_chunk_payloads(store, keys, meta.has_fill_value(), 16)
-                .await?
+            crate::virtual_store::fetch_chunk_payloads(
+                store,
+                keys,
+                meta.can_fill_missing_chunk(),
+                16,
+            )
+            .await?
         };
         for (i, (key, raw)) in keys.iter().zip(payloads).enumerate() {
             let ci = start + i;

@@ -163,8 +163,8 @@ pub struct ArrayMeta {
     /// Present only on non-numeric string coordinate arrays (`|S<N>`, `<U<N>`, `|O`+`vlen-utf8`, v3 `string`).
     pub string_dtype: Option<StringDtype>,
     pub endianness: Endianness,
-    /// `None` where the store says `null`, which means "no fill value": a missing chunk is then an
-    /// error rather than a hole.
+    /// Declared scalar storage fill. V2 numeric arrays with `fill_value: null` keep
+    /// `None` here and read unwritten samples as zero without masking written zeros.
     pub fill_value: Option<f64>,
     /// Typed storage `fill_value` parsed once from `.zarray` / `zarr.json` (preserving exact
     /// 64-bit integer fill values above `2^53` without secondary metadata re-reads).
@@ -892,6 +892,12 @@ impl ArrayMeta {
     #[inline]
     pub fn has_fill_value(&self) -> bool {
         self.fill_value_typed.is_some() || self.fill_value.is_some()
+    }
+
+    // The v2 spec leaves null-fill holes undefined. Match zarr-python 3 by
+    // supplying numeric zero without declaring it as a CF nodata sentinel.
+    pub(crate) fn can_fill_missing_chunk(&self) -> bool {
+        self.has_fill_value() || (self.version == ZarrVersion::V2 && !self.is_string())
     }
 
     /// Complex `(re, im)` storage `fill_value`, falling back to `(fill_value, 0.0)` for manually
