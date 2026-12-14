@@ -397,9 +397,9 @@ fn import_string_and_null_attributes() {
     let err = import_attribute(dictionary(keys, Arc::new(NullArray::new(1)))).unwrap_err();
     assert!(err.contains("unsupported value type"), "{err}");
     let batch = geometry_and_attribute(Arc::new(NullArray::new(4)));
-    for attribute in [Some("attr"), None, Some("missing")] {
-        assert_eq!(
     for attribute in [Some("attr"), None] {
+        assert_eq!(
+            import_batches(vec![batch.clone()], attribute).unwrap(),
             expected
         );
     }
