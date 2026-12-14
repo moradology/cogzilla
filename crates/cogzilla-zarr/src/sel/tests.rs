@@ -918,6 +918,102 @@ fn sel_pad_backfill_follow_index_order_and_nearest_prefers_larger_label_1877() {
 }
 
 #[test]
+fn masked_nan_axes_match_masked_integer_selection_2754() {
+    let sel = |expr: &str| parse_sel_params(&[expr.into()]).unwrap().pop().unwrap();
+
+    // Direct regression: an interior NaN must not make a descending axis look ascending.
+    let desc = [30.0, f64::NAN, 20.0, 10.0];
+    assert_eq!(
+        resolve_sel_indices(&sel("x=pad::25"), &desc, None).unwrap(),
+        vec![0], // 30 (previous index)
+    );
+    assert_eq!(
+        resolve_sel_indices(&sel("x=backfill::25"), &desc, None).unwrap(),
+        vec![2], // 20 (next index)
+    );
+
+    // Mixed finite/infinite axes: non-finite entries are unselectable and must not widen
+    // c_min/c_max beyond the selectable finite domain [10, 30].
+    let desc_pos_inf = [30.0, f64::INFINITY, 20.0, 10.0];
+    assert_eq!(
+        resolve_sel_indices(&sel("x=pad::25"), &desc_pos_inf, None).unwrap(),
+        vec![0],
+    );
+    assert_eq!(
+        resolve_sel_indices(&sel("x=backfill::25"), &desc_pos_inf, None).unwrap(),
+        vec![2],
+    );
+    assert!(matches!(
+        resolve_sel_indices(&sel("x=backfill::35"), &desc_pos_inf, None),
+        Err(ZarrError::SelOutOfRange { .. })
+    ));
+    assert!(matches!(
+        resolve_sel_indices(&sel("x=nearest::35"), &desc_pos_inf, None),
+        Err(ZarrError::SelOutOfRange { .. })
+    ));
+    let desc_neg_inf = [30.0, 20.0, f64::NEG_INFINITY, 10.0];
+    assert!(matches!(
+        resolve_sel_indices(&sel("x=pad::5"), &desc_neg_inf, None),
+        Err(ZarrError::SelOutOfRange { .. })
+    ));
+    assert!(matches!(
+        resolve_sel_indices(&sel("x=nearest::5"), &desc_neg_inf, None),
+        Err(ZarrError::SelOutOfRange { .. })
+    ));
+
+    // Parity oracle: a NaN-masked numeric axis resolves exactly like the same axis stored as
+    // `MaskedInteger`, which strips missing entries before looking at direction.
+    let descending: [&[Option<i128>]; 6] = [
+        &[Some(30), None, Some(20), Some(10)],
+        &[None, Some(30), Some(20), Some(10)],
+        &[Some(30), Some(20), Some(10), None],
+        &[None, Some(30), None, Some(10), None],
+        &[Some(30), None, None, Some(20), Some(10)],
+        &[Some(30), Some(30), None, Some(20), Some(20), Some(10)],
+    ];
+    let other: [&[Option<i128>]; 6] = [
+        &[None, Some(10), None],                  // single valid entry
+        &[None, None],                            // nothing valid
+        &[Some(10), None, Some(10)],              // constant
+        &[Some(10), None, Some(30), Some(20)],    // non-monotonic
+        &[Some(20), Some(30), None, Some(10)],    // non-monotonic, first > last
+        &[Some(-10), None, Some(-20), Some(-30)], // negative descending
+    ];
+    let ascending = descending
+        .iter()
+        .map(|axis| axis.iter().rev().copied().collect::<Vec<_>>());
+    let axes = descending
+        .iter()
+        .chain(&other)
+        .map(|axis| axis.to_vec())
+        .chain(ascending);
+
+    for masked in axes {
+        let numeric = CoordValues::Numeric(
+            masked
+                .iter()
+                .map(|v| v.map_or(f64::NAN, |n| n as f64))
+                .collect(),
+        );
+        let masked = CoordValues::MaskedInteger(masked);
+        for method in ["exact", "nearest", "pad", "backfill"] {
+            // -35..=40 in steps of 2.5: exact hits, midpoints, off-grid values, and both
+            // out-of-range sides, through the integer ("25") and float ("22.5") target paths.
+            for step in -14..=16 {
+                let spec = sel(&format!("x={method}::{}", f64::from(step) * 2.5));
+                let got = resolve_sel_indices_values(&spec, &numeric, None);
+                let want = resolve_sel_indices_values(&spec, &masked, None);
+                assert_eq!(
+                    format!("{got:?}"),
+                    format!("{want:?}"),
+                    "{spec:?} on {masked:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn iso_parse_is_calendar_agnostic_and_calendar_specific_on_encode() {
     let cf = |cal| {
         CfTimeUnits::from_meta(&time_meta("days since 2000-01-01", Some(cal)))
