@@ -998,6 +998,18 @@ pub fn encode_raster_buffer(
     encode_raster_buffer_validated(buf, plan, product)
 }
 
+/// Linear `[lo, hi] -> [0, 1]` normalization in `f64`. Only a truly zero-width or non-finite
+/// span collapses to `0.0`; narrow-but-valid intervals (e.g. `0..1e-13`) still scale.
+#[inline]
+fn normalize_rescale(v: f32, lo: f32, hi: f32) -> f64 {
+    let diff = f64::from(hi) - f64::from(lo);
+    if !diff.is_finite() || diff == 0.0 {
+        return 0.0;
+    }
+    let t = (f64::from(v) - f64::from(lo)) / diff;
+    if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) }
+}
+
 fn encode_raster_buffer_validated(
     buf: &RasterBuffer,
     plan: &RenderPlan,
@@ -1116,13 +1128,8 @@ fn encode_raster_buffer_validated(
                 }
             } else {
                 let lut = colormap.lut().rgb();
-                let inv = if (hi - lo).abs() > 1e-12 {
-                    1.0 / (hi - lo)
-                } else {
-                    0.0
-                };
                 for i in 0..n {
-                    let idx = (((plane[i] - lo) * inv).clamp(0.0, 1.0) * 255.0).round() as usize;
+                    let idx = (normalize_rescale(plane[i], lo, hi) * 255.0).round() as usize;
                     let rgb = lut[idx.min(255)];
                     rgba[i * 4] = rgb[0];
                     rgba[i * 4 + 1] = rgb[1];
@@ -1137,11 +1144,7 @@ fn encode_raster_buffer_validated(
                 let v = plane_refs[k][i];
                 let lo = rescale_min[k];
                 let hi = rescale_max[k];
-                let t = if (hi - lo).abs() > 1e-12 {
-                    ((v - lo) / (hi - lo)).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+                let t = normalize_rescale(v, lo, hi);
                 rgba[i * 4 + k] = (t * 255.0).round() as u8;
             }
             rgba[i * 4 + 3] = alpha[i];

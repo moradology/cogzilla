@@ -617,3 +617,19 @@ async fn tile_with_delegates_to_custom_plan() {
     let direct = reader.render_target(&target, &plan).await.unwrap();
     assert_eq!(custom.bytes, direct.bytes);
 }
+
+#[test]
+fn normalize_rescale_keeps_narrow_valid_intervals() {
+    // rescale=0,1e-13: the upper bound must map to full scale, not collapse to black.
+    let hi = 1e-13_f32;
+    assert_eq!((normalize_rescale(hi, 0.0, hi) * 255.0).round() as u8, 255);
+    assert_eq!(
+        (normalize_rescale(hi / 2.0, 0.0, hi) * 255.0).round() as u8,
+        128
+    );
+    assert_eq!(normalize_rescale(0.0, 0.0, hi), 0.0);
+    // Truly degenerate / non-finite spans still map to 0.
+    assert_eq!(normalize_rescale(5.0, 5.0, 5.0), 0.0);
+    assert_eq!(normalize_rescale(1.0, 0.0, f32::INFINITY), 0.0);
+    assert_eq!(normalize_rescale(1.0, f32::NAN, 1.0), 0.0);
+}

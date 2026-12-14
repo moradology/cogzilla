@@ -60,6 +60,7 @@ pub(super) async fn resolve_zarr_auto_rescale(
                     threshold: q.common.threshold,
                     unscale: q.common.unscale,
                     nodata: q.common.nodata,
+                    complex_mode: q.common.complex_mode,
                     revision: &reader.asset.revision,
                 },
             )
