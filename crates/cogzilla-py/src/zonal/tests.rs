@@ -125,9 +125,16 @@ fn build_stats_options_parses_valid_percentiles_and_ignores_invalid() {
         "p101".to_string(),
         "p-1".to_string(),
         "pabc".to_string(),
+        "p50.0".to_string(),
+        "percentile_75".to_string(),
+        "percentile_101".to_string(),
     ];
     let parsed = build_stats_options(Some(&requested));
-    assert_eq!(parsed.percentiles, vec![5.0, 50.0, 95.5]);
+    assert_eq!(parsed.percentiles, vec![5.0, 50.0, 95.5, 75.0]);
+    assert_eq!(
+        requested_stat_keys(&requested)[..3],
+        ["mean", "percentile_5", "percentile_50"]
+    );
 }
 
 #[test]
@@ -169,4 +176,132 @@ fn flatten_zone_record_handles_single_and_multi_band_and_filters_stats() {
     assert_eq!(flat_multi.get("b2_mean"), Some(&serde_json::json!(2.0)));
     assert_eq!(flat_multi.get("b2_std"), Some(&serde_json::json!(0.5)));
     assert!(!flat_multi.contains_key("b1_nested"));
+}
+
+/// Independent oracle for the zonal engine's quantile definition: the inverse empirical CDF of
+/// the sorted samples (a step function, not NumPy's linear interpolation). Only valid away from
+/// the jumps between distinct values, where the engine takes a midpoint.
+fn percentile_oracle(sorted: &[f64], p: f64) -> f64 {
+    let rank = p / 100.0 * sorted.len() as f64;
+    let k = (rank as usize).min(sorted.len() - 1);
+    assert!(k == 0 || rank.fract() != 0.0 || sorted[k - 1] == sorted[k]);
+    sorted[k]
+}
+
+/// Regression for #2821: every percentile spelling `build_stats_options` computes must reach
+/// the output table, and unrequested stats must still be filtered out.
+#[test]
+fn zonal_stats_returns_requested_percentiles() {
+    Python::initialize();
+    // Every row holds the same 16 values (rotated), so the engine's per-latitude ground-area
+    // weights cancel and each pixel value carries the mass of its multiplicity.
+    const ROW: [u8; 16] = [
+        7, 20, 20, 33, 33, 46, 46, 59, 59, 72, 72, 85, 85, 98, 98, 98,
+    ];
+    let side = 16u32;
+    let pixels: Vec<u8> = (0..side * side)
+        .map(|i| ROW[((i % side + 3 * (i / side)) % side) as usize])
+        .collect();
+    let raw_tif = cogzilla_tiff::fixture::GeoTiffBuilder::new(side, side)
+        .bounds([0.0, 0.0, side as f64, side as f64])
+        .build_u8_planes(std::slice::from_ref(&pixels));
+    let mut sorted: Vec<f64> = pixels.iter().map(|&v| f64::from(v)).collect();
+    sorted.sort_by(f64::total_cmp);
+
+    let geojson = r#"{
+            "type": "Feature",
+            "id": "all",
+            "properties": {},
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[0.0, 0.0], [16.0, 0.0], [16.0, 16.0], [0.0, 16.0], [0.0, 0.0]]]
+            }
+        }"#;
+    let stats: Vec<String> = [
+        "mean",
+        "count",
+        "p0",
+        "p25",
+        "p50",
+        "p95",
+        "p95.0",
+        "P99.5",
+        "p100",
+        "percentile_75",
+        "Percentile_12.5",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+
+    Python::attach(|py| {
+        let bytes = PyBytes::new(py, &raw_tif);
+        let ds = open_cog(py, bytes.as_any(), None).unwrap();
+        let zones = PyString::new(py, geojson);
+        for exact in [false, true] {
+            let tbl = zonal_stats(
+                py,
+                ds.bind(py).as_any(),
+                zones.as_any(),
+                Some(stats.clone()),
+                exact,
+                None,
+                None,
+                false,
+                None,
+                side,
+                None,
+                None,
+                Some("nearest"),
+                None,
+                None,
+            )
+            .unwrap();
+            let row = &tbl.rows[0];
+
+            for (key, p) in [
+                ("percentile_0", 0.0),
+                ("percentile_12.5", 12.5),
+                ("percentile_25", 25.0),
+                ("percentile_50", 50.0),
+                ("percentile_75", 75.0),
+                ("percentile_95", 95.0),
+                ("percentile_99.5", 99.5),
+                ("percentile_100", 100.0),
+            ] {
+                let got = row
+                    .get(key)
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or_else(|| panic!("exact={exact}: missing {key} in {row:?}"));
+                let want = percentile_oracle(&sorted, p);
+                assert!(
+                    (got - want).abs() < 1e-9,
+                    "exact={exact}: {key} = {got}, oracle {want}"
+                );
+            }
+            let mean = sorted.iter().sum::<f64>() / sorted.len() as f64;
+            assert!((row["mean"].as_f64().unwrap() - mean).abs() < 1e-9);
+            assert_eq!(row["count"].as_f64(), Some(sorted.len() as f64));
+
+            let mut keys: Vec<&str> = row.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                [
+                    "count",
+                    "id",
+                    "mean",
+                    "percentile_0",
+                    "percentile_100",
+                    "percentile_12.5",
+                    "percentile_25",
+                    "percentile_50",
+                    "percentile_75",
+                    "percentile_95",
+                    "percentile_99.5",
+                ],
+                "exact={exact}"
+            );
+        }
+    });
 }
