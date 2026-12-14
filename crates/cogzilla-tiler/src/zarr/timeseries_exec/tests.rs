@@ -699,3 +699,15 @@ async fn ndjson_json_parity_empty_chunks_and_working_mem_lease() {
         assert_eq!(budget.snapshot().live_bytes, 0);
     }
 }
+
+#[test]
+fn buffered_timeseries_cell_cap_rejects_oversize_and_allows_boundary() {
+    assert!(check_timeseries_cells(8_760, 100_000).is_err());
+    assert!(matches!(
+        check_timeseries_cells(usize::MAX, 2),
+        Err(TilerError::LimitExceeded(_))
+    ));
+    assert!(check_timeseries_cells(MAX_TIMESERIES_CELLS, 1).is_ok());
+    assert!(check_timeseries_cells(MAX_TIMESERIES_CELLS + 1, 1).is_err());
+    assert!(check_timeseries_cells(100, 0).is_ok());
+}

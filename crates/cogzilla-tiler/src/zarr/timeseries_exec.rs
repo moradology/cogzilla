@@ -104,6 +104,22 @@ struct PointsTimeseriesExecParams<'a> {
     ndjson: bool,
 }
 
+/// Upper bound on `num_slices * n_series` entries buffered into a single JSON response body.
+/// Larger requests must use NDJSON streaming.
+pub const MAX_TIMESERIES_CELLS: usize = 10_000_000;
+
+/// Reject buffered-JSON timeseries requests whose `num_slices * n_series` exceeds
+/// [`MAX_TIMESERIES_CELLS`] (saturating, so overflow is also rejected).
+fn check_timeseries_cells(num_slices: usize, n_series: usize) -> Result<(), TilerError> {
+    let cells = num_slices.saturating_mul(n_series);
+    if cells > MAX_TIMESERIES_CELLS {
+        return Err(TilerError::LimitExceeded(format!(
+            "timeseries response of {n_series} series x {num_slices} slices ({cells} entries) exceeds maximum ({MAX_TIMESERIES_CELLS}); use ndjson streaming or fewer points/slices"
+        )));
+    }
+    Ok(())
+}
+
 async fn run_points_ts_impl(
     params: PointsTimeseriesExecParams<'_>,
 ) -> Result<TimeseriesOutput, TilerError> {
@@ -120,6 +136,9 @@ async fn run_points_ts_impl(
         is_batch,
         ndjson,
     } = params;
+    if !ndjson {
+        check_timeseries_cells(num_slices, prepared.pixel_coords.len())?;
+    }
     let active_chunks = std::mem::take(&mut prepared.active_chunks);
     let slab_stream = open_timeseries_slab_stream(
         store,
@@ -306,6 +325,9 @@ pub async fn run_zones_timeseries(
         area_weighted,
         Some(&caches.working_mem),
     )?;
+    if !ndjson {
+        check_timeseries_cells(num_slices, features_slots.len())?;
+    }
     let slab_stream = open_timeseries_slab_stream(
         store,
         sel_var.store_prefix.clone(),

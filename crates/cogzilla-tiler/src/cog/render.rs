@@ -732,6 +732,31 @@ impl<S: CogBlockStore> TilerContext<S> {
         ))
     }
 
+    async fn finish_gpu_or_cpu_fallible<'a, GFut, Fut>(
+        &'a self,
+        gpu_try: impl FnOnce(&'a crate::gpu::GpuBackend) -> GFut,
+        cpu_fallback: impl FnOnce() -> Fut,
+    ) -> Result<(Bytes, ExecutionReceipt), TilerError>
+    where
+        GFut: std::future::Future<Output = Option<Bytes>>,
+        Fut: std::future::Future<Output = Result<Bytes, TilerError>>,
+    {
+        let gpu_decision = match self.gpu.as_deref() {
+            Some(gpu) => match gpu_try(gpu).await {
+                Some(bytes) => {
+                    self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                    return Ok((bytes, ExecutionReceipt::gpu()));
+                }
+                None => GpuDecision::Declined,
+            },
+            None => GpuDecision::NotAttempted,
+        };
+        Ok((
+            cpu_fallback().await?,
+            ExecutionReceipt::fused_cpu(gpu_decision),
+        ))
+    }
+
     #[cfg(test)]
     pub(super) async fn render_tile_sized_with_ortho<const N: usize>(
         &self,
@@ -1086,7 +1111,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     TileSourceKind::Single { cog, ifd_idx, .. } => (cog.id, ifd_idx),
                     TileSourceKind::Multi { .. } => (0, 0),
                 };
-                self.finish_gpu_or_cpu(
+                self.finish_gpu_or_cpu_fallible(
                     |gpu| {
                         gpu.try_render_speckle::<N>(
                             crate::gpu_types::CogMultiBandSourceId {
@@ -1098,9 +1123,10 @@ impl<S: CogBlockStore> TilerContext<S> {
                         )
                     },
                     || {
-                        self.run_cpu_render(N, ResampleMode::Cubic, || {
+                        let render = self.run_cpu_render(N, ResampleMode::Cubic, || {
                             render_speckle_tile::<N>(plan, &src_refs, *algorithm, *post, &single_style, Some(&rgb_style))
-                        })
+                        });
+                        async move { render.await.map_err(TilerError::BadRequest) }
                     },
                 )
                 .await
