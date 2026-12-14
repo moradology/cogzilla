@@ -543,6 +543,11 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         {
             return Ok(Vec::new());
         }
+        // An explicit zero limit asks for no scenes, as in the other catalogs; returning here
+        // keeps it out of the query cache, where clamping would alias it with `Some(1)`.
+        if q.scan_limit == Some(0) {
+            return Ok(Vec::new());
+        }
 
         let west = world_edge_longitude(west);
         let east = world_edge_longitude(east);
@@ -783,9 +788,8 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 leaf_indices.push(el);
             }
         }
-        if !collections.is_empty()
-            && let Some(cl) = part.collection_leaf
-        {
+        // Always projected: `CatalogScene.collection` must not depend on the filter.
+        if let Some(cl) = part.collection_leaf {
             leaf_indices.push(cl);
         }
         for prop in extra_props {

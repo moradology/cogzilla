@@ -986,10 +986,11 @@ fn iceberg_bounds_to_summary(
     if ftype == Some("date")
         && let (Some(a), Some(b)) = (lb.as_i64(), ub.as_i64())
     {
+        // A `date` value covers its whole UTC day, matching row-level decoding.
         return Some(ColumnStatSummary {
             bound: Some(PropertyBound::TimestampNs(
                 (a as i128) * NS_PER_DAY,
-                (b as i128) * NS_PER_DAY,
+                (b as i128) * NS_PER_DAY + (NS_PER_DAY - 1),
             )),
             null_count,
             num_rows,
