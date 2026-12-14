@@ -966,17 +966,31 @@ fn with_tile_scratch<R>(f: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>) -> R) -> R {
     })
 }
 
-/// Downgrade `Compression::Zstd` to `Compression::Deflate` when `c-codecs` is
-/// disabled (or on `wasm32`), so legacy infallible `Bytes`-returning wrappers never panic.
+/// Whether this build can encode Zstd tiles (`zstd` + `c-codecs`, not `wasm32`).
+pub(crate) const ZSTD_WRITE_SUPPORTED: bool = cfg!(all(
+    feature = "zstd",
+    feature = "c-codecs",
+    not(target_arch = "wasm32")
+));
+
+/// Whether this build can encode Deflate tiles (`deflate`).
+pub(crate) const DEFLATE_WRITE_SUPPORTED: bool = cfg!(feature = "deflate");
+
+/// Replace compression codecs this build cannot encode so the legacy infallible
+/// `Bytes`-returning wrappers never panic: `Zstd` falls back to `Deflate` (or `None` without
+/// the `deflate` feature), and `Deflate` falls back to `None` without the `deflate` feature.
 #[inline]
-fn downgrade_unsupported_compression(options: GeoTiffWriteOptions) -> GeoTiffWriteOptions {
-    #[cfg(not(all(feature = "c-codecs", not(target_arch = "wasm32"))))]
-    if options.compression == Compression::Zstd {
-        let mut downgraded = options;
-        downgraded.compression = Compression::Deflate;
-        return downgraded;
+pub(crate) fn downgrade_unsupported_compression(
+    options: GeoTiffWriteOptions,
+) -> GeoTiffWriteOptions {
+    let mut effective = options;
+    if effective.compression == Compression::Zstd && !ZSTD_WRITE_SUPPORTED {
+        effective.compression = Compression::Deflate;
     }
-    options
+    if effective.compression == Compression::Deflate && !DEFLATE_WRITE_SUPPORTED {
+        effective.compression = Compression::None;
+    }
+    effective
 }
 
 /// Write an uncompressed Classic GeoTIFF described by `spec` (preserves legacy byte-exact default).
@@ -1011,7 +1025,8 @@ fn validate_tile_size(tile_size: u32) -> Result<u32, cogzilla_codec::CodecError>
 ///
 /// Returns `Err(CodecError::SizeMismatch { expected, got })` when `write_pixels` writes fewer or
 /// more bytes than `spec.pixel_bytes()`, and `Err(CodecError::Unsupported(_))` when
-/// `Compression::Zstd` is requested without the `c-codecs` feature (or on `wasm32`), or when
+/// `Compression::Zstd` is requested without the `zstd` and `c-codecs` features (or on `wasm32`),
+/// when `Compression::Deflate` is requested without the `deflate` feature, or when
 /// `options.tile_size` is `Some(ts)` with `ts == 0` or `ts % 16 != 0` (TIFF 6.0 §15).
 pub fn try_write_geotiff_with_options(
     spec: &GeoTiffSpec<'_>,
@@ -1050,8 +1065,9 @@ pub fn try_write_geotiff_affine_with_options(
 /// Write a GeoTIFF described by `spec` and `options`, taking pixel bytes from `write_pixels`
 /// (in `spec.layout` order, exact length `spec.pixel_bytes()`).
 ///
-/// On builds without `c-codecs` (or on `wasm32`), `Compression::Zstd` safely downgrades
-/// to `Compression::Deflate`. Use [`try_write_geotiff_with_options`] to receive an
+/// On builds that cannot encode Zstd (`zstd` + `c-codecs`, not `wasm32`), `Compression::Zstd`
+/// safely downgrades to `Compression::Deflate`, and without the `deflate` feature both
+/// downgrade to `Compression::None`. Use [`try_write_geotiff_with_options`] to receive an
 /// explicit `CodecError::Unsupported` instead.
 pub fn write_geotiff_with_options(
     spec: &GeoTiffSpec<'_>,
@@ -1182,7 +1198,7 @@ fn should_use_bigtiff(
 }
 
 /// Write a GeoTIFF using explicit [`GeoTiffPlacement`] georeferencing and [`GeoTiffWriteOptions`],
-/// downgrading `Zstd` to `Deflate` when `c-codecs` is unavailable.
+/// downgrading codecs this build cannot encode (see [`downgrade_unsupported_compression`]).
 fn write_geotiff_placed_with_options(
     spec: &GeoTiffSpec<'_>,
     placement: GeoTiffPlacement,
@@ -1296,10 +1312,15 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
     length_policy: PayloadLengthPolicy,
     write_pixels: impl FnOnce(&mut BytesMut),
 ) -> Result<Bytes, cogzilla_codec::CodecError> {
-    #[cfg(not(all(feature = "c-codecs", not(target_arch = "wasm32"))))]
-    if options.compression == Compression::Zstd {
+    if options.compression == Compression::Zstd && !ZSTD_WRITE_SUPPORTED {
         return Err(cogzilla_codec::CodecError::Unsupported(
-            "zstd compression requires the `c-codecs` feature (unavailable on wasm32)".into(),
+            "zstd compression requires the `zstd` and `c-codecs` features (unavailable on wasm32)"
+                .into(),
+        ));
+    }
+    if options.compression == Compression::Deflate && !DEFLATE_WRITE_SUPPORTED {
+        return Err(cogzilla_codec::CodecError::Unsupported(
+            "deflate compression requires the `deflate` feature".into(),
         ));
     }
 
@@ -1549,7 +1570,8 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
 /// pixels of each tile directly into the reusable `tile_buf` (pre-padded with nodata/zero).
 ///
 /// Returns `Err(CodecError::Unsupported(_))` when `Compression::Zstd` is requested
-/// without the `c-codecs` feature (or on `wasm32`), when `options.tile_size` is not a
+/// without the `zstd` and `c-codecs` features (or on `wasm32`), when `Compression::Deflate`
+/// is requested without the `deflate` feature, when `options.tile_size` is not a
 /// positive multiple of 16 (TIFF 6.0 §15), or if tile byte dimensions overflow or
 /// compression fails.
 pub fn try_write_geotiff_tiled_with_options<F>(
@@ -1584,8 +1606,9 @@ where
 /// `fill_tile(tx, ty, band, tile_buf)` populates the valid pixels of each tile directly
 /// into the reusable `tile_buf` (pre-padded with nodata/zero).
 ///
-/// On builds without `c-codecs` (or on `wasm32`), `Compression::Zstd` safely downgrades
-/// to `Compression::Deflate`. Use [`try_write_geotiff_tiled_with_options`] to handle
+/// On builds that cannot encode Zstd (`zstd` + `c-codecs`, not `wasm32`), `Compression::Zstd`
+/// safely downgrades to `Compression::Deflate`, and without the `deflate` feature both
+/// downgrade to `Compression::None`. Use [`try_write_geotiff_tiled_with_options`] to handle
 /// compression or dimension errors without panicking.
 ///
 /// # Panics
@@ -3774,3 +3797,6 @@ mod retype_tests;
 
 #[cfg(test)]
 mod cog_compressed_tests;
+
+#[cfg(test)]
+mod compression_feature_tests;

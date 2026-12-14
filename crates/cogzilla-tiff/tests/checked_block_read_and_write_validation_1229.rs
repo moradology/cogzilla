@@ -460,7 +460,7 @@ fn fallible_writer_validates_uncompressed_and_compressed_roundtrips() {
         })
     );
 
-    // Zstd round-trip when c-codecs is enabled, or explicit Unsupported when disabled.
+    // Zstd round-trip when zstd + c-codecs are enabled, or explicit Unsupported when disabled.
     let zstd_opts = GeoTiffWriteOptions {
         compression: Compression::Zstd,
         ..Default::default()
@@ -470,7 +470,7 @@ fn fallible_writer_validates_uncompressed_and_compressed_roundtrips() {
             w.extend_from_slice(&v.to_le_bytes());
         }
     });
-    #[cfg(feature = "c-codecs")]
+    #[cfg(all(feature = "zstd", feature = "c-codecs"))]
     {
         let zstd_file = zstd_res.unwrap();
         let zstd_index = parse_cog(&zstd_file).unwrap();
@@ -489,7 +489,7 @@ fn fallible_writer_validates_uncompressed_and_compressed_roundtrips() {
             })
         );
     }
-    #[cfg(not(feature = "c-codecs"))]
+    #[cfg(not(all(feature = "zstd", feature = "c-codecs")))]
     {
         assert!(matches!(zstd_res, Err(CodecError::Unsupported(_))));
     }
