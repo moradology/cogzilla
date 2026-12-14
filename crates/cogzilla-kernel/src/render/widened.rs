@@ -54,7 +54,7 @@ pub(super) fn lanczos3_lut(ax: f32) -> f32 {
 
 /// Most taps per axis the widened sampler evaluates. Beyond this (only reachable when a COG
 /// without overviews is shrunk more than ~20x) the kernel stops widening.
-const WIDE_MAX_TAPS: usize = 128;
+pub(super) const WIDE_MAX_TAPS: usize = 128;
 
 #[inline(always)]
 fn conv_kernel_radius(mode: ResampleMode) -> f32 {
@@ -65,7 +65,7 @@ pub use cogzilla_raster::coord_scale::gdal_kernel_scale;
 
 /// Kernel scale actually used by the widened sampler (GDAL's scale, capped at `WIDE_MAX_TAPS`).
 #[inline(always)]
-fn widened_scale(mode: ResampleMode, s: f32) -> f32 {
+pub(super) fn widened_scale(mode: ResampleMode, s: f32) -> f32 {
     let r = conv_kernel_radius(mode).max(1.0);
     gdal_kernel_scale(s).min((WIDE_MAX_TAPS as f32 - 2.0) / (2.0 * r))
 }
@@ -261,6 +261,17 @@ fn widened_axis_taps<T: WidenedFloat>(
     let n = ((stop - start + 1).max(0) as usize).min(w.len());
     T::fill_axis_weights(mode, c, s_t, start, &mut w[..n]);
     (start, n)
+}
+
+/// `f64` [`widened_axis_taps`] for samplers outside this module (complex `(re, im)` pairs).
+#[inline(always)]
+pub(super) fn widened_axis_taps_f64(
+    mode: ResampleMode,
+    c: f64,
+    s: f32,
+    w: &mut [f64],
+) -> (i32, usize) {
+    widened_axis_taps(mode, c, s, w)
 }
 
 /// `sum_j wy[j] * sum_i wx[i] * sl[base + j * stride + i]` over `K` columns (`wx` zero-padded).
