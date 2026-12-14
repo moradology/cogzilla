@@ -124,6 +124,109 @@ fn merged_entry(pal: &crate::colormap::NodataPalette) -> u8 {
         .expect("one entry is merged")
 }
 
+const HILLSHADE_PARAMS: HillshadeRowParams = HillshadeRowParams {
+    azimuth_deg: 315.0,
+    altitude_deg: 45.0,
+    z_factor: 1.0,
+    inv_range: 1.0,
+    min_val: 0.0,
+};
+
+#[test]
+#[should_panic(expected = "short hillshade row or output")]
+fn hillshade_rejects_short_row0() {
+    eval_hillshade_row_clean::<8>(
+        [&[0.0; 9], &[0.0; 10], &[0.0; 10]],
+        HILLSHADE_PARAMS,
+        &mut [0; 8],
+    );
+}
+
+#[test]
+#[should_panic(expected = "short hillshade row or output")]
+fn hillshade_rejects_short_row1() {
+    eval_hillshade_row_clean::<8>(
+        [&[0.0; 10], &[0.0; 9], &[0.0; 10]],
+        HILLSHADE_PARAMS,
+        &mut [0; 8],
+    );
+}
+
+#[test]
+#[should_panic(expected = "short hillshade row or output")]
+fn hillshade_rejects_short_row2() {
+    eval_hillshade_row_clean::<8>(
+        [&[0.0; 10], &[0.0; 10], &[0.0; 9]],
+        HILLSHADE_PARAMS,
+        &mut [0; 8],
+    );
+}
+
+#[test]
+#[should_panic(expected = "short hillshade row or output")]
+fn hillshade_rejects_short_output() {
+    eval_hillshade_row_clean::<8>(
+        [&[0.0; 10], &[0.0; 10], &[0.0; 10]],
+        HILLSHADE_PARAMS,
+        &mut [0; 7],
+    );
+}
+
+#[test]
+fn clean_hillshade_matches_horn_on_quadratic_surfaces() {
+    // Horn and the kernel's centered differences agree for degree <= 2.
+    // Width 19 exercises full SIMD vectors and a scalar tail.
+    for (a, b, c, d, e) in [
+        (0., 0., 0., 0., 0.),
+        (2., -3., 0., 0., 0.),
+        (-1., 2., 0.25, 0.5, 1.),
+        (3., 1., -0.5, -2., 0.25),
+    ] {
+        let grid: [[f32; 21]; 3] = std::array::from_fn(|r| {
+            std::array::from_fn(|col| {
+                let x = col as f32 - 10.;
+                let y = r as f32 - 1.;
+                100. + a * x + b * y + c * x * x + d * x * y + e * y * y
+            })
+        });
+        let [north, middle, south] = grid.map(|row| row.map(f64::from));
+        for (az, alt) in [(315_f64, 45_f64), (90., 12.), (183., 76.), (27., 32.)] {
+            let (sin_az, cos_az) = az.to_radians().sin_cos();
+            let (sin_alt, cos_alt) = alt.to_radians().sin_cos();
+            for (z, cell) in [(1_f64, 1_f64), (0.25, 2.), (3., 0.5), (2., 30.)] {
+                // The row API assumes unit square cells.
+                let params = HillshadeRowParams {
+                    azimuth_deg: az as f32,
+                    altitude_deg: alt as f32,
+                    z_factor: (z / cell) as f32,
+                    ..HILLSHADE_PARAMS
+                };
+                let mut out = [0; 19];
+                eval_hillshade_row_clean::<19>(
+                    grid.each_ref().map(|row| row.as_slice()),
+                    params,
+                    &mut out,
+                );
+                for (i, actual) in out.into_iter().enumerate() {
+                    let column = |j: usize| north[j] + 2. * middle[j] + south[j];
+                    let row = |r: &[f64]| r[i] + 2. * r[i + 1] + r[i + 2];
+                    let east = (column(i + 2) - column(i)) * z / (8. * cell);
+                    let down = (row(&south) - row(&north)) * z / (8. * cell);
+                    let dot = (sin_alt + cos_alt * (down * cos_az - east * sin_az))
+                        / (1. + east * east + down * down).sqrt();
+                    // Cogzilla maps signed illumination to the full byte range.
+                    let expected = ((1. + dot) * 127.5) as u8;
+                    // WASM SIMD rounds to nearest, native kernels truncate.
+                    assert!(
+                        actual.abs_diff(expected) <= 1,
+                        "pixel {i}, {params:?}, cell {cell}: {actual} vs {expected}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_nodata_palette_keeps_the_colour_map_s_colours() {
     for name in [

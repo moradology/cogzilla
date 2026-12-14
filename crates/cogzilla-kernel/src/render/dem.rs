@@ -1386,6 +1386,10 @@ pub(super) fn eval_hillshade_row_clean<const N: usize>(
     out_idx: &mut [u8],
 ) {
     let [row0, row1, row2] = rows;
+    assert!(
+        row0.len() >= N + 2 && row1.len() >= N + 2 && row2.len() >= N + 2 && out_idx.len() >= N,
+        "short hillshade row or output"
+    );
     let HillshadeRowParams {
         azimuth_deg,
         altitude_deg,

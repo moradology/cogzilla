@@ -89,6 +89,27 @@ fn sample_type_dlpack_dtype(st: cogzilla_tiler::SampleType) -> DLDataType {
         .unwrap_or_else(|| unreachable!("RasterPlanes does not store {st:?}"))
 }
 
+/// Concatenate per-band `f32` planes into one `(C, H, W)` buffer, rejecting a result shorter
+/// than the `expected` sample count the exported shape promises to the DLPack consumer.
+fn flatten_bands_f32(
+    bands: usize,
+    expected: usize,
+    band_to_f32: impl Fn(usize) -> Option<Vec<f32>>,
+) -> Result<Vec<f32>, String> {
+    let mut flat = Vec::with_capacity(expected);
+    for b in 0..bands {
+        let plane = band_to_f32(b).ok_or_else(|| format!("missing band {b}"))?;
+        flat.extend_from_slice(&plane);
+    }
+    let len = flat.len();
+    if len < expected {
+        return Err(format!(
+            "heterogeneous buffer too small: {len} < {expected}"
+        ));
+    }
+    Ok(flat)
+}
+
 struct PreparedTensor {
     dl_tensor: DLTensor,
     manager_ctx: *mut c_void,
@@ -125,13 +146,7 @@ fn prepare_dl_tensor(buf: Arc<RasterBuffer>, force_copy: bool) -> Result<Prepare
             }
         }
         RasterStorage::Heterogeneous(_) => {
-            let mut flat = Vec::with_capacity(expected);
-            for b in 0..c {
-                let plane = buf
-                    .band_to_f32(b)
-                    .ok_or_else(|| format!("missing band {b}"))?;
-                flat.extend_from_slice(&plane);
-            }
+            let mut flat = flatten_bands_f32(c, expected, |b| buf.band_to_f32(b))?;
             let ptr = flat.as_mut_ptr().cast::<u8>();
             let dtype = DLDataType {
                 code: K_DL_FLOAT,
@@ -147,14 +162,23 @@ fn prepare_dl_tensor(buf: Arc<RasterBuffer>, force_copy: bool) -> Result<Prepare
         DlPackOwner::Raster(_) => DLPACK_FLAG_BITMASK_READ_ONLY,
         DlPackOwner::Owned(_) | DlPackOwner::OwnedF32(_) => DLPACK_FLAG_BITMASK_IS_COPIED,
     };
-    let mut manager = Box::new(DlPackManager {
+    // Derive `shape`/`strides` from the raw manager pointer, never from the `Box`: moving a `Box`
+    // by value (into `Box::into_raw`) reasserts unique ownership of the allocation and would
+    // invalidate any pointer taken from it beforehand (#2793).
+    let manager_raw = Box::into_raw(Box::new(DlPackManager {
         _owner: owner,
         shape,
         strides,
-    });
-    let shape_ptr = manager.shape.as_mut_ptr();
-    let strides_ptr = manager.strides.as_mut_ptr();
-    let manager_ctx = Box::into_raw(manager).cast::<c_void>();
+    }));
+    // SAFETY: `manager_raw` is a live, uniquely-owned allocation fresh out of `Box::into_raw`;
+    // `addr_of_mut!` projects to the fields without creating an intermediate reference.
+    let (shape_ptr, strides_ptr) = unsafe {
+        (
+            std::ptr::addr_of_mut!((*manager_raw).shape).cast::<i64>(),
+            std::ptr::addr_of_mut!((*manager_raw).strides).cast::<i64>(),
+        )
+    };
+    let manager_ctx = manager_raw.cast::<c_void>();
 
     let dl_tensor = DLTensor {
         data: data_ptr as *mut c_void,

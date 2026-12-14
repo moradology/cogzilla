@@ -10,7 +10,8 @@ use cogzilla_tiler::{
     BurnMerge, BurnMode, ByteStore, CrsModel, DatasetReader, PolygonMask, ReadOpts, StatsOptions,
     ZoneStatsRecord, ZoneStreamOptions, burn_zones_to_geobox,
     compute_dataset_polygon_stats_with_mode, compute_dataset_zone_stats_with_mode,
-    extract_geojson_crs, open_zone_stream, wkb_to_zone_geometry, zone_value_to_json,
+    extract_geojson_crs, open_zone_stream, percentile_key, wkb_to_zone_geometry,
+    zone_value_to_json,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -258,23 +259,48 @@ pub fn burn_zones(
 // Zonal statistics -> PyTable (__arrow_c_stream__ + .to_dicts())
 // ---------------------------------------------------------------------------
 
+/// Parse a percentile selector (`p95`, `P99.5`, `percentile_95`) into its `0.0..=100.0` value.
+fn parse_percentile_selector(stat: &str) -> Option<f64> {
+    let lower = stat.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("percentile_")
+        .or_else(|| lower.strip_prefix('p'))?;
+    rest.parse::<f64>()
+        .ok()
+        .filter(|p| (0.0..=100.0).contains(p))
+}
+
+/// Map requested stat selectors onto the engine's statistics keys, so every selector
+/// [`build_stats_options`] computes survives the filter in [`flatten_zone_record`]
+/// (`p95` and `P95.0` both become `percentile_95`).
+fn requested_stat_keys(stats: &[String]) -> Vec<String> {
+    stats
+        .iter()
+        .map(|s| match parse_percentile_selector(s) {
+            Some(p) => percentile_key(p),
+            None => s.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+/// Flatten one zone record into a table row. `requested_keys` are engine statistics keys
+/// (see [`requested_stat_keys`]); `None` keeps every scalar statistic.
 fn flatten_zone_record(
     rec: ZoneStatsRecord,
-    requested_stats: Option<&[String]>,
+    requested_keys: Option<&[String]>,
 ) -> serde_json::Map<String, serde_json::Value> {
-    let mut row = serde_json::Map::new();
+    let mut row = rec.properties;
+    // The resolved zone identifier (`id_field`, feature id, or row index) owns the `"id"`
+    // column; a feature property that happens to be named `"id"` must not replace it.
     if !rec.id.is_null() {
         row.insert("id".to_string(), rec.id);
-    }
-    for (k, v) in rec.properties {
-        row.insert(k, v);
     }
     if let Some(bands_obj) = rec.statistics.as_object() {
         let single_band = bands_obj.len() == 1;
         for (band_key, band_val) in bands_obj {
             if let Some(stat_map) = band_val.as_object() {
                 for (sk, sv) in stat_map {
-                    if let Some(req) = requested_stats
+                    if let Some(req) = requested_keys
                         && !req.iter().any(|r| r.eq_ignore_ascii_case(sk))
                     {
                         continue;
@@ -299,12 +325,8 @@ fn build_stats_options(stats: Option<&[String]>) -> StatsOptions {
     let mut opts = StatsOptions::default();
     if let Some(list) = stats {
         let mut pcts: Vec<f64> = Vec::new();
-        for s in list {
-            let lower = s.to_ascii_lowercase();
-            if let Some(rest) = lower.strip_prefix('p')
-                && let Ok(p) = rest.parse::<f64>()
-                && (0.0..=100.0).contains(&p)
-            {
+        for p in list.iter().filter_map(|s| parse_percentile_selector(s)) {
+            if !pcts.contains(&p) {
                 pcts.push(p);
             }
         }
@@ -530,9 +552,10 @@ pub fn zonal_stats(
         tiler_err,
     )?;
 
+    let requested_keys = stats.as_deref().map(requested_stat_keys);
     let rows: Vec<serde_json::Map<String, serde_json::Value>> = records
         .into_iter()
-        .map(|rec| flatten_zone_record(rec, stats.as_deref()))
+        .map(|rec| flatten_zone_record(rec, requested_keys.as_deref()))
         .collect();
     // Ensure deterministic key order across rows when building Arrow columns.
     let ordered_rows: Vec<serde_json::Map<String, serde_json::Value>> = rows

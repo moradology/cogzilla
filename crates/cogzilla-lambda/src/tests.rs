@@ -106,61 +106,258 @@ async fn lambda_handler_serves_binary_png_tile_and_304_not_modified() {
     assert_eq!(resp304.body(), &Body::Empty);
 }
 
-#[test]
-fn strip_stage_prefix_handles_apigw_named_stages_and_default() {
-    let u1: lambda_http::http::Uri = "/prod/cog/info?url=s3://b/k.tif".parse().unwrap();
-    let (r1, p1) = strip_stage_prefix(&u1, Some("prod"));
-    assert_eq!(r1.to_string(), "/cog/info?url=s3://b/k.tif");
-    assert_eq!(p1.as_deref(), Some("/prod"));
-    // $default stage must NOT strip
-    let (r2, p2) = strip_stage_prefix(&u1, Some("$default"));
-    assert_eq!(r2.to_string(), "/prod/cog/info?url=s3://b/k.tif");
-    assert_eq!(p2, None);
-    // Exact /{stage} maps to /
-    let u2: lambda_http::http::Uri = "/v1".parse().unwrap();
-    let (r3, p3) = strip_stage_prefix(&u2, Some("v1"));
-    assert_eq!(r3.to_string(), "/");
-    assert_eq!(p3.as_deref(), Some("/v1"));
-    // Partial prefix match (/v10 vs stage v1) must NOT strip
-    let u3: lambda_http::http::Uri = "/v10/healthz".parse().unwrap();
-    let (r4, p4) = strip_stage_prefix(&u3, Some("v1"));
-    assert_eq!(r4.to_string(), "/v10/healthz");
-    assert_eq!(p4, None);
+fn apigw_v1_event_json(path: &str, query: &str, stage: &str, context_path: &str) -> String {
+    format!(
+        r#"{{
+            "resource": "/{{proxy+}}",
+            "path": "{path}",
+            "httpMethod": "GET",
+            "headers": {{"Host": "api-id.execute-api.us-east-1.amazonaws.com"}},
+            "multiValueHeaders": {{"Host": ["api-id.execute-api.us-east-1.amazonaws.com"]}},
+            "queryStringParameters": {query},
+            "multiValueQueryStringParameters": null,
+            "pathParameters": null,
+            "stageVariables": null,
+            "requestContext": {{
+                "accountId": "123456789012",
+                "resourceId": "abc123",
+                "stage": "{stage}",
+                "requestId": "req-1",
+                "path": "{context_path}",
+                "resourcePath": "/{{proxy+}}",
+                "httpMethod": "GET",
+                "apiId": "api-id",
+                "protocol": "HTTP/1.1",
+                "domainName": "api-id.execute-api.us-east-1.amazonaws.com",
+                "identity": {{"sourceIp": "127.0.0.1"}}
+            }},
+            "body": null,
+            "isBase64Encoded": false
+        }}"#
+    )
 }
 
+fn routed(req: Request) -> (String, Option<String>) {
+    let (parts, _) = apply_stage_routing(req);
+    let pq = parts.uri.path_and_query().map(|pq| pq.to_string());
+    let prefix = parts
+        .headers
+        .get("x-forwarded-prefix")
+        .map(|v| v.to_str().unwrap().to_string());
+    (pq.unwrap(), prefix)
+}
+
+/// Independent oracle: AWS API Gateway documents v1 `event.path` as stage-relative and
+/// `requestContext.path` as the public path (with `/{stage}` only on the execute-api domain);
+/// v2 `rawPath` carries `/{stage}` only on the execute-api domain for named stages.
 #[test]
-fn strip_stage_prefix_edge_cases_and_query_preservation() {
-    // None and empty stage are no-ops
-    let u: lambda_http::http::Uri = "/prod/cog/info?url=a.tif&bidx=1".parse().unwrap();
-    assert_eq!(strip_stage_prefix(&u, None), (u.clone(), None));
-    assert_eq!(strip_stage_prefix(&u, Some("")), (u.clone(), None));
+fn stage_routing_matches_aws_api_gateway_oracle() {
+    let null = "null";
+    let q = r#"{"url":"s3://b/k.tif","bidx":"1"}"#;
+    let v1_cases = [
+        // (event.path, query, stage, requestContext.path, routed path+query, prefix)
+        (
+            "/colorMaps/viridis",
+            null,
+            "colorMaps",
+            "/colorMaps/colorMaps/viridis",
+            "/colorMaps/viridis",
+            Some("/colorMaps"),
+        ),
+        (
+            "/colorMaps/viridis",
+            null,
+            "colorMaps",
+            "/colorMaps/viridis",
+            "/colorMaps/viridis",
+            None,
+        ),
+        (
+            "/colorMaps",
+            null,
+            "colorMaps",
+            "/colorMaps/colorMaps",
+            "/colorMaps",
+            Some("/colorMaps"),
+        ),
+        (
+            "/cog/info",
+            null,
+            "prod",
+            "/prod/cog/info",
+            "/cog/info",
+            Some("/prod"),
+        ),
+        ("/cog/info", null, "prod", "/cog/info", "/cog/info", None),
+        ("/", null, "prod", "/prod", "/", Some("/prod")),
+        ("/", null, "prod", "/prod/", "/", Some("/prod")),
+        (
+            "/prod/x",
+            null,
+            "prod",
+            "/prod/prod/x",
+            "/prod/x",
+            Some("/prod"),
+        ),
+        (
+            "/cog/info",
+            q,
+            "prod",
+            "/prod/cog/info",
+            "/cog/info?url=s3%3A%2F%2Fb%2Fk.tif&bidx=1",
+            Some("/prod"),
+        ),
+        (
+            "/cog/info",
+            null,
+            "$default",
+            "/cog/info",
+            "/cog/info",
+            None,
+        ),
+        ("/cog/info", null, "", "/cog/info", "/cog/info", None),
+    ];
+    for (path, query, stage, ctx_path, want, want_prefix) in v1_cases {
+        let json = apigw_v1_event_json(path, query, stage, ctx_path);
+        let req = lambda_http::request::from_str(&json).expect("valid API GW v1 event");
+        let (got, prefix) = routed(req);
+        if query == null {
+            assert_eq!(got, want, "v1 {stage} {path} {ctx_path}");
+        } else {
+            // QueryMap ordering is not guaranteed: compare the path and the parameter set.
+            let (gp, gq) = got.split_once('?').unwrap();
+            let (wp, wq) = want.split_once('?').unwrap();
+            assert_eq!(gp, wp);
+            let mut gq: Vec<_> = gq.split('&').collect();
+            let mut wq: Vec<_> = wq.split('&').collect();
+            gq.sort_unstable();
+            wq.sort_unstable();
+            assert_eq!(gq, wq, "v1 query preserved");
+        }
+        assert_eq!(
+            prefix.as_deref(),
+            want_prefix,
+            "v1 prefix {stage} {path} {ctx_path}"
+        );
+    }
 
-    // Exact /{stage}?query maps to /?query
-    let u_root_q: lambda_http::http::Uri = "/staging?f=json&foo=bar".parse().unwrap();
-    let (r_root_q, p_root_q) = strip_stage_prefix(&u_root_q, Some("staging"));
-    assert_eq!(r_root_q.to_string(), "/?f=json&foo=bar");
-    assert_eq!(p_root_q.as_deref(), Some("/staging"));
+    let v2 = |raw: &str, query: &str, stage: &str, domain: &str| {
+        let json = apigw_v2_event_json(
+            "GET",
+            raw,
+            query,
+            stage,
+            r#"{"host":"h.example.com"}"#,
+            None,
+        )
+        .replace("api-id.execute-api.us-east-1.amazonaws.com", domain);
+        routed(lambda_http::request::from_str(&json).expect("valid API GW v2 event"))
+    };
+    let exec = "api-id.execute-api.us-east-1.amazonaws.com";
+    let custom = "maps.example.com";
+    let v2_cases = [
+        // (rawPath, rawQueryString, stage, domainName, routed path+query, prefix)
+        (
+            "/cog/info",
+            "url=a.tif&bidx=1",
+            "$default",
+            exec,
+            "/cog/info?url=a.tif&bidx=1",
+            None,
+        ),
+        (
+            "/prod/cog/info",
+            "url=a.tif&bidx=1",
+            "prod",
+            exec,
+            "/cog/info?url=a.tif&bidx=1",
+            Some("/prod"),
+        ),
+        ("/prod", "", "prod", exec, "/", Some("/prod")),
+        ("/prod/", "", "prod", exec, "/", Some("/prod")),
+        (
+            "/colorMaps/colorMaps/viridis",
+            "",
+            "colorMaps",
+            exec,
+            "/colorMaps/viridis",
+            Some("/colorMaps"),
+        ),
+        (
+            "/colorMaps/viridis",
+            "",
+            "colorMaps",
+            custom,
+            "/colorMaps/viridis",
+            None,
+        ),
+        ("/colorMaps", "", "colorMaps", custom, "/colorMaps", None),
+        (
+            "/colorMaps/viridis",
+            "",
+            "colorMaps",
+            "maps.execute-api.example.com",
+            "/colorMaps/viridis",
+            None,
+        ),
+        (
+            "/colorMaps/viridis",
+            "f=json",
+            "$default",
+            "abc123.lambda-url.us-east-1.on.aws",
+            "/colorMaps/viridis?f=json",
+            None,
+        ),
+        ("/", "f=json", "prod", custom, "/?f=json", None),
+    ];
+    for (raw, query, stage, domain, want, want_prefix) in v2_cases {
+        let (got, prefix) = v2(raw, query, stage, domain);
+        assert_eq!(got, want, "v2 {stage} {raw} {domain}");
+        assert_eq!(
+            prefix.as_deref(),
+            want_prefix,
+            "v2 prefix {stage} {raw} {domain}"
+        );
+    }
 
-    // Trailing slash /{stage}/ maps to /
-    let u_slash: lambda_http::http::Uri = "/staging/".parse().unwrap();
-    let (r_slash, p_slash) = strip_stage_prefix(&u_slash, Some("staging"));
-    assert_eq!(r_slash.to_string(), "/");
-    assert_eq!(p_slash.as_deref(), Some("/staging"));
-
-    // Unrelated path with a named stage does not strip
-    let u_other: lambda_http::http::Uri = "/healthz".parse().unwrap();
-    assert_eq!(strip_stage_prefix(&u_other, Some("prod")), (u_other, None));
-
-    // Scheme and authority are preserved when stripping stage prefix
-    let u_full: lambda_http::http::Uri = "https://tiles.example.com/prod/colorMaps/viridis?f=png"
-        .parse()
-        .unwrap();
-    let (r_full, p_full) = strip_stage_prefix(&u_full, Some("prod"));
+    // v1 missing `requestContext.path`: fall back to execute-api domain detection.
+    let v1_no_ctx_path_exec = apigw_v1_event_json("/colorMaps", null, "prod", "/prod/colorMaps")
+        .replace(r#""path": "/prod/colorMaps","#, "");
+    let req = lambda_http::request::from_str(&v1_no_ctx_path_exec).expect("valid v1 event");
     assert_eq!(
-        r_full.to_string(),
-        "https://tiles.example.com/colorMaps/viridis?f=png"
+        routed(req),
+        ("/colorMaps".to_string(), Some("/prod".to_string()))
     );
-    assert_eq!(p_full.as_deref(), Some("/prod"));
+    let v1_no_ctx_path_custom =
+        v1_no_ctx_path_exec.replace("api-id.execute-api.us-east-1.amazonaws.com", custom);
+    let req = lambda_http::request::from_str(&v1_no_ctx_path_custom).expect("valid v1 event");
+    assert_eq!(routed(req), ("/colorMaps".to_string(), None));
+
+    // ALB: no stage concept, path and query forwarded unchanged.
+    let alb = r#"{
+        "requestContext": {"elb": {"targetGroupArn": "arn:aws:elasticloadbalancing:us-east-1:123456789012:targetgroup/tg/abc"}},
+        "httpMethod": "GET",
+        "path": "/prod/colorMaps/viridis",
+        "queryStringParameters": {"f": "json"},
+        "headers": {"host": "alb.example.com"},
+        "body": "",
+        "isBase64Encoded": false
+    }"#;
+    let req = lambda_http::request::from_str(alb).expect("valid ALB event");
+    assert_eq!(
+        routed(req),
+        ("/prod/colorMaps/viridis?f=json".to_string(), None)
+    );
+
+    // Bare request without RequestContext: pass-through.
+    let bare = lambda_http::http::Request::builder()
+        .uri("/colorMaps/viridis?f=json")
+        .body(Body::Empty)
+        .unwrap();
+    assert_eq!(
+        routed(bare),
+        ("/colorMaps/viridis?f=json".to_string(), None)
+    );
 }
 
 #[test]
