@@ -78,8 +78,8 @@ async fn coverages_accept_does_not_match_apng_as_png_2838() {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     assert!(
-        status == http::StatusCode::NOT_ACCEPTABLE
-            || (status == http::StatusCode::OK && ct.contains("image/tiff")),
+        status == StatusCode::NOT_ACCEPTABLE
+            || (status == StatusCode::OK && ct.contains("image/tiff")),
         "Accept: image/apng must either return 406 or default to 200 image/tiff, got status={status} ct={ct:?}"
     );
 }
