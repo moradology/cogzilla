@@ -857,11 +857,17 @@ pub trait SceneCatalog: Send + Sync {
     }
 }
 
+#[inline]
+fn lon_to_3857_x(lon: f64) -> f64 {
+    (lon.clamp(-180.0, 180.0).to_radians() * WEB_MERCATOR_R).clamp(-ORIGIN_SHIFT, ORIGIN_SHIFT)
+}
+
 /// Convert WGS84 `[min_lon, min_lat, max_lon, max_lat]` (degrees) to EPSG:3857 meters.
+///
+/// Antimeridian-crossing boxes collapse to the full Web Mercator X span; use
+/// [`wgs84_bbox_to_3857_parts`] where the exact two-sided footprint matters.
 pub fn wgs84_bbox_to_3857(bbox: [f64; 4]) -> [f64; 4] {
-    let lon_to_x = |lon: f64| -> f64 {
-        (lon.clamp(-180.0, 180.0).to_radians() * WEB_MERCATOR_R).clamp(-ORIGIN_SHIFT, ORIGIN_SHIFT)
-    };
+    let lon_to_x = lon_to_3857_x;
     let lat_to_y = |lat: f64| -> f64 {
         let clamped = lat
             .clamp(-WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_MAX_LAT)
@@ -895,6 +901,55 @@ pub fn wgs84_bbox_to_3857(bbox: [f64; 4]) -> [f64; 4] {
     ]
 }
 
+/// Normalized `(west, east)` longitudes in `[-180, 180]` with `west > east` when `[w, e]`
+/// crosses the antimeridian (written as `w > e`, or as an extent spilling past `±180`
+/// by less than a full turn). `None` for ordinary, full-globe, or non-finite extents.
+fn antimeridian_split_lons(w: f64, e: f64) -> Option<(f64, f64)> {
+    if !(w.is_finite() && e.is_finite()) {
+        return None;
+    }
+    let (mut w, mut e) = (w, e);
+    if w <= e {
+        if e - w >= 360.0 - 1e-9 {
+            return None;
+        }
+        // Same whole-box shifts as `wgs84_bbox_to_3857`.
+        if w >= 180.0 - 1e-9 && e > 180.0 + 1e-9 {
+            w -= 360.0;
+            e -= 360.0;
+        } else if e <= -180.0 + 1e-9 && w < -180.0 - 1e-9 {
+            w += 360.0;
+            e += 360.0;
+        }
+        if w < -180.0 {
+            w += 360.0;
+        } else if e > 180.0 {
+            e -= 360.0;
+        } else {
+            return None;
+        }
+    }
+    ((-180.0..=180.0).contains(&w) && (-180.0..=180.0).contains(&e) && w > e).then_some((w, e))
+}
+
+/// Exact EPSG:3857 footprint of a WGS84 bbox: one rectangle, or for antimeridian-crossing
+/// boxes the eastern-hemisphere part `[x(west), +MAX]` plus the western part `[-MAX, x(east)]`.
+///
+/// Whenever the second part is `None`, the first equals [`wgs84_bbox_to_3857`].
+pub(crate) fn wgs84_bbox_to_3857_parts(bbox: [f64; 4]) -> ([f64; 4], Option<[f64; 4]>) {
+    let full = wgs84_bbox_to_3857(bbox);
+    match antimeridian_split_lons(bbox[0], bbox[2]) {
+        Some((w, e)) => {
+            let [_, min_y, _, max_y] = full;
+            (
+                [lon_to_3857_x(w), min_y, ORIGIN_SHIFT, max_y],
+                Some([-ORIGIN_SHIFT, min_y, lon_to_3857_x(e), max_y]),
+            )
+        }
+        None => (full, None),
+    }
+}
+
 #[inline]
 fn cell_range(min_v: f64, max_v: f64, dim: usize) -> (usize, usize) {
     let scale = dim as f64 / WORLD_SPAN;
@@ -902,6 +957,16 @@ fn cell_range(min_v: f64, max_v: f64, dim: usize) -> (usize, usize) {
     let c1 = ((max_v + ORIGIN_SHIFT) * scale).floor() as isize;
     let max_idx = (dim - 1) as isize;
     (c0.clamp(0, max_idx) as usize, c1.clamp(0, max_idx) as usize)
+}
+
+#[inline]
+fn normalize_bbox(b: [f64; 4]) -> [f64; 4] {
+    [
+        b[0].min(b[2]),
+        b[1].min(b[3]),
+        b[0].max(b[2]),
+        b[1].max(b[3]),
+    ]
 }
 
 #[inline]
@@ -1056,6 +1121,8 @@ impl SmallHits {
 type NamedAssetMap = BTreeMap<String, String>;
 type InternedNamedAssetMap = BTreeMap<Arc<str>, Arc<str>>;
 type TimedAssetEntry = (SceneEntry, Option<(i128, i128)>, Option<NamedAssetMap>);
+/// Internal index entry: a scene plus the western 3857 part of an antimeridian-split footprint.
+type IndexEntry = (TimedAssetEntry, Option<[f64; 4]>);
 
 /// High-speed two-tier CSR spatial grid index in EPSG:3857.
 ///
@@ -1066,7 +1133,10 @@ type TimedAssetEntry = (SceneEntry, Option<(i128, i128)>, Option<NamedAssetMap>)
 pub struct InMemoryCatalog {
     uris: Vec<Arc<str>>,
     named_assets: Vec<Option<InternedNamedAssetMap>>,
+    /// Footprint parts indexed by part id. Part `i < uris.len()` belongs to scene `i`; the
+    /// western half of antimeridian-split scenes is appended after, owned per `extra_part_owner`.
     bboxes: Vec<[f64; 4]>,
+    extra_part_owner: Vec<u32>,
     datetimes_ns: Vec<Option<(i128, i128)>>,
     has_datetimes: bool,
     fine: FlatGrid,
@@ -1103,15 +1173,18 @@ impl InMemoryCatalog {
 
     /// Index scenes with optional acquisition intervals in Unix epoch nanoseconds.
     pub fn new_with_datetimes(entries: Vec<(SceneEntry, Option<(i128, i128)>)>) -> Self {
-        let with_assets = entries.into_iter().map(|(e, dt)| (e, dt, None)).collect();
-        Self::new_with_datetimes_and_assets(with_assets)
+        let with_assets = entries
+            .into_iter()
+            .map(|(e, dt)| ((e, dt, None), None))
+            .collect();
+        Self::build_index(with_assets)
     }
 
-    fn new_with_datetimes_and_assets(mut entries: Vec<TimedAssetEntry>) -> Self {
+    fn build_index(mut entries: Vec<IndexEntry>) -> Self {
         // Stable sort by descending priority so ties preserve input order.
-        entries.sort_by_key(|(e, _, _)| std::cmp::Reverse(e.priority));
+        entries.sort_by_key(|((e, _, _), _)| std::cmp::Reverse(e.priority));
 
-        let any_named_assets = entries.iter().any(|(_, _, a)| a.is_some());
+        let any_named_assets = entries.iter().any(|((_, _, a), _)| a.is_some());
         let mut has_datetimes = false;
         let mut interner: HashMap<String, Arc<str>, FastHasher> =
             HashMap::with_capacity_and_hasher(entries.len(), FastHasher::new());
@@ -1136,29 +1209,11 @@ impl InMemoryCatalog {
         let mut fine_items = Vec::new();
         let mut coarse_items = Vec::new();
         let mut overflow = Vec::new();
+        let n_scenes = entries.len();
+        let mut west_parts = Vec::new();
+        let mut extra_part_owner = Vec::new();
 
-        for (i, (e, dt, assets)) in entries.into_iter().enumerate() {
-            let idx = i as u32;
-            let bb = [
-                e.bbox_3857[0].min(e.bbox_3857[2]),
-                e.bbox_3857[1].min(e.bbox_3857[3]),
-                e.bbox_3857[0].max(e.bbox_3857[2]),
-                e.bbox_3857[1].max(e.bbox_3857[3]),
-            ];
-            uris.push(intern(e.uri));
-            if any_named_assets {
-                named_assets.push(assets.map(|map| {
-                    map.into_iter()
-                        .map(|(k, v)| (intern(k), intern(v)))
-                        .collect()
-                }));
-            }
-            bboxes.push(bb);
-            if dt.is_some() {
-                has_datetimes = true;
-            }
-            datetimes_ns.push(dt);
-
+        let mut place = |idx: u32, bb: [f64; 4]| {
             let (fx0, fx1) = cell_range(bb[0], bb[2], FINE_DIM);
             let (fy0, fy1) = cell_range(bb[1], bb[3], FINE_DIM);
             if (fx1 - fx0 + 1) * (fy1 - fy0 + 1) <= 16 {
@@ -1172,6 +1227,33 @@ impl InMemoryCatalog {
                     overflow.push(idx);
                 }
             }
+        };
+
+        for (i, ((e, dt, assets), west)) in entries.into_iter().enumerate() {
+            let idx = i as u32;
+            let bb = normalize_bbox(e.bbox_3857);
+            if let Some(w) = west {
+                west_parts.push(normalize_bbox(w));
+                extra_part_owner.push(idx);
+            }
+            uris.push(intern(e.uri));
+            if any_named_assets {
+                named_assets.push(assets.map(|map| {
+                    map.into_iter()
+                        .map(|(k, v)| (intern(k), intern(v)))
+                        .collect()
+                }));
+            }
+            bboxes.push(bb);
+            if dt.is_some() {
+                has_datetimes = true;
+            }
+            datetimes_ns.push(dt);
+            place(idx, bb);
+        }
+        for (k, bb) in west_parts.into_iter().enumerate() {
+            place((n_scenes + k) as u32, bb);
+            bboxes.push(bb);
         }
 
         let fine = FlatGrid::build(FINE_DIM, &fine_items);
@@ -1181,6 +1263,7 @@ impl InMemoryCatalog {
             uris,
             named_assets,
             bboxes,
+            extra_part_owner,
             datetimes_ns,
             has_datetimes,
             fine,
@@ -1192,7 +1275,42 @@ impl InMemoryCatalog {
 
     fn query_hits_3857(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> SmallHits {
         let mut hits = SmallHits::new();
+        self.push_hits_3857(&mut hits, min_x, min_y, max_x, max_y);
+        hits
+    }
 
+    /// Hits for a [`CatalogQuery`]: when its WGS84 bbox crosses the antimeridian, probe each
+    /// side separately (clipped to `bbox_3857`) instead of the full-span rectangle.
+    fn query_hits_for(&self, q: &CatalogQuery) -> SmallHits {
+        let [min_x, min_y, max_x, max_y] = q.bbox_3857;
+        if let Some((east, Some(west))) = q.wgs84_bbox.map(wgs84_bbox_to_3857_parts) {
+            let mut hits = SmallHits::new();
+            for part in [east, west] {
+                let (x0, x1) = (part[0].max(min_x), part[2].min(max_x));
+                if x0 <= x1 {
+                    self.push_hits_3857(&mut hits, x0, min_y, x1, max_y);
+                }
+            }
+            return hits;
+        }
+        self.query_hits_3857(min_x, min_y, max_x, max_y)
+    }
+
+    /// Scene index owning footprint part `part`.
+    #[inline]
+    fn part_owner(&self, part: u32) -> u32 {
+        let n = self.uris.len() as u32;
+        if part < n {
+            part
+        } else {
+            self.extra_part_owner[(part - n) as usize]
+        }
+    }
+
+    /// Push owning scene indices of all parts intersecting the rectangle. Split scenes may be
+    /// pushed twice (or out of order); [`SmallHits::finish`] sorts and dedups by scene index,
+    /// which is priority order, before any `scan_limit` is applied.
+    fn push_hits_3857(&self, hits: &mut SmallHits, min_x: f64, min_y: f64, max_x: f64, max_y: f64) {
         if !self.fine.entries.is_empty() {
             let (fx0, fx1) = cell_range(min_x, max_x, FINE_DIM);
             let (fy0, fy1) = cell_range(min_y, max_y, FINE_DIM);
@@ -1201,7 +1319,7 @@ impl InMemoryCatalog {
                     for &idx in self.fine.cell_slice(cx, cy) {
                         if bboxes_intersect(&self.bboxes[idx as usize], min_x, min_y, max_x, max_y)
                         {
-                            hits.push(idx);
+                            hits.push(self.part_owner(idx));
                         }
                     }
                 }
@@ -1216,7 +1334,7 @@ impl InMemoryCatalog {
                     for &idx in self.coarse.cell_slice(cx, cy) {
                         if bboxes_intersect(&self.bboxes[idx as usize], min_x, min_y, max_x, max_y)
                         {
-                            hits.push(idx);
+                            hits.push(self.part_owner(idx));
                         }
                     }
                 }
@@ -1226,12 +1344,10 @@ impl InMemoryCatalog {
         if !self.overflow.is_empty() {
             for &idx in &self.overflow {
                 if bboxes_intersect(&self.bboxes[idx as usize], min_x, min_y, max_x, max_y) {
-                    hits.push(idx);
+                    hits.push(self.part_owner(idx));
                 }
             }
         }
-
-        hits
     }
 
     /// For `sort_by_datetime=true`, reorder hits newest-first by acquisition start, with
@@ -1266,8 +1382,7 @@ impl InMemoryCatalog {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let [min_x, min_y, max_x, max_y] = q.bbox_3857;
-        let mut hits = self.query_hits_3857(min_x, min_y, max_x, max_y);
+        let mut hits = self.query_hits_for(q);
         let mut hit_slice = hits.finish();
         if hit_slice.is_empty() {
             return Ok(Vec::new());
@@ -1344,8 +1459,7 @@ impl InMemoryCatalog {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let [min_x, min_y, max_x, max_y] = q.bbox_3857;
-        let mut hits = self.query_hits_3857(min_x, min_y, max_x, max_y);
+        let mut hits = self.query_hits_for(q);
         let mut hit_slice = hits.finish();
         if hit_slice.is_empty() {
             return Ok(Vec::new());
@@ -1443,7 +1557,7 @@ impl InMemoryCatalog {
                         ))
                     })?
                     .to_string();
-                let bbox_3857 = parse_entry_bbox_checked(item).map_err(|reason| {
+                let (bbox_3857, west) = parse_entry_bbox_checked(item).map_err(|reason| {
                     crate::CatalogError::InvalidJson(format!("catalog entry {i} {reason}"))
                 })?;
                 let dt = extract_json_datetime_interval(item);
@@ -1453,12 +1567,16 @@ impl InMemoryCatalog {
                     .or_else(|| dt.map(|(lo, _)| utc_ns_to_priority(lo)))
                     .unwrap_or(i64::MIN);
                 entries.push((
-                    SceneEntry {
-                        uri,
-                        bbox_3857,
-                        priority,
-                    },
-                    dt,
+                    (
+                        SceneEntry {
+                            uri,
+                            bbox_3857,
+                            priority,
+                        },
+                        dt,
+                        None,
+                    ),
+                    west,
                 ));
             }
             if entries.is_empty() {
@@ -1466,7 +1584,7 @@ impl InMemoryCatalog {
                     "catalog contains no scenes".into(),
                 ));
             }
-            return Ok(Self::new_with_datetimes(entries));
+            return Ok(Self::build_index(entries));
         }
 
         if let Some(features_val) = val.get("features") {
@@ -1481,7 +1599,7 @@ impl InMemoryCatalog {
                     )));
                 }
                 let label = format_feature_label(i, feat);
-                let bbox_3857 = parse_entry_bbox_checked(feat).map_err(|reason| {
+                let (bbox_3857, west) = parse_entry_bbox_checked(feat).map_err(|reason| {
                     crate::CatalogError::InvalidJson(format!("{label} {reason}"))
                 })?;
                 let uri = extract_stac_feature_uri(feat).ok_or_else(|| {
@@ -1495,13 +1613,16 @@ impl InMemoryCatalog {
                     .or_else(|| dt.map(|(lo, _)| utc_ns_to_priority(lo)))
                     .unwrap_or(i64::MIN);
                 stac_entries.push((
-                    SceneEntry {
-                        uri,
-                        bbox_3857,
-                        priority,
-                    },
-                    dt,
-                    named,
+                    (
+                        SceneEntry {
+                            uri,
+                            bbox_3857,
+                            priority,
+                        },
+                        dt,
+                        named,
+                    ),
+                    west,
                 ));
             }
             if stac_entries.is_empty() {
@@ -1509,7 +1630,7 @@ impl InMemoryCatalog {
                     "catalog contains no scenes".into(),
                 ));
             }
-            return Ok(Self::new_with_datetimes_and_assets(stac_entries));
+            return Ok(Self::build_index(stac_entries));
         }
 
         Err(crate::CatalogError::InvalidJson(
@@ -1772,23 +1893,27 @@ fn geojson_geometry_bbox(geom: &serde_json::Value) -> Option<[f64; 4]> {
     (acc.count > 0).then_some([acc.min_x, acc.min_y, acc.max_x, acc.max_y])
 }
 
-fn parse_entry_bbox_checked(obj: &serde_json::Value) -> Result<[f64; 4], &'static str> {
+/// Primary EPSG:3857 footprint plus the western part of an antimeridian-split WGS84 bbox.
+type FootprintParts = ([f64; 4], Option<[f64; 4]>);
+
+fn parse_entry_bbox_checked(obj: &serde_json::Value) -> Result<FootprintParts, &'static str> {
     if let Some(v) = obj.get("bbox_3857")
         && !v.is_null()
     {
-        return parse_bbox4(v).ok_or("has invalid bbox_3857");
+        return Ok((parse_bbox4(v).ok_or("has invalid bbox_3857")?, None));
     }
     if let Some(v) = obj.get("bbox")
         && !v.is_null()
     {
         let bb = parse_bbox4(v).ok_or("has invalid bbox")?;
-        return Ok(wgs84_bbox_to_3857(bb));
+        return Ok(wgs84_bbox_to_3857_parts(bb));
     }
     if let Some(geom) = obj.get("geometry")
         && !geom.is_null()
     {
+        // A bbox over raw coordinates cannot see a crossing; keep the conservative envelope.
         let bb = geojson_geometry_bbox(geom).ok_or("has invalid geometry")?;
-        return Ok(wgs84_bbox_to_3857(bb));
+        return Ok((wgs84_bbox_to_3857(bb), None));
     }
     Err("missing valid bbox, bbox_3857, or geometry")
 }
@@ -2590,3 +2715,6 @@ pub fn load_catalog_json_file(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod antimeridian_tests;
