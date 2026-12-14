@@ -537,6 +537,23 @@ impl ArrayMeta {
             Some(3) | None => {}
             Some(other) => return Err(ZarrError::UnsupportedVersion(other)),
         }
+        if let Err(err) = zarr_virtual::validate_v3_array(v) {
+            let msg = err.to_string();
+            let listable_unsupported = err.kind() == zarr_virtual::ErrorKind::Unsupported
+                && (msg.contains("unsupported chunk_grid:")
+                    || msg.contains("unsupported chunk_key_encoding:"));
+            if !listable_unsupported {
+                return Err(map_v3_validation_error(err));
+            }
+            // `validate_v3_array` already validated zarr_format, node_type, unknown extensions,
+            // storage_transformers, shape, and data_type before stopping at chunk_grid /
+            // chunk_key_encoding; still enforce mandatory fill_value presence here.
+            if v.get("fill_value").is_none() {
+                return Err(ZarrError::MissingField {
+                    field: "fill_value",
+                });
+            }
+        }
         let shape = u64_vec(v, "shape")?;
         let dtype_val = v
             .get("data_type")
@@ -646,7 +663,22 @@ impl ArrayMeta {
         }
 
         let chunk_key = match v.get("chunk_key_encoding") {
-            None => ChunkKeyEncoding::Default { separator: '/' },
+            None | Some(Value::Null) => ChunkKeyEncoding::Default { separator: '/' },
+            Some(Value::String(name)) => match name.as_str() {
+                "v2" => ChunkKeyEncoding::V2 { separator: '.' },
+                "default" => ChunkKeyEncoding::Default { separator: '/' },
+                other => {
+                    note_unreadable(&mut unreadable, || {
+                        UnreadableArray::unsupported_operation(
+                            "chunk_key_encoding.name",
+                            format!(
+                                "unsupported chunk_key_encoding {other:?} (supported: \"default\", \"v2\")"
+                            ),
+                        )
+                    });
+                    ChunkKeyEncoding::Default { separator: '/' }
+                }
+            },
             Some(enc) => {
                 let name = match enc.get("name") {
                     None => {
@@ -1253,6 +1285,34 @@ pub(super) fn object_map(v: &Value) -> BTreeMap<String, Value> {
     v.as_object()
         .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
         .unwrap_or_default()
+}
+
+fn map_v3_validation_error(err: zarr_virtual::Error) -> ZarrError {
+    let detail = err.to_string();
+    if err.kind() == zarr_virtual::ErrorKind::InvalidMetadata {
+        if detail.contains("field dimension_names:") {
+            return ZarrError::BadField {
+                field: "dimension_names",
+                detail,
+            };
+        }
+        if detail.contains("field chunk_key_encoding: separator") {
+            return ZarrError::BadField {
+                field: "chunk_key_encoding.configuration.separator",
+                detail,
+            };
+        }
+        if detail.contains("required field fill_value is missing") {
+            return ZarrError::MissingField {
+                field: "fill_value",
+            };
+        }
+        return ZarrError::BadField {
+            field: "zarr.json",
+            detail,
+        };
+    }
+    ZarrError::from(err)
 }
 
 /// Parse and validate `chunk_key_encoding.configuration.separator` for Zarr v3 `"default"` and

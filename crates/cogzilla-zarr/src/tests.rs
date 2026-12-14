@@ -90,6 +90,7 @@ fn v2_chain_has_the_v3_shape() {
         "data_type": "float32",
         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 6]}},
         "chunk_key_encoding": {"name": "v2"},
+        "fill_value": null,
         "codecs": [
             {"name": "transpose", "configuration": {"order": [1, 0]}},
             {"name": "bytes", "configuration": {"endian": "big"}},
@@ -198,7 +199,7 @@ fn v3_array_is_read_with_endianness_from_the_bytes_codec() {
 #[test]
 fn v3_v2_chunk_key_encoding_is_honoured() {
     let src = br#"{
-            "zarr_format": 3, "shape": [8, 8], "data_type": "float64",
+            "zarr_format": 3, "node_type": "array", "shape": [8, 8], "data_type": "float64",
             "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
             "chunk_key_encoding": {"name": "v2"},
             "fill_value": "-Infinity", "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]
@@ -214,7 +215,7 @@ fn v3_v2_chunk_key_encoding_is_honoured() {
 fn v3_falls_back_to_array_dimensions_attribute_when_dimension_names_omitted() {
     // Omitted `dimension_names` falls back to `_ARRAY_DIMENSIONS`.
     let src = br#"{
-            "zarr_format": 3, "shape": [2, 4, 8, 8], "data_type": "float32",
+            "zarr_format": 3, "node_type": "array", "shape": [2, 4, 8, 8], "data_type": "float32",
             "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 2, 4, 4]}},
             "fill_value": "NaN",
             "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
@@ -233,7 +234,7 @@ fn v3_falls_back_to_array_dimensions_attribute_when_dimension_names_omitted() {
 
     // Top-level `"dimension_names": null` also enters the fallback.
     let src_null = br#"{
-            "zarr_format": 3, "shape": [2, 8, 8], "data_type": "float32",
+            "zarr_format": 3, "node_type": "array", "shape": [2, 8, 8], "data_type": "float32",
             "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 4, 4]}},
             "fill_value": "NaN",
             "dimension_names": null,
@@ -248,7 +249,7 @@ fn v3_falls_back_to_array_dimensions_attribute_when_dimension_names_omitted() {
 
     // Explicit top-level `dimension_names` (including all-null `[null, null]`) wins in full.
     let src_explicit = br#"{
-            "zarr_format": 3, "shape": [8, 8], "data_type": "float32",
+            "zarr_format": 3, "node_type": "array", "shape": [8, 8], "data_type": "float32",
             "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
             "fill_value": "NaN",
             "dimension_names": ["y", "x"],
@@ -259,7 +260,7 @@ fn v3_falls_back_to_array_dimensions_attribute_when_dimension_names_omitted() {
     assert_eq!(m2.dimension_names, Some(vec![Some("y".into()), Some("x".into())]));
 
     let src_all_null = br#"{
-            "zarr_format": 3, "shape": [4, 8, 8], "data_type": "float32",
+            "zarr_format": 3, "node_type": "array", "shape": [4, 8, 8], "data_type": "float32",
             "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 4, 4]}},
             "fill_value": "NaN",
             "dimension_names": [null, null, null],
@@ -280,7 +281,7 @@ fn v3_falls_back_to_array_dimensions_attribute_when_dimension_names_omitted() {
     ] {
         let src_bad = format!(
             r#"{{
-                    "zarr_format": 3, "shape": [4, 3, 4], "data_type": "float32",
+                    "zarr_format": 3, "node_type": "array", "shape": [4, 3, 4], "data_type": "float32",
                     "chunk_grid": {{"name": "regular", "configuration": {{"chunk_shape": [2, 3, 4]}}}},
                     "fill_value": "NaN",
                     "codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}],
@@ -295,7 +296,7 @@ fn v3_falls_back_to_array_dimensions_attribute_when_dimension_names_omitted() {
 #[test]
 fn a_rank_below_two_is_refused_while_nd_arrays_are_accepted() {
     let src1 = br#"{
-            "zarr_format": 3, "shape": [4], "data_type": "float32",
+            "zarr_format": 3, "node_type": "array", "shape": [4], "data_type": "float32",
             "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
             "fill_value": null, "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]
         }"#;
@@ -304,7 +305,7 @@ fn a_rank_below_two_is_refused_while_nd_arrays_are_accepted() {
     assert!(matches!(err1, ZarrError::UnsupportedRank(1)), "{err1}");
 
     let src4 = br#"{
-            "zarr_format": 3, "shape": [2, 3, 4, 5], "data_type": "float32",
+            "zarr_format": 3, "node_type": "array", "shape": [2, 3, 4, 5], "data_type": "float32",
             "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 1, 2, 2]}},
             "fill_value": null, "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]
         }"#;
@@ -352,7 +353,7 @@ fn parses_string_coordinate_dtypes_and_refuses_bare_object() {
     assert!(matches!(bad_obj, ZarrError::UnsupportedSampleType(_)), "{bad_obj}");
 
     let v3_str = ArrayMeta::from_v3(
-        br#"{"zarr_format":3,"shape":[3],"data_type":"string","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[3]}},"codecs":[{"name":"vlen-utf8"}]}"#,
+        br#"{"zarr_format":3,"node_type":"array","shape":[3],"data_type":"string","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[3]}},"fill_value":"","codecs":[{"name":"vlen-utf8"}]}"#,
     )
     .unwrap();
     assert_eq!(v3_str.string_dtype, Some(StringDtype::VlenUtf8));
@@ -371,12 +372,12 @@ fn an_unreadable_dtype_is_refused_by_name() {
         assert_eq!(m.endianness, want_endian);
     }
     let v3_c64 = ArrayMeta::from_v3(
-        br#"{"zarr_format":3,"shape":[2,2],"data_type":"complex64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":[]}"#,
+        br#"{"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"complex64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"fill_value":[0.0,0.0],"codecs":[]}"#,
     )
     .unwrap();
     assert_eq!(v3_c64.dtype, SampleType::CFloat32);
     let v3_c128 = ArrayMeta::from_v3(
-        br#"{"zarr_format":3,"shape":[2,2],"data_type":"complex128","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":[]}"#,
+        br#"{"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"complex128","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"fill_value":[0.0,0.0],"codecs":[]}"#,
     )
     .unwrap();
     assert_eq!(v3_c128.dtype, SampleType::CFloat64);

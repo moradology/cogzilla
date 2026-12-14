@@ -4,7 +4,6 @@ use cogzilla_zarr::{ArrayMeta, SelDimSpec, SelMethod, ShardingConfig, resolve_se
 use serde_json::json;
 
 #[test]
-#[ignore = "tracks #2842: Zarr v3 non-empty storage_transformers are silently ignored"]
 fn v3_non_empty_storage_transformers_rejected_2842() {
     let meta_json = json!({
         "zarr_format": 3,
@@ -24,7 +23,6 @@ fn v3_non_empty_storage_transformers_rejected_2842() {
 }
 
 #[test]
-#[ignore = "tracks #2842: Zarr v3 omits mandatory fill_value validation"]
 fn v3_missing_fill_value_rejected_2842() {
     let meta_json = json!({
         "zarr_format": 3,
@@ -42,7 +40,6 @@ fn v3_missing_fill_value_rejected_2842() {
 }
 
 #[test]
-#[ignore = "tracks #2842: ShardingConfig::from_meta accepts empty index_codecs (missing bytes codec)"]
 fn sharding_index_codecs_requires_bytes_codec_2842() {
     let meta_json = json!({
         "zarr_format": 3,
