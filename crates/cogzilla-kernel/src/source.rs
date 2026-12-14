@@ -1,4 +1,84 @@
-use cogzilla_codec::DecodedBand;
+use cogzilla_codec::{BandData, DecodedBand};
+
+#[inline(always)]
+fn is_wide(data: &BandData) -> bool {
+    matches!(
+        data,
+        BandData::F64(_)
+            | BandData::I64 { .. }
+            | BandData::U64 { .. }
+            | BandData::ComplexF64 { .. }
+    )
+}
+
+// Test integer overrides before even converting to f64. Without scaling, cast
+// directly to the destination to avoid double rounding at f32 midpoints.
+#[inline(always)]
+fn native_sample<F: CopyFloat>(
+    data: &BandData,
+    idx: usize,
+    nd: Option<f64>,
+    scale: Option<(f64, f64)>,
+) -> F {
+    let v = match data {
+        BandData::I64 { .. } => {
+            let Some(v) = data.get_i64(idx) else {
+                return F::NAN;
+            };
+            if nd.and_then(cogzilla_raster::exact_i64_from_f64) == Some(v) {
+                return F::NAN;
+            }
+            if scale.is_none() {
+                return F::from_i64(v);
+            }
+            v as f64
+        }
+        BandData::U64 { .. } => {
+            let Some(v) = data.get_u64(idx) else {
+                return F::NAN;
+            };
+            if nd.and_then(cogzilla_raster::exact_u64_from_f64) == Some(v) {
+                return F::NAN;
+            }
+            if scale.is_none() {
+                return F::from_u64(v);
+            }
+            v as f64
+        }
+        _ => {
+            let v = data.get_f64(idx);
+            if nd == Some(v) {
+                return F::NAN;
+            }
+            v
+        }
+    };
+    F::from_f64(apply_float_transform(v, None, scale, false))
+}
+
+#[inline(always)]
+pub(crate) fn transform_wide(v: f64, nd: Option<f64>, scale: Option<(f64, f64)>) -> f32 {
+    apply_float_transform(v, nd, scale, false) as f32
+}
+
+#[inline(always)]
+pub(crate) fn sample_at(
+    data: &BandData,
+    idx: usize,
+    nd: Option<f64>,
+    scale: Option<(f64, f64)>,
+) -> f32 {
+    if is_wide(data) {
+        native_sample(data, idx, nd, scale)
+    } else {
+        apply_float_transform(
+            data.get_f32(idx),
+            nd,
+            scale.map(|(s, o)| (s as f32, o as f32)),
+            false,
+        )
+    }
+}
 
 /// Validation error returned by [`BandSource::try_new`] when a block grid or
 /// [`DecodedBand`] violates the layout invariants required for sound unchecked sampling.
@@ -321,6 +401,10 @@ impl<'a> BandSource<'a> {
             let limit = f64::from(f32::MAX) / 16.0;
             self.clean_interpolation = self.no_nodata()
                 && self.blocks.iter().flatten().all(|b| {
+                    // Wide samples must be scaled before narrowing each tap.
+                    if is_wide(&b.data) {
+                        return false;
+                    }
                     let (lo, hi) = (f64::from(b.stats.min), f64::from(b.stats.max));
                     let (sc, off) = (f64::from(sc), f64::from(off));
                     let peak = lo.abs().max(hi.abs());
@@ -439,6 +523,11 @@ impl<'a> BandSource<'a> {
     /// `dataset_mask()` semantics for multi-band RGB imagery). Returns `0.0` when no
     /// scalar nodata value is present.
     pub fn nodata_fill(&self) -> f32 {
+        if let Some(nd) = self.nodata_override
+            && self.blocks.iter().flatten().any(|b| is_wide(&b.data))
+        {
+            return apply_float_transform(nd, None, self.scale_offset, false) as f32;
+        }
         let raw = self.nodata_override.map(|nd| nd as f32).or_else(|| {
             self.blocks.iter().flatten().find_map(|b| match b.data {
                 cogzilla_codec::BandData::U8 {
@@ -566,6 +655,16 @@ impl<'a> BandSource<'a> {
         let Some((_, blk, pidx)) = self.resolve_inbounds(col, row) else {
             return (f32::NAN, f32::NAN);
         };
+        if matches!(blk.data, BandData::I64 { .. } | BandData::U64 { .. })
+            && self.scale_offset.is_none()
+        {
+            let re: f32 = native_sample(&blk.data, pidx, self.nodata_override, None);
+            return (re, if re.is_nan() { f32::NAN } else { 0.0 });
+        }
+        if is_wide(&blk.data) {
+            let (re, im) = self.complex_at(&blk.data, pidx);
+            return (re as f32, im as f32);
+        }
         let (re, im) = blk.data.get_complex_f32(pidx);
         if !re.is_finite() || !im.is_finite() {
             return (f32::NAN, f32::NAN);
@@ -588,12 +687,21 @@ impl<'a> BandSource<'a> {
         let Some((blk, pidx)) = self.resolve_checked(col, row) else {
             return (f64::NAN, f64::NAN);
         };
-        let (re, im) = blk.data.get_complex_f64(pidx);
+        self.complex_at(&blk.data, pidx)
+    }
+
+    #[inline]
+    fn complex_at(&self, data: &BandData, pidx: usize) -> (f64, f64) {
+        let (re, im) = if data.is_complex() {
+            data.get_complex_f64(pidx)
+        } else {
+            (native_sample(data, pidx, self.nodata_override, None), 0.0)
+        };
         if !re.is_finite() || !im.is_finite() {
             return (f64::NAN, f64::NAN);
         }
-        if let Some(nd) = self.nodata_override
-            && !nd.is_nan()
+        if data.is_complex()
+            && let Some(nd) = self.nodata_override
             && re == nd
             && (im == 0.0 || im == nd)
         {
@@ -608,20 +716,16 @@ impl<'a> BandSource<'a> {
     /// Sample source pixel `(col, row)` guaranteed in `[0..ifd_w, 0..ifd_h]`.
     #[inline(always)]
     pub fn sample_inbounds(&self, col: u32, row: u32) -> f32 {
-        let v = self.raw_inbounds(col, row);
-        if let Some(nd) = self.nodata_override
-            && f64::from(v) == nd
-        {
+        if self.nodata_override.is_none() && self.scale_offset.is_none() {
+            return self.raw_inbounds(col, row);
+        }
+        let Some((_, blk, pidx)) = self.resolve_inbounds(col, row) else {
             return f32::NAN;
-        }
-        if let Some((sc, off)) = self.scale_offset()
-            && !v.is_nan()
-        {
-            return v * sc + off;
-        }
-        v
+        };
+        sample_at(&blk.data, pidx, self.nodata_override, self.scale_offset)
     }
 
+    // Raw reads intentionally skip both override and scale for untransformed taps.
     #[inline(always)]
     fn raw_inbounds(&self, col: u32, row: u32) -> f32 {
         let Some((_, blk, pidx)) = self.resolve_inbounds(col, row) else {
@@ -638,21 +742,7 @@ impl<'a> BandSource<'a> {
         let Some((blk, pidx)) = self.resolve_checked(col, row) else {
             return f64::NAN;
         };
-        // SAFETY: `resolve_checked` checks `ly < blk.height && lx < blk.width`, and
-        // `BandSource::try_new` guarantees `pidx < blk.data.len()`.
-        let v = unsafe { blk.data.get_f64_unchecked(pidx) };
-        if let Some(nd) = self.nodata_override
-            && !nd.is_nan()
-            && v == nd
-        {
-            return f64::NAN;
-        }
-        if let Some((sc, off)) = self.scale_offset
-            && !v.is_nan()
-        {
-            return v * sc + off;
-        }
-        v
+        native_sample(&blk.data, pidx, self.nodata_override, self.scale_offset)
     }
 
     /// Exact `i64` bounds-checked pixel read for `BandData::I64` (`None` if out of bounds,
@@ -1247,21 +1337,12 @@ impl<'a> BandSource<'a> {
                         }
                         _ => {
                             for (k, d) in dst[..valid].iter_mut().enumerate() {
-                                // SAFETY: `BandSource::try_new` enforces that `b.data` has at least
-                                // `(b.height - 1) * tile_w + b.width` accessible samples. Here
-                                // `ly < b.height` and `lx + k < b.width`, so `base + k < required <= b.data.len()`.
-                                let mut v = unsafe { b.data.get_f32_unchecked(base + k) };
-                                if let Some(nd) = self.nodata_override
-                                    && f64::from(v) == nd
-                                {
-                                    v = f32::NAN;
-                                }
-                                if let Some((sc, off)) = self.scale_offset()
-                                    && !v.is_nan()
-                                {
-                                    v = v * sc + off;
-                                }
-                                *d = v;
+                                *d = sample_at(
+                                    &b.data,
+                                    base + k,
+                                    self.nodata_override,
+                                    self.scale_offset,
+                                );
                             }
                         }
                     }
@@ -1410,12 +1491,9 @@ trait CopyFloat: Copy + From<u8> + From<u16> {
     fn to_f64(self) -> f64;
     fn scale_add(self, sc: Self, off: Self) -> Self;
     fn get_band(data: &cogzilla_codec::BandData, idx: usize) -> Self;
-    fn transform_from_f64(
-        v64: f64,
-        nd_ovr: Option<f64>,
-        scale_offset: Option<(Self, Self)>,
-        reject_non_finite: bool,
-    ) -> Self;
+    fn from_f64(v: f64) -> Self;
+    fn from_i64(v: i64) -> Self;
+    fn from_u64(v: u64) -> Self;
     fn copy_f32_rect(
         sdata: &[f32],
         g: RectCopyGeom,
@@ -1509,23 +1587,16 @@ impl CopyFloat for f32 {
     }
 
     #[inline(always)]
-    fn transform_from_f64(
-        v64: f64,
-        nd_ovr: Option<f64>,
-        scale_offset: Option<(f32, f32)>,
-        reject_non_finite: bool,
-    ) -> f32 {
-        if (reject_non_finite && !v64.is_finite()) || nd_ovr == Some(v64) {
-            return f32::NAN;
-        }
-        let v = v64 as f32;
-        if reject_non_finite && !v.is_finite() {
-            return f32::NAN;
-        }
-        match scale_offset {
-            Some((sc, off)) if !v.is_nan() => v * sc + off,
-            _ => v,
-        }
+    fn from_f64(v: f64) -> Self {
+        v as f32
+    }
+    #[inline(always)]
+    fn from_i64(v: i64) -> Self {
+        v as f32
+    }
+    #[inline(always)]
+    fn from_u64(v: u64) -> Self {
+        v as f32
     }
 
     #[inline(always)]
@@ -1549,11 +1620,17 @@ impl CopyFloat for f32 {
         scale_offset: Option<(f32, f32)>,
         reject_non_finite: bool,
     ) {
+        let scale = scale_offset.map(|(s, o)| (f64::from(s), f64::from(o)));
         for dy in 0..g.copy_h {
             let srow = &sdata[(g.ly0 + dy) * g.src_stride + g.lx0..][..g.copy_w];
             let drow = &mut dst[(g.dst_y0 + dy) * g.dst_stride + g.dst_x0..][..g.copy_w];
             for (d, &v64) in drow.iter_mut().zip(srow) {
-                *d = Self::transform_from_f64(v64, nd_ovr, scale_offset, reject_non_finite);
+                let value = apply_float_transform(v64, nd_ovr, scale, reject_non_finite) as f32;
+                *d = if reject_non_finite && !value.is_finite() {
+                    f32::NAN
+                } else {
+                    value
+                };
             }
         }
     }
@@ -1590,13 +1667,16 @@ impl CopyFloat for f64 {
     }
 
     #[inline(always)]
-    fn transform_from_f64(
-        v64: f64,
-        nd_ovr: Option<f64>,
-        scale_offset: Option<(f64, f64)>,
-        reject_non_finite: bool,
-    ) -> f64 {
-        apply_float_transform(v64, nd_ovr, scale_offset, reject_non_finite)
+    fn from_f64(v: f64) -> Self {
+        v
+    }
+    #[inline(always)]
+    fn from_i64(v: i64) -> Self {
+        v as f64
+    }
+    #[inline(always)]
+    fn from_u64(v: u64) -> Self {
+        v as f64
     }
 
     #[inline(always)]
@@ -1716,17 +1796,18 @@ fn copy_band_data_rect<F: CopyFloat>(
         BandData::F64(sdata) => {
             F::copy_f64_rect(sdata, g, dst, nd_ovr, scale_offset, reject_non_finite)
         }
-        BandData::I64 { .. } | BandData::U64 { .. } => {
+        BandData::I64 { .. } | BandData::U64 { .. } | BandData::ComplexF64 { .. } => {
+            let scale = scale_offset.map(|(s, o)| (s.to_f64(), o.to_f64()));
             for dy in 0..g.copy_h {
                 let s0 = (g.ly0 + dy) * g.src_stride + g.lx0;
                 let drow = &mut dst[(g.dst_y0 + dy) * g.dst_stride + g.dst_x0..][..g.copy_w];
                 for (dx, d) in drow.iter_mut().enumerate() {
-                    *d = F::transform_from_f64(
-                        data.get_f64(s0 + dx),
-                        nd_ovr,
-                        scale_offset,
-                        reject_non_finite,
-                    );
+                    let value: F = native_sample(data, s0 + dx, nd_ovr, scale);
+                    *d = if reject_non_finite && !value.is_finite() {
+                        F::NAN
+                    } else {
+                        value
+                    };
                 }
             }
         }
@@ -1766,7 +1847,7 @@ fn copy_band_data_rect<F: CopyFloat>(
                 }
             }
         }
-        BandData::ComplexF32 { .. } | BandData::ComplexF64 { .. } => {
+        BandData::ComplexF32 { .. } => {
             for dy in 0..g.copy_h {
                 let s0 = (g.ly0 + dy) * g.src_stride + g.lx0;
                 let drow = &mut dst[(g.dst_y0 + dy) * g.dst_stride + g.dst_x0..][..g.copy_w];
