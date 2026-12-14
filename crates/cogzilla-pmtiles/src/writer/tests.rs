@@ -32,8 +32,10 @@ fn build_rejects_empty_stored_payload() {
     let mut b = PmTilesBuilder::new(TileType::Mvt)
         .with_tile_compression(Compression::None)
         .with_metadata(mvt_meta.clone());
-    b.add_tile(0, 0, 0, vec![]).unwrap();
-    assert!(matches!(b.build(), Err(PmTilesError::InvalidDirectory(_))));
+    assert!(matches!(
+        b.add_tile(0, 0, 0, vec![]),
+        Err(PmTilesError::InvalidDirectory(_))
+    ));
 
     let mut b = PmTilesBuilder::new(TileType::Mvt)
         .with_tile_compression(Compression::Gzip)
@@ -421,4 +423,25 @@ fn writers_reject_non_object_metadata_and_invalid_mvt_vector_layers() {
         w.add_tile(0, &[0x1a, 0x00]).unwrap();
         assert!(matches!(w.finish(), Err(PmTilesError::InvalidMetadata(_))));
     }
+}
+
+#[test]
+fn empty_tile_is_rejected_at_add_tile_and_does_not_lose_archive() {
+    let spill = std::io::Cursor::new(Vec::new());
+    let mut w = PmTilesStreamWriter::new(Vec::new(), spill, TileType::Png)
+        .with_tile_compression(Compression::None)
+        .unwrap();
+    for id in 0..10u64 {
+        if id == 5 {
+            assert!(matches!(
+                w.add_tile(id, &[]),
+                Err(PmTilesError::InvalidDirectory(_))
+            ));
+        } else {
+            w.add_tile(id, &[id as u8 + 1, 9]).unwrap();
+        }
+    }
+    let (out, hdr) = w.finish().unwrap();
+    assert!(!out.is_empty());
+    assert_eq!(hdr.addressed_tiles_count, 9);
 }

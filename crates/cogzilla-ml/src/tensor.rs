@@ -678,12 +678,11 @@ fn parse_pax_records(
         let rec_len: usize = len_str
             .parse()
             .map_err(|_| TensorError::InvalidTar(format!("invalid PAX length {len_str:?}")))?;
-        if rec_len < sp + 2 || pos + rec_len > payload.len() {
-            return Err(TensorError::InvalidTar(
-                "PAX record length out of bounds".into(),
-            ));
-        }
-        let kv = &payload[pos + sp + 1..pos + rec_len];
+        let end = pos
+            .checked_add(rec_len)
+            .filter(|&e| rec_len >= sp + 2 && e <= payload.len())
+            .ok_or_else(|| TensorError::InvalidTar("PAX record length out of bounds".into()))?;
+        let kv = &payload[pos + sp + 1..end];
         let kv = kv.strip_suffix(b"\n").unwrap_or(kv);
         let kv_str = std::str::from_utf8(kv)
             .map_err(|_| TensorError::InvalidTar("non-UTF-8 PAX key=value".into()))?;

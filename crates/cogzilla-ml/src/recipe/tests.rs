@@ -551,3 +551,14 @@ fn validate_recipe_reserves_mask_and_rejects_duplicate_modality_names() {
         recipe(&["image", "dem", "masks"], labels).unwrap();
     }
 }
+
+#[test]
+fn toml_unicode_escape_mid_utf8_char_is_a_parse_error_not_a_panic() {
+    for src in [
+        "uri = \"\\u123é\"\n",
+        "uri = \"\\U1234567é\"\n",
+        "uri = \"\\u12é4\"\n",
+    ] {
+        assert!(parse_simple_toml_recipe(src).is_err(), "src: {src}");
+    }
+}

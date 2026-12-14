@@ -21,6 +21,20 @@ use crate::metadata::{MAX_METADATA_BYTES, validate_archive_metadata};
 
 const MAX_ROOT_BYTES: usize = 16_384 - PMTILES_HEADER_LEN;
 
+fn empty_tile_error() -> PmTilesError {
+    PmTilesError::InvalidDirectory(
+        "empty (0-byte) tile payloads cannot be stored: PMTiles directory entries require a positive length".into(),
+    )
+}
+
+/// An empty raw payload stores as 0 bytes only without tile compression.
+fn reject_empty_stored_tile(raw_len: usize, comp: Compression) -> Result<(), PmTilesError> {
+    if raw_len == 0 && comp == Compression::None {
+        return Err(empty_tile_error());
+    }
+    Ok(())
+}
+
 /// Builder assembling a clustered PMTiles v3 binary archive in memory.
 #[derive(Debug)]
 pub struct PmTilesBuilder {
@@ -76,6 +90,7 @@ impl PmTilesBuilder {
     /// (automatically wrapped with `tile_compression` if non-`None`).
     pub fn add_tile(&mut self, z: u8, x: u32, y: u32, data: Vec<u8>) -> Result<(), PmTilesError> {
         let tile_id = zxy_to_tile_id(z, x, y)?;
+        reject_empty_stored_tile(data.len(), self.tile_compression)?;
         self.tiles.push((tile_id, data, z, x, y));
         Ok(())
     }
@@ -400,6 +415,9 @@ impl<W: Write, T: Read + Write + Seek> PmTilesStreamWriter<W, T> {
             )));
         }
         let stored = compress_pmtiles_bytes(data, self.tile_compression)?;
+        if stored.is_empty() {
+            return Err(empty_tile_error());
+        }
         let length = u32::try_from(stored.len()).map_err(|_| PmTilesError::SizeCapExceeded {
             limit: u32::MAX as usize,
             actual: stored.len(),
