@@ -27,6 +27,12 @@ allow = [
 ]
 confidence-threshold = 0.8
 
+[[licenses.exceptions]]
+# cmaps embeds third-party colormap tables (Matplotlib PSF-2.0, Yorick, and
+# two CC-BY-SA-3.0 palettes cfastie/schwarzwald); Rust code is MIT. See cmaps/PROVENANCE.md.
+allow = ["PSF-2.0", "CC-BY-SA-3.0", "LicenseRef-Yorick"]
+crate = "cmaps"
+
 [bans]
 # Warn on transitive semver duplicates; internal workspace crates use path-only
 # dependencies without `publish = false`, so `allow-wildcard-paths` does not apply.
@@ -39,17 +45,17 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
-    "ssh://git@github.com/moradology/isoline.git",
-    "ssh://git@github.com/moradology/cmaps.git",
-    "ssh://git@github.com/moradology/rastermath.git",
+    "https://github.com/moradology/isoline.git",
+    "https://github.com/moradology/cmaps.git",
+    "https://github.com/moradology/rastermath.git",
     "https://github.com/moradology/blosc-decode",
-    "ssh://git@github.com/moradology/parqour.git",
-    "ssh://git@github.com/moradology/pure-proj.git",
-    "ssh://git@github.com/moradology/exactcover.git",
-    "ssh://git@github.com/moradology/zarr-virtual.git",
-    "ssh://git@github.com/moradology/cog-header.git",
-    "ssh://git@github.com/moradology/deltiff.git",
-    "ssh://git@github.com/moradology/tifflzw.git",
-    "ssh://git@github.com/moradology/jxlite.git",
-    "ssh://git@github.com/moradology/pnjet.git",
+    "https://github.com/moradology/parqour.git",
+    "https://github.com/moradology/pure-proj.git",
+    "https://github.com/moradology/exactcover.git",
+    "https://github.com/moradology/zarr-virtual.git",
+    "https://github.com/moradology/cog-header.git",
+    "https://github.com/moradology/deltiff.git",
+    "https://github.com/moradology/tifflzw.git",
+    "https://github.com/moradology/jxlite.git",
+    "https://github.com/moradology/pnjet.git",
 ]
