@@ -289,6 +289,58 @@ fn parse_header_bytes(
     })
 }
 
+/// Bounds-checked `raw[pos..pos + len]` for untrusted length prefixes (#2830).
+fn checked_slice<'a>(
+    raw: &'a [u8],
+    pos: usize,
+    len: usize,
+    what: &str,
+) -> Result<&'a [u8], IoError> {
+    pos.checked_add(len)
+        .and_then(|end| raw.get(pos..end))
+        .ok_or_else(|| IoError::InvalidZone(format!("truncated {what}")))
+}
+
+/// Byte offset and length of R-tree nodes `[s, s + count)` (#2830).
+fn rtree_node_request(index_offset: u64, s: u64, count: u64) -> Result<(u64, u32), IoError> {
+    let node = NODE_BYTES as u64;
+    let err = || IoError::InvalidZone("FlatGeobuf R-tree node range overflows".into());
+    let start = s
+        .checked_mul(node)
+        .and_then(|b| index_offset.checked_add(b))
+        .ok_or_else(err)?;
+    let len = count
+        .checked_mul(node)
+        .and_then(|b| u32::try_from(b).ok())
+        .ok_or_else(err)?;
+    start.checked_add(u64::from(len)).ok_or_else(err)?;
+    Ok((start, len))
+}
+
+/// Absolute feature offset `features_offset + rel` (#2830).
+fn feature_abs_offset(features_offset: u64, rel: u64) -> Result<u64, IoError> {
+    features_offset
+        .checked_add(rel)
+        .ok_or_else(|| IoError::InvalidZone("FlatGeobuf feature offset overflows".into()))
+}
+
+/// Join a probed head and a follow-up read into exactly `need` bytes, rejecting
+/// short reads. Allocation is sized from bytes actually read, never from the
+/// untrusted length prefix (#2830).
+fn assemble_tail_feature(head: &[u8], rest: &[u8], need: u64) -> Result<Bytes, IoError> {
+    let have = head.len() as u64 + rest.len() as u64;
+    if have < need {
+        return Err(IoError::InvalidZone(
+            "truncated trailing FlatGeobuf feature".into(),
+        ));
+    }
+    let mut full = Vec::with_capacity(head.len() + rest.len());
+    full.extend_from_slice(head);
+    full.extend_from_slice(rest);
+    full.truncate(need as usize);
+    Ok(Bytes::from(full))
+}
+
 fn parse_properties(
     raw: &[u8],
     columns: &[ZoneColumn],
@@ -374,9 +426,7 @@ fn parse_properties(
                 let len = u32::from_le_bytes(read_array_at::<4>(raw, pos, "truncated String len")?)
                     as usize;
                 pos += 4;
-                let sbytes = raw
-                    .get(pos..pos + len)
-                    .ok_or_else(|| IoError::InvalidZone("truncated String value".into()))?;
+                let sbytes = checked_slice(raw, pos, len, "String value")?;
                 pos += len;
                 let s = std::str::from_utf8(sbytes)
                     .map_err(|_| IoError::InvalidZone("non-UTF8 String property".into()))?;
@@ -386,9 +436,7 @@ fn parse_properties(
                 let len = u32::from_le_bytes(read_array_at::<4>(raw, pos, "truncated Json len")?)
                     as usize;
                 pos += 4;
-                let sbytes = raw
-                    .get(pos..pos + len)
-                    .ok_or_else(|| IoError::InvalidZone("truncated Json value".into()))?;
+                let sbytes = checked_slice(raw, pos, len, "Json value")?;
                 pos += len;
                 let s = std::str::from_utf8(sbytes)
                     .map_err(|_| IoError::InvalidZone("non-UTF8 Json property".into()))?;
@@ -1063,12 +1111,12 @@ impl<S: ByteStore> FgbZoneSource<S> {
                 for (id, &(s, e)) in intervals.iter().enumerate() {
                     let fetch_e = if is_leaf { e.min(leaves_end).max(s) } else { e };
                     let extra_one = u64::from(is_leaf && fetch_e < leaves_end);
-                    let node_start_byte = self.header.index_offset + s * (NODE_BYTES as u64);
-                    let node_bytes = ((fetch_e - s + extra_one) as usize) * NODE_BYTES;
+                    let (node_start_byte, node_bytes) =
+                        rtree_node_request(self.header.index_offset, s, fetch_e - s + extra_one)?;
                     reqs.push(TileByteReq {
                         slot: id,
                         offset: node_start_byte,
-                        len: node_bytes as u32,
+                        len: node_bytes,
                     });
                 }
 
@@ -1146,11 +1194,15 @@ impl<S: ByteStore> FgbZoneSource<S> {
                             {
                                 continue;
                             }
-                            let abs_start = self.header.features_offset + rel_off;
+                            let abs_start =
+                                feature_abs_offset(self.header.features_offset, rel_off)?;
                             let abs_end = if leaf_idx + 1 < leaves_end {
                                 loaded_nodes
                                     .get(&(leaf_idx + 1))
-                                    .map(|&(_, next_rel)| self.header.features_offset + next_rel)
+                                    .map(|&(_, next_rel)| {
+                                        feature_abs_offset(self.header.features_offset, next_rel)
+                                    })
+                                    .transpose()?
                             } else {
                                 self.header.total_size
                             };
@@ -1350,8 +1402,8 @@ impl<S: ByteStore> FgbFeatureStream<S> {
                 for (i, s) in tail_unknown {
                     let probe_len = 64 * 1024u64;
                     let end_probe = match self.reader.header.total_size {
-                        Some(tot) => tot.min(s + probe_len),
-                        None => s + probe_len,
+                        Some(tot) => tot.min(s.saturating_add(probe_len)),
+                        None => s.saturating_add(probe_len),
                     };
                     let head = self.reader.read_range(s, end_probe).await?;
                     if head.len() < 4 {
@@ -1368,14 +1420,11 @@ impl<S: ByteStore> FgbFeatureStream<S> {
                     if (head.len() as u64) >= need {
                         raw_feats[i] = Some(head.slice(..need as usize));
                     } else {
-                        let rest = self
-                            .reader
-                            .read_range(s + head.len() as u64, s + need)
-                            .await?;
-                        let mut full = Vec::with_capacity(need as usize);
-                        full.extend_from_slice(&head);
-                        full.extend_from_slice(&rest);
-                        raw_feats[i] = Some(Bytes::from(full));
+                        let end = s.checked_add(need).ok_or_else(|| {
+                            IoError::InvalidZone("FlatGeobuf feature end overflows".into())
+                        })?;
+                        let rest = self.reader.read_range(s + head.len() as u64, end).await?;
+                        raw_feats[i] = Some(assemble_tail_feature(&head, &rest, need)?);
                     }
                 }
 
@@ -1759,6 +1808,67 @@ pub mod test_fgb_builder;
 
 #[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
 mod tests;
+
+#[cfg(test)]
+mod overflow_regression_tests {
+    //! Regression tests for #2830: unchecked arithmetic on untrusted FlatGeobuf fields.
+    use super::*;
+
+    #[test]
+    fn checked_slice_rejects_overflowing_and_huge_lengths() {
+        let raw = [0u8; 16];
+        assert!(checked_slice(&raw, 8, usize::MAX, "String value").is_err());
+        assert!(checked_slice(&raw, usize::MAX, 1, "Json value").is_err());
+        assert!(checked_slice(&raw, 4, u32::MAX as usize, "String value").is_err());
+        assert_eq!(checked_slice(&raw, 4, 8, "x").unwrap().len(), 8);
+    }
+
+    #[test]
+    fn rtree_node_request_rejects_overflow() {
+        assert!(rtree_node_request(u64::MAX - 10, 1, 1).is_err());
+        assert!(rtree_node_request(0, u64::MAX / 2, 1).is_err());
+        // Length that does not fit in u32 must be rejected, not truncated.
+        let too_many = (u64::from(u32::MAX) / NODE_BYTES as u64) + 1;
+        assert!(rtree_node_request(0, 0, too_many).is_err());
+        assert!(rtree_node_request(0, 0, u64::MAX).is_err());
+        assert_eq!(
+            rtree_node_request(100, 2, 3).unwrap(),
+            (100 + 2 * NODE_BYTES as u64, 3 * NODE_BYTES as u32)
+        );
+    }
+
+    #[test]
+    fn feature_abs_offset_rejects_overflow() {
+        assert!(feature_abs_offset(u64::MAX, 1).is_err());
+        assert!(feature_abs_offset(1, u64::MAX).is_err());
+        assert_eq!(feature_abs_offset(10, 5).unwrap(), 15);
+    }
+
+    #[test]
+    fn assemble_tail_feature_rejects_short_reads_for_huge_prefix() {
+        // Length prefix claims ~4 GiB; source only delivered a handful of bytes.
+        let head = [0xFFu8, 0xFF, 0xFF, 0xFF, 1, 2];
+        let need = 4 + u64::from(u32::MAX);
+        assert!(assemble_tail_feature(&head, &[3, 4], need).is_err());
+        assert!(assemble_tail_feature(&head, &[], 7).is_err());
+        let ok = assemble_tail_feature(&head, &[3, 4, 5], 8).unwrap();
+        assert_eq!(&ok[..], &[0xFF, 0xFF, 0xFF, 0xFF, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn parse_properties_rejects_huge_string_and_json_prefixes() {
+        for ty in [ColumnType::String, ColumnType::Json] {
+            let cols = vec![ZoneColumn {
+                name: "c".into(),
+                col_type: ty as u8,
+            }];
+            let mut raw = 0u16.to_le_bytes().to_vec();
+            raw.extend_from_slice(&u32::MAX.to_le_bytes());
+            raw.extend_from_slice(b"abc");
+            assert!(parse_properties(&raw, &cols).is_err());
+        }
+    }
+}
 
 #[cfg(test)]
 mod geojson_tests;

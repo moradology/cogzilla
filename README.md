@@ -115,6 +115,26 @@ Point your client at the new base URL. Routes pass 1,462 live differential check
 
 > **Public internet deployment:** Set `COGZILLA_ALLOWED_URL_PREFIXES`. By default the server opens any `url=` it is given, including local paths.
 
+## Standalone crates
+
+The format, codec, and math building blocks under `cogzilla` live in their own repositories. Each is a standalone Rust crate with no GDAL or PROJ dependency, and you can use any of them without the tile server.
+
+| Crate | Layer | What it does |
+| :--- | :--- | :--- |
+| [`pure-proj`](https://github.com/moradology/pure-proj) | Projections | Pure-Rust CRS engine: 4,000+ EPSG codes, WKT/PROJJSON, closed-form projections, geodesics, Helmert shifts, RPC and GCP sensor models |
+| [`cog-header`](https://github.com/moradology/cog-header) | Formats | Sans-IO, codec-free TIFF / BigTIFF / COG header and IFD parser with GeoKeys, GCPs, RPC00B, and GDAL metadata |
+| [`zarr-virtual`](https://github.com/moradology/zarr-virtual) | Formats | Sans-IO, read-only Icechunk v1/v2 and Kerchunk v1 virtual Zarr stores |
+| [`parqour`](https://github.com/moradology/parqour) | Formats | Minimal sans-IO ranged Apache Parquet reader with GeoParquet bbox pruning; no arrow/parquet/thrift |
+| [`tifflzw`](https://github.com/moradology/tifflzw) | Codecs | Fast, zero-dependency TIFF LZW decoder hardened against hostile input |
+| [`deltiff`](https://github.com/moradology/deltiff) | Codecs | SIMD TIFF Predictor 2/3 (horizontal and floating-point differencing) plus byte-plane shuffle/unshuffle |
+| [`blosc-decode`](https://github.com/moradology/blosc-decode) | Codecs | Safe Blosc 1.x decoder (blosclz, lz4, zlib, zstd) with shuffle/bitshuffle |
+| [`jxlite`](https://github.com/moradology/jxlite) | Codecs | Zero-dependency JPEG XL Modular lossless and near-lossless encoder |
+| [`pnjet`](https://github.com/moradology/pnjet) | Codecs | Fast, bounded PNG encoder/decoder with SIMD row filtering and libdeflater/zlib-rs backends |
+| [`rastermath`](https://github.com/moradology/rastermath) | Rendering | Band-math expression parser, SIMD bytecode VM, focal ops, and a stable opcode IR for GPU backends |
+| [`cmaps`](https://github.com/moradology/cmaps) | Rendering | 211 built-in colormaps, precomputed 256-entry RGBA LUTs, and rio-color style color formulas |
+| [`isoline`](https://github.com/moradology/isoline) | Vector | Watertight marching-squares contours, nested isobands, GDAL-style polygonize, and direct MVT encoding |
+| [`exactcover`](https://github.com/moradology/exactcover) | Vector | Exact (exactextract-style) sub-pixel polygon coverage, authalic area weighting, zonal stats, and rasterization |
+
 ## Documentation
 
 | | |
