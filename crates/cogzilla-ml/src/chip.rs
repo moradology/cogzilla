@@ -3,7 +3,7 @@
 //! zero-disk WebDataset `.tar` streaming to `stdout`.
 
 use cogzilla_tiler::hash::{FNV1A64_OFFSET_BASIS, fnv1a64_update};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -747,6 +747,46 @@ pub(crate) fn validate_modality_names<'a>(
     Ok(())
 }
 
+/// Reject manifests where one patch's outputs would overwrite another's. Patch `a` writes
+/// the stems `a` (sidecar), `a.<modality>` and `a.mask`; any stem produced by two patches
+/// (compared case-insensitively, for case-insensitive filesystems) is a collision. This
+/// covers repeated IDs, `a` vs `a.mask`, and indirect clashes such as `a` + modality `b.c`
+/// vs `a.b` + modality `c`.
+fn reject_output_name_collisions(
+    patches: &[ManifestPatch],
+    recipe: &DatasetRecipe,
+) -> Result<(), MlError> {
+    let suffixes: Vec<&str> = recipe
+        .modalities
+        .iter()
+        .map(|m| m.name.as_str())
+        .chain(recipe.labels.is_some().then_some(LABEL_SUFFIX))
+        .collect();
+    let mut owners: HashMap<String, &str> = HashMap::new();
+    for p in patches {
+        let pid = p.patch_id.as_str();
+        let stems = std::iter::once(pid.to_lowercase())
+            .chain(suffixes.iter().map(|s| format!("{pid}.{s}").to_lowercase()));
+        for stem in stems {
+            if let Some(other) = owners.insert(stem.clone(), pid) {
+                return Err(MlError::InvalidArgument(
+                    if other.to_lowercase() == pid.to_lowercase() {
+                        format!(
+                            "duplicate patch_id {pid:?}: patch IDs must be unique (case-insensitive)"
+                        )
+                    } else {
+                        format!(
+                            "patch_id {pid:?} and {other:?} both produce output {stem:?} \
+                         (case-insensitive)"
+                        )
+                    },
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Write a single [`EvaluatedPatch`] into a [`TarWriter`] as WebDataset entries.
 pub fn write_patch_to_tar<W: Write>(
     tw: &mut TarWriter<W>,
@@ -976,6 +1016,7 @@ impl<S: CogBlockStore + ByteStore + Clone + 'static> ChipRuntime<S> {
         cfg: &ChipConfig,
     ) -> Result<(Self, Vec<ManifestPatch>), MlError> {
         validate_modality_names(cfg.recipe.modalities.iter().map(|m| m.name.as_str()))?;
+        reject_output_name_collisions(patches, &cfg.recipe)?;
         let ordered =
             select_and_order_patches(patches, cfg.seed, cfg.shuffle, cfg.shard.as_deref())?;
         for p in &ordered {
@@ -992,10 +1033,13 @@ impl<S: CogBlockStore + ByteStore + Clone + 'static> ChipRuntime<S> {
         Ok((rt, ordered))
     }
 
+    /// Evaluate `patches` in order, keeping up to `lookahead` results queued but never more
+    /// than `concurrency` evaluations in flight.
     fn eval_stream(
         &self,
         patches: Vec<ManifestPatch>,
-        buffered: usize,
+        lookahead: usize,
+        concurrency: usize,
     ) -> impl futures_util::Stream<Item = (String, Result<Option<EvaluatedPatch>, MlError>)> {
         let ctx_s = self.ctx.clone();
         let zc_s = self.zarr_caches.clone();
@@ -1003,13 +1047,12 @@ impl<S: CogBlockStore + ByteStore + Clone + 'static> ChipRuntime<S> {
         let rec_s = self.recipe.clone();
         let lbl_s = self.loaded_labels.clone();
         let min_valid = self.min_valid;
-        stream::iter(patches.into_iter().map(move |patch| {
+        bounded_ordered(patches, lookahead, concurrency, move |patch| {
             let ctx_c = ctx_s.clone();
             let zc = zc_s.clone();
             let mc = mc_s.clone();
             let rec_c = rec_s.clone();
             let lbl_c = lbl_s.clone();
-            let pid = patch.patch_id.clone();
             async move {
                 let res = evaluate_patch_inner(
                     ctx_c,
@@ -1021,11 +1064,38 @@ impl<S: CogBlockStore + ByteStore + Clone + 'static> ChipRuntime<S> {
                     min_valid,
                 )
                 .await;
-                (pid, res)
+                (patch.patch_id, res)
             }
-        }))
-        .buffered(buffered)
+        })
     }
+}
+
+/// Map `items` through `f` in order, polling at most `lookahead` futures at once and letting
+/// at most `concurrency` of them run their body concurrently. `lookahead` alone sets the
+/// queue depth, so a small prefetch is never widened by a larger concurrency.
+fn bounded_ordered<T, F, Fut>(
+    items: Vec<T>,
+    lookahead: usize,
+    concurrency: usize,
+    f: F,
+) -> impl futures_util::Stream<Item = Fut::Output>
+where
+    F: Fn(T) -> Fut,
+    Fut: std::future::Future,
+{
+    let permits = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
+    stream::iter(items.into_iter().map(move |item| {
+        let permits = permits.clone();
+        let fut = f(item);
+        async move {
+            let _permit = permits
+                .acquire_owned()
+                .await
+                .expect("semaphore never closed");
+            fut.await
+        }
+    }))
+    .buffered(lookahead.max(1))
 }
 
 fn handle_patch_error(
@@ -1185,7 +1255,7 @@ where
                 let mut failed_ids: Vec<String> = Vec::new();
                 let mut newly_emitted_in_shard = 0usize;
 
-                let mut st = rt.eval_stream(pending, concurrency);
+                let mut st = rt.eval_stream(pending, concurrency, concurrency);
 
                 while let Some((patch_id, res)) = st.next().await {
                     summary.patches_processed += 1;
@@ -1264,7 +1334,7 @@ where
 
             // Stream directory outputs incrementally so peak RAM stays O(concurrency) instead of
             // buffering every pending patch in memory.
-            let mut st = rt.eval_stream(todo, concurrency);
+            let mut st = rt.eval_stream(todo, concurrency, concurrency);
 
             while let Some((patch_id, res)) = st.next().await {
                 summary.patches_processed += 1;
@@ -1504,13 +1574,14 @@ where
     W: Write,
 {
     let (rt, ordered) = ChipRuntime::prepare(store, patches, cfg).await?;
-    let prefetch = cfg.prefetch.max(1).min(cfg.concurrency.max(1) * 4);
+    let concurrency = cfg.concurrency.max(1);
+    let prefetch = cfg.prefetch.max(1).min(concurrency * 4);
 
     let mut tw = TarWriter::new(writer);
     let mut summary = ChipSummary::default();
 
     // Bounded ordered lookahead stream preserves deterministic patch order while overlapping fetches.
-    let mut st = rt.eval_stream(ordered, prefetch);
+    let mut st = rt.eval_stream(ordered, prefetch, concurrency);
 
     while let Some((patch_id, res)) = st.next().await {
         summary.patches_processed += 1;
