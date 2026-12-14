@@ -134,26 +134,26 @@ needless_range_loop = "allow"
 
 [workspace.dependencies]
 # Extracted external crates (moradology/*).
-isoline = { version = "0.1", git = "https://github.com/moradology/isoline.git", rev = "6c6df4084968c2781e323273b786a0d9d13a57ad" }
-cmaps = { version = "0.1", git = "https://github.com/moradology/cmaps.git", rev = "d37a094cf23fd08bfd62c00368ad96c8dc0e9216" }
-zarr-virtual = { version = "0.1", git = "https://github.com/moradology/zarr-virtual.git", rev = "6cc8aeda6411ead9b80bad6a9253a4e26153c5b2" }
-cog-header = { version = "0.2", git = "https://github.com/moradology/cog-header.git", rev = "b243e8b6c0fd1eeaac17eca7cf5c935fddc455ba" }
-deltiff = { version = "0.1", git = "https://github.com/moradology/deltiff.git", rev = "9a02cd9bc7fdf9e76ccbccedc331ff80be17cf01" }
-tifflzw = { version = "0.1", git = "https://github.com/moradology/tifflzw.git", rev = "43260fb10a5c304a9259986eb05949ea1aee9219" }
-jxlite = { version = "0.1", git = "https://github.com/moradology/jxlite.git", rev = "7008665ef44058956dba5a335b7f9cf11c47d6a8" }
-pnjet = { version = "0.1", git = "https://github.com/moradology/pnjet.git", rev = "c62dde83d3b018d2ac7e1282a27b8deb2c220e8a", default-features = false }
-pure-proj = { version = "0.1", git = "https://github.com/moradology/pure-proj.git", rev = "4497613498048ed65542d8e87c6b8580b9129b0c" }
-pure-proj-core = { version = "0.1", git = "https://github.com/moradology/pure-proj.git", rev = "4497613498048ed65542d8e87c6b8580b9129b0c", features = ["std"] }
-pure-proj-sensor = { version = "0.1", git = "https://github.com/moradology/pure-proj.git", rev = "4497613498048ed65542d8e87c6b8580b9129b0c", features = ["std"] }
-exactcover = { version = "0.1", git = "https://github.com/moradology/exactcover.git", rev = "277f2ead60b7aa8ea3bc28e416b4d26dbde3ed23", default-features = false }
-rastermath = { version = "0.1", git = "https://github.com/moradology/rastermath.git", rev = "fdb009908eb97d69bd05f9d3c503fe2f90078841" }
+isoline = "0.1"
+cmaps = { version = "0.1", git = "https://github.com/moradology/cmaps.git", rev = "ffb2f4f38dcd0a314543cb86b911cfa7707311ed" }
+zarr-virtual = "0.1"
+cog-header = { version = "0.2", git = "https://github.com/moradology/cog-header.git", rev = "6fb5436bf3f14e8cd9372446b607a5a3f1a1a350" }
+deltiff = { version = "0.1", git = "https://github.com/moradology/deltiff.git", rev = "f7c58c70050c0c01ee669ede3d058ad4ef1683f1" }
+tifflzw = { version = "0.1", git = "https://github.com/moradology/tifflzw.git", rev = "d43f48423ab813e4e52397418e66e19852317983" }
+jxlite = { version = "0.1", git = "https://github.com/moradology/jxlite.git", rev = "5d365be3ecd94bf7c78e975e0685959a4e4a2a19" }
+pnjet = { version = "0.1", git = "https://github.com/moradology/pnjet.git", rev = "c51e94a634999dcb798693df5b4c3639752c8687", default-features = false }
+pure-proj = { version = "0.1", git = "https://github.com/moradology/pure-proj.git", rev = "af7118b53705704644aced741b52bebc7c37722c" }
+pure-proj-core = { version = "0.1", git = "https://github.com/moradology/pure-proj.git", rev = "af7118b53705704644aced741b52bebc7c37722c", features = ["std"] }
+pure-proj-sensor = { version = "0.1", git = "https://github.com/moradology/pure-proj.git", rev = "af7118b53705704644aced741b52bebc7c37722c", features = ["std"] }
+exactcover = { version = "0.1", git = "https://github.com/moradology/exactcover.git", rev = "1ae35ce82d93a13a61bb82fb3e33560dab75108f", default-features = false }
+rastermath = "0.1"
 # Internal publishable workspace crates (lockstep version with [workspace.package]).
 # Crates with default features set `default-features = false` here so members can
 # opt into minimal/WASM feature sets cleanly under Rust 1.88 workspace inheritance
 # (members wanting defaults pass `default-features = true`).
 cogzilla-rt = { version = "0.15.0", path = "crates/cogzilla-rt" }
 cogzilla-raster = { version = "0.15.0", path = "crates/cogzilla-raster" }
-blosc-decode = { version = "0.1", git = "https://github.com/moradology/blosc-decode", rev = "4aafdf6d97aebee3b665d9a90696f8f41db3e91b" }
+blosc-decode = "0.1"
 cogzilla-codec = { version = "0.15.0", path = "crates/cogzilla-codec", default-features = false }
 cogzilla-proj = { version = "0.15.0", path = "crates/cogzilla-proj" }
 cogzilla-tiff = { version = "0.15.0", path = "crates/cogzilla-tiff", default-features = false }
@@ -161,7 +161,7 @@ cogzilla-tms = { version = "0.15.0", path = "crates/cogzilla-tms" }
 cogzilla-kernel = { version = "0.15.0", path = "crates/cogzilla-kernel", default-features = false }
 cogzilla-gpu = { version = "0.15.0", path = "crates/cogzilla-gpu" }
 cogzilla-io = { version = "0.15.0", path = "crates/cogzilla-io", default-features = false }
-parqour = { version = "0.1", git = "https://github.com/moradology/parqour.git", rev = "8eeddde7c708e89ba34428778510554065b83d53", default-features = false, features = ["snappy", "gzip", "zstd", "geoparquet"] }
+parqour = { version = "0.1", git = "https://github.com/moradology/parqour.git", rev = "eb0465559a298b7a232de5f44b2e6e9c3f300c64", default-features = false, features = ["snappy", "gzip", "zstd", "geoparquet"] }
 cogzilla-zarr = { version = "0.15.0", path = "crates/cogzilla-zarr", default-features = false }
 cogzilla-zonal = { version = "0.15.0", path = "crates/cogzilla-zonal", default-features = false }
 cogzilla-pmtiles = { version = "0.15.0", path = "crates/cogzilla-pmtiles", default-features = false }

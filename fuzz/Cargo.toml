@@ -20,7 +20,7 @@ serde_json = "1"
 bytes = { version = "1", optional = true }
 hyper = { version = "1", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
-parqour = { version = "0.1", git = "https://github.com/moradology/parqour.git", rev = "8eeddde7c708e89ba34428778510554065b83d53", default-features = false, features = ["snappy", "gzip", "brotli", "zstd", "geoparquet"] }
+parqour = { version = "0.1", git = "https://github.com/moradology/parqour.git", rev = "eb0465559a298b7a232de5f44b2e6e9c3f300c64", default-features = false, features = ["snappy", "gzip", "brotli", "zstd", "geoparquet"] }
 cogzilla-raster = { path = "../crates/cogzilla-raster" }
 cogzilla-zarr = { path = "../crates/cogzilla-zarr" }
 cogzilla-codec = { path = "../crates/cogzilla-codec" }

@@ -3,9 +3,7 @@
 use crate::{CodecError, DecodedImage};
 
 fn map_err(e: pnjet::Error) -> CodecError {
-    match e {
-        pnjet::Error::Png(msg) => CodecError::Png(msg),
-    }
+    CodecError::Png(e.to_string())
 }
 
 pub(super) fn dimensions(src: &[u8]) -> Result<(u32, u32), CodecError> {
@@ -16,10 +14,10 @@ pub(super) fn dimensions(src: &[u8]) -> Result<(u32, u32), CodecError> {
 pub fn decode_png_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
     let img = pnjet::decode_png_image(src).map_err(map_err)?;
     Ok(DecodedImage {
-        width: img.width,
-        height: img.height,
-        channels: img.channels,
-        pixels: img.pixels,
+        width: img.width(),
+        height: img.height(),
+        channels: img.channels(),
+        pixels: img.into_pixels(),
     })
 }
 

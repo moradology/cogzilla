@@ -80,7 +80,7 @@ impl MosaicColormap {
                 };
                 match usize::try_from(key) {
                     Ok(byte) if byte < 256 => dense.rgba_u32()[byte].to_le_bytes(),
-                    _ => sparse.get(&key).copied().unwrap_or(NOTHING),
+                    _ => sparse.get(key).unwrap_or(NOTHING),
                 }
             }
             ColormapView::Intervals(spans) => {

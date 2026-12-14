@@ -420,7 +420,7 @@ impl PolygonMaskCrsExt for PolygonMask {
             None => Self::from_geojson(val),
         };
         finish_crs_mask(built, effective, || {
-            exactcover::PolygonMask::from_planar_geojson(val)
+            exactcover::PolygonMask::from_geojson(val)
         })
     }
 
@@ -433,7 +433,7 @@ impl PolygonMaskCrsExt for PolygonMask {
             None => Self::from_zone_geometry(geom),
         };
         finish_crs_mask(built, effective_crs, || {
-            exactcover::PolygonMask::from_planar_geometry(geom)
+            exactcover::PolygonMask::from_geometry(geom)
         })
     }
 
