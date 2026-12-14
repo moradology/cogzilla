@@ -33,13 +33,14 @@ const HREFS: &str = "ARRAY(SELECT content->'assets'->u.k->>'href' \
                      FROM unnest($3::text[]) WITH ORDINALITY AS u(k, n) ORDER BY u.n)";
 
 /// The item's `self` link href, if present in `content->'links'`, evaluated only when at least
-/// one requested asset href in `$3` is relative (not an absolute URI scheme or `/vsi...` path).
+/// one requested asset href in `$3` is relative (not a remote URI scheme or remote `/vsi(s3|gs|az|curl)/` path;
+/// `file://` and local `/vsi*` such as `/vsimem/` count as relative so the remote-item policy sees them).
 /// This avoids scanning `content->'links'` on the hot path where all asset hrefs are absolute.
 const SELF_HREF_WHEN_RELATIVE: &str = "CASE WHEN EXISTS ( \
     SELECT 1 FROM unnest($3::text[]) AS u(k) \
     WHERE content->'assets'->u.k->>'href' IS NOT NULL \
-      AND content->'assets'->u.k->>'href' !~* '^(https?|s3|gs|az|abfss?|file)://' \
-      AND content->'assets'->u.k->>'href' !~ '^/vsi' \
+      AND content->'assets'->u.k->>'href' !~* '^(https?|s3|gs|az|abfss?)://' \
+      AND content->'assets'->u.k->>'href' !~ '^/vsi(s3|gs|az|curl)/' \
 ) THEN (SELECT l->>'href' \
         FROM jsonb_array_elements(COALESCE(content->'links', '[]'::jsonb)) AS l \
         WHERE l->>'rel' = 'self' LIMIT 1) END";

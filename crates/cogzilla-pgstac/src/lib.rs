@@ -248,6 +248,28 @@ fn classify_sql_state(code: &tokio_postgres::error::SqlState) -> ErrorKind {
     }
 }
 
+/// A pool checkout failure as an error. A connect-time failure (refused, bad auth, `pg_hba`)
+/// is an outage; its detail is never echoed to the client.
+pub(crate) fn map_pool_error(
+    e: deadpool::managed::PoolError<tokio_postgres::Error>,
+) -> PgStacError {
+    match e {
+        deadpool::managed::PoolError::Backend(e) => {
+            tracing::debug!(error = %e, "pgSTAC connect failed");
+            PgStacError::Unavailable("database connection failed".into())
+        }
+        other => PgStacError::Unavailable(other.to_string()),
+    }
+}
+
+/// Whether a failed lean lookup may be retried on the reference path. Not after a timeout
+/// or a transport failure (no server error): the reference path would only wait again.
+pub(crate) fn lean_failure_allows_fallback(e: &PgStacError) -> bool {
+    let transport =
+        matches!(e, PgStacError::Db(_) | PgStacError::SharedDb(_)) && e.as_db_error().is_none();
+    e.kind() != ErrorKind::Timeout && !transport
+}
+
 impl PgStacError {
     /// Classify this error into a high-level [`ErrorKind`] cause.
     pub fn kind(&self) -> ErrorKind {
@@ -1188,10 +1210,7 @@ impl PgStac {
     }
 
     async fn client(&self) -> Result<TrackedObject, PgStacError> {
-        let mut obj = self.pool.get().await.map_err(|e| match e {
-            deadpool::managed::PoolError::Backend(db) => PgStacError::Db(db),
-            other => PgStacError::Unavailable(other.to_string()),
-        })?;
+        let mut obj = self.pool.get().await.map_err(map_pool_error)?;
         // Mark dirty before any SQL is dispatched. Callers clear this via `mark_clean()` after
         // all SQL awaits complete; if the future is dropped mid-query, `abandoned` stays `true`
         // so `CancelAwareManager::recycle` retires the connection on next checkout.
@@ -1267,6 +1286,8 @@ impl PgStac {
                     Ok(None) => fallback().await,
                     // No connection to be had: the reference path would only wait for one again.
                     Err(e @ PgStacError::Unavailable(_)) => Err(e),
+                    // A timeout or a broken transport would only repeat on the reference path.
+                    Err(e) if !lean_failure_allows_fallback(&e) => Err(e),
                     Err(e) => {
                         use std::sync::atomic::Ordering;
                         if self.lean_warned.swap(true, Ordering::Relaxed) {
