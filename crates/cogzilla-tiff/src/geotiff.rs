@@ -3113,9 +3113,10 @@ fn write_geotiff_typed_f32_chw_placed_with_options(
     alpha_mask: Option<&[f32]>,
     nodata_fill: Option<f64>,
     prepare: impl Fn(f64) -> f64,
-    grid: GeoTiffGridSpec,
+    mut grid: GeoTiffGridSpec,
     placement_override: Option<GeoTiffPlacement>,
 ) -> Bytes {
+    grid.options = downgrade_unsupported_compression(grid.options);
     #[allow(clippy::expect_used)]
     // documented panicking convenience wrapper; see try_write_geotiff_typed_f32_chw_affine_with_options
     try_write_geotiff_typed_f32_chw_placed_with_options(
@@ -3256,12 +3257,11 @@ fn try_write_geotiff_typed_f32_chw_placed_with_options(
         let (pixel_size, corner) = spec.pixel_size_and_corner();
         GeoTiffPlacement::ScaleTiepoint { pixel_size, corner }
     });
-    let effective = downgrade_unsupported_compression(options);
     let is_mask = |i: usize| mask_placement.is_alpha_sample(i % spp_us, spp_us);
     try_write_geotiff_placed_with_options_and_mask_inner(
         &spec,
         placement,
-        effective,
+        options,
         overview_validity,
         internal_mask,
         PayloadLengthPolicy::PadOrTruncate,

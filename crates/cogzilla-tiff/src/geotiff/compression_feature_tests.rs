@@ -156,4 +156,44 @@ fn writers_never_panic_and_roundtrip_pixel_exact() {
             }
         }
     }
+
+    // Typed CHW writers: infallible wrapper downgrades; fallible affine wrapper returns Unsupported
+    // rather than silently downgrading.
+    for requested in REQUESTS {
+        let effective = expected_effective(requested);
+        let grid = GeoTiffGridSpec {
+            width: 20,
+            height: 18,
+            bbox: [0.0, 0.0, 20.0, 18.0],
+            epsg: 4326,
+            return_mask: false,
+            options: opts(requested, true),
+        };
+        let file = write_geotiff_typed_f32_chw_with_options(
+            &f32_bytes,
+            cogzilla_raster::SampleType::Float32,
+            None,
+            None,
+            |v| v,
+            grid,
+        );
+        assert_roundtrip(&file, effective, &f32_expected);
+
+        match try_write_geotiff_typed_f32_chw_affine_with_options(
+            &f32_bytes,
+            cogzilla_raster::SampleType::Float32,
+            None,
+            None,
+            |v| v,
+            grid,
+            [1.0, 0.0, 0.0, 0.0, -1.0, 18.0],
+        ) {
+            Ok(file) => {
+                assert_eq!(effective, requested);
+                assert_roundtrip(&file, requested, &f32_expected);
+            }
+            Err(CodecError::Unsupported(_)) => assert_ne!(effective, requested),
+            Err(e) => panic!("typed affine {requested:?}: unexpected {e}"),
+        }
+    }
 }

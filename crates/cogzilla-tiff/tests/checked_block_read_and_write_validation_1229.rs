@@ -58,7 +58,10 @@ fn read_typed_tiff_samples_and_validate_write_size() {
         let bad = try_write_geotiff_with_options(&tiff_spec(), opts, |w| {
             w.extend_from_slice(&[0; 16][..len])
         });
+        #[cfg(feature = "deflate")]
         assert!(matches!(bad, Err(CodecError::SizeMismatch { expected: 12, got }) if got == len));
+        #[cfg(not(feature = "deflate"))]
+        assert!(matches!(bad, Err(CodecError::Unsupported(_))));
     }
 }
 
@@ -419,48 +422,55 @@ fn fallible_writer_validates_uncompressed_and_compressed_roundtrips() {
         ));
     }
 
-    // Valid Deflate round-trip verifies compression tag is actually Compression::Deflate.
+    // Valid Deflate round-trip when deflate is enabled, or explicit Unsupported when disabled.
     let deflate_opts = GeoTiffWriteOptions {
         compression: Compression::Deflate,
         ..Default::default()
     };
-    let deflate_file = try_write_geotiff_with_options(&spec, deflate_opts, |w| {
+    let deflate_res = try_write_geotiff_with_options(&spec, deflate_opts, |w| {
         for v in [16_777_216_u32, 16_777_217, 16_777_218] {
             w.extend_from_slice(&v.to_le_bytes());
         }
-    })
-    .unwrap();
-    let deflate_index = parse_cog(&deflate_file).unwrap();
-    assert_eq!(deflate_index.full_res().compression, Compression::Deflate);
-    let deflate_band = deflate_index
-        .block(0, (0, 0), BandIndex::new(1).unwrap())
-        .unwrap()
-        .unwrap()
-        .decode_from_slice(&deflate_file)
-        .unwrap();
-    assert_eq!(
-        deflate_band.sample(0),
-        Some(Sample {
-            value: SampleValue::U32(16_777_216),
-            valid: true
-        })
-    );
-    assert_eq!(
-        deflate_band.sample(1),
-        Some(Sample {
-            value: SampleValue::U32(16_777_217),
-            valid: false
-        })
-    );
-    assert_eq!(
-        deflate_band.sample(2),
-        Some(Sample {
-            value: SampleValue::U32(16_777_218),
-            valid: true
-        })
-    );
+    });
+    #[cfg(feature = "deflate")]
+    {
+        let deflate_file = deflate_res.unwrap();
+        let deflate_index = parse_cog(&deflate_file).unwrap();
+        assert_eq!(deflate_index.full_res().compression, Compression::Deflate);
+        let deflate_band = deflate_index
+            .block(0, (0, 0), BandIndex::new(1).unwrap())
+            .unwrap()
+            .unwrap()
+            .decode_from_slice(&deflate_file)
+            .unwrap();
+        assert_eq!(
+            deflate_band.sample(0),
+            Some(Sample {
+                value: SampleValue::U32(16_777_216),
+                valid: true
+            })
+        );
+        assert_eq!(
+            deflate_band.sample(1),
+            Some(Sample {
+                value: SampleValue::U32(16_777_217),
+                valid: false
+            })
+        );
+        assert_eq!(
+            deflate_band.sample(2),
+            Some(Sample {
+                value: SampleValue::U32(16_777_218),
+                valid: true
+            })
+        );
+    }
+    #[cfg(not(feature = "deflate"))]
+    {
+        assert!(matches!(deflate_res, Err(CodecError::Unsupported(_))));
+    }
 
-    // Zstd round-trip when zstd + c-codecs are enabled, or explicit Unsupported when disabled.
+    // Zstd round-trip when zstd + c-codecs (non-wasm32) are enabled, or explicit Unsupported when disabled.
     let zstd_opts = GeoTiffWriteOptions {
         compression: Compression::Zstd,
         ..Default::default()
@@ -470,7 +480,7 @@ fn fallible_writer_validates_uncompressed_and_compressed_roundtrips() {
             w.extend_from_slice(&v.to_le_bytes());
         }
     });
-    #[cfg(all(feature = "zstd", feature = "c-codecs"))]
+    #[cfg(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32")))]
     {
         let zstd_file = zstd_res.unwrap();
         let zstd_index = parse_cog(&zstd_file).unwrap();
@@ -489,7 +499,7 @@ fn fallible_writer_validates_uncompressed_and_compressed_roundtrips() {
             })
         );
     }
-    #[cfg(not(all(feature = "zstd", feature = "c-codecs")))]
+    #[cfg(not(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32"))))]
     {
         assert!(matches!(zstd_res, Err(CodecError::Unsupported(_))));
     }
