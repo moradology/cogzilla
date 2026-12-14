@@ -274,19 +274,19 @@ impl GeoBox {
             )));
         }
         let [min_x, min_y, max_x, max_y] = normalize_bbox(bbox, &crs)?;
+        // A grid point multiplied by its resolution can divide back one ULP off.
+        let grid_index = |coordinate: f64, resolution: f64| {
+            let i = coordinate / resolution;
+            let nearest = i.round();
+            if nearest * resolution == coordinate
+                || (i - nearest).abs() <= (f64::EPSILON * i.abs()).min(SUBPIXEL_TOLERANCE)
+            {
+                nearest
+            } else {
+                i
+            }
+        };
         let (origin_x, origin_y, w_f, h_f) = if snap_origin {
-            // A grid point multiplied by its resolution can divide back one ULP off.
-            let grid_index = |coordinate: f64, resolution: f64| {
-                let i = coordinate / resolution;
-                let nearest = i.round();
-                if nearest * resolution == coordinate
-                    || (i - nearest).abs() <= (f64::EPSILON * i.abs()).min(SUBPIXEL_TOLERANCE)
-                {
-                    nearest
-                } else {
-                    i
-                }
-            };
             let left = grid_index(min_x, res_x).floor();
             let top = grid_index(max_y, res_y).ceil();
             let right = grid_index(max_x, res_x).ceil();
@@ -296,8 +296,8 @@ impl GeoBox {
             (
                 min_x,
                 max_y,
-                ((max_x - min_x) / res_x).ceil(),
-                ((max_y - min_y) / res_y).ceil(),
+                grid_index(max_x - min_x, res_x).ceil(),
+                grid_index(max_y - min_y, res_y).ceil(),
             )
         };
         if !origin_x.is_finite() || !origin_y.is_finite() {

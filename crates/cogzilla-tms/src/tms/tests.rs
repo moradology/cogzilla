@@ -498,8 +498,15 @@ fn half_open_coverage_distinguishes_exact_boundary_from_small_positive_overlap()
         .collect();
     assert_eq!(exact, vec![(0, 0)]);
 
-    // Any positive crossing beyond lon=0.0 includes the east tile (1, 0).
-    for eps in [1e-12, 1e-10, 1e-8] {
+    // Like morecantile's LL_EPSILON, an overlap under 1e-11 degrees is still a boundary touch.
+    let touch: Vec<_> = tms
+        .tiles_covering_wgs84([-1.0, -1.0, 1e-12, 1.0], 0)
+        .unwrap()
+        .collect();
+    assert_eq!(touch, vec![(0, 0)]);
+
+    // A larger positive crossing beyond lon=0.0 includes the east tile (1, 0).
+    for eps in [1e-10, 1e-8] {
         let crossing: Vec<_> = tms
             .tiles_covering_wgs84([-1.0, -1.0, eps, 1.0], 0)
             .unwrap()
