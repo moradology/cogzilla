@@ -319,6 +319,12 @@ async fn scoped_invalidation_datasets_route_first_request_after_local_replace_27
     assert_eq!(r1.status, StatusCode::OK);
     assert!(px_all(&r1, 11));
     let etag1 = etag(&r1);
+    let r1_warm = common::get_hdrs(&engine, &uri, &[("if-none-match", &etag1)]).await;
+    assert_eq!(
+        r1_warm.status,
+        StatusCode::NOT_MODIFIED,
+        "tile should be warm in TileCache before replacement"
+    );
 
     // Conditional request with the old ETag is the very first request after replacement.
     replace(22, 2);
