@@ -15,10 +15,7 @@ use arrow_array::{
     UInt64Array, downcast_dictionary_array,
 };
 use arrow_schema::{DataType, Field, Schema};
-use cogzilla_tiler::ffi_abi::{
-    ArrowFormat, select_wkb_geometry_field, validate_arrow_32bit_offset_bytes,
-    validate_arrow_dictionary_formats,
-};
+use cogzilla_tiler::ffi_abi::{select_wkb_geometry_field, validate_arrow_32bit_offset_bytes};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
@@ -205,28 +202,20 @@ pub fn read_arrow_c_stream_wkb(
     .map_err(PyValueError::new_err)
 }
 
-fn data_type_to_arrow_format(dt: &DataType) -> Option<ArrowFormat> {
+fn validate_attribute_data_type(dt: &DataType) -> Result<(), String> {
     match dt {
-        DataType::Int8 => Some(ArrowFormat::Int(1)),
-        DataType::Int16 => Some(ArrowFormat::Int(2)),
-        DataType::Int32 => Some(ArrowFormat::Int(4)),
-        DataType::Int64 => Some(ArrowFormat::Int(8)),
-        DataType::UInt8 => Some(ArrowFormat::Uint(1)),
-        DataType::UInt16 => Some(ArrowFormat::Uint(2)),
-        DataType::UInt32 => Some(ArrowFormat::Uint(4)),
-        DataType::UInt64 => Some(ArrowFormat::Uint(8)),
-        DataType::Float16 => Some(ArrowFormat::Float(2)),
-        DataType::Float32 => Some(ArrowFormat::Float(4)),
-        DataType::Float64 => Some(ArrowFormat::Float(8)),
-        DataType::Boolean => Some(ArrowFormat::Bool),
-        DataType::Utf8 => Some(ArrowFormat::Utf8),
-        DataType::LargeUtf8 => Some(ArrowFormat::LargeUtf8),
-        DataType::Utf8View => Some(ArrowFormat::Utf8View),
-        DataType::Binary => Some(ArrowFormat::Binary),
-        DataType::LargeBinary => Some(ArrowFormat::LargeBinary),
-        DataType::BinaryView => Some(ArrowFormat::BinaryView),
-        DataType::Null => Some(ArrowFormat::Null),
-        _ => None,
+        DataType::Dictionary(keys, values) => {
+            if !keys.is_integer() {
+                return Err(format!("unsupported index type '{keys}'"));
+            }
+            if values.is_integer() || values.is_string() {
+                Ok(())
+            } else {
+                Err(format!("unsupported value type '{values}'"))
+            }
+        }
+        other if other.is_integer() || other.is_string() || *other == DataType::Null => Ok(()),
+        other => Err(format!("unsupported value type '{other}'")),
     }
 }
 
@@ -238,26 +227,18 @@ fn read_arrow_stream_wkb(
     let geom_idx = select_wkb_geometry_field(schema.fields().iter().map(|field| {
         (
             field.name().as_str(),
-            data_type_to_arrow_format(field.data_type()).is_some_and(ArrowFormat::is_binary),
+            matches!(
+                field.data_type(),
+                DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+            ),
         )
     }));
     let mut attr_idx = None;
     for (idx, field) in schema.fields().iter().enumerate() {
         let name = field.name().as_str();
         if Some(name) == attribute {
-            if let DataType::Dictionary(keys, values) = field.data_type() {
-                let key_fmt = data_type_to_arrow_format(keys).ok_or_else(|| {
-                    format!(
-                        "Arrow dictionary attribute '{name}' has unsupported index type '{keys}'"
-                    )
-                })?;
-                let val_fmt = data_type_to_arrow_format(values).ok_or_else(|| {
-                    format!(
-                        "Arrow dictionary attribute '{name}' has unsupported value type '{values}'"
-                    )
-                })?;
-                validate_arrow_dictionary_formats(name, key_fmt, val_fmt)?;
-            }
+            validate_attribute_data_type(field.data_type())
+                .map_err(|err| format!("Arrow attribute '{name}' has {err}"))?;
             attr_idx = Some(idx);
         }
     }
@@ -295,7 +276,7 @@ fn read_arrow_stream_wkb(
             downcast_dictionary_array! {
                 array => read_attribute_values(array.values().as_ref(), array.keys_iter(), rows),
                 _ => read_attribute_values(array, (0..rows.len()).map(Some), rows),
-            }
+            }?;
         }
     }
     Ok(rows)
@@ -316,44 +297,55 @@ fn read_attribute_values(
     values: &dyn Array,
     indices: impl Iterator<Item = Option<usize>>,
     rows: &mut [ArrowWkbRow],
-) {
+) -> Result<(), String> {
     macro_rules! read_integers {
-        ($type:ty, $convert:expr) => {
+        ($type:ty) => {
             set_attribute_values(
                 values.as_primitive::<$type>(),
                 indices,
                 rows,
                 |row, value| {
-                    row.attr_i64 = Some($convert(value));
+                    row.attr_i64 = Some(i64::from(value));
+                    Ok(())
                 },
             )
         };
     }
+    let set_string = |row: &mut ArrowWkbRow, value: &str| {
+        row.attr_str = Some(value.to_owned());
+        Ok(())
+    };
     match values.data_type() {
-        DataType::Int8 => read_integers!(Int8Type, i64::from),
-        DataType::UInt8 => read_integers!(UInt8Type, i64::from),
-        DataType::Int16 => read_integers!(Int16Type, i64::from),
-        DataType::UInt16 => read_integers!(UInt16Type, i64::from),
-        DataType::Int32 => read_integers!(Int32Type, i64::from),
-        DataType::UInt32 => read_integers!(UInt32Type, i64::from),
-        DataType::Int64 => read_integers!(Int64Type, std::convert::identity),
-        DataType::UInt64 => read_integers!(UInt64Type, |value| value as i64),
+        DataType::Int8 => read_integers!(Int8Type),
+        DataType::UInt8 => read_integers!(UInt8Type),
+        DataType::Int16 => read_integers!(Int16Type),
+        DataType::UInt16 => read_integers!(UInt16Type),
+        DataType::Int32 => read_integers!(Int32Type),
+        DataType::UInt32 => read_integers!(UInt32Type),
+        DataType::Int64 => read_integers!(Int64Type),
+        DataType::UInt64 => set_attribute_values(
+            values.as_primitive::<UInt64Type>(),
+            indices,
+            rows,
+            |row, value| {
+                row.attr_i64 = Some(
+                    i64::try_from(value)
+                        .map_err(|_| format!("UInt64 attribute value {value} exceeds i64::MAX"))?,
+                );
+                Ok(())
+            },
+        ),
         DataType::Utf8 => {
-            set_attribute_values(values.as_string::<i32>(), indices, rows, |row, value| {
-                row.attr_str = Some(value.to_owned());
-            });
+            set_attribute_values(values.as_string::<i32>(), indices, rows, set_string)
         }
         DataType::LargeUtf8 => {
-            set_attribute_values(values.as_string::<i64>(), indices, rows, |row, value| {
-                row.attr_str = Some(value.to_owned());
-            });
+            set_attribute_values(values.as_string::<i64>(), indices, rows, set_string)
         }
         DataType::Utf8View => {
-            set_attribute_values(values.as_string_view(), indices, rows, |row, value| {
-                row.attr_str = Some(value.to_owned());
-            });
+            set_attribute_values(values.as_string_view(), indices, rows, set_string)
         }
-        _ => {}
+        DataType::Null => Ok(()),
+        dt => Err(format!("unsupported value type '{dt}'")),
     }
 }
 
@@ -361,15 +353,16 @@ fn set_attribute_values<A: ArrayAccessor>(
     values: A,
     indices: impl Iterator<Item = Option<usize>>,
     rows: &mut [ArrowWkbRow],
-    set: impl Fn(&mut ArrowWkbRow, A::Item),
-) {
+    set: impl Fn(&mut ArrowWkbRow, A::Item) -> Result<(), String>,
+) -> Result<(), String> {
     for (row, index) in rows.iter_mut().zip(indices) {
         if let Some(index) = index
             && values.is_valid(index)
         {
-            set(row, values.value(index));
+            set(row, values.value(index))?;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
