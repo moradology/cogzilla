@@ -412,7 +412,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             probe.check()?;
             let cogs = match try_join_all(hrefs.iter().map(|uri| async {
                 let cog = self.ctx.open_cog(uri.as_ref()).await?;
-                Ok(self.ctx.store.with_nodata(&cog, plan.nodata_override))
+                Ok(self.ctx.with_nodata(&cog, plan.nodata_override))
             }))
             .await
             {
@@ -568,7 +568,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             self.ctx
                                 .open_cog(uri.as_ref())
                                 .await
-                                .map(|c| self.ctx.store.with_nodata(&c, plan.nodata_override))
+                                .map(|c| self.ctx.with_nodata(&c, plan.nodata_override))
                         }))
                         .await;
                         (hrefs, open_res)

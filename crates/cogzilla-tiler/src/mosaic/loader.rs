@@ -133,7 +133,7 @@ pub(crate) mod headers {
                 Some(result) => result?,
                 None => tiler.open_cog(href).await?,
             };
-            Ok(tiler.store.with_nodata(&cog, nodata))
+            Ok(tiler.with_nodata(&cog, nodata))
         }
     }
 }

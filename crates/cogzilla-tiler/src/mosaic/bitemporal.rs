@@ -603,7 +603,7 @@ pub(crate) async fn composite_temporal_raster_core<S: CogBlockStore>(
                 match ctx
                     .open_cog(h)
                     .await
-                    .map(|c| ctx.store.with_nodata(&c, spec.nodata))
+                    .map(|c| ctx.with_nodata(&c, spec.nodata))
                 {
                     Ok(c) => cogs.push(c),
                     Err(e) => {

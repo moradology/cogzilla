@@ -531,7 +531,7 @@ async fn statistics_nodata_override_replaces_declared_file_nodata() {
     assert_eq!(ov_json["max"].as_f64(), Some(20.0));
 
     // Exact parity with server path (`with_nodata` + `compute_statistics_with_options_and_ortho`).
-    let server_cog = reader.ctx.store.with_nodata(&reader.cog, Some(0.0));
+    let server_cog = reader.ctx.with_nodata(&reader.cog, Some(0.0));
     let server_json = compute_statistics_with_options_and_ortho(
         &reader.ctx,
         &server_cog,
@@ -1402,7 +1402,7 @@ async fn direct_to_slab_cog_reader_and_multi_cog_reader_bit_exact_parity() {
             ..ReadOpts::default()
         };
         let buf = rgb_reader.read(&geobox, &opts).await.unwrap();
-        let cog_nd = ctx.store.with_nodata(&rgb_reader.cog, nodata_override);
+        let cog_nd = ctx.with_nodata(&rgb_reader.cog, nodata_override);
         let eff_nd = normalize_nodata_override(&cog_nd, nodata_override);
         let style = RenderStyle::Rgb {
             bands_1based: [1, 2, 3],

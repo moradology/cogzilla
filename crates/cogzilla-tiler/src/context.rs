@@ -430,6 +430,75 @@ impl<K: Eq + Hash + Clone, V> BoundedLruMap<K, V> {
 
 const MAX_COG_CACHE_ENTRIES: usize = 4096;
 const MAX_CRS_CACHE_ENTRIES: usize = 8192;
+const MAX_VIEW_CACHE_ENTRIES: usize = 1024;
+
+/// Key of a memoized override view: the parent `OpenedCog::id` plus canonical override bits.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ViewKey {
+    parent: u64,
+    rpc: bool,
+    bits: Box<[u64]>,
+}
+
+impl ViewKey {
+    fn nodata(parent: u64, nd: f64) -> Self {
+        let canon = |v: f64| {
+            if v.is_nan() {
+                f64::NAN.to_bits()
+            } else {
+                v.to_bits()
+            }
+        };
+        let i = cogzilla_raster::exact_i64_from_f64(nd);
+        let u = cogzilla_raster::exact_u64_from_f64(nd);
+        Self {
+            parent,
+            rpc: false,
+            bits: Box::new([
+                canon(nd),
+                u64::from(i.is_some()),
+                i.unwrap_or(0) as u64,
+                u64::from(u.is_some()),
+                u.unwrap_or(0),
+            ]),
+        }
+    }
+
+    fn rpc(parent: u64, r: &cogzilla_tiff::RpcCoeffs) -> Self {
+        let c = |v: f64| if v == 0.0 { 0 } else { v.to_bits() };
+        let mut bits = vec![
+            r.err_bias,
+            r.err_rand,
+            r.line_off,
+            r.samp_off,
+            r.lat_off,
+            r.long_off,
+            r.height_off,
+            r.line_scale,
+            r.samp_scale,
+            r.lat_scale,
+            r.long_scale,
+            r.height_scale,
+        ]
+        .into_iter()
+        .map(c)
+        .collect::<Vec<_>>();
+        for arr in [
+            &r.line_num_coeff,
+            &r.line_den_coeff,
+            &r.samp_num_coeff,
+            &r.samp_den_coeff,
+        ] {
+            bits.extend(arr.iter().copied().map(c));
+        }
+        bits.push(u64::from(r.pixel_is_area));
+        Self {
+            parent,
+            rpc: true,
+            bits: bits.into_boxed_slice(),
+        }
+    }
+}
 #[cfg(feature = "stac")]
 const MAX_RPB_CACHE_ENTRIES: usize = 256;
 #[cfg(feature = "mosaic")]
@@ -562,6 +631,10 @@ pub struct TilerContext<S: CogBlockStore> {
     cog_cache: BoundedLruMap<String, Arc<OpenedCog>>,
     /// CRS models per dataset id, with the grid generation they were built under.
     crs_cache: BoundedLruMap<u64, (u64, Arc<CrsModel>)>,
+    /// Memoized `with_nodata` / `with_rpc` views for stores that do not memoize them themselves
+    /// (everything but `CogStore`), so a per-request override keeps one stable `cog.id` and the
+    /// decoded-block and CRS caches keep hitting. Evicted with the parent in `evict_cog_data`.
+    view_cache: BoundedLruMap<ViewKey, Arc<OpenedCog>>,
     /// Horizontal datum shift grids attached to COG CRS models by source EPSG (#789).
     shift_grids: Arc<crate::shift_grid::ShiftGridRegistry>,
     pub auto_rescale_cache: Arc<crate::auto_rescale::AutoRescaleCache>,
@@ -709,6 +782,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             raw_block_cache,
             cog_cache: BoundedLruMap::new(MAX_COG_CACHE_ENTRIES),
             crs_cache: BoundedLruMap::new(MAX_CRS_CACHE_ENTRIES),
+            view_cache: BoundedLruMap::new(MAX_VIEW_CACHE_ENTRIES),
             shift_grids: Arc::default(),
             auto_rescale_cache: Arc::new(crate::auto_rescale::AutoRescaleCache::new()),
             #[cfg(feature = "zarr")]
@@ -925,6 +999,12 @@ impl<S: CogBlockStore> TilerContext<S> {
     /// or `POST /admin/clear-cache` bumps the store's invalidation epoch).
     pub fn clear_cog_cache(&self) {
         self.cog_cache.clear();
+        let mut ids = Vec::new();
+        self.view_cache.map.for_each(|_, e| ids.push(e.value.id));
+        self.view_cache.clear();
+        for id in ids {
+            self.evict_cog_data_only(id);
+        }
     }
 
     /// Resize the decoded COG block cache in place, evicting excess entries.
@@ -999,7 +1079,9 @@ impl<S: CogBlockStore> TilerContext<S> {
 
     /// Evict only the cached handle, CRS model, and GPU slabs for a single invalidated URI/dataset (#1224).
     pub fn evict_cog_uri(&self, uri: &str, dataset_id: u64) {
-        self.cog_cache.remove(uri);
+        if let Some(cog) = self.cog_cache.remove(uri) {
+            self.evict_views_of(cog.id);
+        }
         self.crs_cache.remove(&dataset_id);
         if let Some(gpu) = self.gpu.get() {
             gpu.slab_cache.evict_dataset(dataset_id);
@@ -1017,7 +1099,68 @@ impl<S: CogBlockStore> TilerContext<S> {
         true
     }
 
+    /// `CogBlockStore::with_nodata`, memoized per `(cog.id, nodata)` so repeated requests with
+    /// the same override reuse one view id (and its cached blocks) on generic stores. Stores that
+    /// memoize natively (`caches_opened_cogs`) are delegated to directly.
+    pub fn with_nodata(&self, cog: &Arc<OpenedCog>, nodata: Option<f64>) -> Arc<OpenedCog> {
+        let Some(nd) = nodata else {
+            return Arc::clone(cog);
+        };
+        if self.store.caches_opened_cogs() {
+            return self.store.with_nodata(cog, nodata);
+        }
+        let key = ViewKey::nodata(cog.id, nd);
+        self.memoized_view(key, cog, |s| s.with_nodata(cog, nodata))
+    }
+
+    /// `CogBlockStore::with_rpc`, memoized per `(cog.id, rpc)`; see [`Self::with_nodata`].
+    pub fn with_rpc(&self, cog: &Arc<OpenedCog>, rpc: cogzilla_tiff::RpcCoeffs) -> Arc<OpenedCog> {
+        if self.store.caches_opened_cogs() {
+            return self.store.with_rpc(cog, rpc);
+        }
+        let key = ViewKey::rpc(cog.id, &rpc);
+        self.memoized_view(key, cog, |s| s.with_rpc(cog, rpc))
+    }
+
+    fn memoized_view(
+        &self,
+        key: ViewKey,
+        cog: &Arc<OpenedCog>,
+        make: impl FnOnce(&S) -> Arc<OpenedCog>,
+    ) -> Arc<OpenedCog> {
+        if let Some(hit) = self.view_cache.get(&key) {
+            return hit;
+        }
+        let view = make(&self.store);
+        // Identity results (override matches the file / invalid RPC) need no memo entry.
+        if Arc::ptr_eq(&view, cog) {
+            return view;
+        }
+        self.view_cache.insert(key, Arc::clone(&view));
+        view
+    }
+
+    /// Drop every memoized view derived from parent `id`, evicting each view's cached data.
+    fn evict_views_of(&self, id: u64) {
+        let mut keys = Vec::new();
+        self.view_cache.map.for_each(|k, _| {
+            if k.parent == id {
+                keys.push(k.clone());
+            }
+        });
+        for k in keys {
+            if let Some(view) = self.view_cache.remove(&k) {
+                self.evict_cog_data_only(view.id);
+            }
+        }
+    }
+
     fn evict_cog_data(&self, id: u64) {
+        self.evict_views_of(id);
+        self.evict_cog_data_only(id);
+    }
+
+    fn evict_cog_data_only(&self, id: u64) {
         self.shift_grids.forget(id);
         self.block_cache.evict_dataset(id);
         self.raw_block_cache.evict_dataset(id);

@@ -260,7 +260,7 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                 tiler
                     .open_cog(href)
                     .await
-                    .map(|c| tiler.store.with_nodata(&c, params.nodata))?,
+                    .map(|c| tiler.with_nodata(&c, params.nodata))?,
             );
         }
         let mut planes: Vec<Vec<f64>> = Vec::new();
@@ -759,7 +759,7 @@ pub async fn resolve_empty_stats_descriptions<S: CogBlockStore>(
             let cog = match tiler
                 .open_cog(href)
                 .await
-                .map(|c| tiler.store.with_nodata(&c, nodata))
+                .map(|c| tiler.with_nodata(&c, nodata))
             {
                 Ok(cog) => cog,
                 Err(err) if err.is_fatal() => return Err(err),
