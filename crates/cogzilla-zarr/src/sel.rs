@@ -633,8 +633,16 @@ pub fn resolve_sel_indices(
         });
     }
 
-    let c_min = coords.iter().copied().fold(f64::INFINITY, f64::min);
-    let c_max = coords.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let c_min = coords
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(f64::INFINITY, f64::min);
+    let c_max = coords
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(f64::NEG_INFINITY, f64::max);
     let descending = is_monotonic_descending(coords.iter().copied().filter(|v| v.is_finite()));
     let fmt_bound = |v: f64| match cf_time {
         Some(cf) => cf.decode_to_iso(v).unwrap_or_else(|| format!("{v}")),

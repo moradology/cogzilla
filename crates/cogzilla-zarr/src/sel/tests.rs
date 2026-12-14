@@ -932,6 +932,35 @@ fn masked_nan_axes_match_masked_integer_selection_2754() {
         vec![2], // 20 (next index)
     );
 
+    // Mixed finite/infinite axes: non-finite entries are unselectable and must not widen
+    // c_min/c_max beyond the selectable finite domain [10, 30].
+    let desc_pos_inf = [30.0, f64::INFINITY, 20.0, 10.0];
+    assert_eq!(
+        resolve_sel_indices(&sel("x=pad::25"), &desc_pos_inf, None).unwrap(),
+        vec![0],
+    );
+    assert_eq!(
+        resolve_sel_indices(&sel("x=backfill::25"), &desc_pos_inf, None).unwrap(),
+        vec![2],
+    );
+    assert!(matches!(
+        resolve_sel_indices(&sel("x=backfill::35"), &desc_pos_inf, None),
+        Err(ZarrError::SelOutOfRange { .. })
+    ));
+    assert!(matches!(
+        resolve_sel_indices(&sel("x=nearest::35"), &desc_pos_inf, None),
+        Err(ZarrError::SelOutOfRange { .. })
+    ));
+    let desc_neg_inf = [30.0, 20.0, f64::NEG_INFINITY, 10.0];
+    assert!(matches!(
+        resolve_sel_indices(&sel("x=pad::5"), &desc_neg_inf, None),
+        Err(ZarrError::SelOutOfRange { .. })
+    ));
+    assert!(matches!(
+        resolve_sel_indices(&sel("x=nearest::5"), &desc_neg_inf, None),
+        Err(ZarrError::SelOutOfRange { .. })
+    ));
+
     // Parity oracle: a NaN-masked numeric axis resolves exactly like the same axis stored as
     // `MaskedInteger`, which strips missing entries before looking at direction.
     let descending: [&[Option<i128>]; 6] = [
