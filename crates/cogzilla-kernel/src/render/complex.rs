@@ -186,7 +186,7 @@ fn sample_pair_f64(
         | ResampleMode::Med
         | ResampleMode::Q1
         | ResampleMode::Q3 => (f64::NAN, f64::NAN),
-        _ if !src.contains_sample(u, v) => (f64::NAN, f64::NAN),
+        _ if !src.contains_sample_f64(f64::from(u), f64::from(v)) => (f64::NAN, f64::NAN),
         ResampleMode::Nearest => src.sample_complex_f64_checked(nearest_index(u), nearest_index(v)),
         _ if kernel_widens(mode, scale_x, scale_y) => {
             pair_widened(src, f64::from(u), f64::from(v), scale_x, scale_y, mode)

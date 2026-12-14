@@ -298,3 +298,42 @@ fn complex_pair_resampling_matches_scalar_f64_oracle_per_component() {
     }
     assert_eq!(checked, 3 * 5 * 4 * 110);
 }
+
+#[test]
+fn complex_pair_upper_bound_matches_f64_on_large_raster_width() {
+    // 8_388_609.5 rounds to 8_388_610.0 in f32; f64 bounds must reject u = 8_388_610.0
+    // even when widened Bilinear / CubicSpline / Gauss would reach the last column.
+    let tile_w = 10u32;
+    let ifd_w = 8_388_610u32;
+    let ifd_h = 10u32;
+    let gx = (ifd_w - 1) / tile_w;
+    let block = DecodedBand {
+        width: tile_w,
+        height: ifd_h,
+        data: BandData::ComplexF64 {
+            re: vec![7.0; (tile_w * ifd_h) as usize].into_boxed_slice(),
+            im: vec![3.0; (tile_w * ifd_h) as usize].into_boxed_slice(),
+        },
+        stats: BlockStats {
+            all_nodata: false,
+            no_nodata: true,
+            min: 0.0,
+            max: 10.0,
+        },
+    };
+    let blocks = [Some(&block)];
+    let src = BandSource::new(ifd_w, ifd_h, tile_w, ifd_h, gx, 0, 1, 1, &blocks);
+    let u = 8_388_610.0f32;
+    let v = 4.0f32;
+    for (mode, sx) in [
+        (ResampleMode::Bilinear, 2.0f32),
+        (ResampleMode::CubicSpline, 1.0f32),
+        (ResampleMode::Gauss, 1.0f32),
+    ] {
+        let (re, im) = sample_pair_f64(&src, u, v, sx, 1.0, mode);
+        assert!(
+            re.is_nan() && im.is_nan(),
+            "{mode:?} sx={sx} at ({u},{v}) should be out-of-bounds NaN, got ({re},{im})"
+        );
+    }
+}
