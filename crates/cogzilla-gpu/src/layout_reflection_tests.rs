@@ -326,7 +326,7 @@ macro_rules! private_layout_tests {
             } => WEIGHTED_EXPR_WGSL(0, 0);
             layout_weighted_stats_params: WeightedStatsParams {
                 len, win_w, num_wg, num_bins, has_hist_range, area_weighted, h_min, h_max,
-                cov_eps, pixel_set_eps, _pad0, _pad1,
+                cov_eps, pixel_set_eps, member_min, member_max, thresholds,
             } => WEIGHTED_STATS_WGSL(0, 0);
             layout_weighted_partial: WeightedPartial {
                 min_val, max_val, w_total, w_sum, c_total, c_sum, area_valid, _pad, valid_px,
@@ -369,7 +369,7 @@ pub(crate) use private_layout_tests;
 
 layout_tests! {
     layout_stats_params: StatsParams {
-        len, num_wg, has_nodata, num_bins, width, stride, member_min, member_max, has_hist_range, nodata_val, h_min, h_max,
+        len, num_wg, has_nodata, num_bins, width, stride, member_min, member_max, has_hist_range, nodata_val, h_min, h_max, thresholds,
     } => STATS_WGSL(0, 0);
     layout_partial_stats: PartialStats { min_val, max_val, sum, count, anchor } => STATS_WGSL(0, 2);
     layout_resolved_stats: ResolvedStats {

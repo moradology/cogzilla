@@ -11,7 +11,7 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::expr::GpuInstr;
-use crate::stats::{CDF_BINS, MAX_WG};
+use crate::stats::{CDF_BINS, MAX_WG, histogram_edges, histogram_thresholds, membership_bounds};
 use crate::wgpu_util::{
     BufSpec, IdleShrinkTracker, ShrinkableBuffer, create_bind_group_buffers, create_buf,
     create_compute_pipeline, create_uniform_buf,
@@ -109,8 +109,9 @@ struct WeightedStatsParams {
     h_max: f32,
     cov_eps: f32,
     pixel_set_eps: f32,
-    _pad0: u32,
-    _pad1: u32,
+    member_min: f32,
+    member_max: f32,
+    thresholds: [[f32; 4]; CDF_BINS / 4],
 }
 
 #[repr(C, align(8))]
@@ -173,7 +174,8 @@ pub struct GpuWeightedBandStats {
 
 const RESOLVED_BYTES: u64 = std::mem::size_of::<WeightedResolved>() as u64;
 const HIST_BYTES: u64 = ((4 * CDF_BINS + 2) * std::mem::size_of::<u32>()) as u64;
-const VAR_BYTES: u64 = (MAX_WG as u64) * (std::mem::size_of::<f32>() as u64);
+const MOMENT_BYTES: usize = std::mem::size_of::<[f32; 2]>();
+const VAR_BYTES: u64 = (MAX_WG as u64) * MOMENT_BYTES as u64;
 const READBACK_BYTES: u64 = RESOLVED_BYTES + HIST_BYTES + VAR_BYTES;
 
 struct WeightedBandSlot {
@@ -476,23 +478,22 @@ impl GpuWeightedStatsReducer {
         self.queue
             .write_buffer(self.row_area_buf.get(), 0, bytemuck::cast_slice(row_areas));
 
-        let (has_hist_range, h_min, h_max) = match hist_range {
-            Some((lo, hi)) => (1u32, lo as f32, hi as f32),
-            None => (0u32, 0.0, 0.0),
-        };
+        let (lo, hi) = hist_range.unwrap_or_default();
+        let (member_min, member_max) = membership_bounds(lo, hi);
         let params = WeightedStatsParams {
             len: len as u32,
             win_w: win_w as u32,
             num_wg,
             num_bins: n_bins as u32,
-            has_hist_range,
+            has_hist_range: u32::from(hist_range.is_some()),
             area_weighted: u32::from(area_weighted),
-            h_min,
-            h_max,
+            h_min: lo as f32,
+            h_max: hi as f32,
             cov_eps,
             pixel_set_eps,
-            _pad0: 0,
-            _pad1: 0,
+            member_min,
+            member_max,
+            thresholds: histogram_thresholds(hist_range, n_bins),
         };
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
@@ -571,7 +572,7 @@ impl GpuWeightedStatsReducer {
                 pass.dispatch_workgroups(num_wg, 1, 1);
             }
         }
-        let var_copy_bytes = (num_wg as u64) * 4;
+        let var_copy_bytes = (num_wg as u64) * MOMENT_BYTES as u64;
         let per_band_bytes = RESOLVED_BYTES + HIST_BYTES + var_copy_bytes;
         for (bi, slot) in self.slots.iter().take(n_slots).enumerate() {
             let dst_off = (bi as u64) * per_band_bytes;
@@ -667,7 +668,7 @@ impl GpuWeightedStatsReducer {
     /// 1-pass fused GPU expression VM + exact weighted zonal statistics across `E` expressions
     /// over `1..=8` shared raw input bands in **1 `CommandEncoder` → 1 `queue.submit()` →
     /// 1 `map_async()`** (uploads `raw_bands`, `covs`, and `row_areas` ONCE; zero CPU expression
-    /// evaluation, zero `E × N` CPU expression buffers, and only `E × 20 KiB` readback).
+    /// evaluation, zero `E × N` CPU expression buffers, and only `E × 24 KiB` readback).
     ///
     /// Each entry in `exprs` is `(instructions, band_mask)` where `LoadBand(slot)` indexes
     /// `raw_bands[slot]` (`0..raw_bands.len()`) and `band_mask` has bit `slot` set for every
@@ -861,7 +862,7 @@ fn decode_weighted_readback(
     let hb = HIST_BYTES as usize;
     let resolved: &WeightedResolved = bytemuck::from_bytes(&raw[..rb]);
     let hist_u32: &[u32] = bytemuck::cast_slice(&raw[rb..rb + hb]);
-    let var_f32: &[f32] = bytemuck::cast_slice(&raw[rb + hb..rb + hb + num_wg * 4]);
+    let moments: &[[f32; 2]] = bytemuck::cast_slice(&raw[rb + hb..rb + hb + num_wg * MOMENT_BYTES]);
 
     let valid_pixels = resolved.valid_px as usize;
     let masked_pixels = resolved.masked_px as usize;
@@ -890,9 +891,14 @@ fn decode_weighted_readback(
 
     let min_v = resolved.min_val as f64;
     let max_v = resolved.max_val as f64;
-    let mean = resolved.mean as f64;
-    let var_sum: f64 = var_f32.iter().map(|&v| v as f64).sum();
-    let std = (var_sum / w_total).max(0.0).sqrt();
+    // The rounded first-pass mean is only an anchor. Remove the residual
+    // mean *after* merging all workgroups, including between-group variance.
+    let (first, second) = moments.iter().fold((0.0, 0.0), |(s, q), &[x, y]| {
+        (s + f64::from(x), q + f64::from(y))
+    });
+    let offset = first / w_total;
+    let mean = f64::from(resolved.mean) + offset;
+    let std = (second / w_total - offset * offset).max(0.0).sqrt();
 
     let mut groups: Vec<_> = (0..CDF_BINS)
         .filter_map(|i| {
@@ -941,14 +947,7 @@ fn decode_weighted_readback(
         }
     }
 
-    let (h_lo, h_hi) = match hist_range {
-        Some((lo, hi)) => (lo, hi),
-        None => (min_v, max_v),
-    };
-    let h_span = h_hi - h_lo;
-    let hist_edges: Vec<f64> = (0..=n_bins)
-        .map(|i| h_lo + h_span * (i as f64) / (n_bins as f64))
-        .collect();
+    let hist_edges = histogram_edges(hist_range, min_v, max_v, n_bins);
     let hist_counts = hist_u32[..n_bins]
         .iter()
         .map(|&bits| f64::from(f32::from_bits(bits)))

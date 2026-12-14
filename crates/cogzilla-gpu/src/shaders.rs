@@ -167,11 +167,13 @@ pub(crate) const STATS_WGSL: &str = concat!(
     include_str!("shaders/common_math.wgsl"),
     "\n",
     include_str!("shaders/stats.wgsl"),
+    include_str!("shaders/histogram.wgsl"),
 );
 pub(crate) const WEIGHTED_STATS_WGSL: &str = concat!(
     include_str!("shaders/common_math.wgsl"),
     "\n",
     include_str!("shaders/weighted_stats.wgsl"),
+    include_str!("shaders/histogram.wgsl"),
 );
 pub(crate) const TEMPORAL_WELFORD_WGSL: &str = concat!(
     include_str!("shaders/common_math.wgsl"),

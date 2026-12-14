@@ -26,11 +26,11 @@ fn pack_stats_readback(
 
 #[test]
 fn stats_params_pod_layout() {
-    assert_eq!(std::mem::size_of::<StatsParams>(), 48);
+    assert_eq!(std::mem::size_of::<StatsParams>(), 4144);
     assert_eq!(std::mem::align_of::<StatsParams>(), 4);
     assert_eq!(std::mem::size_of::<StatsParams>() % 16, 0);
     let zeroed: StatsParams = Zeroable::zeroed();
-    assert_eq!(bytemuck::bytes_of(&zeroed), &[0u8; 48]);
+    assert_eq!(bytemuck::bytes_of(&zeroed), &[0u8; 4144]);
 }
 
 #[test]
@@ -445,10 +445,8 @@ fn gpu_histogram_inner_bin_edge_ties_match_numpy() {
         let step = (hi - lo) / (n_bins as f32);
         let mut edges: Vec<f32> = (0..=n_bins).map(|k| (k as f32) * step + lo).collect();
         edges[n_bins] = hi;
-        // Place 1 sample on every edge (0..=n_bins), plus 1 extra on each inner edge.
-        // Under numpy.histogram (`edges[i] <= v < edges[i+1]`, last bin closed):
-        // bin 0 gets edge 0 (count 1); inner bins 1..n_bins-1 get 2 samples each;
-        // last bin gets edge n_bins-1 (2 samples) + edge n_bins (1 sample) = 3 samples.
+        // Probe rounded f32 edges twice. Some lie just below the actual
+        // interior f64 edge and therefore belong to the preceding bin.
         let mut data = Vec::new();
         data.push(edges[0]);
         for &e in &edges[1..n_bins] {
@@ -462,7 +460,7 @@ fn gpu_histogram_inner_bin_edge_ties_match_numpy() {
             .expect("gpu stats");
         let mut expected = vec![0u64; n_bins];
         for &v in &data {
-            let bin = edges[1..n_bins].partition_point(|&e| e <= v);
+            let bin = stats.hist_edges[1..n_bins].partition_point(|&e| e <= f64::from(v));
             expected[bin] += 1;
         }
         assert_eq!(
