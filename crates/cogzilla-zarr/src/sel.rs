@@ -417,11 +417,21 @@ pub fn resolve_sel_indices_values(
 
 /// Return `true` when `coords` is monotonically non-increasing and strictly decreases from
 /// first to last element (e.g. `[30, 20, 10]`). Returns `false` for ascending, constant,
-/// single-element, non-monotonic, or NaN-containing slices.
-fn is_monotonic_descending<T: PartialOrd>(coords: &[T]) -> bool {
-    coords.len() >= 2
-        && coords[0] > coords[coords.len() - 1]
-        && coords.windows(2).all(|w| w[0] >= w[1])
+/// single-element, empty, or non-monotonic sequences.
+///
+/// Callers pass only the selectable values (masked and non-finite entries removed), so a fill
+/// value never hides the direction of an axis.
+fn is_monotonic_descending<T: PartialOrd + Copy>(coords: impl IntoIterator<Item = T>) -> bool {
+    let mut coords = coords.into_iter();
+    let Some(first) = coords.next() else {
+        return false;
+    };
+    let mut prev = first;
+    coords.all(|v| {
+        let non_increasing = prev >= v;
+        prev = v;
+        non_increasing
+    }) && first > prev
 }
 
 trait IntCoord: Copy + Ord + std::str::FromStr + std::fmt::Display {
@@ -499,7 +509,7 @@ fn resolve_sel_indices_int<T: IntCoord>(
     };
     let c_min = coords.iter().copied().min().unwrap_or(first);
     let c_max = coords.iter().copied().max().unwrap_or(first);
-    let descending = is_monotonic_descending(coords);
+    let descending = is_monotonic_descending(coords.iter().copied());
     let out_of_range = |raw_val: &str| ZarrError::SelOutOfRange {
         dim: spec.dim.clone(),
         requested: raw_val.to_string(),
@@ -615,7 +625,9 @@ pub fn resolve_sel_indices(
     coords: &[f64],
     cf_time: Option<&CfTimeUnits>,
 ) -> Result<Vec<usize>, ZarrError> {
-    if coords.is_empty() {
+    // Non-finite entries (CF-masked `NaN`s) are never selectable, so an axis with no finite value
+    // is empty for selection, exactly like an all-masked `CoordValues::MaskedInteger` axis.
+    if !coords.iter().any(|v| v.is_finite()) {
         return Err(ZarrError::InvalidSel {
             detail: format!("coordinate array for dimension {:?} is empty", spec.dim),
         });
@@ -623,7 +635,7 @@ pub fn resolve_sel_indices(
 
     let c_min = coords.iter().copied().fold(f64::INFINITY, f64::min);
     let c_max = coords.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let descending = is_monotonic_descending(coords);
+    let descending = is_monotonic_descending(coords.iter().copied().filter(|v| v.is_finite()));
     let fmt_bound = |v: f64| match cf_time {
         Some(cf) => cf.decode_to_iso(v).unwrap_or_else(|| format!("{v}")),
         None => format!("{v}"),
