@@ -67,7 +67,7 @@ pub struct PyTable {
 
 impl PyTable {
     /// Build a [`PyTable`] from a list of JSON row objects, inferring typed Arrow columns
-    /// (`Int64`, `Float64`, `Bool`, or `Utf8` fallback).
+    /// (`Int64`, `UInt64`, `Float64`, `Bool`, or `Utf8` fallback).
     pub fn from_json_rows(rows: Vec<serde_json::Map<String, serde_json::Value>>) -> Self {
         let num_rows = rows.len();
         let mut col_names: Vec<String> = Vec::new();
@@ -79,50 +79,9 @@ impl PyTable {
             }
         }
 
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum ColKind {
-            Unknown,
-            Bool,
-            Int64,
-            Float64,
-            Utf8,
-        }
-
         let mut columns = Vec::with_capacity(col_names.len());
         for name in col_names {
-            let mut kind = ColKind::Unknown;
-            for row in &rows {
-                let Some(val) = row.get(&name) else { continue };
-                match val {
-                    serde_json::Value::Null => {}
-                    serde_json::Value::Bool(_) => {
-                        kind = match kind {
-                            ColKind::Unknown | ColKind::Bool => ColKind::Bool,
-                            _ => ColKind::Utf8,
-                        };
-                    }
-                    serde_json::Value::Number(n) => {
-                        if n.is_i64() {
-                            kind = match kind {
-                                ColKind::Unknown | ColKind::Int64 => ColKind::Int64,
-                                ColKind::Float64 => ColKind::Float64,
-                                _ => ColKind::Utf8,
-                            };
-                        } else {
-                            kind = match kind {
-                                ColKind::Unknown | ColKind::Int64 | ColKind::Float64 => {
-                                    ColKind::Float64
-                                }
-                                _ => ColKind::Utf8,
-                            };
-                        }
-                    }
-                    _ => {
-                        kind = ColKind::Utf8;
-                    }
-                }
-            }
-
+            let kind = infer_col_kind(rows.iter().filter_map(|r| r.get(&name)));
             let data = match kind {
                 ColKind::Bool => ArrowColumnData::Bool(
                     rows.iter()
@@ -132,6 +91,11 @@ impl PyTable {
                 ColKind::Int64 => ArrowColumnData::Int64(
                     rows.iter()
                         .map(|r| r.get(&name).and_then(|v| v.as_i64()))
+                        .collect(),
+                ),
+                ColKind::UInt64 => ArrowColumnData::UInt64(
+                    rows.iter()
+                        .map(|r| r.get(&name).and_then(|v| v.as_u64()))
                         .collect(),
                 ),
                 ColKind::Float64 => ArrowColumnData::Float64(
@@ -156,6 +120,51 @@ impl PyTable {
             arrow: Arc::new(ArrowTable::new(num_rows, columns)),
             rows,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColKind {
+    Unknown,
+    Bool,
+    Int64,
+    UInt64,
+    Float64,
+    Utf8,
+}
+
+/// Infer the narrowest lossless Arrow type for a column's non-missing JSON values.
+///
+/// Integers stay `Int64` unless a value exceeds `i64::MAX`, which makes the column `UInt64`
+/// when every other integer is non-negative, or `Utf8` when it also holds a negative value
+/// (no 64-bit integer type covers both). Any non-integer number promotes to `Float64`.
+/// Mixing numbers, bools, strings, arrays or objects falls back to `Utf8`.
+fn infer_col_kind<'a>(values: impl Iterator<Item = &'a serde_json::Value>) -> ColKind {
+    let (mut bool_, mut number, mut other) = (false, false, false);
+    let (mut negative, mut above_i64, mut float) = (false, false, false);
+    for val in values {
+        match val {
+            serde_json::Value::Null => {}
+            serde_json::Value::Bool(_) => bool_ = true,
+            serde_json::Value::Number(n) => {
+                number = true;
+                match n.as_i64() {
+                    Some(i) => negative |= i < 0,
+                    None if n.is_u64() => above_i64 = true,
+                    None => float = true,
+                }
+            }
+            _ => other = true,
+        }
+    }
+    match (bool_, number, other) {
+        (false, false, false) => ColKind::Unknown,
+        (true, false, false) => ColKind::Bool,
+        (false, true, false) if float => ColKind::Float64,
+        (false, true, false) if above_i64 && negative => ColKind::Utf8,
+        (false, true, false) if above_i64 => ColKind::UInt64,
+        (false, true, false) => ColKind::Int64,
+        _ => ColKind::Utf8,
     }
 }
 

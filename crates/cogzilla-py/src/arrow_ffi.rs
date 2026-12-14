@@ -12,7 +12,7 @@ use arrow_array::types::{
 use arrow_array::{
     Array, ArrayAccessor, ArrayRef, BinaryArray, BooleanArray, Float64Array, Int64Array,
     RecordBatch, RecordBatchIterator, RecordBatchOptions, RecordBatchReader, StringArray,
-    downcast_dictionary_array,
+    UInt64Array, downcast_dictionary_array,
 };
 use arrow_schema::{DataType, Field, Schema};
 use cogzilla_tiler::ffi_abi::{
@@ -28,6 +28,7 @@ use pyo3::types::PyCapsule;
 pub enum ArrowColumnData {
     Utf8(Vec<Option<String>>),
     Int64(Vec<Option<i64>>),
+    UInt64(Vec<Option<u64>>),
     Float64(Vec<Option<f64>>),
     Bool(Vec<Option<bool>>),
     Binary(Vec<Option<Vec<u8>>>),
@@ -38,6 +39,7 @@ impl ArrowColumnData {
         match self {
             Self::Utf8(v) => v.len(),
             Self::Int64(v) => v.len(),
+            Self::UInt64(v) => v.len(),
             Self::Float64(v) => v.len(),
             Self::Bool(v) => v.len(),
             Self::Binary(v) => v.len(),
@@ -101,6 +103,7 @@ pub fn arrow_table_to_c_stream_capsule(
                     Arc::new(StringArray::from_iter(values.iter().map(Option::as_deref)))
                 }
                 ArrowColumnData::Int64(values) => Arc::new(Int64Array::from_iter(values.iter())),
+                ArrowColumnData::UInt64(values) => Arc::new(UInt64Array::from_iter(values.iter())),
                 ArrowColumnData::Float64(values) => {
                     Arc::new(Float64Array::from_iter(values.iter()))
                 }

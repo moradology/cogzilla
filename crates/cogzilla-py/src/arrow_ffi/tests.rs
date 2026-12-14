@@ -36,6 +36,10 @@ fn export_column_values() {
                 ArrowColumnData::Int64(vec![Some(-2), None, Some(0)]),
             ),
             (
+                "unsigned",
+                ArrowColumnData::UInt64(vec![Some(u64::MAX), None, Some((1 << 63) + 1)]),
+            ),
+            (
                 "float",
                 ArrowColumnData::Float64(vec![Some(1.5), None, Some(0.0)]),
             ),
@@ -58,6 +62,11 @@ fn export_column_values() {
     let columns: Vec<ArrayRef> = vec![
         Arc::new(StringArray::from(vec![Some("café"), None, Some("")])),
         Arc::new(Int64Array::from(vec![Some(-2), None, Some(0)])),
+        Arc::new(UInt64Array::from(vec![
+            Some(u64::MAX),
+            None,
+            Some((1 << 63) + 1),
+        ])),
         Arc::new(Float64Array::from(vec![Some(1.5), None, Some(0.0)])),
         Arc::new(BooleanArray::from(vec![Some(true), None, Some(false)])),
         Arc::new(BinaryArray::from(vec![
@@ -69,6 +78,7 @@ fn export_column_values() {
     let schema = Arc::new(Schema::new(vec![
         Field::new("text", DataType::Utf8, true),
         Field::new("integer", DataType::Int64, true),
+        Field::new("unsigned", DataType::UInt64, true),
         Field::new("float", DataType::Float64, true),
         Field::new("bool", DataType::Boolean, true),
         Field::new("geometry", DataType::Binary, true),
@@ -81,6 +91,21 @@ fn export_column_values() {
         let (actual_schema, batches) = read_capsule_batches(capsule.bind(py));
         assert_eq!(actual_schema, schema);
         assert_eq!(batches, [expected]);
+
+        // The C Data Interface sees format "L", 8-byte aligned values and a validity bitmap.
+        let unsigned = batches[0].column(2).to_data();
+        let (array, schema) = arrow_array::ffi::to_ffi(&unsigned).unwrap();
+        assert_eq!(schema.format(), "L");
+        assert_eq!(array.null_count(), 1);
+        let validity = array.buffer(0).cast::<u8>();
+        let values = array.buffer(1).cast::<u64>();
+        assert!(values.is_aligned());
+        // SAFETY: Both buffers belong to the live three-row array exported above.
+        unsafe {
+            assert_eq!(*validity & 0b111, 0b101);
+            assert_eq!(*values, u64::MAX);
+            assert_eq!(*values.add(2), (1 << 63) + 1);
+        }
     });
 }
 
