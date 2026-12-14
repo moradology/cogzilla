@@ -14,9 +14,9 @@ use cogzilla_tiler::OutputFormat;
 use cogzilla_tiler::SampleType;
 use cogzilla_tiler::Selection;
 use cogzilla_tiler::pgstac_ops::{
-    TemporalRasterParams, TemporalWindowScenes, composite_windows_point, composite_windows_raster,
-    compute_temporal_feature_stats, pad_degenerate_wgs84_bbox, resolve_temporal_part_dims,
-    resolve_temporal_tile_geom, temporal_window_cache_sig,
+    TemporalRasterParams, TemporalWindowScenes, TemporalWindowSig, composite_windows_point,
+    composite_windows_raster, compute_temporal_feature_stats, pad_degenerate_wgs84_bbox,
+    resolve_temporal_part_dims, resolve_temporal_tile_geom, temporal_window_cache_sig,
 };
 use cogzilla_tiler::{CrsModel, TileCoord, tile_bounds_3857};
 use hyper::StatusCode;
@@ -367,6 +367,36 @@ fn temporal_tile_cache_key(
     format!("{key}|[{sig}]")
 }
 
+/// Cache signature for a temporal tile: each window's datetime and selection plus every item's
+/// ordered resolved asset hrefs, so a moved asset URL can never reuse a composite cached for the
+/// old one (#2772). Items whose hrefs fail to resolve sign as no hrefs; they render nothing.
+fn temporal_tile_sig(
+    plans: &[WindowPlan],
+    per_win: &[Arc<Vec<MosaicItem>>],
+    asset_names: &[String],
+) -> String {
+    let entries: Vec<TemporalWindowSig> = plans
+        .iter()
+        .zip(per_win)
+        .map(|(p, items)| {
+            let scenes = items
+                .iter()
+                .map(|it| {
+                    let hrefs =
+                        asset_hrefs(it, asset_names.iter().map(String::as_str)).unwrap_or_default();
+                    (item_name(it), hrefs)
+                })
+                .collect();
+            (
+                p.range.normalized_key(),
+                p.selection.name().into_owned(),
+                scenes,
+            )
+        })
+        .collect();
+    temporal_window_cache_sig(&entries)
+}
+
 struct PgTemporalTileReq<'a> {
     base: &'a str,
     rest: &'a [&'a str],
@@ -448,24 +478,12 @@ async fn handle_temporal_tile(
     )
     .await;
 
-    let sig_entries: Vec<_> = rw
-        .plans
-        .iter()
-        .zip(&per_win)
-        .map(|(p, items)| {
-            (
-                p.range.normalized_key(),
-                p.selection.name().into_owned(),
-                items.iter().map(item_name).collect(),
-            )
-        })
-        .collect();
     let cache_key = temporal_tile_cache_key(
         base,
         rest,
         ctx.raw_query,
         &pq.negotiation,
-        &temporal_window_cache_sig(&sig_entries),
+        &temporal_tile_sig(&rw.plans, &per_win, &rw.asset_names),
     );
     let auto_fmt =
         crate::http::format::FormatRequest::is_auto_request((!ext.is_empty()).then_some(ext), &pq);

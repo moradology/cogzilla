@@ -226,20 +226,40 @@ pub async fn composite_windows_point<S: CogBlockStore>(
 pub use crate::encode::encode_raw_f32_or_npy;
 pub use crate::mosaic::bitemporal::compute_temporal_feature_stats;
 
+/// One temporal window's contribution to the tile cache signature: the normalised datetime key,
+/// the pixel-selection name, and every scene as `(item_name, ordered resolved asset hrefs)`.
+pub type TemporalWindowSig = (String, String, Vec<(String, Vec<String>)>);
+
 /// Build the per-window cache signature for temporal mosaic tiles.
-pub fn temporal_window_cache_sig(entries: &[(String, String, Vec<String>)]) -> String {
-    entries
-        .iter()
-        .enumerate()
-        .map(|(i, (dt_key, sel_name, ids))| {
-            format!(
-                "t{}:dt={dt_key}:ps={sel_name}:items=[{}]",
-                i + 1,
-                ids.join(",")
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(";")
+///
+/// The signature covers each scene's ordered resolved asset hrefs, not just its item name, so an
+/// item whose asset moves to another URL gets a new key. Every variable-length field is
+/// length-prefixed (`{len}:{value}`) and every list carries its count, so no two distinct inputs
+/// can encode to the same string whatever characters the IDs or URLs contain.
+pub fn temporal_window_cache_sig(entries: &[TemporalWindowSig]) -> String {
+    use std::fmt::Write as _;
+    fn field(out: &mut String, s: &str) {
+        let _ = write!(out, "{}:{s}", s.len());
+    }
+    let mut out = String::new();
+    for (i, (dt_key, sel_name, scenes)) in entries.iter().enumerate() {
+        let _ = write!(out, "t{}(dt=", i + 1);
+        field(&mut out, dt_key);
+        out.push_str(",ps=");
+        field(&mut out, sel_name);
+        let _ = write!(out, ",scenes={}[", scenes.len());
+        for (name, hrefs) in scenes {
+            out.push('(');
+            field(&mut out, name);
+            let _ = write!(out, ",hrefs={}[", hrefs.len());
+            for h in hrefs {
+                field(&mut out, h);
+            }
+            out.push_str("])");
+        }
+        out.push_str("]);");
+    }
+    out
 }
 
 /// Resolve output dimensions for a temporal bbox/feature composite from the first COG's resolution
