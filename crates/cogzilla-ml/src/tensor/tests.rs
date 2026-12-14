@@ -179,3 +179,11 @@ fn decode_safetensors_and_parse_tar_reject_malformed_inputs() {
     buf[0] ^= 0xFF; // corrupt name byte without updating checksum
     assert!(parse_tar_entries(&buf).is_err());
 }
+
+#[test]
+fn pax_record_length_overflow_is_rejected_without_panic() {
+    let payload = b"18446744073709551609 x=y\n";
+    let (mut path, mut size) = (None, None);
+    let err = parse_pax_records(payload, &mut path, &mut size).unwrap_err();
+    assert!(matches!(err, TensorError::InvalidTar(_)), "got: {err}");
+}

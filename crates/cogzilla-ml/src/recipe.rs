@@ -518,10 +518,9 @@ impl<'a> TomlValueParser<'a> {
     }
 
     fn parse_unicode_escape(&mut self, digits: usize) -> Result<char, MlError> {
-        if self.rest().len() < digits {
-            return Err(self.err("truncated unicode escape"));
-        }
-        let hex = &self.rest()[..digits];
+        let Some(hex) = self.rest().get(..digits) else {
+            return Err(self.err("truncated or malformed unicode escape"));
+        };
         if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(self.err(format!("invalid unicode escape {hex:?}")));
         }
