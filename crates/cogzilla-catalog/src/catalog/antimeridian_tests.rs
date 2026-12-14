@@ -340,3 +340,37 @@ fn antimeridian_differential_oracle_matches_exact_wgs84_selection() {
         "oracle too sparse: {nonempty}"
     );
 }
+
+#[test]
+fn stac_feature_collection_splits_fiji_before_scan_limit() {
+    let cat = InMemoryCatalog::from_json_str(
+        r#"{
+        "type":"FeatureCollection",
+        "features":[
+            {"type":"Feature","bbox":[170,-10,-170,10],"properties":{"priority":10},
+             "assets":{"data":{"href":"/fiji.tif"}}},
+            {"type":"Feature","bbox":[-1,-1,1,1],"properties":{"priority":1},
+             "assets":{"data":{"href":"/greenwich.tif"}}}
+        ]
+    }"#,
+    )
+    .unwrap();
+    let q = CatalogQuery {
+        bbox_3857: [-1000., -1000., 1000., 1000.],
+        scan_limit: Some(1),
+        ..Default::default()
+    };
+    assert_eq!(run(&cat, &q), ["/greenwich.tif"]);
+    for lon in [-175., 175.] {
+        assert_eq!(
+            run(&cat, &query([lon, 0., lon, 0.], None, None)),
+            ["/fiji.tif"]
+        );
+    }
+    let world = CatalogQuery {
+        bbox_3857: [-ORIGIN_SHIFT, -1000., ORIGIN_SHIFT, 1000.],
+        scan_limit: Some(2),
+        ..Default::default()
+    };
+    assert_eq!(run(&cat, &world), ["/fiji.tif", "/greenwich.tif"]);
+}

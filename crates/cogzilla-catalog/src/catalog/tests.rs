@@ -1396,3 +1396,27 @@ fn mosaicjson_wide_query_preserves_meter_overlap() {
         assert_eq!(hits.len(), usize::from(west < 0.), "west={west}");
     }
 }
+
+#[test]
+fn mosaicjson_half_open_bounds_preserve_submeter_overlaps() {
+    let cat = load_catalog_json_str(
+        r#"{
+        "mosaicjson":"0.0.3","minzoom":1,"maxzoom":1,"quadkey_zoom":1,
+        "tiles":{"0":["/west.tif"],"1":["/east.tif"],"3":["/south.tif"]}
+    }"#,
+    )
+    .unwrap();
+    for east in [0.5, 0.000_000_5] {
+        assert_eq!(
+            cat.query_bbox_3857(-1_000_000.0, 100.0, east, 1_000_100.0),
+            ["/west.tif", "/east.tif"]
+        );
+    }
+    assert_eq!(cat.query_bbox_3857(-100., 0., 0., 100.), ["/west.tif"]);
+    assert_eq!(cat.query_bbox_3857(0., 0., 100., 100.), ["/east.tif"]);
+    assert_eq!(cat.query_bbox_3857(0., 0., 0., 0.), ["/south.tif"]);
+    assert_eq!(
+        cat.query_bbox_3857(0., -0.5, 100., 100.),
+        ["/east.tif", "/south.tif"]
+    );
+}

@@ -353,7 +353,7 @@ impl<T> std::fmt::Debug for Fold<T> {
 enum State<T> {
     /// `first`, `highest`, and `lowest`: the value kept so far.
     Kept(Vec<T>),
-    /// The retained planes and the original comparison score for the retained last band.
+    /// Each retained data sample has its own score because band masks can differ.
     LastBand {
         kept: Vec<T>,
         scores: Vec<LastBandScore>,
@@ -592,8 +592,8 @@ impl<T: Sample> Fold<T> {
                         State::Kept(vec![T::NAN; len])
                     }
                     Selection::LastBandLow | Selection::LastBandHigh => State::LastBand {
-                        kept: vec![T::NAN; len],
-                        scores: vec![LastBandScore::Float(f64::NAN); pixels],
+                        kept: vec![T::NAN; len.saturating_sub(pixels)],
+                        scores: vec![LastBandScore::Float(f64::NAN); len.saturating_sub(pixels)],
                     },
                     Selection::Mean => State::Moments {
                         anchor: Vec::new(),
@@ -683,9 +683,11 @@ impl<T: Sample> Fold<T> {
             }
             Selection::LastBandHigh | Selection::LastBandLow => {
                 return bands
+                    .saturating_sub(1)
                     .saturating_mul(pixels)
-                    .saturating_mul(std::mem::size_of::<T>())
-                    .saturating_add(pixels.saturating_mul(std::mem::size_of::<LastBandScore>()));
+                    .saturating_mul(
+                        std::mem::size_of::<T>() + std::mem::size_of::<LastBandScore>(),
+                    );
             }
             Selection::Count => return pixels.saturating_mul(std::mem::size_of::<T>()),
             _ => std::mem::size_of::<T>(),
@@ -728,7 +730,6 @@ impl<T: Sample> Fold<T> {
     }
 
     /// Add a last-band scene with its own nodata score and optional independently sampled scores.
-    /// A score is retained alongside the mask of the corresponding last-band sample.
     pub fn add_last_band(
         &mut self,
         scene: impl Iterator<Item = T>,
@@ -739,41 +740,30 @@ impl<T: Sample> Fold<T> {
         let State::LastBand { kept, scores } = &mut self.state else {
             return;
         };
-        let scene: Vec<T> = scene.take(kept.len()).collect();
-        if scene.len() != kept.len() || exact_scores.is_some_and(|v| v.values.len() != self.pixels)
-        {
+        let len = self.bands * self.pixels;
+        let scene: Vec<T> = scene.take(len).collect();
+        if scene.len() != len || exact_scores.is_some_and(|v| v.values.len() != self.pixels) {
             return;
         }
         self.scenes += 1;
         self.integer &= integer;
-        let last = (self.bands - 1) * self.pixels;
+        let last = kept.len();
         let order = if self.method == Selection::LastBandHigh {
             std::cmp::Ordering::Greater
         } else {
             std::cmp::Ordering::Less
         };
-        for (pixel, kept_score) in scores.iter_mut().enumerate() {
-            let score_sample = scene[last + pixel];
-            let (score, valid) = exact_scores.map_or_else(
-                || {
-                    let valid = !score_sample.is_nan();
-                    let score = if valid { score_sample } else { absent };
-                    (score.last_band_score(), valid)
-                },
-                |exact| {
-                    let sample = exact.values[pixel];
-                    (sample.unwrap_or(exact.absent), sample.is_some())
-                },
-            );
-            let wins = score.compare(*kept_score) == Some(order);
-            if (wins && valid) || kept[last + pixel].is_nan() {
-                *kept_score = score;
-                // This plane is dropped at finish. Keep only its validity here.
-                kept[last + pixel] = if valid { T::ZERO } else { T::NAN };
-            }
+        for (pixel, &sample) in scene[last..].iter().enumerate() {
+            let score = match exact_scores {
+                Some(exact) => exact.values[pixel].unwrap_or(exact.absent),
+                None => (if sample.is_nan() { absent } else { sample }).last_band_score(),
+            };
             for index in (pixel..last).step_by(self.pixels) {
-                if (wins && !scene[index].is_nan()) || kept[index].is_nan() {
+                if !scene[index].is_nan()
+                    && (kept[index].is_nan() || score.compare(scores[index]) == Some(order))
+                {
                     kept[index] = scene[index];
+                    scores[index] = score;
                 }
             }
         }
@@ -1106,8 +1096,7 @@ impl<T: Sample> Fold<T> {
         let cast = |v: f64| T::from_f64(if integer { v.trunc() } else { v });
         let values = match self.state {
             State::Kept(kept) => kept,
-            State::LastBand { mut kept, .. } => {
-                kept.truncate(len - self.pixels);
+            State::LastBand { kept, .. } => {
                 return Some(Selected {
                     bands: self.bands - 1,
                     values: kept,

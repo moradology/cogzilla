@@ -200,6 +200,32 @@ fn first_keeps_the_first_value_and_knows_when_it_is_done() {
 }
 
 #[test]
+fn last_band_scores_follow_valid_samples_per_band() {
+    for (method, [first, best, middle]) in [
+        (Selection::LastBandHigh, [5., 100., 50.]),
+        (Selection::LastBandLow, [50., 1., 10.]),
+    ] {
+        let scenes = [
+            scene(&[10., first]),
+            scene(&[N, best]),
+            scene(&[30., middle]),
+        ];
+        assert_eq!(select(method, &scenes, 2, 1, true).unwrap().values, [30.]);
+
+        // Only the second band can accept the best score.
+        let scenes = [
+            scene(&[10., N, first]),
+            scene(&[N, 20., best]),
+            scene(&[30., 40., middle]),
+        ];
+        assert_eq!(
+            select(method, &scenes, 3, 1, true).unwrap().values,
+            [30., 20.]
+        );
+    }
+}
+
+#[test]
 fn the_last_band_decides_and_is_left_out() {
     // Two bands of three pixels: values, then the band that decides.
     let scenes = [
