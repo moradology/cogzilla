@@ -342,3 +342,52 @@ fn temporal_tile_cache_key_salts_negotiated_format() {
         key(Negotiation::Off)
     );
 }
+
+/// #2772: an item that keeps its collection, ID, datetime and selection but whose asset moves from
+/// `A.tif` to `B.tif` must miss the cached `A.tif` composite, conditionally and unconditionally.
+#[tokio::test]
+async fn temporal_tile_moved_asset_href_misses_stale_composite() {
+    use crate::http::accept::Negotiation;
+    let engine = crate::engine::TileEngine::with_store_and_tile_cache(
+        Arc::new(cogzilla_tiler::CogStore::new(1 << 20)),
+        1 << 20,
+    );
+    let plans = [make_plan("2023-01-01/2023-01-31", Selection::First)];
+    let names = ["data".to_string()];
+    let rest = ["tiles", "WebMercatorQuad", "1", "0", "0"];
+    let key_for = |href: &str| {
+        let per_win = [Arc::new(vec![make_item("i1", &[("data", href)], None)])];
+        let sig = temporal_tile_sig(&plans, &per_win, &names);
+        temporal_tile_cache_key("abc", &rest, "expression=t1_data", &Negotiation::Off, &sig)
+    };
+    let render = |body: &'static [u8]| async move {
+        Ok::<_, TilerError>((Bytes::from_static(body), "image/png", TileHeaders::new()))
+    };
+
+    let a = engine
+        .tile_cache
+        .get_or_render(key_for("s3://b/A.tif"), || render(b"A-pixels"))
+        .await
+        .unwrap();
+    let old_etag = to_http_response_cached(&engine, Ok(a), None)
+        .headers()
+        .get(axum::http::header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    for inm in [Some(old_etag.as_str()), None] {
+        let b = engine
+            .tile_cache
+            .get_or_render(key_for("s3://b/B.tif"), || render(b"B-pixels"))
+            .await;
+        let resp = to_http_response_cached(&engine, b, inm);
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_ne!(
+            resp.headers()[axum::http::header::ETAG].to_str().unwrap(),
+            old_etag
+        );
+        assert_eq!(resp_body_string(resp).await, "B-pixels");
+    }
+}

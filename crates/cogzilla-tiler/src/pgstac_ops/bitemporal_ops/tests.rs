@@ -34,21 +34,68 @@ fn whole_integer(_req: &RenderStyle, st: SampleType) -> bool {
     )
 }
 
+fn sig_win(dt: &str, sel: &str, scenes: &[(&str, &[&str])]) -> TemporalWindowSig {
+    (
+        dt.into(),
+        sel.into(),
+        scenes
+            .iter()
+            .map(|(n, h)| ((*n).into(), h.iter().map(|s| (*s).into()).collect()))
+            .collect(),
+    )
+}
+
 #[test]
-fn temporal_window_cache_sig_formats_windows_deterministically() {
+fn temporal_window_cache_sig_is_deterministic_and_length_framed() {
     assert_eq!(temporal_window_cache_sig(&[]), "");
     let entries = vec![
-        (
-            "2023-01-01/2023-01-31".into(),
-            "first".into(),
-            vec!["item-a".into(), "item-b".into()],
-        ),
-        ("2024-01-01/2024-01-31".into(), "mean".into(), vec![]),
+        sig_win("2023-01", "first", &[("c/a", &["s3://x/A.tif"])]),
+        sig_win("2024-01", "mean", &[]),
     ];
     assert_eq!(
         temporal_window_cache_sig(&entries),
-        "t1:dt=2023-01-01/2023-01-31:ps=first:items=[item-a,item-b];t2:dt=2024-01-01/2024-01-31:ps=mean:items=[]"
+        "t1(dt=7:2023-01,ps=5:first,scenes=1[(3:c/a,hrefs=1[12:s3://x/A.tif])]);\
+         t2(dt=7:2024-01,ps=4:mean,scenes=0[]);"
     );
+    assert_eq!(
+        temporal_window_cache_sig(&entries),
+        temporal_window_cache_sig(&entries.clone())
+    );
+}
+
+/// #2772: same item, datetime and selection with a moved asset must change the key, and no
+/// reordering or regrouping of hrefs across assets, scenes or windows may collide.
+#[test]
+fn temporal_window_cache_sig_distinguishes_hrefs_order_and_boundaries() {
+    let sig = |w: &[TemporalWindowSig]| temporal_window_cache_sig(w);
+    let variants = [
+        vec![sig_win("d", "first", &[("c/i", &["A.tif"])])],
+        vec![sig_win("d", "first", &[("c/i", &["B.tif"])])],
+        vec![sig_win("d", "first", &[("c/i", &["A.tif", "B.tif"])])],
+        vec![sig_win("d", "first", &[("c/i", &["B.tif", "A.tif"])])],
+        vec![sig_win("d", "first", &[("c/i", &["A.tif,B.tif"])])],
+        vec![sig_win(
+            "d",
+            "first",
+            &[("c/i", &["A.tif"]), ("c/i", &["B.tif"])],
+        )],
+        vec![sig_win("d", "first", &[("c/i", &["A.tif"]), ("c/j", &[])])],
+        vec![
+            sig_win("d", "first", &[("c/i", &["A.tif"])]),
+            sig_win("d", "first", &[("c/i", &["B.tif"])]),
+        ],
+        vec![
+            sig_win("d", "first", &[("c/i", &["A.tif"])]),
+            sig_win("d", "first", &[]),
+        ],
+        vec![sig_win("d", "first", &[("c/i", &["A.tif])])"])])],
+    ];
+    let sigs: Vec<String> = variants.iter().map(|v| sig(v)).collect();
+    for (i, a) in sigs.iter().enumerate() {
+        for b in &sigs[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
 }
 
 #[test]
