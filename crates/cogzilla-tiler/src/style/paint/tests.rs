@@ -119,9 +119,8 @@ fn one_band_goes_through_the_colour_map_and_is_opaque_where_it_has_a_value() {
     assert_eq!(rgba[4..8], [0, 0, 0, 0]);
     assert_eq!(rgba[8..12], colour(64));
     assert_eq!(rgba[12..16], colour(255));
-    // An infinity is a value: clipped to the range like any other, as numpy clips it.
-    assert_eq!(rgba[16..20], colour(255));
-    assert_eq!(rgba[20..24], colour(0));
+    // An infinity is no value, as for a single scene's colour map.
+    assert_eq!(rgba[16..24], [0; 8]);
     // Of two bands under one band's paint, the first is the picture.
     let two = Selected {
         bands: 2,
@@ -275,11 +274,11 @@ fn plainly(paint: &Paint, selected: &Selected, pixels: usize) -> Vec<u8> {
                     selected.values[pixels + i],
                     selected.values[2 * pixels + i],
                 ];
-                if v.iter().all(|v| v.is_nan()) {
+                if v.iter().all(|v| !v.is_finite()) {
                     continue;
                 }
                 for k in 0..3 {
-                    px[k] = if v[k].is_nan() {
+                    px[k] = if !v[k].is_finite() {
                         0
                     } else {
                         rescale_byte(v[k], min[k], max[k])
@@ -295,13 +294,13 @@ fn plainly(paint: &Paint, selected: &Selected, pixels: usize) -> Vec<u8> {
                     selected.values[pixels + i],
                     selected.values[2 * pixels + i],
                 ];
-                if v.iter().all(|v| v.is_nan()) {
+                if v.iter().all(|v| !v.is_finite()) {
                     continue;
                 }
                 let [ru, gu, bu] = cogzilla_kernel::lupton_rgb_u8(
-                    if v[0].is_nan() { 0.0 } else { v[0] },
-                    if v[1].is_nan() { 0.0 } else { v[1] },
-                    if v[2].is_nan() { 0.0 } else { v[2] },
+                    if v[0].is_finite() { v[0] } else { 0.0 },
+                    if v[1].is_finite() { v[1] } else { 0.0 },
+                    if v[2].is_finite() { v[2] } else { 0.0 },
                     params,
                 );
                 px[0] = ru;
@@ -319,7 +318,7 @@ fn plainly(paint: &Paint, selected: &Selected, pixels: usize) -> Vec<u8> {
             };
             let lut = (colormap != ColormapName::Grayscale).then(|| colormap.lut());
             for (px, v) in out.chunks_exact_mut(4).zip(&selected.values) {
-                if !v.is_nan() {
+                if v.is_finite() {
                     let level = rescale_byte(*v, min, max);
                     match lut {
                         Some(lut) => px[..3].copy_from_slice(&lut.rgb()[usize::from(level)]),
@@ -439,6 +438,95 @@ fn the_quick_way_paints_what_the_plain_way_does() {
                     "round {round}: {paint:?} of {bands}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn an_infinity_is_no_value_in_every_paint() {
+    let (nan, inf) = (f32::NAN, f32::INFINITY);
+    let samples = [3.0, 70.0, nan, inf, -inf];
+    let params = LuptonParams::default();
+    let paints = [
+        Paint::Gray {
+            min: 0.0,
+            max: 100.0,
+            colormap: ColormapName::Grayscale,
+        },
+        Paint::Gray {
+            min: 0.0,
+            max: 100.0,
+            colormap: ColormapName::Viridis,
+        },
+        Paint::Rgb {
+            min: [0.0; 3],
+            max: [100.0; 3],
+        },
+        Paint::Lupton(params),
+        Paint::Bivariate {
+            min: [0.0; 2],
+            max: [100.0; 2],
+            colormap: Colormap2dName::ALL[0],
+        },
+    ];
+    // Every tuple of the samples, band-major, as many bands as the paint reads.
+    for paint in &paints {
+        let bands = match paint {
+            Paint::Gray { .. } => 1,
+            Paint::Bivariate { .. } => 2,
+            _ => 3,
+        };
+        let pixels = samples.len().pow(bands as u32);
+        let tuple = |i: usize| -> Vec<f32> {
+            (0..bands)
+                .map(|k| samples[i / samples.len().pow(k as u32) % samples.len()])
+                .collect()
+        };
+        let values = (0..bands)
+            .flat_map(|k| (0..pixels).map(move |i| (i, k)))
+            .map(|(i, k)| tuple(i)[k])
+            .collect();
+        let rgba = paint.rgba(&Selected { bands, values }, pixels);
+        for (i, px) in rgba.chunks_exact(4).enumerate() {
+            let v = tuple(i);
+            let finite = v.iter().filter(|v| v.is_finite()).count();
+            // Two bands are one picture; any other has a value where any band has one.
+            let expected: [u8; 4] = match paint {
+                Paint::Bivariate { .. } if finite < 2 => [0; 4],
+                _ if finite == 0 => [0; 4],
+                Paint::Gray { colormap, .. } => {
+                    let level = (f64::from(v[0]) / 100.0 * 255.0) as u8;
+                    match colormap {
+                        ColormapName::Grayscale => [level, level, level, 255],
+                        _ => {
+                            let [r, g, b] = colormap.lut().rgb()[usize::from(level)];
+                            [r, g, b, 255]
+                        }
+                    }
+                }
+                Paint::Rgb { .. } => {
+                    let level = |v: f32| match v.is_finite() {
+                        true => (f64::from(v) / 100.0 * 255.0) as u8,
+                        false => 0,
+                    };
+                    [level(v[0]), level(v[1]), level(v[2]), 255]
+                }
+                Paint::Lupton(_) => {
+                    let value = |v: f32| if v.is_finite() { v } else { 0.0 };
+                    let [r, g, b] = cogzilla_kernel::lupton_rgb_u8(
+                        value(v[0]),
+                        value(v[1]),
+                        value(v[2]),
+                        &params,
+                    );
+                    [r, g, b, 255]
+                }
+                Paint::Bivariate { .. } => {
+                    assert_eq!(px[3], 255, "{paint:?} {v:?}");
+                    continue;
+                }
+            };
+            assert_eq!(px, expected, "{paint:?} {v:?}");
         }
     }
 }

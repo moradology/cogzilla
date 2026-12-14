@@ -7,7 +7,7 @@
 //! - a value becomes a byte by `rio_tiler.utils.linear_rescale`, in double precision;
 //! - a colour formula works on those bytes;
 //! - one band is then looked up in the colour map, or is the grey itself without one;
-//! - a pixel is transparent where no band of it has a value, and a band without one
+//! - a pixel is transparent where no band of it has a finite value, and a band without one
 //!   among bands that have is 0 (`rescale_image` and `ImageData._mask`).
 
 use cogzilla_kernel::{ColorFormula, Colormap2dName, ColormapName, LuptonParams};
@@ -182,14 +182,14 @@ impl Paint {
                     .map(|((r, g), b)| {
                         // A band without a value among bands that have one is 0.
                         let level = |k: usize, v: f32| {
-                            if v.is_nan() {
-                                0
-                            } else {
+                            if v.is_finite() {
                                 rescale_byte(v, min[k], max[k])
+                            } else {
+                                0
                             }
                         };
                         let px = [level(0, *r), level(1, *g), level(2, *b), 255];
-                        if r.is_nan() && g.is_nan() && b.is_nan() {
+                        if !r.is_finite() && !g.is_finite() && !b.is_finite() {
                             NOTHING
                         } else {
                             px
@@ -204,13 +204,14 @@ impl Paint {
                     .zip(green)
                     .zip(blue)
                     .map(|((r, g), b)| {
-                        if r.is_nan() && g.is_nan() && b.is_nan() {
+                        if !r.is_finite() && !g.is_finite() && !b.is_finite() {
                             NOTHING
                         } else {
+                            let value = |v: f32| if v.is_finite() { v } else { 0.0 };
                             let [ru, gu, bu] = cogzilla_kernel::lupton_rgb_u8(
-                                if r.is_nan() { 0.0 } else { *r },
-                                if g.is_nan() { 0.0 } else { *g },
-                                if b.is_nan() { 0.0 } else { *b },
+                                value(*r),
+                                value(*g),
+                                value(*b),
                                 params,
                             );
                             [ru, gu, bu, 255]
@@ -233,7 +234,7 @@ impl Paint {
                     values
                         .map(|v| {
                             let level = after(rescale_byte(*v, min, max));
-                            if v.is_nan() {
+                            if !v.is_finite() {
                                 NOTHING
                             } else {
                                 [level, level, level, 255]
@@ -249,7 +250,7 @@ impl Paint {
                             let colour = lut.rgba_u32()
                                 [usize::from(after(rescale_byte(*v, min, max)))]
                                 | OPAQUE;
-                            if v.is_nan() {
+                            if !v.is_finite() {
                                 NOTHING
                             } else {
                                 colour.to_le_bytes()
