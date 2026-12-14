@@ -9,6 +9,14 @@ fn map_err(e: tifflzw::Error) -> CodecError {
             expected: capacity,
             got: required,
         },
+        other => CodecError::Lzw(lzw_static_msg(&other)),
+    }
+}
+
+fn lzw_static_msg(e: &tifflzw::Error) -> &'static str {
+    match e {
+        tifflzw::Error::MissingEoi => "LZW stream ended without EOI",
+        _ => "invalid TIFF LZW stream",
     }
 }
 
@@ -24,7 +32,7 @@ impl LzwDecoder {
 
     /// Decode a TIFF LZW bitstream into `out`, returning the number of bytes written.
     pub fn decode(&mut self, src: &[u8], out: &mut [u8]) -> Result<usize, CodecError> {
-        self.0.decode(src, out).map_err(map_err)
+        self.0.decode_prefix(src, out).map_err(map_err)
     }
 
     pub(super) fn decode_into(
@@ -33,6 +41,17 @@ impl LzwDecoder {
         out: &mut [u8],
         allow_prefix: bool,
     ) -> Result<usize, CodecError> {
-        self.0.decode_into(src, out, allow_prefix).map_err(map_err)
+        if allow_prefix {
+            self.0.decode_prefix(src, out).map_err(map_err)
+        } else {
+            match self.0.decode_complete(src, out) {
+                Ok(n) => Ok(n),
+                // Tolerate streams missing a trailing EOI when they did not overflow `out`:
+                // exact-size blocks decode cleanly and truncated streams surface `SizeMismatch`
+                // from the caller's length check.
+                Err(tifflzw::Error::MissingEoi) => self.0.decode_prefix(src, out).map_err(map_err),
+                Err(e) => Err(map_err(e)),
+            }
+        }
     }
 }

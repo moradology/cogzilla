@@ -149,7 +149,8 @@ dependencies = [
 [[package]]
 name = "blosc-decode"
 version = "0.1.0"
-source = "git+https://github.com/moradology/blosc-decode?rev=4aafdf6d97aebee3b665d9a90696f8f41db3e91b#4aafdf6d97aebee3b665d9a90696f8f41db3e91b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "566692285a0d034bc9894095327f2980330b33ba6cc52b5f9862781075d85472"
 
 [[package]]
 name = "brotli"
@@ -250,7 +251,8 @@ dependencies = [
 [[package]]
 name = "cmaps"
 version = "0.1.0"
-source = "git+https://github.com/moradology/cmaps.git?rev=d37a094cf23fd08bfd62c00368ad96c8dc0e9216#d37a094cf23fd08bfd62c00368ad96c8dc0e9216"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf36c7e9694c82a741b54c296bf62b3462968df3cd453d27931463428fd1f531"
 dependencies = [
  "serde",
  "serde_json",
@@ -259,7 +261,8 @@ dependencies = [
 [[package]]
 name = "cog-header"
 version = "0.2.0"
-source = "git+https://github.com/moradology/cog-header.git?rev=b243e8b6c0fd1eeaac17eca7cf5c935fddc455ba#b243e8b6c0fd1eeaac17eca7cf5c935fddc455ba"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7abd125bcfdb62fd8f2a402d2fcecf48e224e3c5ce6f4fb33c1cba70104aa7d"
 dependencies = [
  "libm",
  "pure-proj-core",
@@ -602,7 +605,8 @@ dependencies = [
 [[package]]
 name = "deltiff"
 version = "0.1.0"
-source = "git+https://github.com/moradology/deltiff.git?rev=9a02cd9bc7fdf9e76ccbccedc331ff80be17cf01#9a02cd9bc7fdf9e76ccbccedc331ff80be17cf01"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "468b48e178f1b3a2cc7e91191c34a7a4e54c61a3d1fa4d647ae583d17047be15"
 
 [[package]]
 name = "deranged"
@@ -700,7 +704,8 @@ dependencies = [
 [[package]]
 name = "exactcover"
 version = "0.1.0"
-source = "git+https://github.com/moradology/exactcover.git?rev=277f2ead60b7aa8ea3bc28e416b4d26dbde3ed23#277f2ead60b7aa8ea3bc28e416b4d26dbde3ed23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6d98523bb6b4d1f0f8c3ba1fb25eb4f9e9b0247a29d0b43fcfc34de256311f0"
 dependencies = [
  "isoline",
  "pure-proj",
@@ -1147,7 +1152,8 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 [[package]]
 name = "isoline"
 version = "0.1.0"
-source = "git+https://github.com/moradology/isoline.git?rev=6c6df4084968c2781e323273b786a0d9d13a57ad#6c6df4084968c2781e323273b786a0d9d13a57ad"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5f93fa0a46e885a5e2a57df39ed710c041f8b955784546fe28a3e30f7ae1448"
 
 [[package]]
 name = "itertools"
@@ -1370,7 +1376,8 @@ dependencies = [
 [[package]]
 name = "jxlite"
 version = "0.1.0"
-source = "git+https://github.com/moradology/jxlite.git?rev=7008665ef44058956dba5a335b7f9cf11c47d6a8#7008665ef44058956dba5a335b7f9cf11c47d6a8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c20d9da6b07ecc1f45a5af17b719bf32a568dcffac42e71bec81fed8fee577a"
 
 [[package]]
 name = "lerc-core"
@@ -1649,7 +1656,8 @@ dependencies = [
 [[package]]
 name = "parqour"
 version = "0.1.0"
-source = "git+https://github.com/moradology/parqour.git?rev=8eeddde7c708e89ba34428778510554065b83d53#8eeddde7c708e89ba34428778510554065b83d53"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c23f5cc86c9b3e35d6035fd3144c4dd1cb0c3526f345a55a5da19e27af5ba35"
 dependencies = [
  "blosc-decode",
  "brotli",
@@ -1697,9 +1705,9 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 [[package]]
 name = "pnjet"
 version = "0.1.0"
-source = "git+https://github.com/moradology/pnjet.git?rev=c62dde83d3b018d2ac7e1282a27b8deb2c220e8a#c62dde83d3b018d2ac7e1282a27b8deb2c220e8a"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "149881161b133264a12b2cdd6dc25a44566c494627d5cfbff440b2093637d898"
 dependencies = [
- "bytes",
  "crc32fast",
  "flate2",
  "libdeflater",
@@ -1760,7 +1768,8 @@ dependencies = [
 [[package]]
 name = "pure-proj"
 version = "0.1.0"
-source = "git+https://github.com/moradology/pure-proj.git?rev=4497613498048ed65542d8e87c6b8580b9129b0c#4497613498048ed65542d8e87c6b8580b9129b0c"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7d981238424872226f837f697eb3c2c3e172759d8a58568709d5fee5a606815"
 dependencies = [
  "pure-proj-core",
  "pure-proj-sensor",
@@ -1771,7 +1780,8 @@ dependencies = [
 [[package]]
 name = "pure-proj-core"
 version = "0.1.0"
-source = "git+https://github.com/moradology/pure-proj.git?rev=4497613498048ed65542d8e87c6b8580b9129b0c#4497613498048ed65542d8e87c6b8580b9129b0c"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d79f0e4a22b24ce3afa4b09f55754394e232d4525015f1742de37b98e300eab"
 dependencies = [
  "libm",
 ]
@@ -1779,7 +1789,8 @@ dependencies = [
 [[package]]
 name = "pure-proj-sensor"
 version = "0.1.0"
-source = "git+https://github.com/moradology/pure-proj.git?rev=4497613498048ed65542d8e87c6b8580b9129b0c#4497613498048ed65542d8e87c6b8580b9129b0c"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b0277b5ad6f5bb9729a67992881e6a8a64cac5314440d077aa6a152fa65f5ef"
 dependencies = [
  "libm",
  "pure-proj-core",
@@ -1939,7 +1950,8 @@ dependencies = [
 [[package]]
 name = "rastermath"
 version = "0.1.0"
-source = "git+https://github.com/moradology/rastermath.git?rev=fdb009908eb97d69bd05f9d3c503fe2f90078841#fdb009908eb97d69bd05f9d3c503fe2f90078841"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f95de64d0661ff200ddf04a7669492b560b349acae0f0c5912f82d907dd8b1e5"
 
 [[package]]
 name = "rav1e"
@@ -2382,7 +2394,8 @@ dependencies = [
 [[package]]
 name = "tifflzw"
 version = "0.1.0"
-source = "git+https://github.com/moradology/tifflzw.git?rev=43260fb10a5c304a9259986eb05949ea1aee9219#43260fb10a5c304a9259986eb05949ea1aee9219"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1dc5fac907117242805cb863718772c04ece72e0533b666b9e6696fc49153120"
 
 [[package]]
 name = "time"
@@ -2899,7 +2912,8 @@ dependencies = [
 [[package]]
 name = "zarr-virtual"
 version = "0.1.0"
-source = "git+https://github.com/moradology/zarr-virtual.git?rev=6cc8aeda6411ead9b80bad6a9253a4e26153c5b2#6cc8aeda6411ead9b80bad6a9253a4e26153c5b2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c940794a5a00f08bab88192c29be6ee7ed9066d8c4ff3602a96d3792bcf50217"
 dependencies = [
  "base64 0.22.1",
  "bytes",

@@ -44,18 +44,4 @@ highlight = "all"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = [
-    "https://github.com/moradology/isoline.git",
-    "https://github.com/moradology/cmaps.git",
-    "https://github.com/moradology/rastermath.git",
-    "https://github.com/moradology/blosc-decode",
-    "https://github.com/moradology/parqour.git",
-    "https://github.com/moradology/pure-proj.git",
-    "https://github.com/moradology/exactcover.git",
-    "https://github.com/moradology/zarr-virtual.git",
-    "https://github.com/moradology/cog-header.git",
-    "https://github.com/moradology/deltiff.git",
-    "https://github.com/moradology/tifflzw.git",
-    "https://github.com/moradology/jxlite.git",
-    "https://github.com/moradology/pnjet.git",
-]
+allow-git = []

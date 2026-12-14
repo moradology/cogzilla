@@ -231,16 +231,17 @@ async fn inspect_parquet<S: ByteStore>(store: &S, uri: &str) -> Result<Value, Ml
     let file = ParquetFile::open_with(&tail_clone, total_size, |ranges| {
         let reader = &mut tail_reader;
         async move {
-            let mut bufs = Vec::with_capacity(ranges.len());
-            for range in ranges {
-                bufs.push(
+            let mut out = Vec::with_capacity(ranges.len());
+            for r in ranges {
+                let len = r.end.saturating_sub(r.start);
+                out.push(
                     reader
-                        .fetch_range(store, range.start, range.end - range.start, None)
+                        .fetch_range(store, r.start, len, None)
                         .await
                         .map_err(MlError::from)?,
                 );
             }
-            Ok(bufs)
+            Ok::<_, MlError>(out)
         }
     })
     .await

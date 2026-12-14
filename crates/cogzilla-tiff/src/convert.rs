@@ -149,6 +149,51 @@ fn mask_block_layout(v: &ch::MaskBlockLayout) -> Result<cc::MaskBlockLayout, Tif
     })
 }
 
+pub(crate) fn geo_keys(v: ch::GeoKeys) -> cr::GeoKeys {
+    // `cog-header` and `cogzilla-raster` may resolve `GeoKeys` from different `pure-proj` revisions;
+    // the `#[non_exhaustive]` struct is rebuilt field by field from `Default`.
+    let mut out = cr::GeoKeys::default();
+    out.model_type = v.model_type;
+    out.raster_type = v.raster_type;
+    out.geographic_type = v.geographic_type;
+    out.vertical_type = v.vertical_type;
+    out.vertical_units = v.vertical_units;
+    out.projected_cs_type = v.projected_cs_type;
+    out.projection_code = v.projection_code;
+    out.proj_coord_trans = v.proj_coord_trans;
+    out.proj_linear_units = v.proj_linear_units;
+    out.semi_major_axis = v.semi_major_axis;
+    out.semi_minor_axis = v.semi_minor_axis;
+    out.inv_flattening = v.inv_flattening;
+    out.std_parallel_1 = v.std_parallel_1;
+    out.std_parallel_2 = v.std_parallel_2;
+    out.nat_origin_long = v.nat_origin_long;
+    out.nat_origin_lat = v.nat_origin_lat;
+    out.false_easting = v.false_easting;
+    out.false_northing = v.false_northing;
+    out.center_long = v.center_long;
+    out.center_lat = v.center_lat;
+    out.scale_at_nat_origin = v.scale_at_nat_origin;
+    out.geodetic_datum = v.geodetic_datum;
+    out.prime_meridian = v.prime_meridian;
+    out.prime_meridian_long = v.prime_meridian_long;
+    out.geog_angular_units = v.geog_angular_units;
+    out.ellipsoid = v.ellipsoid;
+    out.false_origin_long = v.false_origin_long;
+    out.false_origin_lat = v.false_origin_lat;
+    out.false_origin_easting = v.false_origin_easting;
+    out.false_origin_northing = v.false_origin_northing;
+    out.center_easting = v.center_easting;
+    out.center_northing = v.center_northing;
+    out.scale_at_center = v.scale_at_center;
+    out.azimuth_angle = v.azimuth_angle;
+    out.straight_vert_pole_long = v.straight_vert_pole_long;
+    out.rectified_grid_angle = v.rectified_grid_angle;
+    out.gt_citation = v.gt_citation;
+    out.pcs_citation = v.pcs_citation;
+    out
+}
+
 pub(crate) fn affine(v: ch::Affine2D) -> cr::Affine2D {
     cr::Affine2D {
         a: v.a,
@@ -396,7 +441,7 @@ pub(crate) fn cog_index(v: ch::CogIndex) -> Result<CogIndex, TiffError> {
         band_metadata,
         band_descriptions,
         color_map: parts.color_map.map(Vec::from),
-        geo_keys: parts.geo_keys,
+        geo_keys: geo_keys(parts.geo_keys),
         ifds,
     })
 }

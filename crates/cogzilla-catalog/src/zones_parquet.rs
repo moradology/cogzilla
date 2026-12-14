@@ -321,20 +321,16 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
             let tail_ref = &mut tail;
             let budget_ref = &mut budget;
             async move {
-                let mut bufs = Vec::with_capacity(ranges.len());
-                for range in ranges {
-                    bufs.push(
+                let mut out = Vec::with_capacity(ranges.len());
+                for r in ranges {
+                    let len = r.end.saturating_sub(r.start);
+                    out.push(
                         tail_ref
-                            .fetch_range(
-                                store,
-                                range.start,
-                                range.end - range.start,
-                                Some(&mut *budget_ref),
-                            )
+                            .fetch_range(store, r.start, len, Some(budget_ref))
                             .await?,
                     );
                 }
-                Ok(bufs)
+                Ok::<_, IoError>(out)
             }
         })
         .await

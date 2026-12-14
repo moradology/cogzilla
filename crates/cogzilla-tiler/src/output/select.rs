@@ -1066,7 +1066,7 @@ mod compat {
                                 *av = a;
                             }
                             let total_planes = if any_non_opaque {
-                                opts.alpha = AlphaMode::Trailing;
+                                opts = opts.with_alpha(AlphaMode::Trailing);
                                 n_bands + 1
                             } else {
                                 n_bands

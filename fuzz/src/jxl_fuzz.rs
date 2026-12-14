@@ -15,8 +15,11 @@ use cogzilla_codec::jxl::decode_jxl_tile;
 use cogzilla_codec::jxl_encode::{
     AlphaMode, JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_empty_rgba8,
     encode_jxl_gray_alpha8, encode_jxl_planes, encode_jxl_rgb8, encode_jxl_rgba8,
+    jxl_encode_options,
 };
-use cogzilla_codec::{BandData, BlockLayout, ByteOrder, Compression, DecodedBand, PlanarConfig, Predictor};
+use cogzilla_codec::{
+    BandData, BlockLayout, ByteOrder, Compression, DecodedBand, PlanarConfig, Predictor,
+};
 use cogzilla_raster::SampleType;
 
 const DIMS: [u32; 16] = [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 23, 31, 32, 33, 64];
@@ -255,24 +258,43 @@ pub fn run(data: &[u8]) {
                 _ => {}
             }
             let jxl = encode_jxl_rgba8(&rgba, w, h, quality, lossless).expect("encode_jxl_rgba8");
-            verify_djxl(&jxl, &format!("rgba8 {w}x{h} lossless={lossless} q={quality:?}"));
+            verify_djxl(
+                &jxl,
+                &format!("rgba8 {w}x{h} lossless={lossless} q={quality:?}"),
+            );
 
             let all_opaque = rgba.chunks_exact(4).all(|p| p[3] == 255);
             let spp = if all_opaque { 3 } else { 4 };
-            let bands = decode_jxl_tile(&jxl, &layout(w, h, spp, SampleType::Uint8), h, spp as usize, None)
-                .expect("decode rgba8");
-            let q_step = JxlEncodeOptions::visual(quality, lossless).quant_step(JxlBitDepth::Uint8);
+            let bands = decode_jxl_tile(
+                &jxl,
+                &layout(w, h, spp, SampleType::Uint8),
+                h,
+                spp as usize,
+                None,
+            )
+            .expect("decode rgba8");
+            let q_step = jxl_encode_options(quality, lossless)
+                .with_alpha(AlphaMode::Auto)
+                .quant_step(JxlBitDepth::Uint8);
             let max_err = (q_step / 2) as u8;
             let r = band_u8(&bands[0]);
             let g = band_u8(&bands[1]);
             let b = band_u8(&bands[2]);
-            let a = if spp == 4 { Some(band_u8(&bands[3])) } else { None };
+            let a = if spp == 4 {
+                Some(band_u8(&bands[3]))
+            } else {
+                None
+            };
             for (i, px) in rgba.chunks_exact(4).enumerate() {
                 if let Some(alpha) = a {
                     assert_eq!(alpha[i], px[3], "rgba8 {w}x{h} alpha mismatch at {i}");
                 }
                 if px[3] == 0 {
-                    assert_eq!((r[i], g[i], b[i]), (0, 0, 0), "rgba8 {w}x{h} transparent rgb!=0 at {i}");
+                    assert_eq!(
+                        (r[i], g[i], b[i]),
+                        (0, 0, 0),
+                        "rgba8 {w}x{h} transparent rgb!=0 at {i}"
+                    );
                 } else {
                     assert!(r[i].abs_diff(px[0]) <= max_err, "rgba8 r diff at {i}");
                     assert!(g[i].abs_diff(px[1]) <= max_err, "rgba8 g diff at {i}");
@@ -285,11 +307,16 @@ pub fn run(data: &[u8]) {
         1 => {
             let rgb = fill_bytes(body, npix * 3, pattern);
             let jxl = encode_jxl_rgb8(&rgb, w, h, quality, lossless).expect("encode_jxl_rgb8");
-            verify_djxl(&jxl, &format!("rgb8 {w}x{h} lossless={lossless} q={quality:?}"));
+            verify_djxl(
+                &jxl,
+                &format!("rgb8 {w}x{h} lossless={lossless} q={quality:?}"),
+            );
 
             let bands = decode_jxl_tile(&jxl, &layout(w, h, 3, SampleType::Uint8), h, 3, None)
                 .expect("decode rgb8");
-            let q_step = JxlEncodeOptions::visual(quality, lossless).quant_step(JxlBitDepth::Uint8);
+            let q_step = jxl_encode_options(quality, lossless)
+                .with_alpha(AlphaMode::Auto)
+                .quant_step(JxlBitDepth::Uint8);
             let max_err = (q_step / 2) as u8;
             for c in 0..3 {
                 let got = band_u8(&bands[c]);
@@ -307,7 +334,9 @@ pub fn run(data: &[u8]) {
         // 2: Gray8 & GrayAlpha8 (lossless + near-lossless)
         2 => {
             let with_alpha = flags & 0x10 != 0;
-            let q_step = JxlEncodeOptions::visual(quality, lossless).quant_step(JxlBitDepth::Uint8);
+            let q_step = jxl_encode_options(quality, lossless)
+                .with_alpha(AlphaMode::Auto)
+                .quant_step(JxlBitDepth::Uint8);
             let max_err = (q_step / 2) as u8;
             if with_alpha {
                 let mut la = fill_bytes(body, npix * 2, pattern);
@@ -322,10 +351,20 @@ pub fn run(data: &[u8]) {
 
                 let all_opaque = la.chunks_exact(2).all(|p| p[1] == 255);
                 let spp = if all_opaque { 1 } else { 2 };
-                let bands = decode_jxl_tile(&jxl, &layout(w, h, spp, SampleType::Uint8), h, spp as usize, None)
-                    .expect("decode la8");
+                let bands = decode_jxl_tile(
+                    &jxl,
+                    &layout(w, h, spp, SampleType::Uint8),
+                    h,
+                    spp as usize,
+                    None,
+                )
+                .expect("decode la8");
                 let l = band_u8(&bands[0]);
-                let a = if spp == 2 { Some(band_u8(&bands[1])) } else { None };
+                let a = if spp == 2 {
+                    Some(band_u8(&bands[1]))
+                } else {
+                    None
+                };
                 for (i, px) in la.chunks_exact(2).enumerate() {
                     if let Some(alpha) = a {
                         assert_eq!(alpha[i], px[1], "la8 alpha mismatch at {i}");
@@ -343,11 +382,7 @@ pub fn run(data: &[u8]) {
                     w,
                     h,
                     JxlBitDepth::Uint8,
-                    JxlEncodeOptions {
-                        quality,
-                        lossless,
-                        alpha: AlphaMode::None,
-                    },
+                    jxl_encode_options(quality, lossless),
                 )
                 .expect("encode_jxl_gray8");
                 verify_djxl(&jxl, &format!("gray8 {w}x{h} lossless={lossless}"));
@@ -368,7 +403,10 @@ pub fn run(data: &[u8]) {
             let bands = decode_jxl_tile(&jxl, &layout(w, h, 4, SampleType::Uint8), h, 4, None)
                 .expect("decode empty_rgba8");
             for b in &bands {
-                assert!(band_u8(b).iter().all(|&v| v == 0), "empty_rgba8 non-zero pixel");
+                assert!(
+                    band_u8(b).iter().all(|&v| v == 0),
+                    "empty_rgba8 non-zero pixel"
+                );
             }
         }
 
@@ -383,15 +421,17 @@ pub fn run(data: &[u8]) {
                 })
                 .collect();
             let refs: Vec<&[u8]> = planes.iter().map(Vec::as_slice).collect();
-            let mut opts = JxlEncodeOptions::lossless();
-            opts.alpha = if has_alpha {
+            let opts = JxlEncodeOptions::lossless().with_alpha(if has_alpha {
                 AlphaMode::Trailing
             } else {
                 AlphaMode::None
-            };
+            });
             let jxl = encode_jxl_planes(JxlPlanes::U8(&refs), w, h, JxlBitDepth::Uint8, opts)
                 .expect("encode_jxl_u8_planes");
-            verify_djxl(&jxl, &format!("u8_planes {w}x{h} bands={n_bands} alpha={has_alpha}"));
+            verify_djxl(
+                &jxl,
+                &format!("u8_planes {w}x{h} bands={n_bands} alpha={has_alpha}"),
+            );
 
             let bands = decode_jxl_tile(
                 &jxl,
@@ -402,7 +442,11 @@ pub fn run(data: &[u8]) {
             )
             .expect("decode u8_planes");
             for b in 0..n_bands {
-                assert_eq!(band_u8(&bands[b]), planes[b].as_slice(), "u8_planes band {b} mismatch");
+                assert_eq!(
+                    band_u8(&bands[b]),
+                    planes[b].as_slice(),
+                    "u8_planes band {b} mismatch"
+                );
             }
         }
 
@@ -419,20 +463,26 @@ pub fn run(data: &[u8]) {
                 })
                 .collect();
             let refs: Vec<&[u16]> = planes.iter().map(Vec::as_slice).collect();
-            let mut opts = JxlEncodeOptions::lossless();
-            opts.alpha = if has_alpha {
+            let opts = JxlEncodeOptions::lossless().with_alpha(if has_alpha {
                 AlphaMode::Trailing
             } else {
                 AlphaMode::None
-            };
+            });
             let jxl = if is_u12 {
                 encode_jxl_planes(JxlPlanes::U16(&refs), w, h, JxlBitDepth::Uint12, opts)
             } else {
                 encode_jxl_planes(JxlPlanes::U16(&refs), w, h, JxlBitDepth::Uint16, opts)
             }
             .expect("encode u16/u12 planes");
-            let st = if is_u12 { SampleType::Uint12 } else { SampleType::Uint16 };
-            verify_djxl(&jxl, &format!("{st:?}_planes {w}x{h} bands={n_bands} alpha={has_alpha}"));
+            let st = if is_u12 {
+                SampleType::Uint12
+            } else {
+                SampleType::Uint16
+            };
+            verify_djxl(
+                &jxl,
+                &format!("{st:?}_planes {w}x{h} bands={n_bands} alpha={has_alpha}"),
+            );
 
             let bands = decode_jxl_tile(&jxl, &layout(w, h, n_bands as u16, st), h, n_bands, None)
                 .expect("decode u16/u12 planes");
@@ -494,7 +544,11 @@ pub fn run(data: &[u8]) {
 
         // 7: Multi-group (> 1024px) framing across Uint8, Uint16, and Float32
         _ => {
-            let (mw, mh) = if flags & 1 == 0 { (1025u32, 2u32) } else { (2u32, 1025u32) };
+            let (mw, mh) = if flags & 1 == 0 {
+                (1025u32, 2u32)
+            } else {
+                (2u32, 1025u32)
+            };
             let mnpix = (mw as usize) * (mh as usize);
             match (flags >> 1) % 3 {
                 0 => {
@@ -508,8 +562,9 @@ pub fn run(data: &[u8]) {
                     )
                     .expect("encode multigroup u8");
                     verify_djxl(&jxl, &format!("multigroup u8 {mw}x{mh}"));
-                    let bands = decode_jxl_tile(&jxl, &layout(mw, mh, 1, SampleType::Uint8), mh, 1, None)
-                        .expect("decode multigroup u8");
+                    let bands =
+                        decode_jxl_tile(&jxl, &layout(mw, mh, 1, SampleType::Uint8), mh, 1, None)
+                            .expect("decode multigroup u8");
                     assert_eq!(band_u8(&bands[0]), plane.as_slice());
                 }
                 1 => {
@@ -523,8 +578,9 @@ pub fn run(data: &[u8]) {
                     )
                     .expect("encode multigroup u16");
                     verify_djxl(&jxl, &format!("multigroup u16 {mw}x{mh}"));
-                    let bands = decode_jxl_tile(&jxl, &layout(mw, mh, 1, SampleType::Uint16), mh, 1, None)
-                        .expect("decode multigroup u16");
+                    let bands =
+                        decode_jxl_tile(&jxl, &layout(mw, mh, 1, SampleType::Uint16), mh, 1, None)
+                            .expect("decode multigroup u16");
                     assert_eq!(bands[0].data.as_u16_slice(), Some(plane.as_slice()));
                 }
                 _ => {
@@ -538,14 +594,19 @@ pub fn run(data: &[u8]) {
                     )
                     .expect("encode multigroup f32");
                     verify_djxl(&jxl, &format!("multigroup f32 {mw}x{mh}"));
-                    let bands = decode_jxl_tile(&jxl, &layout(mw, mh, 1, SampleType::Float32), mh, 1, None)
-                        .expect("decode multigroup f32");
+                    let bands =
+                        decode_jxl_tile(&jxl, &layout(mw, mh, 1, SampleType::Float32), mh, 1, None)
+                            .expect("decode multigroup f32");
                     let got = bands[0].data.as_f32_slice().expect("f32 slice");
                     for (i, (&exp, &g)) in plane.iter().zip(got.iter()).enumerate() {
                         if exp.is_nan() {
                             assert!(g.is_nan(), "multigroup f32 at {i}: expected NaN, got {g}");
                         } else {
-                            assert_eq!(g.to_bits(), exp.to_bits(), "multigroup f32 bit mismatch at {i}");
+                            assert_eq!(
+                                g.to_bits(),
+                                exp.to_bits(),
+                                "multigroup f32 bit mismatch at {i}"
+                            );
                         }
                     }
                 }

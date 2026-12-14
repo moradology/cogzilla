@@ -2,7 +2,8 @@
 
 use crate::Affine2D;
 
-use crate::sensor::{ElevationSampler, RpcModel};
+use crate::ElevationSampler;
+use crate::sensor::RpcModel;
 use crate::tiles::from_3857;
 use crate::{CrsModel, Projection};
 use crate::{TileCoord, mercator_to_lonlat_deg, mercator_to_lonlat_rad, tile_bounds_3857};

@@ -46,6 +46,31 @@ mod crs_bridge;
 pub(crate) mod plan;
 mod zoom;
 
+/// Terrain height source used by RPC orthorectification planning.
+pub trait ElevationSampler {
+    /// Sample terrain height in metres at WGS84 `(lon_deg, lat_deg)`.
+    /// Returns `None` if outside the DEM domain or nodata (caller falls back to default height).
+    fn sample_lonlat(&self, lon_deg: f64, lat_deg: f64) -> Option<f64>;
+
+    /// Optional hint that the DEM has fine spatial detail inside a single coarse grid cell
+    /// (e.g. a 16×16 pixel tile cell spanning > 1 DEM pixel), used to tighten steep-relief checks.
+    fn may_have_subcell_relief(&self) -> bool {
+        false
+    }
+}
+
+impl<T: ElevationSampler + ?Sized> ElevationSampler for &T {
+    #[inline]
+    fn sample_lonlat(&self, lon_deg: f64, lat_deg: f64) -> Option<f64> {
+        (*self).sample_lonlat(lon_deg, lat_deg)
+    }
+
+    #[inline]
+    fn may_have_subcell_relief(&self) -> bool {
+        (*self).may_have_subcell_relief()
+    }
+}
+
 pub use pure_proj::edge_bounds;
 
 pub use pure_proj::{
@@ -62,7 +87,7 @@ pub use pure_proj::geodesic::{
 };
 pub use pure_proj::geotiff::{GeoKeyError, GeoKeys, is_geographic_epsg};
 pub use pure_proj::projections::*;
-pub use pure_proj::sensor::{ElevationSampler, GcpFit, GcpPoly, RpcCoeffs, RpcModel, fit_gcps};
+pub use pure_proj::sensor::{GcpFit, GcpPoly, RpcCoeffs, RpcModel, fit_gcps};
 // Tile addresses are cogzilla's own (unvalidated, any TileMatrixSet); see `cogzilla_raster::TileCoord`.
 pub use cogzilla_raster::mercator::{
     MAX_TILE_ZOOM, ORIGIN_SHIFT, TileCoord, WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_R, XyzTile,
