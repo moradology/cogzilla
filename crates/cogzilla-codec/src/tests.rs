@@ -692,6 +692,11 @@ fn zstd_raw_frame(payload: &[u8], known_size: bool, block: usize) -> Vec<u8> {
         // No Frame_Content_Size; Window_Descriptor 0x50 = 1 MiB window.
         frame.extend_from_slice(&[0x00, 0x50]);
     }
+    if payload.is_empty() {
+        // Last_Block = 1, Block_Type = 0 (Raw_Block), Block_Size = 0.
+        frame.extend_from_slice(&[0x01, 0x00, 0x00]);
+        return frame;
+    }
     let chunks: Vec<&[u8]> = payload.chunks(block).collect();
     for (i, chunk) in chunks.iter().enumerate() {
         let last = u32::from(i + 1 == chunks.len());
@@ -743,7 +748,40 @@ fn decompress_zstd_limited_reports_limit_not_corruption_2767() {
             let err = decompress_zstd_limited(bytes, len).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::Corrupt, "{ctx} {what}: {err:?}");
         }
+        // Corrupt/truncated headers stay Corrupt even at max_out_bytes == 0.
+        for (what, bytes) in [
+            ("bad magic", &b"not-a-zstd-frame"[..]),
+            ("short", &frame[..3]),
+        ] {
+            let err0 = decompress_zstd_limited(bytes, 0).unwrap_err();
+            assert_eq!(
+                err0.kind(),
+                ErrorKind::Corrupt,
+                "{ctx} {what} max=0: {err0:?}"
+            );
+        }
     }
+
+    // Valid empty frames succeed at max_out_bytes == 0.
+    for known_size in [true, false] {
+        let empty = zstd_raw_frame(&[], known_size, 1);
+        assert!(
+            decompress_zstd_limited(&empty, 0).unwrap().is_empty(),
+            "empty known_size={known_size} at max=0"
+        );
+    }
+
+    // Single-segment frame declaring > 128 MiB (ruzstd's default window cap) must report
+    // OutputLimitExceeded rather than ZstdHeader on both C and pure-Rust backends.
+    let mut huge_decl = vec![0x28, 0xB5, 0x2F, 0xFD, 0xA0];
+    huge_decl.extend_from_slice(&(256u32 * 1024 * 1024).to_le_bytes());
+    huge_decl.extend_from_slice(&[0x01, 0x00, 0x00]);
+    let err = decompress_zstd_limited(&huge_decl, 1024).unwrap_err();
+    assert!(
+        matches!(err, CodecError::OutputLimitExceeded { limit: 1024 }),
+        "huge declared single-segment frame: {err:?}"
+    );
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded);
 }
 
 #[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
@@ -752,33 +790,38 @@ fn limited_decompressors_agree_on_limit_and_corruption_kinds_2767() {
     type Limited = fn(&[u8], usize) -> Result<Vec<u8>, CodecError>;
     let payload: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
     let len = payload.len();
-    let mut cases: Vec<(&str, Vec<u8>, Limited)> = Vec::new();
+    let mut cases: Vec<(&str, Vec<u8>, Vec<u8>, Limited)> = Vec::new();
     #[cfg(feature = "deflate")]
     cases.push((
         "gzip",
         compress_gzip(&payload).unwrap(),
+        compress_gzip(&[]).unwrap(),
         decompress_gzip_limited,
     ));
     #[cfg(feature = "brotli")]
     cases.push((
         "brotli",
         compress_brotli(&payload).unwrap(),
+        compress_brotli(&[]).unwrap(),
         decompress_brotli_limited,
     ));
     #[cfg(feature = "zstd")]
     cases.push((
         "zstd",
         zstd_raw_frame(&payload, false, 3_000),
+        zstd_raw_frame(&[], false, 1),
         decompress_zstd_limited,
     ));
     #[cfg(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32")))]
     cases.push((
         "zstd-encoder",
         compress_zstd(&payload, 3).unwrap(),
+        compress_zstd(&[], 3).unwrap(),
         decompress_zstd_limited,
     ));
-    for (name, stream, decode) in cases {
+    for (name, stream, empty_stream, decode) in cases {
         assert_eq!(decode(&stream, len).unwrap(), payload, "{name}");
+        assert!(decode(&empty_stream, 0).unwrap().is_empty(), "{name} empty");
         for max in [len - 1, 0] {
             let err = decode(&stream, max).unwrap_err();
             assert!(
@@ -791,6 +834,8 @@ fn limited_decompressors_agree_on_limit_and_corruption_kinds_2767() {
             let err = decode(bytes, len).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::Corrupt, "{name}: {err:?}");
         }
+        let err0 = decode(b"not-a-valid-stream", 0).unwrap_err();
+        assert_eq!(err0.kind(), ErrorKind::Corrupt, "{name} max=0: {err0:?}");
     }
 }
 
