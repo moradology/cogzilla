@@ -924,7 +924,7 @@ impl PyDatasetReader {
         json_to_py(py, &res.to_json())
     }
 
-    /// Return a Table of statistics per zone using this reader's context unless ctx is supplied.
+    /// Return a Table of statistics per zone using this reader's context.
     /// Pass GeoJSON, a zone path/URL, or an Arrow C stream with WKB geometry. Select columns
     /// with stats (e.g. mean, count, p95) and use exact=False for pixel-center sampling.
     #[pyo3(signature = (

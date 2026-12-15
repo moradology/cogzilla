@@ -35,11 +35,15 @@ fn zonal_stats_uses_reader_runtime_unless_overridden() {
         kwargs
             .set_item("ctx", Py::new(py, other.clone()).unwrap())
             .unwrap();
-        ds.bind(py)
-            .call_method("zonal_stats", (zones,), Some(&kwargs))
-            .unwrap();
+        free.call((ds.bind(py), zones), Some(&kwargs)).unwrap();
         assert_eq!(other.inner.runtime.owner_pid(), std::process::id());
         assert_ne!(inherited.inner.runtime.owner_pid(), std::process::id());
+
+        let err = ds
+            .bind(py)
+            .call_method("zonal_stats", (zones,), Some(&kwargs))
+            .unwrap_err();
+        assert!(err.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
 
         ds.bind(py).call_method1("zonal_stats", (zones,)).unwrap();
         assert_eq!(inherited.inner.runtime.owner_pid(), std::process::id());
