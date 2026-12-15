@@ -23,7 +23,7 @@ use crate::tags::{
     TAG_STRIP_BYTE_COUNTS, TAG_STRIP_OFFSETS, TAG_TILE_BYTE_COUNTS, TAG_TILE_LENGTH,
     TAG_TILE_OFFSETS, TAG_TILE_WIDTH, TYPE_ASCII, TYPE_DOUBLE, TYPE_LONG, TYPE_LONG8, TYPE_SHORT,
 };
-use crate::{Compression, Predictor};
+use crate::{ByteOrder, Compression, Predictor};
 
 /// Sample type of every band (`BitsPerSample` + `SampleFormat`). Samples are little-endian.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,9 +305,13 @@ impl IfdBuilder {
         if self.is_bigtiff { 8 } else { 4 }
     }
 
-    fn table_bytes(&self) -> usize {
+    fn alignment(&self) -> usize {
+        if self.is_bigtiff { 8 } else { 2 }
+    }
+
+    fn padded_table_bytes(&self) -> usize {
         if self.is_bigtiff {
-            8 + 20 * self.entries.len() + 8
+            (8 + 20 * self.entries.len() + 8).next_multiple_of(self.alignment())
         } else {
             2 + 12 * self.entries.len() + 4
         }
@@ -400,7 +404,7 @@ impl IfdBuilder {
     }
 
     /// Total serialized byte footprint of this IFD (entry table + next-IFD pointer + out-of-line
-    /// values, padded so the following section starts on an even word boundary).
+    /// values, padded so the following section starts on the required TIFF boundary).
     fn serialized_bytes(&self) -> usize {
         let inline_limit = self.inline_limit();
         let mut ool = 0usize;
@@ -408,19 +412,19 @@ impl IfdBuilder {
             match &e.data {
                 TagData::Inline(..) => {}
                 TagData::OutOfLine(bytes) => {
-                    ool += bytes.len().next_multiple_of(2);
+                    ool += bytes.len().next_multiple_of(self.alignment());
                 }
                 TagData::PatchSlots {
                     elem_bytes, count, ..
                 } => {
                     let total = elem_bytes * count;
                     if total > inline_limit {
-                        ool += total.next_multiple_of(2);
+                        ool += total.next_multiple_of(self.alignment());
                     }
                 }
             }
         }
-        self.table_bytes() + ool
+        self.padded_table_bytes() + ool
     }
 
     /// Write this IFD and its out-of-line payload starting at `buf.len()`, returning patch
@@ -428,7 +432,7 @@ impl IfdBuilder {
     fn write_into(&self, buf: &mut BytesMut, next_ifd: u64) -> WrittenIfdPatches {
         let ifd_start = buf.len() as u64;
         let inline_limit = self.inline_limit();
-        let mut ool_cursor = ifd_start + self.table_bytes() as u64;
+        let mut ool_cursor = ifd_start + self.padded_table_bytes() as u64;
 
         if self.is_bigtiff {
             buf.put_u64_le(self.entries.len() as u64);
@@ -452,7 +456,7 @@ impl IfdBuilder {
                 }
                 TagData::OutOfLine(bytes) => {
                     self.put_word(buf, ool_cursor);
-                    ool_cursor += bytes.len().next_multiple_of(2) as u64;
+                    ool_cursor += bytes.len().next_multiple_of(self.alignment()) as u64;
                 }
                 TagData::PatchSlots {
                     elem_bytes,
@@ -468,7 +472,7 @@ impl IfdBuilder {
                     } else {
                         let at = ool_cursor;
                         self.put_word(buf, at);
-                        ool_cursor += total.next_multiple_of(2) as u64;
+                        ool_cursor += total.next_multiple_of(self.alignment()) as u64;
                         at
                     };
                     match kind {
@@ -481,22 +485,20 @@ impl IfdBuilder {
 
         self.put_word(buf, next_ifd);
 
-        // Write out-of-line tag payloads (word-aligned).
+        buf.resize(buf.len().next_multiple_of(self.alignment()), 0);
         for e in &self.entries {
             match &e.data {
                 TagData::Inline(..) => {}
                 TagData::OutOfLine(bytes) => {
                     buf.put_slice(bytes);
-                    if bytes.len() % 2 != 0 {
-                        buf.put_u8(0);
-                    }
+                    buf.resize(buf.len().next_multiple_of(self.alignment()), 0);
                 }
                 TagData::PatchSlots {
                     elem_bytes, count, ..
                 } => {
                     let total = elem_bytes * count;
                     if total > inline_limit {
-                        let padded = total.next_multiple_of(2);
+                        let padded = total.next_multiple_of(self.alignment());
                         buf.resize(buf.len() + padded, 0);
                     }
                 }
@@ -1170,7 +1172,7 @@ fn write_geotiff_placed_with_options(
     write_pixels: impl FnOnce(&mut BytesMut),
 ) -> Bytes {
     write_geotiff_placed_with_options_and_mask(
-        &TiffValidityPlan::declared(spec, false),
+        &TiffValidityPlan::declared(spec),
         placement,
         options,
         OverviewValidity::default(),
@@ -1223,7 +1225,7 @@ fn try_write_geotiff_placed_with_options(
     write_pixels: impl FnOnce(&mut BytesMut),
 ) -> Result<Bytes, cogzilla_codec::CodecError> {
     try_write_geotiff_placed_with_options_and_mask(
-        &TiffValidityPlan::declared(spec, false),
+        &TiffValidityPlan::declared(spec),
         placement,
         options,
         OverviewValidity::default(),
@@ -1523,7 +1525,7 @@ where
     let ts = validate_tile_size(options.tile_size.unwrap_or(256))?;
     let mut fill = fill_tile;
     try_write_geotiff_tiled_levels(
-        &TiffValidityPlan::declared(spec, false),
+        &TiffValidityPlan::declared(spec),
         GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
         options,
         &[PyramidLevel {
@@ -2326,7 +2328,7 @@ fn encode_staged_strips(tif: &[u8], options: GeoTiffWriteOptions) -> Option<Byte
         None => None,
     };
     try_write_geotiff_placed_with_options_and_mask(
-        &TiffValidityPlan::declared(&spec, mask.is_some()),
+        &TiffValidityPlan::declared(&spec),
         GeoTiffPlacement::from_affine([t.a, t.b, t.c, t.d, t.e, t.f]),
         downgrade_unsupported_compression(options),
         OverviewValidity::default(),
@@ -2489,10 +2491,11 @@ pub fn retype_f32_geotiff_with_options(
         let (samples_f64, _) = samples.as_chunks::<8>();
         let (samples_f32, _) = samples.as_chunks::<4>();
         let read_src = |idx: usize| -> f64 {
-            if is_f64 {
-                f64::from_le_bytes(samples_f64[idx])
-            } else {
-                f64::from(f32::from_le_bytes(samples_f32[idx]))
+            match (is_f64, index.byte_order) {
+                (true, ByteOrder::Little) => f64::from_le_bytes(samples_f64[idx]),
+                (true, ByteOrder::Big) => f64::from_be_bytes(samples_f64[idx]),
+                (false, ByteOrder::Little) => f64::from(f32::from_le_bytes(samples_f32[idx])),
+                (false, ByteOrder::Big) => f64::from(f32::from_be_bytes(samples_f32[idx])),
             }
         };
         let read_out_data = |i: usize| {
@@ -3004,7 +3007,7 @@ pub fn encode_geotiff_rgba_with_options(
         });
     let (pixel_size, corner) = spec.pixel_size_and_corner();
     write_geotiff_placed_with_options_and_mask(
-        &TiffValidityPlan::declared(&spec, false),
+        &TiffValidityPlan::declared(&spec),
         GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
         options,
         overview_validity,
@@ -3153,7 +3156,7 @@ pub fn encode_geotiff_f32_with_alpha_mask_options(
         bbox,
         epsg,
     };
-    let plan = TiffValidityPlan::declared(&spec, return_mask);
+    let plan = TiffValidityPlan::declared(&spec);
     let samples = raw_f32_chw.as_chunks::<4>().0;
     let read = |b: usize, px: usize| {
         samples

@@ -415,3 +415,61 @@ fn reencode_staged_geotiff_handles_nan_overviews_and_mask_ifd() {
         vec![255, 0]
     );
 }
+
+#[test]
+fn retype_big_endian_single_strip_float() {
+    for big in [false, true] {
+        for bits in [32u32, 64] {
+            let mut src = Vec::from(&b"MM"[..]);
+            let offset = if big {
+                16 + 8 + 10 * 20 + 8
+            } else {
+                8 + 2 + 10 * 12 + 4
+            };
+            if big {
+                src.put_u16(43);
+                src.put_u16(8);
+                src.put_u16(0);
+                src.put_u64(16);
+                src.put_u64(10);
+            } else {
+                src.put_u16(42);
+                src.put_u32(8);
+                src.put_u16(10);
+            }
+            for (tag, ty, value) in [
+                (TAG_IMAGE_WIDTH, TYPE_LONG, 1),
+                (TAG_IMAGE_LENGTH, TYPE_LONG, 1),
+                (TAG_BITS_PER_SAMPLE, TYPE_SHORT, bits),
+                (TAG_COMPRESSION, TYPE_SHORT, 1),
+                (TAG_PHOTOMETRIC, TYPE_SHORT, 1),
+                (TAG_STRIP_OFFSETS, TYPE_LONG, offset),
+                (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1),
+                (TAG_ROWS_PER_STRIP, TYPE_LONG, 1),
+                (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, bits / 8),
+                (TAG_SAMPLE_FORMAT, TYPE_SHORT, 3),
+            ] {
+                src.put_u16(tag);
+                src.put_u16(ty);
+                if big {
+                    src.put_u64(1);
+                } else {
+                    src.put_u32(1);
+                }
+                src.put_u32(if ty == TYPE_SHORT { value << 16 } else { value });
+                if big {
+                    src.put_u32(0);
+                }
+            }
+            src.resize(offset as usize, 0); // null next IFD
+            if bits == 32 {
+                src.extend([0x3f, 0x80, 0, 0]);
+            } else {
+                src.put_f64(1.);
+            }
+            let out = retype_f32_geotiff(&src, T::Uint8, false).unwrap();
+            let index = crate::parse_cog(&out).unwrap();
+            assert_eq!(out[index.full_res().tile_offsets[0] as usize], 1);
+        }
+    }
+}
