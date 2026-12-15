@@ -548,6 +548,70 @@ async fn zarr_speckle_seam_continuity_across_read_and_render_raw_f32() {
 }
 
 #[tokio::test]
+async fn zarr_read_expr_preserves_nodata() {
+    let mem = MemoryByteStore::new();
+    let uri = "mem://expr.zarr";
+    let fixture = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
+        .consolidated(true)
+        .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
+        .array_meta(
+            "temp",
+            &[2, 2],
+            &[2, 2],
+            "<f4",
+            &["y", "x"],
+            json!(-9999),
+            json!({}),
+        )
+        .chunk("temp", &[0, 0], f32_le_bytes(&[7., -9999., 8., 9.]));
+    insert_fixture(&mem, uri, fixture);
+    let reader = ZarrReader::open(
+        &mem,
+        &Arc::new(ZarrCaches::new()),
+        GpuSlot::none(),
+        None,
+        uri,
+        Some("temp"),
+        None,
+        &ZarrOpenOpts::default(),
+    )
+    .await
+    .unwrap();
+    let bounds = [0., 0., 2., 2.];
+    let grid = GeoBox::from_bbox(bounds, CrsModel::WGS84, 2, 2).unwrap();
+    for (expr, expected) in [
+        ("b1", [7., 8., 9.]),
+        ("42", [42.; 3]),
+        ("focal_mean(42, 1)", [42.; 3]),
+    ] {
+        let prog = crate::ExprProgram::compile(expr).unwrap();
+        let opts = ReadOpts {
+            bands: BandSelection::Expr(prog.clone()),
+            resample: ResampleMode::Nearest,
+            ..ReadOpts::default()
+        };
+        let buf = reader.read(&grid, &opts).await.unwrap();
+        assert!(matches!(&buf.mask, RasterMask::AlphaU8(alpha) if alpha == &[255, 0, 255, 255]));
+        let spec = ZarrRenderSpec {
+            expr: Some(prog),
+            ..Default::default()
+        };
+        let render_opts = ZarrRenderOpts {
+            resample: opts.resample,
+            ..Default::default()
+        };
+        let raw = reader
+            .render_raw_f32(&grid.crs, bounds, 4326, 2, 2, None, &render_opts, spec)
+            .await
+            .unwrap();
+        for vals in [buf.band_f32_slice(0).unwrap(), &decode_raw_f32_le(&raw)] {
+            assert_eq!([vals[0], vals[2], vals[3]], expected, "{expr}");
+            assert!(vals[1].is_nan(), "{expr}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn zarr_read_rejects_unsupported_band_selections_with_zero_chunk_reads() {
     use crate::ExprProgram;
 
@@ -588,6 +652,21 @@ async fn zarr_read_rejects_unsupported_band_selections_with_zero_chunk_reads() {
     ];
 
     let chunks_before = caches.metrics.snapshot().chunks_fetched;
+    for expr in ["b2", "b1+b2", "focal_mean(b2, 1)"] {
+        let opts = ReadOpts {
+            bands: BandSelection::Expr(ExprProgram::compile(expr).unwrap()),
+            ..ReadOpts::default()
+        };
+        for gb in [&intersecting, &disjoint] {
+            assert!(
+                matches!(
+                    reader.read(gb, &opts).await,
+                    Err(TilerError::Zarr(ZarrError::InvalidSelection { .. }))
+                ),
+                "{expr}"
+            );
+        }
+    }
     for sel in unsupported_selections {
         for (label, gb) in [("intersecting", &intersecting), ("disjoint", &disjoint)] {
             let opts = ReadOpts {

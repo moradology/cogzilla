@@ -379,7 +379,7 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
         let mut out_names = Vec::with_capacity(exprs.len());
         for (i, (_, prog)) in exprs.iter().enumerate() {
             let val = if prog.used_bands.is_empty() {
-                if values.iter().all(Option::is_none) {
+                if !values.iter().flatten().any(|v| v.is_finite()) {
                     None
                 } else {
                     let r = prog.eval(&[]);
