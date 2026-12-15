@@ -103,3 +103,26 @@ fn geoparquet_projjson_foot_unit_parameters_are_converted_to_metres() {
     bad["coordinate_system"]["axis"][1]["unit"] = json!("metre");
     assert!(validate_geoparquet_projjson(&bad, 2230, &model).is_err());
 }
+
+#[test]
+fn wide_thin_raster_keeps_utm_zone_at_parallel_minimum() {
+    let utm = CrsModel::from_epsg(32614).unwrap();
+    let raster = SpatialFilter::Bounds([-102., 39., -97.2, 39.005]);
+    let (_, filter) = resolve_zone_crs_and_bbox(Some(&utm), None, raster, None).unwrap();
+    let wgs = CrsModel::WGS84;
+    let transform = wgs.transformer_to(&utm);
+    // The old five longitude samples missed the minimum at -99 by over 100 m.
+    for lon in [-99.01, -99., -98.99] {
+        for lat in [39.0002, 39.0006] {
+            let (x, y) = transform.point(lon, lat).unwrap();
+            assert!(y < 4316901.12);
+            match filter {
+                SpatialFilter::Unrestricted => (),
+                SpatialFilter::Bounds([w, s, e, n]) => {
+                    assert!((w..=e).contains(&x) && (s..=n).contains(&y))
+                }
+                SpatialFilter::Empty => panic!("discarded UTM zone"),
+            }
+        }
+    }
+}

@@ -34,7 +34,7 @@ use crate::mosaic::render_ops::{
     scene_data_bands_and_dtype, try_open_scene_cogs,
 };
 use crate::plan::RenderStyle;
-use crate::zonal_ext::compute_native_exact_mosaic_fold_stats;
+use crate::zonal_ext::native::compute_native_exact_mosaic_fold_stats_with_style;
 
 /// Request options for [`render_mosaic_scenes_bbox_composite`].
 #[derive(Debug, Clone)]
@@ -714,6 +714,25 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
     ))
 }
 
+// Style resolution can lower trivial expressions such as b2 to a direct read.
+// Keep expression output numbering (b1, b2, ...) even in that case.
+fn native_expression_programs(style: RenderStyle) -> Option<Vec<crate::ExprProgram>> {
+    let programs = match style {
+        RenderStyle::ExprVm { prog, .. } => vec![prog],
+        RenderStyle::ExprMulti { progs } => progs,
+        RenderStyle::ExprRgb { progs, .. } => Vec::from(progs),
+        _ => style
+            .direct_band_indices()?
+            .iter()
+            .map(|b| crate::ExprProgram::compile(&format!("b{b}")).ok())
+            .collect::<Option<Vec<_>>>()?,
+    };
+    programs
+        .iter()
+        .all(|p| p.halo_pixels() == 0)
+        .then_some(programs)
+}
+
 /// Compute statistics over a mosaicked set of assets folded through [`Fold`]
 /// (honouring all 9 `pixel_selection` methods, `bidx`, `unscale`, `nodata`, `width`/`height`,
 /// `max_size`, and optional `poly_mask`), returning `(stats_json, used_assets, failed_assets)`.
@@ -743,7 +762,6 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
     if let Some(mask) = poly_mask
         && opts.width.is_none()
         && opts.height.is_none()
-        && opts.expr_raw.is_none()
         && scenes.iter().all(|s| s.len() == 1)
     {
         let mut opened: Vec<(String, Arc<OpenedCog>)> = Vec::with_capacity(scenes.len());
@@ -765,6 +783,21 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             }));
         }
         let mut exact_opts = stats_opts.clone();
+        let mut direct_style = None;
+        if opts.expr_raw.is_some() {
+            let cogs = std::slice::from_ref(&opened[0].1);
+            let (bands, dtype) = scene_data_bands_and_dtype(cogs);
+            let (_, descriptions, style) =
+                resolve_mosaic_stats_bands(cogs, bands, dtype, opts, &build_expr_bands)?;
+            // Compiling direct reads into programs loses their integer fold semantics.
+            direct_style = style
+                .as_ref()
+                .filter(|s| s.direct_band_indices().is_some())
+                .cloned();
+            exact_opts.expressions = style.and_then(native_expression_programs).map(|programs| {
+                crate::ExprProgram::unwrap_all(descriptions.into_iter().zip(programs).collect())
+            });
+        }
         if exact_opts.hist_dtype.is_none() {
             let band_dtype = cogzilla_zonal::hist_dtype_for(
                 opened[0].1.index.full_res().sample_type,
@@ -772,25 +805,29 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             );
             exact_opts.hist_dtype = Some(if method == Selection::Count {
                 HistDtype::Float64
+            } else if let Some(expr) = opts.expr_raw {
+                HistDtype::for_expression(expr, band_dtype)
             } else {
                 band_dtype
             });
         }
-        if let Some(exact) = compute_native_exact_mosaic_fold_stats(
-            tiler,
-            &opened,
-            &crate::zonal_ext::native::MosaicFoldStatsParams {
-                pm: mask,
-                max_size: opts.max_size,
-                unscale: opts.unscale,
-                nodata_override: None,
-                method,
-                quality_expr: opts.quality_expr,
-                max_fold_bytes: MAX_MEDIAN_BUFFER_BYTES,
-                opts: &exact_opts,
-            },
-        )
-        .await?
+        if (opts.expr_raw.is_none() || exact_opts.expressions.is_some())
+            && let Some(exact) = compute_native_exact_mosaic_fold_stats_with_style(
+                tiler,
+                &opened,
+                &crate::zonal_ext::native::MosaicFoldStatsParams {
+                    pm: mask,
+                    max_size: opts.max_size,
+                    unscale: opts.unscale,
+                    nodata_override: None,
+                    method,
+                    quality_expr: opts.quality_expr,
+                    max_fold_bytes: MAX_MEDIAN_BUFFER_BYTES,
+                    opts: &exact_opts,
+                },
+                direct_style.as_ref(),
+            )
+            .await?
         {
             return Ok((exact.0, exact.1, tracker.failed_assets));
         }
