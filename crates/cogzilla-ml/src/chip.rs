@@ -669,6 +669,10 @@ pub fn encode_label_safetensors(
 
 /// Build the JSON sidecar metadata payload for a patch.
 pub fn patch_sidecar_json(ep: &EvaluatedPatch) -> Result<Vec<u8>, MlError> {
+    encode_sidecar(ep, None)
+}
+
+fn encode_sidecar(ep: &EvaluatedPatch, format: Option<ChipFormat>) -> Result<Vec<u8>, MlError> {
     let mods: Vec<serde_json::Value> = ep
         .modalities
         .iter()
@@ -683,7 +687,7 @@ pub fn patch_sidecar_json(ep: &EvaluatedPatch) -> Result<Vec<u8>, MlError> {
             })
         })
         .collect();
-    let val = json!({
+    let mut val = json!({
         "patch_id": ep.patch.patch_id,
         "epsg": ep.patch.epsg,
         "affine": ep.patch.affine,
@@ -695,6 +699,9 @@ pub fn patch_sidecar_json(ep: &EvaluatedPatch) -> Result<Vec<u8>, MlError> {
         "modalities": mods,
         "has_label": ep.label.is_some(),
     });
+    if let Some(format) = format {
+        val["cogzilla_ml_format"] = json!(format.as_str());
+    }
     Ok(serde_json::to_vec_pretty(&val)?)
 }
 
@@ -945,7 +952,12 @@ fn output_namespace(cfg: &ChipConfig) -> Result<(String, PathBuf), MlError> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((prefix, path)),
             Err(e) => return Err(e.into()),
         };
-        if let Ok(ResumeState::Resumable(old)) = serde_json::from_slice(&raw)
+        let state = serde_json::from_slice(&raw);
+        if matches!(state, Ok(ResumeState::Replacing)) {
+            // The legacy marker has no rank. Leave it for other ranks and force
+            // this rank to regenerate before publishing a resumable fingerprint.
+            ResumeState::Replacing.write(&path)?;
+        } else if let Ok(ResumeState::Resumable(old)) = state
             && old.shard == cfg.shard
         {
             // Move the fingerprint last so interrupted migrations can be retried.
@@ -989,22 +1001,31 @@ fn clean_directory(
     ext: &str,
     not_emitted: &HashSet<String>,
 ) -> Result<(), MlError> {
-    // Remove completion markers first, even for patches with missing data.
-    for id in not_emitted {
-        remove_if_present(&cfg.out_dir.join(format!("{id}.json")))?;
+    #[derive(Deserialize)]
+    struct Modality {
+        name: String,
     }
-    // All ranks share this directory. Keep other ranks' primary and auxiliary files.
+    #[derive(Deserialize)]
+    struct DirectorySidecar {
+        cogzilla_ml_format: String,
+        patch_id: String,
+        modalities: Vec<Modality>,
+        has_label: bool,
+    }
+
+    // All ranks share the directory. An extension alone never establishes ownership.
     let keep: HashSet<_> = patches
         .iter()
         .map(|p| p.patch_id.as_str())
         .filter(|id| !not_emitted.contains(*id))
+        .map(str::to_lowercase)
         .collect();
     let auxiliary: Vec<_> = cfg
         .recipe
         .modalities
         .iter()
         .skip(1)
-        .map(|m| format!(".{}", m.name))
+        .map(|m| format!(".{}", m.name.to_lowercase()))
         .chain(
             cfg.recipe
                 .labels
@@ -1012,18 +1033,13 @@ fn clean_directory(
                 .then(|| format!(".{LABEL_SUFFIX}")),
         )
         .collect();
-    let suffix = format!(".{ext}");
     for entry in std::fs::read_dir(&cfg.out_dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(&suffix)) else {
+        let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".json")) else {
             continue;
         };
-        if keep.contains(stem)
-            || auxiliary.iter().any(|suffix| {
-                stem.strip_suffix(suffix)
-                    .is_some_and(|id| keep.contains(id))
-            })
+        if keep.contains(&id.to_lowercase()) || is_resume_stem(id) || validate_patch_id(id).is_err()
         {
             continue;
         }
@@ -1033,10 +1049,54 @@ fn clean_directory(
             Err(e) => return Err(e.into()),
             Ok(_) => {}
         }
-        if !is_resume_stem(stem) {
-            remove_if_present(&cfg.out_dir.join(format!("{stem}.json")))?;
+        let Ok(file) = std::fs::File::open(entry.path()) else {
+            continue;
+        };
+        let Ok(old) = serde_json::from_reader::<_, DirectorySidecar>(std::io::BufReader::new(file))
+        else {
+            continue;
+        };
+        if old.cogzilla_ml_format != ext
+            || old.patch_id != id
+            || old.modalities.is_empty()
+            || validate_modality_names(old.modalities.iter().map(|m| m.name.as_str())).is_err()
+        {
+            continue;
         }
+        // Remove the completion marker first, then only its declared outputs.
         remove_if_present(&entry.path())?;
+        let stems = std::iter::once(id.to_owned())
+            .chain(
+                old.modalities
+                    .iter()
+                    .skip(1)
+                    .map(|m| format!("{id}.{}", m.name)),
+            )
+            .chain(old.has_label.then(|| format!("{id}.{LABEL_SUFFIX}")));
+        for stem in stems {
+            let folded = stem.to_lowercase();
+            if !keep.contains(&folded)
+                && !auxiliary.iter().any(|suffix| {
+                    folded
+                        .strip_suffix(suffix)
+                        .is_some_and(|owner| keep.contains(owner))
+                })
+            {
+                remove_if_present(&cfg.out_dir.join(format!("{stem}.{ext}")))?;
+            }
+        }
+    }
+    // A failed or filtered patch must never turn an unowned pair into a
+    // completion marker when the replacement fingerprint is published.
+    for id in not_emitted {
+        if cfg.out_dir.join(format!("{id}.json")).try_exists()?
+            && cfg.out_dir.join(format!("{id}.{ext}")).try_exists()?
+        {
+            return Err(MlError::InvalidArgument(format!(
+                "cannot safely replace unrecognized outputs for patch {id:?} in {}",
+                cfg.out_dir.display()
+            )));
+        }
     }
     Ok(())
 }
@@ -1705,7 +1765,7 @@ fn write_dir_patch(out_dir: &Path, ep: &EvaluatedPatch, format: ChipFormat) -> R
             &encode_lbl(&ep.patch, lbl)?,
         )?;
     }
-    let meta = patch_sidecar_json(ep)?;
+    let meta = encode_sidecar(ep, Some(format))?;
     write_atomic(&out_dir.join(format!("{pid}.json")), &meta)?;
     Ok(())
 }

@@ -1175,3 +1175,97 @@ async fn directory_replacement_removes_dropped_and_failed_pairs_only() {
         assert!(dir.join(".cogzilla-ml-resume.r1of2.json").exists());
     }
 }
+
+#[tokio::test]
+async fn directory_replacement_preserves_unrelated_files() {
+    for format in [ChipFormat::GeoTiffDir, ChipFormat::SafeTensorsDir] {
+        let tmp = TestTempDir::new("unrelated");
+        let dir = tmp.path();
+        let (store, patches, mut cfg) = replacement_fixture(dir);
+        cfg.format = format;
+        let unrelated = [
+            ("survey.tif", "raster"),
+            ("survey.safetensors", "tensor"),
+            ("survey.json", r#"{"patch_id":"survey"}"#),
+            ("notes.json", "notes"),
+        ];
+        for (name, bytes) in unrelated {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        for manifest in [&patches[..2], &patches[..1]] {
+            run_chip_with_store(store.clone(), manifest, &cfg)
+                .await
+                .unwrap();
+            for (name, bytes) in unrelated {
+                assert_eq!(std::fs::read(dir.join(name)).unwrap(), bytes.as_bytes());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn interrupted_legacy_directory_replacement_regenerates_each_rank() {
+    let tmp = TestTempDir::new("legacy_replacing");
+    let dir = tmp.path();
+    let (store, patches, mut cfg) = replacement_fixture(dir);
+    cfg.format = ChipFormat::GeoTiffDir;
+    cfg.resume = true;
+    ResumeState::Replacing
+        .write(&dir.join(RESUME_FINGERPRINT_FILE))
+        .unwrap();
+    for p in &patches {
+        for ext in ["tif", "json"] {
+            std::fs::write(dir.join(format!("{}.{ext}", p.patch_id)), b"stale").unwrap();
+        }
+    }
+    for rank in ["0/2", "1/2"] {
+        cfg.shard = Some(rank.into());
+        let summary = run_chip_with_store(store.clone(), &patches, &cfg)
+            .await
+            .unwrap();
+        assert_eq!(summary.patches_skipped_resume, 0);
+        assert_eq!(summary.patches_emitted, 5);
+        let resumed = run_chip_with_store(store.clone(), &patches, &cfg)
+            .await
+            .unwrap();
+        assert_eq!(resumed.patches_skipped_resume, 5);
+    }
+    for p in &patches {
+        for ext in ["tif", "json"] {
+            assert_ne!(
+                std::fs::read(dir.join(format!("{}.{ext}", p.patch_id))).unwrap(),
+                b"stale"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_legacy_patch_cannot_publish_stale_pair() {
+    let tmp = TestTempDir::new("legacy_failed");
+    let dir = tmp.path();
+    let (store, mut patches, mut cfg) = replacement_fixture(dir);
+    cfg.format = ChipFormat::GeoTiffDir;
+    cfg.shard = Some("0/2".into());
+    cfg.resume = true;
+    cfg.continue_on_error = true;
+    patches[0].epsg = 9999;
+    ResumeState::Replacing
+        .write(&dir.join(RESUME_FINGERPRINT_FILE))
+        .unwrap();
+    for name in ["p0.tif", "p0.json"] {
+        std::fs::write(dir.join(name), b"stale").unwrap();
+    }
+    assert!(matches!(
+        run_chip_with_store(store, &patches, &cfg).await,
+        Err(MlError::InvalidArgument(msg)) if msg.contains("unrecognized outputs")
+    ));
+    for name in ["p0.tif", "p0.json"] {
+        assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"stale");
+    }
+    let raw = std::fs::read(dir.join(".cogzilla-ml-resume.r0of2.json")).unwrap();
+    assert!(matches!(
+        serde_json::from_slice(&raw),
+        Ok(ResumeState::Replacing)
+    ));
+}
