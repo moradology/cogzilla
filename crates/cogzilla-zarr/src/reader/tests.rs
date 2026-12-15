@@ -875,6 +875,25 @@ async fn reads_4d_non_unit_chunks_and_5d_sharded_and_non_canonical_axes() {
     let refs5 = wb5.block_refs();
     let src5 = wb5.as_band_source(&refs5);
     assert_eq!(src5.sample_checked(3, 2), 11123.0);
+
+    let reduced = TemporalWindowRequest::from_ranges(
+        "s5",
+        &meta5,
+        &dims5,
+        TemporalOp::Mean,
+        &reduction_slices(2),
+        0..4,
+        0..4,
+    )
+    .with_time_axis(1)
+    .with_pinned(&[(0, 1), (2, 1)])
+    .read_temporal_window(&store5)
+    .await
+    .unwrap();
+    assert_eq!(
+        reduced.sample_f64_checked(3, 2).to_bits(),
+        10623.0f64.to_bits()
+    );
 }
 
 #[tokio::test]
@@ -4321,4 +4340,427 @@ fn blosc_prefix_requires_complete_blocks_and_matches_full_planes_2961() {
             assert!(decode_chunk_bytes(&meta, &bad, "c").is_err());
         }
     }
+}
+
+fn reduction_slices(n: usize) -> Vec<TemporalSlice> {
+    (0..n)
+        .map(|i| TemporalSlice {
+            slice_idx: i,
+            t_val: i as f64 * 0.31 - 0.5,
+            duration_days: 1.25 + i as f64,
+            is_last: i + 1 == n,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn temporal_strided_rows_match_scalar_bits_for_every_dtype_and_op() {
+    use SampleType::*;
+    let slices = reduction_slices(5);
+    let params = TemporalParams {
+        threshold: Some(5.25),
+        harmonic_omega: Some(2.3),
+        ..Default::default()
+    };
+    for dtype in [
+        Uint8, Int8, Uint16, Int16, Uint32, Int32, Uint64, Int64, Float16, Float32, Float64,
+        CInt16, CInt32, CFloat32, CFloat64,
+    ] {
+        let mut meta = make_2d_meta(2, 3, 2, 3, dtype, None);
+        meta.shape.push(5);
+        meta.chunk_shape.push(5);
+        meta.dimension_names
+            .as_mut()
+            .unwrap()
+            .push(Some("time".into()));
+        meta.attributes.insert("scale_factor".into(), json!(0.73));
+        meta.attributes.insert("add_offset".into(), json!(-1.1));
+        let dims = arrange_dims(&meta).unwrap();
+        let mut bytes = Vec::new();
+        for i in 0..30 {
+            let v = ((i * 7 + 3) % 17) as u8;
+            macro_rules! push {
+                ($ty:ty) => {{
+                    bytes.extend((v as $ty).to_ne_bytes());
+                    if dtype.is_complex() {
+                        bytes.extend(((v % 3) as $ty).to_ne_bytes());
+                    }
+                }};
+            }
+            match dtype {
+                Uint8 | Int8 => bytes.push(v),
+                Uint16 | Int16 | CInt16 => push!(u16),
+                Uint32 | Int32 | CInt32 => push!(u32),
+                Uint64 | Int64 => push!(u64),
+                Float16 => bytes.extend(half::f16::from_f32(f32::from(v)).to_ne_bytes()),
+                Float32 | CFloat32 => push!(f32),
+                Float64 | CFloat64 => push!(f64),
+                _ => unreachable!(),
+            }
+        }
+        meta.endianness = if cfg!(target_endian = "little") {
+            Endianness::Little
+        } else {
+            Endianness::Big
+        };
+        let mut store = MemoryStore::new();
+        store.insert("c/0/0/0", bytes.clone());
+        for unscale in [false, true] {
+            let plan =
+                TemporalChunkPlan::new(&meta, &dims, 2, &[], &slices, Some(0.), unscale).unwrap();
+            assert_eq!(plan.sx, 5);
+            for op in TemporalOp::ALL {
+                let mut reference =
+                    TileTemporalAccumulator::new_with_params(op, &params, 3, 2, 3, 2);
+                for s in &slices {
+                    let trig = (params.harmonic_omega.unwrap() * s.t_val).sin_cos();
+                    for i in 0..6 {
+                        reference.update_pixel_with_trig(
+                            i,
+                            plan.sample_at(&bytes, i * 5 + s.slice_idx),
+                            s.t_val,
+                            trig,
+                            s.is_last,
+                            s.duration_days,
+                        );
+                    }
+                }
+                let result =
+                    TemporalWindowRequest::from_ranges("", &meta, &dims, op, &slices, 0..3, 0..2)
+                        .with_params(params)
+                        .with_nodata_override(Some(0.))
+                        .with_unscale(unscale)
+                        .read_temporal_window(&store)
+                        .await
+                        .unwrap();
+                for (i, y) in reference.finalize_plane().iter().enumerate() {
+                    assert_eq!(
+                        result
+                            .sample_f64_checked(i as u32 % 3, i as u32 / 3)
+                            .to_bits(),
+                        y.to_bits(),
+                        "{dtype:?} {op:?} unscale={unscale} pixel={i}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn temporal_tile_meta(dtype: SampleType) -> ArrayMeta {
+    let mut meta = make_2d_meta(1, 4, 1, 2, dtype, None);
+    meta.shape.insert(0, 2);
+    meta.chunk_shape.insert(0, 2);
+    meta.dimension_names
+        .as_mut()
+        .unwrap()
+        .insert(0, Some("time".into()));
+    meta
+}
+
+#[tokio::test]
+async fn temporal_u64_count_preserves_integer_above_two_to_53() {
+    let meta = temporal_tile_meta(SampleType::Uint64);
+    let dims = arrange_dims(&meta).unwrap();
+    let mut store = MemoryStore::new();
+    let boundary = 1u64 << 53;
+    store.insert(
+        "c/0/0/0",
+        [boundary + 1, boundary, boundary, boundary]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect::<Vec<_>>(),
+    );
+    let result = TemporalWindowRequest::from_ranges(
+        "",
+        &meta,
+        &dims,
+        TemporalOp::CountAbove,
+        &reduction_slices(2),
+        0..2,
+        0..1,
+    )
+    .with_params(TemporalParams {
+        threshold: Some(boundary as f64),
+        ..Default::default()
+    })
+    .read_temporal_window(&store)
+    .await
+    .unwrap();
+    assert_eq!(result.sample_f64_checked(0, 0), 1.);
+    assert_eq!(result.sample_f64_checked(1, 0), 0.);
+}
+
+#[tokio::test]
+async fn temporal_cache_reuses_full_planes_and_nodata_across_windows() {
+    let mut store = render_store();
+    store.inner.insert("v/c/0/0/0", vec![1, 4, 2, 9]);
+    store.inner.insert("v/c/0/0/1", vec![0; 4]);
+    let meta = temporal_tile_meta(SampleType::Uint8);
+    let dims = arrange_dims(&meta).unwrap();
+    let slices = reduction_slices(2);
+    let mut req = TemporalWindowRequest::from_ranges(
+        "/v/",
+        &meta,
+        &dims,
+        TemporalOp::Mean,
+        &slices,
+        0..1,
+        0..1,
+    )
+    .with_nodata_override(Some(0.));
+    for _ in 0..2 {
+        let result = req.read_temporal_window(&store).await.unwrap();
+        assert_eq!(result.sample_f64_checked(0, 0).to_bits(), 1.5f64.to_bits());
+        assert_eq!(store.inner.get_count(), 1);
+    }
+    req.x0 = 1;
+    req.x1 = 4;
+    req.params.threshold = Some(13.);
+    req.params.harmonic_omega = Some(1.);
+    req.unscale = true; // no scale attributes
+    for _ in 0..2 {
+        let result = req.read_temporal_window(&store).await.unwrap();
+        assert_eq!(result.sample_f64_checked(1, 0), 6.5);
+        assert!(result.blocks[1].is_none());
+        assert_eq!(store.inner.get_count(), 2);
+    }
+    {
+        let mut entries = store.decoded.lock().unwrap();
+        let (key, entry) = entries
+            .iter_mut()
+            .find(|(k, _)| k.ends_with("/c1.0"))
+            .unwrap();
+        assert!(key.starts_with("v/#tr1/mean/a0.1.2/p/s2."));
+        assert_eq!(entry.payload.len(), 1);
+        *entry = Arc::new(crate::ValidatedChunkEntry::unvalidated(vec![1, 2]));
+    }
+    assert!(req.read_temporal_window(&store).await.unwrap().blocks[1].is_none());
+    assert_eq!(store.inner.get_count(), 3);
+}
+
+#[tokio::test]
+async fn temporal_plane_cache_distinguishes_reduction_inputs() {
+    let mut store = render_store();
+    store
+        .inner
+        .insert("c/0/0/0/0", vec![1, 4, 2, 9, 3, 5, 6, 8]);
+    let mut meta = temporal_tile_meta(SampleType::Uint8);
+    meta.shape.insert(0, 2);
+    meta.chunk_shape.insert(0, 2);
+    meta.dimension_names
+        .as_mut()
+        .unwrap()
+        .insert(0, Some("member".into()));
+    meta.attributes.insert("scale_factor".into(), json!(2.));
+    let dims = arrange_dims(&meta).unwrap();
+    let slices = reduction_slices(2);
+    let req =
+        TemporalWindowRequest::from_ranges("", &meta, &dims, TemporalOp::Mean, &slices, 0..2, 0..1)
+            .with_time_axis(1)
+            .with_pinned(&[(0, 0)]);
+    let mut variants = vec![
+        req.clone(),
+        req.clone().with_unscale(true),
+        req.clone().with_nodata_override(Some(1.)),
+        req.clone().with_pinned(&[(0, 1)]),
+    ];
+    for value in [1., 2.] {
+        for op in [TemporalOp::CountAbove, TemporalOp::HarmonicAmp] {
+            variants.push(TemporalWindowRequest {
+                op,
+                params: TemporalParams {
+                    threshold: Some(value),
+                    harmonic_omega: Some(value),
+                    ..Default::default()
+                },
+                ..req.clone()
+            });
+        }
+    }
+    let mut edits = vec![slices.clone(); 4];
+    edits[0].reverse();
+    edits[1][0].is_last = true;
+    edits[2][1].duration_days += 1.;
+    edits[3][0].t_val += 1.;
+    for edit in &edits {
+        variants.push(TemporalWindowRequest {
+            slices: edit,
+            ..req.clone()
+        });
+    }
+    for (i, variant) in variants.iter().enumerate() {
+        variant.read_temporal_window(&store).await.unwrap();
+        assert_eq!(store.inner.get_count(), i + 1, "{variant:?}");
+    }
+}
+
+#[tokio::test]
+async fn temporal_flights_share_work_retry_cancel_and_respect_clear() {
+    use crate::{
+        DecodedChunkClaim, DecodedChunkFlightLeader, DecodedChunkToken, DecodedFlightResult,
+        ValidatedChunkEntry,
+    };
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    };
+    use tokio::sync::oneshot;
+
+    // A single shared key with a yield in GET gives the test control over
+    // cancellation and epoch changes between claim and publication.
+    #[derive(Default)]
+    struct Store {
+        inner: MemoryStore,
+        epoch: AtomicU64,
+        waiter: Mutex<Option<oneshot::Receiver<DecodedFlightResult>>>,
+        published: Mutex<Option<Arc<ValidatedChunkEntry>>>,
+    }
+    struct Leader<'a> {
+        store: &'a Store,
+        key: String,
+        token: DecodedChunkToken,
+        sender: oneshot::Sender<DecodedFlightResult>,
+    }
+    impl DecodedChunkFlightLeader for Leader<'_> {
+        fn finish(self: Box<Self>, result: DecodedFlightResult) {
+            if let DecodedFlightResult::Ready(entry) = &result {
+                self.store
+                    .put_decoded_chunk_at(&self.key, self.token, Arc::clone(entry));
+            }
+            let _ = self.sender.send(result);
+        }
+    }
+    impl ZarrStore for Store {
+        fn get<'a>(
+            &'a self,
+            key: &'a str,
+        ) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+            let get = self.inner.get(key);
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                get.await
+            })
+        }
+        fn has_decoded_chunk_cache(&self) -> bool {
+            true
+        }
+        fn decoded_chunk_token(&self) -> DecodedChunkToken {
+            DecodedChunkToken {
+                clear_epoch: self.epoch.load(Ordering::Relaxed),
+                ..Default::default()
+            }
+        }
+        fn claim_decoded_chunks_at<'a>(
+            &'a self,
+            keys: &[String],
+            token: DecodedChunkToken,
+        ) -> Option<Vec<DecodedChunkClaim<'a>>> {
+            assert_eq!(keys.len(), 1);
+            assert_eq!(token, self.decoded_chunk_token());
+            let mut waiter = self.waiter.lock().unwrap();
+            let claim = if let Some(rx) = waiter.take() {
+                DecodedChunkClaim::Follower(Box::pin(async move { rx.await.ok() }))
+            } else {
+                let (sender, rx) = oneshot::channel();
+                *waiter = Some(rx);
+                DecodedChunkClaim::Owner(Box::new(Leader {
+                    store: self,
+                    key: keys[0].clone(),
+                    token,
+                    sender,
+                }))
+            };
+            Some(vec![claim])
+        }
+        fn put_decoded_chunk_at(
+            &self,
+            _key: &str,
+            token: DecodedChunkToken,
+            entry: Arc<ValidatedChunkEntry>,
+        ) {
+            if self.decoded_chunk_token() == token {
+                *self.published.lock().unwrap() = Some(entry);
+            }
+        }
+    }
+    let meta = temporal_tile_meta(SampleType::Uint8);
+    let dims = arrange_dims(&meta).unwrap();
+    let slices = reduction_slices(2);
+    let req =
+        TemporalWindowRequest::from_ranges("", &meta, &dims, TemporalOp::Mean, &slices, 0..1, 0..1);
+    let overlap = TemporalWindowRequest {
+        x1: 2,
+        ..req.clone()
+    };
+    for cancel in [false, true] {
+        for clear in [false, true] {
+            let mut store = Store::default();
+            store.inner.insert("c/0/0/0", vec![1, 4, 2, 9]);
+            store.epoch.store(7, Ordering::Relaxed);
+            let mut leader = Box::pin(req.read_temporal_window(&store));
+            let mut follower = Box::pin(overlap.read_temporal_window(&store));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(leader.as_mut().poll(&mut cx).is_pending());
+            assert!(follower.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(store.inner.get_count(), 1);
+            if clear {
+                store.epoch.fetch_add(1, Ordering::Relaxed);
+            }
+            if cancel {
+                drop(leader);
+            } else {
+                leader.await.unwrap();
+            }
+            let result = follower.await.unwrap();
+            assert_eq!(result.sample_f64_checked(1, 0), 6.5);
+            assert_eq!(store.inner.get_count(), 1 + usize::from(cancel));
+            assert_eq!(store.published.lock().unwrap().is_none(), clear);
+        }
+    }
+}
+
+#[tokio::test]
+async fn temporal_gpu_bypasses_warm_cpu_plane() {
+    struct Gpu;
+    impl TemporalCubeGpu for Gpu {
+        fn should_use_gpu(&self, _: TemporalOp, _: usize, _: usize, _: usize, _: usize) -> bool {
+            true
+        }
+        fn start_session(&self, _: usize) -> Result<Box<dyn TemporalGpuSession>, String> {
+            Ok(Box::new(Gpu))
+        }
+    }
+    impl TemporalGpuSession for Gpu {
+        fn push_slot_batch(&mut self, batch: TemporalGpuSlotBatch<'_>) -> Result<(), String> {
+            assert_eq!(batch.slices_f32, &[1., 4., 2., 9.]);
+            Ok(())
+        }
+        fn finish_grid(self: Box<Self>, _: TemporalOp, _: u32) -> Result<Vec<f32>, String> {
+            Ok(vec![1.5, 6.5])
+        }
+    }
+    let mut store = render_store();
+    store.inner.insert("c/0/0/0", vec![1, 4, 2, 9]);
+    let meta = temporal_tile_meta(SampleType::Uint8);
+    let dims = arrange_dims(&meta).unwrap();
+    let slices = reduction_slices(2);
+    let req =
+        TemporalWindowRequest::from_ranges("", &meta, &dims, TemporalOp::Mean, &slices, 0..2, 0..1);
+    req.read_temporal_window(&store).await.unwrap();
+    let gpu = req
+        .read_temporal_window_with_gpu(&store, Some(&Gpu))
+        .await
+        .unwrap();
+    assert!(matches!(
+        gpu.blocks[0].as_ref().unwrap().data,
+        BandData::F32(_)
+    ));
+    assert_eq!(store.inner.get_count(), 2);
+    let cpu = req.read_temporal_window(&store).await.unwrap();
+    assert!(matches!(
+        cpu.blocks[0].as_ref().unwrap().data,
+        BandData::F64(_)
+    ));
+    assert_eq!(store.inner.get_count(), 2);
 }

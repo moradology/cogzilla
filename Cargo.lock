@@ -1117,6 +1117,7 @@ dependencies = [
  "pco",
  "rustc-hash 2.1.3",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
