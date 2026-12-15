@@ -397,6 +397,8 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
         let last = segs.last().copied().unwrap_or("");
         let min_tms_segs = if family == "datasets" { 4 } else { 3 };
         let tms = if matches!(last, "tilejson.json" | "map.html" | "WMTSCapabilities.xml")
+            // These viewers resolve the TMS in map_viewer and report an unknown path as 404.
+            && !(last == "map.html" && matches!(family, "cog" | "stac" | "mosaic" | "mosaicjson"))
             && segs.len() >= min_tms_segs
         {
             Some(segs[segs.len() - 2])
@@ -609,7 +611,7 @@ pub(crate) fn filter_tile_query(raw_query: &str, extra_drop: &[&str]) -> String 
 
 /// Strip TileJSON/WMTS-only query parameters so they are not forwarded into tile URL templates.
 pub fn filter_tile_template_query(raw_query: &str) -> String {
-    filter_tile_query(raw_query, &["use_epsg", "zooms", "buffer"])
+    filter_tile_query(raw_query, &["use_epsg", "zooms", "buffer", "crs"])
 }
 
 /// Parameters for [`apply_tilejson_overrides`].
@@ -639,24 +641,28 @@ pub fn apply_tilejson_overrides(tj: &mut serde_json::Value, params: &TileJsonOve
         raw_query,
     } = *params;
     let origin = super::normalize_http_origin(host);
-    let filtered_query = filter_tile_query(raw_query, &[]);
-    let scale_suffix = match tile_scale {
-        Some(sc) if sc > 1 => format!("@{sc}x"),
-        _ => String::new(),
-    };
-    let ext_suffix = tile_format.map(|f| format!(".{f}")).unwrap_or_default();
-    let tile_url = if filtered_query.is_empty() {
-        format!("{origin}/{route_prefix}/tiles/{tms}/{{z}}/{{x}}/{{y}}{scale_suffix}{ext_suffix}")
-    } else {
-        format!(
-            "{origin}/{route_prefix}/tiles/{tms}/{{z}}/{{x}}/{{y}}{scale_suffix}{ext_suffix}?{filtered_query}"
-        )
-    };
-    tj["tiles"] = serde_json::json!([tile_url]);
+    use super::representation::{Template, TileTemplate};
+    let tile = TileTemplate::new(
+        &origin,
+        route_prefix,
+        tms,
+        Template::TileJson,
+        tile_format,
+        tile_scale.unwrap_or(1),
+        raw_query,
+    );
+    tj["tiles"] = serde_json::json!([tile.href]);
+
     let cur_min = tj.get("minzoom").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
     let cur_max = tj.get("maxzoom").and_then(|v| v.as_u64()).unwrap_or(22) as u8;
     let (new_min, new_max) =
         cogzilla_tiler::plan::dims::resolve_zoom_range(cur_min, cur_max, minzoom, maxzoom);
+    let base = cogzilla_tiler::lookup_tms(tms)
+        .and_then(|def| def.matrix(new_min))
+        .map_or(256, |m| m.tile_width);
+    if base != 256 || tile_scale.is_some() {
+        tj["tileSize"] = serde_json::json!(base.saturating_mul(tile_scale.unwrap_or(1)));
+    }
     tj["minzoom"] = serde_json::json!(new_min);
     tj["maxzoom"] = serde_json::json!(new_max);
     if let Some(center) = tj.get_mut("center").and_then(|v| v.as_array_mut())

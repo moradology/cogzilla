@@ -6,6 +6,7 @@ pub mod metadata;
 pub mod ogc;
 pub mod ogc_docs;
 pub mod parsing;
+pub(crate) mod representation;
 pub mod statistics;
 pub mod wms;
 

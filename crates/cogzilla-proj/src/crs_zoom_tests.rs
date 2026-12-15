@@ -1022,3 +1022,34 @@ fn z18_mercator_preserves_adjacent_columns_and_absolute_window() {
         assert!((v[i] - i as f32).abs() < 1e-5);
     }
 }
+
+#[test]
+fn adaptive_ups_preserves_bottom_edge_pixels() {
+    let crs = CrsModel::from_epsg(5041).unwrap();
+    // Rotate the narrow raster along the parallel at the bottom of the
+    // 16x16 cell starting at (128, 0). Only the arc near its midpoint enters.
+    let (sin, cos) = 11.25_f64.to_radians().sin_cos();
+    let affine = Affine2D {
+        a: 1500.0 * sin,
+        b: 2000.0 * cos,
+        c: 2_093_700.0,
+        d: -1500.0 * cos,
+        e: 2000.0 * sin,
+        f: 1_200_884.0,
+    };
+    let tile = TileCoord::new(0, 0, 0);
+    let plan = CoordPlan::<256>::build(&crs, &affine.invert().unwrap(), None, 16, 64, tile)
+        .expect("UPS raster intersects the world tile");
+    let CoordPlan::Exact2D { u, v, .. } = plan else {
+        panic!("expected adaptive plan")
+    };
+    for x in 134..=137 {
+        let i = 15 * 256 + x;
+        assert!(
+            (0.0..16.0).contains(&u[i]) && (0.0..64.0).contains(&v[i]),
+            "({x}, 15): {}, {}",
+            u[i],
+            v[i]
+        );
+    }
+}

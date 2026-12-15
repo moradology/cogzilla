@@ -177,7 +177,9 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         grid_w,
         grid_h,
         hole_cols,
+        halo_ring,
     } = geom;
+    let halo_ring = halo_ring.map(Arc::new);
     let primary = &cogs[0];
     let ifd = &primary.index.ifds[ifd_idx];
 
@@ -336,7 +338,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         .flatten();
 
     macro_rules! build_sampler {
-        ($probe:expr, $planar:expr, $scale:expr, $unscale:expr, $coord:expr, $tiles:expr $(,)?) => {
+        ($probe:expr, $planar:expr, $scale:expr, $unscale:expr, $coord:expr, $ring:expr, $tiles:expr $(,)?) => {
             BboxSampler::new(BboxSamplerParams {
                 probe: $probe,
                 w,
@@ -366,6 +368,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 ground_meters_scale,
                 is_geographic_crs,
                 coord_map: $coord,
+                halo_ring: $ring,
                 cog_tiles: $tiles,
             })
         };
@@ -389,6 +392,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         | OutputFormat::Jpeg { .. }
         | OutputFormat::RawRgba => DispatchMode::Rgba,
     };
+    let ring_cpu = halo_ring.clone();
     let render_cpu = move |probe: &cogzilla_rt::work::CancelProbe,
                            coord_map: BboxCoordMap,
                            cog_tiles: Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>,
@@ -404,6 +408,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             &band_scale_offsets,
             apply_source_unscale,
             &coord_map,
+            ring_cpu.as_deref(),
             &cog_tiles,
         );
         let continuous_alpha = sampler.sample_continuous_alpha(alpha_band_info);
@@ -534,6 +539,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             let visual_p1 = visual_bands_owned.clone();
             let lut_p1 = lut_owned.clone();
             let cf_p1 = cf_owned.clone();
+            let ring_p1 = halo_ring.clone();
 
             struct BulkGpuAwaitState {
                 prepared: crate::gpu::PreparedGpuBboxJob,
@@ -558,6 +564,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                             &band_scale_offsets_p1,
                             apply_source_unscale,
                             &coord_map,
+                            ring_p1.as_deref(),
                             &cog_tiles,
                         );
                         continuous_alpha = sampler.sample_continuous_alpha(alpha_band_info);
@@ -629,6 +636,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                     let completed = gpu.await_prepared_bbox_job(prepared, direct_npy_mask).await;
                     // Phase 3: reacquire heavy_lane + cpu_render permits for encoding or CPU fallback.
                     let working_mem_p3 = Arc::clone(&engine.working_mem);
+                    let ring_p3 = halo_ring.clone();
                     return admission
                         .run(engine, move |probe| {
                             if let Some(completed) = completed {
@@ -679,6 +687,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                 &band_scale_offsets_async,
                                 apply_source_unscale,
                                 &coord_map,
+                                ring_p3.as_deref(),
                                 &cog_tiles,
                             );
                             render_cpu_fallback(

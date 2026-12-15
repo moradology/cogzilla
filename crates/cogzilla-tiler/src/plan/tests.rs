@@ -317,3 +317,13 @@ fn expr_str_compiles_and_rejects_bad_expressions() {
         TilerError::BadRequest(_)
     ));
 }
+
+#[test]
+fn preview_target_wrapped_mosaic_uses_short_longitude_span() {
+    let info = DatasetInfo {
+        bounds_wgs84: [170.0, -10.0, -170.0, 10.0],
+        ..Default::default()
+    };
+    let g = Target::preview(1024).geobox(|| Ok(info)).unwrap();
+    assert_eq!((g.width, g.height), (1024, 1024));
+}

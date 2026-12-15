@@ -11,7 +11,7 @@ pub(crate) use core_parsing::query_key;
 
 /// List the canonical extensions accepted by this build, including optional encoders.
 pub(super) fn raster_extensions() -> impl Iterator<Item = &'static str> {
-    ["png", "webp", "jpg", "avif", "jxl", "f32", "npy", "tif"]
+    crate::api::representation::RASTER_EXTENSIONS
         .into_iter()
         .filter(|ext| parse_ext_format(ext, None, 85).is_ok())
 }
@@ -50,11 +50,10 @@ pub(super) use cogzilla_tiler::plan::dims::{
     resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range,
 };
 pub(super) use core_parsing::{
-    apply_info_bounds_crs, apply_info_bounds_crs_with_native, filter_tile_template_query,
-    normalize_mosaic_segs, parse_bbox4, parse_pixel_selection, parse_point_coord, parse_u8_like,
-    parse_u16_like, parse_u32_like, parse_wxh_ext, parse_y_scale_ext, percent_decode,
-    percent_decode_opts, project_bounds_to_crs, route_applies_algorithm,
-    route_supports_pixel_selection,
+    apply_info_bounds_crs, apply_info_bounds_crs_with_native, normalize_mosaic_segs, parse_bbox4,
+    parse_pixel_selection, parse_point_coord, parse_u8_like, parse_u16_like, parse_u32_like,
+    parse_wxh_ext, parse_y_scale_ext, percent_decode, percent_decode_opts, project_bounds_to_crs,
+    route_applies_algorithm, route_supports_pixel_selection,
 };
 
 pub(super) type ParsedTilePath<'a> = (u8, u32, u32, Option<u32>, Option<&'a str>);
@@ -109,4 +108,7 @@ pub(super) fn apply_tilejson_overrides(
             raw_query,
         },
     );
+    if pq.has_explicit_tile_size() && pq.tile_scale.unwrap_or(1) == 1 {
+        tj["tileSize"] = serde_json::json!(pq.tile_size);
+    }
 }

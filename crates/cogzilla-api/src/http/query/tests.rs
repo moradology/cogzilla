@@ -857,3 +857,64 @@ fn terrain_parameters_reach_dem_resolution_in_either_query_order() {
         assert!(q.algorithm_error.is_some(), "{params}");
     }
 }
+
+#[test]
+fn shaded_relief_bounds_share_contour_precedence() {
+    for (params, expected) in [
+        ("minz=100&maxz=500", (100., 500.)),
+        (
+            r#"minz=1&algorithm_params={"minz":100,"maxz":500}&maxz=600"#,
+            (100., 600.),
+        ),
+        (
+            r#"minz=1&maxz=2&algorithm_params={"minz":100,"maxz":500}"#,
+            (100., 500.),
+        ),
+    ] {
+        let q = parse_query(Some(&format!("algorithm=shaded_relief&{params}")));
+        assert!(q.errors.is_empty(), "{:?}", q.errors);
+        assert_eq!((q.minz_opt.unwrap(), q.maxz_opt.unwrap()), expected);
+        assert_eq!((q.contour_minz, q.contour_maxz), expected);
+    }
+}
+
+#[test]
+fn shared_numbers_decode_exactly_once_and_validate_after_narrowing() {
+    let q = parse_query(Some(
+        "buffer=%31&max_size=%32%35%36&padding=%30&minzoom=%32&maxzoom=%37&width=%33&height=%34&scan_limit=%35&tiff_tile_size=%31%36&azimuth=%39%30&radius=%36&ambient_svf=%30%2E%35",
+    ));
+    assert!(q.errors.is_empty(), "{:?}", q.errors);
+    assert_eq!(
+        (q.buffer, q.image_max_size(), q.minzoom, q.maxzoom),
+        (1., 256, Some(2), Some(7))
+    );
+    assert_eq!(
+        (q.width, q.height, q.scan_limit, q.tiff_tile_size),
+        (Some(3), Some(4), Some(5), Some(16))
+    );
+    assert_eq!((q.azimuth, q.radius, q.ambient_svf), (90., Some(6), 0.5));
+    assert!(!parse_query(Some("width=%2531")).errors.is_empty());
+    for value in ["1e-50", "1e50", "-1", "0"] {
+        for param in [
+            format!("increment={value}"),
+            format!(r#"algorithm_params={{"increment":{value}}}"#),
+        ] {
+            assert!(!parse_query(Some(&param)).errors.is_empty(), "{param}");
+            assert!(
+                !parse_zarr_request(&param).common.errors.is_empty(),
+                "{param}"
+            );
+        }
+    }
+    let q = parse_query(Some("increment=1e-40"));
+    assert!(q.errors.is_empty() && q.contour_increment > 0.);
+    let zp = zarr_params("decode_times=%30&show_times=%31");
+    assert!(!zp.decode_times && zp.show_times);
+    assert_eq!(
+        parse_zarr_request("decode_times=nope&show_times=garbage")
+            .common
+            .errors
+            .len(),
+        2
+    );
+}

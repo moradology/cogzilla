@@ -272,11 +272,7 @@ pub(super) fn handle_map_html(
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let tms = require_tms(tms_id)?;
     let origin = crate::api::normalize_http_origin(host);
-    let qs = if raw_query.is_empty() {
-        String::new()
-    } else {
-        format!("?{raw_query}")
-    };
+    let qs = crate::api::representation::query_suffix(raw_query);
     Ok(text_ok(
         build_map_html(&format!("{origin}/zarr/{}/tilejson.json{qs}", tms.id)),
         "text/html; charset=utf-8",
@@ -294,7 +290,11 @@ pub(super) async fn handle_wmts(
         require_tms(tms_id)?,
         open_zarr_reader(engine, q, false, false).await?,
     );
-    let tile_format = q.common.tile_format.as_deref().unwrap_or("png");
+    let tile_format = q
+        .common
+        .tile_format
+        .as_deref()
+        .unwrap_or(crate::api::representation::PNG.ext);
     let tile_scale = q.common.tile_scale.unwrap_or(1);
     Ok(text_ok(
         crate::api::metadata::build_zarr_wmts_xml_with_zoom(

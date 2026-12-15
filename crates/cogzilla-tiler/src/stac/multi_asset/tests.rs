@@ -1458,3 +1458,41 @@ async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_
         );
     }
 }
+
+#[tokio::test]
+async fn isnan_without_where_observes_missing_samples_only_inside_footprint() {
+    let store = MemoryByteStore::new();
+    store.insert(
+        "mem://left.tif",
+        make_const_cog_bytes(4, 4, [0., 0., 1., 1.], &[20.]),
+    );
+    store.insert(
+        "mem://both.tif",
+        make_const_cog_bytes(8, 4, [0., 0., 2., 1.], &[10.]),
+    );
+    let ctx = TilerContext::new(store, 1024 * 1024);
+    let assets: Vec<StacRasterAsset<MemoryByteStore>> = vec![
+        StacRasterAsset::Cog(ctx.open_cog("mem://left.tif").await.unwrap()),
+        StacRasterAsset::Cog(ctx.open_cog("mem://both.tif").await.unwrap()),
+    ];
+    let geobox = GeoBox::from_bbox([0., 0., 3., 1.], CrsModel::WGS84, 3, 1).unwrap();
+    let buf = read_mixed_raster_geobox(
+        &ctx,
+        &assets,
+        None,
+        &[],
+        &geobox,
+        &ReadOpts {
+            bands: BandSelection::ExprMulti(vec![
+                ExprProgram::compile("isnan(b1) + b2").unwrap(),
+                ExprProgram::compile("isnan(b2)").unwrap(),
+            ]),
+            resample: ResampleMode::Nearest,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(&buffer_band_f32(&buf, 0)[..2], &[10., 11.]);
+    assert!(buffer_band_f32(&buf, 1)[2].is_nan());
+}

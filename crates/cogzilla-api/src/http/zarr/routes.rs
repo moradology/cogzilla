@@ -38,7 +38,7 @@ fn finish_engine_resp(
     res.unwrap_or_else(|e| {
         record_engine_zarr_cap_refusal(caches, &e);
         let mut resp = crate::http::responses::error_to_http_response(&e);
-        super::super::html::append_vary_accept(resp.headers_mut());
+        super::super::finalize::append_vary_accept(resp.headers_mut());
         resp
     })
 }
@@ -65,11 +65,7 @@ where
         if_none_match,
         ..
     } = ctx;
-    let accept_hdr = req
-        .headers()
-        .get(hyper::header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+    let accept_hdr = crate::http::accept::joined_accept(req.headers());
     let post_body = if method == Method::POST {
         match crate::http::request_helpers::read_limited_body(req.into_body()).await {
             Ok(b) => Some(b),

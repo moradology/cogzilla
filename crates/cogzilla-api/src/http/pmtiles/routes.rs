@@ -74,6 +74,18 @@ where
             handle_info(&engine.store, pmtiles, url, &pq, terrain_encoding, true).await
         }
         ["bounds"] => handle_bounds(&engine.store, pmtiles, url, &pq).await,
+        ["tiles"] | ["tiles", _] => {
+            handle_tileset(
+                &engine.store,
+                pmtiles,
+                url,
+                sub.get(1).copied(),
+                host,
+                raw_query,
+                &pq,
+            )
+            .await
+        }
         ["tilejson.json"] => {
             handle_tilejson(
                 &engine.store,
@@ -318,6 +330,67 @@ async fn handle_bounds(
     ))
 }
 
+// A vector archive only supports passthrough. Scaling is a raster operation.
+fn metadata_format(native: TileType, pq: &ParsedQuery) -> Result<&str, TilerError> {
+    let ext = pq
+        .tile_format
+        .as_deref()
+        .or(pq.format_param.as_deref())
+        .filter(|f| *f != "auto")
+        .or_else(|| native.default_ext())
+        .unwrap_or("png");
+    if native == TileType::Mvt {
+        if !ext_matches_tile_type(ext, native) || pq.tile_scale.unwrap_or(1) != 1 {
+            return Err(TilerError::BadRequest(
+                "vector PMTiles require mvt or pbf and tile_scale=1".into(),
+            ));
+        }
+    } else if crate::api::representation::media_type(ext).is_none()
+        || cogzilla_tiler::vector::VectorTileFormat::from_ext(ext).is_some()
+    {
+        return Err(TilerError::BadRequest(format!(
+            "unsupported raster PMTiles format '{ext}'"
+        )));
+    }
+    Ok(ext)
+}
+
+async fn handle_tileset(
+    io: &cogzilla_tiler::CogStore,
+    pmtiles: &PmTilesState,
+    url: &str,
+    tms_id: Option<&str>,
+    host: &str,
+    raw_query: &str,
+    pq: &ParsedQuery,
+) -> Result<super::super::Resp, TilerError> {
+    let id = tms_id.unwrap_or("WebMercatorQuad");
+    require_pmtiles_tms(id)?;
+    let (archive, meta) = open_archive_and_metadata(io, pmtiles, url).await?;
+    let header = &archive.header;
+    let ext = metadata_format(header.tile_type, pq)?;
+    let (min, max) = resolve_zoom_range(header.min_zoom, header.max_zoom, pq.minzoom, pq.maxzoom);
+    let doc = crate::api::ogc::tileset_with_default(
+        &crate::api::ogc::OgcTilesetParams {
+            host,
+            forwarded_prefix: "",
+            route_prefix: "pmtiles",
+            tms_def: crate::http::ogc::lookup_tms_or_404(id)?,
+            raw_query,
+            bounds: Some(meta.bounds.unwrap_or_else(|| header.wgs84_bounds())),
+            minzoom: Some(min),
+            maxzoom: Some(max),
+        },
+        ext,
+    );
+    let doc = if tms_id.is_some() {
+        doc
+    } else {
+        crate::api::ogc_docs::build_ogc_tilesets_list_doc([doc])
+    };
+    Ok(json_ok(&doc, "application/json"))
+}
+
 async fn handle_tilejson(
     io: &cogzilla_tiler::CogStore,
     pmtiles: &PmTilesState,
@@ -340,12 +413,7 @@ async fn handle_tilejson(
         extras: optional_meta(&meta, false),
     });
     let mut pq_tj = pq.clone();
-    if pq_tj.tile_format.is_none()
-        && archive.header.tile_type == TileType::Mvt
-        && let Some(ext) = archive.header.tile_type.default_ext()
-    {
-        pq_tj.tile_format = Some(ext.to_string());
-    }
+    pq_tj.tile_format = Some(metadata_format(archive.header.tile_type, pq)?.to_owned());
     apply_tilejson_overrides(&mut tj, &pq_tj, host, "pmtiles", tms_id, raw_query);
     Ok(json_ok(&tj, "application/json"))
 }
@@ -365,11 +433,7 @@ async fn handle_map_html(
         Err(e) => return Err(e),
     };
     let origin = crate::api::normalize_http_origin(host);
-    let qs = if raw_query.is_empty() {
-        String::new()
-    } else {
-        format!("?{raw_query}")
-    };
+    let qs = crate::api::representation::query_suffix(raw_query);
     let html = build_map_html(&format!("{origin}/pmtiles/{tms_id}/tilejson.json{qs}"));
     Ok(plain_resp(
         StatusCode::OK,
@@ -396,13 +460,7 @@ async fn handle_wmts(
         pq.minzoom,
         pq.maxzoom,
     );
-    let tile_format = pq
-        .tile_format
-        .as_deref()
-        .or(pq.format_param.as_deref())
-        .unwrap_or_else(|| archive.header.tile_type.default_ext().unwrap_or("png"));
-    let tile_scale = pq.tile_scale.unwrap_or(1).clamp(1, 4);
-    let tile_query = crate::http::parsing::filter_tile_template_query(raw_query);
+    let tile_format = metadata_format(archive.header.tile_type, pq)?;
     let xml = build_wmts_capabilities(
         tms_id,
         minzoom,
@@ -414,8 +472,6 @@ async fn handle_wmts(
             bounds,
             pq,
             tile_format,
-            tile_scale,
-            &tile_query,
             raw_query,
         ),
     );

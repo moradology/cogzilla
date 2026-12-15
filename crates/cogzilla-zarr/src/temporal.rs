@@ -551,25 +551,10 @@ impl TileTemporalAccumulator {
         is_last: bool,
         duration_days: f64,
     ) {
-        let mut y = sample.as_f64();
-        if !y.is_finite() {
+        let Some((y, n)) = self.admit(idx, sample.as_f64(), t_val, is_last) else {
             return;
-        }
-        let previous_n = self.n[idx];
-        let n = previous_n + 1;
-        self.n[idx] = n;
-        if !self.origin_y.is_empty() {
-            if previous_n == 0 {
-                self.origin_y[idx] = y;
-            }
-            y -= self.origin_y[idx];
-        }
-        if is_last && !self.last_y.is_empty() {
-            self.last_y[idx] = y;
-            if !self.last_t.is_empty() {
-                self.last_t[idx] = t_val;
-            }
-        }
+        };
+        let previous_n = n - 1;
         match self.op {
             TemporalOp::Min => {
                 if previous_n == 0 || y < self.mean_y[idx] {
@@ -637,7 +622,36 @@ impl TileTemporalAccumulator {
         }
     }
 
+    #[inline(always)]
+    fn admit(&mut self, idx: usize, mut y: f64, t_val: f64, is_last: bool) -> Option<(f64, u32)> {
+        if !y.is_finite() {
+            return None;
+        }
+        let previous_n = self.n[idx];
+        let n = previous_n + 1;
+        self.n[idx] = n;
+        if !self.origin_y.is_empty() {
+            if previous_n == 0 {
+                self.origin_y[idx] = y;
+            }
+            y -= self.origin_y[idx];
+        }
+        if is_last && !self.last_y.is_empty() {
+            self.last_y[idx] = y;
+            if !self.last_t.is_empty() {
+                self.last_t[idx] = t_val;
+            }
+        }
+        Some((y, n))
+    }
+
+    #[cfg(test)]
     pub(crate) fn finalize(self) -> Option<DecodedBand> {
+        let (tw, vw, vh) = (self.tw, self.vw, self.vh);
+        band_from_plane(self.finalize_plane(), tw, vw, vh)
+    }
+
+    pub(crate) fn finalize_plane(self) -> Box<[f64]> {
         let mut out = vec![f64::NAN; self.tw * self.th].into_boxed_slice();
         let mut slope_scratch = Vec::new();
         for r in 0..self.vh {
@@ -761,17 +775,152 @@ impl TileTemporalAccumulator {
                 };
             }
         }
-        let stats = compute_stats_float(&out, self.tw, self.vw, self.vh);
-        if stats.all_nodata {
-            return None;
-        }
-        Some(DecodedBand {
-            data: BandData::F64(out),
-            width: self.vw as u32,
-            height: self.vh as u32,
-            stats,
-        })
+        out
     }
+}
+
+pub(crate) fn band_from_plane(
+    out: Box<[f64]>,
+    tw: usize,
+    vw: usize,
+    vh: usize,
+) -> Option<DecodedBand> {
+    let stats = compute_stats_float(&out, tw, vw, vh);
+    (!stats.all_nodata).then_some(DecodedBand {
+        data: BandData::F64(out),
+        width: vw as u32,
+        height: vh as u32,
+        stats,
+    })
+}
+
+pub(crate) struct RowCtx {
+    pub t_val: f64,
+    pub trig: (f64, f64),
+    pub is_last: bool,
+    pub duration_days: f64,
+}
+
+pub(crate) type FoldRowFn = fn(&mut TileTemporalAccumulator, usize, &[f64], &RowCtx);
+
+pub(crate) fn fold_row_fn(op: TemporalOp) -> FoldRowFn {
+    use TemporalOp::*;
+    match op {
+        Min => extreme::<false>,
+        Max => extreme::<true>,
+        Mean | Anomaly => welford::<false>,
+        Std | Zscore => welford::<true>,
+        TrendSlope => trend,
+        HarmonicAmp | HarmonicPhase | DeseasonalizedAnomaly => harmonic,
+        TheilSen => theil_sen,
+        CountAbove => count::<true>,
+        CountBelow => count::<false>,
+        DegreeDays => degree_days,
+    }
+}
+
+#[inline(always)]
+fn fold_valid(
+    acc: &mut TileTemporalAccumulator,
+    base: usize,
+    ys: &[f64],
+    ctx: &RowCtx,
+    mut update: impl FnMut(&mut TileTemporalAccumulator, usize, f64, u32),
+) {
+    for (col, &y) in ys.iter().enumerate() {
+        let i = base + col;
+        if let Some((y, n)) = acc.admit(i, y, ctx.t_val, ctx.is_last) {
+            update(acc, i, y, n);
+        }
+    }
+}
+
+fn extreme<const MAX: bool>(
+    acc: &mut TileTemporalAccumulator,
+    base: usize,
+    ys: &[f64],
+    ctx: &RowCtx,
+) {
+    fold_valid(acc, base, ys, ctx, |a, i, y, n| {
+        if n == 1
+            || if MAX {
+                y > a.mean_y[i]
+            } else {
+                y < a.mean_y[i]
+            }
+        {
+            a.mean_y[i] = y;
+        }
+    });
+}
+
+fn welford<const M2: bool>(
+    acc: &mut TileTemporalAccumulator,
+    base: usize,
+    ys: &[f64],
+    ctx: &RowCtx,
+) {
+    fold_valid(acc, base, ys, ctx, |a, i, y, n| {
+        let dy = y - a.mean_y[i];
+        a.mean_y[i] += dy / f64::from(n);
+        if M2 {
+            a.m2_y[i] += dy * (y - a.mean_y[i]);
+        }
+    });
+}
+
+fn trend(acc: &mut TileTemporalAccumulator, base: usize, ys: &[f64], ctx: &RowCtx) {
+    fold_valid(acc, base, ys, ctx, |a, i, y, n| {
+        let dt = ctx.t_val - a.mean_t[i];
+        let dy = y - a.mean_y[i];
+        a.mean_t[i] += dt / f64::from(n);
+        a.mean_y[i] += dy / f64::from(n);
+        a.m2_t[i] += dt * (ctx.t_val - a.mean_t[i]);
+        a.c_ty[i] += dt * (y - a.mean_y[i]);
+    });
+}
+
+fn harmonic(acc: &mut TileTemporalAccumulator, base: usize, ys: &[f64], ctx: &RowCtx) {
+    let (sin, cos) = ctx.trig;
+    fold_valid(acc, base, ys, ctx, |a, i, y, _| {
+        a.sum_c[i] += cos;
+        a.sum_s[i] += sin;
+        a.sum_cc[i] += cos * cos;
+        a.sum_cs[i] += cos * sin;
+        a.sum_ss[i] += sin * sin;
+        a.sum_y[i] += y;
+        a.sum_cy[i] += cos * y;
+        a.sum_sy[i] += sin * y;
+    });
+}
+
+fn theil_sen(acc: &mut TileTemporalAccumulator, base: usize, ys: &[f64], ctx: &RowCtx) {
+    fold_valid(acc, base, ys, ctx, |a, i, y, _| {
+        a.theil_sen_pts[i].push((ctx.t_val, y))
+    });
+}
+
+fn count<const ABOVE: bool>(
+    acc: &mut TileTemporalAccumulator,
+    base: usize,
+    ys: &[f64],
+    ctx: &RowCtx,
+) {
+    fold_valid(acc, base, ys, ctx, |a, i, y, _| {
+        a.mean_y[i] += f64::from(if ABOVE {
+            y > a.threshold
+        } else {
+            y < a.threshold
+        });
+    });
+}
+
+fn degree_days(acc: &mut TileTemporalAccumulator, base: usize, ys: &[f64], ctx: &RowCtx) {
+    fold_valid(acc, base, ys, ctx, |a, i, y, _| {
+        if y > a.threshold {
+            a.mean_y[i] += (y - a.threshold) * ctx.duration_days;
+        }
+    });
 }
 
 /// Keep unscaled 64-bit integers exact through masking and threshold comparisons.
@@ -790,6 +939,96 @@ impl TemporalSample {
     }
 }
 
+fn real<T: Copy + PartialOrd + Into<f64>>(rule: &Scalar<T>, v: T) -> TemporalSample {
+    TemporalSample::Float(if rule.accepts(v) { v.into() } else { f64::NAN })
+}
+fn wide<T: Copy + PartialOrd + Into<i128>>(rule: &Scalar<T>, v: T) -> TemporalSample {
+    if rule.accepts(v) {
+        TemporalSample::Integer(v.into())
+    } else {
+        TemporalSample::Float(f64::NAN)
+    }
+}
+fn complex<T: Copy + PartialEq + Into<f64>>(rule: &Complex<T>, re: T, im: T) -> TemporalSample {
+    TemporalSample::Float(if rule.accepts((re, im)) {
+        re.into().hypot(im.into())
+    } else {
+        f64::NAN
+    })
+}
+
+macro_rules! sample {
+    ($bytes:ident, $elem_idx:ident, $ty:ty) => {
+        <$ty>::from_ne_bytes($bytes.as_chunks().0[$elem_idx])
+    };
+}
+macro_rules! pair {
+    ($bytes:ident, $elem_idx:ident, $rule:expr, $ty:ty) => {{
+        let [re, im] = $bytes.as_chunks().0.as_chunks::<2>().0[$elem_idx];
+        complex(
+            $rule,
+            <$ty>::from_ne_bytes(re).into(),
+            <$ty>::from_ne_bytes(im).into(),
+        )
+    }};
+}
+
+pub(crate) type DecodeRowFn = fn(&PackedValidity, &[u8], usize, usize, &mut [f64]);
+
+// Define conversions once for both the scalar path and the strided row decoders.
+// Only the row entry point destructures the validity rule.
+macro_rules! temporal_decoders {
+    (|$rule:ident, $bytes:ident, $elem_idx:ident| $($variant:ident => $convert:expr),+ $(,)?) => {
+        pub(crate) fn decode_row_fn(validity: &PackedValidity) -> DecodeRowFn {
+            match validity {
+                $(PackedValidity::$variant(_) => {
+                    #[inline(never)]
+                    fn decode_row(
+                        validity: &PackedValidity,
+                        $bytes: &[u8],
+                        start: usize,
+                        stride: usize,
+                        out: &mut [f64],
+                    ) {
+                        let PackedValidity::$variant($rule) = validity else { unreachable!() };
+                        for (col, dst) in out.iter_mut().enumerate() {
+                            let $elem_idx = start + col * stride;
+                            *dst = ($convert).as_f64();
+                        }
+                    }
+                    decode_row
+                }),+
+            }
+        }
+
+        #[inline]
+        fn raw_sample($bytes: &[u8], $elem_idx: usize, validity: &PackedValidity) -> TemporalSample {
+            match validity {
+                $(PackedValidity::$variant($rule) => $convert),+
+            }
+        }
+    }
+}
+
+temporal_decoders! {
+    |rule, bytes, elem_idx|
+    U8 => real(rule, bytes[elem_idx]),
+    I8 => real(rule, sample!(bytes, elem_idx, i8)),
+    U16 => real(rule, sample!(bytes, elem_idx, u16)),
+    I16 => real(rule, sample!(bytes, elem_idx, i16)),
+    U32 => real(rule, sample!(bytes, elem_idx, u32)),
+    I32 => real(rule, sample!(bytes, elem_idx, i32)),
+    U64 => wide(rule, sample!(bytes, elem_idx, u64)),
+    I64 => wide(rule, sample!(bytes, elem_idx, i64)),
+    F16 => real(rule, half::f16::from_bits(sample!(bytes, elem_idx, u16)).to_f32()),
+    F32 => real(rule, sample!(bytes, elem_idx, f32)),
+    F64 => real(rule, sample!(bytes, elem_idx, f64)),
+    CInt16 => pair!(bytes, elem_idx, rule, i16),
+    CInt32 => pair!(bytes, elem_idx, rule, i32),
+    CFloat32 => pair!(bytes, elem_idx, rule, f32),
+    CFloat64 => pair!(bytes, elem_idx, rule, f64),
+}
+
 /// Decode one native-endian sample, applying CF missingness before magnitude or scaling.
 #[inline]
 pub(crate) fn decode_temporal_sample(
@@ -798,57 +1037,7 @@ pub(crate) fn decode_temporal_sample(
     validity: &PackedValidity,
     scale_offset: Option<(f64, f64)>,
 ) -> TemporalSample {
-    fn real<T: Copy + PartialOrd + Into<f64>>(rule: &Scalar<T>, v: T) -> TemporalSample {
-        TemporalSample::Float(if rule.accepts(v) { v.into() } else { f64::NAN })
-    }
-    fn wide<T: Copy + PartialOrd + Into<i128>>(rule: &Scalar<T>, v: T) -> TemporalSample {
-        if rule.accepts(v) {
-            TemporalSample::Integer(v.into())
-        } else {
-            TemporalSample::Float(f64::NAN)
-        }
-    }
-    fn complex<T: Copy + PartialEq + Into<f64>>(rule: &Complex<T>, re: T, im: T) -> TemporalSample {
-        TemporalSample::Float(if rule.accepts((re, im)) {
-            re.into().hypot(im.into())
-        } else {
-            f64::NAN
-        })
-    }
-
-    macro_rules! sample {
-        ($ty:ty) => {
-            <$ty>::from_ne_bytes(bytes.as_chunks().0[elem_idx])
-        };
-    }
-    macro_rules! pair {
-        ($rule:expr, $ty:ty) => {{
-            let [re, im] = bytes.as_chunks().0.as_chunks::<2>().0[elem_idx];
-            complex(
-                $rule,
-                <$ty>::from_ne_bytes(re).into(),
-                <$ty>::from_ne_bytes(im).into(),
-            )
-        }};
-    }
-    use PackedValidity::*;
-    let raw = match validity {
-        U8(rule) => real(rule, bytes[elem_idx]),
-        I8(rule) => real(rule, sample!(i8)),
-        U16(rule) => real(rule, sample!(u16)),
-        I16(rule) => real(rule, sample!(i16)),
-        U32(rule) => real(rule, sample!(u32)),
-        I32(rule) => real(rule, sample!(i32)),
-        U64(rule) => wide(rule, sample!(u64)),
-        I64(rule) => wide(rule, sample!(i64)),
-        F16(rule) => real(rule, half::f16::from_bits(sample!(u16)).to_f32()),
-        F32(rule) => real(rule, sample!(f32)),
-        F64(rule) => real(rule, sample!(f64)),
-        CInt16(rule) => pair!(rule, i16),
-        CInt32(rule) => pair!(rule, i32),
-        CFloat32(rule) => pair!(rule, f32),
-        CFloat64(rule) => pair!(rule, f64),
-    };
+    let raw = raw_sample(bytes, elem_idx, validity);
     match scale_offset {
         Some((scale, offset)) => TemporalSample::Float(raw.as_f64() * scale + offset),
         None => raw,

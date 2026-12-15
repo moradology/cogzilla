@@ -695,3 +695,100 @@ async fn pmtiles_admits_center_and_each_neighbor_before_decode() {
         assert_eq!(budget.live_bytes(), 0);
     }
 }
+
+#[tokio::test]
+async fn terrain_math_masks_source_nodata_only() {
+    let algorithm = DemAlgorithm::Terrarium {
+        nodata_height: Some(7.0),
+    };
+    let mut rgba = Vec::new();
+    for height in [100., 99., 100., 99.] {
+        rgba.extend(cogzilla_kernel::encode_terrain_pixel(algorithm, height));
+        rgba.push(255);
+    }
+    let png = encode_rgba_output(2, 2, &rgba, OutputFormat::Png, true);
+    let (pmtiles, archive) =
+        open_memory_archive("mem://terrain_math.pmtiles", vec![(2, 1, 1, png.to_vec())]).await;
+    let params = PmTilesRenderParams {
+        use_terrain_decode: true,
+        terrain_encoding: Some(TerrainEncoding::Terrarium),
+        nodata: Some(100.),
+        expr_raw: Some("b1 + 1"),
+        ..base_params()
+    };
+    let out = render_pmtiles_decoded(
+        &pmtiles,
+        None,
+        &EngineStats::default(),
+        &tokio::sync::Semaphore::new(1),
+        &archive,
+        &params,
+        |_, _| {
+            Ok((
+                RenderStyle::Terrain {
+                    band_1based: 1,
+                    algorithm,
+                    math: Some(ExprProgram::compile("b1 + 1").unwrap()),
+                },
+                OutputFormat::RawF32,
+            ))
+        },
+    )
+    .await
+    .unwrap();
+    // Terrarium encodes the integer heights here as R=128, G=height, B=0.
+    let green = &out.raw_bytes[4 * 4..8 * 4];
+    let heights: Vec<_> = green
+        .chunks_exact(4)
+        .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+        .collect();
+    assert_eq!(heights, [7., 100., 7., 100.]);
+}
+
+#[tokio::test]
+async fn general_terrain_focal_mean_uses_neighbor_halo_at_128() {
+    let (pmtiles, archive) = open_memory_archive(
+        "mem://terrain_focal.pmtiles",
+        vec![
+            (2, 1, 1, encode_terrarium_png(256, 30.)),
+            (2, 2, 1, encode_terrarium_png(256, 60.)),
+        ],
+    )
+    .await;
+    let expr = "focal_mean(b1, 1)";
+    let params = PmTilesRenderParams {
+        use_terrain_decode: true,
+        terrain_encoding: Some(TerrainEncoding::Terrarium),
+        has_explicit_ts: true,
+        requested_tile_size: 128,
+        expr_raw: Some(expr),
+        ..base_params()
+    };
+    let out = render_pmtiles_decoded(
+        &pmtiles,
+        None,
+        &EngineStats::default(),
+        &tokio::sync::Semaphore::new(1),
+        &archive,
+        &params,
+        |_, _| {
+            Ok((
+                RenderStyle::ExprVm {
+                    prog: ExprProgram::compile(expr).unwrap(),
+                    rescale: (0., 100.),
+                    colormap: ColormapName::Grayscale,
+                },
+                OutputFormat::RawF32,
+            ))
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.raw_bytes.len(), 128 * 128 * 4);
+    let sample = |x: usize| {
+        let i = (64 * 128 + x) * 4;
+        f32::from_le_bytes(out.raw_bytes[i..i + 4].try_into().unwrap())
+    };
+    assert_eq!(sample(126), 30.);
+    assert_eq!(sample(127), 40.);
+}

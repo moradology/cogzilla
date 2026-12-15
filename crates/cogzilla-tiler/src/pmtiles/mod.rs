@@ -451,6 +451,14 @@ pub fn build_pmtiles_coord_plan<const N: usize>(
 }
 
 pub fn apply_expr_to_band(band: &DecodedBand, prog: &ExprProgram) -> DecodedBand {
+    apply_expr_to_band_with_nodata(band, prog, None)
+}
+
+fn apply_expr_to_band_with_nodata(
+    band: &DecodedBand,
+    prog: &ExprProgram,
+    nodata: Option<f64>,
+) -> DecodedBand {
     let n = band.data.len();
     let mut slab = cogzilla_codec::AlignedF32Slab::new_uninit(n);
     let dst = slab.as_mut_slice();
@@ -460,7 +468,7 @@ pub fn apply_expr_to_band(band: &DecodedBand, prog: &ExprProgram) -> DecodedBand
     let mut max = f32::NEG_INFINITY;
     for (i, out_slot) in dst.iter_mut().enumerate() {
         let v = band.data.get_f32(i);
-        let out = if v.is_finite() {
+        let out = if v.is_finite() && nodata != Some(f64::from(v)) {
             prog.eval(&[v])
         } else {
             f32::NAN

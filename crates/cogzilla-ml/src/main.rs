@@ -92,7 +92,7 @@ enum Commands {
         #[arg(long)]
         manifest: PathBuf,
         /// Declarative multi-modal recipe (.toml or .json)
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["input", "labels"])]
         recipe: Option<PathBuf>,
         /// Single-modality input URI (shortcut when not using --recipe)
         #[arg(long)]
@@ -137,7 +137,7 @@ enum Commands {
         #[arg(long)]
         manifest: PathBuf,
         /// Declarative multi-modal recipe (.toml or .json)
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["input", "labels"])]
         recipe: Option<PathBuf>,
         /// Single-modality input URI (shortcut when not using --recipe)
         #[arg(long)]
@@ -170,7 +170,7 @@ enum Commands {
         #[arg(long)]
         manifest: PathBuf,
         /// Declarative multi-modal recipe (.toml or .json)
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["input", "labels"])]
         recipe: Option<PathBuf>,
         /// Single-modality input URI
         #[arg(long)]

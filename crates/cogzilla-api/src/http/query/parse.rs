@@ -45,7 +45,10 @@ fn parse_pos_u16s(s: &str, err: &str, bad: &mut impl FnMut(&str)) -> Vec<u16> {
 }
 
 fn parse_f32_fin(v: &str) -> Option<f32> {
-    v.parse::<f32>().ok().filter(|x| x.is_finite())
+    percent_decode(v)
+        .parse::<f32>()
+        .ok()
+        .filter(|x| x.is_finite())
 }
 
 fn parse_f32_range(
@@ -65,12 +68,32 @@ fn parse_f32_range(
 }
 
 fn parse_u8_range(v: &str, lo: i64, hi: i64, err: &str, bad: &mut impl FnMut(&str)) -> Option<u8> {
-    match v.parse::<i64>() {
+    match percent_decode(v).parse::<i64>() {
         Ok(n) if (lo..=hi).contains(&n) => Some(n as u8),
         _ => {
             bad(err);
             None
         }
+    }
+}
+
+// Vector contours retain f64 precision, but the DEM renderer also consumes an f32.
+fn set_increment(pq: &mut ParsedQuery, value: f64, bad: &mut impl FnMut(&str)) {
+    let narrowed = value as f32;
+    if narrowed.is_finite() && narrowed > 0.0 {
+        pq.contour_increment = narrowed;
+        pq.contour_increment_f64 = Some(value);
+    } else {
+        bad("expected finite contour increment > 0");
+    }
+}
+
+fn set_elevation_bound(pq: &mut ParsedQuery, key: &str, value: f64) {
+    let bound = (value as f32, Some(value as f32), Some(value));
+    if key == "minz" {
+        (pq.contour_minz, pq.minz_opt, pq.contour_minz_f64) = bound;
+    } else {
+        (pq.contour_maxz, pq.maxz_opt, pq.contour_maxz_f64) = bound;
     }
 }
 
@@ -257,21 +280,20 @@ fn apply_algorithm_params_obj(
             None => bad("output_dtype must be a string"),
         }
     }
-    if let Some(x) = number("increment").filter(|x| *x > 0.0) {
-        pq.contour_increment = x as f32;
-        pq.contour_increment_f64 = Some(x);
+    if let Some(x) = number("increment") {
+        set_increment(pq, x, bad);
     }
     if let Some(t) = number("thickness").filter(|t| (0.0..=10.0).contains(t)) {
         pq.contour_thickness = t as u32;
     }
     if let Some(x) = number("minz") {
-        (pq.contour_minz, pq.minz_opt, pq.contour_minz_f64) = (x as f32, Some(x as f32), Some(x));
+        set_elevation_bound(pq, "minz", x);
     }
     if let Some(b) = number("buffer").filter(|b| (0.0..=99.0).contains(b)) {
         pq.alg_buffer = Some(b as f32);
     }
     if let Some(x) = number("maxz") {
-        (pq.contour_maxz, pq.maxz_opt, pq.contour_maxz_f64) = (x as f32, Some(x as f32), Some(x));
+        set_elevation_bound(pq, "maxz", x);
     }
     if let Some(b) = number("blend_intensity") {
         pq.blend_intensity = (b as f32).clamp(0.0, 1.0);
@@ -452,7 +474,7 @@ fn parse_single_part(
     if let Some(pp) = opts.pmtiles.as_deref_mut() {
         apply_pmtiles_param(pp, k, v);
     }
-    if value.is_none() && k != "buffer" {
+    if value.is_none() && !matches!(k, "buffer" | "decode_times" | "show_times") {
         return;
     }
     pq.keys.push(k.to_string());
@@ -702,22 +724,11 @@ fn parse_single_part(
             }
         }
         "increment" => match percent_decode(v).trim().parse::<f64>() {
-            Ok(x) if x.is_finite() && x > 0.0 => {
-                pq.contour_increment = x as f32;
-                pq.contour_increment_f64 = Some(x);
-            }
+            Ok(x) => set_increment(pq, x, &mut bad),
             _ => bad("expected finite contour increment > 0"),
         },
         "minz" | "maxz" => match percent_decode(v).trim().parse::<f64>() {
-            Ok(x) if x.is_finite() => {
-                if k == "minz" {
-                    pq.contour_minz = x as f32;
-                    pq.contour_minz_f64 = Some(x);
-                } else {
-                    pq.contour_maxz = x as f32;
-                    pq.contour_maxz_f64 = Some(x);
-                }
-            }
+            Ok(x) if x.is_finite() => set_elevation_bound(pq, k, x),
             _ => bad("expected finite number"),
         },
         "bidx" | "indexes" => {

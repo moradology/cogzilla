@@ -113,7 +113,7 @@ fn append_host_vary(headers: &mut hyper::HeaderMap, engine: &TileEngine) {
         return;
     }
     if engine.trust_proxy_headers() {
-        html::append_vary_tokens(
+        super::finalize::append_vary_tokens(
             headers,
             &[
                 "Host",
@@ -123,7 +123,7 @@ fn append_host_vary(headers: &mut hyper::HeaderMap, engine: &TileEngine) {
             ],
         );
     } else {
-        html::append_vary_tokens(headers, &["Host"]);
+        super::finalize::append_vary_tokens(headers, &["Host"]);
     }
 }
 
@@ -340,8 +340,7 @@ fn render_landing_response(
         )
     };
     if wants_json || path == "/" {
-        resp.headers_mut()
-            .insert(hyper::header::VARY, HeaderValue::from_static("Accept"));
+        super::finalize::append_vary_accept(resp.headers_mut());
     }
     resp
 }
@@ -445,18 +444,7 @@ async fn handle_control_plane(
 ) -> Option<Resp> {
     let path = uri.path();
     if *method == Method::OPTIONS {
-        let mut resp = plain_resp(StatusCode::NO_CONTENT, Bytes::new(), "text/plain");
-        resp.headers_mut().insert(
-            hyper::header::ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static("GET, POST, DELETE, HEAD, OPTIONS"),
-        );
-        resp.headers_mut().insert(
-            hyper::header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static(
-                "Content-Type, If-None-Match, Authorization, X-Admin-Token, X-Request-Id",
-            ),
-        );
-        return Some(resp);
+        return Some(super::finalize::preflight_response());
     }
 
     if *method == Method::GET {
@@ -513,13 +501,13 @@ async fn handle_control_plane(
                 }
                 let (host, forwarded_prefix) =
                     extract_host_and_prefix(engine, uri, headers, extensions);
-                let accept = headers.get("accept").and_then(|v| v.to_str().ok());
+                let accept = crate::http::accept::joined_accept(headers);
                 let mut resp = render_landing_response(
                     path,
                     raw_query,
                     &host,
                     &forwarded_prefix,
-                    accept,
+                    accept.as_deref(),
                     engine.disable_html_ui(),
                 );
                 append_host_vary(resp.headers_mut(), engine);
@@ -531,16 +519,23 @@ async fn handle_control_plane(
                 } else {
                     "application/json"
                 };
+                #[cfg(not(feature = "pgstac"))]
                 let body = crate::openapi::openapi_json_bytes();
                 #[cfg(feature = "pgstac")]
-                let body = if let Ok(mut spec) = serde_json::from_slice::<serde_json::Value>(&body)
-                    && let (Some(paths), serde_json::Value::Object(extra)) =
-                        (spec["paths"].as_object_mut(), pgstac::openapi_paths())
-                {
-                    paths.extend(extra);
-                    Bytes::from(spec.to_string())
-                } else {
-                    body
+                let body = {
+                    // Both parts are static. Build the served document once so
+                    // serialization cannot block other streams on the executor.
+                    static SPEC: std::sync::OnceLock<Bytes> = std::sync::OnceLock::new();
+                    SPEC.get_or_init(|| {
+                        let mut spec = crate::openapi::build_openapi_spec();
+                        if let (Some(paths), serde_json::Value::Object(extra)) =
+                            (spec["paths"].as_object_mut(), pgstac::openapi_paths())
+                        {
+                            paths.extend(extra);
+                        }
+                        Bytes::from(spec.to_string())
+                    })
+                    .clone()
                 };
                 return Some(plain_resp(StatusCode::OK, body, ct));
             }
@@ -634,9 +629,8 @@ fn handle_catalog_route<B>(
         }
         ["colorMaps", id] => {
             let fmt = pq.format_param.as_deref().or_else(|| {
-                req.headers()
-                    .get(hyper::header::ACCEPT)
-                    .and_then(|v| v.to_str().ok())
+                crate::http::accept::joined_accept(req.headers())
+                    .as_deref()
                     .and_then(html::negotiate_colormap_accept)
             });
             match fmt {
@@ -658,7 +652,7 @@ fn handle_catalog_route<B>(
                     }
                 }
                 Some(f) => match f {
-                    "npy" => Ok((OutputFormat::Npy, "application/x-binary")),
+                    "npy" => Ok((OutputFormat::Npy, crate::api::representation::NPY.media_type)),
                     "png" => Ok((OutputFormat::Png, "image/png")),
                     "jpg" | "jpeg" => Ok((OutputFormat::Jpeg { quality: pq.jpeg_quality }, "image/jpeg")),
                     "webp" => Ok((
@@ -796,7 +790,7 @@ fn handle_catalog_route<B>(
         && pq.format_param.is_none()
         && (resp.status().is_success() || resp.status() == StatusCode::NOT_MODIFIED)
     {
-        html::append_vary_accept(resp.headers_mut());
+        super::finalize::append_vary_accept(resp.headers_mut());
     }
     resp
 }
@@ -908,6 +902,10 @@ fn validate_request_query(
     is_pgstac_item: bool,
 ) -> Option<Resp> {
     if let Err(err) = validate_query(segs, pq) {
+        if segs.first() == Some(&"zarr") && err.is_invalid_param_in(&["decode_times", "show_times"])
+        {
+            return Some(json_error_resp(StatusCode::BAD_REQUEST, &err.message));
+        }
         if !is_pgstac_item {
             let loc: &[&str] = match err.param_name() {
                 Some(name) => &["query", name],
@@ -926,6 +924,30 @@ fn validate_request_query(
             return Some(pgstac::bad_request(err.message));
             #[cfg(not(feature = "pgstac"))]
             return Some(json_error_resp(StatusCode::BAD_REQUEST, &err.message));
+        }
+    }
+
+    // Never advertise a vector URL that the tile handler cannot render.
+    if let Some(ext) = pq.tile_format.as_deref()
+        && cogzilla_tiler::vector::VectorTileFormat::from_ext(ext).is_some()
+    {
+        match segs.first().copied() {
+            Some("mosaicjson" | "mosaic") => {
+                return Some(json_error_resp(
+                    StatusCode::BAD_REQUEST,
+                    "mosaics require a raster tile format",
+                ));
+            }
+            Some("cog" | "stac" | "zarr") => {
+                if let Err(error) =
+                    cogzilla_tiler::vector::VectorExtractMode::from_contours_route_algorithm(
+                        pq.algorithm.as_deref(),
+                    )
+                {
+                    return Some(json_error_resp(StatusCode::BAD_REQUEST, &error.to_string()));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1375,8 +1397,7 @@ where
     };
     // The one exit for every negotiable response (200, 304, errors, early returns).
     if let Some(v) = negotiation.vary() {
-        resp.headers_mut()
-            .append(hyper::header::VARY, HeaderValue::from_static(v));
+        super::finalize::append_vary_tokens(resp.headers_mut(), &[v]);
     }
     if host_and_prefix.is_some() {
         append_host_vary(resp.headers_mut(), engine);

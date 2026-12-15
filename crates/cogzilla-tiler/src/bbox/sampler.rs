@@ -293,6 +293,8 @@ pub(super) struct BboxSamplerParams<'a> {
     pub ground_meters_scale: Option<(f64, f64)>,
     pub is_geographic_crs: bool,
     pub coord_map: &'a BboxCoordMap,
+    /// Exactly projected halo ring for 1-wide/1-tall outputs (see `BboxGridGeom::halo_ring`).
+    pub halo_ring: Option<&'a super::geom::HaloRingUv>,
     pub cog_tiles: &'a [Vec<Option<Arc<DecodedTile>>>],
 }
 
@@ -578,21 +580,28 @@ impl<'a> BboxSampler<'a> {
     }
 
     pub(super) fn sample_halo_ring(&self, src: &BandSource<'_>, halo: usize) -> Vec<f32> {
-        sample_halo_ring_with(self.w, self.h, self.coord_map, halo, |u, v| {
-            if src.is_complex() {
-                cogzilla_kernel::sample_complex_general_scaled(
-                    src,
-                    u,
-                    v,
-                    self.footprint_sx,
-                    self.footprint_sy,
-                    self.resample,
-                    cogzilla_raster::ComplexMode::Intensity,
-                )
-            } else {
-                self.sample(src, u, v)
-            }
-        })
+        sample_halo_ring_with(
+            self.w,
+            self.h,
+            self.coord_map,
+            self.halo_ring,
+            halo,
+            |u, v| {
+                if src.is_complex() {
+                    cogzilla_kernel::sample_complex_general_scaled(
+                        src,
+                        u,
+                        v,
+                        self.footprint_sx,
+                        self.footprint_sy,
+                        self.resample,
+                        cogzilla_raster::ComplexMode::Intensity,
+                    )
+                } else {
+                    self.sample(src, u, v)
+                }
+            },
+        )
     }
 
     pub(super) fn eval_expr_plane(&self, prog: &ExprProgram) -> Vec<f32> {
@@ -746,28 +755,42 @@ impl<'a> BboxSampler<'a> {
         let s1 = self.make_src(&r1);
         let s2 = self.make_src(&r2);
         let sample_complex_ring = |src: &BandSource<'_>| -> (Vec<f32>, Vec<f32>) {
-            let re = sample_halo_ring_with(self.w, self.h, self.coord_map, halo, |u, v| {
-                cogzilla_kernel::sample_complex_pair_scaled(
-                    src,
-                    u,
-                    v,
-                    self.footprint_sx,
-                    self.footprint_sy,
-                    self.resample,
-                )
-                .0
-            });
-            let im = sample_halo_ring_with(self.w, self.h, self.coord_map, halo, |u, v| {
-                cogzilla_kernel::sample_complex_pair_scaled(
-                    src,
-                    u,
-                    v,
-                    self.footprint_sx,
-                    self.footprint_sy,
-                    self.resample,
-                )
-                .1
-            });
+            let re = sample_halo_ring_with(
+                self.w,
+                self.h,
+                self.coord_map,
+                self.halo_ring,
+                halo,
+                |u, v| {
+                    cogzilla_kernel::sample_complex_pair_scaled(
+                        src,
+                        u,
+                        v,
+                        self.footprint_sx,
+                        self.footprint_sy,
+                        self.resample,
+                    )
+                    .0
+                },
+            );
+            let im = sample_halo_ring_with(
+                self.w,
+                self.h,
+                self.coord_map,
+                self.halo_ring,
+                halo,
+                |u, v| {
+                    cogzilla_kernel::sample_complex_pair_scaled(
+                        src,
+                        u,
+                        v,
+                        self.footprint_sx,
+                        self.footprint_sy,
+                        self.resample,
+                    )
+                    .1
+                },
+            );
             (re, im)
         };
         let (re1, im1) = sample_complex_ring(&s1);
@@ -868,101 +891,82 @@ impl<'a> BboxSampler<'a> {
 
 /// Sample a `(w + 2*halo) x (h + 2*halo)` ring by linearly extrapolating `(u, v)` `halo` px past
 /// each edge so spatial stencils stay seamless across adjacent tiles and non-square bboxes.
+///
+/// An axis with a single output pixel has no neighbour to extrapolate from, so those outputs take
+/// their ring from `projected` (each halo pixel projected exactly by the grid builder). Without
+/// it the ring repeats the edge pixel.
 pub(super) fn sample_halo_ring_with(
     w: usize,
     h: usize,
     coord_map: &BboxCoordMap,
+    projected: Option<&super::geom::HaloRingUv>,
     halo: usize,
     mut eval: impl FnMut(f32, f32) -> f32,
 ) -> Vec<f32> {
     let rw = w + 2 * halo;
     let rh = h + 2 * halo;
     let mut ring = vec![f32::NAN; rw * rh];
+    if w == 0 || h == 0 {
+        return ring;
+    }
+    let projected =
+        projected.filter(|p| p.halo >= halo && p.uv.len() == (w + 2 * p.halo) * (h + 2 * p.halo));
+    // Source `(u, v)` at output column `px` (possibly outside the grid) on in-grid row `py`.
+    let col_ext = |px: isize, py: usize| -> (f32, f32) {
+        let cx = px.clamp(0, w as isize - 1);
+        let (u, v) = coord_map.uv(cx as usize, py, w, h);
+        let dx = px - cx;
+        if dx == 0 {
+            return (u, v);
+        }
+        let (su, sv) = if w >= 2 {
+            let n = if dx < 0 { cx + 1 } else { cx - 1 };
+            let (un, vn) = coord_map.uv(n as usize, py, w, h);
+            (u - un, v - vn)
+        } else {
+            (0.0, 0.0)
+        };
+        let k = dx.unsigned_abs() as f32;
+        (u + k * su, v + k * sv)
+    };
+    // Rows outside the grid extrapolate from the (column-extended) edge rows.
+    let uv_ext = |px: isize, py: isize| -> (f32, f32) {
+        let cy = py.clamp(0, h as isize - 1);
+        let (u, v) = col_ext(px, cy as usize);
+        let dy = py - cy;
+        if dy == 0 {
+            return (u, v);
+        }
+        let (su, sv) = if h >= 2 {
+            let n = if dy < 0 { cy + 1 } else { cy - 1 };
+            let (un, vn) = col_ext(px, n as usize);
+            (u - un, v - vn)
+        } else {
+            (0.0, 0.0)
+        };
+        let k = dy.unsigned_abs() as f32;
+        (u + k * su, v + k * sv)
+    };
     coord_map.for_each_uv(w, h, |i, u, v| {
         let py = i / w;
         let px = i % w;
         ring[(py + halo) * rw + px + halo] = eval(u, v);
     });
-    for py in 0..h {
-        let rrow = (py + halo) * rw;
-        let (u0, v0) = coord_map.uv(0, py, w, h);
-        let (du_l, dv_l) = if w >= 2 {
-            let (u1, v1) = coord_map.uv(1, py, w, h);
-            (u1 - u0, v1 - v0)
-        } else {
-            (0.0, 0.0)
-        };
-        let (ur0, vr0) = coord_map.uv(w - 1, py, w, h);
-        let (du_r, dv_r) = if w >= 2 {
-            let (ur1, vr1) = coord_map.uv(w - 2, py, w, h);
-            (ur0 - ur1, vr0 - vr1)
-        } else {
-            (0.0, 0.0)
-        };
-        for k in 1..=halo {
-            let kf = k as f32;
-            ring[rrow + halo - k] = eval(u0 - kf * du_l, v0 - kf * dv_l);
-            ring[rrow + halo + w - 1 + k] = eval(ur0 + kf * du_r, vr0 + kf * dv_r);
-        }
-    }
-    let extrap_col_uv = |rx: usize, src_y0: usize, src_y1: usize| -> (f32, f32, f32, f32) {
-        let px_signed = rx as isize - halo as isize;
-        if px_signed < 0 {
-            let kf = (-px_signed) as f32;
-            let (a0, b0) = coord_map.uv(0, src_y0, w, h);
-            let (a1, b1) = coord_map.uv(0, src_y1, w, h);
-            if w >= 2 {
-                let (c0, d0) = coord_map.uv(1, src_y0, w, h);
-                let (c1, d1) = coord_map.uv(1, src_y1, w, h);
-                (
-                    a0 - kf * (c0 - a0),
-                    b0 - kf * (d0 - b0),
-                    a1 - kf * (c1 - a1),
-                    b1 - kf * (d1 - b1),
-                )
-            } else {
-                (a0, b0, a1, b1)
+    let hi = halo as isize;
+    for ry in 0..rh {
+        let interior_row = ry >= halo && ry < halo + h;
+        for rx in 0..rw {
+            if interior_row && rx >= halo && rx < halo + w {
+                continue;
             }
-        } else if (px_signed as usize) >= w {
-            let kf = (px_signed as usize - (w - 1)) as f32;
-            let (a0, b0) = coord_map.uv(w - 1, src_y0, w, h);
-            let (a1, b1) = coord_map.uv(w - 1, src_y1, w, h);
-            if w >= 2 {
-                let (c0, d0) = coord_map.uv(w - 2, src_y0, w, h);
-                let (c1, d1) = coord_map.uv(w - 2, src_y1, w, h);
-                (
-                    a0 + kf * (a0 - c0),
-                    b0 + kf * (b0 - d0),
-                    a1 + kf * (a1 - c1),
-                    b1 + kf * (b1 - d1),
-                )
-            } else {
-                (a0, b0, a1, b1)
-            }
-        } else {
-            let p = px_signed as usize;
-            let (a0, b0) = coord_map.uv(p, src_y0, w, h);
-            let (a1, b1) = coord_map.uv(p, src_y1, w, h);
-            (a0, b0, a1, b1)
-        }
-    };
-    for rx in 0..rw {
-        let (ut0, vt0, ut1, vt1) = extrap_col_uv(rx, 0, 1.min(h.saturating_sub(1)));
-        let (ub0, vb0, ub1, vb1) = extrap_col_uv(rx, h.saturating_sub(1), h.saturating_sub(2));
-        for k in 1..=halo {
-            let kf = k as f32;
-            let (du_t, dv_t) = if h >= 2 {
-                (ut1 - ut0, vt1 - vt0)
-            } else {
-                (0.0, 0.0)
+            let (u, v) = match projected {
+                Some(p) if w < 2 || h < 2 => {
+                    let (off, prw) = (p.halo - halo, w + 2 * p.halo);
+                    p.uv[(ry + off) * prw + rx + off]
+                }
+                _ => uv_ext(rx as isize - hi, ry as isize - hi),
             };
-            let (du_b, dv_b) = if h >= 2 {
-                (ub0 - ub1, vb0 - vb1)
-            } else {
-                (0.0, 0.0)
-            };
-            ring[(halo - k) * rw + rx] = eval(ut0 - kf * du_t, vt0 - kf * dv_t);
-            ring[(halo + h - 1 + k) * rw + rx] = eval(ub0 + kf * du_b, vb0 + kf * dv_b);
+            ring[ry * rw + rx] = eval(u, v);
         }
     }
     ring

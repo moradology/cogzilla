@@ -1,7 +1,7 @@
 use cogzilla_kernel::pixel_selection::{Fold, Selection};
 use cogzilla_raster::SampleType;
 
-use super::{FoldStep, OpenFold, initial_mosaic_ahead, ramp_mosaic_ahead};
+use super::{FoldStep, OpenFold, SceneRaster, initial_mosaic_ahead, ramp_mosaic_ahead};
 use crate::array_type::DtypeRule;
 use crate::mosaic::engine::composite_rgba_first;
 
@@ -213,13 +213,27 @@ fn f64_or_widened_f32_preserves_whole_scene_tuple_and_precision() {
         .into_iter()
         .flat_map(f64::to_le_bytes)
         .collect();
-    acc.push_f64_or_widened_f32_bytes(&s1, None).unwrap();
+    acc.push_scene(
+        &SceneRaster::F64 {
+            bands: 2,
+            data: s1.into(),
+        },
+        None,
+    )
+    .unwrap();
     assert!(!acc.is_complete());
     let s2: Vec<u8> = [50.0f32, 7.0, 60.0, 8.0]
         .into_iter()
         .flat_map(f32::to_le_bytes)
         .collect();
-    acc.push_f64_or_widened_f32_bytes(&s2, None).unwrap();
+    acc.push_scene(
+        &SceneRaster::F32 {
+            bands: 2,
+            data: s2.into(),
+        },
+        None,
+    )
+    .unwrap();
     assert!(acc.is_complete());
     let (nb, vals, _, filled, _) = acc.into_f64(2);
     assert_eq!((nb, filled), (2, 2));
@@ -406,7 +420,15 @@ fn first_scene_selection_matches_across_precisions_and_alpha_sources() {
                         wide.push_f64_bytes_exact(&raw64, bands, 1, 1, None)
                             .unwrap()
                     );
-                    widened.push_f64_or_widened_f32_bytes(&raw32, None).unwrap();
+                    widened
+                        .push_scene(
+                            &SceneRaster::F32 {
+                                bands,
+                                data: raw32.into(),
+                            },
+                            None,
+                        )
+                        .unwrap();
                 }
                 for acc in [&narrow, &wide, &widened] {
                     assert_eq!(acc.is_complete(), i == 1 || wins, "{front:?}, {alpha:?}");
@@ -474,4 +496,70 @@ fn malformed_companion_rejects_scene_without_binding_shape_or_claiming_pixel() {
     assert_eq!(wide.into_f64(1).1, [42.0, 43.0]);
     assert_eq!(narrow.into_f32(1).1, [42.0, 43.0]);
     assert_eq!(alpha, [128.0]);
+}
+
+#[test]
+fn classify_scene_raster_checks_receipt_format_and_exact_layout() {
+    use crate::dispatch::{ExecutionReceipt, GpuDecision};
+    use bytes::Bytes;
+    use cogzilla_kernel::OutputFormat::*;
+
+    let cpu = ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted);
+    let classify =
+        |format, len| SceneRaster::classify(Bytes::from(vec![1; len]), format, cpu, 3, 2);
+    assert_eq!(
+        classify(RawRgba, 12),
+        Some(SceneRaster::Rgba(Bytes::from(vec![1; 12])))
+    );
+    for format in [RawF32, RawF64] {
+        assert_eq!(
+            classify(format, 24),
+            Some(SceneRaster::F32 {
+                bands: 2,
+                data: Bytes::from(vec![1; 24])
+            })
+        );
+    }
+    assert_eq!(
+        classify(RawF64, 48),
+        Some(SceneRaster::F64 {
+            bands: 2,
+            data: Bytes::from(vec![1; 48])
+        })
+    );
+    for (format, len) in [
+        (RawRgba, 11),
+        (RawF32, 12),
+        (RawF32, 48),
+        (RawF64, 25),
+        (RawF64, 0),
+        (Png, 12),
+        (Webp { quality: None }, 12),
+        (Jpeg { quality: 80 }, 12),
+        (
+            Avif {
+                quality: 80,
+                speed: 5,
+            },
+            12,
+        ),
+        (cogzilla_kernel::OutputFormat::jxl(None, true), 12),
+        (Npy, 24),
+        (NpyF64, 48),
+    ] {
+        assert_eq!(classify(format, len), None);
+    }
+    for format in [RawRgba, RawF32, RawF64, Png] {
+        assert_eq!(
+            SceneRaster::classify(
+                Bytes::from_static(b"uncached"),
+                format,
+                ExecutionReceipt::synthesized_empty(),
+                3,
+                2
+            ),
+            Some(SceneRaster::Empty)
+        );
+    }
+    assert!(SceneRaster::classify(Bytes::new(), RawF64, cpu, usize::MAX, 2).is_none());
 }
