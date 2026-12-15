@@ -57,6 +57,14 @@ pub(super) fn shown_array(
     first: Option<&cogzilla_tiler::OpenedCog>,
     data: &[u8],
 ) -> Option<Bytes> {
+    if data.starts_with(b"II") {
+        return tiler_ar::rescale_expression_geotiff(
+            data,
+            &pq.numeric_rescales().ok()?,
+            pq.return_mask,
+            pq.geotiff_write_options(),
+        );
+    }
     let spec = tiler_ar::ShownPaintSpec {
         return_mask: pq.return_mask,
         colormap: pq.colormap,

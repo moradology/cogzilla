@@ -466,7 +466,11 @@ impl<'a> GpuBboxDispatcher<'a> {
                     self.render(&GpuBboxBands::MultiBand { cache_key, srcs }, &f32_out)
                 })
             }
-            RenderStyle::ExprRgb { progs, .. } => self.dispatch_expr_rgb(progs, &f32_out),
+            // The RGB shader intersects validity. Preserve independent samples
+            // for unmasked numeric output via the CPU path.
+            RenderStyle::ExprRgb { progs, .. } if self.return_mask => {
+                self.dispatch_expr_rgb(progs, &f32_out)
+            }
             RenderStyle::Speckle {
                 bands_1based,
                 algorithm,

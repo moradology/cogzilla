@@ -933,35 +933,11 @@ pub fn build_render_style(
         let parts = split_expression_outputs(raw_expr, 15)?;
         if parts.len() == 3 {
             reject_colormap(pq, "colormap cannot be applied to 3-band RGB output")?;
-            // Direct-band RGB fast path for trivial `bR;bG;bB` expressions.
-            // Keep `ExprRgb` for unrescaled, unscaled Uint8 requests so `wants_f32_geotiff`
-            // preserves exact GeoTIFF dtype semantics (`RawF32` -> `Int32` retype).
-            let can_direct_rgb = !sample_type.is_complex()
-                && (pq.has_any_rescale
-                    || !rescale_vals.is_empty()
-                    || pq.unscale
-                    || !matches!(sample_type, SampleType::Uint8));
-            let rescale = || dtype_rgb_rescale(rescale_vals, sample_type, "band count");
-            if can_direct_rgb
-                && let (Some(b0), Some(b1), Some(b2)) = (
-                    parse_trivial_band_ref(parts[0]),
-                    parse_trivial_band_ref(parts[1]),
-                    parse_trivial_band_ref(parts[2]),
-                )
-                && b0 <= usize::from(default_bands)
-                && b1 <= usize::from(default_bands)
-                && b2 <= usize::from(default_bands)
-            {
-                let (rmin, rmax) = rescale()?;
-                return Ok(RenderStyle::Rgb {
-                    bands_1based: [b0 as u16, b1 as u16, b2 as u16],
-                    rescale_min: rmin,
-                    rescale_max: rmax,
-                });
-            }
+            // Even direct references need expression semantics. Plain RGB reads
+            // accept partially valid pixels, while expression outputs share a mask.
             let compile = |p: &str| compile_expr_cached(p, pq.expr_op_budget);
             let progs = [compile(parts[0])?, compile(parts[1])?, compile(parts[2])?];
-            let (rmin, rmax) = rescale()?;
+            let (rmin, rmax) = dtype_rgb_rescale(rescale_vals, sample_type, "band count")?;
             return Ok(RenderStyle::ExprRgb {
                 progs,
                 rescale_min: rmin,

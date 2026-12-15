@@ -33,8 +33,8 @@ pub enum ArrayAsked<Q> {
         Option<f64>,
         Box<Q>,
     ),
-    /// The picture's bytes, for a `.npy` asked with a rescale, a colour map or a colour
-    /// formula: the request, which says how they are painted.
+    /// Styling to apply after numeric rendering for a visual NPY or a rescaled
+    /// multi-expression GeoTIFF.
     Shown(Box<Q>),
 }
 
@@ -97,6 +97,32 @@ where
     Ok((retype(data).await, ct, etag))
 }
 
+/// Rescale a staged numeric GeoTIFF without reducing its bands to RGB.
+#[cfg(feature = "writer")]
+pub fn rescale_expression_geotiff(
+    data: &[u8],
+    ranges: &[(f32, f32)],
+    return_mask: bool,
+    options: GeoTiffWriteOptions,
+) -> Option<Bytes> {
+    let ramps: Vec<_> = ranges
+        .iter()
+        .map(|&(lo, hi)| cogzilla_raster::RescaleSpec::new(lo, hi))
+        .collect();
+    let first = *ramps.first()?;
+    cogzilla_tiff::geotiff::retype_f32_geotiff_by_band(
+        data,
+        SampleType::Uint8,
+        return_mask,
+        None,
+        |band, value| {
+            let ramp = ramps.get(band).copied().unwrap_or(first);
+            f64::from(ramp.apply_u8(value as f32))
+        },
+        options,
+    )
+}
+
 /// Pure query parameters needed to paint a float32 `.npy` into `|u1` bytes.
 #[derive(Debug)]
 pub struct ShownPaintSpec<'a> {
@@ -148,7 +174,15 @@ pub fn build_array_asked<Q: ArrayRuleQuery + Clone>(
         ));
     }
     let npy = last.is_some_and(|l| l.ends_with(".npy")) || format_param == Some("npy");
-    let shown = npy && pq.is_shown();
+    let tif = last.is_some_and(|l| l.ends_with(".tif") || l.ends_with(".tiff"))
+        || matches!(format_param, Some("tif" | "tiff"));
+    let multi = expr_raw.as_deref().is_some_and(|expr| {
+        matches!(
+            crate::algorithm_math::expression_parts(expr).count(),
+            2 | 4..
+        )
+    });
+    let shown = (npy || (tif && multi)) && pq.is_shown();
     shown.then(|| ArrayAsked::Shown(Box::new(pq.clone())))
 }
 

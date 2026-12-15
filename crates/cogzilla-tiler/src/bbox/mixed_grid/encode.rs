@@ -90,6 +90,27 @@ pub(super) fn encode_f32_slab<S: CogBlockStore>(
     return_mask: bool,
 ) -> Result<(AlignedF32Slab, usize), TilerError> {
     let npix = w * h;
+    let encode_expressions = |progs: &[crate::shims::ExprProgram], masks: &[Option<Vec<bool>>]| {
+        let count = ev
+            .custom_expr_halo_outs
+            .map_or(progs.len(), |outs| outs.len());
+        let mut slab = AlignedF32Slab::new_uninit(count * npix);
+        let dst = slab.as_mut_slice();
+        if let Some(outs) = ev.custom_expr_halo_outs {
+            for (c, plane) in outs.iter().enumerate() {
+                dst[c * npix..(c + 1) * npix].copy_from_slice(&plane[..npix]);
+            }
+        } else {
+            for (c, prog) in progs.iter().enumerate() {
+                let mask = masks.get(c).and_then(|m| m.as_deref());
+                write_expr_plane(&mut dst[c * npix..(c + 1) * npix], ev, prog, mask, npix);
+            }
+        }
+        if return_mask {
+            crate::bbox::mask_expression_outputs(dst, npix);
+        }
+        Ok((slab, count.max(1)))
+    };
     match bands {
         RenderStyle::SingleBand { band_1based, .. } | RenderStyle::Complex { band_1based, .. } => {
             let mut slab = AlignedF32Slab::new_uninit(npix);
@@ -232,50 +253,8 @@ pub(super) fn encode_f32_slab<S: CogBlockStore>(
             }
             Ok((slab, 1))
         }
-        RenderStyle::ExprRgb { progs, .. } => {
-            let mut slab = AlignedF32Slab::new_uninit(3 * npix);
-            let dst = slab.as_mut_slice();
-            if let Some(outs) = ev.custom_expr_halo_outs {
-                for (c, ch_plane) in outs.iter().enumerate() {
-                    dst[c * npix..(c + 1) * npix].copy_from_slice(&ch_plane[..npix]);
-                }
-            } else {
-                for (c_idx, prog) in progs.iter().enumerate() {
-                    write_expr_plane(
-                        &mut dst[c_idx * npix..(c_idx + 1) * npix],
-                        ev,
-                        prog,
-                        ev.expr_rgb_masks[c_idx].as_deref(),
-                        npix,
-                    );
-                }
-            }
-            Ok((slab, 3))
-        }
-        RenderStyle::ExprMulti { progs } => {
-            if let Some(outs) = ev.custom_expr_halo_outs {
-                let mut slab = AlignedF32Slab::new_uninit(outs.len() * npix);
-                let dst = slab.as_mut_slice();
-                for (c, p_plane) in outs.iter().enumerate() {
-                    dst[c * npix..(c + 1) * npix].copy_from_slice(&p_plane[..npix]);
-                }
-                Ok((slab, outs.len().max(1)))
-            } else {
-                let mut slab = AlignedF32Slab::new_uninit(progs.len() * npix);
-                let dst = slab.as_mut_slice();
-                for (p_idx, prog) in progs.iter().enumerate() {
-                    let mask = ev.expr_multi_masks.get(p_idx).and_then(|m| m.as_deref());
-                    write_expr_plane(
-                        &mut dst[p_idx * npix..(p_idx + 1) * npix],
-                        ev,
-                        prog,
-                        mask,
-                        npix,
-                    );
-                }
-                Ok((slab, progs.len().max(1)))
-            }
-        }
+        RenderStyle::ExprRgb { progs, .. } => encode_expressions(progs, ev.expr_rgb_masks),
+        RenderStyle::ExprMulti { progs } => encode_expressions(progs, ev.expr_multi_masks),
         RenderStyle::MultiBand { bands_1based } => {
             let mut slab = AlignedF32Slab::new_uninit(bands_1based.len() * npix);
             let dst = slab.as_mut_slice();
@@ -337,7 +316,7 @@ fn paint_rgb_planes(
     for i in 0..npix {
         let ch = [planes[0][i], planes[1][i], planes[2][i]];
         let valid = if require_all_valid {
-            !(ch[0].is_nan() || ch[1].is_nan() || ch[2].is_nan())
+            ch.iter().all(|v| v.is_finite())
         } else {
             !(ch[0].is_nan() && ch[1].is_nan() && ch[2].is_nan())
         };
@@ -607,7 +586,7 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                         }
                         ch[c] = progs[c].eval(&vals[..k]);
                     }
-                    if !(ch[0].is_nan() || ch[1].is_nan() || ch[2].is_nan()) {
+                    if ch.iter().all(|v| v.is_finite()) {
                         for c in 0..3 {
                             rgba[i * 4 + c] = ramps[c].apply_u8(ch[c]);
                         }

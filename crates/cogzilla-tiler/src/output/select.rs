@@ -590,6 +590,16 @@ mod compat {
         if ct != GEOTIFF_CONTENT_TYPE {
             return false;
         }
+        // RGBA cannot carry arbitrary expression planes. Stage them numerically
+        // and apply the requested ranges when writing the typed TIFF.
+        if q.has_rescale
+            && matches!(bands, RenderStyle::ExprMulti { .. })
+            && !q.colormap_explicit
+            && !q.has_custom_colormap
+            && !q.has_color_formula
+        {
+            return true;
+        }
         if q.has_rescale || q.colormap_explicit || q.has_custom_colormap || q.has_color_formula {
             return false;
         }

@@ -769,7 +769,7 @@ fn render_cpu_fallback(
 ) -> Result<BboxRenderOutput, TilerError> {
     let receipt = ExecutionReceipt::fused_cpu(gpu_decision);
     if is_float {
-        let slab = render_cpu_f32_slab(sampler, bands, custom_lut)?;
+        let slab = render_cpu_f32_slab(sampler, bands, return_mask, custom_lut)?;
         if output_target == BboxOutputTarget::F32Slab {
             return Ok(BboxRenderOutput::F32Slab(slab, receipt));
         }

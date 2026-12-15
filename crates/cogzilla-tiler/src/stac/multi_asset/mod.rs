@@ -526,6 +526,15 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: cogzilla_io::ByteStor
                 ..Default::default()
             });
         }
+        if opts.return_mask && out_p.len() > 1 {
+            for px in 0..dst_w * dst_h {
+                if out_p.iter().any(|p| !p[px].is_finite()) {
+                    for plane in &mut out_p {
+                        plane[px] = f32::NAN;
+                    }
+                }
+            }
+        }
         (out_p, metas)
     } else {
         let mut out_p = Vec::with_capacity(sampled.len());

@@ -1268,3 +1268,179 @@ async fn cog_dem_statistics_size_grid_in_destination_crs() {
         );
     }
 }
+
+#[tokio::test]
+async fn multi_expr_partial_nodata_3147() {
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let values = [1., 2., 2., 2., 3., 3., 3., 3., 5., 5., 5., 5.];
+    let fixture = |bands| {
+        TempTestFile::write_geotiff(
+            "expr",
+            4326,
+            [0., 0., 2., 2.],
+            bands,
+            SampleType::Uint16,
+            &values[..4 * bands],
+            2,
+            2,
+        )
+    };
+    let pair = fixture(2);
+    let rgb = fixture(3);
+    for (ext, query) in [
+        ("npy", "expression=b1;b2"),
+        ("npy", "expression=b1/b2;b2"),
+        ("npy", "expression=b1%2Bb2"),
+        ("npy", "bidx=1&bidx=2"),
+        ("png", "expression=b3;b2;b1&rescale=0,10"),
+    ] {
+        let uri = format!(
+            "/cog/bbox/0,0,2,2/2x2.{ext}?url={}&nodata=1&{query}",
+            if ext == "png" { rgb.url() } else { pair.url() }
+        );
+        let (status, _, body) = send_req(&engine, Method::GET, &uri, &[], &[]).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        if ext == "png" {
+            let (_, _, rgba) = cogzilla_codec::decode_png_rgba(&body).unwrap();
+            assert_eq!((rgba[3], rgba[7]), (0, 255));
+        } else if query.starts_with("bidx") {
+            assert_eq!(&body[body.len() - 8..], &[255; 8]);
+        } else {
+            let hdr = cogzilla_raster::parse_npy_header(&body).unwrap();
+            assert_eq!(hdr.shape, [if query.contains(';') { 3 } else { 2 }, 2, 2]);
+            if query.contains('/') {
+                assert_eq!(hdr.descr, "<f8");
+                let mask: Vec<_> = body[hdr.data_offset + 8 * 8..]
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(f64::from_le_bytes)
+                    .collect();
+                assert_eq!(mask, [f64::MIN, f64::MAX, f64::MAX, f64::MAX]);
+                continue;
+            }
+            assert_eq!(hdr.descr, "<i4");
+            let values: Vec<_> = body[hdr.data_offset..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(i32::from_le_bytes)
+                .collect();
+            assert_eq!(
+                &values[values.len() - 4..],
+                &[i32::MIN, i32::MAX, i32::MAX, i32::MAX],
+                "{query}"
+            );
+            assert_eq!(values[1], if query.contains(';') { 2 } else { 5 });
+        }
+    }
+}
+
+#[tokio::test]
+async fn multi_expr_rescaled_tiff_3147() {
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let tif = TempTestFile::write_geotiff(
+        "expr",
+        4326,
+        [0., 0., 1., 1.],
+        3,
+        SampleType::Uint8,
+        &[9., 3., 11.],
+        1,
+        1,
+    );
+    let mosaic = TempTestFile::write_json(
+        "expr_mosaic",
+        &serde_json::json!({
+            "mosaicjson":"0.0.3", "version":"1.0.0","minzoom":0,"maxzoom":12,
+            "quadkey_zoom":0,"bounds":[0,0,1,1],"tiles":{"":[tif.url()]}
+        }),
+    );
+    let item = TempTestFile::write_json(
+        "expr_item",
+        &serde_json::json!({
+            "type":"Feature","stac_version":"1.0.0","id":"expr","geometry":null,
+            "bbox":[0,0,1,1],"properties":{"datetime":"2025-01-01T00:00:00Z"},
+            "assets":{"visual":{"href":tif.url(),"type":"image/tiff; application=geotiff"}},"links":[]
+        }),
+    );
+    for (route, url) in [
+        ("cog/bbox/0,0,1,1/1x1", tif.url()),
+        ("cog/tiles/WebMercatorQuad/10/512/511", tif.url()),
+        ("cog/preview", tif.url()),
+        ("cog/feature/1x1", tif.url()),
+        ("mosaicjson/bbox/0,0,1,1/1x1", mosaic.url()),
+        ("mosaicjson/tiles/WebMercatorQuad/10/512/511", mosaic.url()),
+        (
+            "stac/bbox/0,0,1,1/1x1",
+            format!("{}&assets=visual", item.url()),
+        ),
+    ] {
+        let uri = format!("/{route}.tif?url={url}&expression=b1/b2;b3&rescale=1,11");
+        let (method, payload): (_, &[u8]) = if route.contains("feature") {
+            (
+                Method::POST,
+                br#"{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,1],[0,0]]]}"#,
+            )
+        } else {
+            (Method::GET, &[])
+        };
+        let (status, _, body) = send_req(&engine, method, &uri, payload, &[]).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{uri} {}",
+            String::from_utf8_lossy(&body)
+        );
+        let index = cogzilla_tiff::parse_cog(&body).unwrap();
+        let image = index.full_res();
+        assert_eq!(
+            (image.sample_type, image.samples_per_pixel),
+            (SampleType::Uint8, 2),
+            "{uri}"
+        );
+        assert!(image.mask_ifd.is_some(), "{uri}");
+        let offset = image.tile_offsets[0] as usize;
+        assert_eq!(body[offset], 51, "{uri}");
+        assert_eq!(
+            body[image
+                .tile_offsets
+                .get(1)
+                .map_or(offset + 1, |&v| v as usize)],
+            255,
+            "{uri}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn multi_expr_tiff_independent_ranges_3147() {
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let tif = TempTestFile::write_geotiff(
+        "ranges",
+        4326,
+        [0., 0., 1., 1.],
+        2,
+        SampleType::Uint16,
+        &[10., 20.],
+        1,
+        1,
+    );
+    let uri = format!(
+        "/cog/bbox/0,0,1,1/1x1.tif?url={}&expression=b1;b2;b1;b2&rescale=0,10&rescale=0,100&rescale=0,50&rescale=20,30&return_mask=false",
+        tif.url()
+    );
+    let (status, _, body) = send_req(&engine, Method::GET, &uri, &[], &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let index = cogzilla_tiff::parse_cog(&body).unwrap();
+    let image = index.full_res();
+    assert_eq!(
+        (image.sample_type, image.samples_per_pixel),
+        (SampleType::Uint8, 4)
+    );
+    assert!(image.mask_ifd.is_none());
+    let offset = image.tile_offsets[0] as usize;
+    assert_eq!(&body[offset..offset + 4], &[255, 51, 51, 0]);
+}

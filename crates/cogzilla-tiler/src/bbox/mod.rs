@@ -261,5 +261,20 @@ pub(crate) async fn render_bbox_with_request_and_path<S: CogBlockStore>(
     Ok((b, receipt.to_render_path()))
 }
 
+/// Carry the shared expression mask through numeric sinks that infer validity
+/// from any finite plane. Ordinary band reads retain their per-band validity.
+pub(crate) fn mask_expression_outputs(values: &mut [f32], pixels: usize) {
+    if pixels == 0 || values.len() <= pixels {
+        return;
+    }
+    for px in 0..pixels {
+        if values[px..].iter().step_by(pixels).any(|v| !v.is_finite()) {
+            for v in values[px..].iter_mut().step_by(pixels) {
+                *v = f32::NAN;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

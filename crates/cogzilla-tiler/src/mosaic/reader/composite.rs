@@ -537,6 +537,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                                     }
                                 }
                             }
+                            crate::bbox::mask_expression_outputs(&mut out_flat, n_px);
                             nb = progs.len();
                             st = SampleType::Float32;
                             scene_rule = DtypeRule::of(SampleType::Float32);

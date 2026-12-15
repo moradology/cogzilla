@@ -2134,7 +2134,7 @@ fn write_typed_sample_stream(
     is_mask: impl Fn(usize) -> bool,
     read_mask_for: impl Fn(usize) -> f64,
     read_sample: impl Fn(usize) -> f64,
-    prepare: impl Fn(f64) -> f64,
+    prepare: impl Fn(usize, f64) -> f64,
 ) {
     let TypedSampleStreamConfig {
         total_samples,
@@ -2166,7 +2166,7 @@ fn write_typed_sample_stream(
                         cogzilla_raster::retype_value_with_mask(v, mask_sample, nodata_fill)
                     };
                     let val = if nan_to_zero_for_int && !is_float && val.is_nan() { 0.0 } else { val };
-                    cast(prepare(val))
+                    cast(prepare(i, val))
                 } else {
                     #[allow(unused_mut)]
                     let mut out = if cogzilla_raster::is_valid_mask_sample(v) {
@@ -2458,6 +2458,19 @@ pub fn retype_f32_geotiff_with_options(
     prepare: impl Fn(f64) -> f64,
     options: GeoTiffWriteOptions,
 ) -> Option<Bytes> {
+    retype_f32_geotiff_by_band(tif, kind, mask, nodata_fill, |_, v| prepare(v), options)
+}
+
+/// As in [`retype_f32_geotiff_with_options`], with the zero-based data band
+/// passed to the preparation callback for independent per-band scaling.
+pub fn retype_f32_geotiff_by_band(
+    tif: &[u8],
+    kind: cogzilla_raster::SampleType,
+    mask: bool,
+    nodata_fill: Option<f64>,
+    prepare: impl Fn(usize, f64) -> f64,
+    options: GeoTiffWriteOptions,
+) -> Option<Bytes> {
     let index = crate::parse_cog(tif).ok()?;
     let ifd = index.full_res();
     let width = ifd.width;
@@ -2571,7 +2584,7 @@ pub fn retype_f32_geotiff_with_options(
                                 read_out_data(i)
                             }
                         },
-                        &prepare,
+                        |i, v| prepare(band_of_out(i), v),
                     );
                 },
             )
@@ -2838,7 +2851,7 @@ pub fn write_geotiff_typed_f64_affine_with_options(
                         if v.is_nan() { nodata.unwrap_or(v) } else { v }
                     }
                 },
-                |v| v,
+                |_, v| v,
             );
         },
     )
@@ -3039,7 +3052,7 @@ fn try_write_geotiff_typed_f32_chw_placed_with_options(
                         read_chw_f32(band, px)
                     }
                 },
-                &prepare,
+                |_, v| prepare(v),
             );
         },
     )
