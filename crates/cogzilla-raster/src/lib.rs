@@ -79,6 +79,7 @@ pub mod semantics;
 pub mod slab;
 pub mod speckle;
 pub mod temporal;
+pub mod validity;
 pub mod vocab;
 pub use dem::{CurvatureKind, DemAlgorithm, OpennessKind};
 pub use georef::{GcpFit, GcpPoly, GeoKeys, RpcCoeffs, fit_gcps, is_geographic_epsg};
@@ -106,6 +107,10 @@ pub use slab::{
 };
 pub use speckle::SpeckleAlgorithm;
 pub use temporal::TemporalOp;
+pub use validity::{
+    BandMasksRef, BandValidityRule, BitMaskRef, NodataSentinel, NumericEligibility, Opacity,
+    SampleValidity, StorageFill, Validity,
+};
 pub use vocab::{BandIndex, Bounds, ByteRange, Crs, LonSpan, PixelWindow, Size, ValueRange};
 
 /// Whether per-pixel alpha/nodata mask application is active when decoding source blocks.

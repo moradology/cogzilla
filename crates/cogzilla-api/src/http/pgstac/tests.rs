@@ -1834,7 +1834,19 @@ fn an_array_asked_for_as_a_geotiff_is_one() {
         (kind, &tiff[..4], u16::from_le_bytes([tiff[8], tiff[9]])),
         (crate::http::format::GEOTIFF_CONTENT_TYPE, &b"II*\0"[..], 15)
     );
-    assert_eq!(&tiff[tiff.len() - 12..], &npy[npy.len() - 12..]);
+    // 2-band Uint16 with return_mask=true uses an internal 1-bit mask IFD (#2990)
+    // rather than an ExtraSamples alpha band, preserving the 2 data planes intact.
+    let parsed = cogzilla_tiff::parse_cog(&tiff).expect("valid geotiff");
+    let ifd = parsed.full_res();
+    assert_eq!(ifd.samples_per_pixel, 2);
+    assert!(
+        ifd.mask_ifd.is_some(),
+        "2-band u16 mask must use internal IFD"
+    );
+    assert_eq!(
+        &tiff[ifd.tile_offsets[0] as usize..ifd.tile_offsets[0] as usize + 8],
+        &[1, 0, 0, 0, 3, 0, 4, 0]
+    );
     assert_eq!(
         as_geotiff(
             (npy.clone(), "application/x-binary"),

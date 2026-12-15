@@ -24,7 +24,7 @@ use crate::cog::TilerContext;
 use crate::encode::{GEOTIFF_CONTENT_TYPE, f32_slice_to_le_bytes};
 use crate::error::TilerError;
 use crate::mosaic::fold::{
-    FirstAccumulator, MosaicFoldState, SceneErrorTracker, encode_f64_raw_or_npy_with_alpha,
+    FirstCanvas, MosaicFoldState, SceneErrorTracker, encode_f64_raw_or_npy_with_alpha,
     encode_rgba_with_gpu_fallback, promote_by_last_band_style, resolve_f64_npy_sample_type,
 };
 use crate::mosaic::render_ops::{
@@ -173,7 +173,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
     let mut eff_fmt: Option<OutputFormat> = None;
     let mut first_bands: Option<RenderStyle> = None;
     let mut first_lut: Option<CustomColormapLookup> = None;
-    let mut first_acc: Option<FirstAccumulator> = None;
+    let mut first_acc: Option<FirstCanvas> = None;
     let mut first_alpha_out: Option<Vec<f32>> = None;
     let mut first_used_continuous_alpha = false;
     let mut fold_state = MosaicFoldState::new_f32();
@@ -399,7 +399,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             else {
                 continue;
             };
-            let acc = first_acc.get_or_insert_with(|| FirstAccumulator::f64(total_px, None));
+            let acc = first_acc.get_or_insert_with(|| FirstCanvas::f64(total_px, None));
             let alpha_buf = carry_alpha.then(|| {
                 first_alpha_out
                     .get_or_insert_with(|| vec![0.0f32; total_px])
@@ -521,7 +521,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         };
         tracker.used_assets.extend(scene.iter().cloned());
         probe.check()?;
-        let acc = first_acc.get_or_insert_with(|| FirstAccumulator::rgba(total_px));
+        let acc = first_acc.get_or_insert_with(|| FirstCanvas::rgba(total_px));
         if !acc.push_rgba(&raw) {
             continue;
         }

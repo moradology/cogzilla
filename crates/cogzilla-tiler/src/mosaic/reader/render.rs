@@ -548,11 +548,11 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             self.catalog_scene_hrefs(target_geobox, true).await?;
 
         let mut acc = if is_f64_out {
-            FirstAccumulator::f64(n_px, None)
+            FirstCanvas::f64(n_px, None)
         } else if is_f32_out {
-            FirstAccumulator::f32(n_px, None)
+            FirstCanvas::f32(n_px, None)
         } else {
-            FirstAccumulator::rgba(n_px)
+            FirstCanvas::rgba(n_px)
         };
         let mut tracker = SceneErrorTracker::default();
         let mut first_nodata: Option<f64> = None;
@@ -703,7 +703,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             acc.merge_dtype(rule);
                         }
                     } else if is_f32_out {
-                        acc.push_f32_bytes(&scene_bytes, true);
+                        acc.push_f32_bytes(&scene_bytes)?;
                     } else {
                         acc.push_rgba(&scene_bytes);
                     }

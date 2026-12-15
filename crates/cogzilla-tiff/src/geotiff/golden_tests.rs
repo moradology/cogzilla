@@ -277,7 +277,37 @@ fn cases() -> Vec<(&'static str, Bytes)> {
     );
 
     let mut f32_case = |name, w: u32, h: u32, data: &[u8], bbox, epsg, mask| {
-        out.push((name, encode_geotiff_f32(w, h, data, bbox, epsg, mask)));
+        let file = encode_geotiff_f32(w, h, data, bbox, epsg, mask);
+        if mask {
+            // Check every changed byte pin against the original CHW samples and
+            // independently decoded dataset mask, including ragged input buffers.
+            let index = crate::parse_cog(&file).unwrap();
+            let ifd = index.full_res();
+            let pixels = (w.max(1) * h.max(1)) as usize;
+            let source = data.as_chunks::<4>().0;
+            let bands = (source.len() / pixels).max(1);
+            assert_eq!(usize::from(ifd.samples_per_pixel), bands, "{name}");
+            assert!(ifd.extra_samples.iter().all(|&v| v == 0));
+            let decoded =
+                super::decode_mask_ifd_pixels(&file, ifd.mask_ifd.as_ref().unwrap()).unwrap();
+            let start = ifd.tile_offsets[0] as usize;
+            let stored = file[start..start + bands * pixels * 4].as_chunks::<4>().0;
+            for (i, &valid) in decoded.iter().enumerate() {
+                let mut expected = 0;
+                for b in 0..bands {
+                    let bytes = source
+                        .get(b * pixels + i)
+                        .copied()
+                        .unwrap_or(f32::NAN.to_le_bytes());
+                    assert_eq!(stored[i * bands + b], bytes, "{name}, band {b}, pixel {i}");
+                    if f32::from_le_bytes(bytes).is_finite() {
+                        expected = 255;
+                    }
+                }
+                assert_eq!(valid, expected, "{name}, pixel {i}");
+            }
+        }
+        out.push((name, file));
     };
     let one = f32_chw(11, 8, 8, 1, false);
     f32_case("f32 1 band 8x8 3857", 8, 8, &one, MERC, 3857, false);
@@ -439,35 +469,35 @@ const GOLDEN: &[(&str, usize, u128)] = &[
     ("rgba 2x5000 preserved", 10274, 0xa67f8209bfa891ca7cb1902a51657f76),
     ("rgba degenerate bbox", 472, 0x3355ba441ba3ada133eafe2c30eba037),
     ("f32 1 band 8x8 3857", 554, 0xdde4d748674ef2bc81d021240a98ebcf),
-    ("f32 1 band 8x8 3857 mask", 822, 0x08db91822f415632d017d03b0bdf0c44),
+    ("f32 1 band 8x8 3857 mask", 688, 0xebd17f7a52516cddeaa3a78a878819ac),
     ("f32 1 band holes 8x8 4326", 554, 0x73fa21f219cfcb212fd0c1e6cca7c510),
-    ("f32 1 band holes 8x8 4326 mask", 822, 0xe58604386c30557b1ce5dbc5dfdfa66f),
+    ("f32 1 band holes 8x8 4326 mask", 688, 0xa2be97bd8f551419fcfc3b22adee54f2),
     ("f32 2 bands 8x8 3857", 822, 0xfd4ce31b6df242eeb08d326262699eac),
-    ("f32 2 bands 8x8 3857 mask", 1090, 0x11265b727a01fe9311caf16178e1ac38),
+    ("f32 2 bands 8x8 3857 mask", 956, 0xa1359cc8e8ed78c86ff67563f48921fb),
     ("f32 3 bands 7x3 4326", 574, 0x0c890f0aa9924e51f88e4f308d1348c2),
-    ("f32 3 bands 7x3 4326 mask", 668, 0x8a401a604a138d3f2e1ec5dea40727fc),
+    ("f32 3 bands 7x3 4326 mask", 703, 0x10c873478781972ae320199ea755c9e8),
     ("f32 3 bands 7x3 antimeridian 4326", 574, 0x95d0d5edc0507cd44bb6154c2b0c3cb1),
     ("f32 3 bands 7x3 antimeridian 3857", 574, 0xa89793beb7fec3fd6cffcda94e003f8d),
-    ("f32 3 bands 7x3 32633 mask", 668, 0x4535b7b0062e7d069cecc358c66c4f4f),
+    ("f32 3 bands 7x3 32633 mask", 703, 0x7947363948ba65256a3106926164e829),
     ("f32 3 bands 7x3 4269 geographic", 574, 0x5abb9c439762c34563b8bdedfd76d8d1),
-    ("f32 3 bands 7x3 unknown epsg", 668, 0xdb6fe5cae20f1df19914485f82cae1ac),
+    ("f32 3 bands 7x3 unknown epsg", 703, 0x0dda0ee8ecbb5b76ffea0797a3284a70),
     ("f32 4 bands 3x9 3857", 764, 0xc4bf027ac462ad26a47c425ad6cb078a),
-    ("f32 4 bands 3x9 3857 mask", 878, 0x5cb9dbbfdb3238bd60657adf68bcb841),
+    ("f32 4 bands 3x9 3857 mask", 899, 0xa7e567ea6f9320e0f4274bedf2e95bd7),
     ("f32 5 bands 4x4 3857", 658, 0x205b3b62431759c71f590198d3831d3c),
-    ("f32 5 bands 4x4 3857 mask", 728, 0x74f1828bfabd673cde86a4fc34f5d3ed),
+    ("f32 5 bands 4x4 3857 mask", 788, 0x65ad67e5696398c6da5534e9a7f2a1e6),
     ("f32 17 bands 2x2", 682, 0x9630905cfdd0ddfc6b3de7f4ac2cd57f),
-    ("f32 17 bands 2x2 mask", 704, 0xb324250938dec73a2b909fea8dc3288a),
+    ("f32 17 bands 2x2 mask", 810, 0xd4d3579791f2b48a3b9f424206b2f51f),
     ("f32 short buffer", 554, 0x1be98b50444e6b34ec3b712059699c72),
     ("f32 short ragged buffer", 554, 0x1be98b50444e6b34ec3b712059699c72),
-    ("f32 short buffer mask", 822, 0xdafcc46b7bc612559c77c3783340626a),
+    ("f32 short buffer mask", 688, 0xe3cc0ab2d2210ab9e152f7fe937098a5),
     ("f32 empty buffer", 314, 0xa26b64f76a69388a8bcb8436089db1bf),
-    ("f32 empty buffer mask", 342, 0xdde2eb1040e5b226fb4653f317f95ae7),
+    ("f32 empty buffer mask", 442, 0x8dbbcee23f1620b1b8b072d1c0b2a44f),
     ("f32 2.5 planes", 554, 0x0b296f29fb92d4025d623bdc68dca791),
     ("f32 1 band ragged tail", 554, 0x0b296f29fb92d4025d623bdc68dca791),
-    ("f32 2.5 planes mask", 706, 0x15259173be79ae4d8dcd26193187e3ac),
+    ("f32 2.5 planes mask", 700, 0xdb69614eca45c6a77736c0b0222195ff),
     ("f32 zero width", 660, 0x8a1fc8cfa9957e5878b7a32babb66a69),
-    ("f32 zero size mask", 958, 0x0fd48a9a9b8bd84c2a8b0f98c5e2ae8b),
-    ("f32 5000x1 preserved", 40310, 0x650cfc2145104347d874dd23c5f2f796),
+    ("f32 zero size mask", 1075, 0x9b4ba7302ecd07f9f6c291bdd64072c2),
+    ("f32 5000x1 preserved", 21049, 0x7b26bc3829eed592ce14d5c7135b11c8),
     ("f32 1x5000 preserved", 20298, 0xcc0299c9be858b6ebf053439b5f02732),
     ("f32 degenerate bbox", 554, 0x3b22078a2854a2e35ee1684eeb246636),
 ];
