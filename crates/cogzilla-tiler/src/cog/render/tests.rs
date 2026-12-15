@@ -217,13 +217,13 @@ async fn fetched_tile_bands_chunky_planar_refs_and_unscale_sources() {
         cog: &cog,
     };
     // apply_unscale = false -> raw values (band 1 = 9.0, band 0 = 4.0)
-    let raw_srcs = chunky.band_sources(grid, &refs, false);
+    let raw_srcs = chunky.band_sources(grid, &refs, false, Default::default());
     assert_eq!(raw_srcs.len(), 3);
     assert!((raw_srcs[0].sample_checked(0, 0) - 9.0).abs() < 1e-5);
     assert!((raw_srcs[1].sample_checked(0, 0) - 4.0).abs() < 1e-5);
 
     // apply_unscale = true -> band 0 gets 4.0 * 2.5 + 10.0 = 20.0; band 1 falls back to (1.0, 0.0)
-    let unscaled_srcs = chunky.band_sources(grid, &refs, true);
+    let unscaled_srcs = chunky.band_sources(grid, &refs, true, Default::default());
     assert!((unscaled_srcs[0].sample_checked(0, 0) - 9.0).abs() < 1e-5);
     assert!((unscaled_srcs[1].sample_checked(0, 0) - 20.0).abs() < 1e-5);
 
@@ -243,7 +243,7 @@ async fn fetched_tile_bands_chunky_planar_refs_and_unscale_sources() {
     };
     let p_refs = planar.band_refs();
     assert_eq!(p_refs.len(), 3);
-    let p_srcs = planar.band_sources(grid, &p_refs, false);
+    let p_srcs = planar.band_sources(grid, &p_refs, false, Default::default());
     assert!((p_srcs[0].sample_checked(0, 0) - 22.0).abs() < 1e-5);
     assert!((p_srcs[1].sample_checked(0, 0) - 11.0).abs() < 1e-5);
     assert!((p_srcs[2].sample_checked(0, 0) - 22.0).abs() < 1e-5);

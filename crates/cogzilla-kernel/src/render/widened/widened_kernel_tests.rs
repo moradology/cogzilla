@@ -162,6 +162,7 @@ fn separable_widened_plane_matches_per_pixel_sampling() {
         v[i] = (i as f32 + 0.5) * s - 0.5 + 0.3;
     }
     let plan = CoordPlan::Separable1D {
+        origin: Default::default(),
         u: u.clone(),
         v: v.clone(),
         src_min_col: -1,
@@ -343,8 +344,8 @@ fn rgb_separable_stream_clean_matches_per_pixel_lanczos() {
             u[i] = 8.3 + i as f32 * scale;
             v[i] = 7.7 + i as f32 * scale;
         }
-        let cols = AxisTapTable::build(mode, &u[..], scale, 96);
-        let rows = AxisTapTable::build(mode, &v[..], scale, 96);
+        let cols = AxisTapTable::build(mode, &u[..], scale, 96, 0);
+        let rows = AxisTapTable::build(mode, &v[..], scale, 96, 0);
         widened_rgb_separable_stream_clean(
             &u,
             &v,
@@ -371,6 +372,7 @@ fn rgb_separable_stream_clean_matches_per_pixel_lanczos() {
         );
         // Smoke-test clean JPEG + PNG through render_rgb_bands.
         let plan = CoordPlan::Separable1D {
+            origin: Default::default(),
             u,
             v,
             src_min_col: 0,

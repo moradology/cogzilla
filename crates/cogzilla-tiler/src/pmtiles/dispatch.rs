@@ -55,6 +55,7 @@ impl PmTilesGridLayout {
             self.grid_h,
             refs,
         )
+        .with_origin(super::pmtiles_origin(self.ox, self.oy))
         .with_nodata_override(nodata_override)
     }
 
@@ -178,6 +179,7 @@ pub async fn dispatch_terrain_n<const N: usize>(
         format,
     };
     let plan = build_pmtiles_coord_plan::<N>(tile_px, tile_size, buffer, ox, oy, grid_w, grid_h);
+    let src = &src.with_origin(plan.origin());
     match bands {
         RenderStyle::Dem {
             algorithm,
@@ -552,7 +554,7 @@ pub(super) fn render_alpha_plane_n<const N: usize>(
         resample,
         format: OutputFormat::RawF32,
     };
-    render_single_band::<N>(&plan, a_src, &st)
+    render_single_band::<N>(&plan, &a_src.with_origin(plan.origin()), &st)
 }
 
 #[cfg(test)]

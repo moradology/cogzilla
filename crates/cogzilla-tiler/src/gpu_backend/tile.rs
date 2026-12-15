@@ -413,7 +413,7 @@ impl GpuBackend {
         &self,
         source_id: CogBandSourceId,
         tile_size: usize,
-        tile_uvs: &[(&[f32], &[f32])],
+        tile_uvs: &[(&[f32], &[f32], cogzilla_proj::PlanOrigin)],
         src: &BandSource<'_>,
         style: &SingleBandStyle,
     ) -> Option<Vec<Bytes>> {
@@ -423,7 +423,7 @@ impl GpuBackend {
         }
         // Every tile in the batch must stay within the GPU widened-scale limit.
         let mut gpu_mode = None;
-        for &(u, v) in tile_uvs {
+        for &(u, v, _) in tile_uvs {
             let coords = BboxCoordSource::Separable { u, v };
             gpu_mode = Some(
                 self.resolve_eligible(GpuEligibility::resample_widened(style.resample, &coords))?,
@@ -469,11 +469,12 @@ impl GpuBackend {
             gpu_mode.to_policy_op(),
         ))?;
         let (slab, base_col, base_row) = self.resolve_source_slab(key, warm_slab, src)?;
-        let bc = base_col as f32;
-        let br = base_row as f32;
+
         let mut local_u: Vec<Vec<f32>> = Vec::with_capacity(batch_size);
         let mut local_v: Vec<Vec<f32>> = Vec::with_capacity(batch_size);
-        for &(u, v) in tile_uvs {
+        for &(u, v, origin) in tile_uvs {
+            let bc = super::local_base(base_col, origin.col);
+            let br = super::local_base(base_row, origin.row);
             if u.len() != tile_size || v.len() != tile_size {
                 return None;
             }

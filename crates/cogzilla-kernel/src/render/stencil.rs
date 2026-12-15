@@ -19,8 +19,8 @@ impl BandStencil {
         if !src.contains_sample(u, v) {
             return None;
         }
-        let (x, fx) = super::fast_floor_i32(u);
-        let (y, fy) = super::fast_floor_i32(v);
+        let (x, fx) = src.floor_x(u);
+        let (y, fy) = src.floor_y(v);
         Some(Self {
             x,
             y,

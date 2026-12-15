@@ -60,6 +60,7 @@ fn sep_plan<const N: usize>(
     let all_in_bounds =
         min_u >= 0.0 && max_u < ifd_w as f32 && min_v >= 0.0 && max_v < ifd_h as f32;
     CoordPlan::Separable1D {
+        origin: Default::default(),
         u,
         v,
         src_min_col: min_u.floor() as i32,
@@ -73,6 +74,7 @@ fn sep_plan<const N: usize>(
 fn exact_plan_from_sep<const N: usize>(plan: &CoordPlan<N>) -> CoordPlan<N> {
     match plan {
         CoordPlan::Separable1D {
+            origin,
             u,
             v,
             src_min_col,
@@ -90,6 +92,7 @@ fn exact_plan_from_sep<const N: usize>(plan: &CoordPlan<N>) -> CoordPlan<N> {
                 }
             }
             CoordPlan::Exact2D {
+                origin: *origin,
                 u: eu.into_boxed_slice(),
                 v: ev.into_boxed_slice(),
                 src_min_col: *src_min_col,
@@ -705,6 +708,7 @@ fn grid_renderers_match_dense_coordinates_at_arbitrary_sizes() {
         }
         let grid = CoordPlan::Grid2D(grid);
         let dense = CoordPlan::<N>::Exact2D {
+            origin: Default::default(),
             u: u.into_boxed_slice(),
             v: v.into_boxed_slice(),
             src_min_col: 0,

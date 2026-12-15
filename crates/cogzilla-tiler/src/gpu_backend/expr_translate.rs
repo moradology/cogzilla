@@ -121,7 +121,11 @@ impl GpuBackend {
             },
         )?;
         let lut_u32 = pack_rgb_lut(out.rgb_lut);
-        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        let plan = to_owned_plan(
+            coords,
+            super::local_base(base_col, srcs[0].origin().col),
+            super::local_base(base_row, srcs[0].origin().row),
+        );
         Some((
             CoalescedJob::Expr {
                 slab,
@@ -235,7 +239,11 @@ impl GpuBackend {
                 active,
             },
         )?;
-        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        let plan = to_owned_plan(
+            coords,
+            super::local_base(base_col, srcs[0].origin().col),
+            super::local_base(base_row, srcs[0].origin().row),
+        );
         let raw = self
             .coalescer
             .submit(CoalescedJob::Expr {

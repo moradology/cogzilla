@@ -110,7 +110,9 @@ fn adaptive_low_zoom_matches_exact_projection_within_0_1_px() {
                         "EPSG:{epsg} z={} pixel ({px},{py}) missed in-bounds ({eu},{ev})",
                         tile.z()
                     );
-                    let err = (au - eu).abs().max((av - ev).abs());
+                    let err = (au + plan.origin().col as f32 - eu)
+                        .abs()
+                        .max((av + plan.origin().row as f32 - ev).abs());
                     max_err = max_err.max(err);
                     checked += 1;
                 }
@@ -346,14 +348,35 @@ fn grid2d_touches_raster_is_exact_per_pixel() {
 
     // wholly left of the raster
     let (gu, gv) = grid(-300.0, 10.0, 1.0, 0.0, 0.0, 1.0);
-    assert!(!grid_touches_raster(&gu, &gv, 256, 256, hi, hi));
+    assert!(!grid_touches_raster(
+        &gu,
+        &gv,
+        256,
+        256,
+        [-0.5, hi],
+        [-0.5, hi]
+    ));
 
     // only the last sampled pixel column (px 255) reaches the raster's left edge
     let (gu, gv) = grid(-255.5, 10.0, 1.0, 0.0, 0.0, 0.25);
-    assert!(grid_touches_raster(&gu, &gv, 256, 256, hi, hi));
+    assert!(grid_touches_raster(
+        &gu,
+        &gv,
+        256,
+        256,
+        [-0.5, hi],
+        [-0.5, hi]
+    ));
     // one output pixel further left: the knot at px 256 is on the edge, no sampled pixel is
     let (gu, gv) = grid(-256.5, 10.0, 1.0, 0.0, 0.0, 0.25);
-    assert!(!grid_touches_raster(&gu, &gv, 256, 256, hi, hi));
+    assert!(!grid_touches_raster(
+        &gu,
+        &gv,
+        256,
+        256,
+        [-0.5, hi],
+        [-0.5, hi]
+    ));
 
     // 45-degree footprint (`v - v0 >= |u - u0|`) whose edge passes 0.7 px outside the raster's
     // bottom-left corner `(-0.5, 99.5)`: cells along that edge have bounding boxes that overlap
@@ -377,10 +400,24 @@ fn grid2d_touches_raster_is_exact_per_pixel() {
         cell_box_overlaps,
         "case must defeat a bounding-box-only test"
     );
-    assert!(!grid_touches_raster(&gu, &gv, 256, 256, hi, hi));
+    assert!(!grid_touches_raster(
+        &gu,
+        &gv,
+        256,
+        256,
+        [-0.5, hi],
+        [-0.5, hi]
+    ));
     // three pixels closer: the edge now cuts the corner and pixels land inside
     let (gu, gv) = grid(-60.0, 38.0, k, -k, k, k);
-    assert!(grid_touches_raster(&gu, &gv, 256, 256, hi, hi));
+    assert!(grid_touches_raster(
+        &gu,
+        &gv,
+        256,
+        256,
+        [-0.5, hi],
+        [-0.5, hi]
+    ));
 }
 
 #[test]
@@ -953,6 +990,37 @@ fn geostationary_full_disk_bounds_and_coord_plan_limb_behavior() {
     assert!(
         CoordPlan::<256>::build(&crs, &c2p, None, 5424, 5424, TileCoord::new(5, 28, 12)).is_none()
     );
+}
+
+#[test]
+fn z18_mercator_preserves_adjacent_columns_and_absolute_window() {
+    let tile = TileCoord::new(18, 196608, 131072);
+    let scale = (1u32 << 26) as f64 / (2. * ORIGIN_SHIFT);
+    let affine = Affine2D {
+        a: scale,
+        b: 0.,
+        c: 33_554_432.,
+        d: 0.,
+        e: -scale,
+        f: 0.,
+    };
+    let plan = CoordPlan::<256>::build(&CrsModel::WEB_MERCATOR, &affine, None, 1 << 26, 256, tile)
+        .unwrap();
+    assert_eq!(
+        plan.origin(),
+        PlanOrigin {
+            col: 50_331_648,
+            row: 0
+        }
+    );
+    assert_eq!(plan.src_pixel_bounds(), (50_331_648, 50_331_904, 0, 255));
+    let CoordPlan::Separable1D { u, v, .. } = plan else {
+        panic!()
+    };
+    for i in 0..256 {
+        assert_eq!(u[i], i as f32);
+        assert!((v[i] - i as f32).abs() < 1e-5);
+    }
 }
 
 #[test]

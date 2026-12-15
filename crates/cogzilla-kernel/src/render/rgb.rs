@@ -14,9 +14,9 @@ use crate::source::BandSource;
 use super::{
     AxisTapTable, OutputFormat, ResampleMode, RgbStyle, SCRATCH, SeparableTables, coord_plan_scale,
     empty_tile_bytes, encode_rgba_or_rgb_tail, fast_floor_i32, fill_uv_row, for_each_pixel_in_row,
-    nearest_block_index, nearest_index, plan_separable_conv_scale, sample_bilinear,
-    sample_bilinear_outlined, sample_cubic, sample_general_unwidened, sample_nearest, sample_val,
-    widened_plane, widened_plane_separable_into_with_tables, widened_rgb_separable_stream_clean,
+    nearest_block_index, plan_separable_conv_scale, sample_bilinear, sample_bilinear_outlined,
+    sample_cubic, sample_general_unwidened, sample_nearest, sample_val, widened_plane,
+    widened_plane_separable_into_with_tables, widened_rgb_separable_stream_clean,
 };
 
 thread_local! {
@@ -36,8 +36,8 @@ pub(super) fn bilinear_rgb_single_block_row<const N: usize, T: Copy, F>(
     r_slice: &[T],
     g_slice: &[T],
     b_slice: &[T],
-    base_col: u32,
-    base_row: u32,
+    base_col: i32,
+    base_row: i32,
     stride: usize,
     ramps: [RescaleSpec; 3],
     row_rgb: &mut [u8],
@@ -221,8 +221,8 @@ fn is_identity_rgb(ramps: [RescaleSpec; 3]) -> bool {
 
 #[derive(Clone, Copy)]
 struct SingleBlockGeom {
-    bc: u32,
-    br: u32,
+    bc: i32,
+    br: i32,
     stride: usize,
     max_x: i32,
     max_y: i32,
@@ -265,7 +265,7 @@ fn match_single_block_rgb_interleaved<'a>(
 #[inline(always)]
 fn match_single_block_rgb_planar<'a, T>(
     srcs: &[BandSource<'a>; 3],
-    get: impl Fn(&BandSource<'a>) -> Option<(&'a [T], u32, u32, usize)>,
+    get: impl Fn(&BandSource<'a>) -> Option<(&'a [T], i32, i32, usize)>,
 ) -> Option<([&'a [T]; 3], SingleBlockGeom)> {
     let (Some((r, bc, br, stride)), Some((g, bc1, br1, st1)), Some((b, bc2, br2, st2))) =
         (get(&srcs[0]), get(&srcs[1]), get(&srcs[2]))
@@ -414,8 +414,7 @@ pub(super) fn sample_rgb_nearest_row_clean<const N: usize>(
         let s1 = &srcs[1];
         let s2 = &srcs[2];
         for_each_pixel_in_row(plan, py, |px, u, v| {
-            let x = nearest_index(u) as u32;
-            let y = nearest_index(v) as u32;
+            let (x, y) = s0.clean_nearest(u, v);
             let (r, g, b) = if let Some((bidx, pidx)) = s0.pixel_loc(x, y) {
                 // SAFETY: Same-grid sources share bidx. The dimension tests make pidx valid for all three bands.
                 unsafe {
@@ -849,8 +848,7 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
         }
 
         for_each_pixel_in_row(plan, py, |px, u, v| {
-            let (x0, fx) = fast_floor_i32(u);
-            let (y0, fy) = fast_floor_i32(v);
+            let ((x0, fx), (y0, fy)) = s0.clean_floor(u, v);
             let (r, g, b) =
                 if let Some((bidx, p00, p01)) = s0.interior_quad_loc(x0 as u32, y0 as u32) {
                     // SAFETY: All three grids share the block index. Equal dimensions preserve the interior quad.
@@ -911,7 +909,7 @@ pub(super) enum CleanRgbNearestPlan<'a, const N: usize> {
     InterleavedRgbU8 {
         rgb: &'a [u8],
         v: &'a [f32; N],
-        br: u32,
+        br: i32,
         stride3: usize,
         max_y: i32,
         x_off3: [usize; N],
@@ -920,7 +918,7 @@ pub(super) enum CleanRgbNearestPlan<'a, const N: usize> {
     Planar {
         planes: PlanarRgbSlices<'a>,
         v: &'a [f32; N],
-        br: u32,
+        br: i32,
         st: usize,
         max_y: i32,
         x_idx: [usize; N],
@@ -1236,8 +1234,8 @@ fn sample_rgb_row_nonclean<const N: usize, const BILINEAR: bool>(
                 row_rgba[off..off + 4].fill(0);
                 return;
             }
-            let x = nearest_index(u);
-            let y = nearest_index(v);
+            let x = s0.nearest_x(u);
+            let y = s0.nearest_y(v);
             if (x as u32) >= ifd_w || (y as u32) >= ifd_h {
                 row_rgba[off..off + 4].fill(0);
                 return;
@@ -1270,8 +1268,8 @@ fn sample_rgb_row_nonclean<const N: usize, const BILINEAR: bool>(
                 row_rgba[off..off + 4].fill(0);
                 return;
             }
-            let (x0, fx) = fast_floor_i32(u);
-            let (y0, fy) = fast_floor_i32(v);
+            let (x0, fx) = s0.floor_x(u);
+            let (y0, fy) = s0.floor_y(v);
             if x0 >= 0
                 && y0 >= 0
                 && (x0 as u32) + 1 < ifd_w
@@ -1553,6 +1551,7 @@ pub fn render_rgb_bands<const N: usize>(
     srcs: &[BandSource<'_>; 3],
     style: &RgbStyle,
 ) -> Bytes {
+    debug_assert!(srcs.iter().all(|src| src.origin() == plan.origin()));
     if srcs[0].all_nodata() && srcs[1].all_nodata() && srcs[2].all_nodata() {
         return empty_tile_bytes(N as u32, style.format, 3);
     }
@@ -1588,8 +1587,10 @@ pub fn render_rgb_bands<const N: usize>(
                 && srcs[2].ifd_w() == srcs[0].ifd_w()
                 && srcs[2].ifd_h() == srcs[0].ifd_h();
             if let (true, CoordPlan::Separable1D { u, v, .. }) = (same_dims, plan) {
-                let cols = AxisTapTable::build(mode, &u[..], sx, srcs[0].ifd_w());
-                let rows = AxisTapTable::build(mode, &v[..], sy, srcs[0].ifd_h());
+                let cols =
+                    AxisTapTable::build(mode, &u[..], sx, srcs[0].ifd_w(), srcs[0].origin().col);
+                let rows =
+                    AxisTapTable::build(mode, &v[..], sy, srcs[0].ifd_h(), srcs[0].origin().row);
                 // Clean RGB JPEG/WebP/PNG hot path: stream row-by-row from L1-resident ring
                 // buffers straight into `sc.img_buf`, avoiding 3 MiB of intermediate planes.
                 if cols.all_taps_in_bounds(&rows, srcs)
@@ -1938,6 +1939,7 @@ pub fn render_lupton_rgb<const N: usize>(
     resample: ResampleMode,
     format: OutputFormat,
 ) -> Bytes {
+    debug_assert!(srcs.iter().all(|src| src.origin() == plan.origin()));
     if srcs[0].all_nodata() && srcs[1].all_nodata() && srcs[2].all_nodata() {
         return empty_tile_bytes(N as u32, format, 3);
     }

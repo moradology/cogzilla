@@ -84,12 +84,15 @@ fn cubic_rpc_between_zeroes_survives_culling_and_keeps_exact_sample() {
             ifd_h: size,
         };
         let m = RpcModel::new(c).unwrap();
-        let Some(CoordPlan::Exact2D { u, v, .. }) =
+        let Some(CoordPlan::Exact2D { origin, u, v, .. }) =
             CoordPlan::<256>::build_rpc(&m, None, spec, tile)
         else {
             panic!("missing exact plan for {size}x{size} source");
         };
-        assert!((u[11] - expected).abs() < 1e-5 && (v[11] - 11.0).abs() < 1e-5);
+        assert!(
+            (u[11] + origin.col as f32 - expected).abs() < 1e-5
+                && (v[11] + origin.row as f32 - 11.0).abs() < 1e-5
+        );
     }
 }
 
@@ -103,7 +106,7 @@ fn geographic_gcp_plan_uses_fitted_longitudes() {
     }
     let fit = fit_gcps(&gcps, false).unwrap();
     let tile = TileCoord::new(2, 0, 1);
-    let Some(CoordPlan::Exact2D { u, v, .. }) = CoordPlan::<256>::build(
+    let Some(CoordPlan::Exact2D { origin, u, v, .. }) = CoordPlan::<256>::build(
         &CrsModel::WGS84,
         &fit.affine().invert().unwrap(),
         Some(fit.poly().unwrap()),
@@ -114,7 +117,10 @@ fn geographic_gcp_plan_uses_fitted_longitudes() {
         panic!("missing GCP tile");
     };
     let i = 128 * 256 + 128;
-    assert!((u[i] as f64 - 224.434180).abs() < 1e-5 && (v[i] as f64 - 48.652940).abs() < 1e-5);
+    assert!(
+        (u[i] as f64 + origin.col as f64 - 224.434180).abs() < 1e-5
+            && (v[i] as f64 + origin.row as f64 - 48.652940).abs() < 1e-5
+    );
 }
 
 #[test]

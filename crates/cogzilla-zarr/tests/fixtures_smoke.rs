@@ -518,6 +518,7 @@ async fn keystone_zarr_tile_is_byte_identical_to_geotiff_twin() {
             v[i] = y0 + i as f32;
         }
         CoordPlan::Separable1D {
+            origin: Default::default(),
             u,
             v,
             src_min_col: x0.floor() as i32,

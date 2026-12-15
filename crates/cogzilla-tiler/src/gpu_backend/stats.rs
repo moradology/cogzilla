@@ -203,7 +203,11 @@ impl GpuBackend {
         let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k.raw));
         let _ticket = self.admit()?;
         let (slab, base_col, base_row) = self.resolve_source_slab(cache_key, warm_slab, src)?;
-        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        let plan = to_owned_plan(
+            coords,
+            super::local_base(base_col, src.origin().col),
+            super::local_base(base_row, src.origin().row),
+        );
         self.submit_fused_stats(
             CoalescedJob::Colormap {
                 slab,
@@ -274,7 +278,11 @@ impl GpuBackend {
         let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k.raw));
         let _ticket = self.admit()?;
         let (slab, base_col, base_row) = self.resolve_multiband_slab(cache_key, warm_slab, srcs)?;
-        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        let plan = to_owned_plan(
+            coords,
+            super::local_base(base_col, srcs[0].origin().col),
+            super::local_base(base_row, srcs[0].origin().row),
+        );
         self.submit_fused_stats(
             CoalescedJob::Expr {
                 slab,
@@ -348,7 +356,11 @@ impl GpuBackend {
                 ))?;
                 let (slab, base_col, base_row) =
                     self.resolve_source_slab(cache_key, warm_slab, src)?;
-                let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+                let plan = to_owned_plan(
+                    coords,
+                    super::local_base(base_col, src.origin().col),
+                    super::local_base(base_row, src.origin().row),
+                );
                 CoalescedJob::Terrain {
                     slab,
                     plan,
@@ -372,7 +384,11 @@ impl GpuBackend {
                 self.require(GpuEligibility::expression(&instrs, expr.srcs))?;
                 let (slab, base_col, base_row) =
                     self.resolve_multiband_slab(expr.cache_key, warm_slab, expr.srcs)?;
-                let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+                let plan = to_owned_plan(
+                    coords,
+                    super::local_base(base_col, expr.srcs[0].origin().col),
+                    super::local_base(base_row, expr.srcs[0].origin().row),
+                );
                 CoalescedJob::TerrainFromExpr {
                     slab,
                     plan,

@@ -62,6 +62,7 @@ async fn commit2_tpi_windowed_and_speckle_parity() {
         v: &v_vec,
     };
     let plan = CoordPlan::<N>::Separable1D {
+        origin: Default::default(),
         u,
         v,
         src_min_col: 0,
@@ -909,6 +910,7 @@ async fn run_horizon_dem_cpu_gpu_parity<const N: usize>(gpu: &GpuBackend, radius
         v[i] = i as f32;
     }
     let plan = CoordPlan::<N>::Separable1D {
+        origin: Default::default(),
         u,
         v,
         src_min_col: 0,

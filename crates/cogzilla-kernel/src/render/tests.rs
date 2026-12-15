@@ -87,6 +87,7 @@ fn sep_plan<const N: usize>(
     (src_min_row, src_max_row): (i32, i32),
 ) -> CoordPlan<N> {
     CoordPlan::Separable1D {
+        origin: Default::default(),
         u: Box::new(std::array::from_fn(|i| u0 + (i as f32) * du)),
         v: Box::new(std::array::from_fn(|i| v0 + (i as f32) * dv)),
         src_min_col,
@@ -1427,6 +1428,7 @@ fn single_block_u16_u8_and_rgb_separable_fast_paths_match_scalar() {
 #[test]
 fn render_expr_vm_masks_oob_pixels_for_constant_and_where_expressions() {
     let plan = CoordPlan::<16>::Separable1D {
+        origin: Default::default(),
         u: Box::new(std::array::from_fn(|i| i as f32 - 8.0)),
         v: Box::new(std::array::from_fn(|i| i as f32)),
         src_min_col: -8,
@@ -2472,6 +2474,7 @@ mod npy_typed_tests {
     #[test]
     fn exact2d_coord_plan_scale_handles_nan_center_and_n1() {
         let plan1 = CoordPlan::Exact2D {
+            origin: Default::default(),
             u: vec![5.0].into_boxed_slice(),
             v: vec![5.0].into_boxed_slice(),
             all_in_bounds: true,
@@ -2490,6 +2493,7 @@ mod npy_typed_tests {
             }
         }
         let plan8 = CoordPlan::Exact2D {
+            origin: Default::default(),
             u: u.into_boxed_slice(),
             v: v.into_boxed_slice(),
             all_in_bounds: false,
@@ -3145,6 +3149,7 @@ fn multiblock_separable_row_run_is_bit_identical_to_generic_reference() {
     let plan_in = sep_plan::<64>((0.25, 57.5 / 63.0), (0.35, 57.4 / 63.0), (0, 58), (0, 58));
     // Plan 2: partially out-of-bounds on all 4 edges + reversed U direction.
     let plan_oob = CoordPlan::<64>::Separable1D {
+        origin: Default::default(),
         u: Box::new(std::array::from_fn(|i| 62.0 - (i as f32) * (66.0 / 63.0))),
         v: Box::new(std::array::from_fn(|i| -2.25 + (i as f32) * (65.0 / 63.0))),
         src_min_col: -4,
@@ -3979,6 +3984,7 @@ fn coherence_extrapolates_west_and_north_in_both_source_coordinates() {
             (cols, rows)
         };
         let plan = CoordPlan::<2>::Exact2D {
+            origin: Default::default(),
             u: u.into(),
             v: v.into(),
             src_min_col: 1,

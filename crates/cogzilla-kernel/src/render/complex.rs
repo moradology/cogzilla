@@ -133,8 +133,8 @@ pub fn sample_complex_pair_scaled(
 ) -> (f32, f32) {
     let (re, im) = sample_complex_pair_f64_scaled(
         src,
-        u.into(),
-        v.into(),
+        f64::from(u) + f64::from(src.origin().col),
+        f64::from(v) + f64::from(src.origin().row),
         scale_x.into(),
         scale_y.into(),
         mode,
@@ -407,8 +407,13 @@ pub fn sample_complex_f64_general_scaled(
     {
         let mut spow = 0.0f64;
         let mut wsum = 0.;
-        for (x, y, area) in footprint_cells(src, u.into(), v.into(), scale_x.into(), scale_y.into())
-        {
+        for (x, y, area) in footprint_cells(
+            src,
+            f64::from(u) + f64::from(src.origin().col),
+            f64::from(v) + f64::from(src.origin().row),
+            scale_x.into(),
+            scale_y.into(),
+        ) {
             let (re, im) = src.sample_complex_f64_checked(x, y);
             if re.is_finite() && im.is_finite() {
                 spow += (re * re + im * im) * area;
@@ -432,8 +437,8 @@ pub fn sample_complex_f64_general_scaled(
 
     let (re, im) = sample_complex_pair_f64_scaled(
         src,
-        u.into(),
-        v.into(),
+        f64::from(u) + f64::from(src.origin().col),
+        f64::from(v) + f64::from(src.origin().row),
         scale_x.into(),
         scale_y.into(),
         mode,
@@ -598,6 +603,7 @@ pub fn render_complex_tile<const N: usize>(
     style: &SingleBandStyle,
     complex_mode: ComplexMode,
 ) -> Bytes {
+    debug_assert_eq!(src.origin(), plan.origin());
     if src.all_nodata() {
         return empty_tile_bytes(N as u32, style.format, 1);
     }
@@ -639,6 +645,8 @@ pub fn render_complex_coherence_tile<const N: usize>(
     window: u8,
     style: &SingleBandStyle,
 ) -> Bytes {
+    debug_assert_eq!(src1.origin(), plan.origin());
+    debug_assert_eq!(src2.origin(), plan.origin());
     if src1.all_nodata() || src2.all_nodata() {
         return empty_tile_bytes(N as u32, style.format, 1);
     }

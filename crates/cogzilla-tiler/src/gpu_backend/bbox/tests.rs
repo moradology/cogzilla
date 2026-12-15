@@ -1130,3 +1130,44 @@ fn try_render_bbox_single_band_styled_rgba_and_stats_match_cpu() {
     let mean = stats.mean.expect("expected mean");
     assert!((mean - 127.5).abs() < 1e-3, "mean={mean}");
 }
+
+#[test]
+fn large_slab_rebases_different_plan_origins_before_narrowing() {
+    let band = make_f32_band(255, 2, |x, _| x as f32);
+    let blocks = [Some(&band)];
+    let tx = 263_173;
+    let base = tx * 255;
+    let src = BandSource::new(base + 255, 2, 255, 2, tx, 0, 1, 1, &blocks);
+    let (col, row, w, h) = stitch_band_source_geom(&src).unwrap();
+    assert_eq!((col, row, w, h), (base, 0, 255, 2));
+    let eligibility = |source: &BandSource<'_>| {
+        GpuEligibility::sources(std::slice::from_ref(source), GpuOp::FusedColormapBilinear)
+    };
+    assert_eq!(
+        eligibility(&src),
+        GpuEligibility::Fallback(GpuFallbackReason::PrecisionDomainExceeded)
+    );
+    for offset in [0, 1, 127] {
+        let origin = cogzilla_proj::PlanOrigin {
+            col: base as i32 + offset,
+            row: 1,
+        };
+        assert_eq!(
+            eligibility(&src.with_origin(origin)),
+            GpuEligibility::Eligible
+        );
+        let u = [-1.0, 0.0, 1.0];
+        let v = [-1.0, 0.0];
+        let plan = to_owned_plan(
+            BboxCoordSource::Separable { u: &u, v: &v },
+            local_base(col, origin.col),
+            local_base(row, origin.row),
+        );
+        let OwnedCoordPlan::Separable1D { u, v } = plan else {
+            panic!("expected separable plan");
+        };
+        let x = offset as f32;
+        assert_eq!(u, [x - 1.0, x, x + 1.0]);
+        assert_eq!(v, [0.0, 1.0]);
+    }
+}

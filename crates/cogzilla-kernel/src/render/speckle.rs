@@ -886,6 +886,7 @@ pub fn render_speckle_tile<const N: usize>(
     single_style: &SingleBandStyle,
     rgb_style: Option<&RgbStyle>,
 ) -> Result<Bytes, String> {
+    debug_assert!(srcs.iter().all(|src| src.origin() == plan.origin()));
     if srcs.is_empty() || srcs.iter().all(|s| s.all_nodata()) {
         let out_bands =
             if matches!(post, Some(SpectralExpr::SarRgb)) || (post.is_none() && srcs.len() >= 3) {

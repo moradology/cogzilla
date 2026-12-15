@@ -504,6 +504,8 @@ fn sample_kernel_widened_taps<T: WidenedFloat, const M: usize>(
     let mut wy = [T::ZERO; M];
     let (x0, nx) = widened_axis_taps(mode, u, sx, &mut wx);
     let (y0, ny) = widened_axis_taps(mode, v, sy, &mut wy);
+    let x0 = x0.saturating_add(T::origin(src).col);
+    let y0 = y0.saturating_add(T::origin(src).row);
     let (sum, wsum, wtot, in_wtot) = widened_accumulate(src, x0, &wx[..nx], y0, &wy[..ny]);
     widened_finish(mode, sum, wsum, wtot, in_wtot)
 }
@@ -583,7 +585,12 @@ const WIDE_GRID_MAX_PIXELS: usize = 4 << 20;
 const WIDE_GRID_MAX_PLANES: usize = 16;
 
 /// Source instance and the mutable parts of its sampling configuration.
-type PlaneKey = (u64, Option<u64>, Option<(u64, u64)>);
+type PlaneKey = (
+    u64,
+    cogzilla_proj::PlanOrigin,
+    Option<u64>,
+    Option<(u64, u64)>,
+);
 
 /// Separable source grid of a [`WidenedSampler`] with the planes computed on it so far.
 struct GridPlanes {
@@ -675,6 +682,7 @@ impl WidenedSampler {
         let g = unsafe { &mut *self.grid.as_ref()?.get() };
         let key = (
             src.grid_id,
+            src.origin(),
             src.nodata_override().map(f64::to_bits),
             src.scale_offset_f64()
                 .map(|(s, o)| (s.to_bits(), o.to_bits())),
@@ -750,7 +758,11 @@ impl WidenedSampler {
             }
             col
         };
-        let (x0, y0, ny) = (col.first, row.first, row.count as usize);
+        let (x0, y0, ny) = (
+            col.first.saturating_add(src.origin().col),
+            row.first.saturating_add(src.origin().row),
+            row.count as usize,
+        );
         let wy = &row.w[..ny];
         let block = if src.nodata_override().is_none() && src.scale_offset().is_none() {
             src.rect_in_block(x0, y0, self.width as u32, ny as u32)
@@ -828,15 +840,18 @@ impl WideScratch {
         seg_w: usize,
         need_inbounds: bool,
     ) -> bool {
-        for (mask, coords, taps, size) in [
-            (&mut self.col_ok, us, tbl.cols, src.ifd_w()),
-            (&mut self.row_ok, vs, tbl.rows, src.ifd_h()),
+        for (mask, coords, taps, size, horizontal) in [
+            (&mut self.col_ok, us, tbl.cols, src.ifd_w(), true),
+            (&mut self.row_ok, vs, tbl.rows, src.ifd_h(), false),
         ] {
             mask.clear();
             mask.extend(coords.iter().enumerate().map(|(k, &coord)| {
                 let (start, weights) = taps.taps(k);
-                BandSource::axis_contains_sample(coord, size)
-                    && (!need_inbounds || (start >= 0 && start + weights.len() as i32 <= size))
+                (if horizontal {
+                    src.contains_x(coord)
+                } else {
+                    src.contains_y(coord)
+                }) && (!need_inbounds || (start >= 0 && start + weights.len() as i32 <= size))
             }));
         }
         // Fixed-width dots may read past the segment into this zero-weight tail.
@@ -904,7 +919,13 @@ pub(super) struct AxisTapTable {
 }
 
 impl AxisTapTable {
-    pub(super) fn build(mode: ResampleMode, coords: &[f32], scale: f32, lim: i32) -> Self {
+    pub(super) fn build(
+        mode: ResampleMode,
+        coords: &[f32],
+        scale: f32,
+        lim: i32,
+        org: i32,
+    ) -> Self {
         let s = widened_scale(mode, scale);
         let bound = ((2.0 * conv_kernel_radius(mode) * s).ceil() as usize + 1).min(WIDE_MAX_TAPS);
         let mut start = Vec::with_capacity(coords.len());
@@ -913,17 +934,18 @@ impl AxisTapTable {
         let mut tmp = [0.0f32; WIDE_MAX_TAPS];
         let mut most = 0usize;
         for (k, &c) in coords.iter().enumerate() {
-            let (st, n) = if BandSource::axis_contains_sample(c, lim) {
-                widened_axis_taps(mode, c, s, &mut tmp[..bound])
-            } else {
-                (0, 0)
-            };
+            let (st, n) =
+                if BandSource::axis_contains_sample_f64(f64::from(c) + f64::from(org), lim) {
+                    widened_axis_taps(mode, c, s, &mut tmp[..bound])
+                } else {
+                    (0, 0)
+                };
             let sum: f32 = tmp[..n].iter().sum();
             let inv = if sum.abs() > 1e-12 { 1.0 / sum } else { 0.0 };
             for i in 0..n {
                 packed[k * bound + i] = tmp[i] * inv;
             }
-            start.push(st);
+            start.push(st.saturating_add(org));
             count.push(n as u32);
             most = most.max(n);
         }
@@ -996,6 +1018,7 @@ pub fn widened_plane<const N: usize>(
     scale_x: f32,
     scale_y: f32,
 ) -> Vec<f32> {
+    debug_assert_eq!(src.origin(), plan.origin());
     if let CoordPlan::Separable1D { u, v, .. } = plan {
         return widened_plane_separable(&u[..], &v[..], src, mode, scale_x, scale_y);
     }
@@ -1390,8 +1413,8 @@ pub fn widened_plane_separable(
     scale_x: f32,
     scale_y: f32,
 ) -> Vec<f32> {
-    let cols = AxisTapTable::build(mode, us, scale_x, src.ifd_w());
-    let rows = AxisTapTable::build(mode, vs, scale_y, src.ifd_h());
+    let cols = AxisTapTable::build(mode, us, scale_x, src.ifd_w(), src.origin().col);
+    let rows = AxisTapTable::build(mode, vs, scale_y, src.ifd_h(), src.origin().row);
     widened_plane_separable_with_tables(us, vs, src, mode, scale_x, scale_y, &cols, &rows)
 }
 

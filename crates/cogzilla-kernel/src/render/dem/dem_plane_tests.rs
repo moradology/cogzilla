@@ -289,6 +289,7 @@ fn terrain_plane_alpha_and_nodata() {
     let bands_ref = [Some(&band)];
     let src = crate::BandSource::new(2, 2, 2, 2, 0, 0, 1, 1, &bands_ref);
     let plan = crate::CoordPlan::<2>::Separable1D {
+        origin: Default::default(),
         u: Box::new([0.0, 1.0]),
         v: Box::new([0.0, 1.0]),
         src_min_col: 0,

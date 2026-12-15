@@ -607,6 +607,7 @@ fn two_band_speckle_rejects_visual_formats_but_keeps_raw() {
     let s0 = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &r0);
     let s1 = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &r1);
     let plan = CoordPlan::<N>::Separable1D {
+        origin: Default::default(),
         u: Box::new(std::array::from_fn(|i| i as f32 + 0.5)),
         v: Box::new(std::array::from_fn(|i| i as f32 + 0.5)),
         src_min_col: 0,

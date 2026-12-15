@@ -14,15 +14,19 @@
 use cogzilla_proj::{Affine2D, CoordPlan, CrsModel, TileCoord, tile_bounds_3857};
 
 /// Evaluate `(u, v)` from a `CoordPlan<256>` at output pixel `(px, py)` identically to `render.rs`.
-fn eval_plan_uv(plan: &CoordPlan<256>, px: usize, py: usize) -> (f32, f32) {
-    match plan {
+fn eval_plan_uv(plan: &CoordPlan<256>, px: usize, py: usize) -> (f64, f64) {
+    let (u, v) = match plan {
         CoordPlan::Separable1D { u, v, .. } => (u[px], v[py]),
         CoordPlan::Exact2D { u, v, .. } => {
             let idx = py * 256 + px;
             (u[idx], v[idx])
         }
         CoordPlan::Grid2D(grid) => grid.eval_uv(px, py),
-    }
+    };
+    (
+        f64::from(u) + f64::from(plan.origin().col),
+        f64::from(v) + f64::from(plan.origin().row),
+    )
 }
 
 /// Independent per-pixel-center oracle checking every unambiguous valid AND invalid pixel.
@@ -40,8 +44,8 @@ fn verify_plan_against_exact_centers(
     let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let step_x = (max_x - min_x) / 256.0;
     let step_y = (max_y - min_y) / 256.0;
-    let max_u_in = ifd_w as f32 - 0.5;
-    let max_v_in = ifd_h as f32 - 0.5;
+    let max_u_in = ifd_w as f64 - 0.5;
+    let max_v_in = ifd_h as f64 - 0.5;
     let margin = 0.08_f64; // unambiguous interior/exterior margin (in source pixels)
 
     let (b_min_c, b_max_c, b_min_r, b_max_r) = plan.src_pixel_bounds();
@@ -90,8 +94,8 @@ fn verify_plan_against_exact_centers(
                     plan_in,
                     "{label}: valid pixel ({px},{py}) erased by plan! ref=({ref_u:.3},{ref_v:.3}) plan=({pu:.3},{pv:.3})"
                 );
-                let du = (pu as f64 - ref_u).abs() as f32;
-                let dv = (pv as f64 - ref_v).abs() as f32;
+                let du = (pu - ref_u).abs() as f32;
+                let dv = (pv - ref_v).abs() as f32;
                 assert!(
                     du <= uv_tol && dv <= uv_tol,
                     "{label}: coord error at ({px},{py}): ref=({ref_u:.3},{ref_v:.3}) plan=({pu:.3},{pv:.3}) err=({du:.3},{dv:.3}) > {uv_tol}"
@@ -297,4 +301,68 @@ fn proj_exact2d_polar_antimeridian_and_south_pole_partial_footprints() {
         valid_s > 500 && invalid_s > 500,
         "EPSG:3031 tile must have both valid ({valid_s}) and invalid ({invalid_s}) pixels"
     );
+}
+
+#[test]
+fn large_grid_and_polynomial_plans_match_absolute_f64_pixels() {
+    let tile = TileCoord::new(18, 196608, 131072);
+    let [left, bottom, right, top] = tile_bounds_3857(tile).to_array();
+    let dx = (right - left) / 256.0;
+    let dy = (top - bottom) / 256.0;
+    let base = 50_331_648.0;
+    let affine = Affine2D {
+        a: 1.0 / dx,
+        b: 0.125 / dy,
+        c: base - left / dx,
+        d: 0.0,
+        e: -1.0 / dy,
+        f: top / dy,
+    };
+    let crs = CrsModel::WEB_MERCATOR;
+    let grid = CoordPlan::<256>::build(&crs, &affine, None, 1 << 26, 256, tile).unwrap();
+    assert!(matches!(grid, CoordPlan::Grid2D(_)));
+    verify_plan_against_exact_centers(
+        "large rotated affine",
+        &crs,
+        &affine,
+        1 << 26,
+        256,
+        tile,
+        &grid,
+        1e-3,
+    );
+
+    let mut points = Vec::new();
+    for x in [0.0, 128.0, 256.0] {
+        for y in [0.0, 128.0, 256.0] {
+            points.extend([
+                base + x + y * y / 4096.0,
+                y,
+                0.0,
+                left + x * dx,
+                top - y * dy,
+                0.0,
+            ]);
+        }
+    }
+    let fit = cogzilla_proj::fit_gcps(&points, false).unwrap();
+    let poly = fit.poly().unwrap();
+    let plan = CoordPlan::<256>::build(
+        &crs,
+        &fit.affine().invert().unwrap(),
+        Some(poly),
+        1 << 26,
+        256,
+        tile,
+    )
+    .unwrap();
+    assert!(matches!(plan, CoordPlan::Exact2D { .. }));
+    for y in 0..256 {
+        for x in 0..256 {
+            let (u, v) = eval_plan_uv(&plan, x, y);
+            let row = y as f64 + 0.5;
+            assert!((u - (base + x as f64 + row * row / 4096.0)).abs() < 1e-3);
+            assert!((v - y as f64).abs() < 1e-3);
+        }
+    }
 }

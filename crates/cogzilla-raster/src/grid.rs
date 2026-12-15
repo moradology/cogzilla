@@ -145,9 +145,16 @@ pub fn grid_uv_bounds(u: &Knots, v: &Knots, w: usize, h: usize) -> (f32, f32, f3
 
 /// True if at least one sampled centre lies in [-0.5, hi_u] × [-0.5, hi_v].
 /// Reject disjoint segments before scanning their interior pixels.
-pub fn grid_touches_raster(u: &Knots, v: &Knots, w: usize, h: usize, hi_u: f32, hi_v: f32) -> bool {
+pub fn grid_touches_raster(
+    u: &Knots,
+    v: &Knots,
+    w: usize,
+    h: usize,
+    [lo_u, hi_u]: [f32; 2],
+    [lo_v, hi_v]: [f32; 2],
+) -> bool {
     let (spans, count) = spans(w);
-    let inside = |(x, y): (f32, f32)| x >= -0.5 && x <= hi_u && y >= -0.5 && y <= hi_v;
+    let inside = |(x, y): (f32, f32)| x >= lo_u && x <= hi_u && y >= lo_v && y <= hi_v;
     for py in 0..h {
         let y = grid_axis(py, h);
         for span in &spans[..count] {
@@ -157,9 +164,9 @@ pub fn grid_touches_raster(u: &Knots, v: &Knots, w: usize, h: usize, hi_u: f32, 
             if inside(a) || inside(b) {
                 return true;
             }
-            if a.0.max(b.0) < -0.5
+            if a.0.max(b.0) < lo_u
                 || a.0.min(b.0) > hi_u
-                || a.1.max(b.1) < -0.5
+                || a.1.max(b.1) < lo_v
                 || a.1.min(b.1) > hi_v
             {
                 continue;

@@ -211,6 +211,7 @@ fn tile_fetch_range_for_plan_pads_large_footprint() {
         v[i] = 260.0 + (i as f32) * 16.0;
     }
     let plan = CoordPlan::Separable1D {
+        origin: Default::default(),
         u: Box::new(u),
         v: Box::new(v),
         src_min_col: 260,
@@ -239,6 +240,7 @@ fn tile_fetch_range_for_plan_pads_large_footprint() {
         v2[i] = 265.0 + (i as f32) * 2.0;
     }
     let plan2 = CoordPlan::Separable1D {
+        origin: Default::default(),
         u: Box::new(u2),
         v: Box::new(v2),
         src_min_col: 265,

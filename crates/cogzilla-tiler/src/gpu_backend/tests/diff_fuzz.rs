@@ -1055,6 +1055,7 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
         let u_arr: Box<[f32; DEM_N]> = u_vec.clone().into_boxed_slice().try_into().unwrap();
         let v_arr: Box<[f32; DEM_N]> = v_vec.clone().into_boxed_slice().try_into().unwrap();
         let plan = CoordPlan::<DEM_N>::Separable1D {
+            origin: Default::default(),
             u: u_arr,
             v: v_arr,
             src_min_col: 0,
@@ -1215,6 +1216,7 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
         let u_arr: Box<[f32; DEM_N]> = u_vec.clone().into_boxed_slice().try_into().unwrap();
         let v_arr: Box<[f32; DEM_N]> = v_vec.clone().into_boxed_slice().try_into().unwrap();
         let plan = CoordPlan::<DEM_N>::Separable1D {
+            origin: Default::default(),
             u: u_arr,
             v: v_arr,
             src_min_col: 0,

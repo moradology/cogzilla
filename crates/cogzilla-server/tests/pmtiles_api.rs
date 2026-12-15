@@ -689,6 +689,7 @@ async fn pmtiles_terrain_3x3_halo_seamless_algorithms_and_point_query() {
             let u: [f32; 256] = std::array::from_fn(|i| (qx * 256 + i as u32) as f32);
             let v: [f32; 256] = std::array::from_fn(|i| (qy * 256 + i as u32) as f32);
             let plan = CoordPlan::<256>::Separable1D {
+                origin: Default::default(),
                 u: Box::new(u),
                 v: Box::new(v),
                 src_min_col: (qx * 256) as i32,

@@ -8,9 +8,61 @@ use crate::tiles::from_3857;
 use crate::{CrsModel, Projection};
 use crate::{TileCoord, mercator_to_lonlat_deg, mercator_to_lonlat_rad, tile_bounds_3857};
 
+/// Absolute raster pixel represented by local coordinates (0, 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PlanOrigin {
+    pub col: i32,
+    pub row: i32,
+}
+
+fn pick_origin(min: f64, dim: u32) -> i32 {
+    let value = min.floor().clamp(0.0, dim.saturating_sub(1) as f64);
+    if min.is_finite() && value <= i32::MAX as f64 {
+        value as i32
+    } else {
+        0
+    }
+}
+
+impl PlanOrigin {
+    fn local(self, (u, v): (f64, f64)) -> (f32, f32) {
+        ((u - self.col as f64) as f32, (v - self.row as f64) as f32)
+    }
+
+    // The estimate only sets the precision centre. Interior samples may be negative.
+    fn estimate<const N: usize>(
+        w: u32,
+        h: u32,
+        project: &impl Fn(usize, usize) -> (f64, f64),
+    ) -> Self {
+        let Some(end) = N.checked_sub(1) else {
+            return Self::default();
+        };
+        let (mut x, mut y) = (f64::INFINITY, f64::INFINITY);
+        for (i, j) in [(0, 0), (end, 0), (0, end), (end, end), (N / 2, N / 2)] {
+            let (u, v) = project(i, j);
+            if u.is_finite() && v.is_finite() {
+                x = x.min(u);
+                y = y.min(v);
+            }
+        }
+        Self {
+            col: pick_origin(x, w),
+            row: pick_origin(y, h),
+        }
+    }
+
+    fn limits(self, w: f64, h: f64) -> [f32; 4] {
+        let (x, y) = (self.col as f64, self.row as f64);
+        [-x as f32, (w - x) as f32, -y as f32, (h - y) as f32]
+    }
+}
+
 /// Configuration for adaptive quadtree coordinate-grid filling ([`fill_cell`] / [`fill_adaptive_grid`]).
 #[derive(Debug, Clone, Copy)]
 pub struct AdaptiveGridConfig {
+    /// Absolute source pixel at local (0, 0).
+    pub origin: PlanOrigin,
     /// Total buffer width in pixels (`out_w + 2 * halo`).
     pub grid_w: usize,
     /// Total buffer height in pixels (`out_h + 2 * halo`).
@@ -21,10 +73,10 @@ pub struct AdaptiveGridConfig {
     pub out_w: usize,
     /// Interior output height (`grid_h - 2 * halo`).
     pub out_h: usize,
-    /// Source raster width (`ifd_w as f32`).
-    pub src_w: f32,
-    /// Source raster height (`ifd_h as f32`).
-    pub src_h: f32,
+    /// Absolute source raster width.
+    pub src_w: f64,
+    /// Absolute source raster height.
+    pub src_h: f64,
     /// Probe `(1/4, 1/4)` and `(3/4, 3/4)` quarter-points on cells `>= 8×8` (for steep DEM relief).
     pub check_subcell: bool,
     /// Refuse bilinear fill when corner span exceeds `0.35 * max(src_dim, 4.0)` (branch-cut guard).
@@ -55,8 +107,8 @@ impl Default for AdaptiveGridBounds {
 
 impl AdaptiveGridBounds {
     #[inline(always)]
-    fn record(&mut self, uu: f32, vv: f32, fw: f32, fh: f32, in_interior: bool) {
-        if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
+    fn record(&mut self, uu: f32, vv: f32, [left, fw, top, fh]: [f32; 4], in_interior: bool) {
+        if uu >= left - 1.0 && uu <= fw && vv >= top - 1.0 && vv <= fh {
             if in_interior {
                 self.any_in = true;
             }
@@ -73,11 +125,6 @@ fn wrap_rad_pi(d: f64) -> f64 {
     (d + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
 }
 
-#[inline]
-fn bilinear_high_tap_i64(max_coord: f32) -> i64 {
-    (max_coord.floor() as i64).saturating_add(1)
-}
-
 /// Clamp a source `u/v` extent to the raster's pixel window, padded by one pixel on the
 /// high side for bilinear taps. Returns `(min_col, max_col, min_row, max_row)`, or `None`
 /// when the clamped window is empty or exceeds `i32::MAX`.
@@ -91,6 +138,46 @@ pub fn checked_src_bounds(
     ifd_w: u32,
     ifd_h: u32,
 ) -> Option<(i32, i32, i32, i32)> {
+    checked_src_bounds_at(
+        PlanOrigin::default(),
+        min_u,
+        max_u,
+        min_v,
+        max_v,
+        ifd_w,
+        ifd_h,
+    )
+}
+
+fn checked_src_bounds_at(
+    origin: PlanOrigin,
+    min_u: f32,
+    max_u: f32,
+    min_v: f32,
+    max_v: f32,
+    ifd_w: u32,
+    ifd_h: u32,
+) -> Option<(i32, i32, i32, i32)> {
+    absolute_bounds(
+        origin,
+        min_u.into(),
+        max_u.into(),
+        min_v.into(),
+        max_v.into(),
+        ifd_w,
+        ifd_h,
+    )
+}
+
+fn absolute_bounds(
+    origin: PlanOrigin,
+    min_u: f64,
+    max_u: f64,
+    min_v: f64,
+    max_v: f64,
+    ifd_w: u32,
+    ifd_h: u32,
+) -> Option<(i32, i32, i32, i32)> {
     if ifd_w == 0
         || ifd_h == 0
         || !min_u.is_finite()
@@ -100,10 +187,16 @@ pub fn checked_src_bounds(
     {
         return None;
     }
-    let c0 = (min_u.floor() as i64).max(0);
-    let c1 = bilinear_high_tap_i64(max_u).min(i64::from(ifd_w) - 1);
-    let r0 = (min_v.floor() as i64).max(0);
-    let r1 = bilinear_high_tap_i64(max_v).min(i64::from(ifd_h) - 1);
+    let absolute =
+        |value: f64, offset: i32| (value.floor() as i64).saturating_add(i64::from(offset));
+    let c0 = absolute(min_u, origin.col).max(0);
+    let c1 = absolute(max_u, origin.col)
+        .saturating_add(1)
+        .min(i64::from(ifd_w) - 1);
+    let r0 = absolute(min_v, origin.row).max(0);
+    let r1 = absolute(max_v, origin.row)
+        .saturating_add(1)
+        .min(i64::from(ifd_h) - 1);
     if c0 > c1 || r0 > r1 {
         return None;
     }
@@ -133,25 +226,37 @@ pub fn src_window_all_in_bounds(
         min_v,
         max_v,
     }
-    .window(FilterFootprint::Bilinear, ifd_w, ifd_h)
+    .window(
+        PlanOrigin::default(),
+        FilterFootprint::Bilinear,
+        ifd_w,
+        ifd_h,
+    )
     .is_some()
 }
 
 #[inline(always)]
 fn fill_axis<const N: usize>(
-    mut eval: impl FnMut(usize) -> f64,
+    dim: u32,
+    eval: impl Fn(usize) -> f64,
     scale: f64,
     offset: f64,
-) -> (Box<[f32; N]>, f32, f32) {
+) -> (Box<[f32; N]>, f64, f64, i32) {
+    let at = |i| scale * eval(i) + offset - 0.5;
+    let org = if N == 0 {
+        0
+    } else {
+        pick_origin(at(0).min(at(N - 1)), dim)
+    };
     let mut out = Box::new([0.0f32; N]);
-    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for i in 0..N {
-        let val = (scale * eval(i) + offset - 0.5) as f32;
-        out[i] = val;
+        let val = at(i);
+        out[i] = (val - org as f64) as f32;
         lo = lo.min(val);
         hi = hi.max(val);
     }
-    (out, lo, hi)
+    (out, lo, hi, org)
 }
 
 /// Inclusive cell rectangle `[x0..=x1, y0..=y1]` and its 4 pre-projected corners `(c00, c10, c01, c11)`.
@@ -211,8 +316,8 @@ pub fn fill_cell<F, G>(
         c01,
         c11,
     } = cell;
-    let fw = cfg.src_w;
-    let fh = cfg.src_h;
+    let limits @ [left, fw, top, fh] = cfg.origin.limits(cfg.src_w, cfg.src_h);
+
     let interior_x0 = cfg.halo;
     let interior_x1 = cfg.halo + cfg.out_w;
     let interior_y0 = cfg.halo;
@@ -234,8 +339,7 @@ pub fn fill_cell<F, G>(
                 bounds.record(
                     uu,
                     vv,
-                    fw,
-                    fh,
+                    limits,
                     row_in_interior && px >= interior_x0 && px < interior_x1,
                 );
             }
@@ -298,9 +402,9 @@ pub fn fill_cell<F, G>(
             });
             let margin = 2.0 + err * 2.0;
             let pts = [c00, c10, c01, c11, cm, ct, cb, cl, cr];
-            let all_outside = pts.iter().all(|p| p.0 < -margin)
+            let all_outside = pts.iter().all(|p| p.0 < left - margin)
                 || pts.iter().all(|p| p.0 > fw + margin)
-                || pts.iter().all(|p| p.1 < -margin)
+                || pts.iter().all(|p| p.1 < top - margin)
                 || pts.iter().all(|p| p.1 > fh + margin);
             if all_outside && err < 4.0 {
                 return;
@@ -313,7 +417,8 @@ pub fn fill_cell<F, G>(
                 let u_max = c00.0.max(c10.0).max(c01.0).max(c11.0);
                 let v_min = c00.1.min(c10.1).min(c01.1).min(c11.1);
                 let v_max = c00.1.max(c10.1).max(c01.1).max(c11.1);
-                (u_max - u_min) <= 0.35 * fw.max(4.0) && (v_max - v_min) <= 0.35 * fh.max(4.0)
+                (u_max - u_min) <= 0.35 * (cfg.src_w as f32).max(4.0)
+                    && (v_max - v_min) <= 0.35 * (cfg.src_h as f32).max(4.0)
             };
 
             if jump_ok && err <= 0.05 {
@@ -345,8 +450,10 @@ pub fn fill_cell<F, G>(
                     let c_max_u = c00.0.max(c10.0).max(c01.0).max(c11.0);
                     let c_min_v = c00.1.min(c10.1).min(c01.1).min(c11.1);
                     let c_max_v = c00.1.max(c10.1).max(c01.1).max(c11.1);
-                    let all_in_src =
-                        c_min_u >= -1.0 && c_max_u <= fw && c_min_v >= -1.0 && c_max_v <= fh;
+                    let all_in_src = c_min_u >= left - 1.0
+                        && c_max_u <= fw
+                        && c_min_v >= top - 1.0
+                        && c_max_v <= fh;
 
                     if all_in_src {
                         bounds.min_u = bounds.min_u.min(c_min_u);
@@ -404,8 +511,7 @@ pub fn fill_cell<F, G>(
                                 bounds.record(
                                     uu,
                                     vv,
-                                    fw,
-                                    fh,
+                                    limits,
                                     row_in_interior && px >= interior_x0 && px < interior_x1,
                                 );
                             }
@@ -640,12 +746,13 @@ pub fn grid2d_has_seam_or_curvature(
 }
 
 /// Precomputed coordinate mapping from output XYZ tile pixels -> source IFD pixel-center space
-/// `(u = col - 0.5, v = row - 0.5)` so `(0.0, 0.0)` samples 100% of source pixel `(0, 0)`.
+/// relative to [Self::origin]. Source windows and tile ranges are absolute.
 #[allow(clippy::large_enum_variant)] // Grid2D keeps 17x17 f32 control grids stack-inline on the tile hot path
 pub enum CoordPlan<const N: usize> {
     /// Separable 1D mapping (`EPSG:3857` and `EPSG:4326` with axis-aligned GeoTransform).
     /// Vertical weight and source row pointers are invariant across every output scanline!
     Separable1D {
+        origin: PlanOrigin,
         u: Box<[f32; N]>,
         v: Box<[f32; N]>,
         src_min_col: i32,
@@ -659,6 +766,7 @@ pub enum CoordPlan<const N: usize> {
     /// Exact per-pixel closed-form coordinates for low-zoom (z <= 8) projected tiles where
     /// wide tile spans (~100s–1000s km) exceed linear grid curvature or cross projection boundaries.
     Exact2D {
+        origin: PlanOrigin,
         u: Box<[f32]>,
         v: Box<[f32]>,
         src_min_col: i32,
@@ -712,10 +820,10 @@ impl<const N: usize> CoordPlan<N> {
             let mx = min_x + (px as f64 + 0.5) * step_x;
             let (sx, sy) = from_3857(crs, mx, my);
             if !sx.is_finite() || !sy.is_finite() {
-                return (f32::NAN, f32::NAN);
+                return (f64::NAN, f64::NAN);
             }
             let (col, row) = poly.crs_to_pixel(domain.wrap(sx), sy);
-            ((col - 0.5) as f32, (row - 0.5) as f32)
+            (col - 0.5, row - 0.5)
         })
     }
 
@@ -766,90 +874,113 @@ impl<const N: usize> CoordPlan<N> {
         {
             let mx_at = |px: usize| min_x + (px as f64 + 0.5) * step_x;
             let my_at = |py: usize| max_y - (py as f64 + 0.5) * step_y;
-            let (u, min_u, max_u, v, min_v, max_v) = match crs.projection() {
+            let (u, min_u, max_u, v, min_v, max_v, col, row) = match crs.projection() {
                 Projection::WebMercator => {
-                    let (u, lo_u, hi_u) = fill_axis::<N>(mx_at, crs_to_pixel.a, crs_to_pixel.c);
-                    let (v, lo_v, hi_v) = fill_axis::<N>(my_at, crs_to_pixel.e, crs_to_pixel.f);
-                    (u, lo_u, hi_u, v, lo_v, hi_v)
+                    let (u, lo_u, hi_u, col) =
+                        fill_axis::<N>(ifd_w, mx_at, crs_to_pixel.a, crs_to_pixel.c);
+                    let (v, lo_v, hi_v, row) =
+                        fill_axis::<N>(ifd_h, my_at, crs_to_pixel.e, crs_to_pixel.f);
+                    (u, lo_u, hi_u, v, lo_v, hi_v, col, row)
                 }
                 Projection::WorldMercator => {
-                    let (u, lo_u, hi_u) = fill_axis::<N>(mx_at, crs_to_pixel.a, crs_to_pixel.c);
-                    let (v, lo_v, hi_v) = fill_axis::<N>(
+                    let (u, lo_u, hi_u, col) =
+                        fill_axis::<N>(ifd_w, mx_at, crs_to_pixel.a, crs_to_pixel.c);
+                    let (v, lo_v, hi_v, row) = fill_axis::<N>(
+                        ifd_h,
                         |py| from_3857(crs, 0.0, my_at(py)).1,
                         crs_to_pixel.e,
                         crs_to_pixel.f,
                     );
-                    (u, lo_u, hi_u, v, lo_v, hi_v)
+                    (u, lo_u, hi_u, v, lo_v, hi_v, col, row)
                 }
                 Projection::Geographic => {
                     let lon_domain = crs.lon_domain_from_crs_to_pixel(crs_to_pixel, ifd_w);
-                    let (u, lo_u, hi_u) = fill_axis::<N>(
+                    let (u, lo_u, hi_u, col) = fill_axis::<N>(
+                        ifd_w,
                         |px| lon_domain.wrap(mercator_to_lonlat_deg(mx_at(px), 0.0).0),
                         crs_to_pixel.a,
                         crs_to_pixel.c,
                     );
-                    let (v, lo_v, hi_v) = fill_axis::<N>(
+                    let (v, lo_v, hi_v, row) = fill_axis::<N>(
+                        ifd_h,
                         |py| mercator_to_lonlat_deg(0.0, my_at(py)).1,
                         crs_to_pixel.e,
                         crs_to_pixel.f,
                     );
-                    (u, lo_u, hi_u, v, lo_v, hi_v)
+                    (u, lo_u, hi_u, v, lo_v, hi_v, col, row)
                 }
                 Projection::CylindricalEqualArea(cea) => {
-                    let (u, lo_u, hi_u) = fill_axis::<N>(
+                    let (u, lo_u, hi_u, col) = fill_axis::<N>(
+                        ifd_w,
                         |px| cea.forward_x(mercator_to_lonlat_rad(mx_at(px), 0.0).0),
                         crs_to_pixel.a,
                         crs_to_pixel.c,
                     );
-                    let (v, lo_v, hi_v) = fill_axis::<N>(
+                    let (v, lo_v, hi_v, row) = fill_axis::<N>(
+                        ifd_h,
                         |py| cea.forward_y(mercator_to_lonlat_rad(0.0, my_at(py)).1),
                         crs_to_pixel.e,
                         crs_to_pixel.f,
                     );
-                    (u, lo_u, hi_u, v, lo_v, hi_v)
+                    (u, lo_u, hi_u, v, lo_v, hi_v, col, row)
                 }
                 Projection::Equirectangular(eqc) => {
-                    let (u, lo_u, hi_u) = fill_axis::<N>(
+                    let (u, lo_u, hi_u, col) = fill_axis::<N>(
+                        ifd_w,
                         |px| eqc.forward_x(mercator_to_lonlat_rad(mx_at(px), 0.0).0),
                         crs_to_pixel.a,
                         crs_to_pixel.c,
                     );
-                    let (v, lo_v, hi_v) = fill_axis::<N>(
+                    let (v, lo_v, hi_v, row) = fill_axis::<N>(
+                        ifd_h,
                         |py| eqc.forward_y(mercator_to_lonlat_rad(0.0, my_at(py)).1),
                         crs_to_pixel.e,
                         crs_to_pixel.f,
                     );
-                    (u, lo_u, hi_u, v, lo_v, hi_v)
+                    (u, lo_u, hi_u, v, lo_v, hi_v, col, row)
                 }
                 Projection::Mercator(merc) => {
-                    let (u, lo_u, hi_u) = fill_axis::<N>(
+                    let (u, lo_u, hi_u, col) = fill_axis::<N>(
+                        ifd_w,
                         |px| merc.forward_x(mercator_to_lonlat_rad(mx_at(px), 0.0).0),
                         crs_to_pixel.a,
                         crs_to_pixel.c,
                     );
-                    let (v, lo_v, hi_v) = fill_axis::<N>(
+                    let (v, lo_v, hi_v, row) = fill_axis::<N>(
+                        ifd_h,
                         |py| merc.forward_y(mercator_to_lonlat_rad(0.0, my_at(py)).1),
                         crs_to_pixel.e,
                         crs_to_pixel.f,
                     );
-                    (u, lo_u, hi_u, v, lo_v, hi_v)
+                    (u, lo_u, hi_u, v, lo_v, hi_v, col, row)
                 }
                 _ => unreachable!(),
             };
 
             if max_u < -0.5
-                || min_u > (ifd_w as f32 - 0.5)
+                || min_u > (ifd_w as f64 - 0.5)
                 || max_v < -0.5
-                || min_v > (ifd_h as f32 - 0.5)
+                || min_v > (ifd_h as f64 - 0.5)
             {
                 return None;
             }
-            let (src_min_col, src_max_col, src_min_row, src_max_row) =
-                checked_src_bounds(min_u, max_u, min_v, max_v, ifd_w, ifd_h)?;
+            let (src_min_col, src_max_col, src_min_row, src_max_row) = absolute_bounds(
+                PlanOrigin::default(),
+                min_u,
+                max_u,
+                min_v,
+                max_v,
+                ifd_w,
+                ifd_h,
+            )?;
 
-            let all_in_bounds = src_window_all_in_bounds(min_u, max_u, min_v, max_v, ifd_w, ifd_h);
+            let all_in_bounds = min_u >= 0.0
+                && min_v >= 0.0
+                && max_u.floor() + 1.0 < ifd_w as f64
+                && max_v.floor() + 1.0 < ifd_h as f64;
 
             Some(Self::Separable1D {
+                origin: PlanOrigin { col, row },
                 u,
                 v,
                 src_min_col,
@@ -903,16 +1034,16 @@ impl<const N: usize> CoordPlan<N> {
                 _ => false,
             };
             let lon_domain = crs.lon_domain_from_crs_to_pixel(crs_to_pixel, ifd_w);
-            let eval_px_uv = |px_f: f64, py_f: f64| -> (f32, f32) {
+            let eval_px_uv = |px_f: f64, py_f: f64| -> (f64, f64) {
                 let mx = min_x + (px_f + 0.5) * step_x;
                 let my = max_y - (py_f + 0.5) * step_y;
                 let (sx, sy) = from_3857(crs, mx, my);
                 let sx = lon_domain.wrap(sx);
                 if !sx.is_finite() || !sy.is_finite() {
-                    return (f32::NAN, f32::NAN);
+                    return (f64::NAN, f64::NAN);
                 }
                 let (col, row) = crs_to_pixel.forward(sx, sy);
-                ((col - 0.5) as f32, (row - 0.5) as f32)
+                (col - 0.5, row - 0.5)
             };
             // Error-bounded `Grid2D` promotion: try the compact 17x17 bilinear control grid
             // starting at `z >= 2` (not only `z > 8`), verifying `<= 0.05 px` midpoint accuracy
@@ -923,7 +1054,7 @@ impl<const N: usize> CoordPlan<N> {
                 && !straddles_branch_cut
                 && !near_singularity;
             if try_grid_2d
-                && let Some(grid) = ControlGrid::try_build(N, N, ifd_w, ifd_h, eval_px_uv)
+                && let Some(grid) = ControlGrid::build(None, N, N, ifd_w, ifd_h, eval_px_uv)
             {
                 let (grid_u, grid_v) = grid.knots();
                 let mut accurate = true;
@@ -955,8 +1086,8 @@ impl<const N: usize> CoordPlan<N> {
                 // across all 4 corners are already rejected by `grid2d_has_seam_or_curvature` above.
                 if accurate && tile.z() <= 8 {
                     let cell_px = N as f64 / (GRID_DIM - 1) as f64;
-                    let fw = ifd_w as f32;
-                    let fh = ifd_h as f32;
+                    let [left, fw, top, fh] = grid.origin.limits(ifd_w.into(), ifd_h.into());
+
                     'low_z_check: for gy_i in 0..(GRID_DIM - 1) {
                         for gx_i in 0..(GRID_DIM - 1) {
                             let i00 = gy_i * GRID_DIM + gx_i;
@@ -972,9 +1103,9 @@ impl<const N: usize> CoordPlan<N> {
                             let cu_max = u00.max(u10).max(u01).max(u11);
                             let cv_min = v00.min(v10).min(v01).min(v11);
                             let cv_max = v00.max(v10).max(v01).max(v11);
-                            if cu_max < -4.0
+                            if cu_max < left - 4.0
                                 || cu_min > fw + 4.0
-                                || cv_max < -4.0
+                                || cv_max < top - 4.0
                                 || cv_min > fh + 4.0
                             {
                                 continue;
@@ -983,10 +1114,10 @@ impl<const N: usize> CoordPlan<N> {
                                 let (bi_u, bi_v) = cogzilla_raster::grid::eval_grid_cell(
                                     grid_u, grid_v, gx_i, gy_i, fx, fy,
                                 );
-                                let (ex_u, ex_v) = eval_px_uv(
+                                let (ex_u, ex_v) = grid.origin.local(eval_px_uv(
                                     (gx_i as f64 + fx) * cell_px,
                                     (gy_i as f64 + fy) * cell_px,
-                                );
+                                ));
                                 ex_u.is_finite()
                                     && ex_v.is_finite()
                                     && (ex_u - bi_u).abs() <= 0.045
@@ -1090,28 +1221,30 @@ impl<const N: usize> CoordPlan<N> {
             let h = dem
                 .and_then(|d| d.sample_lonlat(lon, lat))
                 .unwrap_or(rpc_height);
-            let (u, v) = rpc.forward_to_ifd_uv(lon, lat, h, scale_x, scale_y);
-            (u as f32, v as f32)
+            rpc.forward_to_ifd_uv(lon, lat, h, scale_x, scale_y)
         })
     }
 
     fn build_exact_2d(
         ifd_w: u32,
         ifd_h: u32,
-        project: impl Fn(usize, usize) -> (f32, f32),
+        project: impl Fn(usize, usize) -> (f64, f64),
     ) -> Option<Self> {
+        let origin = PlanOrigin::estimate::<N>(ifd_w, ifd_h, &project);
+        let limits = origin.limits(ifd_w.into(), ifd_h.into());
         let mut u = Vec::with_capacity(N * N);
         let mut v = Vec::with_capacity(N * N);
         let mut bounds = AdaptiveGridBounds::default();
         for py in 0..N {
             for px in 0..N {
-                let (uu, vv) = project(px, py);
+                let (uu, vv) = origin.local(project(px, py));
                 u.push(uu);
                 v.push(vv);
-                bounds.record(uu, vv, ifd_w as f32, ifd_h as f32, true);
+                bounds.record(uu, vv, limits, true);
             }
         }
         Self::finish_exact_2d(
+            origin,
             bounds,
             u.into_boxed_slice(),
             v.into_boxed_slice(),
@@ -1121,7 +1254,7 @@ impl<const N: usize> CoordPlan<N> {
     }
 
     fn build_adaptive_exact_2d<
-        F: Fn(usize, usize) -> (f32, f32),
+        F: Fn(usize, usize) -> (f64, f64),
         G: Fn(usize, usize, usize, usize) -> bool,
     >(
         ifd_w: u32,
@@ -1131,22 +1264,31 @@ impl<const N: usize> CoordPlan<N> {
     ) -> Option<Self> {
         let mut u = vec![f32::NAN; N * N].into_boxed_slice();
         let mut v = vec![f32::NAN; N * N].into_boxed_slice();
+        let origin = PlanOrigin::estimate::<N>(ifd_w, ifd_h, &project_px);
         let cfg = AdaptiveGridConfig {
+            origin,
             grid_w: N,
             grid_h: N,
             halo: 0,
             out_w: N,
             out_h: N,
-            src_w: ifd_w as f32,
-            src_h: ifd_h as f32,
+            src_w: ifd_w.into(),
+            src_h: ifd_h.into(),
             check_subcell: false,
             jump_guard: true,
         };
-        let bounds = fill_adaptive_grid(&cfg, project_px, cell_outside_geos, &mut u, &mut v);
-        Self::finish_exact_2d(bounds, u, v, ifd_w, ifd_h)
+        let bounds = fill_adaptive_grid(
+            &cfg,
+            |x, y| origin.local(project_px(x, y)),
+            cell_outside_geos,
+            &mut u,
+            &mut v,
+        );
+        Self::finish_exact_2d(origin, bounds, u, v, ifd_w, ifd_h)
     }
 
     fn finish_exact_2d(
+        origin: PlanOrigin,
         bounds: AdaptiveGridBounds,
         u: Box<[f32]>,
         v: Box<[f32]>,
@@ -1156,7 +1298,8 @@ impl<const N: usize> CoordPlan<N> {
         if !bounds.any_in {
             return None;
         }
-        let (src_min_col, src_max_col, src_min_row, src_max_row) = checked_src_bounds(
+        let (src_min_col, src_max_col, src_min_row, src_max_row) = checked_src_bounds_at(
+            origin,
             bounds.min_u,
             bounds.max_u,
             bounds.min_v,
@@ -1166,6 +1309,7 @@ impl<const N: usize> CoordPlan<N> {
         )?;
 
         Some(Self::Exact2D {
+            origin,
             u,
             v,
             src_min_col,
@@ -1174,6 +1318,13 @@ impl<const N: usize> CoordPlan<N> {
             src_max_row,
             all_in_bounds: false,
         })
+    }
+    /// Absolute source pixel at local (0, 0).
+    pub fn origin(&self) -> PlanOrigin {
+        match self {
+            Self::Separable1D { origin, .. } | Self::Exact2D { origin, .. } => *origin,
+            Self::Grid2D(grid) => grid.origin(),
+        }
     }
 
     /// Cached coverage hint (bilinear for projection-built grids). Use [`Self::in_bounds_window`] before skipping sampler checks.

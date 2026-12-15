@@ -562,6 +562,7 @@ fn build_pmtiles_coord_plan_identity_halo_scaling_and_clamping() {
         src_min_row,
         src_max_row,
         all_in_bounds,
+        ..
     } = plan
     else {
         panic!("expected Separable1D");
@@ -584,12 +585,13 @@ fn build_pmtiles_coord_plan_identity_halo_scaling_and_clamping() {
         src_min_row,
         src_max_row,
         all_in_bounds,
+        ..
     } = halo_plan
     else {
         panic!("expected Separable1D");
     };
-    assert_eq!(*u, [3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
-    assert_eq!(*v, [3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+    assert_eq!(*u, [-1., 0., 1., 2., 3., 4.]);
+    assert_eq!(*v, [-1., 0., 1., 2., 3., 4.]);
     assert_eq!(
         (src_min_col, src_max_col, src_min_row, src_max_row),
         (3, 8, 3, 8)
@@ -640,12 +642,13 @@ fn build_pmtiles_coord_plan_identity_halo_scaling_and_clamping() {
         src_min_row,
         src_max_row,
         all_in_bounds,
+        ..
     } = down_plan
     else {
         panic!("expected Separable1D");
     };
-    assert_eq!(*u, [2.5, 4.5, 6.5, 8.5]);
-    assert_eq!(*v, [5.5, 7.5, 9.5, 11.5]);
+    assert_eq!(*u, [0.5, 2.5, 4.5, 6.5]);
+    assert_eq!(*v, [0.5, 2.5, 4.5, 6.5]);
     assert_eq!((src_min_col, src_max_col), (2, 9));
     assert_eq!((src_min_row, src_max_row), (5, 12));
     assert!(all_in_bounds);
@@ -736,4 +739,15 @@ fn apply_expr_to_band_finite_mixed_nodata_and_non_f32_inputs() {
     assert!(!out_u8.stats.no_nodata);
     assert_eq!(out_u8.stats.min, 10.0);
     assert_eq!(out_u8.stats.max, 20.0);
+}
+
+#[test]
+fn pmtiles_large_origin_preserves_adjacent_columns() {
+    let plan = build_pmtiles_coord_plan::<256>(256, 256, 0., 1 << 26, 0, (1 << 18) + 1, 1);
+    assert_eq!(plan.origin().col, 1 << 26);
+    assert_eq!(plan.src_pixel_bounds(), (1 << 26, (1 << 26) + 255, 0, 255));
+    let CoordPlan::Separable1D { u, .. } = plan else {
+        panic!()
+    };
+    assert_eq!(*u, std::array::from_fn(|i| i as f32));
 }

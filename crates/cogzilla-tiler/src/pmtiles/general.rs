@@ -90,8 +90,8 @@ fn sample_general_plane(
     let w = layout.out_dim as usize;
     let step = (layout.tile_px as f64) / (layout.tile_size.max(1) as f64);
     let buf = layout.buffer as f64;
-    let ox_f = layout.ox as f64;
-    let oy_f = layout.oy as f64;
+    let ox_f = layout.ox as f64 - f64::from(src.origin().col);
+    let oy_f = layout.oy as f64 - f64::from(src.origin().row);
     let pad = w + 2 * halo;
     let halo_i = halo as isize;
     let mut out = vec![f32::NAN; pad * pad];
