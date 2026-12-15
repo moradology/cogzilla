@@ -1,6 +1,8 @@
 //! HTTP/1.1 + HTTP/2 TCP listener lifecycle and graceful connection draining.
 
+mod flow_watch;
 mod write_timeout;
+use flow_watch::{FlowWatch, FlowWatchedBody};
 use write_timeout::WriteTimeout;
 
 use std::net::SocketAddr;
@@ -49,7 +51,7 @@ pub struct ServerLimits {
     /// Maximum time a newly accepted connection may spend before sending a complete
     /// HTTP/1.1 or HTTP/2 request head (also applied as the HTTP/1.1 `header_read_timeout`).
     pub header_read_timeout: Duration,
-    /// Maximum time a pending transport write may stall.
+    /// Maximum time a transport write or HTTP/2 response body may stall.
     pub response_write_timeout: Duration,
     /// Interval between HTTP/2 `PING` keep-alive frames on idle connections.
     pub h2_keep_alive_interval: Duration,
@@ -276,41 +278,7 @@ where
                 _ => return,
             }
 
-            let saw_request = Arc::new(AtomicBool::new(false));
-            let saw_request_svc = saw_request.clone();
-            let svc = service_fn(move |req| {
-                saw_request_svc.store(true, Ordering::Release);
-                handle_request(eng.clone(), req)
-            });
-
-            let mut builder = ServerBuilder::new(TokioExecutor::new());
-            builder
-                .http1()
-                .timer(TokioTimer::new())
-                .header_read_timeout(limits.header_read_timeout);
-            builder
-                .http2()
-                .timer(TokioTimer::new())
-                .keep_alive_interval(Some(limits.h2_keep_alive_interval))
-                .keep_alive_timeout(limits.h2_keep_alive_timeout)
-                .max_concurrent_streams(limits.h2_max_concurrent_streams);
-
-            let io = TokioIo::new(WriteTimeout::new(stream, limits.response_write_timeout));
-            let conn = builder.serve_connection(io, svc).into_owned();
-            let fut = watcher.watch(conn);
-            tokio::pin!(fut);
-
-            tokio::select! {
-                _ = &mut fut => {}
-                _ = tokio::time::sleep_until(first_req_deadline) => {
-                    if !saw_request.load(Ordering::Acquire) {
-                        // Connection never sent a complete request head (e.g. partial H2 preface,
-                        // H2 preface without SETTINGS, or idle H2 handshake with zero requests).
-                        return;
-                    }
-                    let _ = fut.await;
-                }
-            }
+            serve_connection(stream, eng, watcher, limits, first_req_deadline).await;
         });
     }
 
@@ -338,6 +306,65 @@ where
         tracing::info!("all in-flight connections drained");
     }
     Ok(())
+}
+
+async fn serve_connection(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    eng: Arc<TileEngine>,
+    watcher: hyper_util::server::graceful::Watcher,
+    limits: ServerLimits,
+    first_req_deadline: tokio::time::Instant,
+) {
+    let saw_request = Arc::new(AtomicBool::new(false));
+    let saw_request_svc = saw_request.clone();
+    let flows = FlowWatch::default();
+    let service_flows = flows.clone();
+    let svc = service_fn(move |req: hyper::Request<_>| {
+        saw_request_svc.store(true, Ordering::Release);
+        let watch = (req.version() == hyper::Version::HTTP_2).then(|| service_flows.clone());
+        let response = handle_request(eng.clone(), req);
+        async move {
+            response
+                .await
+                .map(|res| res.map(|body| FlowWatchedBody::new(body, watch)))
+        }
+    });
+
+    let mut builder = ServerBuilder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(limits.header_read_timeout);
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(Some(limits.h2_keep_alive_interval))
+        .keep_alive_timeout(limits.h2_keep_alive_timeout)
+        .max_concurrent_streams(limits.h2_max_concurrent_streams);
+
+    let io = TokioIo::new(WriteTimeout::new(stream, limits.response_write_timeout));
+    let conn = builder.serve_connection(io, svc).into_owned();
+    // Erase the router's deeply nested future at the connection boundary.
+    let mut fut: std::pin::Pin<Box<dyn Future<Output = _> + Send>> = Box::pin(watcher.watch(conn));
+
+    let timeout = limits.response_write_timeout;
+    let stalled = flows.stalled(timeout);
+    tokio::pin!(stalled);
+    loop {
+        tokio::select! {
+            _ = &mut fut => return,
+            _ = &mut stalled, if !timeout.is_zero() => {
+                tracing::warn!(?timeout, "HTTP/2 response stalled; closing connection");
+                return;
+            }
+            _ = tokio::time::sleep_until(first_req_deadline), if !saw_request.load(Ordering::Acquire) => {
+                // A request may have arrived while polling the connection.
+                if !saw_request.load(Ordering::Acquire) {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
