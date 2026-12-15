@@ -1363,7 +1363,10 @@ async fn f64_resampling_kernels_and_int32_uint32_npy_rounding_and_masks() {
         (ResampleMode::Min, 1.0),
         (ResampleMode::Max, 16.0),
         (ResampleMode::Sum, 136.0),
-        (ResampleMode::Med, 8.5),
+        (ResampleMode::Q1, 4.0),
+        (ResampleMode::Med, 8.0),
+        (ResampleMode::Q3, 12.0),
+        (ResampleMode::Mode, 1.0),
         (ResampleMode::Rms, rms_expected),
     ] {
         let got = decode_raw_f64(
@@ -1382,21 +1385,6 @@ async fn f64_resampling_kernels_and_int32_uint32_npy_rounding_and_masks() {
             (got - expected).abs() < 1e-6,
             "mode={mode:?}: expected {expected}, got {got}"
         );
-    }
-    for mode in [ResampleMode::Q1, ResampleMode::Q3, ResampleMode::Mode] {
-        let got = decode_raw_f64(
-            &render_exact_f64_array_with_ortho(
-                &ctx,
-                &cog_f64,
-                &ExactF64RenderRequest {
-                    resample: mode,
-                    ..base
-                },
-            )
-            .await
-            .unwrap(),
-        )[0];
-        assert!((1.0..=16.0).contains(&got), "mode={mode:?}: got {got}");
     }
 
     // 2. Non-widened upsampling (4x4 -> 8x8) exercises pad=1 (Bilinear), pad=2 (Cubic/CubicSpline/Gauss), pad=3 (Lanczos).

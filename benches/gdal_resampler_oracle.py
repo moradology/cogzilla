@@ -368,10 +368,8 @@ def analytical_nearest_64bit(
         return dst, valid
 
 
-def analytical_4x_ref(src_path: Path, mode: str) -> tuple[np.ndarray, np.ndarray]:
-    """Exact float64 reference for 4x block downsampling (128x128 -> 32x32) where GDAL and
-    Cogzilla use distinct kernel definitions (R-7 linear quantiles for med/q1/q3, continuous 3x3
-    Gaussian for gauss), allowing sub-f32-ULP tolerances."""
+def analytical_4x_gauss(src_path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Continuous 3x3 Gaussian reference for 4x block downsampling."""
     with rasterio.open(src_path) as src:
         arr = src.read(1)
         dtype = np.dtype(src.dtypes[0])
@@ -386,46 +384,33 @@ def analytical_4x_ref(src_path: Path, mode: str) -> tuple[np.ndarray, np.ndarray
         out = np.zeros((dh, dw), dtype=np.float64)
         valid_out = np.zeros((dh, dw), dtype=bool)
 
-        if mode in {"med", "q1", "q3"}:
-            q = {"q1": 0.25, "med": 0.5, "q3": 0.75}[mode]
-            for r in range(dh):
-                for c in range(dw):
-                    blk = f64[r * 4 : (r + 1) * 4, c * 4 : (c + 1) * 4]
-                    msk = valid_src[r * 4 : (r + 1) * 4, c * 4 : (c + 1) * 4]
-                    vals = blk[msk]
-                    if vals.size > 0:
-                        out[r, c] = float(np.quantile(vals, q, method="linear"))
-                        valid_out[r, c] = True
-        elif mode == "gauss":
-            for r in range(dh):
-                v = (r + 0.5) * 4.0 - 0.5
-                cy = int(math.floor(v + 0.5))
-                for c in range(dw):
-                    u = (c + 0.5) * 4.0 - 0.5
-                    cx = int(math.floor(u + 0.5))
-                    wsum = 0.0
-                    wtot = 0.0
-                    acc = 0.0
-                    for dy in (-1, 0, 1):
-                        ry = cy + dy
-                        if ry < 0 or ry >= sh:
+        for r in range(dh):
+            v = (r + 0.5) * 4.0 - 0.5
+            cy = int(math.floor(v + 0.5))
+            for c in range(dw):
+                u = (c + 0.5) * 4.0 - 0.5
+                cx = int(math.floor(u + 0.5))
+                wsum = 0.0
+                wtot = 0.0
+                acc = 0.0
+                for dy in (-1, 0, 1):
+                    ry = cy + dy
+                    if ry < 0 or ry >= sh:
+                        continue
+                    yd = ry - v
+                    for dx in (-1, 0, 1):
+                        rx = cx + dx
+                        if rx < 0 or rx >= sw:
                             continue
-                        yd = ry - v
-                        for dx in (-1, 0, 1):
-                            rx = cx + dx
-                            if rx < 0 or rx >= sw:
-                                continue
-                            xd = rx - u
-                            w = math.exp(-(8.0 / 9.0) * (xd * xd + yd * yd))
-                            wtot += w
-                            if valid_src[ry, rx]:
-                                acc += f64[ry, rx] * w
-                                wsum += w
-                    if wsum >= 0.5 * wtot and wsum > 1e-12:
-                        out[r, c] = acc / wsum
-                        valid_out[r, c] = True
-        else:
-            raise ValueError(f"unsupported analytical_4x_ref mode: {mode}")
+                        xd = rx - u
+                        w = math.exp(-(8.0 / 9.0) * (xd * xd + yd * yd))
+                        wtot += w
+                        if valid_src[ry, rx]:
+                            acc += f64[ry, rx] * w
+                            wsum += w
+                if wsum >= 0.5 * wtot and wsum > 1e-12:
+                    out[r, c] = acc / wsum
+                    valid_out[r, c] = True
 
         if np.issubdtype(dtype, np.integer):
             out = np.rint(out).astype(dtype)
@@ -509,6 +494,12 @@ def compare_against_gdal(
     if not both.any():
         return False, f"no overlapping valid pixels (mask_agree={mask_pct:.2f}%)"
 
+    if mode in {"med", "q1", "q3"}:
+        # GDAL selects a source sample. Check every valid pixel, including nodata edges.
+        mismatches = int(np.count_nonzero(cw_data[both] != ref_data[both]))
+        ok = np.array_equal(cw_valid, ref_valid) and mismatches == 0
+        return ok, f"dtype={cw_dtype} mask={mask_pct:.2f}% mismatches={mismatches}/{both.sum()}"
+
     # Compare interior pixels (away from nodata-hole boundary where GDAL vs Cogzilla
     # kernel support / partial-nodata edge conventions differ; Lanczos has radius 3 and
     # GDAL's Lanczos bleeds -9999 into distance-3 taps whereas Cogzilla excludes NaN taps).
@@ -549,8 +540,8 @@ def compare_against_gdal(
         # Every tolerance below is strictly smaller than f32 rounding error (ULP/2 = 4.0).
         if mode in {"nearest", "min", "max", "sum", "rms"}:
             tol_p99, tol_max = (0.0, 0.0) if not is_tile else (2.0, 3.5)
-        elif analytical_ref and mode in {"med", "q1", "q3", "gauss"}:
-            # Exact f64 R-7 quantile / 3x3 Gaussian reference: only ±1 tie-rounding possible.
+        elif analytical_ref and mode == "gauss":
+            # Exact f64 3x3 Gaussian reference: only ±1 tie-rounding possible.
             tol_p99, tol_max = 1.0, 1.0
         else:
             tol_p99, tol_max = 2.0, 3.5
@@ -558,13 +549,10 @@ def compare_against_gdal(
         # Float64 > 1e9 (f32 ULP == 64.0!). Signal spans ~0.8.
         if mode == "nearest":
             tol_p99, tol_max = (1e-9, 1e-9) if not is_tile else (0.01, 0.05)
-        elif analytical_ref and mode in {"med", "q1", "q3", "gauss"}:
+        elif analytical_ref and mode == "gauss":
             tol_p99, tol_max = 1e-6, 1e-6
         elif mode in {"bilinear", "average", "min", "max"}:
             tol_p99, tol_max = 0.02, 0.08
-        elif mode in {"med", "q1", "q3"}:
-            # R-7 linear quantile vs GDAL nearest-rank on sub-pixel / warped footprints
-            tol_p99, tol_max = 0.06, 0.15
         elif mode in {"cubic", "cubic_spline", "lanczos", "gauss", "rms"}:
             tol_p99, tol_max = 0.06, 0.15
         elif mode == "mode":
@@ -671,15 +659,9 @@ def run_oracle(cogzilla_bin: Path, json_out: Path | None) -> int:
                         if mode == "mode":
                             ref_kind = "analytical_footprint_mode"
                             ok, detail = compare_4x_mode_against_footprint(fx_path, cw_data, cw_valid, cw_dt, fx_dtype)
-                        elif mode in {"med", "q1", "q3"}:
-                            ref_kind = "analytical_r7_quantile"
-                            ref_data, ref_valid = analytical_4x_ref(fx_path, mode)
-                            ok, detail = compare_against_gdal(
-                                cw_data, cw_valid, cw_dt, ref_data, ref_valid, fx_dtype, mode, analytical_ref=True
-                            )
                         elif mode == "gauss":
                             ref_kind = "analytical_gaussian_3x3"
-                            ref_data, ref_valid = analytical_4x_ref(fx_path, mode)
+                            ref_data, ref_valid = analytical_4x_gauss(fx_path)
                             ok, detail = compare_against_gdal(
                                 cw_data, cw_valid, cw_dt, ref_data, ref_valid, fx_dtype, mode, analytical_ref=True
                             )
@@ -709,15 +691,9 @@ def run_oracle(cogzilla_bin: Path, json_out: Path | None) -> int:
                     if mode == "mode":
                         ref_kind = "analytical_footprint_mode"
                         ok, detail = compare_4x_mode_against_footprint(step_path, cw_data, cw_valid, cw_dt, step_dtype)
-                    elif mode in {"med", "q1", "q3"}:
-                        ref_kind = "analytical_r7_quantile"
-                        ref_data, ref_valid = analytical_4x_ref(step_path, mode)
-                        ok, detail = compare_against_gdal(
-                            cw_data, cw_valid, cw_dt, ref_data, ref_valid, step_dtype, mode, analytical_ref=True
-                        )
                     elif mode == "gauss":
                         ref_kind = "analytical_gaussian_3x3"
-                        ref_data, ref_valid = analytical_4x_ref(step_path, mode)
+                        ref_data, ref_valid = analytical_4x_gauss(step_path)
                         ok, detail = compare_against_gdal(
                             cw_data, cw_valid, cw_dt, ref_data, ref_valid, step_dtype, mode, analytical_ref=True
                         )

@@ -169,12 +169,10 @@ async fn issue_1167_zarr_bbox_float32_4x4_footprint_modes_and_checkerboard() {
         .sum::<f64>()
         / 16.0)
         .sqrt();
+    // GDAL 3.12 nearest-rank order statistic: ceil(q * n) - 1.
     let quantile = |q: f64| -> f64 {
-        let pos = q * 15.0;
-        let lo = pos.floor() as usize;
-        let hi = (lo + 1).min(15);
-        let frac = pos - lo as f64;
-        f64::from(sorted[lo]) * (1.0 - frac) + f64::from(sorted[hi]) * frac
+        let rank = (q * sorted.len() as f64).ceil() as usize - 1;
+        f64::from(sorted[rank])
     };
     let exp_q1 = quantile(0.25);
     let exp_med = quantile(0.50);

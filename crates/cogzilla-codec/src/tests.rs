@@ -2048,3 +2048,49 @@ fn lerc_binary_alpha_expands_validity_and_preserves_data_mask() {
         }
     }
 }
+
+#[cfg(feature = "jpeg")]
+#[test]
+fn ycbcr_420_right_edge_matches_libjpeg_in_tiles_and_standalone_images() {
+    // First 16x16 tile of a 53x37 GDAL JPEG/YCbCr TIFF (quality 75), with
+    // JPEGTables merged. RGB is the corresponding GDAL 3.12.2 read, also
+    // verified with tifffile + libjpeg-turbo. zune-jpeg 0.4 reversed the
+    // horizontal 3:1 weights at x=14, duplicating x=13's chroma.
+    let jpeg = include_bytes!("../tests/fixtures/ycbcr420.jpg");
+    let reference = include_bytes!("../tests/fixtures/ycbcr420.rgb");
+    let image = decode_jpeg_image(jpeg).unwrap();
+    assert_eq!((image.width, image.height, image.channels), (16, 16, 3));
+    assert_eq!(image.pixels.len(), reference.len());
+
+    // Split the two quantization tables back out at the SOF0 marker.
+    let (tables, frame) = jpeg.split_at(140);
+    assert_eq!(&frame[..2], &[0xff, 0xc0]);
+    let layout = BlockLayout {
+        tile_width: 16,
+        tile_height: 16,
+        samples_per_pixel: 3,
+        sample_type: SampleType::Uint8,
+        compression: Compression::Jpeg,
+        predictor: Predictor::None,
+        planar_config: PlanarConfig::Chunky,
+        byte_order: ByteOrder::Little,
+        photometric: 6,
+        extra_samples: Vec::new(),
+        is_stripped: false,
+        ycbcr: None,
+        jpeg_tables: Some([tables, &[0xff, 0xd9]].concat().into_boxed_slice()),
+    };
+    let tile = decode_tile(&[&[0xff, 0xd8], frame].concat(), &layout, None).unwrap();
+    for (i, &expected) in reference.iter().enumerate() {
+        let actual = image.pixels[i];
+        assert_eq!(tile.bands[i % 3].data.get_f32(i / 3), f32::from(actual));
+        // Allow ordinary IDCT, chroma and color-conversion rounding only.
+        assert!(
+            actual.abs_diff(expected) <= 3,
+            "x={} y={} channel={}: {actual} vs {expected}",
+            i / 3 % 16,
+            i / 48,
+            i % 3
+        );
+    }
+}

@@ -1,4 +1,5 @@
 use super::*;
+use zune_jpeg::zune_core::bytestream::ZCursor;
 #[test]
 fn gpu_jpeg_encodes_valid_jfif_with_high_psnr() {
     let Some(ctx) = crate::context::test_gpu_context("gpu_jpeg_encodes_valid_jfif_with_high_psnr")
@@ -30,7 +31,7 @@ fn gpu_jpeg_encodes_valid_jfif_with_high_psnr() {
         assert!(jpg.ends_with(&[0xff, 0xd9]), "missing EOI");
 
         // Decode with zune-jpeg and verify PSNR against alpha-stripped RGB.
-        let mut dec = zune_jpeg::JpegDecoder::new(&jpg);
+        let mut dec = zune_jpeg::JpegDecoder::new(ZCursor::new(&jpg));
         let decoded = dec.decode().expect("zune-jpeg decode of GPU JFIF");
         let info = dec.info().expect("jpeg info");
         assert_eq!((info.width as u32, info.height as u32), (w, h));
@@ -363,7 +364,7 @@ fn huffman_encode_coeffs_all_zero_mcu_roundtrips_to_neutral_gray() {
     assert!(jpg.starts_with(&[0xff, 0xd8, 0xff, 0xe0]));
     assert!(jpg.ends_with(&[0xff, 0xd9]));
 
-    let mut dec = zune_jpeg::JpegDecoder::new(&jpg);
+    let mut dec = zune_jpeg::JpegDecoder::new(ZCursor::new(&jpg));
     let rgb = dec
         .decode()
         .expect("zune-jpeg decode of zero-coeff 16x16 JFIF");
@@ -382,7 +383,7 @@ fn huffman_encode_coeffs_handles_non_multiple_of_16_dimensions() {
         let mcus = w.div_ceil(16) as usize * h.div_ceil(16) as usize;
         let coeffs = vec![0i16; mcus * 384];
         let jpg = huffman_encode_coeffs(bytemuck::cast_slice(&coeffs), w, h, 80);
-        let mut dec = zune_jpeg::JpegDecoder::new(&jpg);
+        let mut dec = zune_jpeg::JpegDecoder::new(ZCursor::new(&jpg));
         let rgb = dec.decode().expect("decode non-multiple-of-16 JFIF");
         let info = dec.info().expect("jpeg info");
         assert_eq!((info.width as u32, info.height as u32), (w, h));
@@ -423,7 +424,7 @@ fn huffman_encode_coeffs_encodes_zrl_runs_and_dc_diffs_cleanly() {
     coeffs[384 + 5 * 64] = -15;
 
     let jpg = huffman_encode_coeffs(bytemuck::cast_slice(&coeffs), 32, 16, 90);
-    let mut dec = zune_jpeg::JpegDecoder::new(&jpg);
+    let mut dec = zune_jpeg::JpegDecoder::new(ZCursor::new(&jpg));
     let rgb = dec
         .decode()
         .expect("zune-jpeg decode with ZRL and DC diffs");
@@ -461,7 +462,7 @@ fn huffman_encode_coeffs_parallel_dri_restart_markers_decode_cleanly() {
         );
     }
 
-    let mut dec = zune_jpeg::JpegDecoder::new(&jpg);
+    let mut dec = zune_jpeg::JpegDecoder::new(ZCursor::new(&jpg));
     let rgb = dec
         .decode()
         .expect("zune-jpeg decode of parallel DRI/RST JFIF");

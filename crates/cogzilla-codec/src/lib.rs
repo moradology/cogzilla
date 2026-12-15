@@ -97,6 +97,8 @@ use std::cell::RefCell;
 
 use cogzilla_raster::SampleType;
 use thiserror::Error;
+#[cfg(feature = "jpeg")]
+use zune_jpeg::zune_core::bytestream::ZCursor;
 
 pub use block::{BlockDecodeOptions, DecodedBlock, DecodedBlockBand, decode_block};
 pub use cogzilla_raster::slab;
@@ -1824,7 +1826,7 @@ mod jpeg420;
 
 #[cfg(feature = "jpeg")]
 type OpenedJpeg<'a> = (
-    zune_jpeg::JpegDecoder<&'a [u8]>,
+    zune_jpeg::JpegDecoder<ZCursor<&'a [u8]>>,
     zune_jpeg::zune_core::options::DecoderOptions,
     usize,
     usize,
@@ -1836,7 +1838,7 @@ fn open_jpeg_decoder(src: &[u8], max_w: usize, max_h: usize) -> Result<OpenedJpe
     let opts = DecoderOptions::default()
         .set_max_width(max_w)
         .set_max_height(max_h);
-    let mut dec = zune_jpeg::JpegDecoder::new_with_options(src, opts);
+    let mut dec = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(src), opts);
     dec.decode_headers()
         .map_err(|e| CodecError::Jpeg(e.to_string()))?;
     let (jw, jh) = dec
@@ -1859,7 +1861,7 @@ fn validate_jpeg_tile_bytes(jw: usize, jh: usize, channels: usize) -> Result<usi
 
 #[cfg(feature = "jpeg")]
 fn decode_jpeg_into_slice(
-    dec: &mut zune_jpeg::JpegDecoder<&[u8]>,
+    dec: &mut zune_jpeg::JpegDecoder<ZCursor<&[u8]>>,
     dst: &mut [u8],
     allow_short_zero_tail: bool,
 ) -> Result<(), CodecError> {
@@ -1895,7 +1897,7 @@ pub fn decode_jpeg_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
             "invalid JPEG dimensions {jw}x{jh}"
         )));
     }
-    let in_cs = dec.get_input_colorspace().unwrap_or(ColorSpace::YCbCr);
+    let in_cs = dec.input_colorspace().unwrap_or(ColorSpace::YCbCr);
     let (out_cs, channels): (ColorSpace, u8) = match in_cs.num_components() {
         1 => (ColorSpace::Luma, 1),
         4 => (in_cs, 4),
@@ -1944,7 +1946,7 @@ fn decode_jpeg_into_buf(
         // Photometric=2 (RGB): match the stream's own input colorspace (RGB if an Adobe
         // APP14 transform=0 marker is present, YCbCr if stripped) so zune-jpeg performs
         // zero colorspace conversion instead of failing on RGB->YCbCr.
-        (3, 2) => match dec.get_input_colorspace() {
+        (3, 2) => match dec.input_colorspace() {
             // zune-jpeg provisionally labels Adobe transform 0 as CMYK until decode.
             Some(ColorSpace::CMYK) if dec.info().is_some_and(|info| info.components == 3) => {
                 ColorSpace::RGB
@@ -1952,7 +1954,7 @@ fn decode_jpeg_into_buf(
             cs => cs.unwrap_or(ColorSpace::YCbCr),
         },
         (3, _) => ColorSpace::RGB,
-        (4, _) => dec.get_input_colorspace().unwrap_or(ColorSpace::RGBA),
+        (4, _) => dec.input_colorspace().unwrap_or(ColorSpace::RGBA),
         _ => {
             return Err(CodecError::Jpeg(format!(
                 "unsupported JPEG band count: {bands_in_tile}"
@@ -1968,7 +1970,7 @@ fn decode_jpeg_into_buf(
     let _decoded_jpeg_bytes = validate_jpeg_tile_bytes(jw, jh, bands_in_tile)?;
     dec.set_options(opts.jpeg_set_out_colorspace(out_cs));
     if out_cs == ColorSpace::RGB
-        && dec.get_input_colorspace() == Some(ColorSpace::YCbCr)
+        && dec.input_colorspace() == Some(ColorSpace::YCbCr)
         && jpeg420::decode(jpeg_bytes, jw, jh, raw_slice, tile_w).is_some()
     {
         return Ok(());
@@ -2204,7 +2206,7 @@ pub fn raster_image_dimensions(
         ImageFormatHint::Png => png::dimensions(src),
         #[cfg(feature = "jpeg")]
         ImageFormatHint::Jpeg => {
-            let mut decoder = zune_jpeg::JpegDecoder::new(src);
+            let mut decoder = zune_jpeg::JpegDecoder::new(ZCursor::new(src));
             decoder
                 .decode_headers()
                 .map_err(|e| CodecError::Jpeg(e.to_string()))?;
