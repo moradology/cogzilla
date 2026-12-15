@@ -4026,3 +4026,87 @@ async fn utf8_datetime_lexical_ranges_cannot_exclude_utc_matches() {
         assert_eq!(hits.len(), 1, "{uri}");
     }
 }
+
+#[tokio::test]
+async fn hive_partition_only_properties_reach_cql2_rows() {
+    let store = Arc::new(cogzilla_io::MemoryByteStore::new());
+    let bbox = [0., 0., 1., 1.];
+    let (file, _) = build_custom_stac_geoparquet(&[(bbox, "https://example.org/hit.tif")]);
+    store.insert("mem://hive/collection=landsat/year=2024/part.parquet", file);
+    let cat = GeoparquetCatalog::open(store, "mem://hive/", Default::default())
+        .await
+        .unwrap();
+    for filter in [
+        "collection = 'landsat'",
+        "properties.collection = 'landsat' AND year = 2024",
+    ] {
+        let q = CatalogQuery {
+            filter: Some(filter.into()),
+            ..Default::default()
+        };
+        let hits = cat
+            .query_scenes_wgs84_with_opts(bbox, None, &q)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "{filter}");
+        assert_eq!(hits[0].collection.as_deref(), Some("landsat"));
+    }
+}
+
+#[tokio::test]
+async fn hive_decodes_metadata_once_and_opens_original_key() {
+    let store = Arc::new(cogzilla_io::MemoryByteStore::new());
+    let bbox = [0., 0., 1., 1.];
+    let (file, _) = build_custom_stac_geoparquet(&[(bbox, "https://example.org/hit.tif")]);
+    store.insert(
+        "mem://hive/collection=Sentinel%202/%74ag=a+b%2Fc%3D%2520/part.parquet",
+        file,
+    );
+    let cat = GeoparquetCatalog::open(store, "mem://hive/", Default::default())
+        .await
+        .unwrap();
+    let q = CatalogQuery {
+        collections: vec!["Sentinel 2".into()],
+        filter: Some("tag = 'a+b/c=%20'".into()),
+        ..Default::default()
+    };
+    let hits = cat
+        .query_scenes_wgs84_with_opts(bbox, None, &q)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].collection.as_deref(), Some("Sentinel 2"));
+}
+
+#[tokio::test]
+async fn hive_constant_does_not_replace_physical_null() {
+    use crate::parquet_fixture::writer::{WriteColumn as Col, WriteColumnData::*, write_parquet};
+
+    let store = Arc::new(cogzilla_io::MemoryByteStore::new());
+    let bbox = [0., 0., 1., 1.];
+    let cols = [
+        Col::required("bbox", BboxStruct(vec![bbox])),
+        Col::required(
+            "href",
+            Utf8(vec![Some("https://example.org/hit.tif".into())]),
+        ),
+        Col::optional("collection", Utf8(vec![None])),
+    ];
+    store.insert(
+        "mem://hive/collection=landsat/part.parquet",
+        write_parquet(&cols, &Default::default()).unwrap(),
+    );
+    let cat = GeoparquetCatalog::open(store, "mem://hive/", Default::default())
+        .await
+        .unwrap();
+    let q = CatalogQuery {
+        filter: Some("collection IS NULL".into()),
+        ..Default::default()
+    };
+    let hits = cat
+        .query_scenes_wgs84_with_opts(bbox, None, &q)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].collection, None);
+}

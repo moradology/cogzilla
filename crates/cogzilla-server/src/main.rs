@@ -13,6 +13,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use cogzilla_server::{
     BakeRequest, CliOverrides, Config, ConfigWarning, bake_cog_pmtiles, boot_engine, serve_listener,
 };
+use tokio::net::TcpListener;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -178,6 +179,12 @@ fn parse_scene_spec(spec: &str) -> Result<(&str, Vec<&str>), String> {
         .split_once('=')
         .ok_or_else(|| format!("Invalid --scene '{spec}', expected name=b1.tif,b2.tif[,b3.tif]"))?;
     Ok((name, paths_str.split(',').collect()))
+}
+
+async fn bind_listener(addr: SocketAddr) -> std::io::Result<(TcpListener, SocketAddr)> {
+    let listener = TcpListener::bind(addr).await?;
+    let bound = listener.local_addr()?;
+    Ok((listener, bound))
 }
 
 fn format_open_url(bind: SocketAddr) -> String {
@@ -394,12 +401,20 @@ async fn async_main() {
         }
     }
 
-    let listener = bind_listener(args.bind, &effective_cfg)
-        .await
-        .unwrap_or_else(|e| {
-            eprintln!("failed to bind {}: {e}", args.bind);
-            std::process::exit(1);
-        });
+    let (listener, bound) = bind_listener(args.bind).await.unwrap_or_else(|e| {
+        eprintln!("Failed to bind {}: {e}", args.bind);
+        std::process::exit(1);
+    });
+    let open_url = format_open_url(bound);
+    tracing::info!(
+        bind = %bound,
+        url = %open_url,
+        cache_mb = effective_cfg.cache_mb,
+        "cogzilla-server listening"
+    );
+    if !effective_cfg.disable_html_ui {
+        eprintln!("\n  Open {open_url} for a map with live demos.\n");
+    }
     install_force_exit();
     if let Err(e) = serve_listener(engine, listener).await {
         eprintln!("server error: {e}");
@@ -407,28 +422,16 @@ async fn async_main() {
     }
 }
 
-async fn bind_listener(addr: SocketAddr, cfg: &Config) -> std::io::Result<tokio::net::TcpListener> {
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    let bound = listener.local_addr()?;
-    tracing::info!(bind = %bound, cache_mb = cfg.cache_mb, "cogzilla-server listening");
-    if !cfg.disable_html_ui {
-        let open_url = format_open_url(bound);
-        eprintln!("\n  Open {open_url} for a map with live demos.\n");
-    }
-    Ok(listener)
-}
-
 #[cfg(test)]
 #[tokio::test]
 async fn startup_uses_bound_port_and_rejects_an_occupied_address() {
-    let (cfg, _) = Config::from_lookup(&|_| None);
-    let listener = bind_listener("127.0.0.1:0".parse().unwrap(), &cfg)
+    let (listener, addr) = bind_listener("127.0.0.1:0".parse().unwrap())
         .await
         .unwrap();
-    let addr = listener.local_addr().unwrap();
     assert_ne!(addr.port(), 0);
+    assert_eq!(listener.local_addr().unwrap(), addr);
     assert_eq!(format_open_url(addr), format!("http://{addr}/"));
-    assert!(bind_listener(addr, &cfg).await.is_err());
+    assert!(bind_listener(addr).await.is_err());
 }
 
 #[test]

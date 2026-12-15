@@ -24,8 +24,8 @@ use super::decode::{
 };
 use super::partitions::{check_child_uri_allowed, open_parquet_partition_inner};
 use super::{
-    CatalogEpochState, FilterColumn, GeoparquetCatalog, MAX_CONCURRENT_FOOTER_OPENS,
-    MAX_SCAN_LIMIT, OpenedPartition, PartitionSource, QUERY_CACHE_CAP,
+    CatalogEpochState, CatalogSourceKind, FilterColumn, GeoparquetCatalog,
+    MAX_CONCURRENT_FOOTER_OPENS, MAX_SCAN_LIMIT, OpenedPartition, PartitionSource, QUERY_CACHE_CAP,
 };
 
 type ScannedRow = (Option<i128>, CatalogScene, Option<Vec<Polygon>>);
@@ -922,6 +922,17 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             };
 
         let cql_cols = decode_filter_columns(part, &col_map, &projection, n_rows, false)?;
+        let hive_consts: HashMap<&str, RowValue> = if self.kind == CatalogSourceKind::HivePrefix
+            && let Some(p) = part_source
+        {
+            extra_props
+                .iter()
+                .filter(|prop| !cql_cols.contains_key(prop.as_str()))
+                .filter_map(|prop| hive_constant(p, prop).map(|val| (prop.as_str(), val)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
 
         let row_bboxes = if let Some(bb) = part.bbox_cols {
             extract_row_bboxes(&mut col_map, bb, Some(n_rows), &part.tail.uri, rg_idx)?
@@ -1026,7 +1037,10 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             }
 
             if let Some(filter) = cql_filter
-                && !filter.eval_row_ref(&|prop| cql_cols.get(prop)?.get(row))
+                && !filter.eval_row_ref(&|prop| match cql_cols.get(prop) {
+                    Some(values) => values.get(row),
+                    None => hive_consts.get(prop),
+                })
             {
                 continue;
             }
@@ -1205,6 +1219,21 @@ fn world_edge_longitude(lon: f64) -> f64 {
     }
 }
 
+fn hive_constant(part: &PartitionSource, prop: &str) -> Option<RowValue> {
+    let bounds = &part.properties_bounds;
+    let stat = bounds
+        .get(prop)
+        .or_else(|| bounds.get(prop.strip_prefix("properties.")?))?;
+    match stat.bound.as_ref()? {
+        PropertyBound::Int(lo, hi) if lo == hi => Some(RowValue::Int(*lo)),
+        PropertyBound::Float(lo, hi) if lo == hi => Some(RowValue::Float(*lo)),
+        PropertyBound::StrValues(values) if values.len() == 1 => {
+            Some(RowValue::Str(values[0].clone()))
+        }
+        _ => None,
+    }
+}
+
 fn partition_matches(
     part: &PartitionSource,
     wgs84_bbox: [f64; 4],
@@ -1236,7 +1265,10 @@ fn partition_matches(
             {
                 // Lexical bounds are unsafe once RFC 3339 strings compare as instants.
                 if matches!(norm.rsplit('.').next(), Some("datetime" | "timestamp"))
-                    && matches!(st.bound, Some(PropertyBound::StrRange(..)))
+                    && matches!(
+                        st.bound,
+                        Some(PropertyBound::StrRange(..) | PropertyBound::StrValues(..))
+                    )
                 {
                     return None;
                 }

@@ -1360,6 +1360,37 @@ fn parquet_timestamp_scaling() {
 }
 
 #[test]
+fn is_null_on_boolean_expression_checks_for_unknown() {
+    for (lang, expr) in [
+        ("cql2-text", "(x = 7) IS NULL"),
+        (
+            "cql2-json",
+            r#"{"op":"isNull","args":[{"op":"=","args":[{"property":"x"},7]}]}"#,
+        ),
+    ] {
+        let filter = Cql2Filter::parse(expr, Some(lang)).unwrap();
+        for x in [7, 8] {
+            assert!(
+                !filter.eval_row(&|_| Some(RowValue::Int(x))),
+                "{lang}, x={x}"
+            );
+        }
+        assert!(filter.eval_row(&|_| Some(RowValue::Null)), "{lang}");
+        assert!(filter.eval_row(&|_| None), "{lang}");
+    }
+}
+
+#[test]
+fn negative_integer_literal_cannot_round_to_i64_min() {
+    let filter = Cql2Filter::parse("x = -9223372036854775808", None).unwrap();
+    assert!(filter.eval_row(&|_| Some(RowValue::Int(i64::MIN))));
+    for expr in ["x = -9223372036854775809", "x = -18446744073709551616"] {
+        assert!(Cql2Filter::parse(expr, None).is_err());
+        assert!(cql2_text::to_json(expr).is_err());
+    }
+}
+
+#[test]
 fn nullable_between_matches_sql_expansion_and_never_prunes_a_hit() {
     // Exhaust the truth table, including an unknown on either side of FALSE.
     // CQL2 represents nullable operands as properties, not literal NULLs.
