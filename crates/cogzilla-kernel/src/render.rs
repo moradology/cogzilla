@@ -1731,7 +1731,8 @@ impl NativeFootprint {
 }
 
 /// Weight each valid source pixel by its exact overlap with the source corner box.
-#[inline(always)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn sample_footprint_exact_impl<T: ResampleFloat>(
     src: &BandSource<'_>,
     (x0, x1, cols): support::AxisBounds,
@@ -2303,7 +2304,8 @@ pub fn encode_grey_rgba_tile(
     }
 }
 
-#[inline(always)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn fill_uv_row<const N: usize>(
     plan: &CoordPlan<N>,
     py: usize,
