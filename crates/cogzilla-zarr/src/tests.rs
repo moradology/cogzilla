@@ -803,14 +803,16 @@ fn base64_and_hex_float_fill_and_missing_values_decode_and_reject_garbage() {
     };
 
     // 1) xarray v3 float32 with 8-byte LE f64 base64 _FillValue ("AAAAAICHw8A=" == -9999.0)
-    let m_xarray = ArrayMeta::from_v3_value(&make_v3(
-        "float32",
-        "little",
-        serde_json::json!({"_FillValue": "AAAAAICHw8A="}),
-    ))
-    .unwrap();
-    assert_eq!(m_xarray.effective_nodata(), Some(-9999.0));
-    assert_eq!(m_xarray.nodata_values(), vec![-9999.0]);
+    for endian in ["little", "big"] {
+        let m_xarray = ArrayMeta::from_v3_value(&make_v3(
+            "float32",
+            endian,
+            serde_json::json!({"_FillValue": "AAAAAICHw8A="}),
+        ))
+        .unwrap();
+        assert_eq!(m_xarray.effective_nodata(), Some(-9999.0));
+        assert_eq!(m_xarray.nodata_values(), vec![-9999.0]);
+    }
 
     // 2) xarray v3 default NaN base64 ("AAAAAAAA+H8=")
     let m_nan = ArrayMeta::from_v3_value(&make_v3(

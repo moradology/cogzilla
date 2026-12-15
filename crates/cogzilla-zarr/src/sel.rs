@@ -348,6 +348,30 @@ impl CfTimeUnits {
     /// Encode an ISO-8601 date/datetime string back into numeric CF time units.
     pub fn encode_iso(&self, iso: &str) -> Result<f64, ZarrError> {
         let (seconds, fraction) = self.iso_parts(iso)?;
+        if fraction == self.ref_fraction {
+            return Ok(seconds as f64 / self.step_seconds);
+        }
+        // The civil parser exposes fractions as f64. Every decimal through
+        // picosecond precision round-trips to this integer scale. Subtract
+        // before converting the offset, including across a second boundary.
+        const PS: i128 = 1_000_000_000_000;
+        let picoseconds = |f: f64| (f * PS as f64).round() as i128;
+        let start = picoseconds(self.ref_fraction);
+        let end = picoseconds(fraction);
+        if start as f64 / PS as f64 == self.ref_fraction && end as f64 / PS as f64 == fraction {
+            let elapsed = seconds * PS + end - start;
+            // Parse the combined decimal once. Converting a large count
+            // to f64 before scaling, or adding a rounded fraction to whole
+            // seconds, can both round an inclusive bound the wrong way.
+            let offset =
+                format!("{elapsed}e-12")
+                    .parse::<f64>()
+                    .map_err(|_| ZarrError::InvalidSel {
+                        detail: format!("invalid time offset for {iso:?}"),
+                    })?;
+            return Ok(offset / self.step_seconds);
+        }
+        // Preserve sub-picosecond inputs accepted by the civil parser.
         Ok((seconds as f64 + (fraction - self.ref_fraction)) / self.step_seconds)
     }
 

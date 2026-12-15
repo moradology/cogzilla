@@ -68,6 +68,39 @@ fn validate_axis_values(dim: &str, vals: &[f64]) -> Result<(), ZarrError> {
             });
         }
     }
+    let d0 = vals[1] - vals[0];
+    if !d0.is_finite() || d0 == 0.0 {
+        return Err(ZarrError::IrregularGrid {
+            dim: dim.to_string(),
+            index: 1,
+            detail: format!(
+                "duplicate or invalid coordinate spacing ({} -> {})",
+                vals[0], vals[1]
+            ),
+        });
+    }
+    let ascending = d0 > 0.0;
+    for i in 1..vals.len() - 1 {
+        let d = vals[i + 1] - vals[i];
+        let valid = if ascending { d > 0.0 } else { d < 0.0 };
+        if !valid || !d.is_finite() {
+            return Err(ZarrError::IrregularGrid {
+                dim: dim.to_string(),
+                index: i + 1,
+                detail: format!(
+                    "non-monotonic coordinate transition at index {} ({} -> {}, expected {})",
+                    i + 1,
+                    vals[i],
+                    vals[i + 1],
+                    if ascending {
+                        "strictly increasing"
+                    } else {
+                        "strictly decreasing"
+                    }
+                ),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -75,42 +108,8 @@ impl RectilinearAxis {
     /// Validate strict monotonicity (ascending or descending) and finite values.
     pub fn from_centers(dim: &str, vals: &[f64]) -> Result<Self, ZarrError> {
         validate_axis_values(dim, vals)?;
-        let d0 = vals[1] - vals[0];
-        if !d0.is_finite() || d0 == 0.0 {
-            return Err(ZarrError::IrregularGrid {
-                dim: dim.to_string(),
-                index: 1,
-                detail: format!(
-                    "duplicate or invalid coordinate spacing ({} -> {})",
-                    vals[0], vals[1]
-                ),
-            });
-        }
-        let ascending = d0 > 0.0;
-        let mut steps = Vec::with_capacity(vals.len() - 1);
-        steps.push(d0.abs());
-        for i in 1..vals.len() - 1 {
-            let d = vals[i + 1] - vals[i];
-            let valid = if ascending { d > 0.0 } else { d < 0.0 };
-            if !valid || !d.is_finite() {
-                return Err(ZarrError::IrregularGrid {
-                    dim: dim.to_string(),
-                    index: i + 1,
-                    detail: format!(
-                        "non-monotonic coordinate transition at index {} ({} -> {}, expected {})",
-                        i + 1,
-                        vals[i],
-                        vals[i + 1],
-                        if ascending {
-                            "strictly increasing"
-                        } else {
-                            "strictly decreasing"
-                        }
-                    ),
-                });
-            }
-            steps.push(d.abs());
-        }
+        let ascending = vals[1] > vals[0];
+        let mut steps: Vec<_> = vals.windows(2).map(|v| (v[1] - v[0]).abs()).collect();
         steps.sort_by(f64::total_cmp);
         let median_step = steps[steps.len() / 2];
 
@@ -747,7 +746,7 @@ pub async fn resolve_geo_with_caps(
     meta: &ArrayMeta,
     caps: &ZarrCaps,
 ) -> Result<ZarrGeo, ZarrError> {
-    let dims = arrange_dims(meta)?;
+    let dims = crate::select::arrange_dims_in_group(meta, Some(group))?;
     let (h, w) = (
         meta.shape[dims.y_axis] as usize,
         meta.shape[dims.x_axis] as usize,
@@ -1967,12 +1966,25 @@ fn append_native_as_f64(bytes: &[u8], dtype: SampleType, count: usize, out: &mut
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SpatialAxisRole {
+pub(crate) enum SpatialAxisRole {
     X,
     Y,
 }
 
-fn classify_coord_role(name: &str, arr: &ArrayMeta) -> Option<SpatialAxisRole> {
+fn non_horizontal_coord(arr: &ArrayMeta) -> bool {
+    let attr = |key: &str| arr.attributes.get(key).and_then(Value::as_str);
+    matches!(attr("axis"), Some("Z" | "T"))
+        || matches!(
+            attr("standard_name"),
+            Some("height" | "altitude" | "depth" | "elevation" | "time")
+        )
+        || matches!(attr("positive"), Some("up" | "down"))
+}
+
+pub(crate) fn cf_coord_role(arr: &ArrayMeta) -> Option<SpatialAxisRole> {
+    if non_horizontal_coord(arr) {
+        return None;
+    }
     let axis = arr.attributes.get("axis").and_then(Value::as_str);
     if axis == Some("X") {
         return Some(SpatialAxisRole::X);
@@ -1996,6 +2008,13 @@ fn classify_coord_role(name: &str, arr: &ArrayMeta) -> Option<SpatialAxisRole> {
         if ul.contains("degree") && ul.contains("north") {
             return Some(SpatialAxisRole::Y);
         }
+    }
+    None
+}
+
+fn classify_coord_role(name: &str, arr: &ArrayMeta) -> Option<SpatialAxisRole> {
+    if let Some(role) = cf_coord_role(arr) {
+        return Some(role);
     }
     if X_NAMES.contains(&name) {
         return Some(SpatialAxisRole::X);
@@ -2082,6 +2101,9 @@ fn discover_xy_coord_names(
         let Some(arr) = group.array(name) else {
             continue;
         };
+        if non_horizontal_coord(arr) {
+            continue;
+        }
         let role = classify_coord_role(name, arr);
         let spans_spatial_dims = arr.dimension_names.as_ref().is_some_and(|ad| {
             ad.iter().flatten().any(|d| {
@@ -2169,21 +2191,9 @@ fn discover_xy_coord_names(
     let mut found_1d = CoordPair::default();
     let mut found_2d = CoordPair::default();
     for (name, arr) in group.arrays() {
-        let axis = arr.attributes.get("axis").and_then(Value::as_str);
-        let std_name = arr.attributes.get("standard_name").and_then(Value::as_str);
-        let units = arr.attributes.get("units").and_then(Value::as_str);
-        let is_x = axis == Some("X")
-            || std_name.is_some_and(|s| X_STD_NAMES.contains(&s))
-            || units.is_some_and(|u| {
-                let ul = u.to_ascii_lowercase();
-                ul.contains("degree") && ul.contains("east")
-            });
-        let is_y = axis == Some("Y")
-            || std_name.is_some_and(|s| Y_STD_NAMES.contains(&s))
-            || units.is_some_and(|u| {
-                let ul = u.to_ascii_lowercase();
-                ul.contains("degree") && ul.contains("north")
-            });
+        let Some(role) = cf_coord_role(arr) else {
+            continue;
+        };
         let pair = if arr.rank() == 1 {
             &mut found_1d
         } else if coord_matches_spatial_shape(arr, h, w) {
@@ -2191,12 +2201,7 @@ fn discover_xy_coord_names(
         } else {
             continue;
         };
-        if is_x {
-            pair.record(SpatialAxisRole::X, &name);
-        }
-        if is_y {
-            pair.record(SpatialAxisRole::Y, &name);
-        }
+        pair.record(role, &name);
     }
     if let Some(pair) = found_1d.into_yx().or_else(|| found_2d.into_yx()) {
         return Ok(pair);

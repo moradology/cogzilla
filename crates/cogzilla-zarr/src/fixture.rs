@@ -591,3 +591,11 @@ pub fn build_icechunk_repo_v2(snaps: &[[u8; 12]], branches: &[(&str, u32)]) -> V
     );
     wrap_icechunk_binary(FILE_TYPE_REPO, true, &fb.finish(root))
 }
+
+#[cfg(test)]
+pub(crate) fn little_endian_bytes() -> crate::CodecSpec {
+    crate::CodecSpec {
+        name: "bytes".into(),
+        configuration: serde_json::json!({"endian":"little"}),
+    }
+}

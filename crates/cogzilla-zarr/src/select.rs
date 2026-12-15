@@ -89,7 +89,7 @@ pub fn select_variable<'a>(
                 available: vec!["".to_string()],
             });
         }
-        return build_selected(String::new(), String::new(), root_arr);
+        return build_selected(String::new(), String::new(), root_arr, None);
     }
 
     let group = hierarchy.group(group_path)?;
@@ -110,7 +110,7 @@ pub fn select_variable_in_group<'a>(
     if let Some(name) = variable.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(meta) = group.array(name) {
             let prefix = group.child_prefix(name);
-            return build_selected(name.to_string(), prefix, meta);
+            return build_selected(name.to_string(), prefix, meta, Some(group));
         }
         if group.is_unlistable() {
             return Err(unlistable_group_error());
@@ -140,7 +140,7 @@ pub fn select_variable_in_group<'a>(
     };
 
     let prefix = group.child_prefix(&name);
-    build_selected(name, prefix, meta)
+    build_selected(name, prefix, meta, Some(group))
 }
 
 /// Select multiple variables by name from a Zarr hierarchy for multi-band reads.
@@ -187,11 +187,12 @@ fn build_selected<'a>(
     name: String,
     store_prefix: String,
     meta: &'a ArrayMeta,
+    group: Option<&GroupView<'_>>,
 ) -> Result<SelectedVariable<'a>, ZarrError> {
     meta.require_readable()?;
     meta.require_renderable_rank()?;
     meta.numeric_dtype()?;
-    let dims = arrange_dims(meta)?;
+    let dims = arrange_dims_in_group(meta, group)?;
     let (valid_min, valid_max) = valid_min_max(meta);
     Ok(SelectedVariable {
         name,
@@ -205,6 +206,14 @@ fn build_selected<'a>(
 
 /// Identify `(y, x)` spatial axes and all non-spatial axes on an N-D array (`rank >= 2`).
 pub fn arrange_dims(meta: &ArrayMeta) -> Result<ArrangedDims, ZarrError> {
+    arrange_dims_in_group(meta, None)
+}
+
+pub(crate) fn arrange_dims_in_group(
+    meta: &ArrayMeta,
+    group: Option<&GroupView<'_>>,
+) -> Result<ArrangedDims, ZarrError> {
+    use crate::geo::{SpatialAxisRole, cf_coord_role};
     meta.require_renderable_rank()?;
     let rank = meta.rank();
     if let Some(names) = &meta.dimension_names
@@ -229,9 +238,42 @@ pub fn arrange_dims(meta: &ArrayMeta) -> Result<ArrangedDims, ZarrError> {
             .position(|opt| opt.as_deref().is_some_and(|n| candidates.contains(&n)))
     };
 
-    let (y_axis, x_axis) = match (find_axis(Y_NAMES), find_axis(X_NAMES)) {
-        (Some(y), Some(x)) if y != x => (y, x),
-        _ => (rank - 2, rank - 1),
+    // A dimension coordinate describes the storage axis bearing its name.
+    // Resolve it before falling back to aliases or spatial-last order.
+    let (mut x, mut y) = (None, None);
+    if let Some(group) = group {
+        for (i, name) in dim_names.iter().enumerate() {
+            let Some(coord) = name.as_deref().and_then(|n| group.array(n)) else {
+                continue;
+            };
+            if coord.shape != [meta.shape[i]] {
+                continue;
+            }
+            match cf_coord_role(coord) {
+                Some(SpatialAxisRole::X) => x = Some(i),
+                Some(SpatialAxisRole::Y) => y = Some(i),
+                None => {}
+            }
+        }
+    }
+    let other_axis = |i| if i == rank - 1 { rank - 2 } else { rank - 1 };
+    let (y_axis, x_axis) = match (y, x) {
+        (Some(y), Some(x)) => (y, x),
+        (None, Some(x)) => (
+            find_axis(Y_NAMES)
+                .filter(|&i| i != x)
+                .unwrap_or_else(|| other_axis(x)),
+            x,
+        ),
+        (Some(y), None) => (
+            y,
+            find_axis(X_NAMES)
+                .filter(|&i| i != y)
+                .unwrap_or_else(|| other_axis(y)),
+        ),
+        (None, None) => find_axis(Y_NAMES)
+            .zip(find_axis(X_NAMES))
+            .unwrap_or((rank - 2, rank - 1)),
     };
 
     let mut non_spatial = Vec::with_capacity(rank.saturating_sub(2));

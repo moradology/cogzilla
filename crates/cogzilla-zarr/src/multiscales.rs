@@ -100,7 +100,7 @@ impl MultiscalePyramid {
                 let Some(meta) = level_group.array(&var_name) else {
                     continue;
                 };
-                if let Some((w, h, x_axis, y_axis)) = spatial_dims(meta) {
+                if let Some((w, h, x_axis, y_axis)) = spatial_dims(meta, Some(&level_group)) {
                     subgroup_variable.get_or_insert_with(|| var_name.clone());
                     let prefix = level_group.child_prefix(&var_name);
                     let transform = compose_transforms(
@@ -120,12 +120,14 @@ impl MultiscalePyramid {
                         is_direct_array: false,
                     });
                 }
-            } else if let Some(meta) = hierarchy.array(&full_path)
-                && let Some((w, h, x_axis, y_axis)) = spatial_dims(meta)
-            {
+            } else if let Some(meta) = hierarchy.array(&full_path) {
                 let (parent_group, var_name) = match full_path.rsplit_once('/') {
                     Some((parent, name)) => (parent.to_string(), name.to_string()),
                     None => (String::new(), full_path.clone()),
+                };
+                let parent = hierarchy.group(Some(&parent_group)).ok();
+                let Some((w, h, x_axis, y_axis)) = spatial_dims(meta, parent.as_ref()) else {
+                    continue;
                 };
                 let transform = compose_transforms(
                     entry.transform.as_ref(),
@@ -239,8 +241,11 @@ fn find_multiscales_attr<'a>(group: &GroupView<'a>) -> Option<&'a Value> {
     })
 }
 
-fn spatial_dims(meta: &ArrayMeta) -> Option<(u64, u64, usize, usize)> {
-    let dims = crate::arrange_dims(meta).ok()?;
+fn spatial_dims(
+    meta: &ArrayMeta,
+    group: Option<&GroupView<'_>>,
+) -> Option<(u64, u64, usize, usize)> {
+    let dims = crate::select::arrange_dims_in_group(meta, group).ok()?;
     Some((
         meta.shape[dims.x_axis],
         meta.shape[dims.y_axis],
