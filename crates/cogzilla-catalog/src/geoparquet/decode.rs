@@ -142,7 +142,31 @@ fn map_def_iter<T>(
         return Ok(());
     };
     let max_def = dc.levels().max_def_level();
-    for &d in defs {
+    let repeated = dc.levels().rep_levels().zip(leaf.repeated_def_level());
+    for (slot, &d) in defs.iter().enumerate() {
+        let target = if let Some((reps, entry_level)) = repeated {
+            // Only rep=0 starts a scene, even through multiple nested LISTs.
+            let rep = *reps.get(slot).ok_or_else(|| {
+                corrupt(format!(
+                    "corrupt Parquet column {:?}: fewer repetition levels than definition levels",
+                    leaf.path().join(".")
+                ))
+            })?;
+            if rep == 0 {
+                out.push(RowValue::Repeated(Vec::new()));
+            }
+            let Some(RowValue::Repeated(entries)) = out.last_mut() else {
+                return Err(corrupt("repeated column starts mid-row".into()));
+            };
+            // Below this threshold the innermost entry doesn't exist. A
+            // defined entry below max_def, by contrast, is a NULL element.
+            if d < entry_level {
+                continue;
+            }
+            entries
+        } else {
+            &mut *out
+        };
         if d == max_def {
             let v = vals.next().ok_or_else(|| {
                 corrupt(format!(
@@ -150,9 +174,9 @@ fn map_def_iter<T>(
                     leaf.path().join(".")
                 ))
             })?;
-            out.push(map(v));
+            target.push(map(v));
         } else {
-            out.push(RowValue::Null);
+            target.push(RowValue::Null);
         }
     }
     Ok(())
@@ -174,8 +198,10 @@ pub(super) fn is_datetime_string_leaf(leaf: &parqour::LeafColumn) -> bool {
 }
 
 /// Convert a decoded Parquet column into `n_rows` CQL2 [`RowValue`]s with bounds-checked
-/// definition-level alignment. When `parse_dt_strings` is `true`, UTF-8 byte-array columns
-/// named `datetime` or `timestamp` are parsed as RFC 3339 [`RowValue::TimestampNs`].
+/// definition-level alignment. Repeated paths yield one [`RowValue::Repeated`] per scene,
+/// containing only entries that reach the innermost repeated group. When `parse_dt_strings`
+/// is `true`, UTF-8 byte-array columns named `datetime` or `timestamp` are parsed as RFC 3339
+/// [`RowValue::TimestampNs`].
 pub fn decoded_column_to_row_values_with_dt(
     dc: &DecodedColumn,
     leaf: &parqour::LeafColumn,
@@ -187,11 +213,21 @@ pub fn decoded_column_to_row_values_with_dt(
             parqour::Unsupported::Type(format!("CQL2 DECIMAL operand {:?}", leaf.path().join("."))),
         ));
     }
-    let cap = n_rows.max(dc.num_slots());
+    if dc.levels().max_rep_level() != leaf.max_rep_level()
+        || dc
+            .levels()
+            .rep_levels()
+            .is_some_and(|rep| rep.iter().filter(|&&r| r == 0).count() != n_rows)
+    {
+        return Err(corrupt(format!(
+            "repetition levels for {:?} do not match schema and {n_rows} rows",
+            leaf.path()
+        )));
+    }
     let mut out = Vec::new();
-    out.try_reserve_exact(cap).map_err(|_| {
+    out.try_reserve_exact(n_rows).map_err(|_| {
         corrupt(format!(
-            "cannot allocate {cap} row values for column {:?}",
+            "cannot allocate {n_rows} row values for column {:?}",
             leaf.path().join(".")
         ))
     })?;

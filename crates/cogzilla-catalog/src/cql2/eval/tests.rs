@@ -1389,3 +1389,94 @@ fn negative_integer_literal_cannot_round_to_i64_min() {
         assert!(cql2_text::to_json(expr).is_err());
     }
 }
+
+#[test]
+fn nullable_between_matches_sql_expansion_and_never_prunes_a_hit() {
+    // Exhaust the truth table, including an unknown on either side of FALSE.
+    // CQL2 represents nullable operands as properties, not literal NULLs.
+    let between = Cql2Filter::parse("x BETWEEN lo AND hi", None).unwrap();
+    let negated = Cql2Filter::parse(
+        r#"{"op":"not","args":[{"op":"between","args":[{"property":"x"},{"property":"lo"},{"property":"hi"}]}]}"#,
+        Some("cql2-json"),
+    ).unwrap();
+    let expanded = Cql2Filter::parse("x >= lo AND x <= hi", None).unwrap();
+    let values = [None, Some(0), Some(1), Some(2)];
+    for x in values {
+        for lo in values {
+            for hi in values {
+                let get = |p: &str| match p {
+                    "x" => x,
+                    "lo" => lo,
+                    "hi" => hi,
+                    _ => unreachable!(),
+                };
+                let row = |p: &str| get(p).map(RowValue::Int);
+                let stats = |p: &str| {
+                    Some(ColumnStatSummary {
+                        bound: get(p).map(|v| PropertyBound::Int(v, v)),
+                        null_count: Some(i64::from(get(p).is_none())),
+                        num_rows: Some(1),
+                    })
+                };
+                let truth = eval_node_row(&expanded.ast, &row);
+                assert_eq!(eval_node_row(&between.ast, &row), truth);
+                assert_eq!(eval_node_row(&negated.ast, &row), !truth);
+                for filter in [&between, &negated] {
+                    if filter.eval_row(&row) {
+                        assert_eq!(filter.prune_with(&stats), PruneDecision::MaybeMatch);
+                    }
+                }
+            }
+        }
+    }
+    // Arithmetic on NULL may yield None instead of an explicit Null value.
+    for expr in ["x NOT BETWEEN lo + 1 AND 0", "x NOT BETWEEN 2 AND hi + 1"] {
+        let filter = Cql2Filter::parse(expr, None).unwrap();
+        assert!(filter.eval_row(&|p| (p == "x").then_some(RowValue::Int(1))));
+    }
+}
+
+#[test]
+fn repeated_predicates_use_the_same_element_through_negation_and_nulls() {
+    let row = |p: &str| {
+        Some(match p {
+            "x" => RowValue::Repeated(vec![RowValue::Int(1), RowValue::Null, RowValue::Int(3)]),
+            "y" => RowValue::Repeated(vec![RowValue::Int(3)]),
+            _ => RowValue::Null,
+        })
+    };
+    for (expr, hit) in [
+        ("x = 1 AND x = 3", false),
+        ("x = 1 AND y = 3", true),
+        ("x = 3 AND y IS NULL", true),
+        ("x = y", false),
+        ("x IS NULL AND x IS NOT NULL", false),
+        ("NOT (x = 1 OR x = 3)", false),
+        ("x NOT IN (1, missing)", false),
+        ("x IN (missing, 3)", true),
+        ("x NOT BETWEEN missing AND 2", true),
+    ] {
+        assert_eq!(
+            Cql2Filter::parse(expr, None).unwrap().eval_row(&row),
+            hit,
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn partition_element_counts_cannot_overrule_a_nonnull_range() {
+    for null_count in [1, 2] {
+        let summary = |_: &str| {
+            Some(ColumnStatSummary {
+                bound: Some(PropertyBound::Int(1, 1)),
+                null_count: Some(null_count),
+                num_rows: Some(1),
+            })
+        };
+        for expr in ["x = 1", "x IS NOT NULL", "x BETWEEN 0 AND 1"] {
+            let filter = Cql2Filter::parse(expr, None).unwrap();
+            assert_eq!(filter.prune_with(&summary), PruneDecision::MaybeMatch);
+        }
+    }
+}

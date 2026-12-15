@@ -5,7 +5,7 @@ use cogzilla_io::{ByteStore, is_local_or_non_remote_uri};
 use cogzilla_rt::text::percent_decode_utf8;
 use cogzilla_rt::uri::is_geoparquet_path;
 use parqour::geoparquet::{GeoCrsState, GeoParquetSpatialIndex, SpatialBoundEvidence};
-use parqour::{ParquetFile, PhysicalType, ReadError};
+use parqour::{FileMetaData, ParquetFile, PhysicalType, ReadError, Repetition};
 use serde_json::Value;
 
 use crate::CatalogError;
@@ -16,7 +16,9 @@ use crate::datetime::{
 };
 
 use super::decode::{detect_asset_schema, parse_bbox4_ordered};
-use super::{CatalogSourceKind, MAX_MANIFEST_BYTES, OpenedPartition, PartitionSource};
+use super::{
+    CatalogSourceKind, FilterColumn, MAX_MANIFEST_BYTES, OpenedPartition, PartitionSource,
+};
 
 pub(super) fn collect_local_hive_keys(
     uri: &str,
@@ -194,17 +196,21 @@ pub(super) async fn open_parquet_partition_inner<S: ByteStore>(
         .is_some_and(|c| c.edges() != parqour::geoparquet::Edges::Planar);
     let rg_bounds = spatial.row_group_bounds().to_vec();
     let bounds_wgs84 = spatial.file_bounds();
-    let mut prop_leaves = HashMap::new();
-    for leaf in meta.leaves() {
-        if leaf.path().len() == 1 {
-            prop_leaves.insert(leaf.path()[0].clone(), leaf.leaf_index());
-            prop_leaves.insert(format!("properties.{}", leaf.path()[0]), leaf.leaf_index());
-        } else if leaf.path().len() == 2 && leaf.path()[0] == "properties" {
-            prop_leaves.insert(leaf.path()[1].clone(), leaf.leaf_index());
-            prop_leaves.insert(format!("properties.{}", leaf.path()[1]), leaf.leaf_index());
-        } else {
-            prop_leaves.insert(leaf.path().join("."), leaf.leaf_index());
-        }
+    let mut filter_columns = filter_columns(meta);
+    if let Some(li) = geometry_leaf {
+        filter_columns
+            .entry("geometry".into())
+            .or_insert(FilterColumn::value(li));
+    }
+    if let Some(bb) = bbox_cols
+        && !filter_columns.contains_key("bbox")
+        && let Some(parent) = meta.leaves().get(bb.xmin).and_then(|l| {
+            let p = l.path();
+            (p.len() >= 2).then(|| p[..p.len() - 1].join("."))
+        })
+        && let Some(&col) = filter_columns.get(&parent)
+    {
+        filter_columns.insert("bbox".into(), col);
     }
 
     Ok(Arc::new(OpenedPartition {
@@ -221,8 +227,67 @@ pub(super) async fn open_parquet_partition_inner<S: ByteStore>(
         id_leaf,
         asset_schema,
         bounds_wgs84,
-        prop_leaves,
+        filter_columns,
     }))
+}
+
+/// The footer is depth first. A group's first descendant is the next leaf
+/// in schema order. Track the group's own optional ancestors so a present
+/// struct with only NULL children is distinguishable from a NULL struct.
+fn filter_columns(meta: &FileMetaData) -> HashMap<String, FilterColumn> {
+    let mut columns = HashMap::new();
+    let mut ancestors: Vec<(i32, Option<u16>)> = Vec::new();
+    let mut li = 0;
+    for node in meta.schema().iter().skip(1) {
+        while matches!(ancestors.last(), Some((0, _))) {
+            ancestors.pop();
+        }
+        let parent_def = ancestors.last_mut().map_or(Some(0), |(remaining, level)| {
+            *remaining -= 1;
+            *level
+        });
+        let (path, column) = if let Some(n) = node.num_children() {
+            if n == 0 {
+                continue;
+            }
+            // Below a repeated node a group no longer has one presence bit per scene.
+            let level = match node.repetition() {
+                Some(Repetition::Repeated) => None,
+                Some(Repetition::Optional) => parent_def.map(|d| d + 1),
+                _ => parent_def,
+            };
+            ancestors.push((n, level));
+            let Some(def) = level else { continue };
+            let Some(leaf) = meta.leaves().get(li) else {
+                continue;
+            };
+            let path = leaf.path();
+            if path.len() < ancestors.len() {
+                continue;
+            }
+            (
+                &path[..ancestors.len()],
+                FilterColumn {
+                    leaf: li,
+                    group_def: Some(def),
+                },
+            )
+        } else {
+            let Some(leaf) = meta.leaves().get(li) else {
+                break;
+            };
+            let leaf_idx = li;
+            li += 1;
+            (leaf.path(), FilterColumn::value(leaf_idx))
+        };
+        columns.insert(path.join("."), column);
+        if path.len() == 1 {
+            columns.insert(format!("properties.{}", path[0]), column);
+        } else if path.len() == 2 && path[0] == "properties" {
+            columns.insert(path[1].clone(), column);
+        }
+    }
+    columns
 }
 
 pub(super) type HivePartitionMetadata = (
