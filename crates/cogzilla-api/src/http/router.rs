@@ -500,25 +500,6 @@ where
             }
             r
         };
-    if let Some(permit) = aimd_permit.as_mut()
-        && (resp.status().is_client_error()
-            || resp.status().is_server_error()
-            || matches!(
-                resp.status(),
-                StatusCode::NOT_MODIFIED | StatusCode::NO_CONTENT
-            ))
-    {
-        permit.ignore_rtt();
-    }
-    if !is_head
-        && let RespBody::Stream(sb) = resp.body_mut()
-        && let Some(mut permit) = aimd_permit.take()
-    {
-        if sb.ignore_rtt {
-            permit.ignore_rtt();
-        }
-        sb.attach_permit(permit.into_owned(Arc::clone(&engine)));
-    }
     if let Some((path, query)) = as_page
         && resp.body().is_full()
         && resp.status() == StatusCode::OK
@@ -554,69 +535,6 @@ where
     if offers_page && (resp.status().is_success() || resp.status() == StatusCode::NOT_MODIFIED) {
         html::append_vary_accept(resp.headers_mut());
     }
-    let dur_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    {
-        let mut st_buf = [0u8; 40];
-        let mut cur = std::io::Cursor::new(&mut st_buf[..]);
-        if std::io::Write::write_fmt(&mut cur, format_args!("total;dur={dur_ms:.2}")).is_ok() {
-            let n = cur.position() as usize;
-            if let Ok(hv) = HeaderValue::from_bytes(&st_buf[..n]) {
-                resp.headers_mut()
-                    .insert(HeaderName::from_static("server-timing"), hv);
-            }
-        }
-    }
-    log_request(&req_id, &req_method, req_uri.path(), resp.status(), dur_ms);
-    resp.headers_mut().insert(X_REQUEST_ID, req_id);
-    if !resp
-        .headers()
-        .contains_key(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS)
-    {
-        let has_etag = !is_post && resp.headers().contains_key(ETAG);
-        let has_retry_after = resp.headers().contains_key(hyper::header::RETRY_AFTER);
-        let exposed = match (has_etag, has_retry_after) {
-            (true, true) => HeaderValue::from_static("X-Request-Id, ETag, Retry-After"),
-            (true, false) => HeaderValue::from_static("X-Request-Id, ETag"),
-            (false, true) => HeaderValue::from_static("X-Request-Id, Retry-After"),
-            (false, false) => HeaderValue::from_static("X-Request-Id"),
-        };
-        resp.headers_mut()
-            .insert(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS, exposed);
-    }
-    if is_post {
-        if resp
-            .headers()
-            .get(CACHE_CONTROL)
-            .and_then(|v| v.to_str().ok())
-            != Some("no-store")
-        {
-            resp.headers_mut().remove(CACHE_CONTROL);
-        }
-        resp.headers_mut().remove(ETAG);
-    } else if is_get_or_head
-        && resp.status() == StatusCode::OK
-        && !is_health_or_metrics
-        && !resp.headers().contains_key(CACHE_CONTROL)
-    {
-        resp.headers_mut()
-            .insert(CACHE_CONTROL, cache_control_header().clone());
-    }
-
-    let is_html_resp = resp
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| {
-            ct.split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .eq_ignore_ascii_case("text/html")
-        });
-    if is_html_resp {
-        html::apply_security_headers(resp.headers_mut(), html::MAP_VIEWER_CSP);
-    }
-
     let ct_str = resp
         .headers()
         .get(CONTENT_TYPE)
@@ -740,6 +658,98 @@ where
                 resp = not_acceptable_encoding_resp();
             }
         }
+    } else if !identity_allowed
+        && resp.status().is_success()
+        && !matches!(
+            resp.status(),
+            StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT
+        )
+        && req_method != Method::OPTIONS
+        && !resp.headers().contains_key(hyper::header::CONTENT_ENCODING)
+    {
+        resp = not_acceptable_encoding_resp();
+    }
+
+    if let Some(permit) = aimd_permit.as_mut()
+        && (resp.status().is_client_error()
+            || resp.status().is_server_error()
+            || matches!(
+                resp.status(),
+                StatusCode::NOT_MODIFIED | StatusCode::NO_CONTENT
+            ))
+    {
+        permit.ignore_rtt();
+    }
+    if !is_head
+        && let RespBody::Stream(sb) = resp.body_mut()
+        && let Some(mut permit) = aimd_permit.take()
+    {
+        if sb.ignore_rtt {
+            permit.ignore_rtt();
+        }
+        sb.attach_permit(permit.into_owned(Arc::clone(&engine)));
+    }
+    let dur_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    {
+        let mut st_buf = [0u8; 40];
+        let mut cur = std::io::Cursor::new(&mut st_buf[..]);
+        if std::io::Write::write_fmt(&mut cur, format_args!("total;dur={dur_ms:.2}")).is_ok() {
+            let n = cur.position() as usize;
+            if let Ok(hv) = HeaderValue::from_bytes(&st_buf[..n]) {
+                resp.headers_mut()
+                    .insert(HeaderName::from_static("server-timing"), hv);
+            }
+        }
+    }
+    log_request(&req_id, &req_method, req_uri.path(), resp.status(), dur_ms);
+    resp.headers_mut().insert(X_REQUEST_ID, req_id);
+    if !resp
+        .headers()
+        .contains_key(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS)
+    {
+        let has_etag = !is_post && resp.headers().contains_key(ETAG);
+        let has_retry_after = resp.headers().contains_key(hyper::header::RETRY_AFTER);
+        let exposed = match (has_etag, has_retry_after) {
+            (true, true) => HeaderValue::from_static("X-Request-Id, ETag, Retry-After"),
+            (true, false) => HeaderValue::from_static("X-Request-Id, ETag"),
+            (false, true) => HeaderValue::from_static("X-Request-Id, Retry-After"),
+            (false, false) => HeaderValue::from_static("X-Request-Id"),
+        };
+        resp.headers_mut()
+            .insert(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS, exposed);
+    }
+    if is_post {
+        if resp
+            .headers()
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            != Some("no-store")
+        {
+            resp.headers_mut().remove(CACHE_CONTROL);
+        }
+        resp.headers_mut().remove(ETAG);
+    } else if is_get_or_head
+        && resp.status() == StatusCode::OK
+        && !is_health_or_metrics
+        && !resp.headers().contains_key(CACHE_CONTROL)
+    {
+        resp.headers_mut()
+            .insert(CACHE_CONTROL, cache_control_header().clone());
+    }
+
+    let is_html_resp = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("text/html")
+        });
+    if is_html_resp {
+        html::apply_security_headers(resp.headers_mut(), html::MAP_VIEWER_CSP);
     }
 
     if is_head {
