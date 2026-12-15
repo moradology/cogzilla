@@ -1481,3 +1481,44 @@ fn stac_priority_prefers_properties_then_feature_then_datetime() {
         ["properties.tif", "feature.tif", "dated.tif", "undated.tif"]
     );
 }
+
+#[test]
+fn mosaicjson_bounds_require_exactly_four_finite_numbers() {
+    for bounds in [
+        r#"[0,0,null,1,1,"bad"]"#,
+        "[0,0,0,1,1,1]",
+        "[0,0,null,1]",
+        r#"[0,0,"1",1]"#,
+        "[0,0,true,1]",
+        "[0,0,1]",
+        "[0,0,1,1,2]",
+        "[0,0,NaN,1]",
+        "[0,0,1e999,1]",
+    ] {
+        let doc = format!(
+            r#"{{"mosaicjson":"0.0.3","minzoom":0,"maxzoom":2,"bounds":{bounds},"tiles":{{}}}}"#
+        );
+        assert!(MosaicJsonCatalog::from_json_str(&doc).is_err(), "{bounds}");
+        assert!(load_catalog_json_str(&doc).is_err(), "{bounds}");
+    }
+}
+
+#[test]
+fn mosaicjson_single_key_deduplicates_before_limit_like_overviews() {
+    let catalog = MosaicJsonCatalog::from_json_str(
+        r#"{"mosaicjson":"0.0.3","minzoom":0,"maxzoom":2,"tiles":{"0":["a","a","b","a","c"]}}"#,
+    )
+    .unwrap();
+    for z in 0..=2 {
+        let [w, s, e, n] = tile_bounds_3857(TileCoord::new(z, 0, 0)).to_array();
+        assert_eq!(catalog.query_bbox_3857(w, s, e, n), ["a", "b", "c"]);
+        for limit in 0..=4 {
+            let hits = catalog.query_uris_into(w, s, e, n, limit, |uri| uri.to_string());
+            assert_eq!(
+                hits,
+                &["a", "b", "c"][..limit.min(3)],
+                "z={z}, limit={limit}"
+            );
+        }
+    }
+}

@@ -2212,7 +2212,12 @@ impl MosaicJsonCatalog {
                 [-180.0, -WEB_MERCATOR_MAX_LAT, 180.0, WEB_MERCATOR_MAX_LAT]
             }
             Some(v) => {
-                let b = parse_bbox4(v).ok_or_else(|| {
+                // GeoJSON also permits six ordinates. MosaicJSON bounds are strictly 2D.
+                let bounds = v
+                    .as_array()
+                    .filter(|a| a.len() == 4)
+                    .and_then(|_| parse_bbox4(v));
+                let b = bounds.ok_or_else(|| {
                     crate::CatalogError::InvalidJson(
                         "MosaicJSON 'bounds' must be a 4-element finite numeric array [minx, miny, maxx, maxy]"
                             .to_string(),
@@ -2235,7 +2240,9 @@ impl MosaicJsonCatalog {
 
         let mut inferred_qk_zoom: Option<usize> = None;
         let mut uri_pool: Vec<Arc<str>> = Vec::new();
-        let mut uri_intern: HashMap<String, u32, FastHasher> =
+        // Track the last tile offset alongside each ID so even single-key
+        // lookups can take a unique prefix without a per-query set.
+        let mut uri_intern: HashMap<String, (u32, u32), FastHasher> =
             HashMap::with_hasher(FastHasher::new());
         let mut tile_uri_ids: Vec<u32> = Vec::new();
         let mut raw_tiles: Vec<(String, u32, u32)> = Vec::with_capacity(tiles_obj.len());
@@ -2262,13 +2269,17 @@ impl MosaicJsonCatalog {
                     ))
                 })?;
                 let resolved = apply_asset_prefix(asset_prefix, s);
-                let id = if let Some(&existing_id) = uri_intern.get(&resolved) {
-                    existing_id
+                let id = if let Some((existing_id, last_start)) = uri_intern.get_mut(&resolved) {
+                    if *last_start == start {
+                        continue;
+                    }
+                    *last_start = start;
+                    *existing_id
                 } else {
                     let next_id = uri_pool.len() as u32;
                     let arc: Arc<str> = Arc::from(resolved.as_str());
                     uri_pool.push(arc);
-                    uri_intern.insert(resolved, next_id);
+                    uri_intern.insert(resolved, (next_id, start));
                     next_id
                 };
                 tile_uri_ids.push(id);
