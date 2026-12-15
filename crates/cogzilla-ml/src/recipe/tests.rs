@@ -562,3 +562,33 @@ fn toml_unicode_escape_mid_utf8_char_is_a_parse_error_not_a_panic() {
         assert!(parse_simple_toml_recipe(src).is_err(), "src: {src}");
     }
 }
+
+#[test]
+fn validate_recipe_checks_label_mode_before_burning() {
+    let mut recipe: DatasetRecipe = serde_json::from_str(
+        r#"{
+        "modalities": [{"name": "rgb", "uri": "mem://rgb.tif"}],
+        "labels": {"uri": "mem://zones.geojson", "mode": "clas"}
+    }"#,
+    )
+    .unwrap();
+    let err = validate_recipe(&recipe).unwrap_err().to_string();
+    assert!(
+        err.contains("unsupported label burn mode \"clas\""),
+        "{err}"
+    );
+
+    for mode in [
+        "constant",
+        "binary",
+        "class_id",
+        " Class ",
+        "instance_id",
+        "instance",
+        "fractional",
+        "exact_fractional",
+    ] {
+        recipe.labels.as_mut().unwrap().mode = mode.into();
+        validate_recipe(&recipe).unwrap();
+    }
+}

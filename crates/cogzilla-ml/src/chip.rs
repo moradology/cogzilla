@@ -30,7 +30,7 @@ use serde_json::json;
 use crate::MlError;
 use crate::manifest::{ManifestPatch, TempFileGuard, write_atomic};
 use crate::morton::{SplitMix64, belongs_to_shard, parse_shard_spec};
-use crate::recipe::{DatasetRecipe, LabelSpec, ModalityKind, ModalitySpec};
+use crate::recipe::{DatasetRecipe, LabelMode, LabelSpec, ModalityKind, ModalitySpec};
 use crate::tensor::{
     SafeTensorDtype, TarWriter, TensorEntry, encode_safetensors, f32_slice_to_le_bytes,
     i32_slice_to_le_bytes, parse_tar_entries, u32_slice_to_le_bytes,
@@ -511,14 +511,13 @@ fn burn_labels_for_geobox(
     source_crs: &CrsModel,
     spec: &LabelSpec,
 ) -> Result<BurnedLabels, MlError> {
-    let mode_lc = spec.mode.trim().to_ascii_lowercase();
-    let mode = match mode_lc.as_str() {
-        "constant" | "binary" => BurnMode::Constant {
+    let mode = match spec.burn_mode()? {
+        LabelMode::Constant => BurnMode::Constant {
             fill_value: spec.fill_value,
             background: spec.background,
             all_touched: spec.all_touched,
         },
-        "class_id" | "class" => {
+        LabelMode::ClassId => {
             let attr = spec.attribute.as_deref().unwrap_or("class_id");
             BurnMode::ClassId {
                 attribute: attr,
@@ -528,11 +527,11 @@ fn burn_labels_for_geobox(
                 merge: BurnMerge::Last,
             }
         }
-        "instance_id" | "instance" => BurnMode::InstanceId {
+        LabelMode::InstanceId => BurnMode::InstanceId {
             all_touched: spec.all_touched,
             merge: BurnMerge::Last,
         },
-        "fractional" | "exact_fractional" => {
+        LabelMode::Fractional => {
             let usize_map = spec
                 .class_map
                 .as_ref()
@@ -565,11 +564,6 @@ fn burn_labels_for_geobox(
                     max_bytes: None,
                 },
             )?);
-        }
-        other => {
-            return Err(MlError::InvalidArgument(format!(
-                "unsupported label burn mode {other:?}"
-            )));
         }
     };
     Ok(burn_zones_to_grid(

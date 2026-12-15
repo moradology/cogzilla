@@ -146,8 +146,8 @@ fn zonal_stats_honours_exact_and_resample() {
 }
 
 #[test]
-fn build_stats_options_parses_valid_percentiles_and_ignores_invalid() {
-    let default_opts = build_stats_options(None);
+fn build_stats_options_parses_and_deduplicates_percentiles() {
+    let (default_opts, _) = build_stats_options(None).unwrap();
     assert_eq!(
         default_opts.percentiles,
         StatsOptions::default().percentiles
@@ -158,17 +158,13 @@ fn build_stats_options_parses_valid_percentiles_and_ignores_invalid() {
         "p5".to_string(),
         "P50".to_string(),
         "p95.5".to_string(),
-        "p101".to_string(),
-        "p-1".to_string(),
-        "pabc".to_string(),
         "p50.0".to_string(),
         "percentile_75".to_string(),
-        "percentile_101".to_string(),
     ];
-    let parsed = build_stats_options(Some(&requested));
+    let (parsed, keys) = build_stats_options(Some(&requested)).unwrap();
     assert_eq!(parsed.percentiles, vec![5.0, 50.0, 95.5, 75.0]);
     assert_eq!(
-        requested_stat_keys(&requested)[..3],
+        keys.unwrap()[..3],
         ["mean", "percentile_5", "percentile_50"]
     );
 }

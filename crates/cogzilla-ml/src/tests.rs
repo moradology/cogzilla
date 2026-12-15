@@ -327,3 +327,31 @@ fn explicit_nodata_cli_preserves_tokens() {
         assert_eq!(value, token);
     }
 }
+
+#[test]
+fn recipe_conflicts_with_each_shortcut() {
+    for command in ["chip", "pipe", "stats"] {
+        for flag in ["--input", "--labels"] {
+            let mut args = vec![
+                "cogzilla-ml",
+                command,
+                "--manifest",
+                "patches.jsonl",
+                "--recipe",
+                "recipe.toml",
+                flag,
+                "shortcut",
+            ];
+            if command == "chip" {
+                args.extend(["--out", "chips"]);
+            }
+            let err = Cli::try_parse_from(args).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+            let message = err.to_string();
+            assert!(
+                message.contains("--recipe") && message.contains(flag),
+                "{message}"
+            );
+        }
+    }
+}

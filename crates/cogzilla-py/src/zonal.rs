@@ -290,21 +290,38 @@ fn parse_percentile_selector(stat: &str) -> Option<f64> {
         .filter(|p| (0.0..=100.0).contains(p))
 }
 
-/// Map requested stat selectors onto the engine's statistics keys, so every selector
-/// [`build_stats_options`] computes survives the filter in [`flatten_zone_record`]
-/// (`p95` and `P95.0` both become `percentile_95`).
-fn requested_stat_keys(stats: &[String]) -> Vec<String> {
-    stats
-        .iter()
-        .map(|s| match parse_percentile_selector(s) {
-            Some(p) => percentile_key(p),
-            None => s.to_ascii_lowercase(),
-        })
-        .collect()
+/// Validate selectors and build matching engine options and output keys in one pass.
+fn build_stats_options(stats: Option<&[String]>) -> PyResult<(StatsOptions, Option<Vec<String>>)> {
+    let mut opts = StatsOptions::default();
+    let Some(stats) = stats else {
+        return Ok((opts, None));
+    };
+    let mut keys = Vec::with_capacity(stats.len());
+    let mut percentiles = Vec::new();
+    for stat in stats {
+        if let Some(p) = parse_percentile_selector(stat) {
+            if !percentiles.contains(&p) {
+                percentiles.push(p);
+            }
+            keys.push(percentile_key(p));
+            continue;
+        }
+        let key = stat.to_ascii_lowercase();
+        match key.as_str() {
+            "min" | "max" | "mean" | "count" | "sum" | "std" | "median" | "majority"
+            | "minority" | "unique" | "valid_percent" | "masked_pixels" | "valid_pixels"
+            | "area" | "length" | "description" => keys.push(key),
+            _ => return Err(PyValueError::new_err(format!("unknown statistic {stat:?}"))),
+        }
+    }
+    if !percentiles.is_empty() {
+        opts.percentiles = percentiles;
+    }
+    Ok((opts, Some(keys)))
 }
 
 /// Flatten one zone record into a table row. `requested_keys` are engine statistics keys
-/// (see [`requested_stat_keys`]); `None` keeps every scalar statistic.
+/// (see [`build_stats_options`]); `None` keeps every scalar statistic.
 fn flatten_zone_record(
     rec: ZoneStatsRecord,
     requested_keys: Option<&[String]>,
@@ -339,22 +356,6 @@ fn flatten_zone_record(
         }
     }
     row
-}
-
-fn build_stats_options(stats: Option<&[String]>) -> StatsOptions {
-    let mut opts = StatsOptions::default();
-    if let Some(list) = stats {
-        let mut pcts: Vec<f64> = Vec::new();
-        for p in list.iter().filter_map(|s| parse_percentile_selector(s)) {
-            if !pcts.contains(&p) {
-                pcts.push(p);
-            }
-        }
-        if !pcts.is_empty() {
-            opts.percentiles = pcts;
-        }
-    }
-    opts
 }
 
 struct ZonalRunOpts {
@@ -539,7 +540,7 @@ pub fn zonal_stats(
         nodata,
         None,
     )?;
-    let stats_opts = build_stats_options(stats.as_deref());
+    let (stats_opts, requested_keys) = build_stats_options(stats.as_deref())?;
 
     let zones_input = if let Ok(s) = zones.extract::<String>() {
         let trimmed = s.trim();
@@ -583,7 +584,6 @@ pub fn zonal_stats(
         tiler_err,
     )?;
 
-    let requested_keys = stats.as_deref().map(requested_stat_keys);
     let rows: Vec<serde_json::Map<String, serde_json::Value>> = records
         .into_iter()
         .map(|rec| flatten_zone_record(rec, requested_keys.as_deref()))

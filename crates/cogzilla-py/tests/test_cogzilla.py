@@ -82,6 +82,19 @@ def test_reader_properties_and_default_grid():
     assert ds.render(ds.geobox, max_size=2) == ds.render()
 
 
+def test_projected_reader_bounds():
+    grid = cogzilla.GeoBox.centered_utm(10.0, 50.0, width=16, height=16, resolution_m=10.0)
+    raster = cogzilla.RasterArray.from_numpy(np.ones((1, 16, 16), dtype=np.uint8), grid)
+    ds = cogzilla.open_cog(raster.to_cog_bytes(tile_size=16, overviews=False))
+
+    assert ds.crs == "EPSG:32632"
+    assert ds.bounds == ds.geobox.bounds == grid.bounds
+    assert ds.bounds_wgs84 == pytest.approx(ds.geobox.bounds_wgs84)
+    west, south, east, north = ds.bounds_wgs84
+    assert west < 10.0 < east
+    assert south < 50.0 < north
+
+
 def test_default_preview_cap():
     raw = bytearray(_make_minimal_geotiff_bytes(2048, 16))
     # Keep the full image within WGS84 bounds at 1/16 degree per pixel.
@@ -703,6 +716,14 @@ def test_zonal_stats_exact_vs_non_exact_and_resample():
 
     with pytest.raises(ValueError):
         cogzilla.zonal_stats(ds, tri, resample="bogus_mode")
+
+
+@pytest.mark.parametrize("invalid", ["meen", "p101", "p-1", "pabc", "percentile_101"])
+def test_zonal_stats_rejects_unknown_statistics(invalid):
+    ds = cogzilla.open_cog(_make_minimal_geotiff_bytes())
+    zones = {"type": "FeatureCollection", "features": []}
+    with pytest.raises(ValueError, match=invalid):
+        cogzilla.zonal_stats(ds, zones, stats=["mean", invalid])
 
 
 def test_zonal_stats_returns_requested_percentiles():
