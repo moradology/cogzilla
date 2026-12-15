@@ -337,6 +337,10 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
         src_dtype,
     } = *params;
     let gpu = gpu?;
+    // The GPU expression path binds exactly one source. Constants need its mask only.
+    if spec.expr.as_ref().is_some_and(|p| p.used_bands != [1]) {
+        return None;
+    }
     let styled_tif = fmt == OutputFormat::RawF32
         && (opts.rescale.is_some()
             || opts.colormap_explicit
@@ -620,6 +624,7 @@ pub(crate) async fn render_zarr_rect_scalar_with_ctx<Z: ZarrStore>(
         mode_override,
         gpu,
     } = target;
+    spec.validate_expr()?;
     let mode = mode_override.unwrap_or(opts.resample);
     let expr_halo = spec.expr.as_ref().map_or(0, ExprProgram::halo_pixels);
     let alg_halo = alg_halo_pixels(spec.alg.as_ref(), dst_bounds, dst_crs, out_w, out_h);
@@ -659,7 +664,7 @@ pub(crate) async fn render_zarr_rect_scalar_with_ctx<Z: ZarrStore>(
         let eval_w = (out_w as usize) + 2 * alg_halo;
         let eval_h = (out_h as usize) + 2 * alg_halo;
         let mut eval_out = vec![f32::NAN; eval_w * eval_h];
-        prog.eval_plane_with_halo(&[&plane], built.grid_w, built.grid_h, &mut eval_out);
+        super::ops::eval_spatial_expr(&prog, &plane, built.grid_w, built.grid_h, &mut eval_out);
         return Ok((eval_out, spec, alg_halo));
     }
 
@@ -700,6 +705,7 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
         fmt,
     } = *target;
     use crate::plan::RenderPath;
+    spec.validate_expr()?;
     if let Some(ZarrAlg::Vector(name)) = spec.alg {
         return Err(ZarrError::InvalidSelection {
             detail: format!(

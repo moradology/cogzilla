@@ -239,6 +239,27 @@ fn eval_zarr_expr_plane_and_scalar_f64() {
 }
 
 #[test]
+fn scalar_plane_expr_uses_only_available_bands() {
+    for expr in ["42", "b2", "b1+b2"] {
+        let prog = crate::ExprProgram::compile(expr).unwrap();
+        let plane = vec![7., f32::NAN];
+        let values = eval_zarr_expr_plane(&prog, std::slice::from_ref(&plane), 2);
+        let spec = ZarrRenderSpec {
+            expr: Some(prog),
+            ..Default::default()
+        };
+        for result in [values, eval_scalar_plane_expr_f32(plane, &spec)] {
+            if expr == "42" {
+                assert_eq!(result[0], 42.);
+            } else {
+                assert!(result[0].is_nan());
+            }
+            assert!(result[1].is_nan());
+        }
+    }
+}
+
+#[test]
 fn parse_lon_lat_pair_handles_valid_and_invalid_inputs() {
     assert_eq!(
         parse_lon_lat_pair(" 12.5 , -34.25 ", "lon,lat").unwrap(),

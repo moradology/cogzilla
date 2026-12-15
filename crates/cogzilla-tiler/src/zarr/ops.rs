@@ -219,6 +219,15 @@ pub fn eval_zarr_expr_plane(
     band_planes: &[Vec<f32>],
     len: usize,
 ) -> Vec<f32> {
+    // Direct callers may bypass compile_zarr_pointwise_expressions.
+    if prog.used_bands.iter().any(|&b| {
+        b == 0
+            || band_planes
+                .get(usize::from(b - 1))
+                .is_none_or(|p| p.len() < len)
+    }) {
+        return vec![f32::NAN; len];
+    }
     let mut out = Vec::with_capacity(len);
     let mut slot_vals = vec![0.0f32; prog.used_bands.len()];
     for i in 0..len {
@@ -430,16 +439,56 @@ pub fn resolve_zarr_feature_bounds(
     Ok((dst_crs, dst_epsg, dst_bounds))
 }
 
+/// Constants have no VM inputs, but still inherit the sampled plane's validity.
+pub(super) fn eval_single_band_expr(plane: &mut [f32], prog: &crate::ExprProgram) {
+    match prog.used_bands.as_slice() {
+        [] => {
+            let constant = prog.eval(&[]);
+            for v in plane {
+                *v = if v.is_finite() { constant } else { f32::NAN };
+            }
+        }
+        [1] => {
+            for v in plane {
+                *v = if v.is_finite() {
+                    prog.eval(&[*v])
+                } else {
+                    f32::NAN
+                };
+            }
+        }
+        // Infallible public plane helpers can receive an unchecked render spec.
+        _ => plane.fill(f32::NAN),
+    }
+}
+
+pub(super) fn eval_spatial_expr(
+    prog: &crate::ExprProgram,
+    plane: &[f32],
+    w: usize,
+    h: usize,
+    out: &mut [f32],
+) {
+    if !prog.used_bands.is_empty() {
+        prog.eval_plane_with_halo(&[plane], w, h, out);
+        return;
+    }
+    prog.eval_plane_with_halo(&[], w, h, out);
+    let halo = prog.halo_pixels();
+    let core_w = w - 2 * halo;
+    for (row, src) in out.chunks_mut(core_w).zip(plane.chunks_exact(w).skip(halo)) {
+        for (v, sample) in row.iter_mut().zip(&src[halo..]) {
+            if !sample.is_finite() {
+                *v = f32::NAN;
+            }
+        }
+    }
+}
+
 /// Evaluate an optional single-band expression on a scalar `f32` plane in place, returning `Vec<f32>`.
 pub fn eval_scalar_plane_expr_f32(mut plane: Vec<f32>, spec: &ZarrRenderSpec) -> Vec<f32> {
     if let Some(prog) = spec.expr.as_ref() {
-        for v in &mut plane {
-            *v = if v.is_finite() {
-                prog.eval(&[*v])
-            } else {
-                f32::NAN
-            };
-        }
+        eval_single_band_expr(&mut plane, prog);
     }
     plane
 }

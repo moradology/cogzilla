@@ -138,7 +138,23 @@ pub struct ZarrRenderSpec {
     pub color_formula: Option<ColorFormula>,
 }
 
+pub(super) fn validate_single_band_expr(prog: &ExprProgram) -> Result<(), ZarrError> {
+    match prog.used_bands.as_slice() {
+        [] | [1] => Ok(()),
+        bands => Err(ZarrError::InvalidSelection {
+            detail: format!("Zarr single-band expression only supports band b1, got {bands:?}"),
+        }),
+    }
+}
+
 impl ZarrRenderSpec {
+    pub(super) fn validate_expr(&self) -> Result<(), ZarrError> {
+        if let Some(prog) = &self.expr {
+            validate_single_band_expr(prog)?;
+        }
+        Ok(())
+    }
+
     /// Expressions consume filtered linear power, even when the filter requests dB.
     pub(crate) fn speckle_filter(&self) -> Option<SpeckleAlgorithm> {
         let Some(ZarrAlg::Speckle(alg)) = self.alg else {
@@ -174,11 +190,7 @@ impl ZarrRenderSpec {
                 }
             })?
         };
-        if prog.used_bands.iter().any(|&b| b > 1) {
-            return Err(ZarrError::InvalidSelection {
-                detail: format!("Zarr single-band expression '{s}' only supports band b1"),
-            });
-        }
+        validate_single_band_expr(&prog)?;
         Ok(prog)
     }
 }
