@@ -638,7 +638,8 @@ unsafe fn bilinear_row_flat_simd<const N: usize>(
     }
 }
 
-#[inline(always)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn bilinear_row_flat_dispatch<const N: usize>(
     u_coords: &[f32; N],
     base_col: u32,
@@ -776,7 +777,8 @@ unsafe fn bilinear_row_typed_simd<T: Copy, F: Fn(T) -> f32, const N: usize>(
     }
 }
 
-#[inline(always)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn bilinear_row_typed_dispatch<T: Copy, F: Fn(T) -> f32, const N: usize>(
     u_coords: &[f32; N],
     base_col: u32,
@@ -998,7 +1000,8 @@ pub(crate) fn sample_bilinear_outlined<const CLEAN: bool>(
     sample_bilinear::<CLEAN>(src, u, v)
 }
 
-#[inline(always)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn sample_bilinear<const CLEAN: bool>(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
     if CLEAN || (src.scale_offset().is_some() && src.clean_interpolation() && u >= 0.0 && v >= 0.0)
     {
