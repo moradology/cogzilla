@@ -131,7 +131,7 @@ The `verify` job in [`.github/workflows/publish-crates.yml`](../.github/workflow
 
 ### Baseline pinning and transition to crates.io
 
-1. **Before the first crates.io publish** (initial baseline): `scripts/check_semver.py` defaults to `--baseline-rev <DEFAULT_BASELINE_REV>`, a pinned Git commit SHA recording the agreed public surface for `cogzilla-tiler` and `cogzilla-api` (currently `384516b383b387ceb858fa89c36f7fef7d2f1c0d`). The `verify` job checks out with `fetch-depth: 0` so Git revision baselines resolve reliably.
+1. **Before the first crates.io publish** (initial baseline): `scripts/check_semver.py` defaults to `--baseline-rev <DEFAULT_BASELINE_REV>`, a pinned Git commit SHA recording the agreed public surface for `cogzilla-tiler` and `cogzilla-api` (currently `feef734794c672b5fa6ae466be2f755593930126`). The `verify` job checks out with `fetch-depth: 0` so Git revision baselines resolve reliably.
 2. **After `cogzilla-tiler` and `cogzilla-api` are published to crates.io**: compare against the latest published registry version using `--baseline-version <X.Y.Z>` (or `semver_baseline_version` in `workflow_dispatch`), and update the default baseline when cutting a new minor/major release line.
 
 ### Running locally and in GitHub Actions
