@@ -420,7 +420,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /cog/bbox/{minx},{miny},{maxx},{maxy}.{format}": {
-      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {format}* url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {format}* colormap_2d url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render Cloud Optimized GeoTIFF bounding-box crop",
       "tags": [
@@ -428,7 +428,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /cog/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}": {
-      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {width}* {height}* {format}* url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {width}* {height}* {format}* colormap_2d url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render sized Cloud Optimized GeoTIFF bounding-box crop",
       "tags": [
@@ -524,7 +524,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /cog/preview": {
-      "parameters": "url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs format",
+      "parameters": "colormap_2d url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs format",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render Cloud Optimized GeoTIFF preview (auto format)",
       "tags": [
@@ -532,7 +532,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /cog/preview.{format}": {
-      "parameters": "{format}* url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs",
+      "parameters": "{format}* colormap_2d url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render Cloud Optimized GeoTIFF preview",
       "tags": [
@@ -540,7 +540,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /cog/preview/{width}x{height}.{format}": {
-      "parameters": "{width}* {height}* {format}* url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs",
+      "parameters": "{width}* {height}* {format}* colormap_2d url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render sized Cloud Optimized GeoTIFF preview",
       "tags": [
