@@ -1090,7 +1090,8 @@ fn cubic_weights<T: ResampleFloat>(t: T) -> [T; 4] {
     ]
 }
 
-#[inline(always)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub fn sample_cubic(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
     let Some(p) = stencil::BandStencil::for_band(src, u, v) else {
         return f32::NAN;
@@ -1252,7 +1253,8 @@ pub fn sample_general_unwidened(
     sample_general_unwidened_impl::<f32>(src, u, v, scale_x as f64, scale_y as f64, mode)
 }
 
-#[inline(always)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn sample_general_unwidened_impl<T: ResampleFloat>(
     src: &BandSource<'_>,
     u: T,
