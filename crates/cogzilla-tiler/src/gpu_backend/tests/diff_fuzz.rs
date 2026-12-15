@@ -551,15 +551,9 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
                     },
                 )
                 .unwrap_or_else(|| panic!("pin4 ({label}): GPU must dispatch"));
-            let denom = cogzilla_raster::safe_rescale_denom(rmin, rmax);
-            let inv = if denom.is_finite() {
-                255.0 / denom
-            } else {
-                0.0
-            };
             let mut cpu_rgba = vec![0u8; 256 * 4];
             for (i, &val) in vals.iter().enumerate() {
-                let idx = (((val - rmin) * inv).clamp(0.0, 255.0) as usize).min(255);
+                let idx = usize::from(cogzilla_kernel::rescale_byte(val, rmin, rmax));
                 let [r, g, b] = lut[idx];
                 cpu_rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
             }
@@ -1055,6 +1049,7 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
         let u_arr: Box<[f32; DEM_N]> = u_vec.clone().into_boxed_slice().try_into().unwrap();
         let v_arr: Box<[f32; DEM_N]> = v_vec.clone().into_boxed_slice().try_into().unwrap();
         let plan = CoordPlan::<DEM_N>::Separable1D {
+            origin: Default::default(),
             u: u_arr,
             v: v_arr,
             src_min_col: 0,
@@ -1215,6 +1210,7 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
         let u_arr: Box<[f32; DEM_N]> = u_vec.clone().into_boxed_slice().try_into().unwrap();
         let v_arr: Box<[f32; DEM_N]> = v_vec.clone().into_boxed_slice().try_into().unwrap();
         let plan = CoordPlan::<DEM_N>::Separable1D {
+            origin: Default::default(),
             u: u_arr,
             v: v_arr,
             src_min_col: 0,

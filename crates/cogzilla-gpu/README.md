@@ -43,6 +43,15 @@ println!("GPU adapter: {}", ctx.info.name);
 # Ok::<(), cogzilla_gpu::GpuError>(())
 ```
 
+On headless Linux, software adapters such as Mesa Lavapipe are filtered out by default.
+To opt in, set `COGZILLA_ALLOW_SOFTWARE_GPU=1` and pass `GpuOptions::from_env()` to
+`GpuContext::new`, or pass `GpuOptions { allow_software: true, ..Default::default() }`.
+
+The first uncaptured error or device-loss callback permanently marks that context
+unhealthy. `check_healthy()` then returns `GpuError::DeviceLost` with the first cause.
+Fall back to CPU on initialization or calibration failure. To resume GPU work after
+device loss, create a new `GpuContext`.
+
 ## Features & Toolchain Requirements
 
 - **No optional Cargo features**: compiling `cogzilla-gpu` always enables the full `wgpu` compute backend.

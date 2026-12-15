@@ -554,7 +554,7 @@ pub fn py_buffer_to_bytes(obj: &Bound<'_, PyAny>) -> PyResult<Bytes> {
         }
     }
     Err(PyBufferError::new_err(
-        "expected a str path/URL, bytes, bytearray, or memoryview",
+        "expected a str or os.PathLike path/URL, bytes, bytearray, or memoryview",
     ))
 }
 

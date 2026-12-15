@@ -231,3 +231,31 @@ fn geobox_from_bbox_resolution_pad_crop_and_centered_utm_validation() {
         assert!(bad_tile.is_instance_of::<BadRequestError>(py));
     });
 }
+
+#[test]
+fn geobox_formats_authority_codes_consistently_after_grid_operations() {
+    for (raw, expected) in [
+        ("4326", "EPSG:4326"),
+        (" epsg:3857 ", "EPSG:3857"),
+        ("OGC:CRS84", "EPSG:4326"),
+        ("ESRI:54009", "ESRI:54009"),
+    ] {
+        let grid = PyGeoBox::new(raw, (1., 0., 0., 0., -1., 2.), 2, 2).unwrap();
+        assert_eq!(grid.crs(), expected);
+        assert_eq!(grid.pad(2).unwrap().crop(2).unwrap().crs(), expected);
+        assert_eq!(PyGeoBox::from_geobox(grid.inner).crs(), expected);
+    }
+}
+
+#[test]
+fn custom_crs_preserves_central_meridian() {
+    let grids = [15, 30].map(|lon| {
+        let raw = format!("+proj=moll +lon_0={lon} +datum=WGS84");
+        let grid = PyGeoBox::from_bbox([0., 0., 2., 2.], &raw, 2, 2).unwrap();
+        assert_eq!(grid.crs(), raw);
+        let rebuilt = PyGeoBox::new(&grid.crs(), grid.transform(), 2, 2).unwrap();
+        assert_eq!(grid.inner, rebuilt.inner);
+        grid
+    });
+    assert_ne!(grids[0].crs(), grids[1].crs());
+}

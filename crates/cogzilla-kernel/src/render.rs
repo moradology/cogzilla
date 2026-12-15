@@ -179,6 +179,45 @@ impl ResampleMode {
             Self::Sum => "sum",
         }
     }
+
+    /// Select a GDAL Q1, median or Q3 from valid samples using a total-order comparator.
+    /// Each overlapping cell contributes once, including partially covered cells.
+    /// Returns None for empty input or a different resampling mode.
+    pub fn order_statistic_by<T: Copy>(
+        self,
+        mut values: impl Iterator<Item = T>,
+        cmp: impl FnMut(&T, &T) -> std::cmp::Ordering,
+    ) -> Option<T> {
+        let mut stack = [values.next()?; 64];
+        let mut len = 1;
+        let mut heap = Vec::new();
+        while let Some(value) = values.next() {
+            if len == stack.len() {
+                heap.reserve(128);
+                heap.extend_from_slice(&stack);
+                heap.push(value);
+                heap.extend(values);
+                break;
+            }
+            stack[len] = value;
+            len += 1;
+        }
+        let samples = if heap.is_empty() {
+            &mut stack[..len]
+        } else {
+            heap.as_mut_slice()
+        };
+        // GDAL 3.12 GWKAverageOrModeThread selects ceil(q * n) - 1.
+        let n = samples.len();
+        let rank = match self {
+            Self::Q1 => (n - 1) / 4,
+            Self::Med => (n - 1) / 2,
+            Self::Q3 => n - 1 - n / 4,
+            _ => return None,
+        };
+        samples.sort_unstable_by(cmp);
+        Some(samples[rank])
+    }
 }
 
 impl std::fmt::Display for ResampleMode {
@@ -226,7 +265,9 @@ pub enum JxlIntent {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum OutputFormat {
     Png,
-    /// `quality: None` = lossless WebP, `Some(q)` = lossy quality (e.g. `82.0`).
+    /// Native `c-codecs` uses lossless WebP for `None` and lossy quality for `Some(q)`.
+    /// Pure Rust (`webp-encode` without native C codecs, including WASM) always
+    /// writes lossless VP8L and ignores `quality`.
     Webp {
         quality: Option<f32>,
     },
@@ -313,27 +354,72 @@ impl std::str::FromStr for OutputFormat {
     type Err = cogzilla_raster::ParseEnumError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_with_unknown(s, |formats| {
+            format!(
+                "unknown output format '{s}' (expected one of: {})",
+                formats.join(", ")
+            )
+        })
+    }
+}
+
+impl OutputFormat {
+    /// Parse a raster format, letting a caller with additional formats customize
+    /// the unknown-name message. Disabled encoders retain their feature errors.
+    pub fn parse_with_unknown(
+        s: &str,
+        unknown: impl FnOnce(&[&str]) -> String,
+    ) -> Result<Self, cogzilla_raster::ParseEnumError> {
+        const WEBP: bool = cfg!(any(
+            feature = "webp-encode",
+            all(feature = "c-codecs", not(target_arch = "wasm32"))
+        ));
+        const JPEG: bool = cfg!(any(
+            feature = "jpeg-encode",
+            all(feature = "mozjpeg", not(target_arch = "wasm32"))
+        ));
+        const AVIF: bool = cfg!(all(feature = "avif-encode", not(target_arch = "wasm32")));
+        const JXL: bool = cfg!(all(feature = "jxl-encode", not(target_arch = "wasm32")));
         match s.trim().to_ascii_lowercase().as_str() {
             "png" => Ok(Self::Png),
+            "webp" if !WEBP => Err(cogzilla_raster::ParseEnumError(
+                "webp requires the 'webp-encode' feature or native 'c-codecs'".into(),
+            )),
+            "jpeg" | "jpg" if !JPEG => Err(cogzilla_raster::ParseEnumError(
+                "jpeg requires the 'jpeg-encode' feature or native 'mozjpeg'".into(),
+            )),
+            "avif" if !AVIF => Err(cogzilla_raster::ParseEnumError(
+                "avif requires the 'avif-encode' feature on a non-WASM target".into(),
+            )),
+            "jxl" if !JXL => Err(cogzilla_raster::ParseEnumError(
+                "jxl requires the 'jxl-encode' feature on a non-WASM target".into(),
+            )),
             "webp" => Ok(Self::Webp {
                 quality: Some(82.0),
             }),
             "jpeg" | "jpg" => Ok(Self::Jpeg { quality: 85 }),
-            #[cfg(feature = "avif-encode")]
             "avif" => Ok(Self::Avif {
                 quality: crate::avif::DEFAULT_AVIF_QUALITY,
                 speed: crate::avif::DEFAULT_AVIF_SPEED,
             }),
-            #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
             "jxl" => Ok(Self::jxl(None, true)),
             "raw_f32" => Ok(Self::RawF32),
             "raw_f64" => Ok(Self::RawF64),
             "npy" => Ok(Self::Npy),
             "npy_f64" => Ok(Self::NpyF64),
             "raw_rgba" => Ok(Self::RawRgba),
-            _ => Err(cogzilla_raster::ParseEnumError(format!(
-                "unknown output format '{s}' (expected one of: png, webp, jpeg, avif, jxl, raw_f32, raw_f64, npy, npy_f64, raw_rgba)"
-            ))),
+            _ => {
+                let mut formats = vec!["png"];
+                for (enabled, name) in
+                    [(WEBP, "webp"), (JPEG, "jpeg"), (AVIF, "avif"), (JXL, "jxl")]
+                {
+                    if enabled {
+                        formats.push(name);
+                    }
+                }
+                formats.extend(["raw_f32", "raw_f64", "npy", "npy_f64", "raw_rgba"]);
+                Err(cogzilla_raster::ParseEnumError(unknown(&formats)))
+            }
         }
     }
 }
@@ -603,7 +689,7 @@ thread_local! {
 #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
 unsafe fn bilinear_row_flat_simd<const N: usize>(
     u_coords: &[f32; N],
-    base_col: u32,
+    base_col: i32,
     row0_ptr: *const f32,
     row1_ptr: *const f32,
     max_x: i32,
@@ -651,7 +737,7 @@ unsafe fn bilinear_row_flat_simd<const N: usize>(
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn bilinear_row_flat_dispatch<const N: usize>(
     u_coords: &[f32; N],
-    base_col: u32,
+    base_col: i32,
     row0: &[f32],
     row1: &[f32],
     fy: f32,
@@ -736,7 +822,7 @@ fn bilinear_row_flat_dispatch<const N: usize>(
 #[cfg_attr(not(target_arch = "x86_64"), inline)]
 unsafe fn bilinear_row_typed_simd<T: Copy, F: Fn(T) -> f32, const N: usize>(
     u_coords: &[f32; N],
-    base_col: u32,
+    base_col: i32,
     row0_ptr: *const T,
     row1_ptr: *const T,
     max_x: i32,
@@ -797,7 +883,7 @@ unsafe fn bilinear_row_typed_simd<T: Copy, F: Fn(T) -> f32, const N: usize>(
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn bilinear_row_typed_dispatch<T: Copy, F: Fn(T) -> f32, const N: usize>(
     u_coords: &[f32; N],
-    base_col: u32,
+    base_col: i32,
     row0: &[T],
     row1: &[T],
     fy: f32,
@@ -872,9 +958,9 @@ fn bilinear_row_typed_dispatch<T: Copy, F: Fn(T) -> f32, const N: usize>(
 /// Unified single-block typed view for clean (`no_nodata`, exact `f32` base, `w/h >= 2`) bands.
 #[derive(Clone, Copy)]
 enum SingleBlockRef<'a> {
-    F32(&'a [f32], u32, u32, usize),
-    U16(&'a [u16], u32, u32, usize),
-    U8(&'a [u8], u32, u32, usize),
+    F32(&'a [f32], i32, i32, usize),
+    U16(&'a [u16], i32, i32, usize),
+    U8(&'a [u8], i32, i32, usize),
 }
 
 impl<'a> SingleBlockRef<'a> {
@@ -892,14 +978,14 @@ impl<'a> SingleBlockRef<'a> {
     }
 
     #[inline(always)]
-    fn base_col(&self) -> u32 {
+    fn base_col(&self) -> i32 {
         match *self {
             Self::F32(_, bc, _, _) | Self::U16(_, bc, _, _) | Self::U8(_, bc, _, _) => bc,
         }
     }
 
     #[inline(always)]
-    fn base_row(&self) -> u32 {
+    fn base_row(&self) -> i32 {
         match *self {
             Self::F32(_, _, br, _) | Self::U16(_, _, br, _) | Self::U8(_, _, br, _) => br,
         }
@@ -990,7 +1076,7 @@ impl<'a> SingleBlockRef<'a> {
 /// Branchless inline floor returning `(floor_i32, frac)` without calling libm `floorf` on
 /// baseline x86-64 SSE2 builds (where `f32::floor` emits a `floorf@PLT` call per pixel).
 #[inline(always)]
-fn fast_floor_i32(x: f32) -> (i32, f32) {
+pub(crate) fn fast_floor_i32(x: f32) -> (i32, f32) {
     #[cfg(any(
         target_arch = "aarch64",
         target_arch = "wasm32",
@@ -1025,11 +1111,20 @@ pub(crate) fn sample_bilinear_outlined<const CLEAN: bool>(
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn sample_bilinear<const CLEAN: bool>(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
-    if CLEAN || (src.scale_offset().is_some() && src.clean_interpolation() && u >= 0.0 && v >= 0.0)
+    if CLEAN
+        || (src.scale_offset().is_some() && src.clean_interpolation() && src.contains_sample(u, v))
     {
-        let (x, fx) = fast_floor_i32(u);
-        let (y, fy) = fast_floor_i32(v);
-        if CLEAN || (x < src.ifd_w().saturating_sub(1) && y < src.ifd_h().saturating_sub(1)) {
+        let ((x, fx), (y, fy)) = if CLEAN {
+            src.clean_floor(u, v)
+        } else {
+            (src.floor_x(u), src.floor_y(v))
+        };
+        if CLEAN
+            || (x >= 0
+                && y >= 0
+                && x < src.ifd_w().saturating_sub(1)
+                && y < src.ifd_h().saturating_sub(1))
+        {
             let (a, b, c, d) = src.raw_quad_inbounds(x as u32, y as u32);
             let raw = blend_clean_quad(a, b, c, d, fx, fy);
             if CLEAN || raw.is_finite() {
@@ -1091,26 +1186,19 @@ pub fn native_center_f32(px: usize, src: u32, dst: usize) -> f32 {
 }
 
 #[inline(always)]
-fn nearest_block_index(x: f32, origin: u32, max: i32) -> usize {
-    let idx = nearest_index(x);
-    if idx <= 0 {
-        0
-    } else {
-        (idx as u32).saturating_sub(origin).min(max.max(0) as u32) as usize
-    }
+fn nearest_block_index(x: f32, origin: i32, max: i32) -> usize {
+    nearest_index(x).saturating_sub(origin).clamp(0, max.max(0)) as usize
 }
 
 #[inline(always)]
 fn sample_nearest<const CLEAN: bool>(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
-    if !CLEAN && (!u.is_finite() || !v.is_finite()) {
-        return f32::NAN;
-    }
-    let x = nearest_index(u);
-    let y = nearest_index(v);
     if CLEAN {
-        src.sample_inbounds(x as u32, y as u32)
+        let (x, y) = src.clean_nearest(u, v);
+        src.sample_inbounds(x, y)
+    } else if u.is_finite() && v.is_finite() {
+        src.sample_checked(src.nearest_x(u), src.nearest_y(v))
     } else {
-        src.sample_checked(x, y)
+        f32::NAN
     }
 }
 
@@ -1259,10 +1347,11 @@ pub fn sample_general(src: &BandSource<'_>, u: f32, v: f32, mode: ResampleMode) 
 ///
 /// For footprint-based modes (`Average`, `Mode`, `Rms`, `Min`, `Max`, `Med`, `Q1`, `Q3`, `Sum`),
 /// integrates over the exact source-pixel box `[u + 0.5 - 0.5*scale_x, u + 0.5 + 0.5*scale_x] x
-/// [v + 0.5 - 0.5*scale_y, v + 0.5 + 0.5*scale_y]` weighted by exact overlap area:
+/// [v + 0.5 - 0.5*scale_y, v + 0.5 + 0.5*scale_y]`:
 /// - At 1:1 scale (`scale_x == 1, scale_y == 1`), reads the exact single source pixel (0 blur).
 /// - At exact integer factors (2x, 4x, 8x, ...), computes the exact block mean / mode / stat.
-/// - At non-integer factors, weights each overlapped source pixel by its exact overlap area.
+/// - At non-integer factors, average, sum, RMS and mode use overlap area. Min, max and
+///   the GDAL order statistics (Q1, Med, Q3) count each valid overlapping cell once.
 ///
 /// `Bilinear`, `Cubic`, `CubicSpline` and `Lanczos` widen their kernel like GDAL when the footprint
 /// shrinks the image (see [`sample_kernel_widened`]).
@@ -1311,8 +1400,12 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
     if mode.is_footprint() {
         return sample_footprint_exact_impl::<T>(
             src,
-            support::horizontal_footprint(src, u.to_f64(), scale_x),
-            support::footprint_axis(v.to_f64(), scale_y, src.ifd_h()),
+            support::horizontal_footprint(src, u.to_f64() + f64::from(T::origin(src).col), scale_x),
+            support::footprint_axis(
+                v.to_f64() + f64::from(T::origin(src).row),
+                scale_y,
+                src.ifd_h(),
+            ),
             mode,
         );
     }
@@ -1327,6 +1420,8 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
         ResampleMode::CubicSpline => {
             let (x0, fx) = u.floor_and_frac();
             let (y0, fy) = v.floor_and_frac();
+            let x0 = x0.saturating_add(T::origin(src).col);
+            let y0 = y0.saturating_add(T::origin(src).row);
             let wx = T::cubic_spline_weights(fx);
             let wy = T::cubic_spline_weights(fy);
             let w_lim = src.ifd_w();
@@ -1335,13 +1430,13 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
             let mut wsum = T::ZERO;
             let mut wtot = T::ZERO;
             for j in 0..4 {
-                let ry = y0 + (j as i32) - 1;
+                let ry = y0.saturating_add(j as i32 - 1);
                 let wyj = wy[j];
                 if ry < 0 || ry >= h_lim {
                     continue;
                 }
                 for i in 0..4 {
-                    let rx = x0 + (i as i32) - 1;
+                    let rx = x0.saturating_add(i as i32 - 1);
                     if !src.periodic_x() && (rx < 0 || rx >= w_lim) {
                         continue;
                     }
@@ -1363,6 +1458,8 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
         ResampleMode::Lanczos => {
             let (x0, fx) = u.floor_and_frac();
             let (y0, fy) = v.floor_and_frac();
+            let x0 = x0.saturating_add(T::origin(src).col);
+            let y0 = y0.saturating_add(T::origin(src).row);
             let (one, two, three) = (T::from_f64(1.0), T::from_f64(2.0), T::from_f64(3.0));
             let wx = [
                 T::lanczos3_weight(-two - fx),
@@ -1386,14 +1483,14 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
             let mut sum = T::ZERO;
             let mut wsum = T::ZERO;
             for j in 0..6 {
-                let ry = y0 + (j as i32) - 2;
+                let ry = y0.saturating_add(j as i32 - 2);
                 let wyj = wy[j];
                 for i in 0..6 {
                     let w = wx[i] * wyj;
                     if T::SKIP_ZERO_LANCZOS_WEIGHT && w == T::ZERO {
                         continue;
                     }
-                    let s = T::sample_checked(src, x0 + (i as i32) - 2, ry);
+                    let s = T::sample_checked(src, x0.saturating_add(i as i32 - 2), ry);
                     if !s.is_nan() {
                         sum += s * w;
                         wsum += w;
@@ -1409,23 +1506,25 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
         ResampleMode::Gauss => {
             let w_lim = src.ifd_w();
             let h_lim = src.ifd_h();
-            let cx = u.to_f64().round() as i32;
-            let cy = v.to_f64().round() as i32;
+            let abs_x = u.to_f64() + f64::from(T::origin(src).col);
+            let cx = abs_x.round() as i32;
+            let abs_y = v.to_f64() + f64::from(T::origin(src).row);
+            let cy = abs_y.round() as i32;
             let mut sum = T::ZERO;
             let mut wsum = T::ZERO;
             let mut wtot = T::ZERO;
             for dy in -1..=1 {
-                let ry = cy + dy;
+                let ry = cy.saturating_add(dy);
                 if ry < 0 || ry >= h_lim {
                     continue;
                 }
-                let ydiff = T::from_f64(ry as f64) - v;
+                let ydiff = T::from_f64(f64::from(ry) - abs_y);
                 for dx in -1..=1 {
-                    let rx = cx + dx;
+                    let rx = cx.saturating_add(dx);
                     if !src.periodic_x() && (rx < 0 || rx >= w_lim) {
                         continue;
                     }
-                    let xdiff = T::from_f64(rx as f64) - u;
+                    let xdiff = T::from_f64(f64::from(rx) - abs_x);
                     let w = (T::GAUSS_NEG_COEFF * (xdiff * xdiff + ydiff * ydiff)).exp();
                     wtot += w;
                     let s = T::sample_checked(src, rx, ry);
@@ -1481,6 +1580,7 @@ trait ResampleFloat:
     const POINT_WEIGHT_EPS: Self;
     const SKIP_ZERO_LANCZOS_WEIGHT: bool;
 
+    fn origin(src: &BandSource<'_>) -> cogzilla_proj::PlanOrigin;
     fn sample_checked(src: &BandSource<'_>, ix: i32, iy: i32) -> Self;
     fn contains_sample(src: &BandSource<'_>, u: Self, v: Self) -> bool;
     fn is_nan(self) -> bool;
@@ -1491,7 +1591,6 @@ trait ResampleFloat:
     fn floor_and_frac(self) -> (i32, Self);
     fn normalize_zero_bits(self) -> (Self::Bits, Self);
     fn total_cmp(&self, other: &Self) -> std::cmp::Ordering;
-    fn lerp(lo: Self, hi: Self, frac: f64) -> Self;
 
     fn sample_nearest_point(src: &BandSource<'_>, u: Self, v: Self) -> Self;
     fn sample_bilinear_point(src: &BandSource<'_>, u: Self, v: Self) -> Self;
@@ -1508,6 +1607,9 @@ trait ResampleFloat:
 }
 
 impl ResampleFloat for f32 {
+    fn origin(src: &BandSource<'_>) -> cogzilla_proj::PlanOrigin {
+        src.origin()
+    }
     type Bits = u32;
     const ZERO: Self = 0.0;
     const ZERO_BITS: Self::Bits = 0;
@@ -1558,11 +1660,6 @@ impl ResampleFloat for f32 {
     #[inline(always)]
     fn total_cmp(&self, other: &Self) -> std::cmp::Ordering {
         f32::total_cmp(self, other)
-    }
-    #[inline(always)]
-    fn lerp(lo: Self, hi: Self, frac: f64) -> Self {
-        let f = frac as f32;
-        lo * (1.0 - f) + hi * f
     }
     #[inline(always)]
     fn sample_nearest_point(src: &BandSource<'_>, u: Self, v: Self) -> Self {
@@ -1619,6 +1716,9 @@ impl ResampleFloat for f32 {
 }
 
 impl ResampleFloat for f64 {
+    fn origin(_: &BandSource<'_>) -> cogzilla_proj::PlanOrigin {
+        Default::default()
+    }
     type Bits = u64;
     const ZERO: Self = 0.0;
     const ZERO_BITS: Self::Bits = 0;
@@ -1670,10 +1770,6 @@ impl ResampleFloat for f64 {
     #[inline(always)]
     fn total_cmp(&self, other: &Self) -> std::cmp::Ordering {
         f64::total_cmp(self, other)
-    }
-    #[inline(always)]
-    fn lerp(lo: Self, hi: Self, frac: f64) -> Self {
-        lo * (1.0 - frac) + hi * frac
     }
     #[inline(always)]
     fn sample_nearest_point(src: &BandSource<'_>, u: Self, v: Self) -> Self {
@@ -1776,7 +1872,7 @@ impl NativeFootprint {
     }
 }
 
-/// Weight each valid source pixel by its exact overlap with the source corner box.
+/// Aggregate valid source pixels inside the source corner box.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn sample_footprint_exact_impl<T: ResampleFloat>(
@@ -1788,8 +1884,23 @@ fn sample_footprint_exact_impl<T: ResampleFloat>(
     if x1 <= x0 || y1 <= y0 {
         return T::NAN;
     }
-    let (ix0, ix1) = (cols.start, cols.end - 1);
-    let (iy0, iy1) = (rows.start, rows.end - 1);
+    // GDAL's GWKAverageOrModeComputeSourceCoords bounds ignore roundoff at integral footprint edges.
+    // A sliver would otherwise get a full vote in an order statistic.
+    let bounds = |lo: f64, hi: f64, cells: std::ops::Range<i32>| {
+        if matches!(
+            mode,
+            ResampleMode::Med | ResampleMode::Q1 | ResampleMode::Q3
+        ) {
+            const EPS: f64 = 1e-10;
+            let start = (lo + EPS).floor() as i32;
+            let end = (hi - EPS).ceil() as i32;
+            (start, (end - 1).max(start))
+        } else {
+            (cells.start, cells.end - 1)
+        }
+    };
+    let (ix0, ix1) = bounds(x0, x1, cols);
+    let (iy0, iy1) = bounds(y0, y1, rows);
 
     // Fast 1-pixel path: exact 1:1 overview read or upsampling strictly inside one source pixel.
     if ix0 == ix1 && iy0 == iy1 {
@@ -1939,47 +2050,9 @@ fn sample_footprint_exact_impl<T: ResampleFloat>(
             }
             best_val
         }
-        ResampleMode::Med | ResampleMode::Q1 | ResampleMode::Q3 => {
-            let mut stack_vals = [T::ZERO; 64];
-            let mut stack_len = 0usize;
-            let mut heap_vals: Option<Vec<T>> = None;
-            samples.for_each(|(s, _)| {
-                if let Some(ref mut v) = heap_vals {
-                    v.push(s);
-                } else if stack_len < stack_vals.len() {
-                    stack_vals[stack_len] = s;
-                    stack_len += 1;
-                } else {
-                    let mut v = Vec::with_capacity(128);
-                    v.extend_from_slice(&stack_vals);
-                    v.push(s);
-                    heap_vals = Some(v);
-                }
-            });
-            let slice: &mut [T] = match heap_vals {
-                Some(ref mut v) => v.as_mut_slice(),
-                None => &mut stack_vals[..stack_len],
-            };
-            if slice.is_empty() {
-                return T::NAN;
-            }
-            slice.sort_unstable_by(T::total_cmp);
-            let q = match mode {
-                ResampleMode::Q1 => 0.25f64,
-                ResampleMode::Med => 0.50f64,
-                ResampleMode::Q3 => 0.75f64,
-                _ => 0.50f64,
-            };
-            let pos = q * ((slice.len() - 1) as f64);
-            let lo = pos.floor() as usize;
-            let hi = (lo + 1).min(slice.len() - 1);
-            let frac = pos - lo as f64;
-            if frac == 0.0 || lo == hi || slice[lo] == slice[hi] {
-                slice[lo]
-            } else {
-                T::lerp(slice[lo], slice[hi], frac)
-            }
-        }
+        ResampleMode::Med | ResampleMode::Q1 | ResampleMode::Q3 => mode
+            .order_statistic_by(samples.map(|(value, _)| value), T::total_cmp)
+            .unwrap_or(T::NAN),
         _ => unreachable!(),
     }
 }
@@ -2008,7 +2081,11 @@ fn clean_sampler<const N: usize>(
         // here, then check the unmodified window against each actual source.
         plan.in_bounds_window(filter, i32::MAX as u32, i32::MAX as u32)
     });
-    move |src| window.is_some_and(|(c0, c1, r0, r1)| src.is_clean_inbounds(c0, c1, r0, r1))
+    let origin = plan.origin();
+    move |src| {
+        src.origin() == origin
+            && window.is_some_and(|(c0, c1, r0, r1)| src.is_clean_inbounds(c0, c1, r0, r1))
+    }
 }
 
 /// Estimate source-pixel footprint `(scale_x, scale_y)` per output pixel from a `CoordPlan`.
@@ -2088,6 +2165,7 @@ pub fn sample_f64_general(src: &BandSource<'_>, u: f64, v: f64, mode: ResampleMo
     sample_general_unwidened_impl::<f64>(src, u, v, 1.0, 1.0, mode)
 }
 
+/// Build a nodata tile. An unavailable or failed image encoder returns empty bytes.
 pub fn empty_tile_bytes(tile_size: u32, format: OutputFormat, num_bands: usize) -> Bytes {
     use std::sync::OnceLock;
     match format {
@@ -2219,11 +2297,20 @@ pub(super) fn encode_rgba_or_rgb_tail(
     encode_rgba_or_rgb_tail_wh(size, size, buf, is_rgb, format)
 }
 
-/// Encode an RGBA8 tile buffer into PNG (using opaque RGB when `all_opaque`), WebP, JPEG, or raw RGBA.
+/// Encode an RGBA8 tile, using RGB for opaque PNGs. An unavailable or failed
+/// encoder or a short PNG input returns empty bytes. `RawRgba` and the numeric
+/// formats (`RawF32`, `RawF64`, `Npy`, `NpyF64`) copy the input RGBA bytes
+/// unchanged. Use [`crate::encode_f32_array`] for actual numeric output.
 pub fn encode_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: OutputFormat) -> Bytes {
     let n = size as usize;
     match format {
         OutputFormat::Png => {
+            if n == 0
+                || n.checked_mul(n)
+                    .is_none_or(|pixels| pixels > rgba.len() / 4)
+            {
+                return Bytes::new();
+            }
             let encode_with = |filtered: &mut Vec<u8>, rgb_row: &mut Vec<u8>| -> Bytes {
                 if all_opaque {
                     let row_len = n * 3 + 1;
@@ -2284,7 +2371,8 @@ pub fn encode_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: Output
 /// [`encode_rgba_tile`] for a tile of one band drawn in grey (every pixel that is there has
 /// `r == g == b`), written as TiTiler writes one band: a PNG of one channel (`L`) when every
 /// pixel is there and of two (`LA`) when not, and a JPEG of one component. Other formats are
-/// written as [`encode_rgba_tile`] writes them.
+/// written as [`encode_rgba_tile`] writes them. An unavailable or failed encoder
+/// or a short PNG input returns empty bytes.
 pub fn encode_grey_rgba_tile(
     rgba: &[u8],
     size: u32,
@@ -2295,6 +2383,12 @@ pub fn encode_grey_rgba_tile(
     let luma = |p: &[u8]| if p[3] == 0 { 0 } else { p[0] };
     match format {
         OutputFormat::Png => {
+            if n == 0
+                || n.checked_mul(n)
+                    .is_none_or(|pixels| pixels > rgba.len() / 4)
+            {
+                return Bytes::new();
+            }
             let channels = if all_opaque { 1 } else { 2 };
             let row_len = n * channels + 1;
             let total = n * row_len;

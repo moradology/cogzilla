@@ -68,25 +68,21 @@ mod cancel_registry {
     use rustc_hash::FxHashMap;
 
     thread_local! {
-        static POLLING_CANCELABLE: Cell<bool> = const { Cell::new(false) };
+        static POLLING_REQUEST: Cell<Option<u32>> = const { Cell::new(None) };
     }
 
-    /// Returns `true` iff the current synchronous `Future::poll` frame belongs to a render
-    /// registered in [`ActiveRenderRegistry`].
-    #[cfg(target_arch = "wasm32")]
-    #[inline]
-    pub(crate) fn is_polling_cancelable() -> bool {
-        POLLING_CANCELABLE.with(Cell::get)
+    pub(crate) fn current_request_id() -> Option<u32> {
+        POLLING_REQUEST.with(Cell::get)
     }
 
     struct CancelablePollScope {
-        prev: bool,
+        prev: Option<u32>,
     }
 
     impl CancelablePollScope {
         #[inline]
-        fn enter() -> Self {
-            let prev = POLLING_CANCELABLE.with(|c| c.replace(true));
+        fn enter(id: u32) -> Self {
+            let prev = POLLING_REQUEST.with(|c| c.replace(Some(id)));
             Self { prev }
         }
     }
@@ -94,7 +90,7 @@ mod cancel_registry {
     impl Drop for CancelablePollScope {
         #[inline]
         fn drop(&mut self) {
-            POLLING_CANCELABLE.with(|c| c.set(self.prev));
+            POLLING_REQUEST.with(|c| c.set(self.prev));
         }
     }
 
@@ -191,7 +187,7 @@ mod cancel_registry {
                 pin_mut!(cancel_fut);
                 pin_mut!(fut);
                 let scoped_fut = poll_fn(|cx| {
-                    let _scope = CancelablePollScope::enter();
+                    let _scope = CancelablePollScope::enter(request_id);
                     fut.as_mut().poll(cx)
                 });
                 pin_mut!(scoped_fut);
@@ -337,8 +333,14 @@ mod browser_bindings {
         }
     }
 
-    /// Cancel an in-flight cancelable tile render (`render_tile_with_handle_cancelable` /
-    /// `render_zarr_tile_with_handle_cancelable`) by `request_id` (`#1385`, `#1393`, `#1664`).
+    /// Identify direct fetches during a synchronous poll so the JS transport can
+    /// cancel metadata reads. Independently scheduled shared flights have no ID.
+    #[wasm_bindgen]
+    pub fn current_request_id() -> Option<u32> {
+        crate::cancel_registry::current_request_id()
+    }
+
+    /// Cancel an in-flight metadata open or render by `request_id`.
     ///
     /// Synchronously detaches `request_id` from `ACTIVE_RENDERS` (allowing immediate same-tick
     /// reuse) and drops the Rust render future at its next await point, pruning queued coalescer
@@ -554,11 +556,13 @@ mod browser_bindings {
         };
     }
 
-    /// Open a remote (CORS-enabled) or registered local COG and return its bounds & metadata.
+    /// Open a remote or local COG. Pass a request ID to allow cancellation via `cancel_render`.
     #[wasm_bindgen]
-    pub async fn open_cog(url: String) -> Result<JsValue, JsValue> {
-        let meta = engine().open_cog(&url).await.map_err(to_js_error)?;
-        serialize_to_js(&meta)
+    pub fn open_cog(url: String, request_id: Option<u32>) -> js_sys::Promise {
+        start_maybe_cancelable(request_id, async move {
+            let meta = engine().open_cog(&url).await.map_err(to_js_error)?;
+            serialize_to_js(&meta)
+        })
     }
 
     wasm_tile_json_export!(
@@ -569,15 +573,19 @@ mod browser_bindings {
         render_tile
     );
 
-    /// Open a Zarr v2/v3 dataset and return its bounds, zoom range, dimensions, and time info.
+    /// Open a Zarr v2/v3 dataset. Set `reload` to revalidate metadata regardless of TTL.
+    /// Pass a request ID to allow cancellation via `cancel_render`.
     #[cfg(feature = "zarr")]
     #[wasm_bindgen]
-    pub async fn open_zarr(
+    pub fn open_zarr(
         url: String,
         variable: String,
         sel_json: String,
-    ) -> Result<JsValue, JsValue> {
-        feature_ops::zarr_op(engine(), url, ZarrOp::Open(variable, sel_json)).await
+        reload: Option<bool>,
+        request_id: Option<u32>,
+    ) -> js_sys::Promise {
+        let op = ZarrOp::Open(variable, sel_json, reload.unwrap_or(false));
+        start_maybe_cancelable(request_id, feature_ops::zarr_op(engine(), url, op))
     }
 
     #[cfg(feature = "zarr")]
@@ -1118,7 +1126,7 @@ mod browser_bindings {
     }
     #[cfg(feature = "zarr")]
     enum ZarrOp {
-        Open(String, String),
+        Open(String, String, bool),
         Tile {
             z: f64,
             x: u32,

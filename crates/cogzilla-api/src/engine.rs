@@ -1022,9 +1022,21 @@ impl TileEngine {
 
     /// Configure a fixed public base URL (e.g. `https://tiles.example.com` or
     /// `https://tiles.example.com/prefix`), overriding request `Host` and `X-Forwarded-*` headers.
+    /// `None` or an invalid URL clears the configured base. To reject invalid
+    /// URLs, use [`Self::try_with_public_url`].
     pub fn with_public_url(mut self, public_url: Option<String>) -> Self {
         self.public_url = public_url.and_then(|u| crate::config::normalize_public_url(&u).ok());
         self
+    }
+
+    /// Set a normalized public base URL, returning the validation error for an
+    /// invalid URL. `None` clears the configured base.
+    pub fn try_with_public_url(mut self, public_url: Option<String>) -> Result<Self, String> {
+        self.public_url = public_url
+            .as_deref()
+            .map(crate::config::normalize_public_url)
+            .transpose()?;
+        Ok(self)
     }
 
     /// Whether `X-Forwarded-Host`, `X-Forwarded-Proto`, and `X-Forwarded-Prefix` are honored.
@@ -1716,6 +1728,17 @@ impl TileEngine {
     pub fn get_or_build_crs(&self, cog: &OpenedCog) -> Result<CrsModel, TilerError> {
         self.tiler.get_or_build_crs(cog)
     }
+}
+
+#[test]
+fn public_url_builder_validates_normalizes_and_clears() {
+    let engine = TileEngine::new(1024)
+        .try_with_public_url(Some("https://example.org/path/".into()))
+        .unwrap();
+    assert_eq!(engine.public_url(), Some("https://example.org/path"));
+    let engine = engine.with_public_url(Some("bad".into()));
+    assert_eq!(engine.public_url(), None);
+    assert!(engine.try_with_public_url(Some("bad".into())).is_err());
 }
 
 #[cfg(test)]

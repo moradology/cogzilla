@@ -859,22 +859,16 @@ impl PixelFootprint {
                     .map_or(f64::NAN, |bin| bin.0)
             }
             Med | Q1 | Q3 => {
-                let mut values: Vec<_> = samples.map(|s| s.0).collect();
-                values.sort_unstable_by(f64::total_cmp);
-                let q = if mode == Q1 {
-                    0.25
-                } else if mode == Q3 {
-                    0.75
-                } else {
-                    0.5
-                };
-                let pos = q * (values.len() - 1) as f64;
-                let (lo, hi) = (values[pos.floor() as usize], values[pos.ceil() as usize]);
-                if lo == hi {
-                    lo
-                } else {
-                    lo * (1.0 - pos.fract()) + hi * pos.fract()
-                }
+                // Drop floating-point boundary slivers so rotated/affine footprints match the
+                // axis-aligned 1e-10 edge margin in cogzilla-kernel.
+                let min_area = (self.col.0 * self.row.1 - self.col.1 * self.row.0).abs() * 1e-10;
+                mode.order_statistic_by(
+                    samples
+                        .filter(|&(_, area)| area > min_area)
+                        .map(|(value, _)| value),
+                    f64::total_cmp,
+                )
+                .unwrap_or(f64::NAN)
             }
             _ => unreachable!("point kernel used with an area footprint"),
         }

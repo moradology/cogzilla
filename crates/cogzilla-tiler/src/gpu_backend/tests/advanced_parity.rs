@@ -62,6 +62,7 @@ async fn commit2_tpi_windowed_and_speckle_parity() {
         v: &v_vec,
     };
     let plan = CoordPlan::<N>::Separable1D {
+        origin: Default::default(),
         u,
         v,
         src_min_col: 0,
@@ -684,7 +685,10 @@ pub(super) fn temporal_meta(
         endianness: cogzilla_zarr::Endianness::Little,
         fill_value: Some(f64::NAN),
         fill_value_typed: None,
-        codecs: vec![],
+        codecs: vec![cogzilla_zarr::CodecSpec {
+            name: "bytes".into(),
+            configuration: serde_json::json!({ "endian": "little" }),
+        }],
         chunk_key: cogzilla_zarr::ChunkKeyEncoding::Default { separator: '/' },
         dimension_names: Some(vec![
             Some("time".into()),
@@ -906,6 +910,7 @@ async fn run_horizon_dem_cpu_gpu_parity<const N: usize>(gpu: &GpuBackend, radius
         v[i] = i as f32;
     }
     let plan = CoordPlan::<N>::Separable1D {
+        origin: Default::default(),
         u,
         v,
         src_min_col: 0,

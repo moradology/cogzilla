@@ -250,7 +250,7 @@ impl GpuBackend {
         &self,
         _source_id: CogBandSourceId,
         _tile_size: usize,
-        _tile_uvs: &[(&[f32], &[f32])],
+        _tile_uvs: &[(&[f32], &[f32], cogzilla_proj::PlanOrigin)],
         _src: &BandSource<'_>,
         _style: &SingleBandStyle,
     ) -> Option<Vec<Bytes>> {

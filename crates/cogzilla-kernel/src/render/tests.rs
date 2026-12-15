@@ -87,6 +87,7 @@ fn sep_plan<const N: usize>(
     (src_min_row, src_max_row): (i32, i32),
 ) -> CoordPlan<N> {
     CoordPlan::Separable1D {
+        origin: Default::default(),
         u: Box::new(std::array::from_fn(|i| u0 + (i as f32) * du)),
         v: Box::new(std::array::from_fn(|i| v0 + (i as f32) * dv)),
         src_min_col,
@@ -1427,6 +1428,7 @@ fn single_block_u16_u8_and_rgb_separable_fast_paths_match_scalar() {
 #[test]
 fn render_expr_vm_masks_oob_pixels_for_constant_and_where_expressions() {
     let plan = CoordPlan::<16>::Separable1D {
+        origin: Default::default(),
         u: Box::new(std::array::from_fn(|i| i as f32 - 8.0)),
         v: Box::new(std::array::from_fn(|i| i as f32)),
         src_min_col: -8,
@@ -2472,6 +2474,7 @@ mod npy_typed_tests {
     #[test]
     fn exact2d_coord_plan_scale_handles_nan_center_and_n1() {
         let plan1 = CoordPlan::Exact2D {
+            origin: Default::default(),
             u: vec![5.0].into_boxed_slice(),
             v: vec![5.0].into_boxed_slice(),
             all_in_bounds: true,
@@ -2490,6 +2493,7 @@ mod npy_typed_tests {
             }
         }
         let plan8 = CoordPlan::Exact2D {
+            origin: Default::default(),
             u: u.into_boxed_slice(),
             v: v.into_boxed_slice(),
             all_in_bounds: false,
@@ -3145,6 +3149,7 @@ fn multiblock_separable_row_run_is_bit_identical_to_generic_reference() {
     let plan_in = sep_plan::<64>((0.25, 57.5 / 63.0), (0.35, 57.4 / 63.0), (0, 58), (0, 58));
     // Plan 2: partially out-of-bounds on all 4 edges + reversed U direction.
     let plan_oob = CoordPlan::<64>::Separable1D {
+        origin: Default::default(),
         u: Box::new(std::array::from_fn(|i| 62.0 - (i as f32) * (66.0 / 63.0))),
         v: Box::new(std::array::from_fn(|i| -2.25 + (i as f32) * (65.0 / 63.0))),
         src_min_col: -4,
@@ -3979,6 +3984,7 @@ fn coherence_extrapolates_west_and_north_in_both_source_coordinates() {
             (cols, rows)
         };
         let plan = CoordPlan::<2>::Exact2D {
+            origin: Default::default(),
             u: u.into(),
             v: v.into(),
             src_min_col: 1,
@@ -4156,4 +4162,120 @@ fn rgb_u8_endpoint_across_simd_and_scalar_tail() {
         let rgba = render_rgb_bands(&plan, &srcs, &style);
         assert_eq!(&rgba[..], &[0, 255, 255, 255].repeat(81));
     }
+}
+
+#[test]
+fn output_format_errors_match_available_encoders() {
+    let unknown = "bogus".parse::<OutputFormat>().unwrap_err().to_string();
+    for (name, format) in [
+        (
+            "avif",
+            OutputFormat::Avif {
+                quality: 65,
+                speed: 8,
+            },
+        ),
+        ("jxl", OutputFormat::jxl(None, true)),
+        ("jpeg", OutputFormat::Jpeg { quality: 85 }),
+        ("webp", OutputFormat::Webp { quality: None }),
+    ] {
+        let parsed = name.parse::<OutputFormat>();
+        assert_eq!(unknown.contains(name), parsed.is_ok(), "{unknown}");
+        if let Err(err) = parsed {
+            assert!(
+                err.to_string()
+                    .contains(&format!("requires the '{name}-encode' feature"))
+            );
+            assert!(empty_tile_bytes(2, format, 1).is_empty());
+            assert!(encode_rgba_tile(&[255; 16], 2, true, format).is_empty());
+            assert!(encode_grey_rgba_tile(&[255; 16], 2, true, format).is_empty());
+        }
+    }
+}
+
+#[test]
+fn invalid_tile_sizes_and_short_png_inputs_return_empty_bytes() {
+    for size in [0, 16_385, u32::MAX] {
+        assert!(crate::avif::empty_transparent_avif(size).is_empty());
+    }
+    for opaque in [false, true] {
+        for size in [0, 2, u32::MAX] {
+            assert!(encode_rgba_tile(&[0; 15], size, opaque, OutputFormat::Png).is_empty());
+            assert!(encode_grey_rgba_tile(&[0; 15], size, opaque, OutputFormat::Png).is_empty());
+        }
+    }
+    for format in [
+        OutputFormat::RawF32,
+        OutputFormat::RawF64,
+        OutputFormat::Npy,
+        OutputFormat::NpyF64,
+    ] {
+        assert_eq!(
+            encode_rgba_tile(&[1, 2, 3, 4], 1, true, format).as_ref(),
+            &[1, 2, 3, 4]
+        );
+    }
+}
+
+#[test]
+fn gdal_order_statistics_select_observed_values() {
+    let check = |values: &[f32], expected: [f32; 3]| {
+        let n = values.len() as u32;
+        let band = f32_band(n, 1, 0.0, 255.0, |x, _| values[x as usize]);
+        let blocks = [Some(&band)];
+        let src = single_src(&blocks);
+        let center = (n - 1) as f32 * 0.5;
+        for (mode, want) in [ResampleMode::Q1, ResampleMode::Med, ResampleMode::Q3]
+            .into_iter()
+            .zip(expected)
+        {
+            let got = sample_general_scaled(&src, center, 0.0, n as f32, 1.0, mode);
+            let wide = sample_f64_scaled(&src, center.into(), 0.0, n.into(), 1.0, mode);
+            if want.is_nan() {
+                assert!(got.is_nan() && wide.is_nan());
+            } else {
+                assert_eq!(got.to_bits(), want.to_bits(), "{mode:?} n={n}");
+                assert_eq!(wide.to_bits(), f64::from(want).to_bits(), "{mode:?} n={n}");
+            }
+        }
+    };
+    check(&[7.0], [7.0; 3]);
+    check(&[3.0, 1.0], [1.0, 1.0, 3.0]);
+    check(&[5.0, 3.0, 7.0], [3.0, 5.0, 7.0]);
+    check(&[77.0, 63.0, 72.0, 69.0], [63.0, 69.0, 72.0]);
+    check(&[4.0, 1.0, 3.0, 2.0, 5.0], [2.0, 3.0, 4.0]);
+    check(&[9.0, 2.0, 2.0, 5.0], [2.0, 2.0, 5.0]);
+    check(&[0.0, -0.0], [-0.0, -0.0, 0.0]);
+    check(&[-0.0, 0.0], [-0.0, -0.0, 0.0]);
+    check(&[f32::NAN, 4.0, 1.0, 3.0], [1.0, 3.0, 4.0]);
+    check(&[f32::NAN, 3.0, f32::NAN], [3.0; 3]);
+    check(&[f32::NAN; 4], [f32::NAN; 3]);
+    let large: Vec<_> = (1..=65).rev().map(|v| v as f32).collect();
+    check(&large[1..], [16.0, 32.0, 48.0]);
+    check(&large, [17.0, 33.0, 49.0]);
+}
+
+#[test]
+fn gdal_order_statistics_count_partial_cells_once() {
+    let band = u8_band(4, 1, |i| [10, 20, 30, 40][i]);
+    let blocks = [Some(&band)];
+    let src = single_src(&blocks);
+    let ranks = |left: f64, right: f64| {
+        [ResampleMode::Q1, ResampleMode::Med, ResampleMode::Q3].map(|mode| {
+            sample_f64_scaled(
+                &src,
+                (left + right - 1.0) * 0.5,
+                0.0,
+                right - left,
+                1.0,
+                mode,
+            )
+        })
+    };
+    // Rasterio 1.5.2 / GDAL 3.12.2 reproject. Area weighting would give
+    // [20, 20, 20] in both of the first two cases.
+    assert_eq!(ranks(0.875, 2.0), [10.0, 10.0, 20.0]);
+    assert_eq!(ranks(0.875, 2.125), [10.0, 20.0, 30.0]);
+    assert_eq!(ranks(1.0, 3.0), [20.0, 20.0, 30.0]);
+    assert_eq!(ranks(1.0 - 1e-12, 3.0 + 1e-12), [20.0, 20.0, 30.0]);
 }

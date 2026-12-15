@@ -166,6 +166,7 @@ fn build_rectilinear_separable_plan<const N: usize>(
         cogzilla_proj::src_window_all_in_bounds(min_u, max_u, min_v, max_v, ifd_w, ifd_h);
 
     Some(CoordPlan::Separable1D {
+        origin: Default::default(),
         u,
         v,
         src_min_col,
@@ -191,6 +192,7 @@ fn build_general_tile_plan_from_fn<const N: usize>(
     let (src_min_col, src_max_col, src_min_row, src_max_row) =
         cogzilla_proj::checked_src_bounds(min_u, max_u, min_v, max_v, ifd_w, ifd_h)?;
     Some(CoordPlan::Exact2D {
+        origin: Default::default(),
         u: u_vec.into_boxed_slice(),
         v: v_vec.into_boxed_slice(),
         src_min_col,

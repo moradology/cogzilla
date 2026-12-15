@@ -11,6 +11,18 @@ use tokio_postgres::config::SslMode;
 use crate::PgStacError;
 use crate::tls::TlsVerify;
 
+// deadpool reserves storage for the full pool when constructing it.
+const MAX_DB_POOL_SIZE: usize = 10_000;
+
+pub(crate) fn validate_pool_size(size: usize) -> Result<(), PgStacError> {
+    if !(1..=MAX_DB_POOL_SIZE).contains(&size) {
+        return Err(PgStacError::Config(format!(
+            "DB_MAX_CONN_SIZE must be between 1 and {MAX_DB_POOL_SIZE}"
+        )));
+    }
+    Ok(())
+}
+
 /// Everything needed to open the pool.
 #[derive(Clone)]
 pub struct PgStacConfig {
@@ -18,9 +30,11 @@ pub struct PgStacConfig {
     pub(crate) verify: TlsVerify,
     /// PEM file of trusted roots for the verifying modes; the public web roots when unset.
     pub(crate) root_cert: Option<String>,
-    /// Largest number of open connections (`DB_MAX_CONN_SIZE`, default 10).
+    /// Largest number of open connections (`DB_MAX_CONN_SIZE`, 1 to 10,000, default 10).
     pub max_connections: usize,
-    /// How long a request waits for a free connection before failing.
+    /// Separate limits for waiting for a pool slot and creating a connection (10 s each).
+    /// Creation can expire before a longer `connect_timeout` (also 10 s by default).
+    /// Neither setting limits SQL execution via `statement_timeout`.
     pub acquire_timeout: Duration,
     /// Whether pictures list their items with the lean lookup (`COGZILLA_PGSTAC_LEAN`).
     pub lean: LeanMode,
@@ -267,10 +281,9 @@ fn split_connection_string(conn: &str) -> Result<ConnParts, PgStacError> {
     }
 }
 
-/// What to ask tokio-postgres for and how far to check the certificate, with libpq's
-/// meanings. tokio-postgres knows `disable`, `prefer` and `require`; the checking is
-/// done on our side. `require` checks the chain once a root certificate is configured,
-/// and only `verify-full` checks the host name.
+/// Default `prefer` and its alias `allow` request TLS first and accept plaintext
+/// if PostgreSQL declines TLS. `require` mandates TLS and only checks the chain
+/// when a root file is configured. Only `verify-full` checks the host name.
 fn tls_plan(
     mode: Option<&str>,
     root_cert: Option<String>,
@@ -359,10 +372,13 @@ impl PgStacConfig {
         if pg.get_connect_timeout().is_none() {
             pg.connect_timeout(Duration::from_secs(10));
         }
-        let max_connections = env_nonempty(get, "DB_MAX_CONN_SIZE")
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(10);
+        let max_connections = match get("DB_MAX_CONN_SIZE") {
+            None => 10,
+            Some(raw) => raw.trim().parse::<usize>().map_err(|_| {
+                PgStacError::Config("DB_MAX_CONN_SIZE must be a positive integer".into())
+            })?,
+        };
+        validate_pool_size(max_connections)?;
         let cache_disabled = env_nonempty(get, "TITILER_PGSTAC_CACHE_DISABLE").is_some_and(|v| {
             matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
         });

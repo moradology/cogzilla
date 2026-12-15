@@ -1,11 +1,9 @@
-//! TLS for the Postgres connection, with libpq's `sslmode` meanings.
-//!
-//! `prefer` and `require` encrypt without checking who the server is, exactly as libpq
-//! does, so managed databases whose certificates chain to a private CA work without
-//! extra setup. `verify-ca` and `verify-full` check the chain against the configured
-//! root certificate file when there is one and the public web roots otherwise, and
-//! `require` checks the chain too once a root certificate file is configured. Only
-//! `verify-full` also checks the host name.
+//! The default `sslmode=prefer` tries TLS first, then accepts plaintext if
+//! PostgreSQL declines TLS. `allow` maps to the same TLS-first behavior.
+//! Neither checks certificates. `require` mandates TLS and verifies the chain
+//! only if a root file is configured. `verify-ca` requires a root file and
+//! checks the chain. `verify-full` also checks the host name and can use
+//! public web roots when no root file is supplied.
 
 use std::sync::Arc;
 
@@ -22,7 +20,7 @@ use crate::PgStacError;
 /// How far the server's certificate is checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TlsVerify {
-    /// Encrypt only (`sslmode=prefer`, and `sslmode=require` with no root certificate).
+    /// Skip certificate checks if TLS is used (`allow`, `prefer`, or `require` without roots).
     None,
     /// Check the chain but not the host name (`sslmode=verify-ca`, and `sslmode=require`
     /// with a root certificate).
@@ -31,8 +29,8 @@ pub enum TlsVerify {
     Full,
 }
 
-/// Custom server certificate verifier for `sslmode=prefer`/`require` (`roots: None`, encrypt only)
-/// and `sslmode=verify-ca` (`roots: Some(...)`, verify chain and validity without hostname check).
+/// Used during TLS negotiation. Without roots, skip certificate checks.
+/// With roots, verify the chain and validity without checking the host name.
 #[derive(Debug)]
 struct CustomCertVerifier {
     roots: Option<RootCertStore>,

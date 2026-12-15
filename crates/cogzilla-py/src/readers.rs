@@ -25,16 +25,17 @@ use crate::geobox::{PyGeoBox, format_crs};
 use crate::raster::PyRasterArray;
 use crate::store::PyByteStore;
 use crate::table::{PyTable, json_to_py, py_to_json};
+use crate::{path_or_input, path_string};
 
 /// Parse a resampling algorithm name via the canonical `ResampleMode::from_str` parser.
 ///
 /// Accepts all 15 canonical names (`nearest`, `bilinear`, `cubic`, `cubic_spline`, `lanczos`,
 /// `average`, `mode`, `gauss`, `rms`, `min`, `max`, `med`, `q1`, `q3`, `sum`) and canonical
 /// aliases (`near`, `linear`, `cubicspline`, `avg`, `median`), ASCII case-insensitively with
-/// surrounding whitespace trimmed. Rejects unknown or empty inputs with `ValueError`.
+/// surrounding whitespace trimmed. Rejects unknown or empty inputs with `BadRequestError`.
 pub fn parse_resample(name: &str) -> PyResult<ResampleMode> {
     name.parse::<ResampleMode>()
-        .map_err(|e| PyValueError::new_err(e.to_string()))
+        .map_err(|e| BadRequestError::new_err(e.to_string()))
 }
 
 /// Parse an output format name via the canonical `TilerOutputFormat::from_str` parser.
@@ -112,6 +113,10 @@ pub(crate) fn resolve_bands_arg(bands: Option<PyBandIndex>) -> PyResult<Option<V
     Ok(selection)
 }
 
+fn optional_path(obj: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+    (!obj.is_none()).then(|| path_string(obj)).transpose()
+}
+
 fn build_ortho_opts(ortho_dem: Option<String>) -> OrthoOptions {
     let mut ortho = OrthoOptions::default();
     if let Some(dem_url) = ortho_dem {
@@ -160,10 +165,7 @@ fn build_render_plan(
     band_count: impl FnOnce() -> u16,
     params: RenderGeoboxParams<'_>,
 ) -> PyResult<RenderPlan> {
-    let resample = params
-        .resample
-        .parse::<ResampleMode>()
-        .map_err(|e| BadRequestError::new_err(e.to_string()))?;
+    let resample = parse_resample(params.resample)?;
     let format = parse_output_format(params.format)?;
     let colormap = params
         .colormap
@@ -231,14 +233,14 @@ async fn read_concurrent_async<T, Fut>(
     read_one: impl Fn(T, Arc<ReadOpts>) -> Fut,
 ) -> Result<Vec<PyRasterArray>, TilerError>
 where
-    Fut: std::future::Future<Output = Result<cogzilla_tiler::RasterBuffer, TilerError>>,
+    Fut: std::future::Future<Output = Result<PyRasterArray, TilerError>>,
 {
     let conc = max_concurrency.max(1);
     let opts = Arc::new(opts);
     let mut results: Vec<Option<PyRasterArray>> = vec![None; items.len()];
     let mut futs = stream::iter(items.into_iter().enumerate().map(|(idx, item)| {
         let fut = read_one(item, Arc::clone(&opts));
-        async move { Ok::<_, TilerError>((idx, PyRasterArray::from_buffer(fut.await?))) }
+        async move { Ok::<_, TilerError>((idx, fut.await?)) }
     }))
     .buffer_unordered(conc);
 
@@ -251,24 +253,30 @@ where
 
 async fn read_batch_async<R: DatasetReader + 'static>(
     reader: Arc<R>,
-    geoboxes: Vec<GeoBox>,
+    geoboxes: Vec<PyGeoBox>,
     opts: ReadOpts,
     max_concurrency: usize,
 ) -> Result<Vec<PyRasterArray>, TilerError> {
     read_concurrent_async(geoboxes, opts, max_concurrency, move |gbox, o| {
         let r = Arc::clone(&reader);
-        async move { r.read(&gbox, &o).await }
+        async move {
+            r.read(&gbox.inner, &o)
+                .await
+                .map(|buf| PyRasterArray::on_grid(buf, &gbox))
+        }
     })
     .await
 }
 
 async fn read_pairs_async(
-    pairs: Vec<(AnyReader, GeoBox)>,
+    pairs: Vec<(AnyReader, PyGeoBox)>,
     opts: ReadOpts,
     max_concurrency: usize,
 ) -> Result<Vec<PyRasterArray>, TilerError> {
     read_concurrent_async(pairs, opts, max_concurrency, |(r, gbox), o| async move {
-        r.read(&gbox, &o).await
+        r.read(&gbox.inner, &o)
+            .await
+            .map(|buf| PyRasterArray::on_grid(buf, &gbox))
     })
     .await
 }
@@ -441,7 +449,7 @@ async fn open_reader_from_source(
 /// atomically before touching any lock, abandons pre-fork handles without locking or dropping
 /// them, and lazily re-opens against the child's fresh `TilerContext` / `CogStore`.
 /// For PyTorch `DataLoader(num_workers > 0)`, `multiprocessing_context="spawn"` is recommended.
-#[pyclass(name = "DatasetReader", subclass)]
+#[pyclass(module = "cogzilla", name = "DatasetReader", subclass)]
 #[derive(Clone)]
 pub struct PyDatasetReader {
     pub ctx: ContextInner,
@@ -510,6 +518,7 @@ impl PyDatasetReader {
 
 #[pymethods]
 impl PyDatasetReader {
+    /// Return source dimensions, band metadata, zoom range and WGS84 bounds as a dict.
     fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let reader = self.current_reader(py)?;
         info_to_pydict(py, &reader.info())
@@ -533,6 +542,7 @@ impl PyDatasetReader {
         Ok(self.current_reader(py)?.info().bounds_wgs84.into())
     }
 
+    /// Band labels in source order, falling back to b1, b2, and so on.
     #[getter]
     fn band_names(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         let info = self.current_reader(py)?.info();
@@ -562,7 +572,8 @@ impl PyDatasetReader {
             .map_err(tiler_err)
     }
 
-    /// Read an explicit grid or a preview capped at max_size pixels on its longest side.
+    /// Read a RasterArray on a GeoBox or a preview capped at max_size pixels on its longest side.
+    /// Use `bands` to select 1-based band indices or compute an expression. Resampling defaults to bilinear.
     #[pyo3(signature = (
         geobox=None,
         *,
@@ -584,7 +595,7 @@ impl PyDatasetReader {
         resampling: Option<&str>,
         unscale: bool,
         nodata: Option<f64>,
-        ortho_dem: Option<String>,
+        #[pyo3(from_py_with = optional_path)] ortho_dem: Option<String>,
         max_size: u32,
     ) -> PyResult<PyRasterArray> {
         let resolved_bands = resolve_bands_arg(bands)?;
@@ -604,9 +615,14 @@ impl PyDatasetReader {
             async move { reader.read(&gbox, &opts).await },
             tiler_err,
         )?;
-        Ok(PyRasterArray::from_buffer(buf))
+        Ok(match geobox {
+            Some(grid) => PyRasterArray::on_grid(buf, grid),
+            None => PyRasterArray::from_buffer(buf),
+        })
     }
 
+    /// Read tile (z, x, y) as a RasterArray on the selected tile matrix set.
+    /// tile_size gives the output width and height in pixels. Use bands for 1-based bands.
     #[pyo3(signature = (
         z,
         x,
@@ -635,7 +651,7 @@ impl PyDatasetReader {
         resampling: Option<&str>,
         unscale: bool,
         nodata: Option<f64>,
-        ortho_dem: Option<String>,
+        #[pyo3(from_py_with = optional_path)] ortho_dem: Option<String>,
     ) -> PyResult<PyRasterArray> {
         let resolved_bands = resolve_bands_arg(bands)?;
         let resampling = resampling.unwrap_or("bilinear");
@@ -657,7 +673,8 @@ impl PyDatasetReader {
         Ok(PyRasterArray::from_buffer(buf))
     }
 
-    /// Render an explicit grid or a preview capped at max_size pixels on its longest side.
+    /// Render encoded image bytes (PNG by default) on a GeoBox or a preview capped at
+    /// max_size pixels on its longest side. Use rescale and colormap to style values.
     #[pyo3(signature = (
         geobox=None,
         *,
@@ -686,7 +703,7 @@ impl PyDatasetReader {
         colormap: Option<&str>,
         unscale: bool,
         nodata: Option<f64>,
-        ortho_dem: Option<String>,
+        #[pyo3(from_py_with = optional_path)] ortho_dem: Option<String>,
         return_mask: Option<bool>,
         max_size: u32,
     ) -> PyResult<Bound<'py, PyBytes>> {
@@ -713,6 +730,8 @@ impl PyDatasetReader {
         )
     }
 
+    /// Render tile (z, x, y) to encoded bytes, defaulting to a 256-pixel Web Mercator PNG.
+    /// Use rescale for the value range and colormap for a single-band palette.
     #[pyo3(signature = (
         z,
         x,
@@ -748,7 +767,7 @@ impl PyDatasetReader {
         colormap: Option<&str>,
         unscale: bool,
         nodata: Option<f64>,
-        ortho_dem: Option<String>,
+        #[pyo3(from_py_with = optional_path)] ortho_dem: Option<String>,
         return_mask: Option<bool>,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let resolved_bands = resolve_bands_arg(bands)?;
@@ -773,6 +792,8 @@ impl PyDatasetReader {
         )
     }
 
+    /// Read grids concurrently and return RasterArrays in input order.
+    /// max_concurrency limits simultaneous reads. All grids share the same band and resampling options.
     #[pyo3(signature = (
         geoboxes,
         *,
@@ -795,7 +816,7 @@ impl PyDatasetReader {
         resampling: Option<&str>,
         unscale: bool,
         nodata: Option<f64>,
-        ortho_dem: Option<String>,
+        #[pyo3(from_py_with = optional_path)] ortho_dem: Option<String>,
     ) -> PyResult<Vec<PyRasterArray>> {
         let resolved_bands = resolve_bands_arg(bands)?;
         let resampling = resampling.unwrap_or("bilinear");
@@ -807,15 +828,16 @@ impl PyDatasetReader {
             nodata,
             ortho_dem,
         )?;
-        let gboxes: Vec<GeoBox> = geoboxes.into_iter().map(|g| g.inner).collect();
         let reader = Arc::new(self.current_reader(py)?);
         self.ctx.run_gil_free(
             py,
-            read_batch_async(reader, gboxes, opts, max_concurrency),
+            read_batch_async(reader, geoboxes, opts, max_concurrency),
             tiler_err,
         )
     }
 
+    /// Sample all bands at WGS84 longitude and latitude in degrees.
+    /// Return a dict containing coordinates, values and band_names.
     #[pyo3(signature = (lon, lat, *, unscale=false, nodata=None, ortho_dem=None))]
     fn point<'py>(
         &self,
@@ -824,7 +846,7 @@ impl PyDatasetReader {
         lat: f64,
         unscale: bool,
         nodata: Option<f64>,
-        ortho_dem: Option<String>,
+        #[pyo3(from_py_with = optional_path)] ortho_dem: Option<String>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let opts = PointOpts {
             unscale,
@@ -844,6 +866,8 @@ impl PyDatasetReader {
         Ok(d)
     }
 
+    /// Return statistics keyed by band, using nearest-neighbor sampling by default.
+    /// Use `bands` to select 1-based band indices and request percentiles on the 0 to 100 scale.
     #[pyo3(signature = (
         *,
         bands=None,
@@ -868,7 +892,7 @@ impl PyDatasetReader {
         resampling: Option<&str>,
         unscale: bool,
         nodata: Option<f64>,
-        ortho_dem: Option<String>,
+        #[pyo3(from_py_with = optional_path)] ortho_dem: Option<String>,
     ) -> PyResult<Py<PyAny>> {
         let resolved_bands = resolve_bands_arg(bands)?;
         let resampling = resampling.unwrap_or("nearest");
@@ -900,7 +924,9 @@ impl PyDatasetReader {
         json_to_py(py, &res.to_json())
     }
 
-    /// Compute zonal statistics using this reader's context.
+    /// Return a Table of statistics per zone using this reader's context unless ctx is supplied.
+    /// Pass GeoJSON, a zone path/URL, or an Arrow C stream with WKB geometry. Select columns
+    /// with stats (e.g. mean, count, p95) and use exact=False for pixel-center sampling.
     #[pyo3(signature = (
         zones,
         *,
@@ -969,7 +995,8 @@ impl PyDatasetReader {
 // Thin DatasetReader subclasses
 // ---------------------------------------------------------------------------
 
-#[pyclass(name = "CogReader", extends = PyDatasetReader)]
+/// GeoTIFF reader returned by open_cog().
+#[pyclass(module = "cogzilla", name = "CogReader", extends = PyDatasetReader)]
 pub struct PyCogReader;
 
 #[pymethods]
@@ -995,7 +1022,8 @@ impl PyCogReader {
     }
 }
 
-#[pyclass(name = "ZarrReader", extends = PyDatasetReader)]
+/// Array reader returned by open_zarr().
+#[pyclass(module = "cogzilla", name = "ZarrReader", extends = PyDatasetReader)]
 pub struct PyZarrReader;
 
 #[pymethods]
@@ -1014,7 +1042,8 @@ impl PyZarrReader {
     }
 }
 
-#[pyclass(name = "StacReader", extends = PyDatasetReader)]
+/// STAC Item reader returned by open_stac().
+#[pyclass(module = "cogzilla", name = "StacReader", extends = PyDatasetReader)]
 pub struct PyStacReader;
 
 #[pymethods]
@@ -1050,7 +1079,8 @@ fn mosaic_query_boxes(bbox: [f64; 4]) -> Vec<[f64; 4]> {
     }
 }
 
-#[pyclass(name = "Catalog")]
+/// Spatial scene catalog returned by open_catalog().
+#[pyclass(module = "cogzilla", name = "Catalog")]
 #[derive(Clone)]
 pub struct PyCatalog {
     pub ctx: ContextInner,
@@ -1253,7 +1283,8 @@ impl PyCatalog {
     }
 }
 
-#[pyclass(name = "MosaicReader", extends = PyDatasetReader)]
+/// Combine matching catalog scenes using the requested pixel selection method.
+#[pyclass(module = "cogzilla", name = "MosaicReader", extends = PyDatasetReader)]
 pub struct PyMosaicReader;
 
 #[pymethods]
@@ -1356,7 +1387,7 @@ pub fn open_cog(
     url_or_bytes: &Bound<'_, PyAny>,
     ctx: Option<&PyContext>,
 ) -> PyResult<Py<PyCogReader>> {
-    let source = if let Ok(uri) = url_or_bytes.extract::<String>() {
+    let source = if let Some(uri) = path_or_input(url_or_bytes)? {
         ReaderSource::CogUri { uri }
     } else {
         // Python buffer -> MemoryByteStore (zero-copy for `bytes` and full-span `memoryview(bytes)`,
@@ -1376,7 +1407,7 @@ pub fn open_cog(
 #[pyo3(signature = (url, *, variable=None, group=None, sel=None, ctx=None))]
 pub fn open_zarr(
     py: Python<'_>,
-    url: String,
+    #[pyo3(from_py_with = path_string)] url: String,
     variable: Option<String>,
     group: Option<String>,
     sel: Option<Vec<String>>,
@@ -1406,7 +1437,7 @@ pub fn open_stac(
     ctx: Option<&PyContext>,
 ) -> PyResult<Py<PyStacReader>> {
     let req_assets = assets.unwrap_or_default();
-    let source = if let Ok(uri) = item_url_or_dict.extract::<String>() {
+    let source = if let Some(uri) = path_or_input(item_url_or_dict)? {
         ReaderSource::StacUri {
             uri,
             assets: req_assets,
@@ -1431,7 +1462,11 @@ pub fn open_stac(
 /// Open a spatial scene catalog (STAC-GeoParquet, MosaicJSON, or JSON scene list).
 #[pyfunction]
 #[pyo3(signature = (url, *, ctx=None))]
-pub fn open_catalog(py: Python<'_>, url: String, ctx: Option<&PyContext>) -> PyResult<PyCatalog> {
+pub fn open_catalog(
+    py: Python<'_>,
+    #[pyo3(from_py_with = path_string)] url: String,
+    ctx: Option<&PyContext>,
+) -> PyResult<PyCatalog> {
     let context = resolve_context(ctx)?;
     let (cog_store, tiler) = context.current_tiler().map_err(CogzillaError::new_err)?;
     let uri_clone = url.clone();
@@ -1452,15 +1487,18 @@ pub fn open_catalog(py: Python<'_>, url: String, ctx: Option<&PyContext>) -> PyR
             async move { store.get_bytes_capped(&uri_clone, 64 * 1024 * 1024).await },
             io_err,
         )?;
-        let text = std::str::from_utf8(&bytes)
-            .map_err(|e| PyValueError::new_err(format!("catalog is not valid UTF-8: {e}")))?;
-        if let Ok(mosaic) = MosaicJsonCatalog::from_json_str(text) {
-            CatalogBackend::MosaicJson(Arc::new(mosaic))
-        } else {
-            CatalogBackend::InMemory(
-                load_catalog_json_str(text).map_err(|e| PyValueError::new_err(e.to_string()))?,
-            )
-        }
+        py.detach(move || {
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|e| format!("catalog is not valid UTF-8: {e}"))?;
+            if let Ok(mosaic) = MosaicJsonCatalog::from_json_str(text) {
+                Ok(CatalogBackend::MosaicJson(Arc::new(mosaic)))
+            } else {
+                load_catalog_json_str(text)
+                    .map(CatalogBackend::InMemory)
+                    .map_err(|e| e.to_string())
+            }
+        })
+        .map_err(PyValueError::new_err)?
     };
 
     Ok(PyCatalog {
@@ -1468,6 +1506,33 @@ pub fn open_catalog(py: Python<'_>, url: String, ctx: Option<&PyContext>) -> PyR
         backend,
         uri: url,
     })
+}
+
+/// Open a catalog URL or path and build a mosaic with the same options as Catalog.mosaic().
+#[pyfunction]
+#[pyo3(signature = (url, *, assets=None, pixel_selection="first", filter=None, datetime=None,
+                    collections=None, max_scenes=None, ctx=None))]
+#[allow(clippy::too_many_arguments)]
+pub fn open_mosaic(
+    py: Python<'_>,
+    #[pyo3(from_py_with = path_string)] url: String,
+    assets: Option<Vec<String>>,
+    pixel_selection: &str,
+    filter: Option<String>,
+    datetime: Option<String>,
+    collections: Option<Vec<String>>,
+    max_scenes: Option<usize>,
+    ctx: Option<&PyContext>,
+) -> PyResult<Py<PyMosaicReader>> {
+    open_catalog(py, url, ctx)?.mosaic(
+        py,
+        assets,
+        pixel_selection,
+        filter,
+        datetime,
+        collections,
+        max_scenes,
+    )
 }
 
 /// Concurrent Rust-side batch reader: reads either a list of `GeoBox`es from a single reader
@@ -1497,7 +1562,7 @@ pub fn read_batch(
     resampling: Option<&str>,
     unscale: bool,
     nodata: Option<f64>,
-    ortho_dem: Option<String>,
+    #[pyo3(from_py_with = optional_path)] ortho_dem: Option<String>,
 ) -> PyResult<Vec<PyRasterArray>> {
     let resolved_bands = resolve_bands_arg(bands)?;
     let resampling = resampling.unwrap_or("bilinear");
@@ -1519,10 +1584,9 @@ pub fn read_batch(
                 )
             })?;
         let active = ds.current_reader(py)?;
-        let gboxes: Vec<GeoBox> = geoboxes.into_iter().map(|g| g.inner).collect();
         ds.ctx.run_gil_free(
             py,
-            read_batch_async(Arc::new(active), gboxes, opts, max_concurrency),
+            read_batch_async(Arc::new(active), geoboxes, opts, max_concurrency),
             tiler_err,
         )
     } else {
@@ -1531,7 +1595,7 @@ pub fn read_batch(
                 "when geoboxes is omitted, first argument must be an iterable of (reader, geobox) pairs",
             )
         })?;
-        let mut pairs: Vec<(AnyReader, GeoBox)> = Vec::new();
+        let mut pairs: Vec<(AnyReader, PyGeoBox)> = Vec::new();
         let mut ctx_opt: Option<ContextInner> = None;
         for item in iter {
             let item = item?;
@@ -1544,7 +1608,7 @@ pub fn read_batch(
             if ctx_opt.is_none() {
                 ctx_opt = Some(ds.ctx.clone());
             }
-            pairs.push((ds.current_reader(py)?, gbox.inner));
+            pairs.push((ds.current_reader(py)?, gbox));
         }
         let Some(ctx) = ctx_opt else {
             return Ok(Vec::new());

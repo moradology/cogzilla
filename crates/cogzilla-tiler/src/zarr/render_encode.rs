@@ -502,22 +502,10 @@ fn eval_zarr_plane_with_halo<'a>(
     } else {
         (Cow::Borrowed(plane), (0.0, 255.0))
     };
-    let base_plane = if let Some(prog) = spec.expr.as_ref() {
-        Cow::Owned(
-            linear_plane
-                .iter()
-                .map(|&v| {
-                    if v.is_finite() {
-                        prog.eval(&[v])
-                    } else {
-                        f32::NAN
-                    }
-                })
-                .collect(),
-        )
-    } else {
-        linear_plane
-    };
+    let mut base_plane = linear_plane;
+    if let Some(prog) = &spec.expr {
+        super::ops::eval_single_band_expr(base_plane.to_mut(), prog);
+    }
 
     let rgba_plane = |mut rgba: Vec<u8>| {
         if let Some(ref cf) = spec.color_formula {
@@ -779,6 +767,7 @@ pub fn encode_zarr_plane_with_halo_typed(
     src_dtype: SampleType,
     is_temporal: bool,
 ) -> Result<Bytes, cogzilla_zarr::ZarrError> {
+    spec.validate_expr()?;
     let w = out_w as usize;
     let h = out_h as usize;
     let (final_plane, default_rescale, default_cmap) = match eval_zarr_plane_with_halo(

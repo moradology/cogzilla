@@ -6,14 +6,13 @@ use crate::http::band_request::{
     BboxDimsQuery, aspect_preserving_dims, resolve_bbox_query_dims_with_ortho, resolve_resample,
 };
 use crate::http::format::StacAssetLike;
-use crate::http::geo::dataset_native_crs_and_bounds_with_ortho;
+use crate::http::geo::{dataset_native_crs_and_bounds_with_ortho, reproject_wgs84_bounds};
 use crate::http::ogc::{OutputStyleSpec, build_resolved_style_for_output, build_style_for_output};
 use crate::http::parsing::{apply_info_bounds_crs_with_native, parse_wxh_ext, resolve_query_dims};
 use crate::http::query::ParsedQuery;
 use crate::stac::{EpochFootprintMode, StacRasterAsset, select_stac_asset_names};
 use crate::stac::{StacItem, StacSource};
 use bytes::Bytes;
-use cogzilla_tiler::GeoBox;
 use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::ResampleMode;
 use cogzilla_tiler::TilerError;
@@ -24,6 +23,7 @@ use cogzilla_tiler::stac::server_ops::compute_epochs_wgs84_bounds_native;
 use cogzilla_tiler::stac::server_render::target_grid_asset_index;
 use cogzilla_tiler::stac::tile_helpers;
 use cogzilla_tiler::{CogReader, DatasetReader, RenderPath, RenderPlan, StacReader};
+use cogzilla_tiler::{CrsModel, GeoBox, PolygonMask, PolygonMaskCrsExt};
 use std::sync::Arc;
 
 use crate::http::query::AssetEntry;
@@ -148,6 +148,24 @@ pub(in crate::http) fn resolve_bbox_dst_crs(
     pq.dst_crs
         .clone()
         .or_else(|| pq.coord_crs.clone().zip(pq.coord_crs_epsg))
+}
+
+/// Project the polygon vertices, since projecting its WGS84 envelope can enlarge the grid.
+pub(in crate::http) fn resolve_feature_target(
+    pq: &ParsedQuery,
+    mask: &PolygonMask,
+) -> Result<(CrsModel, [f64; 4], u16), TilerError> {
+    let Some((dst_crs, epsg)) = resolve_bbox_dst_crs(pq) else {
+        return Ok((CrsModel::WGS84, mask.bbox, 4326));
+    };
+    let bounds = if pq.coord_crs_epsg == Some(epsg) {
+        mask.raw_bbox
+    } else if let Some(bounds) = mask.bbox_in_crs(&dst_crs) {
+        bounds
+    } else {
+        reproject_wgs84_bounds(mask.bbox, &dst_crs)?
+    };
+    Ok((dst_crs, bounds, epsg))
 }
 
 pub(in crate::http) fn stac_asset_selected_bands<'a>(

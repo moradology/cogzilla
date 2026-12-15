@@ -232,9 +232,6 @@ impl<'a> BboxCoordSource<'a> {
 pub fn stitch_band_source_geom(src: &BandSource<'_>) -> Option<(u32, u32, u32, u32)> {
     let base_col = src.tx0().checked_mul(src.tile_w())?;
     let base_row = src.ty0().checked_mul(src.tile_h())?;
-    if ((base_col as f32) as u32) != base_col || ((base_row as f32) as u32) != base_row {
-        return None;
-    }
     let max_w = (src.ifd_w().max(0) as u32).saturating_sub(base_col);
     let max_h = (src.ifd_h().max(0) as u32).saturating_sub(base_row);
     let w = src.grid_w().saturating_mul(src.tile_w()).min(max_w);

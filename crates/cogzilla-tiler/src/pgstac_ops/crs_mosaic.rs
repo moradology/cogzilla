@@ -1,6 +1,7 @@
 //! Unified CRS-bbox mosaic compositing for non-WebMercator TMS tiles and part/feature images.
 
-use crate::mosaic::fold::selection_sample_type;
+use super::planes::apply_exclusion_mask;
+use crate::mosaic::fold::{scene_samples, selection_sample_type};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -10,7 +11,7 @@ use cogzilla_kernel::{ColorFormula, CustomColormapLookup, OutputFormat, Resample
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
-use cogzilla_zonal::PolygonMask;
+use cogzilla_zonal::{PolygonMask, PolygonMaskCrsExt};
 
 use crate::array_type::ArrayRule;
 use crate::array_type::{DtypeRule, SceneRounding};
@@ -177,6 +178,7 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
     let mut fold_lease = tiler.working_mem.try_acquire(0)?;
     let visual_array = p.colormap_explicit || formula.is_some() || p.has_rescale;
     let mut map_after: Option<MapAfterFormula> = None;
+    let mut terrain_fill = None;
     let mut one_grey = false;
     let mut headers = MosaicHeaders::default();
     let mut raw_read_rules: Vec<DtypeRule> = Vec::new();
@@ -251,11 +253,13 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
             _ => None,
         };
         if n == 0 {
+            terrain_fill = bands.terrain_nodata_fill();
             map_after = taken;
             one_grey = !p.colormap_explicit
                 && (one_grey_band(&bands) || p.selection == Some(Selection::Count))
                 && !has_palette;
         }
+        bands.drop_terrain_nodata_height();
         let gk = &cogs[0].index.geo_keys;
         let same_crs = match p.dst_epsg {
             4326 => matches!(crs, Some(CrsModel::WGS84)),
@@ -310,7 +314,6 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
                 } else {
                     count
                 };
-                let absent = scene_absent_f64(p.nodata, cogs.last().unwrap_or(&cogs[0]));
                 let can_use_f64 = raw_values
                     && !p.unscale
                     && crate::output::select::supports_exact_f64_resample(resample)
@@ -337,8 +340,7 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
                         width * height,
                         false,
                         &mut FoldMemory::for_context(tiler.working_mem_configured, &mut fold_lease),
-                    )?
-                    .absent_as(absent);
+                    )?;
                     MosaicAcc::FoldF64 { fold, count }
                 } else {
                     let paint_bands = if raw_values {
@@ -369,8 +371,7 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
                         width * height,
                         false,
                         &mut FoldMemory::for_context(tiler.working_mem_configured, &mut fold_lease),
-                    )?
-                    .absent_as(absent as f32);
+                    )?;
                     MosaicAcc::FoldF32 {
                         fold,
                         paint_bands,
@@ -418,6 +419,7 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
         {
             continue;
         }
+        let absent = scene_absent_f64(p.nodata, cogs.last().unwrap_or(&cogs[0]));
         let kind = scene_dtype_rule.resolve();
         let round = kind.and_then(|k| SceneRounding::of(reads_whole, k, resample));
         // The score bands are the bands as read, which round whatever `bands` is.
@@ -462,6 +464,7 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
                     round,
                     score_vals.as_deref(),
                     reads_whole,
+                    absent,
                 ) {
                     break;
                 }
@@ -501,6 +504,15 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
                     None
                 };
                 probe.check()?;
+                if method.by_last_band() {
+                    fold.add_last_band(
+                        scene_samples(&values, round),
+                        reads_whole,
+                        absent as f32,
+                        None,
+                    );
+                    continue;
+                }
                 add_f32_le_bytes_to_fold(
                     fold,
                     &values,
@@ -535,10 +547,14 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
             made
         }
     };
+    let count_mask = p
+        .mask
+        .filter(|_| p.selection == Some(Selection::Count))
+        .map(|mask| mask.rasterize_all_touched_in_crs(width, height, p.bbox, p.dst_crs));
     let mut canvas = match acc {
         MosaicAcc::FoldF64 { fold, count } => {
             let raw_st = p.raw_sample_type(&raw_reads);
-            let (vals, bands, st) = match fold.finish() {
+            let (mut vals, bands, st) = match fold.finish() {
                 Some(selected) => (selected.values, selected.bands, raw_st),
                 None => (
                     vec![f64::NAN; count.saturating_mul(width).saturating_mul(height)],
@@ -550,6 +566,9 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
                     },
                 ),
             };
+            if let Some(inside) = &count_mask {
+                apply_exclusion_mask(&mut vals, inside, f64::NAN);
+            }
             let npy = cogzilla_kernel::encode_npy_typed_f64(
                 &vals,
                 bands,
@@ -567,7 +586,10 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
             count,
             ..
         } => {
-            let selected = fold.finish();
+            let mut selected = fold.finish();
+            if let (Some(s), Some(inside)) = (&mut selected, &count_mask) {
+                apply_exclusion_mask(&mut s.values, inside, f32::NAN);
+            }
             if (p.want_array && !visual_array) || (p.tiff_raw_values && p.tiff && !p.has_algorithm)
             {
                 let raw_st = p.raw_sample_type(&raw_reads);
@@ -597,6 +619,9 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
         MosaicAcc::Rgba(first_acc) => first_acc.into_rgba().0,
         MosaicAcc::Unstarted => vec![0u8; width * height * 4],
     };
+    if let Some(fill) = terrain_fill {
+        crate::encode::fill_clear_pixels(&mut canvas, fill);
+    }
     let is_grey = |buf: &[u8]| one_grey && rgba_is_grey(buf);
     match (&map_after, formula) {
         (Some(map_after), _) => map_after.colour(&mut canvas),

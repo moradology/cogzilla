@@ -54,7 +54,11 @@ impl GpuBackend {
                 active,
             },
         )?;
-        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        let plan = to_owned_plan(
+            coords,
+            super::local_base(base_col, srcs[0].origin().col),
+            super::local_base(base_row, srcs[0].origin().row),
+        );
         Some((slab, plan, dst_w, dst_h))
     }
 
@@ -299,7 +303,11 @@ impl GpuBackend {
         let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k.raw));
         let _ticket = self.admit()?;
         let (slab, base_col, base_row) = self.resolve_multiband_slab(cache_key, warm_slab, srcs)?;
-        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        let plan = to_owned_plan(
+            coords,
+            super::local_base(base_col, srcs[0].origin().col),
+            super::local_base(base_row, srcs[0].origin().row),
+        );
         self.submit_fused_stats(
             CoalescedJob::Speckle {
                 slab,
@@ -498,8 +506,16 @@ impl GpuBackend {
             self.resolve_multiband_slab(req.ms_cache_key, warm_ms, req.ms_srcs)?;
         let (pan_slab, pan_bc, pan_br) =
             self.resolve_source_slab(pan_key, warm_pan, req.pan_src)?;
-        let ms_plan = to_owned_plan(req.ms_coords, ms_bc as f32, ms_br as f32);
-        let pan_plan = to_owned_plan(req.pan_coords, pan_bc as f32, pan_br as f32);
+        let ms_plan = to_owned_plan(
+            req.ms_coords,
+            super::local_base(ms_bc, req.ms_srcs[0].origin().col),
+            super::local_base(ms_br, req.ms_srcs[0].origin().row),
+        );
+        let pan_plan = to_owned_plan(
+            req.pan_coords,
+            super::local_base(pan_bc, req.pan_src.origin().col),
+            super::local_base(pan_br, req.pan_src.origin().row),
+        );
         let job = CoalescedJob::Pansharpen {
             ms_slab,
             ms_plan: Box::new(ms_plan),

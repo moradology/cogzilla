@@ -208,7 +208,11 @@ fn format_print_config(
     use std::fmt::Write;
 
     let mut out = String::new();
-    for (var, val, source) in cfg.effective_entries_with_sources() {
+    for (var, val, source) in cfg
+        .effective_entries_with_sources()
+        .into_iter()
+        .chain(cfg.compression_entries_with_sources())
+    {
         let _ = writeln!(out, "{var}={val} ({source})");
     }
     for (var, val, source) in library_entries {
@@ -311,16 +315,17 @@ async fn async_main() {
     if let Some(Commands::Bake(bake)) = args.command.take() {
         return run_bake(bake).await;
     }
-    if let Some(ref raw_url) = args.public_url
-        && let Err(reason) = cogzilla_server::config::normalize_public_url(raw_url)
-    {
-        eprintln!("Invalid --public-url '{raw_url}': {reason}");
-        std::process::exit(2);
-    }
     let overrides = args.cli_overrides();
+    let effective = |cfg: &Config| {
+        cfg.try_with_cli_overrides(&overrides)
+            .unwrap_or_else(|reason| {
+                eprintln!("Invalid --public-url: {reason}");
+                std::process::exit(2);
+            })
+    };
     if args.print_config {
         let (env_cfg, warnings) = Config::from_env();
-        let effective_cfg = env_cfg.with_cli_overrides(&overrides);
+        let effective_cfg = effective(&env_cfg);
         let mut extra_entries = cogzilla_server::config::library_entries_with_sources();
         extra_entries.extend(cogzilla_server::http_server::ServerLimits::entries_with_sources());
         let (stdout, stderr_warnings) =
@@ -331,7 +336,7 @@ async fn async_main() {
         }
         return;
     }
-    let effective_cfg = Config::global().with_cli_overrides(&overrides);
+    let effective_cfg = effective(Config::global());
     let engine = match boot_engine(
         Some(effective_cfg.engine_boot_config()),
         &args.mosaics,
@@ -401,13 +406,47 @@ async fn async_main() {
         std::process::exit(1);
     });
     let open_url = format_open_url(bound);
-    tracing::info!(bind = %bound, url = %open_url, cache_mb = effective_cfg.cache_mb, "cogzilla-server listening");
-    eprintln!("\n  Open {open_url} for a map with live demos.\n");
+    tracing::info!(
+        bind = %bound,
+        url = %open_url,
+        cache_mb = effective_cfg.cache_mb,
+        "cogzilla-server listening"
+    );
+    if !effective_cfg.disable_html_ui {
+        eprintln!("\n  Open {open_url} for a map with live demos.\n");
+    }
     install_force_exit();
     if let Err(e) = serve_listener(engine, listener).await {
         eprintln!("server error: {e}");
         std::process::exit(1);
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn startup_uses_bound_port_and_rejects_an_occupied_address() {
+    let (listener, addr) = bind_listener("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    assert_ne!(addr.port(), 0);
+    assert_eq!(listener.local_addr().unwrap(), addr);
+    assert_eq!(format_open_url(addr), format!("http://{addr}/"));
+    assert!(bind_listener(addr).await.is_err());
+}
+
+#[test]
+fn print_config_includes_compression_limits_and_warnings() {
+    let (cfg, warnings) = Config::from_lookup(&|var| match var {
+        "COGZILLA_MAX_COMPRESS_BYTES" => Some("12345".into()),
+        "COGZILLA_MAX_BULK_COMPRESS" => Some("0".into()),
+        _ => None,
+    });
+    let (out, errors) = format_print_config(&cfg, &warnings, &[]);
+    assert!(out.contains("COGZILLA_MAX_COMPRESS_BYTES=12345 (env)"));
+    assert!(out.contains("COGZILLA_MAX_BULK_COMPRESS=2 (default)"));
+    assert!(
+        errors
+            .iter()
+            .any(|w| w.contains("COGZILLA_MAX_BULK_COMPRESS"))
+    );
 }
 
 #[cfg(test)]

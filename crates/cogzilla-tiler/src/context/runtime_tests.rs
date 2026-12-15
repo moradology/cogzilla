@@ -245,3 +245,14 @@ async fn dropped_request_keeps_cpu_and_memory_admission_until_worker_exits() {
     let _permit = ctx.cpu_render_sem.acquire().await.unwrap();
     assert_eq!(ctx.working_mem.live_bytes(), 0);
 }
+
+#[test]
+fn bulk_limits_preserve_explicit_zero_and_ignore_malformed_values() {
+    for key in ["COGZILLA_BULK_BUF_POOL", "COGZILLA_MAX_BULK_EXPORTS"] {
+        assert_eq!(parse_bulk_limit(key, Some(" 0 ")), Some(0));
+        assert_eq!(parse_bulk_limit(key, Some("3")), Some(3));
+        for raw in [None, Some(""), Some("-1"), Some("junk")] {
+            assert_eq!(parse_bulk_limit(key, raw), None);
+        }
+    }
+}

@@ -48,7 +48,7 @@ pub fn json_to_py(py: Python<'_>, val: &serde_json::Value) -> PyResult<Py<PyAny>
 pub fn py_to_json(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
     let json_mod = py.import("json")?;
     let dumped: String = json_mod.call_method1("dumps", (obj,))?.extract()?;
-    serde_json::from_str(&dumped).map_err(|e| {
+    py.detach(|| serde_json::from_str(&dumped)).map_err(|e| {
         PyValueError::new_err(format!("failed to serialize Python object as JSON: {e}"))
     })
 }
@@ -58,7 +58,7 @@ pub fn py_to_json(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<serde_json
 ///
 /// Materializes typed Arrow column buffers from JSON row records and retains both so
 /// `__arrow_c_stream__` and `.to_dicts()` can be called repeatedly.
-#[pyclass(name = "Table")]
+#[pyclass(module = "cogzilla", name = "Table")]
 #[derive(Clone)]
 pub struct PyTable {
     pub arrow: Arc<ArrowTable>,
@@ -202,6 +202,7 @@ impl PyTable {
         Ok(list.into_any().unbind())
     }
 
+    /// Column names in Arrow schema order.
     #[getter]
     fn column_names(&self) -> Vec<String> {
         self.arrow.columns.iter().map(|c| c.name.clone()).collect()

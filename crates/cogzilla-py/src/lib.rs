@@ -32,6 +32,26 @@ pub mod zonal;
 use cogzilla_tiler::{COLORMAP_CATALOG_NAMES, ResampleMode};
 use pyo3::prelude::*;
 
+/// Resolve Python text paths without treating raw bytes as filenames.
+fn path_string(obj: &Bound<'_, PyAny>) -> PyResult<String> {
+    if obj.is_instance_of::<pyo3::types::PyString>() {
+        return obj.extract();
+    }
+    obj.py()
+        .import("os")?
+        .call_method1("fsdecode", (obj,))?
+        .extract()
+}
+
+/// Mixed path/buffer or path/JSON inputs must propagate errors from an actual __fspath__.
+fn path_or_input(obj: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+    if obj.is_instance_of::<pyo3::types::PyString>() || obj.get_type().hasattr("__fspath__")? {
+        path_string(obj).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 const ALL_RESAMPLE_MODES: &[ResampleMode] = &[
     ResampleMode::Nearest,
     ResampleMode::Bilinear,
@@ -100,6 +120,7 @@ fn _cogzilla(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(readers::open_zarr, m)?)?;
     m.add_function(wrap_pyfunction!(readers::open_stac, m)?)?;
     m.add_function(wrap_pyfunction!(readers::open_catalog, m)?)?;
+    m.add_function(wrap_pyfunction!(readers::open_mosaic, m)?)?;
     m.add_function(wrap_pyfunction!(readers::read_batch, m)?)?;
     m.add_function(wrap_pyfunction!(zonal::burn_zones, m)?)?;
     m.add_function(wrap_pyfunction!(zonal::zonal_stats, m)?)?;

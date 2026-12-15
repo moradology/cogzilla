@@ -193,21 +193,22 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
     let mut planar_bands = validate_and_collect_planar_bands(bands, max_bands, is_single_planar)?;
 
     // Preserve continuous alpha on RGBA / Gray+Alpha visual and `.npy` outputs.
-    let alpha_band_info: Option<(u16, f32)> = if return_mask
+    let straight_alpha = crate::cog::straight_rgb_alpha(ifd, bands, resample, format);
+    let alpha_band_info: Option<(u16, f32)> = if (return_mask || straight_alpha.is_some())
         && cogs.len() == 1
         && fused_stats.is_none()
-        && matches!(
-            format,
-            OutputFormat::Png
-                | OutputFormat::Webp { .. }
-                | OutputFormat::Avif { .. }
-                | OutputFormat::Jxl { .. }
-                | OutputFormat::RawRgba
-                | OutputFormat::Npy
-                | OutputFormat::NpyF64
-        )
-        && let Some(alpha_idx) =
-            cogzilla_codec::alpha_channel_index(ifd.samples_per_pixel as usize, &ifd.extra_samples)
+        && (straight_alpha.is_some()
+            || matches!(
+                format,
+                OutputFormat::Png
+                    | OutputFormat::Webp { .. }
+                    | OutputFormat::Avif { .. }
+                    | OutputFormat::Jxl { .. }
+                    | OutputFormat::RawRgba
+                    | OutputFormat::Npy
+                    | OutputFormat::NpyF64
+            ))
+        && let Some((alpha_idx, _)) = ifd.alpha_channel()
     {
         let alpha_b0 = alpha_idx as u16;
         if is_single_planar && !planar_bands.contains(&alpha_b0) {
@@ -338,8 +339,8 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         .flatten();
 
     macro_rules! build_sampler {
-        ($probe:expr, $planar:expr, $scale:expr, $unscale:expr, $coord:expr, $ring:expr, $tiles:expr $(,)?) => {
-            BboxSampler::new(BboxSamplerParams {
+        ($probe:expr, $planar:expr, $scale:expr, $unscale:expr, $coord:expr, $ring:expr, $tiles:expr $(,)?) => {{
+            let mut sampler = BboxSampler::new(BboxSamplerParams {
                 probe: $probe,
                 w,
                 h,
@@ -370,8 +371,10 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 coord_map: $coord,
                 halo_ring: $ring,
                 cog_tiles: $tiles,
-            })
-        };
+            });
+            sampler.straight_alpha = straight_alpha.and(alpha_band_info);
+            sampler
+        }};
     }
     let adjusted_style = match visual_style(bands, cogs, format, custom_lut.is_some()) {
         std::borrow::Cow::Owned(style) => Some(style),

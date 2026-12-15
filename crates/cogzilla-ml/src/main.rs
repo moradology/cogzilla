@@ -58,8 +58,8 @@ enum Commands {
         /// Optional CQL2 filter expression
         #[arg(long)]
         filter: Option<String>,
-        /// Patch width/height in pixels (canonical alias: `--tile-size`)
-        #[arg(long, default_value_t = 256, alias = "tile-size")]
+        /// Patch width/height in pixels
+        #[arg(long, default_value_t = 256, visible_alias = "tile-size")]
         patch_size: u32,
         /// Target pixel resolution in CRS units (meters for UTM)
         #[arg(long, default_value_t = 10.0)]
@@ -76,8 +76,8 @@ enum Commands {
         /// Minimum positive label fraction in [0.0, 1.0]
         #[arg(long)]
         min_positive_fraction: Option<f64>,
-        /// Optional cap on emitted patches (canonical alias: `--scan-limit`)
-        #[arg(long, alias = "scan-limit")]
+        /// Optional cap on emitted patches
+        #[arg(long, visible_alias = "scan-limit")]
         max_patches: Option<usize>,
         /// Deterministic SplitMix64 PRNG seed
         #[arg(long, default_value_t = 42)]
@@ -95,10 +95,10 @@ enum Commands {
         #[arg(long, conflicts_with_all = ["input", "labels"])]
         recipe: Option<PathBuf>,
         /// Single-modality input URI (shortcut when not using --recipe)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "recipe")]
         input: Option<String>,
         /// Optional vector labels URI (shortcut when not using --recipe)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "recipe")]
         labels: Option<String>,
         /// Output directory
         #[arg(long)]
@@ -140,10 +140,10 @@ enum Commands {
         #[arg(long, conflicts_with_all = ["input", "labels"])]
         recipe: Option<PathBuf>,
         /// Single-modality input URI (shortcut when not using --recipe)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "recipe")]
         input: Option<String>,
         /// Optional vector labels URI
-        #[arg(long)]
+        #[arg(long, conflicts_with = "recipe")]
         labels: Option<String>,
         /// Minimum valid pixel fraction [0.0, 1.0]
         #[arg(long, default_value_t = 0.0)]
@@ -173,13 +173,13 @@ enum Commands {
         #[arg(long, conflicts_with_all = ["input", "labels"])]
         recipe: Option<PathBuf>,
         /// Single-modality input URI
-        #[arg(long)]
+        #[arg(long, conflicts_with = "recipe")]
         input: Option<String>,
         /// Optional vector labels URI
-        #[arg(long)]
+        #[arg(long, conflicts_with = "recipe")]
         labels: Option<String>,
-        /// Optional maximum number of patches to sample (canonical alias: `--scan-limit`)
-        #[arg(long, alias = "scan-limit")]
+        /// Optional maximum number of patches to sample
+        #[arg(long, visible_alias = "scan-limit")]
         max_patches: Option<usize>,
         /// Deterministic PRNG seed
         #[arg(long, default_value_t = 42)]
@@ -196,7 +196,7 @@ enum Commands {
         /// Input directory of .safetensors/.tar shards or single .tar file
         #[arg(long)]
         input: PathBuf,
-        /// Output file (.tif, .parquet, .geojsonl, .geojson)
+        /// Output file (.tif, .tiff, .cog, .parquet, .geoparquet, .parq, .geojsonl, .ndjson, .geojson, .json)
         #[arg(long)]
         out: PathBuf,
         /// Blending mode: hann or center-crop
@@ -217,8 +217,8 @@ enum Commands {
         /// COG fill value (use an unused decimal integer for integer center-crop)
         #[arg(long, allow_hyphen_values = true)]
         nodata: Option<String>,
-        /// Optional isoband increment (uses isobands for vector output; aliases: `--increment`, `--interval`)
-        #[arg(long, aliases = ["increment", "interval"])]
+        /// Optional isoband increment for vector output
+        #[arg(long, visible_aliases = ["increment", "interval"])]
         isobands: Option<f32>,
         /// Optional discrete class ID to omit when polygonizing (e.g. 0)
         #[arg(long)]
@@ -239,11 +239,16 @@ enum CliBlendMode {
     CenterCrop,
 }
 
+fn log_filter() -> tracing_subscriber::filter::Builder {
+    tracing_subscriber::EnvFilter::builder()
+        .with_default_directive(tracing_subscriber::filter::LevelFilter::WARN.into())
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(log_filter().from_env_lossy())
         .init();
 
     let cli = Cli::parse();
@@ -433,8 +438,8 @@ async fn run(cli: Cli) -> Result<(), MlError> {
             let max_working_bytes = max_memory_mb.checked_mul(1 << 20).ok_or_else(|| {
                 MlError::InvalidArgument("--max-memory-mb exceeds u64 bytes".into())
             })?;
+            let format = infer_stitch_format(&out)?;
             let patches = load_stitch_patches(&input, tensor.as_deref(), modality.as_deref())?;
-            let format = infer_stitch_format(&out);
             let cfg = StitchConfig {
                 blend: match blend {
                     CliBlendMode::Hann => BlendMode::Hann,
@@ -520,17 +525,21 @@ fn parse_bbox_arg(s: &str) -> Result<[f64; 4], MlError> {
     Ok([parts[0], parts[1], parts[2], parts[3]])
 }
 
-fn infer_stitch_format(path: &std::path::Path) -> StitchOutputFormat {
+fn infer_stitch_format(path: &std::path::Path) -> Result<StitchOutputFormat, MlError> {
     match path
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .as_deref()
     {
-        Some("parquet" | "geoparquet" | "parq") => StitchOutputFormat::GeoParquet,
-        Some("geojsonl" | "ndjson") => StitchOutputFormat::GeoJsonSeq,
-        Some("geojson" | "json") => StitchOutputFormat::GeoJson,
-        _ => StitchOutputFormat::Cog,
+        Some("parquet" | "geoparquet" | "parq") => Ok(StitchOutputFormat::GeoParquet),
+        Some("geojsonl" | "ndjson") => Ok(StitchOutputFormat::GeoJsonSeq),
+        Some("geojson" | "json") => Ok(StitchOutputFormat::GeoJson),
+        Some("tif" | "tiff" | "cog") => Ok(StitchOutputFormat::Cog),
+        _ => Err(MlError::InvalidArgument(format!(
+            "unsupported stitch output '{}': expected .tif, .tiff, .cog, .parquet, .geoparquet, .parq, .geojsonl, .ndjson, .geojson or .json",
+            path.display()
+        ))),
     }
 }
 

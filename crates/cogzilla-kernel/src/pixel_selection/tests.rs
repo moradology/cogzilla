@@ -680,6 +680,7 @@ fn quantile_linear_does_not_overflow_extreme_midpoints() {
     assert_eq!(quantile_linear(&mut [l, l], 0.5), l);
     assert_eq!(quantile_linear(&mut [-l, l], 0.5), 0.0);
     assert_eq!(quantile_linear(&mut [-l, l], 0.25), -0.5 * l);
+    assert_eq!(quantile_linear(&mut [-l, l], 0.75), 0.5 * l);
 }
 
 #[test]
@@ -854,4 +855,46 @@ fn median_aliases_and_iqr_share_finite_percentile_population() {
         check::<f32>(values, expected);
         check::<f64>(values, expected);
     }
+}
+
+fn percentile<T: Sample>(p: u8, samples: &[T], integer: bool) -> T {
+    let mut fold = Fold::try_new(Selection::Percentile(p), 1, 1, None).unwrap();
+    for &sample in samples {
+        fold.add(std::iter::once(sample), integer);
+    }
+    fold.finish().unwrap().values[0]
+}
+
+#[test]
+fn integer_percentiles_match_numpy_linear() {
+    let cases = [
+        (70, &[0., 90.][..], 63.),
+        (30, &[1., 171., 204., 217.], 154.),
+        (82, &[1., 151.], 124.),
+        (83, &[1., 8., 208.], 140.),
+        // NumPy rounds just below the mathematical integers 29 and 115.
+        (29, &[0., 100.], 28.),
+        (30, &[25., 125., 184., 206.], 114.),
+    ];
+    for (p, values, expected) in cases {
+        assert_eq!(percentile(p, values, true), expected);
+        let samples: Vec<_> = values.iter().map(|&v| v as f32).collect();
+        assert_eq!(percentile(p, &samples, true), expected as f32);
+    }
+}
+
+#[test]
+fn integer_percentile_truncates_only_the_final_value() {
+    assert_eq!(percentile(30, &[-90., 0.], true), -63.);
+    assert_eq!(percentile(25, &[-90., 0.], true), -67.);
+    assert_eq!(percentile(25, &[0., 90.], true), 22.);
+    assert_eq!(percentile(25, &[Some(-90_i64), Some(0)], true), Some(-67));
+    assert_eq!(percentile(75, &[-90., 1.], true), -21.);
+}
+
+#[test]
+fn float_percentiles_keep_fractional_values() {
+    assert_eq!(percentile(70, &[0_f64, 90.], false), 63.);
+    assert_eq!(percentile(25, &[-90_f32, 0.], false), -67.5);
+    assert_eq!(percentile(25, &[-90_f64, 0.], false), -67.5);
 }

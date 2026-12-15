@@ -263,12 +263,11 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
             tile: resolved.tile,
             tile_size: resolved.tile_size,
             bands: resolved.style,
-            resample: resolved.resample,
+            resample: p.resampling,
             format: resolved.format,
             unscale: resolved.unscale,
         };
-        treq.resample = if matches!(first_crs, CrsModel::WEB_MERCATOR) { p.resampling } else { p.reproject };
-        if engine_gathers_too_little(&first_crs, &first, treq.resample, treq.tile.z) {
+        if too_little {
             return Err(TilerError::BadRequest(
                 "this resampling method is drawn at a zoom this far below the raster's coarsest overview without `algorithm`, and with band math planes can read; use nearest, bilinear or cubic, or a `bbox`".into(),
             ));
@@ -303,7 +302,7 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
             let bands = value_bands(&treq.bands);
             let exact = p.rescale.is_empty() && !p.unscale && !is_band_math;
             treq.format = if exact { OutputFormat::RawF64 } else { OutputFormat::RawF32 };
-            let (values, used_kind) = tiler.render_mosaic_first_values(p.scenes, &treq).await?;
+            let (values, used_kind) = tiler.render_mosaic_first_values(p.scenes, &treq, p.reproject).await?;
             let kind = p.output_dtype.unwrap_or_else(|| {
                 let unscale = p.unscale;
                 let rule = if is_band_math { ArrayRule::Math { unscale } } else { ArrayRule::Data { unscale, resampled: false } };
@@ -329,7 +328,7 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
             && !palette(&treq.bands);
         let mut rgba = if first_selection && exact {
             treq.format = OutputFormat::RawF32;
-            let raw = tiler.render_mosaic_scenes_serial(p.scenes, &treq).await?;
+            let raw = tiler.render_mosaic_scenes_serial(p.scenes, &treq, p.reproject).await?;
             let pixels = dim * dim;
             if raw.len() != pixels * size_of::<f32>() {
                 return Err(TilerError::Upstream("unexpected grayscale mosaic byte length".into()));
@@ -367,10 +366,10 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
                 let pixels = bands * dim * dim * 8;
                 let mut rounded: Vec<f64> = Vec::new();
                 tiler
-                    .mosaic_scene_values_f64(p.scenes, &treq, &mut opened_rule, |scene, kind| {
+                    .stream_mosaic_values(p.scenes, &treq, OutputFormat::RawF64, Some(p.reproject), &mut opened_rule, |scene, kind, resample| {
                         let kind = kind.unwrap_or(full.sample_type);
                         let integer = reads_whole_numbers(p.unscale, &treq.bands, kind);
-                        let round = SceneRounding::of(integer, kind, treq.resample);
+                        let round = SceneRounding::of(integer, kind, resample);
                         if round.is_none() || scene.len() == pixels {
                             add_f64_le_bytes_to_fold(&mut fold, scene, round, integer, &mut rounded);
                         }
@@ -403,11 +402,11 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
             // about 4% of a 512-pixel two-scene tile, this way under 1%.
             let mut rounded: Vec<f32> = Vec::new();
             tiler
-                .mosaic_scene_values_with_rule(p.scenes, &treq, &mut opened_rule, |scene, kind| {
+                .stream_mosaic_values(p.scenes, &treq, OutputFormat::RawF32, Some(p.reproject), &mut opened_rule, |scene, kind, resample| {
                     // Each scene rounds into its own type, as GDAL reads it for TiTiler.
                     let kind = kind.unwrap_or(full.sample_type);
                     let integer = reads_whole_numbers(p.unscale, &treq.bands, kind);
-                    let round = SceneRounding::of(integer, kind, treq.resample);
+                    let round = SceneRounding::of(integer, kind, resample);
                     if round.is_none() || scene.len() == pixels {
                         add_f32_le_bytes_to_fold(&mut fold, scene, round, None, integer, &mut rounded);
                     }
@@ -480,7 +479,7 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
             }
         } else {
             if !p.auto_format && (raw_array || (formula.is_none() && p.return_mask)) {
-                let made = tiler.render_mosaic_scenes_serial(p.scenes, &treq).await?;
+                let made = tiler.render_mosaic_scenes_serial(p.scenes, &treq, p.reproject).await?;
                 let jxl_kind = (content_type == "image/jxl" && raw_array).then_some(
                     if !p.unscale
                         && matches!(
@@ -520,7 +519,7 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
                 return Ok((made, content_type));
             }
             treq.format = OutputFormat::RawRgba;
-            tiler.render_mosaic_scenes_serial(p.scenes, &treq).await?.to_vec()
+            tiler.render_mosaic_scenes_serial(p.scenes, &treq, p.reproject).await?.to_vec()
         };
         let asked = (!p.auto_format).then_some((asked, content_type));
         let one_grey = one_grey_band(&treq.bands)

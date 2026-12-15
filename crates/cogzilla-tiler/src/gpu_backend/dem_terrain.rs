@@ -77,7 +77,11 @@ impl GpuBackend {
             DemInput::Single { cache_key, src } => {
                 let (slab, base_col, base_row) =
                     self.gate_and_resolve_single_band(cache_key, src, gate)?;
-                let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+                let plan = to_owned_plan(
+                    coords,
+                    super::local_base(base_col, src.origin().col),
+                    super::local_base(base_row, src.origin().row),
+                );
                 CoalescedJob::Terrain {
                     slab,
                     plan,
@@ -98,7 +102,11 @@ impl GpuBackend {
                 self.require(GpuEligibility::expression(&instrs, expr.srcs))?;
                 let (slab, base_col, base_row) =
                     self.gate_and_resolve_multiband(expr.cache_key, expr.srcs, gate)?;
-                let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+                let plan = to_owned_plan(
+                    coords,
+                    super::local_base(base_col, expr.srcs[0].origin().col),
+                    super::local_base(base_row, expr.srcs[0].origin().row),
+                );
                 CoalescedJob::TerrainFromExpr {
                     slab,
                     plan,

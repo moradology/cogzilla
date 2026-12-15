@@ -33,10 +33,6 @@ fn tiler_enums_display_and_from_str_roundtrip() {
     for fmt in [
         TilerOutputFormat::Auto,
         TilerOutputFormat::Raster(OutputFormat::Png),
-        TilerOutputFormat::Raster(OutputFormat::Webp {
-            quality: Some(85.0),
-        }),
-        TilerOutputFormat::Raster(OutputFormat::Jpeg { quality: 85 }),
         TilerOutputFormat::Raster(OutputFormat::RawF32),
         TilerOutputFormat::Raster(OutputFormat::RawF64),
         TilerOutputFormat::Raster(OutputFormat::Npy),
@@ -59,7 +55,23 @@ fn tiler_enums_display_and_from_str_roundtrip() {
         "mvt"
     );
     let err = "bogus_fmt".parse::<TilerOutputFormat>().unwrap_err();
-    assert!(err.to_string().contains("geotiff"));
+    let expected = err.to_string();
+    assert!(expected.contains("geotiff"));
+    for name in ["webp", "jpeg", "jpg", "avif", "jxl"] {
+        let canonical = if name == "jpg" { "jpeg" } else { name };
+        let parsed = name.parse::<TilerOutputFormat>();
+        match name.parse::<OutputFormat>() {
+            Ok(_) => {
+                assert_eq!(parsed.unwrap().to_string(), canonical);
+                assert!(expected.contains(canonical));
+            }
+            Err(error) => {
+                assert!(error.to_string().contains("requires"));
+                assert_eq!(parsed.unwrap_err().to_string(), error.to_string());
+                assert!(!expected.contains(canonical));
+            }
+        }
+    }
 
     for rp in [
         RenderPath::Passthrough,
@@ -155,7 +167,6 @@ fn tiler_enums_display_and_from_str_roundtrip() {
     }
 }
 
-#[cfg(feature = "zonal")]
 #[test]
 fn tiler_option_defaults_and_debug() {
     let plan = RenderPlan::default();
@@ -168,8 +179,11 @@ fn tiler_option_defaults_and_debug() {
     assert_eq!(read_opts.resample, ResampleMode::Bilinear);
     let point_opts = PointOpts::default();
     assert!(!point_opts.unscale);
-    let stats_opts = DatasetStatsOpts::default();
-    assert_eq!(stats_opts.max_size, 1024);
+    #[cfg(feature = "zonal")]
+    {
+        assert_eq!(DatasetStatsOpts::default().max_size, 1024);
+        assert_eq!(Bins::default(), Bins::Count(10));
+    }
     #[cfg(feature = "zarr")]
     {
         let zarr_opts = ZarrOpenOpts::default();
@@ -185,7 +199,6 @@ fn tiler_option_defaults_and_debug() {
         pp.sampling,
         ProfileSampling::FixedSamples(DEFAULT_PROFILE_SAMPLES)
     );
-    assert_eq!(Bins::default(), Bins::Count(10));
 
     let ctx = TilerContext::new(cogzilla_io::MemoryByteStore::new(), 1024 * 1024);
     let ctx_dbg = format!("{ctx:?}");
@@ -308,6 +321,16 @@ fn multi_band_defaults_to_npy_and_with_colormap_clears_custom() {
     assert!(plan.custom_colormap.is_none());
 }
 
+#[cfg(not(feature = "expr-vm"))]
+#[test]
+fn expr_str_reports_missing_feature() {
+    assert!(matches!(
+        RenderPlan::expr_str("b1 + b2"),
+        Err(TilerError::BadRequest(msg)) if msg.contains("expr-vm")
+    ));
+}
+
+#[cfg(feature = "expr-vm")]
 #[test]
 fn expr_str_compiles_and_rejects_bad_expressions() {
     let plan = RenderPlan::expr_str("b1 + b2").unwrap();

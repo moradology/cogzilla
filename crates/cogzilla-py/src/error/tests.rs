@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use pyo3::Python;
+use pyo3::types::PyTypeMethods;
 
 use super::*;
 
@@ -26,10 +27,17 @@ fn exception_hierarchy_and_tiler_error_mapping() {
         assert!(nf.is_instance_of::<CogzillaError>(py));
         assert!(!nf.is_instance_of::<OutOfBoundsError>(py));
 
-        // BadRequest -> BadRequestError (CogzillaError)
+        let cls = py.get_type::<BadRequestError>();
+        assert!(!cls.is_subclass_of::<CogzillaError>().unwrap());
+        assert!(cls.is_subclass_of::<PyValueError>().unwrap());
+        let invalid = crate::readers::parse_resample("bogus").unwrap_err();
+        assert!(invalid.is_instance(py, &cls));
+        assert!(invalid.is_instance_of::<PyValueError>(py));
+
+        // BadRequest -> BadRequestError (ValueError)
         let br = tiler_err(TilerError::BadRequest("bad band".to_string()));
-        assert!(br.is_instance_of::<BadRequestError>(py));
-        assert!(br.is_instance_of::<CogzillaError>(py));
+        assert!(br.is_instance(py, &cls));
+        assert!(br.is_instance_of::<PyValueError>(py));
 
         // NotImplemented -> UnsupportedError (CogzillaError)
         let unsup = tiler_err(TilerError::NotImplemented("unsupported codec".to_string()));
@@ -80,18 +88,35 @@ fn exception_hierarchy_and_tiler_error_mapping() {
         assert!(io_trans.is_instance_of::<IoError>(py));
         assert!(io_trans.is_instance_of::<CogzillaError>(py));
 
-        // ZarrError mapping: OOB NotFound -> OutOfBoundsError, missing key -> NotFoundError
-        let zarr_oob = tiler_err(TilerError::Zarr(ZarrError::NotFound {
-            key: "point (90, 45) outside Zarr dataset bounds".to_string(),
-        }));
-        assert!(zarr_oob.is_instance_of::<OutOfBoundsError>(py));
-        assert!(zarr_oob.is_instance_of::<CogzillaError>(py));
+        for key in [
+            "point (90, 45) outside Zarr dataset bounds",
+            "tile WebMercatorQuad/2/3/0 outside Zarr dataset bounds",
+            "requested bbox/tile lies outside Zarr dataset bounds",
+            "longitude 200 out of range",
+        ] {
+            let err = tiler_err(TilerError::Zarr(ZarrError::NotFound { key: key.into() }));
+            assert!(err.is_instance_of::<OutOfBoundsError>(py));
+        }
 
-        let zarr_nf = tiler_err(TilerError::Zarr(ZarrError::NotFound {
-            key: "missing/chunk/0.0".to_string(),
-        }));
-        assert!(zarr_nf.is_instance_of::<NotFoundError>(py));
-        assert!(!zarr_nf.is_instance_of::<OutOfBoundsError>(py));
+        // Even spatial-looking store keys name missing assets.
+        for key in [
+            "/data/outside/zarr.json",
+            "out of bounds/.zarray",
+            "index OUT OF RANGE for time",
+            "missing/chunk/0.0",
+            "s3://bucket/point (90, 45) outside Zarr dataset bounds",
+            "outside_temperature",
+        ] {
+            let plain = tiler_err(TilerError::NotFound(key.into()));
+            assert!(plain.is_instance_of::<NotFoundError>(py));
+            let err = tiler_err(TilerError::Shared(Arc::new(TilerError::Zarr(
+                ZarrError::NotFound { key: key.into() },
+            ))));
+            assert!(err.is_instance_of::<NotFoundError>(py));
+            assert!(err.is_instance_of::<CogzillaError>(py));
+            assert!(!err.is_instance_of::<OutOfBoundsError>(py));
+            assert!(err.to_string().contains(key));
+        }
     });
 }
 
@@ -125,7 +150,7 @@ fn io_error_all_variants_and_nested_shared_unwrap() {
             "empty zone geometry".to_string(),
         ));
         assert!(bad_zone.is_instance_of::<BadRequestError>(py));
-        assert!(bad_zone.is_instance_of::<CogzillaError>(py));
+        assert!(bad_zone.is_instance_of::<PyValueError>(py));
 
         // Unsupported -> UnsupportedError
         let unsup = io_err(EngineIoError::Unsupported("ftp scheme".to_string()));
@@ -215,7 +240,7 @@ fn zarr_error_all_variants_mapping() {
             assert!(py_err.is_instance_of::<CogzillaError>(py));
         }
 
-        // OutOfBounds, SelOutOfRange, and OOB-phrased NotFound -> OutOfBoundsError
+        // OutOfBounds and SelOutOfRange -> OutOfBoundsError
         for err in [
             ZarrError::OutOfBounds {
                 detail: "bbox outside array".to_string(),
@@ -225,9 +250,6 @@ fn zarr_error_all_variants_mapping() {
                 requested: "2099-01-01".to_string(),
                 min: "2020-01-01".to_string(),
                 max: "2024-01-01".to_string(),
-            },
-            ZarrError::NotFound {
-                key: "index OUT OF RANGE for time".to_string(),
             },
         ] {
             let py_err = tiler_err(TilerError::Zarr(err));
@@ -490,6 +512,14 @@ fn tiler_error_kind_aligns_with_python_exception_mapping() {
                 is_limit,
             ),
             (
+                "Zarr::NotFound",
+                TilerError::Zarr(ZarrError::NotFound {
+                    key: "/data/outside/zarr.json".into(),
+                }),
+                ErrorKind::NotFound,
+                is_not_found,
+            ),
+            (
                 "Zarr::OutOfBounds",
                 TilerError::Zarr(ZarrError::OutOfBounds {
                     detail: "outside".into(),
@@ -532,8 +562,8 @@ fn tiler_error_kind_aligns_with_python_exception_mapping() {
             assert_eq!(err.kind(), expected_kind, "{label}: unexpected ErrorKind");
             let py_err = tiler_err(err);
             assert!(
-                py_err.is_instance_of::<CogzillaError>(py),
-                "{label}: must inherit from CogzillaError"
+                py_err.is_instance_of::<CogzillaError>(py) || is_bad_req(py, &py_err),
+                "{label}: must inherit from CogzillaError or BadRequestError"
             );
             assert!(
                 check(py, &py_err),
@@ -547,7 +577,7 @@ fn tiler_error_kind_aligns_with_python_exception_mapping() {
 fn tms_and_catalog_error_mapping() {
     Python::initialize();
     Python::attach(|py| {
-        // All TmsError variants map to BadRequestError (CogzillaError)
+        // All TmsError variants map to BadRequestError (ValueError)
         for err in [
             TmsError::UnknownTileMatrixSet("Unknown".into()),
             TmsError::InvalidTileCoord {
@@ -568,7 +598,7 @@ fn tms_and_catalog_error_mapping() {
         ] {
             let py_err = tms_err(err);
             assert!(py_err.is_instance_of::<BadRequestError>(py));
-            assert!(py_err.is_instance_of::<CogzillaError>(py));
+            assert!(py_err.is_instance_of::<PyValueError>(py));
         }
 
         // CatalogError variants

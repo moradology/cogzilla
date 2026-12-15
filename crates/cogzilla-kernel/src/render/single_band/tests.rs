@@ -230,6 +230,7 @@ fn sep_plan<const N: usize>(
     all_in_bounds: bool,
 ) -> CoordPlan<N> {
     CoordPlan::Separable1D {
+        origin: Default::default(),
         u: Box::new(std::array::from_fn(u_fn)),
         v: Box::new(std::array::from_fn(v_fn)),
         src_min_col: bounds.0,
@@ -255,6 +256,7 @@ fn exact_plan<const N: usize>(
         }
     }
     CoordPlan::Exact2D {
+        origin: Default::default(),
         u: u.into_boxed_slice(),
         v: v.into_boxed_slice(),
         src_min_col: bounds.0,
@@ -1366,7 +1368,9 @@ fn render_single_band_unwidened_cubic_and_footprint_resample_modes() {
         (ResampleMode::Min, 10.0),
         (ResampleMode::Max, 40.0),
         (ResampleMode::Sum, 100.0),
-        (ResampleMode::Med, 25.0),
+        (ResampleMode::Q1, 10.0),
+        (ResampleMode::Med, 20.0),
+        (ResampleMode::Q3, 30.0),
         (
             ResampleMode::Rms,
             ((100.0 + 400.0 + 900.0 + 1600.0) / 4.0f32).sqrt(),
@@ -2087,4 +2091,94 @@ fn wide_partial_nearest_keeps_direct_integer_rounding_and_masks() {
     assert_f32_slice_close(&row, &expected, 0., "partial nearest");
     assert_eq!(src.sample_inbounds(0, 0), v as f32);
     assert_eq!(src.sample_complex_inbounds(0, 0), (v as f32, 0.));
+}
+
+#[test]
+fn large_origin_single_block_ramp() {
+    let band = f32_band(256, 256, true, |x, _| x as f32);
+    let blocks = [Some(&band)];
+    let base = 196608 * 256;
+    let o = cogzilla_proj::PlanOrigin { col: base, row: 0 };
+    let src = BandSource::new(1 << 26, 256, 256, 256, 196608, 0, 1, 1, &blocks).with_origin(o);
+    let mut plan = sep_plan::<128>(|i| i as f32, |i| i as f32, (base, base + 128, 0, 128), true);
+    let CoordPlan::Separable1D { origin, .. } = &mut plan else {
+        panic!()
+    };
+    *origin = o;
+    assert_eq!(SingleBlockRef::from_source(&src).unwrap().base_col(), 0);
+    for mode in [ResampleMode::Nearest, ResampleMode::Bilinear] {
+        assert!(super::super::clean_sampler(&plan, mode)(&src));
+        let style = SingleBandStyle::default()
+            .resample(mode)
+            .format(OutputFormat::RawF32);
+        let out = bytes_to_f32s(&render_single_band(&plan, &src, &style));
+        assert_eq!(out.len(), 128 * 128);
+        for (i, x) in out.iter().enumerate() {
+            assert_eq!(*x, (i % 128) as f32);
+        }
+    }
+}
+
+#[test]
+fn local_and_absolute_plans_agree_for_every_mode() {
+    use ResampleMode::*;
+    let band = f32_band(32, 32, true, |x, y| (x * x + y * 5) as f32);
+    let blocks = [Some(&band)];
+    let source = || BandSource::new(32, 32, 32, 32, 0, 0, 1, 1, &blocks);
+    let o = cogzilla_proj::PlanOrigin { col: 14, row: 17 };
+    let src = source();
+    let local = source().with_origin(o);
+    for step in [1., 2.] {
+        let pos = |i: usize| 6.5 + i as f32 * step;
+        let bounds = (6, 22, 6, 22);
+        let plans = |origin: cogzilla_proj::PlanOrigin| {
+            let mut sep = sep_plan::<8>(
+                |i| pos(i) - origin.col as f32,
+                |i| pos(i) - origin.row as f32,
+                bounds,
+                true,
+            );
+            let mut exact = exact_plan::<8>(
+                |x, y| (pos(x) - origin.col as f32, pos(y) - origin.row as f32),
+                bounds,
+                true,
+            );
+            if let CoordPlan::Separable1D { origin: p, .. } = &mut sep {
+                *p = origin;
+            }
+            if let CoordPlan::Exact2D { origin: p, .. } = &mut exact {
+                *p = origin;
+            }
+            let grid = cogzilla_proj::GridPlan::<8>::try_build_at(origin, 32, 32, |x, y| {
+                (6.5 + x * f64::from(step), 6.5 + y * f64::from(step))
+            })
+            .unwrap();
+            [sep, exact, CoordPlan::Grid2D(grid)]
+        };
+        for (abs, rel) in plans(Default::default()).iter().zip(plans(o)) {
+            for mode in [
+                Nearest,
+                Bilinear,
+                Cubic,
+                CubicSpline,
+                Lanczos,
+                Average,
+                Mode,
+                Gauss,
+                Rms,
+                Min,
+                Max,
+                Med,
+                Q1,
+                Q3,
+                Sum,
+            ] {
+                let mut a = [0.; 64];
+                let mut b = [0.; 64];
+                sample_single_band_into(abs, &src, mode, &mut a);
+                sample_single_band_into(&rel, &local, mode, &mut b);
+                assert_f32_slice_close(&a, &b, 1e-4, &format!("{mode:?} {rel:?}"));
+            }
+        }
+    }
 }

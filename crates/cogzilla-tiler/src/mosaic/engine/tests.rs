@@ -678,11 +678,12 @@ async fn out_of_bounds_multi_cog_scene_carries_empty_receipt() {
         format: OutputFormat::RawF32,
         unscale: false,
     };
-    let (scene, rule) = ctx
-        .render_mosaic_scene(&assets, req.dispatch(&req.bands), false)
+    let (scene, rule, resample) = ctx
+        .render_mosaic_scene(&assets, req.dispatch(&req.bands), None, false)
         .await
         .map_err(SceneFailure::into_error)
         .unwrap();
+    assert_eq!(resample, req.resample);
     assert_eq!(scene, SceneRaster::Empty);
     assert_eq!(rule.resolve(), Some(cogzilla_raster::SampleType::Float64));
 }

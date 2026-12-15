@@ -3,7 +3,7 @@
 //!
 //! Grids come from `COGZILLA_PROJ_DATA` / `COGZILLA_DATUM_GRIDS` files, or — only when
 //! `COGZILLA_PROJ_NETWORK=true` — from range reads of `cdn.proj.org` through a dedicated
-//! [`cogzilla_io::ProjGridStore`]. With the network off nothing here issues a request.
+//! `cogzilla_io::ProjGridStore`. With the network off nothing here issues a request.
 
 use crate::TilerError;
 use cogzilla_proj::grids::{DatumCode, GeoidGrid, GridLattice, ShiftGrid};

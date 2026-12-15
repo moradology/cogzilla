@@ -1939,3 +1939,19 @@ fn lean_transport_and_timeout_failures_skip_fallback() {
         "x".into()
     )));
 }
+
+#[test]
+fn only_missing_readonly_function_allows_registration_after_probe_error() {
+    use tokio_postgres::error::SqlState;
+    assert!(missing_readonly_function(Some(
+        &SqlState::UNDEFINED_FUNCTION
+    )));
+    for code in [
+        None,
+        Some(&SqlState::QUERY_CANCELED),
+        Some(&SqlState::INSUFFICIENT_PRIVILEGE),
+        Some(&SqlState::UNDEFINED_TABLE),
+    ] {
+        assert!(!missing_readonly_function(code));
+    }
+}

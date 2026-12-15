@@ -96,12 +96,13 @@ pub(super) async fn handle_statistics(
 
     if q.common.zones_url.is_none() && (*method == Method::GET || body_bytes.is_empty()) {
         let body = reader
-            .whole_statistics_bands_json(
+            .whole_statistics_bands_json_with_max_size(
                 q.common.unscale,
                 q.common.nodata,
                 &opts,
                 &bands,
                 q.common.expr_raw.as_deref(),
+                q.max_size(),
             )
             .await?;
         return Ok(crate::http::request_helpers::plain_resp(

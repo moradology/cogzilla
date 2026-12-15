@@ -22,7 +22,7 @@ cargo add cogzilla-kernel
 For a pure-Rust build without C codecs or MozJPEG (suitable for `wasm32-unknown-unknown` or environments without `cc`/`nasm`):
 
 ```sh
-cargo add cogzilla-kernel --no-default-features --features full-codecs
+cargo add cogzilla-kernel --no-default-features --features full-codecs,expr-vm,vector
 ```
 
 Requires Rust **1.88+**.
@@ -46,9 +46,12 @@ assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
 ## Features & Toolchain Requirements
 
-- `default` = `["c-codecs", "mozjpeg", "full-codecs", "jpeg-encode", "webp-encode"]`
+- `default` = `["c-codecs", "mozjpeg", "full-codecs", "jpeg-encode", "webp-encode", "avif-encode", "jxl-encode", "vector", "expr-vm"]`
 - `c-codecs` — C-accelerated `libdeflater` and `libwebp-sys` (**requires a C compiler**).
-- `mozjpeg` — MozJPEG SIMD encoder (**requires a C compiler and `nasm`** on x86/x86_64).
+- `mozjpeg` — MozJPEG SIMD encoder (requires a C compiler, with optional `nasm` for x86/x86_64 SIMD).
+- `expr-vm` enables `Program` and `vector` enables `vector::*`.
+- `avif-encode` and `jxl-encode` enable AVIF and JPEG XL output on non-WASM targets.
+- Native `c-codecs` supports lossy and lossless WebP. The pure-Rust `webp-encode` fallback (including WASM) always writes lossless VP8L and ignores quality.
 - `full-codecs` — enables pure-Rust `cogzilla-codec/all-pure`, `jpeg-encode` (`jpeg-encoder`), and `webp-encode` (`image-webp`).
 - Disable default features and enable `full-codecs` (or `jpeg-encode`/`webp-encode`) for a pure-Rust build with no C/NASM toolchain.
 

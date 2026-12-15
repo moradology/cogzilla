@@ -236,7 +236,12 @@ impl GeoTiffSpec<'_> {
         let is_geographic = cogzilla_raster::is_geographic_epsg(u32::from(self.epsg));
         let bbox = self.bbox;
         let span_x = if is_geographic && bbox[2] < bbox[0] {
-            (bbox[2] + 360.0) - bbox[0]
+            // Geographic axes in grads (EPSG unit 9105) span 400 units per turn.
+            let turn = match self.epsg {
+                4807 | 4810 | 4811 | 4816 | 4819 | 4821 | 4901 | 4902 => 400.0,
+                _ => 360.0,
+            };
+            (bbox[2] + turn) - bbox[0]
         } else {
             (bbox[2] - bbox[0]).abs()
         };

@@ -88,3 +88,41 @@ fn immediate_cancel_same_tick_reuse_and_cancel_biased_select_1664() {
     drop(f_ready);
     assert_eq!(reg.active_len(), 0);
 }
+
+#[test]
+fn metadata_fetch_id_is_scoped_to_its_poll_and_restored_after_reentry() {
+    use crate::cancel_registry::current_request_id;
+
+    let reg = ActiveRenderRegistry::new();
+    let inner = reg
+        .start(
+            2,
+            async {
+                assert_eq!(current_request_id(), Some(2));
+                Ok(())
+            },
+            || "aborted",
+        )
+        .unwrap();
+    let mut outer = Box::pin(
+        reg.start(
+            1,
+            async {
+                assert_eq!(current_request_id(), Some(1));
+                inner.await?;
+                assert_eq!(current_request_id(), Some(1));
+                std::future::pending::<Result<(), &str>>().await
+            },
+            || "aborted",
+        )
+        .unwrap(),
+    );
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(current_request_id(), None);
+    assert_eq!(outer.as_mut().poll(&mut cx), Poll::Pending);
+    assert_eq!(current_request_id(), None);
+    assert!(reg.cancel(1));
+    assert_eq!(outer.as_mut().poll(&mut cx), Poll::Ready(Err("aborted")));
+    assert_eq!(current_request_id(), None);
+    assert_eq!(reg.active_len(), 0);
+}

@@ -1084,20 +1084,26 @@ fn gpu_indexed_png_with_nodata_matches_cpu() {
         },
     };
     let blocks = [Some(&band)];
-    let src = BandSource::new(w, h, w, h, 0, 0, 1, 1, &blocks);
+    let base = 196608 * w;
+    let origin = cogzilla_proj::PlanOrigin {
+        col: base as i32 + 17,
+        row: 31,
+    };
+    let src = BandSource::new(base + w, h, w, h, 196608, 0, 1, 1, &blocks).with_origin(origin);
 
     let mut u_arr = [0.0f32; N];
     let mut v_arr = [0.0f32; N];
     for i in 0..N {
-        u_arr[i] = i as f32;
-        v_arr[i] = i as f32;
+        u_arr[i] = i as f32 - 17.;
+        v_arr[i] = i as f32 - 31.;
     }
     let plan = cogzilla_proj::CoordPlan::Separable1D {
+        origin,
         u: Box::new(u_arr),
         v: Box::new(v_arr),
         all_in_bounds: true,
-        src_min_col: 0,
-        src_max_col: (w - 1) as i32,
+        src_min_col: base as i32,
+        src_max_col: (base + w - 1) as i32,
         src_min_row: 0,
         src_max_row: (h - 1) as i32,
     };

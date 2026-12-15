@@ -139,6 +139,7 @@ impl ShardingConfig {
             "sharding_indexed.index_codecs[].configuration.endian",
         )?;
 
+        crate::meta::validate_v3_codec_order(&index_codecs, "")?;
         let index_location = match cfg.get("index_location") {
             None => IndexLocation::End,
             Some(v) if v == "end" => IndexLocation::End,

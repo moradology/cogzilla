@@ -41,7 +41,11 @@ impl GpuBackend {
             },
         )?;
         let lut_u32 = pack_rgb_lut(out.rgb_lut);
-        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        let plan = to_owned_plan(
+            coords,
+            super::local_base(base_col, src.origin().col),
+            super::local_base(base_row, src.origin().row),
+        );
         Some((
             CoalescedJob::Colormap {
                 slab,
@@ -754,7 +758,11 @@ impl GpuBackend {
                 active,
             },
         )?;
-        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        let plan = to_owned_plan(
+            coords,
+            super::local_base(base_col, src.origin().col),
+            super::local_base(base_row, src.origin().row),
+        );
         Some(CoalescedJob::Colormap {
             slab,
             plan,

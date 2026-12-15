@@ -170,6 +170,41 @@ fn background_init_finishing_late_is_kept_and_later_callers_share_its_thread() {
 }
 
 #[test]
+fn failed_calibration_waits_for_device_lifecycle_before_returning() {
+    use super::{GpuBackend, GpuContext, GpuError, gpu_init_worker};
+    use std::sync::mpsc::{RecvTimeoutError, channel, sync_channel};
+
+    let worker = gpu_init_worker();
+    let Ok(ctx) =
+        worker.with_device_lifecycle(|| GpuContext::new(cogzilla_gpu::GpuOptions::from_env()))
+    else {
+        assert!(
+            !cogzilla_gpu::gpu_required_by_env(),
+            "GPU initialization failed"
+        );
+        return;
+    };
+    ctx.mark_unhealthy("lost before calibration");
+    let (started, ready) = sync_channel(0);
+    let (finished, result) = channel();
+    let during_creation = worker.with_device_lifecycle(|| {
+        std::thread::spawn(move || {
+            started.send(()).unwrap();
+            finished
+                .send(GpuBackend::from_context(ctx, 0).err())
+                .unwrap();
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        result.recv_timeout(Duration::from_millis(50))
+    });
+    assert!(matches!(during_creation, Err(RecvTimeoutError::Timeout)));
+    assert!(matches!(
+        result.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Some(GpuError::DeviceLost(msg)) if msg.contains("lost before calibration")
+    ));
+}
+
+#[test]
 fn abandoned_delegated_init_serializes_teardown_with_next_device_creation() {
     use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 

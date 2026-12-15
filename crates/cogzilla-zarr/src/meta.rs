@@ -1,9 +1,9 @@
 use crate::dtype::parse_v2_string_dtype;
 use crate::fill::{
-    apply_cf_unsigned, cf_scalar_f64, decode_complex_fill_value, decode_complex_fill_values_list,
-    decode_fill_value, decode_fill_values_list, decode_storage_fill_value, is_complex_dtype,
-    parse_cf_unsigned, push_unique_complex, push_unique_f64, reinterpret_unsigned_f64,
-    validate_cf_fill_attrs,
+    apply_cf_unsigned, cf_scalar_f64, decode_cf_fill_attr, decode_complex_fill_value,
+    decode_complex_fill_values_list, decode_fill_values_list, decode_storage_fill_value,
+    is_complex_dtype, parse_cf_unsigned, push_unique_complex, push_unique_f64,
+    reinterpret_unsigned_f64, validate_cf_fill_attrs,
 };
 use crate::{
     Endianness, SampleType, StorageFillValue, StringDtype, ZarrError, parse_v2_dtype,
@@ -1143,7 +1143,7 @@ impl ArrayMeta {
         self.attributes
             .get("_FillValue")
             .and_then(|v| {
-                decode_fill_value(v, self.dtype, self.endianness)
+                decode_cf_fill_attr(v, self.dtype, self.endianness)
                     .ok()
                     .flatten()
             })
@@ -1179,7 +1179,7 @@ impl ArrayMeta {
         self.collect_nodata(
             storage_fallback,
             |v| {
-                decode_fill_value(v, self.dtype, self.endianness)
+                decode_cf_fill_attr(v, self.dtype, self.endianness)
                     .ok()
                     .flatten()
                     .map(|x| self.reinterpret_cf_f64(x))
@@ -1247,10 +1247,50 @@ impl ArrayMeta {
 }
 
 #[derive(PartialEq, PartialOrd)]
-enum V2CodecKind {
+enum CodecKind {
     ArrayToArray,
     ArrayToBytes,
     ByteToByte,
+}
+
+impl CodecSpec {
+    fn kind(&self) -> CodecKind {
+        match crate::codecs::canonical_codec_name(&self.name) {
+            "transpose" | "fixedscaleoffset" | "delta" | "astype" | "quantize" | "bitround" => {
+                CodecKind::ArrayToArray
+            }
+            "bytes" | "pcodec" | "vlen-utf8" | "sharding_indexed" => CodecKind::ArrayToBytes,
+            _ => CodecKind::ByteToByte,
+        }
+    }
+}
+
+/// In encode order, only the serializer changes the representation from array to bytes.
+pub(crate) fn validate_v3_codec_order(
+    codecs: &[CodecSpec],
+    chunk_key: &str,
+) -> Result<(), ZarrError> {
+    let mut serialized = false;
+    for codec in codecs {
+        match codec.kind() {
+            CodecKind::ArrayToArray if !serialized => {}
+            CodecKind::ArrayToBytes if !serialized => serialized = true,
+            CodecKind::ByteToByte if serialized => {}
+            _ => return Err(ZarrError::Codec {
+                codec: codec.name.clone(),
+                chunk_key: chunk_key.into(),
+                detail: "invalid v3 codec order: expected array filters, exactly one array-to-bytes codec, then byte filters".into(),
+            }),
+        }
+    }
+    if !serialized {
+        return Err(ZarrError::Codec {
+            codec: "codecs".into(),
+            chunk_key: chunk_key.into(),
+            detail: "missing v3 array-to-bytes codec".into(),
+        });
+    }
+    Ok(())
 }
 
 type ParsedV2Codecs = (Vec<CodecSpec>, Option<usize>, Option<Box<UnreadableArray>>);
@@ -1275,7 +1315,7 @@ fn parse_v2_codecs(v: &Value) -> Result<ParsedV2Codecs, ZarrError> {
         .map(|value| ("compressor.id", value));
     let mut codecs = Vec::new();
     let mut bytes_index = Some(0);
-    let mut last_kind = V2CodecKind::ArrayToArray;
+    let mut last_kind = CodecKind::ArrayToArray;
     let mut unreadable = None;
     for (field, value) in filters
         .iter()
@@ -1290,22 +1330,16 @@ fn parse_v2_codecs(v: &Value) -> Result<ParsedV2Codecs, ZarrError> {
                 continue;
             }
         };
-        let kind = match codec.name.as_str() {
-            "fixedscaleoffset" | "delta" | "astype" | "quantize" | "bitround" => {
-                V2CodecKind::ArrayToArray
-            }
-            "pcodec" | "vlen-utf8" => V2CodecKind::ArrayToBytes,
-            _ => V2CodecKind::ByteToByte,
-        };
-        if kind < last_kind || (kind == last_kind && kind == V2CodecKind::ArrayToBytes) {
+        let kind = codec.kind();
+        if kind < last_kind || (kind == last_kind && kind == CodecKind::ArrayToBytes) {
             note_unreadable(&mut unreadable, || {
                 UnreadableArray::bad_field(field, format!("codec {:?} is out of order", codec.name))
             });
         }
         match kind {
-            V2CodecKind::ArrayToArray => bytes_index = Some(codecs.len() + 1),
-            V2CodecKind::ArrayToBytes => bytes_index = None,
-            V2CodecKind::ByteToByte => {}
+            CodecKind::ArrayToArray => bytes_index = Some(codecs.len() + 1),
+            CodecKind::ArrayToBytes => bytes_index = None,
+            CodecKind::ByteToByte => {}
         }
         last_kind = kind;
         codecs.push(codec);

@@ -510,6 +510,9 @@ pub fn decode_string_chunk(
         });
     };
 
+    if meta.version == ZarrVersion::V3 {
+        crate::meta::validate_v3_codec_order(&meta.codecs, chunk_key)?;
+    }
     let mut chunk_elems = 1usize;
     for &d in &meta.chunk_shape {
         let du = usize::try_from(d).map_err(|_| ZarrError::ChunkTooLarge {
@@ -1249,8 +1252,7 @@ impl PlaneSlicePlan {
                 }
                 StageOp::Bytes => {
                     if bytes_endian.is_some() {
-                        // Decline repeated `bytes` stages so malformed double-swap chains stay
-                        // on the full decoder and match its exact behavior.
+                        // V3 duplicates are already rejected by stage compilation.
                         return Ok(None);
                     }
                     bytes_endian = Some(stage.endian);

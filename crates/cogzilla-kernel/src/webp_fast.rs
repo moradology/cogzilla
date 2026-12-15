@@ -160,13 +160,18 @@ fn encode_webp_impl(
     Bytes::new()
 }
 
-/// Encode an RGB8 buffer to WebP via native C `libwebp` (fast `method = 1` preset).
-/// `quality`: `None` -> lossless, `Some(q)` -> lossy quality `0.0..=100.0`.
+/// Encode an RGB8 buffer as WebP. Native `c-codecs` uses `libwebp` with lossless
+/// output for `None` or lossy quality `0..=100` for `Some(q)`. Without native C
+/// codecs (including WASM), `webp-encode` ignores quality and writes lossless
+/// VP8L. Returns empty bytes on failure or if neither encoder is enabled.
 pub fn encode_webp_rgb(width: u32, height: u32, rgb: &[u8], quality: Option<f32>) -> Bytes {
     encode_webp_impl(width, height, rgb, false, quality)
 }
 
-/// Encode an RGBA8 buffer to WebP via native C `libwebp` (fast `method = 1` preset).
+/// Encode an RGBA8 buffer as WebP. Native `c-codecs` uses `libwebp` with lossless
+/// output for `None` or lossy quality `0..=100` for `Some(q)`. Without native C
+/// codecs (including WASM), `webp-encode` ignores quality and writes lossless
+/// VP8L. Returns empty bytes on failure or if neither encoder is enabled.
 pub fn encode_webp_rgba(width: u32, height: u32, rgba: &[u8], quality: Option<f32>) -> Bytes {
     encode_webp_impl(width, height, rgba, true, quality)
 }

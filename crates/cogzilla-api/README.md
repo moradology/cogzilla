@@ -38,7 +38,7 @@ cogzilla-api = { version = "0.16", default-features = false }
 cogzilla-api = { version = "0.16", default-features = false, features = ["tower"] }
 ```
 
-Requires Rust **1.88+** and a Tokio runtime (`rt-multi-thread`, `time`, `io`).
+Requires Rust **1.88+** and a Tokio runtime (`rt`, `time`, `net`).
 
 Multiple `Api` / `TileEngine` instances can be embedded in the same process with independent per-engine request and administration policies (`TileEngine::with_admin_token`, `with_disable_html_ui`, `with_trust_proxy_headers`, `with_public_url`).
 
@@ -76,11 +76,11 @@ assert_eq!(resp.status(), hyper::StatusCode::OK);
 - `gpu` — enables `cogzilla-tiler/gpu` (`wgpu` Metal/Vulkan/DX12 acceleration).
 - `pgstac` — enables `cogzilla-pgstac` dynamic pgSTAC mosaic endpoints.
 - `tower` — implements `tower_service::Service<hyper::Request<B>>` for `Api`.
-- Always enables `cogzilla-tiler` with `native` (`c-codecs` + `mozjpeg`) and the `zarr`, `pmtiles` and `mosaic` features, so building **requires a C compiler** (and `nasm` on x86/x86_64 for MozJPEG).
+- Always enables `cogzilla-tiler` with `native` (`c-codecs` + `mozjpeg`) and the `zarr`, `pmtiles` and `mosaic` features, so building **requires a C compiler**. On x86/x86_64, optional `nasm` enables MozJPEG SIMD assembly. MozJPEG falls back to scalar C when it is absent.
 
 ## Pre-1.0 Compatibility
 
-`cogzilla-api` is in the `0.x` pre-1.0 release series. HTTP library types and configuration structs may change between minor `0.x` releases; pin to a minor series (for example `0.14`) when embedding.
+`cogzilla-api` is in the `0.x` pre-1.0 release series. HTTP library types and configuration structs may change between minor `0.x` releases; pin to a minor series (for example `0.16`) when embedding.
 
 ## Links
 

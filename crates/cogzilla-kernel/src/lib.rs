@@ -5,7 +5,7 @@
 //!
 //! # Public Entry Points
 //!
-//! Most callers interact with `cogzilla-kernel` through five groups of top-level exports:
+//! Most callers interact with `cogzilla-kernel` through six groups of top-level exports:
 //!
 //! - **In-memory array rendering & numeric encoding**: [`render_f32_array`] and
 //!   [`render_f32_array_to_size`] render arbitrary non-square `f32` grids directly to visual
@@ -224,7 +224,7 @@ pub use source::band_math_blocks;
 pub use source::{
     BandSource, BandSourceError, alpha_full_opaque, apply_continuous_alpha_to_rgba,
     band_math_nan_to_num, band_math_nan_to_num_f64, copy_band_data_rect_to_f32,
-    copy_band_data_rect_to_f64, has_intermediate_alpha,
+    copy_band_data_rect_to_f64, has_intermediate_alpha, sample_alpha_weighted,
 };
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-use super::{checked_src_bounds, grid2d_has_seam_or_curvature};
+use super::{PlanOrigin, checked_src_bounds_at, grid2d_has_seam_or_curvature, pick_origin};
 use cogzilla_raster::grid::{
     GRID_CELLS, GRID_DIM, Knots, eval_grid_uv, for_each_grid_row_uv, grid_uv_bounds,
 };
@@ -7,6 +7,7 @@ use cogzilla_raster::grid::{
 /// Callers can apply additional projection-specific accuracy tests before promotion.
 #[derive(Debug)]
 pub struct ControlGrid {
+    pub(super) origin: PlanOrigin,
     u: Knots,
     v: Knots,
 }
@@ -18,6 +19,39 @@ impl ControlGrid {
         ifd_w: u32,
         ifd_h: u32,
         mut project: impl FnMut(f64, f64) -> (f32, f32),
+    ) -> Option<Self> {
+        Self::try_build_at(
+            PlanOrigin::default(),
+            width,
+            height,
+            ifd_w,
+            ifd_h,
+            |x, y| {
+                let (u, v) = project(x, y);
+                (u.into(), v.into())
+            },
+        )
+    }
+
+    /// Project absolute coordinates in f64 and store local knots.
+    pub fn try_build_at(
+        origin: PlanOrigin,
+        width: usize,
+        height: usize,
+        ifd_w: u32,
+        ifd_h: u32,
+        project: impl FnMut(f64, f64) -> (f64, f64),
+    ) -> Option<Self> {
+        Self::build(Some(origin), width, height, ifd_w, ifd_h, project)
+    }
+
+    pub(super) fn build(
+        origin: Option<PlanOrigin>,
+        width: usize,
+        height: usize,
+        ifd_w: u32,
+        ifd_h: u32,
+        mut project: impl FnMut(f64, f64) -> (f64, f64),
     ) -> Option<Self> {
         if width == 0 || height == 0 || ifd_w == 0 || ifd_h == 0 {
             return None;
@@ -35,7 +69,17 @@ impl ControlGrid {
                 }
             }
         }
-        (!grid2d_has_seam_or_curvature(&u, &v, ifd_w as f32, ifd_h as f32)).then_some(Self { u, v })
+        let origin = origin.unwrap_or_else(|| PlanOrigin {
+            col: pick_origin(u.iter().copied().fold(f64::INFINITY, f64::min), ifd_w),
+            row: pick_origin(v.iter().copied().fold(f64::INFINITY, f64::min), ifd_h),
+        });
+        let u = u.map(|x| (x - origin.col as f64) as f32);
+        let v = v.map(|y| (y - origin.row as f64) as f32);
+        (!grid2d_has_seam_or_curvature(&u, &v, ifd_w as f32, ifd_h as f32)).then_some(Self {
+            origin,
+            u,
+            v,
+        })
     }
 
     pub fn knots(&self) -> (&Knots, &Knots) {
@@ -70,9 +114,23 @@ impl<const N: usize> GridPlan<N> {
         )
     }
 
+    /// Build a grid from absolute f64 coordinates relative to a specified origin.
+    pub fn try_build_at(
+        origin: PlanOrigin,
+        ifd_w: u32,
+        ifd_h: u32,
+        project: impl FnMut(f64, f64) -> (f64, f64),
+    ) -> Option<Self> {
+        Self::finish(
+            ControlGrid::try_build_at(origin, N, N, ifd_w, ifd_h, project)?,
+            ifd_w,
+            ifd_h,
+        )
+    }
+
     pub(super) fn finish(grid: ControlGrid, ifd_w: u32, ifd_h: u32) -> Option<Self> {
         let (min_u, max_u, min_v, max_v) = grid_uv_bounds(&grid.u, &grid.v, N, N);
-        let window = checked_src_bounds(min_u, max_u, min_v, max_v, ifd_w, ifd_h)?;
+        let window = checked_src_bounds_at(grid.origin, min_u, max_u, min_v, max_v, ifd_w, ifd_h)?;
         let plan = Self {
             grid,
             bounds: UvBounds {
@@ -106,6 +164,11 @@ impl<const N: usize> GridPlan<N> {
         self.window
     }
 
+    /// Absolute source pixel at local (0, 0).
+    pub fn origin(&self) -> PlanOrigin {
+        self.grid.origin
+    }
+
     pub fn touches(&self, w: u32, h: u32) -> bool {
         let UvBounds {
             min_u,
@@ -113,18 +176,25 @@ impl<const N: usize> GridPlan<N> {
             min_v,
             max_v,
         } = self.bounds;
-        let (hi_u, hi_v) = (w as f32 - 0.5, h as f32 - 0.5);
-        if w == 0 || h == 0 || max_u < -0.5 || min_u > hi_u || max_v < -0.5 || min_v > hi_v {
+        let [lo_u, hi_u, lo_v, hi_v] = self.origin().limits(w.into(), h.into()).map(|x| x - 0.5);
+        if w == 0 || h == 0 || max_u < lo_u || min_u > hi_u || max_v < lo_v || min_v > hi_v {
             return false;
         }
-        if min_u >= -0.5 && max_u <= hi_u && min_v >= -0.5 && max_v <= hi_v {
+        if min_u >= lo_u && max_u <= hi_u && min_v >= lo_v && max_v <= hi_v {
             return true;
         }
-        cogzilla_raster::grid::grid_touches_raster(&self.grid.u, &self.grid.v, N, N, hi_u, hi_v)
+        cogzilla_raster::grid::grid_touches_raster(
+            &self.grid.u,
+            &self.grid.v,
+            N,
+            N,
+            [lo_u, hi_u],
+            [lo_v, hi_v],
+        )
     }
 
     pub fn all_in_bounds_for(&self, filter: FilterFootprint, w: u32, h: u32) -> bool {
-        self.bounds.window(filter, w, h).is_some()
+        self.bounds.window(self.origin(), filter, w, h).is_some()
     }
 
     pub(super) fn bilinear_in_bounds(&self) -> bool {
@@ -152,11 +222,12 @@ pub(super) struct UvBounds {
 impl UvBounds {
     pub(super) fn window(
         self,
+        origin: PlanOrigin,
         filter: FilterFootprint,
         w: u32,
         h: u32,
     ) -> Option<(i32, i32, i32, i32)> {
-        let axis = |lo: f32, hi: f32, len: u32| {
+        let axis = |lo: f32, hi: f32, len: u32, org: i32| {
             if !lo.is_finite() || !hi.is_finite() || lo > hi {
                 return None;
             }
@@ -173,11 +244,13 @@ impl UvBounds {
                     (f64::from(lo.floor()) - 2.0, f64::from(hi.floor()) + 3.0)
                 }
             };
+            let first = first + f64::from(org);
+            let last = last + f64::from(org);
             (first >= 0.0 && last < f64::from(len) && last <= f64::from(i32::MAX))
                 .then_some((first as i32, last as i32))
         };
-        let (c0, c1) = axis(self.min_u, self.max_u, w)?;
-        let (r0, r1) = axis(self.min_v, self.max_v, h)?;
+        let (c0, c1) = axis(self.min_u, self.max_u, w, origin.col)?;
+        let (r0, r1) = axis(self.min_v, self.max_v, h, origin.row)?;
         Some((c0, c1, r0, r1))
     }
 }
@@ -199,7 +272,7 @@ impl<const N: usize> super::CoordPlan<N> {
                 })
         }
         let (u, v): (&[f32], &[f32]) = match self {
-            Self::Grid2D(grid) => return grid.bounds.window(filter, w, h),
+            Self::Grid2D(grid) => return grid.bounds.window(self.origin(), filter, w, h),
             Self::Separable1D { u, v, .. } => (&u[..], &v[..]),
             Self::Exact2D { u, v, .. } => {
                 let len = N.checked_mul(N)?;
@@ -214,6 +287,6 @@ impl<const N: usize> super::CoordPlan<N> {
             min_v,
             max_v,
         }
-        .window(filter, w, h)
+        .window(self.origin(), filter, w, h)
     }
 }

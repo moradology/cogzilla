@@ -184,7 +184,7 @@ impl std::str::FromStr for VectorExtractMode {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ContourExtractSpec {
     /// Contour interval in band/elevation units (default: `100.0`; HTTP/endpoint default via
-    /// [`Self::from_opts`]: [`crate::vector::DEFAULT_CONTOUR_INCREMENT`]).
+    /// [`Self::from_opts`]: `crate::vector::DEFAULT_CONTOUR_INCREMENT`).
     pub increment: f64,
     /// Optional minimum contour level in band/elevation units; uses data minimum when `None`
     /// (default: `None`).
@@ -210,7 +210,7 @@ impl Default for ContourExtractSpec {
 
 impl ContourExtractSpec {
     /// Construct and validate a [`ContourExtractSpec`] from optional query/API parameters,
-    /// defaulting `increment` to [`crate::vector::DEFAULT_CONTOUR_INCREMENT`] and `max_levels`
+    /// defaulting `increment` to `crate::vector::DEFAULT_CONTOUR_INCREMENT` and `max_levels`
     /// to [`MAX_CONTOUR_LEVELS`].
     pub fn from_opts(
         increment: Option<f64>,
@@ -731,11 +731,13 @@ impl std::str::FromStr for TilerOutputFormat {
             "tif" | "tiff" | "geotiff" => Ok(Self::GeoTiff(GeoTiffWriteOptions::default())),
             "geojson" => Ok(Self::GeoJson),
             "mvt" | "pbf" => Ok(Self::Mvt),
-            other => other.parse::<OutputFormat>().map(Self::Raster).map_err(|_| {
-                cogzilla_raster::ParseEnumError(format!(
-                    "unknown tiler output format '{s}' (expected one of: auto, png, webp, jpeg, raw_f32, raw_f64, npy, npy_f64, raw_rgba, geotiff, geojson, mvt)"
-                ))
-            }),
+            other => OutputFormat::parse_with_unknown(other, |formats| {
+                format!(
+                    "unknown tiler output format '{s}' (expected one of: auto, {}, geotiff, geojson, mvt)",
+                    formats.join(", ")
+                )
+            })
+            .map(Self::Raster),
         }
     }
 }

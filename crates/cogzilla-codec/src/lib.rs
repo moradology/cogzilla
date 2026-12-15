@@ -97,6 +97,8 @@ use std::cell::RefCell;
 
 use cogzilla_raster::SampleType;
 use thiserror::Error;
+#[cfg(feature = "jpeg")]
+use zune_jpeg::zune_core::bytestream::ZCursor;
 
 pub use block::{BlockDecodeOptions, DecodedBlock, DecodedBlockBand, decode_block};
 pub use cogzilla_raster::slab;
@@ -1820,8 +1822,11 @@ impl std::str::FromStr for TerrainEncoding {
 }
 
 #[cfg(feature = "jpeg")]
+mod jpeg420;
+
+#[cfg(feature = "jpeg")]
 type OpenedJpeg<'a> = (
-    zune_jpeg::JpegDecoder<&'a [u8]>,
+    zune_jpeg::JpegDecoder<ZCursor<&'a [u8]>>,
     zune_jpeg::zune_core::options::DecoderOptions,
     usize,
     usize,
@@ -1833,7 +1838,7 @@ fn open_jpeg_decoder(src: &[u8], max_w: usize, max_h: usize) -> Result<OpenedJpe
     let opts = DecoderOptions::default()
         .set_max_width(max_w)
         .set_max_height(max_h);
-    let mut dec = zune_jpeg::JpegDecoder::new_with_options(src, opts);
+    let mut dec = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(src), opts);
     dec.decode_headers()
         .map_err(|e| CodecError::Jpeg(e.to_string()))?;
     let (jw, jh) = dec
@@ -1856,7 +1861,7 @@ fn validate_jpeg_tile_bytes(jw: usize, jh: usize, channels: usize) -> Result<usi
 
 #[cfg(feature = "jpeg")]
 fn decode_jpeg_into_slice(
-    dec: &mut zune_jpeg::JpegDecoder<&[u8]>,
+    dec: &mut zune_jpeg::JpegDecoder<ZCursor<&[u8]>>,
     dst: &mut [u8],
     allow_short_zero_tail: bool,
 ) -> Result<(), CodecError> {
@@ -1892,7 +1897,7 @@ pub fn decode_jpeg_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
             "invalid JPEG dimensions {jw}x{jh}"
         )));
     }
-    let in_cs = dec.get_input_colorspace().unwrap_or(ColorSpace::YCbCr);
+    let in_cs = dec.input_colorspace().unwrap_or(ColorSpace::YCbCr);
     let (out_cs, channels): (ColorSpace, u8) = match in_cs.num_components() {
         1 => (ColorSpace::Luma, 1),
         4 => (in_cs, 4),
@@ -1901,7 +1906,9 @@ pub fn decode_jpeg_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
     let expected = validate_jpeg_tile_bytes(jw, jh, channels as usize)?;
     dec.set_options(opts.jpeg_set_out_colorspace(out_cs));
     let mut pixels = vec![0u8; expected];
-    decode_jpeg_into_slice(&mut dec, &mut pixels, false)?;
+    if in_cs != ColorSpace::YCbCr || jpeg420::decode(src, jw, jh, &mut pixels, jw).is_none() {
+        decode_jpeg_into_slice(&mut dec, &mut pixels, false)?;
+    }
     Ok(DecodedImage {
         width: jw as u32,
         height: jh as u32,
@@ -1939,7 +1946,7 @@ fn decode_jpeg_into_buf(
         // Photometric=2 (RGB): match the stream's own input colorspace (RGB if an Adobe
         // APP14 transform=0 marker is present, YCbCr if stripped) so zune-jpeg performs
         // zero colorspace conversion instead of failing on RGB->YCbCr.
-        (3, 2) => match dec.get_input_colorspace() {
+        (3, 2) => match dec.input_colorspace() {
             // zune-jpeg provisionally labels Adobe transform 0 as CMYK until decode.
             Some(ColorSpace::CMYK) if dec.info().is_some_and(|info| info.components == 3) => {
                 ColorSpace::RGB
@@ -1947,7 +1954,7 @@ fn decode_jpeg_into_buf(
             cs => cs.unwrap_or(ColorSpace::YCbCr),
         },
         (3, _) => ColorSpace::RGB,
-        (4, _) => dec.get_input_colorspace().unwrap_or(ColorSpace::RGBA),
+        (4, _) => dec.input_colorspace().unwrap_or(ColorSpace::RGBA),
         _ => {
             return Err(CodecError::Jpeg(format!(
                 "unsupported JPEG band count: {bands_in_tile}"
@@ -1962,6 +1969,12 @@ fn decode_jpeg_into_buf(
     }
     let _decoded_jpeg_bytes = validate_jpeg_tile_bytes(jw, jh, bands_in_tile)?;
     dec.set_options(opts.jpeg_set_out_colorspace(out_cs));
+    if out_cs == ColorSpace::RGB
+        && dec.input_colorspace() == Some(ColorSpace::YCbCr)
+        && jpeg420::decode(jpeg_bytes, jw, jh, raw_slice, tile_w).is_some()
+    {
+        return Ok(());
+    }
     if jw == tile_w {
         decode_jpeg_into_slice(&mut dec, raw_slice, true)?;
     } else {
@@ -2193,7 +2206,7 @@ pub fn raster_image_dimensions(
         ImageFormatHint::Png => png::dimensions(src),
         #[cfg(feature = "jpeg")]
         ImageFormatHint::Jpeg => {
-            let mut decoder = zune_jpeg::JpegDecoder::new(src);
+            let mut decoder = zune_jpeg::JpegDecoder::new(ZCursor::new(src));
             decoder
                 .decode_headers()
                 .map_err(|e| CodecError::Jpeg(e.to_string()))?;
@@ -3114,13 +3127,33 @@ fn ycbcr_to_rgb_u8_inplace(raw: &mut [u8], bands_in_tile: usize, params: Option<
 /// Return the 0-based alpha channel index from `ExtraSamples` (tag 338 = 1 or 2), supporting
 /// both 2-band Gray+Alpha (`samples_per_pixel == 2`) and 4-band RGBA (`samples_per_pixel >= 4`).
 pub fn alpha_channel_index(samples_per_pixel: usize, extra_samples: &[u16]) -> Option<usize> {
+    alpha_channel(samples_per_pixel, extra_samples).map(|(index, _)| index)
+}
+
+/// TIFF association of color samples with the selected alpha channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlphaKind {
+    Associated,
+    Unassociated,
+}
+
+/// Select the first declared alpha channel, skipping unspecified extra bands.
+pub fn alpha_channel(
+    samples_per_pixel: usize,
+    extra_samples: &[u16],
+) -> Option<(usize, AlphaKind)> {
     if samples_per_pixel < 2 || extra_samples.is_empty() || extra_samples.len() >= samples_per_pixel
     {
         return None;
     }
     let pos = extra_samples.iter().position(|&v| v == 1 || v == 2)?;
     let base_samples = samples_per_pixel - extra_samples.len();
-    Some(base_samples + pos)
+    let kind = if extra_samples[pos] == 2 {
+        AlphaKind::Unassociated
+    } else {
+        AlphaKind::Associated
+    };
+    Some((base_samples + pos, kind))
 }
 
 /// If a chunky multi-band tile carries an alpha channel via `ExtraSamples` (tag 338 = 1 or 2,

@@ -125,7 +125,7 @@ pub use mosaic::{
 };
 pub use policy::{
     DispatchDecision, DispatchPolicy, DispatchReason, DispatchRequest, GPU_POLICY_ENV, GpuDemAlg,
-    GpuOp, GpuProfile, PolicyOverride,
+    GpuDispatchPolicy, GpuOp, GpuProfile, PolicyOverride,
 };
 pub use resample::GpuSlab;
 pub use stats::{GpuBandStats, GpuStatsReducer, StatsPipeline, decode_stats_readback};

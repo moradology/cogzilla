@@ -1,4 +1,5 @@
 use cogzilla_codec::{BandData, DecodedBand};
+use cogzilla_proj::PlanOrigin;
 
 #[inline(always)]
 fn is_wide(data: &BandData) -> bool {
@@ -147,6 +148,10 @@ pub struct BandSource<'a> {
     /// Stable identity of this immutable block grid, even after its address is reused.
     pub(crate) grid_id: u64,
     x_topology: cogzilla_raster::AxisTopology,
+    org_x: i32,
+    org_y: i32,
+    x_limits: [f32; 2],
+    y_limits: [f32; 2],
     ifd_w: i32,
     ifd_h: i32,
     tile_w: u32,
@@ -179,6 +184,7 @@ pub struct BandSource<'a> {
 impl std::fmt::Debug for BandSource<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BandSource")
+            .field("origin", &self.origin())
             .field("ifd_w", &self.ifd_w)
             .field("ifd_h", &self.ifd_h)
             .field("tile_w", &self.tile_w)
@@ -328,6 +334,10 @@ impl<'a> BandSource<'a> {
         Ok(Self {
             x_topology: cogzilla_raster::AxisTopology::Bounded,
             grid_id: NEXT_GRID_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            org_x: 0,
+            org_y: 0,
+            x_limits: Self::limits(ifd_w as i32, 0),
+            y_limits: Self::limits(ifd_h as i32, 0),
             ifd_w: ifd_w as i32,
             ifd_h: ifd_h as i32,
             tile_w,
@@ -584,6 +594,83 @@ impl<'a> BandSource<'a> {
         }
     }
 
+    // Round inward so these comparisons agree with absolute f64 bounds.
+    pub(crate) fn limits(dim: i32, org: i32) -> [f32; 2] {
+        let lo = -0.5 - f64::from(org);
+        let hi = lo + f64::from(dim);
+        let (a, b) = (lo as f32, hi as f32);
+        [
+            if f64::from(a) < lo { a.next_up() } else { a },
+            if f64::from(b) > hi { b.next_down() } else { b },
+        ]
+    }
+
+    /// Attach the origin of the plan supplying local f32 coordinates.
+    pub fn with_origin(&self, origin: PlanOrigin) -> Self {
+        Self {
+            org_x: origin.col,
+            org_y: origin.row,
+            x_limits: Self::limits(self.ifd_w, origin.col),
+            y_limits: Self::limits(self.ifd_h, origin.row),
+            ..*self
+        }
+    }
+
+    #[inline]
+    pub fn origin(&self) -> PlanOrigin {
+        PlanOrigin {
+            col: self.org_x,
+            row: self.org_y,
+        }
+    }
+
+    // CLEAN callers have validated the absolute tap window, so neither sum can overflow.
+    #[inline(always)]
+    pub(crate) fn clean_floor(&self, u: f32, v: f32) -> ((i32, f32), (i32, f32)) {
+        let (x, fx) = crate::render::fast_floor_i32(u);
+        let (y, fy) = crate::render::fast_floor_i32(v);
+        (
+            (x.wrapping_add(self.org_x), fx),
+            (y.wrapping_add(self.org_y), fy),
+        )
+    }
+
+    #[inline(always)]
+    pub(crate) fn clean_nearest(&self, u: f32, v: f32) -> (u32, u32) {
+        (
+            crate::render::nearest_index(u).wrapping_add(self.org_x) as u32,
+            crate::render::nearest_index(v).wrapping_add(self.org_y) as u32,
+        )
+    }
+
+    #[inline]
+    pub fn floor_x(&self, c: f32) -> (i32, f32) {
+        let (i, f) = crate::render::fast_floor_i32(c);
+        (i.saturating_add(self.org_x), f)
+    }
+    #[inline]
+    pub fn nearest_x(&self, c: f32) -> i32 {
+        crate::render::nearest_index(c).saturating_add(self.org_x)
+    }
+    #[inline]
+    pub(crate) fn contains_x(&self, c: f32) -> bool {
+        c >= self.x_limits[0] && c <= self.x_limits[1]
+    }
+
+    #[inline]
+    pub fn floor_y(&self, c: f32) -> (i32, f32) {
+        let (i, f) = crate::render::fast_floor_i32(c);
+        (i.saturating_add(self.org_y), f)
+    }
+    #[inline]
+    pub fn nearest_y(&self, c: f32) -> i32 {
+        crate::render::nearest_index(c).saturating_add(self.org_y)
+    }
+    #[inline]
+    pub(crate) fn contains_y(&self, c: f32) -> bool {
+        c >= self.y_limits[0] && c <= self.y_limits[1]
+    }
+
     /// Whether 1D sample coordinate `c` lies inside the pixel-center extent
     /// `[-0.5, dim - 0.5]` (inclusive on both edges, finite only).
     ///
@@ -608,14 +695,13 @@ impl<'a> BandSource<'a> {
         Self::axis_contains_sample(u, w) && Self::axis_contains_sample(v, h)
     }
 
-    /// Whether 2D sample coordinate `(u, v)` lies inside this band's
-    /// `[-0.5, ifd_w - 0.5] × [-0.5, ifd_h - 0.5]` sample extent.
+    /// Whether local coordinates fall inside the raster, including the half-pixel edges.
     #[inline(always)]
     pub fn contains_sample(&self, u: f32, v: f32) -> bool {
-        Self::dims_contain_sample(self.ifd_w, self.ifd_h, u, v)
+        self.contains_x(u) && self.contains_y(v)
     }
 
-    /// `f64` twin of [`Self::contains_sample`].
+    /// Test absolute double-precision coordinates, independent of the plan origin.
     #[inline(always)]
     pub fn contains_sample_f64(&self, u: f64, v: f64) -> bool {
         Self::axis_contains_sample_f64(u, self.ifd_w)
@@ -1079,6 +1165,82 @@ pub fn has_intermediate_alpha(alpha_src: &BandSource<'_>, full_opaque: f32) -> b
     false
 }
 
+/// Resample one straight color channel through the same kernel as its alpha.
+/// Temporary products leave cached blocks raw. Both alpha inputs use the same units.
+pub fn sample_alpha_weighted(
+    color: &BandSource<'_>,
+    alpha: &BandSource<'_>,
+    sampled_alpha: &[f32],
+    sample: impl FnOnce(&BandSource<'_>) -> Vec<f32>,
+) -> Vec<f32> {
+    use cogzilla_codec::{AlignedF32Slab, BlockStats};
+
+    assert!(color.same_grid_as(alpha));
+    let products: Vec<_> = color
+        .blocks
+        .iter()
+        .zip(alpha.blocks)
+        .map(|(&c, &a)| {
+            let (c, a) = (c?, a?);
+            if (c.width, c.height) != (a.width, a.height) {
+                return None;
+            }
+            let mut data = AlignedF32Slab::new_uninit(c.width as usize * c.height as usize);
+            let mut stats = BlockStats {
+                min: f32::INFINITY,
+                max: f32::NEG_INFINITY,
+                all_nodata: true,
+                no_nodata: true,
+            };
+            for (i, out) in data.as_mut_slice().iter_mut().enumerate() {
+                let opacity = sample_at(&a.data, i, None, alpha.scale_offset);
+                // Transparent colors may already be masked to NaN. Their product
+                // must still contribute zero with the full spatial weight.
+                *out = if opacity == 0.0 {
+                    0.0
+                } else {
+                    sample_at(&c.data, i, color.nodata_override, color.scale_offset) * opacity
+                };
+                if out.is_finite() {
+                    stats.min = stats.min.min(*out);
+                    stats.max = stats.max.max(*out);
+                    stats.all_nodata = false;
+                } else {
+                    stats.no_nodata = false;
+                }
+            }
+            Some(DecodedBand {
+                width: c.width,
+                height: c.height,
+                data: BandData::F32(data),
+                stats,
+            })
+        })
+        .collect();
+    let refs: Vec<_> = products.iter().map(Option::as_ref).collect();
+    let src = BandSource::new(
+        color.ifd_w() as u32,
+        color.ifd_h() as u32,
+        color.tile_w(),
+        color.tile_h(),
+        color.tx0(),
+        color.ty0(),
+        color.grid_w(),
+        color.grid_h(),
+        &refs,
+    );
+    let mut plane = sample(&src);
+    assert_eq!(plane.len(), sampled_alpha.len());
+    for (value, &opacity) in plane.iter_mut().zip(sampled_alpha) {
+        *value = if opacity > 0.0 {
+            *value / opacity
+        } else {
+            f32::NAN
+        };
+    }
+    plane
+}
+
 /// Apply a resampled continuous `0.0..=255.0` alpha plane onto an RGBA8 buffer in place.
 ///
 /// Pixels already masked out (`px[3] == 0`, e.g. nodata, polygon mask, or out-of-bounds)
@@ -1104,22 +1266,18 @@ pub fn apply_continuous_alpha_to_rgba(rgba: &mut [u8], alpha: &[f32]) {
 
 impl<'a> BandSource<'a> {
     #[inline(always)]
-    fn single_block_base_exact(&self) -> Option<(u32, u32)> {
-        let base_col = self.tx0.checked_mul(self.tile_w)?;
-        let base_row = self.ty0.checked_mul(self.tile_h)?;
-        // Reject bases > 2^24 that cannot be represented exactly in f32 so
-        // `u_coords[px] - (base_col as f32)` can never round down and over-read past row_stride.
-        if ((base_col as f32) as u32) != base_col || ((base_row as f32) as u32) != base_row {
-            return None;
-        }
-        Some((base_col, base_row))
+    fn single_block_base_exact(&self) -> Option<(i32, i32)> {
+        let x = i64::from(self.tx0.checked_mul(self.tile_w)?) - i64::from(self.org_x);
+        let y = i64::from(self.ty0.checked_mul(self.tile_h)?) - i64::from(self.org_y);
+        (x.abs() < 1 << 24 && y.abs() < 1 << 24).then_some((x as i32, y as i32))
     }
 
+    /// Block bases returned by these accessors are relative to [Self::origin].
     /// If the tile intersects a single decoded `f32` block (`grid_w == 1 && grid_h == 1`), return
     /// `(flat_slice, base_col, base_row, row_stride)` so hot scanline loops can hoist pointers
     /// and bypass per-pixel tile-grid indexing completely!
     #[inline(always)]
-    pub fn single_block_flat(&self) -> Option<(&'a [f32], u32, u32, usize)> {
+    pub fn single_block_flat(&self) -> Option<(&'a [f32], i32, i32, usize)> {
         if self.grid_w == 1
             && self.grid_h == 1
             && self.scale_offset.is_none()
@@ -1144,7 +1302,7 @@ impl<'a> BandSource<'a> {
 
     /// Single-block raw typed slice view for clean (`no_nodata`) `U8`/`U16`/`F32` bands.
     #[inline(always)]
-    pub fn single_block_u16(&self) -> Option<(&'a [u16], u32, u32, usize)> {
+    pub fn single_block_u16(&self) -> Option<(&'a [u16], i32, i32, usize)> {
         if self.grid_w == 1 && self.grid_h == 1 && self.is_unscaled_no_nodata() {
             let (base_col, base_row) = self.single_block_base_exact()?;
             let blk = self.blocks[0]?;
@@ -1165,7 +1323,7 @@ impl<'a> BandSource<'a> {
 
     /// Single-block raw `u8` slice view for clean (`no_nodata`) `U8` bands.
     #[inline(always)]
-    pub fn single_block_u8(&self) -> Option<(&'a [u8], u32, u32, usize)> {
+    pub fn single_block_u8(&self) -> Option<(&'a [u8], i32, i32, usize)> {
         if self.grid_w == 1 && self.grid_h == 1 && self.is_unscaled_no_nodata() {
             let (base_col, base_row) = self.single_block_base_exact()?;
             let blk = self.blocks[0]?;
@@ -1187,7 +1345,7 @@ impl<'a> BandSource<'a> {
     /// Single-block interleaved RGB8 view `(rgb_slice, channel, base_col, base_row, stride)`
     /// for clean chunky 3-band `uint8` COGs.
     #[inline(always)]
-    pub fn single_block_rgb_u8(&self) -> Option<(&'a [u8], u8, u32, u32, usize)> {
+    pub fn single_block_rgb_u8(&self) -> Option<(&'a [u8], u8, i32, i32, usize)> {
         if self.grid_w == 1 && self.grid_h == 1 && self.is_unscaled_no_nodata() {
             let (base_col, base_row) = self.single_block_base_exact()?;
             let blk = self.blocks[0]?;

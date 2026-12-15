@@ -418,6 +418,7 @@ async fn derived_terrain_and_dem_with_no_source_id_match_cpu_and_bypass_slab_cac
         v[i] = i as f32;
     }
     let plan = CoordPlan::<N>::Separable1D {
+        origin: Default::default(),
         u,
         v,
         src_min_col: 0,
@@ -476,6 +477,7 @@ async fn derived_terrain_and_dem_with_no_source_id_match_cpu_and_bypass_slab_cac
             (u[i], v[i]) = ((i + N / 2) as f32, i as f32);
         }
         let plan_east = CoordPlan::<N>::Separable1D {
+            origin: Default::default(),
             u,
             v,
             src_min_col: (N / 2) as i32,
@@ -620,6 +622,7 @@ async fn shaded_relief_cpu_gpu_parity() {
         v[i] = i as f32;
     }
     let plan = CoordPlan::<N>::Separable1D {
+        origin: Default::default(),
         u,
         v,
         src_min_col: 0,
@@ -743,6 +746,7 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
         v: &v_vec,
     };
     let plan = CoordPlan::<N>::Separable1D {
+        origin: Default::default(),
         u,
         v,
         src_min_col: 0,

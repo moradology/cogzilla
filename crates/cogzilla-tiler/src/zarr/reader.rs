@@ -439,10 +439,8 @@ impl<S: ByteStore> ZarrReader<S> {
             } => {
                 validate_zarr_speckle(bands_1based, *algorithm, *post)?;
             }
-            BandSelection::All
-            | BandSelection::Indices(_)
-            | BandSelection::Expr(_)
-            | BandSelection::Complex { .. } => {}
+            BandSelection::Expr(prog) => super::selection::validate_single_band_expr(prog)?,
+            BandSelection::All | BandSelection::Indices(_) | BandSelection::Complex { .. } => {}
         }
 
         let out_w = grid.width();
@@ -527,24 +525,18 @@ impl<S: ByteStore> ZarrReader<S> {
                     let padded = PaddedPlane::with_halo(&raw_plane, built.layout, halo)
                         .map_err(|e| TilerError::BadRequest(e.to_string()))?;
                     let mut core = CorePlane::new_nan(built.layout);
-                    prog.eval_plane_with_halo(
-                        &[padded.as_slice()],
+                    super::ops::eval_spatial_expr(
+                        prog,
+                        padded.as_slice(),
                         built.layout.sampled_w(),
                         built.layout.sampled_h(),
                         core.as_mut_slice(),
                     );
                     core.into_vec()
                 } else {
-                    raw_plane
-                        .iter()
-                        .map(|&v| {
-                            if v.is_finite() {
-                                prog.eval(&[v])
-                            } else {
-                                f32::NAN
-                            }
-                        })
-                        .collect()
+                    let mut plane = raw_plane;
+                    super::ops::eval_single_band_expr(&mut plane, prog);
+                    plane
                 }
             }
             BandSelection::Speckle { algorithm, .. } => {
@@ -1082,6 +1074,24 @@ impl<S: ByteStore> ZarrReader<S> {
         bands: &[(String, ZarrBandSelection)],
         expression: Option<&str>,
     ) -> Result<Value, ZarrError> {
+        self.whole_statistics_bands_json_with_max_size(
+            unscale, nodata, opts, bands, expression, None,
+        )
+        .await
+    }
+
+    /// Sample each band before evaluating expressions. An absent or zero limit
+    /// keeps native resolution, as does a limit at least as large as both axes.
+    #[cfg(feature = "zonal")]
+    pub async fn whole_statistics_bands_json_with_max_size(
+        &self,
+        unscale: bool,
+        nodata: Option<f64>,
+        opts: &StatsOptions,
+        bands: &[(String, ZarrBandSelection)],
+        expression: Option<&str>,
+        max_size: Option<u32>,
+    ) -> Result<Value, ZarrError> {
         let sel_var = self.asset.selected_variable();
         compute_zarr_whole_stats_bands_with_ctx(
             self.exec_ctx(&sel_var),
@@ -1091,6 +1101,7 @@ impl<S: ByteStore> ZarrReader<S> {
             &self.asset.caps,
             bands,
             expression,
+            max_size,
         )
         .await
     }

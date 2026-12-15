@@ -68,7 +68,7 @@ When a hardware GPU is available, `cogzilla-server` automatically offloads compu
 - **Locally with Docker:**
 
 ```bash
-docker run --rm -p 8080:8080 ghcr.io/moradology/cogzilla:0.16.0
+docker run --rm -p 8080:8080 ghcr.io/moradology/cogzilla:0.16.1
 ```
 
 Then open <http://localhost:8080> for built-in Sentinel-2, Mt. Rainier 3D terrain, `/stac` expression, and click-to-inspect `/point` demos—or paste your own COG URL.

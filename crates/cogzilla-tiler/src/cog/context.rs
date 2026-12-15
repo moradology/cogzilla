@@ -6,9 +6,7 @@ use std::sync::atomic::Ordering;
 use crate::shims::ExprProgram;
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
-use cogzilla_kernel::{
-    BandSource, ColormapName, OutputFormat, ResampleMode, SingleBandStyle, render_single_band,
-};
+use cogzilla_kernel::{BandSource, OutputFormat, ResampleMode, SingleBandStyle};
 use cogzilla_proj::{CoordPlan, CrsModel, RpcPlanSpec, tile_bounds_3857};
 use cogzilla_tiff::PlanarConfig;
 
@@ -30,6 +28,8 @@ enum AlphaTileSample {
     NoIntermediateAlpha,
     /// Tile contains intermediate translucency (`0 < alpha < 255`), resampled to tile space.
     Continuous(Vec<f32>),
+    /// Straight RGB was sampled together with the alpha band on CPU.
+    Weighted(Bytes),
 }
 
 /// Fetched COG blocks for a tile range before band-math evaluation.
@@ -237,14 +237,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted),
             ));
         }
-        let has_alpha_channel = {
-            let full = cog.index.full_res();
-            cogzilla_codec::alpha_channel_index(
-                full.samples_per_pixel as usize,
-                &full.extra_samples,
-            )
-            .is_some()
-        };
+        let has_alpha_channel = cog.index.full_res().alpha_channel().is_some();
         if req.format == OutputFormat::Npy {
             let mut raw_req = req;
             raw_req.format = OutputFormat::RawF32;
@@ -252,15 +245,12 @@ impl<S: CogBlockStore> TilerContext<S> {
                 Box::pin(self.render_tile_sized_with_ortho_receipt::<N>(cog, raw_req, ortho))
                     .await?;
             let continuous_alpha = if has_alpha_channel {
-                let sample = Box::pin(self.sample_continuous_alpha_tile_with_ortho::<N>(
-                    cog,
-                    req.tile,
-                    req.resample,
-                    ortho,
-                ))
-                .await?;
+                let sample =
+                    Box::pin(self.sample_continuous_alpha_tile_with_ortho::<N>(cog, req, ortho))
+                        .await?;
                 match sample {
                     AlphaTileSample::Continuous(alpha) => Some(alpha),
+                    AlphaTileSample::Weighted(_) => unreachable!("Npy uses raw colors"),
                     AlphaTileSample::OutOfBounds | AlphaTileSample::NoIntermediateAlpha => None,
                 }
             } else {
@@ -280,22 +270,25 @@ impl<S: CogBlockStore> TilerContext<S> {
             ));
         }
         if has_alpha_channel
-            && matches!(
+            && (matches!(
                 req.format,
                 OutputFormat::Png
                     | OutputFormat::Webp { .. }
                     | OutputFormat::Avif { .. }
                     | OutputFormat::Jxl { .. }
                     | OutputFormat::RawRgba
-            )
+            ) || (matches!(req.format, OutputFormat::Jpeg { .. })
+                && super::straight_rgb_alpha(
+                    cog.index.full_res(),
+                    req.style,
+                    req.resample,
+                    req.format,
+                )
+                .is_some()))
         {
-            let alpha_sample = Box::pin(self.sample_continuous_alpha_tile_with_ortho::<N>(
-                cog,
-                req.tile,
-                req.resample,
-                ortho,
-            ))
-            .await?;
+            let alpha_sample =
+                Box::pin(self.sample_continuous_alpha_tile_with_ortho::<N>(cog, req, ortho))
+                    .await?;
             match alpha_sample {
                 AlphaTileSample::OutOfBounds => {
                     self.stats
@@ -306,6 +299,14 @@ impl<S: CogBlockStore> TilerContext<S> {
                         ExecutionReceipt::synthesized_empty(),
                     ));
                 }
+                AlphaTileSample::Weighted(bytes) => {
+                    return Ok((
+                        bytes,
+                        ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted),
+                    ));
+                }
+                AlphaTileSample::Continuous(_)
+                    if matches!(req.format, OutputFormat::Jpeg { .. }) => {}
                 AlphaTileSample::Continuous(alpha) => {
                     let mut rgba_req = req;
                     rgba_req.format = OutputFormat::RawRgba;
@@ -391,10 +392,10 @@ impl<S: CogBlockStore> TilerContext<S> {
     async fn sample_continuous_alpha_tile_with_ortho<const N: usize>(
         &self,
         cog: &OpenedCog,
-        tile: cogzilla_proj::TileCoord,
-        resample: ResampleMode,
+        req: TileDispatch<'_>,
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<AlphaTileSample, TilerError> {
+        let TileDispatch { tile, resample, .. } = req;
         let (ifd_idx, plan, alpha_idx) = if crate::ortho::resolve_cog_rpc(cog, ortho)?.is_some() {
             let Some((_crs, ifd_idx, plan)) = self
                 .build_tile_plan_with_ortho::<N>(cog, tile, ortho)
@@ -403,10 +404,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 return Ok(AlphaTileSample::OutOfBounds);
             };
             let ifd = &cog.index.ifds[ifd_idx];
-            let Some(alpha_idx) = cogzilla_codec::alpha_channel_index(
-                ifd.samples_per_pixel as usize,
-                &ifd.extra_samples,
-            ) else {
+            let Some((alpha_idx, _)) = ifd.alpha_channel() else {
                 return Ok(AlphaTileSample::NoIntermediateAlpha);
             };
             (ifd_idx, plan, alpha_idx)
@@ -416,10 +414,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 cogzilla_proj::target_resolution_for_tile(&crs, tile, N as u32);
             let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
             let ifd = &cog.index.ifds[ifd_idx];
-            let Some(alpha_idx) = cogzilla_codec::alpha_channel_index(
-                ifd.samples_per_pixel as usize,
-                &ifd.extra_samples,
-            ) else {
+            let Some((alpha_idx, _)) = ifd.alpha_channel() else {
                 return Ok(AlphaTileSample::NoIntermediateAlpha);
             };
             let Some(plan) = CoordPlan::<N>::build(
@@ -455,14 +450,13 @@ impl<S: CogBlockStore> TilerContext<S> {
         } else {
             self.get_blocks(cog, ifd_idx, &indices).await?
         };
-        let band_in_decoded = match ifd.planar_config {
-            PlanarConfig::Chunky => alpha_idx,
-            PlanarConfig::Planar => 0,
+        let fetched = TerrainBlocks {
+            tiles,
+            planar: ifd.planar_config == PlanarConfig::Planar,
+            planes: vec![fetch_band],
+            per_plane: indices.len(),
         };
-        let block_refs: Vec<Option<&cogzilla_codec::DecodedBand>> = tiles
-            .iter()
-            .map(|opt| opt.as_ref().and_then(|t| t.bands.get(band_in_decoded)))
-            .collect();
+        let block_refs = fetched.band(alpha_idx as u16 + 1);
         let full_opaque = cogzilla_kernel::alpha_full_opaque(ifd.sample_type);
         let alpha_src = BandSource::new(
             ifd.width,
@@ -475,21 +469,83 @@ impl<S: CogBlockStore> TilerContext<S> {
             grid_h,
             &block_refs,
         )
+        .with_origin(plan.origin())
         .with_scale_offset(255.0 / full_opaque, 0.0);
         if !cogzilla_kernel::has_intermediate_alpha(&alpha_src, full_opaque) {
             return Ok(AlphaTileSample::NoIntermediateAlpha);
         }
-        let style = SingleBandStyle {
-            rescale_min: 0.0,
-            rescale_max: 255.0,
-            colormap: ColormapName::Grayscale,
-            resample,
-            format: OutputFormat::RawF32,
-        };
-        let raw = render_single_band::<N>(&plan, &alpha_src, &style);
-        let mut alpha = Vec::with_capacity(N * N);
-        for chunk in raw.chunks_exact(4) {
-            alpha.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        let mut alpha = vec![0.0; N * N];
+        cogzilla_kernel::sample_single_band_into(&plan, &alpha_src, resample, &mut alpha);
+        if super::straight_rgb_alpha(ifd, req.style, resample, req.format).is_some()
+            && let RenderStyle::Rgb {
+                bands_1based,
+                rescale_min,
+                rescale_max,
+            } = req.style
+        {
+            // Chunky alpha reads already fetched all color bands.
+            let planar;
+            let blocks = if fetched.planar {
+                planar = self
+                    .read_terrain_blocks(cog, ifd_idx, (tx0, tx1, ty0, ty1), bands_1based)
+                    .await?;
+                &planar
+            } else {
+                for &band in bands_1based {
+                    if band == 0 || band > ifd.samples_per_pixel {
+                        return Err(TilerError::band_out_of_range(
+                            band.into(),
+                            ifd.samples_per_pixel.into(),
+                        ));
+                    }
+                }
+                &fetched
+            };
+            let bytes = self
+                .run_cpu_render(N, resample, || {
+                    let ramps = cogzilla_raster::RescaleSpec::rgb(*rescale_min, *rescale_max);
+                    let mut rgba = vec![0; N * N * 4];
+                    for (channel, &band) in bands_1based.iter().enumerate() {
+                        let refs = blocks.band(band);
+                        let mut src = BandSource::new(
+                            ifd.width,
+                            ifd.height,
+                            ifd.tile_width,
+                            ifd.tile_height,
+                            tx0,
+                            ty0,
+                            grid_w,
+                            grid_h,
+                            &refs,
+                        );
+                        if req.unscale && req.style.needs_source_unscale(req.format) {
+                            let (scale, offset) = band_scale_offset(cog, band);
+                            src = src.with_scale_offset(scale, offset);
+                        }
+                        let plane = cogzilla_kernel::sample_alpha_weighted(
+                            &src,
+                            &alpha_src,
+                            &alpha,
+                            |product| {
+                                let mut out = vec![0.0; N * N];
+                                cogzilla_kernel::sample_single_band_into(
+                                    &plan, product, resample, &mut out,
+                                );
+                                out
+                            },
+                        );
+                        for (pixel, value) in rgba.chunks_exact_mut(4).zip(plane) {
+                            if value.is_finite() {
+                                pixel[channel] = ramps[channel].apply_u8(value);
+                                pixel[3] = 255;
+                            }
+                        }
+                    }
+                    cogzilla_kernel::apply_continuous_alpha_to_rgba(&mut rgba, &alpha);
+                    crate::encode::encode_rgba_output(N, N, &rgba, req.format, true)
+                })
+                .await;
+            return Ok(AlphaTileSample::Weighted(bytes));
         }
         Ok(AlphaTileSample::Continuous(alpha))
     }
@@ -534,6 +590,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 format: (u8, Option<u32>),
             }
             struct BatchItem {
+                origin: cogzilla_proj::PlanOrigin,
                 req_idx: usize,
                 u: Vec<f32>,
                 v: Vec<f32>,
@@ -551,6 +608,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     Some((
                         range,
                         BatchItem {
+                            origin: plan.origin(),
                             req_idx,
                             u: u.to_vec(),
                             v: v.to_vec(),
@@ -700,9 +758,9 @@ impl<S: CogBlockStore> TilerContext<S> {
                     key.grid_h,
                     &block_refs,
                 );
-                let uvs: Vec<(&[f32], &[f32])> = items
+                let uvs: Vec<_> = items
                     .iter()
-                    .map(|it| (it.u.as_slice(), it.v.as_slice()))
+                    .map(|it| (it.u.as_slice(), it.v.as_slice(), it.origin))
                     .collect();
                 if let Some(batch_out) = gpu.try_render_single_band_batch(
                     crate::gpu_types::CogBandSourceId {

@@ -9,11 +9,14 @@ export async function addCogLayer(maplibregl, map, source, { scheme = 'cog', ...
   let addedLayer = false;
 
   function remove() {
-    if (addedLayer && map.getLayer(scheme)) map.removeLayer(scheme);
-    if (addedSource && map.getSource(scheme)) map.removeSource(scheme);
-    if (registered) maplibregl.removeProtocol(scheme);
-    addedLayer = addedSource = registered = false;
-    renderer.dispose();
+    try {
+      if (addedLayer && map.getLayer(scheme)) map.removeLayer(scheme);
+      if (addedSource && map.getSource(scheme)) map.removeSource(scheme);
+      if (registered) maplibregl.removeProtocol(scheme);
+      addedLayer = addedSource = registered = false;
+    } finally {
+      renderer.dispose();
+    }
   }
   try {
     const cog = await renderer.openCog(source);

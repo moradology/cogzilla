@@ -18,3 +18,20 @@ fn fast_webp_encodes_valid_lossy_and_lossless_rgb_and_rgba() {
         assert_eq!((decoded.width, decoded.height), (expected_w, expected_h));
     }
 }
+
+#[cfg(all(
+    feature = "webp-encode",
+    not(all(feature = "c-codecs", not(target_arch = "wasm32")))
+))]
+#[test]
+fn pure_rust_webp_is_lossless_even_with_a_quality_override() {
+    let rgb = [1, 2, 3, 100, 200, 255];
+    let bytes = encode_webp_rgb(2, 1, &rgb, Some(1.0));
+    assert_eq!(&bytes[12..16], b"VP8L");
+    assert_eq!(bytes, encode_webp_rgb(2, 1, &rgb, None));
+    let rgba = [1, 2, 3, 128, 100, 200, 255, 255];
+    assert_eq!(
+        encode_webp_rgba(2, 1, &rgba, Some(1.0)),
+        encode_webp_rgba(2, 1, &rgba, None)
+    );
+}

@@ -21,6 +21,10 @@ fn lin_to_srgb(u: f32) -> f32 {
 
 /// Truncating linear-to-sRGB byte conversion (matches rio-tiler / cogzilla-kernel LCH saturation).
 fn lin_to_srgb_u32(u: f32) -> u32 {
+    // At the gamut limit f32 companding can produce 0.99999994 before truncation.
+    if (u >= 1.0) {
+        return 255u;
+    }
     return u32(clamp(lin_to_srgb(u), 0.0, 1.0) * 255.0);
 }
 

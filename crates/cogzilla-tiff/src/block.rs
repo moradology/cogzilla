@@ -343,6 +343,11 @@ impl<'a> ValiditySidecar<'a> {
 }
 
 impl IfdMeta {
+    /// Zero-based alpha band and color association for this resolution level.
+    pub fn alpha_channel(&self) -> Option<(usize, cogzilla_codec::AlphaKind)> {
+        cogzilla_codec::alpha_channel(self.samples_per_pixel as usize, &self.extra_samples)
+    }
+
     /// Return the 0-based alpha plane index if this IFD is `PlanarConfig::Planar` with an
     /// `ExtraSamples` alpha channel (e.g. planar Gray+Alpha or planar RGBA).
     #[inline]
@@ -350,10 +355,7 @@ impl IfdMeta {
         if self.layout.planar_config != PlanarConfig::Planar {
             return None;
         }
-        cogzilla_codec::alpha_channel_index(
-            self.layout.samples_per_pixel as usize,
-            &self.layout.extra_samples,
-        )
+        self.alpha_channel().map(|(index, _)| index)
     }
 
     /// Resolve nodata and masking for a tile in TIFF storage order. A direct read of a planar

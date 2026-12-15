@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn geographic_epsg_distinguishes_crs_types() {
+    for code in [3819, 4272, 4326, 4720, 4979] {
+        assert!(is_geographic_epsg(code), "EPSG:{code}");
+    }
+    // Projected, geocentric, and an out-of-range code that would truncate to 4326.
+    for code in [3857, 4087, 4978, 65536 + 4326] {
+        assert!(!is_geographic_epsg(code), "EPSG:{code}");
+    }
+}
+
+#[test]
 fn sample_type_facts_are_consistent() {
     let all = [
         SampleType::Bool,
@@ -861,7 +872,7 @@ fn rescale_preserves_integer_endpoints() {
     );
     assert_eq!(
         values.map(|v| RescaleSpec::new(27., 27.).apply_u8(v)),
-        [0, 0, 255, 255, 255, 0]
+        [0; 6]
     );
     for ramp in [
         RescaleSpec::new(f32::NAN, 234.),

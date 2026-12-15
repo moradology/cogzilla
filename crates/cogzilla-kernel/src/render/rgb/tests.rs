@@ -243,6 +243,7 @@ fn sample_rgb_bilinear_row_clean_renders_two_row_partial_edge_block_via_fallback
         BandSource::try_new(width, height, tile_w, tile_h, 0, 0, 1, 1, &s2).unwrap(),
     ];
     let plan = CoordPlan::Separable1D {
+        origin: Default::default(),
         u: Box::new([0.25, 1.25, 2.25, 2.75]),
         v: Box::new([0.5, 0.5, 0.5, 0.5]),
         src_min_col: 0,

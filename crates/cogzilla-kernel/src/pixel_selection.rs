@@ -1196,16 +1196,15 @@ impl<T: Sample> Fold<T> {
 /// Overflow-safe linear interpolation between two finite `f64` endpoints for `frac in [0, 1]`.
 #[inline]
 fn lerp_finite(a: f64, b: f64, frac: f64) -> f64 {
-    if frac == 0.0 {
-        a
-    } else if frac == 1.0 {
-        b
-    } else if frac == 0.5 {
-        a.midpoint(b)
-    } else if (a < 0.0) != (b < 0.0) {
-        (1.0 - frac) * a + frac * b
+    let diff = b - a;
+    if !diff.is_finite() {
+        // Opposite-sign finite endpoints can overflow on subtraction.
+        a * (1.0 - frac) + b * frac
+    } else if frac < 0.5 {
+        a + diff * frac
     } else {
-        a + frac * (b - a)
+        // Match NumPy's _lerp rounding before integer bands truncate.
+        b - diff * (1.0 - frac)
     }
 }
 

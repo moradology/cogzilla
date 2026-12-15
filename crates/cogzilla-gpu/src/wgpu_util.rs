@@ -209,29 +209,24 @@ impl BufSpec {
     }
 }
 
-/// Safe denominator for `[min, max]` linear rescaling — delegates to
-/// [`cogzilla_raster::safe_rescale_denom`] for exact CPU/GPU parity.
+/// Like the CPU vector kernels, WGSL handles a zero multiplier from the endpoints.
 #[inline]
-pub(crate) fn safe_range(min: f32, max: f32) -> f32 {
-    cogzilla_raster::safe_rescale_denom(min, max)
+pub(crate) fn scale_255(min: f32, max: f32) -> f32 {
+    cogzilla_raster::RescaleSpec::new(min, max).scale()
 }
 
-/// `(255.0 / safe_range, 254.0 / safe_range)` for RGBA8 / IndexedU8 GPU rescale uniforms.
+/// Terrain uniforms for RGBA8 and indexed output with a reserved nodata slot.
 #[inline]
 pub(crate) fn safe_inv_ranges(min: f32, max: f32) -> (f32, f32) {
-    let r = safe_range(min, max);
+    let r = cogzilla_raster::safe_rescale_denom(min, max);
     (255.0 / r, 254.0 / r)
 }
 
-/// `[255.0 / safe_range(min[c], max[c]), ..., 0.0]` for 3-channel RGB rescale uniforms.
+/// Three independent RGB scales padded to a WGSL vec4.
 #[inline]
 pub(crate) fn rgb_inv_255(min: [f32; 3], max: [f32; 3]) -> [f32; 4] {
-    [
-        255.0 / safe_range(min[0], max[0]),
-        255.0 / safe_range(min[1], max[1]),
-        255.0 / safe_range(min[2], max[2]),
-        0.0,
-    ]
+    let [r, g, b] = cogzilla_raster::RescaleSpec::rgb(min, max);
+    [r.scale(), g.scale(), b.scale(), 0.0]
 }
 
 /// Serializes `wgpu` error-scope push/pop sequences across threads sharing a `wgpu::Device`

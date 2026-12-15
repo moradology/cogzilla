@@ -7,6 +7,7 @@ use std::sync::Arc;
 use cogzilla_server::TileEngine;
 use common::{GeoTiffBuilder, TempDir, TestResp, decode_png_rgba, get, get_hdrs, test_engine};
 use hyper::StatusCode;
+use zune_jpeg::zune_core::bytestream::ZCursor;
 
 /// A 512 x 512, 30 m, three-band float32 COG in EPSG:32610 with its corner at
 /// (500000, 4211440): longitudes -123 to about -122.82, latitudes about 37.91 to 38.05.
@@ -741,7 +742,7 @@ fn pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
 fn decode_jpeg_rgb(jpeg: &[u8]) -> Vec<u8> {
     let options = zune_jpeg::zune_core::options::DecoderOptions::default()
         .jpeg_set_out_colorspace(zune_jpeg::zune_core::colorspace::ColorSpace::RGB);
-    zune_jpeg::JpegDecoder::new_with_options(jpeg, options)
+    zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(jpeg), options)
         .decode()
         .expect("a JPEG")
 }

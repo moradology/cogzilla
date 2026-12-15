@@ -1609,3 +1609,94 @@ async fn planes_tile_routes_scientific_jxl_for_u16_f32_and_rejects_wide_types() 
         .expect("Accept-negotiated visual JXL on Float64");
     assert_eq!(&jxl_vis[..2], &[0xFF, 0x0A]);
 }
+
+#[tokio::test]
+async fn count_keeps_polygon_exclusions_nan() {
+    let bbox = [0., 0., 8., 8.];
+    let (poly, _) = PolygonMask::from_geojson(&serde_json::json!({
+        "type":"Polygon","coordinates":[[[0,0],[4,0],[4,8],[0,8],[0,0]]]
+    }))
+    .unwrap();
+    let store = MemoryByteStore::new();
+    let uri = "mem://count.tif";
+    store.insert(
+        uri,
+        make_typed_cog(
+            1,
+            8,
+            8,
+            bbox,
+            4326,
+            SampleType::Uint8,
+            Some(0.),
+            |_, x, _| if x == 1 { 0. } else { 10. },
+        ),
+    );
+    let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+    let window = make_part_window(
+        bbox,
+        8,
+        8,
+        Some((Arc::new(poly), tokio::sync::OnceCell::new())),
+        false,
+    );
+    let mut tile = make_planes_tile(
+        vec![AssetSpec {
+            name: "data".into(),
+            indexes: None,
+            expression: None,
+        }],
+        window,
+    );
+    tile.selection = Selection::Count;
+    let (selected, _, _) = tile
+        .mosaic(&tiler, &[vec![uri.into()]])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&selected.values[..2], &[1., 0.]);
+    assert!(selected.values[7].is_nan());
+}
+
+#[tokio::test]
+async fn last_band_uses_the_score_sentinel_of_each_scene() {
+    let bbox = [0., 0., 4., 4.];
+    let store = MemoryByteStore::new();
+    let mut scenes = Vec::new();
+    for (uri, data, score, nd) in [
+        ("mem://a.tif", 10., -5., 0.),
+        ("mem://b.tif", 20., -9999., -9999.),
+    ] {
+        store.insert(
+            uri,
+            make_typed_cog(
+                2,
+                4,
+                4,
+                bbox,
+                4326,
+                SampleType::Float32,
+                Some(nd),
+                |b, _, _| if b == 0 { data } else { score },
+            ),
+        );
+        scenes.push(vec![uri.to_string()]);
+    }
+    let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+    let mut tile = make_planes_tile(
+        vec![AssetSpec {
+            name: "data".into(),
+            indexes: Some(vec![1, 2]),
+            expression: None,
+        }],
+        make_part_window(bbox, 4, 4, None, false),
+    );
+    for (method, expected) in [
+        (Selection::LastBandHigh, 10.),
+        (Selection::LastBandLow, 20.),
+    ] {
+        tile.selection = method;
+        let (selected, _, _) = tile.mosaic(&tiler, &scenes).await.unwrap().unwrap();
+        assert_eq!(selected.values, vec![expected; 16]);
+    }
+}

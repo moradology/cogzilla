@@ -403,3 +403,31 @@ fn duration_us_converts_subsecond_and_multi_second_durations() {
     assert!((duration_us(Duration::from_micros(250)) - 250.0).abs() < 1e-9);
     assert!((duration_us(Duration::from_millis(1500)) - 1_500_000.0).abs() < 1e-6);
 }
+
+#[test]
+fn calibration_respects_deadline_and_sticky_health() {
+    let Some(ctx) = crate::context::test_gpu_context("calibration") else {
+        return;
+    };
+    assert!(
+        matches!(GpuProfile::calibrate_until(&ctx, Instant::now(), |_, _| panic!("reached readback after deadline")), Err(GpuError::DeviceError(e)) if e.contains("timed out"))
+    );
+    let failed =
+        GpuProfile::calibrate_until(&ctx, Instant::now() + Duration::from_secs(5), |_, _| {
+            Err(GpuError::BufferMap("readback failed".into()))
+        });
+    assert!(matches!(failed, Err(GpuError::BufferMap(e)) if e == "readback failed"));
+    let profile = GpuProfile::try_calibrate(&ctx).unwrap();
+    assert!(profile.readback_gb_s > 0.0 && profile.upload_gb_s > 0.0);
+    ctx.mark_unhealthy("lost before calibration");
+    assert!(
+        matches!(DispatchPolicy::try_calibrate(&ctx), Err(GpuError::DeviceLost(e)) if e.contains("lost before calibration"))
+    );
+    let fallback: GpuProfile = GpuProfile::calibrate(&ctx);
+    assert_eq!(fallback.upload_gb_s, 1.0);
+    assert_eq!(fallback.readback_gb_s, 0.5);
+    assert_eq!(fallback.unified_memory, ctx.info.unified_memory);
+    let policy: DispatchPolicy = crate::GpuDispatchPolicy::calibrate(&ctx);
+    assert_eq!(policy.override_mode, PolicyOverride::Never);
+    assert_eq!(policy.profile.readback_gb_s, fallback.readback_gb_s);
+}

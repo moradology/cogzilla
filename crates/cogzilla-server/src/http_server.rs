@@ -163,19 +163,30 @@ pub async fn serve(engine: Arc<TileEngine>, addr: SocketAddr) -> std::io::Result
     serve_listener(engine, listener).await
 }
 
+// Only an actual signal should win the shutdown select. Leave the other
+// handler active if this one could not be installed.
+async fn signal_received(name: &str, result: std::io::Result<()>) {
+    if let Err(error) = result {
+        tracing::error!(%error, signal = name, "shutdown signal handler failed");
+        std::future::pending::<()>().await;
+    }
+}
+
 async fn shutdown_signal() {
     let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
+        signal_received("Ctrl-C", tokio::signal::ctrl_c().await).await;
     };
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
-        } else {
-            std::future::pending::<()>().await;
-        }
+        use tokio::signal::unix::{SignalKind, signal};
+        let result = match signal(SignalKind::terminate()) {
+            Ok(mut sig) => sig
+                .recv()
+                .await
+                .ok_or_else(|| std::io::Error::other("signal stream closed")),
+            Err(error) => Err(error),
+        };
+        signal_received("SIGTERM", result).await;
     };
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
@@ -363,6 +374,18 @@ async fn serve_connection(
                     return;
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn failed_signal_registration_does_not_trigger_shutdown() {
+    for name in ["Ctrl-C", "SIGTERM"] {
+        tokio::select! {
+            biased;
+            _ = signal_received(name, Err(std::io::Error::other("unavailable"))) => panic!("spurious shutdown"),
+            _ = signal_received("other", Ok(())) => {}
         }
     }
 }

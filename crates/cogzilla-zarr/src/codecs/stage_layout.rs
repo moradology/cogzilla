@@ -284,7 +284,9 @@ impl StagePlan {
         }
 
         let max_bytes = elements.saturating_mul(max_itemsize);
-        if depth > 0
+        if meta.version == ZarrVersion::V3 {
+            crate::meta::validate_v3_codec_order(codecs, chunk_key)?;
+        } else if depth > 0
             || stages
                 .iter()
                 .any(|s| matches!(s.op, StageOp::Sharding { .. }))

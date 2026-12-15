@@ -13,7 +13,7 @@ use crate::reader::{
     ChunkWindow, RawChunkPlanesRequest, read_raw_chunk_planes_with_slices_and_caps,
 };
 use crate::sel::{CfTimeUnits, SelDimSpec, SelMethod, resolve_sel_indices_values};
-use crate::select::{ArrangedDims, arrange_dims};
+use crate::select::{ArrangedDims, arrange_dims_in_group};
 use crate::store::ZarrStore;
 use crate::{ArrayMeta, ZarrCaps, ZarrError, ZarrHierarchy, ZarrNode};
 
@@ -403,7 +403,8 @@ impl<'a> ZarrArray<'a> {
         if meta.stage_plan.is_none() {
             meta.stage_plan = Some(crate::codecs::StagePlan::for_array(&meta, &norm_path)?);
         }
-        let dims = arrange_dims(&meta)?;
+        let group = hierarchy.group(Some(parent_group_path(&norm_path))).ok();
+        let dims = arrange_dims_in_group(&meta, group.as_ref())?;
         Ok(Self {
             store,
             hierarchy: Arc::new(hierarchy),

@@ -110,8 +110,8 @@ fn constant_height_and_steep_dem_rpc_plans_use_exact_pixels() {
             let (eu, ev) = rpc.forward_to_ifd_uv(lon, lat, h, 1.0, 1.0);
             let idx = py * 256 + px;
             max_err = max_err
-                .max((u[idx] as f64 - eu).abs())
-                .max((v[idx] as f64 - ev).abs());
+                .max((u[idx] as f64 + f64::from(dem_plan.origin().col) - eu).abs())
+                .max((v[idx] as f64 + f64::from(dem_plan.origin().row) - ev).abs());
         }
     }
     assert!(max_err < 0.05, "steep DEM Exact2D max_err={max_err}");
@@ -171,6 +171,7 @@ fn fill_adaptive_grid_jump_guard_subdivides_branch_cut() {
         (u, py as f32)
     };
     let cfg = AdaptiveGridConfig {
+        origin: Default::default(),
         grid_w: 16,
         grid_h: 16,
         halo: 0,
@@ -204,6 +205,7 @@ fn fill_adaptive_grid_jump_guard_subdivides_branch_cut() {
 fn fill_adaptive_grid_halo_excludes_border_from_any_in() {
     // 8x8 interior + 2px halo => 12x12 grid. Only px == 0 (halo) lands inside [0..100].
     let cfg = AdaptiveGridConfig {
+        origin: Default::default(),
         grid_w: 12,
         grid_h: 12,
         halo: 2,
@@ -237,6 +239,7 @@ fn fill_adaptive_grid_check_subcell_catches_quarter_point_bump() {
         (px as f32 + bump, py as f32)
     };
     let cfg = AdaptiveGridConfig {
+        origin: Default::default(),
         grid_w: 16,
         grid_h: 16,
         halo: 0,
@@ -261,6 +264,7 @@ fn fill_adaptive_grid_check_subcell_catches_quarter_point_bump() {
 fn fill_adaptive_grid_skips_all_nan_cell() {
     let calls = std::cell::Cell::new(0usize);
     let cfg = AdaptiveGridConfig {
+        origin: Default::default(),
         grid_w: 16,
         grid_h: 16,
         halo: 0,
@@ -291,6 +295,7 @@ fn fill_adaptive_grid_skips_all_nan_cell() {
 #[test]
 fn coord_plan_debug_formats_concisely() {
     let plan: CoordPlan<4> = CoordPlan::Separable1D {
+        origin: Default::default(),
         u: Box::new([0.0, 1.0, 2.0, 3.0]),
         v: Box::new([0.0, 1.0, 2.0, 3.0]),
         src_min_col: 0,
@@ -366,6 +371,7 @@ fn fill_adaptive_grid_jump_guard_catches_single_corner_wrap() {
         (u, py as f32)
     };
     let cfg = AdaptiveGridConfig {
+        origin: Default::default(),
         grid_w: 16,
         grid_h: 16,
         halo: 0,
@@ -485,8 +491,8 @@ fn build_rpc_low_zoom_off_tile_dem_fallback_and_overview_scale() {
     );
     let (eu, ev) = rpc.forward_to_ifd_uv(lon_c, lat_c, 125.0, 2.0, 2.0);
     let mid_idx = 128 * 256 + 128;
-    assert!((u[mid_idx] as f64 - eu).abs() < 1e-3);
-    assert!((v[mid_idx] as f64 - ev).abs() < 1e-3);
+    assert!((u[mid_idx] as f64 + f64::from(plan_none.origin().col) - eu).abs() < 1e-3);
+    assert!((v[mid_idx] as f64 + f64::from(plan_none.origin().row) - ev).abs() < 1e-3);
 }
 
 #[test]
@@ -494,6 +500,7 @@ fn coord_plan_debug_variants_and_zero_size_adaptive_grid() {
     let grid_plan: CoordPlan<4> =
         CoordPlan::Grid2D(GridPlan::try_build(1, 1, |_, _| (0.0, 0.0)).unwrap());
     let exact_plan: CoordPlan<4> = CoordPlan::Exact2D {
+        origin: Default::default(),
         u: vec![0.0; 16].into_boxed_slice(),
         v: vec![0.0; 16].into_boxed_slice(),
         src_min_col: 1,
@@ -520,6 +527,7 @@ fn coord_plan_debug_variants_and_zero_size_adaptive_grid() {
 
     // Zero-sized adaptive grid returns empty default bounds without panicking
     let cfg = AdaptiveGridConfig {
+        origin: Default::default(),
         grid_w: 0,
         grid_h: 0,
         halo: 0,
@@ -589,6 +597,7 @@ fn checked_src_bounds_handles_large_dimensions_and_src_tile_range_guards_zero() 
 
     // CoordPlan::src_tile_range handles zero tile sizes, empty tile grids, and out-of-range windows.
     let plan = CoordPlan::<2>::Separable1D {
+        origin: Default::default(),
         u: Box::new([512.0, 600.0]),
         v: Box::new([256.0, 300.0]),
         src_min_col: 512,
