@@ -570,22 +570,33 @@ pub(crate) fn eval_zonal_expr_plane(
     cov: &[f64],
 ) -> Vec<f32> {
     let mut expr_px = vec![f32::NAN; cov.len()];
-    let slot_bufs: Vec<Option<&[f32]>> = prog
-        .used_bands
-        .iter()
-        .map(|&b1| {
+    eval_zonal_expr_into(
+        prog,
+        |b1| {
             band_bufs
                 .iter()
                 .find(|(k, _)| *k == b1)
                 .map(|(_, buf)| buf.as_slice())
-        })
-        .collect();
+        },
+        Some(cov),
+        &mut expr_px,
+    );
+    expr_px
+}
+
+pub(crate) fn eval_zonal_expr_into<'a>(
+    prog: &crate::ExprProgram,
+    band: impl Fn(u16) -> Option<&'a [f32]>,
+    cov: Option<&[f64]>,
+    expr_px: &mut [f32],
+) {
+    let slot_bufs: Vec<_> = prog.used_bands.iter().copied().map(band).collect();
     let allow_nan = prog.contains_where();
     let eval_chunk = |start: usize, dst: &mut [f32]| {
         let mut b_vals = vec![0.0_f32; slot_bufs.len()];
         for (j, out_v) in dst.iter_mut().enumerate() {
             let i = start + j;
-            if cov[i] <= COV_EPS {
+            if cov.is_some_and(|c| c[i] <= COV_EPS) {
                 continue;
             }
             let mut all_valid = true;
@@ -610,11 +621,11 @@ pub(crate) fn eval_zonal_expr_plane(
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
-    if cov.len() >= 65_536 {
+    if expr_px.len() >= 65_536 {
         let threads = std::thread::available_parallelism()
             .map(|p| p.get().clamp(2, 8))
             .unwrap_or(4);
-        let chunk = cov.len().div_ceil(threads);
+        let chunk = expr_px.len().div_ceil(threads);
         std::thread::scope(|s| {
             for (ci, dst) in expr_px.chunks_mut(chunk).enumerate() {
                 let off = ci * chunk;
@@ -622,11 +633,10 @@ pub(crate) fn eval_zonal_expr_plane(
             }
         });
     } else {
-        eval_chunk(0, &mut expr_px);
+        eval_chunk(0, expr_px);
     }
     #[cfg(target_arch = "wasm32")]
-    eval_chunk(0, &mut expr_px);
-    expr_px
+    eval_chunk(0, expr_px);
 }
 
 /// Pick the IFD an exact-statistics read should use and enforce the shared pixel/block/sample

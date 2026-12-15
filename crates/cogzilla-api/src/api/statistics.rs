@@ -13,11 +13,60 @@ pub fn wants_ndjson(accept_header: Option<&str>, format_param: Option<&str>) -> 
     let Some(hdr) = accept_header else {
         return false;
     };
-    hdr.split(',').any(|item| {
-        let media = item.split(';').next().unwrap_or("").trim();
-        media.eq_ignore_ascii_case("application/x-ndjson")
+    let mut geo = None;
+    let mut ndjson = None;
+    let mut application = None;
+    let mut any = None;
+    for item in hdr.split(',') {
+        let mut parts = item.split(';');
+        let media = parts.next().unwrap_or_default().trim();
+        let slot = if media.eq_ignore_ascii_case("application/x-ndjson")
             || media.eq_ignore_ascii_case("application/ndjson")
-    })
+        {
+            &mut ndjson
+        } else if media.eq_ignore_ascii_case("application/geo+json") {
+            &mut geo
+        } else if media.eq_ignore_ascii_case("application/*") {
+            &mut application
+        } else if media == "*/*" {
+            &mut any
+        } else {
+            continue;
+        };
+        let quality = parts
+            .find_map(|param| {
+                let (name, value) = param.split_once('=').unwrap_or((param, ""));
+                name.trim()
+                    .eq_ignore_ascii_case("q")
+                    .then(|| parse_quality(value.trim()))
+            })
+            .unwrap_or(1000);
+        *slot = Some(quality.max(slot.unwrap_or_default()));
+    }
+
+    // The most specific range wins even at q=0. Preserve explicit NDJSON
+    // requests on ties and the GeoJSON default for wildcard-only requests.
+    let wildcard = application.or(any).unwrap_or_default();
+    let stream = ndjson.unwrap_or(wildcard);
+    let document = geo.unwrap_or(wildcard);
+    stream > document || (stream > 0 && stream == document && ndjson.is_some())
+}
+
+/// RFC 9110 §12.4.2 qvalue in thousandths. Treat malformed weights as zero.
+fn parse_quality(value: &str) -> u16 {
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    if fraction.len() > 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return 0;
+    }
+    match whole {
+        "1" if fraction.bytes().all(|b| b == b'0') => 1000,
+        "0" => fraction
+            .bytes()
+            .zip([100, 10, 1])
+            .map(|(b, place)| u16::from(b - b'0') * place)
+            .sum(),
+        _ => 0,
+    }
 }
 
 /// Reject ambiguous POST requests that provide both `?zones_url=` and a non-empty body.
