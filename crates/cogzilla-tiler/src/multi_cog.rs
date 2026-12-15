@@ -13,6 +13,7 @@ use cogzilla_proj::tile_bounds_3857;
 use crate::block_store::CogBlockStore;
 use crate::cog::{TileDispatch, TileRequest, format_float_tile, tile_fetch_range_for_plan};
 use crate::context::TilerContext;
+use crate::dispatch::{ExecutionReceipt, GpuDecision};
 use crate::error::TilerError;
 
 /// Multi-COG reader handle over co-registered single-band assets (`[B4, B3, B2]`, `[VV, VH]`, etc.).
@@ -75,10 +76,21 @@ impl<S: CogBlockStore> TilerContext<S> {
         req: TileDispatch<'_>,
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<(Bytes, crate::plan::RenderPath), TilerError> {
-        use crate::plan::RenderPath;
+        let (bytes, receipt) = self
+            .render_multi_cog_tile_style_with_ortho_and_receipt(cogs, req, ortho)
+            .await?;
+        Ok((bytes, receipt.to_render_path()))
+    }
+
+    pub(crate) async fn render_multi_cog_tile_style_with_ortho_and_receipt(
+        &self,
+        cogs: &[Arc<OpenedCog>],
+        req: TileDispatch<'_>,
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<(Bytes, ExecutionReceipt), TilerError> {
         if cogs.len() == 1 {
             return self
-                .render_tile_style_with_ortho_and_path(&cogs[0], req, ortho)
+                .render_tile_style_with_ortho_and_receipt(&cogs[0], req, ortho)
                 .await;
         }
         self.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
@@ -138,7 +150,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             if req.format == OutputFormat::RawF64 {
                 return Ok((
                     crate::encode::f64_slice_to_le_bytes(&vals),
-                    RenderPath::FusedCpu,
+                    ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted),
                 ));
             }
             let kind = dtype_rule
@@ -146,7 +158,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 .unwrap_or(cogzilla_raster::SampleType::Float64);
             return Ok((
                 cogzilla_kernel::encode_npy_typed_f64(&vals, b1.len(), ts, ts, kind, None, true),
-                RenderPath::FusedCpu,
+                ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted),
             ));
         }
         if matches!(
@@ -155,11 +167,14 @@ impl<S: CogBlockStore> TilerContext<S> {
         ) {
             let mut raw_req = req;
             raw_req.format = OutputFormat::RawF32;
-            let (raw, path) = self
+            let (raw, receipt) = self
                 .dispatch_multi_cog_tile_size(cogs, raw_req, ortho)
                 .await?;
             let nb = req.style.output_bands();
-            return Ok((format_float_tile(raw, nb, req.tile_size, req.format), path));
+            return Ok((
+                format_float_tile(raw, nb, req.tile_size, req.format),
+                receipt,
+            ));
         }
         self.dispatch_multi_cog_tile_size(cogs, req, ortho).await
     }
@@ -169,7 +184,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         cogs: &[Arc<OpenedCog>],
         req: TileDispatch<'_>,
         ortho: &crate::ortho::OrthoOptions,
-    ) -> Result<(Bytes, crate::RenderPath), TilerError> {
+    ) -> Result<(Bytes, ExecutionReceipt), TilerError> {
         match req.tile_size {
             256 => {
                 self.render_multi_cog_sized_with_ortho::<256>(cogs, req, ortho)
@@ -191,8 +206,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         cogs: &[Arc<OpenedCog>],
         req: TileDispatch<'_>,
         ortho: &crate::ortho::OrthoOptions,
-    ) -> Result<(Bytes, crate::plan::RenderPath), TilerError> {
-        use crate::plan::RenderPath;
+    ) -> Result<(Bytes, ExecutionReceipt), TilerError> {
         if cogs.is_empty() || cogs.len() > 16 {
             return Err(TilerError::BadRequest(format!(
                 "multi-COG compositing supports 1..=16 assets, got {}",
@@ -209,7 +223,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 .fetch_add(1, Ordering::Relaxed);
             return Ok((
                 empty_tile_bytes(N as u32, req.format, req.style.output_bands()),
-                RenderPath::FusedCpu,
+                ExecutionReceipt::synthesized_empty(),
             ));
         };
         validate_multi_cog_grid(cogs, ifd_idx)?;
@@ -228,7 +242,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 .fetch_add(1, Ordering::Relaxed);
             return Ok((
                 empty_tile_bytes(N as u32, req.format, req.style.output_bands()),
-                RenderPath::FusedCpu,
+                ExecutionReceipt::synthesized_empty(),
             ));
         };
         let grid_w = tx1 - tx0 + 1;
@@ -267,7 +281,6 @@ impl<S: CogBlockStore> TilerContext<S> {
             tile_pixel_size_m,
         )
         .await
-        .map(|(bytes, receipt)| (bytes, receipt.to_render_path()))
     }
 }
 
