@@ -825,3 +825,68 @@ async fn mosaic_partial_results_surface_failed_assets_and_disable_caching_2030()
         );
     }
 }
+
+#[tokio::test]
+async fn mosaic_selection_geotiff_preserves_uint8_dispersion() {
+    use cogzilla_tiler::SampleType::{Float64, Uint8};
+
+    let engine = Arc::new(TileEngine::new(1024 * 1024));
+    let bounds = [0., 0., 1., 1.];
+    let one = TempTestFile::write_geotiff("one", 4326, bounds, 1, Uint8, &[1.], 1, 1);
+    let two = TempTestFile::write_geotiff("two", 4326, bounds, 1, Uint8, &[2.], 1, 1);
+    let mosaic = temp_json(
+        &serde_json::json!({
+            "mosaicjson": "0.0.3", "minzoom": 0, "maxzoom": 12, "quadkey_zoom": 0,
+            "bounds": bounds, "tiles": {"": [one.url(), two.url()]}
+        })
+        .to_string(),
+    );
+    let feature = Bytes::from(
+        serde_json::json!({
+            "type": "Feature", "properties": {},
+            "geometry": {"type": "Polygon", "coordinates": [[[0,0],[1,0],[1,1],[0,1],[0,0]]]}
+        })
+        .to_string(),
+    );
+
+    // Both tiles lie entirely inside the same one-degree source pixel.
+    for route in [
+        "bbox/0,0,1,1/1x1",
+        "feature/1x1",
+        "tiles/WebMercatorQuad/9/256/255",
+        "tiles/WorldCRS84Quad/8/256/127",
+    ] {
+        let (method, body) = if route.starts_with("feature") {
+            (Method::POST, feature.clone())
+        } else {
+            (Method::GET, Bytes::new())
+        };
+        // Population sigma = 0.5 and Type-7 Q3 - Q1 = 1.75 - 1.25.
+        for (selection, kind, value) in [
+            ("stdev", Float64, 0.5),
+            ("iqr", Float64, 0.5),
+            ("first", Uint8, 1.),
+            ("mean", Uint8, 1.),
+            ("median", Uint8, 1.),
+            ("p75", Uint8, 1.),
+            ("count", Uint8, 2.),
+        ] {
+            let uri = format!(
+                "/mosaicjson/{route}.tif?url={}&pixel_selection={selection}&return_mask=false",
+                mosaic.url()
+            );
+            let (status, _, bytes) = send_req(&engine, method.clone(), &uri, body.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{uri} {bytes:?}");
+            let tif = cogzilla_tiff::parse_cog(&bytes).unwrap();
+            let ifd = tif.full_res();
+            assert_eq!(ifd.sample_type, kind, "{uri}");
+            let pixels = &bytes[ifd.tile_offsets[0] as usize..];
+            let actual = if kind == Float64 {
+                f64::from_le_bytes(pixels[..8].try_into().unwrap())
+            } else {
+                f64::from(pixels[0])
+            };
+            assert_eq!(actual, value, "{uri}");
+        }
+    }
+}

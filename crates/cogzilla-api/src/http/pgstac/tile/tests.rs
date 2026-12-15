@@ -659,3 +659,102 @@ fn checked_tile_side_respects_max_tilesize() {
         StatusCode::BAD_REQUEST
     );
 }
+
+#[tokio::test]
+async fn mosaic_selection_geotiff_pgstac_dispersion() {
+    use crate::http::pgstac::part::{PartImageSpec, part_image};
+    use crate::http::test_support::TempTestFile;
+    use cogzilla_pgstac::{MosaicItem, PgStacConfig, SearchRecord};
+    use cogzilla_tiler::pgstac_ops::PartSize;
+    use http_body_util::BodyExt;
+    use serde_json::json;
+
+    let engine = Arc::new(TileEngine::new(1 << 20));
+    let pg =
+        PgStac::new(PgStacConfig::from_connection_string("postgresql://localhost/test").unwrap())
+            .unwrap();
+    let search = SearchRecord {
+        hash: "dispersion".into(),
+        search: json!({}),
+        where_clause: None,
+        orderby: None,
+        lastused: None,
+        usecount: None,
+        metadata: json!({}),
+    };
+    let bbox = [0., 0., 1., 1.];
+    let files = [1., 2.].map(|v| {
+        TempTestFile::write_geotiff("spread", 4326, bbox, 1, SampleType::Uint8, &[v], 1, 1)
+    });
+    let items = Arc::new(
+        files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| MosaicItem {
+                id: i.to_string(),
+                collection: None,
+                bbox: None,
+                self_href: None,
+                assets: [("data".into(), json!({"href":f.url()}))].into(),
+            })
+            .collect(),
+    );
+    let source = MosaicSource::Registered(&search);
+    for method in ["stdev", "iqr"] {
+        let raw_query = format!("assets=data&pixel_selection={method}&return_mask=false");
+        let q = crate::http::query::parse_searches_request(&raw_query);
+        let ctx = Ctx {
+            engine: &engine,
+            host: "localhost",
+            forwarded_prefix: "",
+            path: "/searches/dispersion/tiles/WebMercatorQuad/9/256/255.tif",
+            raw_query: &raw_query,
+            query_pairs: &q.pairs,
+            if_none_match: None,
+            only: Some(&items),
+        };
+        let req = PgTileReq {
+            source,
+            scale: None,
+            ext: "tif",
+        };
+        let spec = PartImageSpec {
+            source,
+            geometry: &crate::pgstac_http::search_meta::bbox_polygon(bbox),
+            searched: None,
+            bbox,
+            mask: None,
+            size: PartSize::Query {
+                max_size: None,
+                width: Some(1),
+                height: Some(1),
+            },
+            ext: Some("tif"),
+        };
+        for resp in [
+            tile(
+                &ctx,
+                &pg,
+                TileCoord::new(9, 256, 255),
+                &req,
+                q.common.clone(),
+                &q.pairs,
+            )
+            .await,
+            part_image(&ctx, &pg, &spec, q.common, &q.pairs).await,
+        ] {
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(status, StatusCode::OK, "{method} {bytes:?}");
+            let tif = cogzilla_tiff::parse_cog(&bytes).unwrap();
+            let ifd = tif.full_res();
+            assert_eq!(ifd.sample_type, SampleType::Float64, "{method}");
+            let start = ifd.tile_offsets[0] as usize;
+            assert_eq!(
+                f64::from_le_bytes(bytes[start..start + 8].try_into().unwrap()),
+                0.5,
+                "{method}"
+            );
+        }
+    }
+}

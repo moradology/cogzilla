@@ -1,7 +1,7 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::mosaic::render_ops`].
 
 use crate::engine::TileEngine;
-use crate::http::format::{GEOTIFF_CONTENT_TYPE, geotiff_render_format, wants_u16_png};
+use crate::http::format::{GEOTIFF_CONTENT_TYPE, render_output_format, wants_u16_png};
 use crate::http::query::ParsedQuery;
 use cogzilla_tiler::ColorFormula;
 use cogzilla_tiler::OpenedCog;
@@ -160,6 +160,23 @@ pub(super) fn mosaic_look<'a>(
     }
 }
 
+pub(super) fn mosaic_render_format(
+    fmt: OutputFormat,
+    ct: &str,
+    pq: &ParsedQuery,
+    source: Option<&OpenedCog>,
+    bands: &cogzilla_tiler::RenderStyle,
+    sample_type: SampleType,
+) -> OutputFormat {
+    // Dispersion has its own dtype and no source palette. Painting a byte scene
+    // here would discard fractions before the final GeoTIFF retyping step.
+    if ct == GEOTIFF_CONTENT_TYPE && pq.pixel_selection.is_dispersion() {
+        render_output_format(fmt, ct, pq, None, bands, SampleType::Float64, true)
+    } else {
+        render_output_format(fmt, ct, pq, source, bands, sample_type, true)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare_mosaic_tile_format(
     engine: &TileEngine,
@@ -209,14 +226,13 @@ pub(super) async fn prepare_mosaic_tile_format(
     };
     let first_cog = first_cogs.first().map(Arc::as_ref);
     if raw {
-        treq.format = geotiff_render_format(
+        treq.format = mosaic_render_format(
             treq.format,
             content_type,
             pq,
             first_cog,
             &treq.style,
             sample_type,
-            true,
         );
     }
     if wants_u16_png(
