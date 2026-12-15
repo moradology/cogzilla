@@ -685,6 +685,13 @@ fn f32_npy_shape_valid_and_malformed_headers() {
     let npy_scalar = make_npy("{'descr': '<f4', 'fortran_order': False, 'shape': (), }\n");
     assert_eq!(f32_npy_shape(&npy_scalar), Some((vec![], npy_scalar.len())));
 
+    for shape in ["2,,3", ",", "2, ,3", "4,,", ",4"] {
+        let header = format!("{{'descr': '<f4', 'fortran_order': False, 'shape': ({shape})}}");
+        assert!(parse_npy_header(&make_npy(&header)).is_none(), "{shape}");
+    }
+    let spaced = make_npy("{'descr' :'<f4', 'fortran_order':False, 'shape' :  ( 2, 3, )}");
+    assert_eq!(f32_npy_shape(&spaced), Some((vec![2, 3], spaced.len())));
+
     // Malformed / rejected headers
     assert_eq!(f32_npy_shape(b"short"), None);
     assert_eq!(f32_npy_shape(b"\x93NUMPY\x02\x00\x00\x00"), None);
@@ -862,4 +869,37 @@ fn rescale_preserves_integer_endpoints() {
     ] {
         assert_eq!(values.map(|v| ramp.apply_u8(v)), [0; 6]);
     }
+}
+
+#[test]
+fn checked_boolean_environment_distinguishes_typos_from_absence() {
+    use env_parse::{env_bool_checked, env_truthy};
+    const KEY: &str = "COGZILLA_TEST_BOOL_CHECKED";
+    if std::env::var_os("COGZILLA_TEST_BOOL_CHILD").is_some() {
+        assert_eq!(env_bool_checked(KEY).unwrap(), None);
+        assert_eq!(
+            env_bool_checked("COGZILLA_TEST_BOOL_CHILD").unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            env_bool_checked("COGZILLA_TEST_BOOL_FALSE").unwrap(),
+            Some(false)
+        );
+        assert!(env_bool_checked("COGZILLA_TEST_BOOL_TYPO").is_err());
+        assert!(!env_truthy("COGZILLA_TEST_BOOL_TYPO"));
+        return;
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("checked_boolean_environment_distinguishes_typos_from_absence")
+        .env_remove(KEY)
+        .env("COGZILLA_TEST_BOOL_CHILD", " Yes ")
+        .env("COGZILLA_TEST_BOOL_FALSE", "off")
+        .env("COGZILLA_TEST_BOOL_TYPO", "treu")
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stdout)
+    );
 }

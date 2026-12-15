@@ -10,8 +10,9 @@
 //! Everything exported by `pure-proj` (CRS resolution, WKT/PROJJSON, closed-form projections,
 //! geodesics, Helmert/grid datum shifts, RPC and GCP sensor models, Web Mercator tile math) is
 //! re-exported here unchanged, so downstream crates keep a single `cogzilla_proj::` vocabulary.
-//! Shared raster vocabulary types (`Affine2D`, `Bounds`, `Crs`, `GeoKeys`, `GcpPoly`, ...) are
-//! the same nominal types as in `cogzilla-raster`, which re-exports them from `pure-proj`.
+//! Shared types such as `Affine2D`, `Bounds`, `GeoKeys` and `GcpPoly` are also available in
+//! `cogzilla-raster`. That crate defines [`cogzilla_raster::Crs`], the input vocabulary
+//! that [`crs_model_from_crs`] resolves into a [`CrsModel`].
 //!
 //! # Where to Find Common Operations
 //!

@@ -20,7 +20,7 @@ cargo add cogzilla-catalog
 For a pure-Rust or `wasm32-unknown-unknown` build without native Tokio I/O or C codecs:
 
 ```sh
-cargo add cogzilla-catalog --no-default-features --features parquet,brotli
+cargo add cogzilla-catalog --no-default-features --features browser-parquet,brotli
 ```
 
 Requires Rust **1.88+**.
@@ -32,16 +32,18 @@ use cogzilla_catalog::{
     InMemoryCatalog, SampleGrid, SceneCatalog, SceneEntry,
 };
 
-let catalog = InMemoryCatalog::new(vec![
-    SceneEntry { uri: "s3://bucket/a.tif".into(), bbox_3857: [0.0, 0.0, 100.0, 100.0], priority: 1 },
-    SceneEntry { uri: "s3://bucket/b.tif".into(), bbox_3857: [50.0, 50.0, 150.0, 150.0], priority: 2 },
-]);
-let hits = catalog.query_bbox_3857(60.0, 60.0, 80.0, 80.0);
-assert_eq!(hits, vec!["s3://bucket/b.tif", "s3://bucket/a.tif"]);
+fn main() {
+    let catalog = InMemoryCatalog::new(vec![
+        SceneEntry { uri: "s3://bucket/a.tif".into(), bbox_3857: [0.0, 0.0, 100.0, 100.0], priority: 1 },
+        SceneEntry { uri: "s3://bucket/b.tif".into(), bbox_3857: [50.0, 50.0, 150.0, 150.0], priority: 2 },
+    ]);
+    let hits = catalog.query_bbox_3857(60.0, 60.0, 80.0, 80.0);
+    assert_eq!(hits, vec!["s3://bucket/b.tif", "s3://bucket/a.tif"]);
 
-let grid = SampleGrid::for_image(256, 256, true).unwrap();
-assert_eq!(grid.cols, 256 * 5);
-assert_eq!(grid.rows, 256 * 5);
+    let grid = SampleGrid::for_image(256, 256, true).unwrap();
+    assert_eq!(grid.cols, 256 * 5);
+    assert_eq!(grid.rows, 256 * 5);
+}
 ```
 
 ## GeoParquet filter semantics
@@ -59,7 +61,9 @@ For a repeated leaf such as `"scores.list.element"`, a scene matches if the comp
 - `parquet` — enables Parquet row-group pruning and the native `GeoparquetCatalog` backend.
 - `c-codecs` — enables C-accelerated Deflate/Zstd codecs via `cogzilla-codec/c-codecs` (**requires a C compiler** on non-WASM targets).
 - `brotli` — enables Brotli in the codec layer and in Parqour when `parquet` is enabled.
-- `test-fixtures` — exposes helper fixtures for integration tests.
+- `zones` — enables the FlatGeobuf and GeoParquet zone readers with `cogzilla-zonal` and `parquet`.
+- `browser-parquet` — enables the GeoParquet catalog on `wasm32` with `parquet` and Tokio synchronization.
+- `test-util` and `test-fixtures` — enable `parquet` and expose `parquet_fixture` for integration tests.
 - Disable `native-io` and `c-codecs` for a pure-Rust / `wasm32` build.
 
 ## Pre-1.0 Compatibility

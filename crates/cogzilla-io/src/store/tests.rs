@@ -2792,3 +2792,40 @@ impl CogStore {
         &self.range_coalescer
     }
 }
+
+#[test]
+fn builder_env_defaults_and_warnings() {
+    // Keep environment changes isolated from concurrently running tests.
+    if std::env::var_os("COGZILLA_TEST_BUILDER_ENV").is_some() {
+        assert!(!CogStore::builder().build().range_coalescer.is_enabled());
+        assert_eq!(
+            crate::limiter::positive_env::<usize>("COGZILLA_MAX_UPSTREAM_ORIGINS"),
+            Some(42)
+        );
+        return;
+    }
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["builder_env_defaults_and_warnings", "--nocapture"])
+        .env("COGZILLA_TEST_BUILDER_ENV", "1")
+        .env_remove("COGZILLA_RANGE_COALESCE_MS")
+        .env("GDAL_HTTP_TIMEOUT", "30s")
+        .env("GDAL_HTTP_CONNECTTIMEOUT", "0")
+        .env("COGZILLA_MAX_UPSTREAM_FETCHES", "0")
+        .env("COGZILLA_MAX_UPSTREAM_ORIGINS", " 42 ")
+        .env("COGZILLA_UPSTREAM_PERMIT_TIMEOUT_SECS", "bad")
+        .env("COGZILLA_UPSTREAM_FETCH_DEADLINE_SECS", "-1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    for name in [
+        "GDAL_HTTP_TIMEOUT",
+        "GDAL_HTTP_CONNECTTIMEOUT",
+        "COGZILLA_MAX_UPSTREAM_FETCHES",
+        "COGZILLA_UPSTREAM_PERMIT_TIMEOUT_SECS",
+        "COGZILLA_UPSTREAM_FETCH_DEADLINE_SECS",
+    ] {
+        assert!(stderr.contains(&format!("warning: {name}=")), "{stderr}");
+    }
+    assert!(!stderr.contains("warning: COGZILLA_MAX_UPSTREAM_ORIGINS="));
+}

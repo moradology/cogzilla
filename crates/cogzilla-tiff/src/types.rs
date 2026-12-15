@@ -312,7 +312,9 @@ impl IfdMeta {
         if tx >= self.tiles_across || ty >= self.tiles_down || band >= self.samples_per_pixel {
             return Err(out_of_range());
         }
-        let idx = self.tile_index(tx, ty, band);
+        let idx = self
+            .checked_tile_index(tx, ty, band)
+            .ok_or_else(out_of_range)?;
         let count = *self.tile_byte_counts.get(idx).ok_or_else(out_of_range)?;
         let offset = *self.tile_offsets.get(idx).ok_or_else(out_of_range)?;
         if count == 0 {

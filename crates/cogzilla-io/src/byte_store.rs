@@ -16,6 +16,19 @@ use crate::backend::{
     CoalescedSpan, IoError, RangeResponse, RemoteValidator, TileByteReq, coalesce_ranges,
 };
 
+pub(crate) fn checked_range_end(offset: u64, len: u64) -> Result<u64, IoError> {
+    offset
+        .checked_add(len)
+        .ok_or_else(|| IoError::InvalidUri(format!("byte range {offset}+{len} overflows u64")))
+}
+
+pub(crate) fn validate_ranges(reqs: &[TileByteReq]) -> Result<(), IoError> {
+    for req in reqs {
+        checked_range_end(req.offset, u64::from(req.len))?;
+    }
+    Ok(())
+}
+
 /// Return the requested byte range, clamped to the end of the buffer.
 pub fn slice_bytes_range(bytes: &Bytes, offset: u64, len: u64) -> Bytes {
     let total = bytes.len() as u64;
@@ -200,7 +213,8 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
         None
     }
 
-    /// Fetch exact byte slice `[offset .. offset + len)` from `uri`.
+    /// Fetch `[offset .. offset + len)` from `uri`, clipping at EOF.
+    /// Implementations must return [`IoError::InvalidUri`] if the exclusive end overflows `u64`.
     ///
     /// Prefer [`ByteStore::get_byte_range`] with [`crate::ByteRange`] to avoid mixing up
     /// `(offset, len)` with half-open `[start, end)` bounds.
@@ -443,6 +457,7 @@ async fn fetch_coalesced_ranges<S: ByteStore>(
     concurrency: usize,
     validator: Option<RemoteValidator>,
 ) -> Result<Vec<Bytes>, IoError> {
+    validate_ranges(&indexed)?;
     let count = indexed.len();
     if count == 0 {
         return Ok(Vec::new());
@@ -697,6 +712,7 @@ impl ByteStore for MemoryByteStore {
         let store = self.clone();
         let uri_owned = uri.to_string();
         async move {
+            checked_range_end(offset, len)?;
             store.requests.fetch_add(1, Ordering::Relaxed);
             let obj = store.lookup_or_404(&uri_owned)?;
             let data = obj.bytes;
@@ -809,7 +825,7 @@ impl ByteStore for crate::backend::CogSource {
     ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
         let src = self.clone();
         async move {
-            src.fetch_range_with_meta(offset, offset.saturating_add(len), None)
+            src.fetch_range_with_meta(offset, checked_range_end(offset, len)?, None)
                 .await
         }
     }
@@ -824,7 +840,7 @@ impl ByteStore for crate::backend::CogSource {
         let src = self.clone();
         let val = validator.cloned();
         async move {
-            src.fetch_range_with_meta(offset, offset.saturating_add(len), val.as_ref())
+            src.fetch_range_with_meta(offset, checked_range_end(offset, len)?, val.as_ref())
                 .await
         }
     }
@@ -1395,11 +1411,7 @@ impl FetchByteStore {
                 total_size: None,
             });
         }
-        if offset.checked_add(len).is_none() {
-            return Err(IoError::Transport(format!(
-                "byte range overflow: offset={offset}, len={len}"
-            )));
-        }
+        let end = checked_range_end(offset, len)?;
         if let Some(local) = store.local.borrow().get(&uri_owned).cloned() {
             store.telemetry.borrow_mut().requests += 1;
             let total = local.len() as u64;
@@ -1414,7 +1426,7 @@ impl FetchByteStore {
         }
 
         let req_epoch = store.next_size_epoch();
-        let end_incl = offset.saturating_add(len).saturating_sub(1);
+        let end_incl = end - 1;
         let range_hdr = format!("bytes={offset}-{end_incl}");
         let redacted_url = crate::backend::redact_http_url(&uri_owned);
         let p = BrowserRangeFetch {

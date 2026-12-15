@@ -176,8 +176,8 @@ pub fn xml_escape(s: &str) -> String {
 /// URI paths and absolute filesystem paths); when `false`, leading `..` segments are preserved
 /// (appropriate for relative filesystem paths).
 pub fn normalize_path_segments(base_dir: &str, rel_path: &str, clamp_at_root: bool) -> String {
-    let mut stack: Vec<&str> = base_dir.split('/').filter(|s| !s.is_empty()).collect();
-    for seg in rel_path.split('/') {
+    let mut stack = Vec::new();
+    for seg in base_dir.split('/').chain(rel_path.split('/')) {
         match seg {
             "" | "." => {}
             ".." => {

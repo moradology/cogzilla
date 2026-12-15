@@ -173,13 +173,13 @@ const DEFAULT_BUILDER_CACHE_MB: usize = 256;
 /// - `raw_cache_mb`: half of `cache_mb` (compressed L1 raw-block cache)
 /// - `disk_cache`: disabled (`None`)
 /// - `allowlist`: loaded by [`crate::UrlAllowlist::from_env`]
-/// - `range_coalescing`: enabled (`true`)
+/// - `range_coalescing`: defer to `COGZILLA_RANGE_COALESCE_MS` (default 0 ms, off)
 pub struct CogStoreBuilder {
     cache_bytes: usize,
     raw_cache_bytes: Option<usize>,
     disk_cache: Option<Arc<DiskBlockCache>>,
     allowlist: Option<crate::allowlist::UrlAllowlist>,
-    range_coalescing: bool,
+    range_coalescing: Option<(Duration, Duration)>,
     custom_ca_pems: Vec<Vec<u8>>,
     upstream_limiter: Option<Arc<OriginLimiterPool>>,
     working_mem: Option<Arc<cogzilla_rt::WorkingMemoryBudget>>,
@@ -235,14 +235,14 @@ impl Default for CogStoreBuilder {
 }
 
 impl CogStoreBuilder {
-    /// Start a new builder with default settings (256 MiB decoded cache, range coalescing on).
+    /// Start a new builder with default settings (256 MiB decoded cache, environment-controlled coalescing).
     pub fn new() -> Self {
         Self {
             cache_bytes: DEFAULT_BUILDER_CACHE_MB * 1024 * 1024,
             raw_cache_bytes: None,
             disk_cache: None,
             allowlist: None,
-            range_coalescing: true,
+            range_coalescing: None,
             custom_ca_pems: Vec::new(),
             upstream_limiter: None,
             working_mem: None,
@@ -277,9 +277,29 @@ impl CogStoreBuilder {
         self
     }
 
-    /// Enable or disable cross-request remote range coalescing (default: `true`).
+    /// Override the environment for cross-request remote range coalescing. `true`
+    /// selects the server's adaptive 3 ms window (10 ms maximum), `false` disables it.
+    /// Without an override, `COGZILLA_RANGE_COALESCE_MS` defaults to 0 ms (off).
+    /// The last coalescing setter wins.
     pub fn range_coalescing(mut self, enabled: bool) -> Self {
-        self.range_coalescing = enabled;
+        use crate::coalescer::{DEFAULT_SERVER_COALESCE_MAX_MS, DEFAULT_SERVER_COALESCE_MS};
+        self.range_coalescing = Some(if enabled {
+            (
+                Duration::from_millis(DEFAULT_SERVER_COALESCE_MS),
+                Duration::from_millis(DEFAULT_SERVER_COALESCE_MAX_MS),
+            )
+        } else {
+            (Duration::ZERO, Duration::ZERO)
+        });
+        self
+    }
+
+    /// Override both adaptive window limits in milliseconds (capped at 60 seconds).
+    /// Zero disables coalescing. Sparse or low-latency origins can still bypass the wait.
+    /// Takes precedence over the environment and any earlier coalescing setter.
+    pub fn range_coalescing_ms(mut self, ms: u64) -> Self {
+        let window = Duration::from_millis(ms);
+        self.range_coalescing = Some((window, window));
         self
     }
 
@@ -355,8 +375,8 @@ impl CogStoreBuilder {
         if let Some(budget) = self.working_mem {
             store = store.with_working_mem(budget);
         }
-        if !self.range_coalescing {
-            store = store.without_range_coalescing();
+        if let Some((window, max_window)) = self.range_coalescing {
+            store = store.with_adaptive_range_coalescing(window, max_window);
         }
         for pem in self.custom_ca_pems {
             match store.clone().with_extra_ca_pem(&pem) {
@@ -399,18 +419,8 @@ impl CogStore {
 
 impl CogStore {
     pub fn new(cache_max_bytes: usize) -> Self {
-        let max_open_uris = match std::env::var("COGZILLA_MAX_OPEN_URIS") {
-            Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<usize>() {
-                Ok(n) if n > 0 => n,
-                _ => {
-                    eprintln!(
-                        "cogzilla-io: warning: COGZILLA_MAX_OPEN_URIS={raw:?} ignored (expected positive integer; using default {DEFAULT_MAX_OPEN_URIS})"
-                    );
-                    DEFAULT_MAX_OPEN_URIS
-                }
-            },
-            _ => DEFAULT_MAX_OPEN_URIS,
-        };
+        let max_open_uris =
+            crate::limiter::positive_env("COGZILLA_MAX_OPEN_URIS").unwrap_or(DEFAULT_MAX_OPEN_URIS);
         Self::with_limits(
             cache_max_bytes,
             max_open_uris,
@@ -489,13 +499,8 @@ impl CogStore {
     ) -> Self {
         // Without these a stalled S3 response would hang the tile request forever. The read timeout
         // is per read, not per response, so large range bodies are fine as long as bytes keep flowing.
-        let env_secs = |key: &str, default: u64| {
-            std::env::var(key)
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .filter(|&s| s > 0)
-                .unwrap_or(default)
-        };
+        let env_secs =
+            |key: &str, default: u64| crate::limiter::positive_env(key).unwrap_or(default);
         let connect_timeout = Duration::from_secs(env_secs("GDAL_HTTP_CONNECTTIMEOUT", 10));
         let read_timeout = Duration::from_secs(env_secs("GDAL_HTTP_TIMEOUT", 30));
         let allowlist = Arc::new(crate::allowlist::UrlAllowlist::from_env());

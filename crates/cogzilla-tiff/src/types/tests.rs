@@ -265,3 +265,15 @@ fn tile_byte_range_checked_handles_valid_sparse_and_overflow() {
     wasm_overflow_grid.tiles_down = 65_536;
     assert_eq!(wasm_overflow_grid.tile_byte_range_checked(0, 0, 1), None);
 }
+
+#[test]
+fn planar_tile_index_overflow_is_out_of_range() {
+    let mut ifd = sample_ifd(PlanarConfig::Planar, 3, vec![100], vec![20]);
+    ifd.tiles_across = u32::MAX;
+    ifd.tiles_down = u32::MAX;
+    assert_eq!(ifd.tile_byte_range(0, 0, 2), None);
+    assert!(matches!(
+        ifd.tile(0, 0, 2),
+        Err(TiffError::TileOutOfRange { .. })
+    ));
+}

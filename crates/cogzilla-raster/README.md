@@ -34,29 +34,31 @@ use cogzilla_raster::{
     Affine2D, BandData, SampleType, SampleValue, TileCoord, tile_bounds_3857,
 };
 
-let gt = [500_000.0, 10.0, 0.0, 4_500_000.0, 0.0, -10.0];
-let affine = Affine2D::from_gdal(gt);
-assert_eq!(affine.to_gdal(), gt);
-assert_eq!(affine.forward(0.5, 0.5), (500_005.0, 4_499_995.0));
-let inv = affine.invert().expect("non-singular transform");
-assert_eq!(inv.forward(500_005.0, 4_499_995.0), (0.5, 0.5));
+fn main() -> Result<(), cogzilla_raster::ParseEnumError> {
+    let gt = [500_000.0, 10.0, 0.0, 4_500_000.0, 0.0, -10.0];
+    let affine = Affine2D::from_gdal(gt);
+    assert_eq!(affine.to_gdal(), gt);
+    assert_eq!(affine.forward(0.5, 0.5), (500_005.0, 4_499_995.0));
+    let inv = affine.invert().expect("non-singular transform");
+    assert_eq!(inv.forward(500_005.0, 4_499_995.0), (0.5, 0.5));
 
-let dtype = SampleType::from_str("uint16")?;
-assert_eq!(dtype, SampleType::Uint16);
-assert_eq!(dtype.bytes_per_sample(), 2);
+    let dtype = SampleType::from_str("uint16")?;
+    assert_eq!(dtype, SampleType::Uint16);
+    assert_eq!(dtype.bytes_per_sample(), 2);
 
-let (min_x, min_y, max_x, max_y) = tile_bounds_3857(TileCoord { z: 0, x: 0, y: 0 });
-assert!(min_x < max_x && min_y < max_y);
+    let world = tile_bounds_3857(TileCoord::new(0, 0, 0));
+    assert!(world.min_x < world.max_x && world.min_y < world.max_y);
 
-let band = BandData::U16 {
-    data: vec![10, 0, 25].into_boxed_slice(),
-    nodata: Some(0),
-};
-let s0 = band.sample(0).expect("index 0 in bounds");
-assert_eq!(s0.value, SampleValue::U16(10));
-assert!(s0.valid);
-assert!(!band.sample(1).expect("index 1 in bounds").valid);
-# Ok::<(), cogzilla_raster::ParseEnumError>(())
+    let band = BandData::U16 {
+        data: vec![10, 0, 25].into_boxed_slice(),
+        nodata: Some(0),
+    };
+    let s0 = band.sample(0).expect("index 0 in bounds");
+    assert_eq!(s0.value, SampleValue::U16(10));
+    assert!(s0.valid);
+    assert!(!band.sample(1).expect("index 1 in bounds").valid);
+    Ok(())
+}
 ```
 
 ## Features & Toolchain Requirements

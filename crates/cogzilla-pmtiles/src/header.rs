@@ -78,9 +78,17 @@ impl Compression {
     }
 }
 
+fn parse_other(s: &str) -> Option<u8> {
+    let code = s.strip_prefix("other(")?.strip_suffix(')')?;
+    code.parse().ok()
+}
+
 impl std::fmt::Display for Compression {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
+        match self {
+            Self::Other(n) => write!(f, "other({n})"),
+            _ => f.write_str(self.as_str()),
+        }
     }
 }
 
@@ -94,8 +102,8 @@ impl std::str::FromStr for Compression {
             "gzip" => Ok(Self::Gzip),
             "brotli" => Ok(Self::Brotli),
             "zstd" => Ok(Self::Zstd),
-            _ => Err(format!(
-                "unknown PMTiles compression '{s}' (expected one of: unknown, none, gzip, brotli, zstd)"
+            other => parse_other(other).map(Self::from_u8).ok_or_else(|| format!(
+                "unknown PMTiles compression '{s}' (expected one of: unknown, none, gzip, brotli, zstd, other(n))"
             )),
         }
     }
@@ -175,7 +183,10 @@ impl TileType {
 
 impl std::fmt::Display for TileType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
+        match self {
+            Self::Other(n) => write!(f, "other({n})"),
+            _ => f.write_str(self.as_str()),
+        }
     }
 }
 
@@ -190,8 +201,8 @@ impl std::str::FromStr for TileType {
             "jpeg" | "jpg" => Ok(Self::Jpeg),
             "webp" => Ok(Self::Webp),
             "avif" => Ok(Self::Avif),
-            _ => Err(format!(
-                "unknown PMTiles tile type '{s}' (expected one of: unknown, mvt, png, jpeg, webp, avif)"
+            other => parse_other(other).map(Self::from_u8).ok_or_else(|| format!(
+                "unknown PMTiles tile type '{s}' (expected one of: unknown, mvt, png, jpeg, webp, avif, other(n))"
             )),
         }
     }
@@ -417,7 +428,7 @@ impl PmTilesHeader {
             [
                 (self.center_lon_e7 as f64) / 1e7,
                 (self.center_lat_e7 as f64) / 1e7,
-                self.center_zoom.clamp(self.min_zoom, self.max_zoom) as f64,
+                self.center_zoom.max(self.min_zoom).min(self.max_zoom) as f64,
             ]
         } else {
             let b = self.wgs84_bounds();

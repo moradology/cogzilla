@@ -91,6 +91,7 @@ fn encode_and_parse_contiguous_and_noncontiguous_directories() {
         Compression::None,
         Compression::Gzip,
         Compression::Brotli,
+        #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
         Compression::Zstd,
     ] {
         let encoded = encode_directory(&entries, comp).unwrap();
@@ -260,7 +261,11 @@ fn compression_helpers_enforce_size_caps_and_reject_corrupt_or_unsupported() {
 
     let payload = vec![b'A'; 128];
     for comp in [Compression::Gzip, Compression::Brotli, Compression::Zstd] {
-        let compressed = compress_pmtiles_bytes(&payload, comp).unwrap();
+        let compressed = if comp == Compression::Zstd {
+            zstd_raw_frame(&payload)
+        } else {
+            compress_pmtiles_bytes(&payload, comp).unwrap()
+        };
         assert!(matches!(
             decompress_pmtiles_bytes(&compressed, comp, 32),
             Err(PmTilesError::SizeCapExceeded { limit: 32, .. })
@@ -631,4 +636,21 @@ fn empty_root_and_sparse_tile_runs_are_missing() {
             length: 7
         }
     );
+}
+
+#[test]
+fn zstd_encoding_reflects_codec_availability() {
+    // Another workspace member can enable native encoding on cogzilla-codec.
+    let payload = b"hello";
+    let result = compress_pmtiles_bytes(payload, Compression::Zstd);
+    match cogzilla_codec::compress_zstd(payload, 3) {
+        Err(cogzilla_codec::CodecError::Unsupported(_)) => {
+            assert!(matches!(result, Err(PmTilesError::Compress(_))));
+        }
+        Ok(_) => assert_eq!(
+            decompress_pmtiles_bytes(&result.unwrap(), Compression::Zstd, payload.len()).unwrap(),
+            payload
+        ),
+        Err(err) => panic!("unexpected Zstd encoder failure: {err}"),
+    }
 }

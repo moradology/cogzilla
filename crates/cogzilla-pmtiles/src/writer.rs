@@ -75,7 +75,8 @@ impl PmTilesBuilder {
         self
     }
 
-    /// Set the root splitting threshold in bytes, clamped to `16..=16_257`.
+    /// Set the root byte limit, clamped to `16..=16_257`.
+    /// Writing fails if the root cannot fit even after splitting into leaves.
     pub fn with_max_root_bytes(mut self, max_root_bytes: usize) -> Self {
         self.max_root_bytes = max_root_bytes.clamp(16, MAX_ROOT_BYTES);
         self
@@ -259,6 +260,13 @@ impl ArchiveLayout {
             }
         };
 
+        if root_bytes.len() > self.max_root_bytes {
+            return Err(PmTilesError::InvalidDirectory(format!(
+                "root directory requires {} bytes, exceeding max_root_bytes={}",
+                root_bytes.len(),
+                self.max_root_bytes
+            )));
+        }
         let root_dir_offset = PMTILES_HEADER_LEN as u64;
         check_root_dir_span(root_dir_offset, root_bytes.len() as u64)?;
         let json_metadata_offset = root_dir_offset + root_bytes.len() as u64;
@@ -395,17 +403,15 @@ impl<W: Write, T: Read + Write + Seek> PmTilesStreamWriter<W, T> {
     /// Header WGS84 bounds `[min_lon, min_lat, max_lon, max_lat]`; defaults to the union of
     /// added tile extents.
     /// Longitudes are clamped to `[-180, 180]` and latitudes to `[-90, 90]`.
+    /// [`Self::finish`] rejects non-finite coordinates and bounds with non-positive
+    /// width or height after clamping.
     pub fn with_bounds(mut self, bounds: [f64; 4]) -> Self {
-        let [w, s, e, n] = bounds;
-        let (lon, lat) = (
-            |v: f64| v.clamp(-180.0, 180.0),
-            |v: f64| v.clamp(-90.0, 90.0),
-        );
-        self.bounds = Some([lon(w), lat(s), lon(e), lat(n)]);
+        self.bounds = Some(bounds);
         self
     }
 
-    /// Set the root splitting threshold in bytes, clamped to `16..=16_257`.
+    /// Set the root byte limit, clamped to `16..=16_257`.
+    /// Writing fails if the root cannot fit even after splitting into leaves.
     pub fn with_max_root_bytes(mut self, max_root_bytes: usize) -> Self {
         self.max_root_bytes = max_root_bytes.clamp(16, MAX_ROOT_BYTES);
         self
@@ -507,6 +513,20 @@ impl<W: Write, T: Read + Write + Seek> PmTilesStreamWriter<W, T> {
                 "cannot build an empty PMTiles archive with zero tiles".into(),
             ));
         };
+        let bounds = if let Some([w, s, e, n]) = self.bounds {
+            let lon = |v: f64| v.clamp(-180.0, 180.0);
+            let lat = |v: f64| v.clamp(-90.0, 90.0);
+            if ![w, s, e, n].into_iter().all(f64::is_finite) || lon(w) >= lon(e) || lat(s) >= lat(n)
+            {
+                return Err(PmTilesError::InvalidHeader(
+                    "bounds must be finite with west < east and south < north after clamping"
+                        .into(),
+                ));
+            }
+            [lon(w), lat(s), lon(e), lat(n)]
+        } else {
+            self.extent
+        };
         let layout = ArchiveLayout {
             internal_compression: self.internal_compression,
             tile_compression: self.tile_compression,
@@ -516,7 +536,7 @@ impl<W: Write, T: Read + Write + Seek> PmTilesStreamWriter<W, T> {
             tile_contents: self.contents,
             min_zoom,
             max_zoom,
-            bounds: self.bounds.unwrap_or(self.extent),
+            bounds,
         };
         let (header, dirs) = layout.encode(&self.entries, &self.metadata, self.spill_len)?;
         self.out.write_all(&dirs)?;

@@ -119,7 +119,7 @@ pub enum CompressionCodec {
     Deflate,
     /// RFC 1952 gzip stream.
     Gzip,
-    /// Zstandard frame (compression requires the `c-codecs` feature on non-`wasm32` targets).
+    /// Zstandard frame. Compression requires both `zstd` and `c-codecs` on a native target.
     Zstd,
     /// RFC 7932 Brotli stream.
     Brotli,

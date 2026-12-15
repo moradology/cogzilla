@@ -197,3 +197,27 @@ fn writers_never_panic_and_roundtrip_pixel_exact() {
         }
     }
 }
+
+#[test]
+fn strict_compression_and_staging_never_substitute_a_codec() {
+    let staged = write_geotiff(&spec(GeoTiffSample::U8), |out| {
+        out.extend_from_slice(&u8_pixels())
+    });
+    for compression in REQUESTS.into_iter().chain([Compression::Jpeg]) {
+        let options = opts(compression, true);
+        let result = crate::try_reencode_staged_geotiff_if_needed(staged.clone(), options);
+        if compression == expected_effective(compression) {
+            assert_eq!(options.require_compression().unwrap(), options);
+            let index = parse_cog(&result.unwrap()).unwrap();
+            assert_eq!(index.full_res().compression, compression);
+            assert!(!index.full_res().is_stripped);
+        } else {
+            assert!(
+                matches!(options.require_compression(), Err(TiffError::UnsupportedCompression(code)) if code == compression.tiff_code())
+            );
+            assert!(
+                matches!(result, Err(TiffError::UnsupportedCompression(code)) if code == compression.tiff_code())
+            );
+        }
+    }
+}

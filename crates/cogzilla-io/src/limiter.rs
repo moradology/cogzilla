@@ -116,30 +116,29 @@ pub const DEFAULT_UPSTREAM_PERMIT_TIMEOUT_SECS: u64 = 30;
 /// streaming.
 pub const DEFAULT_UPSTREAM_FETCH_DEADLINE_SECS: u64 = 60;
 
-fn parse_env_positive_usize(key: &str, default: usize) -> usize {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(default)
-}
-
-fn parse_env_positive_u64(key: &str) -> Option<u64> {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&n| n > 0)
+pub(crate) fn positive_env<T: std::str::FromStr + PartialOrd + Default>(key: &str) -> Option<T> {
+    let raw = std::env::var_os(key)?;
+    let value = raw
+        .to_str()
+        .and_then(|s| s.trim().parse::<T>().ok())
+        .filter(|n| *n > T::default());
+    if value.is_none() {
+        eprintln!(
+            "cogzilla-io: warning: {key}={raw:?} ignored (expected positive integer; using default)"
+        );
+    }
+    value
 }
 
 pub(crate) fn env_permit_timeout() -> Duration {
     Duration::from_secs(
-        parse_env_positive_u64("COGZILLA_UPSTREAM_PERMIT_TIMEOUT_SECS")
+        positive_env("COGZILLA_UPSTREAM_PERMIT_TIMEOUT_SECS")
             .unwrap_or(DEFAULT_UPSTREAM_PERMIT_TIMEOUT_SECS),
     )
 }
 
 pub(crate) fn env_fetch_deadline(read_timeout: Duration) -> Duration {
-    if let Some(secs) = parse_env_positive_u64("COGZILLA_UPSTREAM_FETCH_DEADLINE_SECS") {
+    if let Some(secs) = positive_env("COGZILLA_UPSTREAM_FETCH_DEADLINE_SECS") {
         return Duration::from_secs(secs);
     }
     Duration::from_secs(DEFAULT_UPSTREAM_FETCH_DEADLINE_SECS).max(read_timeout)
@@ -253,12 +252,9 @@ impl AimdLimiter {
 
     /// Read concurrency, permit timeout and fetch deadline settings from the environment.
     pub fn from_env() -> Self {
-        let max_limit = parse_env_positive_usize(
-            "COGZILLA_MAX_UPSTREAM_FETCHES",
-            DEFAULT_UPSTREAM_MAX_FETCHES,
-        );
-        let read_timeout =
-            Duration::from_secs(parse_env_positive_u64("GDAL_HTTP_TIMEOUT").unwrap_or(30));
+        let max_limit =
+            positive_env("COGZILLA_MAX_UPSTREAM_FETCHES").unwrap_or(DEFAULT_UPSTREAM_MAX_FETCHES);
+        let read_timeout = Duration::from_secs(positive_env("GDAL_HTTP_TIMEOUT").unwrap_or(30));
         Self::with_deadlines(
             DEFAULT_UPSTREAM_MIN_FETCHES.min(max_limit),
             max_limit,
@@ -615,16 +611,11 @@ impl OriginLimiterPool {
 
     /// Read per-origin concurrency limits, pool capacity and timeouts from the environment.
     pub fn from_env() -> Self {
-        let max_limit = parse_env_positive_usize(
-            "COGZILLA_MAX_UPSTREAM_FETCHES",
-            DEFAULT_UPSTREAM_MAX_FETCHES,
-        );
-        let max_origins = parse_env_positive_usize(
-            "COGZILLA_MAX_UPSTREAM_ORIGINS",
-            DEFAULT_UPSTREAM_MAX_ORIGINS,
-        );
-        let read_timeout =
-            Duration::from_secs(parse_env_positive_u64("GDAL_HTTP_TIMEOUT").unwrap_or(30));
+        let max_limit =
+            positive_env("COGZILLA_MAX_UPSTREAM_FETCHES").unwrap_or(DEFAULT_UPSTREAM_MAX_FETCHES);
+        let max_origins =
+            positive_env("COGZILLA_MAX_UPSTREAM_ORIGINS").unwrap_or(DEFAULT_UPSTREAM_MAX_ORIGINS);
+        let read_timeout = Duration::from_secs(positive_env("GDAL_HTTP_TIMEOUT").unwrap_or(30));
         Self::with_capacity(
             DEFAULT_UPSTREAM_MIN_FETCHES.min(max_limit),
             max_limit,

@@ -1386,3 +1386,36 @@ async fn adaptive_disjoint_arrivals_do_not_extend_and_full_span_flushes() {
     tokio::task::yield_now().await;
     assert_eq!(coalescer.pending_len(), 0);
 }
+
+#[test]
+fn builder_coalescing_sets_both_window_limits_and_last_setter_wins() {
+    let builder = crate::CogStore::builder();
+    let windows = |builder: crate::CogStoreBuilder| {
+        let store = builder.build();
+        let c = store.coalescer_for_test();
+        (c.window.as_millis(), c.max_window.as_millis())
+    };
+    assert_eq!(windows(builder.clone().range_coalescing(true)), (3, 10));
+    assert_eq!(
+        windows(
+            builder
+                .clone()
+                .range_coalescing(false)
+                .range_coalescing_ms(7)
+        ),
+        (7, 7)
+    );
+    assert_eq!(
+        windows(
+            builder
+                .clone()
+                .range_coalescing(true)
+                .range_coalescing_ms(0)
+        ),
+        (0, 0)
+    );
+    assert_eq!(
+        windows(builder.range_coalescing_ms(7).range_coalescing(false)),
+        (0, 0)
+    );
+}

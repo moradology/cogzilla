@@ -1432,3 +1432,52 @@ fn mosaicjson_half_open_bounds_preserve_submeter_overlaps() {
         ["/east.tif", "/south.tif"]
     );
 }
+
+#[test]
+fn json_priority_requires_a_signed_integer_or_null() {
+    use serde_json::json;
+    for priority in [
+        json!(5.0),
+        json!("5"),
+        json!(true),
+        json!({}),
+        json!([]),
+        json!(u64::MAX),
+        json!(null),
+        json!(-5),
+        json!(i64::MAX),
+    ] {
+        let scene = json!([{"url":"a.tif","bbox":[0,0,1,1],"priority":priority}]);
+        let mut feature = json!({"bbox":[0,0,1,1],"assets":{"data":{"href":"a.tif"}},
+            "properties":{"priority":priority}});
+        let stac = json!({"features":[feature]});
+        feature["properties"] = json!({});
+        feature["priority"] = priority.clone();
+        for input in [scene, stac, json!({"features":[feature]})] {
+            let result = InMemoryCatalog::from_json_value(&input);
+            if priority.is_null() || priority.is_i64() {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result,Err(crate::CatalogError::InvalidJson(msg)) if msg.contains("priority")),
+                    "{input}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn stac_priority_prefers_properties_then_feature_then_datetime() {
+    let json = serde_json::json!({"features": [
+        {"bbox":[0,0,1,1], "properties":{"priority":null,"datetime":"1970-01-01T00:00:00Z"}, "assets":{"data":{"href":"dated.tif"}}},
+        {"bbox":[0,0,1,1], "priority":5, "properties":{"priority":null}, "assets":{"data":{"href":"feature.tif"}}},
+        {"bbox":[0,0,1,1], "priority":-1, "properties":{"priority":10}, "assets":{"data":{"href":"properties.tif"}}},
+        {"bbox":[0,0,1,1], "assets":{"data":{"href":"undated.tif"}}}
+    ]});
+    let catalog = InMemoryCatalog::from_json_value(&json).unwrap();
+    assert_eq!(
+        catalog.query_bbox_3857(10., 10., 20., 20.),
+        ["properties.tif", "feature.tif", "dated.tif", "undated.tif"]
+    );
+}

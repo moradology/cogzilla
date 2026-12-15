@@ -1449,3 +1449,14 @@ fn partition_element_counts_cannot_overrule_a_nonnull_range() {
         }
     }
 }
+
+#[test]
+fn only_infer_json_when_filter_language_is_absent() {
+    let json = r#"  {"op":"=","args":[{"property":"id"},5]}"#;
+    let inferred = Cql2Filter::parse(json, None).unwrap();
+    let explicit = Cql2Filter::parse(json, Some("cql2-json")).unwrap();
+    assert_eq!(inferred.canonical_json(), explicit.canonical_json());
+    assert!(Cql2Filter::parse(json, Some("cql2-text")).is_err());
+    assert!(Cql2Filter::parse("id = 5", Some("cql2-json")).is_err());
+    assert!(Cql2Filter::parse("id = 5", Some("cql2-text")).is_ok());
+}

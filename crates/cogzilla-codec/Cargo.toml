@@ -12,7 +12,7 @@ categories = ["compression", "encoding", "multimedia::images", "science::geo"]
 
 [package.metadata.docs.rs]
 no-default-features = true
-features = ["all-pure"]
+features = ["all-pure", "jxl-encode"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]

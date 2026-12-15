@@ -492,3 +492,33 @@ fn archive_above_directory_entry_limit_splits_into_leaves() {
     }
     assert_eq!(seen, entries.len());
 }
+
+#[test]
+fn gzip_root_cannot_fit_in_sixteen_bytes() {
+    let mut builder = PmTilesBuilder::new(TileType::Png).with_max_root_bytes(16);
+    builder.add_tile(0, 0, 0, vec![1]).unwrap();
+    builder.add_tile(1, 0, 0, vec![2]).unwrap();
+    assert!(
+        matches!(builder.build(), Err(PmTilesError::InvalidDirectory(msg)) if msg.contains("max_root_bytes=16"))
+    );
+}
+
+#[test]
+fn stream_bounds_are_checked_before_output() {
+    for bounds in [
+        [f64::NAN, 0., 1., 1.],
+        [0., 0., 1., f64::INFINITY],
+        [1., 0., 0., 1.],
+        [0., 1., 1., 0.],
+        [0., 0., 0., 1.],
+        [181., 0., 182., 1.],
+    ] {
+        let mut out = Vec::new();
+        let mut w =
+            PmTilesStreamWriter::new(&mut out, std::io::Cursor::new(Vec::new()), TileType::Png)
+                .with_bounds(bounds);
+        w.add_tile(0, &[1]).unwrap();
+        assert!(matches!(w.finish(), Err(PmTilesError::InvalidHeader(_))));
+        assert!(out.is_empty());
+    }
+}

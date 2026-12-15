@@ -354,6 +354,24 @@ async fn assert_byte_store_conformance<S: ByteStore>(
         "zero-length get_range must return empty bytes"
     );
 
+    assert!(matches!(
+        store.get_range(uri, u64::MAX, 1).await,
+        Err(IoError::InvalidUri(_))
+    ));
+    assert!(matches!(
+        store.get_range_validated(uri, u64::MAX - 1, 2, None).await,
+        Err(IoError::InvalidUri(_))
+    ));
+    let overflow = TileByteReq {
+        slot: 0,
+        offset: u64::MAX,
+        len: 1,
+    };
+    assert!(matches!(
+        store.get_ranges(uri, &[overflow], 1).await,
+        Err(IoError::InvalidUri(_))
+    ));
+
     // 4. get_suffix (when supported by backend)
     if let Some(suf) = store.get_suffix(uri, 24).await.unwrap() {
         assert_eq!(suf.total_size, Some(total));
@@ -468,6 +486,20 @@ async fn byte_store_conformance_cog_store_local_file() {
     let _ = std::fs::remove_file(&missing_path);
     std::fs::write(&tmp_path, &payload).unwrap();
 
+    let src = crate::backend::CogSource::open_local(&tmp_path).unwrap();
+    assert!(src.get_range("", u64::MAX, 1).await.is_err());
+    assert!(
+        src.get_range_validated("", u64::MAX, 1, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        src.get_range("", u64::MAX - 1, 1)
+            .await
+            .unwrap()
+            .bytes
+            .is_empty()
+    );
     assert_byte_store_conformance(
         &store1,
         tmp_path.to_str().unwrap(),

@@ -29,6 +29,7 @@ fn builder_and_reader_roundtrip_across_compressions_runs_and_leaf_dirs() {
         Compression::None,
         Compression::Gzip,
         Compression::Brotli,
+        #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
         Compression::Zstd,
     ] {
         let mut b = PmTilesBuilder::new(TileType::Png)

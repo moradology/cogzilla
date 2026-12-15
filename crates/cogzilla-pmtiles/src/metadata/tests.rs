@@ -2,6 +2,16 @@ use super::*;
 use crate::directory::compress_pmtiles_bytes;
 
 #[test]
+fn mvt_wire_code_requires_vector_layers_even_for_other_variant() {
+    let tile_type = TileType::Other(1);
+    assert!(matches!(
+        validate_archive_metadata(&serde_json::json!({}), tile_type),
+        Err(PmTilesError::InvalidMetadata(_))
+    ));
+    validate_archive_metadata(&serde_json::json!({"vector_layers": []}), tile_type).unwrap();
+}
+
+#[test]
 fn empty_and_whitespace_metadata_returns_empty_object() {
     let from_empty = PmTilesMetadata::from_compressed(&[], Compression::Gzip).unwrap();
     assert_eq!(from_empty.raw, Value::Object(serde_json::Map::new()));
@@ -75,6 +85,7 @@ fn from_compressed_roundtrips_and_rejects_invalid_json_or_non_object() {
         Compression::None,
         Compression::Gzip,
         Compression::Brotli,
+        #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
         Compression::Zstd,
     ] {
         let compressed = compress_pmtiles_bytes(payload, comp).unwrap();
@@ -139,4 +150,17 @@ fn rejects_malformed_or_wrong_arity_bounds_and_center_without_shifting() {
     let valid = serde_json::json!({ "center": "10.5, 45.2, 7" });
     let meta = PmTilesMetadata::from_json_bytes(&serde_json::to_vec(&valid).unwrap()).unwrap();
     assert_eq!(meta.center, Some([10.5, 45.2, 7.0]));
+}
+
+#[test]
+fn first_recognized_terrain_encoding_wins() {
+    for (primary, expected) in [
+        ("custom", TerrainEncoding::Terrarium),
+        ("mapbox", TerrainEncoding::TerrainRgb),
+    ] {
+        let raw = format!(r#"  {{"encoding":"{primary}","terrain_encoding":"terrarium"}}"#);
+        let meta = PmTilesMetadata::from_json_bytes(raw.as_bytes()).unwrap();
+        assert_eq!(meta.encoding.as_deref(), Some(primary));
+        assert_eq!(meta.terrain_encoding, Some(expected));
+    }
 }

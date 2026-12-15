@@ -90,6 +90,8 @@ pub trait CrsZoomExt {
     /// Estimate TiTiler-compatible `(minzoom, maxzoom)` in `WebMercatorQuad` for a raster,
     /// matching `rio-tiler`'s `SpatialMixin` (`GDALSuggestedWarpOutput2` diagonal resolution,
     /// `get_maximum_overview_level(..., minsize=256)`, and `morecantile.zoom_for_res("auto")`).
+    /// A zero width or height is treated as one pixel. `overview_factor` is retained
+    /// for compatibility and ignored. Overview levels follow the warped dimensions.
     fn web_mercator_zoom_range(
         &self,
         pixel_to_crs: &Affine2D,
@@ -101,6 +103,8 @@ pub trait CrsZoomExt {
     /// Estimate TiTiler-compatible `(minzoom, maxzoom)` for OGC `WorldCRS84Quad`
     /// (`cellSize(z=0) = 180° / 256 = 0.703125°`, `maxzoom = 23`), matching `rio-tiler`
     /// and `morecantile.zoom_for_res("auto")` while guarding polar `1/cos(lat)` singularities.
+    /// A zero width or height is treated as one pixel. `overview_factor` is retained
+    /// for compatibility and ignored. Overview levels follow the warped dimensions.
     fn world_crs84_zoom_range(
         &self,
         pixel_to_crs: &Affine2D,
@@ -344,6 +348,7 @@ impl MercatorResolution {
 }
 
 /// TiTiler-compatible TMS zoom-range estimation for [`RpcModel`].
+/// A zero width or height is treated as one pixel in both estimates.
 pub trait RpcZoomExt {
     /// Estimate TiTiler-compatible `(minzoom, maxzoom)` in `WebMercatorQuad` for this RPC dataset.
     fn web_mercator_zoom_range(&self, width: u32, height: u32, height_m: f64) -> (u8, u8);
