@@ -222,6 +222,175 @@ mod async_tests {
         assert_eq!(ok.bounds_wgs84, [0.0, 1.0, 2.0, 3.0]);
     }
 
+    #[tokio::test]
+    async fn stac_multiband_layout_and_selection() {
+        let bounds = [10., 20., 11., 21.];
+        let store = MemoryByteStore::new();
+        for (name, values) in [("pair", &[7., 11.][..]), ("red", &[17.]), ("nir", &[23.])] {
+            store.insert(
+                format!("mem://bands/{name}.tif"),
+                make_cog_f32(4, 4, bounds, values),
+            );
+        }
+        let uri = "mem://bands/item.json";
+        let item = serde_json::json!({
+            "type": "Feature", "id": "bands", "bbox": bounds,
+            "assets": {
+                "pair": {"href": "./pair.tif"},
+                "red": {"href": "./red.tif"},
+                "nir": {"href": "./nir.tif"}
+            }
+        });
+        store.insert(uri, item.to_string().into_bytes());
+        let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
+        let grid = GeoBox::from_bbox(bounds, CrsModel::WGS84, 4, 4).unwrap();
+        for (assets, names, expected) in [
+            (vec!["pair"], vec!["pair_b1", "pair_b2"], vec![7., 11.]),
+            (vec!["nir", "red"], vec!["nir", "red"], vec![23., 17.]),
+            (
+                vec!["pair", "red"],
+                vec!["pair_b1", "pair_b2", "red"],
+                vec![7., 11., 17.],
+            ),
+        ] {
+            let requested: Vec<String> = assets.into_iter().map(String::from).collect();
+            let reader = StacReader::open(ctx.clone(), uri, &requested, None, None)
+                .await
+                .unwrap();
+            for info in [reader.info(), reader.try_info().unwrap()] {
+                assert_eq!(usize::from(info.band_count), expected.len());
+                assert_eq!(info.band_descriptions, names);
+            }
+            let pt = reader
+                .point(10.5, 20.5, &PointOpts::default())
+                .await
+                .unwrap();
+            assert_eq!(pt.band_names, names);
+            assert_eq!(
+                pt.values,
+                expected.iter().copied().map(Some).collect::<Vec<_>>()
+            );
+            let buf = reader.read(&grid, &ReadOpts::default()).await.unwrap();
+            assert_eq!(buf.band_meta().len(), expected.len());
+            for (i, v) in expected.iter().enumerate() {
+                assert_eq!(f64::from(buf.band_to_f32(i).unwrap()[0]), *v);
+            }
+            let selected = reader
+                .read(
+                    &grid,
+                    &ReadOpts {
+                        bands: BandSelection::Indices(vec![2]),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(selected.bands(), 1);
+            assert_eq!(f64::from(selected.band_to_f32(0).unwrap()[0]), expected[1]);
+
+            if expected.len() == 3 {
+                let rgb = reader
+                    .render(&grid, &RenderPlan::rgb([1, 2, 3]))
+                    .await
+                    .unwrap();
+                assert!(!rgb.bytes.is_empty());
+            }
+            let plan = RenderPlan::single_band(2)
+                .with_format(TilerOutputFormat::Raster(OutputFormat::RawF32))
+                .with_return_mask(false);
+            let rendered = reader.render(&grid, &plan).await.unwrap();
+            let values: Vec<_> = rendered
+                .bytes
+                .chunks_exact(4)
+                .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+                .collect();
+            assert_eq!(values, selected.band_to_f32(0).unwrap());
+        }
+        for (names, expr, value) in [
+            (vec!["pair".into()], "pair_b2 - pair_b1", 4.),
+            (vec!["pair".into(), "red".into()], "red - pair", 10.),
+            (vec!["pair".into(), "red".into()], "b3 - b2", 6.),
+            (vec![], "pair_b2 + red", 28.),
+        ] {
+            let reader = StacReader::open(ctx.clone(), uri, &names, Some(expr), None)
+                .await
+                .unwrap();
+            assert_eq!(
+                reader
+                    .point(10.5, 20.5, &PointOpts::default())
+                    .await
+                    .unwrap()
+                    .values,
+                [Some(value)]
+            );
+            assert_eq!(
+                reader
+                    .read(&grid, &ReadOpts::default())
+                    .await
+                    .unwrap()
+                    .band_to_f32(0)
+                    .unwrap()[0],
+                value as f32
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stac_multiband_explicit_slot_keeps_source_metadata() {
+        let bounds = [10., 20., 11., 21.];
+        let store = MemoryByteStore::new();
+        store.insert(
+            "mem://meta/pair.tif",
+            cogzilla_tiff::fixture::GeoTiffBuilder::new(4, 4)
+                .bounds(bounds)
+                .nodata(Some(255.))
+                .gdal_metadata(
+                    r#"<GDALMetadata>
+                <Item name="SCALE" role="scale" sample="1">0.5</Item>
+                <Item name="OFFSET" role="offset" sample="1">10</Item>
+                <Item name="DESCRIPTION" role="description" sample="1">Infrared</Item>
+            </GDALMetadata>"#,
+                )
+                .build_raw_ifd(2, 8, 1, &[7, 11].repeat(16)),
+        );
+        let uri = "mem://meta/item.json";
+        let item = serde_json::json!({
+            "type": "Feature", "id": "meta", "bbox": bounds,
+            "assets": {"pair": {"href": "./pair.tif"}}
+        });
+        store.insert(uri, item.to_string().into_bytes());
+        let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
+        let item = load_stac_item(&ctx, uri).await.unwrap();
+        let reader = StacReader::from_item_with_opts(
+            ctx,
+            item,
+            &["pair".into()],
+            Some(vec![2]),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reader.info().band_count, 1);
+        let pt = reader
+            .point(10.5, 20.5, &PointOpts::default())
+            .await
+            .unwrap();
+        assert_eq!(pt.values, [Some(11.)]);
+        assert_eq!(pt.band_names, ["pair"]);
+        let grid = GeoBox::from_bbox(bounds, CrsModel::WGS84, 4, 4).unwrap();
+        let buf = reader.read(&grid, &ReadOpts::default()).await.unwrap();
+        assert_eq!(buf.bands(), 1);
+        assert_eq!(buf.band_to_f32(0).unwrap()[0], 11.);
+        let meta = &buf.band_meta()[0];
+        assert_eq!(meta.name, "pair");
+        assert_eq!(meta.source_sample_type, SampleType::Uint8);
+        assert_eq!(
+            (meta.scale, meta.offset, meta.nodata),
+            (0.5, 10., Some(255.))
+        );
+        assert_eq!(meta.description.as_deref(), Some("Infrared"));
+    }
+
     #[cfg(feature = "zonal")]
     #[tokio::test]
     async fn stac_reader_single_cog_read_render_point_and_stats() {
@@ -261,8 +430,8 @@ mod async_tests {
         let info = reader.info();
         let try_info = reader.try_info().unwrap();
         assert_eq!(info.bounds_wgs84, try_info.bounds_wgs84);
-        assert_eq!(info.band_count, 1);
-        assert_eq!(info.band_descriptions, vec!["spectral"]);
+        assert_eq!(info.band_count, 2);
+        assert_eq!(info.band_descriptions, ["spectral_b1", "spectral_b2"]);
 
         let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 8, 8).unwrap();
         let buf = reader.read(&geobox, &ReadOpts::default()).await.unwrap();
@@ -288,12 +457,12 @@ mod async_tests {
         assert_eq!(png.content_type, "image/png");
         assert!(png.bytes.starts_with(b"\x89PNG"));
 
-        // point() returns first band (slot default 1), while point_per_asset() preserves all bands.
         let pt = reader
             .point(10.5, 20.5, &PointOpts::default())
             .await
             .unwrap();
-        assert_eq!(pt.band_names, vec!["spectral"]);
+        assert_eq!(pt.band_names, info.band_descriptions);
+        assert_eq!(pt.values, [Some(42.), Some(84.)]);
         assert!((pt.values[0].unwrap() - 42.0).abs() < 1e-3);
 
         let per_asset = reader

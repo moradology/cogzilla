@@ -188,30 +188,31 @@ impl<S: CogBlockStore> CogReader<S> {
     }
 
     fn build_band_meta(&self, indices_1based: &[u16]) -> Vec<BandMeta> {
-        let full = self.cog.index.full_res();
         indices_1based
             .iter()
-            .map(|&b1| {
-                let idx = usize::from(b1.saturating_sub(1));
-                let desc = self
-                    .cog
-                    .index
-                    .band_descriptions
-                    .get(idx)
-                    .filter(|s| !s.is_empty())
-                    .cloned();
-                BandMeta {
-                    name: desc.clone().unwrap_or_else(|| format!("b{b1}")),
-                    source_sample_type: full.sample_type,
-                    nodata: self.cog.index.nodata.map(f64::from),
-                    scale: self.cog.index.scales_f64.get(idx).copied().unwrap_or(1.0),
-                    offset: self.cog.index.offsets_f64.get(idx).copied().unwrap_or(0.0),
-                    description: desc,
-                    wavelength: None,
-                    colorinterp: None,
-                }
-            })
+            .map(|&b| cog_band_meta(&self.cog, b))
             .collect()
+    }
+}
+
+pub(crate) fn cog_band_meta(cog: &OpenedCog, b1: u16) -> BandMeta {
+    let full = cog.index.full_res();
+    let idx = usize::from(b1.saturating_sub(1));
+    let desc = cog
+        .index
+        .band_descriptions
+        .get(idx)
+        .filter(|s| !s.is_empty())
+        .cloned();
+    BandMeta {
+        name: desc.clone().unwrap_or_else(|| format!("b{b1}")),
+        source_sample_type: full.sample_type,
+        nodata: cog.index.nodata.map(f64::from),
+        scale: cog.index.scales_f64.get(idx).copied().unwrap_or(1.0),
+        offset: cog.index.offsets_f64.get(idx).copied().unwrap_or(0.0),
+        description: desc,
+        wavelength: None,
+        colorinterp: None,
     }
 }
 
