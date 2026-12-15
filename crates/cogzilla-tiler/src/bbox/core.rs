@@ -673,7 +673,11 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
             target_ry,
             poly_mask,
             resample,
-            halo_out_px: bands.halo_out_px(),
+            // HPM's box low-pass reads PAN `hpm_halo()` px past every edge; fetch those blocks.
+            halo_out_px: match bands {
+                RenderStyle::Pansharpen { params, .. } => params.hpm_halo(),
+                other => other.halo_out_px(),
+            },
             ortho,
             rpc_ctx,
         },

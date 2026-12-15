@@ -1,7 +1,7 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::mosaic::render_ops`].
 
 use crate::engine::TileEngine;
-use crate::http::format::{GEOTIFF_CONTENT_TYPE, geotiff_render_format, wants_u16_png};
+use crate::http::format::{GEOTIFF_CONTENT_TYPE, render_output_format, wants_u16_png};
 use crate::http::query::ParsedQuery;
 use cogzilla_tiler::ColorFormula;
 use cogzilla_tiler::OpenedCog;
@@ -13,7 +13,7 @@ use cogzilla_tiler::mosaic::render_ops::{
 use cogzilla_tiler::output::select::u16_png_render_format;
 use cogzilla_tiler::plan::tile::ResolvedTileRequest;
 use cogzilla_tiler::stac::tile_helpers::names_in_expression;
-use cogzilla_tiler::{OutputFormat, Selection};
+use cogzilla_tiler::{OutputFormat, RenderStyle, Selection};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -160,6 +160,36 @@ pub(super) fn mosaic_look<'a>(
     }
 }
 
+/// Keep unstyled dispersion values numeric until the mosaic array pass writes
+/// Float64. Painting a uint8 source first would discard the fractional part.
+pub(super) fn mosaic_render_format(
+    fmt: OutputFormat,
+    ct: &str,
+    pq: &ParsedQuery,
+    cog: Option<&OpenedCog>,
+    bands: &RenderStyle,
+    sample_type: SampleType,
+) -> OutputFormat {
+    let fmt = render_output_format(fmt, ct, pq, cog, bands, sample_type, true);
+    if ct == GEOTIFF_CONTENT_TYPE
+        && fmt == OutputFormat::RawRgba
+        && pq.pixel_selection.is_dispersion()
+        && pq.algorithm.is_none()
+        && !crate::http::array_type::shown(pq)
+        && matches!(
+            bands,
+            RenderStyle::SingleBand { .. }
+                | RenderStyle::Rgb { .. }
+                | RenderStyle::MultiBand { .. }
+                | RenderStyle::Pansharpen { .. }
+        )
+    {
+        cogzilla_tiler::output::select::masked_f32_render_format(cog, pq.return_mask)
+    } else {
+        fmt
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare_mosaic_tile_format(
     engine: &TileEngine,
@@ -209,14 +239,13 @@ pub(super) async fn prepare_mosaic_tile_format(
     };
     let first_cog = first_cogs.first().map(Arc::as_ref);
     if raw {
-        treq.format = geotiff_render_format(
+        treq.format = mosaic_render_format(
             treq.format,
             content_type,
             pq,
             first_cog,
             &treq.style,
             sample_type,
-            true,
         );
     }
     if wants_u16_png(

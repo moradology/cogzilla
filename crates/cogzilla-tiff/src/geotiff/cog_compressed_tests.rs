@@ -1006,7 +1006,7 @@ fn odd_overview_preserves_integer_precision_and_mask_footprint() {
     values[15 * 17 + 15] = u64::MAX;
     let source: Vec<_> = values.into_iter().flat_map(u64::to_le_bytes).collect();
     let spec = sizing_spec_2836((17, 17), 1, GeoTiffSample::U64, GeoTiffLayout::Chunky, None);
-    let plan = TiffValidityPlan::declared(&spec, false);
+    let plan = TiffValidityPlan::declared(&spec);
     let p = Downsample2xParams {
         src_w: 17,
         src_h: 17,
@@ -2394,7 +2394,7 @@ fn classic_size_estimate_bounds_real_writer_output_2836() {
                         let mask: Vec<u8> = (0..dims.0 * dims.1).map(|_| noise() & 1).collect();
                         let (pixel_size, corner) = spec.pixel_size_and_corner();
                         let file = try_write_geotiff_placed_with_options_and_mask(
-                            &TiffValidityPlan::declared(&spec, has_mask),
+                            &TiffValidityPlan::declared(&spec),
                             GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
                             options,
                             OverviewValidity::default(),
@@ -2507,7 +2507,10 @@ fn sentinel_neighbours_and_empty_footprints_3028() {
                 expected as i128
             );
             assert_eq!(plan.integer_output(None), sentinel as i128);
-            let masked = TiffValidityPlan::declared(&plan.spec, true);
+            let masked = TiffValidityPlan::declared(&GeoTiffSpec {
+                nodata: None,
+                ..plan.spec
+            });
             assert_eq!(
                 masked.integer_output(Some(sentinel as i128)),
                 sentinel as i128
@@ -2749,4 +2752,80 @@ fn fortran_npy_is_transposed_by_sample_before_mask_extraction_2960() {
         decode_mask_ifd_pixels(&file, ifd.mask_ifd.as_ref().unwrap()).unwrap(),
         [255, 0, 255, 0, 255, 0]
     );
+}
+
+#[test]
+fn gray_alpha_overview_avoids_declared_nodata() {
+    let spec = GeoTiffSpec {
+        extra_samples: &[2],
+        ..sizing_spec_2836(
+            (32, 32),
+            2,
+            GeoTiffSample::U8,
+            GeoTiffLayout::Chunky,
+            Some("7"),
+        )
+    };
+    let file = write_geotiff_with_options(&spec, sizing_options_2836(Some(16), true), |buf| {
+        buf.put_slice(&[6, 255, 8, 255].repeat(512));
+    });
+    let index = parse_cog(&file).unwrap();
+    assert_eq!(index.nodata_f64, Some(7.));
+    let overview = &index.ifds[1];
+    assert_eq!((overview.width, overview.height), (16, 16));
+    let (offset, len) = overview.tile_byte_range(0, 0, 0).unwrap();
+    let tile = cogzilla_codec::decode_tile_rows_exact(
+        &file[offset as usize..offset as usize + len as usize],
+        &overview.layout,
+        index.nodata_f64,
+        16,
+    )
+    .unwrap();
+    for px in 0..256 {
+        assert_eq!(tile.bands[0].data.get_f32(px), 8.);
+        assert_eq!(tile.bands[1].data.get_f32(px), 255.);
+    }
+}
+
+#[test]
+fn forced_bigtiff_aligns_ifds_and_out_of_line_values() {
+    for (size, tiled) in [(1, false), (32, true)] {
+        let spec = sizing_spec_2836(
+            (size, size),
+            1,
+            GeoTiffSample::F32,
+            GeoTiffLayout::Chunky,
+            Some("-12345.25"),
+        );
+        let options = GeoTiffWriteOptions {
+            bigtiff: BigTiffMode::Force,
+            ..sizing_options_2836(tiled.then_some(16), tiled)
+        };
+        let file =
+            write_geotiff_with_options(&spec, options, |buf| buf.put_bytes(0, spec.pixel_bytes()));
+        assert_eq!(&file[..4], b"II+\0");
+        let word = |at: usize| u64::from_le_bytes(file[at..at + 8].try_into().unwrap()) as usize;
+        let mut next = word(8);
+        let mut count = 0;
+        while next != 0 {
+            assert_eq!(next % 8, 0);
+            let end = next + 8 + 20 * word(next);
+            for entry in (next + 8..end).step_by(20) {
+                let ty = u16::from_le_bytes(file[entry + 2..entry + 4].try_into().unwrap());
+                let width = match ty {
+                    TYPE_ASCII => 1,
+                    TYPE_SHORT => 2,
+                    TYPE_LONG => 4,
+                    TYPE_LONG8 | TYPE_DOUBLE => 8,
+                    _ => panic!("unexpected tag type {ty}"),
+                };
+                if width * word(entry + 4) > 8 {
+                    assert_eq!(word(entry + 12) % 8, 0, "entry at {entry}");
+                }
+            }
+            next = word(end);
+            count += 1;
+        }
+        assert_eq!(count, if tiled { 2 } else { 1 });
+    }
 }

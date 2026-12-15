@@ -625,3 +625,27 @@ async fn rpc_ortho_render_preserves_asymmetric_pixel_orientation() {
     assert_eq!(at(17, 73), 17_073.0, "asymmetric interior (row=17, col=73)");
     assert_eq!(at(73, 17), 73_017.0, "asymmetric interior (row=73, col=17)");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn prefetch_dem_converts_scaled_feet_before_metric_height_offset() {
+    let store = MemoryByteStore::new();
+    // Geographic WGS84 with VerticalUnitsGeoKey = international feet.
+    let keys = [
+        1u16, 1, 1, 3, 1024, 0, 1, 2, 2048, 0, 1, 4326, 4099, 0, 1, 9002,
+    ];
+    let tif = cogzilla_tiff::fixture::RawTiffBuilder::new(16, 16)
+        .scale_tiepoint([1., 1., 0.], vec![0., 0., 0., 0., 16., 0.])
+        .extra_tag(34735, 3, keys.len() as u32, keys.into_iter().flat_map(u16::to_le_bytes).collect())
+        .gdal_metadata(r#"<GDALMetadata><Item name="SCALE" role="scale" sample="0">2</Item><Item name="OFFSET" role="offset" sample="0">10</Item></GDALMetadata>"#)
+        .pixels_f32(&[495.; 256])
+        .build();
+    store.insert("mem://feet.tif", tif);
+    let ctx = TilerContext::new(store, 1024 * 1024);
+    let dem = prefetch_dem_for_points(&ctx, "mem://feet.tif", &[(2.5, 12.5)], 5.0)
+        .await
+        .unwrap();
+    let height = dem.sample_lonlat(2.5, 12.5).unwrap();
+    // 495 * 2 + 10 = 1000 ft = 304.8 m.
+    assert!((height - (304.8 + 5.0)).abs() < 1e-9, "got {height}");
+}

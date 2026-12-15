@@ -28,12 +28,6 @@ impl MaskPlacement {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CollisionPolicy {
-    Preserve,
-    Nudge,
-}
-
 #[derive(Debug, Clone, Copy)]
 enum Sentinel {
     Integer(NodataSentinel<i128>),
@@ -197,11 +191,7 @@ impl<T> OutputEncoding<T> {
             bbox,
             epsg,
         };
-        TiffValidityPlan::compile(
-            spec,
-            self.placement == MaskPlacement::InternalIfd,
-            self.sentinel.filter(|_| self.tag.is_some()),
-        )
+        TiffValidityPlan::compile(spec, self.sentinel.filter(|_| self.tag.is_some()))
     }
 }
 
@@ -217,20 +207,15 @@ pub(super) struct TiffValidityPlan<'a> {
 
 impl<'a> TiffValidityPlan<'a> {
     /// Low-level callers supply an existing layout, including any explicit alpha.
-    pub(super) fn declared(spec: &GeoTiffSpec<'a>, internal_mask: bool) -> Self {
+    pub(super) fn declared(spec: &GeoTiffSpec<'a>) -> Self {
         let sentinel = spec
             .nodata
             .and_then(|text| Sentinel::parse(spec.sample, text));
-        Self::compile(*spec, internal_mask, sentinel)
+        Self::compile(*spec, sentinel)
     }
 
-    fn compile(mut spec: GeoTiffSpec<'a>, internal_mask: bool, sentinel: Option<Sentinel>) -> Self {
+    fn compile(mut spec: GeoTiffSpec<'a>, sentinel: Option<Sentinel>) -> Self {
         let alpha_band = super::alpha_band_index(&spec);
-        let policy = if internal_mask || alpha_band.is_some() {
-            CollisionPolicy::Preserve
-        } else {
-            CollisionPolicy::Nudge
-        };
         let (int_nodata, float_nodata) = match sentinel {
             Some(Sentinel::Integer(v)) => (Some(v.into_inner()), None),
             Some(Sentinel::Float(v)) => (None, Some(v.into_inner())),
@@ -239,30 +224,27 @@ impl<'a> TiffValidityPlan<'a> {
                 (None, None)
             }
         };
-        let replacement = int_nodata
-            .filter(|_| policy == CollisionPolicy::Nudge)
-            .map(|v| {
-                // i128 holds every TIFF integer and its immediate neighbours.
-                let (_, max) = spec.sample.integer_range();
-                if v < max { v + 1 } else { v - 1 }
-            });
-        let float_replacement = float_nodata
-            .filter(|v| policy == CollisionPolicy::Nudge && v.is_finite())
-            .map(|v| {
-                if spec.sample == GeoTiffSample::F32 {
-                    let f = v as f32;
-                    let nudged = if f < f32::MAX {
-                        f.next_up()
-                    } else {
-                        f.next_down()
-                    };
-                    f64::from(nudged)
-                } else if v < f64::MAX {
-                    v.next_up()
+        // A declared sentinel applies to data bands even when alpha is also present.
+        let replacement = int_nodata.map(|v| {
+            // i128 holds every TIFF integer and its immediate neighbours.
+            let (_, max) = spec.sample.integer_range();
+            if v < max { v + 1 } else { v - 1 }
+        });
+        let float_replacement = float_nodata.filter(|v| v.is_finite()).map(|v| {
+            if spec.sample == GeoTiffSample::F32 {
+                let f = v as f32;
+                let nudged = if f < f32::MAX {
+                    f.next_up()
                 } else {
-                    v.next_down()
-                }
-            });
+                    f.next_down()
+                };
+                f64::from(nudged)
+            } else if v < f64::MAX {
+                v.next_up()
+            } else {
+                v.next_down()
+            }
+        });
         Self {
             spec,
             alpha_band,

@@ -9,13 +9,13 @@ use hyper::StatusCode;
 use serde_json::{Value, json};
 
 use super::Resp;
+use crate::api::ogc_docs::CRS84_URI as CRS84;
+use crate::api::representation::{COVERAGES, NPY_ALIAS, Representation, TIFF};
 use crate::engine::TileEngine;
 use crate::http::parsing::{percent_decode, query_key};
 use crate::http::request_helpers::plain_resp;
 use crate::http::responses::json_error_resp;
 use crate::http::wms::{encode_component, internal_get, internal_get_resp};
-
-const CRS84: &str = "http://www.opengis.net/def/crs/OGC/1.3/CRS84";
 
 /// Answer `GET /{family}/coverage{/rest}`; `accept` is the request's `Accept` header.
 pub(super) async fn handle_coverage(
@@ -38,179 +38,82 @@ pub(super) async fn handle_coverage(
 
 fn not_acceptable(msg: impl AsRef<str>) -> Box<Resp> {
     let mut resp = json_error_resp(StatusCode::NOT_ACCEPTABLE, msg.as_ref());
-    resp.headers_mut().append(
-        hyper::header::VARY,
-        hyper::header::HeaderValue::from_static("Accept"),
-    );
+    super::finalize::append_vary_accept(resp.headers_mut());
     Box::new(resp)
 }
 
-/// Negotiate a coverage representation (`"tif"`, `"png"`, or `"npy"`) from an RFC 9110 §12.5.1
-/// `Accept` header.
-///
-/// Matches exact media types/subtypes (`image/tiff`, `image/tiff; application=geotiff`,
-/// `image/png`, `application/x-npy`), type wildcards (`image/*`, `application/*`), and `*/*`.
-/// Applies RFC 9110 specificity (exact+param > exact > `type/*` > `*/*`) so explicit `q=0`
-/// exclusions override broader wildcards, and never uses substring matching.
-///
-/// Returns `Ok(ext)` when at least one offered representation has `q > 0` (or when `Accept` is
-/// empty/blank, defaulting to `"tif"`), and `Err(406)` when `Accept` excludes all offered formats.
-fn negotiate_coverage_accept(accept: &str) -> Result<&'static str, Box<Resp>> {
+/// RFC 9110 §12.5.1. Resolve the most specific range for each offered
+/// representation before comparing quality, client order and server order.
+fn negotiate_coverage_accept(accept: &str) -> Result<Representation, Box<Resp>> {
     if accept.trim().is_empty() {
-        return Ok("tif");
+        return Ok(TIFF);
     }
-
-    // Track best (q, earliest_pos) at each specificity tier:
-    //   geotiff_param: image/tiff; application=geotiff (spec 3)
-    //   exact:         image/tiff, image/png, application/x-npy (spec 2)
-    //   type wild:     image/*, application/* (spec 1)
-    //   any wild:      */* (spec 0)
-    let mut best_geotiff: Option<(f32, usize)> = None;
-    let mut best_tiff: Option<(f32, usize)> = None;
-    let mut best_png: Option<(f32, usize)> = None;
-    let mut best_npy: Option<(f32, usize)> = None;
-    let mut best_img_wild: Option<(f32, usize)> = None;
-    let mut best_app_wild: Option<(f32, usize)> = None;
-    let mut best_any_wild: Option<(f32, usize)> = None;
-
-    let record = |slot: &mut Option<(f32, usize)>, q: f32, idx: usize| {
-        if slot.is_none_or(|(prev_q, _)| q > prev_q) {
-            *slot = Some((q, idx));
-        }
-    };
-
-    for (idx, raw_item) in accept.split(',').enumerate() {
-        let item = raw_item.trim();
-        if item.is_empty() {
-            continue;
-        }
+    let mut best = [None; COVERAGES.len()];
+    for (index, item) in accept.split(',').enumerate() {
         let mut parts = item.split(';');
-        let media = parts.next().unwrap_or("").trim();
-        let Some((ty, sub)) = media.split_once('/') else {
-            continue;
-        };
-        let ty = ty.trim();
-        let sub = sub.trim();
-        if ty.is_empty() || sub.is_empty() || sub.contains('/') || (ty == "*" && sub != "*") {
+        let range = parts.next().unwrap_or_default().trim();
+        let mut quality = 1.0f32;
+        let mut geotiff = false;
+        let valid = parts.all(|param| {
+            let param = param.trim();
+            if param.is_empty() {
+                return true;
+            }
+            let Some((key, value)) = param.split_once('=') else {
+                return false;
+            };
+            if key.trim().eq_ignore_ascii_case("q") {
+                quality = value.trim().parse().unwrap_or(f32::NAN);
+                return (0.0..=1.0).contains(&quality);
+            }
+            geotiff = key.trim().eq_ignore_ascii_case("application")
+                && value
+                    .trim()
+                    .trim_matches('"')
+                    .eq_ignore_ascii_case("geotiff");
+            geotiff
+        });
+        if !valid {
             continue;
         }
-
-        let mut q = 1.0f32;
-        let mut seen_q = false;
-        let mut valid_q = true;
-        let mut geotiff_param = false;
-        let mut other_media_param = false;
-
-        for raw_param in parts {
-            let p = raw_param.trim();
-            if p.is_empty() {
+        for (offer, slot) in COVERAGES.iter().zip(&mut best) {
+            let media = offer.media_type.split(';').next().unwrap_or_default();
+            let specificity = if range.eq_ignore_ascii_case(media) && geotiff && *offer == TIFF {
+                3
+            } else if geotiff {
                 continue;
-            }
-            let Some((k, v)) = p.split_once('=') else {
-                if !seen_q {
-                    other_media_param = true;
-                }
+            } else if range.eq_ignore_ascii_case(media) {
+                2
+            } else if range == "*/*" {
+                0
+            } else if range.strip_suffix("/*").is_some_and(|ty| {
+                ty.eq_ignore_ascii_case(media.split('/').next().unwrap_or_default())
+            }) {
+                1
+            } else {
                 continue;
             };
-            let k = k.trim();
-            let v = v.trim();
-            if !seen_q && k.eq_ignore_ascii_case("q") {
-                seen_q = true;
-                match v.parse::<f32>() {
-                    Ok(parsed) if parsed.is_finite() && (0.0..=1.0).contains(&parsed) => q = parsed,
-                    _ => {
-                        valid_q = false;
-                        break;
-                    }
-                }
-            } else if !seen_q {
-                let unquoted_v = v.trim_matches('"');
-                if ty.eq_ignore_ascii_case("image")
-                    && sub.eq_ignore_ascii_case("tiff")
-                    && k.eq_ignore_ascii_case("application")
-                    && unquoted_v.eq_ignore_ascii_case("geotiff")
-                {
-                    geotiff_param = true;
-                } else {
-                    other_media_param = true;
-                }
+            let score = (specificity, quality, std::cmp::Reverse(index));
+            if slot.is_none_or(|old| score > old) {
+                *slot = Some(score);
             }
-        }
-
-        if !valid_q || other_media_param {
-            continue;
-        }
-
-        if ty.eq_ignore_ascii_case("image") && sub.eq_ignore_ascii_case("tiff") {
-            if geotiff_param {
-                record(&mut best_geotiff, q, idx);
-            } else {
-                record(&mut best_tiff, q, idx);
-            }
-        } else if ty.eq_ignore_ascii_case("image") && sub.eq_ignore_ascii_case("png") {
-            record(&mut best_png, q, idx);
-        } else if ty.eq_ignore_ascii_case("application") && sub.eq_ignore_ascii_case("x-npy") {
-            record(&mut best_npy, q, idx);
-        } else if ty.eq_ignore_ascii_case("image") && sub == "*" {
-            record(&mut best_img_wild, q, idx);
-        } else if ty.eq_ignore_ascii_case("application") && sub == "*" {
-            record(&mut best_app_wild, q, idx);
-        } else if ty == "*" && sub == "*" {
-            record(&mut best_any_wild, q, idx);
         }
     }
-
-    // Effective (q, specificity, client_pos) from the most-specific matching media range.
-    let eff = |tiers: &[(Option<(f32, usize)>, u8)]| -> Option<(f32, u8, usize)> {
-        for &(slot, spec) in tiers {
-            if let Some((q, pos)) = slot {
-                return (q > 0.0).then_some((q, spec, pos));
-            }
-        }
-        None
-    };
-
-    // Server preference order on exact ties: tif > png > npy.
-    let candidates = [
-        (
-            "tif",
-            eff(&[
-                (best_geotiff, 3),
-                (best_tiff, 2),
-                (best_img_wild, 1),
-                (best_any_wild, 0),
-            ]),
-        ),
-        (
-            "png",
-            eff(&[(best_png, 2), (best_img_wild, 1), (best_any_wild, 0)]),
-        ),
-        (
-            "npy",
-            eff(&[(best_npy, 2), (best_app_wild, 1), (best_any_wild, 0)]),
-        ),
-    ];
-
-    let mut winner: Option<(&'static str, (f32, u8, usize))> = None;
-    for (ext, score) in candidates {
-        let Some((q, spec, pos)) = score else {
+    let mut winner = None;
+    for (offer, score) in COVERAGES.into_iter().zip(best) {
+        let Some((specificity, q, position)) = score else {
             continue;
         };
-        let better = match winner {
-            None => true,
-            Some((_, (wq, wspec, wpos))) => {
-                q > wq || (q == wq && (spec > wspec || (spec == wspec && pos < wpos)))
-            }
-        };
-        if better {
-            winner = Some((ext, (q, spec, pos)));
+        let rank = (q, specificity, position);
+        if q > 0.0 && winner.is_none_or(|(_, old)| rank > old) {
+            winner = Some((offer, rank));
         }
     }
-
-    winner.map(|(ext, _)| ext).ok_or_else(|| {
-        not_acceptable(
-            "no acceptable coverage representation (supported: image/tiff, image/png, application/x-npy)",
-        )
+    winner.map(|(offer, _)| offer).ok_or_else(|| {
+        let types = COVERAGES.map(|offer| offer.media_type).join(", ");
+        not_acceptable(format!(
+            "no acceptable coverage representation (supported: {types})"
+        ))
     })
 }
 
@@ -288,19 +191,23 @@ async fn coverage(
     raw_query: &str,
     accept: Option<&str>,
 ) -> Result<Resp, Box<Resp>> {
-    let (mut x, mut y, mut format, mut crs) = (
+    let (mut x, mut y, mut format, mut subset_crs) = (
         None::<[f64; 2]>,
         None::<[f64; 2]>,
         None::<String>,
         None::<String>,
     );
+    let mut bbox_crs = None;
+    let mut bbox = None;
+    let mut native_axes = false;
     let mut passed: Vec<String> = Vec::new();
     for pair in raw_query.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         let v = percent_decode(v);
         match query_key(k).to_ascii_lowercase().as_str() {
             "f" => format = Some(v),
-            "subset-crs" | "bbox-crs" => crs = Some(v),
+            "subset-crs" => subset_crs = Some(v),
+            "bbox-crs" => bbox_crs = Some(v),
             "bbox" => {
                 let n = v
                     .split(',')
@@ -313,20 +220,22 @@ async fn coverage(
                         "invalid bbox '{v}' (expected four numbers minx,miny,maxx,maxy)"
                     )));
                 };
-                (x, y) = (Some([x0, x1]), Some([y0, y1]));
+                bbox = Some(([x0, x1], [y0, y1]));
             }
             "subset" => {
                 for (axis, values) in parse_subset(&v)? {
                     let range = || -> Result<[f64; 2], Box<Resp>> {
                         let n: Vec<f64> = values.iter().filter_map(|s| s.parse().ok()).collect();
                         match n[..] {
-                            [lo, hi] if lo < hi => Ok([lo, hi]),
+                            [lo, hi] if lo.is_finite() && hi.is_finite() && lo < hi => Ok([lo, hi]),
                             _ => Err(bad(format!(
                                 "subset {axis} needs a numeric low:high interval"
                             ))),
                         }
                     };
-                    match axis.to_ascii_lowercase().as_str() {
+                    let name = axis.to_ascii_lowercase();
+                    native_axes |= matches!(name.as_str(), "e" | "n");
+                    match name.as_str() {
                         "x" | "lon" | "long" | "longitude" | "e" => x = Some(range()?),
                         "y" | "lat" | "latitude" | "n" => y = Some(range()?),
                         _ if family == "zarr" => {
@@ -358,60 +267,78 @@ async fn coverage(
         }
     }
     let accept_selects = format.is_none();
-    let ext = if let Some(f) = format.as_deref() {
-        match f.trim().to_ascii_lowercase().as_str() {
-            "tif" | "tiff" | "geotiff" | "image/tiff" | "image/tiff; application=geotiff" => "tif",
-            "png" | "image/png" => "png",
-            "npy" | "application/x-npy" => "npy",
-            other => {
-                return Err(bad(format!(
-                    "unsupported coverage format '{other}' (use tif, png or npy)"
-                )));
-            }
+    let offer = if let Some(f) = format.as_deref() {
+        let fmt = f.trim().to_ascii_lowercase();
+        match fmt.as_str() {
+            "tiff" | "geotiff" | "image/tiff" => TIFF,
+            _ => COVERAGES
+                .into_iter()
+                .find(|r| r.ext == fmt || r.media_type == fmt)
+                .ok_or_else(|| {
+                    bad(format!(
+                        "unsupported coverage format '{f}' (use tif, png or npy)"
+                    ))
+                })?,
         }
-    } else if let Some(a) = accept {
-        negotiate_coverage_accept(a)?
     } else {
-        "tif"
+        negotiate_coverage_accept(accept.unwrap_or_default())?
     };
+    let ext = offer.ext;
+    // Grid metadata must not inherit render-only parameters like width or dst_crs.
+    let metadata = passed
+        .iter()
+        .filter(|pair| {
+            let key = query_key(pair.split('=').next().unwrap_or_default());
+            matches!(
+                key.as_ref(),
+                "url"
+                    | "variable"
+                    | "variables"
+                    | "group"
+                    | "snapshot"
+                    | "branch"
+                    | "tag"
+                    | "sel"
+                    | "decode_times"
+                    | "rpc"
+                    | "rpc_height"
+                    | "rpc_height_offset"
+                    | "dem_url"
+            )
+        })
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("&");
     let passed = passed.join("&");
-    let crs = crs.map(|c| encode_component(c.trim()));
+    let crs = if let Some((bx, by)) = bbox {
+        if x.is_some() || y.is_some() {
+            return Err(bad("bbox and spatial subset cannot be combined"));
+        }
+        (x, y) = (Some(bx), Some(by));
+        bbox_crs
+    } else if native_axes && subset_crs.is_none() {
+        let info = fetch_json(engine, &format!("/{family}/info?{metadata}")).await?;
+        let native = info["crs"]
+            .as_str()
+            .ok_or_else(|| bad("native subset requires a dataset CRS"))?;
+        Some(native.to_owned())
+    } else {
+        subset_crs
+    }
+    .map(|c| encode_component(c.trim()));
     let query = match &crs {
         Some(crs) => format!("{passed}&coord_crs={crs}"),
-        None => passed.clone(),
+        None => passed,
     };
     // An axis not subset spans the coverage, in the CRS the other axis was given in.
     let (x, y) = match (x, y) {
         (Some(x), Some(y)) => (x, y),
         _ => {
-            // Only dataset selection and georeferencing affect the missing axis.
-            // Sizing, styling and dst_crs belong to the final /bbox request.
-            let mut bounds_query = passed
-                .split('&')
-                .filter(|pair| {
-                    let key = pair.split_once('=').map_or(*pair, |(k, _)| k);
-                    matches!(
-                        query_key(key).as_ref(),
-                        "url"
-                            | "variable"
-                            | "variables"
-                            | "group"
-                            | "sel"
-                            | "snapshot"
-                            | "branch"
-                            | "tag"
-                            | "decode_times"
-                            | "rpc"
-                            | "rpc_height"
-                            | "rpc_height_offset"
-                            | "dem_url"
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("&");
-            if let Some(crs) = &crs {
-                bounds_query.push_str(&format!("&crs={crs}"));
-            }
+            let bounds_query = match &crs {
+                // `/bounds` takes its output CRS as `crs=` (and refuses `coord_crs`).
+                Some(crs) => format!("{metadata}&crs={crs}"),
+                None => metadata,
+            };
             let bounds = bounds_of(engine, family, &bounds_query).await?;
             (
                 x.unwrap_or([bounds[0], bounds[2]]),
@@ -427,12 +354,16 @@ async fn coverage(
         ),
     )
     .await;
+    // Preserve the TiTiler .npy default, but echo the explicitly negotiated alias.
+    if resp.status().is_success() && offer.media_type == NPY_ALIAS {
+        resp.headers_mut().insert(
+            hyper::header::CONTENT_TYPE,
+            hyper::header::HeaderValue::from_static(offer.media_type),
+        );
+    }
     if accept_selects {
         // Without `f=`, `Accept` chose the representation: shared caches must key on it.
-        resp.headers_mut().append(
-            hyper::header::VARY,
-            hyper::header::HeaderValue::from_static("Accept"),
-        );
+        super::finalize::append_vary_accept(resp.headers_mut());
     }
     Ok(resp)
 }
@@ -492,7 +423,8 @@ async fn description(
                 CRS84.to_string(),
             ),
         };
-        let geographic = srs == CRS84 || srs.ends_with("/EPSG/0/4326");
+        let geographic = srs == CRS84
+            || super::parse_coord_crs_with_epsg(&srs).is_ok_and(|(model, _)| model.is_geographic());
         let (labels, uom) = if geographic {
             (["Lon", "Lat"], "deg")
         } else {
@@ -553,40 +485,54 @@ mod tests {
 
     #[test]
     fn coverage_accept_negotiation_follows_rfc9110() {
-        assert_eq!(negotiate_coverage_accept("").unwrap(), "tif");
-        assert_eq!(negotiate_coverage_accept("*/*").unwrap(), "tif");
-        assert_eq!(negotiate_coverage_accept("image/*").unwrap(), "tif");
-        assert_eq!(negotiate_coverage_accept("image/png").unwrap(), "png");
+        assert_eq!(negotiate_coverage_accept("").unwrap().ext, "tif");
+        assert_eq!(negotiate_coverage_accept("*/*").unwrap().ext, "tif");
+        assert_eq!(negotiate_coverage_accept("image/*").unwrap().ext, "tif");
+        assert_eq!(negotiate_coverage_accept("image/png").unwrap().ext, "png");
         assert_eq!(
-            negotiate_coverage_accept("application/x-npy").unwrap(),
+            negotiate_coverage_accept("application/x-npy").unwrap().ext,
             "npy"
         );
         assert_eq!(
-            negotiate_coverage_accept("image/tiff; application=geotiff").unwrap(),
+            negotiate_coverage_accept("image/tiff; application=geotiff")
+                .unwrap()
+                .ext,
             "tif"
         );
         assert_eq!(
-            negotiate_coverage_accept("image/tiff;q=0, image/png").unwrap(),
+            negotiate_coverage_accept("image/tiff;q=0, image/png")
+                .unwrap()
+                .ext,
             "png"
         );
         assert_eq!(
-            negotiate_coverage_accept("image/tiff;q=0, image/*").unwrap(),
+            negotiate_coverage_accept("image/tiff;q=0, image/*")
+                .unwrap()
+                .ext,
             "png"
         );
         assert_eq!(
-            negotiate_coverage_accept("image/tiff;q=0, image/png;q=0, */*").unwrap(),
+            negotiate_coverage_accept("image/tiff;q=0, image/png;q=0, */*")
+                .unwrap()
+                .ext,
             "npy"
         );
         assert_eq!(
-            negotiate_coverage_accept("image/tiff;q=0.5, image/png;q=0.8").unwrap(),
+            negotiate_coverage_accept("image/tiff;q=0.5, image/png;q=0.8")
+                .unwrap()
+                .ext,
             "png"
         );
         assert_eq!(
-            negotiate_coverage_accept("image/png, image/tiff").unwrap(),
+            negotiate_coverage_accept("image/png, image/tiff")
+                .unwrap()
+                .ext,
             "png"
         );
         assert_eq!(
-            negotiate_coverage_accept("image/tiff; application=geotiff; q=0, image/png").unwrap(),
+            negotiate_coverage_accept("image/tiff; application=geotiff; q=0, image/png")
+                .unwrap()
+                .ext,
             "png"
         );
         assert_eq!(

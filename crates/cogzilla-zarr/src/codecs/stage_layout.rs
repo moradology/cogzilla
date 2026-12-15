@@ -11,6 +11,10 @@ pub(super) enum StageOp {
     Shuffle(Option<usize>),
     BitShuffle(Option<usize>),
     Bytes,
+    Sharding {
+        config: Box<crate::ShardingConfig>,
+        inner: Box<StagePlan>,
+    },
     Transpose {
         order: Vec<usize>,
         input_shape: Arc<[u64]>,
@@ -47,6 +51,7 @@ pub struct StagePlan {
     dtype: SampleType,
     endian: Endianness,
     version: ZarrVersion,
+    depth: usize,
     codecs: Vec<CodecSpec>,
     pub(super) logical_bytes: usize,
     pub(super) stages: Vec<StageLayout>,
@@ -72,7 +77,13 @@ impl StagePlan {
         codecs: &[CodecSpec],
         key: &str,
     ) -> Result<Arc<Self>, ZarrError> {
+        // The ranged reader has already consumed the sole outer sharding stage.
+        let depth = usize::from(
+            matches!(meta.codecs.as_slice(), [c] if c.name == "sharding_indexed")
+                && codecs != meta.codecs,
+        );
         if let Some(plan) = &meta.stage_plan
+            && plan.depth == depth
             && plan.version == meta.version
             && plan.dtype == meta.stored_dtype()?
             && plan.endian == meta.endianness
@@ -81,12 +92,18 @@ impl StagePlan {
         {
             return Ok(plan.clone());
         }
-        let field = if meta.codecs.iter().any(|c| c.name == "sharding_indexed") {
-            "sharding_indexed.codecs[].configuration.endian"
-        } else {
-            "codecs[].configuration.endian"
-        };
-        Self::compile(meta, shape, codecs, key, field).map(Arc::new)
+        let mut plan = Self::compile(
+            meta,
+            shape,
+            codecs,
+            key,
+            meta.stored_dtype()?,
+            meta.endianness,
+            depth,
+        )?;
+        // Only the root plan can be looked up again through ArrayMeta.
+        plan.codecs = codecs.to_vec();
+        Ok(Arc::new(plan))
     }
 
     fn compile(
@@ -94,13 +111,19 @@ impl StagePlan {
         chunk_shape: &[u64],
         codecs: &[CodecSpec],
         chunk_key: &str,
-        endian_field: &'static str,
+        dtype: SampleType,
+        endian: Endianness,
+        depth: usize,
     ) -> Result<Self, ZarrError> {
-        let mut cur_dtype = meta.stored_dtype()?;
-        let mut cur_endian = meta.endianness;
+        let mut cur_dtype = dtype;
+        let mut cur_endian = endian;
+        let endian_field = if depth > 0 {
+            "sharding_indexed.codecs[].configuration.endian"
+        } else {
+            "codecs[].configuration.endian"
+        };
         let shape: Arc<[u64]> = chunk_shape.into();
         let mut cur_shape = shape.clone();
-        let dtype = cur_dtype;
         let mut max_itemsize = dtype.bytes_per_sample();
         // All supported array filters preserve the number of elements.
         let elements = chunk_elements(chunk_shape);
@@ -143,6 +166,25 @@ impl StagePlan {
                         StageOp::Shuffle(
                             elem_size.or((meta.version == ZarrVersion::V2).then_some(4)),
                         )
+                    }
+                }
+                "sharding_indexed" => {
+                    let mut config = crate::ShardingConfig::parse_stage(codec, &cur_shape, depth)?;
+                    let inner = Self::compile(
+                        meta,
+                        &config.inner_chunk_shape,
+                        &config.inner_codecs,
+                        chunk_key,
+                        cur_dtype,
+                        cur_endian,
+                        depth + 1,
+                    )?;
+                    max_itemsize = max_itemsize.max(inner.max_itemsize);
+                    // Avoid retaining another copy of every descendant configuration.
+                    config.inner_codecs.clear();
+                    StageOp::Sharding {
+                        config: Box::new(config),
+                        inner: Box::new(inner),
                     }
                 }
                 "bytes" => {
@@ -218,7 +260,10 @@ impl StagePlan {
                 }
             };
 
-            variable_size |= matches!(op, StageOp::Decompress(_) | StageOp::Pcodec);
+            variable_size |= matches!(
+                op,
+                StageOp::Decompress(_) | StageOp::Pcodec | StageOp::Sharding { .. }
+            );
             let itemsize = wire_dtype.bytes_per_sample();
             max_itemsize = max_itemsize.max(itemsize);
             let wire_bytes = elements.saturating_mul(itemsize);
@@ -238,19 +283,48 @@ impl StagePlan {
             cur_bytes = wire_bytes;
         }
 
+        let max_bytes = elements.saturating_mul(max_itemsize);
         if meta.version == ZarrVersion::V3 {
             crate::meta::validate_v3_codec_order(codecs, chunk_key)?;
+        } else if depth > 0
+            || stages
+                .iter()
+                .any(|s| matches!(s.op, StageOp::Sharding { .. }))
+        {
+            // Require exactly one serializer between the array filters and byte filters.
+            let mut serialized = false;
+            for stage in &stages {
+                let valid = match stage.op {
+                    StageOp::Bytes | StageOp::Pcodec | StageOp::Sharding { .. } => {
+                        let first = !serialized;
+                        serialized = true;
+                        first
+                    }
+                    StageOp::Checksum(_)
+                    | StageOp::Decompress(_)
+                    | StageOp::Shuffle(_)
+                    | StageOp::BitShuffle(_) => serialized,
+                    _ => !serialized,
+                };
+                if !valid {
+                    return Err(invalid_shard_order());
+                }
+            }
+            if !serialized {
+                return Err(invalid_shard_order());
+            }
         }
         Ok(Self {
             shape,
             dtype,
-            endian: meta.endianness,
+            endian,
+            depth,
             version: meta.version,
-            codecs: codecs.to_vec(),
+            codecs: Vec::new(),
             logical_bytes,
             stages,
             max_itemsize,
-            max_bytes: elements.saturating_mul(max_itemsize),
+            max_bytes,
         })
     }
 }
@@ -264,7 +338,7 @@ pub(super) fn chunk_elements(shape: &[u64]) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-pub(super) fn check_chunk_bytes(bytes: usize, key: &str) -> Result<usize, ZarrError> {
+pub(crate) fn check_chunk_bytes(bytes: usize, key: &str) -> Result<usize, ZarrError> {
     if bytes > MAX_DECODED_CHUNK_BYTES {
         return Err(ZarrError::ChunkTooLarge {
             chunk_key: key.into(),
@@ -275,7 +349,14 @@ pub(super) fn check_chunk_bytes(bytes: usize, key: &str) -> Result<usize, ZarrEr
     Ok(bytes)
 }
 
-fn parse_transpose_order(
+pub(super) fn invalid_shard_order() -> ZarrError {
+    ZarrError::BadField {
+        field: "sharding_indexed.codecs",
+        detail: "expected array filters, one array-to-bytes codec, then byte filters".into(),
+    }
+}
+
+pub(super) fn parse_transpose_order(
     cfg: &Value,
     ndim: usize,
     chunk_key: &str,

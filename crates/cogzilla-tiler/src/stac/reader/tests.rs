@@ -1075,3 +1075,16 @@ mod async_tests {
         );
     }
 }
+
+#[test]
+fn point_expression_observes_missing_slots_without_where() {
+    let (values, _) = eval_point_expression("isnan(b1) + b2", &[None, Some(10.0)]).unwrap();
+    assert_eq!(values, [Some(11.0)]);
+}
+
+#[test]
+fn point_expression_preserves_f64_operands() {
+    let (values, _) =
+        eval_point_expression("b1 - b2", &[Some(16_777_217.0), Some(16_777_216.0)]).unwrap();
+    assert_eq!(values, [Some(1.0)]);
+}

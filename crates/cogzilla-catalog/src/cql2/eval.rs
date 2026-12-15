@@ -96,6 +96,10 @@ pub enum RowValue {
     Str(String),
     TimestampNs(i128),
     Bbox([f64; 4]),
+    /// Defined group or opaque value, usable for NULL tests.
+    Present,
+    /// Actual leaf entries in one scene, including explicit NULL elements.
+    Repeated(Vec<RowValue>),
 }
 
 /// Compiled CQL2 predicate supporting partition/RowGroup stats pruning and exact row evaluation.
@@ -179,7 +183,35 @@ impl Cql2Filter {
     where
         F: Fn(&str) -> Option<RowValue>,
     {
-        eval_node_row(&self.ast, row_lookup) == TriBool::True
+        let values: Vec<_> = self.properties.iter().map(|p| row_lookup(p)).collect();
+        self.eval_row_ref(&|prop| {
+            let i = self
+                .properties
+                .binary_search_by(|p| p.as_str().cmp(prop))
+                .ok()?;
+            values[i].as_ref()
+        })
+    }
+
+    /// Evaluate the complete predicate per entry, like side-by-side UNNEST, so
+    /// even NOT and multiple references to a leaf use the same element.
+    /// Empty or absent lists contribute no entries. Shorter lists are NULL padded.
+    pub(crate) fn eval_row_ref<'a>(&self, lookup: &impl Fn(&str) -> Option<&'a RowValue>) -> bool {
+        let entries = self
+            .properties
+            .iter()
+            .filter_map(|p| match lookup(p)? {
+                RowValue::Repeated(values) => Some(values.len()),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(1);
+        (0..entries).any(|i| {
+            eval_node_row(&self.ast, &|prop| match lookup(prop)? {
+                RowValue::Repeated(values) => values.get(i).cloned(),
+                scalar => Some(scalar.clone()),
+            }) == TriBool::True
+        })
     }
 }
 
@@ -220,9 +252,14 @@ pub fn summary_from_parquet_stats(
     };
     ColumnStatSummary {
         bound,
-        null_count: stats
-            .null_count()
-            .map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+        // Repeated statistics count slots (including empty-list markers), not
+        // scenes. Min/max still bound every defined element, but cannot prove
+        // row presence or absence of NULLs.
+        null_count: if leaf.is_repeated() {
+            None
+        } else {
+            stats.null_count().and_then(|n| i64::try_from(n).ok())
+        },
         num_rows: Some(i64::try_from(num_rows).unwrap_or(i64::MAX)),
     }
 }
@@ -457,7 +494,10 @@ fn literal_to_ts_interval(lit: &Literal) -> Option<(Option<i128>, Option<i128>)>
 }
 
 fn summary_all_null(s: &ColumnStatSummary) -> bool {
-    matches!((s.null_count, s.num_rows), (Some(nc), Some(nr)) if nr > 0 && nc >= nr)
+    // Partition summaries can also contain leaf counts, without a schema.
+    // A non-null range contradicts an all-null inference from those counts.
+    s.bound.is_none()
+        && matches!((s.null_count, s.num_rows), (Some(nc), Some(nr)) if nr > 0 && nc == nr)
 }
 
 fn summary_no_nulls(s: &ColumnStatSummary) -> bool {
@@ -530,17 +570,8 @@ where
         "=" | "<>" | "<" | "<=" | ">" | ">=" if args.len() == 2 => {
             eval_cmp_bounds(op, &args[0], &args[1], lookup)
         }
-        "between" if args.len() == 3 => {
-            let Some(prop) = args[0].get("property").and_then(Value::as_str) else {
-                return TriBool::Unknown;
-            };
-            let (Some(lo), Some(hi)) = (parse_literal(&args[1]), parse_literal(&args[2])) else {
-                return TriBool::Unknown;
-            };
-            let c1 = eval_cmp_prop_lit(">=", prop, &lo, lookup);
-            let c2 = eval_cmp_prop_lit("<=", prop, &hi, lookup);
-            c1.and(c2)
-        }
+        "between" if args.len() == 3 => eval_cmp_bounds(">=", &args[0], &args[1], lookup)
+            .and(eval_cmp_bounds("<=", &args[0], &args[2], lookup)),
         "in" if args.len() == 2 => {
             let Some(prop) = args[0].get("property").and_then(Value::as_str) else {
                 return TriBool::Unknown;
@@ -855,6 +886,7 @@ enum EvalValue {
     Str(String),
     TimestampNs(i128),
     Bbox([f64; 4]),
+    Present,
 }
 
 impl From<RowValue> for EvalValue {
@@ -868,6 +900,7 @@ impl From<RowValue> for EvalValue {
             RowValue::Str(s) => Self::Str(s),
             RowValue::TimestampNs(ns) => Self::TimestampNs(ns),
             RowValue::Bbox(bb) => Self::Bbox(bb),
+            RowValue::Present | RowValue::Repeated(_) => Self::Present,
         }
     }
 }
@@ -894,20 +927,16 @@ where
             compare_eval_values(op, &lv, &rv)
         }
         "between" if args.len() == 3 => {
-            let (Some(xv), Some(lo), Some(hi)) = (
-                eval_expr_row(&args[0], lookup),
-                eval_expr_row(&args[1], lookup),
-                eval_expr_row(&args[2], lookup),
-            ) else {
+            let Some(x) = eval_expr_row(&args[0], lookup) else {
                 return TriBool::Unknown;
             };
-            if matches!(xv, EvalValue::Null)
-                || matches!(lo, EvalValue::Null)
-                || matches!(hi, EvalValue::Null)
-            {
-                return TriBool::Unknown;
-            }
-            compare_eval_values(">=", &xv, &lo).and(compare_eval_values("<=", &xv, &hi))
+            // A NULL bound makes just that comparison unknown. The other
+            // comparison can still be false, making NOT BETWEEN true.
+            let compare = |op, bound| {
+                eval_expr_row(bound, lookup)
+                    .map_or(TriBool::Unknown, |v| compare_eval_values(op, &x, &v))
+            };
+            compare(">=", &args[1]).and(compare("<=", &args[2]))
         }
         "in" if args.len() == 2 => {
             let Some(xv) = eval_expr_row(&args[0], lookup) else {

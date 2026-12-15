@@ -12,7 +12,7 @@ use http_body_util::Full;
 use hyper::{Response, StatusCode};
 use serde_json::{Value, json};
 
-use super::html::append_vary_accept;
+use super::finalize::append_vary_accept;
 
 mod bridge;
 mod metadata;

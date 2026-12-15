@@ -23,7 +23,7 @@ use super::general::{
 };
 use super::io::{GridDecodeBudget, fetch_grid_elevation, fetch_grid_raster};
 use super::{
-    PmTilesState, apply_expr_to_band, pmtiles_needs_dem_halo, pmtiles_needs_expr_halo,
+    PmTilesState, apply_expr_to_band_with_nodata, pmtiles_needs_dem_halo, pmtiles_needs_expr_halo,
     resolve_pmtiles_tile_size, web_mercator_buffered_3857_bbox,
 };
 use crate::engine_stats::EngineStats;
@@ -376,7 +376,10 @@ where
             } => Some(
                 grid_bands
                     .iter()
-                    .map(|opt| opt.as_ref().map(|b| apply_expr_to_band(b, prog)))
+                    .map(|opt| {
+                        opt.as_ref()
+                            .map(|b| apply_expr_to_band_with_nodata(b, prog, params.nodata))
+                    })
                     .collect(),
             ),
             _ => None,
@@ -386,7 +389,14 @@ where
         } else {
             grid_bands.iter().map(|opt| opt.as_deref()).collect()
         };
-        let src = layout.band_source(&block_refs, params.nodata);
+        // Transformed bands already encode source nodata as NaN. A valid result
+        // can equal the original sentinel.
+        let nodata = if transformed_bands.is_some() {
+            None
+        } else {
+            params.nodata
+        };
+        let src = layout.band_source(&block_refs, nodata);
 
         let tile = TileCoord::new(z, x, y);
         let [bx0, _by0, bx1, _by1] = tile_bounds_3857(tile).to_array();

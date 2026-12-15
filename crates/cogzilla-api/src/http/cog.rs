@@ -29,10 +29,10 @@ use crate::http::ogc::{
     resolve_geotiff_nodata, utc_now_rfc3339,
 };
 use crate::http::parsing::{
-    ParsedTilePath, apply_info_bounds_crs_with_native, apply_tilejson_overrides,
-    filter_tile_template_query, parse_bbox4, parse_point_coord, parse_pq_ext_format,
-    parse_tile_path, parse_wxh_ext, percent_decode, project_bounds_to_crs, query_key,
-    resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range,
+    ParsedTilePath, apply_info_bounds_crs_with_native, apply_tilejson_overrides, parse_bbox4,
+    parse_point_coord, parse_pq_ext_format, parse_tile_path, parse_wxh_ext, percent_decode,
+    project_bounds_to_crs, query_key, resolve_input_bbox, resolve_query_dims,
+    resolve_query_dims_f64, resolve_zoom_range,
 };
 use crate::http::query::ParsedQuery;
 use crate::http::query::parse_bool_encoded as parse_bool_param;
@@ -50,7 +50,7 @@ use crate::http::wms::handle_cog_wms;
 use crate::http::{RequestCtx, Resp};
 use crate::http::{analytics, contours, viewshed};
 use crate::stats::{
-    build_map_html, build_wmts_capabilities, build_wmts_capabilities_multi, compute_f32_band_stats,
+    build_wmts_capabilities, build_wmts_capabilities_multi, compute_f32_band_stats,
 };
 use bytes::Bytes;
 use cogzilla_tiler::GeoBox;
@@ -398,12 +398,7 @@ where
             } else {
                 "WebMercatorQuad"
             };
-            Ok((
-                Bytes::from(build_map_html(&format!(
-                    "{forwarded_prefix}/cog/{tms}/tilejson.json?{raw_query}"
-                ))),
-                "text/html; charset=utf-8",
-            ))
+            crate::http::ogc::map_viewer(forwarded_prefix, "cog", tms, raw_query)
         }
         (Method::GET, ["stac"]) => handle_cog_stac(&engine, &pq, raw_query).await,
         (Method::GET, ["map"]) => {
@@ -1306,20 +1301,15 @@ async fn handle_cog_wmts(
     }
     let cogs = open_query_urls(engine, &pq.urls, None).await?;
     let bounds = cog_bounds(engine, &cogs[0], &ortho)?;
-    let (fmt, scale, tile_q) = (
-        pq.tile_format.as_deref().unwrap_or("png"),
-        pq.tile_scale.unwrap_or(1),
-        filter_tile_template_query(raw_query),
-    );
     let wmts_params = build_wmts_params(
         host,
         "cog",
         "Cloud Optimized GeoTIFF",
         bounds,
         pq,
-        fmt,
-        scale,
-        &tile_q,
+        pq.tile_format
+            .as_deref()
+            .unwrap_or(crate::api::representation::PNG.ext),
         raw_query,
     );
     let xml = if let Some(tms) = explicit_tms {

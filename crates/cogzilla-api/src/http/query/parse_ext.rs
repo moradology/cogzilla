@@ -1,12 +1,11 @@
 use super::parse::{set_bool, set_opt_bool};
 use crate::http::parse_coord_crs_with_epsg;
 use crate::http::parsing::{
-    parse_ext_format, parse_pixel_selection, parse_u8_like, parse_u32_like, percent_decode,
-    percent_decode_opts,
+    parse_pixel_selection, parse_u8_like, parse_u32_like, percent_decode, percent_decode_opts,
 };
 use crate::http::query::types::{
-    ParsedQuery, QueryErrorKind, QueryParseError, RescaleSpec, parse_bool_encoded,
-    parse_histogram_bins_spec, parse_histogram_range_spec, parse_nodata_value, parse_resample_mode,
+    ParsedQuery, QueryErrorKind, QueryParseError, RescaleSpec, parse_histogram_bins_spec,
+    parse_histogram_range_spec, parse_nodata_value, parse_resample_mode,
     validate_stac_datetime_range,
 };
 use crate::http::query::{decode_non_empty, push_sel_spec};
@@ -364,11 +363,11 @@ pub(super) fn parse_extended_param(
             }
         }
         // Accepted (0..=64) for TiTiler compatibility and ignored (no-op).
-        "padding" => match parse_u32_like(v) {
+        "padding" => match parse_u32_like(&percent_decode(v)) {
             Some(p) if p <= 64 => {}
             _ => bad("expected padding in 0..=64"),
         },
-        "minzoom" | "maxzoom" => match parse_u8_like(v) {
+        "minzoom" | "maxzoom" => match parse_u8_like(&percent_decode(v)) {
             Some(z) if z <= 30 => {
                 if k == "minzoom" {
                     pq.minzoom = Some(z);
@@ -378,7 +377,7 @@ pub(super) fn parse_extended_param(
             }
             _ => bad(&format!("expected {k} in 0..=30")),
         },
-        "width" | "height" => match parse_u32_like(v) {
+        "width" | "height" => match parse_u32_like(&percent_decode(v)) {
             Some(n) if (1..=4096).contains(&n) => {
                 if k == "width" {
                     pq.width = Some(n);
@@ -390,10 +389,7 @@ pub(super) fn parse_extended_param(
         },
         "tile_format" => {
             let fmt = super::types::decode_format_alias(v);
-            if !fmt.is_empty()
-                && (parse_ext_format(&fmt, None, 85).is_ok()
-                    || matches!(fmt.as_str(), "mvt" | "pbf" | "geojson"))
-            {
+            if crate::api::representation::media_type(&fmt).is_some() {
                 pq.tile_format = Some(fmt);
             } else {
                 let formats = crate::http::parsing::raster_extensions()
@@ -514,8 +510,14 @@ pub(super) fn parse_extended_param(
         "group" => pq.zarr_group = Some(percent_decode(v)),
         "sel" => push_sel_spec(&mut pq.zarr_sel, &percent_decode(v)),
         "decode_times" => {
-            if let Some(b) = parse_bool_encoded(v) {
-                pq.zarr_decode_times = b;
+            set_bool(&mut pq.zarr_decode_times, v, &mut bad);
+            if let Some(zp) = opts.zarr.as_deref_mut() {
+                zp.decode_times = pq.zarr_decode_times;
+            }
+        }
+        "show_times" => {
+            if let Some(zp) = opts.zarr.as_deref_mut() {
+                set_bool(&mut zp.show_times, v, &mut bad);
             }
         }
         "rpc_height" => match percent_decode(v).trim().parse::<f64>() {
@@ -543,7 +545,7 @@ pub(super) fn parse_extended_param(
                 bad("expected 'cql2-text' or 'cql2-json'");
             }
         }
-        "scan_limit" => match v.trim().parse::<usize>() {
+        "scan_limit" => match percent_decode(v).trim().parse::<usize>() {
             Ok(n) if n >= 1 => pq.scan_limit = Some(n),
             _ => bad("expected positive integer scan_limit"),
         },
@@ -564,7 +566,7 @@ pub(super) fn parse_extended_param(
             }
             _ => bad("expected auto, 1 (none), 2 (horizontal), or 3 (floating_point)"),
         },
-        "tiff_tile_size" => match parse_u32_like(v) {
+        "tiff_tile_size" => match parse_u32_like(&percent_decode(v)) {
             Some(sz) if (16..=4096).contains(&sz) && sz % 16 == 0 => {
                 pq.tiff_tile_size = Some(sz);
                 pq.tiff_tiled = true;

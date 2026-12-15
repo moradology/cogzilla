@@ -22,7 +22,7 @@ pub const SUPPORTED_CODECS: &str = {
     macro_rules! codecs {
         ($optional:literal) => {
             concat!(
-                "bytes, transpose, crc32c, fletcher32, gzip, zlib, zstd, lz4, blosc, shuffle, ",
+                "bytes, sharding_indexed, transpose, crc32c, fletcher32, gzip, zlib, zstd, lz4, blosc, shuffle, ",
                 "bitshuffle, bitround, quantize, fixedscaleoffset, delta, astype, vlen-utf8",
                 $optional
             )
@@ -121,9 +121,12 @@ impl Compressor {
     }
 }
 
+mod shard;
 mod stage_layout;
+pub(crate) use shard::validate_string_shards;
 use stage_layout::StageOp;
 pub use stage_layout::StagePlan;
+pub(crate) use stage_layout::check_chunk_bytes;
 
 #[inline]
 pub(crate) fn canonical_codec_name(raw: &str) -> &str {
@@ -146,9 +149,20 @@ fn decompress_bytes_stage(
     compressor: Compressor,
     buf: &[u8],
     exact_expected: Option<usize>,
+    decompress_budget: &mut usize,
     chunk_key: &str,
 ) -> Result<Vec<u8>, ZarrError> {
     use cogzilla_codec::CompressionCodec;
+    let cap = (*decompress_budget).min(MAX_DECODED_CHUNK_BYTES);
+    if let Some(exp) = exact_expected
+        && exp > cap
+    {
+        return Err(ZarrError::ChunkTooLarge {
+            chunk_key: chunk_key.into(),
+            bytes: exp,
+            cap: MAX_DECODED_CHUNK_BYTES,
+        });
+    }
     let run_capped = |codec: &str, decoder: CompressionCodec| {
         let map_codec_err = |e: cogzilla_codec::CodecError| ZarrError::Codec {
             codec: codec.into(),
@@ -157,28 +171,27 @@ fn decompress_bytes_stage(
         };
         match exact_expected {
             Some(exp) => decoder.decode_exact(buf, exp).map_err(map_codec_err),
-            None => decoder
-                .decompress(buf, MAX_DECODED_CHUNK_BYTES)
-                .map_err(map_codec_err),
+            None => decoder.decompress(buf, cap).map_err(map_codec_err),
         }
     };
-    match compressor {
+    let out = match compressor {
         Compressor::Gzip => run_capped("gzip", CompressionCodec::Gzip),
         Compressor::Zlib => run_capped("zlib", CompressionCodec::Deflate),
         Compressor::Zstd => run_capped("zstd", CompressionCodec::Zstd),
         #[cfg(feature = "brotli")]
         Compressor::Brotli => run_capped("brotli", CompressionCodec::Brotli),
-        Compressor::Lz4 => decompress_lz4(
-            buf,
-            exact_expected.unwrap_or(MAX_DECODED_CHUNK_BYTES),
-            chunk_key,
-        ),
-        Compressor::Blosc => decompress_blosc(
-            buf,
-            exact_expected.unwrap_or(MAX_DECODED_CHUNK_BYTES),
-            chunk_key,
-        ),
+        Compressor::Lz4 => decompress_lz4(buf, exact_expected.unwrap_or(cap), chunk_key),
+        Compressor::Blosc => decompress_blosc(buf, exact_expected.unwrap_or(cap), chunk_key),
+    }?;
+    if out.len() > *decompress_budget {
+        return Err(ZarrError::ChunkTooLarge {
+            chunk_key: chunk_key.into(),
+            bytes: out.len(),
+            cap: MAX_DECODED_CHUNK_BYTES,
+        });
     }
+    *decompress_budget -= out.len();
+    Ok(out)
 }
 
 fn blosc_err(chunk_key: &str, e: blosc_decode::Error) -> ZarrError {
@@ -275,6 +288,17 @@ pub fn decode_chunk_with_shape(
 ) -> Result<Vec<u8>, ZarrError> {
     meta.require_readable()?;
     let plan = StagePlan::resolve(meta, chunk_shape, codecs, chunk_key)?;
+    let mut decompress_budget = MAX_DECODED_CHUNK_BYTES;
+    decode_plan(meta, &plan, raw, chunk_key, &mut decompress_budget)
+}
+
+fn decode_plan(
+    meta: &ArrayMeta,
+    plan: &StagePlan,
+    raw: &[u8],
+    chunk_key: &str,
+    decompress_budget: &mut usize,
+) -> Result<Vec<u8>, ZarrError> {
     plan.check_size(chunk_key)?;
     let logical_bytes = plan.logical_bytes;
     let stages = &plan.stages;
@@ -304,6 +328,7 @@ pub fn decode_chunk_with_shape(
                     *comp,
                     &buf,
                     exact_expected,
+                    decompress_budget,
                     chunk_key,
                 )?);
             }
@@ -374,6 +399,18 @@ pub fn decode_chunk_with_shape(
                         }
                     }
                 }
+            }
+            StageOp::Sharding { config, inner } => {
+                buf = Cow::Owned(shard::decode_numeric(
+                    meta,
+                    config,
+                    inner,
+                    stage.wire_dtype,
+                    &buf,
+                    chunk_key,
+                    decompress_budget,
+                )?);
+                order = BufferOrder::Native;
             }
             StageOp::Bytes => {
                 ensure_exact_len(&buf, stage.wire_bytes, "bytes", chunk_key)?;
@@ -467,7 +504,7 @@ pub fn decode_string_chunk(
     valid_elems: usize,
 ) -> Result<Vec<String>, ZarrError> {
     meta.require_readable()?;
-    let Some(sd) = &meta.string_dtype else {
+    if !meta.is_string() {
         return Err(ZarrError::InvalidSelection {
             detail: format!("array at {chunk_key:?} is not a string array"),
         });
@@ -499,6 +536,39 @@ pub fn decode_string_chunk(
         });
     }
 
+    let mut decompress_budget = MAX_DECODED_CHUNK_BYTES;
+    if let Some(plan) = shard::StringShard::compile(&meta.chunk_shape, &meta.codecs, 0, chunk_key)?
+    {
+        let mut strings = plan.decode(meta, raw, chunk_key, &mut decompress_budget)?;
+        strings.truncate(valid_elems);
+        return Ok(strings);
+    }
+
+    decode_string_leaf(
+        meta,
+        &meta.codecs,
+        raw,
+        chunk_key,
+        chunk_elems,
+        valid_elems,
+        &mut decompress_budget,
+    )
+}
+
+fn decode_string_leaf(
+    meta: &ArrayMeta,
+    codecs: &[CodecSpec],
+    raw: &[u8],
+    chunk_key: &str,
+    chunk_elems: usize,
+    valid_elems: usize,
+    decompress_budget: &mut usize,
+) -> Result<Vec<String>, ZarrError> {
+    let Some(sd) = &meta.string_dtype else {
+        return Err(ZarrError::InvalidSelection {
+            detail: "expected a string array".into(),
+        });
+    };
     let fixed_spec = match sd {
         StringDtype::FixedBytes(n) => Some((*n, 1usize, Endianness::Little)),
         StringDtype::FixedUtf32 { len, endianness } => {
@@ -538,8 +608,7 @@ pub fn decode_string_chunk(
         Native,
     }
     let mut order = BufferOrder::Wire;
-    let stages = meta
-        .codecs
+    let stages = codecs
         .iter()
         .scan(fixed_expected, |size, codec| {
             let decoded = *size;
@@ -571,7 +640,8 @@ pub fn decode_string_chunk(
             }
             name => {
                 let comp = Compressor::from_canonical_name(name, codec, chunk_key)?;
-                buf = decompress_bytes_stage(comp, &buf, decoded_size, chunk_key)?;
+                buf =
+                    decompress_bytes_stage(comp, &buf, decoded_size, decompress_budget, chunk_key)?;
             }
         }
     }
@@ -957,13 +1027,13 @@ pub(crate) fn decompress_lz4_frame_for_test(
 ///
 /// Stored shape is `stored_shape[k] = chunk_shape[order[k]]`. For every logical coordinate
 /// `coords[0..ndim]`, its stored index is `[coords[order[0]], coords[order[1]], ...]`.
-fn untranspose(
-    src: &[u8],
+fn untranspose<T: Default + Clone>(
+    src: &[T],
     chunk_shape: &[u64],
     order: &[usize],
     elem_size: usize,
     chunk_key: &str,
-) -> Result<Vec<u8>, ZarrError> {
+) -> Result<Vec<T>, ZarrError> {
     let ndim = chunk_shape.len();
     if ndim <= 1 || order.iter().enumerate().all(|(i, &ax)| i == ax) {
         return Ok(src.to_vec());
@@ -994,7 +1064,7 @@ fn untranspose(
         logical_to_src_stride[ax] = stored_strides[stored_pos];
     }
 
-    let mut out = vec![0u8; src.len()];
+    let mut out = vec![T::default(); src.len()];
     let mut coords = vec![0usize; ndim];
     for dst_elem in 0..total_elems {
         let mut src_elem = 0usize;
@@ -1003,7 +1073,7 @@ fn untranspose(
         }
         let s0 = src_elem * elem_size;
         let d0 = dst_elem * elem_size;
-        out[d0..d0 + elem_size].copy_from_slice(&src[s0..s0 + elem_size]);
+        out[d0..d0 + elem_size].clone_from_slice(&src[s0..s0 + elem_size]);
 
         // Increment C-order logical coordinates.
         for ax in (0..ndim).rev() {
@@ -1292,7 +1362,14 @@ impl PlaneSlicePlan {
         src: &[u8],
         chunk_key: &str,
     ) -> Result<Vec<u8>, ZarrError> {
-        let out = decompress_bytes_stage(comp, src, Some(self.wire_total_bytes), chunk_key)?;
+        let mut decompress_budget = MAX_DECODED_CHUNK_BYTES;
+        let out = decompress_bytes_stage(
+            comp,
+            src,
+            Some(self.wire_total_bytes),
+            &mut decompress_budget,
+            chunk_key,
+        )?;
         if out.len() != self.wire_total_bytes {
             return Err(ZarrError::Codec {
                 codec: "chunk".into(),

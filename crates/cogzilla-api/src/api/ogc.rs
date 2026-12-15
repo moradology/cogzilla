@@ -7,6 +7,7 @@ use super::ogc_docs::{
     CRS84_URI, OgcTilesetSpec, TILING_SCHEME_REL, build_ogc_tileset_doc,
     build_ogc_tilesets_list_doc, tile_matrix_limits_json,
 };
+use super::representation::{PNG, Template, TileTemplate, query_suffix};
 
 /// Parameters for [`build_ogc_tileset_json`].
 #[derive(Debug, Clone, Copy)]
@@ -22,6 +23,13 @@ pub struct OgcTilesetParams<'a> {
 }
 
 pub fn build_ogc_tileset_json(params: &OgcTilesetParams<'_>) -> serde_json::Value {
+    tileset_with_default(params, PNG.ext)
+}
+
+pub(crate) fn tileset_with_default(
+    params: &OgcTilesetParams<'_>,
+    default: &str,
+) -> serde_json::Value {
     let OgcTilesetParams {
         host,
         forwarded_prefix,
@@ -33,17 +41,15 @@ pub fn build_ogc_tileset_json(params: &OgcTilesetParams<'_>) -> serde_json::Valu
         maxzoom,
     } = *params;
     let origin = super::normalize_http_origin_with_prefix(host, forwarded_prefix);
-    let q_suffix = if raw_query.is_empty() {
-        String::new()
-    } else {
-        format!("?{raw_query}")
-    };
-    let tile_q = super::parsing::filter_tile_query(raw_query, &["use_epsg", "zooms", "crs"]);
-    let tile_q_suffix = if tile_q.is_empty() {
-        String::new()
-    } else {
-        format!("?{tile_q}")
-    };
+    let q_suffix = query_suffix(raw_query);
+    let tile = TileTemplate::from_query(
+        &origin,
+        route_prefix,
+        tms_def.id,
+        Template::Ogc,
+        raw_query,
+        Some(default),
+    );
     let wgs84 = bounds.unwrap_or([-180.0, -90.0, 180.0, 90.0]);
     let limits: Vec<serde_json::Value> = tms_def
         .resolved_matrices()
@@ -79,9 +85,9 @@ pub fn build_ogc_tileset_json(params: &OgcTilesetParams<'_>) -> serde_json::Valu
                 "title": format!("Definition of '{}' tile matrix set", tms_def.id),
             }),
             serde_json::json!({
-                "href": format!("{origin}/{route_prefix}/tiles/{}/{{tileMatrix}}/{{tileCol}}/{{tileRow}}{tile_q_suffix}", tms_def.id),
+                "href": tile.href,
                 "rel": "item",
-                "type": "image/png",
+                "type": tile.media_type,
                 "title": "Tiles",
                 "templated": true,
             }),

@@ -483,19 +483,16 @@ async fn apply_mosaic_array_asked_short_circuits_on_count_stdev_iqr() {
 
     // Selection::Stdev -> Float64, Selection::Iqr -> Float32 for NPY / Float64 for TIFF
     assert_eq!(
-        mosaic_selection_override_type(Selection::Stdev, 2, &npy),
+        mosaic_selection_dtype(Selection::Stdev, false),
         Some(SampleType::Float64)
     );
     assert_eq!(
-        mosaic_selection_override_type(Selection::Iqr, 2, &npy),
+        mosaic_selection_dtype(Selection::Iqr, false),
         Some(SampleType::Float32)
     );
     assert_eq!(
-        mosaic_selection_override_type(Selection::Iqr, 2, b"II*\0"),
+        mosaic_selection_dtype(Selection::Iqr, true),
         Some(SampleType::Float64)
     );
-    assert_eq!(
-        mosaic_selection_override_type(Selection::First, 2, &npy),
-        None
-    );
+    assert_eq!(mosaic_selection_dtype(Selection::First, false), None);
 }

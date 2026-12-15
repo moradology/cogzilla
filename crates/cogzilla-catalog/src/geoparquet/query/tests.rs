@@ -422,7 +422,7 @@ async fn surviving_rgs_respects_fallback_datetime_null_guard_and_collection_and_
         asset_schema: opened.asset_schema.clone(),
         bounds_wgs84: opened.bounds_wgs84,
         spherical_edges: opened.spherical_edges,
-        prop_leaves: opened.prop_leaves.clone(),
+        filter_columns: opened.filter_columns.clone(),
     };
     assert_eq!(
         surviving_rgs_in_partition(

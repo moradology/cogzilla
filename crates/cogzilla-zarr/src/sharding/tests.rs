@@ -776,3 +776,307 @@ async fn evicted_shard_index_can_be_read_again() {
     assert_eq!(again.entries, [Some((0, 1))]);
     assert_eq!(cache.indices.read().unwrap().map.len(), 1);
 }
+
+mod recursive {
+    use super::*;
+    use crate::codecs::{PlaneSlicePlan, max_decoded_bytes_per_sample};
+    use crate::{ChunkWindowRequest, MemoryStore, ZarrCaps, decode_chunk_bytes};
+    use serde_json::json;
+
+    fn shard(shape: &[u64], codecs: Value) -> Value {
+        json!({"name":"sharding_indexed","configuration":{
+            "chunk_shape":shape, "codecs":codecs,
+            "index_codecs":[{"name":"bytes","configuration":{"endian":"little"}}]
+        }})
+    }
+
+    fn meta(shape: &[u64], codecs: Value) -> ArrayMeta {
+        ArrayMeta::from_v3_value(&json!({
+            "zarr_format":3, "node_type":"array", "data_type":"uint8", "shape":shape,
+            "chunk_grid":{"name":"regular","configuration":{"chunk_shape":shape}},
+            "fill_value":42, "codecs":codecs
+        }))
+        .unwrap()
+    }
+
+    fn index(words: &[u64]) -> Vec<u8> {
+        words.iter().copied().flat_map(u64::to_le_bytes).collect()
+    }
+
+    #[tokio::test]
+    async fn nested_read_ranges_only_the_requested_inner_shard() {
+        let leaf = shard(&[1, 1], json!(["bytes"]));
+        let outer = shard(&[1, 2], json!([leaf]));
+        let meta = meta(&[1, 4], json!([outer]));
+        let cfg = ShardingConfig::from_meta(&meta).unwrap().unwrap();
+        assert!(
+            PlaneSlicePlan::try_compile(
+                &meta,
+                &cfg.inner_chunk_shape,
+                &cfg.inner_codecs,
+                0,
+                1,
+                &[],
+                "k"
+            )
+            .unwrap()
+            .is_none()
+        );
+        // Invalid first inner shard must not be fetched or decoded.
+        let raw = [
+            vec![99, 8],
+            index(&[0, 1, u64::MAX, u64::MAX]),
+            index(&[0, 1, 1, 33]),
+        ]
+        .concat();
+        let mut store = MemoryStore::new();
+        store.insert("c/0/0", raw);
+        let store = CountingShardStore::new(store);
+        let cache = ShardIndexCache::new();
+        for _ in 0..2 {
+            let got = read_sharded_inner_chunk(&store, "", &meta, &cfg, &cache, &[0, 1])
+                .await
+                .unwrap();
+            assert_eq!(got, Some(vec![8, 42]));
+        }
+        assert_eq!(store.full_get_count(), 0);
+        assert_eq!(store.footer_gets(), [("c/0/0".into(), 32)]);
+        assert_eq!(
+            store.payload_range_gets(),
+            [("c/0/0".into(), 1, 34), ("c/0/0".into(), 1, 34)]
+        );
+    }
+
+    #[test]
+    fn shard_geometry_uses_transposed_dimensions() {
+        let transpose = json!({"name":"transpose","configuration":{"order":[1,0]}});
+        let valid = shard(&[3, 1], json!(["bytes"]));
+        let m = meta(&[2, 3], json!([transpose, valid]));
+        assert!(ShardingConfig::from_meta(&m).unwrap().is_none());
+        let raw = [vec![1, 2, 3, 4, 5, 6], index(&[0, 3, 3, 3])].concat();
+        assert_eq!(
+            decode_chunk_bytes(&m, &raw, "k").unwrap(),
+            [1, 2, 3, 4, 5, 6]
+        );
+        for shape in [vec![2, 1], vec![3], vec![0, 2]] {
+            let invalid = shard(&shape, json!(["bytes"]));
+            let m = meta(&[2, 3], json!([transpose, invalid]));
+            assert!(matches!(
+                max_decoded_bytes_per_sample(&m),
+                Err(ZarrError::BadField {
+                    field: "sharding_indexed.configuration.chunk_shape",
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn depth_limit_counts_ranged_outer_stage() {
+        let mut chain = json!(["bytes"]);
+        let mut raw = vec![5];
+        for depth in 1..=17 {
+            chain = json!([shard(&[1, 1], chain)]);
+            raw.extend(index(&[0, raw.len() as u64]));
+            if depth < 16 {
+                continue;
+            }
+            let m = meta(&[1, 1], chain.clone());
+            if depth == 16 {
+                assert!(m.stage_plan.is_some());
+                assert_eq!(decode_chunk_bytes(&m, &raw, "k").unwrap(), [5]);
+            } else {
+                assert!(
+                    ShardingConfig::from_meta(&m)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("depth")
+                );
+                assert!(
+                    decode_chunk_bytes(&m, &raw, "k")
+                        .unwrap_err()
+                        .to_string()
+                        .contains("depth")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_shard_chains_fail_during_planning() {
+        let leaf = shard(&[1, 1], json!(["bytes"]));
+        let mut cases = vec![
+            json!(["bytes", leaf]),
+            json!([leaf, "bytes"]),
+            json!([leaf, leaf]),
+            json!(["zstd", leaf]),
+            json!([leaf,{"name":"transpose","configuration":{"order":[1,0]}}]),
+            json!([shard(&[1, 1], json!(["bytes", "bytes"]))]),
+            json!([shard(&[1, 1], json!([]))]),
+        ];
+        for bad in [
+            json!({"index_location":"middle"}),
+            json!({"index_codecs":["bytes"]}),
+            json!({"index_codecs":[{"name":"bytes","configuration":{"endian":"wrong"}}]}),
+            json!({"index_codecs":[{"name":"bytes","configuration":{"endian":"big"}},"gzip"]}),
+            json!({"index_codecs":["crc32c",{"name":"bytes","configuration":{"endian":"big"}}]}),
+        ] {
+            let mut inner = leaf.clone();
+            inner["configuration"]
+                .as_object_mut()
+                .unwrap()
+                .extend(bad.as_object().unwrap().clone());
+            cases.push(json!([shard(&[1, 1], json!([inner]))]));
+            cases.push(json!([inner, "crc32c"]));
+        }
+        for chain in cases {
+            let m = meta(&[2, 2], chain);
+            assert!(m.stage_plan.is_none());
+            assert!(max_decoded_bytes_per_sample(&m).is_err(), "{:?}", m.codecs);
+        }
+    }
+
+    #[test]
+    fn buffered_shards_validate_ranges_checksums_and_missing_fill() {
+        for location in ["start", "end"] {
+            let mut codec = shard(&[1, 1], json!(["bytes"]));
+            codec["configuration"]["index_location"] = json!(location);
+            let mut m = meta(&[1, 1], json!([codec]));
+            assert!(decode_chunk_bytes(&m, &[0; 15], "k").is_err());
+            for (off, len, detail) in [
+                (1, 1, "overlaps"),
+                (17, 1, "exceeds"),
+                (u64::MAX - 1, 3, "overflows"),
+            ] {
+                let entry = index(&[off, len]);
+                let raw = if location == "start" {
+                    [entry, vec![0]].concat()
+                } else {
+                    [vec![0], entry].concat()
+                };
+                let err = decode_chunk_bytes(&m, &raw, "k").unwrap_err();
+                assert!(err.to_string().contains(detail), "{err}");
+            }
+            assert!(matches!(
+                decode_chunk_bytes(&m, &index(&[0, MAX_DECODED_CHUNK_BYTES as u64 + 1]), "k"),
+                Err(ZarrError::ChunkTooLarge { .. })
+            ));
+            assert_eq!(decode_chunk_bytes(&m, &[255; 16], "k").unwrap(), [42]);
+            m.fill_value = None;
+            m.fill_value_typed = None;
+            assert!(matches!(
+                decode_chunk_bytes(&m, &[255; 16], "k"),
+                Err(ZarrError::MissingChunk { .. })
+            ));
+            codec["configuration"]["index_codecs"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("crc32c"));
+            let m = meta(&[1, 1], json!([codec]));
+            let raw = [vec![255; 16], vec![0; 4]].concat();
+            assert!(
+                decode_chunk_bytes(&m, &raw, "k")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("crc32c")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_widening_and_index_sizes_checked_before_fetch() {
+        let wide = shard(
+            &[1, 1],
+            json!([
+                {"name":"astype","configuration":{"encode_dtype":"<u8"}},
+                {"name":"bytes","configuration":{"endian":"big"}}
+            ]),
+        );
+        let nested = shard(&[2, 2], json!([wide]));
+        let store = CountingShardStore::new(MemoryStore::new());
+        for (chain, expected) in [(json!([nested]), 32), (json!([nested, "zstd"]), 128)] {
+            let m = meta(&[4, 4], chain);
+            assert_eq!(max_decoded_bytes_per_sample(&m).unwrap(), 8);
+            let caps = ZarrCaps {
+                max_decoded_window_bytes: expected - 1,
+                ..Default::default()
+            };
+            let err = ChunkWindowRequest::new("", &m, 0, 0, 1, 1)
+                .with_caps(caps)
+                .read_chunk_window(&store)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ZarrError::CapExceeded {computed,..} if computed == expected),
+                "{err}"
+            );
+        }
+        assert_eq!(store.full_get_count(), 0);
+        assert!(store.footer_gets().is_empty());
+        let huge = 1 << 28;
+        // Oversized shard index (2^28 entries * 16 bytes > 128 MiB) is rejected at plan time.
+        let huge_index = meta(
+            &[1, huge],
+            json!([shard(&[1, 1], json!(["bytes"])), "gzip"]),
+        );
+        assert!(matches!(
+            max_decoded_bytes_per_sample(&huge_index),
+            Err(ZarrError::ChunkTooLarge { .. })
+        ));
+        // Unwritten chunks > 128 MiB must still open for metadata preflight and fill-only reads,
+        // and reject only when decoding a written payload.
+        let huge_unwritten = meta(&[1, huge], json!([shard(&[1, huge], json!(["bytes"]))]));
+        assert!(
+            ShardingConfig::from_meta(&huge_unwritten)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(max_decoded_bytes_per_sample(&huge_unwritten).unwrap(), 1);
+        let huge_wrapped = meta(
+            &[1, huge],
+            json!([shard(&[1, huge], json!(["bytes"])), "gzip"]),
+        );
+        assert_eq!(max_decoded_bytes_per_sample(&huge_wrapped).unwrap(), 1);
+        assert!(matches!(
+            decode_chunk_bytes(&huge_wrapped, &[], "k"),
+            Err(ZarrError::ChunkTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn nested_and_aliased_shard_decompression_shares_budget() {
+        // Build a 1-entry inner shard padded with 40 MiB of zeros, gzip-compressed to ~40 KiB,
+        // then alias 4 outer shard entries to that same compressed payload (4 * 40 MiB = 160 MiB
+        // > MAX_DECODED_CHUNK_BYTES = 128 MiB). The shared decompression budget must reject it.
+        let mut inner_shard = vec![0u8; 40 * 1024 * 1024];
+        // Valid 1-entry inner shard: 4-byte u32 payload at offset 0, followed by 16-byte index at end.
+        inner_shard[..4].copy_from_slice(&42u32.to_le_bytes());
+        let tail = inner_shard.len() - 16;
+        inner_shard[tail..tail + 8].copy_from_slice(&0u64.to_le_bytes());
+        inner_shard[tail + 8..tail + 16].copy_from_slice(&4u64.to_le_bytes());
+        let compressed = cogzilla_codec::CompressionCodec::Gzip
+            .compress(&inner_shard, 1)
+            .unwrap();
+        let mut outer = compressed.clone();
+        let clen = compressed.len() as u64;
+        for _ in 0..4 {
+            outer.extend_from_slice(&0u64.to_le_bytes());
+            outer.extend_from_slice(&clen.to_le_bytes());
+        }
+        let inner = shard(&[1, 1], json!(["bytes"]));
+        let m = meta(
+            &[1, 4],
+            json!([shard(&[1, 1], json!([inner, "gzip"])), "crc32c"]),
+        );
+        let crc = crc32c::crc32c(&outer);
+        outer.extend_from_slice(&crc.to_le_bytes());
+        let err = decode_chunk_bytes(&m, &outer, "bomb").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ZarrError::Codec { .. } | ZarrError::ChunkTooLarge { .. }
+            ),
+            "expected budget rejection, got {err:?}"
+        );
+    }
+}

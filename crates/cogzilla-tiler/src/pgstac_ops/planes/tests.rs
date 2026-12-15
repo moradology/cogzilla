@@ -979,6 +979,53 @@ async fn quality_expr_scores_raw_pre_expression_bands_and_validates_band_count()
 }
 
 #[tokio::test]
+async fn pgstac_part_preserves_uint8_dispersion_through_npy_and_geotiff() {
+    let store = MemoryByteStore::new();
+    let bbox = [0., 0., 1., 1.];
+    let scenes = [1., 2.].map(|v| {
+        let uri = format!("mem://dispersion_{v}.tif");
+        store.insert(
+            &uri,
+            make_typed_cog(1, 1, 1, bbox, 4326, SampleType::Uint8, None, |_, _, _| v),
+        );
+        vec![uri]
+    });
+    let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+    let mut job = make_planes_tile(
+        vec![AssetSpec {
+            name: "data".into(),
+            indexes: None,
+            expression: None,
+        }],
+        make_part_window(bbox, 1, 1, None, false),
+    );
+    job.array = true;
+    let look = Look {
+        asked: Some((OutputFormat::Npy, "application/x-binary")),
+        return_mask: false,
+        ..default_look()
+    };
+    for method in [Selection::Stdev, Selection::Iqr] {
+        job.selection = method;
+        let made = job
+            .picture(&tiler, &scenes, 1, 1, &look, |st, math| {
+                job.array_kind(st, math)
+            })
+            .await
+            .unwrap();
+        let header = cogzilla_raster::parse_npy_header(&made.0).unwrap();
+        assert_eq!(header.descr, "<f8");
+        assert_eq!(&made.0[header.data_offset..], &0.5_f64.to_le_bytes());
+        let (bytes, _) =
+            crate::encode::as_geotiff(made, true, bbox, 4326, false, Default::default());
+        let index = cogzilla_tiff::parse_cog(&bytes).unwrap();
+        assert_eq!(index.full_res().sample_type, SampleType::Float64);
+        let start = index.full_res().tile_offsets[0] as usize;
+        assert_eq!(&bytes[start..start + 8], &0.5_f64.to_le_bytes());
+    }
+}
+
+#[tokio::test]
 async fn mixed_dtype_mean_is_order_independent_175() {
     let store = MemoryByteStore::new();
     let bbox = [0.0, 0.0, 1.0, 1.0];

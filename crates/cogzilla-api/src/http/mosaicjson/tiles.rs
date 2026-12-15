@@ -114,7 +114,11 @@ fn handle_empty_mosaic_tile(
             mosaic, tms, tile.z, tile.x, tile.y, tile_wgs,
         ));
     }
-    if let Some(kind) = output_dtype {
+    let geotiff = ct == crate::http::format::GEOTIFF_CONTENT_TYPE;
+    let numeric = (geotiff || fmt == OutputFormat::Npy) && !crate::http::array_type::shown(pq);
+    let selection_dtype =
+        cogzilla_tiler::output::array::mosaic_selection_dtype(pq.pixel_selection, geotiff);
+    if let Some(kind) = output_dtype.or(selection_dtype.filter(|_| numeric)) {
         let dim = out_dim as usize;
         let bands = default_raw_band_count(bands, pq.pixel_selection);
         let npy = cogzilla_tiler::encode_npy_typed_f64(

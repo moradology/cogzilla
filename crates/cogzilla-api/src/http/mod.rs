@@ -19,7 +19,10 @@ mod contours;
 mod coverages;
 mod custom_dataset;
 pub mod dataset;
+#[cfg(test)]
+mod discovery_tests;
 mod dispatch;
+mod finalize;
 mod format;
 pub(crate) mod geo;
 mod html;

@@ -76,3 +76,13 @@ fn contour_extract_spec_enforces_custom_max_levels() {
     assert!(resolve_isoband_breaks(0.0, 20.0, &spec).is_ok());
     assert!(resolve_isoband_breaks(0.0, 50.0, &spec).is_err());
 }
+
+#[test]
+fn narrow_isoband_range_at_large_elevation() {
+    let spec = ContourExtractSpec::from_opts(Some(1e-6), None, None).unwrap();
+    let breaks = resolve_isoband_breaks(1024.0, 1024.000010, &spec).unwrap();
+    assert_eq!(breaks.len(), 11);
+    assert_eq!(breaks[0], 1024.0);
+    assert_eq!(breaks[10], 1024.000010);
+    assert!(breaks.windows(2).all(|pair| pair[0] < pair[1]));
+}

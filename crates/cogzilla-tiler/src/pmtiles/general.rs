@@ -238,13 +238,26 @@ pub fn render_pmtiles_general_terrain(
                     )));
                 }
             }
-            let mut plane = sample_general_plane(src, layout, opts.resample, 0);
-            for v in &mut plane {
-                *v = if v.is_finite() {
-                    prog.eval(&[*v])
-                } else {
-                    f32::NAN
-                };
+            let halo = prog.halo_pixels();
+            let mut plane = sample_general_plane(src, layout, opts.resample, halo);
+            if halo > 0 {
+                let mut interior = vec![f32::NAN; w * h];
+                let inputs = [plane.as_slice()];
+                prog.eval_plane_with_halo(
+                    &inputs[..prog.used_bands.len()],
+                    w + 2 * halo,
+                    h + 2 * halo,
+                    &mut interior,
+                );
+                plane = interior;
+            } else {
+                for v in &mut plane {
+                    *v = if v.is_finite() {
+                        prog.eval(&[*v])
+                    } else {
+                        f32::NAN
+                    };
+                }
             }
             (plane, *rescale, *colormap, None)
         }

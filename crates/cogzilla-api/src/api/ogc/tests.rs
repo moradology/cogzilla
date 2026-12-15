@@ -68,7 +68,7 @@ fn build_ogc_tileset_json_filters_zooms_strips_crs_and_applies_prefix() {
     assert!(self_href.contains("crs=EPSG:4326"));
 
     let item_href = links[2]["href"].as_str().unwrap();
-    assert!(item_href.starts_with("https://tiles.example.com/api/v1/cog/tiles/WebMercatorQuad/{tileMatrix}/{tileCol}/{tileRow}?"));
+    assert!(item_href.starts_with("https://tiles.example.com/api/v1/cog/tiles/WebMercatorQuad/{tileMatrix}/{tileCol}/{tileRow}.png?"));
     assert!(!item_href.contains("crs="));
     assert!(item_href.contains("bidx=1"));
 }
