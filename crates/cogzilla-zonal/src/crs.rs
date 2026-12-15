@@ -215,6 +215,47 @@ impl RawBounds {
 }
 
 impl PolygonMask {
+    /// Include edge samples when projecting a statistics grid envelope. A straight
+    /// source segment can bow outside the bounds of its projected endpoints.
+    pub fn densified_bbox_in_crs(&self, dst: &CrsModel) -> Option<[f64; 4]> {
+        let (src, mask) = self.source();
+        let mut bounds = self.bbox_in_crs(dst)?;
+        if same_crs(src, dst) {
+            return Some(bounds);
+        }
+        let project = transform_between(src, dst);
+        let exteriors = mask.polygons().iter().filter_map(|p| p.first());
+        let paths = exteriors
+            .map(|ring| (ring, true))
+            .chain(mask.lines().iter().map(|line| (line, false)));
+        const SEGMENTS: u32 = 32;
+        for (path, closed) in paths {
+            let end = path.first().filter(|_| closed);
+            for (&[x, y], &[u, v]) in path.iter().zip(path.iter().skip(1).chain(end)) {
+                let dx = u - x;
+                let dy = v - y;
+                if dx == 0. && dy == 0. {
+                    continue;
+                }
+                for i in 1..SEGMENTS {
+                    let t = f64::from(i) / f64::from(SEGMENTS);
+                    if let Some((u, v)) = project(x + t * dx, y + t * dy)
+                        && u.is_finite()
+                        && v.is_finite()
+                    {
+                        bounds = [
+                            bounds[0].min(u),
+                            bounds[1].min(v),
+                            bounds[2].max(u),
+                            bounds[3].max(v),
+                        ];
+                    }
+                }
+            }
+        }
+        Some(bounds)
+    }
+
     /// Empty mask (e.g. a Feature with `"geometry": null`), producing zero-count null statistics.
     pub fn empty() -> Self {
         Self::default()
@@ -482,6 +523,9 @@ impl PolygonMaskCrsExt for PolygonMask {
                 if same_crs(src, dst_crs) {
                     mask.rasterize_all_touched(&grid)
                 } else {
+                    // Keep source edges intact until exactcover can subdivide them
+                    // adaptively in pixel space. Projecting vertices first loses
+                    // cells touched only by the curve between those vertices.
                     mask.rasterize_all_touched_with(&grid, transform_between(src, dst_crs))
                 }
             })

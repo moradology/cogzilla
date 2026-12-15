@@ -579,7 +579,10 @@ pub(super) fn build_stats_options_with_bands(
     read: Option<cogzilla_tiler::SampleType>,
 ) -> Result<StatsOptions, TilerError> {
     let inputs = stats_inputs(pq);
-    core_stats_opts::build_stats_options_with_bands(&inputs, allow_expr, default_bands, read)
+    let mut opts =
+        core_stats_opts::build_stats_options_with_bands(&inputs, allow_expr, default_bands, read)?;
+    opts.dst_crs = pq.dst_crs.as_ref().map(|(crs, _)| crs.clone());
+    Ok(opts)
 }
 
 pub(super) use core_ogc::apply_point_filters;

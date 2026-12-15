@@ -92,7 +92,7 @@ pub(super) async fn handle_statistics(
     if let Some(raw_expr) = q.common.expr_raw.as_deref() {
         let _ = compile_zarr_pointwise_expressions(raw_expr, bands.len())?;
     }
-    let opts = crate::http::ogc::build_stats_options(&q.common, false)?;
+    let mut opts = crate::http::ogc::build_stats_options(&q.common, false)?;
 
     if q.common.zones_url.is_none() && (*method == Method::GET || body_bytes.is_empty()) {
         let body = reader
@@ -114,6 +114,8 @@ pub(super) async fn handle_statistics(
 
     let coord_crs_model = parse_coord_crs_opt(q.coord_crs)?;
 
+    opts.dst_crs = parse_coord_crs_opt(q.dst_crs)?;
+    opts.resample = q.zp.resample;
     let ds_bounds = reader.info().bounds_wgs84;
     let runner = ZarrMaskRunner {
         reader: Arc::clone(&reader),

@@ -262,6 +262,13 @@ pub async fn eval_stac_post_polygon_stats_native<S: CogBlockStore>(
     ortho: &OrthoOptions,
     apply_unscale: impl Fn(&mut RenderStyle),
 ) -> Result<Value, TilerError> {
+    let stats_opts = &StatsOptions {
+        dst_crs: dst_crs.cloned(),
+        width,
+        height,
+        resample,
+        ..stats_opts.clone()
+    };
     if let Some(bands) = dem_bands {
         return eval_post_dem_polygon_stats_native(
             tiler,

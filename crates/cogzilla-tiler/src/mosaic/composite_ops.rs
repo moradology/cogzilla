@@ -13,8 +13,8 @@ use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_zonal::histogram::HistDtype;
 use cogzilla_zonal::{
-    PolygonMask, StatsOptions, compute_exact_grid_polygon_stats,
-    compute_exact_grid_polygon_stats_f64, compute_f32_band_stats, compute_f64_band_stats,
+    PolygonMask, StatsOptions, compute_exact_grid_polygon_stats_in_crs,
+    compute_exact_grid_polygon_stats_in_crs_f64, compute_f32_band_stats, compute_f64_band_stats,
 };
 use serde_json::{Map, Value};
 
@@ -754,10 +754,14 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
     }
     let scenes = &scenes[..scenes.len().min(64)];
     let method = opts.pixel_selection;
-    let dst_crs = CrsModel::WGS84;
+    let dst_crs = poly_mask
+        .and(stats_opts.dst_crs.as_ref())
+        .cloned()
+        .unwrap_or(CrsModel::WGS84);
     let mut tracker = SceneErrorTracker::default();
 
     if let Some(mask) = poly_mask
+        && stats_opts.dst_crs.is_none()
         && opts.width.is_none()
         && opts.height.is_none()
         && scenes.iter().all(|s| s.len() == 1)
@@ -909,8 +913,12 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
                         eff_bbox[3] += 0.5 * px_dy;
                     }
                 }
+                if let Some(mask) = poly_mask {
+                    eff_bbox = crate::statistics::polygon_grid_bbox(mask, eff_bbox, &dst_crs)?;
+                }
                 let cap = crate::MaxSize::from_raw(opts.max_size).capped(4096);
-                let (w, h) = if matches!(tiler.get_or_build_crs(&cogs[0]), Ok(CrsModel::WGS84))
+                let (w, h) = if dst_crs.is_wgs84_degrees()
+                    && matches!(tiler.get_or_build_crs(&cogs[0]), Ok(CrsModel::WGS84))
                     && full.pixel_to_crs.b.abs() < 1e-12
                     && full.pixel_to_crs.d.abs() < 1e-12
                     && full.pixel_to_crs.a.abs() > 1e-12
@@ -1160,7 +1168,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             poly_mask,
             &eff_opts,
             &key_desc,
-            compute_exact_grid_polygon_stats_f64,
+            compute_exact_grid_polygon_stats_in_crs_f64,
             compute_f64_band_stats,
         )?
     } else {
@@ -1178,7 +1186,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             poly_mask,
             &eff_opts,
             &key_desc,
-            compute_exact_grid_polygon_stats,
+            compute_exact_grid_polygon_stats_in_crs,
             compute_f32_band_stats,
         )?
     };
@@ -1188,6 +1196,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
 type PolyStatsFn<T> = fn(
     &[(&str, &str, &[T])],
     [f64; 4],
+    &CrsModel,
     usize,
     usize,
     &PolygonMask,
@@ -1224,6 +1233,7 @@ fn finalize_mosaic_stats_planes<T>(
         return Ok(compute_poly(
             &plane_refs,
             eff_bbox,
+            eff_opts.dst_crs.as_ref().unwrap_or(&CrsModel::WGS84),
             out_w,
             out_h,
             mask,
