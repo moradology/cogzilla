@@ -417,3 +417,221 @@ fn decode_manifest_geoparquet_rejects_corrupt_scene_ids() {
         "expected scene_ids parse error, got: {err}"
     );
 }
+
+fn external_manifest(scene_schema: &str, levels: &[i16]) -> Vec<u8> {
+    use parquet::data_type::{ByteArray, ByteArrayType, Int32Type};
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+    let schema = parse_message_type(&format!(
+        "message manifest {{
+        REQUIRED BYTE_ARRAY patch_id (UTF8);
+        REQUIRED INT32 epsg;
+        REQUIRED BYTE_ARRAY affine (UTF8);
+        REQUIRED INT32 width;
+        REQUIRED INT32 height;
+        {scene_schema}
+    }}"
+    ))
+    .unwrap();
+    let mut writer =
+        SerializedFileWriter::new(Vec::new(), schema.into(), Default::default()).unwrap();
+    let mut rg = writer.next_row_group().unwrap();
+    for i in 0..5 {
+        let mut col = rg.next_column().unwrap().unwrap();
+        if i == 0 || i == 2 {
+            let values = if i == 0 {
+                ["a", "b", "c", "d"]
+            } else {
+                ["[1,0,179,0,-1,1]"; 4]
+            };
+            col.typed::<ByteArrayType>()
+                .write_batch(&values.map(ByteArray::from), None, None)
+                .unwrap();
+        } else {
+            col.typed::<Int32Type>()
+                .write_batch(&[if i == 1 { 4326 } else { 1 }; 4], None, None)
+                .unwrap();
+        }
+        col.close().unwrap();
+    }
+    if let Some(mut col) = rg.next_column().unwrap() {
+        if levels.is_empty() {
+            col.typed::<Int32Type>()
+                .write_batch(&[1, 2, 3, 4], None, None)
+                .unwrap();
+        } else if scene_schema.contains("INT32 element") {
+            col.typed::<Int32Type>()
+                .write_batch(&[1, 2, 3], Some(levels), Some(&[0, 1, 0, 0, 0]))
+                .unwrap();
+        } else {
+            let values = ["one", "two", "三"].map(ByteArray::from);
+            col.typed::<ByteArrayType>()
+                .write_batch(
+                    &values[..levels.iter().filter(|&&l| l == 3).count()],
+                    Some(levels),
+                    Some(&[0, 1, 0, 0, 0]),
+                )
+                .unwrap();
+        }
+        col.close().unwrap();
+    }
+    rg.close().unwrap();
+    writer.into_inner().unwrap()
+}
+
+const LIST_SCHEMA: &str = "OPTIONAL GROUP scene_ids (LIST) {
+    REPEATED GROUP list { OPTIONAL BYTE_ARRAY element (UTF8); }
+}";
+
+#[test]
+fn load_manifest_native_scene_ids_preserves_rows_and_order() {
+    let dir = TestTempDir::new("native");
+    let path = dir.path().join("external.parquet");
+    // Two entries, empty list, null list, then one entry.
+    std::fs::write(&path, external_manifest(LIST_SCHEMA, &[3, 3, 1, 0, 3])).unwrap();
+    let rows = load_manifest(&path).unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0].scene_ids, ["one", "two"]);
+    assert!(rows[1].scene_ids.is_empty() && rows[2].scene_ids.is_empty());
+    assert_eq!(rows[3].scene_ids, ["三"]);
+    // The manifest writer uses scalar UTF-8 JSON. Verify the same values on that path.
+    let json_path = dir.path().join("json-scenes.parquet");
+    write_manifest(&json_path, &rows).unwrap();
+    assert_eq!(load_manifest(&json_path).unwrap(), rows);
+    assert!(
+        decode_manifest_geoparquet(&external_manifest("", &[]))
+            .unwrap()
+            .iter()
+            .all(|p| p.scene_ids.is_empty())
+    );
+}
+
+#[test]
+fn reject_unsupported_scene_ids_and_null_elements() {
+    for bytes in [
+        external_manifest("REQUIRED INT32 scene_ids;", &[]),
+        external_manifest(
+            &LIST_SCHEMA.replace("BYTE_ARRAY element (UTF8)", "INT32 element"),
+            &[3, 3, 1, 0, 3],
+        ),
+        external_manifest(&LIST_SCHEMA.replace(" (UTF8)", ""), &[3, 3, 1, 0, 3]),
+        external_manifest(&LIST_SCHEMA.replace(" (LIST)", ""), &[3, 3, 1, 0, 3]),
+        external_manifest(LIST_SCHEMA, &[3, 2, 1, 0, 3]),
+    ] {
+        let err = decode_manifest_geoparquet(&bytes).unwrap_err().to_string();
+        assert!(err.contains("scene_ids"), "{err}");
+    }
+}
+
+fn manifest_geometry(patches: &[ManifestPatch]) -> (serde_json::Value, Vec<u8>) {
+    let bytes = encode_manifest_geoparquet(patches).unwrap();
+    assert_eq!(decode_manifest_geoparquet(&bytes).unwrap(), patches);
+    let file = ParquetFile::from_slice(&bytes).unwrap();
+    let meta = file.metadata();
+    let geo: serde_json::Value = serde_json::from_str(&meta.key_value_metadata()["geo"]).unwrap();
+    let info = &geo["columns"]["geometry"];
+    let covering = info["covering"]["bbox"]["xmin"][0].as_str().unwrap();
+    let leaf = |path: &[&str]| meta.leaf_by_path(path).unwrap().leaf_index();
+    let geom = leaf(&["geometry"]);
+    let xmin = leaf(&[covering, "xmin"]);
+    let xmax = leaf(&[covering, "xmax"]);
+    let mut cols = file
+        .plan(0, &[geom, xmin, xmax])
+        .unwrap()
+        .admit(&Unbounded)
+        .unwrap()
+        .decode_file_bytes(&bytes, &DecodeOptions::new())
+        .unwrap();
+    for (index, axis) in [(xmin, 0), (xmax, 2)] {
+        let values = cols.take(index).unwrap().into_flat_f64().unwrap();
+        assert_eq!(values[0], info["bbox"][axis].as_f64());
+    }
+    let wkb = cols.take(geom).unwrap().into_flat_bytes().unwrap();
+    (info.clone(), wkb.into_iter().next().unwrap().unwrap())
+}
+
+#[test]
+fn antimeridian_manifest_covers_both_pixel_centers() {
+    use parqour::wkb::{WkbCoordIter, WkbDecodeError, WkbValidation, WkbVisitor, walk_wkb};
+    #[derive(Default)]
+    struct Rings(Vec<Vec<[f64; 2]>>);
+    impl WkbVisitor for Rings {
+        fn begin_polygon(&mut self, n: usize) -> Result<(), WkbDecodeError> {
+            assert_eq!(n, 1);
+            Ok(())
+        }
+        fn on_ring(&mut self, coords: WkbCoordIter<'_>) -> Result<(), WkbDecodeError> {
+            self.0.push(coords.collect());
+            Ok(())
+        }
+    }
+    for (west, east) in [(179., 181.), (179., -179.), (-181., -179.)] {
+        let p = ManifestPatch {
+            epsg: 4326,
+            affine: [1., 0., west, 0., -1., 1.],
+            width: 2,
+            height: 1,
+            bbox: [west, 0., east, 1.],
+            ..sample_patch("seam", None)
+        };
+        let (info, wkb) = manifest_geometry(std::slice::from_ref(&p));
+        assert_eq!(&wkb[..9], &[1, 6, 0, 0, 0, 2, 0, 0, 0]);
+        assert_eq!(info["geometry_types"], serde_json::json!(["MultiPolygon"]));
+        assert_eq!(info["bbox"], serde_json::json!([-180., 0., 180., 1.]));
+        let mut rings = Rings::default();
+        walk_wkb(&wkb, WkbValidation::Strict, &mut rings).unwrap();
+        assert_eq!(rings.0.len(), 2);
+        let mut area = 0.;
+        for ring in &rings.0 {
+            assert_eq!(ring.len(), 5);
+            assert_eq!(ring.first(), ring.last());
+            assert!(
+                ring.iter()
+                    .all(|[x, y]| x.abs() <= 180. && (0.0..=1.0).contains(y))
+            );
+            for edge in ring.windows(2) {
+                let [[x, y], [u, v]] = [edge[0], edge[1]];
+                area += (x * v - y * u) / 2.;
+            }
+        }
+        assert_eq!(area, 2.);
+        // Both exterior rings are convex and counterclockwise.
+        let contains = |x: f64| {
+            rings.0.iter().any(|r| {
+                r.windows(2).all(|edge| {
+                    let [[a, b], [c, d]] = [edge[0], edge[1]];
+                    (c - a) * (0.5 - b) > (d - b) * (x - a)
+                })
+            })
+        };
+        assert!(contains(179.5) && contains(-179.5) && !contains(0.));
+        let (mixed, _) = manifest_geometry(&[p, sample_patch("normal", None)]);
+        assert_eq!(
+            mixed["geometry_types"],
+            serde_json::json!(["Polygon", "MultiPolygon"])
+        );
+        assert_eq!(mixed["bbox"], serde_json::json!([-180., 0., 180., 37.8]));
+    }
+}
+
+#[test]
+fn manifest_single_polygon_longitude_controls() {
+    for (west, east, left, right) in [
+        (10., 20., 10., 20.),
+        (190., 200., -170., -160.),
+        (179., 180., 179., 180.),
+        (180., 181., -180., -179.),
+        (10., 370., -180., 180.),
+        (-200., 200., -180., 180.),
+    ] {
+        let p = ManifestPatch {
+            bbox: [west, 0., east, 1.],
+            ..sample_patch("control", None)
+        };
+        let (info, wkb) = manifest_geometry(&[p]);
+        let expected = [left, 0., right, 1.];
+        assert_eq!(wkb, encode_wkb_bbox_polygon(expected));
+        assert_eq!(info["geometry_types"], serde_json::json!(["Polygon"]));
+        assert_eq!(info["bbox"], serde_json::json!(expected));
+    }
+}
