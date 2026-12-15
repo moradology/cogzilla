@@ -2789,20 +2789,38 @@ fn gray_alpha_overview_avoids_declared_nodata() {
 
 #[test]
 fn forced_bigtiff_aligns_ifds_and_out_of_line_values() {
-    for (size, tiled) in [(1, false), (32, true)] {
-        let spec = sizing_spec_2836(
+    for (size, tiled, sample_format, mask) in [
+        (1, false, true, false),
+        (1, false, false, true),
+        (32, true, true, false),
+        (32, true, true, true),
+        (32, true, false, false),
+    ] {
+        let mut spec = sizing_spec_2836(
             (size, size),
             1,
-            GeoTiffSample::F32,
+            if sample_format {
+                GeoTiffSample::F32
+            } else {
+                GeoTiffSample::U8
+            },
             GeoTiffLayout::Chunky,
-            Some("-12345.25"),
+            Some(if sample_format { "-12345.25" } else { "255" }),
         );
+        spec.sample_format_tag = sample_format;
         let options = GeoTiffWriteOptions {
             bigtiff: BigTiffMode::Force,
             ..sizing_options_2836(tiled.then_some(16), tiled)
         };
-        let file =
-            write_geotiff_with_options(&spec, options, |buf| buf.put_bytes(0, spec.pixel_bytes()));
+        let (pixel_size, corner) = spec.pixel_size_and_corner();
+        let file = write_geotiff_placed_with_options_and_mask(
+            &TiffValidityPlan::declared(&spec),
+            GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
+            options,
+            OverviewValidity::default(),
+            mask.then(|| vec![1; (size * size) as usize]),
+            |buf| buf.put_bytes(0, spec.pixel_bytes()),
+        );
         assert_eq!(&file[..4], b"II+\0");
         let word = |at: usize| u64::from_le_bytes(file[at..at + 8].try_into().unwrap()) as usize;
         let mut next = word(8);
@@ -2810,6 +2828,7 @@ fn forced_bigtiff_aligns_ifds_and_out_of_line_values() {
         while next != 0 {
             assert_eq!(next % 8, 0);
             let end = next + 8 + 20 * word(next);
+            let mut external_tags = Vec::new();
             for entry in (next + 8..end).step_by(20) {
                 let ty = u16::from_le_bytes(file[entry + 2..entry + 4].try_into().unwrap());
                 let width = match ty {
@@ -2820,12 +2839,19 @@ fn forced_bigtiff_aligns_ifds_and_out_of_line_values() {
                     _ => panic!("unexpected tag type {ty}"),
                 };
                 if width * word(entry + 4) > 8 {
-                    assert_eq!(word(entry + 12) % 8, 0, "entry at {entry}");
+                    let tag = u16::from_le_bytes(file[entry..entry + 2].try_into().unwrap());
+                    assert_eq!(word(entry + 12) % 8, 0, "tag {tag} at {entry}");
+                    external_tags.push(tag);
+                }
+            }
+            if count == 0 {
+                for tag in [33550, 33922, 34735] {
+                    assert!(external_tags.contains(&tag), "missing external tag {tag}");
                 }
             }
             next = word(end);
             count += 1;
         }
-        assert_eq!(count, if tiled { 2 } else { 1 });
+        assert_eq!(count, (1 + usize::from(tiled)) * (1 + usize::from(mask)));
     }
 }

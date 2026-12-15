@@ -607,6 +607,64 @@ fn wgs84_3d_antimeridian_scale_and_geokeys() {
 }
 
 #[test]
+fn nzgd49_antimeridian_extent_and_geokeys() {
+    let spec = GeoTiffSpec {
+        width: 3,
+        height: 1,
+        bbox: [170.0, -45.0, -175.0, -40.0],
+        epsg: 4272,
+        ..planar(GeoTiffSample::U8, 1, GeoTiffPhotometric::MinIsBlack, &[])
+    };
+    let file = write_geotiff(&spec, |buf| buf.put_slice(&[1, 2, 3]));
+    let ifd = read_ifd(&file);
+    assert_eq!(
+        ifd.shorts(34735),
+        [1, 1, 0, 3, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4272]
+    );
+    let scale = ifd.doubles(33550);
+    let tie = ifd.doubles(33922);
+    assert_eq!(tie, [0.0, 0.0, 0.0, 170.0, -40.0, 0.0]);
+    assert_eq!(tie[3] + scale[0] * f64::from(spec.width), 185.0);
+    assert_eq!(tie[4] - scale[1] * f64::from(spec.height), -45.0);
+}
+
+#[test]
+fn paris_meridian_geographic_extent_uses_grads() {
+    let spec = GeoTiffSpec {
+        width: 2,
+        height: 1,
+        bbox: [199.0, 0.0, -199.0, 1.0],
+        epsg: 4807,
+        ..planar(GeoTiffSample::U8, 1, GeoTiffPhotometric::MinIsBlack, &[])
+    };
+    assert_eq!(spec.pixel_size_and_corner().0, [1.0, 1.0]);
+}
+
+#[test]
+fn wide_integer_nodata_tag_matches_stored_pixel() {
+    for (kind, value) in [
+        (SampleType::Uint64, 1_i64 << 60),
+        (SampleType::Int64, -(1_i64 << 62)),
+    ] {
+        let file = write_geotiff_typed_f64_with_nodata_and_options(
+            &[f64::NAN, 1.0],
+            1,
+            kind,
+            Some(value as f64),
+            GeoTiffGridSpec::uncompressed(2, 1, GEO, 4326, false),
+        );
+        let ifd = read_ifd(&file);
+        assert_eq!(
+            ifd.payload(TAG_GDAL_NODATA, TYPE_ASCII),
+            format!("{value}\0").as_bytes()
+        );
+        let start = ifd.longs(TAG_STRIP_OFFSETS)[0] as usize;
+        assert_eq!(&file[start..start + 8], &value.to_le_bytes());
+        assert_eq!(&file[start + 8..start + 16], &1_i64.to_le_bytes());
+    }
+}
+
+#[test]
 fn extended_shifted_geographic_fiji_antimeridian_geokeys_and_scale() {
     // Fiji 1986 (EPSG:4720) is a Helmert-shifted geographic CRS in SHIFTED_GCS that
     // naturally straddles the antimeridian. Verify GeoKeys (1024=2, 2048=4720) and
