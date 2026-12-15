@@ -423,43 +423,51 @@ fn retype_big_endian_single_strip_float() {
         for bits in [32u32, 64] {
             let mut src = Vec::from(&b"MM"[..]);
             let offset = if big {
-                16 + 8 + 10 * 20 + 8
+                16 + 8 + 11 * 20 + 8
             } else {
-                8 + 2 + 10 * 12 + 4
+                8 + 2 + 11 * 12 + 4
             };
+            let matrix_offset = offset + bits / 8;
             if big {
                 src.put_u16(43);
                 src.put_u16(8);
                 src.put_u16(0);
                 src.put_u64(16);
-                src.put_u64(10);
+                src.put_u64(11);
             } else {
                 src.put_u16(42);
                 src.put_u32(8);
-                src.put_u16(10);
+                src.put_u16(11);
             }
-            for (tag, ty, value) in [
-                (TAG_IMAGE_WIDTH, TYPE_LONG, 1),
-                (TAG_IMAGE_LENGTH, TYPE_LONG, 1),
-                (TAG_BITS_PER_SAMPLE, TYPE_SHORT, bits),
-                (TAG_COMPRESSION, TYPE_SHORT, 1),
-                (TAG_PHOTOMETRIC, TYPE_SHORT, 1),
-                (TAG_STRIP_OFFSETS, TYPE_LONG, offset),
-                (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1),
-                (TAG_ROWS_PER_STRIP, TYPE_LONG, 1),
-                (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, bits / 8),
-                (TAG_SAMPLE_FORMAT, TYPE_SHORT, 3),
+            for (tag, ty, count, value) in [
+                (TAG_IMAGE_WIDTH, TYPE_LONG, 1u32, 1),
+                (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 1),
+                (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, bits),
+                (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
+                (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
+                (TAG_STRIP_OFFSETS, TYPE_LONG, 1, offset),
+                (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
+                (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 1),
+                (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, bits / 8),
+                (TAG_SAMPLE_FORMAT, TYPE_SHORT, 1, 3),
+                (TAG_MODEL_TRANSFORMATION, TYPE_DOUBLE, 16, matrix_offset),
             ] {
                 src.put_u16(tag);
                 src.put_u16(ty);
                 if big {
-                    src.put_u64(1);
+                    src.put_u64(u64::from(count));
                 } else {
-                    src.put_u32(1);
+                    src.put_u32(count);
                 }
-                src.put_u32(if ty == TYPE_SHORT { value << 16 } else { value });
                 if big {
-                    src.put_u32(0);
+                    if count > 1 {
+                        src.put_u64(u64::from(value));
+                    } else {
+                        src.put_u32(if ty == TYPE_SHORT { value << 16 } else { value });
+                        src.put_u32(0);
+                    }
+                } else {
+                    src.put_u32(if ty == TYPE_SHORT { value << 16 } else { value });
                 }
             }
             src.resize(offset as usize, 0); // null next IFD
@@ -467,6 +475,12 @@ fn retype_big_endian_single_strip_float() {
                 src.extend([0x3f, 0x80, 0, 0]);
             } else {
                 src.put_f64(1.);
+            }
+            for v in [
+                1.0_f64, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                1.0,
+            ] {
+                src.put_f64(v);
             }
             let out = retype_f32_geotiff(&src, T::Uint8, false).unwrap();
             let index = crate::parse_cog(&out).unwrap();
