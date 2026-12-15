@@ -2,11 +2,18 @@
 
 use std::sync::Arc;
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use cogzilla_api::{Config, TileEngine, boot_engine, handle_bytes_request, is_binary_content_type};
 use lambda_http::{
-    Body, Error, Request, RequestExt, Response, request::RequestContext, run, service_fn,
+    Body, Error, LambdaEvent, Request, RequestExt, Response, TransformResponse,
+    aws_lambda_events::query_map::QueryMap,
+    http::{self, HeaderMap, Uri},
+    lambda_runtime,
+    request::{LambdaRequest, RequestContext, RequestOrigin},
+    service_fn,
 };
+use url::Url;
 
 fn stage_remainder<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     match path.strip_prefix(prefix)? {
@@ -22,6 +29,123 @@ fn stage_remainder<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
 fn lambda_http_prepended_stage(raw_path: &str, stage: &str) -> bool {
     std::env::var("AWS_LAMBDA_HTTP_IGNORE_STAGE_IN_PATH").is_err()
         && !raw_path.starts_with(&format!("/{stage}/"))
+}
+
+/// Mirror lambda_http 0.14.0's build_request_uri before its infallible conversion.
+/// Only single-value headers participate here, even for ALB.
+fn request_base(
+    headers: &HeaderMap,
+    domain: Option<&str>,
+    path: Option<&str>,
+    stage: Option<&str>,
+) -> Option<String> {
+    let raw = path.unwrap_or_default();
+    if !raw.is_empty() && !raw.starts_with('/') {
+        return None;
+    }
+    let path = match stage {
+        Some(s) if s != "$default" && lambda_http_prepended_stage(raw, s) => format!("/{s}{raw}"),
+        _ => raw.to_owned(),
+    };
+    let host = headers.get("host").and_then(|h| h.to_str().ok()).or(domain);
+    if let Some(host) = host {
+        let scheme = headers
+            .get("x-forwarded-proto")
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("https");
+        host.parse::<http::uri::Authority>().ok()?;
+        scheme.parse::<http::uri::Scheme>().ok()?;
+        Some(Url::parse(&format!("{scheme}://{host}{path}")).ok()?.into())
+    } else {
+        Some(
+            Url::parse(&format!("http://localhost{path}"))
+                .ok()?
+                .path()
+                .to_owned(),
+        )
+    }
+}
+
+const MAX_URI_LEN: usize = 65_534;
+
+fn query_fits(base: &str, map: &QueryMap) -> bool {
+    if map.is_empty() {
+        return true;
+    }
+    // QueryMap::iter indexes values[0] even for an empty array. Its serialized
+    // representation exposes the lists without invoking that iterator.
+    let Ok(serde_json::Value::Object(entries)) = serde_json::to_value(map) else {
+        return false;
+    };
+    let mut len = base.len();
+    for (key, values) in entries {
+        let Some(values) = values.as_array().filter(|v| !v.is_empty()) else {
+            return false;
+        };
+        for value in values {
+            let Some(value) = value.as_str() else {
+                return false;
+            };
+            // Worst-case percent encoding plus '?' or '&' and '=' per pair.
+            len += 3 * (key.len() + value.len()) + 2;
+            if len > MAX_URI_LEN {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn event_is_convertible(event: &LambdaRequest) -> bool {
+    let (uri_ok, encoded, body) = match event {
+        LambdaRequest::ApiGatewayV1(e) => {
+            let ctx = &e.request_context;
+            let base = request_base(
+                &e.headers,
+                ctx.domain_name.as_deref(),
+                e.path.as_deref(),
+                ctx.stage.as_deref(),
+            );
+            let query = if e.multi_value_query_string_parameters.is_empty() {
+                &e.query_string_parameters
+            } else {
+                &e.multi_value_query_string_parameters
+            };
+            (
+                base.is_some_and(|s| query_fits(&s, query) && Uri::try_from(s).is_ok()),
+                e.is_base64_encoded,
+                &e.body,
+            )
+        }
+        LambdaRequest::ApiGatewayV2(e) => {
+            let ctx = &e.request_context;
+            let base = request_base(
+                &e.headers,
+                ctx.domain_name.as_deref(),
+                e.raw_path.as_deref(),
+                ctx.stage.as_deref(),
+            );
+            let valid = base.is_some_and(|mut uri| {
+                if let Some(q) = e.raw_query_string.as_deref().filter(|q| !q.is_empty()) {
+                    uri.push('?');
+                    uri.push_str(q);
+                }
+                Uri::try_from(uri).is_ok()
+            });
+            (valid, e.is_base64_encoded, &e.body)
+        }
+        LambdaRequest::Alb(e) => {
+            // The adapter decodes both maps before selecting the multi-value map.
+            let base = request_base(&e.headers, None, e.path.as_deref(), None);
+            let valid = base.is_some_and(|s| {
+                query_fits(&s, &e.multi_value_query_string_parameters)
+                    && query_fits(&s, &e.query_string_parameters)
+                    && Uri::try_from(s).is_ok()
+            });
+            (valid, e.is_base64_encoded, &e.body)
+        }
+    };
+    uri_ok && (!encoded || body.as_ref().is_none_or(|b| STANDARD.decode(b).is_ok()))
 }
 
 /// Whether `domain` is an AWS API Gateway default `execute-api` endpoint (across commercial,
@@ -127,7 +251,84 @@ fn apply_stage_routing(event: Request) -> (lambda_http::http::request::Parts, Bo
             parts.headers.insert("x-forwarded-prefix", hv);
         }
     }
+    // ALB multi-value headers are merged only after lambda_http builds the URI.
+    if matches!(
+        parts.extensions.get::<RequestContext>(),
+        Some(RequestContext::Alb(_))
+    ) && parts.uri.scheme().is_none()
+        && let Some(host) = parts.headers.get("host").and_then(|v| v.to_str().ok())
+    {
+        let proto = parts
+            .headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .map(str::trim)
+            .filter(|p| matches!(*p, "http" | "https"))
+            .unwrap_or("https");
+        if let Ok(uri) = Uri::builder()
+            .scheme(proto)
+            .authority(host)
+            .path_and_query(parts.uri.path_and_query().map_or("/", |p| p.as_str()))
+            .build()
+        {
+            parts.uri = uri;
+        }
+    }
     (parts, body)
+}
+
+// lambda_http exposes its serialized envelope type through this future's output.
+type EnvelopeFuture = TransformResponse<'static, Response<Body>, Error>;
+
+fn transform(origin: RequestOrigin, response: Response<Body>) -> EnvelopeFuture {
+    TransformResponse::Request(origin, Box::pin(std::future::ready(Ok(response))))
+}
+
+#[derive(Default)]
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn guard_response(
+    response: Response<Body>,
+    origin: RequestOrigin,
+) -> <EnvelopeFuture as Future>::Output {
+    let limit = if matches!(origin, RequestOrigin::Alb) {
+        1_048_576
+    } else {
+        6_291_456
+    };
+    let headers = response.headers().clone();
+    let envelope = transform(origin.clone(), response).await?;
+    // Count the exact wire representation without buffering a second copy.
+    let mut size = ByteCount::default();
+    serde_json::to_writer(&mut size, &envelope)?;
+    if size.0 <= limit {
+        return Ok(envelope);
+    }
+    let mut error = Response::builder()
+        .status(413)
+        .header("content-type", "application/json")
+        .header("cache-control", "no-store")
+        .body(Body::Text(
+            r#"{"detail":"Response exceeds the Lambda payload limit"}"#.into(),
+        ))?;
+    for (name, value) in &headers {
+        if name == "vary" || name.as_str().starts_with("access-control-") {
+            error.headers_mut().append(name, value.clone());
+        }
+    }
+    transform(origin, error).await
 }
 
 /// Core AWS Lambda HTTP handler: translates `lambda_http::Request` into `cogzilla-api`'s
@@ -164,6 +365,22 @@ async fn lambda_handler(engine: Arc<TileEngine>, event: Request) -> Result<Respo
     Ok(Response::from_parts(rparts, out_body))
 }
 
+async fn handle_event(
+    engine: Arc<TileEngine>,
+    ev: LambdaEvent<LambdaRequest>,
+) -> Result<Response<Body>, Error> {
+    if !event_is_convertible(&ev.payload) {
+        return Ok(Response::builder()
+            .status(400)
+            .header("content-type", "application/json")
+            .body(Body::Text(
+                r#"{"detail":"Invalid Lambda HTTP request"}"#.into(),
+            ))?);
+    }
+    let req = Request::from(ev.payload).with_lambda_context(ev.context);
+    lambda_handler(engine, req).await
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     tracing_subscriber::fmt()
@@ -182,9 +399,12 @@ async fn main() -> Result<(), Error> {
         "cogzilla-lambda initialized"
     );
 
-    run(service_fn(move |event: Request| {
-        let eng = engine.clone();
-        async move { lambda_handler(eng, event).await }
+    lambda_runtime::run(service_fn(move |ev: LambdaEvent<LambdaRequest>| {
+        let engine = engine.clone();
+        async move {
+            let origin = ev.payload.request_origin();
+            guard_response(handle_event(engine, ev).await?, origin).await
+        }
     }))
     .await
 }

@@ -219,7 +219,7 @@ fn stage_routing_matches_aws_api_gateway_oracle() {
     ];
     for (path, query, stage, ctx_path, want, want_prefix) in v1_cases {
         let json = apigw_v1_event_json(path, query, stage, ctx_path);
-        let req = lambda_http::request::from_str(&json).expect("valid API GW v1 event");
+        let req = fixture_request(&json);
         let (got, prefix) = routed(req);
         if query == null {
             assert_eq!(got, want, "v1 {stage} {path} {ctx_path}");
@@ -251,7 +251,7 @@ fn stage_routing_matches_aws_api_gateway_oracle() {
             None,
         )
         .replace("api-id.execute-api.us-east-1.amazonaws.com", domain);
-        routed(lambda_http::request::from_str(&json).expect("valid API GW v2 event"))
+        routed(fixture_request(&json))
     };
     let exec = "api-id.execute-api.us-east-1.amazonaws.com";
     let custom = "maps.example.com";
@@ -323,14 +323,14 @@ fn stage_routing_matches_aws_api_gateway_oracle() {
     // v1 missing `requestContext.path`: fall back to execute-api domain detection.
     let v1_no_ctx_path_exec = apigw_v1_event_json("/colorMaps", null, "prod", "/prod/colorMaps")
         .replace(r#""path": "/prod/colorMaps","#, "");
-    let req = lambda_http::request::from_str(&v1_no_ctx_path_exec).expect("valid v1 event");
+    let req = fixture_request(&v1_no_ctx_path_exec);
     assert_eq!(
         routed(req),
         ("/colorMaps".to_string(), Some("/prod".to_string()))
     );
     let v1_no_ctx_path_custom =
         v1_no_ctx_path_exec.replace("api-id.execute-api.us-east-1.amazonaws.com", custom);
-    let req = lambda_http::request::from_str(&v1_no_ctx_path_custom).expect("valid v1 event");
+    let req = fixture_request(&v1_no_ctx_path_custom);
     assert_eq!(routed(req), ("/colorMaps".to_string(), None));
 
     // ALB: no stage concept, path and query forwarded unchanged.
@@ -343,7 +343,7 @@ fn stage_routing_matches_aws_api_gateway_oracle() {
         "body": "",
         "isBase64Encoded": false
     }"#;
-    let req = lambda_http::request::from_str(alb).expect("valid ALB event");
+    let req = fixture_request(alb);
     assert_eq!(
         routed(req),
         ("/prod/colorMaps/viridis?f=json".to_string(), None)
@@ -454,7 +454,7 @@ async fn apigw_v2_named_stage_strips_prefix_and_injects_forwarded_prefix() {
         r#"{"host":"api.example.com","x-forwarded-proto":"https"}"#,
         None,
     );
-    let req = lambda_http::request::from_str(&json).expect("valid API GW v2 event");
+    let req = fixture_request(&json);
     let resp = lambda_handler(engine, req).await.unwrap();
     assert_eq!(resp.status(), 200);
     assert_eq!(
@@ -483,7 +483,7 @@ async fn apigw_v2_named_stage_strips_prefix_and_injects_forwarded_prefix() {
         r#"{"host":"api.example.com","x-forwarded-proto":"https"}"#,
         None,
     );
-    let root_req = lambda_http::request::from_str(&root_json).expect("valid API GW v2 root");
+    let root_req = fixture_request(&root_json);
     let root_resp = lambda_handler(engine2, root_req).await.unwrap();
     assert_eq!(root_resp.status(), 200);
     match root_resp.body() {
@@ -510,7 +510,7 @@ async fn apigw_v2_default_stage_and_custom_domain_do_not_inject_stage_prefix() {
         r#"{"host":"default.example.com","x-forwarded-proto":"https"}"#,
         None,
     );
-    let req = lambda_http::request::from_str(&default_json).expect("valid $default event");
+    let req = fixture_request(&default_json);
     let resp = lambda_handler(engine.clone(), req).await.unwrap();
     assert_eq!(resp.status(), 200);
     match resp.body() {
@@ -531,8 +531,7 @@ async fn apigw_v2_default_stage_and_custom_domain_do_not_inject_stage_prefix() {
         r#"{"host":"maps.example.com","x-forwarded-proto":"https"}"#,
         None,
     );
-    let custom_req =
-        lambda_http::request::from_str(&custom_json).expect("valid custom domain event");
+    let custom_req = fixture_request(&custom_json);
     let custom_resp = lambda_handler(engine, custom_req).await.unwrap();
     assert_eq!(custom_resp.status(), 200);
     match custom_resp.body() {
@@ -558,7 +557,7 @@ async fn apigw_v2_preserves_existing_x_forwarded_prefix() {
         r#"{"host":"edge.example.com","x-forwarded-proto":"https","x-forwarded-prefix":"/custom"}"#,
         None,
     );
-    let req = lambda_http::request::from_str(&json).expect("valid API GW v2 event");
+    let req = fixture_request(&json);
     let resp = lambda_handler(engine, req).await.unwrap();
     assert_eq!(resp.status(), 200);
     match resp.body() {
@@ -587,7 +586,7 @@ async fn apigw_v2_base64_and_text_post_bodies_forward_to_mosaicjson_validate() {
         r#"{"content-type":"application/json"}"#,
         Some((b64_valid, true)),
     );
-    let req_b64 = lambda_http::request::from_str(&ev_b64).expect("valid base64 POST event");
+    let req_b64 = fixture_request(&ev_b64);
     assert!(matches!(req_b64.body(), Body::Binary(_)));
     let resp_b64 = lambda_handler(engine.clone(), req_b64).await.unwrap();
     assert_eq!(resp_b64.status(), 200);
@@ -605,7 +604,7 @@ async fn apigw_v2_base64_and_text_post_bodies_forward_to_mosaicjson_validate() {
         r#"{"content-type":"application/json"}"#,
         Some(("not-json", false)),
     );
-    let req_bad = lambda_http::request::from_str(&ev_bad).expect("valid text POST event");
+    let req_bad = fixture_request(&ev_bad);
     assert!(matches!(req_bad.body(), Body::Text(_)));
     let resp_bad = lambda_handler(engine, req_bad).await.unwrap();
     assert_eq!(resp_bad.status(), 400);
@@ -654,7 +653,7 @@ async fn apigw_v1_rest_event_strips_stage_forwards_query_and_returns_binary_png(
             "body": null,
             "isBase64Encoded": false
         }"#;
-    let req = lambda_http::request::from_str(v1_json).expect("valid API GW v1 event");
+    let req = fixture_request(v1_json);
     let resp = lambda_handler(engine, req).await.unwrap();
     assert_eq!(resp.status(), 200);
     assert_eq!(
@@ -696,7 +695,7 @@ async fn alb_event_forwards_query_headers_and_base64_body() {
             "body": "",
             "isBase64Encoded": false
         }"#;
-    let req = lambda_http::request::from_str(alb_get).expect("valid ALB GET event");
+    let req = fixture_request(alb_get);
     let resp = lambda_handler(engine.clone(), req).await.unwrap();
     assert_eq!(resp.status(), 200);
     match resp.body() {
@@ -725,7 +724,7 @@ async fn alb_event_forwards_query_headers_and_base64_body() {
             "body": "eyJtb3NhaWNqc29uIjoiMC4wLjMiLCJtaW56b29tIjowLCJtYXh6b29tIjo0LCJxdWFka2V5X3pvb20iOjAsInRpbGVzIjp7IiI6WyJhLnRpZiJdfX0=",
             "isBase64Encoded": true
         }"#;
-    let post_req = lambda_http::request::from_str(alb_post).expect("valid ALB POST event");
+    let post_req = fixture_request(alb_post);
     let post_resp = lambda_handler(engine, post_req).await.unwrap();
     assert_eq!(post_resp.status(), 200);
     assert!(matches!(post_resp.body(), Body::Text(s) if s.contains("0.0.3")));
@@ -995,5 +994,213 @@ async fn header_forwarding_accept_if_none_match_cache_control_and_proxy_trust() 
             assert!(!body.contains("/forged"));
         }
         other => panic!("expected Body::Text, got {other:?}"),
+    }
+}
+
+// Run the differential check for every fixture used by the handler and routing tests.
+fn fixture_request(json: &str) -> Request {
+    let event = serde_json::from_str(json).unwrap();
+    assert!(event_is_convertible(&event));
+    std::panic::catch_unwind(|| Request::from(event)).expect("pre-checked conversion panicked")
+}
+
+#[test]
+fn conversion_precheck_matches_adapter_edges() {
+    let large = "a".repeat(65_535);
+    for (path, query, headers, body, valid) in [
+        ("/", "", r#"{"host":"bad host"}"#, None, false),
+        ("/", "", r#"{"host":"[::1]:443"}"#, None, true),
+        (
+            "/",
+            "",
+            r#"{"x-forwarded-proto":"https,http"}"#,
+            None,
+            false,
+        ),
+        ("relative", "", "{}", None, false),
+        ("/a b/é", "q=%20", "{}", Some(("YQ==", true)), true),
+        ("/", "q=bad query", "{}", None, false),
+        ("/", large.as_str(), "{}", None, false),
+        ("/", "", "{}", Some(("!", true)), false),
+        ("/", "", "{}", Some(("!", false)), true),
+    ] {
+        let json = apigw_v2_event_json("POST", path, query, "prod", headers, body);
+        if valid {
+            fixture_request(&json);
+        } else {
+            assert!(!event_is_convertible(&serde_json::from_str(&json).unwrap()));
+        }
+    }
+    let v1 = apigw_v1_event_json("/", "{}", "prod", "/prod/");
+    let alb = r#"{"requestContext":{"elb":{}},"httpMethod":"GET","path":"/"}"#;
+    for json in [&v1[..], alb] {
+        let mut event: serde_json::Value = serde_json::from_str(json).unwrap();
+        for (values, valid) in [
+            (vec!["%20", "a+b"], true),
+            (vec![], false),
+            (vec![&large[..22_000]], false),
+        ] {
+            event["multiValueQueryStringParameters"] = serde_json::json!({"x": values});
+            let input = event.to_string();
+            if valid {
+                fixture_request(&input);
+            } else {
+                assert!(!event_is_convertible(
+                    &serde_json::from_str(&input).unwrap()
+                ));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn alb_multi_value_scheme_and_query() {
+    for trusted in [false, true] {
+        let engine = Arc::new(TileEngine::new(8 * 1024 * 1024).with_trust_proxy_headers(trusted));
+        for (proto, scheme) in [
+            ("https", "https"),
+            ("http", "http"),
+            ("https,http", "https"),
+        ] {
+            let json = serde_json::json!({
+                "requestContext": {"elb": {"targetGroupArn": "arn:aws:elasticloadbalancing:us-east-1:123456789012:targetgroup/tg/abc"}},
+                "httpMethod": "GET", "path": "/",
+                "multiValueHeaders": {"host": ["alb.example.com"], "x-forwarded-proto": [proto], "accept": ["application/json"]},
+                "multiValueQueryStringParameters": {"tag": ["one", "two"]}
+            }).to_string();
+            let (parts, _) = apply_stage_routing(fixture_request(&json));
+            assert_eq!(parts.uri.query(), Some("tag=one&tag=two"));
+            let response = lambda_handler(engine.clone(), fixture_request(&json))
+                .await
+                .unwrap();
+            let Body::Text(body) = response.body() else {
+                panic!("expected landing JSON")
+            };
+            assert!(
+                body.contains(&format!("{scheme}://alb.example.com/")),
+                "{body}"
+            );
+        }
+    }
+}
+
+async fn serialized_len(response: &Response<Body>, origin: &RequestOrigin) -> usize {
+    let envelope = transform(origin.clone(), response.clone()).await.unwrap();
+    serde_json::to_vec(&envelope).unwrap().len()
+}
+
+async fn guarded(response: Response<Body>, origin: RequestOrigin) -> serde_json::Value {
+    serde_json::to_value(guard_response(response, origin).await.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn alb_accepts_newline_heavy_text() {
+    let response = Response::builder()
+        .header("content-type", "text/plain")
+        .body(Body::Text("\n".repeat(200_000)))
+        .unwrap();
+    assert!(serialized_len(&response, &RequestOrigin::Alb).await < 1_048_576);
+    let result = guarded(response, RequestOrigin::Alb).await;
+    assert_eq!(result["statusCode"], 200);
+    assert_eq!(result["body"], "\n".repeat(200_000));
+}
+
+#[tokio::test]
+async fn envelope_limits_include_headers_and_encoded_body() {
+    for (origin, limit) in [
+        (RequestOrigin::Alb, 1_048_576),
+        (RequestOrigin::ApiGatewayV1, 6_291_456),
+        (RequestOrigin::ApiGatewayV2, 6_291_456),
+    ] {
+        let text = |n| {
+            Response::builder()
+                .header("content-type", "text/plain")
+                .header("x-escaped", "\"\\".repeat(1024))
+                .header("x-escaped", "second\\\"")
+                .body(Body::Text(format!(
+                    "{}\"\\\x01\n\t\r\x08\x0c",
+                    "x".repeat(n)
+                )))
+                .unwrap()
+        };
+        let binary = |n| {
+            Response::builder()
+                .header("content-type", "image/png")
+                .body(Body::Binary(vec![0; n]))
+                .unwrap()
+        };
+        let text_room = limit - serialized_len(&text(0), &origin).await;
+        // Three binary bytes occupy one base64 quartet.
+        let binary_room = 3 + (limit - serialized_len(&binary(3), &origin).await) / 4 * 3;
+        for extra in [0, 1] {
+            let expected = if extra == 0 { 200 } else { 413 };
+            let response = text(text_room + extra);
+            assert_eq!(serialized_len(&response, &origin).await, limit + extra);
+            assert_eq!(
+                guarded(response, origin.clone()).await["statusCode"],
+                expected
+            );
+            let response = binary(binary_room + extra);
+            assert_eq!(
+                serialized_len(&response, &origin).await <= limit,
+                extra == 0
+            );
+            assert_eq!(
+                guarded(response, origin.clone()).await["statusCode"],
+                expected
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn gzip_json_counts_as_base64_and_413_retains_cors_only() {
+    let response = Response::builder()
+        .header("content-type", "application/json")
+        .header("content-encoding", "gzip")
+        .header("etag", "old")
+        .header("access-control-allow-origin", "*")
+        .header("vary", "Origin")
+        .body(Body::Binary(vec![b'a'; 800_000]))
+        .unwrap();
+    let error = guarded(response, RequestOrigin::Alb).await;
+    assert_eq!(error["statusCode"], 413);
+    let headers = &error["headers"];
+    assert_eq!(headers.as_object().unwrap().len(), 4);
+    assert_eq!(headers["content-type"], "application/json");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(headers["access-control-allow-origin"], "*");
+    assert_eq!(headers["vary"], "Origin");
+    assert!(serde_json::from_str::<serde_json::Value>(error["body"].as_str().unwrap()).unwrap()["detail"].is_string());
+}
+
+#[tokio::test]
+async fn malformed_event_returns_json_bad_request() {
+    let input = apigw_v2_event_json("GET", "/", "bad query", "$default", "{}", None);
+    let ev = LambdaEvent::new(serde_json::from_str(&input).unwrap(), Default::default());
+    let response = handle_event(Arc::new(TileEngine::new(1024)), ev)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(response.body().as_ref()).unwrap()["detail"]
+            .is_string()
+    );
+}
+
+#[tokio::test]
+async fn head_and_304_count_only_the_transmitted_body() {
+    for status in [200, 304] {
+        let response = Response::builder()
+            .status(status)
+            .header("content-length", "9999999")
+            .header("etag", "original")
+            .body(Body::Empty)
+            .unwrap();
+        let result = guarded(response, RequestOrigin::Alb).await;
+        assert_eq!(result["statusCode"], status);
+        assert_eq!(result["headers"]["etag"], "original");
+        assert_eq!(result["body"], "");
     }
 }
