@@ -384,3 +384,84 @@ async fn straight_alpha_tile_downsampling_uses_cpu() {
     let offset = (64 * 256 + 64) * 4;
     assert_eq!(&rgba[offset..offset + 4], &[40, 0, 200, 153]);
 }
+
+async fn xyz_14m(n: u32, x: f64, y: f64, tile: TileCoord, resample: ResampleMode) -> Vec<f32> {
+    let raw: Vec<_> = (0..n * n)
+        .flat_map(|i| if n == 1 { 7f32 } else { (i % n) as f32 }.to_le_bytes())
+        .collect();
+    let span = 14. * f64::from(n);
+    let bytes = crate::geotiff::write_geotiff_typed_f32_chw_with_options(
+        &raw,
+        crate::SampleType::Float32,
+        None,
+        (n == 1).then_some(0.),
+        |v| v,
+        crate::geotiff::GeoTiffGridSpec {
+            width: n,
+            height: n,
+            bbox: [x, y - span, x + span, y],
+            epsg: 3857,
+            return_mask: false,
+            options: Default::default(),
+        },
+    );
+    let store = MemoryByteStore::new();
+    store.insert("mem://14m.tif", bytes.to_vec());
+    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+    let cog = ctx.open_cog("mem://14m.tif").await.unwrap();
+    let req = TileDispatch {
+        tile,
+        tile_size: 256,
+        style: &RenderStyle::default(),
+        resample,
+        format: OutputFormat::RawF32,
+        unscale: false,
+    };
+    let (out, _) = ctx
+        .render_tile_style_with_ortho_and_path(&cog, req, &crate::ortho::OrthoOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(out.len(), 256 * 256 * 4);
+    out.as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
+        .collect()
+}
+
+#[tokio::test]
+async fn xyz_14m_subpixel_footprints() {
+    use ResampleMode::*;
+    for mode in [Average, Mode, Min, Max, Med, Q1, Q3, Rms, Sum] {
+        let out = xyz_14m(1, 1., -1., TileCoord::new(10, 512, 512), mode).await;
+        assert_eq!(out[0], 7., "{mode:?}");
+        assert!(out[1..].iter().all(|v| v.is_nan()), "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn xyz_14m_nearest_ramp() {
+    let tile = TileCoord::new(16, 32932, 32768);
+    let out = xyz_14m(128, 99302., 14., tile, ResampleMode::Nearest).await;
+    let [west, _, east, _] = cogzilla_proj::tile_bounds_3857(tile).to_array();
+    assert_eq!(out[86], 84.);
+    for row in out.as_chunks::<256>().0 {
+        for (i, &value) in row.iter().enumerate() {
+            let x = west + (i as f64 + 0.5) * (east - west) / 256.;
+            assert_eq!(value, ((x - 99302.) / 14.).floor() as f32, "column {i}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn xyz_14m_nearest_local_boundary() {
+    // Keep a near-tie even after subtracting the plan's integral source origin.
+    let tile = TileCoord::new(16, 32932, 32768);
+    let [west, _, east, _] = cogzilla_proj::tile_bounds_3857(tile).to_array();
+    let x = west + 200.5 * (east - west) / 256. - 14. * (35. - 1e-6);
+    let out = xyz_14m(128, x, 14., tile, ResampleMode::Nearest).await;
+    for row in out.as_chunks::<256>().0 {
+        assert_eq!(&row[199..202], &[34., 34., 35.]);
+    }
+}

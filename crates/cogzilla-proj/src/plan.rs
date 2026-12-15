@@ -24,9 +24,36 @@ fn pick_origin(min: f64, dim: u32) -> i32 {
     }
 }
 
+// A plan is shared by nearest and interpolating samplers. Move only one ULP
+// when rounding would promote a coordinate just below a half-integer.
+fn compact(c: f64) -> f32 {
+    let x = c as f32;
+    if f64::from(x) > c + 1e-11 && x - x.floor() == 0.5 {
+        x.next_down()
+    } else {
+        x
+    }
+}
+
+// Retain a clipped fetch anchor when only the output footprint intersects.
+// The renderer adds the mode-specific fetch margin around this window.
+fn fetch_axis(lo: f64, hi: f64, dim: u32, scale: f32) -> Option<(f64, f64)> {
+    let end = f64::from(dim) - 0.5;
+    let half = 0.5 * f64::from(scale);
+    let outside = if scale > 1.0 {
+        hi + half <= -0.5 || lo - half >= end
+    } else {
+        hi < -0.5 || lo > end
+    };
+    if outside {
+        return None;
+    }
+    Some((lo.min(end), hi.max(-0.5)))
+}
+
 impl PlanOrigin {
     fn local(self, (u, v): (f64, f64)) -> (f32, f32) {
-        ((u - self.col as f64) as f32, (v - self.row as f64) as f32)
+        (compact(u - self.col as f64), compact(v - self.row as f64))
     }
 
     // The estimate only sets the precision centre. Interior samples may be negative.
@@ -252,7 +279,7 @@ fn fill_axis<const N: usize>(
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for i in 0..N {
         let val = at(i);
-        out[i] = (val - org as f64) as f32;
+        out[i] = compact(val - org as f64);
         lo = lo.min(val);
         hi = hi.max(val);
     }
@@ -957,19 +984,15 @@ impl<const N: usize> CoordPlan<N> {
                 _ => unreachable!(),
             };
 
-            if max_u < -0.5
-                || min_u > (ifd_w as f64 - 0.5)
-                || max_v < -0.5
-                || min_v > (ifd_h as f64 - 0.5)
-            {
-                return None;
-            }
+            let (sx, sy) = cogzilla_raster::coord_scale::separable_coord_scale(&u[..], &v[..]);
+            let (left, right) = fetch_axis(min_u, max_u, ifd_w, sx)?;
+            let (top, bottom) = fetch_axis(min_v, max_v, ifd_h, sy)?;
             let (src_min_col, src_max_col, src_min_row, src_max_row) = absolute_bounds(
                 PlanOrigin::default(),
-                min_u,
-                max_u,
-                min_v,
-                max_v,
+                left,
+                right,
+                top,
+                bottom,
                 ifd_w,
                 ifd_h,
             )?;
@@ -1289,14 +1312,34 @@ impl<const N: usize> CoordPlan<N> {
 
     fn finish_exact_2d(
         origin: PlanOrigin,
-        bounds: AdaptiveGridBounds,
+        mut bounds: AdaptiveGridBounds,
         u: Box<[f32]>,
         v: Box<[f32]>,
         ifd_w: u32,
         ifd_h: u32,
     ) -> Option<Self> {
         if !bounds.any_in {
-            return None;
+            // The adaptive pass only records bilinear neighbours. Test paired
+            // coordinates here so a rotated tile cannot pass on extrema alone.
+            let (sx, sy) = cogzilla_raster::coord_scale::exact_coord_scale(&u, &v, N, N);
+            let limits @ [left, right, top, bottom] = origin.limits(ifd_w.into(), ifd_h.into());
+            for (&x, &y) in u.iter().zip(v.iter()) {
+                if x + sx * 0.5 > left - 0.5
+                    && x - sx * 0.5 < right - 0.5
+                    && y + sy * 0.5 > top - 0.5
+                    && y - sy * 0.5 < bottom - 0.5
+                {
+                    bounds.record(
+                        x.clamp(left - 0.5, right - 0.5),
+                        y.clamp(top - 0.5, bottom - 0.5),
+                        limits,
+                        true,
+                    );
+                }
+            }
+            if !bounds.any_in {
+                return None;
+            }
         }
         let (src_min_col, src_max_col, src_min_row, src_max_row) = checked_src_bounds_at(
             origin,
@@ -1418,3 +1461,6 @@ impl<const N: usize> CoordPlan<N> {
 
 #[cfg(test)]
 mod rpc_plan_tests;
+
+#[cfg(test)]
+mod xyz_tests;
