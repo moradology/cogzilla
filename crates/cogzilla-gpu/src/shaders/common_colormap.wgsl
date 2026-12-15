@@ -9,9 +9,8 @@ fn value_to_rgba8(val: f32) -> u32 {
     if (is_nan_f32(val)) {
         return 0u;
     }
-    let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
-    let idx = u32(scaled);
-    return cmap_lut[idx];
+    let scaled = rescale_u8(val, params.rescale_min, params.rescale_max, params.inv_range_255);
+    return cmap_lut[scaled];
 }
 
 fn value_to_indexed_u8(val: f32) -> u32 {
@@ -21,6 +20,7 @@ fn value_to_indexed_u8(val: f32) -> u32 {
     return quantize_nodata_indexed_u8(
         val,
         params.rescale_min,
+        params.rescale_max,
         params.inv_range_255,
         params.nodata_merged,
     );

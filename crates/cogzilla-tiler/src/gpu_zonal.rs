@@ -162,6 +162,10 @@ fn weighted_gpu_stats_to_json(
     .to_json()
 }
 
+fn supports_gpu_histogram(opts: &StatsOptions) -> bool {
+    !opts.is_zonal_categorical() && opts.histogram_edges.is_none()
+}
+
 /// Try GPU-accelerated coverage- and area-weighted zonal stats over raw `f32` band planes.
 #[allow(clippy::too_many_arguments)]
 pub fn try_gpu_weighted_polygon_bands(
@@ -174,7 +178,7 @@ pub fn try_gpu_weighted_polygon_bands(
     total_poly_area_px: Option<f64>,
     opts: &StatsOptions,
 ) -> Option<Vec<serde_json::Value>> {
-    if opts.categorical || opts.histogram_edges.is_some() || bands.is_empty() {
+    if !supports_gpu_histogram(opts) || bands.is_empty() {
         return None;
     }
     let weights = prepare_gpu_zonal_weights(cov, win_h, area_model, opts)?;
@@ -255,8 +259,7 @@ pub fn try_gpu_weighted_polygon_exprs(
         opts,
         band_dtype,
     } = *params;
-    if opts.categorical
-        || opts.histogram_edges.is_some()
+    if !supports_gpu_histogram(opts)
         || exprs.is_empty()
         || !GpuBackend::supports_band_count(band_bufs.len())
         || exprs.iter().any(|(_, prog)| prog.contains_where())

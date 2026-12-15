@@ -38,7 +38,7 @@ struct BatchParams {
     nodata_merged: u32,
     rescale_min: f32,
     inv_range_255: f32,
-    _pad0: u32,
+    rescale_max: f32,
     _pad1: u32,
 }
 
@@ -365,7 +365,7 @@ impl GpuTileBatcher {
             },
             rescale_min,
             inv_range_255,
-            _pad0: 0,
+            rescale_max,
             _pad1: 0,
         };
 

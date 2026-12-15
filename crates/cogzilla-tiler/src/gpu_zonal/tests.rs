@@ -482,6 +482,18 @@ fn stats_to_json_zero_valid_all_masked() {
 // -------------------------------------------------------------------------
 
 #[test]
+fn explicit_categories_require_cpu_even_without_categorical_flag() {
+    let mut opts = StatsOptions {
+        categorical: false,
+        categories: Some(vec![2.0, 1.0]),
+        ..StatsOptions::default()
+    };
+    assert!(!supports_gpu_histogram(&opts));
+    opts.categories = Some(vec![]);
+    assert!(supports_gpu_histogram(&opts));
+}
+
+#[test]
 fn bands_early_none_guards() {
     let Some(gpu) = test_gpu_backend() else {
         return;

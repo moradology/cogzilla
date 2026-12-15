@@ -202,14 +202,21 @@ fn decode_weighted_readback_weighted_quantiles_match_analytical_cdf() {
         1,
         1,
         None,
-        &[0.0, 25.0, 50.0, 100.0],
+        &[0.0, 24.0, 25.0, 26.0, 50.0, 100.0],
     );
-    // Observed groups have midpoints at 0.5 and 2.5 units of mass.
+    // Only p25 falls exactly between the two observed values.
     assert_eq!(
         stats.percentiles,
-        [(0.0, 0.0), (25.0, 256.0), (50.0, 768.0), (100.0, 1024.0)]
+        [
+            (0.0, 0.0),
+            (24.0, 0.0),
+            (25.0, 512.0),
+            (26.0, 1024.0),
+            (50.0, 1024.0),
+            (100.0, 1024.0),
+        ]
     );
-    assert_eq!(stats.median, 768.0);
+    assert_eq!(stats.median, 1024.0);
 }
 
 #[test]

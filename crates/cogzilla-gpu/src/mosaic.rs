@@ -188,13 +188,17 @@ struct MosaicParams {
     quantile: f32,
     num_bands: u32,
     rescale_min: f32,
+    rescale_max: f32,
     inv_range_255: f32,
     nodata_merged: u32,
     _pad3: f32,
     rescale_min_g: f32,
+    rescale_max_g: f32,
     inv_range_255_g: f32,
     rescale_min_b: f32,
+    rescale_max_b: f32,
     inv_range_255_b: f32,
+    _pad4: f32,
 }
 
 impl MosaicParams {
@@ -215,12 +219,16 @@ impl MosaicParams {
             quantile: method.quantile(),
             num_bands: 1,
             rescale_min: 0.0,
+            rescale_max: 255.0,
             inv_range_255: 1.0,
             nodata_merged: 1,
             _pad3: 0.0,
+            _pad4: 0.0,
             rescale_min_g: 0.0,
+            rescale_max_g: 255.0,
             inv_range_255_g: 1.0,
             rescale_min_b: 0.0,
+            rescale_max_b: 255.0,
             inv_range_255_b: 1.0,
         }
     }
@@ -237,6 +245,7 @@ impl MosaicParams {
         let inv_range_255 = 255.0 / crate::wgpu_util::safe_range(rescale.0, rescale.1);
         Self {
             rescale_min: rescale.0,
+            rescale_max: rescale.1,
             inv_range_255,
             nodata_merged,
             ..Self::raw(width, height, plane_stride, num_scenes, method)
@@ -257,10 +266,13 @@ impl MosaicParams {
             band_stride: plane_stride * num_scenes,
             num_bands: 3,
             rescale_min: rescale_min[0],
+            rescale_max: rescale_max[0],
             inv_range_255: safe_inv(rescale_min[0], rescale_max[0]),
             rescale_min_g: rescale_min[1],
+            rescale_max_g: rescale_max[1],
             inv_range_255_g: safe_inv(rescale_min[1], rescale_max[1]),
             rescale_min_b: rescale_min[2],
+            rescale_max_b: rescale_max[2],
             inv_range_255_b: safe_inv(rescale_min[2], rescale_max[2]),
             ..Self::raw(width, height, plane_stride, num_scenes, method)
         }

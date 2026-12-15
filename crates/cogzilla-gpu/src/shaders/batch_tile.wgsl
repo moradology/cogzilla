@@ -10,7 +10,7 @@ struct BatchParams {
     nodata_merged: u32,
     rescale_min: f32,
     inv_range_255: f32,
-    _pad0: u32,
+    rescale_max: f32,
     _pad1: u32,
 }
 

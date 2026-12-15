@@ -7,6 +7,7 @@ struct ColormapParams {
     /// 0 = Bilinear, 1 = Cubic, 2 = Lanczos3
     mode: u32,
     rescale_min: f32,
+    rescale_max: f32,
     inv_range_255: f32,
     nodata_merged: u32,
     /// 0 = Separable1D, 1 = Grid2D (17x17 control grid), 2 = Exact2D (dst_w * dst_h)

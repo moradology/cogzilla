@@ -52,6 +52,7 @@ struct ColormapParams {
     dst_h: u32,
     mode: u32,
     rescale_min: f32,
+    rescale_max: f32,
     inv_range_255: f32,
     nodata_merged: u32,
     coord_mode: u32,
@@ -77,6 +78,7 @@ struct TerrainParams {
     sun_n: f32,
     sun_u: f32,
     rescale_min: f32,
+    rescale_max: f32,
     inv_range_255: f32,
     inv_range_254: f32,
     _pad1: f32,
@@ -108,12 +110,13 @@ struct ExprParams {
     resample_mode: u32,
     formula_flags: u32,
     coord_mode: u32,
-    _pad1: u32,
     rescale_min: f32,
+    rescale_max: f32,
     inv_range_255: f32,
     nodata_merged: u32,
     saturation: f32,
     rgb_min: [f32; 4],
+    rgb_max: [f32; 4],
     rgb_inv_255: [f32; 4],
     rgb_nodata_fill: [f32; 4],
     scale_x: f32,
@@ -148,12 +151,13 @@ impl ExprParams {
             resample_mode,
             formula_flags: 0,
             coord_mode,
-            _pad1: 0,
             rescale_min: 0.0,
+            rescale_max: 255.0,
             inv_range_255: 1.0,
             nodata_merged: 0,
             saturation: 1.0,
             rgb_min: [0.0; 4],
+            rgb_max: [255.0; 4],
             rgb_inv_255: [1.0; 4],
             rgb_nodata_fill: [0.0; 4],
             scale_x,
@@ -181,6 +185,7 @@ struct SpeckleParams {
     to_db: u32,
     looks: f32,
     rescale_min: f32,
+    rescale_max: f32,
     inv_range_255: f32,
     nodata_merged: u32,
 }
@@ -2597,6 +2602,7 @@ impl WorkerGpu {
             dst_h: dst_h as u32,
             mode: mode.as_u32(),
             rescale_min,
+            rescale_max,
             inv_range_255,
             nodata_merged: indexed_nodata_merged(output, &lut_u32),
             coord_mode,
@@ -2875,6 +2881,7 @@ impl WorkerGpu {
             sun_n: u.sun_n,
             sun_u: u.sun_u,
             rescale_min: eff_min,
+            rescale_max: eff_max,
             inv_range_255,
             inv_range_254,
             _pad1: u.pad1,
@@ -3013,6 +3020,7 @@ impl WorkerGpu {
         let params = ExprParams {
             num_instrs: instrs.len() as u32,
             rescale_min,
+            rescale_max,
             inv_range_255,
             nodata_merged: indexed_nodata_merged(output, &lut_u32),
             ..ExprParams::base(
@@ -3147,6 +3155,7 @@ impl WorkerGpu {
             formula_flags: flags,
             saturation,
             rgb_min: [rescale_min[0], rescale_min[1], rescale_min[2], 0.0],
+            rgb_max: [rescale_max[0], rescale_max[1], rescale_max[2], 0.0],
             rgb_inv_255,
             rgb_nodata_fill: [nodata_fill[0], nodata_fill[1], nodata_fill[2], 0.0],
             ..ExprParams::base(
@@ -3266,6 +3275,7 @@ impl WorkerGpu {
             params.formula_flags = flags;
             params.saturation = saturation;
             params.rgb_min = [rescale_min[0], rescale_min[1], rescale_min[2], 0.0];
+            params.rgb_max = [rescale_max[0], rescale_max[1], rescale_max[2], 0.0];
             params.rgb_inv_255 = crate::wgpu_util::rgb_inv_255(rescale_min, rescale_max);
             ("coal-expr-rgb-bg", PipeKind::ExprRgbFormula)
         } else {
@@ -3425,6 +3435,7 @@ impl WorkerGpu {
             to_db: speckle_to_db,
             looks: alg.looks(),
             rescale_min: rescale_min[0],
+            rescale_max: rescale_max[0],
             inv_range_255,
             nodata_merged: indexed_nodata_merged(output, &lut_u32),
         };
@@ -3508,10 +3519,12 @@ impl WorkerGpu {
             num_instrs,
             formula_flags: flags,
             rescale_min: rescale_min[0],
+            rescale_max: rescale_max[0],
             inv_range_255,
             nodata_merged: indexed_nodata_merged(output, &lut_u32),
             saturation,
             rgb_min: [rescale_min[0], rescale_min[1], rescale_min[2], 0.0],
+            rgb_max: [rescale_max[0], rescale_max[1], rescale_max[2], 0.0],
             rgb_inv_255: crate::wgpu_util::rgb_inv_255(rescale_min, rescale_max),
             ..ExprParams::base(
                 &slab, dst_w, dst_h, 3, // Nearest exact 1:1 read from scratch_buf
@@ -3618,6 +3631,7 @@ impl WorkerGpu {
             formula_flags: flags,
             saturation,
             rgb_min: [rescale_min[0], rescale_min[1], rescale_min[2], 0.0],
+            rgb_max: [rescale_max[0], rescale_max[1], rescale_max[2], 0.0],
             rgb_inv_255: crate::wgpu_util::rgb_inv_255(rescale_min, rescale_max),
             ..ExprParams::base(
                 &ms_slab,

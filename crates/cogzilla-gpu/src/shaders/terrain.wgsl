@@ -18,6 +18,7 @@ struct TerrainParams {
     sun_n: f32,
     sun_u: f32,
     rescale_min: f32,
+    rescale_max: f32,
     inv_range_255: f32,
     inv_range_254: f32,
     _pad1: f32,
@@ -385,8 +386,8 @@ fn eval_shaded_relief_rgba8(lx: u32, ly: u32, apply_formula: bool) -> u32 {
         return 0u;
     }
 
-    let scaled = clamp((z_c - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
-    let base_rgba = cmap_lut[u32(scaled)];
+    let scaled = rescale_u8(z_c, params.rescale_min, params.rescale_max, params.inv_range_255);
+    let base_rgba = cmap_lut[scaled];
 
     let n = shared_elev[(cy - 1u) * 18u + cx];
     let w = shared_elev[cy * 18u + cx - 1u];
@@ -496,8 +497,8 @@ fn dem_horn_rgba8(
     if (!is_finite_f32(val)) {
         dst_words[py * params.dst_w + px] = 0u;
     } else {
-        let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
-        dst_words[py * params.dst_w + px] = cmap_lut[u32(scaled)];
+        let scaled = rescale_u8(val, params.rescale_min, params.rescale_max, params.inv_range_255);
+        dst_words[py * params.dst_w + px] = cmap_lut[scaled];
     }
 }
 
@@ -528,6 +529,7 @@ fn quantize_indexed_u8(val: f32) -> u32 {
     return quantize_nodata_indexed_u8(
         val,
         params.rescale_min,
+        params.rescale_max,
         params.inv_range_255,
         params.nodata_merged,
     );
@@ -619,8 +621,8 @@ fn eval_terrain_rgb_u32(elev: f32) -> u32 {
                 return 0xff000000u;
             }
         }
-        let scaled = clamp((elev - params.rescale_min) * params.inv_range_254 + 1.0, 1.0, 255.0);
-        return cmap_lut[u32(scaled)];
+        let scaled = rescale_byte(elev, params.rescale_min, params.rescale_max, params.inv_range_254, 1.0);
+        return cmap_lut[scaled];
     } else {
         return 0u;
     }
@@ -828,8 +830,8 @@ fn tpi_vert_rgba8(
     if (!is_finite_f32(val)) {
         dst_words[py * params.dst_w + px] = 0u;
     } else {
-        let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
-        dst_words[py * params.dst_w + px] = cmap_lut[u32(scaled)];
+        let scaled = rescale_u8(val, params.rescale_min, params.rescale_max, params.inv_range_255);
+        dst_words[py * params.dst_w + px] = cmap_lut[scaled];
     }
 }
 
@@ -1041,8 +1043,8 @@ fn dem_horizon_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!is_finite_f32(val)) {
         dst_words[py * params.dst_w + px] = 0u;
     } else {
-        let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
-        dst_words[py * params.dst_w + px] = cmap_lut[u32(scaled)];
+        let scaled = rescale_u8(val, params.rescale_min, params.rescale_max, params.inv_range_255);
+        dst_words[py * params.dst_w + px] = cmap_lut[scaled];
     }
 }
 
@@ -1087,8 +1089,8 @@ fn dem_shaded_relief_horizon_rgba8(@builtin(global_invocation_id) gid: vec3<u32>
         dst_words[py * params.dst_w + px] = 0u;
         return;
     }
-    let scaled = clamp((z_c - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
-    let base_rgba = cmap_lut[u32(scaled)];
+    let scaled = rescale_u8(z_c, params.rescale_min, params.rescale_max, params.inv_range_255);
+    let base_rgba = cmap_lut[scaled];
 
     let ix = i32(px);
     let iy = i32(py);

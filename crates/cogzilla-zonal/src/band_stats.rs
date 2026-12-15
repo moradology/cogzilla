@@ -89,9 +89,12 @@ impl StatsOptions {
     /// [`Self::core`] for zonal (coverage-weighted) statistics, where a non-empty `categories`
     /// list also selects a categorical histogram.
     pub fn zonal_core(&self) -> exactcover::StatsOptions {
-        let categorical =
-            self.categorical || self.categories.as_ref().is_some_and(|c| !c.is_empty());
-        self.core_with(categorical, self.hist_dtype)
+        self.core_with(self.is_zonal_categorical(), self.hist_dtype)
+    }
+
+    /// Whether a coverage-weighted request needs a categorical histogram.
+    pub fn is_zonal_categorical(&self) -> bool {
+        self.categorical || self.categories.as_ref().is_some_and(|c| !c.is_empty())
     }
 
     /// [`Self::core`] with the numeric-bin edge precision forced to `dtype`.

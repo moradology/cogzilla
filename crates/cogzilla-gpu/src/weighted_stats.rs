@@ -915,19 +915,24 @@ fn decode_weighted_readback(
         .collect();
     groups.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let total_mass: f64 = groups.iter().map(|(_, w, _)| w).sum();
+    // Match exactcover's empirical CDF. Only an exact boundary between
+    // positive masses averages adjacent values. Pin p100 even if sums round.
     let quantile = |pct: f64| {
-        let target = pct.clamp(0.0, 100.0) * 0.01 * total_mass;
-        let (mut cum, mut prev_mid, mut prev_v) = (0.0, 0.0, min_v);
-        for (v, w, _) in groups.iter().copied().filter(|&(_, w, _)| w > 0.0) {
-            let mid = cum + 0.5 * w;
-            if target <= mid {
-                if cum == 0.0 {
-                    return v;
-                }
-                return prev_v + (target - prev_mid) / (mid - prev_mid) * (v - prev_v);
+        let q = (pct / 100.0).clamp(0.0, 1.0);
+        let mut positive = groups.iter().copied().filter(|&(_, w, _)| w > 0.0);
+        if q >= 1.0 {
+            return positive.next_back().map_or(min_v, |(v, _, _)| v);
+        }
+        let target = q * total_mass;
+        let (mut cum, mut prev_v) = (0.0, min_v);
+        for (v, w, _) in positive {
+            if target == cum {
+                return if cum == 0.0 { v } else { prev_v.midpoint(v) };
             }
             cum += w;
-            prev_mid = mid;
+            if target < cum {
+                return v;
+            }
             prev_v = v;
         }
         prev_v
