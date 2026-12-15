@@ -92,6 +92,27 @@ fn parse_crs_identifier_and_intersect_wgs84_bounds() {
 }
 
 #[test]
+fn wrapped_geobox_does_not_prune_zones_west_of_dateline() {
+    let bounds = [178.0, -2.0, 182.0, 2.0];
+    let file = [-180.0, -1.0, -178.5, 1.0];
+    let (_, filter) =
+        resolve_zone_crs_and_bbox(None, None, SpatialFilter::Bounds(bounds), Some(file)).unwrap();
+    assert_eq!(filter, SpatialFilter::Unrestricted);
+}
+
+#[test]
+fn polar_zone_filter_includes_central_meridian_between_grid_samples() {
+    let crs = CrsModel::from_epsg(3413).unwrap();
+    let bounds = SpatialFilter::Bounds([-135.0, 70.0, 105.0, 80.0]);
+    let (_, filter) = resolve_zone_crs_and_bbox(Some(&crs), None, bounds, None).unwrap();
+    let SpatialFilter::Bounds([west, south, east, north]) = filter else {
+        panic!("expected polar bounds, got {filter:?}");
+    };
+    let (x, y) = crs.from_lonlat_deg(-45.0, 71.0);
+    assert!((west..=east).contains(&x) && (south..=north).contains(&y));
+}
+
+#[test]
 fn resolve_zone_crs_and_bbox_covers_fgb_meta_and_edge_bboxes() {
     let bounds = SpatialFilter::Bounds([-10.0, 40.0, -9.0, 41.0]);
 

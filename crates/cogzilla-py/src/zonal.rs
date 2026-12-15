@@ -5,6 +5,7 @@ use cogzilla_tiler::PolygonMaskCrsExt;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use cogzilla_tiler::zonal_ext::intersect_wgs84_bounds;
 use cogzilla_tiler::zones::{ZoneFeature, ZoneGeometry, ZoneValue, geojson_value_to_zone_features};
 use cogzilla_tiler::{
     BurnMerge, BurnMode, ByteStore, CrsModel, DatasetReader, PolygonMask, ReadOpts, StatsOptions,
@@ -184,7 +185,7 @@ pub fn burn_zones(
             } else {
                 let uri = trimmed.to_string();
                 let cols = attribute.clone().map(|a| vec![a]);
-                let wgs84_bbox = Some(geobox.inner.bounds_wgs84());
+                let wgs84_bounds = intersect_wgs84_bounds(Some(geobox.inner.bounds_wgs84()), None);
                 let exp_crs = explicit_crs.clone();
                 let (feats, resolved_crs) = context.run_gil_free(
                     py,
@@ -192,7 +193,7 @@ pub fn burn_zones(
                         let stream_opts = ZoneStreamOptions {
                             columns: cols,
                             explicit_coord_crs: exp_crs,
-                            wgs84_bounds: wgs84_bbox.into(),
+                            wgs84_bounds,
                             ..ZoneStreamOptions::default()
                         };
                         let (mut stream, resolved_crs) =
