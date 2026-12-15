@@ -271,6 +271,32 @@ pub(super) fn parse_family_request(
     segs: &[&str],
     raw_query: &str,
 ) -> FamilyRequestParams {
+    if segs == ["cog", "wms"] {
+        // WMS owns protocol validation and the corresponding XML exceptions.
+        return parse_simple_family(
+            &crate::api::wms::wms_dataset_query(raw_query),
+            FamilyParams::Cog,
+            false,
+        );
+    }
+    // WMTS has a fixed footprint. An explicit zero is equivalent to omitting
+    // buffer, even though raster tile URLs require a positive buffer value.
+    let unbuffered;
+    let raw_query = if segs.last() == Some(&"WMTSCapabilities.xml") {
+        unbuffered = raw_query
+            .split('&')
+            .filter(|pair| {
+                !pair.split_once('=').is_some_and(|(k, v)| {
+                    crate::api::parsing::query_key(k) == "buffer"
+                        && percent_decode(v).parse::<f64>() == Ok(0.0)
+                })
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        &unbuffered
+    } else {
+        raw_query
+    };
     // Explicit zero disables the default MVT clip buffer. Use the renderer's
     // extension parser so aliases such as .pbf follow the same rules.
     let vector_tile = match segs {

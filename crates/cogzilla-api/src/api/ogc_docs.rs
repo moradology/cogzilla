@@ -191,6 +191,13 @@ fn tms_zoom_bounds(tms_def: &TmsDef) -> (u8, u8) {
 /// limits via [`ResolvedMatrix::tile_limits_for_wgs84_bounds`], TMS-defined tile dimensions and axis
 /// order, `tile_scale` scaling, and `use_epsg` CRS formatting.
 pub fn build_wmts_capabilities_xml(spec: &WmtsCapabilitiesSpec<'_>) -> String {
+    build_wmts_xml_with_size(spec, None)
+}
+
+pub(super) fn build_wmts_xml_with_size(
+    spec: &WmtsCapabilitiesSpec<'_>,
+    tile_size: Option<u32>,
+) -> String {
     let service_title_esc = xml_escape(spec.service_title);
     let capabilities_url_esc = xml_escape(spec.capabilities_url);
     let tile_base_esc = xml_escape(spec.tile_base_url);
@@ -282,24 +289,28 @@ pub fn build_wmts_capabilities_xml(spec: &WmtsCapabilitiesSpec<'_>) -> String {
     let mut tms_sets_xml = String::new();
     for (tms_def, tms_id, eff_minz, eff_maxz) in &tms_ranges {
         let tms_esc = xml_escape(tms_id);
-        let crs_urn = if spec.use_epsg {
-            format!("EPSG:{}", tms_def.epsg)
+        let (crs_urn, invert_axis) = if spec.use_epsg {
+            // CRS84 is longitude-first, but its EPSG equivalent is latitude-first.
+            (
+                format!("EPSG:{}", tms_def.epsg),
+                tms_def.epsg == 4326 || tms_def.invert_axis,
+            )
         } else {
-            tms_def.crs_uri.to_string()
+            (tms_def.crs_uri.to_string(), tms_def.invert_axis)
         };
         let mut matrices_xml = String::new();
         for m in tms_def.resolved_matrices() {
             if let Ok(z) = m.id.parse::<u8>()
                 && (*eff_minz..=*eff_maxz).contains(&z)
             {
-                let (tl0, tl1) = if tms_def.invert_axis {
+                let (tl0, tl1) = if invert_axis {
                     (m.origin_y, m.origin_x)
                 } else {
                     (m.origin_x, m.origin_y)
                 };
-                let tw = m.tile_width * scale;
-                let th = m.tile_height * scale;
-                let scale_denom = m.scale_denominator / (scale as f64);
+                let tw = tile_size.unwrap_or(m.tile_width * scale);
+                let th = tile_size.unwrap_or(m.tile_height * scale);
+                let scale_denom = m.scale_denominator / (f64::from(tw) / f64::from(m.tile_width));
                 matrices_xml.push_str(&format!(
                     "            <TileMatrix>\n\
                      \x20               <ows:Identifier>{}</ows:Identifier>\n\

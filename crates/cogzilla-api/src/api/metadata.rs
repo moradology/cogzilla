@@ -17,7 +17,7 @@ pub use super::ogc_docs::{
     TileJsonSpec, WmtsCapabilitiesSpec, WmtsLayerSpec, build_tilejson_3,
     build_wmts_capabilities_xml, wmts_media_type,
 };
-use super::parsing::filter_tile_template_query;
+use super::parsing::{filter_tile_template_query, parse_u32_like, percent_decode, query_key};
 
 /// Shared parameters for building an OGC WMTS 1.0.0 `WMTSCapabilities.xml` document.
 #[derive(Debug, Clone, Copy)]
@@ -125,14 +125,34 @@ pub fn build_wmts_capabilities_multi(
         })
         .collect();
 
-    build_wmts_capabilities_xml(&WmtsCapabilitiesSpec {
-        service_title: title,
-        capabilities_url: &capabilities_url,
-        tile_base_url: &tile_base,
-        tile_scale,
-        use_epsg,
-        layers: &layers,
-    })
+    // Match tile rendering: an @Nx path scale wins, otherwise the last
+    // explicit size in the forwarded query sets the absolute pixel width.
+    let tile_size = if tile_scale > 1 {
+        None
+    } else {
+        tile_query.split('&').rev().find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            let multiplier = match query_key(key).as_ref() {
+                "tile_size" | "tilesize" | "size" => 1,
+                "scale" => 256,
+                _ => return None,
+            };
+            parse_u32_like(&percent_decode(value))?
+                .checked_mul(multiplier)
+                .filter(|&n| n > 0)
+        })
+    };
+    super::ogc_docs::build_wmts_xml_with_size(
+        &WmtsCapabilitiesSpec {
+            service_title: title,
+            capabilities_url: &capabilities_url,
+            tile_base_url: &tile_base,
+            tile_scale,
+            use_epsg,
+            layers: &layers,
+        },
+        tile_size,
+    )
 }
 
 /// TiTiler-compatible TileJSON 3.0.0 (`/cog/{tms}/tilejson.json`) honouring RPC orthorectification.

@@ -279,3 +279,191 @@ async fn registered_and_url_tiles_share_nodata_ortho_and_vector_rendering() {
         }
     }
 }
+
+mod ogc_regressions {
+    use super::*;
+    use crate::http::test_support::{TempTestFile, send_req};
+    use cogzilla_tiler::SampleType;
+
+    fn scene() -> TempTestFile {
+        TempTestFile::write_geotiff(
+            "ogc",
+            4326,
+            [0., 0., 10., 10.],
+            1,
+            SampleType::Uint8,
+            &[42.; 16],
+            4,
+            4,
+        )
+    }
+
+    async fn get(engine: &Arc<TileEngine>, uri: &str) -> (StatusCode, HeaderMap, Bytes) {
+        send_req(engine, Method::GET, uri, &[], Bytes::new()).await
+    }
+
+    #[tokio::test]
+    async fn wms_exact_nodata_keeps_adjacent_integer_visible() {
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+        let tif = TempTestFile::write_geotiff(
+            "wms_exact",
+            4326,
+            [0., 0., 10., 10.],
+            1,
+            SampleType::Int64,
+            &[9_007_199_254_740_992.; 16],
+            4,
+            4,
+        );
+        let base = format!(
+            "/cog/wms?url={}&version=1.3.0&layers=cog&styles=&crs=CRS:84&bbox=0,0,10,10&width=4&height=4&format=image/png",
+            tif.url()
+        );
+        let point = format!(
+            "{base}&request=GetFeatureInfo&info_format=text/plain&query_layers=cog&i=1&j=1"
+        );
+        let map = format!("{base}&request=GetMap&transparent=true&resampling=nearest");
+        let (status, _, original) = get(&engine, &map).await;
+        assert_eq!(status, StatusCode::OK);
+        for (nodata, expected) in [
+            ("9007199254740993", "9007199254740992.0"),
+            ("9007199254740992", "nan"),
+        ] {
+            let (status, _, body) = get(&engine, &format!("{point}&nodata={nodata}")).await;
+            assert_eq!(status, StatusCode::OK, "{body:?}");
+            assert_eq!(body, expected);
+            let (status, _, png) = get(&engine, &format!("{map}&nodata={nodata}")).await;
+            assert_eq!(status, StatusCode::OK, "{png:?}");
+            assert_eq!(png == original, expected != "nan", "{nodata}");
+        }
+    }
+
+    #[tokio::test]
+    async fn wms_protocol_errors_are_xml_regardless_of_case() {
+        let engine = Arc::new(TileEngine::new(1024 * 1024));
+        for key in ["crs", "CrS", "CRS", "c%72s"] {
+            let uri = format!(
+                "/cog/wms?request=GetMap&version=1.3.0&layers=cog&styles=&{key}=INVALID&bbox=0,0,10,10&width=4&height=4&format=image/png"
+            );
+            let (status, headers, body) = get(&engine, &uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+            assert!(headers["content-type"].to_str().unwrap().contains("xml"));
+            assert!(
+                String::from_utf8_lossy(&body).contains("code=\"InvalidCRS\""),
+                "{body:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wmts_crs84_corner_follows_advertised_crs() {
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+        let tif = scene();
+        for (epsg, corner) in [(true, "90 -180"), (false, "-180 90")] {
+            let uri = format!(
+                "/cog/WorldCRS84Quad/WMTSCapabilities.xml?url={}&use_epsg={epsg}",
+                tif.url()
+            );
+            let (status, _, body) = get(&engine, &uri).await;
+            assert_eq!(status, StatusCode::OK, "{body:?}");
+            let xml = std::str::from_utf8(&body).unwrap();
+            assert_eq!(
+                xml.contains("<ows:SupportedCRS>EPSG:4326</ows:SupportedCRS>"),
+                epsg
+            );
+            assert!(xml.contains(&format!("<TopLeftCorner>{corner}</TopLeftCorner>")));
+        }
+    }
+
+    #[tokio::test]
+    async fn wmts_refuses_buffer_and_matches_rendered_grid() {
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+        let tif = scene();
+        let base = format!(
+            "/cog/WebMercatorQuad/WMTSCapabilities.xml?url={}&minzoom=0&maxzoom=0",
+            tif.url()
+        );
+        for query in ["buffer=0.5", "buffer=1&algorithm=hillshade"] {
+            assert!(
+                get(&engine, &format!("{base}&{query}"))
+                    .await
+                    .0
+                    .is_client_error()
+            );
+        }
+        for (query, size) in [
+            ("tile_size=384&buffer=0", 384),
+            ("tilesize=128", 128),
+            ("scale=2&size=192", 192),
+            ("scale=2", 512),
+            ("tile_size=128&tile_scale=2", 512),
+        ] {
+            let (status, _, body) = get(&engine, &format!("{base}&{query}")).await;
+            assert_eq!(status, StatusCode::OK, "{body:?}");
+            let xml = std::str::from_utf8(&body).unwrap();
+            for tag in ["TileWidth", "TileHeight"] {
+                assert!(xml.contains(&format!("<{tag}>{size}</{tag}>")), "{query}");
+            }
+            let denominator: f64 = xml
+                .split_once("<ScaleDenominator>")
+                .unwrap()
+                .1
+                .split('<')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let matrix = cogzilla_tiler::lookup_tms("WebMercatorQuad")
+                .unwrap()
+                .matrix(0)
+                .unwrap();
+            assert!(
+                (denominator - matrix.scale_denominator * 256.0 / f64::from(size)).abs() < 1e-6
+            );
+            let template = xml
+                .split_once("template=\"")
+                .unwrap()
+                .1
+                .split('"')
+                .next()
+                .unwrap();
+            let path = template[template.find("/cog/tiles/").unwrap()..]
+                .replace("{TileMatrix}/{TileCol}/{TileRow}", "0/0/0")
+                .replace("&amp;", "&");
+            let (status, _, png) = get(&engine, &path).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {png:?}");
+            assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), size);
+            assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), size);
+        }
+    }
+
+    #[tokio::test]
+    async fn tilejson_requires_existing_zoom_matrices() {
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+        let tif = scene();
+        for (path, range) in [
+            ("WebMercatorQuad/", "minzoom=25&maxzoom=25"),
+            ("", "maxzoom=25"),
+            ("", "minzoom=25"),
+        ] {
+            let uri = format!("/cog/{path}tilejson.json?url={}&{range}", tif.url());
+            assert!(get(&engine, &uri).await.0.is_client_error());
+        }
+        let uri = format!("/cog/tilejson.json?url={}&minzoom=24&maxzoom=24", tif.url());
+        assert_eq!(get(&engine, &uri).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn partial_coverage_applies_render_options_only_to_bbox() {
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+        let tif = scene();
+        let uri = format!(
+            "/cog/coverage?url={}&subset=Lon(1:8)&subset-crs=EPSG:4326&width=12&height=7&dst_crs=EPSG:3857&rescale=0,50&f=png",
+            tif.url()
+        );
+        let (status, headers, png) = get(&engine, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{png:?}");
+        assert!(headers["content-crs"].to_str().unwrap().contains("3857"));
+        assert_eq!(&png[16..24], &[0, 0, 0, 12, 0, 0, 0, 7]);
+    }
+}

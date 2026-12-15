@@ -384,11 +384,34 @@ async fn coverage(
     let (x, y) = match (x, y) {
         (Some(x), Some(y)) => (x, y),
         _ => {
-            let bounds_query = match &crs {
-                // `/bounds` takes its output CRS as `crs=` (and refuses `coord_crs`).
-                Some(crs) => format!("{passed}&crs={crs}"),
-                None => passed,
-            };
+            // Only dataset selection and georeferencing affect the missing axis.
+            // Sizing, styling and dst_crs belong to the final /bbox request.
+            let mut bounds_query = passed
+                .split('&')
+                .filter(|pair| {
+                    let key = pair.split_once('=').map_or(*pair, |(k, _)| k);
+                    matches!(
+                        query_key(key).as_ref(),
+                        "url"
+                            | "variable"
+                            | "variables"
+                            | "group"
+                            | "sel"
+                            | "snapshot"
+                            | "branch"
+                            | "tag"
+                            | "decode_times"
+                            | "rpc"
+                            | "rpc_height"
+                            | "rpc_height_offset"
+                            | "dem_url"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("&");
+            if let Some(crs) = &crs {
+                bounds_query.push_str(&format!("&crs={crs}"));
+            }
             let bounds = bounds_of(engine, family, &bounds_query).await?;
             (
                 x.unwrap_or([bounds[0], bounds[2]]),

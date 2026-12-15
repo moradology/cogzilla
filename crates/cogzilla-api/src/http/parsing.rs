@@ -68,6 +68,12 @@ pub(super) fn validate_query(
     segs: &[&str],
     pq: &ParsedQuery,
 ) -> Result<(), core_parsing::QueryParseError> {
+    if segs.last() == Some(&"WMTSCapabilities.xml") && pq.tile_buffer.pixels() != 0.0 {
+        return Err(core_parsing::QueryParseError::invalid_value(
+            "buffer",
+            "WMTS tiles cannot have a nonzero buffer",
+        ));
+    }
     let view = core_parsing::ValidateQueryInput {
         errors: &pq.errors,
         algorithm: if pq.registered_algorithm.is_some() {

@@ -40,6 +40,7 @@ pub fn wms_dataset_query(raw_query: &str) -> String {
         "width",
         "height",
         "format",
+        "f",
         "transparent",
         "bgcolor",
         "exceptions",

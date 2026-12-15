@@ -66,7 +66,7 @@ pub(in crate::http) async fn handle_route_wms(
         .filter(|pair| {
             let key =
                 query_key(pair.split_once('=').map_or(*pair, |(k, _)| k)).to_ascii_lowercase();
-            !matches!(key.as_str(), "f" | "time_dim" | "elevation_dim")
+            !matches!(key.as_str(), "time_dim" | "elevation_dim")
         })
         .collect::<Vec<_>>()
         .join("&");
