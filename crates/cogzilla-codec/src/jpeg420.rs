@@ -4,6 +4,8 @@
 //! constants can leave two RGB levels of error even with correct filtering.
 //! Keep zune for header validation and as fallback for other streams.
 
+use std::rc::Rc;
+
 const ZIGZAG: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
     13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
@@ -13,7 +15,8 @@ const ZIGZAG: [usize; 64] = [
 // First four rows of the 8-point cosine transform, expanded from
 // libjpeg ISLOW's 13-bit rounded butterfly factors. The other four
 // mirror these with the odd frequencies negated.
-fn transform([a, b, c, d, e, f, g, h]: [i64; 8], shift: u32) -> [i64; 8] {
+#[inline(always)]
+fn transform([a, b, c, d, e, f, g, h]: [i32; 8], shift: u32) -> [i32; 8] {
     let p = (a + e) * 8192 + (1 << (shift - 1));
     let q = (a - e) * 8192 + (1 << (shift - 1));
     let r = 10703 * c + 4433 * g;
@@ -33,77 +36,163 @@ fn transform([a, b, c, d, e, f, g, h]: [i64; 8], shift: u32) -> [i64; 8] {
     out
 }
 
-fn idct(mut block: [i64; 64]) -> [u8; 64] {
-    // Retain two fractional bits between column and row transforms.
+// Transpose between passes so both transforms run down contiguous
+// groups of eight columns, with two fractional bits carried into pass two.
+#[inline]
+fn pass(block: &[i32; 64], shift: u32) -> [i32; 64] {
+    let mut out = [0; 64];
     for x in 0..8 {
-        let col = transform(std::array::from_fn(|y| block[y * 8 + x]), 11);
-        for y in 0..8 {
-            block[y * 8 + x] = col[y];
-        }
+        let col = transform(std::array::from_fn(|y| block[y * 8 + x]), shift);
+        out[x * 8..][..8].copy_from_slice(&col);
     }
-    let mut pixels = [0; 64];
-    for (src, dst) in block.chunks_exact(8).zip(pixels.chunks_exact_mut(8)) {
-        let row = transform(std::array::from_fn(|x| src[x]), 18);
-        dst.copy_from_slice(&row.map(|v| (v + 128).clamp(0, 255) as u8));
-    }
-    pixels
+    out
+}
+
+fn idct(block: &[i32; 64]) -> [u8; 64] {
+    let rows = pass(block, 11);
+    pass(&rows, 18).map(|v| (v + 128).clamp(0, 255) as u8)
 }
 
 struct Bits<'a> {
     data: &'a [u8],
-    byte: u8,
+    // Unread entropy bits are left aligned. Never consume a marker
+    // when looking ahead near an EOI or restart boundary.
+    word: u64,
     left: u8,
 }
 
 impl Bits<'_> {
-    fn bit(&mut self) -> Option<usize> {
-        if self.left == 0 {
-            self.byte = *self.data.split_off_first()?;
-            if self.byte == 0xff && *self.data.split_off_first()? != 0 {
-                return None;
-            }
-            self.left = 8;
+    #[inline]
+    fn refill(&mut self) {
+        if self.left >= 27 {
+            return;
         }
-        self.left -= 1;
-        Some(usize::from((self.byte >> self.left) & 1))
+        if let Some(bytes) = self.data.first_chunk::<4>()
+            && !bytes.contains(&0xff)
+        {
+            self.word |= u64::from(u32::from_be_bytes(*bytes)) << (32 - self.left);
+            self.data = &self.data[4..];
+            self.left += 32;
+            return;
+        }
+        while self.left < 27 {
+            let Some((&byte, rest)) = self.data.split_first() else {
+                break;
+            };
+            self.data = if byte == 0xff {
+                let Some(rest) = rest.strip_prefix(&[0]) else {
+                    break;
+                };
+                rest
+            } else {
+                rest
+            };
+            self.word |= u64::from(byte) << (56 - self.left);
+            self.left += 8;
+        }
     }
 
-    fn signed(&mut self, size: u8) -> Option<i64> {
+    fn consume(&mut self, n: u8) -> Option<()> {
+        self.left = self.left.checked_sub(n)?;
+        self.word <<= n;
+        Some(())
+    }
+
+    fn signed(&mut self, size: u8) -> Option<i32> {
         if size == 0 {
             return Some(0);
         }
         if size > 11 {
             return None;
         }
-        let mut n = 0;
-        for _ in 0..size {
-            n = 2 * n + self.bit()? as i64;
-        }
-        if n < 1 << (size - 1) {
-            n -= (1 << size) - 1;
-        }
-        Some(n)
+        let n = (self.word >> (64 - size)) as i32;
+        self.consume(size)?;
+        Some(extend(n, size))
     }
 }
 
-#[derive(Default, Clone, Copy)]
+fn extend(n: i32, size: u8) -> i32 {
+    if n < 1 << (size - 1) {
+        n - ((1 << size) - 1)
+    } else {
+        n
+    }
+}
+
+const LOOKUP: usize = 10;
+
 struct Huffman<'a> {
-    counts: &'a [u8],
+    fast: [(u8, u8, i16); 1 << LOOKUP],
+    // Exclusive upper code and symbol offset for longer prefixes.
+    long: [(usize, usize); 16 - LOOKUP],
     symbols: &'a [u8],
 }
 
-impl Huffman<'_> {
-    fn read(&self, bits: &mut Bits<'_>) -> Option<u8> {
-        // Index relative to the first canonical code at each length.
-        let mut index = 0;
+impl<'a> Huffman<'a> {
+    fn new(counts: &[u8], symbols: &'a [u8]) -> Option<Self> {
+        let mut table = Self {
+            fast: [(0, 0, 0); 1 << LOOKUP],
+            long: [(0, 0); 16 - LOOKUP],
+            symbols,
+        };
+        let mut code = 0;
         let mut base = 0;
-        for &count in self.counts {
-            index = index * 2 + bits.bit()?;
-            if index < count as usize {
-                return self.symbols.get(base + index).copied();
+        for (i, &count) in counts.iter().enumerate() {
+            let len = i + 1;
+            let end = code + usize::from(count);
+            if end > 1 << len {
+                return None;
             }
-            index -= count as usize;
-            base += count as usize;
+            if len <= LOOKUP {
+                let shift = LOOKUP - len;
+                for c in code..end {
+                    let symbol = symbols[base + c - code];
+                    let size = usize::from(symbol & 15);
+                    let start = c << shift;
+                    let entries = &mut table.fast[start..(c + 1) << shift];
+                    // Fold short magnitudes into the prefix lookup. Zero
+                    // marks a symbol whose amplitude still needs decoding.
+                    if size > 0 && size <= shift {
+                        for (suffix, entry) in entries.iter_mut().enumerate() {
+                            let n = (suffix >> (shift - size)) as i32;
+                            let value = extend(n, size as u8) as i16;
+                            *entry = (symbol, (len + size) as u8, value);
+                        }
+                    } else {
+                        entries.fill((symbol, len as u8, 0));
+                    }
+                }
+            } else {
+                table.long[i - LOOKUP] = (end, code - base);
+            }
+            base += usize::from(count);
+            code = end * 2;
+        }
+        Some(table)
+    }
+
+    #[inline]
+    fn read(&self, bits: &mut Bits<'_>) -> Option<(u8, i32)> {
+        // A code plus its magnitude needs at most 16 + 11 bits.
+        bits.refill();
+        let (symbol, len, value) = self.fast[(bits.word >> (64 - LOOKUP)) as usize];
+        if len != 0 {
+            bits.consume(len)?;
+            let amplitude = if value == 0 {
+                bits.signed(symbol & 15)?
+            } else {
+                i32::from(value)
+            };
+            return Some((symbol, amplitude));
+        }
+        for (i, &(end, offset)) in self.long.iter().enumerate() {
+            let len = LOOKUP + 1 + i;
+            let code = (bits.word >> (64 - len)) as usize;
+            if code < end {
+                bits.consume(len as u8)?;
+                let symbol = *self.symbols.get(code.checked_sub(offset)?)?;
+                return Some((symbol, bits.signed(symbol & 15)?));
+            }
         }
         None
     }
@@ -111,25 +200,29 @@ impl Huffman<'_> {
 
 struct Component<'a> {
     quant: &'a [u8],
-    dc: Huffman<'a>,
-    ac: Huffman<'a>,
-    predictor: i64,
+    dc: Rc<Huffman<'a>>,
+    ac: Rc<Huffman<'a>>,
+    predictor: i32,
 }
 
 impl Component<'_> {
     fn block(&mut self, bits: &mut Bits<'_>) -> Option<[u8; 64]> {
-        let category = self.dc.read(bits)?;
-        self.predictor += bits.signed(category)?;
+        let (category, value) = self.dc.read(bits)?;
+        if category > 11 {
+            return None;
+        }
+        self.predictor += value;
         // Bound the accumulated DC term before dequantization, even on
         // corrupt input. An 8-bit block averages between -128 and 127.
         if !(-1024..=1024).contains(&self.predictor) {
             return None;
         }
         let mut coeff = [0; 64];
-        coeff[0] = self.predictor * i64::from(*self.quant.first()?);
+        coeff[0] = self.predictor * i32::from(*self.quant.first()?);
+
         let mut k = 1;
         while k < 64 {
-            let rs = self.ac.read(bits)?;
+            let (rs, value) = self.ac.read(bits)?;
             if rs == 0 {
                 if k == 1 {
                     return Some([(((coeff[0] + 4) >> 3) + 128).clamp(0, 255) as u8; 64]);
@@ -148,18 +241,30 @@ impl Component<'_> {
                 return None;
             }
             k += usize::from(rs >> 4);
-            coeff[*ZIGZAG.get(k)?] = bits.signed(size)? * i64::from(self.quant[k]);
+            let z = *ZIGZAG.get(k)?;
+            coeff[z] = value * i32::from(*self.quant.get(k)?);
+
             k += 1;
         }
-        Some(idct(coeff))
+        // Bound both i32 passes even for corrupt coefficients. The largest
+        // factor is 11363, so the second pass including rounding fits in
+        // 11363 * (32000 * 11363 / 2048 + 8) + 131072 < i32::MAX.
+        if coeff.iter().map(|v| v.abs()).sum::<i32>() > 32000 {
+            return None;
+        }
+        Some(idct(&coeff))
     }
 }
 
-fn scan(mut src: &[u8]) -> Option<([Component<'_>; 3], Bits<'_>, usize)> {
+fn scan(
+    mut src: &[u8],
+    width: usize,
+    height: usize,
+) -> Option<([Component<'_>; 3], Bits<'_>, usize)> {
     src = src.strip_prefix(&[0xff, 0xd8])?;
     let mut quant = [None; 4];
-    let mut dc = [Huffman::default(); 4];
-    let mut ac = dc;
+    let mut dc = [None, None, None, None];
+    let mut ac = dc.clone();
     let mut frame = None;
     let mut restart = 0;
     loop {
@@ -174,6 +279,11 @@ fn scan(mut src: &[u8]) -> Option<([Component<'_>; 3], Bits<'_>, usize)> {
             0xc0 if frame.is_none()
                 && matches!(body, [8, _, _, _, _, 3, 1, 0x22, _, 2, 0x11, _, 3, 0x11, _]) =>
             {
+                let h = u16::from_be_bytes([body[1], body[2]]);
+                let w = u16::from_be_bytes([body[3], body[4]]);
+                if (usize::from(w), usize::from(h)) != (width, height) {
+                    return None;
+                }
                 frame = Some(body)
             }
             0xdb => {
@@ -195,10 +305,8 @@ fn scan(mut src: &[u8]) -> Option<([Component<'_>; 3], Bits<'_>, usize)> {
                     if n > 256 {
                         return None;
                     }
-                    *tables.get_mut((id & 15) as usize)? = Huffman {
-                        counts,
-                        symbols: body.split_off(..n)?,
-                    };
+                    *tables.get_mut((id & 15) as usize)? =
+                        Some(Rc::new(Huffman::new(counts, body.split_off(..n)?)?));
                 }
             }
             0xdd => restart = usize::from(u16::from_be_bytes(body.try_into().ok()?)),
@@ -207,8 +315,8 @@ fn scan(mut src: &[u8]) -> Option<([Component<'_>; 3], Bits<'_>, usize)> {
                     let selector = body[2 + i * 2];
                     Some(Component {
                         quant: (*quant.get(frame?[8 + i * 3] as usize)?)?,
-                        dc: *dc.get((selector >> 4) as usize)?,
-                        ac: *ac.get((selector & 15) as usize)?,
+                        dc: dc.get((selector >> 4) as usize)?.clone()?,
+                        ac: ac.get((selector & 15) as usize)?.clone()?,
                         predictor: 0,
                     })
                 };
@@ -216,7 +324,7 @@ fn scan(mut src: &[u8]) -> Option<([Component<'_>; 3], Bits<'_>, usize)> {
                     [component(0)?, component(1)?, component(2)?],
                     Bits {
                         data: src,
-                        byte: 0,
+                        word: 0,
                         left: 0,
                     },
                     restart,
@@ -241,17 +349,23 @@ pub(super) fn decode(
     if stride == 0 {
         return None;
     }
-    let (mut components, mut bits, restart) = scan(src)?;
+    let (mut components, mut bits, restart) = scan(src, width, height)?;
     // Store luma directly in the destination's R slots. Keep both chroma
     // planes at native resolution so the filter crosses MCU boundaries.
     let cw = width.div_ceil(2);
     let mut uv = vec![[0; 2]; cw * height.div_ceil(2)];
-    dst.fill(0);
+    if stride > width || dst.len() > height * stride * 3 {
+        dst.fill(0);
+    }
     let rows = height.min(dst.len() / (stride * 3));
     let mut mcu = 0;
     for top in (0..height).step_by(16) {
         for left in (0..width).step_by(16) {
             if restart != 0 && mcu != 0 && mcu % restart == 0 {
+                if bits.left >= 8 {
+                    return None;
+                }
+                bits.word = 0;
                 bits.left = 0;
                 bits.data = bits
                     .data
@@ -265,9 +379,17 @@ pub(super) fn decode(
                 let block = components[0].block(&mut bits)?;
                 let x = left + k % 2 * 8;
                 let y = top + k / 2 * 8;
+                let cols = width.min(stride).saturating_sub(x).min(8);
+                if cols == 0 {
+                    continue;
+                }
                 for j in 0..rows.saturating_sub(y).min(8) {
-                    for i in 0..width.min(stride).saturating_sub(x).min(8) {
-                        dst[3 * ((y + j) * stride + x + i)] = block[j * 8 + i];
+                    let start = 3 * ((y + j) * stride + x);
+                    for (pixel, &luma) in dst[start..start + 3 * cols]
+                        .chunks_exact_mut(3)
+                        .zip(&block[j * 8..])
+                    {
+                        pixel[0] = luma;
                     }
                 }
             }
@@ -280,7 +402,7 @@ pub(super) fn decode(
             }
         }
     }
-    if !bits.data.starts_with(&[0xff, 0xd9]) {
+    if bits.left >= 8 || !bits.data.starts_with(&[0xff, 0xd9]) {
         return None;
     }
     render(&uv, width, height, dst, stride);
@@ -289,6 +411,9 @@ pub(super) fn decode(
 
 fn render(uv: &[[u8; 2]], width: usize, height: usize, dst: &mut [u8], stride: usize) {
     let cw = width.div_ceil(2);
+    // Keep the unrounded vertical sums and replicate the edge samples.
+    let mut sums = vec![[0u16; 2]; cw + 2];
+    let mut chroma = vec![[0u16; 2]; cw * 2];
     for (y, line) in dst.chunks_exact_mut(stride * 3).take(height).enumerate() {
         let cy = y / 2;
         let ny = if y % 2 == 0 {
@@ -296,35 +421,82 @@ fn render(uv: &[[u8; 2]], width: usize, height: usize, dst: &mut [u8], stride: u
         } else {
             (cy + 1).min((height - 1) / 2)
         };
-        for (x, rgb) in line.chunks_exact_mut(3).take(width).enumerate() {
-            let luma = i32::from(rgb[0]);
-            let cx = x / 2;
-            let nx = if x % 2 == 0 {
-                cx.saturating_sub(1)
-            } else {
-                (cx + 1).min((width - 1) / 2)
+        let near = &uv[cy * cw..][..cw];
+        let far = &uv[ny * cw..][..cw];
+        let line = &mut line[..width.min(stride) * 3];
+        // libjpeg uses box expansion for at most two chroma columns.
+        if cw <= 2 {
+            for (x, pixel) in line.chunks_exact_mut(3).enumerate() {
+                convert(pixel, near[x / 2].map(u16::from));
+            }
+            continue;
+        }
+        for ((sum, a), b) in sums[1..].iter_mut().zip(near).zip(far) {
+            for c in 0..2 {
+                sum[c] = 3 * u16::from(a[c]) + u16::from(b[c]);
+            }
+        }
+        sums[0] = sums[1];
+        sums[cw + 1] = sums[cw];
+        // h2v2_fancy_upsample alternates the horizontal rounding bias.
+        for (pair, w) in chroma.chunks_exact_mut(2).zip(sums.windows(3)) {
+            for c in 0..2 {
+                let mid = 3 * w[1][c];
+                pair[0][c] = (mid + w[0][c] + 8) >> 4;
+                pair[1][c] = (mid + w[2][c] + 7) >> 4;
+            }
+        }
+        for (pixel, &uv) in line.chunks_exact_mut(3).zip(&chroma) {
+            convert(pixel, uv);
+        }
+    }
+}
+
+#[inline]
+fn convert(rgb: &mut [u8], [cb, cr]: [u16; 2]) {
+    let luma = i32::from(rgb[0]);
+    let cb = i32::from(cb) - 128;
+    let cr = i32::from(cr) - 128;
+    // libjpeg's fixed-point full-range BT.601 conversion.
+    let channel = |delta: i32| (luma + ((delta + 32768) >> 16)).clamp(0, 255) as u8;
+    rgb.copy_from_slice(&[
+        channel(91881 * cr),
+        channel(-22554 * cb - 46802 * cr),
+        channel(116130 * cb),
+    ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_dimensions_must_match() {
+        let src = include_bytes!("../tests/data/2995/53x37.jpg");
+        assert!(scan(src, 53, 37).is_some());
+        assert!(scan(src, 52, 37).is_none());
+        assert!(scan(src, 53, 38).is_none());
+    }
+
+    #[test]
+    fn ac_run_at_last_coefficient() {
+        // DC zero (0), three ZRLs (00 each), then 01/+1 and 10/+1.
+        // After the ZRLs k=49. A run of 12 leaves k=62 for 0x11,
+        // which writes index 63. A run of 13 pushes that write to 64.
+        for (first, valid) in [(0xc1, true), (0xd1, false)] {
+            let symbols = [0xf0, first, 0x11];
+            let mut component = Component {
+                quant: &[1; 64],
+                dc: Rc::new(Huffman::new(&[1], &[0]).unwrap()),
+                ac: Rc::new(Huffman::new(&[0, 3], &symbols).unwrap()),
+                predictor: 0,
             };
-            let chroma = |channel: usize| {
-                let sample = |i: usize, j: usize| i32::from(uv[j * cw + i][channel]);
-                // libjpeg h2v2_fancy_upsample alternates rounding bias.
-                // libjpeg uses box expansion for at most two chroma columns.
-                let value = if cw <= 2 {
-                    sample(cx, cy)
-                } else {
-                    let vertical = |i| 3 * sample(i, cy) + sample(i, ny);
-                    (3 * vertical(cx) + vertical(nx) + if x % 2 == 0 { 8 } else { 7 }) >> 4
-                };
-                value - 128
+            let mut bits = Bits {
+                data: &[0, 0xe8],
+                word: 0,
+                left: 0,
             };
-            let cb = chroma(0);
-            let cr = chroma(1);
-            // libjpeg's fixed-point full-range BT.601 conversion.
-            let channel = |delta: i32| (luma + ((delta + 32768) >> 16)).clamp(0, 255) as u8;
-            rgb.copy_from_slice(&[
-                channel(91881 * cr),
-                channel(-22554 * cb - 46802 * cr),
-                channel(116130 * cb),
-            ]);
+            assert_eq!(component.block(&mut bits).is_some(), valid);
         }
     }
 }

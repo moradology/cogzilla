@@ -12,8 +12,7 @@ fn compare(rgb: &[u8], oracle: &[u8], width: usize) {
         let col = (i / 3 % width) % 16;
         maxima[col] = maxima[col].max(a.abs_diff(b));
     }
-    assert!(maxima[14] <= 1, "column 14 spike: {maxima:?}");
-    assert!(maxima.iter().all(|&d| d <= 1), "{maxima:?}");
+    assert_eq!(maxima, [0; 16], "maximum RGB error by MCU column");
 }
 
 fn check_tiff(tiff: &[u8], oracle: &[u8], width: usize, height: usize) {
