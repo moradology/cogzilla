@@ -30,7 +30,7 @@ Always qualify what kind of window is meant when ambiguity is possible:
 
 - **Pixel window** (`PixelWindow` in `cogzilla-raster`, re-exported by `cogzilla-zarr`, `TileStrideWindow` in `cogzilla-zonal`, `OpenedCog::block_indices_for_window` in `cogzilla-io`): half-open pixel rectangle `[x0..x1, y0..y1]` in source IFD or array pixel coordinates.
 - **Temporal window** (`TemporalWindowRequest` in `cogzilla-zarr`, `MosaicDiffReader` epochs in `cogzilla-tiler`): time range or ordered slice sequence over which a temporal reduction or diff is evaluated.
-- **Mosaic / spatial read area** (`GeoBox` in `cogzilla-tms`, `ProjectedMaskWindow` in `cogzilla-zonal`): target georeferenced grid or projected mask extent read across one or more scenes.
+- **Mosaic / spatial read area** (`GeoBox` in `cogzilla-tms`, `PolygonMask` in `cogzilla-zonal`). A `GeoBox` defines the target raster grid. A `PolygonMask` stores zone geometry in WGS84 and retains the input bounds in the source CRS (`raw_bbox`).
 
 ### Store
 
@@ -52,7 +52,7 @@ Always qualify what kind of window is meant when ambiguity is possible:
 
 ### CRS / GeoBox / Affine2D
 
-- **`Crs` / `CrsModel`** (`cogzilla-raster` / `cogzilla-proj`): `Crs` is the lightweight CRS identifier tag (EPSG code or WKT); `CrsModel` is the resolved, executable projection model capable of transforming points to/from WGS84 and other CRSs.
+- **`Crs` / `CrsModel`** (`cogzilla-raster` / `cogzilla-proj`). `Crs` identifies a coordinate reference system with `Crs::Epsg(u32)`, `Crs::Wkt(String)` or `Crs::Proj4(String)`. `CrsModel` resolves the projection and transforms points to and from WGS84 and other CRSs.
 - **`Affine2D`** (`cogzilla-raster`): 6-parameter 2D affine geotransform mapping pixel `(col, row)` coordinates to CRS `(x, y)` coordinates (`x = a*col + b*row + c`, `y = d*col + e*row + f`).
 - **`GeoBox`** (`cogzilla-tms`): a complete target raster grid specification combining `(crs: CrsModel, affine: Affine2D, width: u32, height: u32)` — the canonical input to `DatasetReader::read` and `DatasetReader::render`.
 
@@ -65,7 +65,7 @@ Use these suffixes consistently for new public types across the workspace:
 | Suffix | Lifecycle & Role | Conventions | Examples |
 |---|---|---|---|
 | **`*Config`** | Long-lived process, client, pool, or engine startup configuration. | Built once at initialization (often from env/CLI/builder); not mutated per request. | `PgStacConfig`, `S3Config`, `GcsConfig`, `AzureConfig`, `AdaptiveGridConfig`, `ShardingConfig` |
-| **`*Opts`** | Optional per-call tuning knobs and flags passed to library APIs. | Must implement `Default`; callers override only the fields they care about (prefer builder methods or struct update syntax). | `ReadOpts`, `PointOpts`, `ZarrOpenOpts`, `RingToPixelOpts` |
+| **`*Opts`** | Optional per-call tuning knobs and flags passed to library APIs. | Must implement `Default`. Callers can override individual fields with builder methods or struct update syntax. | `ReadOpts`, `PointOpts`, `ZarrOpenOpts` |
 | **`*Plan`** | Computed execution artifact derived from inputs + dataset metadata. | Produced by a planning step before I/O or rendering; captures resolved grids, overviews, or chunk schedules. | `CoordPlan`, `RenderPlan`, `TemporalChunkPlan` |
 | **`*Request`** / **`*Params`** | Wire/API input payload or parsed query parameters. | Use `*Request` for a self-contained operation payload (internal or HTTP) and `*Params` for grouped algorithm/query parameter bundles. | `TileRequest`, `ChunkWindowRequest`, `WeightedStatsRequest`, `LuptonParams`, `TemporalParams` |
 | **`*Spec`** | Declarative user specification describing *what* to select, style, or extract (not *how* to execute it). | Value object describing intent (assets, dimensions, contours, RPC setup, codecs). | `SelDimSpec`, `RpcPlanSpec`, `CodecSpec`, `ContourExtractSpec` |

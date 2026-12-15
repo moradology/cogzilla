@@ -2,7 +2,8 @@
 //! constructs an in-process [`cogzilla_api::Api`] backed by a local/in-memory [`TileEngine`]
 //! and dispatches a `GET /healthz` request cleanly without opening a network socket.
 //!
-//! Compiles and runs under both default features (`gpu`, `pgstac`) and `--no-default-features`.
+//! Compiles and runs under both default features (`gpu`, `pgstac`, `avif-encode`, `jxl-encode`)
+//! and `--no-default-features`.
 
 use std::sync::Arc;
 

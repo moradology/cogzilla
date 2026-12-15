@@ -10,6 +10,7 @@ Runs `cogzilla`'s TIFF parser, codecs, pure-Rust projections, expression VM, DEM
 rustup target add wasm32-unknown-unknown
 # Build both +simd128 (pkg/) and portable scalar fallback (pkg-scalar/):
 bash scripts/build-wasm.sh dual
+# For a custom parent, bash scripts/build-wasm.sh dual dist writes dist/pkg/ and dist/pkg-scalar/.
 # Or a single variant: scripts/build-wasm.sh [simd128|scalar|relaxed-simd|threads]
 
 # Serve static files locally (any static HTTP server works, e.g. GitHub Pages)
@@ -53,7 +54,7 @@ The worker pool uses `cogzilla_wasm.js` to share a precompiled module across wor
 - **Persistent Web Worker pool** (`worker-pool.js` + `worker.js`): Compiles the `.wasm` module once via `WebAssembly.compileStreaming`, shares it across a pool of module workers (up to 4, zero COOP/COEP headers required), routes tiles with 2×2 super-block spatial affinity `(url, z, x >> 1, y >> 1)` for high per-worker decoded-block cache locality, and transfers rendered PNG `ArrayBuffer`s back via zero-copy `Transferable`s (falling back cleanly to main-thread execution if Workers are unavailable).
 - **Direct cloud range reads**: Fetches only the COG header + intersecting TIFF tiles via browser `fetch()` with `Range:` headers (requires CORS-enabled buckets such as Copernicus DEM, Sentinel-2 AWS, Sentinel-1 RTC).
 - **Full rendering pipeline in WASM**: RGB, single-band colormaps, cross-COG band math (`ndvi`, custom expressions), DEM algorithms (`hillshade`, `shaded_relief`, `slope`, `aspect`, `tri`, `roughness`, `tpi` with `normalize`/`radius_m`, `contours`, `terrarium` 3D terrain), and SAR speckle filters (`lee`, `gamma_map`).
-- **Local GeoTIFF drag-and-drop**: Drop any `.tif` onto the sidebar to inspect it locally via `register_local_cog()` with zero upload.
+- **Local GeoTIFF drag-and-drop**: Drop a `.tif` onto the sidebar to inspect it without uploading it. `engine.registerLocalFile()` calls the WASM binding `register_local_file()`.
 - **STAC-backed live mosaic discovery** (`stac-catalog.js`): Pick an area (preset or current viewport), date range, collection, asset key, and compositing mode (`first`, `p25`, `median`, `lowest`, `highest`, `mean`, `medoid`). Works out of the box against public CORS-enabled STAC APIs (defaults to Element 84 Earth Search `sentinel-2-l2a`) with zero backend server, and draws the discovered STAC item footprints on the map with hover highlighting.
 
 ## STAC Catalog Mosaic Demo
@@ -63,7 +64,7 @@ The worker pool uses `cogzilla_wasm.js` to share a precompiled module across wor
 Open the demo (`?demo=stac`) and select **STAC Catalog Mosaic** in the sidebar. By default it queries **Element 84 Earth Search v1** (`https://earth-search.aws.element84.com/v1`, `sentinel-2-l2a`, `visual` COG asset) over Puget Sound:
 
 - **`first`** (newest scene first) renders the latest Sentinel-2 pass (often cloudy).
-- **`p25`** (25th percentile) feeds all matching overlapping scenes into WASM and renders a cloud-free composite directly in the browser via direct S3 HTTP `Range:` requests.
+- **`p25`** (25th percentile) composites overlapping scenes that opened successfully in WASM. By default, discovery requests one page of 16 items and keeps up to 8 scenes with distinct URLs for the selected asset. It does not follow pagination links.
 
 Point the same demo at any public or hosted STAC API via the sidebar inputs or URL query parameters:
 

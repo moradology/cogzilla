@@ -3,7 +3,7 @@ terraform {
   required_providers {
     aws = {
       source  = "hashicorp/aws"
-      version = ">= 5.0"
+      version = ">= 6.28.0"
     }
     null = {
       source  = "hashicorp/null"
@@ -82,14 +82,16 @@ resource "aws_iam_role_policy" "s3_read" {
 }
 
 resource "aws_lambda_function" "cogzilla" {
-  function_name = var.function_name
-  role          = aws_iam_role.cogzilla.arn
-  runtime       = "provided.al2023"
-  architectures = [var.architecture]
-  handler       = "bootstrap"
-  filename      = local.zip_file
-  memory_size   = var.memory_size
-  timeout       = var.timeout
+  # Release changes already update the filename and trigger a new download at apply.
+  function_name    = var.function_name
+  role             = aws_iam_role.cogzilla.arn
+  runtime          = "provided.al2023"
+  architectures    = [var.architecture]
+  handler          = "bootstrap"
+  filename         = local.zip_file
+  source_code_hash = var.zip_path != "" ? filebase64sha256(var.zip_path) : null
+  memory_size      = var.memory_size
+  timeout          = var.timeout
 
   ephemeral_storage {
     size = var.ephemeral_storage_mb
@@ -112,6 +114,26 @@ resource "aws_lambda_function_url" "cogzilla" {
     allow_methods = ["GET", "POST"]
     allow_headers = ["*"]
   }
+}
+
+# Explicit grants also cover existing URLs and changes from AWS_IAM to NONE.
+# Use distinct IDs from the provider's automatic grants on URL creation.
+resource "aws_lambda_permission" "public_url" {
+  count                  = var.function_url_auth_type == "NONE" ? 1 : 0
+  statement_id           = "CogzillaPublicFunctionUrl"
+  function_name          = aws_lambda_function_url.cogzilla.function_name
+  action                 = "lambda:InvokeFunctionUrl"
+  principal              = "*"
+  function_url_auth_type = "NONE"
+}
+
+resource "aws_lambda_permission" "invoke_via_url" {
+  count                    = var.function_url_auth_type == "NONE" ? 1 : 0
+  statement_id             = "CogzillaInvokeViaFunctionUrl"
+  function_name            = aws_lambda_function_url.cogzilla.function_name
+  action                   = "lambda:InvokeFunction"
+  principal                = "*"
+  invoked_via_function_url = true
 }
 
 # Optional CloudFront CDN in front of the Function URL (honors cogzilla ETag + Cache-Control).

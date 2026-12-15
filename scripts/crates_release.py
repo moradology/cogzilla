@@ -120,8 +120,8 @@ def parse_release_tag(tag: str) -> str:
     match = SEMVER_TAG_RE.match(stripped)
     if not match:
         raise ReleaseError(
-            f"Invalid release tag {tag!r}: expected semver tag like 'v0.14.0' "
-            "or 'v0.15.0-rc.1'."
+            f"Invalid release tag {tag!r}: expected semver tag like 'v0.16.0' "
+            "or 'v0.16.0-rc.1'."
         )
     return match.group("version")
 
@@ -905,7 +905,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument(
             "--tag",
             required=tag_required,
-            help="Explicit release tag (e.g. v0.14.0) to verify against workspace versions.",
+            help="Explicit release tag (e.g. v0.16.0) to verify against workspace versions.",
         )
         p.add_argument(
             "--wave",
@@ -936,7 +936,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=("auto", "publish-dry-run", "package"),
         default="auto",
-        help="Verification strategy (default: auto, using Cargo >= 1.90 multi-package dry-run).",
+        help=(
+            "Verification strategy (auto uses multi-package publish dry-run with Cargo >= "
+            + ".".join(map(str, MIN_MULTI_PACKAGE_CARGO_VERSION))
+            + ", per-crate packaging otherwise)."
+        ),
     )
     p_verify.add_argument(
         "--no-verify",

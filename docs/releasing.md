@@ -15,14 +15,14 @@ Keeping crates.io publishing in its own workflow and concurrency group means:
 
 - Binary/container releases are never blocked by crates.io rate limits or index propagation.
 - Re-running or resuming a crates.io release via `workflow_dispatch` never re-runs binary builds or touches GitHub Release assets.
-- `publish-crates.yml` uses Rust stable (`Cargo >= 1.90`) for multi-package `cargo publish --dry-run` verification, while the advertised MSRV (`workspace.package.rust-version = "1.88"`) continues to be enforced in CI as a downstream build check.
+- `publish-crates.yml` pins Rust and Cargo `1.100.1`. Multi-package `cargo publish --dry-run` needs Cargo 1.90 or later. Building the pinned `cargo-semver-checks` requires Rust 1.93 or later. CI separately checks the workspace MSRV of Rust 1.88.
 
 ## Publish allowlist and topological order
 
 The release scope is declared explicitly in root [`Cargo.toml`](../Cargo.toml) under `[workspace.metadata.publish]`:
 
-- `allowlist`: the 20 publishable workspace crates (from leaf crates `cogzilla-rt`, and `cogzilla-raster` up to `cogzilla-server`).
-- `default_wave = "standalone"` / `waves.standalone`: the 11 standalone libraries, also the default for local `scripts/crates_release.py` commands without `--wave` or `--packages`.
+- `allowlist`: the 18 publishable workspace crates (from leaf crates `cogzilla-rt` and `cogzilla-raster` up to `cogzilla-server`).
+- `default_wave = "standalone"` / `waves.standalone`: the 9 standalone libraries, also the default for local `scripts/crates_release.py` commands without `--wave` or `--packages`.
 - `waves.tiler-api` adds the seven tiler and HTTP libraries. `waves.cli` adds `cogzilla-server` and `cogzilla-ml`. Each wave includes all earlier crates so that optional and target-specific dependencies can be checked together. Already-live versions are skipped during upload.
 - `excluded`: non-crates.io workspace members (`cogzilla-lambda`, `cogzilla-py`, `cogzilla-wasm`, `cogmark`), each required to set `publish = false`.
 
@@ -52,18 +52,24 @@ The release scope is declared explicitly in root [`Cargo.toml`](../Cargo.toml) u
 
 1. Check out the release tag in a clean checkout. Dispatch the credential-free verification below for that tag and wave and wait for success. Confirm the pending crate names and intended owners.
 2. Create a short-lived crates.io API token under the maintainer account with the `publish-new` scope. Limit it to the intended names where supported. Supply it locally through `CARGO_REGISTRY_TOKEN` using your secret manager.
-3. First publish any already-registered lower-wave dependencies at the new version (for example, dispatch `wave=standalone` at `v0.15.1` via OIDC so `cogzilla-kernel` etc. satisfy `^0.15.1`). Then, from the verified checkout, run `python3 scripts/crates_release.py publish --tag v0.15.1 --wave tiler-api --packages <new-crates>`, substituting the tag and comma-separated names verified above. New crate registrations allow a burst of five followed by one every ten minutes. On HTTP 429, wait until the registry's retry time and rerun the same selection from the same tag. The helper checks the registry and skips accepted versions.
+3. First publish any already-registered lower-wave dependencies at the new version (for example, dispatch `wave=standalone` at `v0.16.0` via OIDC so `cogzilla-kernel` etc. satisfy `^0.16.0`). Then, from the verified checkout, run `python3 scripts/crates_release.py publish --tag v0.16.0 --wave tiler-api --packages <new-crates>`, substituting the tag and comma-separated names verified above. New crate registrations allow a burst of five followed by one every ten minutes. On HTTP 429, wait until the registry's retry time and rerun the same selection from the same tag. The helper checks the registry and skips accepted versions.
 4. Configure the Trusted Publisher above for each new crate, verify the owners, revoke the bootstrap token on crates.io and unset `CARGO_REGISTRY_TOKEN`. Subsequent updates use the OIDC workflow.
 
 ## Release procedure
 
+### Before bumping the workspace
+
+Check the extracted `moradology/*` dependencies in `[workspace.dependencies]` and `Cargo.lock`. All 15 resolve from crates.io at v0.16.0. The manifest requests `0.2` for `cog-header` and `0.1` for the other 14. There are no Git revision pins to replace.
+
+If the release needs unreleased changes in one of those crates, publish it from its own repository first. Wait for the version to appear in the crates.io index, update the workspace requirement to cover the minimum version needed, and refresh `Cargo.lock`. Confirm `cargo metadata --locked --format-version 1` resolves the intended registry versions before tagging. Cogzilla's waves only publish workspace members.
+
 ### 1. Bump versions and verify coherence
 
-Update `[workspace.package].version` and all internal crate version entries under `[workspace.dependencies]` in root [`Cargo.toml`](../Cargo.toml) to the new version (for example `0.15.1`), refresh `Cargo.lock`, and validate the workspace:
+Update `[workspace.package].version` and all internal crate version entries under `[workspace.dependencies]` in root [`Cargo.toml`](../Cargo.toml) to the new version (for example `0.16.0`), refresh `Cargo.lock`, and validate the workspace:
 
 ```bash
 cargo metadata --format-version 1 > /dev/null
-python3 scripts/crates_release.py check --tag v0.15.1 --wave standalone
+python3 scripts/crates_release.py check --tag v0.16.0 --wave standalone
 ```
 
 `check` validates the allowlist, `publish` flags, tag/version/dependency agreement, and prints the derived topological layers.
@@ -72,16 +78,16 @@ python3 scripts/crates_release.py check --tag v0.15.1 --wave standalone
 
 ```bash
 # Full multi-package packaging + compile verification (uses Cargo >= 1.90):
-python3 scripts/crates_release.py verify --tag v0.15.1 --wave standalone
+python3 scripts/crates_release.py verify --tag v0.16.0 --wave standalone
 
-# Fast tarball-only check (works offline and on older Cargo versions):
-python3 scripts/crates_release.py verify --tag v0.15.1 --wave standalone --mode package
+# Per-crate packaging without compilation (auto fallback below Cargo 1.90):
+python3 scripts/crates_release.py verify --tag v0.16.0 --wave standalone --mode package
 ```
 
 You can also inspect crates.io registry state without uploading anything:
 
 ```bash
-python3 scripts/crates_release.py publish --tag v0.15.1 --wave standalone --dry-run
+python3 scripts/crates_release.py publish --tag v0.16.0 --wave standalone --dry-run
 ```
 
 ### 3. Tag and push
@@ -90,8 +96,8 @@ Once the version-bump PR is merged to `main` and CI is green:
 
 ```bash
 git checkout main && git pull --ff-only
-git tag -a v0.15.1 -m "Release v0.15.1"
-git push origin v0.15.1
+git tag -a v0.16.0 -m "Release v0.16.0"
+git push origin v0.16.0
 ```
 
 Pushing the tag starts the binary and container release. Dispatch crates.io verification or publishing separately.
@@ -102,10 +108,10 @@ You can trigger `publish-crates.yml` on any existing release tag via `workflow_d
 
 ```bash
 # Credential-free verification in CI (no upload, no OIDC token):
-gh workflow run publish-crates.yml --ref v0.15.1 -f tag=v0.15.1 -f wave=tiler-api -f dry_run=true
+gh workflow run publish-crates.yml --ref v0.16.0 -f tag=v0.16.0 -f wave=tiler-api -f dry_run=true
 
 # Publish (or resume) from an existing tag:
-gh workflow run publish-crates.yml --ref v0.15.1 -f tag=v0.15.1 -f wave=tiler-api -f dry_run=false
+gh workflow run publish-crates.yml --ref v0.16.0 -f tag=v0.16.0 -f wave=tiler-api -f dry_run=false
 ```
 
 The workflow reads wave definitions from the tagged manifest. For older tags such as the original `v0.15.0`, supply the intended crate names with `-f packages=...`.
@@ -122,10 +128,10 @@ The `verify` job in [`.github/workflows/publish-crates.yml`](../.github/workflow
 
 | Crate | Profile | Exact feature flags | Purpose |
 | :--- | :--- | :--- | :--- |
-| `cogzilla-tiler` | `default` | `--default-features` | Full default surface (`native`, `zarr`, `pmtiles`, `stac`, `mosaic`) |
+| `cogzilla-tiler` | `default` | `--default-features` | Full default surface (`native`, `zarr`, `pmtiles`, `stac`, `mosaic`, `zones`, `zonal`, `parquet`, `vector`, `expr-vm`, `writer`, `jxl-encode`) |
 | `cogzilla-tiler` | `slim` | `--only-explicit-features` | Pure-Rust COG core (`--no-default-features`) |
 | `cogzilla-tiler` | `slim-native-io` | `--only-explicit-features --features native-io` | Async native COG reader without Zarr/PMTiles/STAC/mosaic |
-| `cogzilla-api` | `default` | `--default-features` | Full default HTTP surface (`gpu`, `pgstac`) |
+| `cogzilla-api` | `default` | `--default-features` | Full default HTTP surface (`gpu`, `pgstac`, `avif-encode`, `jxl-encode`) |
 | `cogzilla-api` | `slim` | `--only-explicit-features` | CPU-only HTTP core (`--no-default-features`) |
 | `cogzilla-api` | `slim-tower` | `--only-explicit-features --features tower` | Slim HTTP core with the Axum/Tower adapter |
 
@@ -144,13 +150,13 @@ python3 scripts/check_semver.py --dry-run
 python3 scripts/check_semver.py
 
 # Check against a specific Git revision or tag:
-python3 scripts/check_semver.py --baseline-rev v0.14.0
+python3 scripts/check_semver.py --baseline-rev v0.15.0
 
-# Check against a published crates.io version (after first publish):
-python3 scripts/check_semver.py --baseline-version 0.14.0
+# Use a registry baseline only if both checked crates were published at that version:
+python3 scripts/check_semver.py --baseline-version 0.15.0
 
-# Verify in GitHub Actions with an explicit crates.io baseline version (dry run):
-gh workflow run publish-crates.yml -f tag=v0.15.1 -f wave=tiler-api -f dry_run=true -f semver_baseline_version=0.14.0
+# Verify the v0.16.0 tag against the previous release tag in GitHub Actions:
+gh workflow run publish-crates.yml --ref v0.16.0 -f tag=v0.16.0 -f wave=tiler-api -f dry_run=true -f semver_baseline_rev=v0.15.0
 ```
 
 The verification job also compares two versions of a small library with the pinned tool. Removing a public function must fail a patch-release check and report the `function_missing` lint.
@@ -166,11 +172,11 @@ The verification job also compares two versions of a small library with the pinn
 To resume a partially published release in GitHub Actions, re-run the workflow against the same tag and original wave or package selection:
 
 ```bash
-gh workflow run publish-crates.yml -f tag=v0.15.1 -f wave=tiler-api -f dry_run=false
+gh workflow run publish-crates.yml -f tag=v0.16.0 -f wave=tiler-api -f dry_run=false
 ```
 
 To resume locally with a crates.io token:
 
 ```bash
-python3 scripts/crates_release.py publish --tag v0.15.1 --wave tiler-api
+python3 scripts/crates_release.py publish --tag v0.16.0 --wave tiler-api
 ```
