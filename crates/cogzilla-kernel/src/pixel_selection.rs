@@ -241,6 +241,18 @@ pub trait Sample: Copy + PartialOrd {
     fn is_finite(self) -> bool;
     fn to_f64(self) -> f64;
     fn from_f64(v: f64) -> Self;
+    /// Interpolate whole-number samples with a weight in hundredths.
+    fn integer_lerp(self, hi: Self, weight: u8) -> Self {
+        let (a, b) = (self.to_f64(), hi.to_f64());
+        if weight == 0 {
+            return Self::from_f64(a.trunc());
+        }
+        // Preserve fractional resampled values and floats outside the integer sample range.
+        if a.fract() != 0.0 || b.fract() != 0.0 || a.abs().max(b.abs()) > u64::MAX as f64 {
+            return Self::from_f64(lerp_finite(a, b, f64::from(weight) / 100.0).trunc());
+        }
+        Self::from_f64(weighted_integer(a as i128, b as i128, weight) as f64)
+    }
     fn last_band_score(self) -> LastBandScore {
         LastBandScore::Float(self.to_f64())
     }
@@ -306,6 +318,9 @@ macro_rules! integer_sample {
             }
             fn add(self, other: Self) -> Self {
                 Some(self?.saturating_add(other?))
+            }
+            fn integer_lerp(self, hi: Self, weight: u8) -> Self {
+                Some(weighted_integer(i128::from(self?), i128::from(hi?), weight) as $t)
             }
             fn last_band_score(self) -> LastBandScore {
                 self.map_or(LastBandScore::Float(f64::NAN), LastBandScore::$score)
@@ -1158,11 +1173,9 @@ impl<T: Sample> Fold<T> {
                         continue;
                     }
                     match self.method {
-                        Selection::Median => {
-                            *out = cast(quantile_linear(&mut column, 0.5));
-                        }
+                        Selection::Median => *out = percentile_linear(&mut column, 50, integer),
                         Selection::Percentile(p) => {
-                            *out = cast(quantile_linear(&mut column, f64::from(p) / 100.0));
+                            *out = percentile_linear(&mut column, p, integer)
                         }
                         Selection::Iqr => {
                             // IQR is a dispersion metric: keep floating-point precision even on
@@ -1207,6 +1220,28 @@ fn lerp_finite(a: f64, b: f64, frac: f64) -> f64 {
     } else {
         a + frac * (b - a)
     }
+}
+
+// The numerator fits in i128 even for 100 * u64::MAX. Divide the entire sum
+// so negative results truncate toward zero, including when the interval crosses zero.
+fn weighted_integer(a: i128, b: i128, weight: u8) -> i128 {
+    let w = i128::from(weight);
+    ((100 - w) * a + w * b) / 100
+}
+
+/// Type-7 rank in exact hundredths, including when the rank is itself integral.
+fn percentile_linear<T: Sample>(vals: &mut [T], p: u8, integer: bool) -> T {
+    if !integer {
+        return T::from_f64(quantile_linear(vals, f64::from(p) / 100.0));
+    }
+    let rank = (vals.len() - 1) as u128 * u128::from(p.min(100));
+    let weight = (rank % 100) as u8;
+    let (_, lo, right) = vals.select_nth_unstable_by((rank / 100) as usize, T::total_order);
+    if weight == 0 {
+        return lo.integer_lerp(*lo, 0);
+    }
+    let hi = right.iter().copied().min_by(T::total_order).unwrap_or(*lo);
+    lo.integer_lerp(hi, weight)
 }
 
 /// NumPy Type-7 (`method="linear"`) quantile in `O(n)` via partial selection.

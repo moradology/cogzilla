@@ -855,3 +855,56 @@ fn median_aliases_and_iqr_share_finite_percentile_population() {
         check::<f64>(values, expected);
     }
 }
+
+fn percentile<T: Sample>(p: u8, samples: &[T], integer: bool) -> T {
+    let mut fold = Fold::try_new(Selection::Percentile(p), 1, 1, None).unwrap();
+    for &sample in samples {
+        fold.add(std::iter::once(sample), integer);
+    }
+    fold.finish().unwrap().values[0]
+}
+
+#[test]
+fn integer_percentile_exact_hundredths() {
+    let cases = [
+        (70, &[0., 90.][..], 63.),
+        (30, &[1., 171., 204., 217.], 154.),
+        (82, &[1., 151.], 124.),
+        (83, &[1., 8., 208.], 140.),
+    ];
+    for (p, values, expected) in cases {
+        assert_eq!(percentile(p, values, true), expected);
+        let samples: Vec<_> = values.iter().map(|&v| v as f32).collect();
+        assert_eq!(percentile(p, &samples, true), expected as f32);
+    }
+}
+
+#[test]
+fn integer_percentile_truncates_only_the_final_value() {
+    assert_eq!(percentile(30, &[-90., 0.], true), -63.);
+    assert_eq!(percentile(25, &[-90., 0.], true), -67.);
+    assert_eq!(percentile(25, &[0., 90.], true), 22.);
+    assert_eq!(percentile(25, &[Some(-90_i64), Some(0)], true), Some(-67));
+    assert_eq!(percentile(25, &[-90_f32, 0.], false), -67.5);
+    assert_eq!(percentile(25, &[-90_f64, 0.], false), -67.5);
+}
+
+#[test]
+fn integer_percentile_preserves_wide_samples() {
+    let max = u64::MAX;
+    assert_eq!(
+        percentile(70, &[Some(max - 90), None, Some(max)], true),
+        Some(max - 27)
+    );
+    assert_eq!(percentile(25, &[Some(0), Some(max)], true), Some(max / 4));
+    let min = i64::MIN;
+    assert_eq!(
+        percentile(25, &[Some(min), Some(min + 2)], true),
+        Some(min + 1)
+    );
+    assert_eq!(percentile(50, &[Some(min), Some(i64::MAX)], true), Some(0));
+    assert_eq!(
+        percentile(50, &[Some(min), Some(i64::MAX - 1), Some(i64::MAX)], true),
+        Some(i64::MAX - 1)
+    );
+}
