@@ -56,14 +56,26 @@ fn env_config_defaults_and_overrides() {
 #[test]
 fn env_config_rejects_out_of_range_and_blank_values() {
     for bad in ["", "   ", "abc", "1023", "536870913", "-1"] {
-        let cfg = virtual_config_from_lookup(&lookup(&[
-            (MAX_MANIFEST_BYTES_ENV, bad),
-            (ALLOWED_URL_PREFIXES_ENV, " , "),
-        ]));
+        let cfg = virtual_config_from_lookup(&lookup(&[(MAX_MANIFEST_BYTES_ENV, bad)]));
         assert_eq!(cfg, VirtualConfig::default(), "{bad:?}");
     }
     let edge = virtual_config_from_lookup(&lookup(&[(MAX_MANIFEST_BYTES_ENV, "1024")]));
     assert_eq!(edge.limits.max_manifest_bytes(), 1024);
+}
+
+#[test]
+fn blank_allowlist_denies_remote_and_local_targets() {
+    for raw in ["", " , "] {
+        let cfg = virtual_config_from_lookup(&lookup(&[(ALLOWED_URL_PREFIXES_ENV, raw)]));
+        assert_eq!(cfg.allowed_url_prefixes, Some(Vec::new()));
+        let policy = cfg.endpoint_policy();
+        assert!(
+            policy
+                .authorize(Origin::Remote, "https://a.example/x.nc")
+                .is_err()
+        );
+        assert!(policy.authorize(Origin::Local, "/data/x.nc").is_err());
+    }
 }
 
 #[test]

@@ -364,7 +364,8 @@ impl<'a> ZarrArray<'a> {
     /// Open a Zarr v2 or v3 array at `path` inside `store`.
     ///
     /// Pass `"/"` or `""` for a bare root array, or a path such as `"/signal"` / `"group/var"`
-    /// for an array inside a Zarr group hierarchy.
+    /// for an array inside a Zarr group hierarchy. Reads use [`ZarrCaps::global`] unless
+    /// overridden with [`Self::with_caps`].
     pub async fn open(store: &'a dyn ZarrStore, path: &str) -> Result<Self, ZarrError> {
         let hierarchy = ZarrHierarchy::open(store).await?;
         let norm_path = path.trim_matches('/').to_string();
@@ -410,7 +411,7 @@ impl<'a> ZarrArray<'a> {
             meta,
             dims,
             selections: Vec::new(),
-            caps: ZarrCaps::default(),
+            caps: ZarrCaps::global(),
         })
     }
 

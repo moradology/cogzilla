@@ -2,6 +2,43 @@ use super::*;
 use crate::MemoryStore;
 
 #[tokio::test]
+async fn open_uses_global_caps() {
+    // Isolate the process-wide OnceLock and environment from other tests.
+    let key = crate::reader::ZARR_MAX_CHUNKS_PER_REQUEST_ENV;
+    if std::env::var(key).as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "array::tests::open_uses_global_caps"])
+            .env(key, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let mut store = MemoryStore::new();
+    store.insert(
+        ".zarray",
+        br#"{"zarr_format":2,"shape":[1,2],"chunks":[1,1],"dtype":"|u1","fill_value":0}"#,
+    );
+    let array = ZarrArray::open(&store, "/").await.unwrap();
+    assert_eq!(array.caps, ZarrCaps::global());
+    let window = PixelWindow::new(0..2, 0..1).unwrap();
+    assert!(matches!(
+        array.read_window(window.clone()).await,
+        Err(ZarrError::CapExceeded {
+            computed: 2,
+            cap: 1,
+            ..
+        })
+    ));
+    array
+        .with_caps(ZarrCaps::default())
+        .read_window(window)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn padded_edge_chunk_ends_exceed_u32() {
     use serde_json::json;
     for (shape, chunk, key, window) in [

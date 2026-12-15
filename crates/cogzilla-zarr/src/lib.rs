@@ -34,9 +34,10 @@
 //! - **Sharding & codec pipeline** ([`ShardingConfig`], [`ShardIndexCache`],
 //!   [`decode_chunk_bytes`]): decodes Zarr v3 `sharding_indexed` inner chunks and codec chains
 //!   ([`SUPPORTED_CODECS`]). Zarr v2 metadata is accepted when it converts to the v3 chain.
-//!   Accepted v2 codec IDs are `blosc`, `zstd`, `zlib`, `gzip`, `lz4`, `shuffle`, `bitshuffle`,
-//!   `fletcher32`, `crc32c`, `fixedscaleoffset`, `delta`, `astype`, `quantize`, `bitround`,
-//!   `pcodec`, and `vlen-utf8`.
+//!   The pipeline supports `bytes`, `transpose`, `crc32c`, `fletcher32`, `gzip`, `zlib`, `zstd`,
+//!   `lz4`, `blosc`, `shuffle`, `bitshuffle`, `bitround`, `quantize`, `fixedscaleoffset`, `delta`,
+//!   `astype`, `vlen-utf8`, and the default features `brotli` and `pcodec`. For v2, `bytes` and
+//!   `transpose` are inferred from metadata rather than accepted as codec IDs.
 //! - **Georeferencing & grids** ([`ZarrCrs`], [`resolve_crs`], [`ZarrGeo`], [`ZarrGrid`],
 //!   [`resolve_geo`]): resolves CF grid-mapping / WKT / PROJJSON CRS metadata and supports
 //!   regular affine, 1-D rectilinear ([`RectilinearGrid`]), and 2-D curvilinear

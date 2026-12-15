@@ -326,6 +326,11 @@ fn a_rank_below_two_is_refused_while_nd_arrays_are_accepted() {
 
 #[test]
 fn parses_string_coordinate_dtypes_and_refuses_bare_object() {
+    for (native, little) in [("=S8", "|S8"), ("=U12", "<U12")] {
+        let parsed = dtype::parse_v2_string_dtype(native, &[]).unwrap();
+        assert!(parsed.is_some());
+        assert_eq!(parsed, dtype::parse_v2_string_dtype(little, &[]).unwrap());
+    }
     let s_meta = ArrayMeta::from_v2(
         br#"{"zarr_format":2,"shape":[3],"chunks":[3],"dtype":"|S8"}"#,
         None,
@@ -374,6 +379,10 @@ fn parses_string_coordinate_dtypes_and_refuses_bare_object() {
 
 #[test]
 fn an_unreadable_dtype_is_refused_by_name() {
+    assert!(matches!(
+        parse_codec_dtype(">M8[ns]"),
+        Err(ZarrError::UnsupportedSampleType(name)) if name == ">M8[ns]"
+    ));
     for (raw, want_dt, want_endian) in [
         (
             r#"{"zarr_format":2,"shape":[2,2],"chunks":[1,1],"dtype":"<c8"}"#,
@@ -414,13 +423,13 @@ fn an_unreadable_dtype_is_refused_by_name() {
     let src_void = br#"{"zarr_format":2,"shape":[2,2],"chunks":[1,1],"dtype":"|V8"}"#;
     let err = ArrayMeta::from_v2(src_void, None).unwrap_err();
     assert!(
-        matches!(&err, ZarrError::UnsupportedSampleType(d) if d == "V8"),
+        matches!(&err, ZarrError::UnsupportedSampleType(d) if d == "|V8"),
         "{err}"
     );
     let src_f16 = br#"{"zarr_format":2,"shape":[2,2],"chunks":[1,1],"dtype":"<f16"}"#;
     let err_f16 = ArrayMeta::from_v2(src_f16, None).unwrap_err();
     assert!(
-        matches!(&err_f16, ZarrError::UnsupportedSampleType(d) if d == "f16"),
+        matches!(&err_f16, ZarrError::UnsupportedSampleType(d) if d == "<f16"),
         "{err_f16}"
     );
 }
@@ -748,7 +757,7 @@ fn v3_extension_and_v2_structured_dtypes_report_unsupported_data_type() {
     });
     let err_v2_dt = ArrayMeta::from_v2_value(&v2_dt64, None).unwrap_err();
     assert!(
-        matches!(&err_v2_dt, ZarrError::UnsupportedSampleType(d) if d == "M8[ns]"),
+        matches!(&err_v2_dt, ZarrError::UnsupportedSampleType(d) if d == "<M8[ns]"),
         "{err_v2_dt}"
     );
     let listed_v2_dt = ArrayMeta::from_v2_value_listed(&v2_dt64, None).unwrap();

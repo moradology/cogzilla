@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "AWS Lambda (API Gateway and ALB) serverless runtime adapter for cogzilla-api"
+description = "AWS Lambda (API Gateway, Lambda Function URLs, and ALB) serverless runtime adapter for cogzilla-api"
 
 [[bin]]
 name = "cogzilla-lambda"

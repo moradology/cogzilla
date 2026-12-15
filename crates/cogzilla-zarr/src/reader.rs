@@ -49,7 +49,6 @@ pub const DEFAULT_MAX_CURVILINEAR_COORD_BYTES: usize = 64 * 1024 * 1024;
 /// Alias for [`DEFAULT_MAX_CURVILINEAR_COORD_BYTES`].
 pub const MAX_CURVILINEAR_COORD_BYTES: usize = DEFAULT_MAX_CURVILINEAR_COORD_BYTES;
 
-/// Pre-fetch fan-out and decoded-byte safety caps (#386, #783).
 /// Default maximum total unique `(tz, ty, tx)` chunks permitted for `/zarr/timeseries` (#797).
 pub const DEFAULT_MAX_TIMESERIES_CHUNKS: usize = 4096;
 

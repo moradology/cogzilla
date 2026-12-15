@@ -122,9 +122,13 @@ pub(crate) fn virtual_config_from_lookup(get: &dyn Fn(&str) -> Option<String>) -
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect();
-        if !prefixes.is_empty() {
-            config.allowed_url_prefixes = Some(prefixes);
+        if prefixes.is_empty() {
+            crate::trace_warn!(
+                var = ALLOWED_URL_PREFIXES_ENV,
+                "empty allowlist denies all external Zarr targets"
+            );
         }
+        config.allowed_url_prefixes = Some(prefixes);
     }
     config
 }

@@ -202,6 +202,12 @@ impl hyper::body::Body for RespBody {
 /// Shared HTTP response type returned by every route-family handler.
 pub(super) type Resp = Response<RespBody>;
 
+/// Request extension for a public path prefix supplied by a trusted runtime adapter.
+/// A configured public URL takes precedence. Otherwise this replaces any
+/// `X-Forwarded-Prefix`, independently of proxy-header trust.
+#[derive(Clone, Debug)]
+pub struct TrustedPathPrefix(pub String);
+
 /// Request context shared by all route-family handlers (`/cog`, `/stac`,
 /// `/mosaicjson`/`/mosaic`, `/zarr`, `/searches`/`/collections`).
 #[derive(Clone, Copy)]

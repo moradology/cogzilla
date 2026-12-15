@@ -152,7 +152,18 @@ fn shuffle_bytes(src: &[u8], elem_size: usize) -> Vec<u8> {
 }
 
 fn compress_zstd(src: &[u8]) -> Vec<u8> {
-    cogzilla_codec::compress_zstd(src, 3).unwrap()
+    if cfg!(all(feature = "c-codecs", not(target_arch = "wasm32"))) {
+        return cogzilla_codec::compress_zstd(src, 3).unwrap();
+    }
+    // The pure-Rust build only decodes Zstd. Wrap these small fixtures in
+    // a single-segment frame with one final raw block (RFC 8878).
+    assert!(src.len() <= 128 * 1024);
+    let size = src.len() as u32;
+    let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0xa0];
+    frame.extend_from_slice(&size.to_le_bytes());
+    frame.extend_from_slice(&((size << 3) | 1).to_le_bytes()[..3]);
+    frame.extend_from_slice(src);
+    frame
 }
 
 #[test]
@@ -517,10 +528,6 @@ fn b64_decode(s: &str) -> Vec<u8> {
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "c-codecs"),
-    ignore = "builds its chunks with the zstd encoder, which needs c-codecs"
-)]
 fn v2_and_v3_metadata_decode_identically() {
     use serde_json::json;
 
@@ -1313,6 +1320,68 @@ fn v3_stage_metadata(dtype: &str, codecs: Value) -> Value {
         "chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},
         "fill_value":0,"codecs":codecs
     })
+}
+
+#[cfg(feature = "brotli")]
+#[test]
+fn brotli_decodes_v2_and_v3_and_enforces_chunk_size() {
+    use serde_json::json;
+    let v2 = ArrayMeta::from_v2_value(
+        &json!({
+            "zarr_format":2, "shape":[2,3], "chunks":[2,3], "dtype":"|u1",
+            "compressor":{"id":"brotli","quality":4}
+        }),
+        None,
+    )
+    .unwrap();
+    let raw = cogzilla_codec::compress_brotli(b"abcdef").unwrap();
+    assert_eq!(decode_chunk_bytes(&v2, &raw, "0.0").unwrap(), b"abcdef");
+    for name in ["brotli", "numcodecs.brotli"] {
+        let v3 = ArrayMeta::from_v3_value(&v3_stage_metadata(
+            "uint8",
+            json!([
+                {"name":"bytes"}, {"name":name,"configuration":{"quality":4}}
+            ]),
+        ))
+        .unwrap();
+        assert_eq!(decode_chunk_bytes(&v3, &raw, "c/0/0").unwrap(), b"abcdef");
+    }
+    for bad in [
+        cogzilla_codec::compress_brotli(b"abcdefg").unwrap(),
+        cogzilla_codec::compress_brotli(b"abc").unwrap(),
+        vec![0xff],
+    ] {
+        assert!(matches!(
+            decode_chunk_bytes(&v2, &bad, "0.0"),
+            Err(ZarrError::Codec {codec, chunk_key, ..}) if codec == "brotli" && chunk_key == "0.0"
+        ));
+    }
+}
+
+#[cfg(not(feature = "brotli"))]
+#[test]
+fn brotli_is_unsupported_without_the_feature() {
+    let v2 = br#"{"shape":[1],"chunks":[1],"dtype":"|u1","compressor":{"id":"brotli"}}"#;
+    assert!(matches!(
+        ArrayMeta::from_v2(v2, None),
+        Err(ZarrError::UnsupportedCodecId { .. })
+    ));
+    let v3 = v3_stage_metadata(
+        "uint8",
+        serde_json::json!([{"name":"bytes"}, {"name":"brotli"}]),
+    );
+    let meta = ArrayMeta::from_v3_value_listed(&v3).unwrap();
+    assert!(matches!(
+        decode_chunk_bytes(&meta, &[], "c/0/0"),
+        Err(ZarrError::UnsupportedCodec { .. })
+    ));
+}
+
+#[test]
+fn supported_codecs_reflect_optional_features() {
+    let listed = |name| SUPPORTED_CODECS.split(", ").any(|codec| codec == name);
+    assert_eq!(listed("brotli"), cfg!(feature = "brotli"));
+    assert_eq!(listed("pcodec"), cfg!(feature = "pcodec"));
 }
 
 fn sharded_codecs(inner: Value) -> Value {

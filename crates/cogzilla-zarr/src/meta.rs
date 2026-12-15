@@ -36,6 +36,8 @@ const V2_CODEC_IDS: &[&str] = &[
     "zstd",
     "zlib",
     "gzip",
+    #[cfg(feature = "brotli")]
+    "brotli",
     "lz4",
     "shuffle",
     "bitshuffle",
@@ -303,7 +305,7 @@ impl ArrayMeta {
     /// V2 metadata is accepted when it converts to the v3 codec chain. String arrays retain their
     /// filters and compressor chain. Accepted IDs are `blosc`, `zstd`, `zlib`, `gzip`, `lz4`,
     /// `shuffle`, `bitshuffle`, `fletcher32`, `crc32c`, `fixedscaleoffset`, `delta`, `astype`,
-    /// `quantize`, `bitround`, `pcodec`, and `vlen-utf8`.
+    /// `quantize`, `bitround`, `pcodec`, `vlen-utf8`, and `brotli` with the `brotli` feature.
     pub fn from_v2_value(v: &Value, zattrs: Option<&Value>) -> Result<Self, ZarrError> {
         let meta = Self::from_v2_value_listed(v, zattrs)?;
         meta.require_readable()?;

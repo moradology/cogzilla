@@ -1189,6 +1189,8 @@ impl ZarrStore for MemoryStore {
 }
 
 /// Local filesystem [`ZarrStore`] rooted at a directory.
+/// With `native-io` inside Tokio, filesystem calls use its blocking pool.
+/// Otherwise they run inline on the thread polling the future.
 #[derive(Debug, Clone)]
 pub struct FsStore {
     root: PathBuf,
@@ -1250,12 +1252,13 @@ where
 {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     {
-        tokio::task::spawn_blocking(f)
-            .await
-            .map_err(|e| ZarrError::Io {
-                key,
-                message: format!("blocking filesystem task failed: {e}"),
-            })?
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return f();
+        };
+        handle.spawn_blocking(f).await.map_err(|e| ZarrError::Io {
+            key,
+            message: format!("blocking filesystem task failed: {e}"),
+        })?
     }
     #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
     {
