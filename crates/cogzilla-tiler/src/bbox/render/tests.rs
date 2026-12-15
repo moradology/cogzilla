@@ -114,6 +114,7 @@ fn validate_and_collect_planar_bands_covers_all_styles_dedup_and_bounds() {
 
     // Rgb deduplicates repeated bands preserving order
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [3, 1, 3],
         rescale_min: [0.0; 3],
         rescale_max: [1.0; 3],
@@ -553,6 +554,7 @@ async fn render_bbox_with_geom_multi_cog_rgb_raw_and_rgba() {
     let ortho = OrthoOptions::default();
 
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],

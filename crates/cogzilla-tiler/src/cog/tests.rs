@@ -49,6 +49,7 @@ fn zero_decode_passthrough_matches_aligned_jpeg_and_webp_and_rejects_transforms(
     let ifd_webp = make_aligned_ifd(tile, Compression::Webp, 256, 4, 4);
 
     let rgb_id = crate::plan::RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0, 0.0, 0.0],
         rescale_max: [255.0, 255.0, 255.0],
@@ -94,6 +95,7 @@ fn zero_decode_passthrough_matches_aligned_jpeg_and_webp_and_rejects_transforms(
 
     // Reject rescaled request
     let rescaled_style = crate::plan::RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [10.0, 10.0, 10.0],
         rescale_max: [200.0, 200.0, 200.0],
@@ -114,6 +116,7 @@ fn zero_decode_passthrough_matches_aligned_jpeg_and_webp_and_rejects_transforms(
 
     // Reject band-swapped request
     let swap_style = crate::plan::RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [3, 2, 1],
         rescale_min: [0.0, 0.0, 0.0],
         rescale_max: [255.0, 255.0, 255.0],
@@ -175,6 +178,7 @@ async fn zero_decode_passthrough_streams_exact_bytes_without_decoding() {
 
     let engine = TilerContext::new(store, 16 * 1024 * 1024);
     let style = crate::plan::RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0, 0.0, 0.0],
         rescale_max: [255.0, 255.0, 255.0],

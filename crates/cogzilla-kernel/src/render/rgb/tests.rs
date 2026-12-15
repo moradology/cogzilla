@@ -157,6 +157,16 @@ fn fused_nonclean_rgb_matches_scalar_reference_nearest_and_bilinear() {
     );
     let ramps = [RescaleSpec::new(0.0, 250.0); 3];
     let fill = [12.0, 34.0, 56.0];
+    let strict = render_rgb_bands_strict(
+        &plan,
+        &srcs,
+        &RgbStyle {
+            rescale_min: [0.; 3],
+            rescale_max: [250.; 3],
+            format: OutputFormat::RawRgba,
+            resample: ResampleMode::Nearest,
+        },
+    );
 
     for py in 0..64 {
         let mut got_nn = [0u8; 64 * 4];
@@ -166,6 +176,8 @@ fn fused_nonclean_rgb_matches_scalar_reference_nearest_and_bilinear() {
             let r = sample_val::<false, false>(&srcs[0], u, v);
             let g = sample_val::<false, false>(&srcs[1], u, v);
             let b = sample_val::<false, false>(&srcs[2], u, v);
+            let valid = [r, g, b].into_iter().all(f32::is_finite);
+            assert_eq!(strict[(py * 64 + px) * 4 + 3], if valid { 255 } else { 0 });
             write_rgb_nonclean_px(&mut ref_nn, px * 4, [r, g, b], ramps, fill);
         });
         assert_eq!(got_nn, ref_nn, "nearest mismatch on row {py}");

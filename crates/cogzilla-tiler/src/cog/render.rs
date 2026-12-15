@@ -1022,7 +1022,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 )
                 .await
             }
-            RenderStyle::Rgb { bands_1based, rescale_min, rescale_max } => {
+            RenderStyle::Rgb { require_all_valid, bands_1based, rescale_min, rescale_max } => {
                 let style = RgbStyle {
                     rescale_min: *rescale_min,
                     rescale_max: *rescale_max,
@@ -1038,6 +1038,12 @@ impl<S: CogBlockStore> TilerContext<S> {
                 };
                 if is_single && srcs[0].all_nodata() && srcs[1].all_nodata() && srcs[2].all_nodata() {
                     self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
+                }
+                if *require_all_valid {
+                    let bytes = self.run_cpu_render(N, style.resample, || {
+                        cogzilla_kernel::render_rgb_bands_strict(plan, &srcs, &style)
+                    }).await;
+                    return Ok((bytes, ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted)));
                 }
                 let sid = source.scene_cog_id(bands_1based);
                 let gpu_bands = if is_single { *bands_1based } else { [1, 2, 3] };

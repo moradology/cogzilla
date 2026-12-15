@@ -445,6 +445,7 @@ async fn render_tile_sized_single_rgb_spectral_and_expr_vm() {
 
     // 2. RGB ([1, 2, 3] -> 10.0, 30.0, 50.0 in band-major RawF32)
     let rgb_style = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [100.0; 3],

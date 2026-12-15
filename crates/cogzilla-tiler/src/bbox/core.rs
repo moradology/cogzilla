@@ -19,7 +19,7 @@ use super::grid::validate_multi_cog_grid;
 use super::render::{
     BboxOutputTarget, BboxRenderOutput, BboxResolvedRender, render_bbox_with_geom,
 };
-use crate::exact_f64::{ExactF64RenderRequest, render_exact_f64_array_with_ortho};
+use crate::exact_f64::{ExactF64RenderRequest, sample_exact_array};
 
 type BboxReservation = (
     Option<crate::context::BulkExportPermit>,
@@ -596,7 +596,11 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
     if let Some(exact) = exact {
         let b1 = exact.bands_1based;
         let bytes = if cogs.len() == 1 {
-            render_exact_f64_array_with_ortho(engine, &cogs[0], &exact).await?
+            let mut samples = sample_exact_array(engine, &cogs[0], &exact).await?;
+            if return_mask && bands.requires_all_rgb_valid() {
+                samples.mask_partial_rgb();
+            }
+            samples.encode(&exact, Some(&cogs[0].index), b1.len())
         } else {
             let slots = b1
                 .iter()
@@ -605,7 +609,7 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
                         .map(|slot| (slot.as_usize(), 1))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            crate::exact_f64::render_exact_stack(engine, cogs, &slots, exact, false).await?
+            crate::exact_f64::render_exact_stack(engine, cogs, &slots, exact, false, bands).await?
         };
         return Ok(BboxRenderOutput::Bytes(
             bytes,

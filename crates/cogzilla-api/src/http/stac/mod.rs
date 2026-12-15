@@ -386,10 +386,9 @@ where
                 || StacSource::Urls(stac_urls_hdr.clone()),
                 |i| StacSource::Item(i.clone()),
             );
-            Ok((
-                stac_source_array_in_its_type(&engine, stac_array, &source, data).await,
-                ct,
-            ))
+            stac_source_array_in_its_type(&engine, stac_array, &source, data)
+                .await
+                .map(|data| (data, ct))
         }
         res => res,
     };

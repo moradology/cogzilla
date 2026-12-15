@@ -852,6 +852,27 @@ fn explicit_jxl_staging_preserves_numpy_magic_floats_partial_alpha_and_rejects_m
         colormap: ColormapName::Grayscale,
     };
     let jxl_fmt = OutputFormat::jxl(None, true);
+    let rgb = RenderStyle::Rgb {
+        bands_1based: [3, 2, 1],
+        require_all_valid: true,
+        rescale_min: [0.; 3],
+        rescale_max: [65535.; 3],
+    };
+    assert_eq!(
+        wants_scientific_jxl(
+            jxl_fmt,
+            "image/jxl",
+            &OutputInputs {
+                has_expr_raw: true,
+                ..q
+            },
+            None,
+            &rgb,
+            SampleType::Uint16
+        )
+        .unwrap(),
+        Some(ScientificJxlKind::Uint16)
+    );
     for exact_f32 in [
         SampleType::Int8,
         SampleType::Int16,
@@ -880,5 +901,39 @@ fn explicit_jxl_staging_preserves_numpy_magic_floats_partial_alpha_and_rejects_m
             None,
             "an Accept-negotiated {wide:?} request stays visual"
         );
+    }
+}
+
+#[test]
+fn multi_expr_rescaled_tiff_stages_all_planes_3147() {
+    let inputs = OutputInputs {
+        has_rescale: true,
+        is_shown: true,
+        has_expr_raw: true,
+        ..default_inputs()
+    };
+    for count in [2, 4, 15] {
+        let style = RenderStyle::ExprMulti {
+            progs: vec![crate::ExprProgram::compile("b1/b2").unwrap(); count],
+        };
+        assert_eq!(
+            geotiff_render_format(
+                OutputFormat::RawRgba,
+                GEOTIFF_CONTENT_TYPE,
+                &inputs,
+                None,
+                &style,
+                SampleType::Uint8,
+                false
+            ),
+            OutputFormat::RawF32
+        );
+        assert!(!wants_f32_geotiff(
+            "image/png",
+            &inputs,
+            None,
+            &style,
+            SampleType::Uint8
+        ));
     }
 }

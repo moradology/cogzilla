@@ -105,6 +105,7 @@ async fn try_render_all_cog_dem_returns_none_for_non_dem_styles() {
             math: None,
         },
         RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1, 1, 1],
             rescale_min: [0.0; 3],
             rescale_max: [255.0; 3],

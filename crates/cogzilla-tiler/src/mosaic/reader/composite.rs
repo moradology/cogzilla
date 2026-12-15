@@ -376,7 +376,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         opts: &ReadOpts,
     ) -> Result<(RasterBuffer, usize, bool), TilerError> {
         let (planes, scenes_evaluated, gpu_used) =
-            self.composite_geobox_planes(geobox, opts).await?;
+            self.composite_geobox_planes(geobox, opts, false).await?;
         let mut slab = cogzilla_raster::AlignedF32Slab::new_uninit(planes.values.len());
         slab.as_mut_slice().copy_from_slice(&planes.values);
         Ok((
@@ -398,6 +398,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         &self,
         geobox: &GeoBox,
         opts: &ReadOpts,
+        require_all_valid: bool,
     ) -> Result<(super::encoding::CompositedPlanes, usize, bool), TilerError> {
         let probe = crate::work::current_cancel_probe();
         let w = geobox.width as usize;
@@ -488,6 +489,9 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         };
                         let (mut slab, raw_nb, mut st, mut scene_rule, source_nodata) = item;
                         let mut flat_raw = slab.as_mut_slice();
+                        if require_all_valid {
+                            crate::bbox::mask_expression_outputs(flat_raw, n_px);
+                        }
                         let mut nb = raw_nb;
                         scenes_evaluated += 1;
                         // Each scene's values round as read (SceneRounding::of), the bands it reads
@@ -537,6 +541,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                                     }
                                 }
                             }
+                            crate::bbox::mask_expression_outputs(&mut out_flat, n_px);
                             nb = progs.len();
                             st = SampleType::Float32;
                             scene_rule = DtypeRule::of(SampleType::Float32);

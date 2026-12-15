@@ -319,11 +319,13 @@ impl<'a> GpuBboxDispatcher<'a> {
                 .with_single_src(*band_1based, |cache_key, src| {
                     self.prepare(&GpuBboxBands::Single { cache_key, src }, &f32_out)
                 }),
-            RenderStyle::Rgb { bands_1based, .. } => {
-                self.with_band_srcs(bands_1based, |cache_key, srcs| {
-                    self.prepare(&GpuBboxBands::MultiBand { cache_key, srcs }, &f32_out)
-                })
-            }
+            RenderStyle::Rgb {
+                require_all_valid: false,
+                bands_1based,
+                ..
+            } => self.with_band_srcs(bands_1based, |cache_key, srcs| {
+                self.prepare(&GpuBboxBands::MultiBand { cache_key, srcs }, &f32_out)
+            }),
             RenderStyle::MultiBand { bands_1based } if (1..=8).contains(&bands_1based.len()) => {
                 self.with_band_srcs(bands_1based, |cache_key, srcs| {
                     self.prepare(&GpuBboxBands::MultiBand { cache_key, srcs }, &f32_out)
@@ -356,6 +358,7 @@ impl<'a> GpuBboxDispatcher<'a> {
                 })
             }
             RenderStyle::Rgb {
+                require_all_valid: false,
                 bands_1based,
                 rescale_min,
                 rescale_max,
@@ -436,11 +439,13 @@ impl<'a> GpuBboxDispatcher<'a> {
             RenderStyle::Spectral {
                 expr, bands_1based, ..
             } => self.dispatch_spectral(*expr, &bands_1based[..expr.required_bands()], &f32_out),
-            RenderStyle::Rgb { bands_1based, .. } => {
-                self.with_band_srcs(bands_1based, |cache_key, srcs| {
-                    self.render(&GpuBboxBands::MultiBand { cache_key, srcs }, &f32_out)
-                })
-            }
+            RenderStyle::Rgb {
+                require_all_valid: false,
+                bands_1based,
+                ..
+            } => self.with_band_srcs(bands_1based, |cache_key, srcs| {
+                self.render(&GpuBboxBands::MultiBand { cache_key, srcs }, &f32_out)
+            }),
             RenderStyle::LuptonRgb {
                 bands_1based,
                 params,
@@ -466,7 +471,11 @@ impl<'a> GpuBboxDispatcher<'a> {
                     self.render(&GpuBboxBands::MultiBand { cache_key, srcs }, &f32_out)
                 })
             }
-            RenderStyle::ExprRgb { progs, .. } => self.dispatch_expr_rgb(progs, &f32_out),
+            // The RGB shader intersects validity. Preserve independent samples
+            // for unmasked numeric output via the CPU path.
+            RenderStyle::ExprRgb { progs, .. } if self.return_mask => {
+                self.dispatch_expr_rgb(progs, &f32_out)
+            }
             RenderStyle::Speckle {
                 bands_1based,
                 algorithm,
@@ -601,6 +610,7 @@ impl<'a> GpuBboxDispatcher<'a> {
                 styled_rgb(*rescale_min, *rescale_max)(&|out| self.dispatch_expr_rgb(progs, out))
             }
             RenderStyle::Rgb {
+                require_all_valid: false,
                 bands_1based,
                 rescale_min,
                 rescale_max,

@@ -61,7 +61,7 @@ fn paint_rgb_band_math(
         for t in 0..n {
             let i = start + t;
             let px = [rgb[0][t], rgb[1][t], rgb[2][t]];
-            if u_run[t].is_nan() || px.iter().any(|v| v.is_nan()) {
+            if u_run[t].is_nan() || px.iter().any(|v| !v.is_finite()) {
                 continue;
             }
             for c in 0..3 {
@@ -133,6 +133,7 @@ fn write_rgb_px(dst: &mut [u8], rgb: [f32; 3], ramps: [cogzilla_raster::RescaleS
 }
 
 fn paint_rgb_planes_strict(
+    valid: impl Fn(f32) -> bool,
     rgba: &mut [u8],
     planes: [&[f32]; 3],
     rescale_min: [f32; 3],
@@ -141,7 +142,7 @@ fn paint_rgb_planes_strict(
     let ramps = cogzilla_raster::RescaleSpec::rgb(rescale_min, rescale_max);
     for (i, dst) in rgba.chunks_exact_mut(4).enumerate() {
         let (r, g, b) = (planes[0][i], planes[1][i], planes[2][i]);
-        if !(r.is_nan() || g.is_nan() || b.is_nan()) {
+        if [r, g, b].into_iter().all(&valid) {
             write_rgb_px(dst, [r, g, b], ramps);
         }
     }
@@ -152,10 +153,24 @@ fn paint_rgb_planes_strict(
 pub(super) fn render_cpu_f32_slab(
     sampler: &BboxSampler<'_>,
     bands: &RenderStyle,
+    return_mask: bool,
     custom_lut: Option<&CustomColormapLookup>,
 ) -> Result<AlignedF32Slab, WorkError> {
     let probe = &sampler.probe;
     let npix = sampler.w * sampler.h;
+    let render_expressions = |progs: &[crate::shims::ExprProgram]| {
+        let mut slab = AlignedF32Slab::new_uninit(progs.len() * npix);
+        let dst = slab.as_mut_slice();
+        for (c, prog) in progs.iter().enumerate() {
+            probe.check()?;
+            let plane = sampler.eval_expr_plane(prog);
+            dst[c * npix..(c + 1) * npix].copy_from_slice(&plane[..npix]);
+        }
+        if return_mask {
+            crate::bbox::mask_expression_outputs(dst, npix);
+        }
+        Ok(slab)
+    };
     match bands {
         RenderStyle::Dem {
             band_1based,
@@ -224,26 +239,8 @@ pub(super) fn render_cpu_f32_slab(
             slab.as_mut_slice().copy_from_slice(&plane[..npix]);
             Ok(slab)
         }
-        RenderStyle::ExprRgb { progs, .. } => {
-            let mut slab = AlignedF32Slab::new_uninit(3 * npix);
-            let dst = slab.as_mut_slice();
-            for (c, prog) in progs.iter().enumerate() {
-                probe.check()?;
-                let plane = sampler.eval_expr_plane(prog);
-                dst[c * npix..(c + 1) * npix].copy_from_slice(&plane[..npix]);
-            }
-            Ok(slab)
-        }
-        RenderStyle::ExprMulti { progs } => {
-            let mut slab = AlignedF32Slab::new_uninit(progs.len() * npix);
-            let dst = slab.as_mut_slice();
-            for (c, prog) in progs.iter().enumerate() {
-                probe.check()?;
-                let plane = sampler.eval_expr_plane(prog);
-                dst[c * npix..(c + 1) * npix].copy_from_slice(&plane[..npix]);
-            }
-            Ok(slab)
-        }
+        RenderStyle::ExprRgb { progs, .. } => render_expressions(progs),
+        RenderStyle::ExprMulti { progs } => render_expressions(progs),
         RenderStyle::Spectral {
             expr, bands_1based, ..
         } => {
@@ -291,11 +288,18 @@ pub(super) fn render_cpu_f32_slab(
                 })?;
             Ok(slab)
         }
-        RenderStyle::Rgb { bands_1based, .. } => {
+        RenderStyle::Rgb {
+            bands_1based,
+            require_all_valid,
+            ..
+        } => {
             let mut slab = AlignedF32Slab::new_uninit(3 * npix);
             let dst = slab.as_mut_slice();
             for (c, &b1) in bands_1based.iter().enumerate() {
                 write_band_f32_into(probe, sampler, &mut dst[c * npix..(c + 1) * npix], b1)?;
+            }
+            if *require_all_valid && return_mask {
+                crate::bbox::mask_expression_outputs(dst, npix);
             }
             Ok(slab)
         }
@@ -383,7 +387,7 @@ pub(super) fn render_cpu_raw_f32(
     bands: &RenderStyle,
     custom_lut: Option<&CustomColormapLookup>,
 ) -> Result<Bytes, WorkError> {
-    let slab = render_cpu_f32_slab(sampler, bands, custom_lut)?;
+    let slab = render_cpu_f32_slab(sampler, bands, true, custom_lut)?;
     Ok(f32_slab_to_le_bytes(&slab))
 }
 
@@ -468,6 +472,7 @@ pub(super) fn render_cpu_rgba(
             }
         }),
         RenderStyle::Rgb {
+            require_all_valid,
             bands_1based,
             rescale_min,
             rescale_max,
@@ -483,6 +488,9 @@ pub(super) fn render_cpu_rgba(
             let ramps = cogzilla_raster::RescaleSpec::rgb(*rescale_min, *rescale_max);
             let fill = [s0.nodata_fill(), s1.nodata_fill(), s2.nodata_fill()];
             let paint_px = |dst: &mut [u8], r: f32, g: f32, b: f32| {
+                if *require_all_valid && ![r, g, b].into_iter().all(f32::is_finite) {
+                    return;
+                }
                 if !(r.is_nan() && g.is_nan() && b.is_nan()) {
                     write_rgb_px(
                         dst,
@@ -567,6 +575,7 @@ pub(super) fn render_cpu_rgba(
             if progs.iter().any(|p| p.halo_pixels() > 0) {
                 let ch: [Vec<f32>; 3] = std::array::from_fn(|c| sampler.eval_expr_plane(&progs[c]));
                 paint_rgb_planes_strict(
+                    f32::is_finite,
                     &mut rgba,
                     [&ch[0], &ch[1], &ch[2]],
                     *rescale_min,
@@ -643,6 +652,7 @@ pub(super) fn render_cpu_rgba(
             let [r_plane, g_plane, b_plane] =
                 sampler.eval_pansharpen_planes(bands_1based, *band_count, params, *ms_resample);
             paint_rgb_planes_strict(
+                |v| !v.is_nan(),
                 &mut rgba,
                 [&r_plane, &g_plane, &b_plane],
                 *rescale_min,

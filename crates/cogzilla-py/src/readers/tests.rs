@@ -963,6 +963,7 @@ fn build_render_plan_validates_format_rescale_colormap_bands_and_nodata() {
         assert!(matches!(
             rgb.style,
             RenderStyle::Rgb {
+                require_all_valid: false,
                 bands_1based: [4, 3, 2],
                 rescale_min: [0.0, 0.0, 0.0],
                 rescale_max: [3000.0, 3000.0, 3000.0],

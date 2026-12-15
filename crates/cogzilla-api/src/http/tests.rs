@@ -148,6 +148,7 @@ fn a_pixel_selection_is_painted_by_rio_tilers_rules() {
         [255, 255, 255, 255]
     );
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
@@ -251,6 +252,7 @@ fn a_pixel_selection_keeps_the_colour_maps_a_raster_or_a_request_brings() {
     assert!((126..=128).contains(&rgba[4]), "{}", rgba[4]);
 
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
@@ -274,7 +276,11 @@ fn an_array_asked_with_a_rescale_is_the_pictures_bytes() {
         )
     };
     let body = |npy: &[u8]| npy[10 + usize::from(u16::from_le_bytes([npy[8], npy[9]]))..].to_vec();
-    let shown = |q: &str, npy: &[u8]| shown_array(&parse_query(Some(q)), None, npy).unwrap();
+    let shown = |q: &str, npy: &[u8]| {
+        shown_array(&parse_query(Some(q)), None, npy)
+            .unwrap()
+            .unwrap()
+    };
 
     let grey = shown("rescale=0,100", &f32_npy(&[50.0, f32::NAN], true));
     let hdr = std::str::from_utf8(&grey[10..80]).unwrap();
@@ -321,7 +327,11 @@ fn an_array_asked_with_a_rescale_is_the_pictures_bytes() {
         array_asked(&pq_ae, Some(&"tile.npy")),
         Some(ArrayAsked::Shown(_))
     ));
-    assert!(shown_array(&parse_query(Some("rescale=0,100")), None, b"not an array").is_none());
+    assert!(
+        shown_array(&parse_query(Some("rescale=0,100")), None, b"not an array")
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -352,6 +362,7 @@ fn a_pixel_selection_keeps_a_range_given_upside_down() {
         ColormapName::Viridis.lut().rgb()[255]
     );
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0, 100.0, 0.0],
         rescale_max: [100.0, 0.0, 100.0],
@@ -408,6 +419,7 @@ fn a_pixel_selection_paints_whatever_bands_the_request_leaves() {
         ColormapName::Viridis.lut().rgb()[64]
     );
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [4000.0; 3],
@@ -464,6 +476,7 @@ fn a_pixel_selection_takes_a_colour_formula_before_the_colour_map() {
     );
 
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
@@ -543,6 +556,7 @@ fn unrescaled_uint16_png_emits_16_bit_png_and_clamps_overshoot() {
     );
     let s1 = single((0.0, 65535.0), ColormapName::Grayscale);
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [65535.0; 3],
@@ -709,6 +723,7 @@ fn mean_and_median_are_cast_back_only_for_a_raster_s_own_whole_numbers() {
     use cogzilla_tiler::SampleType as T;
     let s = single((0.0, 255.0), ColormapName::Grayscale);
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],

@@ -88,6 +88,7 @@ async fn raster_planes_slab_matches_single_bands_bit_for_bit() {
             tile,
             tile_size: 256,
             bands: RenderStyle::Rgb {
+                require_all_valid: false,
                 bands_1based: bands,
                 rescale_min: [0.0; 3],
                 rescale_max: [255.0; 3],
@@ -180,6 +181,7 @@ async fn mosaic_f64_matches_f32_with_partial_band_coverage_and_no_early_exit() {
         tile,
         tile_size: dim,
         bands: RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1, 2, 3],
             rescale_min: [0.0; 3],
             rescale_max: [255.0; 3],
@@ -466,6 +468,7 @@ async fn mosaic_npy_single_band_nodata_matches_cog_for_u8_and_i16() {
             tile,
             tile_size: dim,
             bands: RenderStyle::Rgb {
+                require_all_valid: false,
                 bands_1based: [1, 2, 3],
                 rescale_min: [0.0; 3],
                 rescale_max: [255.0; 3],
@@ -638,6 +641,7 @@ async fn out_of_bounds_first_scene_preserves_dtype_and_leaves_pixels_for_second(
 
     req.format = OutputFormat::RawRgba;
     req.bands = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],

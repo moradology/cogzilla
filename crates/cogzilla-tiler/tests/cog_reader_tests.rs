@@ -158,6 +158,7 @@ async fn cog_reader_render_formats_dem_sar_vector_point_and_typed_stats() {
                 &geobox,
                 &RenderPlan::new(
                     RenderStyle::Rgb {
+                        require_all_valid: false,
                         bands_1based: [1, 2, 3],
                         rescale_min: [0.0, 100.0, 200.0],
                         rescale_max: [200.0, 300.0, 400.0],

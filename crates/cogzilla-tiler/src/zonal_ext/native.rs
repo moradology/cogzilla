@@ -693,6 +693,9 @@ pub(crate) async fn compute_native_exact_mosaic_fold_stats_with_style<S: CogBloc
                     plane,
                 );
             }
+            if direct_style.is_some_and(|style| style.requires_all_rgb_valid()) {
+                crate::bbox::mask_expression_outputs(output, win.n_px);
+            }
             if method.accepts_quality_expr() {
                 open.push_scene_with_score_planes(
                     output.iter().copied(),

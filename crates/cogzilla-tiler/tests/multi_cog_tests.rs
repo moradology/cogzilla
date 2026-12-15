@@ -246,6 +246,7 @@ async fn multi_cog_tile_render_formats_png_raw_f32_raw_f64_and_npy() {
             tile,
             tile_size: 256,
             bands: RenderStyle::Rgb {
+                require_all_valid: false,
                 bands_1based: [1, 2, 3],
                 rescale_min: [0.0; 3],
                 rescale_max: [255.0; 3],
@@ -302,6 +303,7 @@ async fn multi_cog_tile_render_formats_png_raw_f32_raw_f64_and_npy() {
             tile,
             tile_size: 256,
             bands: RenderStyle::Rgb {
+                require_all_valid: false,
                 bands_1based: [1, 2, 3],
                 rescale_min: [0.0; 3],
                 rescale_max: [255.0; 3],

@@ -160,6 +160,7 @@ async fn main() {
                     ew,
                     eh,
                     &RenderStyle::Rgb {
+                        require_all_valid: false,
                         bands_1based: [1, 2, 3],
                         rescale_min: [0.0, 0.0, 0.0],
                         rescale_max: [0.0, 0.0, 0.0], // degenerate zero range!
@@ -245,6 +246,7 @@ async fn main() {
                         tile,
                         tile_size: 512,
                         bands: RenderStyle::Rgb {
+                            require_all_valid: false,
                             bands_1based: [1, 2, 3],
                             rescale_min: [0.0; 3],
                             rescale_max: [2000.0; 3],
@@ -320,6 +322,7 @@ async fn main() {
                         tile,
                         tile_size: 512,
                         bands: RenderStyle::Rgb {
+                            require_all_valid: false,
                             bands_1based: [1, 2, 3],
                             rescale_min: [0.0; 3],
                             rescale_max: [2000.0; 3],
@@ -373,6 +376,7 @@ async fn main() {
                             tile,
                             tile_size: 512,
                             bands: RenderStyle::Rgb {
+                                require_all_valid: false,
                                 bands_1based: [1, 2, 3],
                                 rescale_min: [0.0; 3],
                                 rescale_max: [2000.0; 3],
@@ -468,6 +472,7 @@ async fn main() {
                         tile: pool[i % pool.len()],
                         tile_size: 512,
                         bands: RenderStyle::Rgb {
+                            require_all_valid: false,
                             bands_1based: [1, 2, 3],
                             rescale_min: [0.0; 3],
                             rescale_max: [2000.0; 3],
@@ -502,6 +507,7 @@ async fn main() {
                             4096,
                             4096,
                             &RenderStyle::Rgb {
+                                require_all_valid: false,
                                 bands_1based: [1, 2, 3],
                                 rescale_min: [0.0; 3],
                                 rescale_max: [2000.0; 3],
@@ -653,6 +659,7 @@ async fn main() {
                         tile: pool[(i * 17) % pool.len()],
                         tile_size: 256,
                         bands: RenderStyle::Rgb {
+                            require_all_valid: false,
                             bands_1based: [1, 2, 3],
                             rescale_min: [0.0; 3],
                             rescale_max: [2000.0; 3],
@@ -688,6 +695,7 @@ async fn main() {
                             4096,
                             4096,
                             &RenderStyle::Rgb {
+                                require_all_valid: false,
                                 bands_1based: [1, 2, 3],
                                 rescale_min: [0.0; 3],
                                 rescale_max: [2000.0; 3],

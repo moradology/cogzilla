@@ -954,6 +954,7 @@ pub fn build_render_style(
             {
                 let (rmin, rmax) = rescale()?;
                 return Ok(RenderStyle::Rgb {
+                    require_all_valid: true,
                     bands_1based: [b0 as u16, b1 as u16, b2 as u16],
                     rescale_min: rmin,
                     rescale_max: rmax,
@@ -1101,6 +1102,7 @@ pub fn build_render_style(
         };
         let (rmin, rmax) = dtype_rgb_rescale(rescale_vals, sample_type, "band count")?;
         Ok(RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: bs,
             rescale_min: rmin,
             rescale_max: rmax,

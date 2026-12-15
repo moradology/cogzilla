@@ -212,7 +212,7 @@ async fn tile_in_its_type_applies_async_retype_and_propagates_error() {
                 Some("e1".into()),
             ))
         },
-        |b| async move { Bytes::from([&b[..], b"!"].concat()) },
+        |b| async move { Ok(Bytes::from([&b[..], b"!"].concat())) },
     )
     .await
     .unwrap();
@@ -222,7 +222,7 @@ async fn tile_in_its_type_applies_async_retype_and_propagates_error() {
 
     let err = tile_in_its_type(
         async { Err::<(Bytes, &'static str, Option<String>), _>("boom") },
-        |b| async move { b },
+        |b| async move { Ok(b) },
     )
     .await
     .unwrap_err();
@@ -345,8 +345,9 @@ fn apply_array_asked_handles_typed_shown_empty_and_non_f32() {
             None,
             png.clone(),
             |_| GeoTiffWriteOptions::default(),
-            |_, _, _| None
-        ),
+            |_, _, _| Ok(None)
+        )
+        .unwrap(),
         png
     );
 
@@ -359,8 +360,9 @@ fn apply_array_asked_handles_typed_shown_empty_and_non_f32() {
             None,
             npy.clone(),
             |_| GeoTiffWriteOptions::default(),
-            |_, _, _| None
-        ),
+            |_, _, _| Ok(None)
+        )
+        .unwrap(),
         npy
     );
 
@@ -371,8 +373,9 @@ fn apply_array_asked_handles_typed_shown_empty_and_non_f32() {
         None,
         npy.clone(),
         |_| GeoTiffWriteOptions::default(),
-        |_, _, _| None,
-    );
+        |_, _, _| Ok(None),
+    )
+    .unwrap();
     assert!(typed.windows(4).any(|w| w == b"|u1'"));
     assert_eq!(&typed[typed.len() - 4..], &[10, 20, 0, 40]);
 
@@ -397,8 +400,9 @@ fn apply_array_asked_handles_typed_shown_empty_and_non_f32() {
         None,
         npy,
         |_| GeoTiffWriteOptions::default(),
-        |_, _, _| Some(Bytes::from_static(b"painted")),
-    );
+        |_, _, _| Ok(Some(Bytes::from_static(b"painted"))),
+    )
+    .unwrap();
     assert_eq!(painted, Bytes::from_static(b"painted"));
 }
 
@@ -432,8 +436,9 @@ fn apply_array_asked_unscale_return_mask_false_preserves_nan_nodata() {
         None,
         npy,
         |_| GeoTiffWriteOptions::default(),
-        |_, _, _| None,
-    );
+        |_, _, _| Ok(None),
+    )
+    .unwrap();
     assert!(
         out.windows(4).any(|w| w == b"<f4'"),
         "unscaled Int16 promotes to float32"
@@ -472,9 +477,10 @@ async fn apply_mosaic_array_asked_short_circuits_on_count_stdev_iqr() {
             Vec::<MockAsset>::new()
         },
         |_| GeoTiffWriteOptions::default(),
-        |_, _, _| None,
+        |_, _, _| Ok(None),
     )
-    .await;
+    .await
+    .unwrap();
     assert!(
         !opened.load(Ordering::SeqCst),
         "Count must short-circuit before opening COGs"

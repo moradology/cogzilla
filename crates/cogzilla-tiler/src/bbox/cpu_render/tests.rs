@@ -161,6 +161,7 @@ fn rgb_rescale_matches_scalar_on_planes_and_sampled_pixels() {
     ] {
         let tiles = make_tile(vec![make_f32_band(2, 2, &[value, min, max, f32::NAN])]);
         let rgb = RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1; 3],
             rescale_min: [min; 3],
             rescale_max: [max; 3],
@@ -226,6 +227,7 @@ fn render_cpu_raw_f32_single_multi_rgb_and_vector_styles() {
         assert!(vals[3].is_nan());
 
         let rgb = RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1, 2, 3],
             rescale_min: [0.0; 3],
             rescale_max: [255.0; 3],
@@ -586,6 +588,7 @@ fn render_cpu_rgba_rgb_sar_lupton_terrain_and_dem() {
     let b3 = make_f32_band(2, 2, &[0.0, 0.0, 30.0, f32::NAN]);
     let tiles = make_tile(vec![b1, b2, b3]);
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
@@ -1104,6 +1107,7 @@ fn nearest_separable_matches_exact2d_for_raw_rgba_alpha_and_terrain() {
             colormap: ColormapName::Grayscale,
         },
         RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1, 2, 3],
             rescale_min: [0.0; 3],
             rescale_max: [200.0; 3],
@@ -1204,6 +1208,7 @@ fn rgb_and_expr_rgb_preserve_u8_endpoints() {
     let sampler = BboxSampler::new(sampler_params(4, 1, &map, &tiles));
     for style in [
         RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1; 3],
             rescale_min: [27.; 3],
             rescale_max: [234.; 3],
@@ -1231,4 +1236,31 @@ fn rgb_and_expr_rgb_preserve_u8_endpoints() {
             ]
         );
     }
+}
+
+#[cfg(feature = "expr-vm")]
+#[test]
+fn multi_expr_partial_nodata_3147() {
+    let tiles = make_tile(vec![
+        make_f32_band(2, 2, &[f32::NAN, 2., 2., 2.]),
+        make_f32_band(2, 2, &[3., 3., 3., 3.]),
+        make_f32_band(2, 2, &[5.; 4]),
+    ]);
+    let map = identity_separable(2, 2);
+    let sampler = BboxSampler::new(sampler_params(2, 2, &map, &tiles));
+    let compile = |s: &str| ExprProgram::compile(s).unwrap();
+    let style = RenderStyle::ExprMulti {
+        progs: vec![compile("b1"), compile("b2")],
+    };
+    let values = bytes_to_f32s(&render_cpu_raw_f32(&sampler, &style, None).unwrap());
+    assert!(values[0].is_nan() && values[4].is_nan());
+    assert_eq!((values[1], values[5]), (2., 3.));
+    let rgb = RenderStyle::ExprRgb {
+        progs: ["b3", "b2", "b1"].map(compile),
+        rescale_min: [0.; 3],
+        rescale_max: [10.; 3],
+    };
+    let png = render_cpu_rgba(&sampler, &rgb, OutputFormat::Png, true, None, None, None).unwrap();
+    let (_, _, rgba) = cogzilla_codec::decode_png_rgba(&png).unwrap();
+    assert_eq!((rgba[3], rgba[7]), (0, 255));
 }

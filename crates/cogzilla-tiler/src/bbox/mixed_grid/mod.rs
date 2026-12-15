@@ -865,7 +865,7 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
         .iter()
         .map(|&b| ((b - 1) as usize, slot_band_at(asset_bands, b)))
         .collect();
-    crate::exact_f64::render_exact_stack(ctx, cogs, &slots, exact, true)
+    crate::exact_f64::render_exact_stack(ctx, cogs, &slots, exact, true, req.style)
         .await
         .map(Some)
 }

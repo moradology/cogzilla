@@ -136,6 +136,7 @@ fn sample_linear_rpc() -> RpcCoeffs {
 #[test]
 fn ordinary_tiles_stay_at_or_below_working_mem_reserve_threshold_1759() {
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
@@ -229,6 +230,7 @@ fn render_style_output_bands_covers_all_variants_and_empty_floors() {
     assert_eq!(render_style_output_bands(&single_style(1)), 1);
     assert_eq!(
         render_style_output_bands(&RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1, 2, 3],
             rescale_min: [0.0; 3],
             rescale_max: [1.0; 3],
@@ -367,6 +369,7 @@ fn render_style_output_bands_covers_all_variants_and_empty_floors() {
 #[test]
 fn estimate_bbox_working_bytes_accounts_for_npy_f32_and_f64_mask_widths() {
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],

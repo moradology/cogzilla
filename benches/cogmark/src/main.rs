@@ -531,6 +531,7 @@ async fn main() {
                         TileCoord::new(12, 652, 1583),
                         256,
                         RenderStyle::Rgb {
+                            require_all_valid: false,
                             bands_1based: [1, 2, 3],
                             rescale_min: [0.0; 3],
                             rescale_max: [0.35; 3],
@@ -679,6 +680,7 @@ async fn main() {
                 TileCoord::new(12, 652, 1583),
                 256,
                 RenderStyle::Rgb {
+                    require_all_valid: false,
                     bands_1based: [1, 2, 3],
                     rescale_min: [0.0; 3],
                     rescale_max: [0.35; 3],
@@ -1089,6 +1091,7 @@ async fn main() {
                 TileCoord::new(12, 652, 1583),
                 256,
                 RenderStyle::Rgb {
+                    require_all_valid: false,
                     bands_1based: [1, 2, 3],
                     rescale_min: [7500.0; 3],
                     rescale_max: [22500.0; 3],
@@ -1216,6 +1219,7 @@ async fn main() {
                         TileCoord::new(z, x, y),
                         256,
                         RenderStyle::Rgb {
+                            require_all_valid: false,
                             bands_1based: [1, 2, 3],
                             rescale_min: [7500.0; 3],
                             rescale_max: [22500.0; 3],
@@ -1274,6 +1278,7 @@ async fn main() {
                         TileCoord::new(z, x, y),
                         256,
                         RenderStyle::Rgb {
+                            require_all_valid: false,
                             bands_1based: [1, 2, 3],
                             rescale_min: [7500.0; 3],
                             rescale_max: [22500.0; 3],
@@ -1334,6 +1339,7 @@ async fn main() {
                         TileCoord::new(12, 652, 1583),
                         256,
                         RenderStyle::Rgb {
+                            require_all_valid: false,
                             bands_1based: [1, 2, 3],
                             rescale_min: [0.0; 3],
                             rescale_max: [0.35; 3],
@@ -1582,6 +1588,7 @@ async fn main() {
                     TileCoord::new(13, 1304, 3166),
                     256,
                     RenderStyle::Rgb {
+                        require_all_valid: false,
                         bands_1based: [1, 2, 3],
                         rescale_min: [0.0; 3],
                         rescale_max: [0.35; 3],

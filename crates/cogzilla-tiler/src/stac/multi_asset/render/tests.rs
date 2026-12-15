@@ -174,6 +174,7 @@ async fn render_multi_asset_bbox_with_ortho_band_selection_formats_and_errors() 
 
     // RGB selecting band 2 of c1 (50), band 2 of c2 (80), band 1 of c3 (30)
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [100.0; 3],
@@ -621,6 +622,7 @@ async fn render_mixed_raster_styles_colormaps_nodata_alpha_formula_and_formats()
 
     // 2. RGB with color_formula changes rendered output
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [100.0; 3],
@@ -1175,6 +1177,30 @@ async fn render_mixed_raster_expr_vm_rgb_multi_footprint_masks_and_focal_halo() 
         &ctx,
         &assets,
         &base_req(bbox, wgs84_ref(), 6, 2, &expr_rgb, &ortho),
+        None,
+    )
+    .await
+    .unwrap();
+    // With a shared mask, b1+b2 restricts all channels to the overlap.
+    let masked = le_bytes_to_f32_vec(&raw_rgb, 36);
+    for (plane, expected) in masked.as_chunks::<12>().0.iter().zip([40., 7., 10.]) {
+        for (i, &value) in plane.iter().enumerate() {
+            if matches!(i % 6, 2 | 3) {
+                assert!((value - expected).abs() < 1e-4);
+            } else {
+                assert!(value.is_nan());
+            }
+        }
+    }
+
+    // Without a shared mask each expression retains its own footprint.
+    let raw_rgb = render_mixed_raster_bbox_with_ortho(
+        &ctx,
+        &assets,
+        &BboxRenderRequest {
+            return_mask: false,
+            ..base_req(bbox, wgs84_ref(), 6, 2, &expr_rgb, &ortho)
+        },
         None,
     )
     .await

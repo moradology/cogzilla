@@ -164,6 +164,7 @@ fn apply_unscale_cogs_handles_empty_single_and_multi_cog_slots() {
         },
     ];
     let mut rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3], // slot 0 -> cog 0; slot 1 -> cog 1; slot 2 -> clamped to cog 1
         rescale_min: [2.0, 8.0, 12.0],
         rescale_max: [10.0, 24.0, 28.0],
@@ -187,6 +188,7 @@ fn apply_unscale_cogs_handles_empty_single_and_multi_cog_slots() {
 
     // Multi-COG with explicit slot_bands: slot 0 -> band 2 of cog 0 (10.0, 0.0), slot 1 -> band 2 of cog 1 (5.0, 5.0)
     let mut rgb_slots = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 1],
         rescale_min: [10.0, 10.0, 20.0],
         rescale_max: [100.0, 55.0, 40.0],
@@ -617,6 +619,7 @@ fn reads_whole_numbers_checks_unscale_style_and_sample_type() {
         colormap: ColormapName::Grayscale,
     };
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],

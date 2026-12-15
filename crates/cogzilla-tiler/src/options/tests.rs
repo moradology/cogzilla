@@ -30,6 +30,7 @@ fn single_band_and_rgb_defaults() {
     let plan3 = opts.into_render_plan(|| 3).unwrap();
     match plan3.style {
         RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based,
             rescale_min,
             rescale_max,

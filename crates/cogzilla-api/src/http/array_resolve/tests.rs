@@ -41,10 +41,65 @@ async fn empty_stac_items_preserve_requested_geotiff_encoding() {
         )
         .await,
     ] {
-        let index = cogzilla_tiff::parse_cog(&result).unwrap();
+        let index = cogzilla_tiff::parse_cog(&result.unwrap()).unwrap();
         let ifd = index.full_res();
         assert_eq!(ifd.compression, cogzilla_tiler::Compression::Deflate);
         assert!(!ifd.is_stripped);
         assert_eq!((ifd.tile_width, ifd.tile_height), (128, 128));
     }
+}
+
+#[tokio::test]
+async fn failed_expression_rescale_never_serves_staged_float_tiff() {
+    let engine = TileEngine::new(0);
+    let pq = parse_query(Some("expression=b1;b2&rescale=p2,p98"));
+    let (stage, _) = try_finalize_image_output(
+        Bytes::from(1f32.to_le_bytes().repeat(8)),
+        GEOTIFF_CONTENT_TYPE,
+        OutputFormat::RawF32,
+        None,
+        false,
+        2,
+        2,
+        [0.0, 0.0, 1.0, 1.0],
+        4326,
+        85,
+        true,
+        GeoTiffWriteOptions::default(),
+    )
+    .unwrap();
+    let status = |result: Result<Bytes, TilerError>| {
+        crate::http::responses::to_http_response(
+            &engine,
+            result.map(|b| (b, GEOTIFF_CONTENT_TYPE)),
+            None,
+        )
+        .status()
+    };
+    let source = crate::http::test_support::TempTestFile::write_geotiff(
+        "unresolved",
+        4326,
+        [0., 0., 1., 1.],
+        2,
+        cogzilla_tiler::SampleType::Uint16,
+        &[1., 2.],
+        1,
+        1,
+    );
+    let cogs = crate::http::request_helpers::open_query_urls(&engine, &[source.url()], None)
+        .await
+        .unwrap();
+    let asked = array_asked(&pq, Some(&"preview.tif")).unwrap();
+    let unresolved = apply_asked(asked.clone(), &cogs, None, stage.clone());
+    assert_eq!(status(unresolved), hyper::StatusCode::BAD_REQUEST);
+    let missing = stac_items_array_in_its_type(&engine, Some(asked), &[], stage).await;
+    assert_eq!(status(missing), hyper::StatusCode::INTERNAL_SERVER_ERROR);
+    let numeric = parse_query(Some("expression=b1;b2&rescale=0,10"));
+    for magic in [b"II*\0", b"II+\0"] {
+        assert!(matches!(
+            shown_array(&numeric, None, magic),
+            Err(TilerError::Internal(_))
+        ));
+    }
+    assert!(shown_array(&numeric, None, b"IIxx").unwrap().is_none());
 }

@@ -860,6 +860,7 @@ fn selected_values_are_painted_with_the_requests_own_rescale() {
     );
     assert_eq!(rgba[4..7], vlut.rgb()[255]);
     let rgb = Paint::of(&RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0, 100.0, 10.0],
@@ -3020,6 +3021,7 @@ fn the_renderers_grey_takes_the_formula_and_then_the_map() {
     );
     assert!(MapAfterFormula::take(&formula, &mut bands).is_none());
     let mut rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],

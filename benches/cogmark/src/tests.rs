@@ -122,6 +122,7 @@ async fn reader_route_passthrough_is_byte_identical_and_non_generic() {
         tile,
         256,
         RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1, 2, 3],
             rescale_min: [0.0; 3],
             rescale_max: [255.0; 3],

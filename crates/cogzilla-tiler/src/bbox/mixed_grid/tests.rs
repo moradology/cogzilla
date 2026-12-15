@@ -256,6 +256,7 @@ fn collect_needed_bands_covers_all_styles_dedup_and_bounds() {
     assert_eq!(
         collect_needed_bands(
             &RenderStyle::Rgb {
+                require_all_valid: false,
                 bands_1based: [3, 1, 3],
                 rescale_min: [0.0; 3],
                 rescale_max: [1.0; 3],

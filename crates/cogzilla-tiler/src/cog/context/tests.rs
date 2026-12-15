@@ -249,6 +249,7 @@ async fn render_tile_rejects_unsupported_sizes_and_handles_rgba_alpha_and_batch(
 
     // Unsupported tile_size rejected across RawRgba, Npy, and RawF32
     let style = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
@@ -315,6 +316,7 @@ async fn render_tile_rejects_unsupported_sizes_and_handles_rgba_alpha_and_batch(
             tile,
             tile_size: 256,
             bands: RenderStyle::Rgb {
+                require_all_valid: false,
                 bands_1based: [1, 2, 3],
                 rescale_min: [0.0; 3],
                 rescale_max: [255.0; 3],
@@ -327,6 +329,7 @@ async fn render_tile_rejects_unsupported_sizes_and_handles_rgba_alpha_and_batch(
             tile: oob_tile,
             tile_size: 256,
             bands: RenderStyle::Rgb {
+                require_all_valid: false,
                 bands_1based: [1, 2, 3],
                 rescale_min: [0.0; 3],
                 rescale_max: [255.0; 3],
@@ -364,6 +367,7 @@ async fn straight_alpha_tile_downsampling_uses_cpu() {
         tile: TileCoord::new(5, 5, 10),
         tile_size: 256,
         style: &RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1, 2, 3],
             rescale_min: [0.0; 3],
             rescale_max: [255.0; 3],

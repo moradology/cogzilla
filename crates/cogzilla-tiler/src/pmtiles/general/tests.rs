@@ -567,6 +567,7 @@ fn terrain_custom_expr_evaluates_and_rejects_invalid_bands_and_multiband_request
     let err_rgb = render_pmtiles_general_terrain(
         &src,
         &RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1, 2, 3],
             rescale_min: [0.0; 3],
             rescale_max: [255.0; 3],
@@ -617,6 +618,7 @@ fn raster_rgb_single_multiband_alpha_and_error_paths() {
 
     // 1. RGB -> RawRgba with continuous alpha
     let rgb_req = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0, 0.0, 0.0],
         rescale_max: [255.0, 255.0, 255.0],
