@@ -126,9 +126,9 @@ fn sample_widened_rgb(mode: u32, u: f32, v: f32, sx: f32, sy: f32) -> vec3<f32> 
         if (wsum.z >= 0.5 * in_wtot && wsum.z > 1e-6) { out.z = sum.z / wsum.z; }
         return out;
     }
-    if (wsum.x >= 0.5 * wtot && wsum.x > 1e-6) { out.x = sum.x / wsum.x; } else { out.x = sample_widened_band_pass(0u, 0u, u, v, sx, sy).x; }
-    if (wsum.y >= 0.5 * wtot && wsum.y > 1e-6) { out.y = sum.y / wsum.y; } else { out.y = sample_widened_band_pass(1u, 0u, u, v, sx, sy).x; }
-    if (wsum.z >= 0.5 * wtot && wsum.z > 1e-6) { out.z = sum.z / wsum.z; } else { out.z = sample_widened_band_pass(2u, 0u, u, v, sx, sy).x; }
+    if (signed_kernel_valid(wsum.x, wtot)) { out.x = sum.x / wsum.x; } else { out.x = sample_widened_band_pass(0u, 0u, u, v, sx, sy).x; }
+    if (signed_kernel_valid(wsum.y, wtot)) { out.y = sum.y / wsum.y; } else { out.y = sample_widened_band_pass(1u, 0u, u, v, sx, sy).x; }
+    if (signed_kernel_valid(wsum.z, wtot)) { out.z = sum.z / wsum.z; } else { out.z = sample_widened_band_pass(2u, 0u, u, v, sx, sy).x; }
     return out;
 }
 
@@ -559,7 +559,7 @@ fn eval_pansharpen_pixel(px: u32, py: u32) -> vec3<f32> {
 
     let pseudo_pan = dot(pan_params.weights, vec4<f32>(r, g, b, nir));
     if (pan_params.method == 0u) {
-        if (pseudo_pan <= 1e-6) {
+        if (pseudo_pan <= 0.0) {
             return vec3<f32>(max(r, 0.0), max(g, 0.0), max(b, 0.0));
         }
         let gain = pan / pseudo_pan;

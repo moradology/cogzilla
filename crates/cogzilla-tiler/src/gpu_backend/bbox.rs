@@ -15,7 +15,10 @@ impl GpuBackend {
         out: StyledOutput<'_>,
         active: usize,
     ) -> Option<(CoalescedJob, GpuPixelOutput, usize, usize)> {
-        let gpu_mode = GpuEligibility::resample_widened(out.style.resample, &coords).ok()?;
+        let gpu_mode = self.resolve_eligible(GpuEligibility::resample_widened(
+            out.style.resample,
+            &coords,
+        ))?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             return None;
@@ -624,7 +627,8 @@ impl GpuBackend {
         src: &BandSource<'_>,
         out: StyledOutput<'_>,
     ) -> Option<Bytes> {
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let (job, out_kind, dst_w, dst_h) =
             self.prepare_bbox_single_band(cache_key, coords, src, out, active)?;
         self.submit_styled(job, out_kind, (dst_w, dst_h), out)
@@ -733,7 +737,8 @@ impl GpuBackend {
         resample: ResampleMode,
         active: usize,
     ) -> Option<CoalescedJob> {
-        let gpu_mode = GpuEligibility::resample_widened(resample, &coords).ok()?;
+        let gpu_mode =
+            self.resolve_eligible(GpuEligibility::resample_widened(resample, &coords))?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             return None;
@@ -770,7 +775,8 @@ impl GpuBackend {
         src: &BandSource<'_>,
         resample: ResampleMode,
     ) -> Option<Bytes> {
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let job = self.prepare_bbox_single_band_f32(cache_key, coords, src, resample, active)?;
         let raw = self.submit_coalesced_sync(job)?;
         Some(Bytes::from(raw))

@@ -46,8 +46,11 @@ impl GpuBackend {
         active: usize,
         spec: TerrainJobSpec,
     ) -> Option<(CoalescedJob, usize, usize)> {
-        // The shader only supports the standard Mapbox quantization.
-        spec.alg.gpu_mode()?;
+        self.require(GpuEligibility::terrain(
+            spec.alg,
+            spec.pixel_size_x_m,
+            spec.pixel_size_y_m,
+        ))?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             return None;
@@ -90,14 +93,16 @@ impl GpuBackend {
                 }
             }
             DemInput::Expr(expr) => {
-                let eligible = GpuEligibility {
-                    bands: Some(expr.srcs.len()),
-                    expr: Some(expr.prog),
-                    ..Default::default()
-                }
-                .check()
-                .ok()?;
+                let eligible = self.resolve_eligible(
+                    GpuRequirements {
+                        bands: Some(expr.srcs.len()),
+                        expr: Some(expr.prog),
+                        ..Default::default()
+                    }
+                    .check(),
+                )?;
                 let instrs = eligible.instrs?;
+                self.require(GpuEligibility::expression(&instrs, expr.srcs))?;
                 let (slab, base_col, base_row) =
                     self.gate_and_resolve_multiband(expr.cache_key, expr.srcs, gate)?;
                 let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
@@ -129,14 +134,14 @@ impl GpuBackend {
         active: usize,
     ) -> Option<(CoalescedJob, GpuPixelOutput, usize, usize)> {
         let style = out.styled.style;
-        let gpu_mode = GpuEligibility::resample_fixed(style.resample, &coords).ok()?;
+        let gpu_mode =
+            self.resolve_eligible(GpuEligibility::resample_fixed(style.resample, &coords))?;
         let gpu_alg = dem
             .algorithm
             .resolve_for_pixel_size(0.5 * (dem.pixel_size_x_m as f64 + dem.pixel_size_y_m as f64));
         if gpu_alg.is_pointwise_terrain() {
             return None;
         }
-        gpu_alg.gpu_mode()?;
         let out_kind = styled_pixel_output_for_lut(
             style.format,
             out.styled.return_mask,
@@ -144,7 +149,7 @@ impl GpuBackend {
             out.styled.rgb_lut,
         )?;
         let gpu_formula = if gpu_alg.is_colorized_rgba() && out.color_formula.is_some() {
-            Some(GpuEligibility::color_formula(out.color_formula).ok()?)
+            Some(self.resolve_eligible(GpuEligibility::color_formula(out.color_formula))?)
         } else {
             None
         };
@@ -180,7 +185,8 @@ impl GpuBackend {
         dem: DemTileParams,
         out: StyledDemOutput<'_>,
     ) -> Option<Bytes> {
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let (job, out_kind, dst_w, dst_h) =
             self.prepare_bbox_dem_input(input, coords, dem, out, active)?;
         self.submit_styled(job, out_kind, (dst_w, dst_h), out.styled)
@@ -197,9 +203,11 @@ impl GpuBackend {
         if !matches!(dem.algorithm, DemAlgorithm::ShadedRelief { .. }) {
             return None;
         }
-        let gpu_mode = GpuEligibility::resample_fixed(style.resample, &coords).ok()?;
+        let gpu_mode =
+            self.resolve_eligible(GpuEligibility::resample_fixed(style.resample, &coords))?;
         let op = GpuOp::dem(dem.algorithm, gpu_mode);
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let (job, _, _) = self.build_terrain_job(
             input,
             coords,
@@ -228,7 +236,8 @@ impl GpuBackend {
         terrain: TerrainOutputParams,
         active: usize,
     ) -> Option<(CoalescedJob, usize, usize)> {
-        let gpu_mode = GpuEligibility::resample_fixed(terrain.resample, &coords).ok()?;
+        let gpu_mode =
+            self.resolve_eligible(GpuEligibility::resample_fixed(terrain.resample, &coords))?;
         if !terrain.algorithm.is_pointwise_terrain() || !is_rgba_format(terrain.format) {
             return None;
         }
@@ -259,7 +268,8 @@ impl GpuBackend {
         terrain: TerrainOutputParams,
         return_mask: bool,
     ) -> Option<Bytes> {
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let (job, dst_w, dst_h) =
             self.prepare_bbox_terrain_input(input, coords, terrain, active)?;
         self.submit_rgba(job, dst_w, dst_h, terrain.format, return_mask)
@@ -272,11 +282,12 @@ impl GpuBackend {
         algorithm: DemAlgorithm,
         resample: ResampleMode,
     ) -> Option<Bytes> {
-        let gpu_mode = GpuEligibility::resample_fixed(resample, &coords).ok()?;
+        let gpu_mode = self.resolve_eligible(GpuEligibility::resample_fixed(resample, &coords))?;
         if !algorithm.is_pointwise_terrain() {
             return None;
         }
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let (job, _, _) = self.build_terrain_job(
             input,
             coords,
@@ -305,15 +316,15 @@ impl GpuBackend {
         dem: DemTileParams,
         resample: ResampleMode,
     ) -> Option<Bytes> {
-        let gpu_mode = GpuEligibility::resample_fixed(resample, &coords).ok()?;
+        let gpu_mode = self.resolve_eligible(GpuEligibility::resample_fixed(resample, &coords))?;
         let gpu_alg = dem
             .algorithm
             .resolve_for_pixel_size(0.5 * (dem.pixel_size_x_m as f64 + dem.pixel_size_y_m as f64));
         if gpu_alg.is_pointwise_terrain() || gpu_alg.output_channels() != 1 {
             return None;
         }
-        gpu_alg.gpu_mode()?;
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let (job, _, _) = self.build_terrain_job(
             input,
             coords,

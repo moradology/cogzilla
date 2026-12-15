@@ -75,20 +75,22 @@ impl GpuBackend {
         active: usize,
         spec: SpeckleRenderSpec,
     ) -> Option<(CoalescedJob, usize, usize)> {
-        let eligible = GpuEligibility {
-            resample: Some((resample, &coords, false)),
-            bands: Some(srcs.len()),
-            ..Default::default()
-        }
-        .check()
-        .ok()?;
+        let eligible = self.resolve_eligible(
+            GpuRequirements {
+                resample: Some((resample, &coords, false)),
+                bands: Some(srcs.len()),
+                ..Default::default()
+            }
+            .check(),
+        )?;
         let gpu_mode = eligible.mode?;
         if required_ch
             .is_some_and(|req| Self::speckle_out_channels(srcs.len(), speckle.post) != req)
         {
             return None;
         }
-        let gpu_post = Self::translate_speckle_post(speckle.post)?;
+        self.require(GpuEligibility::speckle(speckle.algorithm))?;
+        let gpu_post = self.supported(Self::translate_speckle_post(speckle.post))?;
         let (slab, plan, dst_w, dst_h) = self.resolve_multiband_plan(
             cache_key,
             coords,
@@ -180,7 +182,8 @@ impl GpuBackend {
         if !is_rgba_format(opts.style.format) {
             return None;
         }
-        let gpu_formula = GpuEligibility::color_formula(opts.color_formula).ok()?;
+        let gpu_formula =
+            self.resolve_eligible(GpuEligibility::color_formula(opts.color_formula))?;
         self.build_speckle_job(
             cache_key,
             coords,
@@ -237,7 +240,8 @@ impl GpuBackend {
         speckle: SpeckleFilterSpec,
         out: StyledOutput<'_>,
     ) -> Option<Bytes> {
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let (job, out_kind, dst_w, dst_h) =
             self.prepare_bbox_speckle_lut(cache_key, coords, srcs, speckle, out, active)?;
         self.submit_styled(job, out_kind, (dst_w, dst_h), out)
@@ -252,7 +256,8 @@ impl GpuBackend {
         opts: RgbRenderOpts<'_>,
         return_mask: bool,
     ) -> Option<Bytes> {
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let (job, dst_w, dst_h) =
             self.prepare_bbox_speckle_rgb(cache_key, coords, srcs, speckle, opts, active)?;
         self.submit_rgba(job, dst_w, dst_h, opts.style.format, return_mask)
@@ -266,7 +271,8 @@ impl GpuBackend {
         speckle: SpeckleFilterSpec,
         resample: ResampleMode,
     ) -> Option<Bytes> {
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let (job, _dst_w, _dst_h) =
             self.prepare_bbox_speckle_f32(cache_key, coords, srcs, speckle, resample, active)?;
         let raw = self.submit_coalesced_sync(job)?;
@@ -281,7 +287,8 @@ impl GpuBackend {
         speckle: SpeckleFilterSpec,
         stats: BboxStatsSpec<'_>,
     ) -> Option<GpuBandStats> {
-        let gpu_mode = GpuEligibility::resample_fixed(stats.resample, &coords).ok()?;
+        let gpu_mode =
+            self.resolve_eligible(GpuEligibility::resample_fixed(stats.resample, &coords))?;
         let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
         if dst_w == 0
             || dst_h == 0
@@ -295,12 +302,14 @@ impl GpuBackend {
             });
             return None;
         }
-        let gpu_post = Self::translate_speckle_post(speckle.post)?;
+        self.require(GpuEligibility::speckle(speckle.algorithm))?;
+        self.require(GpuEligibility::sources(srcs, GpuOp::SpeckleWindowed))?;
+        let gpu_post = self.supported(Self::translate_speckle_post(speckle.post))?;
         if !self.decide_deterministic_gpu(GpuOp::Stats, dst_w.saturating_mul(dst_h), 1) {
             return None;
         }
         let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k.raw));
-        let (_active, _guard) = self.enter_in_flight();
+        let _ticket = self.admit()?;
         let (slab, base_col, base_row) = self.resolve_multiband_slab(cache_key, warm_slab, srcs)?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
         self.submit_fused_stats(
@@ -337,13 +346,14 @@ impl GpuBackend {
         if !is_rgba_format(opts.style.format) {
             return None;
         }
-        let eligible = GpuEligibility {
-            resample: Some((opts.style.resample, &coords, true)),
-            color_formula: opts.color_formula,
-            ..Default::default()
-        }
-        .check()
-        .ok()?;
+        let eligible = self.resolve_eligible(
+            GpuRequirements {
+                resample: Some((opts.style.resample, &coords, true)),
+                color_formula: opts.color_formula,
+                ..Default::default()
+            }
+            .check(),
+        )?;
         let gpu_mode = eligible.mode?;
         let gpu_formula = eligible.formula.unwrap_or(NO_FORMULA);
         let (slab, plan, dst_w, dst_h) = self.resolve_multiband_plan(
@@ -388,8 +398,10 @@ impl GpuBackend {
         params: &LuptonParams,
         resample: ResampleMode,
     ) -> Option<Bytes> {
-        let gpu_mode = GpuEligibility::resample_widened(resample, &coords).ok()?;
-        let (active, _guard) = self.enter_in_flight();
+        let gpu_mode =
+            self.resolve_eligible(GpuEligibility::resample_widened(resample, &coords))?;
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let (slab, plan, _, _) = self.resolve_multiband_plan(
             cache_key,
             coords,
@@ -426,12 +438,24 @@ impl GpuBackend {
         &self,
         req: &PansharpenDualRequest<'_>,
     ) -> Option<Bytes> {
+        self.require(GpuEligibility::pansharpen(req.params))?;
+        self.require(GpuEligibility::sources(req.ms_srcs, GpuOp::Pansharpen))?;
+        self.require(GpuEligibility::sources(
+            std::slice::from_ref(req.pan_src),
+            GpuOp::Pansharpen,
+        ))?;
         let expected_ms = if req.params.has_nir { 4 } else { 3 };
         if req.ms_srcs.len() != expected_ms {
             return None;
         }
-        let ms_mode = GpuEligibility::resample_fixed(req.ms_resample, &req.ms_coords).ok()?;
-        let pan_mode = GpuEligibility::resample_fixed(req.pan_resample, &req.pan_coords).ok()?;
+        let ms_mode = self.resolve_eligible(GpuEligibility::resample_fixed(
+            req.ms_resample,
+            &req.ms_coords,
+        ))?;
+        let pan_mode = self.resolve_eligible(GpuEligibility::resample_fixed(
+            req.pan_resample,
+            &req.pan_coords,
+        ))?;
         let (dst_w, dst_h, ms_coord_bytes) = req.ms_coords.dims_and_upload_bytes()?;
         let (pan_w, pan_h, pan_coord_bytes) = req.pan_coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 || dst_w != pan_w || dst_h != pan_h {
@@ -444,10 +468,11 @@ impl GpuBackend {
         let gpu_formula = if is_float {
             NO_FORMULA
         } else {
-            GpuEligibility::color_formula(req.color_formula).ok()?
+            self.resolve_eligible(GpuEligibility::color_formula(req.color_formula))?
         };
 
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let warm_ms = req
             .ms_cache_key
             .and_then(|k| self.multi_slab_cache.get(&k.raw));
@@ -533,9 +558,11 @@ impl GpuBackend {
         let gpu_formula = if is_float {
             NO_FORMULA
         } else {
-            GpuEligibility::color_formula(req.color_formula).ok()?
+            self.resolve_eligible(GpuEligibility::color_formula(req.color_formula))?
         };
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
+        self.require(GpuEligibility::lupton(&req.planes))?;
         let readback_bytes = if is_float { npix * 12 } else { npix * 4 };
         if !self.decide_at_load(
             active,
@@ -596,7 +623,8 @@ impl GpuBackend {
         opts: RgbRenderOpts<'_>,
         return_mask: bool,
     ) -> Option<Bytes> {
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let (job, dst_w, dst_h) = self.prepare_bbox_rgb(cache_key, coords, srcs, opts, active)?;
         self.submit_rgba(job, dst_w, dst_h, opts.style.format, return_mask)
     }
@@ -614,7 +642,8 @@ impl GpuBackend {
             resample: opts.resample,
             format: opts.format,
         };
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let (job, dst_w, dst_h) = self.prepare_bbox_rgb(
             cache_key,
             coords,
@@ -640,13 +669,14 @@ impl GpuBackend {
         if !is_rgba_format(opts.style.format) {
             return None;
         }
-        let eligible = GpuEligibility {
-            resample: Some((opts.style.resample, &coords, false)),
-            color_formula: opts.color_formula,
-            ..Default::default()
-        }
-        .check()
-        .ok()?;
+        let eligible = self.resolve_eligible(
+            GpuRequirements {
+                resample: Some((opts.style.resample, &coords, false)),
+                color_formula: opts.color_formula,
+                ..Default::default()
+            }
+            .check(),
+        )?;
         let gpu_mode = eligible.mode?;
         let gpu_formula = eligible.formula.unwrap_or(NO_FORMULA);
         let (slab, plan, dst_w, dst_h) = self.resolve_multiband_plan(
@@ -682,7 +712,8 @@ impl GpuBackend {
         opts: RgbRenderOpts<'_>,
         return_mask: bool,
     ) -> Option<Bytes> {
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let (job, dst_w, dst_h) =
             self.prepare_bbox_sar_rgb(cache_key, coords, srcs, opts, active)?;
         self.submit_rgba(job, dst_w, dst_h, opts.style.format, return_mask)
@@ -701,17 +732,26 @@ impl GpuBackend {
         if bands.srcs.len() != bands.unique_bands.len() || !is_rgba_format(opts.style.format) {
             return None;
         }
-        let eligible = GpuEligibility {
-            resample: Some((opts.style.resample, &coords, false)),
-            color_formula: opts.color_formula,
-            ..Default::default()
-        }
-        .check()
-        .ok()?;
+        let eligible = self.resolve_eligible(
+            GpuRequirements {
+                resample: Some((opts.style.resample, &coords, false)),
+                color_formula: opts.color_formula,
+                ..Default::default()
+            }
+            .check(),
+        )?;
         let gpu_mode = eligible.mode?;
         let gpu_formula = eligible.formula.unwrap_or(NO_FORMULA);
-        let (instrs, lens) = Self::compile_expr_rgb_to_gpu(bands.progs, bands.unique_bands)?;
-        let (active, _guard) = self.enter_in_flight();
+        for prog in bands.progs {
+            self.require(GpuEligibility::expr_constants(prog))?;
+        }
+        let (instrs, lens) = self.supported(Self::compile_expr_rgb_to_gpu(
+            bands.progs,
+            bands.unique_bands,
+        ))?;
+        self.require(GpuEligibility::expression(&instrs, bands.srcs))?;
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let (slab, plan, dst_w, dst_h) = self.resolve_multiband_plan(
             bands.cache_key,
             coords,
@@ -743,13 +783,14 @@ impl GpuBackend {
         active: usize,
     ) -> Option<CoalescedJob> {
         let nb = srcs.len();
-        let eligible = GpuEligibility {
-            resample: Some((resample, &coords, false)),
-            bands: Some(nb),
-            ..Default::default()
-        }
-        .check()
-        .ok()?;
+        let eligible = self.resolve_eligible(
+            GpuRequirements {
+                resample: Some((resample, &coords, false)),
+                bands: Some(nb),
+                ..Default::default()
+            }
+            .check(),
+        )?;
         let gpu_mode = eligible.mode?;
         let (slab, plan, _, _) = self.resolve_multiband_plan(
             cache_key,
@@ -776,7 +817,8 @@ impl GpuBackend {
         srcs: &[BandSource<'_>],
         resample: ResampleMode,
     ) -> Option<Bytes> {
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let job = self.prepare_bbox_multiband_f32(cache_key, coords, srcs, resample, active)?;
         self.submit_coalesced_sync(job).map(Bytes::from)
     }
@@ -792,9 +834,17 @@ impl GpuBackend {
         if bands.srcs.len() != bands.unique_bands.len() {
             return None;
         }
-        let gpu_mode = GpuEligibility::resample_fixed(resample, &coords).ok()?;
-        let (instrs, lens) = Self::compile_expr_rgb_to_gpu(bands.progs, bands.unique_bands)?;
-        let (active, _guard) = self.enter_in_flight();
+        let gpu_mode = self.resolve_eligible(GpuEligibility::resample_fixed(resample, &coords))?;
+        for prog in bands.progs {
+            self.require(GpuEligibility::expr_constants(prog))?;
+        }
+        let (instrs, lens) = self.supported(Self::compile_expr_rgb_to_gpu(
+            bands.progs,
+            bands.unique_bands,
+        ))?;
+        self.require(GpuEligibility::expression(&instrs, bands.srcs))?;
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let (slab, plan, _, _) = self.resolve_multiband_plan(
             bands.cache_key,
             coords,

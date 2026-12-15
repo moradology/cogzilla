@@ -19,7 +19,8 @@ impl GpuBackend {
         srcs: &[BandSource<'_>],
         spec: &SpeckleTileSpec<'_>,
     ) -> Option<Bytes> {
-        if GpuEligibility::bands(srcs.len()).is_err() || srcs.iter().all(|s| s.all_nodata()) {
+        self.resolve_eligible(GpuEligibility::bands(srcs.len()))?;
+        if srcs.iter().all(|s| s.all_nodata()) {
             return None;
         }
         let cache_key = if source_id.cog_id != 0 {
@@ -39,7 +40,8 @@ impl GpuBackend {
             post: spec.post,
         };
         let out_ch = Self::speckle_out_channels(srcs.len(), speckle.post);
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
 
         if spec.single_style.format == OutputFormat::RawF32 {
             let (job, _, _) = self.prepare_bbox_speckle_f32(
@@ -100,7 +102,8 @@ impl GpuBackend {
         style: &SingleBandStyle,
     ) -> Option<Bytes> {
         let coords = BboxCoordSource::from_coord_plan(plan);
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let out = StyledOutput {
             style,
             rgb_lut: style.colormap.lut().rgb(),
@@ -151,7 +154,8 @@ impl GpuBackend {
         style: &SingleBandStyle,
     ) -> Option<Bytes> {
         let coords = BboxCoordSource::from_coord_plan(plan);
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let styled = StyledOutput {
             style,
             rgb_lut: style.colormap.lut().rgb(),
@@ -224,7 +228,8 @@ impl GpuBackend {
         terrain: TerrainOutputParams,
     ) -> Option<Bytes> {
         let coords = BboxCoordSource::from_coord_plan(plan);
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let (job, dst_w, dst_h) =
             self.prepare_bbox_terrain_input(input, coords, terrain, active)?;
         self.submit_rgba_async(job, dst_w, dst_h, terrain.format, true)
@@ -290,7 +295,8 @@ impl GpuBackend {
             source_id.bands_1based,
             srcs,
         );
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let out = StyledOutput {
             style,
             rgb_lut: style.colormap.lut().rgb(),
@@ -312,11 +318,12 @@ impl GpuBackend {
         prog: &ExprProgram,
         style: &SingleBandStyle,
     ) -> Option<Bytes> {
-        let instrs = GpuEligibility::expr(prog).ok()?;
+        let instrs = self.resolve_eligible(GpuEligibility::expr(prog))?;
         let coords = BboxCoordSource::from_coord_plan(plan);
         let cache_key =
             Self::multiband_key(cog_id, ifd_idx, DecodeMask::Apply, &prog.used_bands, srcs);
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let out = StyledOutput {
             style,
             rgb_lut: style.colormap.lut().rgb(),
@@ -341,7 +348,8 @@ impl GpuBackend {
         let coords = BboxCoordSource::from_coord_plan(plan);
         let cache_key =
             Self::multiband_key(cog_id, ifd_idx, DecodeMask::Apply, &bands_1based, srcs);
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let (job, dst_w, dst_h) = self.prepare_bbox_rgb(
             cache_key,
             coords,
@@ -381,7 +389,8 @@ impl GpuBackend {
             resample,
             format,
         };
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let (job, dst_w, dst_h) = self.prepare_bbox_rgb(
             cache_key,
             coords,
@@ -416,7 +425,9 @@ impl GpuBackend {
         let mut gpu_mode = None;
         for &(u, v) in tile_uvs {
             let coords = BboxCoordSource::Separable { u, v };
-            gpu_mode = Some(GpuEligibility::resample_widened(style.resample, &coords).ok()?);
+            gpu_mode = Some(
+                self.resolve_eligible(GpuEligibility::resample_widened(style.resample, &coords))?,
+            );
         }
         let gpu_mode = gpu_mode?;
         let out_kind = match style.format {
@@ -453,6 +464,10 @@ impl GpuBackend {
         }
         let _ticket = self.admit()?;
 
+        self.require(GpuEligibility::sources(
+            std::slice::from_ref(src),
+            gpu_mode.to_policy_op(),
+        ))?;
         let (slab, base_col, base_row) = self.resolve_source_slab(key, warm_slab, src)?;
         let bc = base_col as f32;
         let br = base_row as f32;
@@ -541,7 +556,8 @@ impl GpuBackend {
         let coords = BboxCoordSource::from_coord_plan(plan);
         let cache_key =
             Self::multiband_key(cog_id, ifd_idx, DecodeMask::Apply, &bands_1based, srcs);
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let (job, dst_w, dst_h) = self.prepare_bbox_sar_rgb(
             cache_key,
             coords,

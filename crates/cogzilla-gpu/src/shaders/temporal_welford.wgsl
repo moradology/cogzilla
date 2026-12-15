@@ -96,6 +96,12 @@ fn df_div(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
     return df_add(q12, vec2<f32>(q3, 0.0));
 }
 
+// The scale is a positive power of two. Its IEEE exponent fits in
+// unused flag bits, keeping the persistent state at 64 bytes per pixel.
+fn state_scale(flags: u32) -> f32 {
+    return max(1.0, bitcast<f32>(flags & 0x7f800000u));
+}
+
 fn zero_state() -> WelfordState {
     return WelfordState(
         0u,
@@ -215,15 +221,39 @@ fn temporal_welford_shift(@builtin(global_invocation_id) gid: vec3<u32>) {
         st = states[s_idx];
     }
 
-    if ((st.flags & 2u) == 0u) {
-        for (var k: u32 = 0u; k < params.num_slices; k = k + 1u) {
-            let y = cube_slices[k * plane_stride + pix];
-            if (is_finite_f32(y)) {
+    let old_scale = state_scale(st.flags);
+    var peak = 0.0;
+    var t_sum = vec2<f32>(0.0);
+    var count = 0u;
+    for (var k = 0u; k < params.num_slices; k++) {
+        let y = cube_slices[k * plane_stride + pix];
+        if (is_finite_f32(y)) {
+            peak = max(peak, abs(y));
+            t_sum = df_add(t_sum, vec2<f32>(slice_meta[k].t_val, 0.0));
+            count++;
+            if ((st.flags & 2u) == 0u) {
                 st.y_anchor = y;
-                st.flags = st.flags | 2u;
-                break;
+                st.flags |= 2u;
             }
         }
+    }
+    // Use the eventual output slot as scratch between passes. Only
+    // valid observations contribute to this pixel's batch time center.
+    out_f32[s_idx] = df_div(t_sum, vec2<f32>(f32(max(count, 1u)), 0.0)).x;
+
+    // Convert the previous batch to the new frame before Chan merging.
+    // Anchor, min and max remain in original units.
+    let scale = max(old_scale, moment_scale(peak));
+    st.flags = (st.flags & 3u) | bitcast<u32>(scale);
+    if (scale != old_scale) {
+        let ratio = old_scale / scale;
+        st.last_y *= ratio;
+        st.mean_y_hi *= ratio;
+        st.mean_y_lo *= ratio;
+        st.m2_y_hi = (st.m2_y_hi * ratio) * ratio;
+        st.m2_y_lo = (st.m2_y_lo * ratio) * ratio;
+        st.c_ty_hi *= ratio;
+        st.c_ty_lo *= ratio;
     }
 
     states[s_idx] = st;
@@ -246,16 +276,20 @@ fn temporal_welford_accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var st: WelfordState = zero_state();
     st.y_anchor = base_st.y_anchor;
-    st.flags = base_st.flags & 2u;
+    st.flags = base_st.flags & ~1u;
+    let scale = state_scale(st.flags);
+    let anchor = st.y_anchor / scale;
     var my_y = vec2<f32>(0.0, 0.0);
     var m2_y = vec2<f32>(0.0, 0.0);
     var my_t = vec2<f32>(0.0, 0.0);
     var m2_t = vec2<f32>(0.0, 0.0);
     var c_ty = vec2<f32>(0.0, 0.0);
+    var t_residual = vec2<f32>(0.0);
+    let center_t = out_f32[s_idx];
 
     for (var k: u32 = k_start; k < k_end; k = k + 1u) {
         let sample = cube_slices[k * plane_stride + pix];
-        let y_u = sample - st.y_anchor;
+        let y_u = sample / scale - anchor;
         let sm = slice_meta[k];
         if (sm.is_last != 0u) {
             st.flags = st.flags | 1u;
@@ -265,6 +299,11 @@ fn temporal_welford_accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
             continue;
         }
         let t_val = sm.t_val;
+        // Center before multiplying. A large observation at the mean
+        // timestamp must contribute zero even under Metal fast math.
+        let centered_t = df_two_sum(t_val, -center_t);
+        t_residual = df_add(t_residual, centered_t);
+        c_ty = df_add(c_ty, df_mul(centered_t, df_two_sum(sample / scale, -anchor)));
         if (st.n == 0u) {
             st.n = 1u;
             st.min_val = sample;
@@ -273,7 +312,6 @@ fn temporal_welford_accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
             m2_y = vec2<f32>(0.0, 0.0);
             my_t = vec2<f32>(t_val, 0.0);
             m2_t = vec2<f32>(0.0, 0.0);
-            c_ty = vec2<f32>(0.0, 0.0);
         } else {
             st.n = st.n + 1u;
             let inv_n = df_div(vec2<f32>(1.0, 0.0), vec2<f32>(f32(st.n), 0.0));
@@ -286,11 +324,13 @@ fn temporal_welford_accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
             m2_y = df_add(m2_y, df_mul(dy, dy2));
             let dt2 = df_sub(vec2<f32>(t_val, 0.0), my_t);
             m2_t = df_add(m2_t, df_mul(dt, dt2));
-            c_ty = df_add(c_ty, df_mul(dt, dy2));
             st.min_val = min(st.min_val, sample);
             st.max_val = max(st.max_val, sample);
         }
     }
+
+    // Correct for the rounded center without rereading the cube.
+    c_ty = df_sub(c_ty, df_mul(t_residual, my_y));
 
     st.mean_y_hi = my_y.x;
     st.mean_y_lo = my_y.y;
@@ -326,19 +366,20 @@ fn temporal_welford_finalize(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let st = states[s_idx];
     let n = st.n;
+    let scale = state_scale(st.flags);
 
     var res = nan_f32();
     if (params.op == 0u) {
         // Mean
         if (n > 0u) {
-            let m = df_add(vec2<f32>(st.y_anchor, 0.0), vec2<f32>(st.mean_y_hi, st.mean_y_lo));
-            res = m.x;
+            let m = df_add(vec2<f32>(st.y_anchor / scale, 0.0), vec2<f32>(st.mean_y_hi, st.mean_y_lo));
+            res = m.x * scale;
         }
     } else if (params.op == 1u) {
         // Std
         if (n > 0u) {
             let var_df = df_div(vec2<f32>(st.m2_y_hi, st.m2_y_lo), vec2<f32>(f32(n), 0.0));
-            res = sqrt(max(var_df.x, 0.0));
+            res = sqrt(max(var_df.x, 0.0)) * scale;
         }
     } else if (params.op == 2u) {
         // Min
@@ -356,13 +397,13 @@ fn temporal_welford_finalize(@builtin(global_invocation_id) gid: vec3<u32>) {
         let cty_x = st.c_ty_hi;
         if (n >= 2u && m2t_x > 0.0 && is_finite_f32(m2t_x) && is_finite_f32(cty_x)) {
             let slope = df_div(vec2<f32>(st.c_ty_hi, st.c_ty_lo), vec2<f32>(st.m2_t_hi, st.m2_t_lo));
-            res = slope.x;
+            res = slope.x * scale;
         }
     } else if (params.op == 5u) {
         // Anomaly (last_y and mean_y are both already anchor-shifted!)
         if (n > 0u && (st.flags & 1u) != 0u && is_finite_f32(st.last_y)) {
             let anom = df_sub(vec2<f32>(st.last_y, 0.0), vec2<f32>(st.mean_y_hi, st.mean_y_lo));
-            res = anom.x;
+            res = anom.x * scale;
         }
     } else if (params.op == 6u) {
         // Zscore

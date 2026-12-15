@@ -671,9 +671,37 @@ fn commit3_pansharpen_dual_coord_parity() {
 }
 
 #[cfg(feature = "zarr")]
+pub(super) fn temporal_meta(
+    [t_len, h, w]: [usize; 3],
+    [ch_t, ch_y, ch_x]: [usize; 3],
+) -> cogzilla_zarr::ArrayMeta {
+    cogzilla_zarr::ArrayMeta {
+        version: cogzilla_zarr::ZarrVersion::V3,
+        shape: vec![t_len as u64, h as u64, w as u64],
+        chunk_shape: vec![ch_t as u64, ch_y as u64, ch_x as u64],
+        dtype: cogzilla_raster::SampleType::Float32,
+        string_dtype: None,
+        endianness: cogzilla_zarr::Endianness::Little,
+        fill_value: Some(f64::NAN),
+        fill_value_typed: None,
+        codecs: vec![],
+        chunk_key: cogzilla_zarr::ChunkKeyEncoding::Default { separator: '/' },
+        dimension_names: Some(vec![
+            Some("time".into()),
+            Some("y".into()),
+            Some("x".into()),
+        ]),
+        attributes: Default::default(),
+        unreadable: None,
+        cf_unsigned: false,
+        stage_plan: None,
+    }
+}
+
+#[cfg(feature = "zarr")]
 #[tokio::test]
 async fn commit4_zarr_temporal_streaming_gpu_vs_cpu_parity() {
-    let Some(gpu) = GpuBackend::try_init_always_async(16 * 1024 * 1024).await else {
+    let Some(gpu) = GpuBackend::try_init_always_exclusive_async(16 * 1024 * 1024).await else {
         return;
     };
     let t_len = 32usize;
@@ -723,27 +751,7 @@ async fn commit4_zarr_temporal_streaming_gpu_vs_cpu_parity() {
         }
     }
 
-    let meta = cogzilla_zarr::ArrayMeta {
-        version: cogzilla_zarr::ZarrVersion::V3,
-        shape: vec![t_len as u64, h as u64, w as u64],
-        chunk_shape: vec![ch_t as u64, ch_y as u64, ch_x as u64],
-        dtype: cogzilla_raster::SampleType::Float32,
-        string_dtype: None,
-        endianness: cogzilla_zarr::Endianness::Little,
-        fill_value: Some(f64::NAN),
-        fill_value_typed: None,
-        codecs: vec![],
-        chunk_key: cogzilla_zarr::ChunkKeyEncoding::Default { separator: '/' },
-        dimension_names: Some(vec![
-            Some("time".into()),
-            Some("y".into()),
-            Some("x".into()),
-        ]),
-        attributes: Default::default(),
-        unreadable: None,
-        cf_unsigned: false,
-        stage_plan: None,
-    };
+    let meta = temporal_meta([t_len, h, w], [ch_t, ch_y, ch_x]);
     let dims = cogzilla_zarr::arrange_dims(&meta).unwrap();
     let raw_coords: Vec<(usize, f64)> = (0..t_len).map(|i| (i, (t_len - 1 - i) as f64)).collect();
     let slices =
@@ -771,10 +779,14 @@ async fn commit4_zarr_temporal_streaming_gpu_vs_cpu_parity() {
         &close_times,
         cogzilla_zarr::PixelWindow::new(0..1, 0..1).unwrap(),
     );
+    let precision = GpuFallbackReason::PrecisionDomainExceeded.index();
+    let before = gpu.fallback_snapshot().fallbacks[precision];
     let window = slope
         .read_temporal_window_with_gpu(&store, Some(gpu_hook))
         .await
         .unwrap();
+    assert_eq!(gpu.fallback_snapshot().fallbacks[precision], before + 1);
+    assert!(gpu.is_healthy());
     let refs = window.block_refs();
     let sample = crate::zarr::window_blocks_as_band_source(&window, &refs).sample_checked(0, 0);
     let at = |k| 300.0f32 + 0.35 * ((t_len - 1 - k) as f32 / 12.0);

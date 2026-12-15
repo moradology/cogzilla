@@ -49,7 +49,7 @@ impl GpuBackend {
         req: &MosaicCompositeRequest<'_>,
     ) -> Option<MosaicCompositeResult> {
         // CPU-only methods (`LastBand*`, `Quality*`) have no GPU shader mode.
-        let method = GpuPixelSelection::from_selection(req.method)?;
+        let method = self.supported(GpuPixelSelection::from_selection(req.method))?;
         // Admission: health + `in_flight` accounting held for the whole composite.
         let ticket = self.admit()?;
         let (width, height) = (req.width, req.height);
@@ -215,6 +215,8 @@ impl GpuBackend {
             return None;
         };
 
+        self.require(GpuEligibility::mosaic(method, &req.input))?;
+
         if !self.decide_at_load(
             ticket.active(),
             GateRequest {
@@ -227,7 +229,6 @@ impl GpuBackend {
         ) {
             return None;
         }
-
         let encode_rgba = |raw: Vec<u8>, format: OutputFormat, return_mask: bool| {
             if format == OutputFormat::RawRgba {
                 Bytes::from(raw)
@@ -441,6 +442,14 @@ impl cogzilla_zarr::TemporalGpuSession for ServerTemporalGpuSession {
 
 #[cfg(feature = "zarr")]
 impl cogzilla_zarr::TemporalCubeGpu for GpuBackend {
+    fn supports_slices(
+        &self,
+        op: cogzilla_zarr::TemporalOp,
+        slices: &[cogzilla_zarr::TemporalSlice],
+    ) -> bool {
+        self.require(GpuEligibility::temporal(op, slices)).is_some()
+    }
+
     fn should_use_gpu(
         &self,
         op: cogzilla_zarr::TemporalOp,
@@ -454,10 +463,8 @@ impl cogzilla_zarr::TemporalCubeGpu for GpuBackend {
             self.record_fallback(GpuFallbackReason::Unhealthy);
             return false;
         }
-        // The Zarr hook passes only f32 times. A slope requires the original f64
-        // times: two valid observations can collapse even when a third time differs.
-        if op == cogzilla_zarr::TemporalOp::TrendSlope {
-            self.record_fallback(GpuFallbackReason::Unsupported);
+        if !op.supports_gpu() {
+            self.record_fallback(GpuFallbackReason::UnsupportedSpec);
             return false;
         }
         let Some(slot_plane) = tw.checked_mul(th) else {

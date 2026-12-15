@@ -93,13 +93,15 @@ impl GpuBackend {
         out: StyledOutput<'_>,
         active: usize,
     ) -> Option<(CoalescedJob, GpuPixelOutput, usize, usize)> {
-        let eligible = GpuEligibility {
-            resample: Some((out.style.resample, &coords, true)),
-            bands: Some(srcs.len()),
-            ..Default::default()
-        }
-        .check()
-        .ok()?;
+        self.require(GpuEligibility::expression(instrs, srcs))?;
+        let eligible = self.resolve_eligible(
+            GpuRequirements {
+                resample: Some((out.style.resample, &coords, true)),
+                bands: Some(srcs.len()),
+                ..Default::default()
+            }
+            .check(),
+        )?;
         let gpu_mode = eligible.mode?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
@@ -175,7 +177,7 @@ impl GpuBackend {
         expr: ExprBands<'_>,
         out: StyledOutput<'_>,
     ) -> Option<Bytes> {
-        let instrs = GpuEligibility::expr(expr.prog).ok()?;
+        let instrs = self.resolve_eligible(GpuEligibility::expr(expr.prog))?;
         self.try_render_bbox_instrs(expr.cache_key, coords, expr.srcs, &instrs, out)
     }
 
@@ -187,7 +189,8 @@ impl GpuBackend {
         instrs: &[GpuInstr],
         out: StyledOutput<'_>,
     ) -> Option<Bytes> {
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let (job, out_kind, dst_w, dst_h) =
             self.prepare_bbox_instrs(cache_key, coords, srcs, instrs, out, active)?;
         self.submit_styled(job, out_kind, (dst_w, dst_h), out)
@@ -203,7 +206,7 @@ impl GpuBackend {
         prog: &ExprProgram,
         resample: ResampleMode,
     ) -> Option<Bytes> {
-        let instrs = GpuEligibility::expr(prog).ok()?;
+        let instrs = self.resolve_eligible(GpuEligibility::expr(prog))?;
         self.try_render_bbox_instrs_f32(cache_key, coords, srcs, &instrs, resample)
     }
 
@@ -215,19 +218,22 @@ impl GpuBackend {
         instrs: &[GpuInstr],
         resample: ResampleMode,
     ) -> Option<Bytes> {
-        let eligible = GpuEligibility {
-            resample: Some((resample, &coords, true)),
-            bands: Some(srcs.len()),
-            ..Default::default()
-        }
-        .check()
-        .ok()?;
+        self.require(GpuEligibility::expression(instrs, srcs))?;
+        let eligible = self.resolve_eligible(
+            GpuRequirements {
+                resample: Some((resample, &coords, true)),
+                bands: Some(srcs.len()),
+                ..Default::default()
+            }
+            .check(),
+        )?;
         let gpu_mode = eligible.mode?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             return None;
         }
-        let (active, _guard) = self.enter_in_flight();
+        let ticket = self.admit()?;
+        let active = ticket.active();
         let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
             cache_key,
             srcs,

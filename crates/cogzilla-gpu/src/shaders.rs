@@ -11,11 +11,22 @@ pub(crate) static COMMON_EXPR_VM_WGSL: LazyLock<String> = LazyLock::new(|| {
         1,
         "common_expr_vm.wgsl must contain exactly one `{PILOT_CASES_MARKER}` marker"
     );
-    template.replacen(
-        PILOT_CASES_MARKER,
-        cogzilla_kernel::expr_vm::wire::WGSL_SWITCH_CASES.trim_end_matches('\n'),
-        1,
-    )
+    // Keep rastermath's opcode/stack generation, adapting only native calls
+    // whose implementations overflow prematurely on Metal.
+    let mut cases = cogzilla_kernel::expr_vm::wire::WGSL_SWITCH_CASES
+        .trim_end()
+        .to_owned();
+    for name in ["sinh", "cosh", "tanh"] {
+        // Prefix with a space so `sinh(a)` never matches `asinh(a)` if added upstream.
+        let call = format!(" {name}(a)");
+        assert_eq!(
+            cases.matches(&call).count(),
+            1,
+            "unexpected wire call {call}"
+        );
+        cases = cases.replacen(&call, &format!(" eval_{name}_f32(a)"), 1);
+    }
+    template.replacen(PILOT_CASES_MARKER, &cases, 1)
 });
 
 pub(crate) const COLORMAP_WGSL: &str = concat!(

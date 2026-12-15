@@ -53,7 +53,7 @@ struct WeightedResolved {
     set_eps: f32,
     valid_px: u32,
     masked_px: u32,
-    _pad0: u32,
+    moment_scale: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: WeightedStatsParams;
@@ -289,7 +289,7 @@ fn wstats_finalize_pass1(@builtin(local_invocation_id) lid: vec3<u32>) {
         if (vpx == 0u || wtot <= 0.0) {
             resolved = WeightedResolved(
                 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0, 0.0, 0u, sh_mpx[0][selected_set], 0u,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0u, sh_mpx[0][selected_set], 1.0,
             );
         } else {
             let mn = sh_min[0][selected_set];
@@ -319,7 +319,7 @@ fn wstats_finalize_pass1(@builtin(local_invocation_id) lid: vec3<u32>) {
                 select(params.pixel_set_eps, params.cov_eps, selected_set == 1u),
                 vpx,
                 sh_mpx[0][selected_set],
-                0u,
+                moment_scale(max(abs(sh_min[0].y), abs(sh_max[0].y))),
             );
         }
     }
@@ -362,7 +362,7 @@ fn wstats_hist_pass2(
                 let w = select(c, c * row_areas[py], params.area_weighted != 0u);
 
                 // The rounded mean is an anchor. Return both centered moments for f64 correction.
-                let d = v - mean;
+                let d = v / resolved.moment_scale - mean / resolved.moment_scale;
                 let y = vec2<f32>(w * d, w * d * d) - l_var_c;
                 let t = l_var + y;
                 l_var_c = (t - l_var) - y;

@@ -3109,6 +3109,12 @@ pub trait TemporalGpuSession: crate::store::MaybeSend {
 
 /// Optional GPU accelerator hook for streaming 3D `(T, Y, X)` temporal reductions.
 pub trait TemporalCubeGpu: crate::store::MaybeSync {
+    /// Inspect original timestamps before narrowing to f32 or starting a session.
+    /// Declining here selects the CPU accumulator before any chunks are fetched.
+    fn supports_slices(&self, _op: TemporalOp, _slices: &[TemporalSlice]) -> bool {
+        true
+    }
+
     fn should_use_gpu(
         &self,
         op: TemporalOp,
@@ -3369,6 +3375,7 @@ impl<'a> TemporalWindowRequest<'a> {
                     && slot_plane <= MAX_BATCH_ELEMS
                     && total_state_elems > 0
             })
+            .filter(|g| g.supports_slices(op, slices))
             .filter(|g| g.should_use_gpu(op, slices.len(), slot_dims.len(), tw, th));
         let mut backend = match can_gpu.and_then(|g| g.start_session(total_state_elems).ok()) {
             Some(session) => Backend::Gpu {

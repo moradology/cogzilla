@@ -46,6 +46,7 @@ fn eval_uv(px: u32, py: u32) -> vec2<f32> {
     }
 }
 
+// A singleton axis has no step for extrapolation. Its halo is missing.
 fn eval_uv_extrap_col(ix: i32, cy: u32) -> vec2<f32> {
     let w = i32(params.dst_w);
     if (ix < 0) {
@@ -53,14 +54,14 @@ fn eval_uv_extrap_col(ix: i32, cy: u32) -> vec2<f32> {
         if (w >= 2) {
             return u0 + f32(-ix) * (u0 - eval_uv(1u, cy));
         }
-        return u0;
+        return vec2<f32>(nan_f32());
     }
     if (ix >= w) {
         let u1 = eval_uv(u32(w - 1), cy);
         if (w >= 2) {
             return u1 + f32(ix - (w - 1)) * (u1 - eval_uv(u32(w - 2), cy));
         }
-        return u1;
+        return vec2<f32>(nan_f32());
     }
     return eval_uv(u32(ix), cy);
 }
@@ -72,14 +73,14 @@ fn eval_uv_extrap_r(ix: i32, iy: i32) -> vec2<f32> {
         if (h >= 2) {
             return uv0 + f32(-iy) * (uv0 - eval_uv_extrap_col(ix, 1u));
         }
-        return uv0;
+        return vec2<f32>(nan_f32());
     }
     if (iy >= h) {
         let uv1 = eval_uv_extrap_col(ix, u32(h - 1));
         if (h >= 2) {
             return uv1 + f32(iy - (h - 1)) * (uv1 - eval_uv_extrap_col(ix, u32(h - 2)));
         }
-        return uv1;
+        return vec2<f32>(nan_f32());
     }
     return eval_uv_extrap_col(ix, u32(iy));
 }

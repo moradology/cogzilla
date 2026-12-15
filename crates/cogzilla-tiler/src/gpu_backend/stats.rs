@@ -37,10 +37,7 @@ impl GpuBackend {
         hist_range: Option<(f64, f64)>,
         percentiles: &[f64],
     ) -> Option<ReducedBandStats> {
-        if !self.ctx.is_healthy() {
-            self.record_fallback(GpuFallbackReason::Unhealthy);
-            return None;
-        }
+        let _ticket = self.admit()?;
         if pixels.is_empty() {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
             return None;
@@ -50,10 +47,11 @@ impl GpuBackend {
             Some(nd) if nd.is_nan() => Some(f32::NAN),
             Some(nd) if f64::from(nd as f32) == nd => Some(nd as f32),
             Some(_) => {
-                self.record_fallback(GpuFallbackReason::Unsupported);
+                self.record_fallback(GpuFallbackReason::PrecisionDomainExceeded);
                 return None;
             }
         };
+        self.require(GpuEligibility::stats(pixels))?;
         if !self.decide_deterministic_gpu(GpuOp::Stats, pixels.len(), 1) {
             return None;
         }
@@ -70,10 +68,7 @@ impl GpuBackend {
         bands: &[&[f32]],
         cfg: &WeightedZonalConfig<'_>,
     ) -> Option<Vec<ReducedWeightedBandStats>> {
-        if !self.ctx.is_healthy() {
-            self.record_fallback(GpuFallbackReason::Unhealthy);
-            return None;
-        }
+        let _ticket = self.admit()?;
         if bands.is_empty() {
             self.record_fallback(GpuFallbackReason::Unsupported);
             return None;
@@ -82,6 +77,7 @@ impl GpuBackend {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
             return None;
         }
+        self.require(GpuEligibility::weighted(bands, cfg))?;
         if !self.decide_deterministic_gpu(GpuOp::WeightedStats, cfg.covs.len(), 1) {
             return None;
         }
@@ -114,10 +110,7 @@ impl GpuBackend {
         progs: &[&ExprProgram],
         cfg: &WeightedZonalConfig<'_>,
     ) -> Option<Vec<ReducedWeightedBandStats>> {
-        if !self.ctx.is_healthy() {
-            self.record_fallback(GpuFallbackReason::Unhealthy);
-            return None;
-        }
+        let _ticket = self.admit()?;
         if GpuEligibility::bands(raw_bands.len()).is_err()
             || progs.is_empty()
             || band_ids.len() != raw_bands.len()
@@ -129,16 +122,13 @@ impl GpuBackend {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
             return None;
         }
-        if !self.decide_deterministic_gpu(GpuOp::WeightedStats, cfg.covs.len(), progs.len()) {
-            return None;
-        }
-        // Compile each program and remap its band slots onto the shared `raw_bands` order.
+        self.require(GpuEligibility::weighted(raw_bands, cfg))?;
+        // Compile each program and remap its band slots onto the shared `raw_bands` order
+        // before cost-policy routing so semantic declines precede policy counters.
         let mut compiled: Vec<(Vec<GpuInstr>, u32)> = Vec::with_capacity(progs.len());
         for prog in progs {
-            let Ok(mut instrs) = Self::compile_expr_to_gpu(prog) else {
-                self.record_fallback(GpuFallbackReason::Unsupported);
-                return None;
-            };
+            let mut instrs = self.resolve_eligible(GpuEligibility::expr(prog))?;
+            self.require(GpuEligibility::weighted_expression(&instrs, raw_bands))?;
             let mut band_mask = 0u32;
             let mut slot_remap: Vec<u32> = Vec::with_capacity(prog.used_bands.len());
             for &b1 in &prog.used_bands {
@@ -160,6 +150,9 @@ impl GpuBackend {
                 }
             }
             compiled.push((instrs, band_mask));
+        }
+        if !self.decide_deterministic_gpu(GpuOp::WeightedStats, cfg.covs.len(), progs.len()) {
+            return None;
         }
         let exprs: Vec<(&[GpuInstr], u32)> = compiled
             .iter()
@@ -193,7 +186,8 @@ impl GpuBackend {
         src: &BandSource<'_>,
         stats: BboxStatsSpec<'_>,
     ) -> Option<GpuBandStats> {
-        let gpu_mode = GpuEligibility::resample_fixed(stats.resample, &coords).ok()?;
+        let gpu_mode =
+            self.resolve_eligible(GpuEligibility::resample_fixed(stats.resample, &coords))?;
         let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
@@ -202,8 +196,12 @@ impl GpuBackend {
         if !self.decide_deterministic_gpu(GpuOp::Stats, dst_w.saturating_mul(dst_h), 1) {
             return None;
         }
+        self.require(GpuEligibility::sources(
+            std::slice::from_ref(src),
+            GpuOp::Stats,
+        ))?;
         let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k.raw));
-        let (_active, _guard) = self.enter_in_flight();
+        let _ticket = self.admit()?;
         let (slab, base_col, base_row) = self.resolve_source_slab(cache_key, warm_slab, src)?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
         self.submit_fused_stats(
@@ -231,7 +229,7 @@ impl GpuBackend {
         expr: ExprBands<'_>,
         stats: BboxStatsSpec<'_>,
     ) -> Option<GpuBandStats> {
-        let instrs = GpuEligibility::expr(expr.prog).ok()?;
+        let instrs = self.resolve_eligible(GpuEligibility::expr(expr.prog))?;
         self.try_render_bbox_instrs_stats(expr.cache_key, coords, expr.srcs, instrs, stats)
     }
 
@@ -257,7 +255,8 @@ impl GpuBackend {
         instrs: Vec<GpuInstr>,
         stats: BboxStatsSpec<'_>,
     ) -> Option<GpuBandStats> {
-        let gpu_mode = GpuEligibility::resample_fixed(stats.resample, &coords).ok()?;
+        let gpu_mode =
+            self.resolve_eligible(GpuEligibility::resample_fixed(stats.resample, &coords))?;
         let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
         if GpuEligibility::bands(srcs.len()).is_err() {
             self.record_fallback(GpuFallbackReason::Unsupported);
@@ -270,8 +269,10 @@ impl GpuBackend {
         if !self.decide_deterministic_gpu(GpuOp::Stats, dst_w.saturating_mul(dst_h), 1) {
             return None;
         }
+        self.require(GpuEligibility::sources(srcs, GpuOp::Stats))?;
+        self.require(GpuEligibility::expression(&instrs, srcs))?;
         let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k.raw));
-        let (_active, _guard) = self.enter_in_flight();
+        let _ticket = self.admit()?;
         let (slab, base_col, base_row) = self.resolve_multiband_slab(cache_key, warm_slab, srcs)?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
         self.submit_fused_stats(
@@ -301,7 +302,8 @@ impl GpuBackend {
         dem: DemTileParams,
         stats: BboxStatsSpec<'_>,
     ) -> Option<GpuBandStats> {
-        let gpu_mode = GpuEligibility::resample_fixed(stats.resample, &coords).ok()?;
+        let gpu_mode =
+            self.resolve_eligible(GpuEligibility::resample_fixed(stats.resample, &coords))?;
         let gpu_alg = dem
             .algorithm
             .resolve_for_pixel_size(0.5 * (dem.pixel_size_x_m as f64 + dem.pixel_size_y_m as f64));
@@ -311,7 +313,11 @@ impl GpuBackend {
             }
             return None;
         }
-        gpu_alg.gpu_mode()?;
+        self.require(GpuEligibility::terrain(
+            gpu_alg,
+            dem.pixel_size_x_m,
+            dem.pixel_size_y_m,
+        ))?;
         let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
@@ -326,16 +332,20 @@ impl GpuBackend {
                     self.record_fallback(GpuFallbackReason::Unsupported);
                     return None;
                 }
-                Some(GpuEligibility::expr(expr.prog).ok()?)
+                Some(self.resolve_eligible(GpuEligibility::expr(expr.prog))?)
             }
         };
         if !self.decide_deterministic_gpu(GpuOp::Stats, dst_w.saturating_mul(dst_h), 1) {
             return None;
         }
+        let _ticket = self.admit()?;
         let job = match input {
             super::dem_terrain::DemInput::Single { cache_key, src } => {
                 let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k.raw));
-                let (_active, _guard) = self.enter_in_flight();
+                self.require(GpuEligibility::sources(
+                    std::slice::from_ref(src),
+                    GpuOp::Stats,
+                ))?;
                 let (slab, base_col, base_row) =
                     self.resolve_source_slab(cache_key, warm_slab, src)?;
                 let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
@@ -358,7 +368,8 @@ impl GpuBackend {
                 let warm_slab = expr
                     .cache_key
                     .and_then(|k| self.multi_slab_cache.get(&k.raw));
-                let (_active, _guard) = self.enter_in_flight();
+                self.require(GpuEligibility::sources(expr.srcs, GpuOp::Stats))?;
+                self.require(GpuEligibility::expression(&instrs, expr.srcs))?;
                 let (slab, base_col, base_row) =
                     self.resolve_multiband_slab(expr.cache_key, warm_slab, expr.srcs)?;
                 let plan = to_owned_plan(coords, base_col as f32, base_row as f32);

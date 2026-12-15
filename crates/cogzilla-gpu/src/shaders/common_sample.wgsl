@@ -62,9 +62,13 @@ fn sample_cubic(band: u32, u: f32, v: f32) -> f32 {
 
     var acc = 0.0;
     for (var j: i32 = 0; j < 4; j = j + 1) {
+        // Match BandStencil::cubic: only a missing contributing tap
+        // triggers bilinear fallback, including at the raster boundary.
+        if (wy[j] == 0.0) { continue; }
         let ry = y0 + j - 1;
         var row_acc = 0.0;
         for (var i: i32 = 0; i < 4; i = i + 1) {
+            if (wx[i] == 0.0) { continue; }
             let s = sample_checked(band, x0 + i - 1, ry);
             if (is_nan_f32(s)) {
                 return sample_bilinear_raw(band, u, v);
@@ -201,7 +205,7 @@ fn sample_widened_band_pass(band: u32, mode: u32, u: f32, v: f32, sx: f32, sy: f
         }
         return vec2<f32>(nan_f32(), 1.0);
     }
-    if (wsum >= 0.5 * wtot && wsum > 1e-6) {
+    if (signed_kernel_valid(wsum, wtot)) {
         return vec2<f32>(sum / wsum, 1.0);
     }
     return vec2<f32>(nan_f32(), 0.0);

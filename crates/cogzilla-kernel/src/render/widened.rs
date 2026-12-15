@@ -116,6 +116,7 @@ fn conv_kernel_weight<T: ResampleFloat>(mode: ResampleMode, x: T) -> T {
 /// Sealed float specialization (`f32` / `f64`) for widened convolution resampling.
 trait WidenedFloat: ResampleFloat {
     const ROW_GROUPED_ACCUM: bool;
+    const MIN_SIGNED_SHARE: Self;
 
     fn fill_axis_weights(mode: ResampleMode, c: Self, s: Self, start: i32, w: &mut [Self]);
     fn accumulate_fast_block(
@@ -130,6 +131,8 @@ trait WidenedFloat: ResampleFloat {
 
 impl WidenedFloat for f32 {
     const ROW_GROUPED_ACCUM: bool = true;
+    // At the edge, allow for f32 summation order and LUT vs analytic weights.
+    const MIN_SIGNED_SHARE: Self = 0.5 - 1e-6;
 
     #[inline(always)]
     fn fill_axis_weights(mode: ResampleMode, c: Self, s: Self, start: i32, w: &mut [Self]) {
@@ -235,6 +238,7 @@ impl WidenedFloat for f32 {
 
 impl WidenedFloat for f64 {
     const ROW_GROUPED_ACCUM: bool = false;
+    const MIN_SIGNED_SHARE: Self = 0.5;
 
     #[inline(always)]
     fn fill_axis_weights(mode: ResampleMode, c: Self, s: Self, start: i32, w: &mut [Self]) {
@@ -437,7 +441,7 @@ fn widened_finish<T: WidenedFloat>(
         } else {
             Some(T::NAN)
         }
-    } else if wsum >= half * wtot && wsum > eps {
+    } else if wsum >= T::MIN_SIGNED_SHARE * wtot && wsum > eps {
         Some(sum / wsum)
     } else {
         None
@@ -1616,7 +1620,7 @@ pub(super) fn widened_plane_separable_into_with_tables(
                             } else {
                                 f32::NAN
                             }
-                        } else if ws >= 0.5 {
+                        } else if ws >= f32::MIN_SIGNED_SHARE {
                             row_out[px] / ws
                         } else {
                             fallback.push(py * w + px);

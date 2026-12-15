@@ -14,6 +14,19 @@ fn is_finite_f32(v: f32) -> bool {
     return (bits & 0x7f800000u) != 0x7f800000u;
 }
 
+// Same inclusive half-kernel tie as render/widened.rs::MIN_SIGNED_SHARE.
+fn signed_kernel_valid(weight: f32, total: f32) -> bool {
+    return weight >= (0.5 - 1e-6) * total && weight > 1e-6;
+}
+
+// Scale before subtraction/squaring, using a power of two so adjacent
+// floats stay distinct. Leave ordinary data untouched and bound scaled
+// magnitudes below 2^25 even when the raw inputs approach f32::MAX.
+fn moment_scale(magnitude: f32) -> f32 {
+    let exponent = bitcast<u32>(magnitude) >> 23u;
+    return bitcast<f32>((max(exponent, 151u) - 24u) << 23u);
+}
+
 fn cubic_weights(t: f32) -> vec4<f32> {
     let t2 = t * t;
     let t3 = t2 * t;

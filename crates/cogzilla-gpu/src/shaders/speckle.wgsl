@@ -144,7 +144,7 @@ fn eval_speckle_from_shared(lx: u32, ly: u32, r_u: u32) -> f32 {
     let variance = max((q - s * mean_shift) / nf, 0.0);
 
     var filtered = z;
-    if (mu <= 1e-12 || variance <= 1e-24) {
+    if (mu <= 0.0 || variance == 0.0) {
         if (mu > 0.0 || z <= 0.0) {
             filtered = mu;
         } else {
@@ -164,7 +164,9 @@ fn eval_speckle_from_shared(lx: u32, ly: u32, r_u: u32) -> f32 {
         } else if (params.alg_mode == 1u) {
             // Gamma-MAP (Lopes et al. 1990)
             let ci2 = variance / (mu * mu);
-            let cmax2 = 2.0 * cu2;
+            // At the inclusive point-target boundary, rounding shifted
+            // moments can move ci2 just below 2/L. Resolve ties in f32 units.
+            let cmax2 = 2.0 * cu2 * (1.0 - 4.0 * 1.1920928955078125e-7);
             if (ci2 <= cu2) {
                 filtered = mu;
             } else if (ci2 >= cmax2) {
