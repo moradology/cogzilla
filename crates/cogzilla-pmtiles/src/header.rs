@@ -2,6 +2,7 @@
 
 use crate::PmTilesError;
 use crate::hilbert::MAX_ZOOM;
+use cogzilla_raster::Wgs84Extent;
 
 /// Exact byte length of the PMTiles v3 binary header.
 pub const PMTILES_HEADER_LEN: usize = 127;
@@ -386,23 +387,28 @@ impl PmTilesHeader {
         out
     }
 
-    /// Geographic bounding box `[min_lon, min_lat, max_lon, max_lat]` in WGS84 degrees.
+    /// Declared, non-degenerate geographic coverage, including Pacific archives.
+    pub fn wgs84_extent(&self) -> Option<Wgs84Extent> {
+        let extent = Wgs84Extent::from_bounds([
+            self.min_lon_e7 as f64 / 1e7,
+            self.min_lat_e7 as f64 / 1e7,
+            self.max_lon_e7 as f64 / 1e7,
+            self.max_lat_e7 as f64 / 1e7,
+        ])?;
+        (extent.longitude().width() > 0.0 && self.min_lat_e7 < self.max_lat_e7).then_some(extent)
+    }
+
+    /// Geographic bounds in RFC 7946 order, defaulting to global Web Mercator.
     pub fn wgs84_bounds(&self) -> [f64; 4] {
-        if self.has_explicit_bounds() {
-            [
-                (self.min_lon_e7 as f64) / 1e7,
-                (self.min_lat_e7 as f64) / 1e7,
-                (self.max_lon_e7 as f64) / 1e7,
-                (self.max_lat_e7 as f64) / 1e7,
-            ]
-        } else {
+        self.wgs84_extent().map_or(
             [
                 -180.0,
                 -cogzilla_raster::WEB_MERCATOR_MAX_LAT,
                 180.0,
                 cogzilla_raster::WEB_MERCATOR_MAX_LAT,
-            ]
-        }
+            ],
+            Wgs84Extent::to_array,
+        )
     }
 
     /// Center `[lon, lat, zoom]` in WGS84 degrees and zoom level.
@@ -416,7 +422,8 @@ impl PmTilesHeader {
         } else {
             let b = self.wgs84_bounds();
             [
-                0.5 * (b[0] + b[2]),
+                self.wgs84_extent()
+                    .map_or(0.0, |extent| extent.longitude().midpoint()),
                 0.5 * (b[1] + b[3]),
                 self.min_zoom as f64,
             ]
@@ -425,7 +432,7 @@ impl PmTilesHeader {
 
     /// True if the header records a valid non-degenerate geographic bounding box.
     pub fn has_explicit_bounds(&self) -> bool {
-        self.min_lon_e7 < self.max_lon_e7 && self.min_lat_e7 < self.max_lat_e7
+        self.wgs84_extent().is_some()
     }
 
     /// True if XYZ tile `(z, x, y)` falls within `[min_zoom..=max_zoom]`, WebMercator matrix
@@ -438,16 +445,20 @@ impl PmTilesHeader {
         if (x as u64) >= n || (y as u64) >= n {
             return false;
         }
-        if !self.has_explicit_bounds() {
+        let Some(extent) = self.wgs84_extent() else {
             return true;
-        }
+        };
         let [tw, ts, te, tn] = xyz_wgs84_bounds(z, x, y);
-        let [aw, as_, ae, an] = self.wgs84_bounds();
+        let [_, as_, _, an] = extent.to_array();
         let south = ts.max(as_);
         let north = tn.min(an);
         // Longitude grid edges are exact. Allow for roundoff in inverse-Mercator latitude.
         let lat_roundoff = 2.0 * f64::EPSILON * north.abs().max(south.abs());
-        te.min(ae) > tw.max(aw) && north - south > lat_roundoff
+        north - south > lat_roundoff
+            && extent
+                .segments()
+                .into_iter()
+                .any(|[w, e]| te.min(e) > tw.max(w))
     }
 
     /// True if `(lon, lat)` falls within `[min_lon..=max_lon] × [min_lat..=max_lat]` (or global WebMercator).
@@ -459,11 +470,16 @@ impl PmTilesHeader {
         {
             return false;
         }
-        if !self.has_explicit_bounds() {
+        let Some(extent) = self.wgs84_extent() else {
             return (-180.0..=180.0).contains(&lon);
-        }
-        let [aw, as_, ae, an] = self.wgs84_bounds();
-        lon >= aw - 1e-7 && lon <= ae + 1e-7 && lat >= as_ - 1e-7 && lat <= an + 1e-7
+        };
+        let [_, as_, _, an] = extent.to_array();
+        lat >= as_ - 1e-7
+            && lat <= an + 1e-7
+            && extent
+                .segments()
+                .into_iter()
+                .any(|[w, e]| lon >= w - 1e-7 && lon <= e + 1e-7)
     }
 }
 

@@ -182,6 +182,7 @@ impl std::str::FromStr for PointResample {
 /// IFD dimensions and tile grid geometry for [`collect_stencil_tiles`].
 #[derive(Clone, Copy)]
 pub(crate) struct StencilTileGrid {
+    x_topology: cogzilla_raster::AxisTopology,
     pub(crate) ifd_w: i64,
     pub(crate) ifd_h: i64,
     pub(crate) tile_w: u32,
@@ -338,7 +339,12 @@ pub(crate) fn collect_stencil_tiles_with(
                 base.saturating_sub(lo.into()).max(0)..=base.saturating_add(hi.into()).min(dim - 1)
             };
             for y in indices(v, ifd_h) {
-                for x in indices(u, ifd_w) {
+                let base = u.floor() as i64;
+                for tap in base.saturating_sub(lo.into())..=base.saturating_add(hi.into()) {
+                    let x = grid.x_topology.resolve_index(tap);
+                    if !(0..ifd_w).contains(&x) {
+                        continue;
+                    }
                     emit(((x / tw) as u32, (y / th) as u32));
                 }
             }
@@ -368,6 +374,24 @@ pub(crate) fn eval_stencil_f64(
     mode: PointResample,
     read_px: impl Fn(i64, i64) -> f64,
 ) -> f64 {
+    eval_stencil_on_axis(
+        col_f,
+        row_f,
+        (ifd_w, ifd_h),
+        cogzilla_raster::AxisTopology::Bounded,
+        mode,
+        read_px,
+    )
+}
+
+fn eval_stencil_on_axis(
+    col_f: f64,
+    row_f: f64,
+    (ifd_w, ifd_h): (i64, i64),
+    topology: cogzilla_raster::AxisTopology,
+    mode: PointResample,
+    read_px: impl Fn(i64, i64) -> f64,
+) -> f64 {
     let (u, v) = (col_f - 0.5, row_f - 0.5);
     let read = |x, y| {
         let value = read_px(x, y);
@@ -383,8 +407,12 @@ pub(crate) fn eval_stencil_f64(
             };
             read_px(col, row)
         }
-        PointResample::Bilinear => cogzilla_kernel::checked_bilinear(u, v, (ifd_w, ifd_h), read),
-        PointResample::Cubic => cogzilla_kernel::checked_cubic(u, v, (ifd_w, ifd_h), read),
+        PointResample::Bilinear => {
+            cogzilla_kernel::checked_bilinear_on_axis(u, v, (ifd_w, ifd_h), topology, read)
+        }
+        PointResample::Cubic => {
+            cogzilla_kernel::checked_cubic_on_axis(u, v, (ifd_w, ifd_h), topology, read)
+        }
     }
 }
 
@@ -548,6 +576,7 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
             col_f,
             row_f,
             StencilTileGrid {
+                x_topology: cogzilla_raster::AxisTopology::Bounded,
                 ifd_w,
                 ifd_h,
                 tile_w: ifd.tile_width,
@@ -799,6 +828,7 @@ impl ZarrPointProjection {
             col_f,
             row_f,
             StencilTileGrid {
+                x_topology: self.geo.x_topology(),
                 ifd_w: self.ifd_w,
                 ifd_h: self.ifd_h,
                 tile_w: self.tile_w,
@@ -818,7 +848,14 @@ impl ZarrPointProjection {
         mode: PointResample,
         read_px: impl Fn(i64, i64) -> f64,
     ) -> f64 {
-        eval_stencil_f64(col_f, row_f, self.ifd_w, self.ifd_h, mode, read_px)
+        eval_stencil_on_axis(
+            col_f,
+            row_f,
+            (self.ifd_w, self.ifd_h),
+            self.geo.x_topology(),
+            mode,
+            read_px,
+        )
     }
 }
 
@@ -940,8 +977,8 @@ pub async fn sample_zarr_points_bands(
     for &(_, band_idx) in bands {
         cancel_probe.check()?;
         let ZarrSparseChunks {
-            ifd_w: cw_full,
-            ifd_h: ch_full,
+            ifd_w: _,
+            ifd_h: _,
             tile_w,
             tile_h,
             scale_offset,
@@ -975,23 +1012,16 @@ pub async fn sample_zarr_points_bands(
                 out_rows[pt_i].push(f64::NAN);
                 continue;
             };
-            let v = eval_stencil_f64(
-                col_f,
-                row_f,
-                cw_full as i64,
-                ch_full as i64,
-                mode,
-                |px, py| {
-                    let tx = (px / tw) as u32;
-                    let ty = (py / th) as u32;
-                    let pidx = ((py % th) as usize) * tw_usize + ((px % tw) as usize);
-                    chunks
-                        .get(&(tx, ty))
-                        .and_then(|opt| opt.as_ref())
-                        .map(|band| read_band_val(band, pidx))
-                        .unwrap_or(f64::NAN)
-                },
-            );
+            let v = proj.eval_stencil_f64(col_f, row_f, mode, |px, py| {
+                let tx = (px / tw) as u32;
+                let ty = (py / th) as u32;
+                let pidx = ((py % th) as usize) * tw_usize + ((px % tw) as usize);
+                chunks
+                    .get(&(tx, ty))
+                    .and_then(|opt| opt.as_ref())
+                    .map(|band| read_band_val(band, pidx))
+                    .unwrap_or(f64::NAN)
+            });
             out_rows[pt_i].push(v);
         }
     }

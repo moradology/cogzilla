@@ -116,3 +116,35 @@ fn geographic_gcp_plan_uses_fitted_longitudes() {
     let i = 128 * 256 + 128;
     assert!((u[i] as f64 - 224.434180).abs() < 1e-5 && (v[i] as f64 - 48.652940).abs() < 1e-5);
 }
+
+#[test]
+fn antimeridian_rpc_scales_only_latitude_at_sixty_north() {
+    use cogzilla_proj::{LatDegreesPerPixel, LonDegreesPerPixel, MercatorResolution};
+    let mut c = unit_rpc();
+    c.long_off = 180.0;
+    c.lat_off = 60.0;
+    c.samp_off = 127.5;
+    c.line_off = 127.5;
+    c.long_scale = 0.128;
+    c.lat_scale = 0.00128;
+    c.samp_scale = 128.;
+    c.line_scale = 128.;
+    c.line_num_coeff[2] = -1.;
+    let rpc = RpcModel::new(c).unwrap();
+    let (rx, ry) = rpc.deg_per_px_at_height(0.).unwrap();
+    let res = MercatorResolution::from_degrees(LonDegreesPerPixel(rx), LatDegreesPerPixel(ry), 60.);
+    assert!((res.x - 111.32).abs() < 0.01, "{res:?}");
+    assert!((res.y - 2.2264).abs() < 0.001);
+    assert_eq!(rpc.web_mercator_zoom_range(256, 256, 0.).1, 10);
+}
+
+#[test]
+fn fractional_grid_cells_keep_last_pixel_overlap() {
+    use cogzilla_proj::GridPlan;
+    // The sole overlapping pixel is in the final 1.5-pixel cell on both axes.
+    let grid =
+        GridPlan::<24>::try_build(8, 8, |x, y| ((x - 23.) as f32, (y - 23.) as f32)).unwrap();
+    assert!(grid.touches(8, 8));
+    assert_eq!(grid.eval_uv(23, 23), (0., 0.));
+    assert!(GridPlan::<24>::try_build(8, 8, |x, y| ((x - 24.) as f32, (y - 24.) as f32)).is_none());
+}

@@ -51,7 +51,7 @@ use super::metadata::{
 use super::ops::eval_scalar_plane_expr_f32;
 use super::render::{
     ZarrAlg, ZarrBandSelection, ZarrCoordsTarget, ZarrRectScalarTarget, ZarrRenderOpts,
-    ZarrRenderSpec, ZarrSelectionParams, configure_band_source, render_zarr_coords_with_ctx,
+    ZarrRenderSpec, ZarrSelectionParams, render_zarr_coords_with_ctx,
     render_zarr_rect_scalar_with_ctx,
 };
 use super::selection::{ZarrCoordCacheCtx, resolve_zarr_selection_with_pins_cached};
@@ -500,10 +500,9 @@ impl<S: ByteStore> ZarrReader<S> {
         let sel_var = self.asset.selected_variable();
         let wb = self
             .var_ctx(&sel_var)
-            .read_window(
+            .read_grid(
                 &self.selection,
-                (built.wx0, built.wy0, built.wx1, built.wy1),
-                16,
+                &built,
                 &self.asset.caps,
                 opts.nodata_override,
                 opts.unscale,
@@ -512,14 +511,7 @@ impl<S: ByteStore> ZarrReader<S> {
             .await
             .map_err(zarr_err_to_tiler_err)?;
         let refs = wb.block_refs();
-        let src = configure_band_source(
-            &wb,
-            &refs,
-            self.asset.dtype,
-            opts.unscale,
-            opts.nodata_override,
-            &self.selection,
-        );
+        let src = wb.source(&refs);
 
         // Preserve f64 precision for wide dtypes when no Expr/Speckle/Complex transform is requested.
         if (self.asset.dtype.needs_f64()

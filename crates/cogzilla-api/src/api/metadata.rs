@@ -302,7 +302,8 @@ pub(crate) fn build_zarr_tileset_json_with_zoom(
     let minz = minzoom_override.unwrap_or(def_min);
     let maxz = maxzoom_override.unwrap_or(def_max).max(minz);
     let limits: Vec<Value> = (minz..=maxz)
-        .filter_map(|z| Some(tile_matrix_limits_json(tms, tms.matrix(z)?, wgs84)))
+        .filter_map(|z| tms.matrix(z))
+        .map(|m| tile_matrix_limits_json(m, wgs84))
         .collect();
     let qs = query_suffix(raw_query);
     build_zarr_tileset_entry(tms, &origin, wgs84, &qs, Some(limits))

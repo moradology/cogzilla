@@ -110,8 +110,9 @@ async fn open_speculative_pmtiles(
         }
         fetched
     };
-    let root_dir =
-        parse_directory(&root_bytes, header.internal_compression).map_err(map_pmtiles_err)?;
+    let root_dir = header
+        .parse_root_directory(&root_bytes)
+        .map_err(map_pmtiles_err)?;
 
     let metadata = tokio::sync::OnceCell::new();
     if header.json_metadata_bytes == 0 {
@@ -237,7 +238,8 @@ pub async fn open_pmtiles<S: CogBlockStore>(
                         .read_local_exact(header.root_dir_offset, root_len)?
                         .unwrap_or_default()
                 };
-                let root_dir = parse_directory(&root_bytes, header.internal_compression)
+                let root_dir = header
+                    .parse_root_directory(&root_bytes)
                     .map_err(map_pmtiles_err)?;
                 let cell = tokio::sync::OnceCell::new();
                 if header.json_metadata_bytes == 0 {

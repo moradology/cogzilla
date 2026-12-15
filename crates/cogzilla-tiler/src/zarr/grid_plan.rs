@@ -6,8 +6,8 @@ use cogzilla_tms::TmsDef;
 use cogzilla_zarr::{ZarrGeo, ZarrGrid};
 
 use super::grid::{
-    fill_adaptive_uv_grid, is_separable_crs_pair, map_separable_x_val, map_separable_y_val,
-    straddles_src_branch_cut,
+    compact_center, fill_adaptive_uv_grid, is_separable_crs_pair, map_separable_x_val,
+    map_separable_y_val, straddles_src_branch_cut,
 };
 
 /// Build an exact `CoordPlan<N>` from TMS bounds `[minx, miny, maxx, maxy]` in `dst_crs` into
@@ -19,6 +19,10 @@ pub fn build_zarr_tile_plan<const N: usize>(
     dst_bounds: [f64; 4],
     geo: &ZarrGeo,
 ) -> Option<CoordPlan<N>> {
+    if geo.x_topology().unique_samples().is_some() && is_separable_crs_pair(dst_crs, &geo.crs.model)
+    {
+        return build_rectilinear_separable_plan::<N>(dst_crs, dst_bounds, geo);
+    }
     match &geo.grid {
         ZarrGrid::Regular(aff) => {
             let crs_to_pixel = aff.invert()?;
@@ -131,7 +135,7 @@ fn build_rectilinear_separable_plan<const N: usize>(
     for px in 0..N {
         let dx = min_x + (px as f64 + 0.5) * step_x;
         let col = map_separable_x_val(geo, dst_crs, dx)?;
-        let uu = (col - 0.5) as f32;
+        let uu = compact_center(col);
         u[px] = uu;
         min_u = min_u.min(uu);
         max_u = max_u.max(uu);
@@ -139,7 +143,7 @@ fn build_rectilinear_separable_plan<const N: usize>(
     for py in 0..N {
         let dy = max_y - (py as f64 + 0.5) * step_y;
         let row = map_separable_y_val(geo, dst_crs, mid_x, dy)?;
-        let vv = (row - 0.5) as f32;
+        let vv = compact_center(row);
         v[py] = vv;
         min_v = min_v.min(vv);
         max_v = max_v.max(vv);

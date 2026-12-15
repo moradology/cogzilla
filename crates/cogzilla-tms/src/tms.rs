@@ -5,10 +5,11 @@
 //! `cellSize` values used by `morecantile` can shift tile footprints at high zoom.
 //! `WGS1984Quad`, `WorldCRS84Quad` and `WorldMercatorWGS84Quad` also use cell sizes
 //! derived from their full extents so matrix metadata agrees with tile bounds.
+//! Use [`TmsDef::matrix`] to keep the owning set with the matrix during geometry operations.
 
 use cogzilla_proj::edge_bounds::EdgeBoundsAcc;
 use cogzilla_proj::{CrsModel, CrsZoomExt, Projection};
-use cogzilla_raster::{Affine2D, LonSpan, TileCoord};
+use cogzilla_raster::{Affine2D, TileCoord, Wgs84Extent};
 
 use crate::{GeoBox, TmsError};
 
@@ -3449,34 +3450,80 @@ pub fn lookup_tms_or_err(id: &str) -> Result<&'static TmsDef, TmsError> {
     lookup_tms(id).ok_or_else(|| TmsError::UnknownTileMatrixSet(id.to_string()))
 }
 
-/// Compute the upper-left corner and spatial span `(origin_x, origin_y, span_x, span_y)` of
-/// tile `(x, y)` in `m` in the TMS's native `(easting/lon, northing/lat)` CRS.
-///
-/// Coalesced columns share the footprint of the first column in their group.
-/// Returns `None` if `(x, y)` lies outside `0..m.matrix_width × 0..m.matrix_height`.
-#[inline]
-pub fn tile_origin_span(m: &TileMatrixDef, x: u32, y: u32) -> Option<(f64, f64, f64, f64)> {
-    if (x as u64) >= m.matrix_width || (y as u64) >= m.matrix_height {
-        return None;
-    }
-    let [span_x, span_y] = m.tile_span();
-    let (_, stride) = m.band_at(y.into());
-    let origin_x = m.origin_x + f64::from(x - x % stride) * span_x;
-    let origin_y = m.origin_y - (y as f64) * span_y;
-    Some((origin_x, origin_y, span_x * f64::from(stride), span_y))
+/// A matrix and the set defining its geometry. Metadata is available through Deref.
+#[derive(Debug, Clone, Copy)]
+pub struct ResolvedMatrix<'a> {
+    tms: &'a TmsDef,
+    definition: &'a TileMatrixDef,
 }
 
-// West-to-east intervals, returned in ascending canonical longitude order.
-fn longitude_spans(w: f64, e: f64) -> [Option<(f64, f64)>; 2] {
-    let Some(span) = LonSpan::from_west_east(w, e) else {
-        return [None, None];
-    };
-    // A point supplied as +180 belongs to the last tile column.
-    if span.width() == 0.0 && w % 360.0 == 180.0 {
-        return [Some((180.0, 180.0)), None];
+impl std::ops::Deref for ResolvedMatrix<'_> {
+    type Target = TileMatrixDef;
+    fn deref(&self) -> &Self::Target {
+        self.definition
     }
-    let mut parts = span.parts();
-    [parts.next(), parts.next()]
+}
+
+impl<'a> ResolvedMatrix<'a> {
+    pub fn tms(self) -> &'a TmsDef {
+        self.tms
+    }
+    pub fn definition(self) -> &'a TileMatrixDef {
+        self.definition
+    }
+
+    /// Nominal span, before row-specific column coalescence.
+    pub fn tile_span(self) -> [f64; 2] {
+        self.tms.matrix_tile_span(self.definition)
+    }
+
+    /// Upper left corner and size in native CRS units, including coalescence.
+    pub fn tile_origin_span(self, x: u32, y: u32) -> Option<(f64, f64, f64, f64)> {
+        if u64::from(x) >= self.matrix_width || u64::from(y) >= self.matrix_height {
+            return None;
+        }
+        let [sx, sy] = self.tile_span();
+        let (_, stride) = self.band_at(y.into());
+        let left = self.origin_x + f64::from(x - x % stride) * sx;
+        let top = self.origin_y - f64::from(y) * sy;
+        Some((left, top, sx * f64::from(stride), sy))
+    }
+
+    pub fn tile_bounds(self, x: u32, y: u32) -> Option<[f64; 4]> {
+        self.buffered_tile_bounds(x, y, 0.0, self.tile_width)
+    }
+
+    pub fn buffered_tile_bounds(
+        self,
+        x: u32,
+        y: u32,
+        buffer: f32,
+        tile_size: u32,
+    ) -> Option<[f64; 4]> {
+        // A negative buffer of half the tile or more would collapse or invert the bounds.
+        if tile_size == 0 || !buffer.is_finite() || 2.0 * f64::from(buffer) <= -f64::from(tile_size)
+        {
+            return None;
+        }
+        let (tile_min_x, tile_max_y, span_x, span_y) = self.tile_origin_span(x, y)?;
+        let pad_x = span_x * (buffer as f64 / tile_size as f64);
+        let pad_y = span_y * (buffer as f64 / tile_size as f64);
+        let min_x = tile_min_x - pad_x;
+        let max_x = min_x + span_x + 2.0 * pad_x;
+        let max_y = tile_max_y + pad_y;
+        let min_y = max_y - span_y - 2.0 * pad_y;
+        Some([min_x, min_y, max_x, max_y])
+    }
+
+    pub fn tile_limits_for_wgs84_bounds(self, bounds: [f64; 4]) -> (u64, u64, u64, u64) {
+        self.tms
+            .tile_limits_for_wgs84_bounds(self.definition, bounds)
+    }
+}
+
+/// Compute a tile origin and size on a resolved matrix.
+pub fn tile_origin_span(m: ResolvedMatrix<'_>, x: u32, y: u32) -> Option<(f64, f64, f64, f64)> {
+    m.tile_origin_span(x, y)
 }
 
 fn latitude_limit(crs: &CrsModel) -> f64 {
@@ -3839,7 +3886,7 @@ impl TmsDef {
     pub(crate) fn matrix_tile_span(&self, m: &TileMatrixDef) -> [f64; 2] {
         if m.matrix_width > 0 && m.matrix_height > 0 {
             match self.id {
-                "WorldCRS84Quad" | "WGS1984Quad" | "CDB1GlobalGrid" => {
+                "WorldCRS84Quad" | "WGS1984Quad" | "CDB1GlobalGrid" | "GNOSISGlobalGrid" => {
                     return [
                         360.0 / m.matrix_width as f64,
                         180.0 / m.matrix_height as f64,
@@ -3855,22 +3902,6 @@ impl TmsDef {
             }
         }
         m.tile_span()
-    }
-
-    pub(crate) fn tile_origin_span_for_matrix(
-        &self,
-        m: &TileMatrixDef,
-        x: u32,
-        y: u32,
-    ) -> Option<(f64, f64, f64, f64)> {
-        if (x as u64) >= m.matrix_width || (y as u64) >= m.matrix_height {
-            return None;
-        }
-        let [span_x, span_y] = self.matrix_tile_span(m);
-        let (_, stride) = m.band_at(y.into());
-        let origin_x = m.origin_x + f64::from(x - x % stride) * span_x;
-        let origin_y = m.origin_y - (y as f64) * span_y;
-        Some((origin_x, origin_y, span_x * f64::from(stride), span_y))
     }
 
     fn coverage(
@@ -3936,8 +3967,12 @@ impl TmsDef {
             (w_in, e_in - 360.0)
         };
         let point = w == e && s == n;
-        longitude_spans(w_in, e_in).map(|span| {
-            let (west, east) = span?;
+        let Some(extent) = Wgs84Extent::from_bounds([w_in, s_in, e_in, n_in]) else {
+            return [None, None];
+        };
+        let mut parts = extent.segments().into_iter();
+        [parts.next(), parts.next()].map(|span| {
+            let [west, east] = span?;
             let [left, bottom, right, top] = if point {
                 let (x, y) = crs.from_lonlat_deg(west, s);
                 if !x.is_finite() || !y.is_finite() {
@@ -4023,7 +4058,14 @@ impl TmsDef {
     /// Look up a tile matrix by integer zoom level in O(1) time without allocation for `z <= 32`,
     /// falling back to a zero-allocation scan for higher zoom levels.
     #[inline]
-    pub fn matrix(&self, z: u8) -> Option<&'static TileMatrixDef> {
+    pub fn matrix(&self, z: u8) -> Option<ResolvedMatrix<'_>> {
+        Some(ResolvedMatrix {
+            tms: self,
+            definition: self.matrix_definition(z)?,
+        })
+    }
+
+    fn matrix_definition(&self, z: u8) -> Option<&'static TileMatrixDef> {
         if let Some(&slot) = self.zoom_index.get(z as usize) {
             return slot.and_then(|idx| self.matrices.get(idx));
         }
@@ -4034,11 +4076,19 @@ impl TmsDef {
 
     /// Look up a tile matrix by its OGC string identifier (including negative IDs such as `"-10"`).
     #[inline]
-    pub fn matrix_by_id(&self, id: &str) -> Option<&'static TileMatrixDef> {
+    pub fn matrix_by_id(&self, id: &str) -> Option<ResolvedMatrix<'_>> {
         if let Some(z) = parse_ascii_u8(id) {
             return self.matrix(z);
         }
-        self.matrices.iter().find(|m| m.id == id)
+        self.resolved_matrices().find(|m| m.id == id)
+    }
+
+    /// All matrices in published order, including nonnumeric IDs.
+    pub fn resolved_matrices(&self) -> impl Iterator<Item = ResolvedMatrix<'_>> {
+        self.matrices.iter().map(|definition| ResolvedMatrix {
+            tms: self,
+            definition,
+        })
     }
 
     /// Return `[minx, miny, maxx, maxy]` in the TMS's native CRS, expanded by `buffer` pixels on
@@ -4054,8 +4104,8 @@ impl TmsDef {
         buffer: f32,
         tile_size: u32,
     ) -> Option<[f64; 4]> {
-        let m = self.matrix(z)?;
-        self.tile_bounds_for_matrix(m, x, y, buffer, tile_size)
+        self.matrix(z)?
+            .buffered_tile_bounds(x, y, buffer, tile_size)
     }
 
     /// Return `[minx, miny, maxx, maxy]` for tile `(x, y)` in matrix `m`, expanded by `buffer`
@@ -4074,19 +4124,11 @@ impl TmsDef {
         buffer: f32,
         tile_size: u32,
     ) -> Option<[f64; 4]> {
-        // A negative buffer of half the tile or more would collapse or invert the bounds.
-        if tile_size == 0 || !buffer.is_finite() || 2.0 * f64::from(buffer) <= -f64::from(tile_size)
-        {
-            return None;
+        ResolvedMatrix {
+            tms: self,
+            definition: m,
         }
-        let (tile_min_x, tile_max_y, span_x, span_y) = self.tile_origin_span_for_matrix(m, x, y)?;
-        let pad_x = span_x * (buffer as f64 / tile_size as f64);
-        let pad_y = span_y * (buffer as f64 / tile_size as f64);
-        let min_x = tile_min_x - pad_x;
-        let max_x = min_x + span_x + 2.0 * pad_x;
-        let max_y = tile_max_y + pad_y;
-        let min_y = max_y - span_y - 2.0 * pad_y;
-        Some([min_x, min_y, max_x, max_y])
+        .buffered_tile_bounds(x, y, buffer, tile_size)
     }
 
     /// Map WGS84 `(lon, lat)` in degrees to the tile `(x, y)` containing it at zoom `z`.
@@ -4107,7 +4149,7 @@ impl TmsDef {
             return None;
         }
         let crs = self.crs_model().ok()?;
-        let (col, _, row, _) = self.coverage(m, &crs, [lon, lat, lon, lat], false)[0]?;
+        let (col, _, row, _) = self.coverage(&m, &crs, [lon, lat, lon, lat], false)[0]?;
         let row = u32::try_from(row).ok()?;
         let (_, stride) = m.band_at(row.into());
         let stride = u64::from(stride);
@@ -4160,7 +4202,7 @@ impl TmsDef {
             return None;
         }
         let crs = self.crs_model().ok()?;
-        let pieces = self.coverage(m, &crs, wgs84_bounds, false);
+        let pieces = self.coverage(&m, &crs, wgs84_bounds, false);
         let mut pieces = pieces.into_iter().flatten();
         let Some((mut c0, mut c1, mut r0, mut r1)) = pieces.next() else {
             return Some(TileRangeIter::empty());
@@ -4182,7 +4224,7 @@ impl TmsDef {
             }
         }
         Some(TileRangeIter::from_spans(
-            m,
+            &m,
             (c0.try_into().ok()?, c1.try_into().ok()?),
             second,
             r0.try_into().ok()?,

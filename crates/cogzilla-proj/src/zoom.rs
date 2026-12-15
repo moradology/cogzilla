@@ -315,6 +315,34 @@ enum ZoomTms {
     WorldCrs84,
 }
 
+/// Angular sampling intervals along the two geographic axes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LonDegreesPerPixel(pub f64);
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LatDegreesPerPixel(pub f64);
+
+/// Local Web Mercator sampling intervals in metres per pixel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MercatorResolution {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl MercatorResolution {
+    pub fn from_degrees(
+        lon: LonDegreesPerPixel,
+        lat: LatDegreesPerPixel,
+        latitude_deg: f64,
+    ) -> Self {
+        let equatorial = ORIGIN_SHIFT / 180.0;
+        let cos_lat = latitude_deg.to_radians().cos().max(0.05);
+        Self {
+            x: lon.0.abs() * equatorial,
+            y: lat.0.abs() * (equatorial / cos_lat),
+        }
+    }
+}
+
 /// TiTiler-compatible TMS zoom-range estimation for [`RpcModel`].
 pub trait RpcZoomExt {
     /// Estimate TiTiler-compatible `(minzoom, maxzoom)` in `WebMercatorQuad` for this RPC dataset.
@@ -351,9 +379,12 @@ impl RpcZoomExt for RpcModel {
                                 .to_array();
                             ((e - w) / wf, (n - s) / hf)
                         });
-                    let lat_rad = self.coeffs().lat_off.clamp(-85.0, 85.0).to_radians();
-                    let meters_per_deg = (ORIGIN_SHIFT / 180.0) / lat_rad.cos().max(0.05);
-                    let res = (rx_deg.max(ry_deg) * meters_per_deg).max(1e-3);
+                    let MercatorResolution { x, y } = MercatorResolution::from_degrees(
+                        LonDegreesPerPixel(rx_deg),
+                        LatDegreesPerPixel(ry_deg),
+                        self.coeffs().lat_off,
+                    );
+                    let res = x.max(y).max(1e-3);
                     (res, wf, hf)
                 });
 

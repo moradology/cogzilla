@@ -48,7 +48,9 @@ mod viewshed;
 mod widened;
 mod wind_glyph;
 
-pub use stencil::{checked_bilinear, checked_cubic};
+pub use stencil::{
+    checked_bilinear, checked_bilinear_on_axis, checked_cubic, checked_cubic_on_axis,
+};
 pub use support::footprint_cells;
 
 pub use self::array::{
@@ -1277,7 +1279,7 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
     if mode.is_footprint() {
         return sample_footprint_exact_impl::<T>(
             src,
-            support::footprint_axis(u.to_f64(), scale_x, src.ifd_w()),
+            support::horizontal_footprint(src, u.to_f64(), scale_x),
             support::footprint_axis(v.to_f64(), scale_y, src.ifd_h()),
             mode,
         );
@@ -1308,7 +1310,7 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
                 }
                 for i in 0..4 {
                     let rx = x0 + (i as i32) - 1;
-                    if rx < 0 || rx >= w_lim {
+                    if !src.periodic_x() && (rx < 0 || rx >= w_lim) {
                         continue;
                     }
                     let w = wx[i] * wyj;
@@ -1388,7 +1390,7 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
                 let ydiff = T::from_f64(ry as f64) - v;
                 for dx in -1..=1 {
                     let rx = cx + dx;
-                    if rx < 0 || rx >= w_lim {
+                    if !src.periodic_x() && (rx < 0 || rx >= w_lim) {
                         continue;
                     }
                     let xdiff = T::from_f64(rx as f64) - u;
@@ -1647,15 +1649,23 @@ impl ResampleFloat for f64 {
     }
     #[inline(always)]
     fn sample_bilinear_point(src: &BandSource<'_>, u: Self, v: Self) -> Self {
-        checked_bilinear(u, v, (src.ifd_w().into(), src.ifd_h().into()), |x, y| {
-            src.sample_f64_checked(x as i32, y as i32)
-        })
+        checked_bilinear_on_axis(
+            u,
+            v,
+            (src.ifd_w().into(), src.ifd_h().into()),
+            src.x_topology(),
+            |x, y| src.sample_f64_checked(x as i32, y as i32),
+        )
     }
     #[inline(always)]
     fn sample_cubic_point(src: &BandSource<'_>, u: Self, v: Self) -> Self {
-        checked_cubic(u, v, (src.ifd_w().into(), src.ifd_h().into()), |x, y| {
-            src.sample_f64_checked(x as i32, y as i32)
-        })
+        checked_cubic_on_axis(
+            u,
+            v,
+            (src.ifd_w().into(), src.ifd_h().into()),
+            src.x_topology(),
+            |x, y| src.sample_f64_checked(x as i32, y as i32),
+        )
     }
     #[inline(always)]
     fn cubic_spline_weights(t: Self) -> [Self; 4] {

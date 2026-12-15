@@ -132,7 +132,7 @@ fn encode_uncompressed_directory_rejects_unsorted_and_offset_overflow() {
 }
 
 #[test]
-fn directory_rejects_zero_stored_length_for_tiles_and_leaves() {
+fn only_tile_runs_may_be_empty_on_read() {
     for run_length in [0, 1] {
         let entry = DirEntry {
             tile_id: 0,
@@ -145,6 +145,10 @@ fn directory_rejects_zero_stored_length_for_tiles_and_leaves() {
             Err(PmTilesError::InvalidDirectory(_))
         ));
         let raw = [1, 0, run_length as u8, 0, 1];
+        if run_length > 0 {
+            assert_eq!(parse_uncompressed_directory(&raw).unwrap(), [entry]);
+            continue;
+        }
         assert!(matches!(
             parse_uncompressed_directory(&raw),
             Err(PmTilesError::InvalidDirectory(_))
@@ -594,4 +598,37 @@ fn find_tile_and_find_tile_async_cover_hits_misses_errors_and_leaf_depth() {
     });
     assert!(matches!(cycle_err, Err(PmTilesError::InvalidDirectory(_))));
     assert_eq!(hops, MAX_LEAF_DEPTH + 1);
+}
+
+#[test]
+fn empty_root_and_sparse_tile_runs_are_missing() {
+    let mut header = test_header();
+    header.addressed_tiles_count = 0;
+    header.tile_entries_count = 0;
+    header.tile_contents_count = 0;
+    header.root_dir_bytes = 1;
+    assert_eq!(
+        header
+            .find_tile(TileCoord::new(0, 0, 0), |_| Ok([0]))
+            .unwrap(),
+        None
+    );
+    // Three contiguous runs, IDs 0,1,2 with the middle payload empty.
+    let entries =
+        parse_directory(&[3, 0, 1, 1, 1, 1, 1, 4, 0, 7, 1, 0, 0], Compression::None).unwrap();
+    assert_eq!(
+        lookup_entry(&entries, 0),
+        DirLookup::Tile {
+            offset: 0,
+            length: 4
+        }
+    );
+    assert_eq!(lookup_entry(&entries, 1), DirLookup::Missing);
+    assert_eq!(
+        lookup_entry(&entries, 2),
+        DirLookup::Tile {
+            offset: 4,
+            length: 7
+        }
+    );
 }

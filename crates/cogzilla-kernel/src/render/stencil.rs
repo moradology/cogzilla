@@ -10,6 +10,7 @@ pub(super) struct BandStencil {
     fx: f32,
     fy: f32,
     dims: (u32, u32),
+    periodic_x: bool,
 }
 
 impl BandStencil {
@@ -25,6 +26,7 @@ impl BandStencil {
             y,
             fx,
             fy,
+            periodic_x: src.periodic_x(),
             dims: (src.ifd_w().max(0) as u32, src.ifd_h().max(0) as u32),
         })
     }
@@ -33,7 +35,7 @@ impl BandStencil {
     fn in_bounds(&self, x: i32, y: i32) -> bool {
         // Since `self.dims <= (i32::MAX as u32, i32::MAX as u32)`, both negative coordinates and
         // `i32::MAX` wrapping additions cast to `>= 0x8000_0000 > self.dims` in one unsigned check.
-        (x as u32) < self.dims.0 && (y as u32) < self.dims.1
+        (self.periodic_x || (x as u32) < self.dims.0) && (y as u32) < self.dims.1
     }
 
     #[inline]
@@ -102,11 +104,17 @@ struct PointStencil<T> {
     fx: T,
     fy: T,
     dims: (i64, i64),
+    topology: cogzilla_raster::AxisTopology,
 }
 
 impl PointStencil<f64> {
     #[inline]
-    fn new(u: f64, v: f64, dims: (i64, i64)) -> Option<Self> {
+    fn new(
+        u: f64,
+        v: f64,
+        dims: (i64, i64),
+        topology: cogzilla_raster::AxisTopology,
+    ) -> Option<Self> {
         if u >= i64::MAX as f64
             || v >= i64::MAX as f64
             || !(-0.5..=dims.0 as f64 - 0.5).contains(&u)
@@ -121,6 +129,7 @@ impl PointStencil<f64> {
             fx: u - x,
             fy: v - y,
             dims,
+            topology,
         })
     }
 }
@@ -139,7 +148,10 @@ impl<T: ResampleFloat> PointStencil<T> {
         let mut total = T::ZERO;
         for (dy, wy) in [one - self.fy, self.fy].into_iter().enumerate() {
             for (dx, wx) in [one - self.fx, self.fx].into_iter().enumerate() {
-                let (x, y) = (self.x + dx as i64, self.y + dy as i64);
+                let (x, y) = (
+                    self.topology.resolve_index(self.x + dx as i64),
+                    self.y + dy as i64,
+                );
                 let weight = wx * wy;
                 if weight != T::ZERO && self.in_bounds(x, y) {
                     total += weight;
@@ -175,7 +187,10 @@ impl<T: ResampleFloat> PointStencil<T> {
                 if wx == T::ZERO {
                     continue;
                 }
-                let (x, y) = (self.x + dx as i64 - 1, self.y + dy as i64 - 1);
+                let (x, y) = (
+                    self.topology.resolve_index(self.x + dx as i64 - 1),
+                    self.y + dy as i64 - 1,
+                );
                 if !self.in_bounds(x, y) {
                     return self.bilinear(read);
                 }
@@ -193,11 +208,35 @@ impl<T: ResampleFloat> PointStencil<T> {
 /// Bilinear interpolation at a pixel-center coordinate. Requires half the in-raster weight to be valid.
 #[inline]
 pub fn checked_bilinear(u: f64, v: f64, dims: (i64, i64), read: impl Fn(i64, i64) -> f64) -> f64 {
-    PointStencil::new(u, v, dims).map_or(f64::NAN, |p| p.bilinear(read))
+    checked_bilinear_on_axis(u, v, dims, cogzilla_raster::AxisTopology::Bounded, read)
+}
+
+/// Checked bilinear interpolation with explicit horizontal connectivity.
+#[inline]
+pub fn checked_bilinear_on_axis(
+    u: f64,
+    v: f64,
+    dims: (i64, i64),
+    topology: cogzilla_raster::AxisTopology,
+    read: impl Fn(i64, i64) -> f64,
+) -> f64 {
+    PointStencil::new(u, v, dims, topology).map_or(f64::NAN, |p| p.bilinear(read))
 }
 
 /// Catmull–Rom interpolation with bilinear fallback when a contributing tap is missing.
 #[inline]
 pub fn checked_cubic(u: f64, v: f64, dims: (i64, i64), read: impl Fn(i64, i64) -> f64) -> f64 {
-    PointStencil::new(u, v, dims).map_or(f64::NAN, |p| p.cubic(read))
+    checked_cubic_on_axis(u, v, dims, cogzilla_raster::AxisTopology::Bounded, read)
+}
+
+/// Checked cubic interpolation with explicit horizontal connectivity.
+#[inline]
+pub fn checked_cubic_on_axis(
+    u: f64,
+    v: f64,
+    dims: (i64, i64),
+    topology: cogzilla_raster::AxisTopology,
+    read: impl Fn(i64, i64) -> f64,
+) -> f64 {
+    PointStencil::new(u, v, dims, topology).map_or(f64::NAN, |p| p.cubic(read))
 }

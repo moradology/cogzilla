@@ -64,7 +64,7 @@ fn footprint_cells(
     sy: f64,
 ) -> impl Iterator<Item = (i32, i32, f64)> + use<> {
     super::NativeFootprint {
-        x: super::support::footprint_axis(u, sx, src.ifd_w()),
+        x: super::support::horizontal_footprint(src, u, sx),
         y: super::support::footprint_axis(v, sy, src.ifd_h()),
     }
     .weighted_cells()
@@ -197,7 +197,7 @@ impl PairAcc {
 
 #[inline(always)]
 fn in_raster(src: &BandSource<'_>, x: i32, y: i32) -> bool {
-    (0..src.ifd_w()).contains(&x) && (0..src.ifd_h()).contains(&y)
+    (src.periodic_x() || (0..src.ifd_w()).contains(&x)) && (0..src.ifd_h()).contains(&y)
 }
 
 /// `(re, im)` twin of the scalar `f64` bilinear stencil: at least half the in-raster weight must
@@ -340,7 +340,12 @@ fn pair_widened(
             .map(|(_, &w)| w)
             .sum()
     };
-    let in_wtot = in_axis(x0, wx, src.ifd_w()) * in_axis(y0, wy, src.ifd_h());
+    let in_wx = if src.periodic_x() {
+        wx.iter().sum()
+    } else {
+        in_axis(x0, wx, src.ifd_w())
+    };
+    let in_wtot = in_wx * in_axis(y0, wy, src.ifd_h());
     let mut acc = PairAcc::default();
     for (j, &wyj) in wy.iter().enumerate() {
         let y = y0 + j as i32;

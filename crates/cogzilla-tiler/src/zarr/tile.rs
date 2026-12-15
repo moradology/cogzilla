@@ -80,8 +80,10 @@ pub(crate) async fn render_zarr_tile_with_ctx<Z: ZarrStore>(
             || opts.colormap_explicit
             || spec.custom_cmap.is_some()
             || spec.color_formula.is_some());
-    let needs_general = (matches!(geo.grid, cogzilla_zarr::ZarrGrid::Rectilinear1D(_))
-        && opts.resample.is_footprint())
+    // The fast CoordPlan and GPU paths assume bounded horizontal stencils.
+    let needs_general = geo.x_topology().unique_samples().is_some()
+        || (matches!(geo.grid, cogzilla_zarr::ZarrGrid::Rectilinear1D(_))
+            && opts.resample.is_footprint())
         || spec.alg.is_some()
         || spec.expr.is_some()
         || spec.color_formula.is_some()

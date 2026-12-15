@@ -25,10 +25,10 @@ fn tile_limits_handle_antimeridian_bounds() {
     let tms = lookup_tms("WorldCRS84Quad").unwrap();
     let m1 = tms.matrix(1).unwrap();
     // RFC 7946 w > e crossing antimeridian
-    let (c0, c1, _, _) = tms.tile_limits_for_wgs84_bounds(m1, [170.0, -10.0, -170.0, 10.0]);
+    let (c0, c1, _, _) = m1.tile_limits_for_wgs84_bounds([170.0, -10.0, -170.0, 10.0]);
     assert_eq!((c0, c1), (0, m1.matrix_width - 1));
     // Unwrapped e > 180 crossing antimeridian
-    let (c0b, c1b, _, _) = tms.tile_limits_for_wgs84_bounds(m1, [170.0, -20.0, 190.0, 0.0]);
+    let (c0b, c1b, _, _) = m1.tile_limits_for_wgs84_bounds([170.0, -20.0, 190.0, 0.0]);
     assert_eq!((c0b, c1b), (0, m1.matrix_width - 1));
 }
 
@@ -137,7 +137,7 @@ fn tile_origin_span_computes_unbuffered_bounds_and_rejects_oob() {
     let wm = lookup_tms("WebMercatorQuad").unwrap();
     let m4 = wm.matrix(4).unwrap();
     let (ox, oy, sx, sy) = tile_origin_span(m4, 3, 5).unwrap();
-    let [min_x, min_y, max_x, max_y] = wm.tile_bounds_for_matrix(m4, 3, 5, 0.0, 256).unwrap();
+    let [min_x, min_y, max_x, max_y] = wm.tile_bounds_for_matrix(&m4, 3, 5, 0.0, 256).unwrap();
     assert!((ox - min_x).abs() < 1e-9);
     assert!((oy - max_y).abs() < 1e-9);
     assert!(((ox + sx) - max_x).abs() < 1e-9);
@@ -522,7 +522,12 @@ fn half_open_coverage_distinguishes_exact_boundary_from_small_positive_overlap()
 #[test]
 fn tile_origin_span_matches_bounds_at_every_builtin_level() {
     fn check(tms: &TmsDef, m: &TileMatrixDef, x: u32, y: u32) {
-        let (left, top, width, height) = tile_origin_span(m, x, y).unwrap();
+        let resolved = tms.matrix_by_id(m.id).unwrap();
+        let (left, top, width, height) = tile_origin_span(resolved, x, y).unwrap();
+        assert_eq!(
+            resolved.tile_bounds(x, y),
+            Some([left, top - height, left + width, top])
+        );
         let bounds = match m.id.parse::<u8>() {
             Ok(z) => tms.tile_bounds(z, x, y, 0.0, m.tile_width),
             // CDB1 also defines negative matrix IDs.
@@ -542,7 +547,7 @@ fn tile_origin_span_matches_bounds_at_every_builtin_level() {
         ("GNOSISGlobalGrid", 22, 1_070_529, 6_204_171),
     ] {
         let tms = lookup_tms(id).unwrap();
-        check(tms, tms.matrix(z).unwrap(), x, y);
+        check(tms, &tms.matrix(z).unwrap(), x, y);
     }
 
     for tms in ALL_TMS {

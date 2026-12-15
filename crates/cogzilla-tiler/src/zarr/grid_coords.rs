@@ -6,7 +6,7 @@ use cogzilla_kernel::{
     sample_f64_scaled, sample_general_scaled,
 };
 use cogzilla_proj::CrsModel;
-use cogzilla_raster::SampleType;
+use cogzilla_raster::{AxisTopology, SampleType};
 use cogzilla_zarr::{ZarrExactInt64Window, ZarrGeo};
 
 use super::grid::{ZarrRectUvParams, plan_zarr_rect_uv};
@@ -35,7 +35,14 @@ fn usable_or(s: f32, fallback: f32) -> f32 {
 /// Compute per-pixel source-coordinate step along a 1D separable axis (`u_cols` or `v_rows`),
 /// guarding against longitude wrap / branch-cut jumps while remaining exact for uniform,
 /// non-uniform (e.g. Web Mercator latitude), and small-grid downsampling.
-pub(crate) fn axis_steps_1d(coords: &[f32], len: usize, src_dim: u32, fallback: f32) -> Vec<f32> {
+pub(crate) fn axis_steps_1d(
+    coords: &[f32],
+    len: usize,
+    src_dim: u32,
+    fallback: f32,
+    topology: AxisTopology,
+) -> Vec<f32> {
+    let distance = |a: f32, b: f32| topology.local_delta(a.into(), b.into()).abs() as f32;
     let n = len.min(coords.len());
     let fb = usable_or(fallback, 1.0);
     let mut steps = vec![fb; len];
@@ -45,8 +52,8 @@ pub(crate) fn axis_steps_1d(coords: &[f32], len: usize, src_dim: u32, fallback: 
         if !c.is_finite() {
             continue;
         }
-        let d_prev = (i > 0 && coords[i - 1].is_finite()).then(|| (c - coords[i - 1]).abs());
-        let d_next = (i + 1 < n && coords[i + 1].is_finite()).then(|| (coords[i + 1] - c).abs());
+        let d_prev = (i > 0 && coords[i - 1].is_finite()).then(|| distance(coords[i - 1], c));
+        let d_next = (i + 1 < n && coords[i + 1].is_finite()).then(|| distance(c, coords[i + 1]));
         steps[i] = match (
             d_prev.filter(|&d| usable_step(d)),
             d_next.filter(|&d| usable_step(d)),
@@ -62,7 +69,7 @@ pub(crate) fn axis_steps_1d(coords: &[f32], len: usize, src_dim: u32, fallback: 
             }
             (Some(dp), None) => {
                 if i >= 2 && coords[i - 2].is_finite() {
-                    let dp2 = (coords[i - 1] - coords[i - 2]).abs();
+                    let dp2 = distance(coords[i - 2], coords[i - 1]);
                     if usable_step(dp2) && dp > 4.0 * dp2 && dp > jump_thresh {
                         dp2
                     } else {
@@ -74,7 +81,7 @@ pub(crate) fn axis_steps_1d(coords: &[f32], len: usize, src_dim: u32, fallback: 
             }
             (None, Some(dn)) => {
                 if i + 2 < n && coords[i + 2].is_finite() {
-                    let dn2 = (coords[i + 2] - coords[i + 1]).abs();
+                    let dn2 = distance(coords[i + 1], coords[i + 2]);
                     if usable_step(dn2) && dn > 4.0 * dn2 && dn > jump_thresh {
                         dn2
                     } else {
@@ -91,8 +98,14 @@ pub(crate) fn axis_steps_1d(coords: &[f32], len: usize, src_dim: u32, fallback: 
 }
 
 #[inline]
-pub(super) fn max_axis_step(coords: &[f32], len: usize, src_dim: u32, fallback: f32) -> f32 {
-    axis_steps_1d(coords, len, src_dim, fallback)
+pub(super) fn max_axis_step(
+    coords: &[f32],
+    len: usize,
+    src_dim: u32,
+    fallback: f32,
+    topology: AxisTopology,
+) -> f32 {
+    axis_steps_1d(coords, len, src_dim, fallback, topology)
         .into_iter()
         .filter(|s| s.is_finite())
         .fold(1.0, f32::max)
@@ -106,13 +119,15 @@ fn diff_2d_axis(
     next: Option<(f32, f32)>,
     jump_x: f32,
     jump_y: f32,
+    topology: AxisTopology,
 ) -> Option<(f32, f32)> {
+    let du = |a: f32, b: f32| topology.local_delta(a.into(), b.into()) as f32;
     let p_ok = prev.filter(|&(pu, pv)| pu.is_finite() && pv.is_finite());
     let n_ok = next.filter(|&(nu, nv)| nu.is_finite() && nv.is_finite());
     match (p_ok, n_ok) {
         (Some((pu, pv)), Some((nu, nv))) => {
-            let dp = (u - pu, v - pv);
-            let dn = (nu - u, nv - v);
+            let dp = (du(pu, u), v - pv);
+            let dn = (du(u, nu), nv - v);
             let mp = dp.0.hypot(dp.1);
             let mn = dn.0.hypot(dn.1);
             let p_jump = (dp.0.abs() > jump_x || dp.1.abs() > jump_y) && mp > 4.0 * mn && mn > 1e-4;
@@ -125,8 +140,8 @@ fn diff_2d_axis(
                 Some((0.5 * (dp.0 + dn.0), 0.5 * (dp.1 + dn.1)))
             }
         }
-        (Some((pu, pv)), None) => Some((u - pu, v - pv)),
-        (None, Some((nu, nv))) => Some((nu - u, nv - v)),
+        (Some((pu, pv)), None) => Some((du(pu, u), v - pv)),
+        (None, Some((nu, nv))) => Some((du(u, nu), nv - v)),
         (None, None) => None,
     }
 }
@@ -144,6 +159,7 @@ pub(crate) fn exact2d_pixel_scale(
     src_w: u32,
     src_h: u32,
     fallback: (f32, f32),
+    topology: AxisTopology,
 ) -> (f32, f32) {
     let i = py * grid_w + px;
     let u = u_map[i];
@@ -156,8 +172,8 @@ pub(crate) fn exact2d_pixel_scale(
     let prev_y = (py > 0).then(|| (u_map[i - grid_w], v_map[i - grid_w]));
     let next_y = (py + 1 < grid_h).then(|| (u_map[i + grid_w], v_map[i + grid_w]));
 
-    let dx_opt = diff_2d_axis(u, v, prev_x, next_x, jump_x, jump_y);
-    let dy_opt = diff_2d_axis(u, v, prev_y, next_y, jump_x, jump_y);
+    let dx_opt = diff_2d_axis(u, v, prev_x, next_x, jump_x, jump_y, topology);
+    let dy_opt = diff_2d_axis(u, v, prev_y, next_y, jump_x, jump_y, topology);
 
     let fb_x = usable_or(fallback.0, 1.0);
     let fb_y = usable_or(fallback.1, 1.0);
@@ -261,15 +277,21 @@ impl ZarrRectCoords {
         &self,
         grid_w: usize,
         grid_h: usize,
-        src_w: u32,
-        src_h: u32,
+        (src_w, src_h): (u32, u32),
+        topology: AxisTopology,
         fallback_scale: (f32, f32),
         mut f: impl FnMut(usize, f32, f32, f32, f32),
     ) {
         match self {
             Self::Separable { u_cols, v_rows } => {
-                let sx_cols = axis_steps_1d(u_cols, grid_w, src_w, fallback_scale.0);
-                let sy_rows = axis_steps_1d(v_rows, grid_h, src_h, fallback_scale.1);
+                let sx_cols = axis_steps_1d(u_cols, grid_w, src_w, fallback_scale.0, topology);
+                let sy_rows = axis_steps_1d(
+                    v_rows,
+                    grid_h,
+                    src_h,
+                    fallback_scale.1,
+                    AxisTopology::Bounded,
+                );
                 for (py, &v) in v_rows.iter().enumerate().take(grid_h) {
                     if !v.is_finite() {
                         continue;
@@ -288,8 +310,14 @@ impl ZarrRectCoords {
                 v_rows,
                 mask_bits,
             } => {
-                let sx_cols = axis_steps_1d(u_cols, grid_w, src_w, fallback_scale.0);
-                let sy_rows = axis_steps_1d(v_rows, grid_h, src_h, fallback_scale.1);
+                let sx_cols = axis_steps_1d(u_cols, grid_w, src_w, fallback_scale.0, topology);
+                let sy_rows = axis_steps_1d(
+                    v_rows,
+                    grid_h,
+                    src_h,
+                    fallback_scale.1,
+                    AxisTopology::Bounded,
+                );
                 for (py, &v) in v_rows.iter().enumerate().take(grid_h) {
                     if !v.is_finite() {
                         continue;
@@ -305,7 +333,7 @@ impl ZarrRectCoords {
                 }
             }
             Self::Exact2D { u_map, v_map } => {
-                let global_fb = if grid_w > 1 && grid_h > 1 {
+                let global_fb = if grid_w > 1 && grid_h > 1 && topology == AxisTopology::Bounded {
                     exact_coord_scale(u_map, v_map, grid_w, grid_h)
                 } else {
                     fallback_scale
@@ -322,7 +350,7 @@ impl ZarrRectCoords {
                         let v = v_map[i];
                         if u.is_finite() && v.is_finite() {
                             let (sx, sy) = exact2d_pixel_scale(
-                                u_map, v_map, grid_w, grid_h, px, py, src_w, src_h, fb,
+                                u_map, v_map, grid_w, grid_h, px, py, src_w, src_h, fb, topology,
                             );
                             f(i, u, v, sx, sy);
                         }
@@ -337,19 +365,25 @@ impl ZarrRectCoords {
         &self,
         grid_w: usize,
         grid_h: usize,
-        src_w: u32,
-        src_h: u32,
+        (src_w, src_h): (u32, u32),
+        topology: AxisTopology,
         fallback_scale: (f32, f32),
     ) -> (f32, f32) {
         match self {
             Self::Separable { u_cols, v_rows } | Self::SeparableMasked { u_cols, v_rows, .. } => (
-                max_axis_step(u_cols, grid_w, src_w, fallback_scale.0),
-                max_axis_step(v_rows, grid_h, src_h, fallback_scale.1),
+                max_axis_step(u_cols, grid_w, src_w, fallback_scale.0, topology),
+                max_axis_step(
+                    v_rows,
+                    grid_h,
+                    src_h,
+                    fallback_scale.1,
+                    AxisTopology::Bounded,
+                ),
             ),
             Self::Exact2D { u_map, v_map } => {
                 let mut max_sx = usable_or(fallback_scale.0, 1.0);
                 let mut max_sy = usable_or(fallback_scale.1, 1.0);
-                if grid_w > 1 && grid_h > 1 {
+                if grid_w > 1 && grid_h > 1 && topology == AxisTopology::Bounded {
                     let (esx, esy) = exact_coord_scale(u_map, v_map, grid_w, grid_h);
                     max_sx = max_sx.max(esx);
                     max_sy = max_sy.max(esy);
@@ -370,6 +404,7 @@ impl ZarrRectCoords {
                                 src_w,
                                 src_h,
                                 fallback_scale,
+                                topology,
                             );
                             if sx.is_finite() {
                                 max_sx = max_sx.max(sx);
@@ -409,8 +444,8 @@ impl ZarrRectCoords {
         self.for_each_uv_scaled(
             grid_w,
             grid_h,
-            src.ifd_w().max(0) as u32,
-            src.ifd_h().max(0) as u32,
+            (src.ifd_w().max(0) as u32, src.ifd_h().max(0) as u32),
+            src.x_topology(),
             fallback_scale,
             |i, u, v, sx, sy| {
                 plane[i] = sample_zarr_scalar(src, u, v, sx, sy, mode, complex_mode);
@@ -469,8 +504,8 @@ impl ZarrRectCoords {
         self.for_each_uv_scaled(
             grid_w,
             grid_h,
-            src.ifd_w().max(0) as u32,
-            src.ifd_h().max(0) as u32,
+            (src.ifd_w().max(0) as u32, src.ifd_h().max(0) as u32),
+            src.x_topology(),
             fallback_scale,
             |i, u, v, sx, sy| {
                 plane[i] = sample_f64_scaled(src, u as f64, v as f64, sx as f64, sy as f64, mode);
@@ -769,6 +804,9 @@ pub struct BuiltZarrRectCoords {
     pub wx1: u32,
     pub wy1: u32,
     pub lon_wrap_shift: bool,
+    pub x_topology: AxisTopology,
+    /// When present, skip this interior gap and fetch only the two seam strips.
+    pub(super) skip_columns: Option<std::ops::Range<u32>>,
     pub fallback_scale: (f32, f32),
     pub(super) footprint_sizes: Option<(Vec<f32>, Vec<f32>)>,
 }
@@ -864,18 +902,30 @@ fn estimate_fallback_scale(
         };
         geo.crs_to_pixel(sx, sy)
     };
-    let sx = match (
-        project(cx - 0.5 * step_x, cy),
-        project(cx + 0.5 * step_x, cy),
-    ) {
-        (Some((c0, r0)), Some((c1, r1))) => usable_or((c1 - c0).hypot(r1 - r0) as f32, 1.0),
-        _ => 1.0,
+    let topology = geo.x_topology();
+    let distance = |(c0, r0): (f64, f64), (c1, r1): (f64, f64)| {
+        usable_or(topology.local_delta(c0, c1).hypot(r1 - r0) as f32, 1.)
+    };
+    // Native angular widths retain the winding number even for a full-turn pixel.
+    let sx = if same_geo
+        && let cogzilla_zarr::ZarrGrid::Regular(aff) = &geo.grid
+        && aff.is_axis_aligned()
+    {
+        usable_or((step_x / aff.a).abs() as f32, 1.)
+    } else {
+        match (
+            project(cx - 0.5 * step_x, cy),
+            project(cx + 0.5 * step_x, cy),
+        ) {
+            (Some(a), Some(b)) => distance(a, b),
+            _ => 1.0,
+        }
     };
     let sy = match (
         project(cx, cy + 0.5 * step_y),
         project(cx, cy - 0.5 * step_y),
     ) {
-        (Some((c0, r0)), Some((c1, r1))) => usable_or((c1 - c0).hypot(r1 - r0) as f32, 1.0),
+        (Some(a), Some(b)) => distance(a, b),
         _ => 1.0,
     };
     (sx, sy)
@@ -989,6 +1039,8 @@ fn rectilinear_footprints(
         wx1,
         wy1,
         lon_wrap_shift: p.geo.lon_0_360,
+        x_topology: p.geo.x_topology(),
+        skip_columns: None,
         fallback_scale: (1.0, 1.0),
         footprint_sizes: Some((widths, heights)),
     })
@@ -1048,7 +1100,14 @@ pub(super) fn build_rect_coords(
     } else {
         (1.0, 1.0)
     };
-    let (max_sx, max_sy) = coords.max_scale(grid_w, grid_h, geo.width, geo.height, fallback_scale);
+    let x_topology = geo.x_topology();
+    let (max_sx, max_sy) = coords.max_scale(
+        grid_w,
+        grid_h,
+        (geo.width, geo.height),
+        x_topology,
+        fallback_scale,
+    );
     let (pad_x, pad_y) = zarr_resample_pad(resample, max_sx, max_sy);
     let extra_x = pad_x.saturating_sub(2);
     let extra_y = pad_y.saturating_sub(2);
@@ -1056,6 +1115,43 @@ pub(super) fn build_rect_coords(
     wy0 = wy0.saturating_sub(extra_y);
     wx1 = wx1.saturating_add(extra_x).min(geo.width);
     wy1 = wy1.saturating_add(extra_y).min(geo.height);
+    let mut skip_columns = None;
+    if let Some(n) = x_topology.unique_samples() {
+        let width = n as u32;
+        if wx0 == 0 || wx1 >= width {
+            // A single min/max box would fetch the entire globe at the seam.
+            // Split only when the padded support leaves a real gap in the middle.
+            let us = match &coords {
+                ZarrRectCoords::Separable { u_cols, .. }
+                | ZarrRectCoords::SeparableMasked { u_cols, .. } => u_cols,
+                ZarrRectCoords::Exact2D { u_map, .. } => u_map,
+            };
+            let mut left_end = 0;
+            let mut right_start = width;
+            let pad = if resample == ResampleMode::Nearest {
+                0
+            } else {
+                pad_x
+            };
+            for &u in us.iter().filter(|v| v.is_finite()) {
+                let col = (cogzilla_kernel::nearest_index(u).max(0) as u32).min(width - 1);
+                if col < width / 2 {
+                    left_end = left_end.max(col.saturating_add(1).saturating_add(pad));
+                    right_start = right_start.min(width.saturating_sub(pad.saturating_sub(col)));
+                } else {
+                    right_start = right_start.min(col.saturating_sub(pad));
+                    left_end = left_end.max(pad.saturating_sub(width - 1 - col));
+                }
+            }
+            if left_end > 0 && right_start < width {
+                wx0 = 0;
+                wx1 = width;
+                if left_end < right_start {
+                    skip_columns = Some(left_end..right_start);
+                }
+            }
+        }
+    }
     Ok(Some(BuiltZarrRectCoords {
         coords,
         layout,
@@ -1066,6 +1162,8 @@ pub(super) fn build_rect_coords(
         wx1,
         wy1,
         lon_wrap_shift,
+        x_topology,
+        skip_columns,
         fallback_scale,
         footprint_sizes: None,
     }))

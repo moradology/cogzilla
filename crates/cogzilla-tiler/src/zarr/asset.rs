@@ -483,11 +483,15 @@ pub async fn sample_zarr_plane<S: ByteStore>(
     else {
         return Ok(vec![f32::NAN; n_px]);
     };
-    let (wx0, wy0, wx1, wy1) = (built.wx0, built.wy0, built.wx1, built.wy1);
-
-    let wb = read_asset_window(z, wx0, wy0, wx1, wy1, 16, nodata_override).await?;
+    let variable = z.selected_variable();
+    let ctx = super::ctx::ZarrVarCtx::new(&z.store, &z.caches, &variable);
+    let selection = super::selection::ZarrBandSelection::Single(z.pinned.clone());
+    let wb = ctx
+        .read_grid(&selection, &built, &z.caps, nodata_override, unscale, None)
+        .await
+        .map_err(zarr_err_to_tiler_err)?;
     let refs = wb.block_refs();
-    let src = asset_band_source(&wb, &refs, unscale);
+    let src = wb.source(&refs);
 
     Ok(built.sample_plane_cpu(&src, resample, None))
 }

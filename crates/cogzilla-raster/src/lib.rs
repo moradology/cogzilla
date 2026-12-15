@@ -60,6 +60,11 @@
 //! # Ok::<(), cogzilla_raster::ParseEnumError>(())
 //! ```
 
+mod axis;
+pub use axis::{AxisDirection, AxisTopology, LongitudeAxis};
+mod extent;
+pub use extent::{LatitudeRange, LongitudeSegments, Wgs84Extent};
+
 pub mod coord_scale;
 pub mod datetime;
 pub mod dem;

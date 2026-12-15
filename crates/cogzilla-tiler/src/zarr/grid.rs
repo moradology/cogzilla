@@ -75,14 +75,14 @@ pub(super) fn map_separable_x_val(geo: &ZarrGeo, dst_crs: &CrsModel, dx: f64) ->
         return None;
     }
     let sx = geo.lon_domain().wrap(sx);
-    Some(match &geo.grid {
+    Some(geo.sampling_column(match &geo.grid {
         ZarrGrid::Regular(aff) => {
             let inv = aff.invert()?;
             inv.a * sx + inv.c
         }
         ZarrGrid::Rectilinear1D(rect) => rect.x.coord_to_pixel(sx),
         ZarrGrid::Curvilinear2D(_) => return None,
-    })
+    }))
 }
 
 pub(super) fn map_separable_y_val(
@@ -119,6 +119,19 @@ pub(super) fn map_separable_y_val(
         ZarrGrid::Rectilinear1D(rect) => rect.y.coord_to_pixel(sy),
         ZarrGrid::Curvilinear2D(_) => return None,
     })
+}
+
+/// Preserve the f64 cell decision when compacting a fractional centre. Move
+/// at most one representable step so interpolating kernels retain the fraction.
+pub(super) fn compact_center(edge: f64) -> f32 {
+    let center = edge - 0.5;
+    let narrow = center as f32;
+    let index = cogzilla_raster::nearest_index_f64(center);
+    match cogzilla_kernel::nearest_index(narrow).cmp(&index) {
+        std::cmp::Ordering::Greater => narrow.next_down(),
+        std::cmp::Ordering::Less => narrow.next_up(),
+        std::cmp::Ordering::Equal => narrow,
+    }
 }
 
 /// Parameters for [`plan_zarr_rect_uv`].
@@ -166,10 +179,10 @@ pub fn plan_zarr_rect_uv(
         let mut u_cols = Vec::with_capacity(grid_w);
         let mut v_rows = Vec::with_capacity(grid_h);
         for px in 0..grid_w {
-            u_cols.push(((px as f64 + 0.5) * sx - 0.5) as f32);
+            u_cols.push(compact_center((px as f64 + 0.5) * sx));
         }
         for py in 0..grid_h {
-            v_rows.push(((py as f64 + 0.5) * sy - 0.5) as f32);
+            v_rows.push(compact_center((py as f64 + 0.5) * sy));
         }
         return Some((
             ZarrRectCoords::Separable { u_cols, v_rows },
@@ -204,7 +217,7 @@ pub fn plan_zarr_rect_uv(
             let px_s = px_g as isize - halo as isize;
             let dx = min_x + (px_s as f64 + 0.5) * step_x;
             if let Some(col) = map_separable_x_val(geo, dst_crs, dx) {
-                let uu = (col - 0.5) as f32;
+                let uu = compact_center(col);
                 u_cols[px_g] = uu;
                 if uu >= -1.0 && uu <= fw {
                     if px_g >= halo && px_g < halo + (out_w as usize) {
@@ -219,7 +232,7 @@ pub fn plan_zarr_rect_uv(
             let py_s = py_g as isize - halo as isize;
             let dy = max_y - (py_s as f64 + 0.5) * step_y;
             if let Some(row) = map_separable_y_val(geo, dst_crs, mid_x, dy) {
-                let vv = (row - 0.5) as f32;
+                let vv = compact_center(row);
                 v_rows[py_g] = vv;
                 if vv >= -1.0 && vv <= fh {
                     if py_g >= halo && py_g < halo + (out_h as usize) {
@@ -250,7 +263,7 @@ pub fn plan_zarr_rect_uv(
     }
 
     // Adaptive error-bounded quadtree for Curvilinear2D and non-separable grids when unmasked.
-    if poly_mask.is_none() {
+    if poly_mask.is_none() && geo.x_topology().unique_samples().is_none() {
         let (u_coords, v_coords, min_u, max_u, min_v, max_v, any_in) =
             fill_adaptive_uv_grid(geo, dst_crs, dst_bounds, out_w, out_h, halo);
         if !any_in {
@@ -302,8 +315,8 @@ pub fn plan_zarr_rect_uv(
                 continue;
             };
             if let Some((col, row)) = geo.crs_to_pixel_with_cursor(sx, sy, &mut cursor) {
-                let uu = (col - 0.5) as f32;
-                let vv = (row - 0.5) as f32;
+                let uu = compact_center(col);
+                let vv = compact_center(row);
                 u_coords[row_off + px_g] = uu;
                 v_coords[row_off + px_g] = vv;
                 if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
@@ -399,7 +412,7 @@ impl<'a> ZarrDstProjector<'a> {
         let Some((col, row)) = self.geo.crs_to_pixel(sx, sy) else {
             return (f32::NAN, f32::NAN);
         };
-        ((col - 0.5) as f32, (row - 0.5) as f32)
+        (compact_center(col), compact_center(row))
     }
 }
 

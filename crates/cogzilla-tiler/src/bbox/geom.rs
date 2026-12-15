@@ -165,6 +165,9 @@ pub(crate) fn select_ifd_for_bbox_with_affine<S: CogBlockStore>(
             target_rx,
             target_ry,
         )
+    } else if *dst_crs == crs && !crs.is_geographic() {
+        // Native projected units already describe the target pixel vectors.
+        (primary.index.select_ifd(dlx, dly), dlx, dly)
     } else {
         let to_src_crs = |x: f64, y: f64| -> (f64, f64) {
             match *dst_crs {
@@ -346,13 +349,25 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         None
     };
 
-    let footprint = (!native_preview && rpc_ctx.is_none() && resample.is_footprint())
+    // Compare forward transforms before inverting a large translated affine.
+    // Identity reads can use integer grid coordinates even for rotated grids.
+    let native_identity = dst_crs == crs
+        && rpc_ctx.is_none()
+        && ifd.gcp_poly.is_none()
+        && poly_mask.is_none()
+        && w == ifd.width as usize
+        && h == ifd.height as usize
+        && dst_affine.unwrap_or_else(|| {
+            cogzilla_raster::Affine2D::from_gdal([bbox[0], dlx, 0., bbox[3], 0., -dly])
+        }) == ifd.pixel_to_crs;
+    let direct_grid = native_preview || native_identity;
+    let footprint = (!direct_grid && rpc_ctx.is_none() && resample.is_footprint())
         .then(|| {
             let (dx, dy) = dst_affine.map_or((dlx, dly), |aff| (aff.a, -aff.e));
             crate::geo::PixelFootprint::for_rotated_ifd(ifd, crs, dst_crs, bbox, dx, dy)
         })
         .flatten();
-    let (footprint_sx, footprint_sy) = if native_preview {
+    let (footprint_sx, footprint_sy) = if direct_grid {
         (
             (ifd.width as f64 / w as f64) as f32,
             (ifd.height as f64 / h as f64) as f32,
@@ -405,7 +420,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         }
         narrow
     };
-    let (coord_map, min_u, max_u, min_v, max_v) = if native_preview {
+    let (coord_map, min_u, max_u, min_v, max_v) = if direct_grid {
         let sx = (ifd.width as f64) / (w as f64);
         let sy = (ifd.height as f64) / (h as f64);
         let u_cols: Vec<f32> = (0..w)

@@ -393,7 +393,7 @@ pub(super) fn prepare_engine_zone(
         let (c, r) = if x_span.is_some() {
             geo.crs_to_pixel_unwrapped(sx, sy)?
         } else {
-            geo.crs_to_pixel(sx, sy)?
+            geo.crs_to_pixel_unwrapped(geo.lon_domain().wrap(sx), sy)?
         };
         Some((snap_near_int(c), snap_near_int(r)))
     };
@@ -985,7 +985,7 @@ pub fn densify_ring_lonlat_to_pixel_for_zarr(
         let px = match &c2p {
             Some(inv) => Some(inv.forward(sx, sy)),
             None if use_unwrapped => geo.crs_to_pixel_unwrapped(sx, sy),
-            None => geo.crs_to_pixel(sx, sy),
+            None => geo.crs_to_pixel_unwrapped(geo.lon_domain().wrap(sx), sy),
         };
         let (c, r) = px.unwrap_or((f64::NAN, f64::NAN));
         out.push((snap_near_int(c), snap_near_int(r)));

@@ -2,12 +2,18 @@
 title: Longitude domain wrapping and half-cell antimeridian clamping
 kind: invariant
 crates:
+  - cogzilla-raster
+  - cogzilla-tiler
   - cogzilla-proj
   - cogzilla-catalog
 paths:
+  - crates/cogzilla-raster/src/axis.rs
+  - crates/cogzilla-tiler/src/zarr/grid_coords.rs
   - crates/cogzilla-catalog/src/geoparquet/query.rs
   - crates/cogzilla-proj/src/lib.rs
 enforced_by:
+  - crates/cogzilla-tiler/tests/zarr_reader_tests_1021.rs::greenwich_sampling_3031
+  - crates/cogzilla-tiler/src/zarr/grid_coords/tests.rs::periodic_stencils_and_bounded_longitude_controls
   - crates/cogzilla-catalog/src/geoparquet/query/tests.rs::geographic_pruning_corrects_only_world_edge_roundoff
   - crates/cogzilla-server/tests/mosaic_stac_suite/geoparquet_mosaic_e2e.rs::partitioned_mosaic_full_route_parity_multi_asset_and_cql2_e2e
 ---
@@ -22,6 +28,18 @@ Tile, bbox, point, Zarr, and statistics paths all rely on `LonDomain` (re-export
 2. **Forward and inverse derivations must agree:** `lon_domain` (from `pixel_to_crs`) and `lon_domain_from_crs_to_pixel` (from `crs_to_pixel`) must produce identical `LonDomain` values for the same raster.
 3. **Only geographic and rotated-pole CRSs have a longitude domain:** Projected CRSs must return `LonDomain::NONE`; wrapping projected meter coordinates by `360` is always invalid.
 4. **Wrap only out-of-range longitudes:** On `[0, 360]` or `[-360, 0]` rasters, coordinates already inside the native grid extent (for example `[min_lon, 0)` on a shifted grid) must stay in their native column without wrapping.
+
+## Sampling across Greenwich
+
+`LonDomain` maps a query into native coordinates. `LongitudeAxis` then
+determines which samples are adjacent. A regional grid in a shifted domain
+has bounded edges. A full 0° to 360° grid connects its last unique column
+to its first, in either storage direction. Count a duplicate endpoint only
+once. Keep the half-cell clamp above for grids centred on the antimeridian.
+
+Resolve the nearest cell before reducing coordinate precision. Measure
+local footprints on one continuous branch and fetch the wrapped neighbours
+needed by the interpolation kernel (#3031).
 
 ## GeoParquet partition pruning
 

@@ -354,8 +354,8 @@ pub use cogzilla_rt::{
 pub use cogzilla_tiff::geotiff;
 pub use cogzilla_tiff::{Compression, IfdMeta, Predictor, RpcCoeffs, TiffError};
 pub use cogzilla_tms::{
-    ALL_TMS, GeoBox, TileMatrixDef, TmsDef, TmsError, auto_utm_epsg, get_tms_def_json, lookup_tms,
-    lookup_tms_or_err,
+    ALL_TMS, GeoBox, ResolvedMatrix, TileMatrixDef, TmsDef, TmsError, auto_utm_epsg,
+    get_tms_def_json, lookup_tms, lookup_tms_or_err,
 };
 #[cfg(all(feature = "zarr", feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_zarr::FsStore;

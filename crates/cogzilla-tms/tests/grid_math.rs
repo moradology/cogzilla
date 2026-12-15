@@ -20,7 +20,7 @@ fn cdb_tiles_and_limits_follow_the_row_width() {
         [(180, 9), (186, 9), (184, 10), (188, 10)]
     );
     assert_eq!(
-        cdb.tile_limits_for_wgs84_bounds(cdb.matrix(0).unwrap(), bbox),
+        cdb.matrix(0).unwrap().tile_limits_for_wgs84_bounds(bbox),
         (180, 188, 9, 10)
     );
 
@@ -49,8 +49,7 @@ fn arctic_coverage_and_limits_include_the_eastern_extremum() {
             .unwrap()
             .any(|t| t == (2186, 2048))
     );
-    let (left, right, top, bottom) =
-        tms.tile_limits_for_wgs84_bounds(tms.matrix(12).unwrap(), bbox);
+    let (left, right, top, bottom) = tms.matrix(12).unwrap().tile_limits_for_wgs84_bounds(bbox);
     assert_eq!(right, 2186);
     assert_eq!(
         tms.tiles_covering_wgs84([10., -90., 11., -88.], 12)
@@ -66,7 +65,7 @@ fn laea_limits_include_the_curved_southern_edge() {
     let tms = TmsDef::by_id("EuropeanETRS89_LAEAQuad").unwrap();
     let bbox = [-15., 44., 32., 50.];
     assert_eq!(tms.tile_at(10., 44.001, 12), Some((2112, 2893)));
-    let (_, _, _, bottom) = tms.tile_limits_for_wgs84_bounds(tms.matrix(12).unwrap(), bbox);
+    let (_, _, _, bottom) = tms.matrix(12).unwrap().tile_limits_for_wgs84_bounds(bbox);
     assert_eq!(bottom, 2893);
 }
 

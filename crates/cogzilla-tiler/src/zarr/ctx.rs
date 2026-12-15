@@ -27,6 +27,51 @@ impl std::ops::Deref for AdmittedWindow {
     }
 }
 
+/// One contiguous window, or the high and low column strips of a periodic
+/// window. Both working-memory leases live through the last sample.
+pub(super) struct GridBlocks {
+    first: AdmittedWindow,
+    second: Option<AdmittedWindow>,
+    topology: cogzilla_raster::AxisTopology,
+    apply_scale: bool,
+}
+
+impl GridBlocks {
+    pub(super) fn block_refs(&self) -> Vec<Option<&cogzilla_codec::DecodedBand>> {
+        let Some(second) = &self.second else {
+            return self.first.block_refs();
+        };
+        let (high, low) = (&*self.first, &**second);
+        let mut refs = Vec::with_capacity(high.blocks.len() + low.blocks.len());
+        for (a, b) in high
+            .blocks
+            .chunks_exact(high.window.grid_w as usize)
+            .zip(low.blocks.chunks_exact(low.window.grid_w as usize))
+        {
+            refs.extend(a.iter().chain(b).map(Option::as_ref));
+        }
+        refs
+    }
+
+    pub(super) fn source<'a>(
+        &'a self,
+        refs: &'a [Option<&'a cogzilla_codec::DecodedBand>],
+    ) -> cogzilla_kernel::BandSource<'a> {
+        let w = &self.first.window;
+        let columns = w.grid_w + self.second.as_ref().map_or(0, |b| b.window.grid_w);
+        let mut src = cogzilla_kernel::BandSource::new(
+            w.ifd_w, w.ifd_h, w.tile_w, w.tile_h, w.tx0, w.ty0, columns, w.grid_h, refs,
+        )
+        .with_x_topology(self.topology);
+        if self.apply_scale
+            && let Some((scale, offset)) = self.first.scale_offset
+        {
+            src = src.with_scale_offset_f64(scale, offset);
+        }
+        src
+    }
+}
+
 /// Borrowed variable-read context bundling the Zarr store, per-context caches, and selected
 /// variable metadata.
 ///
@@ -66,6 +111,72 @@ impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
             caches,
             sel_var,
         }
+    }
+
+    pub(super) async fn read_grid(
+        self,
+        selection: &ZarrBandSelection,
+        grid: &super::grid_coords::BuiltZarrRectCoords,
+        caps: &ZarrCaps,
+        nodata: Option<f64>,
+        unscale: bool,
+        gpu: Option<&dyn TemporalCubeGpu>,
+    ) -> Result<GridBlocks, ZarrError> {
+        let read = |x0, x1| {
+            self.read_window(
+                selection,
+                (x0, grid.wy0, x1, grid.wy1),
+                16,
+                caps,
+                nodata,
+                unscale,
+                gpu,
+            )
+        };
+        let mut split = None;
+        if let Some(gap) = &grid.skip_columns {
+            let meta = self.sel_var.meta;
+            let dims = &self.sel_var.dims;
+            let chunks = |x0, x1| {
+                cogzilla_zarr::ChunkWindow::from_pixel_window_dims(
+                    meta, dims, x0, grid.wy0, x1, grid.wy1,
+                )
+            };
+            let low = chunks(0, gap.start)?;
+            let mut high = chunks(gap.end, grid.wx1)?;
+            // If both strips touch the same chunks, issue a single normal read.
+            if low.grid_w < high.tx0 {
+                high.grid_w += low.grid_w;
+                let time_chunks = match selection {
+                    ZarrBandSelection::Single(_) => 1,
+                    ZarrBandSelection::Temporal(plan) => cogzilla_zarr::TemporalChunkPlan::new(
+                        meta,
+                        dims,
+                        plan.time_axis,
+                        &plan.pinned,
+                        &plan.slices,
+                        nodata,
+                        unscale,
+                    )?
+                    .num_time_chunks(),
+                };
+                high.check_caps_for_time_chunks(meta, caps, time_chunks)?;
+                split = Some(gap);
+            }
+        }
+        let (first, second) = match split {
+            Some(gap) => (
+                read(gap.end, grid.wx1).await?,
+                Some(read(0, gap.start).await?),
+            ),
+            None => (read(grid.wx0, grid.wx1).await?, None),
+        };
+        Ok(GridBlocks {
+            first,
+            second,
+            topology: grid.x_topology,
+            apply_scale: selection.is_temporal() || unscale,
+        })
     }
 
     /// Read a 2-D spatial window `(x0, y0, x1, y1)` for a single or temporal band selection and

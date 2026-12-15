@@ -146,6 +146,7 @@ pub enum BandSourceError {
 pub struct BandSource<'a> {
     /// Stable identity of this immutable block grid, even after its address is reused.
     pub(crate) grid_id: u64,
+    x_topology: cogzilla_raster::AxisTopology,
     ifd_w: i32,
     ifd_h: i32,
     tile_w: u32,
@@ -325,6 +326,7 @@ impl<'a> BandSource<'a> {
         }
         static NEXT_GRID_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Ok(Self {
+            x_topology: cogzilla_raster::AxisTopology::Bounded,
             grid_id: NEXT_GRID_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             ifd_w: ifd_w as i32,
             ifd_h: ifd_h as i32,
@@ -434,6 +436,36 @@ impl<'a> BandSource<'a> {
     }
 
     #[inline(always)]
+    pub fn periodic_x(&self) -> bool {
+        self.x_topology.unique_samples().is_some()
+    }
+    pub fn x_topology(&self) -> cogzilla_raster::AxisTopology {
+        self.x_topology
+    }
+
+    /// Configure horizontal connectivity for checked sampling. A duplicate
+    /// closing column is outside the logical raster width.
+    pub fn with_x_topology(mut self, topology: cogzilla_raster::AxisTopology) -> Self {
+        if let Some(n) = topology.unique_samples()
+            && self.ifd_w > 0
+            && n <= self.ifd_w as usize
+        {
+            self.ifd_w = n as i32;
+            self.x_topology = topology;
+        }
+        self
+    }
+
+    #[inline(always)]
+    fn sample_column(&self, col: i32) -> i32 {
+        if self.periodic_x() && (col as u32) >= self.ifd_w as u32 {
+            col.rem_euclid(self.ifd_w)
+        } else {
+            col
+        }
+    }
+
+    #[inline]
     pub fn ifd_w(&self) -> i32 {
         self.ifd_w
     }
@@ -593,6 +625,7 @@ impl<'a> BandSource<'a> {
     /// Sample source pixel `(col, row)` with bounds check. Out-of-bounds returns `f32::NAN`.
     #[inline(always)]
     pub fn sample_checked(&self, col: i32, row: i32) -> f32 {
+        let col = self.sample_column(col);
         if col < 0 || row < 0 || col >= self.ifd_w || row >= self.ifd_h {
             return f32::NAN;
         }
@@ -608,10 +641,23 @@ impl<'a> BandSource<'a> {
     /// Sample complex `(re, im)` pixel `(col, row)` with bounds check.
     #[inline(always)]
     pub fn sample_complex_checked(&self, col: i32, row: i32) -> (f32, f32) {
+        let col = self.sample_column(col);
         if col < 0 || row < 0 || col >= self.ifd_w || row >= self.ifd_h {
             return (f32::NAN, f32::NAN);
         }
         self.sample_complex_inbounds(col as u32, row as u32)
+    }
+
+    /// A compact periodic block grid can start at the last few source chunks
+    /// and continue at chunk zero. Partial final chunks still occupy one slot.
+    #[inline(always)]
+    fn grid_column(&self, tx: u32) -> u32 {
+        if tx < self.tx0 && self.periodic_x() {
+            let columns = (self.ifd_w as u32).div_ceil(self.tile_w);
+            columns.wrapping_sub(self.tx0).wrapping_add(tx)
+        } else {
+            tx.wrapping_sub(self.tx0)
+        }
     }
 
     /// Resolve a pixel to its block-grid index, decoded block, and linear index within the block.
@@ -625,7 +671,7 @@ impl<'a> BandSource<'a> {
             Some(s) => (row >> s, row & self.mask_y),
             None => (row / self.tile_h, row % self.tile_h),
         };
-        let gx = tx.wrapping_sub(self.tx0);
+        let gx = self.grid_column(tx);
         let gy = ty.wrapping_sub(self.ty0);
         if gx >= self.grid_w || gy >= self.grid_h {
             return None;
@@ -645,6 +691,7 @@ impl<'a> BandSource<'a> {
 
     #[inline(always)]
     fn resolve_checked(&self, col: i32, row: i32) -> Option<(&'a DecodedBand, usize)> {
+        let col = self.sample_column(col);
         if col < 0 || row < 0 || col >= self.ifd_w || row >= self.ifd_h {
             return None;
         }
@@ -810,7 +857,7 @@ impl<'a> BandSource<'a> {
             None => (uy0 / self.tile_h, uy0 % self.tile_h),
         };
         if lx + 1 < self.tile_w && ly + 1 < self.tile_h {
-            let gx = tx.wrapping_sub(self.tx0);
+            let gx = self.grid_column(tx);
             let gy = ty.wrapping_sub(self.ty0);
             if gx < self.grid_w && gy < self.grid_h {
                 let bidx = (gy * self.grid_w + gx) as usize;
@@ -1181,7 +1228,7 @@ impl<'a> BandSource<'a> {
             None => (uy0 / self.tile_h, uy0 % self.tile_h),
         };
         if lx + 1 < self.tile_w && ly + 1 < self.tile_h {
-            let gx = tx.wrapping_sub(self.tx0);
+            let gx = self.grid_column(tx);
             let gy = ty.wrapping_sub(self.ty0);
             if gx < self.grid_w && gy < self.grid_h {
                 let bidx = (gy * self.grid_w + gx) as usize;
@@ -1241,7 +1288,7 @@ impl<'a> BandSource<'a> {
         if lx + w > self.tile_w || ly + h > self.tile_h {
             return None;
         }
-        let gx = tx.wrapping_sub(self.tx0);
+        let gx = self.grid_column(tx);
         let gy = ty.wrapping_sub(self.ty0);
         if gx >= self.grid_w || gy >= self.grid_h {
             return None;
@@ -1279,7 +1326,7 @@ impl<'a> BandSource<'a> {
             Some(s) => (uy >> s, uy & self.mask_y),
             None => (uy / self.tile_h, uy % self.tile_h),
         };
-        let gx = tx.wrapping_sub(self.tx0);
+        let gx = self.grid_column(tx);
         let gy = ty.wrapping_sub(self.ty0);
         if gx >= self.grid_w || gy >= self.grid_h {
             return None;
@@ -1325,7 +1372,7 @@ impl<'a> BandSource<'a> {
                 .min((self.tile_w - lx) as usize)
                 .min((self.ifd_w - col) as usize);
             let dst = &mut out[i..i + run];
-            let gx = tx.wrapping_sub(self.tx0);
+            let gx = self.grid_column(tx);
             let blk = if gx < self.grid_w && gy < self.grid_h {
                 // SAFETY: `BandSource::try_new` enforces `blocks.len() == grid_w * grid_h` without
                 // overflow, and `gx < grid_w && gy < grid_h` guarantees `(gy * grid_w + gx) < blocks.len()`.
@@ -1386,7 +1433,7 @@ impl<'a> BandSource<'a> {
             None => (uy / self.tile_h, uy % self.tile_h),
         };
         if lx >= 1 && lx + 2 < self.tile_w && ly >= 1 && ly + 2 < self.tile_h {
-            let gx = tx.wrapping_sub(self.tx0);
+            let gx = self.grid_column(tx);
             let gy = ty.wrapping_sub(self.ty0);
             if gx < self.grid_w && gy < self.grid_h {
                 let bidx = (gy * self.grid_w + gx) as usize;

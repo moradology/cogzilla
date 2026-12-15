@@ -342,7 +342,7 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
             || opts.colormap_explicit
             || spec.custom_cmap.is_some()
             || spec.color_formula.is_some());
-    if styled_tif || built.footprint_sizes.is_some() {
+    if styled_tif || built.footprint_sizes.is_some() || src.periodic_x() {
         return None;
     }
     let coords = built
@@ -641,25 +641,10 @@ pub(crate) async fn render_zarr_rect_scalar_with_ctx<Z: ZarrStore>(
     };
 
     let wb = ctx
-        .read_window(
-            selection,
-            (built.wx0, built.wy0, built.wx1, built.wy1),
-            16,
-            caps,
-            opts.nodata,
-            opts.unscale,
-            gpu,
-        )
+        .read_grid(selection, &built, caps, opts.nodata, opts.unscale, gpu)
         .await?;
     let refs = wb.block_refs();
-    let src = configure_band_source(
-        &wb,
-        &refs,
-        ctx.sel_var.meta.dtype,
-        opts.unscale,
-        opts.nodata,
-        selection,
-    );
+    let src = wb.source(&refs);
 
     let effective_cm = if matches!(spec.alg, Some(ZarrAlg::Speckle(_))) {
         Some(ComplexMode::Intensity)
@@ -785,24 +770,18 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
     }
 
     let wb = ctx
-        .read_window(
+        .var
+        .read_grid(
             selection,
-            (built.wx0, built.wy0, built.wx1, built.wy1),
-            16,
+            &built,
             caps,
             opts.nodata,
             opts.unscale,
+            ctx.temporal_gpu(),
         )
         .await?;
     let refs = wb.block_refs();
-    let src = configure_band_source(
-        &wb,
-        &refs,
-        sel_var.meta.dtype,
-        opts.unscale,
-        opts.nodata,
-        selection,
-    );
+    let src = wb.source(&refs);
 
     if matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32)
         && let Some(out_dtype) = zarr_wide_f64_dtype(sel_var.meta, opts, spec, selection)
@@ -872,7 +851,8 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
             resample: mode,
         })?
     {
-        let plane = if halo_built.wx0 >= built.wx0
+        let plane = if built.skip_columns.is_none()
+            && halo_built.wx0 >= built.wx0
             && halo_built.wy0 >= built.wy0
             && halo_built.wx1 <= built.wx1
             && halo_built.wy1 <= built.wy1
@@ -880,29 +860,18 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
             halo_built.sample_plane_cpu(&src, mode, effective_cm)
         } else {
             let wb_h = ctx
-                .read_window(
+                .var
+                .read_grid(
                     selection,
-                    (
-                        halo_built.wx0,
-                        halo_built.wy0,
-                        halo_built.wx1,
-                        halo_built.wy1,
-                    ),
-                    16,
+                    &halo_built,
                     caps,
                     opts.nodata,
                     opts.unscale,
+                    ctx.temporal_gpu(),
                 )
                 .await?;
             let refs_h = wb_h.block_refs();
-            let src_h = configure_band_source(
-                &wb_h,
-                &refs_h,
-                sel_var.meta.dtype,
-                opts.unscale,
-                opts.nodata,
-                selection,
-            );
+            let src_h = wb_h.source(&refs_h);
             halo_built.sample_plane_cpu(&src_h, mode, effective_cm)
         };
         return Ok((

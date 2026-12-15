@@ -1,7 +1,7 @@
 //! Martini right-triangulated irregular network (RTIN) meshing and Cesium
 //! [Quantized-Mesh 1.0](https://github.com/CesiumGS/quantized-mesh) `.terrain` encoding.
 
-use cogzilla_proj::Ellipsoid;
+use cogzilla_proj::{Ellipsoid, EllipsoidTrigExt, GeodeticTrig, LatSinCos, LonSinCos};
 
 /// Default Martini refinement tolerance in metres.
 pub const DEFAULT_MESH_MAX_ERROR: f32 = 1.0;
@@ -208,21 +208,21 @@ pub fn encode_quantized_mesh(
     // Quantized u (v) and the longitude (latitude) trigonometry depend only on the column (row).
     let m = (grid - 1) as f64;
     let q_of = |i: usize| (i as f64 / m * QMAX).round();
-    let cols: Vec<(i32, (f64, f64))> = (0..grid)
+    let cols: Vec<(i32, LonSinCos)> = (0..grid)
         .map(|c| {
             let u = q_of(c) as i32;
             (
                 u,
-                (w + (e - w) * f64::from(u) / QMAX).to_radians().sin_cos(),
+                LonSinCos::from_degrees(w + (e - w) * f64::from(u) / QMAX),
             )
         })
         .collect();
-    let rows: Vec<(i32, (f64, f64))> = (0..grid)
+    let rows: Vec<(i32, LatSinCos)> = (0..grid)
         .map(|r| {
             let v = (QMAX - q_of(r)) as i32;
             (
                 v,
-                (s + (n - s) * f64::from(v) / QMAX).to_radians().sin_cos(),
+                LatSinCos::from_degrees(s + (n - s) * f64::from(v) / QMAX),
             )
         })
         .collect();
@@ -242,7 +242,7 @@ pub fn encode_quantized_mesh(
             let decoded_height = f64::from(min_h) + f64::from(hq) / QMAX * span;
             (
                 [u, v, hq],
-                ell.geodetic_sin_cos_to_ecef(lat, lon, decoded_height),
+                ell.geodetic_trig_to_ecef(GeodeticTrig::new(lon, lat), decoded_height),
             )
         })
         .unzip();
@@ -653,6 +653,9 @@ mod tests {
             let [w, s, e, n] = bounds;
             let center = [d.header[3], d.header[4], d.header[5]];
             let radius = d.header[6];
+            if bounds == B {
+                assert!((65_000.0..70_000.0).contains(&radius), "radius={radius}");
+            }
             let span = f64::from(d.max_h) - f64::from(d.min_h);
             for &[u, v, hq] in &d.uvh {
                 let lon = w + (e - w) * f64::from(u) / QMAX;

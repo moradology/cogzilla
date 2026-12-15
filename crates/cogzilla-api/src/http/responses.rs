@@ -187,7 +187,7 @@ pub(super) fn attach_tile_geo_headers_opts<B>(
     } else if let Some(tms_def) = cogzilla_tiler::lookup_tms(tms)
         && let Some(m) = tms_def.matrix(z)
         && let Some(bbox) =
-            tms_def.tile_bounds(z, x, y, opts.buffer, eff_ts(m.tile_width.clamp(64, 4096)))
+            m.buffered_tile_bounds(x, y, opts.buffer, eff_ts(m.tile_width.clamp(64, 4096)))
     {
         attach_geo_headers_formatted(
             resp,
