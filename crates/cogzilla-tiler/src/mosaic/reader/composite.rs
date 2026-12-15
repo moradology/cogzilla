@@ -306,8 +306,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         allow_coverage_pruning: bool,
     ) -> Result<(Vec<SceneUris>, bool), TilerError> {
         let wgs = geobox.bounds_wgs84();
-        let [w, s, e, n] = wgs;
-        let (s_min, n_max) = (s.min(n), s.max(n));
+        let [w, _, e, _] = wgs;
         let is_dateline_split = e > 180.0 || w > e || w < -180.0;
         let mercator_rows = matches!(geobox.crs, CrsModel::WEB_MERCATOR);
         let grid_crs_supported = matches!(geobox.crs, CrsModel::WEB_MERCATOR | CrsModel::WGS84);
@@ -338,28 +337,16 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             sort_by_datetime: self.query.sort_by_datetime,
             allow_coverage_pruning: used_coverage_pruning,
         };
-        // Let wrap-aware catalogs union hits by scene identity and sort while
-        // timestamps and priority are still available, before resolving URIs.
-        let mut hrefs = if is_dateline_split && !self.catalog.supports_wrapped_bbox() {
-            let (w1, e2) = if e > 180.0 || w > e {
-                let e_wrapped = if e > 180.0 { e - 360.0 } else { e };
-                (w.clamp(-180.0, 180.0), e_wrapped.clamp(-180.0, 180.0))
-            } else {
-                ((w + 360.0).clamp(-180.0, 180.0), e.clamp(-180.0, 180.0))
-            };
-            let q1 = make_query([w1, s_min, 180.0, n_max]);
-            let mut out = self.catalog.lookup_scene_uris_3857(&q1).await?;
-            let q2 = make_query([-180.0, s_min, e2, n_max]);
-            for sc in self.catalog.lookup_scene_uris_3857(&q2).await? {
-                if !out.contains(&sc) {
-                    out.push(sc);
-                }
-            }
-            out
-        } else {
-            let cq = make_query([w, s_min, e, n_max]);
-            self.catalog.lookup_scene_uris_3857(&cq).await?
-        };
+        let mut hrefs = crate::mosaic::lookup_wgs84(
+            wgs,
+            self.catalog.supports_wrapped_bbox(),
+            self.query.scan_limit,
+            |bbox| {
+                let query = make_query(bbox);
+                async move { self.catalog.lookup_scene_uris_3857(&query).await }
+            },
+        )
+        .await?;
 
         hrefs.truncate(self.query.max_scenes.max(1));
         Ok((hrefs, used_coverage_pruning))

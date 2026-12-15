@@ -17,7 +17,6 @@ use cogzilla_catalog::geoparquet::{
 };
 #[cfg(feature = "parquet")]
 use cogzilla_io::{ByteStore, IoError};
-use cogzilla_proj::lonlat_deg_to_mercator;
 use serde_json::{Value, json};
 
 #[cfg(any(feature = "parquet", feature = "zonal"))]
@@ -177,55 +176,21 @@ pub async fn query_scenes_wgs84(
 ) -> Result<(Vec<CatalogScene>, Vec<Vec<String>>), TilerError> {
     let catalog = mosaic.as_catalog();
     let allow_flat_fallback = !mosaic.supports_named_assets();
-    let [w, s, e, n] = wgs_bbox;
-    let (s_min, n_max) = (s.min(n), s.max(n));
-
-    let mut scenes = if e > 180.0 || w > e || w < -180.0 {
-        let (w1, e2) = if e > 180.0 || w > e {
-            let e_wrapped = if e > 180.0 { e - 360.0 } else { e };
-            (w.clamp(-180.0, 180.0), e_wrapped.clamp(-180.0, 180.0))
-        } else {
-            ((w + 360.0).clamp(-180.0, 180.0), e.clamp(-180.0, 180.0))
-        };
-        let (mx0, my0) = lonlat_deg_to_mercator(w1, s_min);
-        let (mx1, my1) = lonlat_deg_to_mercator(180.0, n_max);
-        let q1 = params.to_catalog_query_with_wgs84(
-            [mx0.min(mx1), my0.min(my1), mx0.max(mx1), my0.max(my1)],
-            [w1, s_min, 180.0, n_max],
-            grid,
-        );
-        let mut out = catalog.lookup_scenes_3857(&q1).await?;
-
-        let (wx0, wy0) = lonlat_deg_to_mercator(-180.0, s_min);
-        let (wx1, wy1) = lonlat_deg_to_mercator(e2, n_max);
-        let q2 = params.to_catalog_query_with_wgs84(
-            [wx0.min(wx1), wy0.min(wy1), wx0.max(wx1), wy0.max(wy1)],
-            [-180.0, s_min, e2, n_max],
-            grid,
-        );
-        for sc in catalog.lookup_scenes_3857(&q2).await? {
-            if !out.contains(&sc) {
-                out.push(sc);
-            }
-        }
-        out
-    } else {
-        let w_clamped = w.clamp(-180.0, 180.0);
-        let e_clamped = e.clamp(-180.0, 180.0);
-        let (mx0, my0) = lonlat_deg_to_mercator(w_clamped, s_min);
-        let (mx1, my1) = lonlat_deg_to_mercator(e_clamped, n_max);
-        let q = params.to_catalog_query_with_wgs84(
-            [mx0.min(mx1), my0.min(my1), mx0.max(mx1), my0.max(my1)],
-            [
-                w_clamped.min(e_clamped),
-                s_min,
-                w_clamped.max(e_clamped),
-                n_max,
-            ],
-            grid,
-        );
-        catalog.lookup_scenes_3857(&q).await?
-    };
+    let mut scenes = super::lookup_wgs84(
+        wgs_bbox,
+        catalog.supports_wrapped_bbox(),
+        params.scan_limit,
+        |bbox| {
+            let catalog = &catalog;
+            let q = params.to_catalog_query_with_wgs84(
+                cogzilla_catalog::wgs84_bbox_to_3857(bbox),
+                bbox,
+                grid,
+            );
+            async move { catalog.lookup_scenes_3857(&q).await }
+        },
+    )
+    .await?;
 
     let mut grouped = Vec::with_capacity(scenes.len());
     scenes.retain(|sc| {
