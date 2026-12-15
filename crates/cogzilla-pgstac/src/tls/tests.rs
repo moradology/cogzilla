@@ -32,18 +32,15 @@ fn a_time_they_are_valid() -> UnixTime {
 fn chain_only(root_file: &str) -> CustomCertVerifier {
     CustomCertVerifier {
         roots: Some(load_root_file(&format!("{TESTDATA}/{root_file}")).unwrap()),
-        provider: Arc::new(rustls::crypto::ring::default_provider()),
+        provider: ring_provider(),
     }
 }
 
 fn full(root_file: &str) -> Arc<rustls::client::WebPkiServerVerifier> {
     let roots = load_root_file(&format!("{TESTDATA}/{root_file}")).unwrap();
-    rustls::client::WebPkiServerVerifier::builder_with_provider(
-        Arc::new(roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
-    )
-    .build()
-    .unwrap()
+    rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), ring_provider())
+        .build()
+        .unwrap()
 }
 
 #[test]
