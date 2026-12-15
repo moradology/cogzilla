@@ -1784,13 +1784,32 @@ async fn render_row(
     native_preview: bool,
     resample: ResampleMode,
 ) -> Vec<f64> {
+    render_row_in(
+        tiff,
+        bbox,
+        width,
+        native_preview,
+        resample,
+        &CrsModel::WGS84,
+    )
+    .await
+}
+
+async fn render_row_in(
+    tiff: Vec<u8>,
+    bbox: [f64; 4],
+    width: u32,
+    native_preview: bool,
+    resample: ResampleMode,
+    dst_crs: &CrsModel,
+) -> Vec<f64> {
     let store = MemoryByteStore::new();
     store.insert("mem://row.tif", Bytes::from(tiff));
     let ctx = TilerContext::new(store, 1024 * 1024);
     let cog = ctx.open_cog("mem://row.tif").await.unwrap();
     let req = ExactF64RenderRequest {
         bbox,
-        dst_crs: &CrsModel::WGS84,
+        dst_crs,
         native_preview,
         width,
         height: 1,
@@ -1851,4 +1870,94 @@ async fn native_max_excludes_cell_on_right_edge() {
     let tif = RawTiffBuilder::new(14, 1).pixels_f64(&values).build();
     let row = render_row(tif, [0.; 4], 6, true, ResampleMode::Max).await;
     assert_eq!(&row[2..4], &[0., 1000.]);
+}
+
+#[tokio::test]
+async fn complex_nearest_preserves_f64_coordinate() {
+    let tif = RawTiffBuilder::new(2, 1)
+        .geo_4326_bbox([0., 0., 2., 1.])
+        .pixels_f64(&[3., 4., 0., 9.])
+        .bps(128)
+        .sample_format(6)
+        .build();
+    // u = 0.49999999 rounds up to 0.5 in f32.
+    assert_eq!(
+        render_row(
+            tif,
+            [0.49999999, 0., 1.49999999, 1.],
+            1,
+            false,
+            ResampleMode::Nearest
+        )
+        .await,
+        [5.]
+    );
+}
+
+#[tokio::test]
+async fn complex_native_average_excludes_column_five_at_exact_edge() {
+    let mut values = [0.; 20];
+    values[11] = 10.;
+    let tif = RawTiffBuilder::new(10, 1)
+        .pixels_f64(&values)
+        .bps(128)
+        .sample_format(6)
+        .build();
+    let row = render_row(tif, [0.; 4], 6, true, ResampleMode::Average).await;
+    assert_eq!(row[2], 0.);
+    assert!((row[3] - 6.).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn rotated_complex_average_weights_cartesian_components() {
+    // x = col + row - 3, y = col - row. The square maps to a diamond
+    // covering the center and 1/4 of each side cell, with no corner area.
+    let matrix = [
+        1_f64, 1., 0., -3., 1., -1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+    ];
+    let corner = [100., 100.];
+    let side = [-2., 4.];
+    let values = [
+        corner,
+        side,
+        corner,
+        side,
+        [8., 4.],
+        side,
+        corner,
+        side,
+        corner,
+    ];
+    let tif = RawTiffBuilder::new(3, 3)
+        .gcps_4326(&[]) // CRS only. The transformation tag supplies the affine.
+        .extra_tag(
+            34264,
+            12,
+            16,
+            matrix.into_iter().flat_map(f64::to_le_bytes).collect(),
+        )
+        .pixels_f64(values.as_flattened())
+        .bps(128)
+        .sample_format(6)
+        .build();
+    // ((8,4) + (-2,4)) / 2 = (3,4).
+    assert_eq!(
+        render_row(tif, [-1., -1., 1., 1.], 1, false, ResampleMode::Average).await,
+        [5.]
+    );
+}
+
+#[tokio::test]
+async fn vertical_polar_step_across_antimeridian_keeps_local_footprint() {
+    let polar = CrsModel::from_epsg(3413).unwrap();
+    let (x, y) = polar.from_lonlat_deg(-179.9, 80.);
+    let (lon, _) = polar.to_lonlat_deg(x, y + 10_000.);
+    assert!(lon > 179. && lon <= 180., "{lon}");
+    let tif = RawTiffBuilder::new(1, 3)
+        .geo_4326_bbox([-180.9, 77., -178.9, 83.])
+        .pixels_f64(&[0., 10., 0.])
+        .build();
+    let bbox = [x - 500., y - 5000., x + 500., y + 5000.];
+    let row = render_row_in(tif, bbox, 1, false, ResampleMode::Average, &polar).await;
+    assert!((row[0] - 10.).abs() < 1e-12, "{row:?}");
 }

@@ -950,3 +950,52 @@ fn wide_complex_native_pair_override() {
         assert!(re.is_nan() && im.is_nan(), "x={x}: ({re}, {im})");
     }
 }
+
+#[test]
+fn integer_nodata_is_compared_before_f64_rounding() {
+    let base = 1_u64 << 53;
+    let values = [base, base + 1];
+    for data in [
+        BandData::I64 {
+            data: Box::new(values.map(|v| v as i64)),
+            nodata: None,
+            valid: None,
+        },
+        BandData::U64 {
+            data: Box::new(values),
+            nodata: None,
+            valid: None,
+        },
+    ] {
+        let block = DecodedBand {
+            width: 2,
+            height: 1,
+            data,
+            stats: BlockStats {
+                all_nodata: false,
+                no_nodata: true,
+                min: base as f32,
+                max: base as f32,
+            },
+        };
+        let blocks = [Some(&block)];
+        let src = BandSource::new(2, 1, 2, 1, 0, 0, 1, 1, &blocks)
+            .with_nodata_override(Some(base as f64));
+        if matches!(block.data, BandData::I64 { .. }) {
+            assert_eq!(src.sample_i64_checked(0, 0), None);
+            assert_eq!(src.sample_i64_checked(1, 0), Some((base + 1) as i64));
+        } else {
+            assert_eq!(src.sample_u64_checked(0, 0), None);
+            assert_eq!(src.sample_u64_checked(1, 0), Some(base + 1));
+        }
+        let mut row = [0.; 2];
+        src.read_row_segment(0, 0, &mut row);
+        assert!(row[0].is_nan() && src.sample_inbounds(0, 0).is_nan());
+        assert_eq!(row[1], base as f32);
+        assert_eq!(src.sample_inbounds(1, 0), base as f32);
+        assert!(src.sample_f64_checked(0, 0).is_nan());
+        assert_eq!(src.sample_f64_checked(1, 0), base as f64);
+        assert!(src.sample_complex_inbounds(0, 0).0.is_nan());
+        assert_eq!(src.sample_complex_inbounds(1, 0), (base as f32, 0.));
+    }
+}

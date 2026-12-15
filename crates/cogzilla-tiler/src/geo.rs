@@ -761,7 +761,7 @@ impl PixelFootprint {
         (self.col.0 != 0.0 && self.col.1 != 0.0) || (self.row.0 != 0.0 && self.row.1 != 0.0)
     }
 
-    fn cells(
+    pub(crate) fn cells(
         self,
         u: f64,
         v: f64,

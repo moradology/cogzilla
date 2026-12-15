@@ -737,13 +737,32 @@ async fn sample_exact_into<S: CogBlockStore>(
                     let dst = &mut dst[range];
                     for i in 0..pixels {
                         dst[i] = if src.is_complex() {
-                            cogzilla_kernel::sample_complex_f64_general_scaled(
-                                src,
-                                us[i] as f32,
-                                vs[i] as f32,
-                                scale_x,
-                                scale_y,
-                                resample,
+                            let (re, im) = if native_preview && is_footprint_mode {
+                                let fp = NativeFootprint::new(src, i, w, h);
+                                cogzilla_kernel::render::sample_complex_footprint_f64(
+                                    src,
+                                    fp.weighted_cells(),
+                                    resample,
+                                )
+                            } else if let Some(fp) = oblique {
+                                cogzilla_kernel::render::sample_complex_footprint_f64(
+                                    src,
+                                    fp.cells(us[i], vs[i], src),
+                                    resample,
+                                )
+                            } else {
+                                cogzilla_kernel::render::sample_complex_pair_f64_scaled(
+                                    src,
+                                    us[i],
+                                    vs[i],
+                                    scale_x_f64,
+                                    scale_y_f64,
+                                    resample,
+                                )
+                            };
+                            cogzilla_kernel::project_complex_f64(
+                                re,
+                                im,
                                 cogzilla_raster::ComplexMode::Amplitude,
                             )
                         } else if native_preview && is_footprint_mode {

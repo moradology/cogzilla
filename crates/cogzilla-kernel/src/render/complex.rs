@@ -13,7 +13,7 @@ use crate::source::BandSource;
 
 use super::{
     ResampleFloat, ResampleMode, SingleBandStyle, coord_plan_scale, cubic_weights,
-    empty_tile_bytes, for_each_pixel_in_row, kernel_widens, nearest_index, render_plane_single,
+    empty_tile_bytes, for_each_pixel_in_row, kernel_widens, nearest_index_f64, render_plane_single,
     widened::{WIDE_MAX_TAPS, widened_axis_taps_f64, widened_scale},
 };
 
@@ -56,77 +56,42 @@ pub fn project_complex_f64(re: f64, im: f64, mode: ComplexMode) -> f64 {
     }
 }
 
-/// Call `on_sample(re, im, overlap_area)` for every finite source pixel under the footprint of
-/// output pixel `(u, v)` and return the summed overlap area, plus the pixel itself when the
-/// footprint lies inside a single source pixel.
-#[inline(always)]
-fn visit_footprint(
+fn footprint_cells(
     src: &BandSource<'_>,
-    u: f32,
-    v: f32,
-    scale_x: f32,
-    scale_y: f32,
-    mut on_sample: impl FnMut(f64, f64, f64),
-) -> (f64, Option<(f64, f64)>) {
-    let sx = f64::from(scale_x).abs().max(1e-6);
-    let sy = f64::from(scale_y).abs().max(1e-6);
-    let cx = f64::from(u) + 0.5;
-    let cy = f64::from(v) + 0.5;
-    let x0 = (cx - 0.5 * sx).clamp(0.0, f64::from(src.ifd_w()));
-    let x1 = (cx + 0.5 * sx).clamp(0.0, f64::from(src.ifd_w()));
-    let y0 = (cy - 0.5 * sy).clamp(0.0, f64::from(src.ifd_h()));
-    let y1 = (cy + 0.5 * sy).clamp(0.0, f64::from(src.ifd_h()));
-    if x1 <= x0 + 1e-12 || y1 <= y0 + 1e-12 {
-        return (0.0, None);
+    u: f64,
+    v: f64,
+    sx: f64,
+    sy: f64,
+) -> impl Iterator<Item = (i32, i32, f64)> + use<> {
+    super::NativeFootprint {
+        x: super::support::footprint_axis(u, sx, src.ifd_w()),
+        y: super::support::footprint_axis(v, sy, src.ifd_h()),
     }
-    let ix0 = x0.floor() as i32;
-    let ix1 = x1.next_down().floor() as i32;
-    let iy0 = y0.floor() as i32;
-    let iy1 = y1.next_down().floor() as i32;
-    // Fast 1-pixel path (overzoom or exact 1:1): the footprint lies inside one source pixel, so
-    // its overlap is exactly `(x1 - x0) * (y1 - y0)` and the result matches the loop bit for bit.
-    if ix0 == ix1 && iy0 == iy1 {
-        let (re, im) = src.sample_complex_f64_checked(ix0, iy0);
-        if !(re.is_finite() && im.is_finite()) {
-            return (0.0, None);
-        }
-        let area = (x1 - x0) * (y1 - y0);
-        on_sample(re, im, area);
-        return (area, Some((re, im)));
-    }
-    let mut wsum = 0.0f64;
-    for iy in iy0..=iy1 {
-        let oy = ((iy + 1) as f64).min(y1) - (iy as f64).max(y0);
-        if oy <= 0.0 {
-            continue;
-        }
-        for ix in ix0..=ix1 {
-            let ox = ((ix + 1) as f64).min(x1) - (ix as f64).max(x0);
-            if ox <= 0.0 {
-                continue;
-            }
-            let (re, im) = src.sample_complex_f64_checked(ix, iy);
-            if re.is_finite() && im.is_finite() {
-                let area = ox * oy;
-                on_sample(re, im, area);
-                wsum += area;
-            }
-        }
-    }
-    (wsum, None)
+    .weighted_cells()
 }
 
-#[inline(always)]
-fn eval_footprint_pair(
+/// Reduce finite Cartesian pairs using source-cell overlap areas. Complex values
+/// have no ordering, and Mode retains its historical average behavior.
+pub fn sample_complex_footprint_f64(
     src: &BandSource<'_>,
-    u: f32,
-    v: f32,
-    scale_x: f32,
-    scale_y: f32,
+    cells: impl Iterator<Item = (i32, i32, f64)>,
     mode: ResampleMode,
 ) -> (f64, f64) {
-    let (mut sre, mut sim) = (0.0, 0.0);
-    let (weight, single) = visit_footprint(src, u, v, scale_x, scale_y, |re, im, area| {
+    if !matches!(
+        mode,
+        ResampleMode::Average | ResampleMode::Mode | ResampleMode::Rms | ResampleMode::Sum
+    ) {
+        return (f64::NAN, f64::NAN);
+    }
+    let (mut sre, mut sim, mut weight) = (0., 0., 0.);
+    let mut single = None;
+    for (x, y, area) in cells {
+        let (re, im) = src.sample_complex_f64_checked(x, y);
+        if !(re.is_finite() && im.is_finite()) {
+            continue;
+        }
+        single = (weight == 0.).then_some((re, im));
+        weight += area;
         if mode == ResampleMode::Rms {
             sre += re * re * area;
             sim += im * im * area;
@@ -134,7 +99,7 @@ fn eval_footprint_pair(
             sre += re * area;
             sim += im * area;
         }
-    });
+    }
     if weight == 0.0 {
         (f64::NAN, f64::NAN)
     } else if mode == ResampleMode::Sum {
@@ -161,37 +126,47 @@ pub fn sample_complex_pair_scaled(
     scale_y: f32,
     mode: ResampleMode,
 ) -> (f32, f32) {
-    let (re, im) = sample_pair_f64(src, u, v, scale_x, scale_y, mode);
+    let (re, im) = sample_complex_pair_f64_scaled(
+        src,
+        u.into(),
+        v.into(),
+        scale_x.into(),
+        scale_y.into(),
+        mode,
+    );
     (re as f32, im as f32)
 }
 
+/// Resample Cartesian components at double-precision source coordinates.
 #[inline]
-fn sample_pair_f64(
+pub fn sample_complex_pair_f64_scaled(
     src: &BandSource<'_>,
-    u: f32,
-    v: f32,
-    scale_x: f32,
-    scale_y: f32,
+    u: f64,
+    v: f64,
+    scale_x: f64,
+    scale_y: f64,
     mode: ResampleMode,
 ) -> (f64, f64) {
     if !u.is_finite() || !v.is_finite() {
         return (f64::NAN, f64::NAN);
     }
+    if mode.is_footprint() {
+        return sample_complex_footprint_f64(
+            src,
+            footprint_cells(src, u, v, scale_x, scale_y),
+            mode,
+        );
+    }
+    let (scale_x, scale_y) = (scale_x as f32, scale_y as f32);
     match mode {
-        ResampleMode::Average | ResampleMode::Mode | ResampleMode::Rms | ResampleMode::Sum => {
-            eval_footprint_pair(src, u, v, scale_x, scale_y, mode)
+        _ if !src.contains_sample_f64(u, v) => (f64::NAN, f64::NAN),
+        ResampleMode::Nearest => {
+            src.sample_complex_f64_checked(nearest_index_f64(u), nearest_index_f64(v))
         }
-        ResampleMode::Min
-        | ResampleMode::Max
-        | ResampleMode::Med
-        | ResampleMode::Q1
-        | ResampleMode::Q3 => (f64::NAN, f64::NAN),
-        _ if !src.contains_sample_f64(f64::from(u), f64::from(v)) => (f64::NAN, f64::NAN),
-        ResampleMode::Nearest => src.sample_complex_f64_checked(nearest_index(u), nearest_index(v)),
         _ if kernel_widens(mode, scale_x, scale_y) => {
-            pair_widened(src, f64::from(u), f64::from(v), scale_x, scale_y, mode)
+            pair_widened(src, u, v, scale_x, scale_y, mode)
         }
-        _ => pair_unwidened(src, f64::from(u), f64::from(v), mode),
+        _ => pair_unwidened(src, u, v, mode),
     }
 }
 
@@ -421,9 +396,15 @@ pub fn sample_complex_f64_general_scaled(
         && (scale_x.abs() > 1.25 || scale_y.abs() > 1.25)
     {
         let mut spow = 0.0f64;
-        let (wsum, _) = visit_footprint(src, u, v, scale_x, scale_y, |re, im, area| {
-            spow += (re * re + im * im) * area;
-        });
+        let mut wsum = 0.;
+        for (x, y, area) in footprint_cells(src, u.into(), v.into(), scale_x.into(), scale_y.into())
+        {
+            let (re, im) = src.sample_complex_f64_checked(x, y);
+            if re.is_finite() && im.is_finite() {
+                spow += (re * re + im * im) * area;
+                wsum += area;
+            }
+        }
         if wsum <= 1e-12 {
             return f64::NAN;
         }
@@ -439,7 +420,14 @@ pub fn sample_complex_f64_general_scaled(
         };
     }
 
-    let (re, im) = sample_pair_f64(src, u, v, scale_x, scale_y, mode);
+    let (re, im) = sample_complex_pair_f64_scaled(
+        src,
+        u.into(),
+        v.into(),
+        scale_x.into(),
+        scale_y.into(),
+        mode,
+    );
     project_complex_f64(re, im, complex_mode)
 }
 

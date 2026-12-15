@@ -58,7 +58,8 @@ pub use self::array::{
 pub use self::complex::{
     ComplexMode, eval_coherence_plane, project_complex, project_complex_f64,
     render_complex_coherence_tile, render_complex_tile, sample_complex_f64_general_scaled,
-    sample_complex_general_scaled, sample_complex_pair_scaled,
+    sample_complex_footprint_f64, sample_complex_general_scaled, sample_complex_pair_f64_scaled,
+    sample_complex_pair_scaled,
 };
 
 pub use self::dem::{
@@ -1706,6 +1707,19 @@ impl NativeFootprint {
 
     pub fn cells(self) -> (std::ops::Range<i32>, std::ops::Range<i32>) {
         (self.x.2, self.y.2)
+    }
+
+    /// Source cells with their overlap area in source pixels.
+    pub fn weighted_cells(self) -> impl Iterator<Item = (i32, i32, f64)> {
+        let (x0, x1, cols) = self.x;
+        let (y0, y1, rows) = self.y;
+        rows.flat_map(move |y| {
+            let wy = y1.min(f64::from(y + 1)) - y0.max(f64::from(y));
+            cols.clone().map(move |x| {
+                let wx = x1.min(f64::from(x + 1)) - x0.max(f64::from(x));
+                (x, y, wx * wy)
+            })
+        })
     }
 
     pub fn sample_f64(self, src: &BandSource<'_>, mode: ResampleMode) -> f64 {
