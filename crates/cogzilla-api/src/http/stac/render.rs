@@ -2,7 +2,7 @@
 //! backed by [`StacReader`](cogzilla_tiler::StacReader) (`DatasetReader`).
 
 use super::StacRouteMode;
-use super::helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
+use super::helpers::{parse_dims_and_ext, resolve_bbox_dst_crs, resolve_feature_target};
 use crate::engine::TileEngine;
 use crate::http::band_request::{BboxDimsQuery, aspect_preserving_dims};
 use crate::http::format::{default_band_count, widest_sample_type};
@@ -542,10 +542,7 @@ where
     )
     .await?;
     let grid_asset = target_grid_asset(&r.assets, &style.style);
-    let (dst_crs, out_bbox, out_epsg) = match resolve_bbox_dst_crs(&pq) {
-        Some((c, e)) => (c.clone(), reproject_wgs84_bounds(bbox, &c)?, e),
-        None => (cogzilla_tiler::CrsModel::WGS84, bbox, 4326u16),
-    };
+    let (dst_crs, out_bbox, out_epsg) = resolve_feature_target(&pq, &mask)?;
     let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
         primary_query_dims_with_ortho(
             engine,
