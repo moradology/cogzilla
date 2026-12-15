@@ -221,6 +221,15 @@ const SQUARE_LIMIT: f32 = (1u64 << 46) as f32;
 const WEIGHT_LIMIT: f32 = (1u32 << 24) as f32;
 const WEIGHTED_LIMIT: f32 = (1u128 << 70) as f32;
 
+// Half-pixel centers must fit in f32 both before and after shifting the
+// plan to slab coordinates. Absolute image dimensions do not enter the shader.
+fn axis_fits_f32(base: u32, len: u32, origin: i32) -> bool {
+    const LIMIT: i64 = 1 << 23;
+    let start = i64::from(base) - i64::from(origin);
+    let len = i64::from(len);
+    len <= LIMIT && start >= -LIMIT && start + len <= LIMIT
+}
+
 impl GpuEligibility {
     pub(super) fn sources(srcs: &[BandSource<'_>], op: GpuOp) -> Self {
         use cogzilla_raster::BandData;
@@ -232,8 +241,11 @@ impl GpuEligibility {
             _ => WEIGHTED_LIMIT,
         };
         for src in srcs {
-            // GPU coordinate plans and slab offsets are f32 pixel centers.
-            if src.ifd_w().max(src.ifd_h()) > 1 << 23 {
+            let Some((col, row, w, h)) = stitch_band_source_geom(src) else {
+                return Self::Fallback(GpuFallbackReason::InvalidDimensions);
+            };
+            let origin = src.origin();
+            if !axis_fits_f32(col, w, origin.col) || !axis_fits_f32(row, h, origin.row) {
                 return Self::Fallback(GpuFallbackReason::PrecisionDomainExceeded);
             }
             let (scale, offset) = src.scale_offset_f64().unwrap_or((1., 0.));

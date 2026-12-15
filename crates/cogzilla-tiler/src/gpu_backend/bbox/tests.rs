@@ -1140,11 +1140,22 @@ fn large_slab_rebases_different_plan_origins_before_narrowing() {
     let src = BandSource::new(base + 255, 2, 255, 2, tx, 0, 1, 1, &blocks);
     let (col, row, w, h) = stitch_band_source_geom(&src).unwrap();
     assert_eq!((col, row, w, h), (base, 0, 255, 2));
+    let eligibility = |source: &BandSource<'_>| {
+        GpuEligibility::sources(std::slice::from_ref(source), GpuOp::FusedColormapBilinear)
+    };
+    assert_eq!(
+        eligibility(&src),
+        GpuEligibility::Fallback(GpuFallbackReason::PrecisionDomainExceeded)
+    );
     for offset in [0, 1, 127] {
         let origin = cogzilla_proj::PlanOrigin {
             col: base as i32 + offset,
             row: 1,
         };
+        assert_eq!(
+            eligibility(&src.with_origin(origin)),
+            GpuEligibility::Eligible
+        );
         let u = [-1.0, 0.0, 1.0];
         let v = [-1.0, 0.0];
         let plan = to_owned_plan(
