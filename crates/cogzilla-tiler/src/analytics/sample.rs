@@ -394,7 +394,18 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
     }
 
     if ordered_assets.is_empty() {
-        let mut empty = SampledPointMatrix::empty(vec!["b1".into()], vec!["b1".into()], n_pts);
+        let names = if opts.pixel_selection == Selection::Count {
+            vec!["count".into()]
+        } else if opts.expr_raw.is_none() && !opts.bidx.is_empty() {
+            let mut names: Vec<_> = opts.bidx.iter().map(|b| format!("b{b}")).collect();
+            if opts.pixel_selection.by_last_band() && names.len() > 1 {
+                names.pop();
+            }
+            names
+        } else {
+            vec!["b1".into()]
+        };
+        let mut empty = SampledPointMatrix::empty(names.clone(), names, n_pts);
         if opts.pixel_selection == Selection::Count {
             empty.rows = vec![vec![0.0]; n_pts];
         }
