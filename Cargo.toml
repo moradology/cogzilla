@@ -142,9 +142,9 @@ isoline = "0.1"
 cmaps = "0.1"
 zarr-virtual = "0.1"
 cog-header = "0.2"
-deltiff = "0.1"
+deltiff = "0.2"
 tifflzw = "0.1"
-jxlite = "0.1"
+jxlite = "0.2"
 pnjet = { version = "0.1", default-features = false }
 pure-proj = "0.1"
 pure-proj-core = { version = "0.1", features = ["std"] }

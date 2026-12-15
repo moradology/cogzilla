@@ -443,9 +443,9 @@ dependencies = [
 
 [[package]]
 name = "blosc-decode"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "566692285a0d034bc9894095327f2980330b33ba6cc52b5f9862781075d85472"
+checksum = "5c3837da6589592ad0f3394e8ccc5c2e3853c6b5c78b1bbc4bc45242ab2d02c7"
 
 [[package]]
 name = "borsh"
@@ -649,9 +649,9 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cmaps"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf36c7e9694c82a741b54c296bf62b3462968df3cd453d27931463428fd1f531"
+checksum = "47b8baf59504631c8cdf215357ed1bcf54b30411e5fb5dc0a6c20fc77df656a5"
 dependencies = [
  "serde",
  "serde_json",
@@ -675,9 +675,9 @@ dependencies = [
 
 [[package]]
 name = "cog-header"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7abd125bcfdb62fd8f2a402d2fcecf48e224e3c5ce6f4fb33c1cba70104aa7d"
+checksum = "64df0a9b3c8d2306adf364d2270ad3badf172a2c09531786e64b30fdb3325bdc"
 dependencies = [
  "libm",
  "pure-proj-core",
@@ -1332,9 +1332,9 @@ dependencies = [
 
 [[package]]
 name = "deltiff"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "468b48e178f1b3a2cc7e91191c34a7a4e54c61a3d1fa4d647ae583d17047be15"
+checksum = "531ecea1315e7a6f62f28033c167f272adeb17d143453066d34b9026fa858a3c"
 
 [[package]]
 name = "der"
@@ -2201,9 +2201,9 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "isoline"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5f93fa0a46e885a5e2a57df39ed710c041f8b955784546fe28a3e30f7ae1448"
+checksum = "9b0418f4840198efa1e5fa2b7e9032bad907679aa4f3ffda816d2af86fd45c70"
 
 [[package]]
 name = "itertools"
@@ -2453,9 +2453,9 @@ dependencies = [
 
 [[package]]
 name = "jxlite"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c20d9da6b07ecc1f45a5af17b719bf32a568dcffac42e71bec81fed8fee577a"
+checksum = "10f5840fbc3cbe128e3d8790cc45812caf435b56727dc9d42983fe69499ced9b"
 
 [[package]]
 name = "khronos-egl"
@@ -3104,9 +3104,9 @@ dependencies = [
 
 [[package]]
 name = "parqour"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c23f5cc86c9b3e35d6035fd3144c4dd1cb0c3526f345a55a5da19e27af5ba35"
+checksum = "bb382f1362db29d8d43aee67009615b4ea3970fd69c092e3e7dacfd2db67c90c"
 dependencies = [
  "blosc-decode",
  "brotli",
@@ -3211,9 +3211,9 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "pnjet"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "149881161b133264a12b2cdd6dc25a44566c494627d5cfbff440b2093637d898"
+checksum = "d2d01a87daddb93c163b44173a5212700d779369b9e3d334eaeb4843573bc491"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -4259,7 +4259,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -4325,9 +4325,9 @@ dependencies = [
 
 [[package]]
 name = "tifflzw"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1dc5fac907117242805cb863718772c04ece72e0533b666b9e6696fc49153120"
+checksum = "6a48de85f0cf2ac615819f19d20ce8807b248cfe6ebbe53b393cfac711d3a468"
 
 [[package]]
 name = "time"
@@ -5399,9 +5399,9 @@ dependencies = [
 
 [[package]]
 name = "zarr-virtual"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c940794a5a00f08bab88192c29be6ee7ed9066d8c4ff3602a96d3792bcf50217"
+checksum = "9519d69e7f356bd5fc0bd6145314ac798c8a2fc6e42fe2fc8aa4c5fd328493bd"
 dependencies = [
  "base64 0.22.1",
  "bytes",
