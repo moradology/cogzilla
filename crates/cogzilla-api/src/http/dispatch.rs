@@ -794,7 +794,14 @@ fn handle_catalog_route<B>(
         },
         _ => Err(TilerError::NotFound(req_ctx.path.to_string())),
     };
-    to_http_response_tagged(res, req_ctx.if_none_match)
+    let mut resp = to_http_response_tagged(res, req_ctx.if_none_match);
+    if matches!(segs, ["colorMaps", _])
+        && pq.format_param.is_none()
+        && (resp.status().is_success() || resp.status() == StatusCode::NOT_MODIFIED)
+    {
+        html::append_vary_accept(resp.headers_mut());
+    }
+    resp
 }
 
 #[cfg(feature = "pgstac")]

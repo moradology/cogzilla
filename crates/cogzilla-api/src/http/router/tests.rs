@@ -1009,3 +1009,59 @@ fn finish_unencoded_sets_vary_and_rejects_forbidden_identity() {
     assert_eq!(r.status(), StatusCode::NOT_ACCEPTABLE);
     assert!(r.headers().get(VARY).is_some());
 }
+
+#[tokio::test]
+async fn colormap_varies_on_accept_without_html_ui() {
+    let engine = Arc::new(TileEngine::new(1024 * 1024).with_disable_html_ui(true));
+    for accept in ["application/json", "image/png"] {
+        let request = || {
+            Request::builder()
+                .uri("/colorMaps/viridis")
+                .header(hyper::header::ACCEPT, accept)
+        };
+        let resp =
+            handle_bytes_request(Arc::clone(&engine), request().body(Bytes::new()).unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            resp.headers()[CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with(accept)
+        );
+        let cached = handle_bytes_request(
+            Arc::clone(&engine),
+            request()
+                .header(IF_NONE_MATCH, &resp.headers()[ETAG])
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+        for response in [&resp, &cached] {
+            assert!(response.headers().get_all(VARY).iter().any(|value| {
+                value
+                    .to_str()
+                    .unwrap()
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("Accept"))
+            }));
+        }
+    }
+}
+
+#[tokio::test]
+async fn colormap_png_rejects_forbidden_identity() {
+    let resp = handle_bytes_request(
+        Arc::new(TileEngine::new(1024 * 1024)),
+        Request::builder()
+            .method(Method::GET)
+            .uri("/colorMaps/viridis?format=png")
+            .header(ACCEPT_ENCODING, "gzip, identity;q=0")
+            .body(Bytes::new())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_ACCEPTABLE);
+    assert_eq!(resp.headers()[VARY], "Accept-Encoding");
+    assert!(resp.headers().contains_key(X_REQUEST_ID));
+}
