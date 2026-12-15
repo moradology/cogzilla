@@ -92,7 +92,7 @@ fn default_params<'a>(
         ground_meters_scale: None,
         is_geographic_crs: false,
         coord_map,
-        halo_axis_steps: None,
+        halo_ring: None,
         cog_tiles,
     }
 }
@@ -1151,8 +1151,17 @@ fn hpm_through_halo_ring(
         u_cols: (0..w).map(|x| u0 + x as f32).collect(),
         v_rows: (0..h).map(|y| v0 + y as f32).collect(),
     };
-    let steps = Some([(1.0, 0.0), (0.0, 1.0)]);
-    let ring = sample_halo_ring_with(w, h, &cmap, steps, r, pan);
+    let (rw, rh) = (w + 2 * r, h + 2 * r);
+    let projected = crate::bbox::geom::HaloRingUv {
+        halo: r,
+        uv: (0..rw * rh)
+            .map(|i| {
+                let (rx, ry) = ((i % rw) as f32 - r as f32, (i / rw) as f32 - r as f32);
+                (u0 + rx, v0 + ry)
+            })
+            .collect(),
+    };
+    let ring = sample_halo_ring_with(w, h, &cmap, Some(&projected), r, pan);
     let mut ms = vec![0.0f32; w * h];
     cmap.for_each_uv(w, h, |i, u, v| ms[i] = rgb(u, v));
     let params = cogzilla_kernel::PansharpenParams::from_weights(

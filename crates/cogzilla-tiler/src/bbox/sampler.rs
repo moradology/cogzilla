@@ -293,8 +293,8 @@ pub(super) struct BboxSamplerParams<'a> {
     pub ground_meters_scale: Option<(f64, f64)>,
     pub is_geographic_crs: bool,
     pub coord_map: &'a BboxCoordMap,
-    /// Fallback per-axis output-pixel steps for 1-wide/1-tall halo rings (see `BboxGridGeom`).
-    pub halo_axis_steps: Option<[(f32, f32); 2]>,
+    /// Exactly projected halo ring for 1-wide/1-tall outputs (see `BboxGridGeom::halo_ring`).
+    pub halo_ring: Option<&'a super::geom::HaloRingUv>,
     pub cog_tiles: &'a [Vec<Option<Arc<DecodedTile>>>],
 }
 
@@ -584,7 +584,7 @@ impl<'a> BboxSampler<'a> {
             self.w,
             self.h,
             self.coord_map,
-            self.halo_axis_steps,
+            self.halo_ring,
             halo,
             |u, v| {
                 if src.is_complex() {
@@ -759,7 +759,7 @@ impl<'a> BboxSampler<'a> {
                 self.w,
                 self.h,
                 self.coord_map,
-                self.halo_axis_steps,
+                self.halo_ring,
                 halo,
                 |u, v| {
                     cogzilla_kernel::sample_complex_pair_scaled(
@@ -777,7 +777,7 @@ impl<'a> BboxSampler<'a> {
                 self.w,
                 self.h,
                 self.coord_map,
-                self.halo_axis_steps,
+                self.halo_ring,
                 halo,
                 |u, v| {
                     cogzilla_kernel::sample_complex_pair_scaled(
@@ -892,14 +892,14 @@ impl<'a> BboxSampler<'a> {
 /// Sample a `(w + 2*halo) x (h + 2*halo)` ring by linearly extrapolating `(u, v)` `halo` px past
 /// each edge so spatial stencils stay seamless across adjacent tiles and non-square bboxes.
 ///
-/// Steps come from neighbouring output pixels; along an axis with a single output pixel there is
-/// no neighbour, so `axis_steps` (`[per +x, per +y]` in source pixels) supplies the real output
-/// pixel step. Without it the ring repeats the edge pixel (zero step).
+/// An axis with a single output pixel has no neighbour to extrapolate from, so those outputs take
+/// their ring from `projected` (each halo pixel projected exactly by the grid builder). Without
+/// it the ring repeats the edge pixel.
 pub(super) fn sample_halo_ring_with(
     w: usize,
     h: usize,
     coord_map: &BboxCoordMap,
-    axis_steps: Option<[(f32, f32); 2]>,
+    projected: Option<&super::geom::HaloRingUv>,
     halo: usize,
     mut eval: impl FnMut(f32, f32) -> f32,
 ) -> Vec<f32> {
@@ -909,7 +909,8 @@ pub(super) fn sample_halo_ring_with(
     if w == 0 || h == 0 {
         return ring;
     }
-    let [step_x, step_y] = axis_steps.unwrap_or([(0.0, 0.0); 2]);
+    let projected =
+        projected.filter(|p| p.halo >= halo && p.uv.len() == (w + 2 * p.halo) * (h + 2 * p.halo));
     // Source `(u, v)` at output column `px` (possibly outside the grid) on in-grid row `py`.
     let col_ext = |px: isize, py: usize| -> (f32, f32) {
         let cx = px.clamp(0, w as isize - 1);
@@ -923,8 +924,7 @@ pub(super) fn sample_halo_ring_with(
             let (un, vn) = coord_map.uv(n as usize, py, w, h);
             (u - un, v - vn)
         } else {
-            let s = dx.signum() as f32;
-            (s * step_x.0, s * step_x.1)
+            (0.0, 0.0)
         };
         let k = dx.unsigned_abs() as f32;
         (u + k * su, v + k * sv)
@@ -942,8 +942,7 @@ pub(super) fn sample_halo_ring_with(
             let (un, vn) = col_ext(px, n as usize);
             (u - un, v - vn)
         } else {
-            let s = dy.signum() as f32;
-            (s * step_y.0, s * step_y.1)
+            (0.0, 0.0)
         };
         let k = dy.unsigned_abs() as f32;
         (u + k * su, v + k * sv)
@@ -960,7 +959,13 @@ pub(super) fn sample_halo_ring_with(
             if interior_row && rx >= halo && rx < halo + w {
                 continue;
             }
-            let (u, v) = uv_ext(rx as isize - hi, ry as isize - hi);
+            let (u, v) = match projected {
+                Some(p) if w < 2 || h < 2 => {
+                    let (off, prw) = (p.halo - halo, w + 2 * p.halo);
+                    p.uv[(ry + off) * prw + rx + off]
+                }
+                _ => uv_ext(rx as isize - hi, ry as isize - hi),
+            };
             ring[ry * rw + rx] = eval(u, v);
         }
     }

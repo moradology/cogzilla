@@ -65,7 +65,7 @@ fn identity_resolved(w: usize, h: usize, crs: CrsModel) -> BboxResolvedRender {
             grid_w: 1,
             grid_h: 1,
             hole_cols: None,
-            halo_axis_steps: None,
+            halo_ring: None,
         },
     }
 }
