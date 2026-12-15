@@ -57,23 +57,71 @@
     flex: none;
   }
   .demo span { font-size: 11.5px; color: var(--muted); display: block; margin-top: 2px; }
+  #hud-stack {
+    position: absolute; top: 12px; left: 12px; right: 54px; z-index: 6;
+    display: flex; flex-direction: column; align-items: flex-start; gap: 8px;
+    pointer-events: none;
+  }
   #hud {
-    position: absolute; top: 12px; left: 12px; z-index: 6;
-    display: flex; align-items: center; gap: 13px; padding: 8px 13px;
-    background: rgba(20,23,28,0.92); border: 1px solid var(--line); border-radius: 8px;
-    font-size: 12px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    max-width: 100%;
   }
-  #hud b { display: block; font-size: 15px; font-variant-numeric: tabular-nums; }
-  #hud span { color: var(--muted); font-size: 10.5px; }
-  #compare-btn {
-    padding: 5px 10px; border-radius: 6px; font-size: 11.5px; font-weight: 600;
-    background: var(--panel); border: 1px solid var(--line); color: var(--text);
-    cursor: pointer; display: none; white-space: nowrap;
+  .hud-pill {
+    pointer-events: auto;
+    display: inline-flex; align-items: center;
+    background: rgba(16, 19, 24, 0.8);
+    backdrop-filter: blur(12px) saturate(1.2);
+    -webkit-backdrop-filter: blur(12px) saturate(1.2);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 10px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
   }
-  #compare-btn.visible { display: inline-block; }
-  #compare-btn[aria-pressed="true"] {
-    background: rgba(95,208,138,0.18); border-color: var(--accent); color: var(--accent);
+  .hud-stats {
+    height: 36px; padding: 0 11px; gap: 0;
   }
+  .hud-stat {
+    display: inline-flex; align-items: baseline; gap: 4px;
+    padding: 0 9px; white-space: nowrap;
+  }
+  .hud-stat:first-child { padding-left: 0; }
+  .hud-stat:last-child { padding-right: 0; }
+  .hud-stat + .hud-stat {
+    border-left: 1px solid rgba(255, 255, 255, 0.09);
+  }
+  .hud-stat b {
+    font-size: 12.5px; font-weight: 600; color: var(--text);
+    font-variant-numeric: tabular-nums; letter-spacing: -0.01em;
+  }
+  .hud-stat span {
+    font-size: 11px; color: var(--muted);
+  }
+  .hud-actions {
+    padding: 3px; gap: 2px;
+  }
+  .hud-actions:not(:has(.hud-btn.visible)) { display: none; }
+  .hud-btn {
+    height: 28px; padding: 0 9px; border-radius: 7px;
+    border: none; background: transparent; color: var(--text);
+    font: 500 12px/1 system-ui, -apple-system, sans-serif;
+    display: inline-flex; align-items: center; gap: 5px;
+    cursor: pointer; white-space: nowrap;
+    transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+  }
+  .hud-btn svg {
+    width: 13px; height: 13px; flex: none; opacity: 0.72;
+    transition: opacity 0.14s ease;
+  }
+  .hud-btn:hover {
+    background: rgba(255, 255, 255, 0.09); color: #fff;
+  }
+  .hud-btn:hover svg { opacity: 1; }
+  .hud-btn[aria-pressed="true"] {
+    background: rgba(95, 208, 138, 0.18); color: var(--accent);
+    box-shadow: inset 0 0 0 1px rgba(95, 208, 138, 0.42);
+  }
+  .hud-btn[aria-pressed="true"] svg { opacity: 1; }
+  #compare-btn, #export-btn { display: none; }
+  #compare-btn.visible, #export-btn.visible { display: inline-flex; }
   #divider {
     position: absolute; top: 0; bottom: 0; left: 50%; width: 2px;
     background: var(--accent); z-index: 5; display: none; cursor: ew-resize;
@@ -98,18 +146,12 @@
     text-align: center; font-size: 11.5px; color: var(--muted); flex: none;
   }
   #dropzone.over { border-color: var(--accent); color: var(--accent); }
-  #export-btn {
-    padding: 4px 9px; border-radius: 5px; font-size: 11px; font-weight: 600;
-    background: var(--panel); border: 1px solid var(--line); color: var(--text); cursor: pointer;
-    display: none;
-  }
-  #export-btn.visible { display: inline-block; }
-  #export-btn[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: rgba(95,208,138,0.12); }
   #export-bar {
-    position: absolute; top: 58px; left: 12px; z-index: 6; display: none;
-    flex-direction: column; gap: 6px; width: 290px; padding: 10px 11px;
-    background: rgba(20,23,28,0.94); border: 1px solid var(--line); border-radius: 7px;
-    backdrop-filter: blur(6px); font-size: 11.5px;
+    pointer-events: auto; display: none;
+    flex-direction: column; gap: 6px; width: 296px; max-width: 100%; padding: 10px 11px;
+    background: rgba(16, 19, 24, 0.9); border: 1px solid rgba(255, 255, 255, 0.09); border-radius: 10px;
+    backdrop-filter: blur(12px) saturate(1.2); -webkit-backdrop-filter: blur(12px) saturate(1.2);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35); font-size: 11.5px;
   }
   #export-bar.active { display: flex; }
   #export-bar .ex-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
@@ -121,10 +163,11 @@
   #export-extent { font-family: ui-monospace, monospace; font-size: 10px; color: var(--muted); }
   #export-bar .ex-actions { display: flex; gap: 6px; }
   #export-bar button {
-    flex: 1; padding: 5px 7px; border-radius: 5px; font-size: 11px; font-weight: 600;
+    flex: 1; padding: 5px 8px; border-radius: 5px; font-size: 11px; font-weight: 600;
     background: var(--panel); border: 1px solid var(--line); color: var(--text); cursor: pointer;
+    white-space: nowrap;
   }
-  #export-bar button.primary { background: rgba(95,208,138,0.18); border-color: var(--accent); color: var(--accent); }
+  #export-bar button.primary { flex: 1.4; background: rgba(95,208,138,0.18); border-color: var(--accent); color: var(--accent); }
   #export-bar button:disabled { opacity: 0.45; cursor: not-allowed; }
   #export-status { font-size: 11px; color: #f0a35e; min-height: 15px; }
   #stac-panel {
@@ -175,23 +218,17 @@
   #stac-panel .stac-toggle input { width: auto; margin: 0; }
   #stac-scenes li b { color: var(--accent); margin-right: 4px; }
   #status { margin-top: 6px; font-size: 11.5px; color: #f0a35e; min-height: 16px; flex: none; }
-  #viewshed-btn, #qmesh-btn {
-    background: var(--bg); color: var(--fg); border: 1px solid var(--line);
-    border-radius: 6px; padding: 5px 9px; font: inherit; font-size: 11.5px; cursor: pointer;
-  }
-  #viewshed-btn[aria-pressed="true"], #qmesh-btn[aria-pressed="true"] {
-    border-color: var(--accent); color: var(--accent); background: rgba(95, 208, 138, 0.12);
-  }
   #viewshed-bar {
     position: absolute; left: 12px; bottom: 12px; z-index: 14;
-    background: rgba(20, 23, 28, 0.92); backdrop-filter: blur(8px);
-    border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px;
+    background: rgba(16, 19, 24, 0.88); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.09); border-radius: 10px; padding: 8px 12px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
     font-size: 11.5px; color: var(--muted); display: flex; flex-wrap: wrap;
     align-items: center; gap: 10px; max-width: 580px;
   }
   #viewshed-bar[hidden] { display: none; }
   #viewshed-bar b { color: var(--accent); font-weight: 600; }
-  #viewshed-bar label { display: inline-flex; align-items: center; gap: 5px; color: var(--fg); font-variant-numeric: tabular-nums; }
+  #viewshed-bar label { display: inline-flex; align-items: center; gap: 5px; color: var(--text); font-variant-numeric: tabular-nums; }
   #viewshed-bar input[type="range"] { width: 78px; accent-color: var(--accent); }
   #qmesh-hud {
     position: absolute; bottom: 26px; left: 12px; right: 12px;
@@ -200,14 +237,17 @@
   #qmesh-hud[hidden] { display: none; }
   #qmesh-bar {
     display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
-    padding: 8px 14px; background: rgba(20, 23, 28, 0.95);
-    border: 1px solid var(--line); border-radius: 8px; font-size: 12px; color: var(--muted);
+    padding: 8px 14px; background: rgba(16, 19, 24, 0.88);
+    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.09); border-radius: 10px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
+    font-size: 12px; color: var(--muted);
   }
-  #qmesh-bar b { color: var(--fg); font-size: 13px; }
-  #qmesh-bar label { display: inline-flex; align-items: center; gap: 5px; color: var(--fg); font-variant-numeric: tabular-nums; }
+  #qmesh-bar b { color: var(--text); font-size: 13px; }
+  #qmesh-bar label { display: inline-flex; align-items: center; gap: 5px; color: var(--text); font-variant-numeric: tabular-nums; }
   #qmesh-bar input[type="range"] { width: 84px; accent-color: var(--accent); }
   #qmesh-bar select {
-    background: var(--bg); color: var(--fg); border: 1px solid var(--line);
+    background: var(--bg); color: var(--text); border: 1px solid var(--line);
     border-radius: 4px; padding: 3px 8px; font-size: 12px; cursor: pointer;
   }
   #qmesh-stats { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--accent); font-size: 11.5px; }
@@ -224,9 +264,13 @@
     #stac-panel button { min-height: 36px; font-size: 13px; }
     #stac-scenes { max-height: 140px; }
     .tag { display: none; }
-    #hud { top: 8px; left: 8px; right: 50px; gap: 8px; padding: 6px 9px; flex-wrap: wrap; }
-    #hud b { font-size: 13px; }
-    #hud span { font-size: 9.5px; }
+    #hud-stack { top: 8px; left: 8px; right: 48px; gap: 6px; }
+    #hud { gap: 6px; }
+    .hud-stats { height: 32px; padding: 0 8px; }
+    .hud-stat { padding: 0 6px; }
+    .hud-stat b { font-size: 11.5px; }
+    .hud-stat span { font-size: 10px; }
+    .hud-btn { height: 24px; padding: 0 7px; font-size: 11px; }
   }
 </style>
 </head>
@@ -306,14 +350,56 @@
   <div id="divider" title="Drag to compare"></div>
   <div id="cmp-left" class="cmp-label"></div>
   <div id="cmp-right" class="cmp-label"></div>
-  <div id="hud">
-    <div><b id="s-tiles">0</b><span>tiles</span></div>
-    <div><b id="s-hit">–</b><span>cache hit</span></div>
-    <div><b id="s-bytes">0 B</b><span>fetched</span></div>
-    <button id="compare-btn" type="button" aria-pressed="false">Split Compare</button>
-    <button id="viewshed-btn" type="button" aria-pressed="false">Viewshed</button>
-    <button id="qmesh-btn" type="button" aria-pressed="false">3D Mesh (.terrain)</button>
-    <button id="export-btn" type="button" aria-pressed="false">Export COG</button>
+  <div id="hud-stack">
+    <div id="hud">
+      <div class="hud-pill hud-stats" aria-label="Tile rendering stats">
+        <div class="hud-stat"><b id="s-tiles">0</b><span>tiles</span></div>
+        <div class="hud-stat"><b id="s-hit">–</b><span>hit</span></div>
+        <div class="hud-stat"><b id="s-bytes">0 B</b><span>fetched</span></div>
+      </div>
+      <div class="hud-pill hud-actions" role="toolbar" aria-label="View actions">
+        <button class="hud-btn" id="compare-btn" type="button" aria-pressed="false" title="Split-screen before/after comparison">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M8 1.5v13"/></svg>
+          Compare
+        </button>
+        <button class="hud-btn" id="export-btn" type="button" aria-pressed="false" title="Export viewport as Cloud Optimized GeoTIFF">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.5m0 0-3-3m3 3 3-3M2.5 11.5v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1.5"/></svg>
+          Export COG
+        </button>
+      </div>
+    </div>
+    <div id="export-bar" aria-label="Export Cloud Optimized GeoTIFF">
+      <div class="ex-row">
+        <label>Output Size
+          <select id="ex-size">
+            <option value="256">256 × 256</option>
+            <option value="512" selected>512 × 512</option>
+            <option value="1024">1024 × 1024</option>
+            <option value="2048">2048 × 2048</option>
+          </select>
+        </label>
+        <label>Output CRS
+          <select id="ex-crs">
+            <option value="native" selected>Source native</option>
+            <option value="EPSG:3857">EPSG:3857</option>
+            <option value="EPSG:4326">EPSG:4326</option>
+          </select>
+        </label>
+      </div>
+      <label>Product
+        <select id="ex-mode">
+          <option value="product" selected>Active product (derived / mosaic / crop)</option>
+          <option value="crop">Plain source crop (preserve native dtype)</option>
+        </select>
+      </label>
+      <div id="export-extent"></div>
+      <div class="ex-actions">
+        <button id="ex-save" type="button" class="primary">Download COG</button>
+        <button id="ex-cancel" type="button" disabled>Cancel</button>
+        <button id="ex-reopen" type="button" disabled>Re-open</button>
+      </div>
+      <div id="export-status"></div>
+    </div>
   </div>
   <div id="viewshed-bar" hidden>
     <b>WASM Geodesic Viewshed</b>
@@ -331,38 +417,6 @@
       <label><input id="qm-wire" type="checkbox" checked /> Wireframe</label>
       <span id="qmesh-stats">Rendering .terrain in WASM…</span>
     </div>
-  </div>
-  <div id="export-bar" aria-label="Export Cloud Optimized GeoTIFF">
-    <div class="ex-row">
-      <label>Output Size
-        <select id="ex-size">
-          <option value="256">256 × 256</option>
-          <option value="512" selected>512 × 512</option>
-          <option value="1024">1024 × 1024</option>
-          <option value="2048">2048 × 2048</option>
-        </select>
-      </label>
-      <label>Output CRS
-        <select id="ex-crs">
-          <option value="native" selected>Source native</option>
-          <option value="EPSG:3857">EPSG:3857</option>
-          <option value="EPSG:4326">EPSG:4326</option>
-        </select>
-      </label>
-    </div>
-    <label>Product
-      <select id="ex-mode">
-        <option value="product" selected>Active product (derived / mosaic / crop)</option>
-        <option value="crop">Plain source crop (preserve native dtype)</option>
-      </select>
-    </label>
-    <div id="export-extent"></div>
-    <div class="ex-actions">
-      <button id="ex-save" type="button" class="primary">Download COG</button>
-      <button id="ex-cancel" type="button" disabled>Cancel</button>
-      <button id="ex-reopen" type="button" disabled>Re-open</button>
-    </div>
-    <div id="export-status"></div>
   </div>
 </div>
 
@@ -1203,7 +1257,7 @@ window.addEventListener('keydown', (e) => {
 mapWrapEl.addEventListener('pointerdown', (e) => {
   if (!drawingBox || drawPointerId !== null) return;
   if (e.pointerType === 'mouse' && e.button !== 0) return;
-  if (e.target.closest('#hud, .maplibregl-ctrl-top-right, .maplibregl-ctrl-bottom-right')) return;
+  if (e.target.closest('#hud-stack, .maplibregl-ctrl-top-right, .maplibregl-ctrl-bottom-right')) return;
   e.preventDefault();
   drawPointerId = e.pointerId;
   const rect = mapWrapEl.getBoundingClientRect();
@@ -1615,7 +1669,6 @@ function clearViewshedOverlay() {
 function setViewshedMode(on) {
   if (on && meshLayer) closeQmesh();
   viewshedMode = Boolean(on);
-  $('viewshed-btn').setAttribute('aria-pressed', String(viewshedMode));
   $('viewshed-bar').hidden = !viewshedMode;
   if (!viewshedMode) {
     viewshedReqId++;
@@ -1678,14 +1731,6 @@ map.on('click', (ev) => {
   const { lng, lat } = ev.lngLat.wrap();
   void runWasmViewshed(lng, lat);
 });
-$('viewshed-btn').addEventListener('click', () => {
-  setViewshedMode(!viewshedMode);
-  if (viewshedMode && !viewshedObserver) {
-    if (!(activeDemo?.cat === 'terrain' && activeDemo.url)) map.jumpTo({ ...RAINIER, pitch: 0, bearing: 0, center: [-121.7603, 46.8523] });
-    const c = map.getCenter().wrap();
-    void runWasmViewshed(c.lng, c.lat);
-  }
-});
 for (const [id, lbl, suffix] of [['vs-radius', 'vs-radius-val', ' km'], ['vs-obs', 'vs-obs-val', ' m'], ['vs-tgt', 'vs-tgt-val', ' m']]) {
   $(id).addEventListener('input', () => { $(lbl).textContent = $(id).value + suffix; });
   $(id).addEventListener('change', () => { if (viewshedMode && viewshedObserver) void runWasmViewshed(viewshedObserver[0], viewshedObserver[1]); });
@@ -1704,7 +1749,6 @@ function closeQmesh() {
   if (previousTerrain && map.getSource(previousTerrain.source)) map.setTerrain(previousTerrain);
   previousTerrain = null;
   $('qmesh-hud').hidden = true;
-  $('qmesh-btn').setAttribute('aria-pressed', 'false');
 }
 
 function openQmesh(demUrl, center) {
@@ -1715,7 +1759,6 @@ function openQmesh(demUrl, center) {
   map.jumpTo({ center, pitch: 58, bearing: 20, zoom: 10.5 });
   meshLayer = createTerrainLayer(map, demUrl, fetchMeshTile);
   $('qmesh-hud').hidden = false;
-  $('qmesh-btn').setAttribute('aria-pressed', 'true');
   try {
     map.addLayer(meshLayer);
   } catch (err) {
@@ -1724,11 +1767,6 @@ function openQmesh(demUrl, center) {
   }
 }
 
-$('qmesh-btn').addEventListener('click', () => {
-  if (meshLayer) return closeQmesh();
-  const dem = activeDemo?.cat === 'terrain' && activeDemo.url;
-  openQmesh(dem || DEM_RAINIER, dem ? map.getCenter().wrap() : RAINIER.center);
-});
 $('qm-error').addEventListener('input', () => { $('qm-error-val').textContent = $('qm-error').value + ' m'; });
 for (const id of ['qm-grid', 'qm-error']) $(id).addEventListener('change', () => meshLayer?.refresh());
 $('qm-exag').addEventListener('input', () => {
