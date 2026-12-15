@@ -1,7 +1,7 @@
 //! Regression tests for GitHub issue #1699:
 //! 1. Unsupported v3 `chunk_grid.name` & `chunk_key_encoding.name` mark arrays unreadable.
 //! 2. Complex `[re, im]` storage fill values (unwritten chunk + missing shard) & malformed fill errors.
-//! 3. Invalid v3 `bytes` endianness & unsupported outer codecs around `sharding_indexed`.
+//! 3. Invalid v3 `bytes` endianness & outer codecs around `sharding_indexed`.
 //! 4. Rank-checked `dimension_names` / `_ARRAY_DIMENSIONS`.
 //! 5. Unlistable Zarr group explicit state vs genuinely empty listed groups (v2 & v3).
 
@@ -254,7 +254,7 @@ async fn complex64_fill_propagates_through_unwritten_chunk_and_missing_shard_and
 }
 
 #[test]
-fn invalid_bytes_endianness_and_outer_sharding_codecs_are_rejected() {
+fn invalid_bytes_endianness_is_rejected_and_wrapped_shards_use_full_chunks() {
     // 1. Invalid endianness string in v3 bytes codec fails at metadata parse.
     let bad_endian = v3_arr_meta(
         &[2, 2],
@@ -307,7 +307,7 @@ fn invalid_bytes_endianness_and_outer_sharding_codecs_are_rejected() {
         "expected BadField from decode_chunk_bytes, got {err_decode:?}"
     );
 
-    // 3. Unsupported outer codec around sharding_indexed is rejected (both after and before).
+    // 3. Outer codecs before or after sharding_indexed require a full chunk plan (#2988).
     let le = json!([{"name": "bytes", "configuration": {"endian": "little"}}]);
     let be = json!([{"name": "bytes", "configuration": {"endian": "big"}}]);
     for codecs in [
@@ -316,8 +316,8 @@ fn invalid_bytes_endianness_and_outer_sharding_codecs_are_rejected() {
     ] {
         let meta =
             ArrayMeta::from_v3_value(&v3_arr_meta(&[4, 4], "float32", json!(0.0), codecs)).unwrap();
-        let err = ShardingConfig::from_meta(&meta).unwrap_err();
-        assert_eq!(err.kind(), ZarrErrorKind::Unsupported, "{err}");
+        assert!(meta.stage_plan.is_some());
+        assert!(ShardingConfig::from_meta(&meta).unwrap().is_none());
     }
 
     // 4. Valid big-endian inner `bytes` inside `sharding_indexed` continues to succeed.

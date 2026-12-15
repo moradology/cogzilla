@@ -16,7 +16,7 @@ use crate::crs::{ZarrCrs, resolve_crs, resolve_crs_with_units_inner};
 use crate::curvilinear::CurvilinearGrid2D;
 use crate::{
     ArrangedDims, ArrayMeta, GroupView, SampleType, ZarrCaps, ZarrError, ZarrStore, arrange_dims,
-    decode_chunk_bytes, decode_string_chunk,
+    decode_string_chunk,
 };
 
 const X_NAMES: &[&str] = &[
@@ -1576,11 +1576,14 @@ pub async fn read_coord_1d_values_with_caps(
         .collect();
     let batch_size =
         crate::virtual_store::chunk_batch_size(16, c.saturating_mul(meta.dtype.bytes_per_sample()));
-    let inner_meta = sharding.as_ref().map(|cfg| ArrayMeta {
-        chunk_shape: cfg.inner_chunk_shape.clone(),
-        codecs: cfg.inner_codecs.clone(),
-        ..meta.clone()
-    });
+    let inner_meta = sharding
+        .as_ref()
+        .filter(|_| meta.is_string())
+        .map(|cfg| ArrayMeta {
+            chunk_shape: cfg.inner_chunk_shape.clone(),
+            codecs: cfg.inner_codecs.clone(),
+            ..meta.clone()
+        });
     let decode_meta = inner_meta.as_ref().unwrap_or(meta);
     let index_cache = crate::ShardIndexCache::new();
     let mut revisions = rustc_hash::FxHashMap::default();
@@ -1628,7 +1631,9 @@ pub async fn read_coord_1d_values_with_caps(
                 continue;
             }
             let bytes = match raw {
-                Some(raw) => decode_chunk_bytes(decode_meta, &raw, key)?,
+                Some(raw) => {
+                    crate::reader::decode_nd_chunk_raw(meta, sharding.as_ref(), &raw, key)?
+                }
                 None => {
                     let (sample, width) = crate::reader::encode_storage_fill_sample_bytes(
                         meta, meta.dtype,
