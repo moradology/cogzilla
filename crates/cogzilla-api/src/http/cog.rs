@@ -45,7 +45,7 @@ use crate::http::responses::{
     TileGeoOpts, attach_geo_headers, attach_tile_geo_headers_opts, error_to_http_response,
     to_http_response, to_http_response_cached,
 };
-use crate::http::stac::helpers::resolve_bbox_dst_crs;
+use crate::http::stac::helpers::{resolve_bbox_dst_crs, resolve_feature_target};
 use crate::http::wms::handle_cog_wms;
 use crate::http::{RequestCtx, Resp};
 use crate::http::{analytics, contours, viewshed};
@@ -54,7 +54,6 @@ use crate::stats::{
 };
 use bytes::Bytes;
 use cogzilla_tiler::GeoBox;
-use cogzilla_tiler::PolygonMaskCrsExt;
 use cogzilla_tiler::TileCoord;
 use cogzilla_tiler::TilerError;
 use cogzilla_tiler::analytics::{
@@ -1660,19 +1659,7 @@ where
     let (mask, bbox) = read_feature_polygon_mask(req.into_body(), pq.coord_crs.as_ref()).await?;
     let r = prepare_cog_render(engine, pq, ext_opt, auto_fmt).await?;
     let grid_cog = target_grid_cog(&r.cogs, &r.render.style);
-    let eff_dst = resolve_bbox_dst_crs(pq);
-    let (dst_crs, out_bbox, out_epsg) = if let Some((dst_crs, dst_epsg)) = eff_dst {
-        let dst_bbox = if pq.coord_crs_epsg == Some(dst_epsg) {
-            mask.raw_bbox
-        } else if let Some(b) = mask.bbox_in_crs(&dst_crs) {
-            b
-        } else {
-            reproject_wgs84_bounds(bbox, &dst_crs)?
-        };
-        (dst_crs, dst_bbox, dst_epsg)
-    } else {
-        (cogzilla_tiler::CrsModel::WGS84, bbox, 4326u16)
-    };
+    let (dst_crs, out_bbox, out_epsg) = resolve_feature_target(pq, &mask)?;
     let resample = resolve_resample(Some(engine), pq, Some(grid_cog), out_epsg);
     let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
         resolve_bbox_query_dims_with_ortho(

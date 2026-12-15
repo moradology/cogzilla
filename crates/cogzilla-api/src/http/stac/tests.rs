@@ -1,4 +1,10 @@
 use super::stac_allowed_methods;
+use crate::engine::TileEngine;
+use crate::http::test_support::{TempTestFile, send_req};
+use cogzilla_tiler::SampleType;
+use hyper::{Method, StatusCode};
+use serde_json::json;
+use std::sync::Arc;
 
 #[test]
 fn stac_allowed_methods_get_post_head_routes() {
@@ -73,5 +79,138 @@ fn stac_allowed_methods_unknown_routes() {
         &["a", "b", "tilejson.json"][..],
     ] {
         assert_eq!(stac_allowed_methods(route), None, "route={route:?}");
+    }
+}
+
+const UTM: [f64; 4] = [680000., 5500000., 712000., 5508000.];
+
+async fn feature_tiff(
+    epsg: u16,
+    bounds: [f64; 4],
+    ring: &[[f64; 2]],
+    query: &str,
+) -> (hyper::HeaderMap, bytes::Bytes) {
+    let values: Vec<_> = (0..256).map(|i| f64::from(1 + i % 255)).collect();
+    let tif = TempTestFile::write_geotiff(
+        "feature",
+        epsg,
+        bounds,
+        1,
+        SampleType::Uint8,
+        &values,
+        32,
+        8,
+    );
+    let item = TempTestFile::write_json(
+        "feature",
+        &json!({
+            "type":"Feature", "id":"grid", "stac_version":"1.0.0",
+            "geometry":null, "properties":{},
+            "assets":{"data":{"href":tif.url(),"type":"image/tiff; application=geotiff"}}
+        }),
+    );
+    let polygon = json!({"type":"Polygon","coordinates":[ring]}).to_string();
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let uri = format!(
+        "/stac/feature.tif?url={}&assets=data&resampling=nearest&{query}",
+        item.url()
+    );
+    let (status, headers, bytes) = send_req(&engine, Method::POST, &uri, &[], polygon).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    (headers, bytes)
+}
+
+async fn assert_native_grid(epsg: u16, bounds: [f64; 4], query: &str) {
+    let [w, s, e, n] = bounds;
+    let ring = [[w, s], [e, s], [e, n], [w, n], [w, s]];
+    let (headers, bytes) = feature_tiff(epsg, bounds, &ring, query).await;
+    let index = cogzilla_tiff::parse_cog(&bytes).unwrap();
+    let image = index.full_res();
+    assert_eq!(
+        index
+            .geo_keys
+            .projected_cs_type
+            .or(index.geo_keys.geographic_type),
+        Some(epsg)
+    );
+    assert_eq!(headers["content-bbox"], format!("{w},{s},{e},{n}"));
+    assert_eq!((image.width, image.height), (32, 8));
+    assert_eq!(image.pixel_to_crs.forward(0., 0.), (w, n));
+    assert_eq!(image.pixel_to_crs.forward(32., 8.), (e, s));
+    assert_eq!(image.sample_type, SampleType::Uint8);
+    assert_eq!(image.samples_per_pixel, 1);
+    let start = image.tile_offsets[0] as usize;
+    assert_eq!(
+        &bytes[start..start + 256],
+        (1..=255u8).chain([1]).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn feature_preserves_utm_grid_and_pixels() {
+    assert_native_grid(
+        32631,
+        UTM,
+        "coord_crs=EPSG:32631&dst_crs=EPSG:32631&return_mask=false",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn feature_defaults_to_wgs84() {
+    assert_native_grid(4326, [2., 48., 6., 49.], "return_mask=false").await;
+}
+
+#[tokio::test]
+async fn feature_projects_vertices_and_mask_into_destination_grid() {
+    use cogzilla_tiler::CrsModel;
+
+    let [w, s, e, n] = UTM;
+    let ring = [[w, s], [e, s], [w, n], [w, s]];
+    let src = CrsModel::from_epsg(32631).unwrap();
+    // The neighboring UTM zone rotates the grid, exposing projection of an envelope.
+    for code in [32632, 3857, 4326] {
+        let query =
+            format!("coord_crs=EPSG:32631&dst_crs=EPSG:{code}&width=32&height=8&return_mask=true");
+        let (_, bytes) = feature_tiff(32631, UTM, &ring, &query).await;
+        let index = cogzilla_tiff::parse_cog(&bytes).unwrap();
+        let image = index.full_res();
+        let dst = CrsModel::from_epsg(code).unwrap();
+        let vertices = ring.map(|[x, y]| {
+            let (lon, lat) = src.to_lonlat_deg(x, y);
+            dst.from_lonlat_deg(lon, lat)
+        });
+        let xs = vertices.map(|p| p.0);
+        let ys = vertices.map(|p| p.1);
+        let min = |a: [f64; 4]| a.into_iter().reduce(f64::min).unwrap();
+        let max = |a: [f64; 4]| a.into_iter().reduce(f64::max).unwrap();
+        let (left, top) = image.pixel_to_crs.forward(0., 0.);
+        let (right, bottom) = image.pixel_to_crs.forward(32., 8.);
+        for (actual, expected) in [
+            (left, min(xs)),
+            (right, max(xs)),
+            (top, max(ys)),
+            (bottom, min(ys)),
+        ] {
+            assert!(
+                (actual - expected).abs() < 1e-8,
+                "EPSG:{code}: {actual} vs {expected}"
+            );
+        }
+        // Uint8 GeoTIFFs interleave the data and alpha samples.
+        assert_eq!(
+            (image.width, image.height, image.samples_per_pixel),
+            (32, 8, 2)
+        );
+        assert_eq!(image.sample_type, SampleType::Uint8);
+        let start = image.tile_offsets[0] as usize;
+        let alpha = |x: usize, y: usize| bytes[start + 2 * (y * 32 + x) + 1];
+        assert_eq!(alpha(6, 5), 255);
+        assert_eq!(alpha(25, 2), 0);
     }
 }
