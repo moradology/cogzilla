@@ -139,6 +139,18 @@ pub struct ZarrRenderSpec {
 }
 
 impl ZarrRenderSpec {
+    /// Expressions consume filtered linear power, even when the filter requests dB.
+    pub(crate) fn speckle_filter(&self) -> Option<SpeckleAlgorithm> {
+        let Some(ZarrAlg::Speckle(alg)) = self.alg else {
+            return None;
+        };
+        Some(if self.expr.is_some() {
+            alg.with_to_db(false)
+        } else {
+            alg
+        })
+    }
+
     /// Compile a single-band Zarr expression (`b1`) or preset spectral expression.
     pub fn compile_single_band_expr(s: &str) -> Result<ExprProgram, ZarrError> {
         let prog = if let Some(preset) = crate::style::resolve::resolve_expression_preset(s) {

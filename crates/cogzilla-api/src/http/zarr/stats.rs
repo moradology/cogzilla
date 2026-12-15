@@ -281,7 +281,7 @@ pub(super) async fn handle_post_feature(
     let spec = zarr_render_spec_from_query(q)?;
     let (fmt, content_type) = parse_output_format(ext, q)?;
     let reader = open_zarr_reader(engine, q, true, false).await?;
-    let (opts, _) = resolve_zarr_auto_rescale(engine, &reader, q).await?;
+    let (opts, _) = resolve_zarr_auto_rescale(engine, &reader, q, &spec).await?;
     let (out_w, out_h) = dims.unwrap_or((256, 256));
     let (dst_crs, dst_epsg, dst_bounds) =
         resolve_zarr_feature_bounds(&mask, wgs_bbox, q.coord_crs, q.dst_crs)?;

@@ -236,7 +236,7 @@ fn gcp_nonlinear_warp_line_measurement_uses_gcp_poly_not_affine() {
     let geom_aff = ExactGeomContext::build(&proj, &crs, &ifd.pixel_to_crs, None)
         .expect("build with affine only");
 
-    let pixels = vec![1.0_f32; geom_gcp.n_px];
+    let pixels = vec![1.0_f32; geom_gcp.cov().len()];
     let opts = StatsOptions::default();
     let st_gcp = geom_gcp.stats_for_plane(&pixels, "b1", &opts).unwrap();
     let st_aff = geom_aff.stats_for_plane(&pixels, "b1", &opts).unwrap();

@@ -51,7 +51,7 @@ use partitions::{
     sum_partition_rows, union_partition_bounds, uri_is_remote,
 };
 use query::{BoundedQueryCache, surviving_rgs_in_partition};
-pub use query::{SceneExtent, query_geoparquet_extents};
+pub use query::{SceneExtent, normalize_query_bbox, query_geoparquet_extents};
 
 const DEFAULT_SCAN_LIMIT: usize = 200;
 const MAX_SCAN_LIMIT: usize = 2000;

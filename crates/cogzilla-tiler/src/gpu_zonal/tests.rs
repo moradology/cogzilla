@@ -287,7 +287,8 @@ fn stats_to_json_with_values_recomputes_histogram_and_formats_all_fields() {
             description: "band_1",
             opts: &opts,
             dtype: HistDtype::Float32,
-            values: Some((&values, &cov)),
+            source: HistogramSource::Band(&values),
+            cov: &cov,
         },
     );
 
@@ -354,7 +355,8 @@ fn stats_to_json_without_values_uses_gpu_hist_counts_and_omits_empty_description
             description: "",
             opts: &opts,
             dtype: HistDtype::Float32,
-            values: None,
+            source: HistogramSource::Expression(&ExprProgram::compile("b1").unwrap(), &[]),
+            cov: &[],
         },
     );
 
@@ -396,7 +398,8 @@ fn stats_to_json_constant_value_without_values_places_mass_in_single_bin() {
             description: "const",
             opts: &opts,
             dtype: HistDtype::Float32,
-            values: None,
+            source: HistogramSource::Expression(&ExprProgram::compile("b1").unwrap(), &[]),
+            cov: &[],
         },
     );
 
@@ -456,7 +459,8 @@ fn stats_to_json_zero_valid_all_masked() {
             description: "empty",
             opts: &opts,
             dtype: HistDtype::Float32,
-            values: Some((&[f32::NAN; 8], &[1.0; 8])),
+            source: HistogramSource::Band(&[f32::NAN; 8]),
+            cov: &[1.0; 8],
         },
     );
     assert_eq!(json["valid_pixels"].as_f64().unwrap(), 0.0);
@@ -874,4 +878,42 @@ fn gpu_exprs_parity_with_cpu_weighted_stats() {
             "expr field {key} mismatch: gpu={g} cpu={c} tol={tol}"
         );
     }
+}
+
+#[test]
+fn expression_histogram_recounts_at_rounded_cpu_edges() {
+    // The nearest f32 to 0.7 lies below the GPU's f64 threshold. It is
+    // exactly the lower edge of bin 7 in the CPU Float32 histogram.
+    let mut gs = sample_gpu_stats();
+    gs.min = 0.;
+    gs.max = 1.;
+    gs.hist_edges = (0..=10).map(|i| i as f64 / 10.).collect();
+    gs.hist_counts = vec![1., 0., 0., 0., 0., 0., 0.5, 0., 0., 1.];
+    let opts = StatsOptions {
+        histogram_bins: 10,
+        ..Default::default()
+    };
+    let prog = ExprProgram::compile("b2 * 2").unwrap();
+    let bands = [(2, vec![0., 0.35, 0.5])];
+    let cov = [1., 0.5, 1.];
+    let result = weighted_gpu_stats_to_json(
+        &gs,
+        WeightedGpuStatsFormat {
+            area_scale: 1.,
+            total_poly_area_px: None,
+            description: "b2 * 2",
+            opts: &opts,
+            dtype: HistDtype::Float32,
+            source: HistogramSource::Expression(&prog, &bands),
+            cov: &cov,
+        },
+    );
+    let edges = opts
+        .histogram_bin_edges(Some((0., 1.)), HistDtype::Float32)
+        .unwrap();
+    assert_eq!(edges[7], f64::from(0.7f32));
+    assert_eq!(
+        result["histogram"],
+        serde_json::json!([[1., 0., 0., 0., 0., 0., 0., 0.5, 0., 1.], edges])
+    );
 }

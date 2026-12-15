@@ -432,7 +432,6 @@ pub(crate) struct ExactGeomContext {
     pub geom: ZonalGeom,
     pub win_w: usize,
     pub win_h: usize,
-    pub n_px: usize,
 }
 
 impl ExactGeomContext {
@@ -452,7 +451,6 @@ impl ExactGeomContext {
             geom,
             win_w: w.width,
             win_h: w.height,
-            n_px: w.width.saturating_mul(w.height),
         })
     }
 
@@ -540,63 +538,7 @@ impl ExactGeomContext {
         let cov = self.cov();
         let mut expr_bufs: Vec<(&str, Vec<f32>)> = Vec::with_capacity(exprs.len());
         for (desc, prog) in exprs {
-            let mut expr_px = vec![f32::NAN; self.n_px];
-            let slot_bufs: Vec<Option<&[f32]>> = prog
-                .used_bands
-                .iter()
-                .map(|&b1| {
-                    band_bufs
-                        .iter()
-                        .find(|(k, _)| *k == b1)
-                        .map(|(_, buf)| buf.as_slice())
-                })
-                .collect();
-            let allow_nan = prog.contains_where();
-            let eval_chunk = |start: usize, dst: &mut [f32]| {
-                let mut b_vals = vec![0.0_f32; slot_bufs.len()];
-                for (j, out_v) in dst.iter_mut().enumerate() {
-                    let i = start + j;
-                    if cov[i] <= COV_EPS {
-                        continue;
-                    }
-                    let mut all_valid = true;
-                    for (slot, buf_opt) in slot_bufs.iter().enumerate() {
-                        let v = buf_opt.map_or(f32::NAN, |buf| buf[i]);
-                        if !v.is_finite() {
-                            if allow_nan {
-                                b_vals[slot] = f32::NAN;
-                                continue;
-                            }
-                            all_valid = false;
-                            break;
-                        }
-                        b_vals[slot] = v;
-                    }
-                    if all_valid {
-                        let r = prog.eval(&b_vals);
-                        if r.is_finite() {
-                            *out_v = r;
-                        }
-                    }
-                }
-            };
-            #[cfg(not(target_arch = "wasm32"))]
-            if self.n_px >= 65_536 {
-                let threads = std::thread::available_parallelism()
-                    .map(|p| p.get().clamp(2, 8))
-                    .unwrap_or(4);
-                let chunk = self.n_px.div_ceil(threads);
-                std::thread::scope(|s| {
-                    for (ci, dst) in expr_px.chunks_mut(chunk).enumerate() {
-                        let off = ci * chunk;
-                        s.spawn(move || eval_chunk(off, dst));
-                    }
-                });
-            } else {
-                eval_chunk(0, &mut expr_px);
-            }
-            #[cfg(target_arch = "wasm32")]
-            eval_chunk(0, &mut expr_px);
+            let expr_px = eval_zonal_expr_plane(prog, band_bufs, cov);
             expr_bufs.push((desc.as_str(), expr_px));
         }
 
@@ -620,6 +562,71 @@ impl ExactGeomContext {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(indexed_stats_object(vals))
     }
+}
+
+pub(crate) fn eval_zonal_expr_plane(
+    prog: &crate::ExprProgram,
+    band_bufs: &[(u16, Vec<f32>)],
+    cov: &[f64],
+) -> Vec<f32> {
+    let mut expr_px = vec![f32::NAN; cov.len()];
+    let slot_bufs: Vec<Option<&[f32]>> = prog
+        .used_bands
+        .iter()
+        .map(|&b1| {
+            band_bufs
+                .iter()
+                .find(|(k, _)| *k == b1)
+                .map(|(_, buf)| buf.as_slice())
+        })
+        .collect();
+    let allow_nan = prog.contains_where();
+    let eval_chunk = |start: usize, dst: &mut [f32]| {
+        let mut b_vals = vec![0.0_f32; slot_bufs.len()];
+        for (j, out_v) in dst.iter_mut().enumerate() {
+            let i = start + j;
+            if cov[i] <= COV_EPS {
+                continue;
+            }
+            let mut all_valid = true;
+            for (slot, buf_opt) in slot_bufs.iter().enumerate() {
+                let v = buf_opt.map_or(f32::NAN, |buf| buf[i]);
+                if !v.is_finite() {
+                    if allow_nan {
+                        b_vals[slot] = f32::NAN;
+                        continue;
+                    }
+                    all_valid = false;
+                    break;
+                }
+                b_vals[slot] = v;
+            }
+            if all_valid {
+                let r = prog.eval(&b_vals);
+                if r.is_finite() {
+                    *out_v = r;
+                }
+            }
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if cov.len() >= 65_536 {
+        let threads = std::thread::available_parallelism()
+            .map(|p| p.get().clamp(2, 8))
+            .unwrap_or(4);
+        let chunk = cov.len().div_ceil(threads);
+        std::thread::scope(|s| {
+            for (ci, dst) in expr_px.chunks_mut(chunk).enumerate() {
+                let off = ci * chunk;
+                s.spawn(move || eval_chunk(off, dst));
+            }
+        });
+    } else {
+        eval_chunk(0, &mut expr_px);
+    }
+    #[cfg(target_arch = "wasm32")]
+    eval_chunk(0, &mut expr_px);
+    expr_px
 }
 
 /// Pick the IFD an exact-statistics read should use and enforce the shared pixel/block/sample

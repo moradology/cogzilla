@@ -1360,3 +1360,56 @@ except ValueError:
         let _ = std::fs::remove_file(&cat_path);
     });
 }
+
+#[test]
+fn catalog_search_ranks_antimeridian_hits_before_limiting() {
+    Python::initialize();
+    let tmp = unique_temp_dir("crossing");
+    let path = tmp.join("catalog.json");
+    let scenes = serde_json::json!([
+        {"href": "/east.tif", "bbox": [174,-1,176,1], "priority": 1},
+        {"href": "/west.tif", "bbox": [-176,-1,-174,1], "priority": 3},
+        {"href": "/both.tif", "bbox": [179,-1,-179,1], "priority": 2},
+        {"href": "/center.tif", "bbox": [-1,-1,1,1], "priority": 4}
+    ]);
+    std::fs::write(&path, scenes.to_string()).unwrap();
+    Python::attach(|py| {
+        let cat = open_catalog(py, path.to_string_lossy().into_owned(), None).unwrap();
+        for east in [-170.0, 190.0] {
+            let search = |limit| {
+                cat.search(
+                    py,
+                    Some([170.0, -10.0, east, 10.0]),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    limit,
+                )
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r["primary_href"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+            };
+            assert_eq!(search(None), ["/west.tif", "/both.tif", "/east.tif"]);
+            assert_eq!(search(Some(1)), ["/west.tif"]);
+        }
+    });
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn mosaic_query_wraps_longitudes_before_splitting() {
+    let canonical = [-170., -5., -160., 5.];
+    assert_eq!(mosaic_query_boxes(canonical), vec![canonical]);
+    assert_eq!(
+        mosaic_query_boxes([190., -5., 200., 5.]),
+        mosaic_query_boxes(canonical)
+    );
+    assert_eq!(
+        mosaic_query_boxes([170., -5., 200., 5.]),
+        vec![[170., -5., 180., 5.], [-180., -5., -160., 5.]]
+    );
+}

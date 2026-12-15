@@ -40,6 +40,7 @@ pub(super) async fn resolve_zarr_auto_rescale(
     engine: &TileEngine,
     reader: &ServerZarrReader,
     q: &ZarrQuery,
+    spec: &ZarrRenderSpec,
 ) -> Result<(ZarrRenderOpts, Option<String>), ZarrError> {
     let mut rescale = q.rescale;
     let sel_var = reader.asset.selected_variable();
@@ -56,8 +57,7 @@ pub(super) async fn resolve_zarr_auto_rescale(
                     variable: q.zp.variable.as_deref(),
                     band_idx: reader.selection.single_band_idx(),
                     expression: q.common.expr_raw.as_deref(),
-                    algorithm: q.common.algorithm.as_deref(),
-                    threshold: q.common.threshold,
+                    spec,
                     unscale: q.common.unscale,
                     nodata: q.common.nodata,
                     complex_mode: q.common.complex_mode,
@@ -505,7 +505,8 @@ pub(super) async fn handle_tile(
     let rendered = engine
         .tile_cache
         .get_or_render_with_policy(cache_key, cache_policy, || async {
-            let (opts, auto_etag) = resolve_zarr_auto_rescale(engine, &reader, q).await?;
+            let (opts, auto_etag) =
+                resolve_zarr_auto_rescale(engine, &reader, q, &render_spec).await?;
             let bytes = if let Some(inv) = q.common.custom_algorithm_invocation() {
                 let plan = build_zarr_custom_alg_plan(&opts, &render_spec, fmt, content_type, inv);
                 let geobox = GeoBox::from_bbox(tile_bounds, dst_crs.clone(), out_dim, out_dim)
@@ -778,7 +779,7 @@ async fn handle_rect_common(
     let render_spec = zarr_render_spec_from_query(q)?;
     let (fmt, content_type) = parse_output_format(ext, q)?;
     let reader = open_zarr_reader(engine, q, true, false).await?;
-    let (opts, auto_etag) = resolve_zarr_auto_rescale(engine, &reader, q).await?;
+    let (opts, auto_etag) = resolve_zarr_auto_rescale(engine, &reader, q, &render_spec).await?;
     let (dst_crs, dst_epsg, dst_bounds, (out_w, out_h)) = match target {
         Some((crs, epsg, bounds)) => {
             let wh = dims.unwrap_or_else(|| bbox_dims(q, bounds));

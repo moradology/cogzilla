@@ -282,6 +282,48 @@ impl ChunkWindow {
         usize::try_from(self.chunk_count_u64()).unwrap_or(usize::MAX)
     }
 
+    /// Select evenly spaced chunk coordinates across the entire array, independent
+    /// of the window origin. The sample count is capped at 64.
+    pub fn strided_sample_coords(&self, max_chunks: usize) -> Vec<(u32, u32)> {
+        let chunks_across = self.ifd_w.div_ceil(self.tile_w);
+        let chunks_down = self.ifd_h.div_ceil(self.tile_h);
+        let cap = max_chunks.clamp(1, 64);
+        let total = (chunks_across as usize).saturating_mul(chunks_down as usize);
+        let mut coords = Vec::with_capacity(total.min(cap));
+        if total <= cap {
+            for ty in 0..chunks_down {
+                for tx in 0..chunks_across {
+                    coords.push((tx, ty));
+                }
+            }
+        } else {
+            let pick_axis = |len: u32, count: usize| -> Vec<u32> {
+                if count <= 1 {
+                    return vec![len / 2];
+                }
+                let max_idx = (len - 1) as usize;
+                (0..count)
+                    .map(|i| ((i * max_idx) / (count - 1)) as u32)
+                    .collect()
+            };
+            let ratio = (chunks_across as f64) / (chunks_down as f64);
+            let mut ny = ((cap as f64 / ratio).sqrt().round() as usize)
+                .clamp(1, (chunks_down as usize).min(cap));
+            let nx = (cap / ny).clamp(1, chunks_across as usize);
+            if nx * ny < cap && (ny as u32) < chunks_down {
+                ny = (cap / nx).clamp(1, chunks_down as usize);
+            }
+            let xs = pick_axis(chunks_across, nx);
+            let ys = pick_axis(chunks_down, ny);
+            for &ty in &ys {
+                for &tx in &xs {
+                    coords.push((tx, ty));
+                }
+            }
+        }
+        coords
+    }
+
     fn chunk_coords(&self) -> Vec<(u32, u32)> {
         let mut coords = Vec::with_capacity(self.chunk_count());
         for gy in 0..self.grid_h {
@@ -1103,42 +1145,7 @@ pub async fn read_strided_chunk_sample_with_nodata_and_probe(
 ) -> Result<ZarrSampledBlocks, ZarrError> {
     cancel_probe.check()?;
     let probe = ChunkWindow::from_pixel_window(meta, 0, 0, 1, 1)?;
-    let chunks_across = probe.ifd_w.div_ceil(probe.tile_w);
-    let chunks_down = probe.ifd_h.div_ceil(probe.tile_h);
-    let cap = max_chunks.clamp(1, 64);
-    let total = (chunks_across as usize).saturating_mul(chunks_down as usize);
-    let mut coords = Vec::with_capacity(total.min(cap));
-    if total <= cap {
-        for ty in 0..chunks_down {
-            for tx in 0..chunks_across {
-                coords.push((tx, ty));
-            }
-        }
-    } else {
-        let pick_axis = |len: u32, count: usize| -> Vec<u32> {
-            if count <= 1 {
-                return vec![len / 2];
-            }
-            let max_idx = (len - 1) as usize;
-            (0..count)
-                .map(|i| ((i * max_idx) / (count - 1)) as u32)
-                .collect()
-        };
-        let ratio = (chunks_across as f64) / (chunks_down as f64);
-        let mut ny = ((cap as f64 / ratio).sqrt().round() as usize)
-            .clamp(1, (chunks_down as usize).min(cap));
-        let nx = (cap / ny).clamp(1, chunks_across as usize);
-        if nx * ny < cap && (ny as u32) < chunks_down {
-            ny = (cap / nx).clamp(1, chunks_down as usize);
-        }
-        let xs = pick_axis(chunks_across, nx);
-        let ys = pick_axis(chunks_down, ny);
-        for &ty in &ys {
-            for &tx in &xs {
-                coords.push((tx, ty));
-            }
-        }
-    }
+    let coords = probe.strided_sample_coords(max_chunks);
     let blocks = if coords.is_empty() {
         Vec::new()
     } else {

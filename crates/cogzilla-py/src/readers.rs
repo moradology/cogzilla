@@ -994,10 +994,20 @@ impl PyStacReader {
 
 #[derive(Clone)]
 enum CatalogBackend {
-    /// Immutable in-memory JSON/MosaicJSON catalog (no `CogStore` or sockets; fork-safe).
+    /// Immutable in-memory JSON catalog (no `CogStore` or sockets; fork-safe).
     InMemory(Arc<dyn SceneCatalog>),
+    /// Quadkey queries only use the projected bbox, so crossings need two rectangles.
+    MosaicJson(Arc<dyn SceneCatalog>),
     /// GeoParquet catalog backed by a PID-owned `CogStore` (rebuilt in forked children).
     Geoparquet(Arc<AsyncHandle<Arc<dyn SceneCatalog>>>),
+}
+
+fn mosaic_query_boxes(bbox: [f64; 4]) -> Vec<[f64; 4]> {
+    match cogzilla_tiler::normalize_query_bbox(bbox) {
+        Some([w, s, e, n]) if w > e => vec![[w, s, 180., n], [-180., s, e, n]],
+        Some(bounds) => vec![bounds],
+        None => Vec::new(),
+    }
 }
 
 #[pyclass(name = "Catalog")]
@@ -1009,18 +1019,11 @@ pub struct PyCatalog {
 }
 
 impl PyCatalog {
-    fn new_with_inner(ctx: ContextInner, inner: Arc<dyn SceneCatalog>, uri: String) -> Self {
-        let backend = if is_geoparquet_catalog_uri(&uri) {
-            CatalogBackend::Geoparquet(Arc::new(AsyncHandle::initialized(inner)))
-        } else {
-            CatalogBackend::InMemory(inner)
-        };
-        Self { ctx, backend, uri }
-    }
-
     async fn current_catalog_async(&self) -> Result<Arc<dyn SceneCatalog>, ReopenError> {
         let state = match &self.backend {
-            CatalogBackend::InMemory(cat) => return Ok(Arc::clone(cat)),
+            CatalogBackend::InMemory(cat) | CatalogBackend::MosaicJson(cat) => {
+                return Ok(Arc::clone(cat));
+            }
             CatalogBackend::Geoparquet(state) => state,
         };
         state
@@ -1039,7 +1042,9 @@ impl PyCatalog {
 
     fn current_catalog(&self, py: Python<'_>) -> PyResult<Arc<dyn SceneCatalog>> {
         match &self.backend {
-            CatalogBackend::InMemory(cat) => return Ok(Arc::clone(cat)),
+            CatalogBackend::InMemory(cat) | CatalogBackend::MosaicJson(cat) => {
+                return Ok(Arc::clone(cat));
+            }
             CatalogBackend::Geoparquet(state) => {
                 if let Some(cat) = state.cell().get() {
                     return Ok(Arc::clone(cat));
@@ -1081,16 +1086,12 @@ impl PyCatalog {
         let bbox_wgs84 = bbox.unwrap_or([-180.0, -90.0, 180.0, 90.0]);
         let [w, s, e, n] = bbox_wgs84;
         let (s_min, n_max) = (s.min(n), s.max(n));
-        let query_boxes: Vec<[f64; 4]> = if e > 180.0 || w > e || w < -180.0 {
-            let (w1, e2) = if e > 180.0 || w > e {
-                let e_wrapped = if e > 180.0 { e - 360.0 } else { e };
-                (w.clamp(-180.0, 180.0), e_wrapped.clamp(-180.0, 180.0))
-            } else {
-                ((w + 360.0).clamp(-180.0, 180.0), e.clamp(-180.0, 180.0))
-            };
-            vec![[w1, s_min, 180.0, n_max], [-180.0, s_min, e2, n_max]]
+        // Scene catalogs normalize longitude, deduplicate and rank both halves
+        // together before applying scan_limit.
+        let query_boxes = if matches!(self.backend, CatalogBackend::MosaicJson(_)) {
+            mosaic_query_boxes([w, s_min, e, n_max])
         } else {
-            vec![[w.min(e), s_min, w.max(e), n_max]]
+            vec![[w, s_min, e, n_max]]
         };
         let cat = self.current_catalog(py)?;
         let assets_vec = assets.unwrap_or_default();
@@ -1365,14 +1366,15 @@ pub fn open_catalog(py: Python<'_>, url: String, ctx: Option<&PyContext>) -> PyR
     let (cog_store, tiler) = context.current_tiler().map_err(CogzillaError::new_err)?;
     let uri_clone = url.clone();
 
-    let catalog: Arc<dyn SceneCatalog> = if is_geoparquet_catalog_uri(&url) {
-        context.run_gil_free(
+    let backend = if is_geoparquet_catalog_uri(&url) {
+        let catalog: Arc<dyn SceneCatalog> = context.run_gil_free(
             py,
             async move {
                 GeoparquetCatalog::open(cog_store, uri_clone, GeoparquetOptions::default()).await
             },
             catalog_err,
-        )?
+        )?;
+        CatalogBackend::Geoparquet(Arc::new(AsyncHandle::initialized(catalog)))
     } else {
         let store = tiler.store.clone();
         let bytes = context.run_gil_free(
@@ -1383,13 +1385,19 @@ pub fn open_catalog(py: Python<'_>, url: String, ctx: Option<&PyContext>) -> PyR
         let text = std::str::from_utf8(&bytes)
             .map_err(|e| PyValueError::new_err(format!("catalog is not valid UTF-8: {e}")))?;
         if let Ok(mosaic) = MosaicJsonCatalog::from_json_str(text) {
-            Arc::new(mosaic)
+            CatalogBackend::MosaicJson(Arc::new(mosaic))
         } else {
-            load_catalog_json_str(text).map_err(|e| PyValueError::new_err(e.to_string()))?
+            CatalogBackend::InMemory(
+                load_catalog_json_str(text).map_err(|e| PyValueError::new_err(e.to_string()))?,
+            )
         }
     };
 
-    Ok(PyCatalog::new_with_inner(context, catalog, url))
+    Ok(PyCatalog {
+        ctx: context,
+        backend,
+        uri: url,
+    })
 }
 
 /// Concurrent Rust-side batch reader: reads either a list of `GeoBox`es from a single reader

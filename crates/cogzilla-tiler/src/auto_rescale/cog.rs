@@ -207,7 +207,7 @@ fn sample_pixel_count(ifd: &cogzilla_tiff::IfdMeta, sample: &CoarseBlockSample, 
         .sum()
 }
 
-fn row_stride(band: &cogzilla_codec::DecodedBand, tile_w: usize) -> usize {
+pub(super) fn row_stride(band: &cogzilla_codec::DecodedBand, tile_w: usize) -> usize {
     if tile_w > 0 && band.height as usize * tile_w <= band.data.len() {
         tile_w
     } else {
