@@ -181,7 +181,7 @@ struct FlatTap {
     off: isize,
     wx: f32,
     wy: f32,
-    scale: f32,
+    inv_dist_m: f32,
     kind: TapKind,
 }
 
@@ -211,6 +211,7 @@ enum RayPattern {
 )]
 #[derive(Debug, Clone)]
 struct FlatRay {
+    z_factor: f32,
     pattern: RayPattern,
     taps: Vec<FlatTap>,
 }
@@ -266,7 +267,7 @@ fn flatten_ray(
             off,
             wx: t.wx,
             wy: t.wy,
-            scale: z_factor * t.inv_dist_m,
+            inv_dist_m: t.inv_dist_m,
             kind: t.kind,
         });
     }
@@ -281,7 +282,11 @@ fn flatten_ray(
         RayPattern::Generic
     };
 
-    FlatRay { pattern, taps }
+    FlatRay {
+        z_factor,
+        pattern,
+        taps,
+    }
 }
 
 /// Fast check whether `max(elev) - min(elev)` is finite (guarantees `z1 - z0` cannot overflow
@@ -590,9 +595,16 @@ mod simd {
     )]
     #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
     #[cfg_attr(target_arch = "x86_64", inline)]
-    unsafe fn combine<const IS_MIN: bool>(acc: ops::V, slope: ops::V) -> ops::V {
+    unsafe fn accumulate_slope<const IS_MIN: bool>(
+        acc: ops::V,
+        delta: ops::V,
+        z_factor: ops::V,
+        inv_dist_m: ops::V,
+    ) -> ops::V {
         // SAFETY: Only register operations are used on the SIMD backend selected by the caller.
         unsafe {
+            // Precomputing z_factor * inv_dist_m can flip a hard shadow at equality.
+            let slope = ops::mul(ops::mul(z_factor, delta), inv_dist_m);
             if IS_MIN {
                 ops::min(acc, slope)
             } else {
@@ -690,21 +702,27 @@ mod simd {
         base_ptr: *const f32,
         pad: usize,
         z_c: [ops::V; N],
-        pattern: RayPattern,
+        ray: &FlatRay,
         taps: &[FlatTap],
         mut acc: [ops::V; N],
     ) -> [ops::V; N] {
         const L: usize = ops::LANES;
         // SAFETY: The caller supplies N full vectors with halo space for every flattened tap and neighbor.
         unsafe {
-            match pattern {
+            let z_factor = ops::splat(ray.z_factor);
+            match ray.pattern {
                 RayPattern::ExactOnly => {
                     for t in taps {
                         let p = base_ptr.offset(t.off);
-                        let sc = ops::splat(t.scale);
+                        let inv_dist_m = ops::splat(t.inv_dist_m);
                         for k in 0..N {
                             let z_k = ops::load(p.add(k * L));
-                            acc[k] = combine::<IS_MIN>(acc[k], ops::mul(ops::sub(z_k, z_c[k]), sc));
+                            acc[k] = accumulate_slope::<IS_MIN>(
+                                acc[k],
+                                ops::sub(z_k, z_c[k]),
+                                z_factor,
+                                inv_dist_m,
+                            );
                         }
                     }
                 }
@@ -712,13 +730,17 @@ mod simd {
                     for t in taps {
                         let p = base_ptr.offset(t.off);
                         let wx = ops::splat(t.wx);
-                        let sc = ops::splat(t.scale);
+                        let inv_dist_m = ops::splat(t.inv_dist_m);
                         if N == 4 {
                             let (l, r) = ops::load_horiz_4x(p);
                             for k in 0..N {
                                 let z = ops::fma(ops::sub(r[k], l[k]), wx, l[k]);
-                                acc[k] =
-                                    combine::<IS_MIN>(acc[k], ops::mul(ops::sub(z, z_c[k]), sc));
+                                acc[k] = accumulate_slope::<IS_MIN>(
+                                    acc[k],
+                                    ops::sub(z, z_c[k]),
+                                    z_factor,
+                                    inv_dist_m,
+                                );
                             }
                         } else {
                             for k in 0..N {
@@ -726,8 +748,12 @@ mod simd {
                                 let z0 = ops::load(pk);
                                 let z1 = ops::load(pk.add(1));
                                 let z = ops::fma(ops::sub(z1, z0), wx, z0);
-                                acc[k] =
-                                    combine::<IS_MIN>(acc[k], ops::mul(ops::sub(z, z_c[k]), sc));
+                                acc[k] = accumulate_slope::<IS_MIN>(
+                                    acc[k],
+                                    ops::sub(z, z_c[k]),
+                                    z_factor,
+                                    inv_dist_m,
+                                );
                             }
                         }
                     }
@@ -737,22 +763,32 @@ mod simd {
                         let p = base_ptr.offset(t.off);
                         let p1 = p.add(pad);
                         let wy = ops::splat(t.wy);
-                        let sc = ops::splat(t.scale);
+                        let inv_dist_m = ops::splat(t.inv_dist_m);
                         for k in 0..N {
                             let off = k * L;
                             let top = ops::load(p.add(off));
                             let bot = ops::load(p1.add(off));
                             let z = ops::fma(ops::sub(bot, top), wy, top);
-                            acc[k] = combine::<IS_MIN>(acc[k], ops::mul(ops::sub(z, z_c[k]), sc));
+                            acc[k] = accumulate_slope::<IS_MIN>(
+                                acc[k],
+                                ops::sub(z, z_c[k]),
+                                z_factor,
+                                inv_dist_m,
+                            );
                         }
                     }
                 }
                 RayPattern::Generic => {
                     for &t in taps {
-                        let sc = ops::splat(t.scale);
+                        let inv_dist_m = ops::splat(t.inv_dist_m);
                         for k in 0..N {
                             let z = sample_flat_tap_generic(base_ptr.add(k * L), pad, t);
-                            acc[k] = combine::<IS_MIN>(acc[k], ops::mul(ops::sub(z, z_c[k]), sc));
+                            acc[k] = accumulate_slope::<IS_MIN>(
+                                acc[k],
+                                ops::sub(z, z_c[k]),
+                                z_factor,
+                                inv_dist_m,
+                            );
                         }
                     }
                 }
@@ -782,14 +818,7 @@ mod simd {
             let z_c = std::array::from_fn(|k| ops::load(base_ptr.add(k * L)));
             let mut s = [v_zero; N];
             for ray in rays {
-                let m = march_slice_n::<false, N>(
-                    base_ptr,
-                    pad,
-                    z_c,
-                    ray.pattern,
-                    &ray.taps,
-                    [v_zero; N],
-                );
+                let m = march_slice_n::<false, N>(base_ptr, pad, z_c, ray, &ray.taps, [v_zero; N]);
                 for k in 0..N {
                     s[k] = ops::add(s[k], ops::sin_atan_nonneg(m[k]));
                 }
@@ -835,14 +864,7 @@ mod simd {
                     }
                     continue;
                 }
-                let e = march_slice_n::<IS_NEG, N>(
-                    base_ptr,
-                    pad,
-                    z_c,
-                    ray.pattern,
-                    &ray.taps,
-                    [v_init; N],
-                );
+                let e = march_slice_n::<IS_NEG, N>(base_ptr, pad, z_c, ray, &ray.taps, [v_init; N]);
                 for k in 0..N {
                     let deg = if IS_NEG {
                         ops::fma(atan_ps(e[k]), v_rad_to_deg, v_90)
@@ -958,12 +980,7 @@ mod simd {
                             let mut max_tan = [v_zero];
                             for chunk in ray.taps.chunks(4) {
                                 max_tan = march_slice_n::<false, 1>(
-                                    base_ptr,
-                                    pad,
-                                    z_c,
-                                    ray.pattern,
-                                    chunk,
-                                    max_tan,
+                                    base_ptr, pad, z_c, ray, chunk, max_tan,
                                 );
                                 if ops::all_true(ops::gt(max_tan[0], v_tan_alt)) {
                                     break;
@@ -985,12 +1002,7 @@ mod simd {
                             let mut max_tan = [v_zero];
                             for chunk in ray.taps.chunks(4) {
                                 max_tan = march_slice_n::<false, 1>(
-                                    base_ptr,
-                                    pad,
-                                    z_c,
-                                    ray.pattern,
-                                    chunk,
-                                    max_tan,
+                                    base_ptr, pad, z_c, ray, chunk, max_tan,
                                 );
                                 if sat_enabled && ops::all_true(ops::ge(max_tan[0], v_sat)) {
                                     break;

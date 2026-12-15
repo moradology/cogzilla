@@ -295,6 +295,25 @@ fn horizon_openness_zero_steps_exact_90() {
 
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn hard_shadow_at_exact_sun_slope_stays_lit() {
+    let (w, h, halo) = (9, 1, 3);
+    let pad = w + 2 * halo;
+    let mut elev = vec![0.0; pad * (h + 2 * halo)];
+    elev[..pad].fill(10.0);
+    let alg = DemAlgorithm::Shadows {
+        azimuth_deg: 0.0,
+        altitude_deg: 45.0,
+        radius: 3,
+        z_factor: 0.3,
+        penumbra_deg: 0.0,
+    };
+    // (0.3 * 10) * (1 / 3) equals tan(45°) exactly in f32.
+    let out = eval_horizon_plane_with_clean(&elev, w, h, halo, 1.0, 1.0, alg, true);
+    assert_eq!(out, [1.0; 9]);
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 fn horizon_svf_and_soft_shadow_extreme_slope_simd_scalar_parity() {
     // 1) SVF with huge slopes (1e20) must not overflow scalar `max_tan^2` at the scalar tail.
     let (w, h, halo) = (9usize, 1usize, 8usize);

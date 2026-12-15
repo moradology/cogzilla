@@ -172,6 +172,39 @@ fn hillshade_rejects_short_output() {
 }
 
 #[test]
+fn bilinear_positive_i32_overflow_selects_last_pair() {
+    let u_coords = [2147483648.0_f32; 9];
+    let row = [1.0, 2.0, 3.0, 4.0];
+    let mut out = [0.0; 9];
+    bilinear_row_flat_dispatch(&u_coords, 0, &row, &row, 0.0, &mut out);
+    assert_eq!(out, [3.0; 9]);
+}
+
+#[test]
+fn flat_hillshade_matches_scalar_tail_at_byte_boundary() {
+    let params = HillshadeRowParams {
+        altitude_deg: 6.078,
+        ..HILLSHADE_PARAMS
+    };
+    let mut out = [0; 9];
+    eval_hillshade_row_clean::<9>([&[0.0; 11]; 3], params, &mut out);
+    assert_eq!(out, [out[8]; 9]);
+}
+
+#[test]
+fn hillshade_nan_dot_stays_zero_on_reversed_ramp() {
+    let params = HillshadeRowParams {
+        z_factor: 4.0,
+        ramp: cogzilla_raster::RescaleSpec::new(255.0, 0.0),
+        ..HILLSHADE_PARAMS
+    };
+    // Scaling the finite south gradient overflows, giving infinity / infinity.
+    let mut out = [255; 9];
+    eval_hillshade_row_clean::<9>([&[0.0; 11], &[0.0; 11], &[f32::MAX; 11]], params, &mut out);
+    assert_eq!(out, [0; 9]);
+}
+
+#[test]
 fn clean_hillshade_matches_horn_on_quadratic_surfaces() {
     // Horn and the kernel's centered differences agree for degree <= 2.
     // Width 19 exercises full SIMD vectors and a scalar tail.

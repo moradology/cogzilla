@@ -569,6 +569,14 @@ fn multidir_weighted_p(nx: f32, ny: f32, r_sq: f32) -> f32 {
     0.5 * (w0 * p0 + w1 * p1 + w2 * p2 + w3 * p3)
 }
 
+#[inline(always)]
+fn hillshade_sun_vector(azimuth_deg: f32, altitude_deg: f32) -> (f32, f32, f32) {
+    let az = azimuth_deg.to_radians();
+    let alt = altitude_deg.to_radians();
+    let cos_alt = alt.cos();
+    (az.sin() * cos_alt, az.cos() * cos_alt, alt.sin())
+}
+
 /// Continuous Lambertian dot product `dot in [-1, 1]` plus the flat-ground dot `sin(alt)`.
 #[inline(always)]
 pub(super) fn hillshade_dot_from_grad(
@@ -582,16 +590,18 @@ pub(super) fn hillshade_dot_from_grad(
     let nx = -z_factor * gx;
     let ny = z_factor * gy;
     let r_sq = nx * nx + ny * ny;
-    let alt = altitude_deg.to_radians();
-    let (sin_alt, cos_alt) = (alt.sin(), alt.cos());
-    let dot = if multidirectional {
-        (multidir_weighted_p(nx, ny, r_sq) * cos_alt + sin_alt) / (r_sq + 1.0).sqrt()
+    let (numerator, sin_alt) = if multidirectional {
+        let alt = altitude_deg.to_radians();
+        let sin_alt = alt.sin();
+        (
+            multidir_weighted_p(nx, ny, r_sq) * alt.cos() + sin_alt,
+            sin_alt,
+        )
     } else {
-        let az = azimuth_deg.to_radians();
-        let sun_e = az.sin() * cos_alt;
-        let sun_n = az.cos() * cos_alt;
-        (nx * sun_e + ny * sun_n + sin_alt) / (r_sq + 1.0).sqrt()
+        let (sun_e, sun_n, sin_alt) = hillshade_sun_vector(azimuth_deg, altitude_deg);
+        (nx * sun_e + ny * sun_n + sin_alt, sin_alt)
     };
+    let dot = numerator / (r_sq + 1.0).sqrt();
     (dot, sin_alt)
 }
 
@@ -1377,23 +1387,6 @@ pub(super) fn eval_hillshade_row_clean<const N: usize>(
         z_factor,
         ramp,
     } = params;
-    #[cfg(any(
-        target_arch = "aarch64",
-        target_arch = "x86_64",
-        all(target_arch = "wasm32", target_feature = "simd128")
-    ))]
-    let (sun_e, sun_n, sun_u, neg_z_scale, pos_z_scale) = {
-        let zenith = (90.0 - altitude_deg).to_radians();
-        let az = azimuth_deg.to_radians();
-        // The centred difference halves the step across two pixels.
-        (
-            az.sin() * zenith.sin(),
-            az.cos() * zenith.sin(),
-            zenith.cos(),
-            -0.5 * z_factor,
-            0.5 * z_factor,
-        )
-    };
     let start_px = {
         #[cfg(any(
             target_arch = "aarch64",
@@ -1407,6 +1400,9 @@ pub(super) fn eval_hillshade_row_clean<const N: usize>(
             #[cfg(not(target_arch = "x86_64"))]
             let use_simd = true;
             if use_simd {
+                let (sun_e, sun_n, sun_u) = hillshade_sun_vector(azimuth_deg, altitude_deg);
+                // The centred difference halves the step across two pixels.
+                let (neg_z_scale, pos_z_scale) = (-0.5 * z_factor, 0.5 * z_factor);
                 // SAFETY: SIMD availability verified above; `row0..row2` have `>= N + 2` elements
                 // and `out_idx.len() >= N`.
                 unsafe {
@@ -1504,12 +1500,15 @@ unsafe fn eval_hillshade_row_clean_simd<const N: usize>(
             let len_sq = ops::fma(ny, ny, ops::fma(nx, nx, v_one));
             let num = ops::fma(ny, v_sn, ops::fma(nx, v_se, v_su));
             let dot = ops::div(num, ops::sqrt(len_sq));
+            // MAXPS can discard NaNs, and a reversed ramp maps zero to 255.
+            // Only NaNs fail this ordered comparison with themselves.
+            let ordered = ops::ge(dot, dot);
             let hs_raw = ops::min(
                 ops::max(ops::fma(dot, v_half_255, v_half_255), v_zero),
                 v_255,
             );
             let hs = ops::hillshade_round(hs_raw);
-            let scaled = crate::simd_f32::rescale(hs, ramp);
+            let scaled = ops::select(ordered, crate::simd_f32::rescale(hs, ramp), v_zero);
             ops::store_u8_narrow(out_ptr.add(px), scaled);
             px += ops::LANES;
         }
