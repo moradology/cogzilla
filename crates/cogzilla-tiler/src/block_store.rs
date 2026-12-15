@@ -276,43 +276,9 @@ pub trait CogBlockStore: ByteStore {
         let Some(nd) = nodata else {
             return Arc::clone(cog);
         };
-        let nd_i64 = cogzilla_raster::exact_i64_from_f64(nd);
-        let nd_u64 = cogzilla_raster::exact_u64_from_f64(nd);
-        let same = match cog.index.nodata_f64.or(cog.index.nodata.map(f64::from)) {
-            Some(own) => {
-                (own == nd || (own.is_nan() && nd.is_nan()))
-                    && cog.index.nodata_i64 == nd_i64
-                    && cog.index.nodata_u64 == nd_u64
-            }
-            None => nd.is_nan(),
-        };
-        if same {
-            return Arc::clone(cog);
-        }
-        let fill = cog
-            .index
-            .nodata_f64
-            .or(cog.index.nodata.map(f64::from))
-            .unwrap_or(0.0);
-        let masked = cog.index.ifds.iter().any(|ifd| {
-            ifd.mask_ifd.is_some()
-                || cogzilla_codec::alpha_channel_index(
-                    ifd.samples_per_pixel as usize,
-                    &ifd.extra_samples,
-                )
-                .is_some()
-        });
-        let sparse_fill = (!fill.is_nan() && fill != nd && !masked).then_some(fill);
-        let mut index = (*cog.index).clone();
-        index.nodata = Some(nd as f32);
-        index.nodata_f64 = Some(nd);
-        index.nodata_i64 = nd_i64;
-        index.nodata_u64 = nd_u64;
-        let mut view = OpenedCog::from_index(next_block_store_cog_id(), cog.uri.clone(), index)
-            .with_validator(cog.validator.clone());
-        view.source_id = cog.source_id;
-        view.sparse_fill = sparse_fill;
-        Arc::new(view)
+        cog.nodata_view(nd, None, None)
+            .map(Arc::new)
+            .unwrap_or_else(|| Arc::clone(cog))
     }
 
     /// Return a view of `cog` with an external RPC00B sensor model attached.

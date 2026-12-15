@@ -485,6 +485,8 @@ pub struct CogPointSampleOptions<'a> {
     /// Apply band scale and offset.
     pub unscale: bool,
     /// Value to treat as missing instead of the source nodata value.
+    /// For an integer that cannot round-trip through f64, apply [`OpenedCog::nodata_view`]
+    /// with the exact integer before sampling and leave this field as `None`.
     pub nodata_override: Option<f64>,
     /// Maximum number of source blocks per batch.
     pub max_blocks: usize,
@@ -503,7 +505,12 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
     let selected_bands_1based = opts.selected_bands_1based;
     let resample = opts.resample;
     let unscale = opts.unscale;
-    let nodata_override = opts.nodata_override;
+    // Decode against the replacement sentinel before converting integer samples to f64.
+    // Normal masked reads still honor internal masks and alpha.
+    let view = opts
+        .nodata_override
+        .and_then(|nd| engine.point_nodata_view(cog, nd));
+    let cog = view.as_deref().unwrap_or(cog);
     let max_blocks = opts.max_blocks;
     let ortho = opts.ortho;
     let mode = PointResample::from_mode(resample)?;
@@ -606,12 +613,6 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
     }
 
     let maybe_unscale = |b: usize, v: f64| -> f64 {
-        if let Some(nd) = nodata_override
-            && !nd.is_nan()
-            && v == nd
-        {
-            return f64::NAN;
-        }
         if unscale && !v.is_nan() {
             let sc = cog.index.scales_f64.get(b).copied().unwrap_or(1.0);
             let off = cog.index.offsets_f64.get(b).copied().unwrap_or(0.0);
@@ -1061,7 +1062,7 @@ pub(crate) async fn sample_single_cog_point<S: CogBlockStore>(
             selected_bands_1based: None,
             resample: ResampleMode::Nearest,
             unscale,
-            nodata_override: crate::cog_reader::normalize_nodata_override(cog, nodata_override),
+            nodata_override,
             max_blocks: 0,
             ortho,
         },
