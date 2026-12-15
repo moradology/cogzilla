@@ -1491,3 +1491,89 @@ fn only_infer_json_when_filter_language_is_absent() {
     assert!(Cql2Filter::parse("id = 5", Some("cql2-json")).is_err());
     assert!(Cql2Filter::parse("id = 5", Some("cql2-text")).is_ok());
 }
+
+#[test]
+fn timestamp_literals_validate_calendar_and_clock_in_both_languages() {
+    let check = |ts: &str, valid: bool| {
+        let text = format!("d = TIMESTAMP('{ts}')");
+        let json =
+            serde_json::json!({"op":"=", "args":[{"property":"d"},{"timestamp":ts}]}).to_string();
+        for (expr, lang) in [(text, "cql2-text"), (json, "cql2-json")] {
+            let result = Cql2Filter::parse(&expr, Some(lang));
+            if valid {
+                let filter = result.unwrap();
+                let (ns, _) = parse_rfc3339_to_utc_ns(ts).unwrap();
+                assert!(
+                    filter.eval_row(&|_| Some(RowValue::TimestampNs(ns))),
+                    "{expr}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(CatalogError::InvalidCql2(_))),
+                    "{expr}"
+                );
+            }
+        }
+    };
+    for zone in ["Z", "+00:00"] {
+        for date in [
+            "2023-02-29",
+            "1900-02-29",
+            "2023-04-31",
+            "2023-13-01",
+            "2023-01-00",
+        ] {
+            check(&format!("{date}T00:00:00{zone}"), false);
+        }
+        for date in ["2024-02-29", "2000-02-29"] {
+            check(&format!("{date}T00:00:00{zone}"), true);
+        }
+        for time in ["24:00:00", "00:60:00", "00:00:61", "23:59:61.5"] {
+            check(&format!("2024-02-29T{time}{zone}"), false);
+        }
+    }
+    // IS NULL accepts arbitrary operands, so validation must happen at the literal.
+    for expr in [
+        "TIMESTAMP('2023-02-29T00:00:00Z') IS NULL",
+        "INTERVAL('2023-02-29T00:00:00Z','..') IS NULL",
+    ] {
+        assert!(
+            matches!(
+                Cql2Filter::parse(expr, None),
+                Err(CatalogError::InvalidCql2(_))
+            ),
+            "{expr}"
+        );
+    }
+    for zone in ["+24:00", "-00:60"] {
+        check(&format!("2024-02-29T00:00:00{zone}"), false);
+    }
+}
+
+#[test]
+fn accenti_canonical_equivalence() {
+    use unicode_normalization::UnicodeNormalization;
+    for (input, expected) in [
+        ("ḃ", "b"),
+        ("b\u{307}", "b"),
+        ("ệ", "e"),
+        ("e\u{323}\u{302}", "e"),
+        ("ÉČǧΆЁ", "ECgΑЕ"),
+        ("ØđŁı", "OdLi"),
+        ("x\u{1ab0}\u{fe20}", "x"),
+    ] {
+        let expr = format!("ACCENTI('{input}') = '{expected}'");
+        assert!(
+            Cql2Filter::parse(&expr, None).unwrap().eval_row(&|_| None),
+            "{expr}"
+        );
+    }
+    for c in ('\u{c0}'..='\u{24f}')
+        .chain('\u{370}'..='\u{52f}')
+        .chain('\u{1e00}'..='\u{1fff}')
+    {
+        let s = c.to_string();
+        let nfd = s.nfd().collect::<String>();
+        assert_eq!(fold_accents(&s), fold_accents(&nfd), "U+{:04X}", c as u32);
+    }
+}

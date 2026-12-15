@@ -5976,7 +5976,8 @@ null,
 }
 ]
 },
-"valid": true
+"valid": true,
+"quirk": true
 },
 {
 "text": "a = TIMESTAMP('2024-12-01T25:00:00Z')",
@@ -5991,7 +5992,8 @@ null,
 }
 ]
 },
-"valid": true
+"valid": true,
+"quirk": true
 },
 {
 "text": "a = TIMESTAMP('20241201T000000Z')",
