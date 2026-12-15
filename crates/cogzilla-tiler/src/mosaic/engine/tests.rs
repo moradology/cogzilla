@@ -59,6 +59,78 @@ fn decode_npy_f64_planes(npy: &[u8]) -> Vec<f64> {
 }
 
 #[tokio::test]
+async fn raster_planes_slab_matches_single_bands_bit_for_bit() {
+    use std::sync::atomic::Ordering;
+
+    let tile = TileCoord::new(0, 0, 0);
+    let pixels: Vec<u8> = (0..128u8)
+        .flat_map(|y| (0..128u8).flat_map(move |x| [x, y, if x < 32 { 255 } else { x + y }]))
+        .collect();
+    let cog = GeoTiffBuilder::new(128, 128)
+        .bounds(tile_bounds_3857(tile).to_array())
+        .epsg(3857)
+        .photometric(cogzilla_tiff::geotiff::GeoTiffPhotometric::Rgb)
+        .nodata(Some(255.0))
+        .gdal_metadata(
+            r#"<GDALMetadata>
+                <Item name="SCALE" role="scale" sample="2">0.5</Item>
+                <Item name="OFFSET" role="offset" sample="2">10</Item>
+            </GDALMetadata>"#,
+        )
+        .build_raw_ifd(3, 8, 1, &pixels);
+    let store = MemoryByteStore::new();
+    let uri = "mem://rgb.tif";
+    store.insert(uri, cog);
+    let ctx = TilerContext::new(store, 16 * 1024 * 1024);
+    let bands = [3, 1, 2];
+    for unscale in [false, true] {
+        let req = TileRequest {
+            tile,
+            tile_size: 256,
+            bands: RenderStyle::Rgb {
+                bands_1based: bands,
+                rescale_min: [0.0; 3],
+                rescale_max: [255.0; 3],
+            },
+            resample: ResampleMode::Nearest,
+            format: OutputFormat::Png,
+            unscale,
+        };
+        let read = |selection| {
+            ctx.raster_planes(
+                uri,
+                selection,
+                &req,
+                ResampleMode::Bilinear,
+                ResampleMode::Nearest,
+                None,
+            )
+        };
+        let before = ctx.stats.tiles_served.load(Ordering::Relaxed);
+        let (planes, sample_type) = read(&bands).await.unwrap();
+        assert_eq!(ctx.stats.tiles_served.load(Ordering::Relaxed), before + 1);
+        assert_eq!(planes.len(), bands.len());
+        assert!(planes[0][0].is_nan());
+        assert!(planes[1][0].is_finite());
+        assert_eq!(
+            planes[0][256 * 256 - 1],
+            if unscale { 137.0 } else { 254.0 }
+        );
+        for (i, band) in bands.iter().enumerate() {
+            let (single, ty) = read(std::slice::from_ref(band)).await.unwrap();
+            assert_eq!(sample_type, ty);
+            assert!(
+                planes[i]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .eq(single[0].iter().map(|v| v.to_bits())),
+                "band {band}, unscale={unscale}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn mosaic_f64_matches_f32_with_partial_band_coverage_and_no_early_exit() {
     let tile = TileCoord::new(0, 0, 0);
     let dim = 256u32;
