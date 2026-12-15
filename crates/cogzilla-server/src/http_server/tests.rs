@@ -536,3 +536,97 @@ async fn h2_watchdog_closes_stalled_connections_and_allows_progress() {
     let response = sender.send_request(request()).await.unwrap();
     assert!(response.collect().await.unwrap().to_bytes() == expected);
 }
+
+const FLOW_TIMEOUT: Duration = Duration::from_millis(150);
+
+async fn watched_h2<B>(
+    window: u32,
+    body: impl Fn(&str) -> B + Send + Sync + 'static,
+) -> (
+    hyper::client::conn::http2::SendRequest<http_body_util::Empty<bytes::Bytes>>,
+    tokio::task::JoinHandle<()>,
+)
+where
+    B: hyper::body::Body<Data = bytes::Bytes, Error = std::convert::Infallible> + Send + 'static,
+{
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let flows = FlowWatch::default();
+    let watch = flows.clone();
+    let svc = service_fn(move |req: hyper::Request<_>| {
+        let response = FlowWatchedBody::new(body(req.uri().path()), Some(watch.clone()));
+        std::future::ready(Ok::<_, std::convert::Infallible>(hyper::Response::new(
+            response,
+        )))
+    });
+    let watchdog = tokio::spawn(async move {
+        let conn = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+            .serve_connection(TokioIo::new(server), svc);
+        tokio::select! {
+            result = conn => panic!("connection ended before watchdog: {result:?}"),
+            _ = flows.stalled(FLOW_TIMEOUT) => {}
+        }
+    });
+    let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .initial_stream_window_size(window)
+        .handshake(TokioIo::new(client))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    (sender, watchdog)
+}
+
+#[tokio::test]
+async fn h2_single_frame_stalls_with_one_byte_of_capacity() {
+    let (mut sender, watchdog) = watched_h2(1, |_| {
+        http_body_util::Full::new(bytes::Bytes::from_static(&[42; 10 * 1024]))
+    })
+    .await;
+    let response = sender
+        .send_request(
+            hyper::Request::get("http://localhost/")
+                .body(http_body_util::Empty::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.headers()["content-length"], "10240");
+    // Leave the response unread so the client never replenishes the window.
+    tokio::time::timeout(FLOW_TIMEOUT * 4, watchdog)
+        .await
+        .expect("final frame escaped the watchdog")
+        .unwrap();
+    drop(response);
+}
+
+#[tokio::test]
+async fn h2_pending_producer_keeps_sibling_stream_healthy() {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Empty, Full};
+
+    let (mut sender, watchdog) = watched_h2(65535, |path| {
+        let slow = path == "/slow";
+        Full::new(Bytes::from_static(b"ok")).with_trailers(async move {
+            if slow {
+                tokio::time::sleep(FLOW_TIMEOUT * 4).await;
+            }
+            None
+        })
+    })
+    .await;
+    let request = |url: &'static str| hyper::Request::get(url).body(Empty::new()).unwrap();
+    let mut slow = sender
+        .send_request(request("http://localhost/slow"))
+        .await
+        .unwrap()
+        .into_body();
+    let first = slow.frame().await.unwrap().unwrap().into_data().unwrap();
+    tokio::time::sleep(FLOW_TIMEOUT * 2).await;
+    let sibling = sender
+        .send_request(request("http://localhost/fast"))
+        .await
+        .unwrap();
+    assert_eq!(sibling.collect().await.unwrap().to_bytes(), "ok");
+    let rest = slow.collect().await.unwrap().to_bytes();
+    assert_eq!([&first[..], &rest[..]].concat(), b"ok");
+    watchdog.abort();
+}

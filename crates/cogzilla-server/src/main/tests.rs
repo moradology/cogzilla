@@ -566,3 +566,69 @@ async fn only_second_signal_forces_exit() {
     .await;
     assert_eq!(exits, [(2, 130)]);
 }
+
+#[cfg(unix)]
+#[test]
+fn second_interrupt_exits_during_blocking_shutdown() {
+    use std::process::Command;
+    use tokio::signal::unix::{SignalKind, signal};
+
+    // Isolate both SIGINT and process::exit from the rest of the test suite.
+    const CHILD: &str = "COGZILLA_TEST_SIGNAL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::second_interrupt_exits_during_blocking_shutdown",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(130));
+        return;
+    }
+
+    fn interrupt() {
+        assert!(
+            Command::new("kill")
+                .arg("-INT")
+                .arg(std::process::id().to_string())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        install_force_exit();
+        let mut first = signal(SignalKind::interrupt()).unwrap();
+        interrupt();
+        tokio::time::timeout(Duration::from_secs(2), first.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    });
+    // Cancellation of this task marks the start of runtime shutdown.
+    let (guard, cancelled) = tokio::sync::oneshot::channel::<()>();
+    rt.spawn(async move {
+        let _guard = guard;
+        std::future::pending::<()>().await;
+    });
+    let (started, running) = std::sync::mpsc::channel();
+    rt.spawn_blocking(move || {
+        started.send(()).unwrap();
+        assert!(cancelled.blocking_recv().is_err());
+        // Give the independent listener time to observe the first SIGINT.
+        std::thread::sleep(Duration::from_millis(100));
+        interrupt();
+        std::thread::sleep(BLOCKING_SHUTDOWN_GRACE);
+    });
+    running.recv().unwrap();
+    shutdown_runtime(rt);
+    panic!("second SIGINT did not interrupt blocking shutdown");
+}

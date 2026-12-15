@@ -237,10 +237,16 @@ async fn force_exit_on_second_signal(mut next_signal: impl AsyncFnMut(), exit: i
 }
 
 fn install_force_exit() {
-    // Keep both listeners subscribed throughout the graceful drain.
+    // The server runtime stops driving signals while shutdown_timeout waits
+    // for blocking work. Keep a separate signal driver alive until exit.
+    let signals = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .expect("failed to build signal runtime");
     #[cfg(unix)]
     let next_signal = {
         use tokio::signal::unix::{SignalKind, signal};
+        let _guard = signals.enter();
         let (Ok(mut interrupt), Ok(mut terminate)) = (
             signal(SignalKind::interrupt()),
             signal(SignalKind::terminate()),
@@ -261,9 +267,11 @@ fn install_force_exit() {
             std::future::pending::<()>().await;
         }
     };
-    tokio::spawn(force_exit_on_second_signal(next_signal, |code| {
-        std::process::exit(code)
-    }));
+    std::thread::spawn(move || {
+        signals.block_on(force_exit_on_second_signal(next_signal, |code| {
+            std::process::exit(code)
+        }));
+    });
 }
 
 fn main() {

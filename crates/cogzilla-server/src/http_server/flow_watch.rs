@@ -38,6 +38,10 @@ struct Registration {
 }
 
 impl Registration {
+    fn pause(&self) {
+        self.watch.0.lock().unwrap().remove(&self.id);
+    }
+
     fn progress(&self) {
         self.watch.0.lock().unwrap().insert(self.id, Instant::now());
     }
@@ -45,7 +49,7 @@ impl Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.watch.0.lock().unwrap().remove(&self.id);
+        self.pause();
     }
 }
 
@@ -61,13 +65,9 @@ pin_project_lite::pin_project! {
 impl<B> FlowWatchedBody<B> {
     pub(super) fn new(inner: B, watch: Option<FlowWatch>) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let registration = watch.map(|watch| {
-            let stream = Registration {
-                watch,
-                id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            };
-            stream.progress();
-            stream
+        let registration = watch.map(|watch| Registration {
+            watch,
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         });
         Self {
             inner,
@@ -90,9 +90,9 @@ impl<B: Body<Data = Bytes>> Body for FlowWatchedBody<B> {
             return this.inner.poll_frame(cx);
         };
 
-        // Hyper can queue an entire data frame with just one byte of capacity.
-        // Bound each yield so large responses keep their registration while stalled.
         if this.carry.is_empty() {
+            // Waiting on the producer is not a flow-control stall.
+            stream.pause();
             let Some(frame) = ready!(this.inner.poll_frame(cx)) else {
                 return Poll::Ready(None);
             };
@@ -101,8 +101,18 @@ impl<B: Body<Data = Bytes>> Body for FlowWatchedBody<B> {
                 Err(other) => return Poll::Ready(Some(Ok(other))),
             }
         }
-        let chunk = this.carry.split_to(this.carry.len().min(MAX_FRAME));
-        stream.progress();
+        // Hyper 1.12 queues a whole frame on one byte of capacity and polls
+        // ahead, even for streaming bodies whose last frame is unknown. Keep
+        // one real byte for a final capacity check. Empty frames bypass it.
+        let len = this.carry.len();
+        let chunk = this.carry.split_to(if len > 1 {
+            (len - 1).min(MAX_FRAME)
+        } else {
+            len
+        });
+        if !chunk.is_empty() {
+            stream.progress();
+        }
         Poll::Ready(Some(Ok(Frame::data(chunk))))
     }
 
@@ -135,13 +145,14 @@ mod tests {
         let watch = FlowWatch::default();
         let data = Bytes::from(vec![42; 2 * MAX_FRAME + 7]);
         let mut body = FlowWatchedBody::new(Full::new(data.clone()), Some(watch.clone()));
-        assert_eq!(watch.0.lock().unwrap().len(), 1);
+        assert!(watch.0.lock().unwrap().is_empty());
         let mut offset = 0;
-        for len in [MAX_FRAME, MAX_FRAME, 7] {
+        for len in [MAX_FRAME, MAX_FRAME, 6, 1] {
             assert!(!body.is_end_stream());
             assert_eq!(body.size_hint().exact(), Some((data.len() - offset) as u64));
             let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
             assert_eq!(frame, data.slice(offset..offset + len));
+            assert_eq!(watch.0.lock().unwrap().len(), 1);
             offset += len;
         }
         assert!(body.is_end_stream());
