@@ -188,7 +188,7 @@ pub fn build_read_opts(
 ) -> PyResult<ReadOpts> {
     let parsed_resample = parse_resample(resample)?;
     RenderOptions {
-        bands,
+        bands: bands.filter(|b| !b.is_empty()),
         expression: expression.map(str::to_string),
         resample: Some(parsed_resample.as_str().to_string()),
         unscale,
