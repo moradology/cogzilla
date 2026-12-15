@@ -22,7 +22,9 @@ use crate::http::geo::cog_native_epsg_and_bounds;
 use crate::http::parsing::{parse_bbox4, percent_decode, resolve_input_bbox};
 use crate::http::query::ParsedQuery;
 use crate::http::query::parse_bool_encoded as parse_bool_param;
-use crate::http::request_helpers::{open_query_urls, plain_resp, resolve_custom_lut};
+use crate::http::request_helpers::{
+    open_query_urls, open_query_urls_exact, plain_resp, resolve_custom_lut,
+};
 use crate::http::responses::{attach_geo_headers, to_http_response};
 
 #[cfg(test)]
@@ -385,7 +387,9 @@ async fn handle_cog_wms_inner(
                 bgcolor,
                 crs_name,
             } = request;
-            let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
+            let cogs =
+                open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64)
+                    .await?;
             if let Err(fault) = check_crs_is_offered(&crs_name, &cogs[0], wms_ver) {
                 return Ok(fault.report(wms_ver));
             }
@@ -499,7 +503,7 @@ async fn handle_cog_wms_inner(
                 &BboxRenderRequest::new(bbox, out_w, out_h, &bands, render_fmt)
                     .dst_crs(&dst_crs)
                     .resample(resample)
-                    .nodata(pq.nodata)
+                    .nodata(super::cog::effective_nodata_override(&cogs, pq.nodata))
                     .styling(custom_lut.as_ref(), cf.as_ref())
                     .return_mask(render_mask)
                     .unscale(pq.unscale)

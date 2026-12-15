@@ -421,6 +421,21 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
                 format!("tile matrix set '{tms}' is not supported (see /tileMatrixSets)"),
             ));
         }
+        if last == "tilejson.json"
+            && let Some(def) = cogzilla_tiler::lookup_tms(tms.unwrap_or("WebMercatorQuad"))
+        {
+            for (key, zoom) in [("minzoom", pq.minzoom), ("maxzoom", pq.maxzoom)] {
+                if let Some(z) = zoom
+                    && def.matrix(z).is_none()
+                {
+                    return Err(QueryParseError::with_kind(
+                        key,
+                        QueryErrorKind::InvalidRange,
+                        format!("{key}={z} is not a tile matrix in {}", def.id),
+                    ));
+                }
+            }
+        }
     }
 
     let unsupported = |k: &str, msg: String| {
@@ -594,7 +609,7 @@ pub(crate) fn filter_tile_query(raw_query: &str, extra_drop: &[&str]) -> String 
 
 /// Strip TileJSON/WMTS-only query parameters so they are not forwarded into tile URL templates.
 pub fn filter_tile_template_query(raw_query: &str) -> String {
-    filter_tile_query(raw_query, &["use_epsg", "zooms"])
+    filter_tile_query(raw_query, &["use_epsg", "zooms", "buffer"])
 }
 
 /// Parameters for [`apply_tilejson_overrides`].
