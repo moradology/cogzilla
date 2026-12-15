@@ -150,6 +150,53 @@ fn sample_shaded_relief() -> DemAlgorithm {
 }
 
 #[test]
+fn rgb_rescale_matches_scalar_on_planes_and_sampled_pixels() {
+    for (min, max, value, expected) in [
+        (42., 42., 43., 0),
+        (-3e38, 3e38, 0., 127),
+        (0., 1e-25, 5e-26, 127),
+        (1e-38, 0., 5e-39, 127),
+        (100., 0., 25., 191),
+        (0., 100., 25., 63),
+    ] {
+        let tiles = make_tile(vec![make_f32_band(2, 2, &[value, min, max, f32::NAN])]);
+        let rgb = RenderStyle::Rgb {
+            bands_1based: [1; 3],
+            rescale_min: [min; 3],
+            rescale_max: [max; 3],
+        };
+        let gray = RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (min, max),
+            colormap: ColormapName::Grayscale,
+        };
+        for coords in [identity_separable(2, 2), identity_exact2d(2, 2)] {
+            let sampler = BboxSampler::new(sampler_params(2, 2, &coords, &tiles));
+            let render = |style| {
+                render_cpu_rgba(
+                    &sampler,
+                    style,
+                    OutputFormat::RawRgba,
+                    true,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let rgba = render(&rgb);
+            assert_eq!(
+                &rgba[..4],
+                &[expected, expected, expected, 255],
+                "{min}..{max}"
+            );
+            assert_eq!(&rgba[12..], &[0; 4]);
+            assert_eq!(rgba, render(&gray));
+        }
+    }
+}
+
+#[test]
 fn rgb_ramps_handle_normal_and_degenerate_ranges() {
     let ramps = cogzilla_raster::RescaleSpec::rgb([0.0, 10.0, 5.0], [255.0, 20.0, 5.0]);
     assert!((ramps[0].scale() - 1.0).abs() < 1e-5);

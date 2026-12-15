@@ -308,6 +308,32 @@ fn gpu_mosaic_batched_bands_and_fused_jpeg_match_reference() {
 }
 
 #[test]
+fn gpu_mosaic_rgb_exceptional_ranges() {
+    let Some(ctx) = crate::context::test_gpu_context("gpu_mosaic_rgb_exceptional_ranges") else {
+        return;
+    };
+    let planes: [&[&[f32]]; 3] = [&[&[43.]], &[&[0.]], &[&[5e-26]]];
+    let MosaicCompositeResult::Bytes(rgba) = GpuMosaicCompositor::new(&ctx)
+        .composite(
+            MosaicUpload::DirectRgb {
+                planes: &planes,
+                width: 1,
+                height: 1,
+            },
+            GpuPixelSelection::First,
+            MosaicOutput::RgbStyled {
+                rescale_min: [42., -3e38, 0.],
+                rescale_max: [42., 3e38, 1e-25],
+            },
+        )
+        .unwrap()
+    else {
+        unreachable!();
+    };
+    assert_eq!(&rgba[..], &[0, 127, 127, 255]);
+}
+
+#[test]
 fn gpu_mosaic_rgb_rgba8_and_fused_jpeg_match_cpu() {
     let Some(ctx) =
         crate::context::test_gpu_context("gpu_mosaic_rgb_rgba8_and_fused_jpeg_match_cpu")

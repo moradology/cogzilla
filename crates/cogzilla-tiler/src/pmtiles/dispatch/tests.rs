@@ -1290,6 +1290,17 @@ async fn raster_dispatch_256_and_512_sizes() {
     assert_eq!(out512.len(), 512 * 512 * 4);
 }
 
+#[test]
+fn rgb_planes_rescale_channels_independently_and_preserve_nodata() {
+    let rgba = rescale_rgb_planes_to_rgba(
+        [&[43., 43.], &[0., f32::NAN], &[5e-26, 0.]],
+        [42., -3e38, 0.],
+        [42., 3e38, 1e-25],
+        false,
+    );
+    assert_eq!(rgba, [0, 127, 127, 255, 0, 0, 0, 0]);
+}
+
 // ------------------------------------------------------------------------
 // render_alpha_plane_n tests
 // ------------------------------------------------------------------------

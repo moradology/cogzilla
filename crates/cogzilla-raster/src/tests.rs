@@ -861,7 +861,7 @@ fn rescale_preserves_integer_endpoints() {
     );
     assert_eq!(
         values.map(|v| RescaleSpec::new(27., 27.).apply_u8(v)),
-        [0, 0, 255, 255, 255, 0]
+        [0; 6]
     );
     for ramp in [
         RescaleSpec::new(f32::NAN, 234.),

@@ -84,7 +84,7 @@ fn conv_kernel_weight(mode: u32, x: f32) -> f32 {
 // Match RescaleSpec::apply_u8 before truncating. The rounded scale alone
 // can map the exact end of a ramp to 254. Contours reserve slot zero.
 fn rescale_byte(val: f32, start: f32, end: f32, scale: f32, offset: f32) -> u32 {
-    if (start <= end) {
+    if (start < end) {
         if (val <= start) { return u32(offset); }
         if (val >= end) { return 255u; }
     } else if (start > end) {
@@ -92,6 +92,14 @@ fn rescale_byte(val: f32, start: f32, end: f32, scale: f32, offset: f32) -> u32 
         if (val <= end) { return 255u; }
     } else {
         return u32(offset);
+    }
+    if (scale == 0.0) {
+        // WGSL lacks f64. Halve large endpoints before subtraction to avoid
+        // overflow, and divide tiny spans directly before multiplying by 255.
+        let factor = select(1.0, 0.5, max(abs(start), abs(end)) > 1e38);
+        let lo = start * factor;
+        let share = (val * factor - lo) / (end * factor - lo);
+        return u32(clamp(share, 0.0, 1.0) * (255.0 - offset) + offset);
     }
     return u32(clamp((val - start) * scale + offset, offset, 255.0));
 }

@@ -11,7 +11,12 @@ pub struct RescaleSpec {
 
 impl RescaleSpec {
     pub const fn new(min: f32, max: f32) -> Self {
-        let scale = if min == max { 0.0 } else { 255.0 / (max - min) };
+        let span = max - min;
+        let scale = if span.abs() < 1e-20 || !span.is_finite() {
+            0.0
+        } else {
+            255.0 / span
+        };
         Self { min, max, scale }
     }
 
@@ -28,16 +33,16 @@ impl RescaleSpec {
     }
 
     /// Interior multiplier for vector kernels. Clamp endpoints separately.
+    /// Zero signals that the kernel must use the endpoints directly.
     pub const fn scale(self) -> f32 {
         self.scale
     }
 
     /// Saturate in ramp order (including reversed ramps), then truncate.
-    /// NaN samples and NaN bounds yield zero. A zero-width ramp is a step:
-    /// the shared endpoint maps to zero and larger values to 255.
+    /// NaN samples, NaN bounds and zero-width ramps yield zero.
     #[inline]
     pub fn apply_u8(self, value: f32) -> u8 {
-        if self.min <= self.max {
+        if self.min < self.max {
             if value <= self.min {
                 return 0;
             }
@@ -53,6 +58,11 @@ impl RescaleSpec {
             }
         } else {
             return 0;
+        }
+        if self.scale == 0.0 {
+            // Widen before subtracting: even finite endpoints can overflow f32.
+            let min = f64::from(self.min);
+            return ((f64::from(value) - min) / (f64::from(self.max) - min) * 255.0) as u8;
         }
         ((value - self.min) * self.scale) as u8
     }

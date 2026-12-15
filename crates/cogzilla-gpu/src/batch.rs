@@ -349,7 +349,7 @@ impl GpuTileBatcher {
 
         self.ensure_capacities(u_total, v_total, total_words)?;
 
-        let inv_range_255 = 255.0 / crate::wgpu_util::safe_range(rescale_min, rescale_max);
+        let inv_range_255 = crate::wgpu_util::scale_255(rescale_min, rescale_max);
         let params = BatchParams {
             src_w: slab.width,
             src_h: slab.height,

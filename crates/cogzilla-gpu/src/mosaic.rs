@@ -242,7 +242,7 @@ impl MosaicParams {
         rescale: (f32, f32),
         nodata_merged: u32,
     ) -> Self {
-        let inv_range_255 = 255.0 / crate::wgpu_util::safe_range(rescale.0, rescale.1);
+        let inv_range_255 = crate::wgpu_util::scale_255(rescale.0, rescale.1);
         Self {
             rescale_min: rescale.0,
             rescale_max: rescale.1,
@@ -261,19 +261,19 @@ impl MosaicParams {
         rescale_min: [f32; 3],
         rescale_max: [f32; 3],
     ) -> Self {
-        let safe_inv = |lo: f32, hi: f32| 255.0 / crate::wgpu_util::safe_range(lo, hi);
+        let [r, g, b, _] = crate::wgpu_util::rgb_inv_255(rescale_min, rescale_max);
         Self {
             band_stride: plane_stride * num_scenes,
             num_bands: 3,
             rescale_min: rescale_min[0],
             rescale_max: rescale_max[0],
-            inv_range_255: safe_inv(rescale_min[0], rescale_max[0]),
+            inv_range_255: r,
             rescale_min_g: rescale_min[1],
             rescale_max_g: rescale_max[1],
-            inv_range_255_g: safe_inv(rescale_min[1], rescale_max[1]),
+            inv_range_255_g: g,
             rescale_min_b: rescale_min[2],
             rescale_max_b: rescale_max[2],
-            inv_range_255_b: safe_inv(rescale_min[2], rescale_max[2]),
+            inv_range_255_b: b,
             ..Self::raw(width, height, plane_stride, num_scenes, method)
         }
     }

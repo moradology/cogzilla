@@ -109,9 +109,7 @@ pub(super) fn rescale_rgb_planes_to_rgba(
 ) -> Vec<u8> {
     let n_px = planes[0].len();
     let mut rgba = vec![0u8; n_px * 4];
-    let denoms = std::array::from_fn::<_, 3, _>(|ch| {
-        cogzilla_kernel::safe_rescale_denom(rescale_min[ch], rescale_max[ch])
-    });
+    let ramps = cogzilla_raster::RescaleSpec::rgb(rescale_min, rescale_max);
     for i in 0..n_px {
         let vals = [planes[0][i], planes[1][i], planes[2][i]];
         let valid = if require_finite {
@@ -121,9 +119,7 @@ pub(super) fn rescale_rgb_planes_to_rgba(
         };
         if valid {
             for ch in 0..3 {
-                rgba[i * 4 + ch] = (((vals[ch] - rescale_min[ch]) / denoms[ch]) * 255.0)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
+                rgba[i * 4 + ch] = ramps[ch].apply_u8(vals[ch]);
             }
             rgba[i * 4 + 3] = 255;
         }

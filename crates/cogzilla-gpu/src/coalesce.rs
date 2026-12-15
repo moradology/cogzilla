@@ -2593,7 +2593,7 @@ impl WorkerGpu {
             out.staging_words(),
         )?;
 
-        let inv_range_255 = 255.0 / crate::wgpu_util::safe_range(rescale_min, rescale_max);
+        let inv_range_255 = crate::wgpu_util::scale_255(rescale_min, rescale_max);
         let params = ColormapParams {
             src_w: slab.width,
             src_h: slab.height,
@@ -3016,7 +3016,7 @@ impl WorkerGpu {
             out.staging_words(),
         )?;
 
-        let inv_range_255 = 255.0 / crate::wgpu_util::safe_range(rescale_min, rescale_max);
+        let inv_range_255 = crate::wgpu_util::scale_255(rescale_min, rescale_max);
         let params = ExprParams {
             num_instrs: instrs.len() as u32,
             rescale_min,
@@ -3418,7 +3418,7 @@ impl WorkerGpu {
             out.staging_words(),
         )?;
 
-        let inv_range_255 = 255.0 / crate::wgpu_util::safe_range(rescale_min[0], rescale_max[0]);
+        let inv_range_255 = crate::wgpu_util::scale_255(rescale_min[0], rescale_max[0]);
         let speckle_to_db = u32::from(matches!(post, GpuSpecklePost::None) && alg.to_db());
         let sp_params = SpeckleParams {
             src_w: slab.width,
