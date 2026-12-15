@@ -1074,6 +1074,24 @@ impl<S: ByteStore> ZarrReader<S> {
         bands: &[(String, ZarrBandSelection)],
         expression: Option<&str>,
     ) -> Result<Value, ZarrError> {
+        self.whole_statistics_bands_json_with_max_size(
+            unscale, nodata, opts, bands, expression, None,
+        )
+        .await
+    }
+
+    /// Sample each band before evaluating expressions. An absent or zero limit
+    /// keeps native resolution, as does a limit at least as large as both axes.
+    #[cfg(feature = "zonal")]
+    pub async fn whole_statistics_bands_json_with_max_size(
+        &self,
+        unscale: bool,
+        nodata: Option<f64>,
+        opts: &StatsOptions,
+        bands: &[(String, ZarrBandSelection)],
+        expression: Option<&str>,
+        max_size: Option<u32>,
+    ) -> Result<Value, ZarrError> {
         let sel_var = self.asset.selected_variable();
         compute_zarr_whole_stats_bands_with_ctx(
             self.exec_ctx(&sel_var),
@@ -1083,6 +1101,7 @@ impl<S: ByteStore> ZarrReader<S> {
             &self.asset.caps,
             bands,
             expression,
+            max_size,
         )
         .await
     }

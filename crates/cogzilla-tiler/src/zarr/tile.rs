@@ -497,6 +497,7 @@ pub fn compute_contour_grid_dims(
 }
 
 #[cfg(feature = "zonal")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
     ctx: ZarrExecCtx<'_, Z>,
     unscale: bool,
@@ -505,6 +506,7 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
     caps: &ZarrCaps,
     bands: &[(String, ZarrBandSelection)],
     expression: Option<&str>,
+    max_size: Option<u32>,
 ) -> Result<Value, ZarrError> {
     let sel_var = ctx.var.sel_var;
     let compiled_exprs = match expression {
@@ -516,39 +518,34 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
     };
     let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
-    let n_pix = (ifd_w as usize).saturating_mul(ifd_h as usize);
-
-    if let Some(exprs) = compiled_exprs {
-        let mut band_planes: Vec<Vec<f32>> = Vec::with_capacity(bands.len());
-        for (_, selection) in bands {
-            let wb = ctx
-                .read_window(selection, (0, 0, ifd_w, ifd_h), 16, caps, nodata, unscale)
-                .await?;
-            let refs = wb.block_refs();
-            let src =
-                configure_band_source(&wb, &refs, sel_var.meta.dtype, unscale, nodata, selection);
-            band_planes.push(sample_window_f32(
-                &src,
-                0,
-                0,
-                ifd_w as usize,
-                ifd_h as usize,
-            ));
+    let (w, h) = crate::plan::dims::max_size_dims(ifd_w, ifd_h, max_size.unwrap_or(0));
+    let native = (w, h) == (ifd_w, ifd_h);
+    let scale = (ifd_w as f32 / w as f32, ifd_h as f32 / h as f32);
+    // Build the pixel-center grid once, after the source read passes its caps.
+    // A single output row or column needs the explicit footprint scale.
+    let coords = std::sync::LazyLock::new(|| {
+        let axis = |src: u32, dst: u32| {
+            (0..dst)
+                .map(|i| {
+                    super::grid::compact_center(
+                        (f64::from(i) + 0.5) * f64::from(src) / f64::from(dst),
+                    )
+                })
+                .collect()
+        };
+        super::ZarrRectCoords::Separable {
+            u_cols: axis(ifd_w, w),
+            v_rows: axis(ifd_h, h),
         }
-        let mut out = serde_json::Map::with_capacity(exprs.len());
-        let mut expr_opts = opts.clone();
-        expr_opts.hist_dtype = Some(HistDtype::Float32);
-        for (idx, (expr_name, prog)) in exprs.iter().enumerate() {
-            let eval_pixels = crate::zarr::ops::eval_zarr_expr_plane(prog, &band_planes, n_pix);
-            let stat =
-                compute_f32_band_stats_with_gpu(ctx.gpu, &eval_pixels, expr_name, &expr_opts);
-            out.insert(format!("b{}", idx + 1), stat);
-        }
-        return Ok(Value::Object(out));
-    }
-
+    });
+    let (w, h) = (w as usize, h as usize);
     let mut out = serde_json::Map::with_capacity(bands.len());
-    let is_wide_f64 = zarr_meta_needs_f64(sel_var.meta, unscale);
+    let mut band_planes = Vec::new();
+    let is_wide_f64 = compiled_exprs.is_none() && zarr_meta_needs_f64(sel_var.meta, unscale);
+    let dtype = sel_var.meta.dtype;
+    let integer_range = dtype
+        .storable_range()
+        .filter(|_| !native && opts.resample != cogzilla_kernel::ResampleMode::Nearest);
     for (label, selection) in bands {
         let wb = ctx
             .var
@@ -563,20 +560,71 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
             )
             .await?;
         let refs = wb.block_refs();
-        let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, unscale, nodata, selection);
+        // Like COG statistics, round resampled integers before applying CF
+        // scale/offset or expressions. Temporal reducers already produce floats.
+        let range = integer_range.filter(|_| !selection.is_temporal());
+        let src = configure_band_source(
+            &wb,
+            &refs,
+            dtype,
+            unscale && range.is_none(),
+            nodata,
+            selection,
+        );
+        let finish = |value: f64| {
+            let Some((lo, hi)) = range else { return value };
+            let raw = value.round().clamp(lo, hi);
+            if nodata == Some(raw) {
+                return f64::NAN;
+            }
+            if unscale && let Some((factor, offset)) = wb.scale_offset {
+                return raw * factor + offset;
+            }
+            raw
+        };
 
         let band_stat = if is_wide_f64 {
-            let pixels = sample_window_f64(&src, 0, 0, ifd_w as usize, ifd_h as usize);
+            let mut pixels = if native {
+                sample_window_f64(&src, 0, 0, w, h)
+            } else {
+                coords.sample_plane_cpu_f64_with_fallback(&src, w, h, opts.resample, scale)
+            };
+            if range.is_some() {
+                pixels.iter_mut().for_each(|v| *v = finish(*v));
+            }
             let mut f64_opts = opts.clone();
             if f64_opts.hist_dtype.is_none() {
                 f64_opts.hist_dtype = Some(HistDtype::Float64);
             }
             compute_f64_band_stats(&pixels, &sel_var.name, &f64_opts)
         } else {
-            let pixels = sample_window_f32(&src, 0, 0, ifd_w as usize, ifd_h as usize);
+            let mut pixels = if native {
+                sample_window_f32(&src, 0, 0, w, h)
+            } else {
+                coords.sample_plane_cpu_with_fallback(&src, w, h, opts.resample, None, scale)
+            };
+            if range.is_some() {
+                pixels
+                    .iter_mut()
+                    .for_each(|v| *v = finish(f64::from(*v)) as f32);
+            }
+            if compiled_exprs.is_some() {
+                band_planes.push(pixels);
+                continue;
+            }
             compute_f32_band_stats_with_gpu(ctx.gpu, &pixels, &sel_var.name, opts)
         };
         out.insert(label.clone(), band_stat);
+    }
+    if let Some(exprs) = compiled_exprs {
+        let mut expr_opts = opts.clone();
+        expr_opts.hist_dtype = Some(HistDtype::Float32);
+        for (idx, (expr_name, prog)) in exprs.iter().enumerate() {
+            let eval_pixels = crate::zarr::ops::eval_zarr_expr_plane(prog, &band_planes, w * h);
+            let stat =
+                compute_f32_band_stats_with_gpu(ctx.gpu, &eval_pixels, expr_name, &expr_opts);
+            out.insert(format!("b{}", idx + 1), stat);
+        }
     }
     Ok(Value::Object(out))
 }

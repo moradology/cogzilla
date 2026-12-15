@@ -307,3 +307,73 @@ async fn handle_post_points_profile_and_feature_work_and_reject_temporal_reducer
             .contains("temporal reducers are not supported")
     );
 }
+
+#[tokio::test]
+async fn whole_zarr_statistics_honor_max_size_and_resampling() {
+    use super::super::tests::zarr_get;
+    use cogzilla_zarr::fixture::ZarrFixtureBuilder;
+
+    let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+    for (w, h, query, count, sum, min, max) in [
+        (2, 2, "&max_size=1", 1, 4., 4., 4.),
+        (3, 3, "&max_size=1", 1, 5., 5., 5.),
+        (3, 3, "&max_size=2", 4, 20., 1., 9.),
+        (2, 2, "&max_size=2", 4, 10., 1., 4.),
+        (2, 2, "&max_size=8", 4, 10., 1., 4.),
+        (2, 2, "&max_size=0", 4, 10., 1., 4.),
+        (2, 2, "", 4, 10., 1., 4.),
+        (2, 2, "&max_size=1&resampling=average", 1, 3., 3., 3.),
+        (
+            2,
+            2,
+            "&max_size=1&resampling=average&expression=b1*2",
+            1,
+            6.,
+            6.,
+            6.,
+        ),
+        (
+            2,
+            2,
+            "&max_size=1&resampling=average&unscale=true",
+            1,
+            7.,
+            7.,
+            7.,
+        ),
+        (2, 2, "&max_size=1&expression=b1*2", 1, 8., 8., 8.),
+        // ceil(2 * 2 / 3) keeps both rows.
+        (3, 2, "&max_size=2", 4, 14., 1., 6.),
+    ] {
+        let tmp = make_temp_dir("stats_size");
+        let shape = [h, w];
+        let attrs = if query.contains("unscale=true") {
+            json!({"scale_factor": 2.0, "add_offset": 1.0})
+        } else {
+            json!({})
+        };
+        ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .lat_lon_f64(
+                &[2.5, 1.5, 0.5][..h as usize],
+                &[0.5, 1.5, 2.5][..w as usize],
+            )
+            .array_meta("v", &shape, &shape, "|u1", &["y", "x"], json!(0), attrs)
+            .chunk("v", &[0, 0], (1..=(w * h) as u8).collect::<Vec<_>>())
+            .write_to_dir(&tmp.0);
+        let uri = format!("/zarr/statistics?url={}&variable=v{query}", tmp.0.display());
+        let (status, _, bytes) = zarr_get(&engine, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {bytes:?}");
+        let doc: Value = serde_json::from_slice(&bytes).unwrap();
+        let band = doc.as_object().unwrap().values().next().unwrap();
+        assert_eq!(band["count"], count, "{uri}: {doc}");
+        for (key, expected) in [
+            ("sum", sum),
+            ("mean", sum / f64::from(count)),
+            ("min", min),
+            ("max", max),
+        ] {
+            assert_eq!(band[key].as_f64(), Some(expected), "{uri}: {key}");
+        }
+    }
+}

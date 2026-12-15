@@ -631,11 +631,27 @@ mod async_tests {
             &caps,
             &bands,
             Some("b2 - b1; b1 + b2"),
+            None,
         )
         .await
         .unwrap();
         assert!((expr_stats["b1"]["mean"].as_f64().unwrap() - 20.0).abs() < 1e-3);
         assert!((expr_stats["b2"]["mean"].as_f64().unwrap() - 40.0).abs() < 1e-3);
+
+        let sampled = compute_zarr_whole_stats_bands_with_ctx(
+            exec_ctx_3d,
+            false,
+            None,
+            &stats_opts,
+            &caps,
+            &bands,
+            Some("b2 - b1; b1 + b2"),
+            Some(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sampled["b1"]["count"], 4);
+        assert_eq!(sampled["b2"]["sum"].as_f64(), Some(160.0));
 
         // 3. Single-band f32 whole stats.
         let single_3d = [("b1".to_string(), bands[0].1.clone())];
@@ -646,6 +662,7 @@ mod async_tests {
             &stats_opts,
             &caps,
             &single_3d,
+            None,
             None,
         )
         .await
@@ -681,6 +698,7 @@ mod async_tests {
             &caps,
             &single_f64,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -688,6 +706,21 @@ mod async_tests {
         assert!((f64_stats["b1"]["min"].as_f64().unwrap() - 1_000_000.0).abs() < 1e-6);
         assert!((f64_stats["b1"]["max"].as_f64().unwrap() - 1_000_003.75).abs() < 1e-6);
         assert!((f64_stats["b1"]["mean"].as_f64().unwrap() - 1_000_001.875).abs() < 1e-6);
+
+        let sampled = compute_zarr_whole_stats_bands_with_ctx(
+            exec_ctx_f64,
+            false,
+            None,
+            &stats_opts,
+            &caps,
+            &single_f64,
+            None,
+            Some(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sampled["b1"]["count"], 1);
+        assert_eq!(sampled["b1"]["mean"].as_f64(), Some(1_000_002.5));
     }
 
     fn insert_v3_3d_f64_temporal_store(
@@ -805,6 +838,7 @@ mod async_tests {
                 &stats_opts,
                 &caps,
                 &single,
+                None,
                 None,
             )
             .await
