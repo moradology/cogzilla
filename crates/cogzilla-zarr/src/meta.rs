@@ -273,7 +273,7 @@ impl ArrayMeta {
     }
 
     /// The error every read of this array returns, if its metadata (codec chain, data type,
-    /// chunk layout/key encoding, or CF fill attributes) cannot be decoded.
+    /// chunk layout/key encoding, storage transformers, or CF fill attributes) cannot be decoded.
     pub fn require_readable(&self) -> Result<(), ZarrError> {
         match self.unreadable.as_deref() {
             None => Ok(()),
@@ -538,7 +538,44 @@ impl ArrayMeta {
             Some(3) | None => {}
             Some(other) => return Err(ZarrError::UnsupportedVersion(other)),
         }
-        if let Err(err) = zarr_virtual::validate_v3_array(v) {
+        // zarr_virtual rejects every non-empty transformer list. Handle those here
+        // so optional entries can be skipped and required ones only block this array.
+        let mut unreadable = None;
+        let mut validation_input = std::borrow::Cow::Borrowed(v);
+        if let Some(Value::Array(entries)) = v.get("storage_transformers")
+            && !entries.is_empty()
+        {
+            for (index, entry) in entries.iter().enumerate() {
+                let invalid = |reason: &str| ZarrError::BadField {
+                    field: "storage_transformers",
+                    detail: format!("entry {index}: {reason}"),
+                };
+                let object = entry
+                    .as_object()
+                    .ok_or_else(|| invalid("expected an object"))?;
+                let name = object
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| invalid("expected a non-empty string name"))?;
+                if object.get("configuration").is_some_and(|v| !v.is_object()) {
+                    return Err(invalid("expected an object configuration"));
+                }
+                match object.get("must_understand") {
+                    Some(Value::Bool(false)) => continue,
+                    Some(Value::Bool(true)) | None => {}
+                    Some(_) => return Err(invalid("expected a boolean must_understand")),
+                }
+                note_unreadable(&mut unreadable, || {
+                    UnreadableArray::unsupported_operation(
+                        "storage_transformers",
+                        format!("unsupported storage_transformers entry {name:?}"),
+                    )
+                });
+            }
+            validation_input.to_mut()["storage_transformers"] = Value::Array(Vec::new());
+        }
+        if let Err(err) = zarr_virtual::validate_v3_array(&validation_input) {
             let msg = err.to_string();
             let listable_unsupported = err.kind() == zarr_virtual::ErrorKind::Unsupported
                 && (msg.contains("unsupported chunk_grid:")
@@ -559,7 +596,6 @@ impl ArrayMeta {
         let dtype_val = v
             .get("data_type")
             .ok_or(ZarrError::MissingField { field: "data_type" })?;
-        let mut unreadable = None;
         let (dtype, string_dtype) = match dtype_val {
             Value::String(raw_dtype) => {
                 if raw_dtype == "string" {

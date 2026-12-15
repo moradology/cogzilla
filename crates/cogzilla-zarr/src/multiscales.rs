@@ -82,12 +82,13 @@ impl MultiscalePyramid {
         }
 
         let mut raw_levels: Vec<RawLevel> = Vec::new();
+        let mut subgroup_variable = requested_variable.map(str::to_owned);
         for entry in entries {
             let full_path = group.child_prefix(&entry.path);
             if let Ok(level_group) = hierarchy.group(Some(&full_path)) {
-                let var_name = match requested_variable {
-                    Some(v) if level_group.array(v).is_some() => v.to_string(),
-                    _ => {
+                let var_name = match &subgroup_variable {
+                    Some(v) => v.clone(),
+                    None => {
                         let vars = level_group.data_variables();
                         if vars.len() == 1 {
                             vars[0].clone()
@@ -100,6 +101,7 @@ impl MultiscalePyramid {
                     continue;
                 };
                 if let Some((w, h, x_axis, y_axis)) = spatial_dims(meta) {
+                    subgroup_variable.get_or_insert_with(|| var_name.clone());
                     let prefix = level_group.child_prefix(&var_name);
                     let transform = compose_transforms(
                         entry.transform.as_ref(),
