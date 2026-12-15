@@ -330,7 +330,7 @@ impl ContextInner {
         Ok(self.current_tiler()?.0)
     }
 
-    /// Run an async future to completion while releasing the Python GIL (`py.allow_threads`).
+    /// Run an async future to completion while releasing the Python GIL (`py.detach`).
     pub fn run_gil_free<F, T, E>(
         &self,
         py: Python<'_>,
@@ -382,7 +382,7 @@ pub fn resolve_context(ctx: Option<&PyContext>) -> PyResult<ContextInner> {
 /// - For PyTorch `DataLoader(num_workers > 0)`, prefer `multiprocessing_context="spawn"` (or open
 ///   `Context` / readers inside `worker_init_fn`) so each worker starts with a clean address space
 ///   and independent cache configuration.
-#[pyclass(name = "Context")]
+#[pyclass(module = "cogzilla", name = "Context")]
 #[derive(Clone)]
 pub struct PyContext {
     pub inner: ContextInner,
@@ -394,7 +394,7 @@ impl PyContext {
     #[pyo3(signature = (cache_mb=512, disk_cache_dir=None, disk_cache_mb=0, gpu=false))]
     fn new(
         cache_mb: usize,
-        disk_cache_dir: Option<String>,
+        disk_cache_dir: Option<PathBuf>,
         disk_cache_mb: u64,
         gpu: bool,
     ) -> PyResult<Self> {
@@ -404,17 +404,18 @@ impl PyContext {
                 "gpu=True requires cogzilla-py to be built with the 'gpu' Cargo feature",
             ));
         }
-        let dir = disk_cache_dir.map(PathBuf::from);
-        let inner =
-            ContextInner::new(cache_mb, dir, disk_cache_mb, gpu).map_err(CogzillaError::new_err)?;
+        let inner = ContextInner::new(cache_mb, disk_cache_dir, disk_cache_mb, gpu)
+            .map_err(CogzillaError::new_err)?;
         Ok(Self { inner })
     }
 
+    /// In-memory block cache capacity in MiB.
     #[getter]
     fn cache_mb(&self) -> usize {
         self.inner.cache_bytes / (1024 * 1024)
     }
 
+    /// Whether GPU acceleration was requested.
     #[getter]
     fn gpu(&self) -> bool {
         self.inner.gpu

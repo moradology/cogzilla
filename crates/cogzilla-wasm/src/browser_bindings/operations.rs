@@ -11,7 +11,7 @@ pub(super) async fn zarr_op(
     op: ZarrOp,
 ) -> Result<JsValue, JsValue> {
     match op {
-        ZarrOp::Open(variable, json) => {
+        ZarrOp::Open(variable, json, reload) => {
             let sel: Vec<String> = if json.trim().is_empty() {
                 vec![]
             } else {
@@ -19,7 +19,7 @@ pub(super) async fn zarr_op(
                     .map_err(|e| invalid(format!("invalid sel_json: {e}")))?
             };
             serialize_to_js(
-                &eng.open_zarr(&url, &variable, &sel)
+                &eng.open_zarr_with_reload(&url, &variable, &sel, reload)
                     .await
                     .map_err(to_js_error)?,
             )

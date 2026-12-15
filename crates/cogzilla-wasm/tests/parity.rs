@@ -1120,6 +1120,104 @@ async fn zarr_v3_latest_resolves_most_recent_on_ascending_and_descending_numeric
 
 #[cfg(feature = "zarr")]
 #[tokio::test]
+async fn zarr_refresh_updates_index_pinned_render_at_same_position() {
+    let base = "https://example.test/refresh-pinned.zarr";
+    let store = WasmByteStore::new();
+    let engine = WasmEngine::new(store.clone());
+    let latest = ["init_time=latest".into()];
+    let opts = ZarrRenderOptions {
+        variable: "temperature_2m".into(),
+        sel: vec!["init_time=index::1".into()],
+        colormap_name: Some("grayscale".into()),
+        rescale: Some([0., 255.]),
+        reproject: Some("nearest".into()),
+        ..Default::default()
+    };
+    seed_zarr_v3_numeric_time(&store, base, &[1, 2], &[5., 15.]);
+    let old = engine
+        .open_zarr(base, &opts.variable, &latest)
+        .await
+        .unwrap();
+    assert_eq!(old.selection["init_time"].index, 1);
+    let before = engine
+        .render_zarr_tile_rgba(base, 0, 0, 0, &opts)
+        .await
+        .unwrap();
+
+    // Keep the same latest index and label but narrow the footprint and replace the chunk.
+    seed_zarr_v3_numeric_time(&store, base, &[1, 2], &[5., 95.]);
+    let lons: Bytes = [-30.0_f64, -10., 10., 30.]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    store.insert_remote(format!("{base}/longitude/c/0"), lons);
+    store.clear_reload_uris();
+    let refreshed = engine
+        .open_zarr_with_reload(base, &opts.variable, &latest, true)
+        .await
+        .unwrap();
+    assert_eq!(refreshed.selection, old.selection);
+    assert_ne!(refreshed.bounds, old.bounds);
+    let after = engine
+        .render_zarr_tile_rgba(base, 0, 0, 0, &opts)
+        .await
+        .unwrap();
+    let fresh = WasmEngine::new(store.clone());
+    let expected = fresh
+        .render_zarr_tile_rgba(base, 0, 0, 0, &opts)
+        .await
+        .unwrap();
+    let center = (128 * 256 + 128) * 4;
+    let west = (128 * 256 + 64) * 4;
+    assert_eq!(&before[west..west + 4], &[15, 15, 15, 255]);
+    assert_eq!(after[west + 3], 0);
+    assert_eq!(&after[center..center + 4], &[95, 95, 95, 255]);
+    assert_eq!(after, expected);
+    assert!(
+        store
+            .reload_uris()
+            .contains(&format!("{base}/temperature_2m/c/1/0/0"))
+    );
+}
+
+#[cfg(feature = "zarr")]
+#[tokio::test]
+async fn zarr_explicit_metadata_reload_bypasses_warm_readers_without_changing_ttl() {
+    let base = "https://example.test/refresh.zarr";
+    let ttl = Duration::from_secs(3600);
+    for (selector, expected) in [("latest", 2), ("first", 0), ("index::1", 1)] {
+        let store = WasmByteStore::new();
+        let engine = WasmEngine::new(store.clone()).with_zarr_latest_ttl(ttl);
+        let sel = [format!("init_time={selector}")];
+        let variable = "temperature_2m";
+        seed_zarr_v3_numeric_time(&store, base, &[1, 2], &[5., 15.]);
+        let old = engine.open_zarr(base, variable, &sel).await.unwrap();
+        assert_eq!(old.time_steps, 2);
+        seed_zarr_v3_numeric_time(&store, base, &[1, 2, 3], &[5., 15., 35.]);
+        store.clear_reload_uris();
+        assert_eq!(engine.open_zarr(base, variable, &sel).await.unwrap(), old);
+        assert!(store.reload_uris().is_empty());
+
+        let fresh = engine
+            .open_zarr_with_reload(base, variable, &sel, true)
+            .await
+            .unwrap();
+        assert_eq!((fresh.time_steps, fresh.selected_time_idx), (3, expected));
+        assert!(store.reload_uris().contains(&format!("{base}/zarr.json")));
+        assert!(
+            store
+                .reload_uris()
+                .contains(&format!("{base}/init_time/c/0"))
+        );
+        assert_eq!(engine.zarr_latest_ttl(), ttl);
+        store.clear_reload_uris();
+        assert_eq!(engine.open_zarr(base, variable, &sel).await.unwrap(), fresh);
+        assert!(store.reload_uris().is_empty());
+    }
+}
+
+#[cfg(feature = "zarr")]
+#[tokio::test]
 async fn zarr_v3_latest_discovers_appended_slice_at_same_url_while_caching_immutable_and_within_ttl()
  {
     let store = WasmByteStore::new();

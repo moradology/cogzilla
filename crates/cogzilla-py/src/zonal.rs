@@ -19,10 +19,11 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::arrow_ffi::read_arrow_c_stream_wkb;
-use crate::context::{PyContext, resolve_context};
+use crate::context::{ContextInner, PyContext, resolve_context};
 use crate::error::{CogzillaError, io_err, tiler_err};
 use crate::ffi_buffer::burned_labels_to_numpy;
 use crate::geobox::{PyGeoBox, parse_crs};
+use crate::path_or_input;
 use crate::readers::{
     PyBandIndex, PyDatasetReader, build_read_opts, resolve_bands_arg, resolve_resampling_arg,
 };
@@ -85,8 +86,110 @@ fn parse_fractional_class_map(map: HashMap<String, i64>) -> Result<HashMap<Strin
         .collect()
 }
 
+enum ZonesInput {
+    // FlatGeobuf and GeoParquet stay on the streaming path.
+    Url(String),
+    Features(Vec<ZoneFeature>, Option<Box<CrsModel>>),
+}
+
+fn arrow_zones(
+    zones: &Bound<'_, PyAny>,
+    attribute: Option<&str>,
+    has_explicit_crs: bool,
+) -> PyResult<ZonesInput> {
+    let (wkb_rows, arrow_crs) = read_arrow_c_stream_wkb(zones, attribute, has_explicit_crs)?;
+    zones.py().detach(move || {
+        let mut feats = Vec::with_capacity(wkb_rows.len());
+        for (idx, row) in wkb_rows.into_iter().enumerate() {
+            let (geom, srid) = match row.wkb {
+                Some(bytes) if !bytes.is_empty() => wkb_to_zone_geometry(&bytes)
+                    .map_err(|e| PyValueError::new_err(format!("invalid WKB at row {idx}: {e}")))?,
+                _ => (ZoneGeometry::Null, None),
+            };
+            let mut props = BTreeMap::new();
+            if let Some(attr_name) = attribute {
+                let value = row
+                    .attr_i64
+                    .map(ZoneValue::Int)
+                    .or_else(|| row.attr_str.map(ZoneValue::String))
+                    .unwrap_or(ZoneValue::Null);
+                props.insert(attr_name.to_owned(), value);
+            }
+            feats.push(ZoneFeature {
+                id: Some(ZoneValue::UInt(idx as u64)),
+                geometry: geom,
+                properties: props,
+                srid,
+            });
+        }
+        let srid_crs = resolve_batch_srid(
+            &feats,
+            !has_explicit_crs && arrow_crs.is_none(),
+            "Arrow zone stream",
+        )?;
+        Ok(ZonesInput::Features(
+            feats,
+            arrow_crs.or(srid_crs).map(Box::new),
+        ))
+    })
+}
+
+fn geojson_zones(py: Python<'_>, raw: &[u8], source: &str) -> PyResult<ZonesInput> {
+    py.detach(|| {
+        let val =
+            serde_json::from_slice(raw).map_err(|e| format!("invalid GeoJSON {source}: {e}"))?;
+        geojson_value_to_zone_features_with_crs(&val)
+    })
+    .map(|(features, crs)| ZonesInput::Features(features, crs.map(Box::new)))
+    .map_err(PyValueError::new_err)
+}
+
+fn zones_input(
+    zones: &Bound<'_, PyAny>,
+    attribute: Option<&str>,
+    has_explicit_crs: bool,
+    context: impl FnOnce() -> PyResult<ContextInner>,
+) -> PyResult<ZonesInput> {
+    let py = zones.py();
+    if zones.hasattr("__arrow_c_stream__")? {
+        return arrow_zones(zones, attribute, has_explicit_crs);
+    }
+    if let Some(s) = path_or_input(zones)? {
+        let uri = s.trim();
+        if uri.starts_with('{') {
+            return geojson_zones(py, uri.as_bytes(), "string");
+        }
+        let path = uri
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if path.ends_with(".geojson") || path.ends_with(".json") {
+            let context = context()?;
+            let store = context
+                .tiler()
+                .map_err(CogzillaError::new_err)?
+                .store
+                .clone();
+            let raw =
+                context.run_gil_free(py, store.get_bytes_capped(uri, 256 * 1024 * 1024), io_err)?;
+            return geojson_zones(py, &raw, "file");
+        }
+        return Ok(ZonesInput::Url(uri.to_owned()));
+    }
+    if let Ok(raw) = zones.extract::<Vec<u8>>() {
+        return geojson_zones(py, &raw, "bytes");
+    }
+    let val = py_to_json(py, zones)?;
+    let (features, crs) = py
+        .detach(move || geojson_value_to_zone_features_with_crs(&val))
+        .map_err(PyValueError::new_err)?;
+    Ok(ZonesInput::Features(features, crs.map(Box::new)))
+}
+
 /// Burn vector zones onto a `GeoBox` grid, returning a read-only NumPy array backed by the
 /// Rust `BurnedLabels` buffer (`(H, W)` `int32`/`uint32` or `(K, H, W)` `float32`).
+/// Pass a GeoJSON object, string or bytes, a zone path/URL, or an Arrow stream with WKB geometry.
 #[pyfunction]
 #[pyo3(signature = (
     geobox,
@@ -126,64 +229,18 @@ pub fn burn_zones(
         (_, None) => (None, None),
     };
     let explicit_crs = source_crs.map(parse_crs).transpose()?;
-    let (features, detected_crs): (Vec<ZoneFeature>, Option<CrsModel>) = if zones
-        .hasattr("__arrow_c_stream__")?
-    {
-        let (wkb_rows, arrow_crs) =
-            read_arrow_c_stream_wkb(zones, attribute.as_deref(), explicit_crs.is_some())?;
-        let mut feats = Vec::with_capacity(wkb_rows.len());
-        for (idx, row) in wkb_rows.into_iter().enumerate() {
-            let (geom, srid) = match row.wkb {
-                Some(bytes) if !bytes.is_empty() => wkb_to_zone_geometry(&bytes)
-                    .map_err(|e| PyValueError::new_err(format!("invalid WKB at row {idx}: {e}")))?,
-                _ => (ZoneGeometry::Null, None),
-            };
-            let mut props = BTreeMap::new();
-            if let Some(ref attr_name) = attribute {
-                if let Some(i) = row.attr_i64 {
-                    props.insert(attr_name.clone(), ZoneValue::Int(i));
-                } else if let Some(s) = row.attr_str {
-                    props.insert(attr_name.clone(), ZoneValue::String(s));
-                } else {
-                    props.insert(attr_name.clone(), ZoneValue::Null);
-                }
-            }
-            feats.push(ZoneFeature {
-                id: Some(ZoneValue::UInt(idx as u64)),
-                geometry: geom,
-                properties: props,
-                srid,
-            });
-        }
-        let srid_crs = resolve_batch_srid(
-            &feats,
-            explicit_crs.is_none() && arrow_crs.is_none(),
-            "Arrow zone stream",
-        )?;
-        (feats, arrow_crs.or(srid_crs))
-    } else if let Ok(s) = zones.extract::<String>() {
-        let trimmed = s.trim();
-        if trimmed.starts_with('{') {
-            let val: serde_json::Value = serde_json::from_str(trimmed)
-                .map_err(|e| PyValueError::new_err(format!("invalid GeoJSON string: {e}")))?;
-            geojson_value_to_zone_features_with_crs(&val).map_err(PyValueError::new_err)?
-        } else {
-            let context = resolve_context(ctx)?;
-            let tiler = context.tiler().map_err(CogzillaError::new_err)?;
-            let store = tiler.store.clone();
-            let lower = trimmed.to_ascii_lowercase();
-            if lower.ends_with(".geojson") || lower.ends_with(".json") {
-                let uri = trimmed.to_string();
-                let raw = context.run_gil_free(
-                    py,
-                    async move { store.get_bytes_capped(&uri, 256 * 1024 * 1024).await },
-                    io_err,
-                )?;
-                let val: serde_json::Value = serde_json::from_slice(&raw)
-                    .map_err(|e| PyValueError::new_err(format!("invalid GeoJSON file: {e}")))?;
-                geojson_value_to_zone_features_with_crs(&val).map_err(PyValueError::new_err)?
-            } else {
-                let uri = trimmed.to_string();
+    let (features, detected_crs) =
+        match zones_input(zones, attribute.as_deref(), explicit_crs.is_some(), || {
+            resolve_context(ctx)
+        })? {
+            ZonesInput::Features(features, crs) => (features, crs.map(|crs| *crs)),
+            ZonesInput::Url(uri) => {
+                let context = resolve_context(ctx)?;
+                let store = context
+                    .tiler()
+                    .map_err(CogzillaError::new_err)?
+                    .store
+                    .clone();
                 let cols = attribute.clone().map(|a| vec![a]);
                 let wgs84_bounds = intersect_wgs84_bounds(Some(geobox.inner.bounds_wgs84()), None);
                 let exp_crs = explicit_crs.clone();
@@ -211,18 +268,9 @@ pub fn burn_zones(
                     resolved_crs.is_none() && explicit_crs.is_none(),
                     "zone file",
                 )?;
-                let detected = resolved_crs.or(srid_crs);
-                (feats, detected)
+                (feats, resolved_crs.or(srid_crs))
             }
-        }
-    } else if let Ok(raw_bytes) = zones.extract::<Vec<u8>>() {
-        let val: serde_json::Value = serde_json::from_slice(&raw_bytes)
-            .map_err(|e| PyValueError::new_err(format!("invalid GeoJSON bytes: {e}")))?;
-        geojson_value_to_zone_features_with_crs(&val).map_err(PyValueError::new_err)?
-    } else {
-        let val = py_to_json(py, zones)?;
-        geojson_value_to_zone_features_with_crs(&val).map_err(PyValueError::new_err)?
-    };
+        };
 
     let src_crs = explicit_crs.or(detected_crs).unwrap_or(CrsModel::WGS84);
     let gbox = geobox.inner.clone();
@@ -281,30 +329,71 @@ pub fn burn_zones(
 
 /// Parse a percentile selector (`p95`, `P99.5`, `percentile_95`) into its `0.0..=100.0` value.
 fn parse_percentile_selector(stat: &str) -> Option<f64> {
-    let lower = stat.to_ascii_lowercase();
-    let rest = lower
+    let rest = stat
         .strip_prefix("percentile_")
-        .or_else(|| lower.strip_prefix('p'))?;
+        .or_else(|| stat.strip_prefix('p'))?;
     rest.parse::<f64>()
         .ok()
         .filter(|p| (0.0..=100.0).contains(p))
 }
 
-/// Map requested stat selectors onto the engine's statistics keys, so every selector
-/// [`build_stats_options`] computes survives the filter in [`flatten_zone_record`]
-/// (`p95` and `P95.0` both become `percentile_95`).
-fn requested_stat_keys(stats: &[String]) -> Vec<String> {
-    stats
-        .iter()
-        .map(|s| match parse_percentile_selector(s) {
-            Some(p) => percentile_key(p),
-            None => s.to_ascii_lowercase(),
-        })
-        .collect()
+// Scalar fields from BandStats::to_json. Nested histogram and category data are not table columns.
+const SCALAR_STATS: &[&str] = &[
+    "min",
+    "max",
+    "mean",
+    "count",
+    "sum",
+    "std",
+    "median",
+    "majority",
+    "minority",
+    "unique",
+    "valid_percent",
+    "masked_pixels",
+    "valid_pixels",
+    "area",
+    "length",
+    "description",
+];
+
+/// Validate selectors before opening zones. Use the same percentile values for computation
+/// and column filtering so p95 and P95.0 both select percentile_95.
+fn build_stats_options(stats: Option<&[String]>) -> PyResult<(StatsOptions, Option<Vec<String>>)> {
+    let mut opts = StatsOptions::default();
+    let Some(stats) = stats else {
+        return Ok((opts, None));
+    };
+    let mut keys = Vec::with_capacity(stats.len());
+    let mut invalid = Vec::new();
+    let mut pcts = Vec::new();
+    for name in stats {
+        let key = name.to_ascii_lowercase();
+        if SCALAR_STATS.contains(&key.as_str()) {
+            keys.push(key);
+        } else if let Some(p) = parse_percentile_selector(&key) {
+            if !pcts.contains(&p) {
+                pcts.push(p);
+                keys.push(percentile_key(p));
+            }
+        } else {
+            invalid.push(name);
+        }
+    }
+    if !invalid.is_empty() {
+        return Err(PyValueError::new_err(format!(
+            "unknown zonal statistics {invalid:?}. Valid choices are {}, pN or percentile_N (0 <= N <= 100)",
+            SCALAR_STATS.join(", ")
+        )));
+    }
+    if !pcts.is_empty() {
+        opts.percentiles = pcts;
+    }
+    Ok((opts, Some(keys)))
 }
 
 /// Flatten one zone record into a table row. `requested_keys` are engine statistics keys
-/// (see [`requested_stat_keys`]); `None` keeps every scalar statistic.
+/// (see [`build_stats_options`]); `None` keeps every scalar statistic.
 fn flatten_zone_record(
     rec: ZoneStatsRecord,
     requested_keys: Option<&[String]>,
@@ -339,22 +428,6 @@ fn flatten_zone_record(
         }
     }
     row
-}
-
-fn build_stats_options(stats: Option<&[String]>) -> StatsOptions {
-    let mut opts = StatsOptions::default();
-    if let Some(list) = stats {
-        let mut pcts: Vec<f64> = Vec::new();
-        for p in list.iter().filter_map(|s| parse_percentile_selector(s)) {
-            if !pcts.contains(&p) {
-                pcts.push(p);
-            }
-        }
-        if !pcts.is_empty() {
-            opts.percentiles = pcts;
-        }
-    }
-    opts
 }
 
 struct ZonalRunOpts {
@@ -459,15 +532,13 @@ async fn run_zonal_on_reader<R: DatasetReader + 'static>(
             )
             .await
         }
-        ZonesInput::GeoJson(val) => {
-            let (features, crs) = geojson_value_to_zone_features_with_crs(&val)
-                .map_err(cogzilla_tiler::TilerError::BadRequest)?;
+        ZonesInput::Features(features, crs) => {
             let mut records = Vec::with_capacity(features.len());
             let mut row_idx = 0u64;
             eval_zone_features(
                 reader.as_ref(),
                 features,
-                crs.as_ref(),
+                crs.as_deref(),
                 id_field.as_deref(),
                 &mut row_idx,
                 max_size,
@@ -482,14 +553,11 @@ async fn run_zonal_on_reader<R: DatasetReader + 'static>(
     }
 }
 
-enum ZonesInput {
-    Url(String),
-    GeoJson(serde_json::Value),
-}
-
 /// Compute zonal statistics over vector zones against any Cogzilla reader (`CogReader`,
-/// `ZarrReader`, `StacReader`, or `MosaicReader`), returning a [`PyTable`] implementing
-/// `__arrow_c_stream__` and `.to_dicts()`.
+/// `ZarrReader`, `StacReader`, or `MosaicReader`), returning a Table.
+/// Pass GeoJSON, a zone file path/URL, or an Arrow C stream with WKB geometry.
+/// For Arrow inputs, id_field selects an integer or string column. Otherwise rows are numbered
+/// from zero. Use stats to select scalar columns such as mean, count or p95.
 ///
 /// When `exact=True` (default), uses analytical sub-pixel fractional coverage weighting;
 /// when `exact=False`, uses unweighted pixel-center binary containment.
@@ -539,29 +607,12 @@ pub fn zonal_stats(
         nodata,
         None,
     )?;
-    let stats_opts = build_stats_options(stats.as_deref());
-
-    let zones_input = if let Ok(s) = zones.extract::<String>() {
-        let trimmed = s.trim();
-        if trimmed.starts_with('{') {
-            let val: serde_json::Value = serde_json::from_str(trimmed)
-                .map_err(|e| PyValueError::new_err(format!("invalid GeoJSON: {e}")))?;
-            ZonesInput::GeoJson(val)
-        } else {
-            ZonesInput::Url(trimmed.to_string())
-        }
-    } else if let Ok(raw) = zones.extract::<Vec<u8>>() {
-        let val: serde_json::Value = serde_json::from_slice(&raw)
-            .map_err(|e| PyValueError::new_err(format!("invalid GeoJSON bytes: {e}")))?;
-        ZonesInput::GeoJson(val)
-    } else {
-        ZonesInput::GeoJson(py_to_json(py, zones)?)
-    };
-
+    let (stats_opts, requested_keys) = build_stats_options(stats.as_deref())?;
     let reader_ref = ds.extract::<PyRef<'_, PyDatasetReader>>().map_err(|_| {
         PyValueError::new_err("ds must be a CogReader, ZarrReader, StacReader, or MosaicReader")
     })?;
     let context = ctx.map_or(&reader_ref.ctx, |c| &c.inner);
+    let zones_input = zones_input(zones, id_field.as_deref(), false, || Ok(context.clone()))?;
     let tiler = context.tiler().map_err(CogzillaError::new_err)?;
     let store = tiler.store.clone();
 
@@ -583,7 +634,6 @@ pub fn zonal_stats(
         tiler_err,
     )?;
 
-    let requested_keys = stats.as_deref().map(requested_stat_keys);
     let rows: Vec<serde_json::Map<String, serde_json::Value>> = records
         .into_iter()
         .map(|rec| flatten_zone_record(rec, requested_keys.as_deref()))

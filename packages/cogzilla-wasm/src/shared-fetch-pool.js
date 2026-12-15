@@ -802,7 +802,7 @@ export class SharedFetchPool {
     const isRequest = typeof Request !== 'undefined' && input instanceof Request;
     const url = isRequest ? input.url : String(input);
     const method = (init.method || (isRequest ? input.method : 'GET') || 'GET').toUpperCase();
-    const signal = init.signal || (isRequest ? input.signal : undefined);
+    const signal = init.signal !== undefined ? init.signal : isRequest ? input.signal : undefined;
 
     if (signal?.aborted) {
       this._stats.prunedBeforeDispatch += 1;

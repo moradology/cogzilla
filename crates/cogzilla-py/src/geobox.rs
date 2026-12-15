@@ -2,9 +2,10 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use cogzilla_tiler::{
-    ALL_TMS, Affine2D, CrsModel, GeoBox, TmsDef, auto_utm_epsg, lookup_tms, parse_crs_identifier,
+    ALL_TMS, Affine2D, CrsModel, GeoBox, TmsDef, lookup_tms, parse_crs_identifier,
 };
 use pyo3::prelude::*;
 
@@ -29,7 +30,8 @@ pub fn parse_crs(raw: &str) -> PyResult<CrsModel> {
 fn parse_crs_with_epsg(raw: &str) -> PyResult<(CrsModel, Option<u32>)> {
     let s = raw.trim();
     if let Ok((model, code)) = CrsModel::from_user_str(s) {
-        return Ok((model, code));
+        // The parser also returns ESRI's World Mollweide code, which is not an EPSG tag.
+        return Ok((model, code.filter(|&code| code != 54009)));
     }
     if let Ok(code) = s.parse::<u32>() {
         let model = CrsModel::from_epsg(code)
@@ -40,21 +42,9 @@ fn parse_crs_with_epsg(raw: &str) -> PyResult<(CrsModel, Option<u32>)> {
     Ok((model, None))
 }
 
-/// Format a [`CrsModel`] as a human-readable CRS string (`EPSG:3857`, `EPSG:4326`,
-/// `EPSG:32615`, etc., falling back to Debug when no EPSG code is known).
+/// Use the projection engine's authority name or concise custom projection label.
 pub fn format_crs(crs: &CrsModel) -> String {
-    if let Some(epsg) = crs.epsg() {
-        return format!("EPSG:{epsg}");
-    }
-    if *crs == CrsModel::WEB_MERCATOR {
-        "EPSG:3857".to_string()
-    } else if *crs == CrsModel::WGS84 {
-        "EPSG:4326".to_string()
-    } else if *crs == CrsModel::WORLD_MERCATOR {
-        "EPSG:3395".to_string()
-    } else {
-        format!("{crs:?}")
-    }
+    crs.to_string()
 }
 
 /// Format a [`GeoBox`]'s CRS using its explicit or inferred EPSG code when available.
@@ -67,26 +57,32 @@ pub fn format_geobox_crs(geobox: &GeoBox) -> String {
 }
 
 /// Target raster grid geometry: `(crs, affine, width, height)`.
-#[pyclass(name = "GeoBox", from_py_object)]
+#[pyclass(module = "cogzilla", name = "GeoBox", from_py_object)]
 #[derive(Clone, Debug)]
 pub struct PyGeoBox {
     pub inner: GeoBox,
-    /// Original CRS string when constructed from an explicit CRS string (e.g. `"EPSG:32632"`).
-    pub crs_label: Option<String>,
+    // CrsModel's Display drops custom projection parameters.
+    pub(crate) custom_crs: Option<Arc<str>>,
 }
 
 impl PyGeoBox {
     pub fn from_geobox(inner: GeoBox) -> Self {
         Self {
             inner,
-            crs_label: None,
+            custom_crs: None,
         }
     }
 
+    fn from_input(inner: GeoBox, raw: &str) -> Self {
+        let custom_crs = (inner.epsg().is_none() && inner.crs != CrsModel::world_mollweide())
+            .then(|| Arc::from(raw.trim()));
+        Self { inner, custom_crs }
+    }
+
     pub fn crs_string(&self) -> String {
-        self.crs_label
-            .clone()
-            .unwrap_or_else(|| format_geobox_crs(&self.inner))
+        self.custom_crs
+            .as_deref()
+            .map_or_else(|| format_geobox_crs(&self.inner), str::to_owned)
     }
 }
 
@@ -114,10 +110,7 @@ impl PyGeoBox {
         if let Some(code) = epsg {
             inner = inner.try_with_epsg(code).map_err(tms_err)?;
         }
-        Ok(Self {
-            inner,
-            crs_label: Some(crs.to_string()),
-        })
+        Ok(Self::from_input(inner, crs))
     }
 
     /// Construct a north-up `GeoBox` spanning `bbox = [min_x, min_y, max_x, max_y]` in `crs`
@@ -130,10 +123,7 @@ impl PyGeoBox {
         if let Some(code) = epsg {
             inner = inner.try_with_epsg(code).map_err(tms_err)?;
         }
-        Ok(Self {
-            inner,
-            crs_label: Some(crs.to_string()),
-        })
+        Ok(Self::from_input(inner, crs))
     }
 
     /// Construct a north-up `GeoBox` covering `bbox` in `crs` at pixel resolution `resolution`
@@ -164,10 +154,7 @@ impl PyGeoBox {
         if let Some(code) = epsg {
             inner = inner.try_with_epsg(code).map_err(tms_err)?;
         }
-        Ok(Self {
-            inner,
-            crs_label: Some(crs.to_string()),
-        })
+        Ok(Self::from_input(inner, crs))
     }
 
     /// Construct a metric north-up `GeoBox` centered around WGS84 `(lon, lat)` in its local UTM/UPS CRS.
@@ -180,12 +167,8 @@ impl PyGeoBox {
         height: u32,
         resolution_m: f64,
     ) -> PyResult<Self> {
-        let epsg = auto_utm_epsg(lon, lat).map_err(tms_err)?;
         let inner = GeoBox::centered_utm(lon, lat, width, height, resolution_m).map_err(tms_err)?;
-        Ok(Self {
-            inner,
-            crs_label: Some(format!("EPSG:{epsg}")),
-        })
+        Ok(Self::from_geobox(inner))
     }
 
     /// Expand this `GeoBox` by `halo` pixels on all four sides.
@@ -193,7 +176,7 @@ impl PyGeoBox {
         let inner = self.inner.pad_pixels(halo).map_err(tms_err)?;
         Ok(Self {
             inner,
-            crs_label: self.crs_label.clone(),
+            custom_crs: self.custom_crs.clone(),
         })
     }
 
@@ -202,10 +185,11 @@ impl PyGeoBox {
         let inner = self.inner.crop_halo(halo).map_err(tms_err)?;
         Ok(Self {
             inner,
-            crs_label: self.crs_label.clone(),
+            custom_crs: self.custom_crs.clone(),
         })
     }
 
+    /// Coordinate reference system, e.g. EPSG:4326.
     #[getter]
     fn crs(&self) -> String {
         self.crs_string()
@@ -231,11 +215,13 @@ impl PyGeoBox {
         (self.inner.height, self.inner.width)
     }
 
+    /// Number of pixel columns.
     #[getter]
     fn width(&self) -> u32 {
         self.inner.width
     }
 
+    /// Number of pixel rows.
     #[getter]
     fn height(&self) -> u32 {
         self.inner.height
@@ -289,7 +275,7 @@ impl PyGeoBox {
 }
 
 /// OGC TileMatrixSet wrapper (`WebMercatorQuad`, `WorldCRS84Quad`, etc.).
-#[pyclass(name = "TMS")]
+#[pyclass(module = "cogzilla", name = "TMS")]
 #[derive(Clone)]
 pub struct PyTms {
     pub def: &'static TmsDef,
@@ -309,22 +295,22 @@ impl PyTms {
     #[pyo3(signature = (z, x, y, tile_size=None))]
     fn tile_geobox(&self, z: u8, x: u32, y: u32, tile_size: Option<u32>) -> PyResult<PyGeoBox> {
         let gbox = GeoBox::from_tms_tile(self.def, z, x, y, tile_size).map_err(tms_err)?;
-        Ok(PyGeoBox {
-            inner: gbox,
-            crs_label: Some(format!("EPSG:{}", self.def.epsg)),
-        })
+        Ok(PyGeoBox::from_geobox(gbox))
     }
 
+    /// Tile matrix set identifier.
     #[getter]
     fn id(&self) -> &'static str {
         self.def.id
     }
 
+    /// Coordinate reference system, e.g. EPSG:4326.
     #[getter]
     fn crs(&self) -> String {
         format!("EPSG:{}", self.def.epsg)
     }
 
+    /// Lowest available zoom level.
     #[getter]
     fn minzoom(&self) -> u8 {
         self.def
@@ -334,6 +320,7 @@ impl PyTms {
             .unwrap_or(0)
     }
 
+    /// Highest available zoom level.
     #[getter]
     fn maxzoom(&self) -> u8 {
         self.def
@@ -343,6 +330,7 @@ impl PyTms {
             .unwrap_or(0)
     }
 
+    /// List the identifiers of all supported tile matrix sets.
     #[staticmethod]
     fn list_all() -> Vec<&'static str> {
         ALL_TMS.iter().map(|t| t.id).collect()

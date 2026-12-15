@@ -9,6 +9,15 @@ export class CogzillaError extends Error {
   }
 }
 
+function bindingError(error) {
+  if (error instanceof CogzillaError || error?.name === 'AbortError' || typeof error?.code !== 'string') {
+    return error;
+  }
+  const wrapped = new CogzillaError(error.code, error.message, { cause: 'cause' in error ? error.cause : error });
+  if (error.stack !== undefined) wrapped.stack = error.stack;
+  return wrapped;
+}
+
 function requireValue(ok, message) {
   if (!ok) throw new CogzillaError('BAD_REQUEST', message);
 }
@@ -28,6 +37,13 @@ function abortError() {
   const error = new DOMException('Aborted', 'AbortError');
   Object.defineProperty(error, 'code', { value: 'ABORTED' });
   return error;
+}
+
+function checkSignal(signal) {
+  if (signal === undefined) return;
+  requireValue(typeof signal?.aborted === 'boolean' && typeof signal.addEventListener === 'function' &&
+    typeof signal.removeEventListener === 'function', 'Invalid AbortSignal');
+  if (signal.aborted) throw abortError();
 }
 
 function validateTile(tile, tms) {
@@ -214,8 +230,6 @@ export async function createRenderer(options = {}) {
   const active = new Map();
   const compiled = new Map();
   const maxCompiledOptions = 64;
-  let refreshes = 0;
-  const latestTtl = options.zarrLatestTtlMs ?? 60_000;
   const groups = new Map();
   const draining = new Set();
   // A native block-cache waiter may issue its range only after the cancelled
@@ -224,6 +238,10 @@ export async function createRenderer(options = {}) {
     const pool = new SharedFetchPool({ baseFetch: options.fetch });
     wasm.set_fetch(async (input, init) => {
       const request = new Request(input, init);
+      // COG headers and Zarr reload probes run directly in the open's poll.
+      // Shared native flights run separately and own their subscriber cancellation.
+      const open = active.get(wasm?.current_request_id?.())?.controller;
+      if (open) return pool.fetch(request, { signal: open.signal });
       const controller = new AbortController();
       let lease;
       const stop = () => controller.abort();
@@ -252,25 +270,52 @@ export async function createRenderer(options = {}) {
     if (!entry.users) entry.drop();
   }
 
-  async function render(url, tile, opts, signal, zarr) {
-    if (signal !== undefined) {
-      requireValue(typeof signal?.aborted === 'boolean' && typeof signal.addEventListener === 'function' &&
-        typeof signal.removeEventListener === 'function', 'Invalid AbortSignal');
-      if (signal.aborted) throw abortError();
+  async function request(signal, run, group) {
+    const id = allocateRequest();
+    const controller = group ? undefined : new AbortController();
+    let cancel;
+    try {
+      return await new Promise((resolve, reject) => {
+        cancel = () => {
+          if (!active.delete(id)) return;
+          if (group?.count > 1) draining.add(group);
+          try { wasm.cancel_render(id); }
+          finally {
+            controller?.abort();
+            reject(abortError());
+          }
+        };
+        active.set(id, { cancel, controller });
+        signal?.addEventListener('abort', cancel, { once: true });
+        Promise.resolve(run(id)).then(resolve, reject);
+      });
+    } catch (error) {
+      throw bindingError(error);
+    } finally {
+      active.delete(id);
+      liveIds.delete(id);
+      signal?.removeEventListener('abort', cancel);
     }
+  }
+
+  async function render(url, tile, opts, signal, zarr) {
+    checkSignal(signal);
     let json;
     try { json = JSON.stringify(opts); }
     catch (cause) { throw new CogzillaError('BAD_REQUEST', 'Options must be JSON serializable', { cause }); }
     const prefix = zarr ? 'render_zarr_tile' : 'render_tile';
-    const method = wasm[prefix + '_with_handle_cancelable'] ?? wasm[prefix + '_cancelable'];
     const compile = zarr ? wasm.compile_zarr_options : wasm.compile_render_options;
+    const method = wasm[prefix + (compile ? '_with_handle_cancelable' : '_cancelable')];
+    requireValue(typeof method === 'function', 'Missing cancelable binding for ' + prefix);
     let entry;
     if (compile) {
       const key = prefix + json;
       entry = compiled.get(key);
       if (entry) compiled.delete(key); // Move this entry to the newest end.
       else {
-        const handle = compile.call(wasm, json);
+        let handle;
+        try { handle = compile.call(wasm, json); }
+        catch (error) { throw bindingError(error); }
         const drop = zarr ? wasm.drop_zarr_options : wasm.drop_render_options;
         entry = { handle, drop: drop.bind(wasm, handle), users: 0, retired: false };
       }
@@ -282,7 +327,6 @@ export async function createRenderer(options = {}) {
       }
       ++entry.users;
     }
-    const id = allocateRequest();
     const { z, x, y } = tile;
     const groupKey = JSON.stringify([url, z, x, y, opts.extra_urls, opts.tms?.trim() ?? 'WebMercatorQuad', opts.variable, opts.sel]);
     let group = groups.get(groupKey);
@@ -291,35 +335,20 @@ export async function createRenderer(options = {}) {
       groups.set(groupKey, group);
     }
     ++group.count;
-    let cancel;
     try {
-      const result = new Promise((resolve, reject) => {
-        cancel = () => {
-          if (!active.delete(id)) return;
-          if (group.count > 1) draining.add(group);
-          try { wasm.cancel_render(id); } finally { reject(abortError()); }
-        };
-        active.set(id, cancel);
-        signal?.addEventListener('abort', cancel, { once: true });
-        // Cancellation settles the caller before native work necessarily finishes.
-        // Keep its handle alive until the binding has actually returned.
-        const run = async () => {
-          try { return await method.call(wasm, id, url, z, x, y, entry?.handle ?? json); }
-          finally { if (entry && --entry.users === 0 && entry.retired) entry.drop(); }
-        };
-        run().then(resolve, reject);
-      });
-      const bytes = await result;
+      // Cancellation settles the caller before native work necessarily finishes.
+      // Keep its handle alive until the binding has actually returned.
+      const bytes = await request(signal, async id => {
+        try { return await method.call(wasm, id, url, z, x, y, entry?.handle ?? json); }
+        finally { if (entry && --entry.users === 0 && entry.retired) entry.drop(); }
+      }, group);
       return Uint8Array.from(bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : bytes).buffer;
     } finally {
-      active.delete(id);
-      liveIds.delete(id);
       if (--group.count === 0) {
         groups.delete(groupKey);
         draining.delete(group);
         group.done.abort();
       }
-      signal?.removeEventListener('abort', cancel);
     }
   }
 
@@ -343,8 +372,9 @@ export async function createRenderer(options = {}) {
   async function openSources(sources, options, mode) {
     ready();
     const mosaic = mode === 'mosaic';
-    keys(options, mosaic ? [...renderKeys, 'pixelSelection'] : renderKeys, 'options');
-    const { style, pixelSelection, ...common } = options;
+    keys(options, [...renderKeys, 'signal', ...(mosaic ? ['pixelSelection'] : [])], 'options');
+    const { style, pixelSelection, signal, ...common } = options;
+    checkSignal(signal);
     const defaults = { common: renderOptions(common), style: structuredClone(renderOptions({ style })) };
     const base = {};
     if (mosaic) {
@@ -370,12 +400,12 @@ export async function createRenderer(options = {}) {
         urls.push(url);
       }
       if (mode !== 'cog') base.extra_urls = urls.slice(1);
-      const meta = await wasm.open_cog(urls[0]);
+      const meta = await request(signal, id => wasm.open_cog(urls[0], id));
       ready();
       return handle(urls[0], meta, base, defaults);
     } catch (error) {
       for (const url of registered) if (locals.delete(url)) wasm.unregister_local(url);
-      throw error;
+      throw bindingError(error);
     }
   }
 
@@ -383,22 +413,16 @@ export async function createRenderer(options = {}) {
     ready();
     nonempty(url, 'URL');
     url = sourceUrl(url);
-    keys(options, ['variable', 'select'], 'Zarr options');
+    keys(options, ['variable', 'select', 'signal'], 'Zarr options');
     const { variable } = options;
     nonempty(variable, 'variable');
     const select = options.select === undefined ? {} : options.select;
-    const original = selectors(select);
+    const original = JSON.stringify(selectors(select));
     const requested = Object.entries(select).map(([dim, selector]) => [dim, { ...selector }]);
-    const dynamic = requested.some(([, selector]) => selector.by === 'latest');
-    async function open(refresh) {
+    async function open(reload, signal) {
       ready();
-      const reload = refresh && dynamic;
-      if (reload && refreshes++ === 0) wasm.set_zarr_latest_ttl_ms?.(0);
-      let meta;
-      try { meta = await wasm.open_zarr(url, variable, JSON.stringify(original), reload); }
-      finally {
-        if (reload && --refreshes === 0) wasm?.set_zarr_latest_ttl_ms?.(latestTtl);
-      }
+      checkSignal(signal);
+      const meta = await request(signal, id => wasm.open_zarr(url, variable, original, reload, id));
       ready();
       const entries = Object.entries(meta.selection);
       const selection = Object.freeze(Object.fromEntries(entries.map(([dim, { index, label }]) => {
@@ -413,9 +437,12 @@ export async function createRenderer(options = {}) {
         }
       }
       const sel = entries.map(([dim, value]) => dim + '=index::' + value.index);
-      return handle(url, { ...meta, selection }, { variable, sel }, {}, () => open(true));
+      return handle(url, { ...meta, selection }, { variable, sel }, {}, async (options = {}) => {
+        keys(options, ['signal'], 'refresh options');
+        return open(true, options.signal);
+      });
     }
-    return open(false);
+    return open(false, options.signal);
   }
 
   return Object.freeze({
@@ -425,7 +452,7 @@ export async function createRenderer(options = {}) {
     openZarr,
     dispose() {
       if (!wasm) return;
-      for (const cancel of active.values()) cancel();
+      for (const { cancel } of active.values()) cancel();
       for (const entry of compiled.values()) retire(entry);
       compiled.clear();
       for (const uri of locals) wasm.unregister_local(uri);

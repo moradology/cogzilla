@@ -850,7 +850,7 @@ impl CoopYield {
     fn new() -> Self {
         Self {
             #[cfg(target_arch = "wasm32")]
-            enabled: crate::cancel_registry::is_polling_cancelable(),
+            enabled: crate::cancel_registry::current_request_id().is_some(),
             #[cfg(target_arch = "wasm32")]
             slice: FreshnessClock::now(),
         }
@@ -1669,9 +1669,9 @@ impl WasmEngine {
         cache_key: ZarrOpenKey,
         clear_epoch: u64,
         observed: Option<&Arc<CachedZarr>>,
-        reader: Arc<ZarrReader<WasmByteStore>>,
-        meta: ZarrMetadata,
+        (reader, meta): (Arc<ZarrReader<WasmByteStore>>, ZarrMetadata),
         resolved_fingerprint: Vec<(String, usize, String)>,
+        force_reload: bool,
     ) -> Arc<CachedZarr> {
         self.with_tables_mut(|t| {
             let publish = if t.zarr_clear_epoch != clear_epoch {
@@ -1701,6 +1701,23 @@ impl WasmEngine {
                 last_used: AtomicU64::new(seq),
             });
             if publish {
+                if force_reload {
+                    // All selections at this store may still hold the previous georeferencing.
+                    t.opened_zarr
+                        .retain(|key, _| key.base_url != cache_key.base_url);
+                    // JS renders by resolved index. Share the refreshed reader so its
+                    // reload-once policy also applies to the first data chunk fetch.
+                    let mut pinned = cache_key.clone();
+                    pinned.selectors = cached
+                        .meta
+                        .selection
+                        .iter()
+                        .map(|(dim, value)| format!("{dim}=index::{}", value.index))
+                        .collect();
+                    if pinned != cache_key {
+                        t.insert_opened_zarr(pinned, Arc::clone(&cached));
+                    }
+                }
                 t.insert_opened_zarr(cache_key, Arc::clone(&cached));
             }
             cached
@@ -1741,16 +1758,6 @@ impl WasmEngine {
     }
 
     #[cfg(feature = "zarr")]
-    async fn get_or_open_zarr(
-        &self,
-        url: &str,
-        variable: &str,
-        sel: &[String],
-    ) -> Result<Arc<CachedZarr>, WasmError> {
-        self.get_or_open_zarr_inner(url, variable, sel, false).await
-    }
-
-    #[cfg(feature = "zarr")]
     async fn get_or_open_zarr_inner(
         &self,
         url: &str,
@@ -1763,6 +1770,7 @@ impl WasmEngine {
         let var_trimmed = cache_key.variable.clone();
         let parsed_sel = split_zarr_sel_shorthands(sel);
         let is_dynamic = !parsed_sel.latest_dims.is_empty();
+        let revalidate = is_dynamic || force_reload;
 
         let (existing, latest_ttl, clear_epoch) = self.with_tables_mut(|t| {
             let entry = t.opened_zarr.get(&cache_key).cloned();
@@ -1798,7 +1806,7 @@ impl WasmEngine {
             // indices (avoiding lossy whole-second CF timestamp string round-trips) while keeping
             // the exact original coordinate value in the freshness fingerprint (#1995).
             //
-            // For dynamic (`latest`) selectors:
+            // For dynamic (`latest`) selectors and explicit metadata reloads:
             // 1. Probe through a fresh temporary `ZarrCaches` so updated consolidated metadata
             //    (`zarr.json`/`.zmetadata`) and coordinate chunks at the same URL are never
             //    masked by stale entries in `self.ctx.zarr_caches` (#1150).
@@ -1806,7 +1814,7 @@ impl WasmEngine {
             //    `RequestInit.cache = "reload"`, bypassing both `SharedFetchPool` and the
             //    browser HTTP cache without wiping unrelated immutable data chunks (#1819).
             #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
-            let probe_caches = if is_dynamic {
+            let probe_caches = if revalidate {
                 Some(Arc::new(ZarrCaches::with_budgets(
                     4 * 1024 * 1024,
                     1024 * 1024,
@@ -1815,7 +1823,7 @@ impl WasmEngine {
                 None
             };
             let caches_ref = probe_caches.as_ref().unwrap_or(&self.ctx.zarr_caches);
-            let probe_store = if is_dynamic {
+            let probe_store = if revalidate {
                 self.ctx.store.with_cache_reload()
             } else {
                 self.ctx.store.without_prefix_reload()
@@ -1949,23 +1957,24 @@ impl WasmEngine {
             }
         }
 
-        if is_dynamic {
-            if let Some(ref prev) = existing
+        if revalidate {
+            // Explicit refresh also re-reads metadata outside the latest fingerprint.
+            if !force_reload
+                && let Some(ref prev) = existing
                 && prev.resolved_fingerprint == resolved_fingerprint
             {
                 return Ok(self.cache_opened_zarr(
                     cache_key,
                     clear_epoch,
                     Some(prev),
-                    Arc::clone(&prev.reader),
-                    prev.meta.clone(),
+                    (Arc::clone(&prev.reader), prev.meta.clone()),
                     resolved_fingerprint,
+                    false,
                 ));
             }
             if existing.is_some() || self.ctx.has_zarr_hierarchy(&base_url) {
-                // Fingerprint changed OR an evicted `latest` entry is reopening an already-cached
-                // store: clear local Zarr caches so stale chunks/coords/geo are never served (#1686).
-                #[cfg(feature = "zarr")]
+                // Reopening a cached store after a refresh, rollover or eviction must
+                // bypass stale chunks, coordinates and georeferencing (#1686).
                 self.ctx.clear_zarr_caches();
             }
             // Whether this is a rollover, an evicted reopen, or a cold worker opening a `latest`
@@ -1974,7 +1983,7 @@ impl WasmEngine {
             self.ctx.store.mark_prefix_needs_reload(&base_url);
         }
 
-        let open_store = if is_dynamic || force_reload {
+        let open_store = if revalidate {
             self.ctx.store.clone()
         } else {
             self.ctx.store.without_prefix_reload()
@@ -2084,9 +2093,9 @@ impl WasmEngine {
             cache_key,
             clear_epoch,
             existing.as_ref(),
-            reader,
-            meta,
+            (reader, meta),
             resolved_fingerprint,
+            force_reload,
         ))
     }
 
@@ -2098,7 +2107,21 @@ impl WasmEngine {
         variable: &str,
         sel: &[String],
     ) -> Result<ZarrMetadata, WasmError> {
-        let opened = self.get_or_open_zarr(url, variable, sel).await?;
+        self.open_zarr_with_reload(url, variable, sel, false).await
+    }
+
+    /// Revalidate this selection on demand without changing the engine's freshness TTL.
+    #[cfg(feature = "zarr")]
+    pub async fn open_zarr_with_reload(
+        &self,
+        url: &str,
+        variable: &str,
+        sel: &[String],
+        reload: bool,
+    ) -> Result<ZarrMetadata, WasmError> {
+        let opened = self
+            .get_or_open_zarr_inner(url, variable, sel, reload)
+            .await?;
         Ok(opened.meta.clone())
     }
 

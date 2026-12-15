@@ -796,6 +796,15 @@ def test_stub_covers_cogzilla_public_api_and_py_typed():
 
     from cogzilla import _cogzilla as native_mod
 
+    assert {name for name in stub_top if not name.startswith("_")} <= set(dir(native_mod))
+    assert not {"ReaderType", "_R"} & stub_top
+    for name in ("Context", "DatasetReader"):
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == name)
+        exit_method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__exit__")
+        assert ast.unparse(exit_method.returns) == "Literal[False]"
+    for name in ("CogReader", "ZarrReader", "StacReader", "Table", "Catalog", "RasterArray"):
+        assert "__init__" in _all_members(name)
+
     for name in dir(native_mod):
         if name.startswith("_") and name != "__version__":
             continue
@@ -1100,3 +1109,200 @@ def test_from_numpy_ignores_ndarray_subclass_view_override():
     got_u16 = cogzilla.RasterArray.from_numpy(raw_u16, gbox).data
     assert got_u16.dtype == np.uint16
     assert got_u16.tolist() == [[[10, 20]]]
+
+
+def test_pathlike_openers_and_zone_files(tmp_path):
+    import json
+
+    tif = tmp_path / "image.tif"
+    tif.write_bytes(_make_minimal_geotiff_bytes(fill=73))
+    ctx = cogzilla.Context(cache_mb=8, disk_cache_dir=tmp_path / "cache", disk_cache_mb=1)
+    ds = cogzilla.open_cog(tif, ctx=ctx)
+    assert np.all(ds.read().data == 73)
+    # Both spellings reach the engine's DEM validation on this affine-only TIFF.
+    for dem in (tif, str(tif)):
+        with pytest.raises(cogzilla.BadRequestError, match="valid RPC coefficients"):
+            ds.read(ortho_dem=dem)
+
+    class PathWithBufferFallback:
+        def __fspath__(self):
+            return str(tif)
+
+        def tobytes(self):
+            raise AssertionError("should prefer __fspath__")
+
+    class BytesPath:
+        def __fspath__(self):
+            return os.fsencode(tif)
+
+    assert cogzilla.open_cog(PathWithBufferFallback()).info() == ds.info()
+    assert cogzilla.open_cog(BytesPath()).info() == ds.info()
+
+    item = {
+        "id": "scene",
+        "type": "Feature",
+        "bbox": [0, 0, 16, 16],
+        "assets": {"data": {"href": str(tif)}},
+    }
+    stac = tmp_path / "item.json"
+    stac.write_text(json.dumps(item))
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text(json.dumps([dict(item, href=str(tif))]))
+    for reader in (
+        cogzilla.open_stac(stac, assets=["data"], ctx=ctx),
+        cogzilla.open_catalog(catalog, ctx=ctx).mosaic(assets=["data"]),
+        cogzilla.open_mosaic(catalog, assets=["data"], scan_limit=1, ctx=ctx),
+    ):
+        np.testing.assert_array_equal(reader.read(ds.geobox).data, ds.read().data)
+
+    zroot = tmp_path / "outside" / "temporal.zarr"
+    _write_temporal_zarr_v2(zroot)
+    zarr = cogzilla.open_zarr(zroot, variable="temp", sel=["time=2"])
+    assert np.all(zarr.read().data == 30)
+    with pytest.raises(cogzilla.NotFoundError):
+        cogzilla.open_zarr(tmp_path / "outside" / "zarr.json")
+    with pytest.raises(cogzilla.OutOfBoundsError):
+        zarr.point(8, 8)
+
+    zones = tmp_path / "features.geojson"
+    feature = {
+        "type": "Feature",
+        "properties": {"parcel": 17},
+        "geometry": {"type": "Polygon", "coordinates": [[[1, 1], [5, 1], [5, 5], [1, 5], [1, 1]]]},
+    }
+    zones.write_text(json.dumps(feature))
+    opts = dict(stats=["MeAn", "count"], id_field="parcel", max_size=16)
+    expected = ds.zonal_stats(feature, **opts).to_dicts()
+    assert expected[0]["mean"] == pytest.approx(73)
+    assert expected[0]["id"] == 17
+    for source in (zones, str(zones), zones.read_bytes(), memoryview(zones.read_bytes()), zones.read_text()):
+        labels = cogzilla.burn_zones(ds.geobox, source, attribute="parcel", ctx=ctx)
+        assert np.count_nonzero(labels == 17) == 16
+        assert ds.zonal_stats(source, **opts).to_dicts() == expected
+        assert cogzilla.zonal_stats(ds, source, ctx=ctx, **opts).to_dicts() == expected
+
+
+@pytest.mark.parametrize("keyword", ["resampling", "resample"])
+def test_resampling_errors_are_consistent(keyword):
+    assert issubclass(cogzilla.BadRequestError, ValueError)
+    assert issubclass(cogzilla.BadRequestError, cogzilla.CogzillaError)
+    ds = cogzilla.open_cog(_make_minimal_geotiff_bytes())
+    calls = [
+        (ds.read, ()), (ds.render, ()), (ds.statistics, ()),
+        (ds.read_tile, (0, 0, 0)), (ds.render_tile, (0, 0, 0)),
+        (ds.read_batch, ([],)), (cogzilla.read_batch, (ds, [])),
+        (ds.zonal_stats, ({},)), (cogzilla.zonal_stats, (ds, {})),
+    ]
+    errors = []
+    for func, args in calls:
+        with pytest.raises(ValueError) as exc:
+            func(*args, **{keyword: "bogus_mode"})
+        assert isinstance(exc.value, cogzilla.BadRequestError)
+        assert isinstance(exc.value, cogzilla.CogzillaError)
+        errors.append((type(exc.value), str(exc.value)))
+    assert len(set(errors)) == 1
+    with pytest.raises(cogzilla.BadRequestError) as bad_format:
+        ds.render(format="bogus_format")
+    assert isinstance(bad_format.value, cogzilla.CogzillaError)
+
+
+def test_unknown_stats_report_all_errors_before_zone_io(tmp_path):
+    ds = cogzilla.open_cog(_make_minimal_geotiff_bytes())
+    for func, args in [(ds.zonal_stats, ()), (cogzilla.zonal_stats, (ds,))]:
+        with pytest.raises(ValueError) as exc:
+            func(*args, tmp_path / "absent.json", stats=["MEAN", "meen", "countt", "p101"])
+        for key in ("meen", "countt", "p101", "mean", "count", "percentile_"):
+            assert key in str(exc.value)
+
+
+def test_public_class_metadata_help_and_timeout_exports():
+    import builtins
+    import inspect
+    from cogzilla import TimeoutError as explicit_timeout
+
+    scope = {}
+    exec("from cogzilla import *", scope)
+    assert "TimeoutError" not in scope
+    assert eval("TimeoutError", scope) is builtins.TimeoutError
+    assert scope["CogzillaTimeoutError"] is explicit_timeout is cogzilla.TimeoutError
+    assert issubclass(explicit_timeout, cogzilla.CogzillaError)
+    for name in cogzilla.__all__:
+        obj = getattr(cogzilla, name)
+        if inspect.isclass(obj) and not issubclass(obj, BaseException):
+            assert obj.__module__ == "cogzilla"
+            for member, method in vars(obj).items():
+                if not member.startswith("_"):
+                    assert method.__doc__, f"missing help on {name}.{member}"
+    ds = cogzilla.open_cog(_make_minimal_geotiff_bytes())
+    assert "max_size" in ds.read.__doc__
+    assert "WGS84" in ds.point.__doc__
+    for name in ("DatasetReader", "CogReader", "ZarrReader", "StacReader", "Table", "Catalog", "RasterArray"):
+        with pytest.raises(TypeError):
+            getattr(cogzilla, name)()
+
+
+def test_numpy_array_protocol_dtype_copy_and_lifetime():
+    src = np.arange(12, dtype=np.uint16).reshape((2, 2, 3))
+    grid = cogzilla.GeoBox.from_bbox([0, 0, 3, 2], width=3, height=2)
+    raster = cogzilla.RasterArray.from_numpy(src, grid)
+    view = np.asarray(raster)
+    assert view.shape == src.shape and view.dtype == src.dtype
+    assert not view.flags.writeable and np.shares_memory(view, raster.data)
+    assert np.shares_memory(view, raster.__array__(dtype="u2", copy=False))
+    cast = np.asarray(raster, dtype=np.float64)
+    assert cast.dtype == np.float64 and not np.shares_memory(view, cast)
+    np.testing.assert_array_equal(cast, src)
+    for dtype in (np.float32, src.dtype.newbyteorder("S")):
+        with pytest.raises(ValueError, match="copy=False"):
+            raster.__array__(dtype=dtype, copy=False)
+    if np.lib.NumpyVersion(np.__version__) >= "2.0.0":
+        assert np.shares_memory(view, np.asarray(raster, copy=False))
+        with pytest.raises(ValueError):
+            np.asarray(raster, dtype=np.float32, copy=False)
+    for owned in (raster.__array__(copy=True), np.array(raster, copy=True)):
+        assert not np.shares_memory(owned, view)
+        owned.fill(999)
+    del raster
+    gc.collect()
+    np.testing.assert_array_equal(view, src)
+
+
+def test_custom_crs_round_trip():
+    grids = [
+        cogzilla.GeoBox.from_bbox([0, 0, 2, 2], f"+proj=moll +lon_0={lon} +datum=WGS84", 2, 2)
+        for lon in (15, 30)
+    ]
+    assert grids[0].crs != grids[1].crs
+    for grid in grids:
+        assert cogzilla.GeoBox(grid.crs, grid.transform, grid.width, grid.height) == grid
+        assert grid.pad(1).crop(1).crs == grid.crs
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("4326", "EPSG:4326"),
+        ("esri:54009", "ESRI:54009"),
+        ("+proj=moll +lon_0=15 +datum=WGS84", "+proj=moll +lon_0=15 +datum=WGS84"),
+        ("+proj=moll +lon_0=30 +datum=WGS84", "+proj=moll +lon_0=30 +datum=WGS84"),
+    ],
+)
+def test_crs_normalization_across_constructors_and_xarray(raw, expected):
+    pytest.importorskip("xarray")
+    for grid in (
+        cogzilla.GeoBox(raw, (1, 0, 0, 0, -1, 2), 2, 2),
+        cogzilla.GeoBox.from_bbox([0, 0, 2, 2], raw, 2, 2),
+        cogzilla.GeoBox.from_bbox_resolution([0, 0, 2, 2], raw, 1),
+    ):
+        arr = cogzilla.RasterArray.from_numpy(np.zeros((1, 2, 2)), grid)
+        assert grid.crs == arr.crs == arr.geobox.crs == arr.to_xarray().attrs["crs"] == expected
+
+
+@pytest.mark.parametrize("extra", ["torch", "xarray"])
+def test_missing_optional_dependencies_hint(monkeypatch, extra):
+    arr = cogzilla.open_cog(_make_minimal_geotiff_bytes()).read()
+    monkeypatch.setitem(sys.modules, extra, None)
+    with pytest.raises(ModuleNotFoundError) as exc:
+        getattr(arr, f"to_{extra}")()
+    assert exc.value.name == extra
+    assert f"pip install cogzilla[{extra}]" in str(exc.value)
