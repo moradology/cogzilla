@@ -41,27 +41,51 @@ pub struct RefsGeneration(pub u64);
 
 /// Decoded native-endian N-D chunk payload paired with an optional source revision validator
 /// (e.g. shard object `ETag` / `Last-Modified` / `fs:` stamp).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct ValidatedChunkEntry {
     pub payload: Vec<u8>,
     pub validator: Option<String>,
+    // One replaceable plane per validated payload. Reserve its maximum weight at
+    // insertion so changing slices or masks never grows an existing LRU entry.
+    pub(crate) band: std::sync::Mutex<Option<crate::reader::CachedBand>>,
+    pub(crate) band_bytes: usize,
 }
+
+impl Clone for ValidatedChunkEntry {
+    fn clone(&self) -> Self {
+        Self {
+            band_bytes: self.band_bytes,
+            ..Self::new(self.payload.clone(), self.validator.clone())
+        }
+    }
+}
+
+impl PartialEq for ValidatedChunkEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.payload == other.payload && self.validator == other.validator
+    }
+}
+
+impl Eq for ValidatedChunkEntry {}
 
 impl ValidatedChunkEntry {
     pub fn new(payload: Vec<u8>, validator: Option<String>) -> Self {
-        Self { payload, validator }
+        Self {
+            payload,
+            validator,
+            band: Default::default(),
+            band_bytes: 0,
+        }
     }
 
     pub fn unvalidated(payload: Vec<u8>) -> Self {
-        Self {
-            payload,
-            validator: None,
-        }
+        Self::new(payload, None)
     }
 
     /// Byte weight used for decoded-chunk cache accounting.
     pub fn byte_len(&self) -> u64 {
         (self.payload.len() as u64)
+            .saturating_add(self.band_bytes as u64)
             .saturating_add(self.validator.as_ref().map_or(0, |v| v.len() as u64))
     }
 }

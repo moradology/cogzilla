@@ -435,7 +435,7 @@ fn configure_band_source_toggles_scale_offset_by_unscale_and_temporal() {
             grid_w: 1,
             grid_h: 1,
         },
-        blocks: vec![Some(block)],
+        blocks: vec![Some(block.into())],
         scale_offset: Some((2.0, 5.0)),
     };
     let refs = wb.block_refs();

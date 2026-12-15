@@ -610,7 +610,7 @@ impl ZarrExactInt64Window {
 #[derive(Debug)]
 pub struct ZarrWindowBlocks {
     pub window: ChunkWindow,
-    pub blocks: Vec<Option<DecodedBand>>,
+    pub blocks: Vec<Option<Arc<DecodedBand>>>,
     pub scale_offset: Option<(f64, f64)>,
 }
 
@@ -620,7 +620,7 @@ impl ZarrWindowBlocks {
     /// Pass the returned temporary `Vec<Option<&DecodedBand>>` to a kernel `BandSource`
     /// constructor so it borrows from `self` without extra indirection.
     pub fn block_refs(&self) -> Vec<Option<&DecodedBand>> {
-        self.blocks.iter().map(|b| b.as_ref()).collect()
+        self.blocks.iter().map(Option::as_deref).collect()
     }
 
     /// Sample a single pixel `(col, row)` as `f64` (applying `scale_offset` if present),
@@ -708,6 +708,8 @@ pub struct ChunkWindowRequest<'a> {
     /// (`_FillValue`, `missing_value`, and Zarr v2 storage `fill_value`) for written samples, as
     /// TiTiler does for Zarr. Unwritten/absent chunks remain masked.
     pub nodata_override: Option<f64>,
+    /// Partition cached bands by the caller's scale policy. Scaling remains a render step.
+    pub unscale: bool,
 }
 
 impl<'a> ChunkWindowRequest<'a> {
@@ -733,7 +735,14 @@ impl<'a> ChunkWindowRequest<'a> {
             max_concurrency: DEFAULT_CHUNK_CONCURRENCY,
             caps: ZarrCaps::default(),
             nodata_override: None,
+            unscale: false,
         }
+    }
+
+    /// Set the scale policy used for render-band cache identity.
+    pub fn with_unscale(mut self, unscale: bool) -> Self {
+        self.unscale = unscale;
+        self
     }
 
     /// Select a 0-based band index for 2-D/3-D arrays (clears any explicit `dims`/`pinned`).
@@ -824,6 +833,21 @@ impl<'a> ChunkWindowRequest<'a> {
         store: &dyn ZarrStore,
         probe: &CancelProbe,
     ) -> Result<ZarrWindowBlocks, ZarrError> {
+        self.read_chunk_window_with_lease(
+            store,
+            probe,
+            &mut cogzilla_rt::WorkingMemoryLease::inert(),
+        )
+        .await
+    }
+
+    /// Grow the caller's lease only for newly materialized bands.
+    pub async fn read_chunk_window_with_lease(
+        &self,
+        store: &dyn ZarrStore,
+        probe: &CancelProbe,
+        lease: &mut cogzilla_rt::WorkingMemoryLease,
+    ) -> Result<ZarrWindowBlocks, ZarrError> {
         probe.check()?;
         let _ = self.meta.numeric_dtype()?;
         let mut owned = None;
@@ -838,8 +862,37 @@ impl<'a> ChunkWindowRequest<'a> {
         }
         let coords = window.chunk_coords();
         let req = self.coords_read_request(&window, &coords, self.nodata_override);
-        let blocks =
-            read_chunk_coords_with_slices_and_caps(store, &req, dims, pinned, probe).await?;
+        // Without a decoded cache every chunk is a miss. Keep admission before
+        // the first fetch in that case, then release unused space for holes.
+        let cache = store.has_decoded_chunk_cache();
+        let start = lease.bytes();
+        if !cache {
+            let bytes = cogzilla_rt::checked_working_bytes(&[
+                coords.len(),
+                window.tile_w as usize,
+                window.tile_h as usize,
+                band_sample_bytes(self.meta.dtype),
+            ])
+            .unwrap_or(u64::MAX);
+            lease.try_grow_to(start.saturating_add(bytes))?;
+        }
+        let blocks = read_band_planes::<Arc<DecodedBand>>(
+            store,
+            &req,
+            dims,
+            pinned,
+            probe,
+            cache.then_some((self.unscale, &mut *lease)),
+        )
+        .await?;
+        if !cache {
+            let actual = blocks
+                .iter()
+                .flatten()
+                .map(|b| b.data.byte_len() as u64)
+                .sum();
+            lease.shrink_to(start.saturating_add(actual));
+        }
         Ok(ZarrWindowBlocks {
             window,
             blocks,
@@ -914,8 +967,9 @@ impl<'a> ChunkWindowRequest<'a> {
             dims,
             pinned,
             probe,
+            None,
             |valid_w, valid_h| {
-                fill_probe.synthesize(
+                Ok(fill_probe.synthesize(
                     valid_w,
                     valid_h,
                     |bytes, dims1x1| {
@@ -947,10 +1001,10 @@ impl<'a> ChunkWindowRequest<'a> {
                         valid.then_some(p)
                     },
                     repeat_constant_exact_int64_block,
-                )
+                ))
             },
             |plane_bytes, valid_w, valid_h| {
-                bytes_to_exact_int64_block(
+                Ok(bytes_to_exact_int64_block(
                     plane_bytes,
                     ChunkBlockDims {
                         tile_w: window.tile_w,
@@ -960,7 +1014,7 @@ impl<'a> ChunkWindowRequest<'a> {
                     },
                     &validity,
                     effective_override,
-                )
+                ))
             },
         )
         .await?;
@@ -992,13 +1046,13 @@ impl<'a, T> LazyFillProbe<'a, T> {
         }
     }
 
-    fn synthesize(
+    fn synthesize<R>(
         &mut self,
         valid_w: u32,
         valid_h: u32,
         decode_1x1: impl FnOnce(&[u8], ChunkBlockDims) -> Option<T>,
-        repeat: impl FnOnce(&T, usize, u32, u32) -> T,
-    ) -> Option<T> {
+        repeat: impl FnOnce(&T, usize, u32, u32) -> R,
+    ) -> Option<R> {
         let probe = self.cached.get_or_insert_with(|| {
             let (buf, len) = unwritten_data_sample(self.meta, self.dtype)?;
             decode_1x1(
@@ -1345,10 +1399,112 @@ async fn read_chunk_coords_with_slices_and_caps(
     pinned: &[(usize, u64)],
     probe: &CancelProbe,
 ) -> Result<Vec<Option<DecodedBand>>, ZarrError> {
+    read_band_planes(store, req, dims, pinned, probe, None).await
+}
+
+#[derive(Debug, PartialEq)]
+struct BandKey {
+    axes: (usize, usize),
+    pinned: Vec<(usize, u64)>,
+    shape: Vec<u64>,
+    tile: (u32, u32),
+    validity: PackedValidity,
+    nodata: Option<u64>,
+    unscale: bool,
+    scale: Option<(u64, u64)>,
+}
+
+#[derive(Debug)]
+pub(crate) struct CachedBand {
+    key: Arc<BandKey>,
+    band: Arc<DecodedBand>,
+}
+
+// Exact integers, raw planes and owned sparse reads share the fetch pipeline
+// but must never consume a render band.
+trait PlaneOutput: Send + Sized {
+    fn with_cache(
+        _entry: &crate::ValidatedChunkEntry,
+        _key: Option<&Arc<BandKey>>,
+        _extent: (u32, u32),
+        decode: impl FnOnce() -> Result<Self, ZarrError>,
+    ) -> Result<Self, ZarrError> {
+        decode()
+    }
+}
+
+impl PlaneOutput for Vec<u8> {}
+impl PlaneOutput for ExactInt64Block {}
+impl PlaneOutput for DecodedBand {}
+impl PlaneOutput for Arc<DecodedBand> {
+    fn with_cache(
+        entry: &crate::ValidatedChunkEntry,
+        key: Option<&Arc<BandKey>>,
+        extent: (u32, u32),
+        decode: impl FnOnce() -> Result<Self, ZarrError>,
+    ) -> Result<Self, ZarrError> {
+        let Some(key) = key else { return decode() };
+        let mut slot = entry.band.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = slot.as_ref()
+            && hit.key == *key
+            && (hit.band.width, hit.band.height) == extent
+        {
+            return Ok(Arc::clone(&hit.band));
+        }
+        let band = decode()?;
+        if band.data.byte_len() <= entry.band_bytes {
+            *slot = Some(CachedBand {
+                key: Arc::clone(key),
+                band: Arc::clone(&band),
+            });
+        }
+        Ok(band)
+    }
+}
+
+async fn read_band_planes<T: PlaneOutput + From<DecodedBand>>(
+    store: &dyn ZarrStore,
+    req: &ChunkCoordsReadRequest<'_>,
+    dims: &ArrangedDims,
+    pinned: &[(usize, u64)],
+    probe: &CancelProbe,
+    render: Option<(bool, &mut cogzilla_rt::WorkingMemoryLease)>,
+) -> Result<Vec<Option<T>>, ZarrError> {
     let dtype = req.meta.numeric_dtype()?;
     let validity = PackedValidity::from_meta(req.meta, req.nodata_override);
     let tile_w = req.grid.tile_w;
     let tile_h = req.grid.tile_h;
+    let key = render.as_ref().map(|(unscale, _)| {
+        Arc::new(BandKey {
+            axes: (dims.y_axis, dims.x_axis),
+            pinned: pinned.to_vec(),
+            shape: req.meta.chunk_shape.clone(),
+            tile: (tile_w, tile_h),
+            validity: validity.clone(),
+            nodata: req.nodata_override.map(f64::to_bits),
+            unscale: *unscale,
+            scale: req
+                .meta
+                .scale_offset_f64()
+                .map(|(a, b)| (a.to_bits(), b.to_bits())),
+        })
+    });
+    let lease = render.map(|(_, lease)| std::sync::Mutex::new(lease));
+    let sample_bytes = match &validity {
+        PackedValidity::U8(r) if r.missing.len() <= 1 && r.range.is_none() => 1,
+        PackedValidity::U16(r) if r.missing.len() <= 1 && r.range.is_none() => 2,
+        _ => band_sample_bytes(dtype),
+    };
+    let reserve = |count: usize| -> Result<(), ZarrError> {
+        if let Some(lease) = &lease {
+            let mut lease = lease.lock().unwrap_or_else(|e| e.into_inner());
+            let target = lease
+                .bytes()
+                .saturating_add(count.saturating_mul(sample_bytes) as u64);
+            lease.try_grow_to(target)?;
+        }
+        Ok(())
+    };
     // V3 storage fill and v2 implicit zero supply valid samples for unwritten chunks
     // (and missing inner chunks in a shard) unless masked by CF `_FillValue`/`missing_value`,
     // `valid_range`, `nodata_override`, or `NaN` (#1878). Probe a 1x1 sample lazily (only when an
@@ -1362,19 +1518,26 @@ async fn read_chunk_coords_with_slices_and_caps(
         dims,
         pinned,
         probe,
+        key.as_ref(),
         |valid_w, valid_h| {
-            fill_probe.synthesize(
-                valid_w,
-                valid_h,
-                |bytes, dims1x1| {
-                    let p = bytes_to_decoded_band(bytes, dims1x1, &validity);
-                    (!p.stats.all_nodata).then_some(p)
-                },
-                repeat_constant_decoded_band,
-            )
+            fill_probe
+                .synthesize(
+                    valid_w,
+                    valid_h,
+                    |bytes, dims1x1| {
+                        let p = bytes_to_decoded_band(bytes, dims1x1, &validity);
+                        (!p.stats.all_nodata).then_some(p)
+                    },
+                    |p, len, w, h| {
+                        reserve(len)?;
+                        Ok(T::from(repeat_constant_decoded_band(p, len, w, h)))
+                    },
+                )
+                .transpose()
         },
         |plane_bytes, valid_w, valid_h| {
-            bytes_to_decoded_band(
+            reserve(tile_w as usize * tile_h as usize)?;
+            Ok(T::from(bytes_to_decoded_band(
                 plane_bytes,
                 ChunkBlockDims {
                     tile_w,
@@ -1383,7 +1546,7 @@ async fn read_chunk_coords_with_slices_and_caps(
                     valid_h,
                 },
                 &validity,
-            )
+            )))
         },
     ))
     .await
@@ -1730,19 +1893,25 @@ fn resolve_non_spatial_pins(
     })
 }
 
+fn band_sample_bytes(dtype: SampleType) -> usize {
+    (if dtype.needs_f64() { 8 } else { 4 }) * (if dtype.is_complex() { 2 } else { 1 })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn read_chunk_coords_with_slices_and_caps_map<T, F, U>(
     store: &dyn ZarrStore,
     req: &ChunkCoordsReadRequest<'_>,
     dims: &ArrangedDims,
     pinned: &[(usize, u64)],
     probe: &CancelProbe,
+    band_key: Option<&Arc<BandKey>>,
     mut fill_unwritten: U,
     decode_plane: F,
 ) -> Result<Vec<Option<T>>, ZarrError>
 where
-    T: Send,
-    F: Fn(&[u8], u32, u32) -> T + Send + Sync,
-    U: FnMut(u32, u32) -> Option<T>,
+    T: PlaneOutput,
+    F: Fn(&[u8], u32, u32) -> Result<T, ZarrError> + Send + Sync,
+    U: FnMut(u32, u32) -> Result<Option<T>, ZarrError>,
 {
     let ChunkCoordsReadRequest {
         array_prefix,
@@ -1842,23 +2011,27 @@ where
         .as_ref()
         .map_or(meta.codecs.as_slice(), |scfg| scfg.inner_codecs.as_slice());
 
-    let extract_warm_plane = |tx: u32, ty: u32, payload: &[u8]| -> Result<T, ZarrError> {
-        probe.check()?;
-        let valid_w = ifd_w.saturating_sub(tx.saturating_mul(tile_w)).min(tile_w);
-        let valid_h = ifd_h.saturating_sub(ty.saturating_mul(tile_h)).min(tile_h);
-        if cache_plane_only {
-            return Ok(decode_plane(payload, valid_w, valid_h));
-        }
-        let plane_bytes = extract_2d_plane_nd(
-            effective_chunk_shape,
-            dtype,
-            dims.y_axis,
-            dims.x_axis,
-            &local_non_spatial,
-            payload,
-        )?;
-        Ok(decode_plane(plane_bytes.as_ref(), valid_w, valid_h))
-    };
+    let extract_warm_plane =
+        |tx: u32, ty: u32, entry: &crate::ValidatedChunkEntry| -> Result<T, ZarrError> {
+            probe.check()?;
+            let valid_w = ifd_w.saturating_sub(tx.saturating_mul(tile_w)).min(tile_w);
+            let valid_h = ifd_h.saturating_sub(ty.saturating_mul(tile_h)).min(tile_h);
+            T::with_cache(entry, band_key, (valid_w, valid_h), || {
+                let payload = &entry.payload;
+                if cache_plane_only {
+                    return decode_plane(payload, valid_w, valid_h);
+                }
+                let plane_bytes = extract_2d_plane_nd(
+                    effective_chunk_shape,
+                    dtype,
+                    dims.y_axis,
+                    dims.x_axis,
+                    &local_non_spatial,
+                    payload,
+                )?;
+                decode_plane(plane_bytes.as_ref(), valid_w, valid_h)
+            })
+        };
 
     struct FetchedChunkItem {
         slot: usize,
@@ -1942,61 +2115,51 @@ where
             } = item;
             let valid_w = ifd_w.saturating_sub(tx.saturating_mul(tile_w)).min(tile_w);
             let valid_h = ifd_h.saturating_sub(ty.saturating_mul(tile_h)).min(tile_h);
-            if let (Some(plan), Some(full_len)) = (prefix_plan_ref, full_compressed_len) {
-                let Some(plane) = plan
-                    .try_extract_plane_from_prefix(&raw, full_len, &key)?
-                    .and_then(|decoded| decoded.into_plane(plan))
-                else {
-                    return Ok::<_, ZarrError>((slot, None, None));
+            let decoded =
+                if let (Some(plan), Some(full_len)) = (prefix_plan_ref, full_compressed_len) {
+                    let Some(plane) = plan
+                        .try_extract_plane_from_prefix(&raw, full_len, &key)?
+                        .and_then(|decoded| decoded.into_plane(plan))
+                    else {
+                        return Ok::<_, ZarrError>((slot, None, None));
+                    };
+                    Cow::Owned(plane)
+                } else if let Some(plan) = plan_ref {
+                    plan.extract_plane_bytes(&raw, &key)?
+                } else {
+                    let decoded = decode_nd_chunk_raw(meta, sharding_ref, &raw, &key)?;
+                    if cache_plane_only {
+                        Cow::Owned(
+                            extract_2d_plane_nd(
+                                effective_chunk_shape,
+                                dtype,
+                                dims.y_axis,
+                                dims.x_axis,
+                                &local_non_spatial,
+                                &decoded,
+                            )?
+                            .into_owned(),
+                        )
+                    } else {
+                        Cow::Owned(decoded)
+                    }
                 };
-                let band = decode_plane(&plane, valid_w, valid_h);
-                let cached = cache_plane_only.then(|| {
-                    (
-                        cache_key.unwrap_or(key),
-                        Arc::new(crate::ValidatedChunkEntry::new(plane, validator)),
-                    )
-                });
-                return Ok::<_, ZarrError>((slot, cached, Some(band)));
+            if plan_ref.is_some() && !cache_plane_only {
+                return Ok((slot, None, Some(decode_plane(&decoded, valid_w, valid_h)?)));
             }
-            if let Some(plan) = plan_ref {
-                let plane = plan.extract_plane_bytes(&raw, &key)?;
-                let band = decode_plane(plane.as_ref(), valid_w, valid_h);
-                let cached = cache_plane_only.then(|| {
-                    (
-                        cache_key.unwrap_or(key),
-                        Arc::new(crate::ValidatedChunkEntry::new(
-                            plane.into_owned(),
-                            validator,
-                        )),
-                    )
-                });
-                return Ok::<_, ZarrError>((slot, cached, Some(band)));
+            let mut entry = crate::ValidatedChunkEntry::new(decoded.into_owned(), validator);
+            // Keep the payload cacheable even if adding a band would put
+            // this entry over the decoded cache's per-entry limit.
+            let band_bytes = (tile_w as usize)
+                .saturating_mul(tile_h as usize)
+                .saturating_mul(band_sample_bytes(dtype));
+            if entry.byte_len().saturating_add(band_bytes as u64)
+                <= MAX_CACHED_DECODED_CHUNK_BYTES as u64
+            {
+                entry.band_bytes = band_bytes;
             }
-            let decoded_vec = decode_nd_chunk_raw(meta, sharding_ref, &raw, &key)?;
-            if cache_plane_only {
-                let plane = extract_2d_plane_nd(
-                    effective_chunk_shape,
-                    dtype,
-                    dims.y_axis,
-                    dims.x_axis,
-                    &local_non_spatial,
-                    &decoded_vec,
-                )?
-                .into_owned();
-                let band = decode_plane(&plane, valid_w, valid_h);
-                let cached = Some((
-                    cache_key.unwrap_or(key),
-                    Arc::new(crate::ValidatedChunkEntry::new(plane, validator)),
-                ));
-                return Ok::<_, ZarrError>((slot, cached, Some(band)));
-            }
-            let band = extract_warm_plane(tx, ty, &decoded_vec)?;
-            let cached = cache_decoded.then(|| {
-                (
-                    cache_key.unwrap_or(key),
-                    Arc::new(crate::ValidatedChunkEntry::new(decoded_vec, validator)),
-                )
-            });
+            let band = extract_warm_plane(tx, ty, &entry)?;
+            let cached = cache_decoded.then(|| (cache_key.unwrap_or(key), Arc::new(entry)));
             Ok::<_, ZarrError>((slot, cached, Some(band)))
         });
         let mut prefix_fallbacks = Vec::new();
@@ -2128,7 +2291,7 @@ where
                         crate::DecodedChunkClaim::Hit(entry)
                             if entry.payload.len() == expected_cached_bytes =>
                         {
-                            let band = extract_warm_plane(job.tx, job.ty, &entry.payload)?;
+                            let band = extract_warm_plane(job.tx, job.ty, &entry)?;
                             warm_by_shard
                                 .entry(job.shard_key.clone())
                                 .or_default()
@@ -2155,7 +2318,7 @@ where
                         && let Some(entry) = store.get_decoded_chunk_at(&job.cache_key, cache_token)
                         && entry.payload.len() == expected_cached_bytes
                     {
-                        let band = extract_warm_plane(job.tx, job.ty, &entry.payload)?;
+                        let band = extract_warm_plane(job.tx, job.ty, &entry)?;
                         warm_by_shard
                             .entry(job.shard_key.clone())
                             .or_default()
@@ -2310,7 +2473,7 @@ where
                         Some(crate::DecodedFlightResult::Ready(entry))
                             if entry.payload.len() == expected_cached_bytes =>
                         {
-                            let band = extract_warm_plane(job.tx, job.ty, &entry.payload)?;
+                            let band = extract_warm_plane(job.tx, job.ty, &entry)?;
                             warm_by_shard
                                 .entry(job.shard_key.clone())
                                 .or_default()
@@ -2450,8 +2613,7 @@ where
                         crate::DecodedChunkClaim::Hit(entry)
                             if entry.payload.len() == expected_cached_bytes =>
                         {
-                            blocks[job.slot] =
-                                Some(extract_warm_plane(job.tx, job.ty, &entry.payload)?);
+                            blocks[job.slot] = Some(extract_warm_plane(job.tx, job.ty, &entry)?);
                         }
                         crate::DecodedChunkClaim::Hit(_) => {
                             owned.push((job, None));
@@ -2470,8 +2632,7 @@ where
                         && let Some(entry) = store.get_decoded_chunk_at(&job.cache_key, cache_token)
                         && entry.payload.len() == expected_cached_bytes
                     {
-                        blocks[job.slot] =
-                            Some(extract_warm_plane(job.tx, job.ty, &entry.payload)?);
+                        blocks[job.slot] = Some(extract_warm_plane(job.tx, job.ty, &entry)?);
                     } else {
                         owned.push((job, None));
                     }
@@ -2522,8 +2683,7 @@ where
                     Some(crate::DecodedFlightResult::Ready(entry))
                         if entry.payload.len() == expected_cached_bytes =>
                     {
-                        blocks[job.slot] =
-                            Some(extract_warm_plane(job.tx, job.ty, &entry.payload)?);
+                        blocks[job.slot] = Some(extract_warm_plane(job.tx, job.ty, &entry)?);
                     }
                     Some(crate::DecodedFlightResult::Missing { .. }) => {}
                     _ => retry_jobs.push(job),
@@ -2541,7 +2701,7 @@ where
                 probe.check()?;
                 let valid_w = ifd_w.saturating_sub(tx.saturating_mul(tile_w)).min(tile_w);
                 let valid_h = ifd_h.saturating_sub(ty.saturating_mul(tile_h)).min(tile_h);
-                let Some(band) = fill_unwritten(valid_w, valid_h) else {
+                let Some(band) = fill_unwritten(valid_w, valid_h)? else {
                     break;
                 };
                 blocks[slot] = Some(band);
@@ -2596,8 +2756,9 @@ pub(crate) async fn read_raw_chunk_planes_with_slices_and_caps(
         req.dims,
         req.pinned,
         &CancelProbe::default(),
-        |_, _| None,
-        |plane_bytes, _, _| plane_bytes.to_vec(),
+        None,
+        |_, _| Ok(None),
+        |plane_bytes, _, _| Ok(plane_bytes.to_vec()),
     )
     .await
 }
@@ -3590,18 +3751,20 @@ impl<'a> TemporalWindowRequest<'a> {
                         slab.as_mut_slice()
                             .copy_from_slice(&gpu_out[start..start + slot_plane]);
                         let stats = compute_stats_float(slab.as_slice(), tw, vw, vh);
-                        (!stats.all_nodata).then_some(DecodedBand {
-                            data: BandData::F32(slab),
-                            width: vw as u32,
-                            height: vh as u32,
-                            stats,
+                        (!stats.all_nodata).then(|| {
+                            Arc::new(DecodedBand {
+                                data: BandData::F32(slab),
+                                width: vw as u32,
+                                height: vh as u32,
+                                stats,
+                            })
                         })
                     })
                     .collect()
             }
             Backend::Cpu(accumulators) => accumulators
                 .into_iter()
-                .map(TileTemporalAccumulator::finalize)
+                .map(|acc| acc.finalize().map(Arc::new))
                 .collect(),
         };
         Ok(ZarrWindowBlocks {

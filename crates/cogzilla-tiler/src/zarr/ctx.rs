@@ -48,7 +48,7 @@ impl GridBlocks {
             .chunks_exact(high.window.grid_w as usize)
             .zip(low.blocks.chunks_exact(low.window.grid_w as usize))
         {
-            refs.extend(a.iter().chain(b).map(Option::as_ref));
+            refs.extend(a.iter().chain(b).map(Option::as_deref));
         }
         refs
     }
@@ -204,30 +204,8 @@ impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
             y1,
         )?;
         window.check_caps(meta, caps)?;
-        let sample_bytes = match selection {
-            ZarrBandSelection::Temporal(_) => 8,
-            ZarrBandSelection::Single(_) if meta.dtype.is_complex() => {
-                if matches!(
-                    meta.dtype,
-                    cogzilla_raster::SampleType::CInt32 | cogzilla_raster::SampleType::CFloat64
-                ) {
-                    16
-                } else {
-                    8
-                }
-            }
-            ZarrBandSelection::Single(_) if meta.dtype.needs_f64() => 8,
-            ZarrBandSelection::Single(_) => 4,
-        };
         let budget = &self.caches.working_mem;
-        let bytes = cogzilla_rt::checked_working_bytes(&[
-            window.chunk_count(),
-            window.tile_w as usize,
-            window.tile_h as usize,
-            sample_bytes,
-        ])
-        .ok_or_else(|| budget.reject_too_large(u64::MAX))?;
-        let mut lease = budget.try_acquire(bytes)?;
+        let mut lease = budget.try_acquire(0)?;
         let wb = match selection {
             ZarrBandSelection::Single(pinned) => {
                 cogzilla_zarr::ChunkWindowRequest::new(
@@ -242,10 +220,19 @@ impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
                 .with_concurrency(max_concurrency)
                 .with_caps(*caps)
                 .with_nodata_override(effective_zarr_nodata(self.sel_var.meta.dtype, nodata))
-                .read_chunk_window_with_probe(self.store, &probe)
+                .with_unscale(unscale)
+                .read_chunk_window_with_lease(self.store, &probe, &mut lease)
                 .await?
             }
             ZarrBandSelection::Temporal(plan) => {
+                let bytes = cogzilla_rt::checked_working_bytes(&[
+                    window.chunk_count(),
+                    window.tile_w as usize,
+                    window.tile_h as usize,
+                    8,
+                ])
+                .ok_or_else(|| budget.reject_too_large(u64::MAX))?;
+                lease.try_grow_to(bytes)?;
                 cogzilla_zarr::TemporalWindowRequest::from_ranges(
                     &self.sel_var.store_prefix,
                     self.sel_var.meta,
@@ -266,13 +253,15 @@ impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
                 .await?
             }
         };
-        lease.shrink_to(
-            wb.blocks
-                .iter()
-                .flatten()
-                .map(|b| b.data.byte_len() as u64)
-                .sum(),
-        );
+        if selection.is_temporal() {
+            lease.shrink_to(
+                wb.blocks
+                    .iter()
+                    .flatten()
+                    .map(|b| b.data.byte_len() as u64)
+                    .sum(),
+            );
+        }
         self.caches.record_window_metrics(&wb);
         Ok(AdmittedWindow {
             blocks: wb,
