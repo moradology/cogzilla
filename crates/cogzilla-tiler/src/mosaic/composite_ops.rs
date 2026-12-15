@@ -262,7 +262,12 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         if first_bands.is_none() {
             first_bands = Some(bands.clone());
         }
-        bands.drop_terrain_nodata_height();
+        // Only a fold needs missing pixels to stay transparent for later scenes.
+        let direct_scene =
+            scenes.len() == 1 && method == Selection::First && opts.output_dtype.is_none();
+        if !direct_scene {
+            bands.drop_terrain_nodata_height();
+        }
         promote_by_last_band_style(
             &mut bands,
             method,
@@ -300,14 +305,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             return_mask,
             unscale: opts.unscale,
         };
-        if scenes.len() == 1
-            && method == Selection::First
-            && opts.output_dtype.is_none()
-            && first_bands
-                .as_ref()
-                .and_then(RenderStyle::terrain_nodata_fill)
-                .is_none()
-        {
+        if direct_scene {
             let Some(d) = tracker.observe_render(
                 render_scene_crs_bbox(tiler, &make_scene_params(scene_fmt, true, opts.return_mask))
                     .await,

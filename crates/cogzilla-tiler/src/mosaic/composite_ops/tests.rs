@@ -1931,7 +1931,7 @@ async fn cancelled_mosaic_fold_releases_admitted_scene() {
 }
 
 #[tokio::test]
-async fn single_terrain_scene_fills_missing_heights_after_composition() {
+async fn single_terrain_scene_fills_missing_heights_on_direct_render() {
     let store = MemoryByteStore::new();
     let bbox = [0., 0., 2., 2.];
     let uri = "mem://terrain.tif";
@@ -1962,7 +1962,10 @@ async fn single_terrain_scene_fills_missing_heights_after_composition() {
         |_, _| Ok(None),
         |_| ResampleMode::Nearest,
         simple_paint_fn,
-        |b, _, _| b,
+        |b, _, direct| {
+            assert!(direct);
+            b
+        },
     )
     .await
     .unwrap();

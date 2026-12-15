@@ -87,24 +87,8 @@ pub fn select_multi_epoch_stats_grid(
         CrsModel::WGS84
     };
     let eval_bbox = reproject_wgs84_bounds(eval_wgs, &eval_crs)?;
-    let (def_w, def_h) = crate::stac::server_helpers::aspect_preserving_dims(eval_bbox, max_size);
-    let (out_w, out_h) =
-        crate::stac::server_helpers::resolve_query_dims(def_w, def_h, req_w, req_h);
+    let (out_w, out_h) = crate::plan::dims::bbox_aspect_dims(eval_bbox, max_size, req_w, req_h);
     Ok((eval_crs, eval_bbox, out_w, out_h))
 }
 
-/// Compute aspect-preserving scaled preview dimensions from native `(full_w, full_h)`.
-pub fn preview_scaled_dims(
-    full_w: u32,
-    full_h: u32,
-    max_size: u32,
-    req_w: Option<u32>,
-    req_h: Option<u32>,
-) -> (u32, u32) {
-    let (w, h) = crate::plan::dims::max_size_dims(
-        full_w,
-        full_h,
-        crate::MaxSize::from_raw(max_size).capped(4096),
-    );
-    crate::stac::server_helpers::resolve_query_dims(w, h, req_w, req_h)
-}
+pub use crate::plan::dims::preview_dims as preview_scaled_dims;
