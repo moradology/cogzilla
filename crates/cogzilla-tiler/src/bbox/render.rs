@@ -177,6 +177,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         grid_w,
         grid_h,
         hole_cols,
+        halo_axis_steps,
     } = geom;
     let primary = &cogs[0];
     let ifd = &primary.index.ifds[ifd_idx];
@@ -366,6 +367,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 ground_meters_scale,
                 is_geographic_crs,
                 coord_map: $coord,
+                halo_axis_steps,
                 cog_tiles: $tiles,
             })
         };

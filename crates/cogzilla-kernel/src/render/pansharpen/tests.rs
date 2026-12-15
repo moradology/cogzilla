@@ -382,3 +382,117 @@ fn hpm_preserves_2x_4x_spectral_ratios_and_is_seamless_and_shadow_safe() {
     );
     assert!(or[8].is_nan(), "NaN center PAN must yield conjunctive NaN");
 }
+
+/// Direct nodata-aware `(2r + 1)^2` window mean in f64: the oracle for the box low-pass.
+fn lowpass_oracle(pan: &[f32], w: usize, sh: usize, halo: usize, r: usize) -> Vec<f64> {
+    let pw = w + 2 * halo;
+    let mut out = vec![f64::NAN; w * sh];
+    for y in 0..sh {
+        for x in 0..w {
+            let (mut s, mut c) = (0.0f64, 0u32);
+            for yy in y + halo - r..=y + halo + r {
+                for xx in x + halo - r..=x + halo + r {
+                    let v = pan[yy * pw + xx];
+                    if v.is_finite() {
+                        s += f64::from(v);
+                        c += 1;
+                    }
+                }
+            }
+            if c > 0 {
+                out[y * w + x] = s / f64::from(c);
+            }
+        }
+    }
+    out
+}
+
+fn hpm_params(r: usize) -> PansharpenParams {
+    let params = PansharpenParams::from_weights(PansharpenMethod::Hpm, None, false)
+        .unwrap()
+        .with_hpm_ratio((2 * r) as f32);
+    assert_eq!(params.hpm_radius(), r);
+    params
+}
+
+#[test]
+fn hpm_extreme_pan_leaving_the_window_does_not_cancel_later_sums() {
+    // `PAN [1e20, 0, 1]` with nodata collar: the last window holds only `{0, 1}`, so its
+    // low-pass is 0.5 and RGB 1 gains 2x. A sliding `s -= out` sum loses the `1` to `1e20`.
+    let params = hpm_params(1);
+    for vertical in [false, true] {
+        let (w, sh) = if vertical { (1, 3) } else { (3, 1) };
+        let mut pan = vec![f32::NAN; (w + 2) * (sh + 2)];
+        let at = |i: usize| if vertical { (i + 1) * 3 + 1 } else { 5 + 1 + i };
+        for (i, v) in [1e20f32, 0.0, 1.0].into_iter().enumerate() {
+            pan[at(i)] = v;
+        }
+        let ones = [1.0f32; 3];
+        let mut out = [[0.0f32; 3]; 3];
+        let [or, og, ob] = &mut out;
+        pansharpen_hpm_strip(
+            [&ones, &ones, &ones],
+            None,
+            &pan,
+            (w, sh, 1),
+            &params,
+            [or, og, ob],
+        );
+        for band in &out {
+            assert_eq!(band[2], 2.0, "vertical={vertical}: {out:?}");
+        }
+    }
+}
+
+#[test]
+fn lowpass_box_matches_direct_sum_oracle_under_extreme_ranges() {
+    // xorshift keeps the stress deterministic without a dev-dependency.
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for case in 0..200 {
+        let r = 1 + (next() % 16) as usize;
+        let halo = r + (next() % 2) as usize;
+        let w = 1 + (next() % 40) as usize;
+        let sh = 1 + (next() % 40) as usize;
+        let (pw, ph) = (w + 2 * halo, sh + 2 * halo);
+        let pan: Vec<f32> = (0..pw * ph)
+            .map(|_| match next() % 16 {
+                0 => 1e20,
+                1 => -1e20,
+                2 => 3e38,
+                3 => f32::NAN,
+                _ => (next() % 10_000) as f32 * 0.25,
+            })
+            .collect();
+        let mut lp = vec![0.0f32; w * sh];
+        lowpass_pan_box_into(&pan, w, sh, halo, r, &mut lp);
+        let oracle = lowpass_oracle(&pan, w, sh, halo, r);
+        for (i, (&got, &want)) in lp.iter().zip(&oracle).enumerate() {
+            let (x, y) = (i % w, i / w);
+            // Error is bounded by the magnitudes inside this pixel's own window only.
+            let mut scale = 1.0f64;
+            for yy in y + halo - r..=y + halo + r {
+                for xx in x + halo - r..=x + halo + r {
+                    let v = pan[yy * pw + xx];
+                    if v.is_finite() {
+                        scale = scale.max(f64::from(v).abs());
+                    }
+                }
+            }
+            let ok = if want.is_nan() {
+                got.is_nan()
+            } else {
+                (f64::from(got) - want).abs() <= 1e-6 * scale
+            };
+            assert!(
+                ok,
+                "case {case} r={r} {w}x{sh} px ({x},{y}): got {got}, want {want}"
+            );
+        }
+    }
+}

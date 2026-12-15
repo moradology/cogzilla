@@ -34,6 +34,9 @@ pub(super) struct BboxGridGeom {
     /// antimeridian-crossing read touches both raster edges so the single `[min_u, max_u]`
     /// rectangle would otherwise span the whole globe; those columns are fetched as `None`.
     pub(super) hole_cols: Option<(u32, u32)>,
+    /// Source `(du, dv)` per +1 output column and per +1 output row, set only for 1-wide or
+    /// 1-tall outputs where the coordinate map has no neighbour to difference for halo rings.
+    pub(super) halo_axis_steps: Option<[(f32, f32); 2]>,
 }
 
 /// Largest run of block columns in `tx0..=tx1` that no sampled `u` touches, when that run is
@@ -952,8 +955,39 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
             _ => None,
         }
     };
+    let halo_axis_steps = (w < 2 || h < 2).then(|| {
+        if direct_grid {
+            return [
+                ((ifd.width as f64 / w as f64) as f32, 0.0),
+                (0.0, (ifd.height as f64 / h as f64) as f32),
+            ];
+        }
+        let full_res = primary.index.full_res();
+        let uv_ctx = crate::geo::DstToIfdUvContext {
+            dst_crs,
+            src_crs: crs,
+            lon_domain: crs.lon_domain(&ifd.pixel_to_crs, ifd.width),
+            crs_to_pixel: &ifd.crs_to_pixel,
+            gcp_poly: ifd.gcp_poly.as_deref(),
+            rpc_ctx: rpc_ctx.as_ref(),
+            dem: dem.as_deref(),
+            rpc_scale_x: (full_res.width as f64) / (ifd.width.max(1) as f64),
+            rpc_scale_y: (full_res.height as f64) / (ifd.height.max(1) as f64),
+        };
+        let uv_at = |col: f64, row: f64| {
+            let (x, y) = match dst_affine {
+                Some(aff) => aff.forward(col, row),
+                None => (bbox[0] + col * dlx, bbox[3] - row * dly),
+            };
+            project_dst_to_ifd_uv(&uv_ctx, x, y)
+        };
+        let (u0, v0) = uv_at(0.5, 0.5);
+        let step = |(u1, v1): (f64, f64)| ((u1 - u0) as f32, (v1 - v0) as f32);
+        [step(uv_at(1.5, 0.5)), step(uv_at(0.5, 1.5))]
+    });
     Ok(BboxGridGeom {
         coord_map,
+        halo_axis_steps,
         footprint_sx,
         footprint_sy,
         oblique: footprint.filter(|p| p.oblique() && is_footprint_mode),
