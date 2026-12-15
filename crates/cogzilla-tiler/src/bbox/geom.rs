@@ -34,6 +34,18 @@ pub(super) struct BboxGridGeom {
     /// antimeridian-crossing read touches both raster edges so the single `[min_u, max_u]`
     /// rectangle would otherwise span the whole globe; those columns are fetched as `None`.
     pub(super) hole_cols: Option<(u32, u32)>,
+    /// Exactly projected halo ring for 1-wide or 1-tall outputs, whose coordinate map has no
+    /// neighbouring pixel to extrapolate a halo from.
+    pub(super) halo_ring: Option<HaloRingUv>,
+}
+
+/// Source `(u, v)` of every pixel of a `(w + 2*halo) x (h + 2*halo)` ring, row-major, each
+/// projected through the same output-to-source mapping as the interior (so antimeridian wraps
+/// and nonlinear reprojections land where the source pixel really is).
+#[derive(Debug, Clone)]
+pub(crate) struct HaloRingUv {
+    pub(crate) halo: usize,
+    pub(crate) uv: Vec<(f32, f32)>,
 }
 
 /// Largest run of block columns in `tx0..=tx1` that no sampled `u` touches, when that run is
@@ -917,6 +929,65 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         false
     };
 
+    let halo_ring = (halo_out_px > 0 && (w < 2 || h < 2) && !empty_but_overlapping).then(|| {
+        let full_res = primary.index.full_res();
+        let uv_ctx = crate::geo::DstToIfdUvContext {
+            dst_crs,
+            src_crs: crs,
+            lon_domain: crs.lon_domain(&ifd.pixel_to_crs, ifd.width),
+            crs_to_pixel: &ifd.crs_to_pixel,
+            gcp_poly: ifd.gcp_poly.as_deref(),
+            rpc_ctx: rpc_ctx.as_ref(),
+            dem: dem.as_deref(),
+            rpc_scale_x: (full_res.width as f64) / (ifd.width.max(1) as f64),
+            rpc_scale_y: (full_res.height as f64) / (ifd.height.max(1) as f64),
+        };
+        let same_projected_crs = !crs.is_geographic() && dst_crs == crs;
+        let halo = halo_out_px;
+        let (rw, rh) = (w + 2 * halo, h + 2 * halo);
+        let mut uv = Vec::with_capacity(rw * rh);
+        for ry in 0..rh {
+            for rx in 0..rw {
+                // Output pixel centre, offset by the halo, in output pixel units.
+                let col = rx as f64 - halo as f64 + 0.5;
+                let row = ry as f64 - halo as f64 + 0.5;
+                let (u, v) = if direct_grid {
+                    (
+                        (col * (ifd.width as f64 / w as f64) - 0.5) as f32,
+                        (row * (ifd.height as f64 / h as f64) - 0.5) as f32,
+                    )
+                } else {
+                    let (x, y) = match dst_affine {
+                        Some(aff) => aff.forward(col, row),
+                        None => (bbox[0] + col * dlx, bbox[3] - row * dly),
+                    };
+                    let (u, v) = if same_projected_crs && rpc_ctx.is_none() {
+                        let (col_px, row_px) = match ifd.gcp_poly.as_deref() {
+                            Some(poly) => poly.crs_to_pixel(x, y),
+                            None => ifd.crs_to_pixel.forward(x, y),
+                        };
+                        (col_px - 0.5, row_px - 0.5)
+                    } else {
+                        project_dst_to_ifd_uv(&uv_ctx, x, y)
+                    };
+                    (compact(u), compact(v))
+                };
+                uv.push((u, v));
+            }
+        }
+        HaloRingUv { halo, uv }
+    });
+    // Fetch every block the projected halo touches, not only those near the interior.
+    let in_raster =
+        |&&(u, v): &&(f32, f32)| u >= -margin_x && u <= u_limit && v >= -margin_y && v <= v_limit;
+    let (mut min_u, mut max_u, mut min_v, mut max_v) = (min_u, max_u, min_v, max_v);
+    let mut halo_us = Vec::new();
+    for &(u, v) in halo_ring.iter().flat_map(|r| r.uv.iter().filter(in_raster)) {
+        (min_u, max_u) = (min_u.min(u), max_u.max(u));
+        (min_v, max_v) = (min_v.min(v), max_v.max(v));
+        halo_us.push(u);
+    }
+
     let widen_kernel = dst_affine.is_none_or(|a| a.is_axis_aligned())
         && cogzilla_kernel::kernel_widens(resample, footprint_sx, footprint_sy);
     let bounds = |lo: f32, hi: f32, scale: f32, dim| {
@@ -945,15 +1016,30 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         match &coord_map {
             BboxCoordMap::Separable { u_cols, .. }
             | BboxCoordMap::SeparableMasked { u_cols, .. } => {
-                antimeridian_hole(u_cols, (tx0, tx1), ifd.tiles_across, ifd.tile_width, |u| {
-                    bounds(u, u, footprint_sx, ifd.width)
-                })
+                let sampled_us: std::borrow::Cow<'_, [f32]> = if halo_us.is_empty() {
+                    u_cols.as_slice().into()
+                } else {
+                    u_cols
+                        .iter()
+                        .chain(&halo_us)
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .into()
+                };
+                antimeridian_hole(
+                    &sampled_us,
+                    (tx0, tx1),
+                    ifd.tiles_across,
+                    ifd.tile_width,
+                    |u| bounds(u, u, footprint_sx, ifd.width),
+                )
             }
             _ => None,
         }
     };
     Ok(BboxGridGeom {
         coord_map,
+        halo_ring,
         footprint_sx,
         footprint_sy,
         oblique: footprint.filter(|p| p.oblique() && is_footprint_mode),

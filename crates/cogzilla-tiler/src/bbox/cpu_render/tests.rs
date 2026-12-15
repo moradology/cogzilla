@@ -122,6 +122,7 @@ fn sampler_params<'a>(
         ground_meters_scale: None,
         is_geographic_crs: false,
         coord_map,
+        halo_ring: None,
         cog_tiles,
     }
 }
