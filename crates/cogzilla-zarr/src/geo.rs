@@ -51,25 +51,30 @@ pub struct RectilinearAxis {
     pub median_step: f64,
 }
 
+fn validate_axis_values(dim: &str, vals: &[f64]) -> Result<(), ZarrError> {
+    if vals.len() < 2 {
+        return Err(ZarrError::IrregularGrid {
+            dim: dim.to_string(),
+            index: 0,
+            detail: format!("need at least 2 coordinate values, got {}", vals.len()),
+        });
+    }
+    for (i, &v) in vals.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(ZarrError::IrregularGrid {
+                dim: dim.to_string(),
+                index: i,
+                detail: format!("non-finite coordinate value {v}"),
+            });
+        }
+    }
+    Ok(())
+}
+
 impl RectilinearAxis {
     /// Validate strict monotonicity (ascending or descending) and finite values.
     pub fn from_centers(dim: &str, vals: &[f64]) -> Result<Self, ZarrError> {
-        if vals.len() < 2 {
-            return Err(ZarrError::IrregularGrid {
-                dim: dim.to_string(),
-                index: 0,
-                detail: format!("need at least 2 coordinate values, got {}", vals.len()),
-            });
-        }
-        for (i, &v) in vals.iter().enumerate() {
-            if !v.is_finite() {
-                return Err(ZarrError::IrregularGrid {
-                    dim: dim.to_string(),
-                    index: i,
-                    detail: format!("non-finite coordinate value {v}"),
-                });
-            }
-        }
+        validate_axis_values(dim, vals)?;
         let d0 = vals[1] - vals[0];
         if !d0.is_finite() || d0 == 0.0 {
             return Err(ZarrError::IrregularGrid {
@@ -1415,22 +1420,7 @@ fn check_regular_axis_with_dtype(
     vals: &[f64],
     dtype: SampleType,
 ) -> Result<f64, ZarrError> {
-    if vals.len() < 2 {
-        return Err(ZarrError::IrregularGrid {
-            dim: dim.to_string(),
-            index: 0,
-            detail: format!("need at least 2 coordinate values, got {}", vals.len()),
-        });
-    }
-    for (i, &v) in vals.iter().enumerate() {
-        if !v.is_finite() {
-            return Err(ZarrError::IrregularGrid {
-                dim: dim.to_string(),
-                index: i,
-                detail: format!("non-finite coordinate value {v}"),
-            });
-        }
-    }
+    validate_axis_values(dim, vals)?;
     let step = if matches!(dtype, SampleType::Float32) {
         (vals[vals.len() - 1] - vals[0]) / (vals.len() - 1) as f64
     } else {

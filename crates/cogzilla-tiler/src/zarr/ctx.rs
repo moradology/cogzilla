@@ -15,7 +15,7 @@ use super::cache::{ZarrCaches, ZarrSourceRevision};
 use super::selection::{ZarrBandSelection, effective_zarr_nodata};
 
 #[derive(Debug)]
-pub(crate) struct AdmittedWindow {
+pub(super) struct AdmittedWindow {
     blocks: ZarrWindowBlocks,
     _lease: cogzilla_rt::WorkingMemoryLease,
 }
@@ -77,9 +77,9 @@ impl GridBlocks {
 ///
 /// Implements [`Copy`] and [`Clone`] manually without requiring `Z: Copy` or `Z: Clone`.
 pub(crate) struct ZarrVarCtx<'a, Z: ZarrStore> {
-    pub store: &'a Z,
-    pub caches: &'a ZarrCaches,
-    pub sel_var: &'a SelectedVariable<'a>,
+    pub(super) store: &'a Z,
+    pub(super) caches: &'a ZarrCaches,
+    pub(super) sel_var: &'a SelectedVariable<'a>,
 }
 
 impl<Z: ZarrStore> Clone for ZarrVarCtx<'_, Z> {
@@ -182,7 +182,7 @@ impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
     /// Read a 2-D spatial window `(x0, y0, x1, y1)` for a single or temporal band selection and
     /// record decoded/cached chunk metrics in [`ZarrCaches`].
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn read_window(
+    pub(super) async fn read_window(
         self,
         selection: &ZarrBandSelection,
         (x0, y0, x1, y1): (u32, u32, u32, u32),
@@ -286,11 +286,11 @@ impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
 ///
 /// Implements [`Copy`] and [`Clone`] manually without requiring `Z: Copy` or `Z: Clone`.
 pub(crate) struct ZarrExecCtx<'a, Z: ZarrStore> {
-    pub var: ZarrVarCtx<'a, Z>,
-    pub gpu: Option<&'a GpuBackend>,
-    pub stats: Option<&'a EngineStats>,
-    pub store_url: &'a str,
-    pub revision: &'a ZarrSourceRevision,
+    pub(super) var: ZarrVarCtx<'a, Z>,
+    pub(super) gpu: Option<&'a GpuBackend>,
+    pub(super) stats: Option<&'a EngineStats>,
+    pub(super) store_url: &'a str,
+    pub(super) revision: &'a ZarrSourceRevision,
 }
 
 impl<Z: ZarrStore> Clone for ZarrExecCtx<'_, Z> {
@@ -330,12 +330,12 @@ impl<'a, Z: ZarrStore> ZarrExecCtx<'a, Z> {
     }
 
     #[inline]
-    pub(crate) fn temporal_gpu(&self) -> Option<&'a dyn TemporalCubeGpu> {
+    pub(super) fn temporal_gpu(&self) -> Option<&'a dyn TemporalCubeGpu> {
         self.gpu.and_then(GpuBackend::temporal_cube_gpu)
     }
 
     #[inline]
-    pub(crate) fn record_gpu_dispatch(&self) {
+    pub(super) fn record_gpu_dispatch(&self) {
         if let Some(st) = self.stats {
             st.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
         }
@@ -343,7 +343,7 @@ impl<'a, Z: ZarrStore> ZarrExecCtx<'a, Z> {
 
     /// Read a 2-D spatial window using this execution context's temporal GPU backend (if any).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn read_window(
+    pub(super) async fn read_window(
         self,
         selection: &ZarrBandSelection,
         rect: (u32, u32, u32, u32),

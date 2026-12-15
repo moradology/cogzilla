@@ -7,27 +7,34 @@
 //! and tracks the promoted output [`SampleType`] associatively via [`DtypeRule`].
 
 use bytes::Bytes;
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::OutputFormat;
-#[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
+#[cfg(any(
+    test,
+    all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))
+))]
 use cogzilla_kernel::pixel_selection::Selected;
 use cogzilla_kernel::pixel_selection::{Fold, Sample, Selection};
 use cogzilla_raster::{BandValidityRule, NumericEligibility, Opacity, SampleType};
 
 use crate::array_type::{DtypeRule, SceneRounding};
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 use crate::block_store::CogBlockStore;
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 use crate::cog::TilerContext;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::mosaic::engine::{FloatPixel, composite_rgba_first, is_skippable_scene_error};
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 use crate::mosaic::gpu::FoldGpuExt;
 #[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 use crate::mosaic::render_ops::{
     RawSceneFoldParams, push_raw_f32_scene_to_fold, push_raw_f64_scene_to_fold,
 };
+#[cfg(any(
+    test,
+    all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))
+))]
 use crate::plan::RenderStyle;
 
 #[cfg(any(
@@ -167,7 +174,6 @@ pub(crate) enum FoldStep<T: Sample> {
 impl<T: Sample> FoldStep<T> {
     /// Whether this fold has already reached completion.
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn is_done(&self) -> bool {
         matches!(self, Self::Done(_))
     }
@@ -181,18 +187,18 @@ impl<T: Sample> FoldStep<T> {
         }
     }
 
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
     #[inline]
-    pub(crate) fn fold_ref(&self) -> &Fold<T> {
+    fn fold_ref(&self) -> &Fold<T> {
         match self {
             Self::Continue(open) => &open.fold,
             Self::Done(closed) => &closed.fold,
         }
     }
 
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
     #[inline]
-    pub(crate) fn widest_sample_type(&self) -> SampleType {
+    fn widest_sample_type(&self) -> SampleType {
         match self {
             Self::Continue(open) => open.dtype_rule.resolve().unwrap_or(open.first_st),
             Self::Done(closed) => closed.widest_st,
@@ -242,13 +248,10 @@ impl<T: Sample> OpenFold<T> {
     /// Push one scene's band-major samples, uncollapsed [`DtypeRule`] bitset, and integer-source
     /// flag into the fold, consuming `self` and transitioning to [`FoldStep::Done`] as soon as
     /// the reduction reaches completion.
-    #[cfg_attr(
-        any(
-            target_arch = "wasm32",
-            not(all(feature = "native-io", feature = "zonal"))
-        ),
-        allow(dead_code)
-    )]
+    #[cfg(any(
+        test,
+        all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))
+    ))]
     pub(crate) fn push_scene(
         mut self,
         samples: impl Iterator<Item = T>,
@@ -257,11 +260,7 @@ impl<T: Sample> OpenFold<T> {
     ) -> FoldStep<T> {
         self.dtype_rule = self.dtype_rule.merge(scene_rule);
         self.fold.add(samples, integer);
-        if self.fold.is_done() {
-            FoldStep::Done(self.close())
-        } else {
-            FoldStep::Continue(self)
-        }
+        self.into_step()
     }
 }
 
@@ -274,11 +273,7 @@ impl OpenFold<f32> {
     ) -> FoldStep<f32> {
         self.dtype_rule = self.dtype_rule.merge(scene_rule);
         self.fold.add_f32_slice(samples, integer);
-        if self.fold.is_done() {
-            FoldStep::Done(self.close())
-        } else {
-            FoldStep::Continue(self)
-        }
+        self.into_step()
     }
 }
 
@@ -310,17 +305,13 @@ impl<T: Sample> OpenFold<T> {
         self.dtype_rule = self.dtype_rule.merge(scene_rule);
         self.fold
             .add_with_score_planes(samples, score_planes, integer);
-        if self.fold.is_done() {
-            FoldStep::Done(self.close())
-        } else {
-            FoldStep::Continue(self)
-        }
+        self.into_step()
     }
 
     /// Push one scene's post-expression samples together with separate per-band pre-expression
     /// `score_planes` slices (avoiding flattening), uncollapsed [`DtypeRule`] bitset, and
     /// integer-source flag.
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
     pub(crate) fn push_scene_with_score_slices<P: AsRef<[T]>>(
         mut self,
         samples: impl Iterator<Item = T>,
@@ -331,6 +322,11 @@ impl<T: Sample> OpenFold<T> {
         self.dtype_rule = self.dtype_rule.merge(scene_rule);
         self.fold
             .add_with_score_slices(samples, score_planes, integer);
+        self.into_step()
+    }
+
+    #[inline]
+    fn into_step(self) -> FoldStep<T> {
         if self.fold.is_done() {
             FoldStep::Done(self.close())
         } else {
@@ -774,11 +770,11 @@ pub(crate) struct SceneErrorTracker {
     pub(crate) rendered_any: bool,
     pub(crate) saw_oob: bool,
     pub(crate) last_err: Option<TilerError>,
-    pub(crate) used_assets: Vec<String>,
+    #[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
+    pub(super) used_assets: Vec<String>,
     pub(crate) failed_assets: Vec<String>,
 }
 
-#[allow(dead_code)]
 impl SceneErrorTracker {
     #[inline]
     pub(crate) fn any_ok(&self) -> bool {
@@ -851,7 +847,8 @@ impl SceneErrorTracker {
     }
 
     #[inline]
-    pub(crate) fn merge(&mut self, other: Self) {
+    #[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
+    pub(super) fn merge(&mut self, other: Self) {
         self.rendered_any |= other.rendered_any;
         self.saw_oob |= other.saw_oob;
         if let Some(err) = other.last_err {
@@ -861,6 +858,7 @@ impl SceneErrorTracker {
         self.failed_assets.extend(other.failed_assets);
     }
 
+    #[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
     pub(crate) fn check_temporal_window(&mut self) -> Result<(), TilerError> {
         if !self.rendered_any
             && let Some(err) = self.last_err.take()
@@ -870,7 +868,8 @@ impl SceneErrorTracker {
         Ok(())
     }
 
-    pub(crate) fn finish_temporal_window(
+    #[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
+    pub(super) fn finish_temporal_window(
         mut self,
         window_idx: usize,
         failed_assets: &mut Vec<String>,
@@ -885,52 +884,55 @@ impl SceneErrorTracker {
     }
 }
 
-/// Whether `bands_1based` selects every data band `1..=data_bands` in order.
-#[inline]
-pub(crate) fn is_full_identity_band_list(bands_1based: &[u16], data_bands: u16) -> bool {
-    bands_1based.len() == usize::from(data_bands)
-        && bands_1based
-            .iter()
-            .enumerate()
-            .all(|(i, &b)| usize::from(b) == i + 1)
-}
-
 /// Whether a [`RenderStyle`] reads all `data_bands` in identity order `1..=data_bands`.
 #[inline]
-#[allow(dead_code)]
+#[cfg(any(
+    test,
+    all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))
+))]
 pub(crate) fn style_is_full_identity_bands(style: &RenderStyle, data_bands: u16) -> bool {
-    match style {
-        RenderStyle::SingleBand { band_1based, .. } => {
-            is_full_identity_band_list(&[*band_1based], data_bands)
-        }
-        RenderStyle::Rgb { bands_1based, .. } => {
-            is_full_identity_band_list(bands_1based, data_bands)
-        }
-        RenderStyle::MultiBand { bands_1based } => {
-            is_full_identity_band_list(bands_1based, data_bands)
-        }
-        _ => false,
-    }
+    style.direct_band_indices().is_some_and(|bands| {
+        bands.len() == usize::from(data_bands) && bands.iter().copied().eq(1..=data_bands)
+    })
 }
 
 /// Whether every pixel in an RGBA buffer is fully opaque (`alpha == 255`).
 #[inline]
-#[allow(dead_code)]
+#[cfg(any(
+    test,
+    all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))
+))]
 pub(crate) fn rgba_is_all_opaque(rgba: &[u8]) -> bool {
     rgba.chunks_exact(4).all(|px| px[3] == 255)
 }
 
 /// Whether every non-transparent pixel in an RGBA buffer is grayscale (`R == G == B`).
 #[inline]
-#[allow(dead_code)]
+#[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 pub(crate) fn rgba_is_grey(rgba: &[u8]) -> bool {
     rgba.chunks_exact(4)
         .all(|px| px[3] == 0 || (px[0] == px[1] && px[1] == px[2]))
 }
 
+/// Apply scene rounding in source precision, before any widening.
+#[cfg(any(
+    test,
+    all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))
+))]
+#[inline]
+pub(super) fn scene_samples<T: FloatPixel + crate::array_type::RoundSample>(
+    raw: &[u8],
+    round: Option<SceneRounding>,
+) -> impl Iterator<Item = T> {
+    (0..raw.len() / T::BYTES).map(move |i| {
+        let v = T::read_le(raw, i);
+        round.map_or(v, |r| r.apply_to(v))
+    })
+}
+
 /// Feed little-endian `f32` bytes into `fold`, vectorising optional scene-local rounding through
 /// `scratch` when no separate score planes are attached.
-#[allow(dead_code)]
+#[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 pub(crate) fn add_f32_le_bytes_to_fold(
     fold: &mut Fold<f32>,
     raw: &[u8],
@@ -940,45 +942,19 @@ pub(crate) fn add_f32_le_bytes_to_fold(
     scratch: &mut Vec<f32>,
 ) {
     match (score_vals, round) {
-        (Some(score), Some(r)) => {
-            fold.add_with_score_planes(
-                raw.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&c| r.apply_to(f32::from_le_bytes(c))),
-                score,
-                integer,
-            );
-        }
-        (Some(score), None) => {
-            fold.add_with_score_planes(
-                raw.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&c| f32::from_le_bytes(c)),
-                score,
-                integer,
-            );
-        }
-        (None, Some(r)) => {
+        (Some(score), _) => fold.add_with_score_planes(scene_samples(raw, round), score, integer),
+        (None, Some(_)) => {
             // A pass of its own vectorises; inside the fold's loop it cost about 4%.
             scratch.clear();
-            scratch.extend(
-                raw.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&c| r.apply_to(f32::from_le_bytes(c))),
-            );
+            scratch.extend(scene_samples::<f32>(raw, round));
             fold.add(scratch.iter().copied(), integer);
         }
-        (None, None) => {
-            fold.add_le_bytes(raw, integer);
-        }
+        (None, None) => fold.add_le_bytes(raw, integer),
     }
 }
 
 /// Feed little-endian `f64` bytes into `fold`, applying optional scene-local rounding.
-#[allow(dead_code)]
+#[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 pub(crate) fn add_f64_le_bytes_to_fold(
     fold: &mut Fold<f64>,
     raw: &[u8],
@@ -986,65 +962,36 @@ pub(crate) fn add_f64_le_bytes_to_fold(
     integer: bool,
     scratch: &mut Vec<f64>,
 ) {
-    match round {
-        Some(r) => {
-            scratch.clear();
-            scratch.extend(
-                raw.as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|&c| r.apply(f64::from_le_bytes(c))),
-            );
-            fold.add(scratch.iter().copied(), integer);
-        }
-        None => {
-            fold.add(
-                raw.as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|&c| f64::from_le_bytes(c)),
-                integer,
-            );
-        }
+    let values = scene_samples::<f64>(raw, round);
+    if round.is_some() {
+        scratch.clear();
+        scratch.extend(values);
+        fold.add(scratch.iter().copied(), integer);
+    } else {
+        fold.add(values, integer);
     }
 }
 
 /// Decode `expected_samples` little-endian `f64` (or widened `f32`) values, applying `round`.
-#[allow(dead_code)]
+#[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 pub(crate) fn decode_f64_or_f32_samples(
     bytes: &[u8],
     expected_samples: usize,
     round: Option<SceneRounding>,
 ) -> Option<Vec<f64>> {
-    if bytes.len() == expected_samples * 8 {
-        Some(
-            bytes
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|c| {
-                    let v = f64::from_le_bytes(*c);
-                    round.map_or(v, |r| r.apply(v))
-                })
-                .collect(),
-        )
-    } else if bytes.len() == expected_samples * 4 {
-        Some(
-            bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| {
-                    let v = f32::from_le_bytes(*c);
-                    f64::from(round.map_or(v, |r| r.apply_to(v)))
-                })
-                .collect(),
-        )
+    if expected_samples.checked_mul(8) == Some(bytes.len()) {
+        Some(scene_samples::<f64>(bytes, round).collect())
+    } else if expected_samples.checked_mul(4) == Some(bytes.len()) {
+        Some(scene_samples::<f32>(bytes, round).map(f64::from).collect())
     } else {
         None
     }
 }
 
+#[cfg(any(
+    test,
+    all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))
+))]
 fn push_f64_iter_to_fold(
     fold: &mut Fold<f64>,
     iter: impl Iterator<Item = f64>,
@@ -1060,7 +1007,10 @@ fn push_f64_iter_to_fold(
 
 /// Feed `expected_samples` little-endian `f64` (or widened `f32`) bytes into an `f64` [`Fold`],
 /// returning `fold.is_done()` (`false` if the buffer length did not match).
-#[allow(dead_code)]
+#[cfg(any(
+    test,
+    all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))
+))]
 pub(crate) fn feed_f64_or_widened_f32_to_fold(
     fold: &mut Fold<f64>,
     bytes: &[u8],
@@ -1069,23 +1019,12 @@ pub(crate) fn feed_f64_or_widened_f32_to_fold(
     score_vals: Option<&[f64]>,
     reads_whole: bool,
 ) -> bool {
-    if bytes.len() == expected_samples * 8 {
+    if expected_samples.checked_mul(8) == Some(bytes.len()) {
+        push_f64_iter_to_fold(fold, scene_samples(bytes, round), score_vals, reads_whole)
+    } else if expected_samples.checked_mul(4) == Some(bytes.len()) {
         push_f64_iter_to_fold(
             fold,
-            bytes.as_chunks::<8>().0.iter().map(|c| {
-                let v = f64::from_le_bytes(*c);
-                round.map_or(v, |r| r.apply(v))
-            }),
-            score_vals,
-            reads_whole,
-        )
-    } else if bytes.len() == expected_samples * 4 {
-        push_f64_iter_to_fold(
-            fold,
-            bytes.as_chunks::<4>().0.iter().map(|c| {
-                let v = f32::from_le_bytes(*c);
-                f64::from(round.map_or(v, |r| r.apply_to(v)))
-            }),
+            scene_samples::<f32>(bytes, round).map(f64::from),
             score_vals,
             reads_whole,
         )
@@ -1109,7 +1048,6 @@ pub(crate) struct MosaicFoldState {
 }
 
 #[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
-#[allow(dead_code)]
 impl MosaicFoldState {
     #[inline]
     pub(crate) fn new_f32() -> Self {
@@ -1214,8 +1152,8 @@ impl MosaicFoldState {
 /// Promote a single-band or RGB style to all physical data bands when a `by_last_band` selection is
 /// requested without explicit `bidx`, expression, or algorithm.
 #[inline]
-#[allow(dead_code)]
-pub(crate) fn promote_by_last_band_style(
+#[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
+pub(super) fn promote_by_last_band_style(
     style: &mut RenderStyle,
     method: Selection,
     bidx_empty: bool,
@@ -1227,12 +1165,7 @@ pub(crate) fn promote_by_last_band_style(
         && bidx_empty
         && !has_expr
         && !has_algorithm
-        && matches!(
-            style,
-            RenderStyle::SingleBand { .. }
-                | RenderStyle::Rgb { .. }
-                | RenderStyle::MultiBand { .. }
-        )
+        && style.direct_band_indices().is_some()
     {
         let bands_1based = match cogs {
             [cog] => crate::cog_reader::select_default_bands(cog.index.full_res(), None),
@@ -1243,7 +1176,7 @@ pub(crate) fn promote_by_last_band_style(
 }
 
 /// Resolve the `absent` nodata sentinel for a scene from an explicit override or a COG header.
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 #[inline]
 pub(crate) fn scene_absent_f64(nodata_override: Option<f64>, cog: &OpenedCog) -> f64 {
     nodata_override
@@ -1253,13 +1186,7 @@ pub(crate) fn scene_absent_f64(nodata_override: Option<f64>, cog: &OpenedCog) ->
 }
 
 /// Dtype imposed by a selection before the route's source-dtype fallback.
-#[cfg_attr(
-    any(
-        target_arch = "wasm32",
-        not(all(feature = "native-io", feature = "zonal"))
-    ),
-    allow(dead_code)
-)]
+#[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 pub(crate) fn selection_sample_type(method: Selection) -> Option<SampleType> {
     match method {
         Selection::Count => Some(SampleType::Uint8),
@@ -1269,15 +1196,9 @@ pub(crate) fn selection_sample_type(method: Selection) -> Option<SampleType> {
 }
 
 /// Resolve the typed `.npy` [`SampleType`] for `f64` mosaic outputs.
-#[cfg_attr(
-    any(
-        target_arch = "wasm32",
-        not(all(feature = "native-io", feature = "zonal"))
-    ),
-    allow(dead_code)
-)]
+#[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 #[inline]
-pub(crate) fn resolve_f64_npy_sample_type(
+pub(super) fn resolve_f64_npy_sample_type(
     method: Selection,
     scene_count: usize,
     force_float64: bool,
@@ -1294,34 +1215,9 @@ pub(crate) fn resolve_f64_npy_sample_type(
     }
 }
 
-/// Encode an `f64` CHW buffer as either `OutputFormat::NpyF64` (typed) or raw `f64` LE bytes.
+/// Encode an `f64` CHW buffer as typed NPY with optional continuous alpha or raw LE bytes.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_f64_raw_or_npy(
-    values: &[f64],
-    bands: usize,
-    width: usize,
-    height: usize,
-    fmt: OutputFormat,
-    kind: SampleType,
-    absent_fill: Option<f64>,
-    return_mask: bool,
-) -> Bytes {
-    encode_f64_raw_or_npy_with_alpha(
-        values,
-        bands,
-        width,
-        height,
-        fmt,
-        kind,
-        absent_fill,
-        None,
-        return_mask,
-    )
-}
-
-/// Like [`encode_f64_raw_or_npy`], optionally carrying a continuous `0.0..=255.0` alpha plane.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_f64_raw_or_npy_with_alpha(
+pub(super) fn encode_f64_raw_or_npy_with_alpha(
     values: &[f64],
     bands: usize,
     width: usize,
@@ -1351,8 +1247,11 @@ pub(crate) fn encode_f64_raw_or_npy_with_alpha(
 
 /// Encode an `f32` CHW buffer as either `OutputFormat::Npy` or raw `f32` LE bytes,
 /// optionally carrying a continuous `0.0..=255.0` alpha plane when `fmt == OutputFormat::Npy`.
-#[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
-pub(crate) fn encode_f32_raw_or_npy(
+#[cfg(any(
+    test,
+    all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))
+))]
+pub(super) fn encode_f32_raw_or_npy(
     values: &[f32],
     bands: usize,
     width: u32,
@@ -1377,9 +1276,8 @@ pub(crate) fn encode_f32_raw_or_npy(
 }
 
 /// Encode an RGBA buffer using the GPU backend when available, falling back to CPU encoding.
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-#[allow(dead_code)]
-pub(crate) fn encode_rgba_with_gpu_fallback<S: CogBlockStore>(
+#[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
+pub(super) fn encode_rgba_with_gpu_fallback<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     width: usize,
     height: usize,

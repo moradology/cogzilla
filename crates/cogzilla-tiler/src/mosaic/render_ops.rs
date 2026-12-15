@@ -23,9 +23,8 @@ use crate::geo::web_mercator_buffered_3857_bbox;
 use crate::mosaic::engine::{MAX_MOSAIC_SCENES_PER_TILE, is_skippable_scene_error, on_one_grid};
 use crate::mosaic::fold::{
     FirstCanvas, FoldStep, MosaicFoldState, OpenFold, SceneErrorTracker, encode_f32_raw_or_npy,
-    encode_f64_raw_or_npy, encode_f64_raw_or_npy_with_alpha, encode_rgba_with_gpu_fallback,
-    promote_by_last_band_style, resolve_f64_npy_sample_type, scene_absent_f64,
-    style_is_full_identity_bands,
+    encode_f64_raw_or_npy_with_alpha, encode_rgba_with_gpu_fallback, promote_by_last_band_style,
+    resolve_f64_npy_sample_type, scene_absent_f64, scene_samples, style_is_full_identity_bands,
 };
 use crate::mosaic::loader::OrderedLoads;
 pub use crate::mosaic::loader::headers::MosaicHeaders;
@@ -321,12 +320,9 @@ where
         MAX_MEDIAN_BUFFER_BYTES,
         limit_hint,
     )?;
-    let read = |bytes: &'a [u8]| (0..bytes.len() / T::BYTES).map(move |i| T::read_le(bytes, i));
-    let score_vals: Option<Vec<T>> = score_pair.map(|(sr, _)| match score_round {
-        Some(r) => read(sr).map(move |v| r.apply_to(v)).collect(),
-        None => read(sr).collect(),
-    });
-    let vals = read(raw).map(move |v| round.map_or(v, |r| r.apply_to(v)));
+    let score_vals: Option<Vec<T>> =
+        score_pair.map(|(sr, _)| scene_samples(sr, score_round).collect());
+    let vals = scene_samples(raw, round);
     *step = Some(match score_vals.as_deref() {
         _ if method.by_last_band() => open.push_last_band_scene(
             vals,
@@ -1122,7 +1118,7 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
         let kind = opts.output_dtype.unwrap_or_else(|| {
             resolve_f64_npy_sample_type(method, scenes.len(), opts.unscale, widest_sample_type)
         });
-        encode_f64_raw_or_npy(
+        encode_f64_raw_or_npy_with_alpha(
             vals,
             bands,
             out_dim as usize,
@@ -1130,6 +1126,7 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
             treq.format,
             kind,
             crate::output::select::npy_absent_fill(opts.unscale, opts.return_mask, opts.nodata),
+            None,
             opts.return_mask,
         )
     };

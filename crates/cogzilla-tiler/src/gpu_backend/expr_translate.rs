@@ -94,15 +94,11 @@ impl GpuBackend {
         active: usize,
     ) -> Option<(CoalescedJob, GpuPixelOutput, usize, usize)> {
         self.require(GpuEligibility::expression(instrs, srcs))?;
-        let eligible = self.resolve_eligible(
-            GpuRequirements {
-                resample: Some((out.style.resample, &coords, true)),
-                bands: Some(srcs.len()),
-                ..Default::default()
-            }
-            .check(),
-        )?;
-        let gpu_mode = eligible.mode?;
+        let gpu_mode = self.resolve_eligible(GpuEligibility::resample_widened(
+            out.style.resample,
+            &coords,
+        ))?;
+        self.resolve_eligible(GpuEligibility::bands(srcs.len()))?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             return None;
@@ -219,15 +215,9 @@ impl GpuBackend {
         resample: ResampleMode,
     ) -> Option<Bytes> {
         self.require(GpuEligibility::expression(instrs, srcs))?;
-        let eligible = self.resolve_eligible(
-            GpuRequirements {
-                resample: Some((resample, &coords, true)),
-                bands: Some(srcs.len()),
-                ..Default::default()
-            }
-            .check(),
-        )?;
-        let gpu_mode = eligible.mode?;
+        let gpu_mode =
+            self.resolve_eligible(GpuEligibility::resample_widened(resample, &coords))?;
+        self.resolve_eligible(GpuEligibility::bands(srcs.len()))?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             return None;

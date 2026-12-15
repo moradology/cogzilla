@@ -112,8 +112,6 @@ impl StagePlan {
 
         for codec in codecs {
             let decoded_size = (!variable_size).then_some(cur_bytes.saturating_add(checksum_bytes));
-            let logical_dtype = cur_dtype;
-            let logical_endian = cur_endian;
             let mut wire_dtype = cur_dtype;
             let mut wire_endian = cur_endian;
 
@@ -172,14 +170,12 @@ impl StagePlan {
                     StageOp::BitRound
                 }
                 "quantize" => {
-                    let (wd, we) = scientific::parse_quantize_config(
+                    (wire_dtype, wire_endian) = scientific::parse_quantize_config(
                         &codec.configuration,
                         cur_dtype,
                         cur_endian,
                         chunk_key,
                     )?;
-                    wire_dtype = wd;
-                    wire_endian = we;
                     StageOp::Quantize
                 }
                 "fixedscaleoffset" => {
@@ -197,24 +193,20 @@ impl StagePlan {
                     }
                 }
                 "delta" => {
-                    let (wd, we) = scientific::parse_delta_config(
+                    (wire_dtype, wire_endian) = scientific::parse_delta_config(
                         &codec.configuration,
                         cur_dtype,
                         cur_endian,
                         chunk_key,
                     )?;
-                    wire_dtype = wd;
-                    wire_endian = we;
                     StageOp::Delta
                 }
                 "astype" => {
-                    let (wd, we) = scientific::parse_astype_config(
+                    (wire_dtype, wire_endian) = scientific::parse_astype_config(
                         &codec.configuration,
                         cur_dtype,
                         chunk_key,
                     )?;
-                    wire_dtype = wd;
-                    wire_endian = we;
                     StageOp::AsType
                 }
                 "pcodec" => {
@@ -234,8 +226,8 @@ impl StagePlan {
                 shape: cur_shape.clone(),
                 itemsize,
                 op,
-                logical_dtype,
-                logical_endian,
+                logical_dtype: cur_dtype,
+                logical_endian: cur_endian,
                 wire_dtype,
                 endian: wire_endian,
                 wire_bytes,

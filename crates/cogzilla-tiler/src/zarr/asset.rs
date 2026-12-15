@@ -269,6 +269,24 @@ pub struct ZarrAssetOpenOpts<'a> {
     pub require_pinned: bool,
 }
 
+/// An explicit variable wins, then a sole data variable, then a unique cube hint.
+pub(super) fn effective_variable(
+    group: &cogzilla_zarr::GroupView<'_>,
+    variable: Option<&str>,
+    hints: Option<&[String]>,
+) -> Option<String> {
+    if let Some(name) = variable {
+        return Some(name.to_owned());
+    }
+    let mut vars = group.data_variables();
+    if vars.len() == 1 {
+        return vars.pop();
+    }
+    let mut matching = hints?.iter().filter(|v| vars.contains(v));
+    let first = matching.next()?;
+    matching.next().is_none().then(|| first.clone())
+}
+
 /// Open a Zarr asset via [`ZarrCaches`] (caching hierarchy, virtual manifest, and `ZarrGeo` BVH).
 pub async fn open_zarr_asset<S: ByteStore>(
     store: &S,
@@ -301,28 +319,7 @@ pub async fn open_zarr_asset<S: ByteStore>(
         .map_err(zarr_err_to_tiler_err)?;
     let group = hierarchy.group(group_hint).map_err(zarr_err_to_tiler_err)?;
 
-    let effective_var = match variable_hint {
-        Some(v) => Some(v.to_string()),
-        None => {
-            let group_vars = group.data_variables();
-            if group_vars.len() == 1 {
-                Some(group_vars[0].clone())
-            } else if let Some(hint_list) = cube_vars_hint {
-                let matching: Vec<&String> = hint_list
-                    .iter()
-                    .filter(|v| group_vars.contains(v))
-                    .collect();
-                if matching.len() == 1 {
-                    Some(matching[0].clone())
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        }
-    };
-
+    let effective_var = effective_variable(&group, variable_hint, cube_vars_hint);
     let sel_var = select_variable(&hierarchy, group_hint, effective_var.as_deref())
         .map_err(zarr_err_to_tiler_err)?;
     let geo_params = super::cache::ZarrGeoResolveParams {

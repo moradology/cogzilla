@@ -1,33 +1,40 @@
 //! Native MosaicJSON / `SceneCatalog` / GeoParquet resolution, antimeridian-aware scene queries,
 //! catalog registration, and mosaic point querying.
 
+#[cfg(feature = "zonal")]
 use cogzilla_zonal::PolygonMaskCrsExt;
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use cogzilla_catalog::MosaicJsonCatalog;
-use cogzilla_catalog::catalog::{
-    CatalogQuery, CatalogScene, SceneCatalog, load_catalog_json_str_for_uri,
-};
+#[cfg(feature = "parquet")]
+use cogzilla_catalog::catalog::load_catalog_json_str_for_uri;
+use cogzilla_catalog::catalog::{CatalogQuery, CatalogScene, SceneCatalog};
 use cogzilla_catalog::coverage::SampleGrid;
 #[cfg(feature = "parquet")]
 use cogzilla_catalog::geoparquet::{
     GeoparquetCatalog, GeoparquetOptions, is_geoparquet_catalog_uri,
 };
+#[cfg(feature = "parquet")]
 use cogzilla_io::{ByteStore, IoError};
 use cogzilla_proj::lonlat_deg_to_mercator;
 use serde_json::{Value, json};
 
+#[cfg(any(feature = "parquet", feature = "zonal"))]
 use crate::block_store::CogBlockStore;
+#[cfg(feature = "zonal")]
 use crate::cog::TilerContext;
 use crate::error::TilerError;
 #[cfg(feature = "zonal")]
 use crate::mosaic::render_ops::open_scene_cogs;
+#[cfg(feature = "zonal")]
 use crate::ortho::OrthoOptions;
+#[cfg(feature = "zonal")]
 use crate::stac::server_helpers::apply_point_filters;
 #[cfg(feature = "zonal")]
 use crate::stac::server_ops::query_cog_point_json;
 
+#[cfg(feature = "parquet")]
 const MAX_CATALOG_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Unified resolved mosaic backend: either a MosaicJSON document or any [`SceneCatalog`].

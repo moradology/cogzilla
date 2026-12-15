@@ -93,15 +93,8 @@ impl GpuBackend {
                 }
             }
             DemInput::Expr(expr) => {
-                let eligible = self.resolve_eligible(
-                    GpuRequirements {
-                        bands: Some(expr.srcs.len()),
-                        expr: Some(expr.prog),
-                        ..Default::default()
-                    }
-                    .check(),
-                )?;
-                let instrs = eligible.instrs?;
+                self.resolve_eligible(GpuEligibility::bands(expr.srcs.len()))?;
+                let instrs = self.resolve_eligible(GpuEligibility::expr(expr.prog))?;
                 self.require(GpuEligibility::expression(&instrs, expr.srcs))?;
                 let (slab, base_col, base_row) =
                     self.gate_and_resolve_multiband(expr.cache_key, expr.srcs, gate)?;

@@ -122,10 +122,6 @@ pub fn max_decoded_bytes_per_sample(meta: &ArrayMeta) -> Result<usize, ZarrError
     Ok(StagePlan::for_array(meta, "")?.max_itemsize)
 }
 
-fn parse_bytes_endian(cfg: &Value, require_endian: bool) -> Result<Endianness, ZarrError> {
-    crate::parse_bytes_codec_endian(cfg, require_endian, "codecs[].configuration.endian")
-}
-
 fn decompress_bytes_stage(
     compressor: Compressor,
     buf: &[u8],
@@ -538,7 +534,11 @@ pub fn decode_string_chunk(
             }
             "bytes" => {
                 if let (Some((_, swap_unit, _)), Some(exp)) = (fixed_spec, fixed_expected) {
-                    let endian = parse_bytes_endian(&codec.configuration, swap_unit > 1)?;
+                    let endian = crate::parse_bytes_codec_endian(
+                        &codec.configuration,
+                        swap_unit > 1,
+                        "codecs[].configuration.endian",
+                    )?;
                     ensure_exact_len(&buf, exp, "bytes", chunk_key)?;
                     convert_endian_to_native(&mut buf, swap_unit, endian);
                     order = BufferOrder::Native;

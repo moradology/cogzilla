@@ -458,16 +458,12 @@ enum RefreshState {
     },
 }
 
-struct FailureState {
-    last_error: Option<CredentialError>,
-}
-
 struct ExpiringCacheState<T> {
     /// Last known credential and its hard expiry. Never discarded by an early refresh failure
     /// while still before `hard_expiry` (#2953).
     current_value: Option<CachedValue<T>>,
     refresh_state: RefreshState,
-    failure_state: Option<FailureState>,
+    last_error: Option<CredentialError>,
 }
 
 impl<T> Default for ExpiringCacheState<T> {
@@ -475,7 +471,7 @@ impl<T> Default for ExpiringCacheState<T> {
         Self {
             current_value: None,
             refresh_state: RefreshState::Idle,
-            failure_state: None,
+            last_error: None,
         }
     }
 }
@@ -523,9 +519,7 @@ impl<T: Clone, C: CacheClock> SingleflightExpiringCache<T, C> {
         {
             return None;
         }
-        lock.failure_state
-            .as_ref()
-            .and_then(|f| f.last_error.clone())
+        lock.last_error.clone()
     }
 
     #[cfg(test)]
@@ -537,7 +531,7 @@ impl<T: Clone, C: CacheClock> SingleflightExpiringCache<T, C> {
         let mut lock = self.state.lock();
         lock.current_value = None;
         lock.refresh_state = RefreshState::UnavailableBackoff { retry_after };
-        lock.failure_state = Some(FailureState { last_error });
+        lock.last_error = last_error;
     }
 
     fn check_cached(
@@ -562,11 +556,7 @@ impl<T: Clone, C: CacheClock> SingleflightExpiringCache<T, C> {
         if let RefreshState::UnavailableBackoff { retry_after } = lock.refresh_state
             && now < retry_after
         {
-            let err = lock
-                .failure_state
-                .as_ref()
-                .and_then(|f| f.last_error.clone());
-            return Some(Err(err));
+            return Some(Err(lock.last_error.clone()));
         }
         None
     }
@@ -624,7 +614,7 @@ impl<T: Clone, C: CacheClock> SingleflightExpiringCache<T, C> {
         let now = self.clock.now();
         reset_guard.armed = false;
 
-        match result {
+        let last_error = match result {
             Ok(Some(val)) => {
                 let exp = hard_expiry(&val);
                 if exp.is_none_or(|e| now < e) {
@@ -633,70 +623,29 @@ impl<T: Clone, C: CacheClock> SingleflightExpiringCache<T, C> {
                         hard_expiry: exp,
                     });
                     lock.refresh_state = RefreshState::Idle;
-                    lock.failure_state = None;
+                    lock.last_error = None;
                     return Ok(val);
                 }
-                // Fetched credential is already expired at `now`: never overwrite a still-usable
-                // cached credential with an expired one.
-                lock.failure_state = Some(FailureState { last_error: None });
-                if let Some(existing) = lock
-                    .current_value
-                    .as_ref()
-                    .filter(|cv| cv.is_usable_at(now))
-                    .map(|cv| cv.value.clone())
-                {
-                    lock.refresh_state = RefreshState::EarlyRefreshBackoff {
-                        retry_after: now + CREDENTIAL_UNAVAILABLE_BACKOFF,
-                    };
-                    return Ok(existing);
-                }
-                lock.current_value = None;
-                lock.refresh_state = RefreshState::UnavailableBackoff {
-                    retry_after: now + CREDENTIAL_UNAVAILABLE_BACKOFF,
-                };
-                Err(None)
+                // Treat an already expired credential like a missing one.
+                None
             }
-            Ok(None) => {
-                lock.failure_state = Some(FailureState { last_error: None });
-                if let Some(val) = lock
-                    .current_value
-                    .as_ref()
-                    .filter(|cv| cv.is_usable_at(now))
-                    .map(|cv| cv.value.clone())
-                {
-                    lock.refresh_state = RefreshState::EarlyRefreshBackoff {
-                        retry_after: now + CREDENTIAL_UNAVAILABLE_BACKOFF,
-                    };
-                    return Ok(val);
-                }
-                lock.current_value = None;
-                lock.refresh_state = RefreshState::UnavailableBackoff {
-                    retry_after: now + CREDENTIAL_UNAVAILABLE_BACKOFF,
-                };
-                Err(None)
-            }
-            Err(err) => {
-                lock.failure_state = Some(FailureState {
-                    last_error: Some(err.clone()),
-                });
-                if let Some(val) = lock
-                    .current_value
-                    .as_ref()
-                    .filter(|cv| cv.is_usable_at(now))
-                    .map(|cv| cv.value.clone())
-                {
-                    lock.refresh_state = RefreshState::EarlyRefreshBackoff {
-                        retry_after: now + CREDENTIAL_UNAVAILABLE_BACKOFF,
-                    };
-                    return Ok(val);
-                }
-                lock.current_value = None;
-                lock.refresh_state = RefreshState::UnavailableBackoff {
-                    retry_after: now + CREDENTIAL_UNAVAILABLE_BACKOFF,
-                };
-                Err(Some(err))
-            }
+            Ok(None) => None,
+            Err(err) => Some(err),
+        };
+        lock.last_error = last_error.clone();
+        let retry_after = now + CREDENTIAL_UNAVAILABLE_BACKOFF;
+        if let Some(cv) = lock
+            .current_value
+            .as_ref()
+            .filter(|cv| cv.is_usable_at(now))
+        {
+            let existing = cv.value.clone();
+            lock.refresh_state = RefreshState::EarlyRefreshBackoff { retry_after };
+            return Ok(existing);
         }
+        lock.current_value = None;
+        lock.refresh_state = RefreshState::UnavailableBackoff { retry_after };
+        Err(last_error)
     }
 }
 

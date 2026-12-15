@@ -93,7 +93,7 @@ impl<K: Eq + Hash + Clone> EpochGate<K> {
             .publish_lock
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        let epoch = self.epoch.load(Ordering::Acquire);
+        let epoch = self.epoch();
         (epoch, self.inflight.enroll(key))
     }
 
@@ -119,7 +119,7 @@ impl<K: Eq + Hash + Clone> EpochGate<K> {
             .publish_lock
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        (self.epoch.load(Ordering::Acquire) == expected).then(publish)
+        (self.epoch() == expected).then(publish)
     }
 
     /// Like [`publish_if`](Self::publish_if) but excludes concurrent publishers too (write
@@ -129,7 +129,7 @@ impl<K: Eq + Hash + Clone> EpochGate<K> {
             .publish_lock
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        (self.epoch.load(Ordering::Acquire) == expected).then(publish)
+        (self.epoch() == expected).then(publish)
     }
 
     /// Bumps the epoch, runs `wipe` (which must empty the owner's maps), and detaches all
@@ -145,20 +145,12 @@ impl<K: Eq + Hash + Clone> EpochGate<K> {
     }
 }
 
+#[derive(Default)]
 struct SourceEpochCell {
     /// Minimum fetch epoch allowed to publish for this source after an explicit invalidation.
     invalidated_epoch: AtomicU64,
     /// Highest fetch epoch that has observed or published a generation for this source.
     published_epoch: AtomicU64,
-}
-
-impl SourceEpochCell {
-    fn new() -> Self {
-        Self {
-            invalidated_epoch: AtomicU64::new(0),
-            published_epoch: AtomicU64::new(0),
-        }
-    }
 }
 
 static NEXT_SOURCE_GATE_ID: AtomicU64 = AtomicU64::new(1);
@@ -256,7 +248,7 @@ impl<K: Eq + Hash + Clone> SourceEpochGate<K> {
                 self.sources.retain(|_, weak| weak.strong_count() > 0);
                 self.prune_at = self.sources.len().saturating_mul(2).max(64);
             }
-            let created = Arc::new(SourceEpochCell::new());
+            let created = Arc::<SourceEpochCell>::default();
             self.sources.insert(key.clone(), Arc::downgrade(&created));
             created
         };
