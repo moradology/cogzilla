@@ -51,6 +51,19 @@ pub(super) fn lookup_tms_or_404(tms: &str) -> Result<&'static cogzilla_tiler::Tm
         .ok_or_else(|| TilerError::NotFound(format!("unknown TileMatrixSet '{tms}'")))
 }
 
+pub(super) fn map_viewer(
+    prefix: &str,
+    family: &str,
+    tms: &str,
+    query: &str,
+) -> Result<(Bytes, &'static str), TilerError> {
+    lookup_tms_or_404(tms)?;
+    let suffix = crate::api::representation::query_suffix(query);
+    let html =
+        crate::stats::build_map_html(&format!("{prefix}/{family}/{tms}/tilejson.json{suffix}"));
+    Ok((Bytes::from(html), "text/html; charset=utf-8"))
+}
+
 pub(super) fn ogc_tilesets_list_resp(
     host: &str,
     forwarded_prefix: &str,
@@ -91,7 +104,6 @@ pub(super) fn ogc_tileset_resp(
     (Bytes::from(doc.to_string()), "application/json")
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn build_wmts_params<'a>(
     host: &'a str,
     family: &'a str,
@@ -99,8 +111,6 @@ pub(super) fn build_wmts_params<'a>(
     bounds: [f64; 4],
     pq: &'a ParsedQuery,
     tile_format: &'a str,
-    tile_scale: u32,
-    tile_query: &'a str,
     capabilities_query: &'a str,
 ) -> crate::stats::WmtsParams<'a> {
     crate::stats::WmtsParams {
@@ -109,8 +119,8 @@ pub(super) fn build_wmts_params<'a>(
         title,
         bounds,
         tile_format,
-        tile_scale,
-        tile_query,
+        tile_scale: pq.tile_scale.unwrap_or(1),
+        tile_query: capabilities_query,
         capabilities_query,
         use_epsg: pq.use_epsg,
         layer_identifier: None,

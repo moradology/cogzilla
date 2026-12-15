@@ -19,9 +19,9 @@ use crate::http::ogc::{
     lookup_tms_or_404, ogc_tileset_resp, ogc_tilesets_list_resp, strip_null_object_fields,
 };
 use crate::http::parsing::{
-    apply_info_bounds_crs, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4,
-    parse_point_coord, parse_pq_ext_format, parse_u8_like, parse_u32_like, parse_y_scale_ext,
-    resolve_input_bbox, resolve_zoom_range,
+    apply_info_bounds_crs, apply_tilejson_overrides, parse_bbox4, parse_point_coord,
+    parse_pq_ext_format, parse_u8_like, parse_u32_like, parse_y_scale_ext, resolve_input_bbox,
+    resolve_zoom_range,
 };
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{
@@ -33,7 +33,7 @@ use crate::http::responses::{
     to_http_response, to_http_response_cached,
 };
 use crate::http::stac::helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
-use crate::stats::{PolygonMask, build_map_html, build_wmts_capabilities_multi};
+use crate::stats::{PolygonMask, build_wmts_capabilities_multi};
 use bytes::Bytes;
 use cogzilla_tiler::TileCoord;
 use cogzilla_tiler::TilerError;
@@ -650,12 +650,7 @@ pub(super) async fn handle_mosaic_get(
             {
                 return Err(TilerError::NotFound(format!("mosaic catalog '{name}'")));
             }
-            Ok((
-                Bytes::from(build_map_html(&format!(
-                    "{forwarded_prefix}/{prefix}/{tms}/tilejson.json?{raw_query}"
-                ))),
-                "text/html; charset=utf-8",
-            ))
+            crate::http::ogc::map_viewer(forwarded_prefix, &prefix, tms, raw_query)
         }
         ["info"] => {
             let (mosaic, _, output_dtype) = endpoint.resolve_with_source_id(engine).await?;
@@ -870,10 +865,11 @@ pub(super) async fn handle_mosaic_get(
                 info.bounds_wgs84,
                 resolve_zoom_range(info.minzoom, info.maxzoom, pq.minzoom, pq.maxzoom),
             );
-            let (fmt, scale, tile_q, title) = (
-                pq.tile_format.as_deref().unwrap_or("png"),
+            let (fmt, scale, title) = (
+                pq.tile_format
+                    .as_deref()
+                    .unwrap_or(crate::api::representation::PNG.ext),
                 pq.tile_scale.unwrap_or(1),
-                filter_tile_template_query(raw_query),
                 endpoint.wmts_title(),
             );
             let xml = if let Some(tms) = explicit_tms {
@@ -888,7 +884,7 @@ pub(super) async fn handle_mosaic_get(
                         maxzoom: Some(maxz),
                         tile_format: fmt,
                         tile_scale: scale,
-                        tile_query: &tile_q,
+                        tile_query: raw_query,
                         capabilities_query: raw_query,
                         use_epsg: pq.use_epsg,
                     },
@@ -901,9 +897,7 @@ pub(super) async fn handle_mosaic_get(
                 build_wmts_capabilities_multi(
                     &entries,
                     None,
-                    &build_wmts_params(
-                        host, &prefix, title, bounds, pq, fmt, scale, &tile_q, raw_query,
-                    ),
+                    &build_wmts_params(host, &prefix, title, bounds, pq, fmt, raw_query),
                 )
             };
             Ok((Bytes::from(xml), "application/xml"))

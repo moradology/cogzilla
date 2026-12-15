@@ -1,3 +1,4 @@
+use super::finalize::{self, append_vary_accept_encoding};
 use crate::engine::TileEngine;
 use crate::http::dispatch::handle_request_inner;
 use crate::http::html;
@@ -130,11 +131,14 @@ fn finish_unencoded(
     identity_allowed
 }
 
-fn not_acceptable_encoding_resp() -> Resp {
+fn not_acceptable_encoding_resp(previous: &hyper::HeaderMap) -> Resp {
     let mut r = crate::http::responses::json_error_resp(
         StatusCode::NOT_ACCEPTABLE,
         "no acceptable content-encoding (supported: br, gzip, identity)",
     );
+    for value in previous.get_all(hyper::header::VARY) {
+        r.headers_mut().append(hyper::header::VARY, value.clone());
+    }
     append_vary_accept_encoding(r.headers_mut());
     r
 }
@@ -145,7 +149,8 @@ const COMPRESSIBLE_TYPES: &[&str] = &[
     "application/vnd.mapbox-vector-tile",
     "application/xml",
     "application/vnd.oai.openapi+json",
-    "application/x-binary",
+    crate::api::representation::NPY.media_type,
+    crate::api::representation::NPY_ALIAS,
     "application/octet-stream",
     "image/tiff",
     "image/svg+xml",
@@ -288,24 +293,6 @@ fn resolve_request_id(headers: &hyper::HeaderMap) -> HeaderValue {
         .unwrap_or_else(|_| HeaderValue::from_static("00000000-000000000000"))
 }
 
-pub(in crate::http) fn append_vary_accept_encoding(headers: &mut hyper::HeaderMap) {
-    if let Some(existing) = headers
-        .get(hyper::header::VARY)
-        .and_then(|v| v.to_str().ok())
-    {
-        if !existing.to_ascii_lowercase().contains("accept-encoding")
-            && let Ok(hv) = HeaderValue::from_str(&format!("{existing}, Accept-Encoding"))
-        {
-            headers.insert(hyper::header::VARY, hv);
-        }
-    } else {
-        headers.insert(
-            hyper::header::VARY,
-            HeaderValue::from_static("Accept-Encoding"),
-        );
-    }
-}
-
 fn log_request(req_id: &HeaderValue, method: &Method, path: &str, status: StatusCode, dur_ms: f64) {
     if status.is_server_error() {
         tracing::warn!(
@@ -401,6 +388,7 @@ where
                         "X-Request-Id, X-Cogzilla-Aimd-Limit, X-Cogzilla-Aimd-Class, Retry-After",
                     ),
                 );
+                finalize::headers(&mut resp, t0.elapsed().as_secs_f64() * 1000.0, is_post);
                 engine.http_telemetry.observe_handler(
                     workload_class,
                     crate::engine::HttpOutcome::AimdRejected,
@@ -423,10 +411,8 @@ where
     let offers_page =
         !engine.disable_html_ui() && is_get_or_head && html::offers_html(req.uri().path());
     let as_page = if offers_page {
-        let accept_hdr = req
-            .headers()
-            .get(hyper::header::ACCEPT)
-            .and_then(|v| v.to_str().ok());
+        let accept = super::accept::joined_accept(req.headers());
+        let accept_hdr = accept.as_deref();
         let raw_q = req.uri().query().unwrap_or("");
         let colormap_prefers_image = {
             let mut parts = req
@@ -460,46 +446,43 @@ where
                 .collect()
         })
     });
-    let mut resp =
-        if preferred_enc == PreferredEncoding::NotAcceptable && req_method != Method::OPTIONS {
-            not_acceptable_encoding_resp()
-        } else {
-            let mut r = match upstream_wait.clone() {
+    let mut resp = {
+        let mut r = match upstream_wait.clone() {
+            Some(t) => {
+                Box::pin(cogzilla_tiler::scope_upstream_wait(
+                    t,
+                    handle_request_inner(&engine, req, is_head),
+                ))
+                .await?
+            }
+            None => Box::pin(handle_request_inner(&engine, req, is_head)).await?,
+        };
+        if r.headers_mut().remove("x-cogzilla-retry").is_some()
+            && let Some(saved_headers) = retry_headers
+        {
+            engine.sync_tile_cache_epoch();
+            let mut retry_req = Request::new(Full::new(Bytes::new()));
+            *retry_req.method_mut() = req_method.clone();
+            *retry_req.uri_mut() = req_uri.clone();
+            for (name, vals) in RETRY_HEADER_NAMES.into_iter().zip(saved_headers) {
+                for v in vals {
+                    retry_req.headers_mut().append(&name, v);
+                }
+            }
+            r = match upstream_wait {
                 Some(t) => {
                     Box::pin(cogzilla_tiler::scope_upstream_wait(
                         t,
-                        handle_request_inner(&engine, req, is_head),
+                        handle_request_inner(&engine, retry_req, is_head),
                     ))
                     .await?
                 }
-                None => Box::pin(handle_request_inner(&engine, req, is_head)).await?,
+                None => Box::pin(handle_request_inner(&engine, retry_req, is_head)).await?,
             };
-            if r.headers_mut().remove("x-cogzilla-retry").is_some()
-                && let Some(saved_headers) = retry_headers
-            {
-                engine.sync_tile_cache_epoch();
-                let mut retry_req = Request::new(Full::new(Bytes::new()));
-                *retry_req.method_mut() = req_method.clone();
-                *retry_req.uri_mut() = req_uri.clone();
-                for (name, vals) in RETRY_HEADER_NAMES.into_iter().zip(saved_headers) {
-                    for v in vals {
-                        retry_req.headers_mut().append(&name, v);
-                    }
-                }
-                r = match upstream_wait {
-                    Some(t) => {
-                        Box::pin(cogzilla_tiler::scope_upstream_wait(
-                            t,
-                            handle_request_inner(&engine, retry_req, is_head),
-                        ))
-                        .await?
-                    }
-                    None => Box::pin(handle_request_inner(&engine, retry_req, is_head)).await?,
-                };
-                r.headers_mut().remove("x-cogzilla-retry");
-            }
-            r
-        };
+            r.headers_mut().remove("x-cogzilla-retry");
+        }
+        r
+    };
     if let Some((path, query)) = as_page
         && resp.body().is_full()
         && resp.status() == StatusCode::OK
@@ -533,7 +516,7 @@ where
         };
     }
     if offers_page && (resp.status().is_success() || resp.status() == StatusCode::NOT_MODIFIED) {
-        html::append_vary_accept(resp.headers_mut());
+        finalize::append_vary_accept(resp.headers_mut());
     }
     let ct_str = resp
         .headers()
@@ -555,8 +538,10 @@ where
                 || media.eq_ignore_ascii_case("application/xml")
                 || media.eq_ignore_ascii_case("image/svg+xml")
         });
-        if preferred_enc != PreferredEncoding::None
-            && resp.body().is_full()
+        if matches!(
+            preferred_enc,
+            PreferredEncoding::Brotli | PreferredEncoding::Gzip
+        ) && resp.body().is_full()
             && !resp.headers().contains_key(hyper::header::CONTENT_ENCODING)
         {
             let (mut parts, body) = resp.into_parts();
@@ -569,7 +554,10 @@ where
                 is_tiff && cogzilla_tiler::geotiff::is_geotiff_compressed(&raw);
             let max_comp = max_compress_body_bytes();
             let within_comp_cap = is_text_like || max_comp == 0 || raw.len() <= max_comp;
-            let compressed = if !already_compressed_tiff && raw.len() >= 500 && within_comp_cap {
+            let compressed = if !already_compressed_tiff
+                && (raw.len() >= 500 || !identity_allowed)
+                && within_comp_cap
+            {
                 // Nonblocking bulkhead for >= 1 MiB bodies so large-body compression never
                 // saturates `heavy_cpu_sem` or piles up duplicate multi-megabyte buffers.
                 let large_comp_permit = if raw.len() >= LARGE_COMPRESS_THRESHOLD {
@@ -629,7 +617,9 @@ where
             } else {
                 None
             };
-            if let Some((enc_bytes, enc_name)) = compressed.filter(|(b, _)| b.len() < raw.len()) {
+            if let Some((enc_bytes, enc_name)) =
+                compressed.filter(|(b, _)| !identity_allowed || b.len() < raw.len())
+            {
                 append_vary_accept_encoding(&mut parts.headers);
                 parts.headers.insert(
                     hyper::header::CONTENT_ENCODING,
@@ -646,7 +636,7 @@ where
             ) {
                 resp = Response::from_parts(parts, RespBody::Full(Full::new(raw)));
             } else {
-                resp = not_acceptable_encoding_resp();
+                resp = not_acceptable_encoding_resp(&parts.headers);
             }
         } else {
             let already_encoded = resp.headers().contains_key(hyper::header::CONTENT_ENCODING);
@@ -655,7 +645,7 @@ where
                 identity_allowed || already_encoded,
                 false,
             ) {
-                resp = not_acceptable_encoding_resp();
+                resp = not_acceptable_encoding_resp(resp.headers());
             }
         }
     } else if !identity_allowed
@@ -667,7 +657,7 @@ where
         && req_method != Method::OPTIONS
         && !resp.headers().contains_key(hyper::header::CONTENT_ENCODING)
     {
-        resp = not_acceptable_encoding_resp();
+        resp = not_acceptable_encoding_resp(resp.headers());
     }
 
     if let Some(permit) = aimd_permit.as_mut()
@@ -688,35 +678,6 @@ where
             permit.ignore_rtt();
         }
         sb.attach_permit(permit.into_owned(Arc::clone(&engine)));
-    }
-    let dur_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    {
-        let mut st_buf = [0u8; 40];
-        let mut cur = std::io::Cursor::new(&mut st_buf[..]);
-        if std::io::Write::write_fmt(&mut cur, format_args!("total;dur={dur_ms:.2}")).is_ok() {
-            let n = cur.position() as usize;
-            if let Ok(hv) = HeaderValue::from_bytes(&st_buf[..n]) {
-                resp.headers_mut()
-                    .insert(HeaderName::from_static("server-timing"), hv);
-            }
-        }
-    }
-    log_request(&req_id, &req_method, req_uri.path(), resp.status(), dur_ms);
-    resp.headers_mut().insert(X_REQUEST_ID, req_id);
-    if !resp
-        .headers()
-        .contains_key(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS)
-    {
-        let has_etag = !is_post && resp.headers().contains_key(ETAG);
-        let has_retry_after = resp.headers().contains_key(hyper::header::RETRY_AFTER);
-        let exposed = match (has_etag, has_retry_after) {
-            (true, true) => HeaderValue::from_static("X-Request-Id, ETag, Retry-After"),
-            (true, false) => HeaderValue::from_static("X-Request-Id, ETag"),
-            (false, true) => HeaderValue::from_static("X-Request-Id, Retry-After"),
-            (false, false) => HeaderValue::from_static("X-Request-Id"),
-        };
-        resp.headers_mut()
-            .insert(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS, exposed);
     }
     if is_post {
         if resp
@@ -752,6 +713,10 @@ where
         html::apply_security_headers(resp.headers_mut(), html::MAP_VIEWER_CSP);
     }
 
+    let dur_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    log_request(&req_id, &req_method, req_uri.path(), resp.status(), dur_ms);
+    resp.headers_mut().insert(X_REQUEST_ID, req_id);
+    finalize::headers(&mut resp, dur_ms, is_post);
     if is_head {
         let (mut parts, body) = resp.into_parts();
         if !matches!(

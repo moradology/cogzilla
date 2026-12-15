@@ -63,6 +63,9 @@ fn tilejson_3_builder_emits_spec_fields() {
 #[test]
 fn media_type_all_variants_and_metadata_edge_cases() {
     assert_eq!(wmts_media_type("tiff"), "image/tiff; application=geotiff");
+    assert_eq!(wmts_media_type("mvt"), "application/vnd.mapbox-vector-tile");
+    assert_eq!(wmts_media_type("PBF"), "application/vnd.mapbox-vector-tile");
+    assert_eq!(wmts_media_type("geojson"), "application/geo+json");
     assert_eq!(wmts_media_type("npy"), "application/x-binary");
     assert_eq!(wmts_media_type("f32"), "application/octet-stream");
     assert_eq!(wmts_media_type("bin"), "application/octet-stream");

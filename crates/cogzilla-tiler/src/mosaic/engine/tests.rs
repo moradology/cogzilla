@@ -550,3 +550,140 @@ async fn mosaic_npy_single_band_nodata_matches_cog_for_u8_and_i16() {
         );
     }
 }
+
+#[tokio::test]
+async fn out_of_bounds_first_scene_preserves_dtype_and_leaves_pixels_for_second() {
+    use crate::array_type::DtypeRule;
+    use cogzilla_raster::SampleType;
+    use std::sync::atomic::Ordering;
+
+    let tile = TileCoord::new(6, 10, 20);
+    let away = TileCoord::new(6, 40, 40);
+    let store = MemoryByteStore::new();
+    store.insert(
+        "mem://away.tif",
+        make_3band_f64_3857_cog(away, 256, |_, _| [99.0; 3]),
+    );
+    store.insert(
+        "mem://here.tif",
+        make_3band_3857_cog(tile, 256, |_, _| [10.0, 20.0, 30.0]),
+    );
+    let ctx = TilerContext::new(store, 16 * 1024 * 1024);
+    let scenes = vec![
+        vec!["mem://away.tif".to_string()],
+        vec!["mem://here.tif".to_string()],
+    ];
+    let mut req = TileRequest {
+        tile,
+        tile_size: 256,
+        // XYZ speckle with no post-expression emits both input planes.
+        bands: RenderStyle::Speckle {
+            bands_1based: vec![1, 2],
+            algorithm: cogzilla_kernel::SpeckleAlgorithm::Lee {
+                window: 3,
+                looks: 1.0,
+                to_db: false,
+            },
+            post: None,
+            rescale_min: [0.0; 3],
+            rescale_max: [255.0; 3],
+            colormap: ColormapName::Grayscale,
+        },
+        resample: ResampleMode::Nearest,
+        format: OutputFormat::RawF32,
+        unscale: false,
+    };
+    let empty_count = || ctx.stats.empty_short_circuits.load(Ordering::Relaxed);
+    let before = empty_count();
+    let raw = ctx.render_mosaic_scenes(&scenes, &req).await.unwrap();
+    assert_eq!(empty_count(), before + 1);
+    let n = 256 * 256;
+    assert_eq!(raw.len(), 2 * n * 4);
+    for (plane, value) in raw.chunks_exact(n * 4).zip([10.0f32, 20.0]) {
+        assert!(
+            plane
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&px| f32::from_le_bytes(px) == value)
+        );
+    }
+
+    let mut opened = DtypeRule::empty();
+    let mut contributions = 0;
+    ctx.mosaic_scene_values_with_rule(&scenes, &req, &mut opened, |data, kind| {
+        assert_eq!(kind, Some(SampleType::Float32));
+        assert_eq!(data, raw.as_ref());
+        contributions += 1;
+    })
+    .await
+    .unwrap();
+    assert_eq!(contributions, 1);
+    assert_eq!(
+        opened,
+        DtypeRule::of(SampleType::Float64).merge(DtypeRule::of(SampleType::Float32))
+    );
+
+    let mut opened_f64 = DtypeRule::empty();
+    let mut contributions_f64 = 0;
+    ctx.mosaic_scene_values_f64(&scenes, &req, &mut opened_f64, |data, kind| {
+        assert_eq!(kind, Some(SampleType::Float32));
+        assert_eq!(data.len(), 2 * n * 8);
+        contributions_f64 += 1;
+    })
+    .await
+    .unwrap();
+    assert_eq!(contributions_f64, 1);
+    assert_eq!(opened_f64, opened);
+
+    req.format = OutputFormat::RawRgba;
+    req.bands = RenderStyle::Rgb {
+        bands_1based: [1, 2, 3],
+        rescale_min: [0.0; 3],
+        rescale_max: [255.0; 3],
+    };
+    let before = empty_count();
+    let rgba = ctx.render_mosaic_scenes(&scenes, &req).await.unwrap();
+    assert_eq!(empty_count(), before + 1);
+    assert_eq!(rgba.len(), n * 4);
+    assert!(
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .all(|&px| px == [10, 20, 30, 255])
+    );
+}
+
+#[tokio::test]
+async fn out_of_bounds_multi_cog_scene_carries_empty_receipt() {
+    let store = MemoryByteStore::new();
+    let assets = ["mem://one.tif", "mem://two.tif"];
+    for uri in assets {
+        store.insert(
+            uri,
+            GeoTiffBuilder::new(256, 256)
+                .epsg(3857)
+                .bounds(tile_bounds_3857(TileCoord::new(6, 40, 40)).to_array())
+                .build_f64_const(&[99.0]),
+        );
+    }
+    let ctx = TilerContext::new(store, 16 * 1024 * 1024);
+    let req = TileRequest {
+        tile: TileCoord::new(6, 10, 20),
+        tile_size: 256,
+        bands: RenderStyle::MultiBand {
+            bands_1based: vec![1, 2],
+        },
+        resample: ResampleMode::Nearest,
+        format: OutputFormat::RawF32,
+        unscale: false,
+    };
+    let (scene, rule, resample) = ctx
+        .render_mosaic_scene(&assets, req.dispatch(&req.bands), None, false)
+        .await
+        .map_err(SceneFailure::into_error)
+        .unwrap();
+    assert_eq!(resample, req.resample);
+    assert_eq!(scene, SceneRaster::Empty);
+    assert_eq!(rule.resolve(), Some(cogzilla_raster::SampleType::Float64));
+}

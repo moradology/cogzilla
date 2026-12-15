@@ -102,65 +102,93 @@ pub fn lowpass_pan_box_into(
         return;
     }
 
-    // Horizontal sliding sum/count over rows `[halo - r .. halo + sh + r]`.
+    // Sums use per-block prefix/suffix scans (van Herk / Gil-Werman): every `win`-wide window
+    // is `suffix[x] + prefix[x + win - 1]` over values inside that window only, so an extreme
+    // value that has left the window cannot cancel into later sums the way `s -= out; s += in`
+    // does. Valid-sample counts are integers and stay on an exact sliding update.
     let y_start = halo - r;
     let inter_h = sh + 2 * r;
+    let win = 2 * r + 1;
+    let x_start = halo - r;
+    let row_n = w + 2 * r;
+
+    // Horizontal pass over rows `[halo - r .. halo + sh + r]`.
     let mut h_sum = vec![0.0f64; inter_h * w];
     let mut h_cnt = vec![0u32; inter_h * w];
-    let win_w = 2 * r + 1;
-    let x_start = halo - r;
-
+    let mut pre = vec![0.0f64; row_n];
+    let mut suf = vec![0.0f64; row_n];
     for iy in 0..inter_h {
-        let src_row = (y_start + iy) * pw;
-        let dst_row = iy * w;
-        let mut s = 0.0f64;
-        let mut c = 0u32;
-        for dx in 0..win_w {
-            let v = pan_padded[src_row + x_start + dx];
-            if v.is_finite() {
-                s += f64::from(v);
-                c += 1;
+        let src = &pan_padded[(y_start + iy) * pw + x_start..][..row_n];
+        let val = |v: f32| if v.is_finite() { f64::from(v) } else { 0.0 };
+        for b in (0..row_n).step_by(win) {
+            let end = (b + win).min(row_n);
+            let mut acc = 0.0f64;
+            for i in b..end {
+                acc += val(src[i]);
+                pre[i] = acc;
+            }
+            acc = 0.0;
+            for i in (b..end).rev() {
+                acc += val(src[i]);
+                suf[i] = acc;
             }
         }
-        h_sum[dst_row] = s;
-        h_cnt[dst_row] = c;
-        for x in 1..w {
-            let v_out = pan_padded[src_row + x_start + x - 1];
-            if v_out.is_finite() {
-                s -= f64::from(v_out);
-                c -= 1;
+        let dst = iy * w;
+        let mut c = src[..win].iter().filter(|v| v.is_finite()).count() as u32;
+        for x in 0..w {
+            if x > 0 {
+                c -= u32::from(src[x - 1].is_finite());
+                c += u32::from(src[x + win - 1].is_finite());
             }
-            let v_in = pan_padded[src_row + x_start + x + win_w - 1];
-            if v_in.is_finite() {
-                s += f64::from(v_in);
-                c += 1;
-            }
-            h_sum[dst_row + x] = s;
-            h_cnt[dst_row + x] = c;
+            h_sum[dst + x] = if x % win == 0 {
+                suf[x]
+            } else {
+                suf[x] + pre[x + win - 1]
+            };
+            h_cnt[dst + x] = c;
         }
     }
 
-    // Vertical sliding sum/count across columns `0..w`.
-    for x in 0..w {
-        let mut vs = 0.0f64;
-        let mut vc = 0u32;
-        for dy in 0..win_w {
-            let idx = dy * w + x;
-            vs += h_sum[idx];
-            vc += h_cnt[idx];
+    // Vertical pass: the same block scans down whole rows of `h_sum`.
+    let mut vpre = vec![0.0f64; inter_h * w];
+    let mut vsuf = vec![0.0f64; inter_h * w];
+    for b in (0..inter_h).step_by(win) {
+        let end = (b + win).min(inter_h);
+        vpre[b * w..(b + 1) * w].copy_from_slice(&h_sum[b * w..(b + 1) * w]);
+        for y in b + 1..end {
+            for x in 0..w {
+                vpre[y * w + x] = vpre[(y - 1) * w + x] + h_sum[y * w + x];
+            }
         }
-        out_lp[x] = if vc > 0 {
-            (vs / f64::from(vc)) as f32
-        } else {
-            f32::NAN
-        };
-        for y in 1..sh {
-            let out_idx = (y - 1) * w + x;
-            let in_idx = (y + win_w - 1) * w + x;
-            vs += h_sum[in_idx] - h_sum[out_idx];
-            vc = vc + h_cnt[in_idx] - h_cnt[out_idx];
-            out_lp[y * w + x] = if vc > 0 {
-                (vs / f64::from(vc)) as f32
+        let last = end - 1;
+        vsuf[last * w..(last + 1) * w].copy_from_slice(&h_sum[last * w..(last + 1) * w]);
+        for y in (b..last).rev() {
+            for x in 0..w {
+                vsuf[y * w + x] = vsuf[(y + 1) * w + x] + h_sum[y * w + x];
+            }
+        }
+    }
+    let mut vc = vec![0u32; w];
+    for dy in 0..win {
+        for x in 0..w {
+            vc[x] += h_cnt[dy * w + x];
+        }
+    }
+    for y in 0..sh {
+        if y > 0 {
+            for x in 0..w {
+                vc[x] = vc[x] + h_cnt[(y + win - 1) * w + x] - h_cnt[(y - 1) * w + x];
+            }
+        }
+        let full_block = y % win == 0;
+        for x in 0..w {
+            let vs = if full_block {
+                vsuf[y * w + x]
+            } else {
+                vsuf[y * w + x] + vpre[(y + win - 1) * w + x]
+            };
+            out_lp[y * w + x] = if vc[x] > 0 {
+                (vs / f64::from(vc[x])) as f32
             } else {
                 f32::NAN
             };

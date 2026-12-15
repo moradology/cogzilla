@@ -136,7 +136,7 @@ fn build_zarr_tileset_list_and_single_tileset_json() {
             .unwrap()
             .ends_with("?url=s3://b/z&variable=t2m")
     );
-    assert_eq!(tilesets[0]["links"][1]["templated"], true);
+    assert_eq!(tilesets[0]["links"][2]["templated"], true);
 
     let tms = lookup_tms("WebMercatorQuad").unwrap();
     let single = build_zarr_tileset_json(tms, &geo, "https://zarr.example.com", "");

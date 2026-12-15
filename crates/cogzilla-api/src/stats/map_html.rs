@@ -21,14 +21,17 @@ pub fn build_map_html(tilejson_url: &str) -> String {
 <body>
   <div id="map"></div>
   <script>
-    fetch({safe_url_js}).then(r => r.json()).then(tj => {{
+    fetch({safe_url_js}).then(r => {{
+      if (!r.ok) throw new Error('TileJSON request failed with HTTP ' + r.status);
+      return r.json();
+    }}).then(tj => {{
       const map = new maplibregl.Map({{
         container: 'map',
         style: {{
           version: 8,
           sources: {{
-            osm: {{ type: 'raster', tiles: ['https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png'], tileSize: 256 }},
-            cog: {{ type: 'raster', tiles: tj.tiles, tileSize: 256, bounds: tj.bounds }}
+            osm: {{ type: 'raster', tiles: ['https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png'], tileSize: 256, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>' }},
+            cog: {{ type: 'raster', tiles: tj.tiles, tileSize: tj.tileSize ?? 256, bounds: tj.bounds, minzoom: tj.minzoom, maxzoom: tj.maxzoom }}
           }},
           layers: [
             {{ id: 'osm', type: 'raster', source: 'osm' }},
@@ -39,6 +42,8 @@ pub fn build_map_html(tilejson_url: &str) -> String {
         zoom: tj.center[2]
       }});
       map.fitBounds([[tj.bounds[0], tj.bounds[1]], [tj.bounds[2], tj.bounds[3]]], {{ padding: 40 }});
+    }}).catch(error => {{
+      document.getElementById('map').textContent = 'Could not load map: ' + error.message;
     }});
   </script>
 </body>

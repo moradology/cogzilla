@@ -92,6 +92,7 @@ fn default_params<'a>(
         ground_meters_scale: None,
         is_geographic_crs: false,
         coord_map,
+        halo_ring: None,
         cog_tiles,
     }
 }
@@ -108,7 +109,7 @@ fn sample_halo_ring_with_extrapolates_separable_rotated_and_1x1() {
     let rw = w + 2 * halo;
     let rh = h + 2 * halo;
     // Encode (u, v) uniquely as u * 1000.0 + v
-    let ring = sample_halo_ring_with(w, h, &sep, halo, |u, v| u * 1000.0 + v);
+    let ring = sample_halo_ring_with(w, h, &sep, None, halo, |u, v| u * 1000.0 + v);
     assert_eq!(ring.len(), rw * rh);
     for ry in 0..rh {
         let expected_v = 20.0 + (ry as isize - halo as isize) as f32 * 3.0;
@@ -137,7 +138,7 @@ fn sample_halo_ring_with_extrapolates_separable_rotated_and_1x1() {
     let h_exact = 1usize;
     let rw_e = ew + 2 * h_exact;
     let rh_e = eh + 2 * h_exact;
-    let ring_e = sample_halo_ring_with(ew, eh, &exact, h_exact, |u, v| u * 100.0 + v);
+    let ring_e = sample_halo_ring_with(ew, eh, &exact, None, h_exact, |u, v| u * 100.0 + v);
     for ry in 0..rh_e {
         let sy = ry as f32 - h_exact as f32;
         for rx in 0..rw_e {
@@ -158,7 +159,7 @@ fn sample_halo_ring_with_extrapolates_separable_rotated_and_1x1() {
         u_cols: vec![7.5],
         v_rows: vec![-2.5],
     };
-    let ring_1 = sample_halo_ring_with(1, 1, &one, 1, |u, v| u * 10.0 + v);
+    let ring_1 = sample_halo_ring_with(1, 1, &one, None, 1, |u, v| u * 10.0 + v);
     assert_eq!(ring_1.len(), 9);
     for &val in &ring_1 {
         assert!((val - 72.5).abs() < 1e-5, "got {val}");
@@ -1131,6 +1132,100 @@ fn widened_separable_matches_general_bbox_read_for_bilinear_and_cubic() {
                                 "plane mismatch mode={mode:?} widen={widen} ({px},{py}): plane={got_plane} gen={expected}"
                             );
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// HPM-pansharpen a `w x h` output whose pixel `(px, py)` maps to source
+/// `(u0 + px, v0 + py)`, sampling PAN through the halo ring like the bbox renderer.
+fn hpm_through_halo_ring(
+    (u0, v0, w, h): (f32, f32, usize, usize),
+    r: usize,
+    pan: &impl Fn(f32, f32) -> f32,
+    rgb: &impl Fn(f32, f32) -> f32,
+) -> [Vec<f32>; 3] {
+    let cmap = BboxCoordMap::Separable {
+        u_cols: (0..w).map(|x| u0 + x as f32).collect(),
+        v_rows: (0..h).map(|y| v0 + y as f32).collect(),
+    };
+    let (rw, rh) = (w + 2 * r, h + 2 * r);
+    let projected = crate::bbox::geom::HaloRingUv {
+        halo: r,
+        uv: (0..rw * rh)
+            .map(|i| {
+                let (rx, ry) = ((i % rw) as f32 - r as f32, (i / rw) as f32 - r as f32);
+                (u0 + rx, v0 + ry)
+            })
+            .collect(),
+    };
+    let ring = sample_halo_ring_with(w, h, &cmap, Some(&projected), r, pan);
+    let mut ms = vec![0.0f32; w * h];
+    cmap.for_each_uv(w, h, |i, u, v| ms[i] = rgb(u, v));
+    let params = cogzilla_kernel::PansharpenParams::from_weights(
+        cogzilla_kernel::PansharpenMethod::Hpm,
+        None,
+        false,
+    )
+    .unwrap()
+    .with_hpm_ratio((2 * r) as f32);
+    assert_eq!(params.hpm_halo(), r);
+    let mut out = [
+        vec![0.0f32; w * h],
+        vec![0.0f32; w * h],
+        vec![0.0f32; w * h],
+    ];
+    let [or, og, ob] = &mut out;
+    cogzilla_kernel::pansharpen_hpm_strip(
+        [&ms, &ms, &ms],
+        None,
+        &ring,
+        (w, h, r),
+        &params,
+        [or, og, ob],
+    );
+    out
+}
+
+#[test]
+fn hpm_single_row_column_and_pixel_requests_match_the_full_grid() {
+    // Minimal reproducer: PAN `[0, 1]` then nodata; a 1x1 request on the `1` must see its
+    // `0` neighbour (low-pass 0.5, gain 2), not a halo that repeats its own pixel.
+    let pan01 = |u: f32, _v: f32| match u.round() as i32 {
+        0 => 0.0,
+        1 => 1.0,
+        _ => f32::NAN,
+    };
+    let one = hpm_through_halo_ring((1.0, 1.0, 1, 1), 1, &pan01, &|_, _| 1.0);
+    assert_eq!(one, [vec![2.0], vec![2.0], vec![2.0]]);
+
+    let pan = |u: f32, v: f32| {
+        let (x, y) = (u.round(), v.round());
+        if !(0.0..16.0).contains(&x) || !(0.0..16.0).contains(&y) {
+            return f32::NAN;
+        }
+        100.0 + 37.0 * ((x * 1.7 + y * 0.3).sin() + (y * 2.1 - x * 0.4).cos()) + 5.0 * x
+    };
+    let rgb = |u: f32, v: f32| 50.0 + u + 2.0 * v;
+    for r in [1usize, 2] {
+        // Full grid covers source `[4, 12)` in both axes; requests sit well inside it.
+        let full_n = 8;
+        let full = hpm_through_halo_ring((4.0, 4.0, full_n, full_n), r, &pan, &rgb);
+        for (sw, sh) in [(1, 1), (1, 3), (3, 1), (3, 3)] {
+            let (ox, oy) = (3usize, 2usize);
+            let sub =
+                hpm_through_halo_ring((4.0 + ox as f32, 4.0 + oy as f32, sw, sh), r, &pan, &rgb);
+            for (band, (s, f)) in sub.iter().zip(&full).enumerate() {
+                for y in 0..sh {
+                    for x in 0..sw {
+                        let got = s[y * sw + x];
+                        let want = f[(oy + y) * full_n + ox + x];
+                        assert!(
+                            (got - want).abs() <= 1e-4 * want.abs().max(1.0),
+                            "r={r} {sw}x{sh} band {band} px ({x},{y}): {got} vs full {want}"
+                        );
                     }
                 }
             }

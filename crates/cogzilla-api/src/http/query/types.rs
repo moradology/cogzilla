@@ -360,19 +360,7 @@ pub(in crate::http) fn parse_bool(v: &str) -> Option<bool> {
     crate::api::parsing::parse_bool_token(v)
 }
 
-pub(in crate::http) fn decode_format_alias(raw: &str) -> String {
-    let fmt = percent_decode(raw).trim().to_ascii_lowercase();
-    match fmt.as_str() {
-        "geotiff" | "image/tiff" | "image/geotiff" => "tif".to_string(),
-        "raw_f32" => "f32".to_string(),
-        "image/png" => "png".to_string(),
-        "image/jpeg" | "image/jpg" => "jpg".to_string(),
-        "image/webp" => "webp".to_string(),
-        "image/avif" => "avif".to_string(),
-        "image/jxl" => "jxl".to_string(),
-        _ => fmt,
-    }
-}
+pub(in crate::http) use crate::api::representation::decode_format_alias;
 
 pub(in crate::http) fn parse_bool_encoded(v: &str) -> Option<bool> {
     parse_bool(percent_decode(v).trim())
