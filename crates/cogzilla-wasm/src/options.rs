@@ -537,9 +537,6 @@ pub fn resolve_tile_geobox(
     resolve_tile_geobox_with_tms(tms, z, x, y, tile_size)
 }
 
-/// Maximum number of bands accepted in `bidx`/`bands` (matches server/tiler limit).
-const MAX_BIDX_BANDS: usize = 15;
-
 pub(crate) fn non_empty_trimmed(opt: Option<&str>) -> Option<&str> {
     opt.map(str::trim).filter(|s| !s.is_empty())
 }
@@ -557,24 +554,10 @@ fn to_tiler_options_inner(
     if let Some(raw) = non_empty_trimmed(opts.curvature_kind.as_deref()) {
         raw.parse::<CurvatureKind>().map_err(|e| e.to_string())?;
     }
-    let bands = match opts.bidx.clone().map(BandIndexInput::into_vec) {
-        None => None,
-        Some(v) => {
-            if v.is_empty() {
-                return Err("bidx must contain at least one 1-based band index".to_string());
-            }
-            if v.len() > MAX_BIDX_BANDS {
-                return Err(format!(
-                    "bidx supports at most {MAX_BIDX_BANDS} bands, got {}",
-                    v.len()
-                ));
-            }
-            if v.contains(&0) {
-                return Err("bidx band indices are 1-based and must be >= 1 (got 0)".to_string());
-            }
-            Some(v)
-        }
-    };
+    let bands = opts.bidx.clone().map(BandIndexInput::into_vec);
+    if let Some(bands) = &bands {
+        cogzilla_tiler::validate_bidx_selection(bands, cogzilla_tiler::MAX_BIDX_BANDS)?;
+    }
     Ok(TilerRenderOptions {
         bands,
         expression: non_empty_trimmed(opts.expression.as_deref()).map(str::to_string),

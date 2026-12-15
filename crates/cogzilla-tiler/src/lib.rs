@@ -183,6 +183,11 @@ pub mod mosaic;
 pub mod multi_cog;
 pub mod ortho;
 pub mod output;
+pub mod params;
+pub use params::{
+    BandIndex, HalfPixels, HistogramBins, MAX_BIDX_BANDS, MaxSize, TileBuffer, Zoom,
+    validate_bidx_selection,
+};
 pub mod plan;
 #[cfg(feature = "pmtiles")]
 pub mod pmtiles;
@@ -340,6 +345,7 @@ pub use cogzilla_raster::{
     PansharpenMethod, ParseEnumError, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,
     datetime, ffi_abi, hash,
 };
+pub use cogzilla_raster::{TerrainOverflow, TerrainRgbSpec, TerrainRounding, TerrariumSpec};
 pub use cogzilla_rt::work::CancelTrigger;
 pub use cogzilla_rt::{
     WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySite, telemetry, text,

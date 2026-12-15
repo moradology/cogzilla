@@ -867,11 +867,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
                         eff_bbox[3] += 0.5 * px_dy;
                     }
                 }
-                let cap = if opts.max_size == 0 {
-                    4096
-                } else {
-                    opts.max_size.clamp(1, 4096)
-                };
+                let cap = crate::MaxSize::from_raw(opts.max_size).capped(4096);
                 let (w, h) = if matches!(tiler.get_or_build_crs(&cogs[0]), Ok(CrsModel::WGS84))
                     && full.pixel_to_crs.b.abs() < 1e-12
                     && full.pixel_to_crs.d.abs() < 1e-12

@@ -303,6 +303,13 @@ impl Default for RenderOptions {
 
 impl RenderOptions {
     fn bind_op(&self, target: OpTarget) -> Result<BoundOp<'_>, TilerError> {
+        if let Some(bands) = &self.bands {
+            let cap = match target {
+                OpTarget::Read => usize::MAX,
+                OpTarget::Render => crate::MAX_BIDX_BANDS,
+            };
+            crate::validate_bidx_selection(bands, cap).map_err(TilerError::BadRequest)?;
+        }
         let expr_opt = self.expression.as_deref().map(str::trim);
         if let Some(alg_raw) = self
             .algorithm

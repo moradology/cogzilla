@@ -108,7 +108,9 @@ impl From<DemAlgorithm> for GpuDemAlg {
             DemAlgorithm::Shadows { .. } => Self::Shadows,
             DemAlgorithm::Contours { .. } => Self::Contours,
             DemAlgorithm::Terrarium { .. } => Self::Terrarium,
-            DemAlgorithm::TerrainRgb { .. } => Self::TerrainRgb,
+            DemAlgorithm::TerrainRgb { .. } | DemAlgorithm::TerrainRgbCustom { .. } => {
+                Self::TerrainRgb
+            }
         }
     }
 }

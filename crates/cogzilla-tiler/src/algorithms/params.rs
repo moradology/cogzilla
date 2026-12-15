@@ -311,9 +311,11 @@ pub fn check(name: &str, params: &serde_json::Map<String, Value>) -> Result<(), 
                     Some(("Input should be a finite number".into(), "finite_number"))
                 }
                 Ok(Some(n))
-                    if def.id == crate::algorithms::AlgorithmId::Contours
-                        && *key == "increment"
-                        && n <= 0.0 =>
+                    if matches!(
+                        (def.id, *key),
+                        (crate::algorithms::AlgorithmId::Contours, "increment")
+                            | (crate::algorithms::AlgorithmId::TerrainRgb, "interval")
+                    ) && n <= 0.0 =>
                 {
                     Some(("Input should be greater than 0".into(), "greater_than"))
                 }
@@ -368,6 +370,17 @@ pub fn check(name: &str, params: &serde_json::Map<String, Value>) -> Result<(), 
 /// renderer takes; `None` where [`check`] refuses it or the key is not there.
 pub fn number(params: &serde_json::Map<String, Value>, key: &str) -> Option<f64> {
     lax(ParamKind::Float, field(params, key)?).ok().flatten()
+}
+
+/// Resolve a checked TerrainRGB object with the same coercions as the registry.
+pub fn terrain_rgb(
+    params: &serde_json::Map<String, Value>,
+) -> Result<crate::TerrainRgbSpec, &'static str> {
+    let default = crate::TerrainRgbSpec::DEFAULT;
+    crate::TerrainRgbSpec::new(
+        number(params, "baseval").unwrap_or(default.baseval()),
+        number(params, "interval").unwrap_or(default.interval()),
+    )
 }
 
 /// Integral kernel parameter within its inclusive bounds.

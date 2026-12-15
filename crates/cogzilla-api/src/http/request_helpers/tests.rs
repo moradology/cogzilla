@@ -110,6 +110,19 @@ fn build_tile_geobox_handles_integer_fractional_named_tms_and_oob() {
         .err()
         .unwrap();
     assert!(matches!(err_frac, TilerError::NotFound(_)));
+
+    // Internal algorithm halo may push total margin past the 256px user buffer cap.
+    let margin = cogzilla_tiler::HalfPixels::from_f64(256.0)
+        .unwrap()
+        .checked_add_pixels(2)
+        .unwrap();
+    let p_halo = build_tile_geobox_with_margin(wm, "WebMercatorQuad", 2, 1, 1, 256, margin)
+        .expect("max user buffer + internal halo must succeed");
+    assert_eq!((p_halo.buffer_px, p_halo.out_dim), (258, 772));
+    let err_user_cap = build_tile_geobox(wm, "WebMercatorQuad", 2, 1, 1, 256, 256.5)
+        .err()
+        .unwrap();
+    assert!(matches!(err_user_cap, TilerError::BadRequest(_)));
 }
 
 #[test]

@@ -11,13 +11,15 @@ use crate::output::select::StacAssetLike;
 use crate::plan::RenderStyle;
 
 /// Compute aspect-preserving `(width, height)` pixel dimensions for `bbox`, with the longest
-/// side set to `max_size` clamped to `1..=4096` (and degenerate bboxes returning a square).
+/// side capped at 4096. Without a reference grid, native uses that output ceiling.
+/// Use [`max_size_dims`] when the native dimensions are known.
 pub fn aspect_preserving_dims(bbox: [f64; 4], max_size: u32) -> (u32, u32) {
     let dx = (bbox[2] - bbox[0]).abs();
     let dy = (bbox[3] - bbox[1]).abs();
-    let max_s = max_size.clamp(1, 4096) as f64;
+    let max_size = crate::MaxSize::from_raw(max_size).capped(4096);
+    let max_s = f64::from(max_size);
     if dx <= 0.0 || dy <= 0.0 {
-        return (max_size.clamp(1, 4096), max_size.clamp(1, 4096));
+        return (max_size, max_size);
     }
     if dx >= dy {
         (max_s as u32, ((max_s * dy / dx).round() as u32).max(1))
@@ -32,7 +34,11 @@ pub fn aspect_preserving_dims(bbox: [f64; 4], max_size: u32) -> (u32, u32) {
 /// Zero leaves the native dimensions unchanged.
 pub fn max_size_dims(width: u32, height: u32, max_size: u32) -> (u32, u32) {
     let (width, height) = (width.max(1), height.max(1));
-    if max_size == 0 || width.max(height) <= max_size {
+    let Some(limit) = crate::MaxSize::from_raw(max_size).as_limit() else {
+        return (width, height);
+    };
+    let max_size = limit.get();
+    if width.max(height) <= max_size {
         return (width, height);
     }
     let max_s = f64::from(max_size);
@@ -126,11 +132,7 @@ pub fn resolve_bbox_query_dims_with_ortho<S: CogBlockStore>(
     q_h: Option<u32>,
     ortho: &OrthoOptions,
 ) -> (u32, u32) {
-    let cap = if max_dim == 0 {
-        4096
-    } else {
-        max_dim.min(4096)
-    };
+    let cap = crate::MaxSize::from_raw(max_dim).capped(4096);
     if let Ok(Some(resolved)) = crate::ortho::resolve_cog_rpc(cog, ortho) {
         let (rx0, ry0) = resolved.model.nominal_deg_per_px();
         let [w, s, mut e, n] = wgs_bbox;

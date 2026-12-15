@@ -4933,3 +4933,48 @@ async fn unknown_preview_extension_lists_numeric_formats() {
         assert!(err["detail"].to_string().contains(ext), "{err}");
     }
 }
+
+#[tokio::test]
+async fn terrain_rgb_query_controls_png_codes() {
+    let source = buffer_test_source(); // constant 42 m
+    let engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
+    let tile = format!(
+        "/cog/tiles/WebMercatorQuad/0/0/0.png?url={}&algorithm=terrainrgb",
+        source.url()
+    );
+    for (params, expected) in [
+        ("", [1, 136, 68, 255]), // (42 + 10000) / 0.1 = 100420
+        (
+            "&algorithm_params=%7B%22baseval%22%3A40%2C%22interval%22%3A0.5%7D",
+            [0, 0, 4, 255],
+        ),
+    ] {
+        let (status, _, body) = get_req(&engine, &format!("{tile}{params}")).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let (w, h, pixels) = cogzilla_tiler::decode_png_rgba(&body).unwrap();
+        let center = ((h / 2 * w + w / 2) * 4) as usize;
+        assert_eq!(pixels[center..center + 4], expected, "{params}");
+    }
+}
+
+#[tokio::test]
+async fn native_statistics_retains_samples_beyond_image_ceiling() {
+    let source = crate::http::test_support::TempTestFile::write_geotiff(
+        "native-stats",
+        4326,
+        [-180., -1., 180., 1.],
+        1,
+        cogzilla_tiler::SampleType::Uint8,
+        &vec![42.; 8192 * 2],
+        8192,
+        2,
+    );
+    let engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
+    for (size, count) in [(0, 16384.0), (1, 1.0), (1024, 1024.0)] {
+        let uri = format!("/cog/statistics?url={}&max_size={size}", source.url());
+        let (status, _, body) = get_req(&engine, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["b1"]["count"].as_f64(), Some(count), "{uri}");
+    }
+}

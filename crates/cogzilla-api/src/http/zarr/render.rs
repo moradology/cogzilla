@@ -147,7 +147,9 @@ pub(super) fn buffered_tile_dim(
     max_buffered: u32,
     tms_id: &str,
 ) -> Result<u32, ZarrError> {
-    let out_dim = (tile_size as f32 + 2.0 * buffer).round() as u32;
+    let margin = cogzilla_tiler::HalfPixels::from_f64(buffer.into())
+        .map_err(|msg| ZarrError::InvalidSelection { detail: msg.into() })?;
+    let out_dim = tile_size.saturating_add(u32::from(margin.units()));
     if out_dim == 0 || out_dim > max_buffered {
         return Err(ZarrError::InvalidSelection {
             detail: format!(

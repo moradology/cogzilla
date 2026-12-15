@@ -224,7 +224,9 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
                 {
                     let (crs, w, h, source, _, epsg, _) =
                         r.assets[0].crs_and_bounds_with_ortho(ctx, &OrthoOptions::default())?;
-                    let (width, height) = if settings.max_size == 0 {
+                    let (width, height) = if crate::MaxSize::from_raw(settings.max_size)
+                        == crate::MaxSize::Native
+                    {
                         let (w, h) = crate::plan::dims::native_window_dims(bounds, source, w, h);
                         let (w, h) = crate::plan::dims::resolve_query_dims(w, h, q.width, q.height);
                         (Some(w), Some(h))

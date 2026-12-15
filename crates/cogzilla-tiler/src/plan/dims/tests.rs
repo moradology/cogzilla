@@ -92,7 +92,10 @@ fn aspect_preserving_dims_covers_landscape_portrait_square_degenerate_and_clampi
         aspect_preserving_dims([0.0, 5.0, 10.0, 5.0], 256),
         (256, 256)
     );
-    assert_eq!(aspect_preserving_dims([5.0, 5.0, 5.0, 5.0], 0), (1, 1));
+    assert_eq!(
+        aspect_preserving_dims([5.0, 5.0, 5.0, 5.0], 0),
+        (4096, 4096)
+    );
     assert_eq!(
         aspect_preserving_dims([5.0, 5.0, 5.0, 5.0], 99_999),
         (4096, 4096)
@@ -109,7 +112,10 @@ fn aspect_preserving_dims_covers_landscape_portrait_square_degenerate_and_clampi
     );
 
     // max_size clamping at 0 and > 4096
-    assert_eq!(aspect_preserving_dims([0.0, 0.0, 4.0, 2.0], 0), (1, 1));
+    assert_eq!(
+        aspect_preserving_dims([0.0, 0.0, 4.0, 2.0], 0),
+        (4096, 2048)
+    );
     assert_eq!(
         aspect_preserving_dims([0.0, 0.0, 4.0, 2.0], u32::MAX),
         (4096, 2048)

@@ -59,9 +59,9 @@ pub const DEFAULT_SPECKLE_LOOKS: f64 = 1.0;
 /// Canonical SAR speckle filter dB conversion toggle.
 pub const DEFAULT_SPECKLE_TO_DB: bool = false;
 /// Canonical `terrainrgb` elevation encoding interval.
-pub const DEFAULT_TERRAINRGB_INTERVAL: f64 = 0.1;
+pub const DEFAULT_TERRAINRGB_INTERVAL: f64 = crate::TerrainRgbSpec::DEFAULT.interval();
 /// Canonical `terrainrgb` elevation encoding base value.
-pub const DEFAULT_TERRAINRGB_BASEVAL: f64 = -10_000.0;
+pub const DEFAULT_TERRAINRGB_BASEVAL: f64 = crate::TerrainRgbSpec::DEFAULT.baseval();
 /// Canonical `lupton_rgb` non-linearity softening parameter (`Q`).
 pub const DEFAULT_LUPTON_Q: f64 = 8.0;
 /// Canonical `lupton_rgb` linear normalization scale (`stretch`).
@@ -98,6 +98,7 @@ pub struct DemParams {
     /// Elevation `terrarium` and `terrainrgb` write where the DEM has no sample
     /// (TiTiler's `nodata_height`); see [`DemAlgorithm::nodata_height`].
     pub nodata_height: Option<f32>,
+    pub terrain_rgb: crate::TerrainRgbSpec,
 }
 
 impl Default for DemParams {
@@ -126,6 +127,7 @@ impl Default for DemParams {
             contour_minz: DEFAULT_CONTOUR_MINZ as f32,
             contour_maxz: DEFAULT_CONTOUR_MAXZ as f32,
             nodata_height: None,
+            terrain_rgb: crate::TerrainRgbSpec::DEFAULT,
         }
     }
 }
@@ -211,6 +213,12 @@ pub fn resolve_dem_algorithm(id: AlgorithmId, p: &DemParams) -> Option<DemAlgori
         AlgorithmId::Terrarium => DemAlgorithm::Terrarium {
             nodata_height: p.nodata_height,
         },
+        AlgorithmId::TerrainRgb if p.terrain_rgb != crate::TerrainRgbSpec::DEFAULT => {
+            DemAlgorithm::TerrainRgbCustom {
+                spec: p.terrain_rgb,
+                nodata_height: p.nodata_height,
+            }
+        }
         AlgorithmId::TerrainRgb => DemAlgorithm::TerrainRgb {
             nodata_height: p.nodata_height,
         },
@@ -264,6 +272,7 @@ pub fn dem_defaults(alg: &DemAlgorithm, p: &DemParams) -> DemDefaults {
         DemAlgorithm::Openness { .. } => ((45.0, 135.0), None, false),
         DemAlgorithm::Terrarium { .. }
         | DemAlgorithm::TerrainRgb { .. }
+        | DemAlgorithm::TerrainRgbCustom { .. }
         | DemAlgorithm::Contours { .. } => ((0.0, 255.0), None, true),
     };
     DemDefaults {

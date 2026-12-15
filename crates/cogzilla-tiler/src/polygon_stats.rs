@@ -60,7 +60,7 @@ pub async fn compute_dataset_polygon_stats_with_mode<R: DatasetReader>(
     let dim = max_size.clamp(16, 4096);
     let dx = (bbox_wgs84[2] - bbox_wgs84[0]).abs().max(1e-9);
     let dy = (bbox_wgs84[3] - bbox_wgs84[1]).abs().max(1e-9);
-    let (w, h) = if max_size == 0 {
+    let (w, h) = if crate::MaxSize::from_raw(max_size) == crate::MaxSize::Native {
         reader
             .native_stats_dims(
                 bbox_wgs84,

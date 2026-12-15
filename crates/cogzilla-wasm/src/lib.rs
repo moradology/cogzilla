@@ -493,20 +493,27 @@ mod browser_bindings {
         }
     }
 
+    // wasm-bindgen narrows integer arguments before Rust can reject e.g. z=256.
+    fn tile_zoom(z: f64) -> Result<u8, WasmError> {
+        cogzilla_tiler::Zoom::from_f64(z)
+            .map(cogzilla_tiler::Zoom::get)
+            .map_err(WasmError::bad_request)
+    }
+
     macro_rules! wasm_tile_json_export {
         ($(#[$meta:meta])* $fn_name:ident, $opts_ty:ty, $method:ident) => {
             $(#[$meta])*
             #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
             pub fn $fn_name(
                 url: String,
-                z: u8,
+                z: f64,
                 x: u32,
                 y: u32,
                 options_json: String,
             ) -> js_sys::Promise {
                 start_maybe_cancelable(None, async move {
                     let opts: $opts_ty = parse_json_or_default(&options_json, "options_json")?;
-                    let bytes = engine().$method(&url, z, x, y, &opts).await.map_err(to_js_error)?;
+                    let bytes = engine().$method(&url, tile_zoom(z).map_err(to_js_error)?, x, y, &opts).await.map_err(to_js_error)?;
                     Ok(js_sys::Uint8Array::from(bytes.as_ref()).into())
                 })
             }
@@ -519,13 +526,13 @@ mod browser_bindings {
             #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
             pub fn $fn_name(
                 url: String,
-                z: u8,
+                z: f64,
                 x: u32,
                 y: u32,
                 handle: u32,
             ) -> js_sys::Promise {
                 start_maybe_cancelable(None, async move {
-                    let bytes = engine().$method(&url, z, x, y, handle).await.map_err(to_js_error)?;
+                    let bytes = engine().$method(&url, tile_zoom(z).map_err(to_js_error)?, x, y, handle).await.map_err(to_js_error)?;
                     Ok(js_sys::Uint8Array::from(bytes.as_ref()).into())
                 })
             }
@@ -534,14 +541,14 @@ mod browser_bindings {
             pub fn $cancel_name(
                 request_id: u32,
                 url: String,
-                z: u8,
+                z: f64,
                 x: u32,
                 y: u32,
                 handle: u32,
             ) -> js_sys::Promise {
                 let eng = engine();
                 start_cancelable(request_id, async move {
-                    eng.$method(&url, z, x, y, handle).await
+                    eng.$method(&url, tile_zoom(z)?, x, y, handle).await
                 })
             }
         };
@@ -577,7 +584,7 @@ mod browser_bindings {
     #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
     pub fn render_zarr_tile(
         url: String,
-        z: u8,
+        z: f64,
         x: u32,
         y: u32,
         options_json: String,
@@ -641,7 +648,7 @@ mod browser_bindings {
     pub fn render_tile_strip_rgba_with_handle_cancelable(
         request_id: u32,
         url: String,
-        z: u8,
+        z: f64,
         min_x: u32,
         max_x: u32,
         y: u32,
@@ -649,7 +656,7 @@ mod browser_bindings {
     ) -> js_sys::Promise {
         let eng = engine();
         start_cancelable(request_id, async move {
-            eng.render_tile_strip_rgba_with_handle(&url, z, min_x, max_x, y, handle)
+            eng.render_tile_strip_rgba_with_handle(&url, tile_zoom(z)?, min_x, max_x, y, handle)
                 .await
         })
     }
@@ -660,14 +667,15 @@ mod browser_bindings {
     pub fn render_tile_f32_with_handle_cancelable(
         request_id: u32,
         url: String,
-        z: u8,
+        z: f64,
         x: u32,
         y: u32,
         handle: u32,
     ) -> js_sys::Promise {
         let eng = engine();
         start_cancelable(request_id, async move {
-            eng.render_tile_f32_with_handle(&url, z, x, y, handle).await
+            eng.render_tile_f32_with_handle(&url, tile_zoom(z)?, x, y, handle)
+                .await
         })
     }
 
@@ -679,7 +687,7 @@ mod browser_bindings {
     #[wasm_bindgen(unchecked_return_type = "Promise<WasmTileView>")]
     pub fn render_tile_view_with_handle(
         url: String,
-        z: u8,
+        z: f64,
         x: u32,
         y: u32,
         handle: u32,
@@ -691,7 +699,14 @@ mod browser_bindings {
         start_maybe_cancelable(request_id, async move {
             let format = format.map_err(to_js_error)?;
             let bytes = eng
-                .render_tile_handle_fmt(&url, z, x, y, handle, format.to_output_format())
+                .render_tile_handle_fmt(
+                    &url,
+                    tile_zoom(z).map_err(to_js_error)?,
+                    x,
+                    y,
+                    handle,
+                    format.to_output_format(),
+                )
                 .await
                 .map_err(to_js_error)?;
             Ok(JsValue::from(WasmTileView::with_format(
@@ -796,7 +811,7 @@ mod browser_bindings {
     #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
     pub fn render_zarr_tile_with_handle(
         url: String,
-        z: u8,
+        z: f64,
         x: u32,
         y: u32,
         handle: u32,
@@ -824,7 +839,7 @@ mod browser_bindings {
     pub fn render_zarr_tile_with_handle_cancelable(
         request_id: u32,
         url: String,
-        z: u8,
+        z: f64,
         x: u32,
         y: u32,
         handle: u32,
@@ -851,7 +866,7 @@ mod browser_bindings {
     #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
     pub fn render_zarr_tile_rgba(
         url: String,
-        z: u8,
+        z: f64,
         x: u32,
         y: u32,
         options_json: String,
@@ -879,7 +894,7 @@ mod browser_bindings {
     #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
     pub fn render_zarr_tile_rgba_with_handle(
         url: String,
-        z: u8,
+        z: f64,
         x: u32,
         y: u32,
         handle: u32,
@@ -907,7 +922,7 @@ mod browser_bindings {
     pub fn render_zarr_tile_rgba_with_handle_cancelable(
         request_id: u32,
         url: String,
-        z: u8,
+        z: f64,
         x: u32,
         y: u32,
         handle: u32,
@@ -937,7 +952,7 @@ mod browser_bindings {
     #[wasm_bindgen(unchecked_return_type = "Promise<WasmTileView>")]
     pub fn render_zarr_tile_view_with_handle(
         url: String,
-        z: u8,
+        z: f64,
         x: u32,
         y: u32,
         handle: u32,
@@ -1105,7 +1120,7 @@ mod browser_bindings {
     enum ZarrOp {
         Open(String, String),
         Tile {
-            z: u8,
+            z: f64,
             x: u32,
             y: u32,
             options: ZarrOptions,
@@ -1160,11 +1175,12 @@ mod browser_bindings {
     #[wasm_bindgen]
     pub async fn render_terrain_tile(
         url: String,
-        z: u8,
+        z: f64,
         x: u32,
         y: u32,
         options_json: String,
     ) -> Result<js_sys::Uint8Array, JsValue> {
+        let z = tile_zoom(z).map_err(to_js_error)?;
         feature_ops::vector_op(engine(), url, VectorOp::Terrain { z, x, y }, options_json).await
     }
 

@@ -82,10 +82,8 @@ fn resolve_contour_bbox_dims(
         .clone()
         .or_else(|| pq.bounds_crs.clone())
         .unwrap_or((CrsModel::WGS84, 4326));
-    let max_dim = if pq.max_size_zero {
-        4096
-    } else if pq.keys.iter().any(|k| k == "max_size") {
-        pq.max_size.clamp(2, 4096)
+    let max_dim = if pq.keys.iter().any(|k| k == "max_size") {
+        pq.image_max_size().max(2)
     } else {
         DEFAULT_CONTOUR_MAX_SIZE
     };
@@ -216,7 +214,7 @@ fn plan_vector_tile_from_query(
         pq.algorithm.as_deref(),
         spec,
         vector_resample(pq, mode),
-        pq.keys.iter().any(|k| k == "buffer"),
+        pq.tile_buffer != cogzilla_tiler::TileBuffer::Default,
         pq.buffer,
         fmt,
     )?;

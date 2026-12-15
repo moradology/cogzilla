@@ -114,6 +114,13 @@ pub(crate) fn resolve_bands_arg(
         (None, Some(v)) => Ok(Some(v)),
         (None, None) => Ok(None),
     }
+    .and_then(|selection| {
+        if let Some(bands) = &selection {
+            cogzilla_tiler::validate_bidx_selection(bands, usize::MAX)
+                .map_err(PyValueError::new_err)?;
+        }
+        Ok(selection)
+    })
 }
 
 /// Resolve canonical `resampling` vs deprecated alias `resample`, defaulting to `default`.
@@ -888,7 +895,9 @@ impl PyDatasetReader {
             stats_opts.percentiles = p;
         }
         if let Some(bins) = histogram_bins {
-            stats_opts.histogram_bins = bins;
+            stats_opts.histogram_bins = cogzilla_tiler::HistogramBins::try_from(bins)
+                .map_err(PyValueError::new_err)?
+                .get() as usize;
         }
         stats_opts.categorical = categorical;
         stats_opts.resample = parse_resample(resolved_resample)?;

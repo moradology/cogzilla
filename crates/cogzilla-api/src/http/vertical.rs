@@ -42,7 +42,13 @@ pub(super) fn tile_elevation_output(
         .map(|a| cogzilla_tiler::lookup_algorithm(a).map(|d| d.id));
     match alg {
         Some(Some(AlgorithmId::Terrarium)) if ct == "image/png" => Ok(ElevationOutput::Terrarium),
-        Some(Some(AlgorithmId::TerrainRgb)) if ct == "image/png" => Ok(ElevationOutput::TerrainRgb),
+        Some(Some(AlgorithmId::TerrainRgb)) if ct == "image/png" => Ok(
+            if pq.terrain_rgb == cogzilla_tiler::TerrainRgbSpec::DEFAULT {
+                ElevationOutput::TerrainRgb
+            } else {
+                ElevationOutput::TerrainRgbCustom(pq.terrain_rgb)
+            },
+        ),
         Some(_) => Err(unsupported()),
         None => match fmt {
             OutputFormat::RawF32 => Ok(ElevationOutput::RawF32),

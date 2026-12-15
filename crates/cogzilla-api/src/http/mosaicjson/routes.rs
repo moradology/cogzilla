@@ -499,7 +499,7 @@ where
         resolve_bbox_dst_crs(pq),
         pq.coord_crs_epsg,
         explicit_dims,
-        pq.max_size,
+        pq.image_max_size(),
         pq.width,
         pq.height,
     )?;
@@ -555,7 +555,7 @@ async fn handle_mosaic_bbox(
         pq.coord_crs_epsg,
         pq.coord_crs_3857,
         explicit_dims,
-        pq.max_size,
+        pq.image_max_size(),
         pq.width,
         pq.height,
     )?;

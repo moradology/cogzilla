@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use cogzilla_tiler::CrsModel;
 use cogzilla_tiler::OutputFormat;
-use cogzilla_tiler::algorithms::DemParams;
 use cogzilla_tiler::zarr::{
     ResolvedTemporalAxis, ZarrBandSelection, ZarrOpenOpts, ZarrRenderOpts, ZarrRenderSpec,
     ZarrRenderSpecParams, build_zarr_render_spec, zarr_expression_max_band,
@@ -73,16 +72,12 @@ impl ZarrQuery {
     }
 
     pub(super) fn buffer_explicit(&self) -> bool {
-        self.has_key(&["buffer"])
+        self.common.tile_buffer != cogzilla_tiler::TileBuffer::Default
     }
 
     pub(super) fn max_size(&self) -> Option<u32> {
         self.has_key(&["max_size"])
-            .then_some(if self.common.max_size_zero {
-                0
-            } else {
-                self.common.max_size
-            })
+            .then_some(self.common.max_size.to_raw())
     }
 
     pub(super) fn to_render_opts(&self) -> ZarrRenderOpts {
@@ -243,14 +238,11 @@ pub(super) fn zarr_render_spec_from_query(q: &ZarrQuery) -> Result<ZarrRenderSpe
     q.validate_resample()?;
     let c = &q.common;
     // The effective buffer can be zero after omission, vector clipping or algorithm cropping.
-    if !(0.0..=256.0).contains(&c.buffer) {
-        return Err(ZarrError::InvalidSelection {
-            detail: format!(
-                "effective buffer {} out of range (expected 0 to 256 pixels)",
-                c.buffer
-            ),
-        });
-    }
+    cogzilla_tiler::HalfPixels::from_f64(c.buffer.into()).map_err(|msg| {
+        ZarrError::InvalidSelection {
+            detail: format!("effective buffer {} out of range: {msg}", c.buffer),
+        }
+    })?;
     if let Some(bad) = c.algorithm_params_unread.as_deref() {
         return Err(ZarrError::InvalidSelection {
             detail: format!("algorithm_params is not valid JSON: {bad}"),
@@ -293,31 +285,7 @@ pub(super) fn zarr_render_spec_from_query(q: &ZarrQuery) -> Result<ZarrRenderSpe
         has_rescale: q.rescale.is_some(),
         is_percentile_rescale: q.rescale.is_some_and(|r| r.is_percentile()),
         colormap_type_linear: c.colormap_type_linear,
-        dem: DemParams {
-            azimuth: c.azimuth,
-            azimuth_param: c.azimuth_param,
-            altitude: c.altitude,
-            z_factor: c.z_factor,
-            blend_intensity: c.blend_intensity,
-            multidirectional: c.multidirectional,
-            cast_shadows: c.cast_shadows,
-            ambient_svf: c.ambient_svf,
-            shadow_radius: c.shadow_radius,
-            penumbra_deg: c.penumbra_deg,
-            curvature_kind: c.curvature_kind,
-            dem_normalize: c.dem_normalize,
-            radius: c.radius,
-            tpi_radius_m: c.tpi_radius_m,
-            directions: c.directions,
-            openness_kind: c.openness_kind,
-            minz_opt: c.minz_opt,
-            maxz_opt: c.maxz_opt,
-            contour_increment: c.contour_increment,
-            contour_thickness: c.contour_thickness,
-            contour_minz: c.contour_minz,
-            contour_maxz: c.contour_maxz,
-            nodata_height: c.nodata_height,
-        },
+        dem: crate::http::band_request::dem_params(c),
         threshold: c.threshold,
         speckle_window: c.speckle_window,
         speckle_looks: c.speckle_looks,

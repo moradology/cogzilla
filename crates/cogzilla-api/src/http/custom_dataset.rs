@@ -351,7 +351,7 @@ pub(super) async fn handle(
                     }
                     _ => {
                         let target = Target::Preview {
-                            max_size: pq.max_size.max(1),
+                            max_size: pq.image_max_size(),
                         };
                         dataset.render_target(&target, &plan).await?
                     }
@@ -411,7 +411,7 @@ pub(super) async fn handle(
                 let stats_opts = build_stats_options(&pq, false)?;
                 let opts = cogzilla_tiler::DatasetStatsOpts {
                     stats: stats_opts,
-                    max_size: pq.max_size,
+                    max_size: pq.max_size.to_raw(),
                     unscale: pq.unscale,
                     nodata_override: pq.nodata,
                     ortho: pq.ortho_options(),

@@ -63,6 +63,8 @@
 pub mod coord_scale;
 pub mod datetime;
 pub mod dem;
+mod terrain;
+pub use terrain::{TerrainOverflow, TerrainRgbSpec, TerrainRounding, TerrariumSpec};
 pub mod env_parse;
 #[allow(unsafe_code)]
 pub mod ffi_abi;

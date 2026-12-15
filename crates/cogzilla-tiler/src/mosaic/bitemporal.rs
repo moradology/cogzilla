@@ -849,7 +849,7 @@ async fn composite_temporal_for_bbox<S: CogBlockStore>(
     )
     .await?;
     let empty_err = || TilerError::NotFound("no matching scenes in temporal windows".into());
-    let (out_w, out_h) = if max_size == 0 {
+    let (out_w, out_h) = if crate::MaxSize::from_raw(max_size) == crate::MaxSize::Native {
         let (mode, epochs) = inspect_temporal_window_expr(opts.expr_raw, windows.len())?;
         check_windows_availability(&window_urls, &epochs, mode, empty_err)?;
         let cog = crate::mosaic::engine::stats_reference_cog(

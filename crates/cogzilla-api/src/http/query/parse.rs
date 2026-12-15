@@ -37,7 +37,7 @@ fn parse_pos_u16s(s: &str, err: &str, bad: &mut impl FnMut(&str)) -> Vec<u16> {
     let mut out = Vec::new();
     for tok in s.split(',') {
         match tok.trim().parse::<u16>() {
-            Ok(b) if b >= 1 => out.push(b),
+            Ok(b) if cogzilla_tiler::BandIndex::new(b.into()).is_some() => out.push(b),
             _ => bad(err),
         }
     }
@@ -95,7 +95,7 @@ fn new_parsed_query() -> ParsedQuery {
         resample: super::spec::DEFAULT_RESAMPLE,
         reproject: super::spec::DEFAULT_RESAMPLE,
         tile_size: 256,
-        max_size: 1024,
+        max_size: cogzilla_tiler::MaxSize::from_raw(1024),
         width: None,
         height: None,
         orientation_vertical: false,
@@ -126,6 +126,7 @@ fn new_parsed_query() -> ParsedQuery {
         id_field: None,
         columns: None,
         shape_mask: true,
+        tile_buffer: cogzilla_tiler::TileBuffer::Default,
         buffer: 0.0,
         alg_buffer: None,
         coord_crs_3857: false,
@@ -165,6 +166,7 @@ fn new_parsed_query() -> ParsedQuery {
         contour_maxz: dem.contour_maxz,
         minz_opt: dem.minz_opt,
         nodata_height: dem.nodata_height,
+        terrain_rgb: dem.terrain_rgb,
         maxz_opt: dem.maxz_opt,
         speckle_window: cogzilla_tiler::algorithms::DEFAULT_SPECKLE_WINDOW,
         speckle_looks: cogzilla_tiler::algorithms::DEFAULT_SPECKLE_LOOKS as f32,
@@ -188,7 +190,6 @@ fn new_parsed_query() -> ParsedQuery {
         colormap_space: cogzilla_tiler::ColormapSpace::Srgb,
         uv_frame: cogzilla_tiler::UvFrame::Auto,
         vector_field_route: false,
-        max_size_zero: false,
         zarr_variable: None,
         zarr_group: None,
         zarr_sel: vec![],
@@ -727,7 +728,9 @@ fn parse_single_part(
                     .ok()
                     .or_else(|| crate::http::parsing::parse_u32_like(part).map(u64::from));
                 match parse_u16_like(part) {
-                    Some(0) => bad("band indices are 1-based (>= 1)"),
+                    Some(b) if cogzilla_tiler::BandIndex::new(b.into()).is_none() => {
+                        bad("band indices are 1-based (>= 1)")
+                    }
                     Some(b) => {
                         pq.bidx.push(b);
                         if let Some(zp) = opts.zarr.as_deref_mut() {
@@ -766,6 +769,15 @@ fn finalize_parsed_query(
                 (pq.algorithm.as_deref(), pq.algorithm_params.as_ref())
             {
                 pq.algorithm_error = algorithm_params::check(alg, params).err();
+                if pq.algorithm_error.is_none()
+                    && cogzilla_tiler::lookup_algorithm(alg)
+                        .is_some_and(|def| def.id == cogzilla_tiler::AlgorithmId::TerrainRgb)
+                {
+                    match cogzilla_tiler::algorithms::params::terrain_rgb(params) {
+                        Ok(spec) => pq.terrain_rgb = spec,
+                        Err(msg) => pq.algorithm_error = Some(msg.into()),
+                    }
+                }
             }
         }
         Some(AlgorithmParamsOutcome::NonObject) => {

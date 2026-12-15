@@ -1228,7 +1228,7 @@ async fn handle_cog_map(
                 nat_w_f.round().clamp(1.0, 4096.0) as u32,
                 nat_h_f.round().clamp(1.0, 4096.0) as u32,
             );
-            let cap = pq.max_size.clamp(1, 4096);
+            let cap = pq.image_max_size();
             if nat_w.max(nat_h) <= cap {
                 (nat_w, nat_h)
             } else if nat_w >= nat_h {
@@ -1255,7 +1255,7 @@ async fn handle_cog_map(
                 dst_crs: &dst_crs,
                 wgs_bbox,
                 dst_bbox: out_bbox,
-                max_dim: pq.max_size,
+                max_dim: pq.image_max_size(),
                 q_w: pq.width,
                 q_h: pq.height,
                 ortho: &r.ortho,
@@ -1439,7 +1439,7 @@ async fn handle_cog_preview(
                     dst_crs,
                     wgs_bbox: bbox,
                     dst_bbox,
-                    max_dim: pq.max_size,
+                    max_dim: pq.image_max_size(),
                     q_w: pq.width,
                     q_h: pq.height,
                     ortho: &r.ortho,
@@ -1463,7 +1463,7 @@ async fn handle_cog_preview(
         (d, dst_bbox, out_w, out_h, dst_epsg)
     } else {
         let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
-            let scale = (pq.max_size as f64) / (full.width.max(full.height) as f64);
+            let scale = (pq.image_max_size() as f64) / (full.width.max(full.height) as f64);
             resolve_query_dims(
                 ((full.width as f64 * scale.min(1.0)).ceil() as u32).max(1),
                 ((full.height as f64 * scale.min(1.0)).ceil() as u32).max(1),
@@ -1788,13 +1788,12 @@ async fn compute_whole_cog_statistics_json(
     let ortho = pq.ortho_options();
     let json = if is_dem_alg {
         let bbox = cog_bounds(engine, &cogs[0], &ortho)?;
-        let scale = (pq.max_size as f64) / (full.width.max(full.height) as f64);
-        let (out_w, out_h) = resolve_query_dims(
-            ((full.width as f64 * scale.min(1.0)).ceil() as u32).max(1),
-            ((full.height as f64 * scale.min(1.0)).ceil() as u32).max(1),
-            pq.width,
-            pq.height,
+        let (w, h) = cogzilla_tiler::plan::dims::max_size_dims(
+            full.width,
+            full.height,
+            pq.max_size.capped(4096),
         );
+        let (out_w, out_h) = resolve_query_dims(w, h, pq.width, pq.height);
         let bands = build_dem_bands(pq, &cogs)?;
         let stats_opts = build_stats_options(pq, false)?;
         compute_cog_whole_dem_stats(
@@ -1817,7 +1816,7 @@ async fn compute_whole_cog_statistics_json(
         compute_statistics_with_options_and_ortho(
             &engine.tiler,
             &cogs[0],
-            pq.max_size,
+            pq.max_size.to_raw(),
             None,
             pq.unscale,
             effective_nodata_override(&cogs, pq.nodata),
@@ -1901,8 +1900,22 @@ where
                             Vec::new(),
                         ));
                     }
-                    let (def_w, def_h) = aspect_preserving_dims(bbox, pq_i.max_size);
-                    let (out_w, out_h) = resolve_query_dims(def_w, def_h, pq_i.width, pq_i.height);
+                    let (out_w, out_h) = if pq_i.max_size == cogzilla_tiler::MaxSize::Native {
+                        cogzilla_tiler::plan::dims::resolve_bbox_query_dims_with_ortho(
+                            &eng.tiler,
+                            &cogs_i[0],
+                            &cogzilla_tiler::CrsModel::WGS84,
+                            bbox,
+                            bbox,
+                            0,
+                            pq_i.width,
+                            pq_i.height,
+                            &ortho_i,
+                        )
+                    } else {
+                        let (w, h) = aspect_preserving_dims(bbox, pq_i.image_max_size());
+                        resolve_query_dims(w, h, pq_i.width, pq_i.height)
+                    };
                     let bands = build_dem_bands(&pq_i, &cogs_i)?;
                     let stat = render_wgs84_bbox_stats_style_with_ortho(
                         &eng.tiler,
@@ -1927,7 +1940,7 @@ where
                 let stats = compute_statistics_with_options_and_ortho(
                     &eng.tiler,
                     &cogs_i[0],
-                    pq_i.max_size,
+                    pq_i.max_size.to_raw(),
                     Some(&mask),
                     pq_i.unscale,
                     effective_nodata_override(&cogs_i, pq_i.nodata),

@@ -17,7 +17,7 @@ impl StatsQuery for ParsedQuery {
             style: to_style_inputs(self),
             ortho: self.ortho_options(),
             nodata: self.nodata,
-            max_size: self.max_size,
+            max_size: self.max_size.to_raw(),
             asset_as_band: self.asset_as_band,
             dst_crs: self.dst_crs.as_ref().map(|(c, _)| c),
             coord_crs: self.coord_crs.as_ref(),

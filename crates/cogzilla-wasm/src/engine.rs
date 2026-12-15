@@ -805,9 +805,9 @@ fn resolve_batch_geoboxes(
     let slots = coords
         .iter()
         .map(|&[z_u32, x, y]| {
-            let z = u8::try_from(z_u32).map_err(|_| {
-                WasmError::bad_request(format!("invalid tile zoom z={z_u32} (must be in 0..=255)"))
-            })?;
+            let z = cogzilla_tiler::Zoom::from_f64(z_u32.into())
+                .map_err(WasmError::bad_request)?
+                .get();
             let gb =
                 resolve_tile_geobox_with_tms(tms, z, x, y, 256).map_err(WasmError::bad_request)?;
             valid_count += 1;
@@ -1316,7 +1316,7 @@ impl WasmEngine {
         url: &str,
         bidx: Option<u16>,
     ) -> Result<(CogReader<WasmByteStore>, RenderStyle), WasmError> {
-        if bidx == Some(0) {
+        if bidx.is_some_and(|b| cogzilla_tiler::BandIndex::new(b.into()).is_none()) {
             return Err(WasmError::bad_request("bidx is 1-based"));
         }
         let reader = self.open_reader(url).await?;

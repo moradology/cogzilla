@@ -1018,7 +1018,7 @@ pub enum Target {
     },
     /// Arbitrary georeferenced grid (`GeoBox`).
     Grid(GeoBox),
-    /// Native-grid preview scaled down to fit within `max_size` pixels on the longest edge.
+    /// Native-grid preview scaled down to fit within `max_size` pixels on the longest edge. Zero preserves the native grid.
     Preview { max_size: u32 },
 }
 
@@ -1049,13 +1049,18 @@ impl Target {
                 Some(*size),
             )?),
             Self::Preview { max_size } => {
-                if *max_size == 0 {
-                    return Err(TilerError::BadRequest(
-                        "preview max_size must be non-zero".into(),
-                    ));
-                }
                 let info = info()?;
-                let max = f64::from(*max_size);
+                let max = match crate::MaxSize::from_raw(*max_size) {
+                    crate::MaxSize::Limited(n) => f64::from(n.get()),
+                    crate::MaxSize::Native if info.width > 0 && info.height > 0 => {
+                        f64::from(info.width.max(info.height))
+                    }
+                    crate::MaxSize::Native => {
+                        return Err(TilerError::BadRequest(
+                            "native preview requires a dataset with pixel dimensions".into(),
+                        ));
+                    }
+                };
                 if info.width > 0
                     && info.height > 0
                     && let (Some(crs), Some(affine)) = (&info.crs, info.native_affine)
@@ -1203,6 +1208,13 @@ pub struct DatasetStatsOpts {
     pub stats: StatsOptions,
     /// RPC orthorectification options (default: [`OrthoOptions::default`]).
     pub ortho: OrthoOptions,
+}
+
+#[cfg(feature = "zonal")]
+impl DatasetStatsOpts {
+    pub fn size(&self) -> crate::MaxSize {
+        self.max_size.into()
+    }
 }
 
 #[cfg(feature = "zonal")]

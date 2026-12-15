@@ -43,11 +43,10 @@ pub struct ZarrRenderSpecParams<'a> {
 
 /// Validate query render parameters and compile a [`ZarrRenderSpec`].
 pub fn build_zarr_render_spec(p: ZarrRenderSpecParams<'_>) -> Result<ZarrRenderSpec, ZarrError> {
-    if !p.buffer.is_finite() || p.buffer < 0.0 || p.buffer > 256.0 {
-        return Err(ZarrError::InvalidSelection {
-            detail: format!("buffer {} out of range [0, 256]", p.buffer),
-        });
-    }
+    // This is the effective margin, including omitted or fully cropped buffers.
+    crate::HalfPixels::from_f64(p.buffer.into()).map_err(|msg| ZarrError::InvalidSelection {
+        detail: format!("buffer {} out of range: {msg}", p.buffer),
+    })?;
     if p.complex_mode == Some(ComplexMode::Coherence) {
         return Err(ZarrError::InvalidSelection {
             detail:

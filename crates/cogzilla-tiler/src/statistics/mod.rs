@@ -233,8 +233,8 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 (w, h)
             }
             (None, None) => {
-                let cap = if opts.max_size_explicit && max_size > 0 {
-                    max_size.clamp(1, 4096)
+                let cap = if opts.max_size_explicit {
+                    crate::MaxSize::from_raw(max_size).capped(4096)
                 } else {
                     4096
                 };

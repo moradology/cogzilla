@@ -569,7 +569,7 @@ fn dem_horn_indexed_u8(
 fn eval_terrain_rgb_u32(elev: f32) -> u32 {
     if (params.alg_mode == 3u) {
         // Terrarium: split integer/fractional before +32768 to avoid f32 ULP rounding at [32768, 65536).
-        let ec = clamp(elev, -32768.0, 32767.99609375);
+        let ec = clamp(elev, -32768.0, 32767.0);
         let ef = floor(ec);
         let vi = u32(i32(ef) + 32768);
         let r = (vi >> 8u) & 0xffu;
@@ -582,15 +582,15 @@ fn eval_terrain_rgb_u32(elev: f32) -> u32 {
         // (-0.05 -> 99999) inputs.
         let et = trunc(elev);
         let base = (et + 10000.0) * 10.0;
-        // Exact FastTwoSum for `10.0 * rem = 8.0 * rem + 2.0 * rem` so non-FMA backends
-        // (Lavapipe) match CPU f64 round-half-up identically on decimal half-steps (-0.05f32 -> 99999).
+        // Exact rounding error for `10.0 * rem` via FMA so Metal fast-math cannot fold
+        // `r2 - ((r8 + r2) - r8)` to zero on decimal half-steps (-0.05f32 -> 99999).
         let rem = elev - et;
-        let r8 = 8.0 * rem;
-        let r2 = 2.0 * rem;
-        let r10 = r8 + r2;
-        let r10_err = r2 - (r10 - r8);
-        let r10_half = r10 + 0.5;
-        let frac = floor(r10_half) - select(0.0, 1.0, r10_half == floor(r10_half) && r10_err < 0.0);
+        let r10 = 10.0 * rem;
+        let r10_err = fma(10.0, rem, -r10);
+        // The integer base is even. WGSL round selects the even neighbor at a tie.
+        let lower = floor(r10);
+        let frac = select(round(r10), lower + select(0.0, 1.0, r10_err > 0.0),
+                          r10 - lower == 0.5 && r10_err != 0.0);
         let enc = u32(clamp(base + frac, 0.0, 16777215.0));
         let r = (enc >> 16u) & 0xffu;
         let g = (enc >> 8u) & 0xffu;

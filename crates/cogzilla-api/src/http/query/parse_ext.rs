@@ -259,7 +259,10 @@ pub(super) fn parse_extended_param(
         "buffer" => {
             match crate::api::parsing::tile_buffer(percent_decode(v).parse().ok(), opts.vector_tile)
             {
-                Ok(buf) => pq.buffer = buf,
+                Ok(buf) => {
+                    pq.tile_buffer = buf;
+                    pq.buffer = buf.pixels();
+                }
                 Err(msg) => bad(msg),
             }
         }
@@ -325,13 +328,12 @@ pub(super) fn parse_extended_param(
                 _ => bad("expected tile_scale in 1..=4"),
             }
         }
-        "max_size" => match parse_u32_like(v) {
-            Some(ms) => {
-                pq.max_size_zero = ms == 0;
-                pq.max_size = if ms == 0 { 4096 } else { ms.clamp(1, 4096) };
+        "max_size" => {
+            match parse_u32_like(&percent_decode(v)).map(cogzilla_tiler::MaxSize::from_raw) {
+                Some(size) => pq.max_size = size,
+                None => bad("expected a number"),
             }
-            None => bad("expected a number"),
-        },
+        }
         "quality" => {
             let dec = percent_decode(v);
             let trimmed = dec.trim();

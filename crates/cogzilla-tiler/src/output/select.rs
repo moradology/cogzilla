@@ -304,7 +304,7 @@ mod compat {
                 "format must not be empty (use png, webp, jpg, avif, jxl, f32, npy, or tif)".into(),
             )),
             other => Err(TilerError::BadRequest(format!(
-                "unsupported format '.{other}' (use .png, .webp, .jpg, .avif, .jxl, or .f32)"
+                "unsupported format '.{other}' (use .png, .webp, .jpg, .avif, .jxl, .f32, .npy, or .tif)"
             ))),
         }
     }

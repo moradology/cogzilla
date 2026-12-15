@@ -575,7 +575,7 @@ fn stats_grid_dims<S: CogBlockStore>(
     bbox: [f64; 4],
     max_size: u32,
 ) -> Result<(u32, u32), TilerError> {
-    if max_size == 0
+    if crate::MaxSize::from_raw(max_size) == crate::MaxSize::Native
         && let Some(first) = assets.first()
     {
         let (_, w, h, source, _, _, _) = first.crs_and_bounds_with_ortho(ctx, ortho)?;

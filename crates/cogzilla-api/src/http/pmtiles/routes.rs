@@ -613,12 +613,12 @@ async fn handle_tile(
         )));
     }
     // Omission and algorithm cropping can yield an effective buffer of zero.
-    if !(0.0..=256.0).contains(&pq.buffer) {
-        return Err(TilerError::BadRequest(format!(
-            "effective buffer {} out of range (expected 0 to 256 pixels)",
+    cogzilla_tiler::HalfPixels::from_f64(pq.buffer.into()).map_err(|msg| {
+        TilerError::BadRequest(format!(
+            "effective buffer {} out of range: {msg}",
             pq.buffer
-        )));
-    }
+        ))
+    })?;
 
     let pmtiles = &engine.tiler.pmtiles;
     let color_formula = pq.parse_color_formula()?;

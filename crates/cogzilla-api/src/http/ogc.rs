@@ -119,7 +119,7 @@ pub(super) fn build_wmts_params<'a>(
 
 pub(super) fn effective_bbox_max_size(pq: &ParsedQuery) -> u32 {
     if pq.keys.iter().any(|k| k == "max_size") {
-        pq.max_size
+        pq.image_max_size()
     } else {
         4096
     }
@@ -518,7 +518,7 @@ pub(super) fn build_tile_request_for_tms(
 pub(super) fn stats_inputs(pq: &ParsedQuery) -> core_stats_opts::StatsInputs<'_> {
     use crate::http::query::HistogramBinsSpec;
     let (histogram_bins, histogram_edges) = match &pq.histogram_bins {
-        Some(HistogramBinsSpec::Count(n)) => (Some(*n), None),
+        Some(HistogramBinsSpec::Count(n)) => (Some(n.get() as usize), None),
         Some(HistogramBinsSpec::Edges(edges)) => (None, Some(edges.as_slice())),
         None => (None, None),
     };
@@ -533,7 +533,8 @@ pub(super) fn stats_inputs(pq: &ParsedQuery) -> core_stats_opts::StatsInputs<'_>
         bidx: &pq.bidx,
         width: pq.width,
         height: pq.height,
-        max_size_explicit: !pq.max_size_zero && pq.keys.iter().any(|k| k == "max_size"),
+        max_size_explicit: pq.max_size.as_limit().is_some()
+            && pq.keys.iter().any(|k| k == "max_size"),
         area_weighted: pq.area_weighted,
         expr_raw: pq.expr_raw.as_deref(),
         algorithm: pq.algorithm.as_deref(),
