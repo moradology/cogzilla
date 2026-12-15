@@ -716,6 +716,35 @@ fn resolve_query_dims_and_zoom_range_handle_overrides_and_edge_cases() {
 }
 
 #[test]
+fn non_finite_aspects_keep_both_dimensions_positive() {
+    for bad in [f64::NAN, f64::INFINITY] {
+        let (w, h) = fit_long_side(bad, 256);
+        assert!(w > 0 && h > 0);
+        for (dx, dy) in [(bad, bad), (bad, 1.0), (1.0, bad)] {
+            let bbox = [0.0, 0.0, dx, dy];
+            assert_eq!(bbox_aspect_dims(bbox, 256, None, None), (256, 256));
+            assert_eq!(bbox_aspect_dims(bbox, 256, Some(64), None), (64, 64));
+        }
+    }
+}
+
+#[test]
+fn aspect_sizing_snaps_reprojection_noise_before_ceil() {
+    let dx = 1000.0;
+    let dy = 1000.0 + 1e-7;
+    assert_eq!(resolve_query_dims_f64(dx, dy, Some(256), None), (256, 256));
+    assert_eq!(resolve_query_dims_f64(dy, dx, None, Some(256)), (256, 256));
+    assert_eq!(
+        bbox_aspect_dims([0.0, 0.0, dx, dy], 512, Some(256), None),
+        (256, 256)
+    );
+    assert_eq!(
+        resolve_query_dims_f64(dx, dx + 1e-5, Some(256), None),
+        (256, 257)
+    );
+}
+
+#[test]
 fn aspect_sizing_uses_the_original_ratio_before_ceil_and_limits() {
     for (w, h, cap, width, height, expected) in [
         (5, 3, 1024, Some(2), None, (2, 2)),

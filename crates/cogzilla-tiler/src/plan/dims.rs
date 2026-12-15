@@ -28,7 +28,7 @@ pub fn bbox_aspect_dims(
     let dx = (bbox[2] - bbox[0]).abs();
     let dy = (bbox[3] - bbox[1]).abs();
     let cap = crate::MaxSize::from_raw(max_size).capped(4096);
-    if dx <= 0.0 || dy <= 0.0 {
+    if !dx.is_finite() || !dy.is_finite() || dx <= 0.0 || dy <= 0.0 {
         return resolve_query_dims(cap, cap, width, height);
     }
     if width.is_some() || height.is_some() {
@@ -37,13 +37,20 @@ pub fn bbox_aspect_dims(
     fit_long_side(dy / dx, cap)
 }
 
+/// Ignore reprojection noise just above an integer pixel count. Bound the
+/// tolerance at the render limit so it stays subpixel even for large rasters.
+fn ceil_snapped(side: f64, limit: u32) -> u32 {
+    let tolerance = 1e-9 * side.clamp(1.0, 4096.0);
+    ((side - tolerance).ceil() as u32).clamp(1, limit)
+}
+
 fn fit_long_side(ratio: f64, max_size: u32) -> (u32, u32) {
+    let max_size = max_size.max(1);
     let max_s = f64::from(max_size);
-    let short = |side: f64| side.ceil().clamp(1.0, max_s) as u32;
     if ratio > 1.0 {
-        (short(max_s / ratio), max_size)
+        (ceil_snapped(max_s / ratio, max_size), max_size)
     } else {
-        (max_size, short(max_s * ratio))
+        (max_size, ceil_snapped(max_s * ratio, max_size))
     }
 }
 
@@ -180,20 +187,8 @@ pub fn resolve_bbox_query_dims_with_ortho<S: CogBlockStore>(
                         nat_w_f.round().clamp(1.0, cap as f64) as u32,
                         nat_h_f.round().clamp(1.0, cap as f64) as u32,
                     )
-                } else if nat_w_f >= nat_h_f {
-                    (
-                        cap,
-                        ((nat_h_f / nat_w_f) * cap as f64)
-                            .ceil()
-                            .clamp(1.0, cap as f64) as u32,
-                    )
                 } else {
-                    (
-                        ((nat_w_f / nat_h_f) * cap as f64)
-                            .ceil()
-                            .clamp(1.0, cap as f64) as u32,
-                        cap,
-                    )
+                    fit_long_side(nat_h_f / nat_w_f, cap)
                 }
             }
             _ => resolve_query_dims_f64(nat_w_f, nat_h_f, q_w, q_h),
@@ -402,12 +397,12 @@ pub fn resolve_query_dims_f64(
         (Some(w), Some(h)) => (w.clamp(1, 4096), h.clamp(1, 4096)),
         (Some(w), None) => {
             let w = w.clamp(1, 4096);
-            let h = ((f64::from(w) * ratio).ceil() as u32).clamp(1, 4096);
+            let h = ceil_snapped(f64::from(w) * ratio, 4096);
             (w, h)
         }
         (None, Some(h)) => {
             let h = h.clamp(1, 4096);
-            let w = ((f64::from(h) / ratio).ceil() as u32).clamp(1, 4096);
+            let w = ceil_snapped(f64::from(h) / ratio, 4096);
             (w, h)
         }
         (None, None) => (
