@@ -300,7 +300,14 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             return_mask,
             unscale: opts.unscale,
         };
-        if scenes.len() == 1 && method == Selection::First && opts.output_dtype.is_none() {
+        if scenes.len() == 1
+            && method == Selection::First
+            && opts.output_dtype.is_none()
+            && first_bands
+                .as_ref()
+                .and_then(RenderStyle::terrain_nodata_fill)
+                .is_none()
+        {
             let Some(d) = tracker.observe_render(
                 render_scene_crs_bbox(tiler, &make_scene_params(scene_fmt, true, opts.return_mask))
                     .await,

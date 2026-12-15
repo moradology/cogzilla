@@ -249,14 +249,14 @@ fn f64_or_widened_f32_preserves_whole_scene_tuple_and_precision() {
         .flat_map(f64::to_le_bytes)
         .collect();
     assert!(!super::feed_f64_or_widened_f32_to_fold(
-        &mut fold, &f64_scene, 2, None, None, false
+        &mut fold, &f64_scene, 2, None, None, false, 0.0
     ));
     let f32_scene: Vec<u8> = [99.0f32, 7.0]
         .into_iter()
         .flat_map(f32::to_le_bytes)
         .collect();
     assert!(super::feed_f64_or_widened_f32_to_fold(
-        &mut fold, &f32_scene, 2, None, None, false
+        &mut fold, &f32_scene, 2, None, None, false, 0.0
     ));
     let sel = fold.finish().unwrap();
     assert_eq!(sel.values, vec![1_000_000_000_001.0, 7.0]);

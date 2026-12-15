@@ -510,7 +510,7 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
             bbox,
             4326,
             SampleType::Float32,
-            Some(-9999.0),
+            Some(0.0),
             |b, _, _| {
                 if b == 0 { 20.0 } else { -5.0 }
             },
@@ -540,7 +540,7 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
             bbox,
             4326,
             SampleType::Float64,
-            Some(-9999.0),
+            Some(0.0),
             |b, _, _| {
                 if b == 0 { 20.0 } else { -5.0 }
             },
@@ -621,9 +621,10 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
     }
 
     // Test 3a: LastBandHigh negative-sentinel absent_as on f32 branch
+    // The second scene has an absent score of -9999. Reusing the first scene’s zero would beat -5.
     let lb_f32 = vec![
-        vec!["mem://crs_lb_f32_s1.tif".to_string()],
         vec!["mem://crs_lb_f32_s2.tif".to_string()],
+        vec!["mem://crs_lb_f32_s1.tif".to_string()],
     ];
     let mut p_lb32 = base_params(&lb_f32, bbox, wgs84_ref());
     p_lb32.fixed_dims = Some((4, 4));
@@ -641,9 +642,10 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
     );
 
     // Test 3b: LastBandHigh negative-sentinel absent_as on f64 branch
+    // The second scene has an absent score of -9999. Reusing the first scene’s zero would beat -5.
     let lb_f64 = vec![
-        vec!["mem://crs_lb_f64_s1.tif".to_string()],
         vec!["mem://crs_lb_f64_s2.tif".to_string()],
+        vec!["mem://crs_lb_f64_s1.tif".to_string()],
     ];
     let mut p_lb64 = base_params(&lb_f64, bbox, wgs84_ref());
     p_lb64.fixed_dims = Some((4, 4));
@@ -965,4 +967,70 @@ async fn numeric_first_only_opens_scenes_needed_for_coverage() {
 fn wgs84_ref() -> &'static CrsModel {
     static W: std::sync::OnceLock<CrsModel> = std::sync::OnceLock::new();
     W.get_or_init(|| CrsModel::WGS84)
+}
+
+#[tokio::test]
+async fn terrain_fill_leaves_holes_for_later_scenes() {
+    let bbox = [0., 0., 8., 8.];
+    let store = MemoryByteStore::new();
+    let mut scenes = Vec::new();
+    for (uri, col, value) in [("mem://front.tif", 0, 10.), ("mem://back.tif", 1, 20.)] {
+        store.insert(
+            uri,
+            make_cog(
+                1,
+                8,
+                8,
+                bbox,
+                4326,
+                SampleType::Uint8,
+                Some(0.),
+                |_, x, _| if x == col { value } else { 0. },
+            ),
+        );
+        scenes.push(vec![uri.to_string()]);
+    }
+    let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+    let mut p = base_params(&scenes, bbox, wgs84_ref());
+    p.style.algorithm = Some("terrarium");
+    p.style.dem_params.nodata_height = Some(42.);
+    p.has_algorithm = true;
+    p.format = Some((OutputFormat::Png, "image/png"));
+    let (bytes, _) = render_crs_bbox_mosaic(&tiler, &p).await.unwrap();
+    let (_, _, rgba) = cogzilla_codec::png::decode_png_rgba(&bytes).unwrap();
+    assert_eq!(
+        &rgba[..12],
+        &[128, 10, 0, 255, 128, 20, 0, 255, 128, 42, 0, 255]
+    );
+}
+
+#[tokio::test]
+async fn count_array_masks_only_pixels_outside_polygon() {
+    let bbox = [0., 0., 8., 8.];
+    let (mask, _) = PolygonMask::from_geojson(&serde_json::json!({
+        "type":"Polygon","coordinates":[[[0,0],[4,0],[4,8],[0,8],[0,0]]]
+    }))
+    .unwrap();
+    for kind in [SampleType::Float32, SampleType::Float64] {
+        let store = MemoryByteStore::new();
+        let uri = "mem://count.tif";
+        store.insert(
+            uri,
+            make_cog(1, 8, 8, bbox, 4326, kind, Some(0.), |_, x, _| {
+                if x == 1 { 0. } else { 10. }
+            }),
+        );
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let scenes = vec![vec![uri.into()]];
+        let mut p = base_params(&scenes, bbox, wgs84_ref());
+        p.mask = Some(&mask);
+        p.selection = Some(Selection::Count);
+        p.want_array = true;
+        let (out, _) = render_crs_bbox_mosaic(&tiler, &p).await.unwrap();
+        let start = 10 + usize::from(u16::from_le_bytes([out[8], out[9]]));
+        let (values, alpha) = out[start..].split_at(64);
+        assert_eq!(&values[..2], &[1, 0]);
+        assert_eq!(&alpha[..2], &[255, 255]);
+        assert_eq!(alpha[7], 0);
+    }
 }

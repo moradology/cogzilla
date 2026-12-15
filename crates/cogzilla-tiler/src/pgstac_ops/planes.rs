@@ -123,6 +123,14 @@ pub struct WindowReadParams<'a> {
     pub nodata: Option<f64>,
 }
 
+pub(super) fn apply_exclusion_mask<T: Copy>(values: &mut [T], inside: &[bool], nan: T) {
+    for (value, &keep) in values.iter_mut().zip(inside) {
+        if !keep {
+            *value = nan;
+        }
+    }
+}
+
 impl Window {
     pub fn dims(&self) -> (u32, u32) {
         match self {
@@ -408,11 +416,7 @@ impl Window {
                     })
                     .await?;
                 for plane in &mut planes {
-                    for (v, inside) in plane.iter_mut().zip(inside) {
-                        if !inside {
-                            *v = T::NAN;
-                        }
-                    }
+                    apply_exclusion_mask(plane, inside, T::NAN);
                 }
             }
             return Ok((planes, sample_type, source_nodata));
@@ -661,12 +665,7 @@ impl PlanesTile {
                             true,
                             &mut memory,
                         )?;
-                        let absent = self.nodata.or(item.source_nodata).unwrap_or(0.0);
-                        OpenFold::new(
-                            new.absent_as(T::from_f64(absent)),
-                            item.sample_type,
-                            item.dtype_rule,
-                        )
+                        OpenFold::new(new, item.sample_type, item.dtype_rule)
                     }
                 };
                 if item.bands.len() != open.bands()
@@ -684,7 +683,16 @@ impl PlanesTile {
                     method if method.by_last_band() => open.bands() - 1,
                     _ => open.bands(),
                 };
-                let step = if let Some(ref sb) = item.score_bands {
+                let step = if self.selection.by_last_band() {
+                    let absent = self.nodata.or(item.source_nodata).unwrap_or(0.0);
+                    open.push_last_band_scene(
+                        item.bands.iter().flatten().copied(),
+                        item.dtype_rule,
+                        item.integer,
+                        T::from_f64(absent),
+                        None,
+                    )
+                } else if let Some(ref sb) = item.score_bands {
                     open.push_scene_with_score_slices(
                         item.bands.iter().flatten().copied(),
                         sb,
@@ -714,10 +722,31 @@ impl PlanesTile {
                 }
             }
         }
-        Ok(fold_step.map(FoldStep::into_closed).and_then(|c| {
+        let mut result = fold_step.map(FoldStep::into_closed).and_then(|c| {
             let (fold, sample_type, widest) = c.into_parts();
             finish(fold).map(|selected| (selected, sample_type, widest))
-        }))
+        });
+        // Count turns missing observations into valid zeros, including outside the cutline.
+        if self.selection == Selection::Count
+            && let Some((selected, _, _)) = &mut result
+            && let Window::Part {
+                mask: Some((mask, inside)),
+                burn_mask,
+                bbox,
+                mercator,
+                width,
+                height,
+                ..
+            } = &self.window
+        {
+            let inside = inside
+                .get_or_try_init(|| async {
+                    burn_mask(mask, *bbox, (*width as usize, *height as usize), *mercator)
+                })
+                .await?;
+            apply_exclusion_mask(&mut selected.values, inside, T::NAN);
+        }
+        Ok(result)
     }
 
     pub async fn mosaic<S: CogBlockStore>(
