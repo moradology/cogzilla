@@ -197,6 +197,46 @@ export function parseContentRange(header) {
   return { start, end, total };
 }
 
+class TruncatedRangeError extends Error {}
+
+// A bounded request can only be shortened by a confirmed EOF. CORS may hide
+// Content-Range, in which case require the entire requested length before reuse.
+function responseRange(resp, requested) {
+  const raw = resp.headers.get('content-range');
+  const range = raw === null
+    ? { start: requested.start, end: requested.end, total: null }
+    : parseContentRange(raw);
+  const length = resp.headers.get('content-length');
+  const expectedEnd = range?.total == null ? requested.end : Math.min(requested.end, range.total - 1);
+  if (!range || !Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end) ||
+      range.start !== requested.start || range.end < range.start ||
+      (range.total !== null && (!Number.isSafeInteger(range.total) || range.end >= range.total)) ||
+      range.end !== expectedEnd ||
+      (length !== null && (!/^\d+$/.test(length) || Number(length) !== range.end - range.start + 1))) {
+    resp.body?.cancel?.().catch(() => {});
+    if (range && range.start === requested.start && range.end < expectedEnd) {
+      throw new TruncatedRangeError('Truncated Content-Range');
+    }
+    throw new Error('Invalid Content-Range or Content-Length for requested range');
+  }
+  return { ...range, etag: resp.headers.get('etag'), lastModified: resp.headers.get('last-modified') };
+}
+
+function subrangeResponse(buf, range, item) {
+  const headers = new Headers();
+  if (range.etag) headers.set('etag', range.etag);
+  if (range.lastModified) headers.set('last-modified', range.lastModified);
+  if (range.total !== null && item.start >= range.total) {
+    headers.set('content-range', `bytes */${range.total}`);
+    return new Response(null, { status: 416, headers });
+  }
+  const end = Math.min(item.end, range.end);
+  const slice = buf.subarray(item.start - range.start, end - range.start + 1);
+  headers.set('content-length', String(slice.byteLength));
+  headers.set('content-range', `bytes ${item.start}-${end}/${range.total ?? '*'}`);
+  return new Response(slice, { status: 206, headers });
+}
+
 function getValidator(headers) {
   if (!headers) return null;
   const etag = headers.get('etag');
@@ -704,14 +744,15 @@ export class SharedFetchPool {
 
   _storeCache(bucket, rangeHeader, payload) {
     if (this.maxCacheBytes === 0) return;
-    if (payload.validator) {
-      const prevVer = this._urlVersion.get(bucket);
-      if (prevVer !== payload.validator) {
-        if (prevVer || this._totalSize.has(bucket) || this._urlSpans.has(bucket)) {
-          this._invalidateBucket(bucket);
-        }
-        this._bumpUrlGeneration(bucket);
+    const previous = this._urlVersion.get(bucket) ?? null;
+    const previousSize = this._totalSize.get(bucket);
+    const sizeChanged = previousSize != null && payload.total != null && previousSize !== payload.total;
+    if (previous !== payload.validator || sizeChanged) {
+      if (previous || previousSize != null || this._urlSpans.has(bucket)) {
+        this._invalidateBucket(bucket);
       }
+      // A size conflict also disqualifies older flights carrying the same validator.
+      this._bumpUrlGeneration(bucket, { explicit: sizeChanged });
     }
     const total = payload.total ?? this._totalSize.get(bucket);
     const key = `${bucket}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}`;
@@ -1025,19 +1066,11 @@ export class SharedFetchPool {
       });
       if (spanRec) spanRec.flight = entry;
 
-      const notifySpanWaiters = (buf, received, resp) => {
+      const notifySpanWaiters = (buf, received, meta) => {
         if (!spanRec) return;
         spanRec.buf = buf;
         spanRec.received = received;
-        if (!spanRec.streamMeta) {
-          const etag = resp.headers.get('etag');
-          const lm = resp.headers.get('last-modified');
-          const cr = resp.headers.get('content-range');
-          const totalMatch = cr && /\/(\d+|\*)$/.exec(cr);
-          spanRec.streamMeta = { etag, lm, totalStr: totalMatch ? totalMatch[1] : '*' };
-        }
-        if (spanRec.waiters.length === 0) return;
-        const meta = spanRec.streamMeta;
+        spanRec.streamMeta = meta;
         let i = 0;
         while (i < spanRec.waiters.length) {
           const w = spanRec.waiters[i];
@@ -1045,7 +1078,7 @@ export class SharedFetchPool {
             spanRec.waiters.splice(i, 1);
             continue;
           }
-          const relEnd = w.end - spanRec.start + 1;
+          const relEnd = w.end - meta.start + 1;
           if (relEnd <= received) {
             spanRec.waiters.splice(i, 1);
             if (received < spanRec.end - spanRec.start + 1) {
@@ -1078,6 +1111,13 @@ export class SharedFetchPool {
           }
           // Headers received -> browser has completed & cached the OPTIONS preflight.
           releaseGate('warmed');
+          const range = resp.status === 206 && explicitRange ? responseRange(resp, explicitRange) : null;
+          const expected = range && range.end - range.start + 1;
+          const canStream = range && resp.headers.has('content-range');
+          const onProgress = (out, received) => {
+            init._onStreamChunk?.(out, received, range);
+            notifySpanWaiters(out, received, range);
+          };
           let buf;
           let capped200 = false;
           let cappedContentLength = null;
@@ -1088,7 +1128,7 @@ export class SharedFetchPool {
             cappedContentLength = bounded.contentLength;
           } else if (
             (typeof init._onStreamChunk === 'function' || spanRec) &&
-            resp.status === 206 &&
+            canStream &&
             resp.body &&
             typeof resp.body.getReader === 'function'
           ) {
@@ -1105,71 +1145,46 @@ export class SharedFetchPool {
             if (effectiveBodyStallMs > 0) {
               buf = await this._stream206WithResumeHedge(
                 url,
-                explicitRange,
+                range,
                 forwardInit,
                 resp,
                 knownLen,
                 effectiveBodyStallMs,
                 effectiveMinBps,
-                (out, received) => {
-                  init._onStreamChunk?.(out, received, resp);
-                  notifySpanWaiters(out, received, resp);
-                },
+                onProgress,
               );
             } else {
               const reader = resp.body.getReader();
-              let out = knownLen > 0 ? new Uint8Array(knownLen) : null;
-              const chunks = out ? null : [];
+              let out = new Uint8Array(knownLen);
               let received = 0;
               try {
                 for (;;) {
                   const { done, value } = await reader.read();
                   if (done) break;
                   if (!value || value.byteLength === 0) continue;
-                  if (out) {
-                    if (received + value.byteLength > out.byteLength) {
-                      const grown = new Uint8Array(Math.max(out.byteLength * 2, received + value.byteLength));
-                      grown.set(out.subarray(0, received), 0);
-                      out = grown;
-                    }
-                    out.set(value, received);
-                    received += value.byteLength;
-                    init._onStreamChunk?.(out, received, resp);
-                    notifySpanWaiters(out, received, resp);
-                  } else {
-                    chunks.push(value);
-                    received += value.byteLength;
-                    const merged = new Uint8Array(received);
-                    let off = 0;
-                    for (const c of chunks) {
-                      merged.set(c, off);
-                      off += c.byteLength;
-                    }
-                    init._onStreamChunk?.(merged, received, resp);
-                    notifySpanWaiters(merged, received, resp);
+                  const next = received + value.byteLength;
+                  if (next > expected) {
+                    reader.cancel().catch(() => {});
+                    throw new Error('Body exceeds Content-Range');
                   }
+                  if (next > out.byteLength) {
+                    const grown = new Uint8Array(Math.min(expected, Math.max(next, out.byteLength * 2)));
+                    grown.set(out);
+                    out = grown;
+                  }
+                  out.set(value, received);
+                  received = next;
+                  onProgress(out, received);
                 }
               } finally {
-                try {
-                  reader.releaseLock();
-                } catch {
-                  // ignore
-                }
+                reader.releaseLock();
               }
-              if (out) {
-                buf = received === out.byteLength ? out : out.subarray(0, received);
-              } else {
-                buf = new Uint8Array(received);
-                let off = 0;
-                for (const c of chunks) {
-                  buf.set(c, off);
-                  off += c.byteLength;
-                }
-              }
+              buf = out.subarray(0, received);
             }
           } else {
             buf = new Uint8Array(await resp.arrayBuffer());
           }
+          if (range && buf.byteLength !== expected) throw new Error('Body length contradicts Content-Range');
           const validator = getValidator(resp.headers);
           // CORS may hide Content-Range. A known size of the same version still locates
           // a complete suffix body; a changed validator must establish its own extent.
@@ -1180,7 +1195,7 @@ export class SharedFetchPool {
             ? { start: knownSize - buf.byteLength, end: knownSize - 1, total: knownSize }
             : null;
           const rawCr = resp.headers.get('content-range');
-          const cr = resp.status === 200 ? null : (parseContentRange(rawCr) ?? inferredTail);
+          const cr = resp.status === 200 ? null : (range ?? parseContentRange(rawCr) ?? inferredTail);
           const unsatisfiableTotal =
             resp.status === 416 && rawCr
               ? (() => {
@@ -1291,6 +1306,11 @@ export class SharedFetchPool {
 
       signal?.addEventListener('abort', onAbort, { once: true });
 
+      // baseFetch may synchronously abort its caller. Still observe the flight's rejection.
+      if (signal?.aborted) {
+        signal.removeEventListener('abort', onAbort);
+        onAbort();
+      }
       flight.promise.then(
         (record) => {
           signal?.removeEventListener('abort', onAbort);
@@ -1321,22 +1341,9 @@ export class SharedFetchPool {
 
   _joinInFlightSpan(spanRec, explicitRange, signal) {
     if (signal?.aborted) return Promise.reject(makeAbortError());
-    const len = explicitRange.end - explicitRange.start + 1;
-    const relStart = explicitRange.start - spanRec.start;
-    const relEnd = relStart + len;
-
-    // Fast path: bytes already arrived in the live streaming buffer!
-    if (spanRec.buf && spanRec.streamMeta && relEnd <= spanRec.received) {
-      const slice = spanRec.buf.slice(relStart, relEnd);
-      const outHdrs = new Headers();
-      outHdrs.set('content-length', String(slice.byteLength));
-      outHdrs.set(
-        'content-range',
-        `bytes ${explicitRange.start}-${explicitRange.start + slice.byteLength - 1}/${spanRec.streamMeta.totalStr}`,
-      );
-      if (spanRec.streamMeta.etag) outHdrs.set('etag', spanRec.streamMeta.etag);
-      if (spanRec.streamMeta.lm) outHdrs.set('last-modified', spanRec.streamMeta.lm);
-      return Promise.resolve(new Response(slice, { status: 206, headers: outHdrs }));
+    const meta = spanRec.streamMeta;
+    if (meta && explicitRange.end - meta.start + 1 <= spanRec.received) {
+      return subrangeResponse(spanRec.buf, meta, explicitRange);
     }
 
     const flight = spanRec.flight;
@@ -1354,18 +1361,7 @@ export class SharedFetchPool {
           consumer.settled = true;
           signal?.removeEventListener('abort', onAbort);
           flight.removeConsumer(consumer);
-          resolveResponse(resolve, reject, () => {
-            const slice = buf.slice(relStart, Math.min(relEnd, buf.byteLength));
-            const outHdrs = new Headers();
-            outHdrs.set('content-length', String(slice.byteLength));
-            outHdrs.set(
-              'content-range',
-              `bytes ${explicitRange.start}-${explicitRange.start + slice.byteLength - 1}/${meta.totalStr}`,
-            );
-            if (meta.etag) outHdrs.set('etag', meta.etag);
-            if (meta.lm) outHdrs.set('last-modified', meta.lm);
-            return new Response(slice, { status: 206, headers: outHdrs });
-          });
+          resolveResponse(resolve, reject, () => subrangeResponse(buf, meta, explicitRange));
         },
       };
 
@@ -1387,24 +1383,9 @@ export class SharedFetchPool {
           consumer.settled = true;
           signal?.removeEventListener('abort', onAbort);
           flight.removeConsumer(consumer);
-          resolveResponse(resolve, reject, () => {
-            if (record.status === 206 && record.start !== null) {
-              const rStart = explicitRange.start - record.start;
-              const rEnd = rStart + len;
-              const slice = record.bytes.slice(rStart, Math.min(rEnd, record.bytes.byteLength));
-              const outHdrs = new Headers();
-              outHdrs.set('content-length', String(slice.byteLength));
-              outHdrs.set(
-                'content-range',
-                `bytes ${explicitRange.start}-${explicitRange.start + slice.byteLength - 1}/${record.total ?? '*'}`,
-              );
-              if (record.etag) outHdrs.set('etag', record.etag);
-              if (record.lastModified) outHdrs.set('last-modified', record.lastModified);
-              return new Response(slice, { status: 206, headers: outHdrs });
-            } else {
-              return this._buildResponse(record);
-            }
-          });
+          resolveResponse(resolve, reject, () => record.status === 206
+            ? subrangeResponse(record.bytes, record, explicitRange)
+            : this._buildResponse(record));
         },
         (err) => {
           if (waiter.settled) return;
@@ -1694,14 +1675,12 @@ export class SharedFetchPool {
               return;
             }
             if (!value || value.byteLength === 0) continue;
-            const copyLen = Math.min(value.byteLength, knownLen - pos);
-            if (copyLen > 0) {
-              out.set(copyLen === value.byteLength ? value : value.subarray(0, copyLen), pos);
-              pos += copyLen;
-              if (pos > received) {
-                received = pos;
-                onProgress(out, received);
-              }
+            if (pos + value.byteLength > knownLen) throw new Error('Body exceeds Content-Range');
+            out.set(value, pos);
+            pos += value.byteLength;
+            if (pos > received) {
+              received = pos;
+              onProgress(out, received);
             }
             if (pos >= knownLen) {
               finish(false);
@@ -1771,16 +1750,20 @@ export class SharedFetchPool {
               signal: hedgeAc.signal,
             });
             const hedgeValidator = getValidator(hResp.headers);
-            const hedgeCr = parseContentRange(hResp.headers.get('content-range'));
             if (
               settled ||
               hResp.status !== 206 ||
               !hResp.body ||
               hedgeValidator !== primaryValidator ||
-              !hedgeCr ||
-              hedgeCr.start !== resumeStart
+              !hResp.headers.has('content-range')
             ) {
               hResp.body?.cancel?.().catch(() => {});
+              return;
+            }
+            const hedgeCr = responseRange(hResp, { start: resumeStart, end: explicitRange.end });
+            if (hedgeCr.end !== explicitRange.end ||
+                (explicitRange.total != null && hedgeCr.total != null && hedgeCr.total !== explicitRange.total)) {
+              hResp.body.cancel().catch(() => {});
               return;
             }
             hedgeReader = hResp.body.getReader();
@@ -1797,14 +1780,15 @@ export class SharedFetchPool {
                 return;
               }
               if (!value || value.byteLength === 0) continue;
-              const copyLen = Math.min(value.byteLength, knownLen - hPos);
-              if (copyLen > 0) {
-                out.set(copyLen === value.byteLength ? value : value.subarray(0, copyLen), hPos);
-                hPos += copyLen;
-                if (hPos > received) {
-                  received = hPos;
-                  onProgress(out, received);
-                }
+              if (hPos + value.byteLength > knownLen) {
+                hedgeReader.cancel().catch(() => {});
+                return;
+              }
+              out.set(value, hPos);
+              hPos += value.byteLength;
+              if (hPos > received) {
+                received = hPos;
+                onProgress(out, received);
               }
               if (hPos >= knownLen) {
                 finish(true);
@@ -2400,6 +2384,10 @@ export class SharedFetchPool {
             fallbackSingleFetch(false);
             return;
           }
+          if (totalStr !== '*' && acc.totalStr !== '*' && totalStr !== acc.totalStr) {
+            part.reject(new Error('Inconsistent split range totals'));
+            return;
+          }
           if (acc.validator === undefined) {
             acc.validator = strongEtag;
             acc.etag = etag;
@@ -2431,6 +2419,10 @@ export class SharedFetchPool {
             const m = cr && /^bytes\s+\*\/(\d+)$/i.exec(cr.trim());
             const total = m ? Number(m[1]) : acc.totalStr !== '*' ? Number(acc.totalStr) : null;
             if (total !== null && Number.isFinite(total) && pStart >= total) {
+              if (acc.totalStr !== '*' && Number(acc.totalStr) !== total) {
+                part.reject(new Error('Inconsistent split range totals'));
+                return;
+              }
               acc.totalStr = String(total);
               partRec.received = 0;
               acc.remaining -= 1;
@@ -2451,7 +2443,9 @@ export class SharedFetchPool {
           abortOtherParts();
           it.resolved = true;
           it._cleanup?.();
-          it.reject(err);
+          it.reject(err instanceof TruncatedRangeError
+            ? new Error('Truncated split range response', { cause: err })
+            : err);
         },
       };
       acc.releaseSiblings.push(() => releaseSpanFor(part));
@@ -2475,52 +2469,34 @@ export class SharedFetchPool {
       }
     }
 
-    const deliverSubrange = (it, buf, etag, lm, totalStr) => {
+    const deliverSubrange = (it, buf, range) => {
       if (it.resolved || it.aborted || it._spanAborted) return;
       it.resolved = true;
       livePending -= 1;
       it._cleanup?.();
-      const relStart = it.start - spanStart;
-      const relEnd = Math.min(relStart + it.len, buf.byteLength);
-      if (it._onSlice) {
-        // `_onSlice` copies immediately into `acc.buf`, so a zero-copy subarray avoids an extra copy.
-        it._onSlice(buf.subarray(relStart, relEnd), etag, lm, totalStr);
+      if (it._onSlice && (range.total === null || it.start < range.total)) {
+        const offset = it.start - range.start;
+        it._onSlice(buf.subarray(offset, offset + it.len), range.etag, range.lastModified, String(range.total ?? '*'));
         return;
       }
-      resolveResponse(it.resolve, it.reject, () => {
-        const slice = buf.slice(relStart, relEnd);
-        const outHdrs = new Headers();
-        outHdrs.set('content-length', String(slice.byteLength));
-        outHdrs.set('content-range', `bytes ${it.start}-${it.start + slice.byteLength - 1}/${totalStr}`);
-        if (etag) outHdrs.set('etag', etag);
-        if (lm) outHdrs.set('last-modified', lm);
-        return new Response(slice, { status: 206, headers: outHdrs });
-      });
+      resolveResponse(it.resolve, it.reject, () => subrangeResponse(buf, range, it));
     };
 
-    let streamMeta = null;
     const onStreamChunk = enableStreaming
-      ? (buf, received, resp) => {
-          if (!streamMeta) {
-            const etag = resp.headers.get('etag');
-            const lm = resp.headers.get('last-modified');
-            const cr = resp.headers.get('content-range');
-            const totalMatch = cr && /\/(\d+|\*)$/.exec(cr);
-            streamMeta = { etag, lm, totalStr: totalMatch ? totalMatch[1] : '*' };
-          }
+      ? (buf, received, range) => {
           while (pendingHead < pending.length) {
             const it = pending[pendingHead];
             if (it.resolved || it.aborted || it._spanAborted) {
               pendingHead += 1;
               continue;
             }
-            const relEnd = it.end - spanStart + 1;
+            const relEnd = it.end - range.start + 1;
             if (relEnd > received) break;
             pendingHead += 1;
             if (received < spanEnd - spanStart + 1) {
               this._stats.streamedEarlyWakeups += 1;
             }
-            deliverSubrange(it, buf, streamMeta.etag, streamMeta.lm, streamMeta.totalStr);
+            deliverSubrange(it, buf, range);
           }
         }
       : undefined;
@@ -2549,17 +2525,13 @@ export class SharedFetchPool {
         if (isStreamingComplete()) return;
 
         const status = resp.status;
-        const etag = resp.headers.get('etag');
-        const lm = resp.headers.get('last-modified');
-        const cr = resp.headers.get('content-range');
-        const totalMatch = cr && /\/(\d+|\*)$/.exec(cr);
-        const totalStr = totalMatch ? totalMatch[1] : '*';
+        const range = status === 206 ? responseRange(resp, ws) : null;
         const buf = new Uint8Array(await resp.arrayBuffer());
         for (let i = pendingHead; i < pending.length; i++) {
           const it = pending[i];
           if (it.resolved || it.aborted || it._spanAborted) continue;
           if (status === 206) {
-            deliverSubrange(it, buf, etag, lm, totalStr);
+            deliverSubrange(it, buf, range);
           } else {
             it.resolved = true;
             livePending -= 1;
