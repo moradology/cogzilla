@@ -168,9 +168,13 @@ pub(super) fn mosaic_render_format(
     bands: &cogzilla_tiler::RenderStyle,
     sample_type: SampleType,
 ) -> OutputFormat {
-    // Dispersion has its own dtype and no source palette. Painting a byte scene
-    // here would discard fractions before the final GeoTIFF retyping step.
-    if ct == GEOTIFF_CONTENT_TYPE && pq.pixel_selection.is_dispersion() {
+    // Dispersion on unscaled uint8 has its own float dtype and no source palette.
+    // Painting a byte scene here would discard fractions before the final GeoTIFF
+    // retyping step; wider source dtypes already stay on the f32/GPU fold lane.
+    if ct == GEOTIFF_CONTENT_TYPE
+        && pq.pixel_selection.is_dispersion()
+        && sample_type == SampleType::Uint8
+    {
         render_output_format(fmt, ct, pq, None, bands, SampleType::Float64, true)
     } else {
         render_output_format(fmt, ct, pq, source, bands, sample_type, true)
