@@ -125,7 +125,71 @@ pub enum CompressionCodec {
     Brotli,
 }
 
+/// Verified leading bytes only. A prefix does not certify the rest of the stream.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DecodedPrefix {
+    bytes: Vec<u8>,
+    expected_total: usize,
+}
+
+impl DecodedPrefix {
+    /// Exactly the bytes produced by the prefix decoder.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    /// Exclusive end of the verified range, measured from byte zero.
+    pub fn decoded_end(&self) -> usize {
+        self.bytes.len()
+    }
+    /// Expected length of the complete decoded stream.
+    pub fn expected_total(&self) -> usize {
+        self.expected_total
+    }
+    /// Take ownership of just the verified bytes.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
 impl CompressionCodec {
+    /// Decode the complete stream, requiring exactly `expected` bytes across all frames.
+    pub fn decode_exact(self, data: &[u8], expected: usize) -> Result<Vec<u8>, CodecError> {
+        let bytes = match self {
+            Self::Zstd => zstd_to_vec(data, expected)?,
+            Self::Deflate => inflate_to_vec(data, expected, DeflateWrapper::Zlib)?,
+            Self::Gzip => inflate_to_vec(data, expected, DeflateWrapper::Gzip)?,
+            Self::Brotli => self.decompress(data, expected)?,
+        };
+        if bytes.len() != expected {
+            return Err(CodecError::SizeMismatch {
+                expected,
+                got: bytes.len(),
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// Decode a proper prefix. Fall back to a full read on `None`, including for
+    /// codecs without a prefix decoder and streams requiring checksum verification.
+    pub fn decode_prefix(
+        self,
+        data: &[u8],
+        end: usize,
+        expected_total: usize,
+    ) -> Result<Option<DecodedPrefix>, CodecError> {
+        if self != Self::Zstd || end >= expected_total || !zstd_prefix_supported() {
+            return Ok(None);
+        }
+        let mut bytes = vec![0; end];
+        if zstd_prefix_into(data, &mut bytes, Some(expected_total))? != Some(end) {
+            return Ok(None);
+        }
+        Ok(Some(DecodedPrefix {
+            bytes,
+            expected_total,
+        }))
+    }
+
     /// Compress `data` at the requested compression `level`.
     ///
     /// Out-of-range levels are clamped to each codec's valid range (`0..=12` for libdeflater /
@@ -227,14 +291,7 @@ fn decompress_deflate_capped(
     })
 }
 
-#[cfg(any(
-    feature = "brotli",
-    feature = "deflate",
-    all(
-        feature = "zstd",
-        not(all(feature = "c-codecs", not(target_arch = "wasm32")))
-    )
-))]
+#[cfg(any(feature = "brotli", feature = "deflate"))]
 fn read_to_vec_capped(
     reader: &mut dyn std::io::Read,
     init_cap: usize,
@@ -1065,6 +1122,14 @@ pub fn validate_zstd_header(src: &[u8], max_out: usize) -> Result<(), CodecError
 
 #[cfg(not(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32"))))]
 pub fn validate_zstd_header(src: &[u8], max_out: usize) -> Result<(), CodecError> {
+    validate_pure_zstd_header(src, max_out)
+}
+
+#[cfg(any(
+    test,
+    not(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32")))
+))]
+fn validate_pure_zstd_header(src: &[u8], max_out: usize) -> Result<(), CodecError> {
     if src.len() < 4 {
         return Err(CodecError::ZstdHeader("truncated zstd frame"));
     }
@@ -1270,28 +1335,83 @@ pub fn zstd_into(src: &[u8], dst: &mut [u8]) -> Result<usize, CodecError> {
     not(all(feature = "c-codecs", not(target_arch = "wasm32")))
 ))]
 pub fn zstd_into(src: &[u8], dst: &mut [u8]) -> Result<usize, CodecError> {
+    decode_zstd_frames(src, dst.len(), |offset, bytes| {
+        dst[offset..offset + bytes.len()].copy_from_slice(bytes);
+    })
+}
+
+// StreamingDecoder stops after one frame and exposes (but does not compare) its
+// checksum. Drain each frame before comparing, including when the budget is exhausted.
+#[cfg(all(
+    feature = "zstd",
+    any(test, not(all(feature = "c-codecs", not(target_arch = "wasm32"))))
+))]
+fn decode_zstd_frames(
+    mut src: &[u8],
+    limit: usize,
+    mut emit: impl FnMut(usize, &[u8]),
+) -> Result<usize, CodecError> {
     use std::io::Read;
-    validate_zstd_header(src, dst.len())?;
-    let mut dec = ruzstd::decoding::StreamingDecoder::new(src)
-        .map_err(|_| CodecError::ZstdHeader("corrupt zstd frame header"))?;
-    let mut total = 0usize;
-    while total < dst.len() {
-        let n = dec
-            .read(&mut dst[total..])
-            .map_err(|_| CodecError::Zstd(1))?;
-        if n == 0 {
+    let mut total = 0;
+    let mut buf = [0; 8192];
+    loop {
+        validate_pure_zstd_header(src, limit - total).map_err(|err| match err {
+            CodecError::SizeMismatch { got, .. } => CodecError::SizeMismatch {
+                expected: limit,
+                got: total.saturating_add(got),
+            },
+            other => other,
+        })?;
+        // Skippable frames have an independent little-endian payload length.
+        if let [0x50..=0x5f, 0x2a, 0x4d, 0x18, rest @ ..] = src {
+            let Some((len, payload)) = rest.split_first_chunk::<4>() else {
+                return Err(CodecError::ZstdHeader("truncated skippable frame"));
+            };
+            let n = usize::try_from(u32::from_le_bytes(*len)).map_err(|_| CodecError::Zstd(1))?;
+            src = payload
+                .get(n..)
+                .ok_or(CodecError::ZstdHeader("truncated skippable frame"))?;
+        } else {
+            let start = total;
+            let has_size = src[4] & 0xe0 != 0;
+            let mut dec = ruzstd::decoding::StreamingDecoder::new(src)
+                .map_err(|_| CodecError::ZstdHeader("corrupt zstd frame header"))?;
+            loop {
+                let n = dec.read(&mut buf).map_err(|_| CodecError::Zstd(1))?;
+                if n == 0 {
+                    break;
+                }
+                if n > limit - total {
+                    return Err(CodecError::SizeMismatch {
+                        expected: limit,
+                        got: total.saturating_add(n),
+                    });
+                }
+                emit(total, &buf[..n]);
+                total += n;
+            }
+            if !dec.decoder.is_finished()
+                || (has_size && dec.decoder.content_size() != (total - start) as u64)
+            {
+                return Err(CodecError::ZstdHeader(
+                    "incomplete or incorrect frame content size",
+                ));
+            }
+            if src[4] & 4 != 0 {
+                let checksum = dec
+                    .decoder
+                    .get_checksum_from_data()
+                    .ok_or(CodecError::ZstdHeader("truncated zstd content checksum"))?;
+                if Some(checksum) != dec.decoder.get_calculated_checksum() {
+                    return Err(CodecError::ZstdHeader("zstd content checksum mismatch"));
+                }
+            }
+            src = dec.into_inner();
+        }
+        if src.is_empty() {
             return Ok(total);
         }
-        total += n;
     }
-    let mut extra = [0u8; 1];
-    if dec.read(&mut extra).map_err(|_| CodecError::Zstd(1))? > 0 {
-        return Err(CodecError::SizeMismatch {
-            expected: dst.len(),
-            got: dst.len().saturating_add(1),
-        });
-    }
-    Ok(total)
 }
 
 #[cfg(not(feature = "zstd"))]
@@ -1465,6 +1585,7 @@ pub fn zstd_prefix_into(
             };
             // SAFETY: `ZSTD_isError` and `ZSTD_getErrorCode` inspect the return code only.
             if unsafe { zstd_sys::ZSTD_isError(rc) } != 0 {
+                // SAFETY: rc is an error code returned by ZSTD_decompressStream.
                 if unsafe { zstd_sys::ZSTD_getErrorCode(rc) }
                     == zstd_sys::ZSTD_ErrorCode::ZSTD_error_frameParameter_windowTooLarge
                 {
@@ -1607,25 +1728,16 @@ pub fn decompress_zstd_limited(src: &[u8], max_out_bytes: usize) -> Result<Vec<u
     not(all(feature = "c-codecs", not(target_arch = "wasm32")))
 ))]
 pub fn decompress_zstd_limited(src: &[u8], max_out_bytes: usize) -> Result<Vec<u8>, CodecError> {
-    match validate_zstd_header(src, max_out_bytes) {
-        Err(CodecError::SizeMismatch { .. }) => {
-            return Err(CodecError::OutputLimitExceeded {
+    let mut out = Vec::with_capacity(src.len().min(max_out_bytes));
+    decode_zstd_frames(src, max_out_bytes, |_, bytes| out.extend_from_slice(bytes)).map_err(
+        |e| match e {
+            CodecError::SizeMismatch { .. } => CodecError::OutputLimitExceeded {
                 limit: max_out_bytes,
-            });
-        }
-        other => other?,
-    }
-    let mut dec = ruzstd::decoding::StreamingDecoder::new(src)
-        .map_err(|_| CodecError::ZstdHeader("corrupt zstd frame header"))?;
-    read_to_vec_capped(
-        &mut dec,
-        src.len(),
-        max_out_bytes,
-        |_| CodecError::Zstd(1),
-        |_| CodecError::OutputLimitExceeded {
-            limit: max_out_bytes,
+            },
+            other => other,
         },
-    )
+    )?;
+    Ok(out)
 }
 
 #[cfg(not(feature = "zstd"))]
@@ -2396,15 +2508,18 @@ fn decode_tile_rows_exact_impl(
             got: compressed.len(),
         })?;
     // For sub-byte types (`Uint1`/`Uint4`), also bound the unpacked 1-byte-per-sample allocation.
-    let _unpacked_bytes = (ifd.tile_width as usize)
-        .checked_mul(tile_h as usize)
-        .and_then(|n| n.checked_mul(bands_in_tile))
-        .and_then(|n| n.checked_mul(ifd.sample_type.bytes_per_sample()))
-        .filter(|&b| b > 0 && b <= MAX_DECODED_TILE_BYTES)
-        .ok_or(CodecError::SizeMismatch {
-            expected: MAX_DECODED_TILE_BYTES,
-            got: compressed.len(),
-        })?;
+    let _unpacked_bytes = cogzilla_raster::RasterLayout::try_new(
+        ifd.tile_width,
+        tile_h,
+        bands_in_tile,
+        ifd.sample_type.bytes_per_sample(),
+    )
+    .map(cogzilla_raster::RasterLayout::total_bytes)
+    .filter(|&b| b > 0 && b <= MAX_DECODED_TILE_BYTES)
+    .ok_or(CodecError::SizeMismatch {
+        expected: MAX_DECODED_TILE_BYTES,
+        got: compressed.len(),
+    })?;
 
     // Never apply GDAL_NODATA to an ExtraSamples alpha channel (e.g. GDAL_NODATA=255 on RGBA
     // would turn opaque alpha=255 into NaN and blank every pixel). For U8/U16, raw samples stay
@@ -2694,7 +2809,7 @@ fn decode_tile_rows_exact_impl(
                 }
                 raw_slice.fill(0);
                 let tile_w = ifd.tile_width as usize;
-                let mask = decoded.mask.as_deref();
+                let mask = decoded.mask.as_deref().filter(|_| apply_lerc_mask);
                 #[inline(always)]
                 fn copy_lerc_samples<T: Copy, const N: usize>(
                     raw: &mut [u8],
@@ -2873,7 +2988,7 @@ fn decode_tile_rows_exact_impl(
         // LERC NaN masking), not optional alpha masking, so always apply it even when chunky alpha
         // masking is deferred or handled by a sidecar.
         #[cfg(feature = "lerc")]
-        if apply_lerc_mask && let Some(ref m) = lerc_int_mask {
+        if let Some(ref m) = lerc_int_mask {
             apply_mask_to_tile(&mut tile, m);
         }
         #[cfg(not(feature = "lerc"))]

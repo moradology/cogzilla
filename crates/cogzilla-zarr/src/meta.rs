@@ -190,6 +190,8 @@ pub struct ArrayMeta {
     /// [`ArrayMeta::stored_dtype`], while sample decoding and nodata comparisons use the
     /// unsigned [`ArrayMeta::dtype`].
     pub cf_unsigned: bool,
+    /// Cached numeric chunk plan. Set to `None` when constructing metadata manually.
+    pub stage_plan: Option<std::sync::Arc<crate::codecs::StagePlan>>,
 }
 
 /// Why a listed array cannot be decoded: the metadata field and what is wrong with its value.
@@ -508,6 +510,7 @@ impl ArrayMeta {
             attributes,
             unreadable,
             cf_unsigned: false,
+            stage_plan: None,
         }
         .finalize_cf(v.get("fill_value"))?;
         // CF needs the actual dtype failure, even when an earlier codec error wins for reads.
@@ -682,22 +685,7 @@ impl ArrayMeta {
             }
         }
         // v3 states byte order in the `bytes` codec rather than in the dtype.
-        let require_bytes_endian = string_dtype.is_none() && dtype.bytes_per_sample() > 1;
-        let mut endianness = Endianness::Little;
-        let mut seen_bytes_endian = false;
-        for c in &codecs {
-            if c.name == "bytes" {
-                let parsed = parse_bytes_codec_endian(
-                    &c.configuration,
-                    require_bytes_endian,
-                    "codecs[].configuration.endian",
-                )?;
-                if !seen_bytes_endian {
-                    endianness = parsed;
-                    seen_bytes_endian = true;
-                }
-            }
-        }
+        let endianness = v3_endianness(&codecs)?;
 
         let chunk_key = match v.get("chunk_key_encoding") {
             None | Some(Value::Null) => ChunkKeyEncoding::Default { separator: '/' },
@@ -809,6 +797,7 @@ impl ArrayMeta {
             attributes,
             unreadable,
             cf_unsigned: false,
+            stage_plan: None,
         }
         .finalize_cf(v.get("fill_value"))
     }
@@ -843,22 +832,7 @@ impl ArrayMeta {
                 configuration: c.configuration.clone(),
             })
             .collect();
-        let require_bytes_endian = string_dtype.is_none() && dtype.bytes_per_sample() > 1;
-        let mut endianness = Endianness::Little;
-        let mut seen_bytes_endian = false;
-        for c in &codecs {
-            if c.name == "bytes" {
-                let parsed = parse_bytes_codec_endian(
-                    &c.configuration,
-                    require_bytes_endian,
-                    "codecs[].configuration.endian",
-                )?;
-                if !seen_bytes_endian {
-                    endianness = parsed;
-                    seen_bytes_endian = true;
-                }
-            }
-        }
+        let endianness = v3_endianness(&codecs)?;
 
         let chunk_key = match meta.chunk_key {
             zarr_virtual::ChunkKeyEncoding::V2 { separator } => ChunkKeyEncoding::V2 { separator },
@@ -888,6 +862,7 @@ impl ArrayMeta {
             attributes,
             unreadable,
             cf_unsigned: false,
+            stage_plan: None,
         }
         .finalize_cf(meta.fill_value.as_ref())
     }
@@ -919,6 +894,20 @@ impl ArrayMeta {
                         .fill_value_typed
                         .and_then(StorageFillValue::as_scalar_f64);
                 }
+            }
+        }
+        if self.unreadable.is_none() && !self.is_string() {
+            // Preserve listing of arrays with unsupported codecs or malformed
+            // shards. Their specific errors are reported when selected for reading.
+            match crate::codecs::StagePlan::for_array(&self, "") {
+                Ok(plan) => self.stage_plan = Some(plan),
+                Err(
+                    e @ ZarrError::BadField {
+                        field: "codecs[].configuration.endian",
+                        ..
+                    },
+                ) => return Err(e),
+                Err(_) => {}
             }
         }
         Ok(self)
@@ -1402,6 +1391,16 @@ fn parse_v3_separator(enc: &Value, default: char) -> Result<char, ZarrError> {
             detail: format!("expected \"/\" or \".\", got {other}"),
         }),
     }
+}
+
+// Read the declared order for CF fill decoding. The stage plan checks whether
+// the wire type requires an explicit order, including after dtype changes.
+fn v3_endianness(codecs: &[CodecSpec]) -> Result<Endianness, ZarrError> {
+    codecs
+        .iter()
+        .find(|c| c.name == "bytes")
+        .map(|c| parse_bytes_codec_endian(&c.configuration, false, "codecs[].configuration.endian"))
+        .unwrap_or(Ok(Endianness::Little))
 }
 
 /// Parse and validate the `"endian"` field of a Zarr v3 `bytes` codec configuration.

@@ -362,7 +362,7 @@ where
             Some(GetRange::Suffix(n)) => {
                 store.check_external_uri(uri)?;
                 Ok(store
-                    .get_suffix_with_size(uri, n)
+                    .get_external_suffix_with_size(uri, n)
                     .await?
                     .map(|(raw, total)| GetResult::new(raw).with_total_size(total)))
             }
@@ -737,6 +737,17 @@ where
                 Some(parts) => parts.into_iter().map(|b| Some(Vec::from(b))).collect(),
                 None => vec![None; ranges.len()],
             })
+        })
+    }
+
+    fn get_external_suffix_with_size<'a>(
+        &'a self,
+        uri: &'a str,
+        n: u64,
+    ) -> BoxFuture<'a, Result<Option<crate::store::SuffixWithSize>, ZarrError>> {
+        Box::pin(async move {
+            self.authorize(uri)?;
+            self.backing.get_external_suffix_with_size(uri, n).await
         })
     }
 

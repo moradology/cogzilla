@@ -464,7 +464,6 @@ impl Fold<f32> {
                             *k = v;
                         }
                     }
-                    return;
                 }
                 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
                 {

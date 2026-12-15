@@ -1943,7 +1943,10 @@ where
             let valid_w = ifd_w.saturating_sub(tx.saturating_mul(tile_w)).min(tile_w);
             let valid_h = ifd_h.saturating_sub(ty.saturating_mul(tile_h)).min(tile_h);
             if let (Some(plan), Some(full_len)) = (prefix_plan_ref, full_compressed_len) {
-                let Some(plane) = plan.try_extract_plane_from_prefix(&raw, full_len, &key)? else {
+                let Some(plane) = plan
+                    .try_extract_plane_from_prefix(&raw, full_len, &key)?
+                    .and_then(|decoded| decoded.into_plane(plan))
+                else {
                     return Ok::<_, ZarrError>((slot, None, None));
                 };
                 let band = decode_plane(&plane, valid_w, valid_h);

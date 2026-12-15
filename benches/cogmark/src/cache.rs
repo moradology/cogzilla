@@ -76,6 +76,7 @@ fn rss() -> Option<u64> {
             len,
         )
     };
+    // SAFETY: Only a full proc_taskinfo write reaches the closure.
     (read == len).then(|| unsafe { info.assume_init() }.pti_resident_size)
 }
 #[cfg(target_os = "linux")]
