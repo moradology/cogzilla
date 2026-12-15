@@ -276,10 +276,6 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
     cogs: &[Arc<OpenedCog>],
     p: &PansharpenStripParams<'_>,
 ) -> Result<Bytes, TilerError> {
-    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-    if let Some(bytes) = try_render_pansharpen_gpu(ctx, cogs, p).await? {
-        return Ok(bytes);
-    }
     let PansharpenStripParams {
         asset_bands,
         eff_bbox,
@@ -340,8 +336,8 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
     let ramps = cogzilla_raster::RescaleSpec::rgb(rescale_min, rescale_max);
 
     let npix = w * h;
-    // Reserve aggregate working memory once at the request level (full output + one strip of
-    // `count` bands) so per-strip sub-renders do not self-contend (#1759).
+    // Admit both backends once for the full output plus one strip. The GPU resolves
+    // grids directly and CPU strip renders use the same lease via the preleased path.
     let out_bytes = cogzilla_rt::checked_working_bytes(&[npix, if is_float { 12 } else { 4 }])
         .ok_or_else(|| {
             TilerError::Work(
@@ -370,6 +366,11 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
     } else {
         cogzilla_rt::WorkingMemoryLease::inert()
     };
+
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    if let Some(bytes) = try_render_pansharpen_gpu(ctx, cogs, p).await? {
+        return Ok(bytes);
+    }
 
     let mut out_planes = if is_float {
         [vec![0.0f32; npix], vec![0.0f32; npix], vec![0.0f32; npix]]

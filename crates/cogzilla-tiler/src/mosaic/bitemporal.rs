@@ -232,13 +232,14 @@ pub fn check_windows_availability(
     mode: EpochFootprintMode,
     empty_err: fn() -> TilerError,
 ) -> Result<(), TilerError> {
+    let missing = |&ep: &usize| {
+        ep.checked_sub(1)
+            .and_then(|i| window_urls.get(i))
+            .is_none_or(Vec::is_empty)
+    };
     let empty = match mode {
-        EpochFootprintMode::Intersection => referenced_epochs
-            .iter()
-            .any(|&ep| window_urls.get(ep - 1).is_none_or(Vec::is_empty)),
-        EpochFootprintMode::Union => referenced_epochs
-            .iter()
-            .all(|&ep| window_urls.get(ep - 1).is_none_or(Vec::is_empty)),
+        EpochFootprintMode::Intersection => referenced_epochs.iter().any(missing),
+        EpochFootprintMode::Union => referenced_epochs.iter().all(missing),
     };
     if empty {
         return Err(empty_err());

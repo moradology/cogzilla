@@ -42,11 +42,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          count=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${GITHUB_SHA}&status=completed&per_page=20" \
-            --jq '[.workflow_runs[] | select(.conclusion == "success")] | length')
-          echo "Completed successful CI runs for ${GITHUB_SHA}: ${count}"
-          if [ "${count:-0}" -lt 1 ]; then
-            echo "::error::Refusing to release ${GITHUB_SHA}: no successful CI workflow run found for this commit."
+          passed_sha=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=${GITHUB_SHA}&per_page=1" \
+            --jq '.workflow_runs[0] | select(.conclusion == "success") | .head_sha')
+          if [[ "$passed_sha" != "$GITHUB_SHA" ]]; then
+            echo "::error::Refusing to release ${GITHUB_SHA} without a successful main push CI run for this commit."
             exit 1
           fi
 
@@ -54,6 +53,7 @@ jobs:
     name: Binary (${{ matrix.target }})
     needs: verify-ci
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -136,6 +136,7 @@ jobs:
     name: Image (${{ matrix.platform }})
     needs: verify-ci
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     permissions:
       contents: read
       packages: write
@@ -185,8 +186,9 @@ jobs:
 
   image-manifest:
     name: Image manifest
-    needs: image
+    needs: [image, binaries]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: write
@@ -230,6 +232,7 @@ jobs:
     name: GitHub release
     needs: [binaries, image-manifest]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:

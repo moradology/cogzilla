@@ -31,6 +31,7 @@ jobs:
   image:
     name: Image (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -79,6 +80,7 @@ jobs:
     name: Image manifest (:main)
     needs: image
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@v4
         with:

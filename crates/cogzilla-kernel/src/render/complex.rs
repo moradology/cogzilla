@@ -84,6 +84,7 @@ pub fn sample_complex_footprint_f64(
         return (f64::NAN, f64::NAN);
     }
     let (mut sre, mut sim, mut weight) = (0., 0., 0.);
+    let (mut sre_sq, mut sim_sq) = (0., 0.);
     let mut single = None;
     for (x, y, area) in cells {
         let (re, im) = src.sample_complex_f64_checked(x, y);
@@ -92,22 +93,26 @@ pub fn sample_complex_footprint_f64(
         }
         single = (weight == 0.).then_some((re, im));
         weight += area;
+        sre += re * area;
+        sim += im * area;
         if mode == ResampleMode::Rms {
-            sre += re * re * area;
-            sim += im * im * area;
-        } else {
-            sre += re * area;
-            sim += im * area;
+            sre_sq += re * re * area;
+            sim_sq += im * im * area;
         }
     }
     if weight == 0.0 {
         (f64::NAN, f64::NAN)
     } else if mode == ResampleMode::Sum {
         (sre, sim)
-    } else if mode == ResampleMode::Rms {
-        ((sre / weight).sqrt(), (sim / weight).sqrt())
     } else if let Some((re, im)) = single {
         (re + 0.0, im + 0.0)
+    } else if mode == ResampleMode::Rms {
+        // Preserve mean power and use the component means to choose the phase quadrant.
+        let signed_rms = |sum: f64, sum_sq: f64| {
+            let rms = (sum_sq / weight).sqrt();
+            if sum < 0.0 { -rms } else { rms }
+        };
+        (signed_rms(sre, sre_sq), signed_rms(sim, sim_sq))
     } else {
         (sre / weight, sim / weight)
     }

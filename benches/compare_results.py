@@ -105,6 +105,7 @@ def main(argv: list[str] | None = None) -> int:
             ref_map = baseline
             ref_label = "GDAL / TiTiler baseline"
 
+        compared = 0
         regressions: list[str] = []
         for bid, c in cogzilla.items():
             ref = ref_map.get(bid)
@@ -113,11 +114,19 @@ def main(argv: list[str] | None = None) -> int:
             res = regression_pct(c, ref)
             if res is None:
                 continue
+            compared += 1
             pct, detail = res
             if pct > args.fail_regression_pct:
                 regressions.append(
                     f"{bid}: +{pct:.1f}% regression ({detail}, threshold {args.fail_regression_pct:.1f}%)"
                 )
+
+        if compared == 0 and args.fail_regression_pct > 0:
+            print(
+                f"\nRegression gate FAILED against {ref_label}: 0 comparable cases found",
+                file=sys.stderr,
+            )
+            return 1
 
         if regressions:
             print(

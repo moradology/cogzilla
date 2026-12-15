@@ -68,16 +68,23 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p benches/results/corpus_shrunk
-          target/release/cogzilla-server --port 18085 > benches/results/cogzilla_corpus_server.log 2>&1 &
+          target/release/cogzilla-server --bind 127.0.0.1:18085 > benches/results/cogzilla_corpus_server.log 2>&1 &
           SERVER_PID=$!
           trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
 
+          ready=false
           for _ in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:18085/healthz >/dev/null 2>&1; then
+            if curl -sf --max-time 2 http://127.0.0.1:18085/healthz >/dev/null 2>&1; then
+              ready=true
               break
             fi
             sleep 0.5
           done
+          if [[ "$ready" != true ]]; then
+            echo "::error::Corpus server failed to become healthy"
+            cat benches/results/cogzilla_corpus_server.log
+            exit 1
+          fi
 
           ARGS=(
             --cogzilla-url http://127.0.0.1:18085

@@ -306,12 +306,13 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
         per_window_mats.push(Some((band_names, out_rows)));
     }
 
-    let any_missing = referenced_epochs
-        .iter()
-        .any(|&ep| per_window_mats.get(ep - 1).is_none_or(Option::is_none));
-    let all_missing = referenced_epochs
-        .iter()
-        .all(|&ep| per_window_mats.get(ep - 1).is_none_or(Option::is_none));
+    let missing = |&ep: &usize| {
+        ep.checked_sub(1)
+            .and_then(|i| per_window_mats.get(i))
+            .is_none_or(Option::is_none)
+    };
+    let any_missing = referenced_epochs.iter().any(missing);
+    let all_missing = referenced_epochs.iter().all(missing);
     if (mode == EpochFootprintMode::Intersection && any_missing) || all_missing {
         return Err(TilerError::NotFound(
             "no intersecting scenes across temporal windows for requested points".into(),

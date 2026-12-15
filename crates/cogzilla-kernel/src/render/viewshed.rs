@@ -182,7 +182,10 @@ fn run_viewshed(
             }
         })
         .collect();
-    out[or as usize * width + oc as usize] = VIEWSHED_VISIBLE;
+    let obs_idx = or as usize * width + oc as usize;
+    if out[obs_idx] != VIEWSHED_NODATA {
+        out[obs_idx] = VIEWSHED_VISIBLE;
+    }
     let mut closest = vec![f64::INFINITY; width * height];
     if let Some(o) = owner.as_deref_mut() {
         *o = vec![(f64::NAN, f64::NAN); width * height];
