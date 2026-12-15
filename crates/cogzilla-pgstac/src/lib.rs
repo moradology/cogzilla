@@ -1659,7 +1659,14 @@ impl PgStac {
             }
             // The statements differ with the request, so they are not kept: a client cannot
             // grow the connection's statement cache by varying what it sorts and filters by.
-            let matched: i64 = client
+            // Keep the total and page consistent even when the offset yields no rows.
+            let tx = client
+                .build_transaction()
+                .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+                .read_only(true)
+                .start()
+                .await?;
+            let matched: i64 = tx
                 .query_one(&format!("SELECT count(*) FROM searches {filter}"), &params)
                 .await?
                 .try_get(0)
@@ -1677,7 +1684,8 @@ impl PgStac {
             );
             params.push(&limit);
             params.push(&offset);
-            let rows = client.query(&sql, &params).await?;
+            let rows = tx.query(&sql, &params).await?;
+            tx.commit().await?;
             let searches = rows
                 .iter()
                 .map(search_from_row)

@@ -1255,13 +1255,30 @@ pub fn stitch_patches_with_budget(
 ) -> Result<StitchSummary, MlError> {
     let layout = compute_mosaic_layout(patches)?;
 
+    let integer_center_crop =
+        cfg.blend == BlendMode::CenterCrop && patches.iter().all(|p| p.exact_i64.is_some());
+    if cfg.blend == BlendMode::CenterCrop && !integer_center_crop {
+        // Round-trip through i128 because casting back to i64 saturates at i64::MAX.
+        for patch in patches {
+            if let Some(ids) = &patch.exact_i64
+                && let Some(&id) = ids
+                    .iter()
+                    .find(|&&id| (id as f32) as i128 != i128::from(id))
+            {
+                return Err(MlError::InvalidArgument(format!(
+                    "mixed center-crop inputs would lose precision for integer {id} in patch {:?}",
+                    patch.patch_id
+                )));
+            }
+        }
+    }
+
     let features_emitted = match cfg.format {
         StitchOutputFormat::Cog => {
             let ts = cfg.tile_size.max(16);
-            let integer = (cfg.blend == BlendMode::CenterCrop
-                && patches.iter().all(|p| p.exact_i64.is_some()))
-            .then(|| integer_cog_type(patches, cfg.nodata.as_deref()))
-            .transpose()?;
+            let integer = integer_center_crop
+                .then(|| integer_cog_type(patches, cfg.nodata.as_deref()))
+                .transpose()?;
             let (sample, nodata_str, pad, nodata_fill) = if let Some((sample, fill)) = integer {
                 (
                     sample,

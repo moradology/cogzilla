@@ -1506,3 +1506,24 @@ fn mosaic_budget_is_inclusive() {
         std::fs::remove_file(&out).unwrap();
     }
 }
+
+#[test]
+fn center_crop_rejects_lossy_mixed_integer_and_float_cog() {
+    let mut float = integer_patch(1, 0);
+    float.patch_id = "float".into();
+    float.exact_i64 = None;
+    float.affine[2] = 2.0;
+    let cfg = StitchConfig {
+        out: std::env::temp_dir().join(format!("ml-mixed-{}.tif", std::process::id())),
+        blend: BlendMode::CenterCrop,
+        ..Default::default()
+    };
+    for id in [16_777_217, i64::MAX] {
+        assert!(matches!(
+            stitch_patches(&[integer_patch(id, 0), float.clone()], &cfg),
+            Err(MlError::InvalidArgument(msg)) if msg.contains(&id.to_string())
+        ));
+    }
+    stitch_patches(&[integer_patch(16_777_216, 0), float], &cfg).unwrap();
+    std::fs::remove_file(cfg.out).unwrap();
+}

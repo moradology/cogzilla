@@ -445,3 +445,50 @@ fn empty_tile_is_rejected_at_add_tile_and_does_not_lose_archive() {
     assert!(!out.is_empty());
     assert_eq!(hdr.addressed_tiles_count, 9);
 }
+
+#[test]
+fn archive_above_directory_entry_limit_splits_into_leaves() {
+    let entries: Vec<_> = (0..=MAX_DIR_ENTRIES as u64)
+        .map(|tile_id| DirEntry {
+            tile_id,
+            offset: tile_id,
+            length: 1,
+            run_length: 1,
+        })
+        .collect();
+    let count = entries.len() as u64;
+    let layout = ArchiveLayout {
+        internal_compression: Compression::None,
+        tile_compression: Compression::None,
+        tile_type: TileType::Png,
+        max_root_bytes: MAX_ROOT_BYTES,
+        addressed_tiles: count,
+        tile_contents: count,
+        min_zoom: 0,
+        max_zoom: 10,
+        bounds: [-180., -85., 180., 85.],
+    };
+    let (header, bytes) = layout
+        .encode(&entries, &serde_json::json!({}), count)
+        .unwrap();
+    let root = crate::directory::parse_directory(
+        &bytes[header.root_dir_offset as usize..header.json_metadata_offset as usize],
+        Compression::None,
+    )
+    .unwrap();
+    assert!(root.len() > 1);
+    let mut seen = 0;
+    for pointer in root {
+        assert_eq!(pointer.run_length, 0);
+        let start = (header.leaf_dirs_offset + pointer.offset) as usize;
+        let leaf = crate::directory::parse_directory(
+            &bytes[start..start + pointer.length as usize],
+            Compression::None,
+        )
+        .unwrap();
+        assert_eq!(pointer.tile_id, leaf[0].tile_id);
+        assert_eq!(leaf, entries[seen..seen + leaf.len()]);
+        seen += leaf.len();
+    }
+    assert_eq!(seen, entries.len());
+}

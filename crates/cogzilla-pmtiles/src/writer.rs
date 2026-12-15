@@ -12,7 +12,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use serde_json::Value;
 
 use crate::PmTilesError;
-use crate::directory::{DirEntry, compress_pmtiles_bytes, encode_directory};
+use crate::directory::{DirEntry, MAX_DIR_ENTRIES, compress_pmtiles_bytes, encode_directory};
 use crate::header::{
     Compression, PMTILES_HEADER_LEN, PmTilesHeader, TileType, check_root_dir_span, xyz_wgs84_bounds,
 };
@@ -221,11 +221,23 @@ impl ArchiveLayout {
         }
         let compressed_meta = compress_pmtiles_bytes(&meta_json, comp)?;
 
-        // Build root directory; if larger than `max_root_bytes`, split into leaf directories.
+        // Entry limits apply to each directory, not to the entire archive.
         let mut leaf_dirs_bytes = Vec::new();
-        let mut root_bytes = encode_directory(entries, comp)?;
-        if root_bytes.len() > self.max_root_bytes && entries.len() > 1 {
-            let mut leaf_size = entries.len().div_ceil(16).clamp(1, 4096);
+        let single_root = (entries.len() <= MAX_DIR_ENTRIES)
+            .then(|| encode_directory(entries, comp))
+            .transpose()?;
+        let root_bytes = if let Some(root) = single_root
+            && (root.len() <= self.max_root_bytes || entries.len() <= 1)
+        {
+            root
+        } else {
+            let max_leaf_size = entries.len().min(MAX_DIR_ENTRIES);
+            let mut leaf_size = entries
+                .len()
+                .div_ceil(16)
+                .clamp(1, 4096)
+                .max(entries.len().div_ceil(MAX_DIR_ENTRIES))
+                .min(max_leaf_size);
             loop {
                 leaf_dirs_bytes.clear();
                 let mut root_entries = Vec::new();
@@ -240,13 +252,12 @@ impl ArchiveLayout {
                     leaf_dirs_bytes.extend_from_slice(&leaf_enc);
                 }
                 let candidate_root = encode_directory(&root_entries, comp)?;
-                if candidate_root.len() <= self.max_root_bytes || leaf_size >= entries.len() {
-                    root_bytes = candidate_root;
-                    break;
+                if candidate_root.len() <= self.max_root_bytes || leaf_size >= max_leaf_size {
+                    break candidate_root;
                 }
-                leaf_size = leaf_size.saturating_mul(2).min(entries.len());
+                leaf_size = (leaf_size * 2).min(max_leaf_size);
             }
-        }
+        };
 
         let root_dir_offset = PMTILES_HEADER_LEN as u64;
         check_root_dir_span(root_dir_offset, root_bytes.len() as u64)?;
