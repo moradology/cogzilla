@@ -61,22 +61,32 @@ where
             lon
         }
     };
+    let invalid_extent = || crate::error::TilerError::invalid_bbox("invalid WGS84 extent");
+    if !s.is_finite() || !n.is_finite() {
+        return Err(invalid_extent());
+    }
+    let s = s.clamp(-90.0, 90.0);
+    let n = n.clamp(-90.0, 90.0);
     let [west, south, east, north] = cogzilla_raster::Wgs84Extent::from_bounds([
         world_edge(w),
         s.min(n),
         world_edge(e),
         s.max(n),
     ])
-    .ok_or_else(|| crate::error::TilerError::invalid_bbox("invalid WGS84 extent"))?
+    .ok_or_else(invalid_extent)?
     .to_array();
 
     // Wrap-aware catalogs can order by priority or datetime across both halves.
     let split = west > east && !supports_wrapped_bbox;
     let first_east = if split { 180.0 } else { east };
     let mut scenes = lookup([west, south, first_east, north]).await?;
+    if !split {
+        // Coverage pruning can retain redundant scenes beyond the catalog's scan limit.
+        return Ok(scenes);
+    }
     let limit = scan_limit.unwrap_or(usize::MAX);
     scenes.truncate(limit);
-    if split && scenes.len() < limit {
+    if scenes.len() < limit {
         // Keep the full limit on the second lookup. Its prefix may consist
         // entirely of scenes already returned by the first half.
         for scene in lookup([-180.0, south, east, north]).await? {
@@ -90,3 +100,6 @@ where
     }
     Ok(scenes)
 }
+
+#[cfg(test)]
+mod tests;
