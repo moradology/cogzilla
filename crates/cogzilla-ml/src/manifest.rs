@@ -6,9 +6,11 @@ use std::path::Path;
 use crate::geoparquet_writer::{
     Column, ColumnData, GeoParquetSpec, Values, WriterOptions, write_geoparquet,
 };
-use cogzilla_tiler::{Affine2D, CrsModel, GeoBox};
-use parqour::wkb::encode_wkb_bbox_polygon;
-use parqour::{DecodeOptions, ParquetFile, Unbounded};
+use cogzilla_tiler::{Affine2D, CrsModel, GeoBox, LonSpan};
+use parqour::wkb::{encode_wkb_bbox_polygon, encode_wkb_multipolygon};
+use parqour::{
+    DecodeOptions, FileMetaData, LogicalType, ParquetFile, PhysicalType, Repetition, Unbounded,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::MlError;
@@ -99,17 +101,55 @@ pub fn write_manifest(path: &Path, patches: &[ManifestPatch]) -> Result<(), MlEr
     }
 }
 
+struct ManifestGeometry {
+    envelope: [f64; 4],
+    wkb: Vec<u8>,
+    multipart: bool,
+}
+
+fn manifest_geometry_wkb(bbox: [f64; 4]) -> Result<ManifestGeometry, MlError> {
+    let [west, south, east, north] = bbox;
+    let single = |envelope: [f64; 4]| ManifestGeometry {
+        envelope,
+        wkb: encode_wkb_bbox_polygon(envelope),
+        multipart: false,
+    };
+    // Preserve exact endpoints for ordinary boxes (including decimal coordinates).
+    if west >= -180.0 && west <= east && east <= 180.0 {
+        return Ok(single(bbox));
+    }
+    let mut parts = LonSpan::from_west_east(west, east)
+        .ok_or_else(|| MlError::InvalidArgument(format!("non-finite manifest longitude {bbox:?}")))?
+        .parts();
+    let (left, right) = parts
+        .next()
+        .expect("a longitude span has at least one part");
+    let Some((other_left, other_right)) = parts.next() else {
+        return Ok(single([left, south, right, north]));
+    };
+    // Parts are ordered by longitude, so the outer edges bound both pieces.
+    let polygon = |w, e| [[[w, south], [e, south], [e, north], [w, north], [w, south]]];
+    Ok(ManifestGeometry {
+        envelope: [left, south, other_right, north],
+        wkb: encode_wkb_multipolygon(&[polygon(other_left, other_right), polygon(left, right)]),
+        multipart: true,
+    })
+}
+
 /// Encode `patches` as a GeoParquet v1.1 byte buffer with columns:
 /// `patch_id`, `epsg`, `affine` (JSON 6-float array), `width`, `height`,
-/// `bbox` (`{xmin, ymin, xmax, ymax}`), `geometry` (WKB Polygon), `scene_ids` (JSON array),
-/// and `timestamp` (optional UTF-8).
+/// `bbox` (`{xmin, ymin, xmax, ymax}`), `geometry` (WKB Polygon or MultiPolygon), `scene_ids` (JSON array),
+/// and `timestamp` (optional UTF-8). When the original bounds differ from the WKB
+/// envelope, `geometry_bbox` supplies the GeoParquet covering for spatial filters.
 pub fn encode_manifest_geoparquet(patches: &[ManifestPatch]) -> Result<Vec<u8>, MlError> {
     let mut patch_ids = Vec::with_capacity(patches.len());
     let mut epsgs = Vec::with_capacity(patches.len());
     let mut affines = Vec::with_capacity(patches.len());
     let mut widths = Vec::with_capacity(patches.len());
     let mut heights = Vec::with_capacity(patches.len());
-    let mut bboxes = Vec::with_capacity(patches.len());
+    let mut envelopes = Vec::with_capacity(patches.len());
+    let mut has_polygon = false;
+    let mut has_multi = false;
     let mut geoms = Vec::with_capacity(patches.len());
     let mut scene_ids = Vec::with_capacity(patches.len());
     let mut timestamps = Vec::with_capacity(patches.len());
@@ -139,18 +179,38 @@ pub fn encode_manifest_geoparquet(patches: &[ManifestPatch]) -> Result<Vec<u8>, 
         affines.push(serde_json::to_string(&p.affine)?);
         widths.push(w);
         heights.push(h);
-        bboxes.push(p.bbox);
-        geoms.push(encode_wkb_bbox_polygon(p.bbox));
+        let ManifestGeometry {
+            envelope,
+            wkb,
+            multipart,
+        } = manifest_geometry_wkb(p.bbox)?;
+        has_multi |= multipart;
+        has_polygon |= !multipart;
+        envelopes.push(envelope);
+        geoms.push(wkb);
         scene_ids.push(serde_json::to_string(&p.scene_ids)?);
         timestamps.push(p.timestamp.clone());
 
-        global_bbox[0] = global_bbox[0].min(p.bbox[0]);
-        global_bbox[1] = global_bbox[1].min(p.bbox[1]);
-        global_bbox[2] = global_bbox[2].max(p.bbox[2]);
-        global_bbox[3] = global_bbox[3].max(p.bbox[3]);
+        global_bbox[0] = global_bbox[0].min(envelope[0]);
+        global_bbox[1] = global_bbox[1].min(envelope[1]);
+        global_bbox[2] = global_bbox[2].max(envelope[2]);
+        global_bbox[3] = global_bbox[3].max(envelope[3]);
     }
 
-    let cols = vec![
+    let types = [
+        has_polygon.then_some("Polygon"),
+        has_multi.then_some("MultiPolygon"),
+    ];
+    let mut geo = GeoParquetSpec::default().with_geometry_types(types.into_iter().flatten());
+    let mut covering = None;
+    let bboxes = if envelopes.iter().zip(patches).any(|(bb, p)| *bb != p.bbox) {
+        geo = geo.with_covering_bbox_column("geometry_bbox");
+        covering = Some(Column::new("geometry_bbox", ColumnData::Bbox(envelopes)));
+        patches.iter().map(|p| p.bbox).collect()
+    } else {
+        envelopes
+    };
+    let mut cols = vec![
         Column::new("patch_id", ColumnData::Utf8(Values::Required(patch_ids))),
         Column::new("epsg", ColumnData::Int32(Values::Required(epsgs))),
         Column::new("affine", ColumnData::Utf8(Values::Required(affines))),
@@ -162,7 +222,7 @@ pub fn encode_manifest_geoparquet(patches: &[ManifestPatch]) -> Result<Vec<u8>, 
         Column::new("timestamp", ColumnData::Utf8(Values::Optional(timestamps))),
     ];
 
-    let mut geo = GeoParquetSpec::default().with_geometry_types(["Polygon"]);
+    cols.extend(covering);
     if !patches.is_empty() {
         geo = geo.with_bbox(global_bbox);
     }
@@ -255,6 +315,98 @@ fn req_pos_int<T: TryFrom<i64> + PartialOrd + Default>(
         })
 }
 
+/// Distinguish an absent optional field from unsupported nested data. The
+/// footer schema is depth first, so skip whole subtrees of other root fields.
+fn scene_ids_leaf(meta: &FileMetaData) -> Result<Option<usize>, MlError> {
+    let mut remaining = 0;
+    let mut schema = meta.schema().iter().skip(1);
+    let Some(field) = schema.find(|node| {
+        let top = remaining == 0;
+        if !top {
+            remaining -= 1;
+        }
+        remaining += node.num_children().unwrap_or(0);
+        top && node.name() == "scene_ids"
+    }) else {
+        return Ok(None);
+    };
+    let unsupported = || {
+        MlError::InvalidArgument(
+            "unsupported manifest parquet 'scene_ids' type: expected UTF-8 JSON or LIST<STRING>"
+                .into(),
+        )
+    };
+    let mut leaves = meta.leaves().iter().filter(|l| l.path()[0] == "scene_ids");
+    let leaf = leaves.next().ok_or_else(unsupported)?;
+    if leaves.next().is_some() || leaf.physical_type() != PhysicalType::ByteArray {
+        return Err(unsupported());
+    }
+    // Legacy ConvertedType codes are UTF8 = 0, LIST = 3 and JSON = 19.
+    let annotation = (leaf.logical_type(), leaf.converted_type());
+    let string = matches!(annotation, (Some(LogicalType::String), _) | (None, Some(0)));
+    let is_list = matches!(
+        (field.logical_type(), field.converted_type()),
+        (Some(LogicalType::List), _) | (None, Some(3))
+    );
+    let valid = match leaf.path().len() {
+        1 => {
+            !leaf.is_repeated()
+                && (string || matches!(annotation, (Some(LogicalType::Json), _) | (None, Some(19))))
+        }
+        2 | 3 => {
+            is_list
+                && leaf.max_rep_level() == 1
+                && schema
+                    .next()
+                    .is_some_and(|child| child.repetition() == Some(Repetition::Repeated))
+                && string
+        }
+        _ => false,
+    };
+    valid
+        .then_some(Some(leaf.leaf_index()))
+        .ok_or_else(unsupported)
+}
+
+fn decode_scene_ids(
+    column: Option<parqour::DecodedColumn>,
+    rg_idx: usize,
+    n_rows: usize,
+) -> Result<Vec<Vec<String>>, MlError> {
+    let Some(column) = column else {
+        return Ok(vec![Vec::new(); n_rows]);
+    };
+    let mut scenes = Vec::with_capacity(n_rows);
+    if column.is_repeated() {
+        for (row, ids) in column
+            .into_row_grouped_strings(n_rows)?
+            .into_iter()
+            .enumerate()
+        {
+            // Null and empty lists both represent no scenes. A null element
+            // cannot be represented by Vec<String> without losing its position.
+            scenes.push(ids.into_iter().collect::<Option<Vec<_>>>().ok_or_else(|| {
+                MlError::InvalidArgument(format!(
+                    "manifest parquet row group {rg_idx} row {row} null element in 'scene_ids'"
+                ))
+            })?);
+        }
+    } else {
+        for (row, json) in column.into_flat_strings()?.into_iter().enumerate() {
+            let ids = match json {
+                None => Vec::new(),
+                Some(s) => serde_json::from_str(&s).map_err(|e| {
+                    MlError::InvalidArgument(format!(
+                        "manifest parquet row group {rg_idx} row {row} invalid 'scene_ids': {e}"
+                    ))
+                })?,
+            };
+            scenes.push(ids);
+        }
+    }
+    Ok(scenes)
+}
+
 /// Decode a GeoParquet v1.1 manifest produced by [`encode_manifest_geoparquet`].
 pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, MlError> {
     let file = ParquetFile::from_slice(bytes)?;
@@ -293,7 +445,7 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
         ));
     }
     let has_bbox_cols = bbox_leaf_count == 4;
-    let leaf_scenes = meta.leaf_by_path(&["scene_ids"]).map(|l| l.leaf_index());
+    let leaf_scenes = scene_ids_leaf(meta)?;
     let leaf_ts = meta.leaf_by_path(&["timestamp"]).map(|l| l.leaf_index());
 
     let mut want_leaves = vec![leaf_pid, leaf_epsg, leaf_affine, leaf_w, leaf_h];
@@ -335,6 +487,8 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
         let heights = take_req(leaf_h)?.into_flat_i64()?;
         let n_rows = pids.len();
 
+        let scenes = decode_scene_ids(leaf_scenes.map(take_req).transpose()?, rg_idx, n_rows)?;
+
         let mut opt_f64 = |li: Option<usize>| -> Result<Vec<Option<f64>>, MlError> {
             match li.and_then(|i| cols.take(i)) {
                 Some(dc) => Ok(dc.into_flat_f64()?),
@@ -345,14 +499,10 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
         let ymins = opt_f64(leaf_ymin)?;
         let xmaxs = opt_f64(leaf_xmax)?;
         let ymaxs = opt_f64(leaf_ymax)?;
-        let mut opt_str = |li: Option<usize>| -> Result<Vec<Option<String>>, MlError> {
-            match li.and_then(|i| cols.take(i)) {
-                Some(dc) => Ok(dc.into_flat_strings()?),
-                None => Ok(vec![None; n_rows]),
-            }
+        let timestamps = match leaf_ts.and_then(|i| cols.take(i)) {
+            Some(dc) => dc.into_flat_strings()?,
+            None => vec![None; n_rows],
         };
-        let scenes = opt_str(leaf_scenes)?;
-        let timestamps = opt_str(leaf_ts)?;
 
         for (col_name, len) in [
             ("epsg", epsgs.len()),
@@ -379,7 +529,7 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
             ))
         })?;
 
-        for i in 0..n_rows {
+        for (i, scene_ids) in scenes.into_iter().enumerate() {
             let patch_id = pids[i].clone().ok_or_else(|| {
                 MlError::InvalidArgument(format!(
                     "manifest parquet row group {rg_idx} row {i} missing 'patch_id'"
@@ -425,14 +575,6 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
                 let gb = GeoBox::new(crs, aff, width, height)
                     .map_err(|e| MlError::InvalidArgument(e.to_string()))?;
                 gb.bounds_wgs84()
-            };
-            let scene_ids: Vec<String> = match scenes[i].as_deref() {
-                None => Vec::new(),
-                Some(s) => serde_json::from_str(s).map_err(|e| {
-                    MlError::InvalidArgument(format!(
-                        "manifest parquet row group {rg_idx} row {i} ({patch_id:?}) invalid 'scene_ids': {e}"
-                    ))
-                })?,
             };
             let patch = ManifestPatch {
                 patch_id,
