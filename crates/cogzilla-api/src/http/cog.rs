@@ -279,21 +279,6 @@ where
     } = ctx;
     let engine = Arc::clone(engine);
     let mut geo_meta: Option<([f64; 4], Option<u16>, bool)> = None;
-    // A plain multi-URL bbox NPY is a stack of data planes. Missing float
-    // samples stay NaN. Callers can explicitly request the shared mask plane.
-    if matches!(sub, ["bbox", ..])
-        && pq.urls.len() > 1
-        && pq.algorithm.is_none()
-        && pq.expr_raw.is_none()
-        && (sub.last().is_some_and(|s| s.ends_with(".npy"))
-            || pq.format_param.as_deref() == Some("npy"))
-        && !raw_query
-            .split('&')
-            .filter_map(|pair| pair.split_once('='))
-            .any(|(key, _)| super::query_key(key) == "return_mask")
-    {
-        pq.return_mask = false;
-    }
     // Vector-field algorithms encode their own `.npy` planes (wind_png's are float (U, V), not its
     // PNG's bytes); retyping them to the algorithm's declared dtype would truncate them.
     let vector_field = pq

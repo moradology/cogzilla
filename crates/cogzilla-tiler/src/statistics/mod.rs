@@ -212,7 +212,17 @@ pub async fn compute_cog_stack_statistics<S: CogBlockStore>(
                 ortho,
             )
             .await?;
-            out.insert(format!("b{b}"), result["b1"].take());
+            let key = format!("b{b}");
+            let mut stats = result["b1"].take();
+            if source
+                .index
+                .band_descriptions
+                .first()
+                .is_none_or(String::is_empty)
+            {
+                stats["description"] = key.clone().into();
+            }
+            out.insert(key, stats);
         }
         return Ok(serde_json::Value::Object(out));
     }

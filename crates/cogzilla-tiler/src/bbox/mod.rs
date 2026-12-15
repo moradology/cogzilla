@@ -87,7 +87,7 @@ async fn render_bbox_stats_core<S: CogBlockStore>(
         let (slab, _) = render_bbox_to_slab_with_ortho_and_affine(engine, cogs, req, None).await?;
         return Ok(compute_f32_band_stats_with_context(
             engine,
-            slab.as_slice(),
+            &slab.as_slice()[..n_px.min(slab.len())],
             description,
             stats_opts,
         ));

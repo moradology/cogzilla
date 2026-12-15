@@ -5033,7 +5033,7 @@ fn unit_square_feature() -> serde_json::Value {
 async fn multi_url_bbox_issue_3155() {
     let (_dir, engine, [a, _, c]) = multi_url_fixture();
     let uri = format!("/cog/bbox/0.1,0.1,0.9,0.9/8x8.npy?url={a}&url={c}");
-    for (suffix, planes) in [("", 2), ("&return_mask=false", 2), ("&return_mask=true", 3)] {
+    for (suffix, planes) in [("", 3), ("&return_mask=false", 2), ("&return_mask=true", 3)] {
         let (st, _, body) = get_req(&engine, &format!("{uri}{suffix}")).await;
         assert_eq!(st, StatusCode::OK, "{body:?}");
         let pixels = read_npy_f32(&body);
@@ -5118,6 +5118,8 @@ async fn multi_url_statistics_issue_3155() {
             assert_eq!(stats[key]["mean"].as_f64(), Some(mean), "{uri} {json}");
             if query.is_empty() {
                 assert_eq!(stats["b1"]["mean"].as_f64(), Some(10.));
+                assert_eq!(stats["b1"]["description"], "b1", "{uri}");
+                assert_eq!(stats["b2"]["description"], "b2", "{uri}");
             } else {
                 assert_eq!(stats.as_object().unwrap().len(), 1);
             }
