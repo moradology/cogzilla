@@ -226,7 +226,9 @@ pub enum JxlIntent {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum OutputFormat {
     Png,
-    /// `quality: None` = lossless WebP, `Some(q)` = lossy quality (e.g. `82.0`).
+    /// Native `c-codecs` uses lossless WebP for `None` and lossy quality for `Some(q)`.
+    /// Pure Rust (`webp-encode` without native C codecs, including WASM) always
+    /// writes lossless VP8L and ignores `quality`.
     Webp {
         quality: Option<f32>,
     },
@@ -313,27 +315,72 @@ impl std::str::FromStr for OutputFormat {
     type Err = cogzilla_raster::ParseEnumError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_with_unknown(s, |formats| {
+            format!(
+                "unknown output format '{s}' (expected one of: {})",
+                formats.join(", ")
+            )
+        })
+    }
+}
+
+impl OutputFormat {
+    /// Parse a raster format, letting a caller with additional formats customize
+    /// the unknown-name message. Disabled encoders retain their feature errors.
+    pub fn parse_with_unknown(
+        s: &str,
+        unknown: impl FnOnce(&[&str]) -> String,
+    ) -> Result<Self, cogzilla_raster::ParseEnumError> {
+        const WEBP: bool = cfg!(any(
+            feature = "webp-encode",
+            all(feature = "c-codecs", not(target_arch = "wasm32"))
+        ));
+        const JPEG: bool = cfg!(any(
+            feature = "jpeg-encode",
+            all(feature = "mozjpeg", not(target_arch = "wasm32"))
+        ));
+        const AVIF: bool = cfg!(all(feature = "avif-encode", not(target_arch = "wasm32")));
+        const JXL: bool = cfg!(all(feature = "jxl-encode", not(target_arch = "wasm32")));
         match s.trim().to_ascii_lowercase().as_str() {
             "png" => Ok(Self::Png),
+            "webp" if !WEBP => Err(cogzilla_raster::ParseEnumError(
+                "webp requires the 'webp-encode' feature or native 'c-codecs'".into(),
+            )),
+            "jpeg" | "jpg" if !JPEG => Err(cogzilla_raster::ParseEnumError(
+                "jpeg requires the 'jpeg-encode' feature or native 'mozjpeg'".into(),
+            )),
+            "avif" if !AVIF => Err(cogzilla_raster::ParseEnumError(
+                "avif requires the 'avif-encode' feature on a non-WASM target".into(),
+            )),
+            "jxl" if !JXL => Err(cogzilla_raster::ParseEnumError(
+                "jxl requires the 'jxl-encode' feature on a non-WASM target".into(),
+            )),
             "webp" => Ok(Self::Webp {
                 quality: Some(82.0),
             }),
             "jpeg" | "jpg" => Ok(Self::Jpeg { quality: 85 }),
-            #[cfg(feature = "avif-encode")]
             "avif" => Ok(Self::Avif {
                 quality: crate::avif::DEFAULT_AVIF_QUALITY,
                 speed: crate::avif::DEFAULT_AVIF_SPEED,
             }),
-            #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
             "jxl" => Ok(Self::jxl(None, true)),
             "raw_f32" => Ok(Self::RawF32),
             "raw_f64" => Ok(Self::RawF64),
             "npy" => Ok(Self::Npy),
             "npy_f64" => Ok(Self::NpyF64),
             "raw_rgba" => Ok(Self::RawRgba),
-            _ => Err(cogzilla_raster::ParseEnumError(format!(
-                "unknown output format '{s}' (expected one of: png, webp, jpeg, avif, jxl, raw_f32, raw_f64, npy, npy_f64, raw_rgba)"
-            ))),
+            _ => {
+                let mut formats = vec!["png"];
+                for (enabled, name) in
+                    [(WEBP, "webp"), (JPEG, "jpeg"), (AVIF, "avif"), (JXL, "jxl")]
+                {
+                    if enabled {
+                        formats.push(name);
+                    }
+                }
+                formats.extend(["raw_f32", "raw_f64", "npy", "npy_f64", "raw_rgba"]);
+                Err(cogzilla_raster::ParseEnumError(unknown(&formats)))
+            }
         }
     }
 }
@@ -2088,6 +2135,7 @@ pub fn sample_f64_general(src: &BandSource<'_>, u: f64, v: f64, mode: ResampleMo
     sample_general_unwidened_impl::<f64>(src, u, v, 1.0, 1.0, mode)
 }
 
+/// Build a nodata tile. An unavailable or failed image encoder returns empty bytes.
 pub fn empty_tile_bytes(tile_size: u32, format: OutputFormat, num_bands: usize) -> Bytes {
     use std::sync::OnceLock;
     match format {
@@ -2219,11 +2267,20 @@ pub(super) fn encode_rgba_or_rgb_tail(
     encode_rgba_or_rgb_tail_wh(size, size, buf, is_rgb, format)
 }
 
-/// Encode an RGBA8 tile buffer into PNG (using opaque RGB when `all_opaque`), WebP, JPEG, or raw RGBA.
+/// Encode an RGBA8 tile, using RGB for opaque PNGs. An unavailable or failed
+/// encoder or a short PNG input returns empty bytes. `RawRgba` and the numeric
+/// formats (`RawF32`, `RawF64`, `Npy`, `NpyF64`) copy the input RGBA bytes
+/// unchanged. Use [`crate::encode_f32_array`] for actual numeric output.
 pub fn encode_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: OutputFormat) -> Bytes {
     let n = size as usize;
     match format {
         OutputFormat::Png => {
+            if n == 0
+                || n.checked_mul(n)
+                    .is_none_or(|pixels| pixels > rgba.len() / 4)
+            {
+                return Bytes::new();
+            }
             let encode_with = |filtered: &mut Vec<u8>, rgb_row: &mut Vec<u8>| -> Bytes {
                 if all_opaque {
                     let row_len = n * 3 + 1;
@@ -2284,7 +2341,8 @@ pub fn encode_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: Output
 /// [`encode_rgba_tile`] for a tile of one band drawn in grey (every pixel that is there has
 /// `r == g == b`), written as TiTiler writes one band: a PNG of one channel (`L`) when every
 /// pixel is there and of two (`LA`) when not, and a JPEG of one component. Other formats are
-/// written as [`encode_rgba_tile`] writes them.
+/// written as [`encode_rgba_tile`] writes them. An unavailable or failed encoder
+/// or a short PNG input returns empty bytes.
 pub fn encode_grey_rgba_tile(
     rgba: &[u8],
     size: u32,
@@ -2295,6 +2353,12 @@ pub fn encode_grey_rgba_tile(
     let luma = |p: &[u8]| if p[3] == 0 { 0 } else { p[0] };
     match format {
         OutputFormat::Png => {
+            if n == 0
+                || n.checked_mul(n)
+                    .is_none_or(|pixels| pixels > rgba.len() / 4)
+            {
+                return Bytes::new();
+            }
             let channels = if all_opaque { 1 } else { 2 };
             let row_len = n * channels + 1;
             let total = n * row_len;

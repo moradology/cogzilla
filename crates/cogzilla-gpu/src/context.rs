@@ -119,7 +119,11 @@ impl GpuOptions {
                 .unwrap_or(false)
         };
         Self {
-            adapter_index: get("COGZILLA_GPU_INDEX").and_then(|s| s.trim().parse().ok()),
+            adapter_index: get("COGZILLA_GPU_INDEX").and_then(|s| {
+                s.trim().parse().inspect_err(|_| {
+                    eprintln!("cogzilla-gpu: warning: COGZILLA_GPU_INDEX={s:?} ignored (expected a nonnegative integer, using default adapter)");
+                }).ok()
+            }),
             allow_software: enabled("COGZILLA_ALLOW_SOFTWARE_GPU"),
             require_gpu: enabled("COGZILLA_REQUIRE_GPU"),
             policy: crate::PolicyOverride::from_lookup(get),

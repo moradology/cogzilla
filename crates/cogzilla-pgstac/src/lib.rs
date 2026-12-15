@@ -1201,10 +1201,19 @@ impl std::fmt::Debug for PgStac {
     }
 }
 
+fn missing_readonly_function(code: Option<&tokio_postgres::error::SqlState>) -> bool {
+    code == Some(&tokio_postgres::error::SqlState::UNDEFINED_FUNCTION)
+}
+
 impl PgStac {
     /// Build the pool. No connection is opened until the first query, so a database
     /// that is down at start-up does not block application startup.
+    /// Pool wait and creation each have their own [`PgStacConfig::acquire_timeout`]
+    /// (10 s by default). Creation also bounds any longer `connect_timeout`.
+    /// Set `statement_timeout` separately to limit SQL execution.
     pub fn new(config: PgStacConfig) -> Result<Self, PgStacError> {
+        // Callers may change the public limit after parsing.
+        config::validate_pool_size(config.max_connections)?;
         let connector = tls::make_connector(config.verify, config.root_cert.as_deref())?;
         let manager = CancelAwareManager::new(Manager::from_config(
             config.pg.clone(),
@@ -1416,10 +1425,13 @@ impl PgStac {
         metadata: &Value,
     ) -> Result<SearchRecord, PgStacError> {
         self.with_client(async |client| {
-            // Older pgSTAC versions have no readonly(); they are never read-only.
-            if let Ok(row) = client.query_one("SELECT readonly()", &[]).await
-                && row.try_get::<_, bool>(0).unwrap_or(false)
-            {
+            let readonly = match client.query_one("SELECT readonly()", &[]).await {
+                Ok(row) => row.try_get::<_, bool>(0)?,
+                // Older pgSTAC versions lack readonly().
+                Err(e) if missing_readonly_function(e.code()) => false,
+                Err(e) => return Err(e.into()),
+            };
+            if readonly {
                 return Err(PgStacError::ReadOnly);
             }
             let sql = format!(

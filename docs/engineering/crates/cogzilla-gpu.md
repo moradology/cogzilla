@@ -28,7 +28,7 @@ Owns the optional wgpu (Metal, Vulkan, DX12) compute path: adapter and device se
 
 ## Key types and entrypoints
 
-- `GpuContext::new` — blocks on adapter and device selection (honors `COGZILLA_GPU_INDEX`)
+- `GpuOptions::from_env()` reads `COGZILLA_GPU_INDEX` (zero-based) and warns on malformed values. `GpuContext::new` uses the supplied options. `new_default()` uses defaults and ignores the environment.
 - `DispatchPolicy`, `PolicyOverride` — startup-calibrated CPU-vs-GPU decision
 - `GpuCoalescer`, `CoalescedJob` — mixed-job submission batching
 - `GpuTileBatcher` — homogeneous tile batches

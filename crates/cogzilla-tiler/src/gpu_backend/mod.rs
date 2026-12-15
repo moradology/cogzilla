@@ -524,10 +524,8 @@ fn bulk_npy_pool() -> &'static Arc<std::sync::Mutex<Vec<PooledNpyEntry>>> {
 fn bulk_npy_pool_max_cached() -> usize {
     static MAX_CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MAX_CACHED.get_or_init(|| {
-        std::env::var("COGZILLA_BULK_BUF_POOL")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(2)
+        let key = "COGZILLA_BULK_BUF_POOL";
+        crate::context::parse_bulk_limit(key, std::env::var(key).ok().as_deref()).unwrap_or(2)
     })
 }
 
@@ -1136,7 +1134,10 @@ impl GpuBackend {
                     return;
                 }
             };
-            let finish = move || fill.set(Some(Self::from_context(ctx, slab_cache_bytes)));
+            let finish = move || match Self::from_context(ctx, slab_cache_bytes) {
+                Ok(backend) => fill.set(Some(backend)),
+                Err(e) => tracing::warn!("GPU calibration failed ({e}), falling back to CPU"),
+            };
             if let Err(e) = std::thread::Builder::new()
                 .name("cogzilla-gpu-init-pipelines".into())
                 .spawn(finish)
@@ -1146,8 +1147,18 @@ impl GpuBackend {
         }
     }
 
-    fn from_context(ctx: GpuContext, slab_cache_bytes: usize) -> Arc<Self> {
-        let mut policy = DispatchPolicy::calibrate(&ctx);
+    fn from_context(
+        ctx: GpuContext,
+        slab_cache_bytes: usize,
+    ) -> Result<Arc<Self>, cogzilla_gpu::GpuError> {
+        let mut policy = match DispatchPolicy::try_calibrate(&ctx) {
+            Ok(policy) => policy,
+            Err(err) => {
+                // NVIDIA Vulkan teardown must not overlap the next device creation.
+                gpu_init_worker().with_device_lifecycle(|| drop(ctx));
+                return Err(err);
+            }
+        };
         // `GpuCoalescer` packs up to 32 concurrent jobs per batch asynchronously (without
         // blocking Tokio worker threads), so allow up to 128 coalesced batches (4,096 concurrent
         // requests) before shedding load to synchronous CPU fallback.
@@ -1179,7 +1190,7 @@ impl GpuBackend {
         let stats = Mutex::new(GpuStatsReducer::with_pipeline(&ctx, stats_pipeline));
         let weighted_stats = Mutex::new(GpuWeightedStatsReducer::new(&ctx));
         let temporal = Arc::new(Mutex::new(GpuTemporalReducer::new(&ctx)));
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             ctx,
             policy,
             slab_cache: GpuSlabCache::new(slab_cache_bytes),
@@ -1194,7 +1205,7 @@ impl GpuBackend {
             in_flight: AtomicUsize::new(0),
             policy_declines: std::array::from_fn(|_| AtomicU64::new(0)),
             fallbacks: std::array::from_fn(|_| AtomicU64::new(0)),
-        })
+        }))
     }
 
     /// Force GPU dispatch regardless of heuristic crossover thresholds (useful for parity tests).

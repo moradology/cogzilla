@@ -52,39 +52,43 @@ fn parse_bbox_arg_valid_and_invalid() {
 #[test]
 fn infer_stitch_format_maps_all_extensions() {
     assert_eq!(
-        infer_stitch_format(std::path::Path::new("a.parquet")),
+        infer_stitch_format(std::path::Path::new("a.parquet")).unwrap(),
         StitchOutputFormat::GeoParquet
     );
     assert_eq!(
-        infer_stitch_format(std::path::Path::new("a.GEOPARQUET")),
+        infer_stitch_format(std::path::Path::new("a.GEOPARQUET")).unwrap(),
         StitchOutputFormat::GeoParquet
     );
     assert_eq!(
-        infer_stitch_format(std::path::Path::new("a.parq")),
+        infer_stitch_format(std::path::Path::new("a.parq")).unwrap(),
         StitchOutputFormat::GeoParquet
     );
     assert_eq!(
-        infer_stitch_format(std::path::Path::new("a.geojsonl")),
+        infer_stitch_format(std::path::Path::new("a.geojsonl")).unwrap(),
         StitchOutputFormat::GeoJsonSeq
     );
     assert_eq!(
-        infer_stitch_format(std::path::Path::new("a.ndjson")),
+        infer_stitch_format(std::path::Path::new("a.ndjson")).unwrap(),
         StitchOutputFormat::GeoJsonSeq
     );
     assert_eq!(
-        infer_stitch_format(std::path::Path::new("a.geojson")),
+        infer_stitch_format(std::path::Path::new("a.geojson")).unwrap(),
         StitchOutputFormat::GeoJson
     );
     assert_eq!(
-        infer_stitch_format(std::path::Path::new("a.json")),
+        infer_stitch_format(std::path::Path::new("a.json")).unwrap(),
         StitchOutputFormat::GeoJson
     );
     assert_eq!(
-        infer_stitch_format(std::path::Path::new("a.tif")),
+        infer_stitch_format(std::path::Path::new("a.tif")).unwrap(),
         StitchOutputFormat::Cog
     );
     assert_eq!(
-        infer_stitch_format(std::path::Path::new("no_ext")),
+        infer_stitch_format(std::path::Path::new("a.cog")).unwrap(),
+        StitchOutputFormat::Cog
+    );
+    assert_eq!(
+        infer_stitch_format(std::path::Path::new("a.TIFF")).unwrap(),
         StitchOutputFormat::Cog
     );
 }
@@ -329,6 +333,16 @@ fn explicit_nodata_cli_preserves_tokens() {
 }
 
 #[test]
+fn stitch_rejects_unknown_and_missing_extensions() {
+    for bad in ["no_ext", "a.png", "a.gpkg", "a.shp"] {
+        let err = infer_stitch_format(std::path::Path::new(bad))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(bad) && err.contains(".tif") && err.contains(".geojson"));
+    }
+}
+
+#[test]
 fn recipe_conflicts_with_each_shortcut() {
     for command in ["chip", "pipe", "stats"] {
         for flag in ["--input", "--labels"] {
@@ -354,4 +368,25 @@ fn recipe_conflicts_with_each_shortcut() {
             );
         }
     }
+}
+
+#[test]
+fn aliases_appear_in_help() {
+    for (cmd, alias) in [
+        ("sample", "tile-size"),
+        ("sample", "scan-limit"),
+        ("stats", "scan-limit"),
+        ("stitch", "increment"),
+        ("stitch", "interval"),
+    ] {
+        let help = Cli::try_parse_from(["cogzilla-ml", cmd, "--help"]).unwrap_err();
+        assert_eq!(help.kind(), ErrorKind::DisplayHelp);
+        assert!(help.to_string().contains(alias), "{help}");
+    }
+}
+
+#[test]
+fn log_filter_defaults_to_warn_but_respects_directives() {
+    assert_eq!(log_filter().parse_lossy("").to_string(), "warn");
+    assert_eq!(log_filter().parse_lossy("error").to_string(), "error");
 }

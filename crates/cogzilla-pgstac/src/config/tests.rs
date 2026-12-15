@@ -448,11 +448,30 @@ fn from_lookup_pgdatabase_only_defaults_host_and_validates_port_and_password() {
 }
 
 #[test]
+fn pool_size_is_bounded_before_allocation() {
+    let mut cfg = built(
+        "host=h",
+        &[("DB_MAX_CONN_SIZE", &MAX_DB_POOL_SIZE.to_string())],
+    );
+    assert_eq!(cfg.max_connections, MAX_DB_POOL_SIZE);
+    for size in [MAX_DB_POOL_SIZE + 1, usize::MAX] {
+        assert!(matches!(
+            PgStacConfig::build("host=h", &lookup(&[("DB_MAX_CONN_SIZE", &size.to_string())])),
+            Err(PgStacError::Config(msg)) if msg.contains("DB_MAX_CONN_SIZE")
+        ));
+        cfg.max_connections = size;
+        assert!(matches!(
+            crate::PgStac::new(cfg.clone()),
+            Err(PgStacError::Config(_))
+        ));
+    }
+}
+
+#[test]
 fn pool_size_lean_mode_and_search_path_parsing() {
-    // DB_MAX_CONN_SIZE: 0, negative, and non-numeric fall back to 10.
-    for raw in ["0", "-4", "abc", ""] {
-        let cfg = built("host=h", &[("DB_MAX_CONN_SIZE", raw)]);
-        assert_eq!(cfg.max_connections, 10, "raw={raw:?}");
+    assert_eq!(built("host=h", &[]).max_connections, 10);
+    for raw in ["0", "-4", "abc", "", "   "] {
+        assert!(refusal("host=h", &[("DB_MAX_CONN_SIZE", raw)]).contains("DB_MAX_CONN_SIZE"));
     }
     assert_eq!(
         built("host=h", &[("DB_MAX_CONN_SIZE", " 24 ")]).max_connections,

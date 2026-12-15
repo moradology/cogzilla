@@ -5,7 +5,7 @@
 //!
 //! # Public Entry Points
 //!
-//! Most callers interact with `cogzilla-kernel` through five groups of top-level exports:
+//! Most callers interact with `cogzilla-kernel` through six groups of top-level exports:
 //!
 //! - **In-memory array rendering & numeric encoding**: [`render_f32_array`] and
 //!   [`render_f32_array_to_size`] render arbitrary non-square `f32` grids directly to visual

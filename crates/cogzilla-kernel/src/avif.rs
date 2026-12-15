@@ -1,7 +1,7 @@
 //! AVIF (AV1 still image) tile encoding via the pure-Rust `ravif`/`rav1e` encoder.
 //!
 //! Built only with the `avif-encode` feature (never for wasm or Lambda); without it every
-//! encode returns empty bytes, matching the WebP stub when `webp-encode` is off.
+//! encode returns empty bytes.
 
 use bytes::Bytes;
 use std::sync::OnceLock;
@@ -25,7 +25,13 @@ pub fn encode_avif_rgb(width: u32, height: u32, rgb: &[u8], quality: u8, speed: 
 }
 
 /// Fully transparent AVIF tile, cached per common tile size.
+/// Returns empty bytes outside `1..=16_384` or when AVIF encoding is unavailable.
 pub fn empty_transparent_avif(size: u32) -> Bytes {
+    if !(1..=16_384).contains(&size)
+        || !cfg!(all(feature = "avif-encode", not(target_arch = "wasm32")))
+    {
+        return Bytes::new();
+    }
     static AVIF_256: OnceLock<Bytes> = OnceLock::new();
     static AVIF_512: OnceLock<Bytes> = OnceLock::new();
     let build = |n: u32| {

@@ -338,3 +338,11 @@ pub(crate) fn test_gpu_context(test_name: &str) -> Option<GpuContext> {
         }
     }
 }
+
+#[test]
+fn malformed_index_uses_default_adapter() {
+    for bad in ["-1", "x", ""] {
+        let options = GpuOptions::from_lookup(&|k| (k == "COGZILLA_GPU_INDEX").then(|| bad.into()));
+        assert_eq!(options.adapter_index, None);
+    }
+}

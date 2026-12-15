@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use cogzilla_raster::DemAlgorithm;
 
 use crate::colormap::GpuColormapMode;
-use crate::context::GpuContext;
+use crate::context::{GpuContext, GpuError};
 
 /// Environment variable overriding [`PolicyOverride`].
 pub const GPU_POLICY_ENV: &str = "COGZILLA_GPU_POLICY";
@@ -167,8 +167,72 @@ pub struct GpuProfile {
 }
 
 impl GpuProfile {
-    /// Run a fast (<15 ms) startup micro-probe to measure dispatch floor and transfer bandwidth.
+    const CALIBRATION_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Measure costs or use conservative estimates if any probe fails.
+    /// Use [`Self::try_calibrate`] to distinguish failure from a measured profile.
     pub fn calibrate(ctx: &GpuContext) -> Self {
+        Self::try_calibrate(ctx).unwrap_or_else(|_| Self::conservative(ctx))
+    }
+
+    fn conservative(ctx: &GpuContext) -> Self {
+        // Discard partial measurements. Use the deadline and the lower bounds
+        // of the two independent bandwidth probes.
+        Self {
+            dispatch_floor_us: duration_us(Self::CALIBRATION_TIMEOUT),
+            upload_gb_s: 1.0,
+            readback_gb_s: 0.5,
+            unified_memory: ctx.info.unified_memory,
+        }
+    }
+
+    /// Measure dispatch and transfer costs. Fail on device loss, timeout or map error
+    /// so the caller can fall back to CPU without publishing a partial profile.
+    pub fn try_calibrate(ctx: &GpuContext) -> Result<Self, GpuError> {
+        Self::calibrate_until(
+            ctx,
+            Instant::now() + Self::CALIBRATION_TIMEOUT,
+            |slice, timeout| ctx.poller().wait_map_async_with_timeout(slice, timeout),
+        )
+    }
+
+    fn calibrate_until(
+        ctx: &GpuContext,
+        deadline: Instant,
+        map_read: impl FnOnce(&wgpu::BufferSlice<'_>, Duration) -> Result<(), GpuError>,
+    ) -> Result<Self, GpuError> {
+        let check = || {
+            ctx.check_healthy()?;
+            if Instant::now() >= deadline {
+                return Err(GpuError::DeviceError("GPU calibration timed out".into()));
+            }
+            Ok(())
+        };
+        // Wait for this submission only. A blocking poll cannot observe the deadline.
+        let submit = |command: Option<wgpu::CommandBuffer>| {
+            check()?;
+            ctx.queue.submit(command);
+            let (tx, rx) = std::sync::mpsc::channel();
+            ctx.queue.on_submitted_work_done(move || {
+                let _ = tx.send(());
+            });
+            loop {
+                check()?;
+                ctx.device.poll(wgpu::Maintain::Poll);
+                check()?;
+                match rx.try_recv() {
+                    Ok(()) => return Ok(()),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => std::thread::yield_now(),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        return Err(GpuError::DeviceError(
+                            "GPU calibration callback dropped".into(),
+                        ));
+                    }
+                }
+            }
+        };
+
+        check()?;
         let noop_shader = ctx
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -195,6 +259,7 @@ impl GpuProfile {
                 cache: None,
             });
         let noop_dispatch_sync = || {
+            check()?;
             let mut encoder = ctx
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -208,25 +273,25 @@ impl GpuProfile {
                 pass.set_pipeline(&noop_pipeline);
                 pass.dispatch_workgroups(1, 1, 1);
             }
-            ctx.queue.submit(Some(encoder.finish()));
-            ctx.device.poll(wgpu::Maintain::Wait);
+            submit(Some(encoder.finish()))
         };
 
-        // 1. Measure dispatch + poll(Wait) floor (take p20 of 7 samples so a noisy neighbor
+        // 1. Measure dispatch + completion floor (take p20 of 7 samples so a noisy neighbor
         //    spiking the GPU during startup does not permanently inflate the dispatch floor).
         for _ in 0..2 {
-            noop_dispatch_sync();
+            noop_dispatch_sync()?;
         }
         let mut noop_samples = Vec::with_capacity(7);
         for _ in 0..7 {
             let t0 = Instant::now();
-            noop_dispatch_sync();
+            noop_dispatch_sync()?;
             noop_samples.push(t0.elapsed());
         }
         noop_samples.sort();
         let dispatch_floor_us = (noop_samples[1].as_secs_f64() * 1e6).max(50.0);
 
         // 2. Measure 4 MiB upload + readback bandwidth
+        check()?;
         let probe_bytes: usize = 4 * 1024 * 1024;
         let payload = vec![0x3fu8; probe_bytes];
         let gpu_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
@@ -235,26 +300,26 @@ impl GpuProfile {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let mut staging_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        let staging_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cogzilla-cal-staging"),
             size: probe_bytes as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
 
-        // Warmup upload
-        ctx.queue.write_buffer(&gpu_buf, 0, &payload);
-        ctx.queue.submit(None);
-        ctx.device.poll(wgpu::Maintain::Wait);
-
+        let upload = || {
+            check()?;
+            ctx.queue.write_buffer(&gpu_buf, 0, &payload);
+            submit(None)
+        };
+        upload()?; // warm up
         let t_up0 = Instant::now();
-        ctx.queue.write_buffer(&gpu_buf, 0, &payload);
-        ctx.queue.submit(None);
-        ctx.device.poll(wgpu::Maintain::Wait);
+        upload()?;
         let up_s = t_up0.elapsed().as_secs_f64().max(1e-6);
         let upload_gb_s = ((probe_bytes as f64 / 1e9) / up_s).clamp(1.0, 200.0);
 
         // Measure copy + map readback
+        check()?;
         let t_dn0 = Instant::now();
         let mut enc = ctx
             .device
@@ -262,28 +327,30 @@ impl GpuProfile {
                 label: Some("cogzilla-cal-enc"),
             });
         enc.copy_buffer_to_buffer(&gpu_buf, 0, &staging_buf, 0, probe_bytes as u64);
-        ctx.queue.submit(Some(enc.finish()));
-        let readback_gb_s = if ctx
-            .poller()
-            .readback_staging(&mut staging_buf, probe_bytes as u64, |mapped| {
-                // Touch first and last byte to ensure pages are faulted
-                std::hint::black_box(mapped[0]);
-                std::hint::black_box(mapped[mapped.len() - 1]);
-            })
-            .is_ok()
+        let command = enc.finish();
+        check()?;
+        ctx.queue.submit(Some(command));
+        check()?;
+        let slice = staging_buf.slice(..);
+        // This staging buffer is local to the probe and never reused on failure.
+        map_read(&slice, deadline.saturating_duration_since(Instant::now()))?;
+        check()?;
         {
-            let dn_s = t_dn0.elapsed().as_secs_f64().max(1e-6);
-            ((probe_bytes as f64 / 1e9) / dn_s).clamp(0.5, 200.0)
-        } else {
-            upload_gb_s
-        };
+            let mapped = slice.get_mapped_range();
+            std::hint::black_box(mapped[0]);
+            std::hint::black_box(mapped[mapped.len() - 1]);
+        }
+        staging_buf.unmap();
+        check()?;
+        let dn_s = t_dn0.elapsed().as_secs_f64().max(1e-6);
+        let readback_gb_s = ((probe_bytes as f64 / 1e9) / dn_s).clamp(0.5, 200.0);
 
-        Self {
+        Ok(Self {
             dispatch_floor_us,
             upload_gb_s,
             readback_gb_s,
             unified_memory: ctx.info.unified_memory,
-        }
+        })
     }
 
     /// Construct a deterministic profile for unit tests without needing GPU hardware.
@@ -347,6 +414,9 @@ pub struct DispatchPolicy {
     pub max_in_flight: usize,
 }
 
+/// Explicit GPU name for [`DispatchPolicy`].
+pub use DispatchPolicy as GpuDispatchPolicy;
+
 impl DispatchPolicy {
     pub fn new(profile: GpuProfile) -> Self {
         Self {
@@ -357,11 +427,21 @@ impl DispatchPolicy {
         }
     }
 
+    /// Calibrate or force CPU dispatch if any probe fails, even for operations
+    /// that bypass the cost estimate. See [`Self::try_calibrate`] for the error.
     pub fn calibrate(ctx: &GpuContext) -> Self {
-        Self {
+        Self::try_calibrate(ctx).unwrap_or_else(|_| Self {
+            override_mode: PolicyOverride::Never,
+            ..Self::new(GpuProfile::conservative(ctx))
+        })
+    }
+
+    /// Build a policy only if all calibration probes succeed.
+    pub fn try_calibrate(ctx: &GpuContext) -> Result<Self, GpuError> {
+        Ok(Self {
             override_mode: ctx.options.policy,
-            ..Self::new(GpuProfile::calibrate(ctx))
-        }
+            ..Self::new(GpuProfile::try_calibrate(ctx)?)
+        })
     }
 
     /// Deterministic `Auto` minimum pixel cutoff for operations whose GPU vs CPU outputs differ

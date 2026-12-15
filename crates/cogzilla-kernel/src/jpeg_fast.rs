@@ -205,7 +205,7 @@ pub fn try_encode_jpeg_rgb(
     try_encode_jpeg_rgb_raw(width, height, rgb, quality)
 }
 
-/// Encode an RGB8 buffer to JPEG via SIMD `mozjpeg` (baseline fastest).
+/// Encode an RGB8 buffer to JPEG using native `mozjpeg` or pure-Rust `jpeg-encoder`.
 /// Automatically emits 1-component `Luma` JPEG when all pixels have `r == g == b`.
 pub fn encode_jpeg_rgb(width: u32, height: u32, rgb: &[u8], quality: u8) -> Bytes {
     match try_encode_jpeg_rgb(width, height, rgb, quality) {

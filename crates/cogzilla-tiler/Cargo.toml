@@ -151,6 +151,10 @@ name = "mosaic_reader"
 required-features = ["native-io", "mosaic"]
 
 [[example]]
+name = "cog_info_and_preview"
+required-features = ["native-io", "writer"]
+
+[[example]]
 name = "read_and_render_cog"
 required-features = ["native-io", "writer"]
 

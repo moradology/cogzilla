@@ -27,14 +27,14 @@ Enables `default = ["native", "zarr", "pmtiles", "stac", "mosaic", "zones", "zon
 
 Choose the smallest feature set your application needs:
 
-- **Slim native COG-only** (Tokio/HTTP/local I/O, pure-Rust core codecs, no C compiler/`nasm`, no Zarr/PMTiles/STAC/mosaic/GPU):
+- **Slim native COG-only** (Tokio/HTTP/local I/O, pure-Rust core codecs, no Zarr/PMTiles/STAC/mosaic/GPU):
 
 ```toml
 [dependencies]
-cogzilla-tiler = { version = "0.16", default-features = false, features = ["native-io"] }
+cogzilla-tiler = { version = "0.16", default-features = false, features = ["native-io", "full-codecs"] }
 ```
 
-  Add `"full-codecs"` (`features = ["native-io", "full-codecs"]`) to enable all pure-Rust codecs (Brotli, JXL, LERC, Pcodec) without C toolchains.
+  `full-codecs` supports compressed inputs and JPEG and WebP output without C codec libraries. `native-io` enables TLS through `ring`, which still requires a C compiler. Bare `--no-default-features` supports uncompressed COGs with PNG image output.
 
 - **Minimal pure-Rust / `wasm32`-compatible core** (COG reading/rendering with caller-supplied `ByteStore`, no Tokio, no C codecs, no optional format crates):
 
@@ -96,8 +96,8 @@ See also the runnable examples in `crates/cogzilla-tiler/examples/` (`cog_reader
 - `default` = `["native", "zarr", "pmtiles", "stac", "mosaic", "zones", "zonal", "parquet", "vector", "expr-vm", "writer", "jxl-encode"]`
 - `native` = `["native-io", "c-codecs", "mozjpeg", "full-codecs", "vector", "expr-vm", "writer"]`
 - `c-codecs` — C-accelerated Deflate/Zstd/WebP (**requires a C compiler**).
-- `mozjpeg` — MozJPEG SIMD encoder (**requires a C compiler and `nasm`** on x86/x86_64).
-- `native-io` — Tokio/DashMap async I/O and concurrent caches (expects a Tokio `rt-multi-thread` + `time` + `io` runtime; disable for `wasm32`).
+- `mozjpeg` — MozJPEG SIMD encoder (requires a C compiler, with optional `nasm` for x86/x86_64 SIMD).
+- `native-io` — Tokio/DashMap async I/O and concurrent caches (expects a Tokio `rt-multi-thread` + `time` + `net` runtime; disable for `wasm32`).
 - `full-codecs` — enables all pure-Rust codecs across `cogzilla-codec`, `cogzilla-tiff`, `cogzilla-kernel`, `cogzilla-zarr`, and `parqour`.
 - `zonal` enables polygon masks, dataset statistics, and zonal reducers. `zones` adds catalog-backed zone sources.
 - Format features: `zarr`, `pmtiles`, `stac`, `mosaic`, `parquet`.

@@ -32,28 +32,28 @@
 //! | Render arbitrary-CRS bboxes, previews & exact f64 arrays | [`bbox`], [`BboxRenderRequest`], [`bbox::render_bbox_with_request`] |
 //! | Sample a point value or band profile | [`DatasetReader::point`], [`PointOpts`], [`PointResult`], [`point_batch`] |
 //! | Discretize geodesic & native raster profiles | [`profile`], [`profile::ProfileParams`], [`profile::discretize_geodesic_profile`] |
-//! | Batch point/profile sampling & COG STAC/DEM analytics | [`analytics`], [`analytics::sample_cog_matrix`], [`analytics::apply_batch_expression`], [`analytics::build_cog_stac_item`] |
+//! | Batch point/profile sampling & COG STAC/DEM analytics | [`analytics`], [`analytics::sample_cog_matrix`], [`analytics::apply_batch_expression`], `analytics::build_cog_stac_item` |
 //! | Read a multi-asset COG stack (RGB / SAR) | [`multi_cog`], [`MultiCogReader`], [`BandSelection`], [`cogs_share_base_grid`], [`validate_multi_cog_grid`] |
 //! | Read a Zarr v2/v3 spatiotemporal cube | `zarr`, `ZarrReader`, `ZarrOpenOpts`, `ZarrBandSelection` *(requires `zarr`)* |
 //! | Read a STAC item or multi-epoch stack | `stac`, `StacReader`, `StacMultiEpochReader`, `StacItem` *(requires `stac`)* |
 //! | Stream and composite a scene mosaic | `mosaic`, `MosaicReader`, `MosaicDiffReader`, `MosaicQuery` *(requires `mosaic`)*, [`Selection`] |
-//! | Compute band statistics (CPU/GPU) & histograms | [`band_stats`], [`band_stats::compute_f32_band_stats_with_context`], [`compute_f32_band_stats`] |
-//! | Compute COG & polygon-masked statistics | [`statistics`], [`statistics::compute_statistics_with_options`], [`statistics::compute_statistics_with_options_and_ortho`] |
-//! | Compute dataset & polygon zonal statistics | [`zonal_ext`], `compute_dataset_zone_stats` *(requires `zones`)*, [`compute_dataset_polygon_stats`], [`burn_zones_to_geobox`] |
-//! | Burn polygons, lines & points onto a pixel grid with sub-cell coverage | [`zonal_grid`], [`zonal_grid::GridShape`], [`zonal_grid::shape_cover_counts`] |
+//! | Compute band statistics (CPU/GPU) & histograms | `band_stats`, `band_stats::compute_f32_band_stats_with_context`, `compute_f32_band_stats` |
+//! | Compute COG & polygon-masked statistics | `statistics`, `statistics::compute_statistics_with_options`, `statistics::compute_statistics_with_options_and_ortho` |
+//! | Compute dataset & polygon zonal statistics | `zonal_ext`, `compute_dataset_zone_stats` *(requires `zones`)*, `compute_dataset_polygon_stats`, `burn_zones_to_geobox` |
+//! | Burn polygons, lines & points onto a pixel grid with sub-cell coverage | `zonal_grid`, `zonal_grid::GridShape`, `zonal_grid::shape_cover_counts` |
 //! | Configure stores, caches, and runtime context | [`TilerContext`], `CogStore` *(requires `native-io`)*, [`ByteStore`], [`GpuBackend`] |
 //! | Open and render raster/terrain PMTiles archives | `pmtiles` *(requires `pmtiles`)* |
 //! | Query supported raster/DEM algorithms & params | [`algorithms`], [`algorithm_math`], [`ALGORITHMS`], [`AlgorithmId`], [`array_type`] |
 //! | CRS/bbox reprojection & tile intersection | [`geo`] |
-//! | Orthorectify RPC scenes & extract vectors | [`ortho`], [`OrthoOptions`], [`vector`], [`contours`], [`ContourExtractSpec`], [`ContourGrid`] |
+//! | Orthorectify RPC scenes & extract vectors | [`ortho`], [`OrthoOptions`], `vector`, `contours`, `ContourExtractSpec`, `ContourGrid` |
 //!
 //! # Feature Flags
 //!
-//! - `default` = `["native", "zarr", "pmtiles", "stac", "mosaic", "zones", "zonal", "parquet"]`
-//! - `native` = `["native-io", "c-codecs", "mozjpeg", "full-codecs"]`
+//! - `default` = `["native", "zarr", "pmtiles", "stac", "mosaic", "zones", "zonal", "parquet", "vector", "expr-vm", "writer", "jxl-encode"]`
+//! - `native` = `["native-io", "c-codecs", "mozjpeg", "full-codecs", "vector", "expr-vm", "writer"]`
 //! - `native-io` — Tokio/DashMap async I/O and concurrent caches (disable for `wasm32`)
 //! - `full-codecs` — all pure-Rust codecs across `cogzilla-codec`, `cogzilla-tiff`, `cogzilla-kernel`, `cogzilla-zarr`, and `parqour`
-//! - `c-codecs` / `mozjpeg` — C-accelerated codecs and MozJPEG SIMD encoder (requires a C compiler, plus `nasm` on x86/x86_64)
+//! - `c-codecs` / `mozjpeg` — C-accelerated codecs and MozJPEG SIMD encoder (requires a C compiler, with optional `nasm` for x86/x86_64 SIMD)
 //! - `zonal` enables polygon masks, dataset statistics, and zonal reducers. `zones` adds catalog-backed zone sources.
 //! - Format features: `zarr`, `pmtiles`, `stac`, `mosaic`, `parquet`
 //! - `gpu` *(opt-in)* — optional wgpu/Metal/Vulkan compute acceleration via [`GpuBackend`]
@@ -71,7 +71,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! cogzilla-tiler = { version = "0.16", default-features = false, features = ["native-io"] }
+//! cogzilla-tiler = { version = "0.16", default-features = false, features = ["native-io", "full-codecs"] }
 //! ```
 //!
 //! Minimal pure-Rust / `wasm32`-compatible core (no Tokio, no C codecs, no optional format crates):
@@ -84,7 +84,7 @@
 //! ## Runtime
 //!
 //! On native targets with `native-io` enabled, `cogzilla-tiler` expects a Tokio runtime with the
-//! `rt-multi-thread`, `time`, and `io` drivers enabled (for example `#[tokio::main]` or
+//! `rt-multi-thread`, `time`, and `net` features enabled (for example `#[tokio::main]` or
 //! `tokio::runtime::Builder::new_multi_thread().enable_all()`). Heavy CPU work in
 //! `TilerContext::run_heavy_cpu` offloads via `tokio::task::block_in_place` on multi-threaded
 //! worker threads and safely falls back to inline execution inside a `tokio::task::LocalSet`
@@ -109,7 +109,7 @@
 //! let store = CogStore::new(64 * 1024 * 1024);
 //! let ctx = Arc::new(TilerContext::from_cog_store(store));
 //! let reader = CogReader::open(ctx, "https://example.com/scene.tif").await?;
-//! let info = reader.info();
+//! let info = reader.try_info()?;
 //! let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, 256, 256).unwrap();
 //! let buf = reader.read(&geobox, &ReadOpts::default()).await?;
 //! println!("read {} bands ({}x{})", buf.bands(), buf.width(), buf.height());
