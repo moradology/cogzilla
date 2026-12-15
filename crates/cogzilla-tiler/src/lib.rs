@@ -284,9 +284,9 @@ pub use cogzilla_io::{
     ByteBudget, ByteStore, CoalescedSpan, CoarseBlockSample, ConditionalBytes,
     INITIAL_HEADER_FETCH_BYTES, IoError, MaybeSend, MemoryByteStore, OpenedCog, PinPolicy,
     RangeResponse, RawBlockCache, ReadDecision, ReadShape, ReadSpec, RemoteValidator,
-    SingleflightBlockCache, TileByteReq, check_bytes_capped, classify_read, open_cog_from_header,
-    open_cog_with_store, redact_http_url, redact_urls_in_text, slice_bytes_range,
-    slice_bytes_suffix,
+    SingleflightBlockCache, SourceEpochGate, SourceFetchHandle, TileByteReq, check_bytes_capped,
+    classify_read, open_cog_from_header, open_cog_with_store, redact_http_url, redact_urls_in_text,
+    slice_bytes_range, slice_bytes_suffix,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_io::{

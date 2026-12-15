@@ -305,15 +305,25 @@ fn duplicate_span_insert_is_ignored_without_double_counting_bytes() {
 #[test]
 fn invalidate_uri_fences_pre_invalidation_inflight_insert_1820() {
     let mut cache = CompressedRangeCache::new(128);
-    let stale_epoch = cache.begin_fetch();
+    let stale_handle = cache.begin_fetch("u1");
     cache.invalidate_uri("u1");
-    cache.insert_for_fetch("u1", 0, &mk_resp(&[0xAA; 10], Some("\"v1\"")), stale_epoch);
+    cache.insert_for_fetch(
+        "u1",
+        0,
+        &mk_resp(&[0xAA; 10], Some("\"v1\"")),
+        &stale_handle,
+    );
     assert!(
         cache.get("u1", 0, 10, None).is_none(),
         "stale pre-invalidation fetch must not repopulate u1"
     );
-    let fresh_epoch = cache.begin_fetch();
-    cache.insert_for_fetch("u1", 0, &mk_resp(&[0xBB; 10], Some("\"v2\"")), fresh_epoch);
+    let fresh_handle = cache.begin_fetch("u1");
+    cache.insert_for_fetch(
+        "u1",
+        0,
+        &mk_resp(&[0xBB; 10], Some("\"v2\"")),
+        &fresh_handle,
+    );
     assert_eq!(
         cache.get("u1", 0, 10, None).unwrap().bytes.as_ref(),
         &[0xBB; 10]
@@ -466,18 +476,18 @@ fn late_older_fetch_cannot_clobber_newer_generation_1626() {
     let mut cache = CompressedRangeCache::new(64);
     let uri = "https://ex/race.tif";
 
-    let ep_old = cache.begin_fetch();
-    let ep_new = cache.begin_fetch();
+    let ep_old = cache.begin_fetch(uri);
+    let ep_new = cache.begin_fetch(uri);
 
     // Newer fetch finishes first and publishes v2.
-    cache.insert_for_fetch(uri, 0, &mk_resp(&[2, 2, 2, 2], Some("\"v2\"")), ep_new);
+    cache.insert_for_fetch(uri, 0, &mk_resp(&[2, 2, 2, 2], Some("\"v2\"")), &ep_new);
     assert_eq!(
         cache.get(uri, 0, 4, None).unwrap().bytes.as_ref(),
         &[2, 2, 2, 2]
     );
 
     // Older fetch finishes last with v1: must NOT overwrite v2 or move unpinned lookups back!
-    cache.insert_for_fetch(uri, 0, &mk_resp(&[1, 1, 1, 1], Some("\"v1\"")), ep_old);
+    cache.insert_for_fetch(uri, 0, &mk_resp(&[1, 1, 1, 1], Some("\"v1\"")), &ep_old);
     assert_eq!(
         cache.get(uri, 0, 4, None).unwrap().bytes.as_ref(),
         &[2, 2, 2, 2]
@@ -492,17 +502,17 @@ fn late_older_fetch_cannot_clobber_newer_generation_1626() {
     for confirmation in [&[2][..], &[], &[2; 5]] {
         let mut cache = CompressedRangeCache::new(4);
         cache.insert(uri, 0, &mk_resp(&[2], Some("v2")));
-        let stale = cache.begin_fetch();
+        let stale = cache.begin_fetch(uri);
         cache.insert(uri, 0, &mk_resp(confirmation, Some("v2")));
-        cache.insert_for_fetch(uri, 0, &mk_resp(&[1], Some("v1")), stale);
+        cache.insert_for_fetch(uri, 0, &mk_resp(&[1], Some("v1")), &stale);
         assert_eq!(cache.get(uri, 0, 1, None).unwrap().bytes.as_ref(), &[2]);
     }
 
     // An empty response with a new ETag also fences out older in-flight v1 responses.
     let mut cache = CompressedRangeCache::new(4);
-    let stale = cache.begin_fetch();
+    let stale = cache.begin_fetch(uri);
     cache.insert(uri, 0, &mk_resp(&[], Some("v2")));
-    cache.insert_for_fetch(uri, 0, &mk_resp(&[1], Some("v1")), stale);
+    cache.insert_for_fetch(uri, 0, &mk_resp(&[1], Some("v1")), &stale);
     assert!(cache.get(uri, 0, 1, None).is_none());
 }
 
@@ -511,16 +521,16 @@ fn clear_rejects_late_pre_clear_insert_for_fetch_1665() {
     let mut cache = CompressedRangeCache::new(64);
     let uri = "https://ex/cleared.tif";
 
-    let ep_pre = cache.begin_fetch();
+    let ep_pre = cache.begin_fetch(uri);
     cache.clear();
     // Late response from pre-clear fetch must be ignored; cache stays empty.
-    cache.insert_for_fetch(uri, 0, &mk_resp(&[1, 2, 3, 4], Some("\"v1\"")), ep_pre);
+    cache.insert_for_fetch(uri, 0, &mk_resp(&[1, 2, 3, 4], Some("\"v1\"")), &ep_pre);
     assert_eq!(cache.used_bytes(), 0);
     assert!(cache.get(uri, 0, 4, None).is_none());
 
     // Post-clear fetch succeeds cleanly.
-    let ep_post = cache.begin_fetch();
-    cache.insert_for_fetch(uri, 0, &mk_resp(&[5, 6, 7, 8], Some("\"v2\"")), ep_post);
+    let ep_post = cache.begin_fetch(uri);
+    cache.insert_for_fetch(uri, 0, &mk_resp(&[5, 6, 7, 8], Some("\"v2\"")), &ep_post);
     assert_eq!(cache.used_bytes(), 4);
     assert_eq!(
         cache.get(uri, 0, 4, None).unwrap().bytes.as_ref(),
@@ -533,18 +543,18 @@ fn insert_for_fetch_overflow_is_noop_and_preserves_state_1665() {
     let mut cache = CompressedRangeCache::new(64);
     let uri = "https://ex/overflow.tif";
 
-    let ep_seed = cache.begin_fetch();
-    cache.insert_for_fetch(uri, 0, &mk_resp(&[1, 2, 3, 4], Some("\"v1\"")), ep_seed);
+    let ep_seed = cache.begin_fetch(uri);
+    cache.insert_for_fetch(uri, 0, &mk_resp(&[1, 2, 3, 4], Some("\"v1\"")), &ep_seed);
     assert_eq!(cache.used_bytes(), 4);
 
     // Overflowing range ends on insert_for_fetch and get must neither panic nor corrupt state.
-    let ep_ovf = cache.begin_fetch();
-    cache.insert_for_fetch(uri, u64::MAX, &mk_resp(&[9], Some("\"v2\"")), ep_ovf);
+    let ep_ovf = cache.begin_fetch(uri);
+    cache.insert_for_fetch(uri, u64::MAX, &mk_resp(&[9], Some("\"v2\"")), &ep_ovf);
     cache.insert_for_fetch(
         uri,
         u64::MAX - 2,
         &mk_resp(&[9, 9, 9, 9], Some("\"v1\"")),
-        ep_ovf,
+        &ep_ovf,
     );
 
     assert_eq!(cache.used_bytes(), 4);
@@ -561,18 +571,120 @@ fn multiple_clears_reject_all_pre_clear_fetches_1665() {
     let mut cache = CompressedRangeCache::new(64);
     let uri = "https://ex/multi-clear.tif";
 
-    let ep0 = cache.begin_fetch();
+    let ep0 = cache.begin_fetch(uri);
     cache.clear();
-    let ep1 = cache.begin_fetch();
+    let ep1 = cache.begin_fetch(uri);
     cache.clear();
-    let ep2 = cache.begin_fetch();
+    let ep2 = cache.begin_fetch(uri);
 
-    cache.insert_for_fetch(uri, 0, &mk_resp(&[1, 1], Some("\"v0\"")), ep0);
-    cache.insert_for_fetch(uri, 0, &mk_resp(&[2, 2], Some("\"v1\"")), ep1);
+    cache.insert_for_fetch(uri, 0, &mk_resp(&[1, 1], Some("\"v0\"")), &ep0);
+    cache.insert_for_fetch(uri, 0, &mk_resp(&[2, 2], Some("\"v1\"")), &ep1);
     assert_eq!(cache.used_bytes(), 0);
     assert!(cache.get(uri, 0, 2, None).is_none());
 
-    cache.insert_for_fetch(uri, 0, &mk_resp(&[3, 3], Some("\"v2\"")), ep2);
+    cache.insert_for_fetch(uri, 0, &mk_resp(&[3, 3], Some("\"v2\"")), &ep2);
     assert_eq!(cache.used_bytes(), 2);
     assert_eq!(cache.get(uri, 0, 2, None).unwrap().bytes.as_ref(), &[3, 3]);
+}
+
+/// #2965: capacity churn and invalidation across >128 distinct URIs must never restore a retired
+/// in-flight fetch's authority to publish, while unrelated URIs stay warm.
+#[test]
+fn retired_inflight_fetch_cannot_publish_after_128_uri_churn_2965() {
+    // Budget fits the unrelated warm URI (4 B) + target URI (4 B) + 4 churn URIs (16 B) = 24 B,
+    // so churning 160 distinct URIs overflows resident capacity many times over.
+    let mut cache = CompressedRangeCache::new(24);
+    let target = "https://ex/target.tif";
+    let warm = "https://ex/unrelated-warm.tif";
+
+    cache.insert(warm, 0, &mk_resp(&[0x77; 4], Some("\"warm\"")));
+    assert_eq!(
+        cache.get(warm, 0, 4, None).unwrap().bytes.as_ref(),
+        &[0x77; 4]
+    );
+
+    // 1. Pause an earlier fetch for `target`.
+    let paused_old = cache.begin_fetch(target);
+
+    // 2. Invalidate `target` (must not evict `warm`).
+    cache.invalidate_uri(target);
+    assert_eq!(
+        cache.get(warm, 0, 4, None).unwrap().bytes.as_ref(),
+        &[0x77; 4]
+    );
+
+    // 3. Churn 160 (>128) distinct URIs past cache capacity and invalidate them too,
+    //    touching `warm` periodically so it stays LRU-hot.
+    for i in 0..160u32 {
+        let churn_uri = format!("https://ex/churn-{i}.tif");
+        let h = cache.begin_fetch(&churn_uri);
+        cache.insert_for_fetch(
+            &churn_uri,
+            0,
+            &mk_resp(&[i as u8; 4], Some(&format!("\"c{i}\""))),
+            &h,
+        );
+        cache.invalidate_uri(&churn_uri);
+        // Keep `warm` hot so capacity eviction only touches churn entries.
+        assert_eq!(
+            cache.get(warm, 0, 4, None).unwrap().bytes.as_ref(),
+            &[0x77; 4]
+        );
+    }
+
+    // 4. Complete a newer fetch for `target` with v2.
+    let newer = cache.begin_fetch(target);
+    cache.insert_for_fetch(target, 0, &mk_resp(&[0x22; 4], Some("\"v2\"")), &newer);
+    assert_eq!(
+        cache.get(target, 0, 4, None).unwrap().bytes.as_ref(),
+        &[0x22; 4]
+    );
+
+    // 5. Release the paused older fetch with stale v1 -> must be rejected!
+    cache.insert_for_fetch(target, 0, &mk_resp(&[0x11; 4], Some("\"v1\"")), &paused_old);
+    assert_eq!(
+        cache.get(target, 0, 4, None).unwrap().bytes.as_ref(),
+        &[0x22; 4],
+        "newer generation must remain authoritative after late older completion"
+    );
+    assert_eq!(
+        cache.get(warm, 0, 4, None).unwrap().bytes.as_ref(),
+        &[0x77; 4],
+        "unrelated warm URI must stay warm"
+    );
+
+    // 6. Also verify capacity eviction alone (without invalidate_uri) still fences out an older
+    //    in-flight fetch even after the newer generation is evicted by >128 URIs of churn.
+    let mut cache2 = CompressedRangeCache::new(16);
+    let old_h = cache2.begin_fetch(target);
+    let new_h = cache2.begin_fetch(target);
+    cache2.insert_for_fetch(target, 0, &mk_resp(&[0x22; 4], Some("\"v2\"")), &new_h);
+    for i in 0..160u32 {
+        let churn_uri = format!("https://ex/evict-{i}.tif");
+        cache2.insert(&churn_uri, 0, &mk_resp(&[i as u8; 4], Some("\"x\"")));
+    }
+    assert!(
+        cache2.get(target, 0, 4, None).is_none(),
+        "target v2 should have been evicted by capacity churn"
+    );
+    // Releasing `old_h` must NOT repopulate stale v1!
+    cache2.insert_for_fetch(target, 0, &mk_resp(&[0x11; 4], Some("\"v1\"")), &old_h);
+    assert!(
+        cache2.get(target, 0, 4, None).is_none(),
+        "capacity eviction must never restore a retired fetch's authority to publish"
+    );
+
+    // 7. Handles from one cache instance must never be accepted by another cache instance.
+    let mut foreign = CompressedRangeCache::new(64);
+    let foreign_handle = foreign.begin_fetch(target);
+    cache2.insert_for_fetch(
+        target,
+        0,
+        &mk_resp(&[0x99; 4], Some("\"foreign\"")),
+        &foreign_handle,
+    );
+    assert!(
+        cache2.get(target, 0, 4, None).is_none(),
+        "handle from a different SourceEpochGate must be rejected"
+    );
 }

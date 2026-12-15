@@ -52,27 +52,88 @@ pub struct TemporalRasterOpts<'a> {
     pub max_median_buffer_bytes: usize,
 }
 
+/// Maximum number of candidate URLs per temporal window included in [`TemporalWindowKey`]
+/// and composited by [`composite_temporal_windows_raster`].
+const MAX_TEMPORAL_WINDOW_URLS: usize = 64;
+
+/// Structural cache key for one temporal mosaic window (`t1`..`t4`).
+///
+/// Preserves exact URL list boundaries without delimiter joining so URLs containing `,`, `&`,
+/// `=`, `;`, `|`, empty strings, or Unicode can never collide.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TemporalWindowKey {
+    pub datetime_key: String,
+    pub selection: String,
+    pub urls: Box<[String]>,
+}
+
+/// Structural cache key for a multi-window temporal mosaic tile request.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TemporalKey {
+    pub base_key: String,
+    pub windows: Box<[TemporalWindowKey]>,
+}
+
+impl TemporalKey {
+    /// Construct a structural key from a request base key, temporal windows, and per-window URLs
+    /// (capped at 64 URLs per window to match compositing).
+    pub fn from_windows(
+        base_key: &str,
+        windows: &[TemporalWindow],
+        window_urls: &[Vec<String>],
+    ) -> Self {
+        let windows = windows
+            .iter()
+            .zip(window_urls)
+            .map(|(w, urls)| {
+                let cap = urls.len().min(MAX_TEMPORAL_WINDOW_URLS);
+                TemporalWindowKey {
+                    datetime_key: w.range.normalized_key(),
+                    selection: w.selection.name().into_owned(),
+                    urls: urls[..cap].to_vec().into_boxed_slice(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            base_key: base_key.to_string(),
+            windows,
+        }
+    }
+
+    /// Encode this structural key into an injective, length-prefixed string for string-keyed
+    /// tile caches. Every variable-length field is `{len}:{value}` and every list carries its
+    /// exact element count, so no two distinct [`TemporalKey`] values can produce the same string.
+    pub fn encode_canonical(&self) -> String {
+        use std::fmt::Write as _;
+        fn field(out: &mut String, s: &str) {
+            let _ = write!(out, "{}:{s}", s.len());
+        }
+        let mut out = String::new();
+        field(&mut out, &self.base_key);
+        let _ = write!(out, "|twin={}[", self.windows.len());
+        for (i, w) in self.windows.iter().enumerate() {
+            let _ = write!(out, "t{}(dt=", i + 1);
+            field(&mut out, &w.datetime_key);
+            out.push_str(",ps=");
+            field(&mut out, &w.selection);
+            let _ = write!(out, ",u={}[", w.urls.len());
+            for u in &w.urls {
+                field(&mut out, u);
+            }
+            out.push_str("]);");
+        }
+        out.push(']');
+        out
+    }
+}
+
 pub fn cache_key_for_windows(
     base_key: &str,
     windows: &[TemporalWindow],
     window_urls: &[Vec<String>],
 ) -> String {
-    let win_part: Vec<String> = windows
-        .iter()
-        .zip(window_urls)
-        .enumerate()
-        .map(|(i, (w, urls))| {
-            let cap = urls.len().min(64);
-            format!(
-                "t{}:dt={}:ps={}:u=[{}]",
-                i + 1,
-                w.range.normalized_key(),
-                w.selection.name(),
-                urls[..cap].join(",")
-            )
-        })
-        .collect();
-    format!("{base_key}|twin=[{}]", win_part.join(";"))
+    TemporalKey::from_windows(base_key, windows, window_urls).encode_canonical()
 }
 
 pub(crate) fn validate_temporal_assets(assets: &[String]) -> Result<(), TilerError> {

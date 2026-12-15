@@ -921,18 +921,21 @@ async fn failed_refresh_keeps_still_valid_credential() {
         session_token: None,
         expires_at: Some(Instant::now() + Duration::from_secs(ttl)),
     };
-    let fresh = |c: &AwsCredentials| !c.is_expired_soon();
-    let usable = |c: &AwsCredentials| !c.is_expired();
+    let fresh = |c: &AwsCredentials, now: Instant| {
+        c.expires_at
+            .is_none_or(|exp| now + Duration::from_secs(60) < exp)
+    };
+    let hard_exp = |c: &AwsCredentials| c.expires_at;
     // Within 60s of expiry -> needs refresh, but still usable.
     let first = cache
-        .get_or_refresh("t", fresh, usable, || async { Ok(Some(creds(30))) })
+        .get_or_refresh("t", fresh, hard_exp, || async { Ok(Some(creds(30))) })
         .await
         .unwrap();
     assert_eq!(first.access_key, "AK");
     // Failed refresh (Err) keeps the cached credential.
     let calls = AtomicUsize::new(0);
     let got = cache
-        .get_or_refresh("t", fresh, usable, || async {
+        .get_or_refresh("t", fresh, hard_exp, || async {
             calls.fetch_add(1, Ordering::SeqCst);
             Err(CredentialError::new("t", "x", "boom"))
         })
@@ -941,7 +944,7 @@ async fn failed_refresh_keeps_still_valid_credential() {
     assert_eq!(got.access_key, "AK");
     // Retry is scheduled: a second call within backoff doesn't refetch.
     cache
-        .get_or_refresh("t", fresh, usable, || async {
+        .get_or_refresh("t", fresh, hard_exp, || async {
             calls.fetch_add(1, Ordering::SeqCst);
             Ok(Some(creds(3600)))
         })
@@ -953,28 +956,24 @@ async fn failed_refresh_keeps_still_valid_credential() {
     // Ok(None) also keeps it.
     let cache2: crate::cloud::SingleflightExpiringCache<AwsCredentials> = Default::default();
     cache2
-        .get_or_refresh("t", fresh, usable, || async { Ok(Some(creds(30))) })
+        .get_or_refresh("t", fresh, hard_exp, || async { Ok(Some(creds(30))) })
         .await
         .unwrap();
     let got = cache2
-        .get_or_refresh("t", fresh, usable, || async { Ok(None) })
+        .get_or_refresh("t", fresh, hard_exp, || async { Ok(None) })
         .await
         .unwrap();
     assert_eq!(got.access_key, "AK");
 
-    // Truly expired credential is not served after a failed refresh.
+    // Truly expired credential returned by fetch is rejected rather than cached/served.
     let cache3: crate::cloud::SingleflightExpiringCache<AwsCredentials> = Default::default();
-    cache3
-        .get_or_refresh("t", fresh, usable, || async {
+    let res = cache3
+        .get_or_refresh("t", fresh, hard_exp, || async {
             Ok(Some(AwsCredentials {
                 expires_at: Some(Instant::now() - Duration::from_secs(1)),
                 ..creds(0)
             }))
         })
-        .await
-        .unwrap();
-    let res = cache3
-        .get_or_refresh("t", fresh, usable, || async { Ok(None) })
         .await;
     assert!(res.is_err());
 }

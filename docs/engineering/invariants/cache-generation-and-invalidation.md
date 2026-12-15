@@ -7,6 +7,7 @@ crates:
   - cogzilla-pmtiles
   - cogzilla-tiler
   - cogzilla-server
+  - cogzilla-wasm
 paths:
   - docs/cache-tiers.md
   - crates/cogzilla-api/src/tile_cache.rs
@@ -18,6 +19,7 @@ paths:
   - crates/cogzilla-server/tests/pmtiles_api.rs
   - crates/cogzilla-api/src/http/pgstac/bitemporal.rs
   - crates/cogzilla-tiler/src/pgstac_ops/bitemporal_ops.rs
+  - crates/cogzilla-wasm/src/range_cache.rs
 enforced_by:
   - crates/cogzilla-server/tests/http_suite/cache_generation_linearizability_oracle.rs::cache_generation_linearizability_412_range_and_inflight_invalidation
   - crates/cogzilla-server/tests/http_suite/scoped_invalidation_1224.rs::validatorless_uri_invalidation_preserves_unrelated_tiles_and_bounds_block_cache_1224
@@ -28,6 +30,7 @@ enforced_by:
   - crates/cogzilla-server/tests/pmtiles_api.rs::pmtiles_s3_mid_ttl_if_match_412_reopens_and_updates_etag
   - crates/cogzilla-api/src/http/pgstac/bitemporal/tests.rs::temporal_tile_moved_asset_href_misses_stale_composite
   - crates/cogzilla-tiler/src/pgstac_ops/bitemporal_ops/tests.rs::temporal_window_cache_sig_distinguishes_hrefs_order_and_boundaries
+  - crates/cogzilla-wasm/src/range_cache/tests.rs::retired_inflight_fetch_cannot_publish_after_128_uri_churn_2965
 ---
 
 # Cache generation linearizability and scoped invalidation
@@ -40,7 +43,7 @@ For the full cache tier inventory, lookup order, and observability metrics, see 
 2. **Late Gen A completion must never clobber Gen B or break `If-None-Match`:** If an in-flight Gen A read already captured valid `206` bytes before a scoped invalidation and Gen B renders first, releasing Gen A to finish (`200 OK`) must never overwrite Gen B in `TileCache`. Subsequent `If-None-Match: A` must serve `200 OK` (Gen B, warm hit) and `If-None-Match: B` must serve `304 Not Modified` (warm hit).
 3. **Validator-less TTL expiry stays scoped and leak-free (#1224):** Repeated TTL expirations on a validator-less HTTP source (no `ETag`/`Last-Modified`) must never evict unrelated URIs from `TileCache` and must not leak orphaned old-`dataset_id` blocks in `BlockCache`.
 4. **Scoped invalidation clears every derived artifact and URL-escaped key:** Invalidating a URI must evict its cached tiles (including requests made with URL-escaped query keys), handle, CRS model, auto-rescale sketches, GPU slabs, and raw/decoded blocks without flushing unrelated URIs.
-5. **Singleflight epoch gating via `cogzilla_io::EpochGate` (#2618):** Singleflighting caches (`SingleflightLruCache`, Zarr, PMTiles) must share `EpochGate` in [epoch_gate.rs](../../../crates/cogzilla-io/src/budget/epoch_gate.rs) rather than rolling custom epoch locks. Preserve lock order `publish_lock (read/write) -> stripe mutex -> map shard`, keep `publish_*`/`clear_with` closures synchronous with no re-entry, never `.await` under `publish_lock`, and keep warm hits off `publish_lock`.
+5. **Singleflight epoch gating via `cogzilla_io::EpochGate` and `SourceEpochGate` (#2618, #2965):** Singleflighting caches (`SingleflightLruCache`, Zarr, PMTiles) must share `EpochGate` in [epoch_gate.rs](../../../crates/cogzilla-io/src/budget/epoch_gate.rs) rather than rolling custom epoch locks. Preserve lock order `publish_lock (read/write) -> stripe mutex -> map shard`, keep `publish_*`/`clear_with` closures synchronous with no re-entry, never `.await` under `publish_lock`, and keep warm hits off `publish_lock`. Per-source range caches (`cogzilla-wasm`'s `CompressedRangeCache`) must use `SourceEpochGate` per-source generation handles so capacity eviction drops resident bytes without ever restoring a retired in-flight fetch's authority to publish.
 6. **pgSTAC tile keys sign resolved asset hrefs (#2772):** A pgSTAC tile cache key must cover every scene's ordered, resolved asset hrefs, not only item IDs, so an item whose asset moves to another URL (even one already resident and fresh) misses the old composite. Temporal keys (`temporal_window_cache_sig`) length-prefix every field and count every list so no scene, asset, or window boundary can collide.
 
 ## PMTiles archive revalidation
