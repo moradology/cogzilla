@@ -285,3 +285,142 @@ fn encode_cog_spec_accepts_nan_string_rejects_singular_affine_and_huge_tile_size
             .expect("deserialize array bidx");
     assert_eq!(list_req.render.bidx.unwrap().into_vec(), vec![4, 3, 2]);
 }
+
+#[tokio::test]
+async fn reader_axis_limit_applies_to_plain_and_derived_exports_only() {
+    let engine = WasmEngine::default();
+    let url = "local://wide.tif";
+    engine.register_local_cog(url.into(), make_test_u16_cog(8192, 16, None));
+
+    let mut req = CogExportRequest {
+        width: Some(4097),
+        height: Some(16),
+        ..Default::default()
+    };
+    for expression in [None, Some("b1 * 2".into())] {
+        req.render.expression = expression;
+        let err = engine.export_cog(url, &req).await.unwrap_err();
+        assert_eq!(err.code, WasmError::OUTPUT_LIMIT_EXCEEDED);
+    }
+    req.width = Some(4096);
+    let cog = engine.ctx.open_cog(&engine.resolve_uri(url)).await.unwrap();
+    assert_eq!(resolve_export_geobox(&cog, &req).unwrap().width, 4096);
+}
+
+#[tokio::test]
+async fn repeated_band_budget_fails_before_reading_blocks() {
+    let engine = WasmEngine::default();
+    let url = "local://repeated.tif";
+    engine.register_local_cog(url.into(), make_test_u16_cog(64, 64, None));
+    let mut req = CogExportRequest {
+        width: Some(2048),
+        height: Some(2048),
+        ..Default::default()
+    };
+    req.render.bidx = Some(crate::options::BandIndexInput::Multiple(vec![1; 42]));
+    let err = engine.export_cog(url, &req).await.unwrap_err();
+    assert_eq!(err.code, WasmError::OUTPUT_LIMIT_EXCEEDED);
+    assert_eq!(engine.ctx.cache_stats().block_cache_misses, 0);
+}
+
+#[test]
+fn standalone_export_budget_rejects_padded_tiles_before_encoding() {
+    let spec = EncodeCogSpec {
+        width: 4096,
+        height: 1,
+        bands: 128,
+        dtype: "float64".into(),
+        epsg: 3857,
+        bounds: Some([0.0, 0.0, 4096.0, 1.0]),
+        affine: None,
+        nodata: None,
+        max_pixels: None,
+        write: CogWriteOptions {
+            compression: "none".into(),
+            tile_size: Some(1024),
+            overviews: false,
+            ..Default::default()
+        },
+    };
+    // Four full tiles per band would emit 4 GiB. Empty input proves the
+    // budget rejects the request even before validating the sample bytes.
+    let err = encode_cog_buffer(&[], None, &spec).unwrap_err();
+    assert_eq!(err.code, WasmError::OUTPUT_LIMIT_EXCEEDED);
+}
+
+#[tokio::test]
+async fn crop_budget_counts_padded_overviews_and_alpha_before_reading() {
+    let engine = WasmEngine::default();
+    let url = "local://padded.tif";
+    engine.register_local_cog(url.into(), make_test_u16_cog(64, 64, None));
+    let mut req = CogExportRequest {
+        width: Some(4096),
+        height: Some(1),
+        include_mask: Some(true),
+        write: CogWriteOptions {
+            tile_size: Some(1024),
+            overviews: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // 4 + 2 + 1 tiles at 2 MiB each. Alpha takes 73 bands to 74.
+    req.render.bidx = Some(crate::options::BandIndexInput::Multiple(vec![1; 73]));
+    let err = engine.export_cog(url, &req).await.unwrap_err();
+    assert_eq!(err.code, WasmError::OUTPUT_LIMIT_EXCEEDED);
+    assert_eq!(engine.ctx.cache_stats().block_cache_misses, 0);
+}
+
+#[test]
+fn export_budget_counts_derived_bytes_and_rejects_overflow() {
+    let opts = GeoTiffWriteOptions::default();
+    // Including the strip payload, 20 bands cost 996 MiB or 1316 MiB with RawF32.
+    check_export_budget(2048, 2048, 20, 4, false, opts, false).unwrap();
+    for result in [
+        check_export_budget(2048, 2048, 20, 4, true, opts, false),
+        check_export_budget(1, 1, 65536, 1, false, opts, false),
+        check_export_budget(u32::MAX, u32::MAX, 2, 4, false, opts, false),
+    ] {
+        assert_eq!(result.unwrap_err().code, WasmError::OUTPUT_LIMIT_EXCEEDED);
+    }
+}
+
+#[test]
+fn retype_preserves_mask_and_exact_band_bytes() {
+    let geobox =
+        GeoBox::from_bbox([0., 0., 4., 1.], CrsModel::from_epsg(4326).unwrap(), 4, 1).unwrap();
+    let values = [-2.5, 7., 70000., 1.5, 300., 11., -40000., f32::INFINITY];
+    let alpha = [255, 0, 255, 255];
+    for expected in [
+        RasterPlanes::U8(vec![0, 5, 255, 2, 255, 9, 0, 9]),
+        RasterPlanes::U16(vec![0, 5, 65535, 2, 300, 9, 0, 9]),
+        RasterPlanes::I16(vec![-3, 5, 32767, 2, 300, 9, -32768, 9]),
+        RasterPlanes::F64(values.into_iter().map(f64::from).collect()),
+    ] {
+        let mut slab = AlignedF32Slab::new_uninit(values.len());
+        slab.as_mut_slice().copy_from_slice(&values);
+        let buf = RasterBuffer::try_new(
+            geobox.clone(),
+            RasterStorage::ContiguousChw {
+                bands: 2,
+                data: RasterPlanes::F32(slab),
+            },
+            RasterMask::AlphaU8(alpha.to_vec()),
+            [5., 9.]
+                .into_iter()
+                .map(|nd| BandMeta {
+                    nodata: Some(nd),
+                    ..Default::default()
+                })
+                .collect(),
+        )
+        .unwrap();
+        let out = retype_buffer_to_sample_type(buf, expected.sample_type()).unwrap();
+        assert_eq!(out.mask().as_alpha_slice(), Some(alpha.as_slice()));
+        let RasterStorage::ContiguousChw { data, .. } = out.storage() else {
+            panic!("expected contiguous output");
+        };
+        assert_eq!(data.sample_type(), expected.sample_type());
+        assert_eq!(data.as_raw_bytes(), expected.as_raw_bytes());
+    }
+}

@@ -454,17 +454,14 @@ mod browser_bindings {
         max_gap_bytes: u32,
         max_span_bytes: u32,
     ) {
-        let mut cfg = crate::CoalescerConfig {
+        let store = &engine().ctx.store;
+        let cfg = store.coalescer_config().with_user_settings(
             enabled,
             window_ms,
-            max_gap_bytes: u64::from(max_gap_bytes),
-            ..Default::default()
-        };
-        if max_span_bytes > 0 {
-            cfg.max_span_bytes = u64::from(max_span_bytes);
-            cfg.early_flush_bytes = cfg.early_flush_bytes.max(cfg.max_span_bytes);
-        }
-        engine().ctx.store.set_coalescer_config(cfg);
+            max_gap_bytes,
+            max_span_bytes,
+        );
+        store.set_coalescer_config(cfg);
     }
 
     /// Configure the decoded-block cache budget (in bytes) for this WASM instance (`#1409`).
