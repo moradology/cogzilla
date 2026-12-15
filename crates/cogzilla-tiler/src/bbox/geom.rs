@@ -942,6 +942,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
             rpc_scale_x: (full_res.width as f64) / (ifd.width.max(1) as f64),
             rpc_scale_y: (full_res.height as f64) / (ifd.height.max(1) as f64),
         };
+        let same_projected_crs = !crs.is_geographic() && dst_crs == crs;
         let halo = halo_out_px;
         let (rw, rh) = (w + 2 * halo, h + 2 * halo);
         let mut uv = Vec::with_capacity(rw * rh);
@@ -960,7 +961,15 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                         Some(aff) => aff.forward(col, row),
                         None => (bbox[0] + col * dlx, bbox[3] - row * dly),
                     };
-                    let (u, v) = project_dst_to_ifd_uv(&uv_ctx, x, y);
+                    let (u, v) = if same_projected_crs && rpc_ctx.is_none() {
+                        let (col_px, row_px) = match ifd.gcp_poly.as_deref() {
+                            Some(poly) => poly.crs_to_pixel(x, y),
+                            None => ifd.crs_to_pixel.forward(x, y),
+                        };
+                        (col_px - 0.5, row_px - 0.5)
+                    } else {
+                        project_dst_to_ifd_uv(&uv_ctx, x, y)
+                    };
                     (compact(u), compact(v))
                 };
                 uv.push((u, v));

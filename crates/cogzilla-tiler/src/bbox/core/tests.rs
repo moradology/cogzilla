@@ -1997,3 +1997,38 @@ async fn hpm_1x1_halo_follows_mercator_stretch_at_high_latitude() {
         );
     }
 }
+
+#[tokio::test]
+async fn hpm_1x1_same_projected_crs_preserves_exact_nearest_boundary() {
+    // EPSG:6933 1-m raster with origin at x = 1_000_040. Requesting a half-pixel-shifted
+    // 1x1 bbox at [1_000_046.5, 1_000_047.5] puts the right halo centre at x = 1_000_048
+    // (exact source coordinate u = 7.5, which rounds to col 8). A geographic round trip
+    // yields ~7.499999999883585 -> col 7, making 1x1 disagree with the 3x3 centre.
+    let crs = CrsModel::from_epsg(6933).unwrap();
+    let cog = || {
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(16, 16)
+            .bounds([1_000_040., 0., 1_000_056., 16.])
+            .epsg(6933)
+            .options(tiled16())
+            .build_f32_fn(4, |band, col, _| match (band, col) {
+                (0..=2, _) => 1.,
+                (_, 6) => 1.,
+                (_, 7) => 1.,
+                (_, 8) => 10.,
+                _ => f32::NAN,
+            })
+    };
+    let full = render_hpm_ones(cog(), [1_000_045.5, 6., 1_000_048.5, 9.], &crs, (3, 3)).await;
+    let one = render_hpm_ones(cog(), [1_000_046.5, 7., 1_000_047.5, 8.], &crs, (1, 1)).await;
+    let centre = full[4];
+    assert!(
+        centre.is_finite() && (centre - 1.0).abs() > 1e-2,
+        "expected col 8 (PAN=10) to shift centre away from 1.0, got {full:?}"
+    );
+    for v in one {
+        assert!(
+            (v - centre).abs() <= 1e-6,
+            "1x1 {v} vs 3x3 centre {centre} (full={full:?})"
+        );
+    }
+}
