@@ -241,8 +241,8 @@ async fn sample_assets_point_values<S: CogBlockStore, Z: ByteStore>(
 
 /// Evaluate a rewritten (slot-indexed) expression over per-slot point samples.
 ///
-/// A slot that is missing or non-finite yields `None` unless the expression contains
-/// `where`, in which case it is treated as NaN, matching the raster `read` path.
+/// A slot that is missing or non-finite yields `None` unless the expression observes
+/// NaN, in which case it is treated as NaN, matching the raster `read` path.
 fn eval_point_expression(
     expr_str: &str,
     slot_vals: &[Option<f64>],
@@ -251,13 +251,13 @@ fn eval_point_expression(
     let mut expr_names = Vec::new();
     for (ei, part) in expression_parts(expr_str).enumerate() {
         let prog = ExprProgram::compile(part).map_err(TilerError::BadRequest)?;
-        let allow_nan = prog.contains_where();
+        let allow_nan = prog.observes_nan();
         let mut b_vals = Vec::with_capacity(prog.used_bands.len());
         let mut all_valid = true;
         for &b1 in &prog.used_bands {
             match slot_vals.get((b1 - 1) as usize).copied().flatten() {
-                Some(v) if v.is_finite() => b_vals.push(v as f32),
-                _ if allow_nan => b_vals.push(f32::NAN),
+                Some(v) if v.is_finite() => b_vals.push(v),
+                _ if allow_nan => b_vals.push(f64::NAN),
                 _ => {
                     all_valid = false;
                     break;
@@ -265,9 +265,8 @@ fn eval_point_expression(
             }
         }
         let out_v = all_valid
-            .then(|| prog.eval(&b_vals))
-            .filter(|r| r.is_finite())
-            .map(f64::from);
+            .then(|| prog.eval_f64(&b_vals))
+            .filter(|r| r.is_finite());
         expr_vals.push(out_v);
         expr_names.push(format!("b{}", ei + 1));
     }

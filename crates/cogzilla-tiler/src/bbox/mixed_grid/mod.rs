@@ -1264,7 +1264,7 @@ async fn render_asset_slots_bbox_inner<S: CogBlockStore, A: AssetSlotSource>(
         planes.extend(fetched);
     }
 
-    let prog_needs_mask = |p: &ExprProgram| p.used_bands.is_empty() || p.contains_where();
+    let prog_needs_mask = |p: &ExprProgram| p.used_bands.is_empty() || p.observes_nan();
     let mut expr_valid_mask: Option<Vec<bool>> = None;
     let mut expr_rgb_masks: [Option<Vec<bool>>; 3] = [None, None, None];
     let mut expr_multi_masks: Vec<Option<Vec<bool>>> = Vec::new();
