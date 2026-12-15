@@ -375,8 +375,11 @@ impl DynamicCredsCache {
         self.0
             .get_or_refresh(
                 "AWS dynamic credential",
-                |c| !c.is_expired_soon(),
-                |c| !c.is_expired(),
+                |c, now| {
+                    c.expires_at
+                        .is_none_or(|exp| now + Duration::from_secs(60) < exp)
+                },
+                |c| c.expires_at,
                 || async {
                     let mut last_error: Option<CredentialError> = None;
 

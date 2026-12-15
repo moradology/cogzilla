@@ -1637,11 +1637,7 @@ pub fn render_rgb_bands<const N: usize>(
         srcs[1].nodata_fill(),
         srcs[2].nodata_fill(),
     ];
-    let (c0, c1, r0, r1) = plan.src_pixel_bounds();
-    let clean = plan.all_in_bounds()
-        && srcs[0].is_clean_inbounds(c0, c1, r0, r1)
-        && srcs[1].is_clean_inbounds(c0, c1, r0, r1)
-        && srcs[2].is_clean_inbounds(c0, c1, r0, r1);
+    let clean = srcs.iter().all(super::clean_sampler(plan, style.resample));
 
     match (style.resample, clean) {
         (ResampleMode::Nearest, true) => {
@@ -1666,7 +1662,7 @@ pub fn render_rgb_bands<const N: usize>(
                 let rows = AxisTapTable::build(mode, &v[..], sy, srcs[0].ifd_h());
                 // Clean RGB JPEG/WebP/PNG hot path: stream row-by-row from L1-resident ring
                 // buffers straight into `sc.img_buf`, avoiding 3 MiB of intermediate planes.
-                if clean
+                if cols.all_taps_in_bounds(&rows, srcs)
                     && matches!(
                         style.format,
                         OutputFormat::Jpeg { .. }
@@ -2030,11 +2026,7 @@ pub fn render_lupton_rgb<const N: usize>(
         srcs[1].nodata_fill(),
         srcs[2].nodata_fill(),
     ];
-    let (c0, c1, r0, r1) = plan.src_pixel_bounds();
-    let clean = plan.all_in_bounds()
-        && srcs[0].is_clean_inbounds(c0, c1, r0, r1)
-        && srcs[1].is_clean_inbounds(c0, c1, r0, r1)
-        && srcs[2].is_clean_inbounds(c0, c1, r0, r1);
+    let clean = srcs.iter().all(super::clean_sampler(plan, resample));
     let (scale_x, scale_y) = coord_plan_scale(plan);
     let widen =
         resample != ResampleMode::Nearest && super::plan_widened_scale(plan, resample).is_some();

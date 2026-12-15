@@ -1268,8 +1268,7 @@ pub fn sample_single_band_into<const N: usize>(
         }
         return;
     }
-    let (c0, c1, r0, r1) = plan.src_pixel_bounds();
-    let clean = plan.all_in_bounds() && src.is_clean_inbounds(c0, c1, r0, r1);
+    let clean = super::clean_sampler(plan, resample)(src);
 
     match (resample, clean) {
         (ResampleMode::Nearest, true) => {
@@ -1379,10 +1378,8 @@ pub fn sample_bands_into<const N: usize>(
             dst[..needed].fill(f32::NAN);
             return;
         }
-        let (c0, c1, r0, r1) = plan.src_pixel_bounds();
-        let c0_clean = plan.all_in_bounds() && srcs[0].is_clean_inbounds(c0, c1, r0, r1);
-        let c1_clean = plan.all_in_bounds() && srcs[1].is_clean_inbounds(c0, c1, r0, r1);
-        let c2_clean = plan.all_in_bounds() && srcs[2].is_clean_inbounds(c0, c1, r0, r1);
+        let clean = super::clean_sampler(plan, resample);
+        let [c0_clean, c1_clean, c2_clean] = [&srcs[0], &srcs[1], &srcs[2]].map(clean);
         if c0_clean == c1_clean && c1_clean == c2_clean {
             if c0_clean {
                 sample_rgb_bands_bilinear_separable::<N, true>(u, v, srcs, &mut dst[..needed]);
@@ -1585,8 +1582,7 @@ pub fn render_single_band<const N: usize>(
             cogzilla_raster::ComplexMode::Amplitude,
         );
     }
-    let (c0, c1, r0, r1) = plan.src_pixel_bounds();
-    let clean = plan.all_in_bounds() && src.is_clean_inbounds(c0, c1, r0, r1);
+    let clean = super::clean_sampler(plan, style.resample)(src);
 
     match (style.resample, clean) {
         (ResampleMode::Nearest, true) => {

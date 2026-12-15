@@ -676,3 +676,99 @@ fn render_expr_vm_halo_evaluates_focal_and_sobel_and_masks_oob() {
         }
     }
 }
+
+#[test]
+fn grid_renderers_match_dense_coordinates_at_arbitrary_sizes() {
+    fn check<const N: usize>() {
+        let band = make_f32_band(144, 144, |x, y| (x + y * 144 + 1) as f32);
+        let blocks = [Some(&band)];
+        let src = single_src(&blocks);
+        let grid = cogzilla_proj::GridPlan::<N>::try_build(144, 144, |x, y| {
+            (3.125 + x as f32 * 0.25, 5.125 + y as f32 * 0.25)
+        })
+        .unwrap();
+        // Independent dense reference, using the shader's integer quotient and
+        // remainder. The affine knot spacing is exactly representable.
+        let axis = |i: usize, offset: f32| {
+            let step = N as f32 / 64.0;
+            let cell = i * 16 / N;
+            let frac = (i * 16 % N) as f32 / N as f32;
+            (offset + cell as f32 * step) + step * frac
+        };
+        let mut u = Vec::with_capacity(N * N);
+        let mut v = Vec::with_capacity(N * N);
+        for py in 0..N {
+            for px in 0..N {
+                u.push(axis(px, 3.125));
+                v.push(axis(py, 5.125));
+            }
+        }
+        let grid = CoordPlan::Grid2D(grid);
+        let dense = CoordPlan::<N>::Exact2D {
+            u: u.into_boxed_slice(),
+            v: v.into_boxed_slice(),
+            src_min_col: 0,
+            src_max_col: 143,
+            src_min_row: 0,
+            src_max_row: 143,
+            all_in_bounds: true,
+        };
+        for py in 0..N {
+            let mut row = ([f32::NAN; N], [f32::NAN; N]);
+            let mut expected = row;
+            crate::render::fill_uv_row(&grid, py, &mut row.0, &mut row.1);
+            crate::render::fill_uv_row(&dense, py, &mut expected.0, &mut expected.1);
+            assert_eq!(row, expected);
+        }
+        for mode in [ResampleMode::Nearest, ResampleMode::Bilinear] {
+            let style = raw_f32_style(mode);
+            let render = |plan| crate::render::render_single_band(plan, &src, &style);
+            let expr = |plan| render_nband_eval(plan, [&src], &style, |[a]| a * 2.0 + 1.0);
+            for (got, want) in [(render(&grid), render(&dense)), (expr(&grid), expr(&dense))] {
+                assert_eq!(got.len(), N * N * 4);
+                assert!(got == want, "N={N}, {mode:?}");
+                assert!(
+                    decode_f32_plane(&got)
+                        .iter()
+                        .all(|&x| x.is_finite() && x > 0.0)
+                );
+            }
+        }
+    }
+    check::<1>();
+    check::<2>();
+    check::<7>();
+    check::<15>();
+    check::<16>();
+    check::<17>();
+    check::<24>();
+    check::<31>();
+    check::<32>();
+    check::<33>();
+    check::<255>();
+    check::<256>();
+    check::<257>();
+    check::<513>();
+}
+
+#[test]
+fn caller_supplied_bilinear_hint_cannot_authorize_other_taps() {
+    let band = make_f32_band(8, 8, |x, y| (x + y) as f32);
+    let blocks = [Some(&band)];
+    let src = single_src(&blocks);
+    let plan = sep_plan::<1>((7.0, 0.0), (0.0, 0.0), 8, 8);
+    assert!(plan.all_in_bounds());
+    for plan in [exact_plan_from_sep(&plan), plan] {
+        assert!(crate::render::clean_sampler(&plan, ResampleMode::Nearest)(
+            &src
+        ));
+        for mode in [
+            ResampleMode::Bilinear,
+            ResampleMode::Cubic,
+            ResampleMode::CubicSpline,
+            ResampleMode::Lanczos,
+        ] {
+            assert!(!crate::render::clean_sampler(&plan, mode)(&src));
+        }
+    }
+}

@@ -934,6 +934,19 @@ impl AxisTapTable {
         )
     }
 
+    /// The opaque RGB streaming path needs every output sample to have taps,
+    /// and every tap (including widened support) to be available in every band.
+    pub(super) fn all_taps_in_bounds(&self, rows: &Self, srcs: &[BandSource<'_>]) -> bool {
+        !self.count.contains(&0)
+            && !rows.count.contains(&0)
+            && self
+                .span()
+                .zip(rows.span())
+                .is_some_and(|((c0, c1), (r0, r1))| {
+                    srcs.iter().all(|src| src.is_clean_inbounds(c0, c1, r0, r1))
+                })
+    }
+
     /// Inclusive range of source pixels touched by any entry, or `None` when no entry has taps.
     fn span(&self) -> Option<(i32, i32)> {
         let mut lo = i32::MAX;

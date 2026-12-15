@@ -1820,22 +1820,7 @@ fn owned_coord_plan_grid2d_slice_rows_matches_full_grid_bilinear() {
     // Non-cell-aligned slice must return None.
     assert!(plan.slice_rows(0, 1).is_none());
     // Exact single-cell slice (`512 / 16 = 32` rows per cell) must match full-grid eval.
-    let eval_grid =
-        |gu: &[f32; 289], gv: &[f32; 289], dw: usize, dh: usize, px: usize, py: usize| {
-            let gx_f = (px as f32) * 16.0 / (dw as f32);
-            let gy_f = (py as f32) * 16.0 / (dh as f32);
-            let gx = (gx_f as usize).min(15);
-            let gy = (gy_f as usize).min(15);
-            let tx = gx_f - gx as f32;
-            let ty = gy_f - gy as f32;
-            let r0 = gy * 17 + gx;
-            let r1 = (gy + 1) * 17 + gx;
-            let u_l = gu[r0] + (gu[r1] - gu[r0]) * ty;
-            let u_r = gu[r0 + 1] + (gu[r1 + 1] - gu[r0 + 1]) * ty;
-            let v_l = gv[r0] + (gv[r1] - gv[r0]) * ty;
-            let v_r = gv[r0 + 1] + (gv[r1 + 1] - gv[r0 + 1]) * ty;
-            (u_l + (u_r - u_l) * tx, v_l + (v_r - v_l) * tx)
-        };
+    use cogzilla_raster::grid::eval_grid_uv;
     for cell in 0..16usize {
         let y0 = cell * 32;
         let y1 = y0 + 32;
@@ -1851,8 +1836,8 @@ fn owned_coord_plan_grid2d_slice_rows_matches_full_grid_bilinear() {
         assert_eq!((sw, sh), (512, 32));
         for local_y in [0, 7, 16, 31] {
             for px in [0, 123, 256, 511] {
-                let (u_full, v_full) = eval_grid(&grid_u, &grid_v, 512, 512, px, y0 + local_y);
-                let (u_sub, v_sub) = eval_grid(&su, &sv, sw, sh, px, local_y);
+                let (u_full, v_full) = eval_grid_uv(&grid_u, &grid_v, px, y0 + local_y, 512, 512);
+                let (u_sub, v_sub) = eval_grid_uv(&su, &sv, px, local_y, sw, sh);
                 assert!(
                     (u_full - u_sub).abs() < 1e-4 && (v_full - v_sub).abs() < 1e-4,
                     "mismatch at cell={cell} px={px} y={local_y}: full=({u_full},{v_full}) sub=({u_sub},{v_sub})"
@@ -1878,4 +1863,75 @@ fn owned_coord_plan_grid2d_slice_rows_matches_full_grid_bilinear() {
         v: (0..512).map(|i| i as f32 * 1.5).collect(),
     };
     assert!(!sep_down.all_strips_unwidened(GpuColormapMode::Bilinear, 32));
+}
+
+#[test]
+fn grid2d_shader_matches_cpu_with_and_without_mask() {
+    // At x=16 of width 17 the last cell fraction is 1/17. Subtracting
+    // 15 from the rounded global position instead flips the nearest tap.
+    let grid_u = std::array::from_fn(|i| match i % 17 {
+        15 => 0.0,
+        16 => 8.499996,
+        x => x as f32,
+    });
+    let grid_v = std::array::from_fn(|i| (i / 17) as f32);
+    let (u, _) = cogzilla_raster::grid::eval_grid_uv(&grid_u, &grid_v, 16, 0, 17, 24);
+    assert!(u < 0.5);
+    assert!(grid_u[16] * (256.0 / 17.0 - 15.0) >= 0.5);
+    let Some(ctx) =
+        crate::context::test_gpu_context("grid2d_shader_matches_cpu_with_and_without_mask")
+    else {
+        return;
+    };
+    let coalescer = GpuCoalescer::new(&ctx, 1, 0);
+    let pixels: Vec<_> = (0..32 * 32).map(|i| i as f32).collect();
+    let slab = Arc::new(GpuSlab::upload(&ctx.device, &pixels, 32, 32, 32).unwrap());
+    for (dst_w, dst_h) in [(1usize, 1usize), (7, 15), (17, 24), (257, 33), (513, 31)] {
+        let len = dst_w * dst_h;
+        for masked in [false, true] {
+            let plan = if masked {
+                OwnedCoordPlan::Grid2DMasked {
+                    dst_w,
+                    dst_h,
+                    uv_packed: [grid_u, grid_v].concat(),
+                    mask_bits: vec![0x55555555; len.div_ceil(32)],
+                }
+            } else {
+                OwnedCoordPlan::Grid2D {
+                    dst_w,
+                    dst_h,
+                    grid_u,
+                    grid_v,
+                }
+            };
+            let bytes = coalescer
+                .submit(CoalescedJob::Colormap {
+                    slab: Arc::clone(&slab),
+                    plan,
+                    mode: GpuColormapMode::Nearest,
+                    rescale_min: 0.0,
+                    rescale_max: 1.0,
+                    lut_u32: [0; 256],
+                    output: CoalescedOutput::RawF32,
+                })
+                .unwrap();
+            assert_eq!(bytes.len(), len * 4);
+            for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                let value = f32::from_le_bytes(*chunk);
+                if masked && i % 2 == 1 {
+                    assert!(value.is_nan());
+                } else {
+                    let (u, v) = cogzilla_raster::grid::eval_grid_uv(
+                        &grid_u,
+                        &grid_v,
+                        i % dst_w,
+                        i / dst_w,
+                        dst_w,
+                        dst_h,
+                    );
+                    assert_eq!(value, pixels[v.round() as usize * 32 + u.round() as usize]);
+                }
+            }
+        }
+    }
 }

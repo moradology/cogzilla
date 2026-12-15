@@ -100,8 +100,9 @@ fn render_nband_eval<const N: usize, const B: usize>(
     if srcs.iter().any(|s| s.all_nodata()) {
         return empty_tile_bytes(N as u32, style.format, 1);
     }
-    let (c0, c1, r0, r1) = plan.src_pixel_bounds();
-    let clean = plan.all_in_bounds() && srcs.iter().all(|s| s.is_clean_inbounds(c0, c1, r0, r1));
+    let clean = srcs
+        .into_iter()
+        .all(super::clean_sampler(plan, style.resample));
     let eval_checked = |vals: [f32; B]| {
         if vals.iter().any(|v| v.is_nan()) {
             f32::NAN
@@ -191,11 +192,6 @@ fn render_nband_eval<const N: usize, const B: usize>(
     #[cfg(target_arch = "wasm32")]
     {
         let mut band_rows = [[0.0; N]; B];
-        // Match the columns visited by for_each_pixel_in_row for custom grid tile widths.
-        let sampled_cols = match plan {
-            CoordPlan::Grid2D { .. } => N - N % (cogzilla_proj::GRID_DIM - 1),
-            _ => N,
-        };
         let unchecked = clean
             && matches!(
                 style.resample,
@@ -205,7 +201,7 @@ fn render_nband_eval<const N: usize, const B: usize>(
             for (src, band_row) in srcs.iter().zip(&mut band_rows) {
                 sample_band_row(plan, py, src, style.resample, clean, band_row);
             }
-            for px in 0..sampled_cols {
+            for px in 0..N {
                 let vals = std::array::from_fn(|i| band_rows[i][px]);
                 row[px] = if unchecked {
                     eval(vals)
@@ -271,10 +267,7 @@ pub fn render_sar_rgb<const N: usize>(
     if srcs[0].all_nodata() || srcs[1].all_nodata() {
         return empty_tile_bytes(N as u32, style.format, 3);
     }
-    let (c0, c1, r0, r1) = plan.src_pixel_bounds();
-    let clean = plan.all_in_bounds()
-        && srcs[0].is_clean_inbounds(c0, c1, r0, r1)
-        && srcs[1].is_clean_inbounds(c0, c1, r0, r1);
+    let clean = srcs.iter().all(super::clean_sampler(plan, style.resample));
 
     let inv = [
         255.0 / safe_rescale_denom(style.rescale_min[0], style.rescale_max[0]),
@@ -445,6 +438,16 @@ pub fn render_expr_vm<const N: usize>(
     render_expr_vm_rows::<N>(plan, srcs, prog, style, ifd_dims)
 }
 
+// Constant expressions can produce values outside the source. Skip the final
+// centre mask only when every centre is known to be inside the requested IFD.
+#[cfg(feature = "expr-vm")]
+fn centres_inside<const N: usize>(plan: &CoordPlan<N>, (w, h): (u32, u32)) -> bool {
+    plan.all_in_bounds()
+        && plan
+            .in_bounds_window(cogzilla_proj::FilterFootprint::Nearest, w, h)
+            .is_some()
+}
+
 #[cfg(feature = "expr-vm")]
 fn render_expr_vm_rows<const N: usize>(
     plan: &CoordPlan<N>,
@@ -455,11 +458,9 @@ fn render_expr_vm_rows<const N: usize>(
 ) -> Bytes {
     let slots = prog.bands().len();
     let nb = srcs.len().min(slots);
-    let (c0, c1, r0, r1) = plan.src_pixel_bounds();
-    let all_clean = plan.all_in_bounds()
-        && srcs[..nb]
-            .iter()
-            .all(|s| s.is_clean_inbounds(c0, c1, r0, r1));
+    let all_clean = srcs[..nb]
+        .iter()
+        .all(super::clean_sampler(plan, style.resample));
 
     let single_bands: Vec<SingleBlockRef<'_>> = if all_clean
         && matches!(
@@ -593,10 +594,11 @@ fn render_expr_vm_rows<const N: usize>(
 
     let mut band_rows = vec![[f32::NAN; N]; slots];
     let mut expr_scratch = RowScratch::<N>::new();
+    let inside = centres_inside(plan, ifd_dims);
     render_single_from_rows::<N, false>(style, |py, out_row| {
         sample_row(py, &mut band_rows);
         prog.eval_row::<N>(&band_rows, &mut expr_scratch, out_row);
-        if !plan.all_in_bounds() {
+        if !inside {
             for_each_pixel_in_row(plan, py, |px, u, v| {
                 if !BandSource::dims_contain_sample(ifd_dims.0 as i32, ifd_dims.1 as i32, u, v) {
                     out_row[px] = f32::NAN;
@@ -651,7 +653,7 @@ fn render_expr_vm_halo<const N: usize>(
         out_plane[..out_len].fill(f32::NAN);
     }
 
-    if !plan.all_in_bounds() {
+    if !centres_inside(plan, ifd_dims) {
         for py in 0..N {
             let row_off = py * N;
             for_each_pixel_in_row(plan, py, |px, u, v| {

@@ -1,7 +1,7 @@
 //! Zarr tile coordinate plans, zoom-range estimation, footprint sampling, and multiscale helpers.
 
 use crate::PolygonMask;
-use cogzilla_proj::{CoordPlan, CrsModel, GRID_DIM, TileCoord};
+use cogzilla_proj::{CoordPlan, CrsModel, GRID_DIM, GridPlan, TileCoord};
 use cogzilla_tms::TmsDef;
 use cogzilla_zarr::{ZarrGeo, ZarrGrid};
 
@@ -56,7 +56,8 @@ fn try_build_grid2d_plan<const N: usize>(
     dst_bounds: [f64; 4],
     geo: &ZarrGeo,
 ) -> Option<CoordPlan<N>> {
-    if N < 16 || straddles_src_branch_cut(&geo.crs.model, dst_crs, dst_bounds) {
+    // Small curvilinear tiles are cheaper to sample densely than to project 289 knots.
+    if N < GRID_DIM - 1 || straddles_src_branch_cut(&geo.crs.model, dst_crs, dst_bounds) {
         return None;
     }
     let ifd_w = geo.width;
@@ -72,35 +73,17 @@ fn try_build_grid2d_plan<const N: usize>(
         proj.project_to_uv(dx, dy)
     };
 
-    let mut grid_u = [0.0f32; GRID_DIM * GRID_DIM];
-    let mut grid_v = [0.0f32; GRID_DIM * GRID_DIM];
-    let cell_px = (N as f64) / ((GRID_DIM - 1) as f64);
-    for gy in 0..GRID_DIM {
-        let py_f = (gy as f64) * cell_px;
-        for gx in 0..GRID_DIM {
-            let px_f = (gx as f64) * cell_px;
-            let (uu, vv) = eval_px(px_f, py_f);
-            if !uu.is_finite() || !vv.is_finite() {
-                return None;
-            }
-            grid_u[gy * GRID_DIM + gx] = uu;
-            grid_v[gy * GRID_DIM + gx] = vv;
-        }
-    }
-
-    // Reject Grid2D if any cell crosses a seam/branch cut or has excessive curvature,
-    // and verify bilinear error at cell centers across a 4x4 sub-sample of the 16x16 grid cells.
+    let grid = GridPlan::<N>::try_build(ifd_w, ifd_h, eval_px)?;
+    let (grid_u, grid_v) = grid.knots();
+    // Additional curvilinear accuracy probes on a 4×4 subset of cell centres.
+    let cell_px = N as f64 / (GRID_DIM - 1) as f64;
     let fw = ifd_w as f32;
     let fh = ifd_h as f32;
-    if cogzilla_proj::grid2d_has_seam_or_curvature(&grid_u, &grid_v, fw, fh) {
-        return None;
-    }
     for gy in (0..GRID_DIM - 1).step_by(4) {
         for gx in (0..GRID_DIM - 1).step_by(4) {
             let i00 = gy * GRID_DIM + gx;
             let i10 = i00 + 1;
             let i01 = i00 + GRID_DIM;
-            let i11 = i01 + 1;
             let span_u = (grid_u[i10] - grid_u[i00])
                 .abs()
                 .max((grid_u[i01] - grid_u[i00]).abs());
@@ -110,8 +93,8 @@ fn try_build_grid2d_plan<const N: usize>(
             if span_u > 0.25 * fw.max(4.0) || span_v > 0.25 * fh.max(4.0) {
                 return None;
             }
-            let est_u = 0.25 * (grid_u[i00] + grid_u[i10] + grid_u[i01] + grid_u[i11]);
-            let est_v = 0.25 * (grid_v[i00] + grid_v[i10] + grid_v[i01] + grid_v[i11]);
+            let (est_u, est_v) =
+                cogzilla_raster::grid::eval_grid_cell(grid_u, grid_v, gx, gy, 0.5, 0.5);
             let (eu, ev) = eval_px((gx as f64 + 0.5) * cell_px, (gy as f64 + 0.5) * cell_px);
             if !eu.is_finite()
                 || !ev.is_finite()
@@ -123,31 +106,7 @@ fn try_build_grid2d_plan<const N: usize>(
         }
     }
 
-    let (min_u, max_u, min_v, max_v) = cogzilla_proj::grid2d_uv_minmax::<N>(&grid_u, &grid_v);
-
-    if !min_u.is_finite()
-        || max_u < -0.5
-        || min_u > (ifd_w as f32 - 0.5)
-        || max_v < -0.5
-        || min_v > (ifd_h as f32 - 0.5)
-    {
-        return None;
-    }
-
-    let (src_min_col, src_max_col, src_min_row, src_max_row) =
-        cogzilla_proj::checked_src_bounds(min_u, max_u, min_v, max_v, ifd_w, ifd_h)?;
-    let all_in_bounds =
-        cogzilla_proj::src_window_all_in_bounds(min_u, max_u, min_v, max_v, ifd_w, ifd_h);
-
-    Some(CoordPlan::Grid2D {
-        grid_u,
-        grid_v,
-        src_min_col,
-        src_max_col,
-        src_min_row,
-        src_max_row,
-        all_in_bounds,
-    })
+    Some(CoordPlan::Grid2D(grid))
 }
 
 fn build_rectilinear_separable_plan<const N: usize>(

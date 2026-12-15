@@ -1024,6 +1024,25 @@ fn resolve_zarr_default_rescale(
     }
 }
 
+#[cfg(feature = "zarr")]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ZarrOpenKey {
+    pub(crate) base_url: String,
+    pub(crate) variable: String,
+    pub(crate) selectors: Box<[String]>,
+}
+
+#[cfg(feature = "zarr")]
+impl ZarrOpenKey {
+    pub(crate) fn new(url: &str, variable: &str, selectors: &[String]) -> Self {
+        Self {
+            base_url: url.trim_end_matches('/').to_string(),
+            variable: variable.trim().to_string(),
+            selectors: selectors.to_vec().into_boxed_slice(),
+        }
+    }
+}
+
 struct EngineTables {
     /// Generation-versioned aliases for `local://` drag-and-drop COGs so re-dropping a file
     /// with the same name cleanly invalidates `TilerContext`'s internal `cog_cache` & block cache.
@@ -1032,7 +1051,7 @@ struct EngineTables {
     /// local aliases stay unique without an unbounded per-name generation map (#1686).
     next_local_gen: u64,
     #[cfg(feature = "zarr")]
-    opened_zarr: FxHashMap<(String, String, String), Arc<CachedZarr>>,
+    opened_zarr: FxHashMap<ZarrOpenKey, Arc<CachedZarr>>,
     #[cfg(feature = "zarr")]
     max_opened_zarr: usize,
     #[cfg(feature = "zarr")]
@@ -1055,7 +1074,7 @@ impl EngineTables {
     }
 
     #[cfg(feature = "zarr")]
-    fn insert_opened_zarr(&mut self, key: (String, String, String), entry: Arc<CachedZarr>) {
+    fn insert_opened_zarr(&mut self, key: ZarrOpenKey, entry: Arc<CachedZarr>) {
         self.opened_zarr.insert(key, entry);
         let cap = self.max_opened_zarr.max(1);
         while self.opened_zarr.len() > cap {
@@ -1637,7 +1656,7 @@ impl WasmEngine {
     #[cfg(feature = "zarr")]
     fn cache_opened_zarr(
         &self,
-        cache_key: (String, String, String),
+        cache_key: ZarrOpenKey,
         clear_epoch: u64,
         observed: Option<&Arc<CachedZarr>>,
         reader: Arc<ZarrReader<WasmByteStore>>,
@@ -1707,7 +1726,7 @@ impl WasmEngine {
         self.ctx.store.mark_prefix_needs_reload(base_url);
         self.ctx.clear_zarr_caches();
         self.with_tables_mut(|t| {
-            t.opened_zarr.retain(|(u, _, _), _| u != base_url);
+            t.opened_zarr.retain(|k, _| k.base_url != base_url);
         });
     }
 
@@ -1729,10 +1748,9 @@ impl WasmEngine {
         sel: &[String],
         force_reload: bool,
     ) -> Result<Arc<CachedZarr>, WasmError> {
-        let base_url = url.trim_end_matches('/').to_string();
-        let var_trimmed = variable.trim().to_string();
-        let sel_key = sel.join("&");
-        let cache_key = (base_url.clone(), var_trimmed.clone(), sel_key);
+        let cache_key = ZarrOpenKey::new(url, variable, sel);
+        let base_url = cache_key.base_url.clone();
+        let var_trimmed = cache_key.variable.clone();
         let parsed_sel = split_zarr_sel_shorthands(sel);
         let is_dynamic = !parsed_sel.latest_dims.is_empty();
 

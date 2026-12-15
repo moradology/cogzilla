@@ -228,7 +228,30 @@ fn build_zarr_tile_plan_curvilinear_uses_grid2d_when_large_and_exact2d_when_smal
         &curv,
     )
     .expect("curvilinear Grid2D plan");
-    assert!(matches!(grid2d, CoordPlan::Grid2D { .. }));
+    assert!(matches!(grid2d, CoordPlan::Grid2D(_)));
+
+    // The final column and row of an unaligned grid agree with direct inversion.
+    let CoordPlan::Grid2D(grid) = build_zarr_tile_plan::<17>(
+        "WorldCRS84Quad",
+        TileCoord::new(1, 1, 0),
+        &CrsModel::WGS84,
+        [6.0, 6.0, 24.0, 24.0],
+        &curv,
+    )
+    .unwrap() else {
+        panic!("expected Grid2D")
+    };
+    for (x, y) in [(16, 0), (0, 16), (16, 16)] {
+        let (col, row) = curv
+            .crs_to_pixel(
+                6.0 + (x as f64 + 0.5) * 18.0 / 17.0,
+                24.0 - (y as f64 + 0.5) * 18.0 / 17.0,
+            )
+            .unwrap();
+        let (u, v) = grid.eval_uv(x, y);
+        assert!((u - (col - 0.5) as f32).abs() < 1e-4);
+        assert!((v - (row - 0.5) as f32).abs() < 1e-4);
+    }
 
     // N = 8 (< 16) bypasses Grid2D and falls back to Exact2D.
     let exact2d = build_zarr_tile_plan::<8>(

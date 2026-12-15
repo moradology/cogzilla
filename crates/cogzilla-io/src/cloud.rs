@@ -412,19 +412,72 @@ pub async fn exchange_gcs_service_account_token(
 /// recover quickly without hammering metadata endpoints in a tight burst loop.
 const CREDENTIAL_UNAVAILABLE_BACKOFF: Duration = Duration::from_secs(5);
 
-enum CachedExpiring<T> {
-    /// A credential. `retry_after` is set after a failed refresh while the value is still usable:
-    /// the value keeps being served until then (and until its real expiry).
-    Value {
-        value: T,
-        retry_after: Option<Instant>,
-    },
-    /// Negative-cache failed metadata/SA/IMDS probes so non-cloud hosts don't serialize
-    /// every public range request behind a metadata timeout.
-    Unavailable {
+/// Clock abstraction for [`SingleflightExpiringCache`] so state transitions can be tested
+/// deterministically without wall-clock sleeps.
+pub(crate) trait CacheClock: Send + Sync {
+    fn now(&self) -> Instant;
+}
+
+/// Production monotonic clock backed by [`Instant::now`].
+#[derive(Default)]
+pub(crate) struct SystemClock;
+
+impl CacheClock for SystemClock {
+    #[inline]
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+struct CachedValue<T> {
+    value: T,
+    /// Hard expiry after which `value` must never be served. `None` means no expiry.
+    hard_expiry: Option<Instant>,
+}
+
+impl<T> CachedValue<T> {
+    #[inline]
+    fn is_usable_at(&self, now: Instant) -> bool {
+        self.hard_expiry.is_none_or(|exp| now < exp)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshState {
+    Idle,
+    InFlight,
+    /// Suppresses proactive early-refresh retries until `retry_after` while a still-usable
+    /// `current_value` is being served. Once `current_value` reaches hard expiry, a refresh
+    /// is forced immediately rather than serving a negative-cache error.
+    EarlyRefreshBackoff {
         retry_after: Instant,
-        last_error: Option<CredentialError>,
     },
+    /// Negative-cache backoff when no usable `current_value` exists.
+    UnavailableBackoff {
+        retry_after: Instant,
+    },
+}
+
+struct FailureState {
+    last_error: Option<CredentialError>,
+}
+
+struct ExpiringCacheState<T> {
+    /// Last known credential and its hard expiry. Never discarded by an early refresh failure
+    /// while still before `hard_expiry` (#2953).
+    current_value: Option<CachedValue<T>>,
+    refresh_state: RefreshState,
+    failure_state: Option<FailureState>,
+}
+
+impl<T> Default for ExpiringCacheState<T> {
+    fn default() -> Self {
+        Self {
+            current_value: None,
+            refresh_state: RefreshState::Idle,
+            failure_state: None,
+        }
+    }
 }
 
 enum TokenResolution {
@@ -432,28 +485,47 @@ enum TokenResolution {
     Anonymous(Option<CredentialError>),
 }
 
-/// Generic singleflight expiring credential/token cache with negative-cache backoff.
-pub(crate) struct SingleflightExpiringCache<T> {
-    cached: Mutex<Option<CachedExpiring<T>>>,
+/// Generic singleflight expiring credential/token cache with separated value, refresh, and
+/// failure state so an early refresh error never discards a still-valid credential (#2953).
+pub(crate) struct SingleflightExpiringCache<T, C = SystemClock> {
+    state: Mutex<ExpiringCacheState<T>>,
     refresh_lock: tokio::sync::Mutex<()>,
+    clock: C,
 }
 
-impl<T> Default for SingleflightExpiringCache<T> {
+impl<T, C: Default> Default for SingleflightExpiringCache<T, C> {
     fn default() -> Self {
         Self {
-            cached: Mutex::new(None),
+            state: Mutex::new(ExpiringCacheState::default()),
             refresh_lock: tokio::sync::Mutex::new(()),
+            clock: C::default(),
         }
     }
 }
 
-impl<T: Clone> SingleflightExpiringCache<T> {
-    pub(crate) fn last_error(&self) -> Option<CredentialError> {
-        let lock = self.cached.lock();
-        match lock.as_ref() {
-            Some(CachedExpiring::Unavailable { last_error, .. }) => last_error.clone(),
-            _ => None,
+impl<T: Clone, C: CacheClock> SingleflightExpiringCache<T, C> {
+    #[cfg(test)]
+    pub(crate) fn with_clock(clock: C) -> Self {
+        Self {
+            state: Mutex::new(ExpiringCacheState::default()),
+            refresh_lock: tokio::sync::Mutex::new(()),
+            clock,
         }
+    }
+
+    pub(crate) fn last_error(&self) -> Option<CredentialError> {
+        let lock = self.state.lock();
+        let now = self.clock.now();
+        if lock
+            .current_value
+            .as_ref()
+            .is_some_and(|cv| cv.is_usable_at(now))
+        {
+            return None;
+        }
+        lock.failure_state
+            .as_ref()
+            .and_then(|f| f.last_error.clone())
     }
 
     #[cfg(test)]
@@ -462,45 +534,39 @@ impl<T: Clone> SingleflightExpiringCache<T> {
         retry_after: Instant,
         last_error: Option<CredentialError>,
     ) {
-        *self.cached.lock() = Some(CachedExpiring::Unavailable {
-            retry_after,
-            last_error,
-        });
+        let mut lock = self.state.lock();
+        lock.current_value = None;
+        lock.refresh_state = RefreshState::UnavailableBackoff { retry_after };
+        lock.failure_state = Some(FailureState { last_error });
     }
 
     fn check_cached(
         &self,
-        is_fresh: &impl Fn(&T) -> bool,
-        is_usable: &impl Fn(&T) -> bool,
+        is_fresh: &impl Fn(&T, Instant) -> bool,
     ) -> Option<Result<T, Option<CredentialError>>> {
-        let lock = self.cached.lock();
-        match lock.as_ref() {
-            Some(CachedExpiring::Value { value, retry_after }) => {
-                if is_fresh(value) {
-                    return Some(Ok(value.clone()));
-                }
-                match retry_after {
-                    Some(t) if Instant::now() < *t && is_usable(value) => Some(Ok(value.clone())),
-                    _ => None,
-                }
-            }
-            Some(CachedExpiring::Unavailable {
-                retry_after,
-                last_error,
-            }) if Instant::now() < *retry_after => Some(Err(last_error.clone())),
-            _ => None,
-        }
-    }
-
-    /// After a failed refresh: if the cached value is still usable, keep it and schedule a short
-    /// retry instead of replacing it with `Unavailable`.
-    fn keep_usable(&self, is_usable: &impl Fn(&T) -> bool) -> Option<T> {
-        let mut lock = self.cached.lock();
-        if let Some(CachedExpiring::Value { value, retry_after }) = lock.as_mut()
-            && is_usable(value)
+        let lock = self.state.lock();
+        let now = self.clock.now();
+        if let Some(cv) = lock.current_value.as_ref()
+            && cv.is_usable_at(now)
         {
-            *retry_after = Some(Instant::now() + CREDENTIAL_UNAVAILABLE_BACKOFF);
-            return Some(value.clone());
+            if is_fresh(&cv.value, now) {
+                return Some(Ok(cv.value.clone()));
+            }
+            if let RefreshState::EarlyRefreshBackoff { retry_after } = lock.refresh_state
+                && now < retry_after
+            {
+                return Some(Ok(cv.value.clone()));
+            }
+            return None;
+        }
+        if let RefreshState::UnavailableBackoff { retry_after } = lock.refresh_state
+            && now < retry_after
+        {
+            let err = lock
+                .failure_state
+                .as_ref()
+                .and_then(|f| f.last_error.clone());
+            return Some(Err(err));
         }
         None
     }
@@ -508,51 +574,126 @@ impl<T: Clone> SingleflightExpiringCache<T> {
     pub(crate) async fn get_or_refresh<F, Fut>(
         &self,
         provider_label: &str,
-        is_fresh: impl Fn(&T) -> bool,
-        is_usable: impl Fn(&T) -> bool,
+        is_fresh: impl Fn(&T, Instant) -> bool,
+        hard_expiry: impl Fn(&T) -> Option<Instant>,
         fetch: F,
     ) -> Result<T, Option<CredentialError>>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Option<T>, CredentialError>>,
     {
-        if let Some(hit) = self.check_cached(&is_fresh, &is_usable) {
+        if let Some(hit) = self.check_cached(&is_fresh) {
             return hit;
         }
         let _refresh_guard = self.refresh_lock.lock().await;
-        if let Some(hit) = self.check_cached(&is_fresh, &is_usable) {
+        if let Some(hit) = self.check_cached(&is_fresh) {
             return hit;
         }
-        match fetch().await {
+
+        // Mark refresh in-flight with a cancellation guard so dropping the future mid-fetch
+        // returns `refresh_state` to `Idle` without touching `current_value`.
+        struct InFlightReset<'a, T> {
+            state: &'a Mutex<ExpiringCacheState<T>>,
+            armed: bool,
+        }
+        impl<T> Drop for InFlightReset<'_, T> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut lock = self.state.lock();
+                    if lock.refresh_state == RefreshState::InFlight {
+                        lock.refresh_state = RefreshState::Idle;
+                    }
+                }
+            }
+        }
+        self.state.lock().refresh_state = RefreshState::InFlight;
+        let mut reset_guard = InFlightReset {
+            state: &self.state,
+            armed: true,
+        };
+
+        let result = fetch().await;
+        if let Err(ref err) = result {
+            eprintln!(
+                "cogzilla-io: warning: {provider_label} lookup failed ({err}); backing off for {}s",
+                CREDENTIAL_UNAVAILABLE_BACKOFF.as_secs()
+            );
+        }
+
+        let mut lock = self.state.lock();
+        let now = self.clock.now();
+        reset_guard.armed = false;
+
+        match result {
             Ok(Some(val)) => {
-                *self.cached.lock() = Some(CachedExpiring::Value {
-                    value: val.clone(),
-                    retry_after: None,
-                });
-                Ok(val)
+                let exp = hard_expiry(&val);
+                if exp.is_none_or(|e| now < e) {
+                    lock.current_value = Some(CachedValue {
+                        value: val.clone(),
+                        hard_expiry: exp,
+                    });
+                    lock.refresh_state = RefreshState::Idle;
+                    lock.failure_state = None;
+                    return Ok(val);
+                }
+                // Fetched credential is already expired at `now`: never overwrite a still-usable
+                // cached credential with an expired one.
+                lock.failure_state = Some(FailureState { last_error: None });
+                if let Some(existing) = lock
+                    .current_value
+                    .as_ref()
+                    .filter(|cv| cv.is_usable_at(now))
+                    .map(|cv| cv.value.clone())
+                {
+                    lock.refresh_state = RefreshState::EarlyRefreshBackoff {
+                        retry_after: now + CREDENTIAL_UNAVAILABLE_BACKOFF,
+                    };
+                    return Ok(existing);
+                }
+                lock.current_value = None;
+                lock.refresh_state = RefreshState::UnavailableBackoff {
+                    retry_after: now + CREDENTIAL_UNAVAILABLE_BACKOFF,
+                };
+                Err(None)
             }
             Ok(None) => {
-                if let Some(v) = self.keep_usable(&is_usable) {
-                    return Ok(v);
+                lock.failure_state = Some(FailureState { last_error: None });
+                if let Some(val) = lock
+                    .current_value
+                    .as_ref()
+                    .filter(|cv| cv.is_usable_at(now))
+                    .map(|cv| cv.value.clone())
+                {
+                    lock.refresh_state = RefreshState::EarlyRefreshBackoff {
+                        retry_after: now + CREDENTIAL_UNAVAILABLE_BACKOFF,
+                    };
+                    return Ok(val);
                 }
-                *self.cached.lock() = Some(CachedExpiring::Unavailable {
-                    retry_after: Instant::now() + CREDENTIAL_UNAVAILABLE_BACKOFF,
-                    last_error: None,
-                });
+                lock.current_value = None;
+                lock.refresh_state = RefreshState::UnavailableBackoff {
+                    retry_after: now + CREDENTIAL_UNAVAILABLE_BACKOFF,
+                };
                 Err(None)
             }
             Err(err) => {
-                eprintln!(
-                    "cogzilla-io: warning: {provider_label} lookup failed ({err}); backing off for {}s",
-                    CREDENTIAL_UNAVAILABLE_BACKOFF.as_secs()
-                );
-                if let Some(v) = self.keep_usable(&is_usable) {
-                    return Ok(v);
-                }
-                *self.cached.lock() = Some(CachedExpiring::Unavailable {
-                    retry_after: Instant::now() + CREDENTIAL_UNAVAILABLE_BACKOFF,
+                lock.failure_state = Some(FailureState {
                     last_error: Some(err.clone()),
                 });
+                if let Some(val) = lock
+                    .current_value
+                    .as_ref()
+                    .filter(|cv| cv.is_usable_at(now))
+                    .map(|cv| cv.value.clone())
+                {
+                    lock.refresh_state = RefreshState::EarlyRefreshBackoff {
+                        retry_after: now + CREDENTIAL_UNAVAILABLE_BACKOFF,
+                    };
+                    return Ok(val);
+                }
+                lock.current_value = None;
+                lock.refresh_state = RefreshState::UnavailableBackoff {
+                    retry_after: now + CREDENTIAL_UNAVAILABLE_BACKOFF,
+                };
                 Err(Some(err))
             }
         }
@@ -585,12 +726,12 @@ impl SingleflightTokenCache {
         match self
             .get_or_refresh(
                 provider_label,
-                |(_, exp)| Instant::now() + Duration::from_secs(60) < *exp,
-                |(_, exp)| Instant::now() < *exp,
+                |(_, exp), now| now + Duration::from_secs(60) < *exp,
+                |(_, exp)| Some(*exp),
                 || async {
                     Ok(fetch()
                         .await?
-                        .map(|(tok, ttl)| (tok, Instant::now() + Duration::from_secs(ttl))))
+                        .map(|(tok, ttl)| (tok, self.clock.now() + Duration::from_secs(ttl))))
                 },
             )
             .await

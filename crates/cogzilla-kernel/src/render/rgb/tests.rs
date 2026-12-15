@@ -76,7 +76,7 @@ fn lupton_matches_the_asinh_formula_and_is_black_where_intensity_is_not_finite()
 #[allow(clippy::manual_is_multiple_of)] // keep MSRV 1.88 compatible
 fn fused_nonclean_rgb_matches_scalar_reference_nearest_and_bilinear() {
     use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
-    use cogzilla_proj::GRID_DIM;
+    use cogzilla_proj::GridPlan;
 
     // 2x2 grid of 16x16 F32 blocks (IFD 30x29 so edge blocks have partial dims)
     let make_block = |seed: f32, bx: u32, by: u32, w: u32, h: u32, inject_nan: bool| {
@@ -148,25 +148,13 @@ fn fused_nonclean_rgb_matches_scalar_reference_nearest_and_bilinear() {
     ];
 
     // Rotated Grid2D covering both in-bounds and out-of-bounds pixels
-    let mut grid_u = [0.0f32; GRID_DIM * GRID_DIM];
-    let mut grid_v = [0.0f32; GRID_DIM * GRID_DIM];
-    for gy in 0..GRID_DIM {
-        for gx in 0..GRID_DIM {
-            let fx = gx as f32 / (GRID_DIM - 1) as f32;
-            let fy = gy as f32 / (GRID_DIM - 1) as f32;
-            grid_u[gy * GRID_DIM + gx] = -2.0 + fx * 33.0 + fy * 1.5;
-            grid_v[gy * GRID_DIM + gx] = -2.0 + fy * 32.0 - fx * 1.2;
-        }
-    }
-    let plan = CoordPlan::<64>::Grid2D {
-        grid_u,
-        grid_v,
-        src_min_col: -2,
-        src_max_col: 33,
-        src_min_row: -4,
-        src_max_row: 31,
-        all_in_bounds: false,
-    };
+    let plan = CoordPlan::<64>::Grid2D(
+        GridPlan::try_build(30, 29, |x, y| {
+            let (fx, fy) = (x as f32 / 64.0, y as f32 / 64.0);
+            (-2.0 + fx * 33.0 + fy * 1.5, -2.0 + fy * 32.0 - fx * 1.2)
+        })
+        .unwrap(),
+    );
     let inv = [255.0 / 250.0; 3];
     let mins = [0.0; 3];
     let fill = [12.0, 34.0, 56.0];

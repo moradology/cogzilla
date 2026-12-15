@@ -557,8 +557,6 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                 && !geos_near_limb
                 && !matches!(dst_crs.projection(), Projection::Geostationary(_))
             {
-                let ifd_w_f = ifd.width as f32;
-                let ifd_h_f = ifd.height as f32;
                 let uv_ctx = crate::geo::DstToIfdUvContext {
                     dst_crs,
                     src_crs: crs,
@@ -578,124 +576,29 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                     let (u, v) = project_dst_to_ifd_uv(&uv_ctx, x_coord, y_coord);
                     (u as f32, v as f32)
                 };
-                let mut grid_u = [0.0f32; 289];
-                let mut grid_v = [0.0f32; 289];
-                let mut all_finite = true;
-                let cell_x = (w as f64) / 16.0;
-                let cell_y = (h as f64) / 16.0;
-                'grid: for gy in 0..17usize {
-                    let py_f = (gy as f64) * cell_y;
-                    for gx in 0..17usize {
-                        let (uu, vv) = project_px((gx as f64) * cell_x, py_f);
-                        if !uu.is_finite() || !vv.is_finite() {
-                            all_finite = false;
-                            break 'grid;
-                        }
-                        grid_u[gy * 17 + gx] = uu;
-                        grid_v[gy * 17 + gx] = vv;
-                    }
-                }
-                if all_finite {
-                    let mut accurate = !cogzilla_proj::grid2d_has_seam_or_curvature(
-                        &grid_u, &grid_v, ifd_w_f, ifd_h_f,
-                    );
-                    if accurate && rpc_ctx.is_some() {
-                        'rpc_acc: for gy_i in 0..16usize {
-                            for gx_i in 0..16usize {
-                                let i00 = gy_i * 17 + gx_i;
-                                let (fx_c, fy_c) = (0.5, 0.5);
-                                let (ex_u, ex_v) = project_px(
-                                    (gx_i as f64 + fx_c) * cell_x,
-                                    (gy_i as f64 + fy_c) * cell_y,
-                                );
-                                let (fx, fy) = (fx_c as f32, fy_c as f32);
-                                let u_top = grid_u[i00] + fx * (grid_u[i00 + 1] - grid_u[i00]);
-                                let u_bot =
-                                    grid_u[i00 + 17] + fx * (grid_u[i00 + 18] - grid_u[i00 + 17]);
-                                let bi_u = u_top + fy * (u_bot - u_top);
-                                let v_top = grid_v[i00] + fx * (grid_v[i00 + 1] - grid_v[i00]);
-                                let v_bot =
-                                    grid_v[i00 + 17] + fx * (grid_v[i00 + 18] - grid_v[i00 + 17]);
-                                let bi_v = v_top + fy * (v_bot - v_top);
-                                if !ex_u.is_finite()
-                                    || !ex_v.is_finite()
-                                    || (ex_u - bi_u).abs() > 0.05
-                                    || (ex_v - bi_v).abs() > 0.05
-                                {
-                                    accurate = false;
-                                    break 'rpc_acc;
-                                }
-                            }
-                        }
-                    } else if accurate {
-                        for (gx_i, gy_i) in [(3usize, 3usize), (11, 3), (3, 11), (11, 11)] {
-                            let (ex_u, ex_v) = project_px(
-                                (gx_i as f64 + 0.5) * cell_x,
-                                (gy_i as f64 + 0.5) * cell_y,
-                            );
-                            let i00 = gy_i * 17 + gx_i;
-                            let bi_u = 0.25
-                                * (grid_u[i00]
-                                    + grid_u[i00 + 1]
-                                    + grid_u[i00 + 17]
-                                    + grid_u[i00 + 18]);
-                            let bi_v = 0.25
-                                * (grid_v[i00]
-                                    + grid_v[i00 + 1]
-                                    + grid_v[i00 + 17]
-                                    + grid_v[i00 + 18]);
-                            if !ex_u.is_finite()
-                                || !ex_v.is_finite()
-                                || (ex_u - bi_u).abs() > 0.05
-                                || (ex_v - bi_v).abs() > 0.05
-                            {
-                                accurate = false;
-                                break;
-                            }
-                        }
-                    }
+                if let Some(grid) =
+                    cogzilla_proj::ControlGrid::try_build(w, h, ifd.width, ifd.height, project_px)
+                {
+                    let (grid_u, grid_v) = grid.into_knots();
+                    use cogzilla_raster::grid::{GRID_CELLS, eval_grid_cell};
+                    let cell_x = w as f64 / GRID_CELLS as f64;
+                    let cell_y = h as f64 / GRID_CELLS as f64;
+                    let accurate_at = |(gx, gy): (usize, usize)| {
+                        let (ex_u, ex_v) =
+                            project_px((gx as f64 + 0.5) * cell_x, (gy as f64 + 0.5) * cell_y);
+                        let (bi_u, bi_v) = eval_grid_cell(&grid_u, &grid_v, gx, gy, 0.5, 0.5);
+                        (ex_u - bi_u).abs() <= 0.05 && (ex_v - bi_v).abs() <= 0.05
+                    };
+                    let accurate = if rpc_ctx.is_some() {
+                        (0..GRID_CELLS).all(|gy| (0..GRID_CELLS).all(|gx| accurate_at((gx, gy))))
+                    } else {
+                        [(3, 3), (11, 3), (3, 11), (11, 11)]
+                            .into_iter()
+                            .all(accurate_at)
+                    };
                     if accurate {
-                        let mut min_u = f32::INFINITY;
-                        let mut max_u = f32::NEG_INFINITY;
-                        let mut min_v = f32::INFINITY;
-                        let mut max_v = f32::NEG_INFINITY;
-                        let mut track = |uu: f32, vv: f32| {
-                            min_u = min_u.min(uu);
-                            max_u = max_u.max(uu);
-                            min_v = min_v.min(vv);
-                            max_v = max_v.max(vv);
-                        };
-                        for gy in 0..16usize {
-                            for gx in 0..16usize {
-                                track(grid_u[gy * 17 + gx], grid_v[gy * 17 + gx]);
-                            }
-                        }
-                        let tx_end = ((w.saturating_sub(1) as f32) * 16.0 / (w as f32) - 15.0)
-                            .clamp(0.0, 1.0);
-                        let ty_end = ((h.saturating_sub(1) as f32) * 16.0 / (h as f32) - 15.0)
-                            .clamp(0.0, 1.0);
-                        for gy in 0..16usize {
-                            let (i0, i1) = (gy * 17 + 15, gy * 17 + 16);
-                            track(
-                                grid_u[i0] + tx_end * (grid_u[i1] - grid_u[i0]),
-                                grid_v[i0] + tx_end * (grid_v[i1] - grid_v[i0]),
-                            );
-                        }
-                        for gx in 0..16usize {
-                            let (i0, i1) = (15 * 17 + gx, 16 * 17 + gx);
-                            track(
-                                grid_u[i0] + ty_end * (grid_u[i1] - grid_u[i0]),
-                                grid_v[i0] + ty_end * (grid_v[i1] - grid_v[i0]),
-                            );
-                        }
-                        let (c00, c10, c01, c11) =
-                            (15 * 17 + 15, 15 * 17 + 16, 16 * 17 + 15, 16 * 17 + 16);
-                        let u_t = grid_u[c00] + tx_end * (grid_u[c10] - grid_u[c00]);
-                        let u_b = grid_u[c01] + tx_end * (grid_u[c11] - grid_u[c01]);
-                        let v_t = grid_v[c00] + tx_end * (grid_v[c10] - grid_v[c00]);
-                        let v_b = grid_v[c01] + tx_end * (grid_v[c11] - grid_v[c01]);
-                        track(u_t + ty_end * (u_b - u_t), v_t + ty_end * (v_b - v_t));
-
+                        let (mut min_u, mut max_u, mut min_v, mut max_v) =
+                            cogzilla_raster::grid::grid_uv_bounds(&grid_u, &grid_v, w, h);
                         if max_u < -margin_x
                             || min_u > u_limit
                             || max_v < -margin_y

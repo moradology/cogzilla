@@ -72,6 +72,7 @@ pub mod flatbuffers;
 #[cfg(feature = "geojson")]
 pub mod geojson;
 pub mod georef;
+pub mod grid;
 pub mod hash;
 pub mod mercator;
 pub mod pansharpen;

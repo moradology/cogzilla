@@ -98,9 +98,9 @@ pub use cogzilla_raster::mercator::{
 pub use cogzilla_rt::ErrorKind;
 pub use crs_bridge::{crs_model_from_crs, crs_of_model, target_resolution_for_tile};
 pub use plan::{
-    AdaptiveCell, AdaptiveGridBounds, AdaptiveGridConfig, CoordPlan, GRID_DIM, RpcPlanSpec,
-    checked_src_bounds, fill_adaptive_grid, fill_cell, grid2d_has_seam_or_curvature,
-    grid2d_uv_minmax, src_window_all_in_bounds,
+    AdaptiveCell, AdaptiveGridBounds, AdaptiveGridConfig, ControlGrid, CoordPlan, FilterFootprint,
+    GRID_DIM, GridPlan, RpcPlanSpec, checked_src_bounds, fill_adaptive_grid, fill_cell,
+    grid2d_has_seam_or_curvature, src_window_all_in_bounds,
 };
 pub use zoom::{CrsZoomExt, RpcZoomExt};
 

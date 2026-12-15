@@ -199,7 +199,8 @@ pub mod internal {
 }
 pub use budget::{
     ByteBudget, EntryBudget, EpochFlight, EpochGate, EvictTarget, FlightLockGuard,
-    FlightLockRegistry, SampledCandidates, SingleflightLruCache, StampedMapEvictTarget,
+    FlightLockRegistry, SampledCandidates, SingleflightLruCache, SourceEpochGate,
+    SourceFetchHandle, StampedMapEvictTarget,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use budget::{FlightClaim, StripedFlightOwner, StripedFlights, UnprobedFlightClaim};

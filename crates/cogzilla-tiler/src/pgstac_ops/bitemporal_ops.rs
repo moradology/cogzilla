@@ -231,36 +231,88 @@ pub use crate::mosaic::bitemporal::compute_temporal_feature_stats;
 /// the pixel-selection name, and every scene as `(item_name, ordered resolved asset hrefs)`.
 pub type TemporalWindowSig = (String, String, Vec<(String, Vec<String>)>);
 
+/// Structural cache key for one resolved pgSTAC scene within a temporal window.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TemporalSceneKey {
+    pub item_name: String,
+    pub asset_hrefs: Box<[String]>,
+}
+
+/// Structural cache key for one pgSTAC temporal window (`t1`..`t4`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PgTemporalWindowKey {
+    pub datetime_key: String,
+    pub selection: String,
+    pub scenes: Box<[TemporalSceneKey]>,
+}
+
+/// Structural cache key for a list of pgSTAC temporal windows.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PgTemporalWindowsKey {
+    pub windows: Box<[PgTemporalWindowKey]>,
+}
+
+impl PgTemporalWindowsKey {
+    /// Construct a structural key from [`TemporalWindowSig`] entries.
+    pub fn from_sigs(entries: &[TemporalWindowSig]) -> Self {
+        let windows = entries
+            .iter()
+            .map(|(dt_key, sel_name, scenes)| PgTemporalWindowKey {
+                datetime_key: dt_key.clone(),
+                selection: sel_name.clone(),
+                scenes: scenes
+                    .iter()
+                    .map(|(name, hrefs)| TemporalSceneKey {
+                        item_name: name.clone(),
+                        asset_hrefs: hrefs.clone().into_boxed_slice(),
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self { windows }
+    }
+
+    /// Encode this structural key into an injective, length-prefixed string.
+    ///
+    /// Every variable-length field is length-prefixed (`{len}:{value}`) and every list carries its
+    /// count, so no two distinct [`PgTemporalWindowsKey`] values can encode to the same string
+    /// whatever characters the IDs or URLs contain.
+    pub fn encode_canonical(&self) -> String {
+        use std::fmt::Write as _;
+        fn field(out: &mut String, s: &str) {
+            let _ = write!(out, "{}:{s}", s.len());
+        }
+        let mut out = String::new();
+        for (i, win) in self.windows.iter().enumerate() {
+            let _ = write!(out, "t{}(dt=", i + 1);
+            field(&mut out, &win.datetime_key);
+            out.push_str(",ps=");
+            field(&mut out, &win.selection);
+            let _ = write!(out, ",scenes={}[", win.scenes.len());
+            for scene in &win.scenes {
+                out.push('(');
+                field(&mut out, &scene.item_name);
+                let _ = write!(out, ",hrefs={}[", scene.asset_hrefs.len());
+                for h in &scene.asset_hrefs {
+                    field(&mut out, h);
+                }
+                out.push_str("])");
+            }
+            out.push_str("]);");
+        }
+        out
+    }
+}
+
 /// Build the per-window cache signature for temporal mosaic tiles.
 ///
 /// The signature covers each scene's ordered resolved asset hrefs, not just its item name, so an
-/// item whose asset moves to another URL gets a new key. Every variable-length field is
-/// length-prefixed (`{len}:{value}`) and every list carries its count, so no two distinct inputs
-/// can encode to the same string whatever characters the IDs or URLs contain.
+/// item whose asset moves to another URL gets a new key. Delegates to
+/// [`PgTemporalWindowsKey::encode_canonical`].
 pub fn temporal_window_cache_sig(entries: &[TemporalWindowSig]) -> String {
-    use std::fmt::Write as _;
-    fn field(out: &mut String, s: &str) {
-        let _ = write!(out, "{}:{s}", s.len());
-    }
-    let mut out = String::new();
-    for (i, (dt_key, sel_name, scenes)) in entries.iter().enumerate() {
-        let _ = write!(out, "t{}(dt=", i + 1);
-        field(&mut out, dt_key);
-        out.push_str(",ps=");
-        field(&mut out, sel_name);
-        let _ = write!(out, ",scenes={}[", scenes.len());
-        for (name, hrefs) in scenes {
-            out.push('(');
-            field(&mut out, name);
-            let _ = write!(out, ",hrefs={}[", hrefs.len());
-            for h in hrefs {
-                field(&mut out, h);
-            }
-            out.push_str("])");
-        }
-        out.push_str("]);");
-    }
-    out
+    PgTemporalWindowsKey::from_sigs(entries).encode_canonical()
 }
 
 /// Resolve output dimensions for a temporal bbox/feature composite from the first COG's resolution

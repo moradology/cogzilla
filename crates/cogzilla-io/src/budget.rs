@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use crate::sync_map::SyncMap;
 
 mod epoch_gate;
-pub use epoch_gate::{EpochFlight, EpochGate};
+pub use epoch_gate::{EpochFlight, EpochGate, SourceEpochGate, SourceFetchHandle};
 
 /// Fewest candidates a sampled pass sorts; a sparser window is widened (doubled) and the wider
 /// window is remembered for later passes.
