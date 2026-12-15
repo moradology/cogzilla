@@ -43,6 +43,12 @@ pub struct CompressedRangeCacheStats {
     pub hits: u64,
 }
 
+fn checked_range_end(offset: u64, len: u64) -> Result<u64, IoError> {
+    offset
+        .checked_add(len)
+        .ok_or_else(|| IoError::InvalidUri(format!("byte range {offset}+{len} overflows u64")))
+}
+
 fn slice_local_range(local: &Bytes, offset: u64, len: u64) -> RangeResponse {
     let total = local.len() as u64;
     RangeResponse {

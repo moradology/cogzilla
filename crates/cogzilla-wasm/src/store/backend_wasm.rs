@@ -354,11 +354,7 @@ impl ByteStore for WasmByteStore {
                     total_size: None,
                 });
             }
-            if offset.checked_add(len).is_none() {
-                return Err(IoError::Transport(format!(
-                    "byte range overflow: offset={offset}, len={len}"
-                )));
-            }
+            checked_range_end(offset, len)?;
             if let Some(local) = store.lookup_local(&uri_owned) {
                 return Ok(slice_local_range(&local, offset, len));
             }
@@ -500,12 +496,7 @@ impl ByteStore for WasmByteStore {
                 return Ok(Vec::new());
             }
             for r in &indexed {
-                if r.len > 0 && r.offset.checked_add(u64::from(r.len)).is_none() {
-                    return Err(IoError::Transport(format!(
-                        "byte range overflow: offset={}, len={}",
-                        r.offset, r.len
-                    )));
-                }
+                checked_range_end(r.offset, u64::from(r.len))?;
             }
             if let Some(local) = store.lookup_local(&uri_owned) {
                 return Ok(indexed

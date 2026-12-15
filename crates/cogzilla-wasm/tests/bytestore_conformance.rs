@@ -147,8 +147,8 @@ async fn run_existing_object_conformance<S: ByteStore>(
     );
     assert_eq!(clamped.total_size, Some(total));
 
-    // 8. Past-EOF reads (at exact EOF, well past EOF, and near u64::MAX)
-    for &(off, len) in &[(total, 16u64), (total + 100, 32), (u64::MAX - 4, 16)] {
+    // 8. Past-EOF reads (at exact EOF, well past EOF, and near u64::MAX without overflow)
+    for &(off, len) in &[(total, 16u64), (total + 100, 32), (u64::MAX - 4, 4)] {
         let past = store
             .get_range(existing_uri, off, len)
             .await
@@ -159,6 +159,11 @@ async fn run_existing_object_conformance<S: ByteStore>(
         );
         assert_eq!(past.total_size, Some(total));
     }
+
+    assert!(matches!(
+        store.get_range(existing_uri, u64::MAX - 4, 16).await,
+        Err(err) if matches!(err.root(), IoError::InvalidUri(_))
+    ));
 
     // 9. get_range_validated with None and empty validator agrees with get_range
     let validated_none = store
@@ -922,7 +927,7 @@ async fn wasm_bytestore_empty_object_and_memory_store_edge_parity() {
         (240, 64),
         (256, 16),
         (1000, 32),
-        (u64::MAX - 2, 16),
+        (u64::MAX - 2, 2),
     ];
     for (off, len) in edge_ranges {
         let m = mem.get_range(uri, off, len).await.unwrap();
@@ -938,6 +943,21 @@ async fn wasm_bytestore_empty_object_and_memory_store_edge_parity() {
             wl.total_size, m.total_size,
             "local total_size mismatch at ({off}, {len})"
         );
+    }
+
+    for (off, len) in [(u64::MAX - 2, 16), (u64::MAX, 1)] {
+        assert!(matches!(
+            mem.get_range(uri, off, len).await,
+            Err(err) if matches!(err.root(), IoError::InvalidUri(_))
+        ));
+        assert!(matches!(
+            wasm.get_range(uri, off, len).await,
+            Err(err) if matches!(err.root(), IoError::InvalidUri(_))
+        ));
+        assert!(matches!(
+            wasm.get_range(local_uri, off, len).await,
+            Err(err) if matches!(err.root(), IoError::InvalidUri(_))
+        ));
     }
 
     for suffix_len in [0u64, 1, 32, 256, 1024] {
