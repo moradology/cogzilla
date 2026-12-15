@@ -112,6 +112,22 @@ struct ZarrReaderInitParams<'a, S: ByteStore> {
     opts: &'a ZarrOpenOpts,
 }
 
+impl<S: ByteStore> OpenedZarrAsset<S> {
+    pub(crate) fn band_meta(&self) -> BandMeta {
+        let (scale, offset) = self.meta.scale_offset_f64().unwrap_or((1.0, 0.0));
+        BandMeta {
+            name: self.variable.clone(),
+            source_sample_type: self.dtype,
+            nodata: self.meta.effective_nodata(),
+            scale,
+            offset,
+            description: Some(self.variable.clone()),
+            wavelength: None,
+            colorinterp: None,
+        }
+    }
+}
+
 impl<S: ByteStore> ZarrReader<S> {
     async fn from_store_and_hierarchy(
         params: ZarrReaderInitParams<'_, S>,
@@ -375,20 +391,6 @@ impl<S: ByteStore> ZarrReader<S> {
             .unwrap_or_default()
     }
 
-    pub(super) fn band_meta(&self) -> BandMeta {
-        let (scale, offset) = self.asset.meta.scale_offset_f64().unwrap_or((1.0, 0.0));
-        BandMeta {
-            name: self.asset.variable.clone(),
-            source_sample_type: self.asset.dtype,
-            nodata: self.asset.meta.effective_nodata(),
-            scale,
-            offset,
-            description: Some(self.asset.variable.clone()),
-            wavelength: None,
-            colorinterp: None,
-        }
-    }
-
     fn dataset_info(&self) -> DatasetInfo {
         let (minzoom, maxzoom) = cogzilla_tms::lookup_tms("WebMercatorQuad")
             .map(|tms| zoom_range_for_zarr_geo(tms, &self.asset.geo))
@@ -471,7 +473,7 @@ impl<S: ByteStore> ZarrReader<S> {
                     data: RasterPlanes::F32(slab),
                 },
                 mask: RasterMask::AlphaU8(vec![0u8; n_px]),
-                band_meta: vec![self.band_meta()],
+                band_meta: vec![self.asset.band_meta()],
             });
         };
 
@@ -509,7 +511,7 @@ impl<S: ByteStore> ZarrReader<S> {
                     data: RasterPlanes::F64(vals),
                 },
                 mask,
-                band_meta: vec![self.band_meta()],
+                band_meta: vec![self.asset.band_meta()],
             });
         }
 
@@ -564,7 +566,7 @@ impl<S: ByteStore> ZarrReader<S> {
                 data: RasterPlanes::from_f32_planes(&[&plane]),
             },
             mask,
-            band_meta: vec![self.band_meta()],
+            band_meta: vec![self.asset.band_meta()],
         })
     }
 

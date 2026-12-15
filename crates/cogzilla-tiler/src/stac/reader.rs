@@ -120,7 +120,6 @@ fn combine_asset_infos(
 ) -> DatasetInfo {
     let mut bounds: Option<[f64; 4]> = None;
     let mut first_info: Option<DatasetInfo> = None;
-    let n_assets = infos.len();
 
     for info in infos {
         let ab = info.bounds_wgs84;
@@ -150,7 +149,7 @@ fn combine_asset_infos(
     match first_info {
         Some(base) => DatasetInfo {
             bounds_wgs84,
-            band_count: n_assets as u16,
+            band_count: u16::try_from(names.len()).unwrap_or(u16::MAX),
             band_descriptions: names.to_vec(),
             ..base
         },
@@ -332,6 +331,39 @@ impl<S: CogBlockStore, Z: ByteStore> StacReader<S, Z> {
         self.rewritten_expr.as_deref()
     }
 
+    // Explicit slots are already expanded. Otherwise stack data bands in asset order,
+    // matching the asset_bN keys used by statistics().
+    fn band_slots(
+        &self,
+        assets: &[StacRasterAsset<Z>],
+    ) -> impl Iterator<Item = (usize, u16, String)> {
+        assets.iter().enumerate().flat_map(move |(i, asset)| {
+            let selected = self
+                .slot_bands
+                .as_ref()
+                .map(|bands| bands.get(i).copied().unwrap_or(1));
+            let count = asset.band_count();
+            let bands = selected.map_or(1..=count, |b| b..=b);
+            bands.map(move |b| {
+                let name = self
+                    .asset_names
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| format!("b{}", i + 1));
+                let label = if selected.is_none() && count > 1 {
+                    format!("{name}_b{b}")
+                } else {
+                    name
+                };
+                (i, b, label)
+            })
+        })
+    }
+
+    fn band_names(&self, assets: &[StacRasterAsset<Z>]) -> Vec<String> {
+        self.band_slots(assets).map(|(_, _, name)| name).collect()
+    }
+
     /// Compute dataset metadata applying explicit RPC00B orthorectification options to COG assets.
     pub fn info_with_ortho(
         &self,
@@ -341,7 +373,7 @@ impl<S: CogBlockStore, Z: ByteStore> StacReader<S, Z> {
         compute_assets_info_with_ortho(
             &self.ctx,
             &poly,
-            &self.asset_names,
+            &self.band_names(&poly),
             self.item.bbox,
             EpochFootprintMode::Union,
             ortho,
@@ -444,8 +476,42 @@ impl<S: CogBlockStore> StacReader<S, S> {
         slot_bands: Option<Vec<u16>>,
         opts: &crate::stac::assets::OpenStacAssetsOpts<'_>,
     ) -> Result<Self, TilerError> {
-        let (asset_names, assets, rewritten_expr) =
-            open_stac_assets(&ctx, &item, requested_assets, opts).await?;
+        // Bind names after opening so each preceding multiband asset contributes
+        // its full width to the expression's one-based band offsets.
+        let names = super::item::select_stac_asset_names(&item, requested_assets, opts.expr_raw)?;
+        let (asset_names, assets, _) = open_stac_assets(
+            &ctx,
+            &item,
+            &names,
+            &super::assets::OpenStacAssetsOpts {
+                expr_raw: None,
+                ..*opts
+            },
+        )
+        .await?;
+        let rewritten_expr = opts
+            .expr_raw
+            .map(|expr| {
+                if slot_bands.is_some() || assets.len() == 1 {
+                    return super::item::rewrite_stac_expr(expr, &asset_names);
+                }
+                let poly = assets.as_polymorphic();
+                super::item::rewrite_stac_expr_to(expr, &asset_names, |asset, name, band| {
+                    let i = asset - 1;
+                    let band = band.unwrap_or(1);
+                    if band == 0 || band > usize::from(poly[i].band_count()) {
+                        return Err(TilerError::BadRequest(format!(
+                            "band {band} out of range for asset '{name}'"
+                        )));
+                    }
+                    Ok(poly[..i]
+                        .iter()
+                        .map(|a| usize::from(a.band_count()))
+                        .sum::<usize>()
+                        + band)
+                })
+            })
+            .transpose()?;
         Ok(Self::from_opened(
             ctx,
             item,
@@ -467,7 +533,7 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
         compute_assets_info(
             &self.ctx,
             &poly,
-            &self.asset_names,
+            &self.band_names(&poly),
             self.item.bbox,
             EpochFootprintMode::Union,
         )
@@ -484,35 +550,27 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
     ) -> impl std::future::Future<Output = Result<RasterBuffer, TilerError>> + cogzilla_io::MaybeSend
     {
         let ctx = Arc::clone(&self.ctx);
-        let assets = self.assets.clone();
-        let slot_bands = self.slot_bands.clone();
-        let asset_names = self.asset_names.clone();
-        let rewritten_expr = self.rewritten_expr.clone();
         let geobox = geobox.clone();
         let mut opts = opts.clone();
         if opts.nodata_override.is_none() {
             opts.nodata_override = self.default_nodata;
         }
         async move {
-            apply_rewritten_expr_selection(rewritten_expr.as_deref(), &mut opts.bands)?;
-            if slot_bands.is_none()
-                && let ResolvedAssets::AllCog(ref cogs) = assets
+            apply_rewritten_expr_selection(self.rewritten_expr(), &mut opts.bands)?;
+            if self.slot_bands.is_none()
+                && let ResolvedAssets::AllCog(ref cogs) = self.assets
                 && cogs.len() == 1
             {
                 return CogReader::from_opened(Arc::clone(&ctx), Arc::clone(&cogs[0]))
                     .read(&geobox, &opts)
                     .await;
             }
-            let poly = assets.as_polymorphic();
-            read_mixed_raster_geobox(
-                &ctx,
-                &poly,
-                slot_bands.as_deref(),
-                &asset_names,
-                &geobox,
-                &opts,
-            )
-            .await
+            let poly = self.assets.as_polymorphic();
+            let (assets, bands, names): (Vec<_>, Vec<_>, Vec<_>) = self
+                .band_slots(&poly)
+                .map(|(i, b, name)| (poly[i].clone(), b, name))
+                .collect();
+            read_mixed_raster_geobox(&ctx, &assets, Some(&bands), &names, &geobox, &opts).await
         }
     }
 
@@ -746,47 +804,29 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
         }
     }
 
-    fn point(
-        &self,
-        lon: f64,
-        lat: f64,
-        opts: &PointOpts,
-    ) -> impl std::future::Future<Output = Result<PointResult, TilerError>> + cogzilla_io::MaybeSend
-    {
-        let ctx = Arc::clone(&self.ctx);
-        let poly = self.assets.as_polymorphic();
-        let slot_bands = self.slot_bands.clone();
-        let names = self.asset_names.clone();
-        let rewritten_expr = self.rewritten_expr.clone();
-        let mut opts = opts.clone();
-        if opts.nodata_override.is_none() {
-            opts.nodata_override = self.default_nodata;
-        }
-        async move {
-            let values = sample_assets_point_values(
-                &ctx,
-                &poly,
-                slot_bands.as_deref(),
-                lon,
-                lat,
-                &opts,
-                EpochFootprintMode::Union,
-            )
-            .await?;
-            if let Some(ref expr_str) = rewritten_expr {
-                let (values, band_names) = eval_point_expression(expr_str, &values)?;
-                return Ok(PointResult {
-                    coordinates: [lon, lat],
-                    values,
-                    band_names,
-                });
-            }
-            Ok(PointResult {
-                coordinates: [lon, lat],
-                values,
-                band_names: names,
+    async fn point(&self, lon: f64, lat: f64, opts: &PointOpts) -> Result<PointResult, TilerError> {
+        let samples = self.point_per_asset(lon, lat, opts).await?;
+        let (values, band_names): (Vec<_>, Vec<_>) = self
+            .band_slots(&self.assets.as_polymorphic())
+            .map(|(i, b, name)| {
+                let value = b
+                    .checked_sub(1)
+                    .and_then(|idx| samples[i].values.get(usize::from(idx)))
+                    .copied()
+                    .flatten();
+                (value, name)
             })
-        }
+            .unzip();
+        let (values, band_names) = if let Some(expr) = self.rewritten_expr() {
+            eval_point_expression(expr, &values)?
+        } else {
+            (values, band_names)
+        };
+        Ok(PointResult {
+            coordinates: [lon, lat],
+            values,
+            band_names,
+        })
     }
 
     #[cfg(feature = "zonal")]

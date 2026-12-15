@@ -214,3 +214,39 @@ async fn feature_projects_vertices_and_mask_into_destination_grid() {
         assert_eq!(alpha(25, 2), 0);
     }
 }
+
+#[tokio::test]
+async fn stac_point_stacks_multiband_assets_before_selection() {
+    let bounds = [10., 20., 11., 21.];
+    let pair =
+        TempTestFile::write_geotiff("pair", 4326, bounds, 2, SampleType::Uint8, &[7., 11.], 1, 1);
+    let red = TempTestFile::write_geotiff("red", 4326, bounds, 1, SampleType::Uint8, &[17.], 1, 1);
+    let item = TempTestFile::write_json(
+        "bands",
+        &json!({
+            "type":"Feature", "id":"bands", "stac_version":"1.0.0",
+            "geometry":null, "properties":{}, "bbox":bounds,
+            "assets":{"pair":{"href":pair.url(),"type":"image/tiff"},"red":{"href":red.url(),"type":"image/tiff"}}
+        }),
+    );
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    for (query, expected) in [
+        ("assets=pair", vec![7., 11.]),
+        ("assets=pair&bidx=2", vec![11.]),
+        ("assets=pair&assets=red", vec![7., 11., 17.]),
+        ("assets=pair%7Cbidx%3D2&assets=red", vec![11., 17.]),
+        ("assets=pair&assets=red&expression=b3-b2", vec![6.]),
+    ] {
+        let uri = format!("/stac/point/10.5,20.5?url={}&{query}", item.url());
+        let (status, _, bytes) = send_req(&engine, Method::GET, &uri, &[], "").await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{query}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let values: Vec<f64> = serde_json::from_value(result["values"].clone()).unwrap();
+        assert_eq!(values, expected, "{query}");
+    }
+}
