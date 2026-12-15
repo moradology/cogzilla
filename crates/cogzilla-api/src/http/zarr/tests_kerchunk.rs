@@ -145,6 +145,7 @@ async fn virtual_zarr_coalesces_adjacent_http_byteranges_under_default_config_an
         attributes: std::collections::BTreeMap::new(),
         unreadable: None,
         cf_unsigned: false,
+        stage_plan: None,
     };
 
     let blocks = read_chunk_window(&vstore, "t", &meta, 0, 0, 4, 2)

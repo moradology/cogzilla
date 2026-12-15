@@ -15,74 +15,91 @@ pub(crate) mod ops {
 
     #[inline(always)]
     pub(crate) unsafe fn splat(x: f32) -> V {
+        // SAFETY: The caller guarantees NEON support. This operation uses only registers.
         unsafe { vdupq_n_f32(x) }
     }
     #[inline(always)]
     pub(crate) unsafe fn load(ptr: *const f32) -> V {
+        // SAFETY: The caller provides a readable vector and enables the target SIMD instructions.
         unsafe { vld1q_f32(ptr) }
     }
     #[inline(always)]
     pub(crate) unsafe fn store(ptr: *mut f32, v: V) {
+        // SAFETY: The caller provides a writable vector and enables the target SIMD instructions.
         unsafe { vst1q_f32(ptr, v) }
     }
     #[inline(always)]
     pub(crate) unsafe fn add(a: V, b: V) -> V {
+        // SAFETY: The caller guarantees NEON support. This operation uses only registers.
         unsafe { vaddq_f32(a, b) }
     }
     #[inline(always)]
     pub(crate) unsafe fn sub(a: V, b: V) -> V {
+        // SAFETY: The caller guarantees NEON support. This operation uses only registers.
         unsafe { vsubq_f32(a, b) }
     }
     #[inline(always)]
     pub(crate) unsafe fn mul(a: V, b: V) -> V {
+        // SAFETY: The caller guarantees NEON support. This operation uses only registers.
         unsafe { vmulq_f32(a, b) }
     }
     #[inline(always)]
     pub(crate) unsafe fn div(a: V, b: V) -> V {
+        // SAFETY: The caller guarantees NEON support. This operation uses only registers.
         unsafe { vdivq_f32(a, b) }
     }
     #[inline(always)]
     pub(crate) unsafe fn sqrt(a: V) -> V {
+        // SAFETY: The caller guarantees NEON support. This operation uses only registers.
         unsafe { vsqrtq_f32(a) }
     }
     /// Computes `a * b + c`.
     #[inline(always)]
     pub(crate) unsafe fn fma(a: V, b: V, c: V) -> V {
+        // SAFETY: The caller guarantees NEON support. This operation uses only registers.
         unsafe { vfmaq_f32(c, a, b) }
     }
     /// Computes `c - a * b`.
     #[inline(always)]
     pub(crate) unsafe fn fnmadd(a: V, b: V, c: V) -> V {
+        // SAFETY: The caller guarantees NEON support. This operation uses only registers.
         unsafe { vfmsq_f32(c, a, b) }
     }
     #[inline(always)]
     pub(crate) unsafe fn max(a: V, b: V) -> V {
+        // SAFETY: The caller guarantees NEON support. This operation uses only registers.
         unsafe { vmaxq_f32(a, b) }
     }
     #[inline(always)]
     pub(crate) unsafe fn min(a: V, b: V) -> V {
+        // SAFETY: The caller guarantees NEON support. This operation uses only registers.
         unsafe { vminq_f32(a, b) }
     }
     #[inline(always)]
     pub(crate) unsafe fn hsum(a: V) -> f32 {
+        // SAFETY: The caller guarantees NEON support. This operation uses only registers.
         unsafe { vaddvq_f32(a) }
     }
     #[inline(always)]
     pub(crate) unsafe fn hmin(a: V) -> f32 {
+        // SAFETY: The caller guarantees NEON support. This operation uses only registers.
         unsafe { vminvq_f32(a) }
     }
     #[inline(always)]
     pub(crate) unsafe fn hmax(a: V) -> f32 {
+        // SAFETY: The caller guarantees NEON support. This operation uses only registers.
         unsafe { vmaxvq_f32(a) }
     }
     /// Truncate toward zero, matching `Rounding::Truncate`.
     #[inline(always)]
     pub(crate) unsafe fn hillshade_round(a: V) -> V {
+        // SAFETY: The caller guarantees NEON support. This operation uses only registers.
         unsafe { vrndq_f32(a) }
     }
     /// Narrow `LANES` clamped `[0.0, 255.0]` `f32` lanes to `u8` and write `LANES` bytes unaligned.
     #[inline(always)]
     pub(crate) unsafe fn store_u8_narrow(ptr: *mut u8, v: V) {
+        // SAFETY: The caller reserves LANES writable bytes for this packed vector.
         unsafe {
             let u32_v = vcvtq_u32_f32(v);
             let u16_v = vmovn_u32(u32_v);
@@ -93,6 +110,7 @@ pub(crate) mod ops {
     }
     #[inline(always)]
     pub(crate) unsafe fn abs_and_sign(x: V) -> (V, Mask) {
+        // SAFETY: The caller guarantees NEON support. This operation uses only registers.
         unsafe {
             let sign = vandq_u32(vreinterpretq_u32_f32(x), vdupq_n_u32(0x8000_0000));
             (vabsq_f32(x), sign)
@@ -100,31 +118,38 @@ pub(crate) mod ops {
     }
     #[inline(always)]
     pub(crate) unsafe fn apply_sign(x: V, sign: Mask) -> V {
+        // SAFETY: The caller guarantees NEON support. This operation uses only registers.
         unsafe { vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(x), sign)) }
     }
     #[inline(always)]
     pub(crate) unsafe fn gt(a: V, b: V) -> Mask {
+        // SAFETY: The caller guarantees NEON support. This operation uses only registers.
         unsafe { vcgtq_f32(a, b) }
     }
     #[inline(always)]
     pub(crate) unsafe fn ge(a: V, b: V) -> Mask {
+        // SAFETY: The caller guarantees NEON support. This operation uses only registers.
         unsafe { vcgeq_f32(a, b) }
     }
     #[inline(always)]
     pub(crate) unsafe fn le(a: V, b: V) -> Mask {
+        // SAFETY: The caller guarantees NEON support. This operation uses only registers.
         unsafe { vcleq_f32(a, b) }
     }
     #[inline(always)]
     pub(crate) unsafe fn select(mask: Mask, if_true: V, if_false: V) -> V {
+        // SAFETY: The caller guarantees NEON support. This operation uses only registers.
         unsafe { vbslq_f32(mask, if_true, if_false) }
     }
     #[inline(always)]
     pub(crate) unsafe fn all_true(mask: Mask) -> bool {
+        // SAFETY: The caller guarantees NEON support. This operation uses only registers.
         unsafe { vminvq_u32(mask) != 0 }
     }
     /// `max_tan / sqrt(1 + max_tan^2)` using NEON `vrsqrteq_f32` + 2 Newton-Raphson steps (~24-bit).
     #[inline(always)]
     pub(crate) unsafe fn sin_atan_nonneg(max_tan: V) -> V {
+        // SAFETY: The caller guarantees NEON support. This operation uses only registers.
         unsafe {
             let v_one = vdupq_n_f32(1.0);
             let x2_1 = vfmaq_f32(v_one, max_tan, max_tan);
@@ -139,6 +164,7 @@ pub(crate) mod ops {
     /// Compute `x0_f = floor(u)`, `fx = u - x0_f`, and integer column indices clamped to `[0, max_x]`.
     #[inline(always)]
     pub(crate) unsafe fn floor_clamp_indices(u: V, max_x: i32) -> ([i32; LANES], V) {
+        // SAFETY: NEON is enabled by the caller and the index array holds all four lanes.
         unsafe {
             let x0_f = vrndmq_f32(u);
             let fx = vsubq_f32(u, x0_f);
@@ -154,6 +180,7 @@ pub(crate) mod ops {
     /// Gather `LANES` adjacent `(row[c], row[c + 1])` `f32` pairs using 64-bit loads + unzip.
     #[inline(always)]
     pub(crate) unsafe fn gather_f32_pairs(ptr: *const f32, idxs: &[i32; LANES]) -> (V, V) {
+        // SAFETY: Each index and its right neighbor are in bounds by the caller’s pair-gather contract.
         unsafe {
             let t0 = vld1_f32(ptr.add(idxs[0] as usize));
             let t1 = vld1_f32(ptr.add(idxs[1] as usize));
@@ -167,11 +194,13 @@ pub(crate) mod ops {
     /// Truncate `LANES` `f32` lanes toward zero into `i32` and store to `dst`.
     #[inline(always)]
     pub(crate) unsafe fn store_i32_trunc(dst: &mut [i32; LANES], v: V) {
+        // SAFETY: The destination array has LANES elements, exactly one vector.
         unsafe { vst1q_s32(dst.as_mut_ptr(), vcvtq_s32_f32(v)) };
     }
     /// Load 4 consecutive vectors and their +1-shifted right neighbors without reading past `p + 16`.
     #[inline(always)]
     pub(crate) unsafe fn load_horiz_4x(p: *const f32) -> ([V; 4], [V; 4]) {
+        // SAFETY: The caller supplies four full vectors and one extra sample for the shifted load.
         unsafe {
             let l0 = vld1q_f32(p);
             let l1 = vld1q_f32(p.add(4));
@@ -202,11 +231,13 @@ pub(crate) mod ops {
     #[target_feature(enable = "avx2")]
     #[inline]
     pub(crate) unsafe fn load(ptr: *const f32) -> V {
+        // SAFETY: The caller provides a readable vector and enables the target SIMD instructions.
         unsafe { _mm256_loadu_ps(ptr) }
     }
     #[target_feature(enable = "avx2")]
     #[inline]
     pub(crate) unsafe fn store(ptr: *mut f32, v: V) {
+        // SAFETY: The caller provides a writable vector and enables the target SIMD instructions.
         unsafe { _mm256_storeu_ps(ptr, v) }
     }
     #[target_feature(enable = "avx2")]
@@ -260,6 +291,7 @@ pub(crate) mod ops {
     #[inline]
     pub(crate) unsafe fn hsum(a: V) -> f32 {
         let mut arr = [0.0f32; 8];
+        // SAFETY: The destination array has LANES elements, exactly one vector.
         unsafe { _mm256_storeu_ps(arr.as_mut_ptr(), a) };
         arr.iter().copied().sum()
     }
@@ -267,6 +299,7 @@ pub(crate) mod ops {
     #[inline]
     pub(crate) unsafe fn hmin(a: V) -> f32 {
         let mut arr = [0.0f32; 8];
+        // SAFETY: The destination array has LANES elements, exactly one vector.
         unsafe { _mm256_storeu_ps(arr.as_mut_ptr(), a) };
         let mut lo = arr[0];
         for &v in &arr[1..] {
@@ -280,6 +313,7 @@ pub(crate) mod ops {
     #[inline]
     pub(crate) unsafe fn hmax(a: V) -> f32 {
         let mut arr = [0.0f32; 8];
+        // SAFETY: The destination array has LANES elements, exactly one vector.
         unsafe { _mm256_storeu_ps(arr.as_mut_ptr(), a) };
         let mut hi = arr[0];
         for &v in &arr[1..] {
@@ -305,6 +339,7 @@ pub(crate) mod ops {
         let u16_v = _mm_packus_epi32(lo128, hi128);
         let u8_v = _mm_packus_epi16(u16_v, u16_v);
         let packed = _mm_cvtsi128_si64(u8_v) as u64;
+        // SAFETY: The caller reserves LANES writable bytes for this packed vector.
         unsafe { (ptr as *mut u64).write_unaligned(packed) };
     }
     #[target_feature(enable = "avx2")]
@@ -375,6 +410,7 @@ pub(crate) mod ops {
             _mm256_set1_epi32(max_x),
         );
         let mut out = [0i32; 8];
+        // SAFETY: The destination array has LANES elements, exactly one vector.
         unsafe { _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, idx) };
         (out, fx)
     }
@@ -382,6 +418,7 @@ pub(crate) mod ops {
     #[target_feature(enable = "avx2")]
     #[inline]
     pub(crate) unsafe fn gather_f32_pairs(ptr: *const f32, idxs: &[i32; LANES]) -> (V, V) {
+        // SAFETY: Each index and its right neighbor are in bounds by the caller’s pair-gather contract.
         let (p01, p23, p45, p67) = unsafe {
             (
                 _mm_castpd_ps(_mm_set_pd(
@@ -415,12 +452,14 @@ pub(crate) mod ops {
     #[target_feature(enable = "avx2")]
     #[inline]
     pub(crate) unsafe fn store_i32_trunc(dst: &mut [i32; LANES], v: V) {
+        // SAFETY: The destination array has LANES elements, exactly one vector.
         unsafe { _mm256_storeu_si256(dst.as_mut_ptr() as *mut __m256i, _mm256_cvttps_epi32(v)) };
     }
     /// Load 4 consecutive 8-lane vectors and their +1-shifted right neighbors.
     #[target_feature(enable = "avx2")]
     #[inline]
     pub(crate) unsafe fn load_horiz_4x(p: *const f32) -> ([V; 4], [V; 4]) {
+        // SAFETY: The caller supplies four full vectors and one extra sample for the shifted load.
         unsafe {
             (
                 [
@@ -454,10 +493,12 @@ pub(crate) mod ops {
     }
     #[inline(always)]
     pub(crate) unsafe fn load(ptr: *const f32) -> V {
+        // SAFETY: The caller provides a readable vector and enables the target SIMD instructions.
         unsafe { v128_load(ptr as *const v128) }
     }
     #[inline(always)]
     pub(crate) unsafe fn store(ptr: *mut f32, v: V) {
+        // SAFETY: The caller provides a writable vector and enables the target SIMD instructions.
         unsafe { v128_store(ptr as *mut v128, v) }
     }
     #[inline(always)]
@@ -501,18 +542,21 @@ pub(crate) mod ops {
     #[inline(always)]
     pub(crate) unsafe fn hsum(a: V) -> f32 {
         let mut arr = [0.0f32; 4];
+        // SAFETY: The destination array has LANES elements, exactly one vector.
         unsafe { v128_store(arr.as_mut_ptr() as *mut v128, a) };
         arr[0] + arr[1] + arr[2] + arr[3]
     }
     #[inline(always)]
     pub(crate) unsafe fn hmin(a: V) -> f32 {
         let mut arr = [0.0f32; 4];
+        // SAFETY: The destination array has LANES elements, exactly one vector.
         unsafe { v128_store(arr.as_mut_ptr() as *mut v128, a) };
         arr[0].min(arr[1]).min(arr[2]).min(arr[3])
     }
     #[inline(always)]
     pub(crate) unsafe fn hmax(a: V) -> f32 {
         let mut arr = [0.0f32; 4];
+        // SAFETY: The destination array has LANES elements, exactly one vector.
         unsafe { v128_store(arr.as_mut_ptr() as *mut v128, a) };
         arr[0].max(arr[1]).max(arr[2]).max(arr[3])
     }
@@ -527,6 +571,7 @@ pub(crate) mod ops {
         let u32_v = u32x4_trunc_sat_f32x4(v);
         let u16_v = u16x8_narrow_i32x4(u32_v, u32_v);
         let u8_v = u8x16_narrow_i16x8(u16_v, u16_v);
+        // SAFETY: The caller reserves LANES writable bytes for this packed vector.
         unsafe { v128_store32_lane::<0>(u8_v, ptr as *mut u32) };
     }
     #[inline(always)]
@@ -577,12 +622,14 @@ pub(crate) mod ops {
             i32x4_splat(max_x),
         );
         let mut out = [0i32; 4];
+        // SAFETY: The destination array has LANES elements, exactly one vector.
         unsafe { v128_store(out.as_mut_ptr() as *mut v128, idx) };
         (out, fx)
     }
     /// Gather `LANES` adjacent `(row[c], row[c + 1])` `f32` pairs using 64-bit loads + shuffle.
     #[inline(always)]
     pub(crate) unsafe fn gather_f32_pairs(ptr: *const f32, idxs: &[i32; LANES]) -> (V, V) {
+        // SAFETY: Each index and its right neighbor are in bounds by the caller’s pair-gather contract.
         unsafe {
             let t01 = v128_load64_lane::<1>(
                 v128_load64_zero(ptr.add(idxs[0] as usize) as *const u64),
@@ -601,11 +648,13 @@ pub(crate) mod ops {
     /// Truncate `LANES` `f32` lanes toward zero into `i32` and store to `dst`.
     #[inline(always)]
     pub(crate) unsafe fn store_i32_trunc(dst: &mut [i32; LANES], v: V) {
+        // SAFETY: The destination array has LANES elements, exactly one vector.
         unsafe { v128_store(dst.as_mut_ptr() as *mut v128, i32x4_trunc_sat_f32x4(v)) };
     }
     /// Load 4 consecutive vectors and their +1-shifted right neighbors without reading past `p + 16`.
     #[inline(always)]
     pub(crate) unsafe fn load_horiz_4x(p: *const f32) -> ([V; 4], [V; 4]) {
+        // SAFETY: The caller supplies four full vectors and one extra sample for the shifted load.
         unsafe {
             let l0 = v128_load(p as *const v128);
             let l1 = v128_load(p.add(4) as *const v128);
@@ -624,6 +673,7 @@ pub(crate) mod ops {
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
 #[inline]
 pub(crate) unsafe fn rescale(value: ops::V, ramp: cogzilla_raster::RescaleSpec) -> ops::V {
+    // SAFETY: The caller enables the selected SIMD backend. Rescaling uses register operations only.
     unsafe {
         let zero = ops::splat(0.0);
         let full = ops::splat(255.0);

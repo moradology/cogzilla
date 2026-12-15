@@ -72,6 +72,8 @@ pub mod geojson;
 pub mod georef;
 pub mod grid;
 pub mod hash;
+mod layout;
+pub use layout::RasterLayout;
 pub mod mercator;
 pub mod pansharpen;
 pub mod semantics;

@@ -184,6 +184,7 @@ impl WidenedFloat for f32 {
                 let mut rs = 0.0f32;
                 let mut rw = 0.0f32;
                 for (i, &wxi) in wx.iter().enumerate() {
+                    // SAFETY: rect_in_block confirmed all nx by ny taps fit this validated band.
                     let s = unsafe { band.data.get_f32_unchecked(off + i) };
                     if wxi != 0.0 && !s.is_nan() {
                         rs += s * wxi;
@@ -219,6 +220,7 @@ impl WidenedFloat for f32 {
                     let off = base + j * stride;
                     let mut r = 0.0f32;
                     for (i, &wxi) in wx.iter().enumerate() {
+                        // SAFETY: rect_in_block confirmed all nx by ny taps fit this validated band.
                         let v = unsafe { band.data.get_f32_unchecked(off + i) };
                         r += sanitize_inactive_tap(v, wxi) * wxi;
                     }
@@ -727,6 +729,7 @@ impl WidenedSampler {
         // SAFETY: `WidenedSampler` is `!Sync` (it holds `UnsafeCell`s) and `sample` never re-enters
         // itself, so these are the only live references to the caches.
         let row = unsafe { &mut *self.row.get() };
+        // SAFETY: The column cell is distinct from row and shares the same non-reentrancy guarantee.
         let cols = unsafe { &mut *self.cols.get() };
         if row.key != v.to_bits() {
             row.fill(self.mode, v, self.sy);
@@ -1014,6 +1017,7 @@ unsafe fn masked_taps(
     b: *const f32,
 ) -> (crate::simd_f32::ops::V, crate::simd_f32::ops::V) {
     use crate::simd_f32::ops;
+    // SAFETY: Both tap pointers address four readable f32 values on this SIMD target.
     unsafe {
         let w = ops::load(b);
         let zero = ops::splat(0.0);
@@ -1033,6 +1037,7 @@ unsafe fn dot_fixed<const K: usize>(a: *const f32, b: *const f32) -> f32 {
     ))]
     {
         use crate::simd_f32::ops;
+        // SAFETY: K is a multiple of four and the caller supplies K values and weights.
         unsafe {
             let mul = |k| {
                 let (v, w) = masked_taps(a.add(k), b.add(k));
@@ -1060,6 +1065,7 @@ unsafe fn dot_fixed<const K: usize>(a: *const f32, b: *const f32) -> f32 {
         let mut acc = [0.0f32; 4];
         let mut k = 0;
         while k < K {
+            // SAFETY: K is a multiple of four and both inputs contain K elements.
             unsafe {
                 for (i, lane) in acc.iter_mut().enumerate() {
                     let w = *b.add(k + i);
@@ -1114,8 +1120,11 @@ unsafe fn h_pass_fixed_avx2<const K: usize>(
     for (px, out) in hs_row.iter_mut().enumerate() {
         if all_cols_ok || col_ok[px] {
             let off = (starts[px] - gc0) as usize;
+            // SAFETY: The column check guarantees K readable samples at off.
             let a = unsafe { seg_ptr.add(off) };
+            // SAFETY: Each output column has K padded weights.
             let b = unsafe { w_ptr.add(px * K) };
+            // SAFETY: These two K-element spans cover every four- or eight-lane load.
             *out = unsafe {
                 let mul4 = |k| {
                     let w = _mm_loadu_ps(b.add(k));
@@ -1188,6 +1197,7 @@ fn h_pass_fixed<const K: usize>(
             if col_ok[px] {
                 let off = (starts[px] - gc0) as usize;
                 debug_assert!(off + K <= seg.len());
+                // SAFETY: col_ok guarantees K samples from off and column px has K padded weights.
                 *out = unsafe { dot_fixed::<K>(seg_ptr.add(off), w_ptr.add(px * K)) };
             }
         }
@@ -1217,6 +1227,7 @@ fn h_pass_chunks4(
             ))]
             {
                 use crate::simd_f32::ops;
+                // SAFETY: Both slices have stride elements, padded to a multiple of LANES.
                 unsafe {
                     let mut v = ops::splat(0.0);
                     let mut k = 0;

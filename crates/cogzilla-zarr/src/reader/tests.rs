@@ -27,6 +27,7 @@ fn make_2d_meta(
         attributes: Default::default(),
         unreadable: None,
         cf_unsigned: false,
+        stage_plan: None,
     }
 }
 
@@ -578,6 +579,7 @@ async fn temporal_window_fetches_unique_chunks_once_handles_scale_and_enforces_c
         attributes: attrs,
         unreadable: None,
         cf_unsigned: false,
+        stage_plan: None,
     };
     let dims = arrange_dims(&meta).unwrap();
 
@@ -723,6 +725,7 @@ async fn reads_4d_non_unit_chunks_and_5d_sharded_and_non_canonical_axes() {
         attributes: Default::default(),
         unreadable: None,
         cf_unsigned: false,
+        stage_plan: None,
     };
     let dims4 = arrange_dims(&meta4).unwrap();
     let mut store4 = MemoryStore::new();
@@ -782,6 +785,7 @@ async fn reads_4d_non_unit_chunks_and_5d_sharded_and_non_canonical_axes() {
         attributes: Default::default(),
         unreadable: None,
         cf_unsigned: false,
+        stage_plan: None,
     };
     let dims_nc = arrange_dims(&meta_nc).unwrap();
     assert!(!dims_nc.is_canonical());
@@ -947,6 +951,7 @@ async fn timeseries_chunk_plan_4d_and_active_slot_pruning_and_caps() {
         attributes: BTreeMap::new(),
         unreadable: None,
         cf_unsigned: false,
+        stage_plan: None,
     };
     let dims = arrange_dims(&meta).unwrap();
     let mut store = MemoryStore::new();
@@ -2362,6 +2367,7 @@ async fn nd_slice_pushdown_density_endian_transposed_and_whole_chunk_validity() 
         attributes: Default::default(),
         unreadable: None,
         cf_unsigned: false,
+        stage_plan: None,
     };
     let meta_2d = mk_meta(vec![8, 8], Endianness::Little, dense_codecs.clone(), None);
     assert!(
@@ -4204,5 +4210,54 @@ async fn v2_null_fill_does_not_invent_string_labels_3006() {
             matches!(result, Err(ZarrError::MissingChunk { .. })),
             "{dtype}: {result:?}"
         );
+    }
+}
+
+#[test]
+fn blosc_prefix_requires_complete_blocks_and_matches_full_planes_2961() {
+    let meta = ArrayMeta::from_v3_value(&json!({
+        "zarr_format":3,"node_type":"array","shape":[4,3,5],"data_type":"uint16",
+        "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[4,3,5]}},
+        "fill_value":0,"codecs":[{"name":"transpose","configuration":{"order":[0,2,1]}},
+        {"name":"bytes","configuration":{"endian":"big"}},{"name":"blosc"}]
+    }))
+    .unwrap();
+    let wire: Vec<_> = (1u16..=60).flat_map(u16::to_be_bytes).collect();
+    let encoded = encode_test_blosc_lz4(&wire, 2, 16, true);
+    let full = decode_chunk_bytes(&meta, &encoded, "c").unwrap();
+    for band in 0..4 {
+        let plan = PlaneSlicePlan::try_compile(
+            &meta,
+            &meta.chunk_shape,
+            &meta.codecs,
+            1,
+            2,
+            &[(0, band)],
+            "c",
+        )
+        .unwrap()
+        .unwrap();
+        let expected = &full[band * 30..(band + 1) * 30];
+        let mut earliest = None;
+        for len in 0..=encoded.len() {
+            if let Some(prefix) = plan
+                .try_extract_plane_from_prefix(&encoded[..len], encoded.len() as u64, "c")
+                .unwrap()
+            {
+                assert_eq!(prefix.into_plane(&plan).unwrap(), expected);
+                earliest.get_or_insert(len);
+            }
+        }
+        assert_eq!(earliest.unwrap() < encoded.len(), band < 3);
+        for short in [0, 16, 28, 64] {
+            let bad = encode_test_blosc_lz4(&wire[..short], 2, 16, true);
+            assert!(
+                plan.try_extract_plane_from_prefix(&bad, bad.len() as u64, "c")
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(plan.extract_plane_bytes(&bad, "c").is_err());
+            assert!(decode_chunk_bytes(&meta, &bad, "c").is_err());
+        }
     }
 }

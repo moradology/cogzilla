@@ -866,9 +866,13 @@ impl ShadedReliefFastPlan {
             // SAFETY: Caller ensures `row_n`, `row_c`, `row_s` have length `>= px_end + 2 * halo`
             // with `halo >= 1`, so `c - 1..c + 5` is strictly in bounds.
             let vn = unsafe { v128_load(row_n.as_ptr().add(c).cast()) };
+            // SAFETY: The four-lane loop leaves one halo pixel on each side of this row.
             let vw = unsafe { v128_load(row_c.as_ptr().add(c - 1).cast()) };
+            // SAFETY: The four-lane loop leaves one halo pixel on each side of this row.
             let vc = unsafe { v128_load(row_c.as_ptr().add(c).cast()) };
+            // SAFETY: The four-lane loop leaves one halo pixel on each side of this row.
             let ve = unsafe { v128_load(row_c.as_ptr().add(c + 1).cast()) };
+            // SAFETY: The four-lane loop leaves one halo pixel on each side of this row.
             let vs = unsafe { v128_load(row_s.as_ptr().add(c).cast()) };
 
             let fin_n = f32x4_lt(f32x4_abs(vn), v_inf);
@@ -899,6 +903,7 @@ impl ShadedReliefFastPlan {
                 continue;
             }
 
+            // SAFETY: simd128 is enabled for this entire row kernel.
             let idxs = u32x4_trunc_sat_f32x4(unsafe { crate::simd_f32::rescale(vc, ramp) });
             let i0 = u32x4_extract_lane::<0>(idxs) as usize;
             let i1 = u32x4_extract_lane::<1>(idxs) as usize;
@@ -1015,8 +1020,11 @@ impl ShadedReliefFastPlan {
                 ob = f32x4_add(g_gray, f32x4_mul(t, f32x4_sub(ob, g_gray)));
             }
 
+            // SAFETY: This SIMD-only path supplies one full vector for the channel.
             let rs = unsafe { Self::linear_to_srgb_4x_wasm(or) };
+            // SAFETY: This SIMD-only path supplies one full vector for the channel.
             let gs = unsafe { Self::linear_to_srgb_4x_wasm(og) };
+            // SAFETY: This SIMD-only path supplies one full vector for the channel.
             let bs = unsafe { Self::linear_to_srgb_4x_wasm(ob) };
             let out = &mut dst_row[px * 4..px * 4 + 16];
             out[0] = rs[0];
@@ -1485,6 +1493,7 @@ unsafe fn eval_hillshade_row_clean_simd<const N: usize>(
     out_idx: &mut [u8],
 ) -> usize {
     use crate::simd_f32::ops;
+    // SAFETY: The caller enables SIMD and supplies three N+2 rows and N output bytes. Only full vectors run.
     unsafe {
         let v_one = ops::splat(1.0);
         let v_zero = ops::splat(0.0);

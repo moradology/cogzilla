@@ -609,11 +609,12 @@ unsafe fn bilinear_row_flat_simd<const N: usize>(
     out_row: &mut [f32],
 ) {
     use crate::simd_f32::ops;
-    let v_fy = unsafe { ops::splat(fy) };
-    let v_base = unsafe { ops::splat(base_col as f32) };
+    // SAFETY: The caller checked SIMD support. Splat only uses registers.
+    let (v_fy, v_base) = unsafe { (ops::splat(fy), ops::splat(base_col as f32)) };
     let mut px = 0usize;
 
     while px + ops::LANES <= N {
+        // SAFETY: px leaves a full vector in both arrays. Clamped indices leave a right neighbor in both rows.
         unsafe {
             let u = ops::sub(ops::load(u_coords.as_ptr().add(px)), v_base);
             let (idxs, fx) = ops::floor_clamp_indices(u, max_x);
@@ -630,6 +631,7 @@ unsafe fn bilinear_row_flat_simd<const N: usize>(
     while px < N {
         let (x0_raw, fx) = fast_floor_i32(u_coords[px] - bc_f);
         let c = x0_raw.clamp(0, max_x) as usize;
+        // SAFETY: c <= max_x and the caller supplies at least max_x + 2 elements per row.
         unsafe {
             let v00 = *row0_ptr.add(c);
             let v10 = *row0_ptr.add(c + 1);
@@ -702,10 +704,15 @@ fn bilinear_row_flat_dispatch<const N: usize>(
             let x0_f = u.floor();
             let fx = u - x0_f;
             let x0 = (x0_f.max(0.0) as usize).min(max_x);
-            let v00 = unsafe { *row0.get_unchecked(x0) };
-            let v10 = unsafe { *row0.get_unchecked(x0 + 1) };
-            let v01 = unsafe { *row1.get_unchecked(x0) };
-            let v11 = unsafe { *row1.get_unchecked(x0 + 1) };
+            // SAFETY: Both rows have at least two samples and x0 <= row_len - 2.
+            let [v00, v10, v01, v11] = unsafe {
+                [
+                    *row0.get_unchecked(x0),
+                    *row0.get_unchecked(x0 + 1),
+                    *row1.get_unchecked(x0),
+                    *row1.get_unchecked(x0 + 1),
+                ]
+            };
             let top = v00 + (v10 - v00) * fx;
             let bot = v01 + (v11 - v01) * fx;
             out_row[px] = top + (bot - top) * fy;
@@ -736,10 +743,11 @@ unsafe fn bilinear_row_typed_simd<T: Copy, F: Fn(T) -> f32, const N: usize>(
     to_f32: &F,
 ) {
     use crate::simd_f32::ops;
-    let v_fy = unsafe { ops::splat(fy) };
-    let v_base = unsafe { ops::splat(base_col as f32) };
+    // SAFETY: The caller checked SIMD support. Splat only uses registers.
+    let (v_fy, v_base) = unsafe { (ops::splat(fy), ops::splat(base_col as f32)) };
     let mut px = 0usize;
     while px + ops::LANES <= N {
+        // SAFETY: px leaves a full vector in both arrays. Clamped indices leave a right neighbor in both rows.
         unsafe {
             let u = ops::sub(ops::load(u_coords.as_ptr().add(px)), v_base);
             let (idxs, fx) = ops::floor_clamp_indices(u, max_x);
@@ -769,6 +777,7 @@ unsafe fn bilinear_row_typed_simd<T: Copy, F: Fn(T) -> f32, const N: usize>(
     while px < N {
         let (x0_raw, fx) = fast_floor_i32(u_coords[px] - bc_f);
         let c = x0_raw.clamp(0, max_x) as usize;
+        // SAFETY: c <= max_x and the caller supplies at least max_x + 2 elements per row.
         unsafe {
             let v00 = to_f32(*row0_ptr.add(c));
             let v10 = to_f32(*row0_ptr.add(c + 1));
@@ -841,10 +850,16 @@ fn bilinear_row_typed_dispatch<T: Copy, F: Fn(T) -> f32, const N: usize>(
         for px in 0..N {
             let (x0_raw, fx) = fast_floor_i32(u_coords[px] - bc);
             let x0 = (x0_raw.max(0) as usize).min(max_x_u);
-            let v00 = to_f32(unsafe { *row0.get_unchecked(x0) });
-            let v10 = to_f32(unsafe { *row0.get_unchecked(x0 + 1) });
-            let v01 = to_f32(unsafe { *row1.get_unchecked(x0) });
-            let v11 = to_f32(unsafe { *row1.get_unchecked(x0 + 1) });
+            // SAFETY: Both rows have at least two samples and x0 <= row_len - 2.
+            let [v00, v10, v01, v11] = unsafe {
+                [
+                    *row0.get_unchecked(x0),
+                    *row0.get_unchecked(x0 + 1),
+                    *row1.get_unchecked(x0),
+                    *row1.get_unchecked(x0 + 1),
+                ]
+            }
+            .map(&to_f32);
             let top = v00 + (v10 - v00) * fx;
             let bot = v01 + (v11 - v01) * fx;
             out_row[px] = top + (bot - top) * fy;
@@ -1109,6 +1124,7 @@ pub fn sample_cubic(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
     if let Some((base_ptr, stride)) = src.interior_4x4_f32(p.x, p.y) {
         let (wx, wy) = p.cubic_weights();
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: interior_4x4_f32 guarantees four readable samples per row and wx has four weights.
         unsafe {
             use std::arch::aarch64::*;
             let vwx = vld1q_f32(wx.as_ptr());
@@ -1124,6 +1140,7 @@ pub fn sample_cubic(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
             return src.scale_interpolated(vaddvq_f32(vmulq_f32(col, vwx)));
         }
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: interior_4x4_f32 guarantees four readable samples per row and wx has four weights.
         unsafe {
             use std::arch::x86_64::*;
             let vwx = _mm_loadu_ps(wx.as_ptr());
@@ -1148,6 +1165,7 @@ pub fn sample_cubic(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
             return src.scale_interpolated(_mm_cvtss_f32(_mm_add_ss(sums, shuf2)));
         }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        // SAFETY: interior_4x4_f32 guarantees four readable samples per row and wx has four weights.
         unsafe {
             use core::arch::wasm32::*;
             let vwx = v128_load(wx.as_ptr() as *const v128);
@@ -1175,6 +1193,7 @@ pub fn sample_cubic(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
             target_arch = "x86_64",
             all(target_arch = "wasm32", target_feature = "simd128")
         )))]
+        // SAFETY: interior_4x4_f32 guarantees four readable samples per row and wx has four weights.
         unsafe {
             let mut acc = 0.0f32;
             for j in 0..4 {

@@ -1968,3 +1968,20 @@ async fn speculative_budget_bounds_suffix_reads_and_releases_credit() {
     );
     assert!(reserve(SPECULATIVE_INFLIGHT_BUDGET).is_some());
 }
+
+#[tokio::test]
+async fn external_suffix_uses_absolute_uri_and_supports_size_probes() {
+    let store = MemoryByteStore::new();
+    let uri = "https://data.example/shard";
+    store.insert(uri, b"external".to_vec());
+    store.insert(format!("mem://repo/{uri}"), b"wrong".to_vec());
+    let adapter =
+        ByteStoreZarrAdapter::from_url("mem://repo", store, Arc::new(ZarrCaches::default()))
+            .unwrap();
+    for (n, expected) in [(0, ""), (3, "nal"), (30, "external")] {
+        assert_eq!(
+            adapter.get_external_suffix_with_size(uri, n).await.unwrap(),
+            Some((expected.as_bytes().to_vec(), 8))
+        );
+    }
+}

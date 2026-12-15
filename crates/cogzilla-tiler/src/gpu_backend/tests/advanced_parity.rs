@@ -742,6 +742,7 @@ async fn commit4_zarr_temporal_streaming_gpu_vs_cpu_parity() {
         attributes: Default::default(),
         unreadable: None,
         cf_unsigned: false,
+        stage_plan: None,
     };
     let dims = cogzilla_zarr::arrange_dims(&meta).unwrap();
     let raw_coords: Vec<(usize, f64)> = (0..t_len).map(|i| (i, (t_len - 1 - i) as f64)).collect();
