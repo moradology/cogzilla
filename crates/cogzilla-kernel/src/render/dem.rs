@@ -377,6 +377,7 @@ pub fn render_terrain_tile<const N: usize>(
     resample: ResampleMode,
     format: OutputFormat,
 ) -> Bytes {
+    debug_assert_eq!(src.origin(), plan.origin());
     let missing = terrain_missing_rgba(algorithm);
     if src.all_nodata() {
         return empty_terrain_tile_bytes(N as u32, missing, format);
@@ -2360,6 +2361,7 @@ pub fn render_dem_algorithm<const N: usize>(
     pixel_size: f32,
     style: &SingleBandStyle,
 ) -> Bytes {
+    debug_assert_eq!(src.origin(), plan.origin());
     if src.all_nodata() {
         let bands = if matches!(alg, DemAlgorithm::ShadedRelief { .. }) {
             3

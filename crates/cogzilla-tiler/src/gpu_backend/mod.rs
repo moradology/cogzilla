@@ -826,6 +826,10 @@ fn encode_indexed_u8_png(idx_bytes: &[u8], width: u32, height: u32, rgb: &[[u8; 
     encode_indexed_png(width, height, &plte, Some(&trns), &filtered)
 }
 
+fn local_base(base: u32, org: i32) -> f32 {
+    (i64::from(base) - i64::from(org)) as f32
+}
+
 fn to_owned_plan(coords: BboxCoordSource<'_>, bc: f32, br: f32) -> OwnedCoordPlan {
     match coords {
         BboxCoordSource::Separable { u, v } => OwnedCoordPlan::Separable1D {
@@ -1269,7 +1273,10 @@ impl GpuBackend {
             self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
         }
-        if let Some((slice, base_col, base_row, stride)) = src.single_block_flat() {
+        if let Some((slice, _, _, stride)) = src.single_block_flat() {
+            // Cached slab geometry is absolute, independent of the requesting plan.
+            let base_col = src.tx0().checked_mul(src.tile_w())?;
+            let base_row = src.ty0().checked_mul(src.tile_h())?;
             let blk = src.blocks().first().and_then(|b| *b)?;
             let max_w = (src.ifd_w().max(0) as u32).saturating_sub(base_col);
             let max_h = (src.ifd_h().max(0) as u32).saturating_sub(base_row);

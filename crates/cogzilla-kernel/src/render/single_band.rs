@@ -16,9 +16,9 @@ use crate::source::{BandSource, sample_at, transform_wide};
 use super::{
     AxisTapTable, OutputFormat, ResampleMode, SCRATCH, SeparableTables, SingleBandStyle,
     SingleBlockRef, build_plte_nodata, build_plte_opaque, coord_plan_scale, empty_tile_bytes,
-    encode_rgba_or_rgb_tail_wh, fast_floor_i32, for_each_pixel_in_row, nearest_block_index,
-    nearest_index, plan_separable_conv_scale, render_eval_fn, render_plane_single,
-    sample_bilinear_outlined, sample_cubic, sample_general_unwidened, sample_val, widened_plane,
+    encode_rgba_or_rgb_tail_wh, for_each_pixel_in_row, nearest_block_index,
+    plan_separable_conv_scale, render_eval_fn, render_plane_single, sample_bilinear_outlined,
+    sample_cubic, sample_general_unwidened, sample_val, widened_plane,
     widened_plane_separable_into_with_tables,
 };
 
@@ -104,7 +104,7 @@ impl<const N: usize> SeparableNearestPlan<N> {
             let (gx, lx) = if !CLEAN && !u[px].is_finite() {
                 (u32::MAX, 0)
             } else {
-                let x = nearest_index(u[px]);
+                let x = src.nearest_x(u[px]);
                 if !CLEAN && (x < 0 || x >= ifd_w) {
                     (u32::MAX, 0)
                 } else {
@@ -143,7 +143,7 @@ impl<const N: usize> SeparableNearestPlan<N> {
             out.fill(f32::NAN);
             return;
         }
-        let y = nearest_index(vy);
+        let y = src.nearest_y(vy);
         if !CLEAN && (y < 0 || y >= src.ifd_h()) {
             out.fill(f32::NAN);
             return;
@@ -351,7 +351,7 @@ impl<const N: usize> SeparableBilinearPlan<N> {
             let (gx, lx, fx) = if !u[px].is_finite() {
                 (u32::MAX, 0, 0.0)
             } else {
-                let (x0, fx) = fast_floor_i32(u[px]);
+                let (x0, fx) = src.floor_x(u[px]);
                 if x0 < 0 || x0.saturating_add(1) >= ifd_w {
                     (u32::MAX, 0, fx)
                 } else {
@@ -397,11 +397,11 @@ impl<const N: usize> SeparableBilinearPlan<N> {
         vy: f32,
         out: &mut [f32; N],
     ) {
-        if !CLEAN && !BandSource::axis_contains_sample(vy, src.ifd_h()) {
+        if !CLEAN && !src.contains_y(vy) {
             out.fill(f32::NAN);
             return;
         }
-        let (y0, fy) = fast_floor_i32(vy);
+        let (y0, fy) = src.floor_y(vy);
         let tile_h = src.tile_h();
         let shift_y = tile_h.is_power_of_two().then(|| tile_h.trailing_zeros());
         let mask_y = tile_h.wrapping_sub(1);
@@ -1245,6 +1245,7 @@ pub fn sample_single_band_into<const N: usize>(
     resample: ResampleMode,
     dst: &mut [f32],
 ) {
+    debug_assert_eq!(src.origin(), plan.origin());
     let len = N * N;
     assert!(
         dst.len() >= len,
@@ -1296,8 +1297,8 @@ pub fn sample_single_band_into<const N: usize>(
         (mode, _) if plan_separable_conv_scale(plan, mode).is_some() => {
             let (sx, sy) = coord_plan_scale(plan);
             if let CoordPlan::Separable1D { u, v, .. } = plan {
-                let cols = AxisTapTable::build(mode, &u[..], sx, src.ifd_w());
-                let rows = AxisTapTable::build(mode, &v[..], sy, src.ifd_h());
+                let cols = AxisTapTable::build(mode, &u[..], sx, src.ifd_w(), src.origin().col);
+                let rows = AxisTapTable::build(mode, &v[..], sy, src.ifd_h(), src.origin().row);
                 widened_plane_separable_into_with_tables(
                     &u[..],
                     &v[..],
@@ -1357,6 +1358,7 @@ pub fn sample_bands_into<const N: usize>(
     resample: ResampleMode,
     dst: &mut [f32],
 ) {
+    debug_assert!(srcs.iter().all(|src| src.origin() == plan.origin()));
     let npix = N * N;
     let needed = srcs.len() * npix;
     assert!(
@@ -1424,13 +1426,13 @@ fn sample_rgb_bands_bilinear_separable<const N: usize, const CLEAN: bool>(
         let rr_row = &mut dst_r[py * N..(py + 1) * N];
         let rg_row = &mut dst_g[py * N..(py + 1) * N];
         let rb_row = &mut dst_b[py * N..(py + 1) * N];
-        if !CLEAN && !BandSource::axis_contains_sample(vy, srcs[0].ifd_h()) {
+        if !CLEAN && !srcs[0].contains_y(vy) {
             rr_row.fill(f32::NAN);
             rg_row.fill(f32::NAN);
             rb_row.fill(f32::NAN);
             continue;
         }
-        let (y0, fy) = fast_floor_i32(vy);
+        let (y0, fy) = srcs[0].floor_y(vy);
         let interior_y = if y0 >= 0 && y0.saturating_add(1) < srcs[0].ifd_h() {
             let (ty, ly) = div_mod(y0 as u32, tile_h, shift_y, mask_y);
             let gy = ty.wrapping_sub(srcs[0].ty0());
@@ -1579,6 +1581,7 @@ pub fn render_single_band<const N: usize>(
     src: &BandSource<'_>,
     style: &SingleBandStyle,
 ) -> Bytes {
+    debug_assert_eq!(src.origin(), plan.origin());
     if src.all_nodata() {
         return empty_tile_bytes(N as u32, style.format, 1);
     }
@@ -1602,8 +1605,8 @@ pub fn render_single_band<const N: usize>(
         (mode, _) if plan_separable_conv_scale(plan, mode).is_some() => {
             let (sx, sy) = coord_plan_scale(plan);
             if let CoordPlan::Separable1D { u, v, .. } = plan {
-                let cols = AxisTapTable::build(mode, &u[..], sx, src.ifd_w());
-                let rows = AxisTapTable::build(mode, &v[..], sy, src.ifd_h());
+                let cols = AxisTapTable::build(mode, &u[..], sx, src.ifd_w(), src.origin().col);
+                let rows = AxisTapTable::build(mode, &v[..], sy, src.ifd_h(), src.origin().row);
                 SINGLE_PLANE_SCRATCH.with(|cell| {
                     let mut plane = cell.borrow_mut();
                     let len = N * N;

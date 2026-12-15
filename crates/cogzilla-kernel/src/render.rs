@@ -603,7 +603,7 @@ thread_local! {
 #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
 unsafe fn bilinear_row_flat_simd<const N: usize>(
     u_coords: &[f32; N],
-    base_col: u32,
+    base_col: i32,
     row0_ptr: *const f32,
     row1_ptr: *const f32,
     max_x: i32,
@@ -651,7 +651,7 @@ unsafe fn bilinear_row_flat_simd<const N: usize>(
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn bilinear_row_flat_dispatch<const N: usize>(
     u_coords: &[f32; N],
-    base_col: u32,
+    base_col: i32,
     row0: &[f32],
     row1: &[f32],
     fy: f32,
@@ -736,7 +736,7 @@ fn bilinear_row_flat_dispatch<const N: usize>(
 #[cfg_attr(not(target_arch = "x86_64"), inline)]
 unsafe fn bilinear_row_typed_simd<T: Copy, F: Fn(T) -> f32, const N: usize>(
     u_coords: &[f32; N],
-    base_col: u32,
+    base_col: i32,
     row0_ptr: *const T,
     row1_ptr: *const T,
     max_x: i32,
@@ -797,7 +797,7 @@ unsafe fn bilinear_row_typed_simd<T: Copy, F: Fn(T) -> f32, const N: usize>(
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn bilinear_row_typed_dispatch<T: Copy, F: Fn(T) -> f32, const N: usize>(
     u_coords: &[f32; N],
-    base_col: u32,
+    base_col: i32,
     row0: &[T],
     row1: &[T],
     fy: f32,
@@ -872,9 +872,9 @@ fn bilinear_row_typed_dispatch<T: Copy, F: Fn(T) -> f32, const N: usize>(
 /// Unified single-block typed view for clean (`no_nodata`, exact `f32` base, `w/h >= 2`) bands.
 #[derive(Clone, Copy)]
 enum SingleBlockRef<'a> {
-    F32(&'a [f32], u32, u32, usize),
-    U16(&'a [u16], u32, u32, usize),
-    U8(&'a [u8], u32, u32, usize),
+    F32(&'a [f32], i32, i32, usize),
+    U16(&'a [u16], i32, i32, usize),
+    U8(&'a [u8], i32, i32, usize),
 }
 
 impl<'a> SingleBlockRef<'a> {
@@ -892,14 +892,14 @@ impl<'a> SingleBlockRef<'a> {
     }
 
     #[inline(always)]
-    fn base_col(&self) -> u32 {
+    fn base_col(&self) -> i32 {
         match *self {
             Self::F32(_, bc, _, _) | Self::U16(_, bc, _, _) | Self::U8(_, bc, _, _) => bc,
         }
     }
 
     #[inline(always)]
-    fn base_row(&self) -> u32 {
+    fn base_row(&self) -> i32 {
         match *self {
             Self::F32(_, _, br, _) | Self::U16(_, _, br, _) | Self::U8(_, _, br, _) => br,
         }
@@ -990,7 +990,7 @@ impl<'a> SingleBlockRef<'a> {
 /// Branchless inline floor returning `(floor_i32, frac)` without calling libm `floorf` on
 /// baseline x86-64 SSE2 builds (where `f32::floor` emits a `floorf@PLT` call per pixel).
 #[inline(always)]
-fn fast_floor_i32(x: f32) -> (i32, f32) {
+pub(crate) fn fast_floor_i32(x: f32) -> (i32, f32) {
     #[cfg(any(
         target_arch = "aarch64",
         target_arch = "wasm32",
@@ -1025,11 +1025,20 @@ pub(crate) fn sample_bilinear_outlined<const CLEAN: bool>(
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn sample_bilinear<const CLEAN: bool>(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
-    if CLEAN || (src.scale_offset().is_some() && src.clean_interpolation() && u >= 0.0 && v >= 0.0)
+    if CLEAN
+        || (src.scale_offset().is_some() && src.clean_interpolation() && src.contains_sample(u, v))
     {
-        let (x, fx) = fast_floor_i32(u);
-        let (y, fy) = fast_floor_i32(v);
-        if CLEAN || (x < src.ifd_w().saturating_sub(1) && y < src.ifd_h().saturating_sub(1)) {
+        let ((x, fx), (y, fy)) = if CLEAN {
+            src.clean_floor(u, v)
+        } else {
+            (src.floor_x(u), src.floor_y(v))
+        };
+        if CLEAN
+            || (x >= 0
+                && y >= 0
+                && x < src.ifd_w().saturating_sub(1)
+                && y < src.ifd_h().saturating_sub(1))
+        {
             let (a, b, c, d) = src.raw_quad_inbounds(x as u32, y as u32);
             let raw = blend_clean_quad(a, b, c, d, fx, fy);
             if CLEAN || raw.is_finite() {
@@ -1091,26 +1100,19 @@ pub fn native_center_f32(px: usize, src: u32, dst: usize) -> f32 {
 }
 
 #[inline(always)]
-fn nearest_block_index(x: f32, origin: u32, max: i32) -> usize {
-    let idx = nearest_index(x);
-    if idx <= 0 {
-        0
-    } else {
-        (idx as u32).saturating_sub(origin).min(max.max(0) as u32) as usize
-    }
+fn nearest_block_index(x: f32, origin: i32, max: i32) -> usize {
+    nearest_index(x).saturating_sub(origin).clamp(0, max.max(0)) as usize
 }
 
 #[inline(always)]
 fn sample_nearest<const CLEAN: bool>(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
-    if !CLEAN && (!u.is_finite() || !v.is_finite()) {
-        return f32::NAN;
-    }
-    let x = nearest_index(u);
-    let y = nearest_index(v);
     if CLEAN {
-        src.sample_inbounds(x as u32, y as u32)
+        let (x, y) = src.clean_nearest(u, v);
+        src.sample_inbounds(x, y)
+    } else if u.is_finite() && v.is_finite() {
+        src.sample_checked(src.nearest_x(u), src.nearest_y(v))
     } else {
-        src.sample_checked(x, y)
+        f32::NAN
     }
 }
 
@@ -1311,8 +1313,12 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
     if mode.is_footprint() {
         return sample_footprint_exact_impl::<T>(
             src,
-            support::horizontal_footprint(src, u.to_f64(), scale_x),
-            support::footprint_axis(v.to_f64(), scale_y, src.ifd_h()),
+            support::horizontal_footprint(src, u.to_f64() + f64::from(T::origin(src).col), scale_x),
+            support::footprint_axis(
+                v.to_f64() + f64::from(T::origin(src).row),
+                scale_y,
+                src.ifd_h(),
+            ),
             mode,
         );
     }
@@ -1327,6 +1333,8 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
         ResampleMode::CubicSpline => {
             let (x0, fx) = u.floor_and_frac();
             let (y0, fy) = v.floor_and_frac();
+            let x0 = x0.saturating_add(T::origin(src).col);
+            let y0 = y0.saturating_add(T::origin(src).row);
             let wx = T::cubic_spline_weights(fx);
             let wy = T::cubic_spline_weights(fy);
             let w_lim = src.ifd_w();
@@ -1335,13 +1343,13 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
             let mut wsum = T::ZERO;
             let mut wtot = T::ZERO;
             for j in 0..4 {
-                let ry = y0 + (j as i32) - 1;
+                let ry = y0.saturating_add(j as i32 - 1);
                 let wyj = wy[j];
                 if ry < 0 || ry >= h_lim {
                     continue;
                 }
                 for i in 0..4 {
-                    let rx = x0 + (i as i32) - 1;
+                    let rx = x0.saturating_add(i as i32 - 1);
                     if !src.periodic_x() && (rx < 0 || rx >= w_lim) {
                         continue;
                     }
@@ -1363,6 +1371,8 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
         ResampleMode::Lanczos => {
             let (x0, fx) = u.floor_and_frac();
             let (y0, fy) = v.floor_and_frac();
+            let x0 = x0.saturating_add(T::origin(src).col);
+            let y0 = y0.saturating_add(T::origin(src).row);
             let (one, two, three) = (T::from_f64(1.0), T::from_f64(2.0), T::from_f64(3.0));
             let wx = [
                 T::lanczos3_weight(-two - fx),
@@ -1386,14 +1396,14 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
             let mut sum = T::ZERO;
             let mut wsum = T::ZERO;
             for j in 0..6 {
-                let ry = y0 + (j as i32) - 2;
+                let ry = y0.saturating_add(j as i32 - 2);
                 let wyj = wy[j];
                 for i in 0..6 {
                     let w = wx[i] * wyj;
                     if T::SKIP_ZERO_LANCZOS_WEIGHT && w == T::ZERO {
                         continue;
                     }
-                    let s = T::sample_checked(src, x0 + (i as i32) - 2, ry);
+                    let s = T::sample_checked(src, x0.saturating_add(i as i32 - 2), ry);
                     if !s.is_nan() {
                         sum += s * w;
                         wsum += w;
@@ -1409,23 +1419,25 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
         ResampleMode::Gauss => {
             let w_lim = src.ifd_w();
             let h_lim = src.ifd_h();
-            let cx = u.to_f64().round() as i32;
-            let cy = v.to_f64().round() as i32;
+            let abs_x = u.to_f64() + f64::from(T::origin(src).col);
+            let cx = abs_x.round() as i32;
+            let abs_y = v.to_f64() + f64::from(T::origin(src).row);
+            let cy = abs_y.round() as i32;
             let mut sum = T::ZERO;
             let mut wsum = T::ZERO;
             let mut wtot = T::ZERO;
             for dy in -1..=1 {
-                let ry = cy + dy;
+                let ry = cy.saturating_add(dy);
                 if ry < 0 || ry >= h_lim {
                     continue;
                 }
-                let ydiff = T::from_f64(ry as f64) - v;
+                let ydiff = T::from_f64(f64::from(ry) - abs_y);
                 for dx in -1..=1 {
-                    let rx = cx + dx;
+                    let rx = cx.saturating_add(dx);
                     if !src.periodic_x() && (rx < 0 || rx >= w_lim) {
                         continue;
                     }
-                    let xdiff = T::from_f64(rx as f64) - u;
+                    let xdiff = T::from_f64(f64::from(rx) - abs_x);
                     let w = (T::GAUSS_NEG_COEFF * (xdiff * xdiff + ydiff * ydiff)).exp();
                     wtot += w;
                     let s = T::sample_checked(src, rx, ry);
@@ -1481,6 +1493,7 @@ trait ResampleFloat:
     const POINT_WEIGHT_EPS: Self;
     const SKIP_ZERO_LANCZOS_WEIGHT: bool;
 
+    fn origin(src: &BandSource<'_>) -> cogzilla_proj::PlanOrigin;
     fn sample_checked(src: &BandSource<'_>, ix: i32, iy: i32) -> Self;
     fn contains_sample(src: &BandSource<'_>, u: Self, v: Self) -> bool;
     fn is_nan(self) -> bool;
@@ -1508,6 +1521,9 @@ trait ResampleFloat:
 }
 
 impl ResampleFloat for f32 {
+    fn origin(src: &BandSource<'_>) -> cogzilla_proj::PlanOrigin {
+        src.origin()
+    }
     type Bits = u32;
     const ZERO: Self = 0.0;
     const ZERO_BITS: Self::Bits = 0;
@@ -1619,6 +1635,9 @@ impl ResampleFloat for f32 {
 }
 
 impl ResampleFloat for f64 {
+    fn origin(_: &BandSource<'_>) -> cogzilla_proj::PlanOrigin {
+        Default::default()
+    }
     type Bits = u64;
     const ZERO: Self = 0.0;
     const ZERO_BITS: Self::Bits = 0;
@@ -2008,7 +2027,11 @@ fn clean_sampler<const N: usize>(
         // here, then check the unmodified window against each actual source.
         plan.in_bounds_window(filter, i32::MAX as u32, i32::MAX as u32)
     });
-    move |src| window.is_some_and(|(c0, c1, r0, r1)| src.is_clean_inbounds(c0, c1, r0, r1))
+    let origin = plan.origin();
+    move |src| {
+        src.origin() == origin
+            && window.is_some_and(|(c0, c1, r0, r1)| src.is_clean_inbounds(c0, c1, r0, r1))
+    }
 }
 
 /// Estimate source-pixel footprint `(scale_x, scale_y)` per output pixel from a `CoordPlan`.

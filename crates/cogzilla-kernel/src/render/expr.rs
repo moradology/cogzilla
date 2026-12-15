@@ -254,6 +254,7 @@ pub fn render_bandmath1<const N: usize>(
     expr: SpectralExpr,
     style: &SingleBandStyle,
 ) -> Bytes {
+    debug_assert_eq!(src.origin(), plan.origin());
     render_nband_eval(plan, [src], style, |[a]| expr.eval1(a))
 }
 
@@ -263,6 +264,7 @@ pub fn render_sar_rgb<const N: usize>(
     srcs: &[BandSource<'_>; 2],
     style: &RgbStyle,
 ) -> Bytes {
+    debug_assert!(srcs.iter().all(|src| src.origin() == plan.origin()));
     if srcs[0].all_nodata() || srcs[1].all_nodata() {
         return empty_tile_bytes(N as u32, style.format, 3);
     }
@@ -354,6 +356,7 @@ pub fn render_bandmath2<const N: usize>(
     expr: SpectralExpr,
     style: &SingleBandStyle,
 ) -> Bytes {
+    debug_assert!(srcs.iter().all(|src| src.origin() == plan.origin()));
     render_nband_eval(plan, [&srcs[0], &srcs[1]], style, |[a, b]| expr.eval2(a, b))
 }
 
@@ -364,6 +367,7 @@ pub fn render_bandmath3<const N: usize>(
     expr: SpectralExpr,
     style: &SingleBandStyle,
 ) -> Bytes {
+    debug_assert!(srcs.iter().all(|src| src.origin() == plan.origin()));
     render_nband_eval(plan, [&srcs[0], &srcs[1], &srcs[2]], style, |[a, b, c]| {
         expr.eval3(a, b, c)
     })
@@ -376,6 +380,7 @@ pub fn render_bandmath4<const N: usize>(
     expr: SpectralExpr,
     style: &SingleBandStyle,
 ) -> Bytes {
+    debug_assert!(srcs.iter().all(|src| src.origin() == plan.origin()));
     render_nband_eval(
         plan,
         [&srcs[0], &srcs[1], &srcs[2], &srcs[3]],
@@ -391,6 +396,7 @@ pub fn render_bandmath<const N: usize>(
     expr: SpectralExpr,
     style: &SingleBandStyle,
 ) -> Bytes {
+    debug_assert!(srcs.iter().all(|src| src.origin() == plan.origin()));
     match expr.required_bands() {
         1 => render_bandmath1(plan, &srcs[0], expr, style),
         2 => render_nband_eval(plan, [&srcs[0], &srcs[1]], style, |[a, b]| expr.eval2(a, b)),
@@ -419,6 +425,7 @@ pub fn render_expr_vm<const N: usize>(
     style: &SingleBandStyle,
     ifd_dims: (u32, u32),
 ) -> Bytes {
+    debug_assert!(srcs.iter().all(|src| src.origin() == plan.origin()));
     if !srcs.is_empty() && prog.nan_strict() && srcs.iter().any(|s| s.all_nodata()) {
         return empty_tile_bytes(N as u32, style.format, 1);
     }
@@ -440,6 +447,16 @@ fn centres_inside<const N: usize>(plan: &CoordPlan<N>, (w, h): (u32, u32)) -> bo
         && plan
             .in_bounds_window(cogzilla_proj::FilterFootprint::Nearest, w, h)
             .is_some()
+}
+
+#[cfg(feature = "expr-vm")]
+fn sample_extent(
+    origin: cogzilla_proj::PlanOrigin,
+    (w, h): (u32, u32),
+) -> impl Fn(f32, f32) -> bool {
+    let [left, right] = BandSource::limits(w as i32, origin.col);
+    let [top, bottom] = BandSource::limits(h as i32, origin.row);
+    move |u, v| u >= left && u <= right && v >= top && v <= bottom
 }
 
 #[cfg(feature = "expr-vm")]
@@ -588,13 +605,14 @@ fn render_expr_vm_rows<const N: usize>(
 
     let mut band_rows = vec![[f32::NAN; N]; slots];
     let mut expr_scratch = RowScratch::<N>::new();
+    let contains = sample_extent(plan.origin(), ifd_dims);
     let inside = centres_inside(plan, ifd_dims);
     render_single_from_rows::<N, false>(style, |py, out_row| {
         sample_row(py, &mut band_rows);
         prog.eval_row::<N>(&band_rows, &mut expr_scratch, out_row);
         if !inside {
             for_each_pixel_in_row(plan, py, |px, u, v| {
-                if !BandSource::dims_contain_sample(ifd_dims.0 as i32, ifd_dims.1 as i32, u, v) {
+                if !contains(u, v) {
                     out_row[px] = f32::NAN;
                 }
             });
@@ -648,10 +666,11 @@ fn render_expr_vm_halo<const N: usize>(
     }
 
     if !centres_inside(plan, ifd_dims) {
+        let contains = sample_extent(plan.origin(), ifd_dims);
         for py in 0..N {
             let row_off = py * N;
             for_each_pixel_in_row(plan, py, |px, u, v| {
-                if !BandSource::dims_contain_sample(ifd_dims.0 as i32, ifd_dims.1 as i32, u, v) {
+                if !contains(u, v) {
                     out_plane[row_off + px] = f32::NAN;
                 }
             });

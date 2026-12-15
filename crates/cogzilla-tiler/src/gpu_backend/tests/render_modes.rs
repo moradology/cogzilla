@@ -618,10 +618,25 @@ fn batched_single_band_tiles_match_single_render() {
             );
         }
     }
-    let uvs: Vec<(&[f32], &[f32])> = u_vecs
+    let local: Vec<_> = u_vecs
         .iter()
-        .zip(v_vecs.iter())
-        .map(|(u, v)| (u.as_slice(), v.as_slice()))
+        .zip(&v_vecs)
+        .enumerate()
+        .map(|(i, (u, v))| {
+            let origin = cogzilla_proj::PlanOrigin {
+                col: (i % 4) as i32 * 116,
+                row: (i / 4) as i32 * 116,
+            };
+            (
+                u.iter().map(|x| x - origin.col as f32).collect::<Vec<_>>(),
+                v.iter().map(|y| y - origin.row as f32).collect::<Vec<_>>(),
+                origin,
+            )
+        })
+        .collect();
+    let uvs: Vec<_> = local
+        .iter()
+        .map(|(u, v, o)| (u.as_slice(), v.as_slice(), *o))
         .collect();
 
     let style = SingleBandStyle {
@@ -1425,7 +1440,10 @@ async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
                     band0: 0,
                 },
                 N,
-                &[(&u0, &v0), (&u1, &v1)],
+                &[
+                    (&u0, &v0, Default::default()),
+                    (&u1, &v1, Default::default()),
+                ],
                 s0,
                 &batch_style,
             )
@@ -1473,6 +1491,7 @@ async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
 
         // 2. tile.rs `try_render_rgb` (plain RGB CoordPlan path) at scale=2.0
         let plan = cogzilla_proj::CoordPlan::<N>::Separable1D {
+            origin: Default::default(),
             u: Box::new(std::array::from_fn(|i| u0[i])),
             v: Box::new(std::array::from_fn(|i| v0[i])),
             src_min_col: 0,
@@ -1627,7 +1646,10 @@ async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
                 band0: 0,
             },
             32,
-            &[(&u_over, &v_over), (&u_over, &v_over)],
+            &[
+                (&u_over, &v_over, Default::default()),
+                (&u_over, &v_over, Default::default())
+            ],
             s0,
             &over_style,
         )

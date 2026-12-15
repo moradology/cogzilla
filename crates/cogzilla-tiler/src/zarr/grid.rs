@@ -490,13 +490,14 @@ pub(super) fn fill_adaptive_uv_grid(
     };
 
     let cfg = AdaptiveGridConfig {
+        origin: Default::default(),
         grid_w,
         grid_h,
         halo,
         out_w: out_w as usize,
         out_h: out_h as usize,
-        src_w: geo.width as f32,
-        src_h: geo.height as f32,
+        src_w: geo.width as f64,
+        src_h: geo.height as f64,
         check_subcell: false,
         jump_guard: true,
     };

@@ -398,6 +398,13 @@ pub fn resolve_pmtiles_tile_size(
 
 pub use crate::geo::web_mercator_buffered_3857_bbox;
 
+fn pmtiles_origin(ox: u32, oy: u32) -> cogzilla_proj::PlanOrigin {
+    cogzilla_proj::PlanOrigin {
+        col: i32::try_from(ox).unwrap_or(i32::MAX),
+        row: i32::try_from(oy).unwrap_or(i32::MAX),
+    }
+}
+
 pub fn build_pmtiles_coord_plan<const N: usize>(
     tile_px: u32,
     tile_size: u32,
@@ -411,28 +418,28 @@ pub fn build_pmtiles_coord_plan<const N: usize>(
     let mut v = Box::new([0.0f32; N]);
     let step = (tile_px as f64) / (tile_size.max(1) as f64);
     let buf = buffer as f64;
-    let ox_f = ox as f64;
-    let oy_f = oy as f64;
+    let origin = pmtiles_origin(ox, oy);
     for i in 0..N {
         let off = (i as f64 - buf + 0.5) * step - 0.5;
-        u[i] = (ox_f + off) as f32;
-        v[i] = (oy_f + off) as f32;
+        u[i] = off as f32;
+        v[i] = off as f32;
     }
-    let ifd_w = (grid_w * tile_px) as i32;
-    let ifd_h = (grid_h * tile_px) as i32;
-    let min_u = u[0].min(u[N - 1]);
-    let max_u = u[0].max(u[N - 1]);
-    let min_v = v[0].min(v[N - 1]);
-    let max_v = v[0].max(v[N - 1]);
-    let src_min_col = (min_u.floor() as i32).max(0);
-    let src_max_col = (max_u.ceil() as i32).min(ifd_w - 1);
-    let src_min_row = (min_v.floor() as i32).max(0);
-    let src_max_row = (max_v.ceil() as i32).min(ifd_h - 1);
-    let all_in_bounds = min_u >= 0.0
-        && max_u <= (ifd_w as f32 - 1.0)
-        && min_v >= 0.0
-        && max_v <= (ifd_h as f32 - 1.0);
+    let bounds = |base: i32, tiles: u32| {
+        let last =
+            (i64::from(tiles).saturating_mul(i64::from(tile_px)) - 1).min(i64::from(i32::MAX));
+        let lo = i64::from(base).saturating_add(u[0].floor() as i64);
+        let hi = i64::from(base).saturating_add(u[N - 1].ceil() as i64);
+        (
+            lo.clamp(0, i64::from(i32::MAX)) as i32,
+            hi.clamp(i64::from(i32::MIN), last) as i32,
+            lo >= 0 && hi <= last,
+        )
+    };
+    let (src_min_col, src_max_col, in_x) = bounds(origin.col, grid_w);
+    let (src_min_row, src_max_row, in_y) = bounds(origin.row, grid_h);
+    let all_in_bounds = in_x && in_y;
     CoordPlan::Separable1D {
+        origin,
         u,
         v,
         src_min_col,

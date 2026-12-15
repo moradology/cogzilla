@@ -180,7 +180,8 @@ async fn render_zarr_tile_fast_256_with_ctx<Z: ZarrStore>(
         opts.unscale,
         opts.nodata,
         selection,
-    );
+    )
+    .with_origin(plan.origin());
     let lon_wrap_shift = geo.lon_0_360;
     let cache_key = ctx.gpu.and_then(|_| {
         make_zarr_slab_key(

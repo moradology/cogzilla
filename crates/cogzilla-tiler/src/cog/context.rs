@@ -475,6 +475,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             grid_h,
             &block_refs,
         )
+        .with_origin(plan.origin())
         .with_scale_offset(255.0 / full_opaque, 0.0);
         if !cogzilla_kernel::has_intermediate_alpha(&alpha_src, full_opaque) {
             return Ok(AlphaTileSample::NoIntermediateAlpha);
@@ -534,6 +535,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 format: (u8, Option<u32>),
             }
             struct BatchItem {
+                origin: cogzilla_proj::PlanOrigin,
                 req_idx: usize,
                 u: Vec<f32>,
                 v: Vec<f32>,
@@ -551,6 +553,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     Some((
                         range,
                         BatchItem {
+                            origin: plan.origin(),
                             req_idx,
                             u: u.to_vec(),
                             v: v.to_vec(),
@@ -700,9 +703,9 @@ impl<S: CogBlockStore> TilerContext<S> {
                     key.grid_h,
                     &block_refs,
                 );
-                let uvs: Vec<(&[f32], &[f32])> = items
+                let uvs: Vec<_> = items
                     .iter()
-                    .map(|it| (it.u.as_slice(), it.v.as_slice()))
+                    .map(|it| (it.u.as_slice(), it.v.as_slice(), it.origin))
                     .collect();
                 if let Some(batch_out) = gpu.try_render_single_band_batch(
                     crate::gpu_types::CogBandSourceId {

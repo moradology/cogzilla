@@ -132,7 +132,7 @@ fn band_source_scale_offset_applies_consistently_and_disables_raw_fastpaths() {
 }
 
 #[test]
-fn single_block_fast_paths_reject_f32_inexact_base_coords() {
+fn single_block_fast_paths_require_small_local_bases() {
     // Allocate enough strided storage for a 2x2 edge block with tile_w up to 256.
     let mut slab = AlignedF32Slab::new_uninit(256 * 2);
     slab.as_mut_slice().fill(1.0);
@@ -152,9 +152,15 @@ fn single_block_fast_paths_reject_f32_inexact_base_coords() {
     let src_inexact = BandSource::new(70_000_000, 255, 255, 255, 263_173, 0, 1, 1, &blocks);
     assert!(src_inexact.single_block_flat().is_none());
 
-    // Power-of-two aligned base_col (262_144 * 256 = 67_108_864 = 2^26) IS exact in f32.
+    let local = src_inexact.with_origin(cogzilla_proj::PlanOrigin {
+        col: 263_173 * 255 + 1,
+        row: 1,
+    });
+    let (_, x, y, _) = local.single_block_flat().unwrap();
+    assert_eq!((x, y), (-1, -1));
+    // Even a representable base can have unrepresentable neighbours.
     let src_exact = BandSource::new(70_000_000, 256, 256, 256, 262_144, 0, 1, 1, &blocks);
-    assert!(src_exact.single_block_flat().is_some());
+    assert!(src_exact.single_block_flat().is_none());
 }
 
 #[test]
@@ -997,5 +1003,25 @@ fn integer_nodata_is_compared_before_f64_rounding() {
         assert_eq!(src.sample_f64_checked(1, 0), base as f64);
         assert!(src.sample_complex_inbounds(0, 0).0.is_nan());
         assert_eq!(src.sample_complex_inbounds(1, 0), (base as f32, 0.));
+    }
+}
+
+#[test]
+fn local_half_pixel_bounds_round_inward_at_large_offsets() {
+    let blocks = [];
+    let src = BandSource::new(1 << 26, 256, 256, 256, 0, 0, 0, 0, &blocks);
+    for col in [0, 1, 50_331_651, (1 << 26) - 1] {
+        let src = src.with_origin(cogzilla_proj::PlanOrigin { col, row: 128 });
+        for edge in [-0.5, 67_108_863.5] {
+            let c = (edge - f64::from(col)) as f32;
+            for local in [c.next_down(), c, c.next_up()] {
+                assert_eq!(
+                    src.contains_sample(local, -128.5),
+                    src.contains_sample_f64(f64::from(local) + f64::from(col), -0.5)
+                );
+            }
+        }
+        assert!(!src.contains_sample(f32::NAN, 0.0));
+        assert_eq!(src.floor_x(f32::INFINITY).0, i32::MAX);
     }
 }

@@ -51,11 +51,11 @@ fn last_row_and_column_intersection_and_bounds_for_every_extent() {
         assert_eq!((u1, v1), eval_grid_uv(&u, &v, n - 1, n - 1, n, n));
         assert!((u1 + 0.25).abs() < 1e-5 && (v1 + 0.25).abs() < 1e-5);
         assert!(
-            grid_touches_raster(&u, &v, n, n, 0.5, 0.5),
+            grid_touches_raster(&u, &v, n, n, [-0.5, 0.5], [-0.5, 0.5]),
             "corner missed at {n}"
         );
         assert!(
-            !grid_touches_raster(&u.map(|x| x - 0.5), &v, n, n, 0.5, 0.5),
+            !grid_touches_raster(&u.map(|x| x - 0.5), &v, n, n, [-0.5, 0.5], [-0.5, 0.5]),
             "unused knot counted at {n}"
         );
     }
