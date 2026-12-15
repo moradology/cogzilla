@@ -227,3 +227,5 @@ pub use source::{
 
 #[cfg(test)]
 mod standard_traits_tests;
+#[cfg(test)]
+mod wasm32_boundary_tests;
