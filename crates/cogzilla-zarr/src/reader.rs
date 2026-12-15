@@ -2793,7 +2793,7 @@ async fn fetch_nd_chunk_raw(
     Ok(Some((raw, full_key)))
 }
 
-fn decode_nd_chunk_raw(
+pub(crate) fn decode_nd_chunk_raw(
     meta: &ArrayMeta,
     sharding: Option<&ShardingConfig>,
     raw: &[u8],
