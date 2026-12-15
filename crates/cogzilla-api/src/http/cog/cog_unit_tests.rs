@@ -1130,7 +1130,7 @@ async fn projected_statistics_sample_requested_grid() {
         "geometry":{"type":"Polygon","coordinates":[[[x,y],[u,y],[u,v],[x,v],[x,y]]]}
     })
     .to_string();
-    // At height 32 the rectangle spans 8 Mercator columns, versus 11 in degrees.
+    // At height 32 the rectangle spans 9 Mercator columns (ceil of 8.31), versus 11 in degrees.
     let uri = format!(
         "/zarr/statistics?url={}&variable=v&coord_crs=EPSG:3857&dst_crs=EPSG:3857&height=32&area_weighted=false",
         tmp.path().display()
@@ -1144,7 +1144,7 @@ async fn projected_statistics_sample_requested_grid() {
         .values()
         .next()
         .unwrap();
-    assert_eq!(band["count"].as_f64(), Some(256.), "{doc}");
+    assert_eq!(band["count"].as_f64(), Some(288.), "{doc}");
     for route in [
         format!("stac/statistics?url={}&assets=data", item.url()),
         format!("mosaicjson/statistics?url={}", mosaic.url()),
@@ -1182,7 +1182,7 @@ async fn cog_dem_statistics_size_grid_in_destination_crs() {
     let body = br#"{"type":"Polygon","coordinates":[[[-105,37],[-103,37],[-103,42.9],[-105,42.9],[-105,37]]]}"#;
     for (epsg, dims, count) in [
         (4326, "max_size=32", 352.),
-        (3857, "max_size=32", 256.),
+        (3857, "max_size=32", 288.),
         (3857, "width=10&height=20", 200.),
     ] {
         let uri = format!(
