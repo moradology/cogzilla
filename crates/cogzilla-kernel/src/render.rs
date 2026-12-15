@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use cogzilla_proj::{CoordPlan, GRID_DIM};
+use cogzilla_proj::{CoordPlan, FilterFootprint};
 pub use cogzilla_raster::coord_scale::{
     exact_coord_scale, grid_coord_scale, separable_coord_scale,
 };
@@ -1938,12 +1938,42 @@ fn sample_footprint_exact_impl<T: ResampleFloat>(
     }
 }
 
+/// Derive the actual fixed tap range once, then check it against each band's
+/// dimensions and loaded blocks. Public plan hints can opt out, never opt in.
+/// Widened convolution has its own tap-table checks.
+fn clean_sampler<const N: usize>(
+    plan: &CoordPlan<N>,
+    mode: ResampleMode,
+) -> impl Fn(&BandSource<'_>) -> bool {
+    let filter = match mode {
+        ResampleMode::Nearest => Some(FilterFootprint::Nearest),
+        ResampleMode::Bilinear => Some(FilterFootprint::Bilinear),
+        ResampleMode::Cubic | ResampleMode::CubicSpline => Some(FilterFootprint::Cubic),
+        ResampleMode::Lanczos => Some(FilterFootprint::Lanczos),
+        _ => None,
+    };
+    let window = filter.and_then(|filter| {
+        if (!matches!(plan, CoordPlan::Grid2D(_)) && !plan.all_in_bounds())
+            || plan_widened_scale(plan, mode).is_some()
+        {
+            return None;
+        }
+        // The bands can have different dimensions. Require representable taps
+        // here, then check the unmodified window against each actual source.
+        plan.in_bounds_window(filter, i32::MAX as u32, i32::MAX as u32)
+    });
+    move |src| window.is_some_and(|(c0, c1, r0, r1)| src.is_clean_inbounds(c0, c1, r0, r1))
+}
+
 /// Estimate source-pixel footprint `(scale_x, scale_y)` per output pixel from a `CoordPlan`.
 #[inline]
 pub fn coord_plan_scale<const N: usize>(plan: &CoordPlan<N>) -> (f32, f32) {
     match plan {
         CoordPlan::Separable1D { u, v, .. } => separable_coord_scale(&u[..], &v[..]),
-        CoordPlan::Grid2D { grid_u, grid_v, .. } => grid_coord_scale(grid_u, grid_v, N, N),
+        CoordPlan::Grid2D(grid) => {
+            let (u, v) = grid.knots();
+            grid_coord_scale(u, v, N, N)
+        }
         CoordPlan::Exact2D { u, v, .. } => exact_coord_scale(&u[..], &v[..], N, N),
     }
 }
@@ -1979,31 +2009,7 @@ fn for_each_pixel_in_row<const N: usize, F: FnMut(usize, f32, f32)>(
                 f(px, u[px], vy);
             }
         }
-        CoordPlan::Grid2D { grid_u, grid_v, .. } => {
-            let cell_px = N / (GRID_DIM - 1);
-            let inv_cell = 1.0 / (cell_px as f32);
-            let gy = (py / cell_px).min(GRID_DIM - 2);
-            let ty = (py - gy * cell_px) as f32 * inv_cell;
-            let row0 = gy * GRID_DIM;
-            let row1 = (gy + 1) * GRID_DIM;
-
-            for gx in 0..(GRID_DIM - 1) {
-                let u_l = grid_u[row0 + gx] + (grid_u[row1 + gx] - grid_u[row0 + gx]) * ty;
-                let u_r =
-                    grid_u[row0 + gx + 1] + (grid_u[row1 + gx + 1] - grid_u[row0 + gx + 1]) * ty;
-                let v_l = grid_v[row0 + gx] + (grid_v[row1 + gx] - grid_v[row0 + gx]) * ty;
-                let v_r =
-                    grid_v[row0 + gx + 1] + (grid_v[row1 + gx + 1] - grid_v[row0 + gx + 1]) * ty;
-
-                let du = u_r - u_l;
-                let dv = v_r - v_l;
-                let base_x = gx * cell_px;
-                for k in 0..cell_px {
-                    let tx = (k as f32) * inv_cell;
-                    f(base_x + k, u_l + du * tx, v_l + dv * tx);
-                }
-            }
-        }
+        CoordPlan::Grid2D(grid) => grid.for_each_row_uv(py, f),
         CoordPlan::Exact2D { u, v, .. } => {
             let row_off = py * N;
             for px in 0..N {
@@ -2317,30 +2323,10 @@ fn fill_uv_row<const N: usize>(
             u_row.copy_from_slice(&u[..]);
             v_row.fill(v[py]);
         }
-        CoordPlan::Grid2D { grid_u, grid_v, .. } => {
-            let cell_px = N / (GRID_DIM - 1);
-            let inv_cell = 1.0 / (cell_px as f32);
-            let gy = (py / cell_px).min(GRID_DIM - 2);
-            let ty = (py - gy * cell_px) as f32 * inv_cell;
-            let row0 = gy * GRID_DIM;
-            let row1 = (gy + 1) * GRID_DIM;
-            for gx in 0..(GRID_DIM - 1) {
-                let u_l = grid_u[row0 + gx] + (grid_u[row1 + gx] - grid_u[row0 + gx]) * ty;
-                let u_r =
-                    grid_u[row0 + gx + 1] + (grid_u[row1 + gx + 1] - grid_u[row0 + gx + 1]) * ty;
-                let v_l = grid_v[row0 + gx] + (grid_v[row1 + gx] - grid_v[row0 + gx]) * ty;
-                let v_r =
-                    grid_v[row0 + gx + 1] + (grid_v[row1 + gx + 1] - grid_v[row0 + gx + 1]) * ty;
-                let du = u_r - u_l;
-                let dv = v_r - v_l;
-                let base_x = gx * cell_px;
-                for k in 0..cell_px {
-                    let tx = (k as f32) * inv_cell;
-                    u_row[base_x + k] = u_l + du * tx;
-                    v_row[base_x + k] = v_l + dv * tx;
-                }
-            }
-        }
+        CoordPlan::Grid2D(grid) => grid.for_each_row_uv(py, |px, u, v| {
+            u_row[px] = u;
+            v_row[px] = v;
+        }),
         CoordPlan::Exact2D { u, v, .. } => {
             let row_off = py * N;
             u_row.copy_from_slice(&u[row_off..row_off + N]);

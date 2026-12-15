@@ -127,72 +127,14 @@ pub fn src_window_all_in_bounds(
     ifd_w: u32,
     ifd_h: u32,
 ) -> bool {
-    ifd_w > 0
-        && ifd_h > 0
-        && min_u.is_finite()
-        && max_u.is_finite()
-        && min_v.is_finite()
-        && max_v.is_finite()
-        && min_u >= 0.0
-        && min_v >= 0.0
-        && bilinear_high_tap_i64(max_u) < i64::from(ifd_w)
-        && bilinear_high_tap_i64(max_v) < i64::from(ifd_h)
-}
-
-/// `(min_u, max_u, min_v, max_v)` over the `u/v` a `Grid2D` plan actually samples: every
-/// knot except the last row/column, plus the last output pixel's position on the far edge
-/// cells (a pixel-exact bound rather than the knot box).
-#[inline]
-#[doc(hidden)]
-pub fn grid2d_uv_minmax<const N: usize>(
-    grid_u: &[f32; GRID_DIM * GRID_DIM],
-    grid_v: &[f32; GRID_DIM * GRID_DIM],
-) -> (f32, f32, f32, f32) {
-    let cell_px = (N as f64) / ((GRID_DIM - 1) as f64);
-    let mut min_u = f32::INFINITY;
-    let mut max_u = f32::NEG_INFINITY;
-    let mut min_v = f32::INFINITY;
-    let mut max_v = f32::NEG_INFINITY;
-    let last = GRID_DIM - 1;
-    let t_edge = ((cell_px - 1.0) / cell_px) as f32;
-    let mut track = |uu: f32, vv: f32| {
-        min_u = min_u.min(uu);
-        max_u = max_u.max(uu);
-        min_v = min_v.min(vv);
-        max_v = max_v.max(vv);
-    };
-    for gy in 0..last {
-        for gx in 0..last {
-            track(grid_u[gy * GRID_DIM + gx], grid_v[gy * GRID_DIM + gx]);
-        }
-        let i0 = gy * GRID_DIM + (last - 1);
-        let i1 = gy * GRID_DIM + last;
-        track(
-            grid_u[i0] + t_edge * (grid_u[i1] - grid_u[i0]),
-            grid_v[i0] + t_edge * (grid_v[i1] - grid_v[i0]),
-        );
+    grid::UvBounds {
+        min_u,
+        max_u,
+        min_v,
+        max_v,
     }
-    for gx in 0..last {
-        let i0 = (last - 1) * GRID_DIM + gx;
-        let i1 = last * GRID_DIM + gx;
-        track(
-            grid_u[i0] + t_edge * (grid_u[i1] - grid_u[i0]),
-            grid_v[i0] + t_edge * (grid_v[i1] - grid_v[i0]),
-        );
-    }
-    let c00 = (last - 1) * GRID_DIM + (last - 1);
-    let c10 = (last - 1) * GRID_DIM + last;
-    let c01 = last * GRID_DIM + (last - 1);
-    let c11 = last * GRID_DIM + last;
-    let u_top = grid_u[c00] + t_edge * (grid_u[c10] - grid_u[c00]);
-    let u_bot = grid_u[c01] + t_edge * (grid_u[c11] - grid_u[c01]);
-    let v_top = grid_v[c00] + t_edge * (grid_v[c10] - grid_v[c00]);
-    let v_bot = grid_v[c01] + t_edge * (grid_v[c11] - grid_v[c01]);
-    track(
-        u_top + t_edge * (u_bot - u_top),
-        v_top + t_edge * (v_bot - v_top),
-    );
-    (min_u, max_u, min_v, max_v)
+    .window(FilterFootprint::Bilinear, ifd_w, ifd_h)
+    .is_some()
 }
 
 #[inline(always)]
@@ -210,28 +152,6 @@ fn fill_axis<const N: usize>(
         hi = hi.max(val);
     }
     (out, lo, hi)
-}
-
-#[inline(always)]
-fn sample_grid_2d(
-    cell_px: f64,
-    mut eval: impl FnMut(f64, f64) -> (f32, f32),
-) -> ([f32; GRID_DIM * GRID_DIM], [f32; GRID_DIM * GRID_DIM], bool) {
-    let mut grid_u = [0.0f32; GRID_DIM * GRID_DIM];
-    let mut grid_v = [0.0f32; GRID_DIM * GRID_DIM];
-    let mut all_finite = true;
-    for gy in 0..GRID_DIM {
-        let py_f = (gy as f64) * cell_px;
-        for gx in 0..GRID_DIM {
-            let (uu, vv) = eval((gx as f64) * cell_px, py_f);
-            grid_u[gy * GRID_DIM + gx] = uu;
-            grid_v[gy * GRID_DIM + gx] = vv;
-            if !uu.is_finite() || !vv.is_finite() {
-                all_finite = false;
-            }
-        }
-    }
-    (grid_u, grid_v, all_finite)
 }
 
 /// Inclusive cell rectangle `[x0..=x1, y0..=y1]` and its 4 pre-projected corners `(c00, c10, c01, c11)`.
@@ -648,68 +568,8 @@ where
 
 pub use cogzilla_raster::coord_scale::GRID_DIM;
 
-/// True when at least one output pixel of an `N x N` tile interpolated from the `17x17` control
-/// grid has its centre inside the raster sample extent `[-0.5, max_u_in] x [-0.5, max_v_in]`.
-///
-/// A cell whose knot bounding box misses the raster cannot hold such a pixel (bilinear values
-/// are convex combinations of the four knots). A cell whose box overlaps is settled by its first
-/// knot, or failing that by walking its pixel rows, each of which is a straight segment.
-pub(crate) fn grid2d_touches_raster<const N: usize>(
-    grid_u: &[f32; GRID_DIM * GRID_DIM],
-    grid_v: &[f32; GRID_DIM * GRID_DIM],
-    max_u_in: f32,
-    max_v_in: f32,
-) -> bool {
-    let cell = N / (GRID_DIM - 1);
-    let inv = 1.0 / (cell as f32);
-    let inside = |u: f32, v: f32| u >= -0.5 && u <= max_u_in && v >= -0.5 && v <= max_v_in;
-    for gy in 0..GRID_DIM - 1 {
-        for gx in 0..GRID_DIM - 1 {
-            let i00 = gy * GRID_DIM + gx;
-            let (u00, u10, u01, u11) = (
-                grid_u[i00],
-                grid_u[i00 + 1],
-                grid_u[i00 + GRID_DIM],
-                grid_u[i00 + GRID_DIM + 1],
-            );
-            let (v00, v10, v01, v11) = (
-                grid_v[i00],
-                grid_v[i00 + 1],
-                grid_v[i00 + GRID_DIM],
-                grid_v[i00 + GRID_DIM + 1],
-            );
-            if u00.max(u10).max(u01).max(u11) < -0.5
-                || u00.min(u10).min(u01).min(u11) > max_u_in
-                || v00.max(v10).max(v01).max(v11) < -0.5
-                || v00.min(v10).min(v01).min(v11) > max_v_in
-            {
-                continue;
-            }
-            if inside(u00, v00) {
-                return true;
-            }
-            for py in 0..cell {
-                let fy = py as f32 * inv;
-                let (ul, ur) = (u00 + (u01 - u00) * fy, u10 + (u11 - u10) * fy);
-                let (vl, vr) = (v00 + (v01 - v00) * fy, v10 + (v11 - v10) * fy);
-                if ul.max(ur) < -0.5
-                    || ul.min(ur) > max_u_in
-                    || vl.max(vr) < -0.5
-                    || vl.min(vr) > max_v_in
-                {
-                    continue;
-                }
-                for px in 0..cell {
-                    let fx = px as f32 * inv;
-                    if inside(ul + (ur - ul) * fx, vl + (vr - vl) * fx) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
+mod grid;
+pub use grid::{ControlGrid, FilterFootprint, GridPlan};
 
 /// Returns `true` if any cell of a `GRID_DIM × GRID_DIM` (`17×17`) bilinear control grid
 /// exhibits a seam/branch-cut discontinuity (any cell corner span exceeding `35%` of the
@@ -797,16 +657,8 @@ pub enum CoordPlan<const N: usize> {
         src_max_row: i32,
         all_in_bounds: bool,
     },
-    /// 17x17 exact closed-form control grid (z >= 9: UTM, Albers, LCC, Polar Stereo).
-    Grid2D {
-        grid_u: [f32; GRID_DIM * GRID_DIM],
-        grid_v: [f32; GRID_DIM * GRID_DIM],
-        src_min_col: i32,
-        src_max_col: i32,
-        src_min_row: i32,
-        src_max_row: i32,
-        all_in_bounds: bool,
-    },
+    /// Validated 17×17 control grid.
+    Grid2D(GridPlan<N>),
     /// Exact per-pixel closed-form coordinates for low-zoom (z <= 8) projected tiles where
     /// wide tile spans (~100s–1000s km) exceed linear grid curvature or cross projection boundaries.
     Exact2D {
@@ -824,7 +676,7 @@ impl<const N: usize> std::fmt::Debug for CoordPlan<N> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (name, size_key, size_val) = match self {
             Self::Separable1D { .. } => ("CoordPlan::Separable1D", "n", N),
-            Self::Grid2D { .. } => ("CoordPlan::Grid2D", "n", N),
+            Self::Grid2D(_) => ("CoordPlan::Grid2D", "n", N),
             Self::Exact2D { u, .. } => ("CoordPlan::Exact2D", "len", u.len()),
         };
         let (src_min_col, src_max_col, src_min_row, src_max_row) = self.src_pixel_bounds();
@@ -1073,15 +925,12 @@ impl<const N: usize> CoordPlan<N> {
                 && ((tile.x() as u64) + 1 < (1u64 << tile.z().min(30)))
                 && !straddles_branch_cut
                 && !near_singularity;
-            if try_grid_2d {
-                let cell_px = (N as f64) / ((GRID_DIM - 1) as f64);
-                let (grid_u, grid_v, mut all_finite) = sample_grid_2d(cell_px, eval_px_uv);
-                if all_finite
-                    && grid2d_has_seam_or_curvature(&grid_u, &grid_v, ifd_w as f32, ifd_h as f32)
-                {
-                    all_finite = false;
-                }
-                if all_finite && matches!(crs.projection(), Projection::RotatedPole(_)) {
+            if try_grid_2d
+                && let Some(grid) = ControlGrid::try_build(N, N, ifd_w, ifd_h, eval_px_uv)
+            {
+                let (grid_u, grid_v) = grid.knots();
+                let mut accurate = true;
+                if matches!(crs.projection(), Projection::RotatedPole(_)) {
                     // Reject Grid2D if adjacent control knots jump across the rotated ±180° antimeridian.
                     let max_step_px =
                         (180.0 * crs_to_pixel.a.hypot(crs_to_pixel.b)).max(1.0) as f32;
@@ -1091,13 +940,13 @@ impl<const N: usize> CoordPlan<N> {
                             if gx + 1 < GRID_DIM
                                 && (grid_u[gy * GRID_DIM + gx + 1] - u0).abs() > max_step_px
                             {
-                                all_finite = false;
+                                accurate = false;
                                 break 'rot_check;
                             }
                             if gy + 1 < GRID_DIM
                                 && (grid_u[(gy + 1) * GRID_DIM + gx] - u0).abs() > max_step_px
                             {
-                                all_finite = false;
+                                accurate = false;
                                 break 'rot_check;
                             }
                         }
@@ -1107,7 +956,8 @@ impl<const N: usize> CoordPlan<N> {
                 // For low-zoom tiles (`z <= 8`), verify that bilinear interpolation across EVERY
                 // in-bounds 16x16 cell stays within `0.05` source pixels. Seam/branch-cut jumps
                 // across all 4 corners are already rejected by `grid2d_has_seam_or_curvature` above.
-                if all_finite && tile.z() <= 8 {
+                if accurate && tile.z() <= 8 {
+                    let cell_px = N as f64 / (GRID_DIM - 1) as f64;
                     let fw = ifd_w as f32;
                     let fh = ifd_h as f32;
                     'low_z_check: for gy_i in 0..(GRID_DIM - 1) {
@@ -1132,7 +982,10 @@ impl<const N: usize> CoordPlan<N> {
                             {
                                 continue;
                             }
-                            let check_pt = |fx: f64, fy: f64, bi_u: f32, bi_v: f32| -> bool {
+                            let check_pt = |fx: f64, fy: f64| -> bool {
+                                let (bi_u, bi_v) = cogzilla_raster::grid::eval_grid_cell(
+                                    grid_u, grid_v, gx_i, gy_i, fx, fy,
+                                );
                                 let (ex_u, ex_v) = eval_px_uv(
                                     (gx_i as f64 + fx) * cell_px,
                                     (gy_i as f64 + fy) * cell_px,
@@ -1145,27 +998,21 @@ impl<const N: usize> CoordPlan<N> {
                             // Check center AND top/left edge midpoints (plus outer right/bottom
                             // borders) so saddle curvature (where d2u/dx2 and d2u/dy2 cancel at
                             // the center) is always caught on every edge.
-                            if !check_pt(
-                                0.5,
-                                0.5,
-                                0.25 * (u00 + u10 + u01 + u11),
-                                0.25 * (v00 + v10 + v01 + v11),
-                            ) || !check_pt(0.5, 0.0, 0.5 * (u00 + u10), 0.5 * (v00 + v10))
-                                || !check_pt(0.0, 0.5, 0.5 * (u00 + u01), 0.5 * (v00 + v01))
-                                || (gx_i == GRID_DIM - 2
-                                    && !check_pt(1.0, 0.5, 0.5 * (u10 + u11), 0.5 * (v10 + v11)))
-                                || (gy_i == GRID_DIM - 2
-                                    && !check_pt(0.5, 1.0, 0.5 * (u01 + u11), 0.5 * (v01 + v11)))
+                            if !check_pt(0.5, 0.5)
+                                || !check_pt(0.5, 0.0)
+                                || !check_pt(0.0, 0.5)
+                                || (gx_i == GRID_DIM - 2 && !check_pt(1.0, 0.5))
+                                || (gy_i == GRID_DIM - 2 && !check_pt(0.5, 1.0))
                             {
-                                all_finite = false;
+                                accurate = false;
                                 break 'low_z_check;
                             }
                         }
                     }
                 }
 
-                if all_finite {
-                    return Self::finish_grid_2d(grid_u, grid_v, ifd_w, ifd_h);
+                if accurate {
+                    return GridPlan::finish(grid, ifd_w, ifd_h).map(Self::Grid2D);
                 }
             }
 
@@ -1276,50 +1123,6 @@ impl<const N: usize> CoordPlan<N> {
         )
     }
 
-    fn finish_grid_2d(
-        grid_u: [f32; GRID_DIM * GRID_DIM],
-        grid_v: [f32; GRID_DIM * GRID_DIM],
-        ifd_w: u32,
-        ifd_h: u32,
-    ) -> Option<Self> {
-        let (min_u, max_u, min_v, max_v) = grid2d_uv_minmax::<N>(&grid_u, &grid_v);
-
-        if !min_u.is_finite()
-            || max_u < -0.5
-            || min_u > (ifd_w as f32 - 0.5)
-            || max_v < -0.5
-            || min_v > (ifd_h as f32 - 0.5)
-        {
-            return None;
-        }
-
-        // The knot bounding box can overlap the raster while no output pixel lands in it (curved
-        // low-zoom footprints, rotated rasters). That can only happen when the box is not wholly
-        // inside the raster, so only those tiles pay for a per-cell look. The source bounds stay
-        // the pixel-exact `min/max` above: they decide `all_in_bounds` and the fetch window.
-        let max_u_in = ifd_w as f32 - 0.5;
-        let max_v_in = ifd_h as f32 - 0.5;
-        let box_inside = min_u >= -0.5 && max_u <= max_u_in && min_v >= -0.5 && max_v <= max_v_in;
-        if !box_inside && !grid2d_touches_raster::<N>(&grid_u, &grid_v, max_u_in, max_v_in) {
-            return None;
-        }
-
-        let (src_min_col, src_max_col, src_min_row, src_max_row) =
-            checked_src_bounds(min_u, max_u, min_v, max_v, ifd_w, ifd_h)?;
-
-        let all_in_bounds = src_window_all_in_bounds(min_u, max_u, min_v, max_v, ifd_w, ifd_h);
-
-        Some(Self::Grid2D {
-            grid_u,
-            grid_v,
-            src_min_col,
-            src_max_col,
-            src_min_row,
-            src_max_row,
-            all_in_bounds,
-        })
-    }
-
     fn build_adaptive_exact_2d<
         F: Fn(usize, usize) -> (f32, f32),
         G: Fn(usize, usize, usize, usize) -> bool,
@@ -1376,13 +1179,14 @@ impl<const N: usize> CoordPlan<N> {
         })
     }
 
-    /// True iff EVERY output pixel's bilinear footprint lies strictly inside `[0..ifd_w, 0..ifd_h]`.
+    /// Cached coverage hint (bilinear for projection-built grids). Use [`Self::in_bounds_window`] before skipping sampler checks.
     #[inline(always)]
     pub fn all_in_bounds(&self) -> bool {
         match self {
-            Self::Separable1D { all_in_bounds, .. }
-            | Self::Grid2D { all_in_bounds, .. }
-            | Self::Exact2D { all_in_bounds, .. } => *all_in_bounds,
+            Self::Separable1D { all_in_bounds, .. } | Self::Exact2D { all_in_bounds, .. } => {
+                *all_in_bounds
+            }
+            Self::Grid2D(grid) => grid.bilinear_in_bounds(),
         }
     }
 
@@ -1402,13 +1206,6 @@ impl<const N: usize> CoordPlan<N> {
                 src_max_row,
                 ..
             }
-            | Self::Grid2D {
-                src_min_col,
-                src_max_col,
-                src_min_row,
-                src_max_row,
-                ..
-            }
             | Self::Exact2D {
                 src_min_col,
                 src_max_col,
@@ -1416,6 +1213,7 @@ impl<const N: usize> CoordPlan<N> {
                 src_max_row,
                 ..
             } => (*src_min_col, *src_max_col, *src_min_row, *src_max_row),
+            Self::Grid2D(grid) => grid.source_window(),
         }
     }
 

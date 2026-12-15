@@ -491,15 +491,8 @@ fn build_rpc_low_zoom_off_tile_dem_fallback_and_overview_scale() {
 
 #[test]
 fn coord_plan_debug_variants_and_zero_size_adaptive_grid() {
-    let grid_plan: CoordPlan<4> = CoordPlan::Grid2D {
-        grid_u: [0.0; GRID_DIM * GRID_DIM],
-        grid_v: [0.0; GRID_DIM * GRID_DIM],
-        src_min_col: 0,
-        src_max_col: 3,
-        src_min_row: 0,
-        src_max_row: 3,
-        all_in_bounds: false,
-    };
+    let grid_plan: CoordPlan<4> =
+        CoordPlan::Grid2D(GridPlan::try_build(1, 1, |_, _| (0.0, 0.0)).unwrap());
     let exact_plan: CoordPlan<4> = CoordPlan::Exact2D {
         u: vec![0.0; 16].into_boxed_slice(),
         v: vec![0.0; 16].into_boxed_slice(),

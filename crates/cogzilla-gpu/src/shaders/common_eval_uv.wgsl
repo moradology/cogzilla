@@ -1,19 +1,33 @@
 fn eval_uv(px: u32, py: u32) -> vec2<f32> {
     if (params.coord_mode == 0u) {
         return vec2<f32>(u_coords[px], v_coords[py]);
-    } else if (params.coord_mode == 1u) {
-        let gx_f = f32(px) * 16.0 / f32(params.dst_w);
-        let gy_f = f32(py) * 16.0 / f32(params.dst_h);
-        let gx = min(u32(gx_f), 15u);
-        let gy = min(u32(gy_f), 15u);
-        let tx = gx_f - f32(gx);
-        let ty = gy_f - f32(gy);
-        let r0 = gy * 17u + gx;
-        let r1 = (gy + 1u) * 17u + gx;
+    } else if (params.coord_mode == 1u || params.coord_mode == 4u) {
+        // Masked grids pack both 289-knot planes in u_coords.
+        let masked = params.coord_mode == 4u;
+        if (masked) {
+            let idx = py * params.dst_w + px;
+            let word = bitcast<u32>(v_coords[idx >> 5u]);
+            if ((word & (1u << (idx & 31u))) == 0u) {
+                return vec2<f32>(nan_f32(), nan_f32());
+            }
+        }
+        let x = grid_axis(px, params.dst_w);
+        let y = grid_axis(py, params.dst_h);
+        let r0 = y.x * 17u + x.x;
+        let r1 = r0 + 17u;
+        let tx = f32(x.y) / f32(params.dst_w);
+        let ty = f32(y.y) / f32(params.dst_h);
         let u_l = u_coords[r0] + (u_coords[r1] - u_coords[r0]) * ty;
         let u_r = u_coords[r0 + 1u] + (u_coords[r1 + 1u] - u_coords[r0 + 1u]) * ty;
-        let v_l = v_coords[r0] + (v_coords[r1] - v_coords[r0]) * ty;
-        let v_r = v_coords[r0 + 1u] + (v_coords[r1 + 1u] - v_coords[r0 + 1u]) * ty;
+        var v_l: f32;
+        var v_r: f32;
+        if (masked) {
+            v_l = u_coords[289u + r0] + (u_coords[289u + r1] - u_coords[289u + r0]) * ty;
+            v_r = u_coords[289u + r0 + 1u] + (u_coords[289u + r1 + 1u] - u_coords[289u + r0 + 1u]) * ty;
+        } else {
+            v_l = v_coords[r0] + (v_coords[r1] - v_coords[r0]) * ty;
+            v_r = v_coords[r0 + 1u] + (v_coords[r1 + 1u] - v_coords[r0 + 1u]) * ty;
+        }
         return vec2<f32>(u_l + (u_r - u_l) * tx, v_l + (v_r - v_l) * tx);
     } else if (params.coord_mode == 2u) {
         let idx = py * params.dst_w + px;
@@ -26,26 +40,6 @@ fn eval_uv(px: u32, py: u32) -> vec2<f32> {
             return vec2<f32>(nan_f32(), nan_f32());
         }
         return vec2<f32>(u_coords[px], u_coords[params.dst_w + py]);
-    } else if (params.coord_mode == 4u) {
-        // Grid2DMasked (coord_mode == 4u): u_coords = [grid_u (289), grid_v (289)], v_coords = 1-bit mask
-        let idx = py * params.dst_w + px;
-        let word = bitcast<u32>(v_coords[idx >> 5u]);
-        if ((word & (1u << (idx & 31u))) == 0u) {
-            return vec2<f32>(nan_f32(), nan_f32());
-        }
-        let gx_f = f32(px) * 16.0 / f32(params.dst_w);
-        let gy_f = f32(py) * 16.0 / f32(params.dst_h);
-        let gx = min(u32(gx_f), 15u);
-        let gy = min(u32(gy_f), 15u);
-        let tx = gx_f - f32(gx);
-        let ty = gy_f - f32(gy);
-        let r0 = gy * 17u + gx;
-        let r1 = (gy + 1u) * 17u + gx;
-        let u_l = u_coords[r0] + (u_coords[r1] - u_coords[r0]) * ty;
-        let u_r = u_coords[r0 + 1u] + (u_coords[r1 + 1u] - u_coords[r0 + 1u]) * ty;
-        let v_l = u_coords[289u + r0] + (u_coords[289u + r1] - u_coords[289u + r0]) * ty;
-        let v_r = u_coords[289u + r0 + 1u] + (u_coords[289u + r1 + 1u] - u_coords[289u + r0 + 1u]) * ty;
-        return vec2<f32>(u_l + (u_r - u_l) * tx, v_l + (v_r - v_l) * tx);
     } else {
         // coord_mode == 5u: 1:1 identity pixel grid for multi-pass post-processing
         return vec2<f32>(f32(px), f32(py));
@@ -88,4 +82,26 @@ fn eval_uv_extrap_r(ix: i32, iy: i32) -> vec2<f32> {
         return uv1;
     }
     return eval_uv_extrap_col(ix, u32(iy));
+}
+
+// Quotient and remainder of i * 16 / n for i < n, as in cogzilla_raster::grid.
+fn grid_axis(i: u32, n: u32) -> vec2<u32> {
+    if (i <= 0x0fffffffu) {
+        let scaled = i * 16u;
+        let cell = scaled / n;
+        return vec2<u32>(cell, scaled - cell * n);
+    }
+    // For very long axes, double the remainder four times without overflowing u32.
+    var cell = 0u;
+    var rem = i;
+    for (var bit = 0u; bit < 4u; bit++) {
+        cell *= 2u;
+        if (rem >= n - rem) {
+            rem -= n - rem;
+            cell += 1u;
+        } else {
+            rem *= 2u;
+        }
+    }
+    return vec2<u32>(cell, rem);
 }

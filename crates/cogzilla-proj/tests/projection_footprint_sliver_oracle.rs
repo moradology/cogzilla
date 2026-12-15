@@ -11,7 +11,7 @@
 //! exact source `(col, row)` at EVERY geometrically unambiguous pixel center, plus verifies
 //! that `src_pixel_bounds()` never clips any valid source pixel.
 
-use cogzilla_proj::{Affine2D, CoordPlan, CrsModel, GRID_DIM, TileCoord, tile_bounds_3857};
+use cogzilla_proj::{Affine2D, CoordPlan, CrsModel, TileCoord, tile_bounds_3857};
 
 /// Evaluate `(u, v)` from a `CoordPlan<256>` at output pixel `(px, py)` identically to `render.rs`.
 fn eval_plan_uv(plan: &CoordPlan<256>, px: usize, py: usize) -> (f32, f32) {
@@ -21,21 +21,7 @@ fn eval_plan_uv(plan: &CoordPlan<256>, px: usize, py: usize) -> (f32, f32) {
             let idx = py * 256 + px;
             (u[idx], v[idx])
         }
-        CoordPlan::Grid2D { grid_u, grid_v, .. } => {
-            let cell_px = 256 / (GRID_DIM - 1);
-            let inv_cell = 1.0 / (cell_px as f32);
-            let gx = (px / cell_px).min(GRID_DIM - 2);
-            let gy = (py / cell_px).min(GRID_DIM - 2);
-            let tx = (px - gx * cell_px) as f32 * inv_cell;
-            let ty = (py - gy * cell_px) as f32 * inv_cell;
-            let r0 = gy * GRID_DIM;
-            let r1 = (gy + 1) * GRID_DIM;
-            let u0 = grid_u[r0 + gx] + (grid_u[r1 + gx] - grid_u[r0 + gx]) * ty;
-            let u1 = grid_u[r0 + gx + 1] + (grid_u[r1 + gx + 1] - grid_u[r0 + gx + 1]) * ty;
-            let v0 = grid_v[r0 + gx] + (grid_v[r1 + gx] - grid_v[r0 + gx]) * ty;
-            let v1 = grid_v[r0 + gx + 1] + (grid_v[r1 + gx + 1] - grid_v[r0 + gx + 1]) * ty;
-            (u0 + (u1 - u0) * tx, v0 + (v1 - v0) * tx)
-        }
+        CoordPlan::Grid2D(grid) => grid.eval_uv(px, py),
     }
 }
 
@@ -158,7 +144,7 @@ fn proj_grid2d_rotated_utm_corner_sliver_preserves_every_valid_pixel() {
     let plan = CoordPlan::<256>::build(&crs, &c2p, None, 64, 64, tile)
         .expect("rotated corner sliver must NOT be culled");
     assert!(
-        matches!(plan, CoordPlan::Grid2D { .. }),
+        matches!(plan, CoordPlan::Grid2D(_)),
         "expected Grid2D at z=10, got {plan:?}"
     );
     let (valid, invalid) = verify_plan_against_exact_centers(

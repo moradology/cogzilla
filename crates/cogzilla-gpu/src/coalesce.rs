@@ -445,7 +445,7 @@ impl OwnedCoordPlan {
     /// back to CPU instead of silently clamping in WGSL).
     /// Returns `Some((1.0, 1.0))` for `Nearest` or upsampling/1:1 (keeping the fixed-tap GPU fast path).
     /// Uses the same `cogzilla_raster::coord_scale` estimators as the CPU kernel, so GPU shader
-    /// widening agrees with the CPU tiler gate (including Exact2D plans with NaN centres and Grid2D integer cell steps).
+    /// widening agrees with the CPU tiler gate (including Exact2D plans with NaN centres and fractional Grid2D cell sizes).
     pub(crate) fn widened_scale(&self, mode: GpuColormapMode) -> Option<(f32, f32)> {
         if matches!(mode, GpuColormapMode::Nearest) {
             return Some((1.0, 1.0));

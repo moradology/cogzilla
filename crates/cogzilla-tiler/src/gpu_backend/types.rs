@@ -141,12 +141,15 @@ impl<'a> BboxCoordSource<'a> {
                 u: u.as_slice(),
                 v: v.as_slice(),
             },
-            CoordPlan::Grid2D { grid_u, grid_v, .. } => Self::Grid2D {
-                dst_w: N,
-                dst_h: N,
-                grid_u,
-                grid_v,
-            },
+            CoordPlan::Grid2D(grid) => {
+                let (grid_u, grid_v) = grid.knots();
+                Self::Grid2D {
+                    dst_w: N,
+                    dst_h: N,
+                    grid_u,
+                    grid_v,
+                }
+            }
             CoordPlan::Exact2D { u, v, .. } => Self::Exact2D {
                 dst_w: N,
                 dst_h: N,
