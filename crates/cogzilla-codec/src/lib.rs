@@ -1820,6 +1820,9 @@ impl std::str::FromStr for TerrainEncoding {
 }
 
 #[cfg(feature = "jpeg")]
+mod jpeg420;
+
+#[cfg(feature = "jpeg")]
 type OpenedJpeg<'a> = (
     zune_jpeg::JpegDecoder<&'a [u8]>,
     zune_jpeg::zune_core::options::DecoderOptions,
@@ -1901,7 +1904,9 @@ pub fn decode_jpeg_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
     let expected = validate_jpeg_tile_bytes(jw, jh, channels as usize)?;
     dec.set_options(opts.jpeg_set_out_colorspace(out_cs));
     let mut pixels = vec![0u8; expected];
-    decode_jpeg_into_slice(&mut dec, &mut pixels, false)?;
+    if in_cs != ColorSpace::YCbCr || jpeg420::decode(src, jw, jh, &mut pixels, jw).is_none() {
+        decode_jpeg_into_slice(&mut dec, &mut pixels, false)?;
+    }
     Ok(DecodedImage {
         width: jw as u32,
         height: jh as u32,
@@ -1962,6 +1967,12 @@ fn decode_jpeg_into_buf(
     }
     let _decoded_jpeg_bytes = validate_jpeg_tile_bytes(jw, jh, bands_in_tile)?;
     dec.set_options(opts.jpeg_set_out_colorspace(out_cs));
+    if out_cs == ColorSpace::RGB
+        && dec.get_input_colorspace() == Some(ColorSpace::YCbCr)
+        && jpeg420::decode(jpeg_bytes, jw, jh, raw_slice, tile_w).is_some()
+    {
+        return Ok(());
+    }
     if jw == tile_w {
         decode_jpeg_into_slice(&mut dec, raw_slice, true)?;
     } else {
