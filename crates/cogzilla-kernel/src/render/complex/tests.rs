@@ -280,9 +280,10 @@ fn complex_pair_resampling_matches_scalar_f64_oracle_per_component() {
         ] {
             for scale in [1.0f32, 2.5, 4.0, 500.0] {
                 for &(u, v) in &pts {
-                    let (got_re, got_im) = sample_pair_f64(&csrc, u, v, scale, scale, mode);
                     let (u64_, v64) = (f64::from(u), f64::from(v));
                     let s = f64::from(scale);
+                    let (got_re, got_im) =
+                        sample_complex_pair_f64_scaled(&csrc, u64_, v64, s, s, mode);
                     let want_re = crate::render::sample_f64_scaled(&rsrc, u64_, v64, s, s, mode);
                     let want_im = crate::render::sample_f64_scaled(&isrc, u64_, v64, s, s, mode);
                     // A pair is valid only when both components are; the oracle's NaN masks agree
@@ -330,7 +331,8 @@ fn complex_pair_upper_bound_matches_f64_on_large_raster_width() {
         (ResampleMode::CubicSpline, 1.0f32),
         (ResampleMode::Gauss, 1.0f32),
     ] {
-        let (re, im) = sample_pair_f64(&src, u, v, sx, 1.0, mode);
+        let (re, im) =
+            sample_complex_pair_f64_scaled(&src, u.into(), v.into(), sx.into(), 1.0, mode);
         assert!(
             re.is_nan() && im.is_nan(),
             "{mode:?} sx={sx} at ({u},{v}) should be out-of-bounds NaN, got ({re},{im})"

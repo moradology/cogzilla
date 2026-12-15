@@ -295,8 +295,18 @@ pub(crate) fn unproject_bbox_to_wgs84(bbox: [f64; 4], crs: &CrsModel) -> Option<
         let (by0, by1) = (y0.min(y1), y0.max(y1));
         for pole_lat in [90.0_f64, -90.0_f64] {
             let (px, py) = crs.from_lonlat_deg(0.0, pole_lat);
-            if px.is_finite() && py.is_finite() && px >= bx0 && px <= bx1 && py >= by0 && py <= by1
-            {
+            if !px.is_finite() || !py.is_finite() {
+                continue;
+            }
+            // Polar stereographic latitude varies monotonically with distance to the pole.
+            if matches!(crs.projection(), Projection::PolarStereographic(_)) {
+                let (_, lat) = crs.to_lonlat_deg(px.clamp(bx0, bx1), py.clamp(by0, by1));
+                if lat.is_finite() {
+                    min_lat = min_lat.min(lat);
+                    max_lat = max_lat.max(lat);
+                }
+            }
+            if px >= bx0 && px <= bx1 && py >= by0 && py <= by1 {
                 min_lon = -180.0;
                 max_lon = 180.0;
                 if pole_lat > 0.0 {
@@ -751,7 +761,7 @@ impl PixelFootprint {
         (self.col.0 != 0.0 && self.col.1 != 0.0) || (self.row.0 != 0.0 && self.row.1 != 0.0)
     }
 
-    fn cells(
+    pub(crate) fn cells(
         self,
         u: f64,
         v: f64,
