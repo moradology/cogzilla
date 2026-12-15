@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use cogzilla_io::{ByteStore, is_local_or_non_remote_uri};
+use cogzilla_rt::text::percent_decode_utf8;
 use cogzilla_rt::uri::is_geoparquet_path;
 use parqour::geoparquet::{GeoCrsState, GeoParquetSpatialIndex, SpatialBoundEvidence};
 use parqour::{ParquetFile, PhysicalType, ReadError};
@@ -244,95 +245,62 @@ pub(super) fn parse_hive_partition_metadata(rel_path: &str) -> HivePartitionMeta
         let Some((k_raw, v_raw)) = seg.split_once('=') else {
             continue;
         };
-        let k = k_raw.trim();
-        let v = v_raw.trim();
+        // Decode only metadata, after splitting delimiters. The file key stays untouched.
+        let (Ok(k), Ok(v)) = (
+            percent_decode_utf8(k_raw.trim(), false),
+            percent_decode_utf8(v_raw.trim(), false),
+        ) else {
+            continue;
+        };
         if k.is_empty() || v.is_empty() || v == "__HIVE_DEFAULT_PARTITION__" {
             continue;
         }
-        match k {
-            "year" => {
-                if let Ok(y) = v.parse::<i64>() {
-                    year = Some(y);
-                    props.insert(
-                        "year".into(),
-                        ColumnStatSummary {
-                            bound: Some(PropertyBound::Int(y, y)),
-                            null_count: Some(0),
-                            num_rows: None,
-                        },
-                    );
+        let bound = match k.as_str() {
+            "year" | "month" | "day" => {
+                let Ok(n) = v.parse::<i64>() else { continue };
+                match k.as_str() {
+                    "year" => year = Some(n),
+                    "month" if (1..=12).contains(&n) => month = Some(n),
+                    "day" if (1..=31).contains(&n) => day = Some(n),
+                    _ => continue,
                 }
-            }
-            "month" => {
-                if let Ok(m) = v.parse::<i64>()
-                    && (1..=12).contains(&m)
-                {
-                    month = Some(m);
-                    props.insert(
-                        "month".into(),
-                        ColumnStatSummary {
-                            bound: Some(PropertyBound::Int(m, m)),
-                            null_count: Some(0),
-                            num_rows: None,
-                        },
-                    );
-                }
-            }
-            "day" => {
-                if let Ok(d) = v.parse::<i64>()
-                    && (1..=31).contains(&d)
-                {
-                    day = Some(d);
-                    props.insert(
-                        "day".into(),
-                        ColumnStatSummary {
-                            bound: Some(PropertyBound::Int(d, d)),
-                            null_count: Some(0),
-                            num_rows: None,
-                        },
-                    );
-                }
+                PropertyBound::Int(n, n)
             }
             "date" | "datetime" => {
                 if let Ok(DatetimeRange {
                     start_ns: Some(a),
                     end_ns: Some(b),
-                }) = DatetimeRange::parse(v)
+                }) = DatetimeRange::parse(&v)
                 {
                     date_range = Some((a, b));
                 }
+                PropertyBound::StrValues(vec![v])
             }
             "collection" => {
-                collections = Some(vec![v.to_string()]);
-                props.insert(
-                    "collection".into(),
-                    ColumnStatSummary {
-                        bound: Some(PropertyBound::StrValues(vec![v.to_string()])),
-                        null_count: Some(0),
-                        num_rows: None,
-                    },
-                );
+                collections = Some(vec![v.clone()]);
+                PropertyBound::StrValues(vec![v])
             }
-            other => {
-                let bound = if let Ok(n) = v.parse::<i64>() {
+            _ => {
+                if let Ok(n) = v.parse::<i64>() {
                     PropertyBound::Int(n, n)
                 } else if let Ok(f) = v.parse::<f64>()
                     && f.is_finite()
                 {
                     PropertyBound::Float(f, f)
                 } else {
-                    PropertyBound::StrValues(vec![v.to_string()])
-                };
-                props.insert(
-                    other.to_string(),
-                    ColumnStatSummary {
-                        bound: Some(bound),
-                        null_count: Some(0),
-                        num_rows: None,
-                    },
-                );
+                    PropertyBound::StrValues(vec![v])
+                }
             }
-        }
+        };
+        props.insert(
+            k,
+            ColumnStatSummary {
+                bound: Some(bound),
+                // A physical column can still contain NULLs and takes precedence at scan time.
+                null_count: None,
+                num_rows: None,
+            },
+        );
     }
 
     let dt_ns = date_range.or_else(|| {

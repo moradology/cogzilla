@@ -24,8 +24,8 @@ use super::decode::{
 };
 use super::partitions::{check_child_uri_allowed, open_parquet_partition_inner};
 use super::{
-    CatalogEpochState, GeoparquetCatalog, MAX_CONCURRENT_FOOTER_OPENS, MAX_SCAN_LIMIT,
-    OpenedPartition, PartitionSource, QUERY_CACHE_CAP,
+    CatalogEpochState, CatalogSourceKind, GeoparquetCatalog, MAX_CONCURRENT_FOOTER_OPENS,
+    MAX_SCAN_LIMIT, OpenedPartition, PartitionSource, QUERY_CACHE_CAP,
 };
 
 type ScannedRow = (Option<i128>, CatalogScene, Option<Vec<Polygon>>);
@@ -857,16 +857,22 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             };
 
         // Pre-decode CQL2 extra property columns into RowValues (before removing bbox/asset leaves)
-        let mut cql_cols: HashMap<String, Vec<RowValue>> = HashMap::new();
-        if !extra_props.is_empty() {
-            for prop in extra_props {
-                if let Some(&li) = part.prop_leaves.get(prop)
-                    && let Some(dc) = col_map.column(li)
-                {
+        enum FilterColumn {
+            Physical(Vec<RowValue>),
+            Constant(RowValue),
+        }
+        let mut cql_cols = HashMap::new();
+        for prop in extra_props {
+            if let Some(&li) = part.prop_leaves.get(prop) {
+                if let Some(dc) = col_map.column(li) {
                     let leaf = &part.meta().leaves()[li];
-                    let row_vals = decoded_column_to_row_values(dc, leaf, n_rows)?;
-                    cql_cols.insert(prop.clone(), row_vals);
+                    let values = decoded_column_to_row_values(dc, leaf, n_rows)?;
+                    cql_cols.insert(prop.as_str(), FilterColumn::Physical(values));
                 }
+            } else if self.kind == CatalogSourceKind::HivePrefix
+                && let Some(value) = part_source.and_then(|p| hive_constant(p, prop))
+            {
+                cql_cols.insert(prop.as_str(), FilterColumn::Constant(value));
             }
         }
 
@@ -973,8 +979,10 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             }
 
             if let Some(filter) = cql_filter {
-                let matched = filter
-                    .eval_row(&|prop| cql_cols.get(prop).and_then(|col| col.get(row)).cloned());
+                let matched = filter.eval_row(&|prop| match cql_cols.get(prop)? {
+                    FilterColumn::Physical(values) => values.get(row).cloned(),
+                    FilterColumn::Constant(value) => Some(value.clone()),
+                });
                 if !matched {
                     continue;
                 }
@@ -1154,6 +1162,21 @@ fn world_edge_longitude(lon: f64) -> f64 {
     }
 }
 
+fn hive_constant(part: &PartitionSource, prop: &str) -> Option<RowValue> {
+    let bounds = &part.properties_bounds;
+    let stat = bounds
+        .get(prop)
+        .or_else(|| bounds.get(prop.strip_prefix("properties.")?))?;
+    match stat.bound.as_ref()? {
+        PropertyBound::Int(lo, hi) if lo == hi => Some(RowValue::Int(*lo)),
+        PropertyBound::Float(lo, hi) if lo == hi => Some(RowValue::Float(*lo)),
+        PropertyBound::StrValues(values) if values.len() == 1 => {
+            Some(RowValue::Str(values[0].clone()))
+        }
+        _ => None,
+    }
+}
+
 fn partition_matches(
     part: &PartitionSource,
     wgs84_bbox: [f64; 4],
@@ -1185,7 +1208,10 @@ fn partition_matches(
             {
                 // Lexical bounds are unsafe once RFC 3339 strings compare as instants.
                 if matches!(norm.rsplit('.').next(), Some("datetime" | "timestamp"))
-                    && matches!(st.bound, Some(PropertyBound::StrRange(..)))
+                    && matches!(
+                        st.bound,
+                        Some(PropertyBound::StrRange(..) | PropertyBound::StrValues(..))
+                    )
                 {
                     return None;
                 }

@@ -632,3 +632,11 @@ fn second_interrupt_exits_during_blocking_shutdown() {
     shutdown_runtime(rt);
     panic!("second SIGINT did not interrupt blocking shutdown");
 }
+
+#[tokio::test]
+async fn ephemeral_bind_advertises_the_listeners_port() {
+    let (listener, bound) = bind_listener("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    assert_ne!(port, 0);
+    assert_eq!(format_open_url(bound), format!("http://127.0.0.1:{port}/"));
+}

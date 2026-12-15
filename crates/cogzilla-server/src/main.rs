@@ -11,8 +11,9 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use cogzilla_server::{
-    BakeRequest, CliOverrides, Config, ConfigWarning, bake_cog_pmtiles, boot_engine, serve,
+    BakeRequest, CliOverrides, Config, ConfigWarning, bake_cog_pmtiles, boot_engine, serve_listener,
 };
+use tokio::net::TcpListener;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -178,6 +179,12 @@ fn parse_scene_spec(spec: &str) -> Result<(&str, Vec<&str>), String> {
         .split_once('=')
         .ok_or_else(|| format!("Invalid --scene '{spec}', expected name=b1.tif,b2.tif[,b3.tif]"))?;
     Ok((name, paths_str.split(',').collect()))
+}
+
+async fn bind_listener(addr: SocketAddr) -> std::io::Result<(TcpListener, SocketAddr)> {
+    let listener = TcpListener::bind(addr).await?;
+    let bound = listener.local_addr()?;
+    Ok((listener, bound))
 }
 
 fn format_open_url(bind: SocketAddr) -> String {
@@ -389,11 +396,15 @@ async fn async_main() {
         }
     }
 
-    tracing::info!(bind = %args.bind, cache_mb = effective_cfg.cache_mb, "cogzilla-server listening");
-    let open_url = format_open_url(args.bind);
+    let (listener, bound) = bind_listener(args.bind).await.unwrap_or_else(|e| {
+        eprintln!("Failed to bind {}: {e}", args.bind);
+        std::process::exit(1);
+    });
+    let open_url = format_open_url(bound);
+    tracing::info!(bind = %bound, url = %open_url, cache_mb = effective_cfg.cache_mb, "cogzilla-server listening");
     eprintln!("\n  Open {open_url} for a map with live demos.\n");
     install_force_exit();
-    if let Err(e) = serve(engine, args.bind).await {
+    if let Err(e) = serve_listener(engine, listener).await {
         eprintln!("server error: {e}");
         std::process::exit(1);
     }
