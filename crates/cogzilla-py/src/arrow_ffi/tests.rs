@@ -595,6 +595,49 @@ fn import_crs(meta: Option<&str>, has_explicit_crs: bool) -> Result<Option<CrsMo
 }
 
 #[test]
+fn import_prefers_declared_wkb_and_its_crs_and_rejects_ambiguity() {
+    let declared = |name: &str, extension: &str| {
+        let mut field = Field::new(name, DataType::Binary, true);
+        field.set_metadata([
+            ("ARROW:extension:name".to_string(), extension.to_string()),
+            (
+                "ARROW:extension:metadata".to_string(),
+                r#"{"crs":"EPSG:3857"}"#.to_string(),
+            ),
+        ]);
+        field
+    };
+    let batch = |first: Field, second: Field| {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![first, second])),
+            vec![
+                Arc::new(BinaryArray::from(vec![b"blob".as_slice()])),
+                Arc::new(BinaryArray::from(vec![b"shape".as_slice()])),
+            ],
+        )
+        .unwrap()
+    };
+    for extension in ["geoarrow.wkb", "ogc.wkb"] {
+        let input = batch(
+            Field::new("geometry", DataType::Binary, true),
+            declared("shape", extension),
+        );
+        let schema = input.schema();
+        let (rows, crs) =
+            import_reader_crs(RecordBatchIterator::new([Ok(input)], schema), None, false).unwrap();
+        assert_eq!(rows, [row(Some(b"shape"), None, None)]);
+        assert_eq!(crs, Some(CrsModel::from_epsg(3857).unwrap()));
+    }
+
+    let ambiguous = batch(
+        declared("geometry", "geoarrow.wkb"),
+        declared("shape", "ogc.wkb"),
+    );
+    let err = import_batches(vec![ambiguous], None).unwrap_err();
+    assert!(err.contains("multiple WKB geometry fields"), "{err}");
+}
+
+#[test]
 fn import_detects_geoarrow_crs() {
     assert_eq!(import_crs(None, false).unwrap(), None);
     assert_eq!(import_crs(Some("{}"), false).unwrap(), None);

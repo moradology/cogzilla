@@ -13,7 +13,7 @@ use cogzilla_catalog::zones::{
     SpatialFilter, ZoneCrsInfo, ZoneCrsMeta, ZoneFeature, ZoneFeatureStream, ZoneSource,
 };
 use cogzilla_io::{ByteStore, MaybeSend, MaybeSync};
-use cogzilla_proj::CrsModel;
+use cogzilla_proj::{Bounds, CrsModel, DatumBridge, Projection};
 use cogzilla_zonal::{PolygonMask, StatsOptions, zone_geometry_to_geojson, zone_value_to_json};
 
 use super::dataset::compute_dataset_polygon_stats_with_mode;
@@ -187,7 +187,7 @@ pub fn resolve_zone_crs_and_bbox(
         SpatialFilter::Unrestricted => SpatialFilter::Unrestricted,
         SpatialFilter::Empty => SpatialFilter::Empty,
         SpatialFilter::Bounds(wb) => {
-            if !wb.iter().all(|v| v.is_finite()) {
+            if !wb.iter().all(|v| v.is_finite()) || wb[0] < -180.0 || wb[2] > 180.0 {
                 SpatialFilter::Unrestricted
             } else if wb[2] < wb[0] || wb[3] < wb[1] {
                 SpatialFilter::Empty
@@ -207,49 +207,37 @@ pub fn resolve_zone_crs_and_bbox(
                         (wb[2] + 1e-6).min(360.0),
                         (wb[3] + 1e-6).min(90.0),
                     ]),
-                    Some(crs) => {
-                        let mut b = [
-                            f64::INFINITY,
-                            f64::INFINITY,
-                            f64::NEG_INFINITY,
-                            f64::NEG_INFINITY,
-                        ];
-                        let mut finite = true;
-                        'grid: for iy in 0..=4 {
-                            let la = wb[1] + (wb[3] - wb[1]) * (iy as f64) / 4.0;
-                            for ix in 0..=4 {
-                                let lo = wb[0] + (wb[2] - wb[0]) * (ix as f64) / 4.0;
-                                let (x, y) = crs.from_lonlat_deg(lo, la);
-                                if !x.is_finite() || !y.is_finite() {
-                                    finite = false;
-                                    break 'grid;
-                                }
-                                b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
-                            }
-                        }
-                        if !finite
-                            || !b[0].is_finite()
-                            || !b[1].is_finite()
-                            || b[2] <= b[0]
-                            || b[3] <= b[1]
-                        {
-                            SpatialFilter::Unrestricted
-                        } else {
-                            let (padx, pady) = ((b[2] - b[0]) * 0.01, (b[3] - b[1]) * 0.01);
-                            SpatialFilter::Bounds([
-                                b[0] - padx,
-                                b[1] - pady,
-                                b[2] + padx,
-                                b[3] + pady,
-                            ])
-                        }
-                    }
+                    Some(crs) => projected_zone_filter(crs, wb),
                 }
             }
         }
     };
 
     Ok((effective_crs, spatial_filter))
+}
+
+fn projected_zone_filter(crs: &CrsModel, wb: [f64; 4]) -> SpatialFilter {
+    // Mercator axes are monotone and Transformer::bounds includes polar arc extrema.
+    // Sampled edges alone cannot guarantee containment for arbitrary projections or datum shifts.
+    if !matches!(crs.datum_bridge(), DatumBridge::Wgs84)
+        || !matches!(
+            crs.projection(),
+            Projection::WebMercator | Projection::WorldMercator | Projection::PolarStereographic(_)
+        )
+        || wb[1] <= -90.0
+        || wb[3] >= 90.0
+    {
+        return SpatialFilter::Unrestricted;
+    }
+    match CrsModel::WGS84
+        .transformer_to(crs)
+        .bounds(Bounds::from_array(wb))
+    {
+        Ok(b) if b.is_finite() && b.min_x < b.max_x && b.min_y < b.max_y => {
+            SpatialFilter::Bounds(b.to_array())
+        }
+        _ => SpatialFilter::Unrestricted,
+    }
 }
 
 fn validate_geoparquet_projjson(

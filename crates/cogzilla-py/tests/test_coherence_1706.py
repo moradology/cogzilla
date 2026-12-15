@@ -438,6 +438,17 @@ def test_arrow_c_stream_gil_free_and_error_propagation(tmp_path: Path):
         cogzilla.burn_zones(grid, failing_reader, attribute="cls")
 
 
+def test_burn_zones_parquet_across_antimeridian(tmp_path: Path):
+    grid = cogzilla.GeoBox.from_bbox([178, -2, 182, 2], crs="EPSG:4326", width=8, height=8)
+    ring = [(-180, -1), (-178.5, -1), (-178.5, 1), (-180, 1), (-180, -1)]
+    path = tmp_path / "wrapped.parquet"
+    pq.write_table(pa.table({"geometry": [_make_ewkb_polygon(ring)], "cls": [7]}), path)
+
+    burned = cogzilla.burn_zones(grid, str(path), attribute="cls", source_crs="EPSG:4326")
+    assert int(burned[4, 5]) == 7
+    assert int(burned[4, 1]) == 0
+
+
 def test_burn_zones_arrow_and_plain_parquet_ewkb_srid_parity(tmp_path: Path):
     """burn_zones must preserve EWKB SRID (3857 and 900913) across Arrow and plain Parquet, and reject mixed SRIDs."""
     # EPSG:3857 grid covering [1_000_000, 2_000_000, 1_016_000, 2_016_000] (1000 m/pixel).

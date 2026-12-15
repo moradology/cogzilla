@@ -264,21 +264,48 @@ fn geoarrow_field_crs(field: &Field) -> Result<Option<CrsModel>, String> {
         .map_err(|err| format!("{}: {err}", unsupported()))
 }
 
+fn wkb_geometry_index(schema: &Schema) -> Result<usize, String> {
+    let is_binary = |field: &Field| {
+        matches!(
+            field.data_type(),
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+        )
+    };
+    let mut declared = schema.fields().iter().enumerate().filter(|(_, field)| {
+        matches!(
+            field
+                .metadata()
+                .get("ARROW:extension:name")
+                .map(String::as_str),
+            Some("geoarrow.wkb" | "ogc.wkb")
+        )
+    });
+    if let Some((idx, field)) = declared.next() {
+        if declared.next().is_some() {
+            return Err("Arrow stream declares multiple WKB geometry fields".into());
+        }
+        if !is_binary(field) {
+            return Err(format!(
+                "Arrow WKB geometry field '{}' must be binary",
+                field.name()
+            ));
+        }
+        return Ok(idx);
+    }
+    select_wkb_geometry_field(schema.fields().iter().map(|field| {
+        (field.name().as_str(), is_binary(field))
+    })).ok_or_else(|| {
+        "Arrow stream does not contain a WKB binary geometry column (Binary, LargeBinary or BinaryView)"
+            .to_string()
+    })
+}
+
 fn read_arrow_stream_wkb(
     reader: RecordBatchStreamReader,
     attribute: Option<&str>,
     has_explicit_crs: bool,
 ) -> Result<(Vec<ArrowWkbRow>, Option<CrsModel>), String> {
     let schema = reader.schema();
-    let geom_idx = select_wkb_geometry_field(schema.fields().iter().map(|field| {
-        (
-            field.name().as_str(),
-            matches!(
-                field.data_type(),
-                DataType::Binary | DataType::LargeBinary | DataType::BinaryView
-            ),
-        )
-    }));
     let mut attr_idx = None;
     for (idx, field) in schema.fields().iter().enumerate() {
         let name = field.name().as_str();
@@ -295,10 +322,7 @@ fn read_arrow_stream_wkb(
             "Arrow attribute column '{name}' not found in the zone stream"
         ));
     }
-    let geom_idx = geom_idx.ok_or_else(|| {
-        "Arrow stream does not contain a WKB binary geometry column (Binary, LargeBinary or BinaryView)"
-            .to_string()
-    })?;
+    let geom_idx = wkb_geometry_index(&schema)?;
     let detected_crs = match geoarrow_field_crs(schema.field(geom_idx)) {
         Ok(crs) => crs,
         Err(_) if has_explicit_crs => None,
