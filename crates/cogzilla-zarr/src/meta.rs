@@ -545,15 +545,28 @@ impl ArrayMeta {
         if let Some(Value::Array(entries)) = v.get("storage_transformers")
             && !entries.is_empty()
         {
-            if let Some(entry) = entries
-                .iter()
-                .find(|e| e.get("must_understand") != Some(&Value::Bool(false)))
-            {
+            for (index, entry) in entries.iter().enumerate() {
+                let invalid = |reason: &str| ZarrError::BadField {
+                    field: "storage_transformers",
+                    detail: format!("entry {index}: {reason}"),
+                };
+                let object = entry
+                    .as_object()
+                    .ok_or_else(|| invalid("expected an object"))?;
+                let name = object
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| invalid("expected a non-empty string name"))?;
+                if object.get("configuration").is_some_and(|v| !v.is_object()) {
+                    return Err(invalid("expected an object configuration"));
+                }
+                match object.get("must_understand") {
+                    Some(Value::Bool(false)) => continue,
+                    Some(Value::Bool(true)) | None => {}
+                    Some(_) => return Err(invalid("expected a boolean must_understand")),
+                }
                 note_unreadable(&mut unreadable, || {
-                    let name = entry
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("<unknown>");
                     UnreadableArray::unsupported_operation(
                         "storage_transformers",
                         format!("unsupported storage_transformers entry {name:?}"),

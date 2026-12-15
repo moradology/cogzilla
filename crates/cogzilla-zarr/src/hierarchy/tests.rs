@@ -869,3 +869,31 @@ async fn probe_variable_discovers_v3_and_v2_arrays_in_unlistable_stores_1830() {
         Err(ZarrError::GroupNotFound { .. })
     ));
 }
+
+#[test]
+fn malformed_storage_transformers_fail_listing() {
+    use serde_json::json;
+    let mut array: Value = serde_json::from_slice(sample_v3_array_json()).unwrap();
+    for entry in [
+        json!({"must_understand":false}),
+        json!({"name":"", "must_understand":false}),
+        json!({"name":1, "must_understand":false}),
+        json!({"name":"custom", "must_understand":"false"}),
+        json!({"name":"custom", "configuration":[], "must_understand":false}),
+        json!("custom"),
+    ] {
+        for entries in [json!([entry]), json!([{"name":"required"}, entry])] {
+            array["storage_transformers"] = entries;
+            assert!(
+                matches!(
+                    ArrayMeta::from_v3_value_listed(&array),
+                    Err(ZarrError::BadField {
+                        field: "storage_transformers",
+                        ..
+                    })
+                ),
+                "{entry}"
+            );
+        }
+    }
+}

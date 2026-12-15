@@ -1219,3 +1219,45 @@ fn cf_range_errors_preserve_adjacent_integer_labels() {
     let err = resolve_sel_range_indices_values(&spec[0], &coords, Some(&cf)).unwrap_err();
     assert!(matches!(err, ZarrError::SelOutOfRange { min, max, .. } if min != max));
 }
+
+#[test]
+fn cf_integer_ranges_preserve_nanosecond_bounds() {
+    let cf = CfTimeUnits::from_meta(&time_meta("seconds since 1970-01-01", None))
+        .unwrap()
+        .unwrap();
+    let coords = CoordValues::Int64(vec![1577836800, 1577836801]);
+    for (range, expected) in [
+        ("2020-01-01T00:00:00.000000001..", (1, 1577836801.)),
+        ("..2020-01-01T00:00:00.999999999", (0, 1577836800.)),
+    ] {
+        let spec = parse_sel_params(&[format!("time={range}")]).unwrap();
+        assert_eq!(
+            resolve_sel_range_indices_values(&spec[0], &coords, Some(&cf)).unwrap(),
+            vec![expected],
+            "{range}"
+        );
+    }
+}
+
+#[test]
+fn cf_narrow_integer_ranges_round_before_fractional_epoch() {
+    let mut meta = time_meta("minutes since 2020-01-01T00:00:00.5", None);
+    meta.dtype = SampleType::Int32;
+    let cf = CfTimeUnits::from_meta(&meta).unwrap().unwrap();
+    let coords = CoordValues::Numeric(vec![-2., -1., 0.]);
+    for (range, expected) in [
+        ("2019-12-31T23:59:00.500000001..", vec![(2, 0.)]),
+        ("..2019-12-31T23:59:00.499999999", vec![(0, -2.)]),
+        (
+            "2019-12-31T23:59:00.5..2019-12-31T23:59:00.5",
+            vec![(1, -1.)],
+        ),
+    ] {
+        let spec = parse_sel_params(&[format!("time={range}")]).unwrap();
+        assert_eq!(
+            resolve_sel_range_indices_for_array(&spec[0], &coords, &meta, Some(&cf)).unwrap(),
+            expected,
+            "{range}"
+        );
+    }
+}

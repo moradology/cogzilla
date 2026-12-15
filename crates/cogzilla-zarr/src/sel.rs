@@ -347,12 +347,19 @@ impl CfTimeUnits {
 
     /// Encode an ISO-8601 date/datetime string back into numeric CF time units.
     pub fn encode_iso(&self, iso: &str) -> Result<f64, ZarrError> {
+        let (seconds, fraction) = self.iso_parts(iso)?;
+        Ok((seconds as f64 + (fraction - self.ref_fraction)) / self.step_seconds)
+    }
+
+    // Keep the timestamp fraction separate from the whole-second offset so
+    // even a nanosecond remains distinguishable far from the reference date.
+    fn iso_parts(&self, iso: &str) -> Result<(i128, f64), ZarrError> {
         let dt = parse_iso_datetime(iso)?;
         let (days, sec_of_day) = dt.to_utc_days_and_secs(self.calendar)?;
-        let delta_secs = ((days - self.ref_days) * 86400 + (sec_of_day - self.ref_sec_of_day))
-            as f64
-            + (dt.frac_second - self.ref_fraction);
-        Ok(delta_secs / self.step_seconds)
+        let seconds = (i128::from(days) - i128::from(self.ref_days)) * 86400
+            + i128::from(sec_of_day)
+            - i128::from(self.ref_sec_of_day);
+        Ok((seconds, dt.frac_second))
     }
 }
 
@@ -936,7 +943,6 @@ pub fn resolve_sel_range_indices_for_array(
 ) -> Result<Vec<(usize, f64)>, ZarrError> {
     use cogzilla_raster::SampleType::*;
     if let CoordValues::Numeric(values) = coords
-        && cf_time.is_none()
         && matches!(meta.dtype, Int8 | Uint8 | Int16 | Uint16 | Int32 | Uint32)
         && meta.scale_offset_f64().is_none()
     {
@@ -945,7 +951,7 @@ pub fn resolve_sel_range_indices_for_array(
         return integer_range(
             spec,
             values.iter().map(|&v| v.is_finite().then_some(v as i128)),
-            None,
+            cf_time,
         );
     }
     resolve_sel_range_indices_values(spec, coords, cf_time)
@@ -957,10 +963,24 @@ fn integer_limits(
     cf_time: Option<&CfTimeUnits>,
 ) -> Result<(i128, i128), ZarrError> {
     if let Some(cf) = cf_time {
-        let (lo, hi) = range_bounds(spec, parts, |s| cf.encode_iso(s))?;
+        let (lo, hi) = range_bounds(spec, parts, |s| cf.iso_parts(s))?;
+        let step = cf.step_seconds as i128;
+        if step <= 0 || step as f64 != cf.step_seconds {
+            return Err(ZarrError::InvalidSel {
+                detail: "expected a positive whole-second CF time step".into(),
+            });
+        }
+        // All supported steps are whole seconds. Round to a second first,
+        // then use Euclidean division for bounds before and after the epoch.
         return Ok((
-            lo.map_or(i128::MIN, |n| n.ceil() as i128),
-            hi.map_or(i128::MAX, |n| n.floor() as i128),
+            lo.map_or(i128::MIN, |(seconds, fraction)| {
+                let ceil = seconds + i128::from(fraction > cf.ref_fraction);
+                -(-ceil).div_euclid(step)
+            }),
+            hi.map_or(i128::MAX, |(seconds, fraction)| {
+                let floor = seconds - i128::from(fraction < cf.ref_fraction);
+                floor.div_euclid(step)
+            }),
         ));
     }
     let parse_int = |s: &str, default| {
