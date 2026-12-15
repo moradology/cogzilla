@@ -437,11 +437,7 @@ pub fn compute_preview_dims(
             if max_s == 0 || (ifd_w <= max_s && ifd_h <= max_s) {
                 (ifd_w.min(2048), ifd_h.min(2048))
             } else {
-                let scale = (max_s as f64) / (ifd_w.max(ifd_h) as f64);
-                (
-                    ((ifd_w as f64 * scale).round() as u32).max(1),
-                    ((ifd_h as f64 * scale).round() as u32).max(1),
-                )
+                crate::plan::dims::max_size_dims(ifd_w, ifd_h, max_s.min(4096))
             }
         }
     }

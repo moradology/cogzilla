@@ -3,12 +3,12 @@
 use super::StacRouteMode;
 use crate::engine::TileEngine;
 use crate::http::band_request::{
-    BboxDimsQuery, aspect_preserving_dims, resolve_bbox_query_dims_with_ortho, resolve_resample,
+    BboxDimsQuery, resolve_bbox_query_dims_with_ortho, resolve_resample,
 };
 use crate::http::format::StacAssetLike;
 use crate::http::geo::{dataset_native_crs_and_bounds_with_ortho, reproject_wgs84_bounds};
 use crate::http::ogc::{OutputStyleSpec, build_resolved_style_for_output, build_style_for_output};
-use crate::http::parsing::{apply_info_bounds_crs_with_native, parse_wxh_ext, resolve_query_dims};
+use crate::http::parsing::{apply_info_bounds_crs_with_native, parse_wxh_ext};
 use crate::http::query::ParsedQuery;
 use crate::stac::{EpochFootprintMode, StacRasterAsset, select_stac_asset_names};
 use crate::stac::{StacItem, StacSource};
@@ -237,10 +237,12 @@ pub(super) fn primary_query_dims_with_ortho(
 ) -> (u32, u32) {
     match asset {
         StacRasterAsset::Cog(cog) => resolve_bbox_query_dims_with_ortho(engine, cog, query),
-        StacRasterAsset::Zarr(_) => {
-            let (dw, dh) = aspect_preserving_dims(query.dst_bbox, query.max_dim);
-            resolve_query_dims(dw, dh, query.q_w, query.q_h)
-        }
+        StacRasterAsset::Zarr(_) => cogzilla_tiler::plan::dims::bbox_aspect_dims(
+            query.dst_bbox,
+            query.max_dim,
+            query.q_w,
+            query.q_h,
+        ),
     }
 }
 

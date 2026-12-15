@@ -820,3 +820,84 @@ fn matrix_4_pgstac_boundary_and_pre_db_guard() {
         );
     });
 }
+
+#[test]
+fn aspect_sizing_3144() {
+    run_with_stack(|| async {
+        let engine = test_engine();
+        for (w, h) in [(5, 3), (1500, 2)] {
+            let tmp = TempDir::new(&format!("aspect_3144_{w}"));
+            let dem = tmp.join("dem.tif");
+            let item = tmp.join("item.json");
+            let mosaic = tmp.join("mosaic.json");
+            let zarr = tmp.join("store.zarr");
+            let east = f64::from(w) / 16.;
+            let north = f64::from(h) / 16.;
+            let bounds = [0., 0., east, north];
+            common::write_stripped_f32_geotiff(
+                &dem,
+                w,
+                h,
+                bounds,
+                4326,
+                &vec![10.; (w * h) as usize],
+            );
+            write_stac_item_json(&item, "test", bounds, &[("data", &dem)]);
+            fs::write(
+                &mosaic,
+                json!({
+                    "mosaicjson":"0.0.3", "minzoom":1, "maxzoom":18, "quadkey_zoom":1,
+                    "bounds":bounds, "tiles":{"1":[dem]}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let grid = Grid4326 {
+                width: w,
+                height: h,
+                origin_lon: 0.,
+                origin_lat: north,
+                px_w: 1. / 16.,
+                px_h: 1. / 16.,
+            };
+            write_zarr_v3_f32_4326(&zarr, "temp", grid, (w, h), |_, _| 10.);
+            let bbox = format!("bbox/0,0,{east},{north}");
+            for (route, path, extra) in [
+                ("cog", &dem, ""),
+                ("stac", &item, "&assets=data"),
+                ("mosaicjson", &mosaic, ""),
+                ("zarr", &zarr, "&variable=temp"),
+            ] {
+                let cases: &[(&str, &str, (u32, u32))] = if w == 5 {
+                    &[
+                        (&bbox, "width=2", (2, 2)),
+                        (&bbox, "height=2", (4, 2)),
+                        (&bbox, "max_size=2", (2, 2)),
+                    ]
+                } else {
+                    &[
+                        (&bbox, "height=2", (1500, 2)),
+                        ("preview", "height=2", (1500, 2)),
+                    ]
+                };
+                for &(endpoint, query, expected) in cases {
+                    if route == "mosaicjson" && endpoint == "preview" {
+                        continue; // MosaicJSON has no preview endpoint.
+                    }
+                    let uri = format!(
+                        "/{route}/{endpoint}.png?url={}{extra}&rescale=0,20&{query}",
+                        path.display()
+                    );
+                    let response = get(&engine, &uri).await;
+                    assert_eq!(
+                        response.status,
+                        StatusCode::OK,
+                        "{uri}: {}",
+                        String::from_utf8_lossy(&response.body)
+                    );
+                    assert_eq!(png_dims(&response.body), expected, "{uri}");
+                }
+            }
+        }
+    });
+}

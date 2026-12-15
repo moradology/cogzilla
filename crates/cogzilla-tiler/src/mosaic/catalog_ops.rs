@@ -716,10 +716,8 @@ pub fn resolve_mosaic_bbox_grid(
     } else {
         crate::stac::server_helpers::reproject_wgs84_bounds(wgs_bbox, &dst_crs)?
     };
-    let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
-        let (dw, dh) = crate::stac::server_helpers::aspect_preserving_dims(out_bbox, max_size);
-        crate::stac::server_helpers::resolve_query_dims(dw, dh, width, height)
-    });
+    let (out_w, out_h) = explicit_dims
+        .unwrap_or_else(|| crate::plan::dims::bbox_aspect_dims(out_bbox, max_size, width, height));
     Ok((dst_crs, dst_epsg, out_bbox, out_w, out_h))
 }
 
@@ -744,10 +742,8 @@ pub fn resolve_mosaic_feature_grid(
     } else {
         crate::stac::server_helpers::reproject_wgs84_bounds(bbox, &dst_crs)?
     };
-    let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
-        let (dw, dh) = crate::stac::server_helpers::aspect_preserving_dims(out_bbox, max_size);
-        crate::stac::server_helpers::resolve_query_dims(dw, dh, width, height)
-    });
+    let (out_w, out_h) = explicit_dims
+        .unwrap_or_else(|| crate::plan::dims::bbox_aspect_dims(out_bbox, max_size, width, height));
     Ok((dst_crs, dst_epsg, out_bbox, out_w, out_h))
 }
 

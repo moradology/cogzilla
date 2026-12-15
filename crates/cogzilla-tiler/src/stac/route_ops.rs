@@ -20,8 +20,7 @@ use crate::plan::RenderStyle;
 use crate::stac::item::EpochFootprintMode;
 use crate::stac::native_assets::NativeStacAsset;
 use crate::stac::server_helpers::{
-    aspect_preserving_dims, expression_parts, merge_per_asset_stats, reproject_wgs84_bounds,
-    resolve_query_dims, substitute_band_tokens,
+    expression_parts, merge_per_asset_stats, reproject_wgs84_bounds, substitute_band_tokens,
 };
 use crate::stac::server_ops::{
     check_epochs_intersect_tile_native, eval_post_dem_polygon_stats_native,
@@ -98,12 +97,14 @@ pub fn choose_stac_preview_plan<S: CogBlockStore>(
         };
         let eval_bbox = reproject_wgs84_bounds(bbox, &eval_crs)?;
         let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
-            let (dw, dh) = if crate::MaxSize::from_raw(max_size) == crate::MaxSize::Native {
+            if req_w.is_none()
+                && req_h.is_none()
+                && crate::MaxSize::from_raw(max_size) == crate::MaxSize::Native
+            {
                 crate::plan::dims::native_window_dims(bbox, source, full_w, full_h)
             } else {
-                aspect_preserving_dims(eval_bbox, max_size)
-            };
-            resolve_query_dims(dw, dh, req_w, req_h)
+                crate::plan::dims::bbox_aspect_dims(eval_bbox, max_size, req_w, req_h)
+            }
         });
         return Ok(StacPreviewPlan {
             render_bbox: eval_bbox,

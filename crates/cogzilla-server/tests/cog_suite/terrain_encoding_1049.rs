@@ -387,3 +387,46 @@ async fn nodata_height_fills_a_mosaic_tile_no_scene_reaches() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn single_scene_bbox_preserves_terrain_fill_3144() {
+    let dir = TempDir::new("terrain_3144");
+    let dem = dir.join("west.tif");
+    write_dem(&dem, false);
+    let mosaic = dir.join("single.json");
+    write_mosaicjson(&mosaic, &[&dem]);
+    let engine = test_engine();
+    let bbox = tile_lonlat_bbox();
+    for alg in ["terrarium", "terrainrgb"] {
+        for ext in ["png", "webp", "tif", "npy"] {
+            let mut previous = None;
+            for height in [0, 42] {
+                let params = format!(
+                    "algorithm={alg}&algorithm_params=%7B%22nodata_height%22%3A{height}%7D"
+                );
+                let url = |route: &str, path: &Path| {
+                    format!(
+                        "/{route}/bbox/{bbox}/8x8.{ext}?url={}&{params}",
+                        path.display()
+                    )
+                };
+                let uri = url("mosaicjson", &mosaic);
+                let actual = get(&engine, &uri).await;
+                let expected = get(&engine, &url("cog", &dem)).await;
+                assert_eq!(actual.status, StatusCode::OK, "{uri}");
+                assert_eq!(expected.status, StatusCode::OK, "{uri}");
+                assert_eq!(actual.body, expected.body, "{uri}");
+                assert_ne!(previous.as_ref(), Some(&actual.body), "{uri}");
+                previous = Some(actual.body.clone());
+                if ext == "png" {
+                    let (_, _, rgba) = decode_png_rgba(&actual.body);
+                    for (col, meters) in [(1, f64::from(ELEV_M)), (6, f64::from(height))] {
+                        let i = (4 * 8 + col) * 4;
+                        assert_eq!(rgba[i + 3], 255, "{uri}");
+                        assert!((decode_m(alg, &rgba[i..]) - meters).abs() < 0.11, "{uri}");
+                    }
+                }
+            }
+        }
+    }
+}

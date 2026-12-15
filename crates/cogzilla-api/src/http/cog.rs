@@ -1452,10 +1452,10 @@ async fn handle_cog_preview(
         (d, dst_bbox, out_w, out_h, dst_epsg)
     } else {
         let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
-            let scale = (pq.image_max_size() as f64) / (full.width.max(full.height) as f64);
-            resolve_query_dims(
-                ((full.width as f64 * scale.min(1.0)).ceil() as u32).max(1),
-                ((full.height as f64 * scale.min(1.0)).ceil() as u32).max(1),
+            cogzilla_tiler::plan::dims::preview_dims(
+                full.width,
+                full.height,
+                pq.image_max_size(),
                 pq.width,
                 pq.height,
             )
@@ -1765,12 +1765,13 @@ async fn compute_whole_cog_statistics_json(
     let ortho = pq.ortho_options();
     let json = if is_dem_alg {
         let bbox = cog_bounds(engine, &cogs[0], &ortho)?;
-        let (w, h) = cogzilla_tiler::plan::dims::max_size_dims(
+        let (out_w, out_h) = cogzilla_tiler::plan::dims::preview_dims(
             full.width,
             full.height,
-            pq.max_size.capped(4096),
+            pq.image_max_size(),
+            pq.width,
+            pq.height,
         );
-        let (out_w, out_h) = resolve_query_dims(w, h, pq.width, pq.height);
         let bands = build_dem_bands(pq, &cogs)?;
         let stats_opts = build_stats_options(pq, false)?;
         compute_cog_whole_dem_stats(
