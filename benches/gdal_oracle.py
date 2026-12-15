@@ -46,15 +46,21 @@ def _read_gdal_reference(kind: str, spec: tuple, xyz: tuple[int, int, int], fixt
     if kind == "single":
         cog_name, bands = spec
         with RioReader(str(fixtures_dir / cog_name)) as src:
-            img = src.tile(x, y, z, indexes=bands, resampling_method="bilinear")
+            img = src.tile(
+                x, y, z, indexes=bands, resampling_method="bilinear", reproject_method="bilinear"
+            )
             gd = img.data.astype(np.float32)
             return np.where(img.mask[None, :, :] == 0, np.nan, gd)
 
     if kind == "ndvi":
         cog_name, bands = spec
         with RioReader(str(fixtures_dir / cog_name)) as src:
-            img = src.tile(x, y, z, indexes=bands, resampling_method="bilinear")
-            gd = img.data.astype(np.float32)
+            # Read all bands and slice rather than passing a 2-band subset to
+            # WarpedVRT, avoiding rio-tiler's partial-band VRT resampling path.
+            img = src.tile(
+                x, y, z, resampling_method="bilinear", reproject_method="bilinear"
+            )
+            gd = img.data[[b - 1 for b in bands]].astype(np.float32)
             gd = np.where(img.mask[None, :, :] == 0, np.nan, gd)
         a, b = gd[0], gd[1]
         denom = a + b
@@ -66,7 +72,9 @@ def _read_gdal_reference(kind: str, spec: tuple, xyz: tuple[int, int, int], fixt
         planes = []
         for cog_name in spec:
             with RioReader(str(fixtures_dir / cog_name)) as src:
-                img = src.tile(x, y, z, indexes=[1], resampling_method="bilinear")
+                img = src.tile(
+                    x, y, z, indexes=[1], resampling_method="bilinear", reproject_method="bilinear"
+                )
                 plane = img.data[0].astype(np.float32)
                 plane = np.where(img.mask == 0, np.nan, plane)
                 planes.append(plane)
@@ -75,8 +83,12 @@ def _read_gdal_reference(kind: str, spec: tuple, xyz: tuple[int, int, int], fixt
     if kind == "sar_rgb":
         vv_name, vh_name = spec
         with RioReader(str(fixtures_dir / vv_name)) as rvv, RioReader(str(fixtures_dir / vh_name)) as rvh:
-            a1 = rvv.tile(x, y, z, indexes=[1], resampling_method="bilinear")
-            a2 = rvh.tile(x, y, z, indexes=[1], resampling_method="bilinear")
+            a1 = rvv.tile(
+                x, y, z, indexes=[1], resampling_method="bilinear", reproject_method="bilinear"
+            )
+            a2 = rvh.tile(
+                x, y, z, indexes=[1], resampling_method="bilinear", reproject_method="bilinear"
+            )
             vv = np.where(a1.mask == 0, np.nan, a1.data[0].astype(np.float32))
             vh = np.where(a2.mask == 0, np.nan, a2.data[0].astype(np.float32))
         with np.errstate(divide="ignore", invalid="ignore"):
