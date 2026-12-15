@@ -391,8 +391,7 @@ pub fn render_terrain_tile<const N: usize>(
         return empty_terrain_tile_bytes(N as u32, missing, format);
     }
     let missing_planes = terrain_missing_planes(algorithm);
-    let (c0, c1, r0, r1) = plan.src_pixel_bounds();
-    let clean = plan.all_in_bounds() && src.is_clean_inbounds(c0, c1, r0, r1);
+    let clean = super::clean_sampler(plan, resample)(src);
 
     let encode_px = |v: f32| -> [u8; 3] { encode_terrain_pixel(algorithm, v) };
     let (scale_x, scale_y) = coord_plan_scale(plan);
@@ -1552,8 +1551,7 @@ pub(super) fn sample_halo_plane_into<const N: usize>(
     halo: usize,
     elev: &mut [f32],
 ) -> (bool, bool) {
-    let (c0, c1, r0, r1) = plan.src_pixel_bounds();
-    let clean = plan.all_in_bounds() && src.is_clean_inbounds(c0, c1, r0, r1);
+    let clean = super::clean_sampler(plan, resample)(src);
     let (scale_x, scale_y) = coord_plan_scale(plan);
     let widen = resample != ResampleMode::Nearest && plan_widened_scale(plan, resample).is_some();
     let wide = widen.then(|| WidenedSampler::new(resample, scale_x, scale_y));

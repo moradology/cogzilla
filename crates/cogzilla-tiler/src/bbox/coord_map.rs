@@ -66,7 +66,9 @@ impl BboxCoordMap {
                     (f32::NAN, f32::NAN)
                 }
             }
-            Self::Grid2D { grid_u, grid_v } => Self::eval_grid2d(grid_u, grid_v, px, py, w, h),
+            Self::Grid2D { grid_u, grid_v } => {
+                cogzilla_raster::grid::eval_grid_uv(grid_u, grid_v, px, py, w, h)
+            }
             Self::Grid2DMasked {
                 grid_u,
                 grid_v,
@@ -76,33 +78,9 @@ impl BboxCoordMap {
                 if (mask_bits[idx >> 5] & (1u32 << (idx & 31))) == 0 {
                     return (f32::NAN, f32::NAN);
                 }
-                Self::eval_grid2d(grid_u, grid_v, px, py, w, h)
+                cogzilla_raster::grid::eval_grid_uv(grid_u, grid_v, px, py, w, h)
             }
         }
-    }
-
-    #[inline]
-    pub(super) fn eval_grid2d(
-        grid_u: &[f32; 289],
-        grid_v: &[f32; 289],
-        px: usize,
-        py: usize,
-        w: usize,
-        h: usize,
-    ) -> (f32, f32) {
-        let gy_f = (py as f32) * (16.0f32 / (h as f32));
-        let gy = (gy_f as usize).min(15);
-        let ty = gy_f - (gy as f32);
-        let r0 = gy * 17;
-        let r1 = (gy + 1) * 17;
-        let gx_f = (px as f32) * (16.0f32 / (w as f32));
-        let gx = (gx_f as usize).min(15);
-        let tx = gx_f - (gx as f32);
-        let u_l = grid_u[r0 + gx] + (grid_u[r1 + gx] - grid_u[r0 + gx]) * ty;
-        let u_r = grid_u[r0 + gx + 1] + (grid_u[r1 + gx + 1] - grid_u[r0 + gx + 1]) * ty;
-        let v_l = grid_v[r0 + gx] + (grid_v[r1 + gx] - grid_v[r0 + gx]) * ty;
-        let v_r = grid_v[r0 + gx + 1] + (grid_v[r1 + gx + 1] - grid_v[r0 + gx + 1]) * ty;
-        (u_l + (u_r - u_l) * tx, v_l + (v_r - v_l) * tx)
     }
 
     /// Visit every pixel `(idx, u, v)` in row-major order without materializing a dense 2D map.
@@ -188,28 +166,16 @@ impl BboxCoordMap {
                 }
             }
             Self::Grid2D { grid_u, grid_v } => {
-                let inv_w = 16.0f32 / (w as f32);
-                let inv_h = 16.0f32 / (h as f32);
                 for py in 0..h {
                     check()?;
-                    let gy_f = (py as f32) * inv_h;
-                    let gy = (gy_f as usize).min(15);
-                    let ty = gy_f - (gy as f32);
-                    let r0 = gy * 17;
-                    let r1 = (gy + 1) * 17;
-                    let row_off = py * w;
-                    for px in 0..w {
-                        let gx_f = (px as f32) * inv_w;
-                        let gx = (gx_f as usize).min(15);
-                        let tx = gx_f - (gx as f32);
-                        let u_l = grid_u[r0 + gx] + (grid_u[r1 + gx] - grid_u[r0 + gx]) * ty;
-                        let u_r =
-                            grid_u[r0 + gx + 1] + (grid_u[r1 + gx + 1] - grid_u[r0 + gx + 1]) * ty;
-                        let v_l = grid_v[r0 + gx] + (grid_v[r1 + gx] - grid_v[r0 + gx]) * ty;
-                        let v_r =
-                            grid_v[r0 + gx + 1] + (grid_v[r1 + gx + 1] - grid_v[r0 + gx + 1]) * ty;
-                        f(row_off + px, u_l + (u_r - u_l) * tx, v_l + (v_r - v_l) * tx);
-                    }
+                    cogzilla_raster::grid::for_each_grid_row_uv(
+                        grid_u,
+                        grid_v,
+                        py,
+                        w,
+                        h,
+                        |px, u, v| f(py * w + px, u, v),
+                    );
                 }
             }
             Self::Grid2DMasked {
@@ -217,33 +183,23 @@ impl BboxCoordMap {
                 grid_v,
                 mask_bits,
             } => {
-                let inv_w = 16.0f32 / (w as f32);
-                let inv_h = 16.0f32 / (h as f32);
                 for py in 0..h {
                     check()?;
-                    let gy_f = (py as f32) * inv_h;
-                    let gy = (gy_f as usize).min(15);
-                    let ty = gy_f - (gy as f32);
-                    let r0 = gy * 17;
-                    let r1 = (gy + 1) * 17;
-                    let row_off = py * w;
-                    for px in 0..w {
-                        let idx = row_off + px;
-                        if (mask_bits[idx >> 5] & (1u32 << (idx & 31))) == 0 {
-                            f(idx, f32::NAN, f32::NAN);
-                            continue;
-                        }
-                        let gx_f = (px as f32) * inv_w;
-                        let gx = (gx_f as usize).min(15);
-                        let tx = gx_f - (gx as f32);
-                        let u_l = grid_u[r0 + gx] + (grid_u[r1 + gx] - grid_u[r0 + gx]) * ty;
-                        let u_r =
-                            grid_u[r0 + gx + 1] + (grid_u[r1 + gx + 1] - grid_u[r0 + gx + 1]) * ty;
-                        let v_l = grid_v[r0 + gx] + (grid_v[r1 + gx] - grid_v[r0 + gx]) * ty;
-                        let v_r =
-                            grid_v[r0 + gx + 1] + (grid_v[r1 + gx + 1] - grid_v[r0 + gx + 1]) * ty;
-                        f(idx, u_l + (u_r - u_l) * tx, v_l + (v_r - v_l) * tx);
-                    }
+                    cogzilla_raster::grid::for_each_grid_row_uv(
+                        grid_u,
+                        grid_v,
+                        py,
+                        w,
+                        h,
+                        |px, u, v| {
+                            let idx = py * w + px;
+                            if mask_bits[idx >> 5] & (1u32 << (idx & 31)) == 0 {
+                                f(idx, f32::NAN, f32::NAN);
+                            } else {
+                                f(idx, u, v);
+                            }
+                        },
+                    );
                 }
             }
         }

@@ -79,22 +79,7 @@ fn adaptive_low_zoom_matches_exact_projection_within_0_1_px() {
         let eval_plan_px = |px: usize, py: usize| -> (f32, f32) {
             match &plan {
                 CoordPlan::Exact2D { u, v, .. } => (u[py * 256 + px], v[py * 256 + px]),
-                CoordPlan::Grid2D { grid_u, grid_v, .. } => {
-                    let cell_px = 256 / (crate::GRID_DIM - 1);
-                    let gx = (px / cell_px).min(crate::GRID_DIM - 2);
-                    let gy = (py / cell_px).min(crate::GRID_DIM - 2);
-                    let fx = (px - gx * cell_px) as f32 / (cell_px as f32);
-                    let fy = (py - gy * cell_px) as f32 / (cell_px as f32);
-                    let i00 = gy * crate::GRID_DIM + gx;
-                    let i10 = i00 + 1;
-                    let i01 = i00 + crate::GRID_DIM;
-                    let i11 = i01 + 1;
-                    let u = (grid_u[i00] + (grid_u[i10] - grid_u[i00]) * fx) * (1.0 - fy)
-                        + (grid_u[i01] + (grid_u[i11] - grid_u[i01]) * fx) * fy;
-                    let v = (grid_v[i00] + (grid_v[i10] - grid_v[i00]) * fx) * (1.0 - fy)
-                        + (grid_v[i01] + (grid_v[i11] - grid_v[i01]) * fx) * fy;
-                    (u, v)
-                }
+                CoordPlan::Grid2D(grid) => grid.eval_uv(px, py),
                 CoordPlan::Separable1D { u, v, .. } => (u[px], v[py]),
             }
         };
@@ -177,9 +162,10 @@ fn grid2d_gate_raster(
 
 /// Pixels of a `Grid2D` plan whose interpolated centre lies inside the raster sample extent.
 fn grid2d_pixels_in_raster(plan: &CoordPlan<256>, npx: u32) -> usize {
-    let CoordPlan::Grid2D { grid_u, grid_v, .. } = plan else {
+    let CoordPlan::Grid2D(grid) = plan else {
         panic!("expected Grid2D");
     };
+    let (grid_u, grid_v) = grid.knots();
     let hi = npx as f32 - 0.5;
     let mut n = 0;
     for py in 0..256usize {
@@ -209,7 +195,7 @@ fn low_zoom_smooth_tiles_are_promoted_to_grid2d() {
         let plan =
             CoordPlan::<256>::build(&crs, &c2p, None, 16, 16, tile).expect("tile holds the raster");
         assert!(
-            matches!(plan, CoordPlan::Grid2D { .. }),
+            matches!(plan, CoordPlan::Grid2D(_)),
             "z2/{x}/{y} must use the 17x17 grid"
         );
         assert!(grid2d_pixels_in_raster(&plan, 16) > 0);
@@ -300,7 +286,7 @@ fn grid2d_plans_always_hold_a_pixel_inside_the_raster() {
         for y in 0..(1u32 << z) {
             for x in 0..(1u32 << z) {
                 let tile = TileCoord::new(z, x, y);
-                if let Some(plan @ CoordPlan::Grid2D { .. }) =
+                if let Some(plan @ CoordPlan::Grid2D(_)) =
                     CoordPlan::<256>::build(&crs, &c2p, None, 16, 16, tile)
                 {
                     grids += 1;
@@ -327,7 +313,7 @@ fn grid2d_raster_gate_leaves_source_bounds_pixel_exact() {
     let plan =
         CoordPlan::<256>::build(&crs, &c2p, None, 4096, 4096, TileCoord::new(13, 1290, 3037))
             .unwrap();
-    assert!(matches!(plan, CoordPlan::Grid2D { .. }));
+    assert!(matches!(plan, CoordPlan::Grid2D(_)));
     assert_eq!(plan.src_pixel_bounds(), (0, 36, 2654, 2686));
     assert!(plan.all_in_bounds());
 
@@ -341,7 +327,7 @@ fn grid2d_raster_gate_leaves_source_bounds_pixel_exact() {
 
 #[test]
 fn grid2d_touches_raster_is_exact_per_pixel() {
-    use crate::plan::grid2d_touches_raster;
+    use cogzilla_raster::grid::grid_touches_raster;
     const G: usize = crate::GRID_DIM;
     // Affine grid `u = u0 + a*px + b*py`, `v = v0 + c*px + d*py` over a 256 px tile.
     let grid = |u0: f32, v0: f32, a: f32, b: f32, c: f32, d: f32| {
@@ -360,14 +346,14 @@ fn grid2d_touches_raster_is_exact_per_pixel() {
 
     // wholly left of the raster
     let (gu, gv) = grid(-300.0, 10.0, 1.0, 0.0, 0.0, 1.0);
-    assert!(!grid2d_touches_raster::<256>(&gu, &gv, hi, hi));
+    assert!(!grid_touches_raster(&gu, &gv, 256, 256, hi, hi));
 
     // only the last sampled pixel column (px 255) reaches the raster's left edge
     let (gu, gv) = grid(-255.5, 10.0, 1.0, 0.0, 0.0, 0.25);
-    assert!(grid2d_touches_raster::<256>(&gu, &gv, hi, hi));
+    assert!(grid_touches_raster(&gu, &gv, 256, 256, hi, hi));
     // one output pixel further left: the knot at px 256 is on the edge, no sampled pixel is
     let (gu, gv) = grid(-256.5, 10.0, 1.0, 0.0, 0.0, 0.25);
-    assert!(!grid2d_touches_raster::<256>(&gu, &gv, hi, hi));
+    assert!(!grid_touches_raster(&gu, &gv, 256, 256, hi, hi));
 
     // 45-degree footprint (`v - v0 >= |u - u0|`) whose edge passes 0.7 px outside the raster's
     // bottom-left corner `(-0.5, 99.5)`: cells along that edge have bounding boxes that overlap
@@ -391,10 +377,10 @@ fn grid2d_touches_raster_is_exact_per_pixel() {
         cell_box_overlaps,
         "case must defeat a bounding-box-only test"
     );
-    assert!(!grid2d_touches_raster::<256>(&gu, &gv, hi, hi));
+    assert!(!grid_touches_raster(&gu, &gv, 256, 256, hi, hi));
     // three pixels closer: the edge now cuts the corner and pixels land inside
     let (gu, gv) = grid(-60.0, 38.0, k, -k, k, k);
-    assert!(grid2d_touches_raster::<256>(&gu, &gv, hi, hi));
+    assert!(grid_touches_raster(&gu, &gv, 256, 256, hi, hi));
 }
 
 #[test]
@@ -961,7 +947,7 @@ fn geostationary_full_disk_bounds_and_coord_plan_limb_behavior() {
     let conus_plan =
         CoordPlan::<256>::build(&crs, &c2p, None, 5424, 5424, TileCoord::new(10, 280, 385))
             .expect("CONUS interior tile must intersect GOES-16");
-    assert!(matches!(conus_plan, CoordPlan::Grid2D { .. }));
+    assert!(matches!(conus_plan, CoordPlan::Grid2D(_)));
 
     // Far-hemisphere tile (Tokyo ~139.7E, 35.7N: z=5, x=28, y=12) returns None cleanly
     assert!(
