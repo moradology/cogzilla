@@ -220,6 +220,7 @@ fn sample_nearest_block_run(
         BandData::U16 { data, nodata: None } => {
             let row = &data[row_off..row_end];
             for (o, &x) in dst.iter_mut().zip(lx.iter()) {
+                // SAFETY: Every x is at most max_lx and row includes that element.
                 *o = unsafe { *row.get_unchecked(x as usize) } as f32;
             }
         }
@@ -230,6 +231,7 @@ fn sample_nearest_block_run(
             let row = &data[row_off..row_end];
             let nd = *nd;
             for (o, &x) in dst.iter_mut().zip(lx.iter()) {
+                // SAFETY: Every x is at most max_lx and row includes that element.
                 let v = unsafe { *row.get_unchecked(x as usize) };
                 *o = if v == nd { f32::NAN } else { v as f32 };
             }
@@ -237,6 +239,7 @@ fn sample_nearest_block_run(
         BandData::U8 { data, nodata: None } => {
             let row = &data[row_off..row_end];
             for (o, &x) in dst.iter_mut().zip(lx.iter()) {
+                // SAFETY: Every x is at most max_lx and row includes that element.
                 *o = unsafe { *row.get_unchecked(x as usize) } as f32;
             }
         }
@@ -247,6 +250,7 @@ fn sample_nearest_block_run(
             let row = &data[row_off..row_end];
             let nd = *nd;
             for (o, &x) in dst.iter_mut().zip(lx.iter()) {
+                // SAFETY: Every x is at most max_lx and row includes that element.
                 let v = unsafe { *row.get_unchecked(x as usize) };
                 *o = if v == nd { f32::NAN } else { v as f32 };
             }
@@ -269,11 +273,13 @@ fn sample_nearest_block_run(
             match *nodata {
                 None => {
                     for (o, &x) in dst.iter_mut().zip(lx.iter()) {
+                        // SAFETY: The row contains max_lx + 1 triplets and the validated channel is below three.
                         *o = unsafe { *row.get_unchecked((x as usize) * 3 + ch) } as f32;
                     }
                 }
                 Some(nd) => {
                     for (o, &x) in dst.iter_mut().zip(lx.iter()) {
+                        // SAFETY: The row contains max_lx + 1 triplets and the validated channel is below three.
                         let v = unsafe { *row.get_unchecked((x as usize) * 3 + ch) };
                         *o = if v == nd { f32::NAN } else { v as f32 };
                     }
@@ -536,17 +542,24 @@ fn bilinear_typed_loop<const CLEAN: bool, T: Copy>(
             let x = lx[i] as usize;
             // SAFETY: caller sliced `row0`/`row1` to `max_lx + 2` and `x <= max_lx`.
             let v00 = to_f32(unsafe { *row0.get_unchecked(x) });
+            // SAFETY: Both rows contain max_lx + 2 samples and x <= max_lx.
             let v10 = to_f32(unsafe { *row0.get_unchecked(x + 1) });
+            // SAFETY: Both rows contain max_lx + 2 samples and x <= max_lx.
             let v01 = to_f32(unsafe { *row1.get_unchecked(x) });
+            // SAFETY: Both rows contain max_lx + 2 samples and x <= max_lx.
             let v11 = to_f32(unsafe { *row1.get_unchecked(x + 1) });
             dst[i] = blend_quad::<CLEAN>(v00, v10, v01, v11, fx[i], fy);
         }
     } else {
         for i in 0..dst.len() {
             let x = lx[i] as usize;
+            // SAFETY: Both rows contain max_lx + 2 samples and x <= max_lx.
             let v00 = apply_nd_scale(to_f32(unsafe { *row0.get_unchecked(x) }), nd_ov, sc_off);
+            // SAFETY: Both rows contain max_lx + 2 samples and x <= max_lx.
             let v10 = apply_nd_scale(to_f32(unsafe { *row0.get_unchecked(x + 1) }), nd_ov, sc_off);
+            // SAFETY: Both rows contain max_lx + 2 samples and x <= max_lx.
             let v01 = apply_nd_scale(to_f32(unsafe { *row1.get_unchecked(x) }), nd_ov, sc_off);
+            // SAFETY: Both rows contain max_lx + 2 samples and x <= max_lx.
             let v11 = apply_nd_scale(to_f32(unsafe { *row1.get_unchecked(x + 1) }), nd_ov, sc_off);
             dst[i] = blend_quad::<CLEAN>(v00, v10, v01, v11, fx[i], fy);
         }
@@ -666,14 +679,18 @@ fn sample_bilinear_block_run<const CLEAN: bool>(
             };
             for i in 0..dst.len() {
                 let x3 = (lx[i] as usize) * 3 + ch;
+                // SAFETY: Both RGB rows include the next triplet and ch < 3.
                 let v00 = apply_nd_scale(to_f32(unsafe { *row0.get_unchecked(x3) }), nd_ov, sc_off);
                 let v10 = apply_nd_scale(
+                    // SAFETY: Both RGB rows include the next triplet and ch < 3.
                     to_f32(unsafe { *row0.get_unchecked(x3 + 3) }),
                     nd_ov,
                     sc_off,
                 );
+                // SAFETY: Both RGB rows include the next triplet and ch < 3.
                 let v01 = apply_nd_scale(to_f32(unsafe { *row1.get_unchecked(x3) }), nd_ov, sc_off);
                 let v11 = apply_nd_scale(
+                    // SAFETY: Both RGB rows include the next triplet and ch < 3.
                     to_f32(unsafe { *row1.get_unchecked(x3 + 3) }),
                     nd_ov,
                     sc_off,

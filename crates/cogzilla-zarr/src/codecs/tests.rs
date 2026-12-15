@@ -22,6 +22,7 @@ fn make_meta(
         attributes: Default::default(),
         unreadable: None,
         cf_unsigned: false,
+        stage_plan: None,
     }
 }
 
@@ -1303,4 +1304,165 @@ fn raw_lz4_bridge_distinguishes_limit_from_malformed() {
     assert_eq!(err.kind(), K::Corrupt);
     assert!(matches!(err, ZarrError::Codec { codec, chunk_key, detail }
         if codec == "lz4" && chunk_key == "c" && detail == blosc_decode::lz4::Error::Malformed.to_string()));
+}
+
+fn v3_stage_metadata(dtype: &str, codecs: Value) -> Value {
+    serde_json::json!({
+        "zarr_format":3, "node_type":"array", "shape":[2,3], "data_type":dtype,
+        "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,3]}},
+        "chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},
+        "fill_value":0,"codecs":codecs
+    })
+}
+
+fn sharded_codecs(inner: Value) -> Value {
+    serde_json::json!([{"name":"sharding_indexed","configuration":{
+        "chunk_shape":[2,3], "codecs":inner,
+        "index_codecs":[{"name":"bytes","configuration":{"endian":"little"}}]
+    }}])
+}
+
+#[tokio::test]
+async fn bytes_endian_follows_wire_dtype_at_open_2961() {
+    use serde_json::json;
+    use std::sync::Arc;
+    for filter in [
+        json!({"name":"fixedscaleoffset","configuration":{"scale":1,"offset":0,"dtype":"float64","astype":"u1"}}),
+        json!({"name":"numcodecs.astype","configuration":{"encode_dtype":"|u1","decode_dtype":"float64"}}),
+    ] {
+        let chain =
+            json!([filter,{"name":"transpose","configuration":{"order":[1,0]}},{"name":"bytes"}]);
+        for codecs in [chain.clone(), sharded_codecs(chain)] {
+            let doc = v3_stage_metadata("float64", codecs);
+            let mut store = crate::MemoryStore::new();
+            store.insert("zarr.json", serde_json::to_vec(&doc).unwrap());
+            let array = crate::ZarrArray::open(&store, "").await.unwrap();
+            let zv = zarr_virtual::ArrayMeta::from_v3_value(&doc).unwrap();
+            for meta in [
+                array.meta(),
+                &ArrayMeta::from_v3_value(&doc).unwrap(),
+                &ArrayMeta::from_zv_v3(&zv).unwrap(),
+            ] {
+                let cfg = crate::ShardingConfig::from_meta(meta).unwrap();
+                let (shape, codecs) = match &cfg {
+                    Some(c) => (&c.inner_chunk_shape, &c.inner_codecs),
+                    None => (&meta.chunk_shape, &meta.codecs),
+                };
+                let plan = StagePlan::resolve(meta, shape, codecs, "c").unwrap();
+                assert!(Arc::ptr_eq(&plan, meta.stage_plan.as_ref().unwrap()));
+                assert_eq!(plan.stages[0].wire_dtype, SampleType::Uint8);
+                assert_eq!(plan.stages[2].itemsize, 1);
+                assert_eq!(&*plan.stages[2].shape, &[3, 2]);
+                assert_eq!(max_decoded_bytes_per_sample(meta).unwrap(), 8);
+                let decoded =
+                    decode_chunk_with_shape(meta, shape, codecs, &[1, 4, 2, 5, 3, 6], "c").unwrap();
+                assert_eq!(
+                    decoded,
+                    (1..=6)
+                        .flat_map(|n| f64::from(n).to_ne_bytes())
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+    let widening =
+        json!([{"name":"astype","configuration":{"encode_dtype":"<u2"}},{"name":"bytes"}]);
+    assert!(matches!(
+        ArrayMeta::from_v3_value(&v3_stage_metadata("uint8", widening.clone())),
+        Err(ZarrError::BadField {
+            field: "codecs[].configuration.endian",
+            ..
+        })
+    ));
+    let meta =
+        ArrayMeta::from_v3_value(&v3_stage_metadata("uint8", sharded_codecs(widening))).unwrap();
+    assert!(matches!(
+        crate::ShardingConfig::from_meta(&meta),
+        Err(ZarrError::BadField {
+            field: "sharding_indexed.codecs[].configuration.endian",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn changed_codec_metadata_invalidates_plan_and_oversize_axis_is_rejected() {
+    use serde_json::json;
+    let mut meta = ArrayMeta::from_v3_value(&v3_stage_metadata(
+        "uint8",
+        json!([
+            {"name":"transpose","configuration":{"order":[0,1]}},{"name":"bytes"}
+        ]),
+    ))
+    .unwrap();
+    assert!(meta.stage_plan.is_some());
+    meta.codecs[0].configuration = json!({"order":[4294967296u64,1]});
+    assert!(
+        matches!(decode_chunk_bytes(&meta, &[1;6],"key"),Err(ZarrError::Codec {codec,chunk_key,..}) if codec=="transpose" && chunk_key=="key")
+    );
+}
+
+#[test]
+fn string_shard_rejects_invalid_explicit_endian() {
+    let codecs = sharded_codecs(serde_json::json!([
+        {"name":"bytes","configuration":{"endian":false}}
+    ]));
+    let mut doc = v3_stage_metadata("string", codecs);
+    doc["fill_value"] = serde_json::json!("");
+    let meta = ArrayMeta::from_v3_value(&doc).unwrap();
+    assert!(matches!(
+        crate::ShardingConfig::from_meta(&meta),
+        Err(ZarrError::BadField {
+            field: "sharding_indexed.codecs[].configuration.endian",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn shard_index_location_must_be_a_string() {
+    use serde_json::json;
+    for bad in [json!(null), json!(false), json!(1), json!([])] {
+        let mut codecs = sharded_codecs(json!([{"name":"bytes"}]));
+        codecs[0]["configuration"]["index_location"] = bad;
+        let meta = ArrayMeta::from_v3_value(&v3_stage_metadata("uint8", codecs)).unwrap();
+        assert!(matches!(
+            crate::ShardingConfig::from_meta(&meta),
+            Err(ZarrError::BadField {
+                field: "sharding_indexed.configuration.index_location",
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn storage_hex_fill_must_match_declared_precision() {
+    use serde_json::json;
+    let cases = [
+        ("float16", "0x3c00"),
+        ("float32", "0x3f800000"),
+        ("float64", "0x3ff0000000000000"),
+    ];
+    for (dtype, expected) in cases {
+        let mut doc = v3_stage_metadata(
+            dtype,
+            json!([{"name":"bytes","configuration":{"endian":"little"}}]),
+        );
+        for (_, value) in cases {
+            doc["fill_value"] = json!(value);
+            let result = ArrayMeta::from_v3_value(&doc);
+            if value == expected {
+                assert_eq!(result.unwrap().fill_value, Some(1.0));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ZarrError::BadField {
+                        field: "fill_value",
+                        ..
+                    })
+                ));
+            }
+        }
+    }
 }

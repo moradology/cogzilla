@@ -1,5 +1,5 @@
 //! Consuming mosaic reduction state machine (SM-3: `OpenFold<T>` -> `ClosedFold<T>`),
-//! unified `Selection::First` pixel accumulator ([`FirstAccumulator`]), and unified
+//! unified `Selection::First` pixel accumulator ([`FirstCanvas`]), and unified
 //! per-scene error/out-of-bounds tracker ([`SceneErrorTracker`]).
 //!
 //! Enforces by construction that once a pixel-selection reduction reaches completion (e.g.
@@ -13,7 +13,7 @@ use cogzilla_kernel::OutputFormat;
 #[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
 use cogzilla_kernel::pixel_selection::Selected;
 use cogzilla_kernel::pixel_selection::{Fold, Sample, Selection};
-use cogzilla_raster::SampleType;
+use cogzilla_raster::{BandValidityRule, NumericEligibility, Opacity, SampleType};
 
 use crate::array_type::{DtypeRule, SceneRounding};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -21,10 +21,7 @@ use crate::block_store::CogBlockStore;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::cog::TilerContext;
 use crate::error::{TilerError, asset_fetch_error};
-use crate::mosaic::engine::{
-    FloatPixel, composite_float_first, composite_float_first_with, composite_rgba_first,
-    is_skippable_scene_error,
-};
+use crate::mosaic::engine::{FloatPixel, composite_rgba_first, is_skippable_scene_error};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::mosaic::gpu::FoldGpuExt;
 #[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
@@ -369,42 +366,155 @@ impl<T: Sample> ClosedFold<T> {
     }
 }
 
-/// Front-to-back (`Selection::First`) pixel accumulator for RGBA, `f32`, and `f64` mosaics.
-pub(crate) enum FirstAccumulator {
+/// One whole-scene tuple wins a pixel, including any NaN bands it contains.
+#[cfg_attr(test, derive(Clone))]
+pub(crate) struct FirstAccumulator<T> {
+    bands: Option<usize>,
+    buf: Vec<T>,
+    filled_mask: Vec<bool>,
+    filled: usize,
+}
+
+impl<T: FloatPixel> FirstAccumulator<T> {
+    fn new(n_px: usize, bands: Option<usize>) -> Self {
+        Self {
+            bands,
+            buf: vec![T::NAN; bands.unwrap_or(0).saturating_mul(n_px)],
+            filled_mask: vec![false; n_px],
+            filled: 0,
+        }
+    }
+
+    /// Validate the entire scene before binding the first accepted band count.
+    /// Read eligibility in source precision, then widen/round only the winning tuple.
+    fn push<S: FloatPixel>(
+        &mut self,
+        raw: &[u8],
+        bands: usize,
+        alpha: Option<&[[u8; 4]]>,
+        mut alpha_out: Option<&mut [f32]>,
+        prepare: impl Fn(T) -> T,
+    ) -> Result<bool, TilerError>
+    where
+        T: From<S>,
+    {
+        let n = self.filled_mask.len();
+        if n == 0
+            || bands == 0
+            || self.bands.is_some_and(|b| b != bands)
+            || bands.checked_mul(n).and_then(|s| s.checked_mul(S::BYTES)) != Some(raw.len())
+            || alpha.is_some_and(|a| a.len() != n)
+            || alpha_out.as_ref().is_some_and(|a| a.len() != n)
+        {
+            return Ok(false);
+        }
+        if self.bands.is_none() {
+            self.buf.resize(bands * n, T::NAN);
+            self.bands = Some(bands);
+        }
+        let probe = crate::work::current_cancel_probe();
+        for start in (0..n).step_by(crate::work::CANCEL_BLOCK_PIXELS) {
+            probe.check()?;
+            for i in start..(start + crate::work::CANCEL_BLOCK_PIXELS).min(n) {
+                if self.filled_mask[i] {
+                    continue;
+                }
+                let a = alpha.map_or(255.0, |values| f32::from_le_bytes(values[i]));
+                let read = |b: usize| S::read_le(raw, b * n + i);
+                if !Opacity::F32(&[a]).is_positive(0)
+                    || !BandValidityRule::Any
+                        .evaluate(bands, |b| read(b).eligible(NumericEligibility::NonNan))
+                {
+                    continue;
+                }
+                for b in 0..bands {
+                    self.buf[b * n + i] = prepare(T::from(read(b)));
+                }
+                if let Some(out) = alpha_out.as_deref_mut() {
+                    out[i] = a;
+                }
+                self.filled_mask[i] = true;
+                self.filled += 1;
+            }
+        }
+        Ok(true)
+    }
+
+    fn finish(mut self, default_bands: usize) -> (usize, Vec<T>, Vec<bool>, usize) {
+        let bands = self.bands.unwrap_or(default_bands);
+        if self.bands.is_none() {
+            self.buf
+                .resize(bands.saturating_mul(self.filled_mask.len()), T::NAN);
+        }
+        (bands, self.buf, self.filled_mask, self.filled)
+    }
+}
+
+impl FirstAccumulator<f64> {
+    fn push_wide<S: FloatPixel>(
+        &mut self,
+        raw: &[u8],
+        bands: usize,
+        round: Option<SceneRounding>,
+        alpha: Option<&[[u8; 4]]>,
+        alpha_out: Option<&mut [f32]>,
+    ) -> Result<bool, TilerError>
+    where
+        f64: From<S>,
+    {
+        match round {
+            Some(r) => self.push::<S>(raw, bands, alpha, alpha_out, |v| r.apply(v)),
+            None => self.push::<S>(raw, bands, alpha, alpha_out, |v| v),
+        }
+    }
+}
+
+/// Runtime dispatch for RGBA and the two floating-point canvases.
+#[cfg_attr(test, derive(Clone))]
+pub(crate) enum FirstCanvas {
     Rgba {
         buf: Vec<u8>,
         filled: usize,
         opaque: usize,
         n_px: usize,
     },
-    F32 {
-        bands: Option<usize>,
-        buf: Vec<f32>,
-        filled_mask: Vec<bool>,
-        filled: usize,
-        n_px: usize,
-    },
-    F64 {
-        bands: Option<usize>,
-        buf: Vec<f64>,
-        filled_mask: Vec<bool>,
-        filled: usize,
-        n_px: usize,
-        dtype_rule: DtypeRule,
-    },
+    F32(FirstAccumulator<f32>),
+    F64(FirstAccumulator<f64>, DtypeRule),
 }
 
-#[allow(dead_code)]
-fn parse_f32_npy_with_alpha(raw: &[u8], h: usize, w: usize, n_px: usize) -> Option<(usize, usize)> {
+#[cfg(any(
+    test,
+    all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))
+))]
+struct AlphaScene<'a> {
+    bands: usize,
+    data: &'a [u8],
+    alpha: &'a [[u8; 4]],
+}
+
+#[cfg(any(
+    test,
+    all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))
+))]
+fn parse_f32_npy_with_alpha(raw: &[u8], h: usize, w: usize) -> Option<AlphaScene<'_>> {
     let (shape, start) = cogzilla_raster::f32_npy_shape(raw)?;
     let [planes, nh, nw] = shape[..] else {
         return None;
     };
-    (nh == h && nw == w && planes >= 2 && raw.len() - start == planes * n_px * 4)
-        .then_some((planes, start))
+    let plane_bytes = h.checked_mul(w)?.checked_mul(4)?;
+    let body = raw.get(start..)?;
+    if (nh, nw) != (h, w) || planes < 2 || body.len() != planes.checked_mul(plane_bytes)? {
+        return None;
+    }
+    let (data, alpha) = body.split_at(body.len() - plane_bytes);
+    Some(AlphaScene {
+        bands: planes - 1,
+        data,
+        alpha: alpha.as_chunks::<4>().0,
+    })
 }
 
-impl FirstAccumulator {
+impl FirstCanvas {
     #[inline]
     pub(crate) fn rgba(n_px: usize) -> Self {
         Self::Rgba {
@@ -415,72 +525,41 @@ impl FirstAccumulator {
         }
     }
 
-    #[inline]
     pub(crate) fn f32(n_px: usize, bands: Option<usize>) -> Self {
-        let buf = bands.map_or_else(Vec::new, |b| vec![f32::NAN; b.saturating_mul(n_px)]);
-        Self::F32 {
-            bands,
-            buf,
-            filled_mask: vec![false; n_px],
-            filled: 0,
-            n_px,
-        }
+        Self::F32(FirstAccumulator::new(n_px, bands))
     }
 
-    #[inline]
     pub(crate) fn f64(n_px: usize, bands: Option<usize>) -> Self {
-        let buf = bands.map_or_else(Vec::new, |b| vec![f64::NAN; b.saturating_mul(n_px)]);
-        Self::F64 {
-            bands,
-            buf,
-            filled_mask: vec![false; n_px],
-            filled: 0,
-            n_px,
-            dtype_rule: DtypeRule::empty(),
-        }
+        Self::F64(FirstAccumulator::new(n_px, bands), DtypeRule::empty())
     }
 
-    /// Whether every output pixel has been claimed by at least one scene.
-    ///
-    /// For [`Self::Rgba`], a partially transparent first scene (`0 < alpha < 255`) claims the
-    /// pixel and stops further scene discovery (`is_complete() == true`) even though
-    /// `is_all_opaque` remains `false` (so `Auto` output still selects PNG).
-    #[inline]
+    /// Partially transparent RGBA pixels count as filled for early exit.
     pub(crate) fn is_complete(&self) -> bool {
         match self {
-            Self::Rgba { filled, n_px, .. }
-            | Self::F32 { filled, n_px, .. }
-            | Self::F64 { filled, n_px, .. } => *filled >= *n_px,
+            Self::Rgba { filled, n_px, .. } => filled >= n_px,
+            Self::F32(a) => a.filled == a.filled_mask.len(),
+            Self::F64(a, _) => a.filled == a.filled_mask.len(),
         }
     }
 
-    /// Whether every output pixel is fully opaque (`alpha == 255` for RGBA, or filled for float).
     #[cfg(test)]
-    #[inline]
     pub(crate) fn is_all_opaque(&self) -> bool {
         match self {
-            Self::Rgba { opaque, n_px, .. } => *opaque >= *n_px,
-            Self::F32 { filled, n_px, .. } | Self::F64 { filled, n_px, .. } => *filled >= *n_px,
+            Self::Rgba { opaque, n_px, .. } => opaque >= n_px,
+            _ => self.is_complete(),
         }
     }
 
-    /// Whether at least one output pixel remains unfilled (`n_px > 0 && filled < n_px`).
-    #[inline]
     #[cfg(any(
         test,
         all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))
     ))]
     pub(crate) fn has_unfilled(&self) -> bool {
-        match self {
-            Self::Rgba { filled, n_px, .. }
-            | Self::F32 { filled, n_px, .. }
-            | Self::F64 { filled, n_px, .. } => *n_px > 0 && *filled < *n_px,
-        }
+        !self.is_complete()
     }
 
-    #[inline]
     pub(crate) fn merge_dtype(&mut self, rule: DtypeRule) {
-        if let Self::F64 { dtype_rule, .. } = self {
+        if let Self::F64(_, dtype_rule) = self {
             *dtype_rule = dtype_rule.merge(rule);
         }
     }
@@ -499,7 +578,7 @@ impl FirstAccumulator {
             n_px,
         } = self
         else {
-            debug_assert!(false, "push_rgba on non-Rgba FirstAccumulator");
+            debug_assert!(false, "push_rgba on non-Rgba FirstCanvas");
             return false;
         };
         if scene_rgba.len() != n_px.saturating_mul(4) {
@@ -509,84 +588,19 @@ impl FirstAccumulator {
         true
     }
 
-    #[inline]
-    fn push_f32_planes(
-        &mut self,
-        body: &[u8],
-        nb: usize,
-        mut alpha_out: Option<&mut [f32]>,
-        finite_only: bool,
-    ) -> bool {
-        let Self::F32 {
-            bands,
-            buf,
-            filled_mask,
-            filled,
-            n_px,
-        } = self
-        else {
-            debug_assert!(false, "push_f32 on non-F32 FirstAccumulator");
-            return false;
+    pub(crate) fn push_f32_bytes(&mut self, raw: &[u8]) -> Result<bool, TilerError> {
+        let Self::F32(acc) = self else {
+            return Ok(false);
         };
-        let n_px = *n_px;
-        if n_px == 0
-            || nb == 0
-            || *bands.get_or_insert_with(|| {
-                buf.resize(nb * n_px, f32::NAN);
-                nb
-            }) != nb
-        {
-            return false;
-        }
-        if alpha_out.is_none() && !finite_only {
-            composite_float_first::<f32, f32>(buf, filled_mask, body, nb, n_px, filled);
-            return true;
-        }
-        let read = |plane: usize, i: usize| {
-            let off = (plane * n_px + i) * 4;
-            f32::from_le_bytes([body[off], body[off + 1], body[off + 2], body[off + 3]])
+        let Some(stride) = acc.filled_mask.len().checked_mul(4) else {
+            return Ok(false);
         };
-        for i in 0..n_px {
-            if filled_mask[i] {
-                continue;
-            }
-            let claim = match alpha_out.as_deref_mut() {
-                Some(a_buf) => {
-                    let a = read(nb, i);
-                    if a.is_finite() && a > 0.0 && (0..nb).any(|b| !read(b, i).is_nan()) {
-                        a_buf[i] = a;
-                        true
-                    } else {
-                        false
-                    }
-                }
-                None => (0..nb).any(|b| read(b, i).is_finite()),
-            };
-            if claim {
-                for b in 0..nb {
-                    buf[b * n_px + i] = read(b, i);
-                }
-                filled_mask[i] = true;
-                *filled += 1;
-            }
-        }
-        true
+        let Some(bands) = raw.len().checked_div(stride) else {
+            return Ok(false);
+        };
+        acc.push::<f32>(raw, bands, None, None, |v| v)
     }
 
-    #[inline]
-    pub(crate) fn push_f32_bytes(&mut self, raw: &[u8], finite_only: bool) -> bool {
-        let Self::F32 { n_px, .. } = *self else {
-            debug_assert!(false, "push_f32_bytes on non-F32 FirstAccumulator");
-            return false;
-        };
-        if n_px == 0 || !raw.len().is_multiple_of(n_px * 4) {
-            return false;
-        }
-        self.push_f32_planes(raw, raw.len() / (n_px * 4), None, finite_only)
-    }
-
-    /// Composite one scene's f32 `.npy` `(nb + 1, H, W)` buffer (where the trailing plane is
-    /// continuous `0.0..=255.0` alpha), copying the winning scene's alpha into `alpha_out`.
     #[cfg(any(
         test,
         all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))
@@ -597,21 +611,22 @@ impl FirstAccumulator {
         h: usize,
         w: usize,
         alpha_out: &mut [f32],
-    ) -> bool {
-        let Self::F32 { n_px, .. } = *self else {
-            debug_assert!(false, "push_f32_npy_with_alpha on non-F32 FirstAccumulator");
-            return false;
+    ) -> Result<bool, TilerError> {
+        let Self::F32(acc) = self else {
+            return Ok(false);
         };
-        if n_px == 0 || alpha_out.len() != n_px {
-            return false;
-        }
-        let Some((planes, start)) = parse_f32_npy_with_alpha(raw, h, w, n_px) else {
-            return false;
+        let Some(scene) = parse_f32_npy_with_alpha(raw, h, w) else {
+            return Ok(false);
         };
-        self.push_f32_planes(&raw[start..], planes - 1, Some(alpha_out), false)
+        acc.push::<f32>(
+            scene.data,
+            scene.bands,
+            Some(scene.alpha),
+            Some(alpha_out),
+            |v| v,
+        )
     }
 
-    /// Composite one scene's `f64` CHW bytes, putting its values through `round` first.
     pub(crate) fn push_f64_bytes_exact(
         &mut self,
         raw: &[u8],
@@ -623,7 +638,6 @@ impl FirstAccumulator {
         self.push_f64_bytes_exact_with_alpha(raw, expected_nb, h, w, round, None)
     }
 
-    /// Composite one scene's `f64` CHW bytes, setting `alpha_out[i] = 255.0` for newly filled pixels.
     pub(crate) fn push_f64_bytes_exact_with_alpha(
         &mut self,
         raw: &[u8],
@@ -633,33 +647,15 @@ impl FirstAccumulator {
         round: Option<SceneRounding>,
         alpha_out: Option<&mut [f32]>,
     ) -> Result<bool, TilerError> {
-        let Some((n_px, expected_nb)) = self.prepare_f64_exact(raw, expected_nb, h, w, None)?
-        else {
+        let Self::F64(acc, _) = self else {
             return Ok(false);
         };
-        if let Some(alpha_out) = alpha_out.filter(|a| a.len() == n_px) {
-            self.push_f64_alpha_bytes::<8>(
-                raw,
-                expected_nb,
-                round,
-                None,
-                alpha_out,
-                f64::from_le_bytes,
-            )?;
-        } else if let Self::F64 {
-            buf,
-            filled_mask,
-            filled,
-            ..
-        } = self
-        {
-            composite_f64_first::<f64>(buf, filled_mask, raw, expected_nb, n_px, filled, round)?;
-        }
-        Ok(true)
+        let bands = expected_nb.max(1);
+        crate::buffer::ChwShape::new(bands, h, w).validate_byte_len(8, raw.len())?;
+        acc.push_wide::<f64>(raw, bands, round, None, alpha_out)
     }
 
-    /// Composite one scene's `f64` CHW bytes using continuous alpha extracted from a companion
-    /// f32 `.npy` `(nb + 1, H, W)` buffer (for wide-source scenes that also carry an alpha band).
+    /// A malformed companion rejects this scene. Only an explicitly raw scene is opaque.
     #[allow(clippy::too_many_arguments)]
     #[cfg(any(
         test,
@@ -667,7 +663,7 @@ impl FirstAccumulator {
     ))]
     pub(crate) fn push_f64_bytes_with_npy_alpha(
         &mut self,
-        raw_f64: &[u8],
+        raw: &[u8],
         alpha_npy: &[u8],
         expected_nb: usize,
         h: usize,
@@ -675,104 +671,19 @@ impl FirstAccumulator {
         round: Option<SceneRounding>,
         alpha_out: &mut [f32],
     ) -> Result<bool, TilerError> {
-        let Some((n_px, expected_nb)) =
-            self.prepare_f64_exact(raw_f64, expected_nb, h, w, Some(alpha_out.len()))?
-        else {
+        let Self::F64(acc, _) = self else {
             return Ok(false);
         };
-        let scene_alpha = parse_f32_npy_with_alpha(alpha_npy, h, w, n_px)
-            .map(|(planes, start)| &alpha_npy[start + (planes - 1) * n_px * 4..]);
-        self.push_f64_alpha_bytes::<8>(
-            raw_f64,
-            expected_nb,
-            round,
-            scene_alpha,
-            alpha_out,
-            f64::from_le_bytes,
-        )?;
-        Ok(true)
-    }
-
-    fn prepare_f64_exact(
-        &mut self,
-        raw_f64: &[u8],
-        expected_nb: usize,
-        h: usize,
-        w: usize,
-        required_alpha_len: Option<usize>,
-    ) -> Result<Option<(usize, usize)>, TilerError> {
-        let Self::F64 {
-            bands, buf, n_px, ..
-        } = self
-        else {
-            debug_assert!(false, "prepare_f64_exact on non-F64 FirstAccumulator");
-            return Ok(None);
+        let Some(scene) = parse_f32_npy_with_alpha(alpha_npy, h, w) else {
+            return Ok(false);
         };
-        let n_px = *n_px;
-        if n_px == 0 || required_alpha_len.is_some_and(|len| len != n_px) {
-            return Ok(None);
+        if scene.bands != expected_nb.max(1) {
+            return Ok(false);
         }
-        let expected_nb = expected_nb.max(1);
-        crate::buffer::ChwShape::new(expected_nb, h, w).validate_byte_len(8, raw_f64.len())?;
-        let acc_nb = *bands.get_or_insert_with(|| {
-            buf.resize(expected_nb * n_px, f64::NAN);
-            expected_nb
-        });
-        Ok((acc_nb == expected_nb).then_some((n_px, expected_nb)))
+        crate::buffer::ChwShape::new(scene.bands, h, w).validate_byte_len(8, raw.len())?;
+        acc.push_wide::<f64>(raw, scene.bands, round, Some(scene.alpha), Some(alpha_out))
     }
 
-    fn push_f64_alpha_bytes<const B: usize>(
-        &mut self,
-        raw: &[u8],
-        nb: usize,
-        round: Option<SceneRounding>,
-        scene_alpha_f32_le: Option<&[u8]>,
-        alpha_out: &mut [f32],
-        decode: fn([u8; B]) -> f64,
-    ) -> Result<(), TilerError> {
-        let Self::F64 {
-            buf,
-            filled_mask,
-            filled,
-            n_px,
-            ..
-        } = self
-        else {
-            return Ok(());
-        };
-        let n_px = *n_px;
-        let chunks = raw.as_chunks::<B>().0;
-        let alpha_chunks = scene_alpha_f32_le.map(|b| b.as_chunks::<4>().0);
-        let probe = crate::work::current_cancel_probe();
-        for start in (0..n_px).step_by(crate::work::CANCEL_BLOCK_PIXELS) {
-            probe.check()?;
-            for i in start..(start + crate::work::CANCEL_BLOCK_PIXELS).min(n_px) {
-                if filled_mask[i] {
-                    continue;
-                }
-                let (valid, a) = if let Some(ac) = alpha_chunks {
-                    let a = f32::from_le_bytes(ac[i]);
-                    (a.is_finite() && a > 0.0, a)
-                } else {
-                    let any = (0..nb).any(|b| !decode(chunks[b * n_px + i]).is_nan());
-                    (any, 255.0)
-                };
-                if valid {
-                    for b in 0..nb {
-                        let v = decode(chunks[b * n_px + i]);
-                        buf[b * n_px + i] = round.map_or(v, |r| r.apply(v));
-                    }
-                    filled_mask[i] = true;
-                    alpha_out[i] = a;
-                    *filled += 1;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Composite one scene's f32 `.npy` `(nb + 1, H, W)` buffer (trailing continuous `0.0..=255.0`
-    /// alpha plane) into an `F64` accumulator, copying each winning pixel's alpha into `alpha_out`.
     #[cfg(any(
         test,
         all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))
@@ -786,70 +697,42 @@ impl FirstAccumulator {
         round: Option<SceneRounding>,
         alpha_out: &mut [f32],
     ) -> Result<bool, TilerError> {
-        let Self::F64 {
-            bands, buf, n_px, ..
-        } = self
-        else {
-            debug_assert!(
-                false,
-                "push_f32_npy_into_f64_with_alpha on non-F64 FirstAccumulator"
-            );
+        let Self::F64(acc, _) = self else {
             return Ok(false);
         };
-        let n_px = *n_px;
-        if n_px == 0 || alpha_out.len() != n_px {
-            return Ok(false);
-        }
-        let Some((planes, start)) = parse_f32_npy_with_alpha(raw, h, w, n_px) else {
+        let Some(scene) = parse_f32_npy_with_alpha(raw, h, w) else {
             return Ok(false);
         };
-        let nb = planes - 1;
-        if nb != expected_nb.max(1) {
+        if scene.bands != expected_nb.max(1) {
             return Ok(false);
         }
-        let acc_nb = *bands.get_or_insert_with(|| {
-            buf.resize(nb * n_px, f64::NAN);
-            nb
-        });
-        if acc_nb != nb {
-            return Ok(false);
-        }
-        let payload = &raw[start..];
-        let scene_alpha = &payload[nb * n_px * 4..];
-        self.push_f64_alpha_bytes::<4>(payload, nb, round, Some(scene_alpha), alpha_out, |b| {
-            f64::from(f32::from_le_bytes(b))
-        })?;
-        Ok(true)
+        acc.push_wide::<f32>(
+            scene.data,
+            scene.bands,
+            round,
+            Some(scene.alpha),
+            Some(alpha_out),
+        )
     }
 
-    /// Composite one scene's `f64` (or, from a renderer that fell back, `f32`) CHW bytes,
-    /// putting its values through `round` first.
-    #[inline]
     pub(crate) fn push_f64_or_widened_f32_bytes(
         &mut self,
         raw: &[u8],
         round: Option<SceneRounding>,
     ) -> Result<(), TilerError> {
-        let Self::F64 {
-            bands: Some(nb),
-            buf,
-            filled_mask,
-            filled,
-            n_px,
-            ..
-        } = self
-        else {
-            debug_assert!(
-                false,
-                "push_f64_or_widened_f32_bytes requires sized F64 FirstAccumulator"
-            );
+        let Self::F64(acc, _) = self else {
             return Ok(());
         };
-        if raw.len() == *nb * *n_px * 8 {
-            composite_f64_first::<f64>(buf, filled_mask, raw, *nb, *n_px, filled, round)
+        let Some(nb) = acc.bands else {
+            debug_assert!(false, "raw fallback requires a known band count");
+            return Ok(());
+        };
+        if acc.buf.len().checked_mul(8) == Some(raw.len()) {
+            acc.push_wide::<f64>(raw, nb, round, None, None)?;
         } else {
-            composite_f64_first::<f32>(buf, filled_mask, raw, *nb, *n_px, filled, round)
+            acc.push_wide::<f32>(raw, nb, round, None, None)?;
         }
+        Ok(())
     }
 
     #[inline]
@@ -861,96 +744,27 @@ impl FirstAccumulator {
                 opaque,
                 ..
             } => (buf, filled, opaque),
-            _ => panic!("into_rgba on non-Rgba FirstAccumulator"),
+            _ => panic!("into_rgba on non-Rgba FirstCanvas"),
         }
     }
 
-    #[inline]
     pub(crate) fn into_f32(self, default_bands: usize) -> (usize, Vec<f32>, Vec<bool>, usize) {
-        let Self::F32 {
-            bands,
-            buf,
-            filled_mask,
-            filled,
-            n_px,
-        } = self
-        else {
-            panic!("into_f32 on non-F32 FirstAccumulator");
+        let Self::F32(acc) = self else {
+            panic!("into_f32 on non-F32 FirstCanvas")
         };
-        let nb = bands.unwrap_or(default_bands);
-        let buf = if bands.is_some() {
-            buf
-        } else {
-            vec![f32::NAN; nb.saturating_mul(n_px)]
-        };
-        (nb, buf, filled_mask, filled)
+        acc.finish(default_bands)
     }
 
-    #[inline]
     pub(crate) fn into_f64(
         self,
         default_bands: usize,
     ) -> (usize, Vec<f64>, Vec<bool>, usize, Option<SampleType>) {
-        let Self::F64 {
-            bands,
-            buf,
-            filled_mask,
-            filled,
-            n_px,
-            dtype_rule,
-        } = self
-        else {
-            panic!("into_f64 on non-F64 FirstAccumulator");
+        let Self::F64(acc, dtype_rule) = self else {
+            panic!("into_f64 on non-F64 FirstCanvas")
         };
-        let nb = bands.unwrap_or(default_bands);
-        let buf = if bands.is_some() {
-            buf
-        } else {
-            vec![f64::NAN; nb.saturating_mul(n_px)]
-        };
-        (nb, buf, filled_mask, filled, dtype_rule.resolve())
+        let (nb, buf, mask, filled) = acc.finish(default_bands);
+        (nb, buf, mask, filled, dtype_rule.resolve())
     }
-}
-
-/// [`composite_float_first`] into `f64`, with the scene's rounding when it has one.
-fn composite_f64_first<Src: FloatPixel>(
-    buf: &mut [f64],
-    filled_mask: &mut [bool],
-    raw: &[u8],
-    nb: usize,
-    n_px: usize,
-    filled: &mut usize,
-    round: Option<SceneRounding>,
-) -> Result<(), TilerError>
-where
-    f64: From<Src>,
-{
-    let probe = crate::work::current_cancel_probe();
-    for start in (0..n_px).step_by(crate::work::CANCEL_BLOCK_PIXELS) {
-        probe.check()?;
-        let pixels = start..(start + crate::work::CANCEL_BLOCK_PIXELS).min(n_px);
-        *filled += match round {
-            Some(r) => composite_float_first_with::<Src, f64>(
-                buf,
-                filled_mask,
-                raw,
-                nb,
-                n_px,
-                pixels,
-                |v| r.apply(v),
-            ),
-            None => composite_float_first_with::<Src, f64>(
-                buf,
-                filled_mask,
-                raw,
-                nb,
-                n_px,
-                pixels,
-                |v| v,
-            ),
-        };
-    }
-    Ok(())
 }
 
 /// Per-scene status/error/asset tracker distinguishing open-time `NotFound` (failure) from

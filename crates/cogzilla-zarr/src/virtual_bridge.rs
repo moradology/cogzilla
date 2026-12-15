@@ -328,8 +328,7 @@ where
             None => ExternalRead::Whole {
                 max_bytes: opts
                     .max_bytes
-                    .and_then(|n| usize::try_from(n).ok())
-                    .unwrap_or(usize::MAX),
+                    .map_or(usize::MAX, |m| usize::try_from(m).unwrap_or(usize::MAX)),
             },
             Some(GetRange::Bounded(r)) => ExternalRead::Range {
                 offset: r.offset(),
@@ -923,6 +922,17 @@ where
                 Some(parts) => parts.into_iter().map(|b| Some(Vec::from(b))).collect(),
                 None => vec![None; ranges.len()],
             })
+        })
+    }
+
+    fn get_external_suffix_with_size<'a>(
+        &'a self,
+        uri: &'a str,
+        n: u64,
+    ) -> BoxFuture<'a, Result<Option<crate::store::SuffixWithSize>, ZarrError>> {
+        Box::pin(async move {
+            self.authorize(uri)?;
+            self.backing.get_external_suffix_with_size(uri, n).await
         })
     }
 

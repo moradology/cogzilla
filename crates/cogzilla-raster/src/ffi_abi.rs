@@ -185,15 +185,16 @@ pub unsafe fn validate_dlpack_tensor(
         return Err("null shape with ndim > 0");
     }
 
-    // SAFETY: Caller guarantees `shape` and non-null `strides` point to at least `ndim` elements.
     let shape: &[i64] = if ndim == 0 {
         &[]
     } else {
+        // SAFETY: The caller provides ndim readable shape entries when ndim is positive.
         unsafe { std::slice::from_raw_parts(t.shape, ndim) }
     };
     let strides: Option<&[i64]> = if ndim == 0 || t.strides.is_null() {
         None
     } else {
+        // SAFETY: The caller provides ndim readable entries for non-null strides.
         Some(unsafe { std::slice::from_raw_parts(t.strides, ndim) })
     };
 
@@ -869,6 +870,7 @@ mod tests {
         assert_eq!(span, (0, buf.len()));
 
         // Backing buffer 1 byte too short must be rejected.
+        // SAFETY: Both arrays still contain ndim entries. Only the reported byte limit changes.
         assert!(unsafe { validate_dlpack_tensor(&managed, buf.len() - 1) }.is_err());
     }
 

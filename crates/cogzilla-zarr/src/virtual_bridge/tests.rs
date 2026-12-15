@@ -607,3 +607,41 @@ async fn icechunk_manifest_validator_survives_bridge_and_window_decode() {
     assert!(matches!(read().await, Err(ZarrError::SourceChanged { .. })));
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn external_suffix_uses_uri_namespace_and_reports_total() {
+    struct ExternalOnly;
+    impl ZarrStore for ExternalOnly {
+        fn get<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+            panic!("external URI routed through relative store keys")
+        }
+        fn get_external_object<'a>(
+            &'a self,
+            uri: &'a str,
+            _: usize,
+        ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+            assert_eq!(uri, "https://data.example/chunk");
+            Box::pin(async { Ok(Some(b"hello".to_vec())) })
+        }
+        fn is_remote_store(&self) -> bool {
+            true
+        }
+    }
+    run_async(async {
+        let store = ZvBacking(&ExternalOnly);
+        for (n, expected) in [(0, ""), (2, "lo"), (9, "hello")] {
+            let opts = GetOptions::default().with_range(GetRange::Suffix(n));
+            let got = store
+                .read_external("https://data.example/chunk", opts)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got.bytes, expected);
+            assert_eq!(got.total_size, Some(5));
+            assert!(matches!(
+                store.read_external("file:///local", opts).await,
+                Err(ZarrError::Forbidden(_))
+            ));
+        }
+    });
+}

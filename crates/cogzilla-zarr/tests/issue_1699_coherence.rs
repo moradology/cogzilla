@@ -293,6 +293,7 @@ fn invalid_bytes_endianness_and_outer_sharding_codecs_are_rejected() {
         attributes: Default::default(),
         unreadable: None,
         cf_unsigned: false,
+        stage_plan: None,
     };
     let err_decode = decode_chunk_bytes(&manual_bad_endian, &[0u8; 16], "c/0/0").unwrap_err();
     assert!(
@@ -401,6 +402,7 @@ async fn overlong_dimension_names_fails_cleanly_at_open() {
         attributes: Default::default(),
         unreadable: None,
         cf_unsigned: false,
+        stage_plan: None,
     };
     let err_arrange = arrange_dims(&manual).unwrap_err();
     assert!(

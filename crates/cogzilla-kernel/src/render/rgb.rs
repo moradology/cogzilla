@@ -107,6 +107,7 @@ pub(super) fn bilinear_rgb_single_block_row<const N: usize, T: Copy, F>(
         let p01 = p00 + stride;
         let off = px * 3;
         for (ch, ptr) in [r_ptr, g_ptr, b_ptr].into_iter().enumerate() {
+            // SAFETY: Both coordinates are clamped for a full quad using the shortest channel length.
             unsafe {
                 let v00 = to_f32(*ptr.add(p00));
                 let v10 = to_f32(*ptr.add(p00 + 1));
@@ -147,6 +148,7 @@ unsafe fn bilinear_rgb_single_block_row_simd<const N: usize, T: Copy, F: Fn(T) -
     to_f32: &F,
 ) -> usize {
     use crate::simd_f32::ops;
+    // SAFETY: The caller checks SIMD support and all three planes cover the clamped quads. Only full vectors run.
     unsafe {
         let v_bc = ops::splat(bc);
         let v_br = ops::splat(br);
@@ -415,6 +417,7 @@ pub(super) fn sample_rgb_nearest_row_clean<const N: usize>(
             let x = nearest_index(u) as u32;
             let y = nearest_index(v) as u32;
             let (r, g, b) = if let Some((bidx, pidx)) = s0.pixel_loc(x, y) {
+                // SAFETY: Same-grid sources share bidx. The dimension tests make pidx valid for all three bands.
                 unsafe {
                     if let (Some(b0), Some(b1), Some(b2)) = (
                         *s0.blocks().get_unchecked(bidx),
@@ -491,6 +494,7 @@ unsafe fn bilinear_row_rgb_u8_separable_simd<const N: usize>(
     row_rgb: &mut [u8],
 ) {
     use crate::simd_f32::ops;
+    // SAFETY: The caller supplies two complete RGB rows, N output triplets and a supported SIMD backend.
     unsafe {
         let v_bc = ops::splat(bc);
         let v_fy = ops::splat(fy);
@@ -613,7 +617,9 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
         {
             let (y0_raw, fy) = fast_floor_i32(v[py] - br_f);
             let y0 = y0_raw.clamp(0, max_y) as usize;
+            // SAFETY: y0 is clamped below the last complete row.
             let r0_ptr = unsafe { ptr.add(y0 * stride3) };
+            // SAFETY: The length check covers max_y + 2 rows and y0 <= max_y.
             let r1_ptr = unsafe { ptr.add((y0 + 1) * stride3) };
             #[cfg(any(
                 target_arch = "aarch64",
@@ -627,6 +633,7 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
                 #[cfg(not(target_arch = "x86_64"))]
                 let use_simd = true;
                 if use_simd {
+                    // SAFETY: The feature check passed and both rows cover max_x + 2 pixels with space for N output triplets.
                     unsafe {
                         bilinear_row_rgb_u8_separable_simd::<N>(
                             u, bc_f, r0_ptr, r1_ptr, max_x, fy, ramps, identity, row_rgb,
@@ -644,6 +651,7 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
                     let (x0_raw, fx) = fast_floor_i32(u[px] - bc_f);
                     let o = (x0_raw.clamp(0, max_x) as usize) * 3;
                     let off = px * 3;
+                    // SAFETY: The clamped column leaves two triplets in each row and px < N.
                     unsafe {
                         for ch in 0..3 {
                             let v00 = *r0_ptr.add(o + ch) as f32;
@@ -678,6 +686,7 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
             let w10 = fx * (1.0 - fy);
             let w01 = (1.0 - fx) * fy;
             let w11 = fx * fy;
+            // SAFETY: The clamped coordinates leave a full 2x2 neighborhood of RGB triplets.
             unsafe {
                 let r = (*ptr.add(p00) as f32) * w00
                     + (*ptr.add(p00 + 3) as f32) * w10
@@ -767,6 +776,7 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
             let (v00, v10, v01, v11) = match &blk.data {
                 cogzilla_codec::BandData::F32(s) => {
                     let sl = s.as_slice();
+                    // SAFETY: interior_quad_loc and matching validated band dimensions cover both rows through p01 + 1.
                     unsafe {
                         (
                             *sl.get_unchecked(p00),
@@ -776,6 +786,7 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
                         )
                     }
                 }
+                // SAFETY: interior_quad_loc and matching validated band dimensions cover both rows through p01 + 1.
                 cogzilla_codec::BandData::F64(s) => unsafe {
                     (
                         *s.get_unchecked(p00) as f32,
@@ -784,6 +795,7 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
                         *s.get_unchecked(p01 + 1) as f32,
                     )
                 },
+                // SAFETY: interior_quad_loc and matching validated band dimensions cover both rows through p01 + 1.
                 cogzilla_codec::BandData::I64 { .. } | cogzilla_codec::BandData::U64 { .. } => unsafe {
                     (
                         blk.data.get_f32_unchecked(p00),
@@ -792,6 +804,7 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
                         blk.data.get_f32_unchecked(p01 + 1),
                     )
                 },
+                // SAFETY: interior_quad_loc and matching validated band dimensions cover both rows through p01 + 1.
                 cogzilla_codec::BandData::U16 { data, .. } => unsafe {
                     (
                         *data.get_unchecked(p00) as f32,
@@ -800,6 +813,7 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
                         *data.get_unchecked(p01 + 1) as f32,
                     )
                 },
+                // SAFETY: interior_quad_loc and matching validated band dimensions cover both rows through p01 + 1.
                 cogzilla_codec::BandData::U8 { data, .. } => unsafe {
                     (
                         *data.get_unchecked(p00) as f32,
@@ -808,6 +822,7 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
                         *data.get_unchecked(p01 + 1) as f32,
                     )
                 },
+                // SAFETY: The validated channel is below three and the quad fits both rows of triplets.
                 cogzilla_codec::BandData::RgbU8Channel { rgb, channel, .. } => unsafe {
                     let ch = *channel as usize;
                     (
@@ -818,6 +833,7 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
                     )
                 },
                 cogzilla_codec::BandData::ComplexF32 { .. }
+                // SAFETY: interior_quad_loc and matching validated band dimensions cover both rows through p01 + 1.
                 | cogzilla_codec::BandData::ComplexF64 { .. } => unsafe {
                     (
                         blk.data.get_f32_unchecked(p00),
@@ -837,6 +853,7 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
             let (y0, fy) = fast_floor_i32(v);
             let (r, g, b) =
                 if let Some((bidx, p00, p01)) = s0.interior_quad_loc(x0 as u32, y0 as u32) {
+                    // SAFETY: All three grids share the block index. Equal dimensions preserve the interior quad.
                     unsafe {
                         if let (Some(b0), Some(b1), Some(b2)) = (
                             *s0.blocks().get_unchecked(bidx),
@@ -1229,11 +1246,12 @@ fn sample_rgb_row_nonclean<const N: usize, const BILINEAR: bool>(
             let uy = y as u32;
             let rgb = if let Some((key, pidx)) = s0.pixel_loc(ux, uy) {
                 match cache.probe(srcs, key) {
-                    // SAFETY: pixel_loc checked pidx and the probe matched all block dimensions.
                     RgbBlockCache::F32 { slices, .. } => {
+                        // SAFETY: pixel_loc checked pidx and the cache probe matched the block dimensions.
                         slices.map(|band| unsafe { *band.get_unchecked(pidx) })
                     }
                     RgbBlockCache::Matched { bands, .. } => {
+                        // SAFETY: pixel_loc checked pidx and the cache probe matched the block dimensions.
                         bands.map(|band| unsafe { band.get_f32_unchecked(pidx) })
                     }
                     RgbBlockCache::Empty | RgbBlockCache::Fallback(_) => {

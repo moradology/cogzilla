@@ -615,13 +615,13 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
                         validator: None,
                     }),
                 ExternalRead::Suffix(n) => self
-                    .get_suffix_with_size_and_validator(uri, n)
+                    .get_external_suffix_with_size(uri, n)
                     .await?
-                    .map(|(bytes, total, validator)| ExternalResponse {
+                    .map(|(bytes, total)| ExternalResponse {
                         last_modified_secs: None,
                         bytes,
                         total_size: Some(total),
-                        validator,
+                        validator: None,
                     }),
             })
         })
@@ -645,6 +645,32 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
                 out.push(self.get_range(uri, offset, end).await?);
             }
             Ok(out)
+        })
+    }
+
+    /// Read the last `n` bytes of an external URI, with its full size.
+    ///
+    /// The default implementation is a small-object fallback bounded by
+    /// [`crate::MAX_DECODED_CHUNK_BYTES`]; stores that support byte-range reads on large external
+    /// objects (e.g. `FsStore`, `ByteStore`, `VirtualStore`) override this directly.
+    fn get_external_suffix_with_size<'a>(
+        &'a self,
+        uri: &'a str,
+        n: u64,
+    ) -> BoxFuture<'a, Result<Option<SuffixWithSize>, ZarrError>> {
+        Box::pin(async move {
+            self.check_external_uri(uri)?;
+            let Some(mut bytes) = self
+                .get_external_object(uri, crate::MAX_DECODED_CHUNK_BYTES)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let total = bytes.len() as u64;
+            let start = bytes
+                .len()
+                .saturating_sub(usize::try_from(n).unwrap_or(usize::MAX));
+            Ok(Some((bytes.split_off(start), total)))
         })
     }
 

@@ -273,29 +273,14 @@ fn composite_float_first_masks_only_when_all_bands_are_nan() {
         f32::NAN,
     ]);
 
-    let mut canvas = vec![f32::NAN; bands * n_px];
-    let mut filled_mask = vec![false; n_px];
-    let mut filled = 0usize;
-
-    composite_float_first::<f32, f32>(
-        &mut canvas,
-        &mut filled_mask,
-        &scene1,
-        bands,
-        n_px,
-        &mut filled,
-    );
+    let mut acc = FirstCanvas::f32(n_px, Some(bands));
+    assert!(acc.push_f32_bytes(&scene1).unwrap());
+    let (_, _, filled_mask, filled) = acc.clone().into_f32(bands);
     assert_eq!(filled, 2);
     assert_eq!(filled_mask, [true, true, false, false]);
 
-    composite_float_first::<f32, f32>(
-        &mut canvas,
-        &mut filled_mask,
-        &scene2,
-        bands,
-        n_px,
-        &mut filled,
-    );
+    assert!(acc.push_f32_bytes(&scene2).unwrap());
+    let (_, canvas, filled_mask, filled) = acc.into_f32(bands);
     assert_eq!(filled, 3);
     assert_eq!(filled_mask, [true, true, true, false]);
 

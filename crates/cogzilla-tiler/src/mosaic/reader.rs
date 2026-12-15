@@ -25,8 +25,7 @@ use crate::encode::{encode_mosaic_rgba_format, raster_content_type};
 use crate::error::TilerError;
 use crate::mosaic::engine::{MOSAIC_SCENES_AHEAD, is_skippable_scene_error, on_one_grid};
 use crate::mosaic::fold::{
-    FirstAccumulator, FoldStep, OpenFold, SceneErrorTracker, initial_mosaic_ahead,
-    ramp_mosaic_ahead,
+    FirstCanvas, FoldStep, OpenFold, SceneErrorTracker, initial_mosaic_ahead, ramp_mosaic_ahead,
 };
 use crate::mosaic::gpu::FoldGpuExt;
 use crate::mosaic::loader::OrderedLoads;

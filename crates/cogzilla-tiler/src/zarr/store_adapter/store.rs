@@ -883,6 +883,53 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
         }
     }
 
+    fn get_external_suffix_with_size<'a>(
+        &'a self,
+        uri: &'a str,
+        n: u64,
+    ) -> BoxFuture<'a, Result<Option<cogzilla_zarr::store::SuffixWithSize>, ZarrError>> {
+        Box::pin(async move {
+            self.check_external_uri(uri)?;
+            if n > cogzilla_zarr::MAX_DECODED_CHUNK_BYTES as u64 {
+                return Err(ZarrError::ChunkTooLarge {
+                    chunk_key: uri.to_string(),
+                    bytes: usize::try_from(n).unwrap_or(usize::MAX),
+                    cap: cogzilla_zarr::MAX_DECODED_CHUNK_BYTES,
+                });
+            }
+            let store = match self {
+                #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+                Self::Local { fs, store, .. } => {
+                    if !is_remote_zarr_uri(uri) {
+                        return fs.get_external_suffix_with_size(uri, n).await;
+                    }
+                    store
+                }
+                Self::ByteStore { store, .. } => store,
+                Self::Virtual(vs) => return vs.get_external_suffix_with_size(uri, n).await,
+            };
+            if n == 0 {
+                return match store.get_size(uri).await {
+                    Ok(size) => Ok(size.map(|size| (Vec::new(), size))),
+                    Err(e) => map_io_err(uri.into(), e),
+                };
+            }
+            match fetch_suffix_with_size_retry(
+                store,
+                uri,
+                n,
+                n,
+                #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+                None,
+            )
+            .await
+            {
+                Ok(tail) => Ok(tail.map(|f| (f.bytes.to_vec(), f.total_size))),
+                Err(e) => map_io_err(uri.into(), e),
+            }
+        })
+    }
+
     fn get_external_object<'a>(
         &'a self,
         uri: &'a str,

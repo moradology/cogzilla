@@ -1706,6 +1706,29 @@ impl ZarrStore for FsStore {
         })
     }
 
+    fn get_external_suffix_with_size<'a>(
+        &'a self,
+        uri: &'a str,
+        n: u64,
+    ) -> BoxFuture<'a, Result<Option<crate::store::SuffixWithSize>, ZarrError>> {
+        Box::pin(async move {
+            let path = self.resolve_external_path(uri)?;
+            let key = uri.to_owned();
+            run_fs_blocking(key.clone(), move || {
+                let Some(mut f) = open_fs_optional(&path, &key)? else {
+                    return Ok(None);
+                };
+                let total = f.metadata().map_err(|e| fs_io_err(&key, e))?.len();
+                let len = validate_fs_len(&key, n.min(total), MAX_DECODED_CHUNK_BYTES)?;
+                Ok(Some((
+                    read_fs_exact_at(&mut f, &key, total.saturating_sub(n), len)?,
+                    total,
+                )))
+            })
+            .await
+        })
+    }
+
     fn get_external_object<'a>(
         &'a self,
         uri: &'a str,

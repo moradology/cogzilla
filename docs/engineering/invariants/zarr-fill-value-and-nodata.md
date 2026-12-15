@@ -6,6 +6,7 @@ crates:
   - cogzilla-server
   - cogzilla-tiler
 paths:
+  - crates/cogzilla-zarr/src/fill.rs
   - crates/cogzilla-zarr/src/geo.rs
   - crates/cogzilla-zarr/src/meta.rs
   - crates/cogzilla-tiler/src/zarr/tests.rs
@@ -14,6 +15,7 @@ paths:
   - crates/cogzilla-zarr/tests/zarr_logical_window_oracle.rs
   - crates/cogzilla-server/tests/zarr_suite/zarr_api.rs
 enforced_by:
+  - crates/cogzilla-zarr/src/codecs/tests.rs::storage_hex_fill_must_match_declared_precision
   - crates/cogzilla-zarr/src/reader/tests.rs::v2_null_fill_numeric_zero_3006
   - crates/cogzilla-zarr/src/reader/tests.rs::v2_null_fill_respects_cf_masks_3006
   - crates/cogzilla-tiler/src/zarr/tests.rs::zarr_v2_null_fill_sparse_axes_and_data_3006
@@ -34,6 +36,7 @@ Cogzilla interprets storage fill and pixel validity separately. The version and 
 3. **Explicit v2 fill** — CF reads mask unwritten chunks and written samples matching a non-null storage `fill_value`, including explicit zero.
 4. **Null v2 fill** — The [v2 specification](https://zarr-specs.readthedocs.io/en/latest/v2/v2.0.html#chunks) leaves these missing chunks undefined. For compatibility with zarr-python 3.4.2, which omits all-zero chunks by default, read missing numeric coordinates and data as packed zero (#3006). Apply the same CF masks and scaling as for a written zero. Keep the declared fill absent so zero stays valid unless independently masked. This fallback excludes string coordinates.
 5. **Lazy fill materialization:** Do not eagerly decode the fill value or allocate full padded tiles for edge chunks—materialize the fill lazily only when an absent chunk is encountered.
+6. **Hexadecimal storage fills** require 4, 8 or 16 hex digits for float16, float32 or float64 respectively. Complex fills use the width of each component. CF `missing_value` lists can contain sentinels of different precisions.
 
 ## Verify
 

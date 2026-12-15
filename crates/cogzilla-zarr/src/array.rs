@@ -368,7 +368,7 @@ impl<'a> ZarrArray<'a> {
     pub async fn open(store: &'a dyn ZarrStore, path: &str) -> Result<Self, ZarrError> {
         let hierarchy = ZarrHierarchy::open(store).await?;
         let norm_path = path.trim_matches('/').to_string();
-        let meta = match hierarchy.array(&norm_path) {
+        let mut meta = match hierarchy.array(&norm_path) {
             Some(m) => m.clone(),
             None if hierarchy.has_unlistable_ancestor(&norm_path) => {
                 return Err(ZarrError::UnsupportedOperation {
@@ -397,6 +397,11 @@ impl<'a> ZarrArray<'a> {
         meta.require_readable()?;
         meta.require_renderable_rank()?;
         let _ = meta.numeric_dtype()?;
+        // Listing tolerates unsupported codecs. Opening a selected array must
+        // surface planning errors even when there are no stored chunks.
+        if meta.stage_plan.is_none() {
+            meta.stage_plan = Some(crate::codecs::StagePlan::for_array(&meta, &norm_path)?);
+        }
         let dims = arrange_dims(&meta)?;
         Ok(Self {
             store,

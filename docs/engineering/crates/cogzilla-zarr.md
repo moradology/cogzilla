@@ -16,6 +16,7 @@ Owns Zarr v2 and v3 array access: metadata and hierarchy parsing, chunk addressi
 - `src/array.rs` — `ZarrArray`, `ZarrWindow`, `ZarrWindowData`, dimension pinning
 - `src/meta.rs`, `src/hierarchy.rs` — array metadata, `.zarray`/`zarr.json`, group walking
 - `src/dtype.rs`, `src/fill.rs`, `src/validity.rs` — dtype parsing, fill values, validity masks
+- `src/codecs/stage_layout.rs` compiles numeric codec stages in encode order. The wire dtype at the `bytes` stage determines whether v3 requires an endian declaration. Shard indexes always use uint64.
 - `src/codecs.rs`, `src/codec_primitives/` — codec chain, `SUPPORTED_CODECS`, CRC32C/shuffle
 - `src/codec_primitives.rs` calls blosc-decode for LZ4 and shuffle filters. `src/scientific.rs` handles scientific filters.
 - `src/sharding.rs` — v3 `sharding_indexed` inner-chunk and index cache
@@ -40,6 +41,12 @@ Owns Zarr v2 and v3 array access: metadata and hierarchy parsing, chunk addressi
 - `read_temporal_window_with_caps`, `TemporalOp` — streaming temporal reductions
 - `resolve_crs`, `resolve_geo`, `ZarrGrid` — georeferencing
 - `ZarrError`, `ZarrErrorKind` — error classification
+
+## Chunk planning and partial reads
+
+Parsed numeric metadata shares an immutable `StagePlan` across clones. Manual `ArrayMeta` literals use `stage_plan: None`. Decoders check the stored dtype, endian, version, chunk shape and codec list before reusing a plan. Sharded arrays plan the inner payload. The largest intermediate item size drives preflight limits.
+
+A prefix read can populate a plane cache only after the verified decoded range covers every requested sample. For Blosc this requires a matching decoded size and all intersecting blocks. A short prefix triggers a full read. External suffix reads use `ZarrStore::get_external_suffix_with_size` so the URI stays independent of the store root.
 
 ## Related invariants
 

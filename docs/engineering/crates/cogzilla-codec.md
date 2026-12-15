@@ -35,6 +35,12 @@ Owns byte-level decompression and compression (Deflate/Gzip, Zstd, Brotli, LZW, 
 - `CodecError` — error type; `kind()` maps to `ErrorKind::{Corrupt, Unsupported, LimitExceeded}`
 - Feature flags: `deflate`, `zstd`, `brotli`, `jpeg`, `webp`, `jxl`, `lerc`, `c-codecs` (libdeflater/zstd-sys/libwebp, non-wasm)
 
+## Decode completion
+
+Use `CompressionCodec::decode_exact` for a known output length and `decompress` for a bounded, variable-length stream. A complete Zstd decode drains every frame, verifies each declared checksum, and enforces one byte budget across frames. `decode_prefix` returns a `DecodedPrefix` only when all requested leading bytes are available. On `None`, fetch the complete payload. Checksummed Zstd frames require that full read.
+
+`TileDecodeMode::Unmasked` preserves the samples returned by the LERC decoder. The other modes apply intrinsic LERC validity even when they skip alpha masking.
+
 ## Related invariants
 
 - [Float predictor NaN and zero-stat canonicalization across scalar and SIMD](../invariants/codec-float-predictor-nan-canonicalization.md)

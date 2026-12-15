@@ -138,6 +138,7 @@ fn virtual_resolver_batches_external_ranges_decodes_fletcher32_and_blocks_ssrf()
         attributes: BTreeMap::new(),
         unreadable: None,
         cf_unsigned: false,
+        stage_plan: None,
     };
 
     let blocks = run_async(read_chunk_window(&vstore, "var", &meta, 0, 0, 4, 4)).unwrap();

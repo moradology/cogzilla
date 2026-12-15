@@ -336,6 +336,7 @@ fn plane_diffs_finite(elev: &[f32]) -> bool {
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
 unsafe fn plane_diffs_finite_simd(elev: &[f32]) -> bool {
     use crate::simd_f32::ops;
+    // SAFETY: The caller selects a supported SIMD backend and each load stays within elev.
     unsafe {
         let mut vmin = ops::splat(f32::INFINITY);
         let mut vmax = ops::splat(f32::NEG_INFINITY);
@@ -590,6 +591,7 @@ mod simd {
     #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
     #[cfg_attr(target_arch = "x86_64", inline)]
     unsafe fn combine<const IS_MIN: bool>(acc: ops::V, slope: ops::V) -> ops::V {
+        // SAFETY: Only register operations are used on the SIMD backend selected by the caller.
         unsafe {
             if IS_MIN {
                 ops::min(acc, slope)
@@ -606,6 +608,7 @@ mod simd {
     #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
     #[cfg_attr(target_arch = "x86_64", inline)]
     unsafe fn sample_flat_tap_generic(base_ptr: *const f32, pad: usize, tap: FlatTap) -> ops::V {
+        // SAFETY: The flattened offset and any right or lower neighbor fit the padded plane for every lane.
         unsafe {
             let p0 = base_ptr.offset(tap.off);
             match tap.kind {
@@ -644,6 +647,7 @@ mod simd {
     #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
     #[cfg_attr(target_arch = "x86_64", inline)]
     pub(super) unsafe fn atan_ps(x: ops::V) -> ops::V {
+        // SAFETY: Only register operations are used on the SIMD backend selected by the caller.
         unsafe {
             let (ax, sign) = ops::abs_and_sign(x);
 
@@ -691,6 +695,7 @@ mod simd {
         mut acc: [ops::V; N],
     ) -> [ops::V; N] {
         const L: usize = ops::LANES;
+        // SAFETY: The caller supplies N full vectors with halo space for every flattened tap and neighbor.
         unsafe {
             match pattern {
                 RayPattern::ExactOnly => {
@@ -770,6 +775,7 @@ mod simd {
         inv_d: ops::V,
     ) {
         const L: usize = ops::LANES;
+        // SAFETY: The row loop reserves N complete input and output vectors. Ray taps stay in the halo.
         unsafe {
             let v_zero = ops::splat(0.0);
             let v_one = ops::splat(1.0);
@@ -809,6 +815,7 @@ mod simd {
         inv_d: ops::V,
     ) {
         const L: usize = ops::LANES;
+        // SAFETY: The row loop reserves N complete input and output vectors. Ray taps stay in the halo.
         unsafe {
             let v_zero = ops::splat(0.0);
             let v_90 = ops::splat(90.0);
@@ -867,6 +874,7 @@ mod simd {
     ) -> usize {
         const L: usize = ops::LANES;
         const L4: usize = 4 * L;
+        // SAFETY: py names a padded input row and out_row has w elements. Each batch ends at or before w.
         unsafe {
             let row_base = (py + halo) * pad + halo;
             let mut px = 0usize;
@@ -1026,6 +1034,7 @@ mod simd {
     pub(super) unsafe fn eval_atan_chunk(input: &[f32], out: &mut [f32]) {
         debug_assert_eq!(input.len(), ops::LANES);
         debug_assert_eq!(out.len(), ops::LANES);
+        // SAFETY: The test passes one full input and output vector on a supported CPU.
         unsafe {
             let v = ops::load(input.as_ptr());
             ops::store(out.as_mut_ptr(), atan_ps(v));
@@ -1040,6 +1049,7 @@ mod simd {
     pub(super) unsafe fn eval_sin_atan_chunk(input: &[f32], out: &mut [f32]) {
         debug_assert_eq!(input.len(), ops::LANES);
         debug_assert_eq!(out.len(), ops::LANES);
+        // SAFETY: The test passes one full input and output vector on a supported CPU.
         unsafe {
             let v = ops::load(input.as_ptr());
             ops::store(out.as_mut_ptr(), ops::sin_atan_nonneg(v));
@@ -1151,6 +1161,7 @@ fn eval_horizon_op_plane(
             ))]
             {
                 if let Some(ref fop) = flat_op {
+                    // SAFETY: use_flat_simd checked CPU support. The rays use this halo and the output slice spans w pixels.
                     unsafe { simd::eval_horizon_row(elev, w, pad, halo, py, fop, out_row) }
                 } else {
                     0

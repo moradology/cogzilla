@@ -11,7 +11,9 @@ unsafe extern "C" fn vec_webp_writer(
     if data.is_null() || data_size == 0 || picture.is_null() {
         return 1;
     }
+    // SAFETY: The synchronous encoder gives this writer exclusive access to its live output Vec.
     let out = unsafe { &mut *((*picture).custom_ptr as *mut Vec<u8>) };
+    // SAFETY: libwebp supplies data_size readable bytes disjoint from the output Vec.
     let slice = unsafe { std::slice::from_raw_parts(data, data_size) };
     out.extend_from_slice(slice);
     1
@@ -45,6 +47,7 @@ fn encode_webp_impl(
     {
         return Bytes::new();
     }
+    // SAFETY: The checks above cover every imported row. The picture and writer Vec live through WebPEncode.
     unsafe {
         let mut config = match libwebp_sys::WebPConfig::new() {
             Ok(c) => c,

@@ -69,8 +69,8 @@ async fn cog_reader_memory_store_contiguous_chw_pin_and_arc_reader() {
             let b2 = buf.band_f32_slice(2).unwrap();
             // Verify zero-copy pointer contiguity across planes
             assert_eq!(b0.as_ptr(), slab.as_slice().as_ptr());
-            assert_eq!(b1.as_ptr(), unsafe { b0.as_ptr().add(16 * 16) });
-            assert_eq!(b2.as_ptr(), unsafe { b1.as_ptr().add(16 * 16) });
+            assert_eq!(b1.as_ptr(), slab.as_slice()[16 * 16..].as_ptr());
+            assert_eq!(b2.as_ptr(), slab.as_slice()[2 * 16 * 16..].as_ptr());
             // Band 1 is band 0 + 100.0, band 2 is band 0 + 200.0
             assert!((b1[0] - b0[0] - 100.0).abs() < 1e-3);
             assert!((b2[0] - b0[0] - 200.0).abs() < 1e-3);

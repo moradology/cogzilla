@@ -14,6 +14,7 @@ Owns the format-agnostic raster vocabulary shared by every cogzilla crate: sampl
 ## Module map
 
 - `src/lib.rs` — crate root: `SampleType`, `Affine2D`, mask/validity helpers, `.npy` header parsing, `ErrorKind`, `DecodeMask`, GPU stat types
+- `src/layout.rs` defines `RasterLayout` for nonempty unpacked planes. Construction checks byte counts against the platform slice limit. Use `plane_span` and `window_row_span` for zero-based, half-open byte ranges. A window row can have a gap before the next row.
 - `src/vocab.rs` — `Bounds`, `Size`, `PixelWindow`, `ValueRange`, `ByteRange`, `BandIndex`, `Crs`, `LonSpan`
 - `src/mercator.rs` — `TileCoord`, EPSG:3857 tile bounds and lon/lat conversions
 - `src/georef.rs` — `GeoKeys`, GCP fitting (`fit_gcps`), `RpcCoeffs`, geographic EPSG checks
