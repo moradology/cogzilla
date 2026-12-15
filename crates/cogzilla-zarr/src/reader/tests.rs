@@ -21,7 +21,7 @@ fn make_2d_meta(
         endianness: Endianness::Little,
         fill_value: fill,
         fill_value_typed: None,
-        codecs: vec![],
+        codecs: vec![crate::fixture::little_endian_bytes()],
         chunk_key: ChunkKeyEncoding::Default { separator: '/' },
         dimension_names: Some(vec![Some("y".into()), Some("x".into())]),
         attributes: Default::default(),
@@ -569,7 +569,7 @@ async fn temporal_window_fetches_unique_chunks_once_handles_scale_and_enforces_c
         endianness: crate::Endianness::Little,
         fill_value: Some(f64::NAN),
         fill_value_typed: None,
-        codecs: vec![],
+        codecs: vec![crate::fixture::little_endian_bytes()],
         chunk_key: crate::ChunkKeyEncoding::Default { separator: '/' },
         dimension_names: Some(vec![
             Some("time".into()),
@@ -714,7 +714,7 @@ async fn reads_4d_non_unit_chunks_and_5d_sharded_and_non_canonical_axes() {
         endianness: Endianness::Little,
         fill_value: Some(f64::NAN),
         fill_value_typed: None,
-        codecs: vec![],
+        codecs: vec![crate::fixture::little_endian_bytes()],
         chunk_key: ChunkKeyEncoding::Default { separator: '/' },
         dimension_names: Some(vec![
             Some("time".into()),
@@ -940,7 +940,7 @@ async fn timeseries_chunk_plan_4d_and_active_slot_pruning_and_caps() {
         endianness: crate::Endianness::Little,
         fill_value: Some(f64::NAN),
         fill_value_typed: None,
-        codecs: vec![],
+        codecs: vec![crate::fixture::little_endian_bytes()],
         chunk_key: crate::ChunkKeyEncoding::Default { separator: '/' },
         dimension_names: Some(vec![
             Some("time".into()),
@@ -2576,18 +2576,18 @@ async fn nd_slice_pushdown_density_endian_transposed_and_whole_chunk_validity() 
             &[(0, 0)],
             "c/0/0/0",
         )
-        .unwrap()
-        .is_none(),
-        "repeated bytes stage must fall back to full decode"
+        .is_err(),
+        "repeated bytes stage must fail compilation"
     );
 
-    // 7) Empty codec chain with Big endianness must match full decode (no spurious byte swap).
+    // 7) Empty v2 codec chain with Big endianness must match full decode (no spurious byte swap).
     let mut empty_meta = mk_meta(
         vec![2, 1, 1],
         Endianness::Big,
         vec![],
         Some(vec!["time", "y", "x"]),
     );
+    empty_meta.version = ZarrVersion::V2;
     empty_meta.dtype = SampleType::Uint16;
     let empty_plan = PlaneSlicePlan::try_compile(
         &empty_meta,

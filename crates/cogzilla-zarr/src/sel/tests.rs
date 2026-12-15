@@ -1262,3 +1262,22 @@ fn cf_narrow_integer_ranges_round_before_fractional_epoch() {
         );
     }
 }
+
+#[test]
+fn inclusive_range_with_fractional_epoch_keeps_both_endpoints() {
+    let cf = CfTimeUnits::from_meta(&time_meta("seconds since 2000-01-01 00:00:00.2", None))
+        .unwrap()
+        .unwrap();
+    let spec =
+        parse_sel_params(&["time=2000-01-01T00:00:00.2..2000-01-01T00:00:00.7".into()]).unwrap();
+    assert_eq!(
+        resolve_sel_range_indices(&spec[0], &[0., 0.5, 0.5000000000000001], Some(&cf)).unwrap(),
+        [(0, 0.), (1, 0.5)]
+    );
+    assert_eq!(cf.encode_iso("2000-01-01T00:00:01.34").unwrap(), 1.14);
+    assert_eq!(
+        cf.encode_iso("2000-01-01T00:00:00.200000000001").unwrap(),
+        1e-12
+    );
+    assert_eq!(cf.encode_iso("1999-12-31T23:59:59.7").unwrap(), -0.5);
+}

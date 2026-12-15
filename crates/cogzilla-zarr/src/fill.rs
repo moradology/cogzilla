@@ -158,7 +158,7 @@ pub(super) fn validate_cf_fill_attrs(
         return Ok(());
     }
     if let Some(v) = attributes.get("_FillValue")
-        && let Err(detail) = decode_fill_value(v, dtype, endianness)
+        && let Err(detail) = decode_cf_fill_attr(v, dtype, endianness)
     {
         return Err(UnreadableArray::bad_field("_FillValue", detail));
     }
@@ -355,6 +355,20 @@ pub(super) fn decode_storage_fill_value(
     }
 }
 
+/// xarray packs floating-point _FillValue attributes as little-endian doubles,
+/// independently of the byte order used for chunks. Shorter encodings retain
+/// the array byte order.
+pub(super) fn decode_cf_fill_attr(
+    v: &Value,
+    dtype: SampleType,
+    endianness: Endianness,
+) -> Result<Option<f64>, String> {
+    if let Value::String(s) = v {
+        return decode_fill_value_str(s, dtype, endianness, Endianness::Little).map(Some);
+    }
+    decode_fill_value(v, dtype, endianness)
+}
+
 /// Decode a Zarr/CF fill value (`fill_value`, `_FillValue`, or one element of `missing_value`)
 /// for a numeric array of `dtype` and `endianness`.
 ///
@@ -374,7 +388,7 @@ pub(super) fn decode_fill_value(
             .map(Some)
             .ok_or_else(|| format!("numeric fill value {n} is out of f64 range")),
         Value::Bool(b) => Ok(Some(if *b { 1.0 } else { 0.0 })),
-        Value::String(s) => decode_fill_value_str(s, dtype, endianness).map(Some),
+        Value::String(s) => decode_fill_value_str(s, dtype, endianness, endianness).map(Some),
         other => Err(format!("cannot decode fill value {other}")),
     }
 }
@@ -383,6 +397,7 @@ fn decode_fill_value_str(
     s: &str,
     dtype: SampleType,
     endianness: Endianness,
+    double_endian: Endianness,
 ) -> Result<f64, String> {
     match s {
         "NaN" => return Ok(f64::NAN),
@@ -399,7 +414,12 @@ fn decode_fill_value_str(
             return Ok(v);
         }
         if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(s) {
-            return decode_float_bytes(&bytes, endianness, s);
+            let endian = if bytes.len() == 8 {
+                double_endian
+            } else {
+                endianness
+            };
+            return decode_float_bytes(&bytes, endian, s);
         }
         return Err(format!(
             "cannot decode string {s:?} as a {} fill value (expected number, NaN/Infinity/-Infinity, 0x hex, or 2/4/8-byte base64 float)",

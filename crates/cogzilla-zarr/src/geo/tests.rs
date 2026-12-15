@@ -338,13 +338,22 @@ async fn allows_non_spatial_2d_aux_coords_and_discovers_2d_curvilinear_pairs() {
             serde_json::json!({"coordinates": "curv_lat"}),
         )
         .array_meta(
+            "height",
+            &[2, 2],
+            &[2, 2],
+            "float32",
+            &["latitude", "longitude"],
+            serde_json::json!(0),
+            serde_json::json!({"standard_name":"height"}),
+        )
+        .array_meta(
             "curv_var",
             &[2, 2],
             &[2, 2],
             "float32",
             &["latitude", "longitude"],
             serde_json::json!("NaN"),
-            serde_json::json!({"coordinates": "curv_lat curv_lon"}),
+            serde_json::json!({"coordinates": "height curv_lat curv_lon"}),
         )
         .build_memory();
     let h = crate::ZarrHierarchy::open(&store).await.unwrap();
@@ -885,4 +894,74 @@ async fn missing_string_chunks_use_declared_storage_fill() {
         read_coord_1d_values(&store, "color", &meta(None)).await,
         Err(ZarrError::MissingChunk { .. })
     ));
+}
+
+#[test]
+fn float32_spacing_tolerance_cannot_hide_reversed_or_duplicate_steps() {
+    let mut x = [
+        128.0,
+        128.000_045_776_367_2,
+        128.000_030_517_578_13,
+        128.000_091_552_734_38,
+    ];
+    for mid in [x[2], x[1]] {
+        x[2] = mid;
+        assert!(matches!(
+            check_regular_axis_with_dtype("x", &x, SampleType::Float32),
+            Err(ZarrError::IrregularGrid { index: 2, .. })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn cf_axis_order_controls_geo_selection_and_window_extraction() {
+    use cogzilla_raster::{PixelWindow, SampleValue};
+    use serde_json::json;
+    let store = crate::fixture::ZarrFixtureBuilder::v3()
+        .consolidated(true)
+        .array_meta(
+            "temperature",
+            &[3, 2],
+            &[3, 2],
+            "uint8",
+            &["i", "j"],
+            json!(0),
+            json!({}),
+        )
+        .array_meta(
+            "i",
+            &[3],
+            &[3],
+            "uint8",
+            &["i"],
+            json!(0),
+            json!({"axis":"X"}),
+        )
+        .array_meta(
+            "j",
+            &[2],
+            &[2],
+            "uint8",
+            &["j"],
+            json!(0),
+            json!({"axis":"Y"}),
+        )
+        .chunk("i", &[0], vec![10, 11, 12])
+        .chunk("j", &[0], vec![20, 21])
+        .chunk("temperature", &[0, 0], vec![1, 4, 2, 5, 3, 6])
+        .build_memory();
+    let h = crate::ZarrHierarchy::open(&store).await.unwrap();
+    let var = crate::select_variable(&h, None, Some("temperature")).unwrap();
+    assert_eq!((var.dims.x_axis, var.dims.y_axis), (0, 1));
+    let geo = resolve_geo(&store, &h.group(None).unwrap(), var.meta)
+        .await
+        .unwrap();
+    assert_eq!(geo.bounds, [9.5, 19.5, 12.5, 21.5]);
+    let array = crate::ZarrArray::open(&store, "temperature").await.unwrap();
+    let window = array
+        .read_window(PixelWindow::new(0..3, 0..2).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(window.value(2, 0), Some(SampleValue::U8(3)));
+    assert_eq!(window.value(0, 1), Some(SampleValue::U8(4)));
 }

@@ -123,6 +123,7 @@ impl ShardingConfig {
         // String arrays bypass numeric stage planning. Still reject malformed
         // explicit byte orders on their inner codecs.
         if meta.is_string() {
+            crate::meta::validate_v3_codec_order(&inner_codecs, "")?;
             for codec in inner_codecs.iter().filter(|c| c.name == "bytes") {
                 crate::parse_bytes_codec_endian(
                     &codec.configuration,
@@ -160,6 +161,7 @@ impl ShardingConfig {
             });
         }
 
+        crate::meta::validate_v3_codec_order(&index_codecs, "")?;
         let index_location = match cfg.get("index_location") {
             None => IndexLocation::End,
             Some(v) if v == "end" => IndexLocation::End,

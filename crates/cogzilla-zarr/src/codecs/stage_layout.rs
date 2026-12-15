@@ -238,6 +238,9 @@ impl StagePlan {
             cur_bytes = wire_bytes;
         }
 
+        if meta.version == ZarrVersion::V3 {
+            crate::meta::validate_v3_codec_order(codecs, chunk_key)?;
+        }
         Ok(Self {
             shape,
             dtype,
