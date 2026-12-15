@@ -13,6 +13,8 @@
 //! on every manifest/partition/asset URI, and stops scanning once pixel [`crate::coverage::Coverage`] is full.
 
 mod decode;
+#[cfg(test)]
+mod filter_tests;
 mod partitions;
 mod query;
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -88,6 +90,23 @@ enum CatalogSourceKind {
     IcebergMetadata,
 }
 
+#[derive(Clone, Copy)]
+struct FilterColumn {
+    leaf: usize,
+    // For a group, a descendant leaf witnesses presence at this definition
+    // level. Its own statistics describe the child, never the group.
+    group_def: Option<u16>,
+}
+
+impl FilterColumn {
+    fn value(leaf: usize) -> Self {
+        Self {
+            leaf,
+            group_def: None,
+        }
+    }
+}
+
 struct OpenedPartition {
     tail: cogzilla_io::PinnedTailReader,
     file: ParquetFile,
@@ -102,7 +121,7 @@ struct OpenedPartition {
     id_leaf: Option<usize>,
     asset_schema: AssetSchema,
     bounds_wgs84: SpatialBoundEvidence,
-    prop_leaves: HashMap<String, usize>,
+    filter_columns: HashMap<String, FilterColumn>,
 }
 
 impl OpenedPartition {
