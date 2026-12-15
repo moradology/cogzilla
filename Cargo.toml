@@ -178,6 +178,7 @@ cogzilla-server = { version = "0.16.1", path = "crates/cogzilla-server" }
 # External dependencies
 thiserror = "2"
 base64 = "0.22"
+unicode-normalization = "0.1"
 url = "2"
 bytes = "1"
 crc32fast = "1"
