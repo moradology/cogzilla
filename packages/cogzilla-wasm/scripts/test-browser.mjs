@@ -11,7 +11,7 @@ function run(program, args, cwd = tmp) { execFileSync(program, args, { cwd, stdi
 try {
   run('npm', ['pack', '--pack-destination', tmp], pkg);
   writeFileSync(join(tmp, 'package.json'), JSON.stringify({ private: true, type: 'module' }));
-  run('npm', ['install', '--no-audit', '--no-fund', './cogzilla-wasm-0.15.0.tgz', 'typescript', 'vite', 'playwright']);
+  run('npm', ['install', '--no-audit', '--no-fund', './cogzilla-wasm-0.16.0.tgz', 'typescript', 'vite', 'playwright']);
   cpSync(join(pkg, 'test/browser'), join(tmp, 'app'), { recursive: true });
   cpSync(join(pkg, 'test/fixtures.mjs'), join(tmp, 'fixtures.mjs'));
   const types = readFileSync(join(pkg, 'test/types.ts'), 'utf8').replace('../src/index.js', '@cogzilla/wasm');

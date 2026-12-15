@@ -68,7 +68,7 @@ When a hardware GPU is available, `cogzilla-server` automatically offloads compu
 - **Locally with Docker:**
 
 ```bash
-docker run --rm -p 8080:8080 ghcr.io/moradology/cogzilla:0.15.0
+docker run --rm -p 8080:8080 ghcr.io/moradology/cogzilla:0.16.0
 ```
 
 Then open <http://localhost:8080> for built-in Sentinel-2, Mt. Rainier 3D terrain, `/stac` expression, and click-to-inspect `/point` demos—or paste your own COG URL.
@@ -99,7 +99,7 @@ Mount the same routes directly inside your own `axum` or `tower` app via [`cogzi
 
 ```toml
 [dependencies]
-cogzilla-api = { version = "0.15", features = ["tower"] }
+cogzilla-api = { version = "0.16", features = ["tower"] }
 ```
 
 ## What it does

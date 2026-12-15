@@ -64,21 +64,21 @@
 //!
 //! ```toml
 //! [dependencies]
-//! cogzilla-tiler = "0.15"
+//! cogzilla-tiler = "0.16"
 //! ```
 //!
 //! Slim native COG-only build (Tokio/HTTP/local I/O, no C codecs, no Zarr/PMTiles/STAC/mosaic/GPU):
 //!
 //! ```toml
 //! [dependencies]
-//! cogzilla-tiler = { version = "0.15", default-features = false, features = ["native-io"] }
+//! cogzilla-tiler = { version = "0.16", default-features = false, features = ["native-io"] }
 //! ```
 //!
 //! Minimal pure-Rust / `wasm32`-compatible core (no Tokio, no C codecs, no optional format crates):
 //!
 //! ```toml
 //! [dependencies]
-//! cogzilla-tiler = { version = "0.15", default-features = false }
+//! cogzilla-tiler = { version = "0.16", default-features = false }
 //! ```
 //!
 //! ## Runtime
