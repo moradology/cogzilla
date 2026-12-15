@@ -552,13 +552,21 @@ pub fn native_bbox_dims_in_crs_f64(
         let (sx1, sy1) = ifd
             .pixel_to_crs
             .forward(ifd.width as f64, ifd.height as f64);
-        let both_geographic = src_crs.is_geographic() && dst_crs.is_geographic();
-        if both_geographic {
-            let w_res = ifd.pixel_to_crs.a.hypot(ifd.pixel_to_crs.d);
-            let h_res = ifd.pixel_to_crs.b.hypot(ifd.pixel_to_crs.e);
-            if w_res.is_finite() && h_res.is_finite() && w_res > 0.0 && h_res > 0.0 {
-                return (dx / w_res, dy / h_res);
-            }
+        let native_dims = || {
+            let a = &ifd.pixel_to_crs;
+            let (w, h) = if a.is_axis_aligned() {
+                (dx / a.a.abs(), dy / a.e.abs())
+            } else {
+                // Measure destination basis vectors in source pixels.
+                let inv = a.invert()?;
+                (dx * inv.a.hypot(inv.d), dy * inv.b.hypot(inv.e))
+            };
+            (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h))
+        };
+        if (src_crs == dst_crs || (src_crs.is_geographic() && dst_crs.is_geographic()))
+            && let Some(dims) = native_dims()
+        {
+            return dims;
         }
         let (lon0, mut lat0) = src_crs.to_lonlat_deg(sx0, sy0);
         let (lon1, mut lat1) = src_crs.to_lonlat_deg(sx1, sy1);
@@ -586,12 +594,8 @@ pub fn native_bbox_dims_in_crs_f64(
             let same_crs = src_diag_crs > 0.0
                 && (dx0 - sx0).hypot(dy0 - sy0) <= 1e-4 * src_diag_crs
                 && (dx1 - sx1).hypot(dy1 - sy1) <= 1e-4 * src_diag_crs;
-            if same_crs {
-                let w_res = ifd.pixel_to_crs.a.hypot(ifd.pixel_to_crs.d);
-                let h_res = ifd.pixel_to_crs.b.hypot(ifd.pixel_to_crs.e);
-                if w_res.is_finite() && h_res.is_finite() && w_res > 0.0 && h_res > 0.0 {
-                    return (dx / w_res, dy / h_res);
-                }
+            if same_crs && let Some(dims) = native_dims() {
+                return dims;
             }
             let mut ddx = if src_crs.is_geographic() && dst_crs.is_web_mercator() {
                 (sx1 - sx0) * (cogzilla_proj::ORIGIN_SHIFT / 180.0)

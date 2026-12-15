@@ -1430,6 +1430,7 @@ pub(crate) fn encode_storage_fill_sample_bytes(
     }
     let fv = meta
         .fill_value_typed
+        .as_ref()
         .map(crate::StorageFillValue::as_f64)
         .or(meta.fill_value)?;
     let mut buf = [0u8; 16];

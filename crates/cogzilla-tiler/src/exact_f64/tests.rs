@@ -1961,3 +1961,47 @@ async fn vertical_polar_step_across_antimeridian_keeps_local_footprint() {
     let row = render_row_in(tif, bbox, 1, false, ResampleMode::Average, &polar).await;
     assert!((row[0] - 10.).abs() < 1e-12, "{row:?}");
 }
+
+#[tokio::test]
+async fn native_nearest_exact_half_pixel_tie() {
+    let store = MemoryByteStore::new();
+    let raw: Vec<_> = (0..30).flat_map(|x| f64::from(x).to_le_bytes()).collect();
+    let bbox = [0.0, 0.0, 30.0, 1.0];
+    store.insert(
+        "mem://tie.tif",
+        make_tif(
+            30,
+            1,
+            1,
+            GeoTiffSample::F64,
+            GeoTiffLayout::Chunky,
+            &[],
+            None,
+            bbox,
+            &raw,
+        ),
+    );
+    let ctx = TilerContext::new(store, 1024 * 1024);
+    let cog = ctx.open_cog("mem://tie.tif").await.unwrap();
+    let req = ExactF64RenderRequest {
+        bbox,
+        dst_crs: &CrsModel::WGS84,
+        native_preview: true,
+        width: 11,
+        height: 1,
+        poly_mask: None,
+        bands_1based: &[1],
+        resample: ResampleMode::Nearest,
+        nodata_override: None,
+        unscale: false,
+        out_kind: SampleType::Float64,
+        return_mask: false,
+        as_raw_f64: true,
+        allow_empty: false,
+        ortho: &OrthoOptions::default(),
+    };
+    let bytes = render_exact_f64_array_with_ortho(&ctx, &cog, &req)
+        .await
+        .unwrap();
+    assert_eq!(decode_raw_f64(&bytes)[5], 15.0);
+}

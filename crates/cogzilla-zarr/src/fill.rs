@@ -6,45 +6,48 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// Typed Zarr storage `fill_value`, preserving exact 64-bit integer values above `2^53` and
-/// complex `(re, im)` pairs.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// complex `(re, im)` pairs, as well as decoded string labels.
+#[derive(Debug, Clone, PartialEq)]
 pub enum StorageFillValue {
     Float(f64),
     Int64(i64),
     Uint64(u64),
     Complex(f64, f64),
+    String(String),
 }
 
 impl StorageFillValue {
     /// Lossy `f64` view of this storage fill value (used by float pipelines and legacy accessors).
     /// For [`StorageFillValue::Complex`], returns the real component.
     #[inline]
-    pub fn as_f64(self) -> f64 {
-        match self {
+    pub fn as_f64(&self) -> f64 {
+        match *self {
             Self::Float(v) => v,
             Self::Int64(v) => v as f64,
             Self::Uint64(v) => v as f64,
             Self::Complex(re, _) => re,
+            Self::String(_) => f64::NAN,
         }
     }
 
     /// Scalar `f64` view when representable without discarding a nonzero imaginary part.
     #[inline]
-    pub fn as_scalar_f64(self) -> Option<f64> {
-        match self {
+    pub fn as_scalar_f64(&self) -> Option<f64> {
+        match *self {
             Self::Float(v) => Some(v),
             Self::Int64(v) => Some(v as f64),
             Self::Uint64(v) => Some(v as f64),
             Self::Complex(re, 0.0) => Some(re),
-            Self::Complex(_, _) => None,
+            Self::Complex(_, _) | Self::String(_) => None,
         }
     }
 
     /// Complex `(re, im)` view of this storage fill value.
     #[inline]
-    pub fn as_complex(self) -> (f64, f64) {
-        match self {
+    pub fn as_complex(&self) -> (f64, f64) {
+        match *self {
             Self::Complex(re, im) => (re, im),
+            Self::String(_) => (f64::NAN, f64::NAN),
             Self::Float(v) => (v, 0.0),
             Self::Int64(v) => (v as f64, 0.0),
             Self::Uint64(v) => (v as f64, 0.0),
@@ -53,25 +56,53 @@ impl StorageFillValue {
 
     /// Exact `i64` storage fill value when representable as a signed 64-bit integer.
     #[inline]
-    pub fn as_i64(self) -> Option<i64> {
-        match self {
+    pub fn as_i64(&self) -> Option<i64> {
+        match *self {
             Self::Int64(v) => Some(v),
             Self::Uint64(v) => i64::try_from(v).ok(),
             Self::Float(v) => cogzilla_raster::exact_i64_from_f64(v),
-            Self::Complex(_, _) => None,
+            Self::Complex(_, _) | Self::String(_) => None,
         }
     }
 
     /// Exact `u64` storage fill value when representable as an unsigned 64-bit integer.
     #[inline]
-    pub fn as_u64(self) -> Option<u64> {
-        match self {
+    pub fn as_u64(&self) -> Option<u64> {
+        match *self {
             Self::Uint64(v) => Some(v),
             Self::Int64(v) => u64::try_from(v).ok(),
             Self::Float(v) => cogzilla_raster::exact_u64_from_f64(v),
-            Self::Complex(_, _) => None,
+            Self::Complex(_, _) | Self::String(_) => None,
         }
     }
+}
+
+pub(super) fn decode_string_fill_value(
+    dtype: &StringDtype,
+    raw: &Value,
+) -> Result<StorageFillValue, String> {
+    let label = raw.as_str().ok_or("expected a string fill value")?;
+    let label = match dtype {
+        StringDtype::FixedBytes(width) => {
+            let mut bytes = base64::engine::general_purpose::STANDARD
+                .decode(label)
+                .map_err(|e| format!("invalid Base64 string fill: {e}"))?;
+            if bytes.len() > *width {
+                return Err(format!("string fill exceeds {width} bytes"));
+            }
+            if let Some(end) = bytes.iter().position(|&b| b == 0) {
+                bytes.truncate(end);
+            }
+            String::from_utf8(bytes).map_err(|e| format!("invalid UTF-8 string fill: {e}"))?
+        }
+        StringDtype::FixedUtf32 { len, .. } => label
+            .chars()
+            .take(*len)
+            .take_while(|&c| c != '\0')
+            .collect(),
+        StringDtype::VlenUtf8 => label.to_owned(),
+    };
+    Ok(StorageFillValue::String(label))
 }
 
 /// Round directly to binary16 even on targets whose hardware conversion goes through f32.

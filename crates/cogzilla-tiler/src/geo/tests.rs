@@ -105,3 +105,24 @@ fn cached_wgs84_bounds_computes_once_and_crs_arc_is_shared() {
     // Second call returns the exact cached bounds from OpenedCog's OnceLock.
     assert_eq!(tiler.cached_wgs84_bounds(&cog2).unwrap(), expected);
 }
+
+#[test]
+fn rotated_native_dimensions_follow_destination_axes() {
+    let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(100, 50)
+        .pixel_to_crs(Affine2D {
+            a: 0.0,
+            b: 0.02,
+            c: 0.0,
+            d: 0.01,
+            e: 0.0,
+            f: 0.0,
+        })
+        .build();
+    let bbox = [0.0, 0.0, 1.0, 1.0];
+    for crs in [CrsModel::WGS84, CrsModel::WEB_MERCATOR] {
+        assert_eq!(
+            native_bbox_dims_in_crs(&ifd, &crs, &crs, bbox, bbox),
+            (50, 100)
+        );
+    }
+}

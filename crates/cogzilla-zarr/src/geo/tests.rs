@@ -859,3 +859,30 @@ async fn spatial_convention_transform_skips_1d_coordinate_reads() {
     assert!((geo.bounds[2] - (-103.0)).abs() < 1e-12);
     assert!((geo.bounds[3] - 41.0).abs() < 1e-12);
 }
+
+#[tokio::test]
+async fn missing_string_chunks_use_declared_storage_fill() {
+    let mut store = crate::MemoryStore::new();
+    store.insert("color/0", b"tanblu".to_vec());
+    let meta = |fill: Option<&str>| {
+        ArrayMeta::from_v2_value(
+            &serde_json::json!({
+                "zarr_format": 2, "shape": [5], "chunks": [2],
+                "dtype": "|S3", "fill_value": fill
+            }),
+            None,
+        )
+        .unwrap()
+    };
+    let labels = read_coord_1d_values(&store, "color", &meta(Some("cmVk")))
+        .await
+        .unwrap();
+    let CoordValues::String(labels) = labels else {
+        panic!("expected string labels")
+    };
+    assert_eq!(labels, ["tan", "blu", "red", "red", "red"]);
+    assert!(matches!(
+        read_coord_1d_values(&store, "color", &meta(None)).await,
+        Err(ZarrError::MissingChunk { .. })
+    ));
+}

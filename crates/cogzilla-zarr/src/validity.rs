@@ -140,13 +140,14 @@ fn complex<T: Copy>(
 fn wide_sentinels<T: Copy + PartialEq>(
     meta: &ArrayMeta,
     storage_fill: Option<T>,
-    extract: impl Fn(StorageFillValue) -> Option<T>,
+    extract: impl Fn(&StorageFillValue) -> Option<T>,
     request_fill: Option<T>,
 ) -> Vec<T> {
     let decode = |v: &serde_json::Value| {
         crate::decode_storage_fill_value(v, meta.dtype, meta.endianness, meta.cf_unsigned)
             .ok()
             .flatten()
+            .as_ref()
             .and_then(&extract)
     };
     let mut missing = Vec::new();
