@@ -19,7 +19,7 @@ use crate::cog::TilerContext;
 use crate::encode::encode_rgba_output_colour;
 use crate::error::TilerError;
 use crate::mosaic::fold::{
-    FirstAccumulator, add_f32_le_bytes_to_fold, decode_f64_or_f32_samples,
+    FirstCanvas, add_f32_le_bytes_to_fold, decode_f64_or_f32_samples,
     feed_f64_or_widened_f32_to_fold, rgba_is_all_opaque, rgba_is_grey, scene_absent_f64,
     style_is_full_identity_bands,
 };
@@ -100,7 +100,7 @@ impl CrsMosaicParams<'_> {
 
 enum MosaicAcc {
     Unstarted,
-    Rgba(FirstAccumulator),
+    Rgba(FirstCanvas),
     FoldF32 {
         fold: Fold,
         paint_bands: Option<Box<RenderStyle>>,
@@ -379,7 +379,7 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
                     }
                 }
             } else {
-                MosaicAcc::Rgba(FirstAccumulator::rgba(width * height))
+                MosaicAcc::Rgba(FirstCanvas::rgba(width * height))
             };
         }
         acc.widen_if_needed(

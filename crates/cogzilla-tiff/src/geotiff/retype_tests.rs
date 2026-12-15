@@ -273,17 +273,22 @@ fn retype_npy_and_geotiff_agree_across_both_mask_conventions() {
                     assert_eq!(mask, vec![255, 0]);
                 }
                 T::Uint16 => {
-                    assert_eq!(ifd.samples_per_pixel, 3);
-                    assert!(ifd.mask_ifd.is_none());
-                    let tc: Vec<u16> = tif_body
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    assert_eq!(ifd.samples_per_pixel, 2);
+                    assert_eq!(ifd.extra_samples, [0]);
+                    let mask =
+                        decode_mask_ifd_pixels(&tif_out, ifd.mask_ifd.as_ref().unwrap()).unwrap();
+                    assert_eq!(mask, [255, 0]);
+                    let tc: Vec<_> = tif_body
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u16::from_le_bytes)
                         .collect();
-                    let tv = vec![tc[0], tc[3], tc[1], tc[4], tc[2], tc[5]];
                     assert_eq!(
-                        tv,
-                        vec![0, 0, 100, 0, u16::MAX, u16::MIN],
-                        "Uint16 values must match under ({valid_m}, {masked_m})"
+                        tc,
+                        [0, 100, 0, 0],
+                        "Uint16 values under ({valid_m}, {masked_m})"
                     );
                 }
                 _ => unreachable!(),
@@ -309,6 +314,12 @@ fn retype_f32_geotiff_preserves_continuous_u8_and_u16_alpha() {
     }
     let f32_tif =
         encode_geotiff_from_f32_npy(&npy_in, bbox, 4326, true).expect("encode from f32 npy");
+    let staged = crate::parse_cog(&f32_tif).unwrap();
+    let mask = staged.full_res().mask_ifd.as_ref().unwrap();
+    assert_eq!(
+        decode_mask_ifd_pixels(&f32_tif, mask).unwrap(),
+        [0, 255, 255, 255, 255, 255]
+    );
     let u16_tif = retype_f32_geotiff(&f32_tif, T::Uint16, true).expect("retype u16");
     let u16_body = &u16_tif[u16_tif.len() - 6 * 2 * 2..];
     let u16_samples: Vec<u16> = u16_body

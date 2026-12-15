@@ -7,20 +7,21 @@ use cogzilla_raster::SampleType;
 
 #[test]
 fn f32_overview_negative_zeros_average_to_positive_zero() {
-    use super::{Downsample2xParams, GeoTiffSample, OverviewNodata, downsample_2x_raw};
+    use super::{
+        Downsample2xParams, GeoTiffSample, SampleValidity, TiffValidityPlan, downsample_2x_raw,
+    };
 
     let source = (-0.0f32).to_le_bytes().repeat(4);
     let (raw, _) = downsample_2x_raw(
         &source,
-        None,
+        SampleValidity::ALL_VALID,
         Downsample2xParams {
             src_w: 2,
             src_h: 2,
-            bands: 1,
-            sample: GeoTiffSample::F32,
-            planar: false,
-            alpha_band: None,
-            nodata: OverviewNodata::None,
+            plan: &TiffValidityPlan::declared(
+                &planar(GeoTiffSample::F32, 1, GeoTiffPhotometric::MinIsBlack, &[]),
+                false,
+            ),
         },
     );
     assert_eq!(raw, 0.0f32.to_le_bytes());
@@ -441,18 +442,20 @@ fn planar_float64() {
 }
 
 #[test]
-fn non_uint8_three_band_geotiffs_use_minisblack_matching_gdal() {
+fn three_band_photometric_matches_mask_placement() {
     use cogzilla_raster::SampleType as T;
     let bbox = [0.0, 0.0, 2.0, 1.0];
     let f32s: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect();
-    // 3-band Float32 with mask -> MinIsBlack (1), ExtraSamples=[0, 0, 2]
+    // Three float data bands plus an independent dataset mask.
     let f32_tif = encode_geotiff_f32(2, 1, &f32s, bbox, 4326, true);
-    let ifd = read_ifd(&f32_tif);
-    assert_eq!(ifd.shorts(262), [1]);
-    assert_eq!(ifd.shorts(338), [0, 0, 2]);
+    let index = parse_cog(&f32_tif).unwrap();
+    let ifd = index.full_res();
+    assert_eq!(ifd.photometric, 1);
+    assert_eq!(ifd.extra_samples, [0, 0]);
+    assert!(ifd.mask_ifd.is_some());
     // 3-band Float64 with mask -> MinIsBlack (1), ExtraSamples=[0, 0] + internal 1-bit mask IFD (#1158)
     let f64_tif = write_geotiff_typed_f64(
         &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
@@ -469,11 +472,11 @@ fn non_uint8_three_band_geotiffs_use_minisblack_matching_gdal() {
         ifd_f64.mask_ifd.is_some(),
         "Float64 with mask must emit internal mask IFD"
     );
-    // 3-band Uint16 retyped from f32 with mask -> MinIsBlack (1), ExtraSamples=[0, 0, 2]
+    // Both unsigned types must be RGB for GDAL to recognize the fourth band as alpha.
     let u16_tif = retype_f32_geotiff(&f32_tif, T::Uint16, true).unwrap();
     let ifd = read_ifd(&u16_tif);
-    assert_eq!(ifd.shorts(262), [1]);
-    assert_eq!(ifd.shorts(338), [0, 0, 2]);
+    assert_eq!(ifd.shorts(262), [2]);
+    assert_eq!(ifd.shorts(338), [2]);
     // 3-band Uint8 retyped from f32 with mask -> Rgb (2), ExtraSamples=[2]
     let u8_tif = retype_f32_geotiff(&f32_tif, T::Uint8, true).unwrap();
     let ifd = read_ifd(&u8_tif);
@@ -765,13 +768,12 @@ fn wide_band_counts_preserve_all_tags_and_decoded_pixels_2835() {
 
     let tif_mask =
         super::encode_geotiff_f32(w as u32, h as u32, &raw, [0.0, 0.0, 3.0, 2.0], 4326, true);
-    let ifd_m = read_ifd(&tif_mask);
-    assert_eq!(ifd_m.shorts(277), vec![21]);
-    assert_eq!(ifd_m.shorts(258), vec![32; 21]);
-    assert_eq!(ifd_m.shorts(339), vec![3; 21]);
-    let mut expected_extra = vec![0u16; 19];
-    expected_extra.push(2);
-    assert_eq!(ifd_m.shorts(338), expected_extra);
+    let index = parse_cog(&tif_mask).unwrap();
+    let ifd_m = index.full_res();
+    assert_eq!(ifd_m.samples_per_pixel, 20);
+    assert_eq!(ifd_m.sample_type, SampleType::Float32);
+    assert_eq!(ifd_m.extra_samples, vec![0; 19]);
+    assert!(ifd_m.mask_ifd.is_some());
 
     // 2. try_write_geotiff_typed_f32_chw_affine_with_options with 20 bands
     let typed = super::try_write_geotiff_typed_f32_chw_affine_with_options(
