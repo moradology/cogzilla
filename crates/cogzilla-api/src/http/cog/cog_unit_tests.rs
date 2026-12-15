@@ -1114,3 +1114,130 @@ async fn colormaps_2d_routes_list_and_draw_legends() {
         StatusCode::NOT_FOUND
     );
 }
+
+async fn bake_matches_live(
+    engine: &Arc<TileEngine>,
+    tif: &TempTestFile,
+    query: &str,
+    format: &str,
+) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let req = bake::BakeRequest {
+        input: tif.url(),
+        output: dir.path().join("test.pmtiles"),
+        min_zoom: 0,
+        max_zoom: 0,
+        format: format.into(),
+        concurrency: 1,
+        query: Some(query.into()),
+    };
+    bake::bake_cog_pmtiles(engine, &req).await.unwrap();
+    let archive = std::fs::read(req.output).unwrap();
+    let header = cogzilla_pmtiles::PmTilesHeader::parse(&archive).unwrap();
+    let tile = header
+        .find_tile(cogzilla_tiler::TileCoord::new(0, 0, 0), |r| {
+            Ok(&archive[r.start as usize..r.end as usize])
+        })
+        .unwrap()
+        .unwrap();
+    let baked = &archive[tile.range().start as usize..tile.range().end as usize];
+    let uri = format!(
+        "/cog/tiles/WebMercatorQuad/0/0/0.{format}?url={}&{query}",
+        tif.url()
+    );
+    let (status, _, live) = send_req(engine, Method::GET, &uri, b"", &[]).await;
+    assert_eq!(status, StatusCode::OK, "{uri}");
+    if format != "png" {
+        assert!(baked == live.as_ref(), "{uri}");
+        return vec![];
+    }
+    let (_, _, rgba) = cogzilla_codec::decode_png_rgba(baked).unwrap();
+    assert!(
+        rgba == cogzilla_codec::decode_png_rgba(&live).unwrap().2,
+        "{uri}"
+    );
+    rgba
+}
+
+#[tokio::test]
+async fn bake_return_mask_matches_live_nodata() {
+    let tif = TempTif::create_wgs84([-180., -85., 180., 85.], &[0., 7., 7., 7.], 2, 2);
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    for mask in [true, false] {
+        let query = format!("nodata=0&return_mask={mask}");
+        let rgba = bake_matches_live(&engine, &tif, &query, "png").await;
+        let i = (64 * 256 + 64) * 4;
+        assert_eq!(&rgba[i..i + 4], &[0, 0, 0, if mask { 0 } else { 255 }]);
+        assert!(rgba.as_chunks::<4>().0.contains(&[7, 7, 7, 255]));
+        bake_matches_live(&engine, &tif, &query, "webp").await;
+        bake_matches_live(&engine, &tif, &query, "jpg").await;
+    }
+    let empty = TempTif::create_wgs84([-180., -85., 180., 85.], &[0.; 4], 2, 2);
+    let rgba = bake_matches_live(&engine, &empty, "nodata=0&return_mask=false", "png").await;
+    assert!(rgba.as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 0, 255]));
+}
+
+#[tokio::test]
+async fn bake_colormap_2d_matches_live_and_rectangular_outputs() {
+    let tif = TempTestFile::write_geotiff(
+        "bake2d",
+        4326,
+        [-90., -45., 90., 45.],
+        2,
+        SampleType::Uint8,
+        &[10., 20.],
+        1,
+        1,
+    );
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let base = "colormap_2d=blue_orange";
+    for selection in ["", "&bidx=1&bidx=2", "&expression=b1%3Bb2"] {
+        for ranges in ["", "&rescale=0,255", "&rescale=0,10&rescale=0,20"] {
+            let expected = if ranges.ends_with(",20") {
+                [60, 60, 70, 255]
+            } else {
+                [220, 222, 223, 255]
+            };
+            let query = format!("{base}{selection}{ranges}");
+            let rgba = bake_matches_live(&engine, &tif, &query, "png").await;
+            assert_eq!(&rgba[..4], &[0; 4]);
+            let i = (128 * 256 + 128) * 4;
+            assert_eq!(&rgba[i..i + 4], &expected, "{query}");
+            for route in ["preview/4x2.png", "bbox/-90,-45,90,45/4x2.png"] {
+                let uri = format!("/cog/{route}?url={}&{query}", tif.url());
+                let (status, _, body) = send_req(&engine, Method::GET, &uri, b"", &[]).await;
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "{uri} {}",
+                    String::from_utf8_lossy(&body)
+                );
+                let (w, h, rgba) = cogzilla_codec::decode_png_rgba(&body).unwrap();
+                assert_eq!((w, h), (4, 2));
+                assert!(
+                    rgba.as_chunks::<4>().0.iter().all(|p| *p == expected),
+                    "{uri} {rgba:?}"
+                );
+            }
+        }
+    }
+    let rgba = bake_matches_live(&engine, &tif, &format!("{base}&return_mask=false"), "png").await;
+    assert_eq!(&rgba[..4], &[0, 0, 0, 255]);
+
+    let single = TempTif::create_wgs84([-90., -45., 90., 45.], &[10.], 1, 1);
+    for (source, extra) in [(&single, ""), (&tif, "&rescale=0,30")] {
+        let query = format!("{base}&rescale=0,10&rescale=0,20{extra}");
+        for route in [
+            "tiles/WebMercatorQuad/0/0/0.png",
+            "preview.png",
+            "bbox/-90,-45,90,45.png",
+        ] {
+            let uri = format!("/cog/{route}?url={}&{query}", source.url());
+            assert_eq!(
+                send_req(&engine, Method::GET, &uri, b"", &[]).await.0,
+                StatusCode::BAD_REQUEST,
+                "{uri}"
+            );
+        }
+    }
+}

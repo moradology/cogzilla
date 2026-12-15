@@ -530,20 +530,19 @@ fn openapi_viewshed_requires_observer_and_lists_formats() {
 }
 
 #[test]
-fn colormap_2d_is_documented_only_on_cog_tile_routes() {
+fn colormap_2d_is_documented_on_cog_image_routes() {
     let spec = build_openapi_spec();
     let has = |path: &str| {
         spec["paths"][path]["get"]["parameters"]
             .as_array()
             .is_some_and(|ps| ps.iter().any(|p| p["name"] == "colormap_2d"))
     };
-    assert!(has("/cog/tiles/{tileMatrixSetId}/{z}/{x}/{y}"));
     for path in [
+        "/cog/tiles/{tileMatrixSetId}/{z}/{x}/{y}",
         "/cog/preview",
         "/cog/bbox/{minx},{miny},{maxx},{maxy}.{format}",
-        "/stac/tiles/{tileMatrixSetId}/{z}/{x}/{y}",
     ] {
-        assert!(spec["paths"].get(path).is_some(), "{path} missing");
-        assert!(!has(path), "{path} advertises colormap_2d");
+        assert!(has(path), "{path} missing colormap_2d");
     }
+    assert!(!has("/stac/tiles/{tileMatrixSetId}/{z}/{x}/{y}"));
 }

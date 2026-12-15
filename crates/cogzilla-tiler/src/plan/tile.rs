@@ -264,7 +264,9 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
     let eff_default_bands = default_bands;
     let bq = &q.style;
     let changes_layout = q.pixel_selection.by_last_band() || q.pixel_selection == Selection::Count;
-    let style = if changes_layout {
+    let style = if q.colormap_2d.is_some() {
+        build_bivariate_style(bq, default_bands, sample_type, format, content_type)?
+    } else if changes_layout {
         crate::style::resolve::build_selection_read_style(
             bq,
             eff_default_bands,
@@ -346,16 +348,6 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         format,
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
     );
-    let style = if q.colormap_2d.is_some() {
-        bivariate_style(
-            style,
-            bq.bidx.is_empty() && bq.expr_raw.is_none(),
-            eff_default_bands,
-            numeric,
-        )?
-    } else {
-        style
-    };
     let vector_field = bq
         .algorithm
         .and_then(crate::algorithms::vector_field_algorithm)
@@ -428,23 +420,40 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
 
 /// The two-channel style a `colormap_2d` request reads: two `bidx` bands, two `;`-separated
 /// expressions, or both bands of a 2-band source when neither is given.
-fn bivariate_style(
-    style: RenderStyle,
-    default_selection: bool,
+pub fn build_bivariate_style(
+    inputs: &StyleInputs<'_>,
     default_bands: u16,
-    numeric: bool,
+    sample_type: SampleType,
+    format: OutputFormat,
+    content_type: &str,
 ) -> Result<RenderStyle, TilerError> {
-    if numeric {
+    if content_type == GEOTIFF_CONTENT_TYPE
+        || matches!(
+            format,
+            OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
+        )
+    {
         return Err(TilerError::BadRequest(
             "colormap_2d requires .png, .webp, or .jpg output".into(),
         ));
     }
+    if let Ok(ranges) = &inputs.rescale_vals
+        && ranges.len() > 2
+    {
+        return Err(TilerError::BadRequest(format!(
+            "colormap_2d takes 1 or 2 rescale ranges, got {}",
+            ranges.len()
+        )));
+    }
+    // Resolve the default before validating ranges, exactly as for bidx=1&bidx=2.
+    let mut inputs = inputs.clone();
+    if default_bands == 2 && inputs.bidx.is_empty() && inputs.expr_raw.is_none() {
+        inputs.bidx = &[1, 2];
+    }
+    let style = build_render_style(&inputs, default_bands, sample_type)?;
     match style {
         RenderStyle::MultiBand { ref bands_1based } if bands_1based.len() == 2 => Ok(style),
         RenderStyle::ExprMulti { ref progs } if progs.len() == 2 => Ok(style),
-        _ if default_selection && default_bands == 2 => Ok(RenderStyle::MultiBand {
-            bands_1based: vec![1, 2],
-        }),
         _ => Err(TilerError::BadRequest(
             "colormap_2d requires exactly 2 channels (bidx=a&bidx=b or expression=a;b)".into(),
         )),
