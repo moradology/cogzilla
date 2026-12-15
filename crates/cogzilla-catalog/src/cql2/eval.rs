@@ -1095,6 +1095,13 @@ where
                         _ => None,
                     };
                 }
+                // The remaining supported operators are predicates, including those
+                // used as operands of IS NULL.
+                return Some(match eval_node_row(node, lookup) {
+                    TriBool::True => EvalValue::Bool(true),
+                    TriBool::False => EvalValue::Bool(false),
+                    TriBool::Unknown => EvalValue::Null,
+                });
             }
             None
         }

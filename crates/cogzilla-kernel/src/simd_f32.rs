@@ -405,10 +405,15 @@ pub(crate) mod ops {
     pub(crate) unsafe fn floor_clamp_indices(u: V, max_x: i32) -> ([i32; LANES], V) {
         let x0_f = _mm256_floor_ps(u);
         let fx = _mm256_sub_ps(u, x0_f);
+        // CVTPS2DQ returns INT_MIN for either sign of overflow. Restore the
+        // upper edge for positive overflow, as a saturating Rust cast would.
+        let overflow = _mm256_cmp_ps::<_CMP_GE_OQ>(x0_f, _mm256_set1_ps(2_147_483_648.0));
+        let hi = _mm256_set1_epi32(max_x);
         let idx = _mm256_min_epi32(
             _mm256_max_epi32(_mm256_cvtps_epi32(x0_f), _mm256_setzero_si256()),
-            _mm256_set1_epi32(max_x),
+            hi,
         );
+        let idx = _mm256_blendv_epi8(idx, hi, _mm256_castps_si256(overflow));
         let mut out = [0i32; 8];
         // SAFETY: The destination array has LANES elements, exactly one vector.
         unsafe { _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, idx) };
