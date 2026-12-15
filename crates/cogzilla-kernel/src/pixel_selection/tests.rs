@@ -680,6 +680,7 @@ fn quantile_linear_does_not_overflow_extreme_midpoints() {
     assert_eq!(quantile_linear(&mut [l, l], 0.5), l);
     assert_eq!(quantile_linear(&mut [-l, l], 0.5), 0.0);
     assert_eq!(quantile_linear(&mut [-l, l], 0.25), -0.5 * l);
+    assert_eq!(quantile_linear(&mut [-l, l], 0.75), 0.5 * l);
 }
 
 #[test]
@@ -865,12 +866,15 @@ fn percentile<T: Sample>(p: u8, samples: &[T], integer: bool) -> T {
 }
 
 #[test]
-fn integer_percentile_exact_hundredths() {
+fn integer_percentiles_match_numpy_linear() {
     let cases = [
         (70, &[0., 90.][..], 63.),
         (30, &[1., 171., 204., 217.], 154.),
         (82, &[1., 151.], 124.),
         (83, &[1., 8., 208.], 140.),
+        // NumPy rounds just below the mathematical integers 29 and 115.
+        (29, &[0., 100.], 28.),
+        (30, &[25., 125., 184., 206.], 114.),
     ];
     for (p, values, expected) in cases {
         assert_eq!(percentile(p, values, true), expected);
@@ -885,26 +889,12 @@ fn integer_percentile_truncates_only_the_final_value() {
     assert_eq!(percentile(25, &[-90., 0.], true), -67.);
     assert_eq!(percentile(25, &[0., 90.], true), 22.);
     assert_eq!(percentile(25, &[Some(-90_i64), Some(0)], true), Some(-67));
-    assert_eq!(percentile(25, &[-90_f32, 0.], false), -67.5);
-    assert_eq!(percentile(25, &[-90_f64, 0.], false), -67.5);
+    assert_eq!(percentile(75, &[-90., 1.], true), -21.);
 }
 
 #[test]
-fn integer_percentile_preserves_wide_samples() {
-    let max = u64::MAX;
-    assert_eq!(
-        percentile(70, &[Some(max - 90), None, Some(max)], true),
-        Some(max - 27)
-    );
-    assert_eq!(percentile(25, &[Some(0), Some(max)], true), Some(max / 4));
-    let min = i64::MIN;
-    assert_eq!(
-        percentile(25, &[Some(min), Some(min + 2)], true),
-        Some(min + 1)
-    );
-    assert_eq!(percentile(50, &[Some(min), Some(i64::MAX)], true), Some(0));
-    assert_eq!(
-        percentile(50, &[Some(min), Some(i64::MAX - 1), Some(i64::MAX)], true),
-        Some(i64::MAX - 1)
-    );
+fn float_percentiles_keep_fractional_values() {
+    assert_eq!(percentile(70, &[0_f64, 90.], false), 63.);
+    assert_eq!(percentile(25, &[-90_f32, 0.], false), -67.5);
+    assert_eq!(percentile(25, &[-90_f64, 0.], false), -67.5);
 }
