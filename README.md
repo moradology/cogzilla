@@ -95,6 +95,8 @@ See [`crates/cogzilla-server/README.md`](crates/cogzilla-server/README.md) and [
 
 ### Embed as a library
 
+#### Rust
+
 Mount the same routes directly inside your own `axum` or `tower` app via [`cogzilla-api`](crates/cogzilla-api/README.md):
 
 ```toml
@@ -102,7 +104,10 @@ Mount the same routes directly inside your own `axum` or `tower` app via [`cogzi
 cogzilla-api = { version = "0.16", features = ["tower"] }
 ```
 
-**Python** · Read a preview into xarray (up to 1024 pixels on the longest side).
+#### Python
+
+Install the optional `xarray` extra with `pip install 'cogzilla[xarray]'` to use `.to_xarray()`.
+This example reads a preview with up to 1024 pixels on the longest side.
 
 ```python
 import cogzilla
@@ -110,7 +115,9 @@ import cogzilla
 data = cogzilla.open_cog(url).read().to_xarray()
 ```
 
-**JavaScript / WASM** · Render a PNG tile in the browser.
+#### JavaScript / WASM
+
+Render a PNG tile in the browser with [`@cogzilla/wasm`](packages/cogzilla-wasm/README.md).
 
 ```js
 import { createRenderer } from '@cogzilla/wasm';
@@ -166,7 +173,7 @@ The format, codec, and math building blocks under `cogzilla` live in their own r
 | [AWS Lambda](deploy/lambda/README.md) | One-command deploy script, SAM template, and Terraform snippet |
 | [Benchmarks](docs/benchmarks-v0.15.md) | Method, raw results and honest caveats for every number above |
 | [GPU benchmarks](docs/gpu-benchmarks.md) | RTX 3090 Ti Vulkan against the 48-thread CPU, and how GPU batching works |
-| [How it works](docs/architecture.md) | Why there is no GDAL, the 23-crate workspace graph, `DatasetReader`, CI boundary checks, and pipeline stages |
+| [How it works](docs/architecture.md) | Why there is no GDAL, the 21-crate workspace graph, `DatasetReader`, CI boundary checks, and pipeline stages |
 | [Glossary & naming conventions](docs/glossary.md) | Canonical vocabulary (block/tile/strip, slab, window, store, source, bounds, CRS/GeoBox) and public type suffix rules |
 | [Cache architecture](docs/cache-tiers.md) | Tier 0–2 block/tile caches, Zarr/PMTiles/catalog/GPU caches, freshness, and invalidation |
 | [Zarr integration](docs/zarr-integration.md) | Zarr v2/v3, sharding, Icechunk, Kerchunk JSON/Parquet, curvilinear grids, and safety caps |

@@ -162,6 +162,27 @@ pub struct LabelSpec {
     pub all_touched: bool,
 }
 
+pub(crate) enum LabelMode {
+    Constant,
+    ClassId,
+    InstanceId,
+    Fractional,
+}
+
+impl LabelSpec {
+    pub(crate) fn burn_mode(&self) -> Result<LabelMode, MlError> {
+        match self.mode.trim().to_ascii_lowercase().as_str() {
+            "constant" | "binary" => Ok(LabelMode::Constant),
+            "class_id" | "class" => Ok(LabelMode::ClassId),
+            "instance_id" | "instance" => Ok(LabelMode::InstanceId),
+            "fractional" | "exact_fractional" => Ok(LabelMode::Fractional),
+            other => Err(MlError::InvalidArgument(format!(
+                "unsupported label burn mode {other:?}"
+            ))),
+        }
+    }
+}
+
 fn default_burn_mode() -> String {
     "constant".to_string()
 }
@@ -182,6 +203,9 @@ pub fn validate_recipe(recipe: &DatasetRecipe) -> Result<(), MlError> {
         return Err(MlError::InvalidArgument(format!(
             "unsupported recipe version {v} (supported: {SUPPORTED_RECIPE_VERSION})"
         )));
+    }
+    if let Some(labels) = &recipe.labels {
+        labels.burn_mode()?;
     }
     crate::chip::validate_modality_names(recipe.modalities.iter().map(|m| m.name.as_str()))?;
     for m in &recipe.modalities {
