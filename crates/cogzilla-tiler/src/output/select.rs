@@ -268,45 +268,39 @@ mod compat {
         jxl_quality: Option<f32>,
         quality_lossless: bool,
     ) -> Result<(OutputFormat, &'static str), TilerError> {
-        match ext {
-            "png" | "pngraw" => Ok((OutputFormat::Png, "image/png")),
-            "tif" | "tiff" => Ok((OutputFormat::RawRgba, GEOTIFF_CONTENT_TYPE)),
-            "webp" => Ok((
-                OutputFormat::Webp {
-                    quality: if quality_lossless { None } else { webp_quality },
-                },
-                "image/webp",
-            )),
-            "jpg" | "jpeg" => Ok((
-                OutputFormat::Jpeg {
-                    quality: jpeg_quality,
-                },
-                "image/jpeg",
-            )),
+        let format = match ext {
+            "png" | "pngraw" => OutputFormat::Png,
+            "tif" | "tiff" => return Ok((OutputFormat::RawRgba, GEOTIFF_CONTENT_TYPE)),
+            "webp" => OutputFormat::Webp {
+                quality: if quality_lossless { None } else { webp_quality },
+            },
+            "jpg" | "jpeg" => OutputFormat::Jpeg {
+                quality: jpeg_quality,
+            },
             #[cfg(feature = "avif-encode")]
-            "avif" => Ok((
-                OutputFormat::Avif {
-                    quality: cogzilla_kernel::avif::DEFAULT_AVIF_QUALITY,
-                    speed: cogzilla_kernel::avif::DEFAULT_AVIF_SPEED,
-                },
-                "image/avif",
-            )),
+            "avif" => OutputFormat::Avif {
+                quality: cogzilla_kernel::avif::DEFAULT_AVIF_QUALITY,
+                speed: cogzilla_kernel::avif::DEFAULT_AVIF_SPEED,
+            },
             "jxl" if crate::JXL_ENCODE_ENABLED => {
                 let eff_q = if quality_lossless { None } else { jxl_quality };
-                Ok((
-                    OutputFormat::jxl(eff_q, quality_lossless || eff_q.is_none()),
-                    "image/jxl",
-                ))
+                OutputFormat::jxl(eff_q, quality_lossless || eff_q.is_none())
             }
-            "f32" | "bin" | "raw" => Ok((OutputFormat::RawF32, "application/octet-stream")),
-            "npy" => Ok((OutputFormat::Npy, "application/x-binary")),
-            "" => Err(TilerError::BadRequest(
-                "format must not be empty (use png, webp, jpg, avif, jxl, f32, npy, or tif)".into(),
-            )),
-            other => Err(TilerError::BadRequest(format!(
-                "unsupported format '.{other}' (use .png, .webp, .jpg, .avif, .jxl, .f32, .npy, or .tif)"
-            ))),
-        }
+            "f32" | "bin" | "raw" => OutputFormat::RawF32,
+            "npy" => OutputFormat::Npy,
+            "" => {
+                return Err(TilerError::BadRequest(
+                    "format must not be empty (use png, webp, jpg, avif, jxl, f32, npy, or tif)"
+                        .into(),
+                ));
+            }
+            other => {
+                return Err(TilerError::BadRequest(format!(
+                    "unsupported format '.{other}' (use .png, .webp, .jpg, .avif, .jxl, .f32, .npy, or .tif)"
+                )));
+            }
+        };
+        Ok((format, crate::encode::raster_content_type(format)))
     }
 
     /// The type that holds every band of `assets` as read.

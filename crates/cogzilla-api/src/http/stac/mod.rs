@@ -15,7 +15,6 @@ use crate::http::responses::{attach_geo_headers, error_to_http_response, to_http
 use crate::http::{RequestCtx, Resp};
 use crate::http::{analytics, contours};
 use crate::stac::{StacItem, StacSource};
-use crate::stats::build_map_html;
 use bytes::Bytes;
 use cogzilla_tiler::TilerError;
 pub(super) use cogzilla_tiler::stac::server_helpers::StacRouteMode;
@@ -238,13 +237,7 @@ where
             } else {
                 "WebMercatorQuad"
             };
-            Ok((
-                Bytes::from(build_map_html(&format!(
-                    "{forwarded_prefix}/{}/{tms}/tilejson.json?{raw_query}",
-                    route_mode.as_prefix()
-                ))),
-                "text/html; charset=utf-8",
-            ))
+            crate::http::ogc::map_viewer(forwarded_prefix, route_mode.as_prefix(), tms, raw_query)
         }
         (Method::GET, ["renders"]) => {
             metadata::handle_renders(&engine, stac_source, host, forwarded_prefix, None).await

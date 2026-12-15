@@ -9,15 +9,14 @@ use cogzilla_tiler::{CogBlockStore, TilerContext, TilerError};
 use serde_json::{Value, json};
 
 use super::normalize_http_origin;
-use super::ogc_docs::{
-    CRS84_URI, OgcTilesetSpec, build_ogc_tileset_doc, build_ogc_tilesets_list_doc,
-    tile_matrix_limits_json,
-};
+use super::ogc::{OgcTilesetParams, build_ogc_tileset_json};
+use super::ogc_docs::build_ogc_tilesets_list_doc;
 pub use super::ogc_docs::{
     TileJsonSpec, WmtsCapabilitiesSpec, WmtsLayerSpec, build_tilejson_3,
     build_wmts_capabilities_xml, wmts_media_type,
 };
-use super::parsing::{filter_tile_template_query, parse_u32_like, percent_decode, query_key};
+use super::parsing::{parse_u32_like, percent_decode, query_key};
+use super::representation::{Template, TileTemplate, query_suffix};
 
 /// Shared parameters for building an OGC WMTS 1.0.0 `WMTSCapabilities.xml` document.
 #[derive(Debug, Clone, Copy)]
@@ -46,14 +45,6 @@ pub fn build_wmts_capabilities(
     build_wmts_capabilities_multi(&[(tms, minzoom, maxzoom)], Some(tms), params)
 }
 
-fn query_suffix(raw: &str) -> String {
-    if raw.is_empty() {
-        String::new()
-    } else {
-        format!("?{raw}")
-    }
-}
-
 /// Build an OGC WMTS 1.0.0 `WMTSCapabilities.xml` document advertising one or more TileMatrixSets.
 /// When `explicit_tms` is `None` (root `/{family}/WMTSCapabilities.xml`), advertises a `<Layer>`
 /// and `<TileMatrixSet>` for every entry in `tms_entries` (all 13 supported TMSs).
@@ -76,13 +67,6 @@ pub fn build_wmts_capabilities_multi(
     } = *params;
     let single_layer_id = layer_identifier.unwrap_or("cogeo");
     let origin = normalize_http_origin(host);
-    let scale_str = if tile_scale > 1 {
-        format!("@{tile_scale}x")
-    } else {
-        String::new()
-    };
-    let media_type = wmts_media_type(tile_format);
-    let q_tile = query_suffix(tile_query);
     let q_cap = query_suffix(capabilities_query);
     let capabilities_url = if let Some(tms) = explicit_tms {
         format!("{origin}/{family}/{tms}/WMTSCapabilities.xml{q_cap}")
@@ -109,19 +93,30 @@ pub fn build_wmts_capabilities_multi(
     let layers: Vec<WmtsLayerSpec<'_>> = tms_entries
         .iter()
         .zip(&layer_titles)
-        .map(|(&(tms, minzoom, maxzoom), layer_title)| WmtsLayerSpec {
-            title: layer_title.as_str(),
-            identifier: if multi { tms } else { single_layer_id },
-            style_id: "default",
-            style_title: None,
-            bounds,
-            tms_id: tms,
-            minzoom,
-            maxzoom,
-            media_type,
-            tile_template: format!(
-                "{origin}/{family}/tiles/{tms}/{{TileMatrix}}/{{TileCol}}/{{TileRow}}{scale_str}.{tile_format}{q_tile}"
-            ),
+        .map(|(&(tms, minzoom, maxzoom), layer_title)| {
+            let tile = TileTemplate::new(
+                &origin,
+                family,
+                tms,
+                Template::Wmts,
+                Some(tile_format),
+                tile_scale,
+                tile_query,
+            );
+            WmtsLayerSpec {
+                title: layer_title.as_str(),
+                identifier: if multi { tms } else { single_layer_id },
+                style_id: "default",
+                style_title: None,
+                bounds,
+                tms_id: tms,
+                minzoom,
+                maxzoom,
+                media_type: tile
+                    .media_type
+                    .unwrap_or_else(|| wmts_media_type(tile_format)),
+                tile_template: tile.href,
+            }
         })
         .collect();
 
@@ -190,8 +185,8 @@ pub(crate) fn cog_tilejson_spec<'a, S: CogBlockStore>(
     };
     let (minzoom, maxzoom) = cog_tms_zoom_range_with_ortho(engine, cog, tms, ortho)?;
     let origin = normalize_http_origin(host);
-    let qs = query_suffix(raw_query);
-    let tile_url = format!("{origin}/cog/tiles/{tms}/{{z}}/{{x}}/{{y}}{qs}");
+    let tile_url =
+        TileTemplate::from_query(&origin, "cog", tms, Template::TileJson, raw_query, None).href;
     let count = full.samples_per_pixel as usize;
     let band_descriptions: Vec<_> = (0..count)
         .map(|i| {
@@ -252,13 +247,20 @@ pub(crate) fn stac_zarr_tilejson_spec<'a>(params: &StacZarrTileJsonParams<'a>) -
         wgs,
     } = *params;
     let origin = normalize_http_origin(host);
-    let qs = query_suffix(raw_query);
     TileJsonSpec {
         name: Some(item_id),
         version: "1.0.0",
-        tiles: vec![format!(
-            "{origin}/{stac_prefix}/tiles/{tms}/{{z}}/{{x}}/{{y}}{qs}"
-        )],
+        tiles: vec![
+            TileTemplate::from_query(
+                &origin,
+                stac_prefix,
+                tms,
+                Template::TileJson,
+                raw_query,
+                None,
+            )
+            .href,
+        ],
         minzoom: i64::from(minz),
         maxzoom: i64::from(maxz),
         bounds: wgs,
@@ -267,39 +269,12 @@ pub(crate) fn stac_zarr_tilejson_spec<'a>(params: &StacZarrTileJsonParams<'a>) -
     }
 }
 
-fn build_zarr_tileset_entry(
-    tms: &TmsDef,
-    origin: &str,
-    wgs84: [f64; 4],
-    qs: &str,
-    limits: Option<Vec<Value>>,
-) -> Value {
-    build_ogc_tileset_doc(OgcTilesetSpec {
-        title: format!("Zarr tileset ({})", tms.id),
-        crs: tms.crs_uri,
-        bounds: wgs84,
-        bbox_crs: CRS84_URI,
-        id: Some(tms.id),
-        tile_matrix_set_id: Some(tms.id),
-        tile_matrix_set_uri: tms.uri.map(str::to_owned),
-        access_constraints: Some("unclassified"),
-        limits,
-        links: vec![
-            json!({ "href": format!("{origin}/zarr/tiles/{}{qs}", tms.id), "rel": "self", "type": "application/json" }),
-            json!({ "href": format!("{origin}/zarr/tiles/{}/{{z}}/{{x}}/{{y}}{qs}", tms.id), "rel": "item", "templated": true }),
-        ],
-    })
-}
-
 /// Build the OGC Tilesets list JSON for `/zarr/tiles`.
 pub fn build_zarr_tileset_list_json(geo: &ZarrGeo, host: &str, raw_query: &str) -> Value {
-    let origin = normalize_http_origin(host);
-    let wgs84 = geo.wgs84_bounds();
-    let qs = query_suffix(raw_query);
     build_ogc_tilesets_list_doc(
         ALL_TMS
             .iter()
-            .map(|tms| build_zarr_tileset_entry(tms, &origin, wgs84, &qs, None)),
+            .map(|tms| build_zarr_tileset_json(tms, geo, host, raw_query)),
     )
 }
 
@@ -316,17 +291,25 @@ pub(crate) fn build_zarr_tileset_json_with_zoom(
     minzoom_override: Option<u8>,
     maxzoom_override: Option<u8>,
 ) -> Value {
-    let origin = normalize_http_origin(host);
-    let wgs84 = geo.wgs84_bounds();
     let (def_min, def_max) = zoom_range_for_zarr_geo(tms, geo);
-    let minz = minzoom_override.unwrap_or(def_min);
-    let maxz = maxzoom_override.unwrap_or(def_max).max(minz);
-    let limits: Vec<Value> = (minz..=maxz)
-        .filter_map(|z| tms.matrix(z))
-        .map(|m| tile_matrix_limits_json(m, wgs84))
-        .collect();
-    let qs = query_suffix(raw_query);
-    build_zarr_tileset_entry(tms, &origin, wgs84, &qs, Some(limits))
+    let (minz, maxz) = cogzilla_tiler::plan::dims::resolve_zoom_range(
+        def_min,
+        def_max,
+        minzoom_override,
+        maxzoom_override,
+    );
+    let mut doc = build_ogc_tileset_json(&OgcTilesetParams {
+        host,
+        forwarded_prefix: "",
+        route_prefix: "zarr",
+        tms_def: tms,
+        raw_query,
+        bounds: Some(geo.wgs84_bounds()),
+        minzoom: Some(minz),
+        maxzoom: Some(maxz),
+    });
+    doc["title"] = json!(format!("Zarr tileset ({})", tms.id));
+    doc
 }
 
 /// Build a TileJSON 3.0 document for `/zarr/{tms}/tilejson.json`.
@@ -340,8 +323,8 @@ pub fn build_zarr_tilejson(
     let origin = normalize_http_origin(host);
     let wgs84 = geo.wgs84_bounds();
     let (minz, maxz) = zoom_range_for_zarr_geo(tms, geo);
-    let qs = query_suffix(raw_query);
-    let tile_url = format!("{origin}/zarr/tiles/{}/{{z}}/{{x}}/{{y}}{qs}", tms.id);
+    let tile_url =
+        TileTemplate::from_query(&origin, "zarr", tms.id, Template::TileJson, raw_query, None).href;
     build_tilejson_3(TileJsonSpec {
         name: Some(var_name),
         version: "1.0.0",
@@ -383,9 +366,12 @@ pub(crate) fn build_zarr_wmts_xml_with_zoom(
     maxzoom_override: Option<u8>,
 ) -> String {
     let (def_min, def_max) = zoom_range_for_zarr_geo(tms, geo);
-    let minz = minzoom_override.unwrap_or(def_min);
-    let maxz = maxzoom_override.unwrap_or(def_max).max(minz);
-    let tile_q = filter_tile_template_query(opts.raw_query);
+    let (minz, maxz) = cogzilla_tiler::plan::dims::resolve_zoom_range(
+        def_min,
+        def_max,
+        minzoom_override,
+        maxzoom_override,
+    );
     build_wmts_capabilities(
         tms.id,
         minz,
@@ -401,7 +387,7 @@ pub(crate) fn build_zarr_wmts_xml_with_zoom(
                 opts.tile_format
             },
             tile_scale: opts.tile_scale.clamp(1, 4),
-            tile_query: &tile_q,
+            tile_query: opts.raw_query,
             capabilities_query: opts.raw_query,
             use_epsg: opts.use_epsg,
             layer_identifier: Some(var_name),
