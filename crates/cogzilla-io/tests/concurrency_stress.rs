@@ -670,7 +670,7 @@ async fn invalidate_uri_never_deadlocks_inflight_open_waiters_and_revalidate_ret
                 return Some(if n == 0 {
                     MockResponse::status(503, b"busy")
                 } else {
-                    MockResponse::status(304, [])
+                    MockResponse::status(304, []).header("ETag", "\"v1\"")
                 });
             }
             // Slow open so a waiter parks and invalidate_uri(None) races mid-flight.

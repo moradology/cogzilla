@@ -113,6 +113,11 @@ impl<K: Eq + Hash + Clone> EpochGate<K> {
         }
     }
 
+    /// Detach selected flights. The caller fences their publications separately.
+    pub(super) fn detach_matching(&self, matches: impl Fn(&K) -> bool) {
+        self.inflight.map.retain(|key, _| !matches(key));
+    }
+
     /// Runs `publish` under the shared publish lock iff the epoch still equals `expected`.
     pub fn publish_if<R>(&self, expected: u64, publish: impl FnOnce() -> R) -> Option<R> {
         let _g = self

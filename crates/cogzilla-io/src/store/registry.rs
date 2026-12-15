@@ -760,8 +760,7 @@ impl CogStore {
     /// - Local files: one `stat()` checking `(len, mtime, inode)` (~1–2 µs); returns `Err(NotFound)`
     ///   if deleted or `Ok(false)` if modified.
     /// - Remote HTTP and cloud (`s3://`, `gs://`, `az://`, `abfs(s)://`) objects: zero network
-    ///   calls within `remote_cache_ttl`; once TTL elapses, sends conditional `If-None-Match` /
-    ///   `If-Modified-Since` (or expires if the origin sent no validator).
+    ///   calls within `remote_cache_ttl`. On expiry, revalidate strong ETags and reopen otherwise.
     async fn is_cached_cog_fresh(&self, uri: &str, cog: &Arc<OpenedCog>) -> Result<bool, IoError> {
         let Some(freshness) = cog.freshness.as_ref() else {
             return Ok(true);
@@ -817,7 +816,7 @@ impl CogStore {
                 if !still_cached {
                     return Ok(false);
                 }
-                if validator.etag.is_some() || validator.last_modified.is_some() {
+                if validator.strong_etag().is_some() {
                     let src = self.resolve_cog_source(cog)?;
                     match src.revalidate_remote(validator).await {
                         Ok(true) => {
