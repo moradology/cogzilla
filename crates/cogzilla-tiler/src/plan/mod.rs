@@ -1088,8 +1088,9 @@ impl Target {
                     (dim(info.width), dim(info.height))
                 } else {
                     // Virtual mosaic: aspect ratio of the (normalised) WGS84 bounds.
-                    let b = info.bounds_wgs84;
-                    let (bw, bh) = ((b[2] - b[0]).abs(), (b[3] - b[1]).abs());
+                    let [west, south, east, north] =
+                        cogzilla_tms::geobox::normalize_bbox(info.bounds_wgs84, &CrsModel::WGS84)?;
+                    let (bw, bh) = (east - west, north - south);
                     if !(bw.is_finite() && bh.is_finite() && bw > 0.0 && bh > 0.0) {
                         return Err(TilerError::BadRequest(
                             "preview needs non-empty WGS84 bounds".into(),
