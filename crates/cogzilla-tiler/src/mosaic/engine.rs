@@ -368,13 +368,34 @@ impl<S: CogBlockStore> TilerContext<S> {
             full.extra_samples.len(),
             bands_1based,
         )?;
-        let mut one = req.clone();
-        one.format = OutputFormat::RawF32;
-        one.resample = match self.get_or_build_crs(&cog)? {
+        let resample = match self.get_or_build_crs(&cog)? {
             CrsModel::WEB_MERCATOR => resampling,
             _ => reproject,
         };
         let pixels = (req.tile_size as usize).pow(2);
+        if wanted.len() > 1
+            && let Some((slab, _lease)) = self
+                .read_xyz_bands_to_slab(
+                    &cog,
+                    req.tile,
+                    req.tile_size,
+                    &wanted,
+                    resample,
+                    req.unscale,
+                )
+                .await?
+        {
+            let planes = slab
+                .as_slice()
+                .chunks_exact(pixels)
+                .map(<[f32]>::to_vec)
+                .collect();
+            return Ok((planes, sample_type));
+        }
+
+        let mut one = req.clone();
+        one.format = OutputFormat::RawF32;
+        one.resample = resample;
         let mut planes = Vec::with_capacity(wanted.len());
         for band in &wanted {
             one.bands = RenderStyle::SingleBand {
