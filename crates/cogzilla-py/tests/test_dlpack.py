@@ -51,7 +51,7 @@ def small_raster():
     geobox = cogzilla.GeoBox.from_bbox(
         [0.0, 0.0, 8.0, 8.0], crs="EPSG:4326", width=8, height=8
     )
-    return dataset.read(geobox, resample="nearest")
+    return dataset.read(geobox, resampling="nearest")
 
 
 def _data_pointer(array):

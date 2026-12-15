@@ -23,9 +23,7 @@ use crate::context::{PyContext, resolve_context};
 use crate::error::{CogzillaError, io_err, tiler_err};
 use crate::ffi_buffer::burned_labels_to_numpy;
 use crate::geobox::{PyGeoBox, parse_crs};
-use crate::readers::{
-    PyBandIndex, PyDatasetReader, build_read_opts, resolve_bands_arg, resolve_resampling_arg,
-};
+use crate::readers::{PyBandIndex, PyDatasetReader, build_read_opts, resolve_bands_arg};
 pub use crate::table::{PyTable, json_to_py, py_to_json};
 
 fn geojson_value_to_zone_features_with_crs(
@@ -91,6 +89,7 @@ fn parse_fractional_class_map(map: HashMap<String, i64>) -> Result<HashMap<Strin
 #[pyo3(signature = (
     geobox,
     zones,
+    *,
     attribute=None,
     mode="class_id",
     all_touched=false,
@@ -496,8 +495,9 @@ enum ZonesInput {
 /// when `exact=False`, uses unweighted pixel-center binary containment.
 #[pyfunction]
 #[pyo3(signature = (
-    ds,
+    reader,
     zones,
+    *,
     stats=None,
     exact=true,
     bands=None,
@@ -507,35 +507,30 @@ enum ZonesInput {
     max_size=1024,
     id_field=None,
     ctx=None,
-    resample=None,
-    *,
-    bidx=None,
-    resampling=None
+    resampling=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn zonal_stats(
     py: Python<'_>,
-    ds: &Bound<'_, PyAny>,
+    reader: &Bound<'_, PyAny>,
     zones: &Bound<'_, PyAny>,
     stats: Option<Vec<String>>,
     exact: bool,
-    bands: Option<Vec<u16>>,
+    bands: Option<PyBandIndex>,
     expression: Option<&str>,
     unscale: bool,
     nodata: Option<f64>,
     max_size: u32,
     id_field: Option<String>,
     ctx: Option<&PyContext>,
-    resample: Option<&str>,
-    bidx: Option<PyBandIndex>,
     resampling: Option<&str>,
 ) -> PyResult<PyTable> {
-    let resolved_bands = resolve_bands_arg(bidx, bands)?;
-    let resolved_resample = resolve_resampling_arg(resampling, resample, "nearest")?;
+    let resolved_bands = resolve_bands_arg(bands)?;
+    let resampling = resampling.unwrap_or("nearest");
     let read_opts = build_read_opts(
         resolved_bands,
         expression,
-        resolved_resample,
+        resampling,
         unscale,
         nodata,
         None,
@@ -559,9 +554,13 @@ pub fn zonal_stats(
         ZonesInput::GeoJson(py_to_json(py, zones)?)
     };
 
-    let reader_ref = ds.extract::<PyRef<'_, PyDatasetReader>>().map_err(|_| {
-        PyValueError::new_err("ds must be a CogReader, ZarrReader, StacReader, or MosaicReader")
-    })?;
+    let reader_ref = reader
+        .extract::<PyRef<'_, PyDatasetReader>>()
+        .map_err(|_| {
+            PyValueError::new_err(
+                "reader must be a CogReader, ZarrReader, StacReader, or MosaicReader",
+            )
+        })?;
     let context = ctx.map_or(&reader_ref.ctx, |c| &c.inner);
     let tiler = context.tiler().map_err(CogzillaError::new_err)?;
     let store = tiler.store.clone();

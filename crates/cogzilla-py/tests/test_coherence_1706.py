@@ -108,7 +108,7 @@ ctx = cogzilla.Context(cache_mb=16)
 ds = cogzilla.open_cog(raw, ctx=ctx)
 gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 256.0, 256.0], crs="EPSG:4326", width=256, height=256)
 # Warm up NumPy C API and the 256x256 AlignedF32Slab recycle pool before spawning threads.
-warm = ds.read(gbox, resample="nearest")
+warm = ds.read(gbox, resampling="nearest")
 assert abs(float(warm.data[0, 128, 128]) - 77.5) < 1e-5
 del warm
 
@@ -116,7 +116,7 @@ del warm
 # `del drop_ds, drop_ctx` actually executes Rust Drop in the child process.
 drop_ctx = cogzilla.Context(cache_mb=16)
 drop_ds = cogzilla.open_cog(raw, ctx=drop_ctx)
-drop_warm = drop_ds.read(gbox, resample="nearest")
+drop_warm = drop_ds.read(gbox, resampling="nearest")
 assert abs(float(drop_warm.data[0, 128, 128]) - 77.5) < 1e-5
 del drop_warm
 
@@ -138,7 +138,7 @@ def parent_hammer():
     first = True
     while not stop.is_set():
         try:
-            arr = ds.read(gbox, resample="nearest")
+            arr = ds.read(gbox, resampling="nearest")
             assert abs(float(arr.data[0, 128, 128]) - 77.5) < 1e-5
             _ = repr(ds)
             if first:
@@ -162,7 +162,7 @@ assert parent_lock.locked(), "parent_lock must be held across fork()"
 pid1 = os.fork()
 if pid1 == 0:
     signal.alarm(10)
-    arr = ds.read(gbox, resample="nearest")
+    arr = ds.read(gbox, resampling="nearest")
     assert abs(float(arr.data[0, 128, 128]) - 77.5) < 1e-5
     assert arr.crs == "EPSG:4326"
     del arr, ds, ctx
@@ -191,7 +191,7 @@ assert os.WIFEXITED(status1) and os.WEXITSTATUS(status1) == 0, f"child 1 failed:
 assert os.WIFEXITED(status2) and os.WEXITSTATUS(status2) == 0, f"child 2 failed: {status2}"
 
 # Parent reader must remain healthy after children exited.
-parent_arr = ds.read(gbox, resample="nearest")
+parent_arr = ds.read(gbox, resampling="nearest")
 assert abs(float(parent_arr.data[0, 128, 128]) - 77.5) < 1e-5
 """
     proc = subprocess.run(
@@ -521,7 +521,7 @@ def test_raster_array_crs_parity_with_geobox_on_utm():
     raw = _make_minimal_geotiff_bytes(16, 16, fill=42)
     ds = cogzilla.open_cog(raw)
     utm_centered = cogzilla.GeoBox.centered_utm(8.0, 8.0, width=8, height=8, resolution_m=100.0)
-    read_arr = ds.read(utm_centered, resample="nearest")
+    read_arr = ds.read(utm_centered, resampling="nearest")
     assert read_arr.crs == read_arr.geobox.crs == utm_centered.crs
     assert read_arr.crs.startswith("EPSG:326")
 

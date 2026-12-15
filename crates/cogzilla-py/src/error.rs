@@ -1,11 +1,11 @@
 //! Python exception hierarchy and conversion from Cogzilla engine errors (zero `unsafe`).
 //!
-//! All Cogzilla engine exceptions inherit from [`CogzillaError`]:
+//! Python exception bases:
 //!
 //! - [`CogzillaError`] (`Exception`)
 //! - [`OutOfBoundsError`] (`CogzillaError`)
 //! - [`NotFoundError`] (`CogzillaError`)
-//! - [`BadRequestError`] (`CogzillaError`)
+//! - [`BadRequestError`] (`ValueError`)
 //! - [`UnsupportedError`] (`CogzillaError`)
 //! - [`IoError`] (`CogzillaError`)
 //! - [`TimeoutError`] (`CogzillaError`)
@@ -16,13 +16,13 @@ use cogzilla_tiler::{
 };
 use pyo3::PyErr;
 use pyo3::create_exception;
-use pyo3::exceptions::PyException;
+use pyo3::exceptions::{PyException, PyValueError};
 
 create_exception!(
     cogzilla,
     CogzillaError,
     PyException,
-    "Base exception for all Cogzilla errors."
+    "Base exception for Cogzilla errors other than invalid requests."
 );
 
 create_exception!(
@@ -42,7 +42,7 @@ create_exception!(
 create_exception!(
     cogzilla,
     BadRequestError,
-    CogzillaError,
+    PyValueError,
     "Raised when an invalid argument, CRS, resampling mode, colormap, or filter is supplied."
 );
 
