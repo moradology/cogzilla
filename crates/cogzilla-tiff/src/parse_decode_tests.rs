@@ -282,3 +282,130 @@ fn uncompressed_ycbcr_1x1_respects_reference_black_white_and_coefficients_1698()
         Err(TiffError::UnsupportedPhotometric { code: 6, .. })
     ));
 }
+
+#[test]
+fn overview_masks_survive_header_conversion_and_block_decode() {
+    use cog_header as ch;
+    use cogzilla_raster::{BandIndex, SampleValue};
+
+    // Classic little-endian TIFF, one strip per IFD. Masks follow both data
+    // levels so adjacency alone cannot determine which image they belong to.
+    let full = [11, 12, 13, 14, 21, 22, 23, 24];
+    let reduced = [41, 42];
+    let strips: [(u32, u32, u32, &[u8]); 4] = [
+        (0, 4, 2, &full),
+        (1, 2, 1, &reduced),
+        (4, 4, 2, &[0xa0, 0x50]),
+        (5, 2, 1, &[0x40]),
+    ];
+    const ENTRIES: u16 = 11;
+    const IFD_SIZE: u32 = 2 + 12 * ENTRIES as u32 + 4;
+    let mut bytes = b"II\x2a\0\x08\0\0\0".to_vec();
+    let mut offset = 8 + strips.len() as u32 * IFD_SIZE;
+    let mut offsets = Vec::new();
+    for (i, (kind, w, h, data)) in strips.iter().copied().enumerate() {
+        let mask = kind & 4 != 0;
+        offsets.push(u64::from(offset));
+        let tags = [
+            (TAG_NEW_SUBFILE_TYPE, TYPE_LONG, kind),
+            (TAG_IMAGE_WIDTH, TYPE_LONG, w),
+            (TAG_IMAGE_LENGTH, TYPE_LONG, h),
+            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, if mask { 1 } else { 8 }),
+            (TAG_COMPRESSION, TYPE_SHORT, 1),
+            (TAG_PHOTOMETRIC, TYPE_SHORT, if mask { 4 } else { 1 }),
+            (TAG_STRIP_OFFSETS, TYPE_LONG, offset),
+            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1),
+            (TAG_ROWS_PER_STRIP, TYPE_LONG, h),
+            (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, data.len() as u32),
+            (TAG_SAMPLE_FORMAT, TYPE_SHORT, 1),
+        ];
+        assert_eq!(tags.len(), ENTRIES as usize);
+        bytes.extend(ENTRIES.to_le_bytes());
+        for (tag, ty, value) in tags {
+            bytes.extend(tag.to_le_bytes());
+            bytes.extend(ty.to_le_bytes());
+            bytes.extend(1u32.to_le_bytes());
+            bytes.extend(value.to_le_bytes());
+        }
+        let next = if i + 1 == strips.len() {
+            0
+        } else {
+            bytes.len() as u32 + 4
+        };
+        bytes.extend(next.to_le_bytes());
+        offset += data.len() as u32;
+    }
+    for (_, _, _, data) in strips {
+        bytes.extend(data);
+    }
+
+    // 1. Verify the standalone parser against the actual specimen layout.
+    let header = ch::parse_cog(&bytes).unwrap();
+    assert_eq!(header.overviews().len(), 1);
+    let levels = [header.full_res(), &header.overviews()[0]];
+    let range = |loc| match loc {
+        ch::TileLocation::Data(r) => (r.start(), r.len() as u32),
+        ch::TileLocation::Sparse => panic!("expected populated strip"),
+    };
+    for (i, image) in levels.iter().enumerate() {
+        let (_, w, h, pixels) = strips[i];
+        let mask = image.mask().unwrap();
+        assert_eq!(image.size(), (w, h));
+        assert_eq!(mask.size(), (w, h));
+        assert_eq!(image.tile_grid(), (1, 1));
+        assert_eq!(mask.tile_grid(), (1, 1));
+        assert_eq!(image.layout().block_size(), (w, h));
+        assert_eq!(mask.layout().block_size(), (w, h));
+        assert_eq!(image.layout().sample_type(), ch::SampleType::Uint8);
+        assert_eq!(mask.layout().bits_per_sample(), 1);
+        assert_eq!(
+            range(image.tile(0, 0, 0).unwrap()),
+            (offsets[i], pixels.len() as u32)
+        );
+        assert_eq!(range(mask.tile(0, 0).unwrap()), (offsets[i + 2], h));
+    }
+
+    // 2. Check both edges of the converted mask graph and their block tables.
+    let index = parse_cog(&bytes).unwrap();
+    assert_eq!(index.ifds.len(), 2);
+    for (image, ifd) in levels.iter().zip(index.ifds.iter()) {
+        let source = image.mask().unwrap();
+        let mask = ifd.mask_ifd.as_ref().unwrap();
+        assert_eq!((ifd.width, ifd.height), image.size());
+        assert_eq!(ifd.sample_type, SampleType::Uint8);
+        assert_eq!((mask.width, mask.height), source.size());
+        assert_eq!(
+            (mask.tile_width, mask.tile_height),
+            source.layout().block_size()
+        );
+        assert_eq!(mask.bits_per_sample, source.layout().bits_per_sample());
+        assert!(ifd.is_stripped && mask.is_stripped);
+        assert_eq!(
+            (ifd.tile_offsets[0], ifd.tile_byte_counts[0]),
+            range(image.tile(0, 0, 0).unwrap())
+        );
+        assert_eq!(
+            (mask.tile_offsets[0], mask.tile_byte_counts[0]),
+            range(source.tile(0, 0).unwrap())
+        );
+    }
+
+    // 3. Decode sample and mask strips together, including row padding bits.
+    let truth: [&[bool]; 2] = [
+        &[true, false, true, false, false, true, false, true],
+        &[false, true],
+    ];
+    for (level, validity) in truth.iter().enumerate() {
+        let block = index
+            .block(level, (0, 0), BandIndex::new(1).unwrap())
+            .unwrap()
+            .unwrap();
+        let decoded = block.decode_from_slice(&bytes).unwrap();
+        assert_eq!(decoded.len(), validity.len());
+        for (i, &valid) in validity.iter().enumerate() {
+            let sample = decoded.sample(i).unwrap();
+            assert_eq!(sample.value, SampleValue::U8(strips[level].3[i]));
+            assert_eq!(sample.valid, valid, "level {level}, pixel {i}");
+        }
+    }
+}

@@ -13,8 +13,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use cogzilla_io::{
     BatchingBudget, ByteStore, ByteStoreExt, CoalesceConfig, ConditionalBytes, DiskBlockCache,
-    IoError, MaybeSend, MemoryByteStore, OriginLimiterPool, RangeResponse, RemoteValidator,
-    TileByteReq, UpstreamWaitTracker, UrlAllowlist, scope_upstream_wait, with_batching_budget,
+    FreshnessPolicy, IoError, MaybeSend, MemoryByteStore, OriginLimiterPool, RangeResponse,
+    RemoteValidator, TileByteReq, UpstreamWaitTracker, UrlAllowlist, scope_upstream_wait,
+    with_batching_budget,
 };
 use tokio::sync::{Notify, oneshot};
 
@@ -868,6 +869,204 @@ async fn coalesced_store_respects_batching_budget_already_batched() {
 // ============================================================================
 // 5. DiskCachedStore: persistence across restart, partial get_ranges, validator refresh
 // ============================================================================
+
+#[derive(Clone, Default)]
+struct RevisionStore {
+    version: Arc<AtomicUsize>,
+    reads: Arc<AtomicUsize>,
+    probes: Arc<AtomicUsize>,
+    anonymous: bool,
+}
+
+impl RevisionStore {
+    fn revision(&self) -> RemoteValidator {
+        RemoteValidator {
+            etag: (!self.anonymous).then(|| format!("v{}", self.version.load(Ordering::SeqCst))),
+            last_modified: None,
+        }
+    }
+
+    fn advance(&self) {
+        self.version.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl ByteStore for RevisionStore {
+    async fn get_range(&self, _: &str, _: u64, len: u64) -> Result<RangeResponse, IoError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Ok(RangeResponse {
+            bytes: vec![self.version.load(Ordering::SeqCst) as u8; len as usize].into(),
+            etag: self.revision().etag,
+            last_modified: None,
+            total_size: Some(16),
+        })
+    }
+
+    async fn is_unchanged(&self, _: &str, validator: &RemoteValidator) -> bool {
+        self.probes.fetch_add(1, Ordering::SeqCst);
+        self.revision() == *validator
+    }
+
+    async fn get_suffix(&self, _: &str, _: u64) -> Result<Option<RangeResponse>, IoError> {
+        unreachable!()
+    }
+    async fn get_size(&self, _: &str) -> Result<Option<u64>, IoError> {
+        unreachable!()
+    }
+    async fn get_bytes_capped(&self, _: &str, _: usize) -> Result<Bytes, IoError> {
+        unreachable!()
+    }
+}
+
+const OBJ: &str = "mem://revision";
+const FIRST: TileByteReq = TileByteReq {
+    slot: 0,
+    offset: 0,
+    len: 2,
+};
+const NEXT: TileByteReq = TileByteReq {
+    slot: 1,
+    offset: 2,
+    len: 2,
+};
+
+async fn disk_read(store: &impl ByteStore, batch: bool) -> Result<Bytes, IoError> {
+    if batch {
+        Ok(store.get_ranges(OBJ, &[FIRST], 1).await?.remove(0))
+    } else {
+        Ok(store.get_range(OBJ, 0, 2).await?.bytes)
+    }
+}
+
+#[tokio::test]
+async fn disk_revalidates_unpinned_ranges_and_never_trusts_missing_validators() {
+    for batch in [false, true] {
+        for anonymous in [false, true] {
+            let dir = TempDir::new("revalidate");
+            let origin = RevisionStore {
+                anonymous,
+                ..Default::default()
+            };
+            let store = origin
+                .clone()
+                .with_disk_cache(DiskBlockCache::open(&dir.path, 65536).unwrap());
+            assert_eq!(store.policy(), &FreshnessPolicy::Revalidate);
+            // Seed with a full response, so even the batch path sees origin metadata.
+            disk_read(&store, false).await.unwrap();
+            store.flush();
+            assert_eq!(&disk_read(&store, batch).await.unwrap()[..], &[0, 0]);
+            assert_eq!(
+                origin.reads.load(Ordering::SeqCst),
+                if anonymous { 2 } else { 1 }
+            );
+            store.flush();
+            origin.advance();
+            assert_eq!(&disk_read(&store, batch).await.unwrap()[..], &[1, 1]);
+            assert_eq!(
+                origin.probes.load(Ordering::SeqCst),
+                if anonymous { 0 } else { 2 }
+            );
+            assert_eq!(
+                origin.reads.load(Ordering::SeqCst),
+                if anonymous { 3 } else { 2 }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn disk_pins_and_retires_stale_ranges_on_source_changed() {
+    for batch in [false, true] {
+        let dir = TempDir::new("pins");
+        let cache = DiskBlockCache::open(&dir.path, 65536).unwrap();
+        let origin = RevisionStore::default();
+        let pinned = || {
+            origin
+                .clone()
+                .with_disk_cache_policy(cache.clone(), FreshnessPolicy::Pinned(origin.revision()))
+        };
+        let old = pinned();
+        for _ in 0..2 {
+            assert_eq!(&disk_read(&old, batch).await.unwrap()[..], &[0, 0]);
+            old.flush();
+        }
+        assert_eq!(origin.reads.load(Ordering::SeqCst), 1);
+        origin.advance();
+        assert!(matches!(
+            old.get_range_validated(OBJ, 0, 2, Some(&origin.revision()))
+                .await,
+            Err(IoError::SourceChanged { .. })
+        ));
+        let current = pinned();
+        assert_eq!(&disk_read(&current, batch).await.unwrap()[..], &[1, 1]);
+        current.flush();
+        assert_eq!(cache.entry_count(), 1);
+        // A mismatch on disk followed by a failed conditional origin read.
+        assert!(matches!(
+            disk_read(&old, batch).await,
+            Err(IoError::SourceChanged { .. })
+        ));
+        assert_eq!(cache.entry_count(), 0);
+
+        disk_read(&current, batch).await.unwrap();
+        current.flush();
+        origin.advance();
+        // The miss in a mixed batch also retires its sibling hit.
+        assert!(matches!(
+            current.get_ranges(OBJ, &[FIRST, NEXT], 1).await,
+            Err(IoError::SourceChanged { .. })
+        ));
+        assert_eq!(cache.entry_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn disk_immutable_restart_bypass_and_ttl() {
+    use FreshnessPolicy::{BoundedStaleness, Bypass, Immutable};
+    for batch in [false, true] {
+        let dir = TempDir::new("ttl");
+        let origin = RevisionStore {
+            anonymous: true,
+            ..Default::default()
+        };
+        let open = || DiskBlockCache::open(&dir.path, 65536).unwrap();
+        {
+            let store = origin.clone().with_disk_cache_policy(open(), Immutable);
+            disk_read(&store, batch).await.unwrap();
+            store.flush();
+        }
+        origin.advance();
+        let cache = open();
+        let wrap = |policy| origin.clone().with_disk_cache_policy(cache.clone(), policy);
+        let bypass = wrap(Bypass);
+        let before = bypass.stats();
+        assert_eq!(&disk_read(&bypass, batch).await.unwrap()[..], &[1, 1]);
+        bypass.get_range(OBJ, 4, 2).await.unwrap();
+        bypass.flush();
+        assert_eq!(cache.entry_count(), 1);
+        assert_eq!(
+            (bypass.stats().hits, bypass.stats().misses),
+            (before.hits, before.misses)
+        );
+
+        for policy in [Immutable, BoundedStaleness(Duration::from_secs(60))] {
+            assert_eq!(&disk_read(&wrap(policy), batch).await.unwrap()[..], &[0, 0]);
+        }
+        assert_eq!(origin.reads.load(Ordering::SeqCst), 3);
+        assert_eq!(origin.probes.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            &disk_read(&wrap(BoundedStaleness(Duration::ZERO)), batch)
+                .await
+                .unwrap()[..],
+            &[1, 1]
+        );
+        cache.flush();
+        assert_eq!(
+            &disk_read(&wrap(Immutable), batch).await.unwrap()[..],
+            &[1, 1]
+        );
+    }
+}
 
 #[tokio::test]
 async fn disk_cached_store_persists_across_reopen_and_refreshes_validators() {

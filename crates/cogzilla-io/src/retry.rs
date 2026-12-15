@@ -194,6 +194,12 @@ impl RetryPolicy {
         });
         let max_retries = match chosen {
             Some((var, raw)) => match raw.trim().parse::<u32>() {
+                Ok(attempts) if var == "AWS_MAX_ATTEMPTS" => {
+                    attempts.checked_sub(1).unwrap_or_else(|| {
+                        eprintln!("cogzilla-io: warning: {var}=0 ignored (expected at least one attempt; using default {default_retries})");
+                        default_retries
+                    })
+                }
                 Ok(v) => v,
                 Err(_) => {
                     eprintln!(
@@ -220,7 +226,7 @@ impl RetryPolicy {
     }
 
     /// S3 retry policy reading `GDAL_HTTP_MAX_RETRY` with fallback to `AWS_MAX_ATTEMPTS`
-    /// (default `3`, clamped to `10`).
+    /// (total attempts including the initial request). Defaults to 3 retries, capped at 10.
     pub fn from_env_s3() -> Self {
         Self::from_lookup_with_fallback(
             &|k| std::env::var(k).ok(),

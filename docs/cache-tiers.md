@@ -23,6 +23,11 @@ A tile or analytics request flows through four tiers before reaching upstream cl
 
 Local COGs are read via positioned `pread` (`seek_read` on Windows) directly through the OS page cache (safe against in-place truncation without `SIGBUS`), so they populate Tier 1 (decoded blocks) and skip Tier 1.5 and Tier 2.
 
+The standalone `DiskCachedStore` middleware also uses `DiskBlockCache` for byte ranges.
+It defaults to `FreshnessPolicy::Revalidate`. Unpinned hits require origin confirmation
+and entries without a validator require a fresh read. Use `with_disk_cache_policy`
+to choose `Immutable`, `Pinned`, `BoundedStaleness`, or `Bypass` explicitly.
+
 ## Complete inventory of process caches
 
 Beyond the four COG block/tile tiers above, `cogzilla` maintains dedicated bounded caches for metadata, catalogs, Zarr, PMTiles, expressions, GPU VRAM, and pgSTAC:
@@ -37,7 +42,8 @@ Beyond the four COG block/tile tiers above, `cogzilla` maintains dedicated bound
 | **Zarr** | `ZarrCaches` (`ZarrHierarchyCache`, `ZarrRefCache`, `ZarrRemoteChunkCache`, `ZarrShardIndexCache`) + `KerchunkParquetStore` caches | `ZarrHierarchyCache` (`COGZILLA_MAX_OPEN_URIS`, one slot per store + cached `ZarrGeo`/BVH tables); `144 MiB` total by default (`--zarr-cache-mb`, `COGZILLA_ZARR_CACHE_MB`; `0` disables) split `64 MiB` raw `ZarrRemoteChunkCache`, `64 MiB` decoded chunks, and `16 MiB` `ZarrShardIndexCache`; `ZarrRefCache` (immutable tags + TTL-bounded Icechunk branches); Kerchunk Parquet `256` footers / `32` RowGroups | Consolidated local Zarr stores validate root metadata `stat(len, mtime, ino)` on open; unconsolidated local Zarr stores also `stat`-check per-array and subgroup metadata (`zarr.json` / `.zarray` / `.zattrs` / `.zgroup`). Local Zarr tiles bypass Tier-0 `TileCache` retention (singleflight still applies) and read chunks directly from the OS page cache, so chunk-only writes take effect immediately. After `COGZILLA_CACHE_TTL_SECS`, remote stores revalidate root metadata via `HEAD`, and each cached chunk, shard, and coordinate array via a conditional `GET` on its next use. |
 | **PMTiles (×3)** | `PmTilesArchiveCache`, `PmTilesLeafDirCache`, `PmTilesDecodedTileCache` | Archive header/root dir cache; `80 MiB` total by default (`--pmtiles-cache-mb`, `COGZILLA_PMTILES_CACHE_MB`; `0` disables) split `16 MiB` leaf-directory LRU + singleflight and `64 MiB` decoded-tile LRU + singleflight | Stores header/root dir, decompressed leaf directories, and decoded raster/terrain tiles with validator-folded ETags. |
 | **GPU VRAM slabs** | `GpuSlabCache` & `GpuMultiBandCache` (`cogzilla-tiler/src/gpu_backend`) | `256 MiB` default per cache (when `gpu` feature & hardware adapter active) | Keeps decoded single-band and multi-band `f32` slabs resident in GPU VRAM across tile requests to avoid repeated CPU→GPU uploads. |
-| **pgSTAC** | `cogzilla-pgstac` search & item-list TTL caches | `TITILER_PGSTAC_CACHE_TTL` (default `300 s`), `TITILER_PGSTAC_CACHE_MAXSIZE` (default `512`), `TITILER_PGSTAC_CACHE_DISABLE` | Caches compiled search queries and tile item lists per process. |
+| **pgSTAC** | `cogzilla-pgstac` search and item-list TTL caches | `TITILER_PGSTAC_CACHE_TTL` (default `300 s`), `TITILER_PGSTAC_CACHE_MAXSIZE` (default `512`), `TITILER_PGSTAC_CACHE_DISABLE` | Caches compiled search plans and reference lookups per process. |
+| **pgSTAC lean lookup** | Time partitions and pixel results | `COGZILLA_PGSTAC_PARTITION_TTL` (default `5 s`, capped by the ordinary TTL) | Each cache measures TTL from insertion. Set to zero to bypass both, or call `clear_partitions()` to retire both immediately while keeping compiled plans. |
 | **Compiled expressions** | `cogzilla-tiler/src/style/resolve.rs` expression cache | `512` compiled bytecode programs | Avoids re-parsing/re-compiling repeated `expression=` query strings. |
 
 ## Freshness, ETags & HTTP `Cache-Control`

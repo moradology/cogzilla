@@ -236,7 +236,7 @@ pub use limiter::{
 };
 pub use middleware::{AllowlistStore, ByteStoreExt, CachedStore, CoalesceConfig, CoalescedStore};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub use middleware::{DiskCachedStore, LimitedStore};
+pub use middleware::{DiskCachedStore, FreshnessPolicy, LimitedStore, Revision};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use proj_grids::{GridRange, PROJ_CDN_BASE, ProjGridStore};
 pub use range_classify::{
