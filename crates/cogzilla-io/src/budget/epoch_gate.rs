@@ -17,9 +17,10 @@
 //! synchronous, must never re-enter the gate, and nothing may `.await` under `publish_lock`.
 //! [`EpochGate::epoch`] is a lock-free load and never takes `publish_lock`.
 
+use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, Weak};
 
 use super::{FlightLockGuard, FlightLockRegistry};
 
@@ -141,5 +142,185 @@ impl<K: Eq + Hash + Clone> EpochGate<K> {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         wipe();
         self.inflight.clear();
+    }
+}
+
+struct SourceEpochCell {
+    /// Minimum fetch epoch allowed to publish for this source after an explicit invalidation.
+    invalidated_epoch: AtomicU64,
+    /// Highest fetch epoch that has observed or published a generation for this source.
+    published_epoch: AtomicU64,
+}
+
+impl SourceEpochCell {
+    fn new() -> Self {
+        Self {
+            invalidated_epoch: AtomicU64::new(0),
+            published_epoch: AtomicU64::new(0),
+        }
+    }
+}
+
+static NEXT_SOURCE_GATE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Generation-bound publication handle for an in-flight fetch of a single source key.
+///
+/// Decouples cache residency from publication authority: evicting resident bytes from a cache
+/// never drops this handle's epoch cell, so a retired in-flight fetch can never publish over a
+/// newer generation even after unbounded cache churn. When the last handle for a source drops,
+/// its tracking cell is reclaimed automatically with no fixed-size tombstone table.
+#[derive(Clone)]
+pub struct SourceFetchHandle<K: Eq + Hash + Clone> {
+    gate_id: u64,
+    key: K,
+    fetch_epoch: u64,
+    cell: Arc<SourceEpochCell>,
+}
+
+impl<K: Eq + Hash + Clone + std::fmt::Debug> std::fmt::Debug for SourceFetchHandle<K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceFetchHandle")
+            .field("key", &self.key)
+            .field("fetch_epoch", &self.fetch_epoch)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<K: Eq + Hash + Clone> SourceFetchHandle<K> {
+    #[inline(always)]
+    pub fn key(&self) -> &K {
+        &self.key
+    }
+
+    #[inline(always)]
+    pub fn epoch(&self) -> u64 {
+        self.fetch_epoch
+    }
+}
+
+/// Per-source generation gate decoupling cache residency from publication authority.
+///
+/// Tracks only [`Weak`] references to active in-flight [`SourceFetchHandle`] cells, so memory
+/// stays O(active in-flight sources) and capacity eviction can never restore a retired
+/// generation's authority to publish.
+pub struct SourceEpochGate<K: Eq + Hash + Clone> {
+    gate_id: u64,
+    clear_epoch: u64,
+    next_epoch: u64,
+    sources: HashMap<K, Weak<SourceEpochCell>>,
+    prune_at: usize,
+}
+
+impl<K: Eq + Hash + Clone> std::fmt::Debug for SourceEpochGate<K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceEpochGate")
+            .field("gate_id", &self.gate_id)
+            .field("clear_epoch", &self.clear_epoch)
+            .field("next_epoch", &self.next_epoch)
+            .field("tracked_sources", &self.sources.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<K: Eq + Hash + Clone> Default for SourceEpochGate<K> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K: Eq + Hash + Clone> SourceEpochGate<K> {
+    pub fn new() -> Self {
+        Self {
+            gate_id: NEXT_SOURCE_GATE_ID.fetch_add(1, Ordering::Relaxed),
+            clear_epoch: 0,
+            next_epoch: 1,
+            sources: HashMap::new(),
+            prune_at: 64,
+        }
+    }
+
+    #[inline]
+    fn alloc_epoch(&mut self) -> u64 {
+        let ep = self.next_epoch;
+        self.next_epoch = self.next_epoch.saturating_add(1);
+        ep
+    }
+
+    /// Issue a generation-bound [`SourceFetchHandle`] for `key`.
+    pub fn begin_fetch(&mut self, key: K) -> SourceFetchHandle<K> {
+        let fetch_epoch = self.alloc_epoch();
+        let cell = if let Some(existing) = self.sources.get(&key).and_then(Weak::upgrade) {
+            existing
+        } else {
+            if self.sources.len() >= self.prune_at {
+                self.sources.retain(|_, weak| weak.strong_count() > 0);
+                self.prune_at = self.sources.len().saturating_mul(2).max(64);
+            }
+            let created = Arc::new(SourceEpochCell::new());
+            self.sources.insert(key.clone(), Arc::downgrade(&created));
+            created
+        };
+        SourceFetchHandle {
+            gate_id: self.gate_id,
+            key,
+            fetch_epoch,
+            cell,
+        }
+    }
+
+    /// Retire all currently in-flight fetches for `key` without affecting unrelated keys.
+    pub fn invalidate(&mut self, key: &K) -> u64 {
+        let barrier = self.alloc_epoch();
+        if let Some(weak) = self.sources.get(key) {
+            if let Some(cell) = weak.upgrade() {
+                cell.invalidated_epoch.fetch_max(barrier, Ordering::AcqRel);
+            } else {
+                self.sources.remove(key);
+            }
+        }
+        barrier
+    }
+
+    /// Retire all currently in-flight fetches across every source.
+    pub fn clear(&mut self) -> u64 {
+        let barrier = self.alloc_epoch();
+        self.clear_epoch = barrier;
+        self.sources.clear();
+        self.prune_at = 64;
+        barrier
+    }
+
+    /// Returns `true` iff `handle` belongs to this gate and has not been retired by `clear()` or
+    /// `invalidate(key)`.
+    #[inline]
+    pub fn is_valid(&self, handle: &SourceFetchHandle<K>) -> bool {
+        handle.gate_id == self.gate_id
+            && handle.fetch_epoch >= self.clear_epoch
+            && handle.fetch_epoch >= handle.cell.invalidated_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` iff `handle` is still valid and no newer fetch for the same source has
+    /// already confirmed/published a generation.
+    #[inline]
+    pub fn is_latest_or_equal(&self, handle: &SourceFetchHandle<K>) -> bool {
+        self.is_valid(handle)
+            && handle.fetch_epoch >= handle.cell.published_epoch.load(Ordering::Acquire)
+    }
+
+    /// Record that `handle` has observed or published a generation for its source.
+    #[inline]
+    pub fn record_publish(&self, handle: &SourceFetchHandle<K>) {
+        handle
+            .cell
+            .published_epoch
+            .fetch_max(handle.fetch_epoch, Ordering::AcqRel);
+    }
+
+    /// Number of sources with at least one live in-flight [`SourceFetchHandle`].
+    pub fn active_sources(&self) -> usize {
+        self.sources
+            .values()
+            .filter(|weak| weak.strong_count() > 0)
+            .count()
     }
 }

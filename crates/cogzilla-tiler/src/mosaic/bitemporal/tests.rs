@@ -156,13 +156,26 @@ fn cache_key_for_windows_formats_and_caps_at_64_urls() {
     let urls_1: Vec<String> = (0..70).map(|i| format!("mem://bitemp/u{i}.tif")).collect();
     let urls_2 = vec!["mem://bitemp/v0.tif".to_string()];
 
+    let struct_key = TemporalKey::from_windows(
+        "tile:z0",
+        &[w1.clone(), w2.clone()],
+        &[urls_1.clone(), urls_2.clone()],
+    );
+    assert_eq!(struct_key.windows.len(), 2);
+    assert_eq!(struct_key.windows[0].urls.len(), 64);
+    assert_eq!(struct_key.windows[0].urls[0], "mem://bitemp/u0.tif");
+    assert_eq!(struct_key.windows[0].urls[63], "mem://bitemp/u63.tif");
+    assert_eq!(
+        struct_key.windows[1].urls.as_ref(),
+        &["mem://bitemp/v0.tif"]
+    );
+
     let key = cache_key_for_windows("tile:z0", &[w1.clone(), w2.clone()], &[urls_1, urls_2]);
-    assert!(key.starts_with("tile:z0|twin=[t1:dt="));
-    assert!(key.contains(":ps=first:u=[mem://bitemp/u0.tif,"));
-    assert!(key.contains("mem://bitemp/u63.tif]"));
+    assert_eq!(key, struct_key.encode_canonical());
+    assert!(key.contains("mem://bitemp/u0.tif"));
+    assert!(key.contains("mem://bitemp/u63.tif"));
     assert!(!key.contains("mem://bitemp/u64.tif"));
-    assert!(key.contains(";t2:dt="));
-    assert!(key.contains(":ps=mean:u=[mem://bitemp/v0.tif]]"));
+    assert!(key.contains("mem://bitemp/v0.tif"));
 
     // Different selection produces a distinct cache key.
     let w2_alt = make_window("2024-07", Selection::Highest);
@@ -175,6 +188,93 @@ fn cache_key_for_windows_formats_and_caps_at_64_urls() {
         ],
     );
     assert_ne!(key, key_alt);
+}
+
+#[test]
+fn temporal_key_and_canonical_encoding_never_collide_on_delimiters_or_unicode() {
+    use std::collections::HashSet;
+
+    type Case<'a> = (&'a str, Vec<TemporalWindow>, Vec<Vec<String>>);
+    let w = make_window("2024-01", Selection::First);
+    let cases: Vec<Case<'_>> = vec![
+        // Comma collision (#2944): single URL containing `,` vs two separate URLs
+        (
+            "tile",
+            vec![w.clone()],
+            vec![vec!["https://a/x,https://b/y".into()]],
+        ),
+        (
+            "tile",
+            vec![w.clone()],
+            vec![vec!["https://a/x".into(), "https://b/y".into()]],
+        ),
+        // Reordered & repeated URLs
+        (
+            "tile",
+            vec![w.clone()],
+            vec![vec!["https://b/y".into(), "https://a/x".into()]],
+        ),
+        (
+            "tile",
+            vec![w.clone()],
+            vec![vec!["https://a/x".into(), "https://a/x".into()]],
+        ),
+        // Empty strings & empty URL lists
+        ("tile", vec![w.clone()], vec![vec![]]),
+        ("tile", vec![w.clone()], vec![vec![String::new()]]),
+        (
+            "tile",
+            vec![w.clone()],
+            vec![vec![String::new(), String::new()]],
+        ),
+        // Embedded `&`, `=`, `;`, `|`, brackets, and Unicode
+        (
+            "tile",
+            vec![w.clone()],
+            vec![vec!["https://a/x?k=1&m=2;n=3|p=[🌍]".into()]],
+        ),
+        (
+            "tile",
+            vec![w.clone()],
+            vec![vec!["https://a/x?k=1".into(), "m=2;n=3|p=[🌍]".into()]],
+        ),
+        (
+            "tile",
+            vec![w.clone()],
+            vec![vec!["https://a/日本語,α&β=γ".into()]],
+        ),
+        // Cross-window boundary shifting
+        (
+            "tile",
+            vec![w.clone(), w.clone()],
+            vec![vec!["https://a/x".into()], vec!["https://b/y".into()]],
+        ),
+        (
+            "tile",
+            vec![w.clone(), w.clone()],
+            vec![vec!["https://a/x".into(), "https://b/y".into()], vec![]],
+        ),
+        (
+            "tile",
+            vec![w.clone(), w.clone()],
+            vec![vec![], vec!["https://a/x".into(), "https://b/y".into()]],
+        ),
+        // Base key delimiter smuggling
+        ("tile|twin=1[t1(dt=", vec![w.clone()], vec![vec![]]),
+        ("", vec![w], vec![vec!["tile".into()]]),
+    ];
+
+    let mut struct_set = HashSet::new();
+    let mut encoded_set = HashSet::new();
+    for (base, wins, urls) in &cases {
+        let tk = TemporalKey::from_windows(base, wins, urls);
+        let enc = cache_key_for_windows(base, wins, urls);
+        assert_eq!(tk.encode_canonical(), enc);
+        assert!(struct_set.insert(tk), "structural TemporalKey collision");
+        assert!(encoded_set.insert(enc), "encoded TemporalKey collision");
+    }
+    assert_eq!(struct_set.len(), cases.len());
+    assert_eq!(encoded_set.len(), cases.len());
 }
 
 #[test]

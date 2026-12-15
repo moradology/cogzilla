@@ -99,7 +99,7 @@ pub(crate) mod wasm_impl {
     use wasm_bindgen::closure::Closure;
     use wasm_bindgen_futures::{JsFuture, spawn_local};
 
-    use crate::range_cache::CompressedRangeCache;
+    use crate::range_cache::{CompressedRangeCache, RangeFetchHandle};
 
     pub(crate) fn clone_io_error(err: &IoError) -> IoError {
         match err {
@@ -439,7 +439,7 @@ pub(crate) mod wasm_impl {
         rr: &RangeResponse,
         span_waiters: &[(TileByteReq, Rc<RefCell<WaiterState>>)],
         range_cache: &Rc<RefCell<CompressedRangeCache>>,
-        fetch_epoch: u64,
+        fetch_handle: &RangeFetchHandle,
         on_remote_bytes: &F,
     ) where
         F: Fn(u64),
@@ -450,11 +450,23 @@ pub(crate) mod wasm_impl {
             .map_or(span_len, |t| span_len.min(t.saturating_sub(span_start)));
         if fetched > 0 {
             on_remote_bytes(fetched);
-            if fetched >= expected_span_len {
-                range_cache
-                    .borrow_mut()
-                    .insert_for_fetch(uri, span_start, rr, fetch_epoch);
-            }
+        }
+        if fetched > 0 && fetched >= expected_span_len {
+            range_cache
+                .borrow_mut()
+                .insert_for_fetch(uri, span_start, rr, fetch_handle);
+        } else {
+            // Even empty or short responses carry validator metadata and must fence older
+            // in-flight fetches and evict stale spans from superseded generations.
+            let fence = RangeResponse {
+                bytes: Bytes::new(),
+                etag: rr.etag.clone(),
+                last_modified: rr.last_modified.clone(),
+                total_size: rr.total_size,
+            };
+            range_cache
+                .borrow_mut()
+                .insert_for_fetch(uri, span_start, &fence, fetch_handle);
         }
         for (req, w) in span_waiters {
             let res =
@@ -485,7 +497,7 @@ pub(crate) mod wasm_impl {
         flight: &Rc<SpanFlight>,
         signal: Option<&JsValue>,
         range_cache: &Rc<RefCell<CompressedRangeCache>>,
-        fetch_epoch: u64,
+        fetch_handle: &RangeFetchHandle,
         on_remote_bytes: &F,
     ) -> Result<bool, IoError>
     where
@@ -645,7 +657,7 @@ pub(crate) mod wasm_impl {
                     &rr,
                     span_waiters,
                     range_cache,
-                    fetch_epoch,
+                    fetch_handle,
                     on_remote_bytes,
                 );
                 return Ok(true);
@@ -672,15 +684,16 @@ pub(crate) mod wasm_impl {
                 u64::from(req.len).min(t.saturating_sub(req.offset))
             }) as usize;
             if expected_len == 0 {
-                complete_waiter(
-                    w,
-                    Ok(RangeResponse {
-                        bytes: Bytes::new(),
-                        etag: etag.clone(),
-                        last_modified: last_modified.clone(),
-                        total_size,
-                    }),
-                );
+                let empty = RangeResponse {
+                    bytes: Bytes::new(),
+                    etag: etag.clone(),
+                    last_modified: last_modified.clone(),
+                    total_size,
+                };
+                range_cache
+                    .borrow_mut()
+                    .insert_for_fetch(uri, req.offset, &empty, fetch_handle);
+                complete_waiter(w, Ok(empty));
                 continue;
             }
             slots.push(StreamSlot {
@@ -763,7 +776,7 @@ pub(crate) mod wasm_impl {
                     };
                     range_cache
                         .borrow_mut()
-                        .insert_for_fetch(uri, slot.start, &rr, fetch_epoch);
+                        .insert_for_fetch(uri, slot.start, &rr, fetch_handle);
                     complete_waiter(&slot.waiter, Ok(rr));
                 }
             }
@@ -779,6 +792,18 @@ pub(crate) mod wasm_impl {
                 if clean_eof && total_size.is_none() {
                     let mut buf = slot.buf.unwrap_or_default();
                     buf.truncate(slot.written);
+                    let fence = RangeResponse {
+                        bytes: Bytes::new(),
+                        etag: etag.clone(),
+                        last_modified: last_modified.clone(),
+                        total_size,
+                    };
+                    range_cache.borrow_mut().insert_for_fetch(
+                        uri,
+                        slot.start,
+                        &fence,
+                        fetch_handle,
+                    );
                     complete_waiter(
                         &slot.waiter,
                         Ok(RangeResponse {
@@ -991,7 +1016,7 @@ pub(crate) mod wasm_impl {
                 for (_, w) in &span_waiters {
                     w.borrow_mut().attach_flight(Rc::clone(&flight));
                 }
-                let fetch_epoch = range_cache_c.borrow_mut().begin_fetch();
+                let fetch_handle = range_cache_c.borrow_mut().begin_fetch(&uri_c);
 
                 spawn_local(async move {
                     if use_streaming {
@@ -1005,7 +1030,7 @@ pub(crate) mod wasm_impl {
                             &flight,
                             sig.as_ref(),
                             &range_cache_c,
-                            fetch_epoch,
+                            &fetch_handle,
                             &on_bytes_c,
                         )
                         .await
@@ -1056,7 +1081,7 @@ pub(crate) mod wasm_impl {
                                 &rr,
                                 &span_waiters,
                                 &range_cache_c,
-                                fetch_epoch,
+                                &fetch_handle,
                                 &on_bytes_c,
                             );
                         }

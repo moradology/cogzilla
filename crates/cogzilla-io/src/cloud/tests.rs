@@ -415,10 +415,10 @@ async fn issue_939_cloud_token_errors_and_403_diagnostic_surfacing() {
 
     // 3. Subsequent anonymous GCS 403 surfaces cached CredentialError
     let gcs_cache = GcsTokenCache::default();
-    *gcs_cache.0.cached.lock() = Some(CachedExpiring::Unavailable {
-        retry_after: Instant::now() + Duration::from_secs(60),
-        last_error: Some(sa_err.clone()),
-    });
+    gcs_cache.0.set_unavailable(
+        Instant::now() + Duration::from_secs(60),
+        Some(sa_err.clone()),
+    );
     let gcs_cfg = GcsConfig {
         endpoint: format!("http://{addr}"),
         no_sign: false,
@@ -453,10 +453,10 @@ async fn issue_939_cloud_token_errors_and_403_diagnostic_surfacing() {
 
     // 4. Subsequent anonymous Azure 401 surfaces cached CredentialError
     let az_cache = AzureTokenCache::default();
-    *az_cache.0.cached.lock() = Some(CachedExpiring::Unavailable {
-        retry_after: Instant::now() + Duration::from_secs(60),
-        last_error: Some(az_status_err.clone()),
-    });
+    az_cache.0.set_unavailable(
+        Instant::now() + Duration::from_secs(60),
+        Some(az_status_err.clone()),
+    );
     let az_cfg = AzureConfig {
         account: None,
         endpoint_override: Some(format!("http://{addr}")),
@@ -535,10 +535,10 @@ async fn cloud_auth_diagnostic_preserves_attempt_error_across_concurrent_cache_u
     let gcs_cache = std::sync::Arc::new(GcsTokenCache::default());
     let gcs_initial_err = CredentialError::new("gcs-sa", "jwt_sign", "attempt-1-key-error");
     let gcs_later_err = CredentialError::new("gcs-metadata", "status", "attempt-2-imds-error");
-    *gcs_cache.0.cached.lock() = Some(CachedExpiring::Unavailable {
-        retry_after: Instant::now() + Duration::from_secs(60),
-        last_error: Some(gcs_initial_err.clone()),
-    });
+    gcs_cache.0.set_unavailable(
+        Instant::now() + Duration::from_secs(60),
+        Some(gcs_initial_err.clone()),
+    );
     let gcs_cfg = GcsConfig {
         endpoint: format!("http://{gcs_addr}"),
         no_sign: false,
@@ -552,10 +552,9 @@ async fn cloud_auth_diagnostic_preserves_attempt_error_across_concurrent_cache_u
     let gcs_later_bg = gcs_later_err.clone();
     let gcs_mutator = tokio::spawn(async move {
         gcs_in_flight.await.unwrap();
-        *gcs_cache_bg.0.cached.lock() = Some(CachedExpiring::Unavailable {
-            retry_after: Instant::now() + Duration::from_secs(60),
-            last_error: Some(gcs_later_bg),
-        });
+        gcs_cache_bg
+            .0
+            .set_unavailable(Instant::now() + Duration::from_secs(60), Some(gcs_later_bg));
         let _ = gcs_release.send(());
     });
     let gcs_err = tokio::time::timeout(Duration::from_secs(10), async {
@@ -602,10 +601,10 @@ async fn cloud_auth_diagnostic_preserves_attempt_error_across_concurrent_cache_u
     let az_cache = std::sync::Arc::new(AzureTokenCache::default());
     let az_initial_err = CredentialError::new("azure-msi", "status", "attempt-1-msi-error");
     let az_later_err = CredentialError::new("azure-imds", "request", "attempt-2-imds-error");
-    *az_cache.0.cached.lock() = Some(CachedExpiring::Unavailable {
-        retry_after: Instant::now() + Duration::from_secs(60),
-        last_error: Some(az_initial_err.clone()),
-    });
+    az_cache.0.set_unavailable(
+        Instant::now() + Duration::from_secs(60),
+        Some(az_initial_err.clone()),
+    );
     let az_cfg = AzureConfig {
         account: None,
         endpoint_override: Some(format!("http://{az_addr}")),
@@ -624,10 +623,9 @@ async fn cloud_auth_diagnostic_preserves_attempt_error_across_concurrent_cache_u
     let az_later_bg = az_later_err.clone();
     let az_mutator = tokio::spawn(async move {
         az_in_flight.await.unwrap();
-        *az_cache_bg.0.cached.lock() = Some(CachedExpiring::Unavailable {
-            retry_after: Instant::now() + Duration::from_secs(60),
-            last_error: Some(az_later_bg),
-        });
+        az_cache_bg
+            .0
+            .set_unavailable(Instant::now() + Duration::from_secs(60), Some(az_later_bg));
         let _ = az_release.send(());
     });
     let az_err = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1176,4 +1174,202 @@ fn azure_shared_key_includes_endpoint_path_prefix() {
     };
     assert_eq!(azure_endpoint_path_prefix(&cfg), "/devstoreaccount1");
     assert_eq!(azure_endpoint_path_prefix(&AzureConfig::default()), "");
+}
+
+#[derive(Clone)]
+struct FakeClock {
+    now: std::sync::Arc<parking_lot::Mutex<Instant>>,
+}
+
+impl FakeClock {
+    fn new(start: Instant) -> Self {
+        Self {
+            now: std::sync::Arc::new(parking_lot::Mutex::new(start)),
+        }
+    }
+
+    fn advance(&self, delta: Duration) {
+        *self.now.lock() += delta;
+    }
+}
+
+impl CacheClock for FakeClock {
+    fn now(&self) -> Instant {
+        *self.now.lock()
+    }
+}
+
+/// #2953: deterministic fake-clock test proving early refresh failures preserve a still-valid
+/// credential until hard expiry, respect early-refresh backoff, and force refresh at hard expiry.
+#[tokio::test]
+async fn singleflight_expiring_cache_fake_clock_state_machine_2953() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let t0 = Instant::now();
+    let clock = FakeClock::new(t0);
+    let cache: SingleflightExpiringCache<(String, Instant), FakeClock> =
+        SingleflightExpiringCache::with_clock(clock.clone());
+
+    let is_fresh =
+        |(_, exp): &(String, Instant), now: Instant| now + Duration::from_secs(60) < *exp;
+    let hard_exp = |(_, exp): &(String, Instant)| Some(*exp);
+    let calls = AtomicUsize::new(0);
+
+    // 1. Initial fetch caches tok-v1 expiring at t0 + 120s (fresh until t0 + 60s).
+    let (tok, _) = cache
+        .get_or_refresh("test", is_fresh, hard_exp, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(("tok-v1".to_string(), t0 + Duration::from_secs(120))))
+        })
+        .await
+        .unwrap();
+    assert_eq!(tok, "tok-v1");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 2. At t0 + 30s (fresh): warm hit without fetching.
+    clock.advance(Duration::from_secs(30));
+    let (tok, _) = cache
+        .get_or_refresh("test", is_fresh, hard_exp, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some((
+                "should-not-run".to_string(),
+                t0 + Duration::from_secs(300),
+            )))
+        })
+        .await
+        .unwrap();
+    assert_eq!(tok, "tok-v1");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 3. At t0 + 70s (within 60s early-refresh window, before hard expiry at 120s):
+    //    refresh fails with Err -> must preserve still-valid tok-v1!
+    clock.advance(Duration::from_secs(40));
+    let (tok, _) = cache
+        .get_or_refresh("test", is_fresh, hard_exp, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(CredentialError::new("test", "imds", "timeout-blip"))
+        })
+        .await
+        .unwrap();
+    assert_eq!(tok, "tok-v1");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(cache.last_error().is_none());
+
+    // 4. At t0 + 73s (inside 5s early-refresh backoff): serves tok-v1 without refetching.
+    clock.advance(Duration::from_secs(3));
+    let (tok, _) = cache
+        .get_or_refresh("test", is_fresh, hard_exp, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some((
+                "should-not-run".to_string(),
+                t0 + Duration::from_secs(300),
+            )))
+        })
+        .await
+        .unwrap();
+    assert_eq!(tok, "tok-v1");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // 5. At t0 + 76s (past 5s backoff, still before hard expiry): retries and gets Ok(None)
+    //    -> still preserves tok-v1!
+    clock.advance(Duration::from_secs(3));
+    let (tok, _) = cache
+        .get_or_refresh("test", is_fresh, hard_exp, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        })
+        .await
+        .unwrap();
+    assert_eq!(tok, "tok-v1");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    // 6. At t0 + 118s (2s before hard expiry): early refresh fails again, setting
+    //    EarlyRefreshBackoff until t0 + 123s, while still serving tok-v1.
+    clock.advance(Duration::from_secs(42));
+    let (tok, _) = cache
+        .get_or_refresh("test", is_fresh, hard_exp, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(CredentialError::new("test", "imds", "late-blip"))
+        })
+        .await
+        .unwrap();
+    assert_eq!(tok, "tok-v1");
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+    // 7. At t0 + 120s (AT hard expiry, even though EarlyRefreshBackoff runs until t0 + 123s):
+    //    hard expiry MUST force a refresh rather than returning expired tok-v1 or cached error!
+    clock.advance(Duration::from_secs(2));
+    let (tok, _) = cache
+        .get_or_refresh("test", is_fresh, hard_exp, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(("tok-v2".to_string(), t0 + Duration::from_secs(240))))
+        })
+        .await
+        .unwrap();
+    assert_eq!(tok, "tok-v2");
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    assert!(cache.last_error().is_none());
+
+    // 8. At t0 + 240s (hard expiry of tok-v2) with failing refresh:
+    //    must NOT serve expired tok-v2; enters UnavailableBackoff and surfaces error.
+    clock.advance(Duration::from_secs(120));
+    let err = cache
+        .get_or_refresh("test", is_fresh, hard_exp, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(CredentialError::new("test", "imds", "hard-down"))
+        })
+        .await
+        .unwrap_err()
+        .expect("expected CredentialError");
+    assert_eq!(err.detail, "hard-down");
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
+    assert_eq!(
+        cache.last_error().as_ref().map(|e| e.detail.as_str()),
+        Some("hard-down")
+    );
+
+    // 9. At t0 + 242s (inside UnavailableBackoff): returns cached error without hammering.
+    clock.advance(Duration::from_secs(2));
+    let err2 = cache
+        .get_or_refresh("test", is_fresh, hard_exp, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some((
+                "should-not-run".to_string(),
+                t0 + Duration::from_secs(400),
+            )))
+        })
+        .await
+        .unwrap_err()
+        .expect("expected cached CredentialError");
+    assert_eq!(err2.detail, "hard-down");
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
+
+    // 10. At t0 + 246s (past UnavailableBackoff): recovers cleanly with tok-v3!
+    clock.advance(Duration::from_secs(4));
+    let (tok, _) = cache
+        .get_or_refresh("test", is_fresh, hard_exp, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(("tok-v3".to_string(), t0 + Duration::from_secs(360))))
+        })
+        .await
+        .unwrap();
+    assert_eq!(tok, "tok-v3");
+    assert_eq!(calls.load(Ordering::SeqCst), 7);
+    assert!(cache.last_error().is_none());
+
+    // 11. At t0 + 310s (early refresh window for tok-v3): a refresh returning an already-expired
+    //     token must NOT overwrite still-usable tok-v3.
+    clock.advance(Duration::from_secs(64));
+    let (tok, _) = cache
+        .get_or_refresh("test", is_fresh, hard_exp, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some((
+                "already-expired".to_string(),
+                t0 + Duration::from_secs(300),
+            )))
+        })
+        .await
+        .unwrap();
+    assert_eq!(tok, "tok-v3");
+    assert_eq!(calls.load(Ordering::SeqCst), 8);
 }

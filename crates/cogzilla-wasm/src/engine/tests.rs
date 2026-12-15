@@ -1058,3 +1058,57 @@ async fn batch_render_revalidates_warm_no_store_cog_once_and_caches_compiled_bas
     assert_eq!(after.cache_misses, before.cache_misses);
     assert_eq!(after.tiles_rendered - before.tiles_rendered, 16);
 }
+
+#[cfg(feature = "zarr")]
+#[test]
+fn zarr_open_key_preserves_selector_boundaries_and_never_collides() {
+    use std::collections::HashSet;
+
+    let url = "https://example.test/data.zarr";
+    let variants: Vec<ZarrOpenKey> = vec![
+        ZarrOpenKey::new(url, "temp", &[]),
+        ZarrOpenKey::new(url, "temp", &[String::new()]),
+        ZarrOpenKey::new(url, "temp", &[String::new(), String::new()]),
+        // Delimiter `&` embedded inside one selector vs split across two selectors (#2965)
+        ZarrOpenKey::new(url, "temp", &["a=1&b=2".into()]),
+        ZarrOpenKey::new(url, "temp", &["a=1".into(), "b=2".into()]),
+        // Reordered & repeated selectors
+        ZarrOpenKey::new(url, "temp", &["b=2".into(), "a=1".into()]),
+        ZarrOpenKey::new(url, "temp", &["a=1".into(), "a=1".into()]),
+        // Embedded `,`, `=`, `&`, Unicode
+        ZarrOpenKey::new(url, "temp", &["time=2024-01,2024-02".into()]),
+        ZarrOpenKey::new(url, "temp", &["time=2024-01".into(), "2024-02".into()]),
+        ZarrOpenKey::new(url, "temp", &["dim==1&2=3".into()]),
+        ZarrOpenKey::new(url, "temp", &["dim==1".into(), "2=3".into()]),
+        ZarrOpenKey::new(url, "temp", &["🌍=α&β".into()]),
+        ZarrOpenKey::new(url, "temp", &["🌍=α".into(), "β".into()]),
+        // Distinct URLs / variables remain distinct
+        ZarrOpenKey::new("https://example.test/data.zarr?a=1&b=2", "temp", &[]),
+        ZarrOpenKey::new(url, "temp&x", &[]),
+        ZarrOpenKey::new(url, "", &["temp".into()]),
+    ];
+
+    let set: HashSet<&ZarrOpenKey> = variants.iter().collect();
+    assert_eq!(set.len(), variants.len(), "distinct ZarrOpenKeys collided");
+
+    // Normalization equivalence: trailing slash on URL and whitespace around variable.
+    assert_eq!(
+        ZarrOpenKey::new("https://example.test/data.zarr/", " temp ", &["a=1".into()]),
+        ZarrOpenKey::new("https://example.test/data.zarr", "temp", &["a=1".into()]),
+    );
+
+    // Exhaustive pairwise partition check: splitting any token containing `&` or `,`
+    // into two tokens must never collide with the single token.
+    let alphabet = ["", "&", ",", "=", "a=1", "b=2", "a&b", "x,y", "日本語=1&2"];
+    let mut keys = HashSet::new();
+    let mut expected = 0usize;
+    for a in alphabet {
+        assert!(keys.insert(ZarrOpenKey::new(url, "v", &[a.to_string()])));
+        expected += 1;
+        for b in alphabet {
+            assert!(keys.insert(ZarrOpenKey::new(url, "v", &[a.to_string(), b.to_string()])));
+            expected += 1;
+        }
+    }
+    assert_eq!(keys.len(), expected);
+}
