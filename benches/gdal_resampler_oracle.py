@@ -37,7 +37,9 @@ from rasterio.transform import from_bounds
 from rasterio.warp import reproject
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import oracle_lib as olib  # noqa: E402
+import oracle_summary as osum  # noqa: E402
 
 ALL_15_MODES: list[str] = [
     "nearest",
@@ -70,6 +72,7 @@ class CheckResult:
     passed: bool
     detail: str
     url: str
+    reference_kind: str = "gdal_warp"
 
 
 def free_port() -> int:
@@ -613,14 +616,30 @@ def compare_against_gdal(
 def run_oracle(cogzilla_bin: Path, json_out: Path | None) -> int:
     results: list[CheckResult] = []
 
-    def rec(name: str, ok: bool, detail: str, url: str) -> None:
-        results.append(CheckResult(name=name, passed=ok, detail=detail, url=url))
+    def rec(
+        name: str,
+        ok: bool,
+        detail: str,
+        url: str,
+        *,
+        reference_kind: str = "gdal_warp",
+    ) -> None:
+        results.append(
+            CheckResult(
+                name=name,
+                passed=ok,
+                detail=detail,
+                url=url,
+                reference_kind=reference_kind,
+            )
+        )
         status = "PASS" if ok else "FAIL"
-        print(f"{status} | {name:<68} | {detail}", flush=True)
+        print(f"{status} | {name:<68} | [{reference_kind}] {detail}", flush=True)
 
     with tempfile.TemporaryDirectory(prefix="cogzilla_gdal_resampler_1740_") as tmp_str:
         tmp = Path(tmp_str)
         fixtures = build_fixtures(tmp)
+        fixture_digest = osum.compute_fixture_digest(p for p, _, _ in fixtures.values())
 
         port = free_port()
         base = f"http://127.0.0.1:{port}"
@@ -650,16 +669,31 @@ def run_oracle(cogzilla_bin: Path, json_out: Path | None) -> int:
                             continue
                         cw_data, cw_valid, cw_dt = decode_cw_npy(r.content)
                         if mode == "mode":
+                            ref_kind = "analytical_footprint_mode"
                             ok, detail = compare_4x_mode_against_footprint(fx_path, cw_data, cw_valid, cw_dt, fx_dtype)
-                        elif mode in {"med", "q1", "q3", "gauss"}:
+                        elif mode in {"med", "q1", "q3"}:
+                            ref_kind = "analytical_r7_quantile"
+                            ref_data, ref_valid = analytical_4x_ref(fx_path, mode)
+                            ok, detail = compare_against_gdal(
+                                cw_data, cw_valid, cw_dt, ref_data, ref_valid, fx_dtype, mode, analytical_ref=True
+                            )
+                        elif mode == "gauss":
+                            ref_kind = "analytical_gaussian_3x3"
                             ref_data, ref_valid = analytical_4x_ref(fx_path, mode)
                             ok, detail = compare_against_gdal(
                                 cw_data, cw_valid, cw_dt, ref_data, ref_valid, fx_dtype, mode, analytical_ref=True
                             )
                         else:
+                            ref_kind = "gdal_warp"
                             ref_data, ref_valid = gdal_reproject_ref(fx_path, FIXTURE_BBOX, "EPSG:4326", 32, 32, mode)
                             ok, detail = compare_against_gdal(cw_data, cw_valid, cw_dt, ref_data, ref_valid, fx_dtype, mode)
-                        rec(f"DOWNSAMPLE 4x {fx_name} {mode} .npy", ok, detail, url)
+                        rec(
+                            f"DOWNSAMPLE 4x {fx_name} {mode} ({ref_kind}) .npy",
+                            ok,
+                            detail,
+                            url,
+                            reference_kind=ref_kind,
+                        )
 
                 # ── 2. Anti-downgrade check on f64_stepped (4x downsample): prove modes don't collapse to bilinear ──
                 step_path, step_dtype, _ = fixtures["f64_stepped"]
@@ -673,16 +707,31 @@ def run_oracle(cogzilla_bin: Path, json_out: Path | None) -> int:
                     cw_data, cw_valid, cw_dt = decode_cw_npy(r.content)
                     step_outputs[mode] = (cw_data, cw_valid)
                     if mode == "mode":
+                        ref_kind = "analytical_footprint_mode"
                         ok, detail = compare_4x_mode_against_footprint(step_path, cw_data, cw_valid, cw_dt, step_dtype)
-                    elif mode in {"med", "q1", "q3", "gauss"}:
+                    elif mode in {"med", "q1", "q3"}:
+                        ref_kind = "analytical_r7_quantile"
+                        ref_data, ref_valid = analytical_4x_ref(step_path, mode)
+                        ok, detail = compare_against_gdal(
+                            cw_data, cw_valid, cw_dt, ref_data, ref_valid, step_dtype, mode, analytical_ref=True
+                        )
+                    elif mode == "gauss":
+                        ref_kind = "analytical_gaussian_3x3"
                         ref_data, ref_valid = analytical_4x_ref(step_path, mode)
                         ok, detail = compare_against_gdal(
                             cw_data, cw_valid, cw_dt, ref_data, ref_valid, step_dtype, mode, analytical_ref=True
                         )
                     else:
+                        ref_kind = "gdal_warp"
                         ref_data, ref_valid = gdal_reproject_ref(step_path, FIXTURE_BBOX, "EPSG:4326", 32, 32, mode)
                         ok, detail = compare_against_gdal(cw_data, cw_valid, cw_dt, ref_data, ref_valid, step_dtype, mode)
-                    rec(f"STEPPED 4x f64 {mode} .npy", ok, detail, url)
+                    rec(
+                        f"STEPPED 4x f64 {mode} ({ref_kind}) .npy",
+                        ok,
+                        detail,
+                        url,
+                        reference_kind=ref_kind,
+                    )
 
                 if "bilinear" in step_outputs:
                     bil_d, bil_v = step_outputs["bilinear"]
@@ -698,6 +747,7 @@ def run_oracle(cogzilla_bin: Path, json_out: Path | None) -> int:
                             ok,
                             f"max_delta_vs_bilinear={max_delta:.4f}",
                             f"resampling={mode}",
+                            reference_kind="anti_downgrade",
                         )
 
                 # ── 3. Upsample + sub-pixel shift on f64_wide across all 15 modes ──
@@ -715,7 +765,13 @@ def run_oracle(cogzilla_bin: Path, json_out: Path | None) -> int:
                     ok, detail = compare_against_gdal(cw_data, cw_valid, cw_dt, ref_data, ref_valid, f64_dtype, mode)
                     # Verify Cogzilla never bleeds -9999 nodata into valid pixels (even where GDAL Lanczos does)
                     no_bleed = True if mode == "sum" else (float(cw_data[cw_valid].min()) > 9.9e8 if cw_valid.any() else False)
-                    rec(f"UPSAMPLE-SHIFT f64_wide {mode} .npy", ok and no_bleed, f"no_bleed={no_bleed} {detail}", url)
+                    rec(
+                        f"UPSAMPLE-SHIFT f64_wide {mode} (gdal_warp) .npy",
+                        ok and no_bleed,
+                        f"no_bleed={no_bleed} {detail}",
+                        url,
+                        reference_kind="gdal_warp",
+                    )
 
                 # ── 4. WebMercator tile (EPSG:4326 -> EPSG:3857) on f64_wide across all 15 modes ──
                 tile = mercantile.Tile(x=164, y=396, z=10)
@@ -739,7 +795,8 @@ def run_oracle(cogzilla_bin: Path, json_out: Path | None) -> int:
                     ok, detail = compare_against_gdal(
                         cw_data, cw_valid, cw_dt, ref_data, ref_valid, f64_dtype, mode, is_tile=True
                     )
-                    rec(label, ok, detail, url)
+                    tile_ref_kind = "gdal_cubic_spline_proxy" if mode == "gauss" else "gdal_warp"
+                    rec(label, ok, detail, url, reference_kind=tile_ref_kind)
 
                 if "sum" in tile_outputs and "bilinear" in tile_outputs:
                     sum_d, sum_v = tile_outputs["sum"]
@@ -752,6 +809,7 @@ def run_oracle(cogzilla_bin: Path, json_out: Path | None) -> int:
                         ok,
                         f"median_delta_vs_bilinear={med_delta:.1f}",
                         "resampling=sum",
+                        reference_kind="anti_downgrade",
                     )
 
                 # ── 5. GeoTIFF output parity (.tif, return_mask=false preserves GDAL_NODATA) ──
@@ -765,8 +823,10 @@ def run_oracle(cogzilla_bin: Path, json_out: Path | None) -> int:
                             continue
                         cw_data, cw_valid, cw_dt, cw_nd = decode_cw_tif(r.content)
                         if mode == "mode":
+                            tif_ref_kind = "analytical_footprint_mode"
                             ok, detail = compare_4x_mode_against_footprint(fx_path, cw_data, cw_valid, cw_dt, fx_dtype)
                         else:
+                            tif_ref_kind = "gdal_warp"
                             ref_data, ref_valid = gdal_reproject_ref(fx_path, FIXTURE_BBOX, "EPSG:4326", 32, 32, mode)
                             ok, detail = compare_against_gdal(cw_data, cw_valid, cw_dt, ref_data, ref_valid, fx_dtype, mode)
                         nd_ok = cw_nd is not None and float(cw_nd) == float(fx_nodata)
@@ -775,6 +835,7 @@ def run_oracle(cogzilla_bin: Path, json_out: Path | None) -> int:
                             ok and nd_ok,
                             f"nodata={cw_nd} (exp {fx_nodata}) {detail}",
                             url,
+                            reference_kind=tif_ref_kind,
                         )
 
                 # ── 6. Exact Int64 / UInt64 > 2^53 nearest (.npy and .tif) ──
@@ -804,7 +865,13 @@ def run_oracle(cogzilla_bin: Path, json_out: Path | None) -> int:
                             has_holes = int((~ref_valid).sum()) >= 4 and int((~cw_valid).sum()) >= 4
                             fill_ok = has_holes and bool((cw_data[~ref_valid] == fx_dtype.type(nd_param)).all())
                             ok, detail = compare_against_gdal(cw_data, cw_valid, cw_dt, ref_data, ref_valid, fx_dtype, "nearest")
-                            rec(label, ok and fill_ok, f"holes={int((~cw_valid).sum())} fill_ok={fill_ok} {detail}", url)
+                            rec(
+                                label,
+                                ok and fill_ok,
+                                f"holes={int((~cw_valid).sum())} fill_ok={fill_ok} {detail}",
+                                url,
+                                reference_kind="analytical_nearest_64bit",
+                            )
 
                 for fx_name in ("i64_no_nodata", "u64_no_nodata"):
                     fx_path, fx_dtype, _ = fixtures[fx_name]
@@ -839,7 +906,13 @@ def run_oracle(cogzilla_bin: Path, json_out: Path | None) -> int:
                             else:
                                 fill_ok = True
                             ok, detail = compare_against_gdal(cw_data, cw_valid, cw_dt, ref_data, ref_valid, fx_dtype, "nearest")
-                            rec(label, ok and fill_ok, f"holes={int((~cw_valid).sum())} fill_ok={fill_ok} {detail}", url)
+                            rec(
+                                label,
+                                ok and fill_ok,
+                                f"holes={int((~cw_valid).sum())} fill_ok={fill_ok} {detail}",
+                                url,
+                                reference_kind="analytical_nearest_64bit",
+                            )
 
                 # ── 7. Single-pixel RMS(-3.0) == +3.0 (matching GDAL, catches signed 1-pixel shortcut) ──
                 neg_path, neg_dt, _ = fixtures["f64_signed_rms"]
@@ -862,22 +935,39 @@ def run_oracle(cogzilla_bin: Path, json_out: Path | None) -> int:
 
     passed = sum(1 for r in results if r.passed)
     failed = len(results) - passed
+    ref_counts: dict[str, int] = {}
+    for r in results:
+        ref_counts[r.reference_kind] = ref_counts.get(r.reference_kind, 0) + 1
+    summary = osum.OracleSummary(
+        oracle="gdal_resampler_oracle",
+        reference_version=f"gdal={rasterio.__gdal_version__},rasterio={rasterio.__version__}",
+        backend="cpu",
+        cases_executed=len(results),
+        cases_skipped=0,
+        mismatches=failed,
+        fixture_digest=fixture_digest,
+        reference_kinds=ref_counts,
+    )
+    try:
+        osum.validate_oracle_summary(summary, allow_mismatches=True)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+        return 1
     print(f"\nSummary (GDAL 15-Resampler Wide-Dtype Oracle): {passed}/{len(results)} passed, {failed} failed", flush=True)
 
     if json_out is not None:
-        json_out.parent.mkdir(parents=True, exist_ok=True)
-        json_out.write_text(
-            json.dumps(
-                {
-                    "gdal_version": rasterio.__gdal_version__,
-                    "rasterio_version": rasterio.__version__,
-                    "passed": passed,
-                    "failed": failed,
-                    "total": len(results),
-                    "results": [asdict(r) for r in results],
-                },
-                indent=2,
-            )
+        osum.write_oracle_summary(
+            json_out,
+            summary,
+            extra={
+                "gdal_version": rasterio.__gdal_version__,
+                "rasterio_version": rasterio.__version__,
+                "passed": passed,
+                "failed": failed,
+                "total": len(results),
+                "results": [asdict(r) for r in results],
+            },
+            allow_mismatches=True,
         )
 
     return 0 if failed == 0 else 1
