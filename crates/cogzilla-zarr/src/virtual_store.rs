@@ -116,6 +116,16 @@ pub fn fetch_chunk_payloads<'a>(
             return Ok(out);
         };
 
+        if let Some(read) = resolver.read_chunks(keys, concurrency) {
+            let chunks = read.await?;
+            if !has_fill && let Some(slot) = chunks.iter().position(Option::is_none) {
+                return Err(ZarrError::MissingChunk {
+                    chunk_key: keys[slot].clone(),
+                });
+            }
+            return Ok(chunks);
+        }
+
         // Virtual path: resolve chunk locations in one deduplicated batch first.
         let resolved = resolver.resolve_chunks(keys).await?;
 
@@ -1226,6 +1236,11 @@ macro_rules! impl_store_forwarding {
         ) -> $crate::BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, $crate::ZarrError>> {
             self.$field.get_external_ranges(uri, ranges)
         }
+        fn get_external_suffix_with_size<'a>(
+            &'a self, uri: &'a str, n: u64,
+        ) -> $crate::BoxFuture<'a, Result<Option<$crate::store::SuffixWithSize>, $crate::ZarrError>> {
+            self.$field.get_external_suffix_with_size(uri,n)
+        }
         fn get_external_object<'a>(
             &'a self,
             uri: &'a str,
@@ -1263,6 +1278,17 @@ impl<S: ZarrStore, R: VirtualChunkResolver> ZarrStore for VirtualZarrStore<S, R>
         Box::pin(async move {
             self.check_external_uri(uri)?;
             self.inner.get_external_ranges(uri, ranges).await
+        })
+    }
+
+    fn get_external_suffix_with_size<'a>(
+        &'a self,
+        uri: &'a str,
+        n: u64,
+    ) -> BoxFuture<'a, Result<Option<crate::store::SuffixWithSize>, ZarrError>> {
+        Box::pin(async move {
+            self.check_external_uri(uri)?;
+            self.inner.get_external_suffix_with_size(uri, n).await
         })
     }
 

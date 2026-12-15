@@ -771,8 +771,9 @@ fn search_types_stats_debug_and_server_message() {
         cache_collections: 5,
         cache_item_docs: 7,
         cache_plans: 11,
+        cache_partitions: 2,
     };
-    assert_eq!(stats.total_cache_entries(), 28);
+    assert_eq!(stats.total_cache_entries(), 30);
 
     let cfg = PgStacConfig::from_lookup(&|k| match k {
         "PGHOST" => Some("127.0.0.1".into()),
@@ -1734,8 +1735,7 @@ impl ShareableError for String {
 /// startup message with an `ErrorResponse` of `code` and `message`.
 async fn server_error(code: &str, message: &str) -> tokio_postgres::Error {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let (stream, mut socket) = tokio::io::duplex(8192);
     let mut body = Vec::new();
     for (field, value) in [(b'S', "ERROR"), (b'C', code), (b'M', message)] {
         body.push(field);
@@ -1744,7 +1744,6 @@ async fn server_error(code: &str, message: &str) -> tokio_postgres::Error {
     }
     body.push(0);
     let server = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
         let len = socket.read_u32().await.unwrap();
         let mut startup = vec![0; len as usize - 4];
         socket.read_exact(&mut startup).await.unwrap();
@@ -1753,8 +1752,9 @@ async fn server_error(code: &str, message: &str) -> tokio_postgres::Error {
         socket.write_all(&body).await.unwrap();
         socket.flush().await.unwrap();
     });
-    let config = format!("host=127.0.0.1 port={port} user=u sslmode=disable");
-    let err = tokio_postgres::connect(&config, tokio_postgres::NoTls)
+    let config: tokio_postgres::Config = "user=u sslmode=disable".parse().unwrap();
+    let err = config
+        .connect_raw(stream, tokio_postgres::NoTls)
         .await
         .err()
         .expect("the fake server refuses every connection");

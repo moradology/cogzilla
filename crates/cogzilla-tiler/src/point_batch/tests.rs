@@ -95,6 +95,7 @@ fn zarr_point_projection_rejects_out_of_bounds_axes() {
         attributes: Default::default(),
         unreadable: None,
         cf_unsigned: false,
+        stage_plan: None,
     };
     let geo = ZarrGeo {
         crs: ZarrCrs {

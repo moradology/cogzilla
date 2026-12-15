@@ -694,6 +694,7 @@ pub(super) fn temporal_meta(
         attributes: Default::default(),
         unreadable: None,
         cf_unsigned: false,
+        stage_plan: None,
     }
 }
 

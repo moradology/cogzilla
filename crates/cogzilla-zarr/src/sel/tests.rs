@@ -22,6 +22,7 @@ fn time_meta(units: &str, calendar: Option<&str>) -> ArrayMeta {
         attributes,
         unreadable: None,
         cf_unsigned: false,
+        stage_plan: None,
     }
 }
 

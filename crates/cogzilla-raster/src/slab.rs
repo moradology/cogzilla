@@ -614,12 +614,13 @@ unsafe fn int64_opt_unchecked<T: Copy + PartialEq>(
     valid: Option<&[u8]>,
     idx: usize,
 ) -> Option<T> {
-    // SAFETY: Caller guarantees `idx < data.len()` and `idx < m.len()` when `valid` is `Some`.
     if let Some(m) = valid
+        // SAFETY: Caller guarantees idx is in bounds for the mask.
         && unsafe { *m.get_unchecked(idx) } == 0
     {
         return None;
     }
+    // SAFETY: Caller guarantees idx is in bounds for data.
     let v = unsafe { *data.get_unchecked(idx) };
     (nodata != Some(v)).then_some(v)
 }
@@ -926,20 +927,24 @@ impl BandData {
             Self::F32(s) => unsafe { *s.as_slice().get_unchecked(idx) },
             // SAFETY: Caller guarantees `idx < self.len() == s.len()`.
             Self::F64(s) => unsafe { *s.get_unchecked(idx) as f32 },
-            // SAFETY: Caller guarantees `idx < self.len() == data.len()` and `valid.len() == data.len()` when `Some`.
             Self::I64 {
                 data,
                 nodata,
                 valid,
-            } => unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
-                .map_or(f32::NAN, |v| v as f32),
-            // SAFETY: Caller guarantees `idx < self.len() == data.len()` and `valid.len() == data.len()` when `Some`.
+            } => {
+                // SAFETY: Caller guarantees idx is in bounds for data and any validity mask.
+                unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
+                    .map_or(f32::NAN, |v| v as f32)
+            }
             Self::U64 {
                 data,
                 nodata,
                 valid,
-            } => unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
-                .map_or(f32::NAN, |v| v as f32),
+            } => {
+                // SAFETY: Caller guarantees idx is in bounds for data and any validity mask.
+                unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
+                    .map_or(f32::NAN, |v| v as f32)
+            }
             // SAFETY: Caller guarantees `idx < self.len() == re.len() == im.len()`.
             Self::ComplexF32 { re, im } => unsafe {
                 let r = *re.as_slice().get_unchecked(idx);
@@ -974,12 +979,12 @@ impl BandData {
                 f32::NAN,
                 |v| v as f32,
             ),
-            // SAFETY: Caller guarantees `idx < self.len() == rgb.len() / 3` and `*channel < 3`.
             Self::RgbU8Channel {
                 rgb,
                 channel,
                 nodata,
             } => scalar_or_nan(
+                // SAFETY: Caller guarantees idx indexes a complete RGB triplet and channel < 3.
                 unsafe { *rgb.get_unchecked(idx * 3 + (*channel as usize)) },
                 *nodata,
                 f32::NAN,
@@ -1177,20 +1182,24 @@ impl BandData {
         match self {
             // SAFETY: Caller guarantees `idx < self.len() == s.len()`.
             Self::F64(s) => unsafe { *s.get_unchecked(idx) },
-            // SAFETY: Caller guarantees `idx < self.len() == data.len()` and `valid.len() == data.len()` when `Some`.
             Self::I64 {
                 data,
                 nodata,
                 valid,
-            } => unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
-                .map_or(f64::NAN, |v| v as f64),
-            // SAFETY: Caller guarantees `idx < self.len() == data.len()` and `valid.len() == data.len()` when `Some`.
+            } => {
+                // SAFETY: Caller guarantees idx is in bounds for data and any validity mask.
+                unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
+                    .map_or(f64::NAN, |v| v as f64)
+            }
             Self::U64 {
                 data,
                 nodata,
                 valid,
-            } => unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
-                .map_or(f64::NAN, |v| v as f64),
+            } => {
+                // SAFETY: Caller guarantees idx is in bounds for data and any validity mask.
+                unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
+                    .map_or(f64::NAN, |v| v as f64)
+            }
             // SAFETY: Caller guarantees `idx < self.len() == s.len()`.
             Self::F32(s) => unsafe { *s.as_slice().get_unchecked(idx) as f64 },
             // SAFETY: Caller guarantees `idx < self.len() == re.len() == im.len()`.
@@ -1227,12 +1236,12 @@ impl BandData {
                 f64::NAN,
                 |v| v as f64,
             ),
-            // SAFETY: Caller guarantees `idx < self.len() == rgb.len() / 3` and `*channel < 3`.
             Self::RgbU8Channel {
                 rgb,
                 channel,
                 nodata,
             } => scalar_or_nan(
+                // SAFETY: Caller guarantees idx indexes a complete RGB triplet and channel < 3.
                 unsafe { *rgb.get_unchecked(idx * 3 + (*channel as usize)) },
                 *nodata,
                 f64::NAN,
@@ -1275,12 +1284,14 @@ impl BandData {
     #[inline(always)]
     pub unsafe fn get_i64_unchecked(&self, idx: usize) -> Option<i64> {
         match self {
-            // SAFETY: Caller guarantees `idx < self.len() == data.len()` and `valid.len() == data.len()` when `Some`.
             Self::I64 {
                 data,
                 nodata,
                 valid,
-            } => unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) },
+            } => {
+                // SAFETY: Caller guarantees idx is in bounds for data and any validity mask.
+                unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
+            }
             _ => None,
         }
     }
@@ -1293,12 +1304,14 @@ impl BandData {
     #[inline(always)]
     pub unsafe fn get_u64_unchecked(&self, idx: usize) -> Option<u64> {
         match self {
-            // SAFETY: Caller guarantees `idx < self.len() == data.len()` and `valid.len() == data.len()` when `Some`.
             Self::U64 {
                 data,
                 nodata,
                 valid,
-            } => unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) },
+            } => {
+                // SAFETY: Caller guarantees idx is in bounds for data and any validity mask.
+                unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
+            }
             _ => None,
         }
     }

@@ -146,12 +146,15 @@ impl DiskBlockCache {
     /// time (share the returned `Arc<DiskBlockCache>` across tasks/threads rather than opening
     /// multiple independent handles or processes against the same directory).
     pub fn open(dir: impl AsRef<Path>, max_bytes: u64) -> std::io::Result<Arc<Self>> {
-        let dir = dir.as_ref().to_path_buf();
+        let instance_id = INSTANCE_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+        Self::open_with_id(dir.as_ref(), max_bytes, instance_id)
+    }
+
+    fn open_with_id(dir: &Path, max_bytes: u64, instance_id: u64) -> io::Result<Arc<Self>> {
+        let dir = dir.to_path_buf();
         fs::create_dir_all(&dir)?;
 
         let (tx, rx) = std::sync::mpsc::sync_channel::<WriterMsg>(WRITE_QUEUE_CAP);
-        let instance_id = INSTANCE_ID_SEQ.fetch_add(1, Ordering::Relaxed);
-        live_instances().lock().insert(instance_id);
         let key_locks: Box<[Mutex<()>; KEY_LOCK_STRIPES]> =
             Box::new(std::array::from_fn(|_| Mutex::new(())));
         let cache = Arc::new(Self {
@@ -171,7 +174,10 @@ impl DiskBlockCache {
             read_errors: AtomicU64::new(0),
         });
 
+        // A restarted container can reuse both the PID and instance ID. No temp
+        // file can belong to this instance until its writer starts.
         cache.scan_existing();
+        live_instances().lock().insert(instance_id);
         cache.budget.evict_to_budget(&*cache);
 
         // Dedicated background writer thread so disk flushes never block Tokio workers or responses.
@@ -414,9 +420,16 @@ impl DiskBlockCache {
     /// Async lookup by precomputed 128-bit key (e.g. [`Self::range_key_bytes`]).
     /// Checks the in-memory index synchronously first so misses avoid blocking-pool hops.
     pub async fn get_by_key(self: &Arc<Self>, key: [u8; 16]) -> Option<Bytes> {
+        self.get_by_key_with_gen(key).await.map(|(bytes, _)| bytes)
+    }
+
+    pub(crate) async fn get_by_key_with_gen(
+        self: &Arc<Self>,
+        key: [u8; 16],
+    ) -> Option<(Bytes, u32)> {
         let path = self.lookup_path_by_key(key)?;
         let c = self.clone();
-        tokio::task::spawn_blocking(move || c.read_verified_sync(key, &path))
+        tokio::task::spawn_blocking(move || c.read_verified_with_gen(key, &path))
             .await
             .ok()
             .flatten()

@@ -1675,6 +1675,20 @@ async fn mutable_generation_advance_reuses_strong_etag_and_rejects_weak_lm_or_ab
             g_a.get(&u_key).await.unwrap().as_deref(),
             Some(b"EQUAL_A!".as_slice())
         );
+        assert_eq!(
+            g_a.get_with_validator(&u_key).await.unwrap().unwrap().1,
+            encode_remote_validator(tag, lm)
+        );
+        let external = g_a
+            .get_external_with_validator(
+                &u_uri,
+                cogzilla_zarr::store::ExternalRead::Whole { max_bytes: 8 },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(external.validator.as_deref(), tag.or(lm));
+        assert_eq!(external.last_modified_secs, lm.map(|_| 1_445_412_480));
         let (_, _, sv_a) = g_a
             .get_suffix_with_size_and_validator(&s_key, 4)
             .await
@@ -1692,6 +1706,15 @@ async fn mutable_generation_advance_reuses_strong_etag_and_rejects_weak_lm_or_ab
         store.put(&u_uri, b"EQUAL_B!", tag, lm);
         store.put(&s_uri, b"PAYL_BBBidx1", tag, lm);
 
+        // A bypass must retain metadata from the same fresh read.
+        assert_eq!(
+            g_a.uncached()
+                .get_with_validator(&u_key)
+                .await
+                .unwrap()
+                .unwrap(),
+            (b"EQUAL_B!".to_vec(), encode_remote_validator(tag, lm))
+        );
         let gets_before = store.payload_gets.load(Ordering::SeqCst);
         let g_b = base.with_revision(&rev(11 + idx as u64 * 2));
         assert_eq!(
@@ -1967,4 +1990,52 @@ async fn speculative_budget_bounds_suffix_reads_and_releases_credit() {
             .is_err()
     );
     assert!(reserve(SPECULATIVE_INFLIGHT_BUDGET).is_some());
+}
+
+#[tokio::test]
+async fn external_icechunk_reads_capture_the_target_etag() {
+    use cogzilla_zarr::store::ExternalRead;
+    let origin = MemoryByteStore::new();
+    let uri = "https://assets.example/chunk";
+    origin.insert(uri, vec![0, 1, 2, 3]);
+    let adapter = ByteStoreZarrAdapter::from_url(
+        "https://repo.example/snapshot",
+        origin.clone(),
+        Arc::new(ZarrCaches::default()),
+    )
+    .unwrap();
+    for data in [[0, 1, 2, 3], [4, 5, 6, 7]] {
+        origin.insert(uri, data.to_vec());
+        let etag = origin.get_range(uri, 0, 1).await.unwrap().etag.unwrap();
+        for request in [
+            ExternalRead::Range { offset: 2, len: 2 },
+            ExternalRead::Suffix(2),
+        ] {
+            let result = adapter
+                .get_external_with_validator(uri, request)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.validator.as_ref(), Some(&etag));
+            assert_eq!(result.bytes, data[2..]);
+            assert_eq!(result.total_size, Some(4));
+        }
+    }
+}
+
+#[tokio::test]
+async fn external_suffix_uses_absolute_uri_and_supports_size_probes() {
+    let store = MemoryByteStore::new();
+    let uri = "https://data.example/shard";
+    store.insert(uri, b"external".to_vec());
+    store.insert(format!("mem://repo/{uri}"), b"wrong".to_vec());
+    let adapter =
+        ByteStoreZarrAdapter::from_url("mem://repo", store, Arc::new(ZarrCaches::default()))
+            .unwrap();
+    for (n, expected) in [(0, ""), (3, "nal"), (30, "external")] {
+        assert_eq!(
+            adapter.get_external_suffix_with_size(uri, n).await.unwrap(),
+            Some((expected.as_bytes().to_vec(), 8))
+        );
+    }
 }

@@ -1,4 +1,24 @@
 use super::*;
+use cogzilla_zarr::store::{ExternalRead, ExternalResponse, RangeWithValidator};
+
+fn external_response(
+    bytes: Bytes,
+    total_size: Option<u64>,
+    revision: RemoteValidator,
+) -> ExternalResponse {
+    let last_modified_secs = revision
+        .last_modified
+        .as_deref()
+        .and_then(|s| httpdate::parse_http_date(s).ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    ExternalResponse {
+        bytes: bytes.to_vec(),
+        total_size,
+        validator: revision.etag.or(revision.last_modified),
+        last_modified_secs,
+    }
+}
 
 #[cfg(feature = "parquet")]
 impl<S: ByteStore> crate::zarr::kerchunk_parquet::ParquetKeyValidator for ByteStoreZarrAdapter<S> {
@@ -134,9 +154,16 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
     }
 
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        Box::pin(async move { Ok(self.get_with_validator(key).await?.map(|(bytes, _)| bytes)) })
+    }
+
+    fn get_with_validator<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<RangeWithValidator>, ZarrError>> {
         match self {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            Self::Local { fs, .. } => fs.get(key),
+            Self::Local { fs, .. } => fs.get_with_validator(key),
             Self::ByteStore {
                 base_uri,
                 store,
@@ -157,34 +184,47 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 let bypass_cache = *cache_policy == AdapterCachePolicy::BypassObjectGet
                     || is_mutable_icechunk_ref_key(key);
                 Box::pin(async move {
-                    if bypass_cache {
-                        return match store
-                            .get_bytes_capped(&uri, cogzilla_zarr::MAX_DECODED_CHUNK_BYTES)
+                    let read = |known: Option<RemoteValidator>| async move {
+                        match store
+                            .get_object_conditional(
+                                &uri,
+                                cogzilla_zarr::MAX_DECODED_CHUNK_BYTES,
+                                known.as_ref(),
+                            )
                             .await
                         {
-                            Ok(bytes) => Ok(Some(bytes.to_vec())),
+                            Ok(response) => Ok(Some(response)),
                             Err(err) => map_io_err(key_owned, err),
-                        };
-                    }
-                    caches
-                        .remote_chunks
-                        .get_or_revalidate(&cache_key, generation, |known| async move {
-                            match store
-                                .get_object_conditional(
-                                    &uri,
-                                    cogzilla_zarr::MAX_DECODED_CHUNK_BYTES,
-                                    known.as_ref(),
-                                )
-                                .await
-                            {
-                                Ok(read) => Ok(Some(read)),
-                                Err(err) => map_io_err(key_owned, err),
+                        }
+                    };
+                    let result = if bypass_cache {
+                        match read(None).await? {
+                            Some(cogzilla_io::ConditionalBytes::Modified { bytes, validator }) => {
+                                Some((bytes.to_vec(), validator))
                             }
-                        })
-                        .await
+                            Some(cogzilla_io::ConditionalBytes::NotModified) => {
+                                return Err(ZarrError::UpstreamError {
+                                    key: key.to_string(),
+                                    detail: "304 Not Modified for an unconditional read".into(),
+                                });
+                            }
+                            None => None,
+                        }
+                    } else {
+                        caches
+                            .remote_chunks
+                            .get_or_revalidate(&cache_key, generation, read)
+                            .await?
+                    };
+                    Ok(result.map(|(bytes, validator)| {
+                        let token = validator.and_then(|v| {
+                            encode_remote_validator(v.etag.as_deref(), v.last_modified.as_deref())
+                        });
+                        (bytes, token)
+                    }))
                 })
             }
-            Self::Virtual(vs) => vs.get(key),
+            Self::Virtual(vs) => vs.get_with_validator(key),
         }
     }
 
@@ -739,6 +779,71 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
         Ok(())
     }
 
+    fn get_external_with_validator<'a>(
+        &'a self,
+        uri: &'a str,
+        request: ExternalRead,
+    ) -> BoxFuture<'a, Result<Option<ExternalResponse>, ZarrError>> {
+        Box::pin(async move {
+            self.check_external_uri(uri)?;
+            let store = match self {
+                #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+                Self::Local { fs, store, .. } => {
+                    if !is_remote_zarr_uri(uri) {
+                        return fs.get_external_with_validator(uri, request).await;
+                    }
+                    store
+                }
+                Self::ByteStore { store, .. } => store,
+                Self::Virtual(vs) => return vs.get_external_with_validator(uri, request).await,
+            };
+            // Icechunk checksums are raw origin ETags. Read the target directly,
+            // without joining the repository root or consulting a byte-only cache.
+            let response = match request {
+                ExternalRead::Whole { max_bytes } => {
+                    return match store.get_object_conditional(uri, max_bytes, None).await {
+                        Ok(cogzilla_io::ConditionalBytes::Modified { bytes, validator }) => {
+                            let total = bytes.len() as u64;
+                            Ok(Some(external_response(
+                                bytes,
+                                Some(total),
+                                validator.unwrap_or_default(),
+                            )))
+                        }
+                        Ok(cogzilla_io::ConditionalBytes::NotModified) => {
+                            Err(ZarrError::UpstreamError {
+                                key: cogzilla_io::redact_http_url(uri),
+                                detail: "304 Not Modified for an unconditional read".into(),
+                            })
+                        }
+                        Err(err) => map_io_err_external(uri.to_string(), err),
+                    };
+                }
+                ExternalRead::Range { offset, len } => store.get_range(uri, offset, len).await,
+                ExternalRead::Suffix(n) => match store.get_suffix(uri, n).await {
+                    Ok(Some(response)) => Ok(response),
+                    Ok(None) => {
+                        return Err(ZarrError::UnsupportedOperation {
+                            detail: "external suffix read unavailable".into(),
+                        });
+                    }
+                    Err(err) => Err(err),
+                },
+            };
+            match response {
+                Ok(r) => Ok(Some(external_response(
+                    r.bytes,
+                    r.total_size,
+                    RemoteValidator {
+                        etag: r.etag,
+                        last_modified: r.last_modified,
+                    },
+                ))),
+                Err(err) => map_io_err_external(uri.to_string(), err),
+            }
+        })
+    }
+
     fn get_external_ranges<'a>(
         &'a self,
         uri: &'a str,
@@ -776,6 +881,53 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
             }
             Self::Virtual(vs) => vs.get_external_ranges(uri, ranges),
         }
+    }
+
+    fn get_external_suffix_with_size<'a>(
+        &'a self,
+        uri: &'a str,
+        n: u64,
+    ) -> BoxFuture<'a, Result<Option<cogzilla_zarr::store::SuffixWithSize>, ZarrError>> {
+        Box::pin(async move {
+            self.check_external_uri(uri)?;
+            if n > cogzilla_zarr::MAX_DECODED_CHUNK_BYTES as u64 {
+                return Err(ZarrError::ChunkTooLarge {
+                    chunk_key: uri.to_string(),
+                    bytes: usize::try_from(n).unwrap_or(usize::MAX),
+                    cap: cogzilla_zarr::MAX_DECODED_CHUNK_BYTES,
+                });
+            }
+            let store = match self {
+                #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+                Self::Local { fs, store, .. } => {
+                    if !is_remote_zarr_uri(uri) {
+                        return fs.get_external_suffix_with_size(uri, n).await;
+                    }
+                    store
+                }
+                Self::ByteStore { store, .. } => store,
+                Self::Virtual(vs) => return vs.get_external_suffix_with_size(uri, n).await,
+            };
+            if n == 0 {
+                return match store.get_size(uri).await {
+                    Ok(size) => Ok(size.map(|size| (Vec::new(), size))),
+                    Err(e) => map_io_err(uri.into(), e),
+                };
+            }
+            match fetch_suffix_with_size_retry(
+                store,
+                uri,
+                n,
+                n,
+                #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+                None,
+            )
+            .await
+            {
+                Ok(tail) => Ok(tail.map(|f| (f.bytes.to_vec(), f.total_size))),
+                Err(e) => map_io_err(uri.into(), e),
+            }
+        })
     }
 
     fn get_external_object<'a>(

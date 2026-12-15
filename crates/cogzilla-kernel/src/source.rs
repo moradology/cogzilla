@@ -849,14 +849,17 @@ impl<'a> BandSource<'a> {
                                 )
                             },
                             cogzilla_codec::BandData::I64 { .. }
-                            | cogzilla_codec::BandData::U64 { .. } => unsafe {
-                                (
-                                    blk.data.get_f32_unchecked(p00),
-                                    blk.data.get_f32_unchecked(p00 + 1),
-                                    blk.data.get_f32_unchecked(p01),
-                                    blk.data.get_f32_unchecked(p01 + 1),
-                                )
-                            },
+                            | cogzilla_codec::BandData::U64 { .. } => {
+                                // SAFETY: The interior quad fits the block, including the mask checked by BandSource::try_new.
+                                unsafe {
+                                    (
+                                        blk.data.get_f32_unchecked(p00),
+                                        blk.data.get_f32_unchecked(p00 + 1),
+                                        blk.data.get_f32_unchecked(p01),
+                                        blk.data.get_f32_unchecked(p01 + 1),
+                                    )
+                                }
+                            }
                             // SAFETY: `p00..=p01 + 1 < required <= data.len()` by `BandSource::try_new`.
                             cogzilla_codec::BandData::U16 { data, nodata } => unsafe {
                                 let a = *data.get_unchecked(p00);
@@ -889,39 +892,41 @@ impl<'a> BandSource<'a> {
                                     ),
                                 }
                             },
-                            // SAFETY: `BandSource::try_new` enforces `channel < 3` and
-                            // `required <= rgb.len() / 3`, so `(p01 + 1) * 3 + ch < rgb.len()`.
                             cogzilla_codec::BandData::RgbU8Channel {
                                 rgb,
                                 channel,
                                 nodata,
-                            } => unsafe {
-                                let ch = *channel as usize;
-                                let a = *rgb.get_unchecked(p00 * 3 + ch);
-                                let b = *rgb.get_unchecked((p00 + 1) * 3 + ch);
-                                let c = *rgb.get_unchecked(p01 * 3 + ch);
-                                let d = *rgb.get_unchecked((p01 + 1) * 3 + ch);
-                                match *nodata {
-                                    None => (a as f32, b as f32, c as f32, d as f32),
-                                    Some(nd) => (
-                                        if a == nd { f32::NAN } else { a as f32 },
-                                        if b == nd { f32::NAN } else { b as f32 },
-                                        if c == nd { f32::NAN } else { c as f32 },
-                                        if d == nd { f32::NAN } else { d as f32 },
-                                    ),
+                            } => {
+                                // SAFETY: BandSource validates the channel and all four RGB triplets fit the interior quad.
+                                unsafe {
+                                    let ch = *channel as usize;
+                                    let a = *rgb.get_unchecked(p00 * 3 + ch);
+                                    let b = *rgb.get_unchecked((p00 + 1) * 3 + ch);
+                                    let c = *rgb.get_unchecked(p01 * 3 + ch);
+                                    let d = *rgb.get_unchecked((p01 + 1) * 3 + ch);
+                                    match *nodata {
+                                        None => (a as f32, b as f32, c as f32, d as f32),
+                                        Some(nd) => (
+                                            if a == nd { f32::NAN } else { a as f32 },
+                                            if b == nd { f32::NAN } else { b as f32 },
+                                            if c == nd { f32::NAN } else { c as f32 },
+                                            if d == nd { f32::NAN } else { d as f32 },
+                                        ),
+                                    }
                                 }
-                            },
-                            // SAFETY: `BandSource::try_new` enforces `re.len().min(im.len()) >= required`,
-                            // and `p00..=p01 + 1 < required`.
+                            }
                             cogzilla_codec::BandData::ComplexF32 { .. }
-                            | cogzilla_codec::BandData::ComplexF64 { .. } => unsafe {
-                                (
-                                    blk.data.get_f32_unchecked(p00),
-                                    blk.data.get_f32_unchecked(p00 + 1),
-                                    blk.data.get_f32_unchecked(p01),
-                                    blk.data.get_f32_unchecked(p01 + 1),
-                                )
-                            },
+                            | cogzilla_codec::BandData::ComplexF64 { .. } => {
+                                // SAFETY: Both complex components cover the block, including p01 + 1.
+                                unsafe {
+                                    (
+                                        blk.data.get_f32_unchecked(p00),
+                                        blk.data.get_f32_unchecked(p00 + 1),
+                                        blk.data.get_f32_unchecked(p01),
+                                        blk.data.get_f32_unchecked(p01 + 1),
+                                    )
+                                }
+                            }
                         }
                     }
                     None => (f32::NAN, f32::NAN, f32::NAN, f32::NAN),

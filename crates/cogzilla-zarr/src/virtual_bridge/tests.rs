@@ -405,3 +405,243 @@ fn kerchunk_v1_parses_templates_base64_relative_uris_interns_and_decodes_fletche
     assert_eq!(wb.blocks[2].as_ref().unwrap().data.get_f32(0), 5.5);
     assert_eq!(wb.blocks[3].as_ref().unwrap().data.get_f32(3), 80.5);
 }
+
+#[tokio::test]
+async fn icechunk_manifest_validator_survives_bridge_and_window_decode() {
+    use std::fs;
+    use zv::Store as _;
+
+    let root = std::env::temp_dir().join(format!("icechunk-revision-{}", std::process::id()));
+    fs::create_dir_all(root.join("snapshots")).unwrap();
+    fs::create_dir_all(root.join("manifests")).unwrap();
+    let object = root.join("source.bin");
+    let uri = object.to_str().unwrap();
+    let pixels = [17u8, 23, 51, 99];
+    let blob = [0xff, 0xff, 17, 23, 51, 99, 0xaa];
+    fs::write(&object, blob).unwrap();
+    let revision = cogzilla_rt::LocalFileIdentity::from_metadata(&fs::metadata(&object).unwrap())
+        .to_zarr_validator();
+    let snap = [1; 12];
+    let manifest = [2; 12];
+    let node = [3; 8];
+    let id = encode_crockford(&snap);
+    let key = "a/c/0/0";
+    let metadata = serde_json::json!({
+        "zarr_format": 3, "node_type": "array", "shape": [2, 2], "data_type": "uint8",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+        "codecs": [{"name": "bytes"}], "fill_value": 0, "dimension_names": ["y", "x"]
+    });
+    let snapshot = build_test_snapshot(
+        snap,
+        br#"{"attributes":{}}"#,
+        &[TestArraySpec {
+            node_id: node,
+            path: "/a".into(),
+            zarr_json: metadata.to_string().into_bytes(),
+            shape: vec![(2, 2), (2, 2)],
+            dim_names: vec!["y".into(), "x".into()],
+            manifests: vec![(manifest, vec![(0, 1), (0, 1)])],
+        }],
+    );
+    let refs = build_test_manifest(
+        manifest,
+        node,
+        &[TestChunk::VirtualEtag(
+            vec![0, 0],
+            uri.into(),
+            2,
+            4,
+            revision.clone(),
+        )],
+    );
+    let mut mem = zv::MemoryStore::new();
+    for (path, bytes) in [
+        (format!("snapshots/{id}"), snapshot),
+        (format!("manifests/{}", encode_crockford(&manifest)), refs),
+    ] {
+        fs::write(root.join(&path), &bytes).unwrap();
+        mem.insert(path, bytes);
+    }
+    mem.insert(uri, blob.to_vec());
+
+    // 1. The standalone reader must enforce even a conflicting caller pin
+    // against the manifest, independently of any transport support.
+    let policy = VirtualConfig::default().endpoint_policy();
+    let direct = zv::IcechunkStore::builder(mem)
+        .version(zv::IcechunkRef::Snapshot(zv::SnapshotId::new(&id).unwrap()))
+        .config_yaml(zv::ConfigYaml::Absent)
+        .undeclared_containers(zv::UndeclaredContainers::EndpointPolicyOnly)
+        .endpoints(policy.clone())
+        .open()
+        .await
+        .unwrap();
+    let pinned = GetOptions::default().with_if_match(&revision);
+    assert_eq!(
+        direct
+            .get(key, pinned)
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        pixels
+    );
+    let spans = [
+        zv::ByteRange::new(2, 2).unwrap(),
+        zv::ByteRange::new(0, 2).unwrap(),
+    ];
+    let parts = direct
+        .get_ranges(key, &spans, pinned)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(parts[0].as_ref(), &pixels[2..]);
+    assert_eq!(parts[1].as_ref(), &pixels[..2]);
+    assert_eq!(
+        direct
+            .get(key, pinned.with_if_match("other"))
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::SourceChanged
+    );
+
+    // 2. Use a real file identity and verify whole, bounded, suffix and
+    // multi-range reads on both sides of the bridge.
+    let fs_store = Arc::new(crate::FsStore::new(&root));
+    let transport = ZvBacking(fs_store.clone());
+    let auth = policy.authorize(Origin::Local, uri).unwrap();
+    let modified = fs::metadata(&object)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let timestamp = |when| GetOptions::default().with_if_unmodified_since(when);
+    assert!(
+        transport
+            .get_external(&auth, timestamp(modified))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        transport
+            .get_external(&auth, timestamp(modified - 1))
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::SourceChanged
+    );
+    let reads = [
+        (pinned, &blob[..]),
+        (pinned.with_bounded_range(2, 4).unwrap(), &blob[2..6]),
+        (pinned.with_range(GetRange::Suffix(2)), &blob[5..]),
+    ];
+    for (opts, expected) in reads {
+        for result in [
+            transport.get("source.bin", opts).await,
+            transport.get_external(&auth, opts).await,
+        ] {
+            let r = result.unwrap().unwrap();
+            assert_eq!(r.bytes.as_ref(), expected);
+            assert_eq!(r.validator.as_deref(), Some(revision.as_str()));
+        }
+    }
+    let store = IcechunkStore::open_snapshot(fs_store, &id).await.unwrap();
+    assert_eq!(
+        store.get_with_validator(key).await.unwrap(),
+        Some((pixels.to_vec(), Some(revision.clone())))
+    );
+    assert_eq!(
+        store
+            .get_suffix_with_size_and_validator(key, 2)
+            .await
+            .unwrap(),
+        Some((vec![51, 99], 4, Some(revision.clone())))
+    );
+    assert_eq!(
+        store
+            .get_ranges_for_key_validated(key, &[(2, 2), (0, 2)], Some(&revision))
+            .await
+            .unwrap(),
+        vec![Some(vec![51, 99]), Some(vec![17, 23])]
+    );
+
+    // 3. Decode through the normal batched reader. Replace the file at the
+    // same path and length so neither offsets nor size reveal the mutation.
+    let hierarchy = store.hierarchy();
+    let meta = hierarchy.array("a").unwrap();
+    let read = || read_chunk_window(&*store, "a", meta, 0, 0, 2, 2);
+    let window = read().await.unwrap();
+    let data = &window.blocks[0].as_ref().unwrap().data;
+    for (i, &pixel) in pixels.iter().enumerate() {
+        assert_eq!(data.get_f32(i), f32::from(pixel));
+    }
+    let replacement = root.join("replacement.bin");
+    fs::write(&replacement, [42; 7]).unwrap();
+    fs::rename(replacement, &object).unwrap();
+    for (opts, _) in reads {
+        for result in [
+            transport.get("source.bin", opts).await,
+            transport.get_external(&auth, opts).await,
+        ] {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::SourceChanged);
+        }
+    }
+    assert!(matches!(
+        store.get(key).await,
+        Err(ZarrError::SourceChanged { .. })
+    ));
+    assert!(matches!(
+        store.get_range_validated(key, 0, 2, Some(&revision)).await,
+        Err(ZarrError::SourceChanged { .. })
+    ));
+    assert!(matches!(
+        store
+            .get_ranges_for_key_validated(key, &[(0, 2)], Some(&revision))
+            .await,
+        Err(ZarrError::SourceChanged { .. })
+    ));
+    assert!(matches!(read().await, Err(ZarrError::SourceChanged { .. })));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn external_suffix_uses_uri_namespace_and_reports_total() {
+    struct ExternalOnly;
+    impl ZarrStore for ExternalOnly {
+        fn get<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+            panic!("external URI routed through relative store keys")
+        }
+        fn get_external_object<'a>(
+            &'a self,
+            uri: &'a str,
+            _: usize,
+        ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+            assert_eq!(uri, "https://data.example/chunk");
+            Box::pin(async { Ok(Some(b"hello".to_vec())) })
+        }
+        fn is_remote_store(&self) -> bool {
+            true
+        }
+    }
+    run_async(async {
+        let store = ZvBacking(&ExternalOnly);
+        for (n, expected) in [(0, ""), (2, "lo"), (9, "hello")] {
+            let opts = GetOptions::default().with_range(GetRange::Suffix(n));
+            let got = store
+                .read_external("https://data.example/chunk", opts)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got.bytes, expected);
+            assert_eq!(got.total_size, Some(5));
+            assert!(matches!(
+                store.read_external("file:///local", opts).await,
+                Err(ZarrError::Forbidden(_))
+            ));
+        }
+    });
+}

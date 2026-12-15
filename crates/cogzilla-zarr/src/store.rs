@@ -17,6 +17,24 @@ pub type RangeWithValidator = (Vec<u8>, Option<String>);
 /// Suffix byte payload paired with total object size and an optional object revision validator.
 pub type SuffixWithSizeAndValidator = (Vec<u8>, u64, Option<String>);
 
+/// A single manifest target read. External URIs must not be joined to the store root.
+#[derive(Debug, Clone, Copy)]
+pub enum ExternalRead {
+    Whole { max_bytes: usize },
+    Range { offset: u64, len: u64 },
+    Suffix(u64),
+}
+
+/// Revision and size metadata observed with an external payload.
+#[derive(Debug)]
+pub struct ExternalResponse {
+    pub bytes: Vec<u8>,
+    pub total_size: Option<u64>,
+    pub validator: Option<String>,
+    /// Modification time in whole Unix seconds for Icechunk checksum_last_modified.
+    pub last_modified_secs: Option<u64>,
+}
+
 /// Monotonic generation of a Parquet reference table revalidation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub struct RefsGeneration(pub u64);
@@ -123,6 +141,9 @@ pub enum ChunkLocation {
     WholeObject { uri: Arc<str> },
 }
 
+/// Batched payloads in key order, with `None` for unwritten chunks.
+pub type ChunkBatch = Vec<Option<Vec<u8>>>;
+
 /// Async resolver translating logical Zarr keys (e.g. `"temp/0.0"` or `"0/c/0/0"`) into
 /// [`ChunkLocation`]s.
 pub trait VirtualChunkResolver: MaybeSend + MaybeSync {
@@ -130,6 +151,16 @@ pub trait VirtualChunkResolver: MaybeSend + MaybeSync {
         &'a self,
         key: &'a str,
     ) -> BoxFuture<'a, Result<Option<ChunkLocation>, ZarrError>>;
+
+    /// Let a manifest reader keep private conditions (such as Icechunk checksums)
+    /// attached to each read. Bare chunk locations cannot represent those conditions.
+    fn read_chunks<'a>(
+        &'a self,
+        _keys: &'a [String],
+        _concurrency: usize,
+    ) -> Option<BoxFuture<'a, Result<ChunkBatch, ZarrError>>> {
+        None
+    }
 
     /// Batch resolution hook allowing stores (e.g. Kerchunk Parquet, Icechunk) to deduplicate
     /// footer/manifest/row-group reads across all keys in a single window fetch.
@@ -234,6 +265,14 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
     /// `/`). Returns `Ok(None)` when the key does not exist.
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>>;
 
+    /// Fetch a whole object and any validator observed with these exact bytes.
+    fn get_with_validator<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<RangeWithValidator>, ZarrError>> {
+        Box::pin(async move { Ok(self.get(key).await?.map(|bytes| (bytes, None))) })
+    }
+
     /// Fetch raw bytes for an already-resolved [`ChunkLocation::StoreKey`] without re-running
     /// [`VirtualChunkResolver`] lookup.
     ///
@@ -303,9 +342,23 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         key: &'a str,
         start: u64,
         end: u64,
-        _validator: Option<&'a str>,
+        validator: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        self.get_range(key, start, end)
+        let Some(expected) = validator else {
+            return self.get_range(key, start, end);
+        };
+        Box::pin(async move {
+            let Some((bytes, observed)) = self.get_range_with_validator(key, start, end).await?
+            else {
+                return Ok(None);
+            };
+            if observed.as_deref() != Some(expected) {
+                return Err(ZarrError::SourceChanged {
+                    key: key.to_string(),
+                });
+            }
+            Ok(Some(bytes))
+        })
     }
 
     /// Validator-aware typed [`ByteRange`] fetch, delegating to [`Self::get_range_validated`].
@@ -530,6 +583,50 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         Ok(())
     }
 
+    /// Read an external object with any revision observed during the read.
+    /// Backends with separate external transports should capture that transport's
+    /// validator here. Never infer a revision from an unrelated metadata probe.
+    fn get_external_with_validator<'a>(
+        &'a self,
+        uri: &'a str,
+        request: ExternalRead,
+    ) -> BoxFuture<'a, Result<Option<ExternalResponse>, ZarrError>> {
+        Box::pin(async move {
+            self.check_external_uri(uri)?;
+            Ok(match request {
+                ExternalRead::Whole { max_bytes } => self
+                    .get_external_object(uri, max_bytes)
+                    .await?
+                    .map(|bytes| ExternalResponse {
+                        last_modified_secs: None,
+                        total_size: Some(bytes.len() as u64),
+                        bytes,
+                        validator: None,
+                    }),
+                ExternalRead::Range { offset, len } => self
+                    .get_external_ranges(uri, &[(offset, len)])
+                    .await?
+                    .pop()
+                    .flatten()
+                    .map(|bytes| ExternalResponse {
+                        last_modified_secs: None,
+                        bytes,
+                        total_size: None,
+                        validator: None,
+                    }),
+                ExternalRead::Suffix(n) => self
+                    .get_external_suffix_with_size(uri, n)
+                    .await?
+                    .map(|(bytes, total)| ExternalResponse {
+                        last_modified_secs: None,
+                        bytes,
+                        total_size: Some(total),
+                        validator: None,
+                    }),
+            })
+        })
+    }
+
     /// Fetch multiple `(offset, length)` byte ranges from an external `uri` in caller order.
     fn get_external_ranges<'a>(
         &'a self,
@@ -548,6 +645,32 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
                 out.push(self.get_range(uri, offset, end).await?);
             }
             Ok(out)
+        })
+    }
+
+    /// Read the last `n` bytes of an external URI, with its full size.
+    ///
+    /// The default implementation is a small-object fallback bounded by
+    /// [`crate::MAX_DECODED_CHUNK_BYTES`]; stores that support byte-range reads on large external
+    /// objects (e.g. `FsStore`, `ByteStore`, `VirtualStore`) override this directly.
+    fn get_external_suffix_with_size<'a>(
+        &'a self,
+        uri: &'a str,
+        n: u64,
+    ) -> BoxFuture<'a, Result<Option<SuffixWithSize>, ZarrError>> {
+        Box::pin(async move {
+            self.check_external_uri(uri)?;
+            let Some(mut bytes) = self
+                .get_external_object(uri, crate::MAX_DECODED_CHUNK_BYTES)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let total = bytes.len() as u64;
+            let start = bytes
+                .len()
+                .saturating_sub(usize::try_from(n).unwrap_or(usize::MAX));
+            Ok(Some((bytes.split_off(start), total)))
         })
     }
 

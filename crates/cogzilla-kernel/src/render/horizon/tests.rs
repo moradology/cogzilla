@@ -388,6 +388,7 @@ unsafe fn check_simd_math_helpers() {
     ];
     for chunk in atan_inputs.chunks_exact(L) {
         let mut out = [0.0f32; L];
+        // SAFETY: Each chunk and output array holds L lanes and the caller checked CPU support.
         unsafe { simd::eval_atan_chunk(chunk, &mut out) };
         for (&x, &got) in chunk.iter().zip(out.iter()) {
             let want = x.atan();
@@ -418,6 +419,7 @@ unsafe fn check_simd_math_helpers() {
     ];
     for chunk in sin_inputs.chunks_exact(L) {
         let mut out = [0.0f32; L];
+        // SAFETY: Each chunk and output array holds L lanes and the caller checked CPU support.
         unsafe { simd::eval_sin_atan_chunk(chunk, &mut out) };
         for (&x, &got) in chunk.iter().zip(out.iter()) {
             let want = if x > 1e18 {
@@ -445,5 +447,6 @@ fn horizon_simd_math_helpers_accuracy() {
     if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
         return;
     }
+    // SAFETY: AVX2 and FMA are checked above on x86. Other targets select SIMD at compile time.
     unsafe { check_simd_math_helpers() };
 }
