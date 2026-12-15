@@ -217,6 +217,7 @@ pub struct PrefetchedDem {
     tiles: Vec<Option<Arc<DecodedTile>>>,
     scale: f64,
     offset: f64,
+    unit_m: f64,
     height_offset: f64,
     lon_domain: LonDomain,
     subcell_relief: bool,
@@ -247,6 +248,7 @@ impl PrefetchedDem {
             tiles: Vec::new(),
             scale: 1.0,
             offset: 0.0,
+            unit_m: 1.0,
             height_offset: 0.0,
             lon_domain: LonDomain::Unwrapped,
             subcell_relief: false,
@@ -279,7 +281,7 @@ impl PrefetchedDem {
         let pidx = ly * (ifd.tile_width as usize) + lx;
         let raw = band.data.get_f64(pidx);
         if raw.is_finite() {
-            raw * self.scale + self.offset
+            (raw * self.scale + self.offset) * self.unit_m
         } else {
             f64::NAN
         }
@@ -481,6 +483,7 @@ pub async fn prefetch_dem_for_wgs84_bounds<S: CogBlockStore>(
         tiles,
         scale,
         offset,
+        unit_m: crate::vertical::vertical_unit_m(&dem_cog.index.geo_keys)?,
         height_offset,
         lon_domain: full_lon_domain,
         subcell_relief,

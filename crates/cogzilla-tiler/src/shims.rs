@@ -84,6 +84,10 @@ impl ExprProgram {
         f32::NAN
     }
 
+    pub fn eval_f64(&self, _bands: &[f64]) -> f64 {
+        f64::NAN
+    }
+
     pub fn eval_by_band(&self, _bands: &[f32]) -> f32 {
         f32::NAN
     }

@@ -201,14 +201,14 @@ fn validate_expr_bands(prog: &ExprProgram, max_b: usize) -> Result<(), TilerErro
     Ok(())
 }
 
-/// Evaluate an [`ExprProgram`] over planar `f32` slot planes, respecting `Op::Where` NaN-propagation.
+/// Evaluate an [`ExprProgram`] over planar `f32` slot planes, passing NaNs to programs that observe them.
 pub fn eval_expr_on_planes(
     prog: &ExprProgram,
     planes: &[&[f32]],
     n: usize,
 ) -> Result<Vec<f32>, TilerError> {
     validate_expr_bands(prog, planes.len())?;
-    let allow_nan = prog.contains_where();
+    let allow_nan = prog.observes_nan();
     let mut out = vec![f32::NAN; n];
     let mut b_vals = vec![0.0_f32; prog.used_bands.len()];
     for (i, dst) in out.iter_mut().enumerate() {
@@ -481,7 +481,7 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: cogzilla_io::ByteStor
         let mut fp_cache: Vec<(usize, Vec<bool>)> = Vec::new();
         let mask_style = exprs
             .iter()
-            .any(|p| p.used_bands.is_empty() || p.contains_where())
+            .any(|p| p.used_bands.is_empty() || p.observes_nan())
             .then(|| {
                 Ok::<_, TilerError>(crate::plan::RenderStyle::ExprVm {
                     prog: ExprProgram::compile("1").map_err(TilerError::BadRequest)?,
@@ -496,7 +496,7 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: cogzilla_io::ByteStor
         for (ei, prog) in exprs.iter().enumerate() {
             let mut plane = eval_window_expr(prog, &full_slices, dst_w, dst_h, halo)?;
             if let Some(ref mask_band) = mask_style
-                && (prog.used_bands.is_empty() || prog.contains_where())
+                && (prog.used_bands.is_empty() || prog.observes_nan())
             {
                 let fp = crate::bbox::mixed_grid::resolve_expr_footprint_mask(
                     ctx,
