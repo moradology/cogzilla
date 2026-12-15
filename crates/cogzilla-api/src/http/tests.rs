@@ -4993,3 +4993,166 @@ async fn native_statistics_retains_samples_beyond_image_ceiling() {
         assert_eq!(json["b1"]["count"].as_f64(), Some(count), "{uri}");
     }
 }
+
+fn multi_url_fixture() -> (tempfile::TempDir, Arc<TileEngine>, [String; 3]) {
+    let dir = tempfile::tempdir().unwrap();
+    let make = |name: &str, x: f64, value: f32| {
+        let path = dir.path().join(name);
+        std::fs::write(
+            &path,
+            cogzilla_tiff::geotiff::encode_geotiff_f32(
+                16,
+                16,
+                &value.to_le_bytes().repeat(256),
+                [x, 0., x + 1., 1.],
+                4326,
+                false,
+            ),
+        )
+        .unwrap();
+        path.display().to_string()
+    };
+    let a = make("a.tif", 0., 10.);
+    let b = make("b.tif", 0., 20.);
+    let c = make("c.tif", 5., 30.);
+    let engine = Arc::new(TileEngine::with_store_and_tile_cache(
+        Arc::new(cogzilla_tiler::CogStore::new(16 * 1024 * 1024)),
+        4 * 1024 * 1024,
+    ));
+    (dir, engine, [a, b, c])
+}
+
+fn unit_square_feature() -> serde_json::Value {
+    serde_json::json!({
+        "type":"Feature","properties":{},
+        "geometry":{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,1],[0,0]]]}
+    })
+}
+
+#[tokio::test]
+async fn multi_url_bbox_issue_3155() {
+    let (_dir, engine, [a, _, c]) = multi_url_fixture();
+    let uri = format!("/cog/bbox/0.1,0.1,0.9,0.9/8x8.npy?url={a}&url={c}");
+    for (suffix, planes) in [("", 3), ("&return_mask=false", 2), ("&return_mask=true", 3)] {
+        let (st, _, body) = get_req(&engine, &format!("{uri}{suffix}")).await;
+        assert_eq!(st, StatusCode::OK, "{body:?}");
+        let pixels = read_npy_f32(&body);
+        assert_eq!(pixels.len(), planes * 64);
+        assert!(pixels[..64].iter().all(|v| (v - 10.).abs() < 1e-5));
+        assert!(pixels[64..128].iter().all(|p| p.is_nan()), "{pixels:?}");
+        if planes == 3 {
+            assert_eq!(&pixels[128..], &[f32::MAX; 64]);
+        }
+    }
+    assert_eq!(
+        get_req(
+            &engine,
+            &format!("/cog/bbox/2,0,3,1/8x8.npy?url={a}&url={c}")
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn multi_url_related_routes_issue_3155() {
+    let (_dir, engine, [a, _, c]) = multi_url_fixture();
+    for (method, path, body) in [
+        (Method::GET, "preview/8x8.npy", Bytes::new()),
+        (
+            Method::GET,
+            "map?bbox=0.1,0.1,0.9,0.9&width=8&height=8&format=npy",
+            Bytes::new(),
+        ),
+        (
+            Method::POST,
+            "feature/8x8.npy",
+            Bytes::from(unit_square_feature().to_string()),
+        ),
+    ] {
+        let sep = if path.contains('?') { '&' } else { '?' };
+        let uri = format!("/cog/{path}{sep}url={a}&url={c}&return_mask=false");
+        let (st, _, data) = send_req(&engine, method, &uri, &[], body).await;
+        assert_eq!(st, StatusCode::OK, "{uri} {data:?}");
+        let pixels = read_npy_f32(&data);
+        assert_eq!(pixels.len(), 128, "{uri}");
+        assert!(pixels[..64].iter().all(|v| (v - 10.).abs() < 1e-5), "{uri}");
+        assert!(pixels[64..].iter().all(|v| v.is_nan()), "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn multi_url_statistics_issue_3155() {
+    let (_dir, engine, [a, b, _]) = multi_url_fixture();
+    let feature = unit_square_feature();
+    let collection = serde_json::json!({"type":"FeatureCollection","features":[feature]});
+    for (method, payload, pointer) in [
+        (Method::GET, String::new(), ""),
+        (Method::POST, feature.to_string(), "/properties/statistics"),
+        (
+            Method::POST,
+            collection.to_string(),
+            "/features/0/properties/statistics",
+        ),
+    ] {
+        for (query, key, mean) in [
+            ("", "b2", 20.),
+            ("&bidx=2", "b2", 20.),
+            ("&expression=b1%2Bb2", "b1", 30.),
+            ("&bidx=2&dst_crs=EPSG:3857", "b2", 20.),
+            ("&algorithm=max", "b1", 20.),
+        ] {
+            let uri = format!("/cog/statistics?url={a}&url={b}{query}");
+            let (st, _, body) = send_req(
+                &engine,
+                method.clone(),
+                &uri,
+                &[],
+                Bytes::from(payload.clone()),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{uri} {body:?}");
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let stats = json.pointer(pointer).unwrap_or_else(|| panic!("{json}"));
+            assert_eq!(stats[key]["mean"].as_f64(), Some(mean), "{uri} {json}");
+            if query.is_empty() {
+                assert_eq!(stats["b1"]["mean"].as_f64(), Some(10.));
+                assert_eq!(stats["b1"]["description"], "b1", "{uri}");
+                assert_eq!(stats["b2"]["description"], "b2", "{uri}");
+            } else {
+                assert_eq!(stats.as_object().unwrap().len(), 1);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn multi_url_zones_issue_3155() {
+    let (dir, engine, [a, _, c]) = multi_url_fixture();
+    let zones = dir.path().join("zones.fgb");
+    let ring = vec![[5., 0.], [6., 0.], [6., 1.], [5., 1.], [5., 0.]];
+    std::fs::write(
+        &zones,
+        cogzilla_catalog::zones::test_fgb_builder::build_polygon_fgb(
+            &[([5., 0., 6., 1.], vec![ring], Default::default())],
+            &[],
+            Some(4326),
+            None,
+            16,
+        ),
+    )
+    .unwrap();
+    let uri = format!(
+        "/cog/statistics?url={a}&url={c}&bidx=2&zones_url={}",
+        zones.display()
+    );
+    let (st, _, body) = send_req(&engine, Method::POST, &uri, &[], Bytes::new()).await;
+    assert_eq!(st, StatusCode::OK, "{body:?}");
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        json["features"][0]["properties"]["statistics"]["b2"]["mean"].as_f64(),
+        Some(30.),
+        "{json}"
+    );
+}

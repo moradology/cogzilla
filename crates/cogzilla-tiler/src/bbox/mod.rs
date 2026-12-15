@@ -83,6 +83,15 @@ async fn render_bbox_stats_core<S: CogBlockStore>(
     stats_opts: &StatsOptions,
 ) -> Result<serde_json::Value, TilerError> {
     let n_px = (req.width.clamp(1, 4096) as usize) * (req.height.clamp(1, 4096) as usize);
+    if cogs.len() > 1 && !cogs_share_base_grid(cogs) {
+        let (slab, _) = render_bbox_to_slab_with_ortho_and_affine(engine, cogs, req, None).await?;
+        return Ok(compute_f32_band_stats_with_context(
+            engine,
+            &slab.as_slice()[..n_px.min(slab.len())],
+            description,
+            stats_opts,
+        ));
+    }
     match Box::pin(render_bbox_core_with_ortho(
         engine,
         cogs,
