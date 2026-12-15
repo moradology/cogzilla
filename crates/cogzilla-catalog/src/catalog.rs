@@ -629,6 +629,12 @@ fn resolve_catalog_scenes_to_uris(
 /// a MosaicJSON quadkey index ([`MosaicJsonCatalog`]), an R-tree, or an external STAC /
 /// GeoParquet index.
 pub trait SceneCatalog: Send + Sync {
+    /// Whether scene queries honor a wrapped or shifted WGS84 bbox as one
+    /// footprint, applying ordering and scan limits across both halves.
+    fn supports_wrapped_bbox(&self) -> bool {
+        false
+    }
+
     /// Return scene URIs whose bounding box intersects `[min_x, min_y, max_x, max_y]`
     /// (in EPSG:3857 meters), ordered front-to-back (descending priority).
     fn query_bbox_3857(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<String>;
@@ -1693,6 +1699,10 @@ impl InMemoryCatalog {
 }
 
 impl SceneCatalog for InMemoryCatalog {
+    fn supports_wrapped_bbox(&self) -> bool {
+        true
+    }
+
     fn query_bbox_3857(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<String> {
         let mut hits = self.query_hits_3857(min_x, min_y, max_x, max_y);
         let slice = hits.finish();

@@ -2122,3 +2122,145 @@ async fn issue_1983_catalog_order_retry_tolerate_and_cancellation() {
             .all(|u| u == "mem://1983/front_full.tif")
     );
 }
+
+#[tokio::test]
+async fn mosaic_indices_select_ordered_assets_before_opening() {
+    let bounds = [0., 0., 4., 4.];
+    let store = MemoryByteStore::new();
+    // An unselected asset must never be opened.
+    for (uri, value) in [("mem://red.tif", 10.), ("mem://nir.tif", 90.)] {
+        store.insert(
+            uri,
+            GeoTiffBuilder::new(4, 4)
+                .bounds(bounds)
+                .build_f32_const(&[value]),
+        );
+    }
+    let catalog = InMemoryCatalog::from_json_str(r#"{"features":[{"bbox":[0,0,4,4],"assets":{
+        "red":{"href":"mem://red.tif"},"green":{"href":"mem://missing.tif"},"nir":{"href":"mem://nir.tif"}
+    }}]}"#).unwrap();
+    let reader = MosaicReader::new(
+        Arc::new(TilerContext::new(store, 0)),
+        Arc::new(catalog),
+        MosaicQuery {
+            assets: vec!["red".into(), "green".into(), "nir".into()],
+            tolerate_asset_failure: false,
+            ..Default::default()
+        },
+    );
+    let grid = GeoBox::from_bbox(bounds, CrsModel::WGS84, 4, 4).unwrap();
+    let opts = |indices| ReadOpts {
+        bands: BandSelection::Indices(indices),
+        ..Default::default()
+    };
+    for indices in [vec![3, 1], vec![3, 1, 3], vec![1]] {
+        let buf = reader.read(&grid, &opts(indices.clone())).await.unwrap();
+        assert_eq!(buf.bands(), indices.len());
+        for (b, index) in indices.into_iter().enumerate() {
+            assert_eq!(
+                buf.band_to_f32(b).unwrap(),
+                vec![if index == 3 { 90. } else { 10. }; 16]
+            );
+        }
+    }
+    for index in [0, 4] {
+        assert!(matches!(
+            reader.read(&grid, &opts(vec![2, index])).await,
+            Err(TilerError::BadRequest(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn mosaic_spatial_expressions_use_neighbors_outside_requested_grid() {
+    let bounds = [0., 0., 7., 7.];
+    let store = MemoryByteStore::new();
+    let uri = "mem://halo.tif";
+    store.insert(
+        uri,
+        GeoTiffBuilder::new(7, 7)
+            .bounds(bounds)
+            .build_f32_fn(2, |b, x, y| {
+                if b == 0 {
+                    7.
+                } else if x == 3 && y == 3 {
+                    225.
+                } else {
+                    0.
+                }
+            }),
+    );
+    let catalog = InMemoryCatalog::new(vec![SceneEntry {
+        uri: uri.into(),
+        bbox_3857: wgs84_bbox_to_3857(bounds),
+        priority: 1,
+    }]);
+    let reader = MosaicReader::new(
+        Arc::new(TilerContext::new(store, 0)),
+        Arc::new(catalog),
+        MosaicQuery {
+            pixel_selection: Selection::QualityHigh,
+            quality_expr: Some("b1".into()),
+            ..Default::default()
+        },
+    );
+    let grid = GeoBox::from_bbox([2., 3., 5., 4.], CrsModel::WGS84, 3, 1).unwrap();
+    let expr = |s| ExprProgram::compile(s).unwrap();
+    let opts = ReadOpts {
+        bands: BandSelection::ExprMulti(vec![
+            expr("focal_mean(b2, 1)"),
+            expr("focal_mean(b2, 2)"),
+            expr("b1 + b2"),
+        ]),
+        resample: cogzilla_kernel::ResampleMode::Nearest,
+        ..Default::default()
+    };
+    let buf = reader.read(&grid, &opts).await.unwrap();
+    assert_eq!(buf.band_to_f32(0).unwrap(), vec![25.; 3]);
+    assert_eq!(buf.band_to_f32(1).unwrap(), vec![9.; 3]);
+    assert_eq!(buf.band_to_f32(2).unwrap(), vec![7., 232., 7.]);
+}
+
+#[tokio::test]
+async fn mosaic_dateline_orders_unique_scenes_before_limits() {
+    let catalog = InMemoryCatalog::from_json_str(
+        r#"[
+        {"url":"old","bbox":[178,0,180,1],"priority":9,"datetime":"2022-01-01T00:00:00Z"},
+        {"url":"both","bbox":[179,0,-179,1],"priority":8,"datetime":"2023-01-01T00:00:00Z"},
+        {"url":"new","bbox":[-180,0,-178,1],"priority":7,"datetime":"2024-01-01T00:00:00Z"},
+        {"url":"outside","bbox":[-1,0,1,1],"priority":10,"datetime":"2025-01-01T00:00:00Z"}
+    ]"#,
+    )
+    .unwrap();
+    let mut reader = MosaicReader::new(
+        Arc::new(TilerContext::new(MemoryByteStore::new(), 0)),
+        Arc::new(catalog),
+        MosaicQuery {
+            sort_by_datetime: Some(true),
+            max_scenes: 1,
+            ..Default::default()
+        },
+    );
+    let grid = GeoBox::from_bbox([178., 0., 182., 1.], CrsModel::WGS84, 4, 1).unwrap();
+    let names = |scenes: Vec<SceneUris>| {
+        scenes
+            .iter()
+            .map(|s| s.as_slice()[0].to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(reader.catalog_scene_hrefs(&grid, true).await.unwrap().0),
+        ["new"]
+    );
+    reader.query.max_scenes = 5;
+    assert_eq!(
+        names(reader.catalog_scene_hrefs(&grid, true).await.unwrap().0),
+        ["new", "both", "old"]
+    );
+    reader.query.sort_by_datetime = Some(false);
+    reader.query.scan_limit = Some(2);
+    assert_eq!(
+        names(reader.catalog_scene_hrefs(&grid, true).await.unwrap().0),
+        ["old", "both"]
+    );
+}
