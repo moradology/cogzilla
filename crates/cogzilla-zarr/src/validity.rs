@@ -4,7 +4,7 @@ use crate::select::{ExactValidBound, exact_valid_min_max};
 use crate::{ArrayMeta, SampleType, StorageFillValue, ZarrVersion};
 use cogzilla_raster::{exact_i64_from_f64, exact_u64_from_f64};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Scalar<T> {
     pub missing: Vec<T>,
     pub range: Option<(T, T)>,
@@ -30,7 +30,7 @@ fn matches_sentinel<T: PartialEq>(missing: &[T], v: T) -> bool {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Complex<T>(Vec<(T, T)>);
 
 impl<T: Copy + PartialEq + Into<f64>> Complex<T> {
@@ -40,7 +40,7 @@ impl<T: Copy + PartialEq + Into<f64>> Complex<T> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum PackedValidity {
     U8(Scalar<u8>),
     I8(Scalar<i8>),
@@ -131,6 +131,9 @@ fn complex<T: Copy>(
     Complex(
         pairs
             .into_iter()
+            // Complex::accepts already excludes non-finite samples. Omit
+            // unmatchable NaN pairs so identical validity rules compare equal.
+            .filter(|(re, im)| re.is_finite() && im.is_finite())
             .filter_map(|(re, im)| Some((pack(re)?, pack(im)?)))
             .collect(),
     )

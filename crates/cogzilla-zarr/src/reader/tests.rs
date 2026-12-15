@@ -3683,41 +3683,102 @@ async fn zarr_v3_unwritten_chunk_materializes_valid_storage_fill_1878() {
     );
 }
 
+struct DecodedMapStore {
+    inner: MemoryStore,
+    decoded: std::sync::Mutex<HashMap<String, Arc<crate::ValidatedChunkEntry>>>,
+}
+impl ZarrStore for DecodedMapStore {
+    fn get<'a>(&'a self, key: &'a str) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        self.inner.get(key)
+    }
+    fn has_decoded_chunk_cache(&self) -> bool {
+        true
+    }
+    fn get_decoded_chunk_at(
+        &self,
+        key: &str,
+        _token: crate::DecodedChunkToken,
+    ) -> Option<Arc<crate::ValidatedChunkEntry>> {
+        self.decoded.lock().unwrap().get(key).cloned()
+    }
+    fn put_decoded_chunk_at(
+        &self,
+        key: &str,
+        _token: crate::DecodedChunkToken,
+        entry: Arc<crate::ValidatedChunkEntry>,
+    ) {
+        self.decoded.lock().unwrap().insert(key.to_string(), entry);
+    }
+}
+
+fn render_store() -> DecodedMapStore {
+    let mut inner = MemoryStore::new();
+    inner.insert(
+        "c/0/0",
+        (1..=4)
+            .flat_map(|v| (v as f32).to_le_bytes())
+            .collect::<Vec<_>>(),
+    );
+    DecodedMapStore {
+        inner,
+        decoded: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn warm_window_shares_band_without_working_memory() {
+    let store = render_store();
+    let meta = make_2d_meta(2, 2, 2, 2, SampleType::Float32, None);
+    let budget = Arc::new(cogzilla_rt::WorkingMemoryBudget::new(16));
+    let probe = CancelProbe::default();
+    let mut cold = budget.try_acquire(0).unwrap();
+    let first = ChunkWindowRequest::new("", &meta, 0, 0, 1, 1)
+        .read_chunk_window_with_lease(&store, &probe, &mut cold)
+        .await
+        .unwrap();
+    assert_eq!(cold.bytes(), 16);
+    let mut warm = budget.try_acquire(0).unwrap();
+    let next = ChunkWindowRequest::new("", &meta, 1, 1, 2, 2)
+        .read_chunk_window_with_lease(&store, &probe, &mut warm)
+        .await
+        .unwrap();
+    assert_eq!(warm.bytes(), 0);
+    assert!(Arc::ptr_eq(
+        first.blocks[0].as_ref().unwrap(),
+        next.blocks[0].as_ref().unwrap()
+    ));
+}
+
+#[tokio::test]
+async fn render_band_cache_separates_mask_and_scale_policy() {
+    let store = render_store();
+    let meta = make_2d_meta(2, 2, 2, 2, SampleType::Float32, None);
+    let read = async |nodata, unscale| {
+        ChunkWindowRequest::new("", &meta, 0, 0, 2, 2)
+            .with_nodata_override(nodata)
+            .with_unscale(unscale)
+            .read_chunk_window(&store)
+            .await
+            .unwrap()
+            .blocks
+            .remove(0)
+            .unwrap()
+    };
+    let first = read(Some(1.0), false).await;
+    let second = read(Some(2.0), false).await;
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert!(first.data.get_f64(0).is_nan());
+    assert_eq!(second.data.get_f64(0), 1.0);
+    assert!(second.data.get_f64(1).is_nan());
+    let scaled = read(Some(2.0), true).await;
+    assert!(!Arc::ptr_eq(&second, &scaled));
+    assert!(Arc::ptr_eq(&scaled, &read(Some(2.0), true).await));
+}
+
 #[tokio::test]
 async fn unsharded_decoded_cache_rejects_mismatched_payload_len_and_refetches() {
     use std::collections::HashMap;
     use std::sync::Mutex;
-
-    struct DecodedMapStore {
-        inner: MemoryStore,
-        decoded: Mutex<HashMap<String, Arc<crate::ValidatedChunkEntry>>>,
-    }
-    impl ZarrStore for DecodedMapStore {
-        fn get<'a>(
-            &'a self,
-            key: &'a str,
-        ) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-            self.inner.get(key)
-        }
-        fn has_decoded_chunk_cache(&self) -> bool {
-            true
-        }
-        fn get_decoded_chunk_at(
-            &self,
-            key: &str,
-            _token: crate::DecodedChunkToken,
-        ) -> Option<Arc<crate::ValidatedChunkEntry>> {
-            self.decoded.lock().unwrap().get(key).cloned()
-        }
-        fn put_decoded_chunk_at(
-            &self,
-            key: &str,
-            _token: crate::DecodedChunkToken,
-            entry: Arc<crate::ValidatedChunkEntry>,
-        ) {
-            self.decoded.lock().unwrap().insert(key.to_string(), entry);
-        }
-    }
 
     let meta = ArrayMeta::from_v3_value(&serde_json::json!({
         "zarr_format": 3,
