@@ -291,3 +291,40 @@ for arr, expected in (
         });
     });
 }
+
+#[test]
+fn array_copy_false_rejects_heterogeneous_bands_before_packing() {
+    use cogzilla_tiler::BandBuffer;
+
+    let grid = GeoBox::from_bbox([0., 0., 1., 1.], CrsModel::WGS84, 1, 1).unwrap();
+    let raster = PyRasterArray::from_buffer(
+        RasterBuffer::try_new(
+            grid,
+            RasterStorage::Heterogeneous(vec![
+                BandBuffer::Scalar(RasterPlanes::U8(vec![7])),
+                BandBuffer::Scalar(RasterPlanes::I16(vec![-3])),
+            ]),
+            RasterMask::AllValid,
+            vec![BandMeta::default(); 2],
+        )
+        .unwrap(),
+    );
+    Python::initialize();
+    Python::attach(|py| {
+        let err = raster.__array__(py, None, Some(false)).unwrap_err();
+        assert!(err.is_instance_of::<PyValueError>(py));
+        assert!(err.to_string().contains("copy=False"));
+        if py.import("numpy").is_ok() {
+            let data = raster.__array__(py, None, None).unwrap();
+            let values: Vec<f32> = data
+                .bind(py)
+                .call_method0("ravel")
+                .unwrap()
+                .call_method0("tolist")
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert_eq!(values, [7.0, -3.0]);
+        }
+    });
+}

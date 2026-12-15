@@ -29,7 +29,9 @@ console.log(view.metadata.selection.init_time); // { index, label }
 const updatedView = await view.refresh();
 ```
 
-Zarr indices start at zero. Exact and nearest coordinate labels are strings, including 64-bit integer labels. Each view keeps its resolved indices. A refreshed view has its own selection.
+Zarr indices start at zero. Exact and nearest coordinate labels are strings, including 64-bit integer labels. Each view keeps its resolved indices. `refresh()` revalidates metadata even within the freshness TTL and returns a new view with its own selection.
+
+Pass `{ signal: controller.signal }` in the options for an open, `refresh()` or `renderTile()` to cancel that call. A signal used to open a handle has no effect on later calls. Cancellations reject with `AbortError` and code `ABORTED`. Validation and native engine errors are instances of `CogzillaError` with a string `code`.
 
 ## MapLibre GL JS
 

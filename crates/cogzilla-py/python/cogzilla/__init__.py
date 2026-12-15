@@ -30,7 +30,7 @@ from cogzilla._cogzilla import (
     RasterArray,
     StacReader,
     Table,
-    TimeoutError,
+    TimeoutError as TimeoutError,
     UnsupportedError,
     ZarrReader,
     __version__,
@@ -38,12 +38,15 @@ from cogzilla._cogzilla import (
     colormaps,
     open_catalog,
     open_cog,
+    open_mosaic,
     open_stac,
     open_zarr,
     read_batch,
     resampling_modes,
     zonal_stats,
 )
+
+CogzillaTimeoutError = TimeoutError
 
 __all__ = [
     "__version__",
@@ -53,7 +56,7 @@ __all__ = [
     "BadRequestError",
     "UnsupportedError",
     "IoError",
-    "TimeoutError",
+    "CogzillaTimeoutError",
     "LimitError",
     "Context",
     "GeoBox",
@@ -67,6 +70,7 @@ __all__ = [
     "MosaicReader",
     "Table",
     "open_cog",
+    "open_mosaic",
     "open_zarr",
     "open_stac",
     "open_catalog",

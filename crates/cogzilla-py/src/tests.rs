@@ -178,3 +178,44 @@ assert "bilinear" in cz.resampling_modes()
             .expect("context manager & exception hierarchy test failed");
     });
 }
+
+#[test]
+fn paths_resolve_before_buffers_and_preserve_protocol_errors() {
+    Python::initialize();
+    Python::attach(|py| {
+        let locals = PyDict::new(py);
+        let m = PyModule::new(py, "_cogzilla").unwrap();
+        _cogzilla(&m).unwrap();
+        locals.set_item("cz", m).unwrap();
+        py.run(
+            c_str!(
+                r#"
+from pathlib import Path
+class BrokenPath:
+    def __fspath__(self):
+        raise RuntimeError("broken path")
+
+for open_fn in [cz.open_cog, cz.open_zarr, cz.open_stac, cz.open_catalog, cz.open_mosaic]:
+    try:
+        open_fn(BrokenPath())
+    except RuntimeError as exc:
+        assert str(exc) == "broken path"
+    else:
+        raise AssertionError(open_fn.__name__)
+"#
+            ),
+            Some(&locals),
+            None,
+        )
+        .unwrap();
+        let path = py
+            .eval(c_str!("Path('images/a.tif')"), Some(&locals), None)
+            .unwrap();
+        assert_eq!(
+            path_or_input(&path).unwrap(),
+            Some(path_string(&path).unwrap())
+        );
+        let bytes = pyo3::types::PyBytes::new(py, b"a.tif");
+        assert_eq!(path_or_input(bytes.as_any()).unwrap(), None);
+    });
+}

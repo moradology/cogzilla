@@ -2,19 +2,30 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Mapping, Sequence, TypeVar, Union, overload
+import os
+import sys
+from typing import Any, Iterable, Literal, Mapping, NoReturn, Protocol, Sequence, overload
+
+if sys.version_info >= (3, 11):
+    from typing import Self
+else:
+    from typing_extensions import Self
+
 import numpy as np
-from numpy.typing import NDArray
+from numpy.typing import DTypeLike, NDArray
 
 __version__: str
 
-ReaderType = Union["DatasetReader", "CogReader", "ZarrReader", "StacReader", "MosaicReader"]
-_R = TypeVar("_R", bound="DatasetReader")
+class _ArrowStream(Protocol):
+    def __arrow_c_stream__(self) -> Any: ...
+
+_Path = str | os.PathLike[str] | os.PathLike[bytes]
+_Zones = _Path | bytes | bytearray | memoryview | Mapping[str, Any] | _ArrowStream
 
 class CogzillaError(Exception): ...
 class OutOfBoundsError(CogzillaError): ...
 class NotFoundError(CogzillaError): ...
-class BadRequestError(CogzillaError): ...
+class BadRequestError(CogzillaError, ValueError): ...
 class UnsupportedError(CogzillaError): ...
 class IoError(CogzillaError): ...
 class TimeoutError(CogzillaError): ...
@@ -31,7 +42,7 @@ class Context:
     def __init__(
         self,
         cache_mb: int = 512,
-        disk_cache_dir: str | None = None,
+        disk_cache_dir: _Path | None = None,
         disk_cache_mb: int = 0,
         gpu: bool = False,
     ) -> None: ...
@@ -46,7 +57,7 @@ class Context:
         exc_type: type[BaseException] | None = None,
         exc_value: BaseException | None = None,
         traceback: Any = None,
-    ) -> bool: ...
+    ) -> Literal[False]: ...
 
 class GeoBox:
     def __init__(
@@ -131,11 +142,16 @@ class TMS:
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
 
+# A required uninhabited argument rejects direct construction, including empty calls.
 class RasterArray:
+    def __init__(self, _unconstructible: NoReturn, /) -> NoReturn: ...
     @classmethod
     def from_numpy(cls, data: NDArray[Any], geobox: GeoBox) -> RasterArray: ...
     @property
     def data(self) -> NDArray[Any]: ...
+    def __array__(
+        self, dtype: DTypeLike | None = None, copy: bool | None = None
+    ) -> NDArray[Any]: ...
     @property
     def mask(self) -> NDArray[np.uint8]: ...
     def band(self, index: int) -> NDArray[Any]: ...
@@ -173,6 +189,7 @@ class RasterArray:
     def to_xarray(self, mask: bool = False) -> Any: ...
 
 class Table:
+    def __init__(self, _unconstructible: NoReturn, /) -> NoReturn: ...
     def __arrow_c_stream__(self, requested_schema: Any = None) -> Any: ...
     def to_dicts(self) -> list[dict[str, Any]]: ...
     @property
@@ -180,6 +197,7 @@ class Table:
     def __len__(self) -> int: ...
 
 class DatasetReader:
+    def __init__(self, _unconstructible: NoReturn, /) -> NoReturn: ...
     @property
     def crs(self) -> str | None: ...
     @property
@@ -199,7 +217,7 @@ class DatasetReader:
         resample: str | None = None,
         unscale: bool = False,
         nodata: float | None = None,
-        ortho_dem: str | None = None,
+        ortho_dem: _Path | None = None,
         *,
         bidx: int | Sequence[int] | None = None,
         resampling: str | None = None,
@@ -217,7 +235,7 @@ class DatasetReader:
         resample: str | None = None,
         unscale: bool = False,
         nodata: float | None = None,
-        ortho_dem: str | None = None,
+        ortho_dem: _Path | None = None,
         *,
         bidx: int | Sequence[int] | None = None,
         resampling: str | None = None,
@@ -233,7 +251,7 @@ class DatasetReader:
         colormap: str | None = None,
         unscale: bool = False,
         nodata: float | None = None,
-        ortho_dem: str | None = None,
+        ortho_dem: _Path | None = None,
         *,
         bidx: int | Sequence[int] | None = None,
         resampling: str | None = None,
@@ -256,7 +274,7 @@ class DatasetReader:
         colormap: str | None = None,
         unscale: bool = False,
         nodata: float | None = None,
-        ortho_dem: str | None = None,
+        ortho_dem: _Path | None = None,
         *,
         bidx: int | Sequence[int] | None = None,
         resampling: str | None = None,
@@ -272,7 +290,7 @@ class DatasetReader:
         resample: str | None = None,
         unscale: bool = False,
         nodata: float | None = None,
-        ortho_dem: str | None = None,
+        ortho_dem: _Path | None = None,
         *,
         bidx: int | Sequence[int] | None = None,
         resampling: str | None = None,
@@ -283,11 +301,11 @@ class DatasetReader:
         lat: float,
         unscale: bool = False,
         nodata: float | None = None,
-        ortho_dem: str | None = None,
+        ortho_dem: _Path | None = None,
     ) -> dict[str, Any]: ...
     def zonal_stats(
         self,
-        zones: Any,
+        zones: _Zones,
         stats: Sequence[str] | None = None,
         exact: bool = True,
         bands: Sequence[int] | None = None,
@@ -312,19 +330,19 @@ class DatasetReader:
         resample: str | None = None,
         unscale: bool = False,
         nodata: float | None = None,
-        ortho_dem: str | None = None,
+        ortho_dem: _Path | None = None,
         *,
         bidx: int | Sequence[int] | None = None,
         resampling: str | None = None,
     ) -> dict[str, dict[str, Any]]: ...
     def close(self) -> None: ...
-    def __enter__(self: _R) -> _R: ...
+    def __enter__(self) -> Self: ...
     def __exit__(
         self,
         exc_type: type[BaseException] | None = None,
         exc_value: BaseException | None = None,
         traceback: Any = None,
-    ) -> bool: ...
+    ) -> Literal[False]: ...
 
 class CogReader(DatasetReader): ...
 
@@ -333,6 +351,7 @@ class ZarrReader(DatasetReader): ...
 class StacReader(DatasetReader): ...
 
 class Catalog:
+    def __init__(self, _unconstructible: NoReturn, /) -> NoReturn: ...
     def mosaic(
         self,
         assets: Sequence[str] | None = None,
@@ -373,12 +392,12 @@ class MosaicReader(DatasetReader):
     ) -> None: ...
 
 def open_cog(
-    url_or_bytes: str | bytes | bytearray | memoryview,
+    url_or_bytes: _Path | bytes | bytearray | memoryview,
     ctx: Context | None = None,
 ) -> CogReader: ...
 
 def open_zarr(
-    url: str,
+    url: _Path,
     variable: str | None = None,
     group: str | None = None,
     sel: Sequence[str] | None = None,
@@ -386,7 +405,7 @@ def open_zarr(
 ) -> ZarrReader: ...
 
 def open_stac(
-    item_url_or_dict: str | Mapping[str, Any],
+    item_url_or_dict: _Path | Mapping[str, Any],
     assets: Sequence[str] | None = None,
     expression: str | None = None,
     nodata: float | None = None,
@@ -394,13 +413,26 @@ def open_stac(
 ) -> StacReader: ...
 
 def open_catalog(
-    url: str,
+    url: _Path,
     ctx: Context | None = None,
 ) -> Catalog: ...
 
+def open_mosaic(
+    url: _Path,
+    assets: Sequence[str] | None = None,
+    pixel_selection: str = "first",
+    filter: str | None = None,
+    datetime: str | None = None,
+    collections: Sequence[str] | None = None,
+    max_scenes: int | None = None,
+    ctx: Context | None = None,
+    *,
+    scan_limit: int | None = None,
+) -> MosaicReader: ...
+
 @overload
 def read_batch(
-    reader: ReaderType,
+    reader: DatasetReader,
     geoboxes: Sequence[GeoBox],
     max_concurrency: int = 32,
     bands: Sequence[int] | None = None,
@@ -408,14 +440,14 @@ def read_batch(
     resample: str | None = None,
     unscale: bool = False,
     nodata: float | None = None,
-    ortho_dem: str | None = None,
+    ortho_dem: _Path | None = None,
     *,
     bidx: int | Sequence[int] | None = None,
     resampling: str | None = None,
 ) -> list[RasterArray]: ...
 @overload
 def read_batch(
-    reader: Iterable[tuple[ReaderType, GeoBox]],
+    reader: Iterable[tuple[DatasetReader, GeoBox]],
     geoboxes: None = None,
     max_concurrency: int = 32,
     bands: Sequence[int] | None = None,
@@ -423,7 +455,7 @@ def read_batch(
     resample: str | None = None,
     unscale: bool = False,
     nodata: float | None = None,
-    ortho_dem: str | None = None,
+    ortho_dem: _Path | None = None,
     *,
     bidx: int | Sequence[int] | None = None,
     resampling: str | None = None,
@@ -431,7 +463,7 @@ def read_batch(
 
 def burn_zones(
     geobox: GeoBox,
-    zones: Any,
+    zones: _Zones,
     attribute: str | None = None,
     mode: str = "class_id",
     all_touched: bool = False,
@@ -444,8 +476,8 @@ def burn_zones(
 ) -> NDArray[Any]: ...
 
 def zonal_stats(
-    ds: ReaderType,
-    zones: Any,
+    ds: DatasetReader,
+    zones: _Zones,
     stats: Sequence[str] | None = None,
     exact: bool = True,
     bands: Sequence[int] | None = None,

@@ -165,3 +165,48 @@ def test_import_unsupported_dictionary_values(grid, values):
     )
     with pytest.raises(ValueError, match="unsupported value type"):
         cogzilla.burn_zones(grid, source, attribute="attr")
+
+
+@pytest.mark.parametrize("exact", [True, False])
+def test_zonal_stats_arrow_inputs_preserve_ids_order_and_values(exact):
+    # Distinct left/right values catch reversed batches or geometries.
+    data = bytearray(_make_minimal_geotiff_bytes())
+    data[-256:] = (bytes([11]) * 8 + bytes([37]) * 8) * 16
+    ds = cogzilla.open_cog(data, ctx=cogzilla.Context(cache_mb=8))
+    zones = pa.table({
+        "geometry": pa.chunked_array([[RIGHT_WKB], [LEFT_WKB]]),
+        "parcel": pa.array(["east", "west"]).dictionary_encode(),
+    })
+    opts = dict(id_field="parcel", stats=["mean", "P50"], max_size=16, exact=exact)
+    expected = [
+        {"id": key, "parcel": key, "mean": pytest.approx(value), "percentile_50": value}
+        for key, value in [("east", 37), ("west", 11)]
+    ]
+    assert cogzilla.zonal_stats(ds, zones, **opts).to_dicts() == expected
+    assert ds.zonal_stats(zones.to_reader(), **opts).to_dicts() == expected
+    assert [row["id"] for row in ds.zonal_stats(zones, stats=["count"]).to_dicts()] == [0, 1]
+    assert len(ds.zonal_stats(zones.slice(0, 0))) == 0
+
+
+def test_zonal_stats_arrow_crs_and_validation():
+    ds = cogzilla.open_cog(_make_minimal_geotiff_bytes())
+    # This polygon overlaps the raster only when interpreted in Web Mercator.
+    poly = _make_wkb_polygon([
+        (200000, 200000), (800000, 200000), (800000, 800000),
+        (200000, 800000), (200000, 200000),
+    ])
+    geom = pa.field("shape", pa.binary(), metadata={
+        "ARROW:extension:name": "geoarrow.wkb",
+        "ARROW:extension:metadata": json.dumps({"crs": "EPSG:3857"}),
+    })
+    schema = pa.schema([pa.field("other", pa.binary()), geom, pa.field("key", pa.int32())])
+    zones = pa.table([[b"ignore"], [poly], [123]], schema=schema)
+    assert ds.zonal_stats(zones, stats=["mean"], id_field="key").to_dicts() == [
+        {"id": 123, "key": 123, "mean": pytest.approx(42)}
+    ]
+    with pytest.raises(ValueError, match="missing"):
+        ds.zonal_stats(zones, id_field="missing")
+    with pytest.raises(ValueError, match="invalid WKB at row 1"):
+        cogzilla.zonal_stats(ds, pa.table({"geometry": [LEFT_WKB, b"bad"]}))
+    with pytest.raises(ValueError, match="WKB binary"):
+        ds.zonal_stats(pa.table({"other": [1]}))

@@ -134,16 +134,15 @@ fn uniform_reader_api_point_statistics_render_and_zarr_sel() {
 
         let zarr_gbox = Py::new(
             py,
-            PyGeoBox {
-                inner: GeoBox::from_bbox(
+            PyGeoBox::from_geobox(
+                GeoBox::from_bbox(
                     [0.0, 0.0, 4.0, 4.0],
                     crate::geobox::parse_crs("EPSG:4326").unwrap(),
                     4,
                     4,
                 )
                 .unwrap(),
-                crs_label: Some("EPSG:4326".to_string()),
-            },
+            ),
         )
         .unwrap();
         let zarr_png: Vec<u8> = zarr
@@ -203,16 +202,15 @@ fn uniform_reader_api_point_statistics_render_and_zarr_sel() {
         // Verify point, statistics, and geobox render uniformly on CogReader, StacReader, MosaicReader.
         let gbox = Py::new(
             py,
-            PyGeoBox {
-                inner: GeoBox::from_bbox(
+            PyGeoBox::from_geobox(
+                GeoBox::from_bbox(
                     [0.0, 0.0, 16.0, 16.0],
                     crate::geobox::parse_crs("EPSG:4326").unwrap(),
                     8,
                     8,
                 )
                 .unwrap(),
-                crs_label: Some("EPSG:4326".to_string()),
-            },
+            ),
         )
         .unwrap();
 
@@ -439,30 +437,28 @@ fn readers_reopen_against_fresh_tiler_context_on_simulated_fork() {
 
         let gbox = Py::new(
             py,
-            PyGeoBox {
-                inner: GeoBox::from_bbox(
+            PyGeoBox::from_geobox(
+                GeoBox::from_bbox(
                     [0.0, 0.0, 16.0, 16.0],
                     crate::geobox::parse_crs("EPSG:4326").unwrap(),
                     8,
                     8,
                 )
                 .unwrap(),
-                crs_label: Some("EPSG:4326".to_string()),
-            },
+            ),
         )
         .unwrap();
         let zarr_gbox = Py::new(
             py,
-            PyGeoBox {
-                inner: GeoBox::from_bbox(
+            PyGeoBox::from_geobox(
+                GeoBox::from_bbox(
                     [0.0, 0.0, 4.0, 4.0],
                     crate::geobox::parse_crs("EPSG:4326").unwrap(),
                     4,
                     4,
                 )
                 .unwrap(),
-                crs_label: Some("EPSG:4326".to_string()),
-            },
+            ),
         )
         .unwrap();
 
@@ -679,7 +675,7 @@ fn parse_output_format_accepts_canonical_aliases_and_rejects_unknown() {
         for bad in ["", "   ", "bmp", "gif", "bmp_unsupported"] {
             let err = parse_output_format(bad).expect_err("invalid format must fail");
             assert!(
-                err.is_instance_of::<BadRequestError>(py),
+                err.is_instance(py, BadRequestError::class(py).unwrap()),
                 "expected BadRequestError for '{bad}', got {err}"
             );
             let msg = err.to_string();
@@ -736,7 +732,7 @@ fn parse_pixel_selection_accepts_canonical_aliases_and_rejects_unknown() {
         for bad in ["", "   ", "p0", "p100", "not_a_selection"] {
             let err = parse_pixel_selection(bad).expect_err("invalid pixel_selection must fail");
             assert!(
-                err.is_instance_of::<BadRequestError>(py),
+                err.is_instance(py, BadRequestError::class(py).unwrap()),
                 "expected BadRequestError for '{bad}', got {err}"
             );
             let msg = err.to_string();
@@ -766,7 +762,7 @@ fn parse_colormap_name_accepts_canonical_and_rejects_unknown() {
         for bad in ["", "   ", "nonexistent_colormap_xyz"] {
             let err = parse_colormap_name(bad).expect_err("invalid colormap must fail");
             assert!(
-                err.is_instance_of::<BadRequestError>(py),
+                err.is_instance(py, BadRequestError::class(py).unwrap()),
                 "expected BadRequestError for '{bad}', got {err}"
             );
             let msg = err.to_string();
@@ -916,7 +912,7 @@ fn build_render_plan_validates_format_rescale_colormap_bands_and_nodata() {
             },
         )
         .expect_err("unsupported format must fail");
-        assert!(bad_fmt.is_instance_of::<BadRequestError>(py));
+        assert!(bad_fmt.is_instance(py, BadRequestError::class(py).unwrap()));
 
         // Single-band rescale + colormap + nodata propagation
         let single = build_render_plan(
@@ -990,9 +986,9 @@ fn build_render_plan_validates_format_rescale_colormap_bands_and_nodata() {
             },
         )
         .expect_err("unknown colormap must fail");
-        assert!(bad_cmap.is_instance_of::<BadRequestError>(py));
+        assert!(bad_cmap.is_instance(py, BadRequestError::class(py).unwrap()));
 
-        // Invalid or empty resample -> BadRequestError
+        // Invalid or empty resample -> ValueError
         for bad in ["invalid_mode", "", "   "] {
             let bad_res = build_render_plan(
                 || 3,
@@ -1010,7 +1006,7 @@ fn build_render_plan_validates_format_rescale_colormap_bands_and_nodata() {
                 },
             )
             .expect_err("invalid resample in render plan must fail");
-            assert!(bad_res.is_instance_of::<BadRequestError>(py));
+            assert!(bad_res.is_instance_of::<PyValueError>(py));
         }
 
         // Empty/whitespace format -> BadRequestError
@@ -1030,7 +1026,7 @@ fn build_render_plan_validates_format_rescale_colormap_bands_and_nodata() {
             },
         )
         .expect_err("empty format must fail");
-        assert!(empty_fmt.is_instance_of::<BadRequestError>(py));
+        assert!(empty_fmt.is_instance(py, BadRequestError::class(py).unwrap()));
 
         // Empty/whitespace colormap -> BadRequestError
         let empty_cmap = build_render_plan(
@@ -1049,7 +1045,7 @@ fn build_render_plan_validates_format_rescale_colormap_bands_and_nodata() {
             },
         )
         .expect_err("empty colormap must fail");
-        assert!(empty_cmap.is_instance_of::<BadRequestError>(py));
+        assert!(empty_cmap.is_instance(py, BadRequestError::class(py).unwrap()));
 
         // WebP preserves DEFAULT_WEBP_QUALITY (85.0) and unsupported raw/pbf formats fail.
         assert!(matches!(
@@ -1059,7 +1055,7 @@ fn build_render_plan_validates_format_rescale_colormap_bands_and_nodata() {
         for rejected in ["pbf", "raw_f32", "raw_f64", "npy_f64", "raw_rgba"] {
             let err = parse_output_format(rejected).expect_err("must reject unsupported format");
             assert!(
-                err.is_instance_of::<BadRequestError>(py),
+                err.is_instance(py, BadRequestError::class(py).unwrap()),
                 "format={rejected}"
             );
         }
@@ -1081,17 +1077,17 @@ fn tile_geobox_for_validates_tms_coords_and_tile_size() {
         // Unknown TMS -> BadRequestError
         let bad_tms =
             tile_geobox_for("NoSuchTileMatrixSet", 0, 0, 0, Some(256)).expect_err("unknown TMS");
-        assert!(bad_tms.is_instance_of::<BadRequestError>(py));
+        assert!(bad_tms.is_instance(py, BadRequestError::class(py).unwrap()));
 
         // Out-of-range tile coord at z=0 -> BadRequestError
         let bad_coord =
             tile_geobox_for("WebMercatorQuad", 0, 1, 0, Some(256)).expect_err("bad tile coord");
-        assert!(bad_coord.is_instance_of::<BadRequestError>(py));
+        assert!(bad_coord.is_instance(py, BadRequestError::class(py).unwrap()));
 
         // Zero tile_size -> BadRequestError
         let bad_size =
             tile_geobox_for("WebMercatorQuad", 0, 0, 0, Some(0)).expect_err("zero tile_size");
-        assert!(bad_size.is_instance_of::<BadRequestError>(py));
+        assert!(bad_size.is_instance(py, BadRequestError::class(py).unwrap()));
     });
 }
 
@@ -1129,7 +1125,7 @@ fn mosaic_reader_rejects_unknown_pixel_selection() {
         )
         .err()
         .expect("unknown pixel_selection must fail");
-        assert!(err.is_instance_of::<BadRequestError>(py));
+        assert!(err.is_instance(py, BadRequestError::class(py).unwrap()));
     });
 
     let _ = std::fs::remove_dir_all(&tmp);

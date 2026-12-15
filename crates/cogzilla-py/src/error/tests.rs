@@ -26,9 +26,18 @@ fn exception_hierarchy_and_tiler_error_mapping() {
         assert!(nf.is_instance_of::<CogzillaError>(py));
         assert!(!nf.is_instance_of::<OutOfBoundsError>(py));
 
-        // BadRequest -> BadRequestError (CogzillaError)
+        let cls = BadRequestError::class(py).unwrap();
+        assert!(cls.is_subclass_of::<CogzillaError>().unwrap());
+        assert!(cls.is_subclass_of::<PyValueError>().unwrap());
+        let invalid = crate::readers::parse_resample("bogus").unwrap_err();
+        assert!(invalid.is_instance(py, cls));
+        assert!(invalid.is_instance_of::<PyValueError>(py));
+        assert!(invalid.is_instance_of::<CogzillaError>(py));
+
+        // BadRequest -> BadRequestError (CogzillaError, ValueError)
         let br = tiler_err(TilerError::BadRequest("bad band".to_string()));
-        assert!(br.is_instance_of::<BadRequestError>(py));
+        assert!(br.is_instance(py, cls));
+        assert!(br.is_instance_of::<PyValueError>(py));
         assert!(br.is_instance_of::<CogzillaError>(py));
 
         // NotImplemented -> UnsupportedError (CogzillaError)
@@ -74,24 +83,41 @@ fn exception_hierarchy_and_tiler_error_mapping() {
         assert!(io_limit.is_instance_of::<LimitError>(py));
 
         let io_uri = io_err(EngineIoError::InvalidUri("bad://uri".to_string()));
-        assert!(io_uri.is_instance_of::<BadRequestError>(py));
+        assert!(io_uri.is_instance(py, BadRequestError::class(py).unwrap()));
 
         let io_trans = io_err(EngineIoError::Transport("connection reset".to_string()));
         assert!(io_trans.is_instance_of::<IoError>(py));
         assert!(io_trans.is_instance_of::<CogzillaError>(py));
 
-        // ZarrError mapping: OOB NotFound -> OutOfBoundsError, missing key -> NotFoundError
-        let zarr_oob = tiler_err(TilerError::Zarr(ZarrError::NotFound {
-            key: "point (90, 45) outside Zarr dataset bounds".to_string(),
-        }));
-        assert!(zarr_oob.is_instance_of::<OutOfBoundsError>(py));
-        assert!(zarr_oob.is_instance_of::<CogzillaError>(py));
+        for key in [
+            "point (90, 45) outside Zarr dataset bounds",
+            "tile WebMercatorQuad/2/3/0 outside Zarr dataset bounds",
+            "requested bbox/tile lies outside Zarr dataset bounds",
+            "longitude 200 out of range",
+        ] {
+            let err = tiler_err(TilerError::Zarr(ZarrError::NotFound { key: key.into() }));
+            assert!(err.is_instance_of::<OutOfBoundsError>(py));
+        }
 
-        let zarr_nf = tiler_err(TilerError::Zarr(ZarrError::NotFound {
-            key: "missing/chunk/0.0".to_string(),
-        }));
-        assert!(zarr_nf.is_instance_of::<NotFoundError>(py));
-        assert!(!zarr_nf.is_instance_of::<OutOfBoundsError>(py));
+        // Even spatial-looking store keys name missing assets.
+        for key in [
+            "/data/outside/zarr.json",
+            "out of bounds/.zarray",
+            "index OUT OF RANGE for time",
+            "missing/chunk/0.0",
+            "s3://bucket/point (90, 45) outside Zarr dataset bounds",
+            "outside_temperature",
+        ] {
+            let plain = tiler_err(TilerError::NotFound(key.into()));
+            assert!(plain.is_instance_of::<NotFoundError>(py));
+            let err = tiler_err(TilerError::Shared(Arc::new(TilerError::Zarr(
+                ZarrError::NotFound { key: key.into() },
+            ))));
+            assert!(err.is_instance_of::<NotFoundError>(py));
+            assert!(err.is_instance_of::<CogzillaError>(py));
+            assert!(!err.is_instance_of::<OutOfBoundsError>(py));
+            assert!(err.to_string().contains(key));
+        }
     });
 }
 
@@ -124,7 +150,7 @@ fn io_error_all_variants_and_nested_shared_unwrap() {
         let bad_zone = io_err(EngineIoError::InvalidZone(
             "empty zone geometry".to_string(),
         ));
-        assert!(bad_zone.is_instance_of::<BadRequestError>(py));
+        assert!(bad_zone.is_instance(py, BadRequestError::class(py).unwrap()));
         assert!(bad_zone.is_instance_of::<CogzillaError>(py));
 
         // Unsupported -> UnsupportedError
@@ -215,7 +241,7 @@ fn zarr_error_all_variants_mapping() {
             assert!(py_err.is_instance_of::<CogzillaError>(py));
         }
 
-        // OutOfBounds, SelOutOfRange, and OOB-phrased NotFound -> OutOfBoundsError
+        // OutOfBounds and SelOutOfRange -> OutOfBoundsError
         for err in [
             ZarrError::OutOfBounds {
                 detail: "bbox outside array".to_string(),
@@ -225,9 +251,6 @@ fn zarr_error_all_variants_mapping() {
                 requested: "2099-01-01".to_string(),
                 min: "2020-01-01".to_string(),
                 max: "2024-01-01".to_string(),
-            },
-            ZarrError::NotFound {
-                key: "index OUT OF RANGE for time".to_string(),
             },
         ] {
             let py_err = tiler_err(TilerError::Zarr(err));
@@ -266,7 +289,7 @@ fn zarr_error_all_variants_mapping() {
             },
         ] {
             let py_err = tiler_err(TilerError::Zarr(err));
-            assert!(py_err.is_instance_of::<BadRequestError>(py));
+            assert!(py_err.is_instance(py, BadRequestError::class(py).unwrap()));
         }
 
         // Unsupported* -> UnsupportedError
@@ -343,7 +366,7 @@ fn zarr_error_all_variants_mapping() {
             let py_err = tiler_err(TilerError::Zarr(err));
             assert!(py_err.is_instance_of::<CogzillaError>(py));
             assert!(!py_err.is_instance_of::<IoError>(py));
-            assert!(!py_err.is_instance_of::<BadRequestError>(py));
+            assert!(!py_err.is_instance(py, BadRequestError::class(py).unwrap()));
             assert!(!py_err.is_instance_of::<NotFoundError>(py));
             assert!(!py_err.is_instance_of::<UnsupportedError>(py));
             assert!(!py_err.is_instance_of::<LimitError>(py));
@@ -361,7 +384,7 @@ fn tiler_error_kind_aligns_with_python_exception_mapping() {
     Python::attach(|py| {
         // (TilerError, expected ErrorKind, expected Python exception checker)
         type Checker = fn(Python<'_>, &PyErr) -> bool;
-        let is_bad_req: Checker = |py, e| e.is_instance_of::<BadRequestError>(py);
+        let is_bad_req: Checker = |py, e| e.is_instance(py, BadRequestError::class(py).unwrap());
         let is_not_found: Checker = |py, e| e.is_instance_of::<NotFoundError>(py);
         let is_oob: Checker = |py, e| e.is_instance_of::<OutOfBoundsError>(py);
         let is_unsup: Checker = |py, e| e.is_instance_of::<UnsupportedError>(py);
@@ -370,7 +393,7 @@ fn tiler_error_kind_aligns_with_python_exception_mapping() {
         let is_io: Checker = |py, e| e.is_instance_of::<IoError>(py);
         let is_base_only: Checker = |py, e| {
             e.is_instance_of::<CogzillaError>(py)
-                && !e.is_instance_of::<BadRequestError>(py)
+                && !e.is_instance(py, BadRequestError::class(py).unwrap())
                 && !e.is_instance_of::<NotFoundError>(py)
                 && !e.is_instance_of::<OutOfBoundsError>(py)
                 && !e.is_instance_of::<UnsupportedError>(py)
@@ -490,6 +513,14 @@ fn tiler_error_kind_aligns_with_python_exception_mapping() {
                 is_limit,
             ),
             (
+                "Zarr::NotFound",
+                TilerError::Zarr(ZarrError::NotFound {
+                    key: "/data/outside/zarr.json".into(),
+                }),
+                ErrorKind::NotFound,
+                is_not_found,
+            ),
+            (
                 "Zarr::OutOfBounds",
                 TilerError::Zarr(ZarrError::OutOfBounds {
                     detail: "outside".into(),
@@ -567,7 +598,7 @@ fn tms_and_catalog_error_mapping() {
             },
         ] {
             let py_err = tms_err(err);
-            assert!(py_err.is_instance_of::<BadRequestError>(py));
+            assert!(py_err.is_instance(py, BadRequestError::class(py).unwrap()));
             assert!(py_err.is_instance_of::<CogzillaError>(py));
         }
 
@@ -581,7 +612,7 @@ fn tms_and_catalog_error_mapping() {
             CatalogError::InvalidCql2("bad cql2".into()),
         ] {
             let py_err = catalog_err(err);
-            assert!(py_err.is_instance_of::<BadRequestError>(py));
+            assert!(py_err.is_instance(py, BadRequestError::class(py).unwrap()));
         }
 
         // CatalogError::Io delegates through io_err

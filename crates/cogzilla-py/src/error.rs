@@ -5,7 +5,7 @@
 //! - [`CogzillaError`] (`Exception`)
 //! - [`OutOfBoundsError`] (`CogzillaError`)
 //! - [`NotFoundError`] (`CogzillaError`)
-//! - [`BadRequestError`] (`CogzillaError`)
+//! - [`BadRequestError`] (`CogzillaError`, `ValueError`)
 //! - [`UnsupportedError`] (`CogzillaError`)
 //! - [`IoError`] (`CogzillaError`)
 //! - [`TimeoutError`] (`CogzillaError`)
@@ -14,9 +14,11 @@
 use cogzilla_tiler::{
     CatalogError, ErrorKind, IoError as EngineIoError, TilerError, TmsError, ZarrError,
 };
-use pyo3::PyErr;
 use pyo3::create_exception;
-use pyo3::exceptions::PyException;
+use pyo3::exceptions::{PyException, PyValueError};
+use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyDict, PyType};
 
 create_exception!(
     cogzilla,
@@ -39,12 +41,40 @@ create_exception!(
     "Raised when a dataset, asset, variable, or catalog entry cannot be found."
 );
 
-create_exception!(
-    cogzilla,
-    BadRequestError,
-    CogzillaError,
-    "Raised when an invalid argument, CRS, resampling mode, colormap, or filter is supplied."
-);
+/// PyO3 0.30's create_exception! supports only one base. Use Python's
+/// type(name, bases, namespace) and share the class across module and error creation.
+pub struct BadRequestError;
+
+impl BadRequestError {
+    pub fn class<'py>(py: Python<'py>) -> PyResult<&'py Bound<'py, PyType>> {
+        static CLASS: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+        CLASS
+            .get_or_try_init(py, || -> PyResult<Py<PyType>> {
+                let namespace = PyDict::new(py);
+                namespace.set_item("__module__", "cogzilla")?;
+                namespace.set_item(
+                    "__doc__",
+                    "Raised when an invalid request, CRS, colormap, or filter is supplied.",
+                )?;
+                let bases = (
+                    py.get_type::<CogzillaError>(),
+                    py.get_type::<PyValueError>(),
+                );
+                Ok(py
+                    .get_type::<PyType>()
+                    .call1(("BadRequestError", bases, namespace))?
+                    .extract()?)
+            })
+            .map(|cls| cls.bind(py))
+    }
+
+    pub fn new_err(message: impl Into<String>) -> PyErr {
+        Python::attach(|py| match Self::class(py) {
+            Ok(cls) => PyErr::from_type(cls.clone(), (message.into(),)),
+            Err(err) => err,
+        })
+    }
+}
 
 create_exception!(
     cogzilla,
@@ -74,11 +104,60 @@ create_exception!(
     "Raised when a request exceeds a configured size, memory, or response limit."
 );
 
-/// Returns `true` when a `NotFound` message describes a spatial coordinate, tile, or
-/// bounding box falling outside dataset bounds rather than a missing file or asset.
+/// The tiler also forwards missing Zarr paths as plain NotFound messages. Only
+/// interpret bounds phrases in diagnostics with a spatial subject.
 fn is_out_of_bounds_message(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
-    lower.contains("outside") || lower.contains("out of bounds") || lower.contains("out of range")
+    let Some((subject, detail)) = lower.split_once(' ') else {
+        return false;
+    };
+    matches!(
+        subject,
+        "point"
+            | "tile"
+            | "bbox"
+            | "zoom"
+            | "longitude"
+            | "latitude"
+            | "observer"
+            | "profile"
+            | "query"
+            | "request"
+            | "requested"
+            | "bounds"
+    ) && (detail
+        .split_ascii_whitespace()
+        .any(|word| word == "outside")
+        || detail.contains("out of bounds")
+        || detail.contains("out of range"))
+}
+
+/// The Zarr point and tile readers still encode these diagnostics in the key
+/// field. Match their complete forms so a directory name can never trigger them.
+fn is_zarr_bounds_diagnostic(key: &str) -> bool {
+    if let Some(lon) = key
+        .strip_prefix("longitude ")
+        .and_then(|s| s.strip_suffix(" out of range"))
+    {
+        return lon.parse::<f64>().is_ok();
+    }
+    let Some(subject) = key.strip_suffix(" outside Zarr dataset bounds") else {
+        return false;
+    };
+    if let Some(tile) = subject.strip_prefix("tile ") {
+        let mut parts = tile.split('/');
+        return parts.next().is_some_and(|tms| !tms.is_empty())
+            && parts.next().is_some_and(|z| z.parse::<u8>().is_ok())
+            && parts.next().is_some_and(|x| x.parse::<u32>().is_ok())
+            && parts.next().is_some_and(|y| y.parse::<u32>().is_ok())
+            && parts.next().is_none();
+    }
+    subject == "requested bbox/tile lies"
+        || subject
+            .strip_prefix("point (")
+            .and_then(|s| s.strip_suffix(')'))
+            .and_then(|s| s.split_once(", "))
+            .is_some_and(|(x, y)| x.parse::<f64>().is_ok() && y.parse::<f64>().is_ok())
 }
 
 fn kind_to_py_err(kind: ErrorKind, msg: String, fallback_is_io: bool) -> PyErr {
@@ -126,7 +205,7 @@ fn tiler_err_ref(err: &TilerError) -> PyErr {
 
 fn zarr_err_ref(err: &ZarrError) -> PyErr {
     match err {
-        ZarrError::NotFound { key } if is_out_of_bounds_message(key) => {
+        ZarrError::NotFound { key } if is_zarr_bounds_diagnostic(key) => {
             OutOfBoundsError::new_err(err.to_string())
         }
         ZarrError::NotAZarrStore { .. } | ZarrError::IrregularGrid { .. } => {

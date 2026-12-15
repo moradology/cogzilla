@@ -26,10 +26,11 @@ export interface DemStyle {
   contourMaxz?: number; nodataHeight?: number;
 }
 export type Style = BandStyle | RgbStyle | ExpressionStyle | DemStyle;
-export interface CogOptions {
+export interface OpenOptions { signal?: AbortSignal }
+export interface CogOptions extends OpenOptions {
   style?: Style; tms?: string; reproject?: string; nodata?: number | string; unscale?: boolean; colorFormula?: string;
 }
-export interface RenderOptions extends CogOptions { signal?: AbortSignal }
+export type RenderOptions = CogOptions;
 export interface MosaicOptions extends CogOptions { pixelSelection?: string }
 export interface RasterMetadata {
   readonly boundsWgs84: Bounds; readonly bounds: Bounds; readonly minzoom: number; readonly maxzoom: number;
@@ -44,7 +45,7 @@ export type BandStackHandle = CogHandle;
 export type MosaicHandle = CogHandle;
 export type ZarrSelector = { by: 'index'; index: number } | { by: 'label'; label: string } |
   { by: 'nearest'; label: string } | { by: 'latest' } | { by: 'first' };
-export interface ZarrOptions { variable: string; select?: Readonly<Record<string, ZarrSelector>> }
+export interface ZarrOptions extends OpenOptions { variable: string; select?: Readonly<Record<string, ZarrSelector>> }
 export interface ZarrMetadata extends RasterMetadata {
   readonly variable: string; readonly time_steps: number; readonly selected_time_idx: number;
   readonly selection: Readonly<Record<string, { readonly index: number; readonly label: string }>>;
@@ -52,32 +53,43 @@ export interface ZarrMetadata extends RasterMetadata {
 export interface ZarrHandle {
   readonly metadata: ZarrMetadata;
   renderTile(tile: Tile, options?: Omit<RenderOptions, 'style' | 'colorFormula'> & { style?: BandStyle & { band: 1 } }): Promise<ArrayBuffer>;
-  refresh(): Promise<ZarrHandle>;
+  refresh(options?: OpenOptions): Promise<ZarrHandle>;
 }
 
-type RenderBinding = (id: number, url: string, z: number, x: number, y: number, handle: number) => Promise<Uint8Array>;
-export interface WasmBindings {
+type RenderBinding<T> = (id: number, url: string, z: number, x: number, y: number, options: T) => Promise<Uint8Array>;
+interface SessionBindings {
   default?(options?: { module_or_path: WebAssembly.Module | BufferSource | string | URL }): Promise<unknown>;
   createSessionBindings?(): WasmBindings;
-  set_fetch(fetchFn: typeof fetch): void;
-  set_block_cache_bytes(bytes: number): void;
+  set_fetch(fetchFn?: typeof fetch | null): void;
+  set_block_cache_bytes(bytes: number): number;
   set_compressed_range_cache_bytes(bytes: number): void;
   set_zarr_latest_ttl_ms(ms: number): void;
   register_local_cog(uri: string, bytes: Uint8Array): void;
   register_local_file(uri: string, blob: Blob): void;
   unregister_local(uri: string): void;
-  open_cog(url: string): Promise<Omit<CogMetadata, 'boundsWgs84'>>;
-  open_zarr(url: string, variable: string, selectors: string, reload?: boolean): Promise<Omit<ZarrMetadata, 'boundsWgs84'>>;
-  compile_render_options?(json: string): number;
-  compile_zarr_options?(json: string): number;
-  drop_render_options(handle: number): void;
-  drop_zarr_options(handle: number): void;
-  render_tile_with_handle_cancelable?: RenderBinding;
-  render_zarr_tile_with_handle_cancelable?: RenderBinding;
-  render_tile_cancelable?(id: number, url: string, z: number, x: number, y: number, options: number | string): Promise<Uint8Array>;
-  render_zarr_tile_cancelable?(id: number, url: string, z: number, x: number, y: number, options: number | string): Promise<Uint8Array>;
-  cancel_render(id: number): void;
+  open_cog(url: string, requestId?: number): Promise<Omit<CogMetadata, 'boundsWgs84'>>;
+  open_zarr(url: string, variable: string, selectors: string, reload?: boolean, requestId?: number): Promise<Omit<ZarrMetadata, 'boundsWgs84'>>;
+  current_request_id?(): number | undefined;
+  cancel_render(id: number): boolean;
 }
+// Each format needs either the compiled-handle API or a direct JSON renderer.
+type CogBindings = {
+  compile_render_options(json: string): number;
+  drop_render_options(handle: number): void;
+  render_tile_with_handle_cancelable: RenderBinding<number>;
+} | {
+  compile_render_options?: never;
+  render_tile_cancelable: RenderBinding<string>;
+};
+type ZarrBindings = {
+  compile_zarr_options(json: string): number;
+  drop_zarr_options(handle: number): void;
+  render_zarr_tile_with_handle_cancelable: RenderBinding<number>;
+} | {
+  compile_zarr_options?: never;
+  render_zarr_tile_cancelable: RenderBinding<string>;
+};
+export type WasmBindings = SessionBindings & CogBindings & ZarrBindings;
 export interface RendererOptions {
   wasmUrl?: string | URL; module?: WebAssembly.Module | BufferSource; wasmModule?: WasmBindings;
   fetch?: typeof fetch; blockCacheBytes?: number; compressedRangeCacheBytes?: number; zarrLatestTtlMs?: number;

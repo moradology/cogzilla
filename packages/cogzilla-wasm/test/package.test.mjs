@@ -242,6 +242,12 @@ test('injected direct cancelable bindings receive serialized options and abort p
   let request;
   delete w.compile_render_options;
   delete w.render_tile_with_handle_cancelable;
+  delete w.compile_zarr_options;
+  delete w.render_zarr_tile_with_handle_cancelable;
+  w.render_zarr_tile_cancelable = async (id, url, z, x, y, json) => {
+    assert.deepEqual(JSON.parse(json), { variable: 't', sel: [] });
+    return Uint8Array.of(42);
+  };
   w.render_tile_cancelable = (id, url, z, x, y, json) => {
     request = { id, url, z, x, y, options: JSON.parse(json) };
     return pending.promise;
@@ -256,6 +262,8 @@ test('injected direct cancelable bindings receive serialized options and abort p
     await failed;
     assert.deepEqual(w.canceled, [request.id]);
     assert.deepEqual(request.options, { algorithm: 'slope', z_factor: 2 });
+    const view = await renderer.openZarr('/z', { variable: 't' });
+    assert.deepEqual(new Uint8Array(await view.renderTile(tile)), Uint8Array.of(42));
   } finally {
     pending.resolve(Uint8Array.of(1));
     renderer.dispose();
@@ -401,4 +409,222 @@ test('aborting one style preserves the gated COG payload for a sibling style', a
     assert.deepEqual([...new Uint8Array(await sibling, 0, 8)], [137,80,78,71,13,10,26,10]);
     assert.equal(store.payloads(), 1);
   } finally { store.release(); renderer.dispose(); }
+});
+
+test('SharedFetchPool inherits an aborted Request signal unless explicitly cleared or replaced', async () => {
+  const req = new Request('https://example.test/file', { signal: AbortSignal.abort() });
+  const pool = new SharedFetchPool({ baseFetch: async (input, init) => {
+    assert.equal(new Request(input, init).signal.aborted, false);
+    return new Response('ok');
+  } });
+  await assert.rejects(pool.fetch(req), { name: 'AbortError' });
+  assert.equal(await (await pool.fetch(req, { signal: null })).text(), 'ok');
+  await assert.rejects(pool.fetch(req, { signal: undefined }), { name: 'AbortError' });
+  assert.equal(await (await pool.fetch(req, { signal: new AbortController().signal })).text(), 'ok');
+  assert.equal(pool.stats().originDispatches, 1);
+});
+
+test('binding errors preserve code, message, cause and stack while aborts pass through', async () => {
+  const w = mock(), r = await createRenderer({ wasmModule: w });
+  const cog = await r.openCog('url');
+  const view = await r.openZarr('/z', { variable: 't' });
+  const cause = Error('bad data');
+  const native = Object.assign(Error('native failure', { cause }), { code: 'IO_ERROR' });
+  const stack = native.stack;
+  const failed = async call => assert.rejects(call, e => {
+    assert.ok(e instanceof CogzillaError);
+    assert.equal(e.code, native.code);
+    assert.equal(e.message, native.message);
+    assert.equal(e.cause, cause);
+    assert.equal(e.stack, stack);
+    return true;
+  });
+  w.open_cog = w.open_zarr = async () => { throw native; };
+  await failed(r.openCog(new Uint8Array(1)));
+  assert.equal(w.locals.size, 0);
+  await failed(r.openZarr('/z', { variable: 't' }));
+  await failed(view.refresh());
+  w.render_tile_with_handle_cancelable = async () => { throw native; };
+  await failed(cog.renderTile(tile));
+  await failed(view.renderTile(tile));
+  w.compile_render_options = () => { throw native; };
+  await failed(cog.renderTile(tile, { unscale: true }));
+  await failed(view.renderTile(tile, { unscale: true }));
+  const abort = Object.assign(Error('native abort'), { name: 'AbortError', code: 'ABORTED' });
+  w.open_cog = async () => { throw abort; };
+  await assert.rejects(r.openCog('url'), e => e === abort && !(e instanceof CogzillaError));
+  r.dispose();
+});
+
+test('metadata signals are per call, checked before work, and removed after settlement', async () => {
+  const { getEventListeners } = await import('node:events');
+  const w = mock(), r = await createRenderer({ wasmModule: w });
+  const ac = new AbortController(), signal = ac.signal;
+  const options = { variable: 't', select: { time: { by: 'latest' } } };
+  const view = await r.openZarr('/z', { ...options, signal });
+  const cog = await r.openCog('url', { signal });
+  assert.equal(getEventListeners(signal, 'abort').length, 0);
+  ac.abort();
+  await cog.renderTile(tile);
+  await view.refresh();
+  assert.deepEqual(w.canceled, []);
+  const abort = { name: 'AbortError', code: 'ABORTED' };
+  const pending = Promise.withResolvers(), ids = [];
+  w.open_cog = w.open_zarr = (...args) => { ids.push(args.at(-1)); return pending.promise; };
+  for (const start of [
+    signal => r.openCog(new Uint8Array(1), { signal }),
+    signal => r.openZarr('/z', { ...options, signal }),
+    signal => view.refresh({ signal }),
+  ]) {
+    const before = ids.length;
+    await assert.rejects(start(signal), abort);
+    await assert.rejects(start({}), { code: 'BAD_REQUEST' });
+    assert.equal(ids.length, before);
+    assert.equal(w.locals.size, 0);
+    const controller = new AbortController();
+    const canceled = assert.rejects(start(controller.signal), abort);
+    assert.ok(Number.isInteger(ids[before]));
+    controller.abort();
+    await canceled;
+    assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+    assert.equal(w.locals.size, 0);
+    assert.deepEqual(w.canceled, ids);
+  }
+  const disposed = assert.rejects(r.openCog(new Blob([])), abort);
+  r.dispose();
+  await disposed;
+  assert.equal(w.locals.size, 0);
+  assert.deepEqual(w.canceled, ids);
+  pending.reject(Error('late native failure'));
+});
+
+test('MapLibre teardown disposes local COGs even when removal throws', async () => {
+  const { addCogLayer } = await import('../examples/maplibre-protocol.js');
+  for (const step of ['removeLayer', 'removeSource', 'removeProtocol']) {
+    const w = mock(), failure = Error(step);
+    const map = { addLayer() {}, addSource() {}, addProtocol() {}, getLayer: () => true,
+      getSource: () => true, removeLayer() {}, removeSource() {}, removeProtocol() {},
+      [step]() { throw failure; } };
+    const remove = await addCogLayer(map, map, new Uint8Array(1), { wasmModule: w });
+    assert.equal(w.locals.size, 1);
+    assert.throws(remove, failure);
+    assert.equal(w.locals.size, 0);
+  }
+});
+
+test('real WASM failures use CogzillaError for metadata, option compilation and rendering', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { geotiff } = await import('./fixtures.mjs');
+  const module = await readFile(new URL('../pkg/cogzilla_wasm_bg.wasm', import.meta.url));
+  const r = await createRenderer({ module });
+  const native = error => {
+    assert.ok(error instanceof CogzillaError);
+    assert.ok(error.cause instanceof Error);
+    assert.equal(error.stack, error.cause.stack);
+    assert.equal(error.message, error.cause.message);
+    assert.ok(error.code && error.code === error.cause.code);
+    return true;
+  };
+  try {
+    await assert.rejects(r.openCog(Uint8Array.of(0)), native);
+    await assert.rejects(r.openZarr('/z', { variable: 'invalid/' }), native);
+    const cog = await r.openCog(geotiff(16, 42));
+    await assert.rejects(cog.renderTile(tile, { reproject: 'invalid' }), native);
+    await assert.rejects(cog.renderTile(tile, { style: { kind: 'band', band: 99 } }), native);
+  } finally { r.dispose(); }
+});
+
+test('real WASM metadata cancellation detaches only its own fetches and allows retry', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { fixtureStore } = await import('./fixtures.mjs');
+  const module = await WebAssembly.compile(await readFile(new URL('../pkg/cogzilla_wasm_bg.wasm', import.meta.url)));
+  const base = 'https://fixtures.test';
+  const opts = { variable: 'temperature_2m', select: { init_time: { by: 'latest' } } };
+  for (const op of ['cog', 'zarr', 'refresh', 'shared']) {
+    const store = fixtureStore(), started = Promise.withResolvers(), gate = Promise.withResolvers();
+    let block = false, transfers = 0;
+    const renderer = await createRenderer({ module, fetch: async (input, init) => {
+      if (block) {
+        ++transfers;
+        started.resolve(init.signal);
+        await gate.promise;
+      }
+      return store.fetch(input, init);
+    } });
+    try {
+      const view = op === 'refresh' && await renderer.openZarr(base + '/forecast', opts);
+      if (view) store.append();
+      const start = signal => {
+        if (view) return view.refresh({ signal });
+        if (op === 'zarr') return renderer.openZarr(base + '/forecast', { ...opts, signal });
+        return renderer.openCog(base + '/first', { signal });
+      };
+      const ac = new AbortController();
+      block = true;
+      const canceled = assert.rejects(start(ac.signal), { name: 'AbortError', code: 'ABORTED' });
+      const sibling = op === 'shared' && start();
+      const origin = await started.promise;
+      ac.abort();
+      await canceled;
+      assert.equal(origin.aborted, !sibling, op);
+      block = false;
+      gate.resolve();
+      const fresh = await (sibling || start());
+      if (sibling) assert.equal(transfers, 1);
+      if (op === 'cog' || sibling) assert.equal(fresh.metadata.width, 16);
+      else assert.equal(fresh.metadata.selection.init_time.index, view ? 2 : 1);
+    } finally { gate.resolve(); renderer.dispose(); }
+  }
+});
+
+test('real WASM honors explicit Zarr reloads under a long TTL for pinned and latest selectors', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { fixtureStore } = await import('./fixtures.mjs');
+  const store = fixtureStore();
+  const module = await readFile(new URL('../pkg/cogzilla_wasm_bg.wasm', import.meta.url));
+  const r = await createRenderer({ module, fetch: store.fetch, zarrLatestTtlMs: 3600000 });
+  const open = by => r.openZarr('https://fixtures.test/forecast',
+    { variable: 'temperature_2m', select: { init_time: { by } } });
+  try {
+    const first = await open('first'), latest = await open('latest');
+    store.append();
+    assert.equal((await open('latest')).metadata.time_steps, 2);
+    const refreshed = await first.refresh();
+    assert.equal(refreshed.metadata.time_steps, 3);
+    assert.equal(refreshed.metadata.selection.init_time.index, 0);
+    assert.equal(first.metadata.time_steps, 2);
+    assert.equal((await latest.refresh()).metadata.selection.init_time.index, 2);
+    assert.equal(latest.metadata.selection.init_time.index, 1);
+  } finally { r.dispose(); }
+});
+
+test('packaged bindings return effective budgets and cancel metadata by ID', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { createSessionBindings } = await import('../pkg/cogzilla_wasm.js');
+  const { fixtureStore } = await import('./fixtures.mjs');
+  const w = createSessionBindings();
+  await w.default({ module_or_path: await readFile(new URL('../pkg/cogzilla_wasm_bg.wasm', import.meta.url)) });
+  assert.equal(w.set_block_cache_bytes(1), 1024 * 1024);
+  w.set_fetch(null);
+  w.set_fetch();
+  const store = fixtureStore();
+  w.set_fetch(store.fetch);
+  const url = 'https://fixtures.test';
+  const selectors = '["init_time=latest"]';
+  for (const start of [
+    () => w.open_cog(url + '/first', 7),
+    () => w.open_zarr(url + '/forecast', 'temperature_2m', selectors, true, 7),
+  ]) {
+    const pending = start();
+    assert.equal(w.cancel_render(7), true);
+    assert.equal(w.cancel_render(7), false);
+    await assert.rejects(pending, { name: 'AbortError', code: 'ABORTED' });
+  }
+  assert.equal(store.counts.size, 0);
+  assert.equal((await w.open_cog(url + '/first')).width, 16);
+  const open = (...args) => w.open_zarr(url + '/forecast', 'temperature_2m', selectors, ...args);
+  assert.equal((await open()).time_steps, 2);
+  store.append();
+  assert.equal((await open(false)).time_steps, 2);
+  assert.equal((await open(true)).time_steps, 3);
 });

@@ -12,7 +12,7 @@ use cogzilla_tiler::{Compression, Predictor};
 use numpy::{
     PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray3, PyUntypedArray, PyUntypedArrayMethods,
 };
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyModuleNotFoundError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
@@ -20,6 +20,28 @@ use crate::dlpack::{K_DL_CPU, raster_buffer_to_dlpack};
 use crate::error::tiler_err;
 use crate::ffi_buffer::{raster_band_to_numpy, raster_buffer_to_numpy, raster_mask_to_numpy};
 use crate::geobox::{PyGeoBox, format_geobox_crs};
+
+/// Give an installation hint only for the missing extra itself. Preserve errors raised
+/// while importing one of its dependencies.
+fn import_extra<'py>(py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyModule>> {
+    py.import(name).map_err(|err| {
+        if err.is_instance_of::<PyModuleNotFoundError>(py)
+            && err
+                .value(py)
+                .getattr("name")
+                .is_ok_and(|n| n.eq(name).unwrap_or(false))
+        {
+            let hint = PyModuleNotFoundError::new_err(format!(
+                "Missing optional dependency '{name}'. Install it with pip install cogzilla[{name}]"
+            ));
+            let _ = hint.value(py).setattr("name", name);
+            hint.set_cause(py, Some(err));
+            hint
+        } else {
+            err
+        }
+    })
+}
 
 fn cog_band_indices(band_count: usize) -> Result<Vec<u16>, String> {
     let count = u16::try_from(band_count)
@@ -30,15 +52,26 @@ fn cog_band_indices(band_count: usize) -> Result<Vec<u16>, String> {
 }
 
 /// `(C, H, W)` raster cube returned by Cogzilla readers.
-#[pyclass(name = "RasterArray")]
+#[pyclass(module = "cogzilla", name = "RasterArray")]
 #[derive(Clone)]
 pub struct PyRasterArray {
     pub buf: Arc<RasterBuffer>,
+    custom_crs: Option<Arc<str>>,
 }
 
 impl PyRasterArray {
     pub fn from_buffer(buf: RasterBuffer) -> Self {
-        Self { buf: Arc::new(buf) }
+        Self {
+            buf: Arc::new(buf),
+            custom_crs: None,
+        }
+    }
+
+    pub(crate) fn on_grid(buf: RasterBuffer, grid: &PyGeoBox) -> Self {
+        Self {
+            buf: Arc::new(buf),
+            custom_crs: grid.custom_crs.clone(),
+        }
     }
 
     fn dtype_name(&self) -> &'static str {
@@ -121,8 +154,8 @@ fn copy_chw_vec<T: Copy + numpy::Element>(arr: &PyReadonlyArray3<'_, T>) -> Vec<
 
 #[pymethods]
 impl PyRasterArray {
-    /// Construct a [`PyRasterArray`] by copying a 3D `(C, H, W)` NumPy array (any layout,
-    /// alignment, or byte order; see [`normalize_numpy_input`]) and [`PyGeoBox`].
+    /// Copy a (bands, height, width) NumPy array onto a GeoBox with matching dimensions.
+    /// Accepts strided, unaligned and non-native byte order inputs.
     #[classmethod]
     fn from_numpy(
         _cls: &Bound<'_, pyo3::types::PyType>,
@@ -131,11 +164,11 @@ impl PyRasterArray {
     ) -> PyResult<Self> {
         fn build_from_array<T: numpy::Element>(
             arr: PyReadonlyArray3<'_, T>,
-            gbox: cogzilla_tiler::GeoBox,
+            grid: &PyGeoBox,
             to_planes: impl FnOnce(&PyReadonlyArray3<'_, T>) -> RasterPlanes,
         ) -> PyResult<PyRasterArray> {
             let dims = arr.dims();
-            let (expected_h, expected_w) = (gbox.height as usize, gbox.width as usize);
+            let (expected_h, expected_w) = (grid.inner.height as usize, grid.inner.width as usize);
             if dims[1] != expected_h || dims[2] != expected_w {
                 return Err(PyValueError::new_err(format!(
                     "array spatial shape ({}, {}) does not match GeoBox ({expected_h}, {expected_w})",
@@ -143,9 +176,9 @@ impl PyRasterArray {
                 )));
             }
             let bands = dims[0];
-            Ok(PyRasterArray::from_buffer(
+            Ok(PyRasterArray::on_grid(
                 RasterBuffer::try_new(
-                    gbox,
+                    grid.inner.clone(),
                     RasterStorage::ContiguousChw {
                         bands,
                         data: to_planes(&arr),
@@ -154,17 +187,17 @@ impl PyRasterArray {
                     vec![BandMeta::default(); bands],
                 )
                 .map_err(|e| PyValueError::new_err(e.to_string()))?,
+                grid,
             ))
         }
 
-        let gbox = geobox.inner.clone();
         let Some((data, is_bool)) = normalize_numpy_input(data)? else {
             return Err(PyValueError::new_err(FROM_NUMPY_DTYPE_ERR));
         };
         let data = &data;
 
         if is_bool && let Ok(arr) = data.extract::<PyReadonlyArray3<'_, u8>>() {
-            return build_from_array(arr, gbox, |a| {
+            return build_from_array(arr, geobox, |a| {
                 RasterPlanes::Bool(a.as_array().iter().map(|&b| u8::from(b != 0)).collect())
             });
         }
@@ -172,7 +205,7 @@ impl PyRasterArray {
         macro_rules! try_extract {
             ($ty:ty, $variant:ident) => {
                 if let Ok(arr) = data.extract::<PyReadonlyArray3<'_, $ty>>() {
-                    return build_from_array(arr, gbox, |a| {
+                    return build_from_array(arr, geobox, |a| {
                         RasterPlanes::$variant(copy_chw_vec(a))
                     });
                 }
@@ -190,7 +223,7 @@ impl PyRasterArray {
         try_extract!(f64, F64);
 
         if let Ok(arr) = data.extract::<PyReadonlyArray3<'_, f32>>() {
-            return build_from_array(arr, gbox, |a| {
+            return build_from_array(arr, geobox, |a| {
                 let view = a.as_array();
                 let mut slab = cogzilla_tiler::AlignedF32Slab::new_uninit(view.len());
                 if let Some(slice) = view.as_slice() {
@@ -214,6 +247,38 @@ impl PyRasterArray {
         raster_buffer_to_numpy(py, Arc::clone(&self.buf))
     }
 
+    /// Return the (bands, height, width) NumPy array, casting to dtype if requested.
+    /// copy=True always returns independent storage. copy=False requires a zero-copy view.
+    #[pyo3(signature = (dtype=None, copy=None))]
+    fn __array__(
+        &self,
+        py: Python<'_>,
+        dtype: Option<&Bound<'_, PyAny>>,
+        copy: Option<bool>,
+    ) -> PyResult<Py<PyAny>> {
+        if copy == Some(false) && matches!(self.buf.storage(), RasterStorage::Heterogeneous(_)) {
+            return Err(PyValueError::new_err(
+                "copy=False cannot pack heterogeneous raster bands into a single array",
+            ));
+        }
+        let data = self.data(py)?;
+        if let Some(dtype) = dtype {
+            let target = py.import("numpy")?.call_method1("dtype", (dtype,))?;
+            if !data.bind(py).getattr("dtype")?.eq(&target)? {
+                if copy == Some(false) {
+                    return Err(PyValueError::new_err(
+                        "copy=False cannot convert raster dtype",
+                    ));
+                }
+                return data.call_method1(py, "astype", (target,));
+            }
+        }
+        if copy == Some(true) {
+            return data.call_method0(py, "copy");
+        }
+        Ok(data)
+    }
+
     /// `(H, W)` `uint8` validity mask (`255` valid, `0` nodata; zero-copy when backed by
     /// `AlphaU8`, allocates a filled buffer for `AllValid`).
     #[getter]
@@ -227,32 +292,43 @@ impl PyRasterArray {
         raster_band_to_numpy(py, Arc::clone(&self.buf), index)
     }
 
+    /// Grid on which the raster samples are defined.
     #[getter]
     fn geobox(&self) -> PyGeoBox {
-        PyGeoBox::from_geobox(self.buf.geobox().clone())
+        PyGeoBox {
+            inner: self.buf.geobox().clone(),
+            custom_crs: self.custom_crs.clone(),
+        }
     }
 
+    /// Coordinate reference system of the raster grid.
     #[getter]
     fn crs(&self) -> String {
-        format_geobox_crs(self.buf.geobox())
+        self.custom_crs
+            .as_deref()
+            .map_or_else(|| format_geobox_crs(self.buf.geobox()), str::to_owned)
     }
 
+    /// Affine coefficients (a, b, c, d, e, f) in grid CRS units.
     #[getter]
     fn transform(&self) -> (f64, f64, f64, f64, f64, f64) {
         let t = self.buf.geobox().affine;
         (t.a, t.b, t.c, t.d, t.e, t.f)
     }
 
+    /// Array dimensions (bands, height, width).
     #[getter]
     fn shape(&self) -> (usize, usize, usize) {
         (self.buf.bands(), self.buf.height(), self.buf.width())
     }
 
+    /// NumPy dtype name for the combined data array.
     #[getter]
     fn dtype(&self) -> &'static str {
         self.dtype_name()
     }
 
+    /// Band labels in array order, defaulting to b1, b2, and so on.
     #[getter]
     fn band_names(&self) -> Vec<String> {
         if self.buf.band_meta().is_empty() {
@@ -273,6 +349,7 @@ impl PyRasterArray {
         }
     }
 
+    /// Nodata value of the first band, or None if unspecified.
     #[getter]
     fn nodata(&self) -> Option<f64> {
         self.buf.band_meta().first().and_then(|m| m.nodata)
@@ -370,7 +447,7 @@ impl PyRasterArray {
         py: Python<'_>,
         dtype: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let torch = py.import("torch")?;
+        let torch = import_extra(py, "torch")?;
         let tensor = torch.call_method1("from_dlpack", (slf,))?;
         if let Some(dt) = dtype {
             let kwargs = PyDict::new(py);
@@ -401,7 +478,7 @@ impl PyRasterArray {
     /// coordinate carries each band's sentinel (`NaN` where a band has none).
     #[pyo3(signature = (mask=false))]
     fn to_xarray(&self, py: Python<'_>, mask: bool) -> PyResult<Py<PyAny>> {
-        let xr = py.import("xarray")?;
+        let xr = import_extra(py, "xarray")?;
         let np = py.import("numpy")?;
         let data = self.data(py)?;
         let t = self.buf.geobox().affine;

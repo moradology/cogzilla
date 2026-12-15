@@ -146,8 +146,9 @@ fn zonal_stats_honours_exact_and_resample() {
 }
 
 #[test]
-fn build_stats_options_parses_and_deduplicates_percentiles() {
-    let (default_opts, _) = build_stats_options(None).unwrap();
+fn build_stats_options_canonicalizes_percentiles_and_rejects_unknown_selectors() {
+    let (default_opts, keys) = build_stats_options(None).unwrap();
+    assert!(keys.is_none());
     assert_eq!(
         default_opts.percentiles,
         StatsOptions::default().percentiles
@@ -167,6 +168,27 @@ fn build_stats_options_parses_and_deduplicates_percentiles() {
         keys.unwrap()[..3],
         ["mean", "percentile_5", "percentile_50"]
     );
+
+    Python::initialize();
+    Python::attach(|py| {
+        let invalid = [
+            "meen",
+            "p101",
+            "p-1",
+            "pabc",
+            "percentile_101",
+            "pNaN",
+            "histogram",
+        ];
+        let mut names = requested;
+        names.extend(invalid.map(String::from));
+        let err = build_stats_options(Some(&names)).unwrap_err();
+        assert!(err.is_instance_of::<PyValueError>(py));
+        let msg = err.to_string();
+        for key in invalid.iter().chain(SCALAR_STATS) {
+            assert!(msg.contains(key), "{key} missing from {msg}");
+        }
+    });
 }
 
 #[test]
