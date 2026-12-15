@@ -684,7 +684,10 @@ pub(super) fn temporal_meta(
         endianness: cogzilla_zarr::Endianness::Little,
         fill_value: Some(f64::NAN),
         fill_value_typed: None,
-        codecs: vec![],
+        codecs: vec![cogzilla_zarr::CodecSpec {
+            name: "bytes".into(),
+            configuration: serde_json::json!({ "endian": "little" }),
+        }],
         chunk_key: cogzilla_zarr::ChunkKeyEncoding::Default { separator: '/' },
         dimension_names: Some(vec![
             Some("time".into()),
