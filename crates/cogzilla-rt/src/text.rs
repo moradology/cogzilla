@@ -154,11 +154,14 @@ pub fn python_float(c: f64) -> String {
     }
 }
 
-/// Minimal XML text/attribute escaping (`&`, `<`, `>`, `"`, `'`).
+/// Drop characters outside XML 1.0 Char and escape text/attribute delimiters (`&`, `<`, `>`, `"`, `'`).
 pub fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
+            '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => {
+                continue;
+            }
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),

@@ -87,16 +87,8 @@ pub(crate) fn build_ogc_tilesets_list_doc(entries: impl IntoIterator<Item = Valu
 
 /// Canonical MIME media type for WMTS `<Format>` and `<ResourceURL format="...">`.
 pub fn wmts_media_type(tile_format: &str) -> &'static str {
-    match tile_format.to_ascii_lowercase().as_str() {
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "avif" => "image/avif",
-        "jxl" => "image/jxl",
-        "tif" | "tiff" => "image/tiff; application=geotiff",
-        "npy" => "application/x-binary",
-        "f32" | "bin" | "raw" => "application/octet-stream",
-        _ => "image/png",
-    }
+    super::representation::media_type(&tile_format.to_ascii_lowercase())
+        .unwrap_or(super::representation::PNG.media_type)
 }
 
 /// Specification for a TileJSON 3.0.0 document.

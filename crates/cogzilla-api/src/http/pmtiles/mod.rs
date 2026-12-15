@@ -9,7 +9,7 @@ use cogzilla_tiler::TilerError;
 use cogzilla_tiler::{OutputFormat, wrap_raw_f32_as_npy_with_mask};
 use hyper::StatusCode;
 
-use super::html::append_vary_accept;
+use super::finalize::append_vary_accept;
 use crate::http::array_resolve::{geotiff_stage_options, try_finalize_image_output};
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, ScientificJxlKind};
 use crate::http::query::ParsedQuery;

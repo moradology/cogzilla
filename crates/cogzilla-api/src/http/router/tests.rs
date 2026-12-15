@@ -1005,7 +1005,7 @@ fn finish_unencoded_sets_vary_and_rejects_forbidden_identity() {
     // identity;q=0 with nothing to compress -> caller must answer 406.
     let mut h = hyper::HeaderMap::new();
     assert!(!finish_unencoded(&mut h, false, false));
-    let r = not_acceptable_encoding_resp();
+    let r = not_acceptable_encoding_resp(&h);
     assert_eq!(r.status(), StatusCode::NOT_ACCEPTABLE);
     assert!(r.headers().get(VARY).is_some());
 }
@@ -1062,6 +1062,102 @@ async fn colormap_png_rejects_forbidden_identity() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::NOT_ACCEPTABLE);
-    assert_eq!(resp.headers()[VARY], "Accept-Encoding");
+    assert!(
+        resp.headers()[VARY]
+            .to_str()
+            .unwrap()
+            .split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case("Accept-Encoding"))
+    );
     assert!(resp.headers().contains_key(X_REQUEST_ID));
+}
+
+#[test]
+fn vary_merges_all_lines_and_wildcard_dominates() {
+    let mut h = hyper::HeaderMap::new();
+    h.append(VARY, HeaderValue::from_static("Origin, X-Accept-Encoding"));
+    h.append(VARY, HeaderValue::from_static("Accept, origin"));
+    append_vary_accept_encoding(&mut h);
+    finalize::append_vary_accept(&mut h);
+    assert_eq!(h.get_all(VARY).iter().count(), 1);
+    assert_eq!(
+        h[VARY],
+        "Origin, X-Accept-Encoding, Accept, Accept-Encoding"
+    );
+    h.append(VARY, HeaderValue::from_static("Cookie, *"));
+    append_vary_accept_encoding(&mut h);
+    assert_eq!(h[VARY], "*");
+    assert_eq!(h.get_all(VARY).iter().count(), 1);
+}
+
+#[tokio::test]
+async fn preflight_timing_multiline_accept_and_post_route_encoding() {
+    use crate::http::test_support::send_req;
+    let engine = Arc::new(TileEngine::new(1024 * 1024));
+    let (status, headers, body) = send_req(
+        &engine,
+        Method::OPTIONS,
+        "/cog/info",
+        &[("accept-encoding", "identity;q=0")],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(body.is_empty() && !headers.contains_key(CONTENT_TYPE));
+    assert_eq!(headers["access-control-max-age"], "86400");
+    assert!(
+        headers["access-control-allow-headers"]
+            .to_str()
+            .unwrap()
+            .split(',')
+            .any(|t| t.trim() == "Accept")
+    );
+    for (path, accept, expected) in [
+        ("/colorMaps", "text/html", "text/html"),
+        ("/colorMaps/viridis", "image/png", "image/png"),
+        ("/", "application/json", "application/json"),
+    ] {
+        let (status, h, _) = send_req(
+            &engine,
+            Method::GET,
+            path,
+            &[("accept", "text/plain"), ("accept", accept)],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            h[CONTENT_TYPE].to_str().unwrap().starts_with(expected),
+            "{path} {h:?}"
+        );
+    }
+    for (uri, expected) in [
+        ("/no-such-route", StatusCode::NOT_FOUND),
+        ("/colorMaps", StatusCode::NOT_ACCEPTABLE),
+        ("/colorMaps/viridis?format=png", StatusCode::NOT_ACCEPTABLE),
+        ("/colorMaps/viridis?format=jpeg", StatusCode::NOT_ACCEPTABLE),
+        ("/colorMaps/viridis?format=webp", StatusCode::NOT_ACCEPTABLE),
+    ] {
+        let (status, h, _) = send_req(
+            &engine,
+            Method::GET,
+            uri,
+            &[("accept-encoding", "identity;q=0")],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(status, expected, "{uri}");
+        assert!(h.contains_key("server-timing") && h.contains_key("x-request-id"));
+        assert_eq!(h["timing-allow-origin"], "*");
+    }
+    let (status, h, _) = send_req(
+        &engine,
+        Method::GET,
+        "/healthz",
+        &[("accept-encoding", "gzip, identity;q=0")],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(h[CONTENT_ENCODING], "gzip");
 }

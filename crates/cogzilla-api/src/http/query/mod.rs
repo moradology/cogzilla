@@ -108,16 +108,6 @@ pub(super) fn apply_zarr_param(zp: &mut ZarrParams, k: &str, v: &str) {
         "snapshot" => zp.snapshot = Some(percent_decode(v)),
         "branch" => zp.branch = Some(percent_decode(v)),
         "tag" => zp.tag = Some(percent_decode(v)),
-        "decode_times" => {
-            if let Some(b) = parse_bool_encoded(v) {
-                zp.decode_times = b;
-            }
-        }
-        "show_times" => {
-            if let Some(b) = parse_bool_encoded(v) {
-                zp.show_times = b;
-            }
-        }
         "temporal_op" => {
             if let Some(s) = decode_non_empty(v) {
                 zp.temporal_op = Some(s);
