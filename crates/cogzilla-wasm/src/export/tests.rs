@@ -424,3 +424,32 @@ fn retype_preserves_mask_and_exact_band_bytes() {
         assert_eq!(data.as_raw_bytes(), expected.as_raw_bytes());
     }
 }
+
+#[tokio::test]
+async fn plain_crop_rejects_invalid_explicit_bands_before_block_reads() {
+    let engine = WasmEngine::default();
+    let url = "local://band_selection.tif";
+    engine.register_local_cog(url.into(), make_test_u16_cog(32, 32, None));
+    for bands in [
+        vec![],
+        vec![0],
+        vec![1, 0],
+        vec![1; 16],
+        vec![1; 15],
+        vec![1],
+    ] {
+        let req: CogExportRequest = serde_json::from_value(serde_json::json!({
+            "bidx": bands, "width": 32, "height": 32
+        }))
+        .unwrap();
+        let result = engine.export_cog(url, &req).await;
+        if bands.is_empty() || bands.contains(&0) || bands.len() > 15 {
+            let err = result.unwrap_err();
+            assert_eq!(err.code, WasmError::BAD_REQUEST);
+            assert!(err.message.contains("bidx"));
+            assert_eq!(engine.ctx.cache_stats().block_cache_misses, 0);
+        } else {
+            assert!(result.is_ok(), "{bands:?}: {result:?}");
+        }
+    }
+}

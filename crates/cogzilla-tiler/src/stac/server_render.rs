@@ -104,7 +104,7 @@ pub fn preview_scaled_dims(
     let (w, h) = crate::plan::dims::max_size_dims(
         full_w,
         full_h,
-        if max_size == 0 { 4096 } else { max_size },
+        crate::MaxSize::from_raw(max_size).capped(4096),
     );
     crate::stac::server_helpers::resolve_query_dims(w, h, req_w, req_h)
 }

@@ -47,11 +47,25 @@ pub(super) fn build_tile_geobox(
     tile_size: u32,
     buffer: f32,
 ) -> Result<TileGridPlan, TilerError> {
+    let margin = cogzilla_tiler::HalfPixels::from_f64(buffer.into())
+        .map_err(|msg| TilerError::BadRequest(msg.into()))?;
+    build_tile_geobox_with_margin(tms_def, tms_name, z, x, y, tile_size, margin)
+}
+
+pub(super) fn build_tile_geobox_with_margin(
+    tms_def: &cogzilla_tiler::TmsDef,
+    tms_name: &str,
+    z: u8,
+    x: u32,
+    y: u32,
+    tile_size: u32,
+    margin: cogzilla_tiler::HalfPixels,
+) -> Result<TileGridPlan, TilerError> {
     let oob = || TilerError::NotFound(format!("Tile {z}/{x}/{y} is outside {tms_name} matrix"));
-    if buffer.fract() == 0.0 {
+    if margin.units().is_multiple_of(2) {
         let geobox = cogzilla_tiler::GeoBox::from_tms_tile(tms_def, z, x, y, Some(tile_size))
             .map_err(|_| oob())?;
-        let buffer_px = buffer as u32;
+        let buffer_px = u32::from(margin.units()) / 2;
         let (out_dim, out_bbox) = if buffer_px == 0 {
             (tile_size, geobox.bounds())
         } else {
@@ -66,9 +80,11 @@ pub(super) fn build_tile_geobox(
         })
     } else {
         let out_bbox = tms_def
-            .tile_bounds(z, x, y, buffer, tile_size)
+            .tile_bounds(z, x, y, margin.pixels(), tile_size)
             .ok_or_else(oob)?;
-        let out_dim = (tile_size as f32 + 2.0 * buffer).round() as u32;
+        let out_dim = tile_size
+            .checked_add(u32::from(margin.units()))
+            .ok_or_else(oob)?;
         let geobox =
             cogzilla_tiler::GeoBox::from_bbox(out_bbox, tms_def.crs_model()?, out_dim, out_dim)?
                 .try_with_epsg(tms_def.epsg)?;

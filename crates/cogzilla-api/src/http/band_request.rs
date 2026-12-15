@@ -14,6 +14,35 @@ use cogzilla_tiler::style::resolve as core_style;
 pub(super) use cogzilla_tiler::array_type::default_rescale_for_dtype;
 pub(super) use core_dims::{apply_unscale_cogs, aspect_preserving_dims};
 
+pub(super) fn dem_params(pq: &ParsedQuery) -> cogzilla_tiler::DemParams {
+    cogzilla_tiler::algorithms::DemParams {
+        azimuth: pq.azimuth,
+        azimuth_param: pq.azimuth_param,
+        altitude: pq.altitude,
+        z_factor: pq.z_factor,
+        blend_intensity: pq.blend_intensity,
+        multidirectional: pq.multidirectional,
+        cast_shadows: pq.cast_shadows,
+        ambient_svf: pq.ambient_svf,
+        shadow_radius: pq.shadow_radius,
+        penumbra_deg: pq.penumbra_deg,
+        curvature_kind: pq.curvature_kind,
+        dem_normalize: pq.dem_normalize,
+        radius: pq.radius,
+        tpi_radius_m: pq.tpi_radius_m,
+        directions: pq.directions,
+        openness_kind: pq.openness_kind,
+        minz_opt: pq.minz_opt,
+        maxz_opt: pq.maxz_opt,
+        contour_increment: pq.contour_increment,
+        contour_thickness: pq.contour_thickness,
+        contour_minz: pq.contour_minz,
+        contour_maxz: pq.contour_maxz,
+        nodata_height: pq.nodata_height,
+        terrain_rgb: pq.terrain_rgb,
+    }
+}
+
 pub(super) fn to_style_inputs(pq: &ParsedQuery) -> core_style::StyleInputs<'_> {
     core_style::StyleInputs {
         bidx: &pq.bidx,
@@ -39,31 +68,7 @@ pub(super) fn to_style_inputs(pq: &ParsedQuery) -> core_style::StyleInputs<'_> {
             .numeric_rescale_pairs()
             .map_err(std::borrow::Cow::Borrowed),
         has_any_rescale: !pq.rescale.is_empty(),
-        dem_params: cogzilla_tiler::algorithms::DemParams {
-            azimuth: pq.azimuth,
-            azimuth_param: pq.azimuth_param,
-            altitude: pq.altitude,
-            z_factor: pq.z_factor,
-            blend_intensity: pq.blend_intensity,
-            multidirectional: pq.multidirectional,
-            cast_shadows: pq.cast_shadows,
-            ambient_svf: pq.ambient_svf,
-            shadow_radius: pq.shadow_radius,
-            penumbra_deg: pq.penumbra_deg,
-            curvature_kind: pq.curvature_kind,
-            dem_normalize: pq.dem_normalize,
-            radius: pq.radius,
-            tpi_radius_m: pq.tpi_radius_m,
-            directions: pq.directions,
-            openness_kind: pq.openness_kind,
-            minz_opt: pq.minz_opt,
-            maxz_opt: pq.maxz_opt,
-            contour_increment: pq.contour_increment,
-            contour_thickness: pq.contour_thickness,
-            contour_minz: pq.contour_minz,
-            contour_maxz: pq.contour_maxz,
-            nodata_height: pq.nodata_height,
-        },
+        dem_params: dem_params(pq),
         speckle_window: pq.speckle_window,
         speckle_looks: pq.speckle_looks,
         speckle_to_db: pq.speckle_to_db,

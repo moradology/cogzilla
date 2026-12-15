@@ -179,3 +179,89 @@ fn tri_roughness_tpi_honor_normalize_and_radius_m_and_terrarium_names_919() {
         .unwrap();
     assert_eq!(terr_names, ["terrarium_r", "terrarium_g", "terrarium_b"]);
 }
+
+#[test]
+fn terrain_planes_match_kernel_bytes_and_preserve_missing_values() {
+    use crate::algorithms::{AlgorithmId, resolve_dem_algorithm};
+    use crate::{DemParams, TerrainRgbSpec};
+    use cogzilla_kernel::{encode_terrain_pixel, terrain_missing_rgba};
+
+    for (name, params, spec, expected) in [
+        ("terrainrgb", "{}", TerrainRgbSpec::DEFAULT, [1, 134, 162]),
+        (
+            "terrainrgb",
+            r#"{"baseval":-5,"interval":0.5}"#,
+            TerrainRgbSpec::new(-5.0, 0.5).unwrap(),
+            [0, 0, 10],
+        ),
+        ("terrarium", "{}", TerrainRgbSpec::DEFAULT, [128, 0, 64]),
+    ] {
+        let band = BandAlgorithm::parse_with_validator(name, Some(params), |name, map| {
+            crate::algorithms::params::check(name, map).map_err(TilerError::BadRequest)
+        })
+        .unwrap()
+        .unwrap();
+        let id = if name == "terrarium" {
+            AlgorithmId::Terrarium
+        } else {
+            AlgorithmId::TerrainRgb
+        };
+        let dem = resolve_dem_algorithm(
+            id,
+            &DemParams {
+                terrain_rgb: spec,
+                nodata_height: Some(0.25),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let heights = [
+            0.25f32,
+            0.75,
+            -0.25,
+            -0.75,
+            -40000.0,
+            32767.0,
+            32767.75,
+            40000.0,
+            f32::NAN,
+        ];
+        let (planes, _) = band
+            .apply(
+                vec![heights.map(f64::from).to_vec()],
+                false,
+                heights.len(),
+                (1.0, 1.0),
+            )
+            .unwrap();
+        assert_eq!(encode_terrain_pixel(dem, 0.25), expected);
+        assert_eq!(terrain_missing_rgba(dem)[..3], expected);
+        assert_eq!(
+            encode_terrain_pixel(dem.without_nodata_height(), 0.25),
+            expected
+        );
+        if id == AlgorithmId::Terrarium {
+            assert_eq!(encode_terrain_pixel(dem, 32767.75), [255, 255, 0]);
+        } else {
+            assert_eq!(encode_terrain_pixel(dem, -40000.0), [0; 3]);
+        }
+        for (i, &h) in heights.iter().enumerate() {
+            if h.is_nan() {
+                assert!(planes.iter().all(|p| p[i].is_nan()));
+            } else {
+                let rgb = encode_terrain_pixel(dem, h);
+                for c in 0..3 {
+                    assert_eq!(planes[c][i], f64::from(rgb[c]), "{name} {params} {h}");
+                }
+            }
+        }
+    }
+    let alg = BandAlgorithm::TerrainRgb {
+        baseval: 0.0,
+        interval: 1.0,
+    };
+    assert!(
+        alg.apply(vec![vec![0.0, 16_777_217.0]], false, 2, (1.0, 1.0))
+            .is_err()
+    );
+}

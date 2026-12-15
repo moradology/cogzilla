@@ -32,6 +32,7 @@ pub(super) async fn zarr_op(
             rgba,
             as_view,
         } => {
+            let z = tile_zoom(z).map_err(to_js_error)?;
             let bytes = match options {
                 ZarrOptions::Handle(h) if rgba => {
                     eng.render_zarr_tile_rgba_with_handle(&url, z, x, y, h)

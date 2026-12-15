@@ -158,7 +158,7 @@ pub(super) async fn stats_query_geobox_and_opts<S: CogBlockStore, C: SceneCatalo
     bounds: [f64; 4],
     opts: &DatasetStatsOpts,
 ) -> Result<(GeoBox, ReadOpts), TilerError> {
-    let (w, h) = if opts.max_size == 0 {
+    let (w, h) = if opts.size() == crate::MaxSize::Native {
         reader
             .native_stats_dims(bounds, opts.stats.width, opts.stats.height, &opts.ortho)
             .await?

@@ -786,7 +786,7 @@ fn an_item_preview_with_a_side_of_zero_is_sized_from_the_query() {
             item_preview_by_query(&["preview", dims], &mut pq),
             pq.width,
             pq.height,
-            pq.max_size,
+            pq.image_max_size(),
         )
     };
     assert_eq!(

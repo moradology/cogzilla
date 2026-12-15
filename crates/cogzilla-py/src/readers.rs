@@ -114,6 +114,15 @@ pub(crate) fn resolve_bands_arg(
         (None, Some(v)) => Ok(Some(v)),
         (None, None) => Ok(None),
     }
+    .and_then(|selection| {
+        if let Some(bands) = &selection
+            && !bands.is_empty()
+        {
+            cogzilla_tiler::validate_bidx_selection(bands, usize::MAX)
+                .map_err(PyValueError::new_err)?;
+        }
+        Ok(selection)
+    })
 }
 
 /// Resolve canonical `resampling` vs deprecated alias `resample`, defaulting to `default`.
@@ -179,7 +188,7 @@ pub fn build_read_opts(
 ) -> PyResult<ReadOpts> {
     let parsed_resample = parse_resample(resample)?;
     RenderOptions {
-        bands,
+        bands: bands.filter(|b| !b.is_empty()),
         expression: expression.map(str::to_string),
         resample: Some(parsed_resample.as_str().to_string()),
         unscale,
@@ -888,7 +897,9 @@ impl PyDatasetReader {
             stats_opts.percentiles = p;
         }
         if let Some(bins) = histogram_bins {
-            stats_opts.histogram_bins = bins;
+            stats_opts.histogram_bins = cogzilla_tiler::HistogramBins::try_from(bins)
+                .map_err(PyValueError::new_err)?
+                .get() as usize;
         }
         stats_opts.categorical = categorical;
         stats_opts.resample = parse_resample(resolved_resample)?;

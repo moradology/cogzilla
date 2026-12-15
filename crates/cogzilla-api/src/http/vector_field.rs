@@ -16,7 +16,7 @@ use crate::engine::TileEngine;
 use crate::http::algorithm_params as alg_params;
 use crate::http::format::GEOTIFF_CONTENT_TYPE;
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::{TileGridPlan, build_tile_geobox};
+use crate::http::request_helpers::{TileGridPlan, build_tile_geobox_with_margin};
 
 pub(in crate::http) fn vector_options(
     alg: VectorAlgorithm,
@@ -101,9 +101,15 @@ where
     let (tms, z, x, y, tile_size) = tile;
     let opts = vector_options(alg, pq)?;
     let halo = opts.halo();
+    let halo_px = u16::try_from(halo).map_err(|_| {
+        TilerError::BadRequest("buffer overflow after adding algorithm halo".into())
+    })?;
+    let margin = cogzilla_tiler::HalfPixels::from_f64(buffer.into())
+        .and_then(|m| m.checked_add_pixels(halo_px))
+        .map_err(|msg| TilerError::BadRequest(msg.into()))?;
     let TileGridPlan {
         geobox, buffer_px, ..
-    } = build_tile_geobox(tms_def, tms, z, x, y, tile_size, buffer + halo as f32)?;
+    } = build_tile_geobox_with_margin(tms_def, tms, z, x, y, tile_size, margin)?;
     let grid = if buffer_px > 0 {
         geobox.pad_pixels(buffer_px)?
     } else {

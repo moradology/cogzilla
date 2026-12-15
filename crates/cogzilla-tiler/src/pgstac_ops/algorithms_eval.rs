@@ -6,6 +6,21 @@ use crate::error::TilerError;
 
 use super::algorithms::BandAlgorithm;
 
+fn terrain_planes(values: &[f64], encode: impl Fn(f64) -> [u8; 3]) -> Vec<Vec<f64>> {
+    let mut planes = [(); 3].map(|_| Vec::with_capacity(values.len()));
+    for &v in values {
+        let rgb = if v.is_nan() {
+            [f64::NAN; 3]
+        } else {
+            encode(v).map(f64::from)
+        };
+        for (plane, channel) in planes.iter_mut().zip(rgb) {
+            plane.push(channel);
+        }
+    }
+    planes.into()
+}
+
 impl BandAlgorithm {
     /// Apply the algorithm to `bands` (`width` x `height` planes) and return the resulting
     /// planes and their band descriptions.
@@ -137,51 +152,28 @@ impl BandAlgorithm {
                     Vec::new(),
                 ))
             }
-            Self::Terrarium => {
-                let data: Vec<f64> = bands[0]
-                    .iter()
-                    .map(|v| (v + 32768.0).clamp(0.0, 65535.0))
-                    .collect();
-                let planes = vec![
-                    data.iter().map(|d| byte(d / 256.0)).collect(),
-                    data.iter().map(|d| byte(d % 256.0)).collect(),
-                    data.iter().map(|d| byte((d * 256.0) % 256.0)).collect(),
-                ];
-                Ok((
-                    planes,
-                    rgb_names("terrarium_r", "terrarium_g", "terrarium_b"),
-                ))
-            }
+            Self::Terrarium => Ok((
+                terrain_planes(&bands[0], |v| crate::TerrariumSpec::DEFAULT.encode_pixel(v)),
+                rgb_names("terrarium_r", "terrarium_g", "terrarium_b"),
+            )),
             Self::TerrainRgb { interval, baseval } => {
-                let data: Vec<f64> = bands[0]
+                let spec = crate::TerrainRgbSpec::new(*baseval, *interval)
+                    .map_err(|msg| TilerError::BadRequest(msg.into()))?;
+                // TiTiler additionally rejects a plane spanning more than 24 bits.
+                let (lo, hi) = bands[0]
                     .iter()
-                    .map(|v| ((v - baseval) / interval).round_ties_even())
-                    .collect();
-                let (lo, hi) = data
-                    .iter()
-                    .filter(|v| !v.is_nan())
-                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), v| {
-                        (l.min(*v), h.max(*v))
+                    .copied()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+                        (lo.min(v), hi.max(v))
                     });
-                if hi - lo > 256f64.powi(3) {
+                let span = spec.quantize(hi) - spec.quantize(lo);
+                if span > 256f64.powi(3) {
                     return Err(TilerError::BadRequest(format!(
-                        "Data of {} larger than 256 ** 3",
-                        hi - lo
+                        "Data of {span} larger than 256 ** 3"
                     )));
                 }
-                let part = |shift: u32| {
-                    data.iter()
-                        .map(|d| {
-                            if d.is_nan() {
-                                *d
-                            } else {
-                                f64::from(((*d as i32) >> shift) & 0xFF)
-                            }
-                        })
-                        .collect()
-                };
                 Ok((
-                    vec![part(16), part(8), part(0)],
+                    terrain_planes(&bands[0], |v| spec.encode_pixel(v)),
                     rgb_names("terrain_r", "terrain_g", "terrain_b"),
                 ))
             }

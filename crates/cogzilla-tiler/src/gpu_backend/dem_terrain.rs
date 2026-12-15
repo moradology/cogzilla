@@ -46,6 +46,8 @@ impl GpuBackend {
         active: usize,
         spec: TerrainJobSpec,
     ) -> Option<(CoalescedJob, usize, usize)> {
+        // The shader only supports the standard Mapbox quantization.
+        spec.alg.gpu_mode()?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             return None;

@@ -12,9 +12,8 @@ use crate::algorithms::{
     DEFAULT_HORIZON_RADIUS, DEFAULT_MULTI_HILLSHADE_ALTITUDE_DEG, DEFAULT_MULTIDIRECTIONAL,
     DEFAULT_PENUMBRA_DEG, DEFAULT_SHADED_RELIEF_MAXZ, DEFAULT_SHADED_RELIEF_MINZ,
     DEFAULT_SHADOW_RADIUS, DEFAULT_SHADOWS_ALTITUDE_DEG, DEFAULT_SPECKLE_LOOKS,
-    DEFAULT_SPECKLE_TO_DB, DEFAULT_SPECKLE_WINDOW, DEFAULT_TERRAINRGB_BASEVAL,
-    DEFAULT_TERRAINRGB_INTERVAL, DEFAULT_TITILER_AZIMUTH_DEG, DEFAULT_TPI_RADIUS, DEFAULT_Z_FACTOR,
-    lookup_algorithm, params as alg_params,
+    DEFAULT_SPECKLE_TO_DB, DEFAULT_SPECKLE_WINDOW, DEFAULT_TITILER_AZIMUTH_DEG, DEFAULT_TPI_RADIUS,
+    DEFAULT_Z_FACTOR, lookup_algorithm, params as alg_params,
 };
 use crate::error::TilerError;
 
@@ -178,10 +177,14 @@ impl BandAlgorithm {
             AlgorithmId::Ceil => Self::Ceil,
             AlgorithmId::Floor => Self::Floor,
             AlgorithmId::Terrarium => Self::Terrarium,
-            AlgorithmId::TerrainRgb => Self::TerrainRgb {
-                interval: num("interval", DEFAULT_TERRAINRGB_INTERVAL),
-                baseval: num("baseval", DEFAULT_TERRAINRGB_BASEVAL),
-            },
+            AlgorithmId::TerrainRgb => {
+                let spec = alg_params::terrain_rgb(params)
+                    .map_err(|msg| TilerError::BadRequest(msg.into()))?;
+                Self::TerrainRgb {
+                    interval: spec.interval(),
+                    baseval: spec.baseval(),
+                }
+            }
             AlgorithmId::Hillshade => Self::Hillshade {
                 azimuth: num("azimuth", DEFAULT_TITILER_AZIMUTH_DEG as f64),
                 altitude: num("angle_altitude", DEFAULT_ALTITUDE_DEG),

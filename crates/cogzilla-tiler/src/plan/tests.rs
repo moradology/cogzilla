@@ -249,8 +249,12 @@ fn target_resolves_to_geobox_and_plan_builder_sets_style() {
 }
 
 #[test]
-fn preview_target_rejects_zero_and_keeps_native_grid() {
-    assert!(Target::preview(0).geobox(|| unreachable!()).is_err());
+fn preview_target_zero_keeps_native_grid_and_requires_native_dimensions() {
+    assert!(
+        Target::preview(0)
+            .geobox(|| Ok(DatasetInfo::default()))
+            .is_err()
+    );
 
     // Rotated, non-square projected grid keeps its CRS and (scaled) affine.
     let affine = cogzilla_raster::Affine2D {
@@ -269,6 +273,9 @@ fn preview_target_rejects_zero_and_keeps_native_grid() {
         native_affine: Some(affine),
         ..Default::default()
     };
+    let native = Target::preview(0).geobox(|| Ok(info.clone())).unwrap();
+    assert_eq!((native.width, native.height), (4000, 1000));
+    assert_eq!(native.affine, affine);
     let g = Target::preview(1000).geobox(|| Ok(info.clone())).unwrap();
     assert_eq!((g.width, g.height), (1000, 250));
     assert_eq!(g.crs, CrsModel::from_epsg(32633).unwrap());

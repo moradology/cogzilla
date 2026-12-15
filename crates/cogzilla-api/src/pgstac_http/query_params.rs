@@ -184,7 +184,11 @@ pub fn parse_assets_only_raw(pairs: &[(String, String)]) -> Result<Vec<RawAssetS
                     "bidx" => {
                         let parsed: Option<Vec<u16>> = value
                             .split(',')
-                            .map(|i| i.parse().ok().filter(|b| *b > 0))
+                            .map(|i| {
+                                i.parse::<u16>()
+                                    .ok()
+                                    .filter(|&b| cogzilla_tiler::BandIndex::new(b.into()).is_some())
+                            })
                             .collect();
                         indexes = Some(parsed.ok_or_else(|| {
                             bad(&format!(
@@ -217,12 +221,12 @@ pub fn parse_asset_bidx_entries(
         let mut bands = Vec::new();
         for part in raw_bands.split(',') {
             match part.trim().parse::<u16>() {
-                Ok(0) | Err(_) => {
+                Ok(b) if cogzilla_tiler::BandIndex::new(b.into()).is_some() => bands.push(b),
+                _ => {
                     return Err(ParamError::BadRequest(format!(
                         "invalid asset_bidx={v}: expected positive integer band indices in asset_bidx"
                     )));
                 }
-                Ok(b) => bands.push(b),
             }
         }
         if name.is_empty() {
@@ -248,7 +252,7 @@ fn parse_top_bidx(pairs: &[(String, String)]) -> Result<Option<Vec<u16>>, ParamE
     {
         for part in v.split(',') {
             match part.trim().parse::<u16>() {
-                Ok(0) => {
+                Ok(b) if cogzilla_tiler::BandIndex::new(b.into()).is_none() => {
                     return Err(ParamError::BadRequest(format!(
                         "invalid {k}={v}: band indices are 1-based (>= 1)"
                     )));
@@ -511,9 +515,7 @@ pub fn parse_path_size<'a>(
     }
     let size = match (w, h) {
         (0, 0) => {
-            let max_size = query_value(pairs, "max_size")
-                .and_then(|v| v.parse::<u32>().ok())
-                .filter(|n| *n > 0);
+            let max_size = parse_max_size(pairs)?;
             (max_size, None, None, false)
         }
         (w, 0) => (None, Some(w), None, false),
@@ -525,6 +527,18 @@ pub fn parse_path_size<'a>(
 
 /// Maximum `width` / `height` accepted on pgSTAC part/statistics query parameters (matches `parse_ext.rs`).
 pub const MAX_PART_DIMENSION: u32 = 4096;
+
+fn parse_max_size(pairs: &[(String, String)]) -> Result<Option<u32>, ParamError> {
+    let Some(raw) = query_value(pairs, "max_size") else {
+        return Ok(None);
+    };
+    let size = crate::api::parsing::parse_u32_like(raw)
+        .map(cogzilla_tiler::MaxSize::from_raw)
+        .ok_or_else(|| {
+            ParamError::invalid("query", "max_size", "Input should be a valid integer")
+        })?;
+    Ok(size.as_limit().map(std::num::NonZeroU32::get))
+}
 
 /// Parse `width`, `height`, and `max_size` from query pairs.
 pub fn parse_part_size_from_query(
@@ -557,7 +571,7 @@ pub fn parse_part_size_from_query(
     let max_size = if width.is_some() || height.is_some() {
         None
     } else {
-        int("max_size", None)?
+        parse_max_size(pairs)?
     };
     Ok((max_size, width, height))
 }
@@ -579,7 +593,7 @@ pub fn sample_grid_for_part(
             .ceil()
             .clamp(1.0, f64::from(u32::MAX)) as u32
     };
-    let (w, h) = match (exact, width, height, max_size) {
+    let (w, h) = match (exact, width, height, max_size.filter(|&m| m != 0)) {
         (Some((w, h)), _, _, _) | (None, Some(w), Some(h), _) => (w, h),
         (None, Some(w), None, _) => (w, scaled(w, ratio)),
         (None, None, Some(h), _) => (scaled(h, 1.0 / ratio), h),

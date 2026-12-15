@@ -1299,7 +1299,7 @@ impl<S: ByteStore> DatasetReader for ZarrReader<S> {
         let this = self.clone();
         let opts = opts.clone();
         async move {
-            if opts.max_size == 0 || this.selection.is_temporal() {
+            if opts.size() == crate::MaxSize::Native || this.selection.is_temporal() {
                 let val = this
                     .whole_statistics_json(opts.unscale, opts.nodata_override, &opts.stats)
                     .await

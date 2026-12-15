@@ -32,7 +32,7 @@ fn build_zarr_render_spec_validates_buffers_and_complex_mode() {
     p.buffer = 256.0;
     assert!(build_zarr_render_spec(p).is_ok());
 
-    for bad_buf in [-0.1_f32, 256.1, f32::NAN, f32::INFINITY] {
+    for bad_buf in [-0.1_f32, 0.25, 256.1, f32::NAN, f32::INFINITY] {
         let mut p = default_render_spec_params();
         p.buffer = bad_buf;
         let err = build_zarr_render_spec(p).unwrap_err().to_string();

@@ -656,6 +656,11 @@ fn build_crop_read_opts(
         gt_opts,
         req.include_mask.unwrap_or(true),
     )?;
+    // Preserve budget errors for oversized exports, then validate before any block read.
+    if req.render.bidx.is_some() {
+        cogzilla_tiler::validate_bidx_selection(&bands, cogzilla_tiler::MAX_BIDX_BANDS)
+            .map_err(WasmError::bad_request)?;
+    }
     Ok(ReadOpts {
         bands: BandSelection::Indices(bands),
         resample,
@@ -766,10 +771,7 @@ fn retype_buffer_to_sample_type(
 /// tiled COG encoder (`encode_raster_buffer`).
 fn resolve_export_bands(req: &CogExportRequest, cog: &OpenedCog) -> Vec<u16> {
     if let Some(ref b) = req.render.bidx {
-        let v = b.clone().into_vec();
-        if !v.is_empty() {
-            return v;
-        }
+        return b.clone().into_vec();
     }
     let full = cog.index.full_res();
     let alpha_count = full

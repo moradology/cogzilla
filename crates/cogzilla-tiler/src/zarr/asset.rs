@@ -608,12 +608,16 @@ pub async fn compute_zarr_asset_stats_json<S: ByteStore>(
 ) -> Result<Value, TilerError> {
     let ifd_w = z.meta.shape[z.dims.x_axis] as u32;
     let ifd_h = z.meta.shape[z.dims.y_axis] as u32;
-    let downsample_dims = (max_size > 0 && (ifd_w > max_size || ifd_h > max_size)).then(|| {
-        let scale = (max_size as f64) / (ifd_w.max(ifd_h) as f64);
-        let ow = ((ifd_w as f64 * scale).round() as u32).clamp(1, 4096);
-        let oh = ((ifd_h as f64 * scale).round() as u32).clamp(1, 4096);
-        (ow, oh)
-    });
+    let downsample_dims = crate::MaxSize::from_raw(max_size)
+        .as_limit()
+        .filter(|n| ifd_w.max(ifd_h) > n.get())
+        .map(|n| {
+            let max_size = n.get();
+            let scale = (max_size as f64) / (ifd_w.max(ifd_h) as f64);
+            let ow = ((ifd_w as f64 * scale).round() as u32).clamp(1, 4096);
+            let oh = ((ifd_h as f64 * scale).round() as u32).clamp(1, 4096);
+            (ow, oh)
+        });
     if z.needs_f64_sampling(unscale) {
         let pixels = if let Some((ow, oh)) = downsample_dims {
             let Some(built) = build_zarr_rect_coords(&ZarrRectCoordsParams {

@@ -116,6 +116,7 @@ pub fn encode_terrain_pixel(algorithm: DemAlgorithm, elev_m: f32) -> [u8; 3] {
     match algorithm {
         DemAlgorithm::Terrarium { .. } => encode_terrarium_rgb(elev_m),
         DemAlgorithm::TerrainRgb { .. } => encode_terrain_rgb(elev_m),
+        DemAlgorithm::TerrainRgbCustom { spec, .. } => spec.encode_pixel(elev_m.into()),
         DemAlgorithm::Contours {
             increment,
             thickness,
@@ -163,23 +164,12 @@ pub fn encode_contours_rgb(
 
 #[inline(always)]
 pub fn encode_terrarium_rgb(elev_m: f32) -> [u8; 3] {
-    let v = (elev_m as f64 + 32768.0).clamp(0.0, 65535.99609375);
-    let r = (v / 256.0).floor() as u8;
-    let g = (v.floor() as u32 & 0xFF) as u8;
-    let b = ((v - v.floor()) * 256.0).floor().clamp(0.0, 255.0) as u8;
-    [r, g, b]
+    crate::TerrariumSpec::DEFAULT.encode_pixel(elev_m.into())
 }
 
 #[inline(always)]
 pub fn encode_terrain_rgb(elev_m: f32) -> [u8; 3] {
-    let enc = ((elev_m as f64 + 10000.0) * 10.0)
-        .round()
-        .clamp(0.0, 16_777_215.0) as u32;
-    [
-        ((enc >> 16) & 0xFF) as u8,
-        ((enc >> 8) & 0xFF) as u8,
-        (enc & 0xFF) as u8,
-    ]
+    crate::TerrainRgbSpec::DEFAULT.encode_pixel(elev_m.into())
 }
 
 /// What a terrain encoding writes for a sample with no elevation, as `[r, g, b, a]`.
@@ -1348,6 +1338,7 @@ pub fn eval_dem_stencil(
         }
         DemAlgorithm::Terrarium { .. }
         | DemAlgorithm::TerrainRgb { .. }
+        | DemAlgorithm::TerrainRgbCustom { .. }
         | DemAlgorithm::Svf { .. }
         | DemAlgorithm::Openness { .. }
         | DemAlgorithm::Shadows { .. } => z_c,

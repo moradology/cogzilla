@@ -230,7 +230,7 @@ pub(super) async fn handle_map(
         .await?;
         normalize_render_bbox(reproject_wgs84_bounds(wb, &dst_crs)?, &dst_crs)?
     };
-    let (def_w, def_h) = aspect_preserving_dims(out_bbox, pq.max_size);
+    let (def_w, def_h) = aspect_preserving_dims(out_bbox, pq.image_max_size());
     let ((out_w, out_h), ext) = (
         resolve_query_dims(def_w, def_h, pq.width, pq.height),
         pq.format_param.clone().unwrap_or_else(|| "png".into()),
@@ -331,7 +331,7 @@ pub(super) async fn handle_preview(
         r.footprint_mode,
         pq.dst_crs.as_ref(),
         explicit_dims,
-        pq.max_size,
+        pq.image_max_size(),
         pq.width,
         pq.height,
         style.ct,
@@ -344,7 +344,7 @@ pub(super) async fn handle_preview(
                     dst_crs,
                     wgs_bbox: bbox,
                     dst_bbox,
-                    max_dim: pq.max_size,
+                    max_dim: pq.image_max_size(),
                     q_w: pq.width,
                     q_h: pq.height,
                     ortho: &ortho,

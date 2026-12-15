@@ -171,8 +171,9 @@ pub(super) async fn tile(
             let raw = matches!(explicit, Some("bin" | "raw" | "f32"));
             check_mosaic_query(&pq, pairs)?;
             if raw { return Err(detail(StatusCode::BAD_REQUEST, "a tile with a `buffer`, or of a size other than 256 and 512 drawn by the renderer, is drawn as a picture, `.npy` or `.tif`")); }
-            if (buffer * 2.0).fract() != 0.0 { return Err(detail(StatusCode::BAD_REQUEST, "`buffer` must be a multiple of `0.5`")); }
-            let grown = (side as f32 + 2.0 * buffer).round() as u32;
+            let margin = cogzilla_tiler::HalfPixels::from_f64(buffer.into())
+                .map_err(|msg| detail(StatusCode::BAD_REQUEST, msg))?;
+            let grown = side + u32::from(margin.units());
             let bbox = crate::http::request_helpers::web_mercator_buffered_3857_bbox(tile.z, tile.x, tile.y, buffer, side);
             pq.coord_crs_3857 = true;
             const OF_A_BOX: [&str; 6] = ["buffer", "coord_crs", "dst_crs", "width", "height", "max_size"];

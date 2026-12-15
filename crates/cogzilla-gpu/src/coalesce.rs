@@ -2265,7 +2265,7 @@ impl TerrainAlgUniforms {
                 u.pad1 = asked.unwrap_or(0.0);
                 u.pad2 = if asked.is_some() { 1.0 } else { 0.0 };
             }
-            DemAlgorithm::Aspect => {}
+            DemAlgorithm::Aspect | DemAlgorithm::TerrainRgbCustom { .. } => {}
         }
         u
     }

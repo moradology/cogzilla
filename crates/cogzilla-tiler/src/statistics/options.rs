@@ -84,7 +84,9 @@ pub fn build_stats_options_with_bands(
         opts.percentiles = q.percentiles.to_vec();
     }
     if let Some(bins) = q.histogram_bins {
-        opts.histogram_bins = bins;
+        opts.histogram_bins = crate::HistogramBins::try_from(bins)
+            .map_err(|msg| TilerError::BadRequest(msg.into()))?
+            .get() as usize;
     }
     opts.histogram_edges = q.histogram_edges.map(|e| e.to_vec());
     opts.histogram_range = q.histogram_range;
@@ -93,6 +95,7 @@ pub fn build_stats_options_with_bands(
         opts.categories = Some(q.categories.to_vec());
     }
     if !q.bidx.is_empty() {
+        crate::validate_bidx_selection(q.bidx, usize::MAX).map_err(TilerError::BadRequest)?;
         opts.bidx = Some(q.bidx.to_vec());
     }
     opts.width = q.width;

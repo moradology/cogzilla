@@ -37,10 +37,15 @@ fn shared_25_parameters_parse_consistently() {
     assert_eq!(pq.format_param.as_deref(), Some("webp"));
     assert_eq!(
         (pq.histogram_bins, pq.histogram_range),
-        (Some(HistogramBinsSpec::Count(16)), Some((0.0, 100.0)))
+        (
+            Some(HistogramBinsSpec::Count(
+                cogzilla_tiler::HistogramBins::new(16).unwrap()
+            )),
+            Some((0.0, 100.0))
+        )
     );
     assert_eq!(
-        (pq.max_size, pq.minzoom, pq.maxzoom, pq.tile_size),
+        (pq.max_size.to_raw(), pq.minzoom, pq.maxzoom, pq.tile_size),
         (512, Some(4), Some(14), 512)
     );
     assert_eq!(pq.percentiles, vec![5.0, 95.0]);
@@ -81,7 +86,9 @@ fn shared_primitives_match_expected_semantics() {
 
     assert_eq!(
         parse_histogram_bins_spec("10", 1000, 1001, true),
-        Ok(HistogramBinsSpec::Count(10))
+        Ok(HistogramBinsSpec::Count(
+            cogzilla_tiler::HistogramBins::new(10).unwrap()
+        ))
     );
     assert_eq!(
         parse_histogram_bins_spec("0,50,100", 1000, 1001, true),
@@ -130,7 +137,7 @@ fn zarr_request_shares_common_parser_for_all_12_fields_and_parses_5_zarr_fields(
     );
     assert!(c.unscale && !c.return_mask);
     assert_eq!(
-        (c.max_size, c.tile_size, c.coord_crs_epsg),
+        (c.image_max_size(), c.tile_size, c.coord_crs_epsg),
         (512, 512, Some(3857))
     );
     assert_eq!(c.format_param.as_deref(), Some("webp"));
@@ -246,8 +253,18 @@ fn all_five_families_share_identical_common_parameters() {
             "{name}"
         );
         assert_eq!(
-            (c.max_size, c.tile_size, &c.format_param, c.coord_crs_epsg),
-            (b.max_size, b.tile_size, &b.format_param, b.coord_crs_epsg),
+            (
+                c.image_max_size(),
+                c.tile_size,
+                &c.format_param,
+                c.coord_crs_epsg
+            ),
+            (
+                b.image_max_size(),
+                b.tile_size,
+                &b.format_param,
+                b.coord_crs_epsg
+            ),
             "{name}"
         );
         assert_eq!(
@@ -668,4 +685,175 @@ fn pgstac_single_pass_normalizes_numbers_and_captures_pairs() {
             ("padding".to_string(), "64".to_string()),
         ]
     );
+}
+
+#[test]
+fn tile_buffer_conformance_by_route_and_format() {
+    use cogzilla_tiler::{HalfPixels, TileBuffer};
+
+    for (query, units) in [
+        ("", Some(0u16)),
+        ("buffer=0.5", Some(1)),
+        ("buffer=1", Some(2)),
+        ("buffer=256", Some(512)),
+        ("buffer=0", None),
+        ("buffer=-0.5", None),
+        ("buffer=0.25", None),
+        ("buffer=0.500000001", None),
+        ("buffer=256.5", None),
+        ("buffer=NaN", None),
+        ("buffer=inf", None),
+        ("buffer=-inf", None),
+        ("buffer=", None),
+        ("buffer=xyz", None),
+    ] {
+        for family in ["cog", "stac", "zarr", "searches", "pmtiles"] {
+            let path = format!("/{family}/tiles/WebMercatorQuad/0/0/0.png");
+            let segs: Vec<_> = path[1..].split('/').collect();
+            let req = parse_family_request(&path, &segs, query);
+            assert_eq!(
+                req.common.errors.is_empty(),
+                units.is_some(),
+                "{family} {query}"
+            );
+            #[cfg(feature = "pgstac")]
+            if family == "searches" {
+                assert_eq!(
+                    crate::pgstac_http::query_params::tile_bounds_error(&req.pairs).is_none(),
+                    units.is_some(),
+                    "{query}"
+                );
+            }
+            if let Some(n) = units {
+                assert_eq!(req.common.buffer, f32::from(n) / 2.0);
+                assert_eq!(
+                    req.common.tile_buffer,
+                    if query.is_empty() {
+                        TileBuffer::Default
+                    } else {
+                        TileBuffer::Explicit(HalfPixels::from_f64(f64::from(n) / 2.0).unwrap())
+                    }
+                );
+            }
+        }
+    }
+    for family in ["cog", "stac", "zarr"] {
+        for ext in ["mvt", "pbf"] {
+            let path = format!("/{family}/tiles/WebMercatorQuad/0/0/0.{ext}");
+            let segs: Vec<_> = path[1..].split('/').collect();
+            let q = parse_family_request(&path, &segs, "buffer=0").common;
+            assert!(q.errors.is_empty());
+            assert_eq!(q.tile_buffer, TileBuffer::Explicit(HalfPixels::default()));
+            assert!(
+                !parse_family_request(&path, &segs, "buffer=0.25")
+                    .common
+                    .errors
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[test]
+fn statistics_request_conformance() {
+    for (query, raw) in [
+        ("", Some(1024)),
+        ("max_size=0", Some(0)),
+        ("max_size=1", Some(1)),
+        ("max_size=1024", Some(1024)),
+        ("max_size=4294967295", Some(u32::MAX)),
+        ("max_size=-1", None),
+        ("max_size=bad", None),
+        ("max_size=1.5", None),
+    ] {
+        for req in [
+            parse_query(Some(query)),
+            parse_zarr_request(query).common,
+            parse_searches_request(query).common,
+        ] {
+            assert_eq!(
+                req.errors.is_empty().then(|| req.max_size.to_raw()),
+                raw,
+                "{query}"
+            );
+        }
+        #[cfg(feature = "pgstac")]
+        {
+            let pairs = parse_searches_request(query).pairs;
+            let parsed = crate::pgstac_http::query_params::parse_part_size_from_query(&pairs);
+            assert_eq!(parsed.is_ok(), raw.is_some(), "{query}");
+            if let Ok((size, _, _)) = parsed {
+                assert_eq!(size, raw.filter(|&n| n != 0 && !query.is_empty()));
+            }
+        }
+    }
+    for (query, valid) in [
+        ("", true),
+        ("bidx=1,2", true),
+        ("bidx=65535", true),
+        ("bidx=0", false),
+        ("bidx=", false),
+        ("bidx=1,0", false),
+        ("bidx=-1", false),
+        ("histogram_bins=0", false),
+        ("histogram_bins=1", true),
+        ("histogram_bins=1000", true),
+        ("histogram_bins=0,2,4", true),
+        ("histogram_bins=-1", false),
+    ] {
+        let pg = parse_searches_request(query);
+        for req in [
+            parse_query(Some(query)),
+            parse_zarr_request(query).common,
+            pg.common,
+        ] {
+            assert_eq!(req.errors.is_empty(), valid, "{query}");
+        }
+        #[cfg(feature = "pgstac")]
+        if query.starts_with("bidx=") {
+            assert_eq!(
+                crate::pgstac_http::query_params::parse_assets_raw(&pg.pairs).is_ok(),
+                valid,
+                "{query}"
+            );
+        }
+    }
+}
+
+#[test]
+fn terrain_parameters_reach_dem_resolution_in_either_query_order() {
+    use cogzilla_tiler::{
+        AlgorithmId, DemAlgorithm, TerrainRgbSpec, algorithms::resolve_dem_algorithm,
+    };
+    for query in [
+        r#"algorithm=terrainrgb&algorithm_params={"baseval":-5,"interval":0.5,"nodata_height":2}"#,
+        r#"algorithm_params={"baseval":-5,"interval":0.5,"nodata_height":2}&algorithm=mapbox"#,
+    ] {
+        for q in [
+            parse_query(Some(query)),
+            parse_zarr_request(query).common,
+            parse_searches_request(query).common,
+        ] {
+            assert!(q.algorithm_error.is_none());
+            let dem = crate::http::band_request::to_style_inputs(&q).dem_params;
+            assert_eq!(
+                resolve_dem_algorithm(AlgorithmId::TerrainRgb, &dem),
+                Some(DemAlgorithm::TerrainRgbCustom {
+                    spec: TerrainRgbSpec::new(-5.0, 0.5).unwrap(),
+                    nodata_height: Some(2.0)
+                })
+            );
+        }
+    }
+    for params in [
+        r#"{"interval":0}"#,
+        r#"{"interval":-1}"#,
+        r#"{"baseval":"NaN"}"#,
+        r#"{"interval":"inf"}"#,
+    ] {
+        let q = parse_query(Some(&format!(
+            "algorithm=terrainrgb&algorithm_params={params}"
+        )));
+        assert!(q.algorithm_error.is_some(), "{params}");
+    }
 }

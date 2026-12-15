@@ -1070,10 +1070,11 @@ pub fn build_render_style(
     }
 
     if !pq.bidx.is_empty() && pq.bidx.len() != 1 && pq.bidx.len() != 3 {
-        if pq.bidx.len() > 15 {
+        if pq.bidx.len() > crate::MAX_BIDX_BANDS {
             return Err(TilerError::BadRequest(format!(
-                "bidx count {} exceeds maximum of 15 bands",
-                pq.bidx.len()
+                "bidx count {} exceeds maximum of {} bands",
+                pq.bidx.len(),
+                crate::MAX_BIDX_BANDS
             )));
         }
         if pq.bidx.len() != 2 {

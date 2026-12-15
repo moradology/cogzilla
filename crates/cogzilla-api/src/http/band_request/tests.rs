@@ -287,8 +287,12 @@ fn aspect_preserving_dims_handles_landscape_portrait_degenerate_and_clamping() {
         aspect_preserving_dims([5.0, 5.0, 5.0, 10.0], 128),
         (128, 128)
     );
-    // Clamping to 1..=4096.
-    assert_eq!(aspect_preserving_dims([0.0, 0.0, 10.0, 10.0], 0), (1, 1));
+    // A bbox without a source grid uses the image ceiling for native size.
+    assert_eq!(
+        aspect_preserving_dims([0.0, 0.0, 10.0, 10.0], 0),
+        (4096, 4096)
+    );
+    assert_eq!(aspect_preserving_dims([0.0, 0.0, 10.0, 10.0], 1), (1, 1));
     assert_eq!(
         aspect_preserving_dims([0.0, 0.0, 10.0, 10.0], 9999),
         (4096, 4096)

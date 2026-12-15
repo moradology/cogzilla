@@ -98,7 +98,7 @@ pub fn choose_stac_preview_plan<S: CogBlockStore>(
         };
         let eval_bbox = reproject_wgs84_bounds(bbox, &eval_crs)?;
         let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
-            let (dw, dh) = if max_size == 0 {
+            let (dw, dh) = if crate::MaxSize::from_raw(max_size) == crate::MaxSize::Native {
                 crate::plan::dims::native_window_dims(bbox, source, full_w, full_h)
             } else {
                 aspect_preserving_dims(eval_bbox, max_size)

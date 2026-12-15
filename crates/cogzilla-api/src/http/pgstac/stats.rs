@@ -44,7 +44,9 @@ pub(super) fn stats_options(pairs: &[(String, String)]) -> Result<(StatsOptions,
     if let Some(v) = raw.histogram_bins_raw.as_deref() {
         opts.bins =
             match crate::http::query::parse_histogram_bins_spec(v, 65_536, usize::MAX, false) {
-                Ok(crate::http::query::HistogramBinsSpec::Count(n)) => Bins::Count(n),
+                Ok(crate::http::query::HistogramBinsSpec::Count(n)) => {
+                    Bins::Count(n.get() as usize)
+                }
                 Ok(crate::http::query::HistogramBinsSpec::Edges(edges)) => Bins::Edges(edges),
                 Err(_) => {
                     return Err(invalid_param(

@@ -270,6 +270,8 @@ pub enum ElevationOutput {
     Terrarium,
     /// Mapbox Terrain-RGB-encoded PNG.
     TerrainRgb,
+    /// Terrain-RGB with a non-default origin or scale.
+    TerrainRgbCustom(crate::TerrainRgbSpec),
     /// Planar little-endian `f32` samples (first plane is the elevation).
     RawF32,
     /// Planar little-endian `f64` samples.
@@ -303,10 +305,16 @@ pub fn shift_elevation_output(
 ) -> Result<Bytes, TilerError> {
     let n = w * h;
     match kind {
-        ElevationOutput::Terrarium | ElevationOutput::TerrainRgb => {
+        ElevationOutput::Terrarium
+        | ElevationOutput::TerrainRgb
+        | ElevationOutput::TerrainRgbCustom(_) => {
+            let spec = match kind {
+                ElevationOutput::TerrainRgbCustom(spec) => spec,
+                _ => crate::TerrainRgbSpec::DEFAULT,
+            };
             let encode = |v: f64| match kind {
                 ElevationOutput::Terrarium => cogzilla_kernel::encode_terrarium_rgb(v as f32),
-                _ => cogzilla_kernel::encode_terrain_rgb(v as f32),
+                _ => spec.encode_pixel(v),
             };
             let img = cogzilla_codec::decode_png_image(&data).map_err(|e| refuse(e.to_string()))?;
             let (iw, ih, ch) = (
@@ -328,7 +336,7 @@ pub fn shift_elevation_output(
                     let (r, g, b) = (f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
                     let elev = match kind {
                         ElevationOutput::Terrarium => r * 256.0 + g + b / 256.0 - 32768.0,
-                        _ => -10000.0 + (r * 65536.0 + g * 256.0 + b) * 0.1,
+                        _ => spec.baseval() + (r * 65536.0 + g * 256.0 + b) * spec.interval(),
                     };
                     match (delta(col * w / iw.max(1), row * h / ih.max(1)), nodata_rgb) {
                         (Some(d), _) => p[..3].copy_from_slice(&encode(elev + d)),

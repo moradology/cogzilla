@@ -54,7 +54,9 @@ pub fn part_dims(size: PartSize, bbox: [f64; 4], res: f64) -> (u64, u64) {
         } => ((f64::from(h) / ratio).ceil(), f64::from(h)),
         PartSize::Query {
             max_size: Some(m), ..
-        } if m > 0 && native_w.max(native_h) >= f64::from(m) => {
+        } if crate::MaxSize::from_raw(m).as_limit().is_some()
+            && native_w.max(native_h) >= f64::from(m) =>
+        {
             if ratio > 1.0 {
                 ((f64::from(m) / ratio).ceil(), f64::from(m))
             } else {
@@ -105,8 +107,8 @@ pub fn asset_bands(
             Some(indexes) => indexes
                 .iter()
                 .map(|&i| {
-                    usize::from(i)
-                        .checked_sub(1)
+                    crate::BandIndex::new(i.into())
+                        .map(crate::BandIndex::zero_based)
                         .filter(|i| *i < bands)
                         .ok_or_else(|| {
                             let known: Vec<String> = (1..=bands).map(|b| b.to_string()).collect();

@@ -1084,7 +1084,7 @@ impl<S: CogBlockStore> DatasetReader for StacMultiEpochReader<S> {
         let rewritten_expr = self.rewritten_expr.clone();
         let opts = opts.clone();
         async move {
-            let (w, h) = if opts.max_size == 0
+            let (w, h) = if opts.size() == crate::MaxSize::Native
                 && let Some(first) = assets.first()
             {
                 let reference = asset_dataset_info_with_ortho(&ctx, first, &opts.ortho)?;

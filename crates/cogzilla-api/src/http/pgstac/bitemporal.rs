@@ -647,7 +647,7 @@ async fn handle_temporal_part(
         out_bbox,
         &dst_crs,
         || {
-            let (dw, dh) = aspect_preserving_dims(out_bbox, pq.max_size);
+            let (dw, dh) = aspect_preserving_dims(out_bbox, pq.image_max_size());
             resolve_query_dims(dw, dh, pq.width, pq.height)
         },
     )
@@ -751,7 +751,7 @@ async fn handle_temporal_stats(
             rw.query.lookup,
         )
         .await?;
-        let (dw, dh) = aspect_preserving_dims(wgs_b, pq.max_size);
+        let (dw, dh) = aspect_preserving_dims(wgs_b, pq.image_max_size());
         let (out_w, out_h) = resolve_query_dims(dw, dh, pq.width, pq.height);
         let comp = composite_pg_windows_raster(
             ctx.engine,

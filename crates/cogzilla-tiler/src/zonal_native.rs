@@ -650,7 +650,10 @@ pub(crate) fn admit_exact_window(
     if proj.window().is_none() {
         return Ok(ExactWindowAdmission::Empty);
     }
-    if opts.max_size_explicit && max_size > 0 && proj_max_dim(&proj) > max_size as usize {
+    if opts.max_size_explicit
+        && let Some(limit) = crate::MaxSize::from_raw(max_size).as_limit()
+        && proj_max_dim(&proj) > limit.get() as usize
+    {
         for (i, ov) in ifds.iter().enumerate().skip(1) {
             if !validate(i) {
                 break;

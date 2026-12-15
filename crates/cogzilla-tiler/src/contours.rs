@@ -84,11 +84,9 @@ pub fn build_vector_tile_plan(
     if base_ts == 0 {
         return Err(TilerError::BadRequest("tile_size must be >= 1".into()));
     }
-    if !raw_buffer.is_finite() || raw_buffer < 0.0 {
-        return Err(TilerError::BadRequest(format!(
-            "invalid vector tile buffer {raw_buffer}: must be finite and >= 0"
-        )));
-    }
+    crate::HalfPixels::from_f64(raw_buffer.into()).map_err(|msg| {
+        TilerError::BadRequest(format!("invalid vector tile buffer {raw_buffer}: {msg}"))
+    })?;
     if f64::from(raw_buffer) > f64::from(base_ts) {
         return Err(TilerError::BadRequest(format!(
             "vector tile buffer ({raw_buffer}) cannot exceed tile_size ({base_ts})"

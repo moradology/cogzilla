@@ -314,15 +314,21 @@ fn parse_nodata_value_handles_special_floats_and_rejects_bad_input() {
 fn parse_histogram_bins_spec_validates_counts_and_edges() {
     assert_eq!(
         parse_histogram_bins_spec("10", 1000, 1001, true),
-        Ok(HistogramBinsSpec::Count(10))
+        Ok(HistogramBinsSpec::Count(
+            cogzilla_tiler::HistogramBins::new(10).unwrap()
+        ))
     );
     assert_eq!(
         parse_histogram_bins_spec(" 1 ", 1000, 1001, true),
-        Ok(HistogramBinsSpec::Count(1))
+        Ok(HistogramBinsSpec::Count(
+            cogzilla_tiler::HistogramBins::new(1).unwrap()
+        ))
     );
     assert_eq!(
         parse_histogram_bins_spec("100", 100, 101, true),
-        Ok(HistogramBinsSpec::Count(100))
+        Ok(HistogramBinsSpec::Count(
+            cogzilla_tiler::HistogramBins::new(100).unwrap()
+        ))
     );
     assert!(parse_histogram_bins_spec("0", 1000, 1001, true).is_err());
     assert!(parse_histogram_bins_spec("101", 100, 101, true).is_err());

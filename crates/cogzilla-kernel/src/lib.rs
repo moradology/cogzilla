@@ -160,6 +160,7 @@ pub use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, CodecError, Decod
 pub use cogzilla_proj::{Affine2D, CoordPlan, CrsModel, TileCoord};
 
 pub use bandmath::{SpectralExpr, fast_db_from_power};
+pub use cogzilla_raster::{TerrainOverflow, TerrainRgbSpec, TerrainRounding, TerrariumSpec};
 pub use color_formula::ColorFormula;
 pub use colormap::{
     ColormapKeys, ColormapLut, ColormapName, ColormapSpace, CustomColormap, CustomColormapLookup,

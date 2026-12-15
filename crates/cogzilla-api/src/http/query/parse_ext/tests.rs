@@ -254,8 +254,8 @@ fn sizing_quality_format_orientation_and_bounds_params() {
     assert!(errs.is_empty(), "unexpected errors: {errs:?}");
     assert_eq!(pq.tile_size, 256);
     assert_eq!(pq.tile_scale, Some(2));
-    assert!(pq.max_size_zero);
-    assert_eq!(pq.max_size, 4096);
+    assert_eq!(pq.max_size, cogzilla_tiler::MaxSize::Native);
+    assert_eq!(pq.image_max_size(), 4096);
     assert_eq!(pq.webp_quality, Some(75.6));
     assert_eq!(pq.jpeg_quality, 76);
     assert_eq!(pq.minzoom, Some(0));
@@ -272,8 +272,8 @@ fn sizing_quality_format_orientation_and_bounds_params() {
         ("orientation", "HORIZONTAL"),
     ]);
     assert!(errs_alias.is_empty());
-    assert!(!pq_alias.max_size_zero);
-    assert_eq!(pq_alias.max_size, 4096);
+    assert!(pq_alias.max_size.as_limit().is_some());
+    assert_eq!(pq_alias.image_max_size(), 4096);
     assert_eq!(pq_alias.webp_quality, None);
     assert_eq!(pq_alias.tile_format.as_deref(), Some("f32"));
     assert!(!pq_alias.orientation_vertical);
@@ -349,7 +349,12 @@ fn stats_pixel_selection_datetime_zarr_and_tiff_params() {
     ]);
     assert!(errs.is_empty(), "unexpected errors: {errs:?}");
     assert_eq!(pq.percentiles, vec![0.0, 50.0, 100.0]);
-    assert_eq!(pq.histogram_bins, Some(HistogramBinsSpec::Count(16)));
+    assert_eq!(
+        pq.histogram_bins,
+        Some(HistogramBinsSpec::Count(
+            cogzilla_tiler::HistogramBins::new(16).unwrap()
+        ))
+    );
     assert_eq!(pq.histogram_range, Some((0.0, 255.0)));
     assert_eq!(pq.categories, vec![1.0, 2.5, -3.0]);
     assert_eq!(pq.pixel_selection, Selection::Median);

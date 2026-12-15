@@ -102,7 +102,7 @@ fn empty_none_and_malformed_query_fragments_preserve_defaults() {
     assert!(none_pq.keys.is_empty());
     assert!(none_pq.errors.is_empty());
     assert_eq!(none_pq.tile_size, 256);
-    assert_eq!(none_pq.max_size, 1024);
+    assert_eq!(none_pq.image_max_size(), 1024);
     assert_eq!(none_pq.resample, ResampleMode::Nearest);
     assert_eq!(none_pq.colormap, ColormapName::Grayscale);
 

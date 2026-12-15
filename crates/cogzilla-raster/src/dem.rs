@@ -229,11 +229,16 @@ pub enum DemAlgorithm {
     /// `nodata_height` is the elevation written where the DEM has no sample; see
     /// [`DemAlgorithm::nodata_height`].
     TerrainRgb { nodata_height: Option<f32> },
+    /// Non-default quantization. Keep the original variant for Mapbox callers.
+    TerrainRgbCustom {
+        spec: crate::TerrainRgbSpec,
+        nodata_height: Option<f32>,
+    },
 }
 
 impl DemAlgorithm {
     /// The `alg_mode` written into `terrain.wgsl`'s uniform params, or `None` when the
-    /// algorithm must first resolve `radius_m` against pixel size (`Tpi { radius_m: Some(_) }`).
+    /// algorithm needs CPU quantization or must first resolve `radius_m` against pixel size (`Tpi { radius_m: Some(_) }`).
     #[inline(always)]
     pub const fn gpu_mode(self) -> Option<u32> {
         match self {
@@ -242,6 +247,7 @@ impl DemAlgorithm {
             Self::Aspect => Some(2),
             Self::Terrarium { .. } => Some(3),
             Self::TerrainRgb { .. } => Some(4),
+            Self::TerrainRgbCustom { .. } => None,
             Self::MultidirectionalHillshade { .. } => Some(5),
             Self::ShadedRelief { .. } => Some(6),
             Self::Curvature { .. } => Some(7),
@@ -298,7 +304,10 @@ impl DemAlgorithm {
     #[inline(always)]
     pub const fn halo_pixels(self) -> u32 {
         match self {
-            Self::Terrarium { .. } | Self::TerrainRgb { .. } | Self::Contours { .. } => 0,
+            Self::Terrarium { .. }
+            | Self::TerrainRgb { .. }
+            | Self::TerrainRgbCustom { .. }
+            | Self::Contours { .. } => 0,
             Self::Tpi { radius, .. } => radius as u32,
             Self::Svf { radius, .. }
             | Self::Openness { radius, .. }
@@ -343,6 +352,7 @@ impl DemAlgorithm {
         match self {
             Self::Terrarium { .. }
             | Self::TerrainRgb { .. }
+            | Self::TerrainRgbCustom { .. }
             | Self::Contours { .. }
             | Self::ShadedRelief { .. } => 3,
             Self::Hillshade { .. }
@@ -432,7 +442,10 @@ impl DemAlgorithm {
     /// through the `dem_terrain_rgb` entry point rather than the 3x3 stencil derivative path.
     #[inline(always)]
     pub const fn is_terrain_rgb_encoding(self) -> bool {
-        matches!(self, Self::Terrarium { .. } | Self::TerrainRgb { .. })
+        matches!(
+            self,
+            Self::Terrarium { .. } | Self::TerrainRgb { .. } | Self::TerrainRgbCustom { .. }
+        )
     }
 
     /// The elevation, in metres, that a terrain encoding (`Terrarium`, `TerrainRgb`) was asked
@@ -447,7 +460,9 @@ impl DemAlgorithm {
     #[inline(always)]
     pub const fn nodata_height(self) -> Option<f32> {
         match self {
-            Self::Terrarium { nodata_height } | Self::TerrainRgb { nodata_height } => nodata_height,
+            Self::Terrarium { nodata_height }
+            | Self::TerrainRgb { nodata_height }
+            | Self::TerrainRgbCustom { nodata_height, .. } => nodata_height,
             _ => None,
         }
     }
@@ -458,6 +473,10 @@ impl DemAlgorithm {
     pub const fn without_nodata_height(self) -> Self {
         match self {
             Self::Terrarium { .. } => Self::Terrarium {
+                nodata_height: None,
+            },
+            Self::TerrainRgbCustom { spec, .. } => Self::TerrainRgbCustom {
+                spec,
                 nodata_height: None,
             },
             Self::TerrainRgb { .. } => Self::TerrainRgb {
@@ -479,7 +498,10 @@ impl DemAlgorithm {
     pub const fn is_pointwise_terrain(self) -> bool {
         matches!(
             self,
-            Self::Terrarium { .. } | Self::TerrainRgb { .. } | Self::Contours { .. }
+            Self::Terrarium { .. }
+                | Self::TerrainRgb { .. }
+                | Self::TerrainRgbCustom { .. }
+                | Self::Contours { .. }
         )
     }
 }

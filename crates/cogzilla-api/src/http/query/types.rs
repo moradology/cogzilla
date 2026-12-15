@@ -5,7 +5,7 @@ use cogzilla_tiler::TilerError;
 use cogzilla_tiler::{ColorFormula, ColormapName, ResampleMode};
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::http) enum HistogramBinsSpec {
-    Count(usize),
+    Count(cogzilla_tiler::HistogramBins),
     Edges(Vec<f64>),
 }
 
@@ -42,7 +42,7 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) resample: ResampleMode,
     pub(in crate::http) reproject: ResampleMode,
     pub(in crate::http) tile_size: u32,
-    pub(in crate::http) max_size: u32,
+    pub(in crate::http) max_size: cogzilla_tiler::MaxSize,
     pub(in crate::http) width: Option<u32>,
     pub(in crate::http) height: Option<u32>,
     pub(in crate::http) orientation_vertical: bool,
@@ -74,6 +74,8 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) id_field: Option<String>,
     pub(in crate::http) columns: Option<Vec<String>>,
     pub(in crate::http) shape_mask: bool,
+    pub(in crate::http) tile_buffer: cogzilla_tiler::TileBuffer,
+    /// Effective pixels after the DEM algorithm's margin has been cropped.
     pub(in crate::http) buffer: f32,
     pub(in crate::http) alg_buffer: Option<f32>,
     pub(in crate::http) coord_crs_3857: bool,
@@ -114,6 +116,7 @@ pub(crate) struct ParsedQuery {
     /// `nodata_height` of `algorithm_params`: the elevation `terrarium` / `terrainrgb` write
     /// where the DEM has no sample.
     pub(in crate::http) nodata_height: Option<f32>,
+    pub(in crate::http) terrain_rgb: cogzilla_tiler::TerrainRgbSpec,
     pub(in crate::http) minz_opt: Option<f32>,
     pub(in crate::http) maxz_opt: Option<f32>,
     pub(in crate::http) speckle_window: u8,
@@ -143,7 +146,6 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) uv_frame: cogzilla_tiler::UvFrame,
     /// Set by `/cog/tiles`, the only route that renders vector-field algorithms.
     pub(in crate::http) vector_field_route: bool,
-    pub(in crate::http) max_size_zero: bool,
     pub(in crate::http) zarr_variable: Option<String>,
     pub(in crate::http) zarr_group: Option<String>,
     pub(in crate::http) zarr_sel: Vec<String>,
@@ -183,6 +185,11 @@ pub(crate) struct EpochWindow {
 }
 
 impl ParsedQuery {
+    /// Image grids retain their output ceiling even when native size is requested.
+    pub(in crate::http) fn image_max_size(&self) -> u32 {
+        self.max_size.capped(4096)
+    }
+
     /// Build a [`cogzilla_tiler::CustomAlgorithmInvocation`] when a custom algorithm was
     /// resolved from [`crate::TileEngine`].
     pub(in crate::http) fn custom_algorithm_invocation(
@@ -416,8 +423,13 @@ pub(in crate::http) fn parse_histogram_bins_spec(
             Err("expected strictly increasing histogram_bins edge list (2..=1001 edges)")
         }
     } else {
-        match raw.trim().parse::<usize>() {
-            Ok(n) if (1..=max_count).contains(&n) => Ok(HistogramBinsSpec::Count(n)),
+        match raw
+            .trim()
+            .parse()
+            .ok()
+            .and_then(cogzilla_tiler::HistogramBins::new)
+        {
+            Some(n) if n.get() as usize <= max_count => Ok(HistogramBinsSpec::Count(n)),
             _ => Err("expected histogram_bins in 1..=1000 or comma-separated edge list"),
         }
     }
