@@ -1245,6 +1245,73 @@ fn build_two_tile_u8_tiff(tile_dim: u32, fill: u8) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn weak_validators_reopen_on_ttl_expiry_and_isolate_disk_blocks() {
+    #[derive(Clone)]
+    struct WeakStore(bytes::Bytes);
+
+    impl crate::ByteStore for WeakStore {
+        async fn get_range(
+            &self,
+            uri: &str,
+            offset: u64,
+            len: u64,
+        ) -> Result<crate::RangeResponse, IoError> {
+            let end = (offset + len).min(self.0.len() as u64);
+            Ok(crate::RangeResponse {
+                bytes: self.0.slice(offset as usize..end as usize),
+                etag: uri.ends_with("weak.tif").then(|| "W/\"same\"".into()),
+                last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".into()),
+                total_size: Some(self.0.len() as u64),
+            })
+        }
+
+        async fn get_suffix(
+            &self,
+            _: &str,
+            _: u64,
+        ) -> Result<Option<crate::RangeResponse>, IoError> {
+            Ok(None)
+        }
+
+        async fn get_size(&self, _: &str) -> Result<Option<u64>, IoError> {
+            Ok(Some(self.0.len() as u64))
+        }
+
+        async fn get_bytes_capped(&self, _: &str, _: usize) -> Result<bytes::Bytes, IoError> {
+            unreachable!()
+        }
+
+        async fn is_unchanged(&self, _: &str, _: &crate::RemoteValidator) -> bool {
+            // Model a 304 from an origin using weak comparison.
+            true
+        }
+    }
+
+    let origin = WeakStore(build_two_tile_u8_tiff(16, 10).into());
+    let mut store = CogStore::builder()
+        .register_scheme_store("mem", origin)
+        .unwrap()
+        .build();
+    store.remote_cache_ttl = Duration::ZERO;
+    for (uri, tag) in [
+        ("mem://test/weak.tif", Some("W/\"same\"")),
+        ("mem://test/date.tif", None),
+    ] {
+        let first = store.open_uri(uri).await.unwrap();
+        let validator = first.remote_validator().unwrap();
+        assert_eq!(validator.etag.as_deref(), tag);
+        assert!(validator.last_modified.is_some());
+        assert!(!store.revalidate_uri(uri, validator).await.unwrap());
+        let second = store.open_uri(uri).await.unwrap();
+        assert_ne!(first.id, second.id);
+        assert_ne!(
+            first.disk_cache_uri().unwrap(),
+            second.disk_cache_uri().unwrap()
+        );
+    }
+}
+
+#[tokio::test]
 async fn s3_cog_revalidates_on_ttl_if_match_412_and_validator_scopes_disk_cache() {
     use crate::test_http::{MockHttpServer, MockResponse};
 

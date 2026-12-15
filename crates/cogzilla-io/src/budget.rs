@@ -935,6 +935,15 @@ impl<V> SingleflightLruCache<V> {
         }
     }
 
+    /// For callers managing their own per-source publication epochs.
+    pub(crate) async fn lock_flight(&self, key: &Arc<str>) -> EpochFlight<'_, Arc<str>> {
+        self.gate.lock_flight(key).await
+    }
+
+    pub(crate) fn detach_flights(&self, prefix: &str) {
+        self.gate.detach_matching(|key| key.starts_with(prefix));
+    }
+
     pub fn retain_keys(&self, mut keep: impl FnMut(&str) -> bool) {
         self.budget
             .remove_where(&self.map, |k, entry| (!keep(k)).then_some(entry.bytes));

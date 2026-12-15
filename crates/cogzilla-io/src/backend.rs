@@ -930,12 +930,12 @@ impl CogSource {
         }
     }
 
-    /// Revalidate a cached remote HTTP or cloud (S3, GCS, Azure) source using `If-None-Match` /
-    /// `If-Modified-Since` on a 1-byte `Range: bytes=0-0` GET (avoiding `HEAD`, which some origins
-    /// forbid).
-    /// Returns `Ok(true)` if unchanged, `Ok(false)` if modified and must be re-opened, or `Err`
-    /// if the origin reports an error (e.g. `404` when deleted).
+    /// Confirm byte identity with a conditional one-byte GET. Weak tags and
+    /// Last-Modified alone cannot establish that cached offsets are still valid.
     pub async fn revalidate_remote(&self, validator: &RemoteValidator) -> Result<bool, IoError> {
+        let Some(etag) = validator.strong_etag() else {
+            return Ok(false);
+        };
         if let Some(cloud) = self.cloud_target() {
             return match cloud {
                 CloudTarget::S3 { ctx, bucket, key } => {
@@ -961,12 +961,10 @@ impl CogSource {
                 let redacted = redact_http_url(url);
                 crate::retry::execute_revalidate_with_retry(
                     || {
-                        let mut req = client.get(url).header("Range", "bytes=0-0");
-                        if let Some(ref etag) = validator.etag {
-                            req = req.header("If-None-Match", etag);
-                        } else if let Some(ref lm) = validator.last_modified {
-                            req = req.header("If-Modified-Since", lm);
-                        }
+                        let req = client
+                            .get(url)
+                            .header("Range", "bytes=0-0")
+                            .header("If-None-Match", etag);
                         Ok((req, redacted.clone()))
                     },
                     validator,

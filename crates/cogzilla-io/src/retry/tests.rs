@@ -11,6 +11,28 @@ use crate::limiter::AimdLimiter;
 use crate::s3::{S3Config, fetch_s3_object_capped};
 use crate::test_http::{MockHttpServer, MockResponse};
 
+#[test]
+fn revalidation_requires_matching_strong_tags_on_both_sides() {
+    let strong = crate::RemoteValidator {
+        etag: Some("\"same\"".into()),
+        last_modified: None,
+    };
+    let weak = crate::RemoteValidator {
+        etag: Some("W/\"same\"".into()),
+        last_modified: None,
+    };
+    assert!(super::confirms_byte_identity(
+        &strong,
+        strong.etag.as_deref()
+    ));
+    assert!(!super::confirms_byte_identity(
+        &strong,
+        weak.etag.as_deref()
+    ));
+    assert!(!super::confirms_byte_identity(&strong, None));
+    assert!(!super::confirms_byte_identity(&weak, weak.etag.as_deref()));
+}
+
 async fn spawn_flaky_server(
     fail_count: usize,
     body: &'static [u8],

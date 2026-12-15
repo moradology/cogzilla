@@ -18,7 +18,6 @@ use crate::error::{IoError, IoMetrics, RangeResponse, RemoteValidator, io_error_
 use crate::limiter::{AimdLimiter, AimdPermit};
 use crate::range_classify::{
     PinPolicy, ReadDecision, ReadShape, ReadSpec, ResponseHead, ValidatorHeaders, classify_read,
-    matches_revalidation,
 };
 
 pub use crate::range_classify::is_retryable_status;
@@ -573,6 +572,14 @@ pub(crate) async fn finish_classified_get_response(
     })
 }
 
+// If-None-Match uses weak comparison even with a strong request tag. A 304
+// therefore needs the same strong ETag confirmation as a 200 or 206.
+fn confirms_byte_identity(validator: &RemoteValidator, echoed: Option<&str>) -> bool {
+    validator
+        .strong_etag()
+        .is_some_and(|tag| echoed == Some(tag))
+}
+
 /// Complete a single 1-byte conditional revalidation response (`304`, `200`/`206`, or retryable).
 pub(crate) async fn finish_revalidation_response(
     resp: reqwest::Response,
@@ -581,21 +588,13 @@ pub(crate) async fn finish_revalidation_response(
     ctx: AttemptContext<'_>,
 ) -> Result<bool, AttemptError> {
     let status = resp.status().as_u16();
-    if status == 304 {
-        if let Some(p) = permit {
-            p.on_success();
-        }
-        return Ok(true);
-    }
-    if status == 200 || status == 206 {
-        let (resp_etag, resp_lm) = extract_reqwest_validators(&resp);
-        let unchanged = matches_revalidation(
-            validator,
-            ValidatorHeaders {
-                etag: resp_etag.as_deref(),
-                last_modified: resp_lm.as_deref(),
-            },
-        );
+    if matches!(status, 304 | 200 | 206) {
+        let echoed = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim);
+        let unchanged = confirms_byte_identity(validator, echoed);
         drain_revalidation_206(resp, status, ctx.overall_deadline, permit).await;
         return Ok(unchanged);
     }
@@ -789,8 +788,8 @@ where
 /// Execute a 1-byte conditional revalidation GET (`Range: bytes=0-0` + `If-None-Match` or
 /// `If-Modified-Since`) through the shared retry, AIMD limiter, and `IoMetrics` pipeline.
 ///
-/// Returns `Ok(true)` when the origin reports `304 Not Modified` or returns the same
-/// `ETag`/`Last-Modified`, `Ok(false)` when the validator changed, or `Err` on HTTP/transport
+/// Returns `Ok(true)` only when the origin confirms the same strong ETag,
+/// `Ok(false)` otherwise, or `Err` on HTTP/transport
 /// failure (e.g. `404` when deleted).
 pub(crate) async fn execute_revalidate_with_retry<F>(
     build_req: F,

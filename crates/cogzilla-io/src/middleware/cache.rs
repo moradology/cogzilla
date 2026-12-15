@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -7,7 +6,7 @@ use bytes::Bytes;
 
 use crate::ConditionalBytes;
 use crate::backend::{IoError, RangeResponse, RemoteValidator, TileByteReq};
-use crate::budget::SingleflightLruCache;
+use crate::budget::{SingleflightLruCache, SourceEpochGate, SourceFetchHandle};
 use crate::byte_store::{ByteStore, MaybeSend, check_bytes_capped};
 
 #[derive(Clone)]
@@ -94,11 +93,8 @@ pub struct CachedStore<S> {
     cache: Arc<SingleflightLruCache<CachedValue>>,
     hits: Arc<AtomicU64>,
     misses: Arc<AtomicU64>,
-    /// Monotonic ticket source for conditional refreshes (ordered by issue time).
-    refresh_seq: Arc<AtomicU64>,
-    /// Highest refresh ticket published per object key, so an older in-flight conditional
-    /// refresh can never overwrite a newer publication.
-    published_seq: Arc<Mutex<HashMap<Arc<str>, u64>>>,
+    /// Serializes publication with URI invalidation and orders overlapping object reads.
+    generations: Arc<Mutex<SourceEpochGate<Arc<str>>>>,
     store_id: u64,
 }
 
@@ -130,8 +126,7 @@ impl<S> CachedStore<S> {
             )),
             hits: Arc::new(AtomicU64::new(0)),
             misses: Arc::new(AtomicU64::new(0)),
-            refresh_seq: Arc::new(AtomicU64::new(0)),
-            published_seq: Arc::new(Mutex::new(HashMap::new())),
+            generations: Arc::new(Mutex::new(SourceEpochGate::new())),
             store_id: super::next_middleware_store_id(),
         }
     }
@@ -162,32 +157,79 @@ impl<S> CachedStore<S> {
 
     /// Clear all cached ranges, suffixes, and objects.
     pub fn clear(&self) {
-        self.cache.clear();
-        self.published_seq
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-    }
-
-    /// Publish a conditional-refresh result for `key` unless a refresh with a newer ticket has
-    /// already been published (an older, slower refresh must not clobber newer metadata).
-    fn publish_refresh(&self, key: Arc<str>, entry: CachedValue, seq: u64, epoch: u64) {
-        let weight = CachedValue::entry_bytes(&key, &entry);
-        let mut published = self
-            .published_seq
+        let mut generations = self
+            .generations
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let last = published.entry(key.clone()).or_insert(0);
-        if seq > *last {
-            *last = seq;
-            self.cache.put_if_epoch(key, entry, weight, epoch);
-        }
+        generations.clear();
+        self.cache.clear();
     }
 
-    /// Evict all cached entries associated with `uri`.
+    /// Evict cached entries and retire outstanding reads associated with `uri`.
     pub fn invalidate_uri(&self, uri: &str) {
         let prefix = format!("{uri}\0");
+        let mut generations = self
+            .generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        generations.invalidate(&Arc::from(uri));
+        self.cache.detach_flights(&prefix);
         self.cache.retain_keys(|k| !k.starts_with(&prefix));
+    }
+
+    fn begin_read(&self, uri: &str) -> SourceFetchHandle<Arc<str>> {
+        self.generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .begin_fetch(Arc::from(uri))
+    }
+
+    fn publish(&self, read: &SourceFetchHandle<Arc<str>>, key: Arc<str>, entry: CachedValue) {
+        let weight = CachedValue::entry_bytes(&key, &entry);
+        let generations = self
+            .generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Ranges and suffixes have independent keys. Only whole-object writes compete
+        // for the same slot, even when the two reads used different APIs.
+        if matches!(entry, CachedValue::Object { .. }) {
+            if !generations.is_latest_or_equal(read) {
+                return;
+            }
+            generations.record_publish(read);
+        } else if !generations.is_valid(read) {
+            return;
+        }
+        self.cache.put(key, entry, weight);
+    }
+
+    async fn read_cached<Fut>(
+        &self,
+        uri: &str,
+        key: String,
+        is_fresh: impl Fn(&CachedValue) -> bool,
+        fetch: impl FnOnce() -> Fut,
+    ) -> Result<Option<CachedValue>, IoError>
+    where
+        Fut: Future<Output = Result<Option<CachedValue>, IoError>>,
+    {
+        if let Some(hit) = self.cache.get(&key).filter(&is_fresh) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(Some(hit));
+        }
+        let read = self.begin_read(uri);
+        let key: Arc<str> = Arc::from(key);
+        let _flight = self.cache.lock_flight(&key).await;
+        if let Some(hit) = self.cache.get(&key).filter(is_fresh) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(Some(hit));
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        let result = fetch().await?;
+        if let Some(entry) = &result {
+            self.publish(&read, key, entry.clone());
+        }
+        Ok(result)
     }
 
     /// Borrow the wrapped inner store.
@@ -203,7 +245,7 @@ impl<S> CachedStore<S> {
     }
 }
 
-/// Single validator shared by every cached range in `hits`, or `None` when any range lacks
+/// Strong validator shared by every cached range in `hits`, or `None` when any range lacks
 /// validator metadata or the ranges disagree (revision consistency cannot be established).
 fn consistent_validator(hits: &[(Option<String>, Option<String>)]) -> Option<RemoteValidator> {
     let (first, rest) = hits.split_first()?;
@@ -214,7 +256,7 @@ fn consistent_validator(hits: &[(Option<String>, Option<String>)]) -> Option<Rem
         etag: first.0.clone(),
         last_modified: first.1.clone(),
     };
-    v.is_present().then_some(v)
+    v.strong_etag().is_some().then_some(v)
 }
 
 #[inline]
@@ -284,41 +326,23 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                 }
             };
 
-            if let Some(CachedValue::Range { resp, .. }) = store.cache.get(&key).filter(is_fresh) {
-                store.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(resp);
-            }
-
-            let mut fetched_inner = false;
             let res = store
-                .cache
-                .get_or_try_refresh(&key, CachedValue::entry_bytes, is_fresh, |_| {
-                    fetched_inner = true;
-                    let inner = store.inner.clone();
-                    let u = uri_owned.clone();
-                    let v = val_owned.clone();
-                    async move {
-                        let resp = match v.as_ref() {
-                            Some(val) => {
-                                inner
-                                    .get_range_validated(&u, offset, len, Some(val))
-                                    .await?
-                            }
-                            None => inner.get_range(&u, offset, len).await?,
-                        };
-                        Ok::<_, IoError>(Some(CachedValue::Range {
-                            resp,
-                            from_full_resp: true,
-                        }))
-                    }
+                .read_cached(&uri_owned, key, is_fresh, || async {
+                    let resp = match val_owned.as_ref() {
+                        Some(val) => {
+                            store
+                                .inner
+                                .get_range_validated(&uri_owned, offset, len, Some(val))
+                                .await?
+                        }
+                        None => store.inner.get_range(&uri_owned, offset, len).await?,
+                    };
+                    Ok(Some(CachedValue::Range {
+                        resp,
+                        from_full_resp: true,
+                    }))
                 })
                 .await?;
-
-            if fetched_inner {
-                store.misses.fetch_add(1, Ordering::Relaxed);
-            } else {
-                store.hits.fetch_add(1, Ordering::Relaxed);
-            }
             match res {
                 Some(CachedValue::Range { resp, .. }) => Ok(resp),
                 _ => Err(IoError::Transport(
@@ -341,31 +365,20 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                 return store.inner.get_suffix(&uri_owned, suffix_len).await;
             }
             let key = suffix_key(&uri_owned, suffix_len);
-            if let Some(CachedValue::Range { resp, .. }) = store.cache.get(&key) {
-                store.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(Some(resp));
-            }
-            let mut fetched_inner = false;
             let res = store
-                .cache
-                .get_or_try_fetch_opt(&key, CachedValue::entry_bytes, || {
-                    fetched_inner = true;
-                    let inner = store.inner.clone();
-                    let u = uri_owned.clone();
-                    async move {
-                        let opt = inner.get_suffix(&u, suffix_len).await?;
-                        Ok::<_, IoError>(opt.map(|resp| CachedValue::Range {
+                .read_cached(
+                    &uri_owned,
+                    key,
+                    |_| true,
+                    || async {
+                        let opt = store.inner.get_suffix(&uri_owned, suffix_len).await?;
+                        Ok(opt.map(|resp| CachedValue::Range {
                             resp,
                             from_full_resp: true,
                         }))
-                    }
-                })
+                    },
+                )
                 .await?;
-            if fetched_inner {
-                store.misses.fetch_add(1, Ordering::Relaxed);
-            } else {
-                store.hits.fetch_add(1, Ordering::Relaxed);
-            }
             Ok(match res {
                 Some(CachedValue::Range { resp, .. }) => Some(resp),
                 _ => None,
@@ -424,6 +437,7 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                 };
             }
 
+            let read = store.begin_read(&uri_owned);
             let mut results = vec![Bytes::new(); reqs_owned.len()];
             let mut missing_slots = Vec::new();
             let mut missing_reqs = Vec::new();
@@ -453,25 +467,17 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                 });
             }
 
-            if missing_reqs.is_empty() {
-                if hit_count > 0 {
-                    store.hits.fetch_add(hit_count, Ordering::Relaxed);
-                }
-                return Ok(results);
-            }
-
-            // Validator used to fetch the missing ranges. For unvalidated batches that mix cache
-            // hits with misses, the missing ranges must come from the same revision as the hits:
-            // pin to the hits' validator, or refetch the whole batch if it cannot be established.
+            // Check all hits before returning or combining them with pinned misses.
             let mut pin = val_owned.clone();
-            let mut refetch_all = false;
-            if val_owned.is_none() && hit_count > 0 {
-                match consistent_validator(&hit_validators) {
-                    Some(v) => pin = Some(v),
-                    None => refetch_all = true,
-                }
+            if hit_count > 0 && pin.is_none() {
+                pin = consistent_validator(&hit_validators);
             }
-            if refetch_all {
+            if hit_count > 0
+                && pin
+                    .as_ref()
+                    .and_then(RemoteValidator::strong_etag)
+                    .is_none()
+            {
                 missing_slots = (0..reqs_owned.len()).collect();
                 missing_reqs = reqs_owned
                     .iter()
@@ -488,10 +494,12 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
             if hit_count > 0 {
                 store.hits.fetch_add(hit_count, Ordering::Relaxed);
             }
+            if missing_reqs.is_empty() {
+                return Ok(results);
+            }
             store
                 .misses
                 .fetch_add(missing_reqs.len() as u64, Ordering::Relaxed);
-            let epoch = store.cache.clear_epoch();
             let fetched = match pin.as_ref() {
                 Some(v) => {
                     match store
@@ -553,8 +561,7 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                     },
                     from_full_resp: false,
                 };
-                let weight = CachedValue::entry_bytes(&key, &entry);
-                store.cache.put_if_epoch(key, entry, weight, epoch);
+                store.publish(&read, key, entry);
                 results[slot] = bytes;
             }
             Ok(results)
@@ -574,39 +581,21 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                 return store.inner.get_bytes_capped(&uri_owned, max_bytes).await;
             }
             let key = object_key(&uri_owned);
-            if let Some(CachedValue::Object { bytes, .. }) = store.cache.get(&key) {
-                store.hits.fetch_add(1, Ordering::Relaxed);
-                return check_bytes_capped(bytes, max_bytes);
-            }
-
-            let mut fetched_inner = false;
             let res = store
-                .cache
-                .get_or_try_refresh(
-                    &key,
-                    CachedValue::entry_bytes,
-                    |v| matches!(v, CachedValue::Object { .. }),
-                    |_| {
-                        fetched_inner = true;
-                        let inner = store.inner.clone();
-                        let u = uri_owned.clone();
-                        async move {
-                            let bytes = inner.get_bytes_capped(&u, max_bytes).await?;
-                            Ok::<_, IoError>(Some(CachedValue::Object {
-                                bytes,
-                                validator: None,
-                                from_conditional: false,
-                            }))
-                        }
+                .read_cached(
+                    &uri_owned,
+                    key,
+                    |_| true,
+                    || async {
+                        let bytes = store.inner.get_bytes_capped(&uri_owned, max_bytes).await?;
+                        Ok(Some(CachedValue::Object {
+                            bytes,
+                            validator: None,
+                            from_conditional: false,
+                        }))
                     },
                 )
                 .await?;
-
-            if fetched_inner {
-                store.misses.fetch_add(1, Ordering::Relaxed);
-            } else {
-                store.hits.fetch_add(1, Ordering::Relaxed);
-            }
             match res {
                 Some(CachedValue::Object { bytes, .. }) => check_bytes_capped(bytes, max_bytes),
                 _ => Err(IoError::Transport(
@@ -640,8 +629,7 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
         async move {
             // Conditional requests with a pinned validator must revalidate with the inner store.
             if let Some(val) = val_owned {
-                let epoch = store.cache.clear_epoch();
-                let seq = store.refresh_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                let read = store.begin_read(&uri_owned);
                 let res = store
                     .inner
                     .get_object_conditional(&uri_owned, max_bytes, Some(&val))
@@ -658,7 +646,7 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                         validator: validator.clone(),
                         from_conditional: true,
                     };
-                    store.publish_refresh(key, entry, seq, epoch);
+                    store.publish(&read, key, entry);
                 }
                 return Ok(res);
             }
@@ -672,23 +660,10 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                     .await;
             }
             let key = object_key(&uri_owned);
-            if let Some(CachedValue::Object {
-                bytes,
-                validator,
-                from_conditional: true,
-            }) = store.cache.get(&key)
-            {
-                store.hits.fetch_add(1, Ordering::Relaxed);
-                let bytes = check_bytes_capped(bytes, max_bytes)?;
-                return Ok(ConditionalBytes::Modified { bytes, validator });
-            }
-
-            let mut fetched_inner = false;
             let res = store
-                .cache
-                .get_or_try_refresh(
-                    &key,
-                    CachedValue::entry_bytes,
+                .read_cached(
+                    &uri_owned,
+                    key,
                     |v| {
                         matches!(
                             v,
@@ -698,31 +673,24 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                             }
                         )
                     },
-                    |_| {
-                        fetched_inner = true;
-                        let inner = store.inner.clone();
-                        let u = uri_owned.clone();
-                        async move {
-                            match inner.get_object_conditional(&u, max_bytes, None).await? {
-                                ConditionalBytes::Modified { bytes, validator } => {
-                                    Ok::<_, IoError>(Some(CachedValue::Object {
-                                        bytes,
-                                        validator,
-                                        from_conditional: true,
-                                    }))
-                                }
-                                ConditionalBytes::NotModified => Ok(None),
+                    || async {
+                        match store
+                            .inner
+                            .get_object_conditional(&uri_owned, max_bytes, None)
+                            .await?
+                        {
+                            ConditionalBytes::Modified { bytes, validator } => {
+                                Ok(Some(CachedValue::Object {
+                                    bytes,
+                                    validator,
+                                    from_conditional: true,
+                                }))
                             }
+                            ConditionalBytes::NotModified => Ok(None),
                         }
                     },
                 )
                 .await?;
-
-            if fetched_inner {
-                store.misses.fetch_add(1, Ordering::Relaxed);
-            } else {
-                store.hits.fetch_add(1, Ordering::Relaxed);
-            }
             match res {
                 Some(CachedValue::Object {
                     bytes, validator, ..
@@ -769,8 +737,10 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
 
 #[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::atomic::AtomicUsize;
 
+    use futures_util::FutureExt;
     use tokio::sync::Notify;
 
     use super::*;
@@ -779,7 +749,7 @@ mod tests {
     const URI: &str = "mem://cache-consistency/obj";
 
     /// Minimal origin: a single object whose revision (`etag` + fill byte) can be swapped, and
-    /// whose pinned conditional reads can be held open to force completion reordering.
+    /// whose object reads can be held open to force completion reordering.
     #[derive(Clone)]
     struct RevStore {
         rev: Arc<Mutex<(String, u8)>>,
@@ -809,7 +779,11 @@ mod tests {
             len: u64,
         ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
             let (etag, fill) = self.rev.lock().unwrap().clone();
+            let pending = self.gates.lock().unwrap().get(&etag).cloned();
             async move {
+                if let Some(gate) = pending {
+                    gate.notified().await;
+                }
                 Ok(RangeResponse {
                     bytes: Bytes::from(vec![fill; len as usize]),
                     etag: Some(etag),
@@ -832,7 +806,9 @@ mod tests {
         }
 
         async fn get_bytes_capped(&self, _uri: &str, _max_bytes: usize) -> Result<Bytes, IoError> {
-            Err(IoError::Transport("unexpected unconditional read".into()))
+            let (rev, _) = self.rev.lock().unwrap().clone();
+            gate(self, &rev).notified().await;
+            Ok(Bytes::from(rev))
         }
 
         fn get_object_conditional(
@@ -841,13 +817,12 @@ mod tests {
             _max_bytes: usize,
             validator: Option<&RemoteValidator>,
         ) -> impl Future<Output = Result<ConditionalBytes, IoError>> + MaybeSend {
-            let pinned = validator.and_then(|v| v.etag.clone());
+            let pinned = validator
+                .and_then(|v| v.etag.clone())
+                .unwrap_or_else(|| self.rev.lock().unwrap().0.clone());
             let gates = self.gates.clone();
             let started = self.started.clone();
             async move {
-                let Some(pinned) = pinned else {
-                    return Err(IoError::Transport("unexpected unconditional read".into()));
-                };
                 let gate = gates
                     .lock()
                     .unwrap()
@@ -889,6 +864,118 @@ mod tests {
             etag: Some(etag.into()),
             last_modified: None,
         }
+    }
+
+    #[tokio::test]
+    async fn older_unconditional_reads_cannot_overwrite_conditional_refresh() {
+        for capped in [true, false] {
+            let origin = RevStore::new("A", 0);
+            let store = CachedStore::new(origin.clone(), 1 << 20);
+            let old = async {
+                if capped {
+                    store.get_bytes_capped(URI, 64).await.unwrap();
+                } else {
+                    store.get_object_conditional(URI, 64, None).await.unwrap();
+                }
+            };
+            tokio::pin!(old);
+            assert!(old.as_mut().now_or_never().is_none());
+            gate(&origin, "B").notify_one();
+            store
+                .get_object_conditional(URI, 64, Some(&pin("B")))
+                .await
+                .unwrap();
+            gate(&origin, "A").notify_one();
+            old.await;
+            assert_eq!(
+                store.get_bytes_capped(URI, 64).await.unwrap().as_ref(),
+                b"B"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalidate_detaches_flight_and_rejects_old_publication() {
+        let origin = RevStore::new("A", 0);
+        let store = CachedStore::new(origin.clone(), 1 << 20);
+        let old = store.get_bytes_capped(URI, 64);
+        tokio::pin!(old);
+        assert!(old.as_mut().now_or_never().is_none());
+        store.invalidate_uri(URI);
+        origin.set_rev("B", 0);
+        gate(&origin, "B").notify_one();
+        let fresh = store
+            .get_bytes_capped(URI, 64)
+            .now_or_never()
+            .expect("new read queued behind invalidated flight")
+            .unwrap();
+        assert_eq!(fresh.as_ref(), b"B");
+        gate(&origin, "A").notify_one();
+        assert_eq!(old.await.unwrap().as_ref(), b"A");
+        assert_eq!(
+            store.get_bytes_capped(URI, 64).await.unwrap().as_ref(),
+            b"B"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalidation_rejects_pending_range_and_batch_writes_only_for_that_uri() {
+        let origin = RevStore::new("A", b'A');
+        let store = CachedStore::new(origin.clone(), 1 << 20);
+        let pending = gate(&origin, "A");
+        let reqs = [TileByteReq {
+            slot: 0,
+            offset: 8,
+            len: 4,
+        }];
+        let range = store.get_range(URI, 0, 4);
+        let batch = store.get_ranges(URI, &reqs, 1);
+        let other = store.get_range("other", 0, 4);
+        tokio::pin!(range, batch, other);
+        assert!(range.as_mut().now_or_never().is_none());
+        assert!(batch.as_mut().now_or_never().is_none());
+        assert!(other.as_mut().now_or_never().is_none());
+        store.invalidate_uri(URI);
+        pending.notify_waiters();
+        range.await.unwrap();
+        batch.await.unwrap();
+        other.await.unwrap();
+        assert!(store.cache.get(&range_key(URI, 0, 4)).is_none());
+        assert!(store.cache.get(&range_key(URI, 8, 4)).is_none());
+        assert!(store.cache.get(&range_key("other", 0, 4)).is_some());
+    }
+
+    #[tokio::test]
+    async fn all_hits_must_share_a_revision() {
+        let origin = RevStore::new("\"A\"", b'A');
+        let store = CachedStore::new(origin.clone(), 1 << 20);
+        assert_eq!(
+            store.get_range(URI, 0, 4).await.unwrap().bytes.as_ref(),
+            b"AAAA"
+        );
+        origin.set_rev("\"B\"", b'B');
+        assert_eq!(
+            store.get_range(URI, 8, 4).await.unwrap().bytes.as_ref(),
+            b"BBBB"
+        );
+        let reqs = [
+            TileByteReq {
+                slot: 0,
+                offset: 0,
+                len: 4,
+            },
+            TileByteReq {
+                slot: 1,
+                offset: 8,
+                len: 4,
+            },
+        ];
+        let batch = store.get_ranges(URI, &reqs, 4).await.unwrap();
+        assert_eq!(batch, vec![Bytes::from_static(b"BBBB"); 2]);
+        // Both entries now lack validators, so another all-hit batch must refetch.
+        origin.set_rev("\"C\"", b'C');
+        let batch = store.get_ranges(URI, &reqs, 4).await.unwrap();
+        assert_eq!(batch, vec![Bytes::from_static(b"CCCC"); 2]);
     }
 
     #[tokio::test]

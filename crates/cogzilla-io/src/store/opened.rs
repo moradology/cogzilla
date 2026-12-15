@@ -361,9 +361,8 @@ impl OpenedCog {
         self.source.as_ref()
     }
 
-    /// Key for tier-2 `DiskBlockCache`: incorporates the remote `ETag`/`Last-Modified` validator
-    /// when present (for HTTP, S3, GCS, and Azure sources) so replaced remote objects never serve
-    /// stale disk-cached blocks; returns `None` for local files.
+    /// Share disk blocks across opens only when a strong ETag identifies the bytes.
+    /// Local files bypass the disk cache.
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub fn disk_cache_uri(&self) -> Option<std::borrow::Cow<'_, str>> {
         match self.freshness.as_ref()? {
@@ -373,13 +372,9 @@ impl OpenedCog {
                 validator,
                 ..
             } => {
-                match validator
-                    .etag
-                    .as_deref()
-                    .or(validator.last_modified.as_deref())
-                {
+                match validator.strong_etag() {
                     Some(tag) => Some(std::borrow::Cow::Owned(format!("{}#v={tag}", self.uri))),
-                    // Without an ETag or Last-Modified validator, scope the disk cache key to this
+                    // Without a strong ETag, scope the disk cache key to this
                     // process instance, `CogStore::store_id`, and `OpenedCog::id` so distinct
                     // stores sharing a disk cache never collide on identical first-open IDs.
                     None => {
