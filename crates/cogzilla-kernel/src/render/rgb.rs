@@ -4,6 +4,7 @@ use std::cell::RefCell;
 
 use bytes::Bytes;
 use cogzilla_proj::CoordPlan;
+use cogzilla_raster::RescaleSpec;
 
 use crate::png_fast::{
     encode_filtered_png_from_scratch, filter_sub_rgb_row, filter_sub_rgba_row, prepare_png_scratch,
@@ -13,10 +14,9 @@ use crate::source::BandSource;
 use super::{
     AxisTapTable, OutputFormat, ResampleMode, RgbStyle, SCRATCH, SeparableTables, coord_plan_scale,
     empty_tile_bytes, encode_rgba_or_rgb_tail, fast_floor_i32, fill_uv_row, for_each_pixel_in_row,
-    nearest_block_index, nearest_index, plan_separable_conv_scale, rescale_u8, safe_rescale_denom,
-    sample_bilinear, sample_bilinear_outlined, sample_cubic, sample_general_unwidened,
-    sample_nearest, sample_val, widened_plane, widened_plane_separable_into_with_tables,
-    widened_rgb_separable_stream_clean,
+    nearest_block_index, nearest_index, plan_separable_conv_scale, sample_bilinear,
+    sample_bilinear_outlined, sample_cubic, sample_general_unwidened, sample_nearest, sample_val,
+    widened_plane, widened_plane_separable_into_with_tables, widened_rgb_separable_stream_clean,
 };
 
 thread_local! {
@@ -39,8 +39,7 @@ pub(super) fn bilinear_rgb_single_block_row<const N: usize, T: Copy, F>(
     base_col: u32,
     base_row: u32,
     stride: usize,
-    inv: [f32; 3],
-    mins: [f32; 3],
+    ramps: [RescaleSpec; 3],
     row_rgb: &mut [u8],
     to_f32: F,
 ) where
@@ -81,7 +80,7 @@ pub(super) fn bilinear_rgb_single_block_row<const N: usize, T: Copy, F>(
                 // `row_rgb.len() >= N * 3`, and AVX2+FMA was checked on x86_64.
                 unsafe {
                     bilinear_rgb_single_block_row_simd::<N, T, F>(
-                        u_row, v_row, r_ptr, g_ptr, b_ptr, bc, br, stride, max_x, max_y, inv, mins,
+                        u_row, v_row, r_ptr, g_ptr, b_ptr, bc, br, stride, max_x, max_y, ramps,
                         row_rgb, &to_f32,
                     )
                 }
@@ -116,7 +115,7 @@ pub(super) fn bilinear_rgb_single_block_row<const N: usize, T: Copy, F>(
                 let top = v00 + (v10 - v00) * fx;
                 let bot = v01 + (v11 - v01) * fx;
                 let val = top + (bot - top) * fy;
-                *row_rgb.get_unchecked_mut(off + ch) = rescale_u8(val, inv[ch], mins[ch]);
+                *row_rgb.get_unchecked_mut(off + ch) = ramps[ch].apply_u8(val);
             }
         }
     }
@@ -143,8 +142,7 @@ unsafe fn bilinear_rgb_single_block_row_simd<const N: usize, T: Copy, F: Fn(T) -
     stride: usize,
     max_x: i32,
     max_y: i32,
-    inv: [f32; 3],
-    mins: [f32; 3],
+    ramps: [RescaleSpec; 3],
     row_rgb: &mut [u8],
     to_f32: &F,
 ) -> usize {
@@ -152,14 +150,6 @@ unsafe fn bilinear_rgb_single_block_row_simd<const N: usize, T: Copy, F: Fn(T) -
     unsafe {
         let v_bc = ops::splat(bc);
         let v_br = ops::splat(br);
-        let v_zero = ops::splat(0.0);
-        let v_255 = ops::splat(255.0);
-        let v_inv = [ops::splat(inv[0]), ops::splat(inv[1]), ops::splat(inv[2])];
-        let v_min = [
-            ops::splat(mins[0]),
-            ops::splat(mins[1]),
-            ops::splat(mins[2]),
-        ];
 
         let mut out_r = [0i32; ops::LANES];
         let mut out_g = [0i32; ops::LANES];
@@ -196,8 +186,7 @@ unsafe fn bilinear_rgb_single_block_row_simd<const N: usize, T: Copy, F: Fn(T) -
                     let top = ops::fma(ops::sub(v10, v00), fx, v00);
                     let bot = ops::fma(ops::sub(v11, v01), fx, v01);
                     let val = ops::fma(ops::sub(bot, top), fy, top);
-                    let scaled = ops::mul(ops::sub(val, v_min[$ch]), v_inv[$ch]);
-                    let clamped = ops::min(ops::max(scaled, v_zero), v_255);
+                    let clamped = crate::simd_f32::rescale(val, ramps[$ch]);
                     ops::store_i32_trunc(&mut $out, clamped);
                 }};
             }
@@ -224,11 +213,8 @@ unsafe fn bilinear_rgb_single_block_row_simd<const N: usize, T: Copy, F: Fn(T) -
 /// - Fast path 2: multi-block aligned grid (computes `(x, y)` and block index once per pixel instead of 3×).
 /// - Fallback: per-band `sample_nearest::<true>` for heterogeneous grids.
 #[inline(always)]
-fn is_identity_rgb(inv: [f32; 3], mins: [f32; 3]) -> bool {
-    mins == [0.0, 0.0, 0.0]
-        && (inv[0] - 1.0).abs() < 1e-6
-        && (inv[1] - 1.0).abs() < 1e-6
-        && (inv[2] - 1.0).abs() < 1e-6
+fn is_identity_rgb(ramps: [RescaleSpec; 3]) -> bool {
+    ramps == [RescaleSpec::new(0.0, 255.0); 3]
 }
 
 #[derive(Clone, Copy)]
@@ -308,8 +294,7 @@ fn sample_planar_nearest_2d_rescaled<const N: usize, T: Copy>(
     plan: &CoordPlan<N>,
     py: usize,
     (planes, geom): ([&[T]; 3], SingleBlockGeom),
-    inv: [f32; 3],
-    mins: [f32; 3],
+    ramps: [RescaleSpec; 3],
     row_rgb: &mut [u8],
     to_f32: impl Fn(T) -> f32,
 ) {
@@ -322,9 +307,9 @@ fn sample_planar_nearest_2d_rescaled<const N: usize, T: Copy>(
         let y = nearest_block_index(v_row[px], geom.br, geom.max_y);
         let o = y * geom.stride + x;
         let d = px * 3;
-        row_rgb[d] = rescale_u8(to_f32(r[o]), inv[0], mins[0]);
-        row_rgb[d + 1] = rescale_u8(to_f32(g[o]), inv[1], mins[1]);
-        row_rgb[d + 2] = rescale_u8(to_f32(b[o]), inv[2], mins[2]);
+        row_rgb[d] = ramps[0].apply_u8(to_f32(r[o]));
+        row_rgb[d + 1] = ramps[1].apply_u8(to_f32(g[o]));
+        row_rgb[d + 2] = ramps[2].apply_u8(to_f32(b[o]));
     }
 }
 
@@ -333,8 +318,7 @@ fn sample_planar_nearest_1d_rescaled<const N: usize, T: Copy>(
     planes: [&[T]; 3],
     y_off: usize,
     x_idx: &[usize; N],
-    inv: [f32; 3],
-    mins: [f32; 3],
+    ramps: [RescaleSpec; 3],
     row_rgb: &mut [u8],
     to_f32: impl Fn(T) -> f32,
 ) {
@@ -344,9 +328,9 @@ fn sample_planar_nearest_1d_rescaled<const N: usize, T: Copy>(
     for px in 0..N {
         let x = x_idx[px];
         let d = px * 3;
-        row_rgb[d] = rescale_u8(to_f32(rr[x]), inv[0], mins[0]);
-        row_rgb[d + 1] = rescale_u8(to_f32(rg[x]), inv[1], mins[1]);
-        row_rgb[d + 2] = rescale_u8(to_f32(rb[x]), inv[2], mins[2]);
+        row_rgb[d] = ramps[0].apply_u8(to_f32(rr[x]));
+        row_rgb[d + 1] = ramps[1].apply_u8(to_f32(rg[x]));
+        row_rgb[d + 2] = ramps[2].apply_u8(to_f32(rb[x]));
     }
 }
 
@@ -354,11 +338,10 @@ pub(super) fn sample_rgb_nearest_row_clean<const N: usize>(
     plan: &CoordPlan<N>,
     py: usize,
     srcs: &[BandSource<'_>; 3],
-    inv: [f32; 3],
-    mins: [f32; 3],
+    ramps: [RescaleSpec; 3],
     row_rgb: &mut [u8],
 ) {
-    let identity = is_identity_rgb(inv, mins);
+    let identity = is_identity_rgb(ramps);
 
     // Fast path 0: all 3 bands share ONE interleaved RGB8 slab (Sentinel-2 TCI, NAIP, JPEG/WebP RGB).
     if let Some((rgb0, g)) = match_single_block_rgb_interleaved(srcs) {
@@ -381,9 +364,9 @@ pub(super) fn sample_rgb_nearest_row_clean<const N: usize>(
                 let y = nearest_block_index(v_row[px], g.br, g.max_y);
                 let o = y * g.stride + x * 3;
                 let d = px * 3;
-                row_rgb[d] = rescale_u8(rgb0[o] as f32, inv[0], mins[0]);
-                row_rgb[d + 1] = rescale_u8(rgb0[o + 1] as f32, inv[1], mins[1]);
-                row_rgb[d + 2] = rescale_u8(rgb0[o + 2] as f32, inv[2], mins[2]);
+                row_rgb[d] = ramps[0].apply_u8(rgb0[o] as f32);
+                row_rgb[d + 1] = ramps[1].apply_u8(rgb0[o + 1] as f32);
+                row_rgb[d + 2] = ramps[2].apply_u8(rgb0[o + 2] as f32);
             }
         }
         return;
@@ -406,28 +389,20 @@ pub(super) fn sample_rgb_nearest_row_clean<const N: usize>(
                 row_rgb[d + 2] = b[o];
             }
         } else {
-            sample_planar_nearest_2d_rescaled(
-                plan,
-                py,
-                (planes, geom),
-                inv,
-                mins,
-                row_rgb,
-                f32::from,
-            );
+            sample_planar_nearest_2d_rescaled(plan, py, (planes, geom), ramps, row_rgb, f32::from);
         }
         return;
     }
 
     // Fast path 1b: single-block planar U16 across all 3 bands (Sentinel-2 / Landsat).
     if let Some(m) = match_single_block_rgb_planar(srcs, BandSource::single_block_u16) {
-        sample_planar_nearest_2d_rescaled(plan, py, m, inv, mins, row_rgb, f32::from);
+        sample_planar_nearest_2d_rescaled(plan, py, m, ramps, row_rgb, f32::from);
         return;
     }
 
     // Fast path 1c: single-block planar F32 across all 3 bands.
     if let Some(m) = match_single_block_rgb_planar(srcs, BandSource::single_block_flat) {
-        sample_planar_nearest_2d_rescaled(plan, py, m, inv, mins, row_rgb, |v| v);
+        sample_planar_nearest_2d_rescaled(plan, py, m, ramps, row_rgb, |v| v);
         return;
     }
 
@@ -471,9 +446,9 @@ pub(super) fn sample_rgb_nearest_row_clean<const N: usize>(
                 )
             };
             let d = px * 3;
-            row_rgb[d] = rescale_u8(r, inv[0], mins[0]);
-            row_rgb[d + 1] = rescale_u8(g, inv[1], mins[1]);
-            row_rgb[d + 2] = rescale_u8(b, inv[2], mins[2]);
+            row_rgb[d] = ramps[0].apply_u8(r);
+            row_rgb[d + 1] = ramps[1].apply_u8(g);
+            row_rgb[d + 2] = ramps[2].apply_u8(b);
         });
         return;
     }
@@ -484,9 +459,9 @@ pub(super) fn sample_rgb_nearest_row_clean<const N: usize>(
         let g = sample_nearest::<true>(&srcs[1], u, v);
         let b = sample_nearest::<true>(&srcs[2], u, v);
         let d = px * 3;
-        row_rgb[d] = rescale_u8(r, inv[0], mins[0]);
-        row_rgb[d + 1] = rescale_u8(g, inv[1], mins[1]);
-        row_rgb[d + 2] = rescale_u8(b, inv[2], mins[2]);
+        row_rgb[d] = ramps[0].apply_u8(r);
+        row_rgb[d + 1] = ramps[1].apply_u8(g);
+        row_rgb[d + 2] = ramps[2].apply_u8(b);
     });
 }
 
@@ -511,8 +486,7 @@ unsafe fn bilinear_row_rgb_u8_separable_simd<const N: usize>(
     r1_ptr: *const u8,
     max_x: i32,
     fy: f32,
-    inv: [f32; 3],
-    mins: [f32; 3],
+    ramps: [RescaleSpec; 3],
     identity: bool,
     row_rgb: &mut [u8],
 ) {
@@ -520,15 +494,7 @@ unsafe fn bilinear_row_rgb_u8_separable_simd<const N: usize>(
     unsafe {
         let v_bc = ops::splat(bc);
         let v_fy = ops::splat(fy);
-        let v_zero = ops::splat(0.0);
-        let v_255 = ops::splat(255.0);
         let v_half = ops::splat(0.5);
-        let v_inv = [ops::splat(inv[0]), ops::splat(inv[1]), ops::splat(inv[2])];
-        let v_min = [
-            ops::splat(mins[0]),
-            ops::splat(mins[1]),
-            ops::splat(mins[2]),
-        ];
 
         let mut out_r = [0i32; ops::LANES];
         let mut out_g = [0i32; ops::LANES];
@@ -565,8 +531,7 @@ unsafe fn bilinear_row_rgb_u8_separable_simd<const N: usize>(
                     let rounded = if identity {
                         ops::add(val, v_half)
                     } else {
-                        let scaled = ops::mul(ops::sub(val, v_min[$ch]), v_inv[$ch]);
-                        ops::min(ops::max(scaled, v_zero), v_255)
+                        crate::simd_f32::rescale(val, ramps[$ch])
                     };
                     ops::store_i32_trunc(&mut $out, rounded);
                 }};
@@ -599,7 +564,7 @@ unsafe fn bilinear_row_rgb_u8_separable_simd<const N: usize>(
                 *row_rgb.get_unchecked_mut(off + ch) = if identity {
                     (val + 0.5) as u8
                 } else {
-                    rescale_u8(val, inv[ch], mins[ch])
+                    ramps[ch].apply_u8(val)
                 };
             }
             px += 1;
@@ -616,8 +581,7 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
     plan: &CoordPlan<N>,
     py: usize,
     srcs: &[BandSource<'_>; 3],
-    inv: [f32; 3],
-    mins: [f32; 3],
+    ramps: [RescaleSpec; 3],
     row_rgb: &mut [u8],
 ) {
     // Fast path 0: all 3 bands share ONE interleaved RGB8 slab (Sentinel-2 TCI, NAIP, JPEG/WebP RGB)
@@ -640,10 +604,7 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
         let br_f = br as f32;
         let ptr = rgb0.as_ptr();
         let stride3 = st * 3;
-        let identity = mins == [0.0, 0.0, 0.0]
-            && (inv[0] - 1.0).abs() < 1e-6
-            && (inv[1] - 1.0).abs() < 1e-6
-            && (inv[2] - 1.0).abs() < 1e-6;
+        let identity = is_identity_rgb(ramps);
         let max_x = (st as i32 - 2).max(0);
         let max_y = ((rgb0.len() / stride3) as i32 - 2).max(0);
         if let CoordPlan::Separable1D { u, v, .. } = plan
@@ -668,7 +629,7 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
                 if use_simd {
                     unsafe {
                         bilinear_row_rgb_u8_separable_simd::<N>(
-                            u, bc_f, r0_ptr, r1_ptr, max_x, fy, inv, mins, identity, row_rgb,
+                            u, bc_f, r0_ptr, r1_ptr, max_x, fy, ramps, identity, row_rgb,
                         );
                     }
                     return;
@@ -695,7 +656,7 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
                             *row_rgb.get_unchecked_mut(off + ch) = if identity {
                                 (val + 0.5) as u8
                             } else {
-                                rescale_u8(val, inv[ch], mins[ch])
+                                ramps[ch].apply_u8(val)
                             };
                         }
                     }
@@ -736,9 +697,9 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
                     *row_rgb.get_unchecked_mut(off + 1) = (g + 0.5) as u8;
                     *row_rgb.get_unchecked_mut(off + 2) = (b + 0.5) as u8;
                 } else {
-                    *row_rgb.get_unchecked_mut(off) = rescale_u8(r, inv[0], mins[0]);
-                    *row_rgb.get_unchecked_mut(off + 1) = rescale_u8(g, inv[1], mins[1]);
-                    *row_rgb.get_unchecked_mut(off + 2) = rescale_u8(b, inv[2], mins[2]);
+                    *row_rgb.get_unchecked_mut(off) = ramps[0].apply_u8(r);
+                    *row_rgb.get_unchecked_mut(off + 1) = ramps[1].apply_u8(g);
+                    *row_rgb.get_unchecked_mut(off + 2) = ramps[2].apply_u8(b);
                 }
             }
         }
@@ -756,20 +717,9 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
         let mut u_row = [0.0f32; N];
         let mut v_row = [0.0f32; N];
         fill_uv_row(plan, py, &mut u_row, &mut v_row);
-        bilinear_rgb_single_block_row(
-            &u_row,
-            &v_row,
-            r,
-            g,
-            b,
-            bc,
-            br,
-            st,
-            inv,
-            mins,
-            row_rgb,
-            |v| v as f32,
-        );
+        bilinear_rgb_single_block_row(&u_row, &v_row, r, g, b, bc, br, st, ramps, row_rgb, |v| {
+            v as f32
+        });
         return;
     }
     if let (Some((r, bc, br, st)), Some((g, _, _, _)), Some((b, _, _, _))) = (
@@ -782,20 +732,9 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
         let mut u_row = [0.0f32; N];
         let mut v_row = [0.0f32; N];
         fill_uv_row(plan, py, &mut u_row, &mut v_row);
-        bilinear_rgb_single_block_row(
-            &u_row,
-            &v_row,
-            r,
-            g,
-            b,
-            bc,
-            br,
-            st,
-            inv,
-            mins,
-            row_rgb,
-            |v| v as f32,
-        );
+        bilinear_rgb_single_block_row(&u_row, &v_row, r, g, b, bc, br, st, ramps, row_rgb, |v| {
+            v as f32
+        });
         return;
     }
     if let (Some((r, bc, br, st)), Some((g, _, _, _)), Some((b, _, _, _))) = (
@@ -808,20 +747,7 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
         let mut u_row = [0.0f32; N];
         let mut v_row = [0.0f32; N];
         fill_uv_row(plan, py, &mut u_row, &mut v_row);
-        bilinear_rgb_single_block_row(
-            &u_row,
-            &v_row,
-            r,
-            g,
-            b,
-            bc,
-            br,
-            st,
-            inv,
-            mins,
-            row_rgb,
-            |v| v,
-        );
+        bilinear_rgb_single_block_row(&u_row, &v_row, r, g, b, bc, br, st, ramps, row_rgb, |v| v);
         return;
     }
 
@@ -942,9 +868,9 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
                     )
                 };
             let off = px * 3;
-            row_rgb[off] = rescale_u8(r, inv[0], mins[0]);
-            row_rgb[off + 1] = rescale_u8(g, inv[1], mins[1]);
-            row_rgb[off + 2] = rescale_u8(b, inv[2], mins[2]);
+            row_rgb[off] = ramps[0].apply_u8(r);
+            row_rgb[off + 1] = ramps[1].apply_u8(g);
+            row_rgb[off + 2] = ramps[2].apply_u8(b);
         });
         return;
     }
@@ -955,9 +881,9 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
         let g = sample_bilinear_outlined::<true>(&srcs[1], u, v);
         let b = sample_bilinear_outlined::<true>(&srcs[2], u, v);
         let off = px * 3;
-        row_rgb[off] = rescale_u8(r, inv[0], mins[0]);
-        row_rgb[off + 1] = rescale_u8(g, inv[1], mins[1]);
-        row_rgb[off + 2] = rescale_u8(b, inv[2], mins[2]);
+        row_rgb[off] = ramps[0].apply_u8(r);
+        row_rgb[off + 1] = ramps[1].apply_u8(g);
+        row_rgb[off + 2] = ramps[2].apply_u8(b);
     });
 }
 
@@ -1018,13 +944,12 @@ impl<'a, const N: usize> CleanRgbNearestPlan<'a, N> {
     pub(super) fn build(
         plan: &'a CoordPlan<N>,
         srcs: &[BandSource<'a>; 3],
-        inv: [f32; 3],
-        mins: [f32; 3],
+        ramps: [RescaleSpec; 3],
     ) -> Self {
         let CoordPlan::Separable1D { u, v, .. } = plan else {
             return Self::Generic;
         };
-        let identity = is_identity_rgb(inv, mins);
+        let identity = is_identity_rgb(ramps);
 
         if let Some((rgb, g)) = match_single_block_rgb_interleaved(srcs) {
             let mut x_off3 = [0usize; N];
@@ -1065,8 +990,7 @@ impl<'a, const N: usize> CleanRgbNearestPlan<'a, N> {
         plan: &CoordPlan<N>,
         py: usize,
         srcs: &[BandSource<'_>; 3],
-        inv: [f32; 3],
-        mins: [f32; 3],
+        ramps: [RescaleSpec; 3],
         row_rgb: &mut [u8],
     ) {
         match self {
@@ -1094,9 +1018,9 @@ impl<'a, const N: usize> CleanRgbNearestPlan<'a, N> {
                     for px in 0..N {
                         let o = x_off3[px];
                         let d = px * 3;
-                        row_rgb[d] = rescale_u8(row_src[o] as f32, inv[0], mins[0]);
-                        row_rgb[d + 1] = rescale_u8(row_src[o + 1] as f32, inv[1], mins[1]);
-                        row_rgb[d + 2] = rescale_u8(row_src[o + 2] as f32, inv[2], mins[2]);
+                        row_rgb[d] = ramps[0].apply_u8(row_src[o] as f32);
+                        row_rgb[d + 1] = ramps[1].apply_u8(row_src[o + 1] as f32);
+                        row_rgb[d + 2] = ramps[2].apply_u8(row_src[o + 2] as f32);
                     }
                 }
             }
@@ -1134,8 +1058,7 @@ impl<'a, const N: usize> CleanRgbNearestPlan<'a, N> {
                             *planes,
                             y_off,
                             x_idx,
-                            inv,
-                            mins,
+                            ramps,
                             row_rgb,
                             f32::from,
                         );
@@ -1145,8 +1068,7 @@ impl<'a, const N: usize> CleanRgbNearestPlan<'a, N> {
                             *planes,
                             y_off,
                             x_idx,
-                            inv,
-                            mins,
+                            ramps,
                             row_rgb,
                             f32::from,
                         );
@@ -1156,15 +1078,14 @@ impl<'a, const N: usize> CleanRgbNearestPlan<'a, N> {
                             *planes,
                             y_off,
                             x_idx,
-                            inv,
-                            mins,
+                            ramps,
                             row_rgb,
                             |x| x,
                         );
                     }
                 }
             }
-            Self::Generic => sample_rgb_nearest_row_clean(plan, py, srcs, inv, mins, row_rgb),
+            Self::Generic => sample_rgb_nearest_row_clean(plan, py, srcs, ramps, row_rgb),
         }
     }
 }
@@ -1174,8 +1095,7 @@ fn write_rgb_nonclean_px(
     row_rgba: &mut [u8],
     off: usize,
     rgb: [f32; 3],
-    inv: [f32; 3],
-    mins: [f32; 3],
+    ramps: [RescaleSpec; 3],
     fill: [f32; 3],
 ) {
     let [r, g, b] = rgb;
@@ -1188,9 +1108,9 @@ fn write_rgb_nonclean_px(
         let r = if r.is_nan() { fill[0] } else { r };
         let g = if g.is_nan() { fill[1] } else { g };
         let b = if b.is_nan() { fill[2] } else { b };
-        row_rgba[off] = rescale_u8(r, inv[0], mins[0]);
-        row_rgba[off + 1] = rescale_u8(g, inv[1], mins[1]);
-        row_rgba[off + 2] = rescale_u8(b, inv[2], mins[2]);
+        row_rgba[off] = ramps[0].apply_u8(r);
+        row_rgba[off + 1] = ramps[1].apply_u8(g);
+        row_rgba[off + 2] = ramps[2].apply_u8(b);
         row_rgba[off + 3] = 255;
     }
 }
@@ -1253,8 +1173,7 @@ fn sample_rgb_row_nonclean<const N: usize, const BILINEAR: bool>(
     plan: &CoordPlan<N>,
     py: usize,
     srcs: &[BandSource<'_>; 3],
-    inv: [f32; 3],
-    mins: [f32; 3],
+    ramps: [RescaleSpec; 3],
     fill: [f32; 3],
     row_rgba: &mut [u8],
 ) {
@@ -1284,7 +1203,7 @@ fn sample_rgb_row_nonclean<const N: usize, const BILINEAR: bool>(
             let r = sample(s0, u, v);
             let g = sample(s1, u, v);
             let b = sample(s2, u, v);
-            write_rgb_nonclean_px(row_rgba, px * 4, [r, g, b], inv, mins, fill);
+            write_rgb_nonclean_px(row_rgba, px * 4, [r, g, b], ramps, fill);
         });
         return;
     }
@@ -1324,7 +1243,7 @@ fn sample_rgb_row_nonclean<const N: usize, const BILINEAR: bool>(
             } else {
                 srcs.each_ref().map(|src| src.sample_inbounds(ux, uy))
             };
-            write_rgb_nonclean_px(row_rgba, off, rgb, inv, mins, fill);
+            write_rgb_nonclean_px(row_rgba, off, rgb, ramps, fill);
         });
     } else {
         for_each_pixel_in_row(plan, py, |px, u, v| {
@@ -1384,9 +1303,9 @@ fn sample_rgb_row_nonclean<const N: usize, const BILINEAR: bool>(
                     let r = r00 * w00 + r10 * w10 + r01 * w01 + r11 * w11;
                     let g = g00 * w00 + g10 * w10 + g01 * w01 + g11 * w11;
                     let b = b00 * w00 + b10 * w10 + b01 * w01 + b11 * w11;
-                    row_rgba[off] = rescale_u8(r, inv[0], mins[0]);
-                    row_rgba[off + 1] = rescale_u8(g, inv[1], mins[1]);
-                    row_rgba[off + 2] = rescale_u8(b, inv[2], mins[2]);
+                    row_rgba[off] = ramps[0].apply_u8(r);
+                    row_rgba[off + 1] = ramps[1].apply_u8(g);
+                    row_rgba[off + 2] = ramps[2].apply_u8(b);
                     row_rgba[off + 3] = 255;
                     return;
                 }
@@ -1394,7 +1313,7 @@ fn sample_rgb_row_nonclean<const N: usize, const BILINEAR: bool>(
             let r = sample_bilinear_outlined::<false>(s0, u, v);
             let g = sample_bilinear_outlined::<false>(s1, u, v);
             let b = sample_bilinear_outlined::<false>(s2, u, v);
-            write_rgb_nonclean_px(row_rgba, off, [r, g, b], inv, mins, fill);
+            write_rgb_nonclean_px(row_rgba, off, [r, g, b], ramps, fill);
         });
     }
 }
@@ -1572,12 +1491,7 @@ fn render_rgb_specialized<const N: usize, const BILINEAR: bool, const CLEAN: boo
     srcs: &[BandSource<'_>; 3],
     style: &RgbStyle,
 ) -> Bytes {
-    let inv = [
-        255.0 / safe_rescale_denom(style.rescale_min[0], style.rescale_max[0]),
-        255.0 / safe_rescale_denom(style.rescale_min[1], style.rescale_max[1]),
-        255.0 / safe_rescale_denom(style.rescale_min[2], style.rescale_max[2]),
-    ];
-    let mins = style.rescale_min;
+    let ramps = style.ramps();
     let fill = [
         srcs[0].nodata_fill(),
         srcs[1].nodata_fill(),
@@ -1599,19 +1513,17 @@ fn render_rgb_specialized<const N: usize, const BILINEAR: bool, const CLEAN: boo
         | OutputFormat::RawRgba => {
             if CLEAN {
                 let nearest_plan =
-                    (!BILINEAR).then(|| CleanRgbNearestPlan::build(plan, srcs, inv, mins));
+                    (!BILINEAR).then(|| CleanRgbNearestPlan::build(plan, srcs, ramps));
                 encode_packed_rgb_rows::<N, false>(style.format, |py, row_rgb| {
                     if BILINEAR {
-                        sample_rgb_bilinear_row_clean(plan, py, srcs, inv, mins, row_rgb);
+                        sample_rgb_bilinear_row_clean(plan, py, srcs, ramps, row_rgb);
                     } else if let Some(ref np) = nearest_plan {
-                        np.sample_row(plan, py, srcs, inv, mins, row_rgb);
+                        np.sample_row(plan, py, srcs, ramps, row_rgb);
                     }
                 })
             } else {
                 encode_packed_rgb_rows::<N, true>(style.format, |py, row_rgba| {
-                    sample_rgb_row_nonclean::<N, BILINEAR>(
-                        plan, py, srcs, inv, mins, fill, row_rgba,
-                    );
+                    sample_rgb_row_nonclean::<N, BILINEAR>(plan, py, srcs, ramps, fill, row_rgba);
                 })
             }
         }
@@ -1672,12 +1584,7 @@ pub fn render_rgb_bands<const N: usize>(
                             | OutputFormat::Png
                     )
                 {
-                    let inv = [
-                        255.0 / safe_rescale_denom(style.rescale_min[0], style.rescale_max[0]),
-                        255.0 / safe_rescale_denom(style.rescale_min[1], style.rescale_max[1]),
-                        255.0 / safe_rescale_denom(style.rescale_min[2], style.rescale_max[2]),
-                    ];
-                    let mins = style.rescale_min;
+                    let ramps = style.ramps();
                     return SCRATCH.with(|cell| {
                         let mut guard = cell.borrow_mut();
                         let sc = &mut *guard;
@@ -1701,9 +1608,9 @@ pub fn render_rgb_bands<const N: usize>(
                                 sink.write_row(py, |row| {
                                     for px in 0..N {
                                         let off = px * 3;
-                                        row[off] = rescale_u8(rr[px], inv[0], mins[0]);
-                                        row[off + 1] = rescale_u8(rg[px], inv[1], mins[1]);
-                                        row[off + 2] = rescale_u8(rb[px], inv[2], mins[2]);
+                                        row[off] = ramps[0].apply_u8(rr[px]);
+                                        row[off + 1] = ramps[1].apply_u8(rg[px]);
+                                        row[off + 2] = ramps[2].apply_u8(rb[px]);
                                     }
                                 });
                             },
@@ -1858,12 +1765,7 @@ fn render_rgb_from_source<const N: usize>(
     clean: bool,
     fill: [f32; 3],
 ) -> Bytes {
-    let inv = [
-        255.0 / safe_rescale_denom(style.rescale_min[0], style.rescale_max[0]),
-        255.0 / safe_rescale_denom(style.rescale_min[1], style.rescale_max[1]),
-        255.0 / safe_rescale_denom(style.rescale_min[2], style.rescale_max[2]),
-    ];
-    let mins = style.rescale_min;
+    let ramps = style.ramps();
     match style.format {
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
             encode_sampled_planes(plan, style.format, |px, py, u, v| {
@@ -1880,15 +1782,15 @@ fn render_rgb_from_source<const N: usize>(
                 encode_packed_rgb_rows::<N, false>(style.format, |py, row| {
                     source.for_each_row_pixel(plan, py, |px, [r, g, b]| {
                         let off = px * 3;
-                        row[off] = rescale_u8(r, inv[0], mins[0]);
-                        row[off + 1] = rescale_u8(g, inv[1], mins[1]);
-                        row[off + 2] = rescale_u8(b, inv[2], mins[2]);
+                        row[off] = ramps[0].apply_u8(r);
+                        row[off + 1] = ramps[1].apply_u8(g);
+                        row[off + 2] = ramps[2].apply_u8(b);
                     });
                 })
             } else {
                 encode_packed_rgb_rows::<N, true>(style.format, |py, row| {
                     source.for_each_row_pixel(plan, py, |px, rgb| {
-                        write_rgb_nonclean_px(row, px * 4, rgb, inv, mins, fill);
+                        write_rgb_nonclean_px(row, px * 4, rgb, ramps, fill);
                     });
                 })
             }

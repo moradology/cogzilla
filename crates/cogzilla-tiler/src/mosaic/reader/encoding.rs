@@ -351,7 +351,8 @@ fn encode_mosaic_planes_inner(
                 *colormap,
                 plan.custom_colormap.as_ref(),
                 plan.color_formula.as_ref(),
-            );
+            )
+            .with_palette_alpha(plan.return_mask);
             for (i, dst) in rgba.chunks_exact_mut(4).enumerate() {
                 let a = alpha_at(i);
                 let v = plane[i];
@@ -373,58 +374,17 @@ fn encode_mosaic_planes_inner(
             ..
         } if planes.len() >= 3 => {
             apply_rgba_color_formula = true;
-            let inv = [
-                255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[0], rescale_max[0]),
-                255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[1], rescale_max[1]),
-                255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[2], rescale_max[2]),
-            ];
-            let (p0, p1, p2) = (planes[0], planes[1], planes[2]);
-            let (r0, g0, b0) = (rescale_min[0], rescale_min[1], rescale_min[2]);
-            let (ir, ig, ib) = (inv[0], inv[1], inv[2]);
-            if let Some(alpha) = alpha_slice {
-                for i in 0..n {
-                    let a = alpha[i];
-                    if a == 0 {
-                        continue;
+            let ramps = cogzilla_raster::RescaleSpec::rgb(*rescale_min, *rescale_max);
+            for (i, dst) in rgba.chunks_exact_mut(4).enumerate() {
+                let a = alpha_at(i);
+                if a != 0 {
+                    for c in 0..3 {
+                        let v = planes[c][i];
+                        if v.is_finite() {
+                            dst[c] = ramps[c].apply_u8(v);
+                        }
                     }
-                    let (vr, vg, vb) = (p0[i], p1[i], p2[i]);
-                    let dst = &mut rgba[i * 4..i * 4 + 4];
-                    dst[0] = if vr.is_finite() {
-                        ((vr - r0) * ir).clamp(0.0, 255.0) as u8
-                    } else {
-                        0
-                    };
-                    dst[1] = if vg.is_finite() {
-                        ((vg - g0) * ig).clamp(0.0, 255.0) as u8
-                    } else {
-                        0
-                    };
-                    dst[2] = if vb.is_finite() {
-                        ((vb - b0) * ib).clamp(0.0, 255.0) as u8
-                    } else {
-                        0
-                    };
                     dst[3] = a;
-                }
-            } else {
-                for (i, dst) in rgba.chunks_exact_mut(4).take(n).enumerate() {
-                    let (vr, vg, vb) = (p0[i], p1[i], p2[i]);
-                    dst[0] = if vr.is_finite() {
-                        ((vr - r0) * ir).clamp(0.0, 255.0) as u8
-                    } else {
-                        0
-                    };
-                    dst[1] = if vg.is_finite() {
-                        ((vg - g0) * ig).clamp(0.0, 255.0) as u8
-                    } else {
-                        0
-                    };
-                    dst[2] = if vb.is_finite() {
-                        ((vb - b0) * ib).clamp(0.0, 255.0) as u8
-                    } else {
-                        0
-                    };
-                    dst[3] = 255;
                 }
             }
         }
@@ -434,11 +394,7 @@ fn encode_mosaic_planes_inner(
             ..
         } if raw_planes.len() >= 3 => {
             apply_rgba_color_formula = true;
-            let inv = [
-                255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[0], rescale_max[0]),
-                255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[1], rescale_max[1]),
-                255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[2], rescale_max[2]),
-            ];
+            let ramps = cogzilla_raster::RescaleSpec::rgb(*rescale_min, *rescale_max);
             for i in 0..n {
                 let a = alpha_at(i);
                 if a == 0 {
@@ -446,9 +402,9 @@ fn encode_mosaic_planes_inner(
                 }
                 let (vv, vh, diff) = (raw_planes[0][i], raw_planes[1][i], raw_planes[2][i]);
                 if vv.is_finite() && vh.is_finite() {
-                    rgba[i * 4] = ((vv - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 1] = ((vh - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 2] = ((diff - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
+                    rgba[i * 4] = ramps[0].apply_u8(vv);
+                    rgba[i * 4 + 1] = ramps[1].apply_u8(vh);
+                    rgba[i * 4 + 2] = ramps[2].apply_u8(diff);
                     rgba[i * 4 + 3] = a;
                 }
             }

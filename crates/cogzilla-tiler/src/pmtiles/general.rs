@@ -7,7 +7,7 @@ use bytes::Bytes;
 use cogzilla_codec::DecodedTile;
 use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormapLookup, DemPlaneGrid, OutputFormat, ResampleMode,
-    apply_continuous_alpha_to_rgba, colorize_f32_plane_rgba, encode_terrain_plane_rgba,
+    ScalarColorizer, apply_continuous_alpha_to_rgba, encode_terrain_plane_rgba,
     eval_dem_scalar_plane, eval_shaded_relief_plane_rgba, sample_general,
     wrap_raw_f32_as_npy_with_mask,
 };
@@ -182,11 +182,10 @@ pub fn render_pmtiles_general_terrain(
                 dy_m: d_m,
             };
             if resolved.is_colorized_rgba() {
-                let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
+                let ramp = cogzilla_raster::RescaleSpec::new(rescale.0, rescale.1);
                 let lut_rgb = &colormap.lut().rgb();
                 let sr_style = cogzilla_kernel::ShadedReliefStyle {
-                    min_val: rescale.0,
-                    inv_range: inv,
+                    ramp,
                     lut_rgb,
                     custom: custom_cmap,
                     alg: resolved,
@@ -282,13 +281,9 @@ pub fn render_pmtiles_general_terrain(
         ));
     }
 
-    let mut rgba = colorize_f32_plane_rgba(
-        &out_plane,
-        default_rescale,
-        default_cmap,
-        custom_cmap,
-        color_formula,
-    );
+    let mut rgba = ScalarColorizer::new(default_rescale, default_cmap, custom_cmap, color_formula)
+        .with_palette_alpha(opts.return_mask)
+        .colorize(&out_plane);
     Ok(finalize_pmtiles_rgba(
         &mut rgba,
         None,
@@ -421,8 +416,9 @@ pub fn render_pmtiles_general_raster(
                     opts.return_mask,
                 ));
             }
-            let mut rgba =
-                colorize_f32_plane_rgba(&p, *rescale, *colormap, custom_cmap, color_formula);
+            let mut rgba = ScalarColorizer::new(*rescale, *colormap, custom_cmap, color_formula)
+                .with_palette_alpha(opts.return_mask)
+                .colorize(&p);
             let alpha = sample_alpha_plane();
             Ok(finalize_pmtiles_rgba(
                 &mut rgba,

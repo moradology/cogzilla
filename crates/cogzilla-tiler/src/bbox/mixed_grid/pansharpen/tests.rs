@@ -85,15 +85,14 @@ fn write_pan_rgb_chunk_float_and_rgba_clamping_nan_and_offsets() {
     // 1. Float mode: preserves exact values (negative, >255, NaN), honors dst_off, leaves rgba empty.
     let mut out_planes = [vec![-1.0f32; 4], vec![-1.0f32; 4], vec![-1.0f32; 4]];
     let mut empty_rgba = Vec::new();
-    let inv = inv3([0.0, 10.0, 20.0], [100.0, 110.0, 220.0]);
+    let ramps = cogzilla_raster::RescaleSpec::rgb([0.0, 10.0, 20.0], [100.0, 110.0, 220.0]);
     write_pan_rgb_chunk(
         true,
         &mut out_planes,
         &mut empty_rgba,
         1,
         [&[-5.0, f32::NAN], &[300.5, 42.0], &[0.0, 12.25]],
-        [0.0, 10.0, 20.0],
-        inv,
+        ramps,
     );
     assert_eq!(out_planes[0][0], -1.0);
     assert_eq!(out_planes[0][1], -5.0);
@@ -110,8 +109,7 @@ fn write_pan_rgb_chunk_float_and_rgba_clamping_nan_and_offsets() {
         &mut empty_rgba,
         0,
         [&[], &[], &[]],
-        [0.0; 3],
-        inv,
+        ramps,
     );
 
     // 2. RGBA mode: per-channel scaling, [0, 255] clamping, NaN in any channel leaves pixel untouched.
@@ -119,7 +117,7 @@ fn write_pan_rgb_chunk_float_and_rgba_clamping_nan_and_offsets() {
     let mut unused_planes = [Vec::new(), Vec::new(), Vec::new()];
     let rmin = [0.0, 10.0, 20.0];
     let rmax = [100.0, 110.0, 220.0];
-    let inv = inv3(rmin, rmax);
+    let ramps = cogzilla_raster::RescaleSpec::rgb(rmin, rmax);
     // Pixels written at dst_off = 1 (slots 1..=4):
     //   slot 1: valid mid-range -> R=50 -> 127, G=60 -> 127, B=120 -> 127, A=255
     //   slot 2: out-of-range clamp -> R=-10 -> 0, G=500 -> 255, B=20 -> 0, A=255
@@ -136,8 +134,7 @@ fn write_pan_rgb_chunk_float_and_rgba_clamping_nan_and_offsets() {
             &[60.0, 500.0, 60.0, f32::NAN],
             &[120.0, 20.0, 120.0, 120.0],
         ],
-        rmin,
-        inv,
+        ramps,
     );
     write_pan_rgb_chunk(
         false,
@@ -145,8 +142,7 @@ fn write_pan_rgb_chunk_float_and_rgba_clamping_nan_and_offsets() {
         &mut rgba,
         5,
         [&[50.0], &[60.0], &[f32::NAN]],
-        rmin,
-        inv,
+        ramps,
     );
 
     assert_eq!(&rgba[0..4], &[0, 0, 0, 0]);
@@ -156,17 +152,16 @@ fn write_pan_rgb_chunk_float_and_rgba_clamping_nan_and_offsets() {
     assert_eq!(&rgba[16..20], &[0, 0, 0, 0]);
     assert_eq!(&rgba[20..24], &[0, 0, 0, 0]);
 
-    // 3. Degenerate zero-span rescale_min == rescale_max via inv3 remains finite and clamped.
+    // 3. Degenerate zero-span rescale_min == rescale_max remains finite and clamped.
     let mut deg_rgba = vec![0u8; 4];
-    let deg_inv = inv3([50.0; 3], [50.0; 3]);
+    let deg_ramps = cogzilla_raster::RescaleSpec::rgb([50.0; 3], [50.0; 3]);
     write_pan_rgb_chunk(
         false,
         &mut unused_planes,
         &mut deg_rgba,
         0,
         [&[50.0], &[60.0], &[40.0]],
-        [50.0; 3],
-        deg_inv,
+        deg_ramps,
     );
     assert_eq!(deg_rgba[0], 0);
     assert_eq!(deg_rgba[1], 255);

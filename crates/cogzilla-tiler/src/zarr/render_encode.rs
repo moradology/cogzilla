@@ -550,7 +550,7 @@ fn eval_zarr_plane_with_halo<'a>(
             default_rescale,
         }) => {
             let (rmin, rmax) = opts.rescale.unwrap_or(default_rescale);
-            let inv_range = 255.0 / cogzilla_kernel::safe_rescale_denom(rmin, rmax);
+            let ramp = cogzilla_raster::RescaleSpec::new(rmin, rmax);
             let cmap = if opts.colormap_explicit {
                 opts.colormap
             } else {
@@ -570,8 +570,7 @@ fn eval_zarr_plane_with_halo<'a>(
                 (1.0, 1.0)
             };
             let sr_style = cogzilla_kernel::ShadedReliefStyle {
-                min_val: rmin,
-                inv_range,
+                ramp,
                 lut_rgb,
                 custom: spec.custom_cmap.as_ref(),
                 alg,
@@ -824,13 +823,14 @@ pub fn encode_zarr_plane_with_halo_typed(
                 opts.colormap
             };
             let grey_npy = spec.custom_cmap.is_none() && cmap == ColormapName::Grayscale;
-            let rgba = cogzilla_kernel::colorize_f32_plane_rgba(
-                final_plane,
+            let rgba = cogzilla_kernel::ScalarColorizer::new(
                 opts.rescale.unwrap_or(default_rescale),
                 cmap,
                 spec.custom_cmap.as_ref(),
                 spec.color_formula.as_ref(),
-            );
+            )
+            .with_palette_alpha(opts.return_mask)
+            .colorize(final_plane);
             if fmt == OutputFormat::Npy && grey_npy {
                 let out_planes = 1 + usize::from(opts.return_mask);
                 let hdr = encode_npy_header("|u1", &[out_planes, h, w]);

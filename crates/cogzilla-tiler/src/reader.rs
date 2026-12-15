@@ -1163,12 +1163,15 @@ fn encode_raster_buffer_validated(
         |plane: &[f32], rescale: (f32, f32), colormap: ColormapName, rgba: &mut [u8]| {
             let (lo, hi) = rescale;
             if let Some(ref cmap) = plan.custom_colormap {
+                let colorizer =
+                    cogzilla_kernel::ScalarColorizer::new(rescale, colormap, Some(cmap), None)
+                        .with_palette_alpha(plan.return_mask);
                 for i in 0..n {
                     let v = plane[i];
                     if !v.is_finite() || alpha[i] == 0 {
                         rgba[i * 4..i * 4 + 4].copy_from_slice(&[0, 0, 0, 0]);
                     } else {
-                        let c = cmap.color(v, lo, hi);
+                        let c = colorizer.rgba(v);
                         rgba[i * 4] = c[0];
                         rgba[i * 4 + 1] = c[1];
                         rgba[i * 4 + 2] = c[2];

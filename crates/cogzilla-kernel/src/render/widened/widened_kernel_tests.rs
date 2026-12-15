@@ -516,3 +516,62 @@ fn widened_f64_tiers_and_finish_precision_2096() {
         );
     }
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn widened_padding_cannot_import_adjacent_nonfinite_samples() {
+    // An integer-centered tent of radius r has 2r-1 taps. The next
+    // column is outside support but read by the padded vector load.
+    let mode = ResampleMode::Bilinear;
+    for radius in [2, 4, 6, 8, 10] {
+        let scale = radius as f32;
+        for clean in [true, false] {
+            let sample = |neighbor| {
+                let mut band = f32_band(64, 32, |x, y| {
+                    if x == 16 + radius {
+                        neighbor
+                    } else {
+                        (x + y) as f32
+                    }
+                });
+                band.stats.no_nodata = clean;
+                let blocks = [Some(&band)];
+                let src = BandSource::new(64, 32, 64, 32, 0, 0, 1, 1, &blocks);
+                [
+                    sample_kernel_widened(&src, 16., 16., scale, 2., mode),
+                    WidenedSampler::new(mode, scale, 2.).sample(&src, 16., 16.),
+                    widened_plane_separable(&[16., 17.], &[16.], &src, mode, scale, 2.)[0],
+                ]
+            };
+            let expected = sample(17.);
+            assert!(
+                expected
+                    .iter()
+                    .all(|v| v.is_finite() && (*v - 32.).abs() < 1e-4)
+            );
+            for neighbor in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+                assert_eq!(
+                    sample(neighbor),
+                    expected,
+                    "radius={radius}, clean={clean}, neighbor={neighbor}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn zero_weight_rows_are_inactive() {
+    for taps in [4, 6, 8, 12, 16] {
+        let mut weights = vec![0.0; taps];
+        weights[1] = 1.0;
+        let mut rows = vec![f32::INFINITY; taps * 65];
+        rows[65..130].fill(42.);
+        rows[130..195].fill(f32::NEG_INFINITY);
+        rows[195..260].fill(f32::NAN);
+        let mut out = [0.; 65];
+        v_pass_clean(&rows, 65, taps, 0, &weights, &mut out);
+        assert_eq!(out, [42.; 65]);
+    }
+}

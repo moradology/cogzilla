@@ -74,6 +74,7 @@ pub mod grid;
 pub mod hash;
 pub mod mercator;
 pub mod pansharpen;
+pub mod semantics;
 #[allow(unsafe_code)]
 pub mod slab;
 pub mod speckle;
@@ -95,6 +96,10 @@ pub fn nearest_index_f64(x: f64) -> i32 {
     (f as i32).saturating_add(i32::from(x - f >= 0.5))
 }
 pub use pansharpen::{PansharpenMethod, PansharpenParams};
+pub use semantics::{
+    PopulationPolicy, RescaleSpec, Rounding, SpeckleWeightModel, filter_quantile_population,
+    sanitize_inactive_tap,
+};
 pub use slab::{
     AlignedF32Slab, BandData, BandValidity, BlockStats, DecodedBand, DecodedTile, Sample,
     SampleValue,

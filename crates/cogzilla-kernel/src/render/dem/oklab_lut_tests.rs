@@ -32,8 +32,7 @@ fn shaded_relief_fast_plan_matches_scalar_reference() {
                 penumbra_deg: 0.0,
             };
             let style = ShadedReliefStyle {
-                min_val: 0.0,
-                inv_range: 1.0,
+                ramp: cogzilla_raster::RescaleSpec::new(0.0, 255.0),
                 lut_rgb: &lut,
                 custom: None,
                 alg,

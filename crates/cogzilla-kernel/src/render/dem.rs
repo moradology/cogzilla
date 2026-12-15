@@ -23,7 +23,7 @@ use super::{
     OutputFormat, ResampleMode, SCRATCH, SingleBandStyle, WidenedSampler,
     bilinear_row_flat_dispatch, build_plte_nodata, coord_plan_scale, empty_tile_bytes,
     encode_rgba_tile, fast_floor_i32, fill_uv_row, for_each_pixel_in_row, plan_widened_scale,
-    rescale_u8, sample_cubic, sample_general_unwidened, sample_kernel_widened, sample_nearest,
+    sample_cubic, sample_general_unwidened, sample_kernel_widened, sample_nearest,
 };
 
 pub use cogzilla_raster::dem::{CurvatureKind, DemAlgorithm, OpennessKind};
@@ -657,10 +657,8 @@ pub fn oklab_modulate_rgb(rgb: [u8; 3], dot: f32, flat_dot: f32, blend_intensity
 /// Color ramp, rescale range, and DEM algorithm parameters for shaded relief evaluation.
 #[derive(Debug, Clone, Copy)]
 pub struct ShadedReliefStyle<'a> {
-    /// Minimum elevation value mapped to LUT index 0.
-    pub min_val: f32,
-    /// Precomputed inverse range `1.0 / (max_val - min_val)`.
-    pub inv_range: f32,
+    /// Elevation ramp retaining both LUT endpoints.
+    pub ramp: cogzilla_raster::RescaleSpec,
     /// 256-entry RGB colormap lookup table.
     pub lut_rgb: &'a [[u8; 3]; 256],
     /// Optional custom discrete/continuous colormap override.
@@ -839,17 +837,13 @@ impl ShadedReliefFastPlan {
         halo: usize,
         px_start: usize,
         px_end: usize,
-        min_val: f32,
-        inv_range: f32,
+        ramp: cogzilla_raster::RescaleSpec,
         dst_row: &mut [u8],
     ) -> bool {
         use core::arch::wasm32::*;
-        let v_min = f32x4_splat(min_val);
-        let v_inv = f32x4_splat(inv_range);
         let v_zero = f32x4_splat(0.0);
         let v_one = f32x4_splat(1.0);
         let v_neg_one = f32x4_splat(-1.0);
-        let v_255 = f32x4_splat(255.0);
         let v_half = f32x4_splat(0.5);
         let v_zf = f32x4_splat(self.z_factor);
         let v_neg_zf = f32x4_splat(-self.z_factor);
@@ -892,7 +886,7 @@ impl ShadedReliefFastPlan {
                     let z_c = row_c[ck];
                     let dst = &mut dst_row[(px + k) * 4..(px + k) * 4 + 4];
                     if z_c.is_finite() {
-                        let idx = rescale_u8(z_c, inv_range, min_val) as usize;
+                        let idx = ramp.apply_u8(z_c) as usize;
                         let gx = dem_gradient(row_c[ck - 1], z_c, row_c[ck + 1]);
                         let gy = dem_gradient(row_n[ck], z_c, row_s[ck]);
                         dst.copy_from_slice(&self.eval_pixel(idx, gx, gy));
@@ -905,10 +899,7 @@ impl ShadedReliefFastPlan {
                 continue;
             }
 
-            let idxs = u32x4_trunc_sat_f32x4(f32x4_pmin(
-                f32x4_pmax(f32x4_mul(f32x4_sub(vc, v_min), v_inv), v_zero),
-                v_255,
-            ));
+            let idxs = u32x4_trunc_sat_f32x4(unsafe { crate::simd_f32::rescale(vc, ramp) });
             let i0 = u32x4_extract_lane::<0>(idxs) as usize;
             let i1 = u32x4_extract_lane::<1>(idxs) as usize;
             let i2 = u32x4_extract_lane::<2>(idxs) as usize;
@@ -1051,7 +1042,7 @@ impl ShadedReliefFastPlan {
             let z_c = row_c[c];
             let dst = &mut dst_row[px * 4..px * 4 + 4];
             if z_c.is_finite() {
-                let idx = rescale_u8(z_c, inv_range, min_val) as usize;
+                let idx = ramp.apply_u8(z_c) as usize;
                 let gx = dem_gradient(row_c[c - 1], z_c, row_c[c + 1]);
                 let gy = dem_gradient(row_n[c], z_c, row_s[c]);
                 dst.copy_from_slice(&self.eval_pixel(idx, gx, gy));
@@ -1071,8 +1062,7 @@ impl ShadedReliefFastPlan {
 pub fn eval_shaded_relief_pixel(cross: [f32; 5], style: ShadedReliefStyle<'_>) -> [u8; 4] {
     let [n, w, z_c, e, s] = cross;
     let ShadedReliefStyle {
-        min_val,
-        inv_range,
+        ramp,
         lut_rgb,
         custom,
         alg,
@@ -1092,9 +1082,9 @@ pub fn eval_shaded_relief_pixel(cross: [f32; 5], style: ShadedReliefStyle<'_>) -
         return [0, 0, 0, 0];
     };
     let [r, g, b, a] = if let Some(cmap) = custom {
-        cmap.color_scaled(z_c, min_val, inv_range)
+        cmap.color(z_c, ramp.min(), ramp.max())
     } else {
-        let idx = rescale_u8(z_c, inv_range, min_val) as usize;
+        let idx = ramp.apply_u8(z_c) as usize;
         let [cr, cg, cb] = lut_rgb[idx];
         [cr, cg, cb, 255]
     };
@@ -1154,7 +1144,7 @@ pub fn eval_dem_stencil(
         } => {
             let (dot, _) =
                 hillshade_dot_from_grad(gx, gy, azimuth_deg, altitude_deg, z_factor, false);
-            (dot * 127.5 + 127.5).clamp(0.0, 255.0).trunc()
+            cogzilla_raster::Rounding::Truncate.apply_f32((dot * 127.5 + 127.5).clamp(0.0, 255.0))
         }
         DemAlgorithm::MultidirectionalHillshade {
             altitude_deg,
@@ -1174,7 +1164,7 @@ pub fn eval_dem_stencil(
                 _ => (0.0, true),
             };
             let (dot, _) = hillshade_dot_from_grad(gx, gy, az, altitude_deg, z_factor, multi);
-            (dot * 127.5 + 127.5).clamp(0.0, 255.0).trunc()
+            cogzilla_raster::Rounding::Truncate.apply_f32((dot * 127.5 + 127.5).clamp(0.0, 255.0))
         }
         DemAlgorithm::Slope { z_factor } => {
             let dz_dx = gx * inv_dx;
@@ -1374,8 +1364,7 @@ pub(super) struct HillshadeRowParams {
     pub(super) azimuth_deg: f32,
     pub(super) altitude_deg: f32,
     pub(super) z_factor: f32,
-    pub(super) inv_range: f32,
-    pub(super) min_val: f32,
+    pub(super) ramp: cogzilla_raster::RescaleSpec,
 }
 
 #[inline(always)]
@@ -1393,8 +1382,7 @@ pub(super) fn eval_hillshade_row_clean<const N: usize>(
         azimuth_deg,
         altitude_deg,
         z_factor,
-        inv_range,
-        min_val,
+        ramp,
     } = params;
     #[cfg(any(
         target_arch = "aarch64",
@@ -1438,8 +1426,7 @@ pub(super) fn eval_hillshade_row_clean<const N: usize>(
                         sun_e,
                         sun_n,
                         sun_u,
-                        inv_range,
-                        min_val,
+                        ramp,
                         out_idx,
                     )
                 }
@@ -1469,7 +1456,7 @@ pub(super) fn eval_hillshade_row_clean<const N: usize>(
                 z_factor,
             },
         );
-        out_idx[px] = rescale_u8(val, inv_range, min_val);
+        out_idx[px] = ramp.apply_u8(val);
     }
 }
 
@@ -1494,8 +1481,7 @@ unsafe fn eval_hillshade_row_clean_simd<const N: usize>(
     sun_e: f32,
     sun_n: f32,
     sun_u: f32,
-    inv_range: f32,
-    min_val: f32,
+    ramp: cogzilla_raster::RescaleSpec,
     out_idx: &mut [u8],
 ) -> usize {
     use crate::simd_f32::ops;
@@ -1509,8 +1495,6 @@ unsafe fn eval_hillshade_row_clean_simd<const N: usize>(
         let v_se = ops::splat(sun_e);
         let v_sn = ops::splat(sun_n);
         let v_su = ops::splat(sun_u);
-        let v_inv_r = ops::splat(inv_range);
-        let v_min = ops::splat(min_val);
 
         let out_ptr = out_idx.as_mut_ptr();
         let mut px = 0usize;
@@ -1531,10 +1515,7 @@ unsafe fn eval_hillshade_row_clean_simd<const N: usize>(
                 v_255,
             );
             let hs = ops::hillshade_round(hs_raw);
-            let scaled = ops::min(
-                ops::max(ops::mul(ops::sub(hs, v_min), v_inv_r), v_zero),
-                v_255,
-            );
+            let scaled = crate::simd_f32::rescale(hs, ramp);
             ops::store_u8_narrow(out_ptr.add(px), scaled);
             px += ops::LANES;
         }
@@ -2078,8 +2059,7 @@ fn eval_shaded_relief_into(
         let blend = blend_intensity.clamp(0.0, 1.0);
         if blend <= 0.0 {
             let lut_rgb = style.lut_rgb;
-            let min_val = style.min_val;
-            let inv_range = style.inv_range;
+            let ramp = style.ramp;
             for py in 0..h {
                 let r1 = (py + halo) * rw;
                 let row_off = py * w * 4;
@@ -2087,7 +2067,7 @@ fn eval_shaded_relief_into(
                     let z_c = padded[r1 + px + halo];
                     let dst = &mut rgba[row_off + px * 4..row_off + px * 4 + 4];
                     if halo_clean || z_c.is_finite() {
-                        let [r, g, b] = lut_rgb[rescale_u8(z_c, inv_range, min_val) as usize];
+                        let [r, g, b] = lut_rgb[ramp.apply_u8(z_c) as usize];
                         dst.copy_from_slice(&[r, g, b, 255]);
                     } else {
                         all_opaque = false;
@@ -2105,8 +2085,7 @@ fn eval_shaded_relief_into(
             blend,
             multidirectional,
         );
-        let min_val = style.min_val;
-        let inv_range = style.inv_range;
+        let ramp = style.ramp;
         for py in 0..h {
             let r0 = (py + halo - 1) * rw;
             let r1 = (py + halo) * rw;
@@ -2124,8 +2103,7 @@ fn eval_shaded_relief_into(
                         halo,
                         0,
                         w,
-                        min_val,
-                        inv_range,
+                        ramp,
                         &mut rgba[row_off..row_off + w * 4],
                     )
                 };
@@ -2139,12 +2117,12 @@ fn eval_shaded_relief_into(
                 let z_c = padded[r1 + c];
                 let dst = &mut rgba[row_off + px * 4..row_off + px * 4 + 4];
                 if halo_clean {
-                    let idx = rescale_u8(z_c, inv_range, min_val) as usize;
+                    let idx = ramp.apply_u8(z_c) as usize;
                     let gx = 0.5 * (padded[r1 + c + 1] - padded[r1 + c - 1]);
                     let gy = 0.5 * (padded[r2 + c] - padded[r0 + c]);
                     dst.copy_from_slice(&fast.eval_pixel(idx, gx, gy));
                 } else if z_c.is_finite() {
-                    let idx = rescale_u8(z_c, inv_range, min_val) as usize;
+                    let idx = ramp.apply_u8(z_c) as usize;
                     let gx = dem_gradient(padded[r1 + c - 1], z_c, padded[r1 + c + 1]);
                     let gy = dem_gradient(padded[r0 + c], z_c, padded[r2 + c]);
                     dst.copy_from_slice(&fast.eval_pixel(idx, gx, gy));
@@ -2338,8 +2316,7 @@ where
         );
     }
 
-    let inv_range = 255.0 / safe_rescale_denom(style.rescale_min, style.rescale_max);
-    let min_val = style.rescale_min;
+    let ramp = cogzilla_raster::RescaleSpec::new(style.rescale_min, style.rescale_max);
     let lut = style.colormap.lut();
     let stride = 1 + N;
     let total = N * stride;
@@ -2358,9 +2335,9 @@ where
                 has_nodata = true;
                 row_idx[px] = 0;
             } else if is_opaque_dem {
-                row_idx[px] = rescale_u8(val, inv_range, min_val);
+                row_idx[px] = ramp.apply_u8(val);
             } else {
-                row_idx[px] = pal.index(rescale_u8(val, inv_range, min_val));
+                row_idx[px] = pal.index(ramp.apply_u8(val));
             }
         }
         filter_sub_u8_row(row_idx, &mut img_buf[py * stride..(py + 1) * stride]);
@@ -2413,12 +2390,10 @@ pub fn render_dem_algorithm<const N: usize>(
         let elev = &sc.dem_elev[..pad * pad];
 
         if matches!(alg, DemAlgorithm::ShadedRelief { .. }) {
-            let inv_range = 255.0 / safe_rescale_denom(style.rescale_min, style.rescale_max);
-            let min_val = style.rescale_min;
+            let ramp = cogzilla_raster::RescaleSpec::new(style.rescale_min, style.rescale_max);
             let lut = style.colormap.lut();
             let sr_style = ShadedReliefStyle {
-                min_val,
-                inv_range,
+                ramp,
                 lut_rgb: lut.rgb(),
                 custom: None,
                 alg,
@@ -2555,14 +2530,12 @@ pub fn render_dem_algorithm<const N: usize>(
                 z_factor,
             } = alg
         {
-            let inv_range = 255.0 / safe_rescale_denom(style.rescale_min, style.rescale_max);
-            let min_val = style.rescale_min;
+            let ramp = cogzilla_raster::RescaleSpec::new(style.rescale_min, style.rescale_max);
             let params = HillshadeRowParams {
                 azimuth_deg,
                 altitude_deg,
                 z_factor,
-                inv_range,
-                min_val,
+                ramp,
             };
             return encode_opaque_u8_index_rows::<N>(
                 style,
@@ -2667,8 +2640,7 @@ mod shaded_relief_simd_tests {
             let v = i as u8;
             *rgb = [v, v.wrapping_mul(3), 255u8.wrapping_sub(v)];
         }
-        let min_val = 0.0f32;
-        let inv_range = 255.0 / 1000.0;
+        let ramp = cogzilla_raster::RescaleSpec::new(0.0, 1000.0);
         let halo = 1usize;
 
         for multidirectional in [false, true] {
@@ -2707,7 +2679,7 @@ mod shaded_relief_simd_tests {
                         let z_c = padded[r1 + c];
                         let dst = &mut scalar_rgba[row_off + px * 4..row_off + px * 4 + 4];
                         if z_c.is_finite() {
-                            let idx = rescale_u8(z_c, inv_range, min_val) as usize;
+                            let idx = ramp.apply_u8(z_c) as usize;
                             let gx = dem_gradient(padded[r1 + c - 1], z_c, padded[r1 + c + 1]);
                             let gy = dem_gradient(padded[r0 + c], z_c, padded[r2 + c]);
                             dst.copy_from_slice(&fast.eval_pixel(idx, gx, gy));
@@ -2730,8 +2702,7 @@ mod shaded_relief_simd_tests {
                     },
                     ShadedReliefStyle {
                         lut_rgb: &lut_rgb,
-                        min_val,
-                        inv_range,
+                        ramp,
                         custom: None,
                         alg: DemAlgorithm::ShadedRelief {
                             azimuth_deg: 315.0,

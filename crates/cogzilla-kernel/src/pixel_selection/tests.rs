@@ -823,3 +823,35 @@ fn add_f32_slice_matches_generic_add_across_selections_and_nan_signed_zero() {
         }
     }
 }
+
+#[test]
+fn median_aliases_and_iqr_share_finite_percentile_population() {
+    fn check<T: Sample>(values: &[f64], expected: [f64; 4]) {
+        let select = |method| {
+            let mut fold = Fold::<T>::try_new(method, 1, 1, None).unwrap();
+            for &v in values {
+                fold.add(std::iter::once(T::from_f64(v)), false);
+            }
+            fold.finish().unwrap().values[0].to_f64()
+        };
+        let [p49, p50, p51, iqr] =
+            ["p49", "p50", "p51", "iqr"].map(|s| select(Selection::parse(s).unwrap()));
+        assert!(p49 <= p50 && p50 <= p51);
+        assert_eq!(
+            [p49, p50, p51, iqr],
+            expected.map(|v| T::from_f64(v).to_f64())
+        );
+        for alias in ["median", "percentile_50"] {
+            assert_eq!(select(Selection::parse(alias).unwrap()), p50);
+        }
+        assert_eq!(select(Selection::Percentile(50)), p50);
+    }
+    let inf = f64::INFINITY;
+    for (values, expected) in [
+        (&[1., inf, inf][..], [1., 1., 1., 0.]),
+        (&[-inf, 1., 2., inf][..], [1.49, 1.5, 1.51, 0.5]),
+    ] {
+        check::<f32>(values, expected);
+        check::<f64>(values, expected);
+    }
+}

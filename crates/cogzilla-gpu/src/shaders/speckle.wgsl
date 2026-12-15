@@ -158,7 +158,7 @@ fn eval_speckle_from_shared(lx: u32, ly: u32, r_u: u32) -> f32 {
             let sig_noise2 = mu * mu * cu2;
             var w = 0.0;
             if (variance > sig_noise2) {
-                w = clamp((variance - sig_noise2) / (variance * (1.0 + cu2)), 0.0, 1.0);
+                w = clamp((variance - sig_noise2) / variance, 0.0, 1.0);
             }
             filtered = mu + w * (z - mu);
         } else if (params.alg_mode == 1u) {

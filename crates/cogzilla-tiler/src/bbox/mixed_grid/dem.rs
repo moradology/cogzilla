@@ -200,11 +200,10 @@ pub(super) fn eval_dem_planes<'a>(
         dy_m: dem_grid.dy_m,
     };
     if resolved.is_colorized_rgba() {
-        let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
+        let ramp = cogzilla_raster::RescaleSpec::new(rescale.0, rescale.1);
         let lut_rgb = &colormap.lut().rgb();
         let sr_style = cogzilla_kernel::ShadedReliefStyle {
-            min_val: rescale.0,
-            inv_range: inv,
+            ramp,
             lut_rgb,
             custom: custom_lut,
             alg: resolved,

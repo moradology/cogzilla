@@ -263,7 +263,7 @@ impl BandAlgorithm {
                     .ok_or_else(|| TilerError::BadRequest("no terrain colour map".into()))?
                     .lut()
                     .rgb();
-                let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(*minz as f32, *maxz as f32);
+                let ramp = cogzilla_raster::RescaleSpec::new(*minz as f32, *maxz as f32);
                 let alg = DemAlgorithm::ShadedRelief {
                     azimuth_deg: (*azimuth as f32 - 90.0).rem_euclid(360.0),
                     altitude_deg: *altitude as f32,
@@ -276,8 +276,7 @@ impl BandAlgorithm {
                     penumbra_deg: *penumbra_deg as f32,
                 };
                 let sr_style = cogzilla_kernel::ShadedReliefStyle {
-                    min_val: *minz as f32,
-                    inv_range: inv,
+                    ramp,
                     lut_rgb: lut,
                     custom: None,
                     alg,

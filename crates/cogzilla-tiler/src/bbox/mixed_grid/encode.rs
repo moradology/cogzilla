@@ -16,7 +16,7 @@ use crate::error::TilerError;
 use crate::plan::RenderStyle;
 
 use super::dem::DemOutput;
-use super::{inv3, wrap_raw_or_npy};
+use super::wrap_raw_or_npy;
 
 /// Shared derived planes and masks passed to the raw/npy and visual encoders.
 pub(super) struct EvaluatedPlanes<'a> {
@@ -333,7 +333,7 @@ fn paint_rgb_planes(
     npix: usize,
     require_all_valid: bool,
 ) {
-    let inv = inv3(rmin, rmax);
+    let ramps = cogzilla_raster::RescaleSpec::rgb(rmin, rmax);
     for i in 0..npix {
         let ch = [planes[0][i], planes[1][i], planes[2][i]];
         let valid = if require_all_valid {
@@ -344,7 +344,7 @@ fn paint_rgb_planes(
         if valid {
             for c in 0..3 {
                 let v = if ch[c].is_nan() { 0.0 } else { ch[c] };
-                rgba[i * 4 + c] = ((v - rmin[c]) * inv[c]).clamp(0.0, 255.0) as u8;
+                rgba[i * 4 + c] = ramps[c].apply_u8(v);
             }
             rgba[i * 4 + 3] = 255;
         }
@@ -379,6 +379,7 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
     let npix = w * h;
     let colorizer_for = |rescale, colormap| {
         cogzilla_kernel::ScalarColorizer::new(rescale, colormap, custom_lut, color_formula)
+            .with_palette_alpha(return_mask)
     };
 
     let mut rgba = vec![0u8; npix * 4];
@@ -531,15 +532,14 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
             rescale_max,
         } => {
             let (p0, p1) = (ev.get_plane(bands_1based[0]), ev.get_plane(bands_1based[1]));
-            let inv = inv3(*rescale_min, *rescale_max);
+            let ramps = cogzilla_raster::RescaleSpec::rgb(*rescale_min, *rescale_max);
             for i in 0..npix {
                 let vv = cogzilla_kernel::fast_db_from_power(p0[i]);
                 let vh = cogzilla_kernel::fast_db_from_power(p1[i]);
                 if !vv.is_nan() && !vh.is_nan() {
-                    rgba[i * 4] = ((vv - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 1] = ((vh - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 2] =
-                        (((vv - vh) - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
+                    rgba[i * 4] = ramps[0].apply_u8(vv);
+                    rgba[i * 4 + 1] = ramps[1].apply_u8(vh);
+                    rgba[i * 4 + 2] = ramps[2].apply_u8(vv - vh);
                     rgba[i * 4 + 3] = 255;
                 }
             }
@@ -585,7 +585,7 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                     true,
                 );
             } else {
-                let inv = inv3(*rescale_min, *rescale_max);
+                let ramps = cogzilla_raster::RescaleSpec::rgb(*rescale_min, *rescale_max);
                 let p_refs: [Vec<&[f32]>; 3] = std::array::from_fn(|c| {
                     progs[c]
                         .used_bands
@@ -609,8 +609,7 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                     }
                     if !(ch[0].is_nan() || ch[1].is_nan() || ch[2].is_nan()) {
                         for c in 0..3 {
-                            rgba[i * 4 + c] =
-                                ((ch[c] - rescale_min[c]) * inv[c]).clamp(0.0, 255.0) as u8;
+                            rgba[i * 4 + c] = ramps[c].apply_u8(ch[c]);
                         }
                         rgba[i * 4 + 3] = 255;
                     }

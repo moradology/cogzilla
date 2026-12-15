@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::sync::LazyLock;
 
 use cogzilla_proj::CoordPlan;
+use cogzilla_raster::sanitize_inactive_tap;
 
 use super::{ResampleFloat, ResampleMode, coord_plan_scale, for_each_pixel_in_row};
 use crate::source::BandSource;
@@ -176,12 +177,15 @@ impl WidenedFloat for f32 {
             let mut sum = 0.0f32;
             let mut wsum = 0.0f32;
             for (j, &wyj) in wy.iter().enumerate() {
+                if wyj == 0.0 {
+                    continue;
+                }
                 let off = base + j * stride;
                 let mut rs = 0.0f32;
                 let mut rw = 0.0f32;
                 for (i, &wxi) in wx.iter().enumerate() {
                     let s = unsafe { band.data.get_f32_unchecked(off + i) };
-                    if !s.is_nan() {
+                    if wxi != 0.0 && !s.is_nan() {
                         rs += s * wxi;
                         rw += wxi;
                     }
@@ -197,19 +201,26 @@ impl WidenedFloat for f32 {
             let mut acc = 0.0f32;
             if let Some(sl) = band.data.as_f32_slice() {
                 for (j, &wyj) in wy.iter().enumerate() {
+                    if wyj == 0.0 {
+                        continue;
+                    }
                     let row = &sl[base + j * stride..base + j * stride + nx];
                     let mut r = 0.0f32;
                     for (a, b) in row.iter().zip(wx) {
-                        r += a * b;
+                        r += sanitize_inactive_tap(*a, *b) * b;
                     }
                     acc += r * wyj;
                 }
             } else {
                 for (j, &wyj) in wy.iter().enumerate() {
+                    if wyj == 0.0 {
+                        continue;
+                    }
                     let off = base + j * stride;
                     let mut r = 0.0f32;
                     for (i, &wxi) in wx.iter().enumerate() {
-                        r += unsafe { band.data.get_f32_unchecked(off + i) } * wxi;
+                        let v = unsafe { band.data.get_f32_unchecked(off + i) };
+                        r += sanitize_inactive_tap(v, wxi) * wxi;
                     }
                     acc += r * wyj;
                 }
@@ -287,6 +298,9 @@ fn widened_accumulate_fixed<const K: usize>(
     wk[..wx.len()].copy_from_slice(wx);
     let mut col = [0.0f32; K];
     for (j, &wyj) in wy.iter().enumerate() {
+        if wyj == 0.0 {
+            continue;
+        }
         let off = base + j * stride;
         if let Some(row) = sl[off..].first_chunk::<K>() {
             for k in 0..K {
@@ -296,7 +310,7 @@ fn widened_accumulate_fixed<const K: usize>(
     }
     let mut acc = 0.0f32;
     for k in 0..K {
-        acc += col[k] * wk[k];
+        acc += sanitize_inactive_tap(col[k], wk[k]) * wk[k];
     }
     acc
 }
@@ -313,6 +327,9 @@ fn widened_accumulate_fixed_nan<const K: usize>(
     let mut col = [0.0f32; K];
     let mut colw = [0.0f32; K];
     for (j, &wyj) in wy.iter().enumerate() {
+        if wyj == 0.0 {
+            continue;
+        }
         let off = base + j * stride;
         if let Some(row) = sl[off..].first_chunk::<K>() {
             for k in 0..K {
@@ -325,7 +342,7 @@ fn widened_accumulate_fixed_nan<const K: usize>(
     let mut sum = 0.0f32;
     let mut wsum = 0.0f32;
     for k in 0..K {
-        sum += col[k] * wx[k];
+        sum += sanitize_inactive_tap(col[k], wx[k]) * wx[k];
         wsum += colw[k] * wx[k];
     }
     (sum, wsum)
@@ -367,7 +384,7 @@ fn widened_accumulate<T: WidenedFloat>(
     let mut wsum = T::ZERO;
     for (j, &wyj) in wy.iter().enumerate() {
         let ry = y0 + j as i32;
-        if ry < 0 || ry >= h_lim {
+        if wyj == T::ZERO || ry < 0 || ry >= h_lim {
             continue;
         }
         in_wy += wyj;
@@ -376,7 +393,7 @@ fn widened_accumulate<T: WidenedFloat>(
             let mut rw = T::ZERO;
             for (i, &wxi) in wx.iter().enumerate() {
                 let s = T::sample_checked(src, x0 + i as i32, ry);
-                if !s.is_nan() {
+                if wxi != T::ZERO && !s.is_nan() {
                     rs += s * wxi;
                     rw += wxi;
                 }
@@ -386,7 +403,7 @@ fn widened_accumulate<T: WidenedFloat>(
         } else {
             for (i, &wxi) in wx.iter().enumerate() {
                 let s = T::sample_checked(src, x0 + i as i32, ry);
-                if !s.is_nan() {
+                if wxi != T::ZERO && !s.is_nan() {
                     sum += s * wxi * wyj;
                     wsum += wxi * wyj;
                 }
@@ -985,6 +1002,26 @@ pub fn widened_plane<const N: usize>(
     out
 }
 
+/// Vector equivalent of `sanitize_inactive_tap`. A nonzero negative lobe
+/// is active just like a positive weight.
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+#[inline(always)]
+unsafe fn masked_taps(
+    a: *const f32,
+    b: *const f32,
+) -> (crate::simd_f32::ops::V, crate::simd_f32::ops::V) {
+    use crate::simd_f32::ops;
+    unsafe {
+        let w = ops::load(b);
+        let zero = ops::splat(0.0);
+        let inactive = ops::le(ops::abs_and_sign(w).0, zero);
+        (ops::select(inactive, zero, ops::load(a)), w)
+    }
+}
+
 /// SIMD dot product of `K` f32 taps (`K` is 4, 8, 12, or 16).
 /// Uses 4-wide `simd_f32::ops` on `aarch64` NEON and `wasm32` `simd128`, and 4-wide tree-reduced
 /// accumulators on other targets (breaking the serial FP32 dependency chain for LLVM).
@@ -997,24 +1034,19 @@ unsafe fn dot_fixed<const K: usize>(a: *const f32, b: *const f32) -> f32 {
     {
         use crate::simd_f32::ops;
         unsafe {
+            let mul = |k| {
+                let (v, w) = masked_taps(a.add(k), b.add(k));
+                ops::mul(v, w)
+            };
+            let fma = |k, acc| {
+                let (v, w) = masked_taps(a.add(k), b.add(k));
+                ops::fma(v, w, acc)
+            };
             let sum = match K {
-                4 => ops::mul(ops::load(a), ops::load(b)),
-                8 => {
-                    let v0 = ops::mul(ops::load(a), ops::load(b));
-                    ops::fma(ops::load(a.add(4)), ops::load(b.add(4)), v0)
-                }
-                12 => {
-                    let v0 = ops::mul(ops::load(a), ops::load(b));
-                    let v1 = ops::mul(ops::load(a.add(4)), ops::load(b.add(4)));
-                    ops::add(ops::fma(ops::load(a.add(8)), ops::load(b.add(8)), v0), v1)
-                }
-                16 => {
-                    let v0 = ops::mul(ops::load(a), ops::load(b));
-                    let v1 = ops::mul(ops::load(a.add(4)), ops::load(b.add(4)));
-                    let v0 = ops::fma(ops::load(a.add(8)), ops::load(b.add(8)), v0);
-                    let v1 = ops::fma(ops::load(a.add(12)), ops::load(b.add(12)), v1);
-                    ops::add(v0, v1)
-                }
+                4 => mul(0),
+                8 => fma(4, mul(0)),
+                12 => ops::add(fma(8, mul(0)), mul(4)),
+                16 => ops::add(fma(8, mul(0)), fma(12, mul(4))),
                 _ => unreachable!(),
             };
             ops::hsum(sum)
@@ -1029,10 +1061,10 @@ unsafe fn dot_fixed<const K: usize>(a: *const f32, b: *const f32) -> f32 {
         let mut k = 0;
         while k < K {
             unsafe {
-                acc[0] += *a.add(k) * *b.add(k);
-                acc[1] += *a.add(k + 1) * *b.add(k + 1);
-                acc[2] += *a.add(k + 2) * *b.add(k + 2);
-                acc[3] += *a.add(k + 3) * *b.add(k + 3);
+                for (i, lane) in acc.iter_mut().enumerate() {
+                    let w = *b.add(k + i);
+                    *lane += sanitize_inactive_tap(*a.add(k + i), w) * w;
+                }
             }
             k += 4;
         }
@@ -1052,9 +1084,10 @@ unsafe fn h_pass_fixed_avx2<const K: usize>(
     hs_row: &mut [f32],
 ) {
     use std::arch::x86_64::{
-        __m128, __m256, _mm_add_ps, _mm_add_ss, _mm_cvtss_f32, _mm_loadu_ps, _mm_movehl_ps,
-        _mm_mul_ps, _mm_shuffle_ps, _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_fmadd_ps,
-        _mm256_loadu_ps, _mm256_mul_ps,
+        __m128, __m256, _CMP_EQ_OQ, _mm_add_ps, _mm_add_ss, _mm_andnot_ps, _mm_cmpeq_ps,
+        _mm_cvtss_f32, _mm_loadu_ps, _mm_movehl_ps, _mm_mul_ps, _mm_setzero_ps, _mm_shuffle_ps,
+        _mm256_andnot_ps, _mm256_castps256_ps128, _mm256_cmp_ps, _mm256_extractf128_ps,
+        _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_setzero_ps,
     };
     #[inline(always)]
     unsafe fn hsum128(v: __m128) -> f32 {
@@ -1084,24 +1117,33 @@ unsafe fn h_pass_fixed_avx2<const K: usize>(
             let a = unsafe { seg_ptr.add(off) };
             let b = unsafe { w_ptr.add(px * K) };
             *out = unsafe {
+                let mul4 = |k| {
+                    let w = _mm_loadu_ps(b.add(k));
+                    let v =
+                        _mm_andnot_ps(_mm_cmpeq_ps(w, _mm_setzero_ps()), _mm_loadu_ps(a.add(k)));
+                    _mm_mul_ps(v, w)
+                };
+                let taps8 = |k| {
+                    let w = _mm256_loadu_ps(b.add(k));
+                    let inactive = _mm256_cmp_ps::<_CMP_EQ_OQ>(w, _mm256_setzero_ps());
+                    (_mm256_andnot_ps(inactive, _mm256_loadu_ps(a.add(k))), w)
+                };
+                let mul8 = || {
+                    let (v, w) = taps8(0);
+                    _mm256_mul_ps(v, w)
+                };
                 match K {
-                    4 => hsum128(_mm_mul_ps(_mm_loadu_ps(a), _mm_loadu_ps(b))),
-                    8 => hsum256(_mm256_mul_ps(_mm256_loadu_ps(a), _mm256_loadu_ps(b))),
+                    4 => hsum128(mul4(0)),
+                    8 => hsum256(mul8()),
                     12 => {
-                        let v8 = _mm256_mul_ps(_mm256_loadu_ps(a), _mm256_loadu_ps(b));
+                        let v8 = mul8();
                         let lo = _mm256_castps256_ps128(v8);
                         let hi = _mm256_extractf128_ps(v8, 1);
-                        let v4 = _mm_mul_ps(_mm_loadu_ps(a.add(8)), _mm_loadu_ps(b.add(8)));
-                        hsum128(_mm_add_ps(_mm_add_ps(lo, hi), v4))
+                        hsum128(_mm_add_ps(_mm_add_ps(lo, hi), mul4(8)))
                     }
                     16 => {
-                        let v0 = _mm256_mul_ps(_mm256_loadu_ps(a), _mm256_loadu_ps(b));
-                        let v1 = _mm256_fmadd_ps(
-                            _mm256_loadu_ps(a.add(8)),
-                            _mm256_loadu_ps(b.add(8)),
-                            v0,
-                        );
-                        hsum256(v1)
+                        let (v, w) = taps8(8);
+                        hsum256(_mm256_fmadd_ps(v, w, mul8()))
                     }
                     _ => unreachable!(),
                 }
@@ -1179,11 +1221,9 @@ fn h_pass_chunks4(
                     let mut v = ops::splat(0.0);
                     let mut k = 0;
                     while k < stride {
-                        v = ops::fma(
-                            ops::load(src_sl.as_ptr().add(k)),
-                            ops::load(tap_sl.as_ptr().add(k)),
-                            v,
-                        );
+                        let (value, weight) =
+                            masked_taps(src_sl.as_ptr().add(k), tap_sl.as_ptr().add(k));
+                        v = ops::fma(value, weight, v);
                         k += ops::LANES;
                     }
                     *out = ops::hsum(v);
@@ -1196,10 +1236,9 @@ fn h_pass_chunks4(
             {
                 let mut acc = [0.0f32; 4];
                 for (ac, bc) in src_sl.chunks_exact(4).zip(tap_sl.chunks_exact(4)) {
-                    acc[0] += ac[0] * bc[0];
-                    acc[1] += ac[1] * bc[1];
-                    acc[2] += ac[2] * bc[2];
-                    acc[3] += ac[3] * bc[3];
+                    for i in 0..4 {
+                        acc[i] += sanitize_inactive_tap(ac[i], bc[i]) * bc[i];
+                    }
                 }
                 *out = (acc[0] + acc[1]) + (acc[2] + acc[3]);
             }
@@ -1226,7 +1265,7 @@ fn h_pass_fixed_nan<const K: usize>(
             ) {
                 let (mut acc, mut wacc) = (0.0f32, 0.0f32);
                 for k in 0..K {
-                    let ok = !a[k].is_nan();
+                    let ok = b[k] != 0.0 && !a[k].is_nan();
                     acc += if ok { a[k] * b[k] } else { 0.0 };
                     wacc += if ok { b[k] } else { 0.0 };
                 }
@@ -1242,6 +1281,19 @@ fn h_pass_fixed_nan<const K: usize>(
 #[inline(always)]
 fn v_pass_clean(hs: &[f32], w: usize, ring: usize, st: i32, wy: &[f32], row_out: &mut [f32]) {
     let slot_of = |j: usize| (st + j as i32).rem_euclid(ring as i32) as usize * w;
+    // Skip inactive rows once per output row, outside the inner pixel loop.
+    if wy.contains(&0.0) {
+        row_out.fill(0.0);
+        for (j, &weight) in wy.iter().enumerate() {
+            if weight != 0.0 {
+                let start = slot_of(j);
+                for (dst, &v) in row_out.iter_mut().zip(&hs[start..start + w]) {
+                    *dst += v * weight;
+                }
+            }
+        }
+        return;
+    }
     match wy.len() {
         4 => {
             let (w0, w1, w2, w3) = (wy[0], wy[1], wy[2], wy[3]);
@@ -1491,7 +1543,7 @@ pub(super) fn widened_plane_separable_into_with_tables(
                                         let off = (cst - gc0) as usize;
                                         let (mut acc, mut wacc) = (0.0f32, 0.0f32);
                                         for (&a, &b) in seg[off..off + wx.len()].iter().zip(wx) {
-                                            let ok = !a.is_nan();
+                                            let ok = b != 0.0 && !a.is_nan();
                                             acc += if ok { a * b } else { 0.0 };
                                             wacc += if ok { b } else { 0.0 };
                                         }
@@ -1510,6 +1562,9 @@ pub(super) fn widened_plane_separable_into_with_tables(
                     row_out.fill(0.0);
                     wrow.fill(0.0);
                     for (j, &wj) in wy.iter().enumerate() {
+                        if wj == 0.0 {
+                            continue;
+                        }
                         let slot = (st + j as i32).rem_euclid(ring as i32) as usize;
                         for (o, &a) in row_out.iter_mut().zip(&hs[slot * w..(slot + 1) * w]) {
                             *o += a * wj;

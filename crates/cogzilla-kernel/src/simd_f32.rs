@@ -75,7 +75,7 @@ pub(crate) mod ops {
     pub(crate) unsafe fn hmax(a: V) -> f32 {
         unsafe { vmaxvq_f32(a) }
     }
-    /// Target-pinned hillshade level rounding (truncation towards zero on NEON/AVX2).
+    /// Truncate toward zero, matching `Rounding::Truncate`.
     #[inline(always)]
     pub(crate) unsafe fn hillshade_round(a: V) -> V {
         unsafe { vrndq_f32(a) }
@@ -289,7 +289,7 @@ pub(crate) mod ops {
         }
         hi
     }
-    /// Target-pinned hillshade level rounding (truncation towards zero on NEON/AVX2).
+    /// Truncate toward zero, matching `Rounding::Truncate`.
     #[target_feature(enable = "avx2")]
     #[inline]
     pub(crate) unsafe fn hillshade_round(a: V) -> V {
@@ -516,10 +516,10 @@ pub(crate) mod ops {
         unsafe { v128_store(arr.as_mut_ptr() as *mut v128, a) };
         arr[0].max(arr[1]).max(arr[2]).max(arr[3])
     }
-    /// Target-pinned hillshade level rounding (`floor(x + 0.5)` on WASM SIMD128).
+    /// Truncate toward zero, matching `Rounding::Truncate`.
     #[inline(always)]
     pub(crate) unsafe fn hillshade_round(a: V) -> V {
-        f32x4_floor(f32x4_add(a, f32x4_splat(0.5)))
+        f32x4_trunc(a)
     }
     /// Narrow `LANES` clamped `[0.0, 255.0]` `f32` lanes to `u8` and write `LANES` bytes unaligned.
     #[inline(always)]
@@ -616,6 +616,64 @@ pub(crate) mod ops {
             let r2 = u32x4_shuffle::<1, 2, 3, 4>(l2, l3);
             let r3 = v128_load(p.add(13) as *const v128);
             ([l0, l1, l2, l3], [r0, r1, r2, r3])
+        }
+    }
+}
+
+/// Vector counterpart of `RescaleSpec::apply_u8`, before narrowing.
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+#[inline]
+pub(crate) unsafe fn rescale(value: ops::V, ramp: cogzilla_raster::RescaleSpec) -> ops::V {
+    unsafe {
+        let zero = ops::splat(0.0);
+        let full = ops::splat(255.0);
+        let min = ops::splat(ramp.min());
+        let max = ops::splat(ramp.max());
+        if ramp.min() == ramp.max() {
+            return ops::select(ops::gt(value, min), full, zero);
+        }
+        let at_end = if ramp.min() < ramp.max() {
+            ops::ge(value, max)
+        } else if ramp.min() > ramp.max() {
+            ops::le(value, max)
+        } else {
+            return zero;
+        };
+        let scaled = ops::mul(ops::sub(value, min), ops::splat(ramp.scale()));
+        ops::select(at_end, full, ops::min(ops::max(scaled, zero), full))
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn hillshade_round_truncates_toward_zero() {
+    use cogzilla_raster::Rounding;
+
+    #[cfg(target_arch = "x86_64")]
+    if !std::arch::is_x86_feature_detected!("avx2") {
+        return;
+    }
+    for (x, expected) in [
+        (12.75, 12.0_f32),
+        (0.5, 0.0),
+        (-0.5, -0.0),
+        (254.99, 254.0),
+        (200.6, 200.0),
+        (-12.75, -12.0),
+        (0.0, 0.0),
+        (-0.0, -0.0),
+        (f32::NAN, f32::NAN),
+    ] {
+        let mut lanes = [0.0; ops::LANES];
+        // SAFETY: SIMD is enabled for this target and the output holds one vector.
+        unsafe { ops::store(lanes.as_mut_ptr(), ops::hillshade_round(ops::splat(x))) };
+        for got in std::iter::once(Rounding::Truncate.apply_f32(x)).chain(lanes) {
+            if expected.is_nan() {
+                assert!(got.is_nan());
+            } else {
+                assert_eq!(got.to_bits(), expected.to_bits(), "input {x}");
+            }
         }
     }
 }

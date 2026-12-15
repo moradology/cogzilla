@@ -26,7 +26,7 @@ use crate::gpu::GpuBackend;
 use crate::ortho::OrthoOptions;
 use crate::plan::RenderStyle;
 
-use super::{inv3, le_bytes_to_f32_vec, pad_bbox_for_halo, slot_band_at, wrap_raw_or_npy};
+use super::{le_bytes_to_f32_vec, pad_bbox_for_halo, slot_band_at, wrap_raw_or_npy};
 
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 fn build_band_source<'a>(
@@ -249,8 +249,7 @@ fn write_pan_rgb_chunk(
     rgba: &mut [u8],
     dst_off: usize,
     rgb: [&[f32]; 3],
-    rescale_min: [f32; 3],
-    inv: [f32; 3],
+    ramps: [cogzilla_raster::RescaleSpec; 3],
 ) {
     let [r, g, b] = rgb;
     let len = r.len();
@@ -263,9 +262,9 @@ fn write_pan_rgb_chunk(
             let (ro, go, bo) = (r[i], g[i], b[i]);
             if !(ro.is_nan() || go.is_nan() || bo.is_nan()) {
                 let px = (dst_off + i) * 4;
-                rgba[px] = ((ro - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
-                rgba[px + 1] = ((go - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
-                rgba[px + 2] = ((bo - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
+                rgba[px] = ramps[0].apply_u8(ro);
+                rgba[px + 1] = ramps[1].apply_u8(go);
+                rgba[px + 2] = ramps[2].apply_u8(bo);
                 rgba[px + 3] = 255;
             }
         }
@@ -338,7 +337,7 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
         format,
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
     );
-    let inv = inv3(rescale_min, rescale_max);
+    let ramps = cogzilla_raster::RescaleSpec::rgb(rescale_min, rescale_max);
 
     let npix = w * h;
     // Reserve aggregate working memory once at the request level (full output + one strip of
@@ -469,8 +468,7 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
                 &mut rgba,
                 row0 * w,
                 [&hpm_r[..strip_px], &hpm_g[..strip_px], &hpm_b[..strip_px]],
-                rescale_min,
-                inv,
+                ramps,
             );
         } else {
             for sy in 0..sh {
@@ -492,8 +490,7 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
                     &mut rgba,
                     (row0 + sy) * w,
                     [&row_r, &row_g, &row_b],
-                    rescale_min,
-                    inv,
+                    ramps,
                 );
             }
         }
