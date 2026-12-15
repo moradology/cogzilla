@@ -301,8 +301,8 @@ fn colorize_f32_plane_rgba_and_png_special_values_and_rescale_modes() {
         "+inf must clamp to LUT index 255"
     );
 
-    // Zero-width rescale [50, 50]: delegates to render_f32_array's safe_rescale_denom (1e-12),
-    // so values < 50 clamp to 0, == 50 map to 0, > 50 clamp to 255, NaN stays transparent.
+    // Zero-width rescale [50, 50]: matches scalar_color / rio-tiler all-zero contract
+    // (all finite values map to LUT index 0, NaN stays transparent).
     let zero_w = WasmEngine::colorize_f32_plane_rgba(&plane, 50.0, 50.0, Some("viridis"))
         .expect("zero-width rescale");
     assert_eq!(&zero_w[0..4], &[0, 0, 0, 0]);
@@ -316,7 +316,7 @@ fn colorize_f32_plane_rgba_and_png_special_values_and_rescale_modes() {
     );
     assert_eq!(
         &zero_w[16..20],
-        &[lut.rgb()[255][0], lut.rgb()[255][1], lut.rgb()[255][2], 255]
+        &[lut.rgb()[0][0], lut.rgb()[0][1], lut.rgb()[0][2], 255]
     );
 
     // Inverted rescale [100, 0]: 0.0 -> 255, 100.0 -> 0, -inf -> 255, +inf -> 0.
