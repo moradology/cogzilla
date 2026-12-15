@@ -67,11 +67,7 @@ where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
 {
-    let accept_hdr = req
-        .headers()
-        .get(hyper::header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+    let accept_hdr = crate::http::accept::joined_accept(req.headers());
     let ndjson = wants_ndjson(accept_hdr.as_deref(), pq.format_param.as_deref());
     let body_bytes = if *method == Method::POST {
         read_limited_body(req.into_body()).await?

@@ -44,6 +44,14 @@ assert_eq!(grid.cols, 256 * 5);
 assert_eq!(grid.rows, 256 * 5);
 ```
 
+## GeoParquet filter semantics
+
+For a repeated leaf such as `"scores.list.element"`, a scene matches if the complete CQL2 filter is true for at least one entry. The same entry must satisfy both sides of an `AND`. Nested lists flatten within each scene. Multiple repeated paths expand side by side, with NULL padding for shorter paths.
+
+- `scores IS NULL` tests the list itself. An empty list is present.
+- `"scores.list.element" IS NULL` matches a NULL element. Empty and NULL lists supply no entries.
+- `bbox IS NULL` and `geometry IS NULL` test the stored values independently. Computing a scene extent from WKB leaves a NULL bbox unchanged for filtering.
+
 ## Features & Toolchain Requirements
 
 - `default` = `["native-io", "c-codecs", "brotli", "parquet", "zones"]`

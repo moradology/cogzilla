@@ -255,6 +255,20 @@ pub fn fill_cell<F, G>(
     let xm = (x0 + x1) / 2;
     let ym = (y0 + y1) / 2;
 
+    if !c00.0.is_finite()
+        && !c10.0.is_finite()
+        && !c01.0.is_finite()
+        && !c11.0.is_finite()
+        && skip_all_nan_cell(x0, y0, x1, y1)
+    {
+        return;
+    }
+
+    let cm = project_px(xm, ym);
+    let ct = project_px(xm, y0);
+    let cb = project_px(xm, y1);
+    let cl = project_px(x0, ym);
+    let cr = project_px(x1, ym);
     if all_finite {
         let tx = (xm - x0) as f32 / (w as f32);
         let ty = (ym - y0) as f32 / (h as f32);
@@ -266,20 +280,29 @@ pub fn fill_cell<F, G>(
             (top_u + (bot_u - top_u) * fy, top_v + (bot_v - top_v) * fy)
         };
 
-        let cm = project_px(xm, ym);
-        if cm.0.is_finite() && cm.1.is_finite() {
-            let est_m = interp(tx, ty);
-            let err_m = (cm.0 - est_m.0).abs().max((cm.1 - est_m.1).abs());
-
-            // Fast empty-cell reject when all 5 sample points lie strictly outside on
-            // the same side and curvature is bounded.
-            let margin = 2.0 + err_m * 2.0;
-            let pts = [c00, c10, c01, c11, cm];
+        let probes = [
+            (cm, interp(tx, ty)),
+            (ct, interp(tx, 0.0)),
+            (cb, interp(tx, 1.0)),
+            (cl, interp(0.0, ty)),
+            (cr, interp(1.0, ty)),
+        ];
+        if probes
+            .iter()
+            .all(|(p, _)| p.0.is_finite() && p.1.is_finite())
+        {
+            // Curvature on opposite edges can cancel at the center. Require
+            // every probe to be outside on the same side before rejecting.
+            let err = probes.iter().fold(0.0_f32, |err, (p, est)| {
+                err.max((p.0 - est.0).abs()).max((p.1 - est.1).abs())
+            });
+            let margin = 2.0 + err * 2.0;
+            let pts = [c00, c10, c01, c11, cm, ct, cb, cl, cr];
             let all_outside = pts.iter().all(|p| p.0 < -margin)
                 || pts.iter().all(|p| p.0 > fw + margin)
                 || pts.iter().all(|p| p.1 < -margin)
                 || pts.iter().all(|p| p.1 > fh + margin);
-            if all_outside && err_m < 4.0 {
+            if all_outside && err < 4.0 {
                 return;
             }
 
@@ -293,14 +316,7 @@ pub fn fill_cell<F, G>(
                 (u_max - u_min) <= 0.35 * fw.max(4.0) && (v_max - v_min) <= 0.35 * fh.max(4.0)
             };
 
-            // Smooth-cell fast fill when center + 2 edge midpoints (+ sub-cell probes for DEMs) agree within 0.05 px
-            if jump_ok && err_m <= 0.05 {
-                let ct = project_px(xm, y0);
-                let cl = project_px(x0, ym);
-                let est_t = interp(tx, 0.0);
-                let est_l = interp(0.0, ty);
-                let err_t = (ct.0 - est_t.0).abs().max((ct.1 - est_t.1).abs());
-                let err_l = (cl.0 - est_l.0).abs().max((cl.1 - est_l.1).abs());
+            if jump_ok && err <= 0.05 {
                 let sub_ok = if cfg.check_subcell && w >= 8 && h >= 8 {
                     let xq1 = x0 + w / 4;
                     let yq1 = y0 + h / 4;
@@ -319,14 +335,7 @@ pub fn fill_cell<F, G>(
                 } else {
                     true
                 };
-                if ct.0.is_finite()
-                    && ct.1.is_finite()
-                    && cl.0.is_finite()
-                    && cl.1.is_finite()
-                    && err_t <= 0.05
-                    && err_l <= 0.05
-                    && sub_ok
-                {
+                if sub_ok {
                     let inv_w = 1.0f32 / (w as f32);
                     let inv_h = 1.0f32 / (h as f32);
                     // By convexity of bilinear interpolation, if all 4 corners lie inside
@@ -406,19 +415,9 @@ pub fn fill_cell<F, G>(
                 }
             }
         }
-    } else if !c00.0.is_finite()
-        && !c10.0.is_finite()
-        && !c01.0.is_finite()
-        && !c11.0.is_finite()
-        && skip_all_nan_cell(x0, y0, x1, y1)
-    {
-        return;
     }
 
-    // Subdivide into 4 non-overlapping quadrants
-    let q00_10 = project_px(xm, y0);
-    let q00_01 = project_px(x0, ym);
-    let q00_11 = project_px(xm, ym);
+    // Reuse the midpoint probes as corners of the non-overlapping quadrants.
     fill_cell(
         AdaptiveCell {
             x0,
@@ -426,9 +425,9 @@ pub fn fill_cell<F, G>(
             x1: xm,
             y1: ym,
             c00,
-            c10: q00_10,
-            c01: q00_01,
-            c11: q00_11,
+            c10: ct,
+            c01: cl,
+            c11: cm,
         },
         cfg,
         project_px,
@@ -441,7 +440,6 @@ pub fn fill_cell<F, G>(
     if xm < x1 {
         let q10_00 = project_px(xm + 1, y0);
         let q10_01 = project_px(xm + 1, ym);
-        let q10_11 = project_px(x1, ym);
         fill_cell(
             AdaptiveCell {
                 x0: xm + 1,
@@ -451,7 +449,7 @@ pub fn fill_cell<F, G>(
                 c00: q10_00,
                 c10,
                 c01: q10_01,
-                c11: q10_11,
+                c11: cr,
             },
             cfg,
             project_px,
@@ -465,7 +463,6 @@ pub fn fill_cell<F, G>(
     if ym < y1 {
         let q01_00 = project_px(x0, ym + 1);
         let q01_10 = project_px(xm, ym + 1);
-        let q01_11 = project_px(xm, y1);
         fill_cell(
             AdaptiveCell {
                 x0,
@@ -475,7 +472,7 @@ pub fn fill_cell<F, G>(
                 c00: q01_00,
                 c10: q01_10,
                 c01,
-                c11: q01_11,
+                c11: cb,
             },
             cfg,
             project_px,

@@ -1869,3 +1869,166 @@ fn web_mercator_ref() -> &'static CrsModel {
     static M: std::sync::OnceLock<CrsModel> = std::sync::OnceLock::new();
     M.get_or_init(|| CrsModel::WEB_MERCATOR)
 }
+
+/// Render an HPM (radius 1) pansharpen of a 4-band `[R, G, B, PAN]` COG, RGB all ones, and
+/// return the raw f32 output.
+async fn render_hpm_ones(
+    pan_cog: Vec<u8>,
+    bbox: [f64; 4],
+    dst_crs: &CrsModel,
+    (width, height): (u32, u32),
+) -> Vec<f32> {
+    let store = MemoryByteStore::new();
+    store.insert("mem://hpm", pan_cog);
+    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+    let cogs = [ctx.open_cog("mem://hpm").await.unwrap()];
+    let style = RenderStyle::Pansharpen {
+        bands_1based: [1, 2, 3, 4, 0],
+        band_count: 4,
+        params: PansharpenParams::from_weights(cogzilla_kernel::PansharpenMethod::Hpm, None, false)
+            .unwrap()
+            .with_hpm_ratio(2.0),
+        ms_resample: ResampleMode::Nearest,
+        rescale_min: [0.; 3],
+        rescale_max: [255.; 3],
+    };
+    let ortho = OrthoOptions::default();
+    let req = BboxRenderRequest {
+        width,
+        height,
+        ..default_req(bbox, dst_crs, 1, 1, &style, OutputFormat::RawF32, &ortho)
+    };
+    decode_f32s(
+        &render_same_grid_bbox_with_ortho(&ctx, &cogs, &req)
+            .await
+            .unwrap(),
+    )
+}
+
+fn tiled16() -> GeoTiffWriteOptions {
+    GeoTiffWriteOptions {
+        tile_size: Some(16),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn hpm_1x1_on_a_block_boundary_fetches_the_neighbouring_block() {
+    // PAN `[0 | 1]` straddles the block edge at column 32, nodata elsewhere: the 1x1 output on
+    // column 32 needs column 31 from the previous block (low-pass 0.5, gain 2).
+    let cog = cogzilla_tiff::fixture::GeoTiffBuilder::new(64, 16)
+        .bounds([0., 0., 64., 16.])
+        .epsg(3857)
+        .options(tiled16())
+        .build_f32_fn(4, |band, col, _| match (band, col) {
+            (0..=2, _) => 1.,
+            (_, 31) => 0.,
+            (_, 32) => 1.,
+            _ => f32::NAN,
+        });
+    let out = render_hpm_ones(cog, [32., 7., 33., 8.], web_mercator_ref(), (1, 1)).await;
+    assert_eq!(out, [2.; 3]);
+}
+
+#[tokio::test]
+async fn hpm_1x1_halo_wraps_across_the_antimeridian() {
+    // Global 1-degree raster; the 1x1 output on column 359 has halo columns 358 and 0 (across
+    // 180 degrees). PAN `{0, 1, 3}` there gives low-pass 4/3 and gain 0.75.
+    let cog = cogzilla_tiff::fixture::GeoTiffBuilder::new(360, 16)
+        .bounds([-180., -8., 180., 8.])
+        .epsg(4326)
+        .options(tiled16())
+        .build_f32_fn(4, |band, col, _| match (band, col) {
+            (0..=2, _) => 1.,
+            (_, 358) => 0.,
+            (_, 359) => 1.,
+            (_, 0) => 3.,
+            _ => f32::NAN,
+        });
+    let out = render_hpm_ones(cog, [179., 0., 180., 1.], wgs84_ref(), (1, 1)).await;
+    for v in out {
+        assert!((v - 0.75).abs() < 1e-6, "got {v}");
+    }
+}
+
+#[tokio::test]
+async fn hpm_1x1_halo_follows_mercator_stretch_at_high_latitude() {
+    // EPSG:4326 source -> Web Mercator rows centred near 48, 61 and 70 degrees N. Mercator
+    // rows are uniform in metres, not degrees, so mirroring the southern step would put the
+    // northern halo ~3.6 degrees (36 source rows) off. The 1x1 output must equal the centre of
+    // the 3x3 output, whose window lies entirely inside its own exactly mapped grid.
+    let cog = || {
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(90, 400)
+            .bounds([0., 40., 90., 80.])
+            .epsg(4326)
+            .options(tiled16())
+            .build_f32_fn(4, |band, col, row| {
+                if band < 3 {
+                    1.
+                } else {
+                    1. + row as f32 + 0.01 * col as f32
+                }
+            })
+    };
+    let full = render_hpm_ones(
+        cog(),
+        [1e6, 4.85e6, 4e6, 12.35e6],
+        web_mercator_ref(),
+        (3, 3),
+    )
+    .await;
+    let one = render_hpm_ones(
+        cog(),
+        [2e6, 7.35e6, 3e6, 9.85e6],
+        web_mercator_ref(),
+        (1, 1),
+    )
+    .await;
+    assert_eq!(full.len(), 27);
+    let centre = full[4];
+    assert!(
+        centre.is_finite() && (centre - 1.0).abs() > 1e-3,
+        "{full:?}"
+    );
+    for v in one {
+        assert!(
+            (v - centre).abs() <= 1e-5 * centre.abs(),
+            "1x1 {v} vs 3x3 centre {centre}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn hpm_1x1_same_projected_crs_preserves_exact_nearest_boundary() {
+    // EPSG:6933 1-m raster with origin at x = 1_000_040. Requesting a half-pixel-shifted
+    // 1x1 bbox at [1_000_046.5, 1_000_047.5] puts the right halo centre at x = 1_000_048
+    // (exact source coordinate u = 7.5, which rounds to col 8). A geographic round trip
+    // yields ~7.499999999883585 -> col 7, making 1x1 disagree with the 3x3 centre.
+    let crs = CrsModel::from_epsg(6933).unwrap();
+    let cog = || {
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(16, 16)
+            .bounds([1_000_040., 0., 1_000_056., 16.])
+            .epsg(6933)
+            .options(tiled16())
+            .build_f32_fn(4, |band, col, _| match (band, col) {
+                (0..=2, _) => 1.,
+                (_, 6) => 1.,
+                (_, 7) => 1.,
+                (_, 8) => 10.,
+                _ => f32::NAN,
+            })
+    };
+    let full = render_hpm_ones(cog(), [1_000_045.5, 6., 1_000_048.5, 9.], &crs, (3, 3)).await;
+    let one = render_hpm_ones(cog(), [1_000_046.5, 7., 1_000_047.5, 8.], &crs, (1, 1)).await;
+    let centre = full[4];
+    assert!(
+        centre.is_finite() && (centre - 1.0).abs() > 1e-2,
+        "expected col 8 (PAN=10) to shift centre away from 1.0, got {full:?}"
+    );
+    for v in one {
+        assert!(
+            (v - centre).abs() <= 1e-6,
+            "1x1 {v} vs 3x3 centre {centre} (full={full:?})"
+        );
+    }
+}

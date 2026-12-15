@@ -3559,6 +3559,40 @@ fn singular_point(crs: &CrsModel) -> Option<(f64, f64)> {
     Some((p.lon0_deg() + 180.0, -lat0))
 }
 
+/// Clip a circular interval to a geographic matrix's longitude domain.
+/// Visiting copies in ascending order lets us join pieces at the antimeridian.
+fn geographic_intersections(
+    bounds: [Option<[f64; 4]>; 2],
+    start: f64,
+    end: f64,
+) -> [Option<[f64; 4]>; 2] {
+    let mut result: [Option<[f64; 4]>; 2] = [None, None];
+    let mut last = 0;
+    for shift in [-360.0, 0.0, 360.0] {
+        for [west, south, east, north] in bounds.into_iter().flatten() {
+            let left = (west + shift).max(start);
+            let right = (east + shift).min(end);
+            if left > right || (left == right && west != east) {
+                continue;
+            }
+            if let Some(prev) = &mut result[last] {
+                if left <= prev[2] || last == 1 {
+                    prev[1] = prev[1].min(south);
+                    prev[2] = prev[2].max(right);
+                    prev[3] = prev[3].max(north);
+                    continue;
+                }
+                last += 1;
+            }
+            result[last] = Some([left, south, right, north]);
+            if west == east {
+                return result;
+            }
+        }
+    }
+    result
+}
+
 // Edges nudged inward by `LL_EPSILON` still count as passing through the singular point.
 fn contains_singular_point(crs: &CrsModel, [w, s, e, n]: [f64; 4]) -> bool {
     let tol = 2.0 * LL_EPSILON;
@@ -3766,6 +3800,26 @@ fn domain_bounds(
     {
         // Parallels are circular arcs. Their x/y extrema are quarter turns from lon0.
         let lon0 = ps.lon0_deg();
+        // The bounding box of a full ring includes its empty interior.
+        // Reject rings whose radii cannot reach any part of the matrix.
+        let (ox, oy) = (ps.false_easting(), ps.false_northing());
+        let radius = |lat| {
+            let (x, y) = crs.from_lonlat_deg(lon0, lat);
+            (x - ox).hypot(y - oy)
+        };
+        let (rs, rn) = (radius(s), radius(n));
+        let [left, bottom, right, top] = grid;
+        let nearest = (left - ox)
+            .max(ox - right)
+            .max(0.0)
+            .hypot((bottom - oy).max(oy - top).max(0.0));
+        let farthest = (left - ox)
+            .abs()
+            .max((right - ox).abs())
+            .hypot((bottom - oy).abs().max((top - oy).abs()));
+        if (rs > farthest && rn > farthest) || (rs < nearest && rn < nearest) {
+            return None;
+        }
         let start = ((w - lon0) / 90.0).ceil() as i32;
         let end = ((e - lon0) / 90.0).floor() as i32;
         let meridians = (start..=end).map(|k| lon0 + 90.0 * f64::from(k));
@@ -3970,24 +4024,7 @@ impl TmsDef {
         let Some(extent) = Wgs84Extent::from_bounds([w_in, s_in, e_in, n_in]) else {
             return [None, None];
         };
-        let mut parts = extent.segments().into_iter();
-        [parts.next(), parts.next()].map(|span| {
-            let [west, east] = span?;
-            let [left, bottom, right, top] = if point {
-                let (x, y) = crs.from_lonlat_deg(west, s);
-                if !x.is_finite() || !y.is_finite() {
-                    return None;
-                }
-                [x, y, x, y]
-            } else {
-                let grid = [
-                    m.origin_x,
-                    m.origin_y - sy * m.matrix_height as f64,
-                    m.origin_x + sx * m.matrix_width as f64,
-                    m.origin_y,
-                ];
-                projected_bounds(crs, [west, s_in, east, n_in], [sx, sy], grid)?
-            };
+        let limits = |[left, bottom, right, top]: [f64; 4], [west, east]: [f64; 2]| {
             let (x0, x1) = (col(left, west), col(right, east));
             let (y0, y1) = (row(top, n), row(bottom, s));
             if !global
@@ -4000,6 +4037,39 @@ impl TmsDef {
             let (c0, c1) = indices(x0, x1, m.matrix_width);
             let (r0, r1) = indices(y0, y1, m.matrix_height);
             Some((c0, c1, r0, r1))
+        };
+        let grid = [
+            m.origin_x,
+            m.origin_y - sy * m.matrix_height as f64,
+            m.origin_x + sx * m.matrix_width as f64,
+            m.origin_y,
+        ];
+        let project = |[west, east]: [f64; 2]| {
+            if point {
+                let (x, y) = crs.from_lonlat_deg(west, s);
+                (x.is_finite() && y.is_finite()).then_some([x, y, x, y])
+            } else {
+                projected_bounds(crs, [west, s_in, east, n_in], [sx, sy], grid)
+            }
+        };
+        let mut parts = extent.segments().into_iter();
+        let spans = [parts.next(), parts.next()];
+        if crs.is_geographic() && !global {
+            let projected = spans.map(|span| project(span?));
+            let native = geographic_intersections(projected, grid[0], grid[2]);
+            let pieces = if clamp_to_grid && native[0].is_none() {
+                projected
+            } else {
+                native
+            };
+            return pieces.map(|piece| {
+                let bounds = piece?;
+                limits(bounds, [bounds[0], bounds[2]])
+            });
+        }
+        spans.map(|span| {
+            let span = span?;
+            limits(project(span)?, span)
         })
     }
 
@@ -4212,10 +4282,8 @@ impl TmsDef {
             r0 = r0.min(top);
             r1 = r1.max(bottom);
             if left > c1
-                && matches!(
-                    crs,
-                    CrsModel::WGS84 | CrsModel::WEB_MERCATOR | CrsModel::WORLD_MERCATOR
-                )
+                && (crs.is_geographic()
+                    || matches!(crs, CrsModel::WEB_MERCATOR | CrsModel::WORLD_MERCATOR))
             {
                 second = Some((left.try_into().ok()?, right.try_into().ok()?));
             } else {
@@ -4277,14 +4345,22 @@ impl TmsDef {
         let Ok(dst_crs) = self.crs_model() else {
             return (0, 22);
         };
-        let (x0, y0) = pixel_to_crs.forward(0.0, 0.0);
-        let (x1, y1) = pixel_to_crs.forward(width as f64, height as f64);
-        let (lo0, la0) = src_crs.to_lonlat_deg(x0, y0);
-        let (lo1, la1) = src_crs.to_lonlat_deg(x1, y1);
-        let (dx0, dy0) = dst_crs.from_lonlat_deg(lo0, la0);
-        let (dx1, dy1) = dst_crs.from_lonlat_deg(lo1, la1);
-        let diag_src = ((width as f64).hypot(height as f64)).max(1.0);
-        let diag_dst = (dx1 - dx0).hypot(dy1 - dy0);
+        let res = if src_crs == &dst_crs {
+            // Keep the affine axes continuous across the antimeridian.
+            let dx = pixel_to_crs.a.hypot(pixel_to_crs.d);
+            let dy = pixel_to_crs.b.hypot(pixel_to_crs.e);
+            dx.max(dy)
+        } else {
+            let (x0, y0) = pixel_to_crs.forward(0.0, 0.0);
+            let (x1, y1) = pixel_to_crs.forward(width as f64, height as f64);
+            let (lo0, la0) = src_crs.to_lonlat_deg(x0, y0);
+            let (lo1, la1) = src_crs.to_lonlat_deg(x1, y1);
+            let (dx0, dy0) = dst_crs.from_lonlat_deg(lo0, la0);
+            let (dx1, dy1) = dst_crs.from_lonlat_deg(lo1, la1);
+            let diag_src = ((width as f64).hypot(height as f64)).max(1.0);
+            let diag_dst = (dx1 - dx0).hypot(dy1 - dy0);
+            diag_dst / diag_src
+        };
         let (first_z, last_z) = self
             .matrices
             .iter()
@@ -4295,11 +4371,9 @@ impl TmsDef {
         } else {
             (0, 0)
         };
-        let res = if diag_dst.is_finite() && diag_dst > 0.0 {
-            diag_dst / diag_src
-        } else {
+        if !res.is_finite() || res <= 0.0 {
             return (first_z, last_z.min(12).max(first_z));
-        };
+        }
         let nearest = |target: f64| {
             let mut previous = None;
             for m in self.matrices {

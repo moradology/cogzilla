@@ -560,3 +560,71 @@ fn tile_origin_span_matches_bounds_at_every_builtin_level() {
         }
     }
 }
+
+#[test]
+fn ups_rejects_disjoint_latitude_bands() {
+    for (id, south, north) in [
+        ("UPSArcticWGS84Quad", -50.0, -45.0),
+        ("UPSAntarcticWGS84Quad", 45.0, 50.0),
+    ] {
+        let tms = TmsDef::by_id(id).unwrap();
+        assert_eq!(
+            tms.tiles_covering_wgs84([-180.0, south, 180.0, north], 8)
+                .unwrap()
+                .count(),
+            0,
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn gnosis_zoom_preserves_unwrapped_affine_resolution() {
+    let tms = TmsDef::by_id("GNOSISGlobalGrid").unwrap();
+    let affine = Affine2D {
+        a: 2.0 / 1440.0,
+        b: 0.0,
+        c: 179.0,
+        d: 0.0,
+        e: -2.0 / 1440.0,
+        f: 1.0,
+    };
+    assert_eq!(
+        tms.zoom_range_for_cog(&CrsModel::WGS84, &affine, 1440, 1440, 1.0),
+        (8, 8)
+    );
+}
+
+#[test]
+fn geographic_coverage_uses_native_longitude_interval() {
+    let tms = TmsDef::new(
+        "Custom",
+        "Custom",
+        "http://www.opengis.net/def/crs/EPSG/0/4326",
+        4326,
+        ["Lon", "Lat"],
+        false,
+        &[TileMatrixDef {
+            id: "0",
+            scale_denominator: 1.0,
+            cell_size: 1.0,
+            origin_x: 0.0,
+            origin_y: 90.0,
+            tile_width: 10,
+            tile_height: 10,
+            matrix_width: 36,
+            matrix_height: 18,
+            variable_matrix_widths: &[],
+        }],
+    );
+    assert_eq!(tms.tile_at(-5.0, 5.0, 0), Some((35, 8)));
+    let tiles = |w, e| {
+        tms.tiles_covering_wgs84([w, 1.0, e, 9.0], 0)
+            .unwrap()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tiles(-9.0, -1.0), [(35, 8)]);
+    assert_eq!(tiles(-9.0, 9.0), [(0, 8), (35, 8)]);
+    assert_eq!(tiles(171.0, -171.0), [(17, 8), (18, 8)]);
+    assert_eq!(tiles(-180.0, 180.0).len(), 36);
+}

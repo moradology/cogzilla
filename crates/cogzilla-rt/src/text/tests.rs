@@ -219,3 +219,13 @@ fn traversal_guard_non_ascii_paths_2848() {
         assert!(has_encoded_traversal_or_control(bad, false), "{bad}");
     }
 }
+
+#[test]
+fn xml_escape_keeps_only_xml_10_characters() {
+    let controls: String = (0..32).map(char::from).collect();
+    assert_eq!(xml_escape(&controls), "\t\n\r");
+    assert_eq!(
+        xml_escape("a\u{fffe}中\u{ffff}&\u{10000}\u{10ffff}"),
+        "a中&amp;\u{10000}\u{10ffff}"
+    );
+}

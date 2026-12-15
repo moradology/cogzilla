@@ -439,7 +439,7 @@ pub fn resolve_isoband_breaks(
     let k_start = if spec.minz.is_some_and(|m| m >= data_min) {
         (lo / inc - 1e-9).ceil() as i64
     } else {
-        ((lo - 1e-6 * lo.abs().max(1.0)) / inc).floor() as i64
+        (lo / inc - 1e-9).floor() as i64
     };
     let mut k_end = (hi / inc - 1e-9).ceil() as i64;
     if k_end <= k_start {

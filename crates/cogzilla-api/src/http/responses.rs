@@ -246,7 +246,7 @@ pub(super) fn json_full_ok(
 ) -> Response<Full<Bytes>> {
     let body = serde_json::to_vec(val).unwrap_or_default();
     let mut resp = plain_full_resp(StatusCode::OK, Bytes::from(body), content_type);
-    super::html::append_vary_accept(resp.headers_mut());
+    super::finalize::append_vary_accept(resp.headers_mut());
     resp
 }
 
@@ -290,7 +290,7 @@ pub(in crate::http) fn tagged_binary_response(
         resp.headers_mut()
             .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
         if crate::http::router::is_compressible_content_type(content_type) {
-            crate::http::router::append_vary_accept_encoding(resp.headers_mut());
+            crate::http::finalize::append_vary_accept_encoding(resp.headers_mut());
         }
         return resp;
     }
@@ -372,7 +372,7 @@ fn binary_or_plain_response(
             resp.headers_mut()
                 .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
             if crate::http::router::is_compressible_content_type(content_type) {
-                crate::http::router::append_vary_accept_encoding(resp.headers_mut());
+                crate::http::finalize::append_vary_accept_encoding(resp.headers_mut());
             }
             return resp;
         }

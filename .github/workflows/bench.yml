@@ -86,11 +86,11 @@ jobs:
           --health-cmd "psql -U username -d postgis -tAc 'SELECT pgstac.get_version()'"
           --health-interval 5s --health-timeout 5s --health-retries 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1
           targets: wasm32-unknown-unknown
@@ -103,14 +103,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
           echo "COGZILLA_ALLOW_SOFTWARE_GPU=1" >> "$GITHUB_ENV"
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         if: env.GROUP == 'wasm' || env.GROUP == 'all'
         with:
           tool: wasm-bindgen-cli@0.2.130,wasm-opt
       - name: Build simd128 benchmark package
         if: env.GROUP == 'wasm' || env.GROUP == 'all'
         run: WASM_SPLIT=0 bash scripts/build-wasm.sh simd128
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         if: (env.GROUP == 'all' || env.GROUP == 'cog') && env.DETERMINISTIC_ONLY != 'true'
 
       - name: Python environment
@@ -223,7 +223,7 @@ jobs:
           benches/.venv/bin/python benches/compare_results.py benches/results \
             --baseline-cogzilla "$BASELINE" --fail-regression-pct "$FAIL_PCT"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: cogmark-linux-x86_64-${{ inputs.target_cpu || 'generic' }}
@@ -243,7 +243,7 @@ jobs:
       actions: read
       issues: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         # Setup and build failures can precede artifact creation.
         continue-on-error: true
         with:

@@ -1939,7 +1939,13 @@ fn decode_jpeg_into_buf(
         // Photometric=2 (RGB): match the stream's own input colorspace (RGB if an Adobe
         // APP14 transform=0 marker is present, YCbCr if stripped) so zune-jpeg performs
         // zero colorspace conversion instead of failing on RGB->YCbCr.
-        (3, 2) => dec.get_input_colorspace().unwrap_or(ColorSpace::YCbCr),
+        (3, 2) => match dec.get_input_colorspace() {
+            // zune-jpeg provisionally labels Adobe transform 0 as CMYK until decode.
+            Some(ColorSpace::CMYK) if dec.info().is_some_and(|info| info.components == 3) => {
+                ColorSpace::RGB
+            }
+            cs => cs.unwrap_or(ColorSpace::YCbCr),
+        },
         (3, _) => ColorSpace::RGB,
         (4, _) => dec.get_input_colorspace().unwrap_or(ColorSpace::RGBA),
         _ => {
@@ -2639,7 +2645,7 @@ fn decode_tile_rows_exact_impl(
             st.scratch.resize(expected_bytes, 0);
         }
         #[cfg(feature = "lerc")]
-        let mut lerc_int_mask: Option<Vec<u8>> = None;
+        let mut lerc_int_mask = None;
 
         match ifd.compression {
             Compression::Jxl => unreachable!("Compression::Jxl handled before reconstruct_bands"),
@@ -2801,7 +2807,15 @@ fn decode_tile_rows_exact_impl(
                 if w == 0 || h == 0 || depth == 0 {
                     return Err(CodecError::Lerc("empty LERC block".into()));
                 }
-                if w > ifd.tile_width as usize || h > tile_h as usize || depth != bands_in_tile {
+                // LibTIFF can store binary unassociated alpha in the LERC validity bitmap.
+                let binary_alpha = ifd.sample_type == SampleType::Uint8
+                    && ifd.planar_config == PlanarConfig::Chunky
+                    && ifd.extra_samples == [2]
+                    && depth + 1 == bands_in_tile;
+                if w > ifd.tile_width as usize
+                    || h > tile_h as usize
+                    || (depth != bands_in_tile && !binary_alpha)
+                {
                     return Err(CodecError::Lerc(format!(
                         "LERC shape {}x{}x{} does not match tile {}x{}x{}",
                         w, h, depth, ifd.tile_width, tile_h, bands_in_tile
@@ -2846,6 +2860,19 @@ fn decode_tile_rows_exact_impl(
                     }
                     (PixelData::F64(v), SampleType::Float64) => {
                         copy_lerc_samples(raw_slice, v, mask, dims, f64::NAN, f64::to_le_bytes);
+                    }
+                    (PixelData::U8(v), SampleType::Uint8) if binary_alpha => {
+                        // Alpha is a sample even in unmasked mode.
+                        for row in 0..h {
+                            for col in 0..w {
+                                let px = row * w + col;
+                                let dst = (row * tile_w + col) * bands_in_tile;
+                                raw_slice[dst..dst + depth]
+                                    .copy_from_slice(&v[px * depth..][..depth]);
+                                let valid = decoded.mask.as_ref().is_none_or(|m| m[px] != 0);
+                                raw_slice[dst + depth] = if valid { 255 } else { 0 };
+                            }
+                        }
                     }
                     (PixelData::U8(v), SampleType::Uint8) => {
                         copy_lerc_samples(
@@ -2929,7 +2956,7 @@ fn decode_tile_rows_exact_impl(
                             }
                         }
                     }
-                    lerc_int_mask = Some(padded);
+                    lerc_int_mask = Some((padded, depth));
                 }
             }
             #[cfg(not(feature = "lerc"))]
@@ -2988,8 +3015,11 @@ fn decode_tile_rows_exact_impl(
         // LERC NaN masking), not optional alpha masking, so always apply it even when chunky alpha
         // masking is deferred or handled by a sidecar.
         #[cfg(feature = "lerc")]
-        if let Some(ref m) = lerc_int_mask {
-            apply_mask_to_tile(&mut tile, m);
+        if let Some((m, depth)) = lerc_int_mask {
+            // Mask only stored components, leaving synthesized alpha at zero.
+            for band in &mut tile.bands[..depth] {
+                mask_band_where(band, m.len(), |i, _| m[i] == 0);
+            }
         }
         #[cfg(not(feature = "lerc"))]
         let _ = apply_lerc_mask;

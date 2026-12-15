@@ -587,9 +587,15 @@ impl PyDatasetReader {
         Ok(self.current_reader(py)?.info().crs.as_ref().map(format_crs))
     }
 
-    /// WGS84 extent (west, south, east, north), as in info()["bounds_wgs84"].
+    /// Dataset grid extent (left, bottom, right, top) in the grid's native CRS.
     #[getter]
     fn bounds(&self, py: Python<'_>) -> PyResult<(f64, f64, f64, f64)> {
+        Ok(self.geobox(py)?.inner.bounds().into())
+    }
+
+    /// WGS84 extent (west, south, east, north), as in info()["bounds_wgs84"].
+    #[getter]
+    fn bounds_wgs84(&self, py: Python<'_>) -> PyResult<(f64, f64, f64, f64)> {
         Ok(self.current_reader(py)?.info().bounds_wgs84.into())
     }
 

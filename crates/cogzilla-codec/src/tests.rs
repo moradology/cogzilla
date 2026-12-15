@@ -1962,3 +1962,89 @@ fn unmasked_lerc_preserves_decoder_samples_2971() {
         assert!(masked.bands[0].data.get_f32(1).is_nan());
     }
 }
+
+#[cfg(feature = "jpeg")]
+#[test]
+fn tiff_rgb_preserves_raw_components_with_and_without_adobe_transform_zero() {
+    // One 8x8 MCU with unit quantization and constant RGB components.
+    let mut jpeg = b"\xff\xd8\xff\xee\x00\x0eAdobe\x00\x64\0\0\0\0\0".to_vec();
+    jpeg.extend([0xff, 0xdb, 0, 67, 0]);
+    jpeg.extend([1; 64]);
+    jpeg.extend([
+        0xff, 0xc0, 0, 17, 8, 0, 8, 0, 8, 3, b'R', 0x11, 0, b'G', 0x11, 0, b'B', 0x11, 0,
+    ]);
+    // DC categories 0 and 4, AC end-of-block only.
+    jpeg.extend([0xff, 0xc4, 0, 39, 0, 1, 1]);
+    jpeg.extend([0; 14]);
+    jpeg.extend([0, 4, 0x10, 1]);
+    jpeg.extend([0; 16]);
+    jpeg.extend([0xff, 0xda, 0, 12, 3, b'R', 0, b'G', 0, b'B', 0, 0, 63, 0]);
+    jpeg.extend([0x28, 0x4e, 0xff, 0xd9]); // DC values 0, +8, -8
+    for adobe in [true, false] {
+        if !adobe {
+            jpeg.drain(2..18);
+        }
+        let mut raw = [0; 8 * 8 * 3];
+        decode_jpeg_into_buf(&jpeg, 8, 8, 3, 2, &mut raw).unwrap();
+        assert_eq!(raw.as_slice(), [128, 129, 127].repeat(64));
+    }
+}
+
+#[cfg(feature = "lerc")]
+#[test]
+fn lerc_binary_alpha_expands_validity_and_preserves_data_mask() {
+    let layout = BlockLayout {
+        tile_width: 2,
+        tile_height: 1,
+        samples_per_pixel: 2,
+        sample_type: SampleType::Uint8,
+        compression: Compression::Lerc,
+        predictor: Predictor::None,
+        planar_config: PlanarConfig::Chunky,
+        byte_order: ByteOrder::Little,
+        photometric: 1,
+        extra_samples: vec![2],
+        is_stripped: false,
+        ycbcr: None,
+        jpeg_tables: None,
+    };
+    for all_valid in [false, true] {
+        // Constant gray 42, depth 1, LERC2 v4. Optional RLE mask marks only pixel zero valid.
+        let mut blob = b"Lerc2 \x04\0\0\0".to_vec();
+        blob.extend([0; 4]);
+        let (valid, size) = if all_valid { (2, 70) } else { (1, 75) };
+        for field in [1i32, 2, 1, valid, 8, size, 1] {
+            blob.extend(field.to_le_bytes());
+        }
+        for value in [0.0f64, 42., 42.] {
+            blob.extend(value.to_le_bytes());
+        }
+        if all_valid {
+            blob.extend([0; 4]);
+        } else {
+            blob.extend([5, 0, 0, 0, 1, 0, 0x80, 0, 0x80]);
+        }
+        let checksum = lerc_core::fletcher32(&blob[14..]);
+        blob[10..14].copy_from_slice(&checksum.to_le_bytes());
+        for mode in [
+            TileDecodeMode::Masked,
+            TileDecodeMode::IgnoreAlpha,
+            TileDecodeMode::Unmasked,
+        ] {
+            let tile =
+                decode_tile_rows_with_mode(&blob, &layout, TileNodata::default(), 1, mode).unwrap();
+            assert_eq!(tile.bands[0].data.get_f32(0), 42.);
+            assert_eq!(tile.bands[1].data.get_f32(0), 255.);
+            assert_eq!(
+                tile.bands[1].data.get_f32(1),
+                if all_valid { 255. } else { 0. }
+            );
+            let second = tile.bands[0].data.get_f32(1);
+            if all_valid {
+                assert_eq!(second, 42.);
+            } else {
+                assert_eq!(second.is_nan(), mode != TileDecodeMode::Unmasked);
+            }
+        }
+    }
+}

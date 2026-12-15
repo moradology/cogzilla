@@ -335,8 +335,10 @@ pub(super) fn parse_output_format(
         .trim()
         .to_ascii_lowercase();
     match raw_ext.as_str() {
-        "tif" | "tiff" => Ok((OutputFormat::RawF32, "image/tiff; application=geotiff")),
-        "f32" | "bin" | "raw" => Ok((OutputFormat::RawF32, "application/octet-stream")),
+        "tif" | "tiff" => Ok((
+            OutputFormat::RawF32,
+            crate::api::representation::TIFF.media_type,
+        )),
         other => crate::http::parsing::parse_pq_ext_format(other, &q.common).map_err(|e| {
             ZarrError::InvalidSelection {
                 detail: e.to_string(),

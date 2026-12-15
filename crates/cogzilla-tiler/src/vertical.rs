@@ -142,7 +142,16 @@ pub fn dataset_heights(gk: &GeoKeys) -> Result<SourceHeights, TilerError> {
         Some(code) => VerticalDatum::from_vertical_epsg(code)
             .ok_or_else(|| refuse(format!("the dataset's vertical CRS (EPSG:{code}) is not one of EGM96 (5773), EGM2008 (3855), NAVD88 (5703), or ellipsoidal")))?,
     };
-    let unit_m = match gk.vertical_units {
+    let unit_m = vertical_unit_m(gk)?;
+    Ok(SourceHeights {
+        datum,
+        frame,
+        unit_m,
+    })
+}
+
+pub(crate) fn vertical_unit_m(gk: &GeoKeys) -> Result<f64, TilerError> {
+    Ok(match gk.vertical_units {
         None | Some(9001) => 1.0,
         Some(9002) => 0.3048,
         Some(9003) => 1200.0 / 3937.0,
@@ -151,11 +160,6 @@ pub fn dataset_heights(gk: &GeoKeys) -> Result<SourceHeights, TilerError> {
                 "unsupported vertical unit (EPSG:{other}); only metres and feet"
             )));
         }
-    };
-    Ok(SourceHeights {
-        datum,
-        frame,
-        unit_m,
     })
 }
 

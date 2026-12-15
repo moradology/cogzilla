@@ -24,8 +24,8 @@ use crate::sharding::{
     fetch_sharded_raw_batch_with_meta_and_prefix,
 };
 use crate::temporal::{
-    TemporalOp, TemporalParams, TemporalSample, TemporalSlice, TileTemporalAccumulator,
-    decode_temporal_sample,
+    RowCtx, TemporalOp, TemporalParams, TemporalSample, TemporalSlice, TileTemporalAccumulator,
+    band_from_plane, decode_row_fn, decode_temporal_sample, fold_row_fn,
 };
 use crate::validity::{Complex, PackedValidity, Scalar};
 use crate::{
@@ -2793,7 +2793,7 @@ async fn fetch_nd_chunk_raw(
     Ok(Some((raw, full_key)))
 }
 
-fn decode_nd_chunk_raw(
+pub(crate) fn decode_nd_chunk_raw(
     meta: &ArrayMeta,
     sharding: Option<&ShardingConfig>,
     raw: &[u8],
@@ -3318,7 +3318,81 @@ pub struct TemporalWindowRequest<'a> {
     pub unscale: bool,
 }
 
+// One byte denotes a fully masked tile. Reject any other unexpected size so
+// an unusable entry falls back to reduction instead of changing the result.
+fn cached_temporal_band(
+    entry: &crate::ValidatedChunkEntry,
+    elems: usize,
+    tw: usize,
+    vw: usize,
+    vh: usize,
+) -> Option<Option<Arc<DecodedBand>>> {
+    if entry.payload.len() == 1 {
+        return Some(None);
+    }
+    if entry.payload.len() != elems * 8 {
+        return None;
+    }
+    let plane = entry
+        .payload
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .copied()
+        .map(f64::from_ne_bytes)
+        .collect();
+    Some(band_from_plane(plane, tw, vw, vh).map(Arc::new))
+}
+
 impl<'a> TemporalWindowRequest<'a> {
+    fn plane_key_prefix(&self, plan: &TemporalChunkPlan) -> String {
+        use sha2::{Digest, Sha256};
+        // Hash actual processing order. Within a time chunk, even a permutation
+        // of identical slice selections can change floating-point rounding.
+        let mut hash = Sha256::new();
+        for (_, group) in &plan.tz_groups {
+            for s in group {
+                hash.update((s.slice_idx as u64).to_le_bytes());
+                hash.update(s.t_val.to_bits().to_le_bytes());
+                hash.update(s.duration_days.to_bits().to_le_bytes());
+                hash.update([u8::from(s.is_last)]);
+            }
+        }
+        let fp = u128::from_be_bytes(hash.finalize().as_chunks::<16>().0[0]);
+        let mut pins = self.pinned.to_vec();
+        pins.sort_unstable_by_key(|&(ax, _)| ax);
+        let pins = pins
+            .iter()
+            .map(|(ax, idx)| format!("{ax}={idx}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let thr = self
+            .params
+            .threshold
+            .filter(|_| self.op.requires_threshold())
+            .unwrap_or_default()
+            .to_bits();
+        let omega = self
+            .params
+            .harmonic_omega
+            .filter(|_| self.op.is_harmonic())
+            .unwrap_or_default()
+            .to_bits();
+        let nodata = self
+            .nodata_override
+            .map_or_else(|| "-".into(), |n| format!("{:016x}", n.to_bits()));
+        format!(
+            "{}/#tr1/{}/a{}.{}.{}/p{pins}/s{}.{fp:032x}/q{thr:016x}.{omega:016x}/n{nodata}/u{}",
+            self.array_prefix.trim_matches('/'),
+            self.op.as_str(),
+            plan.time_axis,
+            plan.y_axis,
+            plan.x_axis,
+            self.slices.len(),
+            u8::from(plan.scale_offset_f64.is_some())
+        )
+    }
+
     /// Create a temporal reduction request for pixel window `window` (`[x0..x1, y0..y1]`).
     ///
     /// For 3-D arrays, `time_axis` defaults to [`ArrangedDims::extra_axis`]; for higher-rank
@@ -3538,234 +3612,391 @@ impl<'a> TemporalWindowRequest<'a> {
             })
             .filter(|g| g.supports_slices(op, slices))
             .filter(|g| g.should_use_gpu(op, slices.len(), slot_dims.len(), tw, th));
-        let mut backend = match can_gpu.and_then(|g| g.start_session(total_state_elems).ok()) {
-            Some(session) => Backend::Gpu {
-                session,
-                started: vec![false; slot_dims.len()],
-            },
-            None => Backend::Cpu(
-                slot_dims
-                    .iter()
-                    .map(|&(_, _, vw, vh)| {
-                        TileTemporalAccumulator::new_with_params(op, params, tw, th, vw, vh)
-                    })
-                    .collect(),
-            ),
-        };
+        let session = can_gpu.and_then(|g| g.start_session(total_state_elems).ok());
         let prefix = array_prefix.trim_matches('/');
         let concurrency = max_concurrency.max(1);
         let index_cache = Arc::new(ShardIndexCache::new());
+        let decode = decode_row_fn(&plan.validity);
+        let fold = fold_row_fn(op);
+        let exact_count = matches!(op, TemporalOp::CountAbove | TemporalOp::CountBelow)
+            && matches!(
+                plan.validity,
+                PackedValidity::U64(_) | PackedValidity::I64(_)
+            )
+            && plan.scale_offset_f64.is_none();
+        let mut scratch = Vec::new();
 
-        // Build jobs ordered by `tz` and poll them in completion order via `FuturesUnordered`
-        // while bounding `in_flight + ready <= concurrency` and draining `ready` in deterministic
-        // chronological order. Unlike `.buffered(concurrency)`, this surfaces any cancellation or
-        // fetch error immediately without waiting behind an earlier stalled chunk.
-        let mut jobs = Vec::with_capacity(plan.tz_groups.len() * slot_dims.len());
-        for (tz_pos, (tz, _)) in plan.tz_groups.iter().enumerate() {
-            for (slot, &(tx, ty, _, _)) in slot_dims.iter().enumerate() {
-                let idx = plan.chunk_coords_for(*tz, tx, ty);
-                jobs.push((tz_pos, slot, idx));
-            }
-        }
-
-        let mut pending_jobs = jobs.into_iter().enumerate();
-        let mut in_flight = FuturesUnordered::new();
-        let mut ready: BTreeMap<usize, (usize, usize, Option<Vec<u8>>)> = BTreeMap::new();
-        let mut next_seq = 0usize;
-
-        let make_job = |seq: usize, tz_pos: usize, slot: usize, idx: Vec<u64>| {
-            let sharding = plan.sharding.clone();
-            let index_cache = Arc::clone(&index_cache);
-            let has_fill = plan.has_fill;
-            async move {
-                probe.check()?;
-                let raw = fetch_nd_chunk_raw(
-                    store,
-                    prefix,
-                    meta,
-                    sharding.as_deref(),
-                    &index_cache,
-                    &idx,
-                    has_fill,
-                )
-                .await?;
-                probe.check()?;
-                let decoded = raw
-                    .map(|(raw, key)| decode_nd_chunk_raw(meta, sharding.as_deref(), &raw, &key))
-                    .transpose()?;
-                Ok::<_, ZarrError>((seq, tz_pos, slot, decoded))
-            }
-        };
-
-        while in_flight.len() < concurrency {
-            let Some((seq, (tz_pos, slot, idx))) = pending_jobs.next() else {
-                break;
-            };
-            in_flight.push(make_job(seq, tz_pos, slot, idx));
-        }
-
-        let omega = params.harmonic_omega.unwrap_or(2.0 * std::f64::consts::PI);
-        let is_harmonic = op.is_harmonic();
-
-        // Unwritten chunks supply the v3 storage fill or v2 implicit zero
-        // unless masked by CF nodata, `valid_range`, override, or
-        // `NaN` (#1878). Probe lazily on the first absent chunk so present-only reads do zero
-        // extra work, and stream the constant value directly without allocating an N-D buffer.
-        let mut unwritten_fill_y: Option<Option<TemporalSample>> = None;
-
-        while let Some(res) = in_flight.next().await {
-            probe.check()?;
-            let (seq, tz_pos, slot, decoded) = res?;
-            ready.insert(seq, (tz_pos, slot, decoded));
-
-            while let Some((tz_pos, slot, decoded)) = ready.remove(&next_seq) {
-                next_seq += 1;
-                probe.check()?;
-                let (_, _, vw, vh) = slot_dims[slot];
-                enum Samples<'a> {
-                    Decoded(&'a [u8]),
-                    Fill(TemporalSample),
-                }
-                let source = match decoded.as_deref() {
-                    Some(bytes) if bytes.len() < plan.chunk_bytes => {
-                        return Err(ZarrError::Codec {
-                            codec: "chunk".into(),
-                            chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
-                            detail: format!(
-                                "decoded N-D chunk len {} < expected {}",
-                                bytes.len(),
-                                plan.chunk_bytes
-                            ),
-                        });
+        // Compact active slots so cache hits and followers need no accumulator
+        // or fetch job. GPU sessions always process the full grid in order.
+        let mut reduce_slots = async |active: &[usize],
+                                      session: Option<Box<dyn TemporalGpuSession>>|
+               -> Result<Vec<Option<Arc<DecodedBand>>>, ZarrError> {
+            let mut backend = match session {
+                Some(session) => Backend::Gpu {
+                    session,
+                    started: vec![false; active.len()],
+                },
+                None => {
+                    if !exact_count && scratch.is_empty() {
+                        scratch.resize(slot_dims.iter().map(|slot| slot.2).max().unwrap_or(0), 0.0);
                     }
-                    Some(bytes) => Samples::Decoded(bytes),
-                    None => {
-                        let Some(fill) = *unwritten_fill_y.get_or_insert_with(|| {
-                            unwritten_data_sample(meta, plan.dtype).and_then(|(buf, len)| {
-                                let y = plan.sample_at(&buf[..len], 0);
-                                y.as_f64().is_finite().then_some(y)
+                    Backend::Cpu(
+                        active
+                            .iter()
+                            .map(|&i| {
+                                let (_, _, vw, vh) = slot_dims[i];
+                                TileTemporalAccumulator::new_with_params(op, params, tw, th, vw, vh)
                             })
-                        }) else {
-                            continue;
-                        };
-                        Samples::Fill(fill)
-                    }
-                };
-                let sample = |lz, r, c| match source {
-                    Samples::Decoded(bytes) => plan.sample_at(bytes, plan.elem_index(lz, r, c)),
-                    Samples::Fill(fill) => fill,
-                };
-                let slices = &plan.tz_groups[tz_pos].1;
-                match &mut backend {
-                    Backend::Gpu { session, started } => {
-                        let slice_elems = vw * vh;
-                        let max_batch_t = MAX_BATCH_ELEMS / slice_elems.max(1);
-                        for sub in slices.chunks(max_batch_t) {
-                            probe.check()?;
-                            let mut batch_f32 = Vec::with_capacity(sub.len() * slice_elems);
-                            for s in sub {
-                                for r in 0..vh {
-                                    for c in 0..vw {
-                                        let y = sample(s.lz, r, c).as_f64();
-                                        batch_f32.push(if y.is_finite() {
-                                            y as f32
-                                        } else {
-                                            f32::NAN
-                                        });
-                                    }
-                                }
-                            }
-                            let t_vals_f32: Vec<f32> = sub.iter().map(|s| s.t_val as f32).collect();
-                            let last_flags: Vec<bool> = sub.iter().map(|s| s.is_last).collect();
-                            session
-                                .push_slot_batch(TemporalGpuSlotBatch {
-                                    state_base: (slot * slot_plane) as u32,
-                                    state_row_stride: tw as u32,
-                                    vw: vw as u32,
-                                    vh: vh as u32,
-                                    slices_f32: &batch_f32,
-                                    t_vals: &t_vals_f32,
-                                    is_last: &last_flags,
-                                    merge: started[slot],
-                                })
-                                .map_err(|detail| ZarrError::Codec {
-                                    codec: "gpu-temporal".into(),
-                                    chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
-                                    detail,
-                                })?;
-                            started[slot] = true;
-                        }
-                    }
-                    Backend::Cpu(accumulators) => {
-                        let acc = &mut accumulators[slot];
-                        for s in slices {
-                            probe.check()?;
-                            let trig = if is_harmonic {
-                                (omega * s.t_val).sin_cos()
-                            } else {
-                                (0.0, 0.0)
-                            };
-                            for r in 0..vh {
-                                for c in 0..vw {
-                                    let y = sample(s.lz, r, c);
-                                    acc.update_pixel_with_trig(
-                                        r * tw + c,
-                                        y,
-                                        s.t_val,
-                                        trig,
-                                        s.is_last,
-                                        s.duration_days,
-                                    );
-                                }
-                            }
-                        }
-                    }
+                            .collect(),
+                    )
+                }
+            };
+            // Build jobs ordered by `tz` and poll them in completion order via `FuturesUnordered`
+            // while bounding `in_flight + ready <= concurrency` and draining `ready` in deterministic
+            // chronological order. Unlike `.buffered(concurrency)`, this surfaces any cancellation or
+            // fetch error immediately without waiting behind an earlier stalled chunk.
+            let mut jobs = Vec::with_capacity(plan.tz_groups.len() * active.len());
+            for (tz_pos, (tz, _)) in plan.tz_groups.iter().enumerate() {
+                for (slot, &i) in active.iter().enumerate() {
+                    let (tx, ty, _, _) = slot_dims[i];
+                    let idx = plan.chunk_coords_for(*tz, tx, ty);
+                    jobs.push((tz_pos, slot, idx));
                 }
             }
 
-            while in_flight.len() + ready.len() < concurrency {
+            let mut pending_jobs = jobs.into_iter().enumerate();
+            let mut in_flight = FuturesUnordered::new();
+            let mut ready: BTreeMap<usize, (usize, usize, Option<Vec<u8>>)> = BTreeMap::new();
+            let mut next_seq = 0usize;
+
+            let make_job = |seq: usize, tz_pos: usize, slot: usize, idx: Vec<u64>| {
+                let sharding = plan.sharding.clone();
+                let index_cache = Arc::clone(&index_cache);
+                let has_fill = plan.has_fill;
+                async move {
+                    probe.check()?;
+                    let raw = fetch_nd_chunk_raw(
+                        store,
+                        prefix,
+                        meta,
+                        sharding.as_deref(),
+                        &index_cache,
+                        &idx,
+                        has_fill,
+                    )
+                    .await?;
+                    probe.check()?;
+                    let decoded = raw
+                        .map(|(raw, key)| {
+                            decode_nd_chunk_raw(meta, sharding.as_deref(), &raw, &key)
+                        })
+                        .transpose()?;
+                    Ok::<_, ZarrError>((seq, tz_pos, slot, decoded))
+                }
+            };
+
+            while in_flight.len() < concurrency {
                 let Some((seq, (tz_pos, slot, idx))) = pending_jobs.next() else {
                     break;
                 };
                 in_flight.push(make_job(seq, tz_pos, slot, idx));
             }
-        }
 
-        probe.check()?;
-        let blocks = match backend {
-            Backend::Gpu { session, .. } => {
-                let gpu_out =
-                    session
-                        .finish_grid(op, tw as u32)
-                        .map_err(|detail| ZarrError::Codec {
-                            codec: "gpu-temporal".into(),
-                            chunk_key: prefix.into(),
-                            detail,
-                        })?;
-                slot_dims
-                    .iter()
-                    .enumerate()
-                    .map(|(slot, &(_, _, vw, vh))| {
-                        let start = slot * slot_plane;
-                        let mut slab = AlignedF32Slab::new_uninit(slot_plane);
-                        slab.as_mut_slice()
-                            .copy_from_slice(&gpu_out[start..start + slot_plane]);
-                        let stats = compute_stats_float(slab.as_slice(), tw, vw, vh);
-                        (!stats.all_nodata).then(|| {
-                            Arc::new(DecodedBand {
-                                data: BandData::F32(slab),
-                                width: vw as u32,
-                                height: vh as u32,
-                                stats,
+            let omega = params.harmonic_omega.unwrap_or(2.0 * std::f64::consts::PI);
+            let is_harmonic = op.is_harmonic();
+
+            // Unwritten chunks supply the v3 storage fill or v2 implicit zero
+            // unless masked by CF nodata, `valid_range`, override, or
+            // `NaN` (#1878). Probe lazily on the first absent chunk so present-only reads do zero
+            // extra work, and stream the constant value directly without allocating an N-D buffer.
+            let mut unwritten_fill_y: Option<Option<TemporalSample>> = None;
+
+            while let Some(res) = in_flight.next().await {
+                probe.check()?;
+                let (seq, tz_pos, slot, decoded) = res?;
+                ready.insert(seq, (tz_pos, slot, decoded));
+
+                while let Some((tz_pos, slot, decoded)) = ready.remove(&next_seq) {
+                    next_seq += 1;
+                    probe.check()?;
+                    let (_, _, vw, vh) = slot_dims[active[slot]];
+                    enum Samples<'a> {
+                        Decoded(&'a [u8]),
+                        Fill(TemporalSample),
+                    }
+                    let source = match decoded.as_deref() {
+                        Some(bytes) if bytes.len() < plan.chunk_bytes => {
+                            return Err(ZarrError::Codec {
+                                codec: "chunk".into(),
+                                chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
+                                detail: format!(
+                                    "decoded N-D chunk len {} < expected {}",
+                                    bytes.len(),
+                                    plan.chunk_bytes
+                                ),
+                            });
+                        }
+                        Some(bytes) => Samples::Decoded(bytes),
+                        None => {
+                            let Some(fill) = *unwritten_fill_y.get_or_insert_with(|| {
+                                unwritten_data_sample(meta, plan.dtype).and_then(|(buf, len)| {
+                                    let y = plan.sample_at(&buf[..len], 0);
+                                    y.as_f64().is_finite().then_some(y)
+                                })
+                            }) else {
+                                continue;
+                            };
+                            Samples::Fill(fill)
+                        }
+                    };
+                    let sample = |lz, r, c| match source {
+                        Samples::Decoded(bytes) => plan.sample_at(bytes, plan.elem_index(lz, r, c)),
+                        Samples::Fill(fill) => fill,
+                    };
+                    let slices = &plan.tz_groups[tz_pos].1;
+                    match &mut backend {
+                        Backend::Gpu { session, started } => {
+                            let slice_elems = vw * vh;
+                            let max_batch_t = MAX_BATCH_ELEMS / slice_elems.max(1);
+                            for sub in slices.chunks(max_batch_t) {
+                                probe.check()?;
+                                let mut batch_f32 = Vec::with_capacity(sub.len() * slice_elems);
+                                for s in sub {
+                                    for r in 0..vh {
+                                        for c in 0..vw {
+                                            let y = sample(s.lz, r, c).as_f64();
+                                            batch_f32.push(if y.is_finite() {
+                                                y as f32
+                                            } else {
+                                                f32::NAN
+                                            });
+                                        }
+                                    }
+                                }
+                                let t_vals_f32: Vec<f32> =
+                                    sub.iter().map(|s| s.t_val as f32).collect();
+                                let last_flags: Vec<bool> = sub.iter().map(|s| s.is_last).collect();
+                                session
+                                    .push_slot_batch(TemporalGpuSlotBatch {
+                                        state_base: (slot * slot_plane) as u32,
+                                        state_row_stride: tw as u32,
+                                        vw: vw as u32,
+                                        vh: vh as u32,
+                                        slices_f32: &batch_f32,
+                                        t_vals: &t_vals_f32,
+                                        is_last: &last_flags,
+                                        merge: started[slot],
+                                    })
+                                    .map_err(|detail| ZarrError::Codec {
+                                        codec: "gpu-temporal".into(),
+                                        chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
+                                        detail,
+                                    })?;
+                                started[slot] = true;
+                            }
+                        }
+                        Backend::Cpu(accumulators) => {
+                            let acc = &mut accumulators[slot];
+                            for s in slices {
+                                probe.check()?;
+                                let trig = if is_harmonic {
+                                    (omega * s.t_val).sin_cos()
+                                } else {
+                                    (0.0, 0.0)
+                                };
+                                let ctx = RowCtx {
+                                    t_val: s.t_val,
+                                    trig,
+                                    is_last: s.is_last,
+                                    duration_days: s.duration_days,
+                                };
+                                for r in 0..vh {
+                                    // A conversion to f64 would round integers above 2^53
+                                    // before comparing them with the threshold.
+                                    if exact_count {
+                                        for c in 0..vw {
+                                            acc.update_pixel_with_trig(
+                                                r * tw + c,
+                                                sample(s.lz, r, c),
+                                                s.t_val,
+                                                trig,
+                                                s.is_last,
+                                                s.duration_days,
+                                            );
+                                        }
+                                        continue;
+                                    }
+                                    let row = &mut scratch[..vw];
+                                    match source {
+                                        Samples::Fill(fill) => row.fill(fill.as_f64()),
+                                        Samples::Decoded(bytes) => {
+                                            decode(
+                                                &plan.validity,
+                                                bytes,
+                                                plan.elem_index(s.lz, r, 0),
+                                                plan.sx,
+                                                row,
+                                            );
+                                            if let Some((scale, offset)) = plan.scale_offset_f64 {
+                                                for y in &mut *row {
+                                                    *y = *y * scale + offset;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    fold(acc, r * tw, row, &ctx);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                while in_flight.len() + ready.len() < concurrency {
+                    let Some((seq, (tz_pos, slot, idx))) = pending_jobs.next() else {
+                        break;
+                    };
+                    in_flight.push(make_job(seq, tz_pos, slot, idx));
+                }
+            }
+
+            probe.check()?;
+            let blocks = match backend {
+                Backend::Gpu { session, .. } => {
+                    let gpu_out =
+                        session
+                            .finish_grid(op, tw as u32)
+                            .map_err(|detail| ZarrError::Codec {
+                                codec: "gpu-temporal".into(),
+                                chunk_key: prefix.into(),
+                                detail,
+                            })?;
+                    slot_dims
+                        .iter()
+                        .enumerate()
+                        .map(|(slot, &(_, _, vw, vh))| {
+                            let start = slot * slot_plane;
+                            let mut slab = AlignedF32Slab::new_uninit(slot_plane);
+                            slab.as_mut_slice()
+                                .copy_from_slice(&gpu_out[start..start + slot_plane]);
+                            let stats = compute_stats_float(slab.as_slice(), tw, vw, vh);
+                            (!stats.all_nodata).then(|| {
+                                Arc::new(DecodedBand {
+                                    data: BandData::F32(slab),
+                                    width: vw as u32,
+                                    height: vh as u32,
+                                    stats,
+                                })
                             })
                         })
+                        .collect()
+                }
+                Backend::Cpu(accumulators) => accumulators
+                    .into_iter()
+                    .zip(active)
+                    .map(|(acc, &i)| {
+                        let (_, _, vw, vh) = slot_dims[i];
+                        band_from_plane(acc.finalize_plane(), tw, vw, vh).map(Arc::new)
                     })
-                    .collect()
+                    .collect(),
+            };
+            Ok(blocks)
+        };
+
+        let mut active: Vec<usize> = (0..slot_dims.len()).collect();
+        let blocks = if session.is_some()
+            || !store.has_decoded_chunk_cache()
+            || slot_plane > 16 * 1024 * 1024 / 8
+        {
+            reduce_slots(&active, session).await?
+        } else {
+            use crate::{DecodedChunkClaim, DecodedFlightResult, ValidatedChunkEntry};
+            let token = store.decoded_chunk_token();
+            let base = self.plane_key_prefix(&plan);
+            let keys: Vec<_> = slot_dims
+                .iter()
+                .map(|(tx, ty, _, _)| format!("{base}/c{tx}.{ty}"))
+                .collect();
+            let mut claims = store
+                .claim_decoded_chunks_at(&keys, token)
+                .map(Vec::into_iter);
+            let mut blocks = vec![None; keys.len()];
+            let mut leaders = Vec::new();
+            let mut followers = Vec::new();
+            let restore = |i: usize, entry: &ValidatedChunkEntry| {
+                let (_, _, vw, vh) = slot_dims[i];
+                cached_temporal_band(entry, slot_plane, tw, vw, vh)
+            };
+            active.clear();
+            for (i, key) in keys.iter().enumerate() {
+                probe.check()?;
+                let claim = claims.as_mut().and_then(Iterator::next).or_else(|| {
+                    store
+                        .get_decoded_chunk_at(key, token)
+                        .map(DecodedChunkClaim::Hit)
+                });
+                let leader = match claim {
+                    Some(DecodedChunkClaim::Hit(entry)) => {
+                        if let Some(band) = restore(i, &entry) {
+                            blocks[i] = band;
+                            continue;
+                        }
+                        None
+                    }
+                    Some(DecodedChunkClaim::Follower(future)) => {
+                        followers.push((i, future));
+                        continue;
+                    }
+                    Some(DecodedChunkClaim::Owner(leader)) => Some(leader),
+                    None => None,
+                };
+                active.push(i);
+                leaders.push(leader);
             }
-            Backend::Cpu(accumulators) => accumulators
-                .into_iter()
-                .map(|acc| acc.finalize().map(Arc::new))
-                .collect(),
+            // Complete every owned flight before waiting on a peer. Overlapping
+            // windows can each lead one tile and follow the other.
+            loop {
+                if !active.is_empty() {
+                    let reduced = reduce_slots(&active, None).await?;
+                    for ((i, band), leader) in active.drain(..).zip(reduced).zip(leaders.drain(..))
+                    {
+                        probe.check()?;
+                        let payload = match &band {
+                            None => vec![0],
+                            Some(band) => {
+                                let BandData::F64(plane) = &band.data else {
+                                    unreachable!()
+                                };
+                                plane.iter().flat_map(|y| y.to_ne_bytes()).collect()
+                            }
+                        };
+                        let entry = Arc::new(ValidatedChunkEntry::unvalidated(payload));
+                        if let Some(leader) = leader {
+                            leader.finish(DecodedFlightResult::Ready(entry));
+                        } else {
+                            store.put_decoded_chunk_at(&keys[i], token, entry);
+                        }
+                        blocks[i] = band;
+                    }
+                }
+                for (i, future) in followers.drain(..) {
+                    let result = future.await;
+                    probe.check()?;
+                    if let Some(DecodedFlightResult::Ready(entry)) = result
+                        && let Some(band) = restore(i, &entry)
+                    {
+                        blocks[i] = band;
+                    } else {
+                        // Cancelled, failed or unusable flight. Retry independently
+                        // under the original epoch, without claiming again.
+                        active.push(i);
+                        leaders.push(None);
+                    }
+                }
+                if active.is_empty() {
+                    break;
+                }
+            }
+            blocks
         };
         Ok(ZarrWindowBlocks {
             window,

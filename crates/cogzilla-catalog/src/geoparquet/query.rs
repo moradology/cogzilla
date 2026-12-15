@@ -24,8 +24,8 @@ use super::decode::{
 };
 use super::partitions::{check_child_uri_allowed, open_parquet_partition_inner};
 use super::{
-    CatalogEpochState, GeoparquetCatalog, MAX_CONCURRENT_FOOTER_OPENS, MAX_SCAN_LIMIT,
-    OpenedPartition, PartitionSource, QUERY_CACHE_CAP,
+    CatalogEpochState, FilterColumn, GeoparquetCatalog, MAX_CONCURRENT_FOOTER_OPENS,
+    MAX_SCAN_LIMIT, OpenedPartition, PartitionSource, QUERY_CACHE_CAP,
 };
 
 type ScannedRow = (Option<i128>, CatalogScene, Option<Vec<Polygon>>);
@@ -181,6 +181,79 @@ impl BoundedQueryCache {
     }
 }
 
+impl FilterColumn {
+    fn stats_leaf(self, part: &OpenedPartition) -> Option<usize> {
+        // Child stats cannot prove group validity. RFC 3339 offsets make
+        // lexical bounds unsafe after timestamp coercion.
+        (self.group_def.is_none()
+            && !super::decode::is_datetime_string_leaf(&part.meta().leaves()[self.leaf]))
+        .then_some(self.leaf)
+    }
+}
+
+fn decode_filter_columns<'a>(
+    part: &OpenedPartition,
+    cols: &parqour::DecodedRowGroup,
+    projection: &[(&'a str, FilterColumn)],
+    n_rows: usize,
+    parse_dt_strings: bool,
+) -> Result<HashMap<&'a str, Vec<RowValue>>, CatalogError> {
+    let mut result = HashMap::new();
+    for &(prop, column) in projection {
+        let li = column.leaf;
+        let dc = cols.column(li).ok_or_else(|| {
+            CatalogError::BadRequest(format!(
+                "missing decoded column for filter property {prop:?}"
+            ))
+        })?;
+        let leaf = &part.meta().leaves()[li];
+        // WKB is opaque to the scalar evaluator. Test its own validity, never
+        // the derived scene extent or a covering bbox.
+        let presence = column
+            .group_def
+            .or_else(|| (Some(li) == part.geometry_leaf).then_some(leaf.max_def_level()));
+        let values = if let Some(level) = presence {
+            let levels = dc.levels();
+            let slots = dc.num_slots();
+            if let Some(rep) = levels.rep_levels()
+                && rep.len() < slots
+            {
+                return Err(CatalogError::BadRequest(format!(
+                    "corrupt repetition levels for {prop:?}"
+                )));
+            }
+            if let Some(def) = levels.def_levels()
+                && def.len() < slots
+            {
+                return Err(CatalogError::BadRequest(format!(
+                    "corrupt definition levels for {prop:?}"
+                )));
+            }
+            (0..slots)
+                .filter(|&i| levels.rep_levels().is_none_or(|rep| rep[i] == 0))
+                .map(|i| {
+                    if levels.def_levels().is_none_or(|def| def[i] >= level) {
+                        RowValue::Present
+                    } else {
+                        RowValue::Null
+                    }
+                })
+                .collect()
+        } else if parse_dt_strings {
+            decoded_column_to_row_values_with_dt(dc, leaf, n_rows, true)?
+        } else {
+            decoded_column_to_row_values(dc, leaf, n_rows)?
+        };
+        if values.len() != n_rows {
+            return Err(CatalogError::BadRequest(format!(
+                "column length mismatch for {prop:?}"
+            )));
+        }
+        result.insert(prop, values);
+    }
+    Ok(result)
+}
+
 /// Lightweight scene footprint metadata returned by [`query_geoparquet_extents`]
 /// for catalogs that may not carry STAC asset href columns (e.g. ML patch sampling).
 #[derive(Debug, Clone)]
@@ -226,25 +299,26 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
             .map(|l| l.leaf_index())
     });
 
-    let resolve_prop = |prop: &str| -> Option<usize> {
-        part.prop_leaves.get(prop).copied().or(match prop {
-            "datetime" | "timestamp" => dt_leaf,
-            "id" => id_leaf,
-            _ => None,
-        })
+    let resolve_prop = |prop: &str| {
+        part.filter_columns
+            .get(prop)
+            .copied()
+            .or_else(|| match prop {
+                "datetime" | "timestamp" => dt_leaf.map(FilterColumn::value),
+                "id" => id_leaf.map(FilterColumn::value),
+                _ => None,
+            })
     };
-    let mut cql_prop_leaves: Vec<(String, usize)> = Vec::new();
+    let mut projection = Vec::new();
     if let Some(filter) = cql2 {
         for prop in filter.referenced_properties() {
-            if matches!(prop.as_str(), "bbox" | "geometry") {
-                continue;
-            }
-            let Some(li) = resolve_prop(prop) else {
+            if let Some(column) = resolve_prop(prop) {
+                projection.push((prop.as_str(), column));
+            } else {
                 return Err(CatalogError::BadRequest(format!(
                     "--filter references property {prop:?} which is not present in catalog {uri:?}"
                 )));
-            };
-            cql_prop_leaves.push((prop.clone(), li));
+            }
         }
     }
 
@@ -259,10 +333,7 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
         }
         if let Some(filter) = cql2
             && filter.prune_row_group(part.meta(), rg, &|prop| {
-                let li = resolve_prop(prop)?;
-                let leaf = &part.meta().leaves()[li];
-                // RFC 3339 offsets make lexical bounds unsafe after timestamp coercion.
-                (!super::decode::is_datetime_string_leaf(leaf)).then_some(li)
+                resolve_prop(prop)?.stats_leaf(&part)
             }) == PruneDecision::DefiniteSkip
         {
             continue;
@@ -287,32 +358,28 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
         if let Some(l) = dt_leaf {
             push_leaf(l);
         }
-        for &(_, li) in &cql_prop_leaves {
-            push_leaf(li);
+        for &(_, column) in &projection {
+            push_leaf(column.leaf);
         }
 
         let mut cols = read_and_decode_row_group(io, &part, rg_idx, &leaves, 4).await?;
 
-        let mut cql_cols: HashMap<String, Vec<RowValue>> = HashMap::new();
-        for (prop, li) in &cql_prop_leaves {
-            let dc = cols.column(*li).ok_or_else(|| {
-                CatalogError::BadRequest(format!(
-                    "missing decoded column for --filter property {prop:?}"
-                ))
-            })?;
-            let vals = decoded_column_to_row_values_with_dt(
-                dc,
-                &part.meta().leaves()[*li],
-                dc.num_slots(),
-                true,
-            )?;
-            cql_cols.insert(prop.clone(), vals);
-        }
+        let cql_cols =
+            decode_filter_columns(&part, &cols, &projection, rg.num_rows() as usize, true)?;
 
         let (row_bboxes, mut geom_col, n_rows) = if let Some(bb) = part.bbox_cols {
             let rbs = extract_row_bboxes(&mut cols, bb, None, uri, rg_idx)?;
             let n = rbs.len();
-            (rbs, None, n)
+            let gcol = part.geometry_leaf.and_then(|gl| cols.take(gl));
+            if let Some(dc) = gcol.as_ref() {
+                let g_len = dc.iter_flat_bytes()?.len();
+                if g_len != n {
+                    return Err(CatalogError::BadRequest(format!(
+                        "catalog {uri:?} row group {rg_idx} geometry column length {g_len} != {n}"
+                    )));
+                }
+            }
+            (rbs, gcol, n)
         } else {
             let gl = part
                 .geometry_leaf
@@ -395,12 +462,7 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
                 continue;
             }
             if let Some(filter) = cql2
-                && !filter.eval_row(&|prop| {
-                    if matches!(prop, "bbox" | "geometry") {
-                        return Some(RowValue::Bbox(bb));
-                    }
-                    cql_cols.get(prop).and_then(|col| col.get(i)).cloned()
-                })
+                && !filter.eval_row_ref(&|prop| cql_cols.get(prop)?.get(i))
             {
                 continue;
             }
@@ -800,11 +862,14 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         if let Some(cl) = part.collection_leaf {
             leaf_indices.push(cl);
         }
-        for prop in extra_props {
-            if let Some(&li) = part.prop_leaves.get(prop) {
-                leaf_indices.push(li);
-            }
-        }
+        let projection: Vec<_> = extra_props
+            .iter()
+            .filter_map(|prop| {
+                let column = *part.filter_columns.get(prop)?;
+                leaf_indices.push(column.leaf);
+                Some((prop.as_str(), column))
+            })
+            .collect();
 
         // Asset projection: for StructHrefs, project only requested assets (or primary when empty)
         let projected_struct_cols: Vec<(String, usize)> = match &part.asset_schema {
@@ -856,19 +921,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 Err(e) => return Err(e),
             };
 
-        // Pre-decode CQL2 extra property columns into RowValues (before removing bbox/asset leaves)
-        let mut cql_cols: HashMap<String, Vec<RowValue>> = HashMap::new();
-        if !extra_props.is_empty() {
-            for prop in extra_props {
-                if let Some(&li) = part.prop_leaves.get(prop)
-                    && let Some(dc) = col_map.column(li)
-                {
-                    let leaf = &part.meta().leaves()[li];
-                    let row_vals = decoded_column_to_row_values(dc, leaf, n_rows)?;
-                    cql_cols.insert(prop.clone(), row_vals);
-                }
-            }
-        }
+        let cql_cols = decode_filter_columns(part, &col_map, &projection, n_rows, false)?;
 
         let row_bboxes = if let Some(bb) = part.bbox_cols {
             extract_row_bboxes(&mut col_map, bb, Some(n_rows), &part.tail.uri, rg_idx)?
@@ -972,12 +1025,10 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 }
             }
 
-            if let Some(filter) = cql_filter {
-                let matched = filter
-                    .eval_row(&|prop| cql_cols.get(prop).and_then(|col| col.get(row)).cloned());
-                if !matched {
-                    continue;
-                }
+            if let Some(filter) = cql_filter
+                && !filter.eval_row_ref(&|prop| cql_cols.get(prop)?.get(row))
+            {
+                continue;
             }
 
             let row_bbox = row_bboxes[row];
@@ -1274,9 +1325,7 @@ pub(super) fn surviving_rgs_in_partition(
             }
             if let Some(filter) = cql_filter {
                 let dec = filter.prune_row_group(part.meta(), rg, &|prop| {
-                    let li = *part.prop_leaves.get(prop)?;
-                    (!super::decode::is_datetime_string_leaf(&part.meta().leaves()[li]))
-                        .then_some(li)
+                    part.filter_columns.get(prop)?.stats_leaf(part)
                 });
                 if dec == PruneDecision::DefiniteSkip {
                     return None;

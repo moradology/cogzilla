@@ -96,7 +96,7 @@ assert_eq!(decoded.tensors["image"].1, vec![1, 2, 2]);
 
 ## Pre-1.0 Compatibility
 
-`cogzilla-ml` is in the `0.x` pre-1.0 release series. CLI flags and library modules may change between minor `0.x` releases; install with `--locked` or pin to a minor series (for example `0.14`).
+`cogzilla-ml` is in the `0.x` pre-1.0 release series. CLI flags and library modules may change between minor `0.x` releases; install with `--locked` or pin to a minor series (for example `0.16`).
 
 ## Links
 

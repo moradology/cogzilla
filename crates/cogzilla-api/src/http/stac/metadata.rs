@@ -10,9 +10,7 @@ use crate::http::ogc::{
     build_stac_render_entry, build_wmts_params, lookup_tms_or_404, ogc_tileset_resp,
     ogc_tilesets_list_resp, percent_encode_component,
 };
-use crate::http::parsing::{
-    apply_tilejson_overrides, filter_tile_template_query, percent_decode_opts, resolve_zoom_range,
-};
+use crate::http::parsing::{apply_tilejson_overrides, percent_decode_opts, resolve_zoom_range};
 use crate::http::query::ParsedQuery;
 use crate::http::stac::helpers::{
     asset_info_json, compute_epochs_wgs84_bounds, resolve_stac_epochs_raw,
@@ -299,14 +297,17 @@ pub(super) async fn handle_wmts(
         pq,
     )
     .await?;
-    let (item_id, fmt, scale, tile_q) = (
-        combined_item_id(raw.items()),
-        pq.tile_format.as_deref().unwrap_or("png"),
-        pq.tile_scale.unwrap_or(1),
-        filter_tile_template_query(raw_query),
-    );
+    let item_id = combined_item_id(raw.items());
     let wmts_params = build_wmts_params(
-        host, "stac", &item_id, bounds, pq, fmt, scale, &tile_q, raw_query,
+        host,
+        "stac",
+        &item_id,
+        bounds,
+        pq,
+        pq.tile_format
+            .as_deref()
+            .unwrap_or(crate::api::representation::PNG.ext),
+        raw_query,
     );
     let xml = if let Some(tms) = explicit_tms {
         let (dmin, dmax) = cogzilla_tiler::lookup_tms(tms)

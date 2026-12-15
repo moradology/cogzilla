@@ -23,6 +23,7 @@ use crate::array_type::{DtypeRule, SceneRounding};
 use crate::block_store::CogBlockStore;
 #[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 use crate::cog::TilerContext;
+use crate::dispatch::{ExecutionReceipt, PathChoice};
 use crate::error::{TilerError, asset_fetch_error};
 use crate::mosaic::engine::{FloatPixel, composite_rgba_first, is_skippable_scene_error};
 #[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
@@ -465,6 +466,58 @@ impl FirstAccumulator<f64> {
     }
 }
 
+/// Raw tile passed from a scene renderer to the mosaic fold.
+#[derive(Debug, PartialEq)]
+pub(crate) enum SceneRaster {
+    Empty,
+    Rgba(Bytes),
+    F32 { bands: usize, data: Bytes },
+    F64 { bands: usize, data: Bytes },
+}
+
+impl SceneRaster {
+    pub(crate) fn classify(
+        bytes: Bytes,
+        requested: OutputFormat,
+        receipt: ExecutionReceipt,
+        n_px: usize,
+        expected_bands: usize,
+    ) -> Option<Self> {
+        if receipt.path == PathChoice::SynthesizedEmpty {
+            return Some(Self::Empty);
+        }
+        if n_px == 0 {
+            return None;
+        }
+        if requested == OutputFormat::RawRgba {
+            return (bytes.len() == n_px.checked_mul(4)?).then_some(Self::Rgba(bytes));
+        }
+        if expected_bands == 0 {
+            return None;
+        }
+        // RawF64 can fall back to f32. The requested band count disambiguates
+        // two f32 planes from a single f64 plane.
+        let samples = n_px.checked_mul(expected_bands)?;
+        match requested {
+            OutputFormat::RawF64 if samples.checked_mul(8) == Some(bytes.len()) => {
+                Some(Self::F64 {
+                    bands: expected_bands,
+                    data: bytes,
+                })
+            }
+            OutputFormat::RawF32 | OutputFormat::RawF64
+                if samples.checked_mul(4) == Some(bytes.len()) =>
+            {
+                Some(Self::F32 {
+                    bands: expected_bands,
+                    data: bytes,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Runtime dispatch for RGBA and the two floating-point canvases.
 #[cfg_attr(test, derive(Clone))]
 pub(crate) enum FirstCanvas {
@@ -711,24 +764,25 @@ impl FirstCanvas {
         )
     }
 
-    pub(crate) fn push_f64_or_widened_f32_bytes(
+    /// Empty scenes and incompatible layouts leave the canvas untouched.
+    pub(crate) fn push_scene(
         &mut self,
-        raw: &[u8],
+        s: &SceneRaster,
         round: Option<SceneRounding>,
-    ) -> Result<(), TilerError> {
-        let Self::F64(acc, _) = self else {
-            return Ok(());
-        };
-        let Some(nb) = acc.bands else {
-            debug_assert!(false, "raw fallback requires a known band count");
-            return Ok(());
-        };
-        if acc.buf.len().checked_mul(8) == Some(raw.len()) {
-            acc.push_wide::<f64>(raw, nb, round, None, None)?;
-        } else {
-            acc.push_wide::<f32>(raw, nb, round, None, None)?;
+    ) -> Result<bool, TilerError> {
+        match (self, s) {
+            (canvas @ Self::Rgba { .. }, SceneRaster::Rgba(data)) => Ok(canvas.push_rgba(data)),
+            (Self::F32(acc), SceneRaster::F32 { bands, data }) => {
+                acc.push::<f32>(data, *bands, None, None, |v| v)
+            }
+            (Self::F64(acc, _), SceneRaster::F32 { bands, data }) => {
+                acc.push_wide::<f32>(data, *bands, round, None, None)
+            }
+            (Self::F64(acc, _), SceneRaster::F64 { bands, data }) => {
+                acc.push_wide::<f64>(data, *bands, round, None, None)
+            }
+            _ => Ok(false),
         }
-        Ok(())
     }
 
     #[inline]
