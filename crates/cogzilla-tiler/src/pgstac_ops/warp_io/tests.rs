@@ -1304,3 +1304,44 @@ async fn resampled_planes_and_f64_unscale_nodata_mask_empty_bands_oob_and_errors
     .await;
     assert!(bad_band.is_err());
 }
+
+#[tokio::test]
+async fn warp_nearest_wraps_to_the_source_longitude_interval() {
+    let store = MemoryByteStore::new();
+    let uri = "mem://dateline.tif";
+    store.insert(
+        uri,
+        make_cog(
+            &[42.0; 200],
+            1,
+            20,
+            10,
+            SampleType::Uint8,
+            None,
+            [170., -10., 190., 0.],
+            4326,
+        ),
+    );
+    let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+    let cog = tiler.open_cog(uri).await.unwrap();
+    let planes = warp_nearest(
+        &tiler,
+        &WarpNearestParams {
+            cog: &cog,
+            crs: &CrsModel::WGS84,
+            bounds: [-180., -10., -170., 0.],
+            mercator: false,
+            size: (10, 10),
+            native: (10, 10),
+            path: WarpPath::Direct,
+            unscale: false,
+            pool: false,
+            only: &[],
+            every_pixel: false,
+            nodata: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(planes[0], vec![42.; 100]);
+}

@@ -573,3 +573,102 @@ async fn mosaic_branch_selection_and_exact_formula() {
     assert_eq!(ct_exact, "image/png");
     assert_eq!(&png_exact[..4], b"\x89PNG");
 }
+
+#[tokio::test]
+async fn highest_npy_preserves_later_uint16_values() {
+    let tile = TileCoord::new(2, 1, 1);
+    let bbox = tile_bounds_3857(tile).to_array();
+    let store = MemoryByteStore::new();
+    let scenes = vec![
+        vec!["mem://small.tif".to_string()],
+        vec!["mem://large.tif".to_string()],
+    ];
+    for (scene, kind, value) in [
+        (&scenes[0], SampleType::Uint8, 10.),
+        (&scenes[1], SampleType::Uint16, 1000.),
+    ] {
+        store.insert(
+            &scene[0],
+            make_cog(1, 256, 256, bbox, 3857, kind, None, |_, _, _| value),
+        );
+    }
+    let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+    let specs = [AssetSpec {
+        name: "data".into(),
+        indexes: None,
+        expression: None,
+    }];
+    let mut p = base_params(&scenes, &specs, tile);
+    p.explicit = "npy";
+    p.selection = Some(Selection::Highest);
+    p.return_mask = false;
+    let (out, _) = render_web_mercator_mosaic_tile(&tiler, &p).await.unwrap();
+    let body = 10 + usize::from(u16::from_le_bytes([out[8], out[9]]));
+    assert!(std::str::from_utf8(&out[10..body]).unwrap().contains("<u2"));
+    assert_eq!(&out[body..], 1000u16.to_le_bytes().repeat(256 * 256));
+}
+
+#[tokio::test]
+async fn mixed_crs_mosaic_resamples_each_scene_on_its_own_grid() {
+    let tile = TileCoord::new(2, 1, 1);
+    let [w, s, e, n] = tile_bounds_3857(tile).to_array();
+    let dx = (e - w) / 256.;
+    let store = MemoryByteStore::new();
+    store.insert(
+        "mem://empty.tif",
+        make_cog(
+            1,
+            256,
+            256,
+            [-90., 0., 0., 67.],
+            4326,
+            SampleType::Uint8,
+            Some(0.),
+            |_, _, _| 0.,
+        ),
+    );
+    store.insert(
+        "mem://stripe.tif",
+        make_cog(
+            1,
+            264,
+            264,
+            [w - 4.3 * dx, s - 4. * dx, e + 3.7 * dx, n + 4. * dx],
+            3857,
+            SampleType::Uint8,
+            None,
+            |_, x, _| 18. + 2. * f64::from(x % 2),
+        ),
+    );
+    let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+    let scenes = vec![
+        vec!["mem://empty.tif".into()],
+        vec!["mem://stripe.tif".into()],
+    ];
+    let specs = [AssetSpec {
+        name: "data".into(),
+        indexes: None,
+        expression: None,
+    }];
+    let mut p = base_params(&scenes, &specs, tile);
+    p.resampling = ResampleMode::Bilinear;
+    p.return_mask = false;
+    for selection in [None, Some(Selection::Highest)] {
+        p.selection = selection;
+        for fmt in ["npy", "png"] {
+            p.explicit = fmt;
+            let (out, _) = render_web_mercator_mosaic_tile(&tiler, &p).await.unwrap();
+            if fmt == "npy" {
+                let body = 10 + usize::from(u16::from_le_bytes([out[8], out[9]]));
+                assert!(out[body..].iter().all(|&v| v == 19));
+            } else {
+                // The direct image renderer quantizes differently from numeric selection.
+                p.scenes = &scenes[1..];
+                let (reference, _) = render_web_mercator_mosaic_tile(&tiler, &p).await.unwrap();
+                p.scenes = &scenes;
+                let rgba = |bytes: &[u8]| cogzilla_codec::png::decode_png_rgba(bytes).unwrap().2;
+                assert!(rgba(&out) == rgba(&reference), "{selection:?}");
+            }
+        }
+    }
+}

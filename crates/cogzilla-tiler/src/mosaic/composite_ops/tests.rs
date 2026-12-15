@@ -1926,3 +1926,42 @@ async fn cancelled_mosaic_fold_releases_admitted_scene() {
     assert_eq!(budget.peak_bytes(), 84);
     assert_eq!(budget.live_bytes(), 0);
 }
+
+#[tokio::test]
+async fn single_terrain_scene_fills_missing_heights_after_composition() {
+    let store = MemoryByteStore::new();
+    let bbox = [0., 0., 2., 2.];
+    let uri = "mem://terrain.tif";
+    store.insert(uri, make_u8_cog(&[vec![10, 0, 10, 0]], 2, 2, bbox, Some(0)));
+    let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+    let (rgba, _, _) = render_mosaic_scenes_bbox_composite(
+        &tiler,
+        &[vec![uri.to_string()]],
+        bbox,
+        &CrsModel::WGS84,
+        2,
+        2,
+        None,
+        &default_bbox_opts(Selection::First),
+        OutputFormat::RawRgba,
+        "application/octet-stream",
+        |_, _| {
+            Ok(RenderStyle::Terrain {
+                band_1based: 1,
+                algorithm: cogzilla_kernel::DemAlgorithm::Terrarium {
+                    nodata_height: Some(42.),
+                },
+                math: None,
+            })
+        },
+        |_, _, _| OutputFormat::RawRgba,
+        |_, _| {},
+        |_, _| Ok(None),
+        |_| ResampleMode::Nearest,
+        simple_paint_fn,
+        |b, _, _| b,
+    )
+    .await
+    .unwrap();
+    assert_eq!(&rgba[..], &[128, 10, 0, 255, 128, 42, 0, 255].repeat(2));
+}

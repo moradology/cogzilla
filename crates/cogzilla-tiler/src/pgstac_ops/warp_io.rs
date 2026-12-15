@@ -140,6 +140,11 @@ async fn prepare_warp_nearest<S: CogBlockStore>(
         let mut cells: Vec<(i32, i32)> = Vec::with_capacity(width * height);
         let mut row_positions = vec![(0f64, 0f64); grid_w];
         let (mut c0, mut c1, mut r0, mut r1) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+        let midpoint = crs.is_geographic().then(|| {
+            ifd.pixel_to_crs
+                .forward(f64::from(ifd.width) * 0.5, f64::from(ifd.height) * 0.5)
+                .0
+        });
         let mut worked_row = usize::MAX;
         for j in 0..height {
             probe.check()?;
@@ -160,6 +165,7 @@ async fn prepare_warp_nearest<S: CogBlockStore>(
                     (across, lat)
                 };
                 let (x, y) = crs.from_lonlat_deg(lon, lat);
+                let x = midpoint.map_or(x, |mid| cogzilla_proj::unwrap_lon_near(x, mid));
                 ifd.crs_to_pixel.forward(x, y)
             };
             if grid_row != worked_row {

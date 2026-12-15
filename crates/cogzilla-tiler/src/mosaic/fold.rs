@@ -920,7 +920,7 @@ pub(crate) fn rgba_is_grey(rgba: &[u8]) -> bool {
     all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))
 ))]
 #[inline]
-pub(super) fn scene_samples<T: FloatPixel + crate::array_type::RoundSample>(
+pub(crate) fn scene_samples<T: FloatPixel + crate::array_type::RoundSample>(
     raw: &[u8],
     round: Option<SceneRounding>,
 ) -> impl Iterator<Item = T> {
@@ -997,9 +997,11 @@ fn push_f64_iter_to_fold(
     iter: impl Iterator<Item = f64>,
     score_vals: Option<&[f64]>,
     reads_whole: bool,
+    absent: f64,
 ) -> bool {
     match score_vals {
         Some(s) => fold.add_with_score_planes(iter, s, reads_whole),
+        None if fold.method().by_last_band() => fold.add_last_band(iter, reads_whole, absent, None),
         None => fold.add(iter, reads_whole),
     }
     fold.is_done()
@@ -1018,15 +1020,23 @@ pub(crate) fn feed_f64_or_widened_f32_to_fold(
     round: Option<SceneRounding>,
     score_vals: Option<&[f64]>,
     reads_whole: bool,
+    absent: f64,
 ) -> bool {
     if expected_samples.checked_mul(8) == Some(bytes.len()) {
-        push_f64_iter_to_fold(fold, scene_samples(bytes, round), score_vals, reads_whole)
+        push_f64_iter_to_fold(
+            fold,
+            scene_samples(bytes, round),
+            score_vals,
+            reads_whole,
+            absent,
+        )
     } else if expected_samples.checked_mul(4) == Some(bytes.len()) {
         push_f64_iter_to_fold(
             fold,
             scene_samples::<f32>(bytes, round).map(f64::from),
             score_vals,
             reads_whole,
+            absent,
         )
     } else {
         false
