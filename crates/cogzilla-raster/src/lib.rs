@@ -98,6 +98,14 @@ pub use mercator::{
     mercator_to_lonlat_deg, mercator_to_lonlat_rad, tile_bounds_3857, tile_ground_dxy_3857,
 };
 
+/// Source cell containing the destination pixel center in a full-raster preview.
+/// Evaluate the ratio before rounding to avoid losing exact half-pixel ties.
+#[inline]
+pub fn native_nearest_index(px: usize, src: u32, dst: usize) -> u32 {
+    debug_assert!(px < dst && dst <= i32::MAX as usize);
+    (((2 * px as u64 + 1) * u64::from(src)) / (2 * dst as u64)) as u32
+}
+
 /// Nearest source cell for a full-precision pixel-center coordinate, with ties going to the
 /// higher index (`0.5` -> `1`, `0.5_f64.next_down()` -> `0`).
 #[inline(always)]

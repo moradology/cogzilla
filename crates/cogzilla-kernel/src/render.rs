@@ -1077,6 +1077,19 @@ pub fn nearest_index(x: f32) -> i32 {
 
 pub use cogzilla_raster::nearest_index_f64;
 
+/// Keep fractional native preview centers for interpolation, but preserve the
+/// exact nearest cell when narrowing to the shared f32 coordinate grid.
+#[inline]
+pub fn native_center_f32(px: usize, src: u32, dst: usize) -> f32 {
+    let center = ((px as f64 + 0.5) * (src as f64 / dst as f64) - 0.5) as f32;
+    let index = cogzilla_raster::native_nearest_index(px, src, dst) as i32;
+    match nearest_index(center).cmp(&index) {
+        std::cmp::Ordering::Greater => center.next_down(),
+        std::cmp::Ordering::Less => center.next_up(),
+        std::cmp::Ordering::Equal => center,
+    }
+}
+
 #[inline(always)]
 fn nearest_block_index(x: f32, origin: u32, max: i32) -> usize {
     let idx = nearest_index(x);

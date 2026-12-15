@@ -174,16 +174,12 @@ pub fn plan_zarr_rect_uv(
     }
 
     if native_preview && poly_mask.is_none() && halo == 0 {
-        let sx = (ifd_w as f64) / (out_w.max(1) as f64);
-        let sy = (ifd_h as f64) / (out_h.max(1) as f64);
-        let mut u_cols = Vec::with_capacity(grid_w);
-        let mut v_rows = Vec::with_capacity(grid_h);
-        for px in 0..grid_w {
-            u_cols.push(compact_center((px as f64 + 0.5) * sx));
-        }
-        for py in 0..grid_h {
-            v_rows.push(compact_center((py as f64 + 0.5) * sy));
-        }
+        let u_cols = (0..grid_w)
+            .map(|px| cogzilla_kernel::render::native_center_f32(px, ifd_w, grid_w))
+            .collect();
+        let v_rows = (0..grid_h)
+            .map(|py| cogzilla_kernel::render::native_center_f32(py, ifd_h, grid_h))
+            .collect();
         return Some((
             ZarrRectCoords::Separable { u_cols, v_rows },
             (0, 0, ifd_w, ifd_h),

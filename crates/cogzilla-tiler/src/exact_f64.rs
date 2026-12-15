@@ -519,20 +519,28 @@ async fn sample_exact_into<S: CogBlockStore>(
     let mut max_v = f64::NEG_INFINITY;
 
     if native_preview {
-        let sx = (ifd.width as f64) / (w as f64);
-        let sy = (ifd.height as f64) / (h as f64);
-        for py in 0..h {
-            let v = (py as f64 + 0.5) * sy - 0.5;
-            min_v = min_v.min(v);
-            max_v = max_v.max(v);
-            for px in 0..w {
-                let u = (px as f64 + 0.5) * sx - 0.5;
-                min_u = min_u.min(u);
-                max_u = max_u.max(u);
-                us[py * w + px] = u;
-                vs[py * w + px] = v;
+        // Reuse the same centers for block planning and sampling.
+        let center = |px, src, dst| {
+            if resample == ResampleMode::Nearest {
+                f64::from(cogzilla_raster::native_nearest_index(px, src, dst))
+            } else {
+                (px as f64 + 0.5) * (src as f64 / dst as f64) - 0.5
             }
+        };
+        for (px, u) in us[..w].iter_mut().enumerate() {
+            *u = center(px, ifd.width, w);
         }
+        min_u = us[0];
+        max_u = us[w - 1];
+        for py in 0..h {
+            if py != 0 {
+                us.copy_within(..w, py * w);
+            }
+            let v = center(py, ifd.height, h);
+            vs[py * w..(py + 1) * w].fill(v);
+        }
+        min_v = vs[0];
+        max_v = vs[w * h - 1];
     } else {
         #[cfg(feature = "zonal")]
         if let Some(pm) = poly_mask {

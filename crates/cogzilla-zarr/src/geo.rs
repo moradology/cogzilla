@@ -1520,7 +1520,8 @@ pub async fn read_coord_1d_values_with_caps(
             crate::StringDtype::FixedUtf32 { len, .. } => {
                 len.saturating_mul(4).max(std::mem::size_of::<String>())
             }
-            crate::StringDtype::VlenUtf8 => std::mem::size_of::<String>(),
+            crate::StringDtype::VlenUtf8 => std::mem::size_of::<String>()
+                .saturating_add(meta.storage_fill_string().map_or(0, str::len)),
         }
     } else {
         meta.dtype
@@ -1614,10 +1615,16 @@ pub async fn read_coord_1d_values_with_caps(
             let ci = start + i;
             let count = (len - ci * c).min(c);
             if let CoordValues::String(strings) = &mut out {
-                let raw = raw.ok_or_else(|| ZarrError::MissingChunk {
-                    chunk_key: key.clone(),
-                })?;
-                strings.extend(decode_string_chunk(decode_meta, &raw, key, count)?);
+                if let Some(raw) = raw {
+                    strings.extend(decode_string_chunk(decode_meta, &raw, key, count)?);
+                } else {
+                    let label =
+                        meta.storage_fill_string()
+                            .ok_or_else(|| ZarrError::MissingChunk {
+                                chunk_key: key.clone(),
+                            })?;
+                    strings.resize_with(strings.len() + count, || label.to_owned());
+                }
                 continue;
             }
             let bytes = match raw {

@@ -421,14 +421,15 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         narrow
     };
     let (coord_map, min_u, max_u, min_v, max_v) = if direct_grid {
-        let sx = (ifd.width as f64) / (w as f64);
-        let sy = (ifd.height as f64) / (h as f64);
-        let u_cols: Vec<f32> = (0..w)
-            .map(|px| compact((px as f64 + 0.5) * sx - 0.5))
-            .collect();
-        let v_rows: Vec<f32> = (0..h)
-            .map(|py| compact((py as f64 + 0.5) * sy - 0.5))
-            .collect();
+        let center = |px, src, dst| {
+            if resample == ResampleMode::Nearest {
+                cogzilla_kernel::render::native_center_f32(px, src, dst)
+            } else {
+                ((px as f64 + 0.5) * (src as f64 / dst as f64) - 0.5) as f32
+            }
+        };
+        let u_cols: Vec<f32> = (0..w).map(|px| center(px, ifd.width, w)).collect();
+        let v_rows: Vec<f32> = (0..h).map(|py| center(py, ifd.height, h)).collect();
         let min_u = u_cols.first().copied().unwrap_or(0.0);
         let max_u = u_cols.last().copied().unwrap_or(0.0);
         let min_v = v_rows.first().copied().unwrap_or(0.0);

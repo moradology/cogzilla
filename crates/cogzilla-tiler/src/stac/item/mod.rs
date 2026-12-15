@@ -153,17 +153,30 @@ fn href_path_lower(href: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn classify_raster_asset(key: &str, asset: &serde_json::Value) -> Option<AssetFormat> {
+fn classify_raster_asset(roles: &[String], asset: &serde_json::Value) -> Option<AssetFormat> {
     let href = asset.get("href").and_then(|v| v.as_str()).unwrap_or("");
     if href.is_empty() {
         return None;
     }
     if let Some(ty) = asset.get("type").and_then(|v| v.as_str()) {
-        let lower = ty.to_ascii_lowercase();
-        if lower.contains("zarr") {
+        let lower = ty.split(';').next()?.trim().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "application/zarr"
+                | "application/vnd+zarr"
+                | "application/vnd.zarr"
+                | "application/x-zarr"
+        ) {
             return Some(AssetFormat::Zarr);
         }
-        if lower.contains("tiff") || lower.contains("geotiff") {
+        if matches!(
+            lower.as_str(),
+            "image/tiff"
+                | "image/geotiff"
+                | "image/x-geotiff"
+                | "application/geotiff"
+                | "application/x-geotiff"
+        ) {
             return Some(AssetFormat::Cog);
         }
         if ["json", "xml", "png", "jpeg", "text"]
@@ -173,14 +186,19 @@ fn classify_raster_asset(key: &str, asset: &serde_json::Value) -> Option<AssetFo
             return None;
         }
     }
+    if roles.iter().any(|role| {
+        ["metadata", "auxiliary", "thumbnail", "overview", "rpc"]
+            .iter()
+            .any(|r| role.eq_ignore_ascii_case(r))
+    }) {
+        return None;
+    }
     let path_only = href_path_lower(href);
     if path_only.ends_with(".zarr") || asset.get("xarray:open_kwargs").is_some() {
         return Some(AssetFormat::Zarr);
     }
-    let is_tiff = path_only.ends_with(".tif")
-        || path_only.ends_with(".tiff")
-        || path_only.ends_with(".cog")
-        || (!key.contains("thumbnail") && !key.contains("metadata") && path_only.contains(".tif"));
+    let is_tiff =
+        path_only.ends_with(".tif") || path_only.ends_with(".tiff") || path_only.ends_with(".cog");
     is_tiff.then_some(AssetFormat::Cog)
 }
 
@@ -364,7 +382,7 @@ pub fn stac_item_from_json(val: &serde_json::Value, item_uri: &str) -> StacItem 
             {
                 rpc_sidecar_href = Some(resolve_href(item_uri, asset_href_raw));
             }
-            if let Some(format) = classify_raster_asset(k, a)
+            if let Some(format) = classify_raster_asset(&roles, a)
                 && let Some(href) = a.get("href").and_then(|v| v.as_str())
             {
                 let asset_rpc = if a

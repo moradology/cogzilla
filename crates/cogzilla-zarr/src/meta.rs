@@ -873,7 +873,17 @@ impl ArrayMeta {
             let (dt, unsigned) = apply_cf_unsigned(self.dtype, self.string_dtype.as_ref(), cf_u)?;
             self.dtype = dt;
             self.cf_unsigned = unsigned;
-            if self.string_dtype.is_none() {
+            if let Some(dtype) = &self.string_dtype {
+                if let Some(raw) = raw_fill_value.filter(|v| !v.is_null()) {
+                    self.fill_value_typed =
+                        Some(crate::fill::decode_string_fill_value(dtype, raw).map_err(
+                            |detail| ZarrError::BadField {
+                                field: "fill_value",
+                                detail,
+                            },
+                        )?);
+                }
+            } else {
                 if let Err(why) =
                     validate_cf_fill_attrs(&self.attributes, self.dtype, self.endianness)
                 {
@@ -892,6 +902,7 @@ impl ArrayMeta {
                     })?;
                     self.fill_value = self
                         .fill_value_typed
+                        .as_ref()
                         .and_then(StorageFillValue::as_scalar_f64);
                 }
             }
@@ -913,7 +924,7 @@ impl ArrayMeta {
         Ok(self)
     }
 
-    /// True when the array declares a storage `fill_value` (scalar or complex).
+    /// True when the array declares a storage `fill_value` (scalar, complex or string).
     #[inline]
     pub fn has_fill_value(&self) -> bool {
         self.fill_value_typed.is_some() || self.fill_value.is_some()
@@ -925,11 +936,21 @@ impl ArrayMeta {
         self.has_fill_value() || (self.version == ZarrVersion::V2 && !self.is_string())
     }
 
+    /// Decoded storage fill label for missing string coordinate chunks.
+    pub fn storage_fill_string(&self) -> Option<&str> {
+        match &self.fill_value_typed {
+            Some(StorageFillValue::String(label)) => Some(label),
+            _ => None,
+        }
+    }
+
     /// Complex `(re, im)` storage `fill_value`, falling back to `(fill_value, 0.0)` for manually
     /// constructed [`ArrayMeta`] fixtures.
     #[inline]
     pub fn storage_fill_complex(&self) -> Option<(f64, f64)> {
         self.fill_value_typed
+            .as_ref()
+            .filter(|v| !matches!(v, StorageFillValue::String(_)))
             .map(StorageFillValue::as_complex)
             .or_else(|| self.fill_value.map(|re| (re, 0.0)))
     }
@@ -939,6 +960,7 @@ impl ArrayMeta {
     #[inline]
     pub fn storage_fill_i64(&self) -> Option<i64> {
         self.fill_value_typed
+            .as_ref()
             .and_then(StorageFillValue::as_i64)
             .or_else(|| {
                 self.fill_value
@@ -951,6 +973,7 @@ impl ArrayMeta {
     #[inline]
     pub fn storage_fill_u64(&self) -> Option<u64> {
         self.fill_value_typed
+            .as_ref()
             .and_then(StorageFillValue::as_u64)
             .or_else(|| {
                 self.fill_value

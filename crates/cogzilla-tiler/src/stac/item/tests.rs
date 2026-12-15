@@ -164,3 +164,20 @@ async fn stac_cache_and_validators_are_isolated_per_tiler_context_and_cleared_to
     assert_eq!(ctx_b.catalog_caches.stac_cache.len(), 1);
     assert!(ctx_b.catalog_caches.stac_cache.has_validator(uri));
 }
+
+#[test]
+fn all_assets_excludes_tiff_sidecars() {
+    let doc = serde_json::json!({"assets": {
+        "red": {"href": "red.TIF?token=1#part"},
+        "sidecar": {"href": "red.tif.aux.xml", "roles": ["metadata"]},
+        "overview": {"href": "red.tif.ovr"},
+        "info": {"href": "info.tiff", "roles": ["metadata"]},
+        "aux": {"href": "aux.cog", "roles": ["auxiliary"]},
+        "explicit": {"href": "download", "roles": ["metadata"], "type": "image/tiff"}
+    }});
+    let item = stac_item_from_json(&doc, "/data/item.json");
+    assert_eq!(
+        select_stac_asset_names(&item, &[":all:".into()], None).unwrap(),
+        ["explicit", "red"]
+    );
+}
