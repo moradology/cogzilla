@@ -12,7 +12,7 @@ use cogzilla_zonal::{PolygonMask, StatsOptions, compute_exact_grid_polygon_stats
 use serde_json::{Map, Value, json};
 
 use crate::band_stats::compute_f32_band_stats_with_context;
-use crate::bbox::{render_native_preview_stats_style, render_wgs84_bbox_stats_style_with_ortho};
+use crate::bbox::{render_bbox_stats_in_crs, render_native_preview_stats_style};
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::TilerError;
@@ -25,7 +25,7 @@ use crate::stac::multi_asset::{le_bytes_to_f32_vec, render_mixed_raster_bbox_wit
 use crate::stac::native_assets::NativeStacAsset;
 use crate::stac::server_helpers::{
     aspect_preserving_dims, empty_alg_stats_map, empty_expr_stats_map, raw_f32_planes_to_stats_map,
-    reproject_wgs84_bounds, resolve_query_dims,
+    resolve_query_dims,
 };
 use crate::statistics::{
     compute_statistics_with_options, compute_statistics_with_options_and_ortho,
@@ -463,7 +463,7 @@ pub(crate) async fn eval_spatial_alg_stats_core<S: CogBlockStore>(
         let stat = if req.native_preview {
             render_native_preview_stats_style(ctx, cogs, &stats_req).await?
         } else {
-            render_wgs84_bbox_stats_style_with_ortho(ctx, cogs, &stats_req).await?
+            render_bbox_stats_in_crs(ctx, cogs, &stats_req, req.dst_crs).await?
         };
         return Ok(json!({ "b1": stat }));
     }
@@ -609,12 +609,14 @@ pub async fn eval_post_dem_polygon_stats_native<S: CogBlockStore>(
     if mask.is_empty() {
         return Ok(empty_alg_stats_map(alg_name, stats_opts));
     }
-    let (def_w, def_h) = stats_grid_dims(ctx, assets, ortho, poly_bbox, poly_bbox, max_size)?;
-    let dims = resolve_query_dims(def_w, def_h, width, height);
     let wgs84 = CrsModel::WGS84;
+    let dst = stats_opts.dst_crs.as_ref().unwrap_or(&wgs84);
+    let bbox = crate::statistics::polygon_grid_bbox(mask, poly_bbox, dst)?;
+    let (def_w, def_h) = stats_grid_dims(ctx, assets, ortho, poly_bbox, bbox, max_size)?;
+    let dims = resolve_query_dims(def_w, def_h, width, height);
     let req = raw_f32_stats_render_req(
-        poly_bbox,
-        &wgs84,
+        bbox,
+        dst,
         false,
         dims,
         Some(mask),
@@ -687,7 +689,8 @@ pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore>(
     if mask.is_empty() {
         return Ok(empty_expr_stats_map(&compiled, stats_opts));
     }
-    if width.is_none()
+    if dst_crs.is_none()
+        && width.is_none()
         && height.is_none()
         && !ortho.is_explicitly_requested()
         && let Some(cogs) = cogs_opt
@@ -724,13 +727,7 @@ pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore>(
     } else {
         CrsModel::WGS84
     };
-    let mut eval_bbox = if matches!(eval_crs, CrsModel::WGS84) {
-        poly_bbox
-    } else {
-        let mut padded_wgs = poly_bbox;
-        crate::geo::pad_degenerate_wgs84_bbox(&mut padded_wgs);
-        reproject_wgs84_bounds(padded_wgs, &eval_crs)?
-    };
+    let mut eval_bbox = crate::statistics::polygon_grid_bbox(mask, poly_bbox, &eval_crs)?;
     if eval_bbox[2] <= eval_bbox[0] || eval_bbox[3] <= eval_bbox[1] {
         let (px_dx, px_dy) = if matches!(eval_crs, CrsModel::WGS84) {
             if let Some(first) = assets.first()

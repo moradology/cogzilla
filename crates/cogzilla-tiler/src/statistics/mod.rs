@@ -18,8 +18,7 @@ use cogzilla_zonal::{HistDtype, PolygonMask, PolygonMaskCrsExt, StatsOptions};
 
 use crate::band_stats::compute_f32_band_stats_with_context;
 use crate::bbox::{
-    BboxRenderRequest, BboxStatsRequest, render_bbox_with_request,
-    render_wgs84_bbox_stats_style_with_ortho,
+    BboxRenderRequest, BboxStatsRequest, render_bbox_stats_in_crs, render_bbox_with_request,
 };
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
@@ -34,6 +33,26 @@ use crate::work::{
 use self::cpu::{CpuStatsParams, compute_statistics_checked};
 use self::resampled::{ResampledStatsParams, compute_resampled_statistics};
 use self::tiles::StatsTiles;
+
+/// Use original geometry coordinates when available. A WGS84 envelope
+/// can be larger than the transformed polygon, especially between UTM zones.
+pub fn polygon_grid_bbox(
+    mask: &PolygonMask,
+    mut wgs: [f64; 4],
+    dst: &cogzilla_proj::CrsModel,
+) -> Result<[f64; 4], TilerError> {
+    if let Some(b) = mask.densified_bbox_in_crs(dst)
+        && b[0] < b[2]
+        && b[1] < b[3]
+    {
+        return Ok(b);
+    }
+    if dst.is_wgs84_degrees() {
+        return Ok(wgs);
+    }
+    crate::geo::pad_degenerate_wgs84_bbox(&mut wgs);
+    crate::geo::reproject_wgs84_bounds(wgs, dst)
+}
 
 /// Returns `true` when `scale` or `offset` cannot be represented without precision loss in `f32`,
 /// requiring the exact `f64` CPU statistics path instead of `f32` GPU/CPU fast paths.
@@ -156,6 +175,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
     if let Some(pm) = poly_mask {
         let coverage = crate::CoverageModel::for_statistics(opts);
         if rpc_ctx.is_none()
+            && (opts.dst_crs.is_none() || pm.is_empty())
             && (pm.is_empty() || coverage == crate::CoverageModel::ExactAreaFraction)
             && let Some(exact) = crate::zonal_native::compute_native_exact_polygon_stats(
                 engine,
@@ -199,22 +219,20 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 eff_bbox[3] = cy + 0.5 * dlat;
             }
         }
+        let wgs_bbox = eff_bbox;
+        let wgs = cogzilla_proj::CrsModel::WGS84;
+        let dst = opts.dst_crs.as_ref().unwrap_or(&wgs);
+        eff_bbox = polygon_grid_bbox(pm, wgs_bbox, dst)?;
         let (nat_w, nat_h) = if let Some(ref resolved) = rpc_ctx {
             let (rx0, ry0) = resolved.model.nominal_deg_per_px();
-            let dx = (eff_bbox[2] - eff_bbox[0]).abs();
-            let dy = (eff_bbox[3] - eff_bbox[1]).abs();
+            let dx = (wgs_bbox[2] - wgs_bbox[0]).abs();
+            let dy = (wgs_bbox[3] - wgs_bbox[1]).abs();
             (
                 (dx / rx0.max(1e-12)).round().clamp(1.0, 4096.0) as u32,
                 (dy / ry0.max(1e-12)).round().clamp(1.0, 4096.0) as u32,
             )
         } else {
-            native_bbox_dims_in_crs(
-                full,
-                &crs,
-                &cogzilla_proj::CrsModel::WGS84,
-                eff_bbox,
-                eff_bbox,
-            )
+            native_bbox_dims_in_crs(full, &crs, dst, wgs_bbox, eff_bbox)
         };
         let (out_w, out_h) = match (opts.width, opts.height) {
             (Some(w), Some(h)) => (w.clamp(1, 4096), h.clamp(1, 4096)),
@@ -244,7 +262,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         let cogs = [cog.clone()];
         let n_px = (out_w as usize) * (out_h as usize);
         // When we fell back from native exact stats because explicit `max_size > 0` required
-        // downsampling, run exact analytical coverage on the `max_size`-capped WGS84 grid so
+        // downsampling, run exact analytical coverage on the `max_size`-capped output grid so
         // `area`, `length`, `category_areas`, and FeatureCollection schemas stay 100% consistent.
         if coverage == crate::CoverageModel::ExactAreaFraction {
             // Reserve retained rendered band planes + exact-grid coverage (24 B/px) upfront (#1755).
@@ -290,7 +308,8 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                             &bands,
                             OutputFormat::RawF32,
                         )
-                        .resample(ResampleMode::Nearest)
+                        .dst_crs(dst)
+                        .resample(opts.resample)
                         .nodata(nodata_override)
                         .return_mask(true)
                         .unscale(unscale)
@@ -340,7 +359,8 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                             &bands_req,
                             OutputFormat::RawF32,
                         )
-                        .resample(ResampleMode::Nearest)
+                        .dst_crs(dst)
+                        .resample(opts.resample)
                         .nodata(nodata_override)
                         .return_mask(true)
                         .unscale(unscale)
@@ -369,9 +389,10 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 .iter()
                 .map(|(k, d, p)| (k.as_str(), d.as_str(), p.as_slice()))
                 .collect();
-            return Ok(cogzilla_zonal::compute_exact_grid_polygon_stats(
+            return Ok(cogzilla_zonal::compute_exact_grid_polygon_stats_in_crs(
                 &plane_refs,
                 eff_bbox,
+                dst,
                 out_w as usize,
                 out_h as usize,
                 pm,
@@ -391,13 +412,8 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 WorkingMemorySite::StatisticsCoverage,
                 burn_bytes,
             )?;
-            pm.rasterize_all_touched_bits_in_crs(
-                out_w as usize,
-                out_h as usize,
-                eff_bbox,
-                &cogzilla_proj::CrsModel::WGS84,
-            )
-            .1
+            pm.rasterize_all_touched_bits_in_crs(out_w as usize, out_h as usize, eff_bbox, dst)
+                .1
         };
         let patch_valid_percent = |mut stat: serde_json::Value| -> serde_json::Value {
             if feature_covered_px > 0
@@ -427,7 +443,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                     ))),
                     ..opts.clone()
                 };
-                let stat = match render_wgs84_bbox_stats_style_with_ortho(
+                let stat = match render_bbox_stats_in_crs(
                     engine,
                     &cogs,
                     &BboxStatsRequest {
@@ -436,13 +452,14 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                         height: out_h,
                         poly_mask: Some(pm),
                         style: &bands,
-                        resample: ResampleMode::Nearest,
+                        resample: opts.resample,
                         nodata_override,
                         unscale,
                         description: desc,
                         stats_opts: &expr_opts,
                         ortho,
                     },
+                    dst,
                 )
                 .await
                 {
@@ -474,7 +491,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                     colormap: ColormapName::Grayscale,
                 };
                 let desc = band_description(cog, b1);
-                let stat = match render_wgs84_bbox_stats_style_with_ortho(
+                let stat = match render_bbox_stats_in_crs(
                     engine,
                     &cogs,
                     &BboxStatsRequest {
@@ -483,13 +500,14 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                         height: out_h,
                         poly_mask: Some(pm),
                         style: &bands_req,
-                        resample: ResampleMode::Nearest,
+                        resample: opts.resample,
                         nodata_override,
                         unscale,
                         description: &desc,
                         stats_opts: &band_opts,
                         ortho,
                     },
+                    dst,
                 )
                 .await
                 {
@@ -510,7 +528,8 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 &cogs,
                 &BboxRenderRequest::new(eff_bbox, out_w, out_h, &bands_req, OutputFormat::RawF32)
                     .poly_mask(Some(pm))
-                    .resample(ResampleMode::Nearest)
+                    .dst_crs(dst)
+                    .resample(opts.resample)
                     .nodata(nodata_override)
                     .return_mask(true)
                     .unscale(unscale)

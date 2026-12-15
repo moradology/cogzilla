@@ -1279,3 +1279,157 @@ async fn bake_colormap_2d_matches_live_and_rectangular_outputs() {
         }
     }
 }
+
+fn projected_fixture() -> (TempTestFile, TempTestFile) {
+    let bounds = [-106.5, 36., -98.5, 44.];
+    let tif = TempTif::create_wgs84(bounds, &[1., 2., 3., 4.], 2, 2);
+    let item = TempTestFile::write_json(
+        "projected_item",
+        &serde_json::json!({
+            "type":"Feature","stac_version":"1.0.0","id":"projected","bbox":bounds,
+            "geometry":{"type":"Polygon","coordinates":[[[-106.5,36],[-98.5,36],[-98.5,44],[-106.5,44],[-106.5,36]]]},
+            "properties":{"datetime":"2025-01-01T00:00:00Z"},
+            "assets":{"data":{"href":tif.url(),"type":"image/tiff; application=geotiff"}}
+        }),
+    );
+    (tif, item)
+}
+
+#[tokio::test]
+async fn cross_utm_maps_sample_directly_projected_center() {
+    let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+    let (tif, item) = projected_fixture();
+    for route in [
+        format!("cog/map?url={}", tif.url()),
+        format!("stac/map?url={}&assets=data", item.url()),
+    ] {
+        let uri = format!(
+            "/{route}&bbox=100000,4200000,300000,4600000&bbox-crs=EPSG:32614&crs=EPSG:32613&width=1&height=1&resampling=nearest&f=png&rescale=0,255"
+        );
+        let (status, _, bytes) = send_req(&engine, Method::GET, &uri, b"", &[]).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {bytes:?}");
+        let (w, h, rgba) = cogzilla_codec::decode_png_rgba(&bytes).unwrap();
+        assert_eq!((w, h, rgba[0]), (1, 1, 3), "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn cross_utm_feature_keeps_curved_triangle_edge() {
+    let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+    let tif = TempTif::create_wgs84([-115., 30., -90., 50.], &[120.; 4], 2, 2);
+    let uri = format!(
+        "/cog/feature/2x2.png?url={}&coord_crs=EPSG:32614&dst_crs=EPSG:32613&return_mask=true",
+        tif.url()
+    );
+    let body = br#"{"type":"Polygon","coordinates":[[[400000,4100000],[100000,4700000],[100000,4100000],[400000,4100000]]]}"#;
+    let (status, _, bytes) = send_req(&engine, Method::POST, &uri, body, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{bytes:?}");
+    let (w, h, rgba) = cogzilla_codec::decode_png_rgba(&bytes).unwrap();
+    assert_eq!((w, h), (2, 2));
+    assert_eq!(
+        rgba.chunks_exact(4).map(|p| p[3]).collect::<Vec<_>>(),
+        [255; 4]
+    );
+}
+
+#[tokio::test]
+async fn projected_statistics_sample_requested_grid() {
+    use serde_json::{Value, json};
+    let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+    let (tif, item) = projected_fixture();
+    let mosaic = TempTestFile::write_json(
+        "projected_mosaic",
+        &json!({"mosaicjson":"0.0.3","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-106.5,36,-98.5,44],"tiles":{"":[tif.url()]}}),
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
+        .consolidated(true)
+        .lat_lon_f64(&[42., 38.], &[-104.5, -100.5])
+        .array_meta(
+            "v",
+            &[2, 2],
+            &[2, 2],
+            "|u1",
+            &["y", "x"],
+            json!(0),
+            json!({}),
+        )
+        .chunk("v", &[0, 0], vec![1, 2, 3, 4])
+        .write_to_dir(tmp.path());
+    let merc = cogzilla_tiler::CrsModel::from_epsg(3857).unwrap();
+    let (x, y) = merc.from_lonlat_deg(-105., 37.);
+    let (u, v) = merc.from_lonlat_deg(-103., 42.9);
+    let body = json!({
+        "type":"Feature","properties":{},
+        "geometry":{"type":"Polygon","coordinates":[[[x,y],[u,y],[u,v],[x,v],[x,y]]]}
+    })
+    .to_string();
+    // At height 32 the rectangle spans 9 Mercator columns (ceil of 8.31), versus 11 in degrees.
+    let uri = format!(
+        "/zarr/statistics?url={}&variable=v&coord_crs=EPSG:3857&dst_crs=EPSG:3857&height=32&area_weighted=false",
+        tmp.path().display()
+    );
+    let (status, _, bytes) = send_req(&engine, Method::POST, &uri, body.as_bytes(), &[]).await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {bytes:?}");
+    let doc: Value = serde_json::from_slice(&bytes).unwrap();
+    let band = doc["properties"]["statistics"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(band["count"].as_f64(), Some(288.), "{doc}");
+    for route in [
+        format!("stac/statistics?url={}&assets=data", item.url()),
+        format!("mosaicjson/statistics?url={}", mosaic.url()),
+        format!("zarr/statistics?url={}&variable=v", tmp.path().display()),
+        format!("cog/statistics?url={}", tif.url()),
+    ] {
+        // The geographic midpoint lies south of 40 degrees, the Mercator midpoint north.
+        for (epsg, width, height, sum) in [
+            (3857, 1, 1, 1.),
+            (4326, 1, 1, 3.),
+            (3857, 1, 2, 4.),
+            (3857, 2, 1, 2.),
+        ] {
+            let count = f64::from(width * height);
+            let uri = format!(
+                "/{route}&coord_crs=EPSG:3857&dst_crs=EPSG:{epsg}&width={width}&height={height}&resampling=nearest&area_weighted=false"
+            );
+            let (status, _, bytes) =
+                send_req(&engine, Method::POST, &uri, body.as_bytes(), &[]).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {bytes:?}");
+            let doc: Value = serde_json::from_slice(&bytes).unwrap();
+            let stats = &doc["properties"]["statistics"];
+            let band = stats.as_object().unwrap().values().next().unwrap();
+            for (key, want) in [("count", count), ("sum", sum), ("mean", sum / count)] {
+                assert_eq!(band[key].as_f64(), Some(want), "{uri}: {doc}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn cog_dem_statistics_size_grid_in_destination_crs() {
+    let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+    let (tif, _item) = projected_fixture();
+    let body = br#"{"type":"Polygon","coordinates":[[[-105,37],[-103,37],[-103,42.9],[-105,42.9],[-105,37]]]}"#;
+    for (epsg, dims, count) in [
+        (4326, "max_size=32", 352.),
+        (3857, "max_size=32", 288.),
+        (3857, "width=10&height=20", 200.),
+    ] {
+        let uri = format!(
+            "/cog/statistics?url={}&algorithm=slope&dst_crs=EPSG:{epsg}&{dims}",
+            tif.url()
+        );
+        let (status, _, bytes) = send_req(&engine, Method::POST, &uri, body, &[]).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {bytes:?}");
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            doc["properties"]["statistics"]["b1"]["count"].as_f64(),
+            Some(count),
+            "{uri}: {doc}"
+        );
+    }
+}

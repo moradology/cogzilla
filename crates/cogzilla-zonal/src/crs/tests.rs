@@ -532,3 +532,37 @@ fn mercator_triangle_curves_over_wgs84_cell() {
     assert_eq!(stats["b"]["count"], 1.);
     assert_eq!(stats["b"]["mean"], 42.);
 }
+
+#[test]
+fn cross_utm_triangle_touches_upper_right_pixel() {
+    let src = CrsModel::from_epsg(32614).unwrap();
+    let dst = CrsModel::from_epsg(32613).unwrap();
+    let tri = json!({"type":"Polygon","coordinates":[[
+        [400000,4100000],[100000,4700000],[100000,4100000],[400000,4100000]
+    ]]});
+    let (mask, _) = PolygonMask::from_geojson_in_crs(&tri, Some(&src)).unwrap();
+    let bbox = mask.bbox_in_crs(&dst).unwrap();
+    // Place a cell corner between the projected diagonal midpoint (764338,
+    // 4400480) and the chord midpoint (763970, 4399870). On the original
+    // tight bbox even the straight chord crosses the upper-right cell.
+    let shifted = [584100., 4090100., 944100., 4710100.];
+    assert_eq!(
+        mask.rasterize_all_touched_in_crs(2, 2, shifted, &dst),
+        [true; 4]
+    );
+    let chords =
+        exactcover::PolygonMask::from_geojson_with(&tri, transform_between(&src, &dst)).unwrap();
+    let grid = Grid::from_bbox(shifted, 2, 2, GridKind::Planar).unwrap();
+    assert_eq!(
+        chords.rasterize_all_touched(&grid).unwrap(),
+        [true, false, true, true]
+    );
+    assert_eq!(
+        mask.rasterize_all_touched_in_crs(2, 2, bbox, &dst),
+        [true; 4]
+    );
+    assert_eq!(
+        mask.rasterize_all_touched_bits_in_crs(2, 2, bbox, &dst),
+        (vec![15], 4)
+    );
+}

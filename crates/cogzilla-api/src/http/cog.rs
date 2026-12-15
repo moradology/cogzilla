@@ -60,7 +60,7 @@ use cogzilla_tiler::analytics::{
     CogStacItemOpts, build_cog_stac_item, compute_cog_whole_dem_stats,
     resolve_cog_map_crs_and_bboxes,
 };
-use cogzilla_tiler::bbox::{BboxStatsRequest, render_wgs84_bbox_stats_style_with_ortho};
+use cogzilla_tiler::bbox::{BboxStatsRequest, render_bbox_stats_in_crs};
 use cogzilla_tiler::metadata::{
     build_cog_info_geojson_with_ortho, build_cog_info_with_ortho, build_cog_validate,
 };
@@ -1895,12 +1895,16 @@ where
                             Vec::new(),
                         ));
                     }
+                    let wgs = cogzilla_tiler::CrsModel::WGS84;
+                    let dst = opts_i.dst_crs.as_ref().unwrap_or(&wgs);
+                    let wgs_bbox = bbox;
+                    let bbox = cogzilla_tiler::statistics::polygon_grid_bbox(&mask, wgs_bbox, dst)?;
                     let (out_w, out_h) = if pq_i.max_size == cogzilla_tiler::MaxSize::Native {
                         cogzilla_tiler::plan::dims::resolve_bbox_query_dims_with_ortho(
                             &eng.tiler,
                             &cogs_i[0],
-                            &cogzilla_tiler::CrsModel::WGS84,
-                            bbox,
+                            dst,
+                            wgs_bbox,
                             bbox,
                             0,
                             pq_i.width,
@@ -1912,7 +1916,7 @@ where
                         resolve_query_dims(w, h, pq_i.width, pq_i.height)
                     };
                     let bands = build_dem_bands(&pq_i, &cogs_i)?;
-                    let stat = render_wgs84_bbox_stats_style_with_ortho(
+                    let stat = render_bbox_stats_in_crs(
                         &eng.tiler,
                         &cogs_i,
                         &BboxStatsRequest {
@@ -1928,6 +1932,7 @@ where
                             stats_opts: &opts_i,
                             ortho: &ortho_i,
                         },
+                        dst,
                     )
                     .await?;
                     return Ok((serde_json::json!({ "b1": stat }), Vec::new()));
