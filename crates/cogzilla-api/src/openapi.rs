@@ -710,15 +710,16 @@ fn add_family_routes(
             ),
         ]),
     ]);
-    // Only the COG tile routes paint two channels through a 2D colormap.
+    let bivariate = if prefix == "/cog" {
+        ps(&[P::Str(
+            "colormap_2d",
+            "Built-in 2D colormap for two-channel images (see /colorMaps2d)",
+        )])
+    } else {
+        Vec::new()
+    };
+    tile_q.extend_from_slice(&bivariate);
     if prefix == "/cog" {
-        tile_q.push(
-            P::Str(
-                "colormap_2d",
-                "Built-in 2D colormap for two-channel images (see /colorMaps2d)",
-            )
-            .to_json(),
-        );
         tile_q.push(P::Str("vertical_datum", "Refer DEM heights to egm2008, egm96, geoid18 or ellipsoid (from the dataset's VerticalCSTypeGeoKey, else ellipsoidal; in its vertical units and band scale): one url, one elevation band (bidx on multi-band files), no expression; terrarium/terrainrgb .png, raw .tif/.npy tiles and /cog/point only. GEOID18 converts only NAD83(2011)/NAVD88 heights").to_json());
     }
     if prefix == "/zarr" {
@@ -864,6 +865,7 @@ fn add_family_routes(
         P::Int("height", "Explicit output height"),
     ]);
     let mut bbox_q = concat(&[
+        &bivariate,
         &extra_render,
         &[P::Str("coord_crs", "CRS of bbox coordinates (default EPSG:4326)").to_json()],
         &crop_dims,
@@ -1099,6 +1101,7 @@ fn add_family_routes(
     // Preview + OGC Maps + Contours (COG, STAC & Zarr)
     if !caps.mosaic {
         let prev_q = concat(&[
+            &bivariate,
             &extra_render,
             &ps(&[
                 P::Int("max_size", "Maximum preview dimension"),

@@ -156,6 +156,29 @@ struct BboxRenderTarget {
 }
 
 impl PreparedCogRender {
+    fn read_format(&self, pq: &ParsedQuery) -> OutputFormat {
+        if pq.colormap_2d.is_some() {
+            OutputFormat::Npy
+        } else {
+            self.render.fmt
+        }
+    }
+
+    fn paint(&self, pq: &ParsedQuery, data: Bytes, w: u32, h: u32) -> Result<Bytes, TilerError> {
+        let Some(colormap) = pq.colormap_2d else {
+            return Ok(data);
+        };
+        let (w, h) = (w as usize, h as usize);
+        let rgba = paint_bivariate(&data, w * h, pq, colormap)?;
+        Ok(cogzilla_tiler::encode::encode_rgba_output_colour(
+            w,
+            h,
+            &rgba,
+            self.render.fmt,
+            pq.return_mask,
+        ))
+    }
+
     async fn render_bbox(
         &self,
         engine: &TileEngine,
@@ -164,12 +187,14 @@ impl PreparedCogRender {
         resample: ResampleMode,
     ) -> Result<Bytes, TilerError> {
         let geobox = GeoBox::from_bbox(target.bbox, target.crs, target.w, target.h)?;
-        let plan = self.render.to_render_plan(
+        let mut plan = self.render.to_render_plan(
             pq,
             resample,
             effective_nodata_override(&self.cogs, pq.nodata),
             self.ortho.clone(),
         );
+        plan.format = TilerOutputFormat::Raster(self.read_format(pq));
+        plan.return_mask |= pq.colormap_2d.is_some();
         render_cogs_with_plan(engine, &self.cogs, &geobox, &plan).await
     }
 }
@@ -191,19 +216,28 @@ async fn prepare_cog_render(
     let (raw_fmt, ct) =
         parse_pq_ext_format(ext_opt.or(pq.format_param.as_deref()).unwrap_or("png"), pq)?;
     let st = widest_sample_type(&cogs);
-    let style = build_resolved_style_for_output(
-        engine,
-        pq,
-        &cogs,
-        &OutputStyleSpec {
-            slot_bands: None,
-            default_bands: db,
-            sample_type: st,
-            fmt: raw_fmt,
-            ct,
-        },
-    )
-    .await?;
+    let style = if pq.colormap_2d.is_some() {
+        crate::stats::auto_rescale::resolve_cog_rescale(engine, pq, &cogs, None, db, st).await?;
+        cogzilla_tiler::plan::tile::build_bivariate_style(
+            &crate::http::band_request::to_style_inputs(pq),
+            db,
+            st,
+        )?
+    } else {
+        build_resolved_style_for_output(
+            engine,
+            pq,
+            &cogs,
+            &OutputStyleSpec {
+                slot_bands: None,
+                default_bands: db,
+                sample_type: st,
+                fmt: raw_fmt,
+                ct,
+            },
+        )
+        .await?
+    };
     let render = finalize_prepared_render_style(
         pq,
         &cogs,
@@ -217,6 +251,9 @@ async fn prepare_cog_render(
             single_source: true,
         },
     )?;
+    if pq.colormap_2d.is_some() {
+        cogzilla_tiler::plan::tile::validate_bivariate_output(render.fmt, render.ct)?;
+    }
     Ok(PreparedCogRender {
         cogs,
         render,
@@ -808,21 +845,6 @@ async fn render_cog_raster_tile(
         true,
     )
     .await?;
-    // Check before `.tif` is rewritten into an RGBA render below.
-    if pq.colormap_2d.is_some()
-        && (ct == GEOTIFF_CONTENT_TYPE
-            || matches!(
-                treq.format,
-                OutputFormat::RawF32
-                    | OutputFormat::RawF64
-                    | OutputFormat::Npy
-                    | OutputFormat::NpyF64
-            ))
-    {
-        return Err(TilerError::BadRequest(
-            "colormap_2d requires .png, .webp, or .jpg output".into(),
-        ));
-    }
     if let Some(alg) = vector_alg {
         crate::http::vector_field::check_output(alg, treq.format, ct)?;
     }
@@ -918,18 +940,22 @@ async fn render_cog_raster_tile(
         return Ok((out, ct, auto_etag));
     }
     if let (Some(colormap), Some((fmt, ct))) = (pq.colormap_2d, bivariate_fmt) {
-        return render_bivariate_tile(
-            engine,
-            &cogs,
-            &geobox,
-            out_dim,
-            plan,
-            &pq,
-            colormap,
-            (fmt, ct),
-            auto_etag,
-        )
-        .await;
+        let (fmt, ct) = if fmt == OutputFormat::RawRgba {
+            (OutputFormat::Png, "image/png")
+        } else {
+            (fmt, ct)
+        };
+        let side = out_dim as usize;
+        let rgba =
+            render_bivariate_rgba(engine, &cogs, &geobox, side * side, plan, &pq, colormap).await?;
+        let out = cogzilla_tiler::encode::encode_rgba_output_colour(
+            side,
+            side,
+            &rgba,
+            fmt,
+            pq.return_mask,
+        );
+        return Ok((out, ct, auto_etag));
     }
     if rf.is_auto()
         && cogs.len() == 1
@@ -1060,25 +1086,29 @@ async fn render_cog_raster_tile(
 
 /// Render the two channels of a `colormap_2d` tile as a masked `.npy` on the CPU path, then
 /// paint them through the 2D colormap into a true-colour image.
-#[allow(clippy::too_many_arguments)]
-async fn render_bivariate_tile(
+async fn render_bivariate_rgba(
     engine: &TileEngine,
     cogs: &[Arc<cogzilla_tiler::OpenedCog>],
     geobox: &GeoBox,
-    out_dim: u32,
+    pixels: usize,
     mut plan: RenderPlan,
     pq: &ParsedQuery,
     colormap: cogzilla_tiler::Colormap2dName,
-    (fmt, ct): (OutputFormat, &'static str),
-    auto_etag: Option<String>,
-) -> Result<(Bytes, &'static str, Option<String>), TilerError> {
+) -> Result<Vec<u8>, TilerError> {
+    plan.format = TilerOutputFormat::Raster(OutputFormat::Npy);
+    plan.return_mask = true;
+    plan.custom_colormap = None;
+    let npy = render_cogs_with_plan(engine, cogs, geobox, &plan).await?;
+    paint_bivariate(&npy, pixels, pq, colormap)
+}
+
+fn paint_bivariate(
+    npy: &[u8],
+    pixels: usize,
+    pq: &ParsedQuery,
+    colormap: cogzilla_tiler::Colormap2dName,
+) -> Result<Vec<u8>, TilerError> {
     let rescales = cogzilla_tiler::style::resolve::numeric_rescales(&pq.rescale)?;
-    if rescales.len() > 2 {
-        return Err(TilerError::BadRequest(format!(
-            "colormap_2d takes 1 or 2 rescale ranges, got {}",
-            rescales.len()
-        )));
-    }
     let r = |i: usize| {
         rescales
             .get(i)
@@ -1091,20 +1121,7 @@ async fn render_bivariate_tile(
         max: [r(0).1, r(1).1],
         colormap,
     };
-    let (fmt, ct) = if fmt == OutputFormat::RawRgba {
-        (OutputFormat::Png, "image/png")
-    } else {
-        (fmt, ct)
-    };
-    plan.format = TilerOutputFormat::Raster(OutputFormat::Npy);
-    plan.return_mask = true;
-    plan.custom_colormap = None;
-    let npy = render_cogs_with_plan(engine, cogs, geobox, &plan).await?;
-    // With `buffer`, the render is `out_dim × out_dim`, not the geobox's tile size.
-    let (w, h) = (out_dim as usize, out_dim as usize);
-    let rgba = cogzilla_tiler::style::paint::paint_masked_npy(&npy, w * h, &paint)?;
-    let out = cogzilla_tiler::encode::encode_rgba_output_colour(w, h, &rgba, fmt, pq.return_mask);
-    Ok((out, ct, auto_etag))
+    cogzilla_tiler::style::paint::paint_masked_npy(npy, pixels, &paint)
 }
 
 async fn handle_cog_stac(
@@ -1271,7 +1288,7 @@ async fn handle_cog_map(
         )
         .await?;
     let data = try_wrap_geotiff_fmt_with_nodata(
-        data,
+        r.paint(pq, data, out_w, out_h)?,
         r.render.ct,
         r.render.fmt,
         r.render.jxl_kind,
@@ -1503,13 +1520,13 @@ async fn handle_cog_preview(
                     out_w,
                     out_h,
                     &r.render.style,
-                    r.render.fmt,
+                    r.read_format(pq),
                 )
                 .native_preview()
                 .resample(pq.resample)
                 .nodata(effective_nodata_override(&r.cogs, pq.nodata))
                 .styling(r.render.custom_lut.as_ref(), r.render.cf.as_ref())
-                .return_mask(pq.return_mask)
+                .return_mask(pq.return_mask || pq.colormap_2d.is_some())
                 .unscale(pq.unscale),
             )
             .await?;
@@ -1536,7 +1553,7 @@ async fn handle_cog_preview(
             (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
         } else {
             let mut preview_style = r.render.style.clone();
-            if pq.unscale && !preview_style.needs_source_unscale(r.render.fmt) {
+            if pq.unscale && !preview_style.needs_source_unscale(r.read_format(pq)) {
                 apply_unscale_cogs(&mut preview_style, &r.cogs, None);
             }
             let d = cogzilla_tiler::bbox::render_bbox_with_request(
@@ -1547,13 +1564,13 @@ async fn handle_cog_preview(
                     out_w,
                     out_h,
                     &preview_style,
-                    r.render.fmt,
+                    r.read_format(pq),
                 )
                 .native_preview()
                 .resample(pq.resample)
                 .nodata(effective_nodata_override(&r.cogs, pq.nodata))
                 .styling(r.render.custom_lut.as_ref(), r.render.cf.as_ref())
-                .return_mask(pq.return_mask)
+                .return_mask(pq.return_mask || pq.colormap_2d.is_some())
                 .unscale(pq.unscale),
             )
             .await?;
@@ -1562,7 +1579,7 @@ async fn handle_cog_preview(
     };
     r.render.finalize_output(
         pq,
-        data,
+        r.paint(pq, data, out_w, out_h)?,
         FinalizeOutputSpec {
             out_w,
             out_h,
@@ -1629,7 +1646,7 @@ async fn handle_cog_bbox(
         .await?;
     r.render.finalize_output(
         pq,
-        data,
+        r.paint(pq, data, out_w, out_h)?,
         FinalizeOutputSpec {
             out_w,
             out_h,
@@ -1679,7 +1696,7 @@ where
     let eff_nodata = effective_nodata_override(&r.cogs, pq.nodata);
     let data = if pq.shape_mask {
         let mut mask_style = r.render.style.clone();
-        if pq.unscale && !mask_style.needs_source_unscale(r.render.fmt) {
+        if pq.unscale && !mask_style.needs_source_unscale(r.read_format(pq)) {
             apply_unscale_cogs(&mut mask_style, &r.cogs, None);
         }
         cogzilla_tiler::bbox::render_bbox_with_request(
@@ -1690,14 +1707,14 @@ where
                 out_w,
                 out_h,
                 &mask_style,
-                r.render.fmt,
+                r.read_format(pq),
             )
             .dst_crs(&dst_crs)
             .poly_mask(Some(&mask))
             .resample(resample)
             .nodata(eff_nodata)
             .styling(r.render.custom_lut.as_ref(), r.render.cf.as_ref())
-            .return_mask(pq.return_mask)
+            .return_mask(pq.return_mask || pq.colormap_2d.is_some())
             .unscale(pq.unscale)
             .ortho(&r.ortho),
         )
@@ -1718,7 +1735,7 @@ where
     };
     r.render.finalize_output(
         pq,
-        data,
+        r.paint(pq, data, out_w, out_h)?,
         FinalizeOutputSpec {
             out_w,
             out_h,

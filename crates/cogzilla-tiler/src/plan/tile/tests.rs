@@ -246,3 +246,15 @@ fn keep_algorithm_bands_covers_all_branches() {
     let got_png = keep_algorithm_bands(single_band(), OutputFormat::Png, "image/png", &base);
     assert!(matches!(got_png, RenderStyle::SingleBand { .. }));
 }
+
+#[test]
+fn bivariate_implicit_bands_validate_ranges_per_channel() {
+    let mut inputs = StyleInputs::default();
+    let resolve = |inputs: &StyleInputs, n| build_bivariate_style(inputs, n, SampleType::Uint8);
+    for count in 0..=3 {
+        assert_eq!(resolve(&inputs, 2).is_ok(), count <= 2);
+        assert!(resolve(&inputs, 1).is_err());
+        inputs.rescale_vals.as_mut().unwrap().push((0., 10.));
+        inputs.has_any_rescale = true;
+    }
+}
