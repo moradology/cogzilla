@@ -207,14 +207,11 @@ pub(super) async fn handle_map(
             r.footprint_mode,
             wb,
         )?;
-        let target = if pq.bbox_crs.as_ref().map(|(_, e)| *e) == Some(dst_epsg)
-            || (pq.bbox_crs.is_none() && dst_epsg == 4326)
-        {
-            raw_bbox
-        } else {
-            reproject_wgs84_bounds(wb, &dst_crs)?
-        };
-        normalize_render_bbox(target, &dst_crs)?
+        cogzilla_tiler::geo::map_output_bbox(
+            raw_bbox,
+            pq.bbox_crs.as_ref().map(|(c, _)| c),
+            &dst_crs,
+        )?
     } else {
         let wb = compute_epochs_wgs84_bounds(
             engine,

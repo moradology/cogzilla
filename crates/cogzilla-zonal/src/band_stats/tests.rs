@@ -403,3 +403,17 @@ fn engine_tile_accumulator_never_double_applies_finalize_transform() {
             .is_err()
     );
 }
+
+#[test]
+fn categorical_float32_at_i64_boundary_does_not_saturate() {
+    let limit = 2_f32.powi(63);
+    let opts = StatsOptions {
+        categorical: true,
+        ..Default::default()
+    };
+    let stats = compute_f32_band_stats(&[-limit, limit], "c", &opts);
+    assert_eq!(
+        stats["histogram"][1],
+        serde_json::json!([i64::MIN, f64::from(limit)])
+    );
+}

@@ -223,6 +223,7 @@ pub(super) async fn compute_mosaic_scenes_statistics_with_fold(
         orig_expr_raw,
         quality_expr: pq.quality_expr.as_deref(),
     };
+    let dst = poly_mask.and(stats_opts.dst_crs.as_ref());
     composite_ops::compute_mosaic_scenes_statistics_with_fold(
         &engine.tiler,
         scenes,
@@ -238,8 +239,12 @@ pub(super) async fn compute_mosaic_scenes_statistics_with_fold(
                 engine,
                 cog,
                 &BboxDimsQuery {
-                    dst_crs: &cogzilla_tiler::CrsModel::WGS84,
-                    wgs_bbox: eff_bbox,
+                    dst_crs: dst.unwrap_or(&cogzilla_tiler::CrsModel::WGS84),
+                    wgs_bbox: if dst.is_some_and(|c| !c.is_wgs84_degrees()) {
+                        wgs_bbox
+                    } else {
+                        eff_bbox
+                    },
                     dst_bbox: eff_bbox,
                     max_dim: cap,
                     q_w: pq.width,

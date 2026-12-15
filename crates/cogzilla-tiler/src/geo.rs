@@ -1015,5 +1015,29 @@ fn unit_square_overlap_area(ring: &[[f64; 2]]) -> f64 {
     0.5 * sum.abs()
 }
 
+/// Transform the original map rectangle. Its WGS84 envelope is only for
+/// intersection checks and would inflate bounds between projected CRSs.
+pub fn map_output_bbox(
+    raw: [f64; 4],
+    src: Option<&CrsModel>,
+    dst: &CrsModel,
+) -> Result<[f64; 4], TilerError> {
+    let wgs = CrsModel::WGS84;
+    let src = src.unwrap_or(&wgs);
+    let bounds = if src == dst {
+        raw
+    } else if src.is_wgs84_degrees() {
+        reproject_wgs84_bounds(raw, dst)?
+    } else if dst.is_wgs84_degrees() {
+        bbox_to_wgs84(raw, Some(src))?
+    } else {
+        src.transformer_to(dst)
+            .bounds(Bounds::from_array(raw))
+            .map_err(|_| TilerError::BadRequest("cannot project map bounds".into()))?
+            .to_array()
+    };
+    normalize_render_bbox(bounds, dst)
+}
+
 #[cfg(test)]
 mod tests;

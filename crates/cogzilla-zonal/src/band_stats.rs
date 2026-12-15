@@ -42,6 +42,8 @@ pub struct StatsOptions {
     pub bidx: Option<Vec<u16>>,
     /// Named expressions to evaluate on dataset bands before computing statistics.
     pub expressions: Option<Vec<(String, cogzilla_kernel::Program)>>,
+    /// Destination grid for masked dataset reads. None allows native coverage.
+    pub dst_crs: Option<cogzilla_proj::CrsModel>,
     /// Requested sampling width in pixels for dataset reads.
     pub width: Option<u32>,
     /// Requested sampling height in pixels for dataset reads.
@@ -69,6 +71,7 @@ impl Default for StatsOptions {
             categories: None,
             bidx: None,
             expressions: None,
+            dst_crs: None,
             width: None,
             height: None,
             max_size_explicit: false,
@@ -342,7 +345,7 @@ impl BandStats {
         let label = |v: f64| -> serde_json::Value {
             let as_int = match flavor {
                 StatsFlavor::Dense => {
-                    v.fract() == 0.0 && v >= (i64::MIN as f64) && v <= (i64::MAX as f64)
+                    v.fract() == 0.0 && v >= (i64::MIN as f64) && v < (i64::MAX as f64)
                 }
                 StatsFlavor::WeightedStep { integral_values } => {
                     integral_values && v.fract() == 0.0 && v.abs() < 9.0e15

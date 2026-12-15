@@ -146,12 +146,22 @@ pub async fn render_wgs84_bbox_stats_style_with_ortho<S: CogBlockStore>(
     cogs: &[Arc<OpenedCog>],
     req: &BboxStatsRequest<'_>,
 ) -> Result<serde_json::Value, TilerError> {
+    render_bbox_stats_in_crs(engine, cogs, req, &cogzilla_proj::CrsModel::WGS84).await
+}
+
+#[cfg(feature = "zonal")]
+pub(crate) async fn render_bbox_stats_in_crs<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cogs: &[Arc<OpenedCog>],
+    req: &BboxStatsRequest<'_>,
+    dst_crs: &cogzilla_proj::CrsModel,
+) -> Result<serde_json::Value, TilerError> {
     render_bbox_stats_core(
         engine,
         cogs,
         &BboxRenderRequest {
             bbox: req.bbox,
-            dst_crs: &cogzilla_proj::CrsModel::WGS84,
+            dst_crs,
             native_preview: false,
             width: req.width,
             height: req.height,
