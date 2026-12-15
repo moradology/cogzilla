@@ -26,10 +26,12 @@ env:
 jobs:
   changes:
     name: Detect changes
+    permissions:
+      pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      code: ${{ steps.filter.outputs.code || (github.event_name != 'pull_request' && 'true' || 'false') }}
+      code: ${{ steps.code.outputs.code || (github.event_name != 'pull_request' && 'true' || 'false') }}
       gpu: ${{ steps.filter.outputs.gpu || (github.event_name != 'pull_request' && 'true' || 'false') }}
       wasm: ${{ steps.filter.outputs.wasm || (github.event_name != 'pull_request' && 'true' || 'false') }}
       arm64: ${{ steps.filter.outputs.arm64 || (github.event_name != 'pull_request' && 'true' || 'false') }}
@@ -42,11 +44,12 @@ jobs:
       # without checking out the repository. PRs run core Test + Clippy, a
       # compile-only pass of the feature matrix, and path-scoped jobs for touched
       # subsystems; pushes to main and merge_group always run the full 13-job swath.
-      - name: Classify pull request changes
+      - name: Detect changes outside documentation and assets
         if: github.event_name == 'pull_request'
-        id: filter
+        id: code
         uses: dorny/paths-filter@v3
         with:
+          predicate-quantifier: every
           filters: |
             code:
               - '**'
@@ -54,19 +57,45 @@ jobs:
               - '!README.md'
               - '!SECURITY.md'
               - '!assets/**'
+      - name: Classify pull request changes
+        if: github.event_name == 'pull_request'
+        id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
             gpu:
+              - 'crates/cogzilla-catalog/**'
+              - 'crates/cogzilla-codec/**'
               - 'crates/cogzilla-gpu/**'
-              - 'crates/cogzilla-tiler/src/gpu*'
-              - 'crates/cogzilla-tiler/src/gpu_backend/**'
+              - 'crates/cogzilla-io/**'
               - 'crates/cogzilla-kernel/**'
+              - 'crates/cogzilla-pmtiles/**'
+              - 'crates/cogzilla-proj/**'
+              - 'crates/cogzilla-raster/**'
+              - 'crates/cogzilla-rt/**'
+              - 'crates/cogzilla-tiff/**'
+              - 'crates/cogzilla-tiler/**'
+              - 'crates/cogzilla-tms/**'
+              - 'crates/cogzilla-zarr/**'
+              - 'crates/cogzilla-zonal/**'
               - 'scripts/run_nonvacuous_tests.sh'
               - 'Cargo.toml'
               - 'Cargo.lock'
             wasm:
-              - 'crates/cogzilla-rt/**'
-              - 'crates/cogzilla-raster/**'
+              - 'crates/cogzilla-catalog/**'
+              - 'crates/cogzilla-codec/**'
+              - 'crates/cogzilla-io/**'
               - 'crates/cogzilla-kernel/**'
+              - 'crates/cogzilla-pmtiles/**'
+              - 'crates/cogzilla-proj/**'
+              - 'crates/cogzilla-raster/**'
+              - 'crates/cogzilla-rt/**'
+              - 'crates/cogzilla-tiff/**'
+              - 'crates/cogzilla-tiler/**'
+              - 'crates/cogzilla-tms/**'
               - 'crates/cogzilla-wasm/**'
+              - 'crates/cogzilla-zarr/**'
+              - 'crates/cogzilla-zonal/**'
               - 'packages/cogzilla-wasm/**'
               - 'examples/wasm-demo/**'
               - 'benches/wasm/**'
@@ -81,7 +110,19 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
             python:
+              - 'crates/cogzilla-catalog/**'
+              - 'crates/cogzilla-codec/**'
+              - 'crates/cogzilla-io/**'
+              - 'crates/cogzilla-kernel/**'
+              - 'crates/cogzilla-proj/**'
               - 'crates/cogzilla-py/**'
+              - 'crates/cogzilla-raster/**'
+              - 'crates/cogzilla-rt/**'
+              - 'crates/cogzilla-tiff/**'
+              - 'crates/cogzilla-tiler/**'
+              - 'crates/cogzilla-tms/**'
+              - 'crates/cogzilla-zarr/**'
+              - 'crates/cogzilla-zonal/**'
               - 'benches/*oracle*'
               - 'scripts/oracle_summary.py'
               - 'scripts/test_oracle_summary.py'
@@ -93,8 +134,30 @@ jobs:
               - 'crates/**/Cargo.toml'
               - 'deny.toml'
             docker:
+              - 'crates/cogzilla-api/**'
+              - 'crates/cogzilla-catalog/**'
+              - 'crates/cogzilla-codec/**'
+              - 'crates/cogzilla-gpu/**'
+              - 'crates/cogzilla-io/**'
+              - 'crates/cogzilla-kernel/**'
+              - 'crates/cogzilla-pgstac/**'
+              - 'crates/cogzilla-pmtiles/**'
+              - 'crates/cogzilla-proj/**'
+              - 'crates/cogzilla-raster/**'
+              - 'crates/cogzilla-rt/**'
+              - 'crates/cogzilla-server/**'
+              - 'crates/cogzilla-tiff/**'
+              - 'crates/cogzilla-tiler/**'
+              - 'crates/cogzilla-tms/**'
+              - 'crates/cogzilla-zarr/**'
+              - 'crates/cogzilla-zonal/**'
               - 'Dockerfile*'
               - '.dockerignore'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'scripts/generate_third_party_licenses.py'
+              - 'LICENSE'
+              - 'NOTICE'
             wiki:
               - 'docs/engineering/**'
               - 'scripts/check_wiki.py'
@@ -361,7 +424,7 @@ jobs:
           cargo $TEST_CMD -p cogzilla-tiler --no-default-features --features full-codecs,expr-vm,vector,writer --locked
           cargo check -p cogzilla-tiler --no-default-features --features pmtiles --locked
           cargo check -p cogzilla-tiler --no-default-features --features native-io --locked
-          # Run cogzilla-zarr pure-Rust tests (skipping the 6 test-setup helpers that call zstd compress,
+          # Run cogzilla-zarr pure-Rust tests (skipping the 5 test-setup helpers that call zstd compress,
           # which requires `c-codecs`), plus full check of cogzilla-zarr and cogzilla-io without default features.
           skips=(
             --
@@ -369,7 +432,6 @@ jobs:
             --skip decodes_fixed_bytes_utf32_and_vlen_utf8_string_chunks
             --skip parquet_ref_store_reads_single_row_group_lazily_and_decodes_virtual_chunks
             --skip parquet_ref_store_blocks_remote_local_ssrf
-            --skip icechunk_rejects_oversized_native_and_virtual_chunk_lengths
             --skip icechunk_time_travel_lazy_manifests_and_vcc_security
           )
           # Test filters mean nothing to `cargo check`.
@@ -626,6 +688,7 @@ jobs:
     needs:
       - changes
       - benchmark-contract
+      - wiki
       - test
       - test-cpu-only
       - pgstac-09

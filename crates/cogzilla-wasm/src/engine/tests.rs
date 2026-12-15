@@ -143,6 +143,18 @@ fn latest_string_handles_ascending_descending_tz_and_rejects_ambiguous() {
 }
 
 #[test]
+fn compiled_handle_wraparound_skips_zero_and_live_entries() {
+    let next = AtomicU32::new(u32::MAX);
+    let mut table = FxHashMap::default();
+    table.insert(1, "live");
+    assert_eq!(insert_option(&next, &mut table, "last").unwrap(), u32::MAX);
+    assert_eq!(insert_option(&next, &mut table, "wrapped").unwrap(), 2);
+    assert_eq!(table[&1], "live");
+    assert_eq!(table[&2], "wrapped");
+    assert!(!table.contains_key(&0));
+}
+
+#[test]
 fn compiled_handle_ids_never_reuse_across_clear_caches_or_new_engine() {
     let engine = WasmEngine::default();
     let h1 = engine

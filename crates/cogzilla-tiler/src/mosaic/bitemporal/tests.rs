@@ -278,6 +278,21 @@ fn temporal_key_and_canonical_encoding_never_collide_on_delimiters_or_unicode() 
 }
 
 #[test]
+fn check_windows_availability_treats_epoch_zero_as_missing() {
+    let urls = vec![vec!["a".into()]];
+    let empty_err = || TilerError::Empty;
+    for mode in [EpochFootprintMode::Intersection, EpochFootprintMode::Union] {
+        assert!(matches!(
+            check_windows_availability(&urls, &[0], mode, empty_err),
+            Err(TilerError::Empty)
+        ));
+    }
+    assert!(
+        check_windows_availability(&urls, &[0, 1], EpochFootprintMode::Union, empty_err).is_ok()
+    );
+}
+
+#[test]
 fn check_windows_availability_intersection_and_union() {
     let empty_err = || TilerError::NotFound("empty".into());
     let both_present = vec![vec!["a".into()], vec!["b".into()]];

@@ -115,7 +115,9 @@ fn nodata_observer_errors_and_nodata_cells_are_transparent() {
         observer_elevation_override: Some(0.0),
         ..p
     };
-    assert!(compute_viewshed(&dem, n, n, &ok).is_ok());
+    let out = compute_viewshed(&dem, n, n, &ok).unwrap();
+    assert_eq!(out[20 * n + 20], VIEWSHED_NODATA);
+    assert_eq!(out[20 * n + 21], VIEWSHED_VISIBLE);
 
     // A tall wall with a nodata gap: the gap does not block, the cells behind it stay visible.
     let mut dem = vec![0.0f32; n * n];
@@ -134,6 +136,18 @@ fn nodata_observer_errors_and_nodata_cells_are_transparent() {
             .all(|&v| v == VIEWSHED_VISIBLE)
     );
     assert_eq!(out[10 * n + 35], VIEWSHED_OCCLUDED);
+}
+
+#[test]
+fn fractional_observer_keeps_rounded_cell_outside_max_distance_nodata() {
+    let mut p = params(1.25, 1.0, 2.0, 4.0, 1.0);
+    // The nearest cell centre is exactly one metre away.
+    p.max_distance_m = 0.9;
+    let out = compute_viewshed(&[0.0; 9], 3, 3, &p).unwrap();
+    assert_eq!(out, [VIEWSHED_NODATA; 9]);
+    p.max_distance_m = 1.0;
+    let out = compute_viewshed(&[0.0; 9], 3, 3, &p).unwrap();
+    assert_eq!(out[4], VIEWSHED_VISIBLE);
 }
 
 #[test]

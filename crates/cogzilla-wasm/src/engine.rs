@@ -336,16 +336,26 @@ struct CachedZarr {
     last_used: AtomicU64,
 }
 
-/// Process-wide monotonic non-zero handle allocator so handles never collide across `clear_caches()`
-/// or engine replacements.
-fn next_option_handle() -> u32 {
-    static NEXT_OPTION_HANDLE: AtomicU32 = AtomicU32::new(1);
-    loop {
-        let h = NEXT_OPTION_HANDLE.fetch_add(1, Ordering::Relaxed);
-        if h != 0 {
-            return h;
+// Keep advancing across cache clears and engine replacements.
+static NEXT_OPTION_HANDLE: AtomicU32 = AtomicU32::new(1);
+
+fn insert_option<T>(
+    next: &AtomicU32,
+    table: &mut FxHashMap<u32, T>,
+    value: T,
+) -> Result<u32, WasmError> {
+    // Probe at most one u32 cycle, skipping zero and handles still live after wraparound.
+    for _ in 0..=u32::MAX {
+        let h = next.fetch_add(1, Ordering::Relaxed);
+        if h == 0 {
+            continue;
+        }
+        if let std::collections::hash_map::Entry::Vacant(entry) = table.entry(h) {
+            entry.insert(value);
+            return Ok(h);
         }
     }
+    Err(WasmError::internal("compiled option handles exhausted"))
 }
 
 /// Maximum distinct `(band_count, asset_count)` base [`RenderPlan`] entries cached per compiled
@@ -2204,7 +2214,6 @@ impl WasmEngine {
                 "custom_colormap cannot be applied to multi-band or RGB output",
             ));
         }
-        let h = next_option_handle();
         let compiled = Arc::new(Compiled {
             opts,
             tms,
@@ -2216,9 +2225,8 @@ impl WasmEngine {
             base_plans: std::sync::RwLock::new(Vec::new()),
         });
         self.with_tables_mut(|t| {
-            t.compiled_render_opts.insert(h, compiled);
-        });
-        Ok(h)
+            insert_option(&NEXT_OPTION_HANDLE, &mut t.compiled_render_opts, compiled)
+        })
     }
 
     pub fn drop_render_options(&self, handle: u32) {
@@ -2427,7 +2435,6 @@ impl WasmEngine {
         let resample = parse_resample(opts.reproject.as_deref()).map_err(WasmError::bad_request)?;
         let custom_colormap =
             parse_custom_colormap(opts.custom_colormap.as_deref(), opts.rescale.is_some())?;
-        let h = next_option_handle();
         let compiled = Arc::new(Compiled {
             opts,
             tms,
@@ -2439,9 +2446,8 @@ impl WasmEngine {
             base_plans: std::sync::RwLock::new(Vec::new()),
         });
         self.with_tables_mut(|t| {
-            t.compiled_zarr_opts.insert(h, compiled);
-        });
-        Ok(h)
+            insert_option(&NEXT_OPTION_HANDLE, &mut t.compiled_zarr_opts, compiled)
+        })
     }
 
     #[cfg(feature = "zarr")]

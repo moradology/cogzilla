@@ -215,6 +215,49 @@ fn f64_band(data: BandData, w: u32, h: u32) -> DecodedBand {
     }
 }
 
+#[test]
+fn rms_preserves_complex_sign_phase_and_power() {
+    let band = f64_band(
+        BandData::ComplexF64 {
+            re: Box::new([-3.0, 5.0]),
+            im: Box::new([-4.0, 16.0]),
+        },
+        2,
+        1,
+    );
+    let ptrs = [Some(&band)];
+    let src = make_complex_src(&ptrs, 2, 1);
+    let single = sample_complex_pair_f64_scaled(&src, 0.0, 0.0, 1.0, 1.0, ResampleMode::Rms);
+    assert_eq!(single, (-3.0, -4.0));
+
+    let weighted = |a| {
+        let cells = [(0, 0, a), (1, 0, 1.0 - a)];
+        sample_complex_footprint_f64(&src, cells.into_iter(), ResampleMode::Rms)
+    };
+    for ((re, im), x, y, power) in [
+        (single, -3.0_f64, -4.0_f64, 25.0_f64),
+        // 3:1 overlap gives means (-1, 1) and power (3 * 25 + 281) / 4 = 89.
+        (weighted(0.75), -13.0_f64.sqrt(), 76.0_f64.sqrt(), 89.0),
+        // At 7:1 both means are negative. At 5:3 the real mean is exactly zero.
+        (weighted(0.875), -11.0_f64.sqrt(), -46.0_f64.sqrt(), 57.0),
+        (weighted(0.625), 15.0_f64.sqrt(), 106.0_f64.sqrt(), 121.0),
+    ] {
+        for (mode, expected) in [
+            (ComplexMode::Real, x),
+            (ComplexMode::Imag, y),
+            (ComplexMode::Phase, y.atan2(x)),
+            (ComplexMode::Amplitude, power.sqrt()),
+            (ComplexMode::Intensity, power),
+        ] {
+            let got = project_complex_f64(re, im, mode);
+            assert!(
+                (got - expected).abs() < 1e-12,
+                "{mode:?}: {got} vs {expected}"
+            );
+        }
+    }
+}
+
 /// Differential oracle: complex `(re, im)` resampling must equal the scalar `f64` sampler run
 /// independently on the `re` and `im` planes, for every point kernel, unwidened and widened
 /// (including scales far past `WIDE_MAX_TAPS`), across interior nodata holes, raster corners

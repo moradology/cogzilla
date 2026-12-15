@@ -30,7 +30,7 @@ on:
       fail_regression_pct:
         description: >-
           Fail if any case is more than this percent slower than the baseline
-          (e.g. 15). 0 disables the gate. Skipped if no baseline file exists.
+          (e.g. 15). 0 disables the gate. A nonzero threshold requires a baseline.
         type: string
         default: "0"
       baseline_path:
@@ -69,8 +69,6 @@ jobs:
       GROUP: ${{ inputs.group || 'all' }}
       MAX_SECONDS: ${{ inputs.max_seconds }}
       DETERMINISTIC_ONLY: ${{ inputs.deterministic_only }}
-    outputs:
-      ratchet: ${{ steps.ratchet.outcome }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     services:
@@ -219,8 +217,8 @@ jobs:
             exit 0
           fi
           if [ ! -f "$BASELINE" ]; then
-            echo "::warning::No baseline at $BASELINE; regression gate skipped."
-            exit 0
+            echo "::error::Regression gate requires a baseline at $BASELINE"
+            exit 1
           fi
           benches/.venv/bin/python benches/compare_results.py benches/results \
             --baseline-cogzilla "$BASELINE" --fail-regression-pct "$FAIL_PCT"
@@ -238,25 +236,34 @@ jobs:
 
   report:
     needs: cogmark
-    if: failure() && github.event_name == 'schedule' && needs.cogmark.outputs.ratchet == 'failure'
+    if: failure() && github.event_name == 'schedule'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
+      actions: read
       issues: write
     steps:
       - uses: actions/download-artifact@v4
+        # Setup and build failures can precede artifact creation.
+        continue-on-error: true
         with:
           name: cogmark-linux-x86_64-generic
-      - name: Report nightly regression
+      - name: Report nightly failure
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ -f regression.txt ]]; then
-            echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >> regression.txt
+          if [[ -s regression.txt ]]; then
             title="Nightly benchmark regression on main"
-            issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$title in:title" --json title,number --jq '.[] | select(.title == "Nightly benchmark regression on main") | .number' | head -1)
-            if [[ -n "$issue" ]]; then
-              gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body-file regression.txt
-            else
-              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file regression.txt
-            fi
+          else
+            title="Nightly benchmark workflow failure on main"
+            echo "The scheduled COGMark run failed without a regression report. Check the failed step in the run log." > regression.txt
+          fi
+          echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >> regression.txt
+          issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$title in:title" --json title,number |
+            jq -r --arg title "$title" 'map(select(.title == $title))[0].number // empty')
+          if [[ -n "$issue" ]]; then
+            gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body-file regression.txt
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file regression.txt
           fi
