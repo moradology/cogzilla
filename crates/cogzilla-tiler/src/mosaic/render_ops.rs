@@ -22,10 +22,10 @@ use crate::error::{TilerError, asset_fetch_error};
 use crate::geo::web_mercator_buffered_3857_bbox;
 use crate::mosaic::engine::{MAX_MOSAIC_SCENES_PER_TILE, is_skippable_scene_error, on_one_grid};
 use crate::mosaic::fold::{
-    FirstAccumulator, FoldStep, MosaicFoldState, OpenFold, SceneErrorTracker,
-    encode_f32_raw_or_npy, encode_f64_raw_or_npy, encode_f64_raw_or_npy_with_alpha,
-    encode_rgba_with_gpu_fallback, promote_by_last_band_style, resolve_f64_npy_sample_type,
-    scene_absent_f64, style_is_full_identity_bands,
+    FirstCanvas, FoldStep, MosaicFoldState, OpenFold, SceneErrorTracker, encode_f32_raw_or_npy,
+    encode_f64_raw_or_npy, encode_f64_raw_or_npy_with_alpha, encode_rgba_with_gpu_fallback,
+    promote_by_last_band_style, resolve_f64_npy_sample_type, scene_absent_f64,
+    style_is_full_identity_bands,
 };
 use crate::mosaic::loader::OrderedLoads;
 pub use crate::mosaic::loader::headers::MosaicHeaders;
@@ -628,7 +628,7 @@ impl FirstScenePayload {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_f64(
         &self,
-        acc: &mut FirstAccumulator,
+        acc: &mut FirstCanvas,
         expected_nb: usize,
         h: usize,
         w: usize,
@@ -1426,15 +1426,15 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
             matches!(treq.format, OutputFormat::Npy | OutputFormat::NpyF64) && opts.return_mask;
         let (scene_fmt, mut acc) = match treq.format {
             OutputFormat::RawF64 | OutputFormat::NpyF64 => {
-                (OutputFormat::RawF64, FirstAccumulator::f64(n_px, None))
+                (OutputFormat::RawF64, FirstCanvas::f64(n_px, None))
             }
             OutputFormat::Npy if carry_npy_alpha => {
-                (OutputFormat::Npy, FirstAccumulator::f32(n_px, None))
+                (OutputFormat::Npy, FirstCanvas::f32(n_px, None))
             }
             OutputFormat::RawF32 | OutputFormat::Npy => {
-                (OutputFormat::RawF32, FirstAccumulator::f32(n_px, None))
+                (OutputFormat::RawF32, FirstCanvas::f32(n_px, None))
             }
-            _ => (OutputFormat::RawRgba, FirstAccumulator::rgba(n_px)),
+            _ => (OutputFormat::RawRgba, FirstCanvas::rgba(n_px)),
         };
         let mut alpha_out = carry_npy_alpha.then(|| vec![0.0f32; n_px]);
         let mut used_continuous_alpha = false;
@@ -1544,11 +1544,11 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                                 out_dim as usize,
                                 out_dim as usize,
                                 alpha_buf,
-                            );
+                            )?;
                         }
                     }
                     (OutputFormat::RawF32, FirstScenePayload::Raw(raw)) => {
-                        acc.push_f32_bytes(&raw, false);
+                        acc.push_f32_bytes(&raw)?;
                     }
                     (_, FirstScenePayload::Raw(raw)) => {
                         acc.push_rgba(&raw);

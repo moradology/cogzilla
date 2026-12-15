@@ -4,7 +4,9 @@ kind: invariant
 crates:
   - cogzilla-api
   - cogzilla-io
+  - cogzilla-pgstac
   - cogzilla-pmtiles
+  - cogzilla-zarr
   - cogzilla-tiler
   - cogzilla-server
   - cogzilla-wasm
@@ -12,6 +14,12 @@ paths:
   - docs/cache-tiers.md
   - crates/cogzilla-api/src/tile_cache.rs
   - crates/cogzilla-io/src/budget/epoch_gate.rs
+  - crates/cogzilla-io/src/disk_cache.rs
+  - crates/cogzilla-io/src/middleware/disk_cache.rs
+  - crates/cogzilla-pgstac/src/lean.rs
+  - crates/cogzilla-pgstac/src/lib.rs
+  - crates/cogzilla-zarr/src/virtual_bridge.rs
+  - crates/cogzilla-tiler/src/zarr/store_adapter/store.rs
   - crates/cogzilla-io/src/cache.rs
   - crates/cogzilla-io/src/store.rs
   - crates/cogzilla-server/tests/http_suite/cache_generation_linearizability_oracle.rs
@@ -21,6 +29,14 @@ paths:
   - crates/cogzilla-tiler/src/pgstac_ops/bitemporal_ops.rs
   - crates/cogzilla-wasm/src/range_cache.rs
 enforced_by:
+  - crates/cogzilla-io/src/disk_cache/tests.rs::restart_sweeps_reused_pid_and_instance_but_preserves_live_sibling
+  - crates/cogzilla-io/tests/bytestore_middleware.rs::disk_revalidates_unpinned_ranges_and_never_trusts_missing_validators
+  - crates/cogzilla-io/tests/bytestore_middleware.rs::disk_pins_and_retires_stale_ranges_on_source_changed
+  - crates/cogzilla-io/tests/bytestore_middleware.rs::disk_immutable_restart_bypass_and_ttl
+  - crates/cogzilla-pgstac/src/lean/tests.rs::partition_expiry_and_invalidation_preserve_the_compiled_plan
+  - crates/cogzilla-pgstac/src/lean/tests.rs::issue_2955_zero_partition_ttl_discovers_on_every_walk
+  - crates/cogzilla-zarr/src/virtual_bridge/tests.rs::icechunk_manifest_validator_survives_bridge_and_window_decode
+  - crates/cogzilla-tiler/src/zarr/store_adapter/tests.rs::external_icechunk_reads_capture_the_target_etag
   - crates/cogzilla-server/tests/http_suite/cache_generation_linearizability_oracle.rs::cache_generation_linearizability_412_range_and_inflight_invalidation
   - crates/cogzilla-server/tests/http_suite/scoped_invalidation_1224.rs::validatorless_uri_invalidation_preserves_unrelated_tiles_and_bounds_block_cache_1224
   - crates/cogzilla-server/tests/http_suite/scoped_invalidation_1224.rs::scoped_invalidation_drops_auto_rescale_sketches_of_the_source
@@ -46,6 +62,36 @@ For the full cache tier inventory, lookup order, and observability metrics, see 
 5. **Singleflight epoch gating via `cogzilla_io::EpochGate` and `SourceEpochGate` (#2618, #2965):** Singleflighting caches (`SingleflightLruCache`, Zarr, PMTiles) must share `EpochGate` in [epoch_gate.rs](../../../crates/cogzilla-io/src/budget/epoch_gate.rs) rather than rolling custom epoch locks. Preserve lock order `publish_lock (read/write) -> stripe mutex -> map shard`, keep `publish_*`/`clear_with` closures synchronous with no re-entry, never `.await` under `publish_lock`, and keep warm hits off `publish_lock`. Per-source range caches (`cogzilla-wasm`'s `CompressedRangeCache`) must use `SourceEpochGate` per-source generation handles so capacity eviction drops resident bytes without ever restoring a retired in-flight fetch's authority to publish.
 6. **pgSTAC tile keys sign resolved asset hrefs (#2772):** A pgSTAC tile cache key must cover every scene's ordered, resolved asset hrefs, not only item IDs, so an item whose asset moves to another URL (even one already resident and fresh) misses the old composite. Temporal keys (`temporal_window_cache_sig`) length-prefix every field and count every list so no scene, asset, or window boundary can collide.
 
+## Persistent ranges and source revisions
+
+`DiskCachedStore` defaults to `Revalidate`. A caller pin must match the cached
+revision. Without a pin, the origin must confirm the cached validator. Missing
+validators require a fresh read, including for unpinned batches that return only
+bytes. A successful probe pins any remaining batch misses to that revision.
+A failed conditional read retires stale entries, including partial batch hits,
+by generation so a newer replacement survives.
+
+`Immutable` requires explicit opt-in. `Pinned` requires a nonempty source revision.
+`BoundedStaleness` measures age from the persisted insertion time, even after a
+restart. Zero TTL forces a refresh. `Bypass` leaves the disk cache untouched.
+Records without an insertion timestamp are misses. Startup sweeps abandoned
+temporary files before registering the new instance, including on PID reuse.
+
+Icechunk reads must keep manifest checksums attached to the logical key through
+range translation and batched window decoding. A bare resolved location omits
+the checksum. Use the manifest store's conditional reads and propagate
+`SourceChanged` when the external object no longer matches.
+
+## pgSTAC partition discovery
+
+Compiled predicates and ordering use the [search plan identity](pgstac-search-cache-identity.md)
+and the ordinary plan TTL. Partition snapshots use the effective predicate and
+walk direction. Their TTL defaults to five seconds and is capped by the plan TTL.
+`COGZILLA_PGSTAC_PARTITION_TTL=0` bypasses discovery and lean pixel result caching.
+`PgStac::clear_partitions()` retires both caches, including in-flight loads,
+while retaining compiled plans. An empty discovery result yields no runs.
+Only non-time-ordered searches use the unbounded run.
+
 ## PMTiles archive revalidation
 
 1. **Same-layout & shrinking overwrites must drop stale directory offsets:** Overwriting a remote PMTiles archive (including shrinking a leaf-directory archive to a smaller root-only archive) must revalidate via `Range: bytes=0-0` on TTL expiry and drop stale leaf offsets so unseen tiles return `200`/`404` (never `416`/`502`).
@@ -54,6 +100,9 @@ For the full cache tier inventory, lookup order, and observability metrics, see 
 ## Verify
 
 ```bash
+RUST_MIN_STACK=8388608 cargo test -p cogzilla-io --test bytestore_middleware --locked disk_
+RUST_MIN_STACK=8388608 cargo test -p cogzilla-pgstac --lib --locked partition_
+RUST_MIN_STACK=8388608 cargo test -p cogzilla-zarr --lib --locked icechunk_manifest_validator
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-api --lib --locked moved_asset_href
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-tiler --lib --locked temporal_window_cache_sig
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-server --test http_suite cache_generation_linearizability --locked

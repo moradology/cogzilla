@@ -42,6 +42,21 @@ pub struct ShardingConfig {
 impl ShardingConfig {
     /// Inspect `meta.codecs` and parse `sharding_indexed` if present.
     pub fn from_meta(meta: &ArrayMeta) -> Result<Option<Self>, ZarrError> {
+        let cfg = Self::parse(meta)?;
+        if let Some(inner) = &cfg
+            && !meta.is_string()
+        {
+            crate::codecs::StagePlan::resolve(
+                meta,
+                &inner.inner_chunk_shape,
+                &inner.inner_codecs,
+                "",
+            )?;
+        }
+        Ok(cfg)
+    }
+
+    pub(crate) fn parse(meta: &ArrayMeta) -> Result<Option<Self>, ZarrError> {
         let Some((shard_pos, spec)) = meta
             .codecs
             .iter()
@@ -105,12 +120,13 @@ impl ShardingConfig {
         }
 
         let inner_codecs = parse_codec_list(cfg.get("codecs"), "sharding_indexed.codecs")?;
-        let require_inner_endian = !meta.is_string() && meta.dtype.bytes_per_sample() > 1;
-        for c in &inner_codecs {
-            if c.name == "bytes" {
+        // String arrays bypass numeric stage planning. Still reject malformed
+        // explicit byte orders on their inner codecs.
+        if meta.is_string() {
+            for codec in inner_codecs.iter().filter(|c| c.name == "bytes") {
                 crate::parse_bytes_codec_endian(
-                    &c.configuration,
-                    require_inner_endian,
+                    &codec.configuration,
+                    false,
                     "sharding_indexed.codecs[].configuration.endian",
                 )?;
             }
@@ -144,9 +160,10 @@ impl ShardingConfig {
             });
         }
 
-        let index_location = match cfg.get("index_location").and_then(Value::as_str) {
-            None | Some("end") => IndexLocation::End,
-            Some("start") => IndexLocation::Start,
+        let index_location = match cfg.get("index_location") {
+            None => IndexLocation::End,
+            Some(v) if v == "end" => IndexLocation::End,
+            Some(v) if v == "start" => IndexLocation::Start,
             Some(other) => {
                 return Err(ZarrError::BadField {
                     field: "sharding_indexed.configuration.index_location",

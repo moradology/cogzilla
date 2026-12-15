@@ -17,7 +17,7 @@ use crate::cog::{TileDispatch, TileRequest, TilerContext, format_float_tile};
 use crate::encode::f32_slice_to_le_bytes;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::mosaic::fold::{
-    FirstAccumulator, SceneErrorTracker, encode_f64_raw_or_npy, ramp_mosaic_ahead,
+    FirstCanvas, SceneErrorTracker, encode_f64_raw_or_npy, ramp_mosaic_ahead,
 };
 use crate::mosaic::loader::OrderedLoads;
 use crate::plan::RenderStyle;
@@ -90,7 +90,8 @@ pub(crate) fn is_skippable_scene_error(err: &TilerError) -> bool {
 pub(crate) trait FloatPixel: Copy {
     const BYTES: usize;
     fn read_le(src: &[u8], elem_idx: usize) -> Self;
-    fn is_nan(self) -> bool;
+    const NAN: Self;
+    fn eligible(self, policy: cogzilla_raster::NumericEligibility) -> bool;
 }
 
 impl FloatPixel for f32 {
@@ -102,9 +103,11 @@ impl FloatPixel for f32 {
         f32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
     }
 
+    const NAN: Self = f32::NAN;
+
     #[inline(always)]
-    fn is_nan(self) -> bool {
-        f32::is_nan(self)
+    fn eligible(self, policy: cogzilla_raster::NumericEligibility) -> bool {
+        policy.is_eligible_f32(self)
     }
 }
 
@@ -126,72 +129,12 @@ impl FloatPixel for f64 {
         ])
     }
 
+    const NAN: Self = f64::NAN;
+
     #[inline(always)]
-    fn is_nan(self) -> bool {
-        f64::is_nan(self)
+    fn eligible(self, policy: cogzilla_raster::NumericEligibility) -> bool {
+        policy.is_eligible_f64(self)
     }
-}
-
-/// Composite one CHW float scene (`f32` or `f64`) onto `canvas` using `Selection::First`
-/// semantics: a pixel is claimed by the first scene where **any** band at that pixel is
-/// non-NaN (masking a pixel only when **all** bands are nodata/NaN, matching `/cog`,
-/// RGBA/GeoTIFF mosaics, and rasterio), tracked via `filled_mask` so `filled` can never
-/// double-count or exit early.
-pub(crate) fn composite_float_first<Src: FloatPixel, Dst: From<Src>>(
-    canvas: &mut [Dst],
-    filled_mask: &mut [bool],
-    src: &[u8],
-    bands: usize,
-    total_pixels: usize,
-    filled: &mut usize,
-) {
-    *filled += composite_float_first_with(
-        canvas,
-        filled_mask,
-        src,
-        bands,
-        total_pixels,
-        0..total_pixels,
-        |v| v,
-    );
-}
-
-/// [`composite_float_first`], passing each value a pixel takes through `prepare` (a scene's
-/// [`crate::array_type::SceneRounding`]) on its way into `canvas`.
-pub(crate) fn composite_float_first_with<Src: FloatPixel, Dst: From<Src>>(
-    canvas: &mut [Dst],
-    filled_mask: &mut [bool],
-    src: &[u8],
-    bands: usize,
-    total_pixels: usize,
-    pixels: std::ops::Range<usize>,
-    prepare: impl Fn(Dst) -> Dst,
-) -> usize {
-    if src.len() != bands * total_pixels * Src::BYTES {
-        return 0;
-    }
-    let mut added = 0;
-    for i in pixels {
-        if filled_mask[i] {
-            continue;
-        }
-        let mut any_valid = false;
-        for b in 0..bands {
-            if !Src::read_le(src, b * total_pixels + i).is_nan() {
-                any_valid = true;
-                break;
-            }
-        }
-        if any_valid {
-            for b in 0..bands {
-                canvas[b * total_pixels + i] =
-                    prepare(Dst::from(Src::read_le(src, b * total_pixels + i)));
-            }
-            filled_mask[i] = true;
-            added += 1;
-        }
-    }
-    added
 }
 
 /// Write a terrain encoding's `nodata_height` ([`RenderStyle::terrain_nodata_fill`]) into the
@@ -672,13 +615,13 @@ impl<S: CogBlockStore> TilerContext<S> {
         &self,
         params: &MosaicSceneFoldParams<'_, H>,
         bands: usize,
-    ) -> Result<(FirstAccumulator, SceneErrorTracker), TilerError>
+    ) -> Result<(FirstCanvas, SceneErrorTracker), TilerError>
     where
         H: AsRef<[U]>,
         U: AsRef<str>,
     {
         let req = params.scene_req;
-        let mut acc = FirstAccumulator::f64((req.tile_size as usize).pow(2), Some(bands));
+        let mut acc = FirstCanvas::f64((req.tile_size as usize).pow(2), Some(bands));
         let tracker = self
             .fold_mosaic_scenes(params, &mut acc, |acc, src, rule| {
                 let round = rule.resolve().and_then(|kind| {
@@ -695,9 +638,9 @@ impl<S: CogBlockStore> TilerContext<S> {
     async fn fold_mosaic_scenes<H, U>(
         &self,
         p: &MosaicSceneFoldParams<'_, H>,
-        acc: &mut FirstAccumulator,
+        acc: &mut FirstCanvas,
         mut on_scene: impl FnMut(
-            &mut FirstAccumulator,
+            &mut FirstCanvas,
             &Bytes,
             crate::array_type::DtypeRule,
         ) -> Result<(), TilerError>,
@@ -858,7 +801,7 @@ impl<S: CogBlockStore> TilerContext<S> {
 
         // RawF32 / Npy mosaic path.
         if matches!(req.format, OutputFormat::RawF32 | OutputFormat::Npy) {
-            let mut acc = FirstAccumulator::f32(total_pixels, Some(f32_bands));
+            let mut acc = FirstCanvas::f32(total_pixels, Some(f32_bands));
             let scene_req = TileDispatch {
                 format: OutputFormat::RawF32,
                 ..req
@@ -878,7 +821,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     &mut acc,
                     |acc, src, _| {
                         if src.as_ptr() != empty_f32_sentinel.as_ptr() {
-                            acc.push_f32_bytes(src, false);
+                            acc.push_f32_bytes(src)?;
                         }
                         Ok(())
                     },
@@ -910,7 +853,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         }
 
         // Standard RGBA compositing path.
-        let mut acc = FirstAccumulator::rgba(total_pixels);
+        let mut acc = FirstCanvas::rgba(total_pixels);
 
         let base_scene_req = TileDispatch {
             format: OutputFormat::RawRgba,

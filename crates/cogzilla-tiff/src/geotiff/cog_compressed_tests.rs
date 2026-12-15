@@ -70,6 +70,11 @@ fn walk_ifd_tags_ascending(file: &[u8]) -> (bool, Vec<(u16, Vec<u16>)>) {
 fn decode_full_res_pixels_f64(file: &[u8]) -> (crate::IfdMeta, Vec<Vec<f64>>) {
     let index = parse_cog(file).expect("parse_cog");
     let ifd = index.full_res().clone();
+    let pixels = decode_ifd_pixels_f64(file, &ifd);
+    (ifd, pixels)
+}
+
+fn decode_ifd_pixels_f64(file: &[u8], ifd: &crate::IfdMeta) -> Vec<Vec<f64>> {
     let w = ifd.width as usize;
     let h = ifd.height as usize;
     let bands = usize::from(ifd.samples_per_pixel);
@@ -107,7 +112,7 @@ fn decode_full_res_pixels_f64(file: &[u8]) -> (crate::IfdMeta, Vec<Vec<f64>>) {
             }
         }
     }
-    (ifd, out)
+    out
 }
 
 fn synth_sample_f64(sample: GeoTiffSample, idx: usize) -> f64 {
@@ -1000,21 +1005,29 @@ fn odd_overview_preserves_integer_precision_and_mask_footprint() {
     let mut values = [base; 17 * 17];
     values[15 * 17 + 15] = u64::MAX;
     let source: Vec<_> = values.into_iter().flat_map(u64::to_le_bytes).collect();
+    let spec = sizing_spec_2836((17, 17), 1, GeoTiffSample::U64, GeoTiffLayout::Chunky, None);
+    let plan = TiffValidityPlan::declared(&spec, false);
     let p = Downsample2xParams {
         src_w: 17,
         src_h: 17,
-        bands: 1,
-        sample: GeoTiffSample::U64,
-        planar: false,
-        alpha_band: None,
-        nodata: OverviewNodata::None,
+        plan: &plan,
     };
-    let (raw, _) = downsample_2x_raw(&source, None, p);
+    let (raw, _) = downsample_2x_raw(&source, SampleValidity::ALL_VALID, p);
     let mut mask = [0; 17 * 17];
     mask[15 * 17 + 15] = 1;
-    let (masked, valid) = downsample_2x_raw(&source, Some(&mask), p);
+    let (masked, valid) = downsample_2x_raw(
+        &source,
+        SampleValidity {
+            opacity: Opacity::U8(&mask),
+            ..SampleValidity::ALL_VALID
+        },
+        p,
+    );
     let overview_mask = downsample_2x_mask(&mask, 17, 17);
-    assert_eq!(valid.unwrap(), overview_mask);
+    let valid = valid.view(1, 81, None);
+    for (i, &m) in overview_mask.iter().enumerate() {
+        assert_eq!(valid.is_sample_valid(0, i), m != 0);
+    }
     for i in 0..81 {
         let overlap = match (i % 9, i / 9) {
             (7, 7) => 1,
@@ -2381,10 +2394,10 @@ fn classic_size_estimate_bounds_real_writer_output_2836() {
                         let mask: Vec<u8> = (0..dims.0 * dims.1).map(|_| noise() & 1).collect();
                         let (pixel_size, corner) = spec.pixel_size_and_corner();
                         let file = try_write_geotiff_placed_with_options_and_mask(
-                            &spec,
+                            &TiffValidityPlan::declared(&spec, has_mask),
                             GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
                             options,
-                            None,
+                            OverviewValidity::default(),
                             has_mask.then_some(mask),
                             |buf| buf.put_slice(&pixels),
                         )
@@ -2421,4 +2434,319 @@ fn classic_size_estimate_bounds_real_writer_output_2836() {
             }
         }
     }
+}
+
+fn overview_grid(width: u32, height: u32, mask: bool) -> GeoTiffGridSpec {
+    GeoTiffGridSpec {
+        options: GeoTiffWriteOptions {
+            tile_size: Some(16),
+            overviews: true,
+            ..Default::default()
+        },
+        ..GeoTiffGridSpec::uncompressed(
+            width,
+            height,
+            [0., 0., width.into(), height.into()],
+            4326,
+            mask,
+        )
+    }
+}
+
+#[test]
+fn integer_overview_collision_never_creates_nodata_3028() {
+    use SampleType::*;
+    for kind in [Uint8, Int8, Uint16, Int16, Uint32, Int32] {
+        let mut data = [8.0; 17];
+        data[0] = 6.0;
+        let file = write_geotiff_typed_f64_with_nodata_and_options(
+            &data,
+            1,
+            kind,
+            Some(7.0),
+            overview_grid(17, 1, false),
+        );
+        let (_, ifds) = walk_ifd_tags_ascending(&file);
+        assert_eq!(ifds.len(), 2);
+        for (_, tags) in ifds {
+            assert!(tags.contains(&TAG_GDAL_NODATA), "{kind:?}");
+        }
+        let index = parse_cog(&file).unwrap();
+        assert_eq!(index.nodata_f64, Some(7.0));
+        assert_eq!(decode_ifd_pixels_f64(&file, index.full_res())[0], data);
+        assert_eq!(
+            decode_ifd_pixels_f64(&file, &index.ifds[1])[0],
+            [8.0; 9],
+            "{kind:?}"
+        );
+
+        // With independent validity, a mean of 7 is ordinary data.
+        let masked = write_geotiff_typed_f64_with_nodata_and_options(
+            &data,
+            1,
+            kind,
+            Some(7.0),
+            overview_grid(17, 1, true),
+        );
+        let index = parse_cog(&masked).unwrap();
+        assert_eq!(index.nodata_f64, None);
+        assert_eq!(decode_ifd_pixels_f64(&masked, &index.ifds[1])[0][0], 7.0);
+    }
+}
+
+#[test]
+fn sentinel_neighbours_and_empty_footprints_3028() {
+    use SampleType::*;
+    for kind in [Uint8, Int8, Uint16, Int16, Uint32, Int32] {
+        let (lo, hi) = kind.storable_range().unwrap();
+        for (sentinel, expected) in [(lo, lo + 1.0), (hi, hi - 1.0)] {
+            let encoding = OutputEncoding::typed(1, kind, false, Some(sentinel));
+            let plan = encoding.plan(2, 2, GeoTiffLayout::Planar, [0.; 4], 4326);
+            assert_eq!(
+                plan.integer_output(Some(sentinel as i128)),
+                expected as i128
+            );
+            assert_eq!(plan.integer_output(None), sentinel as i128);
+            let masked = TiffValidityPlan::declared(&plan.spec, true);
+            assert_eq!(
+                masked.integer_output(Some(sentinel as i128)),
+                sentinel as i128
+            );
+        }
+    }
+    let data = [6., 8., 7., 7.].repeat(16);
+    for bigtiff in [BigTiffMode::Auto, BigTiffMode::Force] {
+        let mut grid = overview_grid(64, 1, false);
+        grid.options.bigtiff = bigtiff;
+        let file = write_geotiff_typed_f64_with_nodata_and_options(&data, 1, Uint8, Some(7.), grid);
+        let (_, ifds) = walk_ifd_tags_ascending(&file);
+        assert_eq!(ifds.len(), 3);
+        for (_, tags) in ifds {
+            assert!(tags.contains(&TAG_GDAL_NODATA));
+        }
+        let index = parse_cog(&file).unwrap();
+        assert_eq!(
+            decode_ifd_pixels_f64(&file, &index.ifds[1])[0],
+            [8., 7.].repeat(16)
+        );
+        assert_eq!(decode_ifd_pixels_f64(&file, &index.ifds[2])[0], [8.; 16]);
+    }
+}
+
+#[test]
+fn only_gray_and_rgb_unsigned_layouts_use_mask_alpha_2990() {
+    for kind in [SampleType::Uint8, SampleType::Uint16] {
+        for bands in [1, 2, 3, 4, 5] {
+            let data = [10.0, f64::NAN].repeat(bands);
+            let file = write_geotiff_typed_f64(
+                &data,
+                bands,
+                kind,
+                GeoTiffGridSpec::uncompressed(2, 1, [0., 0., 2., 1.], 4326, true),
+            );
+            let (ifd, values) = decode_full_res_pixels_f64(&file);
+            if matches!(bands, 1 | 3) {
+                assert_eq!(ifd.photometric, if bands == 3 { 2 } else { 1 });
+                assert_eq!(ifd.samples_per_pixel as usize, bands + 1);
+                assert_eq!(ifd.extra_samples, [2]);
+                assert!(ifd.mask_ifd.is_none());
+                assert_eq!(values[bands], [kind.storable_range().unwrap().1, 0.]);
+            } else {
+                assert_eq!(ifd.samples_per_pixel as usize, bands);
+                assert_eq!(ifd.extra_samples, vec![0; bands - 1]);
+                assert_eq!(
+                    decode_mask_ifd_pixels(&file, ifd.mask_ifd.as_ref().unwrap()).unwrap(),
+                    [255, 0]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn masked_multiband_overviews_ignore_band_holes_across_levels_2960() {
+    // Repeat the exact 2x2 footprint across 64 columns to force two overview levels.
+    let grid = overview_grid(64, 2, true);
+    let mut values = [f64::NAN; 256];
+    values[128..].fill(1.);
+    for x in (0..64).step_by(4) {
+        values[x] = 100.;
+    }
+    let raw: Vec<_> = values
+        .iter()
+        .flat_map(|&v| (v as f32).to_le_bytes())
+        .collect();
+    let staged = encode_geotiff_f32(64, 2, &raw, grid.bbox, grid.epsg, true);
+    for fill in [None, Some(-1234.)] {
+        for file in [
+            write_geotiff_typed_f64_with_nodata_and_options(
+                &values,
+                2,
+                SampleType::Int16,
+                fill,
+                grid,
+            ),
+            write_geotiff_typed_f32_chw_with_options(
+                &raw,
+                SampleType::Int16,
+                None,
+                fill,
+                |v| v,
+                grid,
+            ),
+            retype_f32_geotiff_with_options(
+                &staged,
+                SampleType::Int16,
+                true,
+                fill,
+                |v| v,
+                grid.options,
+            )
+            .unwrap(),
+        ] {
+            let index = parse_cog(&file).unwrap();
+            assert_eq!(index.ifds.len(), 3);
+            assert_eq!(
+                decode_ifd_pixels_f64(&file, index.full_res())[0][1],
+                fill.unwrap_or(0.)
+            );
+            for (level, ifd) in index.ifds.iter().enumerate().skip(1) {
+                let vals = decode_ifd_pixels_f64(&file, ifd);
+                let mask = decode_mask_ifd_pixels(&file, ifd.mask_ifd.as_ref().unwrap()).unwrap();
+                assert_eq!(mask, vec![255; ifd.width as usize]);
+                assert_eq!(vals[1], vec![1.; ifd.width as usize]);
+                if level == 1 {
+                    assert_eq!(vals[0], [100., 0.].repeat(16));
+                } else {
+                    assert_eq!(vals[0], [100.; 16]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn changing_transparent_samples_does_not_change_overviews_2960() {
+    let grid = overview_grid(32, 2, true);
+    let mut alpha = [0.; 64];
+    alpha[0] = 255.;
+    for hidden in [-30000.0f32, 0., 30000.] {
+        let mut values = [hidden; 128];
+        values[0] = 100.;
+        values[64] = 1.;
+        let raw: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let file = write_geotiff_typed_f32_chw_with_options(
+            &raw,
+            SampleType::Int16,
+            Some(&alpha),
+            None,
+            |v| v,
+            grid,
+        );
+        let idx = parse_cog(&file).unwrap();
+        let ov = &idx.ifds[1];
+        let bands = decode_ifd_pixels_f64(&file, ov);
+        assert_eq!((bands[0][0], bands[1][0]), (100., 1.));
+        let mask = decode_mask_ifd_pixels(&file, ov.mask_ifd.as_ref().unwrap()).unwrap();
+        assert_eq!(&mask[..2], &[255, 0]);
+    }
+}
+
+#[test]
+fn invalid_typed_sentinels_are_neither_stored_nor_advertised_2960() {
+    let grid = GeoTiffGridSpec::uncompressed(2, 1, [0., 0., 2., 1.], 4326, false);
+    let raw: Vec<_> = [f32::NAN, 42.]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    for nd in [-9999., 1.5, f64::NAN, 300., f64::INFINITY] {
+        for file in [
+            write_geotiff_typed_f64_with_nodata_and_options(
+                &[f64::NAN, 42.],
+                1,
+                SampleType::Uint8,
+                Some(nd),
+                grid,
+            ),
+            write_geotiff_typed_f32_chw_with_options(
+                &raw,
+                SampleType::Uint8,
+                None,
+                Some(nd),
+                |v| v,
+                grid,
+            ),
+        ] {
+            assert!(
+                !walk_ifd_tags_ascending(&file).1[0]
+                    .1
+                    .contains(&TAG_GDAL_NODATA)
+            );
+            assert_eq!(decode_full_res_pixels_f64(&file).1[0], [0., 42.]);
+        }
+    }
+    for (kind, invalid) in [
+        (SampleType::Int64, 2f64.powi(63)),
+        (SampleType::Uint64, 2f64.powi(64)),
+        (SampleType::Float32, f64::MAX),
+        (SampleType::Float64, f64::INFINITY),
+    ] {
+        let file = write_geotiff_typed_f64_with_nodata_and_options(
+            &[f64::NAN, 42.],
+            1,
+            kind,
+            Some(invalid),
+            grid,
+        );
+        assert!(
+            !walk_ifd_tags_ascending(&file).1[0]
+                .1
+                .contains(&TAG_GDAL_NODATA)
+        );
+    }
+}
+
+#[test]
+fn fortran_npy_is_transposed_by_sample_before_mask_extraction_2960() {
+    let header = |descr, shape: &[usize]| {
+        let mut npy = test_encode_npy_header(descr, shape);
+        let i = npy.windows(5).position(|w| w == b"False").unwrap();
+        npy[i..i + 5].copy_from_slice(b"True ");
+        npy
+    };
+    let bbox = [0., 0., 3., 2.];
+    let expected = [1., 2., 3., 4., 5., 6.];
+    for shape in [&[1, 2, 3][..], &[2, 3]] {
+        let mut npy = header("|u1", shape);
+        npy.extend([1, 4, 2, 5, 3, 6]);
+        let file =
+            encode_geotiff_from_npy_with_options(&npy, bbox, 4326, false, Default::default())
+                .unwrap();
+        assert_eq!(decode_full_res_pixels_f64(&file).1[0], expected);
+        let mut f32_npy = header("<f4", shape);
+        f32_npy.extend(
+            [1f32, 4., 2., 5., 3., 6.]
+                .into_iter()
+                .flat_map(f32::to_le_bytes),
+        );
+        let file = encode_geotiff_from_f32_npy(&f32_npy, bbox, 4326, false).unwrap();
+        assert_eq!(decode_full_res_pixels_f64(&file).1[0], expected);
+    }
+    let mut npy = header("<u2", &[3, 2, 3]);
+    for i in [1u16, 4, 2, 5, 3, 6] {
+        npy.extend(
+            [i, 1000 + i, if i % 2 == 1 { u16::MAX } else { 0 }]
+                .into_iter()
+                .flat_map(u16::to_le_bytes),
+        );
+    }
+    let file =
+        encode_geotiff_from_npy_with_options(&npy, bbox, 4326, true, Default::default()).unwrap();
+    let (ifd, values) = decode_full_res_pixels_f64(&file);
+    assert_eq!(values[0], expected);
+    assert_eq!(values[1], expected.map(|v| v + 1000.));
+    assert_eq!(
+        decode_mask_ifd_pixels(&file, ifd.mask_ifd.as_ref().unwrap()).unwrap(),
+        [255, 0, 255, 0, 255, 0]
+    );
 }

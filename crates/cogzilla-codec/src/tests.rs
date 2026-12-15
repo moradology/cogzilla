@@ -1859,3 +1859,106 @@ fn gzip_multi_member_corrupt_second_member_propagates_error() {
         Err(CodecError::Deflate(_))
     ));
 }
+
+#[cfg(feature = "zstd")]
+#[test]
+fn zstd_complete_frames_and_checksums_2971() {
+    const A: &[u8] = b"\x28\xb5\x2f\xfd\x20\x01\x09\0\0A";
+    const B: &[u8] = b"\x28\xb5\x2f\xfd\x20\x01\x09\0\0B";
+    // Low 32 bits of XXH64("A", 0), little endian.
+    const VALID: &[u8] = b"\x28\xb5\x2f\xfd\x24\x01\x09\0\0A\x84\xb6\x95\xd0";
+    const BAD: &[u8] = b"\x28\xb5\x2f\xfd\x24\x01\x09\0\0A\0\0\0\0";
+    let pure = |s: &[u8], limit| {
+        let mut out = Vec::new();
+        decode_zstd_frames(s, limit, |_, bytes| out.extend_from_slice(bytes)).map(|_| out)
+    };
+    for stream in [
+        [A, B].concat(),
+        [VALID, B].concat(),
+        [A, b"\x50\x2a\x4d\x18\x01\0\0\0!", B].concat(),
+        [A, &zstd_raw_frame(b"B", false, 1)].concat(),
+    ] {
+        assert_eq!(pure(&stream, 2).unwrap(), b"AB");
+        assert_eq!(zstd_to_vec(&stream, 2).unwrap(), b"AB");
+        assert_eq!(decompress_zstd_limited(&stream, 2).unwrap(), b"AB");
+        assert!(pure(&stream, 1).is_err());
+        assert!(zstd_into(&stream, &mut [0; 1]).is_err());
+        assert!(matches!(
+            decompress_zstd_limited(&stream, 1),
+            Err(CodecError::OutputLimitExceeded { limit: 1 })
+        ));
+    }
+    for stream in [
+        BAD.to_vec(),
+        [A, BAD].concat(),
+        [A, &B[..9]].concat(),
+        [A, b"garbage"].concat(),
+        [A, &VALID[..13]].concat(),
+        [A, b"\x50\x2a\x4d\x18\x01\0\0\0"].concat(),
+    ] {
+        assert!(pure(&stream, 2).is_err());
+        assert!(zstd_into(&stream, &mut [0; 2]).is_err());
+        assert!(decompress_zstd_limited(&stream, 2).is_err());
+    }
+}
+
+#[cfg(feature = "zstd")]
+#[test]
+fn exact_and_prefix_have_distinct_completion_contracts() {
+    let codec = CompressionCodec::Zstd;
+    let src = zstd_raw_frame(b"abcdefgh", true, 4);
+    let full = codec.decode_exact(&src, 8).unwrap();
+    assert_eq!(full, b"abcdefgh");
+    assert!(codec.decode_exact(&src, 9).is_err());
+    assert!(codec.decode_exact(&src, 7).is_err());
+    let leading = &src[..16];
+    assert!(codec.decode_exact(leading, 8).is_err());
+    for end in 1..=4 {
+        let prefix = codec.decode_prefix(leading, end, 8).unwrap().unwrap();
+        assert_eq!(prefix.decoded_end(), end);
+        assert_eq!(prefix.expected_total(), 8);
+        assert_eq!(prefix.bytes(), &full[..end]);
+    }
+    for end in [5, 8, 9] {
+        assert!(codec.decode_prefix(leading, end, 8).unwrap().is_none());
+    }
+}
+
+#[cfg(feature = "lerc")]
+#[test]
+fn unmasked_lerc_preserves_decoder_samples_2971() {
+    // Constant zero LERC2 v4, 2x1, with just the first pixel valid.
+    for (sample_type, tag, checksum) in [
+        (SampleType::Uint8, 1, 0x1b095f01u32),
+        (SampleType::Float32, 6, 0x7a096401),
+    ] {
+        let mut blob = b"Lerc2 \x04\0\0\0".to_vec();
+        blob.extend(checksum.to_le_bytes());
+        for field in [1i32, 2, 1, 1, 8, 75, tag] {
+            blob.extend(field.to_le_bytes());
+        }
+        blob.extend([0; 24]); // max error, min, max
+        blob.extend([5, 0, 0, 0, 1, 0, 0x80, 0, 0x80]); // RLE validity mask
+        let layout = BlockLayout {
+            tile_width: 2,
+            tile_height: 1,
+            samples_per_pixel: 1,
+            sample_type,
+            compression: Compression::Lerc,
+            predictor: Predictor::None,
+            planar_config: PlanarConfig::Chunky,
+            byte_order: ByteOrder::Little,
+            photometric: 1,
+            extra_samples: vec![],
+            is_stripped: false,
+            ycbcr: None,
+            jpeg_tables: None,
+        };
+        let raw = decode_tile_rows_exact_unmasked(&blob, &layout, Some(255.), 1).unwrap();
+        let masked = decode_tile_rows_exact(&blob, &layout, Some(255.), 1).unwrap();
+        assert_eq!(raw.bands[0].data.get_f32(0), 0.);
+        assert_eq!(raw.bands[0].data.get_f32(1), 0.);
+        assert_eq!(masked.bands[0].data.get_f32(0), 0.);
+        assert!(masked.bands[0].data.get_f32(1).is_nan());
+    }
+}

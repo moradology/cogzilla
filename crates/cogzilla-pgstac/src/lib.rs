@@ -887,6 +887,8 @@ pub struct PgStacStats {
     pub cache_item_docs: usize,
     /// Cached lookup plans.
     pub cache_plans: usize,
+    /// Cached time partition snapshots, independent of compiled plans.
+    pub cache_partitions: usize,
 }
 
 impl PgStacStats {
@@ -897,6 +899,7 @@ impl PgStacStats {
             + self.cache_collections
             + self.cache_item_docs
             + self.cache_plans
+            + self.cache_partitions
     }
 }
 
@@ -984,6 +987,17 @@ struct CompiledSearchIdentity {
     canonical_search: String,
 }
 
+impl From<&SearchRecord> for CompiledSearchIdentity {
+    fn from(search: &SearchRecord) -> Self {
+        Self {
+            hash: search.hash.clone(),
+            where_clause: search.where_clause.clone(),
+            orderby: search.orderby.clone(),
+            canonical_search: canonical_json(&search.search),
+        }
+    }
+}
+
 /// Effective search identity for [`ItemCacheKey`]: registered searches are identified by their
 /// `pgstac.searches` hash, whereas compiled searches include their effective compiled predicate
 /// (`where_clause`), ordering (`orderby`), and canonical search JSON so two `SearchRecord`s with
@@ -1033,12 +1047,7 @@ impl ItemCacheKey {
     ) -> Self {
         Self {
             namespace,
-            search: ItemSearchKey::Compiled(Box::new(CompiledSearchIdentity {
-                hash: search.hash.clone(),
-                where_clause: search.where_clause.clone(),
-                orderby: search.orderby.clone(),
-                canonical_search: canonical_json(&search.search),
-            })),
+            search: ItemSearchKey::Compiled(Box::new(search.into())),
             limits,
             grid: grid.map(|g| (g.cols, g.rows, g.mercator_rows)),
             assets: assets.to_vec(),
@@ -1129,23 +1138,47 @@ where
 type CancelAwarePool = deadpool::managed::Pool<CancelAwareManager<Manager>>;
 type TrackedObject = deadpool::managed::Object<CancelAwareManager<Manager>>;
 
+/// Results derived from time partitions must also be retired on rediscovery.
+/// Swapping this pair isolates in-flight loads from the next generation.
+struct PartitionCache {
+    topologies: TtlCache<lean::PartitionCacheKey, Arc<lean::PartitionTopology>>,
+    pixels: TtlCache<ItemCacheKey, Arc<Vec<MosaicItem>>>,
+}
+
+impl PartitionCache {
+    fn new(ttl: Duration, max_entries: usize) -> Option<Self> {
+        Some(Self {
+            topologies: TtlCache::new(ttl, max_entries)?,
+            pixels: TtlCache::new(ttl, max_entries)?,
+        })
+    }
+}
+
 struct CacheSet {
-    items: TtlCache<ItemCacheKey, Arc<Vec<MosaicItem>>>,
-    searches: TtlCache<SearchCacheKey, Arc<SearchRecord>>,
-    collections: TtlCache<String, Arc<Value>>,
-    item_docs: TtlCache<(String, String), Arc<Value>>,
-    plans: TtlCache<PlanCacheKey, Arc<lean::Plan>>,
+    items: Arc<TtlCache<ItemCacheKey, Arc<Vec<MosaicItem>>>>,
+    searches: Arc<TtlCache<SearchCacheKey, Arc<SearchRecord>>>,
+    collections: Arc<TtlCache<String, Arc<Value>>>,
+    item_docs: Arc<TtlCache<(String, String), Arc<Value>>>,
+    plans: Arc<TtlCache<PlanCacheKey, Arc<lean::Plan>>>,
+    partitions: Option<PartitionCache>,
 }
 
 impl CacheSet {
-    fn new(ttl: Duration, max_entries: usize) -> Option<Self> {
+    fn new(ttl: Duration, max_entries: usize, partition_ttl: Duration) -> Option<Self> {
         Some(Self {
-            items: TtlCache::new(ttl, max_entries)?,
-            searches: TtlCache::new(ttl, max_entries)?,
-            collections: TtlCache::new(ttl, max_entries)?,
-            item_docs: TtlCache::new(ttl, max_entries)?,
-            plans: TtlCache::new(ttl, max_entries)?,
+            items: Arc::new(TtlCache::new(ttl, max_entries)?),
+            searches: Arc::new(TtlCache::new(ttl, max_entries)?),
+            collections: Arc::new(TtlCache::new(ttl, max_entries)?),
+            item_docs: Arc::new(TtlCache::new(ttl, max_entries)?),
+            plans: Arc::new(TtlCache::new(ttl, max_entries)?),
+            partitions: PartitionCache::new(partition_ttl.min(ttl), max_entries),
         })
+    }
+
+    fn partition_ttl(&self) -> Duration {
+        self.partitions
+            .as_ref()
+            .map_or(Duration::ZERO, |p| p.topologies.ttl)
     }
 }
 
@@ -1192,6 +1225,7 @@ impl PgStac {
                 CacheSet::new(
                     Duration::from_secs(config.cache_ttl_secs),
                     config.cache_max_entries,
+                    Duration::from_secs(config.partition_ttl_secs),
                 )
             })
             .flatten()
@@ -1306,7 +1340,10 @@ impl PgStac {
         };
         // Whichever path answered, the answer is kept under this request's key, so one the
         // lean lookup cannot answer does not walk again on every repeat.
-        self.cached_items(caches, key, load).await
+        match caches.and_then(|c| c.partitions.as_ref()) {
+            Some(cache) => cache.pixels.get_or_try_init(key(), load).await,
+            None => load().await,
+        }
     }
 
     /// The installed pgSTAC version, which doubles as a connectivity check.
@@ -1319,11 +1356,31 @@ impl PgStac {
         .await
     }
 
-    /// Clear all in-memory pgSTAC TTL caches (items, searches, collections, item docs, and lean plans).
+    /// Rediscover partitions on the next lean lookup, dropping dependent pixel
+    /// results but retaining compiled SQL, search records, and geometry results.
+    pub fn clear_partitions(&self) {
+        if let Some(lock) = &self.caches {
+            let mut c = lock.write();
+            *c = Arc::new(CacheSet {
+                partitions: PartitionCache::new(c.partition_ttl(), c.items.max_entries),
+                items: c.items.clone(),
+                searches: c.searches.clone(),
+                collections: c.collections.clone(),
+                item_docs: c.item_docs.clone(),
+                plans: c.plans.clone(),
+            });
+        }
+    }
+
+    /// Clear all in-memory pgSTAC TTL caches, including plans and partition discovery.
     pub fn clear_caches(&self) {
         if let Some(lock) = &self.caches {
             let mut guard = lock.write();
-            if let Some(fresh) = CacheSet::new(guard.items.ttl, guard.items.max_entries) {
+            if let Some(fresh) = CacheSet::new(
+                guard.items.ttl,
+                guard.items.max_entries,
+                guard.partition_ttl(),
+            ) {
                 *guard = Arc::new(fresh);
             }
         }
@@ -1337,7 +1394,13 @@ impl PgStac {
             pool_size: s.size,
             pool_available: s.available,
             pool_waiting: s.waiting,
-            cache_items: caches.as_ref().map_or(0, |c| c.items.len()),
+            cache_items: caches.as_ref().map_or(0, |c| {
+                c.items.len() + c.partitions.as_ref().map_or(0, |p| p.pixels.len())
+            }),
+            cache_partitions: caches
+                .as_ref()
+                .and_then(|c| c.partitions.as_ref())
+                .map_or(0, |p| p.topologies.len()),
             cache_searches: caches.as_ref().map_or(0, |c| c.searches.len()),
             cache_collections: caches.as_ref().map_or(0, |c| c.collections.len()),
             cache_item_docs: caches.as_ref().map_or(0, |c| c.item_docs.len()),
@@ -1878,24 +1941,16 @@ impl PgStac {
         assets: &[String],
         grid: Option<SampleGrid>,
     ) -> Result<Option<Vec<MosaicItem>>, PgStacError> {
+        if lean::selects_nothing(&limits) {
+            return Ok(Some(Vec::new()));
+        }
         self.with_client(async |client| {
-            let plan_key = PlanCacheKey(Box::new(CompiledSearchIdentity {
-                hash: search.hash.clone(),
-                where_clause: search.where_clause.clone(),
-                orderby: search.orderby.clone(),
-                canonical_search: canonical_json(&search.search),
-            }));
-            let plan = match caches.and_then(|c| c.plans.get(&plan_key)) {
-                Some(plan) => plan,
-                None => {
-                    let plan = Arc::new(lean::Plan::build(client, search).await?);
-                    if let Some(c) = caches {
-                        c.plans.put(plan_key, plan.clone());
-                    }
-                    plan
-                }
-            };
-            match plan.items(client, geometry, limits, assets, grid).await? {
+            let plan = lean::Plan::cached(client, search, caches).await?;
+            let topology = plan.partitions(client, caches).await?;
+            match plan
+                .items_with_chunks(client, geometry, limits, assets, grid, topology.as_deref())
+                .await?
+            {
                 lean::Outcome::Items(items) => Ok(Some(items)),
                 lean::Outcome::Aside(why) => {
                     tracing::debug!(?why, "lean pgSTAC lookup stood aside");

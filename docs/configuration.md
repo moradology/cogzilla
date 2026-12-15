@@ -48,7 +48,8 @@ S3, GCS, Azure, and HTTP behavior is set through the same environment variables 
 | `AWS_REGION`, `AWS_DEFAULT_REGION` | Default region. A bucket in another region is discovered from S3's redirect and remembered. |
 | `AWS_ENDPOINT_URL`, `AWS_S3_ENDPOINT`, `AWS_HTTPS`, `AWS_VIRTUAL_HOSTING=FALSE` | S3-compatible stores (MinIO, Ceph, and so on) and path-style addressing. |
 | `SSL_CERT_FILE`, `AWS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE` | Additional PEM root CA bundle file(s) trusted by outbound HTTPS clients (both S3/cloud and public HTTP origins) alongside the compiled-in web roots — required for S3-compatible stores or HTTP origins signed by a private or corporate CA. Duplicate paths are loaded once; unreadable or invalid PEM files log a warning on stderr without aborting startup. |
-| `GDAL_HTTP_MAX_RETRY` (or `AWS_MAX_ATTEMPTS`) | Retries for transient failures. Default 3. |
+| `GDAL_HTTP_MAX_RETRY` | Retries for transient failures. Defaults to 3 and caps at 10. |
+| `AWS_MAX_ATTEMPTS` | S3 fallback when `GDAL_HTTP_MAX_RETRY` is unset or blank. Counts the initial attempt, so 1 disables retries and 3 allows two retries. |
 | `GDAL_HTTP_CONNECTTIMEOUT`, `GDAL_HTTP_TIMEOUT` | Connect timeout (default 10 s) and per-read timeout (default 30 s). Since 0.1.2. |
 | `GDAL_HTTP_BEARER`, `GDAL_HTTP_USERPWD`, `GDAL_HTTP_HEADERS`, `GDAL_HTTP_HEADER_FILE` | Custom HTTP auth/headers for `http(s)://` origins. Only attached when `COGZILLA_ALLOWED_URL_PREFIXES` is explicitly set so credentials cannot be leaked to arbitrary hosts. |
 | `COGZILLA_CACHE_MB` | Decoded-block cache size in MiB (Tier 1, RAM; default `256`; overridden by `--cache-mb`). |
@@ -141,6 +142,7 @@ The `/searches` and `/collections` routes need a [pgSTAC](https://github.com/sta
 | `DB_MAX_CONN_SIZE` | Largest number of open connections. Default 10. |
 | `PGSTAC_SEARCH_PATH` | Schemas searched for pgSTAC's functions and tables. Default `pgstac,public`. |
 | `TITILER_PGSTAC_CACHE_TTL`, `TITILER_PGSTAC_CACHE_MAXSIZE`, `TITILER_PGSTAC_CACHE_DISABLE` | The per-process cache of item lists and search lookups, with titiler-pgstac's names and defaults (300 seconds, 512 entries, enabled). |
+| `COGZILLA_PGSTAC_PARTITION_TTL` | Seconds to cache time partitions and lean pixel results. Defaults to 5, capped by the regular cache TTL. Set to 0 to rediscover partitions on each walk while retaining compiled plans. |
 | `COGZILLA_PGSTAC_LEAN` | How the items of a tile or image are listed. `auto` (the default) uses the [lean lookup](api.md#the-lean-item-lookup) on the pgSTAC release lines it has been run on (0.9 and 0.10) and pgSTAC's `geojsonsearch` on any other; `on` uses the lean lookup on every version; `off` always uses `geojsonsearch`. A request can choose for itself with `item_lookup=lean` or `item_lookup=geojsonsearch`. |
 | `COGZILLA_ALLOW_PUBLIC_SEARCH_REGISTER` | Set to `true` or `1` to allow unauthenticated `POST /searches/register` even when `COGZILLA_ADMIN_TOKEN` is configured (default `false`: when `COGZILLA_ADMIN_TOKEN` is set, `POST /searches/register` requires `Authorization: Bearer <token>` or `X-Admin-Token: <token>` and returns `401` otherwise; when `COGZILLA_ADMIN_TOKEN` is unset, `POST /searches/register` is open for local development). |
 | `COGZILLA_MAX_SEARCH_REGISTER_BYTES` | Maximum request body size in bytes accepted by `POST /searches/register` (default `1048576` / 1 MiB, well under the global 16 MiB POST body cap; oversized bodies return `413 Payload Too Large`). |

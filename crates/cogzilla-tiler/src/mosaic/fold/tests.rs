@@ -3,7 +3,7 @@ use cogzilla_raster::SampleType;
 
 use super::{FoldStep, OpenFold, initial_mosaic_ahead, ramp_mosaic_ahead};
 use crate::array_type::DtypeRule;
-use crate::mosaic::engine::{composite_float_first, composite_rgba_first};
+use crate::mosaic::engine::composite_rgba_first;
 
 #[test]
 fn open_fold_transitions_to_done_on_full_first_coverage_and_promotes_dtype_associatively() {
@@ -58,15 +58,14 @@ fn first_selection_band2_alone_claims_whole_scene_tuple() {
     // 2 bands, 2 pixels:
     // Scene 1: pixel 0 has band1=NaN, band2=5.0 (valid!); pixel 1 has both NaN.
     // Scene 2: pixel 0 has band1=100.0, band2=200.0; pixel 1 has band1=7.0, band2=8.0.
-    let mut canvas = vec![f32::NAN; 4];
-    let mut filled_mask = vec![false; 2];
-    let mut filled = 0usize;
+    let mut acc = super::FirstCanvas::f32(2, Some(2));
 
     let s1: Vec<u8> = [f32::NAN, f32::NAN, 5.0f32, f32::NAN]
         .into_iter()
         .flat_map(f32::to_le_bytes)
         .collect();
-    composite_float_first::<f32, f32>(&mut canvas, &mut filled_mask, &s1, 2, 2, &mut filled);
+    assert!(acc.push_f32_bytes(&s1).unwrap());
+    let (_, _, filled_mask, filled) = acc.clone().into_f32(2);
     assert_eq!(filled, 1);
     assert!(filled_mask[0]);
     assert!(!filled_mask[1]);
@@ -75,7 +74,8 @@ fn first_selection_band2_alone_claims_whole_scene_tuple() {
         .into_iter()
         .flat_map(f32::to_le_bytes)
         .collect();
-    composite_float_first::<f32, f32>(&mut canvas, &mut filled_mask, &s2, 2, 2, &mut filled);
+    assert!(acc.push_f32_bytes(&s2).unwrap());
+    let (_, canvas, _, filled) = acc.into_f32(2);
     assert_eq!(filled, 2);
     // Pixel 0 stayed owned by scene 1 (band1=NaN, band2=5.0), NOT mixed with scene 2's band1=100!
     assert!(canvas[0].is_nan());
@@ -163,7 +163,7 @@ fn lazy_first_starts_at_two_on_small_tiles_one_on_large_and_ramps() {
 
 #[test]
 fn first_accumulator_distinguishes_filled_from_opaque_and_validates_len() {
-    let mut acc = super::FirstAccumulator::rgba(2);
+    let mut acc = super::FirstCanvas::rgba(2);
     assert!(!acc.is_complete());
     assert!(!acc.is_all_opaque());
     assert!(acc.has_unfilled());
@@ -207,8 +207,8 @@ fn band_permutation_is_not_mistaken_for_identity() {
 
 #[test]
 fn f64_or_widened_f32_preserves_whole_scene_tuple_and_precision() {
-    // 1. FirstAccumulator::f64 claims the whole-scene tuple when any band is non-NaN.
-    let mut acc = super::FirstAccumulator::f64(2, Some(2));
+    // 1. FirstCanvas::f64 claims the whole-scene tuple when any band is non-NaN.
+    let mut acc = super::FirstCanvas::f64(2, Some(2));
     let s1: Vec<u8> = [f64::NAN, f64::NAN, 1_000_000_000_001.0f64, f64::NAN]
         .into_iter()
         .flat_map(f64::to_le_bytes)
@@ -276,11 +276,17 @@ fn first_accumulator_preserves_continuous_npy_alpha_across_scenes() {
         true,
     );
 
-    let mut acc = super::FirstAccumulator::f32(4, None);
+    let mut acc = super::FirstCanvas::f32(4, None);
     let mut alpha_out = vec![0.0f32; 4];
-    assert!(acc.push_f32_npy_with_alpha(&front_npy, 2, 2, &mut alpha_out));
+    assert!(
+        acc.push_f32_npy_with_alpha(&front_npy, 2, 2, &mut alpha_out)
+            .unwrap()
+    );
     assert!(acc.has_unfilled());
-    assert!(acc.push_f32_npy_with_alpha(&rear_npy, 2, 2, &mut alpha_out));
+    assert!(
+        acc.push_f32_npy_with_alpha(&rear_npy, 2, 2, &mut alpha_out)
+            .unwrap()
+    );
     assert!(!acc.has_unfilled());
 
     let (nb, vals, _, filled) = acc.into_f32(1);
@@ -288,7 +294,7 @@ fn first_accumulator_preserves_continuous_npy_alpha_across_scenes() {
     assert_eq!(vals, vec![5000.0, 1000.0, 2000.0, 3000.0]);
     assert_eq!(alpha_out, vec![64.0, 128.0, 1.0, 255.0]);
 
-    let mut acc64 = super::FirstAccumulator::f64(4, None);
+    let mut acc64 = super::FirstCanvas::f64(4, None);
     let mut alpha64 = vec![0.0f32; 4];
     assert!(
         acc64
@@ -327,4 +333,145 @@ fn first_accumulator_preserves_continuous_npy_alpha_across_scenes() {
         .collect();
     assert_eq!(&body[..4], &[5000.0, 1000.0, 2000.0, 3000.0]);
     assert_eq!(&body[4..], &[64.0, 128.0, 1.0, 255.0]);
+}
+
+/// Write the exact alpha bytes, including invalid values that an encoder might sanitize.
+fn first_npy(data: &[f32], alpha: f32) -> Vec<u8> {
+    let mut out = cogzilla_kernel::encode_npy_header("<f4", &[data.len() + 1, 1, 1]);
+    out.extend(
+        data.iter()
+            .copied()
+            .chain([alpha])
+            .flat_map(f32::to_le_bytes),
+    );
+    out
+}
+
+#[test]
+fn first_scene_selection_matches_across_precisions_and_alpha_sources() {
+    use super::FirstCanvas;
+    for front in [
+        &[f32::NAN][..],
+        &[10.0],
+        &[f32::INFINITY],
+        &[f32::NAN, 10.0],
+        &[f32::NAN, f32::NAN],
+    ] {
+        for alpha in [
+            None,
+            Some(255.0),
+            Some(0.5),
+            Some(0.0),
+            Some(-1.0),
+            Some(f32::NAN),
+            Some(f32::INFINITY),
+        ] {
+            let bands = front.len();
+            let rear = vec![42.0; bands];
+            let wins =
+                front.iter().any(|v| !v.is_nan()) && alpha.is_none_or(|a| a.is_finite() && a > 0.0);
+            let mut narrow = FirstCanvas::f32(1, None);
+            let mut wide = FirstCanvas::f64(1, None);
+            // The raw fallback distinguishes f32 from f64 by the known band count.
+            let mut widened = FirstCanvas::f64(1, Some(bands));
+            let mut a = [0.0];
+            let mut b = [0.0];
+            let mut c = [0.0];
+            for (i, (data, opacity)) in [(front, alpha), (rear.as_slice(), alpha.map(|_| 255.0))]
+                .into_iter()
+                .enumerate()
+            {
+                let raw64: Vec<_> = data
+                    .iter()
+                    .flat_map(|&v| f64::from(v).to_le_bytes())
+                    .collect();
+                if let Some(v) = opacity {
+                    let npy = first_npy(data, v);
+                    assert!(narrow.push_f32_npy_with_alpha(&npy, 1, 1, &mut a).unwrap());
+                    assert!(
+                        wide.push_f64_bytes_with_npy_alpha(&raw64, &npy, bands, 1, 1, None, &mut b)
+                            .unwrap()
+                    );
+                    assert!(
+                        widened
+                            .push_f32_npy_into_f64_with_alpha(&npy, bands, 1, 1, None, &mut c)
+                            .unwrap()
+                    );
+                    assert_eq!(a, b);
+                    assert_eq!(a, c);
+                } else {
+                    let raw32: Vec<_> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    assert!(narrow.push_f32_bytes(&raw32).unwrap());
+                    assert!(
+                        wide.push_f64_bytes_exact(&raw64, bands, 1, 1, None)
+                            .unwrap()
+                    );
+                    widened.push_f64_or_widened_f32_bytes(&raw32, None).unwrap();
+                }
+                for acc in [&narrow, &wide, &widened] {
+                    assert_eq!(acc.is_complete(), i == 1 || wins, "{front:?}, {alpha:?}");
+                }
+            }
+            let (_, x, _, n) = narrow.into_f32(bands);
+            let (_, y, _, m, _) = wide.into_f64(bands);
+            let (_, z, _, k, _) = widened.into_f64(bands);
+            assert_eq!((n, m, k), (1, 1, 1));
+            if let Some(alpha) = alpha {
+                assert_eq!(a, [if wins { alpha } else { 255.0 }]);
+            }
+            for (i, &v) in (if wins { front } else { &rear }).iter().enumerate() {
+                for got in [f64::from(x[i]), y[i], z[i]] {
+                    assert!(
+                        got == f64::from(v) || (got.is_nan() && v.is_nan()),
+                        "{front:?}, {alpha:?}: {got}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_companion_rejects_scene_without_binding_shape_or_claiming_pixel() {
+    let mut narrow = super::FirstCanvas::f32(1, None);
+    let mut wide = super::FirstCanvas::f64(1, None);
+    let mut alpha = [0.0];
+    let mut truncated = first_npy(&[1.0], 255.0);
+    truncated.pop();
+    for bad in [
+        Vec::new(),
+        truncated,
+        cogzilla_kernel::encode_npy_header("<f4", &[usize::MAX, 1, 1]),
+    ] {
+        assert!(
+            !narrow
+                .push_f32_npy_with_alpha(&bad, 1, 1, &mut alpha)
+                .unwrap()
+        );
+        assert!(
+            !wide
+                .push_f64_bytes_with_npy_alpha(&1f64.to_le_bytes(), &bad, 1, 1, 1, None, &mut alpha)
+                .unwrap()
+        );
+    }
+    let rear = first_npy(&[42.0, 43.0], 128.0);
+    assert!(
+        !wide
+            .push_f64_bytes_with_npy_alpha(&1f64.to_le_bytes(), &rear, 1, 1, 1, None, &mut alpha)
+            .unwrap()
+    );
+    assert!(!wide.is_complete() && !narrow.is_complete());
+    assert_eq!(alpha, [0.0]);
+    assert!(
+        narrow
+            .push_f32_npy_with_alpha(&rear, 1, 1, &mut alpha)
+            .unwrap()
+    );
+    assert!(
+        wide.push_f32_npy_into_f64_with_alpha(&rear, 2, 1, 1, None, &mut alpha)
+            .unwrap()
+    );
+    assert_eq!(wide.into_f64(1).1, [42.0, 43.0]);
+    assert_eq!(narrow.into_f32(1).1, [42.0, 43.0]);
+    assert_eq!(alpha, [128.0]);
 }

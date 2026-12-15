@@ -362,7 +362,7 @@ fn decode_fill_value_str(
 
     if is_float_dtype(dtype) {
         if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-            return decode_hex_float(hex, s);
+            return decode_hex_float(hex, s, dtype);
         }
         if let Ok(v) = s.parse::<f64>() {
             return Ok(v);
@@ -386,7 +386,14 @@ fn decode_fill_value_str(
     ))
 }
 
-fn decode_hex_float(hex: &str, raw: &str) -> Result<f64, String> {
+fn decode_hex_float(hex: &str, raw: &str, dtype: SampleType) -> Result<f64, String> {
+    let digits = dtype.bytes_per_sample() * 2;
+    if hex.len() != digits || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "invalid hex float fill value {raw:?}: expected {digits} hex digits for {}",
+            dtype.numpy_name()
+        ));
+    }
     match hex.len() {
         4 => u16::from_str_radix(hex, 16)
             .map(|bits| f64::from(half::f16::from_bits(bits).to_f32()))
@@ -443,21 +450,30 @@ pub(super) fn decode_fill_values_list(
     dtype: SampleType,
     endianness: Endianness,
 ) -> Result<Vec<f64>, String> {
-    match v {
-        Value::Null => Ok(Vec::new()),
-        Value::Array(arr) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for elem in arr {
-                if let Some(val) = decode_fill_value(elem, dtype, endianness)? {
-                    out.push(val);
-                }
-            }
-            Ok(out)
+    // CF missing_value can mix sentinel precisions independently of the
+    // storage dtype. Only these attributes may infer precision from hex width.
+    let values = v
+        .as_array()
+        .map_or_else(|| std::slice::from_ref(v), Vec::as_slice);
+    let mut out = Vec::with_capacity(values.len());
+    for elem in values {
+        let mut precision = dtype;
+        if is_float_dtype(dtype)
+            && let Some(s) = elem.as_str()
+            && let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))
+        {
+            precision = match hex.len() {
+                4 => SampleType::Float16,
+                8 => SampleType::Float32,
+                16 => SampleType::Float64,
+                _ => dtype,
+            };
         }
-        scalar => Ok(decode_fill_value(scalar, dtype, endianness)?
-            .into_iter()
-            .collect()),
+        if let Some(val) = decode_fill_value(elem, precision, endianness)? {
+            out.push(val);
+        }
     }
+    Ok(out)
 }
 
 pub(super) fn push_unique_f64(out: &mut Vec<f64>, v: f64) {

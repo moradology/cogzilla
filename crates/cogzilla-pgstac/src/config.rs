@@ -29,6 +29,9 @@ pub struct PgStacConfig {
     /// Time-to-live for cached pgSTAC lookups in seconds (`TITILER_PGSTAC_CACHE_TTL`, default `300`).
     /// Setting `0` disables caching.
     pub cache_ttl_secs: u64,
+    /// Lean partition discovery and dependent pixel result TTL in seconds
+    /// (`COGZILLA_PGSTAC_PARTITION_TTL`, default 5). Zero discovers on every walk.
+    pub partition_ttl_secs: u64,
     /// Maximum entries per pgSTAC TTL cache (`TITILER_PGSTAC_CACHE_MAXSIZE`, default `512`).
     /// Setting `0` disables caching.
     pub cache_max_entries: usize,
@@ -56,6 +59,7 @@ impl std::fmt::Debug for PgStacConfig {
             .field("max_connections", &self.max_connections)
             .field("cache_disabled", &self.cache_disabled)
             .field("cache_ttl_secs", &self.cache_ttl_secs)
+            .field("partition_ttl_secs", &self.partition_ttl_secs)
             .field("cache_max_entries", &self.cache_max_entries)
             .finish()
     }
@@ -389,6 +393,9 @@ impl PgStacConfig {
             },
             cache_disabled,
             cache_ttl_secs,
+            partition_ttl_secs: env_nonempty(get, "COGZILLA_PGSTAC_PARTITION_TTL")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(5),
             cache_max_entries,
         })
     }

@@ -14,7 +14,7 @@ use zarr_virtual as zv;
 pub use crate::virtual_bridge::MAX_KERCHUNK_MANIFEST_BYTES;
 pub use zv::is_kerchunk_json_path;
 
-use crate::virtual_bridge::{Bridged, ZvBacking, virtual_config};
+use crate::virtual_bridge::{Bridged, ReadPath, ZvBacking, virtual_config};
 use crate::{ZarrError, ZarrHierarchy, ZarrStore, ZarrVersion};
 
 /// A virtual Zarr store backed by a parsed Kerchunk v1 JSON reference manifest.
@@ -68,11 +68,10 @@ impl<S: ZarrStore + 'static> KerchunkStore<S> {
             .endpoints(config.endpoint_policy())
             .limits(config.limits.clone())
             .parse(bytes)?;
-        let inner: Arc<dyn ZarrStore> = Arc::clone(&backing) as Arc<dyn ZarrStore>;
         Ok(Bridged::new(
             Arc::new(store),
-            backing,
-            inner,
+            backing.clone(),
+            ReadPath::Resolved(backing),
             None,
             None,
             config,
