@@ -494,3 +494,6 @@ async fn resolve_geoparquet_catalog(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod dtype_tests;

@@ -335,26 +335,13 @@ pub fn apply_array_asked<Q, A: StacAssetLike>(
     }
 }
 
-/// Selection-driven fixed dtype override for mosaic pixel selections (`Stdev`, `Iqr`, `Count`).
-fn mosaic_selection_override_type(
-    selection: Selection,
-    url_count: usize,
-    data: &[u8],
-) -> Option<SampleType> {
+/// Output types fixed by the selector, even for tiles without any source metadata.
+pub fn mosaic_selection_dtype(selection: Selection, geotiff: bool) -> Option<SampleType> {
     match selection {
-        Selection::Stdev => Some(SampleType::Float64),
-        Selection::Iqr => Some(
-            if data.starts_with(b"II*\0") || data.starts_with(b"II+\0") {
-                SampleType::Float64
-            } else {
-                SampleType::Float32
-            },
-        ),
-        Selection::Count => Some(if url_count.min(64) <= 255 {
-            SampleType::Uint8
-        } else {
-            SampleType::Uint16
-        }),
+        Selection::Iqr if !geotiff => Some(SampleType::Float32),
+        s if s.is_dispersion() => Some(SampleType::Float64),
+        // MosaicJSON and catalog folds are limited to 64 scenes.
+        Selection::Count => Some(SampleType::Uint8),
         _ => None,
     }
 }
@@ -379,7 +366,10 @@ where
         return data;
     };
     if let ArrayAsked::Typed(_, _, _, mask, _, _, pq) = &asked
-        && let Some(kind) = mosaic_selection_override_type(selection, urls.len(), &data)
+        && let Some(kind) = mosaic_selection_dtype(
+            selection,
+            data.starts_with(b"II*\0") || data.starts_with(b"II+\0"),
+        )
     {
         return array_in_its_type(data, Some(kind), *mask, geotiff_opts(pq));
     }
