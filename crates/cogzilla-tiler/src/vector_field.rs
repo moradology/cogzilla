@@ -1,4 +1,5 @@
 //! Render vector products on a padded grid of U and V components.
+use crate::encode::encode_npy_f32_planes;
 use crate::style::paint::Paint;
 use crate::{
     ColormapName, CrsModel, GeoBox, GlyphStyle, GlyphVector, OutputFormat, Selected, SpeedUnits,
@@ -111,15 +112,17 @@ pub fn finish_vector_field(
     }
     if alg == VectorAlgorithm::WindPng {
         if fmt == OutputFormat::Npy {
-            let mask = mask_plane(
-                u.iter()
-                    .zip(v.iter())
-                    .map(|(a, b)| a.is_finite() && b.is_finite()),
-            );
-            return Ok((
-                crate::encode::encode_npy_f32_planes(&[u, v, &mask], w, h),
-                "application/x-binary",
-            ));
+            let bytes = if return_mask {
+                let mask = mask_plane(
+                    u.iter()
+                        .zip(v.iter())
+                        .map(|(a, b)| a.is_finite() && b.is_finite()),
+                );
+                encode_npy_f32_planes(&[u, v, &mask], w, h)
+            } else {
+                encode_npy_f32_planes(&[u, v], w, h)
+            };
+            return Ok((bytes, "application/x-binary"));
         }
         let (d0, d1) = crate::DEFAULT_WIND_PNG_RANGE;
         let r = |i: usize| {
@@ -133,7 +136,8 @@ pub fn finish_vector_field(
         if fmt == OutputFormat::RawRgba {
             return Ok((rgba.into(), "application/octet-stream"));
         }
-        let png = crate::encode::encode_rgba_output_colour(w, h, &rgba, OutputFormat::Png, true);
+        let png =
+            crate::encode::encode_rgba_output_colour(w, h, &rgba, OutputFormat::Png, return_mask);
         return Ok((png, "image/png"));
     }
 
@@ -153,11 +157,13 @@ pub fn finish_vector_field(
         scalar.extend_from_slice(&row[halo..halo + ow]);
     }
     if fmt == OutputFormat::Npy {
-        let mask = mask_plane(scalar.iter().map(|s| s.is_finite()));
-        return Ok((
-            crate::encode::encode_npy_f32_planes(&[&scalar, &mask], ow, oh),
-            "application/x-binary",
-        ));
+        let bytes = if return_mask {
+            let mask = mask_plane(scalar.iter().map(|s| s.is_finite()));
+            encode_npy_f32_planes(&[&scalar, &mask], ow, oh)
+        } else {
+            encode_npy_f32_planes(&[&scalar], ow, oh)
+        };
+        return Ok((bytes, "application/x-binary"));
     }
     let (min, max) = rescale.first().copied().unwrap_or(match alg {
         VectorAlgorithm::ShearStrain => (0.0, 2e-4),
@@ -324,6 +330,49 @@ fn unit(s: f64, c: f64) -> (f64, f64) {
 mod tests {
     use super::*;
     use crate::Affine2D;
+
+    #[test]
+    fn wind_npy_omits_only_the_optional_validity_plane() {
+        let affine = Affine2D {
+            a: 1.,
+            b: 0.,
+            c: 0.,
+            d: 0.,
+            e: -1.,
+            f: 1.,
+        };
+        let grid = GeoBox::new(CrsModel::WGS84, affine, 2, 1).unwrap();
+        let opts = VectorFieldOpts::new(
+            VectorAlgorithm::WindPng,
+            UvFrame::Earth,
+            None,
+            None,
+            None,
+            None,
+        );
+        for masked in [false, true] {
+            let (bytes, _) = finish_vector_field(
+                &mut [1., 2.],
+                &mut [3., f32::NAN],
+                &grid,
+                0,
+                &grid.crs,
+                &[],
+                ColormapName::Grayscale,
+                masked,
+                &opts,
+                OutputFormat::Npy,
+            )
+            .unwrap();
+            let mut expected = vec![1., 2., 3., f32::NAN];
+            if masked {
+                expected.extend([255., 0.]);
+            }
+            let mut npy = cogzilla_kernel::encode_npy_header("<f4", &[expected.len() / 2, 1, 2]);
+            npy.extend(expected.into_iter().flat_map(f32::to_le_bytes));
+            assert_eq!(bytes, npy);
+        }
+    }
 
     #[test]
     fn lattice_index_advances_by_whole_pixels_across_the_origin() {

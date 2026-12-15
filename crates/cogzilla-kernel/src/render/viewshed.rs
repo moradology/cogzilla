@@ -22,9 +22,9 @@ pub struct ViewshedParams {
     /// Height above the ground of the target seen at every cell.
     pub target_height_m: f32,
     /// Cells whose centre lies farther than this ground distance are nodata.
-    pub max_distance_m: f32,
+    pub max_distance_m: f64,
     /// Ground size of one (square) cell.
-    pub cell_size_m: f32,
+    pub cell_size_m: f64,
     /// Earth radius for the curvature drop, e.g. `Ellipsoid::WGS84.gaussian_radius(lat)`.
     pub earth_radius_m: f64,
     /// Atmospheric refraction coefficient (`0.13` is the usual default; `1.0` disables curvature).
@@ -167,15 +167,18 @@ fn run_viewshed(
             .ok_or(ViewshedError::ObserverNodata)?,
     };
     let eye = f64::from(ground) + f64::from(p.observer_height_m);
-    let cell = f64::from(p.cell_size_m);
-    let max_d = f64::from(p.max_distance_m);
+    let cell = p.cell_size_m;
+    let max_d = p.max_distance_m;
     let curv = (1.0 - p.refraction_k) / (2.0 * p.earth_radius_m);
     let slope = |z: f64, s: f64| (z - s * s * curv - eye) / s;
 
     let mut out: Vec<u8> = (0..width * height)
         .map(|i| {
             let (dx, dy) = ((i % width) as f64 - ox, (i / width) as f64 - oy);
-            if !dem[i].is_finite() || dx.hypot(dy) * cell > max_d {
+            // Compare in cell-size units. Multiplying a rounded cell size back by
+            // the pixel radius can overshoot even in f64 (e.g. 1000 / 7.5 * 7.5).
+            let distance_px = dx.hypot(dy);
+            if !dem[i].is_finite() || (distance_px > 0.0 && cell > max_d / distance_px) {
                 VIEWSHED_NODATA
             } else {
                 VIEWSHED_OCCLUDED
