@@ -402,6 +402,34 @@ impl SampleType {
         }
     }
 
+    /// Rust variant name (`"Uint8"`, `"Float32"`, `"CFloat64"`, …), identical to the derived
+    /// `Debug` output but independent of it, so public fields built from it survive
+    /// `-Z fmt-debug=none` builds.
+    #[inline(always)]
+    pub const fn variant_name(self) -> &'static str {
+        match self {
+            Self::Bool => "Bool",
+            Self::Uint1 => "Uint1",
+            Self::Uint4 => "Uint4",
+            Self::Uint8 => "Uint8",
+            Self::Int8 => "Int8",
+            Self::Uint12 => "Uint12",
+            Self::Uint16 => "Uint16",
+            Self::Int16 => "Int16",
+            Self::Uint32 => "Uint32",
+            Self::Int32 => "Int32",
+            Self::Uint64 => "Uint64",
+            Self::Int64 => "Int64",
+            Self::Float16 => "Float16",
+            Self::Float32 => "Float32",
+            Self::Float64 => "Float64",
+            Self::CInt16 => "CInt16",
+            Self::CInt32 => "CInt32",
+            Self::CFloat32 => "CFloat32",
+            Self::CFloat64 => "CFloat64",
+        }
+    }
+
     /// Canonical NumPy/Zarr/GDAL dtype name (`"uint16"`, `"float32"`, `"bool"`, `"float16"`, …).
     /// Sub-byte / packed TIFF types (`Uint1`, `Uint4`, `Uint12`) report their unpacked GDAL / TiTiler dtype.
     #[inline(always)]

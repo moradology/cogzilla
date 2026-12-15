@@ -34,6 +34,8 @@ fn sample_type_facts_are_consistent() {
             assert_eq!(parsed, st);
         }
         assert!(matches!(st.npy_descr().len(), 3 | 4));
+        assert!(!st.variant_name().is_empty());
+        assert_eq!(st.variant_name(), format!("{st:?}"));
     }
     assert_eq!(SampleType::Uint1.reported_range(), Some((0.0, 255.0)));
     assert_eq!(SampleType::Uint1.storable_range(), Some((0.0, 1.0)));

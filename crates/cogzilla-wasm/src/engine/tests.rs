@@ -822,15 +822,23 @@ fn zarr_unscale_transforms_default_rescale_including_negative_scale() {
 }
 
 fn remote_cog_fixture(size: u32, value: u8) -> Bytes {
+    remote_cog_fixture_typed(size, value, cogzilla_tiler::geotiff::GeoTiffSample::U8)
+}
+
+fn remote_cog_fixture_typed(
+    size: u32,
+    value: u8,
+    sample: cogzilla_tiler::geotiff::GeoTiffSample,
+) -> Bytes {
     use cogzilla_tiler::geotiff::{
-        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
+        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSpec, GeoTiffWriteOptions,
         write_geotiff_with_options,
     };
     let spec = GeoTiffSpec {
         width: size,
         height: size,
         bands: 1,
-        sample: GeoTiffSample::U8,
+        sample,
         sample_format_tag: true,
         layout: GeoTiffLayout::Chunky,
         photometric: GeoTiffPhotometric::MinIsBlack,
@@ -846,8 +854,29 @@ fn remote_cog_fixture(size: u32, value: u8) -> Bytes {
         ..Default::default()
     };
     write_geotiff_with_options(&spec, options, |pixels| {
-        pixels.resize((size * size) as usize, value);
+        pixels.resize((size * size) as usize * sample.byte_width(), value);
     })
+}
+
+#[tokio::test]
+async fn open_cog_reports_dtype_variant_name() {
+    use cogzilla_tiler::geotiff::GeoTiffSample;
+    let store = WasmByteStore::new();
+    let engine = WasmEngine::new(store.clone());
+    for (sample, dtype) in [
+        (GeoTiffSample::U8, "Uint8"),
+        (GeoTiffSample::I8, "Int8"),
+        (GeoTiffSample::U16, "Uint16"),
+        (GeoTiffSample::I16, "Int16"),
+        (GeoTiffSample::U32, "Uint32"),
+        (GeoTiffSample::I32, "Int32"),
+        (GeoTiffSample::F32, "Float32"),
+        (GeoTiffSample::F64, "Float64"),
+    ] {
+        let url = format!("https://example.test/{dtype}.tif");
+        store.insert_remote(&url, remote_cog_fixture_typed(256, 0, sample));
+        assert_eq!(engine.open_cog(&url).await.unwrap().dtype, dtype);
+    }
 }
 
 #[tokio::test]

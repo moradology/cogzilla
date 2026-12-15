@@ -428,7 +428,8 @@ fn bytes_to_raster_planes(
             | SampleType::Float64
     ) {
         return Err(WasmError::unsupported(format!(
-            "unsupported GeoTIFF encode dtype {sample_type:?}"
+            "unsupported GeoTIFF encode dtype {}",
+            sample_type.variant_name()
         )));
     }
     RasterPlanes::from_le_bytes(raw, sample_type, expected_samples).map_err(|e| match e {
