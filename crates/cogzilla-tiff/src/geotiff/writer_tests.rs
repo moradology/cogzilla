@@ -18,10 +18,12 @@ fn f32_overview_negative_zeros_average_to_positive_zero() {
         Downsample2xParams {
             src_w: 2,
             src_h: 2,
-            plan: &TiffValidityPlan::declared(
-                &planar(GeoTiffSample::F32, 1, GeoTiffPhotometric::MinIsBlack, &[]),
-                false,
-            ),
+            plan: &TiffValidityPlan::declared(&planar(
+                GeoTiffSample::F32,
+                1,
+                GeoTiffPhotometric::MinIsBlack,
+                &[],
+            )),
         },
     );
     assert_eq!(raw, 0.0f32.to_le_bytes());
