@@ -1222,15 +1222,25 @@ where
     }
 }
 
+// Other Unicode marks include kana voicing marks and Indic vowel signs.
+fn is_combining_diacritic(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F
+    )
+}
+
 /// Strip diacritical marks while preserving letter case (for OGC CQL2 `ACCENTI`).
 fn fold_accents(s: &str) -> String {
-    use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+    use unicode_normalization::UnicodeNormalization;
 
     if s.is_ascii() {
         return s.to_string();
     }
     s.nfd()
-        .filter(|&c| !is_combining_mark(c))
+        .filter(|&c| !is_combining_diacritic(c))
+        // Restore syllables such as Hangul so LIKE treats each as one character.
+        .nfc()
         // Preserve existing folds for letters without a canonical decomposition.
         .map(|c| match c {
             'Ø' => 'O',

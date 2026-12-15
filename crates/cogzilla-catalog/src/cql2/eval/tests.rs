@@ -1557,6 +1557,7 @@ fn accenti_canonical_equivalence() {
         ("ḃ", "b"),
         ("b\u{307}", "b"),
         ("ệ", "e"),
+        ("ớ", "o"),
         ("e\u{323}\u{302}", "e"),
         ("ÉČǧΆЁ", "ECgΑЕ"),
         ("ØđŁı", "OdLi"),
@@ -1576,4 +1577,27 @@ fn accenti_canonical_equivalence() {
         let nfd = s.nfd().collect::<String>();
         assert_eq!(fold_accents(&s), fold_accents(&nfd), "U+{:04X}", c as u32);
     }
+}
+
+#[test]
+fn accenti_preserves_hangul_syllables() {
+    for expr in [
+        "ACCENTI('서울') = '서울'",
+        "ACCENTI('서울') LIKE '서_'",
+        "ACCENTI('\u{1109}\u{1165}\u{110b}\u{116e}\u{11af}') = ACCENTI('서울')",
+    ] {
+        assert!(
+            Cql2Filter::parse(expr, None).unwrap().eval_row(&|_| None),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn accenti_preserves_kana_dakuten() {
+    assert!(
+        Cql2Filter::parse("ACCENTI('が') = 'が'", None)
+            .unwrap()
+            .eval_row(&|_| None)
+    );
 }
