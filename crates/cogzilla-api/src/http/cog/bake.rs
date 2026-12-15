@@ -113,6 +113,7 @@ pub async fn bake_cog_pmtiles(
         max_zoom: req.max_zoom,
         format,
         return_mask: pq.return_mask,
+        force_colour: pq.colormap_2d.is_some(),
         concurrency: req.concurrency,
         metadata,
     };

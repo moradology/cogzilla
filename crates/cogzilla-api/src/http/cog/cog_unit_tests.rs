@@ -1151,6 +1151,9 @@ async fn bake_matches_live(
         assert!(baked == live.as_ref(), "{uri}");
         return vec![];
     }
+    if query.contains("colormap_2d=") {
+        assert!(baked == live.as_ref(), "{uri}");
+    }
     let (_, _, rgba) = cogzilla_codec::decode_png_rgba(baked).unwrap();
     assert!(
         rgba == cogzilla_codec::decode_png_rgba(&live).unwrap().2,
@@ -1178,6 +1181,34 @@ async fn bake_return_mask_matches_live_nodata() {
 }
 
 #[tokio::test]
+async fn colormap_2d_rejects_scientific_jxl() {
+    let tif = TempTestFile::write_geotiff(
+        "bivariate_jxl",
+        4326,
+        [-90., -45., 90., 45.],
+        2,
+        SampleType::Uint16,
+        &[1000., 2000.],
+        1,
+        1,
+    );
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    for route in [
+        "tiles/WebMercatorQuad/0/0/0.jxl",
+        "preview/4x2.jxl",
+        "bbox/-90,-45,90,45/4x2.jxl",
+    ] {
+        let uri = format!("/cog/{route}?url={}&colormap_2d=blue_orange", tif.url());
+        let (status, _, body) = send_req(&engine, Method::GET, &uri, b"", &[]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        assert!(
+            String::from_utf8_lossy(&body).contains("colormap_2d"),
+            "{uri}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn bake_colormap_2d_matches_live_and_rectangular_outputs() {
     let tif = TempTestFile::write_geotiff(
         "bake2d",
@@ -1191,6 +1222,13 @@ async fn bake_colormap_2d_matches_live_and_rectangular_outputs() {
     );
     let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
     let base = "colormap_2d=blue_orange";
+    // Both channels at the lower bound paint neutral grey. A greyscale encoder
+    // would preserve the decoded pixels but change the encoded tile.
+    let neutral = format!("{base}&rescale=10,255&rescale=20,255");
+    let rgba = bake_matches_live(&engine, &tif, &neutral, "png").await;
+    assert!(rgba.as_chunks::<4>().0.contains(&[232, 232, 232, 255]));
+    bake_matches_live(&engine, &tif, &neutral, "jpg").await;
+
     for selection in ["", "&bidx=1&bidx=2", "&expression=b1%3Bb2"] {
         for ranges in ["", "&rescale=0,255", "&rescale=0,10&rescale=0,20"] {
             let expected = if ranges.ends_with(",20") {

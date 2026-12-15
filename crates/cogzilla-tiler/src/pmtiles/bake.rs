@@ -36,6 +36,8 @@ pub struct BakeOptions {
     pub format: OutputFormat,
     /// Preserve alpha and omit fully transparent tiles.
     pub return_mask: bool,
+    /// Keep colour channels even when every pixel in a styled tile is neutral.
+    pub force_colour: bool,
     /// Maximum tiles rendered concurrently (`0` is treated as `1`).
     pub concurrency: usize,
     /// Extra JSON metadata (e.g. `"encoding": "terrarium"`); `format`, `minzoom`, `maxzoom`,
@@ -283,6 +285,7 @@ where
 
     let format = opts.format;
     let return_mask = opts.return_mask;
+    let force_colour = opts.force_colour;
     let mut tiles_rendered = 0u64;
     let mut encoded = stream::iter(bake_tiles(opts.bounds, opts.min_zoom, opts.max_zoom))
         .map(|(id, tile)| {
@@ -291,10 +294,12 @@ where
                 let Some(rgba) = rendered.await? else {
                     return Ok((id, None));
                 };
-                tokio::task::spawn_blocking(move || encode_non_empty(&rgba, format, return_mask))
-                    .await
-                    .map_err(|e| TilerError::Upstream(format!("tile encode task failed: {e}")))?
-                    .map(|bytes| (id, bytes))
+                tokio::task::spawn_blocking(move || {
+                    encode_non_empty(&rgba, format, return_mask, force_colour)
+                })
+                .await
+                .map_err(|e| TilerError::Upstream(format!("tile encode task failed: {e}")))?
+                .map(|bytes| (id, bytes))
             }
         })
         .buffered(opts.concurrency.max(1));
@@ -329,6 +334,7 @@ fn encode_non_empty(
     rgba: &[u8],
     format: OutputFormat,
     return_mask: bool,
+    force_colour: bool,
 ) -> Result<Option<Vec<u8>>, TilerError> {
     let side = ((rgba.len() / 4) as f64).sqrt() as usize;
     if side == 0 || side * side * 4 != rgba.len() {
@@ -340,7 +346,12 @@ fn encode_non_empty(
     if return_mask && rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
         return Ok(None);
     }
-    let bytes = crate::encode::encode_rgba_output(side, side, rgba, format, return_mask);
+    let encode = if force_colour {
+        crate::encode::encode_rgba_output_colour
+    } else {
+        crate::encode::encode_rgba_output
+    };
+    let bytes = encode(side, side, rgba, format, return_mask);
     if bytes.is_empty() {
         return Err(TilerError::NotImplemented(format!(
             "{} encoding is not compiled into this build",

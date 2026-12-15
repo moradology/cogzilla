@@ -265,7 +265,7 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
     let bq = &q.style;
     let changes_layout = q.pixel_selection.by_last_band() || q.pixel_selection == Selection::Count;
     let style = if q.colormap_2d.is_some() {
-        build_bivariate_style(bq, default_bands, sample_type, format, content_type)?
+        build_bivariate_style(bq, default_bands, sample_type)?
     } else if changes_layout {
         crate::style::resolve::build_selection_read_style(
             bq,
@@ -344,6 +344,9 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         sample_type,
         false,
     );
+    if q.colormap_2d.is_some() {
+        validate_bivariate_output(format, content_type)?;
+    }
     let numeric = matches!(
         format,
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
@@ -418,15 +421,11 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
     ))
 }
 
-/// The two-channel style a `colormap_2d` request reads: two `bidx` bands, two `;`-separated
-/// expressions, or both bands of a 2-band source when neither is given.
-pub fn build_bivariate_style(
-    inputs: &StyleInputs<'_>,
-    default_bands: u16,
-    sample_type: SampleType,
+/// Check the resolved format because scientific JXL stages numeric samples.
+pub fn validate_bivariate_output(
     format: OutputFormat,
     content_type: &str,
-) -> Result<RenderStyle, TilerError> {
+) -> Result<(), TilerError> {
     if content_type == GEOTIFF_CONTENT_TYPE
         || matches!(
             format,
@@ -437,6 +436,16 @@ pub fn build_bivariate_style(
             "colormap_2d requires .png, .webp, or .jpg output".into(),
         ));
     }
+    Ok(())
+}
+
+/// The two-channel style a `colormap_2d` request reads: two `bidx` bands, two `;`-separated
+/// expressions, or both bands of a 2-band source when neither is given.
+pub fn build_bivariate_style(
+    inputs: &StyleInputs<'_>,
+    default_bands: u16,
+    sample_type: SampleType,
+) -> Result<RenderStyle, TilerError> {
     if let Ok(ranges) = &inputs.rescale_vals
         && ranges.len() > 2
     {

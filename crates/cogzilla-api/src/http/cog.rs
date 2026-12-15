@@ -222,8 +222,6 @@ async fn prepare_cog_render(
             &crate::http::band_request::to_style_inputs(pq),
             db,
             st,
-            raw_fmt,
-            ct,
         )?
     } else {
         build_resolved_style_for_output(
@@ -253,6 +251,9 @@ async fn prepare_cog_render(
             single_source: true,
         },
     )?;
+    if pq.colormap_2d.is_some() {
+        cogzilla_tiler::plan::tile::validate_bivariate_output(render.fmt, render.ct)?;
+    }
     Ok(PreparedCogRender {
         cogs,
         render,
