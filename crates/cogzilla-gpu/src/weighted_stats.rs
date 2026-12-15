@@ -147,7 +147,7 @@ struct WeightedResolved {
     set_eps: f32,
     valid_px: u32,
     masked_px: u32,
-    _pad0: u32,
+    moment_scale: f32,
 }
 
 /// Complete coverage-weighted / area-weighted zonal statistics computed on the GPU.
@@ -897,8 +897,9 @@ fn decode_weighted_readback(
         (s + f64::from(x), q + f64::from(y))
     });
     let offset = first / w_total;
-    let mean = f64::from(resolved.mean) + offset;
-    let std = (second / w_total - offset * offset).max(0.0).sqrt();
+    let scale = f64::from(resolved.moment_scale.max(1.0));
+    let mean = f64::from(resolved.mean) + offset * scale;
+    let std = (second / w_total - offset * offset).max(0.0).sqrt() * scale;
 
     let mut groups: Vec<_> = (0..CDF_BINS)
         .filter_map(|i| {

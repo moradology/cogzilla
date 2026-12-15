@@ -75,7 +75,7 @@ fn fuzz_cases() -> usize {
         .max(6)
 }
 
-fn make_f32_band(w: u32, h: u32, vals: &[f32]) -> DecodedBand {
+pub(super) fn make_f32_band(w: u32, h: u32, vals: &[f32]) -> DecodedBand {
     let mut slab = AlignedF32Slab::new_uninit((w * h) as usize);
     slab.as_mut_slice().copy_from_slice(vals);
     let mut min = f32::INFINITY;
@@ -194,7 +194,7 @@ fn sep_coords(
     (u, v)
 }
 
-fn decode_f32_le(bytes: &[u8]) -> Vec<f32> {
+pub(super) fn decode_f32_le(bytes: &[u8]) -> Vec<f32> {
     bytes
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))

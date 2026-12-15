@@ -727,14 +727,16 @@ fn precision_request(
 fn precision_weighted_variance() {
     let mut gpu = crate::context::test_gpu_context("precision_weighted_variance")
         .map(|ctx| GpuWeightedStatsReducer::new(&ctx));
-    for (lo, weights, copies) in [
-        (16_777_216.0f32, [1.0, 1.0], 1),
-        (10_000_001.0, [1.0, 1.0], 1),
-        (16_777_216.0, [0.25, 0.75], 1),
-        (16_777_216.0, [1.0, 1.0], 4097),
-        (16_777_216.0, [0.75, 0.25], 4097),
+    for (lo, step, weights, copies) in [
+        (8_388_608., 1., [1., 1.], 1),
+        (0., 2f32.powi(65), [1., 1.], 1),
+        (16_777_216.0f32, 2., [1.0, 1.0], 1),
+        (10_000_001.0, 2., [1.0, 1.0], 1),
+        (16_777_216.0, 2., [0.25, 0.75], 1),
+        (16_777_216.0, 2., [1.0, 1.0], 4097),
+        (16_777_216.0, 2., [0.75, 0.25], 4097),
     ] {
-        let values = [lo, lo + 2.0].repeat(copies);
+        let values = [lo, lo + step].repeat(copies);
         let covs = weights.repeat(copies);
         let total = covs.iter().map(|&w| f64::from(w)).sum::<f64>();
         let mean = values
@@ -751,7 +753,11 @@ fn precision_weighted_variance() {
             / total;
         // Exercise the real packed decoder even without an adapter. Use
         // the nearest f32 anchor and one pair of moments per workgroup.
+        // Mirror moment_scale for these nonnegative finite inputs.
+        let exponent = ((lo + step).to_bits() >> 23) as i32 - 127;
+        let scale = 2f32.powi((exponent - 24).max(0));
         let res = WeightedResolved {
+            moment_scale: scale,
             mean: mean as f32,
             w_total: total as f32,
             valid_px: values.len() as u32,
@@ -762,7 +768,7 @@ fn precision_weighted_variance() {
             let mut first = 0.0f32;
             let mut second = 0.0f32;
             for (&v, &w) in vs.iter().zip(ws) {
-                let d = v - res.mean;
+                let d = (v - res.mean) / scale;
                 first += w * d;
                 second += w * d * d;
             }

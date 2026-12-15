@@ -216,7 +216,11 @@ fn eval_dem_from_shared(lx: u32, ly: u32) -> f32 {
         if (abs(dz_dx) < 1e-12 && abs(dz_dy) < 1e-12) {
             return nan_f32();
         }
-        var bearing = atan2(-dz_dx, dz_dy) * RAD_TO_DEG;
+        // Keep cardinal directions exact even if a fast-math compiler
+        // elides signed-zero normalization before atan2.
+        if (dz_dy == 0.0) { return select(90.0, 270.0, dz_dx > 0.0); }
+        if (dz_dx == 0.0) { return select(0.0, 180.0, dz_dy < 0.0); }
+        var bearing = atan2((-dz_dx) + 0.0, dz_dy + 0.0) * RAD_TO_DEG;
         if (bearing < 0.0) {
             bearing += 360.0;
         }

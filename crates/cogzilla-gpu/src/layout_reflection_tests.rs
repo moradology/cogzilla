@@ -334,7 +334,7 @@ macro_rules! private_layout_tests {
             } => WEIGHTED_STATS_WGSL(0, 4);
             layout_weighted_resolved: WeightedResolved {
                 min_val, max_val, w_total, w_sum, mean, c_total, c_sum, area_valid, p_inv_span,
-                h_min, h_max, h_inv_span, set_eps, valid_px, masked_px, _pad0,
+                h_min, h_max, h_inv_span, set_eps, valid_px, masked_px, moment_scale,
             } => WEIGHTED_STATS_WGSL(0, 5);
         }
     };
@@ -403,6 +403,51 @@ fn all_composed_wgsl_shaders_pass_naga_validator() {
         ),
     ];
     for (name, source) in shaders {
-        let _ = parse_shader(name, source);
+        let _module = parse_shader(name, source);
+        #[cfg(target_os = "macos")]
+        check_metal_translation(&_module);
+    }
+}
+
+// Exercise Naga's Metal backend even when the runner has no visible device.
+// Assign a distinct buffer slot to each binding and require every entry point.
+#[cfg(target_os = "macos")]
+fn check_metal_translation(module: &naga::Module) {
+    use naga::back::msl;
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::default(),
+    )
+    .validate(module)
+    .unwrap();
+    let mut bindings = msl::EntryPointResources {
+        sizes_buffer: Some(30),
+        ..Default::default()
+    };
+    for (_, global) in module.global_variables.iter() {
+        if let Some(binding) = &global.binding {
+            let slot = bindings.resources.len() as u8;
+            bindings.resources.insert(
+                binding.clone(),
+                msl::BindTarget {
+                    buffer: Some(slot),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    let options = msl::Options {
+        lang_version: (2, 4),
+        fake_missing_bindings: false,
+        per_entry_point_map: module
+            .entry_points
+            .iter()
+            .map(|ep| (ep.name.clone(), bindings.clone()))
+            .collect(),
+        ..Default::default()
+    };
+    let (_, translation) = msl::write_string(module, &info, &options, &Default::default()).unwrap();
+    for name in translation.entry_point_names {
+        name.unwrap();
     }
 }

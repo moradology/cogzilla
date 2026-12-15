@@ -1,4 +1,5 @@
 mod advanced_parity;
+mod conformance;
 mod core;
 mod diff_fuzz;
 mod render_modes;

@@ -2,7 +2,9 @@
 
 mod bbox;
 mod dem_terrain;
+mod eligibility;
 mod expr_translate;
+use eligibility::*;
 mod init;
 mod mosaic;
 mod speckle_rgb;
@@ -210,10 +212,18 @@ pub enum GpuFallbackReason {
     QueueFull = 9,
     WorkerUnavailable = 10,
     Other = 11,
+    /// Narrowing a timestamp, coordinate, sample or constant loses required information.
+    PrecisionDomainExceeded,
+    /// An intermediate may overflow or flush to zero in shader arithmetic.
+    DynamicRangeRisk,
+    /// The resolved operation or its parameters lack an equivalent shader.
+    UnsupportedSpec,
+    /// No matching kernel or the requested footprint exceeds its tap budget.
+    UnsupportedResample,
 }
 
 impl GpuFallbackReason {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 16] = [
         Self::Unhealthy,
         Self::BelowSizeThreshold,
         Self::Unsupported,
@@ -226,6 +236,10 @@ impl GpuFallbackReason {
         Self::QueueFull,
         Self::WorkerUnavailable,
         Self::Other,
+        Self::PrecisionDomainExceeded,
+        Self::DynamicRangeRisk,
+        Self::UnsupportedSpec,
+        Self::UnsupportedResample,
     ];
 
     #[inline]
@@ -248,6 +262,10 @@ impl GpuFallbackReason {
             Self::QueueFull => "queue_full",
             Self::WorkerUnavailable => "worker_unavailable",
             Self::Other => "other",
+            Self::PrecisionDomainExceeded => "precision_domain_exceeded",
+            Self::DynamicRangeRisk => "dynamic_range_risk",
+            Self::UnsupportedSpec => "unsupported_spec",
+            Self::UnsupportedResample => "unsupported_resample",
         }
     }
 
@@ -278,7 +296,7 @@ impl GpuFallbackReason {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GpuFallbackSnapshot {
     pub policy_declines: [u64; 3],
-    pub fallbacks: [u64; 12],
+    pub fallbacks: [u64; GpuFallbackReason::ALL.len()],
 }
 
 /// Optional GPU acceleration backend owned by `TileEngine` when built with `--features gpu`.
@@ -296,7 +314,7 @@ pub struct GpuBackend {
     temporal: Arc<Mutex<GpuTemporalReducer>>,
     in_flight: AtomicUsize,
     policy_declines: [AtomicU64; 3],
-    fallbacks: [AtomicU64; 12],
+    fallbacks: [AtomicU64; GpuFallbackReason::ALL.len()],
 }
 
 impl std::fmt::Debug for GpuBackend {
@@ -711,224 +729,6 @@ struct InFlightGuard<'a>(&'a AtomicUsize);
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-fn map_resample(mode: ResampleMode) -> Option<GpuColormapMode> {
-    match mode {
-        ResampleMode::Nearest => Some(GpuColormapMode::Nearest),
-        ResampleMode::Bilinear => Some(GpuColormapMode::Bilinear),
-        ResampleMode::Cubic => Some(GpuColormapMode::Cubic),
-        ResampleMode::Lanczos => Some(GpuColormapMode::Lanczos3),
-        _ => None,
-    }
-}
-
-/// Maximum post-overview GDAL kernel scale eligible for widened GPU shading (up to 24 taps per
-/// axis for Lanczos3, fitting in the shader's precomputed 32-tap 1D horizontal weight buffer).
-/// Larger shrink ratios stay on the CPU path.
-const MAX_GPU_WIDEN_SCALE: f32 = cogzilla_gpu::MAX_GPU_WIDENED_SCALE;
-
-/// Maximum stacked multi-band count supported by GPU slabs and expression/speckle shaders.
-pub(super) const MAX_GPU_BANDS: usize = cogzilla_kernel::expr_vm::GPU_MAX_BANDS;
-/// Minimum and maximum aligned scene counts supported by `mosaic.wgsl`.
-pub(super) const MIN_GPU_MOSAIC_SCENES: usize = 2;
-pub(super) const MAX_GPU_MOSAIC_SCENES: usize = 32;
-
-/// Structured reason a request is ineligible for GPU offload before [`DispatchPolicy`] routing.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum GpuEligibilityError {
-    UnsupportedResample(ResampleMode),
-    ScaleExceedsCap {
-        scale_x: f32,
-        scale_y: f32,
-        max: f32,
-    },
-    KernelWidensFixedTap {
-        scale_x: f32,
-        scale_y: f32,
-    },
-    BandCountOutOfRange {
-        count: usize,
-        max: usize,
-    },
-    MosaicScenesOutOfRange {
-        count: usize,
-        min: usize,
-        max: usize,
-    },
-    UnsupportedColorFormula,
-    ExprFallback(GpuExprFallback),
-}
-
-/// Validated and translated inputs produced by [`GpuEligibility::check`].
-#[derive(Debug, Default)]
-pub(super) struct EligibleGpuInputs {
-    pub(super) mode: Option<GpuColormapMode>,
-    pub(super) formula: Option<cogzilla_gpu::GpuColorFormula>,
-    pub(super) instrs: Option<Vec<cogzilla_gpu::GpuInstr>>,
-}
-
-/// Declarative GPU eligibility gate unifying hard shader caps and translation preconditions:
-/// resample mode & widened (`<= 4.0`) vs fixed-tap scale caps, band count (`1..=8`), mosaic scene
-/// count (`2..=32`), [`ColorFormula`] LUT+saturation compatibility, and expression VM compilation.
-#[derive(Debug, Default)]
-pub(super) struct GpuEligibility<'a> {
-    pub(super) resample: Option<(ResampleMode, &'a BboxCoordSource<'a>, bool)>,
-    pub(super) bands: Option<usize>,
-    pub(super) color_formula: Option<&'a cogzilla_kernel::ColorFormula>,
-    pub(super) expr: Option<&'a crate::ExprProgram>,
-}
-
-impl<'a> GpuEligibility<'a> {
-    pub(super) fn check(self) -> Result<EligibleGpuInputs, GpuEligibilityError> {
-        let mut out = EligibleGpuInputs::default();
-
-        if let Some((mode, coords, widened)) = self.resample {
-            let gpu_mode =
-                map_resample(mode).ok_or(GpuEligibilityError::UnsupportedResample(mode))?;
-            if mode != ResampleMode::Nearest {
-                let (sx, sy) = coords.scale();
-                if widened {
-                    let eff = cogzilla_kernel::render::gdal_kernel_scale(sx)
-                        .max(cogzilla_kernel::render::gdal_kernel_scale(sy));
-                    if eff > MAX_GPU_WIDEN_SCALE {
-                        return Err(GpuEligibilityError::ScaleExceedsCap {
-                            scale_x: sx,
-                            scale_y: sy,
-                            max: MAX_GPU_WIDEN_SCALE,
-                        });
-                    }
-                } else if cogzilla_kernel::kernel_widens(mode, sx, sy) {
-                    return Err(GpuEligibilityError::KernelWidensFixedTap {
-                        scale_x: sx,
-                        scale_y: sy,
-                    });
-                }
-            }
-            out.mode = Some(gpu_mode);
-        }
-
-        if let Some(count) = self.bands
-            && (count == 0 || count > MAX_GPU_BANDS)
-        {
-            return Err(GpuEligibilityError::BandCountOutOfRange {
-                count,
-                max: MAX_GPU_BANDS,
-            });
-        }
-
-        if let Some(cf) = self.color_formula {
-            let sp = cf
-                .as_single_pass()
-                .ok_or(GpuEligibilityError::UnsupportedColorFormula)?;
-            let rgb_lut = sp
-                .luts
-                .map(|[r, g, b]| cogzilla_gpu::GpuColorFormula::pack_rgb_luts(r, g, b));
-            out.formula = Some(cogzilla_gpu::GpuColorFormula {
-                rgb_lut,
-                saturation: sp.saturation,
-            });
-        }
-
-        if let Some(prog) = self.expr {
-            let instrs =
-                GpuBackend::compile_expr_to_gpu(prog).map_err(GpuEligibilityError::ExprFallback)?;
-            out.instrs = Some(instrs);
-        }
-
-        Ok(out)
-    }
-
-    #[inline]
-    pub(super) fn resample_widened(
-        mode: ResampleMode,
-        coords: &'a BboxCoordSource<'a>,
-    ) -> Result<GpuColormapMode, GpuEligibilityError> {
-        Self {
-            resample: Some((mode, coords, true)),
-            ..Self::default()
-        }
-        .check()
-        .and_then(|ok| {
-            ok.mode
-                .ok_or(GpuEligibilityError::UnsupportedResample(mode))
-        })
-    }
-
-    #[inline]
-    pub(super) fn resample_fixed(
-        mode: ResampleMode,
-        coords: &'a BboxCoordSource<'a>,
-    ) -> Result<GpuColormapMode, GpuEligibilityError> {
-        Self {
-            resample: Some((mode, coords, false)),
-            ..Self::default()
-        }
-        .check()
-        .and_then(|ok| {
-            ok.mode
-                .ok_or(GpuEligibilityError::UnsupportedResample(mode))
-        })
-    }
-
-    #[inline]
-    pub(super) fn bands(count: usize) -> Result<(), GpuEligibilityError> {
-        Self {
-            bands: Some(count),
-            ..Self::default()
-        }
-        .check()
-        .map(|_| ())
-    }
-
-    #[inline]
-    pub(super) fn mosaic_scenes(count: usize) -> Result<(), GpuEligibilityError> {
-        if !(MIN_GPU_MOSAIC_SCENES..=MAX_GPU_MOSAIC_SCENES).contains(&count) {
-            return Err(GpuEligibilityError::MosaicScenesOutOfRange {
-                count,
-                min: MIN_GPU_MOSAIC_SCENES,
-                max: MAX_GPU_MOSAIC_SCENES,
-            });
-        }
-        Ok(())
-    }
-
-    #[inline]
-    pub(super) fn color_formula(
-        cf: Option<&'a cogzilla_kernel::ColorFormula>,
-    ) -> Result<cogzilla_gpu::GpuColorFormula, GpuEligibilityError> {
-        match cf {
-            None => Ok(cogzilla_gpu::GpuColorFormula {
-                rgb_lut: None,
-                saturation: None,
-            }),
-            Some(formula) => Self {
-                color_formula: Some(formula),
-                ..Self::default()
-            }
-            .check()
-            .and_then(|ok| {
-                ok.formula
-                    .ok_or(GpuEligibilityError::UnsupportedColorFormula)
-            }),
-        }
-    }
-
-    #[inline]
-    pub(super) fn expr(
-        prog: &'a crate::ExprProgram,
-    ) -> Result<Vec<cogzilla_gpu::GpuInstr>, GpuEligibilityError> {
-        Self {
-            expr: Some(prog),
-            ..Self::default()
-        }
-        .check()
-        .and_then(|ok| {
-            ok.instrs.ok_or(GpuEligibilityError::ExprFallback(
-                GpuExprFallback::EmptyProgram,
-            ))
-        })
     }
 }
 
@@ -1561,6 +1361,7 @@ impl GpuBackend {
             self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
         }
+        self.require(GpuEligibility::sources(std::slice::from_ref(src), gate.op))?;
         let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k.raw));
         let upload_bytes = Self::estimate_upload_bytes(&warm_slab, src) + gate.coord_upload_bytes;
         if !self.decide_at_load(
@@ -1594,6 +1395,7 @@ impl GpuBackend {
             self.record_fallback(GpuFallbackReason::Unsupported);
             return None;
         }
+        self.require(GpuEligibility::sources(srcs, gate.op))?;
         let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k.raw));
         let band_upload_bytes: usize = if warm_slab.is_some() {
             0
@@ -1633,7 +1435,7 @@ impl GpuBackend {
         prepared: PreparedGpuBboxJob,
         direct_npy_mask: Option<bool>,
     ) -> Option<CompletedGpuBboxJob> {
-        let (_active, _guard) = self.enter_in_flight();
+        let _ticket = self.admit()?;
         match prepared.post {
             PreparedGpuBboxPost::Rgba {
                 dst_w,

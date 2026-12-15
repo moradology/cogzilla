@@ -74,7 +74,35 @@ fn fmod_f32(x: f32, y: f32) -> f32 {
 }
 
 // Pilot shared expression op helpers invoked by generated switch cases from
-// `cogzilla_kernel::expr_ops::PILOT_WGSL_SWITCH_CASES`.
+// `cogzilla_kernel::expr_vm::wire::WGSL_SWITCH_CASES`.
+
+const LN2_F32: f32 = 0.6931471805599453;
+
+// At |x| >= 10 the omitted exp(-|x|) term is below f32 precision.
+// Subtract ln(2) inside exp() rather than multiplying `(0.5 * t) * t` so Metal
+// fast-math cannot reassociate into `0.5 * (t * t)` and overflow around |x|=89.
+fn half_exp_f32(a: f32) -> f32 {
+    return exp(a - LN2_F32);
+}
+
+fn eval_sinh_f32(x: f32) -> f32 {
+    if (is_nan_f32(x) || x == 0.0) { return x; }
+    if (abs(x) >= 10.0) { return sign(x) * half_exp_f32(abs(x)); }
+    return sinh(x);
+}
+
+fn eval_cosh_f32(x: f32) -> f32 {
+    if (is_nan_f32(x)) { return x; }
+    if (abs(x) >= 10.0) { return half_exp_f32(abs(x)); }
+    return cosh(x);
+}
+
+fn eval_tanh_f32(x: f32) -> f32 {
+    if (is_nan_f32(x) || x == 0.0) { return x; }
+    if (abs(x) >= 10.0) { return sign(x); }
+    return tanh(x);
+}
+
 fn eval_sqrt_f32(x: f32) -> f32 {
     return select(nan_f32(), sqrt(x), x >= 0.0);
 }

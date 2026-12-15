@@ -151,9 +151,16 @@ fn select_pixel_at(base_off: u32, px_idx: u32) -> f32 {
             return interp_sorted_quantile(&vals, count, params.quantile);
         }
         if (params.method == 8u) {
-            let p25 = interp_sorted_quantile(&vals, count, 0.25);
-            let p75 = interp_sorted_quantile(&vals, count, 0.75);
-            return max(p75 - p25, 0.0);
+            // Symmetric quartiles: interpolate the two widths instead
+            // of subtracting two independently rounded absolute values.
+            let last = count - 1u;
+            let i = last / 4u;
+            let j = min(i + 1u, last);
+            let frac = f32(last % 4u) * 0.25;
+            let scale = moment_scale(max(abs(vals[i]), abs(vals[last - i])));
+            let outer = vals[last - i] / scale - vals[i] / scale;
+            let inner = vals[last - j] / scale - vals[j] / scale;
+            return ((1.0 - frac) * outer + frac * inner) * scale;
         }
         // params.method == 9u (1-band Medoid): earliest original scene equal to a central order
         // statistic (exact tie-break without float-rounded median drift, #1684).
@@ -174,6 +181,12 @@ fn select_pixel_at(base_off: u32, px_idx: u32) -> f32 {
 
     if (params.method == 5u) {
         // Stdev (Welford's online algorithm for numerical stability in f32)
+        var peak = 0.0;
+        for (var s = 0u; s < n; s++) {
+            let v = scene_planes[base_off + s * params.plane_stride + px_idx];
+            if (is_finite_f32(v)) { peak = max(peak, abs(v)); }
+        }
+        let scale = moment_scale(peak);
         var anchor = 0.0;
         var mean = 0.0;
         var m2 = 0.0;
@@ -182,8 +195,8 @@ fn select_pixel_at(base_off: u32, px_idx: u32) -> f32 {
             let v = scene_planes[base_off + s * params.plane_stride + px_idx];
             if (is_nan_f32(v)) { continue; }
             if (!is_finite_f32(v)) { return nan_f32(); }
-            if (count == 0u) { anchor = v; }
-            let shifted = v - anchor;
+            if (count == 0u) { anchor = v / scale; }
+            let shifted = v / scale - anchor;
             count += 1u;
             let delta = shifted - mean;
             mean += delta / f32(count);
@@ -193,7 +206,7 @@ fn select_pixel_at(base_off: u32, px_idx: u32) -> f32 {
         if (count == 0u) {
             return nan_f32();
         }
-        return sqrt(max(m2 / f32(count), 0.0));
+        return sqrt(max(m2 / f32(count), 0.0)) * scale;
     }
 
     if (params.method == 6u) {

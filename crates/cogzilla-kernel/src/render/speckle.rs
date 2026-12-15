@@ -47,7 +47,9 @@ fn eval_speckle_pixel(z: f64, s: f64, q: f64, n: u32, mu0: f64, alg: SpeckleAlgo
                 mu + w * (z - mu)
             }
             SpeckleAlgorithm::GammaMap { .. } => {
-                let cmax2 = 2.0 * cu2;
+                // At the inclusive point-target boundary, rounding shifted
+                // moments can move ci2 just below 2/L. Resolve ties in f32 units.
+                let cmax2 = 2.0 * cu2 * (1.0 - 4.0 * f64::from(f32::EPSILON));
                 if ci2 <= cu2 {
                     mu
                 } else if ci2 >= cmax2 {
