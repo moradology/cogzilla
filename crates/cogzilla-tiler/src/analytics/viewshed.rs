@@ -144,8 +144,8 @@ pub async fn compute_cog_viewshed<S: CogBlockStore>(
         observer_row: (h as f32 - 1.0) / 2.0,
         observer_height_m: req.observer_height_m as f32,
         target_height_m: req.target_height_m as f32,
-        max_distance_m: req.radius_m as f32,
-        cell_size_m: cell as f32,
+        max_distance_m: req.radius_m,
+        cell_size_m: cell,
         earth_radius_m: Ellipsoid::WGS84.gaussian_radius(req.lat.to_radians()),
         refraction_k: req.refraction_k,
         observer_elevation_override: None,
@@ -338,6 +338,24 @@ mod tests {
         // 512x256 over a 5 km radius: the 256-px side spans the 10 km diameter.
         assert_eq!(viewshed_cell_size(5_000.0, 512, 256), 10_000.0 / 256.0);
         assert_eq!(viewshed_cell_size(5_000.0, 256, 512), 10_000.0 / 256.0);
+    }
+
+    #[test]
+    fn viewshed_boundary_survives_cell_size_rounding() {
+        let params = ViewshedParams {
+            observer_col: 7.0,
+            observer_row: 7.5,
+            observer_height_m: 1.7,
+            target_height_m: 0.0,
+            max_distance_m: 1000.0,
+            cell_size_m: viewshed_cell_size(1000.0, 15, 16),
+            earth_radius_m: 6_371_000.0,
+            refraction_k: 1.0,
+            observer_elevation_override: None,
+        };
+        let mask = compute_viewshed(&[100.0; 15 * 16], 15, 16, &params).unwrap();
+        assert_eq!(&mask[6..9], &[255, 1, 255]);
+        assert_eq!(&mask[231..234], &[255, 1, 255]);
     }
 
     #[test]

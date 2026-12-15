@@ -488,6 +488,44 @@ async fn cog_preview_bbox_map_feature_render_png_and_oob_tile_returns_404() {
     );
 }
 
+async fn viewshed_pixels(se: f64, width: usize, height: usize, radius: usize) -> Vec<u8> {
+    use cogzilla_tiff::geotiff::{
+        GeoTiffGridSpec, write_geotiff_typed_f64_with_nodata_and_options,
+    };
+    let bytes = write_geotiff_typed_f64_with_nodata_and_options(
+        &[100., 100., 100., se],
+        1,
+        SampleType::Float32,
+        Some(-9999.),
+        GeoTiffGridSpec::uncompressed(2, 2, [-0.01, -0.01, 0.01, 0.01], 4326, false),
+    );
+    let tif = TempTestFile::write_bytes("viewshed", "tif", &bytes);
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let uri = format!(
+        "/cog/viewshed.npy?url={}&lon=0&lat=0&width={width}&height={height}&radius={radius}&refraction=1",
+        tif.url()
+    );
+    let (status, _, body) = send_req(&engine, Method::GET, &uri, b"", &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let header = cogzilla_raster::parse_npy_header(&body).unwrap();
+    assert_eq!(header.shape, [height, width]);
+    assert_eq!(header.descr, "|u1");
+    body[header.data_offset..].to_vec()
+}
+
+#[tokio::test]
+async fn cog_viewshed_includes_exact_radius() {
+    assert_eq!(
+        viewshed_pixels(100., 3, 4, 1000).await,
+        [255, 1, 255, 1, 1, 1, 1, 1, 1, 255, 1, 255]
+    );
+}
+
+#[tokio::test]
+async fn cog_viewshed_preserves_declared_nodata() {
+    assert_eq!(viewshed_pixels(f64::NAN, 2, 2, 1200).await, [1, 1, 1, 255]);
+}
+
 #[tokio::test]
 async fn cog_viewshed_route_encodes_and_validates() {
     let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
@@ -679,6 +717,27 @@ async fn vector_field_algorithms_render_uv_tiles() {
         )
     };
 
+    for (alg, planes) in [
+        ("divergence", 1),
+        ("vorticity", 1),
+        ("shear_strain", 1),
+        ("wind_png", 2),
+    ] {
+        let (_, masked) = ok(tile("npy", &format!("algorithm={alg}"))).await;
+        let (_, bare) = ok(tile("npy", &format!("algorithm={alg}&return_mask=false"))).await;
+        let full = cogzilla_raster::parse_npy_header(&masked).unwrap();
+        let data = cogzilla_raster::parse_npy_header(&bare).unwrap();
+        assert_eq!(full.shape, [planes + 1, 256, 256], "{alg}");
+        assert_eq!(data.shape, [planes, 256, 256], "{alg}");
+        assert_eq!(data.descr, "<f4");
+        let len = planes * 256 * 256 * 4;
+        assert_eq!(masked.len() - full.data_offset, len + 256 * 256 * 4);
+        assert!(
+            bare[data.data_offset..] == masked[full.data_offset..full.data_offset + len],
+            "{alg}"
+        );
+    }
+
     for alg in ["divergence", "vorticity", "shear_strain"] {
         let (ct, png) = ok(tile("png", &format!("algorithm={alg}&colormap_name=rdbu"))).await;
         assert_eq!(ct, "image/png");
@@ -696,6 +755,16 @@ async fn vector_field_algorithms_render_uv_tiles() {
         rgba.chunks_exact(4)
             .filter(|p| p[3] != 255)
             .all(|p| p == [0, 0, 0, 0])
+    );
+    let (_, rgb) = ok(tile("png", "algorithm=wind_png&return_mask=false")).await;
+    assert_eq!(rgb[25], 2); // PNG IHDR truecolour without alpha
+    assert!(
+        cogzilla_codec::decode_png_rgba(&rgb)
+            .unwrap()
+            .2
+            .as_chunks::<4>()
+            .0
+            .contains(&[153, 128, 0, 255])
     );
     let (_, npy) = ok(tile("npy", "algorithm=wind_png")).await;
     let hdr = String::from_utf8_lossy(&npy[..128]);

@@ -2,13 +2,13 @@ use super::*;
 
 const R: f64 = 6_371_000.0;
 
-fn params(col: f32, row: f32, eye: f32, cell: f32, k: f64) -> ViewshedParams {
+fn params(col: f32, row: f32, eye: f32, cell: f64, k: f64) -> ViewshedParams {
     ViewshedParams {
         observer_col: col,
         observer_row: row,
         observer_height_m: eye,
         target_height_m: 0.0,
-        max_distance_m: f32::INFINITY,
+        max_distance_m: f64::INFINITY,
         cell_size_m: cell,
         earth_radius_m: R,
         refraction_k: k,
@@ -18,11 +18,11 @@ fn params(col: f32, row: f32, eye: f32, cell: f32, k: f64) -> ViewshedParams {
 
 #[test]
 fn flat_earth_horizon_matches_curvature_formula() {
-    let (n, cell) = (121, 1000.0f32);
+    let (n, cell) = (121, 1000.0f64);
     let dem = vec![0.0f32; n * n];
     let c = (n / 2) as f32;
     let out = compute_viewshed(&dem, n, n, &params(c, c, 100.0, cell, 0.13)).unwrap();
-    let expected_px = (2.0 * R * 100.0 / 0.87).sqrt() / f64::from(cell);
+    let expected_px = (2.0 * R * 100.0 / 0.87).sqrt() / cell;
     let row = &out[(n / 2) * n..(n / 2 + 1) * n];
     let last_visible = (n / 2..n)
         .take_while(|&x| row[x] == VIEWSHED_VISIBLE)
@@ -66,7 +66,7 @@ fn brute_force(dem: &[f32], n: usize, p: &ViewshedParams, cx: usize, cy: usize) 
     let curv = (1.0 - p.refraction_k) / (2.0 * p.earth_radius_m);
     let (rx, ry) = (cx as f64 - ox, cy as f64 - oy);
     let len = rx.hypot(ry);
-    let cell = f64::from(p.cell_size_m);
+    let cell = p.cell_size_m;
     let slope = |z: f64, s: f64| (z - s * s * curv - eye) / s;
     let target = slope(
         f64::from(dem[cy * n + cx]) + f64::from(p.target_height_m),
@@ -230,4 +230,27 @@ fn exact_diagonal_ray_decides_cell_on_it() {
     )
     .unwrap();
     assert_eq!(owner[n + 1], (0.0, 0.0));
+}
+
+#[test]
+fn fractional_observer_preserves_missing_targets_including_rounded_cell() {
+    let mut p = params(0.5, 0.5, 1.7, 1200., 1.);
+    p.max_distance_m = 1200.;
+    for missing in 0..4 {
+        let mut dem = [100.; 4];
+        dem[missing] = f32::NAN;
+        let mut expected = [1; 4];
+        expected[missing] = 255;
+        assert_eq!(compute_viewshed(&dem, 2, 2, &p).unwrap(), expected);
+    }
+}
+
+#[test]
+fn fractional_cell_size_includes_exact_radius_only() {
+    let mut p = params(1., 1.5, 1.7, 2000. / 3., 1.);
+    p.max_distance_m = 1000.;
+    let render = |p: &ViewshedParams| compute_viewshed(&[100.; 12], 3, 4, p).unwrap();
+    assert_eq!(render(&p), [255, 1, 255, 1, 1, 1, 1, 1, 1, 255, 1, 255]);
+    p.max_distance_m = 999.99999;
+    assert_eq!(render(&p)[1], 255);
 }
