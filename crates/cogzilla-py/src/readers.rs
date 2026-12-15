@@ -115,7 +115,9 @@ pub(crate) fn resolve_bands_arg(
         (None, None) => Ok(None),
     }
     .and_then(|selection| {
-        if let Some(bands) = &selection {
+        if let Some(bands) = &selection
+            && !bands.is_empty()
+        {
             cogzilla_tiler::validate_bidx_selection(bands, usize::MAX)
                 .map_err(PyValueError::new_err)?;
         }

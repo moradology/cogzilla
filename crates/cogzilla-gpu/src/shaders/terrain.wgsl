@@ -582,11 +582,16 @@ fn eval_terrain_rgb_u32(elev: f32) -> u32 {
         // (-0.05 -> 99999) inputs.
         let et = trunc(elev);
         let base = (et + 10000.0) * 10.0;
-        // Exact rounding error for `10.0 * rem` via FMA so Metal fast-math cannot fold
-        // `r2 - ((r8 + r2) - r8)` to zero on decimal half-steps (-0.05f32 -> 99999).
+        // Exact rounding error for `10.0 * rem` on both FMA (Metal/CUDA/Vulkan) and non-FMA
+        // (Lavapipe) backends: `fma` is exact where hardware FMA exists; FastTwoSum `r8 + r2`
+        // is exact where `fma` degrades to `a * b + c` (returning 0.0).
         let rem = elev - et;
-        let r10 = 10.0 * rem;
-        let r10_err = fma(10.0, rem, -r10);
+        let r8 = 8.0 * rem;
+        let r2 = 2.0 * rem;
+        let r10 = r8 + r2;
+        let r10_err_fma = fma(10.0, rem, -r10);
+        let r10_err_fts = r2 - (r10 - r8);
+        let r10_err = select(r10_err_fts, r10_err_fma, r10_err_fma != 0.0);
         // The integer base is even. WGSL round selects the even neighbor at a tie.
         let lower = floor(r10);
         let frac = select(round(r10), lower + select(0.0, 1.0, r10_err > 0.0),
