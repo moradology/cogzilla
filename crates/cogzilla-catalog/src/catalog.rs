@@ -2370,48 +2370,48 @@ impl MosaicJsonCatalog {
         {
             return None;
         }
-        let qz = self.quadkey_zoom;
-        let n = (1u64 << qz) as f64;
-        let tile_span = WORLD_SPAN / n;
-        // Allow one micrometre for roundoff at shared Web Mercator tile edges.
-        // Cap the inset for tiny boxes and leave point queries unchanged.
-        let min_span = (max_x - min_x).min(max_y - min_y);
-        let eps = (min_span * 0.25).min(1e-6);
-        let max_idx = (1i64 << qz) - 1;
-        let x0 = if min_x == max_x && (ORIGIN_SHIFT - 1e-6..=ORIGIN_SHIFT + 1e-6).contains(&min_x) {
-            max_idx
-        } else {
-            (((min_x + eps) + ORIGIN_SHIFT) / tile_span).floor() as i64
+        let n = 1u32 << self.quadkey_zoom;
+        let tile_span = WORLD_SPAN / f64::from(n);
+        let axis_range = |min: f64, max: f64| {
+            // Adding the world offset can introduce a few ULPs at the scale of the grid.
+            let normalize = |v: f64| {
+                let t = (v + ORIGIN_SHIFT) / tile_span;
+                let edge = t.round();
+                if (t - edge).abs() <= 2.0 * f64::EPSILON * f64::from(n) {
+                    edge
+                } else {
+                    t
+                }
+            };
+            if min == max {
+                // Points belong to the tile starting here, except at the outer world edge.
+                if !(-ORIGIN_SHIFT..=ORIGIN_SHIFT).contains(&min) {
+                    return None;
+                }
+                let tile = (normalize(min).floor() as u32).min(n - 1);
+                return Some((tile, tile));
+            }
+            let mut start = normalize(min).floor();
+            let mut end = normalize(max).ceil();
+            if start == end {
+                // Both endpoints rounded to one edge. Recover the sides touched in
+                // meters, before adding the world offset loses the interval.
+                let edge = (start - f64::from(n) / 2.0) * tile_span;
+                if min < edge {
+                    start -= 1.0;
+                }
+                if max > edge {
+                    end += 1.0;
+                }
+            }
+            let start = start.max(0.0);
+            let end = end.min(f64::from(n));
+            (start < end).then(|| (start as u32, end as u32 - 1))
         };
-        let x1 = if min_x == max_x && (ORIGIN_SHIFT - 1e-6..=ORIGIN_SHIFT + 1e-6).contains(&min_x) {
-            max_idx
-        } else {
-            (((max_x - eps) + ORIGIN_SHIFT) / tile_span).floor() as i64
-        };
-        // WebMercator Y increases northwards while XYZ tile y increases southwards.
-        let y0 = if min_y == max_y && (-ORIGIN_SHIFT - 1e-6..=-ORIGIN_SHIFT + 1e-6).contains(&min_y)
-        {
-            max_idx
-        } else {
-            ((ORIGIN_SHIFT - (max_y - eps)) / tile_span).floor() as i64
-        };
-        let y1 = if min_y == max_y && (-ORIGIN_SHIFT - 1e-6..=-ORIGIN_SHIFT + 1e-6).contains(&min_y)
-        {
-            max_idx
-        } else {
-            ((ORIGIN_SHIFT - (min_y + eps)) / tile_span).floor() as i64
-        };
-        if x1 < 0 || x0 > max_idx || y1 < 0 || y0 > max_idx || x0 > x1 || y0 > y1 {
-            return None;
-        }
-        let cx0 = x0.clamp(0, max_idx) as u32;
-        let cx1 = x1.clamp(0, max_idx) as u32;
-        let cy0 = y0.clamp(0, max_idx) as u32;
-        let cy1 = y1.clamp(0, max_idx) as u32;
-        if cx0 > cx1 || cy0 > cy1 {
-            return None;
-        }
-        Some((cx0, cx1, cy0, cy1))
+        let (x0, x1) = axis_range(min_x, max_x)?;
+        // Web Mercator Y increases northwards while XYZ tile y increases southwards.
+        let (y0, y1) = axis_range(-max_y, -min_y)?;
+        Some((x0, x1, y0, y1))
     }
 
     fn query_uris_into<T>(
