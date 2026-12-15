@@ -85,7 +85,7 @@ fn european_laea_quad_covers_whole_grid_for_global_bboxes() {
     for bbox in [[-180.0, -90.0, 180.0, 90.0], [-179.9, -89.9, 179.9, 89.9]] {
         assert_eq!(covering(tms, bbox, 2), all, "{bbox:?}");
         let m = tms.matrix(2).unwrap();
-        assert_eq!(tms.tile_limits_for_wgs84_bounds(m, bbox), (0, 3, 0, 3));
+        assert_eq!(m.tile_limits_for_wgs84_bounds(bbox), (0, 3, 0, 3));
     }
     // Regional bboxes match morecantile where its corner sampling is exact.
     assert_eq!(

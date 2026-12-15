@@ -104,7 +104,7 @@ pub fn tms_tilejson_extent(
     if !has_meta_bounds {
         if tms_def.epsg == 4326 {
             bounds = [-180.0, -90.0, 180.0, 90.0];
-        } else if let Some(m0) = tms_def.matrices.first()
+        } else if let Some(m0) = tms_def.resolved_matrices().next()
             && let Ok(crs) = tms_def.crs_model()
         {
             let x0 = m0.origin_x;
@@ -437,7 +437,7 @@ pub fn parse_tms_tile_addr(
     if (x as u64) >= m.matrix_width || (y as u64) >= m.matrix_height {
         return Ok(None);
     }
-    Ok(Some((m, x, y)))
+    Ok(Some((m.definition(), x, y)))
 }
 
 /// Validation error for `pixel_selection` + `quality_expr` query parameters.

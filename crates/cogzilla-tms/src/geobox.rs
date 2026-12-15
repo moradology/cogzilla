@@ -174,7 +174,7 @@ impl GeoBox {
             y,
         })?;
         let (min_x, max_y, span_x, span_y) =
-            tms.tile_origin_span_for_matrix(m, x, y)
+            m.tile_origin_span(x, y)
                 .ok_or_else(|| TmsError::InvalidTileCoord {
                     tms: tms.id.to_string(),
                     z,

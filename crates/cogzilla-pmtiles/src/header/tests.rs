@@ -209,3 +209,26 @@ fn xyz_wgs84_bounds_handles_high_zoom_without_shift_overflow() {
     assert!(b64[2] < -179.999_999, "z=64 wrapped to z=0: {b64:?}");
     assert!(b64[1] > 85.0, "z=64 wrapped to z=0: {b64:?}");
 }
+
+#[test]
+fn pacific_bounds_preserve_both_halves_and_latitude() {
+    let h = PmTilesHeader {
+        min_lon_e7: 1_700_000_000,
+        max_lon_e7: -1_700_000_000,
+        min_lat_e7: -200_000_000,
+        max_lat_e7: -100_000_000,
+        ..global_header()
+    };
+    assert_eq!(h.wgs84_bounds(), [170., -20., -170., -10.]);
+    assert_eq!(h.center(), [180., -15., 0.]);
+    for lon in [-175., 175.] {
+        assert!(h.point_within_bounds(lon, -15.));
+    }
+    assert!(!h.point_within_bounds(0., -15.));
+    assert!(!h.point_within_bounds(175., 15.));
+    for x in [0, 15] {
+        assert!(h.tile_within_bounds(4, x, 8));
+    }
+    assert!(!h.tile_within_bounds(4, 8, 8));
+    assert!(!h.tile_within_bounds(4, 0, 7));
+}

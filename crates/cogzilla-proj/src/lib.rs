@@ -42,6 +42,11 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+pub use cogzilla_raster::{
+    AxisDirection, AxisTopology, LatitudeRange, LongitudeAxis, LongitudeSegments, Wgs84Extent,
+};
+mod geodetic;
+pub use geodetic::{EllipsoidTrigExt, GeodeticTrig, LatSinCos, LonSinCos};
 mod crs_bridge;
 pub(crate) mod plan;
 mod zoom;
@@ -102,7 +107,9 @@ pub use plan::{
     GRID_DIM, GridPlan, RpcPlanSpec, checked_src_bounds, fill_adaptive_grid, fill_cell,
     grid2d_has_seam_or_curvature, src_window_all_in_bounds,
 };
-pub use zoom::{CrsZoomExt, RpcZoomExt};
+pub use zoom::{
+    CrsZoomExt, LatDegreesPerPixel, LonDegreesPerPixel, MercatorResolution, RpcZoomExt,
+};
 
 /// Classify `pure-proj` errors with the workspace-wide [`cogzilla_rt::ErrorKind`].
 pub trait ProjErrorExt {

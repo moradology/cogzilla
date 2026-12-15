@@ -19,7 +19,7 @@ pub struct DirEntry {
     pub tile_id: u64,
     /// Relative byte offset (`leaf_dirs_offset` if `run_length == 0`, else `tile_data_offset`).
     pub offset: u64,
-    /// Stored byte length, which must be positive for both tiles and leaf pointers.
+    /// Stored bytes. A zero-length tile denotes a missing run. Leaf pointers must be nonempty.
     pub length: u64,
     /// `0` denotes a leaf directory pointer; `>= 1` denotes a run of identical tiles.
     pub run_length: u64,
@@ -34,9 +34,9 @@ fn check_entry_length(length: u64) -> Result<(), PmTilesError> {
     Ok(())
 }
 
-/// Shared PMTiles v3 directory invariants enforced symmetrically on both read and write.
-fn validate_directory_entries(entries: &[DirEntry]) -> Result<(), PmTilesError> {
-    if entries.is_empty() {
+/// Readers accept sparse tile runs and empty roots. Writers emit nonempty entries.
+fn validate_directory_entries(entries: &[DirEntry], writing: bool) -> Result<(), PmTilesError> {
+    if writing && entries.is_empty() {
         return Err(PmTilesError::InvalidDirectory(
             "directory must contain at least one entry".into(),
         ));
@@ -63,7 +63,9 @@ fn validate_directory_entries(entries: &[DirEntry]) -> Result<(), PmTilesError> 
             }
         }
         prev_id = Some(e.tile_id);
-        check_entry_length(e.length)?;
+        if writing || e.run_length == 0 {
+            check_entry_length(e.length)?;
+        }
         if e.offset.checked_add(e.length).is_none() {
             return Err(PmTilesError::InvalidDirectory(
                 "PMTiles directory entry offset + length overflow".into(),
@@ -196,14 +198,18 @@ pub fn parse_directory(
 
 /// Decode an already-decompressed PMTiles v3 directory buffer.
 pub fn parse_uncompressed_directory(raw: &[u8]) -> Result<Vec<DirEntry>, PmTilesError> {
+    decode_entries(raw, false)
+}
+
+fn decode_entries(raw: &[u8], allow_empty: bool) -> Result<Vec<DirEntry>, PmTilesError> {
     let mut pos = 0usize;
     let count_u64 = read_varint(raw, &mut pos)?;
     let count = usize::try_from(count_u64).map_err(|_| {
         PmTilesError::InvalidDirectory(format!("directory entry count {count_u64} overflows usize"))
     })?;
-    if count == 0 {
+    if count == 0 && (!allow_empty || pos != raw.len()) {
         return Err(PmTilesError::InvalidDirectory(
-            "directory must contain at least one entry".into(),
+            "unexpected empty directory".into(),
         ));
     }
     if count > MAX_DIR_ENTRIES {
@@ -239,7 +245,6 @@ pub fn parse_uncompressed_directory(raw: &[u8]) -> Result<Vec<DirEntry>, PmTiles
     }
     for e in &mut entries {
         e.length = read_varint(raw, &mut pos)?;
-        check_entry_length(e.length)?;
     }
     for i in 0..count {
         let tmp = read_varint(raw, &mut pos)?;
@@ -265,7 +270,7 @@ pub fn parse_uncompressed_directory(raw: &[u8]) -> Result<Vec<DirEntry>, PmTiles
         entries[i].offset = offset;
     }
 
-    validate_directory_entries(&entries)?;
+    validate_directory_entries(&entries, false)?;
     Ok(entries)
 }
 
@@ -280,7 +285,7 @@ pub fn encode_directory(
 
 /// Encode sorted [`DirEntry`] rows into an uncompressed PMTiles v3 binary directory buffer.
 pub fn encode_uncompressed_directory(entries: &[DirEntry]) -> Result<Vec<u8>, PmTilesError> {
-    validate_directory_entries(entries)?;
+    validate_directory_entries(entries, true)?;
 
     let mut out = Vec::with_capacity(entries.len() * 6 + 8);
     write_varint(&mut out, entries.len() as u64);
@@ -548,6 +553,17 @@ enum ResolvedStep {
 }
 
 impl PmTilesHeader {
+    /// An empty root is valid only when the archive declares no addressed tiles.
+    /// A leaf directory or a root claiming addressed tiles must contain entries.
+    pub fn parse_root_directory(&self, compressed: &[u8]) -> Result<Vec<DirEntry>, PmTilesError> {
+        let raw = decompress_pmtiles_bytes(
+            compressed,
+            self.internal_compression,
+            MAX_DECOMPRESSED_DIR_BYTES,
+        )?;
+        decode_entries(&raw, self.addressed_tiles_count == 0)
+    }
+
     fn decode_directory_step(
         &self,
         dir_range: ByteRange,
@@ -562,7 +578,11 @@ impl PmTilesHeader {
                 raw.len()
             )));
         }
-        let entries = parse_directory(&raw[..expected_len], self.internal_compression)?;
+        let entries = if depth == 0 {
+            self.parse_root_directory(&raw[..expected_len])?
+        } else {
+            parse_directory(&raw[..expected_len], self.internal_compression)?
+        };
         match lookup_tile_step(self, &entries, tile_id)? {
             TileLookupStep::Missing => Ok(ResolvedStep::Missing),
             TileLookupStep::Tile { start, end } => {

@@ -218,6 +218,7 @@ pub use render::{
     wrap_raw_f32_as_npy, wrap_raw_f32_as_npy_with_alpha_mask, wrap_raw_f32_as_npy_with_mask,
     write_terrain_plane_rgba,
 };
+pub use render::{checked_bilinear_on_axis, checked_cubic_on_axis};
 #[cfg(feature = "expr-vm")]
 pub use source::band_math_blocks;
 pub use source::{

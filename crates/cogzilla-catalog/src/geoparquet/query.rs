@@ -6,6 +6,7 @@ use crate::coverage::{
     Coverage, Polygon, SampleGrid, WkbDecodeError, decode_wkb_with_edges, walk_catalog_wkb,
 };
 use cogzilla_io::ByteStore;
+use cogzilla_raster::Wgs84Extent;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use parqour::geoparquet::SpatialBoundEvidence;
 
@@ -1052,14 +1053,17 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             } else if part.spherical_edges {
                 None
             } else {
-                effective_bbox.map(|[x0, y0, x1, y1]| {
-                    let rect = |w, e| vec![vec![[w, y0], [e, y0], [e, y1], [w, y1], [w, y0]]];
-                    if x0 > x1 {
-                        vec![rect(x0, 180.0), rect(-180.0, x1)]
-                    } else {
-                        vec![rect(x0, x1)]
-                    }
-                })
+                effective_bbox
+                    .and_then(Wgs84Extent::from_bounds)
+                    .map(|extent| {
+                        let lat = extent.latitude();
+                        let (s, n) = (lat.south(), lat.north());
+                        extent
+                            .segments()
+                            .into_iter()
+                            .map(|[w, e]| vec![vec![[w, s], [e, s], [e, n], [w, n], [w, s]]])
+                            .collect()
+                    })
             };
 
             let scene = CatalogScene {
@@ -1131,20 +1135,13 @@ pub fn normalize_query_bbox(bbox: [f64; 4]) -> Option<[f64; 4]> {
     if !bbox.into_iter().all(f64::is_finite) || south > north {
         return None;
     }
-    if east - west >= 360.0 {
-        return Some([-180.0, south, 180.0, north]);
-    }
-    let wrap = |lon| {
-        let lon = world_edge_longitude(lon) % 360.0;
-        if lon > 180.0 {
-            lon - 360.0
-        } else if lon < -180.0 {
-            lon + 360.0
-        } else {
-            lon
-        }
-    };
-    Some([wrap(west), south, wrap(east), north])
+    Wgs84Extent::from_bounds([
+        world_edge_longitude(west),
+        south,
+        world_edge_longitude(east),
+        north,
+    ])
+    .map(Wgs84Extent::to_array)
 }
 
 // Inverse Web Mercator can put a world-edge tile one ULP outside

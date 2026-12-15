@@ -410,6 +410,46 @@ impl ZarrGeo {
         }
     }
 
+    /// Only geographically separable longitude axes have circular neighbours.
+    pub fn longitude_axis(&self) -> Option<cogzilla_raster::LongitudeAxis> {
+        if !self.crs.model.is_geographic()
+            && !matches!(
+                self.crs.model.projection(),
+                cogzilla_proj::Projection::RotatedPole(_)
+            )
+        {
+            return None;
+        }
+        let w = f64::from(self.width);
+        let (edges, centers) = match &self.grid {
+            ZarrGrid::Regular(aff) if aff.is_axis_aligned() => {
+                let x = |i| aff.a * i + aff.c;
+                ([x(0.), x(w)], [x(0.5), x(w - 0.5)])
+            }
+            ZarrGrid::Rectilinear1D(rect) => (
+                [rect.x.edge_lo, rect.x.edge_hi],
+                [*rect.x.centers.first()?, *rect.x.centers.last()?],
+            ),
+            _ => return None,
+        };
+        Some(cogzilla_raster::LongitudeAxis::from_samples(
+            edges,
+            centers,
+            self.width as usize,
+        ))
+    }
+
+    pub fn x_topology(&self) -> cogzilla_raster::AxisTopology {
+        self.longitude_axis()
+            .map(|axis| axis.topology)
+            .unwrap_or_default()
+    }
+
+    #[inline]
+    pub fn sampling_column(&self, col: f64) -> f64 {
+        self.longitude_axis().map_or(col, |axis| axis.pixel(col))
+    }
+
     /// Returns `Some(min_lon)` when this is a Geographic 1-D grid in `0..360` longitude domain.
     #[inline]
     pub fn geographic_0_360_min_lon(&self) -> Option<f64> {
@@ -431,6 +471,7 @@ impl ZarrGeo {
         }
         let sx = self.lon_domain().wrap(sx);
         self.crs_to_pixel_unwrapped(sx, sy)
+            .map(|(col, row)| (self.sampling_column(col), row))
     }
 
     /// Map native CRS `(sx, sy)` to fractional pixel coordinate `(col, row)` using a coherent
@@ -446,10 +487,9 @@ impl ZarrGeo {
         if !sx.is_finite() || !sy.is_finite() {
             return None;
         }
-        let sx = self.lon_domain().wrap(sx);
         match &self.grid {
             ZarrGrid::Curvilinear2D(curv) => curv.crs_to_pixel_with_cursor(sx, sy, cursor),
-            _ => self.crs_to_pixel_unwrapped(sx, sy),
+            _ => self.crs_to_pixel(sx, sy),
         }
     }
 

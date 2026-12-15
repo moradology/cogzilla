@@ -365,7 +365,7 @@ pub fn tile_limits(z: i64, bounds: [f64; 4]) -> Value {
         && let Some(tms) = cogzilla_tiler::lookup_tms("WebMercatorQuad")
         && let Some(m) = tms.matrix(zu8)
     {
-        return tile_matrix_limits_json(tms, m, bounds);
+        return tile_matrix_limits_json(m, bounds);
     }
     const EPS: f64 = 1e-11;
     const MAX_LAT: f64 = cogzilla_tiler::WEB_MERCATOR_MAX_LAT;
@@ -402,13 +402,12 @@ pub fn pgstac_tile_matrix_set_limits(
         return (lo..=hi).map(|z| tile_limits(z, bounds)).collect();
     }
     tms_def
-        .matrices
-        .iter()
+        .resolved_matrices()
         .filter_map(|m| {
             let z = m.id.parse::<i64>().ok()?;
             (lo..=hi)
                 .contains(&z)
-                .then(|| crate::api::ogc_docs::tile_matrix_limits_json(tms_def, m, bounds))
+                .then(|| crate::api::ogc_docs::tile_matrix_limits_json(m, bounds))
         })
         .collect()
 }

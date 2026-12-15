@@ -96,32 +96,38 @@ fn zarr_resample_pad_covers_nearest_lanczos_reductions_widened_and_non_finite() 
 #[test]
 fn axis_steps_1d_handles_uniform_nonuniform_branch_cuts_and_nans() {
     // Uniform spacing
-    let uniform = axis_steps_1d(&[0.0, 2.0, 4.0, 6.0], 4, 100, 1.0);
+    let uniform = axis_steps_1d(&[0.0, 2.0, 4.0, 6.0], 4, 100, 1.0, AxisTopology::Bounded);
     assert_eq!(uniform, vec![2.0, 2.0, 2.0, 2.0]);
 
     // Non-uniform spacing: interior uses average of left/right diffs
-    let nonunif = axis_steps_1d(&[0.0, 1.0, 3.0, 7.0], 4, 100, 1.0);
+    let nonunif = axis_steps_1d(&[0.0, 1.0, 3.0, 7.0], 4, 100, 1.0, AxisTopology::Bounded);
     assert!((nonunif[0] - 1.0).abs() < 1e-6);
     assert!((nonunif[1] - 1.5).abs() < 1e-6);
     assert!((nonunif[2] - 3.0).abs() < 1e-6);
     assert!((nonunif[3] - 4.0).abs() < 1e-6);
 
     // Interior branch-cut jump guard (src_dim=100 => jump_thresh=25.0)
-    let jump_mid = axis_steps_1d(&[98.0, 99.0, 0.0, 1.0], 4, 100, 1.0);
+    let jump_mid = axis_steps_1d(&[98.0, 99.0, 0.0, 1.0], 4, 100, 1.0, AxisTopology::Bounded);
     assert_eq!(jump_mid, vec![1.0, 1.0, 1.0, 1.0]);
 
     // Endpoint jump guards (both trailing and leading)
-    let jump_tail = axis_steps_1d(&[0.0, 1.0, 99.0], 3, 100, 1.0);
+    let jump_tail = axis_steps_1d(&[0.0, 1.0, 99.0], 3, 100, 1.0, AxisTopology::Bounded);
     assert_eq!(jump_tail, vec![1.0, 1.0, 1.0]);
-    let jump_head = axis_steps_1d(&[99.0, 1.0, 2.0], 3, 100, 1.0);
+    let jump_head = axis_steps_1d(&[99.0, 1.0, 2.0], 3, 100, 1.0, AxisTopology::Bounded);
     assert_eq!(jump_head, vec![1.0, 1.0, 1.0]);
 
     // Isolated finite value and NaN entries fall back cleanly.
-    let with_nans = axis_steps_1d(&[f32::NAN, 5.0, f32::NAN], 3, 100, 2.5);
+    let with_nans = axis_steps_1d(
+        &[f32::NAN, 5.0, f32::NAN],
+        3,
+        100,
+        2.5,
+        AxisTopology::Bounded,
+    );
     assert_eq!(with_nans, vec![2.5, 2.5, 2.5]);
 
     // Unusable fallback (0.0) clamps to 1.0.
-    let bad_fb = axis_steps_1d(&[5.0], 1, 100, 0.0);
+    let bad_fb = axis_steps_1d(&[5.0], 1, 100, 0.0, AxisTopology::Bounded);
     assert_eq!(bad_fb, vec![1.0]);
 }
 
@@ -136,7 +142,18 @@ fn exact2d_pixel_scale_handles_affine_rotated_jumps_and_nans() {
             v_map.push((py * 3) as f32);
         }
     }
-    let (sx, sy) = exact2d_pixel_scale(&u_map, &v_map, 3, 3, 1, 1, 100, 100, (1.0, 1.0));
+    let (sx, sy) = exact2d_pixel_scale(
+        &u_map,
+        &v_map,
+        3,
+        3,
+        1,
+        1,
+        100,
+        100,
+        (1.0, 1.0),
+        AxisTopology::Bounded,
+    );
     assert!((sx - 2.0).abs() < 1e-5);
     assert!((sy - 3.0).abs() < 1e-5);
 
@@ -149,7 +166,18 @@ fn exact2d_pixel_scale_handles_affine_rotated_jumps_and_nans() {
             rv.push((px * 3) as f32);
         }
     }
-    let (rsx, rsy) = exact2d_pixel_scale(&ru, &rv, 3, 3, 1, 1, 100, 100, (1.0, 1.0));
+    let (rsx, rsy) = exact2d_pixel_scale(
+        &ru,
+        &rv,
+        3,
+        3,
+        1,
+        1,
+        100,
+        100,
+        (1.0, 1.0),
+        AxisTopology::Bounded,
+    );
     assert!((rsx - 2.0).abs() < 1e-5);
     assert!((rsy - 3.0).abs() < 1e-5);
 
@@ -162,14 +190,36 @@ fn exact2d_pixel_scale_handles_affine_rotated_jumps_and_nans() {
         0.0, 0.0, 0.0, 0.0, // row 0
         1.0, 1.0, 1.0, 1.0, // row 1
     ];
-    let (ssx, ssy) = exact2d_pixel_scale(&seam_u, &seam_v, 4, 2, 1, 0, 100, 100, (1.0, 1.0));
+    let (ssx, ssy) = exact2d_pixel_scale(
+        &seam_u,
+        &seam_v,
+        4,
+        2,
+        1,
+        0,
+        100,
+        100,
+        (1.0, 1.0),
+        AxisTopology::Bounded,
+    );
     assert!((ssx - 1.0).abs() < 1e-5);
     assert!((ssy - 1.0).abs() < 1e-5);
 
     // Isolated finite pixel with NaN neighbors falls back to provided fallback.
     let nan_u = vec![f32::NAN; 9];
     let nan_v = vec![f32::NAN; 9];
-    let (fx, fy) = exact2d_pixel_scale(&nan_u, &nan_v, 3, 3, 1, 1, 100, 100, (4.0, 5.0));
+    let (fx, fy) = exact2d_pixel_scale(
+        &nan_u,
+        &nan_v,
+        3,
+        3,
+        1,
+        1,
+        100,
+        100,
+        (4.0, 5.0),
+        AxisTopology::Bounded,
+    );
     assert_eq!((fx, fy), (4.0, 5.0));
 }
 
@@ -184,7 +234,10 @@ fn zarr_rect_coords_cpu_samplers_and_bbox_source_variants() {
         u_cols: vec![0.0, 1.0],
         v_rows: vec![0.0, 1.0],
     };
-    assert_eq!(sep.max_scale(2, 2, 2, 2, (1.0, 1.0)), (1.0, 1.0));
+    assert_eq!(
+        sep.max_scale(2, 2, (2, 2), AxisTopology::Bounded, (1.0, 1.0)),
+        (1.0, 1.0)
+    );
     assert_eq!(
         sep.sample_plane_cpu(&src, 2, 2, ResampleMode::Nearest, None),
         vec![10.0, 20.0, 30.0, 40.0]
@@ -482,4 +535,38 @@ fn window_layout_validates_dimensions_slices_halos_and_overflow() {
     assert_eq!(built.layout, layout);
     assert_eq!(built.grid_w, built.layout.sampled_w());
     assert_eq!(built.grid_h, built.layout.sampled_h());
+}
+
+#[test]
+fn periodic_stencils_and_bounded_longitude_controls() {
+    let band = make_f32_band(2, 2, &[0., 100., 0., 100.]);
+    let blocks = [Some(&band)];
+    let bounded = BandSource::new(2, 2, 2, 2, 0, 0, 1, 1, &blocks);
+    let topo = AxisTopology::Periodic {
+        period: 360.,
+        unique_samples: 2,
+    };
+    assert_eq!(
+        sample_f64_scaled(&bounded, 1.25, 0.5, 1., 1., ResampleMode::Bilinear),
+        100.
+    );
+    let src = bounded.with_x_topology(topo);
+    for mode in [ResampleMode::Bilinear, ResampleMode::Average] {
+        assert_eq!(sample_f64_scaled(&src, 1.25, 0.5, 1., 1., mode), 75.);
+        assert_eq!(sample_general_scaled(&src, -0.25, 0.5, 1., 1., mode), 25.);
+    }
+    assert_eq!(
+        axis_steps_1d(&[1.375, -0.375], 2, 2, 1., topo),
+        [0.25, 0.25]
+    );
+    let clamped = regular_geo_wgs84(1440, 2, -180.125, 1., 0.25, -1., false);
+    let (col, _) = clamped.crs_to_pixel(179.96, 0.).unwrap();
+    assert_eq!(col.floor(), 1439.);
+    assert_eq!(clamped.x_topology(), AxisTopology::Bounded);
+    let shifted = regular_geo_wgs84(360, 2, -360., 1., 1., -1., false);
+    assert_eq!(shifted.crs_to_pixel(-270., 0.), Some((90., 1.)));
+    assert_eq!(shifted.crs_to_pixel(90., 0.), Some((90., 1.)));
+    let regional = regular_geo_wgs84(20, 2, 170., 1., 1., -1., true);
+    assert_eq!(regional.x_topology(), AxisTopology::Bounded);
+    assert_eq!(regional.crs_to_pixel(-175., 0.), Some((15., 1.)));
 }

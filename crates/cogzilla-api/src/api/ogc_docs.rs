@@ -6,7 +6,7 @@
 //! producers share one consistent implementation.
 
 use cogzilla_tiler::text::{python_float, xml_escape};
-use cogzilla_tiler::{TileMatrixDef, TmsDef, lookup_tms};
+use cogzilla_tiler::{ResolvedMatrix, TmsDef, lookup_tms};
 use serde_json::{Map, Value, json};
 
 pub(crate) const CRS84_URI: &str = "http://www.opengis.net/def/crs/OGC/1.3/CRS84";
@@ -42,12 +42,8 @@ pub(crate) fn tile_matrix_limit_json(
 }
 
 /// Compute and serialize one `tileMatrixSetLimits` entry for `matrix` over WGS84 `bounds`.
-pub(crate) fn tile_matrix_limits_json(
-    tms: &TmsDef,
-    matrix: &TileMatrixDef,
-    bounds: [f64; 4],
-) -> Value {
-    tile_matrix_limit_json(matrix.id, tms.tile_limits_for_wgs84_bounds(matrix, bounds))
+pub(crate) fn tile_matrix_limits_json(matrix: ResolvedMatrix<'_>, bounds: [f64; 4]) -> Value {
+    tile_matrix_limit_json(matrix.id, matrix.tile_limits_for_wgs84_bounds(bounds))
 }
 
 /// Build an OGC API Tiles tileset JSON object from [`OgcTilesetSpec`].
@@ -192,7 +188,7 @@ fn tms_zoom_bounds(tms_def: &TmsDef) -> (u8, u8) {
 /// Render a standards-compliant OGC WMTS 1.0.0 `WMTSCapabilities.xml` document.
 ///
 /// Handles XML escaping for all dynamic strings, antimeridian-crossing `WGS84BoundingBox`
-/// limits via [`TmsDef::tile_limits_for_wgs84_bounds`], TMS-defined tile dimensions and axis
+/// limits via [`ResolvedMatrix::tile_limits_for_wgs84_bounds`], TMS-defined tile dimensions and axis
 /// order, `tile_scale` scaling, and `use_epsg` CRS formatting.
 pub fn build_wmts_capabilities_xml(spec: &WmtsCapabilitiesSpec<'_>) -> String {
     let service_title_esc = xml_escape(spec.service_title);
@@ -223,12 +219,12 @@ pub fn build_wmts_capabilities_xml(spec: &WmtsCapabilitiesSpec<'_>) -> String {
         }
 
         let mut limits_xml = String::new();
-        for m in tms_def.matrices {
+        for m in tms_def.resolved_matrices() {
             if let Ok(z) = m.id.parse::<u8>()
                 && (eff_minz..=eff_maxz).contains(&z)
             {
                 let (min_col, max_col, min_row, max_row) =
-                    tms_def.tile_limits_for_wgs84_bounds(m, layer.bounds);
+                    m.tile_limits_for_wgs84_bounds(layer.bounds);
                 limits_xml.push_str(&format!(
                     "                    <TileMatrixLimits>\n\
                      \x20                       <TileMatrix>{}</TileMatrix>\n\
@@ -292,7 +288,7 @@ pub fn build_wmts_capabilities_xml(spec: &WmtsCapabilitiesSpec<'_>) -> String {
             tms_def.crs_uri.to_string()
         };
         let mut matrices_xml = String::new();
-        for m in tms_def.matrices {
+        for m in tms_def.resolved_matrices() {
             if let Ok(z) = m.id.parse::<u8>()
                 && (*eff_minz..=*eff_maxz).contains(&z)
             {

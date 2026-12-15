@@ -165,7 +165,7 @@ Confirmed against pinned TiTiler 2.4.1 (`rio-tiler 9.4.14`, `rasterio 1.5.2`) ac
 
 TiTiler’s `morecantile` uses decimal-rounded OGC `cellSize` values for `CDB1GlobalGrid` and `GNOSISGlobalGrid`. At high zoom, rounding accumulates across millions of columns and rows. For example, at CDB1 z21, column 100,000,000, the rounded cell size shifts the western edge by about 8,300 nominal tile widths.
 
-Cogzilla publishes and uses exact cell sizes of `2^(-10-z)` and `0.3515625 / 2^z` degrees, respectively. This keeps tile lookup and bounds consistent across the globe. Clients should use Cogzilla’s matrix definitions to locate these tiles. Smaller precision differences also apply to `WGS1984Quad`, `WorldCRS84Quad` and `WorldMercatorWGS84Quad`, whose cell sizes follow their full grid extents.
+Cogzilla publishes and uses exact cell sizes of `2^(-10-z)` and `0.3515625 / 2^z` degrees, respectively. This keeps tile lookup and bounds consistent across the globe. Rust callers can use `TmsDef::matrix(z)` to obtain a `ResolvedMatrix`. Its origin, span and bounds use the same grid dimensions and row coalescence as tile enumeration. Smaller precision differences also apply to `WGS1984Quad`, `WorldCRS84Quad` and `WorldMercatorWGS84Quad`, whose cell sizes follow their full grid extents.
 
 ## 2. Deliberate API & Error-Handling Divergences
 

@@ -377,7 +377,7 @@ fn widened_accumulate<T: WidenedFloat>(
     let mut in_wx = T::ZERO;
     for (i, &wxi) in wx.iter().enumerate() {
         let rx = x0 + i as i32;
-        if rx >= 0 && rx < w_lim {
+        if src.periodic_x() || (rx >= 0 && rx < w_lim) {
             in_wx += wxi;
         }
     }

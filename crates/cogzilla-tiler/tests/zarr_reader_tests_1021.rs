@@ -919,3 +919,141 @@ async fn zarr_render_raw_f32_terrain_rgb_dem_nan_and_oob_parity() {
         "expected ZarrError::OutOfBounds for disjoint RawF32 render, got {err:?}"
     );
 }
+
+#[tokio::test]
+async fn greenwich_sampling_3031() {
+    use cogzilla_kernel::ResampleMode::{Bilinear, Nearest};
+    for (lon, row, center, half, mode, expected) in [
+        (
+            (0..360).map(|i| f64::from(i) + 0.5).collect(),
+            (0..360).map(|i| if i == 359 { 100. } else { 0. }).collect(),
+            -0.25,
+            0.1,
+            Bilinear,
+            75.,
+        ),
+        (
+            vec![0., 90., 180., 270., 360.],
+            vec![0., 0., 0., 100., 0.],
+            -45.,
+            0.001,
+            Bilinear,
+            50.,
+        ),
+        (
+            vec![90., 270.],
+            vec![7., 7.],
+            -0.000001,
+            0.0000001,
+            Nearest,
+            7.,
+        ),
+        (
+            vec![90., 270.],
+            vec![0., 100.],
+            -0.000001,
+            0.0000001,
+            Nearest,
+            100.,
+        ),
+        (
+            vec![60., 180., 300.],
+            vec![100., 0., 100.],
+            0.,
+            1.,
+            Bilinear,
+            100.,
+        ),
+        (vec![270., 90.], vec![7., 7.], 0., 0.001, Nearest, 7.),
+        (vec![90., 270.], vec![0., 100.], -45., 0.001, Bilinear, 75.),
+        (vec![270., 90.], vec![100., 0.], -45., 0.001, Bilinear, 75.),
+        (vec![90., 270.], vec![0., 100.], 45., 0.001, Bilinear, 25.),
+    ] {
+        let mem = MemoryByteStore::new();
+        let url = "mem://greenwich.zarr";
+        let mut fixture = ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .lat_lon_f64(&[1., -1.], &lon)
+            .array_meta(
+                "temp",
+                &[2, lon.len() as u64],
+                &[2, 1],
+                "<f4",
+                &["y", "x"],
+                json!("NaN"),
+                json!({}),
+            );
+        for (i, &v) in row.iter().enumerate() {
+            fixture = fixture.chunk("temp", &[0, i], f32_le_bytes(&[v, v]));
+        }
+        insert_fixture(&mem, url, fixture);
+        let ctx = TilerContext::new(mem, 4 * 1024 * 1024);
+        let reader = ZarrReader::open(
+            &ctx.store,
+            &ctx.zarr_caches,
+            ctx.gpu.clone(),
+            None,
+            url,
+            None,
+            None,
+            &ZarrOpenOpts {
+                caps: Some(cogzilla_zarr::ZarrCaps {
+                    max_chunks_per_request: 8,
+                    ..Default::default()
+                }),
+                ..ZarrOpenOpts::default_pinned()
+            },
+        )
+        .await
+        .unwrap();
+        let grid = GeoBox::from_bbox(
+            [center - half, -0.001, center + half, 0.001],
+            CrsModel::WGS84,
+            1,
+            1,
+        )
+        .unwrap();
+        let buf = reader
+            .read(
+                &grid,
+                &ReadOpts {
+                    resample: mode,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            buf.band_f32_slice(0).unwrap(),
+            &[expected],
+            "{lon:?} {mode:?} {center}"
+        );
+        assert!(buf.mask().is_all_valid());
+        let asset = &reader.asset;
+        let batch = cogzilla_tiler::point_batch::sample_zarr_points(
+            &asset.store,
+            &asset.store_prefix,
+            &asset.meta,
+            asset.dims.x_axis,
+            asset.dims.y_axis,
+            &asset.geo,
+            None,
+            &[(center, 0.)],
+            mode,
+            false,
+            None,
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch.rows[0], [f64::from(expected)]);
+        assert_eq!(batch.in_bounds_points, 1);
+        if mode == Nearest {
+            let point = reader
+                .point(center, 0., &PointOpts::default())
+                .await
+                .unwrap();
+            assert_eq!(point.values[0], Some(f64::from(expected)));
+        }
+    }
+}

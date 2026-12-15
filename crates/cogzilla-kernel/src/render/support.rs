@@ -125,3 +125,18 @@ pub(super) fn footprint_axis(center: f64, scale: f64, size: i32) -> AxisBounds {
 pub(super) fn axis_bounds(lo: f64, hi: f64) -> AxisBounds {
     (lo, hi, lo.floor() as i32..hi.ceil() as i32)
 }
+
+/// Keep the horizontal footprint continuous across the seam. The checked
+/// reader wraps each contributing tap. Bound work to one complete turn.
+pub(super) fn horizontal_footprint(
+    src: &super::BandSource<'_>,
+    center: f64,
+    scale: f64,
+) -> AxisBounds {
+    if !src.periodic_x() {
+        return footprint_axis(center, scale, src.ifd_w());
+    }
+    let edge = center + 0.5;
+    let half = 0.5 * scale.abs().max(1e-6).min(f64::from(src.ifd_w()));
+    axis_bounds(edge - half, edge + half)
+}

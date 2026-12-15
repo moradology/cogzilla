@@ -46,15 +46,14 @@ pub fn build_ogc_tileset_json(params: &OgcTilesetParams<'_>) -> serde_json::Valu
     };
     let wgs84 = bounds.unwrap_or([-180.0, -90.0, 180.0, 90.0]);
     let limits: Vec<serde_json::Value> = tms_def
-        .matrices
-        .iter()
+        .resolved_matrices()
         .filter(|m| {
             let Ok(z) = m.id.parse::<u8>() else {
                 return false;
             };
             minzoom.is_none_or(|mn| z >= mn) && maxzoom.is_none_or(|mx| z <= mx)
         })
-        .map(|m| tile_matrix_limits_json(tms_def, m, wgs84))
+        .map(|m| tile_matrix_limits_json(m, wgs84))
         .collect();
     build_ogc_tileset_doc(OgcTilesetSpec {
         title: tms_def.id.to_string(),
