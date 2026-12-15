@@ -4216,3 +4216,66 @@ fn invalid_tile_sizes_and_short_png_inputs_return_empty_bytes() {
         );
     }
 }
+
+#[test]
+fn gdal_order_statistics_select_observed_values() {
+    let check = |values: &[f32], expected: [f32; 3]| {
+        let n = values.len() as u32;
+        let band = f32_band(n, 1, 0.0, 255.0, |x, _| values[x as usize]);
+        let blocks = [Some(&band)];
+        let src = single_src(&blocks);
+        let center = (n - 1) as f32 * 0.5;
+        for (mode, want) in [ResampleMode::Q1, ResampleMode::Med, ResampleMode::Q3]
+            .into_iter()
+            .zip(expected)
+        {
+            let got = sample_general_scaled(&src, center, 0.0, n as f32, 1.0, mode);
+            let wide = sample_f64_scaled(&src, center.into(), 0.0, n.into(), 1.0, mode);
+            if want.is_nan() {
+                assert!(got.is_nan() && wide.is_nan());
+            } else {
+                assert_eq!(got.to_bits(), want.to_bits(), "{mode:?} n={n}");
+                assert_eq!(wide.to_bits(), f64::from(want).to_bits(), "{mode:?} n={n}");
+            }
+        }
+    };
+    check(&[7.0], [7.0; 3]);
+    check(&[3.0, 1.0], [1.0, 1.0, 3.0]);
+    check(&[5.0, 3.0, 7.0], [3.0, 5.0, 7.0]);
+    check(&[77.0, 63.0, 72.0, 69.0], [63.0, 69.0, 72.0]);
+    check(&[4.0, 1.0, 3.0, 2.0, 5.0], [2.0, 3.0, 4.0]);
+    check(&[9.0, 2.0, 2.0, 5.0], [2.0, 2.0, 5.0]);
+    check(&[0.0, -0.0], [-0.0, -0.0, 0.0]);
+    check(&[-0.0, 0.0], [-0.0, -0.0, 0.0]);
+    check(&[f32::NAN, 4.0, 1.0, 3.0], [1.0, 3.0, 4.0]);
+    check(&[f32::NAN, 3.0, f32::NAN], [3.0; 3]);
+    check(&[f32::NAN; 4], [f32::NAN; 3]);
+    let large: Vec<_> = (1..=65).rev().map(|v| v as f32).collect();
+    check(&large[1..], [16.0, 32.0, 48.0]);
+    check(&large, [17.0, 33.0, 49.0]);
+}
+
+#[test]
+fn gdal_order_statistics_count_partial_cells_once() {
+    let band = u8_band(4, 1, |i| [10, 20, 30, 40][i]);
+    let blocks = [Some(&band)];
+    let src = single_src(&blocks);
+    let ranks = |left: f64, right: f64| {
+        [ResampleMode::Q1, ResampleMode::Med, ResampleMode::Q3].map(|mode| {
+            sample_f64_scaled(
+                &src,
+                (left + right - 1.0) * 0.5,
+                0.0,
+                right - left,
+                1.0,
+                mode,
+            )
+        })
+    };
+    // Rasterio 1.5.2 / GDAL 3.12.2 reproject. Area weighting would give
+    // [20, 20, 20] in both of the first two cases.
+    assert_eq!(ranks(0.875, 2.0), [10.0, 10.0, 20.0]);
+    assert_eq!(ranks(0.875, 2.125), [10.0, 20.0, 30.0]);
+    assert_eq!(ranks(1.0, 3.0), [20.0, 20.0, 30.0]);
+    assert_eq!(ranks(1.0 - 1e-12, 3.0 + 1e-12), [20.0, 20.0, 30.0]);
+}

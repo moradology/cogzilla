@@ -1368,7 +1368,9 @@ fn render_single_band_unwidened_cubic_and_footprint_resample_modes() {
         (ResampleMode::Min, 10.0),
         (ResampleMode::Max, 40.0),
         (ResampleMode::Sum, 100.0),
-        (ResampleMode::Med, 25.0),
+        (ResampleMode::Q1, 10.0),
+        (ResampleMode::Med, 20.0),
+        (ResampleMode::Q3, 30.0),
         (
             ResampleMode::Rms,
             ((100.0 + 400.0 + 900.0 + 1600.0) / 4.0f32).sqrt(),

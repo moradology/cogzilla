@@ -17,6 +17,7 @@ use common::{
 };
 use hyper::StatusCode;
 use serde_json::{Value, json};
+use zune_jpeg::zune_core::bytestream::ZCursor;
 
 fn f64_le(vals: &[f64]) -> Vec<u8> {
     vals.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -1481,10 +1482,10 @@ async fn issue_805_zarr_gpu_cpu_parity_across_routes_expr_dem_jpeg_and_stats() {
             [0xFF, 0xD8].as_slice()
         )
     );
-    let cpx = zune_jpeg::JpegDecoder::new(jcr.body.as_ref())
+    let cpx = zune_jpeg::JpegDecoder::new(ZCursor::new(jcr.body.as_ref()))
         .decode()
         .unwrap();
-    let gpx = zune_jpeg::JpegDecoder::new(jgr.body.as_ref())
+    let gpx = zune_jpeg::JpegDecoder::new(ZCursor::new(jgr.body.as_ref()))
         .decode()
         .unwrap();
     let mean_err: f64 = cpx

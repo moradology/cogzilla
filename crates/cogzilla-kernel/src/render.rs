@@ -179,6 +179,45 @@ impl ResampleMode {
             Self::Sum => "sum",
         }
     }
+
+    /// Select a GDAL Q1, median or Q3 from valid samples using a total-order comparator.
+    /// Each overlapping cell contributes once, including partially covered cells.
+    /// Returns None for empty input or a different resampling mode.
+    pub fn order_statistic_by<T: Copy>(
+        self,
+        mut values: impl Iterator<Item = T>,
+        cmp: impl FnMut(&T, &T) -> std::cmp::Ordering,
+    ) -> Option<T> {
+        let mut stack = [values.next()?; 64];
+        let mut len = 1;
+        let mut heap = Vec::new();
+        while let Some(value) = values.next() {
+            if len == stack.len() {
+                heap.reserve(128);
+                heap.extend_from_slice(&stack);
+                heap.push(value);
+                heap.extend(values);
+                break;
+            }
+            stack[len] = value;
+            len += 1;
+        }
+        let samples = if heap.is_empty() {
+            &mut stack[..len]
+        } else {
+            heap.as_mut_slice()
+        };
+        // GDAL 3.12 GWKAverageOrModeThread selects ceil(q * n) - 1.
+        let n = samples.len();
+        let rank = match self {
+            Self::Q1 => (n - 1) / 4,
+            Self::Med => (n - 1) / 2,
+            Self::Q3 => n - 1 - n / 4,
+            _ => return None,
+        };
+        samples.sort_unstable_by(cmp);
+        Some(samples[rank])
+    }
 }
 
 impl std::fmt::Display for ResampleMode {
@@ -1308,10 +1347,11 @@ pub fn sample_general(src: &BandSource<'_>, u: f32, v: f32, mode: ResampleMode) 
 ///
 /// For footprint-based modes (`Average`, `Mode`, `Rms`, `Min`, `Max`, `Med`, `Q1`, `Q3`, `Sum`),
 /// integrates over the exact source-pixel box `[u + 0.5 - 0.5*scale_x, u + 0.5 + 0.5*scale_x] x
-/// [v + 0.5 - 0.5*scale_y, v + 0.5 + 0.5*scale_y]` weighted by exact overlap area:
+/// [v + 0.5 - 0.5*scale_y, v + 0.5 + 0.5*scale_y]`:
 /// - At 1:1 scale (`scale_x == 1, scale_y == 1`), reads the exact single source pixel (0 blur).
 /// - At exact integer factors (2x, 4x, 8x, ...), computes the exact block mean / mode / stat.
-/// - At non-integer factors, weights each overlapped source pixel by its exact overlap area.
+/// - At non-integer factors, average, sum, RMS and mode use overlap area. Min, max and
+///   the GDAL order statistics (Q1, Med, Q3) count each valid overlapping cell once.
 ///
 /// `Bilinear`, `Cubic`, `CubicSpline` and `Lanczos` widen their kernel like GDAL when the footprint
 /// shrinks the image (see [`sample_kernel_widened`]).
@@ -1551,7 +1591,6 @@ trait ResampleFloat:
     fn floor_and_frac(self) -> (i32, Self);
     fn normalize_zero_bits(self) -> (Self::Bits, Self);
     fn total_cmp(&self, other: &Self) -> std::cmp::Ordering;
-    fn lerp(lo: Self, hi: Self, frac: f64) -> Self;
 
     fn sample_nearest_point(src: &BandSource<'_>, u: Self, v: Self) -> Self;
     fn sample_bilinear_point(src: &BandSource<'_>, u: Self, v: Self) -> Self;
@@ -1621,11 +1660,6 @@ impl ResampleFloat for f32 {
     #[inline(always)]
     fn total_cmp(&self, other: &Self) -> std::cmp::Ordering {
         f32::total_cmp(self, other)
-    }
-    #[inline(always)]
-    fn lerp(lo: Self, hi: Self, frac: f64) -> Self {
-        let f = frac as f32;
-        lo * (1.0 - f) + hi * f
     }
     #[inline(always)]
     fn sample_nearest_point(src: &BandSource<'_>, u: Self, v: Self) -> Self {
@@ -1738,10 +1772,6 @@ impl ResampleFloat for f64 {
         f64::total_cmp(self, other)
     }
     #[inline(always)]
-    fn lerp(lo: Self, hi: Self, frac: f64) -> Self {
-        lo * (1.0 - frac) + hi * frac
-    }
-    #[inline(always)]
     fn sample_nearest_point(src: &BandSource<'_>, u: Self, v: Self) -> Self {
         src.sample_f64_checked(nearest_index_f64(u), nearest_index_f64(v))
     }
@@ -1842,7 +1872,7 @@ impl NativeFootprint {
     }
 }
 
-/// Weight each valid source pixel by its exact overlap with the source corner box.
+/// Aggregate valid source pixels inside the source corner box.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn sample_footprint_exact_impl<T: ResampleFloat>(
@@ -1854,8 +1884,23 @@ fn sample_footprint_exact_impl<T: ResampleFloat>(
     if x1 <= x0 || y1 <= y0 {
         return T::NAN;
     }
-    let (ix0, ix1) = (cols.start, cols.end - 1);
-    let (iy0, iy1) = (rows.start, rows.end - 1);
+    // GDAL's GWKAverageOrModeComputeSourceCoords bounds ignore roundoff at integral footprint edges.
+    // A sliver would otherwise get a full vote in an order statistic.
+    let bounds = |lo: f64, hi: f64, cells: std::ops::Range<i32>| {
+        if matches!(
+            mode,
+            ResampleMode::Med | ResampleMode::Q1 | ResampleMode::Q3
+        ) {
+            const EPS: f64 = 1e-10;
+            let start = (lo + EPS).floor() as i32;
+            let end = (hi - EPS).ceil() as i32;
+            (start, (end - 1).max(start))
+        } else {
+            (cells.start, cells.end - 1)
+        }
+    };
+    let (ix0, ix1) = bounds(x0, x1, cols);
+    let (iy0, iy1) = bounds(y0, y1, rows);
 
     // Fast 1-pixel path: exact 1:1 overview read or upsampling strictly inside one source pixel.
     if ix0 == ix1 && iy0 == iy1 {
@@ -2005,47 +2050,9 @@ fn sample_footprint_exact_impl<T: ResampleFloat>(
             }
             best_val
         }
-        ResampleMode::Med | ResampleMode::Q1 | ResampleMode::Q3 => {
-            let mut stack_vals = [T::ZERO; 64];
-            let mut stack_len = 0usize;
-            let mut heap_vals: Option<Vec<T>> = None;
-            samples.for_each(|(s, _)| {
-                if let Some(ref mut v) = heap_vals {
-                    v.push(s);
-                } else if stack_len < stack_vals.len() {
-                    stack_vals[stack_len] = s;
-                    stack_len += 1;
-                } else {
-                    let mut v = Vec::with_capacity(128);
-                    v.extend_from_slice(&stack_vals);
-                    v.push(s);
-                    heap_vals = Some(v);
-                }
-            });
-            let slice: &mut [T] = match heap_vals {
-                Some(ref mut v) => v.as_mut_slice(),
-                None => &mut stack_vals[..stack_len],
-            };
-            if slice.is_empty() {
-                return T::NAN;
-            }
-            slice.sort_unstable_by(T::total_cmp);
-            let q = match mode {
-                ResampleMode::Q1 => 0.25f64,
-                ResampleMode::Med => 0.50f64,
-                ResampleMode::Q3 => 0.75f64,
-                _ => 0.50f64,
-            };
-            let pos = q * ((slice.len() - 1) as f64);
-            let lo = pos.floor() as usize;
-            let hi = (lo + 1).min(slice.len() - 1);
-            let frac = pos - lo as f64;
-            if frac == 0.0 || lo == hi || slice[lo] == slice[hi] {
-                slice[lo]
-            } else {
-                T::lerp(slice[lo], slice[hi], frac)
-            }
-        }
+        ResampleMode::Med | ResampleMode::Q1 | ResampleMode::Q3 => mode
+            .order_statistic_by(samples.map(|(value, _)| value), T::total_cmp)
+            .unwrap_or(T::NAN),
         _ => unreachable!(),
     }
 }

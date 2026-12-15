@@ -126,3 +126,30 @@ fn rotated_native_dimensions_follow_destination_axes() {
         );
     }
 }
+
+#[test]
+fn oblique_footprint_quartiles_select_source_values() {
+    use cogzilla_kernel::{BandData, BandSource, BlockStats, DecodedBand, ResampleMode};
+
+    let band = DecodedBand {
+        width: 2,
+        height: 2,
+        data: BandData::F64(Box::new([77.0, 63.0, 72.0, 69.0])),
+        stats: BlockStats {
+            all_nodata: false,
+            no_nodata: true,
+            min: 63.0,
+            max: 77.0,
+        },
+    };
+    let blocks = [Some(&band)];
+    let src = BandSource::new(2, 2, 2, 2, 0, 0, 1, 1, &blocks);
+    // A diamond straddling all four cells, with unequal areas.
+    let footprint = PixelFootprint {
+        col: (1.0, 1.0),
+        row: (-1.0, 1.0),
+    };
+    let ranks = [ResampleMode::Q1, ResampleMode::Med, ResampleMode::Q3]
+        .map(|mode| footprint.sample(&src, 0.25, 0.5, mode));
+    assert_eq!(ranks, [63.0, 69.0, 72.0]);
+}
