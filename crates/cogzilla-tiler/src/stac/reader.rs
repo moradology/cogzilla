@@ -360,6 +360,15 @@ impl<S: CogBlockStore, Z: ByteStore> StacReader<S, Z> {
         })
     }
 
+    fn expanded_slots(
+        &self,
+        assets: &[StacRasterAsset<Z>],
+    ) -> (Vec<StacRasterAsset<Z>>, Vec<u16>, Vec<String>) {
+        self.band_slots(assets)
+            .map(|(i, b, name)| (assets[i].clone(), b, name))
+            .collect()
+    }
+
     fn band_names(&self, assets: &[StacRasterAsset<Z>]) -> Vec<String> {
         self.band_slots(assets).map(|(_, _, name)| name).collect()
     }
@@ -565,11 +574,7 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
                     .read(&geobox, &opts)
                     .await;
             }
-            let poly = self.assets.as_polymorphic();
-            let (assets, bands, names): (Vec<_>, Vec<_>, Vec<_>) = self
-                .band_slots(&poly)
-                .map(|(i, b, name)| (poly[i].clone(), b, name))
-                .collect();
+            let (assets, bands, names) = self.expanded_slots(&self.assets.as_polymorphic());
             read_mixed_raster_geobox(&ctx, &assets, Some(&bands), &names, &geobox, &opts).await
         }
     }
@@ -581,9 +586,6 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
     ) -> impl std::future::Future<Output = Result<EncodedOutput, TilerError>> + cogzilla_io::MaybeSend
     {
         let ctx = Arc::clone(&self.ctx);
-        let assets = self.assets.clone();
-        let slot_bands = self.slot_bands.clone();
-        let asset_names = self.asset_names.clone();
         let geobox = geobox.clone();
         let mut plan = plan.clone();
         if plan.nodata_override.is_none() {
@@ -597,7 +599,18 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
 
             let product = ValidatedProduct::classify(&plan.style, &plan.format)?;
             let caller_grid = crate::plan::grid::ValidatedGrid::try_new(&geobox)?;
-            let poly = assets.as_polymorphic();
+            let poly = self.assets.as_polymorphic();
+            // MultiCogReader treats each asset as one band. Expand multiband stacks
+            // before dispatch so every output and unscale uses the same slots as read().
+            let (poly, slot_bands, asset_names) = if self.slot_bands.is_none()
+                && poly.len() > 1
+                && poly.iter().any(|asset| asset.band_count() > 1)
+            {
+                let (assets, bands, names) = self.expanded_slots(&poly);
+                (assets, Some(bands), names)
+            } else {
+                (poly, self.slot_bands.clone(), self.asset_names.clone())
+            };
 
             // 1. Direct single-asset or all-COG delegation when no per-slot band remapping is needed:
             // preserves zero-decode JPEG/WebP passthrough, GPU compute, and fused SIMD/CPU paths.

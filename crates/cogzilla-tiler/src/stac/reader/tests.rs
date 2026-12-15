@@ -287,6 +287,24 @@ mod async_tests {
                 .unwrap();
             assert_eq!(selected.bands(), 1);
             assert_eq!(f64::from(selected.band_to_f32(0).unwrap()[0]), expected[1]);
+
+            if expected.len() == 3 {
+                let rgb = reader
+                    .render(&grid, &RenderPlan::rgb([1, 2, 3]))
+                    .await
+                    .unwrap();
+                assert!(!rgb.bytes.is_empty());
+            }
+            let plan = RenderPlan::single_band(2)
+                .with_format(TilerOutputFormat::Raster(OutputFormat::RawF32))
+                .with_return_mask(false);
+            let rendered = reader.render(&grid, &plan).await.unwrap();
+            let values: Vec<_> = rendered
+                .bytes
+                .chunks_exact(4)
+                .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+                .collect();
+            assert_eq!(values, selected.band_to_f32(0).unwrap());
         }
         for (names, expr, value) in [
             (vec!["pair".into()], "pair_b2 - pair_b1", 4.),
