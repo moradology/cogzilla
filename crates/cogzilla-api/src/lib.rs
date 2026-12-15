@@ -28,13 +28,14 @@
 //!
 //! # Feature Flags & Downstream Configurations
 //!
-//! - `default` = `["gpu", "pgstac"]`
+//! - `default` = `["gpu", "pgstac", "avif-encode", "jxl-encode"]`
+//! - `avif-encode` and `jxl-encode` enable AVIF and JPEG XL output.
 //! - `gpu` — enables `cogzilla-tiler/gpu` (`wgpu` Metal/Vulkan/DX12 acceleration).
 //! - `pgstac` — enables `cogzilla-pgstac` dynamic pgSTAC mosaic endpoints.
 //! - `tower` — implements `tower_service::Service<hyper::Request<B>>` for [`Api`]
 //!   (compatible with `axum::Router::fallback_service`).
 //!
-//! Default (GPU + pgSTAC):
+//! Default (GPU, pgSTAC, AVIF and JPEG XL):
 //!
 //! ```toml
 //! [dependencies]

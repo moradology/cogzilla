@@ -164,27 +164,10 @@ const BLOCKING_COMPRESS_THRESHOLD: usize = 16 * 1024;
 /// large-body compressions cannot saturate `heavy_cpu_sem` or blow host RSS.
 const LARGE_COMPRESS_THRESHOLD: usize = 1024 * 1024;
 
-/// Maximum uncompressed response body size eligible for in-memory HTTP gzip/Brotli compression.
-/// Defaults to 16 MiB (overridable via `COGZILLA_MAX_COMPRESS_BYTES`; `0` disables the cap).
-/// Larger binary arrays (e.g. 256 MiB 4096² `.npy` exports) are served identity with `Vary`.
-fn max_compress_body_bytes() -> usize {
-    static MAX_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MAX_BYTES.get_or_init(|| {
-        std::env::var("COGZILLA_MAX_COMPRESS_BYTES")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(16 * 1024 * 1024)
-    })
-}
-
 fn large_compress_sem() -> &'static Arc<tokio::sync::Semaphore> {
     static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
     SEM.get_or_init(|| {
-        let permits = std::env::var("COGZILLA_MAX_BULK_COMPRESS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(2)
-            .clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
+        let permits = crate::config::Config::global().max_bulk_compress;
         Arc::new(tokio::sync::Semaphore::new(permits))
     })
 }
@@ -552,8 +535,8 @@ where
             let raw = collected.to_bytes();
             let already_compressed_tiff =
                 is_tiff && cogzilla_tiler::geotiff::is_geotiff_compressed(&raw);
-            let max_comp = max_compress_body_bytes();
-            let within_comp_cap = is_text_like || max_comp == 0 || raw.len() <= max_comp;
+            let within_comp_cap = is_text_like
+                || crate::config::Config::global().within_binary_compression_cap(raw.len());
             let compressed = if !already_compressed_tiff
                 && (raw.len() >= 500 || !identity_allowed)
                 && within_comp_cap

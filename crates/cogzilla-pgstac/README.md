@@ -7,7 +7,8 @@ Owns PostgreSQL connection pooling (`deadpool-postgres` + `tokio-postgres`), `ru
 ## Main Public Entry Points
 
 - **Configuration & lazy pooling**: `PgStacConfig` (`from_connection_string`, `from_env`, `from_lookup`), `TlsVerify`, `PgStac` (`new`, `stats`, `clear_caches`), `PgStacStats`, `PgStacError`.
-- **Compatibility & read-only search path**: `PgStac::register_search`, `PgStac::compile_search`, `PgStac::get_search`, `PgStac::list_searches`, `PgStac::items_for_geometry`, `PgStac::items_for_search_geometry` (plus `*_cached` variants).
+- **Search registration** writes to `pgstac.searches` and requires write permission (`PgStac::register_search`).
+- **Read-only searches** use `PgStac::compile_search`, `PgStac::get_search`, `PgStac::list_searches`, `PgStac::items_for_geometry`, `PgStac::items_for_search_geometry` (plus `*_cached` variants).
 - **Lean pixel-coverage path**: `PgStac::items_for_pixels`, `PgStac::items_for_search_pixels`, `SampleGrid`, `Lookup`, `LeanMode` — fetches only the items needed to cover a tile grid, with automatic fallback.
 - **Query & mosaic domain types**: `SearchRecord`, `SearchLimits`, `SearchOrder`, `SearchField`, `MosaicItem` (`asset_href`, `check_asset_href_remote_policy`, `to_json`), `is_remote_uri`, `jsonb_key_order`.
 
@@ -22,7 +23,7 @@ Owns PostgreSQL connection pooling (`deadpool-postgres` + `tokio-postgres`), `ru
 cargo add cogzilla-pgstac
 ```
 
-Requires Rust **1.88+** and a Tokio runtime (`rt-multi-thread`, `time`, `io`).
+Requires Rust **1.88+** and a Tokio runtime (`rt`, `time`, `net`).
 
 ## Usage
 
@@ -75,6 +76,8 @@ async fn run() -> Result<(), cogzilla_pgstac::PgStacError> {
     let pgstac = PgStac::new(cfg)?;
 
     let search = serde_json::json!({ "collections": ["sentinel-2-l2a"] });
+    // Registration requires write permission on pgstac.searches.
+    // For a read-only query, use compile_search and items_for_search_pixels instead.
     let record = pgstac.register_search(&search, &serde_json::json!({})).await?;
 
     let geom = serde_json::json!({

@@ -4157,3 +4157,56 @@ fn rgb_u8_endpoint_across_simd_and_scalar_tail() {
         assert_eq!(&rgba[..], &[0, 255, 255, 255].repeat(81));
     }
 }
+
+#[test]
+fn output_format_errors_match_available_encoders() {
+    let unknown = "bogus".parse::<OutputFormat>().unwrap_err().to_string();
+    for (name, format) in [
+        (
+            "avif",
+            OutputFormat::Avif {
+                quality: 65,
+                speed: 8,
+            },
+        ),
+        ("jxl", OutputFormat::jxl(None, true)),
+        ("jpeg", OutputFormat::Jpeg { quality: 85 }),
+        ("webp", OutputFormat::Webp { quality: None }),
+    ] {
+        let parsed = name.parse::<OutputFormat>();
+        assert_eq!(unknown.contains(name), parsed.is_ok(), "{unknown}");
+        if let Err(err) = parsed {
+            assert!(
+                err.to_string()
+                    .contains(&format!("requires the '{name}-encode' feature"))
+            );
+            assert!(empty_tile_bytes(2, format, 1).is_empty());
+            assert!(encode_rgba_tile(&[255; 16], 2, true, format).is_empty());
+            assert!(encode_grey_rgba_tile(&[255; 16], 2, true, format).is_empty());
+        }
+    }
+}
+
+#[test]
+fn invalid_tile_sizes_and_short_png_inputs_return_empty_bytes() {
+    for size in [0, 16_385, u32::MAX] {
+        assert!(crate::avif::empty_transparent_avif(size).is_empty());
+    }
+    for opaque in [false, true] {
+        for size in [0, 2, u32::MAX] {
+            assert!(encode_rgba_tile(&[0; 15], size, opaque, OutputFormat::Png).is_empty());
+            assert!(encode_grey_rgba_tile(&[0; 15], size, opaque, OutputFormat::Png).is_empty());
+        }
+    }
+    for format in [
+        OutputFormat::RawF32,
+        OutputFormat::RawF64,
+        OutputFormat::Npy,
+        OutputFormat::NpyF64,
+    ] {
+        assert_eq!(
+            encode_rgba_tile(&[1, 2, 3, 4], 1, true, format).as_ref(),
+            &[1, 2, 3, 4]
+        );
+    }
+}

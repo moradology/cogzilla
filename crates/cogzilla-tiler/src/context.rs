@@ -654,7 +654,7 @@ pub struct TilerContext<S: CogBlockStore> {
     /// block interactive tile renders (`run_cpu_render`), or starve Tokio async worker threads.
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     heavy_lane_sem: Arc<tokio::sync::Semaphore>,
-    /// Bounded early-admission bulkhead for large bulk bbox exports (`w * h > 512 * 512`),
+    /// Bounded early-admission bulkhead for large bulk bbox exports (`w * h > 1024 * 1024`),
     /// independent of the transient working-memory ceiling so raising `COGZILLA_MAX_WORKING_MEM_MB`
     /// cannot flood CPU/GPU queues with unbounded concurrent 4K exports. `None` when disabled
     /// via `COGZILLA_MAX_BULK_EXPORTS=0`.
@@ -697,12 +697,22 @@ pub struct BulkExportPermit {
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 fn default_bulk_export_permits() -> Option<usize> {
-    if let Ok(raw) = std::env::var("COGZILLA_MAX_BULK_EXPORTS")
-        && let Ok(n) = raw.trim().parse::<usize>()
-    {
+    let key = "COGZILLA_MAX_BULK_EXPORTS";
+    if let Some(n) = parse_bulk_limit(key, std::env::var(key).ok().as_deref()) {
         return (n > 0).then(|| n.min(tokio::sync::Semaphore::MAX_PERMITS));
     }
     Some((default_cpu_render_permits() / 3).clamp(2, 4))
+}
+
+#[cfg(all(
+    any(feature = "native-io", feature = "gpu"),
+    not(target_arch = "wasm32")
+))]
+pub(crate) fn parse_bulk_limit(key: &str, raw: Option<&str>) -> Option<usize> {
+    let raw = raw?;
+    raw.trim().parse().inspect_err(|_| {
+        eprintln!("cogzilla-tiler: warning: {key}={raw:?} ignored (expected a nonnegative integer, using default)");
+    }).ok()
 }
 
 impl<S: CogBlockStore> std::fmt::Debug for TilerContext<S> {

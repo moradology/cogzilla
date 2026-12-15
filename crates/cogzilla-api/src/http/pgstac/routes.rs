@@ -340,11 +340,8 @@ pub(super) async fn mosaic_route(
             if query_value(pairs, "assets").is_none() {
                 return missing_query_param("assets");
             }
-            if ["tilesize", "minzoom", "maxzoom"]
-                .iter()
-                .any(|k| query_value(pairs, k).is_some_and(|v| !py_whole(v)))
-            {
-                return invalid_param("query", "tilesize", "Input should be a valid integer");
+            if let Some(name) = invalid_map_integer(pairs) {
+                return invalid_param("query", name, "Input should be a valid integer");
             }
             let url = format!(
                 "{}{base}/{tms}/tilejson.json?{}",
@@ -595,6 +592,30 @@ pub(super) async fn mosaic_route(
         }
         _ => not_found(),
     }
+}
+
+fn invalid_map_integer(pairs: &[(String, String)]) -> Option<&'static str> {
+    ["tilesize", "minzoom", "maxzoom"]
+        .into_iter()
+        .find(|k| query_value(pairs, k).is_some_and(|v| !py_whole(v)))
+}
+
+#[test]
+fn map_integer_validation_names_the_first_invalid_parameter() {
+    for key in ["tilesize", "minzoom", "maxzoom"] {
+        assert_eq!(
+            invalid_map_integer(&[(key.into(), "1.5".into())]),
+            Some(key)
+        );
+        assert_eq!(invalid_map_integer(&[(key.into(), "1".into())]), None);
+    }
+    assert_eq!(
+        invalid_map_integer(&[
+            ("maxzoom".into(), "x".into()),
+            ("minzoom".into(), "y".into())
+        ]),
+        Some("minzoom")
+    );
 }
 
 #[cfg(test)]

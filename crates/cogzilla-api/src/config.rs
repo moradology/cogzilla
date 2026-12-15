@@ -20,6 +20,10 @@ pub const AIMD_ENV: &str = "COGZILLA_AIMD";
 pub const AIMD_TARGET_MS_ENV: &str = "COGZILLA_AIMD_TARGET_MS";
 pub const AIMD_MIN_LIMIT_ENV: &str = "COGZILLA_AIMD_MIN_LIMIT";
 pub const AIMD_MAX_LIMIT_ENV: &str = "COGZILLA_AIMD_MAX_LIMIT";
+pub const MAX_COMPRESS_BYTES_ENV: &str = "COGZILLA_MAX_COMPRESS_BYTES";
+pub const MAX_BULK_COMPRESS_ENV: &str = "COGZILLA_MAX_BULK_COMPRESS";
+pub const DEFAULT_MAX_COMPRESS_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_MAX_BULK_COMPRESS: usize = 2;
 pub const MAX_TILESIZE_ENV: &str = "COGZILLA_MAX_TILESIZE";
 pub const CACHE_MB_ENV: &str = "COGZILLA_CACHE_MB";
 pub const TILE_CACHE_MB_ENV: &str = "COGZILLA_TILE_CACHE_MB";
@@ -197,6 +201,8 @@ struct ConfigSources {
     aimd_target_ms: ConfigSource,
     aimd_min_limit: ConfigSource,
     aimd_max_limit: ConfigSource,
+    max_compress_bytes: ConfigSource,
+    max_bulk_compress: ConfigSource,
     max_tilesize: ConfigSource,
     cache_mb: ConfigSource,
     tile_cache_mb: ConfigSource,
@@ -258,6 +264,10 @@ pub struct Config {
     /// Whether HTML UI pages (`/`, `/docs`, `*/map.html`, `*/viewer`, etc.) are disabled
     /// (from `COGZILLA_DISABLE_HTML_UI`, default `false`).
     pub disable_html_ui: bool,
+    /// Largest binary body eligible for in-memory compression, in bytes. Zero disables the cap.
+    pub max_compress_bytes: usize,
+    /// Concurrent large-body compression slots.
+    pub max_bulk_compress: usize,
     /// Whether extensionless tile requests negotiate AVIF/WebP from `Accept`
     /// (from `COGZILLA_ACCEPT_NEGOTIATION`, default `false`).
     pub accept_negotiation: bool,
@@ -317,6 +327,8 @@ impl fmt::Debug for Config {
             .field("trust_proxy_headers", &self.trust_proxy_headers)
             .field("public_url", &self.public_url)
             .field("disable_html_ui", &self.disable_html_ui)
+            .field("max_compress_bytes", &self.max_compress_bytes)
+            .field("max_bulk_compress", &self.max_bulk_compress)
             .field("accept_negotiation", &self.accept_negotiation)
             .field("range_coalesce_ms", &self.range_coalesce_ms)
             .field("range_coalesce_max_ms", &self.range_coalesce_max_ms)
@@ -439,6 +451,32 @@ impl<'a> EnvReader<'a> {
     ) -> T {
         let msg = format!("expected non-negative integer; using default {default}");
         self.parse(var, default, src, |s| s.parse::<T>().map_err(|_| msg))
+    }
+
+    fn usize_at_least(
+        &mut self,
+        var: &'static str,
+        minimum: usize,
+        default: usize,
+        src: &mut ConfigSource,
+    ) -> usize {
+        let Some(raw) = (self.get)(var) else {
+            return default;
+        };
+        match raw.trim().parse::<usize>() {
+            Ok(value) if value >= minimum => {
+                *src = ConfigSource::Env;
+                value
+            }
+            _ => {
+                self.warnings.push(ConfigWarning {
+                    var,
+                    raw,
+                    reason: format!("expected an integer >= {minimum}, using default {default}"),
+                });
+                default
+            }
+        }
     }
 
     fn opt_usize(
@@ -698,6 +736,20 @@ impl Config {
             DEFAULT_TRUST_PROXY_HEADERS,
             &mut sources.trust_proxy_headers,
         );
+        let max_compress_bytes = r.usize_at_least(
+            MAX_COMPRESS_BYTES_ENV,
+            0,
+            DEFAULT_MAX_COMPRESS_BYTES,
+            &mut sources.max_compress_bytes,
+        );
+        let max_bulk_compress = r
+            .usize_at_least(
+                MAX_BULK_COMPRESS_ENV,
+                1,
+                DEFAULT_MAX_BULK_COMPRESS,
+                &mut sources.max_bulk_compress,
+            )
+            .min(tokio::sync::Semaphore::MAX_PERMITS);
         let public_url = r.parse(PUBLIC_URL_ENV, None, &mut sources.public_url, |s| {
             normalize_public_url(s)
                 .map(Some)
@@ -757,6 +809,8 @@ impl Config {
             trust_proxy_headers,
             public_url,
             disable_html_ui,
+            max_compress_bytes,
+            max_bulk_compress,
             accept_negotiation,
             range_coalesce_ms,
             range_coalesce_max_ms,
@@ -774,7 +828,27 @@ impl Config {
 
     /// Return a new [`Config`] with any explicitly provided CLI flags applied on top of
     /// environment/default values, updating each overridden field's [`ConfigSource`] to `Flag`.
+    /// Invalid public URLs are ignored, preserving the configured URL. Use
+    /// [`Self::try_with_cli_overrides`] to reject invalid overrides.
     pub fn with_cli_overrides(&self, overrides: &CliOverrides) -> Self {
+        let url = overrides
+            .public_url
+            .as_deref()
+            .and_then(|u| normalize_public_url(u).ok());
+        self.apply_cli_overrides(overrides, url)
+    }
+
+    /// Apply CLI overrides, reporting a [`normalize_public_url`] error for an invalid URL.
+    pub fn try_with_cli_overrides(&self, overrides: &CliOverrides) -> Result<Self, String> {
+        let url = overrides
+            .public_url
+            .as_deref()
+            .map(normalize_public_url)
+            .transpose()?;
+        Ok(self.apply_cli_overrides(overrides, url))
+    }
+
+    fn apply_cli_overrides(&self, overrides: &CliOverrides, public_url: Option<String>) -> Self {
         let mut cfg = self.clone();
         apply_override(
             &mut cfg.cache_mb,
@@ -819,11 +893,7 @@ impl Config {
         apply_override(
             &mut cfg.public_url,
             &mut cfg.sources.public_url,
-            overrides
-                .public_url
-                .as_deref()
-                .and_then(|u| normalize_public_url(u).ok())
-                .map(Some),
+            public_url.map(Some),
         );
         apply_override(
             &mut cfg.disable_html_ui,
@@ -893,6 +963,26 @@ impl Config {
             proj_network_url: self.proj_network_url.clone(),
             proj_strict_grids: self.proj_strict_grids,
         }
+    }
+
+    pub(crate) fn within_binary_compression_cap(&self, bytes: usize) -> bool {
+        self.max_compress_bytes == 0 || bytes <= self.max_compress_bytes
+    }
+
+    /// HTTP compression limits for `--print-config`, including their sources.
+    pub fn compression_entries_with_sources(&self) -> [(&'static str, String, ConfigSource); 2] {
+        [
+            (
+                MAX_COMPRESS_BYTES_ENV,
+                self.max_compress_bytes.to_string(),
+                self.sources.max_compress_bytes,
+            ),
+            (
+                MAX_BULK_COMPRESS_ENV,
+                self.max_bulk_compress.to_string(),
+                self.sources.max_bulk_compress,
+            ),
+        ]
     }
 
     /// Enumerable list of `(ENV_VAR, effective_value)` pairs for diagnostics.
@@ -1352,6 +1442,82 @@ pub fn library_entries_with_sources_from_lookup(
 /// Active library-crate runtime options parsed from the process environment for `--print-config`.
 pub fn library_entries_with_sources() -> Vec<(&'static str, String, ConfigSource)> {
     library_entries_with_sources_from_lookup(&|k| std::env::var(k).ok())
+}
+
+#[test]
+fn zero_disables_only_the_binary_compression_cap() {
+    let (cfg, warnings) = Config::from_lookup(&|key| {
+        matches!(key, MAX_COMPRESS_BYTES_ENV | MAX_BULK_COMPRESS_ENV).then(|| "0".into())
+    });
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].var, MAX_BULK_COMPRESS_ENV);
+    assert!(cfg.within_binary_compression_cap(usize::MAX));
+    assert_eq!(
+        cfg.compression_entries_with_sources(),
+        [
+            (MAX_COMPRESS_BYTES_ENV, "0".into(), ConfigSource::Env),
+            (
+                MAX_BULK_COMPRESS_ENV,
+                DEFAULT_MAX_BULK_COMPRESS.to_string(),
+                ConfigSource::Default
+            ),
+        ]
+    );
+}
+
+#[test]
+fn compression_limits_warn_and_report_effective_sources() {
+    for bad in ["-1", "bad", " ", "18446744073709551616"] {
+        let (cfg, warnings) = Config::from_lookup(&|key| {
+            matches!(key, MAX_COMPRESS_BYTES_ENV | MAX_BULK_COMPRESS_ENV).then(|| bad.into())
+        });
+        assert_eq!(
+            warnings.iter().map(|w| w.var).collect::<Vec<_>>(),
+            [MAX_COMPRESS_BYTES_ENV, MAX_BULK_COMPRESS_ENV]
+        );
+        assert_eq!(cfg.max_compress_bytes, DEFAULT_MAX_COMPRESS_BYTES);
+        assert!(cfg.within_binary_compression_cap(DEFAULT_MAX_COMPRESS_BYTES));
+        assert!(!cfg.within_binary_compression_cap(DEFAULT_MAX_COMPRESS_BYTES + 1));
+        assert_eq!(cfg.max_bulk_compress, 2);
+        assert!(
+            cfg.compression_entries_with_sources()
+                .iter()
+                .all(|entry| entry.2 == ConfigSource::Default)
+        );
+    }
+    let (cfg, warnings) = Config::from_lookup(&|key| match key {
+        MAX_COMPRESS_BYTES_ENV => Some(" 4096 ".into()),
+        MAX_BULK_COMPRESS_ENV => Some(usize::MAX.to_string()),
+        _ => None,
+    });
+    assert!(warnings.is_empty());
+    assert_eq!(
+        cfg.compression_entries_with_sources(),
+        [
+            (MAX_COMPRESS_BYTES_ENV, "4096".into(), ConfigSource::Env),
+            (
+                MAX_BULK_COMPRESS_ENV,
+                tokio::sync::Semaphore::MAX_PERMITS.to_string(),
+                ConfigSource::Env
+            ),
+        ]
+    );
+}
+
+#[test]
+fn public_url_overrides_validate_before_application() {
+    let (cfg, _) =
+        Config::from_lookup(&|key| (key == PUBLIC_URL_ENV).then(|| "https://base.test".into()));
+    let mut flags = CliOverrides {
+        public_url: Some("bad".into()),
+        ..Default::default()
+    };
+    assert!(cfg.try_with_cli_overrides(&flags).is_err());
+    assert_eq!(cfg.with_cli_overrides(&flags).public_url, cfg.public_url);
+    flags.public_url = Some("https://new.test/path/".into());
+    let updated = cfg.try_with_cli_overrides(&flags).unwrap();
+    assert_eq!(updated.public_url.as_deref(), Some("https://new.test/path"));
+    assert_eq!(updated.sources.public_url, ConfigSource::Flag);
 }
 
 #[cfg(test)]

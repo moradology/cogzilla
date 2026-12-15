@@ -540,3 +540,38 @@ fn into_read_opts_algorithm_precedence_and_unsupported_ops() {
         );
     }
 }
+
+#[test]
+fn optional_encoders_report_features_or_use_quality_overrides() {
+    let parse = |name| parse_output_format_with_quality(name, Some(71), Some(84.0));
+    if cfg!(all(feature = "avif-encode", not(target_arch = "wasm32"))) {
+        assert!(matches!(
+            parse("avif").unwrap(),
+            TilerOutputFormat::Raster(OutputFormat::Avif { quality: 71, .. })
+        ));
+    } else {
+        assert!(
+            parse(" AVIF ")
+                .unwrap_err()
+                .to_string()
+                .contains("requires the 'avif-encode' feature")
+        );
+    }
+    if crate::JXL_ENCODE_ENABLED {
+        assert!(matches!(
+            parse("jxl").unwrap(),
+            TilerOutputFormat::Raster(OutputFormat::Jxl {
+                quality: Some(84.0),
+                lossless: false,
+                ..
+            })
+        ));
+    } else {
+        assert!(
+            parse(" JXL ")
+                .unwrap_err()
+                .to_string()
+                .contains("requires the 'jxl-encode' feature")
+        );
+    }
+}

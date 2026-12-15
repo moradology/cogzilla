@@ -102,9 +102,17 @@ fn named_enums_display_and_from_str_roundtrip() {
 
     for fmt in [
         OutputFormat::Png,
+        #[cfg(any(
+            feature = "webp-encode",
+            all(feature = "c-codecs", not(target_arch = "wasm32"))
+        ))]
         OutputFormat::Webp {
             quality: Some(82.0),
         },
+        #[cfg(any(
+            feature = "jpeg-encode",
+            all(feature = "mozjpeg", not(target_arch = "wasm32"))
+        ))]
         OutputFormat::Jpeg { quality: 85 },
         #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
         OutputFormat::jxl(None, true),
@@ -153,6 +161,10 @@ fn named_enums_display_and_from_str_roundtrip() {
         "gray".parse::<ColormapName>().unwrap()
     );
 
+    #[cfg(any(
+        feature = "jpeg-encode",
+        all(feature = "mozjpeg", not(target_arch = "wasm32"))
+    ))]
     assert_eq!(
         " JPG ".parse::<OutputFormat>().unwrap(),
         OutputFormat::Jpeg { quality: 85 }

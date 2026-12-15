@@ -109,13 +109,14 @@ pub fn parse_colormap(name: &str) -> Result<ColormapName, TilerError> {
         .map_err(|e| TilerError::BadRequest(e.to_string()))
 }
 
-/// Parse an output format name (`"png"`, `"jpg"`, `"jpeg"`, `"webp"`, `"npy"`, `"tif"`,
-/// `"geotiff"`, `"auto"`, `"mvt"`, `"geojson"`) with canonical default encoding quality.
+/// Parse an output format name (`"png"`, `"jpg"`, `"jpeg"`, `"webp"`, `"avif"`, `"jxl"`,
+/// `"npy"`, `"tif"`, `"tiff"`, `"geotiff"`, `"auto"`, `"mvt"`, `"geojson"`) with default quality.
 pub fn parse_output_format(name: &str) -> Result<TilerOutputFormat, TilerError> {
     parse_output_format_with_quality(name, None, None)
 }
 
-/// Parse an output format name with optional JPEG/WebP quality overrides.
+/// Parse a format with optional quality overrides. `jpeg_quality` controls JPEG
+/// and AVIF. `webp_quality` controls WebP and JPEG XL (lossless JXL when absent).
 pub fn parse_output_format_with_quality(
     name: &str,
     jpeg_quality: Option<u8>,
@@ -131,15 +132,22 @@ pub fn parse_output_format_with_quality(
         "webp" => Ok(TilerOutputFormat::Raster(OutputFormat::Webp {
             quality: Some(webp_quality.unwrap_or(DEFAULT_WEBP_QUALITY)),
         })),
-        #[cfg(feature = "avif-encode")]
-        "avif" => Ok(TilerOutputFormat::Raster(OutputFormat::Avif {
-            quality: jpeg_quality.unwrap_or(cogzilla_kernel::avif::DEFAULT_AVIF_QUALITY),
-            speed: cogzilla_kernel::avif::DEFAULT_AVIF_SPEED,
-        })),
+        "avif" if cfg!(all(feature = "avif-encode", not(target_arch = "wasm32"))) => {
+            Ok(TilerOutputFormat::Raster(OutputFormat::Avif {
+                quality: jpeg_quality.unwrap_or(cogzilla_kernel::avif::DEFAULT_AVIF_QUALITY),
+                speed: cogzilla_kernel::avif::DEFAULT_AVIF_SPEED,
+            }))
+        }
         "jxl" if crate::JXL_ENCODE_ENABLED => Ok(TilerOutputFormat::Raster(OutputFormat::jxl(
             webp_quality,
             webp_quality.is_none(),
         ))),
+        "avif" => Err(TilerError::BadRequest(
+            "avif requires the 'avif-encode' feature on a non-WASM target".into(),
+        )),
+        "jxl" => Err(TilerError::BadRequest(
+            "jxl requires the 'jxl-encode' feature on a non-WASM target".into(),
+        )),
         "npy" => Ok(TilerOutputFormat::Raster(OutputFormat::Npy)),
         "tif" | "tiff" | "geotiff" => Ok(TilerOutputFormat::GeoTiff(Default::default())),
         "mvt" => Ok(TilerOutputFormat::Mvt),
