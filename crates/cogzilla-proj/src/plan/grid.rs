@@ -73,8 +73,8 @@ impl ControlGrid {
             col: pick_origin(u.iter().copied().fold(f64::INFINITY, f64::min), ifd_w),
             row: pick_origin(v.iter().copied().fold(f64::INFINITY, f64::min), ifd_h),
         });
-        let u = u.map(|x| (x - origin.col as f64) as f32);
-        let v = v.map(|y| (y - origin.row as f64) as f32);
+        let u = u.map(|x| super::compact(x - origin.col as f64));
+        let v = v.map(|y| super::compact(y - origin.row as f64));
         (!grid2d_has_seam_or_curvature(&u, &v, ifd_w as f32, ifd_h as f32)).then_some(Self {
             origin,
             u,
@@ -101,7 +101,7 @@ pub struct GridPlan<const N: usize> {
 }
 
 impl<const N: usize> GridPlan<N> {
-    /// Reject invalid grids and grids with no output pixel centre inside the raster.
+    /// Reject invalid grids and grids with no output pixel footprint overlapping the raster.
     pub fn try_build(
         ifd_w: u32,
         ifd_h: u32,
@@ -130,7 +130,16 @@ impl<const N: usize> GridPlan<N> {
 
     pub(super) fn finish(grid: ControlGrid, ifd_w: u32, ifd_h: u32) -> Option<Self> {
         let (min_u, max_u, min_v, max_v) = grid_uv_bounds(&grid.u, &grid.v, N, N);
-        let window = checked_src_bounds_at(grid.origin, min_u, max_u, min_v, max_v, ifd_w, ifd_h)?;
+        let [left, right, top, bottom] = grid.origin.limits(ifd_w.into(), ifd_h.into());
+        let window = checked_src_bounds_at(
+            grid.origin,
+            min_u.min(right - 0.5),
+            max_u.max(left - 0.5),
+            min_v.min(bottom - 0.5),
+            max_v.max(top - 0.5),
+            ifd_w,
+            ifd_h,
+        )?;
         let plan = Self {
             grid,
             bounds: UvBounds {
@@ -177,6 +186,18 @@ impl<const N: usize> GridPlan<N> {
             max_v,
         } = self.bounds;
         let [lo_u, hi_u, lo_v, hi_v] = self.origin().limits(w.into(), h.into()).map(|x| x - 0.5);
+        let (sx, sy) =
+            cogzilla_raster::coord_scale::grid_coord_scale(&self.grid.u, &self.grid.v, N, N);
+        // grid_touches_raster uses inclusive comparisons. Exclude edge-only contact.
+        let expand = |lo: f32, hi: f32, scale: f32| {
+            if scale > 1.0 {
+                ((lo - scale * 0.5).next_up(), (hi + scale * 0.5).next_down())
+            } else {
+                (lo, hi)
+            }
+        };
+        let (lo_u, hi_u) = expand(lo_u, hi_u, sx);
+        let (lo_v, hi_v) = expand(lo_v, hi_v, sy);
         if w == 0 || h == 0 || max_u < lo_u || min_u > hi_u || max_v < lo_v || min_v > hi_v {
             return false;
         }
