@@ -65,7 +65,7 @@ use cogzilla_tiler::metadata::{
     build_cog_info_geojson_with_ortho, build_cog_info_with_ortho, build_cog_validate,
 };
 use cogzilla_tiler::ortho::cog_tms_zoom_range_with_ortho;
-use cogzilla_tiler::statistics::compute_statistics_with_options_and_ortho;
+use cogzilla_tiler::statistics::compute_cog_stack_statistics;
 use cogzilla_tiler::{
     CogReader, DatasetReader, MultiCogReader, PointOpts, RenderPath, RenderPlan, TilerOutputFormat,
 };
@@ -208,11 +208,7 @@ async fn prepare_cog_render(
     let ortho = pq.ortho_options();
     let cogs =
         open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
-    let db = if cogs.len() > 1 {
-        cogs.len() as u16
-    } else {
-        data_band_count(cogs[0].index.full_res())
-    };
+    let db = cog_band_count(&cogs);
     let (raw_fmt, ct) =
         parse_pq_ext_format(ext_opt.or(pq.format_param.as_deref()).unwrap_or("png"), pq)?;
     let st = widest_sample_type(&cogs);
@@ -283,6 +279,21 @@ where
     } = ctx;
     let engine = Arc::clone(engine);
     let mut geo_meta: Option<([f64; 4], Option<u16>, bool)> = None;
+    // A plain multi-URL bbox NPY is a stack of data planes. Missing float
+    // samples stay NaN. Callers can explicitly request the shared mask plane.
+    if matches!(sub, ["bbox", ..])
+        && pq.urls.len() > 1
+        && pq.algorithm.is_none()
+        && pq.expr_raw.is_none()
+        && (sub.last().is_some_and(|s| s.ends_with(".npy"))
+            || pq.format_param.as_deref() == Some("npy"))
+        && !raw_query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .any(|(key, _)| super::query_key(key) == "return_mask")
+    {
+        pq.return_mask = false;
+    }
     // Vector-field algorithms encode their own `.npy` planes (wind_png's are float (U, V), not its
     // PNG's bytes); retyping them to the algorithm's declared dtype would truncate them.
     let vector_field = pq
@@ -819,11 +830,7 @@ async fn render_cog_raster_tile(
     let Some((z, x, y, sc, ext)) = parsed_xyz else {
         return Err(TilerError::BadRequest("invalid z/x/y tile coord".into()));
     };
-    let db = if cogs.len() > 1 {
-        cogs.len() as u16
-    } else {
-        data_band_count(cogs[0].index.full_res())
-    };
+    let db = cog_band_count(&cogs);
     let st = widest_sample_type(&cogs);
     let vector_alg = pq
         .algorithm
@@ -1749,12 +1756,20 @@ where
     )
 }
 
+fn cog_band_count(cogs: &[Arc<cogzilla_tiler::OpenedCog>]) -> u16 {
+    if cogs.len() > 1 {
+        cogs.len() as u16
+    } else {
+        data_band_count(cogs[0].index.full_res())
+    }
+}
+
 fn build_dem_bands(
     pq: &ParsedQuery,
     cogs: &[Arc<cogzilla_tiler::OpenedCog>],
 ) -> Result<RenderStyle, TilerError> {
     let full = cogs[0].index.full_res();
-    let mut style = build_render_style(pq, data_band_count(full), full.sample_type)?;
+    let mut style = build_render_style(pq, cog_band_count(cogs), full.sample_type)?;
     if pq.unscale {
         apply_unscale_cogs(&mut style, cogs, None);
     }
@@ -1768,7 +1783,7 @@ async fn prepare_cog_stats_inputs(
 ) -> Result<(Vec<Arc<cogzilla_tiler::OpenedCog>>, u16, bool), TilerError> {
     let cogs =
         open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
-    let db = data_band_count(cogs[0].index.full_res());
+    let db = cog_band_count(&cogs);
     let (_, is_dem_alg) =
         cogzilla_tiler::stac::server_helpers::check_stats_algorithm(pq.algorithm.as_deref(), true)?;
     Ok((cogs, db, is_dem_alg))
@@ -1809,9 +1824,9 @@ async fn compute_whole_cog_statistics_json(
         .await?
     } else {
         let stats_opts = build_stats_options_with_bands(pq, true, db, Some(reads_type(&cogs)))?;
-        compute_statistics_with_options_and_ortho(
+        compute_cog_stack_statistics(
             &engine.tiler,
-            &cogs[0],
+            &cogs,
             pq.max_size.to_raw(),
             None,
             pq.unscale,
@@ -1872,11 +1887,20 @@ where
     } else {
         build_stats_options_with_bands(&pq, true, db, Some(reads_type(&cogs)))?
     };
-    let ds_bounds = pq
-        .zones_url
-        .is_some()
-        .then(|| cog_bounds(engine, &cogs[0], &ortho).ok())
-        .flatten();
+    // Prune the zone stream only when we know the extent of every source.
+    let ds_bounds = pq.zones_url.as_ref().and_then(|_| {
+        let mut bounds = cog_bounds(engine, &cogs[0], &ortho).ok()?;
+        for cog in &cogs[1..] {
+            let b = cog_bounds(engine, cog, &ortho).ok()?;
+            bounds = [
+                bounds[0].min(b[0]),
+                bounds[1].min(b[1]),
+                bounds[2].max(b[2]),
+                bounds[3].max(b[3]),
+            ];
+        }
+        Some(bounds)
+    });
     let (eng_c, cogs_c, pq_c, ortho_c) = (Arc::clone(engine), cogs, Arc::new(pq.clone()), ortho);
     let compute_for_mask = Arc::new(
         move |mask: Arc<crate::stats::PolygonMask>, bbox: [f64; 4]| {
@@ -1938,9 +1962,9 @@ where
                     .await?;
                     return Ok((serde_json::json!({ "b1": stat }), Vec::new()));
                 }
-                let stats = compute_statistics_with_options_and_ortho(
+                let stats = compute_cog_stack_statistics(
                     &eng.tiler,
-                    &cogs_i[0],
+                    &cogs_i,
                     pq_i.max_size.to_raw(),
                     Some(&mask),
                     pq_i.unscale,

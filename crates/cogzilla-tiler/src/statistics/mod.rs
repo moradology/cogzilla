@@ -137,8 +137,41 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
     opts: &StatsOptions,
     ortho: &crate::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, TilerError> {
+    compute_cog_stack_statistics(
+        engine,
+        std::slice::from_ref(cog),
+        max_size,
+        poly_mask,
+        unscale,
+        nodata_override,
+        opts,
+        ortho,
+    )
+    .await
+}
+
+/// Each URL in a stack contributes its first band. Plain statistics retain each
+/// source's native grid and precision. Expressions need a shared render grid.
+#[allow(clippy::too_many_arguments)]
+pub async fn compute_cog_stack_statistics<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cogs: &[Arc<OpenedCog>],
+    max_size: u32,
+    poly_mask: Option<&PolygonMask>,
+    unscale: bool,
+    nodata_override: Option<f64>,
+    opts: &StatsOptions,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<serde_json::Value, TilerError> {
+    let cog = cogs
+        .first()
+        .ok_or_else(|| TilerError::BadRequest("statistics requires a COG".into()))?;
+    let count = if cogs.len() == 1 {
+        cog.index.full_res().samples_per_pixel
+    } else {
+        u16::try_from(cogs.len()).map_err(|_| TilerError::BadRequest("too many COGs".into()))?
+    };
     if let Some(ref bidx) = opts.bidx {
-        let count = cog.index.full_res().samples_per_pixel;
         for &b in bidx {
             if b == 0 || b > count {
                 return Err(TilerError::band_out_of_range(
@@ -149,7 +182,6 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         }
     }
     if let Some(ref exprs) = opts.expressions {
-        let count = cog.index.full_res().samples_per_pixel;
         for (_, prog) in exprs {
             for b in crate::ExprProgram::used_bands_of(prog) {
                 if b == 0 || b > count {
@@ -160,6 +192,55 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
             }
         }
     }
+    if cogs.len() > 1 && opts.expressions.is_none() {
+        let selected = select_non_alpha_bands(&opts.bidx, count, &[]);
+        let local = StatsOptions {
+            bidx: Some(vec![1]),
+            ..opts.clone()
+        };
+        let mut out = serde_json::Map::new();
+        for b in selected {
+            let source = &cogs[usize::from(b - 1)];
+            let mut result = compute_on_grid(
+                engine,
+                std::slice::from_ref(source),
+                max_size,
+                poly_mask,
+                unscale,
+                nodata_override,
+                &local,
+                ortho,
+            )
+            .await?;
+            out.insert(format!("b{b}"), result["b1"].take());
+        }
+        return Ok(serde_json::Value::Object(out));
+    }
+    compute_on_grid(
+        engine,
+        cogs,
+        max_size,
+        poly_mask,
+        unscale,
+        nodata_override,
+        opts,
+        ortho,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn compute_on_grid<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cogs: &[Arc<OpenedCog>],
+    max_size: u32,
+    poly_mask: Option<&PolygonMask>,
+    unscale: bool,
+    nodata_override: Option<f64>,
+    opts: &StatsOptions,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<serde_json::Value, TilerError> {
+    let cog = &cogs[0];
     const MAX_STATS_BLOCKS: usize = 512;
     const MAX_STATS_MASK_TILES: usize = 65_536;
     let crs = if poly_mask.is_none() && !cog.index.is_georeferenced() {
@@ -174,7 +255,8 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
     };
     if let Some(pm) = poly_mask {
         let coverage = crate::CoverageModel::for_statistics(opts);
-        if rpc_ctx.is_none()
+        if cogs.len() == 1
+            && rpc_ctx.is_none()
             && (opts.dst_crs.is_none() || pm.is_empty())
             && (pm.is_empty() || coverage == crate::CoverageModel::ExactAreaFraction)
             && let Some(exact) = crate::zonal_native::compute_native_exact_polygon_stats(
@@ -259,7 +341,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 crate::plan::dims::max_size_dims(nat_w, nat_h, cap)
             }
         };
-        let cogs = [cog.clone()];
+
         let n_px = (out_w as usize) * (out_h as usize);
         // When we fell back from native exact stats because explicit `max_size > 0` required
         // downsampling, run exact analytical coverage on the `max_size`-capped output grid so
@@ -300,7 +382,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                     };
                     let raw = match render_bbox_with_request(
                         engine,
-                        &cogs,
+                        cogs,
                         &BboxRenderRequest::new(
                             eff_bbox,
                             out_w,
@@ -351,7 +433,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                     };
                     let raw = match render_bbox_with_request(
                         engine,
-                        &cogs,
+                        cogs,
                         &BboxRenderRequest::new(
                             eff_bbox,
                             out_w,
@@ -445,7 +527,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 };
                 let stat = match render_bbox_stats_in_crs(
                     engine,
-                    &cogs,
+                    cogs,
                     &BboxStatsRequest {
                         bbox: eff_bbox,
                         width: out_w,
@@ -493,7 +575,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 let desc = band_description(cog, b1);
                 let stat = match render_bbox_stats_in_crs(
                     engine,
-                    &cogs,
+                    cogs,
                     &BboxStatsRequest {
                         bbox: eff_bbox,
                         width: out_w,
@@ -525,7 +607,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
             };
             let raw = match render_bbox_with_request(
                 engine,
-                &cogs,
+                cogs,
                 &BboxRenderRequest::new(eff_bbox, out_w, out_h, &bands_req, OutputFormat::RawF32)
                     .poly_mask(Some(pm))
                     .dst_crs(dst)
@@ -576,6 +658,54 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
             (w as usize, h as usize)
         }
     };
+    if cogs.len() > 1
+        && let Some(exprs) = &opts.expressions
+    {
+        let bbox = crs
+            .wgs84_bounds(
+                &full.pixel_to_crs,
+                full.gcp_poly.as_deref(),
+                full.width,
+                full.height,
+            )
+            .to_unwrapped_bounds()
+            .to_array();
+        let mut out = serde_json::Map::new();
+        for (i, (desc, prog)) in exprs.iter().enumerate() {
+            let style = RenderStyle::ExprVm {
+                prog: crate::ExprProgram::from(prog.clone()),
+                rescale: (0., 1.),
+                colormap: ColormapName::Grayscale,
+            };
+            let expr_opts = StatsOptions {
+                hist_dtype: opts.hist_dtype.or(Some(HistDtype::for_expression(
+                    desc,
+                    cogzilla_zonal::hist_dtype_for(full.sample_type, unscale),
+                ))),
+                ..opts.clone()
+            };
+            let stat = crate::bbox::render_native_preview_stats_style(
+                engine,
+                cogs,
+                &BboxStatsRequest {
+                    bbox,
+                    width: out_w as u32,
+                    height: out_h as u32,
+                    poly_mask: None,
+                    style: &style,
+                    resample: opts.resample,
+                    nodata_override,
+                    unscale,
+                    description: desc,
+                    stats_opts: &expr_opts,
+                    ortho,
+                },
+            )
+            .await?;
+            out.insert(format!("b{}", i + 1), stat);
+        }
+        return Ok(serde_json::Value::Object(out));
+    }
     let mut ifd_idx = 0usize;
     for (i, ifd) in cog.index.ifds.iter().enumerate() {
         if (ifd.width as usize) >= out_w && (ifd.height as usize) >= out_h {
