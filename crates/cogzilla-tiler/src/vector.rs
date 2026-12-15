@@ -328,7 +328,7 @@ fn round_contour_level(k: i64, inc: f64) -> f64 {
     // Keep 15 significant digits at any scale. At large offsets even that
     // rounding can span multiple steps, so limit the change in step units.
     let clean = format!("{raw:.14e}").parse::<f64>().unwrap_or(raw);
-    if (clean - raw).abs() <= inc * 1e-9 {
+    if (clean - raw).abs() <= inc * 1e-3 {
         clean
     } else {
         raw

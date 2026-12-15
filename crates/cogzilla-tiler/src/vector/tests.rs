@@ -78,6 +78,20 @@ fn contour_extract_spec_enforces_custom_max_levels() {
 }
 
 #[test]
+fn decimal_contours_keep_upper_endpoint_at_large_offset() {
+    let spec = ContourExtractSpec::from_opts(Some(0.001), Some(8848.002), Some(8848.005)).unwrap();
+    let levels = resolve_contour_levels(8848.0, 8849.0, &spec).unwrap();
+    assert_eq!(levels, [8848.002, 8848.003, 8848.004, 8848.005]);
+}
+
+#[test]
+fn decimal_isobands_avoid_lower_sliver_at_large_offset() {
+    let spec = ContourExtractSpec::from_opts(Some(0.01), Some(101325.01), Some(101325.04)).unwrap();
+    let breaks = resolve_isoband_breaks(101325.0, 101326.0, &spec).unwrap();
+    assert_eq!(breaks, [101325.01, 101325.02, 101325.03, 101325.04]);
+}
+
+#[test]
 fn narrow_isoband_range_at_large_elevation() {
     let spec = ContourExtractSpec::from_opts(Some(1e-6), None, None).unwrap();
     let breaks = resolve_isoband_breaks(1024.0, 1024.000010, &spec).unwrap();
