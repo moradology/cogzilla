@@ -9,7 +9,7 @@ use cogzilla_tiler::{
     DatasetInfo, DatasetReader, DatasetStatsOpts, GeoBox, GeoparquetCatalog, GeoparquetOptions,
     MosaicJsonCatalog, MosaicQuery, MosaicReader, OrthoOptions, OutputFormat, PointOpts, ReadOpts,
     RenderOptions, RenderPlan, ResampleMode, SceneCatalog, Selection, StacItem, StacReader,
-    StatsOptions, TilerContext, TilerError, TilerOutputFormat, ZarrOpenOpts, ZarrReader,
+    StatsOptions, Target, TilerContext, TilerError, TilerOutputFormat, ZarrOpenOpts, ZarrReader,
     is_geoparquet_catalog_uri, load_catalog_json_str, lookup_tms, stac_item_from_json,
     wgs84_bbox_to_3857,
 };
@@ -21,7 +21,7 @@ use pyo3::types::{PyBytes, PyDict};
 use crate::context::{AsyncHandle, ContextInner, PyContext, resolve_context};
 use crate::error::{BadRequestError, CogzillaError, catalog_err, io_err, tiler_err, tms_err};
 use crate::ffi_buffer::py_buffer_to_bytes;
-use crate::geobox::PyGeoBox;
+use crate::geobox::{PyGeoBox, format_crs};
 use crate::raster::PyRasterArray;
 use crate::store::PyByteStore;
 use crate::table::{PyTable, json_to_py, py_to_json};
@@ -252,6 +252,19 @@ fn tile_geobox_for(tms: &str, z: u8, x: u32, y: u32, tile_size: Option<u32>) -> 
     let def = lookup_tms(tms)
         .ok_or_else(|| BadRequestError::new_err(format!("unknown TileMatrixSet '{tms}'")))?;
     GeoBox::from_tms_tile(def, z, x, y, tile_size).map_err(tms_err)
+}
+
+fn resolve_geobox(
+    reader: &AnyReader,
+    geobox: Option<&PyGeoBox>,
+    max_size: u32,
+) -> PyResult<GeoBox> {
+    match geobox {
+        Some(grid) => Ok(grid.inner.clone()),
+        None => Target::preview(max_size)
+            .geobox(|| reader.try_info())
+            .map_err(tiler_err),
+    }
 }
 
 fn info_to_pydict<'py>(py: Python<'py>, info: &DatasetInfo) -> PyResult<Bound<'py, PyDict>> {
@@ -538,10 +551,10 @@ impl PyDatasetReader {
     fn render_geobox<'py>(
         &self,
         py: Python<'py>,
+        reader: AnyReader,
         gbox: GeoBox,
         params: RenderGeoboxParams<'_>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let reader = self.current_reader(py)?;
         let plan = build_render_plan(|| reader.band_count(), params)?;
         let out = self.ctx.run_gil_free(
             py,
@@ -559,8 +572,50 @@ impl PyDatasetReader {
         info_to_pydict(py, &reader.info())
     }
 
+    /// Source CRS, or None for a dataset without a single known CRS.
+    #[getter]
+    fn crs(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        Ok(self.current_reader(py)?.info().crs.as_ref().map(format_crs))
+    }
+
+    /// WGS84 extent (west, south, east, north), as in info()["bounds_wgs84"].
+    #[getter]
+    fn bounds(&self, py: Python<'_>) -> PyResult<(f64, f64, f64, f64)> {
+        Ok(self.current_reader(py)?.info().bounds_wgs84.into())
+    }
+
+    #[getter]
+    fn band_names(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        let info = self.current_reader(py)?.info();
+        let mut names = info.band_descriptions;
+        names.resize(usize::from(info.band_count), String::new());
+        for (i, name) in names.iter_mut().enumerate() {
+            if name.is_empty() {
+                *name = format!("b{}", i + 1);
+            }
+        }
+        Ok(names)
+    }
+
+    /// Full-resolution grid, using WGS84 when no native affine is available.
+    /// Virtual datasets without pixel dimensions use a 1024-pixel preview.
+    #[getter]
+    fn geobox(&self, py: Python<'_>) -> PyResult<PyGeoBox> {
+        let info = self.current_reader(py)?.try_info().map_err(tiler_err)?;
+        let max_size = if info.width == 0 || info.height == 0 {
+            1024
+        } else {
+            0
+        };
+        Target::preview(max_size)
+            .geobox(|| Ok(info))
+            .map(PyGeoBox::from_geobox)
+            .map_err(tiler_err)
+    }
+
+    /// Read an explicit grid or a preview capped at max_size pixels on its longest side.
     #[pyo3(signature = (
-        geobox,
+        geobox=None,
         bands=None,
         expression=None,
         resample=None,
@@ -569,13 +624,14 @@ impl PyDatasetReader {
         ortho_dem=None,
         *,
         bidx=None,
-        resampling=None
+        resampling=None,
+        max_size=1024
     ))]
     #[allow(clippy::too_many_arguments)]
     fn read(
         &self,
         py: Python<'_>,
-        geobox: &PyGeoBox,
+        geobox: Option<&PyGeoBox>,
         bands: Option<Vec<u16>>,
         expression: Option<&str>,
         resample: Option<&str>,
@@ -584,6 +640,7 @@ impl PyDatasetReader {
         ortho_dem: Option<String>,
         bidx: Option<PyBandIndex>,
         resampling: Option<&str>,
+        max_size: u32,
     ) -> PyResult<PyRasterArray> {
         let resolved_bands = resolve_bands_arg(bidx, bands)?;
         let resolved_resample = resolve_resampling_arg(resampling, resample, "bilinear")?;
@@ -596,7 +653,7 @@ impl PyDatasetReader {
             ortho_dem,
         )?;
         let reader = self.current_reader(py)?;
-        let gbox = geobox.inner.clone();
+        let gbox = resolve_geobox(&reader, geobox, max_size)?;
         let buf = self.ctx.run_gil_free(
             py,
             async move { reader.read(&gbox, &opts).await },
@@ -659,8 +716,9 @@ impl PyDatasetReader {
         Ok(PyRasterArray::from_buffer(buf))
     }
 
+    /// Render an explicit grid or a preview capped at max_size pixels on its longest side.
     #[pyo3(signature = (
-        geobox,
+        geobox=None,
         format="png",
         bands=None,
         expression=None,
@@ -674,13 +732,14 @@ impl PyDatasetReader {
         bidx=None,
         resampling=None,
         colormap_name=None,
-        return_mask=None
+        return_mask=None,
+        max_size=1024
     ))]
     #[allow(clippy::too_many_arguments)]
     fn render<'py>(
         &self,
         py: Python<'py>,
-        geobox: &PyGeoBox,
+        geobox: Option<&PyGeoBox>,
         format: &str,
         bands: Option<Vec<u16>>,
         expression: Option<&str>,
@@ -694,13 +753,17 @@ impl PyDatasetReader {
         resampling: Option<&str>,
         colormap_name: Option<&str>,
         return_mask: Option<bool>,
+        max_size: u32,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let resolved_bands = resolve_bands_arg(bidx, bands)?;
         let resolved_resample = resolve_resampling_arg(resampling, resample, "bilinear")?;
         let resolved_colormap = resolve_colormap_arg(colormap_name, colormap)?;
+        let reader = self.current_reader(py)?;
+        let gbox = resolve_geobox(&reader, geobox, max_size)?;
         self.render_geobox(
             py,
-            geobox.inner.clone(),
+            reader,
+            gbox,
             RenderGeoboxParams {
                 format,
                 bands: resolved_bands,
@@ -766,6 +829,7 @@ impl PyDatasetReader {
         let gbox = tile_geobox_for(tms, z, x, y, Some(tile_size))?;
         self.render_geobox(
             py,
+            self.current_reader(py)?,
             gbox,
             RenderGeoboxParams {
                 format,
@@ -915,6 +979,60 @@ impl PyDatasetReader {
             self.ctx
                 .run_gil_free(py, async move { reader.statistics(&opts).await }, tiler_err)?;
         json_to_py(py, &res.to_json())
+    }
+
+    /// Compute zonal statistics using this reader's context unless ctx is supplied.
+    #[pyo3(signature = (
+        zones,
+        stats=None,
+        exact=true,
+        bands=None,
+        expression=None,
+        unscale=false,
+        nodata=None,
+        max_size=1024,
+        id_field=None,
+        ctx=None,
+        resample=None,
+        *,
+        bidx=None,
+        resampling=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn zonal_stats(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        zones: &Bound<'_, PyAny>,
+        stats: Option<Vec<String>>,
+        exact: bool,
+        bands: Option<Vec<u16>>,
+        expression: Option<&str>,
+        unscale: bool,
+        nodata: Option<f64>,
+        max_size: u32,
+        id_field: Option<String>,
+        ctx: Option<&PyContext>,
+        resample: Option<&str>,
+        bidx: Option<PyBandIndex>,
+        resampling: Option<&str>,
+    ) -> PyResult<PyTable> {
+        crate::zonal::zonal_stats(
+            py,
+            slf.as_any(),
+            zones,
+            stats,
+            exact,
+            bands,
+            expression,
+            unscale,
+            nodata,
+            max_size,
+            id_field,
+            ctx,
+            resample,
+            bidx,
+            resampling,
+        )
     }
 
     /// Explicit idempotent close hook for context-manager lifecycle parity.
@@ -1069,6 +1187,48 @@ impl PyCatalog {
 
 #[pymethods]
 impl PyCatalog {
+    /// Build a mosaic using this catalog's context unless ctx is supplied.
+    #[pyo3(signature = (
+        assets=None,
+        pixel_selection="first",
+        filter=None,
+        datetime=None,
+        collections=None,
+        max_scenes=None,
+        ctx=None,
+        *,
+        scan_limit=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn mosaic(
+        &self,
+        py: Python<'_>,
+        assets: Option<Vec<String>>,
+        pixel_selection: &str,
+        filter: Option<String>,
+        datetime: Option<String>,
+        collections: Option<Vec<String>>,
+        max_scenes: Option<usize>,
+        ctx: Option<&PyContext>,
+        scan_limit: Option<usize>,
+    ) -> PyResult<Py<PyMosaicReader>> {
+        Py::new(
+            py,
+            PyMosaicReader::new(
+                py,
+                self,
+                assets,
+                pixel_selection,
+                filter,
+                datetime,
+                collections,
+                max_scenes,
+                ctx,
+                scan_limit,
+            )?,
+        )
+    }
+
     /// Query matching scenes from the catalog, returning a [`Table`] implementing
     /// `__arrow_c_stream__` and `.to_dicts()`.
     #[pyo3(signature = (

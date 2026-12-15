@@ -180,10 +180,18 @@ class Table:
     def __len__(self) -> int: ...
 
 class DatasetReader:
+    @property
+    def crs(self) -> str | None: ...
+    @property
+    def bounds(self) -> tuple[float, float, float, float]: ...
+    @property
+    def band_names(self) -> list[str]: ...
+    @property
+    def geobox(self) -> GeoBox: ...
     def info(self) -> dict[str, Any]: ...
     def read(
         self,
-        geobox: GeoBox,
+        geobox: GeoBox | None = None,
         bands: Sequence[int] | None = None,
         expression: str | None = None,
         resample: str | None = None,
@@ -193,6 +201,7 @@ class DatasetReader:
         *,
         bidx: int | Sequence[int] | None = None,
         resampling: str | None = None,
+        max_size: int = 1024,
     ) -> RasterArray: ...
     def read_tile(
         self,
@@ -213,7 +222,7 @@ class DatasetReader:
     ) -> RasterArray: ...
     def render(
         self,
-        geobox: GeoBox,
+        geobox: GeoBox | None = None,
         format: str = "png",
         bands: Sequence[int] | None = None,
         expression: str | None = None,
@@ -228,6 +237,7 @@ class DatasetReader:
         resampling: str | None = None,
         colormap_name: str | None = None,
         return_mask: bool | None = None,
+        max_size: int = 1024,
     ) -> bytes: ...
     def render_tile(
         self,
@@ -273,6 +283,23 @@ class DatasetReader:
         nodata: float | None = None,
         ortho_dem: str | None = None,
     ) -> dict[str, Any]: ...
+    def zonal_stats(
+        self,
+        zones: Any,
+        stats: Sequence[str] | None = None,
+        exact: bool = True,
+        bands: Sequence[int] | None = None,
+        expression: str | None = None,
+        unscale: bool = False,
+        nodata: float | None = None,
+        max_size: int = 1024,
+        id_field: str | None = None,
+        ctx: Context | None = None,
+        resample: str | None = None,
+        *,
+        bidx: int | Sequence[int] | None = None,
+        resampling: str | None = None,
+    ) -> Table: ...
     def statistics(
         self,
         bands: Sequence[int] | None = None,
@@ -304,6 +331,18 @@ class ZarrReader(DatasetReader): ...
 class StacReader(DatasetReader): ...
 
 class Catalog:
+    def mosaic(
+        self,
+        assets: Sequence[str] | None = None,
+        pixel_selection: str = "first",
+        filter: str | None = None,
+        datetime: str | None = None,
+        collections: Sequence[str] | None = None,
+        max_scenes: int | None = None,
+        ctx: Context | None = None,
+        *,
+        scan_limit: int | None = None,
+    ) -> MosaicReader: ...
     def search(
         self,
         bbox: Sequence[float] | None = None,

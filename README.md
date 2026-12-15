@@ -102,6 +102,26 @@ Mount the same routes directly inside your own `axum` or `tower` app via [`cogzi
 cogzilla-api = { version = "0.16", features = ["tower"] }
 ```
 
+**Python** · Read a preview into xarray (up to 1024 pixels on the longest side).
+
+```python
+import cogzilla
+
+data = cogzilla.open_cog(url).read().to_xarray()
+```
+
+**JavaScript / WASM** · Render a PNG tile in the browser.
+
+```js
+import { createRenderer } from '@cogzilla/wasm';
+
+const renderer = await createRenderer();
+const cog = await renderer.openCog(url);
+const tile = { z: 0, x: 0, y: 0 };
+const png = await cog.renderTile(tile);
+renderer.dispose();
+```
+
 ## What it does
 
 - **TiTiler-compatible API:** `/cog` (tiles, WMS, viewer, previews, crops, point/profile, statistics), `/stac`, `/mosaicjson`, `/mosaic` (STAC-GeoParquet), `/zarr` (Zarr v2/v3, sharding, Icechunk, Kerchunk, GeoZarr/OME-Zarr), `/pmtiles`, `/algorithms`, `/colorMaps`, `/tileMatrixSets`, and optional [pgSTAC](docs/api.md#pgstac).

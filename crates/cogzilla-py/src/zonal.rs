@@ -558,13 +558,13 @@ pub fn zonal_stats(
         ZonesInput::GeoJson(py_to_json(py, zones)?)
     };
 
-    let context = resolve_context(ctx)?;
-    let tiler = context.tiler().map_err(CogzillaError::new_err)?;
-    let store = tiler.store.clone();
-
     let reader_ref = ds.extract::<PyRef<'_, PyDatasetReader>>().map_err(|_| {
         PyValueError::new_err("ds must be a CogReader, ZarrReader, StacReader, or MosaicReader")
     })?;
+    let context = ctx.map_or(&reader_ref.ctx, |c| &c.inner);
+    let tiler = context.tiler().map_err(CogzillaError::new_err)?;
+    let store = tiler.store.clone();
+
     let reader = Arc::new(reader_ref.current_reader(py)?);
     let records = context.run_gil_free(
         py,
