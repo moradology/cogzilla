@@ -834,3 +834,32 @@ fn safe_rescale_denom_handles_tiny_nan_zero_and_infinite_spans() {
     assert_eq!(255.0 / safe_rescale_denom(-3e38, 3e38), 0.0);
     assert_eq!(safe_rescale_denom(10.0, 2.0), -8.0);
 }
+
+#[test]
+fn rescale_preserves_integer_endpoints() {
+    for span in 1..=u16::MAX {
+        let (min, max) = (27.0, 27.0 + f32::from(span));
+        let ramp = RescaleSpec::new(min, max);
+        assert_eq!(ramp.apply_u8(min), 0, "span {span}");
+        assert_eq!(ramp.apply_u8(max), 255, "span {span}");
+    }
+    let values = [0., 27., 130.5, 234., 255., f32::NAN];
+    assert_eq!(
+        values.map(|v| RescaleSpec::new(27., 234.).apply_u8(v)),
+        [0, 0, 127, 255, 255, 0]
+    );
+    assert_eq!(
+        values.map(|v| RescaleSpec::new(234., 27.).apply_u8(v)),
+        [255, 255, 127, 0, 0, 0]
+    );
+    assert_eq!(
+        values.map(|v| RescaleSpec::new(27., 27.).apply_u8(v)),
+        [0, 0, 255, 255, 255, 0]
+    );
+    for ramp in [
+        RescaleSpec::new(f32::NAN, 234.),
+        RescaleSpec::new(27., f32::NAN),
+    ] {
+        assert_eq!(values.map(|v| ramp.apply_u8(v)), [0; 6]);
+    }
+}

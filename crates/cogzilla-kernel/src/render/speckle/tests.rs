@@ -26,11 +26,11 @@ fn lee_uses_local_moments_and_is_invariant_to_power_units() {
         to_db: false,
     };
     let row = [2.0_f32.powi(30), 0.0, 9.0, 0.0];
-    assert_eq!(speckle_filter_unpadded(&row, 4, 1, alg)[2], 4.5);
+    assert_eq!(speckle_filter_unpadded(&row, 4, 1, alg)[2], 6.0);
     for s in [1.0, 2.0_f32.powi(-42)] {
         let mut patch = [0.0; 9];
         patch[4] = 9.0 * s;
-        assert_eq!(speckle_filter_plane(&patch, 1, 1, alg), [4.5 * s]);
+        assert_eq!(speckle_filter_plane(&patch, 1, 1, alg), [8.0 * s]);
     }
 }
 
@@ -185,7 +185,7 @@ fn shifted_sat_matches_naive_window_on_large_offset_and_negative_zero_nan() {
             let want = if mu <= 0.0 || var == 0.0 {
                 if mu > 0.0 || z <= 0.0 { mu } else { z }
             } else {
-                let k = ((var - mu * mu * cu2) / (var * (1.0 + cu2))).clamp(0.0, 1.0);
+                let k = ((var - mu * mu * cu2) / var).clamp(0.0, 1.0);
                 mu + k * (z - mu)
             } as f32;
             assert!(
@@ -301,7 +301,7 @@ fn brute_force_refined_lee_pixel(
                 (3, false) => wx + wy >= sx + sy,
                 _ => unreachable!(),
             };
-            if keep {
+            if keep || best_g == 0.0 {
                 let v = plane[wy * pw + wx] as f64;
                 if v.is_finite() {
                     vals.push(v);
@@ -329,7 +329,7 @@ fn brute_force_refined_lee_pixel(
     if mu <= 0.0 || var == 0.0 {
         (if mu > 0.0 || z <= 0.0 { mu } else { z }) as f32
     } else {
-        let k = ((var - mu * mu * cu2) / (var * (1.0 + cu2))).clamp(0.0, 1.0);
+        let k = ((var - mu * mu * cu2) / var).clamp(0.0, 1.0);
         (mu + k * (z - mu)) as f32
     }
 }
@@ -646,4 +646,33 @@ fn two_band_speckle_rejects_visual_formats_but_keeps_raw() {
     )
     .unwrap();
     assert_eq!(raw.len(), N * N * 4 * 2);
+}
+
+#[test]
+fn lee_and_refined_lee_use_lee_weight_on_symmetric_point_target() {
+    // Mean 2, population variance 8, one look (#3000).
+    for (model, weight, output) in [
+        (SpeckleWeightModel::Lee1980, 0.5, 6.0),
+        (SpeckleWeightModel::Kuan1985, 0.25, 4.0),
+    ] {
+        let w = model.weight(8.0 / 4.0, 1.0);
+        assert_eq!(w, weight);
+        assert_eq!(2.0 + w * (10.0 - 2.0), output);
+    }
+    let mut patch = [1.0; 9];
+    patch[4] = 10.0;
+    for alg in [
+        SpeckleAlgorithm::Lee {
+            window: 3,
+            looks: 1.0,
+            to_db: false,
+        },
+        SpeckleAlgorithm::RefinedLee {
+            window: 3,
+            looks: 1.0,
+            to_db: false,
+        },
+    ] {
+        assert_eq!(speckle_filter_plane(&patch, 1, 1, alg), [6.0]);
+    }
 }

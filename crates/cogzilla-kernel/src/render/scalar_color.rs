@@ -46,6 +46,7 @@ enum ColorizerMode<'a> {
     Custom {
         cmap: &'a CustomColormapLookup,
         formula: Option<&'a ColorFormula>,
+        palette_alpha: bool,
     },
 }
 
@@ -78,6 +79,7 @@ impl<'a> ScalarColorizer<'a> {
             ColorizerMode::Custom {
                 cmap,
                 formula: color_formula,
+                palette_alpha: true,
             }
         } else {
             let lut = colormap.lut();
@@ -97,6 +99,14 @@ impl<'a> ScalarColorizer<'a> {
         Self { rmin, rmax, mode }
     }
 
+    /// Ignore palette opacity for unmasked output, keeping missing samples transparent.
+    pub fn with_palette_alpha(mut self, enabled: bool) -> Self {
+        if let ColorizerMode::Custom { palette_alpha, .. } = &mut self.mode {
+            *palette_alpha = enabled;
+        }
+        self
+    }
+
     /// Map a single `f32` sample to packed `[R, G, B, A]`. Non-finite samples return `[0; 4]`.
     #[inline]
     pub fn rgba(&self, val: f32) -> [u8; 4] {
@@ -111,8 +121,15 @@ impl<'a> ScalarColorizer<'a> {
             ColorizerMode::NamedWithFormula(table) => {
                 table[usize::from(rescale_byte(val, self.rmin, self.rmax))]
             }
-            ColorizerMode::Custom { cmap, formula } => {
+            ColorizerMode::Custom {
+                cmap,
+                formula,
+                palette_alpha,
+            } => {
                 let mut px = cmap.color(val, self.rmin, self.rmax);
+                if !palette_alpha {
+                    px[3] = 255;
+                }
                 if px[3] != 0
                     && let Some(cf) = formula
                 {
@@ -122,6 +139,13 @@ impl<'a> ScalarColorizer<'a> {
                 px
             }
         }
+    }
+
+    /// Colorize a plane into a newly allocated packed RGBA buffer.
+    pub fn colorize(&self, plane: &[f32]) -> Vec<u8> {
+        let mut rgba = vec![0u8; plane.len() * 4];
+        self.colorize_into(&mut rgba, plane);
+        rgba
     }
 
     /// Colorize `plane` into the packed RGBA destination slice `dst` (`dst.len() >= plane.len() * 4`).
@@ -161,11 +185,18 @@ impl<'a> ScalarColorizer<'a> {
                     }
                 }
             }
-            ColorizerMode::Custom { cmap, formula } => {
+            ColorizerMode::Custom {
+                cmap,
+                formula,
+                palette_alpha,
+            } => {
                 let rmin = self.rmin;
                 for (px, &val) in active.chunks_exact_mut(4).zip(plane) {
                     if val.is_finite() {
                         px.copy_from_slice(&cmap.color(val, rmin, self.rmax));
+                        if !palette_alpha {
+                            px[3] = 255;
+                        }
                     } else {
                         px.copy_from_slice(&[0; 4]);
                     }
@@ -191,10 +222,7 @@ pub fn colorize_f32_plane_rgba(
     custom: Option<&CustomColormapLookup>,
     color_formula: Option<&ColorFormula>,
 ) -> Vec<u8> {
-    let colorizer = ScalarColorizer::new(rescale, colormap, custom, color_formula);
-    let mut rgba = vec![0u8; plane.len() * 4];
-    colorizer.colorize_into(&mut rgba, plane);
-    rgba
+    ScalarColorizer::new(rescale, colormap, custom, color_formula).colorize(plane)
 }
 
 #[cfg(test)]

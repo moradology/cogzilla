@@ -1146,16 +1146,14 @@ impl<T: Sample> Fold<T> {
                 }
                 let mut values = vec![T::NAN; len];
                 let mut column: Vec<T> = Vec::with_capacity(self.scenes);
-                let finite_only = !matches!(self.method, Selection::Median);
+                use cogzilla_raster::{PopulationPolicy, filter_quantile_population};
                 for (i, out) in values.iter_mut().enumerate() {
                     column.clear();
-                    column.extend(all.iter().map(|scene| scene[i]).filter(|v| {
-                        if finite_only {
-                            v.is_finite()
-                        } else {
-                            !v.is_nan()
-                        }
-                    }));
+                    column.extend(filter_quantile_population(
+                        all.iter().map(|scene| scene[i]),
+                        PopulationPolicy::FiniteOnly,
+                        T::to_f64,
+                    ));
                     let n = column.len();
                     if n == 0 {
                         continue;

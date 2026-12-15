@@ -17,9 +17,9 @@ use super::{
     AxisTapTable, OutputFormat, ResampleMode, SCRATCH, SeparableTables, SingleBandStyle,
     SingleBlockRef, build_plte_nodata, build_plte_opaque, coord_plan_scale, empty_tile_bytes,
     encode_rgba_or_rgb_tail_wh, fast_floor_i32, for_each_pixel_in_row, nearest_block_index,
-    nearest_index, plan_separable_conv_scale, render_eval_fn, render_plane_single, rescale_u8,
-    safe_rescale_denom, sample_bilinear_outlined, sample_cubic, sample_general_unwidened,
-    sample_val, widened_plane, widened_plane_separable_into_with_tables,
+    nearest_index, plan_separable_conv_scale, render_eval_fn, render_plane_single,
+    sample_bilinear_outlined, sample_cubic, sample_general_unwidened, sample_val, widened_plane,
+    widened_plane_separable_into_with_tables,
 };
 
 thread_local! {
@@ -830,9 +830,7 @@ pub(super) fn encode_single_band_f32_rows_wh<const CLEAN: bool>(
     row_f32: &mut [f32],
     mut sample_row: impl FnMut(usize, &mut [f32]),
 ) -> Bytes {
-    let range = safe_rescale_denom(style.rescale_min, style.rescale_max);
-    let inv_range = 255.0 / range;
-    let min_val = style.rescale_min;
+    let ramp = cogzilla_raster::RescaleSpec::new(style.rescale_min, style.rescale_max);
 
     if CLEAN {
         return encode_opaque_u8_index_rows_wh(
@@ -844,7 +842,7 @@ pub(super) fn encode_single_band_f32_rows_wh<const CLEAN: bool>(
             |py, row_idx| {
                 sample_row(py, row_f32);
                 for px in 0..width {
-                    row_idx[px] = rescale_u8(row_f32[px], inv_range, min_val);
+                    row_idx[px] = ramp.apply_u8(row_f32[px]);
                 }
             },
         );
@@ -870,7 +868,7 @@ pub(super) fn encode_single_band_f32_rows_wh<const CLEAN: bool>(
                             row_ga[off] = 0;
                             row_ga[off + 1] = 0;
                         } else {
-                            row_ga[off] = rescale_u8(val, inv_range, min_val);
+                            row_ga[off] = ramp.apply_u8(val);
                             row_ga[off + 1] = 255;
                         }
                     }
@@ -893,7 +891,7 @@ pub(super) fn encode_single_band_f32_rows_wh<const CLEAN: bool>(
                         row_idx[px] = if val.is_nan() {
                             0
                         } else {
-                            pal.index(rescale_u8(val, inv_range, min_val))
+                            pal.index(ramp.apply_u8(val))
                         };
                     }
                     filter_sub_u8_row(row_idx, &mut img_buf[py * stride..(py + 1) * stride]);
@@ -926,7 +924,7 @@ pub(super) fn encode_single_band_f32_rows_wh<const CLEAN: bool>(
                     let px_u32 = if val.is_nan() {
                         0
                     } else {
-                        lut.rgba_u32()[usize::from(rescale_u8(val, inv_range, min_val))]
+                        lut.rgba_u32()[usize::from(ramp.apply_u8(val))]
                     };
                     let off = row_off + px * 4;
                     buf[off..off + 4].copy_from_slice(&px_u32.to_le_bytes());
@@ -1113,9 +1111,7 @@ fn render_single_specialized_sink<const N: usize, const BILINEAR: bool, const CL
                 return None;
             }
             SingleBandSink::Bytes(style) => {
-                let range = safe_rescale_denom(style.rescale_min, style.rescale_max);
-                let inv_range = 255.0 / range;
-                let min_val = style.rescale_min;
+                let ramp = cogzilla_raster::RescaleSpec::new(style.rescale_min, style.rescale_max);
                 let max_y = (blk.height() as i32 - 1).max(0);
                 let br = blk.base_row();
                 match style.format {
@@ -1147,8 +1143,7 @@ fn render_single_specialized_sink<const N: usize, const BILINEAR: bool, const CL
                                         |py, row_idx| {
                                             let row = &flat[y_row(py) * row_stride..];
                                             for px in 0..N {
-                                                row_idx[px] =
-                                                    rescale_u8(row[x_idx[px]], inv_range, min_val);
+                                                row_idx[px] = ramp.apply_u8(row[x_idx[px]]);
                                             }
                                         },
                                     )
@@ -1161,11 +1156,7 @@ fn render_single_specialized_sink<const N: usize, const BILINEAR: bool, const CL
                                         |py, row_idx| {
                                             let row = &flat[y_row(py) * row_stride..];
                                             for px in 0..N {
-                                                row_idx[px] = rescale_u8(
-                                                    row[x_idx[px]] as f32,
-                                                    inv_range,
-                                                    min_val,
-                                                );
+                                                row_idx[px] = ramp.apply_u8(row[x_idx[px]] as f32);
                                             }
                                         },
                                     )
@@ -1173,7 +1164,7 @@ fn render_single_specialized_sink<const N: usize, const BILINEAR: bool, const CL
                                 SingleBlockRef::U8(flat, _, _, row_stride) => {
                                     let mut u8_lut = [0u8; 256];
                                     for i in 0..256 {
-                                        u8_lut[i] = rescale_u8(i as f32, inv_range, min_val);
+                                        u8_lut[i] = ramp.apply_u8(i as f32);
                                     }
                                     encode_opaque_u8_index_rows::<N>(
                                         style,

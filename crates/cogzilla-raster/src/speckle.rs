@@ -2,6 +2,7 @@
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SpeckleAlgorithm {
     /// Lee (1980) local-statistics MMSE speckle filter in linear power domain.
+    /// Uses [Lee weighting](crate::SpeckleWeightModel::Lee1980) on the full window.
     Lee {
         /// Odd filter kernel width in pixels (`3..=15`, default `7`).
         window: u8,
@@ -20,6 +21,7 @@ pub enum SpeckleAlgorithm {
         to_db: bool,
     },
     /// Lee (1981) 8-directional edge-aligned Refined Lee speckle filter in linear power domain.
+    /// Uses the same Lee weight on directional statistics, or the full window without an edge.
     RefinedLee {
         /// Odd filter kernel width in pixels (`3..=15`, default `7`).
         window: u8,

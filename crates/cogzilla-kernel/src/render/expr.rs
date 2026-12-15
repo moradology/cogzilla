@@ -16,8 +16,7 @@ use super::single_band::render_single_from_rows;
 use super::{
     OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SingleBlockRef, WidenedSampler,
     coord_plan_scale, empty_tile_bytes, for_each_pixel_in_row, plan_separable_conv_scale,
-    plan_widened_scale, rescale_u8, safe_rescale_denom, sample_cubic, sample_general_unwidened,
-    sample_nearest, widened_plane,
+    plan_widened_scale, sample_cubic, sample_general_unwidened, sample_nearest, widened_plane,
 };
 
 // ============================================================================
@@ -269,12 +268,7 @@ pub fn render_sar_rgb<const N: usize>(
     }
     let clean = srcs.iter().all(super::clean_sampler(plan, style.resample));
 
-    let inv = [
-        255.0 / safe_rescale_denom(style.rescale_min[0], style.rescale_max[0]),
-        255.0 / safe_rescale_denom(style.rescale_min[1], style.rescale_max[1]),
-        255.0 / safe_rescale_denom(style.rescale_min[2], style.rescale_max[2]),
-    ];
-    let mins = style.rescale_min;
+    let ramps = style.ramps();
     let (scale_x, scale_y) = coord_plan_scale(plan);
     let widen = style.resample != ResampleMode::Nearest
         && plan_widened_scale(plan, style.resample).is_some();
@@ -342,9 +336,9 @@ pub fn render_sar_rgb<const N: usize>(
                     if r.is_nan() || g.is_nan() {
                         row_rgba[off..off + 4].fill(0);
                     } else {
-                        row_rgba[off] = rescale_u8(r, inv[0], mins[0]);
-                        row_rgba[off + 1] = rescale_u8(g, inv[1], mins[1]);
-                        row_rgba[off + 2] = rescale_u8(b, inv[2], mins[2]);
+                        row_rgba[off] = ramps[0].apply_u8(r);
+                        row_rgba[off + 1] = ramps[1].apply_u8(g);
+                        row_rgba[off + 2] = ramps[2].apply_u8(b);
                         row_rgba[off + 3] = 255;
                     }
                 });

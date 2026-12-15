@@ -7,16 +7,14 @@
 use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_proj::CoordPlan;
 pub use cogzilla_raster::SpeckleAlgorithm;
+use cogzilla_raster::SpeckleWeightModel;
 
 use crate::bandmath::{SpectralExpr, fast_db_from_power};
 use crate::source::BandSource;
 
 use super::dem::sample_halo_plane_into;
 use super::expr::render_plane_single;
-use super::{
-    OutputFormat, ResampleMode, RgbStyle, SCRATCH, SingleBandStyle, empty_tile_bytes, rescale_u8,
-    safe_rescale_denom,
-};
+use super::{OutputFormat, ResampleMode, RgbStyle, SCRATCH, SingleBandStyle, empty_tile_bytes};
 
 #[inline(always)]
 fn eval_speckle_pixel(z: f64, s: f64, q: f64, n: u32, mu0: f64, alg: SpeckleAlgorithm) -> f64 {
@@ -45,7 +43,7 @@ fn eval_speckle_pixel(z: f64, s: f64, q: f64, n: u32, mu0: f64, alg: SpeckleAlgo
         let ci2 = var / (mu * mu);
         match alg {
             SpeckleAlgorithm::Lee { .. } | SpeckleAlgorithm::RefinedLee { .. } => {
-                let w = ((1.0 - cu2 / ci2) / (1.0 + cu2)).clamp(0.0, 1.0);
+                let w = SpeckleWeightModel::Lee1980.weight(ci2, cu2);
                 mu + w * (z - mu)
             }
             SpeckleAlgorithm::GammaMap { .. } => {
@@ -344,6 +342,12 @@ fn eval_refined_lee_pixel(z: f64, sx: usize, sy: usize, ctx: &RefinedLeeCtx<'_>)
     let b3 = (m[1][2] + m[2][1] + m[2][2]) / 3.0;
     let g3 = (b3 - a3).abs();
 
+    // With no directional contrast, selecting an arbitrary half-window
+    // biases the local moments (e.g. an isolated point on a flat background).
+    let scale = m.iter().flatten().fold(1.0_f64, |acc, &v| acc.max(v.abs()));
+    if g0.max(g1).max(g2).max(g3) <= 1e-12 * scale {
+        return eval_speckle_pixel(z, full_s, full_q, full_n, mu0, alg);
+    }
     let mut best_dir = 0u8;
     let mut best_g = g0;
     if g1 > best_g {
@@ -752,12 +756,7 @@ fn encode_rgb_planes<const N: usize>(
     b_plane: &[f32],
     style: &RgbStyle,
 ) -> Bytes {
-    let mins = style.rescale_min;
-    let inv = [
-        255.0 / safe_rescale_denom(mins[0], style.rescale_max[0]),
-        255.0 / safe_rescale_denom(mins[1], style.rescale_max[1]),
-        255.0 / safe_rescale_denom(mins[2], style.rescale_max[2]),
-    ];
+    let ramps = style.ramps();
     let npix = N * N;
     match style.format {
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
@@ -785,21 +784,9 @@ fn encode_rgb_planes<const N: usize>(
                     if r.is_nan() && g.is_nan() && b.is_nan() {
                         row_rgba[off..off + 4].fill(0);
                     } else {
-                        row_rgba[off] = if r.is_nan() {
-                            0
-                        } else {
-                            rescale_u8(r, inv[0], mins[0])
-                        };
-                        row_rgba[off + 1] = if g.is_nan() {
-                            0
-                        } else {
-                            rescale_u8(g, inv[1], mins[1])
-                        };
-                        row_rgba[off + 2] = if b.is_nan() {
-                            0
-                        } else {
-                            rescale_u8(b, inv[2], mins[2])
-                        };
+                        row_rgba[off] = if r.is_nan() { 0 } else { ramps[0].apply_u8(r) };
+                        row_rgba[off + 1] = if g.is_nan() { 0 } else { ramps[1].apply_u8(g) };
+                        row_rgba[off + 2] = if b.is_nan() { 0 } else { ramps[2].apply_u8(b) };
                         row_rgba[off + 3] = 255;
                     }
                 }

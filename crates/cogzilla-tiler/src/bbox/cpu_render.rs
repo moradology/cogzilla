@@ -16,15 +16,14 @@ use super::sampler::BboxSampler;
 
 /// Three bands of band math painted as RGB: each channel's program evaluated a run of pixels
 /// at a time on the row VM (which works each value as the one-pixel VM does), each sampled at
-/// `(u_map, v_map)`, and rescaled by `rescale_min` and `inv`; a pixel with no place or a
+/// `(u_map, v_map)`, and rescaled by the channel ramps; a pixel with no place or a
 /// channel without a value is left as it is. Kept out of line, away from the other renders.
 #[inline(never)]
 fn paint_rgb_band_math(
     progs: &[crate::shims::ExprProgram; 3],
     all_srcs: &[Vec<BandSource<'_>>],
     sampler: &BboxSampler<'_>,
-    rescale_min: [f32; 3],
-    inv: [f32; 3],
+    ramps: [cogzilla_raster::RescaleSpec; 3],
     rgba: &mut [u8],
 ) {
     const RUN: usize = 64;
@@ -66,7 +65,7 @@ fn paint_rgb_band_math(
                 continue;
             }
             for c in 0..3 {
-                rgba[i * 4 + c] = ((px[c] - rescale_min[c]) * inv[c]).clamp(0.0, 255.0) as u8;
+                rgba[i * 4 + c] = ramps[c].apply_u8(px[c]);
             }
             rgba[i * 4 + 3] = 255;
         }
@@ -110,14 +109,6 @@ fn write_band_f32_into(
     Ok(())
 }
 
-fn inv_rgb(rescale_min: [f32; 3], rescale_max: [f32; 3]) -> [f32; 3] {
-    [
-        255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[0], rescale_max[0]),
-        255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[1], rescale_max[1]),
-        255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[2], rescale_max[2]),
-    ]
-}
-
 fn with_dem_src<R>(
     sampler: &BboxSampler<'_>,
     band_1based: u16,
@@ -134,10 +125,10 @@ fn with_dem_src<R>(
 }
 
 #[inline]
-fn write_rgb_px(dst: &mut [u8], rgb: [f32; 3], rescale_min: [f32; 3], inv: [f32; 3]) {
-    dst[0] = ((rgb[0] - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
-    dst[1] = ((rgb[1] - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
-    dst[2] = ((rgb[2] - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
+fn write_rgb_px(dst: &mut [u8], rgb: [f32; 3], ramps: [cogzilla_raster::RescaleSpec; 3]) {
+    dst[0] = ramps[0].apply_u8(rgb[0]);
+    dst[1] = ramps[1].apply_u8(rgb[1]);
+    dst[2] = ramps[2].apply_u8(rgb[2]);
     dst[3] = 255;
 }
 
@@ -147,11 +138,11 @@ fn paint_rgb_planes_strict(
     rescale_min: [f32; 3],
     rescale_max: [f32; 3],
 ) {
-    let inv = inv_rgb(rescale_min, rescale_max);
+    let ramps = cogzilla_raster::RescaleSpec::rgb(rescale_min, rescale_max);
     for (i, dst) in rgba.chunks_exact_mut(4).enumerate() {
         let (r, g, b) = (planes[0][i], planes[1][i], planes[2][i]);
         if !(r.is_nan() || g.is_nan() || b.is_nan()) {
-            write_rgb_px(dst, [r, g, b], rescale_min, inv);
+            write_rgb_px(dst, [r, g, b], ramps);
         }
     }
 }
@@ -411,6 +402,7 @@ pub(super) fn render_cpu_rgba(
     let npix = w * h;
     let colorizer_for = |rescale, colormap| {
         cogzilla_kernel::ScalarColorizer::new(rescale, colormap, custom_lut, color_formula)
+            .with_palette_alpha(return_mask)
     };
 
     let mut rgba = vec![0u8; npix * 4];
@@ -488,7 +480,7 @@ pub(super) fn render_cpu_rgba(
                 sampler.make_src(&r1),
                 sampler.make_src(&r2),
             );
-            let inv = inv_rgb(*rescale_min, *rescale_max);
+            let ramps = cogzilla_raster::RescaleSpec::rgb(*rescale_min, *rescale_max);
             let fill = [s0.nodata_fill(), s1.nodata_fill(), s2.nodata_fill()];
             let paint_px = |dst: &mut [u8], r: f32, g: f32, b: f32| {
                 if !(r.is_nan() && g.is_nan() && b.is_nan()) {
@@ -499,8 +491,7 @@ pub(super) fn render_cpu_rgba(
                             if g.is_nan() { fill[1] } else { g },
                             if b.is_nan() { fill[2] } else { b },
                         ],
-                        *rescale_min,
-                        inv,
+                        ramps,
                     );
                 }
             };
@@ -534,19 +525,14 @@ pub(super) fn render_cpu_rgba(
             let r0 = sampler.band_refs(bands_1based[0]);
             let r1 = sampler.band_refs(bands_1based[1]);
             let (s0, s1) = (sampler.make_src(&r0), sampler.make_src(&r1));
-            let inv = inv_rgb(*rescale_min, *rescale_max);
+            let ramps = cogzilla_raster::RescaleSpec::rgb(*rescale_min, *rescale_max);
             sampler
                 .coord_map
                 .for_each_uv_checked(probe, w, h, |i, u, v| {
                     let vv = fast_db_from_power(sampler.sample(&s0, u, v));
                     let vh = fast_db_from_power(sampler.sample(&s1, u, v));
                     if !vv.is_nan() && !vh.is_nan() {
-                        write_rgb_px(
-                            &mut rgba[i * 4..i * 4 + 4],
-                            [vv, vh, vv - vh],
-                            *rescale_min,
-                            inv,
-                        );
+                        write_rgb_px(&mut rgba[i * 4..i * 4 + 4], [vv, vh, vv - vh], ramps);
                     }
                 })?;
         }
@@ -573,7 +559,7 @@ pub(super) fn render_cpu_rgba(
                     *rescale_max,
                 );
             } else {
-                let inv = inv_rgb(*rescale_min, *rescale_max);
+                let ramps = cogzilla_raster::RescaleSpec::rgb(*rescale_min, *rescale_max);
                 let all_refs: Vec<Vec<_>> = progs
                     .iter()
                     .map(|prog| {
@@ -587,7 +573,7 @@ pub(super) fn render_cpu_rgba(
                     .iter()
                     .map(|rvec| rvec.iter().map(|r| sampler.make_src(r)).collect())
                     .collect();
-                paint_rgb_band_math(progs, &all_srcs, sampler, *rescale_min, inv, &mut rgba);
+                paint_rgb_band_math(progs, &all_srcs, sampler, ramps, &mut rgba);
             }
         }
         RenderStyle::Spectral {
@@ -666,16 +652,12 @@ pub(super) fn render_cpu_rgba(
                     .colorize_into(&mut rgba, &planes[0][..npix]);
                 formula_applied = true;
             } else if planes.len() >= 3 {
-                let inv = inv_rgb(*rescale_min, *rescale_max);
+                let ramps = cogzilla_raster::RescaleSpec::rgb(*rescale_min, *rescale_max);
                 for (i, dst) in rgba[..npix * 4].chunks_exact_mut(4).enumerate() {
                     let (r, g, b) = (planes[0][i], planes[1][i], planes[2][i]);
                     if !(r.is_nan() && g.is_nan() && b.is_nan()) {
                         let ch = |v: f32, c: usize| {
-                            if v.is_nan() {
-                                0
-                            } else {
-                                ((v - rescale_min[c]) * inv[c]).clamp(0.0, 255.0) as u8
-                            }
+                            if v.is_nan() { 0 } else { ramps[c].apply_u8(v) }
                         };
                         dst.copy_from_slice(&[ch(r, 0), ch(g, 1), ch(b, 2), 255]);
                     }

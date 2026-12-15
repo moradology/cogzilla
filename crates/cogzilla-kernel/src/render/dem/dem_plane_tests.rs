@@ -124,8 +124,7 @@ fn shaded_relief_plane_dispatch() {
         penumbra_deg: 0.0,
     };
     let style_cross = ShadedReliefStyle {
-        min_val: 0.0,
-        inv_range: 255.0 / 600.0,
+        ramp: cogzilla_raster::RescaleSpec::new(0.0, 600.0),
         lut_rgb,
         custom: None,
         alg: make_sr(false),

@@ -422,6 +422,10 @@ impl Default for RgbStyle {
 }
 
 impl RgbStyle {
+    fn ramps(&self) -> [cogzilla_raster::RescaleSpec; 3] {
+        cogzilla_raster::RescaleSpec::rgb(self.rescale_min, self.rescale_max)
+    }
+
     /// Set a uniform linear rescale range `[min, max]` mapped onto `[0, 255]` on all three RGB
     /// channels.
     ///
@@ -1989,11 +1993,6 @@ fn sample_val<const BILINEAR: bool, const CLEAN: bool>(
     } else {
         sample_nearest::<CLEAN>(src, u, v)
     }
-}
-
-#[inline(always)]
-fn rescale_u8(val: f32, inv_range: f32, min_val: f32) -> u8 {
-    ((val - min_val) * inv_range).clamp(0.0, 255.0) as u8
 }
 
 #[inline(always)]

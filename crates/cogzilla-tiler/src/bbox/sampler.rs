@@ -645,7 +645,7 @@ impl<'a> BboxSampler<'a> {
     ) -> Vec<[u8; 4]> {
         let halo = algorithm.halo_pixels().max(1) as usize;
         let ring = self.sample_halo_ring(src, halo);
-        let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
+        let ramp = cogzilla_raster::RescaleSpec::new(rescale.0, rescale.1);
         let lut_rgb = &colormap.lut().rgb();
         let (dx_m, dy_m) = if algorithm.uses_horizon_lighting() {
             self.dem_dxy(algorithm)
@@ -653,8 +653,7 @@ impl<'a> BboxSampler<'a> {
             (1.0, 1.0)
         };
         let sr_style = cogzilla_kernel::ShadedReliefStyle {
-            min_val: rescale.0,
-            inv_range: inv,
+            ramp,
             lut_rgb,
             custom: custom_lut,
             alg: algorithm,

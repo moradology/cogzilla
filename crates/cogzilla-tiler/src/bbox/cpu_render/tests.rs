@@ -149,11 +149,11 @@ fn sample_shaded_relief() -> DemAlgorithm {
 }
 
 #[test]
-fn inv_rgb_handles_normal_and_degenerate_ranges() {
-    let inv = inv_rgb([0.0, 10.0, 5.0], [255.0, 20.0, 5.0]);
-    assert!((inv[0] - 1.0).abs() < 1e-5);
-    assert!((inv[1] - 25.5).abs() < 1e-4);
-    assert!(inv[2].is_finite());
+fn rgb_ramps_handle_normal_and_degenerate_ranges() {
+    let ramps = cogzilla_raster::RescaleSpec::rgb([0.0, 10.0, 5.0], [255.0, 20.0, 5.0]);
+    assert!((ramps[0].scale() - 1.0).abs() < 1e-5);
+    assert!((ramps[1].scale() - 25.5).abs() < 1e-4);
+    assert!(ramps[2].scale().is_finite());
 }
 
 #[test]
@@ -1098,5 +1098,89 @@ fn nearest_separable_matches_exact2d_for_raw_rgba_alpha_and_terrain() {
         )
         .unwrap();
         assert_eq!(rgba_sep, rgba_ex, "RGBA mismatch for {style:?}");
+    }
+}
+
+#[test]
+fn unmasked_palette_preserves_color_at_zero_and_partial_alpha() {
+    let tiles = make_tile(vec![make_f32_band(3, 1, &[0., 1., f32::NAN])]);
+    let palette = CustomColormapLookup::from_rgba_palette(&[[12, 34, 56, 0], [21, 43, 65, 128]]);
+    let style = RenderStyle::SingleBand {
+        band_1based: 1,
+        rescale: (0., 255.),
+        colormap: ColormapName::Grayscale,
+    };
+    for map in [identity_separable(3, 1), identity_exact2d(3, 1)] {
+        let sampler = BboxSampler::new(sampler_params(3, 1, &map, &tiles));
+        let render = |mask| {
+            render_cpu_rgba(
+                &sampler,
+                &style,
+                OutputFormat::RawRgba,
+                mask,
+                Some(&palette),
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            &render(false)[..],
+            &[12, 34, 56, 255, 21, 43, 65, 255, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            &render(true)[..],
+            &[12, 34, 56, 0, 21, 43, 65, 128, 0, 0, 0, 0]
+        );
+    }
+}
+
+#[cfg(feature = "expr-vm")]
+#[test]
+fn rgb_and_expr_rgb_preserve_u8_endpoints() {
+    let tiles = make_tile(vec![DecodedBand {
+        width: 4,
+        height: 1,
+        data: BandData::U8 {
+            data: Box::new([26, 27, 234, 235]),
+            nodata: None,
+        },
+        stats: BlockStats {
+            all_nodata: false,
+            no_nodata: true,
+            min: 26.,
+            max: 235.,
+        },
+    }]);
+    let map = identity_separable(4, 1);
+    let sampler = BboxSampler::new(sampler_params(4, 1, &map, &tiles));
+    for style in [
+        RenderStyle::Rgb {
+            bands_1based: [1; 3],
+            rescale_min: [27.; 3],
+            rescale_max: [234.; 3],
+        },
+        RenderStyle::ExprRgb {
+            progs: std::array::from_fn(|_| ExprProgram::compile("b1").unwrap()),
+            rescale_min: [27.; 3],
+            rescale_max: [234.; 3],
+        },
+    ] {
+        let rgba = render_cpu_rgba(
+            &sampler,
+            &style,
+            OutputFormat::RawRgba,
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            &rgba[..],
+            &[
+                0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255
+            ]
+        );
     }
 }

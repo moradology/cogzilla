@@ -155,30 +155,29 @@ fn fused_nonclean_rgb_matches_scalar_reference_nearest_and_bilinear() {
         })
         .unwrap(),
     );
-    let inv = [255.0 / 250.0; 3];
-    let mins = [0.0; 3];
+    let ramps = [RescaleSpec::new(0.0, 250.0); 3];
     let fill = [12.0, 34.0, 56.0];
 
     for py in 0..64 {
         let mut got_nn = [0u8; 64 * 4];
         let mut ref_nn = [0u8; 64 * 4];
-        sample_rgb_row_nonclean::<64, false>(&plan, py, &srcs, inv, mins, fill, &mut got_nn);
+        sample_rgb_row_nonclean::<64, false>(&plan, py, &srcs, ramps, fill, &mut got_nn);
         for_each_pixel_in_row(&plan, py, |px, u, v| {
             let r = sample_val::<false, false>(&srcs[0], u, v);
             let g = sample_val::<false, false>(&srcs[1], u, v);
             let b = sample_val::<false, false>(&srcs[2], u, v);
-            write_rgb_nonclean_px(&mut ref_nn, px * 4, [r, g, b], inv, mins, fill);
+            write_rgb_nonclean_px(&mut ref_nn, px * 4, [r, g, b], ramps, fill);
         });
         assert_eq!(got_nn, ref_nn, "nearest mismatch on row {py}");
 
         let mut got_bi = [0u8; 64 * 4];
         let mut ref_bi = [0u8; 64 * 4];
-        sample_rgb_row_nonclean::<64, true>(&plan, py, &srcs, inv, mins, fill, &mut got_bi);
+        sample_rgb_row_nonclean::<64, true>(&plan, py, &srcs, ramps, fill, &mut got_bi);
         for_each_pixel_in_row(&plan, py, |px, u, v| {
             let r = sample_val::<true, false>(&srcs[0], u, v);
             let g = sample_val::<true, false>(&srcs[1], u, v);
             let b = sample_val::<true, false>(&srcs[2], u, v);
-            write_rgb_nonclean_px(&mut ref_bi, px * 4, [r, g, b], inv, mins, fill);
+            write_rgb_nonclean_px(&mut ref_bi, px * 4, [r, g, b], ramps, fill);
         });
         assert_eq!(got_bi, ref_bi, "bilinear mismatch on row {py}");
     }
@@ -253,7 +252,7 @@ fn sample_rgb_bilinear_row_clean_renders_two_row_partial_edge_block_via_fallback
         all_in_bounds: true,
     };
     let mut out = [0u8; 4 * 3];
-    sample_rgb_bilinear_row_clean::<4>(&plan, 0, &srcs, [1.0, 1.0, 1.0], [0.0, 0.0, 0.0], &mut out);
+    sample_rgb_bilinear_row_clean::<4>(&plan, 0, &srcs, [RescaleSpec::new(0., 255.); 3], &mut out);
     assert_eq!(out, [10, 20, 30, 10, 20, 30, 10, 20, 30, 10, 20, 30]);
 }
 
@@ -273,8 +272,7 @@ fn bilinear_rgb_single_block_row_panics_on_short_output() {
         0,
         0,
         4,
-        [1.0; 3],
-        [0.0; 3],
+        [cogzilla_raster::RescaleSpec::new(0., 255.); 3],
         &mut short_out,
         |x| x as f32,
     );

@@ -15,7 +15,6 @@ use std::f32::consts::TAU;
 use cogzilla_raster::dem::{DemAlgorithm, OpennessKind};
 
 use super::dem::{dem_gradient, hillshade_dot_from_grad, oklab_modulate_rgb, srgb_to_oklab_plan};
-use super::rescale_u8;
 
 const RAD_TO_DEG: f32 = 180.0 / std::f32::consts::PI;
 
@@ -1430,8 +1429,7 @@ pub fn eval_shaded_relief_horizon_plane(
         dy_m,
     } = grid;
     let super::dem::ShadedReliefStyle {
-        min_val,
-        inv_range,
+        ramp,
         lut_rgb,
         custom,
         alg,
@@ -1533,9 +1531,9 @@ pub fn eval_shaded_relief_horizon_plane(
                 continue;
             }
             let [r, g, b, a] = if let Some(cmap) = custom {
-                cmap.color_scaled(z_c, min_val, inv_range)
+                cmap.color(z_c, ramp.min(), ramp.max())
             } else {
-                let idx = rescale_u8(z_c, inv_range, min_val) as usize;
+                let idx = ramp.apply_u8(z_c) as usize;
                 let [cr, cg, cb] = lut_rgb[idx];
                 [cr, cg, cb, 255]
             };

@@ -128,8 +128,7 @@ const HILLSHADE_PARAMS: HillshadeRowParams = HillshadeRowParams {
     azimuth_deg: 315.0,
     altitude_deg: 45.0,
     z_factor: 1.0,
-    inv_range: 1.0,
-    min_val: 0.0,
+    ramp: cogzilla_raster::RescaleSpec::new(0.0, 255.0),
 };
 
 #[test]
@@ -292,14 +291,13 @@ fn fused_rgb_bilinear_matches_scalar_for_u8_u16_and_f32() {
     ] {
         let refs: [[Option<&DecodedBand>; 1]; 3] = std::array::from_fn(|k| [Some(&bands[k])]);
         let srcs: [BandSource<'_>; 3] = std::array::from_fn(|k| single_src(&refs[k]));
-        let inv: [f32; 3] = std::array::from_fn(|k| 255.0 / (maxs[k] - mins[k]));
+        let ramps = cogzilla_raster::RescaleSpec::rgb(mins, maxs);
         for py in 0..32 {
             let (mut fused, mut scalar) = ([0u8; 32 * 3], [0u8; 32 * 3]);
-            sample_rgb_bilinear_row_clean(&plan, py, &srcs, inv, mins, &mut fused);
+            sample_rgb_bilinear_row_clean(&plan, py, &srcs, ramps, &mut fused);
             for_each_pixel_in_row(&plan, py, |px, u, v| {
                 for k in 0..3 {
-                    scalar[px * 3 + k] =
-                        rescale_u8(sample_bilinear::<true>(&srcs[k], u, v), inv[k], mins[k]);
+                    scalar[px * 3 + k] = ramps[k].apply_u8(sample_bilinear::<true>(&srcs[k], u, v));
                 }
             });
             for i in 0..fused.len() {
@@ -552,8 +550,7 @@ fn simd_cubic_and_hillshade_match_scalar() {
             azimuth_deg: 315.0,
             altitude_deg: 45.0,
             z_factor: 2.0,
-            inv_range: 1.0,
-            min_val: 0.0,
+            ramp: cogzilla_raster::RescaleSpec::new(0.0, 255.0),
         },
         &mut simd_out,
     );
@@ -564,16 +561,12 @@ fn simd_cubic_and_hillshade_match_scalar() {
     };
     for px in 0..256 {
         let c = px + 1;
-        let scalar_u8 = rescale_u8(
-            eval_dem_stencil(
-                DemStencil3x3::cross(r0[c], r1[c - 1], r1[c], r1[c + 1], r2[c]),
-                1.0,
-                1.0,
-                alg,
-            ),
+        let scalar_u8 = HILLSHADE_PARAMS.ramp.apply_u8(eval_dem_stencil(
+            DemStencil3x3::cross(r0[c], r1[c - 1], r1[c], r1[c + 1], r2[c]),
             1.0,
-            0.0,
-        );
+            1.0,
+            alg,
+        ));
         assert!(
             (simd_out[px] as i32 - scalar_u8 as i32).abs() <= 1,
             "px={px}: {} vs {scalar_u8}",
@@ -1239,16 +1232,16 @@ fn sample_rgb_nearest_row_clean_matches_scalar() {
     let n_px = (tw * th) as usize;
     let plan = sep_plan::<256>((1.2, 0.23), (2.4, 0.22), (1, 62), (2, 62));
 
-    let check = |bands: &[DecodedBand; 3], inv: [f32; 3], mins: [f32; 3], label: &str| {
+    let check = |bands: &[DecodedBand; 3], maxs: [f32; 3], mins: [f32; 3], label: &str| {
+        let ramps = cogzilla_raster::RescaleSpec::rgb(mins, maxs);
         let refs: [[Option<&DecodedBand>; 1]; 3] = std::array::from_fn(|k| [Some(&bands[k])]);
         let srcs: [BandSource<'_>; 3] = std::array::from_fn(|k| single_src(&refs[k]));
         let (mut fast, mut ref_row) = (vec![0u8; 256 * 3], vec![0u8; 256 * 3]);
         for py in [0usize, 17, 128, 255] {
-            sample_rgb_nearest_row_clean(&plan, py, &srcs, inv, mins, &mut fast);
+            sample_rgb_nearest_row_clean(&plan, py, &srcs, ramps, &mut fast);
             for_each_pixel_in_row(&plan, py, |px, u, v| {
                 for k in 0..3 {
-                    ref_row[px * 3 + k] =
-                        rescale_u8(sample_nearest::<true>(&srcs[k], u, v), inv[k], mins[k]);
+                    ref_row[px * 3 + k] = ramps[k].apply_u8(sample_nearest::<true>(&srcs[k], u, v));
                 }
             });
             assert_eq!(fast, ref_row, "{label} py={py}");
@@ -1257,29 +1250,34 @@ fn sample_rgb_nearest_row_clean_matches_scalar() {
 
     let rgb_arc: Arc<[u8]> = (0..n_px * 3).map(|i| ((i * 37 + 11) % 256) as u8).collect();
     let rgb = rgb_u8_bands(tw, th, rgb_arc);
-    check(&rgb, [1.0; 3], [0.0; 3], "RgbU8 identity");
-    check(&rgb, [1.5, 0.8, 2.0], [10.0, 20.0, 5.0], "RgbU8 rescaled");
+    check(&rgb, [255.0; 3], [0.0; 3], "RgbU8 identity");
+    check(
+        &rgb,
+        [180.0, 338.75, 132.5],
+        [10.0, 20.0, 5.0],
+        "RgbU8 rescaled",
+    );
 
     let u8b = [
         u8_band(tw, th, |i| ((i * 13 + 7) % 256) as u8),
         u8_band(tw, th, |i| ((i * 29 + 7) % 256) as u8),
         u8_band(tw, th, |i| ((i * 53 + 7) % 256) as u8),
     ];
-    check(&u8b, [1.0; 3], [0.0; 3], "U8 identity");
+    check(&u8b, [255.0; 3], [0.0; 3], "U8 identity");
 
     let u16b = [
         u16_band(tw, th, |i| ((i * 17 + 100) % 4096) as u16),
         u16_band(tw, th, |i| ((i * 31 + 100) % 4096) as u16),
         u16_band(tw, th, |i| ((i * 47 + 100) % 4096) as u16),
     ];
-    check(&u16b, [255.0 / 3000.0; 3], [100.0; 3], "U16 rescaled");
+    check(&u16b, [3100.0; 3], [100.0; 3], "U16 rescaled");
 
     let f32b = [
         f32_band(tw, th, 0.0, 255.0, |c, r| (r * tw + c) as f32 * 0.01),
         f32_band(tw, th, 0.0, 255.0, |c, r| (r * tw + c) as f32 * 0.017),
         f32_band(tw, th, 0.0, 255.0, |c, r| (r * tw + c) as f32 * 0.023),
     ];
-    check(&f32b, [255.0 / 100.0; 3], [0.0; 3], "F32 rescaled");
+    check(&f32b, [100.0; 3], [0.0; 3], "F32 rescaled");
 }
 
 #[test]
@@ -1369,22 +1367,22 @@ fn single_block_u16_u8_and_rgb_separable_fast_paths_match_scalar() {
         ([0.0; 3], [255.0; 3]),
         ([10.0, 20.0, 30.0], [220.0, 230.0, 240.0]),
     ] {
-        let inv: [f32; 3] = std::array::from_fn(|k| 255.0 / (maxs[k] - mins[k]));
-        let np = CleanRgbNearestPlan::build(&plan, &rgb_srcs, inv, mins);
+        let ramps = cogzilla_raster::RescaleSpec::rgb(mins, maxs);
+        let np = CleanRgbNearestPlan::build(&plan, &rgb_srcs, ramps);
         let (mut row_fast, mut row_ref) = ([0u8; 256 * 3], [0u8; 256 * 3]);
         for py in [0usize, 13, 128, 255] {
-            np.sample_row(&plan, py, &rgb_srcs, inv, mins, &mut row_fast);
-            sample_rgb_nearest_row_clean(&plan, py, &rgb_srcs, inv, mins, &mut row_ref);
+            np.sample_row(&plan, py, &rgb_srcs, ramps, &mut row_fast);
+            sample_rgb_nearest_row_clean(&plan, py, &rgb_srcs, ramps, &mut row_ref);
             assert_eq!(row_fast, row_ref);
 
-            sample_rgb_bilinear_row_clean(&plan, py, &rgb_srcs, inv, mins, &mut row_fast);
+            sample_rgb_bilinear_row_clean(&plan, py, &rgb_srcs, ramps, &mut row_fast);
             for px in 0..256 {
                 for ch_i in 0..3 {
-                    let exp = rescale_u8(
-                        sample_bilinear::<true>(&rgb_srcs[ch_i], u[px], v[py]),
-                        inv[ch_i],
-                        mins[ch_i],
-                    );
+                    let exp = ramps[ch_i].apply_u8(sample_bilinear::<true>(
+                        &rgb_srcs[ch_i],
+                        u[px],
+                        v[py],
+                    ));
                     assert!((row_fast[px * 3 + ch_i] as i32 - exp as i32).abs() <= 1);
                 }
             }
@@ -2418,8 +2416,7 @@ mod npy_typed_tests {
             0,
             0,
             8,
-            [1.0; 3],
-            [0.0; 3],
+            [cogzilla_raster::RescaleSpec::new(0., 255.); 3],
             &mut rgb,
             |x| x as f32,
         );
@@ -2432,8 +2429,7 @@ mod npy_typed_tests {
                 azimuth_deg: 315.0,
                 altitude_deg: 45.0,
                 z_factor: 1.0,
-                inv_range: 1.0,
-                min_val: 0.0,
+                ramp: cogzilla_raster::RescaleSpec::new(0.0, 255.0),
             },
             &mut hs,
         );
@@ -2482,8 +2478,7 @@ mod npy_typed_tests {
                 azimuth_deg: 315.0,
                 altitude_deg: 40.0,
                 z_factor: 1.0,
-                inv_range: 1.0,
-                min_val: 0.0,
+                ramp: cogzilla_raster::RescaleSpec::new(0.0, 255.0),
             },
             &mut out,
         );
@@ -2502,8 +2497,7 @@ mod npy_typed_tests {
             0,
             0,
             4,
-            [1.0; 3],
-            [0.0; 3],
+            [cogzilla_raster::RescaleSpec::new(0., 255.); 3],
             &mut row_rgb,
             |x| x as f32,
         );
@@ -2906,8 +2900,7 @@ mod npy_typed_tests {
             penumbra_deg: 0.0,
         };
         let sr_style = ShadedReliefStyle {
-            min_val: 0.0,
-            inv_range: 1.0,
+            ramp: cogzilla_raster::RescaleSpec::new(0.0, 255.0),
             lut_rgb: &lut,
             custom: None,
             alg: sr_alg,
@@ -3681,10 +3674,20 @@ fn nearest_half_pixel_boundary_in_scalar_and_rows() {
     let style = raw_f32_style(0.0, 255.0, ColormapName::Grayscale, ResampleMode::Nearest);
     let raw = render_single_specialized::<2, false, true>(&plan, &src, &style);
     let rgb = std::array::from_fn(|_| single_src(&blocks));
-    let fast = CleanRgbNearestPlan::build(&plan, &rgb, [1.0; 3], [0.0; 3]);
+    let fast = CleanRgbNearestPlan::build(
+        &plan,
+        &rgb,
+        [cogzilla_raster::RescaleSpec::new(0., 255.); 3],
+    );
     for py in 0..2 {
         let mut row = [0; 6];
-        fast.sample_row(&plan, py, &rgb, [1.0; 3], [0.0; 3], &mut row);
+        fast.sample_row(
+            &plan,
+            py,
+            &rgb,
+            [cogzilla_raster::RescaleSpec::new(0., 255.); 3],
+            &mut row,
+        );
         for px in 0..2 {
             let want = 10 * (1 + 2 * py + px) as u8;
             assert_eq!(read_f32::<2>(&raw, 0, py, px), f32::from(want));
@@ -3800,8 +3803,7 @@ fn zero_halo_relief_preserves_finite_centers() {
         dy_m: 1.0,
     };
     let style = ShadedReliefStyle {
-        min_val: 0.0,
-        inv_range: 1.0,
+        ramp: cogzilla_raster::RescaleSpec::new(0.0, 255.0),
         lut_rgb: &[[10, 20, 30]; 256],
         custom: None,
         alg: flat_relief(),
@@ -4101,5 +4103,24 @@ fn scaled_partial_grid_keeps_checked_weights_at_the_block_edge() {
         ] {
             assert!(value == expected || (value.is_nan() && expected.is_nan()));
         }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn rgb_u8_endpoint_across_simd_and_scalar_tail() {
+    let bands = [27, 234, 235].map(|v| u8_band(16, 16, |_| v));
+    let refs = bands.each_ref().map(|b| [Some(b)]);
+    let srcs = refs.each_ref().map(single_src);
+    let plan = sep_plan::<9>((1., 1.), (1., 1.), (1, 10), (1, 10));
+    for resample in [ResampleMode::Nearest, ResampleMode::Bilinear] {
+        let style = RgbStyle {
+            rescale_min: [27.; 3],
+            rescale_max: [234.; 3],
+            resample,
+            format: OutputFormat::RawRgba,
+        };
+        let rgba = render_rgb_bands(&plan, &srcs, &style);
+        assert_eq!(&rgba[..], &[0, 255, 255, 255].repeat(81));
     }
 }

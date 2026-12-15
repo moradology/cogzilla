@@ -199,11 +199,11 @@ fn pure_array_bbox_mask_crop_and_wrap_helpers() {
     assert_eq!(crop_2d_f32(&grid, 4, 1, 2, 2), vec![5.0, 6.0, 9.0, 10.0]);
     assert_eq!(crop_2d_f32(&grid, 4, 0, 2, 2), vec![0.0, 1.0, 4.0, 5.0]);
 
-    // inv3: normal and degenerate zero-span
-    let inv = inv3([0.0, 10.0, 5.0], [255.0, 110.0, 5.0]);
-    assert!((inv[0] - 1.0).abs() < 1e-6);
-    assert!((inv[1] - 2.55).abs() < 1e-5);
-    assert!(inv[2].is_finite() && inv[2] > 0.0);
+    // Channel ramps: normal and degenerate zero-span
+    let ramps = cogzilla_raster::RescaleSpec::rgb([0.0, 10.0, 5.0], [255.0, 110.0, 5.0]);
+    assert!((ramps[0].scale() - 1.0).abs() < 1e-6);
+    assert!((ramps[1].scale() - 2.55).abs() < 1e-5);
+    assert!(ramps[2].scale().is_finite());
 
     // wrap_raw_or_npy
     let raw_f32 = Bytes::from_iter(

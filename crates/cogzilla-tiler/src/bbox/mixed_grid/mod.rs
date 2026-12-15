@@ -161,15 +161,6 @@ pub(crate) fn crop_2d_f32(
 }
 
 #[inline]
-pub(super) fn inv3(rmin: [f32; 3], rmax: [f32; 3]) -> [f32; 3] {
-    [
-        255.0 / cogzilla_kernel::safe_rescale_denom(rmin[0], rmax[0]),
-        255.0 / cogzilla_kernel::safe_rescale_denom(rmin[1], rmax[1]),
-        255.0 / cogzilla_kernel::safe_rescale_denom(rmin[2], rmax[2]),
-    ]
-}
-
-#[inline]
 pub(super) fn wrap_raw_or_npy(
     raw: Bytes,
     nb: usize,
