@@ -243,18 +243,21 @@ fn eval_dem_from_shared(lx: u32, ly: u32) -> f32 {
         let idy = params.inv_dy;
         let p = zf * dz_dx;
         let q = -zf * dz_dy;
-        var z_xx = 0.0;
+        var dxx = 0.0;
         if (is_finite_f32(w) && is_finite_f32(e)) {
-            z_xx = zf * ((e - z_c) + (w - z_c)) * idx * idx;
+            dxx = (e - z_c) + (w - z_c);
         }
-        var z_yy = 0.0;
+        var dyy = 0.0;
         if (is_finite_f32(n) && is_finite_f32(s)) {
-            z_yy = zf * ((n - z_c) + (s - z_c)) * idy * idy;
+            dyy = (n - z_c) + (s - z_c);
         }
-        var z_xy = 0.0;
+        var dxy = 0.0;
         if (is_finite_f32(nw) && is_finite_f32(ne) && is_finite_f32(sw) && is_finite_f32(se)) {
-            z_xy = zf * 0.25 * ((ne - nw) - (se - sw)) * idx * idy;
+            dxy = 0.25 * ((ne - nw) - (se - sw));
         }
+        let z_xx = zf * dxx * idx * idx;
+        let z_yy = zf * dyy * idy * idy;
+        let z_xy = zf * dxy * idx * idy;
         if (!is_finite_f32(z_xx) || !is_finite_f32(z_yy) || !is_finite_f32(z_xy) || !is_finite_f32(p) || !is_finite_f32(q)) {
             return nan_f32();
         }
@@ -278,7 +281,11 @@ fn eval_dem_from_shared(lx: u32, ly: u32) -> f32 {
             }
             return (q * q * z_xx - 2.0 * p * q * z_xy + p * p * z_yy) / (s2 * sqrt(w1));
         } else if (params.alg_submode == 4u) {
-            return (z_xx * z_yy - z_xy * z_xy) / (w1 * w1);
+            // Cancel in pixel units before non-binary grid scales amplify
+            // rounding in the two products (especially under Metal contraction).
+            let det = dxx * dyy - dxy * dxy;
+            let scale = zf * idx * idy / w1;
+            return det * scale * scale;
         } else {
             return nan_f32();
         }
@@ -288,24 +295,29 @@ fn eval_dem_from_shared(lx: u32, ly: u32) -> f32 {
         let ne = shared_elev[(cy - 1u) * 18u + cx + 1u];
         let sw = shared_elev[(cy + 1u) * 18u + cx - 1u];
         let se = shared_elev[(cy + 1u) * 18u + cx + 1u];
-        var sum_sq: f32 = 0.0;
-        var cnt: u32 = 0u;
+        // Normalize before squaring so the sum stays in [1, 8] for nonflat windows.
+        var diffs: array<f32, 8>;
+        var max_diff = 0.0;
+        var cnt = 0u;
         let nbrs = array<f32, 8>(nw, n, ne, w, e, sw, s, se);
-        for (var i: u32 = 0u; i < 8u; i += 1u) {
+        for (var i = 0u; i < 8u; i += 1u) {
             let v = nbrs[i];
             if (is_finite_f32(v)) {
-                let d = v - z_c;
-                sum_sq += d * d;
+                let d = abs(v - z_c);
+                diffs[cnt] = d;
+                max_diff = max(max_diff, d);
                 cnt += 1u;
             }
         }
-        if (cnt == 0u) {
+        if (max_diff == 0.0) {
             return 0.0;
         }
-        var raw: f32 = sqrt(sum_sq);
-        if (cnt != 8u) {
-            raw = sqrt(sum_sq * (8.0 / f32(cnt)));
+        var sum_sq = 0.0;
+        for (var i = 0u; i < cnt; i += 1u) {
+            let d = diffs[i] / max_diff;
+            sum_sq += d * d;
         }
+        let raw = max_diff * sqrt(sum_sq * (8.0 / f32(cnt)));
         if (params.alg_submode == 1u) {
             return raw * 0.5 * (params.inv_dx + params.inv_dy);
         }
