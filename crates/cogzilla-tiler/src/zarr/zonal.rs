@@ -766,13 +766,13 @@ async fn sampled_mask_stats<Z: ZarrStore>(
     let wgs = cogzilla_proj::CrsModel::WGS84;
     let dst = opts.dst_crs.as_ref().unwrap_or(&wgs);
     let mut bbox = mask
-        .bbox_in_crs(dst)
+        .densified_bbox_in_crs(dst)
         .ok_or_else(|| ZarrError::InvalidSelection {
             detail: "cannot project statistics geometry".into(),
         })?;
     let native = mask.bbox_in_crs(&geo.crs.model).unwrap_or(geo.bounds);
     let (nw, nh) = crate::plan::dims::native_window_dims(native, geo.bounds, geo.width, geo.height);
-    let (out_w, out_h) = crate::plan::dims::resolve_query_dims(nw, nh, opts.width, opts.height);
+
     for axis in 0..2 {
         if bbox[axis] == bbox[axis + 2] {
             let half = if dst.is_geographic() { 1e-5 } else { 1.0 };
@@ -780,6 +780,15 @@ async fn sampled_mask_stats<Z: ZarrStore>(
             bbox[axis + 2] += half;
         }
     }
+    // Preserve native long-side resolution, using destination units for the aspect ratio.
+    let (out_w, out_h) = if opts.dst_crs.is_some() && *dst != geo.crs.model {
+        let dx = bbox[2] - bbox[0];
+        let dy = bbox[3] - bbox[1];
+        let scale = f64::from(nw.max(nh)) / dx.max(dy);
+        crate::plan::dims::resolve_query_dims_f64(dx * scale, dy * scale, opts.width, opts.height)
+    } else {
+        crate::plan::dims::resolve_query_dims(nw, nh, opts.width, opts.height)
+    };
     let (w, h) = (out_w as usize, out_h as usize);
     let var = ctx.sel_var;
     let wide = expressions.is_none() && zarr_meta_needs_f64(var.meta, req.unscale);

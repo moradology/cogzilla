@@ -36,19 +36,19 @@ use self::tiles::StatsTiles;
 
 /// Use original geometry coordinates when available. A WGS84 envelope
 /// can be larger than the transformed polygon, especially between UTM zones.
-pub(crate) fn polygon_grid_bbox(
+pub fn polygon_grid_bbox(
     mask: &PolygonMask,
     mut wgs: [f64; 4],
     dst: &cogzilla_proj::CrsModel,
 ) -> Result<[f64; 4], TilerError> {
-    if dst.is_wgs84_degrees() {
-        return Ok(wgs);
-    }
-    if let Some(b) = mask.bbox_in_crs(dst)
+    if let Some(b) = mask.densified_bbox_in_crs(dst)
         && b[0] < b[2]
         && b[1] < b[3]
     {
         return Ok(b);
+    }
+    if dst.is_wgs84_degrees() {
+        return Ok(wgs);
     }
     crate::geo::pad_degenerate_wgs84_bbox(&mut wgs);
     crate::geo::reproject_wgs84_bounds(wgs, dst)

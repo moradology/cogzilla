@@ -1130,6 +1130,21 @@ async fn projected_statistics_sample_requested_grid() {
         "geometry":{"type":"Polygon","coordinates":[[[x,y],[u,y],[u,v],[x,v],[x,y]]]}
     })
     .to_string();
+    // At height 32 the rectangle spans 8 Mercator columns, versus 11 in degrees.
+    let uri = format!(
+        "/zarr/statistics?url={}&variable=v&coord_crs=EPSG:3857&dst_crs=EPSG:3857&height=32&area_weighted=false",
+        tmp.path().display()
+    );
+    let (status, _, bytes) = send_req(&engine, Method::POST, &uri, body.as_bytes(), &[]).await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {bytes:?}");
+    let doc: Value = serde_json::from_slice(&bytes).unwrap();
+    let band = doc["properties"]["statistics"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(band["count"].as_f64(), Some(256.), "{doc}");
     for route in [
         format!("stac/statistics?url={}&assets=data", item.url()),
         format!("mosaicjson/statistics?url={}", mosaic.url()),
@@ -1157,5 +1172,30 @@ async fn projected_statistics_sample_requested_grid() {
                 assert_eq!(band[key].as_f64(), Some(want), "{uri}: {doc}");
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn cog_dem_statistics_size_grid_in_destination_crs() {
+    let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+    let (tif, _item) = projected_fixture();
+    let body = br#"{"type":"Polygon","coordinates":[[[-105,37],[-103,37],[-103,42.9],[-105,42.9],[-105,37]]]}"#;
+    for (epsg, dims, count) in [
+        (4326, "max_size=32", 352.),
+        (3857, "max_size=32", 256.),
+        (3857, "width=10&height=20", 200.),
+    ] {
+        let uri = format!(
+            "/cog/statistics?url={}&algorithm=slope&dst_crs=EPSG:{epsg}&{dims}",
+            tif.url()
+        );
+        let (status, _, bytes) = send_req(&engine, Method::POST, &uri, body, &[]).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {bytes:?}");
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            doc["properties"]["statistics"]["b1"]["count"].as_f64(),
+            Some(count),
+            "{uri}: {doc}"
+        );
     }
 }

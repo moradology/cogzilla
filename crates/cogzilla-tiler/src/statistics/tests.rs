@@ -482,3 +482,19 @@ async fn statistics_valid_percent_rounds_half_to_even() {
         }
     }
 }
+
+#[test]
+fn polygon_grid_bbox_contains_curved_utm_edge() {
+    let (mask,wgs) = cogzilla_zonal::PolygonMask::from_geojson(&serde_json::json!({
+        "type":"Polygon","coordinates":[[[-105.5,45],[-104.5,45],[-104.5,46],[-105.5,46],[-105.5,45]]]
+    })).unwrap();
+    let utm = cogzilla_proj::CrsModel::from_epsg(32613).unwrap();
+    let (_, south) = utm.from_lonlat_deg(-105., 45.);
+    assert!(mask.bbox_in_crs(&utm).unwrap()[1] > south + 100.);
+    let bounds = super::polygon_grid_bbox(&mask, wgs, &utm).unwrap();
+    for i in 0..=100 {
+        let (x, y) = utm.from_lonlat_deg(-105.5 + f64::from(i) / 100., 45.);
+        assert!((bounds[0]..=bounds[2]).contains(&x));
+        assert!((bounds[1]..=bounds[3]).contains(&y));
+    }
+}

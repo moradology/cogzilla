@@ -150,7 +150,8 @@ pub async fn render_wgs84_bbox_stats_style_with_ortho<S: CogBlockStore>(
 }
 
 #[cfg(feature = "zonal")]
-pub(crate) async fn render_bbox_stats_in_crs<S: CogBlockStore>(
+/// Render statistics with the request bounds expressed in the destination CRS.
+pub async fn render_bbox_stats_in_crs<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
     req: &BboxStatsRequest<'_>,

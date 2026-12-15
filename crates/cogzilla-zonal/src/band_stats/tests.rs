@@ -417,3 +417,15 @@ fn categorical_float32_at_i64_boundary_does_not_saturate() {
         serde_json::json!([i64::MIN, f64::from(limit)])
     );
 }
+
+#[test]
+fn titiler_json_preserves_signed_category_boundaries() {
+    let limit = 2_f64.powi(63);
+    let opts = StatsOptions {
+        categorical: true,
+        ..Default::default()
+    };
+    let stats = exactcover::dense_stats(&[-limit, limit], &opts.core()).unwrap();
+    let doc = to_titiler_json(&stats, "c");
+    assert_eq!(doc["histogram"][1], serde_json::json!([i64::MIN, limit]));
+}
