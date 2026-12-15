@@ -384,14 +384,22 @@ pub fn render_pmtiles_general_raster(
 
     match bands {
         RenderStyle::Rgb {
+            require_all_valid,
             bands_1based,
             rescale_min,
             rescale_max,
         } => {
-            let p0 = sample_band(bands_1based[0])?;
-            let p1 = sample_band(bands_1based[1])?;
-            let p2 = sample_band(bands_1based[2])?;
+            let mut p0 = sample_band(bands_1based[0])?;
+            let mut p1 = sample_band(bands_1based[1])?;
+            let mut p2 = sample_band(bands_1based[2])?;
             if matches!(format, OutputFormat::RawF32 | OutputFormat::Npy) {
+                if *require_all_valid && opts.return_mask {
+                    for i in 0..p0.len() {
+                        if !p0[i].is_finite() || !p1[i].is_finite() || !p2[i].is_finite() {
+                            (p0[i], p1[i], p2[i]) = (f32::NAN, f32::NAN, f32::NAN);
+                        }
+                    }
+                }
                 return Ok(encode_f32_planes_raw_or_npy(
                     &[&p0, &p1, &p2],
                     out_dim,

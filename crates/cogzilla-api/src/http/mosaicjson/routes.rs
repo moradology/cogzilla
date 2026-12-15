@@ -463,7 +463,7 @@ async fn composite_and_attach(
         data,
         None,
     )
-    .await;
+    .await?;
     meta.x_assets = used;
     meta.failed_assets = failed;
     meta.geo_meta = Some((out_bbox, Some(dst_epsg), false));

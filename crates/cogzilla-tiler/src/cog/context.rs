@@ -478,6 +478,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         cogzilla_kernel::sample_single_band_into(&plan, &alpha_src, resample, &mut alpha);
         if super::straight_rgb_alpha(ifd, req.style, resample, req.format).is_some()
             && let RenderStyle::Rgb {
+                require_all_valid,
                 bands_1based,
                 rescale_min,
                 rescale_max,
@@ -535,9 +536,13 @@ impl<S: CogBlockStore> TilerContext<S> {
                             },
                         );
                         for (pixel, value) in rgba.chunks_exact_mut(4).zip(plane) {
-                            if value.is_finite() {
+                            if *require_all_valid && !value.is_finite() {
+                                pixel[3] = 0;
+                            } else if value.is_finite() {
                                 pixel[channel] = ramps[channel].apply_u8(value);
-                                pixel[3] = 255;
+                                if !*require_all_valid || channel == 0 {
+                                    pixel[3] = 255;
+                                }
                             }
                         }
                     }

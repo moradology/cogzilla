@@ -1378,6 +1378,20 @@ async fn multi_expr_rescaled_tiff_3147() {
             format!("{}&assets=visual", item.url()),
         ),
     ] {
+        if route.contains("bbox") {
+            for (query, alpha) in [("expression=b3;b2;b1", 0), ("bidx=3&bidx=2&bidx=1", 255)] {
+                let uri = format!("/{route}.png?url={url}&{query}&rescale=0,12&nodata=9");
+                let (status, _, body) = send_req(&engine, Method::GET, &uri, &[], &[]).await;
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "{uri} {}",
+                    String::from_utf8_lossy(&body)
+                );
+                let (_, _, rgba) = cogzilla_codec::decode_png_rgba(&body).unwrap();
+                assert_eq!(rgba[3], alpha, "{uri}");
+            }
+        }
         let uri = format!("/{route}.tif?url={url}&expression=b1/b2;b3&rescale=1,11");
         let (method, payload): (_, &[u8]) = if route.contains("feature") {
             (

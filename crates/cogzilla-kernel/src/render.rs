@@ -97,6 +97,7 @@ pub use self::pansharpen::{
 };
 pub use self::rgb::{
     LuptonParams, lupton_rgb_f32, lupton_rgb_u8, render_lupton_rgb, render_rgb_bands,
+    render_rgb_bands_strict,
 };
 pub use self::scalar_color::{
     ScalarColorizer, colorize_f32_plane_rgba, formula_levels, rescale_byte,

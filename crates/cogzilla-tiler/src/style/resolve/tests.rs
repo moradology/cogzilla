@@ -87,23 +87,26 @@ fn build_render_style_routes_trivial_exprs_and_preserves_semantics() {
         RenderStyle::ExprVm { .. }
     ));
 
-    // 4. Trivial RGB `b4;b3;b2` on Uint16 -> ExprRgb.
+    // 4. Trivial RGB `b4;b3;b2` on Uint16 -> Rgb.
     let mut q_rgb = base_query();
     q_rgb.expr_raw = Some("b4; b3 ;b2");
-    match build_render_style(&q_rgb, 4, SampleType::Uint16).unwrap() {
-        RenderStyle::ExprRgb {
-            progs,
+    let direct = build_render_style(&q_rgb, 4, SampleType::Uint16).unwrap();
+    assert_eq!(direct.direct_band_indices(), Some([4, 3, 2].as_slice()));
+    match direct {
+        RenderStyle::Rgb {
+            require_all_valid: true,
+            bands_1based,
             rescale_min,
             rescale_max,
         } => {
-            assert_eq!(progs.map(|p| p.used_bands[0]), [4, 3, 2]);
+            assert_eq!(bands_1based, [4, 3, 2]);
             assert_eq!(rescale_min, [0.0; 3]);
             assert_eq!(rescale_max, [65535.0; 3]);
         }
-        other => panic!("expected ExprRgb, got {other:?}"),
+        other => panic!("expected Rgb, got {other:?}"),
     }
 
-    // 5. Trivial RGB `b3;b2;b1` on Uint8 with rescale -> ExprRgb.
+    // 5. Trivial RGB `b3;b2;b1` on Uint8 with rescale -> Rgb.
     let mut q_rgb_u8 = base_query();
     q_rgb_u8.expr_raw = Some("b3;b2;b1");
     let mut rgb_rescales = RescalePairs::empty();
@@ -113,16 +116,17 @@ fn build_render_style_routes_trivial_exprs_and_preserves_semantics() {
     q_rgb_u8.rescale_vals = Ok(rgb_rescales);
     q_rgb_u8.has_any_rescale = true;
     match build_render_style(&q_rgb_u8, 3, SampleType::Uint8).unwrap() {
-        RenderStyle::ExprRgb {
-            progs,
+        RenderStyle::Rgb {
+            require_all_valid: true,
+            bands_1based,
             rescale_min,
             rescale_max,
         } => {
-            assert_eq!(progs.map(|p| p.used_bands[0]), [3, 2, 1]);
+            assert_eq!(bands_1based, [3, 2, 1]);
             assert_eq!(rescale_min, [0.0, 10.0, 20.0]);
             assert_eq!(rescale_max, [100.0, 200.0, 255.0]);
         }
-        other => panic!("expected ExprRgb, got {other:?}"),
+        other => panic!("expected Rgb, got {other:?}"),
     }
 
     // 6. Out-of-range band ref falls back to ExprVm / ExprRgb.
@@ -281,6 +285,7 @@ async fn direct_band_fast_path_is_bit_identical_to_expr_vm() {
 
     // Compare Rgb([4, 3, 2]) vs ExprRgb(["b4", "b3", "b2"]) across RawRgba and RawF32.
     let rgb_direct = RenderStyle::Rgb {
+        require_all_valid: true,
         bands_1based: [4, 3, 2],
         rescale_min: [0.0, 0.0, 0.0],
         rescale_max: [6000.0, 4000.0, 4000.0],

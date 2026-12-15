@@ -438,6 +438,7 @@ async fn render_decoded_raster_fast_256_post_rgba_and_general_fallback() {
             assert_eq!(dtype, SampleType::Uint8);
             Ok((
                 RenderStyle::Rgb {
+                    require_all_valid: false,
                     bands_1based: [1, 2, 3],
                     rescale_min: [0.0; 3],
                     rescale_max: [255.0; 3],
@@ -528,6 +529,7 @@ async fn render_decoded_alpha_ignores_data_nodata_override_and_missing_neighbor_
     let stats = EngineStats::default();
     let sem = tokio::sync::Semaphore::new(4);
     let rgb_req = || RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
@@ -628,6 +630,7 @@ async fn render_decoded_alpha_ignores_data_nodata_override_and_missing_neighbor_
             colormap: ColormapName::Grayscale,
         },
         RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1, 0, 3],
             rescale_min: [0.0; 3],
             rescale_max: [255.0; 3],

@@ -625,6 +625,7 @@ async fn temporal_change_retains_uint32_low_bit_and_ignores_physical_alpha() {
 
     let cog = ctx.open_cog("mem://gray1").await.unwrap();
     let mut style = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],

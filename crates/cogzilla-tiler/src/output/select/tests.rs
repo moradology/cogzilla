@@ -852,6 +852,27 @@ fn explicit_jxl_staging_preserves_numpy_magic_floats_partial_alpha_and_rejects_m
         colormap: ColormapName::Grayscale,
     };
     let jxl_fmt = OutputFormat::jxl(None, true);
+    let rgb = RenderStyle::Rgb {
+        bands_1based: [3, 2, 1],
+        require_all_valid: true,
+        rescale_min: [0.; 3],
+        rescale_max: [65535.; 3],
+    };
+    assert_eq!(
+        wants_scientific_jxl(
+            jxl_fmt,
+            "image/jxl",
+            &OutputInputs {
+                has_expr_raw: true,
+                ..q
+            },
+            None,
+            &rgb,
+            SampleType::Uint16
+        )
+        .unwrap(),
+        Some(ScientificJxlKind::Uint16)
+    );
     for exact_f32 in [
         SampleType::Int8,
         SampleType::Int16,

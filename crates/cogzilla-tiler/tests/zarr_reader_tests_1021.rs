@@ -691,6 +691,7 @@ async fn zarr_render_preserves_utm_epsg_geokey_and_rejects_unsupported_style_and
     // 2. Unsupported RenderStyle (e.g. Rgb) returns explicit NotImplemented instead of silently falling back.
     let rgb_plan = RenderPlan::new(
         RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1, 1, 1],
             rescale_min: [0.0; 3],
             rescale_max: [255.0; 3],

@@ -185,6 +185,7 @@ pub(super) fn aligned_passthrough_tile_coord<const N: usize>(
 
     match req.style {
         RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1, 2, 3],
             rescale_min,
             rescale_max,

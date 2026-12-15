@@ -387,7 +387,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
                     return Ok((bytes, ct, extra_headers));
                 }
                 let asked = (!native_array).then(|| array_asked(pq, last_seg.as_ref())).flatten();
-                Ok((mosaic_array_in_its_type(engine, asked, &used, pq.pixel_selection, data, None).await, ct, extra_headers))
+                Ok((mosaic_array_in_its_type(engine, asked, &used, pq.pixel_selection, data, None).await?, ct, extra_headers))
             }
             MosaicTilePlan::WebMercator { scenes, mut allow_fast } => {
                 let buf_bbox = out_bbox;
@@ -580,7 +580,7 @@ pub(super) async fn finalize_mosaic_tile_output<I: Iterator<Item = String>>(
         data,
         spec.headers,
     )
-    .await;
+    .await?;
     Ok((out, out_ct, extra_headers))
 }
 

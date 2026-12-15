@@ -189,7 +189,11 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                 ortho: plan.ortho.clone(),
             };
             let (composited, _, gpu_used) = self
-                .composite_geobox_planes(&target_geobox, &read_opts)
+                .composite_geobox_planes(
+                    &target_geobox,
+                    &read_opts,
+                    plan.style.requires_all_rgb_valid(),
+                )
                 .await?;
             let mut out =
                 encode_mosaic_composited_planes(&target_geobox, &composited, &plan, product)?;

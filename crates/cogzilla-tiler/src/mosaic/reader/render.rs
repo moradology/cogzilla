@@ -451,11 +451,14 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     .collect::<Result<Vec<_>, _>>()?;
                 sample_exact_stack(&self.ctx, &cogs, &slots, req, false).await
             };
-            let Some(scene) =
+            let Some(mut scene) =
                 tracker.observe_render(res, hrefs, self.query.tolerate_asset_failure)?
             else {
                 continue;
             };
+            if plan.style.requires_all_rgb_valid() {
+                scene.mask_partial_rgb();
+            }
             taken += 1;
             let _ = first_index.get_or_insert_with(|| Arc::clone(&cogs[0].index));
             let active = if let Some(ref mut active) = fold {

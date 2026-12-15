@@ -287,6 +287,8 @@ pub enum RenderStyle {
     },
     /// Three-band RGB composite.
     Rgb {
+        /// Direct RGB expressions share validity across all three channels.
+        require_all_valid: bool,
         /// 1-based band indices `[R, G, B]`.
         bands_1based: [u16; 3],
         /// Per-channel lower rescale bounds `[R_min, G_min, B_min]`.
@@ -512,6 +514,7 @@ impl RenderStyle {
                 *rescale = adj(*band_1based, rescale.0, rescale.1);
             }
             Self::Rgb {
+                require_all_valid: _,
                 bands_1based,
                 rescale_min,
                 rescale_max,
@@ -524,6 +527,16 @@ impl RenderStyle {
             }
             _ => {}
         }
+    }
+
+    pub(crate) fn requires_all_rgb_valid(&self) -> bool {
+        matches!(
+            self,
+            Self::Rgb {
+                require_all_valid: true,
+                ..
+            }
+        )
     }
 
     /// 1-based source band indices for direct band-passthrough styles (`SingleBand`, `Rgb`, `MultiBand`).
@@ -825,6 +838,7 @@ impl RenderPlan {
     /// 3-band RGB composite of 1-based `bands_1based`, rescaled from `0..=255`.
     pub fn rgb(bands_1based: [u16; 3]) -> Self {
         Self::styled(RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based,
             rescale_min: [0.0; 3],
             rescale_max: [255.0; 3],

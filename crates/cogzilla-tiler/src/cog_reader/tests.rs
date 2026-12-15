@@ -276,6 +276,7 @@ async fn auto_format_zero_decode_jpeg_passthrough_matches_explicit_jpeg_and_guar
     let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
     let geobox = GeoBox::from_tms_tile(tms, tile.z, tile.x, tile.y, Some(tile_size)).unwrap();
     let identity_rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0, 0.0, 0.0],
         rescale_max: [255.0, 255.0, 255.0],
@@ -373,6 +374,7 @@ async fn auto_format_zero_decode_jpeg_passthrough_matches_explicit_jpeg_and_guar
     );
     let mut rescaled_plan = auto_plan;
     rescaled_plan.style = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [10.0, 10.0, 10.0],
         rescale_max: [240.0, 240.0, 240.0],
@@ -1438,6 +1440,7 @@ async fn direct_to_slab_cog_reader_and_multi_cog_reader_bit_exact_parity() {
         let cog_nd = ctx.with_nodata(&rgb_reader.cog, nodata_override);
         let eff_nd = normalize_nodata_override(&cog_nd, nodata_override);
         let style = RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1, 2, 3],
             rescale_min: [0.0; 3],
             rescale_max: [1.0; 3],
@@ -1706,6 +1709,7 @@ async fn bench_issue_2720_direct_slab_and_stats() {
         ..ReadOpts::default()
     };
     let style_rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [1.0; 3],

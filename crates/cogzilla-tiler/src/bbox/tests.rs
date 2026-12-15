@@ -272,6 +272,7 @@ async fn resolve_cog_grid_for_bbox_fetches_tiles_and_rejects_bad_bands() {
 async fn straight_alpha_weights_only_visual_rgb() {
     let bbox = [0.0, 0.0, 2.0, 1.0];
     let bands = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],

@@ -571,10 +571,11 @@ where
         _ => Err(TilerError::NotFound(path.to_string())),
     };
     let res = match res {
-        Ok((data, ct)) => Ok((
-            cog_array_in_its_type(&engine, cog_array, CogSource::Urls(&pq.urls), data).await,
-            ct,
-        )),
+        Ok((data, ct)) => {
+            cog_array_in_its_type(&engine, cog_array, CogSource::Urls(&pq.urls), data)
+                .await
+                .map(|data| (data, ct))
+        }
         Err(e) => Err(e),
     };
     let mut resp = to_http_response(&engine, res, if_none_match);

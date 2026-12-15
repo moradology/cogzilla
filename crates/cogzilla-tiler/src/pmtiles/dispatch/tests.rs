@@ -414,6 +414,7 @@ async fn terrain_rejects_multiband_requests() {
 
     let unsupported = [
         RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1, 1, 1],
             rescale_min: [0.0; 3],
             rescale_max: [255.0; 3],
@@ -611,6 +612,7 @@ async fn raster_rgb_bands_channel_order_and_bounds_check() {
     let sem = tokio::sync::Semaphore::new(4);
 
     let req = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [3, 1, 2],
         rescale_min: [0.0, 0.0, 0.0],
         rescale_max: [255.0, 255.0, 255.0],
@@ -633,6 +635,7 @@ async fn raster_rgb_bands_channel_order_and_bounds_check() {
     // Verify out-of-range check on each of R, G, B slots
     for bad_bands in [[4, 1, 1], [1, 4, 1], [1, 1, 4]] {
         let bad_req = RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: bad_bands,
             rescale_min: [0.0; 3],
             rescale_max: [255.0; 3],

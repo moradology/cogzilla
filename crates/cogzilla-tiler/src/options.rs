@@ -500,6 +500,7 @@ impl RenderOptions {
                 } else if b.len() == 3 {
                     let (rescale_min, rescale_max) = self.rgb_rescale();
                     RenderStyle::Rgb {
+                        require_all_valid: false,
                         bands_1based: [b[0], b[1], b[2]],
                         rescale_min,
                         rescale_max,
@@ -514,6 +515,7 @@ impl RenderOptions {
                 if explicit_colormap.is_none() && band_count() >= 3 {
                     let (rescale_min, rescale_max) = self.rgb_rescale();
                     Ok(RenderStyle::Rgb {
+                        require_all_valid: false,
                         bands_1based: [1, 2, 3],
                         rescale_min,
                         rescale_max,

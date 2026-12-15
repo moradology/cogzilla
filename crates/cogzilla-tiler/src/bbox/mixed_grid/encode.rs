@@ -157,11 +157,18 @@ pub(super) fn encode_f32_slab<S: CogBlockStore>(
             });
             Ok((slab, 3))
         }
-        RenderStyle::Rgb { bands_1based, .. } => {
+        RenderStyle::Rgb {
+            bands_1based,
+            require_all_valid,
+            ..
+        } => {
             let mut slab = AlignedF32Slab::new_uninit(3 * npix);
             let dst = slab.as_mut_slice();
             for (c, &b) in bands_1based.iter().enumerate() {
                 dst[c * npix..(c + 1) * npix].copy_from_slice(&ev.get_plane(b)[..npix]);
+            }
+            if *require_all_valid && return_mask {
+                crate::bbox::mask_expression_outputs(dst, npix);
             }
             Ok((slab, 3))
         }
@@ -406,6 +413,7 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
             }
         },
         RenderStyle::Rgb {
+            require_all_valid,
             bands_1based,
             rescale_min,
             rescale_max,
@@ -415,7 +423,14 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                 ev.get_plane(bands_1based[1]),
                 ev.get_plane(bands_1based[2]),
             ];
-            paint_rgb_planes(&mut rgba, planes, *rescale_min, *rescale_max, npix, false);
+            paint_rgb_planes(
+                &mut rgba,
+                planes,
+                *rescale_min,
+                *rescale_max,
+                npix,
+                *require_all_valid,
+            );
         }
         RenderStyle::Terrain {
             band_1based,

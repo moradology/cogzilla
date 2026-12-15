@@ -115,6 +115,11 @@ pub fn item_stack_names(
     out
 }
 
+/// Little-endian Classic TIFF or BigTIFF signature used by the writer.
+pub fn is_geotiff(data: &[u8]) -> bool {
+    data.starts_with(b"II*\0") || data.starts_with(b"II+\0")
+}
+
 /// Whether `data` may be an array the renderers wrote in float32: a float32 `.npy`, or a
 /// GeoTIFF (Classic or BigTIFF, whose samples [`array_in_its_type`] reads before retyping).
 pub fn may_be_f32_array(data: &[u8]) -> bool {
@@ -122,7 +127,7 @@ pub fn may_be_f32_array(data: &[u8]) -> bool {
         && data
             .get(10..80)
             .is_some_and(|dict| dict.windows(4).any(|w| w == b"<f4'"));
-    npy || data.starts_with(b"II*\0") || data.starts_with(b"II+\0")
+    npy || is_geotiff(data)
 }
 
 /// An array the renderers wrote in float32, as `.npy` or as a GeoTIFF, rewritten in `kind`.
@@ -164,7 +169,7 @@ pub fn array_in_its_type_rounded(
         Some(round) => astype(kind, round(v)),
         None => v,
     };
-    let typed = if data.starts_with(b"II*\0") || data.starts_with(b"II+\0") {
+    let typed = if is_geotiff(&data) {
         #[cfg(feature = "writer")]
         {
             cogzilla_tiff::geotiff::retype_f32_geotiff_with_options(

@@ -248,6 +248,24 @@ pub(crate) enum ExactSamples {
 }
 
 impl ExactSamples {
+    pub(crate) fn mask_partial_rgb(&mut self) {
+        fn mask<T: Copy>(values: &mut [T], invalid: impl Fn(T) -> bool, absent: T) {
+            let pixels = values.len() / 3;
+            let (r, gb) = values.split_at_mut(pixels);
+            let (g, b) = gb.split_at_mut(pixels);
+            for ((r, g), b) in r.iter_mut().zip(g).zip(b) {
+                if invalid(*r) || invalid(*g) || invalid(*b) {
+                    (*r, *g, *b) = (absent, absent, absent);
+                }
+            }
+        }
+        match self {
+            Self::Float(v) => mask(v, |x| !x.is_finite(), f64::NAN),
+            Self::Signed(v) => mask(v, |x| x.is_none(), None),
+            Self::Unsigned(v) => mask(v, |x| x.is_none(), None),
+        }
+    }
+
     fn new(req: &ExactF64RenderRequest<'_>, bands: usize, preserve: bool) -> Self {
         let len = req.width.clamp(1, 4096) as usize * req.height.clamp(1, 4096) as usize * bands;
         match (preserve && req.integer_planes(), req.out_kind) {
@@ -360,8 +378,12 @@ pub(crate) async fn render_exact_stack<S: CogBlockStore>(
     slots: &[(usize, u16)],
     req: ExactF64RenderRequest<'_>,
     round_each_asset: bool,
+    style: &crate::RenderStyle,
 ) -> Result<Bytes, TilerError> {
-    let stack = sample_exact_stack(engine, cogs, slots, req, round_each_asset).await?;
+    let mut stack = sample_exact_stack(engine, cogs, slots, req, round_each_asset).await?;
+    if req.return_mask && style.requires_all_rgb_valid() {
+        stack.mask_partial_rgb();
+    }
     let fill = (!round_each_asset).then_some(cogs[0].index.as_ref());
     Ok(stack.encode(&req, fill, slots.len()))
 }
