@@ -24,7 +24,9 @@ pub fn wants_ndjson(accept_header: Option<&str>, format_param: Option<&str>) -> 
             || media.eq_ignore_ascii_case("application/ndjson")
         {
             &mut ndjson
-        } else if media.eq_ignore_ascii_case("application/geo+json") {
+        } else if media.eq_ignore_ascii_case("application/geo+json")
+            || media.eq_ignore_ascii_case("application/json")
+        {
             &mut geo
         } else if media.eq_ignore_ascii_case("application/*") {
             &mut application

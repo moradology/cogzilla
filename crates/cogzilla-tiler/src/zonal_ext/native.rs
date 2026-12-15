@@ -384,6 +384,16 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
     assets: &[(String, Arc<OpenedCog>)],
     params: &MosaicFoldStatsParams<'_>,
 ) -> Result<Option<(serde_json::Value, Vec<String>)>, TilerError> {
+    compute_native_exact_mosaic_fold_stats_with_style(ctx, assets, params, None).await
+}
+
+#[cfg(feature = "mosaic")]
+pub(crate) async fn compute_native_exact_mosaic_fold_stats_with_style<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    assets: &[(String, Arc<OpenedCog>)],
+    params: &MosaicFoldStatsParams<'_>,
+    direct_style: Option<&crate::plan::RenderStyle>,
+) -> Result<Option<(serde_json::Value, Vec<String>)>, TilerError> {
     let MosaicFoldStatsParams {
         pm,
         max_size,
@@ -599,12 +609,14 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
         if sel_bands.iter().any(|&b1| b1 > asset_ifd.samples_per_pixel) {
             continue;
         }
-        let scene_rule = DtypeRule::of(if expressions.is_some() {
-            cogzilla_raster::SampleType::Float32
-        } else {
-            asset_ifd.sample_type
-        });
-        let scene_integer = !unscale && scene_rule.is_all_integer();
+        let scene_rule = DtypeRule::of(asset_ifd.sample_type);
+        let scene_integer = scene_rule.is_all_integer()
+            && match direct_style {
+                Some(style) => {
+                    crate::plan::dims::reads_whole_numbers(unscale, style, asset_ifd.sample_type)
+                }
+                None => expressions.is_none() && !unscale,
+            };
         let scene_count = used_assets.len() + 1;
         Fold::<f32>::check_held_limit(
             method,
@@ -682,9 +694,14 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
                 );
             }
             if method.accepts_quality_expr() {
-                open.push_scene_with_score_planes(output.iter().copied(), source, scene_rule, false)
+                open.push_scene_with_score_planes(
+                    output.iter().copied(),
+                    source,
+                    scene_rule,
+                    scene_integer,
+                )
             } else {
-                open.push_scene(output.iter().copied(), scene_rule, false)
+                open.push_scene(output.iter().copied(), scene_rule, scene_integer)
             }
         } else {
             open.push_scene(scene_buf.iter().copied(), scene_rule, scene_integer)

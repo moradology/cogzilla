@@ -34,7 +34,7 @@ use crate::mosaic::render_ops::{
     scene_data_bands_and_dtype, try_open_scene_cogs,
 };
 use crate::plan::RenderStyle;
-use crate::zonal_ext::compute_native_exact_mosaic_fold_stats;
+use crate::zonal_ext::native::compute_native_exact_mosaic_fold_stats_with_style;
 
 /// Request options for [`render_mosaic_scenes_bbox_composite`].
 #[derive(Debug, Clone)]
@@ -783,11 +783,17 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             }));
         }
         let mut exact_opts = stats_opts.clone();
+        let mut direct_style = None;
         if opts.expr_raw.is_some() {
             let cogs = std::slice::from_ref(&opened[0].1);
             let (bands, dtype) = scene_data_bands_and_dtype(cogs);
             let (_, descriptions, style) =
                 resolve_mosaic_stats_bands(cogs, bands, dtype, opts, &build_expr_bands)?;
+            // Compiling direct reads into programs loses their integer fold semantics.
+            direct_style = style
+                .as_ref()
+                .filter(|s| s.direct_band_indices().is_some())
+                .cloned();
             exact_opts.expressions = style.and_then(native_expression_programs).map(|programs| {
                 crate::ExprProgram::unwrap_all(descriptions.into_iter().zip(programs).collect())
             });
@@ -806,7 +812,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             });
         }
         if (opts.expr_raw.is_none() || exact_opts.expressions.is_some())
-            && let Some(exact) = compute_native_exact_mosaic_fold_stats(
+            && let Some(exact) = compute_native_exact_mosaic_fold_stats_with_style(
                 tiler,
                 &opened,
                 &crate::zonal_ext::native::MosaicFoldStatsParams {
@@ -819,6 +825,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
                     max_fold_bytes: MAX_MEDIAN_BUFFER_BYTES,
                     opts: &exact_opts,
                 },
+                direct_style.as_ref(),
             )
             .await?
         {

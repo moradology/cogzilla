@@ -2032,6 +2032,50 @@ async fn mosaic_expression_preserves_native_fractional_coverage() {
 }
 
 #[tokio::test]
+async fn mosaic_bare_band_mean_truncates_like_bidx_and_resized_stats() {
+    let store = MemoryByteStore::new();
+    let bbox = [-102., 38., -100., 40.];
+    let mask = rect_polygon_mask(bbox);
+    let scenes = [2, 3].map(|value| {
+        let url = format!("mem://integer-{value}.tif");
+        store.insert(
+            url.clone(),
+            make_u8_cog(&[vec![value; 16]], 4, 4, bbox, None),
+        );
+        vec![url]
+    });
+    let tiler = TilerContext::new(store, 0);
+    for (expr, width) in [(None, None), (Some("b1"), Some(4)), (Some("b1"), None)] {
+        let mut opts = default_stats_opts(Selection::Mean);
+        opts.expr_raw = expr;
+        opts.orig_expr_raw = expr;
+        opts.width = width;
+        if expr.is_none() {
+            opts.bidx = &[1];
+        }
+        let stats = StatsOptions {
+            bidx: expr.is_none().then(|| vec![1]),
+            ..Default::default()
+        };
+        let (json, used, failed) = compute_mosaic_scenes_statistics_with_fold(
+            &tiler,
+            &scenes,
+            bbox,
+            Some(&mask),
+            &opts,
+            &stats,
+            |_, _| Ok(single_band_style()),
+            |_, _, _| (4, 4),
+        )
+        .await
+        .unwrap();
+        assert_eq!(used.len(), 2);
+        assert!(failed.is_empty());
+        assert_eq!(json["b1"]["mean"], 2.0, "{expr:?} {width:?}");
+    }
+}
+
+#[tokio::test]
 async fn mosaic_native_evaluates_expressions_before_mean_selection() {
     let store = MemoryByteStore::new();
     let bounds = [-102., 38., -100., 40.];

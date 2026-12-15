@@ -184,6 +184,7 @@ fn statistics_accept_quality_prefers_acceptable_formats() {
             "application/geo+json;q=0.099, APPLICATION/NDJSON; charset=utf-8; Q=0.1",
             true,
         ),
+        ("application/json, application/x-ndjson;q=0.1", false),
         ("application/x-ndjson;q=0, */*", false),
         ("application/ndjson;q=0.000", false),
         ("application/ndjson;q=0.001", true),
