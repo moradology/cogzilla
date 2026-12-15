@@ -78,6 +78,20 @@ fn contour_extract_spec_enforces_custom_max_levels() {
 }
 
 #[test]
+fn decimal_contours_keep_upper_endpoint_at_large_offset() {
+    let spec = ContourExtractSpec::from_opts(Some(0.001), Some(8848.002), Some(8848.005)).unwrap();
+    let levels = resolve_contour_levels(8848.0, 8849.0, &spec).unwrap();
+    assert_eq!(levels, [8848.002, 8848.003, 8848.004, 8848.005]);
+}
+
+#[test]
+fn decimal_isobands_avoid_lower_sliver_at_large_offset() {
+    let spec = ContourExtractSpec::from_opts(Some(0.01), Some(101325.01), Some(101325.04)).unwrap();
+    let breaks = resolve_isoband_breaks(101325.0, 101326.0, &spec).unwrap();
+    assert_eq!(breaks, [101325.01, 101325.02, 101325.03, 101325.04]);
+}
+
+#[test]
 fn narrow_isoband_range_at_large_elevation() {
     let spec = ContourExtractSpec::from_opts(Some(1e-6), None, None).unwrap();
     let breaks = resolve_isoband_breaks(1024.0, 1024.000010, &spec).unwrap();
@@ -85,4 +99,152 @@ fn narrow_isoband_range_at_large_elevation() {
     assert_eq!(breaks[0], 1024.0);
     assert_eq!(breaks[10], 1024.000010);
     assert!(breaks.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+const BBOX: [f64; 4] = [-2., -2., 2., 2.];
+
+fn ramp(high: f32) -> ContourGrid {
+    ContourGrid::from_pixel_centers_f32(BBOX, 2, 2, vec![0., high, 0., high]).unwrap()
+}
+
+fn features(
+    grid: &ContourGrid,
+    mode: VectorExtractMode,
+    spec: &ContourExtractSpec,
+) -> Vec<serde_json::Value> {
+    let bytes =
+        extract_vector_geojson(grid, &CrsModel::WGS84, &CrsModel::WGS84, mode, spec).unwrap();
+    let fc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    fc["features"].as_array().unwrap().clone()
+}
+
+fn check_band_geometry(grid: &ContourGrid, spec: &ContourExtractSpec, breaks: &[f64], xs: &[f64]) {
+    let mode = VectorExtractMode::Isobands;
+    let bands = features(grid, mode, spec);
+    assert_eq!(bands.len(), breaks.len() - 1);
+    for (i, band) in bands.iter().enumerate() {
+        assert_eq!(band["properties"]["min_elevation"], breaks[i]);
+        assert_eq!(band["properties"]["max_elevation"], breaks[i + 1]);
+        let polygons: Vec<Vec<Vec<[f64; 2]>>> =
+            serde_json::from_value(band["geometry"]["coordinates"].clone()).unwrap();
+        let [polygon] = polygons.as_slice() else {
+            panic!("expected one polygon")
+        };
+        let [ring] = polygon.as_slice() else {
+            panic!("expected one ring")
+        };
+        assert_eq!(ring.first(), ring.last());
+        for (axis, lo, hi) in [(0, xs[i], xs[i + 1]), (1, -1., 1.)] {
+            let coords = ring.iter().map(|p| p[axis]);
+            assert!((coords.clone().fold(f64::INFINITY, f64::min) - lo).abs() < 1e-6);
+            assert!((coords.fold(f64::NEG_INFINITY, f64::max) - hi).abs() < 1e-6);
+        }
+        let area = ring
+            .windows(2)
+            .map(|p| p[0][0] * p[1][1] - p[1][0] * p[0][1])
+            .sum::<f64>()
+            .abs()
+            / 2.;
+        assert!((area - 2. * (xs[i + 1] - xs[i])).abs() < 1e-6);
+    }
+
+    // Compare the full tile against isoline given the reference breaks directly.
+    let mut expected = MvtLayer::with_extent(mode.as_str(), mvt::DEFAULT_EXTENT, 0).unwrap();
+    for (i, band) in grid
+        .try_isobands(breaks, MAX_CONTOUR_VERTICES)
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        expected.push_polygons_in_bbox(
+            Some(i as u64 + 1),
+            &band.polygons,
+            BBOX,
+            [
+                ("min_elevation", MvtValue::Double(breaks[i])),
+                ("max_elevation", MvtValue::Double(breaks[i + 1])),
+            ],
+        );
+    }
+    assert_eq!(expected.len(), bands.len());
+    assert_eq!(
+        extract_vector_mvt(grid, BBOX, mode, spec, 0).unwrap(),
+        mvt::encode_tile(&[expected]).unwrap()
+    );
+}
+
+#[test]
+fn partial_isobands_keep_requested_endpoints() {
+    let spec = ContourExtractSpec::from_opts(Some(1.), Some(0.25), Some(0.5)).unwrap();
+    check_band_geometry(&ramp(2.), &spec, &[0.25, 0.5], &[-0.75, -0.5]);
+    for (min, max, expected) in [
+        (None, None, vec![0., 1., 2., 3.]),
+        (Some(0.25), None, vec![0.25, 1., 2., 3.]),
+        (None, Some(1.75), vec![0., 1., 1.75]),
+        (Some(0.25), Some(1.75), vec![0.25, 1., 1.75]),
+        (Some(1.), Some(2.), vec![1., 2.]),
+        (Some(1.), Some(1.), vec![]),
+    ] {
+        let spec = ContourExtractSpec::from_opts(Some(1.), min, max).unwrap();
+        assert_eq!(resolve_isoband_breaks(0., 2.5, &spec).unwrap(), expected);
+    }
+}
+
+#[test]
+fn tiny_increments_keep_distinct_levels_and_two_bands() {
+    for (inc, min) in [(1e-9, None), (1e-13, Some(0.)), (1e-16, None)] {
+        let high = (1.5 * inc) as f32;
+        let grid = ramp(high);
+        let mut spec = ContourExtractSpec::from_opts(Some(inc), min, None).unwrap();
+        spec.max_levels = 2;
+        let breaks = [0., inc, 2. * inc];
+        assert_eq!(
+            resolve_isoband_breaks(0., high.into(), &spec).unwrap(),
+            breaks
+        );
+        check_band_geometry(&grid, &spec, &breaks, &[-1., 1. / 3., 1.]);
+        let lines = features(&grid, VectorExtractMode::Contours, &spec);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["properties"]["elevation"], inc);
+        let coords: Vec<Vec<[f64; 2]>> =
+            serde_json::from_value(lines[0]["geometry"]["coordinates"].clone()).unwrap();
+        assert_eq!(coords.len(), 1);
+        assert_eq!(coords[0].len(), 2);
+        for (p, y) in coords[0].iter().zip([-1., 1.]) {
+            assert!((p[0] - 1. / 3.).abs() < 1e-6);
+            assert_eq!(p[1], y);
+        }
+        let mode = VectorExtractMode::Contours;
+        let mut expected = MvtLayer::with_extent(mode.as_str(), mvt::DEFAULT_EXTENT, 0).unwrap();
+        assert!(expected.push_lines_in_bbox(
+            Some(1),
+            &coords,
+            BBOX,
+            [("elevation", MvtValue::Double(inc))]
+        ));
+        assert_eq!(
+            extract_vector_mvt(&grid, BBOX, mode, &spec, 0).unwrap(),
+            mvt::encode_tile(&[expected]).unwrap()
+        );
+    }
+}
+
+#[test]
+fn decimal_levels_match_for_lines_and_bands() {
+    for (inc, end) in [(0.1, 0.3), (0.2, 0.6), (0.3, 0.9)] {
+        let spec = ContourExtractSpec::from_opts(Some(inc), Some(-end), Some(end)).unwrap();
+        let expected = [-end, -2. * inc, -inc, 0., inc, 2. * inc, end];
+        assert_eq!(resolve_contour_levels(-1., 1., &spec).unwrap(), expected);
+        assert_eq!(resolve_isoband_breaks(-1., 1., &spec).unwrap(), expected);
+    }
+}
+
+#[test]
+fn isoband_limit_counts_partial_bands_once() {
+    let spec = ContourExtractSpec::from_opts(Some(1e-9), None, None).unwrap();
+    assert_eq!(
+        resolve_isoband_breaks(0., 255.5e-9, &spec).unwrap().len(),
+        257
+    );
+    assert!(resolve_isoband_breaks(0., 256.5e-9, &spec).is_err());
 }
