@@ -250,6 +250,7 @@ impl NearestGrid {
 pub(super) struct BboxSampler<'a> {
     params: BboxSamplerParams<'a>,
     pub grid_len: usize,
+    pub straight_alpha: Option<(u16, f32)>,
     wide_cell: OnceCell<Option<WidenedSampler>>,
     ms_wide_cell: OnceCell<Option<WidenedSampler>>,
     nearest_grid: OnceCell<Option<NearestGrid>>,
@@ -304,6 +305,7 @@ impl<'a> BboxSampler<'a> {
         Self {
             params,
             grid_len,
+            straight_alpha: None,
             wide_cell: OnceCell::new(),
             ms_wide_cell: OnceCell::new(),
             nearest_grid: OnceCell::new(),
@@ -562,21 +564,24 @@ impl<'a> BboxSampler<'a> {
         if !cogzilla_kernel::has_intermediate_alpha(&alpha_src, full_opaque) {
             return None;
         }
-        if let Some(p) = self.plane_of(&alpha_src) {
-            Some(
-                p[..self.w * self.h]
-                    .iter()
-                    .map(|&v| if v.is_finite() { v } else { 0.0 })
-                    .collect(),
-            )
-        } else {
-            let mut buf = vec![0.0f32; self.w * self.h];
-            self.coord_map.for_each_uv(self.w, self.h, |i, u, v| {
-                let val = self.sample(&alpha_src, u, v);
-                buf[i] = if val.is_finite() { val } else { 0.0 };
-            });
-            Some(buf)
+        let mut plane = self.sample_plane(&alpha_src);
+        for v in &mut plane {
+            if !v.is_finite() {
+                *v = 0.0;
+            }
         }
+        Some(plane)
+    }
+
+    pub(super) fn sample_plane(&self, src: &BandSource<'_>) -> Vec<f32> {
+        if let Some(p) = self.plane_of(src) {
+            return p[..self.w * self.h].to_vec();
+        }
+        let mut buf = vec![0.0; self.w * self.h];
+        self.coord_map.for_each_uv(self.w, self.h, |i, u, v| {
+            buf[i] = self.sample(src, u, v);
+        });
+        buf
     }
 
     pub(super) fn sample_halo_ring(&self, src: &BandSource<'_>, halo: usize) -> Vec<f32> {

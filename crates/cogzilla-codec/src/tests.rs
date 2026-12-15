@@ -84,6 +84,11 @@ fn decode_mask_tile_undoes_horizontal_predictor_on_8bit_mask_and_gray_alpha_inde
     assert_eq!(alpha_channel_index(2, &[2]), Some(1));
     assert_eq!(alpha_channel_index(4, &[1]), Some(3));
     assert_eq!(alpha_channel_index(4, &[0]), None);
+    assert_eq!(
+        alpha_channel(5, &[0, 2]),
+        Some((4, AlphaKind::Unassociated))
+    );
+    assert_eq!(alpha_channel(5, &[1, 2]), Some((3, AlphaKind::Associated)));
 }
 
 #[test]

@@ -3114,13 +3114,33 @@ fn ycbcr_to_rgb_u8_inplace(raw: &mut [u8], bands_in_tile: usize, params: Option<
 /// Return the 0-based alpha channel index from `ExtraSamples` (tag 338 = 1 or 2), supporting
 /// both 2-band Gray+Alpha (`samples_per_pixel == 2`) and 4-band RGBA (`samples_per_pixel >= 4`).
 pub fn alpha_channel_index(samples_per_pixel: usize, extra_samples: &[u16]) -> Option<usize> {
+    alpha_channel(samples_per_pixel, extra_samples).map(|(index, _)| index)
+}
+
+/// TIFF association of color samples with the selected alpha channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlphaKind {
+    Associated,
+    Unassociated,
+}
+
+/// Select the first declared alpha channel, skipping unspecified extra bands.
+pub fn alpha_channel(
+    samples_per_pixel: usize,
+    extra_samples: &[u16],
+) -> Option<(usize, AlphaKind)> {
     if samples_per_pixel < 2 || extra_samples.is_empty() || extra_samples.len() >= samples_per_pixel
     {
         return None;
     }
     let pos = extra_samples.iter().position(|&v| v == 1 || v == 2)?;
     let base_samples = samples_per_pixel - extra_samples.len();
-    Some(base_samples + pos)
+    let kind = if extra_samples[pos] == 2 {
+        AlphaKind::Unassociated
+    } else {
+        AlphaKind::Associated
+    };
+    Some((base_samples + pos, kind))
 }
 
 /// If a chunky multi-band tile carries an alpha channel via `ExtraSamples` (tag 338 = 1 or 2,

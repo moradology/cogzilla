@@ -18,6 +18,39 @@ pub(crate) use render::TileSourceKind;
 #[doc(hidden)]
 pub use compat::block_in_place_if_multithread;
 
+/// Candidate only. The fetched alpha blocks must also contain intermediate opacity.
+pub(crate) fn straight_rgb_alpha(
+    ifd: &cogzilla_tiff::IfdMeta,
+    style: &crate::plan::RenderStyle,
+    mode: ResampleMode,
+    format: OutputFormat,
+) -> Option<u16> {
+    if mode == ResampleMode::Nearest
+        || !matches!(
+            format,
+            OutputFormat::Png
+                | OutputFormat::Webp { .. }
+                | OutputFormat::Jpeg { .. }
+                | OutputFormat::RawRgba
+                | OutputFormat::Avif { .. }
+                | OutputFormat::Jxl {
+                    intent: cogzilla_kernel::JxlIntent::Visual,
+                    ..
+                }
+        )
+    {
+        return None;
+    }
+    let crate::plan::RenderStyle::Rgb { bands_1based, .. } = style else {
+        return None;
+    };
+    let (index, cogzilla_codec::AlphaKind::Unassociated) = ifd.alpha_channel()? else {
+        return None;
+    };
+    let band = index as u16 + 1;
+    (!bands_1based.contains(&band)).then_some(band)
+}
+
 /// Parameters for rendering a single Web Mercator XYZ tile from an opened COG.
 #[derive(Debug, Clone)]
 pub struct TileRequest {

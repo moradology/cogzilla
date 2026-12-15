@@ -267,3 +267,60 @@ async fn resolve_cog_grid_for_bbox_fetches_tiles_and_rejects_bad_bands() {
         assert!(matches!(err, TilerError::BadRequest(_)), "got {err:?}");
     }
 }
+
+#[tokio::test]
+async fn straight_alpha_weights_only_visual_rgb() {
+    let bbox = [0.0, 0.0, 2.0, 1.0];
+    let bands = RenderStyle::Rgb {
+        bands_1based: [1, 2, 3],
+        rescale_min: [0.0; 3],
+        rescale_max: [255.0; 3],
+    };
+    for (kind, expected) in [(2, [40, 0, 200, 153]), (1, [120, 0, 120, 153])] {
+        let store = MemoryByteStore::new();
+        let data = cogzilla_tiff::fixture::GeoTiffBuilder::new(2, 1)
+            .bounds(bbox)
+            .raw_photometric(2)
+            .extra_samples(&[kind])
+            .build_raw_ifd(4, 8, 1, &[240, 0, 0, 51, 0, 0, 240, 255]);
+        store.insert("mem://alpha.tif", data);
+        let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+        let cogs = [ctx.open_cog("mem://alpha.tif").await.unwrap()];
+        for mode in [ResampleMode::Average, ResampleMode::Bilinear] {
+            let rgba = render_bbox_with_request(
+                &ctx,
+                &cogs,
+                &BboxRenderRequest::new(bbox, 1, 1, &bands, OutputFormat::RawRgba)
+                    .return_mask(true)
+                    .resample(mode),
+            )
+            .await
+            .unwrap();
+            assert_eq!(&rgba[..], &expected, "ExtraSamples={kind}, {mode}");
+        }
+        let npy = render_bbox_with_request(
+            &ctx,
+            &cogs,
+            &BboxRenderRequest::new(bbox, 1, 1, &bands, OutputFormat::Npy)
+                .return_mask(true)
+                .resample(ResampleMode::Average),
+        )
+        .await
+        .unwrap();
+        let values: Vec<_> = npy[npy.len() - 16..]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(values, [120.0, 0.0, 120.0, 153.0]);
+        let nearest = render_bbox_with_request(
+            &ctx,
+            &cogs,
+            &BboxRenderRequest::new(bbox, 2, 1, &bands, OutputFormat::RawRgba)
+                .return_mask(true)
+                .resample(ResampleMode::Nearest),
+        )
+        .await
+        .unwrap();
+        assert_eq!(&nearest[..], &[240, 0, 0, 51, 0, 0, 240, 255]);
+    }
+}
