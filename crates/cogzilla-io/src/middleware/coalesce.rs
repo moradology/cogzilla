@@ -264,6 +264,7 @@ mod portable {
             let reqs_owned = reqs.to_vec();
             let val_owned = validator.filter(|v| v.is_present()).cloned();
             async move {
+                crate::byte_store::validate_ranges(&reqs_owned)?;
                 fetch_immediate_ranges(
                     inner,
                     config,
@@ -1168,6 +1169,7 @@ mod native {
             let uri_owned = uri.to_string();
             let val_owned = validator.filter(|v| v.is_present()).cloned();
             async move {
+                crate::byte_store::checked_range_end(offset, len)?;
                 let Ok(len_u32) = u32::try_from(len) else {
                     return match val_owned.as_ref() {
                         Some(v) => {
@@ -1268,6 +1270,7 @@ mod native {
             let reqs_owned = reqs.to_vec();
             let val_owned = validator.filter(|v| v.is_present()).cloned();
             async move {
+                crate::byte_store::validate_ranges(&reqs_owned)?;
                 if reqs_owned.is_empty() {
                     return Ok(Vec::new());
                 }

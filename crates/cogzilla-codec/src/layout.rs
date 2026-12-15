@@ -18,6 +18,8 @@ pub enum Compression {
     Jpeg,
     Deflate,
     PackBits,
+    /// Encoding requires native `zstd` and `c-codecs` support. Cogzilla's convenience
+    /// GeoTIFF writers otherwise fall back to Deflate or uncompressed output.
     Zstd,
     Webp,
     Jxl,

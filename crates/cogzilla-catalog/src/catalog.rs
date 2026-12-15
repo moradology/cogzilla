@@ -1181,6 +1181,20 @@ impl std::fmt::Debug for InMemoryCatalog {
 
 use crate::datetime::extract_json_datetime_interval;
 
+fn json_priority(
+    value: Option<&serde_json::Value>,
+    label: impl std::fmt::Display,
+) -> Result<Option<i64>, crate::CatalogError> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => v.as_i64().map(Some).ok_or_else(|| {
+            crate::CatalogError::InvalidJson(format!(
+                "{label} 'priority' must be a signed 64-bit integer or null"
+            ))
+        }),
+    }
+}
+
 /// Map a UTC nanosecond timestamp to an `i64` priority key that preserves full
 /// nanosecond ordering for all years `1677..=2262` and strictly outranks `i64::MIN`
 /// (used for undated scenes, matching `Option<i128>` ordering in `GeoparquetCatalog`).
@@ -1555,6 +1569,9 @@ impl InMemoryCatalog {
     /// - A JSON array of objects (`[{"url": "...", "bbox": [minlon, minlat, maxlon, maxlat], "priority": 10}]`).
     ///
     /// For STAC items, `bbox` is WGS84 degrees; if an entry specifies `"bbox_3857"`, it is used directly.
+    /// Priorities must be signed 64-bit JSON integers. STAC `properties.priority` takes
+    /// precedence over feature-level `priority`. Missing or null values fall back to
+    /// the next source, then the scene datetime.
     pub fn from_json_str(json: &str) -> Result<Self, crate::CatalogError> {
         let val: serde_json::Value = serde_json::from_str(json)
             .map_err(|e| crate::CatalogError::InvalidJson(format!("invalid catalog JSON: {e}")))?;
@@ -1587,11 +1604,10 @@ impl InMemoryCatalog {
                     crate::CatalogError::InvalidJson(format!("catalog entry {i} {reason}"))
                 })?;
                 let dt = extract_json_datetime_interval(item);
-                let priority = item
-                    .get("priority")
-                    .and_then(|v| v.as_i64())
-                    .or_else(|| dt.map(|(lo, _)| utc_ns_to_priority(lo)))
-                    .unwrap_or(i64::MIN);
+                let priority =
+                    json_priority(item.get("priority"), format_args!("catalog entry {i}"))?
+                        .or_else(|| dt.map(|(lo, _)| utc_ns_to_priority(lo)))
+                        .unwrap_or(i64::MIN);
                 entries.push((
                     (
                         SceneEntry {
@@ -1633,11 +1649,13 @@ impl InMemoryCatalog {
                 })?;
                 let named = extract_stac_feature_named_assets(feat);
                 let dt = extract_json_datetime_interval(feat);
-                let priority = feat
-                    .get("properties")
-                    .and_then(|p| p.get("priority").and_then(|v| v.as_i64()))
-                    .or_else(|| dt.map(|(lo, _)| utc_ns_to_priority(lo)))
-                    .unwrap_or(i64::MIN);
+                let priority = json_priority(
+                    feat.get("properties").and_then(|p| p.get("priority")),
+                    &label,
+                )?
+                .or(json_priority(feat.get("priority"), &label)?)
+                .or_else(|| dt.map(|(lo, _)| utc_ns_to_priority(lo)))
+                .unwrap_or(i64::MIN);
                 stac_entries.push((
                     (
                         SceneEntry {

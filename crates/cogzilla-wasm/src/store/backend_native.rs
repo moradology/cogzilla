@@ -126,6 +126,7 @@ impl ByteStore for WasmByteStore {
         let uri_owned = uri.to_string();
         let val_owned = validator.cloned();
         async move {
+            checked_range_end(offset, len)?;
             if let Some(local) = store.lookup_local(&uri_owned) {
                 return Ok(slice_local_range(&local, offset, len));
             }

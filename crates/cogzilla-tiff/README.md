@@ -21,40 +21,47 @@ cargo add cogzilla-tiff
 For a pure-Rust build with no C compiler required (also suitable for `wasm32-unknown-unknown`):
 
 ```sh
-cargo add cogzilla-tiff --no-default-features --features full-codecs
+cargo add cogzilla-tiff --no-default-features --features full-codecs,writer
 ```
 
 Requires Rust **1.88+**.
 
 ## Usage
 
+The example also requires `cargo add cogzilla-raster`.
+
 ```rust
 use cogzilla_raster::{BandIndex, SampleValue};
 use cogzilla_tiff::geotiff::encode_geotiff_f32;
 use cogzilla_tiff::parse_cog;
 
-let values: [f32; 4] = [10.0, 20.0, 30.0, 40.0];
-let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-let tiff = encode_geotiff_f32(2, 2, &raw, [0.0, 0.0, 2.0, 2.0], 4326, false);
+fn main() -> Result<(), cogzilla_tiff::TiffError> {
+    let values: [f32; 4] = [10.0, 20.0, 30.0, 40.0];
+    let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let tiff = encode_geotiff_f32(2, 2, &raw, [0.0, 0.0, 2.0, 2.0], 4326, false);
 
-let index = parse_cog(&tiff)?;
-assert_eq!(index.epsg(), Some(4326));
-let block = index
-    .block(0, (0, 0), BandIndex::new(1).unwrap())?
-    .expect("populated tile");
-let decoded = block.decode_from_slice(&tiff)?;
-let first = decoded.sample(0).expect("pixel (0, 0)");
-assert!(first.valid);
-assert_eq!(first.value, SampleValue::F32(10.0));
-# Ok::<(), cogzilla_tiff::TiffError>(())
+    let index = parse_cog(&tiff)?;
+    assert_eq!(index.epsg(), Some(4326));
+    let block = index
+        .block(0, (0, 0), BandIndex::new(1).unwrap())?
+        .expect("populated tile");
+    let decoded = block.decode_from_slice(&tiff)?;
+    let first = decoded.sample(0).expect("pixel (0, 0)");
+    assert!(first.valid);
+    assert_eq!(first.value, SampleValue::F32(10.0));
+    Ok(())
+}
 ```
 
 ## Features & Toolchain Requirements
 
-- `default` = `["c-codecs", "full-codecs"]`
+- `default` = `["c-codecs", "full-codecs", "writer"]`
 - `c-codecs` — enables C-accelerated Deflate/Zstd/WebP decoding via `cogzilla-codec/c-codecs` (**requires a C compiler** on non-WASM targets).
 - `full-codecs` — enables all pure-Rust codecs (`deflate`, `zstd`, `brotli`, `jpeg`, `webp`, `jxl`, `lerc`) via `cogzilla-codec/all-pure`.
-- Disable default features (`--no-default-features`) for a slim pure-Rust build supporting Deflate, Zstd, JPEG, and WebP.
+- `writer` — enables the GeoTIFF encoders and the `bytes` dependency.
+- `--no-default-features` keeps parsing and core decoding without the writer or optional codecs. Enable `deflate`, `zstd`, `jpeg` or `webp` individually as needed.
+
+Zstd encoding requires `zstd` and `c-codecs` on a native target. Convenience writers fall back to Deflate, then to uncompressed output. Use `options.require_compression()?` or a `try_write_geotiff_*` writer to require the requested codec.
 
 ## Pre-1.0 Compatibility
 

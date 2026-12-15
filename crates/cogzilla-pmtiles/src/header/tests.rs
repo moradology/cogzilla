@@ -232,3 +232,21 @@ fn pacific_bounds_preserve_both_halves_and_latitude() {
     assert!(!h.tile_within_bounds(4, 8, 8));
     assert!(!h.tile_within_bounds(4, 0, 7));
 }
+
+#[test]
+fn center_handles_inverted_zoom_limits() {
+    let mut h = global_header();
+    h.min_zoom = 8;
+    h.center_zoom = 6;
+    assert_eq!(h.center()[2], f64::from(h.max_zoom));
+}
+
+#[test]
+fn other_codes_parse_like_wire_bytes() {
+    for code in 0..=u8::MAX {
+        let text = format!("other({code})");
+        assert_eq!(text.parse(), Ok(Compression::from_u8(code)));
+        assert_eq!(text.parse(), Ok(TileType::from_u8(code)));
+    }
+    assert!("other(256)".parse::<TileType>().is_err());
+}

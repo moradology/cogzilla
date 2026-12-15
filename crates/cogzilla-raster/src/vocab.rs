@@ -192,6 +192,46 @@ fn is_proj4_crs(s: &str) -> bool {
     lower.starts_with("proj=") || lower.starts_with("init=")
 }
 
+fn parse_crs_identifier(s: &str) -> Option<Crs> {
+    fn epsg(code: &str) -> Option<Crs> {
+        if !code.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let code = code.parse().ok()?;
+        (code > 0).then_some(Crs::Epsg(code))
+    }
+    if let Some(code) = s.strip_prefix("epsg:") {
+        return epsg(code.trim());
+    }
+    let (definition, sep) = if let Some(urn) = s.strip_prefix("urn:ogc:def:crs:") {
+        (urn, ':')
+    } else {
+        let url = s
+            .strip_prefix("https://")
+            .or_else(|| s.strip_prefix("http://"))?;
+        if let Some(code) = url.strip_prefix("epsg.io/") {
+            return epsg(code);
+        }
+        (url.strip_prefix("www.opengis.net/def/crs/")?, '/')
+    };
+    let (authority, rest) = definition.split_once(sep)?;
+    let (version, code) = rest.split_once(sep)?;
+    // OGC URNs allow an omitted version. Otherwise require dotted numeric components.
+    if !(sep == ':' && version.is_empty())
+        && !version
+            .split('.')
+            .all(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    match (authority, code) {
+        ("epsg", _) => epsg(code),
+        ("ogc", "crs84") => Some(Crs::WGS84),
+        ("ogc", "84") if version == "2" => Some(Crs::WGS84),
+        _ => None,
+    }
+}
+
 impl FromStr for Crs {
     type Err = ParseEnumError;
 
@@ -213,39 +253,13 @@ impl FromStr for Crs {
 
         let lower = trimmed.to_ascii_lowercase();
 
-        // 3. OGC CRS84 aliases and URIs
-        if lower == "crs84"
-            || lower == "crs:84"
-            || lower == "ogc:crs84"
-            || lower.ends_with(":crs84")
-            || lower.ends_with("/crs84")
-        {
-            return Ok(Self::WGS84);
+        match lower.as_str() {
+            "crs84" | "crs:84" | "ogc:crs84" => return Ok(Self::WGS84),
+            "esri:102100" | "esri:102113" => return Ok(Self::WEB_MERCATOR),
+            _ => {}
         }
-
-        // 4. Legacy Esri Web Mercator aliases
-        if lower == "esri:102100" || lower == "esri:102113" {
-            return Ok(Self::WEB_MERCATOR);
-        }
-
-        // 5. EPSG:<code>, OGC URNs (urn:ogc:def:crs:EPSG::4326), and OGC HTTP(S) URIs
-        let digits_opt = if let Some(rest) = lower.strip_prefix("epsg:") {
-            Some(rest.trim())
-        } else if let Some(pos) = lower.find("epsg:") {
-            lower[pos + 5..].rsplit(':').next().map(str::trim)
-        } else if let Some(pos) = lower.find("/epsg/") {
-            lower[pos + 6..].rsplit('/').next().map(str::trim)
-        } else {
-            None
-        };
-
-        if let Some(digits) = digits_opt
-            && !digits.is_empty()
-            && digits.bytes().all(|b| b.is_ascii_digit())
-            && let Ok(code) = digits.parse::<u32>()
-            && code > 0
-        {
-            return Ok(Self::Epsg(code));
+        if let Some(crs) = parse_crs_identifier(&lower) {
+            return Ok(crs);
         }
 
         Err(ParseEnumError(format!(

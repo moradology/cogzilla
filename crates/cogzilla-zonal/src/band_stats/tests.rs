@@ -192,6 +192,23 @@ fn sample_type_helpers_dispatch_to_engine() {
 #[test]
 fn zonal_error_ext_maps_kinds() {
     assert_eq!(
+        ZonalError::GeometryTooComplex {
+            what: "vertices",
+            limit: 4
+        }
+        .error_kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        ZonalError::WindowTooLarge {
+            width: 2,
+            height: 2,
+            max_cells: 3
+        }
+        .error_kind(),
+        ErrorKind::LimitExceeded
+    );
+    assert_eq!(
         ZonalError::InvalidInput("x".into()).error_kind(),
         ErrorKind::InvalidInput
     );

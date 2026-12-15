@@ -62,3 +62,17 @@ fn tms_error_kind_classifies_every_variant() {
         ErrorKind::InvalidInput
     );
 }
+
+#[test]
+fn crs_mismatch_formats_known_and_unknown_codes() {
+    for (expected, label) in [(Some(3857), "EPSG:3857"), (None, "unknown CRS")] {
+        let error = TmsError::CrsMismatch {
+            expected,
+            actual: 4326,
+        };
+        assert_eq!(
+            error.to_string(),
+            format!("CRS mismatch: GeoBox CRS ({label}) is incompatible with EPSG:4326")
+        );
+    }
+}

@@ -36,6 +36,9 @@ fn python_float_formatting() {
 
 #[test]
 fn normalize_path_segments_clamping() {
+    assert_eq!(normalize_path_segments("a/./b/../c", "../d", true), "a/d");
+    assert_eq!(normalize_path_segments("a/../../b", "c", true), "b/c");
+    assert_eq!(normalize_path_segments("a/../../b", "c", false), "../b/c");
     assert_eq!(normalize_path_segments("a/b", "../c/./d", true), "a/c/d");
     assert_eq!(normalize_path_segments("a", "../../c", true), "c");
     assert_eq!(normalize_path_segments("a", "../../c", false), "../c");

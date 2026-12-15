@@ -1,4 +1,5 @@
 use super::*;
+use crate::fixture::RawTiffBuilder;
 use cogzilla_raster::SampleType as T;
 
 fn f32s(values: &[f32]) -> Vec<u8> {
@@ -422,43 +423,51 @@ fn retype_big_endian_single_strip_float() {
         for bits in [32u32, 64] {
             let mut src = Vec::from(&b"MM"[..]);
             let offset = if big {
-                16 + 8 + 10 * 20 + 8
+                16 + 8 + 11 * 20 + 8
             } else {
-                8 + 2 + 10 * 12 + 4
+                8 + 2 + 11 * 12 + 4
             };
+            let matrix_offset = offset + bits / 8;
             if big {
                 src.put_u16(43);
                 src.put_u16(8);
                 src.put_u16(0);
                 src.put_u64(16);
-                src.put_u64(10);
+                src.put_u64(11);
             } else {
                 src.put_u16(42);
                 src.put_u32(8);
-                src.put_u16(10);
+                src.put_u16(11);
             }
-            for (tag, ty, value) in [
-                (TAG_IMAGE_WIDTH, TYPE_LONG, 1),
-                (TAG_IMAGE_LENGTH, TYPE_LONG, 1),
-                (TAG_BITS_PER_SAMPLE, TYPE_SHORT, bits),
-                (TAG_COMPRESSION, TYPE_SHORT, 1),
-                (TAG_PHOTOMETRIC, TYPE_SHORT, 1),
-                (TAG_STRIP_OFFSETS, TYPE_LONG, offset),
-                (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1),
-                (TAG_ROWS_PER_STRIP, TYPE_LONG, 1),
-                (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, bits / 8),
-                (TAG_SAMPLE_FORMAT, TYPE_SHORT, 3),
+            for (tag, ty, count, value) in [
+                (TAG_IMAGE_WIDTH, TYPE_LONG, 1u32, 1),
+                (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 1),
+                (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, bits),
+                (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
+                (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
+                (TAG_STRIP_OFFSETS, TYPE_LONG, 1, offset),
+                (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
+                (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 1),
+                (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, bits / 8),
+                (TAG_SAMPLE_FORMAT, TYPE_SHORT, 1, 3),
+                (TAG_MODEL_TRANSFORMATION, TYPE_DOUBLE, 16, matrix_offset),
             ] {
                 src.put_u16(tag);
                 src.put_u16(ty);
                 if big {
-                    src.put_u64(1);
+                    src.put_u64(u64::from(count));
                 } else {
-                    src.put_u32(1);
+                    src.put_u32(count);
                 }
-                src.put_u32(if ty == TYPE_SHORT { value << 16 } else { value });
                 if big {
-                    src.put_u32(0);
+                    if count > 1 {
+                        src.put_u64(u64::from(value));
+                    } else {
+                        src.put_u32(if ty == TYPE_SHORT { value << 16 } else { value });
+                        src.put_u32(0);
+                    }
+                } else {
+                    src.put_u32(if ty == TYPE_SHORT { value << 16 } else { value });
                 }
             }
             src.resize(offset as usize, 0); // null next IFD
@@ -467,9 +476,250 @@ fn retype_big_endian_single_strip_float() {
             } else {
                 src.put_f64(1.);
             }
+            for v in [
+                1.0_f64, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                1.0,
+            ] {
+                src.put_f64(v);
+            }
             let out = retype_f32_geotiff(&src, T::Uint8, false).unwrap();
             let index = crate::parse_cog(&out).unwrap();
             assert_eq!(out[index.full_res().tile_offsets[0] as usize], 1);
         }
     }
+}
+
+#[test]
+fn staging_and_retyping_reject_unknown_or_custom_crs() {
+    let options = GeoTiffWriteOptions {
+        tile_size: Some(16),
+        ..Default::default()
+    };
+    let source = encode_geotiff_f32(1, 1, &f32s(&[42.]), [0., 0., 1., 1.], 4326, false);
+    let mut custom = source.to_vec();
+    // Keep GeographicTypeGeoKey=4326 as a base datum but declare a projected model.
+    let model = custom
+        .windows(8)
+        .position(|w| w == [0, 4, 0, 0, 1, 0, 2, 0])
+        .unwrap();
+    custom[model + 6] = 1;
+    // A projection key without a model type also makes 4326 a base datum.
+    let mut projection_only = custom.clone();
+    projection_only[model..model + 2].copy_from_slice(&3074_u16.to_le_bytes());
+    projection_only[model + 6..model + 8].copy_from_slice(&32767_u16.to_le_bytes());
+    for data in [
+        Bytes::from(custom),
+        Bytes::from(projection_only),
+        encode_geotiff_f32(1, 1, &f32s(&[42.]), [0., 0., 1., 1.], 32767, false),
+    ] {
+        assert!(retype_f32_geotiff(&data, T::Uint8, false).is_none());
+        assert!(matches!(
+            crate::try_reencode_staged_geotiff_if_needed(data.clone(), options),
+            Err(TiffError::Unsupported(_))
+        ));
+        assert_eq!(
+            crate::reencode_staged_geotiff_if_needed(data.clone(), options),
+            data
+        );
+    }
+    let truncated = source.slice(..source.len() - 1);
+    assert!(crate::try_reencode_staged_geotiff_if_needed(truncated.clone(), options).is_err());
+    assert_eq!(
+        crate::reencode_staged_geotiff_if_needed(truncated.clone(), options),
+        truncated
+    );
+    assert!(
+        crate::try_reencode_staged_geotiff_if_needed(
+            source,
+            GeoTiffWriteOptions {
+                tile_size: Some(7),
+                ..options
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn affine_without_crs_stays_untagged_through_retyping_and_fallback() {
+    let source = Bytes::from(
+        RawTiffBuilder::new(1, 1)
+            .scale_tiepoint([2., 3., 0.], vec![0., 0., 0., 17., 23., 0.])
+            .pixels_f32(&[42.5])
+            .build(),
+    );
+    let transform = crate::parse_cog(&source).unwrap().full_res().pixel_to_crs;
+    let options = GeoTiffWriteOptions {
+        tile_size: Some(16),
+        ..Default::default()
+    };
+    let typed =
+        retype_f32_geotiff_with_options(&source, T::Uint8, false, None, |v| v, options).unwrap();
+    let staged = try_reencode_staged_geotiff_if_needed(source.clone(), options).unwrap();
+    assert_eq!(reencode_staged_geotiff_if_needed(source, options), staged);
+    for (data, kind, value) in [(typed, T::Uint8, 42.), (staged, T::Float32, 42.5)] {
+        let index = crate::parse_cog(&data).unwrap();
+        let ifd = index.full_res();
+        assert!(!ifd.is_stripped);
+        assert_eq!(ifd.sample_type, kind);
+        assert_eq!(ifd.pixel_to_crs, transform);
+        assert_eq!(index.georef(), crate::Georef::Affine);
+        assert_eq!(index.epsg(), None);
+        let count = u16::from_le_bytes([data[8], data[9]]) as usize;
+        assert!(
+            !data[10..]
+                .chunks_exact(12)
+                .take(count)
+                .any(|e| e[..2] == TAG_GEO_KEY_DIRECTORY.to_le_bytes())
+        );
+        let (off, len) = ifd.tile_byte_range(0, 0, 0).unwrap();
+        let decoded = cogzilla_codec::decode_tile_rows_exact_unmasked(
+            &data[off as usize..off as usize + len as usize],
+            &ifd.layout,
+            None,
+            16,
+        )
+        .unwrap();
+        assert_eq!(decoded.bands[0].data.get_f64(0), value);
+    }
+}
+
+#[test]
+fn rewriting_requires_an_actual_affine_transform() {
+    let options = GeoTiffWriteOptions {
+        tile_size: Some(16),
+        ..Default::default()
+    };
+    let gcps = [
+        [0., 0., 0., 12., 45., 0.],
+        [1., 0., 0., 13., 45., 0.],
+        [0., 1., 0., 12., 44., 0.],
+        [1., 1., 0., 13., 44., 0.],
+    ];
+    let mut rpc = vec![0.; 92];
+    rpc[7..12].fill(1.);
+    // Line = latitude, sample = longitude, both denominators = 1.
+    for i in [14, 32, 53, 72] {
+        rpc[i] = 1.;
+    }
+    let base = || RawTiffBuilder::new(2, 2).pixels_f32(&[1., 2., 3., 4.]);
+    for (source, expected) in [
+        (
+            base().gcps_4326(&[]),
+            crate::Georef::None {
+                rpc_unusable: false,
+            },
+        ),
+        (
+            base().gcps_4326(&gcps),
+            crate::Georef::Gcp { residual_px: 0. },
+        ),
+        (base().rpc(rpc), crate::Georef::RpcOnly),
+    ] {
+        let data = Bytes::from(source.build());
+        let georef = crate::parse_cog(&data).unwrap().georef();
+        assert_eq!(
+            std::mem::discriminant(&georef),
+            std::mem::discriminant(&expected),
+            "{georef:?}"
+        );
+        assert!(retype_f32_geotiff(&data, T::Uint8, false).is_none());
+        assert!(matches!(
+            try_reencode_staged_geotiff_if_needed(data.clone(), options),
+            Err(TiffError::Unsupported(_))
+        ));
+        assert_eq!(
+            reencode_staged_geotiff_if_needed(data.clone(), options),
+            data
+        );
+    }
+}
+
+#[test]
+fn staging_rejects_samples_that_require_conversion() {
+    let options = GeoTiffWriteOptions {
+        tile_size: Some(16),
+        ..Default::default()
+    };
+    for (bits, format, kind) in [
+        (32, 5, T::CInt16),
+        (64, 5, T::CInt32),
+        (64, 6, T::CFloat32),
+        (128, 6, T::CFloat64),
+        (16, 3, T::Float16),
+        (4, 1, T::Uint4),
+    ] {
+        let data = Bytes::from(
+            RawTiffBuilder::new(1, 1)
+                .geo_4326(3., 4., 1.)
+                .bps(bits)
+                .sample_format(format)
+                .pixels_bytes(vec![1; usize::from(bits.div_ceil(8))])
+                .build(),
+        );
+        assert_eq!(
+            crate::parse_cog(&data).unwrap().full_res().sample_type,
+            kind
+        );
+        assert!(matches!(
+            try_reencode_staged_geotiff_if_needed(data.clone(), options),
+            Err(TiffError::Unsupported(_))
+        ));
+        assert_eq!(
+            reencode_staged_geotiff_if_needed(data.clone(), options),
+            data
+        );
+    }
+}
+
+#[test]
+fn predicted_strips_require_decoding_before_rewrite() {
+    let mut pixels = f32s(&[42., 57.]);
+    cogzilla_codec::predictor::encode_predictor3_f32(&mut pixels, 2, 1, 1).unwrap();
+    let data = Bytes::from(
+        RawTiffBuilder::new(2, 1)
+            .geo_4326(3., 4., 1.)
+            .bps(32)
+            .sample_format(3)
+            .predictor(3)
+            .pixels_bytes(pixels)
+            .build(),
+    );
+    let options = GeoTiffWriteOptions {
+        tile_size: Some(16),
+        ..Default::default()
+    };
+    assert!(matches!(
+        try_reencode_staged_geotiff_if_needed(data.clone(), options),
+        Err(TiffError::UnsupportedPredictor(3))
+    ));
+    assert_eq!(
+        reencode_staged_geotiff_if_needed(data.clone(), options),
+        data
+    );
+    let typed = retype_f32_geotiff(&data, T::Uint8, false).unwrap();
+    let off = crate::parse_cog(&typed).unwrap().full_res().tile_offsets[0] as usize;
+    assert_eq!(&typed[off..off + 2], &[42, 57]);
+}
+
+#[test]
+fn staging_rejects_tiles_larger_than_vec_capacity() {
+    let options = GeoTiffWriteOptions {
+        tile_size: Some(u32::MAX - 15),
+        ..Default::default()
+    };
+    let source = Bytes::from(
+        RawTiffBuilder::new(1, 1)
+            .geo_4326(3., 4., 1.)
+            .pixels_u8(&[1])
+            .build(),
+    );
+    assert!(matches!(
+        try_reencode_staged_geotiff_if_needed(source.clone(), options),
+        Err(TiffError::Codec(cogzilla_codec::CodecError::Unsupported(_)))
+    ));
+    assert_eq!(
+        reencode_staged_geotiff_if_needed(source.clone(), options),
+        source
+    );
 }

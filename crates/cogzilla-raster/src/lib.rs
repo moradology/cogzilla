@@ -228,6 +228,8 @@ pub struct NpyHeader<'a> {
 }
 
 /// Parse a NumPy `.npy` v1/v2/v3 header, returning its descriptor, order, shape, and payload offset.
+/// Expects single-quoted keys and a single-quoted plain dtype. Whitespace around
+/// colons and dimensions is optional. Scalar shapes and one trailing comma are accepted.
 pub fn parse_npy_header(npy: &[u8]) -> Option<NpyHeader<'_>> {
     if npy.get(..6)? != b"\x93NUMPY" {
         return None;
@@ -247,21 +249,35 @@ pub fn parse_npy_header(npy: &[u8]) -> Option<NpyHeader<'_>> {
     };
     let data_offset = hdr_off.checked_add(head_len)?;
     let dict = std::str::from_utf8(npy.get(hdr_off..data_offset)?).ok()?;
-    let descr = dict.split("'descr': '").nth(1)?.split('\'').next()?;
-    let fortran_order = if dict.contains("'fortran_order': False") {
-        false
-    } else if dict.contains("'fortran_order': True") {
-        true
-    } else {
-        return None;
+    let field = |key: &str| {
+        Some(
+            dict.split_once(key)?
+                .1
+                .trim_start()
+                .strip_prefix(':')?
+                .trim_start(),
+        )
     };
-    let from = dict.find("'shape': (")? + "'shape': (".len();
-    let shape = dict[from..from + dict[from..].find(')')?]
-        .split(',')
-        .map(str::trim)
-        .filter(|dim| !dim.is_empty())
-        .map(|dim| dim.parse().ok())
-        .collect::<Option<Vec<usize>>>()?;
+    let descr = field("'descr'")?.strip_prefix('\'')?.split_once('\'')?.0;
+    let fortran_order = match field("'fortran_order'")?.split([',', '}']).next()?.trim() {
+        "False" => false,
+        "True" => true,
+        _ => return None,
+    };
+    let dims = field("'shape'")?
+        .strip_prefix('(')?
+        .split_once(')')?
+        .0
+        .trim();
+    let shape = if dims.is_empty() {
+        Vec::new()
+    } else {
+        dims.strip_suffix(',')
+            .unwrap_or(dims)
+            .split(',')
+            .map(|dim| dim.trim().parse().ok())
+            .collect::<Option<Vec<usize>>>()?
+    };
     Some(NpyHeader {
         major,
         minor,

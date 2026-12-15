@@ -23,7 +23,8 @@ pub enum TmsError {
     #[error("invalid GeoBox: {0}")]
     InvalidGeoBox(String),
 
-    #[error("CRS mismatch: GeoBox CRS (EPSG:{expected:?}) is incompatible with EPSG:{actual}")]
+    #[error("CRS mismatch: GeoBox CRS ({}) is incompatible with EPSG:{actual}",
+        .expected.map_or_else(|| "unknown CRS".to_owned(), |code| format!("EPSG:{code}")))]
     CrsMismatch { expected: Option<u32>, actual: u32 },
 
     #[error("invalid geographic coordinate: lon={lon}, lat={lat}")]

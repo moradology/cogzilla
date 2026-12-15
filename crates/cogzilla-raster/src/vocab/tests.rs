@@ -304,3 +304,29 @@ fn crs_from_str_extended_formats_and_error_cases() {
     assert!(Crs::from_str("EPSG:-4326").is_err());
     assert!(Crs::from_str("EPSG:99999999999999999").is_err());
 }
+
+#[test]
+fn crs_identifiers_require_a_complete_recognized_authority_and_code() {
+    for s in [
+        "garbage:CRS84",
+        "not-an-epsg:3857",
+        "urn:ogc:def:crs:bogus::crs84",
+        "urn:ogc:def:crs:epsg::extra:3857",
+        "https://example.org/epsg/0/4326",
+        "https://www.opengis.net/def/crs/epsg/garbage/4326",
+        "https://epsg.io/3857/4326",
+        "https://www.opengis.net/def/crs/ogc/0/extra/crs84",
+    ] {
+        assert!(Crs::from_str(s).is_err(), "{s}");
+    }
+    for s in [
+        "http://epsg.io/4326",
+        "HTTPS://EPSG.IO/4326",
+        "urn:ogc:def:crs:EPSG:6.6:4326",
+        "urn:ogc:def:crs:OGC:2:84",
+        "urn:ogc:def:crs:OGC::CRS84",
+        "https://www.opengis.net/def/crs/OGC/0/CRS84",
+    ] {
+        assert_eq!(Crs::from_str(s).unwrap(), Crs::WGS84, "{s}");
+    }
+}

@@ -1419,8 +1419,23 @@ async fn coalesced_store_near_u64_max_does_not_wrap_or_panic() {
     mem.insert(uri, sample_bytes(64));
     let store = mem.with_coalescing(CoalesceConfig::fixed(Duration::from_millis(5)));
 
+    assert!(store.get_range(uri, u64::MAX - 8, 32).await.is_err());
+    assert!(
+        store
+            .get_ranges(
+                uri,
+                &[TileByteReq {
+                    slot: 0,
+                    offset: u64::MAX - 2,
+                    len: 16
+                }],
+                4
+            )
+            .await
+            .is_err()
+    );
     let resp = store
-        .get_range(uri, u64::MAX - 8, 32)
+        .get_range(uri, u64::MAX - 8, 8)
         .await
         .expect("near-u64::MAX past-EOF range must clamp cleanly without panic");
     assert!(resp.bytes.is_empty());
@@ -1432,12 +1447,12 @@ async fn coalesced_store_near_u64_max_does_not_wrap_or_panic() {
                 TileByteReq {
                     slot: 0,
                     offset: u64::MAX - 8,
-                    len: 32,
+                    len: 8,
                 },
                 TileByteReq {
                     slot: 1,
                     offset: u64::MAX - 2,
-                    len: 16,
+                    len: 2,
                 },
             ],
             4,

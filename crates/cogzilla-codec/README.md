@@ -32,20 +32,23 @@ Requires Rust **1.88+**.
 ```rust
 use cogzilla_codec::{CompressionCodec, decode_varint_u64, encode_varint_u64};
 
-let mut buf = Vec::new();
-encode_varint_u64(300, &mut buf);
-let mut pos = 0;
-assert_eq!(decode_varint_u64(&buf, &mut pos), Ok(300));
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut buf = Vec::new();
+    encode_varint_u64(300, &mut buf);
+    let mut pos = 0;
+    assert_eq!(decode_varint_u64(&buf, &mut pos), Ok(300));
 
-let compressed = CompressionCodec::Deflate.compress(b"cogzilla-tile-payload", 6)?;
-let restored = CompressionCodec::Deflate.decompress(&compressed, 64)?;
-assert_eq!(restored, b"cogzilla-tile-payload");
-# Ok::<(), Box<dyn std::error::Error>>(())
+    let compressed = CompressionCodec::Deflate.compress(b"cogzilla-tile-payload", 6)?;
+    let restored = CompressionCodec::Deflate.decompress(&compressed, 64)?;
+    assert_eq!(restored, b"cogzilla-tile-payload");
+    Ok(())
+}
 ```
 
 ## Features & Toolchain Requirements
 
-- `default` = `["all-pure", "c-codecs"]`
+- `default` = `["all-pure", "c-codecs", "jxl-encode"]`
+- `jxl-encode` — enables JPEG XL encoding via `jxlite`.
 - `c-codecs` — enables C-accelerated `libdeflater`, `zstd-sys`, and `libwebp-sys` on non-WASM targets (**requires a C compiler**).
 - `all-pure` — enables all pure-Rust codecs: `deflate` (`flate2`), `zstd` (`ruzstd`), `brotli`, `jpeg` (`zune-jpeg`), `webp` (`image-webp`), `jxl` (`jxl-oxide`/`jxl-render`), and `lerc` (`lerc-core`/`lerc-reader`).
 - Individual format features (`deflate`, `zstd`, `brotli`, `jpeg`, `webp`, `jxl`, `lerc`) can be selected with `--no-default-features` for minimal pure-Rust builds.

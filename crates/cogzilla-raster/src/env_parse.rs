@@ -13,11 +13,21 @@ pub fn parse_bool_str(raw: &str) -> Option<bool> {
     }
 }
 
-/// Read `key` from the process environment and return `true` iff it parses as a truthy boolean
-/// (`1`, `true`, `yes`, `on`, case-insensitive, trimmed).
+/// Return `Ok(None)` for an unset variable, or its value according to [`parse_bool_str`].
+/// Empty, unrecognized and non-Unicode values are errors.
+pub fn env_bool_checked(key: &str) -> Result<Option<bool>, crate::ParseEnumError> {
+    std::env::var_os(key)
+        .map(|value| {
+            value
+                .to_str()
+                .and_then(parse_bool_str)
+                .ok_or_else(|| crate::ParseEnumError(format!("expected a boolean value for {key}")))
+        })
+        .transpose()
+}
+
+/// Convenience check for a truthy variable. Missing and malformed values both
+/// return `false`. Use [`env_bool_checked`] when configuration errors matter.
 pub fn env_truthy(key: &str) -> bool {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| parse_bool_str(&v))
-        .unwrap_or(false)
+    matches!(env_bool_checked(key), Ok(Some(true)))
 }

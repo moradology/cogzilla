@@ -29,16 +29,18 @@ Requires Rust **1.88+**.
 ```rust
 use cogzilla_proj::CrsModel;
 
-let mercator = CrsModel::from_epsg(3857)?;
-assert!(mercator.is_web_mercator());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mercator = CrsModel::from_epsg(3857)?;
+    assert!(mercator.is_web_mercator());
 
-let (x, y) = CrsModel::WGS84
-    .transformer_to(&mercator)
-    .point(-122.4194, 37.7749)?;
-let (lon, lat) = mercator.to_lonlat_deg(x, y);
-assert!((lon - (-122.4194)).abs() < 1e-6);
-assert!((lat - 37.7749).abs() < 1e-6);
-# Ok::<(), Box<dyn std::error::Error>>(())
+    let (x, y) = CrsModel::WGS84
+        .transformer_to(&mercator)
+        .point(-122.4194, 37.7749)?;
+    let (lon, lat) = mercator.to_lonlat_deg(x, y);
+    assert!((lon - (-122.4194)).abs() < 1e-6);
+    assert!((lat - 37.7749).abs() < 1e-6);
+    Ok(())
+}
 ```
 
 ## Features & Toolchain Requirements

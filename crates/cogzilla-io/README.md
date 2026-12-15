@@ -28,20 +28,24 @@ Requires Rust **1.88+**.
 
 ## Usage
 
+For this example, run `cargo add tokio --features rt`.
+
 ```rust
 use cogzilla_io::{ByteStore, MemoryByteStore, strip_file_uri_prefix};
 
-assert_eq!(
-    strip_file_uri_prefix("file:///data/scene.tif"),
-    Ok(Some("/data/scene.tif"))
-);
+fn main() {
+    assert_eq!(
+        strip_file_uri_prefix("file:///data/scene.tif"),
+        Ok(Some("/data/scene.tif"))
+    );
 
-let store = MemoryByteStore::new();
-store.insert("mem://scene.tif", b"II*\0hello".as_slice());
+    let store = MemoryByteStore::new();
+    store.insert("mem://scene.tif", b"II*\0hello".as_slice());
 
-let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-let resp = rt.block_on(store.get_range("mem://scene.tif", 4, 5)).unwrap();
-assert_eq!(&resp.bytes[..], b"hello");
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let resp = rt.block_on(store.get_range("mem://scene.tif", 4, 5)).unwrap();
+    assert_eq!(&resp.bytes[..], b"hello");
+}
 ```
 
 ## Features & Toolchain Requirements

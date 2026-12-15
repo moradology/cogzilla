@@ -74,6 +74,8 @@ pub use cogzilla_codec::{
     PlanarConfig, Predictor,
 };
 pub use cogzilla_raster::{Affine2D, GcpFit, GcpPoly, GeoKeys, RpcCoeffs, SampleType, fit_gcps};
+#[cfg(feature = "writer")]
+pub use geotiff::{reencode_staged_geotiff_if_needed, try_reencode_staged_geotiff_if_needed};
 pub use parser::gtg::{GridIfd, parse_grid_ifds};
 pub use parser::{HeaderBytes, HeaderParse, parse_cog, parse_gdal_nodata};
 pub use types::{

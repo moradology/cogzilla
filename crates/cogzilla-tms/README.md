@@ -23,13 +23,15 @@ Requires Rust **1.88+**.
 ```rust
 use cogzilla_tms::{GeoBox, TmsDef};
 
-let tms = TmsDef::by_id("WebMercatorQuad")?;
-assert_eq!(tms.tile_at(-122.4194, 37.7749, 4), Some((2, 6)));
+fn main() -> Result<(), cogzilla_tms::TmsError> {
+    let tms = TmsDef::by_id("WebMercatorQuad")?;
+    assert_eq!(tms.tile_at(-122.4194, 37.7749, 4), Some((2, 6)));
 
-let gbox = GeoBox::from_tms_tile(tms, 0, 0, 0, None)?;
-assert_eq!((gbox.width, gbox.height), (256, 256));
-assert_eq!(gbox.epsg, Some(3857));
-# Ok::<(), cogzilla_tms::TmsError>(())
+    let gbox = GeoBox::from_tms_tile(tms, 0, 0, 0, None)?;
+    assert_eq!((gbox.width, gbox.height), (256, 256));
+    assert_eq!(gbox.epsg, Some(3857));
+    Ok(())
+}
 ```
 
 ## Features & Toolchain Requirements

@@ -111,7 +111,8 @@ pub struct Cql2Filter {
 }
 
 impl Cql2Filter {
-    /// Parse a CQL2-text or CQL2-JSON filter into canonical AST form using `http::cql2_text`.
+    /// Parse a CQL2-text or CQL2-JSON filter into canonical AST form. Without a
+    /// language, a leading `{` selects JSON. An explicit language always wins.
     pub fn parse(filter: &str, filter_lang: Option<&str>) -> Result<Self, CatalogError> {
         let lang = filter_lang.unwrap_or("cql2-text");
         if !matches!(lang, "cql2-text" | "cql2-json") {
@@ -119,7 +120,9 @@ impl Cql2Filter {
                 "unsupported filter-lang '{lang}' (expected 'cql2-text' or 'cql2-json')"
             )));
         }
-        let ast = if lang == "cql2-json" || filter.trim_start().starts_with('{') {
+        let ast = if lang == "cql2-json"
+            || (filter_lang.is_none() && filter.trim_start().starts_with('{'))
+        {
             let given: Value = serde_json::from_str(filter)
                 .map_err(|e| CatalogError::InvalidCql2(format!("invalid CQL2 JSON filter: {e}")))?;
             cql2_text::json_to_json_exact(&given)?

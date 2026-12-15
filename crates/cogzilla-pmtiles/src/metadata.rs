@@ -21,7 +21,9 @@ pub(crate) fn validate_archive_metadata(
     let obj = metadata.as_object().ok_or_else(|| {
         PmTilesError::InvalidMetadata("PMTiles JSON metadata must be a JSON object".into())
     })?;
-    if tile_type == TileType::Mvt && !obj.get("vector_layers").is_some_and(Value::is_array) {
+    if tile_type.to_u8() == TileType::Mvt.to_u8()
+        && !obj.get("vector_layers").is_some_and(Value::is_array)
+    {
         return Err(PmTilesError::InvalidMetadata(
             "MVT PMTiles archives require a 'vector_layers' array in JSON metadata".into(),
         ));
@@ -61,18 +63,14 @@ impl PmTilesMetadata {
 
     /// Parse uncompressed JSON metadata bytes.
     pub fn from_json_bytes(raw_bytes: &[u8]) -> Result<Self, PmTilesError> {
-        let trimmed = raw_bytes
-            .iter()
-            .copied()
-            .skip_while(u8::is_ascii_whitespace)
-            .collect::<Vec<u8>>();
+        let trimmed = raw_bytes.trim_ascii_start();
         if trimmed.is_empty() {
             return Ok(Self {
                 raw: Value::Object(serde_json::Map::new()),
                 ..Default::default()
             });
         }
-        let val: Value = serde_json::from_slice(&trimmed)
+        let val: Value = serde_json::from_slice(trimmed)
             .map_err(|e| PmTilesError::InvalidMetadata(format!("invalid JSON metadata: {e}")))?;
         let obj = val.as_object().ok_or_else(|| {
             PmTilesError::InvalidMetadata("PMTiles JSON metadata must be a JSON object".into())
@@ -85,8 +83,13 @@ impl PmTilesMetadata {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
         };
-        let encoding = get_str("encoding").or_else(|| get_str("terrain_encoding"));
-        let terrain_encoding = encoding.as_deref().and_then(TerrainEncoding::parse);
+        let primary = get_str("encoding");
+        let alternate = get_str("terrain_encoding");
+        let terrain_encoding = primary
+            .as_deref()
+            .and_then(TerrainEncoding::parse)
+            .or_else(|| alternate.as_deref().and_then(TerrainEncoding::parse));
+        let encoding = primary.or(alternate);
 
         let parse_csv_f64s = |s: &str| -> Option<Vec<f64>> {
             let nums = s

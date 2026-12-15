@@ -27,7 +27,6 @@
 //! polygon onto a 2x2 raster grid (no external files or network required):
 //!
 //! ```
-//! use std::collections::BTreeMap;
 //! use cogzilla_proj::CrsModel;
 //! use cogzilla_raster::Affine2D;
 //! use cogzilla_zonal::{

@@ -3,7 +3,7 @@
 #![warn(unreachable_pub)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
-//! Pure-Rust, IO-free PMTiles v3 parser, Hilbert curve mapper, directory decoder, and writer.
+//! PMTiles v3 parser, Hilbert curve mapper, directory decoder, and writer.
 //!
 //! Decodes PMTiles v3 headers, root/leaf directories, JSON metadata, and tile payloads over
 //! arbitrary byte slices or caller-supplied sync/async range-read callbacks without tying
@@ -30,10 +30,9 @@
 //!
 //! ```
 //! use cogzilla_pmtiles::{
-//!     Compression, PmTilesBuilder, PmTilesHeader, PmTilesMetadata, TerrainEncoding, TileType,
+//!     Compression, PmTilesBuilder, PmTilesHeader, PmTilesMetadata, TerrainEncoding, TileCoord, TileType,
 //!     tile_id_to_zxy, zxy_to_tile_id,
 //! };
-//! use cogzilla_raster::TileCoord;
 //!
 //! let mut builder = PmTilesBuilder::new(TileType::Png)
 //!     .with_internal_compression(Compression::None)
@@ -90,6 +89,7 @@ pub use hilbert::{tile_id_to_zxy, zoom_base_tile_id, zxy_to_tile_id};
 pub use metadata::{MAX_METADATA_BYTES, PmTilesMetadata};
 pub use writer::{PmTilesBuilder, PmTilesStreamWriter};
 
+pub use cogzilla_raster::{ByteRange, TileCoord};
 pub use cogzilla_rt::ErrorKind;
 
 /// Errors produced when parsing, validating, or building a PMTiles v3 archive.
@@ -102,6 +102,8 @@ pub enum PmTilesError {
     UnsupportedVersion(u8),
     #[error("unsupported PMTiles compression: {0:?}")]
     UnsupportedCompression(Compression),
+    #[error("PMTiles compression failed: {0}")]
+    Compress(String),
     #[error("PMTiles decompression failed: {0}")]
     Decompress(String),
     #[error("invalid PMTiles directory: {0}")]
@@ -127,6 +129,7 @@ impl PmTilesError {
             Self::UnsupportedVersion(_) | Self::UnsupportedCompression(_) => ErrorKind::Unsupported,
             Self::InvalidTileCoord(_) => ErrorKind::OutOfBounds,
             Self::SizeCapExceeded { .. } => ErrorKind::LimitExceeded,
+            Self::Compress(_) => ErrorKind::Internal,
             Self::Io(_) => ErrorKind::Io,
         }
     }

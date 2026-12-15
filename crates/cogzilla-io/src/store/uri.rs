@@ -58,8 +58,9 @@ impl ByteStore for CogStore {
         let uri_owned = uri.to_string();
         let val = validator.cloned();
         async move {
+            let end = crate::byte_store::checked_range_end(offset, len)?;
             let src = store.cached_or_open_source(&uri_owned)?;
-            src.fetch_range_with_meta(offset, offset.saturating_add(len), val.as_ref())
+            src.fetch_range_with_meta(offset, end, val.as_ref())
                 .await
                 .map_err(|e| range_error(e, &uri_owned))
         }
@@ -379,12 +380,7 @@ impl CogStore {
             if len == 0 {
                 continue;
             }
-            if offset.checked_add(len).is_none() {
-                return Err(IoError::InvalidUri(format!(
-                    "byte range {offset}+{len} overflows u64 for {}",
-                    crate::error::redact_http_url(uri)
-                )));
-            }
+            crate::byte_store::checked_range_end(offset, len)?;
             if let Ok(len32) = u32::try_from(len) {
                 reqs.push(TileByteReq {
                     slot,

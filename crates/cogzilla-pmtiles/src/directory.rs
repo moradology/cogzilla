@@ -175,12 +175,14 @@ pub fn compress_pmtiles_bytes(
     match comp {
         Compression::None => Ok(src.to_vec()),
         Compression::Gzip => {
-            cogzilla_codec::compress_gzip(src).map_err(|e| PmTilesError::Decompress(e.to_string()))
+            cogzilla_codec::compress_gzip(src).map_err(|e| PmTilesError::Compress(e.to_string()))
         }
-        Compression::Brotli => cogzilla_codec::compress_brotli(src)
-            .map_err(|e| PmTilesError::Decompress(e.to_string())),
-        Compression::Zstd => cogzilla_codec::compress_zstd(src, 3)
-            .map_err(|e| PmTilesError::Decompress(e.to_string())),
+        Compression::Brotli => {
+            cogzilla_codec::compress_brotli(src).map_err(|e| PmTilesError::Compress(e.to_string()))
+        }
+        Compression::Zstd => {
+            cogzilla_codec::compress_zstd(src, 3).map_err(|e| PmTilesError::Compress(e.to_string()))
+        }
         Compression::Unknown | Compression::Other(_) => {
             Err(PmTilesError::UnsupportedCompression(comp))
         }

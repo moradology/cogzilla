@@ -23,7 +23,7 @@ use crate::tags::{
     TAG_STRIP_BYTE_COUNTS, TAG_STRIP_OFFSETS, TAG_TILE_BYTE_COUNTS, TAG_TILE_LENGTH,
     TAG_TILE_OFFSETS, TAG_TILE_WIDTH, TYPE_ASCII, TYPE_DOUBLE, TYPE_LONG, TYPE_LONG8, TYPE_SHORT,
 };
-use crate::{ByteOrder, Compression, Predictor};
+use crate::{ByteOrder, Compression, Predictor, TiffError};
 
 /// Sample type of every band (`BitsPerSample` + `SampleFormat`). Samples are little-endian.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +106,8 @@ pub enum BigTiffMode {
 pub struct GeoTiffWriteOptions {
     /// TIFF `Compression` tag (259): the writer supports [`Compression::None`],
     /// [`Compression::Deflate`], and [`Compression::Zstd`].
+    /// Convenience encoders fall back from Zstd to Deflate to uncompressed when
+    /// unavailable. See [`Self::require_compression`].
     pub compression: Compression,
     /// TIFF `Predictor` tag (317): `None` selects the smart default (`HorizontalInt` for integers
     /// and `FloatingPoint` for floats when compressed; omitted when uncompressed).
@@ -134,6 +136,18 @@ impl Default for GeoTiffWriteOptions {
 }
 
 impl GeoTiffWriteOptions {
+    /// Check the requested codec before passing these options to a convenience encoder.
+    /// Returns the unchanged options or [`TiffError::UnsupportedCompression`]. Zstd encoding
+    /// requires native `zstd` and `c-codecs` support. Deflate requires `deflate`.
+    pub fn require_compression(self) -> Result<Self, TiffError> {
+        match self.compression {
+            Compression::None => Ok(self),
+            Compression::Zstd if ZSTD_WRITE_SUPPORTED => Ok(self),
+            Compression::Deflate if DEFLATE_WRITE_SUPPORTED => Ok(self),
+            other => Err(TiffError::UnsupportedCompression(other.tiff_code())),
+        }
+    }
+
     /// True when the options request the legacy uncompressed Classic single-strip fast path.
     #[inline]
     pub const fn is_uncompressed_strip(self) -> bool {
@@ -196,7 +210,7 @@ pub struct GeoTiffSpec<'a> {
     pub bbox: [f64; 4],
     /// EPSG code for the GeoKey directory: written as `GeographicTypeGeoKey` when
     /// [`cogzilla_raster::is_geographic_epsg`] knows the code as geographic, as
-    /// `ProjectedCSTypeGeoKey` otherwise.
+    /// `ProjectedCSTypeGeoKey` otherwise. Zero omits the directory for a grid without a CRS.
     pub epsg: u16,
 }
 
@@ -540,6 +554,9 @@ fn backpatch_u64s(
 
 /// Write the GeoKey directory for a PixelIsArea raster.
 fn push_geokey_directory(b: &mut IfdBuilder, epsg: u16) {
+    if epsg == 0 {
+        return;
+    }
     if epsg == 4979 {
         b.push_shorts(
             TAG_GEO_KEY_DIRECTORY,
@@ -1596,9 +1613,10 @@ where
         .checked_mul(tile_size as usize)
         .and_then(|n| n.checked_mul(bands_in_tile))
         .and_then(|n| n.checked_mul(bw))
+        .filter(|&n| n <= isize::MAX as usize)
         .ok_or_else(|| {
             cogzilla_codec::CodecError::Unsupported(format!(
-                "geotiff tile byte size overflows usize (tile_size={tile_size}, bands={bands_in_tile}, bw={bw})"
+                "geotiff tile byte size overflows usize or exceeds isize::MAX (tile_size={tile_size}, bands={bands_in_tile}, bw={bw})"
             ))
         })?;
     let mut total_tiles_all = 0;
@@ -1670,6 +1688,11 @@ where
 
     with_tile_scratch(
         |tile_buf, comp_buf| -> Result<(), cogzilla_codec::CodecError> {
+            tile_buf.try_reserve_exact(tile_bytes).map_err(|err| {
+                cogzilla_codec::CodecError::Unsupported(format!(
+                    "cannot allocate {tile_bytes} bytes for TIFF tile: {err}"
+                ))
+            })?;
             tile_buf.resize(tile_bytes, 0);
             // Write tile payloads coarsest-overview-first -> full-res-last (COG standard).
             for (level, (dims, data_patch, mask)) in patches.into_iter().enumerate().rev() {
@@ -2192,7 +2215,7 @@ fn write_typed_sample_stream(
 }
 
 /// A float32 GeoTIFF that [`write_geotiff`] made, rewritten in the sample type of `kind`, or
-/// `None` when `tif` is not such a file.
+/// `None` for unsupported input, including custom CRSs or missing affine georeferencing.
 pub fn retype_f32_geotiff(
     tif: &[u8],
     kind: cogzilla_raster::SampleType,
@@ -2258,22 +2281,87 @@ fn decode_mask_ifd_pixels(tif: &[u8], mask_ifd: &crate::MaskIfdMeta) -> Option<V
     Some(out)
 }
 
-/// Apply the final encoding to a staging TIFF without converting its samples.
-pub fn reencode_staged_geotiff_if_needed(data: Bytes, options: GeoTiffWriteOptions) -> Bytes {
-    if (options.is_uncompressed_strip() && (!options.overviews || options.tile_size.is_none()))
-        || !(data.starts_with(b"II*\0") || data.starts_with(b"II+\0"))
-    {
-        return data;
+// Only an actual affine can be serialized as one. The parser also provides a
+// placeholder or approximation for ungeoreferenced, RPC and GCP images.
+fn rewrite_georeferencing(index: &crate::CogIndex) -> Result<(GeoTiffPlacement, u16), TiffError> {
+    let t = index.full_res().pixel_to_crs;
+    if index.georef() != crate::Georef::Affine || t.invert().is_none() {
+        return Err(TiffError::Unsupported(
+            "expected an invertible affine geotransform",
+        ));
     }
-    encode_staged_strips(&data, options).unwrap_or(data)
+    let placement = GeoTiffPlacement::from_affine([t.a, t.b, t.c, t.d, t.e, t.f]);
+    let keys = &index.geo_keys;
+    if *keys == crate::GeoKeys::default() {
+        return Ok((placement, 0));
+    }
+    // A geographic code may describe only the base datum of a custom projection.
+    if keys.projected_cs_type.is_none()
+        && (keys.model_type.is_some_and(|model| model != 2)
+            || keys.projection_code.is_some()
+            || keys.proj_coord_trans.is_some()
+            || keys.proj_linear_units.is_some()
+            || keys.pcs_citation.is_some())
+    {
+        return Err(TiffError::Unsupported("custom projected TIFF CRS"));
+    }
+    let epsg = index
+        .epsg()
+        .ok_or(TiffError::Unsupported("unknown or custom TIFF CRS"))?;
+    Ok((placement, epsg))
 }
 
-fn encode_staged_strips(tif: &[u8], options: GeoTiffWriteOptions) -> Option<Bytes> {
-    let index = crate::parse_cog(tif).ok()?;
-    let ifd = index.full_res();
-    if !ifd.is_stripped || ifd.compression != Compression::None {
-        return None;
+/// Best-effort final encoding of a staging TIFF. Returns the original bytes on failure.
+/// Unavailable Zstd falls back to Deflate, then to uncompressed if necessary.
+/// Use [`try_reencode_staged_geotiff_if_needed`] to report errors and require the requested codec.
+pub fn reencode_staged_geotiff_if_needed(data: Bytes, options: GeoTiffWriteOptions) -> Bytes {
+    try_reencode_staged_geotiff_if_needed(data.clone(), downgrade_unsupported_compression(options))
+        .unwrap_or(data)
+}
+
+/// Apply final encoding without converting samples. Uncompressed strip requests pass
+/// through unchanged. Otherwise require a little-endian, uncompressed staging TIFF with
+/// one strip per plane, no predictor, directly writable samples and an affine transform.
+/// Absent CRS stays absent. Unsupported codecs, custom CRSs, invalid input and encoding
+/// failures are reported to the caller.
+pub fn try_reencode_staged_geotiff_if_needed(
+    data: Bytes,
+    options: GeoTiffWriteOptions,
+) -> Result<Bytes, TiffError> {
+    if options.is_uncompressed_strip() {
+        return Ok(data);
     }
+    options.require_compression()?;
+    let tif = data.as_ref();
+    let index = crate::parse_cog(tif)?;
+    let ifd = index.full_res();
+    if !tif.starts_with(b"II") || !ifd.is_stripped || ifd.compression != Compression::None {
+        return Err(TiffError::Unsupported(
+            "expected little-endian uncompressed staging strips",
+        ));
+    }
+    if ifd.predictor != Predictor::None {
+        return Err(TiffError::UnsupportedPredictor(ifd.predictor.tiff_code()));
+    }
+    // geotiff_sample also maps unpacked or converted arrays to wider scalar types.
+    // Those conversions cannot be performed by copying raw strips.
+    use cogzilla_raster::SampleType as T;
+    if !matches!(
+        ifd.sample_type,
+        T::Uint8
+            | T::Int8
+            | T::Uint16
+            | T::Int16
+            | T::Uint32
+            | T::Int32
+            | T::Uint64
+            | T::Int64
+            | T::Float32
+            | T::Float64
+    ) {
+        return Err(TiffError::Unsupported("staging samples require conversion"));
+    }
+    let (placement, epsg) = rewrite_georeferencing(&index)?;
     let sample = geotiff_sample(ifd.sample_type);
     let planar = ifd.planar_config == crate::PlanarConfig::Planar;
     let planes = if planar {
@@ -2281,22 +2369,29 @@ fn encode_staged_strips(tif: &[u8], options: GeoTiffWriteOptions) -> Option<Byte
     } else {
         1
     };
-    if ifd.tile_offsets.len() != planes || ifd.tile_byte_counts.len() != planes {
-        return None;
+    if ifd.tile_offsets.len() != planes || ifd.tile_byte_counts.len() != planes || planes == 0 {
+        return Err(TiffError::Unsupported(
+            "expected one staging strip per plane",
+        ));
     }
     let strip_len = (ifd.width as usize)
-        .checked_mul(ifd.height as usize)?
-        .checked_mul(usize::from(ifd.samples_per_pixel) / planes)?
-        .checked_mul(sample.byte_width())?;
+        .checked_mul(ifd.height as usize)
+        .and_then(|n| n.checked_mul(usize::from(ifd.samples_per_pixel) / planes))
+        .and_then(|n| n.checked_mul(sample.byte_width()))
+        .ok_or(TiffError::Corrupt("staging strip size overflow"))?;
     let mut strips = Vec::with_capacity(planes);
     for (&offset, &count) in ifd.tile_offsets.iter().zip(&ifd.tile_byte_counts) {
-        let start = usize::try_from(offset).ok()?;
-        if usize::try_from(count).ok()? != strip_len {
-            return None;
+        if count as usize != strip_len {
+            return Err(TiffError::Corrupt("incorrect staging strip length"));
         }
-        strips.push(tif.get(start..start.checked_add(strip_len)?)?);
+        let strip = usize::try_from(offset)
+            .ok()
+            .and_then(|start| tif.get(start..))
+            .and_then(|tail| tail.get(..strip_len))
+            .ok_or(TiffError::Corrupt("staging strip outside file"))?;
+        strips.push(strip);
     }
-    let nodata = crate::parser::read_nodata_tag(tif).ok()?;
+    let nodata = crate::parser::read_nodata_tag(tif)?;
     let spec = GeoTiffSpec {
         width: ifd.width,
         height: ifd.height,
@@ -2311,26 +2406,28 @@ fn encode_staged_strips(tif: &[u8], options: GeoTiffWriteOptions) -> Option<Byte
         photometric: match ifd.photometric {
             1 => GeoTiffPhotometric::MinIsBlack,
             2 => GeoTiffPhotometric::Rgb,
-            _ => return None,
+            code => {
+                return Err(TiffError::UnsupportedPhotometric {
+                    code,
+                    name: crate::photometric_name(code),
+                });
+            }
         },
         extra_samples: &ifd.extra_samples,
         nodata: nodata.as_deref(),
         bbox: [0.0; 4],
-        epsg: index
-            .epsg()
-            .or(index.geo_keys.projected_cs_type)
-            .or(index.geo_keys.geographic_type)
-            .unwrap_or(4326),
+        epsg,
     };
-    let t = ifd.pixel_to_crs;
     let mask = match ifd.mask_ifd.as_deref() {
-        Some(m) => Some(decode_mask_ifd_pixels(tif, m)?),
+        Some(m) => {
+            Some(decode_mask_ifd_pixels(tif, m).ok_or(TiffError::Corrupt("invalid staging mask"))?)
+        }
         None => None,
     };
     try_write_geotiff_placed_with_options_and_mask(
         &TiffValidityPlan::declared(&spec),
-        GeoTiffPlacement::from_affine([t.a, t.b, t.c, t.d, t.e, t.f]),
-        downgrade_unsupported_compression(options),
+        placement,
+        options,
         OverviewValidity::default(),
         mask,
         |out| {
@@ -2339,11 +2436,15 @@ fn encode_staged_strips(tif: &[u8], options: GeoTiffWriteOptions) -> Option<Byte
             }
         },
     )
-    .ok()
+    .map_err(TiffError::from)
 }
 
 /// [`retype_f32_geotiff_with`] supporting Classic/BigTIFF, stripped/tiled, and
 /// uncompressed/DEFLATE/ZSTD + Predictor 1/2/3 source GeoTIFFs, emitting with `options`.
+/// Preserves an absent CRS. Custom CRSs and inputs without an affine transform return `None`.
+///
+/// Unavailable Zstd falls back to Deflate, then to uncompressed. To require the
+/// requested codec, call [`GeoTiffWriteOptions::require_compression`] first.
 pub fn retype_f32_geotiff_with_options(
     tif: &[u8],
     kind: cogzilla_raster::SampleType,
@@ -2383,14 +2484,7 @@ pub fn retype_f32_geotiff_with_options(
     } else {
         GeoTiffLayout::Chunky
     };
-    // Preserve user-defined codes as well when retyping an existing TIFF.
-    let epsg = index
-        .epsg()
-        .or(index.geo_keys.projected_cs_type)
-        .or(index.geo_keys.geographic_type)
-        .unwrap_or(4326);
-    let t = ifd.pixel_to_crs;
-    let placement = GeoTiffPlacement::from_affine([t.a, t.b, t.c, t.d, t.e, t.f]);
+    let (placement, epsg) = rewrite_georeferencing(&index).ok()?;
     let pixels = (width as usize).checked_mul(height as usize)?;
     let out_bytes = out_bands_us
         .checked_mul(pixels)?
@@ -2481,7 +2575,12 @@ pub fn retype_f32_geotiff_with_options(
     }
 
     // Fast path for uncompressed single-strip Classic/BigTIFF source: zero intermediate decode.
-    if ifd.compression == Compression::None && ifd.is_stripped && ifd.tile_offsets.len() == 1 {
+    if ifd.compression == Compression::None
+        && ifd.predictor == Predictor::None
+        && index.byte_order == crate::ByteOrder::Little
+        && ifd.is_stripped
+        && ifd.tile_offsets.len() == 1
+    {
         let src_bytes_per_sample = if is_f64 { 8usize } else { 4usize };
         let in_bytes = bands_us
             .checked_mul(pixels)?
@@ -2624,6 +2723,9 @@ pub fn write_geotiff_typed_f64(
 }
 
 /// Like [`write_geotiff_typed_f64`] with [`GeoTiffWriteOptions`].
+///
+/// Unavailable Zstd falls back to Deflate, then to uncompressed. To require the
+/// requested codec, call [`GeoTiffWriteOptions::require_compression`] first.
 pub fn write_geotiff_typed_f64_with_options(
     values: &[f64],
     bands: usize,
@@ -2636,6 +2738,9 @@ pub fn write_geotiff_typed_f64_with_options(
 /// Substitute a storable `nodata` for `NaN` samples. Compute validity before
 /// substitution and declare `GDAL_NODATA` only for unmasked output. Unstorable
 /// sentinels are ignored for both sample conversion and metadata.
+///
+/// Unavailable Zstd falls back to Deflate, then to uncompressed. To require the
+/// requested codec, call [`GeoTiffWriteOptions::require_compression`] first.
 pub fn write_geotiff_typed_f64_with_nodata_and_options(
     values: &[f64],
     bands: usize,
@@ -2648,6 +2753,9 @@ pub fn write_geotiff_typed_f64_with_nodata_and_options(
 
 /// Like [`write_geotiff_typed_f64_with_nodata_and_options`] with an optional pixel-to-CRS
 /// affine `[a, b, c, d, e, f]`. When supplied, the affine takes precedence over `grid.bbox`.
+///
+/// Unavailable Zstd falls back to Deflate, then to uncompressed. To require the
+/// requested codec, call [`GeoTiffWriteOptions::require_compression`] first.
 pub fn write_geotiff_typed_f64_affine_with_options(
     values: &[f64],
     bands: usize,
@@ -2733,6 +2841,9 @@ pub fn write_geotiff_typed_f64_affine_with_options(
 
 /// Single-pass CHW `f32` encoder directly into `kind` with [`GeoTiffWriteOptions`], avoiding an
 /// intermediate uncompressed `f32` strip round-trip.
+///
+/// Unavailable Zstd falls back to Deflate, then to uncompressed. To require the
+/// requested codec, call [`GeoTiffWriteOptions::require_compression`] first.
 pub fn write_geotiff_typed_f32_chw_with_options(
     raw_f32_chw: &[u8],
     kind: cogzilla_raster::SampleType,
@@ -2950,6 +3061,9 @@ pub fn encode_geotiff_rgba(
 }
 
 /// Like [`encode_geotiff_rgba`], supporting [`GeoTiffWriteOptions`] and unclamped dimensions.
+///
+/// Unavailable Zstd falls back to Deflate, then to uncompressed. To require the
+/// requested codec, call [`GeoTiffWriteOptions::require_compression`] first.
 pub fn encode_geotiff_rgba_with_options(
     width: u32,
     height: u32,
@@ -3053,6 +3167,9 @@ pub fn encode_geotiff_f32(
 }
 
 /// Like [`encode_geotiff_f32`] with [`GeoTiffWriteOptions`] and unclamped dimensions.
+///
+/// Unavailable Zstd falls back to Deflate, then to uncompressed. To require the
+/// requested codec, call [`GeoTiffWriteOptions::require_compression`] first.
 pub fn encode_geotiff_f32_with_options(
     width: u32,
     height: u32,
@@ -3101,6 +3218,9 @@ pub fn encode_geotiff_f32_with_alpha_mask(
     )
 }
 
+///
+/// Unavailable Zstd falls back to Deflate, then to uncompressed. To require the
+/// requested codec, call [`GeoTiffWriteOptions::require_compression`] first.
 pub fn encode_geotiff_f32_with_alpha_mask_options(
     raw_f32_chw: &[u8],
     alpha_mask: Option<&[f32]>,
@@ -3243,6 +3363,9 @@ fn npy_planar<'a>(
 
 /// Encode a CHW `.npy` payload (any of the 10 numeric NumPy dtypes including `|u8`/`<u8`/`<i8`)
 /// as a GeoTIFF using [`GeoTiffWriteOptions`], automatically upgrading to BigTIFF past 4 GiB.
+///
+/// Unavailable Zstd falls back to Deflate, then to uncompressed. To require the
+/// requested codec, call [`GeoTiffWriteOptions::require_compression`] first.
 pub fn encode_geotiff_from_npy_with_options(
     npy: &[u8],
     bounds: [f64; 4],
@@ -3255,6 +3378,9 @@ pub fn encode_geotiff_from_npy_with_options(
 
 /// Like [`encode_geotiff_from_npy_with_options`], preserving an explicit `GDAL_NODATA` string
 /// (including exact 64-bit integer sentinels `> 2^53`) when `mask` is `false`.
+///
+/// Unavailable Zstd falls back to Deflate, then to uncompressed. To require the
+/// requested codec, call [`GeoTiffWriteOptions::require_compression`] first.
 pub fn encode_geotiff_from_npy_with_nodata_and_options(
     npy: &[u8],
     bounds: [f64; 4],
@@ -3364,6 +3490,9 @@ pub fn encode_geotiff_from_f32_npy(
     )
 }
 
+///
+/// Unavailable Zstd falls back to Deflate, then to uncompressed. To require the
+/// requested codec, call [`GeoTiffWriteOptions::require_compression`] first.
 pub fn encode_geotiff_from_f32_npy_with_options(
     npy: &[u8],
     bbox: [f64; 4],
