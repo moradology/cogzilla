@@ -1165,6 +1165,82 @@ pub fn has_intermediate_alpha(alpha_src: &BandSource<'_>, full_opaque: f32) -> b
     false
 }
 
+/// Resample one straight color channel through the same kernel as its alpha.
+/// Temporary products leave cached blocks raw. Both alpha inputs use the same units.
+pub fn sample_alpha_weighted(
+    color: &BandSource<'_>,
+    alpha: &BandSource<'_>,
+    sampled_alpha: &[f32],
+    sample: impl FnOnce(&BandSource<'_>) -> Vec<f32>,
+) -> Vec<f32> {
+    use cogzilla_codec::{AlignedF32Slab, BlockStats};
+
+    assert!(color.same_grid_as(alpha));
+    let products: Vec<_> = color
+        .blocks
+        .iter()
+        .zip(alpha.blocks)
+        .map(|(&c, &a)| {
+            let (c, a) = (c?, a?);
+            if (c.width, c.height) != (a.width, a.height) {
+                return None;
+            }
+            let mut data = AlignedF32Slab::new_uninit(c.width as usize * c.height as usize);
+            let mut stats = BlockStats {
+                min: f32::INFINITY,
+                max: f32::NEG_INFINITY,
+                all_nodata: true,
+                no_nodata: true,
+            };
+            for (i, out) in data.as_mut_slice().iter_mut().enumerate() {
+                let opacity = sample_at(&a.data, i, None, alpha.scale_offset);
+                // Transparent colors may already be masked to NaN. Their product
+                // must still contribute zero with the full spatial weight.
+                *out = if opacity == 0.0 {
+                    0.0
+                } else {
+                    sample_at(&c.data, i, color.nodata_override, color.scale_offset) * opacity
+                };
+                if out.is_finite() {
+                    stats.min = stats.min.min(*out);
+                    stats.max = stats.max.max(*out);
+                    stats.all_nodata = false;
+                } else {
+                    stats.no_nodata = false;
+                }
+            }
+            Some(DecodedBand {
+                width: c.width,
+                height: c.height,
+                data: BandData::F32(data),
+                stats,
+            })
+        })
+        .collect();
+    let refs: Vec<_> = products.iter().map(Option::as_ref).collect();
+    let src = BandSource::new(
+        color.ifd_w() as u32,
+        color.ifd_h() as u32,
+        color.tile_w(),
+        color.tile_h(),
+        color.tx0(),
+        color.ty0(),
+        color.grid_w(),
+        color.grid_h(),
+        &refs,
+    );
+    let mut plane = sample(&src);
+    assert_eq!(plane.len(), sampled_alpha.len());
+    for (value, &opacity) in plane.iter_mut().zip(sampled_alpha) {
+        *value = if opacity > 0.0 {
+            *value / opacity
+        } else {
+            f32::NAN
+        };
+    }
+    plane
+}
+
 /// Apply a resampled continuous `0.0..=255.0` alpha plane onto an RGBA8 buffer in place.
 ///
 /// Pixels already masked out (`px[3] == 0`, e.g. nodata, polygon mask, or out-of-bounds)

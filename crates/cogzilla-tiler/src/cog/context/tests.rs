@@ -341,3 +341,42 @@ async fn render_tile_rejects_unsupported_sizes_and_handles_rgba_alpha_and_batch(
     assert_eq!(&batch_out[0].as_ref().unwrap()[0..4], &[200, 100, 50, 128]);
     assert_eq!(&batch_out[1].as_ref().unwrap()[0..4], &[0, 0, 0, 0]);
 }
+
+#[tokio::test]
+async fn straight_alpha_tile_downsampling_uses_cpu() {
+    // The source covers the top-left quadrant of the requested parent tile.
+    let pixels = [240, 0, 0, 51, 0, 0, 240, 255].repeat(256 * 128);
+    let cog = make_uncompressed_cog(
+        "mem://straight.tif",
+        TileCoord::new(6, 10, 20),
+        4,
+        PlanarConfig::Chunky,
+        vec![2],
+        vec![0],
+        vec![pixels.len() as u32],
+        vec![1.0; 4],
+        vec![0.0; 4],
+    );
+    let store = MemoryByteStore::new();
+    store.insert("mem://straight.tif", pixels);
+    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+    let req = TileDispatch {
+        tile: TileCoord::new(5, 5, 10),
+        tile_size: 256,
+        style: &RenderStyle::Rgb {
+            bands_1based: [1, 2, 3],
+            rescale_min: [0.0; 3],
+            rescale_max: [255.0; 3],
+        },
+        resample: ResampleMode::Average,
+        format: OutputFormat::RawRgba,
+        unscale: false,
+    };
+    let (rgba, path) = ctx
+        .render_tile_style_with_ortho_and_path(&cog, req, &crate::ortho::OrthoOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(path, crate::plan::RenderPath::FusedCpu);
+    let offset = (64 * 256 + 64) * 4;
+    assert_eq!(&rgba[offset..offset + 4], &[40, 0, 200, 153]);
+}

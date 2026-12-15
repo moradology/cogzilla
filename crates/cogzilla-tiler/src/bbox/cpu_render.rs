@@ -495,7 +495,21 @@ pub(super) fn render_cpu_rgba(
                     );
                 }
             };
-            if let (Some(p0), Some(p1), Some(p2)) = (
+            if let (Some((band, full)), Some(opacity)) = (sampler.straight_alpha, continuous_alpha)
+            {
+                let (refs, _) = sampler.band_refs(band);
+                let alpha = sampler
+                    .make_raw_src(&refs)
+                    .with_scale_offset(255.0 / full, 0.0);
+                let [red, green, blue] = [&s0, &s1, &s2].map(|src| {
+                    cogzilla_kernel::sample_alpha_weighted(src, &alpha, opacity, |product| {
+                        sampler.sample_plane(product)
+                    })
+                });
+                for (i, dst) in rgba.chunks_exact_mut(4).enumerate() {
+                    paint_px(dst, red[i], green[i], blue[i]);
+                }
+            } else if let (Some(p0), Some(p1), Some(p2)) = (
                 sampler.plane_of(&s0),
                 sampler.plane_of(&s1),
                 sampler.plane_of(&s2),
@@ -696,7 +710,7 @@ pub(super) fn render_cpu_rgba(
         }
     }
 
-    if let Some(alpha) = continuous_alpha {
+    if return_mask && let Some(alpha) = continuous_alpha {
         cogzilla_kernel::apply_continuous_alpha_to_rgba(&mut rgba, alpha);
     }
 
