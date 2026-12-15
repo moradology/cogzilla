@@ -41,7 +41,7 @@ from typing import Callable, Sequence
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # Keep in sync with `taiki-e/install-action@v2` in `.github/workflows/publish-crates.yml`.
-# Requires Rust >= 1.93 rustdoc.
+# Building the pinned tool requires Rust >= 1.93. CI pins Rust 1.100.1 for rustdoc JSON compatibility.
 PINNED_CARGO_SEMVER_CHECKS_VERSION = "0.51.0"
 
 # Initial pre-crates.io baseline with the agreed public surface for
@@ -92,7 +92,10 @@ SEMVER_CHECK_MATRIX: dict[str, tuple[FeatureProfile, ...]] = {
     "cogzilla-tiler": (
         FeatureProfile(
             name="default",
-            description="default features (native, zarr, pmtiles, stac, mosaic)",
+            description=(
+                "default features (native, zarr, pmtiles, stac, mosaic, zones, zonal, "
+                "parquet, vector, expr-vm, writer, jxl-encode)"
+            ),
             default_features=True,
         ),
         FeatureProfile(
@@ -110,7 +113,7 @@ SEMVER_CHECK_MATRIX: dict[str, tuple[FeatureProfile, ...]] = {
     "cogzilla-api": (
         FeatureProfile(
             name="default",
-            description="default features (gpu, pgstac)",
+            description="default features (gpu, pgstac, avif-encode, jxl-encode)",
             default_features=True,
         ),
         FeatureProfile(
@@ -324,7 +327,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     baseline_group.add_argument(
         "--baseline-version",
-        help="Published crates.io version to compare against (e.g. 0.14.0).",
+        help="Published crates.io version to compare against (e.g. 0.15.0).",
     )
     parser.add_argument(
         "-p",

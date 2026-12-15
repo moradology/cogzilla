@@ -4,10 +4,12 @@
 #   simd128       - Modern browser default (+simd128)
 #   relaxed-simd  - Opt-in relaxed SIMD (+simd128,+relaxed-simd)
 #   threads       - Opt-in SharedArrayBuffer/atomics (+simd128,+atomics,+bulk-memory,+mutable-globals)
-#   dual          - Builds both examples/wasm-demo/pkg (simd128) and examples/wasm-demo/pkg-scalar (scalar)
+#   dual          - Builds pkg/ (simd128) and pkg-scalar/ (scalar) under out-dir
 #
 # Usage:
 #   scripts/build-wasm.sh [simd128|scalar|relaxed-simd|threads|dual] [out-dir]
+#
+# Single variants default to examples/wasm-demo/pkg. Dual defaults to examples/wasm-demo.
 #
 # Environment variables:
 #   WASM_PROFILE            Cargo profile (default: wasm-release)
@@ -22,7 +24,7 @@
 set -euo pipefail
 
 VARIANT="${1:-simd128}"
-OUT_DIR="${2:-examples/wasm-demo/pkg}"
+OUT_DIR="${2:-}"
 PROFILE="${WASM_PROFILE:-wasm-release}"
 WASM_SPLIT="${WASM_SPLIT:-auto}"
 WASM_BROTLI="${WASM_BROTLI:-1}"
@@ -279,6 +281,7 @@ TS
     python3 scripts/generate_third_party_licenses.py \
       --package cogzilla-wasm \
       --target wasm32-unknown-unknown \
+      ${cargo_features[@]+"${cargo_features[@]}"} \
       --output "$out_dir/THIRD-PARTY-LICENSES.txt"
   fi
 
@@ -301,8 +304,9 @@ PY
 }
 
 if [ "$VARIANT" = "dual" ]; then
-  build_one simd128 "examples/wasm-demo/pkg"
-  build_one scalar "examples/wasm-demo/pkg-scalar"
+  OUT_DIR="${OUT_DIR:-examples/wasm-demo}"
+  build_one simd128 "$OUT_DIR/pkg"
+  build_one scalar "$OUT_DIR/pkg-scalar"
 else
-  build_one "$VARIANT" "$OUT_DIR"
+  build_one "$VARIANT" "${OUT_DIR:-examples/wasm-demo/pkg}"
 fi

@@ -4,7 +4,7 @@
 
 ## Option 1: One-command deploy (no Rust, Docker, or SAM needed)
 
-Requires only a configured `aws` CLI:
+Use a configured AWS CLI with `--invoked-via-function-url` support, `jq` for environment updates and `curl` for release downloads.
 
 ```bash
 # Public demo (downloads the latest arm64 release zip, creates IAM role + Function URL)
@@ -18,6 +18,8 @@ Requires only a configured `aws` CLI:
 ```
 
 When it finishes, open the printed Function URL in your browser to see the interactive demo page immediately.
+
+Updates preserve unrelated environment variables such as `AWS_REQUEST_PAYER`. The script sets the cache settings, cache-control max age and `RUST_LOG` on each deployment. Omit `--allow-prefixes` to keep an existing allowlist or pass `--allow-prefixes ""` to clear it. The script checks both public invocation permissions on every deployment and preserves IAM authentication on existing URLs.
 
 To tear it down:
 
@@ -47,7 +49,9 @@ sam deploy \
 
 A complete module lives in [deploy/lambda/terraform/](terraform/) (IAM role, optional private S3 `s3:GetObject` policy, Lambda `provided.al2023` arm64, Function URL with CORS, and optional CloudFront CDN).
 
-Reference it directly from your own Terraform repo:
+This checkout requires Terraform 1.5+ and AWS provider 6.28.0+ for URL-scoped invocation permissions. Automatic downloads use `curl` and track the release version and architecture. For a local `zip_path`, Terraform uses SHA-256 to detect changes to the ZIP contents at the same path.
+
+The following example pins the released module. To use changes from this checkout, point `source` at the local module directory instead.
 
 ```hcl
 module "cogzilla" {

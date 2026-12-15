@@ -5,6 +5,8 @@ assets
 docs
 deploy
 examples
-benches/.venv
-benches/fixtures
-benches/results
+fuzz/
+packages/
+benches/
+# Cargo must discover the cogmark workspace member during cargo chef prepare.
+!benches/cogmark/

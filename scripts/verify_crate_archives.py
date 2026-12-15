@@ -31,7 +31,12 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from typing import Any
+from typing import Any, Iterator
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.9 and 3.10
+    tomllib = None
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 CRATES_IO_MAX_BYTES = 10 * 1024 * 1024  # 10 MiB compressed limit
@@ -64,10 +69,14 @@ UNPACKED_FULL_TEST_CRATES: tuple[str, ...] = (
 UNPACKED_EXAMPLE_CRATES: tuple[str, ...] = (
     "cogzilla-gpu",
     "cogzilla-tiler",
+    "cogzilla-api",
 )
 
 # Matches `path = "..."` inside dependency declarations (ignoring comments).
 PATH_DEP_RE = re.compile(r'(?m)^\s*[^#\n]*\bpath\s*=\s*"')
+
+# Capture triple quotes only outside comments and single-line strings.
+TOML_TOKEN = re.compile(r"""#.*|("{3}|'{3})|"(?:\\.|[^"\\])*"|'[^']*'""")
 
 
 def load_cargo_metadata() -> dict[str, Any]:
@@ -79,18 +88,55 @@ def load_cargo_metadata() -> dict[str, Any]:
     return json.loads(out)
 
 
+def manifest_lines(text: str) -> Iterator[tuple[int, str]]:
+    """Skip multiline string contents while retaining line numbers and assignment keys."""
+    delimiter = None
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        pos = 0
+        while True:
+            if delimiter is None:
+                start = next((m for m in TOML_TOKEN.finditer(line, pos) if m[1]), None)
+                if pos == 0:
+                    # Keep the opening quote so the path dependency check still sees it.
+                    yield lineno, line[:start.start() + 1] if start else line
+                if not start:
+                    break
+                delimiter = start[1]
+                pos = start.end()
+            # Mask escapes without joining quotes on either side of them.
+            value = re.sub(r"\\.", "  ", line[pos:]) if delimiter == '"""' else line[pos:]
+            end = value.find(delimiter)
+            if end < 0:
+                break
+            pos += end + len(delimiter)
+            delimiter = None
+
+
 def check_normalized_manifest(crate: str, version: str, manifest_text: str) -> list[str]:
     errors: list[str] = []
-    if f'version = "{version}"' not in manifest_text:
-        errors.append(f"missing normalized version = \"{version}\"")
-    if 'license = "MIT"' not in manifest_text:
-        errors.append('missing normalized license = "MIT"')
-    if 'readme = "README.md"' not in manifest_text:
-        errors.append('missing normalized readme = "README.md"')
+    if tomllib is not None:
+        try:
+            package = tomllib.loads(manifest_text).get("package", {})
+        except tomllib.TOMLDecodeError as exc:
+            return [f"invalid Cargo.toml: {exc}"]
+    else:
+        # Cargo emits these fields as single-line strings in normalized archives.
+        package = {}
+        in_package = False
+        for _, line in manifest_lines(manifest_text):
+            if line.lstrip().startswith("["):
+                in_package = line.split("#", 1)[0].strip() == "[package]"
+            elif in_package:
+                field = re.fullmatch(r"""\s*(\w+)\s*=\s*(["'])(.*?)\2\s*(?:#.*)?""", line)
+                if field:
+                    package[field[1]] = field[3]
+    for key, expected in (("version", version), ("license", "MIT"), ("readme", "README.md")):
+        if not isinstance(package, dict) or package.get(key) != expected:
+            errors.append(f'missing or incorrect [package].{key}, expected "{expected}"')
 
     # Check dependency sections for any leftover `path = "..."` entries.
     in_dep_section = False
-    for lineno, raw_line in enumerate(manifest_text.splitlines(), start=1):
+    for lineno, raw_line in manifest_lines(manifest_text):
         line = raw_line.split("#", 1)[0].strip()
         if line.startswith("["):
             in_dep_section = (

@@ -372,10 +372,10 @@
       <div class="ex-row">
         <label>Output Size
           <select id="ex-size">
-            <option value="256">256 × 256</option>
-            <option value="512" selected>512 × 512</option>
-            <option value="1024">1024 × 1024</option>
-            <option value="2048">2048 × 2048</option>
+            <option value="256">256 px max</option>
+            <option value="512" selected>512 px max</option>
+            <option value="1024">1024 px max</option>
+            <option value="2048">2048 px max</option>
           </select>
         </label>
         <label>Output CRS
@@ -398,7 +398,7 @@
         <button id="ex-cancel" type="button" disabled>Cancel</button>
         <button id="ex-reopen" type="button" disabled>Re-open</button>
       </div>
-      <div id="export-status"></div>
+      <div id="export-status" role="status"></div>
     </div>
   </div>
   <div id="viewshed-bar" hidden>
@@ -1327,8 +1327,7 @@ for (const id of ['stac-comp', 'stac-start', 'stac-end', 'stac-asset', 'stac-col
   $(id).addEventListener('change', () => void runStacSearch({ fitView: false }));
 }
 
-async function showDemo(d) {
-  const myDemoGen = ++demoSelectionGen;
+async function showDemo(d, myDemoGen = ++demoSelectionGen) {
   const isCurrentDemo = () => myDemoGen === demoSelectionGen;
   activeDemo = d;
   if (meshLayer) closeQmesh();
@@ -1460,10 +1459,17 @@ dz.addEventListener('drop', async (e) => {
   dz.classList.remove('over');
   const file = e.dataTransfer.files[0];
   if (!file) return;
+  const gen = ++demoSelectionGen;
   status(`Opening ${file.name}…`);
-  const vurl = 'local://' + file.name;
-  await engine.registerLocalFile(vurl, file);
-  await showDemo({ id: vurl, name: file.name, url: vurl, opts: { reproject: 'bilinear' } });
+  try {
+    const vurl = 'local://' + file.name;
+    await engine.registerLocalFile(vurl, file);
+    if (gen !== demoSelectionGen) return;
+    await showDemo({ id: vurl, name: file.name, url: vurl, opts: { reproject: 'bilinear' } }, gen);
+  } catch (err) {
+    if (gen !== demoSelectionGen) return;
+    status(`Error opening ${file.name}: ${err?.message || err}`);
+  }
 });
 
 let statsBusy = false;
@@ -1517,48 +1523,50 @@ $('export-btn').addEventListener('click', () => {
 });
 
 async function exportCurrentView({ download = true, overrides = {} } = {}) {
-  const sourceDemo = activeDemo;
-  if (!sourceDemo || sourceDemo.kind === 'zarr') {
-    throw new Error('COG export is available for COG, derived, and mosaic layers');
-  }
-  const isStac = sourceDemo.kind === 'stac';
-  const targetUrl = isStac ? lastCatalogState?.spec?.url : sourceDemo.url;
-  const targetOpts = isStac ? (lastCatalogState?.spec?.opts || {}) : (sourceDemo.opts || {});
-  if (!targetUrl) {
-    throw new Error('Run a STAC search first so there is an active mosaic to export');
-  }
   if (exportAbort) exportAbort.abort();
   exportAbort = new AbortController();
   const ac = exportAbort;
 
-  const size = Number($('ex-size').value) || 512;
-  const { width, height } = exportViewportDimensions(size);
-  const crs = $('ex-crs').value || 'native';
-  const mode = $('ex-mode').value || 'product';
-  const b = map.getBounds();
-  const bounds = [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()];
-  const renderOpts = mode === 'crop' ? { reproject: 'bilinear' } : { ...targetOpts };
-  const request = {
-    bounds,
-    bounds_crs: 'EPSG:4326',
-    crs,
-    width,
-    height,
-    ...renderOpts,
-    write: { compression: 'deflate', predictor: 0, tile_size: 256, overviews: true },
-    ...overrides,
-  };
-
-  $('ex-save').disabled = true;
-  $('ex-cancel').disabled = false;
-  $('export-status').textContent = 'Exporting COG in worker…';
   try {
+    const sourceDemo = activeDemo;
+    if (!sourceDemo || sourceDemo.kind === 'zarr') {
+      throw new Error('COG export is available for COG, derived, and mosaic layers');
+    }
+    const isStac = sourceDemo.kind === 'stac';
+    const targetUrl = isStac ? lastCatalogState?.spec?.url : sourceDemo.url;
+    const targetOpts = isStac ? (lastCatalogState?.spec?.opts || {}) : (sourceDemo.opts || {});
+    if (!targetUrl || (isStac && lastCatalogState?.status !== 'ready')) {
+      throw new Error('Run a STAC search first so there is an active mosaic to export');
+    }
+    const size = Number($('ex-size').value) || 512;
+    const { width, height } = exportViewportDimensions(size);
+    const crs = $('ex-crs').value || 'native';
+    const mode = $('ex-mode').value || 'product';
+    const b = map.getBounds();
+    const bounds = [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()];
+    const renderOpts = mode === 'crop' ? { reproject: 'bilinear' } : { ...targetOpts };
+    const request = {
+      bounds,
+      bounds_crs: 'EPSG:4326',
+      crs,
+      width,
+      height,
+      ...renderOpts,
+      write: { compression: 'deflate', predictor: 0, tile_size: 256, overviews: true },
+      ...overrides,
+    };
+
+    $('ex-save').disabled = true;
+    $('ex-cancel').disabled = false;
+    $('export-status').textContent = 'Exporting COG in worker…';
     const res = await engine.exportCog(targetUrl, request, {
       signal: ac.signal,
       onProgress: ({ stage, fraction }) => {
+        if (exportAbort !== ac) return;
         $('export-status').textContent = `Exporting (${stage} · ${Math.round(fraction * 100)}%)…`;
       },
     });
+    ac.signal.throwIfAborted();
     const filename = `cogzilla-${(sourceDemo.id || 'export').replace(/[^a-z0-9_-]+/gi, '_')}-${request.width}x${request.height}.tif`;
     lastExport = { ...res, filename, request };
     $('ex-reopen').disabled = false;
@@ -1575,6 +1583,7 @@ async function exportCurrentView({ download = true, overrides = {} } = {}) {
     }
     return lastExport;
   } catch (err) {
+    if (exportAbort !== ac) throw err;
     if (err?.name === 'AbortError') {
       $('export-status').textContent = 'Export canceled (no partial file saved).';
     } else {
@@ -1582,9 +1591,11 @@ async function exportCurrentView({ download = true, overrides = {} } = {}) {
     }
     throw err;
   } finally {
-    if (exportAbort === ac) exportAbort = null;
-    $('ex-save').disabled = false;
-    $('ex-cancel').disabled = true;
+    if (exportAbort === ac) {
+      exportAbort = null;
+      $('ex-save').disabled = false;
+      $('ex-cancel').disabled = true;
+    }
   }
 }
 

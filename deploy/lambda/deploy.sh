@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # One-command AWS Lambda deployer for cogzilla (provided.al2023, arm64 Graviton2).
-# Requires only: aws CLI (configured) + curl. No Docker, SAM, or Rust required.
+# Requires configured aws CLI, jq and curl. No Docker, SAM, or Rust required.
 #
 # Usage:
 #   ./deploy.sh                                    # deploy public demo (latest release)
@@ -65,6 +65,7 @@ if [[ "$DESTROY" == true ]]; then
   exit 0
 fi
 
+command -v jq >/dev/null || { echo "Error: jq is required" >&2; exit 1; }
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -108,37 +109,12 @@ if [[ -n "$BUCKET" ]]; then
     --policy-document "$POLICY"
 fi
 
-# 3. Build environment variables JSON (avoids AWS CLI shorthand comma-splitting on ALLOW_PREFIXES)
+# 3. Update code before reading the environment and its matching revision.
 FUNC_EXISTS=false
-if aws lambda get-function --region "$REGION" --function-name "$NAME" >/dev/null 2>&1; then
+if aws lambda get-function-configuration \
+    --region "$REGION" --function-name "$NAME" --query FunctionName \
+    >/dev/null 2>"$TMP_DIR/aws.err"; then
   FUNC_EXISTS=true
-  if [[ "$ALLOW_PREFIXES_SET" == false ]]; then
-    EXISTING_PREFIXES="$(aws lambda get-function-configuration \
-      --region "$REGION" \
-      --function-name "$NAME" \
-      --query 'Environment.Variables.COGZILLA_ALLOWED_URL_PREFIXES' \
-      --output text 2>/dev/null || true)"
-    if [[ -n "$EXISTING_PREFIXES" && "$EXISTING_PREFIXES" != "None" ]]; then
-      ALLOW_PREFIXES="$EXISTING_PREFIXES"
-      echo "Preserving existing COGZILLA_ALLOWED_URL_PREFIXES=${ALLOW_PREFIXES}"
-    fi
-  fi
-fi
-
-json_escape() {
-  local s="$1"
-  s="${s//\\/\\\\}"
-  s="${s//\"/\\\"}"
-  printf '%s' "$s"
-}
-ENV_JSON="{\"Variables\":{\"COGZILLA_CACHE_MB\":\"$(json_escape "$CACHE_MB")\",\"COGZILLA_DISK_CACHE_MB\":\"$(json_escape "$DISK_CACHE_MB")\",\"COGZILLA_DISK_CACHE_DIR\":\"/tmp/cogzilla-cache\",\"COGZILLA_CACHE_CONTROL_MAX_AGE\":\"3600\",\"RUST_LOG\":\"info\""
-if [[ -n "$ALLOW_PREFIXES" ]]; then
-  ENV_JSON="${ENV_JSON},\"COGZILLA_ALLOWED_URL_PREFIXES\":\"$(json_escape "$ALLOW_PREFIXES")\""
-fi
-ENV_JSON="${ENV_JSON}}}"
-
-# 4. Create or update Lambda function
-if [[ "$FUNC_EXISTS" == true ]]; then
   echo "Updating existing Lambda function '$NAME' in $REGION..."
   aws lambda update-function-code \
     --region "$REGION" \
@@ -146,12 +122,46 @@ if [[ "$FUNC_EXISTS" == true ]]; then
     --zip-file "fileb://$ZIP_PATH" \
     --architectures arm64 >/dev/null
   aws lambda wait function-updated --region "$REGION" --function-name "$NAME"
+  aws lambda get-function-configuration \
+    --region "$REGION" --function-name "$NAME" --output json \
+    >"$TMP_DIR/current.json"
+  REVISION_ID="$(jq -er '.RevisionId // error("Missing Lambda revision ID")' "$TMP_DIR/current.json")"
+elif grep -q '(ResourceNotFoundException)' "$TMP_DIR/aws.err"; then
+  echo '{}' >"$TMP_DIR/current.json"
+else
+  cat "$TMP_DIR/aws.err" >&2
+  exit 1
+fi
+
+# Lambda replaces the entire Variables map. Keep existing values out of logs and arguments.
+jq -e --arg cache "$CACHE_MB" --arg disk "$DISK_CACHE_MB" \
+  --arg prefixes "$ALLOW_PREFIXES" --argjson set_prefixes "$ALLOW_PREFIXES_SET" '
+  .Environment
+  | if .Error then error("Cannot read existing Lambda environment") else . end
+  | (.Variables // {}) + {
+      COGZILLA_CACHE_MB: $cache,
+      COGZILLA_DISK_CACHE_MB: $disk,
+      COGZILLA_DISK_CACHE_DIR: "/tmp/cogzilla-cache",
+      COGZILLA_CACHE_CONTROL_MAX_AGE: "3600",
+      RUST_LOG: "info"
+    }
+  | if $set_prefixes then
+      if $prefixes == "" then del(.COGZILLA_ALLOWED_URL_PREFIXES)
+      else .COGZILLA_ALLOWED_URL_PREFIXES = $prefixes end
+    else . end
+  | {Variables: .}
+' "$TMP_DIR/current.json" >"$TMP_DIR/environment.json"
+
+# 4. Create the function or update the configuration we just read.
+if [[ "$FUNC_EXISTS" == true ]]; then
   aws lambda update-function-configuration \
     --region "$REGION" \
     --function-name "$NAME" \
+    --revision-id "$REVISION_ID" \
     --memory-size "$MEMORY" \
     --timeout 30 \
-    --environment "$ENV_JSON" >/dev/null
+    --environment "file://$TMP_DIR/environment.json" >/dev/null
+  aws lambda wait function-updated --region "$REGION" --function-name "$NAME"
 else
   echo "Creating Lambda function '$NAME' (provided.al2023, arm64, ${MEMORY} MiB) in $REGION..."
   aws lambda create-function \
@@ -164,26 +174,66 @@ else
     --zip-file "fileb://$ZIP_PATH" \
     --memory-size "$MEMORY" \
     --timeout 30 \
-    --environment "$ENV_JSON" >/dev/null
+    --environment "file://$TMP_DIR/environment.json" >/dev/null
 fi
 aws lambda wait function-active-v2 --region "$REGION" --function-name "$NAME"
 
-# 5. Ensure public HTTPS Function URL with CORS exists
-if ! FUNC_URL="$(aws lambda get-function-url-config --region "$REGION" --function-name "$NAME" --query 'FunctionUrl' --output text 2>/dev/null)"; then
+# 5. Create a public URL if missing. Preserve existing IAM-protected URLs.
+if ! URL_CONFIG="$(aws lambda get-function-url-config \
+    --region "$REGION" --function-name "$NAME" --output json 2>"$TMP_DIR/aws.err")"; then
+  if ! grep -q '(ResourceNotFoundException)' "$TMP_DIR/aws.err"; then
+    cat "$TMP_DIR/aws.err" >&2
+    exit 1
+  fi
   echo "Creating public HTTPS Function URL..."
-  FUNC_URL="$(aws lambda create-function-url-config \
+  URL_CONFIG="$(aws lambda create-function-url-config \
     --region "$REGION" \
     --function-name "$NAME" \
     --auth-type NONE \
     --cors 'AllowOrigins=["*"],AllowMethods=["GET","POST"]' \
-    --query 'FunctionUrl' --output text)"
-  aws lambda add-permission \
-    --region "$REGION" \
-    --function-name "$NAME" \
-    --statement-id FunctionURLAllowPublicAccess \
-    --action lambda:InvokeFunctionUrl \
-    --principal "*" \
-    --function-url-auth-type NONE >/dev/null 2>&1 || true
+    --output json)"
+fi
+FUNC_URL="$(jq -er '.FunctionUrl' <<<"$URL_CONFIG")"
+AUTH_TYPE="$(jq -er '.AuthType' <<<"$URL_CONFIG")"
+
+ensure_url_permission() {
+  local statement="$1" action="$2" attempt
+  shift 2
+  for attempt in 1 2; do
+    if aws lambda add-permission \
+        --region "$REGION" --function-name "$NAME" \
+        --statement-id "$statement" --action "$action" --principal "*" "$@" \
+        >/dev/null 2>"$TMP_DIR/aws.err"; then
+      return 0
+    fi
+    if ! grep -q '(ResourceConflictException)' "$TMP_DIR/aws.err"; then
+      cat "$TMP_DIR/aws.err" >&2
+      return 1
+    fi
+    # A duplicate statement ID alone does not establish public URL access.
+    if aws lambda get-policy --region "$REGION" --function-name "$NAME" --query Policy --output text |
+        jq -e --arg sid "$statement" --arg action "$action" '
+          any(.Statement[];
+            .Sid == $sid and .Action == $action and .Effect == "Allow" and .Principal == "*"
+            and (if $action == "lambda:InvokeFunctionUrl" then
+              .Condition.StringEquals["lambda:FunctionUrlAuthType"] == "NONE"
+            else
+              (.Condition.Bool["lambda:InvokedViaFunctionUrl"] | tostring) == "true"
+            end))
+        ' >/dev/null; then
+      return 0
+    fi
+    if [[ "$attempt" == 1 ]]; then
+      aws lambda wait function-updated-v2 --region "$REGION" --function-name "$NAME"
+    fi
+  done
+  echo "Error: could not verify public URL permission '$statement' for $action" >&2
+  return 1
+}
+
+if [[ "$AUTH_TYPE" == NONE ]]; then
+  ensure_url_permission FunctionURLAllowPublicAccess lambda:InvokeFunctionUrl --function-url-auth-type NONE
+  ensure_url_permission FunctionURLAllowInvokeAction lambda:InvokeFunction --invoked-via-function-url
 fi
 
 FUNC_URL="${FUNC_URL%/}"
@@ -193,5 +243,9 @@ echo "  Demo page:  ${FUNC_URL}/"
 echo "  Health:     ${FUNC_URL}/healthz"
 echo "  Tile URL:   ${FUNC_URL}/cog/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url=s3://..."
 echo ""
-echo "Quick smoke test:"
-echo "  curl -i ${FUNC_URL}/healthz"
+if [[ "$AUTH_TYPE" == NONE ]]; then
+  echo "Quick smoke test:"
+  echo "  curl -i ${FUNC_URL}/healthz"
+else
+  echo "This Function URL requires IAM-signed requests."
+fi

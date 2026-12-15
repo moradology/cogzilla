@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to verify or publish (e.g. v0.14.0)"
+        description: "Release tag to verify or publish (e.g. v0.16.0)"
         required: true
         type: string
       dry_run:
@@ -36,7 +36,7 @@ on:
         default: ""
         type: string
       semver_baseline_version:
-        description: "Optional published crates.io baseline version for cargo-semver-checks (e.g. 0.14.0)"
+        description: "Optional published crates.io baseline version for cargo-semver-checks (e.g. 0.15.0)"
         required: false
         default: ""
         type: string
@@ -104,7 +104,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash benches/check_release_bench.sh
 
-      - name: Install Rust stable (>= 1.93 for multi-package publish dry-run and cargo-semver-checks)
+      - name: Install pinned Rust (Cargo >= 1.90 for workspace publishing, Rust >= 1.93 to build cargo-semver-checks)
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1
@@ -132,10 +132,11 @@ jobs:
       - name: Install nasm (for mozjpeg SIMD)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nasm
 
-      - name: Run release and semver script unit tests
+      - name: Run release, semver and crate archive unit tests
         run: |
           python3 -m unittest scripts/test_crates_release.py -v
           python3 -m unittest scripts/test_check_semver.py -v
+          python3 -m unittest scripts/test_verify_crate_archives.py -v
 
       - name: Check semver compatibility for selected crates
         env:

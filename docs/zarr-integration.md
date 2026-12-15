@@ -34,11 +34,12 @@ All `/zarr/*` endpoints are documented in OpenAPI (`/openapi.json`, `/docs`) and
 
 - Metadata & introspection: `/zarr/info`, `/zarr/info.geojson`, `/zarr/bounds`, `/zarr/validate`, `/zarr/dataset/`, `/zarr/dataset/keys`, `/zarr/dataset/dict`, `/zarr/dataset/dimensions`, `/zarr/dataset/coordinates/{name}`
 - Tiles & maps: `/zarr/tiles`, `/zarr/tiles/{tms}`, `/zarr/tiles/{tms}/{z}/{x}/{y}[@scale][.{ext}]`, `/zarr/{tms}/tilejson.json`, `/zarr/{tms}/map.html`, `/zarr/{tms}/WMTSCapabilities.xml`
+- With the default `WebMercatorQuad` tile matrix set, use `/zarr/tiles/{z}/{x}/{y}[@scale][.{ext}]`, `/zarr/tilejson.json`, `/zarr/map.html` or `/zarr/WMTSCapabilities.xml`.
 - Extraction, stats & timeseries: `/zarr/point/{lon},{lat}`, `POST /zarr/points`, `POST /zarr/profile`, `/zarr/preview[/{w}x{h}][.{ext}]`, `/zarr/bbox/{minx},{miny},{maxx},{maxy}[/{w}x{h}][.{ext}]`, `GET /zarr/statistics`, `POST /zarr/statistics`, `GET /zarr/timeseries/{lon},{lat}`, `POST /zarr/timeseries`, `GET /zarr/contours`, `POST /zarr/feature[/{w}x{h}][.{ext}]`
 
 ## Verification
 
 - Deterministic fixtures: `benches/generate_zarr_fixtures.py` (`benches/fixtures/zarr`)
-- Unit & integration tests: `crates/cogzilla-zarr` + `crates/cogzilla-server/tests/zarr_api.rs` (including byte-identical tile parity and exact polygon statistics parity against the GeoTIFF twin)
+- Unit & integration tests: `crates/cogzilla-zarr` + `crates/cogzilla-server/tests/zarr_suite/zarr_api.rs` (including byte-identical tile parity and exact polygon statistics parity against the GeoTIFF twin)
 - Live parity oracle: `benches/zarr_parity_oracle.py`
 - Benchmark harness: `benches/zarr_bench.py`
