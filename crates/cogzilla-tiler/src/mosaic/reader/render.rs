@@ -297,33 +297,33 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         grid: &GeoBox,
         plan: &RenderPlan,
     ) -> Result<Option<MosaicRenderReport>, TilerError> {
+        // Check both paths here so ineligible requests skip the catalog query.
+        let method = self.query.pixel_selection;
+        if !matches!(plan.format, TilerOutputFormat::Raster(OutputFormat::NpyF64))
+            || plan.unscale
+            || plan.color_formula.is_some()
+            || !matches!(
+                method,
+                Selection::First
+                    | Selection::Highest
+                    | Selection::Lowest
+                    | Selection::LastBandHigh
+                    | Selection::LastBandLow
+                    | Selection::Medoid
+                    | Selection::QualityHigh
+                    | Selection::QualityLow
+            )
+            || !crate::plan::grid::ValidatedGrid::try_new(grid)?.is_north_up()
+            || grid.width.max(grid.height) > 4096
+        {
+            return Ok(None);
+        }
         match scenes {
             Some(scenes) => {
                 self.try_render_integer_selection_inner(scenes, grid, plan)
                     .await
             }
             None => {
-                // Check cheap eligibility before querying the catalog.
-                let method = self.query.pixel_selection;
-                if !matches!(plan.format, TilerOutputFormat::Raster(OutputFormat::NpyF64))
-                    || plan.unscale
-                    || plan.color_formula.is_some()
-                    || !matches!(
-                        method,
-                        Selection::First
-                            | Selection::Highest
-                            | Selection::Lowest
-                            | Selection::LastBandHigh
-                            | Selection::LastBandLow
-                            | Selection::Medoid
-                            | Selection::QualityHigh
-                            | Selection::QualityLow
-                    )
-                    || !crate::plan::grid::ValidatedGrid::try_new(grid)?.is_north_up()
-                    || grid.width.max(grid.height) > 4096
-                {
-                    return Ok(None);
-                }
                 let (queried, _) = self.catalog_scene_hrefs(grid, false).await?;
                 self.try_render_integer_selection_inner(&queried, grid, plan)
                     .await
@@ -348,25 +348,6 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         use crate::mosaic::fold::IntegerFold;
 
         let method = self.query.pixel_selection;
-        if !matches!(plan.format, TilerOutputFormat::Raster(OutputFormat::NpyF64))
-            || plan.unscale
-            || plan.color_formula.is_some()
-            || !matches!(
-                method,
-                Selection::First
-                    | Selection::Highest
-                    | Selection::Lowest
-                    | Selection::LastBandHigh
-                    | Selection::LastBandLow
-                    | Selection::Medoid
-                    | Selection::QualityHigh
-                    | Selection::QualityLow
-            )
-            || !crate::plan::grid::ValidatedGrid::try_new(grid)?.is_north_up()
-            || grid.width.max(grid.height) > 4096
-        {
-            return Ok(None);
-        }
         let Some(bands) = plan.style.direct_band_indices() else {
             return Ok(None);
         };

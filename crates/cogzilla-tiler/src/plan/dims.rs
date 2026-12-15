@@ -53,6 +53,7 @@ pub fn max_size_dims(width: u32, height: u32, max_size: u32) -> (u32, u32) {
 
 /// Size a WGS84 window at the reference raster's resolution. Composite grids
 /// use the first source as their reference and retain the 4096 render limit.
+#[cfg(feature = "polygon-stats")]
 pub(crate) fn native_window_dims(
     bounds: [f64; 4],
     source: [f64; 4],
@@ -71,14 +72,6 @@ pub(crate) fn native_window_dims(
 /// Fold GDAL `scale`/`offset` into rescale bounds when unscaling is enabled (zero per-pixel cost!).
 #[doc(hidden)]
 pub fn apply_unscale_cogs<A: StacAssetLike>(
-    bands: &mut RenderStyle,
-    cogs: &[A],
-    slot_bands: Option<&[u16]>,
-) {
-    apply_unscale_cogs_inner(bands, cogs, slot_bands);
-}
-
-fn apply_unscale_cogs_inner<A: StacAssetLike>(
     bands: &mut RenderStyle,
     cogs: &[A],
     slot_bands: Option<&[u16]>,

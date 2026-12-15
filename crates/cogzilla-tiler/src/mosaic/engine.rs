@@ -17,7 +17,7 @@ use crate::cog::{TileDispatch, TileRequest, TilerContext, format_float_tile};
 use crate::encode::f32_slice_to_le_bytes;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::mosaic::fold::{
-    FirstCanvas, SceneErrorTracker, encode_f64_raw_or_npy, ramp_mosaic_ahead,
+    FirstCanvas, SceneErrorTracker, encode_f64_raw_or_npy_with_alpha, ramp_mosaic_ahead,
 };
 use crate::mosaic::loader::OrderedLoads;
 use crate::plan::RenderStyle;
@@ -99,8 +99,7 @@ impl FloatPixel for f32 {
 
     #[inline(always)]
     fn read_le(src: &[u8], elem_idx: usize) -> Self {
-        let off = elem_idx * 4;
-        f32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
+        Self::from_le_bytes(src.as_chunks::<4>().0[elem_idx])
     }
 
     const NAN: Self = f32::NAN;
@@ -116,17 +115,7 @@ impl FloatPixel for f64 {
 
     #[inline(always)]
     fn read_le(src: &[u8], elem_idx: usize) -> Self {
-        let off = elem_idx * 8;
-        f64::from_le_bytes([
-            src[off],
-            src[off + 1],
-            src[off + 2],
-            src[off + 3],
-            src[off + 4],
-            src[off + 5],
-            src[off + 6],
-            src[off + 7],
-        ])
+        Self::from_le_bytes(src.as_chunks::<8>().0[elem_idx])
     }
 
     const NAN: Self = f64::NAN;
@@ -573,7 +562,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             .0)
     }
 
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
     pub(crate) async fn render_mosaic_scenes_serial(
         &self,
         scenes: &[Vec<String>],
@@ -587,7 +576,7 @@ impl<S: CogBlockStore> TilerContext<S> {
     }
 
     /// Read and reduce one scene at a time, retaining the dtype of the consumed inputs.
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
     pub(crate) async fn render_mosaic_first_values(
         &self,
         scenes: &[Vec<String>],
@@ -794,8 +783,9 @@ impl<S: CogBlockStore> TilerContext<S> {
             } else {
                 sample_type.unwrap_or(cogzilla_raster::SampleType::Float64)
             };
-            let bytes =
-                encode_f64_raw_or_npy(&canvas, f32_bands, ts, ts, req.format, kind, None, true);
+            let bytes = encode_f64_raw_or_npy_with_alpha(
+                &canvas, f32_bands, ts, ts, req.format, kind, None, None, true,
+            );
             return Ok((bytes, tracker.failed_assets, RenderPath::FusedCpu));
         }
 

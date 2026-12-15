@@ -140,28 +140,8 @@ impl<S: ByteStore> ZarrReader<S> {
             .await?;
         let grp = hierarchy.group(group)?;
 
-        let effective_var = match variable {
-            Some(v) => Some(v.to_string()),
-            None => {
-                let group_vars = grp.data_variables();
-                if group_vars.len() == 1 {
-                    Some(group_vars[0].clone())
-                } else if let Some(ref hint_list) = opts.cube_vars_hint {
-                    let matching: Vec<&String> = hint_list
-                        .iter()
-                        .filter(|v| group_vars.contains(v))
-                        .collect();
-                    if matching.len() == 1 {
-                        Some(matching[0].clone())
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-        };
-
+        let effective_var =
+            super::asset::effective_variable(&grp, variable, opts.cube_vars_hint.as_deref());
         let sel_var = select_variable(&hierarchy, group, effective_var.as_deref())?;
         let geo_params = ZarrGeoResolveParams {
             url: Some(uri),

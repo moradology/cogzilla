@@ -43,12 +43,12 @@ use cogzilla_kernel::{
 
 /// Cost-policy dispatch gate inputs shared by single-band and multi-band slab resolution.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct PolicyGate {
-    pub op: GpuOp,
-    pub dst_pixels: usize,
-    pub coord_upload_bytes: usize,
-    pub readback_bytes: usize,
-    pub active: usize,
+struct PolicyGate {
+    op: GpuOp,
+    dst_pixels: usize,
+    coord_upload_bytes: usize,
+    readback_bytes: usize,
+    active: usize,
 }
 
 /// Concurrent GPU operations that make up one unit of [`DispatchRequest::in_flight`]
@@ -64,16 +64,16 @@ const fn queue_depth(active: usize) -> usize {
 
 /// Policy inputs for [`GpuBackend::decide_at_load`]; `in_flight` is derived, never supplied.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct GateRequest {
-    pub op: GpuOp,
-    pub dst_pixels: usize,
-    pub upload_bytes: usize,
-    pub readback_bytes: usize,
-    pub batch_size: usize,
+struct GateRequest {
+    op: GpuOp,
+    dst_pixels: usize,
+    upload_bytes: usize,
+    readback_bytes: usize,
+    batch_size: usize,
 }
 
 /// Admission ticket: the GPU is healthy and this operation is counted in `in_flight` until drop.
-pub(super) struct GpuTicket<'a> {
+struct GpuTicket<'a> {
     active: usize,
     _guard: InFlightGuard<'a>,
 }
@@ -81,75 +81,75 @@ pub(super) struct GpuTicket<'a> {
 impl GpuTicket<'_> {
     /// Concurrent GPU operations including this one.
     #[inline]
-    pub(super) fn active(&self) -> usize {
+    fn active(&self) -> usize {
         self.active
     }
 }
 
 /// Styled single-band output configuration (style, resolved 256-entry RGB LUT, and alpha-mask flag).
 #[derive(Debug, Clone, Copy)]
-pub(super) struct StyledOutput<'a> {
-    pub style: &'a SingleBandStyle,
-    pub rgb_lut: &'a [[u8; 3]; 256],
-    pub return_mask: bool,
+struct StyledOutput<'a> {
+    style: &'a SingleBandStyle,
+    rgb_lut: &'a [[u8; 3]; 256],
+    return_mask: bool,
 }
 
 /// Styled DEM output configuration adding an optional post-OKLab `ColorFormula`.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct StyledDemOutput<'a> {
-    pub styled: StyledOutput<'a>,
-    pub color_formula: Option<&'a ColorFormula>,
+struct StyledDemOutput<'a> {
+    styled: StyledOutput<'a>,
+    color_formula: Option<&'a ColorFormula>,
 }
 
 /// Multi-band expression source bundle `(cache_key, srcs, prog)`.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct ExprBands<'a> {
-    pub cache_key: Option<MultiBandCacheKey>,
-    pub srcs: &'a [BandSource<'a>],
-    pub prog: &'a ExprProgram,
+struct ExprBands<'a> {
+    cache_key: Option<MultiBandCacheKey>,
+    srcs: &'a [BandSource<'a>],
+    prog: &'a ExprProgram,
 }
 
 /// Multi-band 3-expression RGB source bundle `(cache_key, unique_bands, srcs, progs)`.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct ExprRgbBands<'a> {
-    pub cache_key: Option<MultiBandCacheKey>,
-    pub unique_bands: &'a [u16],
-    pub srcs: &'a [BandSource<'a>],
-    pub progs: &'a [ExprProgram; 3],
+struct ExprRgbBands<'a> {
+    cache_key: Option<MultiBandCacheKey>,
+    unique_bands: &'a [u16],
+    srcs: &'a [BandSource<'a>],
+    progs: &'a [ExprProgram; 3],
 }
 
 /// Resampling, histogram, and percentile parameters for fused GPU bbox statistics.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct BboxStatsSpec<'a> {
-    pub resample: ResampleMode,
-    pub num_bins: usize,
-    pub hist_range: Option<(f64, f64)>,
-    pub percentiles: &'a [f64],
+struct BboxStatsSpec<'a> {
+    resample: ResampleMode,
+    num_bins: usize,
+    hist_range: Option<(f64, f64)>,
+    percentiles: &'a [f64],
 }
 
 /// Speckle filter algorithm and optional post-filter spectral expression.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct SpeckleFilterSpec {
-    pub algorithm: SpeckleAlgorithm,
-    pub post: Option<SpectralExpr>,
+struct SpeckleFilterSpec {
+    algorithm: SpeckleAlgorithm,
+    post: Option<SpectralExpr>,
 }
 
 /// RGB style and optional fused `ColorFormula` / Lupton stretch parameters.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct RgbRenderOpts<'a> {
-    pub style: &'a RgbStyle,
-    pub lupton: Option<&'a LuptonParams>,
-    pub color_formula: Option<&'a ColorFormula>,
+struct RgbRenderOpts<'a> {
+    style: &'a RgbStyle,
+    lupton: Option<&'a LuptonParams>,
+    color_formula: Option<&'a ColorFormula>,
 }
 
 /// Lupton `asinh` RGB bbox output parameters.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct LuptonRenderOpts<'a> {
-    pub params: &'a LuptonParams,
-    pub resample: ResampleMode,
-    pub format: OutputFormat,
-    pub color_formula: Option<&'a ColorFormula>,
-    pub return_mask: bool,
+struct LuptonRenderOpts<'a> {
+    params: &'a LuptonParams,
+    resample: ResampleMode,
+    format: OutputFormat,
+    color_formula: Option<&'a ColorFormula>,
+    return_mask: bool,
 }
 
 /// Reason [`DispatchPolicy::decide`] declined GPU offload in favor of CPU.
@@ -358,14 +358,14 @@ impl GpuBackend {
     }
 
     #[inline]
-    pub(super) fn record_fallback(&self, reason: GpuFallbackReason) {
+    fn record_fallback(&self, reason: GpuFallbackReason) {
         self.fallbacks[reason.index()].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Single admission gate: health check (recording `Unhealthy`) plus `in_flight` accounting.
     /// Pair with [`Self::decide_at_load`] so policy units cannot drift between call sites.
     #[inline]
-    pub(super) fn admit(&self) -> Option<GpuTicket<'_>> {
+    fn admit(&self) -> Option<GpuTicket<'_>> {
         if !self.ctx.is_healthy() {
             self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
@@ -377,7 +377,7 @@ impl GpuBackend {
     /// [`Self::decide_gpu`] with `in_flight` derived from `active` (the operation's own
     /// position among concurrent GPU ops, itself included) in policy units.
     #[inline]
-    pub(super) fn decide_at_load(&self, active: usize, req: GateRequest) -> bool {
+    fn decide_at_load(&self, active: usize, req: GateRequest) -> bool {
         self.decide_gpu(&DispatchRequest {
             op: req.op,
             dst_pixels: req.dst_pixels,
@@ -391,12 +391,12 @@ impl GpuBackend {
     /// [`Self::decide_at_load`] for a probe that does not yet hold a [`GpuTicket`]: evaluates
     /// the policy at the queue depth a newly arriving operation would see.
     #[inline]
-    pub(super) fn decide_for_next_arrival(&self, req: GateRequest) -> bool {
+    fn decide_for_next_arrival(&self, req: GateRequest) -> bool {
         self.decide_at_load(self.in_flight().saturating_add(1), req)
     }
 
     #[inline]
-    pub(super) fn decide_gpu(&self, req: &DispatchRequest) -> bool {
+    fn decide_gpu(&self, req: &DispatchRequest) -> bool {
         let decision = self.policy.decide(req);
         if !decision.use_gpu {
             if decision.reason == DispatchReason::BelowSizeThreshold {
@@ -415,12 +415,7 @@ impl GpuBackend {
     /// [`DispatchPolicy::decide`] so cutoffs live in one place and stay independent of
     /// calibration and transient queue load.
     #[inline]
-    pub(super) fn decide_deterministic_gpu(
-        &self,
-        op: GpuOp,
-        dst_pixels: usize,
-        batch_size: usize,
-    ) -> bool {
+    fn decide_deterministic_gpu(&self, op: GpuOp, dst_pixels: usize, batch_size: usize) -> bool {
         self.decide_gpu(&DispatchRequest {
             op,
             dst_pixels,
@@ -432,7 +427,7 @@ impl GpuBackend {
     }
 
     #[inline]
-    pub(super) fn map_gpu_result<T>(&self, res: Result<T, GpuError>) -> Option<T> {
+    fn map_gpu_result<T>(&self, res: Result<T, GpuError>) -> Option<T> {
         match res {
             Ok(v) => Some(v),
             Err(e) => {
@@ -443,10 +438,7 @@ impl GpuBackend {
     }
 
     #[inline]
-    pub(super) fn lock_or_fallback<'a, T>(
-        &self,
-        mutex: &'a Mutex<T>,
-    ) -> Option<std::sync::MutexGuard<'a, T>> {
+    fn lock_or_fallback<'a, T>(&self, mutex: &'a Mutex<T>) -> Option<std::sync::MutexGuard<'a, T>> {
         match mutex.lock() {
             Ok(guard) => Some(guard),
             Err(_) => {
@@ -1419,7 +1411,7 @@ impl GpuBackend {
         self.resolve_multiband_slab(cache_key, warm_slab, srcs)
     }
 
-    pub(super) fn submit_coalesced_sync(
+    fn submit_coalesced_sync(
         &self,
         job: impl Into<cogzilla_gpu::CoalescedSubmission>,
     ) -> Option<Vec<u8>> {

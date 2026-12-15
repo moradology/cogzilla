@@ -35,7 +35,7 @@ fn usable_or(s: f32, fallback: f32) -> f32 {
 /// Compute per-pixel source-coordinate step along a 1D separable axis (`u_cols` or `v_rows`),
 /// guarding against longitude wrap / branch-cut jumps while remaining exact for uniform,
 /// non-uniform (e.g. Web Mercator latitude), and small-grid downsampling.
-pub(crate) fn axis_steps_1d(
+fn axis_steps_1d(
     coords: &[f32],
     len: usize,
     src_dim: u32,
@@ -98,7 +98,7 @@ pub(crate) fn axis_steps_1d(
 }
 
 #[inline]
-pub(super) fn max_axis_step(
+fn max_axis_step(
     coords: &[f32],
     len: usize,
     src_dim: u32,
@@ -149,7 +149,7 @@ fn diff_2d_axis(
 /// Compute local source-pixel footprint `(sx, sy)` at pixel `(px, py)` of a dense 2D `(u_map, v_map)`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn exact2d_pixel_scale(
+fn exact2d_pixel_scale(
     u_map: &[f32],
     v_map: &[f32],
     grid_w: usize,
@@ -222,40 +222,49 @@ pub enum ZarrRectCoords {
     },
 }
 
+#[inline]
+fn for_each_separable(
+    grid_w: usize,
+    grid_h: usize,
+    u_cols: &[f32],
+    v_rows: &[f32],
+    mask: Option<&[u32]>,
+    mut f: impl FnMut(usize, usize, usize, f32, f32),
+) {
+    for (py, &v) in v_rows.iter().enumerate().take(grid_h) {
+        if !v.is_finite() {
+            continue;
+        }
+        let row_off = py * grid_w;
+        for (px, &u) in u_cols.iter().enumerate().take(grid_w) {
+            let idx = row_off + px;
+            if mask.is_none_or(|bits| (bits[idx >> 5] >> (idx & 31)) & 1 != 0) && u.is_finite() {
+                f(idx, px, py, u, v);
+            }
+        }
+    }
+}
+
 impl ZarrRectCoords {
+    fn mask_bits(&self) -> Option<&[u32]> {
+        match self {
+            Self::SeparableMasked { mask_bits, .. } => Some(mask_bits),
+            _ => None,
+        }
+    }
+
     #[inline]
     fn for_each_uv(&self, grid_w: usize, grid_h: usize, mut f: impl FnMut(usize, f32, f32)) {
         match self {
-            Self::Separable { u_cols, v_rows } => {
-                for (py, &v) in v_rows.iter().enumerate().take(grid_h) {
-                    if !v.is_finite() {
-                        continue;
-                    }
-                    let row_off = py * grid_w;
-                    for (px, &u) in u_cols.iter().enumerate().take(grid_w) {
-                        if u.is_finite() {
-                            f(row_off + px, u, v);
-                        }
-                    }
-                }
-            }
-            Self::SeparableMasked {
-                u_cols,
-                v_rows,
-                mask_bits,
-            } => {
-                for (py, &v) in v_rows.iter().enumerate().take(grid_h) {
-                    if !v.is_finite() {
-                        continue;
-                    }
-                    let row_off = py * grid_w;
-                    for (px, &u) in u_cols.iter().enumerate().take(grid_w) {
-                        let idx = row_off + px;
-                        if (mask_bits[idx >> 5] >> (idx & 31)) & 1 != 0 && u.is_finite() {
-                            f(idx, u, v);
-                        }
-                    }
-                }
+            Self::Separable { u_cols, v_rows } | Self::SeparableMasked { u_cols, v_rows, .. } => {
+                for_each_separable(
+                    grid_w,
+                    grid_h,
+                    u_cols,
+                    v_rows,
+                    self.mask_bits(),
+                    |idx, _, _, u, v| f(idx, u, v),
+                );
             }
             Self::Exact2D { u_map, v_map } => {
                 for (i, (&u, &v)) in u_map
@@ -283,7 +292,7 @@ impl ZarrRectCoords {
         mut f: impl FnMut(usize, f32, f32, f32, f32),
     ) {
         match self {
-            Self::Separable { u_cols, v_rows } => {
+            Self::Separable { u_cols, v_rows } | Self::SeparableMasked { u_cols, v_rows, .. } => {
                 let sx_cols = axis_steps_1d(u_cols, grid_w, src_w, fallback_scale.0, topology);
                 let sy_rows = axis_steps_1d(
                     v_rows,
@@ -292,45 +301,16 @@ impl ZarrRectCoords {
                     fallback_scale.1,
                     AxisTopology::Bounded,
                 );
-                for (py, &v) in v_rows.iter().enumerate().take(grid_h) {
-                    if !v.is_finite() {
-                        continue;
-                    }
-                    let sy = sy_rows[py];
-                    let row_off = py * grid_w;
-                    for (px, &u) in u_cols.iter().enumerate().take(grid_w) {
-                        if u.is_finite() {
-                            f(row_off + px, u, v, sx_cols[px], sy);
-                        }
-                    }
-                }
-            }
-            Self::SeparableMasked {
-                u_cols,
-                v_rows,
-                mask_bits,
-            } => {
-                let sx_cols = axis_steps_1d(u_cols, grid_w, src_w, fallback_scale.0, topology);
-                let sy_rows = axis_steps_1d(
-                    v_rows,
+                for_each_separable(
+                    grid_w,
                     grid_h,
-                    src_h,
-                    fallback_scale.1,
-                    AxisTopology::Bounded,
+                    u_cols,
+                    v_rows,
+                    self.mask_bits(),
+                    |idx, px, py, u, v| {
+                        f(idx, u, v, sx_cols[px], sy_rows[py]);
+                    },
                 );
-                for (py, &v) in v_rows.iter().enumerate().take(grid_h) {
-                    if !v.is_finite() {
-                        continue;
-                    }
-                    let sy = sy_rows[py];
-                    let row_off = py * grid_w;
-                    for (px, &u) in u_cols.iter().enumerate().take(grid_w) {
-                        let idx = row_off + px;
-                        if (mask_bits[idx >> 5] >> (idx & 31)) & 1 != 0 && u.is_finite() {
-                            f(idx, u, v, sx_cols[px], sy);
-                        }
-                    }
-                }
             }
             Self::Exact2D { u_map, v_map } => {
                 let global_fb = if grid_w > 1 && grid_h > 1 && topology == AxisTopology::Bounded {
@@ -361,7 +341,7 @@ impl ZarrRectCoords {
     }
 
     /// Maximum `(sx, sy)` source-pixel footprint across the grid (used to size chunk fetch padding).
-    pub(crate) fn max_scale(
+    fn max_scale(
         &self,
         grid_w: usize,
         grid_h: usize,

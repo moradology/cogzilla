@@ -27,6 +27,7 @@ use super::{
 };
 
 pub use cogzilla_raster::dem::{CurvatureKind, DemAlgorithm, OpennessKind};
+pub use cogzilla_raster::safe_rescale_denom;
 
 /// Full 3x3 elevation stencil centred on `c` in row-major North-to-South, West-to-East order.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -535,13 +536,6 @@ pub fn render_terrain_tile<const N: usize>(
             })
         }
     }
-}
-
-/// Rescale denominator preserving sign for inverted stretches (`min > max`) and negative
-/// GDAL `scale` (when unscaling), delegating to [`cogzilla_raster::safe_rescale_denom`].
-#[inline(always)]
-pub fn safe_rescale_denom(min: f32, max: f32) -> f32 {
-    cogzilla_raster::safe_rescale_denom(min, max)
 }
 
 /// numpy's gradient along one axis at a pixel `c` between `lo` and `hi`, in elevation per

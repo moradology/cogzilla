@@ -593,37 +593,28 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
     ) -> BoxFuture<'a, Result<Option<ExternalResponse>, ZarrError>> {
         Box::pin(async move {
             self.check_external_uri(uri)?;
-            Ok(match request {
+            let response = match request {
                 ExternalRead::Whole { max_bytes } => self
                     .get_external_object(uri, max_bytes)
                     .await?
-                    .map(|bytes| ExternalResponse {
-                        last_modified_secs: None,
-                        total_size: Some(bytes.len() as u64),
-                        bytes,
-                        validator: None,
-                    }),
+                    .map(|bytes| (Some(bytes.len() as u64), bytes)),
                 ExternalRead::Range { offset, len } => self
                     .get_external_ranges(uri, &[(offset, len)])
                     .await?
                     .pop()
                     .flatten()
-                    .map(|bytes| ExternalResponse {
-                        last_modified_secs: None,
-                        bytes,
-                        total_size: None,
-                        validator: None,
-                    }),
+                    .map(|bytes| (None, bytes)),
                 ExternalRead::Suffix(n) => self
                     .get_external_suffix_with_size(uri, n)
                     .await?
-                    .map(|(bytes, total)| ExternalResponse {
-                        last_modified_secs: None,
-                        bytes,
-                        total_size: Some(total),
-                        validator: None,
-                    }),
-            })
+                    .map(|(bytes, total)| (Some(total), bytes)),
+            };
+            Ok(response.map(|(total_size, bytes)| ExternalResponse {
+                bytes,
+                total_size,
+                validator: None,
+                last_modified_secs: None,
+            }))
         })
     }
 

@@ -14,13 +14,13 @@ pub(super) fn map_resample(mode: ResampleMode) -> Option<GpuColormapMode> {
 /// Maximum post-overview GDAL kernel scale eligible for widened GPU shading (up to 24 taps per
 /// axis for Lanczos3, fitting in the shader's precomputed 32-tap 1D horizontal weight buffer).
 /// Larger shrink ratios stay on the CPU path.
-pub(super) const MAX_GPU_WIDEN_SCALE: f32 = cogzilla_gpu::MAX_GPU_WIDENED_SCALE;
+const MAX_GPU_WIDEN_SCALE: f32 = cogzilla_gpu::MAX_GPU_WIDENED_SCALE;
 
 /// Maximum stacked multi-band count supported by GPU slabs and expression/speckle shaders.
-pub(super) const MAX_GPU_BANDS: usize = cogzilla_kernel::expr_vm::GPU_MAX_BANDS;
+const MAX_GPU_BANDS: usize = cogzilla_kernel::expr_vm::GPU_MAX_BANDS;
 /// Minimum and maximum aligned scene counts supported by `mosaic.wgsl`.
-pub(super) const MIN_GPU_MOSAIC_SCENES: usize = 2;
-pub(super) const MAX_GPU_MOSAIC_SCENES: usize = 32;
+const MIN_GPU_MOSAIC_SCENES: usize = 2;
+const MAX_GPU_MOSAIC_SCENES: usize = 32;
 
 /// Structured reason a request is ineligible for GPU offload before [`DispatchPolicy`] routing.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -49,107 +49,49 @@ pub(super) enum GpuEligibilityError {
     ExprFallback(GpuExprFallback),
 }
 
-/// Validated and translated inputs produced by [`GpuRequirements::check`].
-#[derive(Debug, Default)]
-pub(super) struct EligibleGpuInputs {
-    pub(super) mode: Option<GpuColormapMode>,
-    pub(super) formula: Option<cogzilla_gpu::GpuColorFormula>,
-    pub(super) instrs: Option<Vec<cogzilla_gpu::GpuInstr>>,
-}
-
-/// Declarative GPU eligibility gate unifying hard shader caps and translation preconditions:
-/// resample mode & widened (`<= 4.0`) vs fixed-tap scale caps, band count (`1..=8`), mosaic scene
-/// count (`2..=32`), [`ColorFormula`] LUT+saturation compatibility, and expression VM compilation.
-#[derive(Debug, Default)]
-pub(super) struct GpuRequirements<'a> {
-    pub(super) resample: Option<(ResampleMode, &'a BboxCoordSource<'a>, bool)>,
-    pub(super) bands: Option<usize>,
-    pub(super) color_formula: Option<&'a cogzilla_kernel::ColorFormula>,
-    pub(super) expr: Option<&'a crate::ExprProgram>,
-}
-
-impl<'a> GpuRequirements<'a> {
-    pub(super) fn check(self) -> Result<EligibleGpuInputs, GpuEligibilityError> {
-        let mut out = EligibleGpuInputs::default();
-
-        if let Some((mode, coords, widened)) = self.resample {
-            let gpu_mode =
-                map_resample(mode).ok_or(GpuEligibilityError::UnsupportedResample(mode))?;
-            if mode != ResampleMode::Nearest {
-                let (sx, sy) = coords.scale();
-                if !sx.is_finite() || !sy.is_finite() {
-                    return Err(GpuEligibilityError::UnsupportedResample(mode));
-                }
-                if widened {
-                    let eff = cogzilla_kernel::render::gdal_kernel_scale(sx)
-                        .max(cogzilla_kernel::render::gdal_kernel_scale(sy));
-                    if eff > MAX_GPU_WIDEN_SCALE {
-                        return Err(GpuEligibilityError::ScaleExceedsCap {
-                            scale_x: sx,
-                            scale_y: sy,
-                            max: MAX_GPU_WIDEN_SCALE,
-                        });
-                    }
-                } else if cogzilla_kernel::kernel_widens(mode, sx, sy) {
-                    return Err(GpuEligibilityError::KernelWidensFixedTap {
-                        scale_x: sx,
-                        scale_y: sy,
-                    });
-                }
-            }
-            out.mode = Some(gpu_mode);
-        }
-
-        if let Some(count) = self.bands
-            && (count == 0 || count > MAX_GPU_BANDS)
-        {
-            return Err(GpuEligibilityError::BandCountOutOfRange {
-                count,
-                max: MAX_GPU_BANDS,
-            });
-        }
-
-        if let Some(cf) = self.color_formula {
-            let sp = cf
-                .as_single_pass()
-                .ok_or(GpuEligibilityError::UnsupportedColorFormula)?;
-            let rgb_lut = sp
-                .luts
-                .map(|[r, g, b]| cogzilla_gpu::GpuColorFormula::pack_rgb_luts(r, g, b));
-            out.formula = Some(cogzilla_gpu::GpuColorFormula {
-                rgb_lut,
-                saturation: sp.saturation,
-            });
-        }
-
-        if let Some(prog) = self.expr {
-            if let GpuEligibility::Fallback(reason) = GpuEligibility::expr_constants(prog) {
-                return Err(GpuEligibilityError::Numeric(reason));
-            }
-            let instrs =
-                GpuBackend::compile_expr_to_gpu(prog).map_err(GpuEligibilityError::ExprFallback)?;
-            out.instrs = Some(instrs);
-        }
-
-        Ok(out)
-    }
-}
+pub(super) const NO_FORMULA: cogzilla_gpu::GpuColorFormula = cogzilla_gpu::GpuColorFormula {
+    rgb_lut: None,
+    saturation: None,
+};
 
 impl GpuEligibility {
+    fn resample(
+        mode: ResampleMode,
+        coords: &BboxCoordSource<'_>,
+        widened: bool,
+    ) -> Result<GpuColormapMode, GpuEligibilityError> {
+        let gpu_mode = map_resample(mode).ok_or(GpuEligibilityError::UnsupportedResample(mode))?;
+        if mode != ResampleMode::Nearest {
+            let (sx, sy) = coords.scale();
+            if !sx.is_finite() || !sy.is_finite() {
+                return Err(GpuEligibilityError::UnsupportedResample(mode));
+            }
+            if widened {
+                let eff = cogzilla_kernel::render::gdal_kernel_scale(sx)
+                    .max(cogzilla_kernel::render::gdal_kernel_scale(sy));
+                if eff > MAX_GPU_WIDEN_SCALE {
+                    return Err(GpuEligibilityError::ScaleExceedsCap {
+                        scale_x: sx,
+                        scale_y: sy,
+                        max: MAX_GPU_WIDEN_SCALE,
+                    });
+                }
+            } else if cogzilla_kernel::kernel_widens(mode, sx, sy) {
+                return Err(GpuEligibilityError::KernelWidensFixedTap {
+                    scale_x: sx,
+                    scale_y: sy,
+                });
+            }
+        }
+        Ok(gpu_mode)
+    }
+
     #[inline]
     pub(super) fn resample_widened(
         mode: ResampleMode,
         coords: &BboxCoordSource<'_>,
     ) -> Result<GpuColormapMode, GpuEligibilityError> {
-        GpuRequirements {
-            resample: Some((mode, coords, true)),
-            ..GpuRequirements::default()
-        }
-        .check()
-        .and_then(|ok| {
-            ok.mode
-                .ok_or(GpuEligibilityError::UnsupportedResample(mode))
-        })
+        Self::resample(mode, coords, true)
     }
 
     #[inline]
@@ -157,25 +99,18 @@ impl GpuEligibility {
         mode: ResampleMode,
         coords: &BboxCoordSource<'_>,
     ) -> Result<GpuColormapMode, GpuEligibilityError> {
-        GpuRequirements {
-            resample: Some((mode, coords, false)),
-            ..GpuRequirements::default()
-        }
-        .check()
-        .and_then(|ok| {
-            ok.mode
-                .ok_or(GpuEligibilityError::UnsupportedResample(mode))
-        })
+        Self::resample(mode, coords, false)
     }
 
     #[inline]
     pub(super) fn bands(count: usize) -> Result<(), GpuEligibilityError> {
-        GpuRequirements {
-            bands: Some(count),
-            ..GpuRequirements::default()
+        if count == 0 || count > MAX_GPU_BANDS {
+            return Err(GpuEligibilityError::BandCountOutOfRange {
+                count,
+                max: MAX_GPU_BANDS,
+            });
         }
-        .check()
-        .map(|_| ())
+        Ok(())
     }
 
     #[inline]
@@ -194,21 +129,19 @@ impl GpuEligibility {
     pub(super) fn color_formula(
         cf: Option<&cogzilla_kernel::ColorFormula>,
     ) -> Result<cogzilla_gpu::GpuColorFormula, GpuEligibilityError> {
-        match cf {
-            None => Ok(cogzilla_gpu::GpuColorFormula {
-                rgb_lut: None,
-                saturation: None,
-            }),
-            Some(formula) => GpuRequirements {
-                color_formula: Some(formula),
-                ..GpuRequirements::default()
-            }
-            .check()
-            .and_then(|ok| {
-                ok.formula
-                    .ok_or(GpuEligibilityError::UnsupportedColorFormula)
-            }),
-        }
+        let Some(cf) = cf else {
+            return Ok(NO_FORMULA);
+        };
+        let sp = cf
+            .as_single_pass()
+            .ok_or(GpuEligibilityError::UnsupportedColorFormula)?;
+        let rgb_lut = sp
+            .luts
+            .map(|[r, g, b]| cogzilla_gpu::GpuColorFormula::pack_rgb_luts(r, g, b));
+        Ok(cogzilla_gpu::GpuColorFormula {
+            rgb_lut,
+            saturation: sp.saturation,
+        })
     }
 
     #[inline]
@@ -228,21 +161,15 @@ impl GpuEligibility {
     pub(super) fn expr(
         prog: &crate::ExprProgram,
     ) -> Result<Vec<cogzilla_gpu::GpuInstr>, GpuEligibilityError> {
-        GpuRequirements {
-            expr: Some(prog),
-            ..GpuRequirements::default()
+        if let Self::Fallback(reason) = Self::expr_constants(prog) {
+            return Err(GpuEligibilityError::Numeric(reason));
         }
-        .check()
-        .and_then(|ok| {
-            ok.instrs.ok_or(GpuEligibilityError::ExprFallback(
-                GpuExprFallback::EmptyProgram,
-            ))
-        })
+        GpuBackend::compile_expr_to_gpu(prog).map_err(GpuEligibilityError::ExprFallback)
     }
 }
 
 /// An operation can be safe on a healthy device yet outside the WGSL domain.
-/// A decline is local to the request, including under PolicyOverride::Always.
+/// A decline is local to the request, including under `PolicyOverride::Always`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub(super) enum GpuEligibility {
