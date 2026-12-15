@@ -555,37 +555,43 @@ impl Parser<'_> {
         }
     }
 
-    fn negate_number(&self, n: &serde_json::Number) -> Value {
+    fn negate_number(&self, n: &serde_json::Number) -> Result<Value, CatalogError> {
         if let Some(i) = n.as_i64() {
-            if let Some(neg) = i.checked_neg() {
-                return self.int_value(neg);
-            }
-            return self.uint_value(i.unsigned_abs());
+            return Ok(match i.checked_neg() {
+                Some(neg) => self.int_value(neg),
+                None => self.uint_value(i.unsigned_abs()),
+            });
         }
         if let Some(u) = n.as_u64() {
-            if u <= i64::MAX as u64 {
-                return self.int_value(-(u as i64));
+            if u == i64::MIN.unsigned_abs() {
+                return Ok(self.int_value(i64::MIN));
             }
-            if u == (i64::MAX as u64) + 1 {
-                return self.int_value(i64::MIN);
-            }
-            return json!(-(u as f64));
+            return Err(CatalogError::InvalidCql2(format!(
+                "integer '-{u}' is out of range"
+            )));
         }
-        json!(-n.as_f64().unwrap_or(0.0))
+        Ok(json!(-n.as_f64().unwrap_or(0.0)))
     }
 
     fn unary(&mut self) -> Result<Value, CatalogError> {
         if self.eat("-") {
-            let inner = self.nested(Self::unary)?;
-            return Ok(match &inner {
+            let inner = self.nested(|parser| {
+                parser.skip_space();
+                if parser.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    parser.number(true)
+                } else {
+                    parser.unary()
+                }
+            })?;
+            return match &inner {
                 Value::Number(n) => self.negate_number(n),
-                _ => op("*", vec![self.int_value(-1), inner]),
-            });
+                _ => Ok(op("*", vec![self.int_value(-1), inner])),
+            };
         }
         if self.eat("+") {
             // A plus sign is only taken in front of a number.
             return if self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                self.number()
+                self.number(false)
             } else {
                 Err(self.unexpected())
             };
@@ -593,7 +599,7 @@ impl Parser<'_> {
         self.primary()
     }
 
-    fn number(&mut self) -> Result<Value, CatalogError> {
+    fn number(&mut self, negated: bool) -> Result<Value, CatalogError> {
         let bytes = self.rest().as_bytes();
         let digits = |from: usize| {
             bytes[from..]
@@ -627,6 +633,13 @@ impl Parser<'_> {
             if let Ok(v) = text.parse::<u64>() {
                 self.pos += end;
                 return Ok(self.uint_value(v));
+            }
+            // Preserve the reference converter's float fallback for large positive
+            // integers, but never round an overflowing negative integer literal.
+            if negated {
+                return Err(CatalogError::InvalidCql2(format!(
+                    "integer '-{text}' is out of range"
+                )));
             }
         }
         let value: f64 = text
@@ -667,7 +680,7 @@ impl Parser<'_> {
             return Err(self.unexpected());
         };
         if c.is_ascii_digit() {
-            return self.number();
+            return self.number(false);
         }
         if c == '\'' {
             return self.quoted('\'').map(Value::String);
