@@ -31,7 +31,7 @@ fn horizon_flat_simd_parity_svf_openness_shadows_and_exact_taps() {
     let mut saw_vert = false;
     let mut saw_generic = false;
     for d in 0..16 {
-        let az = (d as f32) * (TAU / 16.0);
+        let az = f64::from(d) * 22.5;
         let taps = build_ray_taps(az, 30.0, 30.0, 16, halo);
         match flatten_ray(&taps, pad, halo, 1.0, true).pattern {
             RayPattern::ExactOnly => saw_exact = true,
@@ -41,7 +41,7 @@ fn horizon_flat_simd_parity_svf_openness_shadows_and_exact_taps() {
         }
     }
     // Anisotropic diagonal with exact tap at halo boundary forces Generic.
-    let aniso_taps = build_ray_taps(22.5f32.to_radians(), 15.0, 30.0, 16, halo);
+    let aniso_taps = build_ray_taps(22.5, 15.0, 30.0, 16, halo);
     if flatten_ray(&aniso_taps, pad, halo, 1.0, false).pattern == RayPattern::Generic {
         saw_generic = true;
     }
@@ -468,4 +468,115 @@ fn horizon_simd_math_helpers_accuracy() {
     }
     // SAFETY: AVX2 and FMA are checked above on x86. Other targets select SIMD at compile time.
     unsafe { check_simd_math_helpers() };
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn diagonal_horizons_ignore_off_ray_nan_neighbors() {
+    for (azimuth_deg, x, y) in [(315., 0, 0), (45., 60, 0), (135., 60, 60), (225., 0, 60)] {
+        let mut dem = vec![0.0; 61 * 61];
+        dem[y * 61 + x] = 60.;
+        dem[y * 61 + x.clamp(1, 59)] = f32::NAN;
+        dem[y.clamp(1, 59) * 61 + x] = f32::NAN;
+        let eval = |data: &[f32], alg| eval_horizon_plane(data, 1, 1, 30, 1., 1., alg)[0];
+        let openness = |kind| DemAlgorithm::Openness {
+            kind,
+            radius: 30,
+            directions: 8,
+            z_factor: 1.,
+        };
+        let positive = eval(&dem, openness(OpennessKind::Positive));
+        let inverted: Vec<_> = dem.iter().map(|z| -z).collect();
+        let negative = eval(&inverted, openness(OpennessKind::Negative));
+        let svf = eval(
+            &dem,
+            DemAlgorithm::Svf {
+                radius: 30,
+                directions: 8,
+                z_factor: 1.,
+            },
+        );
+        let lit = eval(
+            &dem,
+            DemAlgorithm::Shadows {
+                azimuth_deg,
+                altitude_deg: 30.,
+                radius: 30,
+                z_factor: 1.,
+                penumbra_deg: 0.,
+            },
+        );
+        let rgba = eval_shaded_relief_horizon_plane(
+            &dem,
+            HorizonPlaneGrid {
+                w: 1,
+                h: 1,
+                halo: 30,
+                dx_m: 1.,
+                dy_m: 1.,
+            },
+            super::super::dem::ShadedReliefStyle {
+                ramp: cogzilla_raster::RescaleSpec::new(0., 1.),
+                lut_rgb: &[[128; 3]; 256],
+                custom: None,
+                alg: DemAlgorithm::ShadedRelief {
+                    azimuth_deg,
+                    altitude_deg: 30.,
+                    z_factor: 1.,
+                    blend_intensity: 1.,
+                    multidirectional: false,
+                    cast_shadows: true,
+                    ambient_svf: 0.,
+                    shadow_radius: 30,
+                    penumbra_deg: 0.,
+                },
+            },
+            false,
+        );
+        // One of eight horizons has slope 60 / (30 * sqrt(2)).
+        assert!(
+            (positive - 83.158_05).abs() < 2e-5
+                && (negative - 83.158_05).abs() < 2e-5
+                && (svf - 0.897938).abs() < 1e-6
+                && lit == 0.
+                && rgba == [[57, 57, 57, 255]],
+            "{azimuth_deg}: {positive} {negative} {svf} {lit} {rgba:?}"
+        );
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn compass_taps_stay_exact_at_long_range() {
+    for (octant, (x, y)) in [
+        (0, -1),
+        (1, -1),
+        (1, 0),
+        (1, 1),
+        (0, 1),
+        (-1, 1),
+        (-1, 0),
+        (-1, -1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let az = 45.0 * octant as f64;
+        for (i, tap) in build_ray_taps(az, 1.0, 1.0, 1024, 1024).iter().enumerate() {
+            let k = i as isize + 1;
+            assert!(
+                matches!(tap.kind, TapKind::Exact),
+                "{az} degrees at step {k}"
+            );
+            assert_eq!((tap.ix_off, tap.iy_off), (k * x, k * y));
+        }
+    }
+    // Unequal spacing makes alternate diagonal taps fractional.
+    let taps = build_ray_taps(-45.0, 2.0, 1.0, 1024, 1024);
+    assert_eq!(taps[1022].wx, 0.5);
+    assert!(matches!(taps[1023].kind, TapKind::Exact));
+    // A nearby representable azimuth must still interpolate.
+    let taps = build_ray_taps(f64::from(315.0_f32.next_up()), 1.0, 1.0, 1024, 1024);
+    assert!(matches!(taps[1023].kind, TapKind::Horiz));
+    assert!((taps[1023].wx - 0.001091).abs() < 1e-6);
 }
