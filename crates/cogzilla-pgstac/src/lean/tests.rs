@@ -543,3 +543,14 @@ fn remote_item_rejects_lone_file_and_vsimem_assets() {
         ));
     }
 }
+
+#[test]
+fn spatial_filter_applies_to_both_sides_of_or() {
+    assert_eq!(
+        spatial_filter(
+            "collection = 'a' OR collection = 'b'",
+            "st_geomfromgeojson($1::text)"
+        ),
+        "(collection = 'a' OR collection = 'b') AND st_intersects(geometry, st_geomfromgeojson($1::text))"
+    );
+}

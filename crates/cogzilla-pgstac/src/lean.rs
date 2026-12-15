@@ -96,6 +96,10 @@ pub(crate) enum Outcome {
     Aside(Aside),
 }
 
+fn spatial_filter(where_clause: &str, geometry: &str) -> String {
+    format!("({where_clause}) AND st_intersects(geometry, {geometry})")
+}
+
 /// Resolve a search's `(where_clause, orderby)` without writing to `pgstac.searches`.
 /// Uses the fields already populated on `search` when available, otherwise evaluates
 /// `search_query` inside a transaction with `pgstac.readonly = true`.
@@ -233,6 +237,10 @@ pub(crate) async fn reference_items_for_search(
         None => vec![None],
     };
 
+    let filter = spatial_filter(
+        &where_clause,
+        "st_setsrid(st_geomfromgeojson($1::text), 4326)",
+    );
     let fetch_size: i32 = if needs_geom { 64 } else { 256 };
     for chunk in bounds_iter {
         if exit_flag || remaining_limit <= 0 {
@@ -245,7 +253,7 @@ pub(crate) async fn reference_items_for_search(
                     "SELECT content_hydrate(i, $2::jsonb){geom_col} \
                      FROM items i \
                      WHERE datetime >= $3 AND datetime < $4 \
-                       AND ({where_clause} AND st_intersects(geometry, st_setsrid(st_geomfromgeojson($1::text), 4326))) \
+                       AND {filter} \
                      ORDER BY {orderby} LIMIT $5"
                 );
                 tx.bind(
@@ -258,7 +266,7 @@ pub(crate) async fn reference_items_for_search(
                 let sql = format!(
                     "SELECT content_hydrate(i, $2::jsonb){geom_col} \
                      FROM items i \
-                     WHERE ({where_clause} AND st_intersects(geometry, st_setsrid(st_geomfromgeojson($1::text), 4326))) \
+                     WHERE {filter} \
                      ORDER BY {orderby} LIMIT $3"
                 );
                 tx.bind(sql.as_str(), &[&geometry_text, &fields, &chunk_limit])
@@ -360,8 +368,8 @@ impl Plan {
                  FROM chunker($1::text) c ORDER BY 1 {direction}"
             )
         });
-        // The filter is put together as `geometrysearch` and `partition_queries` do,
-        // parenthesis for parenthesis. Without chunks the two times are not bounds, and are
+        let filter = spatial_filter(&where_clause, "st_geomfromgeojson($1::text)");
+        // Without chunks the two times are not bounds, and are
         // compared with each other only so that both statements take the same parameters.
         let bounds = if chunker.is_some() {
             "datetime >= $5 AND datetime < $6 AND "
@@ -377,7 +385,7 @@ impl Plan {
         let sql = format!(
             "SELECT id, collection, st_asbinary(geometry), CASE WHEN $7 THEN {HREFS} END, \
              tableoid::regclass::text, CASE WHEN $7 THEN {SELF_HREF_WHEN_RELATIVE} END \
-             FROM items WHERE {bounds}({where_clause} AND st_intersects(geometry, st_geomfromgeojson($1::text))) \
+             FROM items WHERE {bounds}{filter} \
              ORDER BY {orderby} LIMIT $2 OFFSET $4"
         );
         Ok(Self {

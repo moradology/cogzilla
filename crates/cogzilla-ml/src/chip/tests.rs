@@ -1269,3 +1269,58 @@ async fn failed_legacy_patch_cannot_publish_stale_pair() {
         Ok(ResumeState::Replacing)
     ));
 }
+
+#[tokio::test]
+async fn invalid_min_valid_preserves_existing_outputs() {
+    let tmp = TestTempDir::new("invalid-min-valid");
+    let dir = tmp.path();
+    let (store, patches, mut cfg) = replacement_fixture(dir);
+    run_chip_with_store(store.clone(), &patches[..1], &cfg)
+        .await
+        .unwrap();
+    let snapshot = || {
+        sorted_entry_names(dir)
+            .into_iter()
+            .map(|name| (std::fs::read(dir.join(&name)).unwrap(), name))
+            .collect::<Vec<_>>()
+    };
+    let before = snapshot();
+    for value in [-0.1, 1.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        cfg.min_valid = value;
+        assert!(matches!(
+            run_chip_with_store(store.clone(), &patches[1..2], &cfg).await,
+            Err(MlError::InvalidArgument(_))
+        ));
+        assert_eq!(snapshot(), before);
+        let mut output = Vec::new();
+        assert!(matches!(
+            run_pipe_with_store(store.clone(), &patches[..1], &cfg, &mut output).await,
+            Err(MlError::InvalidArgument(_))
+        ));
+        assert!(output.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn directory_resume_rebuilds_missing_secondary_modality() {
+    for format in [ChipFormat::SafeTensorsDir, ChipFormat::GeoTiffDir] {
+        let tmp = TestTempDir::new("resume-secondary");
+        let (store, patches, mut cfg) = replacement_fixture(tmp.path());
+        cfg.format = format;
+        let mut extra = cfg.recipe.modalities[0].clone();
+        extra.name = "extra".into();
+        cfg.recipe.modalities.push(extra);
+        run_chip_with_store(store.clone(), &patches[..2], &cfg)
+            .await
+            .unwrap();
+        let path = tmp.path().join(format!("p0.extra.{}", format.as_str()));
+        std::fs::remove_file(&path).unwrap();
+        cfg.resume = true;
+        let summary = run_chip_with_store(store, &patches[..2], &cfg)
+            .await
+            .unwrap();
+        assert_eq!(summary.patches_skipped_resume, 1);
+        assert_eq!(summary.patches_emitted, 1);
+        assert!(path.is_file());
+    }
+}

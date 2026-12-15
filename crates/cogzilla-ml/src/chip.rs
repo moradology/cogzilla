@@ -1214,6 +1214,11 @@ impl<S: CogBlockStore + ByteStore + Clone + 'static> ChipRuntime<S> {
         patches: &[ManifestPatch],
         cfg: &ChipConfig,
     ) -> Result<(Self, Vec<ManifestPatch>), MlError> {
+        if !(0.0..=1.0).contains(&cfg.min_valid) {
+            return Err(MlError::InvalidArgument(
+                "--min-valid must be between 0 and 1 inclusive".into(),
+            ));
+        }
         validate_modality_names(cfg.recipe.modalities.iter().map(|m| m.name.as_str()))?;
         reject_output_name_collisions(patches, &cfg.recipe)?;
         let ordered =
@@ -1316,6 +1321,25 @@ fn handle_patch_error(
     }
 }
 
+fn expected_patch_files(pid: &str, cfg: &ChipConfig) -> Vec<String> {
+    let mut names = vec![format!("{pid}.json")];
+    let mut modalities = cfg.recipe.modalities.iter();
+    let ext = if cfg.format == ChipFormat::WebDatasetTar {
+        "safetensors"
+    } else {
+        // Directory output omits the primary modality's name.
+        let ext = cfg.format.as_str();
+        names.push(format!("{pid}.{ext}"));
+        modalities.next();
+        ext
+    };
+    names.extend(modalities.map(|m| format!("{pid}.{}.{ext}", m.name)));
+    if cfg.recipe.labels.is_some() {
+        names.push(format!("{pid}.{LABEL_SUFFIX}.{ext}"));
+    }
+    names
+}
+
 /// Execute `cogzilla-ml chip` writing sharded WebDataset `.tar` archives or per-patch
 /// `.safetensors` / `.tif` files with atomic `--resume` checkpointing.
 pub async fn run_chip_with_store<S>(
@@ -1346,14 +1370,6 @@ where
     match cfg.format {
         ChipFormat::WebDatasetTar => {
             let shard_size = cfg.shard_size.max(1);
-            let modality_names: Vec<&str> = cfg
-                .recipe
-                .modalities
-                .iter()
-                .map(|m| m.name.as_str())
-                .collect();
-            let expect_label = cfg.recipe.labels.is_some();
-
             for (shard_idx, chunk) in ordered.chunks(shard_size).enumerate() {
                 let final_path = cfg.out_dir.join(format!("{prefix}{shard_idx:05}.tar"));
                 let incomplete_path = incomplete_shard_path(&final_path);
@@ -1402,15 +1418,7 @@ where
                     for patch in chunk {
                         let pid = patch.patch_id.as_str();
                         if recorded_emitted.contains(pid) {
-                            let mut expected_names = vec![format!("{pid}.json")];
-                            expected_names.extend(
-                                modality_names
-                                    .iter()
-                                    .map(|m| format!("{pid}.{m}.safetensors")),
-                            );
-                            if expect_label {
-                                expected_names.push(format!("{pid}.mask.safetensors"));
-                            }
+                            let expected_names = expected_patch_files(pid, cfg);
                             if expected_names
                                 .iter()
                                 .all(|name| existing_names.contains(name.as_str()))
@@ -1524,17 +1532,14 @@ where
             }
         }
         ChipFormat::SafeTensorsDir | ChipFormat::GeoTiffDir => {
-            let ext = match cfg.format {
-                ChipFormat::SafeTensorsDir => "safetensors",
-                ChipFormat::GeoTiffDir => "tif",
-                ChipFormat::WebDatasetTar => unreachable!(),
-            };
             let mut not_emitted = HashSet::new();
             let mut todo = Vec::new();
             for p in &ordered {
-                let data_path = cfg.out_dir.join(format!("{}.{ext}", p.patch_id));
-                let json_path = cfg.out_dir.join(format!("{}.json", p.patch_id));
-                if resume && data_path.exists() && json_path.exists() {
+                if resume
+                    && expected_patch_files(&p.patch_id, cfg)
+                        .iter()
+                        .all(|name| cfg.out_dir.join(name).is_file())
+                {
                     summary.patches_skipped_resume += 1;
                     continue;
                 }
@@ -1564,7 +1569,7 @@ where
                 }
             }
             if replacement.is_some() {
-                clean_directory(cfg, patches, ext, &not_emitted)?;
+                clean_directory(cfg, patches, cfg.format.as_str(), &not_emitted)?;
             }
         }
     }
