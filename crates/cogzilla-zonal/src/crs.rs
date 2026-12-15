@@ -160,14 +160,16 @@ pub fn lonlat_to_dataset_crs(
 // Polygon masks
 // ---------------------------------------------------------------------------------------------
 
+static WGS84: CrsModel = CrsModel::WGS84;
+
 /// A zone geometry in WGS84 `(lon, lat)` degrees ([`exactcover::PolygonMask`], reachable through
 /// `Deref`), plus the bounds of the incoming coordinates in their source CRS.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PolygonMask {
     inner: exactcover::PolygonMask,
     // Straight edges in projected coordinates need not be straight in WGS84.
-    // Keep the original vertices for grids in the input projection.
-    planar: Option<std::sync::Arc<(CrsModel, exactcover::PolygonMask)>>,
+    // Keep the original vertices so exactcover subdivides edges in source space.
+    source_geometry: Option<std::sync::Arc<(CrsModel, exactcover::PolygonMask)>>,
     /// `[min_lon, min_lat, max_lon, max_lat]` of the mask (zero for an empty mask).
     pub bbox: [f64; 4],
     /// Raw `[min_x, min_y, max_x, max_y]` of the incoming coordinates in their source system,
@@ -224,7 +226,7 @@ impl PolygonMask {
         (
             Self {
                 inner,
-                planar: None,
+                source_geometry: None,
                 bbox,
                 raw_bbox,
                 coord_crs_projected: false,
@@ -233,9 +235,11 @@ impl PolygonMask {
         )
     }
 
-    fn planar_in_crs(&self, dst_crs: &CrsModel) -> Option<&exactcover::PolygonMask> {
-        let (source, original) = self.planar.as_deref()?;
-        same_crs(source, dst_crs).then_some(original)
+    fn source(&self) -> (&CrsModel, &exactcover::PolygonMask) {
+        match self.source_geometry.as_deref() {
+            Some((crs, mask)) => (crs, mask),
+            None => (&WGS84, &self.inner),
+        }
     }
 
     /// The engine mask.
@@ -346,7 +350,13 @@ impl PolygonMask {
             return vec![false; n];
         };
         Grid::from_bbox(bbox, wu, hu, kind)
-            .and_then(|grid| self.inner.rasterize_all_touched(&grid))
+            .and_then(|grid| {
+                if let Some((src, mask)) = self.source_geometry.as_deref() {
+                    mask.rasterize_all_touched_with(&grid, transform_between(src, &WGS84))
+                } else {
+                    self.inner.rasterize_all_touched(&grid)
+                }
+            })
             .unwrap_or_else(|_| vec![false; n])
     }
 }
@@ -399,12 +409,12 @@ pub trait PolygonMaskCrsExt: Sized {
 fn finish_crs_mask(
     built: Result<(PolygonMask, [f64; 4]), ZonalError>,
     crs: Option<&CrsModel>,
-    planar: impl FnOnce() -> Result<exactcover::PolygonMask, ZonalError>,
+    source_geometry: impl FnOnce() -> Result<exactcover::PolygonMask, ZonalError>,
 ) -> Result<(PolygonMask, [f64; 4]), ZonalError> {
     let (mut mask, bbox) = built?;
-    if let Some(source) = crs.filter(|c| !c.is_geographic()) {
-        mask.coord_crs_projected = true;
-        mask.planar = Some(std::sync::Arc::new((source.clone(), planar()?)));
+    if let Some(source) = crs.filter(|c| !c.is_wgs84_degrees()) {
+        mask.coord_crs_projected = !source.is_geographic();
+        mask.source_geometry = Some(std::sync::Arc::new((source.clone(), source_geometry()?)));
     }
     Ok((mask, bbox))
 }
@@ -443,10 +453,11 @@ impl PolygonMaskCrsExt for PolygonMask {
     }
 
     fn bbox_in_crs(&self, dst_crs: &CrsModel) -> Option<[f64; 4]> {
-        if let Some(original) = self.planar_in_crs(dst_crs) {
-            return original.bbox();
+        let (src, mask) = self.source();
+        if same_crs(src, dst_crs) {
+            return mask.bbox();
         }
-        self.bbox_in_grid(|lon, lat| Some(dst_crs.from_lonlat_deg(lon, lat)))
+        mask.bbox_in_grid(transform_between(src, dst_crs))
     }
 
     fn rasterize_all_touched_in_crs(
@@ -456,9 +467,7 @@ impl PolygonMaskCrsExt for PolygonMask {
         bbox: [f64; 4],
         dst_crs: &CrsModel,
     ) -> Vec<bool> {
-        if dst_crs.is_wgs84_degrees() {
-            return self.rasterize_all_touched_bbox(w, h, bbox, true);
-        }
+        let (src, mask) = self.source();
         let n = w.saturating_mul(h);
         let kind = if dst_crs.is_geographic() {
             GridKind::Geographic
@@ -470,12 +479,11 @@ impl PolygonMaskCrsExt for PolygonMask {
         };
         Grid::from_bbox(bbox, wu, hu, kind)
             .and_then(|grid| {
-                if let Some(original) = self.planar_in_crs(dst_crs) {
-                    return original.rasterize_all_touched(&grid);
+                if same_crs(src, dst_crs) {
+                    mask.rasterize_all_touched(&grid)
+                } else {
+                    mask.rasterize_all_touched_with(&grid, transform_between(src, dst_crs))
                 }
-                self.inner.rasterize_all_touched_with(&grid, |lon, lat| {
-                    Some(dst_crs.from_lonlat_deg(lon, lat))
-                })
             })
             .unwrap_or_else(|_| vec![false; n])
     }
@@ -592,25 +600,14 @@ pub fn project_mask_to_grid(
     grid: &GridDesc<'_>,
     is_geo: bool,
 ) -> Result<ProjectedMask, ZonalError> {
+    let (src, mask) = pm.source();
     match grid.gcp_poly {
         None => {
             let ec = ec_grid(&grid.pixel_to_crs, grid.width, grid.height, is_geo)?;
-            let is_wgs84_geo = crs.is_wgs84_degrees();
-            if let Some(original) = pm.planar_in_crs(crs) {
-                Ok(original.project(&ec))
-            } else if is_geo && is_wgs84_geo {
-                Ok(pm.project(&ec))
+            if same_crs(src, crs) {
+                Ok(mask.project(&ec))
             } else {
-                Ok(pm.project_with(&ec, |lon, lat| {
-                    Some(lonlat_to_dataset_crs(
-                        crs,
-                        is_geo,
-                        is_wgs84_geo,
-                        0.0,
-                        lon,
-                        lat,
-                    ))
-                }))
+                Ok(mask.project_with(&ec, transform_between(src, crs)))
             }
         }
         Some(poly) => {
@@ -623,11 +620,9 @@ pub fn project_mask_to_grid(
                 f: 0.0,
             };
             let ec = ec_grid(&identity, grid.width, grid.height, false)?;
-            if let Some(original) = pm.planar_in_crs(crs) {
-                return Ok(original.project_with(&ec, |x, y| Some(poly.crs_to_pixel(x, y))));
-            }
-            Ok(pm.project_with(&ec, |lon, lat| {
-                let (sx, sy) = crs.from_lonlat_deg(lon, lat);
+            let to_grid = transform_between(src, crs);
+            Ok(mask.project_with(&ec, |x, y| {
+                let (sx, sy) = to_grid(x, y)?;
                 Some(poly.crs_to_pixel(sx, sy))
             }))
         }
@@ -1030,6 +1025,20 @@ fn same_crs(a: &CrsModel, b: &CrsModel) -> bool {
     std::ptr::eq(a, b) || a == b
 }
 
+fn transform_between<'a>(
+    src: &'a CrsModel,
+    dst: &'a CrsModel,
+) -> impl Fn(f64, f64) -> Option<(f64, f64)> + 'a {
+    let identity = same_crs(src, dst);
+    move |x, y| {
+        if identity {
+            return Some((x, y));
+        }
+        let (lon, lat) = src.to_lonlat_deg(x, y);
+        Some(dst.from_lonlat_deg(lon, lat))
+    }
+}
+
 fn burn_with<F>(
     target_crs: &CrsModel,
     target_affine: Affine2D,
@@ -1044,10 +1053,7 @@ where
 {
     let grid = ec_grid(&target_affine, width, height, target_crs.is_geographic())?;
     let (mode, max_bytes) = mode.engine()?;
-    let reproject = |x: f64, y: f64| {
-        let (lon, lat) = source_crs.to_lonlat_deg(x, y);
-        Some(target_crs.from_lonlat_deg(lon, lat))
-    };
+    let reproject = transform_between(source_crs, target_crs);
     let mut burner = exactcover::Burner::new(&grid, mode)?;
     if let Some(n) = max_bytes {
         burner = burner.max_bytes(n);
@@ -1148,24 +1154,18 @@ fn exact_grid_stats<T: exactcover::Sample>(
     };
     let core = opts.zonal_core();
     let bands: Vec<&[T]> = planes.iter().map(|&(_, _, data)| data).collect();
-    let stats = match grid_crs {
-        None => exactcover::zonal_stats(&grid, pm, &bands, &core, None)?,
-        Some(crs) => {
-            let to_grid = |lon: f64, lat: f64| Some(crs.from_lonlat_deg(lon, lat));
-            let to_lonlat = |x: f64, y: f64| crs.to_lonlat_deg(x, y);
-            // Keep the inverse mapping for ground areas even when vertices are already in grid CRS.
-            let identity = |x, y| Some((x, y));
-            let original = pm.planar_in_crs(crs);
-            let mapping = exactcover::CrsMapping {
-                lonlat_to_grid: if original.is_some() {
-                    &identity
-                } else {
-                    &to_grid
-                },
-                grid_to_lonlat: &to_lonlat,
-            };
-            exactcover::zonal_stats(&grid, original.unwrap_or(pm), &bands, &core, Some(mapping))?
-        }
+    let (src, mask) = pm.source();
+    let stats = if grid_crs.is_none() && pm.source_geometry.is_none() {
+        exactcover::zonal_stats(&grid, mask, &bands, &core, None)?
+    } else {
+        let crs = grid_crs.unwrap_or(&WGS84);
+        // The forward closure receives source coordinates, while ground areas
+        // always need the inverse mapping from the destination to WGS84.
+        let mapping = exactcover::CrsMapping {
+            lonlat_to_grid: &transform_between(src, crs),
+            grid_to_lonlat: &|x, y| crs.to_lonlat_deg(x, y),
+        };
+        exactcover::zonal_stats(&grid, mask, &bands, &core, Some(mapping))?
     };
     for (&(key, desc, _), s) in planes.iter().zip(stats) {
         out.insert(

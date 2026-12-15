@@ -389,15 +389,15 @@ fn planar_empty_and_cross_crs() {
     let mask = PolygonMask::from_zone_geometry_in_crs(&geometry, Some(&src))
         .unwrap()
         .0;
-    let wgs = exactcover::PolygonMask::from_geometry_with(&geometry, |x, y| {
-        Some(src.to_lonlat_deg(x, y))
-    })
-    .unwrap();
-    let convert = |x, y| Some(dst.from_lonlat_deg(x, y));
+    let original = exactcover::PolygonMask::from_geometry(&geometry).unwrap();
+    let convert = |x, y| {
+        let (lon, lat) = src.to_lonlat_deg(x, y);
+        Some(dst.from_lonlat_deg(lon, lat))
+    };
     let grid = Grid::from_bbox(bounds, 65, 63, GridKind::Planar).unwrap();
-    let expected = wgs.rasterize_all_touched_with(&grid, convert).unwrap();
+    let expected = original.rasterize_all_touched_with(&grid, convert).unwrap();
     assert!(expected.contains(&true) && expected.contains(&false));
-    assert_eq!(mask.bbox_in_crs(&dst), wgs.bbox_in_grid(convert));
+    assert_eq!(mask.bbox_in_crs(&dst), original.bbox_in_grid(convert));
     assert_eq!(
         mask.rasterize_all_touched_in_crs(65, 63, bounds, &dst),
         expected
@@ -487,4 +487,48 @@ fn planar_gcp_warps_source_edges() {
             .area_px(),
         oracle.area_px()
     );
+}
+
+#[test]
+fn mercator_triangle_curves_over_wgs84_cell() {
+    // At 5 degrees east the diagonal rises to ~57 degrees north in
+    // Mercator. Joining only its WGS84 endpoints puts it at 40 degrees.
+    let ring =
+        [(0., 0.), (10., 0.), (10., 80.), (0., 0.)].map(|(lon, lat)| web_mercator_xy(lon, lat));
+    let geojson = json!({"type":"Polygon","coordinates":[ring]});
+    let (mask, _) =
+        PolygonMask::from_geojson_in_crs(&geojson, Some(&CrsModel::WEB_MERCATOR)).unwrap();
+    let bounds = [4.9, 49.9, 5.1, 50.1];
+    let crs = CrsModel::WGS84;
+    let desc = GridDesc {
+        width: 1,
+        height: 1,
+        pixel_to_crs: Affine2D {
+            a: 0.2,
+            b: 0.,
+            c: 4.9,
+            d: 0.,
+            e: -0.2,
+            f: 50.1,
+        },
+        gcp_poly: None,
+    };
+    let projected = project_mask_to_grid(&mask, &crs, &desc, true).unwrap();
+    assert_eq!(projected.window().unwrap().width, 1);
+    assert_eq!(
+        mask.rasterize_all_touched_in_crs(1, 1, bounds, &crs),
+        [true]
+    );
+    let stats = compute_exact_grid_polygon_stats_in_crs(
+        &[("b", "", &[42.])],
+        bounds,
+        &crs,
+        1,
+        1,
+        &mask,
+        &StatsOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(stats["b"]["count"], 1.);
+    assert_eq!(stats["b"]["mean"], 42.);
 }

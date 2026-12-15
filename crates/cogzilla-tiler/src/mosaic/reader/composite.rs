@@ -1,4 +1,5 @@
 use super::*;
+use crate::stac::multi_asset::{eval_window_expr, push_checked_slots};
 
 /// Query & compositing configuration for [`MosaicReader`].
 #[derive(Debug, Clone)]
@@ -234,7 +235,17 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             bands: BandSelection::Indices(vec![1]),
             ..base_opts.clone()
         };
-        let futs = hrefs.iter().map(|uri| {
+        let mut slots = Vec::new();
+        if let BandSelection::Indices(indices) = &base_opts.bands {
+            if indices.is_empty() {
+                return Err(TilerError::BadRequest("empty mosaic band selection".into()));
+            }
+            push_checked_slots(&mut slots, indices, hrefs.len(), false, "band index")?;
+        } else {
+            slots.extend(0..hrefs.len());
+        }
+        let futs = slots.into_iter().map(|slot| {
+            let uri = &hrefs[slot];
             let ctx = Arc::clone(ctx);
             let opts = single_opts.clone();
             let uri = uri.as_ref();
@@ -327,7 +338,9 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             sort_by_datetime: self.query.sort_by_datetime,
             allow_coverage_pruning: used_coverage_pruning,
         };
-        let mut hrefs = if is_dateline_split {
+        // Let wrap-aware catalogs union hits by scene identity and sort while
+        // timestamps and priority are still available, before resolving URIs.
+        let mut hrefs = if is_dateline_split && !self.catalog.supports_wrapped_bbox() {
             let (w1, e2) = if e > 180.0 || w > e {
                 let e_wrapped = if e > 180.0 { e - 360.0 } else { e };
                 (w.clamp(-180.0, 180.0), e_wrapped.clamp(-180.0, 180.0))
@@ -344,7 +357,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             }
             out
         } else {
-            let cq = make_query([w.min(e), s_min, w.max(e), n_max]);
+            let cq = make_query([w, s_min, e, n_max]);
             self.catalog.lookup_scene_uris_3857(&cq).await?
         };
 
@@ -426,6 +439,17 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             _ => (opts.clone(), None),
         };
 
+        let halo = if post_exprs.is_some() {
+            opts.bands.halo_pixels()
+        } else {
+            0
+        };
+        let padded = (halo > 0)
+            .then(|| geobox.pad_pixels(halo as u32))
+            .transpose()?;
+        let scene_grid = padded.as_ref().unwrap_or(geobox);
+        let scene_pixels = scene_grid.width as usize * scene_grid.height as usize;
+
         let mut fold_step: Option<FoldStep<f32>> = None;
         let mut taken = 0usize;
         let mut scenes_evaluated = 0usize;
@@ -458,7 +482,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     let opts = scene_read_opts_ref.clone();
                     Some(async move {
                         let res = TilerContext::<S>::scope_bulk_export(Self::read_scene_planes(
-                            &ctx, hrefs, geobox, &opts,
+                            &ctx, hrefs, scene_grid, &opts,
                         ))
                         .await;
                         (hrefs, res)
@@ -475,7 +499,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         let Some(item) = tracker.observe_render(res, hrefs, tolerate)? else {
                             continue;
                         };
-                        let (mut flat_raw, raw_nb, mut st, mut scene_rule, source_nodata) = item;
+                        let (mut slab, raw_nb, mut st, mut scene_rule, source_nodata) = item;
+                        let mut flat_raw = slab.as_mut_slice();
                         let mut nb = raw_nb;
                         scenes_evaluated += 1;
                         // Each scene's values round as read (SceneRounding::of), the bands it reads
@@ -486,15 +511,22 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                                 .and_then(|kind| SceneRounding::of(whole, kind, opts.resample))
                         };
                         let expr_flat: Option<Vec<f32>> = if let Some(ref progs) = post_exprs {
-                            if flat_raw.len() != raw_nb * n_px {
-                                continue;
-                            }
-                            let src_slices: Vec<&[f32]> = (0..raw_nb)
-                                .map(|b| &flat_raw.as_slice()[b * n_px..(b + 1) * n_px])
-                                .collect();
+                            let src_slices: Vec<_> = flat_raw.chunks_exact(scene_pixels).collect();
                             let mut out_flat = Vec::with_capacity(progs.len() * n_px);
                             for prog in progs {
-                                out_flat.extend(eval_expr_on_planes(prog, &src_slices, n_px)?);
+                                out_flat.extend(eval_window_expr(prog, &src_slices, w, h, halo)?);
+                            }
+                            // Compact raw bands in place for validity and quality scoring.
+                            // Each destination row precedes its padded source row.
+                            if halo > 0 {
+                                let stride = scene_grid.width as usize;
+                                for b in 0..raw_nb {
+                                    for y in 0..h {
+                                        let start = b * scene_pixels + (y + halo) * stride + halo;
+                                        flat_raw.copy_within(start..start + w, b * n_px + y * w);
+                                    }
+                                }
+                                flat_raw = &mut flat_raw[..raw_nb * n_px];
                             }
                             // Leave expression outputs NaN wherever the scene had no valid input band
                             // (mirrors `pgstac_ops::warp_math::band_math`), so NaN-aware `where(...)`
@@ -503,7 +535,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             let score_round =
                                 plain_round(scene_rule).filter(|_| method.accepts_quality_expr());
                             let mut any_valid = vec![false; n_px];
-                            for plane in flat_raw.as_mut_slice().chunks_exact_mut(n_px) {
+                            for plane in flat_raw.chunks_exact_mut(n_px) {
                                 for (v, valid) in plane.iter_mut().zip(&mut any_valid) {
                                     *valid |= v.is_finite();
                                     if let Some(r) = score_round {
@@ -533,12 +565,11 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             plain_round(scene_rule).filter(|_| plain && expr_flat.is_none())
                         {
                             // A pass of its own vectorises; inside the fold's loop it cost about 3%.
-                            for v in flat_raw.as_mut_slice() {
+                            for v in flat_raw.iter_mut() {
                                 *v = r.apply_to(*v);
                             }
                         }
-                        let flat_slice: &[f32] =
-                            expr_flat.as_deref().unwrap_or(flat_raw.as_slice());
+                        let flat_slice: &[f32] = expr_flat.as_deref().unwrap_or(flat_raw);
                         let (nb, flat_slice) =
                             if method == Selection::Count && flat_slice.len() >= n_px {
                                 (1, &flat_slice[..n_px])
@@ -617,7 +648,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         } else if expr_flat.is_some() && method.accepts_quality_expr() {
                             open.push_scene_with_score_planes(
                                 flat_slice.iter().copied(),
-                                flat_raw.as_slice(),
+                                flat_raw,
                                 scene_rule,
                                 integer,
                             )

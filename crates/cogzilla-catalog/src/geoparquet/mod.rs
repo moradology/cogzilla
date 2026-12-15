@@ -461,6 +461,10 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<S: ByteStore> SceneCatalog for GeoparquetCatalog<S> {
+    fn supports_wrapped_bbox(&self) -> bool {
+        true
+    }
+
     fn query_bbox_3857(&self, _min_x: f64, _min_y: f64, _max_x: f64, _max_y: f64) -> Vec<String> {
         Vec::new()
     }

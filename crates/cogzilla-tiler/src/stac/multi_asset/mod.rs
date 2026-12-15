@@ -190,13 +190,7 @@ async fn sample_slot_plane_mode_inner<S: CogBlockStore, Z: cogzilla_io::ByteStor
     }
 }
 
-/// Evaluate an [`ExprProgram`] over planar `f32` slot planes, respecting `Op::Where` NaN-propagation.
-pub fn eval_expr_on_planes(
-    prog: &ExprProgram,
-    planes: &[&[f32]],
-    n: usize,
-) -> Result<Vec<f32>, TilerError> {
-    let max_b = planes.len();
+fn validate_expr_bands(prog: &ExprProgram, max_b: usize) -> Result<(), TilerError> {
     for &b in &prog.used_bands {
         if (b as usize) == 0 || (b as usize) > max_b {
             return Err(TilerError::BadRequest(format!(
@@ -204,6 +198,16 @@ pub fn eval_expr_on_planes(
             )));
         }
     }
+    Ok(())
+}
+
+/// Evaluate an [`ExprProgram`] over planar `f32` slot planes, respecting `Op::Where` NaN-propagation.
+pub fn eval_expr_on_planes(
+    prog: &ExprProgram,
+    planes: &[&[f32]],
+    n: usize,
+) -> Result<Vec<f32>, TilerError> {
+    validate_expr_bands(prog, planes.len())?;
     let allow_nan = prog.contains_where();
     let mut out = vec![f32::NAN; n];
     let mut b_vals = vec![0.0_f32; prog.used_bands.len()];
@@ -231,7 +235,57 @@ pub fn eval_expr_on_planes(
     Ok(out)
 }
 
-fn push_checked_slots(
+/// Evaluate one expression on a stack padded for the largest halo in the request.
+/// The spatial VM consumes exactly its own halo and returns the unpadded window.
+pub(crate) fn eval_window_expr(
+    prog: &ExprProgram,
+    full_slots: &[&[f32]],
+    dst_w: usize,
+    dst_h: usize,
+    halo: usize,
+) -> Result<Vec<f32>, TilerError> {
+    let w = dst_w + 2 * halo;
+    let n = w * (dst_h + 2 * halo);
+    let hp = prog.halo_pixels();
+    let plane = if hp > 0 {
+        validate_expr_bands(prog, full_slots.len())?;
+        let (fw, fh) = (dst_w + 2 * hp, dst_h + 2 * hp);
+        let cropped_inputs: Vec<Vec<f32>> = if hp < halo {
+            let margin = halo - hp;
+            prog.used_bands
+                .iter()
+                .map(|&b1| crop_2d_f32(full_slots[(b1 - 1) as usize], w, margin, fw, fh))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let input_slices: Vec<&[f32]> = if hp < halo {
+            cropped_inputs.iter().map(Vec::as_slice).collect()
+        } else {
+            prog.used_bands
+                .iter()
+                .map(|&b1| full_slots[(b1 - 1) as usize])
+                .collect()
+        };
+        let mut cropped = vec![f32::NAN; dst_w * dst_h];
+        block_in_place_if_multithread(n >= 65_536, || {
+            prog.eval_plane_with_halo(&input_slices, fw, fh, &mut cropped);
+        });
+        cropped
+    } else {
+        let p = block_in_place_if_multithread(n >= 65_536, || {
+            eval_expr_on_planes(prog, full_slots, n)
+        })?;
+        if halo > 0 {
+            crop_2d_f32(&p, w, halo, dst_w, dst_h)
+        } else {
+            p
+        }
+    };
+    Ok(plane)
+}
+
+pub(crate) fn push_checked_slots(
     out: &mut Vec<usize>,
     bands: &[u16],
     max_assets: usize,
@@ -438,43 +492,9 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: cogzilla_io::ByteStor
             .transpose()?;
         let mut out_p = Vec::with_capacity(exprs.len());
         let mut metas = Vec::with_capacity(exprs.len());
+        let full_slices: Vec<&[f32]> = full_slots.iter().map(Vec::as_slice).collect();
         for (ei, prog) in exprs.iter().enumerate() {
-            let hp = prog.halo_pixels();
-            let mut plane = if hp > 0 {
-                let (fw, fh) = (dst_w + 2 * hp, dst_h + 2 * hp);
-                let cropped_inputs: Vec<Vec<f32>> = if hp < halo {
-                    let margin = halo - hp;
-                    prog.used_bands
-                        .iter()
-                        .map(|&b1| crop_2d_f32(&full_slots[(b1 - 1) as usize], w, margin, fw, fh))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let input_slices: Vec<&[f32]> = if hp < halo {
-                    cropped_inputs.iter().map(Vec::as_slice).collect()
-                } else {
-                    prog.used_bands
-                        .iter()
-                        .map(|&b1| full_slots[(b1 - 1) as usize].as_slice())
-                        .collect()
-                };
-                let mut cropped = vec![f32::NAN; dst_w * dst_h];
-                block_in_place_if_multithread(n >= 65_536, || {
-                    prog.eval_plane_with_halo(&input_slices, fw, fh, &mut cropped);
-                });
-                cropped
-            } else {
-                let full_slices: Vec<&[f32]> = full_slots.iter().map(Vec::as_slice).collect();
-                let p = block_in_place_if_multithread(n >= 65_536, || {
-                    eval_expr_on_planes(prog, &full_slices, n)
-                })?;
-                if halo > 0 {
-                    crop_2d_f32(&p, w, halo, dst_w, dst_h)
-                } else {
-                    p
-                }
-            };
+            let mut plane = eval_window_expr(prog, &full_slices, dst_w, dst_h, halo)?;
             if let Some(ref mask_band) = mask_style
                 && (prog.used_bands.is_empty() || prog.contains_where())
             {
