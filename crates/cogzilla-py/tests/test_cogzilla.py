@@ -63,6 +63,53 @@ def _make_minimal_geotiff_bytes(width: int = 16, height: int = 16, fill: int = 4
     return bytes(buf)
 
 
+def test_reader_properties_and_default_grid():
+    ds = cogzilla.open_cog(_make_minimal_geotiff_bytes(16, 8))
+    arr = ds.read()
+    assert ds.crs == arr.crs == "EPSG:4326"
+    assert ds.bounds == tuple(ds.info()["bounds_wgs84"]) == (0, 0, 16, 8)
+    assert ds.band_names == arr.band_names == ["b1"]
+    assert ds.geobox == arr.geobox
+    assert arr.shape == (1, 8, 16)
+    assert np.all(arr.data == 42)
+    assert ds.render() == ds.render(ds.geobox, "png")
+
+    small = ds.read(None, bidx=1, max_size=6)
+    assert small.shape == (1, 3, 6)
+    assert small.geobox.bounds == ds.bounds
+    assert ds.render(geobox=None, max_size=6) == ds.render(small.geobox)
+    assert ds.read(ds.geobox, [1], max_size=2).shape == arr.shape
+    assert ds.render(ds.geobox, max_size=2) == ds.render()
+
+
+def test_default_preview_cap():
+    raw = bytearray(_make_minimal_geotiff_bytes(2048, 16))
+    # Keep the full image within WGS84 bounds at 1/16 degree per pixel.
+    struct.pack_into("<2d", raw, 176, 1 / 16, 1 / 16)
+    ds = cogzilla.open_cog(raw)
+    assert ds.geobox.shape == (16, 2048)
+    assert ds.read().shape == (1, 8, 1024)
+    assert struct.unpack_from(">II", ds.render(), 16) == (1024, 8)
+
+
+def test_reader_zonal_stats_with_context():
+    ctx = cogzilla.Context(cache_mb=16)
+    ds = cogzilla.open_cog(_make_minimal_geotiff_bytes(), ctx=ctx)
+    zones = {
+        "type": "Polygon",
+        "coordinates": [[[1, 1], [5, 1], [5, 5], [1, 5], [1, 1]]],
+    }
+    opts = dict(stats=["mean"], bidx=1, resampling="nearest")
+    expected = cogzilla.zonal_stats(ds, zones, ctx=ctx, **opts).to_dicts()
+    assert expected[0]["mean"] == pytest.approx(42)
+    assert cogzilla.zonal_stats(ds, zones, ctx=None, **opts).to_dicts() == expected
+    assert ds.zonal_stats(zones, **opts).to_dicts() == expected
+    override = cogzilla.Context(cache_mb=8)
+    assert ds.zonal_stats(zones, ctx=override, **opts).to_dicts() == expected
+    with pytest.raises(ValueError, match="bidx"):
+        ds.zonal_stats(zones, bands=[1], **opts)
+
+
 def test_geobox_and_tms():
     gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 10.0, 10.0], crs="EPSG:4326", width=10, height=10)
     assert gbox.shape == (10, 10)
@@ -440,6 +487,18 @@ def test_uniform_dataset_reader_api_point_statistics_render_and_pairs(tmp_path):
     )
     cat = cogzilla.open_catalog(str(cat_path), ctx=ctx)
     mosaic = cogzilla.MosaicReader(cat, assets=["data"], ctx=ctx)
+    via_catalog = cat.mosaic(assets=["data"], scan_limit=1)
+    assert isinstance(via_catalog, cogzilla.MosaicReader)
+    assert via_catalog.info() == mosaic.info()
+    assert via_catalog.crs is None
+    assert via_catalog.geobox.shape == (1024, 1024)
+    assert stac.band_names == ["data"]
+    for reader in (stac, via_catalog):
+        assert reader.bounds == pytest.approx((0, 0, 16, 16))
+        assert reader.read(max_size=8).shape == (1, 8, 8)
+        assert reader.render(max_size=8).startswith(b"\x89PNG")
+    with pytest.raises(ValueError, match="scan_limit"):
+        cat.mosaic(scan_limit=1, max_scenes=1)
 
     gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 16.0, 16.0], crs="EPSG:4326", width=8, height=8)
     for reader in (cog, stac, mosaic):
@@ -514,6 +573,10 @@ def test_open_zarr_sel_point_statistics_render(tmp_path):
     ds = cogzilla.open_zarr(str(zroot), variable="temp", sel=["time=2"])
     assert isinstance(ds, cogzilla.DatasetReader)
     assert isinstance(ds, cogzilla.ZarrReader)
+    assert ds.band_names == ["temp"]
+    assert ds.crs == "EPSG:4326"
+    assert ds.geobox == ds.read().geobox
+    assert ds.read(max_size=2).shape == (1, 2, 2)
     assert ds.point(2.0, 2.0)["values"][0] == pytest.approx(30.0, abs=1e-4)
     assert ds.statistics()["b1"]["mean"] == pytest.approx(30.0, abs=1e-4)
     gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 4.0, 4.0], crs="EPSG:4326", width=4, height=4)

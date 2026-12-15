@@ -11,6 +11,42 @@ fn make_geotiff(width: u32, height: u32, fill: u8) -> Vec<u8> {
 }
 
 #[test]
+fn zonal_stats_uses_reader_runtime_unless_overridden() {
+    Python::initialize();
+    Python::attach(|py| {
+        let context = || PyContext {
+            inner: crate::context::ContextInner::new(8, None, 0, false).unwrap(),
+        };
+        let inherited = context();
+        let other = context();
+        let bytes = PyBytes::new(py, &make_geotiff(8, 8, 42));
+        let ds = open_cog(py, bytes.as_any(), Some(&inherited)).unwrap();
+        let zones = r#"{"type":"Polygon","coordinates":[[[1,1],[4,1],[4,4],[1,4],[1,1]]]}"#;
+        let free = pyo3::wrap_pyfunction!(zonal_stats, py).unwrap();
+
+        // Only the runtime selected for the call will refresh its simulated stale PID.
+        inherited.inner.simulate_fork_pid();
+        free.call1((ds.bind(py), zones)).unwrap();
+        assert_eq!(inherited.inner.runtime.owner_pid(), std::process::id());
+
+        inherited.inner.simulate_fork_pid();
+        other.inner.simulate_fork_pid();
+        let kwargs = pyo3::types::PyDict::new(py);
+        kwargs
+            .set_item("ctx", Py::new(py, other.clone()).unwrap())
+            .unwrap();
+        ds.bind(py)
+            .call_method("zonal_stats", (zones,), Some(&kwargs))
+            .unwrap();
+        assert_eq!(other.inner.runtime.owner_pid(), std::process::id());
+        assert_ne!(inherited.inner.runtime.owner_pid(), std::process::id());
+
+        ds.bind(py).call_method1("zonal_stats", (zones,)).unwrap();
+        assert_eq!(inherited.inner.runtime.owner_pid(), std::process::id());
+    });
+}
+
+#[test]
 fn zonal_stats_honours_exact_and_resample() {
     Python::initialize();
     let raw_tif = make_geotiff(16, 16, 50);
