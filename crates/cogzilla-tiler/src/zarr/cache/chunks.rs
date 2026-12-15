@@ -54,7 +54,7 @@ pub(crate) enum RangeClaim<'a> {
 #[derive(Clone)]
 pub(super) struct CachedChunk {
     bytes: Bytes,
-    /// Strong `ETag` the bytes were served with.
+    /// Origin metadata. Only strong ETags can revalidate cached bytes.
     validator: Option<RemoteValidator>,
     /// Data generation that last confirmed the bytes against the origin.
     generation: u64,
@@ -161,19 +161,22 @@ impl ZarrRemoteChunkCache {
         key: &str,
         generation: u64,
         read: F,
-    ) -> Result<Option<Vec<u8>>, ZarrError>
+    ) -> Result<Option<(Vec<u8>, Option<RemoteValidator>)>, ZarrError>
     where
         F: FnOnce(Option<RemoteValidator>) -> Fut,
         Fut: std::future::Future<Output = Result<Option<ConditionalBytes>, ZarrError>>,
     {
         let refresh = |stale: Option<CachedChunk>| async move {
-            let known = stale.as_ref().and_then(|c| c.validator.clone());
+            let known = stale
+                .as_ref()
+                .and_then(|c| c.validator.clone())
+                .filter(|v| v.strong_etag().is_some());
             match (read(known).await?, stale) {
                 (None, _) => Ok(None),
                 (Some(ConditionalBytes::Modified { bytes, validator }), _) => {
                     Ok(Some(CachedChunk {
                         bytes,
-                        validator: validator.filter(|v| v.strong_etag().is_some()),
+                        validator,
                         generation,
                     }))
                 }
@@ -194,7 +197,7 @@ impl ZarrRemoteChunkCache {
                 refresh,
             )
             .await
-            .map(|o| o.map(|c| c.bytes.to_vec()))
+            .map(|o| o.map(|c| (c.bytes.to_vec(), c.validator)))
     }
 
     pub async fn get_or_fetch_size<F, Fut>(

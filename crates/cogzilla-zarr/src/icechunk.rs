@@ -11,7 +11,9 @@ use std::sync::Arc;
 use zarr_virtual as zv;
 
 use crate::hierarchy::{GroupMeta, ZarrHierarchy, ZarrNode};
-use crate::virtual_bridge::{Bridged, ObjectListing, ZvBacking, virtual_config};
+use crate::virtual_bridge::{
+    Bridged, ManifestReader, ObjectListing, ReadPath, ZvBacking, virtual_config,
+};
 use crate::{ArrayMeta, ZarrError, ZarrStore};
 
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -229,10 +231,11 @@ impl IcechunkStore {
             inner.snapshot_id(),
             Self::config_yaml_fingerprint(config_yaml)
         );
+        let inner = Arc::new(inner);
         Ok(Arc::new(Bridged::new(
-            Arc::new(inner),
-            Arc::clone(&backing),
+            Arc::clone(&inner),
             backing,
+            ReadPath::Manifest(ManifestReader(inner)),
             Some(hierarchy),
             Some(scope),
             config,

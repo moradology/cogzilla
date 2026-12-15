@@ -151,15 +151,21 @@ fn retry_policy_from_lookup_unifies_primary_fallback_cap_and_invalid() {
         RetryPolicy::from_lookup_with_fallback(&|_| None, Some("AWS_MAX_ATTEMPTS"), 3).max_retries,
         3
     );
-    assert_eq!(
-        RetryPolicy::from_lookup_with_fallback(
-            &|k| (k == "AWS_MAX_ATTEMPTS").then(|| " 5 ".into()),
+    for (attempts, retries) in [
+        ("1", 0),
+        ("3", 2),
+        (" 5 ", 4),
+        ("0", 3),
+        ("bad", 3),
+        ("99", MAX_RETRIES_CAP),
+    ] {
+        let policy = RetryPolicy::from_lookup_with_fallback(
+            &|k| (k == "AWS_MAX_ATTEMPTS").then(|| attempts.into()),
             Some("AWS_MAX_ATTEMPTS"),
-            3
-        )
-        .max_retries,
-        5
-    );
+            3,
+        );
+        assert_eq!(policy.max_retries, retries, "AWS_MAX_ATTEMPTS={attempts}");
+    }
     assert_eq!(
         RetryPolicy::from_lookup_with_fallback(
             &|k| match k {
@@ -540,12 +546,12 @@ fn status_classification_and_backoff_duration_bounds() {
     assert!(err.to_string().contains("2.50s"));
     assert!(err.to_string().contains("https://example.com/a.tif"));
 
-    // RetryPolicy edge cases: whitespace primary falls back, "0" disables, default clamped
+    // RetryPolicy edge cases: whitespace primary falls back, one total attempt disables retries, default clamped
     assert_eq!(
         RetryPolicy::from_lookup_with_fallback(
             &|k| match k {
                 super::GDAL_HTTP_MAX_RETRY_ENV => Some("   ".into()),
-                "AWS_MAX_ATTEMPTS" => Some("0".into()),
+                "AWS_MAX_ATTEMPTS" => Some("1".into()),
                 _ => None,
             },
             Some("AWS_MAX_ATTEMPTS"),

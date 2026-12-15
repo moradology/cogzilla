@@ -1268,6 +1268,14 @@ fn fs_meta_validator(m: &std::fs::Metadata) -> String {
     cogzilla_rt::LocalFileIdentity::from_metadata(m).to_zarr_validator()
 }
 
+fn verify_fs_revision(file: &std::fs::File, key: &str, expected: &str) -> Result<(), ZarrError> {
+    let after = file.metadata().map_err(|e| fs_io_err(key, e))?;
+    if fs_meta_validator(&after) != expected {
+        return Err(ZarrError::SourceChanged { key: key.into() });
+    }
+    Ok(())
+}
+
 fn fs_io_err(key: &str, e: std::io::Error) -> ZarrError {
     ZarrError::Io {
         key: key.to_string(),
@@ -1398,11 +1406,8 @@ impl FsStore {
                     None
                 };
                 let buf = read_fs_exact_at(&mut f, &norm, start, len)?;
-                if let Some(ref exp) = expected
-                    && let Ok(post_meta) = f.metadata()
-                    && fs_meta_validator(&post_meta) != *exp
-                {
-                    return Err(ZarrError::SourceChanged { key: norm });
+                if let Some(stamp) = &val {
+                    verify_fs_revision(&f, &norm, stamp)?;
                 }
                 Ok(Some((buf, val)))
             })
@@ -1421,6 +1426,28 @@ impl ZarrStore for FsStore {
                     return Ok(None);
                 };
                 read_fs_whole_capped(f, &norm, MAX_DECODED_CHUNK_BYTES).map(Some)
+            })
+            .await
+        })
+    }
+
+    fn get_with_validator<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<crate::store::RangeWithValidator>, ZarrError>> {
+        let resolved = self.resolve_key(key);
+        Box::pin(async move {
+            let (norm, path) = resolved?;
+            run_fs_blocking(norm.clone(), move || {
+                let Some(mut f) = open_fs_optional(&path, &norm)? else {
+                    return Ok(None);
+                };
+                let meta = f.metadata().map_err(|e| fs_io_err(&norm, e))?;
+                let stamp = fs_meta_validator(&meta);
+                let len = validate_fs_len(&norm, meta.len(), MAX_DECODED_CHUNK_BYTES)?;
+                let bytes = read_fs_exact_at(&mut f, &norm, 0, len)?;
+                verify_fs_revision(&f, &norm, &stamp)?;
+                Ok(Some((bytes, Some(stamp))))
             })
             .await
         })
@@ -1474,6 +1501,7 @@ impl ZarrStore for FsStore {
                 let n = suffix_bytes.min(total_size);
                 let len = validate_fs_len(&norm, n, MAX_DECODED_CHUNK_BYTES)?;
                 let buf = read_fs_exact_at(&mut f, &norm, total_size - n, len)?;
+                verify_fs_revision(&f, &norm, &val)?;
                 Ok(Some((buf, total_size, Some(val))))
             })
             .await
@@ -1589,6 +1617,50 @@ impl ZarrStore for FsStore {
                 out.dedup();
                 out.truncate(capped);
                 Ok(Some(out))
+            })
+            .await
+        })
+    }
+
+    fn get_external_with_validator<'a>(
+        &'a self,
+        uri: &'a str,
+        request: crate::store::ExternalRead,
+    ) -> BoxFuture<'a, Result<Option<crate::store::ExternalResponse>, ZarrError>> {
+        use crate::store::{ExternalRead, ExternalResponse};
+        Box::pin(async move {
+            let path = self.resolve_external_path(uri)?;
+            let key = uri.to_string();
+            run_fs_blocking(key.clone(), move || {
+                let mut file = std::fs::File::open(path).map_err(|e| fs_io_err(&key, e))?;
+                let meta = file.metadata().map_err(|e| fs_io_err(&key, e))?;
+                let total = meta.len();
+                let (start, len) = match request {
+                    ExternalRead::Whole { max_bytes } => {
+                        (0, validate_fs_len(&key, total, max_bytes)?)
+                    }
+                    ExternalRead::Range { offset, len } => {
+                        let end = crate::store::checked_range_end(&key, offset, len)?;
+                        (offset, validate_fs_range_bounds(&key, offset, end)?)
+                    }
+                    ExternalRead::Suffix(n) => (
+                        total.saturating_sub(n),
+                        validate_fs_len(&key, n.min(total), MAX_DECODED_CHUNK_BYTES)?,
+                    ),
+                };
+                let bytes = read_fs_exact_at(&mut file, &key, start, len)?;
+                let stamp = fs_meta_validator(&meta);
+                verify_fs_revision(&file, &key, &stamp)?;
+                Ok(Some(ExternalResponse {
+                    bytes,
+                    total_size: Some(total),
+                    validator: Some(stamp),
+                    last_modified_secs: meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs()),
+                }))
             })
             .await
         })

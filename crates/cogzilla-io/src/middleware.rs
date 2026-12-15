@@ -39,7 +39,7 @@ pub use allowlist::AllowlistStore;
 pub use cache::CachedStore;
 pub use coalesce::{CoalesceConfig, CoalescedStore};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub use disk_cache::DiskCachedStore;
+pub use disk_cache::{DiskCachedStore, FreshnessPolicy, Revision};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use limiter::LimitedStore;
 
@@ -99,6 +99,16 @@ pub trait ByteStoreExt: ByteStore + Sized {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     fn with_disk_cache(self, cache: Arc<DiskBlockCache>) -> DiskCachedStore<Self> {
         DiskCachedStore::new(self, cache)
+    }
+
+    /// Add a persistent range cache with an explicit freshness contract.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    fn with_disk_cache_policy(
+        self,
+        cache: Arc<DiskBlockCache>,
+        policy: FreshnessPolicy,
+    ) -> DiskCachedStore<Self> {
+        DiskCachedStore::with_policy(self, cache, policy)
     }
 }
 

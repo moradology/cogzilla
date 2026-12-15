@@ -311,6 +311,8 @@ pub enum IcechunkTestChunk {
     Native(Vec<u32>, [u8; 12], u64, u64),
     /// Virtual chunk reference pointing at an external URI + byte range.
     Virtual(Vec<u32>, String, u64, u64),
+    /// External reference carrying an Icechunk checksum_etag.
+    VirtualEtag(Vec<u32>, String, u64, u64, String),
 }
 
 /// Manifest reference entry for [`IcechunkArraySpec`]: `(manifest_id, chunk_index_ranges)`.
@@ -417,18 +419,20 @@ pub fn build_icechunk_manifest(
                             ],
                         )
                     }
-                    IcechunkTestChunk::Virtual(idx, loc, off, len) => {
+                    IcechunkTestChunk::Virtual(idx, loc, off, len)
+                    | IcechunkTestChunk::VirtualEtag(idx, loc, off, len, _) => {
                         let ip = fb.push_u32_vec(idx);
                         let lp = fb.push_str(loc);
-                        fb.push_table(
-                            6,
-                            &[
-                                (0, FbField::Offset(ip)),
-                                (2, FbField::U64(*off)),
-                                (3, FbField::U64(*len)),
-                                (5, FbField::Offset(lp)),
-                            ],
-                        )
+                        let mut fields = vec![
+                            (0, FbField::Offset(ip)),
+                            (2, FbField::U64(*off)),
+                            (3, FbField::U64(*len)),
+                            (5, FbField::Offset(lp)),
+                        ];
+                        if let IcechunkTestChunk::VirtualEtag(_, _, _, _, etag) = ch {
+                            fields.push((6, FbField::Offset(fb.push_str(etag))));
+                        }
+                        fb.push_table(7, &fields)
                     }
                 })
                 .collect();

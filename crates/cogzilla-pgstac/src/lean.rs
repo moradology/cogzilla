@@ -10,6 +10,7 @@
 //! It is never the only path: whatever it cannot answer, `geojsonsearch` answers.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
@@ -48,11 +49,27 @@ const SELF_HREF_WHEN_RELATIVE: &str = "CASE WHEN EXISTS ( \
 /// One of pgSTAC's time chunks: start, end, and whether any partition had a row in it.
 type Chunk = (Bound, Bound, bool);
 
-/// What a search compiles to. The compiled SQL is cached with the plan; the time chunks
-/// are not, because a partition created after the plan was made must be walked too.
+/// The inputs to chunker and its SQL ordering, independent of tile geometry.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct PartitionCacheKey {
+    where_clause: String,
+    descending: bool,
+}
+
+/// A point-in-time list in SQL walk order. Zero rows is distinct from an
+/// unbounded (non-time-ordered) search.
+pub(super) struct PartitionTopology(Vec<Chunk>);
+
+impl PartitionTopology {
+    fn opens_empty(&self) -> bool {
+        self.0.first().is_some_and(|c| !c.2)
+    }
+}
+
+/// Long-lived SQL only. A walk borrows a separately discovered topology.
 pub(crate) struct Plan {
     sql: String,
-    /// The query listing pgSTAC's chunks in walk order, run once per walk with
+    /// The query listing pgSTAC's chunks in walk order, parameterized by
     /// `where_clause`. `None` when the search does not sort by time: one query, no bounds.
     chunker: Option<String>,
     where_clause: String,
@@ -117,7 +134,7 @@ pub(crate) async fn resolve_where_orderby(
 
 /// Limits under which both lookups return no items without asking the database. `Walk`
 /// keeps a row before it compares its counter, which starts at one, against the limits.
-fn selects_nothing(limits: &SearchLimits) -> bool {
+pub(super) fn selects_nothing(limits: &SearchLimits) -> bool {
     limits.items_limit <= 0 || limits.scan_limit <= 0
 }
 
@@ -302,6 +319,23 @@ pub(crate) async fn reference_items_for_search(
 }
 
 impl Plan {
+    pub(super) async fn cached(
+        client: &mut tokio_postgres::Client,
+        search: &SearchRecord,
+        caches: Option<&crate::CacheSet>,
+    ) -> Result<Arc<Self>, PgStacError> {
+        let Some(caches) = caches else {
+            return Self::build(client, search).await.map(Arc::new);
+        };
+        let key = crate::PlanCacheKey(Box::new(search.into()));
+        if let Some(plan) = caches.plans.get(&key) {
+            return Ok(plan);
+        }
+        let plan = Arc::new(Self::build(client, search).await?);
+        caches.plans.put(key, plan.clone());
+        Ok(plan)
+    }
+
     /// Compile `search` with pgSTAC's own functions, without writing to `pgstac.searches`.
     pub(crate) async fn build(
         client: &mut tokio_postgres::Client,
@@ -354,37 +388,50 @@ impl Plan {
         })
     }
 
-    /// pgSTAC's chunks as of now, in walk order; `None` when the search does not sort by
-    /// time. Asked afresh on every walk, so a newly created partition is walked at once.
-    pub(crate) async fn chunks(
+    pub(super) async fn partitions(
         &self,
         client: &tokio_postgres::Client,
-    ) -> Result<Option<Vec<Chunk>>, PgStacError> {
+        caches: Option<&crate::CacheSet>,
+    ) -> Result<Option<Arc<PartitionTopology>>, PgStacError> {
         let Some(chunker) = &self.chunker else {
             return Ok(None);
         };
-        let shape = |e: tokio_postgres::Error| PgStacError::Shape(e.to_string());
-        let rows = client.query(chunker, &[&self.where_clause]).await?;
-        rows.iter()
-            .map(|row| {
-                Ok((
+        let discover = || async {
+            let rows = client.query(chunker, &[&self.where_clause]).await?;
+            let shape = |e: tokio_postgres::Error| PgStacError::Shape(e.to_string());
+            let mut chunks = Vec::with_capacity(rows.len());
+            for row in rows {
+                chunks.push((
                     row.try_get(0).map_err(shape)?,
                     row.try_get(1).map_err(shape)?,
                     row.try_get(2).map_err(shape)?,
-                ))
-            })
-            .collect::<Result<_, _>>()
+                ));
+            }
+            Ok(Arc::new(PartitionTopology(chunks)))
+        };
+        let Some(cache) = caches.and_then(|c| c.partitions.as_ref()) else {
+            return discover().await.map(Some);
+        };
+        let key = PartitionCacheKey {
+            where_clause: self.where_clause.clone(),
+            descending: self.descending,
+        };
+        cache
+            .topologies
+            .get_or_try_init(key, discover)
+            .await
             .map(Some)
     }
 
     /// The items of the search that add to `geometry`, in the search's order.
-    pub(crate) async fn items(
+    pub(super) async fn items_with_chunks(
         &self,
         client: &mut tokio_postgres::Client,
         geometry: &Value,
         limits: SearchLimits,
         assets: &[String],
         grid: Option<SampleGrid>,
+        topology: Option<&PartitionTopology>,
     ) -> Result<Outcome, PgStacError> {
         if selects_nothing(&limits) {
             return Ok(Outcome::Items(Vec::new()));
@@ -423,9 +470,8 @@ impl Plan {
         // chunks are read in runs of one, two, four and so on, each run one query over its
         // whole stretch of time: the rows come in the same order, a tile that fills early
         // costs one small query, and one that never fills costs a handful, not one per chunk.
-        let chunks = self.chunks(client).await?;
         let mut runs = Runs {
-            chunks: chunks.as_deref().unwrap_or(UNBOUNDED),
+            chunks: topology.map_or(UNBOUNDED, |t| &t.0),
             descending: self.descending,
             next: 0,
             span: 1,
@@ -437,7 +483,7 @@ impl Plan {
         // That chunk is known empty only as of when the chunks were listed. If a row has
         // come to it since, pgSTAC gives it the whole limit; the difference shows only when the
         // walk reads as many rows as it was allowed, and then the reference path answers.
-        let opens_empty = runs.chunks.first().is_some_and(|c| !c.2);
+        let opens_empty = topology.is_some_and(PartitionTopology::opens_empty);
         let first_limit = walk.scan_limit - i64::from(opens_empty);
         if let Some((start, end)) = runs.next()
             && first_limit > 0

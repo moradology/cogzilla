@@ -272,17 +272,15 @@ async fn chunker_server(
 ) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    async fn send(socket: &mut tokio::net::TcpStream, tag: u8, body: &[u8]) {
+    async fn send(socket: &mut tokio::io::DuplexStream, tag: u8, body: &[u8]) {
         socket.write_u8(tag).await.unwrap();
         socket.write_u32(body.len() as u32 + 4).await.unwrap();
         socket.write_all(body).await.unwrap();
     }
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let (stream, mut socket) = tokio::io::duplex(8192);
     let asked = std::sync::Arc::new(AtomicUsize::new(0));
     let counter = asked.clone();
     tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
         let len = socket.read_u32().await.unwrap();
         let mut startup = vec![0; len as usize - 4];
         socket.read_exact(&mut startup).await.unwrap();
@@ -346,55 +344,178 @@ async fn chunker_server(
             }
         }
     });
-    let config = format!("host=127.0.0.1 port={port} user=u sslmode=disable");
-    let (client, connection) = tokio_postgres::connect(&config, tokio_postgres::NoTls)
+    let config: tokio_postgres::Config = "user=u sslmode=disable".parse().unwrap();
+    let (client, connection) = config
+        .connect_raw(stream, tokio_postgres::NoTls)
         .await
         .unwrap();
     tokio::spawn(connection);
     (client, asked)
 }
 
+fn discovery_pool(ttl: &str) -> crate::PgStac {
+    let config = crate::PgStacConfig::from_lookup(&|name| match name {
+        "PGHOST" => Some("localhost".into()),
+        "COGZILLA_PGSTAC_PARTITION_TTL" => Some(ttl.into()),
+        _ => None,
+    })
+    .unwrap()
+    .unwrap();
+    crate::PgStac::new(config).unwrap()
+}
+
+fn ordered_search(orderby: &str) -> SearchRecord {
+    SearchRecord {
+        hash: "search".into(),
+        search: Value::Null,
+        where_clause: Some("TRUE".into()),
+        orderby: Some(orderby.into()),
+        lastused: None,
+        usecount: None,
+        metadata: Value::Null,
+    }
+}
+
 #[tokio::test]
-async fn issue_2955_a_cached_plan_lists_chunks_afresh_on_every_walk() {
-    let at = |secs: i64| {
-        Timestamp::Value(SystemTime::UNIX_EPOCH + Duration::from_secs((secs + 946_684_800) as u64))
-    };
-    let plan = Plan {
-        sql: String::new(),
-        chunker: Some("SELECT c.s, c.e, true FROM chunker($1::text) c ORDER BY 1 DESC".into()),
-        where_clause: "TRUE".into(),
-        descending: true,
-    };
+async fn partition_expiry_and_invalidation_preserve_the_compiled_plan() {
+    let pg = discovery_pool("5");
+    let caches = pg.cache_snapshot().unwrap();
+    let search = ordered_search("datetime DESC");
     let month = 30 * 86_400;
     let (mut client, asked) = chunker_server(vec![
         vec![(0, month, true)],
-        // A newer month's partition has been created since.
-        vec![(month, 2 * month, true), (0, month, true)],
+        vec![(month, 2 * month, false), (0, month, true)],
+        vec![
+            (2 * month, 3 * month, true),
+            (month, 2 * month, true),
+            (0, month, true),
+        ],
+        vec![(0, month, true), (month, 2 * month, false)],
+    ])
+    .await;
+    let plan = Plan::cached(&mut client, &search, Some(&caches))
+        .await
+        .unwrap();
+    assert!(plan.chunker.as_ref().unwrap().ends_with("ORDER BY 1 DESC"));
+    let first = plan
+        .partitions(&client, Some(&caches))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.0.len(), 1);
+    let hit = plan
+        .partitions(&client, Some(&caches))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(&first, &hit));
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Age just the topology without sleeping or touching the plan's clock.
+    let cache = &caches.partitions.as_ref().unwrap().topologies;
+    assert_eq!(cache.ttl, Duration::from_secs(5));
+    cache
+        .state
+        .lock()
+        .entries
+        .values_mut()
+        .next()
+        .unwrap()
+        .inserted_at -= cache.ttl;
+    let same = Plan::cached(&mut client, &search, Some(&caches))
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&plan, &same));
+    let newer = same
+        .partitions(&client, Some(&caches))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(newer.0.len(), 2);
+    assert_eq!(newer.0[0].0, first.0[0].1);
+    assert!(newer.opens_empty());
+
+    pg.clear_partitions();
+    let fresh = pg.cache_snapshot().unwrap();
+    let same = Plan::cached(&mut client, &search, Some(&fresh))
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&plan, &same));
+    let latest = same
+        .partitions(&client, Some(&fresh))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.0.len(), 3);
+    assert_eq!(latest.0[0].0, newer.0[0].1);
+    assert!(!latest.opens_empty());
+
+    let asc = Plan::cached(&mut client, &ordered_search("datetime ASC"), Some(&fresh))
+        .await
+        .unwrap();
+    assert!(asc.chunker.as_ref().unwrap().ends_with("ORDER BY 1 ASC"));
+    let ascending = asc
+        .partitions(&client, Some(&fresh))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!ascending.opens_empty());
+    assert_eq!(ascending.0[0], first.0[0]);
+    let unordered = Plan::cached(&mut client, &ordered_search("id ASC"), Some(&fresh))
+        .await
+        .unwrap();
+    assert!(
+        unordered
+            .partitions(&client, Some(&fresh))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn issue_2955_zero_partition_ttl_discovers_on_every_walk() {
+    let pg = discovery_pool("0");
+    let caches = pg.cache_snapshot().unwrap();
+    let search = ordered_search("datetime DESC");
+    let (mut client, asked) = chunker_server(vec![
+        vec![(0, 10, true)],
+        vec![(10, 20, true), (0, 10, true)],
         vec![],
         vec![],
     ])
     .await;
-    assert_eq!(
-        plan.chunks(&client).await.unwrap(),
-        Some(vec![(at(0), at(month), true)])
-    );
-    assert_eq!(
-        plan.chunks(&client).await.unwrap(),
-        Some(vec![
-            (at(month), at(2 * month), true),
-            (at(0), at(month), true)
-        ])
-    );
-    // Each walk of the one plan asks for the chunks again.
+    let plan = Plan::cached(&mut client, &search, Some(&caches))
+        .await
+        .unwrap();
     let point = serde_json::json!({"type": "Point", "coordinates": [0.0, 0.0]});
-    for _ in 0..2 {
-        let outcome = plan
-            .items(&mut client, &point, SearchLimits::default(), &[], None)
+    for count in [1, 2, 0, 0] {
+        let chunks = plan
+            .partitions(&client, Some(&caches))
             .await
+            .unwrap()
             .unwrap();
-        assert!(matches!(outcome, Outcome::Items(items) if items.is_empty()));
+        assert_eq!(chunks.0.len(), count);
+        if count == 0 {
+            assert!(!chunks.opens_empty());
+            let outcome = plan
+                .items_with_chunks(
+                    &mut client,
+                    &point,
+                    SearchLimits::default(),
+                    &[],
+                    None,
+                    Some(&chunks),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(outcome, Outcome::Items(items) if items.is_empty()));
+        }
     }
     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 4);
+    assert_eq!(pg.stats().cache_plans, 1);
+    assert_eq!(pg.stats().cache_partitions, 0);
 }
 
 #[test]

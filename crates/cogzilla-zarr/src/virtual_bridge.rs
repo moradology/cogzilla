@@ -19,6 +19,7 @@ use zarr_virtual as zv;
 use zv::{ErrorKind, GetOptions, GetRange, GetResult, Origin, Store as _};
 
 use crate::store::{BoxFuture, ChunkLocation, VirtualChunkResolver, ZarrStore};
+use crate::store::{ExternalRead, RangeWithValidator, SuffixWithSize, SuffixWithSizeAndValidator};
 use crate::virtual_store::ChunkTarget;
 use crate::{ZarrError, ZarrHierarchy};
 
@@ -293,48 +294,29 @@ where
 {
     async fn read(&self, key: &str, opts: GetOptions<'_>) -> Result<Option<GetResult>, ZarrError> {
         let store = &*self.0;
-        let res = match opts.range {
-            None => store.get(key).await?.map(|b| {
+        let result = match opts.range {
+            None => store.get_with_validator(key).await?.map(|(b, v)| {
                 let total = b.len() as u64;
-                GetResult::new(b).with_total_size(total)
+                (GetResult::new(b).with_total_size(total), v)
             }),
             Some(GetRange::Bounded(r)) => match opts.if_match {
                 Some(v) => store
                     .get_range_validated(key, r.offset(), r.end(), Some(v))
                     .await?
-                    .map(|b| GetResult::new(b).with_validator(v)),
+                    .map(|b| (GetResult::new(b), Some(v.to_string()))),
                 None => store
                     .get_range_with_validator(key, r.offset(), r.end())
                     .await?
-                    .map(|(b, validator)| {
-                        let res = GetResult::new(b);
-                        match validator {
-                            Some(v) => res.with_validator(v),
-                            None => res,
-                        }
-                    }),
+                    .map(|(b, v)| (GetResult::new(b), v)),
             },
-            Some(GetRange::Suffix(n)) => {
-                let Some((raw, total, validator)) =
-                    store.get_suffix_with_size_and_validator(key, n).await?
-                else {
-                    return Ok(None);
-                };
-                if let (Some(want), Some(got)) = (opts.if_match, validator.as_deref())
-                    && want != got
-                {
-                    return Err(ZarrError::SourceChanged {
-                        key: key.to_string(),
-                    });
-                }
-                let res = GetResult::new(raw).with_total_size(total);
-                Some(match validator {
-                    Some(v) => res.with_validator(v),
-                    None => res,
-                })
-            }
+            Some(GetRange::Suffix(n)) => store
+                .get_suffix_with_size_and_validator(key, n)
+                .await?
+                .map(|(b, total, v)| (GetResult::new(b).with_total_size(total), v)),
         };
-        Ok(res)
+        result
+            .map(|(r, v)| checked_result(key, opts, r, v, None))
+            .transpose()
     }
 
     async fn read_external(
@@ -342,32 +324,56 @@ where
         uri: &str,
         opts: GetOptions<'_>,
     ) -> Result<Option<GetResult>, ZarrError> {
-        let store = &*self.0;
-        match opts.range {
-            None => {
-                let cap = opts
+        let request = match opts.range {
+            None => ExternalRead::Whole {
+                max_bytes: opts
                     .max_bytes
-                    .map_or(usize::MAX, |m| usize::try_from(m).unwrap_or(usize::MAX));
-                Ok(store.get_external_object(uri, cap).await?.map(|b| {
-                    let total = b.len() as u64;
-                    GetResult::new(b).with_total_size(total)
-                }))
-            }
-            Some(GetRange::Bounded(r)) => {
-                let mut parts = store
-                    .get_external_ranges(uri, &[(r.offset(), r.len())])
-                    .await?;
-                Ok(parts.pop().flatten().map(GetResult::new))
-            }
-            Some(GetRange::Suffix(n)) => {
-                store.check_external_uri(uri)?;
-                Ok(store
-                    .get_suffix_with_size(uri, n)
-                    .await?
-                    .map(|(raw, total)| GetResult::new(raw).with_total_size(total)))
-            }
-        }
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(usize::MAX),
+            },
+            Some(GetRange::Bounded(r)) => ExternalRead::Range {
+                offset: r.offset(),
+                len: r.len(),
+            },
+            Some(GetRange::Suffix(n)) => ExternalRead::Suffix(n),
+        };
+        let Some(response) = self.0.get_external_with_validator(uri, request).await? else {
+            return Ok(None);
+        };
+        let mut result = GetResult::new(response.bytes);
+        result.total_size = response.total_size;
+        checked_result(
+            uri,
+            opts,
+            result,
+            response.validator,
+            response.last_modified_secs,
+        )
+        .map(Some)
     }
+}
+
+fn checked_result(
+    key: &str,
+    opts: GetOptions<'_>,
+    mut result: GetResult,
+    validator: Option<String>,
+    last_modified_secs: Option<u64>,
+) -> Result<GetResult, ZarrError> {
+    if opts.if_match.is_some() && opts.if_match != validator.as_deref() {
+        return Err(ZarrError::SourceChanged {
+            key: key.to_string(),
+        });
+    }
+    if let Some(limit) = opts.if_unmodified_since
+        && last_modified_secs.is_none_or(|modified| modified > limit)
+    {
+        return Err(ZarrError::SourceChanged {
+            key: key.to_string(),
+        });
+    }
+    result.validator = validator;
+    Ok(result)
 }
 
 impl<P> zv::Store for ZvBacking<P>
@@ -557,6 +563,151 @@ fn parse_native_slice(key: &str) -> Option<(u64, u64, &str)> {
     Some((offset.parse().ok()?, length.parse().ok()?, store_key))
 }
 
+/// Kerchunk can use the shared whole-object and range caches directly. Icechunk
+/// conditions are private to zarr-virtual and must travel with the logical key.
+pub(crate) enum ReadPath<Z> {
+    Resolved(Arc<dyn ZarrStore>),
+    Manifest(ManifestReader<Z>),
+}
+
+pub(crate) struct ManifestReader<Z>(pub(crate) Arc<Z>);
+
+impl<Z: zv::Store> ManifestReader<Z> {
+    async fn read_range(
+        &self,
+        key: &str,
+        start: u64,
+        end: u64,
+        validator: Option<&str>,
+    ) -> Result<Option<RangeWithValidator>, ZarrError> {
+        let len = end.checked_sub(start).ok_or_else(|| ZarrError::Io {
+            key: key.to_string(),
+            message: format!("invalid byte range {start}..{end}"),
+        })?;
+        let mut opts = GetOptions::default().with_bounded_range(start, len)?;
+        opts.if_match = validator;
+        Ok(self
+            .0
+            .get(key, opts)
+            .await?
+            .map(|r| (r.bytes.into(), r.validator)))
+    }
+}
+
+impl<Z: zv::Store> ZarrStore for ManifestReader<Z> {
+    // ChunkResolver::resolve exposes locations only. Going through Store keeps
+    // manifest-level conditions attached to each logical read.
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        Box::pin(async move { Ok(self.get_with_validator(key).await?.map(|(b, _)| b)) })
+    }
+
+    fn get_with_validator<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<RangeWithValidator>, ZarrError>> {
+        Box::pin(async move {
+            Ok(self
+                .0
+                .get(key, GetOptions::default())
+                .await?
+                .map(|r| (r.bytes.into(), r.validator)))
+        })
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        end: u64,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        self.get_range_validated(key, start, end, None)
+    }
+
+    fn get_range_with_validator<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        end: u64,
+    ) -> BoxFuture<'a, Result<Option<RangeWithValidator>, ZarrError>> {
+        Box::pin(self.read_range(key, start, end, None))
+    }
+
+    fn get_range_validated<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        end: u64,
+        validator: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        Box::pin(async move {
+            Ok(self
+                .read_range(key, start, end, validator)
+                .await?
+                .map(|(b, _)| b))
+        })
+    }
+
+    fn size<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
+        Box::pin(async move { Ok(self.get_suffix_with_size(key, 0).await?.map(|(_, n)| n)) })
+    }
+
+    fn get_suffix_with_size<'a>(
+        &'a self,
+        key: &'a str,
+        n: u64,
+    ) -> BoxFuture<'a, Result<Option<SuffixWithSize>, ZarrError>> {
+        Box::pin(async move {
+            Ok(self
+                .get_suffix_with_size_and_validator(key, n)
+                .await?
+                .map(|(b, size, _)| (b, size)))
+        })
+    }
+
+    fn get_suffix_with_size_and_validator<'a>(
+        &'a self,
+        key: &'a str,
+        n: u64,
+    ) -> BoxFuture<'a, Result<Option<SuffixWithSizeAndValidator>, ZarrError>> {
+        Box::pin(async move {
+            let opts = GetOptions::default().with_range(GetRange::Suffix(n));
+            let Some(r) = self.0.get(key, opts).await? else {
+                return Ok(None);
+            };
+            let total = r.total_size.ok_or_else(|| ZarrError::UpstreamError {
+                key: key.to_string(),
+                detail: "missing suffix object size".into(),
+            })?;
+            Ok(Some((r.bytes.into(), total, r.validator)))
+        })
+    }
+
+    fn get_ranges_for_key<'a>(
+        &'a self,
+        key: &'a str,
+        ranges: &'a [(u64, u64)],
+    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+        self.get_ranges_for_key_validated(key, ranges, None)
+    }
+
+    fn get_ranges_for_key_validated<'a>(
+        &'a self,
+        key: &'a str,
+        ranges: &'a [(u64, u64)],
+        validator: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+        Box::pin(async move {
+            let mut opts = GetOptions::default();
+            opts.if_match = validator;
+            let wanted = zv_ranges(key, ranges)?;
+            Ok(match self.0.get_ranges(key, &wanted, opts).await? {
+                Some(parts) => parts.into_iter().map(|b| Some(Vec::from(b))).collect(),
+                None => vec![None; ranges.len()],
+            })
+        })
+    }
+}
+
 /// A `zarr-virtual` store exposed as a `cogzilla-zarr` [`ZarrStore`].
 ///
 /// Reads are resolved by `zarr-virtual` (manifest lookup, endpoint policy, size limits), moving
@@ -564,8 +715,7 @@ fn parse_native_slice(key: &str) -> Option<(u64, u64, &str)> {
 pub struct Bridged<Z, B: ?Sized> {
     pub(crate) zv: Arc<Z>,
     pub(crate) backing: Arc<B>,
-    /// `backing` as a trait object, for the shared resolved-read helpers.
-    inner: Arc<dyn ZarrStore>,
+    read_path: ReadPath<Z>,
     pub(crate) hierarchy: Option<Arc<ZarrHierarchy>>,
     /// Prefix namespacing decoded-chunk cache keys (Icechunk: snapshot id + config fingerprint),
     /// so a revoked config or different snapshot never hits another revision's cached chunks.
@@ -588,7 +738,7 @@ where
     pub(crate) fn new(
         zv: Arc<Z>,
         backing: Arc<B>,
-        inner: Arc<dyn ZarrStore>,
+        read_path: ReadPath<Z>,
         hierarchy: Option<Arc<ZarrHierarchy>>,
         cache_scope: Option<String>,
         config: &VirtualConfig,
@@ -596,7 +746,7 @@ where
         Self {
             zv,
             backing,
-            inner,
+            read_path,
             hierarchy,
             cache_scope,
             policy: config.endpoint_policy(),
@@ -619,10 +769,6 @@ where
         Ok(self.policy.authorize(self.origin(), uri)?)
     }
 
-    /// Resolve `key` for the shared resolved-read helpers (`impl_resolved_reads!`).
-    ///
-    /// Both `IcechunkStore` and `KerchunkStore` resolve metadata and chunks in `resolve(key)`, so
-    /// `None` is always a chunk hole without a redundant second lookup.
     #[allow(clippy::type_complexity)]
     fn prepare_read<'a>(
         &'a self,
@@ -632,8 +778,15 @@ where
         &'a str,
         impl std::future::Future<Output = Result<Option<ChunkTarget>, ZarrError>> + 'a,
     ) {
-        (&*self.inner, key, async move {
-            Ok(self.zv.resolve(key).await?.and_then(chunk_target))
+        let (inner, target): (&dyn ZarrStore, _) = match &self.read_path {
+            ReadPath::Resolved(inner) => (&**inner, None),
+            ReadPath::Manifest(reader) => (reader, Some(ChunkTarget::StoreKey(key.into()))),
+        };
+        (inner, key, async move {
+            match target {
+                Some(target) => Ok(Some(target)),
+                None => Ok(self.zv.resolve(key).await?.and_then(chunk_target)),
+            }
         })
     }
 }
@@ -648,6 +801,26 @@ where
         key: &'a str,
     ) -> BoxFuture<'a, Result<Option<ChunkLocation>, ZarrError>> {
         Box::pin(async move { Ok(self.zv.resolve(key).await?.and_then(from_virtual_location)) })
+    }
+
+    fn read_chunks<'a>(
+        &'a self,
+        keys: &'a [String],
+        concurrency: usize,
+    ) -> Option<BoxFuture<'a, Result<crate::store::ChunkBatch, ZarrError>>> {
+        if matches!(self.read_path, ReadPath::Resolved(_)) {
+            return None;
+        }
+        Some(Box::pin(async move {
+            let refs: Vec<_> = keys.iter().map(String::as_str).collect();
+            Ok(self
+                .zv
+                .get_many(&refs, concurrency)
+                .await?
+                .into_iter()
+                .map(|b| b.map(Vec::from))
+                .collect())
+        }))
     }
 
     fn resolve_chunks<'a>(
@@ -673,6 +846,19 @@ where
     B: ZarrStore + ?Sized + 'static,
 {
     crate::impl_resolved_reads!();
+
+    fn get_with_validator<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<RangeWithValidator>, ZarrError>> {
+        Box::pin(async move {
+            Ok(self
+                .zv
+                .get(key, GetOptions::default())
+                .await?
+                .map(|r| (r.bytes.into(), r.validator)))
+        })
+    }
 
     /// Read an already-resolved store key straight from the backing store. Icechunk native
     /// chunks resolve to synthetic `__icechunk_native__/<offset>/<length>/<key>` keys naming a

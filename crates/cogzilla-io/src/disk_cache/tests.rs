@@ -262,6 +262,24 @@ async fn async_get_hits_and_misses_cleanly() {
 }
 
 #[test]
+fn restart_sweeps_reused_pid_and_instance_but_preserves_live_sibling() {
+    let dir = temp_dir("reused_id");
+    let sibling = DiskBlockCache::open(&dir, 65536).unwrap();
+    // Reserve exactly the ID open() would allocate, even under parallel tests.
+    let next = INSTANCE_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let sub = dir.join("ab");
+    fs::create_dir_all(&sub).unwrap();
+    let temp = |id| sub.join(format!("a.cgz.tmp.{}.{id}.1", std::process::id()));
+    fs::write(temp(next), b"abandoned").unwrap();
+    fs::write(temp(sibling.instance_id), b"live").unwrap();
+
+    let _reopened = DiskBlockCache::open_with_id(&dir, 65536, next).unwrap();
+    assert!(!temp(next).exists());
+    assert!(temp(sibling.instance_id).exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn sibling_open_preserves_live_temp_and_publish_remove_race_keeps_budget_exact_1667() {
     let dir = temp_dir("race_1667");
     let c1 = DiskBlockCache::open(&dir, 64 * 1024).unwrap();
