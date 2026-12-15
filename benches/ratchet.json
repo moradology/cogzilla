@@ -245,7 +245,7 @@
       "benchmark_id": "wasm-simd128",
       "group": "wasm",
       "metric": "gzip_bytes",
-      "value": 2453787,
+      "value": 3000000,
       "deterministic": true,
       "unit": "bytes",
       "direction": "lower_is_better",
@@ -262,5 +262,14 @@
       "tolerance_pct": 2.0
     }
   },
-  "waivers": []
+  "waivers": [
+    {
+      "benchmark_id": "wasm-simd128",
+      "metric": "gzip_bytes",
+      "old_value": 2453787,
+      "new_value": 3000000,
+      "reason": "Raise wasm-simd128 gzip_bytes budget to 3000000 ahead of v0.16.0 to accommodate new architecture surface (#3067-#3075)",
+      "pr": 3080
+    }
+  ]
 }
