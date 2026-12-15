@@ -685,7 +685,13 @@ pub(crate) unsafe fn rescale(value: ops::V, ramp: cogzilla_raster::RescaleSpec) 
         let min = ops::splat(ramp.min());
         let max = ops::splat(ramp.max());
         if ramp.min() == ramp.max() {
-            return ops::select(ops::gt(value, min), full, zero);
+            return zero;
+        }
+        if ramp.scale() == 0.0 {
+            // Exceptional spans need the same wide subtraction as the scalar tail.
+            let mut lanes = [0.0; ops::LANES];
+            ops::store(lanes.as_mut_ptr(), value);
+            return ops::load(lanes.map(|v| f32::from(ramp.apply_u8(v))).as_ptr());
         }
         let at_end = if ramp.min() < ramp.max() {
             ops::ge(value, max)
@@ -696,6 +702,39 @@ pub(crate) unsafe fn rescale(value: ops::V, ramp: cogzilla_raster::RescaleSpec) 
         };
         let scaled = ops::mul(ops::sub(value, min), ops::splat(ramp.scale()));
         ops::select(at_end, full, ops::min(ops::max(scaled, zero), full))
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn rescale_vectors_match_scalar_color() {
+    #[cfg(target_arch = "x86_64")]
+    if !std::arch::is_x86_feature_detected!("avx2") {
+        return;
+    }
+    for (min, max, value) in [
+        (42., 42., 43.),
+        (-3e38, 3e38, 0.),
+        (0., 1e-25, 5e-26),
+        (100., 0., 25.),
+        (0., 100., 25.),
+    ] {
+        let ramp = cogzilla_raster::RescaleSpec::new(min, max);
+        let input =
+            std::array::from_fn::<_, { ops::LANES }, _>(|i| [min, value, max, f32::NAN][i % 4]);
+        let mut output = [0.; ops::LANES];
+        // SAFETY: SIMD is enabled and each array holds one full vector.
+        unsafe {
+            ops::store(
+                output.as_mut_ptr(),
+                rescale(ops::load(input.as_ptr()), ramp),
+            )
+        };
+        assert_eq!(
+            output.map(|v| v as u8),
+            input.map(|v| crate::rescale_byte(v, min, max))
+        );
     }
 }
 

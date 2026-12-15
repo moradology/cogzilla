@@ -631,9 +631,9 @@ impl std::str::FromStr for SampleType {
     }
 }
 
-/// Single source of truth for the `[min, max]` linear rescale denominator shared by CPU kernels
-/// and GPU uniforms: guards `NaN` (`-> 1.0`), zero, and sub-`1e-20` spans (`-> 1e-20`) while
-/// preserving `±Inf` so `255.0 / denom == 0.0` maps finite samples to `0` consistently.
+/// Terrain denominator with NaN mapped to 1, spans below `1e-20` in magnitude
+/// mapped to `1e-20`, and infinities preserved. Use [`RescaleSpec`] for byte
+/// color ramps so both endpoints survive even when their difference overflows.
 #[inline(always)]
 pub fn safe_rescale_denom(min: f32, max: f32) -> f32 {
     let d = max - min;

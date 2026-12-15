@@ -163,10 +163,7 @@ fn write_pan_rgb_chunk_float_and_rgba_clamping_nan_and_offsets() {
         [&[50.0], &[60.0], &[40.0]],
         deg_ramps,
     );
-    assert_eq!(deg_rgba[0], 0);
-    assert_eq!(deg_rgba[1], 255);
-    assert_eq!(deg_rgba[2], 0);
-    assert_eq!(deg_rgba[3], 255);
+    assert_eq!(deg_rgba, [0, 0, 0, 255]);
 }
 
 #[tokio::test]
