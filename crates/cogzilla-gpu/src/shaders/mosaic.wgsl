@@ -11,13 +11,17 @@ struct MosaicParams {
     quantile: f32,
     num_bands: u32,
     rescale_min: f32,
+    rescale_max: f32,
     inv_range_255: f32,
     nodata_merged: u32,
     _pad3: f32,
     rescale_min_g: f32,
+    rescale_max_g: f32,
     inv_range_255_g: f32,
     rescale_min_b: f32,
+    rescale_max_b: f32,
     inv_range_255_b: f32,
+    _pad4: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: MosaicParams;
@@ -251,8 +255,8 @@ fn mosaic_select_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!is_finite_f32(val)) {
         dst_words[idx] = 0u;
     } else {
-        let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
-        dst_words[idx] = cmap_lut[u32(scaled)];
+        let scaled = rescale_u8(val, params.rescale_min, params.rescale_max, params.inv_range_255);
+        dst_words[idx] = cmap_lut[scaled];
     }
 }
 
@@ -276,6 +280,7 @@ fn mosaic_select_indexed_u8(@builtin(global_invocation_id) gid: vec3<u32>) {
                 idx = quantize_nodata_indexed_u8(
                     val,
                     params.rescale_min,
+                    params.rescale_max,
                     params.inv_range_255,
                     params.nodata_merged,
                 );
@@ -402,9 +407,9 @@ fn mosaic_select_rgb_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
         let r = scene_planes[s * params.plane_stride + idx];
         let g = scene_planes[params.band_stride + s * params.plane_stride + idx];
         let b = scene_planes[2u * params.band_stride + s * params.plane_stride + idx];
-        let r8 = u32(clamp((r - params.rescale_min) * params.inv_range_255, 0.0, 255.0));
-        let g8 = u32(clamp((g - params.rescale_min_g) * params.inv_range_255_g, 0.0, 255.0));
-        let b8 = u32(clamp((b - params.rescale_min_b) * params.inv_range_255_b, 0.0, 255.0));
+        let r8 = rescale_u8(r, params.rescale_min, params.rescale_max, params.inv_range_255);
+        let g8 = rescale_u8(g, params.rescale_min_g, params.rescale_max_g, params.inv_range_255_g);
+        let b8 = rescale_u8(b, params.rescale_min_b, params.rescale_max_b, params.inv_range_255_b);
         dst_words[idx] = r8 | (g8 << 8u) | (b8 << 16u) | 0xff000000u;
         return;
     }
@@ -421,8 +426,8 @@ fn mosaic_select_rgb_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
     let r_val = select(0.0, r, r_ok);
     let g_val = select(0.0, g, g_ok);
     let b_val = select(0.0, b, b_ok);
-    let r8 = u32(clamp((r_val - params.rescale_min) * params.inv_range_255, 0.0, 255.0));
-    let g8 = u32(clamp((g_val - params.rescale_min_g) * params.inv_range_255_g, 0.0, 255.0));
-    let b8 = u32(clamp((b_val - params.rescale_min_b) * params.inv_range_255_b, 0.0, 255.0));
+    let r8 = rescale_u8(r_val, params.rescale_min, params.rescale_max, params.inv_range_255);
+    let g8 = rescale_u8(g_val, params.rescale_min_g, params.rescale_max_g, params.inv_range_255_g);
+    let b8 = rescale_u8(b_val, params.rescale_min_b, params.rescale_max_b, params.inv_range_255_b);
     dst_words[idx] = r8 | (g8 << 8u) | (b8 << 16u) | 0xff000000u;
 }

@@ -81,15 +81,34 @@ fn conv_kernel_weight(mode: u32, x: f32) -> f32 {
     return 0.0;
 }
 
+// Match RescaleSpec::apply_u8 before truncating. The rounded scale alone
+// can map the exact end of a ramp to 254. Contours reserve slot zero.
+fn rescale_byte(val: f32, start: f32, end: f32, scale: f32, offset: f32) -> u32 {
+    if (start <= end) {
+        if (val <= start) { return u32(offset); }
+        if (val >= end) { return 255u; }
+    } else if (start > end) {
+        if (val >= start) { return u32(offset); }
+        if (val <= end) { return 255u; }
+    } else {
+        return u32(offset);
+    }
+    return u32(clamp((val - start) * scale + offset, offset, 255.0));
+}
+
+fn rescale_u8(val: f32, start: f32, end: f32, scale: f32) -> u32 {
+    return rescale_byte(val, start, end, scale, 0.0);
+}
+
 /// Quantize a scalar value to an indexed PNG palette slot (0 = transparent nodata, 1..=255 =
 /// palette entries merged at `nodata_merged`, matching `cogzilla_kernel::colormap::build_nodata_plte`).
 fn quantize_nodata_indexed_u8(
     val: f32,
     rescale_min: f32,
+    rescale_max: f32,
     inv_range_255: f32,
     nodata_merged: u32,
 ) -> u32 {
-    let scaled = clamp((val - rescale_min) * inv_range_255, 0.0, 255.0);
-    let idx = u32(scaled);
+    let idx = rescale_u8(val, rescale_min, rescale_max, inv_range_255);
     return idx + u32(idx < nodata_merged);
 }

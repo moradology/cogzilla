@@ -602,12 +602,12 @@ fn pixel_selection_codes_match_mosaic_wgsl() {
 }
 
 #[test]
-fn mosaic_params_pod_layout_is_64_bytes_aligned() {
-    assert_eq!(std::mem::size_of::<MosaicParams>(), 64);
+fn mosaic_params_pod_layout_is_80_bytes_aligned() {
+    assert_eq!(std::mem::size_of::<MosaicParams>(), 80);
     assert_eq!(std::mem::align_of::<MosaicParams>(), 4);
     assert_eq!(std::mem::size_of::<MosaicParams>() % 16, 0);
     let zeroed = MosaicParams::zeroed();
-    assert_eq!(bytemuck::bytes_of(&zeroed), &[0u8; 64]);
+    assert_eq!(bytemuck::bytes_of(&zeroed), &[0u8; 80]);
 }
 
 #[test]

@@ -13,12 +13,13 @@ struct ExprParams {
     formula_flags: u32,
     /// 0 = Separable1D, 1 = Grid2D (17x17 bilinear), 2 = Exact2D (dst_w * dst_h)
     coord_mode: u32,
-    _pad1: u32,
     rescale_min: f32,
+    rescale_max: f32,
     inv_range_255: f32,
     nodata_merged: u32,
     saturation: f32,
     rgb_min: vec4<f32>,
+    rgb_max: vec4<f32>,
     rgb_inv_255: vec4<f32>,
     rgb_nodata_fill: vec4<f32>,
     scale_x: f32,
@@ -162,8 +163,8 @@ fn expr_eval_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (is_nan_f32(val)) {
         dst_words[out_idx] = 0u;
     } else {
-        let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
-        dst_words[out_idx] = lut_u32[u32(scaled)];
+        let scaled = rescale_u8(val, params.rescale_min, params.rescale_max, params.inv_range_255);
+        dst_words[out_idx] = lut_u32[scaled];
     }
 }
 
@@ -205,6 +206,7 @@ fn expr_eval_indexed_u8(@builtin(global_invocation_id) gid: vec3<u32>) {
                     idx = quantize_nodata_indexed_u8(
                         val,
                         params.rescale_min,
+                        params.rescale_max,
                         params.inv_range_255,
                         params.nodata_merged,
                     );
@@ -259,9 +261,9 @@ fn pack_rgb_formula(vr: f32, vg: f32, vb: f32) -> u32 {
         g = u32(lup.y);
         b = u32(lup.z);
     } else {
-        r = u32(clamp((vr - params.rgb_min.x) * params.rgb_inv_255.x, 0.0, 255.0));
-        g = u32(clamp((vg - params.rgb_min.y) * params.rgb_inv_255.y, 0.0, 255.0));
-        b = u32(clamp((vb - params.rgb_min.z) * params.rgb_inv_255.z, 0.0, 255.0));
+        r = rescale_u8(vr, params.rgb_min.x, params.rgb_max.x, params.rgb_inv_255.x);
+        g = rescale_u8(vg, params.rgb_min.y, params.rgb_max.y, params.rgb_inv_255.y);
+        b = rescale_u8(vb, params.rgb_min.z, params.rgb_max.z, params.rgb_inv_255.z);
     }
 
     if ((params.formula_flags & 1u) != 0u) {

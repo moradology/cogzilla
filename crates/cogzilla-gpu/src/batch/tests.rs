@@ -143,7 +143,7 @@ fn batch_params_bytes_of_packs_fields_in_little_endian_wire_order() {
         nodata_merged: 142,
         rescale_min: -40.25,
         inv_range_255: 255.0 / 100.0,
-        _pad0: 0,
+        rescale_max: 59.75,
         _pad1: 0,
     };
     let bytes = bytemuck::bytes_of(&params);
@@ -157,7 +157,7 @@ fn batch_params_bytes_of_packs_fields_in_little_endian_wire_order() {
     assert_eq!(&bytes[28..32], &142u32.to_le_bytes());
     assert_eq!(&bytes[32..36], &(-40.25f32).to_bits().to_le_bytes());
     assert_eq!(&bytes[36..40], &(255.0f32 / 100.0).to_bits().to_le_bytes());
-    assert_eq!(&bytes[40..44], &0u32.to_le_bytes());
+    assert_eq!(&bytes[40..44], &59.75f32.to_le_bytes());
     assert_eq!(&bytes[44..48], &0u32.to_le_bytes());
 }
 
@@ -490,6 +490,42 @@ fn render_batch_rgba8_maps_lut_colors_with_nan_transparent() {
     assert_eq!(&out[4..8], &[0, 255, 42, 255]);
     assert_eq!(&out[8..12], &[128, 127, 42, 255]);
     assert_eq!(&out[12..16], &[255, 0, 42, 255]);
+}
+
+#[test]
+fn render_batch_preserves_ramp_endpoints() {
+    let Some(ctx) = crate::context::test_gpu_context("render_batch_preserves_ramp_endpoints")
+    else {
+        return;
+    };
+    let mut batcher = GpuTileBatcher::new(&ctx);
+    let src = [0.0, 3.5, 6.999, 7.0];
+    let slab = GpuSlab::upload(&ctx.device, &src, 2, 2, 2).unwrap();
+    let tiles = [TileCoordSlice {
+        u_coords: &[0.0, 1.0],
+        v_coords: &[0.0, 1.0],
+    }];
+    let lut = std::array::from_fn(|i| i as u32 | 0xff00_0000);
+    for (min, max) in [(0.0, 7.0), (7.0, 0.0), (3.5, 3.5)] {
+        let ramp = cogzilla_raster::RescaleSpec::new(min, max);
+        let out = batcher
+            .render_batch(
+                &slab,
+                &tiles,
+                BatchRenderOptions {
+                    mode: GpuColormapMode::Nearest,
+                    rescale_min: min,
+                    rescale_max: max,
+                    lut_rgba_u32: &lut,
+                    output: GpuPixelOutput::Rgba8,
+                },
+            )
+            .unwrap();
+        assert_eq!(out.len(), src.len() * 4);
+        for (pixel, value) in out.chunks_exact(4).zip(src) {
+            assert_eq!(pixel[0], ramp.apply_u8(value), "{min}..{max} at {value}");
+        }
+    }
 }
 
 #[test]

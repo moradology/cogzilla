@@ -21,6 +21,7 @@ struct SpeckleParams {
     to_db: u32,
     looks: f32,
     rescale_min: f32,
+    rescale_max: f32,
     inv_range_255: f32,
     nodata_merged: u32,
 }
@@ -228,8 +229,8 @@ fn speckle_eval_rgba8(
     if (!is_finite_f32(val)) {
         dst_words[py * params.dst_w + px] = 0u;
     } else {
-        let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
-        dst_words[py * params.dst_w + px] = cmap_lut[u32(scaled)];
+        let scaled = rescale_u8(val, params.rescale_min, params.rescale_max, params.inv_range_255);
+        dst_words[py * params.dst_w + px] = cmap_lut[scaled];
     }
 }
 
@@ -252,6 +253,7 @@ fn speckle_eval_indexed_u8(
             q = quantize_nodata_indexed_u8(
                 val,
                 params.rescale_min,
+                params.rescale_max,
                 params.inv_range_255,
                 params.nodata_merged,
             );
