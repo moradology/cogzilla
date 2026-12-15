@@ -478,3 +478,55 @@ fn planar_sampling_vm_and_gamma_map() {
         .unwrap();
     assert!((sample(&out, 4) / 4.199787e18 - 1.).abs() < 1e-5);
 }
+
+#[test]
+fn terrain_gaussian_cancellation_and_tri_range() {
+    use cogzilla_kernel::{DemStencil3x3, eval_dem_stencil};
+
+    let Some(ctx) = context::test_gpu_context("terrain_gaussian_cancellation_and_tri_range") else {
+        return;
+    };
+    let gpu = GpuCoalescer::new(&ctx, 1, 0);
+    let render = |dem: &[f32], size, alg, spacing| {
+        let axis = &[0., 1., 2.][..size as usize];
+        gpu.submit(CoalescedJob::Terrain {
+            slab: Arc::new(GpuSlab::upload(&ctx.device, dem, size, size, size).unwrap()),
+            plan: plan(axis, axis),
+            mode: GpuColormapMode::Nearest,
+            alg,
+            pixel_size_x_m: spacing,
+            pixel_size_y_m: spacing,
+            rescale_min: 0.,
+            rescale_max: 255.,
+            lut_u32: [0; 256],
+            formula: None,
+            output: CoalescedOutput::RawF32,
+        })
+        .unwrap()
+    };
+    let gaussian = DemAlgorithm::Curvature {
+        kind: CurvatureKind::Gaussian,
+        z_factor: 1.,
+    };
+    for corner in [4., 3., 5.] {
+        let dem = [corner, 1., 0., 1., 0., 1., 0., 1., corner];
+        let stencil = DemStencil3x3::from_rows(&dem[..3], &dem[3..6], &dem[6..], 1);
+        let cpu = eval_dem_stencil(stencil, 1. / 0.03, 1. / 0.03, gaussian);
+        let got = sample(&render(&dem, 3, gaussian, 0.03), 4);
+        assert!((got - cpu).abs() <= cpu.abs() * 1e-6, "{got} vs {cpu}");
+    }
+    let nan = f32::NAN;
+    for diff in [1e19, 0., 1e-24] {
+        for normalize in [false, true] {
+            let tri = DemAlgorithm::Tri { normalize };
+            let stencil = DemStencil3x3::cross(nan, nan, 0., diff, nan);
+            let cpu = eval_dem_stencil(stencil, 0.5, 0.5, tri);
+            let bytes = render(&[0., diff, nan, nan], 2, tri, 2.);
+            for i in 0..2 {
+                let got = sample(&bytes, i);
+                assert!((got - cpu).abs() <= cpu * 1e-6, "{got} vs {cpu}");
+            }
+            assert!(sample(&bytes, 2).is_nan());
+        }
+    }
+}

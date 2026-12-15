@@ -843,41 +843,59 @@ fn job_slot_shrinks_oversized_tpi_aux_scratch_after_idle_completions() {
 }
 
 #[test]
-fn lch_saturation_truncates_to_match_rio_tiler_pixel_14_66_178() {
-    let Some(ctx) = crate::context::test_gpu_context(
-        "lch_saturation_truncates_to_match_rio_tiler_pixel_14_66_178",
-    ) else {
+fn lch_saturation_preserves_clipped_channels_and_truncates_interior() {
+    let pixels = [[14, 66, 178], [240, 50, 50], [50, 240, 50], [50, 50, 240]];
+    let cpu = cogzilla_kernel::ColorFormula::saturation(2.).unwrap();
+    let expected = pixels.map(|rgb| cpu.apply(rgb));
+    assert_eq!(expected[0][1], 61);
+    for i in 0..3 {
+        assert_eq!(expected[i + 1][i], 255);
+    }
+
+    let Some(ctx) = crate::context::test_gpu_context("lch_saturation") else {
         return;
     };
     let coalescer = GpuCoalescer::new(&ctx, 1, 0);
-    // 3-band 2x2 slab with pixel (14, 66, 178) so rescale [0, 255] maps directly to (14, 66, 178).
-    let r = [14.0f32; 4];
-    let g = [66.0f32; 4];
-    let b = [178.0f32; 4];
-    let slab = Arc::new(
-        GpuMultiBandSlab::upload_bands(&ctx.device, &[&r, &g, &b], 2, 2, 2).expect("upload slab"),
-    );
-    let rgba = coalescer
-        .submit(CoalescedJob::Rgb {
-            slab,
-            plan: OwnedCoordPlan::Separable1D {
-                u: vec![0.0, 1.0],
-                v: vec![0.0, 1.0],
-            },
-            mode: GpuColormapMode::Nearest,
-            rescale_min: [0.0, 0.0, 0.0],
-            rescale_max: [255.0, 255.0, 255.0],
-            nodata_fill: [0.0, 0.0, 0.0],
-            formula: GpuColorFormula::from_gamma_sigmoidal_sat(None, None, Some(2.0)),
-            lupton: None,
-            output: CoalescedOutput::Rgba8,
-        })
-        .expect("Rgb Saturation 2.0");
-    assert_eq!(
-        rgba[1], 61,
-        "LCH saturation must truncate linear-to-sRGB to match rio-tiler: expected G=61 for (14,66,178)@sat=2, got ({},{},{})",
-        rgba[0], rgba[1], rgba[2]
-    );
+    let [r, g, b] = [0, 1, 2].map(|i| pixels.map(|rgb| f32::from(rgb[i])));
+    let slab =
+        Arc::new(GpuMultiBandSlab::upload_bands(&ctx.device, &[&r, &g, &b], 2, 2, 2).unwrap());
+    let plan = OwnedCoordPlan::Separable1D {
+        u: vec![0., 1.],
+        v: vec![0., 1.],
+    };
+    let formula = GpuColorFormula::from_gamma_sigmoidal_sat(None, None, Some(2.));
+    let direct = CoalescedJob::Rgb {
+        slab: slab.clone(),
+        plan: plan.clone(),
+        mode: GpuColormapMode::Nearest,
+        rescale_min: [0.; 3],
+        rescale_max: [255.; 3],
+        nodata_fill: [0.; 3],
+        formula: formula.clone(),
+        lupton: None,
+        output: CoalescedOutput::Rgba8,
+    };
+    let expr = CoalescedJob::ExprRgb {
+        slab,
+        plan,
+        mode: GpuColormapMode::Nearest,
+        instrs: (0..3).map(GpuInstr::load_band).collect(),
+        lens: [1; 3],
+        rescale_min: [0.; 3],
+        rescale_max: [255.; 3],
+        formula,
+    };
+    for job in [direct, expr] {
+        let rgba = coalescer.submit(job).unwrap();
+        for (i, [r, g, b]) in expected.into_iter().enumerate() {
+            assert_eq!(
+                rgba[4 * i..4 * i + 4],
+                [r, g, b, 255],
+                "input {:?}",
+                pixels[i]
+            );
+        }
+    }
 }
 
 #[test]
