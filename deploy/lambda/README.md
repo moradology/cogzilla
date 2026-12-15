@@ -78,7 +78,7 @@ terraform apply \
 The module downloads the matching `cogzilla-lambda-v0.16.0-aarch64-unknown-linux-gnu.zip` automatically (or pass `zip_path = "/path/to/bootstrap.zip"` to use a local build). Tear down with `terraform destroy`.
 
 When `enable_cloudfront = true`, the distribution attaches:
-- A `viewer-request` CloudFront Function ([cloudfront_forwarded_headers.js](terraform/cloudfront_forwarded_headers.js)) and origin request policy that copy the viewer `Host` into `X-Forwarded-Host` and forward `X-Forwarded-Host` + `X-Forwarded-Proto` to Lambda without overriding the origin `Host` header, so TileJSON and OGC links point back to CloudFront (or any custom CNAME alias) instead of the raw Lambda Function URL.
+- A `viewer-request` CloudFront Function ([cloudfront_forwarded_headers.js](terraform/cloudfront_forwarded_headers.js)) and origin request policy that copy the viewer `Host` into `X-Forwarded-Host` and forward `X-Forwarded-Host` + `X-Forwarded-Proto` to Lambda without overriding the origin `Host` header, so, with proxy header trust enabled, TileJSON and OGC links point back to CloudFront (or any custom CNAME alias) instead of the raw Lambda Function URL.
 - A cache policy that whitelists `Accept` in both the cache key and origin request, preserving content negotiation (for example, `GET /colorMaps/viridis` returning `application/json`, `image/png`, or `text/html` as separate cached variants).
 
 ## Configuration
@@ -91,8 +91,16 @@ When `enable_cloudfront = true`, the distribution attaches:
 | `COGZILLA_ZARR_CACHE_MB` | `144` | Total Zarr byte-cache budget in MiB (`0` disables; set to `0` on COG-only Lambdas to reclaim headroom). |
 | `COGZILLA_PMTILES_CACHE_MB` | `80` | Total PMTiles byte-cache budget in MiB (`0` disables; set to `0` on COG-only Lambdas to reclaim headroom). |
 | `COGZILLA_ALLOWED_URL_PREFIXES` | *(open)* | Comma-separated URL prefixes (`s3://bucket/,https://...`). **Set this on public endpoints.** |
+| `COGZILLA_TRUST_PROXY_HEADERS` | `false` | Honor forwarded host, scheme, and prefix for generated links. Enable only behind a proxy that replaces client-supplied forwarded headers. |
+| `COGZILLA_PUBLIC_URL` | Unset | Fixed public base URL including the full path prefix. Overrides stage and forwarded headers for generated links. |
 | `COGZILLA_CACHE_CONTROL_MAX_AGE` | `3600` | `Cache-Control: public, max-age=<N>` header for CloudFront/CDN caching. |
 | `COGZILLA_MOSAIC` | | Optional `name=/path/to/catalog.json` pre-loaded at cold start. |
+
+### Stage prefixes
+
+When the public API Gateway path includes a named stage such as `/prod`, Lambda strips it for routing and restores it in generated links, including TileJSON and the OpenAPI link in `/docs`. This works with default settings. The stage takes precedence over `X-Forwarded-Prefix` even when proxy headers are trusted.
+
+For a proxy that exposes an additional path, set the full base, for example `COGZILLA_PUBLIC_URL=https://maps.example.com/tiles/prod`. With no public stage (including `$default`, Function URLs, and custom domains that hide the stage), a trusted proxy can supply `X-Forwarded-Prefix` directly.
 
 ## Production Tips
 

@@ -141,9 +141,9 @@ fn routed(req: Request) -> (String, Option<String>) {
     let (parts, _) = apply_stage_routing(req);
     let pq = parts.uri.path_and_query().map(|pq| pq.to_string());
     let prefix = parts
-        .headers
-        .get("x-forwarded-prefix")
-        .map(|v| v.to_str().unwrap().to_string());
+        .extensions
+        .get::<TrustedPathPrefix>()
+        .map(|prefix| prefix.0.clone());
     (pq.unwrap(), prefix)
 }
 
@@ -444,8 +444,8 @@ fn apigw_v2_event_json(
 }
 
 #[tokio::test]
-async fn apigw_v2_named_stage_strips_prefix_and_injects_forwarded_prefix() {
-    let engine = Arc::new(TileEngine::new(8 * 1024 * 1024).with_trust_proxy_headers(true));
+async fn apigw_v2_named_stage_routes_and_restores_landing_links_by_default() {
+    let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
     let json = apigw_v2_event_json(
         "GET",
         "/prod/colorMaps",
@@ -455,7 +455,7 @@ async fn apigw_v2_named_stage_strips_prefix_and_injects_forwarded_prefix() {
         None,
     );
     let req = fixture_request(&json);
-    let resp = lambda_handler(engine, req).await.unwrap();
+    let resp = lambda_handler(engine.clone(), req).await.unwrap();
     assert_eq!(resp.status(), 200);
     assert_eq!(
         resp.headers()
@@ -473,8 +473,7 @@ async fn apigw_v2_named_stage_strips_prefix_and_injects_forwarded_prefix() {
         other => panic!("expected Body::Text for /colorMaps, got {other:?}"),
     }
 
-    // Also verify landing page links include injected /prod prefix
-    let engine2 = Arc::new(TileEngine::new(8 * 1024 * 1024).with_trust_proxy_headers(true));
+    // Landing links use the public stage even without proxy trust.
     let root_json = apigw_v2_event_json(
         "GET",
         "/prod",
@@ -484,7 +483,7 @@ async fn apigw_v2_named_stage_strips_prefix_and_injects_forwarded_prefix() {
         None,
     );
     let root_req = fixture_request(&root_json);
-    let root_resp = lambda_handler(engine2, root_req).await.unwrap();
+    let root_resp = lambda_handler(engine, root_req).await.unwrap();
     assert_eq!(root_resp.status(), 200);
     match root_resp.body() {
         Body::Text(body) => {
@@ -546,30 +545,89 @@ async fn apigw_v2_default_stage_and_custom_domain_do_not_inject_stage_prefix() {
     }
 }
 
+async fn event_text(engine: &Arc<TileEngine>, json: &str) -> String {
+    let event = LambdaEvent::new(serde_json::from_str(json).unwrap(), Default::default());
+    let resp = handle_event(engine.clone(), event).await.unwrap();
+    assert_eq!(resp.status(), 200, "{:?}", resp.body());
+    let Body::Text(body) = resp.into_body() else {
+        panic!("expected a text response");
+    };
+    body
+}
+
 #[tokio::test]
-async fn apigw_v2_preserves_existing_x_forwarded_prefix() {
-    let engine = Arc::new(TileEngine::new(8 * 1024 * 1024).with_trust_proxy_headers(true));
-    let json = apigw_v2_event_json(
-        "GET",
-        "/prod",
-        "f=json",
-        "prod",
-        r#"{"host":"edge.example.com","x-forwarded-proto":"https","x-forwarded-prefix":"/custom"}"#,
-        None,
-    );
-    let req = fixture_request(&json);
-    let resp = lambda_handler(engine, req).await.unwrap();
-    assert_eq!(resp.status(), 200);
-    match resp.body() {
-        Body::Text(body) => {
-            assert!(
-                body.contains("https://edge.example.com/custom/"),
-                "caller x-forwarded-prefix must be preserved, got: {body}"
-            );
-            assert!(!body.contains("/prod/"));
-        }
-        other => panic!("expected Body::Text, got {other:?}"),
+async fn public_stage_wins_in_tilejson_and_docs_with_or_without_proxy_trust() {
+    let (defaults, _) = Config::from_lookup(&|_| None);
+    let engine = boot_engine(Some(defaults.engine_boot_config()), &[], false)
+        .await
+        .unwrap();
+    assert!(!engine.trust_proxy_headers());
+    let trusted = Arc::new(TileEngine::new(8 * 1024 * 1024).with_trust_proxy_headers(true));
+    // Checked-in georeferenced TIFF keeps this regression independent of generated fixtures.
+    let cog = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fuzz/seeds/http_file/deflate_uint8_p1_1.tif")
+        .canonicalize()
+        .unwrap();
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("url", &cog.to_string_lossy())
+        .finish();
+    let forwarded = r#"{"host":"api.example.com","x-forwarded-prefix":"/fake","x-forwarded-host":"edge.example.com","x-forwarded-proto":"http"}"#;
+    for (engine, headers, origin) in [
+        (
+            &engine,
+            r#"{"host":"api.example.com"}"#,
+            "https://api.example.com",
+        ),
+        (&engine, forwarded, "https://api.example.com"),
+        (&trusted, forwarded, "http://edge.example.com"),
+    ] {
+        let event = apigw_v2_event_json(
+            "GET",
+            "/prod/cog/WebMercatorQuad/tilejson.json",
+            &query,
+            "prod",
+            headers,
+            None,
+        );
+        let body = event_text(engine, &event).await;
+        let tilejson: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let tile = tilejson["tiles"][0].as_str().unwrap();
+        assert!(
+            tile.starts_with(&format!("{origin}/prod/cog/tiles/WebMercatorQuad/")),
+            "{tile}"
+        );
+
+        let event = apigw_v2_event_json("GET", "/prod/docs", "", "prod", headers, None);
+        let docs = event_text(engine, &event).await;
+        assert!(docs.contains(r#"url:"/prod/openapi.json""#), "{docs}");
     }
+    let v1 = apigw_v1_event_json("/docs", "{}", "prod", "/prod/docs");
+    assert!(
+        event_text(&engine, &v1)
+            .await
+            .contains(r#"url:"/prod/openapi.json""#)
+    );
+}
+
+#[tokio::test]
+async fn proxy_prefix_requires_trust_and_a_public_url_can_include_both_paths() {
+    let headers = r#"{"host":"api.example.com","x-forwarded-prefix":"/tiles"}"#;
+    let event = apigw_v2_event_json("GET", "/docs", "", "$default", headers, None);
+    for (trust, prefix) in [(false, ""), (true, "/tiles")] {
+        let engine = Arc::new(TileEngine::new(1024).with_trust_proxy_headers(trust));
+        let docs = event_text(&engine, &event).await;
+        assert!(
+            docs.contains(&format!(r#"url:"{prefix}/openapi.json""#)),
+            "{docs}"
+        );
+    }
+
+    let engine = Arc::new(
+        TileEngine::new(1024).with_public_url(Some("https://maps.example.com/tiles/prod".into())),
+    );
+    let event = apigw_v2_event_json("GET", "/prod/docs", "", "prod", headers, None);
+    let docs = event_text(&engine, &event).await;
+    assert!(docs.contains(r#"url:"/tiles/prod/openapi.json""#), "{docs}");
 }
 
 #[tokio::test]

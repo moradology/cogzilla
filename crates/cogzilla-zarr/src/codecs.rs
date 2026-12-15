@@ -1,6 +1,6 @@
 //! Zarr chunk codec chain execution: bytes -> native-endian C-order sample bytes.
 //!
-//! Reuses `libdeflater` (`gzip`, `zlib`) and `zstd-sys` (`zstd`) already linked by the workspace,
+//! Reuses `cogzilla-codec` for `gzip`, `zlib`, `zstd`, and optional `brotli`,
 //! plus `lz4` (raw numcodecs block + frame, decoded with `lz4_flex` in safe mode), `shuffle`, `bitshuffle`,
 //! `bytes` endianness, and `transpose`.
 
@@ -18,7 +18,23 @@ pub use crate::codec_primitives::{
 };
 
 /// Human-readable list of codecs supported by this build (included in `UnsupportedCodec` errors).
-pub const SUPPORTED_CODECS: &str = "bytes, transpose, crc32c, fletcher32, gzip, zlib, zstd, lz4, blosc, shuffle, bitshuffle, bitround, quantize, fixedscaleoffset, delta, astype, pcodec";
+pub const SUPPORTED_CODECS: &str = {
+    macro_rules! codecs {
+        ($optional:literal) => {
+            concat!(
+                "bytes, transpose, crc32c, fletcher32, gzip, zlib, zstd, lz4, blosc, shuffle, ",
+                "bitshuffle, bitround, quantize, fixedscaleoffset, delta, astype, vlen-utf8",
+                $optional
+            )
+        };
+    }
+    match (cfg!(feature = "brotli"), cfg!(feature = "pcodec")) {
+        (true, true) => codecs!(", brotli, pcodec"),
+        (true, false) => codecs!(", brotli"),
+        (false, true) => codecs!(", pcodec"),
+        (false, false) => codecs!(""),
+    }
+};
 
 /// Compute HDF5 `H5_checksum_fletcher32` (`numcodecs.Fletcher32` compatible) over `data`:
 /// 16-bit big-endian word pairs summed with `sum1 = 0, sum2 = 0` mod `65535`, odd trailing byte
@@ -76,6 +92,8 @@ enum Compressor {
     Gzip,
     Zlib,
     Zstd,
+    #[cfg(feature = "brotli")]
+    Brotli,
     Lz4,
     Blosc,
 }
@@ -90,6 +108,8 @@ impl Compressor {
             "gzip" => Ok(Self::Gzip),
             "zlib" => Ok(Self::Zlib),
             "zstd" => Ok(Self::Zstd),
+            #[cfg(feature = "brotli")]
+            "brotli" => Ok(Self::Brotli),
             "lz4" => Ok(Self::Lz4),
             "blosc" => Ok(Self::Blosc),
             _ => Err(ZarrError::UnsupportedCodec {
@@ -146,6 +166,8 @@ fn decompress_bytes_stage(
         Compressor::Gzip => run_capped("gzip", CompressionCodec::Gzip),
         Compressor::Zlib => run_capped("zlib", CompressionCodec::Deflate),
         Compressor::Zstd => run_capped("zstd", CompressionCodec::Zstd),
+        #[cfg(feature = "brotli")]
+        Compressor::Brotli => run_capped("brotli", CompressionCodec::Brotli),
         Compressor::Lz4 => decompress_lz4(
             buf,
             exact_expected.unwrap_or(MAX_DECODED_CHUNK_BYTES),

@@ -180,6 +180,22 @@ async fn empty_group_and_root_array_and_missing_store() {
     assert!(matches!(err, ZarrError::NotAZarrStore { .. }), "{err}");
 }
 
+#[test]
+fn fs_store_reads_without_tokio() {
+    use futures_util::FutureExt;
+
+    let store = FsStore::new(env!("CARGO_MANIFEST_DIR"));
+    let expected = include_bytes!("../../Cargo.toml");
+    async {
+        let bytes = store.get("Cargo.toml").await.unwrap();
+        assert_eq!(bytes.as_deref(), Some(expected.as_slice()));
+        let range = store.get_range("Cargo.toml", 1, 4).await.unwrap();
+        assert_eq!(range.as_deref(), Some(&expected[1..4]));
+    }
+    .now_or_never()
+    .expect("filesystem reads should complete inline outside Tokio");
+}
+
 #[tokio::test]
 async fn fs_store_rejects_path_traversal_and_absolute_keys() {
     let base = std::env::temp_dir().join(format!(

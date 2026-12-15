@@ -46,11 +46,11 @@ pub fn parse_v2_dtype(s: &str) -> Result<(SampleType, Endianness), ZarrError> {
         Some('|') | Some('=') => (Endianness::Little, chars.as_str()),
         _ => (Endianness::Little, s),
     };
-    let dt = parse_v2_dtype_code(rest)?;
+    let dt = parse_v2_dtype_code(rest, s)?;
     Ok((dt, endian))
 }
 
-fn parse_v2_dtype_code(rest: &str) -> Result<SampleType, ZarrError> {
+fn parse_v2_dtype_code(rest: &str, original: &str) -> Result<SampleType, ZarrError> {
     match rest {
         "b1" => Ok(SampleType::Bool),
         "i1" => Ok(SampleType::Int8),
@@ -66,7 +66,7 @@ fn parse_v2_dtype_code(rest: &str) -> Result<SampleType, ZarrError> {
         "f8" => Ok(SampleType::Float64),
         "c8" => Ok(SampleType::CFloat32),
         "c16" => Ok(SampleType::CFloat64),
-        other => Err(ZarrError::UnsupportedSampleType(other.to_string())),
+        _ => Err(ZarrError::UnsupportedSampleType(original.to_string())),
     }
 }
 
@@ -83,7 +83,7 @@ pub fn parse_codec_dtype(s: &str) -> Result<(SampleType, Option<Endianness>), Za
         Some('|') | Some('=') => (None, chars.as_str()),
         _ => (None, s),
     };
-    let dt = parse_v2_dtype_code(rest)?;
+    let dt = parse_v2_dtype_code(rest, s)?;
     Ok((dt, endian))
 }
 
@@ -95,7 +95,7 @@ pub(super) fn parse_v2_string_dtype(
     let (endian, rest) = match chars.next() {
         Some('<') => (Endianness::Little, chars.as_str()),
         Some('>') => (Endianness::Big, chars.as_str()),
-        Some('|') => (Endianness::Little, chars.as_str()),
+        Some('|') | Some('=') => (Endianness::Little, chars.as_str()),
         _ => (Endianness::Little, s),
     };
     if let Some(len_str) = rest.strip_prefix('S') {

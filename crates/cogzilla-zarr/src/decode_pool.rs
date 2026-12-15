@@ -51,7 +51,7 @@ const PARALLEL_MIN_BYTES_RAW_CONCURRENT: usize = 4 * 1024 * 1024;
 pub(crate) enum DecodeClass {
     /// No compression codecs (only `bytes`/`endian` or empty chain).
     BytesOnly,
-    /// Standalone entropy codec (`zstd`, `gzip`, `zlib`).
+    /// Standalone entropy codec (`zstd`, `gzip`, `zlib`, `brotli`).
     EntropyCoded,
     /// Blosc container wrapping a compressed sub-codec (e.g. `zstd`, `zlib`, `lz4`, `lz4hc`).
     BloscCompressed,
@@ -82,7 +82,7 @@ impl DecodeWork {
             let name = crate::codecs::canonical_codec_name(&codec.name);
             match name {
                 "bytes" | "endian" => {}
-                "zstd" | "gzip" | "zlib" => {
+                "zstd" | "gzip" | "zlib" | "brotli" => {
                     has_entropy = true;
                     has_non_bytes = true;
                 }

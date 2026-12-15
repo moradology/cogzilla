@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
+use cogzilla_api::http::TrustedPathPrefix;
 use cogzilla_api::{Config, TileEngine, boot_engine, handle_bytes_request, is_binary_content_type};
 use lambda_http::{
     Body, Error, LambdaEvent, Request, RequestExt, Response, TransformResponse,
@@ -242,13 +243,10 @@ fn apply_stage_routing(event: Request) -> (lambda_http::http::request::Parts, Bo
         if let Some(uri) = with_path(&parts.uri, &route) {
             parts.uri = uri;
         }
-        // Inject `x-forwarded-prefix: /{stage}` only when the public URL carries the stage, and
-        // never override a caller-supplied value (trust is decided by the engine downstream).
-        if let Some(prefix) = stage_prefix
-            && !parts.headers.contains_key("x-forwarded-prefix")
-            && let Ok(hv) = lambda_http::http::HeaderValue::from_str(&prefix)
-        {
-            parts.headers.insert("x-forwarded-prefix", hv);
+        // Only the event context can establish a public stage, regardless of proxy trust.
+        if let Some(prefix) = stage_prefix {
+            parts.headers.remove("x-forwarded-prefix");
+            parts.extensions.insert(TrustedPathPrefix(prefix));
         }
     }
     // ALB multi-value headers are merged only after lambda_http builds the URI.
@@ -367,8 +365,20 @@ async fn lambda_handler(engine: Arc<TileEngine>, event: Request) -> Result<Respo
 
 async fn handle_event(
     engine: Arc<TileEngine>,
-    ev: LambdaEvent<LambdaRequest>,
+    mut ev: LambdaEvent<LambdaRequest>,
 ) -> Result<Response<Body>, Error> {
+    // lambda_http otherwise copies the forwarded scheme into the URI before the
+    // engine can apply its trust policy. API Gateway and Function URLs use HTTPS.
+    if !engine.trust_proxy_headers() {
+        let headers = match &mut ev.payload {
+            LambdaRequest::ApiGatewayV1(e) => Some(&mut e.headers),
+            LambdaRequest::ApiGatewayV2(e) => Some(&mut e.headers),
+            LambdaRequest::Alb(_) => None,
+        };
+        if let Some(headers) = headers {
+            headers.remove("x-forwarded-proto");
+        }
+    }
     if !event_is_convertible(&ev.payload) {
         return Ok(Response::builder()
             .status(400)

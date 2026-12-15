@@ -9,7 +9,7 @@ Supports Zarr v2 (`.zarray`/`.zattrs`/`.zmetadata`), Zarr v3 (`zarr.json`, `shar
 - `ZarrArray::open` & `ZarrArray::read_window` — high-level array handle with exact pixel-window reads and native 64-bit coordinate labels.
 - `ZarrHierarchy::open`, `ArrayMeta`, `GroupView`, `MultiscalePyramid` — Zarr v2/v3 metadata and hierarchy inspection.
 - `ZarrStore`, `MemoryStore`, `FsStore`, `KerchunkStore`, `IcechunkStore` — pluggable async chunk stores and virtual manifests.
-- `decode_chunk_bytes`, `ShardingConfig`, `ShardIndexCache`, `SUPPORTED_CODECS` — Zarr v2/v3 codec pipeline (`blosc`, `zstd`, `zlib`, `gzip`, `lz4`, `shuffle`, `bitshuffle`, `fletcher32`, `crc32c`, `fixedscaleoffset`, `delta`, `astype`, `quantize`, `bitround`, `pcodec`, `vlen-utf8`).
+- `decode_chunk_bytes`, `ShardingConfig`, `ShardIndexCache`, `SUPPORTED_CODECS` — Zarr v2/v3 codec pipeline (`bytes`, `transpose`, `crc32c`, `fletcher32`, `gzip`, `zlib`, `zstd`, `lz4`, `blosc`, `shuffle`, `bitshuffle`, `bitround`, `quantize`, `fixedscaleoffset`, `delta`, `astype`, `vlen-utf8`, plus `brotli` and `pcodec` with their default features enabled).
 - `resolve_crs`, `resolve_geo`, `ZarrGrid`, `RectilinearGrid`, `CurvilinearGrid2D`, `parse_sel_params`, `ZarrCaps`.
 
 ## Installation
@@ -72,6 +72,24 @@ assert!(caps.max_chunks_per_request > 0);
 - `brotli` — enables Brotli decompression.
 - `pcodec` — enables `pco` numerical codec support.
 - Disable `c-codecs` (and `native-io` for WASM) for a 100% pure-Rust build.
+
+## Environment
+
+`ZarrCaps::global()` reads the first four limits once per process. Use positive integers.
+`ZarrArray::open` uses these caps by default. Call `.with_caps(...)` to override them for one array.
+Virtual stores cache the last two settings separately on first use.
+
+| Variable | Default | Scope |
+| --- | --- | --- |
+| `COGZILLA_ZARR_MAX_CHUNKS_PER_REQUEST` | 256 | Covering chunks per request |
+| `COGZILLA_ZARR_MAX_DECODED_WINDOW_BYTES` | 268435456 | Total decoded bytes across covering chunks |
+| `COGZILLA_ZARR_MAX_COORD_BYTES` | 67108864 | Combined decoded bytes for 2-D latitude and longitude arrays |
+| `COGZILLA_ZARR_MAX_TIMESERIES_CHUNKS` | 4096 | Unique chunks per timeseries request |
+| `COGZILLA_ZARR_MAX_MANIFEST_BYTES` | 33554432 | Decompressed Icechunk metadata bytes, from 1024 through 536870912 |
+| `COGZILLA_ALLOWED_URL_PREFIXES` | Unset | Comma-separated URL and filesystem prefixes for external Kerchunk and Icechunk targets |
+
+An unset allowlist adds no prefix restrictions. Remote stores still cannot reference local files.
+A set value containing only whitespace, commas, or no characters denies all external targets and logs a warning.
 
 ## Pre-1.0 Compatibility
 
