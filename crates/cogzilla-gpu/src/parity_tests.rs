@@ -530,3 +530,75 @@ fn terrain_gaussian_cancellation_and_tri_range() {
         }
     }
 }
+
+#[test]
+fn tpi_flat_planes_and_offset_relief() {
+    let Some(ctx) = context::test_gpu_context("tpi_flat_planes_and_offset_relief") else {
+        return;
+    };
+    let gpu = GpuCoalescer::new(&ctx, 1, 0);
+    let render = |dem: &[f32], n: usize, radius| {
+        let side = n as u32;
+        let slab = Arc::new(GpuSlab::upload(&ctx.device, dem, side, side, side).unwrap());
+        let axis: Vec<_> = (0..n).map(|x| x as f32).collect();
+        gpu.submit(CoalescedJob::Terrain {
+            slab,
+            plan: plan(&axis, &axis),
+            mode: GpuColormapMode::Nearest,
+            alg: DemAlgorithm::Tpi {
+                radius,
+                radius_m: None,
+                normalize: false,
+            },
+            pixel_size_x_m: 1.,
+            pixel_size_y_m: 1.,
+            rescale_min: 0.,
+            rescale_max: 255.,
+            lut_u32: [0; 256],
+            formula: None,
+            output: CoalescedOutput::RawF32,
+        })
+        .unwrap()
+    };
+    for (n, r, z) in [
+        (2, 1, 1000.),
+        (3, 1, 1_000_000.125),
+        (3, 2, 1000.1),
+        (3, 1, 2f32.powi(126)),
+        (5, 2, 2f32.powi(126)),
+    ] {
+        let bytes = render(&vec![z; n * n], n, r);
+        for i in 0..n * n {
+            let value = sample(&bytes, i);
+            assert_eq!(value.to_bits(), 0, "r={r}, z={z}, i={i}: {value}");
+        }
+    }
+    let n = 9;
+    for r in [1, 2] {
+        let mut dem = vec![f32::NAN; n * n];
+        for case in 0..3 {
+            if case == 1 {
+                dem[n * n / 2] = 1_000_000.;
+            }
+            if case == 2 {
+                for (i, z) in dem.iter_mut().enumerate() {
+                    if i % 7 != 0 {
+                        *z = 1_000_000. + (i * i % 23) as f32;
+                    }
+                }
+            }
+            let bytes = render(&dem, n, r);
+            // Compare interior pixels with the kernel using the surrounding input as halo.
+            let halo = r as usize;
+            let w = n - 2 * halo;
+            let expected = cogzilla_kernel::eval_tpi_windowed(&dem, w, w, halo);
+            for (i, want) in expected.into_iter().enumerate() {
+                let got = sample(&bytes, (i / w + halo) * n + i % w + halo);
+                assert!(
+                    (got.is_nan() && want.is_nan()) || (got - want).abs() < 2e-6,
+                    "case={case}, r={r}, i={i}: {got} vs {want}"
+                );
+            }
+        }
+    }
+}
