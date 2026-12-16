@@ -139,25 +139,25 @@ needless_range_loop = "allow"
 [workspace.dependencies]
 # Extracted external crates (moradology/*).
 isoline = "0.1"
-cmaps = "0.1"
-zarr-virtual = "0.1"
-cog-header = "0.2"
-deltiff = "0.2"
+cmaps = "0.2"
+zarr-virtual = "0.2"
+cog-header = "0.3"
+deltiff = "0.3"
 tifflzw = "0.1"
-jxlite = "0.2"
+jxlite = "0.3"
 pnjet = { version = "0.1", default-features = false }
 pure-proj = "0.1"
 pure-proj-core = { version = "0.1", features = ["std"] }
 pure-proj-sensor = { version = "0.1", features = ["std"] }
-exactcover = { version = "0.1", default-features = false }
-rastermath = "0.1"
+exactcover = { version = "0.2", default-features = false }
+rastermath = "0.2"
 # Internal publishable workspace crates (lockstep version with [workspace.package]).
 # Crates with default features set `default-features = false` here so members can
 # opt into minimal/WASM feature sets cleanly under Rust 1.88 workspace inheritance
 # (members wanting defaults pass `default-features = true`).
 cogzilla-rt = { version = "0.16.1", path = "crates/cogzilla-rt" }
 cogzilla-raster = { version = "0.16.1", path = "crates/cogzilla-raster" }
-blosc-decode = "0.1"
+blosc-decode = "0.2"
 cogzilla-codec = { version = "0.16.1", path = "crates/cogzilla-codec", default-features = false }
 cogzilla-proj = { version = "0.16.1", path = "crates/cogzilla-proj" }
 cogzilla-tiff = { version = "0.16.1", path = "crates/cogzilla-tiff", default-features = false }

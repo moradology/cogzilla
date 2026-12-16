@@ -840,6 +840,11 @@ impl ArrayMeta {
             zarr_virtual::ChunkKeyEncoding::Default { separator } => {
                 ChunkKeyEncoding::Default { separator }
             }
+            _ => {
+                return Err(ZarrError::UnsupportedOperation {
+                    detail: "unsupported chunk_key_encoding".into(),
+                });
+            }
         };
 
         let attributes = meta.attributes.clone();

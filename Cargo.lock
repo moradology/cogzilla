@@ -485,9 +485,9 @@ dependencies = [
 
 [[package]]
 name = "blosc-decode"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c3837da6589592ad0f3394e8ccc5c2e3853c6b5c78b1bbc4bc45242ab2d02c7"
+checksum = "302f49e6c0521fc41d23bbcb5522bfc4f88e08075ea2c36c6b36f57bd4260b88"
 
 [[package]]
 name = "borsh"
@@ -511,17 +511,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "brotli"
-version = "8.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5cc91aac060a7a1e25823bdccbfb6af1875b88f17c6daac97894eed8207166b3"
-dependencies = [
- "alloc-no-stdlib 2.0.4",
- "alloc-stdlib 0.2.4",
- "brotli-decompressor 5.0.3",
 ]
 
 [[package]]
@@ -702,9 +691,9 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cmaps"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47b8baf59504631c8cdf215357ed1bcf54b30411e5fb5dc0a6c20fc77df656a5"
+checksum = "c316989aae6be4e058389bf80aca0e961547d724085fb2b1bc432e33e825cd21"
 dependencies = [
  "serde",
  "serde_json",
@@ -729,9 +718,9 @@ dependencies = [
 
 [[package]]
 name = "cog-header"
-version = "0.2.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64df0a9b3c8d2306adf364d2270ad3badf172a2c09531786e64b30fdb3325bdc"
+checksum = "bd8b9992bd564f293beb8f62c7c9bca5655038fa2f00db9992d52b0140ace4a3"
 dependencies = [
  "libm",
  "pure-proj-core",
@@ -833,7 +822,7 @@ dependencies = [
 name = "cogzilla-codec"
 version = "0.16.1"
 dependencies = [
- "brotli 9.1.5",
+ "brotli",
  "cogzilla-raster",
  "cogzilla-rt",
  "crc32fast",
@@ -1394,9 +1383,9 @@ dependencies = [
 
 [[package]]
 name = "deltiff"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "531ecea1315e7a6f62f28033c167f272adeb17d143453066d34b9026fa858a3c"
+checksum = "9fcc62c058b2b660ee95cc3aee48a6e6cd1fbadcbc144d53424beba69b2c764e"
 
 [[package]]
 name = "der"
@@ -1559,9 +1548,9 @@ dependencies = [
 
 [[package]]
 name = "exactcover"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6d98523bb6b4d1f0f8c3ba1fb25eb4f9e9b0247a29d0b43fcfc34de256311f0"
+checksum = "e7a6f12f2a51126aef7dec98d295727fa0da3c5b393fbcf2d8067f44d7c85495"
 dependencies = [
  "isoline",
  "pure-proj",
@@ -2224,9 +2213,9 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "isoline"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b0418f4840198efa1e5fa2b7e9032bad907679aa4f3ffda816d2af86fd45c70"
+checksum = "20ed398a4271fd84ac1bca4e7ae6179a421cddf0e7c457cd5d5740c411b0790c"
 
 [[package]]
 name = "itertools"
@@ -2476,9 +2465,9 @@ dependencies = [
 
 [[package]]
 name = "jxlite"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10f5840fbc3cbe128e3d8790cc45812caf435b56727dc9d42983fe69499ced9b"
+checksum = "d6842ddb79573ee9557ec63af5afee3c732bfa7042595e28e596f4caadfb079d"
 
 [[package]]
 name = "khronos-egl"
@@ -3212,12 +3201,12 @@ dependencies = [
 
 [[package]]
 name = "parqour"
-version = "0.1.1"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb382f1362db29d8d43aee67009615b4ea3970fd69c092e3e7dacfd2db67c90c"
+checksum = "e5679c97a6564a74dffc1a4ef4d048069a2a498a1602c35223eb1a8a5107c7b4"
 dependencies = [
  "blosc-decode",
- "brotli 8.0.4",
+ "brotli",
  "serde_json",
  "snap",
  "thiserror",
@@ -3331,9 +3320,9 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "pnjet"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2d01a87daddb93c163b44173a5212700d779369b9e3d334eaeb4843573bc491"
+checksum = "847b7053c673fa7a311787feea286d0f9e62bcb085633a0d9cb4e47e2d43091e"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -3481,9 +3470,9 @@ dependencies = [
 
 [[package]]
 name = "pure-proj"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7d981238424872226f837f697eb3c2c3e172759d8a58568709d5fee5a606815"
+checksum = "a998f7eb68cb4eceeba600466e845facf3a551630ed2914264712f8a4d85a6da"
 dependencies = [
  "pure-proj-core",
  "pure-proj-sensor",
@@ -3493,18 +3482,18 @@ dependencies = [
 
 [[package]]
 name = "pure-proj-core"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d79f0e4a22b24ce3afa4b09f55754394e232d4525015f1742de37b98e300eab"
+checksum = "0f1bbe11607936bd596511228ae80d93ff47e61821ca973e966f003c05aaccdb"
 dependencies = [
  "libm",
 ]
 
 [[package]]
 name = "pure-proj-sensor"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b0277b5ad6f5bb9729a67992881e6a8a64cac5314440d077aa6a152fa65f5ef"
+checksum = "765702499b6ca483a0790174c8efa8cb8274c296de808e987480179c59e67e23"
 dependencies = [
  "libm",
  "pure-proj-core",
@@ -3763,9 +3752,9 @@ checksum = "ca45419789ae5a7899559e9512e58ca889e41f04f1f2445e9f4b290ceccd1d08"
 
 [[package]]
 name = "rastermath"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f95de64d0661ff200ddf04a7669492b560b349acae0f0c5912f82d907dd8b1e5"
+checksum = "4606e2d15f91735bf62d7d603c43ce3c4b38a712d80eaf5daef37a8a69e39f70"
 
 [[package]]
 name = "rav1e"
@@ -4412,9 +4401,9 @@ dependencies = [
 
 [[package]]
 name = "tifflzw"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a48de85f0cf2ac615819f19d20ce8807b248cfe6ebbe53b393cfac711d3a468"
+checksum = "dfd9819cd024d2a1148d69aa256b2d0d9199124818a7dcb775f3c6bb7c646cc7"
 
 [[package]]
 name = "time"
@@ -5639,11 +5628,11 @@ dependencies = [
 
 [[package]]
 name = "zarr-virtual"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9519d69e7f356bd5fc0bd6145314ac798c8a2fc6e42fe2fc8aa4c5fd328493bd"
+checksum = "64b553021ada7428f50a3ee0a8971d92b1053e7f454f805b153188c0a8fba6f9"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "futures-util",
  "ruzstd",

@@ -3605,9 +3605,10 @@ fn contains_singular_point(crs: &CrsModel, [w, s, e, n]: [f64; 4]) -> bool {
     })
 }
 
-/// `pure-proj`'s Transverse Mercator forward returns NaN beyond these geodetic limits in
-/// radians, well short of its singular points 90 degrees from the central meridian.
-const TM_MAX_DLON_RAD: f64 = 1.32;
+/// `pure-proj`'s Transverse Mercator forward returns NaN beyond `|dlon| > 1.32` or `|eta| > 2.07`
+/// (`asinh(tan(1.32)) ≈ 2.0706 > 2.07` at the equator), well short of its singular points 90
+/// degrees from the central meridian. `1.30` rad stays strictly inside `MAX_ETA` at all latitudes.
+const TM_MAX_DLON_RAD: f64 = 1.30;
 const TM_MAX_LAT_RAD: f64 = 1.56;
 
 /// Intersect `[w, s, e, n]` (with `w <= e` in `-180..=180`) with the Transverse Mercator

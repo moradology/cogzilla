@@ -274,6 +274,7 @@ impl ContourExtractSpec {
 
 /// Styling / algorithmic pipeline for [`crate::DatasetReader::render`].
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum RenderStyle {
     /// Single-band grayscale or colormapped rendering (default: band 1, rescale `(0.0, 255.0)`,
     /// [`ColormapName::Grayscale`]).
