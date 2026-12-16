@@ -181,3 +181,20 @@ fn all_assets_excludes_tiff_sidecars() {
         ["explicit", "red"]
     );
 }
+
+#[test]
+fn stac_named_band_precedence_and_positions() {
+    let names = asset_band_names(
+        &serde_json::json!({"bands":[{},{"name":"b04"},{"name":"b08","common_name":"other","eo:common_name":"nir"}],"eo:bands":[{"name":"legacy"}]}),
+    );
+    assert_eq!(
+        resolve_band_names("B", &names, "nir,b04,nir").unwrap(),
+        [3, 2, 3]
+    );
+    for name in ["b08", "other", "legacy", "bogus", ""] {
+        assert!(matches!(
+            resolve_band_names("B", &names, name),
+            Err(TilerError::BadRequest(_))
+        ));
+    }
+}

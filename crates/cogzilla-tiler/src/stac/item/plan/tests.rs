@@ -258,6 +258,7 @@ fn band_selection_precedence_own_expr_and_zarr_opts() {
 
     // 1. `entry.bands` wins over `asset_bidx_by_name` and `top_bidx`; Zarr opts & own_expr propagate.
     let spec = AssetSpec {
+        band_names: None,
         name: "red".into(),
         bands: Some(vec![3, 1]),
         expression: Some("b1 * 0.0001".into()),

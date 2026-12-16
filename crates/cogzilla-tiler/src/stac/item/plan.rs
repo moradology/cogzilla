@@ -24,6 +24,7 @@ pub struct StacZarrSlotOpts {
 pub struct AssetSpec {
     pub name: String,
     pub bands: Option<Vec<u16>>,
+    pub band_names: Option<String>,
     pub expression: Option<String>,
     pub variable: Option<String>,
     pub group: Option<String>,
@@ -121,7 +122,12 @@ pub fn plan_multi_epoch_stac(
             )));
         }
         let explicit_bidx = entry
-            .and_then(|e| e.bands.clone())
+            .and_then(|e| e.band_names.as_deref())
+            .map(|names| {
+                super::resolve_band_names(asset_name, &item.assets[asset_name].band_names, names)
+            })
+            .transpose()?
+            .or_else(|| entry.and_then(|e| e.bands.clone()))
             .or_else(|| {
                 asset_bidx_by_name
                     .iter()

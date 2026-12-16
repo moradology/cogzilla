@@ -29,6 +29,25 @@ use std::sync::Arc;
 use crate::http::query::AssetEntry;
 use crate::stac::resolve_stac_assets_poly;
 
+pub(super) fn bind_stac_band_names(
+    pq: &mut ParsedQuery,
+    item: &StacItem,
+) -> Result<(), TilerError> {
+    for entry in &mut pq.asset_entries {
+        let Some(names) = entry.band_names.take() else {
+            continue;
+        };
+        let meta = item.assets.get(&entry.name).ok_or_else(|| {
+            TilerError::NotFound(format!("STAC asset '{}' not found", entry.name))
+        })?;
+        let bands =
+            cogzilla_tiler::stac::item::resolve_band_names(&entry.name, &meta.band_names, &names)?;
+        entry.bands = Some(bands.clone());
+        pq.asset_bidx.push((entry.name.clone(), bands));
+    }
+    Ok(())
+}
+
 fn stac_slots<'a>(
     pq: &'a ParsedQuery,
     names: &'a [String],

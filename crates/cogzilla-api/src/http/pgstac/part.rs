@@ -75,7 +75,7 @@ pub(super) async fn part_image_of(
         let tiff = matches!(ext.or(pq.format_param.as_deref()), Some("tif" | "tiff")) && pq.algorithm.is_none();
         let ext = if tiff { Some("npy") } else { ext };
         pq.errors.retain(|e| !own_size_error(e));
-        let query = check_mosaic_query(&pq, pairs)?;
+        let mut query = check_mosaic_query(&pq, pairs)?;
         let nearest = query.resampling == ResampleMode::Nearest && query.reproject == ResampleMode::Nearest;
         let planes_can = planes_read_all(&pq, &query);
         let custom = pq
@@ -115,6 +115,10 @@ pub(super) async fn part_image_of(
         let grid = if mercator || arbitrary_crs || pq.nodata.is_some() { None } else { part_grid(size, bbox) };
         let items = pixel_items(ctx, pg, &PixelItemsQuery { geometry, source, limits: query.limits, names: &names, grid, lookup: query.lookup }).await.map_err(|e| db_error(&e))?;
         if items.is_empty() { return Ok(no_content()); }
+        if !query.named_bands.is_empty() {
+            query.bind_scene_bands(&items)?;
+            if arbitrary_crs { renderer_assets(&mut pq, &query)?; }
+        }
         let scenes = collect_scenes(&items, &names)?;
 
         let engine = ctx.engine;

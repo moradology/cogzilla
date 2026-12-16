@@ -128,7 +128,40 @@ pub(super) fn parse_assets(pairs: &[(String, String)]) -> Result<Vec<AssetSpec>,
         .map_err(param_error)
 }
 
+/// Raster mosaics share one index vector across scenes. Refuse inconsistent
+/// layouts instead of reading the wrong band from later items.
+pub(super) fn bind_named_bands<'a>(
+    specs: &mut [AssetSpec],
+    selectors: &[(usize, String)],
+    items: impl Iterator<Item = &'a cogzilla_pgstac::MosaicItem>,
+) -> Result<(), TilerError> {
+    use cogzilla_tiler::stac::item::{asset_band_names, resolve_band_names};
+    if selectors.is_empty() {
+        return Ok(());
+    }
+    for (i, item) in items.enumerate() {
+        for (slot, names) in selectors {
+            let spec = &mut specs[*slot];
+            let metadata = item
+                .assets
+                .get(&spec.name)
+                .map(asset_band_names)
+                .unwrap_or_default();
+            let indexes = resolve_band_names(&spec.name, &metadata, names)?;
+            if i > 0 && spec.indexes.as_ref() != Some(&indexes) {
+                return Err(TilerError::BadRequest(format!(
+                    "inconsistent band positions for asset '{}' across mosaic items",
+                    spec.name
+                )));
+            }
+            spec.indexes = Some(indexes);
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct MosaicQuery {
+    pub(super) named_bands: Vec<(usize, String)>,
     pub(super) assets: Vec<AssetSpec>,
     pub(super) asset_as_band: bool,
     pub(super) limits: SearchLimits,
@@ -137,6 +170,32 @@ pub(super) struct MosaicQuery {
     pub(super) lookup: Lookup,
     pub(super) selection: Option<Selection>,
     pub(super) quality_expr: Option<String>,
+}
+
+impl MosaicQuery {
+    pub(super) fn resolved_assets<'a>(
+        &self,
+        items: impl Iterator<Item = &'a cogzilla_pgstac::MosaicItem>,
+    ) -> Result<std::borrow::Cow<'_, [AssetSpec]>, TilerError> {
+        if self.named_bands.is_empty() {
+            return Ok(std::borrow::Cow::Borrowed(&self.assets));
+        }
+        let mut assets = self.assets.clone();
+        bind_named_bands(&mut assets, &self.named_bands, items)?;
+        Ok(std::borrow::Cow::Owned(assets))
+    }
+
+    pub(super) fn bind_scene_bands(
+        &mut self,
+        items: &[cogzilla_pgstac::MosaicItem],
+    ) -> Result<(), Resp> {
+        bind_named_bands(
+            &mut self.assets,
+            &self.named_bands,
+            items.iter().take(super::MAX_SCENES_PER_TILE),
+        )
+        .map_err(|e| engine_error(&e))
+    }
 }
 
 pub(super) fn parse_resample(pairs: &[(String, String)], name: &str) -> Result<ResampleMode, Resp> {
@@ -242,7 +301,14 @@ fn check_mosaic_query_inner(
             sel
         }
     };
+    let named_bands = crate::pgstac_http::query_params::named_band_selections(pairs);
     Ok(MosaicQuery {
+        lookup: if named_bands.is_empty() {
+            raw.lookup
+        } else {
+            Lookup::Reference
+        },
+        named_bands,
         assets: raw
             .assets
             .into_iter()
@@ -254,7 +320,6 @@ fn check_mosaic_query_inner(
             .collect(),
         asset_as_band: raw.asset_as_band,
         limits: raw.limits,
-        lookup: raw.lookup,
         selection,
         quality_expr: pq.quality_expr.clone(),
         resampling: read_resampling(pairs)?,
@@ -273,12 +338,13 @@ pub(super) fn expression_names(pq: &ParsedQuery, query: &MosaicQuery) -> Result<
 }
 
 pub(super) fn wants_planes(pq: &ParsedQuery, query: &MosaicQuery) -> bool {
-    wants_planes_mosaic(
-        pq.expr_raw.as_deref(),
-        query.selection,
-        &query.assets,
-        MAX_ASSETS_PER_SCENE,
-    )
+    !query.named_bands.is_empty()
+        || wants_planes_mosaic(
+            pq.expr_raw.as_deref(),
+            query.selection,
+            &query.assets,
+            MAX_ASSETS_PER_SCENE,
+        )
 }
 
 pub(super) fn planes_read_all(pq: &ParsedQuery, query: &MosaicQuery) -> bool {

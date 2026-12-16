@@ -75,6 +75,7 @@ impl std::str::FromStr for AssetFormat {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StacAssetMeta {
     pub href: String,
+    pub band_names: Vec<Option<String>>,
     pub media_type: Option<String>,
     pub roles: Vec<String>,
     pub format: AssetFormat,
@@ -89,6 +90,7 @@ pub struct StacAssetMeta {
 impl Hash for StacAssetMeta {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.href.hash(state);
+        self.band_names.hash(state);
         self.media_type.hash(state);
         self.roles.hash(state);
         self.format.hash(state);
@@ -96,10 +98,55 @@ impl Hash for StacAssetMeta {
     }
 }
 
+/// rio-tiler chooses one key per band. Keep unnamed slots so indexes never shift.
+pub fn asset_band_names(asset: &serde_json::Value) -> Vec<Option<String>> {
+    ["bands", "eo:bands"]
+        .into_iter()
+        .filter_map(|key| asset.get(key)?.as_array())
+        .find(|bands| !bands.is_empty())
+        .into_iter()
+        .flatten()
+        .map(|band| {
+            ["eo:common_name", "common_name", "name"]
+                .into_iter()
+                .find_map(|key| band.get(key)?.as_str().filter(|s| !s.is_empty()))
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+pub fn resolve_band_names(
+    asset: &str,
+    metadata: &[Option<String>],
+    requested: &str,
+) -> Result<Vec<u16>, TilerError> {
+    if metadata.is_empty() {
+        return Err(TilerError::BadRequest(format!(
+            "asset '{asset}' has no band metadata"
+        )));
+    }
+    requested
+        .split(',')
+        .map(str::trim)
+        .map(|name| {
+            let pos = metadata
+                .iter()
+                .rposition(|key| key.as_deref() == Some(name))
+                .ok_or_else(|| {
+                    TilerError::BadRequest(format!("band '{name}' not found in asset '{asset}'"))
+                })?;
+            u16::try_from(pos + 1).map_err(|_| {
+                TilerError::BadRequest(format!("band index out of range for asset '{asset}'"))
+            })
+        })
+        .collect()
+}
+
 impl StacAssetMeta {
     pub fn cog(href: String) -> Self {
         Self {
             href,
+            band_names: Vec::new(),
             media_type: None,
             roles: Vec::new(),
             format: AssetFormat::Cog,
@@ -397,6 +444,7 @@ pub fn stac_item_from_json(val: &serde_json::Value, item_uri: &str) -> StacItem 
                     k.clone(),
                     StacAssetMeta {
                         href: resolve_href(item_uri, href),
+                        band_names: asset_band_names(a),
                         media_type: a.get("type").and_then(|v| v.as_str()).map(str::to_string),
                         roles,
                         format,

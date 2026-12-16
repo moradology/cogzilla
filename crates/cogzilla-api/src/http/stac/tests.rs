@@ -250,3 +250,53 @@ async fn stac_point_stacks_multiband_assets_before_selection() {
         assert_eq!(values, expected, "{query}");
     }
 }
+
+#[tokio::test]
+async fn stac_point_named_bands() {
+    let bounds = [10., 20., 11., 21.];
+    let pair = TempTestFile::write_geotiff(
+        "named",
+        4326,
+        bounds,
+        2,
+        SampleType::Uint16,
+        &[23., 29.],
+        1,
+        1,
+    );
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    for (version, key, common) in [
+        ("1.0.0", "eo:bands", "common_name"),
+        ("1.1.0", "bands", "eo:common_name"),
+    ] {
+        let item = TempTestFile::write_json(
+            "named",
+            &json!({"type":"Feature","id":"named","stac_version":version,"geometry":null,"properties":{},"bbox":bounds,"assets":{"B":{"href":pair.url(),"type":"image/tiff",(key):[{"name":"b04",(common):"red"},{"name":"b08",(common):"nir"}]},"plain":{"href":pair.url(),"type":"image/tiff"}}}),
+        );
+        for (query, expected) in [
+            ("B|bands=nir", vec![29.]),
+            ("B|bands=nir,red", vec![29., 23.]),
+            ("B|bands=nir&expression=b1", vec![29.]),
+            ("B|bands=bogus", vec![]),
+            ("plain|bands=nir", vec![]),
+        ] {
+            let uri = format!("/stac/point/10.5,20.5?url={}&assets={query}", item.url());
+            let (status, _, bytes) = send_req(&engine, Method::GET, &uri, &[], "").await;
+            assert_eq!(
+                status,
+                if expected.is_empty() {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::OK
+                },
+                "{version} {query} {}",
+                String::from_utf8_lossy(&bytes)
+            );
+            if !expected.is_empty() {
+                let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let values: Vec<f64> = serde_json::from_value(result["values"].clone()).unwrap();
+                assert_eq!(values, expected, "{version} {query}");
+            }
+        }
+    }
+}

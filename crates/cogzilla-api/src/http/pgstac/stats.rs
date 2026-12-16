@@ -137,11 +137,15 @@ async fn feature_statistics(
     if items.is_empty() {
         return Ok(None);
     }
+    let assets = req
+        .query
+        .resolved_assets(items.iter().take(MAX_SCENES_PER_TILE))
+        .map_err(|e| engine_error(&e))?;
     let scenes = collect_named_scenes(&items, &names, MAX_SCENES_PER_TILE)?;
     let engine = ctx.engine;
     let computed: Result<Option<(Value, Vec<String>)>, TilerError> = async {
         let params = StatsPlanesParams {
-            assets: &req.query.assets,
+            assets: &assets,
             asset_as_band: req.query.asset_as_band,
             resampling: req.query.resampling,
             reproject: req.query.reproject,
@@ -302,11 +306,12 @@ pub(super) async fn mosaic_statistics(
                 } else {
                     collect_named_scenes(&probe_items, &names, 1)?
                 };
+                let assets = req.query.resolved_assets(probe_items.iter().take(1)).map_err(|e| engine_error(&e))?;
                 Some(
                     resolve_empty_stats_descriptions(
                         &ctx.engine.tiler,
                         &probe_scenes,
-                        &req.query.assets,
+                        &assets,
                         req.query.asset_as_band,
                         req.expression,
                         req.query.selection,

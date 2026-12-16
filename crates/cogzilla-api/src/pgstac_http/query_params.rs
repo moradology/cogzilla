@@ -149,6 +149,21 @@ pub(super) fn asset_entries(pairs: &[(String, String)]) -> impl Iterator<Item = 
         })
 }
 
+/// Keep selectors by entry position, including repeated assets, until item lookup.
+pub(crate) fn named_band_selections(pairs: &[(String, String)]) -> Vec<(usize, String)> {
+    asset_entries(pairs)
+        .enumerate()
+        .filter_map(|(slot, entry)| {
+            let names = entry
+                .split('|')
+                .skip(1)
+                .filter_map(|o| o.strip_prefix("bands="))
+                .last()?;
+            Some((slot, names.to_owned()))
+        })
+        .collect()
+}
+
 pub(super) fn validate_explicit_asset_bidx<'a>(
     by_name: &[(String, Vec<u16>)],
     explicit_names: impl Iterator<Item = &'a str> + Clone,
@@ -181,7 +196,12 @@ pub fn parse_assets_only_raw(pairs: &[(String, String)]) -> Result<Vec<RawAssetS
                     .split_once('=')
                     .ok_or_else(|| bad("not enough values to unpack (expected 2, got 1)"))?;
                 match key {
-                    "bidx" => {
+                    "bands" => {
+                        if value.split(',').any(|s| s.trim().is_empty()) {
+                            return Err(bad("expected non-empty band names in |bands="));
+                        }
+                    }
+                    "bidx" | "indexes" => {
                         let parsed: Option<Vec<u16>> = value
                             .split(',')
                             .map(|i| {

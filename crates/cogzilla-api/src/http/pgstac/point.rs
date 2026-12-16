@@ -52,13 +52,20 @@ pub(super) type PointJob = (String, Vec<(AssetSpec, String)>);
 pub(super) fn collect_point_jobs(
     items: &[MosaicItem],
     specs: &[AssetSpec],
+    selectors: &[(usize, String)],
 ) -> Result<Vec<PointJob>, Resp> {
     let names: Vec<String> = specs.iter().map(|spec| spec.name.clone()).collect();
     let named = collect_named_scenes(items, &names, MAX_SCENES_PER_POINT)?;
-    Ok(named
+    named
         .into_iter()
-        .map(|(name, hrefs)| (name, specs.iter().cloned().zip(hrefs).collect()))
-        .collect())
+        .zip(items)
+        .map(|((name, hrefs), item)| {
+            let mut resolved = specs.to_vec();
+            super::validation::bind_named_bands(&mut resolved, selectors, std::iter::once(item))
+                .map_err(|e| engine_error(&e))?;
+            Ok((name, resolved.into_iter().zip(hrefs).collect()))
+        })
+        .collect()
 }
 
 pub(super) async fn point_values(
@@ -116,7 +123,13 @@ async fn point_values_inner(
     limits.exitwhenfull = false;
     limits.skipcovered = false;
     let point = json!({ "type": "Point", "coordinates": [lon, lat] });
+    let selectors = crate::pgstac_http::query_params::named_band_selections(pairs);
     let lookup = parse_lookup(pairs)?;
+    let lookup = if selectors.is_empty() {
+        lookup
+    } else {
+        cogzilla_pgstac::Lookup::Reference
+    };
     let names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
     let items = pixel_items(
         ctx,
@@ -135,7 +148,7 @@ async fn point_values_inner(
     if items.is_empty() {
         return Ok(no_content());
     }
-    let jobs = collect_point_jobs(&items, &specs)?;
+    let jobs = collect_point_jobs(&items, &specs, &selectors)?;
     let assets = sample_mosaic_points(
         Arc::clone(&ctx.engine.tiler),
         jobs,

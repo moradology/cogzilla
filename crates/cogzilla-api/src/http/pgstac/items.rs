@@ -326,10 +326,10 @@ pub(in crate::http) async fn item_route(
                 .as_str()
                 .filter(|h| !h.is_empty())
         {
-            item.assets.insert(
-                name.clone(),
-                crate::stac::StacAssetMeta::cog(crate::stac::resolve_href(self_href, href)),
-            );
+            let mut meta =
+                crate::stac::StacAssetMeta::cog(crate::stac::resolve_href(self_href, href));
+            meta.band_names = cogzilla_tiler::stac::item::asset_band_names(&doc["assets"][name]);
+            item.assets.insert(name.clone(), meta);
         }
     }
     if self_href.is_empty() {

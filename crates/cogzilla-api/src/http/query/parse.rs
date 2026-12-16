@@ -516,6 +516,8 @@ fn parse_single_part(
                         );
                         parsed.extend_from_slice(&these);
                         entry.bands = (!these.is_empty()).then_some(these);
+                    } else if let Some(s) = opt.strip_prefix("bands=") {
+                        entry.band_names = Some(s.to_owned());
                     } else if let Some(s) = opt.strip_prefix("expression=") {
                         let s = s.trim();
                         if !s.is_empty() {
