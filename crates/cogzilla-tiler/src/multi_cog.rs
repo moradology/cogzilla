@@ -518,8 +518,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 let opts = opts.clone();
                 async move {
                     let cog = ctx.with_nodata(&cog, opts.nodata_override);
-                    let mut exact = Vec::new();
-                    let sampled = crate::point_batch::sample_cog_inner(
+                    let mut sampled = crate::point_batch::sample_cog_points_at_ifd_with_ortho(
                         &ctx,
                         &cog,
                         &[(norm_lon, lat)],
@@ -532,10 +531,10 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                             max_blocks: 0,
                             ortho: &opts.ortho,
                         },
-                        Some(&mut exact),
                     )
                     .await?;
-                    Ok::<_, TilerError>((sampled, exact.pop().flatten()))
+                    let value = sampled.exact_values.pop().flatten();
+                    Ok::<_, TilerError>((sampled, value))
                 }
             });
             let results = futures_util::future::try_join_all(futs).await?;

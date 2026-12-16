@@ -9,6 +9,7 @@ use std::sync::Arc;
 fn make_matrix(rows: Vec<Vec<f64>>, n_bands: usize, in_bounds: usize) -> SampledPointMatrix {
     let names: Vec<String> = (1..=n_bands).map(|i| format!("b{i}")).collect();
     SampledPointMatrix {
+        exact_values: Vec::new(),
         band_names: names.clone(),
         band_descriptions: names,
         rows,

@@ -552,6 +552,60 @@ mod ogc_regressions {
     }
 
     #[tokio::test]
+    async fn zarr_coverage_native_windows_3220() {
+        use serde_json::json;
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+        let dir = tempfile::tempdir().unwrap();
+        cogzilla_zarr::fixture::ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .group_attrs(json!({"crs":"EPSG:32633"}))
+            .coord_f64(
+                "x",
+                &std::array::from_fn::<_, 13, _>(|i| 400015. + 30. * i as f64),
+                json!({}),
+            )
+            .coord_f64(
+                "y",
+                &std::array::from_fn::<_, 9, _>(|i| 4999985. - 30. * i as f64),
+                json!({}),
+            )
+            .array_meta(
+                "band",
+                &[9, 13],
+                &[9, 13],
+                "uint8",
+                &["y", "x"],
+                json!(0),
+                json!({}),
+            )
+            .chunk("band", &[0, 0], vec![42; 117])
+            .write_to_dir(dir.path());
+        for (params, h, w) in [
+            ("subset=E(400060:400240)", 9, 6),
+            ("subset=N(4999820:4999940)", 4, 13),
+            ("subset=E(400060:400240)&subset=N(4999820:4999940)", 4, 6),
+            (
+                "bbox=400060,4999820,400240,4999940&bbox-crs=EPSG:32633",
+                4,
+                6,
+            ),
+            ("subset=E(400060:400240)&width=5&height=3", 3, 5),
+        ] {
+            let uri = format!(
+                "/zarr/coverage?url={}&variable=band&f=npy&{params}",
+                dir.path().display()
+            );
+            let (status, _, body) = get(&engine, &uri).await;
+            assert_eq!(status, StatusCode::OK, "{body:?}");
+            let header = String::from_utf8_lossy(&body[..128]);
+            assert!(
+                header.contains(&format!("(2, {h}, {w})")),
+                "{params} {header}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn native_zarr_grid_and_point_3179() {
         use serde_json::json;
         let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));

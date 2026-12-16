@@ -647,10 +647,18 @@ async fn analytics_exact_integer_nodata_3142() {
                     r#"{"type":"LineString","coordinates":[[0.5,0.5],[1.5,0.5]]}"#,
                 ),
             ] {
-                for (nd, expected) in [
-                    (even + 1, json!([[even as f64], [null]])),
-                    (even, json!([[null], [even as f64]])),
-                ] {
+                let cases = if prefix == "cog" {
+                    [
+                        (even + 1, json!([[even], [null]])),
+                        (even, json!([[null], [even + 1]])),
+                    ]
+                } else {
+                    [
+                        (even + 1, json!([[even as f64], [null]])),
+                        (even, json!([[null], [even as f64]])),
+                    ]
+                };
+                for (nd, expected) in cases {
                     let uri = format!(
                         "/{prefix}/{route}?url={query}&nodata={nd}&samples=2&resampling=nearest"
                     );

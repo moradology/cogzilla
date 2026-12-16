@@ -46,6 +46,8 @@ pub struct SampledPointMatrix {
     pub band_descriptions: Vec<String>,
     /// One row per requested point, one value per band.
     pub rows: Vec<Vec<f64>>,
+    /// Raw 64-bit integers in row-major order, empty for floating-point results.
+    pub exact_values: Vec<Option<serde_json::Number>>,
     /// Number of source blocks fetched for this batch.
     pub blocks_fetched: usize,
     /// Number of input points inside the sampling grid.
@@ -60,6 +62,7 @@ impl SampledPointMatrix {
             band_names,
             band_descriptions,
             rows: vec![vec![f64::NAN; nb]; n_pts],
+            exact_values: Vec::new(),
             blocks_fetched: 0,
             in_bounds_points: 0,
         }
@@ -67,16 +70,18 @@ impl SampledPointMatrix {
 
     /// Convert rows to JSON numbers, mapping non-finite samples to null.
     pub fn values_as_json_rows(&self) -> Vec<Vec<serde_json::Value>> {
+        let mut exact = self.exact_values.iter();
         self.rows
             .iter()
             .map(|row| {
                 row.iter()
                     .map(|&v| {
-                        if v.is_finite() {
-                            serde_json::json!(v)
-                        } else {
-                            serde_json::Value::Null
-                        }
+                        exact
+                            .next()
+                            .and_then(Option::as_ref)
+                            .cloned()
+                            .map(serde_json::Value::Number)
+                            .unwrap_or_else(|| serde_json::Value::from(v))
                     })
                     .collect()
             })
@@ -487,6 +492,9 @@ fn sample_cog_rows<'a>(
     let mut rows = Vec::with_capacity(pixels.len());
     for pixel in pixels {
         let Some((col, row)) = pixel else {
+            if let Some(out) = exact.as_mut() {
+                out.resize(out.len() + bands.len(), None);
+            }
             rows.push(vec![f64::NAN; bands.len()]);
             continue;
         };
@@ -497,7 +505,7 @@ fn sample_cog_rows<'a>(
                 let idx = ((y % th) * tw + x % tw) as usize;
                 Some((data, idx))
             };
-            // Only raw single-point nearest reads request the original integer.
+            // Only raw nearest reads request the original integer.
             // collect_stencil_tiles_with already checked the cell is in bounds.
             let v = if let Some(out) = exact.as_mut() {
                 let sample = nearest_point_cell(col, grid.ifd_w)
@@ -549,7 +557,7 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
     lonlat_pts: &[(f64, f64)],
     opts: &CogPointSampleOptions<'_>,
 ) -> Result<SampledPointMatrix, TilerError> {
-    sample_cog_inner(engine, cog, lonlat_pts, opts, None).await
+    sample_cog_inner(engine, cog, lonlat_pts, opts, true).await
 }
 
 pub(crate) async fn sample_cog_inner<S: CogBlockStore>(
@@ -557,7 +565,7 @@ pub(crate) async fn sample_cog_inner<S: CogBlockStore>(
     cog: &OpenedCog,
     lonlat_pts: &[(f64, f64)],
     opts: &CogPointSampleOptions<'_>,
-    exact: Option<&mut Vec<Option<serde_json::Number>>>,
+    preserve_integers: bool,
 ) -> Result<SampledPointMatrix, TilerError> {
     let ifd_idx = opts.ifd_idx;
     let selected_bands_1based = opts.selected_bands_1based;
@@ -675,7 +683,15 @@ pub(crate) async fn sample_cog_inner<S: CogBlockStore>(
         }
     };
 
-    let exact = exact.filter(|_| !unscale && mode == PointResample::Nearest);
+    let mut exact_values = Vec::new();
+    let exact = (preserve_integers
+        && !unscale
+        && mode == PointResample::Nearest
+        && matches!(
+            ifd.sample_type,
+            crate::SampleType::Int64 | crate::SampleType::Uint64
+        ))
+    .then_some(&mut exact_values);
     let (rows, blocks_fetched) = match ifd.planar_config {
         PlanarConfig::Chunky => {
             if max_blocks > 0 && morton_tiles.len() > max_blocks {
@@ -756,6 +772,7 @@ pub(crate) async fn sample_cog_inner<S: CogBlockStore>(
     };
 
     Ok(SampledPointMatrix {
+        exact_values,
         band_names: band_names.clone(),
         band_descriptions: band_names,
         rows,
@@ -1060,6 +1077,7 @@ pub async fn sample_zarr_points_bands(
     }
 
     Ok(SampledPointMatrix {
+        exact_values: Vec::new(),
         band_names: band_names.clone(),
         band_descriptions: band_names,
         rows: out_rows,
@@ -1085,7 +1103,6 @@ pub(crate) async fn sample_single_cog_point<S: CogBlockStore>(
     let outside =
         || TilerError::NotFound(format!("point ({lon}, {lat}) is outside dataset bounds"));
     let norm_lon = normalize_geographic_lon(lon).ok_or_else(outside)?;
-    let mut exact_values = Vec::new();
     let sampled = sample_cog_inner(
         ctx,
         cog,
@@ -1099,7 +1116,7 @@ pub(crate) async fn sample_single_cog_point<S: CogBlockStore>(
             max_blocks: 0,
             ortho,
         },
-        Some(&mut exact_values),
+        true,
     )
     .await?;
     if sampled.in_bounds_points == 0 {
@@ -1113,7 +1130,7 @@ pub(crate) async fn sample_single_cog_point<S: CogBlockStore>(
             .flatten()
             .map(|v| v.is_finite().then_some(v))
             .collect(),
-        exact_values,
+        exact_values: sampled.exact_values,
         band_names: sampled.band_names,
     })
 }

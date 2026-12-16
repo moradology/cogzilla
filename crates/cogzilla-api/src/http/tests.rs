@@ -5156,3 +5156,64 @@ async fn multi_url_zones_issue_3155() {
         "{json}"
     );
 }
+
+#[tokio::test]
+async fn analytics_wide_integer_points_and_profile_3220() {
+    use serde_json::json;
+    let engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
+    let dir = tempfile::tempdir().unwrap();
+    let signed = [
+        i64::MIN,
+        4611686018427387911,
+        9007199254740994,
+        -9007199254740993,
+    ];
+    let unsigned = [u64::MAX, 9007199254740993, 1 << 63, 4611686018427387911];
+    for (format, bits, expected) in [
+        (2, signed.map(|v| v as u64), json!(signed.map(|v| [v]))),
+        (1, unsigned, json!(unsigned.map(|v| [v]))),
+    ] {
+        let path = dir.path().join(format!("{format}.tif"));
+        let pixels: Vec<_> = bits.into_iter().flat_map(u64::to_le_bytes).collect();
+        std::fs::write(
+            &path,
+            cogzilla_tiff::fixture::GeoTiffBuilder::new(4, 1).build_raw_ifd(1, 64, format, &pixels),
+        )
+        .unwrap();
+        for (route, geom) in [
+            (
+                "points",
+                json!({"type":"MultiPoint","coordinates":[[0.5,0.5],[-1.5,0.5],[1.5,0.5],[2.5,0.5],[3.5,0.5]]}),
+            ),
+            (
+                "profile",
+                json!({"type":"LineString","coordinates":[[0.5,0.5],[3.5,0.5]]}),
+            ),
+        ] {
+            let mode = if route == "profile" {
+                "&mode=native"
+            } else {
+                ""
+            };
+            let uri = format!(
+                "/cog/{route}?url={}&resampling=nearest{mode}",
+                path.display()
+            );
+            let (status, _, body) = send_req(
+                &engine,
+                Method::POST,
+                &uri,
+                &[("content-type", "application/json")],
+                Bytes::from(geom.to_string()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body:?}");
+            let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let mut rows = expected.clone();
+            if route == "points" {
+                rows.as_array_mut().unwrap().insert(1, json!([null]));
+            }
+            assert_eq!(doc["values"], rows, "{uri}");
+        }
+    }
+}

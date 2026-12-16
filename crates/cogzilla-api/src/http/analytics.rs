@@ -273,6 +273,7 @@ async fn sample_multi_epoch_stac_matrix(
         .count();
 
     let mut matrix = SampledPointMatrix {
+        exact_values: Vec::new(),
         band_names: (1..=slot_descriptions.len())
             .map(|i| format!("b{i}"))
             .collect(),
