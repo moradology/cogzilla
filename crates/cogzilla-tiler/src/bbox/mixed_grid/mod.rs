@@ -781,15 +781,17 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
     req: &BboxRenderRequest<'_>,
     asset_bands: Option<&[u16]>,
 ) -> Result<Option<Bytes>, TilerError> {
-    if cogs.is_empty()
-        || (req.unscale && req.format != OutputFormat::RawF64)
-        || req.color_formula.is_some()
-        || !crate::output::select::supports_exact_f64_resample(req.resample)
-        || !matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64)
-    {
+    if cogs.is_empty() || req.color_formula.is_some() {
         return Ok(None);
     }
-    let Some(bands_1based) = req.style.direct_band_indices() else {
+    let Some(bands_1based) = crate::exact_f64::select_exact_f64_bands(
+        req.style,
+        None,
+        req.format,
+        req.resample,
+        req.unscale,
+        true,
+    ) else {
         return Ok(None);
     };
     for &b1 in bands_1based {

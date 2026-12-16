@@ -18,6 +18,31 @@ use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
 use crate::error::TilerError;
 
+/// Canonical entry predicate deciding whether a render request should use the exact `f64`
+/// sampling path and returning the 1-based band indices to sample (#3318).
+pub(crate) fn select_exact_f64_bands<'a>(
+    style: &'a crate::plan::RenderStyle,
+    expr: Option<&'a crate::ExprProgram>,
+    format: crate::OutputFormat,
+    resample: ResampleMode,
+    unscale: bool,
+    allow_unscaled_raw_f64: bool,
+) -> Option<&'a [u16]> {
+    if !matches!(
+        format,
+        crate::OutputFormat::RawF64 | crate::OutputFormat::NpyF64
+    ) || (unscale
+        && !(allow_unscaled_raw_f64 && format == crate::OutputFormat::RawF64)
+        && expr.is_none())
+        || !crate::output::select::supports_exact_f64_resample(resample)
+    {
+        return None;
+    }
+    style
+        .direct_band_indices()
+        .or_else(|| expr.map(|p| p.used_bands.as_slice()))
+}
+
 /// Borrowed parameter bundle for [`render_exact_f64_array_with_ortho`].
 #[derive(Debug, Clone, Copy)]
 pub struct ExactF64RenderRequest<'a> {

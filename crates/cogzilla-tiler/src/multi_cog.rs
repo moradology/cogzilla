@@ -95,11 +95,14 @@ impl<S: CogBlockStore> TilerContext<S> {
                 .await;
         }
         self.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
-        if matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64)
-            && !req.unscale
-            && crate::output::select::supports_exact_f64_resample(req.resample)
-            && let Some(b1) = req.style.direct_band_indices()
-        {
+        if let Some(b1) = crate::exact_f64::select_exact_f64_bands(
+            req.style,
+            None,
+            req.format,
+            req.resample,
+            req.unscale,
+            false,
+        ) {
             let [minx, miny, maxx, maxy] = cogzilla_proj::tile_bounds_3857(req.tile).to_array();
             let ts = req.tile_size as usize;
             let n_px = ts * ts;

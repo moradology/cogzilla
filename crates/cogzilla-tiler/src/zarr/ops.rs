@@ -597,22 +597,9 @@ pub async fn resolve_zarr_profile_target<'a, Z: ZarrStore>(
     base
 }
 
-/// Attach computed statistics JSON to a single GeoJSON `Feature` or wrap a bare Geometry.
-pub fn wrap_feature_statistics(mut geojson: Value, stats: Value) -> Value {
-    if geojson.get("type").and_then(Value::as_str) == Some("Feature") {
-        if !geojson.get("properties").is_some_and(Value::is_object) {
-            geojson["properties"] = json!({});
-        }
-        geojson["properties"]["statistics"] = stats;
-        geojson
-    } else {
-        json!({
-            "type": "Feature",
-            "geometry": geojson,
-            "properties": { "statistics": stats },
-        })
-    }
-}
+/// Attach computed statistics JSON to a single GeoJSON `Feature` or wrap a bare Geometry,
+/// delegating to [`crate::geo::attach_feature_statistics`].
+pub use crate::geo::attach_feature_statistics as wrap_feature_statistics;
 
 /// Format [`ZarrCacheStats`] as JSON for `GET /stats`.
 pub fn format_zarr_stats_json(st: &ZarrCacheStats) -> Value {
