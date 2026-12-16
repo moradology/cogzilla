@@ -3,10 +3,7 @@ use cogzilla_zarr::store::{ExternalRead, ExternalResponse, RangeWithValidator};
 
 fn prefix_validator_key(uri: &str, revision: Option<&ZarrSourceRevision>) -> String {
     let scope = revision.map(ZarrSourceRevision::cache_scope_key);
-    format!(
-        "{}#prefix_validator",
-        scoped_cache_key(uri, scope.as_deref())
-    )
+    scoped_cache_key(uri, scope.as_deref())
 }
 
 fn external_response(
@@ -409,11 +406,11 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 store,
                 caches,
                 revision,
-                cache_policy,
                 ..
             } => Box::pin(async move {
                 let uri = join_uri(base_uri, key);
-                let epoch = caches.remote_chunks.clear_epoch();
+                let validators = &caches.decoded_chunks.prefix_validators;
+                let epoch = validators.clear_epoch();
                 let response = match store.get_range_validated(&uri, 0, index_bytes, None).await {
                     Ok(rr) => {
                         let validator = encode_remote_validator(
@@ -444,16 +441,17 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                     Err(e) => map_io_err(key.into(), e),
                 }?;
                 // A different request can hit a decoded sibling without reading its index.
-                // Keep only the observed revision, never reuse a prefix across fresh reads.
-                if *cache_policy == AdapterCachePolicy::Full && caches.decoded_chunks.is_enabled() {
+                // All raw-cache policies allow decoded hits, so record the revision for each.
+                if caches.decoded_chunks.is_enabled() {
                     let token = match &response {
                         Some((_, _, Some(v))) => Bytes::copy_from_slice(v.as_bytes()),
                         Some(_) => Bytes::from_static(b"unvalidated"),
                         None => Bytes::from_static(b"missing"),
                     };
-                    caches.remote_chunks.put_if_epoch(
+                    validators.put_if_epoch(
                         Arc::from(prefix_validator_key(&uri, revision.as_deref())),
                         token,
+                        1,
                         epoch,
                     );
                 }
@@ -472,7 +470,8 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
             } => {
                 let uri = join_uri(base_uri, key);
                 caches
-                    .remote_chunks
+                    .decoded_chunks
+                    .prefix_validators
                     .get(&prefix_validator_key(&uri, revision.as_deref()))
                     .is_some_and(|token| {
                         token.as_ref() == validator.unwrap_or("unvalidated").as_bytes()
@@ -855,16 +854,24 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
     }
 
     fn is_remote_store(&self) -> bool {
+        matches!(
+            self,
+            Self::ByteStore {
+                is_remote: true,
+                ..
+            }
+        )
+    }
+
+    fn has_remote_origin(&self) -> bool {
         match self {
-            Self::ByteStore { is_remote, .. } => *is_remote,
-            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            Self::Local { .. } => false,
-            Self::Virtual(vs) => vs.is_remote_store(),
+            Self::Virtual(vs) => vs.has_remote_origin(),
+            _ => self.is_remote_store(),
         }
     }
 
     fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {
-        if self.is_remote_store() && cogzilla_zarr::is_local_or_non_remote_uri(uri) {
+        if self.has_remote_origin() && cogzilla_zarr::is_local_or_non_remote_uri(uri) {
             return Err(ZarrError::Forbidden(cogzilla_io::redact_http_url(uri)));
         }
         if cogzilla_io::check_uri_allowed(uri).is_err() {

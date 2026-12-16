@@ -2080,6 +2080,47 @@ async fn shard_prefix_uses_response_bounds_and_validator_over_cached_size_3262()
 }
 
 #[tokio::test]
+async fn start_index_decoded_hits_without_raw_cache_3262() {
+    let meta = cogzilla_zarr::ArrayMeta::from_v3_value(&serde_json::json!({
+        "zarr_format": 3, "node_type": "array", "data_type": "uint8",
+        "shape": [1, 1], "dimension_names": ["y", "x"], "fill_value": 0,
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 1]}},
+        "codecs": [{"name": "sharding_indexed", "configuration": {
+            "index_location": "start", "chunk_shape": [1, 1], "codecs": ["bytes"],
+            "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]
+        }}]
+    }))
+    .unwrap();
+    let request = cogzilla_zarr::ChunkWindowRequest::new("", &meta, 0, 0, 1, 1);
+    let store = MemoryByteStore::new();
+    let mut shard: Vec<_> = [16u64, 1].into_iter().flat_map(u64::to_le_bytes).collect();
+    shard.push(73);
+    store.insert("https://example.org/a/c/0/0", shard);
+    let caches = Arc::new(ZarrCaches::with_split_budgets(0, 4096, 0));
+    let adapter =
+        ByteStoreZarrAdapter::from_url("https://example.org/a", store.clone(), caches.clone())
+            .unwrap();
+
+    for (policy, adapter) in [
+        ("full", adapter.clone()),
+        ("bypass object GET", adapter.uncached()),
+        ("bypass range and index", adapter.uncached_ranges()),
+    ] {
+        caches.clear();
+        store.reset_counters();
+        for expected_requests in [2, 0] {
+            let window = request.read_chunk_window(&adapter).await.unwrap();
+            let band = window.blocks[0].as_ref().unwrap();
+            assert_eq!(band.data.as_u8_slice().unwrap(), &[73]);
+            assert!(caches.remote_chunks.is_empty());
+            assert_eq!(caches.decoded_chunks.len(), 1);
+            assert_eq!(store.requests(), expected_requests, "{policy}");
+            store.reset_counters();
+        }
+    }
+}
+
+#[tokio::test]
 async fn ignored_range_shard_uses_bounded_whole_response_3262() {
     #[derive(Clone)]
     struct WholeOnly;

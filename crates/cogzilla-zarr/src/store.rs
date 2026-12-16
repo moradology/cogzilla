@@ -553,9 +553,16 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         None
     }
 
-    /// Whether this store came from a non-local origin (`http://`, `s3://`, etc.).
+    /// Whether missing root keys indicate a missing remote prefix. An opened virtual
+    /// manifest already exists, even when it came from a remote origin.
     fn is_remote_store(&self) -> bool {
         false
+    }
+
+    /// Whether external references must follow remote-origin restrictions, including
+    /// through virtual store wrappers.
+    fn has_remote_origin(&self) -> bool {
+        self.is_remote_store()
     }
 
     /// Whether this store has an active decoded-chunk cache. Callers skip key formatting and
@@ -626,7 +633,7 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
 
     /// Pre-flight SSRF & allowlist check for an external URI resolved from a virtual manifest.
     fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {
-        if self.is_remote_store() && is_local_or_non_remote_uri(uri) {
+        if self.has_remote_origin() && is_local_or_non_remote_uri(uri) {
             return Err(ZarrError::Forbidden(uri.to_string()));
         }
         Ok(())

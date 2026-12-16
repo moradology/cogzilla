@@ -396,7 +396,7 @@ where
     }
 
     fn origin(&self) -> Origin {
-        origin_of(self.0.is_remote_store())
+        origin_of(self.0.has_remote_origin())
     }
 
     async fn get_ranges(
@@ -765,7 +765,7 @@ where
     }
 
     fn origin(&self) -> Origin {
-        origin_of(self.backing.is_remote_store())
+        origin_of(self.backing.has_remote_origin())
     }
 
     fn authorize(&self, uri: &str) -> Result<zv::AuthorizedUri, ZarrError> {
@@ -996,8 +996,8 @@ where
         Some(self)
     }
 
-    fn is_remote_store(&self) -> bool {
-        self.backing.is_remote_store()
+    fn has_remote_origin(&self) -> bool {
+        self.backing.has_remote_origin()
     }
 
     fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {

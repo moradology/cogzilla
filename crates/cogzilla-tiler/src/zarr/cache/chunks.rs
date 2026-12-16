@@ -311,6 +311,8 @@ impl cogzilla_zarr::DecodedChunkFlightLeader for OwnedDecodedFlight<'_> {
 /// overlapping tiles read from the same N-D chunk.
 pub struct ZarrDecodedChunkCache {
     inner: SingleflightLruCache<Arc<cogzilla_zarr::ValidatedChunkEntry>>,
+    /// Last observed start-index revisions, counted by shard independently of raw bytes.
+    pub(in crate::zarr) prefix_validators: SingleflightLruCache<Bytes>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     decoded_flights: StripedFlights<cogzilla_zarr::DecodedFlightResult>,
 }
@@ -328,6 +330,7 @@ impl ZarrDecodedChunkCache {
     pub fn new(max_bytes: u64) -> Self {
         Self {
             inner: SingleflightLruCache::with_max_entry_bytes(max_bytes, 16 * 1024 * 1024),
+            prefix_validators: SingleflightLruCache::new(MAX_ZARR_SIZE_CACHE_ENTRIES as u64),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             decoded_flights: StripedFlights::new(),
         }
@@ -432,6 +435,7 @@ impl ZarrDecodedChunkCache {
         self.inner.clear_with(|| self.decoded_flights.clear_all());
         #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
         self.inner.clear();
+        self.prefix_validators.clear();
     }
 
     pub fn current_bytes(&self) -> u64 {

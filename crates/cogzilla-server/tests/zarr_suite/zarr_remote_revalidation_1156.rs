@@ -341,11 +341,22 @@ async fn remote_zarr_missing_root_vs_malformed_metadata_3262() {
 #[tokio::test]
 async fn missing_store_and_existing_non_zarr_directory_3262() {
     let engine = common::test_engine();
-    engine
-        .register_scheme_store("mem", cogzilla_io::MemoryByteStore::new())
-        .unwrap();
+    let origin = cogzilla_io::MemoryByteStore::new();
+    origin.insert(
+        "mem://origin/rootless.json",
+        br#"{"version":1,"refs":{"data/0":"base64:AA=="}}"#.as_slice(),
+    );
+    engine.register_scheme_store("mem", origin).unwrap();
     let dir = common::TempDir::new("zarr_missing");
     for (path, expected) in [
+        (
+            "mem://origin/rootless.json".to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "mem://origin/missing.json".to_string(),
+            StatusCode::NOT_FOUND,
+        ),
         (
             "mem://origin/missing.zarr".to_string(),
             StatusCode::NOT_FOUND,
