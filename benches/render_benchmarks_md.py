@@ -28,7 +28,7 @@ def render(paths, published=False):
     lines = [MARKER, "# Benchmarks", ""]
     if published:
         lines.extend([
-            "The [v0.15 benchmark report](benchmarks-v0.15.md) covers TiTiler comparisons,",
+            "The [v0.17 benchmark report](benchmarks-v0.17.md) covers TiTiler comparisons,",
             "real cloud I/O, scaling, and memory. See also the [GPU measurements](gpu-benchmarks.md).",
             "The tables below use the committed [benchmark baselines](../benches/baseline/).",
             "",
