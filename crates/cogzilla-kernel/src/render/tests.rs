@@ -347,6 +347,68 @@ fn fused_rgb_bilinear_matches_scalar_for_u8_u16_and_f32() {
 }
 
 #[test]
+fn terrain_encodings_quantize_before_narrowing() {
+    assert_eq!(encode_terrain_rgb(372.85_f64), [1, 149, 48]);
+    assert_eq!(encode_terrain_rgb(-0.05_f64), [1, 134, 160]);
+    // Float32 sources really are on the other side of each half-step.
+    assert_eq!(encode_terrain_rgb(372.85_f32), [1, 149, 49]);
+    assert_eq!(encode_terrain_rgb(-0.05_f32), [1, 134, 159]);
+    let custom = DemAlgorithm::TerrainRgbCustom {
+        spec: crate::TerrainRgbSpec::new(-1000.0, 0.1).unwrap(),
+        nodata_height: None,
+    };
+    assert_eq!(encode_terrain_pixel(custom, 372.85_f64), [0, 53, 160]);
+
+    // Just below the first Terrarium fraction above 1000 m.
+    let elevation = 1000.003905_f64;
+    assert_eq!(encode_terrarium_rgb(elevation), [131, 232, 0]);
+    assert_eq!(encode_terrarium_rgb(elevation as f32), [131, 232, 1]);
+}
+
+#[test]
+fn terrain_float64_tile_uses_absolute_coordinates_and_preserves_missing() {
+    let band = DecodedBand {
+        width: 3,
+        height: 3,
+        data: BandData::F64(Box::new([
+            0.,
+            0.,
+            0.,
+            0.,
+            372.85,
+            -0.05,
+            0.,
+            1000.003905,
+            f64::NAN,
+        ])),
+        stats: BlockStats {
+            no_nodata: false,
+            ..clean_stats(-1., 1001.)
+        },
+    };
+    let blocks = [Some(&band)];
+    let mut plan = sep_plan::<2>((0., 1.), (0., 1.), (1, 2), (1, 2));
+    let CoordPlan::Separable1D { origin, .. } = &mut plan else {
+        unreachable!()
+    };
+    *origin = cogzilla_proj::PlanOrigin { col: 1, row: 1 };
+    let src = single_src(&blocks).with_origin(*origin);
+    for mode in [ResampleMode::Nearest, ResampleMode::Bilinear] {
+        let rgb = DemAlgorithm::TerrainRgb {
+            nodata_height: None,
+        };
+        let pixels = render_terrain_tile(&plan, &src, rgb, mode, OutputFormat::RawRgba);
+        assert_eq!(&pixels[..8], &[1, 149, 48, 255, 1, 134, 160, 255]);
+        assert_eq!(&pixels[12..], &[0; 4]);
+        let terrarium = DemAlgorithm::Terrarium {
+            nodata_height: Some(0.),
+        };
+        let pixels = render_terrain_tile(&plan, &src, terrarium, mode, OutputFormat::RawRgba);
+        assert_eq!(&pixels[8..], &[131, 232, 0, 255, 128, 0, 0, 255]);
+    }
+}
+
+#[test]
 fn terrain_encodings_round_trip_accurately() {
     for &elev in &[-430.5f32, -10.25, 0.0, 123.45, 2450.7, 8848.86] {
         let [r, g, b] = encode_terrarium_rgb(elev);
@@ -407,6 +469,20 @@ fn terrain_encodings_mask_or_write_nodata_height_where_there_is_no_sample() {
     };
     assert_eq!(terrain_missing_rgba(contours), [0, 0, 0, 0]);
     assert_eq!(terrain_missing_rgba(DemAlgorithm::Aspect), [0, 0, 0, 0]);
+}
+
+#[test]
+fn dem_aspect_just_west_of_north_wraps_to_zero() {
+    let grid = DemPlaneGrid {
+        w: 2,
+        h: 2,
+        halo: 0,
+        dx_m: 1.0,
+        dy_m: 1.0,
+    };
+    let aspect = eval_dem_scalar_plane(&[0.0, 1e-7, 1.0, 0.0], grid, DemAlgorithm::Aspect);
+    assert!((0.0..360.0).contains(&aspect[0]), "aspect = {}", aspect[0]);
+    assert_eq!(aspect[0], 0.0);
 }
 
 #[test]
@@ -4278,4 +4354,44 @@ fn gdal_order_statistics_count_partial_cells_once() {
     assert_eq!(ranks(0.875, 2.125), [10.0, 20.0, 30.0]);
     assert_eq!(ranks(1.0, 3.0), [20.0, 20.0, 30.0]);
     assert_eq!(ranks(1.0 - 1e-12, 3.0 + 1e-12), [20.0, 20.0, 30.0]);
+}
+
+#[test]
+fn native_fractional_footprints_u8() {
+    use ResampleMode::{Max, Med, Min, Mode, Q1, Q3};
+    for (lo, hi, modes) in [
+        (1, 201, [Q1, Min, Med, Mode]),
+        (201, 1, [Q3, Max, Med, Mode]),
+    ] {
+        let band = u8_band(8, 2, |i| if i % 8 < 4 { lo } else { hi });
+        let blocks = [Some(&band)];
+        let src = single_src(&blocks);
+        for mode in modes {
+            for i in 0..12 {
+                let actual = sample_native_footprint(&src, i, 6, 2, mode, true);
+                assert_eq!(
+                    actual,
+                    f64::from(if i % 6 < 3 { lo } else { hi }),
+                    "{mode:?} at {i}"
+                );
+            }
+        }
+    }
+    // The first footprint overlaps the second cell by just 1/100001.
+    let band = u8_band(100_002, 1, |i| if i == 0 { 201 } else { 1 });
+    let blocks = [Some(&band)];
+    let src = single_src(&blocks);
+    assert_eq!(sample_native_footprint(&src, 0, 100_001, 1, Q1, true), 1.0);
+
+    for (last, expected) in [(3, 2.5), (19, 14.5)] {
+        let band = u8_band(4, 2, |i| if i % 4 == 3 { last } else { 1 });
+        let blocks = [Some(&band)];
+        let src = single_src(&blocks);
+        for i in 0..6 {
+            assert_eq!(
+                sample_native_footprint(&src, i, 3, 2, ResampleMode::Average, true),
+                if i % 3 == 2 { expected } else { 1. }
+            );
+        }
+    }
 }

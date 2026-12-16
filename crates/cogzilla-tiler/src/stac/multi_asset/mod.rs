@@ -442,9 +442,10 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: cogzilla_io::ByteStor
         reserve_multi_asset_planes_working_mem(&ctx.working_mem, w, h, needed_slots.len())?;
 
     let work_crs = &work_geobox.crs;
+    let source_band = |slot: usize| slot_bands.and_then(|sb| sb.get(slot).copied()).unwrap_or(1);
     let sample_futs = needed_slots.iter().map(|&slot| {
         let asset = &assets[slot];
-        let src_b = slot_bands.and_then(|sb| sb.get(slot).copied()).unwrap_or(1);
+        let src_b = source_band(slot);
         async move {
             let plane = asset
                 .sample_plane_preleased(
@@ -525,6 +526,15 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: cogzilla_io::ByteStor
                 ..Default::default()
             });
         }
+        if opts.return_mask && out_p.len() > 1 {
+            for px in 0..dst_w * dst_h {
+                if out_p.iter().any(|p| !p[px].is_finite()) {
+                    for plane in &mut out_p {
+                        plane[px] = f32::NAN;
+                    }
+                }
+            }
+        }
         (out_p, metas)
     } else {
         let mut out_p = Vec::with_capacity(sampled.len());
@@ -535,14 +545,20 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: cogzilla_io::ByteStor
             } else {
                 plane
             });
-            metas.push(BandMeta {
-                name: slot_names
-                    .get(slot)
-                    .cloned()
-                    .unwrap_or_else(|| format!("b{}", slot + 1)),
-                source_sample_type: assets[slot].sample_type(),
-                ..Default::default()
-            });
+            let mut meta = match &assets[slot] {
+                StacRasterAsset::Cog(cog) => {
+                    crate::cog_reader::cog_band_meta(cog, source_band(slot))
+                }
+                #[cfg(feature = "zarr")]
+                StacRasterAsset::Zarr(z) => z.band_meta(),
+                #[cfg(not(feature = "zarr"))]
+                StacRasterAsset::_Phantom(_, never) => match *never {},
+            };
+            meta.name = slot_names
+                .get(slot)
+                .cloned()
+                .unwrap_or_else(|| format!("b{}", slot + 1));
+            metas.push(meta);
         }
         (out_p, metas)
     };

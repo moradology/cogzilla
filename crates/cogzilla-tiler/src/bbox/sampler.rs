@@ -280,10 +280,12 @@ pub(super) struct BboxSamplerParams<'a> {
     pub num_cogs: usize,
     pub is_single_planar: bool,
     pub planar_bands: &'a [u16],
-    pub band_scale_offsets: &'a [(f32, f32)],
+    pub band_scale_offsets: &'a [(f64, f64)],
     pub apply_source_unscale: bool,
     pub nodata_override: Option<f64>,
     pub resample: ResampleMode,
+    pub direct_grid: bool,
+    pub integer_source: bool,
     pub footprint_sx: f32,
     pub footprint_sy: f32,
     pub oblique: Option<crate::geo::PixelFootprint>,
@@ -378,21 +380,47 @@ impl<'a> BboxSampler<'a> {
             .map(PlaneBuf::Shared)
     }
 
-    pub(super) fn for_each_nearest_or_sample(
+    pub(super) fn for_each_terrain_sample(
         &self,
         src: &BandSource<'_>,
-        mut f: impl FnMut(usize, f32),
+        algorithm: cogzilla_kernel::DemAlgorithm,
+        mut f: impl FnMut(usize, f64),
     ) {
+        if algorithm.is_terrain_rgb_encoding() && src.has_f64_samples() {
+            let mode = self.resample;
+            self.coord_map.for_each_uv(self.w, self.h, |i, u, v| {
+                let elevation = if self.direct_grid && mode.is_footprint() {
+                    cogzilla_kernel::render::sample_native_footprint(
+                        src, i, self.w, self.h, mode, false,
+                    )
+                } else if let Some(fp) = self.oblique
+                    && mode.is_footprint()
+                {
+                    fp.sample(src, u.into(), v.into(), mode)
+                } else {
+                    cogzilla_kernel::sample_f64_scaled(
+                        src,
+                        u.into(),
+                        v.into(),
+                        self.footprint_sx.into(),
+                        self.footprint_sy.into(),
+                        mode,
+                    )
+                };
+                f(i, elevation);
+            });
+            return;
+        }
         if self.resample == ResampleMode::Nearest
             && let Some(p) = self.plane_of(src)
         {
             for (i, &v) in p[..self.w * self.h].iter().enumerate() {
-                f(i, v);
+                f(i, v.into());
             }
             return;
         }
         self.coord_map.for_each_uv(self.w, self.h, |i, u, v| {
-            f(i, self.sample(src, u, v));
+            f(i, self.sample_at(i, src, u, v).into());
         });
     }
 
@@ -437,13 +465,27 @@ impl<'a> BboxSampler<'a> {
         )
     }
 
+    pub(super) fn sample_at(&self, i: usize, src: &BandSource<'_>, u: f32, v: f32) -> f32 {
+        if self.direct_grid && self.resample.is_footprint() && !src.is_complex() {
+            return cogzilla_kernel::render::sample_native_footprint_f32(
+                src,
+                i,
+                self.w,
+                self.h,
+                self.resample,
+                self.integer_source && src.scale_offset_f64().is_none(),
+            );
+        }
+        self.sample(src, u, v)
+    }
+
     pub(super) fn sample(&self, src: &BandSource<'_>, u: f32, v: f32) -> f32 {
         self.sample_mode(src, u, v, self.resample)
     }
 
     /// Build tile-band references + `(scale, offset)` for a 1-based band index across single
     /// (chunky/planar) or multi-COG requests.
-    pub(super) fn band_refs(&self, b_1based: u16) -> (Vec<Option<&'a DecodedBand>>, (f32, f32)) {
+    pub(super) fn band_refs(&self, b_1based: u16) -> (Vec<Option<&'a DecodedBand>>, (f64, f64)) {
         let slot = (b_1based.saturating_sub(1) as usize).min(self.num_cogs.saturating_sub(1));
         let so = if !self.apply_source_unscale {
             (1.0, 0.0)
@@ -501,12 +543,12 @@ impl<'a> BboxSampler<'a> {
 
     pub(super) fn make_src<'b>(
         &self,
-        refs: &'b (Vec<Option<&'a DecodedBand>>, (f32, f32)),
+        refs: &'b (Vec<Option<&'a DecodedBand>>, (f64, f64)),
     ) -> BandSource<'b> {
         let (ref blocks, (sc, off)) = *refs;
         self.make_raw_src(blocks)
             .with_nodata_override(self.nodata_override)
-            .with_scale_offset(sc, off)
+            .with_scale_offset_f64(sc, off)
     }
 
     /// Evaluate a terrain/DEM band-math program block-by-block once on CPU fallback.
@@ -573,13 +615,28 @@ impl<'a> BboxSampler<'a> {
         Some(plane)
     }
 
+    pub(super) fn sample_weighted_color(
+        &self,
+        src: &BandSource<'_>,
+        (band, full): (u16, f32),
+        opacity: &[f32],
+    ) -> Vec<f32> {
+        let (refs, _) = self.band_refs(band);
+        let alpha = self
+            .make_raw_src(&refs)
+            .with_scale_offset(255.0 / full, 0.0);
+        cogzilla_kernel::sample_alpha_weighted(src, &alpha, opacity, |product| {
+            self.sample_plane(product)
+        })
+    }
+
     pub(super) fn sample_plane(&self, src: &BandSource<'_>) -> Vec<f32> {
         if let Some(p) = self.plane_of(src) {
             return p[..self.w * self.h].to_vec();
         }
         let mut buf = vec![0.0; self.w * self.h];
         self.coord_map.for_each_uv(self.w, self.h, |i, u, v| {
-            buf[i] = self.sample(src, u, v);
+            buf[i] = self.sample_at(i, src, u, v);
         });
         buf
     }
@@ -591,7 +648,7 @@ impl<'a> BboxSampler<'a> {
             self.coord_map,
             self.halo_ring,
             halo,
-            |u, v| {
+            |index, u, v| {
                 if src.is_complex() {
                     cogzilla_kernel::sample_complex_general_scaled(
                         src,
@@ -602,6 +659,8 @@ impl<'a> BboxSampler<'a> {
                         self.resample,
                         cogzilla_raster::ComplexMode::Intensity,
                     )
+                } else if let Some(i) = index {
+                    self.sample_at(i, src, u, v)
                 } else {
                     self.sample(src, u, v)
                 }
@@ -641,7 +700,7 @@ impl<'a> BboxSampler<'a> {
                     return;
                 }
                 for k in 0..nb {
-                    vals[k] = self.sample(&srcs[k], u, v);
+                    vals[k] = self.sample_at(i, &srcs[k], u, v);
                 }
                 plane[i] = prog.eval(&vals[..nb]);
             });
@@ -716,7 +775,7 @@ impl<'a> BboxSampler<'a> {
         let mut vals = [0.0f32; 4];
         self.coord_map.for_each_uv(self.w, self.h, |i, u, v| {
             for (slot, s) in srcs.iter().enumerate() {
-                let val = self.sample(s, u, v);
+                let val = self.sample_at(i, s, u, v);
                 if val.is_nan() {
                     return;
                 }
@@ -766,7 +825,7 @@ impl<'a> BboxSampler<'a> {
                 self.coord_map,
                 self.halo_ring,
                 halo,
-                |u, v| {
+                |_, u, v| {
                     cogzilla_kernel::sample_complex_pair_scaled(
                         src,
                         u,
@@ -784,7 +843,7 @@ impl<'a> BboxSampler<'a> {
                 self.coord_map,
                 self.halo_ring,
                 halo,
-                |u, v| {
+                |_, u, v| {
                     cogzilla_kernel::sample_complex_pair_scaled(
                         src,
                         u,
@@ -882,7 +941,7 @@ impl<'a> BboxSampler<'a> {
                     self.sample_mode(&s1, u, v, ms_resample),
                     self.sample_mode(&s2, u, v, ms_resample),
                     s3.as_ref().map(|s| self.sample_mode(s, u, v, ms_resample)),
-                    self.sample(&s_pan, u, v),
+                    self.sample_at(i, &s_pan, u, v),
                     params,
                 );
                 out_r[i] = ro;
@@ -906,7 +965,7 @@ pub(super) fn sample_halo_ring_with(
     coord_map: &BboxCoordMap,
     projected: Option<&super::geom::HaloRingUv>,
     halo: usize,
-    mut eval: impl FnMut(f32, f32) -> f32,
+    mut eval: impl FnMut(Option<usize>, f32, f32) -> f32,
 ) -> Vec<f32> {
     let rw = w + 2 * halo;
     let rh = h + 2 * halo;
@@ -955,7 +1014,7 @@ pub(super) fn sample_halo_ring_with(
     coord_map.for_each_uv(w, h, |i, u, v| {
         let py = i / w;
         let px = i % w;
-        ring[(py + halo) * rw + px + halo] = eval(u, v);
+        ring[(py + halo) * rw + px + halo] = eval(Some(i), u, v);
     });
     let hi = halo as isize;
     for ry in 0..rh {
@@ -971,7 +1030,7 @@ pub(super) fn sample_halo_ring_with(
                 }
                 _ => uv_ext(rx as isize - hi, ry as isize - hi),
             };
-            ring[ry * rw + rx] = eval(u, v);
+            ring[ry * rw + rx] = eval(None, u, v);
         }
     }
     ring

@@ -131,6 +131,7 @@ fn make_mixed_request(tile: TileCoord, seed: u64, ndvi_prog: &ExprProgram) -> Ti
             tile,
             tile_size: 512,
             bands: RenderStyle::Rgb {
+                require_all_valid: false,
                 bands_1based: [1, 2, 3],
                 rescale_min: [0.0, 0.0, 0.0],
                 rescale_max: [2500.0, 1500.0, 1000.0],
@@ -239,6 +240,7 @@ async fn run_tile_soak(
                         tile,
                         tile_size: 512,
                         bands: RenderStyle::Rgb {
+                            require_all_valid: false,
                             bands_1based: [1, 2, 3],
                             rescale_min: [0.0, 0.0, 0.0],
                             rescale_max: [2500.0, 1500.0, 1000.0],
@@ -365,6 +367,7 @@ async fn run_mixed_contention_soak(
                                 2048,
                                 2048,
                                 &RenderStyle::Rgb {
+                                    require_all_valid: false,
                                     bands_1based: [1, 2, 3],
                                     rescale_min: [0.0, 0.0, 0.0],
                                     rescale_max: [2500.0, 1500.0, 1000.0],

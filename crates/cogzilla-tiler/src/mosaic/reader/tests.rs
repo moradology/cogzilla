@@ -2264,3 +2264,29 @@ async fn mosaic_dateline_orders_unique_scenes_before_limits() {
         ["old", "both"]
     );
 }
+
+#[tokio::test]
+async fn mosaicjson_reader_limits_unique_dateline_scenes() {
+    let catalog = cogzilla_catalog::MosaicJsonCatalog::from_json_str(
+        r#"{"mosaicjson":"0.0.3","minzoom":0,"maxzoom":2,
+            "tiles":{"0":["shared","W","extra"],"1":["E","shared"]}}"#,
+    )
+    .unwrap();
+    let reader = MosaicReader::new(
+        Arc::new(TilerContext::new(MemoryByteStore::new(), 0)),
+        Arc::new(catalog),
+        MosaicQuery {
+            scan_limit: Some(3),
+            ..Default::default()
+        },
+    );
+    for (w, e, expected) in [
+        (170., 190., ["E", "shared", "W"]),
+        (190., 200., ["shared", "W", "extra"]),
+    ] {
+        let grid = GeoBox::from_bbox([w, 1., e, 2.], CrsModel::WGS84, 4, 1).unwrap();
+        let (scenes, _) = reader.catalog_scene_hrefs(&grid, true).await.unwrap();
+        let names: Vec<&str> = scenes.iter().map(|s| s.as_slice()[0].as_ref()).collect();
+        assert_eq!(names, expected);
+    }
+}

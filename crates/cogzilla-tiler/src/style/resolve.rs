@@ -653,6 +653,13 @@ pub fn build_render_style(
     default_bands: u16,
     sample_type: SampleType,
 ) -> Result<RenderStyle, TilerError> {
+    if pq.bidx.len() > crate::MAX_BIDX_BANDS {
+        return Err(TilerError::BadRequest(format!(
+            "bidx count {} exceeds maximum of {} bands",
+            pq.bidx.len(),
+            crate::MAX_BIDX_BANDS
+        )));
+    }
     if let Some(err) = pq.complex_mode_error {
         return Err(TilerError::BadRequest(err.to_owned()));
     }
@@ -954,6 +961,7 @@ pub fn build_render_style(
             {
                 let (rmin, rmax) = rescale()?;
                 return Ok(RenderStyle::Rgb {
+                    require_all_valid: true,
                     bands_1based: [b0 as u16, b1 as u16, b2 as u16],
                     rescale_min: rmin,
                     rescale_max: rmax,
@@ -985,13 +993,15 @@ pub fn build_render_style(
         // Direct-band fast path for trivial `bN` expressions.
         // Keep `ExprVm` for unstyled, unscaled Uint8 requests so `wants_f32_geotiff`
         // (Uint8 GeoTIFF -> RawF32 -> Int32) and `has_embedded_palette` remain 100% exact.
+        // Wide expressions use a floating result even for a direct integer band.
+        let needs_math = (sample_type == SampleType::Uint8 && !pq.unscale)
+            || (cfg!(feature = "expr-vm") && sample_type.needs_f64());
         let can_direct_single = !sample_type.is_complex()
             && (pq.has_any_rescale
                 || !rescale_vals.is_empty()
                 || pq.colormap_explicit
                 || pq.has_custom_colormap
-                || pq.unscale
-                || !matches!(sample_type, SampleType::Uint8));
+                || !needs_math);
         if can_direct_single
             && let Some(b) = parse_trivial_band_ref(parts[0])
             && b <= usize::from(default_bands)
@@ -1070,13 +1080,6 @@ pub fn build_render_style(
     }
 
     if !pq.bidx.is_empty() && pq.bidx.len() != 1 && pq.bidx.len() != 3 {
-        if pq.bidx.len() > crate::MAX_BIDX_BANDS {
-            return Err(TilerError::BadRequest(format!(
-                "bidx count {} exceeds maximum of {} bands",
-                pq.bidx.len(),
-                crate::MAX_BIDX_BANDS
-            )));
-        }
         if pq.bidx.len() != 2 {
             reject_colormap(pq, "colormap cannot be applied to multi-band output")?;
         }
@@ -1101,6 +1104,7 @@ pub fn build_render_style(
         };
         let (rmin, rmax) = dtype_rgb_rescale(rescale_vals, sample_type, "band count")?;
         Ok(RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: bs,
             rescale_min: rmin,
             rescale_max: rmax,

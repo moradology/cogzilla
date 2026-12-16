@@ -959,6 +959,7 @@ fn build_render_plan_validates_format_rescale_colormap_bands_and_nodata() {
         assert!(matches!(
             rgb.style,
             RenderStyle::Rgb {
+                require_all_valid: false,
                 bands_1based: [4, 3, 2],
                 rescale_min: [0.0, 0.0, 0.0],
                 rescale_max: [3000.0, 3000.0, 3000.0],
@@ -1296,4 +1297,103 @@ fn mosaic_query_wraps_longitudes_before_splitting() {
         mosaic_query_boxes([170., -5., 200., 5.]),
         vec![[170., -5., 180., 5.], [-180., -5., -160., 5.]]
     );
+}
+
+#[test]
+fn stac_native_grid_default_read() {
+    Python::initialize();
+    let tmp = unique_temp_dir("adjacent");
+    Python::attach(|py| {
+        let item = PyDict::new(py);
+        item.set_item("type", "Feature").unwrap();
+        item.set_item("id", "adjacent").unwrap();
+        item.set_item("bbox", [0., 0., 8., 4.]).unwrap();
+        let assets = PyDict::new(py);
+        for (name, x, value) in [("left", 0., 10.), ("right", 4., 20.)] {
+            let path = tmp.join(format!("{name}.tif"));
+            std::fs::write(
+                &path,
+                cogzilla_tiff::fixture::GeoTiffBuilder::new(4, 4)
+                    .bounds([x, 0., x + 4., 4.])
+                    .build_f32_const(&[value]),
+            )
+            .unwrap();
+            let asset = PyDict::new(py);
+            asset.set_item("href", path.to_str().unwrap()).unwrap();
+            assets.set_item(name, asset).unwrap();
+        }
+        item.set_item("assets", assets).unwrap();
+        let ds = open_stac(
+            py,
+            item.as_any(),
+            Some(vec!["left".into(), "right".into()]),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let ds = ds.bind(py);
+        assert_eq!(
+            ds.getattr("bounds").unwrap().extract::<[f64; 4]>().unwrap(),
+            [0., 0., 8., 4.]
+        );
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("bidx", 2).unwrap();
+        kwargs.set_item("resampling", "nearest").unwrap();
+        let result = ds.call_method("read", (), Some(&kwargs)).unwrap();
+        let array = result.cast::<PyRasterArray>().unwrap().borrow();
+        let pixels = array.buf.band_f32_slice(0).unwrap();
+        assert_eq!(pixels.len(), 32);
+        for row in pixels.as_chunks::<8>().0 {
+            assert_eq!(&row[4..], &[20.; 4]);
+        }
+    });
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn projected_zarr_native_grid() {
+    Python::initialize();
+    let tmp = unique_temp_dir("projected.zarr");
+    use serde_json::json;
+    cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
+        .consolidated(true)
+        .coord_f64("x", &[500., 1500.], json!({}))
+        .coord_f64("y", &[1500., 500.], json!({}))
+        .array_meta(
+            "temp",
+            &[2, 2],
+            &[2, 2],
+            "<f4",
+            &["y", "x"],
+            json!("NaN"),
+            json!({"epsg":3857}),
+        )
+        .write_to_dir(&tmp);
+    Python::attach(|py| {
+        let ds = open_zarr(
+            py,
+            tmp.to_string_lossy().into_owned(),
+            Some("temp".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let ds = ds.bind(py);
+        assert_eq!(
+            ds.getattr("bounds").unwrap().extract::<[f64; 4]>().unwrap(),
+            [0., 0., 2000., 2000.]
+        );
+        assert_eq!(
+            ds.getattr("geobox")
+                .unwrap()
+                .getattr("crs")
+                .unwrap()
+                .extract::<String>()
+                .unwrap(),
+            "EPSG:3857"
+        );
+    });
+    std::fs::remove_dir_all(tmp).unwrap();
 }

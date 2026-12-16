@@ -349,6 +349,7 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
 
     let (rewritten, _, _) = rewrite_temporal_window_expr(expr_raw, &window_bands, None)?;
     let mat = SampledPointMatrix {
+        exact_values: Vec::new(),
         band_names: merged_names.clone(),
         band_descriptions: merged_names,
         rows: merged_rows,

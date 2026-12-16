@@ -130,7 +130,7 @@ fn dem_defaults_match_cogzilla_tiler_algorithms_818() {
     }
 
     // Spot-check key #818 drift fixes explicitly:
-    // 1. hillshade uses catalog `gray` (NOT identity `Grayscale`) and z_factor=1.0.
+    // 1. hillshade uses identity grayscale and z_factor=1.0.
     let hs = resolve_render_style(
         &RenderOptions {
             algorithm: Some("hillshade".into()),
@@ -156,8 +156,7 @@ fn dem_defaults_match_cogzilla_tiler_algorithms_818() {
             }
         );
         assert_eq!(rescale, (0.0, 255.0));
-        assert_eq!(colormap, "gray".parse::<ColormapName>().unwrap());
-        assert_ne!(colormap, ColormapName::Grayscale);
+        assert_eq!(colormap, ColormapName::Grayscale);
     } else {
         panic!("expected Dem");
     }

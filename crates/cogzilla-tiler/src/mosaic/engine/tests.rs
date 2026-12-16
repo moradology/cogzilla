@@ -88,6 +88,7 @@ async fn raster_planes_slab_matches_single_bands_bit_for_bit() {
             tile,
             tile_size: 256,
             bands: RenderStyle::Rgb {
+                require_all_valid: false,
                 bands_1based: bands,
                 rescale_min: [0.0; 3],
                 rescale_max: [255.0; 3],
@@ -180,6 +181,7 @@ async fn mosaic_f64_matches_f32_with_partial_band_coverage_and_no_early_exit() {
         tile,
         tile_size: dim,
         bands: RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1, 2, 3],
             rescale_min: [0.0; 3],
             rescale_max: [255.0; 3],
@@ -217,12 +219,10 @@ async fn mosaic_f64_matches_f32_with_partial_band_coverage_and_no_early_exit() {
         assert_eq!(m32, m64, "mask mismatch at pixel {i}: f32={m32}, f64={m64}");
     }
 
-    // Verify left half came from scene 1 (NaN, 10, 20) — a pixel is valid as long as ANY
-    // band is non-NaN, and `filled_mask` prevents scene 2 from overwriting or double-counting
-    // `filled`; right-top came from scene 3 (40, 50, 60) proving scene 3 was NOT skipped by
-    // early exit; and bottom-right (all bands NaN) is masked.
+    // Scene 2 fills only the missing left band. Scene 3 must still supply
+    // the right half, leaving the bottom-right hole masked.
     let left_px = 0usize;
-    assert!(vals_f64[left_px].is_nan());
+    assert_eq!(vals_f64[left_px], 100.0);
     assert_eq!(vals_f64[n_px + left_px], 10.0);
     assert_eq!(vals_f64[2 * n_px + left_px], 20.0);
     assert!(vals_f64[3 * n_px + left_px] > 0.0);
@@ -356,14 +356,14 @@ fn composite_float_first_masks_only_when_all_bands_are_nan() {
     assert_eq!(filled, 3);
     assert_eq!(filled_mask, [true, true, true, false]);
 
-    // px 0 & 1 retained scene 1's values (not overwritten by scene 2).
-    assert!(canvas[0].is_nan());
+    // Keep the valid front samples and fill only the gaps.
+    assert_eq!(canvas[0], 100.0);
     assert_eq!(canvas[n_px], 10.0);
     assert_eq!(canvas[2 * n_px], 30.0);
 
-    assert!(canvas[1].is_nan());
+    assert_eq!(canvas[1], 101.0);
     assert_eq!(canvas[n_px + 1], 20.0);
-    assert!(canvas[2 * n_px + 1].is_nan());
+    assert_eq!(canvas[2 * n_px + 1], 301.0);
 
     // px 2 came from scene 2.
     assert_eq!(canvas[2], 102.0);
@@ -466,6 +466,7 @@ async fn mosaic_npy_single_band_nodata_matches_cog_for_u8_and_i16() {
             tile,
             tile_size: dim,
             bands: RenderStyle::Rgb {
+                require_all_valid: false,
                 bands_1based: [1, 2, 3],
                 rescale_min: [0.0; 3],
                 rescale_max: [255.0; 3],
@@ -492,6 +493,7 @@ async fn mosaic_npy_single_band_nodata_matches_cog_for_u8_and_i16() {
         let mut failed = Vec::new();
         let style = req.bands.clone();
         let opts = MosaicTileRenderOpts {
+            common_nodata: None,
             headers: None,
             output_dtype: None,
             pixel_selection: Selection::First,
@@ -638,6 +640,7 @@ async fn out_of_bounds_first_scene_preserves_dtype_and_leaves_pixels_for_second(
 
     req.format = OutputFormat::RawRgba;
     req.bands = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
@@ -686,4 +689,153 @@ async fn out_of_bounds_multi_cog_scene_carries_empty_receipt() {
     assert_eq!(resample, req.resample);
     assert_eq!(scene, SceneRaster::Empty);
     assert_eq!(rule.resolve(), Some(cogzilla_raster::SampleType::Float64));
+}
+
+#[cfg(feature = "expr-vm")]
+#[tokio::test]
+async fn unscale_cancellation_cog_tile_expression_and_mosaic_selection() {
+    use crate::mosaic::render_ops::{
+        MosaicTileRenderOpts, MosaicTileSpec, render_mosaic_scenes_styled,
+    };
+    use cogzilla_kernel::pixel_selection::Selection;
+
+    let tile = TileCoord::new(9, 270, 173);
+
+    // Keep the 2x2 source and sample each quadrant of a supported XYZ tile.
+    let dim = 256;
+    let n = (dim * dim) as usize;
+    let centers = [
+        64 * 256 + 64,
+        64 * 256 + 192,
+        192 * 256 + 64,
+        192 * 256 + 192,
+    ];
+    let store = MemoryByteStore::new();
+    for (uri, scale, offset, values) in [
+        (
+            "mem://first.tif",
+            -16_777_216.,
+            16_777_217.,
+            [1i16, 7, 1, 1],
+        ),
+        ("mem://second.tif", 0.5, -0.5, [2; 4]),
+    ] {
+        let xml = format!(
+            r#"<GDALMetadata>
+            <Item name="SCALE" role="scale" sample="0">{scale}</Item>
+            <Item name="OFFSET" role="offset" sample="0">{offset}</Item>
+        </GDALMetadata>"#
+        );
+        let data = GeoTiffBuilder::new(2, 2)
+            .bounds(tile_bounds_3857(tile).to_array())
+            .epsg(3857)
+            .nodata(Some(7.))
+            .gdal_metadata(xml)
+            .build_raw_ifd(
+                1,
+                16,
+                2,
+                &values
+                    .into_iter()
+                    .flat_map(i16::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            );
+        store.insert(uri, data);
+    }
+    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+    let cog = ctx.open_cog("mem://first.tif").await.unwrap();
+    assert_eq!(cog.index.band_scale_f64(0), -16_777_216.);
+    assert_eq!(cog.index.band_offset_f64(0), 16_777_217.);
+    let req = TileRequest {
+        tile,
+        tile_size: dim,
+        bands: RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0., 255.),
+            colormap: ColormapName::Grayscale,
+        },
+        resample: ResampleMode::Nearest,
+        format: OutputFormat::Npy,
+        unscale: true,
+    };
+    let expr = RenderStyle::ExprVm {
+        prog: crate::ExprProgram::compile("b1*2+3").unwrap(),
+        rescale: (0., 255.),
+        colormap: ColormapName::Grayscale,
+    };
+    for (bands, expected) in [(req.bands.clone(), 1.), (expr, 5.)] {
+        let tile_req = TileRequest {
+            bands,
+            ..req.clone()
+        };
+        let npy = ctx
+            .render_tile_with_ortho(&cog, &tile_req, &crate::ortho::OrthoOptions::default())
+            .await
+            .unwrap();
+        let vals = decode_npy_f32_planes(&npy);
+        assert_eq!(centers.map(|i| vals[n + i] > 0.), [true, false, true, true]);
+        for i in [centers[0], centers[2], centers[3]] {
+            assert_eq!(vals[i], expected);
+        }
+    }
+    let second = ctx.open_cog("mem://second.tif").await.unwrap();
+    assert_eq!(second.index.band_scale_f64(0), 0.5);
+    assert_eq!(second.index.band_offset_f64(0), -0.5);
+    let scenes = vec![
+        vec!["mem://first.tif".to_string()],
+        vec!["mem://second.tif".to_string()],
+    ];
+    for (selection, expected) in [
+        (Selection::First, 1.),
+        (Selection::Mean, 0.75),
+        (Selection::Highest, 1.),
+        (Selection::Lowest, 0.5),
+    ] {
+        let mut failed = Vec::new();
+        let style = req.bands.clone();
+        let opts = MosaicTileRenderOpts {
+            common_nodata: None,
+            headers: None,
+            output_dtype: None,
+            pixel_selection: selection,
+            nodata: None,
+            buffer: 0.0,
+            unscale: true,
+            return_mask: true,
+            bidx_empty: true,
+            has_expr: false,
+            has_algorithm: false,
+            look: crate::mosaic::render_ops::MosaicLook {
+                colormap: ColormapName::Grayscale,
+                colormap_explicit: false,
+                custom_colormap_json: None,
+                colormap_type_linear: false,
+                rescale: &[],
+                color_formula: None,
+                resample: ResampleMode::Nearest,
+                reproject: ResampleMode::Nearest,
+            },
+            quality_expr: None,
+        };
+        let treq = MosaicTileSpec {
+            tile,
+            tile_size: dim,
+            style,
+            resample: ResampleMode::Nearest,
+            format: OutputFormat::Npy,
+            unscale: true,
+        };
+        let mosaic_npy =
+            render_mosaic_scenes_styled(&ctx, &scenes, treq, &opts, false, true, &mut failed)
+                .await
+                .unwrap();
+        let mosaic_vals = decode_npy_f32_planes(&mosaic_npy);
+
+        assert!(failed.is_empty());
+        assert_eq!(
+            centers.map(|i| mosaic_vals[i]),
+            [expected, 0.5, expected, expected],
+            "{selection}"
+        );
+    }
 }

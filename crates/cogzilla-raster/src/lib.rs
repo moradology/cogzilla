@@ -197,6 +197,44 @@ pub fn exact_u64_from_f64(v: f64) -> Option<u64> {
     }
 }
 
+/// Replacement for missing samples when retyping a staged array.
+#[derive(Clone, Copy, Debug)]
+pub enum NodataFill<'a> {
+    /// A dataset-wide sentinel, also usable without a mask.
+    Uniform(Option<f64>),
+    /// Sentinels in output order for unmasked arrays or mask-valid pixels.
+    /// These cannot be represented by a single GDAL_NODATA tag.
+    PerBand(&'a [f64]),
+}
+
+impl From<Option<f64>> for NodataFill<'_> {
+    fn from(value: Option<f64>) -> Self {
+        Self::Uniform(value)
+    }
+}
+
+impl NodataFill<'_> {
+    pub fn uniform(self) -> Option<f64> {
+        match self {
+            Self::Uniform(value) => value,
+            Self::PerBand(_) => None,
+        }
+    }
+
+    /// Resolve a missing sample using a zero-based output band and the dataset mask.
+    #[inline]
+    pub fn missing(self, band: usize, mask: Option<f64>) -> f64 {
+        let fill = match self {
+            Self::Uniform(value) => value,
+            Self::PerBand(values) => Some(values.get(band).copied().unwrap_or(f64::NAN)),
+        };
+        if mask.is_none() {
+            return fill.unwrap_or(f64::NAN);
+        }
+        retype_value_with_mask(f64::NAN, mask, fill)
+    }
+}
+
 /// Normalize a sample `v` against its pixel's optional mask sample before retyping:
 /// a `NaN` on a pixel the mask marks valid (e.g. an asymmetric per-band nodata pixel in a
 /// multi-band raster) becomes `nodata_fill.unwrap_or(0.0)` so the raster's own nodata

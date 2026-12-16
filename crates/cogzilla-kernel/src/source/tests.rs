@@ -1025,3 +1025,96 @@ fn local_half_pixel_bounds_round_inward_at_large_offsets() {
         assert_eq!(src.floor_x(f32::INFINITY).0, i32::MAX);
     }
 }
+
+#[test]
+fn straight_alpha_nodata_is_per_channel() {
+    use crate::{ResampleMode, sample_general_scaled};
+    let block = |first: f32, second: f32| {
+        let mut data = AlignedF32Slab::new_uninit(2);
+        data.as_mut_slice().copy_from_slice(&[first, second]);
+        DecodedBand {
+            width: 2,
+            height: 1,
+            data: BandData::F32(data),
+            stats: BlockStats {
+                min: first.min(second),
+                max: first.max(second),
+                all_nodata: false,
+                no_nodata: true,
+            },
+        }
+    };
+    for (a, b, first, nodata) in [
+        (51., 255., 0., Some(0.)),
+        (127., 255., 0., Some(0.)),
+        (255., 255., 0., Some(0.)),
+        (51., 255., 100., Some(0.)),
+        (0., 255., 240., None),
+    ] {
+        let colors = block(first, 100.);
+        let opacity = block(a, b);
+        let (c, o) = ([Some(&colors)], [Some(&opacity)]);
+        let color = BandSource::new(2, 1, 2, 1, 0, 0, 1, 1, &c).with_nodata_override(nodata);
+        let alpha = BandSource::new(2, 1, 2, 1, 0, 0, 1, 1, &o);
+        for mode in [
+            ResampleMode::Average,
+            ResampleMode::Bilinear,
+            ResampleMode::Cubic,
+            ResampleMode::Lanczos,
+        ] {
+            let sample =
+                |src: &BandSource<'_>| vec![sample_general_scaled(src, 0.5, 0., 2., 1., mode)];
+            let result = sample_alpha_weighted(&color, &alpha, &sample(&alpha), sample);
+            assert!(
+                (result[0] - 100.).abs() < 1e-4,
+                "{mode} alpha={a} first={first}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unscale_cancellation_preserves_valid_pixels_and_masks_raw_nodata() {
+    // Int16 is decoded to an f32 slab.
+    let mut slab = AlignedF32Slab::new_uninit(4);
+    slab.as_mut_slice().copy_from_slice(&[1., 7., 1., 1.]);
+    let band = DecodedBand {
+        width: 2,
+        height: 2,
+        data: BandData::F32(slab),
+        stats: BlockStats {
+            all_nodata: false,
+            no_nodata: true,
+            min: 1.,
+            max: 7.,
+        },
+    };
+    let blocks = [Some(&band)];
+    let affine = (-16_777_216., 16_777_217.);
+    let src = BandSource::new(2, 2, 2, 2, 0, 0, 1, 1, &blocks)
+        .with_nodata_override(Some(7.))
+        .with_scale_offset_f64(affine.0, affine.1);
+    assert_eq!(src.sample_checked(0, 0), 1.);
+    assert_eq!(src.sample_f64_checked(0, 0), 1.);
+    let (a, b, c, d) = src.sample_quad_inbounds(0, 0);
+    assert_eq!([a, c, d], [1.; 3]);
+    assert!(b.is_nan());
+    let mut out = [0.; 4];
+    copy_band_data_rect_to_f32_with_f64_scale(
+        &band.data,
+        2,
+        0,
+        0,
+        2,
+        2,
+        &mut out,
+        2,
+        0,
+        0,
+        Some(7.),
+        Some(affine),
+        true,
+    );
+    assert_eq!([out[0], out[2], out[3]], [1.; 3]);
+    assert!(out[1].is_nan());
+}

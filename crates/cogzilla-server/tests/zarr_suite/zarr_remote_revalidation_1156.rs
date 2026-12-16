@@ -308,3 +308,194 @@ async fn remote_zarr_v3_revalidation_busts_tile_cache_and_updates_pixels() {
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn remote_zarr_missing_root_vs_malformed_metadata_3262() {
+    let srv = MockHttpRangeServer::start().await;
+    let engine = Arc::new(TileEngine::new(64 * 1024 * 1024));
+    srv.put("/broken.zarr/zarr.json", b"{".to_vec(), "\"broken\"")
+        .await;
+    srv.put(
+        "/empty.zarr/.zmetadata",
+        br#"{"zarr_consolidated_format":1,"metadata":{}}"#.to_vec(),
+        "\"empty\"",
+    )
+    .await;
+    for (prefix, expected) in [
+        ("broken", StatusCode::BAD_REQUEST),
+        ("empty", StatusCode::BAD_REQUEST),
+        ("missing", StatusCode::NOT_FOUND),
+    ] {
+        let uri = format!("/zarr/info?url={}/{prefix}.zarr", srv.base_url);
+        let response = get(&engine, &uri).await;
+        assert_eq!(
+            response.status,
+            expected,
+            "{prefix}: {}",
+            String::from_utf8_lossy(&response.body)
+        );
+    }
+    srv.abort();
+}
+
+#[tokio::test]
+async fn missing_store_and_existing_non_zarr_directory_3262() {
+    let engine = common::test_engine();
+    let origin = cogzilla_io::MemoryByteStore::new();
+    origin.insert(
+        "mem://origin/rootless.json",
+        br#"{"version":1,"refs":{"data/0":"base64:AA=="}}"#.as_slice(),
+    );
+    engine.register_scheme_store("mem", origin).unwrap();
+    let dir = common::TempDir::new("zarr_missing");
+    for (path, expected) in [
+        (
+            "mem://origin/rootless.json".to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "mem://origin/missing.json".to_string(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "mem://origin/missing.zarr".to_string(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            dir.join("missing.zarr").display().to_string(),
+            StatusCode::NOT_FOUND,
+        ),
+        (dir.path().display().to_string(), StatusCode::BAD_REQUEST),
+    ] {
+        let response = get(&engine, &format!("/zarr/info?url={path}")).await;
+        assert_eq!(
+            response.status,
+            expected,
+            "{path}: {}",
+            String::from_utf8_lossy(&response.body)
+        );
+    }
+}
+
+#[tokio::test]
+async fn remote_zarr_start_index_grows_within_ttl_3262() {
+    let srv = MockHttpRangeServer::start().await;
+    check_start_index_rewrite(
+        &srv.base_url,
+        cogzilla_io::CogStore::new(64 * 1024 * 1024),
+        async |path, data| {
+            put_with_content_etag(&srv, path, data).await;
+        },
+    )
+    .await;
+    assert_eq!(count_get_requests(&srv.stats, "/store.zarr/zarr.json"), 1);
+    let requests = srv.stats.request_log.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|(_, p, r)| p == SHARD_PATH && *r == Some((0, 31)))
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|(method, p, _)| method == "HEAD" && p == SHARD_PATH)
+    );
+    srv.abort();
+}
+
+#[tokio::test]
+async fn remote_zarr_start_index_ignored_range_3262() {
+    use cogzilla_io::test_http::{MockHttpServer, MockResponse};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    let files = Arc::new(Mutex::new(HashMap::<String, MockResponse>::new()));
+    let origin = Arc::clone(&files);
+    let srv = MockHttpServer::spawn(move |req| {
+        origin
+            .lock()
+            .unwrap()
+            .get(&req.path)
+            .cloned()
+            .unwrap_or_else(|| MockResponse::status(404, []))
+    })
+    .await;
+    check_start_index_rewrite(
+        &srv.url(),
+        cogzilla_io::CogStore::new(64 * 1024 * 1024),
+        async |path, data| {
+            let etag = content_etag(&data);
+            files
+                .lock()
+                .unwrap()
+                .insert(path.to_owned(), MockResponse::ok(data).header("etag", etag));
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn custom_store_start_index_grows_within_ttl_3262() {
+    let origin = cogzilla_io::MemoryByteStore::new();
+    let base = "mem://origin";
+    check_start_index_rewrite(
+        base,
+        cogzilla_io::CogStore::from_byte_store(origin.clone(), 64 * 1024 * 1024),
+        async |path, data| {
+            origin.insert(format!("{base}{path}"), data);
+        },
+    )
+    .await;
+}
+
+const SHARD_PATH: &str = "/store.zarr/data/c/0/0";
+
+async fn check_start_index_rewrite(
+    base_url: &str,
+    mut store: cogzilla_io::CogStore,
+    put: impl AsyncFn(&str, Vec<u8>),
+) {
+    store.remote_cache_ttl = Duration::from_secs(3600);
+    let engine = Arc::new(TileEngine::with_store_and_tile_cache(Arc::new(store), 0));
+    let mut root: serde_json::Value =
+        serde_json::from_slice(&build_v3_consolidated_root_json(1)).unwrap();
+    let bytes = json!({"name":"bytes","configuration":{"endian":"little"}});
+    root["consolidated_metadata"]["metadata"]["data"]["codecs"] = json!([{
+        "name":"sharding_indexed",
+        "configuration":{
+            "chunk_shape":[2,4], "codecs":[bytes], "index_codecs":[bytes], "index_location":"start"
+        }
+    }]);
+    put("/store.zarr/zarr.json", serde_json::to_vec(&root).unwrap()).await;
+    put("/store.zarr/lat/c/0", f64_le(&[67.5, 22.5, -22.5, -67.5])).await;
+    put("/store.zarr/lon/c/0", f64_le(&[-135., -45., 45., 135.])).await;
+
+    let point = |lat| format!("/zarr/point/-135,{lat}?url={base_url}/store.zarr&variable=data");
+    // Two 32-byte inner chunks, initially only the northern one is written.
+    let mut first: Vec<_> = [32u64, 32, u64::MAX, u64::MAX]
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect();
+    first.extend(f32_le(&[21.; 8]));
+    put(SHARD_PATH, first).await;
+    assert_eq!(
+        common::get_ok_json(&engine, &point(67.5)).await["values"][0],
+        21.0
+    );
+
+    let mut second: Vec<_> = [32u64, 32, 64, 32]
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect();
+    second.extend(f32_le(&[42.; 8]));
+    second.extend(f32_le(&[99.; 8]));
+    put(SHARD_PATH, second).await;
+    assert_eq!(
+        common::get_ok_json(&engine, &point(-67.5)).await["values"][0],
+        99.0
+    );
+    assert_eq!(
+        common::get_ok_json(&engine, &point(67.5)).await["values"][0],
+        42.0
+    );
+}

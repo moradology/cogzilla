@@ -128,7 +128,7 @@ pub fn retry_backoff_duration(attempt: u32, retry_after_secs: Option<u64>) -> Du
     Duration::from_millis((base_ms + jitter).min(4000))
 }
 
-/// Stream a `reqwest::Response` body up to `max_bytes`, failing cleanly before OOM if exceeded.
+/// Stream at most `max_bytes` wire bytes. Content decoding depends on the request shape.
 #[doc(hidden)]
 pub async fn read_response_capped(
     mut resp: reqwest::Response,
@@ -382,13 +382,31 @@ pub(crate) struct AttemptContext<'a> {
     pub metrics: Option<&'a IoMetrics>,
 }
 
+fn has_gzip_encoding(resp: &reqwest::Response) -> bool {
+    // Only a single coding is supported. Never partially decode a stack of encodings.
+    let mut encodings = resp
+        .headers()
+        .get_all(reqwest::header::CONTENT_ENCODING)
+        .iter();
+    let Some(value) = encodings.next() else {
+        return false;
+    };
+    let value = value.as_bytes().trim_ascii();
+    encodings.next().is_none()
+        && (value.eq_ignore_ascii_case(b"gzip") || value.eq_ignore_ascii_case(b"x-gzip"))
+}
+
 async fn read_body_with_deadline(
     resp: reqwest::Response,
     permit: Option<AimdPermit<'_>>,
     body_cap: Option<usize>,
-    treat_too_large_as_range_unsupported: bool,
+    shape: ReadShape,
     ctx: AttemptContext<'_>,
 ) -> Result<Bytes, AttemptError> {
+    // Even a 200 fallback for an ignored Range must keep the origin's byte offsets.
+    let full = resp.status() == reqwest::StatusCode::OK;
+    let gzip_cap =
+        body_cap.filter(|_| full && shape == ReadShape::Whole && has_gzip_encoding(&resp));
     let body_future = async {
         if let Some(cap) = body_cap {
             read_response_capped(resp, cap).await
@@ -405,9 +423,25 @@ async fn read_body_with_deadline(
                 m.remote_bytes_fetched
                     .fetch_add(data.len() as u64, Ordering::Relaxed);
             }
+            // Content-Length and transfer metrics describe the encoded body. Bound the
+            // decoded object independently and let callers compute its size from the result.
+            if let Some(limit) = gzip_cap {
+                return cogzilla_codec::decompress_gzip_limited(&data, limit)
+                    .map(Bytes::from)
+                    .map_err(|error| match error {
+                        cogzilla_codec::CodecError::OutputLimitExceeded { .. } => {
+                            IoError::ResponseTooLarge {
+                                limit,
+                                actual: None,
+                            }
+                            .into()
+                        }
+                        other => IoError::Codec(other).into(),
+                    });
+            }
             Ok(data)
         }
-        Ok(Err(IoError::ResponseTooLarge { .. })) if treat_too_large_as_range_unsupported => {
+        Ok(Err(IoError::ResponseTooLarge { .. })) if full && shape != ReadShape::Whole => {
             Err(IoError::RangeNotSupported {
                 url: ctx.redacted_url,
             }
@@ -550,14 +584,7 @@ pub(crate) async fn finish_classified_get_response(
         }
         read_partial_body(resp, permit, expected, flight, ctx).await?
     } else {
-        read_body_with_deadline(
-            resp,
-            permit,
-            body_cap,
-            matches!(decision, ReadDecision::Full) && !matches!(shape, ReadShape::Whole),
-            ctx,
-        )
-        .await?
+        read_body_with_deadline(resp, permit, body_cap, shape, ctx).await?
     };
 
     let total_size = match decision {
@@ -771,7 +798,9 @@ where
             }
 
             let (resp_etag, resp_lm) = extract_reqwest_validators(&resp);
-            let data = read_body_with_deadline(resp, permit, Some(max_bytes), false, ctx).await?;
+            let data =
+                read_body_with_deadline(resp, permit, Some(max_bytes), ReadShape::Whole, ctx)
+                    .await?;
 
             let total_size = Some(data.len() as u64);
             Ok(Some(RangeResponse {

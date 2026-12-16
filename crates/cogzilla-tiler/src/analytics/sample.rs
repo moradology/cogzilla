@@ -24,9 +24,9 @@ use crate::error::TilerError;
 #[cfg(feature = "mosaic")]
 use crate::error::asset_fetch_error;
 use crate::ortho::OrthoOptions;
-use crate::point_batch::{
-    CogPointSampleOptions, SampledPointMatrix, sample_cog_points_at_ifd_with_ortho,
-};
+#[cfg(feature = "stac")]
+use crate::point_batch::sample_cog_points_at_ifd_with_ortho;
+use crate::point_batch::{CogPointSampleOptions, SampledPointMatrix};
 #[cfg(feature = "zarr")]
 use crate::point_batch::{normalize_batch_coords, sample_zarr_points_bands};
 #[cfg(feature = "zarr")]
@@ -65,7 +65,7 @@ pub async fn sample_cog_matrix<S: CogBlockStore>(
             }
             _ => 0,
         };
-        let mut mat = sample_cog_points_at_ifd_with_ortho(
+        let mut mat = crate::point_batch::sample_cog_inner(
             tiler,
             &cogs[0],
             lonlat_pts,
@@ -78,6 +78,7 @@ pub async fn sample_cog_matrix<S: CogBlockStore>(
                 max_blocks: max_batch_blocks,
                 ortho,
             },
+            expr_raw.is_none(),
         )
         .await?;
         if expr_raw.is_some() {
@@ -94,7 +95,7 @@ pub async fn sample_cog_matrix<S: CogBlockStore>(
                 }
                 _ => 0,
             };
-            sample_cog_points_at_ifd_with_ortho(
+            crate::point_batch::sample_cog_inner(
                 tiler,
                 &cog,
                 lonlat_pts,
@@ -107,14 +108,22 @@ pub async fn sample_cog_matrix<S: CogBlockStore>(
                     max_blocks: max_batch_blocks,
                     ortho,
                 },
+                expr_raw.is_none(),
             )
             .await
         });
         let ordered = try_join_all(futs).await?;
         let mut rows: Vec<Vec<f64>> = vec![vec![f64::NAN; n]; lonlat_pts.len()];
+        let mut exact_values = Vec::new();
         let mut total_blocks = 0usize;
         let mut max_in_bounds = 0usize;
         for (idx, mat) in ordered.into_iter().enumerate() {
+            if !mat.exact_values.is_empty() {
+                exact_values.resize(rows.len() * n, None);
+                for (r, value) in mat.exact_values.chunks(mat.band_names.len()).enumerate() {
+                    exact_values[r * n + idx] = value[0].clone();
+                }
+            }
             total_blocks += mat.blocks_fetched;
             max_in_bounds = max_in_bounds.max(mat.in_bounds_points);
             for (r_i, src_row) in mat.rows.iter().enumerate() {
@@ -125,6 +134,7 @@ pub async fn sample_cog_matrix<S: CogBlockStore>(
         }
         let names: Vec<String> = (1..=n).map(|i| format!("b{i}")).collect();
         let mut mat = SampledPointMatrix {
+            exact_values,
             band_names: names.clone(),
             band_descriptions: names,
             rows,
@@ -240,7 +250,12 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
         {
             let prog = PointProgram::parse(own_expr, nb)
                 .map_err(|e| TilerError::BadRequest(e.to_string()))?;
+            let inputs = crate::shims::shared_point_inputs(&prog);
             for (r_i, row) in mat.rows.iter().enumerate() {
+                if inputs.iter().any(|&i| !row[i].is_finite()) {
+                    stack_rows[r_i].extend(std::iter::repeat_n(f64::NAN, prog.outputs().len()));
+                    continue;
+                }
                 for part in 0..prog.outputs().len() {
                     stack_rows[r_i].push(crate::shims::point_eval(&prog, part, row));
                 }
@@ -291,6 +306,7 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
 
     let stack_names: Vec<String> = (1..=stack_descs.len()).map(|i| format!("b{i}")).collect();
     let mut matrix = SampledPointMatrix {
+        exact_values: Vec::new(),
         band_names: stack_names,
         band_descriptions: stack_descs,
         rows: stack_rows,
@@ -394,7 +410,18 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
     }
 
     if ordered_assets.is_empty() {
-        let mut empty = SampledPointMatrix::empty(vec!["b1".into()], vec!["b1".into()], n_pts);
+        let names = if opts.pixel_selection == Selection::Count {
+            vec!["count".into()]
+        } else if opts.expr_raw.is_none() && !opts.bidx.is_empty() {
+            let mut names: Vec<_> = opts.bidx.iter().map(|b| format!("b{b}")).collect();
+            if opts.pixel_selection.by_last_band() && names.len() > 1 {
+                names.pop();
+            }
+            names
+        } else {
+            vec!["b1".into()]
+        };
+        let mut empty = SampledPointMatrix::empty(names.clone(), names, n_pts);
         if opts.pixel_selection == Selection::Count {
             empty.rows = vec![vec![0.0]; n_pts];
         }
@@ -536,6 +563,10 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
     } else {
         None
     };
+    let inputs = expr_prog
+        .as_ref()
+        .map(crate::shims::shared_point_inputs)
+        .unwrap_or_default();
     let fold_nb = expr_prog.as_ref().map_or(raw_nb, |p| p.outputs().len());
     if opts.pixel_selection.by_last_band() && fold_nb < 2 {
         return Err(TilerError::BadRequest(
@@ -597,7 +628,7 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
                 continue;
             };
             if let Some(prog) = &expr_prog {
-                if row.iter().all(|v| v.is_nan()) {
+                if row.iter().all(|v| v.is_nan()) || inputs.iter().any(|&i| !row[i].is_finite()) {
                     continue;
                 }
                 expr_row.clear();
@@ -626,6 +657,7 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
     }
 
     let matrix = SampledPointMatrix {
+        exact_values: Vec::new(),
         band_names,
         band_descriptions,
         rows: out_rows,

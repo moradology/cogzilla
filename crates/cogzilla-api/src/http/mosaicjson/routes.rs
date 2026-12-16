@@ -356,6 +356,7 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
                 ..
             } = build_tile_geobox(wm, "WebMercatorQuad", z, x, y, ts, pq.buffer)?;
             let mut failed = Vec::new();
+            let common = cogzilla_tiler::mosaic::render_ops::CommonNodata::default();
             let b = render_mosaic_scenes_styled_with_coverage(
                 engine,
                 &scenes,
@@ -365,6 +366,8 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
                 true,
                 false,
                 &mut failed,
+                (ct == crate::http::format::GEOTIFF_CONTENT_TYPE && !pq.return_mask)
+                    .then_some(&common),
                 headers.as_ref(),
                 None,
             )
@@ -382,6 +385,7 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
                     out_dim,
                     buf_bbox,
                     first_cog: Some(&first_cog),
+                    common: &common,
                     all_assets: pq.urls.iter().cloned(),
                     failed: &failed,
                     asked_array: array_asked(pq, segs.last()),
@@ -438,6 +442,8 @@ async fn composite_and_attach(
         last_seg,
     } = *req;
     let (fmt, ct) = parse_pq_ext_format(ext, pq)?;
+    // Use the same lazy, typed First canvas as WebMercator tiles.
+    let native = scenes.len() > 1 && crate::http::mosaic_render::infer_first_dtype(pq, Some(ext));
     let (data, used, failed) = render_mosaic_scenes_bbox_composite(
         engine,
         scenes,
@@ -447,23 +453,29 @@ async fn composite_and_attach(
             out_w,
             out_h,
             poly_mask: mask,
-            fmt,
+            fmt: if native {
+                cogzilla_tiler::OutputFormat::NpyF64
+            } else {
+                fmt
+            },
             ct,
             epsg: dst_epsg,
         },
         pq,
-        None,
+        (native && pq.unscale).then_some(cogzilla_tiler::SampleType::Float32),
     )
     .await?;
     let data = mosaic_array_in_its_type(
         engine,
-        array_asked(pq, last_seg.as_ref()),
+        (!native)
+            .then(|| array_asked(pq, last_seg.as_ref()))
+            .flatten(),
         &used,
         pq.pixel_selection,
         data,
         None,
     )
-    .await;
+    .await?;
     meta.x_assets = used;
     meta.failed_assets = failed;
     meta.geo_meta = Some((out_bbox, Some(dst_epsg), false));
@@ -809,7 +821,7 @@ pub(super) async fn handle_mosaic_get(
             let mut assets_out = Vec::with_capacity(raw_pts.len());
             for ap in raw_pts {
                 let mut pt = serde_json::json!({
-                    "values": ap.values,
+                    "values": ap.json_values(),
                     "band_names": ap.band_names,
                     "band_descriptions": ap.band_descriptions,
                 });

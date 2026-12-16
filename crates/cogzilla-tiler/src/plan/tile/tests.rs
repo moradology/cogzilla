@@ -17,9 +17,14 @@ fn maybe_upgrade_multiband_default_covers_all_branches() {
         ..Default::default()
     };
 
-    // 1. Npy and RawF32 upgrade 2-band and 4..=15-band defaults even when styled flags are set.
-    for default_bands in [2u16, 4, 15] {
-        for fmt in [OutputFormat::Npy, OutputFormat::RawF32] {
+    // 1. Npy/NpyF64 and RawF32/RawF64 upgrade 2-band and 4+-band defaults even when styled flags are set.
+    for default_bands in [2u16, 4, 15, 16, crate::MAX_BIDX_BANDS as u16] {
+        for fmt in [
+            OutputFormat::Npy,
+            OutputFormat::NpyF64,
+            OutputFormat::RawF32,
+            OutputFormat::RawF64,
+        ] {
             let hints = MultibandDefaultHints {
                 has_rescale: true,
                 colormap_explicit: true,
@@ -42,8 +47,8 @@ fn maybe_upgrade_multiband_default_covers_all_branches() {
         }
     }
 
-    // 2. Band counts outside {2} U 4..=15 (e.g. 1, 3, 16) do not upgrade.
-    for default_bands in [1u16, 3, 16] {
+    // 2. Single-band and RGB defaults already include every band.
+    for default_bands in [1u16, 3] {
         let got = maybe_upgrade_multiband_default(
             single_band(),
             OutputFormat::Npy,
@@ -164,16 +169,13 @@ fn keep_algorithm_bands_covers_all_branches() {
             algorithm: Some(alg),
             ..base
         };
-        let got = keep_algorithm_bands(
-            single_band(),
-            OutputFormat::Npy,
-            "application/x-npy",
-            &hints,
-        );
-        assert!(matches!(
-            got,
-            RenderStyle::MultiBand { ref bands_1based } if bands_1based == &[1, 2, 3, 4]
-        ));
+        for fmt in [OutputFormat::Npy, OutputFormat::NpyF64] {
+            let got = keep_algorithm_bands(single_band(), fmt, "application/x-npy", &hints);
+            assert!(matches!(
+                got,
+                RenderStyle::MultiBand { ref bands_1based } if bands_1based == &[1, 2, 3, 4]
+            ));
+        }
         let got_tif = keep_algorithm_bands(
             single_band(),
             OutputFormat::Png,
@@ -186,7 +188,7 @@ fn keep_algorithm_bands_covers_all_branches() {
         ));
     }
 
-    // 2. Explicit bidx is preserved verbatim for 2 or 4..=15 bands.
+    // 2. Explicit bidx is preserved verbatim for 2 or 4+ bands.
     let explicit = AlgorithmBandHints {
         bidx: &[3, 1],
         default_bands: 3,
@@ -245,4 +247,16 @@ fn keep_algorithm_bands_covers_all_branches() {
 
     let got_png = keep_algorithm_bands(single_band(), OutputFormat::Png, "image/png", &base);
     assert!(matches!(got_png, RenderStyle::SingleBand { .. }));
+}
+
+#[test]
+fn bivariate_implicit_bands_validate_ranges_per_channel() {
+    let mut inputs = StyleInputs::default();
+    let resolve = |inputs: &StyleInputs, n| build_bivariate_style(inputs, n, SampleType::Uint8);
+    for count in 0..=3 {
+        assert_eq!(resolve(&inputs, 2).is_ok(), count <= 2);
+        assert!(resolve(&inputs, 1).is_err());
+        inputs.rescale_vals.as_mut().unwrap().push((0., 10.));
+        inputs.has_any_rescale = true;
+    }
 }

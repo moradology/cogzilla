@@ -9,9 +9,11 @@ use cogzilla_kernel::pixel_selection::{Selected, Selection};
 use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormapLookup, encode_npy_header, f32_npy_shape,
 };
-use cogzilla_raster::SampleType;
+use cogzilla_raster::{NodataFill, SampleType};
 
+use crate::TilerError;
 use crate::array_type::{ArrayRule, ArrayRuleQuery};
+use crate::output::select::is_geotiff;
 use crate::output::select::{
     StacAssetLike, array_in_its_type, array_in_its_type_rounded, may_be_f32_array,
 };
@@ -33,15 +35,19 @@ pub enum ArrayAsked<Q> {
         Option<f64>,
         Box<Q>,
     ),
-    /// The picture's bytes, for a `.npy` asked with a rescale, a colour map or a colour
-    /// formula: the request, which says how they are painted.
+    /// Styling to apply after numeric rendering for a visual NPY or a rescaled
+    /// multi-expression GeoTIFF.
     Shown(Box<Q>),
 }
 
 impl<Q> ArrayAsked<Q> {
     /// Finish a typed TIFF when source or dtype resolution could not complete.
-    pub fn fallback(&self, data: Bytes, options: impl FnOnce(&Q) -> GeoTiffWriteOptions) -> Bytes {
-        match self {
+    pub fn fallback(
+        &self,
+        data: Bytes,
+        options: impl FnOnce(&Q) -> GeoTiffWriteOptions,
+    ) -> Result<Bytes, TilerError> {
+        Ok(match self {
             #[cfg(feature = "writer")]
             Self::Typed(.., pq) => {
                 cogzilla_tiff::geotiff::reencode_staged_geotiff_if_needed(data, options(pq))
@@ -51,8 +57,13 @@ impl<Q> ArrayAsked<Q> {
                 let _ = options(pq);
                 data
             }
+            Self::Shown(_) if is_geotiff(&data) => {
+                return Err(TilerError::Internal(
+                    "cannot resolve sources for GeoTIFF rescale".into(),
+                ));
+            }
             Self::Shown(_) => data,
-        }
+        })
     }
 
     pub fn remap_staged_if_needed(self, names: &[String]) -> Self {
@@ -91,10 +102,34 @@ pub async fn tile_in_its_type<E, F, Fut>(
 ) -> Result<(Bytes, &'static str, Option<String>), E>
 where
     F: FnOnce(Bytes) -> Fut,
-    Fut: Future<Output = Bytes>,
+    Fut: Future<Output = Result<Bytes, E>>,
 {
     let (data, ct, etag) = rendered.await?;
-    Ok((retype(data).await, ct, etag))
+    Ok((retype(data).await?, ct, etag))
+}
+
+/// Rescale a staged numeric GeoTIFF without reducing its bands to RGB.
+#[cfg(feature = "writer")]
+pub fn rescale_expression_geotiff(
+    data: &[u8],
+    ranges: &[(f32, f32)],
+    return_mask: bool,
+    options: GeoTiffWriteOptions,
+) -> Option<Bytes> {
+    let ramps: Vec<_> = ranges
+        .iter()
+        .map(|&(lo, hi)| cogzilla_raster::RescaleSpec::new(lo, hi))
+        .collect();
+    let first = *ramps.first()?;
+    cogzilla_tiff::geotiff::rescale_f32_expression_geotiff(
+        data,
+        return_mask,
+        |band, value| {
+            let ramp = ramps.get(band).copied().unwrap_or(first);
+            f64::from(ramp.apply_u8(value as f32))
+        },
+        options,
+    )
 }
 
 /// Pure query parameters needed to paint a float32 `.npy` into `|u1` bytes.
@@ -148,7 +183,15 @@ pub fn build_array_asked<Q: ArrayRuleQuery + Clone>(
         ));
     }
     let npy = last.is_some_and(|l| l.ends_with(".npy")) || format_param == Some("npy");
-    let shown = npy && pq.is_shown();
+    let tif = last.is_some_and(|l| l.ends_with(".tif") || l.ends_with(".tiff"))
+        || matches!(format_param, Some("tif" | "tiff"));
+    let multi = expr_raw.as_deref().is_some_and(|expr| {
+        matches!(
+            crate::algorithm_math::expression_parts(expr).count(),
+            2 | 4..
+        )
+    });
+    let shown = (npy || (tif && multi)) && pq.is_shown();
     shown.then(|| ArrayAsked::Shown(Box::new(pq.clone())))
 }
 
@@ -200,7 +243,7 @@ pub fn shown_array_bytes(
         .map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]))
         .collect();
     let (values, there) = floats.split_at(bands * pixels);
-    let values: Vec<f32> = if mask {
+    let mut values: Vec<f32> = if mask {
         values
             .iter()
             .enumerate()
@@ -216,6 +259,9 @@ pub fn shown_array_bytes(
     } else {
         values.to_vec()
     };
+    if !mask && spec.has_expr && spec.has_rescale {
+        crate::bbox::mask_expression_outputs(&mut values, pixels);
+    }
     let r0 = spec.rescale_ranges.first().copied();
     let request = if bands == 1 && !spec.has_expr {
         RenderStyle::SingleBand {
@@ -289,49 +335,155 @@ pub fn shown_array_bytes(
     ))
 }
 
+/// A valid dataset pixel can still be missing individual bands (#3256).
+/// Restore each sentinel in the same units and order as the selected samples.
+fn unscaled_nodata(
+    asset: &impl StacAssetLike,
+    bidx: &[u16],
+    query_nodata: Option<f64>,
+) -> Vec<f64> {
+    let nd = query_nodata
+        .or_else(|| asset.asset_nodata_f64())
+        .unwrap_or(f64::NAN);
+    let unscale = |b: u16| {
+        let (scale, offset) = asset.asset_scale_offset_f64(usize::from(b.saturating_sub(1)));
+        nd * scale + offset
+    };
+    if bidx.is_empty() {
+        (1..=asset.asset_band_count()).map(unscale).collect()
+    } else {
+        bidx.iter().copied().map(unscale).collect()
+    }
+}
+
 /// Apply [`ArrayAsked`] over already-opened `assets`.
-pub fn apply_array_asked<Q, A: StacAssetLike>(
+pub fn apply_array_asked<Q: ArrayRuleQuery, A: StacAssetLike>(
     asked: Option<ArrayAsked<Q>>,
     assets: &[A],
     expression_override: Option<&str>,
     data: Bytes,
     geotiff_opts: impl FnOnce(&Q) -> GeoTiffWriteOptions,
-    paint_shown: impl FnOnce(&Q, Option<&cogzilla_io::OpenedCog>, &[u8]) -> Option<Bytes>,
-) -> Bytes {
+    paint_shown: impl FnOnce(
+        &Q,
+        Option<&cogzilla_io::OpenedCog>,
+        &[u8],
+    ) -> Result<Option<Bytes>, TilerError>,
+) -> Result<Bytes, TilerError> {
     let Some(asked) = asked.filter(|_| may_be_f32_array(&data)) else {
-        return data;
+        return Ok(data);
     };
+    // Here each logical slot is one asset. Mosaic inputs instead represent
+    // successive scenes and bypass this mapping, even with an assets query.
+    let fills = match &asked {
+        ArrayAsked::Typed(ArrayRule::Data { unscale: false, .. }, _, None, false, _, None, pq)
+            if assets.len() > 1 && expression_override.is_none() && !is_geotiff(&data) =>
+        {
+            let sentinel = |a: &A| a.asset_nodata_f64().unwrap_or(f64::NAN);
+            Some(if pq.bidx().is_empty() {
+                assets.iter().map(sentinel).collect::<Vec<_>>()
+            } else {
+                pq.bidx()
+                    .iter()
+                    .map(|&b| {
+                        b.checked_sub(1)
+                            .and_then(|i| assets.get(usize::from(i)))
+                            .map_or(f64::NAN, sentinel)
+                    })
+                    .collect()
+            })
+        }
+        _ => None,
+    };
+    apply_resolved_array(
+        asked,
+        assets,
+        expression_override,
+        fills.as_deref(),
+        data,
+        geotiff_opts,
+        paint_shown,
+    )
+}
+
+fn apply_resolved_array<Q: ArrayRuleQuery, A: StacAssetLike>(
+    asked: ArrayAsked<Q>,
+    assets: &[A],
+    expression_override: Option<&str>,
+    stack_fills: Option<&[f64]>,
+    data: Bytes,
+    geotiff_opts: impl FnOnce(&Q) -> GeoTiffWriteOptions,
+    paint_shown: impl FnOnce(
+        &Q,
+        Option<&cogzilla_io::OpenedCog>,
+        &[u8],
+    ) -> Result<Option<Bytes>, TilerError>,
+) -> Result<Bytes, TilerError> {
     if assets.is_empty() {
         return asked.fallback(data, geotiff_opts);
     }
     match asked {
-        ArrayAsked::Typed(rule, _, expression, mask, stages, query_nodata, pq) => {
+        ArrayAsked::Typed(rule, entries, expression, mask, stages, query_nodata, pq) => {
             let reads: Vec<_> = assets
                 .iter()
                 .map(StacAssetLike::asset_sample_type)
                 .collect();
+            let expression = expression_override.or(expression.as_deref());
             let kind = match &stages {
                 Some((own, request)) if own.len() == reads.len() => {
                     rule.staged_kind(&reads, own, request)
                 }
-                _ => rule.kind(&reads, expression_override.or(expression.as_deref())),
+                _ => rule.kind(&reads, expression),
             };
             let rounding = kind.and_then(|k| rule.rounding(k));
-            let nodata_fill = if matches!(rule, ArrayRule::Data { unscale: false, .. })
-                && expression_override.or(expression.as_deref()).is_none()
+            let direct = expression.is_none();
+            let fills;
+            let nodata_fill = if let Some(values) = stack_fills {
+                NodataFill::PerBand(values)
+            } else if direct
+                && mask
+                && matches!(rule, ArrayRule::Data { unscale: true, .. })
+                && entries.is_empty()
+                && let [asset] = assets
             {
-                query_nodata.or_else(|| assets[0].asset_nodata_f64())
+                fills = unscaled_nodata(asset, pq.bidx(), query_nodata);
+                NodataFill::PerBand(&fills)
+            } else if direct && matches!(rule, ArrayRule::Data { unscale: false, .. }) {
+                NodataFill::Uniform(query_nodata.or_else(|| {
+                    // A GeoTIFF tag applies to all bands and pixels, so both STAC
+                    // stacks and mosaics require agreement across assets. A
+                    // single COG satisfies this check trivially.
+                    let first = assets[0].asset_nodata_f64()?;
+                    if is_geotiff(&data)
+                        && !assets[1..].iter().all(|asset| {
+                            asset
+                                .asset_nodata_f64()
+                                .is_some_and(|v| v == first || (v.is_nan() && first.is_nan()))
+                        })
+                    {
+                        return None;
+                    }
+                    Some(first)
+                }))
             } else {
-                None
+                NodataFill::Uniform(None)
             };
-            array_in_its_type_rounded(data, kind, mask, nodata_fill, rounding, geotiff_opts(&pq))
+            Ok(array_in_its_type_rounded(
+                data,
+                kind,
+                mask,
+                nodata_fill,
+                rounding,
+                geotiff_opts(&pq),
+            ))
         }
-        ArrayAsked::Shown(pq) => paint_shown(
+        ArrayAsked::Shown(pq) => match paint_shown(
             &pq,
             assets.first().and_then(StacAssetLike::asset_as_cog),
             &data,
-        )
-        .unwrap_or(data),
+        )? {
+            Some(bytes) => Ok(bytes),
+            None => ArrayAsked::Shown(pq).fallback(data, geotiff_opts),
+        },
     }
 }
 
@@ -355,26 +507,28 @@ pub async fn apply_mosaic_array_asked<Q, A, F, Fut>(
     data: Bytes,
     open_cogs: F,
     geotiff_opts: impl FnOnce(&Q) -> GeoTiffWriteOptions,
-    paint_shown: impl FnOnce(&Q, Option<&cogzilla_io::OpenedCog>, &[u8]) -> Option<Bytes>,
-) -> Bytes
+    paint_shown: impl FnOnce(
+        &Q,
+        Option<&cogzilla_io::OpenedCog>,
+        &[u8],
+    ) -> Result<Option<Bytes>, TilerError>,
+) -> Result<Bytes, TilerError>
 where
+    Q: ArrayRuleQuery,
     A: StacAssetLike,
     F: FnOnce(usize) -> Fut,
     Fut: Future<Output = Vec<A>>,
 {
     let Some(asked) = asked.filter(|_| may_be_f32_array(&data)) else {
-        return data;
+        return Ok(data);
     };
     if let ArrayAsked::Typed(_, _, _, mask, _, _, pq) = &asked
-        && let Some(kind) = mosaic_selection_dtype(
-            selection,
-            data.starts_with(b"II*\0") || data.starts_with(b"II+\0"),
-        )
+        && let Some(kind) = mosaic_selection_dtype(selection, is_geotiff(&data))
     {
-        return array_in_its_type(data, Some(kind), *mask, geotiff_opts(pq));
+        return Ok(array_in_its_type(data, Some(kind), *mask, geotiff_opts(pq)));
     }
     let cogs = open_cogs(urls.len().min(64)).await;
-    apply_array_asked(Some(asked), &cogs, None, data, geotiff_opts, paint_shown)
+    apply_resolved_array(asked, &cogs, None, None, data, geotiff_opts, paint_shown)
 }
 
 #[cfg(test)]

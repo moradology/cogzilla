@@ -115,6 +115,11 @@ pub fn item_stack_names(
     out
 }
 
+/// Little-endian Classic TIFF or BigTIFF signature used by the writer.
+pub fn is_geotiff(data: &[u8]) -> bool {
+    data.starts_with(b"II*\0") || data.starts_with(b"II+\0")
+}
+
 /// Whether `data` may be an array the renderers wrote in float32: a float32 `.npy`, or a
 /// GeoTIFF (Classic or BigTIFF, whose samples [`array_in_its_type`] reads before retyping).
 pub fn may_be_f32_array(data: &[u8]) -> bool {
@@ -122,7 +127,7 @@ pub fn may_be_f32_array(data: &[u8]) -> bool {
         && data
             .get(10..80)
             .is_some_and(|dict| dict.windows(4).any(|w| w == b"<f4'"));
-    npy || data.starts_with(b"II*\0") || data.starts_with(b"II+\0")
+    npy || is_geotiff(data)
 }
 
 /// An array the renderers wrote in float32, as `.npy` or as a GeoTIFF, rewritten in `kind`.
@@ -141,11 +146,11 @@ pub fn array_in_its_type(
 /// numpy's `astype` puts it ([`crate::array_type::astype`]).
 ///
 /// On fallback, staged TIFFs keep their sample type and receive the requested encoding.
-pub fn array_in_its_type_rounded(
+pub fn array_in_its_type_rounded<'a>(
     data: Bytes,
     kind: Option<SampleType>,
     mask: bool,
-    nodata_fill: Option<f64>,
+    nodata_fill: impl Into<cogzilla_raster::NodataFill<'a>>,
     rounding: Option<fn(f64) -> f64>,
     tiff_options: GeoTiffWriteOptions,
 ) -> Bytes {
@@ -164,7 +169,7 @@ pub fn array_in_its_type_rounded(
         Some(round) => astype(kind, round(v)),
         None => v,
     };
-    let typed = if data.starts_with(b"II*\0") || data.starts_with(b"II+\0") {
+    let typed = if is_geotiff(&data) {
         #[cfg(feature = "writer")]
         {
             cogzilla_tiff::geotiff::retype_f32_geotiff_with_options(
@@ -319,6 +324,10 @@ mod compat {
         fn asset_band_count(&self) -> u16;
         fn asset_sample_type(&self) -> SampleType;
         fn asset_scale_offset(&self, band_0based: usize) -> (f32, f32);
+        fn asset_scale_offset_f64(&self, band: usize) -> (f64, f64) {
+            let (s, o) = self.asset_scale_offset(band);
+            (f64::from(s), f64::from(o))
+        }
         fn asset_nodata_f64(&self) -> Option<f64>;
         fn asset_as_cog(&self) -> Option<&cogzilla_io::OpenedCog>;
     }
@@ -331,9 +340,13 @@ mod compat {
             self.index.full_res().sample_type
         }
         fn asset_scale_offset(&self, band_0based: usize) -> (f32, f32) {
+            let (s, o) = self.asset_scale_offset_f64(band_0based);
+            (s as f32, o as f32)
+        }
+        fn asset_scale_offset_f64(&self, band_0based: usize) -> (f64, f64) {
             (
-                self.index.scales.get(band_0based).copied().unwrap_or(1.0),
-                self.index.offsets.get(band_0based).copied().unwrap_or(0.0),
+                self.index.band_scale_f64(band_0based),
+                self.index.band_offset_f64(band_0based),
             )
         }
         fn asset_nodata_f64(&self) -> Option<f64> {
@@ -355,11 +368,15 @@ mod compat {
             self.sample_type()
         }
         fn asset_scale_offset(&self, band_0based: usize) -> (f32, f32) {
+            let (s, o) = self.asset_scale_offset_f64(band_0based);
+            (s as f32, o as f32)
+        }
+        fn asset_scale_offset_f64(&self, band_0based: usize) -> (f64, f64) {
             match self {
-                crate::stac::StacRasterAsset::Cog(cog) => cog.asset_scale_offset(band_0based),
+                crate::stac::StacRasterAsset::Cog(cog) => cog.asset_scale_offset_f64(band_0based),
                 #[cfg(feature = "zarr")]
                 crate::stac::StacRasterAsset::Zarr(z) => {
-                    z.meta.scale_offset().unwrap_or((1.0, 0.0))
+                    z.meta.scale_offset_f64().unwrap_or((1.0, 0.0))
                 }
                 #[cfg(not(feature = "zarr"))]
                 crate::stac::StacRasterAsset::_Phantom(_, never) => match *never {},
@@ -590,6 +607,16 @@ mod compat {
         if ct != GEOTIFF_CONTENT_TYPE {
             return false;
         }
+        // RGBA cannot carry arbitrary expression planes. Stage them numerically
+        // and apply the requested ranges when writing the typed TIFF.
+        if q.has_rescale
+            && matches!(bands, RenderStyle::ExprMulti { .. })
+            && !q.colormap_explicit
+            && !q.has_custom_colormap
+            && !q.has_color_formula
+        {
+            return true;
+        }
         if q.has_rescale || q.colormap_explicit || q.has_custom_colormap || q.has_color_formula {
             return false;
         }
@@ -640,18 +667,12 @@ mod compat {
     ) -> OutputFormat {
         let can_exact_f64 = allow_f64
             && sample_type.needs_f64()
-            && !q.unscale
             && !q.is_shown
             && q.algorithm.is_none()
-            && !q.has_expr_raw
             && supports_exact_f64_resample(q.resample)
             && supports_exact_f64_resample(q.reproject)
-            && matches!(
-                bands,
-                RenderStyle::SingleBand { .. }
-                    | RenderStyle::Rgb { .. }
-                    | RenderStyle::MultiBand { .. }
-            );
+            && (bands.pointwise_expression().is_some()
+                || (!q.unscale && !q.has_expr_raw && bands.direct_band_indices().is_some()));
         if wants_f32_geotiff(ct, q, source_cog, bands, sample_type) {
             if can_exact_f64 {
                 if matches!(sample_type, SampleType::Int64 | SampleType::Uint64)

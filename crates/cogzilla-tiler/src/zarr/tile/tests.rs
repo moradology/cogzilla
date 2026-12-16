@@ -346,6 +346,87 @@ mod async_tests {
     }
 
     #[tokio::test]
+    async fn unscale_cancellation_zarr_expression() {
+        let mem = MemoryByteStore::new();
+        let uri = "mem://packed.zarr";
+        let builder = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
+            .array_meta(
+                "temp",
+                &[2, 2],
+                &[2, 2],
+                "<i2",
+                &["y", "x"],
+                json!(7),
+                json!({"scale_factor":-16777216.0,"add_offset":16777217.0}),
+            )
+            .chunk(
+                "temp",
+                &[0, 0],
+                [1i16, 7, 1, 1]
+                    .into_iter()
+                    .flat_map(i16::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            );
+        insert_fixture(&mem, uri, builder);
+        let asset = open_test_asset(&mem, uri, "temp").await;
+        let sel_var = asset.selected_variable();
+        let selection = ZarrBandSelection::Single(asset.pinned.clone());
+        let opts = ZarrRenderOpts {
+            unscale: true,
+
+            resample: ResampleMode::Nearest,
+            ..Default::default()
+        };
+        let spec = ZarrRenderSpec {
+            expr: Some(crate::ExprProgram::compile("b1*2+3").unwrap()),
+            ..Default::default()
+        };
+        let caps = ZarrCaps::default();
+
+        let exec_ctx = ZarrExecCtx {
+            var: ZarrVarCtx {
+                caches: &asset.caches,
+                store: &asset.store,
+                sel_var: &sel_var,
+            },
+            gpu: None,
+            stats: None,
+            store_url: &asset.store_url,
+            revision: &asset.revision,
+        };
+        let base_target = ZarrTileTarget {
+            geo: &asset.geo,
+            selection: &selection,
+            tms_id: "WorldCRS84Quad",
+            tms_epsg: 4326,
+            coord: TileCoord::new(2, 4, 1),
+            dst_crs: &CrsModel::WGS84,
+            tile_bounds: [0.0, 0.0, 2.0, 2.0],
+            tile_size: 2,
+            out_dim: 2,
+            buffer: 0.0,
+            opts: &opts,
+            spec: &spec,
+            fmt: OutputFormat::Npy,
+        };
+
+        let (npy, _) = render_zarr_tile_with_ctx(exec_ctx, &base_target, &caps)
+            .await
+            .unwrap();
+        let start = 10 + usize::from(u16::from_le_bytes([npy[8], npy[9]]));
+        let vals: Vec<_> = npy[start..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
+            .collect();
+        assert_eq!([vals[0], vals[2], vals[3]], [5.; 3]);
+        assert_eq!(&vals[4..], &[f32::MAX, f32::MIN, f32::MAX, f32::MAX]);
+    }
+    #[tokio::test]
     async fn render_zarr_tile_fast_256_complex64_amplitude_and_phase() {
         let mem = MemoryByteStore::new();
         let uri = "mem://zarr-tile-test/render-c64.zarr";
@@ -558,6 +639,97 @@ mod async_tests {
         assert!((phase.values[0].unwrap() - 4.0f64.atan2(3.0)).abs() < 1e-4);
     }
 
+    #[cfg(feature = "zonal")]
+    #[tokio::test]
+    async fn native_fractional_footprints_u8() {
+        use cogzilla_kernel::ResampleMode::{Average, Q1, Q3};
+        let mut sums = Vec::new();
+        for (row, size, resample) in [
+            (vec![1, 1, 1, 1, 201, 201, 201, 201], 6, Q1),
+            (vec![201, 201, 201, 201, 1, 1, 1, 1], 6, Q3),
+            (vec![1, 1, 1, 3], 3, Average),
+        ] {
+            let opts = StatsOptions {
+                resample,
+                ..Default::default()
+            };
+            let mem = MemoryByteStore::new();
+            let uri = "mem://zarr-tile-test/fractional.zarr";
+            let shape = [2, row.len() as u64];
+            let x: Vec<_> = (0..row.len()).map(|i| i as f64 + 0.5).collect();
+            let fixture = cogzilla_zarr::fixture::ZarrFixtureBuilder::v3()
+                .consolidated(true)
+                .coord_f64(
+                    "x",
+                    &x,
+                    json!({"standard_name":"longitude","units":"degrees_east"}),
+                )
+                .coord_f64(
+                    "y",
+                    &[0.5, -0.5],
+                    json!({"standard_name":"latitude","units":"degrees_north"}),
+                )
+                .array_meta(
+                    "data",
+                    &shape,
+                    &shape,
+                    "uint8",
+                    &["y", "x"],
+                    json!(0),
+                    json!({}),
+                )
+                .chunk("data", &[0, 0], row.repeat(2));
+            insert_fixture(&mem, uri, fixture);
+            let asset = open_test_asset(&mem, uri, "data").await;
+            let pixels = crate::zarr::sample_zarr_plane(
+                &asset,
+                [0., -1., row.len() as f64, 1.],
+                &asset.geo.crs.model,
+                size,
+                2,
+                None,
+                resample,
+                None,
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+            let expected = match resample {
+                Q1 => vec![1., 1., 1., 201., 201., 201.],
+                Q3 => vec![201., 201., 201., 1., 1., 1.],
+                Average => vec![1., 1., 2.5],
+                _ => unreachable!(),
+            };
+            assert_eq!(pixels, expected.repeat(2));
+            let sel_var = asset.selected_variable();
+            let ctx = ZarrExecCtx {
+                var: ZarrVarCtx {
+                    caches: &asset.caches,
+                    store: &asset.store,
+                    sel_var: &sel_var,
+                },
+                gpu: None,
+                stats: None,
+                store_url: &asset.store_url,
+                revision: &asset.revision,
+            };
+            let stats = compute_zarr_whole_stats_bands_with_ctx(
+                ctx,
+                false,
+                None,
+                &opts,
+                &ZarrCaps::default(),
+                &[("b1".into(), ZarrBandSelection::Single(vec![]))],
+                None,
+                Some(size),
+            )
+            .await
+            .unwrap();
+            sums.push(stats["b1"]["sum"].as_f64().unwrap());
+        }
+        assert_eq!(sums, [1212., 1212., 10.]);
+    }
     #[cfg(feature = "zonal")]
     #[tokio::test]
     async fn query_zarr_point_bands_and_whole_stats_with_expressions_and_f64() {

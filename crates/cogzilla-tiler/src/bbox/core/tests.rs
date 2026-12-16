@@ -136,6 +136,7 @@ fn sample_linear_rpc() -> RpcCoeffs {
 #[test]
 fn ordinary_tiles_stay_at_or_below_working_mem_reserve_threshold_1759() {
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
@@ -229,6 +230,7 @@ fn render_style_output_bands_covers_all_variants_and_empty_floors() {
     assert_eq!(render_style_output_bands(&single_style(1)), 1);
     assert_eq!(
         render_style_output_bands(&RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1, 2, 3],
             rescale_min: [0.0; 3],
             rescale_max: [1.0; 3],
@@ -367,6 +369,7 @@ fn render_style_output_bands_covers_all_variants_and_empty_floors() {
 #[test]
 fn estimate_bbox_working_bytes_accounts_for_npy_f32_and_f64_mask_widths() {
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
@@ -1195,7 +1198,7 @@ async fn raw_f64_unscale_and_styled_f32_fallbacks() {
         .unwrap();
     assert_eq!(decode_f64(&raw_cf), expected_vals);
 
-    // ExprVm style (`b1 + 1`) bypasses exact_f64, computes in f32, and widens to <f8 NpyF64 and 8B RawF64
+    // Pointwise math on a wide source uses the same f64 sampler for NPY and raw output.
     #[cfg(feature = "expr-vm")]
     {
         let expr = RenderStyle::ExprVm {
@@ -1218,7 +1221,7 @@ async fn raw_f64_unscale_and_styled_f32_fallbacks() {
         let header = npy_header_str(&npy);
         assert!(
             header.contains("<f8"),
-            "NpyF64 fallback should widen to <f8, got: {header}"
+            "NpyF64 expression should produce <f8, got: {header}"
         );
 
         let expr_raw_req = default_req(
@@ -2030,5 +2033,76 @@ async fn hpm_1x1_same_projected_crs_preserves_exact_nearest_boundary() {
             (v - centre).abs() <= 1e-6,
             "1x1 {v} vs 3x3 centre {centre} (full={full:?})"
         );
+    }
+}
+
+#[cfg(feature = "expr-vm")]
+#[tokio::test]
+async fn unscale_cancellation_bbox_and_preview() {
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
+    let bounds = [0., 0., 2., 2.];
+    let store = MemoryByteStore::new();
+    let xml = r#"<GDALMetadata>
+        <Item name="SCALE" role="scale" sample="0">-16777216</Item>
+        <Item name="OFFSET" role="offset" sample="0">16777217</Item>
+    </GDALMetadata>"#;
+    let data = GeoTiffBuilder::new(2, 2)
+        .bounds(bounds)
+        .epsg(4326)
+        .nodata(Some(7.))
+        .gdal_metadata(xml)
+        .build_raw_ifd(
+            1,
+            16,
+            2,
+            &[1i16, 7, 1, 1]
+                .into_iter()
+                .flat_map(i16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+    store.insert("mem://packed.tif", data);
+    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+    let cog = ctx.open_cog("mem://packed.tif").await.unwrap();
+    assert_eq!(cog.index.band_scale_f64(0), -16_777_216.);
+    assert_eq!(cog.index.band_offset_f64(0), 16_777_217.);
+    let ortho = OrthoOptions::default();
+    let expr = RenderStyle::ExprVm {
+        prog: crate::ExprProgram::compile("b1*2+3").unwrap(),
+        rescale: (0., 255.),
+        colormap: ColormapName::Grayscale,
+    };
+    for (style, expected) in [(single_style(1), 1.), (expr, 5.)] {
+        for native_preview in [false, true] {
+            let req = BboxRenderRequest {
+                unscale: true,
+                native_preview,
+                ..default_req(
+                    bounds,
+                    wgs84_ref(),
+                    2,
+                    2,
+                    &style,
+                    OutputFormat::RawF32,
+                    &ortho,
+                )
+            };
+            let raw = render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(&cog), &req)
+                .await
+                .unwrap();
+            let vals = decode_f32s(&raw);
+            assert_eq!([vals[0], vals[2], vals[3]], [expected; 3]);
+            assert!(vals[1].is_nan());
+            #[cfg(feature = "stac")]
+            {
+                let asset = crate::stac::StacRasterAsset::<MemoryByteStore>::Cog(cog.clone());
+                let stacked =
+                    crate::stac::render_mixed_raster_bbox_with_ortho(&ctx, &[asset], &req, None)
+                        .await
+                        .unwrap();
+                let vals = decode_f32s(&stacked);
+                assert_eq!([vals[0], vals[2], vals[3]], [expected; 3]);
+                assert!(vals[1].is_nan());
+            }
+        }
     }
 }

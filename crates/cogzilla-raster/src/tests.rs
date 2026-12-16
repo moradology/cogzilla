@@ -611,6 +611,25 @@ fn named_enums_display_and_from_str_roundtrip() {
 }
 
 #[test]
+fn per_band_fill_respects_absent_and_invalid_masks() {
+    let fill = NodataFill::PerBand(&[-20001., 20006., f64::NAN]);
+    assert_eq!(fill.uniform(), None);
+    assert_eq!(fill.missing(0, Some(255.)), -20001.);
+    assert_eq!(fill.missing(1, Some(f64::MAX)), 20006.);
+    assert!(fill.missing(2, Some(1.)).is_nan());
+    assert!(fill.missing(3, Some(1.)).is_nan());
+    assert_eq!(fill.missing(1, None), 20006.);
+    assert!(fill.missing(2, None).is_nan());
+    for mask in [Some(0.), Some(f64::MIN), Some(f64::NAN)] {
+        assert!(fill.missing(0, mask).is_nan());
+    }
+    let raw = NodataFill::Uniform(Some(-9999.));
+    assert_eq!(raw.missing(1, None), -9999.);
+    assert_eq!(raw.missing(1, Some(1.)), -9999.);
+    assert!(raw.missing(1, Some(0.)).is_nan());
+}
+
+#[test]
 fn mask_validity_retype_and_exact_int_conversions() {
     // is_valid_mask_sample
     assert!(is_valid_mask_sample(255.0));
@@ -854,6 +873,23 @@ fn safe_rescale_denom_handles_tiny_nan_zero_and_infinite_spans() {
 }
 
 #[test]
+fn rescale_truncates_after_division() {
+    let samples = [79.0, 158.0, f32::from_bits(0x42cdffff)];
+    let spans = [237.0, 237.0, 103.0];
+    for (start, end, expected) in [
+        ([0.0; 3], spans, [85, 170, 254]),
+        (spans, [0.0; 3], [170, 85, 0]),
+        (spans, spans, [0; 3]),
+    ] {
+        let ramps = RescaleSpec::rgb(start, end);
+        assert_eq!(
+            std::array::from_fn(|i| ramps[i].apply_u8(samples[i])),
+            expected
+        );
+    }
+}
+
+#[test]
 fn rescale_preserves_integer_endpoints() {
     for span in 1..=u16::MAX {
         let (min, max) = (27.0, 27.0 + f32::from(span));
@@ -861,24 +897,33 @@ fn rescale_preserves_integer_endpoints() {
         assert_eq!(ramp.apply_u8(min), 0, "span {span}");
         assert_eq!(ramp.apply_u8(max), 255, "span {span}");
     }
-    let values = [0., 27., 130.5, 234., 255., f32::NAN];
+    let values = [
+        0.,
+        27.,
+        130.5,
+        234.,
+        255.,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::NAN,
+    ];
     assert_eq!(
         values.map(|v| RescaleSpec::new(27., 234.).apply_u8(v)),
-        [0, 0, 127, 255, 255, 0]
+        [0, 0, 127, 255, 255, 0, 255, 0]
     );
     assert_eq!(
         values.map(|v| RescaleSpec::new(234., 27.).apply_u8(v)),
-        [255, 255, 127, 0, 0, 0]
+        [255, 255, 127, 0, 0, 255, 0, 0]
     );
     assert_eq!(
         values.map(|v| RescaleSpec::new(27., 27.).apply_u8(v)),
-        [0; 6]
+        [0; 8]
     );
     for ramp in [
         RescaleSpec::new(f32::NAN, 234.),
         RescaleSpec::new(27., f32::NAN),
     ] {
-        assert_eq!(values.map(|v| ramp.apply_u8(v)), [0; 6]);
+        assert_eq!(values.map(|v| ramp.apply_u8(v)), [0; 8]);
     }
 }
 

@@ -1,7 +1,7 @@
 //! Streaming PMTiles v3 bake: render a WebMercatorQuad pyramid into a `.pmtiles` archive.
 //!
 //! Tiles are enumerated per zoom in ascending Hilbert `tile_id` order (pruned to the dataset's
-//! WGS84 bounds), rendered as raw RGBA with bounded concurrency, dropped when fully transparent,
+//! WGS84 bounds), rendered as raw RGBA with bounded concurrency, dropped when fully transparent and preserving masks,
 //! encoded, and streamed in order into a [`PmTilesStreamWriter`]. The archive is written to a
 //! hidden sibling temp file and atomically renamed onto the output path.
 
@@ -34,6 +34,10 @@ pub struct BakeOptions {
     pub max_zoom: u8,
     /// `Png`, `Webp { .. }`, or `Jpeg { .. }`.
     pub format: OutputFormat,
+    /// Preserve alpha and omit fully transparent tiles.
+    pub return_mask: bool,
+    /// Keep colour channels even when every pixel in a styled tile is neutral.
+    pub force_colour: bool,
     /// Maximum tiles rendered concurrently (`0` is treated as `1`).
     pub concurrency: usize,
     /// Extra JSON metadata (e.g. `"encoding": "terrarium"`); `format`, `minzoom`, `maxzoom`,
@@ -217,7 +221,7 @@ fn create_unique_temp(
 /// Bake a WebMercatorQuad pyramid into `output`.
 ///
 /// `render` returns an interleaved RGBA8 square tile, or `None` when the tile has no coverage.
-/// Tiles whose alpha channel is all zero are omitted from the archive.
+/// Fully transparent tiles are omitted only when `opts.return_mask` is set.
 pub async fn bake_pmtiles<F, Fut>(
     output: &Path,
     opts: &BakeOptions,
@@ -280,6 +284,8 @@ where
         .with_metadata(Value::Object(metadata));
 
     let format = opts.format;
+    let return_mask = opts.return_mask;
+    let force_colour = opts.force_colour;
     let mut tiles_rendered = 0u64;
     let mut encoded = stream::iter(bake_tiles(opts.bounds, opts.min_zoom, opts.max_zoom))
         .map(|(id, tile)| {
@@ -288,10 +294,12 @@ where
                 let Some(rgba) = rendered.await? else {
                     return Ok((id, None));
                 };
-                tokio::task::spawn_blocking(move || encode_non_empty(&rgba, format))
-                    .await
-                    .map_err(|e| TilerError::Upstream(format!("tile encode task failed: {e}")))?
-                    .map(|bytes| (id, bytes))
+                tokio::task::spawn_blocking(move || {
+                    encode_non_empty(&rgba, format, return_mask, force_colour)
+                })
+                .await
+                .map_err(|e| TilerError::Upstream(format!("tile encode task failed: {e}")))?
+                .map(|bytes| (id, bytes))
             }
         })
         .buffered(opts.concurrency.max(1));
@@ -321,8 +329,13 @@ where
     })
 }
 
-/// Encode a square RGBA8 tile, or `None` when every pixel is fully transparent.
-fn encode_non_empty(rgba: &[u8], format: OutputFormat) -> Result<Option<Vec<u8>>, TilerError> {
+/// Encode a square RGBA8 tile, or `None` when preserving a fully transparent mask.
+fn encode_non_empty(
+    rgba: &[u8],
+    format: OutputFormat,
+    return_mask: bool,
+    force_colour: bool,
+) -> Result<Option<Vec<u8>>, TilerError> {
     let side = ((rgba.len() / 4) as f64).sqrt() as usize;
     if side == 0 || side * side * 4 != rgba.len() {
         return Err(TilerError::Upstream(format!(
@@ -330,10 +343,15 @@ fn encode_non_empty(rgba: &[u8], format: OutputFormat) -> Result<Option<Vec<u8>>
             rgba.len()
         )));
     }
-    if rgba.chunks_exact(4).all(|px| px[3] == 0) {
+    if return_mask && rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
         return Ok(None);
     }
-    let bytes = crate::encode::encode_rgba_output(side, side, rgba, format, true);
+    let encode = if force_colour {
+        crate::encode::encode_rgba_output_colour
+    } else {
+        crate::encode::encode_rgba_output
+    };
+    let bytes = encode(side, side, rgba, format, return_mask);
     if bytes.is_empty() {
         return Err(TilerError::NotImplemented(format!(
             "{} encoding is not compiled into this build",

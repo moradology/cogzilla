@@ -1023,7 +1023,7 @@ fn odd_overview_preserves_integer_precision_and_mask_footprint() {
         },
         p,
     );
-    let overview_mask = downsample_2x_mask(&mask, 17, 17);
+    let overview_mask = downsample_2x_mask(&mask, 17, 17, false);
     let valid = valid.view(1, 81, None);
     for (i, &m) in overview_mask.iter().enumerate() {
         assert_eq!(valid.is_sample_valid(0, i), m != 0);
@@ -2247,10 +2247,11 @@ fn auto_bigtiff_2836(spec: &GeoTiffSpec<'_>, options: GeoTiffWriteOptions, has_m
     let masked_levels = if has_mask { usize::MAX } else { 0 };
     let oracle = oracle_classic_bytes_2836(spec, options, masked_levels);
     assert_eq!(planned_classic_bytes(spec, options, has_mask), oracle);
-    let decision = should_use_bigtiff(spec, options, has_mask);
+    let plan = TiffValidityPlan::declared(spec);
+    let decision = should_use_bigtiff(&plan, options, has_mask);
     assert_eq!(decision, oracle >= CLASSIC_LIMIT_2836);
     assert!(should_use_bigtiff(
-        spec,
+        &plan,
         GeoTiffWriteOptions {
             bigtiff: BigTiffMode::Force,
             ..options
@@ -2853,5 +2854,127 @@ fn forced_bigtiff_aligns_ifds_and_out_of_line_values() {
             count += 1;
         }
         assert_eq!(count, (1 + usize::from(tiled)) * (1 + usize::from(mask)));
+    }
+}
+
+#[test]
+fn callback_pyramids_match_buffered_pixels_and_cog_order() {
+    for (width, height, side, factors) in [
+        (17u32, 1u32, 16u32, &[2u32][..]),
+        (513, 1, 512, &[2]),
+        (137, 193, 64, &[2, 4]),
+        (257, 259, 64, &[2, 4, 8]),
+    ] {
+        let spec = GeoTiffSpec {
+            width,
+            height,
+            bands: 1,
+            sample: GeoTiffSample::U8,
+            sample_format_tag: true,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            nodata: Some("0"),
+            bbox: [0., 0., width.into(), height.into()],
+            epsg: 32614,
+        };
+        let options = GeoTiffWriteOptions {
+            tile_size: Some(side),
+            overviews: true,
+            ..Default::default()
+        };
+        let pixels: Vec<_> = (0..width * height).map(|i| (i * 37 % 251) as u8).collect();
+        let buffered =
+            try_write_geotiff_with_options(&spec, options, |out| out.extend_from_slice(&pixels))
+                .unwrap();
+        let mut calls = 0;
+        let file = try_write_geotiff_tiled_with_options(&spec, options, |tx, ty, band, tile| {
+            assert_eq!(band, 0);
+            calls += 1;
+            tile.fill(255);
+            for y in 0..side.min(height - ty * side) {
+                for x in 0..side.min(width - tx * side) {
+                    tile[(y * side + x) as usize] =
+                        pixels[((ty * side + y) * width + tx * side + x) as usize];
+                }
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, width.div_ceil(side) * height.div_ceil(side));
+        let idx = parse_cog(&file).unwrap();
+        let reference = parse_cog(&buffered).unwrap();
+        assert_eq!(idx.ifds.len(), 1 + factors.len());
+        for (i, factor) in std::iter::once(1)
+            .chain(factors.iter().copied())
+            .enumerate()
+        {
+            let ifd = &idx.ifds[i];
+            assert_eq!(
+                (ifd.width, ifd.height),
+                (width.div_ceil(factor), height.div_ceil(factor))
+            );
+            assert_eq!(
+                decode_ifd_pixels_f64(&file, ifd),
+                decode_ifd_pixels_f64(&buffered, &reference.ifds[i])
+            );
+            if i > 0 {
+                assert!(ifd.tile_offsets.last().unwrap() < &idx.ifds[i - 1].tile_offsets[0]);
+            }
+        }
+        assert_eq!(file, buffered);
+    }
+}
+
+#[test]
+fn palette_overviews_select_first_valid_index() {
+    let pattern = [2, 200, 200, 2, 200, 2, 2, 200, 0, 200, 2, 200, 2, 2, 200, 2];
+    let spec = sizing_spec_2836(
+        (4, 4),
+        1,
+        GeoTiffSample::U8,
+        GeoTiffLayout::Chunky,
+        Some("0"),
+    );
+    let mut plan = TiffValidityPlan::declared(&spec);
+    plan.tags.colors = Some(&[0; 768 * 2]);
+    let (raw, _) = downsample_2x_raw(
+        &pattern,
+        SampleValidity::ALL_VALID,
+        Downsample2xParams {
+            src_w: 4,
+            src_h: 4,
+            plan: &plan,
+        },
+    );
+    assert_eq!(raw, [2, 200, 200, 2]);
+
+    // Repeat the pattern across a raster larger than the minimum 16-pixel tile.
+    let pixels: Vec<_> = pattern
+        .chunks_exact(4)
+        .flat_map(|row| row.repeat(8))
+        .collect();
+    for photo in [1, 3] {
+        let staged = crate::fixture::RawTiffBuilder::new(32, 4)
+            .geo_projected(32614, 500000., 4000000., 1.)
+            .colormap(vec![0; 768])
+            .photometric(photo)
+            .nodata("0")
+            .pixels_u8(&pixels)
+            .build();
+        let file = try_reencode_staged_geotiff_if_needed(
+            staged.into(),
+            GeoTiffWriteOptions {
+                tile_size: Some(16),
+                overviews: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let idx = parse_cog(&file).unwrap();
+        let overview = read_ifd_band_u8(&file, &idx.ifds[1]);
+        assert_eq!(
+            overview[0],
+            [[2, 200].repeat(8), [200, 2].repeat(8)].concat()
+        );
     }
 }

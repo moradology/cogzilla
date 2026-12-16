@@ -75,12 +75,7 @@ pub(crate) fn sample_at(
     if is_wide(data) {
         native_sample(data, idx, nd, scale)
     } else {
-        apply_float_transform(
-            data.get_f32(idx),
-            nd,
-            scale.map(|(s, o)| (s as f32, o as f32)),
-            false,
-        )
+        apply_float_transform(data.get_f32(idx), nd, scale, false)
     }
 }
 
@@ -167,7 +162,6 @@ pub struct BandSource<'a> {
     no_nodata: bool,
     /// Clean taps with enough f32 headroom to interpolate before applying the affine.
     clean_interpolation: bool,
-    scale_offset_f32: Option<(f32, f32)>,
     is_complex: bool,
     /// Optional runtime nodata override; when `Some(nd)`, values equal to `nd` become `NaN`.
     nodata_override: Option<f64>,
@@ -350,7 +344,6 @@ impl<'a> BandSource<'a> {
             all_nodata,
             no_nodata,
             clean_interpolation: no_nodata,
-            scale_offset_f32: None,
             is_complex,
             nodata_override: None,
             scale_offset: None,
@@ -404,13 +397,13 @@ impl<'a> BandSource<'a> {
 
     /// Set double-precision `scale`/`offset` coefficients (`v * scale + offset`), preserving
     /// full `f64` precision in [`Self::sample_f64_checked`] and [`Self::sample_complex_f64_checked`]
-    /// while exposing `f32` equivalents for `f32` fast paths.
+    /// and narrowing only the transformed value for `f32` output.
     #[inline(always)]
     pub fn with_scale_offset_f64(mut self, scale: f64, offset: f64) -> Self {
         if scale != 1.0 || offset != 0.0 {
             self.scale_offset = Some((scale, offset));
-            let (sc, off) = (scale as f32, offset as f32);
-            self.scale_offset_f32 = Some((sc, off));
+            let (sc, off) = (scale, offset);
+
             // Negative kernel lobes can overshoot. Bound both raw and transformed
             // absolute sums (including intermediate products) before deferring scale.
             let limit = f64::from(f32::MAX) / 16.0;
@@ -421,7 +414,6 @@ impl<'a> BandSource<'a> {
                         return false;
                     }
                     let (lo, hi) = (f64::from(b.stats.min), f64::from(b.stats.max));
-                    let (sc, off) = (f64::from(sc), f64::from(off));
                     let peak = lo.abs().max(hi.abs());
                     let scaled_peak = peak * sc.abs();
                     // If the offset cancels nearly the entire signal, interpolation
@@ -440,7 +432,6 @@ impl<'a> BandSource<'a> {
     #[inline(always)]
     pub fn without_scale_offset(mut self) -> Self {
         self.scale_offset = None;
-        self.scale_offset_f32 = None;
         self.clean_interpolation = self.no_nodata();
         self
     }
@@ -534,7 +525,7 @@ impl<'a> BandSource<'a> {
 
     #[inline(always)]
     pub(crate) fn is_unscaled_no_nodata(&self) -> bool {
-        self.no_nodata() && self.scale_offset_f32.is_none()
+        self.no_nodata() && self.scale_offset.is_none()
     }
 
     #[inline(always)]
@@ -544,8 +535,8 @@ impl<'a> BandSource<'a> {
 
     #[inline(always)]
     pub(crate) fn scale_interpolated(&self, value: f32) -> f32 {
-        self.scale_offset_f32
-            .map_or(value, |(sc, off)| value * sc + off)
+        self.scale_offset
+            .map_or(value, |(sc, off)| (f64::from(value) * sc + off) as f32)
     }
 
     #[inline(always)]
@@ -555,7 +546,7 @@ impl<'a> BandSource<'a> {
 
     #[inline(always)]
     pub fn scale_offset(&self) -> Option<(f32, f32)> {
-        self.scale_offset_f32
+        self.scale_offset.map(|(s, o)| (s as f32, o as f32))
     }
 
     #[inline(always)]
@@ -568,30 +559,21 @@ impl<'a> BandSource<'a> {
     /// `dataset_mask()` semantics for multi-band RGB imagery). Returns `0.0` when no
     /// scalar nodata value is present.
     pub fn nodata_fill(&self) -> f32 {
-        if let Some(nd) = self.nodata_override
-            && self.blocks.iter().flatten().any(|b| is_wide(&b.data))
-        {
-            return apply_float_transform(nd, None, self.scale_offset, false) as f32;
-        }
-        let raw = self.nodata_override.map(|nd| nd as f32).or_else(|| {
+        let raw = self.nodata_override.or_else(|| {
             self.blocks.iter().flatten().find_map(|b| match b.data {
                 cogzilla_codec::BandData::U8 {
                     nodata: Some(nd), ..
-                } => Some(f32::from(nd)),
+                } => Some(f64::from(nd)),
                 cogzilla_codec::BandData::U16 {
                     nodata: Some(nd), ..
-                } => Some(f32::from(nd)),
+                } => Some(f64::from(nd)),
                 cogzilla_codec::BandData::RgbU8Channel {
                     nodata: Some(nd), ..
-                } => Some(f32::from(nd)),
+                } => Some(f64::from(nd)),
                 _ => None,
             })
         });
-        match (raw, self.scale_offset()) {
-            (Some(nd), Some((sc, off))) => nd * sc + off,
-            (Some(nd), None) => nd,
-            (None, _) => 0.0,
-        }
+        raw.map_or(0.0, |nd| transform_wide(nd, None, self.scale_offset))
     }
 
     // Round inward so these comparisons agree with absolute f64 bounds.
@@ -718,6 +700,14 @@ impl<'a> BandSource<'a> {
         self.sample_inbounds(col as u32, row as u32)
     }
 
+    /// True if any loaded block stores scalar double-precision samples.
+    pub fn has_f64_samples(&self) -> bool {
+        self.blocks()
+            .iter()
+            .flatten()
+            .any(|b| matches!(b.data, BandData::F64(_)))
+    }
+
     /// True if any loaded block in this source stores paired `(re, im)` complex samples.
     #[inline(always)]
     pub fn is_complex(&self) -> bool {
@@ -797,7 +787,7 @@ impl<'a> BandSource<'a> {
             let re: f32 = native_sample(&blk.data, pidx, self.nodata_override, None);
             return (re, if re.is_nan() { f32::NAN } else { 0.0 });
         }
-        if is_wide(&blk.data) {
+        if is_wide(&blk.data) || self.scale_offset.is_some() {
             let (re, im) = self.complex_at(&blk.data, pidx);
             let (re, im) = (re as f32, im as f32);
             return if re.is_finite() && im.is_finite() {
@@ -816,10 +806,7 @@ impl<'a> BandSource<'a> {
         {
             return (f32::NAN, f32::NAN);
         }
-        match self.scale_offset() {
-            Some((sc, off)) => (re * sc + off, im * sc),
-            None => (re, im),
-        }
+        (re, im)
     }
 
     /// Exact `f64` complex `(re, im)` pixel read with bounds check.
@@ -1171,12 +1158,12 @@ pub fn sample_alpha_weighted(
     color: &BandSource<'_>,
     alpha: &BandSource<'_>,
     sampled_alpha: &[f32],
-    sample: impl FnOnce(&BandSource<'_>) -> Vec<f32>,
+    mut sample: impl FnMut(&BandSource<'_>) -> Vec<f32>,
 ) -> Vec<f32> {
     use cogzilla_codec::{AlignedF32Slab, BlockStats};
 
     assert!(color.same_grid_as(alpha));
-    let products: Vec<_> = color
+    let mut products: Vec<_> = color
         .blocks
         .iter()
         .zip(alpha.blocks)
@@ -1217,21 +1204,57 @@ pub fn sample_alpha_weighted(
             })
         })
         .collect();
-    let refs: Vec<_> = products.iter().map(Option::as_ref).collect();
-    let src = BandSource::new(
-        color.ifd_w() as u32,
-        color.ifd_h() as u32,
-        color.tile_w(),
-        color.tile_h(),
-        color.tx0(),
-        color.ty0(),
-        color.grid_w(),
-        color.grid_h(),
-        &refs,
-    );
-    let mut plane = sample(&src);
+    let mut sample_blocks = |products: &[Option<DecodedBand>]| {
+        let refs: Vec<_> = products.iter().map(Option::as_ref).collect();
+        let src = BandSource::new(
+            color.ifd_w() as u32,
+            color.ifd_h() as u32,
+            color.tile_w(),
+            color.tile_h(),
+            color.tx0(),
+            color.ty0(),
+            color.grid_w(),
+            color.grid_h(),
+            &refs,
+        );
+        sample(&src)
+    };
+    let mut plane = sample_blocks(&products);
+    // Kernels renormalize over valid taps. Only when the product loses taps
+    // do we need a channel-specific denominator. Reuse the temporary slabs
+    // and keep the shared output opacity unchanged.
+    let masked = products
+        .iter()
+        .zip(alpha.blocks)
+        .any(|(product, a)| match product {
+            Some(block) => !block.stats.no_nodata,
+            None => a.is_some(),
+        });
+    let channel_alpha = masked.then(|| {
+        for (product, a) in products.iter_mut().zip(alpha.blocks) {
+            let (Some(block), Some(a)) = (product, a) else {
+                continue;
+            };
+            let BandData::F32(data) = &mut block.data else {
+                unreachable!()
+            };
+            // Validity flags stay the same because we retain the product mask.
+            block.stats.min = f32::INFINITY;
+            block.stats.max = f32::NEG_INFINITY;
+            for (i, value) in data.as_mut_slice().iter_mut().enumerate() {
+                if value.is_finite() {
+                    *value = sample_at(&a.data, i, None, alpha.scale_offset);
+                    block.stats.min = block.stats.min.min(*value);
+                    block.stats.max = block.stats.max.max(*value);
+                }
+            }
+        }
+        sample_blocks(&products)
+    });
+    let denominator = channel_alpha.as_deref().unwrap_or(sampled_alpha);
+    assert_eq!(plane.len(), denominator.len());
     assert_eq!(plane.len(), sampled_alpha.len());
-    for (value, &opacity) in plane.iter_mut().zip(sampled_alpha) {
+    for (value, &opacity) in plane.iter_mut().zip(denominator) {
         *value = if opacity > 0.0 {
             *value / opacity
         } else {
@@ -1707,7 +1730,9 @@ trait CopyFloat: Copy + From<u8> + From<u16> {
     fn is_nan(self) -> bool;
     fn is_pos(self) -> bool;
     fn to_f64(self) -> f64;
-    fn scale_add(self, sc: Self, off: Self) -> Self;
+    fn scale_add(self, sc: f64, off: f64) -> Self {
+        Self::from_f64(self.to_f64() * sc + off)
+    }
     fn get_band(data: &cogzilla_codec::BandData, idx: usize) -> Self;
     fn from_f64(v: f64) -> Self;
     fn from_i64(v: i64) -> Self;
@@ -1717,7 +1742,7 @@ trait CopyFloat: Copy + From<u8> + From<u16> {
         g: RectCopyGeom,
         dst: &mut [Self],
         nd_ovr: Option<f64>,
-        scale_offset: Option<(Self, Self)>,
+        scale_offset: Option<(f64, f64)>,
         reject_non_finite: bool,
     );
     fn copy_f64_rect(
@@ -1725,7 +1750,7 @@ trait CopyFloat: Copy + From<u8> + From<u16> {
         g: RectCopyGeom,
         dst: &mut [Self],
         nd_ovr: Option<f64>,
-        scale_offset: Option<(Self, Self)>,
+        scale_offset: Option<(f64, f64)>,
         reject_non_finite: bool,
     );
 }
@@ -1734,7 +1759,7 @@ trait CopyFloat: Copy + From<u8> + From<u16> {
 fn apply_float_transform<F: CopyFloat>(
     v: F,
     nd_ovr: Option<f64>,
-    scale_offset: Option<(F, F)>,
+    scale_offset: Option<(f64, f64)>,
     reject_non_finite: bool,
 ) -> F {
     if reject_non_finite && !v.is_finite() {
@@ -1757,7 +1782,7 @@ fn copy_same_float_rect<F: CopyFloat>(
     g: RectCopyGeom,
     dst: &mut [F],
     nd_ovr: Option<f64>,
-    scale_offset: Option<(F, F)>,
+    scale_offset: Option<(f64, f64)>,
     reject_non_finite: bool,
 ) {
     let raw_copy = nd_ovr.is_none() && scale_offset.is_none() && !reject_non_finite;
@@ -1796,10 +1821,6 @@ impl CopyFloat for f32 {
         f64::from(self)
     }
     #[inline(always)]
-    fn scale_add(self, sc: Self, off: Self) -> Self {
-        self * sc + off
-    }
-    #[inline(always)]
     fn get_band(data: &cogzilla_codec::BandData, idx: usize) -> Self {
         data.get_f32(idx)
     }
@@ -1823,7 +1844,7 @@ impl CopyFloat for f32 {
         g: RectCopyGeom,
         dst: &mut [f32],
         nd_ovr: Option<f64>,
-        scale_offset: Option<(f32, f32)>,
+        scale_offset: Option<(f64, f64)>,
         reject_non_finite: bool,
     ) {
         copy_same_float_rect(sdata, g, dst, nd_ovr, scale_offset, reject_non_finite);
@@ -1835,15 +1856,15 @@ impl CopyFloat for f32 {
         g: RectCopyGeom,
         dst: &mut [f32],
         nd_ovr: Option<f64>,
-        scale_offset: Option<(f32, f32)>,
+        scale_offset: Option<(f64, f64)>,
         reject_non_finite: bool,
     ) {
-        let scale = scale_offset.map(|(s, o)| (f64::from(s), f64::from(o)));
         for dy in 0..g.copy_h {
             let srow = &sdata[(g.ly0 + dy) * g.src_stride + g.lx0..][..g.copy_w];
             let drow = &mut dst[(g.dst_y0 + dy) * g.dst_stride + g.dst_x0..][..g.copy_w];
             for (d, &v64) in drow.iter_mut().zip(srow) {
-                let value = apply_float_transform(v64, nd_ovr, scale, reject_non_finite) as f32;
+                let value =
+                    apply_float_transform(v64, nd_ovr, scale_offset, reject_non_finite) as f32;
                 *d = if reject_non_finite && !value.is_finite() {
                     f32::NAN
                 } else {
@@ -1874,10 +1895,6 @@ impl CopyFloat for f64 {
     #[inline(always)]
     fn to_f64(self) -> f64 {
         self
-    }
-    #[inline(always)]
-    fn scale_add(self, sc: Self, off: Self) -> Self {
-        self * sc + off
     }
     #[inline(always)]
     fn get_band(data: &cogzilla_codec::BandData, idx: usize) -> Self {
@@ -1945,7 +1962,7 @@ fn copy_uint_slice_rect<T: Copy + PartialEq + Into<F>, F: CopyFloat>(
     g: RectCopyGeom,
     dst: &mut [F],
     nd_ovr: Option<f64>,
-    scale_offset: Option<(F, F)>,
+    scale_offset: Option<(f64, f64)>,
 ) {
     let raw_copy = nd_t.is_none() && nd_ovr.is_none() && scale_offset.is_none();
     for dy in 0..g.copy_h {
@@ -1980,7 +1997,7 @@ fn copy_band_data_rect<F: CopyFloat>(
     g: RectCopyGeom,
     dst: &mut [F],
     nodata_override: Option<f64>,
-    scale_offset: Option<(F, F)>,
+    scale_offset: Option<(f64, f64)>,
     reject_non_finite: bool,
 ) {
     use cogzilla_codec::BandData;
@@ -2015,12 +2032,11 @@ fn copy_band_data_rect<F: CopyFloat>(
             F::copy_f64_rect(sdata, g, dst, nd_ovr, scale_offset, reject_non_finite)
         }
         BandData::I64 { .. } | BandData::U64 { .. } | BandData::ComplexF64 { .. } => {
-            let scale = scale_offset.map(|(s, o)| (s.to_f64(), o.to_f64()));
             for dy in 0..g.copy_h {
                 let s0 = (g.ly0 + dy) * g.src_stride + g.lx0;
                 let drow = &mut dst[(g.dst_y0 + dy) * g.dst_stride + g.dst_x0..][..g.copy_w];
                 for (dx, d) in drow.iter_mut().enumerate() {
-                    let value: F = native_sample(data, s0 + dx, nd_ovr, scale);
+                    let value: F = native_sample(data, s0 + dx, nd_ovr, scale_offset);
                     *d = if reject_non_finite && !value.is_finite() {
                         F::NAN
                     } else {
@@ -2103,6 +2119,40 @@ pub fn copy_band_data_rect_to_f32(
     dst_y0: usize,
     nodata_override: Option<f64>,
     scale_offset: Option<(f32, f32)>,
+    reject_non_finite: bool,
+) {
+    copy_band_data_rect_to_f32_with_f64_scale(
+        data,
+        src_stride,
+        lx0,
+        ly0,
+        copy_w,
+        copy_h,
+        dst,
+        dst_stride,
+        dst_x0,
+        dst_y0,
+        nodata_override,
+        scale_offset.map(|(sc, off)| (f64::from(sc), f64::from(off))),
+        reject_non_finite,
+    );
+}
+
+/// Like [`copy_band_data_rect_to_f32`], retaining f64 coefficients until the final cast.
+#[allow(clippy::too_many_arguments)]
+pub fn copy_band_data_rect_to_f32_with_f64_scale(
+    data: &cogzilla_codec::BandData,
+    src_stride: usize,
+    lx0: usize,
+    ly0: usize,
+    copy_w: usize,
+    copy_h: usize,
+    dst: &mut [f32],
+    dst_stride: usize,
+    dst_x0: usize,
+    dst_y0: usize,
+    nodata_override: Option<f64>,
+    scale_offset: Option<(f64, f64)>,
     reject_non_finite: bool,
 ) {
     let g = RectCopyGeom {
@@ -2195,11 +2245,8 @@ pub fn band_math_nan_to_num_f64(v: f64) -> f64 {
 
 /// Per-band input tuple for [`band_math_blocks`]: `(blocks, nodata, scale_offset)`.
 #[cfg(feature = "expr-vm")]
-pub type BandMathBlockInput<'a> = (
-    &'a [Option<&'a DecodedBand>],
-    Option<f64>,
-    Option<(f32, f32)>,
-);
+pub type BandMathBlockInput<'a, T = f32> =
+    (&'a [Option<&'a DecodedBand>], Option<f64>, Option<(T, T)>);
 
 /// One band of band math, block by block: for a terrain algorithm (hillshade, slope, ...)
 /// over an expression's first output, read like any one band. `inputs` are the blocks of
@@ -2211,6 +2258,19 @@ pub type BandMathBlockInput<'a> = (
 pub fn band_math_blocks(
     prog: &crate::expr_vm::Program,
     inputs: &[BandMathBlockInput<'_>],
+) -> Vec<Option<DecodedBand>> {
+    let inputs: Vec<_> = inputs
+        .iter()
+        .map(|&(blocks, nd, scale)| (blocks, nd, scale.map(|(s, o)| (f64::from(s), f64::from(o)))))
+        .collect();
+    band_math_blocks_with_f64_scale(prog, &inputs)
+}
+
+/// Like [`band_math_blocks`], retaining f64 scale and offset for each input.
+#[cfg(feature = "expr-vm")]
+pub fn band_math_blocks_with_f64_scale(
+    prog: &crate::expr_vm::Program,
+    inputs: &[BandMathBlockInput<'_, f64>],
 ) -> Vec<Option<DecodedBand>> {
     use crate::expr_vm::{Program, RowScratch};
     use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats};
@@ -2256,7 +2316,7 @@ pub fn band_math_blocks(
                 plane.resize(n, f32::NAN);
                 if let Some(band) = b.get(i).copied().flatten() {
                     let (bw, bh) = (band.width as usize, band.height as usize);
-                    copy_band_data_rect_to_f32(
+                    copy_band_data_rect_to_f32_with_f64_scale(
                         &band.data,
                         bw,
                         0,

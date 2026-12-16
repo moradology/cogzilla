@@ -28,7 +28,9 @@ use bytes::Bytes;
 use cogzilla_tiler::GeoBox;
 use cogzilla_tiler::ResampleMode;
 use cogzilla_tiler::TilerError;
-use cogzilla_tiler::stac::route_ops::choose_stac_preview_plan;
+use cogzilla_tiler::stac::route_ops::{
+    choose_stac_preview_plan, shared_grid_window_dims, shared_native_grid,
+};
 use cogzilla_tiler::stac::server_render::select_bbox_target;
 use cogzilla_tiler::stac::tile_helpers::render_stac_raster_bbox_opt_with_ortho;
 use hyper::Request;
@@ -207,14 +209,11 @@ pub(super) async fn handle_map(
             r.footprint_mode,
             wb,
         )?;
-        let target = if pq.bbox_crs.as_ref().map(|(_, e)| *e) == Some(dst_epsg)
-            || (pq.bbox_crs.is_none() && dst_epsg == 4326)
-        {
-            raw_bbox
-        } else {
-            reproject_wgs84_bounds(wb, &dst_crs)?
-        };
-        normalize_render_bbox(target, &dst_crs)?
+        cogzilla_tiler::geo::map_output_bbox(
+            raw_bbox,
+            pq.bbox_crs.as_ref().map(|(c, _)| c),
+            &dst_crs,
+        )?
     } else {
         let wb = compute_epochs_wgs84_bounds(
             engine,
@@ -273,6 +272,44 @@ pub(super) async fn handle_map(
     .await
 }
 
+/// Pansharpening is anchored to the pan band even if another asset is finer.
+fn grid_sources<'a>(
+    assets: &'a [StacRasterAsset],
+    style: &cogzilla_tiler::RenderStyle,
+) -> &'a [StacRasterAsset] {
+    if matches!(style, cogzilla_tiler::RenderStyle::Pansharpen { .. }) {
+        std::slice::from_ref(target_grid_asset(assets, style))
+    } else {
+        assets
+    }
+}
+
+fn stac_query_dims(
+    engine: &TileEngine,
+    assets: &[StacRasterAsset],
+    query: &BboxDimsQuery<'_>,
+) -> (u32, u32) {
+    if assets.len() > 1
+        && let Some(grid) = shared_native_grid(
+            &engine.tiler,
+            assets,
+            crate::stac::EpochFootprintMode::Union,
+            query.ortho,
+        )
+    {
+        return shared_grid_window_dims(
+            &grid,
+            query.dst_crs,
+            query.wgs_bbox,
+            query.dst_bbox,
+            query.max_dim,
+            query.q_w,
+            query.q_h,
+        );
+    }
+    primary_query_dims_with_ortho(engine, &assets[0], query)
+}
+
 pub(super) async fn handle_preview(
     ctx: &StacRenderCtx<'_>,
     mut pq: ParsedQuery,
@@ -305,7 +342,8 @@ pub(super) async fn handle_preview(
         auto_fmt,
     )
     .await?;
-    let grid_asset = target_grid_asset(&r.assets, &style.style);
+    let sources = grid_sources(&r.assets, &style.style);
+    let grid_asset = &sources[0];
     let bbox = if r.items.len() > 1 {
         compute_epochs_wgs84_bounds(
             engine,
@@ -324,7 +362,7 @@ pub(super) async fn handle_preview(
     };
     let plan = choose_stac_preview_plan(
         &engine.tiler,
-        &r.assets,
+        sources,
         grid_asset,
         bbox,
         r.items.len() > 1,
@@ -337,9 +375,9 @@ pub(super) async fn handle_preview(
         style.ct,
         &ortho,
         |dst_crs, dst_bbox| {
-            primary_query_dims_with_ortho(
+            stac_query_dims(
                 engine,
-                grid_asset,
+                sources,
                 &BboxDimsQuery {
                     dst_crs,
                     wgs_bbox: bbox,
@@ -445,15 +483,12 @@ pub(super) async fn handle_bbox(
         pq.coord_crs_epsg,
         pq.coord_crs_3857,
     )?;
-    let grid_asset = if explicit_dims.is_none() {
-        target_grid_asset(&r.assets, &style.style)
-    } else {
-        &r.assets[0]
-    };
+    let sources = grid_sources(&r.assets, &style.style);
+    let grid_asset = &sources[0];
     let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
-        primary_query_dims_with_ortho(
+        stac_query_dims(
             engine,
-            grid_asset,
+            sources,
             &BboxDimsQuery {
                 dst_crs: &dst_crs,
                 wgs_bbox,
@@ -541,12 +576,13 @@ where
         auto_fmt,
     )
     .await?;
-    let grid_asset = target_grid_asset(&r.assets, &style.style);
+    let sources = grid_sources(&r.assets, &style.style);
+    let grid_asset = &sources[0];
     let (dst_crs, out_bbox, out_epsg) = resolve_feature_target(&pq, &mask)?;
     let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
-        primary_query_dims_with_ortho(
+        stac_query_dims(
             engine,
-            grid_asset,
+            sources,
             &BboxDimsQuery {
                 dst_crs: &dst_crs,
                 wgs_bbox: bbox,

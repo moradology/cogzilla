@@ -72,7 +72,15 @@ pub fn apply_batch_expression(
     let descs = crate::shims::point_describe(&prog, &matrix.band_descriptions);
     let names: Vec<String> = (1..=out_len).map(|i| format!("b{i}")).collect();
     let mut rows = Vec::with_capacity(matrix.rows.len());
+    let inputs = crate::shims::shared_point_inputs(&prog);
     for row in &matrix.rows {
+        if inputs
+            .iter()
+            .any(|&i| row.get(i).is_none_or(|v| !v.is_finite()))
+        {
+            rows.push(vec![f64::NAN; out_len]);
+            continue;
+        }
         let mut out_row = Vec::with_capacity(out_len);
         for part in 0..out_len {
             out_row.push(crate::shims::point_eval(&prog, part, row));
@@ -80,6 +88,7 @@ pub fn apply_batch_expression(
         rows.push(out_row);
     }
     Ok(SampledPointMatrix {
+        exact_values: Vec::new(),
         band_names: names,
         band_descriptions: descs,
         rows,
@@ -112,6 +121,11 @@ pub fn select_matrix_bands(
         .map(|r| bidx.iter().map(|&b| r[(b - 1) as usize]).collect())
         .collect();
     Ok(SampledPointMatrix {
+        exact_values: matrix
+            .exact_values
+            .chunks(nb.max(1))
+            .flat_map(|row| bidx.iter().map(move |&b| row[usize::from(b) - 1].clone()))
+            .collect(),
         band_names,
         band_descriptions,
         rows,

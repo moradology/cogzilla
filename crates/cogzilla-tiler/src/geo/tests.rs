@@ -153,3 +153,17 @@ fn oblique_footprint_quartiles_select_source_values() {
         .map(|mode| footprint.sample(&src, 0.25, 0.5, mode));
     assert_eq!(ranks, [63.0, 69.0, 72.0]);
 }
+
+#[test]
+fn cross_utm_map_bounds_do_not_enclose_a_geographic_envelope() {
+    let src = CrsModel::from_epsg(32614).unwrap();
+    let dst = CrsModel::from_epsg(32613).unwrap();
+    let bounds = map_output_bbox([100000., 4200000., 300000., 4600000.], Some(&src), &dst).unwrap();
+    for (actual, expected) in
+        bounds
+            .into_iter()
+            .zip([601206.1876, 4191245.1708, 827385.6818, 4603495.5724])
+    {
+        assert!((actual - expected).abs() < 0.01, "{bounds:?}");
+    }
+}

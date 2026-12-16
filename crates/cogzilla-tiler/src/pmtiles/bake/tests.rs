@@ -61,6 +61,8 @@ async fn bake_cog_round_trips_every_non_empty_tile_and_omits_empty_ones() {
         min_zoom: 0,
         max_zoom: 5,
         format: OutputFormat::Png,
+        return_mask: true,
+        force_colour: false,
         concurrency: 4,
         metadata: json!({"name": "ramp"}),
     };
@@ -87,10 +89,9 @@ async fn bake_cog_round_trips_every_non_empty_tile_and_omits_empty_ones() {
             .find_tile(tile, |r| Ok(&archive[r.start as usize..r.end as usize]))
             .unwrap()
             .map(|t| archive[t.range().start as usize..t.range().end as usize].to_vec());
-        let expected = render(tile)
-            .await
-            .unwrap()
-            .and_then(|rgba| encode_non_empty(&rgba, opts.format).unwrap());
+        let expected = render(tile).await.unwrap().and_then(|rgba| {
+            encode_non_empty(&rgba, opts.format, opts.return_mask, opts.force_colour).unwrap()
+        });
         if expected.is_some() {
             written += 1
         } else {
@@ -167,4 +168,18 @@ fn temp_files_are_exclusive_and_unique() {
     drop(cleanup);
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
     fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn bake_unmasked_nodata_is_opaque_black_instead_of_skipped() {
+    let empty = [0; 4];
+    assert!(
+        encode_non_empty(&empty, OutputFormat::Png, true, false)
+            .unwrap()
+            .is_none()
+    );
+    let png = encode_non_empty(&empty, OutputFormat::Png, false, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(crate::decode_png_rgba(&png).unwrap().2, [0, 0, 0, 255]);
 }

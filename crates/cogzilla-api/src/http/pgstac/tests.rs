@@ -97,7 +97,7 @@ fn stacked_bands_have_titiler_pgstacs_names() {
 #[test]
 fn asset_math_drops_the_assets_own_band_choice() {
     let options = |q: &str| {
-        item_asset_options(&["point", "1,2"], &query_pairs(q))
+        items::item_asset_options(&["point", "1,2"], &query_pairs(q))
             .ok()
             .flatten()
     };
@@ -238,7 +238,7 @@ fn point_asset_math_applies_each_assets_band_math() {
     let raw =
         "assets=red%7Cexpression%3Db1*2&assets=red&bidx=1&asset_bidx=red%7C1&asset_as_band=true";
     let mut pq = crate::http::query::parse_query(Some(raw));
-    point_asset_math_reads(&mut pq, &query_pairs(raw));
+    point_asset_math_reads(&mut pq, &query_pairs(raw)).unwrap();
     assert_eq!(pq.assets, strs(&["red", "red"]));
     assert!(
         pq.bidx.is_empty()
@@ -860,6 +860,7 @@ fn selected_values_are_painted_with_the_requests_own_rescale() {
     );
     assert_eq!(rgba[4..7], vlut.rgb()[255]);
     let rgb = Paint::of(&RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0, 100.0, 10.0],
@@ -3020,6 +3021,7 @@ fn the_renderers_grey_takes_the_formula_and_then_the_map() {
     );
     assert!(MapAfterFormula::take(&formula, &mut bands).is_none());
     let mut rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
@@ -3154,7 +3156,7 @@ fn pgstac_point_and_bitemporal_scene_caps() {
         indexes: None,
         expression: None,
     }];
-    let jobs = point::collect_point_jobs(&items, &specs).unwrap();
+    let jobs = point::collect_point_jobs(&items, &specs, &[]).unwrap();
     assert_eq!(jobs.len(), MAX_SCENES_PER_POINT);
     assert_eq!(jobs[0].0, "col/item-0");
 
@@ -3871,4 +3873,141 @@ async fn issue_1269_search_register_enforces_body_size_cap() {
         send(small_cap, vec![b'a'; 1024]).await.status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
+}
+
+#[test]
+fn pgstac_collection_datetime_order() {
+    let run = |v: &str| collection_search("c", &json!({}), &[("datetime".into(), v.into())]);
+    for v in [
+        "2024-01-02T00:00:00Z/2024-01-01T00:00:00Z",
+        "2024-01-02/2024-01-01",
+        "2024-01-01T00:00:00Z/2024-01-01T01:00:00+02:00",
+    ] {
+        assert_eq!(
+            run(v).unwrap_err().status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{v}"
+        );
+    }
+    for v in [
+        "../2024-01-01T00:00:00Z",
+        "2024-01-01T00:00:00Z/..",
+        "2024-01-01/2024-01-01",
+        "2024-01-01T12:00:00Z/2024-01-01",
+        "2024-01-01T02:00:00+02:00/2024-01-01T00:00:00Z",
+        "2024-01-01T01:00:00+02:00/2024-01-01T00:00:00Z",
+    ] {
+        assert_eq!(run(v).unwrap().0["datetime"], v);
+    }
+}
+
+#[tokio::test]
+async fn pgstac_named_bands_on_registered_and_collection_points() {
+    use crate::http::test_support::TempTestFile;
+    use cogzilla_pgstac::PgStacConfig;
+    use http_body_util::BodyExt;
+    let engine = Arc::new(TileEngine::new(1 << 20));
+    let pg =
+        PgStac::new(PgStacConfig::from_connection_string("postgresql://localhost/test").unwrap())
+            .unwrap();
+    let rec = SearchRecord {
+        hash: "named".into(),
+        search: json!({}),
+        where_clause: None,
+        orderby: None,
+        lastused: None,
+        usecount: None,
+        metadata: json!({}),
+    };
+    let file = TempTestFile::write_geotiff(
+        "pg_named",
+        4326,
+        [10., 20., 11., 21.],
+        2,
+        SampleType::Uint16,
+        &[23., 29.],
+        1,
+        1,
+    );
+    for (path, source, key, common) in [
+        (
+            "/searches/named/point/10.5,20.5",
+            MosaicSource::Registered(&rec),
+            "eo:bands",
+            "common_name",
+        ),
+        (
+            "/collections/named/point/10.5,20.5",
+            MosaicSource::Ephemeral(&rec),
+            "bands",
+            "eo:common_name",
+        ),
+    ] {
+        let items=Arc::new(vec![MosaicItem{id:"item".into(),collection:None,bbox:None,self_href:None,assets:[("B".into(),json!({"href":file.url(),(key):[{"name":"b04",(common):"red"},{"name":"b08",(common):"nir"}]}))].into()}]);
+        for (suffix, expected) in [
+            ("nir", vec![29.]),
+            ("nir,red", vec![29., 23.]),
+            ("nir&expression=b1", vec![29.]),
+            ("bogus", vec![]),
+        ] {
+            let raw_query = format!("assets=B%7Cbands%3D{suffix}");
+            let q = crate::http::query::parse_searches_request(&raw_query);
+            let ctx = Ctx {
+                engine: &engine,
+                host: "localhost",
+                forwarded_prefix: "",
+                path,
+                raw_query: &raw_query,
+                query_pairs: &q.pairs,
+                if_none_match: None,
+                only: Some(&items),
+            };
+            let resp =
+                point::point_values(&ctx, &pg, source, "10.5,20.5", &q.common, &q.pairs).await;
+            let status = resp.status();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                status,
+                if expected.is_empty() {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::OK
+                },
+                "{path} {suffix} {body:?}"
+            );
+            if !expected.is_empty() {
+                let doc: Value = serde_json::from_slice(&body).unwrap();
+                let values: Vec<f64> =
+                    serde_json::from_value(doc["assets"][0]["values"].clone()).unwrap();
+                assert_eq!(values, expected, "{path} {suffix}");
+            }
+        }
+    }
+}
+
+#[test]
+fn pgstac_parse_named_bands_per_asset_and_validate_scene_layout() {
+    let raw = "assets=B|bands=nir,red&assets=B|bands=red&item_lookup=lean";
+    let parsed = crate::http::query::parse_searches_request(raw);
+    let query = check_mosaic_query(&parsed.common, &parsed.pairs).unwrap();
+    assert_eq!(query.lookup, cogzilla_pgstac::Lookup::Reference);
+    let scene = |names: [&str; 2]| MosaicItem {
+        id: "scene".into(),
+        collection: None,
+        bbox: None,
+        self_href: None,
+        assets: [(
+            "B".into(),
+            json!({"bands":[{"name":names[0]},{"name":names[1]}]}),
+        )]
+        .into(),
+    };
+    let scenes = [scene(["red", "nir"]), scene(["nir", "red"])];
+    let specs = query.resolved_assets(scenes[..1].iter()).unwrap();
+    assert_eq!(specs[0].indexes.as_deref(), Some([2, 1].as_slice()));
+    assert_eq!(specs[1].indexes.as_deref(), Some([1].as_slice()));
+    assert!(matches!(
+        query.resolved_assets(scenes.iter()),
+        Err(TilerError::BadRequest(_))
+    ));
 }

@@ -256,6 +256,7 @@ fn collect_needed_bands_covers_all_styles_dedup_and_bounds() {
     assert_eq!(
         collect_needed_bands(
             &RenderStyle::Rgb {
+                require_all_valid: false,
                 bands_1based: [3, 1, 3],
                 rescale_min: [0.0; 3],
                 rescale_max: [1.0; 3],
@@ -854,4 +855,101 @@ async fn rendered_bbox_bytes_do_not_pin_working_memory_lease_1759() {
 fn wgs84_ref() -> &'static CrsModel {
     static W: std::sync::OnceLock<CrsModel> = std::sync::OnceLock::new();
     W.get_or_init(|| CrsModel::WGS84)
+}
+
+#[tokio::test]
+async fn bbox_partial_and_total_miss_issue_3155() {
+    let store = MemoryByteStore::new();
+    store.insert(
+        "mem://a.tif",
+        make_const_cog_bytes(16, 16, [0., 0., 1., 1.], 10.),
+    );
+    store.insert(
+        "mem://c.tif",
+        make_const_cog_bytes(16, 16, [5., 0., 6., 1.], 30.),
+    );
+    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+    let cogs = [
+        ctx.open_cog("mem://a.tif").await.unwrap(),
+        ctx.open_cog("mem://c.tif").await.unwrap(),
+    ];
+    let style = RenderStyle::MultiBand {
+        bands_1based: vec![1, 2],
+    };
+    for (x, hit, value) in [(0., 0, 10.), (5., 1, 30.)] {
+        let req = BboxRenderRequest::new(
+            [x + 0.1, 0.1, x + 0.9, 0.9],
+            8,
+            8,
+            &style,
+            OutputFormat::RawF32,
+        )
+        .return_mask(true);
+        let raw = crate::bbox::render_bbox_with_request(&ctx, &cogs, &req)
+            .await
+            .unwrap();
+        assert_eq!(raw.len(), 128 * 4);
+        for (i, &bytes) in raw.as_chunks::<4>().0.iter().enumerate() {
+            let v = f32::from_le_bytes(bytes);
+            if i / 64 == hit {
+                assert!((v - value).abs() < 1e-5, "{v}");
+            } else {
+                assert!(v.is_nan());
+            }
+        }
+    }
+    let req = BboxRenderRequest::new([2., 0., 3., 1.], 8, 8, &style, OutputFormat::RawF32);
+    assert!(matches!(
+        crate::bbox::render_bbox_with_request(&ctx, &cogs, &req).await,
+        Err(TilerError::NotFound(_))
+    ));
+}
+
+#[cfg(feature = "zonal")]
+#[tokio::test]
+async fn mixed_grid_statistics_issue_3155() {
+    use cogzilla_zonal::{PolygonMask, StatsOptions};
+    let (ctx, a, b, _, _) = setup_mixed_cogs().await;
+    let cogs = [a, b];
+    let (mask, _) = PolygonMask::from_geojson(
+        &serde_json::json!({"type":"Polygon","coordinates":[[[0,0],[8,0],[8,8],[0,8],[0,0]]]}),
+    )
+    .unwrap();
+    for poly in [None, Some(&mask)] {
+        for (opts, key, mean) in [
+            (
+                StatsOptions {
+                    bidx: Some(vec![2]),
+                    ..Default::default()
+                },
+                "b2",
+                30.,
+            ),
+            (
+                StatsOptions {
+                    expressions: Some(vec![(
+                        "b1+b2".into(),
+                        ExprProgram::compile("b1+b2").unwrap().into_program(),
+                    )]),
+                    ..Default::default()
+                },
+                "b1",
+                40.,
+            ),
+        ] {
+            let stats = crate::statistics::compute_cog_stack_statistics(
+                &ctx,
+                &cogs,
+                1024,
+                poly,
+                false,
+                None,
+                &opts,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(stats[key]["mean"].as_f64(), Some(mean), "{stats}");
+        }
+    }
 }

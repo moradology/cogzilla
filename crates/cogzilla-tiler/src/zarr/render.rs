@@ -18,7 +18,7 @@ use crate::gpu::{
     GpuBackend, GpuBboxBands, GpuBboxOutput, GpuBboxResult, MultiBandCacheKey, SlabCacheKey,
     ZarrGpuSourceKey,
 };
-use crate::zarr::ctx::{ZarrExecCtx, ZarrVarCtx};
+use crate::zarr::ctx::{GridBlocks, ZarrExecCtx, ZarrVarCtx};
 use crate::zarr::grid_coords::{BuiltZarrRectCoords, ZarrRectCoordsParams, build_zarr_rect_coords};
 
 pub use super::render_encode::{
@@ -346,7 +346,7 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
             || opts.colormap_explicit
             || spec.custom_cmap.is_some()
             || spec.color_formula.is_some());
-    if styled_tif || built.footprint_sizes.is_some() || src.periodic_x() {
+    if styled_tif || built.native_footprint || built.footprint_sizes.is_some() || src.periodic_x() {
         return None;
     }
     let coords = built
@@ -607,6 +607,23 @@ pub(crate) struct ZarrRectScalarTarget<'a> {
     pub gpu: Option<&'a dyn TemporalCubeGpu>,
 }
 
+pub(super) async fn read_scalar_grid<Z: ZarrStore>(
+    ctx: ZarrVarCtx<'_, Z>,
+    params: &ZarrRectCoordsParams<'_>,
+    selection: &ZarrBandSelection,
+    caps: &ZarrCaps,
+    opts: &ZarrRenderOpts,
+    gpu: Option<&dyn TemporalCubeGpu>,
+) -> Result<(BuiltZarrRectCoords, GridBlocks), ZarrError> {
+    let built = build_zarr_rect_coords(params)?.ok_or_else(|| ZarrError::NotFound {
+        key: "requested bbox/tile lies outside Zarr dataset bounds".into(),
+    })?;
+    let blocks = ctx
+        .read_grid(selection, &built, caps, opts.nodata, opts.unscale, gpu)
+        .await?;
+    Ok((built, blocks))
+}
+
 pub(crate) async fn render_zarr_rect_scalar_with_ctx<Z: ZarrStore>(
     ctx: ZarrVarCtx<'_, Z>,
     target: ZarrRectScalarTarget<'_>,
@@ -629,25 +646,24 @@ pub(crate) async fn render_zarr_rect_scalar_with_ctx<Z: ZarrStore>(
     let expr_halo = spec.expr.as_ref().map_or(0, ExprProgram::halo_pixels);
     let alg_halo = alg_halo_pixels(spec.alg.as_ref(), dst_bounds, dst_crs, out_w, out_h);
     let halo = expr_halo + alg_halo;
-    let Some(built) = build_zarr_rect_coords(&ZarrRectCoordsParams {
-        dst_crs,
-        dst_bounds,
-        geo,
-        out_w,
-        out_h,
-        halo,
-        poly_mask: None,
-        resample: mode,
-    })?
-    else {
-        return Err(ZarrError::NotFound {
-            key: "requested bbox/tile lies outside Zarr dataset bounds".into(),
-        });
-    };
-
-    let wb = ctx
-        .read_grid(selection, &built, caps, opts.nodata, opts.unscale, gpu)
-        .await?;
+    let (built, wb) = read_scalar_grid(
+        ctx,
+        &ZarrRectCoordsParams {
+            dst_crs,
+            dst_bounds,
+            geo,
+            out_w,
+            out_h,
+            halo,
+            poly_mask: None,
+            resample: mode,
+        },
+        selection,
+        caps,
+        opts,
+        gpu,
+    )
+    .await?;
     let refs = wb.block_refs();
     let src = wb.source(&refs);
 
@@ -669,6 +685,28 @@ pub(crate) async fn render_zarr_rect_scalar_with_ctx<Z: ZarrStore>(
     }
 
     Ok((plane, spec, alg_halo))
+}
+
+/// Project after resampling Cartesian components, then evaluate validated
+/// pointwise math. Even a constant expression inherits the source mask.
+pub(super) fn sample_wide_scalar(
+    grid: &BuiltZarrRectCoords,
+    src: &BandSource<'_>,
+    mode: ResampleMode,
+    integer: bool,
+    complex_mode: Option<ComplexMode>,
+    expr: Option<&ExprProgram>,
+) -> Vec<f64> {
+    let projection = complex_mode.or_else(|| src.is_complex().then_some(ComplexMode::Amplitude));
+    let mut plane = grid.sample_plane_cpu_f64_typed(src, mode, integer, projection);
+    if let Some(prog) = expr {
+        for value in &mut plane {
+            if value.is_finite() {
+                *value = prog.eval_f64(&[*value][..prog.used_bands.len()]);
+            }
+        }
+    }
+    plane
 }
 
 pub(crate) struct ZarrCoordsTarget<'a> {
@@ -792,8 +830,23 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
     if matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32)
         && let Some(out_dtype) = zarr_wide_f64_dtype(sel_var.meta, opts, spec, selection)
     {
-        let vals = built.sample_plane_cpu_f64(&src, opts.resample);
-        let eff_nodata = opts.nodata.or_else(|| sel_var.meta.effective_nodata());
+        let vals = sample_wide_scalar(
+            &built,
+            &src,
+            opts.resample,
+            out_dtype.storable_range().is_some(),
+            opts.complex_mode,
+            spec.expr.as_ref(),
+        );
+        // Packed nodata was applied on read and may be valid in physical units.
+        let meta = sel_var.meta;
+        let has_cf_unscale =
+            opts.unscale && !meta.dtype.is_complex() && meta.scale_offset_f64().is_some();
+        let eff_nodata = if has_cf_unscale {
+            None
+        } else {
+            opts.nodata.or_else(|| meta.effective_nodata())
+        };
         return Ok((
             encode_zarr_f64_plane(&ZarrF64EncodeParams {
                 vals: &vals,
@@ -807,6 +860,23 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
                 tiff_options: opts.tiff_options,
                 fmt,
             }),
+            RenderPath::FusedCpu,
+        ));
+    }
+
+    // Direct elevation codes must be quantized before reducing the sampled plane to f32.
+    if let Some(ZarrAlg::TerrainRgb(alg)) = spec.alg
+        && alg.is_terrain_rgb_encoding()
+        && spec.expr.is_none()
+        && src.has_f64_samples()
+    {
+        let elevations = built.sample_plane_cpu_f64(&src, opts.resample);
+        let rgba = cogzilla_kernel::encode_terrain_plane_rgba(&elevations, alg);
+        let rgba = super::render_encode::apply_rgba_formula(rgba, spec);
+        return Ok((
+            super::render_encode::encode_rgba_for_format(
+                &rgba, out_w, out_h, dst_bounds, dst_epsg, opts, fmt,
+            ),
             RenderPath::FusedCpu,
         ));
     }
@@ -898,7 +968,16 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
         ));
     }
 
-    let plane = built.sample_plane_cpu(&src, mode, effective_cm);
+    let plane = if built.native_footprint
+        && mode == ResampleMode::Average
+        && !selection.is_temporal()
+        && sel_var.meta.dtype.storable_range().is_some()
+        && src.scale_offset_f64().is_none()
+    {
+        super::grid_coords::native_footprint_plane(&src, built.grid_w, built.grid_h, mode, true)
+    } else {
+        built.sample_plane_cpu(&src, mode, effective_cm)
+    };
     Ok((
         encode_zarr_plane_typed(
             &plane,

@@ -23,6 +23,8 @@ use crate::exact_f64::decode_mask_for_ifd;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum BboxOutputTarget {
     Encoded,
+    /// Unstyled f32 RGB planes followed by optional continuous opacity.
+    MosaicRgb,
     F32Slab,
 }
 
@@ -165,6 +167,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         geom,
     } = resolved;
     let BboxGridGeom {
+        direct_grid,
         coord_map,
         footprint_sx,
         footprint_sy,
@@ -193,11 +196,18 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
     let mut planar_bands = validate_and_collect_planar_bands(bands, max_bands, is_single_planar)?;
 
     // Preserve continuous alpha on RGBA / Gray+Alpha visual and `.npy` outputs.
-    let straight_alpha = crate::cog::straight_rgb_alpha(ifd, bands, resample, format);
+    let mosaic_rgb = output_target == BboxOutputTarget::MosaicRgb;
+    let visual_format = if mosaic_rgb {
+        OutputFormat::RawRgba
+    } else {
+        format
+    };
+    let straight_alpha = crate::cog::straight_rgb_alpha(ifd, bands, resample, visual_format);
     let alpha_band_info: Option<(u16, f32)> = if (return_mask || straight_alpha.is_some())
         && cogs.len() == 1
         && fused_stats.is_none()
-        && (straight_alpha.is_some()
+        && (mosaic_rgb
+            || straight_alpha.is_some()
             || matches!(
                 format,
                 OutputFormat::Png
@@ -251,6 +261,9 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
     let ifd_tile_width = ifd.tile_width;
     let ifd_tile_height = ifd.tile_height;
     let num_cogs = cogs.len();
+    let integer_source = cogs
+        .iter()
+        .all(|c| c.index.full_res().sample_type.storable_range().is_some());
     let decode_mask = decode_mask_for_ifd(ifd, return_mask);
     let asset_decode_masks: Vec<crate::DecodeMask> = if num_cogs > 1 {
         cogs.iter()
@@ -359,6 +372,8 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 apply_source_unscale: $unscale,
                 nodata_override,
                 resample,
+                direct_grid,
+                integer_source,
                 footprint_sx,
                 footprint_sy,
                 oblique,
@@ -438,7 +453,8 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         };
 
         if let DispatchMode::Float(gpu_format) = dispatch_mode {
-            if !prior_gpu_declined
+            if !(mosaic_rgb && continuous_alpha.is_some())
+                && !prior_gpu_declined
                 && let Some((ref gpu, ref stats, primary_id, ref asset_ids)) = gpu_ctx
             {
                 let dispatcher = make_dispatcher(gpu, primary_id, asset_ids, gpu_format);
@@ -455,18 +471,20 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                             )?,
                             ExecutionReceipt::gpu(),
                         )),
-                        BboxOutputTarget::Encoded => Ok(BboxRenderOutput::Bytes(
-                            encode_f32_float_sink(
-                                raw,
-                                bands.output_bands(),
-                                h,
-                                w,
-                                format,
-                                continuous_alpha.as_deref(),
-                                return_mask,
-                            )?,
-                            ExecutionReceipt::gpu(),
-                        )),
+                        BboxOutputTarget::Encoded | BboxOutputTarget::MosaicRgb => {
+                            Ok(BboxRenderOutput::Bytes(
+                                encode_f32_float_sink(
+                                    raw,
+                                    bands.output_bands(),
+                                    h,
+                                    w,
+                                    format,
+                                    continuous_alpha.as_deref(),
+                                    return_mask,
+                                )?,
+                                ExecutionReceipt::gpu(),
+                            ))
+                        }
                     };
                 }
                 gpu_decision = dispatcher.fallback_decision();
@@ -587,6 +605,9 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                             attempted: std::cell::Cell::new(false),
                         };
                         match dispatch_mode {
+                            DispatchMode::Float(_) if mosaic_rgb && continuous_alpha.is_some() => {
+                                (None, false)
+                            }
                             DispatchMode::Float(gpu_format) => {
                                 let dispatcher = dispatcher(gpu_format);
                                 let prepared = dispatcher.try_prepare_f32(&bands_p1);
@@ -769,7 +790,36 @@ fn render_cpu_fallback(
 ) -> Result<BboxRenderOutput, TilerError> {
     let receipt = ExecutionReceipt::fused_cpu(gpu_decision);
     if is_float {
-        let slab = render_cpu_f32_slab(sampler, bands, custom_lut)?;
+        if output_target == BboxOutputTarget::MosaicRgb
+            && let Some(alpha) = continuous_alpha
+            && let RenderStyle::Rgb {
+                bands_1based,
+                require_all_valid,
+                ..
+            } = bands
+        {
+            let mut values = Vec::with_capacity(4 * w * h);
+            for &b in bands_1based {
+                sampler.probe.check()?;
+                let refs = sampler.band_refs(b);
+                let src = sampler.make_src(&refs);
+                let plane = if let Some(info) = sampler.straight_alpha {
+                    sampler.sample_weighted_color(&src, info, alpha)
+                } else {
+                    sampler.sample_plane(&src)
+                };
+                values.extend(plane);
+            }
+            if *require_all_valid {
+                super::mask_expression_outputs(&mut values, w * h);
+            }
+            values.extend_from_slice(alpha);
+            return Ok(BboxRenderOutput::Bytes(
+                crate::encode::f32_slice_to_le_bytes(&values),
+                receipt,
+            ));
+        }
+        let slab = render_cpu_f32_slab(sampler, bands, return_mask, custom_lut)?;
         if output_target == BboxOutputTarget::F32Slab {
             return Ok(BboxRenderOutput::F32Slab(slab, receipt));
         }

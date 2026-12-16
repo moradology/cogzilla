@@ -806,6 +806,9 @@ fn feature_info_text(point: &serde_json::Value, kind: SampleType) -> String {
         .map(Vec::as_slice)
         .unwrap_or_default();
     let text = |value: &serde_json::Value| -> String {
+        if value.is_i64() || value.is_u64() {
+            return value.to_string();
+        }
         let Some(v) = value.as_f64() else {
             return "nan".to_string();
         };

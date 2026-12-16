@@ -13,7 +13,7 @@ use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::TilerError;
 use crate::plan::RenderStyle;
-use crate::work::{Admitted, acquire_lease_checked};
+use crate::work::{Admitted, resize_lease_checked};
 
 pub(super) struct ResampledStatsParams<'a> {
     pub(super) cog: &'a Arc<OpenedCog>,
@@ -35,6 +35,39 @@ pub(super) struct ResampledStatsParams<'a> {
 pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
     engine: &TilerContext<S>,
     p: &ResampledStatsParams<'_>,
+) -> Result<serde_json::Value, TilerError> {
+    compute_on_target(engine, p, None).await
+}
+
+#[cfg(all(feature = "stac", feature = "native-io", not(target_arch = "wasm32")))]
+pub(crate) async fn compute_cog_grid_statistics<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cog: &Arc<OpenedCog>,
+    grid: &cogzilla_tms::GeoBox,
+    unscale: bool,
+    nodata_override: Option<f64>,
+    opts: &StatsOptions,
+) -> Result<serde_json::Value, TilerError> {
+    compute_on_target(
+        engine,
+        &ResampledStatsParams {
+            cog,
+            crs: &grid.crs,
+            out_w: grid.width as usize,
+            out_h: grid.height as usize,
+            unscale,
+            nodata_override,
+            opts,
+        },
+        Some(grid),
+    )
+    .await
+}
+
+async fn compute_on_target<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    p: &ResampledStatsParams<'_>,
+    grid: Option<&cogzilla_tms::GeoBox>,
 ) -> Result<serde_json::Value, TilerError> {
     let ResampledStatsParams {
         cog,
@@ -60,15 +93,16 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
     if read_bands.is_empty() {
         return Ok(serde_json::Value::Object(serde_json::Map::new()));
     }
-    let bbox = crs
-        .wgs84_bounds(
+    let bbox = grid.map(|g| g.bounds()).unwrap_or_else(|| {
+        crs.wgs84_bounds(
             &full.pixel_to_crs,
             full.gcp_poly.as_deref(),
             full.width,
             full.height,
         )
         .to_unwrapped_bounds()
-        .to_array();
+        .to_array()
+    });
     let request = RenderStyle::MultiBand {
         bands_1based: read_bands.clone(),
     };
@@ -80,11 +114,28 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
         OutputFormat::RawF32
     };
     let req = BboxRenderRequest::new(bbox, out_w as u32, out_h as u32, &request, format)
-        .native_preview()
         .resample(opts.resample)
         .nodata(nodata_override);
-    let raw = render_bbox_with_request(engine, std::slice::from_ref(cog), &req).await?;
+    let req = if grid.is_some() {
+        req.dst_crs(crs)
+    } else {
+        req.native_preview()
+    };
     let n_px = out_w * out_h;
+    let mut work_lease = cogzilla_rt::WorkingMemoryLease::inert();
+    let raw = if let Some(grid) = grid
+        && grid.width.max(grid.height) > crate::reader::MAX_GEOTIFF_RENDER_DIM
+    {
+        resize_lease_checked(
+            &engine.working_mem,
+            &mut work_lease,
+            WorkingMemorySite::StatisticsPolygonPlanes,
+            checked_working_bytes(&[n_px, sample_bytes, read_bands.len()]),
+        )?;
+        read_grid_windows(engine, cog, grid, req, read_bands.len(), sample_bytes).await?
+    } else {
+        render_bbox_with_request(engine, std::slice::from_ref(cog), &req).await?
+    };
     if raw.len() < n_px * sample_bytes * read_bands.len() {
         return Err(TilerError::BadRequest(
             "statistics read returned fewer bands than asked".into(),
@@ -116,8 +167,9 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
         checked_working_bytes(&[n_px, read_bands.len().saturating_add(extra), 4])
     }
     .and_then(|b| (raw.len() as u64).checked_add(b));
-    let work_lease = acquire_lease_checked(
+    resize_lease_checked(
         &engine.working_mem,
+        &mut work_lease,
         WorkingMemorySite::StatisticsPolygonPlanes,
         worker_est,
     )?;
@@ -176,6 +228,12 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
         };
         let mut out = serde_json::Map::new();
         if let Some(exprs) = &opts.expressions {
+            // read_bands is the deduplicated union of expression inputs.
+            let valid = (exprs.len() > 1).then(|| {
+                (0..n_px)
+                    .map(|p| planes.iter().all(|band| band[p].is_finite()))
+                    .collect::<Vec<_>>()
+            });
             let slot = |b: u16| read_bands.iter().position(|&r| r == b);
             for (i, (expr_str, prog)) in exprs.iter().enumerate() {
                 probe.check()?;
@@ -185,6 +243,9 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
                 let allow_nan = prog.contains_where();
                 let values: Vec<f32> = (0..n_px)
                     .map(|p| {
+                        if valid.as_ref().is_some_and(|mask| !mask[p]) {
+                            return f32::NAN;
+                        }
                         for &b in &prog.used_bands {
                             px[(b - 1) as usize] = slot(b).map_or(f32::NAN, |s| planes[s][p]);
                         }
@@ -240,6 +301,63 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
     } else {
         compute(&crate::work::current_cancel_probe())
     }
+}
+
+/// The bbox renderer caps each read at 4096. For native-size composite statistics
+/// read bounded windows and keep the same pixel ordering across all band planes.
+async fn read_grid_windows<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cog: &Arc<OpenedCog>,
+    grid: &cogzilla_tms::GeoBox,
+    req: BboxRenderRequest<'_>,
+    bands: usize,
+    sample_bytes: usize,
+) -> Result<bytes::Bytes, TilerError> {
+    use crate::reader::MAX_GEOTIFF_RENDER_DIM as SIDE;
+    let stride = grid.width as usize * sample_bytes;
+    let plane = stride * grid.height as usize;
+    // All-one bytes are NaN in both float formats for windows outside the asset.
+    let mut raw = vec![0xff; plane * bands];
+    for y in (0..grid.height).step_by(SIDE as usize) {
+        let height = SIDE.min(grid.height - y);
+        for x in (0..grid.width).step_by(SIDE as usize) {
+            let width = SIDE.min(grid.width - x);
+            let (left, top) = grid.pixel_ul(x, y);
+            let (right, bottom) = grid.pixel_ul(x + width, y + height);
+            let window = BboxRenderRequest {
+                bbox: [left, bottom, right, top],
+                width,
+                height,
+                ..req
+            };
+            let tile =
+                match render_bbox_with_request(engine, std::slice::from_ref(cog), &window).await {
+                    Ok(tile) => tile,
+                    Err(TilerError::NotFound(_)) => continue,
+                    Err(e) => return Err(e),
+                };
+            let row_bytes = width as usize * sample_bytes;
+            let tile_plane = row_bytes * height as usize;
+            if tile.len() != tile_plane * bands {
+                return Err(TilerError::Internal(
+                    "unexpected statistics window size".into(),
+                ));
+            }
+            for (dst, src) in raw
+                .chunks_exact_mut(plane)
+                .zip(tile.chunks_exact(tile_plane))
+            {
+                let start = y as usize * stride + x as usize * sample_bytes;
+                for (row, data) in dst[start..]
+                    .chunks_mut(stride)
+                    .zip(src.chunks_exact(row_bytes))
+                {
+                    row[..row_bytes].copy_from_slice(data);
+                }
+            }
+        }
+    }
+    Ok(raw.into())
 }
 
 #[cfg(test)]

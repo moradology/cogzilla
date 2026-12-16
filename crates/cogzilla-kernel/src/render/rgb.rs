@@ -1546,6 +1546,47 @@ fn render_rgb_specialized<const N: usize, const BILINEAR: bool, const CLEAN: boo
     }
 }
 
+/// Direct RGB expression. Use the fused kernel on clean tiles and share the
+/// validity mask across channels when any band can contain missing samples.
+pub fn render_rgb_bands_strict<const N: usize>(
+    plan: &CoordPlan<N>,
+    srcs: &[BandSource<'_>; 3],
+    style: &RgbStyle,
+) -> Bytes {
+    if srcs.iter().all(super::clean_sampler(plan, style.resample)) {
+        return render_rgb_bands(plan, srcs, style);
+    }
+    if matches!(style.format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
+        let (sx, sy) = coord_plan_scale(plan);
+        return encode_sampled_planes(plan, style.format, |_, _, u, v| {
+            let rgb = sample_bands_f64(srcs, u, v, sx, sy, style.resample);
+            if rgb.into_iter().all(f64::is_finite) {
+                rgb
+            } else {
+                [f64::NAN; 3]
+            }
+        });
+    }
+    RGB_PLANE_SCRATCH.with(|cell| {
+        let mut planes = cell.borrow_mut();
+        for (plane, src) in planes.iter_mut().zip(srcs) {
+            plane.resize(N * N, 0.);
+            super::sample_single_band_into(plan, src, style.resample, plane);
+        }
+        let [r, g, b] = &mut *planes;
+        for i in 0..N * N {
+            if !r[i].is_finite() || !g[i].is_finite() || !b[i].is_finite() {
+                (r[i], g[i], b[i]) = (f32::NAN, f32::NAN, f32::NAN);
+            }
+        }
+        let out = render_rgb_planes(plan, [r, g, b], style, false, [0.; 3]);
+        for plane in planes.iter_mut() {
+            super::trim_tls_vec(plane, super::MAX_TLS_F32_ELEMS);
+        }
+        out
+    })
+}
+
 pub fn render_rgb_bands<const N: usize>(
     plan: &CoordPlan<N>,
     srcs: &[BandSource<'_>; 3],

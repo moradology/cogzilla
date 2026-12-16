@@ -106,6 +106,11 @@ impl GeoParquetSpec {
         self
     }
 
+    pub(crate) fn with_covering_bbox_column(mut self, name: &str) -> Self {
+        self.covering_bbox_column = Some(name.to_owned());
+        self
+    }
+
     fn to_json(&self, has_bbox_col: bool) -> String {
         let mut col_obj = serde_json::Map::new();
         col_obj.insert("encoding".into(), json!("WKB"));
@@ -192,7 +197,7 @@ pub fn write_geoparquet(
                 schema_lines.push_str(&format!("  OPTIONAL BYTE_ARRAY {};\n", col.name));
             }
             ColumnData::Bbox(_) => {
-                if col.name == "bbox" {
+                if geo.covering_bbox_column.as_deref() == Some(col.name.as_str()) {
                     has_bbox_col = true;
                 }
                 schema_lines.push_str(&format!(

@@ -326,7 +326,7 @@ mod ogc_regressions {
         let (status, _, original) = get(&engine, &map).await;
         assert_eq!(status, StatusCode::OK);
         for (nodata, expected) in [
-            ("9007199254740993", "9007199254740992.0"),
+            ("9007199254740993", "9007199254740992"),
             ("9007199254740992", "nan"),
         ] {
             let (status, _, body) = get(&engine, &format!("{point}&nodata={nodata}")).await;
@@ -465,5 +465,250 @@ mod ogc_regressions {
         assert_eq!(status, StatusCode::OK, "{png:?}");
         assert!(headers["content-crs"].to_str().unwrap().contains("3857"));
         assert_eq!(&png[16..24], &[0, 0, 0, 12, 0, 0, 0, 7]);
+    }
+
+    #[tokio::test]
+    async fn native_coverage_3179() {
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+        let tif = TempTestFile::write_geotiff(
+            "utm",
+            32633,
+            [400000., 4999280., 400960., 5000000.],
+            3,
+            SampleType::Uint16,
+            &[42.; 32 * 24 * 3],
+            32,
+            24,
+        );
+        let (status, _, body) = get(&engine, &format!("/cog/coverage?url={}", tif.url())).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let idx = cogzilla_tiff::parse_cog(&body).unwrap();
+        assert_eq!(idx.epsg(), Some(32633));
+        assert_eq!((idx.full_res().width, idx.full_res().height), (32, 24));
+        assert_eq!(
+            idx.full_res().pixel_to_crs.forward(0., 0.),
+            (400000., 5000000.)
+        );
+        assert_eq!(
+            idx.full_res().pixel_to_crs.forward(32., 24.),
+            (400960., 4999280.)
+        );
+        let (_, _, body) = get(
+            &engine,
+            &format!("/cog/coverage/domainset?url={}", tif.url()),
+        )
+        .await;
+        let domain: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let grid = &domain["generalGrid"];
+        assert!(grid["srsName"].as_str().unwrap().contains("32633"));
+        assert_eq!(grid["gridLimits"]["axis"][0]["upperBound"], 31.);
+        assert_eq!(grid["gridLimits"]["axis"][1]["upperBound"], 23.);
+    }
+
+    #[tokio::test]
+    async fn full_zarr_coverage_falls_back_to_wgs84_for_cf_albers() {
+        use serde_json::json;
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+        let dir = tempfile::tempdir().unwrap();
+        cogzilla_zarr::fixture::ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .array_meta(
+                "gm",
+                &[],
+                &[],
+                "int32",
+                &[],
+                json!(0),
+                json!({
+                    "grid_mapping_name": "albers_conical_equal_area",
+                    "standard_parallel": [29.5, 45.5],
+                    "latitude_of_projection_origin": 23.,
+                    "longitude_of_central_meridian": -96.
+                }),
+            )
+            .coord_f64("x", &[-500., 500.], json!({"units":"m"}))
+            .coord_f64("y", &[500., -500.], json!({"units":"m"}))
+            .array_meta(
+                "band",
+                &[2, 2],
+                &[2, 2],
+                "uint8",
+                &["y", "x"],
+                json!(0),
+                json!({"grid_mapping":"gm"}),
+            )
+            .chunk("band", &[0, 0], vec![42; 4])
+            .write_to_dir(dir.path());
+        let query = format!("url={}&variable=band", dir.path().display());
+        let (_, _, info) = get(&engine, &format!("/zarr/info?{query}")).await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&info).unwrap()["crs"],
+            "CF:albers_conical_equal_area"
+        );
+        let (status, _, body) = get(&engine, &format!("/zarr/coverage?{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let idx = cogzilla_tiff::parse_cog(&body).unwrap();
+        assert_eq!(idx.epsg(), Some(4326));
+    }
+
+    #[tokio::test]
+    async fn zarr_coverage_native_windows_3220() {
+        use serde_json::json;
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+        let dir = tempfile::tempdir().unwrap();
+        cogzilla_zarr::fixture::ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .group_attrs(json!({"crs":"EPSG:32633"}))
+            .coord_f64(
+                "x",
+                &std::array::from_fn::<_, 13, _>(|i| 400015. + 30. * i as f64),
+                json!({}),
+            )
+            .coord_f64(
+                "y",
+                &std::array::from_fn::<_, 9, _>(|i| 4999985. - 30. * i as f64),
+                json!({}),
+            )
+            .array_meta(
+                "band",
+                &[9, 13],
+                &[9, 13],
+                "uint8",
+                &["y", "x"],
+                json!(0),
+                json!({}),
+            )
+            .chunk("band", &[0, 0], vec![42; 117])
+            .write_to_dir(dir.path());
+        for (params, h, w) in [
+            ("subset=E(400060:400240)", 9, 6),
+            ("subset=N(4999820:4999940)", 4, 13),
+            ("subset=E(400060:400240)&subset=N(4999820:4999940)", 4, 6),
+            (
+                "bbox=400060,4999820,400240,4999940&bbox-crs=EPSG:32633",
+                4,
+                6,
+            ),
+            ("subset=E(400060:400240)&width=5&height=3", 3, 5),
+        ] {
+            let uri = format!(
+                "/zarr/coverage?url={}&variable=band&f=npy&{params}",
+                dir.path().display()
+            );
+            let (status, _, body) = get(&engine, &uri).await;
+            assert_eq!(status, StatusCode::OK, "{body:?}");
+            let header = String::from_utf8_lossy(&body[..128]);
+            assert!(
+                header.contains(&format!("(2, {h}, {w})")),
+                "{params} {header}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn native_zarr_grid_and_point_3179() {
+        use serde_json::json;
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+        let dir = tempfile::tempdir().unwrap();
+        let n = 2758533039058025084_u64;
+        cogzilla_zarr::fixture::ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .group_attrs(json!({"crs":"EPSG:32633"}))
+            .coord_f64("x", &[400015., 400045., 400075.], json!({}))
+            .coord_f64("y", &[4999985., 4999955.], json!({}))
+            .array_meta(
+                "band",
+                &[2, 3],
+                &[2, 3],
+                "uint64",
+                &["y", "x"],
+                json!(0),
+                json!({}),
+            )
+            .chunk("band", &[0, 0], n.to_le_bytes().repeat(6))
+            .write_to_dir(dir.path());
+        let query = format!("url={}&variable=band", dir.path().display());
+        let (status, _, body) = get(&engine, &format!("/zarr/coverage?{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let idx = cogzilla_tiff::parse_cog(&body).unwrap();
+        assert_eq!(idx.epsg(), Some(32633));
+        assert_eq!((idx.full_res().width, idx.full_res().height), (3, 2));
+        let (status, _, body) = get(
+            &engine,
+            &format!("/zarr/point/400045,4999985?{query}&coord_crs=EPSG:32633"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(doc["values"][0].as_u64(), Some(n), "{doc}");
+    }
+
+    #[tokio::test]
+    async fn exact_points_3179() {
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+        for (format, n) in [
+            (2, 9007199254740993_u64),
+            (1, 2758533039058025084),
+            (1, 3535444036189710857),
+            (2, 3535444036189710857),
+        ] {
+            let tif = TempTestFile::write_bytes(
+                "wide",
+                "tif",
+                &cogzilla_tiff::fixture::GeoTiffBuilder::new(2, 1).build_raw_ifd(
+                    1,
+                    64,
+                    format,
+                    &n.to_le_bytes().repeat(2),
+                ),
+            );
+            let item = TempTestFile::write_json(
+                "wide_item",
+                &serde_json::json!({
+                    "type":"Feature","stac_version":"1.0.0","id":"wide","geometry":null,
+                    "bbox":[0,0,2,1],"properties":{"datetime":"2024-01-01T00:00:00Z"},"links":[],
+                    "assets":{"red":{"href":tif.url(),"type":"image/tiff","roles":["data"]}}
+                }),
+            );
+            let mosaic = TempTestFile::write_json(
+                "wide_mosaic",
+                &serde_json::json!({
+                    "mosaicjson":"0.0.3","version":"1.0.0","minzoom":0,"maxzoom":4,
+                    "quadkey_zoom":0,"bounds":[0,0,2,1],"tiles":{"":[tif.url()]}
+                }),
+            );
+            let point = format!("/cog/point/0.5,0.5?url={}", tif.url());
+            let wms = format!(
+                "/cog/wms?url={}&version=1.3.0&layers=cog&styles=&crs=CRS:84&bbox=0,0,2,1&width=2&height=1&format=image/png&request=GetFeatureInfo&query_layers=cog&i=0&j=0&info_format=",
+                tif.url()
+            );
+            for (uri, path) in [
+                (point.clone(), "/values/0"),
+                (
+                    format!("/stac/point/0.5,0.5?url={}&assets=red", item.url()),
+                    "/values/0",
+                ),
+                (
+                    format!("/mosaicjson/point/0.5,0.5?url={}", mosaic.url()),
+                    "/assets/0/values/0",
+                ),
+                (
+                    format!("{wms}application/json"),
+                    "/features/0/properties/values/0",
+                ),
+            ] {
+                let (status, _, body) = get(&engine, &uri).await;
+                assert_eq!(status, StatusCode::OK, "{body:?}");
+                let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(doc.pointer(path).unwrap().as_u64(), Some(n), "{doc}");
+            }
+            let (_, _, text) = get(&engine, &format!("{wms}text/plain")).await;
+            assert_eq!(text, n.to_string());
+            for option in ["unscale=true", "expression=b1*2"] {
+                let (_, _, body) = get(&engine, &format!("{point}&{option}")).await;
+                let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert!(doc["values"][0].is_f64(), "{doc}");
+            }
+        }
     }
 }

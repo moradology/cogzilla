@@ -3,12 +3,12 @@
 use super::StacRouteMode;
 use crate::engine::TileEngine;
 use crate::http::band_request::{
-    BboxDimsQuery, aspect_preserving_dims, resolve_bbox_query_dims_with_ortho, resolve_resample,
+    BboxDimsQuery, resolve_bbox_query_dims_with_ortho, resolve_resample,
 };
 use crate::http::format::StacAssetLike;
 use crate::http::geo::{dataset_native_crs_and_bounds_with_ortho, reproject_wgs84_bounds};
 use crate::http::ogc::{OutputStyleSpec, build_resolved_style_for_output, build_style_for_output};
-use crate::http::parsing::{apply_info_bounds_crs_with_native, parse_wxh_ext, resolve_query_dims};
+use crate::http::parsing::{apply_info_bounds_crs_with_native, parse_wxh_ext};
 use crate::http::query::ParsedQuery;
 use crate::stac::{EpochFootprintMode, StacRasterAsset, select_stac_asset_names};
 use crate::stac::{StacItem, StacSource};
@@ -28,6 +28,26 @@ use std::sync::Arc;
 
 use crate::http::query::AssetEntry;
 use crate::stac::resolve_stac_assets_poly;
+
+pub(in crate::http) fn bind_stac_band_names(
+    pq: &mut ParsedQuery,
+    item: &StacItem,
+) -> Result<(), TilerError> {
+    for entry in &mut pq.asset_entries {
+        let Some(names) = entry.band_names.take() else {
+            continue;
+        };
+        let meta = item.assets.get(&entry.name).ok_or_else(|| {
+            TilerError::NotFound(format!("STAC asset '{}' not found", entry.name))
+        })?;
+        let bands =
+            cogzilla_tiler::stac::item::resolve_band_names(&entry.name, &meta.band_names, &names)?;
+        entry.bands = Some(bands.clone());
+        pq.asset_bidx.retain(|(name, _)| name != &entry.name);
+        pq.asset_bidx.push((entry.name.clone(), bands));
+    }
+    Ok(())
+}
 
 fn stac_slots<'a>(
     pq: &'a ParsedQuery,
@@ -224,6 +244,12 @@ pub(super) async fn render_stac_with_plan(
     geobox: &GeoBox,
     plan: &RenderPlan,
 ) -> Result<Bytes, TilerError> {
+    // Resolved multi-asset requests omit the slot map when every slot selects
+    // band 1. StacReader interprets an absent map as all bands of each asset.
+    let slot_bands = slot_bands.or_else(|| {
+        (assets.len() > 1 && assets.iter().any(|asset| asset.band_count() > 1))
+            .then(|| vec![1; assets.len()])
+    });
     let reader = stac_reader_from_assets(engine, item, names, assets, slot_bands, None);
     let out = reader.render(geobox, plan).await?;
     debug_assert_ne!(out.path, RenderPath::Generic);
@@ -237,10 +263,12 @@ pub(super) fn primary_query_dims_with_ortho(
 ) -> (u32, u32) {
     match asset {
         StacRasterAsset::Cog(cog) => resolve_bbox_query_dims_with_ortho(engine, cog, query),
-        StacRasterAsset::Zarr(_) => {
-            let (dw, dh) = aspect_preserving_dims(query.dst_bbox, query.max_dim);
-            resolve_query_dims(dw, dh, query.q_w, query.q_h)
-        }
+        StacRasterAsset::Zarr(_) => cogzilla_tiler::plan::dims::bbox_aspect_dims(
+            query.dst_bbox,
+            query.max_dim,
+            query.q_w,
+            query.q_h,
+        ),
     }
 }
 

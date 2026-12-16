@@ -591,3 +591,95 @@ async fn zarr_points_and_profile_helpers_sample_memory_store_end_to_end() {
     assert_eq!(res_geo["values"].as_array().map(Vec::len), Some(4));
     assert_eq!(res_geo["values"][0][0].as_f64(), Some(1.0));
 }
+
+async fn post_samples(
+    engine: &Arc<TileEngine>,
+    uri: &str,
+    body: &'static str,
+) -> serde_json::Value {
+    use crate::http::test_support::send_req;
+    let (status, _, bytes) = send_req(
+        engine,
+        hyper::Method::POST,
+        uri,
+        &[("content-type", "application/json")],
+        body,
+    )
+    .await;
+    assert_eq!(status, hyper::StatusCode::OK, "{uri} {bytes:?}");
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn analytics_exact_integer_nodata_3142() {
+    use serde_json::json;
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let even = 1_u64 << 53;
+    for format in [1, 2] {
+        let pixels = [even, even + 1]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect::<Vec<_>>();
+        let tif = TempTestFile::write_bytes(
+            "wide",
+            "tif",
+            &cogzilla_tiff::fixture::GeoTiffBuilder::new(2, 1)
+                .build_raw_ifd(1, 64, format, &pixels),
+        );
+        let item = TempFile::new_json(&json!({
+            "type":"Feature","stac_version":"1.0.0","id":"wide","geometry":null,
+            "bbox":[0,0,2,1],"properties":{"datetime":"2024-01-01T00:00:00Z"},"links":[],
+            "assets":{"red":{"href":tif.url(),"type":"image/tiff","roles":["data"]}}
+        }));
+        let mosaic = TempFile::new_json(&json!({
+            "mosaicjson":"0.0.3","version":"1.0.0","minzoom":0,"maxzoom":4,
+            "quadkey_zoom":0,"bounds":[0,0,2,1],"tiles":{"":[tif.url()]}
+        }));
+        for (prefix, query) in [
+            ("cog", tif.url()),
+            ("stac", format!("{}&assets=red", item.url())),
+            ("mosaicjson", mosaic.url()),
+        ] {
+            for (route, body) in [
+                ("points", r#"{"coordinates":[[0.5,0.5],[1.5,0.5]]}"#),
+                (
+                    "profile",
+                    r#"{"type":"LineString","coordinates":[[0.5,0.5],[1.5,0.5]]}"#,
+                ),
+            ] {
+                let cases = if prefix == "cog" {
+                    [
+                        (even + 1, json!([[even], [null]])),
+                        (even, json!([[null], [even + 1]])),
+                    ]
+                } else {
+                    [
+                        (even + 1, json!([[even as f64], [null]])),
+                        (even, json!([[null], [even as f64]])),
+                    ]
+                };
+                for (nd, expected) in cases {
+                    let uri = format!(
+                        "/{prefix}/{route}?url={query}&nodata={nd}&samples=2&resampling=nearest"
+                    );
+                    let result = post_samples(&engine, &uri, body).await;
+                    assert_eq!(result["values"], expected, "{uri} format={format} {result}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn mosaic_empty_bidx_3142() {
+    use serde_json::json;
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let mosaic = TempFile::new_json(&json!({
+        "mosaicjson":"0.0.3","version":"1.0.0","minzoom":1,"maxzoom":4,
+        "quadkey_zoom":1,"bounds":[0,0,2,1],"tiles":{"1":["missing.tif"]}
+    }));
+    let uri = format!("/mosaicjson/points?url={}&bidx=2&bidx=1", mosaic.url());
+    let result = post_samples(&engine, &uri, r#"{"coordinates":[[-10,-10]]}"#).await;
+    assert_eq!(result["band_names"], json!(["b2", "b1"]));
+    assert_eq!(result["values"], json!([[null, null]]));
+}

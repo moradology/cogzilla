@@ -240,6 +240,83 @@ pub(super) fn default_sparse_fill(index: &CogIndex) -> Option<f64> {
 }
 
 impl OpenedCog {
+    /// Create a distinct decode view with replacement nodata, or return None for no change.
+    /// Supply integer tokens directly when the sentinel cannot round-trip through f64.
+    pub fn nodata_view(
+        &self,
+        nd: f64,
+        exact_i64: Option<i64>,
+        exact_u64: Option<u64>,
+    ) -> Option<Self> {
+        // NaN is no data whatever the file says, so a NaN override over no nodata is no change.
+        // The file's value is compared at full f64/64-bit integer precision so large integer
+        // nodata overrides (> 2^24 and > 2^53) are never rounded.
+        let nd_i64 = exact_i64.or_else(|| cogzilla_raster::exact_i64_from_f64(nd));
+        let nd_u64 = exact_u64.or_else(|| cogzilla_raster::exact_u64_from_f64(nd));
+        let same = match self.index.nodata_f64.or(self.index.nodata.map(f64::from)) {
+            Some(own) => {
+                (own == nd || (own.is_nan() && nd.is_nan()))
+                    && self.index.nodata_i64 == nd_i64
+                    && self.index.nodata_u64 == nd_u64
+            }
+            None => nd.is_nan(),
+        };
+        if same {
+            return None;
+        }
+        // GDAL fills an unwritten tile with the file's nodata (0 with none); under the override
+        // that is data unless it is NaN or the override itself. A mask or alpha band still
+        // leaves such tiles transparent, so they are left as no data there.
+        let fill = self
+            .index
+            .nodata_f64
+            .or(self.index.nodata.map(f64::from))
+            .unwrap_or(0.0);
+        let masked = self.index.ifds.iter().any(|ifd| {
+            ifd.mask_ifd.is_some()
+                || cogzilla_codec::alpha_channel_index(
+                    ifd.samples_per_pixel as usize,
+                    &ifd.extra_samples,
+                )
+                .is_some()
+        });
+        let fill_i64 = self.index.nodata_i64.or_else(|| {
+            (self.index.nodata_f64.is_none() && self.index.nodata.is_none()).then_some(0)
+        });
+        let fill_u64 = self.index.nodata_u64.or_else(|| {
+            (self.index.nodata_f64.is_none() && self.index.nodata.is_none()).then_some(0)
+        });
+        let fill_matches_override = (fill == nd || (fill.is_nan() && nd.is_nan()))
+            && fill_i64 == nd_i64
+            && fill_u64 == nd_u64;
+        let sparse_fill = (!fill.is_nan() && !fill_matches_override && !masked).then_some(fill);
+        let mut index = (*self.index).clone();
+        index.nodata = Some(nd as f32);
+        index.nodata_f64 = Some(nd);
+        index.nodata_i64 = nd_i64;
+        index.nodata_u64 = nd_u64;
+        Some(Self {
+            id: next_dataset_id(),
+            source_id: self.source_id,
+            sparse_fill,
+            uri: self.uri.clone(),
+            index: Arc::new(index),
+            validator: self.validator.clone(),
+            wgs84_bounds: self
+                .wgs84_bounds
+                .get()
+                .copied()
+                .map(std::sync::OnceLock::from)
+                .unwrap_or_default(),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            physical_indices: self.physical_indices.clone(),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            source: self.source.clone(),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            freshness: self.freshness.as_ref().map(SourceFreshness::snapshot),
+        })
+    }
+
     /// Construct a store-agnostic [`OpenedCog`] from an already-parsed [`CogIndex`].
     pub fn from_index(id: u64, uri: impl Into<String>, index: CogIndex) -> Self {
         let sparse_fill = default_sparse_fill(&index);

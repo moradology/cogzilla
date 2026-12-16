@@ -42,9 +42,9 @@ use super::stats::stats_options;
 use super::tile::checked_tile_side;
 use super::validation::{
     MosaicQuery, check_coord_crs, check_temporal_mosaic_query, format_error, in_degrees,
-    parse_feature_body, parse_feature_path, parse_limits, parse_lookup, part_grid,
-    part_size_from_query, path_size, point_coords, point_query_error, render_query_error,
-    resolve_coord_crs, resolve_dst_crs, resolve_pg_part_bboxes, tile_bounds_error, tile_grid,
+    parse_feature_body, parse_feature_path, parse_limits, part_grid, part_size_from_query,
+    path_size, point_coords, point_query_error, render_query_error, resolve_coord_crs,
+    resolve_dst_crs, resolve_pg_part_bboxes, tile_bounds_error, tile_grid,
 };
 use super::{
     Ctx, MAX_SCENES_PER_POINT, MAX_SCENES_PER_TILE, bbox_polygon, db_error, detail, engine_error,
@@ -216,8 +216,13 @@ async fn composite_pg_windows_raster(
     let per_win_cap = per_window_scene_cap(MAX_SCENES_PER_TILE, rw.plans.len());
     let windows =
         build_window_scenes(&rw.plans, per_win_items, &rw.asset_names, per_win_cap, true)?;
+    let assets = rw.query.resolved_assets(
+        per_win_items
+            .iter()
+            .flat_map(|items| items.iter().take(per_win_cap)),
+    )?;
     let params = TemporalRasterParams {
-        assets: &rw.query.assets,
+        assets: &assets,
         asset_names: &rw.asset_names,
         bidx: &pq.bidx,
         expr_raw: &rw.expr_raw,
@@ -323,15 +328,23 @@ async fn handle_temporal_point(
         &json!({ "type": "Point", "coordinates": [lon, lat] }),
         limits,
         None,
-        parse_lookup(pairs)?,
+        rw.query.lookup,
     )
     .await?;
     let windows = build_window_scenes(&rw.plans, &per_win, &rw.asset_names, per_win_cap, false)
         .map_err(|e| engine_error(&e))?;
+    let assets = rw
+        .query
+        .resolved_assets(
+            per_win
+                .iter()
+                .flat_map(|items| items.iter().take(per_win_cap)),
+        )
+        .map_err(|e| engine_error(&e))?;
     let (values, band_names, band_descriptions, used) = composite_windows_point(
         &ctx.engine.tiler,
         &windows,
-        &rw.query.assets,
+        &assets,
         &rw.asset_names,
         rw.query.asset_as_band,
         &rw.expr_raw,

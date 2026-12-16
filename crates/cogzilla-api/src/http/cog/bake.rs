@@ -112,6 +112,8 @@ pub async fn bake_cog_pmtiles(
         min_zoom: req.min_zoom,
         max_zoom: req.max_zoom,
         format,
+        return_mask: pq.return_mask,
+        force_colour: pq.colormap_2d.is_some(),
         concurrency: req.concurrency,
         metadata,
     };
@@ -171,13 +173,27 @@ async fn render_rgba_tile(
         resample: treq.resample,
         unscale: pq.unscale,
         nodata_override: effective_nodata_override(cogs, pq.nodata),
-        return_mask: true,
+        return_mask: pq.return_mask,
         buffer_px: 0,
         custom_colormap: resolve_custom_lut(&pq, &cogs[0], &treq.style)?,
         custom_algorithm: pq.custom_algorithm_invocation(),
         color_formula: pq.parse_color_formula()?,
         ortho,
     };
+    if let Some(colormap) = pq.colormap_2d {
+        let side = treq.tile_size as usize;
+        return super::render_bivariate_rgba(
+            engine,
+            cogs,
+            &geobox,
+            side * side,
+            plan,
+            &pq,
+            colormap,
+        )
+        .await
+        .map(Some);
+    }
     Ok(Some(
         render_cogs_with_plan(engine, cogs, &geobox, &plan)
             .await?

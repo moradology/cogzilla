@@ -331,9 +331,17 @@ fn zarr_wide_f64_dtype_and_encode_zarr_f64_plane_handle_wide_cf_unscale_and_form
             None
         );
     }
+    let math = ZarrRenderSpec {
+        expr: Some(ZarrRenderSpec::compile_single_band_expr("b1 + 1.0").unwrap()),
+        ..ZarrRenderSpec::default()
+    };
+    assert_eq!(
+        zarr_wide_f64_dtype(&i32_meta, &default_opts, &math, &single),
+        Some(SampleType::Float64)
+    );
     for spec in [
         ZarrRenderSpec {
-            expr: Some(ZarrRenderSpec::compile_single_band_expr("b1 + 1.0").unwrap()),
+            expr: Some(ZarrRenderSpec::compile_single_band_expr("focal_mean(b1, 1)").unwrap()),
             ..ZarrRenderSpec::default()
         },
         ZarrRenderSpec {
@@ -1124,4 +1132,43 @@ fn zarr_geographic_dem_slope_scales_degrees_to_meters_at_60n_and_preserves_3857_
         (s_3857 - expected_slope).abs() < 0.25,
         "Zarr EPSG:3857 projection-meter parity slope at 60N: expected ~{expected_slope:.3}°, got {s_3857:.4}°"
     );
+}
+
+#[test]
+fn integer_npy_rounds_and_saturates_without_changing_missing_pixels() {
+    macro_rules! check {
+        ($kind:ident, $ty:ty, $negative:expr) => {{
+            let npy = encode_zarr_f64_plane(&ZarrF64EncodeParams {
+                vals: &[-1.5, 1.5, -1e30, 1e30, f64::NAN],
+                out_w: 5,
+                out_h: 1,
+                dst_bounds: [0., 0., 5., 1.],
+                dst_epsg: 4326,
+                out_dtype: SampleType::$kind,
+                nodata: Some(7.),
+                return_mask: true,
+                tiff_options: GeoTiffWriteOptions::default(),
+                fmt: OutputFormat::Npy,
+            });
+            let (_, body) = parse_npy(&npy);
+            let lo = <$ty>::MIN;
+            let hi = <$ty>::MAX;
+            let expected = [$negative, 2, lo, hi, 7, hi, hi, hi, hi, lo];
+            assert_eq!(
+                body,
+                expected
+                    .into_iter()
+                    .flat_map(<$ty>::to_le_bytes)
+                    .collect::<Vec<_>>()
+            );
+        }};
+    }
+    check!(Int8, i8, -2);
+    check!(Uint8, u8, 0);
+    check!(Int16, i16, -2);
+    check!(Uint16, u16, 0);
+    check!(Int32, i32, -2);
+    check!(Uint32, u32, 0);
+    check!(Int64, i64, -2);
+    check!(Uint64, u64, 0);
 }

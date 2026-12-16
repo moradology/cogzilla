@@ -22,6 +22,7 @@ pub(super) async fn handle_point(
     stac_prefix: &str,
     pq: &ParsedQuery,
     coord: &str,
+    point_inputs: &[Option<Vec<u16>>],
 ) -> Result<(Bytes, &'static str), TilerError> {
     let ortho = pq.ortho_options();
     let Some((x, y)) = parse_point_coord(coord) else {
@@ -107,15 +108,30 @@ pub(super) async fn handle_point(
                 .point_per_asset(lon, lat, &opts)
                 .await?
                 .into_iter()
-                .map(|pt| {
-                    Some(crate::http::request_helpers::point_result_json(
+                .enumerate()
+                .map(|(slot, pt)| {
+                    let mut values = pt.json_values();
+                    if let Some(Some(indexes)) = point_inputs.get(slot) {
+                        values = indexes
+                            .iter()
+                            .map(|&b| {
+                                values.get(usize::from(b) - 1).cloned().ok_or_else(|| {
+                                    TilerError::BadRequest(format!(
+                                        "band {b} out of range for asset '{}'",
+                                        names[slot]
+                                    ))
+                                })
+                            })
+                            .collect::<Result<_, _>>()?;
+                    }
+                    Ok(Some(crate::http::request_helpers::point_result_json(
                         [x, y],
-                        &pt.values,
+                        values,
                         &pt.band_names,
                         &pt.band_names,
-                    ))
+                    )))
                 })
-                .collect();
+                .collect::<Result<_, TilerError>>()?;
             let entry_opts = stac_entry_options(pq, &names);
             let pt_json = assemble_single_epoch_stac_point(
                 names,

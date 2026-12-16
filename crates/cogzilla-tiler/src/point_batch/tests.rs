@@ -137,3 +137,183 @@ fn zarr_point_projection_rejects_out_of_bounds_axes() {
         Err(ZarrError::InvalidSelection { .. })
     ));
 }
+
+#[tokio::test]
+async fn replacement_nodata_3142() {
+    use crate::analytics::sample_cog_matrix;
+    use crate::ortho::OrthoOptions;
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
+    use serde_json::json;
+    let store = cogzilla_io::MemoryByteStore::new();
+    store.insert(
+        "mem://plain",
+        GeoTiffBuilder::new(3, 1)
+            .nodata(Some(99.))
+            .build_raw_ifd(1, 8, 1, &[99, 42, 17]),
+    );
+    store.insert(
+        "mem://alpha",
+        GeoTiffBuilder::new(3, 1)
+            .nodata(Some(99.))
+            .extra_samples(&[2])
+            .build_raw_ifd(2, 8, 1, &[99, 255, 42, 255, 17, 0]),
+    );
+    use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
+    store.insert(
+        "mem://mask",
+        write_geotiff_typed_f64(
+            &[99., 42., f64::NAN],
+            1,
+            crate::SampleType::Int32,
+            GeoTiffGridSpec::uncompressed(3, 1, [0., 0., 3., 1.], 4326, true),
+        ),
+    );
+    let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
+    let pts = [(0.5, 0.5), (1.5, 0.5), (2.5, 0.5)];
+    for (uri, last) in [
+        ("mem://plain", json!(17.)),
+        ("mem://alpha", json!(null)),
+        ("mem://mask", json!(null)),
+    ] {
+        let cog = ctx.open_cog(uri).await.unwrap();
+        let cog = if uri == "mem://mask" {
+            assert!(cog.index.full_res().mask_ifd.is_some());
+            ctx.with_nodata(&cog, Some(99.))
+        } else {
+            cog
+        };
+        for (nd, expected) in [
+            (None, json!([[null], [42.], [last]])),
+            (Some(42.), json!([[99.], [null], [last]])),
+            (Some(f64::NAN), json!([[99.], [42.], [last]])),
+        ] {
+            let m = sample_cog_matrix(
+                &ctx,
+                vec![cog.clone()],
+                &pts,
+                &[],
+                None,
+                ResampleMode::Nearest,
+                false,
+                nd,
+                0,
+                &OrthoOptions::default(),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(json!(m.values_as_json_rows()), expected, "{uri} {nd:?}");
+            #[cfg(feature = "stac")]
+            {
+                use crate::analytics::{StacSampleOpts, sample_stac_matrix};
+                let opts = StacSampleOpts {
+                    stac_prefix: "stac",
+                    entry_opts: vec![(None, None)],
+                    expr_raw: None,
+                    bidx: &[],
+                    asset_as_band: false,
+                    unscale: false,
+                    nodata: nd,
+                    max_batch_blocks: 0,
+                    ortho: OrthoOptions::default(),
+                };
+                let m = sample_stac_matrix(
+                    &ctx,
+                    opts,
+                    vec!["red".into()],
+                    vec![cog.clone()],
+                    None,
+                    &pts,
+                    ResampleMode::Nearest,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    json!(m.values_as_json_rows()),
+                    expected,
+                    "stac {uri} {nd:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn exact_nodata_view_3142() {
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
+    let even = 1_u64 << 53;
+    let odd = even + 1;
+    let bytes = [even, odd]
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect::<Vec<_>>();
+    for format in [1, 2] {
+        let store = cogzilla_io::MemoryByteStore::new();
+        store.insert(
+            "mem://wide",
+            GeoTiffBuilder::new(2, 1).build_raw_ifd(1, 64, format, &bytes),
+        );
+        let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+        let base = ctx.open_cog("mem://wide").await.unwrap();
+        let view = base
+            .nodata_view(odd as f64, Some(odd as i64), Some(odd))
+            .unwrap();
+        for (nd, missing) in [(None, 1), (Some(even as f64), 0)] {
+            let matrix = sample_cog_points_at_ifd(
+                &ctx,
+                &view,
+                0,
+                &[(0.5, 0.5), (1.5, 0.5)],
+                None,
+                ResampleMode::Nearest,
+                false,
+                nd,
+                0,
+            )
+            .await
+            .unwrap();
+            assert!(matrix.rows[missing][0].is_nan());
+            assert_eq!(matrix.rows[1 - missing][0], even as f64);
+        }
+    }
+}
+
+#[tokio::test]
+async fn raw_point_integers_3179() {
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
+    for (format, bits, expected) in [
+        (
+            2,
+            9007199254740993_u64,
+            serde_json::json!(9007199254740993_i64),
+        ),
+        (
+            2,
+            (-9007199254740993_i64) as u64,
+            serde_json::json!(-9007199254740993_i64),
+        ),
+        (
+            1,
+            2758533039058025084,
+            serde_json::json!(2758533039058025084_u64),
+        ),
+        (1, u64::MAX, serde_json::json!(u64::MAX)),
+    ] {
+        let store = cogzilla_io::MemoryByteStore::new();
+        store.insert(
+            "mem://wide",
+            GeoTiffBuilder::new(2, 1).build_raw_ifd(1, 64, format, &bits.to_le_bytes().repeat(2)),
+        );
+        let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+        let cog = ctx.open_cog("mem://wide").await.unwrap();
+        let point =
+            sample_single_cog_point(&ctx, &cog, (0.5, 0.5), false, None, &Default::default())
+                .await
+                .unwrap();
+        assert_eq!(point.values, [expected.as_f64()]);
+        let doc = serde_json::to_value(&point).unwrap();
+        assert_eq!(doc["values"][0], expected);
+        assert!(doc.get("exact_values").is_none());
+    }
+}

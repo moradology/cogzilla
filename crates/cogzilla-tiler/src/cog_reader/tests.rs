@@ -276,6 +276,7 @@ async fn auto_format_zero_decode_jpeg_passthrough_matches_explicit_jpeg_and_guar
     let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
     let geobox = GeoBox::from_tms_tile(tms, tile.z, tile.x, tile.y, Some(tile_size)).unwrap();
     let identity_rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0, 0.0, 0.0],
         rescale_max: [255.0, 255.0, 255.0],
@@ -373,6 +374,7 @@ async fn auto_format_zero_decode_jpeg_passthrough_matches_explicit_jpeg_and_guar
     );
     let mut rescaled_plan = auto_plan;
     rescaled_plan.style = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [10.0, 10.0, 10.0],
         rescale_max: [240.0, 240.0, 240.0],
@@ -793,6 +795,98 @@ async fn cog_reader_point_in_bounds_out_of_bounds_and_nodata() {
         matches!(bad_lon, Err(TilerError::NotFound(_))),
         "got {bad_lon:?}"
     );
+}
+
+#[tokio::test]
+async fn wide_nodata_is_exact_in_single_and_multi_cog_metadata() {
+    let store = MemoryByteStore::new();
+    let nd = 16_777_217.0;
+    store.insert(
+        "mem://wide.tif",
+        GeoTiffBuilder::new(2, 1).nodata(Some(nd)).build_typed_f64(
+            SampleType::Uint32,
+            1,
+            &[nd - 1.0, nd],
+        ),
+    );
+    let ctx = Arc::new(TilerContext::new(store, 1 << 20));
+    let reader = CogReader::open(ctx.clone(), "mem://wide.tif")
+        .await
+        .unwrap();
+    let multi = crate::MultiCogReader::new(ctx, vec![reader.cog.clone()]);
+    let grid = GeoBox::from_bbox([0., 0., 2., 1.], CrsModel::WGS84, 2, 1).unwrap();
+    for nodata_override in [Some(nd - 1.0), None] {
+        let opts = ReadOpts {
+            nodata_override,
+            resample: ResampleMode::Nearest,
+            ..Default::default()
+        };
+        let single = reader.read(&grid, &opts).await.unwrap();
+        let stack = multi.read(&grid, &opts).await.unwrap();
+        for buf in [single, stack] {
+            assert_eq!(buf.band_meta()[0].nodata, nodata_override.or(Some(nd)));
+            let expected = if nodata_override.is_some() {
+                [0, 255]
+            } else {
+                [255, 0]
+            };
+            assert_eq!(buf.mask().to_alpha_vec(2), expected);
+        }
+    }
+    assert_eq!(reader.try_info().unwrap().nodata, Some(nd));
+    assert_eq!(multi.try_info().unwrap().nodata, Some(nd));
+}
+
+#[tokio::test]
+async fn nearest_preview_ceil_preserves_both_rows() {
+    let store = MemoryByteStore::new();
+    store.insert(
+        "mem://preview.tif",
+        GeoTiffBuilder::new(3, 2).build_typed_f64(SampleType::Uint8, 1, &[0., 1., 2., 3., 4., 5.]),
+    );
+    let ctx = Arc::new(TilerContext::new(store, 1 << 20));
+    let reader = CogReader::open(ctx, "mem://preview.tif").await.unwrap();
+    let mut info = reader.try_info().unwrap();
+    let preview = crate::plan::Target::preview(2);
+    let grid = preview.geobox(|| Ok(info.clone())).unwrap();
+    assert_eq!((grid.width, grid.height), (2, 2));
+    assert_eq!(grid.bounds(), info.bounds_wgs84);
+    info.native_affine = None;
+    assert_eq!(preview.geobox(|| Ok(info)).unwrap(), grid);
+    let opts = ReadOpts {
+        resample: ResampleMode::Nearest,
+        ..Default::default()
+    };
+    let buf = reader.read(&grid, &opts).await.unwrap();
+    assert_eq!(buf.band_f32_slice(0).unwrap(), [0., 2., 3., 5.]);
+}
+
+#[tokio::test]
+async fn read_band_meta_tracks_effective_nodata_without_mutating_source() {
+    let store = MemoryByteStore::new();
+    store.insert(
+        "mem://bands.tif",
+        make_2band_wgs84_cog_bytes(2, 1, Some("-9999")),
+    );
+    let ctx = Arc::new(TilerContext::new(store, 1 << 20));
+    let reader = CogReader::open(ctx, "mem://bands.tif").await.unwrap();
+    let grid = GeoBox::from_bbox([0., 0., 2., 1.], CrsModel::WGS84, 2, 1).unwrap();
+    for nodata_override in [Some(1.), Some(16_777_217.), None] {
+        let opts = ReadOpts {
+            nodata_override,
+            resample: ResampleMode::Nearest,
+            ..Default::default()
+        };
+        let buf = reader.read(&grid, &opts).await.unwrap();
+        assert_eq!(buf.band_meta().len(), 2);
+        for meta in buf.band_meta() {
+            assert_eq!(meta.nodata, nodata_override.or(Some(-9999.)));
+        }
+        let first = buf.band_f32_slice(0).unwrap();
+        assert_eq!(first[0].is_nan(), nodata_override.is_none());
+        assert_eq!(first[1].is_nan(), nodata_override == Some(1.));
+    }
+    assert_eq!(reader.info().nodata, Some(-9999.));
 }
 
 #[tokio::test]
@@ -1438,6 +1532,7 @@ async fn direct_to_slab_cog_reader_and_multi_cog_reader_bit_exact_parity() {
         let cog_nd = ctx.with_nodata(&rgb_reader.cog, nodata_override);
         let eff_nd = normalize_nodata_override(&cog_nd, nodata_override);
         let style = RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1, 2, 3],
             rescale_min: [0.0; 3],
             rescale_max: [1.0; 3],
@@ -1706,6 +1801,7 @@ async fn bench_issue_2720_direct_slab_and_stats() {
         ..ReadOpts::default()
     };
     let style_rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [1.0; 3],

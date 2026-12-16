@@ -424,11 +424,10 @@ impl ArrayMeta {
                                     };
                                     keys.iter().find_map(|key| {
                                         let dtype = codec.configuration.get(key)?.as_str()?;
-                                        match dtype.as_bytes().first() {
-                                            Some(b'<') => Some(Endianness::Little),
-                                            Some(b'>') => Some(Endianness::Big),
-                                            _ => None,
-                                        }
+                                        let (_, endian) = crate::parse_codec_dtype(dtype).ok()?;
+                                        Some(
+                                            endian.unwrap_or_else(crate::scientific::native_endian),
+                                        )
                                     })
                                 });
                             let configuration = match wire_end_override {

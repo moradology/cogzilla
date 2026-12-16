@@ -2264,6 +2264,15 @@ where
                 })
             };
 
+        let siblings_agree =
+            |shard_key: &str, hits: &[WarmShardedHit<T>], observed: Option<&Option<String>>| {
+                hits.first().is_none_or(|first| {
+                    observed.is_none_or(|rev| *rev == first.validator)
+                        && hits[1..].iter().all(|h| h.validator == first.validator)
+                        && (scfg.index_location != crate::sharding::IndexLocation::Start
+                            || store.shard_prefix_matches(shard_key, first.validator.as_deref()))
+                })
+            };
         let mut warm_by_shard: FxHashMap<String, Vec<WarmShardedHit<T>>> = FxHashMap::default();
         let mut revisions: FxHashMap<String, Option<String>> = FxHashMap::default();
 
@@ -2335,12 +2344,7 @@ where
 
             // Warm siblings from the same shard that disagree on revision must be refetched together.
             warm_by_shard.retain(|shard_key, hits| {
-                let consistent = hits.first().is_none_or(|first| {
-                    revisions
-                        .get(shard_key)
-                        .is_none_or(|rev| *rev == first.validator)
-                        && hits[1..].iter().all(|h| h.validator == first.validator)
-                });
+                let consistent = siblings_agree(shard_key, hits, revisions.get(shard_key));
                 if !consistent {
                     misses.extend(hits.drain(..).map(|h| (h.job, None)));
                 }
@@ -2497,12 +2501,7 @@ where
                     }
                 }
                 warm_by_shard.retain(|shard_key, hits| {
-                    let consistent = hits.first().is_none_or(|first| {
-                        revisions
-                            .get(shard_key)
-                            .is_none_or(|rev| *rev == first.validator)
-                            && hits[1..].iter().all(|h| h.validator == first.validator)
-                    });
+                    let consistent = siblings_agree(shard_key, hits, revisions.get(shard_key));
                     if !consistent {
                         refetch_all.extend(hits.drain(..).map(|h| h.job));
                     }

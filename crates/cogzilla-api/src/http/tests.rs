@@ -148,6 +148,7 @@ fn a_pixel_selection_is_painted_by_rio_tilers_rules() {
         [255, 255, 255, 255]
     );
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
@@ -251,6 +252,7 @@ fn a_pixel_selection_keeps_the_colour_maps_a_raster_or_a_request_brings() {
     assert!((126..=128).contains(&rgba[4]), "{}", rgba[4]);
 
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
@@ -274,7 +276,11 @@ fn an_array_asked_with_a_rescale_is_the_pictures_bytes() {
         )
     };
     let body = |npy: &[u8]| npy[10 + usize::from(u16::from_le_bytes([npy[8], npy[9]]))..].to_vec();
-    let shown = |q: &str, npy: &[u8]| shown_array(&parse_query(Some(q)), None, npy).unwrap();
+    let shown = |q: &str, npy: &[u8]| {
+        shown_array(&parse_query(Some(q)), None, npy)
+            .unwrap()
+            .unwrap()
+    };
 
     let grey = shown("rescale=0,100", &f32_npy(&[50.0, f32::NAN], true));
     let hdr = std::str::from_utf8(&grey[10..80]).unwrap();
@@ -321,7 +327,11 @@ fn an_array_asked_with_a_rescale_is_the_pictures_bytes() {
         array_asked(&pq_ae, Some(&"tile.npy")),
         Some(ArrayAsked::Shown(_))
     ));
-    assert!(shown_array(&parse_query(Some("rescale=0,100")), None, b"not an array").is_none());
+    assert!(
+        shown_array(&parse_query(Some("rescale=0,100")), None, b"not an array")
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -352,6 +362,7 @@ fn a_pixel_selection_keeps_a_range_given_upside_down() {
         ColormapName::Viridis.lut().rgb()[255]
     );
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0, 100.0, 0.0],
         rescale_max: [100.0, 0.0, 100.0],
@@ -408,6 +419,7 @@ fn a_pixel_selection_paints_whatever_bands_the_request_leaves() {
         ColormapName::Viridis.lut().rgb()[64]
     );
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [4000.0; 3],
@@ -464,6 +476,7 @@ fn a_pixel_selection_takes_a_colour_formula_before_the_colour_map() {
     );
 
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
@@ -543,6 +556,7 @@ fn unrescaled_uint16_png_emits_16_bit_png_and_clamps_overshoot() {
     );
     let s1 = single((0.0, 65535.0), ColormapName::Grayscale);
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [65535.0; 3],
@@ -709,6 +723,7 @@ fn mean_and_median_are_cast_back_only_for_a_raster_s_own_whole_numbers() {
     use cogzilla_tiler::SampleType as T;
     let s = single((0.0, 255.0), ColormapName::Grayscale);
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
@@ -4976,5 +4991,229 @@ async fn native_statistics_retains_samples_beyond_image_ceiling() {
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["b1"]["count"].as_f64(), Some(count), "{uri}");
+    }
+}
+
+fn multi_url_fixture() -> (tempfile::TempDir, Arc<TileEngine>, [String; 3]) {
+    let dir = tempfile::tempdir().unwrap();
+    let make = |name: &str, x: f64, value: f32| {
+        let path = dir.path().join(name);
+        std::fs::write(
+            &path,
+            cogzilla_tiff::geotiff::encode_geotiff_f32(
+                16,
+                16,
+                &value.to_le_bytes().repeat(256),
+                [x, 0., x + 1., 1.],
+                4326,
+                false,
+            ),
+        )
+        .unwrap();
+        path.display().to_string()
+    };
+    let a = make("a.tif", 0., 10.);
+    let b = make("b.tif", 0., 20.);
+    let c = make("c.tif", 5., 30.);
+    let engine = Arc::new(TileEngine::with_store_and_tile_cache(
+        Arc::new(cogzilla_tiler::CogStore::new(16 * 1024 * 1024)),
+        4 * 1024 * 1024,
+    ));
+    (dir, engine, [a, b, c])
+}
+
+fn unit_square_feature() -> serde_json::Value {
+    serde_json::json!({
+        "type":"Feature","properties":{},
+        "geometry":{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,1],[0,0]]]}
+    })
+}
+
+#[tokio::test]
+async fn multi_url_bbox_issue_3155() {
+    let (_dir, engine, [a, _, c]) = multi_url_fixture();
+    let uri = format!("/cog/bbox/0.1,0.1,0.9,0.9/8x8.npy?url={a}&url={c}");
+    for (suffix, planes) in [("", 3), ("&return_mask=false", 2), ("&return_mask=true", 3)] {
+        let (st, _, body) = get_req(&engine, &format!("{uri}{suffix}")).await;
+        assert_eq!(st, StatusCode::OK, "{body:?}");
+        let pixels = read_npy_f32(&body);
+        assert_eq!(pixels.len(), planes * 64);
+        assert!(pixels[..64].iter().all(|v| (v - 10.).abs() < 1e-5));
+        assert!(pixels[64..128].iter().all(|p| p.is_nan()), "{pixels:?}");
+        if planes == 3 {
+            assert_eq!(&pixels[128..], &[f32::MAX; 64]);
+        }
+    }
+    assert_eq!(
+        get_req(
+            &engine,
+            &format!("/cog/bbox/2,0,3,1/8x8.npy?url={a}&url={c}")
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn multi_url_related_routes_issue_3155() {
+    let (_dir, engine, [a, _, c]) = multi_url_fixture();
+    for (method, path, body) in [
+        (Method::GET, "preview/8x8.npy", Bytes::new()),
+        (
+            Method::GET,
+            "map?bbox=0.1,0.1,0.9,0.9&width=8&height=8&format=npy",
+            Bytes::new(),
+        ),
+        (
+            Method::POST,
+            "feature/8x8.npy",
+            Bytes::from(unit_square_feature().to_string()),
+        ),
+    ] {
+        let sep = if path.contains('?') { '&' } else { '?' };
+        let uri = format!("/cog/{path}{sep}url={a}&url={c}&return_mask=false");
+        let (st, _, data) = send_req(&engine, method, &uri, &[], body).await;
+        assert_eq!(st, StatusCode::OK, "{uri} {data:?}");
+        let pixels = read_npy_f32(&data);
+        assert_eq!(pixels.len(), 128, "{uri}");
+        assert!(pixels[..64].iter().all(|v| (v - 10.).abs() < 1e-5), "{uri}");
+        assert!(pixels[64..].iter().all(|v| v.is_nan()), "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn multi_url_statistics_issue_3155() {
+    let (_dir, engine, [a, b, _]) = multi_url_fixture();
+    let feature = unit_square_feature();
+    let collection = serde_json::json!({"type":"FeatureCollection","features":[feature]});
+    for (method, payload, pointer) in [
+        (Method::GET, String::new(), ""),
+        (Method::POST, feature.to_string(), "/properties/statistics"),
+        (
+            Method::POST,
+            collection.to_string(),
+            "/features/0/properties/statistics",
+        ),
+    ] {
+        for (query, key, mean) in [
+            ("", "b2", 20.),
+            ("&bidx=2", "b2", 20.),
+            ("&expression=b1%2Bb2", "b1", 30.),
+            ("&bidx=2&dst_crs=EPSG:3857", "b2", 20.),
+            ("&algorithm=max", "b1", 20.),
+        ] {
+            let uri = format!("/cog/statistics?url={a}&url={b}{query}");
+            let (st, _, body) = send_req(
+                &engine,
+                method.clone(),
+                &uri,
+                &[],
+                Bytes::from(payload.clone()),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{uri} {body:?}");
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let stats = json.pointer(pointer).unwrap_or_else(|| panic!("{json}"));
+            assert_eq!(stats[key]["mean"].as_f64(), Some(mean), "{uri} {json}");
+            if query.is_empty() {
+                assert_eq!(stats["b1"]["mean"].as_f64(), Some(10.));
+                assert_eq!(stats["b1"]["description"], "b1", "{uri}");
+                assert_eq!(stats["b2"]["description"], "b2", "{uri}");
+            } else {
+                assert_eq!(stats.as_object().unwrap().len(), 1);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn multi_url_zones_issue_3155() {
+    let (dir, engine, [a, _, c]) = multi_url_fixture();
+    let zones = dir.path().join("zones.fgb");
+    let ring = vec![[5., 0.], [6., 0.], [6., 1.], [5., 1.], [5., 0.]];
+    std::fs::write(
+        &zones,
+        cogzilla_catalog::zones::test_fgb_builder::build_polygon_fgb(
+            &[([5., 0., 6., 1.], vec![ring], Default::default())],
+            &[],
+            Some(4326),
+            None,
+            16,
+        ),
+    )
+    .unwrap();
+    let uri = format!(
+        "/cog/statistics?url={a}&url={c}&bidx=2&zones_url={}",
+        zones.display()
+    );
+    let (st, _, body) = send_req(&engine, Method::POST, &uri, &[], Bytes::new()).await;
+    assert_eq!(st, StatusCode::OK, "{body:?}");
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        json["features"][0]["properties"]["statistics"]["b2"]["mean"].as_f64(),
+        Some(30.),
+        "{json}"
+    );
+}
+
+#[tokio::test]
+async fn analytics_wide_integer_points_and_profile_3220() {
+    use serde_json::json;
+    let engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
+    let dir = tempfile::tempdir().unwrap();
+    let signed = [
+        i64::MIN,
+        4611686018427387911,
+        9007199254740994,
+        -9007199254740993,
+    ];
+    let unsigned = [u64::MAX, 9007199254740993, 1 << 63, 4611686018427387911];
+    for (format, bits, expected) in [
+        (2, signed.map(|v| v as u64), json!(signed.map(|v| [v]))),
+        (1, unsigned, json!(unsigned.map(|v| [v]))),
+    ] {
+        let path = dir.path().join(format!("{format}.tif"));
+        let pixels: Vec<_> = bits.into_iter().flat_map(u64::to_le_bytes).collect();
+        std::fs::write(
+            &path,
+            cogzilla_tiff::fixture::GeoTiffBuilder::new(4, 1).build_raw_ifd(1, 64, format, &pixels),
+        )
+        .unwrap();
+        for (route, geom) in [
+            (
+                "points",
+                json!({"type":"MultiPoint","coordinates":[[0.5,0.5],[-1.5,0.5],[1.5,0.5],[2.5,0.5],[3.5,0.5]]}),
+            ),
+            (
+                "profile",
+                json!({"type":"LineString","coordinates":[[0.5,0.5],[3.5,0.5]]}),
+            ),
+        ] {
+            let mode = if route == "profile" {
+                "&mode=native"
+            } else {
+                ""
+            };
+            let uri = format!(
+                "/cog/{route}?url={}&resampling=nearest{mode}",
+                path.display()
+            );
+            let (status, _, body) = send_req(
+                &engine,
+                Method::POST,
+                &uri,
+                &[("content-type", "application/json")],
+                Bytes::from(geom.to_string()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body:?}");
+            let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let mut rows = expected.clone();
+            if route == "points" {
+                rows.as_array_mut().unwrap().insert(1, json!([null]));
+            }
+            assert_eq!(doc["values"], rows, "{uri}");
+        }
     }
 }

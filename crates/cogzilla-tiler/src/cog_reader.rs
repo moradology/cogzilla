@@ -102,7 +102,7 @@ impl<S: CogBlockStore> CogReader<S> {
             bbox,
             grid.general_affine(),
             &geobox.crs,
-            false,
+            None,
             geobox.width as usize,
             geobox.height as usize,
             rpc.as_ref(),
@@ -180,38 +180,38 @@ impl<S: CogBlockStore> CogReader<S> {
             height: full.height,
             band_count: full.samples_per_pixel,
             sample_type: full.sample_type,
-            nodata: self.cog.index.nodata.map(f64::from),
+            nodata: cog_nodata(&self.cog),
             band_descriptions: self.cog.index.band_descriptions.clone(),
             crs: Some(crs),
             native_affine: (full.gcp_poly.is_none() && !rpc).then_some(full.pixel_to_crs),
         })
     }
+}
 
-    fn build_band_meta(&self, indices_1based: &[u16]) -> Vec<BandMeta> {
-        let full = self.cog.index.full_res();
-        indices_1based
-            .iter()
-            .map(|&b1| {
-                let idx = usize::from(b1.saturating_sub(1));
-                let desc = self
-                    .cog
-                    .index
-                    .band_descriptions
-                    .get(idx)
-                    .filter(|s| !s.is_empty())
-                    .cloned();
-                BandMeta {
-                    name: desc.clone().unwrap_or_else(|| format!("b{b1}")),
-                    source_sample_type: full.sample_type,
-                    nodata: self.cog.index.nodata.map(f64::from),
-                    scale: self.cog.index.scales_f64.get(idx).copied().unwrap_or(1.0),
-                    offset: self.cog.index.offsets_f64.get(idx).copied().unwrap_or(0.0),
-                    description: desc,
-                    wavelength: None,
-                    colorinterp: None,
-                }
-            })
-            .collect()
+pub(crate) fn cog_nodata(cog: &OpenedCog) -> Option<f64> {
+    cog.index
+        .nodata_f64
+        .or_else(|| cog.index.nodata.map(f64::from))
+}
+
+pub(crate) fn cog_band_meta(cog: &OpenedCog, b1: u16) -> BandMeta {
+    let full = cog.index.full_res();
+    let idx = usize::from(b1.saturating_sub(1));
+    let desc = cog
+        .index
+        .band_descriptions
+        .get(idx)
+        .filter(|s| !s.is_empty())
+        .cloned();
+    BandMeta {
+        name: desc.clone().unwrap_or_else(|| format!("b{b1}")),
+        source_sample_type: full.sample_type,
+        nodata: cog_nodata(cog),
+        scale: cog.index.scales_f64.get(idx).copied().unwrap_or(1.0),
+        offset: cog.index.offsets_f64.get(idx).copied().unwrap_or(0.0),
+        description: desc,
+        wavelength: None,
+        colorinterp: None,
     }
 }
 
@@ -256,14 +256,14 @@ async fn try_auto_jpeg_passthrough_inner<S: CogBlockStore>(
 
 /// Normalize a caller-supplied `nodata_override` against the COG's own nodata metadata.
 ///
-/// When `override_nd` matches `cog.index.nodata` (full-precision `f64` equality or both `NaN`,
+/// When `override_nd` matches the file nodata (full-precision `f64` equality or both `NaN`,
 /// or `NaN` on a COG with no declared nodata since `NaN` is already treated as invalid), the
 /// override is redundant and normalized to `None` so fused/passthrough/single-block fast paths
 /// remain enabled.
 #[inline]
 pub(crate) fn normalize_nodata_override(cog: &OpenedCog, override_nd: Option<f64>) -> Option<f64> {
     let nd = override_nd?;
-    let same = match cog.index.nodata_f64.or(cog.index.nodata.map(f64::from)) {
+    let same = match cog_nodata(cog) {
         Some(own) => own == nd || (own.is_nan() && nd.is_nan()),
         None => nd.is_nan(),
     };
@@ -591,9 +591,7 @@ pub(crate) async fn render_cog_slice_with_receipt<S: CogBlockStore>(
                 let nodata = if plan.unscale {
                     None
                 } else {
-                    plan.nodata_override
-                        .or(cogs[0].index.nodata_f64)
-                        .or_else(|| cogs[0].index.nodata.map(f64::from))
+                    plan.nodata_override.or_else(|| cog_nodata(&cogs[0]))
                 };
                 let out = crate::reader::encode_geotiff_f32_chw_output(
                     &geobox,
@@ -785,7 +783,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     height: full.height,
                     band_count: full.samples_per_pixel,
                     sample_type: full.sample_type,
-                    nodata: self.cog.index.nodata.map(f64::from),
+                    nodata: cog_nodata(&self.cog),
                     band_descriptions: self.cog.index.band_descriptions.clone(),
                     crs: self.ctx.get_or_build_crs(&self.cog).ok(),
                     native_affine: None,
@@ -797,6 +795,28 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         self.info_with_ortho(&OrthoOptions::default())
     }
 
+    #[cfg(feature = "polygon-stats")]
+    async fn stats_band_names(
+        &self,
+        _bounds: [f64; 4],
+        opts: &ReadOpts,
+    ) -> Result<Vec<String>, TilerError> {
+        let mut info = self.info_with_ortho(&opts.ortho)?;
+        if matches!(opts.bands, BandSelection::All) {
+            info.band_count = crate::output::data_band_count(self.cog.index.full_res());
+        }
+        crate::polygon_stats::selected_names(&opts.bands, info)
+    }
+
+    #[cfg(feature = "polygon-stats")]
+    async fn stats_reference_grid(
+        &self,
+        _bounds: [f64; 4],
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<Option<GeoBox>, TilerError> {
+        crate::polygon_stats::reference_grid(self.info_with_ortho(ortho)?)
+    }
+
     fn read(
         &self,
         geobox: &GeoBox,
@@ -806,7 +826,6 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         let cog = Arc::clone(&self.cog);
         let geobox = geobox.clone();
         let opts = opts.clone();
-        let band_meta_builder = self.clone();
         async move {
             let grid = crate::plan::grid::ValidatedGrid::try_new(&geobox)?;
             let full = cog.index.full_res();
@@ -924,7 +943,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                         data: RasterPlanes::ComplexF32(pairs),
                     },
                     mask,
-                    band_meta_builder.build_band_meta(&[band_1based]),
+                    vec![cog_band_meta(&cog, band_1based)],
                 );
             }
 
@@ -946,7 +965,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
             let (style, out_bands, band_meta) = crate::reader::resolve_band_selection(
                 selection,
                 full.samples_per_pixel.max(1),
-                |indices| band_meta_builder.build_band_meta(indices),
+                |indices| indices.iter().map(|&b| cog_band_meta(&cog, b)).collect(),
             )?;
             if let Some(bands_1based) = style.direct_band_indices()
                 && opts.return_mask
@@ -1061,7 +1080,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         let opts = opts.clone();
         async move {
             let cog = ctx.with_nodata(&cog, opts.nodata_override);
-            let sampled = sample_single_cog_point(
+            sample_single_cog_point(
                 &ctx,
                 &cog,
                 (lon, lat),
@@ -1069,20 +1088,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 opts.nodata_override,
                 &opts.ortho,
             )
-            .await?;
-            let values = sampled
-                .values_as_json_rows()
-                .into_iter()
-                .next()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|v| v.as_f64())
-                .collect();
-            Ok(PointResult {
-                coordinates: [lon, lat],
-                values,
-                band_names: sampled.band_names,
-            })
+            .await
         }
     }
 

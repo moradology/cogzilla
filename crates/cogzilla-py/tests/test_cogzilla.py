@@ -1028,6 +1028,82 @@ def test_to_cog_bytes_preserves_exact_dtype_and_values(dtype, value, expected_dt
         assert np.array_equal(read_back, src)
 
 
+def _open_test_raster(data, *, nodata=None, mask=None):
+    rasterio = pytest.importorskip("rasterio")
+    height, width = data.shape
+    with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True), rasterio.io.MemoryFile() as mem:
+        with mem.open(
+            driver="GTiff",
+            width=width,
+            height=height,
+            count=1,
+            dtype=data.dtype,
+            crs="EPSG:4326",
+            transform=rasterio.transform.from_origin(0, height, 1, 1),
+            nodata=nodata,
+        ) as ds:
+            ds.write(data, 1)
+            if mask is not None:
+                ds.write_mask(mask)
+        return cogzilla.open_cog(mem.read())
+
+
+@pytest.mark.parametrize("tile_size", [None, 256])
+@pytest.mark.parametrize(
+    ("nodata", "override", "source_mask", "expected"),
+    [
+        (0, 1, None, [255, 0]),
+        (0, None, None, [0, 255]),
+        (None, None, np.array([[0, 255]], dtype=np.uint8), [0, 255]),
+    ],
+)
+def test_to_cog_bytes_gdal_validity(tile_size, nodata, override, source_mask, expected):
+    rasterio = pytest.importorskip("rasterio")
+    cog = _open_test_raster(np.array([[0, 1]], dtype=np.uint8), nodata=nodata, mask=source_mask)
+    arr = cog.read(nodata=override, resampling="nearest")
+    np.testing.assert_array_equal(arr.mask, [expected])
+    encoded = arr.to_cog_bytes(tile_size=tile_size, overviews=False)
+    with rasterio.io.MemoryFile(encoded) as mem, mem.open() as ds:
+        np.testing.assert_array_equal(ds.read_masks(1), arr.mask)
+        assert ds.count == 1
+        np.testing.assert_array_equal(ds.read(1), arr.data[0])
+
+
+@pytest.mark.parametrize(
+    "dtype, nodata",
+    [(np.uint32, 16_777_217), (np.int32, -16_777_217), (np.float64, 1.0 + 2.0**-40)],
+)
+def test_wide_nodata_metadata(dtype, nodata):
+    adjacent = float(np.float32(nodata))
+    cog = _open_test_raster(np.array([[adjacent, nodata]], dtype=dtype), nodata=nodata)
+    assert cog.info()["nodata"] == nodata
+    arr = cog.read()
+    assert arr.nodata == nodata
+    np.testing.assert_array_equal(arr.mask, [[255, 0]])
+
+
+def test_to_cog_bytes_valid_pixel_equal_to_rounded_nodata():
+    rasterio = pytest.importorskip("rasterio")
+    data = np.array([[16_777_216, 1]], dtype=np.uint32)
+    arr = _open_test_raster(data, nodata=16_777_217).read(resampling="nearest")
+    np.testing.assert_array_equal(arr.mask, [[255, 255]])
+    with rasterio.io.MemoryFile(arr.to_cog_bytes(overviews=False)) as mem, mem.open() as ds:
+        np.testing.assert_array_equal(ds.read_masks(1), arr.mask)
+        np.testing.assert_array_equal(ds.read(1), data)
+
+
+def test_read_max_size_ceil_matches_statistics():
+    raw = bytearray(_make_minimal_geotiff_bytes(3, 2))
+    raw[-6:] = bytes(range(6))
+    cog = cogzilla.open_cog(raw)
+    arr = cog.read(max_size=2, resampling="nearest")
+    np.testing.assert_array_equal(arr.data, [[[0, 2], [3, 5]]])
+    assert arr.geobox.bounds == cog.bounds
+    stats = cog.statistics(max_size=2, resample="nearest")["b1"]
+    assert stats["count"] == arr.data.size == 4
+    assert stats["sum"] == arr.data.sum()
+
+
 def test_rotated_sheared_geobox_to_cog_bytes_and_to_xarray():
     """Regression test for #1149: rotated/sheared GeoBoxes must preserve affine in COG and xarray exports."""
     rasterio = pytest.importorskip("rasterio")

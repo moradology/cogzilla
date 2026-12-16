@@ -1479,6 +1479,29 @@ fn padded_cog_tile_exceeds_budget_on_tiny_mosaic() {
 }
 
 #[test]
+fn cog_budget_includes_base_and_rounded_overview() {
+    let out = std::env::temp_dir().join(format!("ml-pyramid-budget-{}", std::process::id()));
+    let cfg = StitchConfig {
+        format: StitchOutputFormat::Cog,
+        blend: BlendMode::Hann,
+        tile_size: 16,
+        out: out.clone(),
+        ..Default::default()
+    };
+    let patches = [budget_patch(0., 1), budget_patch(13., 1)];
+    let pixels = 17 * 4;
+    let buffered = (pixels + 9 * 2) * 4;
+    let bytes = pixels * 24 + pixels * 4 * 4 / 3 + buffered + 2 * 16 * 16 * 4;
+    assert!(matches!(
+        stitch_patches_with_budget(&patches, &cfg, bytes - 1),
+        Err(MlError::InvalidArgument(msg)) if msg.contains("memory budget")
+    ));
+    assert!(!out.exists());
+    stitch_patches_with_budget(&patches, &cfg, bytes).unwrap();
+    std::fs::remove_file(out).unwrap();
+}
+
+#[test]
 fn mosaic_budget_is_inclusive() {
     let out = std::env::temp_dir().join(format!("ml-budget-{}", std::process::id()));
     for (format, blend, bytes) in [

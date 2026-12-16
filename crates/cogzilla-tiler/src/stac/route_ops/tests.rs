@@ -192,6 +192,57 @@ async fn choose_stac_preview_plan_explicit_dst_crs_and_dims() {
 }
 
 #[tokio::test]
+async fn shared_grid_uses_native_footprints_and_finest_spacing_per_axis() {
+    let store = MemoryByteStore::new();
+    // Neither asset alone supplies both finest axes (10 x 10 m).
+    for (uri, w, h, x) in [
+        ("mem://a.tif", 8, 4, 700000.),
+        ("mem://b.tif", 4, 8, 700040.),
+    ] {
+        store.insert(
+            uri,
+            make_f32_cog(
+                1,
+                w,
+                h,
+                [x, 4249920., x + 80., 4250000.],
+                32614,
+                |_, _, _| 1.,
+            ),
+        );
+    }
+    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+    let mut assets = [
+        NativeStacAsset::Cog(ctx.open_cog("mem://a.tif").await.unwrap()),
+        NativeStacAsset::Cog(ctx.open_cog("mem://b.tif").await.unwrap()),
+    ];
+    for _ in 0..2 {
+        for (mode, left, right, width) in [
+            (EpochFootprintMode::Union, 700000., 700120., 12),
+            (EpochFootprintMode::Intersection, 700040., 700080., 4),
+        ] {
+            let grid = shared_native_grid(&ctx, &assets, mode, &OrthoOptions::default()).unwrap();
+            assert_eq!(grid.crs, CrsModel::from_epsg(32614).unwrap());
+            assert_eq!(grid.bounds(), [left, 4249920., right, 4250000.]);
+            assert_eq!((grid.width, grid.height), (width, 8));
+            assert_eq!(
+                shared_grid_window_dims(
+                    &grid,
+                    &grid.crs,
+                    grid.bounds_wgs84(),
+                    [700040., 4249930., 700070., 4249990.],
+                    1024,
+                    None,
+                    None
+                ),
+                (3, 6)
+            );
+        }
+        assets.reverse();
+    }
+}
+
+#[tokio::test]
 async fn choose_stac_preview_plan_multi_epoch_projected_geographic_and_same_grid() {
     let store = MemoryByteStore::new();
     let uri_proj = "mem://preview_me_proj.tif";
@@ -244,9 +295,10 @@ async fn choose_stac_preview_plan_multi_epoch_projected_geographic_and_same_grid
     assert_eq!(plan_union.out_epsg, 3857);
     assert!(matches!(plan_union.dst_crs, CrsModel::WEB_MERCATOR));
     assert_eq!(plan_union.render_bbox, plan_union.out_bbox);
-    assert!(plan_union.out_w > 0 && plan_union.out_h > 0);
+    assert_eq!((plan_union.out_w, plan_union.out_h), (32, 16));
+    assert_eq!(plan_union.out_bbox, proj_bbox);
 
-    // Multi-epoch with mismatched grids on Geographic COGs uses EPSG:4326 reproject path.
+    // An explicit width may still upsample the shared geographic grid.
     let asset_ga = NativeStacAsset::Cog(cog_geo_a);
     let asset_gb = NativeStacAsset::Cog(cog_geo_b);
     let plan_mismatch = choose_stac_preview_plan(
@@ -271,7 +323,7 @@ async fn choose_stac_preview_plan_multi_epoch_projected_geographic_and_same_grid
     assert!(plan_mismatch.use_default_ortho);
     assert_eq!(plan_mismatch.out_epsg, 4326);
     assert!(matches!(plan_mismatch.dst_crs, CrsModel::WGS84));
-    assert_eq!(plan_mismatch.out_w, 100);
+    assert_eq!((plan_mismatch.out_w, plan_mismatch.out_h), (100, 50));
 
     // Multi-epoch with identical COG grids and Intersection skips the multi-epoch branch
     // and uses native_preview = true.

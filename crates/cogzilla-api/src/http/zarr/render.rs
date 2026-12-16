@@ -15,8 +15,8 @@ use cogzilla_tiler::ZarrError;
 pub(super) use cogzilla_tiler::zarr::reproject_bbox_between_crs;
 use cogzilla_tiler::zarr::{
     ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec, compile_zarr_pointwise_expressions,
-    compute_contour_grid_dims, eval_scalar_plane_expr_f32, parse_lon_lat_pair,
-    resolve_zarr_bbox_request, resolve_zarr_contours_bounds,
+    compute_contour_grid_dims, parse_lon_lat_pair, resolve_zarr_bbox_request,
+    resolve_zarr_contours_bounds,
 };
 use cogzilla_tiler::{CrsModel, TileCoord};
 use cogzilla_tiler::{DatasetReader, RenderPath, RenderPlan, RenderStyle, TilerOutputFormat};
@@ -469,8 +469,8 @@ pub(super) async fn handle_tile(
         let rendered = engine
             .tile_cache
             .get_or_render_with_policy(cache_key, cache_policy, || async {
-                let (plane, render_spec, _) = reader
-                    .render_scalar_plane(
+                let vals = reader
+                    .render_scalar_values(
                         &dst_crs,
                         plan.render_bbox,
                         plan.sample_w,
@@ -480,7 +480,6 @@ pub(super) async fn handle_tile(
                         Some(plan.resample),
                     )
                     .await?;
-                let vals = eval_scalar_plane_expr_f32(plane, &render_spec);
                 super::super::contours::encode_vector_tile_bytes(
                     &plan, vals, &dst_crs, &out_crs, vfmt,
                 )
@@ -789,20 +788,19 @@ async fn handle_rect_common(
         }
         None => {
             let info = reader.info();
-            let base = cogzilla_tiler::zarr::compute_preview_dims(
-                info.width,
-                info.height,
-                dims,
-                q.max_size(),
-            );
-            let wh = if dims.is_some() {
-                base
-            } else {
+            let wh = if dims.is_none() && (q.common.width.is_some() || q.common.height.is_some()) {
                 cogzilla_tiler::plan::dims::resolve_query_dims(
-                    base.0,
-                    base.1,
+                    info.width,
+                    info.height,
                     q.common.width,
                     q.common.height,
+                )
+            } else {
+                cogzilla_tiler::zarr::compute_preview_dims(
+                    info.width,
+                    info.height,
+                    dims,
+                    q.max_size(),
                 )
             };
             let crs = &reader.asset.geo.crs;
@@ -853,14 +851,15 @@ async fn handle_rect_common(
 
 /// Output size of a `/zarr/bbox` request without `{width}x{height}` in its path.
 fn bbox_dims(q: &ZarrQuery, bounds: [f64; 4]) -> (u32, u32) {
-    let (dw, dh) = if let Some(ms) = q.max_size().filter(|&m| m > 0) {
-        crate::http::band_request::aspect_preserving_dims(bounds, ms)
-    } else if q.common.width.is_some() || q.common.height.is_some() {
-        crate::http::band_request::aspect_preserving_dims(bounds, 256)
-    } else {
-        (256, 256)
-    };
-    cogzilla_tiler::plan::dims::resolve_query_dims(dw, dh, q.common.width, q.common.height)
+    if q.common.width.is_none() && q.common.height.is_none() && q.max_size().unwrap_or(0) == 0 {
+        return (256, 256);
+    }
+    cogzilla_tiler::plan::dims::bbox_aspect_dims(
+        bounds,
+        q.max_size().unwrap_or(256),
+        q.common.width,
+        q.common.height,
+    )
 }
 
 pub(super) async fn handle_preview(

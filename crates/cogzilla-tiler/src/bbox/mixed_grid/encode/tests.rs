@@ -95,6 +95,7 @@ fn encode_raw_or_npy_single_complex_rgb_multi_dem_and_terrain() {
 
     // Rgb & MultiBand
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
@@ -471,6 +472,7 @@ fn encode_visual_rgba_rgb_spectral_lupton_sar_speckle_and_coherence() {
 
     // RGB: partial NaN fills 0.0 & alpha=255; all NaN stays transparent
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
@@ -479,6 +481,19 @@ fn encode_visual_rgba_rgb_spectral_lupton_sar_speckle_and_coherence() {
     assert_eq!(&r_rgba[0..4], &[255, 128, 0, 255]);
     assert_eq!(&r_rgba[4..8], &[0, 255, 0, 255]);
     assert_eq!(&r_rgba[8..12], &[0, 0, 0, 0]);
+
+    let strict = RenderStyle::Rgb {
+        require_all_valid: true,
+        bands_1based: [1, 2, 3],
+        rescale_min: [0.; 3],
+        rescale_max: [255.; 3],
+    };
+    let rgba = encode_visual_rgba(&ctx, &strict, &ev, &params).unwrap();
+    assert_eq!((rgba[3], rgba[7], rgba[11], rgba[15]), (255, 0, 0, 255));
+    let raw = bytes_to_f32s(
+        &encode_raw_or_npy(&ctx, &strict, &ev, 2, 2, OutputFormat::RawF32, true).unwrap(),
+    );
+    assert!(raw[1].is_nan() && raw[5].is_nan() && raw[9].is_nan());
 
     // RGB with post-render ColorFormula (cf_single_lut is None)
     let cf = ColorFormula::parse("gamma rgb 2").unwrap();

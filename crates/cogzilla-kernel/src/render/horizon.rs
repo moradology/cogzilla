@@ -10,8 +10,6 @@
 //! `simd128` `f32x4`). Planes with non-finite elevations or overflow-prone differences fall back
 //! to the finite-checked scalar path (`eval_horizon_row_scalar`) for coastline/`NaN`/`±Inf` safety.
 
-use std::f32::consts::TAU;
-
 use cogzilla_raster::dem::{DemAlgorithm, OpennessKind};
 
 use super::dem::{dem_gradient, hillshade_dot_from_grad, oklab_modulate_rgb, srgb_to_oklab_plan};
@@ -37,8 +35,8 @@ struct RayTap {
 }
 
 #[inline]
-fn snap_coord_offset(offset: f32, max_halo: usize) -> (isize, f32) {
-    let h_f = max_halo as f32;
+fn snap_coord_offset(offset: f64, max_halo: usize) -> (isize, f32) {
+    let h_f = max_halo as f64;
     let clamped = offset.clamp(-h_f, h_f);
     if clamped >= h_f - 1e-5 {
         return (max_halo as isize, 0.0);
@@ -47,26 +45,40 @@ fn snap_coord_offset(offset: f32, max_halo: usize) -> (isize, f32) {
         return (-(max_halo as isize), 0.0);
     }
     let mut i0 = clamped.floor() as isize;
-    let mut w = clamped - (i0 as f32);
+    let mut w = clamped - (i0 as f64);
     if w < 1e-5 {
         w = 0.0;
     } else if w > 1.0 - 1e-5 {
         i0 += 1;
         w = 0.0;
     }
-    (i0, w)
+    (i0, w as f32)
 }
 
 fn build_ray_taps(
-    azimuth_rad: f32,
+    azimuth_deg: f64,
     dx_m: f32,
     dy_m: f32,
     steps: usize,
     max_halo: usize,
 ) -> Vec<RayTap> {
-    let dx = dx_m.abs().max(1e-9);
-    let dy = dy_m.abs().max(1e-9);
-    let (sin_a, cos_a) = azimuth_rad.sin_cos();
+    let dx = f64::from(dx_m.abs()).max(1e-9);
+    let dy = f64::from(dy_m.abs()).max(1e-9);
+    // Preserve exact zeros and equal components before scaling for pixel spacing.
+    // A small direction error grows with k and can turn an exact tap into a
+    // dependency on an off-ray NaN. Keep fractional coordinates in f64 until snapped.
+    use std::f64::consts::FRAC_1_SQRT_2 as D;
+    let (sin_a, cos_a) = match azimuth_deg.rem_euclid(360.0) {
+        0.0 => (0.0, 1.0),
+        45.0 => (D, D),
+        90.0 => (1.0, 0.0),
+        135.0 => (D, -D),
+        180.0 => (0.0, -1.0),
+        225.0 => (-D, -D),
+        270.0 => (-1.0, 0.0),
+        315.0 => (-D, D),
+        deg => deg.to_radians().sin_cos(),
+    };
     let vx = sin_a / dx;
     let vy = -cos_a / dy;
     let max_v = vx.abs().max(vy.abs()).max(1e-12);
@@ -76,7 +88,7 @@ fn build_ray_taps(
 
     let mut taps = Vec::with_capacity(steps);
     for k in 1..=steps {
-        let kf = k as f32;
+        let kf = k as f64;
         let (ix_off, wx) = snap_coord_offset(kf * step_x, max_halo);
         let (iy_off, wy) = snap_coord_offset(kf * step_y, max_halo);
         let kind = match (wx > 0.0, wy > 0.0) {
@@ -90,7 +102,7 @@ fn build_ray_taps(
             iy_off,
             wx,
             wy,
-            inv_dist_m: 1.0 / (kf * ds_m),
+            inv_dist_m: (1.0 / (kf * ds_m)) as f32,
             kind,
         });
     }
@@ -1236,7 +1248,7 @@ pub fn eval_horizon_plane_with_clean(
             let steps = (radius as usize).min(halo);
             let rays: Vec<Vec<RayTap>> = (0..dirs)
                 .map(|d| {
-                    let az = (d as f32) * (TAU / (dirs as f32));
+                    let az = 360.0 * d as f64 / dirs as f64;
                     build_ray_taps(az, dx_m, dy_m, steps, halo)
                 })
                 .collect();
@@ -1282,7 +1294,7 @@ pub fn eval_horizon_plane_with_clean(
             }
             let rays: Vec<Vec<RayTap>> = (0..dirs)
                 .map(|d| {
-                    let az = (d as f32) * (TAU / (dirs as f32));
+                    let az = 360.0 * d as f64 / dirs as f64;
                     build_ray_taps(az, dx_m, dy_m, steps, halo)
                 })
                 .collect();
@@ -1307,7 +1319,7 @@ pub fn eval_horizon_plane_with_clean(
             penumbra_deg,
         } => {
             let steps = (radius as usize).min(halo);
-            let ray = build_ray_taps(azimuth_deg.to_radians(), dx_m, dy_m, steps, halo);
+            let ray = build_ray_taps(f64::from(azimuth_deg), dx_m, dy_m, steps, halo);
             eval_horizon_op_plane(
                 elev,
                 w,

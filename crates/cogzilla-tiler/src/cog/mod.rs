@@ -18,6 +18,21 @@ pub(crate) use render::TileSourceKind;
 #[doc(hidden)]
 pub use compat::block_in_place_if_multithread;
 
+pub(crate) fn visual_rgb_format(format: OutputFormat) -> bool {
+    matches!(
+        format,
+        OutputFormat::Png
+            | OutputFormat::Webp { .. }
+            | OutputFormat::Jpeg { .. }
+            | OutputFormat::RawRgba
+            | OutputFormat::Avif { .. }
+            | OutputFormat::Jxl {
+                intent: cogzilla_kernel::JxlIntent::Visual,
+                ..
+            }
+    )
+}
+
 /// Candidate only. The fetched alpha blocks must also contain intermediate opacity.
 pub(crate) fn straight_rgb_alpha(
     ifd: &cogzilla_tiff::IfdMeta,
@@ -25,20 +40,7 @@ pub(crate) fn straight_rgb_alpha(
     mode: ResampleMode,
     format: OutputFormat,
 ) -> Option<u16> {
-    if mode == ResampleMode::Nearest
-        || !matches!(
-            format,
-            OutputFormat::Png
-                | OutputFormat::Webp { .. }
-                | OutputFormat::Jpeg { .. }
-                | OutputFormat::RawRgba
-                | OutputFormat::Avif { .. }
-                | OutputFormat::Jxl {
-                    intent: cogzilla_kernel::JxlIntent::Visual,
-                    ..
-                }
-        )
-    {
+    if mode == ResampleMode::Nearest || !visual_rgb_format(format) {
         return None;
     }
     let crate::plan::RenderStyle::Rgb { bands_1based, .. } = style else {

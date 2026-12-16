@@ -106,25 +106,26 @@ fn numbers_as_floats(value: &mut Value) {
     }
 }
 
+fn interval_endpoint(text: &str) -> Result<Value, CatalogError> {
+    // A timestamp is known by what it is once brought to UTC.
+    let utc = normalize_timestamp(text);
+    if text == ".." || is_date(text) {
+        Ok(json!(text))
+    } else if is_timestamp(&utc) {
+        Ok(json!(utc))
+    } else {
+        Err(CatalogError::InvalidCql2(format!(
+            "'{text}' is not a date or a timestamp"
+        )))
+    }
+}
+
 fn tidy(v: &Value, depth: usize, preserve_ints: bool) -> Result<Value, CatalogError> {
     if depth > MAX_DEPTH {
         return Err(CatalogError::InvalidCql2(
             "the filter is nested too deeply".into(),
         ));
     }
-    let instant = |text: &str| -> Result<Value, CatalogError> {
-        // A timestamp is known by what it is once brought to UTC.
-        let utc = normalize_timestamp(text);
-        if text == ".." || is_date(text) {
-            Ok(json!(text))
-        } else if is_timestamp(&utc) {
-            Ok(json!(utc))
-        } else {
-            Err(CatalogError::InvalidCql2(format!(
-                "'{text}' is not a date or a timestamp"
-            )))
-        }
-    };
     match v {
         Value::Null => Err(CatalogError::InvalidCql2(
             "null is not a CQL2 expression".into(),
@@ -185,7 +186,7 @@ fn tidy(v: &Value, depth: usize, preserve_ints: bool) -> Result<Value, CatalogEr
                 let ends = ends
                     .iter()
                     .map(|end| match end {
-                        Value::String(text) => instant(text),
+                        Value::String(text) => interval_endpoint(text),
                         other => tidy(other, depth + 1, preserve_ints),
                     })
                     .collect::<Result<Vec<_>, _>>()?;
@@ -749,21 +750,17 @@ impl Parser<'_> {
                         word.to_ascii_uppercase()
                     )));
                 };
-                let text = if lower == "timestamp" {
-                    normalize_timestamp(text)
-                } else {
-                    text.clone()
-                };
-                Ok(json!({ lower: text }))
+                // Validate literals here even when the enclosing operator accepts any argument.
+                tidy(&json!({ lower: text }), self.depth, self.preserve_ints)
             }
             "interval" => {
                 let ends = args
                     .into_iter()
                     .map(|v| match v {
-                        Value::String(s) => Value::String(normalize_timestamp(&s)),
-                        other => other,
+                        Value::String(s) => interval_endpoint(&s),
+                        other => Ok(other),
                     })
-                    .collect::<Vec<_>>();
+                    .collect::<Result<Vec<_>, _>>()?;
                 Ok(json!({ "interval": ends }))
             }
             "bbox" => Ok(json!({ "bbox": args })),
@@ -1046,6 +1043,7 @@ fn is_timestamp(text: &str) -> bool {
         .split_once('.')
         .map_or((body, None), |(s, f)| (s, Some(f)));
     all_digits(seconds, &[4, 2, 2, 2, 2, 2], b"--T::")
+        && crate::datetime::parse_rfc3339_to_utc_ns(text).is_some()
         && fraction.is_none_or(|f| !f.is_empty() && f.bytes().all(|d| d.is_ascii_digit()))
 }
 

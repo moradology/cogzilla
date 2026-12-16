@@ -4110,3 +4110,154 @@ async fn hive_constant_does_not_replace_physical_null() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].collection, None);
 }
+
+#[tokio::test]
+async fn hive_partition_strings_reach_cql2_unchanged() {
+    use crate::parquet_fixture::writer::{WriteColumn as Col, WriteColumnData::*, write_parquet};
+    let bbox = [0., 0., 1., 1.];
+    for (values, filter, expected) in [
+        (&["001", "A"][..], "code = '001'", vec!["0"]),
+        (&["001", "002"], "code >= 2", vec!["1"]),
+        (&["123", "A"], "code = '123'", vec!["0"]),
+        (&[" abc "], "code = ' abc '", vec!["0"]),
+        (&[" abc "], "code = 'abc'", vec![]),
+        (&[""], "code = ''", vec!["0"]),
+        (&[""], "code IS NULL", vec![]),
+        (&["__HIVE_DEFAULT_PARTITION__"], "code IS NULL", vec!["0"]),
+    ] {
+        let store = Arc::new(cogzilla_io::MemoryByteStore::new());
+        for (i, value) in values.iter().enumerate() {
+            let cols = [
+                Col::required("bbox", BboxStruct(vec![bbox])),
+                Col::required("id", Utf8(vec![Some(i.to_string())])),
+                Col::required(
+                    "href",
+                    Utf8(vec![Some(format!("https://example.org/{i}.tif"))]),
+                ),
+            ];
+            store.insert(
+                format!("mem://hive/code={value}/part.parquet"),
+                write_parquet(&cols, &Default::default()).unwrap(),
+            );
+        }
+        let cat = GeoparquetCatalog::open(store, "mem://hive/", Default::default())
+            .await
+            .unwrap();
+        let q = CatalogQuery {
+            filter: Some(filter.into()),
+            ..Default::default()
+        };
+        let hits = cat
+            .query_scenes_wgs84_with_opts(bbox, None, &q)
+            .await
+            .unwrap();
+        let ids: Vec<_> = hits.iter().map(|hit| hit.id.as_deref().unwrap()).collect();
+        assert_eq!(ids, expected, "{values:?} {filter}");
+    }
+}
+
+#[tokio::test]
+async fn bboxless_null_geometry_never_matches_spatial_queries_3250() {
+    use crate::parquet_fixture::writer::{
+        GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData,
+        write_geoparquet_raw_meta,
+    };
+    let cols = [
+        WriteColumn::required(
+            "id",
+            WriteColumnData::Utf8(vec![Some("a".into()), Some("b".into())]),
+        ),
+        WriteColumn::optional(
+            "geometry",
+            WriteColumnData::Binary(vec![
+                Some(encode_wkb_rect_polygon_le([0., 0., 1., 1.])),
+                None,
+            ]),
+        ),
+        WriteColumn::required(
+            "href",
+            WriteColumnData::Utf8(vec![Some("a.tif".into()), Some("b.tif".into())]),
+        ),
+    ];
+    let bytes = write_geoparquet_raw_meta(
+        &cols,
+        &GeoParquetSpec::default().without_bbox_column(),
+        ParquetWriterOptions::default(),
+    )
+    .unwrap();
+    let store = Arc::new(cogzilla_io::MemoryByteStore::new());
+    let uri = "mem://nullable.parquet";
+    store.insert(uri, bytes);
+    let cat = GeoparquetCatalog::open(store, uri, GeoparquetOptions::default())
+        .await
+        .unwrap();
+    let q = CatalogQuery {
+        allow_coverage_pruning: false,
+        ..Default::default()
+    };
+    for (bbox, expected) in [
+        ([100., 40., 101., 41.], vec![]),
+        ([0.2, 0.2, 0.8, 0.8], vec![Some("a")]),
+        ([100.5, 40.5, 100.5, 40.5], vec![]),
+    ] {
+        let scenes = cat
+            .query_scenes_wgs84_with_opts(bbox, None, &q)
+            .await
+            .unwrap();
+        assert_eq!(
+            scenes.iter().map(|s| s.id.as_deref()).collect::<Vec<_>>(),
+            expected,
+            "{bbox:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bboxless_native_point_geometry_is_rejected_3250() {
+    use PhysicalType::{ByteArray, Double};
+    use Repetition::Required;
+    let mut fb = ParquetFixtureBuilder::new();
+    let start = fb.len();
+    let mut chunks = Vec::new();
+    for (ty, path, page) in [
+        (Double, &["geometry", "x"][..], req_f64_page(&[1.])),
+        (Double, &["geometry", "y"][..], req_f64_page(&[2.])),
+        (ByteArray, &["href"][..], req_str_page(&["a.tif"])),
+    ] {
+        push_fixture_chunk(
+            &mut fb,
+            &mut chunks,
+            ty,
+            CompressionCodec::Zstd,
+            path,
+            page,
+            1,
+            None,
+            None,
+            Some(0),
+        );
+    }
+    fb.push_row_group(start, 1, 128, chunks);
+    fb.set_schema(vec![
+        FixtureSchema::group("schema", Required, 2),
+        FixtureSchema::group("geometry", Required, 2),
+        FixtureSchema::leaf("x", Double, Required),
+        FixtureSchema::leaf("y", Double, Required),
+        FixtureSchema::leaf("href", ByteArray, Required),
+    ]);
+    fb.add_kv(
+        "geo",
+        serde_json::json!({
+            "version":"1.1.0","primary_column":"geometry",
+            "columns":{"geometry":{"encoding":"point","geometry_types":["Point"]}}
+        })
+        .to_string(),
+    );
+    let store = Arc::new(cogzilla_io::MemoryByteStore::new());
+    let uri = "mem://native.parquet";
+    store.insert(uri, fb.finish().0);
+    let result = GeoparquetCatalog::open(store, uri, GeoparquetOptions::default()).await;
+    assert!(
+        matches!(result,Err(CatalogError::BadRequest(msg)) if msg.contains("no bbox covering columns or WKB geometry column"))
+    );
+}

@@ -36,7 +36,7 @@ pub(super) struct StageLayout {
     pub(super) shape: Arc<[u64]>,
     pub(super) op: StageOp,
     pub(super) logical_dtype: SampleType,
-    pub(super) logical_endian: Endianness,
+    pub(super) swap_decoded: bool,
     pub(super) wire_dtype: SampleType,
     pub(super) endian: Endianness,
     pub(super) wire_bytes: usize,
@@ -137,6 +137,7 @@ impl StagePlan {
             let decoded_size = (!variable_size).then_some(cur_bytes.saturating_add(checksum_bytes));
             let mut wire_dtype = cur_dtype;
             let mut wire_endian = cur_endian;
+            let mut decoded_endian = None;
 
             let op = match canonical_codec_name(&codec.name) {
                 "crc32c" => {
@@ -212,12 +213,14 @@ impl StagePlan {
                     StageOp::BitRound
                 }
                 "quantize" => {
-                    (wire_dtype, wire_endian) = scientific::parse_quantize_config(
+                    let filter = scientific::parse_quantize_config(
                         &codec.configuration,
                         cur_dtype,
                         cur_endian,
                         chunk_key,
                     )?;
+                    (wire_dtype, wire_endian) = filter.wire;
+                    decoded_endian = filter.decoded_endian;
                     StageOp::Quantize
                 }
                 "fixedscaleoffset" => {
@@ -229,26 +232,31 @@ impl StagePlan {
                     )?;
                     wire_dtype = fso.wire_dtype;
                     wire_endian = fso.wire_endian;
+                    decoded_endian = fso.decoded_endian;
                     StageOp::FixedScaleOffset {
                         scale: fso.scale,
                         offset: fso.offset,
                     }
                 }
                 "delta" => {
-                    (wire_dtype, wire_endian) = scientific::parse_delta_config(
+                    let filter = scientific::parse_delta_config(
                         &codec.configuration,
                         cur_dtype,
                         cur_endian,
                         chunk_key,
                     )?;
+                    (wire_dtype, wire_endian) = filter.wire;
+                    decoded_endian = filter.decoded_endian;
                     StageOp::Delta
                 }
                 "astype" => {
-                    (wire_dtype, wire_endian) = scientific::parse_astype_config(
+                    let filter = scientific::parse_astype_config(
                         &codec.configuration,
                         cur_dtype,
                         chunk_key,
                     )?;
+                    (wire_dtype, wire_endian) = filter.wire;
+                    decoded_endian = filter.decoded_endian;
                     StageOp::AsType
                 }
                 "pcodec" => {
@@ -272,7 +280,10 @@ impl StagePlan {
                 itemsize,
                 op,
                 logical_dtype: cur_dtype,
-                logical_endian: cur_endian,
+                // V2 numcodecs views the preceding array's bytes in its own dtype.
+                // Undo that view after numeric decoding, including at the array boundary.
+                swap_decoded: meta.version == ZarrVersion::V2
+                    && decoded_endian.is_some_and(|e| e != cur_endian),
                 wire_dtype,
                 endian: wire_endian,
                 wire_bytes,

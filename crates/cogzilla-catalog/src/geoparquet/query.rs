@@ -282,11 +282,6 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
         None => None,
     };
     let part = open_parquet_partition_inner(io, uri, false).await?;
-    if part.bbox_cols.is_none() && part.geometry_leaf.is_none() {
-        return Err(CatalogError::BadRequest(format!(
-            "GeoParquet catalog {uri:?} has no bbox covering columns or WKB geometry column"
-        )));
-    }
     let id_leaf = part.id_leaf.or_else(|| {
         part.meta()
             .leaf_by_path(&["href"])
@@ -1085,7 +1080,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                     Err(other) => return Err(wkb_err(&other.to_string())),
                 }
             } else {
-                None
+                continue;
             };
 
             let assets_map = &row_assets[row];

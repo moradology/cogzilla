@@ -51,6 +51,13 @@ use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
 use crate::error::TilerError;
 
+#[cfg(all(
+    feature = "zonal",
+    feature = "stac",
+    feature = "native-io",
+    not(target_arch = "wasm32")
+))]
+pub(crate) use self::asset::compute_zarr_grid_stats;
 pub use self::asset::{
     OpenedZarrAsset, TemporalRasterCube, ZarrAssetOpenOpts, ZarrOpenOpts,
     build_zarr_asset_info_value, open_zarr_asset, query_zarr_point_value, sample_zarr_footprint,

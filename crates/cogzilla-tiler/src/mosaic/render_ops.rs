@@ -549,7 +549,116 @@ pub(crate) fn last_band_absent(
     })
 }
 
+pub(super) fn visual_rgb_fold(
+    method: Selection,
+    format: OutputFormat,
+    style: &RenderStyle,
+    has_expr: bool,
+) -> bool {
+    !has_expr
+        && matches!(style, RenderStyle::Rgb { .. })
+        && matches!(
+            method,
+            Selection::Highest
+                | Selection::Lowest
+                | Selection::Mean
+                | Selection::Median
+                | Selection::Stdev
+        )
+        && crate::cog::visual_rgb_format(format)
+}
+
+/// Carry opacity independently of scene rounding and RGB styling. A scene with
+/// no continuous alpha contributes opaque coverage wherever it has valid RGB.
+#[derive(Default)]
+pub(super) struct OpacityFold {
+    fold: Option<Fold<f32>>,
+    // Until the first translucent scene, only counts are needed (at most 64 scenes).
+    opaque: Vec<u8>,
+    scenes: usize,
+}
+impl OpacityFold {
+    pub(super) fn active(&self) -> bool {
+        self.fold.is_some()
+    }
+
+    pub(super) fn push(
+        &mut self,
+        method: Selection,
+        raw: &[u8],
+        alpha: Option<&[u8]>,
+        pixels: usize,
+    ) -> Result<(), TilerError> {
+        // Variance describes color, not coverage. Equal opacities must remain visible.
+        let reducer = if method == Selection::Stdev {
+            Selection::Mean
+        } else {
+            method
+        };
+        let at = |buf: &[u8], i: usize| {
+            let b = &buf[4 * i..4 * i + 4];
+            f32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        };
+        let valid = |i: usize| (0..3).any(|c| at(raw, c * pixels + i).is_finite());
+        self.scenes += 1;
+        if alpha.is_none() && self.fold.is_none() {
+            self.opaque.resize(pixels, 0);
+            for (i, n) in self.opaque.iter_mut().enumerate() {
+                *n += u8::from(valid(i));
+            }
+            return Ok(());
+        }
+        Fold::<f32>::check_held_limit(
+            reducer,
+            self.scenes,
+            4,
+            pixels,
+            MAX_MEDIAN_BUFFER_BYTES,
+            "mosaic dimensions",
+        )?;
+        let fold = match &mut self.fold {
+            Some(fold) => fold,
+            None => {
+                let mut fold = Fold::try_new(reducer, 1, pixels, None)?;
+                // These reducers are order independent. Reconstruct the prior opaque
+                // contributions without retaining an extra plane per RGB scene.
+                for rank in 0..self.scenes - 1 {
+                    fold.add(
+                        self.opaque.iter().map(|&n| {
+                            if rank < usize::from(n) {
+                                255.
+                            } else {
+                                f32::NAN
+                            }
+                        }),
+                        false,
+                    );
+                }
+                self.opaque = Vec::new();
+                self.fold.insert(fold)
+            }
+        };
+        fold.add(
+            (0..pixels).map(|i| {
+                if valid(i) {
+                    alpha.map_or(255., |a| at(a, i))
+                } else {
+                    f32::NAN
+                }
+            }),
+            false,
+        );
+        Ok(())
+    }
+    pub(super) fn apply(self, rgba: &mut [u8]) {
+        if let Some(alpha) = self.fold.and_then(Fold::finish) {
+            cogzilla_kernel::apply_continuous_alpha_to_rgba(rgba, &alpha.values);
+        }
+    }
+}
+
 pub(crate) struct RenderedFoldScene {
+    pub alpha: Option<Bytes>,
     pub raw: Bytes,
     pub score_raw: Option<Bytes>,
     pub last_band_scores: Option<SampledLastBand>,
@@ -558,6 +667,7 @@ pub(crate) struct RenderedFoldScene {
 /// Render one scene's output buffer together with optional raw pre-expression score planes
 /// as a single fallible operation so callers can pass the pair through
 /// [`SceneErrorTracker::observe_render`] once.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn render_scene_with_prepaid_score_raw<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     has_expr: bool,
@@ -565,6 +675,7 @@ pub(crate) async fn render_scene_with_prepaid_score_raw<S: CogBlockStore>(
     data_bands: u16,
     base: &SceneCrsBboxParams<'_>,
     nodata_override: Option<f64>,
+    visual_rgb: bool,
     (data_credit, score_credit): (u64, u64),
 ) -> Result<RenderedFoldScene, TilerError> {
     let (raw, last_band_scores) = if method.by_last_band() {
@@ -574,11 +685,14 @@ pub(crate) async fn render_scene_with_prepaid_score_raw<S: CogBlockStore>(
     } else {
         (None, None)
     };
-    let raw = match raw {
+    let mut raw = match raw {
         Some(raw) => raw,
         None => {
-            crate::bbox::core::with_scene_scratch(data_credit, render_scene_crs_bbox(tiler, base))
-                .await?
+            crate::bbox::core::with_scene_scratch(
+                data_credit,
+                render_scene_inner(tiler, base, visual_rgb),
+            )
+            .await?
         }
     };
     let score_raw = if has_expr
@@ -605,7 +719,10 @@ pub(crate) async fn render_scene_with_prepaid_score_raw<S: CogBlockStore>(
     } else {
         None
     };
+    let pixels = base.out_w as usize * base.out_h as usize;
+    let alpha = (visual_rgb && raw.len() == 16 * pixels).then(|| raw.split_off(12 * pixels));
     Ok(RenderedFoldScene {
+        alpha,
         raw,
         score_raw,
         last_band_scores,
@@ -735,6 +852,14 @@ pub async fn render_scene_crs_bbox<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     p: &SceneCrsBboxParams<'_>,
 ) -> Result<Bytes, TilerError> {
+    render_scene_inner(tiler, p, false).await
+}
+
+async fn render_scene_inner<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    p: &SceneCrsBboxParams<'_>,
+    visual_rgb: bool,
+) -> Result<Bytes, TilerError> {
     let SceneCrsBboxParams {
         cogs,
         bbox,
@@ -759,6 +884,14 @@ pub async fn render_scene_crs_bbox<S: CogBlockStore>(
         .styling(custom_lut, cf)
         .return_mask(return_mask)
         .unscale(unscale);
+    if visual_rgb
+        && let [cog] = cogs
+        && let Some((idx, _)) = cog.index.full_res().alpha_channel()
+        && let RenderStyle::Rgb { bands_1based, .. } = bands
+        && !bands_1based.contains(&(idx as u16 + 1))
+    {
+        return crate::bbox::core::render_scene_bytes(tiler, cogs, &req, true).await;
+    }
     if cogs.len() > 1 && !on_one_grid(cogs) {
         let slot_bands = vec![1u16; cogs.len()];
         return render_multi_asset_bbox_with_ortho(tiler, cogs, &slot_bands, &req).await;
@@ -766,10 +899,51 @@ pub async fn render_scene_crs_bbox<S: CogBlockStore>(
     render_bbox_with_request(tiler, cogs, &req).await
 }
 
+/// Track metadata only for assets opened by the fold, preserving lazy First reads.
+#[derive(Debug, Default)]
+pub struct CommonNodata {
+    first: std::sync::OnceLock<Option<String>>,
+    mixed: std::sync::atomic::AtomicBool,
+}
+
+impl CommonNodata {
+    pub fn source(cog: &OpenedCog) -> Option<String> {
+        cog.index
+            .nodata_i64
+            .map(|v| v.to_string())
+            .or_else(|| cog.index.nodata_u64.map(|v| v.to_string()))
+            .or_else(|| cog.index.nodata_f64.map(|v| v.to_string()))
+    }
+
+    pub(crate) fn observe(&self, cogs: &[Arc<OpenedCog>]) {
+        for cog in cogs {
+            let value = Self::source(cog);
+            if self.first.get_or_init(|| value.clone()) != &value {
+                self.mixed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(crate) fn shared_fill(&self) -> Option<f64> {
+        self.shared()?
+            .parse::<f64>()
+            .ok()
+            .filter(|v| !v.is_infinite())
+    }
+
+    pub fn shared(&self) -> Option<&str> {
+        if self.mixed.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        self.first.get()?.as_deref()
+    }
+}
+
 /// Request parameters needed by mosaic tile rendering and pixel selection.
 #[derive(Debug, Clone)]
 pub struct MosaicTileRenderOpts<'a> {
     pub headers: Option<&'a MosaicHeaders>,
+    pub common_nodata: Option<&'a CommonNodata>,
     pub output_dtype: Option<SampleType>,
     pub pixel_selection: Selection,
     pub nodata: Option<f64>,
@@ -934,6 +1108,8 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
     let mut first_lut: Option<CustomColormapLookup> = None;
 
     let method = opts.pixel_selection;
+    let visual_rgb = visual_rgb_fold(method, treq.format, &treq.style, opts.has_expr);
+    let mut opacity = OpacityFold::default();
     let wide_f64 = method != Selection::Count
         && matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64);
     let mut fold_state = if wide_f64 {
@@ -975,6 +1151,9 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
                     opened: None,
                 });
             };
+            if let Some(nd) = opts.common_nodata {
+                nd.observe(&cogs);
+            }
             let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
             let mut scene_bands = treq_style.clone();
             scene_bands.drop_terrain_nodata_height();
@@ -1020,6 +1199,7 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
                     data_bands,
                     &base_params,
                     opts.nodata,
+                    visual_rgb,
                     (0, 0),
                 )
                 .await,
@@ -1082,12 +1262,12 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
             }
             tracker.merge(local_tracker);
             if let Some(RenderedFoldScene {
+                alpha,
                 raw,
                 score_raw,
                 last_band_scores,
             }) = rendered?
-            {
-                fold_state.push_raw(
+                && fold_state.push_raw(
                     default_raw_band_count(&scene_bands, Selection::First),
                     &RawSceneFoldParams {
                         working_limit: MAX_MEDIAN_BUFFER_BYTES,
@@ -1100,7 +1280,12 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
                         quality_expr: opts.quality_expr,
                         limit_hint: "tile_size, buffer, or band count",
                     },
-                )?;
+                )?
+                && visual_rgb
+                && opts.return_mask
+                && (alpha.is_some() || scenes.len() > 1)
+            {
+                opacity.push(method, &raw, alpha.as_deref(), n_px)?;
             }
         }
     }
@@ -1175,6 +1360,7 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
         let mut rgba = opts
             .look
             .paint(method, selected, n_px, &treq.style, first_lut.as_ref())?;
+        opacity.apply(&mut rgba);
         if let Some(fill) = treq.style.terrain_nodata_fill() {
             crate::encode::fill_clear_pixels(&mut rgba, fill);
         }
@@ -1215,36 +1401,21 @@ pub fn masked_output_has_unfilled_pixels(fmt: OutputFormat, bytes: &[u8], n_px: 
             if bytes.len() < n_px * 4 || !bytes.len().is_multiple_of(n_px * 4) {
                 return false;
             }
-            let nb = bytes.len() / (n_px * 4);
-            (0..n_px).any(|i| {
-                (0..nb).all(|b| {
-                    let off = (b * n_px + i) * 4;
-                    f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-                        .is_nan()
-                })
-            })
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|&v| f32::from_le_bytes(v).is_nan())
         }
         OutputFormat::RawF64 => {
             if bytes.len() < n_px * 8 || !bytes.len().is_multiple_of(n_px * 8) {
                 return false;
             }
-            let nb = bytes.len() / (n_px * 8);
-            (0..n_px).any(|i| {
-                (0..nb).all(|b| {
-                    let off = (b * n_px + i) * 8;
-                    f64::from_le_bytes([
-                        bytes[off],
-                        bytes[off + 1],
-                        bytes[off + 2],
-                        bytes[off + 3],
-                        bytes[off + 4],
-                        bytes[off + 5],
-                        bytes[off + 6],
-                        bytes[off + 7],
-                    ])
-                    .is_nan()
-                })
-            })
+            bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .any(|&v| f64::from_le_bytes(v).is_nan())
         }
         OutputFormat::Npy | OutputFormat::NpyF64 => {
             let Some(parsed) = cogzilla_raster::parse_npy_header(bytes) else {
@@ -1302,7 +1473,26 @@ pub fn masked_output_has_unfilled_pixels(fmt: OutputFormat, bytes: &[u8], n_px: 
             {
                 return false;
             }
-            let mask_plane = &data[data.len() - plane_bytes..];
+            let (samples, mask_plane) = data.split_at(data.len() - plane_bytes);
+            // The dataset mask can be positive with missing bands. Integer
+            // encoding loses that distinction, so recheck the unpruned scenes.
+            if samples.len() > plane_bytes
+                && match mask_kind {
+                    MaskKind::F32 => samples
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|&v| f32::from_le_bytes(v).is_nan()),
+                    MaskKind::F64 => samples
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .any(|&v| f64::from_le_bytes(v).is_nan()),
+                    _ => true,
+                }
+            {
+                return true;
+            }
             match mask_kind {
                 MaskKind::F64 => mask_plane.chunks_exact(8).any(|c| {
                     let v = f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
@@ -1414,6 +1604,15 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
             treq.tile_size,
         );
         let n_px = (out_dim as usize) * (out_dim as usize);
+        // NPY has no metadata writer to supply a tracker. Reuse the GeoTIFF
+        // tracker when present so the fill and tag reflect the same scenes.
+        let local_nodata = CommonNodata::default();
+        let inherited = (treq.format == OutputFormat::NpyF64
+            && !opts.has_expr
+            && opts.nodata.is_none()
+            && !opts.return_mask
+            && !opts.unscale)
+            .then_some(opts.common_nodata.unwrap_or(&local_nodata));
         // Only force per-scene masking when multiple scenes are being composited or when
         // probing a coverage-pruned front scene for unfilled holes. For a single scene with
         // `return_mask == false` and no rear scenes to probe, preserve raw RGB/band values
@@ -1466,6 +1665,9 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                 let Some(cogs) = cogs else {
                     continue;
                 };
+                if let Some(nd) = opts.common_nodata.or(inherited) {
+                    nd.observe(&cogs);
+                }
                 let scene_rule = matches!(scene_fmt, OutputFormat::RawF64).then(|| {
                     cogs.iter()
                         .map(|c| c.index.full_res().sample_type)
@@ -1578,7 +1780,11 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                 out_dim as usize,
                 treq.format,
                 kind,
-                crate::output::select::npy_absent_fill(opts.unscale, opts.return_mask, opts.nodata),
+                crate::output::select::npy_absent_fill(
+                    opts.unscale,
+                    opts.return_mask,
+                    opts.nodata.or_else(|| inherited?.shared_fill()),
+                ),
                 alpha_out.as_deref().filter(|_| used_continuous_alpha),
                 opts.return_mask,
             );

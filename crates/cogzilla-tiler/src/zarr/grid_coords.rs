@@ -8,6 +8,8 @@ use cogzilla_kernel::{
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{AxisTopology, SampleType};
 use cogzilla_zarr::{ZarrExactInt64Window, ZarrGeo};
+#[cfg(feature = "zonal")]
+use cogzilla_zonal::PolygonMaskCrsExt;
 
 use super::grid::{ZarrRectUvParams, plan_zarr_rect_uv};
 
@@ -480,6 +482,19 @@ impl ZarrRectCoords {
         mode: ResampleMode,
         fallback_scale: (f32, f32),
     ) -> Vec<f64> {
+        self.sample_scaled_f64(src, grid_w, grid_h, fallback_scale, |u, v, sx, sy| {
+            sample_f64_scaled(src, u.into(), v.into(), sx.into(), sy.into(), mode)
+        })
+    }
+
+    fn sample_scaled_f64(
+        &self,
+        src: &BandSource<'_>,
+        grid_w: usize,
+        grid_h: usize,
+        fallback_scale: (f32, f32),
+        sample: impl Fn(f32, f32, f32, f32) -> f64,
+    ) -> Vec<f64> {
         let mut plane = vec![f64::NAN; grid_w * grid_h];
         self.for_each_uv_scaled(
             grid_w,
@@ -488,7 +503,7 @@ impl ZarrRectCoords {
             src.x_topology(),
             fallback_scale,
             |i, u, v, sx, sy| {
-                plane[i] = sample_f64_scaled(src, u as f64, v as f64, sx as f64, sy as f64, mode);
+                plane[i] = sample(u, v, sx, sy);
             },
         );
         plane
@@ -788,7 +803,22 @@ pub struct BuiltZarrRectCoords {
     /// When present, skip this interior gap and fetch only the two seam strips.
     pub(super) skip_columns: Option<std::ops::Range<u32>>,
     pub fallback_scale: (f32, f32),
+    pub(super) native_footprint: bool,
     pub(super) footprint_sizes: Option<(Vec<f32>, Vec<f32>)>,
+}
+
+pub(super) fn native_footprint_plane(
+    src: &BandSource<'_>,
+    w: usize,
+    h: usize,
+    mode: ResampleMode,
+    round_integer: bool,
+) -> Vec<f32> {
+    (0..w * h)
+        .map(|i| {
+            cogzilla_kernel::render::sample_native_footprint_f32(src, i, w, h, mode, round_integer)
+        })
+        .collect()
 }
 
 impl BuiltZarrRectCoords {
@@ -812,6 +842,9 @@ impl BuiltZarrRectCoords {
         mode: ResampleMode,
         complex_mode: Option<cogzilla_raster::ComplexMode>,
     ) -> Vec<f32> {
+        if self.native_footprint && complex_mode.is_none() && !src.is_complex() {
+            return native_footprint_plane(src, self.grid_w, self.grid_h, mode, false);
+        }
         if let Some(plane) = self.sample_footprints(f32::NAN, |u, v, sx, sy| {
             sample_zarr_scalar(src, u, v, sx, sy, mode, complex_mode)
         }) {
@@ -828,18 +861,45 @@ impl BuiltZarrRectCoords {
     }
 
     pub fn sample_plane_cpu_f64(&self, src: &BandSource<'_>, mode: ResampleMode) -> Vec<f64> {
-        if let Some(plane) = self.sample_footprints(f64::NAN, |u, v, sx, sy| {
-            sample_f64_scaled(src, u.into(), v.into(), sx.into(), sy.into(), mode)
-        }) {
-            return plane;
+        self.sample_plane_cpu_f64_typed(src, mode, false, None)
+    }
+
+    pub(super) fn sample_plane_cpu_f64_typed(
+        &self,
+        src: &BandSource<'_>,
+        mode: ResampleMode,
+        integer: bool,
+        complex_mode: Option<cogzilla_raster::ComplexMode>,
+    ) -> Vec<f64> {
+        if self.native_footprint && complex_mode.is_none() && !src.is_complex() {
+            return (0..self.grid_w * self.grid_h)
+                .map(|i| {
+                    cogzilla_kernel::render::sample_native_footprint(
+                        src,
+                        i,
+                        self.grid_w,
+                        self.grid_h,
+                        mode,
+                        integer,
+                    )
+                })
+                .collect();
         }
-        self.coords.sample_plane_cpu_f64_with_fallback(
-            src,
-            self.grid_w,
-            self.grid_h,
-            mode,
-            self.fallback_scale,
-        )
+        let sample = |u: f32, v: f32, sx: f32, sy: f32| match complex_mode {
+            Some(cm) => {
+                cogzilla_kernel::sample_complex_f64_general_scaled(src, u, v, sx, sy, mode, cm)
+            }
+            None => sample_f64_scaled(src, u.into(), v.into(), sx.into(), sy.into(), mode),
+        };
+        self.sample_footprints(f64::NAN, sample).unwrap_or_else(|| {
+            self.coords.sample_scaled_f64(
+                src,
+                self.grid_w,
+                self.grid_h,
+                self.fallback_scale,
+                sample,
+            )
+        })
     }
 }
 
@@ -986,16 +1046,18 @@ fn rectilinear_footprints(
     let coords = ZarrRectCoords::Separable { u_cols, v_rows };
     #[cfg(feature = "zonal")]
     let coords = if let Some(mask) = p.poly_mask {
-        let mut mask_bits = vec![0; layout.sampled_len().div_ceil(32)];
+        let w = layout.sampled_w();
+        let h = layout.sampled_h();
+        let bounds = [
+            edge(x0, dx, 0),
+            edge(y1, dy, h),
+            edge(x0, dx, w),
+            edge(y1, dy, 0),
+        ];
+        let (mut mask_bits, _) = mask.rasterize_all_touched_bits_in_crs(w, h, bounds, p.dst_crs);
         for i in 0..layout.sampled_len() {
-            let (col, row) = (i % layout.sampled_w(), i / layout.sampled_w());
-            if u_cols[col].is_finite() && v_rows[row].is_finite() {
-                let x = edge(x0, dx, col) + dx * 0.5;
-                let y = edge(y1, dy, row) + dy * 0.5;
-                let (lon, lat) = p.dst_crs.to_lonlat_deg(x, y);
-                if mask.contains(lon, lat) {
-                    mask_bits[i >> 5] |= 1 << (i & 31);
-                }
+            if !u_cols[i % w].is_finite() || !v_rows[i / w].is_finite() {
+                mask_bits[i >> 5] &= !(1 << (i & 31));
             }
         }
         if mask_bits.iter().all(|&bits| bits == 0) {
@@ -1022,6 +1084,7 @@ fn rectilinear_footprints(
         x_topology: p.geo.x_topology(),
         skip_columns: None,
         fallback_scale: (1.0, 1.0),
+        native_footprint: false,
         footprint_sizes: Some((widths, heights)),
     })
 }
@@ -1051,6 +1114,15 @@ pub(super) fn build_rect_coords(
             detail: e.to_string(),
         }
     })?;
+    // Regular Zarr previews also arrive as a request for the full source bounds.
+    let native_preview = native_preview
+        || (resample.is_footprint()
+            && halo == 0
+            && poly_mask.is_none()
+            && *dst_crs == geo.crs.model
+            && dst_bounds == geo.bounds
+            && matches!(&geo.grid, cogzilla_zarr::ZarrGrid::Regular(a)
+                if a.is_axis_aligned() && a.a > 0. && a.e < 0.));
     if !native_preview
         && resample.is_footprint()
         && let Some(built) = rectilinear_footprints(params, layout)
@@ -1145,6 +1217,10 @@ pub(super) fn build_rect_coords(
         x_topology,
         skip_columns,
         fallback_scale,
+        native_footprint: native_preview
+            && resample.is_footprint()
+            && halo == 0
+            && poly_mask.is_none(),
         footprint_sizes: None,
     }))
 }

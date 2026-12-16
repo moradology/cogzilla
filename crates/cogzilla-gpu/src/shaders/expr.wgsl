@@ -321,11 +321,13 @@ fn eval_expr_rgb_triplet(uv: vec2<f32>) -> vec3<f32> {
     let len0 = params.num_instrs & 0xffu;
     let len1 = (params.num_instrs >> 8u) & 0xffu;
     let len2 = (params.num_instrs >> 16u) & 0xffu;
-    return vec3<f32>(
+    let rgb = vec3<f32>(
         eval_expr_vm_range(&bvals, 0u, len0),
         eval_expr_vm_range(&bvals, len0, len0 + len1),
         eval_expr_vm_range(&bvals, len0 + len1, len0 + len1 + len2),
     );
+    let valid = is_finite_f32(rgb.x) && is_finite_f32(rgb.y) && is_finite_f32(rgb.z);
+    return select(vec3<f32>(nan_f32()), rgb, valid);
 }
 
 /// Fused 3-band RGB resample -> per-channel rescale -> Gamma/Sigmoidal LUT -> LCH Saturation -> RGBA8.

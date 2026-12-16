@@ -11,15 +11,15 @@ use cogzilla_raster::SampleType;
 #[cfg(feature = "writer")]
 use cogzilla_tiff::geotiff::{
     GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec,
-    try_write_geotiff_affine_with_options,
+    try_write_geotiff_affine_with_options_and_mask,
 };
 use cogzilla_tms::GeoBox;
 #[cfg(feature = "zonal")]
 use cogzilla_zonal::{BandHistogram, BandStats, StatCount, StatScalar};
 
 #[cfg(feature = "writer")]
-use crate::buffer::{BandBuffer, RasterStorage};
-use crate::buffer::{BandMeta, RasterBuffer, RasterPlanes};
+use crate::buffer::{BandBuffer, RasterPlanes, RasterStorage};
+use crate::buffer::{BandMeta, RasterBuffer};
 use crate::encode::{encode_npy_f32_planes, encode_rgba_output, raster_content_type};
 use crate::error::TilerError;
 use crate::output::product::ValidatedProduct;
@@ -52,6 +52,26 @@ pub trait DatasetReader: MaybeSend + MaybeSync {
     ///
     /// Required (no default) so a wrapper cannot silently drop a delegate's error reporting.
     fn try_info(&self) -> Result<DatasetInfo, TilerError>;
+
+    /// Output band names for a disjoint zone, without reading pixel data.
+    #[cfg(feature = "polygon-stats")]
+    fn stats_band_names(
+        &self,
+        _bounds: [f64; 4],
+        opts: &ReadOpts,
+    ) -> impl Future<Output = Result<Vec<String>, TilerError>> + MaybeSend {
+        async move { crate::polygon_stats::selected_names(&opts.bands, self.try_info()?) }
+    }
+
+    /// Reference raster for aligning polygon reads, if the dataset has a regular grid.
+    #[cfg(feature = "polygon-stats")]
+    fn stats_reference_grid(
+        &self,
+        _bounds: [f64; 4],
+        _ortho: &crate::ortho::OrthoOptions,
+    ) -> impl Future<Output = Result<Option<GeoBox>, TilerError>> + MaybeSend {
+        async move { crate::polygon_stats::reference_grid(self.try_info()?) }
+    }
 
     /// Resolve a native WGS84 statistics window, allowing catalogs to select a reference scene.
     #[cfg(feature = "polygon-stats")]
@@ -270,6 +290,24 @@ impl<S: DatasetStore> DatasetReader for Dataset<S> {
     }
 
     #[cfg(feature = "polygon-stats")]
+    async fn stats_band_names(
+        &self,
+        bounds: [f64; 4],
+        opts: &ReadOpts,
+    ) -> Result<Vec<String>, TilerError> {
+        dispatch_dataset!(self, r => r.stats_band_names(bounds, opts).await)
+    }
+
+    #[cfg(feature = "polygon-stats")]
+    async fn stats_reference_grid(
+        &self,
+        bounds: [f64; 4],
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<Option<GeoBox>, TilerError> {
+        dispatch_dataset!(self, r => r.stats_reference_grid(bounds, ortho).await)
+    }
+
+    #[cfg(feature = "polygon-stats")]
     async fn native_stats_dims(
         &self,
         bounds: [f64; 4],
@@ -321,6 +359,24 @@ impl<R: DatasetReader> DatasetReader for Arc<R> {
 
     fn try_info(&self) -> Result<DatasetInfo, TilerError> {
         (**self).try_info()
+    }
+
+    #[cfg(feature = "polygon-stats")]
+    async fn stats_band_names(
+        &self,
+        bounds: [f64; 4],
+        opts: &ReadOpts,
+    ) -> Result<Vec<String>, TilerError> {
+        (**self).stats_band_names(bounds, opts).await
+    }
+
+    #[cfg(feature = "polygon-stats")]
+    async fn stats_reference_grid(
+        &self,
+        bounds: [f64; 4],
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<Option<GeoBox>, TilerError> {
+        (**self).stats_reference_grid(bounds, ortho).await
     }
 
     #[cfg(feature = "polygon-stats")]
@@ -780,6 +836,7 @@ pub(crate) fn check_geotiff_render_dims(geobox: &GeoBox) -> Result<(), TilerErro
 /// Validates that any explicit [`GeoBox::epsg`] tag is consistent with [`GeoBox::crs`],
 /// returning [`TilerError::BadRequest`] on mismatch or when the CRS has no known EPSG code
 /// rather than silently tagging a projected CRS as `EPSG:4326`.
+#[cfg(any(not(target_arch = "wasm32"), feature = "writer", feature = "stac"))]
 pub(crate) fn geobox_geotiff_epsg(geobox: &GeoBox) -> Result<u16, TilerError> {
     let epsg = geobox
         .validated_epsg()
@@ -821,6 +878,7 @@ fn raster_planes_geotiff_sample(planes: &RasterPlanes) -> Result<GeoTiffSample, 
     }
 }
 
+#[cfg(feature = "writer")]
 fn write_raster_planes_le(out: &mut bytes::BytesMut, planes: &RasterPlanes, count: usize) {
     if !matches!(
         planes,
@@ -886,14 +944,26 @@ fn write_mask_plane_le(out: &mut bytes::BytesMut, alpha: &[u8], sample: GeoTiffS
     }
 }
 
-fn encode_geotiff_from_buffer(
+/// How to store pixel validity when exporting a raster buffer to GeoTIFF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeoTiffBufferMask {
+    /// Keep the source nodata tag without writing a mask.
+    None,
+    /// Append a binary alpha band in the data sample type, as in [`encode_raster_buffer`].
+    Alpha,
+    /// Write a 1-bit dataset mask instead of a nodata tag, preserving the data band count.
+    Internal,
+}
+
+/// Encode all bands of a [`RasterBuffer`] with explicit GeoTIFF mask placement.
+pub fn encode_geotiff_from_buffer(
     buf: &RasterBuffer,
     opts: GeoTiffWriteOptions,
-    return_mask: bool,
+    placement: GeoTiffBufferMask,
 ) -> Result<EncodedOutput, TilerError> {
     #[cfg(not(feature = "writer"))]
     {
-        let _ = (buf, opts, return_mask);
+        let _ = (buf, opts, placement);
         return Err(TilerError::BadRequest(
             "GeoTIFF encoding requires the `writer` feature".into(),
         ));
@@ -922,12 +992,12 @@ fn encode_geotiff_from_buffer(
 
         let data_bands = u16::try_from(bands)
             .map_err(|_| TilerError::BadRequest(format!("too many bands for GeoTIFF: {bands}")))?;
-        let total_bands = data_bands
-            .checked_add(u16::from(return_mask))
-            .ok_or_else(|| {
-                TilerError::BadRequest(format!("too many bands for GeoTIFF: {bands}"))
-            })?;
 
+        let alpha = placement == GeoTiffBufferMask::Alpha;
+        let total_bands = data_bands.checked_add(u16::from(alpha)).ok_or_else(|| {
+            TilerError::BadRequest(format!("too many bands for GeoTIFF: {bands}"))
+        })?;
+        let mask = (placement == GeoTiffBufferMask::Internal).then(|| buf.mask.to_alpha_vec(n));
         let write_with_spec = |sample: GeoTiffSample,
                                write_data: &mut dyn FnMut(&mut bytes::BytesMut)|
          -> Result<bytes::Bytes, TilerError> {
@@ -937,16 +1007,10 @@ fn encode_geotiff_from_buffer(
             } else {
                 GeoTiffPhotometric::MinIsBlack
             };
-            let first_extra = if is_rgb { 3 } else { 1 };
-            let extra: Vec<u16> = (first_extra..total_bands)
-                .map(|b| {
-                    if return_mask && b + 1 == total_bands {
-                        2
-                    } else {
-                        0
-                    }
-                })
-                .collect();
+            let mut extra = vec![0; usize::from(data_bands - if is_rgb { 3 } else { 1 })];
+            if alpha {
+                extra.push(2); // Unassociated alpha.
+            }
             let spec = GeoTiffSpec {
                 width: w as u32,
                 height: h as u32,
@@ -960,11 +1024,10 @@ fn encode_geotiff_from_buffer(
                 bbox: buf.geobox.bounds(),
                 epsg,
             };
-            try_write_geotiff_affine_with_options(&spec, affine, opts, |out| {
+            try_write_geotiff_affine_with_options_and_mask(&spec, affine, opts, mask, |out| {
                 write_data(out);
-                if return_mask {
-                    let alpha = buf.mask.to_alpha_vec(n);
-                    write_mask_plane_le(out, &alpha, sample);
+                if alpha {
+                    write_mask_plane_le(out, &buf.mask.to_alpha_vec(n), sample);
                 }
             })
             .map_err(|e| TilerError::BadRequest(e.to_string()))
@@ -1074,7 +1137,12 @@ fn encode_raster_buffer_validated(
             ));
         }
         ValidatedProduct::GeoTiff(opts) => {
-            return encode_geotiff_from_buffer(buf, opts, plan.return_mask);
+            let placement = if plan.return_mask {
+                GeoTiffBufferMask::Alpha
+            } else {
+                GeoTiffBufferMask::None
+            };
+            return encode_geotiff_from_buffer(buf, opts, placement);
         }
         ValidatedProduct::Numeric(fmt @ (OutputFormat::RawF64 | OutputFormat::NpyF64)) => {
             let shape = crate::buffer::ChwShape::new(c, h, w);

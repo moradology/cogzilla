@@ -15,9 +15,10 @@ use cogzilla_zarr::{
 };
 use cogzilla_zonal::{
     AreaWeights, COV_EPS, CellAreas, CellAreasView, Coverage, CoveredAreas, GeomKind, GridDesc,
-    GroundMapping, HistDtype, PIXEL_SET_EPS, PolygonMask, StatsOptions, Window, ZonalError,
-    ZonalGeom, ZonalGeomParts, ZonalWeights, ZoneGeometry, ec_grid, lonlat_to_dataset_crs,
-    project_mask_to_grid, ring_lon_shifts, snap_near_int, visit_densified_lonlat,
+    GroundMapping, HistDtype, PIXEL_SET_EPS, PolygonMask, PolygonMaskCrsExt, StatsOptions, Window,
+    ZonalError, ZonalGeom, ZonalGeomParts, ZonalWeights, ZoneGeometry, ec_grid,
+    lonlat_to_dataset_crs, project_mask_to_grid, ring_lon_shifts, snap_near_int,
+    visit_densified_lonlat,
 };
 use serde_json::Value;
 
@@ -717,6 +718,204 @@ pub(crate) struct ZarrMaskStatsRequest<'a> {
     pub temporal_gpu: Option<&'a dyn TemporalCubeGpu>,
 }
 
+fn empty_mask_stats(
+    var_name: &str,
+    opts: &StatsOptions,
+    bands: &[(String, ZarrBandSelection)],
+    compiled_exprs: Option<&[(String, crate::ExprProgram)]>,
+) -> Value {
+    if let Some(exprs) = compiled_exprs {
+        let mut out = serde_json::Map::with_capacity(exprs.len());
+        for (i, (name, _)) in exprs.iter().enumerate() {
+            let empty = crate::zonal_native::empty_single_band_stats_json(name, opts);
+            if let Some(v) = empty.get("b1") {
+                out.insert(format!("b{}", i + 1), v.clone());
+            }
+        }
+        return Value::Object(out);
+    }
+    let mut out = serde_json::Map::with_capacity(bands.len());
+    let empty = crate::zonal_native::empty_single_band_stats_json(var_name, opts);
+    if let Some(v) = empty.get("b1") {
+        for (label, _) in bands {
+            out.insert(label.clone(), v.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+fn mask_native_dims(geo: &ZarrGeo, mask: &PolygonMask) -> (u32, u32) {
+    let native = mask.bbox_in_crs(&geo.crs.model).unwrap_or(geo.bounds);
+    crate::plan::dims::native_window_dims(native, geo.bounds, geo.width, geo.height)
+}
+
+/// Apply the polygon preview cap only when the native window needs downsampling.
+/// Leaving dimensions unset preserves native coverage for small windows.
+pub fn apply_mask_max_size(
+    geo: &ZarrGeo,
+    mask: &PolygonMask,
+    opts: &mut StatsOptions,
+    max_size: Option<u32>,
+) {
+    let Some(cap) = max_size else {
+        return;
+    };
+    if cap == 0 || opts.width.is_some() || opts.height.is_some() || mask.is_empty() {
+        return;
+    }
+    let (w, h) = mask_native_dims(geo, mask);
+    if w.max(h) <= cap {
+        return;
+    }
+    let (width, height) =
+        if let Some(dst) = opts.dst_crs.as_ref().filter(|dst| **dst != geo.crs.model) {
+            let Some(bbox) = mask.densified_bbox_in_crs(dst) else {
+                return;
+            };
+            crate::plan::dims::aspect_preserving_dims(bbox, cap)
+        } else {
+            crate::plan::dims::max_size_dims(w, h, cap)
+        };
+    opts.width = Some(width);
+    opts.height = Some(height);
+}
+
+/// Explicit grids must sample the array at destination pixel centers before
+/// evaluating expressions and coverage. Native windows cannot represent that grid.
+async fn sampled_mask_stats<Z: ZarrStore>(
+    ctx: ZarrVarCtx<'_, Z>,
+    req: &ZarrMaskStatsRequest<'_>,
+    caps: &ZarrCaps,
+    bands: &[(String, ZarrBandSelection)],
+    expressions: Option<&[(String, crate::ExprProgram)]>,
+) -> Result<Value, ZarrError> {
+    use super::grid_coords::{ZarrRectCoordsParams, build_zarr_rect_coords};
+    use cogzilla_zonal::{
+        compute_exact_grid_polygon_stats_in_crs, compute_exact_grid_polygon_stats_in_crs_f64,
+    };
+    let geo = req.geo;
+    let mask = req.mask;
+    let opts = &StatsOptions {
+        area_weighted: req.area_weighted,
+        ..req.opts.clone()
+    };
+    let wgs = cogzilla_proj::CrsModel::WGS84;
+    let dst = opts.dst_crs.as_ref().unwrap_or(&wgs);
+    let mut bbox = mask
+        .densified_bbox_in_crs(dst)
+        .ok_or_else(|| ZarrError::InvalidSelection {
+            detail: "cannot project statistics geometry".into(),
+        })?;
+    let (nw, nh) = mask_native_dims(geo, mask);
+
+    for axis in 0..2 {
+        if bbox[axis] == bbox[axis + 2] {
+            let half = if dst.is_geographic() { 1e-5 } else { 1.0 };
+            bbox[axis] -= half;
+            bbox[axis + 2] += half;
+        }
+    }
+    // Preserve native long-side resolution, using destination units for the aspect ratio.
+    let (out_w, out_h) = if opts.dst_crs.is_some() && *dst != geo.crs.model {
+        let dx = bbox[2] - bbox[0];
+        let dy = bbox[3] - bbox[1];
+        let scale = f64::from(nw.max(nh)) / dx.max(dy);
+        crate::plan::dims::resolve_query_dims_f64(dx * scale, dy * scale, opts.width, opts.height)
+    } else {
+        crate::plan::dims::resolve_query_dims(nw, nh, opts.width, opts.height)
+    };
+    let (w, h) = (out_w as usize, out_h as usize);
+    let var = ctx.sel_var;
+    let wide = expressions.is_none() && zarr_meta_needs_f64(var.meta, req.unscale);
+    // Reserve coordinate pairs, live sample planes and coverage/reducer scratch.
+    let planes = expressions.map_or(if wide { 2 } else { 1 }, |_| bands.len() + 1);
+    let _lease = crate::work::acquire_lease_checked(
+        &ctx.caches.working_mem,
+        WorkingMemorySite::StatisticsPolygonPlanes,
+        crate::work::exact_grid_stats_bytes(w, h, planes + 4, opts.area_weighted),
+    )?;
+    let Some(grid) = build_zarr_rect_coords(&ZarrRectCoordsParams {
+        dst_crs: dst,
+        dst_bounds: bbox,
+        geo,
+        out_w,
+        out_h,
+        halo: 0,
+        poly_mask: None,
+        resample: opts.resample,
+    })?
+    else {
+        if req.empty_if_outside {
+            return Ok(empty_mask_stats(&var.name, opts, bands, expressions));
+        }
+        return Err(ZarrError::OutOfBounds {
+            detail: "GeoJSON feature does not intersect Zarr dataset bounds".into(),
+        });
+    };
+    let mut out = serde_json::Map::new();
+    let mut inputs = Vec::new();
+    for (label, selection) in bands {
+        let blocks = ctx
+            .read_grid(
+                selection,
+                &grid,
+                caps,
+                req.nodata,
+                req.unscale,
+                if wide { None } else { req.temporal_gpu },
+            )
+            .await?;
+        let refs = blocks.block_refs();
+        let source = blocks.source(&refs);
+        let stats = if wide {
+            let pixels = grid.sample_plane_cpu_f64(&source, opts.resample);
+            compute_exact_grid_polygon_stats_in_crs_f64(
+                &[(label, &var.name, &pixels)],
+                bbox,
+                dst,
+                w,
+                h,
+                mask,
+                opts,
+            )
+        } else {
+            let pixels = grid.sample_plane_cpu(&source, opts.resample, None);
+            if expressions.is_some() {
+                inputs.push(pixels);
+                continue;
+            }
+            compute_exact_grid_polygon_stats_in_crs(
+                &[(label, &var.name, &pixels)],
+                bbox,
+                dst,
+                w,
+                h,
+                mask,
+                opts,
+            )
+        }
+        .map_err(zonal_err)?;
+        out.insert(label.clone(), stats[label].clone());
+    }
+    if let Some(exprs) = expressions {
+        for (i, (name, prog)) in exprs.iter().enumerate() {
+            let pixels = super::ops::eval_zarr_expr_plane(prog, &inputs, w * h);
+            let stats = compute_exact_grid_polygon_stats_in_crs(
+                &[("b1", name, &pixels)],
+                bbox,
+                dst,
+                w,
+                h,
+                mask,
+                opts,
+            )
+            .map_err(zonal_err)?;
+            out.insert(format!("b{}", i + 1), stats["b1"].clone());
+        }
+    }
+    Ok(Value::Object(out))
+}
+
 pub(crate) async fn compute_zarr_mask_stats_bands_with_ctx<Z: ZarrStore>(
     ctx: ZarrVarCtx<'_, Z>,
     req: &ZarrMaskStatsRequest<'_>,
@@ -745,6 +944,10 @@ pub(crate) async fn compute_zarr_mask_stats_bands_with_ctx<Z: ZarrStore>(
         )?),
         None => None,
     };
+    if !mask.is_empty() && (opts.dst_crs.is_some() || opts.width.is_some() || opts.height.is_some())
+    {
+        return sampled_mask_stats(ctx, req, caps, bands, compiled_exprs.as_deref()).await;
+    }
     let var_name = sel_var.name.as_str();
     let var_meta = sel_var.meta;
     let Some((zone, mut zone_lease)) = PreparedZarrZone::prepare_with_working_mem(
@@ -756,24 +959,12 @@ pub(crate) async fn compute_zarr_mask_stats_bands_with_ctx<Z: ZarrStore>(
         Some(&caches.working_mem),
     )?
     else {
-        if let Some(exprs) = compiled_exprs {
-            let mut out = serde_json::Map::with_capacity(exprs.len());
-            for (i, (name, _)) in exprs.iter().enumerate() {
-                let empty = crate::zonal_native::empty_single_band_stats_json(name, opts);
-                if let Some(v) = empty.get("b1") {
-                    out.insert(format!("b{}", i + 1), v.clone());
-                }
-            }
-            return Ok(Value::Object(out));
-        }
-        let mut out = serde_json::Map::with_capacity(bands.len());
-        let empty = crate::zonal_native::empty_single_band_stats_json(var_name, opts);
-        if let Some(v) = empty.get("b1") {
-            for (label, _) in bands {
-                out.insert(label.clone(), v.clone());
-            }
-        }
-        return Ok(Value::Object(out));
+        return Ok(empty_mask_stats(
+            var_name,
+            opts,
+            bands,
+            compiled_exprs.as_deref(),
+        ));
     };
 
     let win_len = zone.win_w * zone.win_h;

@@ -705,7 +705,7 @@ fn multi_asset_own_expressions_shift_bands_and_compose() {
 }
 
 #[test]
-fn multi_asset_slot_guards_at_15_and_16_boundaries() {
+fn multi_asset_stacks_can_output_the_full_read_budget() {
     let names = strs(&["a", "b"]);
     let opts = [(None, None), (None, None)];
 
@@ -728,8 +728,7 @@ fn multi_asset_slot_guards_at_15_and_16_boundaries() {
         "17 bands over the assets are more than the 16 read at once",
     );
 
-    // 16 slots with no expression and bidx_empty=true exceeds the 15-band output cap.
-    let err_16_no_expr = expand_stac_asset_bidx_plan(
+    let ok_16_no_expr = expand_stac_asset_bidx_plan(
         &names,
         &[8, 8],
         &[SampleType::Uint8; 2],
@@ -741,10 +740,10 @@ fn multi_asset_slot_guards_at_15_and_16_boundaries() {
         true,
         true,
     )
-    .unwrap_err();
-    assert_bad_request(
-        err_16_no_expr,
-        "16 bands over the assets are more than the 15 an answer holds",
+    .unwrap();
+    assert_eq!(
+        ok_16_no_expr.expanded_slots.as_ref().map(Vec::len),
+        Some(16)
     );
 
     // 16 slots with an expression is allowed.

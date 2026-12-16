@@ -368,6 +368,46 @@ fn planar(
 }
 
 #[test]
+fn affine_dataset_mask_replaces_nodata_at_every_resolution() {
+    let spec = GeoTiffSpec {
+        width: 32,
+        height: 2,
+        nodata: Some("0"),
+        ..planar(GeoTiffSample::U8, 1, GeoTiffPhotometric::MinIsBlack, &[])
+    };
+    let options = GeoTiffWriteOptions {
+        tile_size: Some(16),
+        overviews: true,
+        ..Default::default()
+    };
+    let write = |mask| {
+        try_write_geotiff_affine_with_options_and_mask(
+            &spec,
+            [1., 0., 0., 0., -1., 2.],
+            options,
+            Some(mask),
+            |out| out.extend_from_slice(&[0, 100, 100, 100].repeat(16)),
+        )
+    };
+    assert!(matches!(
+        write(vec![255; 63]),
+        Err(cogzilla_codec::CodecError::SizeMismatch {
+            expected: 64,
+            got: 63
+        })
+    ));
+    let mask = [255, 0, 0, 0].repeat(16);
+    let bytes = write(mask.clone()).unwrap();
+    let index = parse_cog(&bytes).unwrap();
+    assert_eq!(index.nodata_f64, None);
+    assert_eq!(index.ifds.len(), 2);
+    for (ifd, expected) in index.ifds.iter().zip([mask, [255, 0].repeat(8)]) {
+        let mask_ifd = ifd.mask_ifd.as_ref().unwrap();
+        assert_eq!(decode_mask_ifd_pixels(&bytes, mask_ifd).unwrap(), expected);
+    }
+}
+
+#[test]
 fn planar_single_band_uint16_is_one_inline_strip() {
     let spec = planar(GeoTiffSample::U16, 1, GeoTiffPhotometric::MinIsBlack, &[]);
     let file = write_and_check(&spec, &pixels(&spec));
@@ -922,4 +962,92 @@ fn checked_geotiff_writer_rejects_invalid_dimensions_and_extra_samples_2835() {
         super::try_write_geotiff(&bad_extra, |_| {}),
         Err(cogzilla_codec::CodecError::Unsupported(_))
     ));
+}
+
+#[test]
+#[cfg(feature = "deflate")]
+fn staged_rewrite_preserves_point_and_band_metadata() {
+    let xml = r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">2.0</Item><Item name="OFFSET" sample="0" role="offset">10.0</Item><Item name="DESCRIPTION" sample="0" role="description">elevation</Item></GDALMetadata>"#;
+    let keys = [
+        1u16, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 2, 3072, 0, 1, 32614,
+    ];
+    let source = crate::fixture::RawTiffBuilder::new(1, 1)
+        .scale_tiepoint([2., 4., 0.], vec![0., 0., 0., 500001., 3999998., 0.])
+        .extra_tag(
+            TAG_GEO_KEY_DIRECTORY,
+            TYPE_SHORT,
+            16,
+            keys.into_iter().flat_map(u16::to_le_bytes).collect(),
+        )
+        .gdal_metadata(xml);
+    let staged = source.clone().pixels_u8(&[7]).build();
+    let float = source
+        .bps(32)
+        .sample_format(3)
+        .pixels_bytes(7f32.to_le_bytes().to_vec())
+        .build();
+    let options = GeoTiffWriteOptions {
+        compression: Compression::Deflate,
+        ..Default::default()
+    };
+    let compressed = try_reencode_staged_geotiff_if_needed(staged.into(), options).unwrap();
+    assert_eq!(
+        parse_cog(&compressed).unwrap().full_res().compression,
+        Compression::Deflate
+    );
+    let retyped = retype_f32_geotiff(&float, SampleType::Uint8, false).unwrap();
+    for file in [&compressed, &retyped] {
+        let idx = parse_cog(file).unwrap();
+        assert_eq!(idx.epsg(), Some(32614));
+        assert_eq!(idx.geo_keys.raster_type, Some(2));
+        let t = idx.full_res().pixel_to_crs;
+        assert_eq!((t.c, t.f), (500000., 4000000.));
+        let ifd = idx.full_res();
+        let (off, len) = ifd.tile_byte_range(0, 0, 0).unwrap();
+        let decoded = cogzilla_codec::decode_tile_rows_exact_unmasked(
+            &file[off as usize..off as usize + len as usize],
+            &ifd.layout,
+            None,
+            1,
+        )
+        .unwrap();
+        assert_eq!(decoded.bands[0].data.get_f64(0), 7.);
+    }
+    let idx = parse_cog(&compressed).unwrap();
+    assert_eq!(idx.scales_f64, [2.]);
+    assert_eq!(idx.offsets_f64, [10.]);
+    assert_eq!(idx.band_descriptions, ["elevation"]);
+    assert_eq!(
+        read_ifd(&compressed).payload(TAG_GDAL_METADATA, TYPE_ASCII),
+        format!("{xml}\0").as_bytes()
+    );
+    let idx = parse_cog(&retyped).unwrap();
+    assert_eq!(idx.scales_f64, [1.]);
+    assert_eq!(idx.offsets_f64, [0.]);
+    assert!(!read_ifd(&retyped).has(TAG_GDAL_METADATA));
+}
+
+#[test]
+fn staging_keeps_exact_colormap_and_photometric() {
+    let colors: Vec<u16> = (0..768).map(|v| v * 79).collect();
+    for photo in [1, 3] {
+        let staged = crate::fixture::RawTiffBuilder::new(1, 1)
+            .geo_projected(32614, 500000., 4000000., 1.)
+            .colormap(colors.clone())
+            .photometric(photo)
+            .pixels_u8(&[7])
+            .build();
+        let file = try_reencode_staged_geotiff_if_needed(
+            staged.into(),
+            GeoTiffWriteOptions {
+                tile_size: Some(16),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ifd = read_ifd(&file);
+        assert_eq!(ifd.shorts(TAG_PHOTOMETRIC), [photo]);
+        assert_eq!(ifd.shorts(TAG_COLOR_MAP), colors);
+        assert_eq!(parse_cog(&file).unwrap().full_res().photometric, photo);
+    }
 }

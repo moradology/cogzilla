@@ -33,7 +33,8 @@ fn quantize_config_parses_dtype_and_astype_and_rejects_invalid() {
             Endianness::Little,
             "c"
         )
-        .unwrap(),
+        .unwrap()
+        .wire,
         (SampleType::Float64, Endianness::Little)
     );
     assert_eq!(
@@ -43,7 +44,8 @@ fn quantize_config_parses_dtype_and_astype_and_rejects_invalid() {
             Endianness::Little,
             "c",
         )
-        .unwrap(),
+        .unwrap()
+        .wire,
         (SampleType::Float32, Endianness::Big)
     );
 
@@ -173,11 +175,14 @@ fn delta_and_astype_configs_validate_dtypes_and_required_fields() {
             Endianness::Little,
             "c"
         )
-        .unwrap(),
+        .unwrap()
+        .wire,
         (SampleType::Int16, Endianness::Big)
     );
     assert_eq!(
-        parse_delta_config(&json!({}), SampleType::Uint8, Endianness::Little, "c").unwrap(),
+        parse_delta_config(&json!({}), SampleType::Uint8, Endianness::Little, "c")
+            .unwrap()
+            .wire,
         (SampleType::Uint8, Endianness::Little)
     );
     assert!(parse_delta_config(&json!({}), SampleType::Bool, Endianness::Little, "c").is_err());
@@ -197,7 +202,8 @@ fn delta_and_astype_configs_validate_dtypes_and_required_fields() {
             SampleType::Float32,
             "c"
         )
-        .unwrap(),
+        .unwrap()
+        .wire,
         (SampleType::Int16, Endianness::Big)
     );
     assert!(parse_astype_config(&json!({}), SampleType::Float32, "c").is_err());
@@ -670,4 +676,27 @@ fn pcodec_validates_dtypes_and_roundtrips_or_rejects_mismatches() {
 fn pcodec_reports_disabled_when_feature_off() {
     assert!(validate_pcodec_dtype(SampleType::Float32, "c").is_err());
     assert!(decode_pcodec(&[], SampleType::Float32, 0, "c").is_err());
+}
+
+#[test]
+fn delta_preserves_leading_negative_zero() {
+    for (dtype, bytes) in [
+        (
+            SampleType::Float16,
+            [0x8000u16.to_ne_bytes(), 0x3c00u16.to_ne_bytes()].concat(),
+        ),
+        (
+            SampleType::Float32,
+            [(-0f32).to_ne_bytes(), 1f32.to_ne_bytes()].concat(),
+        ),
+        (
+            SampleType::Float64,
+            [(-0f64).to_ne_bytes(), 1f64.to_ne_bytes()].concat(),
+        ),
+    ] {
+        assert_eq!(
+            decode_delta(&bytes, dtype, native_endian(), dtype, "0").unwrap(),
+            bytes
+        );
+    }
 }

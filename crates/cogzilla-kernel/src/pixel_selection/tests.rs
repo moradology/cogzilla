@@ -177,6 +177,19 @@ fn no_scenes_is_no_picture() {
 }
 
 #[test]
+fn first_bbox_waits_for_every_band_and_preserves_exact_values() {
+    let mut fold = Fold::<Option<u64>>::try_new(Selection::First, 2, 2, None).unwrap();
+    let high = Some(u64::MAX - 1);
+    assert!(!fold.add_pixels(&[None, high, high, None], true));
+    assert!(!fold.add_pixels(&[Some(7), Some(8), Some(9), None], true));
+    assert!(fold.add_pixels(&[Some(1); 4], true));
+    assert_eq!(
+        fold.finish().unwrap().values,
+        [Some(7), high, high, Some(1)]
+    );
+}
+
+#[test]
 fn first_keeps_the_first_value_and_knows_when_it_is_done() {
     let mut fold = Fold::<f32>::try_new(Selection::First, 1, 4, None).expect("valid fold");
     assert!(!fold.is_done());

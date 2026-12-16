@@ -168,3 +168,35 @@ fn reexported_ndjson_and_zones_url_guards_work() {
     assert!(reject_zones_url_with_body(Some("s3://b/z.fgb"), b"").is_ok());
     assert!(reject_zones_url_with_body(Some("s3://b/z.fgb"), b"{}").is_err());
 }
+
+#[test]
+fn statistics_accept_quality_prefers_acceptable_formats() {
+    for q in ["0", "0.0", "0.000", "1.001", "0.0001", "-1", "NaN"] {
+        let h = format!("application/geo+json, application/x-ndjson;q={q}");
+        assert!(!wants_ndjson(Some(&h), None), "{h}");
+    }
+    for (h, ndjson) in [
+        (
+            "application/x-ndjson;q=0.3, application/geo+json;q=0.4",
+            false,
+        ),
+        (
+            "application/geo+json;q=0.099, APPLICATION/NDJSON; charset=utf-8; Q=0.1",
+            true,
+        ),
+        ("application/json, application/x-ndjson;q=0.1", false),
+        ("application/x-ndjson;q=0, */*", false),
+        ("application/ndjson;q=0.000", false),
+        ("application/ndjson;q=0.001", true),
+        (
+            "application/x-ndjson;q=1.000, application/geo+json;q=0.999",
+            true,
+        ),
+        ("application/x-ndjson;q=0.2, application/*;q=0.9", false),
+        ("application/geo+json;q=0, application/*", true),
+        ("application/geo+json, application/ndjson", true),
+        ("*/*", false),
+    ] {
+        assert_eq!(wants_ndjson(Some(h), None), ndjson, "{h}");
+    }
+}

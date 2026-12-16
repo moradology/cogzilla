@@ -31,8 +31,6 @@ mod tiles;
 
 use cogzilla_tiler::stac::route_ops::resolve_stac_header_assets;
 
-use crate::stac::AssetSpec;
-
 pub(super) struct StacContext<'a> {
     pub(super) route_mode: StacRouteMode<'a>,
     pub(super) pgstac_item: Option<Arc<StacItem>>,
@@ -44,7 +42,7 @@ pub(super) async fn handle<B>(
     ctx: RequestCtx<'_>,
     method: Method,
     sub: &[&str],
-    pq: ParsedQuery,
+    mut pq: ParsedQuery,
     stac: StacContext<'_>,
     req: Request<B>,
 ) -> Resp
@@ -74,21 +72,47 @@ where
     let engine = Arc::clone(engine);
     let StacContext {
         route_mode,
-        mut pgstac_item,
+        pgstac_item,
         #[cfg(feature = "pgstac")]
         pgstac_item_extent,
     } = stac;
+    let mut stac_source = match pgstac_item.clone() {
+        Some(item) => StacSource::Item(item),
+        None => match StacSource::from_urls(pq.urls.clone()) {
+            Ok(src) => src,
+            Err(e) => return error_to_http_response(&e),
+        },
+    };
+
+    // Multi-epoch requests bind names separately in each epoch's planner.
+    if !stac_source.is_multi_epoch() && pq.asset_entries.iter().any(|e| e.band_names.is_some()) {
+        let item = match stac_source.load(&engine).await {
+            Ok(item) => item,
+            Err(e) => return error_to_http_response(&e),
+        };
+        if let Err(e) = helpers::bind_stac_band_names(&mut pq, &item) {
+            return error_to_http_response(&e);
+        }
+        stac_source = StacSource::Item(item);
+    }
+    #[cfg(feature = "pgstac")]
+    let point_inputs = if route_mode.is_pgstac_item()
+        && matches!(sub, ["point", _])
+        && pgstac::asset_math_asked(query_pairs)
+    {
+        match pgstac::point_asset_math_reads(&mut pq, query_pairs) {
+            Ok(inputs) => inputs,
+            Err(resp) => return resp,
+        }
+    } else {
+        Vec::new()
+    };
+    #[cfg(not(feature = "pgstac"))]
+    let point_inputs = Vec::new();
     let stac_array = array_asked(&pq, sub.last());
     let stac_has_typed_retype = matches!(stac_array, Some(ArrayAsked::Typed(..)));
 
     if method == Method::GET && matches!(sub, ["tiles", _, _, _, _] | ["tiles", _, _, _]) {
-        let stac_source = match pgstac_item.take() {
-            Some(item) => StacSource::Item(item),
-            None => match StacSource::from_urls(pq.urls.clone()) {
-                Ok(src) => src,
-                Err(e) => return error_to_http_response(&e),
-            },
-        };
         let (tms, zs, xs, ys) = match sub {
             ["tiles", tms, zs, xs, ys] => (*tms, *zs, *xs, *ys),
             ["tiles", zs, xs, ys] => ("WebMercatorQuad", *zs, *xs, *ys),
@@ -118,18 +142,7 @@ where
     #[cfg(feature = "pgstac")]
     let stac_x_assets = pq.assets.clone();
     let (stac_urls_hdr, stac_item_hdr) = (pq.urls.clone(), pgstac_item.clone());
-    let stac_specs: Vec<AssetSpec> = pq
-        .asset_entries
-        .iter()
-        .map(|e| AssetSpec {
-            name: e.name.clone(),
-            bands: e.bands.clone(),
-            expression: e.expression.clone(),
-            variable: e.variable.clone(),
-            group: e.group.clone(),
-            sel: e.sel.clone(),
-        })
-        .collect();
+    let stac_specs = crate::stac::asset_specs(&pq.asset_entries);
     let (stac_req_assets, stac_req_bidx_by_name, stac_req_bidx, stac_req_expr) = (
         pq.assets.clone(),
         pq.asset_bidx_by_name.clone(),
@@ -152,14 +165,6 @@ where
         {
             attach_x_assets(resp, &names);
         }
-    };
-
-    let stac_source = match pgstac_item.take() {
-        Some(item) => StacSource::Item(item),
-        None => match StacSource::from_urls(pq.urls.clone()) {
-            Ok(src) => src,
-            Err(e) => return error_to_http_response(&e),
-        },
     };
 
     if (method == Method::POST && sub == ["statistics"])
@@ -307,7 +312,15 @@ where
             .await
         }
         (Method::GET, ["point", coord]) => {
-            point::handle_point(&engine, &stac_source, route_mode.as_prefix(), &pq, coord).await
+            point::handle_point(
+                &engine,
+                &stac_source,
+                route_mode.as_prefix(),
+                &pq,
+                coord,
+                &point_inputs,
+            )
+            .await
         }
         (Method::GET, [p]) if *p == "preview" || p.starts_with("preview.") => {
             let rctx = render::StacRenderCtx {
@@ -386,10 +399,9 @@ where
                 || StacSource::Urls(stac_urls_hdr.clone()),
                 |i| StacSource::Item(i.clone()),
             );
-            Ok((
-                stac_source_array_in_its_type(&engine, stac_array, &source, data).await,
-                ct,
-            ))
+            stac_source_array_in_its_type(&engine, stac_array, &source, data)
+                .await
+                .map(|data| (data, ct))
         }
         res => res,
     };

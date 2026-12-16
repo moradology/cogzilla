@@ -32,7 +32,6 @@ use crate::plan::{DatasetStatistics, DatasetStatsOpts};
 use crate::reader::json_to_band_stats;
 
 use super::cache::{ZarrCaches, ZarrSourceRevision};
-#[cfg(feature = "zonal")]
 use super::ctx::ZarrVarCtx;
 use super::grid_coords::ZarrRectCoordsParams;
 #[cfg(feature = "zonal")]
@@ -225,7 +224,19 @@ impl<S: ByteStore> OpenedZarrAsset<S> {
             nodata: self.meta.effective_nodata(),
             band_descriptions: vec![self.variable.clone()],
             crs: Some(self.geo.crs.model.clone()),
-            native_affine: None,
+            // Zarr reads require north-up targets. Reverse descending X or
+            // ascending Y at the outer edge, leaving source indexing to the sampler.
+            native_affine: self.geo.regular_affine().copied().map(|mut a| {
+                if a.a < 0.0 {
+                    a.c += a.a * f64::from(self.geo.width);
+                    a.a = -a.a;
+                }
+                if a.e > 0.0 {
+                    a.f += a.e * f64::from(self.geo.height);
+                    a.e = -a.e;
+                }
+                a
+            }),
         }
     }
 
@@ -481,7 +492,7 @@ pub async fn sample_zarr_plane<S: ByteStore>(
         return Ok(vec![f32::NAN; n_px]);
     };
     let variable = z.selected_variable();
-    let ctx = super::ctx::ZarrVarCtx::new(&z.store, &z.caches, &variable);
+    let ctx = ZarrVarCtx::new(&z.store, &z.caches, &variable);
     let selection = super::selection::ZarrBandSelection::Single(z.pinned.clone());
     let wb = ctx
         .read_grid(&selection, &built, &z.caps, nodata_override, unscale, None)
@@ -534,6 +545,20 @@ pub async fn query_zarr_point_value<S: ByteStore>(
     };
     let (col, row) = (col as i32, row as i32);
 
+    if !unscale && matches!(z.dtype, SampleType::Int64 | SampleType::Uint64) {
+        let variable = z.selected_variable();
+        let n = ZarrVarCtx::new(&z.store, &z.caches, &variable)
+            .read_integer_point(&z.pinned, col, row, &z.caps, nodata_override)
+            .await
+            .map_err(zarr_err_to_tiler_err)?;
+        return Ok(PointResult {
+            coordinates: [orig_x, orig_y],
+            values: vec![n.as_ref().and_then(serde_json::Number::as_f64)],
+            exact_values: vec![n],
+            band_names: vec!["b1".into()],
+        });
+    }
+
     let wb = read_asset_window(
         z,
         col as u32,
@@ -556,6 +581,7 @@ pub async fn query_zarr_point_value<S: ByteStore>(
     };
 
     Ok(PointResult {
+        exact_values: vec![],
         coordinates: [orig_x, orig_y],
         values: vec![val],
         band_names: vec!["b1".into()],
@@ -619,14 +645,32 @@ pub async fn compute_zarr_asset_stats_json<S: ByteStore>(
             let oh = ((ifd_h as f64 * scale).round() as u32).clamp(1, 4096);
             (ow, oh)
         });
+    let _ = stats;
+    let grid = downsample_dims
+        .map(|(w, h)| GeoBox::from_bbox(z.geo.bounds, z.geo.crs.model.clone(), w, h))
+        .transpose()?;
+    compute_zarr_grid_stats(gpu, z, grid.as_ref(), unscale, nodata_override, opts).await
+}
+
+#[cfg(feature = "zonal")]
+pub(crate) async fn compute_zarr_grid_stats<S: ByteStore>(
+    gpu: Option<&GpuBackend>,
+    z: &OpenedZarrAsset<S>,
+    grid: Option<&GeoBox>,
+    unscale: bool,
+    nodata_override: Option<f64>,
+    opts: &StatsOptions,
+) -> Result<Value, TilerError> {
+    let ifd_w = z.meta.shape[z.dims.x_axis] as u32;
+    let ifd_h = z.meta.shape[z.dims.y_axis] as u32;
     if z.needs_f64_sampling(unscale) {
-        let pixels = if let Some((ow, oh)) = downsample_dims {
+        let pixels = if let Some(grid) = grid {
             let Some(built) = build_zarr_rect_coords(&ZarrRectCoordsParams {
-                dst_crs: &z.geo.crs.model,
-                dst_bounds: z.geo.bounds,
+                dst_crs: &grid.crs,
+                dst_bounds: grid.bounds(),
                 geo: &z.geo,
-                out_w: ow,
-                out_h: oh,
+                out_w: grid.width,
+                out_h: grid.height,
                 halo: 0,
                 poly_mask: None,
                 resample: cogzilla_kernel::ResampleMode::Nearest,
@@ -669,13 +713,13 @@ pub async fn compute_zarr_asset_stats_json<S: ByteStore>(
         let st = compute_f64_band_stats(&pixels, &z.variable, opts);
         return Ok(json!({ "b1": st }));
     }
-    let plane: Vec<f32> = if let Some((ow, oh)) = downsample_dims {
+    let plane: Vec<f32> = if let Some(grid) = grid {
         sample_zarr_plane(
             z,
-            z.geo.bounds,
-            &z.geo.crs.model,
-            ow,
-            oh,
+            grid.bounds(),
+            &grid.crs,
+            grid.width,
+            grid.height,
             None,
             cogzilla_kernel::ResampleMode::Nearest,
             effective_zarr_nodata(z.dtype, nodata_override),
@@ -689,7 +733,6 @@ pub async fn compute_zarr_asset_stats_json<S: ByteStore>(
         let src = asset_band_source(&wb, &refs, unscale);
         crate::zarr::render_encode::sample_window_f32(&src, 0, 0, ifd_w as usize, ifd_h as usize)
     };
-    let _ = stats;
     let st = compute_f32_band_stats_with_gpu(gpu, &plane, &z.variable, opts);
     Ok(json!({ "b1": st }))
 }

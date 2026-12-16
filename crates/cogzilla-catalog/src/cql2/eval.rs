@@ -1222,147 +1222,41 @@ where
     }
 }
 
-/// Strip diacritical marks while preserving letter case (for OGC CQL2 `ACCENTI`).
-///
-/// Handles both precomposed Latin characters (Latin-1 Supplement, Latin Extended-A,
-/// common Latin Extended-B, and Latin Extended Additional) and decomposed Unicode
-/// combining diacritical marks (`Mn`), leaving ASCII and letter case untouched.
-fn fold_accents(s: &str) -> String {
-    if s.is_ascii() {
-        return s.to_string();
-    }
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if is_combining_diacritic(c) {
-            continue;
-        }
-        out.push(strip_latin_diacritic(c));
-    }
-    out
-}
-
-#[inline]
+// Other Unicode marks include kana voicing marks and Indic vowel signs.
 fn is_combining_diacritic(c: char) -> bool {
     matches!(
-        c,
-        '\u{0300}'..='\u{036F}'
-            | '\u{1AB0}'..='\u{1AFF}'
-            | '\u{1DC0}'..='\u{1DFF}'
-            | '\u{20D0}'..='\u{20FF}'
-            | '\u{FE20}'..='\u{FE2F}'
+        c as u32,
+        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F
     )
 }
 
-#[inline]
-fn strip_latin_diacritic(c: char) -> char {
-    match c {
-        // Latin-1 Supplement (U+00C0..=U+00FF)
-        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => 'A',
-        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
-        'Ç' => 'C',
-        'ç' => 'c',
-        'È' | 'É' | 'Ê' | 'Ë' => 'E',
-        'è' | 'é' | 'ê' | 'ë' => 'e',
-        'Ì' | 'Í' | 'Î' | 'Ï' => 'I',
-        'ì' | 'í' | 'î' | 'ï' => 'i',
-        'Ñ' => 'N',
-        'ñ' => 'n',
-        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' => 'O',
-        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => 'o',
-        'Ù' | 'Ú' | 'Û' | 'Ü' => 'U',
-        'ù' | 'ú' | 'û' | 'ü' => 'u',
-        'Ý' => 'Y',
-        'ý' | 'ÿ' => 'y',
-        // Latin Extended-A (U+0100..=U+017F)
-        'Ā' | 'Ă' | 'Ą' => 'A',
-        'ā' | 'ă' | 'ą' => 'a',
-        'Ć' | 'Ĉ' | 'Ċ' | 'Č' => 'C',
-        'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
-        'Ď' | 'Đ' => 'D',
-        'ď' | 'đ' => 'd',
-        'Ē' | 'Ĕ' | 'Ė' | 'Ę' | 'Ě' => 'E',
-        'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
-        'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' => 'G',
-        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
-        'Ĥ' | 'Ħ' => 'H',
-        'ĥ' | 'ħ' => 'h',
-        'Ĩ' | 'Ī' | 'Ĭ' | 'Į' | 'İ' => 'I',
-        'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
-        'Ĵ' => 'J',
-        'ĵ' => 'j',
-        'Ķ' => 'K',
-        'ķ' => 'k',
-        'Ĺ' | 'Ļ' | 'Ľ' | 'Ŀ' | 'Ł' => 'L',
-        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => 'l',
-        'Ń' | 'Ņ' | 'Ň' => 'N',
-        'ń' | 'ņ' | 'ň' => 'n',
-        'Ō' | 'Ŏ' | 'Ő' => 'O',
-        'ō' | 'ŏ' | 'ő' => 'o',
-        'Ŕ' | 'Ŗ' | 'Ř' => 'R',
-        'ŕ' | 'ŗ' | 'ř' => 'r',
-        'Ś' | 'Ŝ' | 'Ş' | 'Š' => 'S',
-        'ś' | 'ŝ' | 'ş' | 'š' => 's',
-        'Ţ' | 'Ť' | 'Ŧ' => 'T',
-        'ţ' | 'ť' | 'ŧ' => 't',
-        'Ũ' | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' => 'U',
-        'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
-        'Ŵ' => 'W',
-        'ŵ' => 'w',
-        'Ŷ' | 'Ÿ' => 'Y',
-        'ŷ' => 'y',
-        'Ź' | 'Ż' | 'Ž' => 'Z',
-        'ź' | 'ż' | 'ž' => 'z',
-        // Common Latin Extended-B precomposed diacritics
-        'Ǎ' | 'Ǟ' | 'Ǡ' | 'Ǻ' | 'Ȁ' | 'Ȃ' | 'Ȧ' => 'A',
-        'ǎ' | 'ǟ' | 'ǡ' | 'ǻ' | 'ȁ' | 'ȃ' | 'ȧ' => 'a',
-        'Ǧ' | 'Ǵ' => 'G',
-        'ǧ' | 'ǵ' => 'g',
-        'Ǐ' | 'Ȉ' | 'Ȋ' => 'I',
-        'ǐ' | 'ȉ' | 'ȋ' => 'i',
-        'ǰ' => 'j',
-        'Ǩ' => 'K',
-        'ǩ' => 'k',
-        'Ǹ' => 'N',
-        'ǹ' => 'n',
-        'Ǒ' | 'Ǫ' | 'Ǭ' | 'Ǿ' | 'Ȍ' | 'Ȏ' | 'Ȫ' | 'Ȭ' | 'Ȯ' | 'Ȱ' => 'O',
-        'ǒ' | 'ǫ' | 'ǭ' | 'ǿ' | 'ȍ' | 'ȏ' | 'ȫ' | 'ȭ' | 'ȯ' | 'ȱ' => 'o',
-        'Ȑ' | 'Ȓ' => 'R',
-        'ȑ' | 'ȓ' => 'r',
-        'Ș' => 'S',
-        'ș' => 's',
-        'Ț' => 'T',
-        'ț' => 't',
-        'Ǔ' | 'Ǖ' | 'Ǘ' | 'Ǚ' | 'Ǜ' | 'Ȕ' | 'Ȗ' => 'U',
-        'ǔ' | 'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' | 'ȕ' | 'ȗ' => 'u',
-        'Ȳ' => 'Y',
-        'ȳ' => 'y',
-        'Ȩ' | 'Ȅ' | 'Ȇ' => 'E',
-        'ȩ' | 'ȅ' | 'ȇ' => 'e',
-        'Ȟ' => 'H',
-        'ȟ' => 'h',
-        // Latin Extended Additional (Vietnamese & common European)
-        'Ạ' | 'Ả' | 'Ấ' | 'Ầ' | 'Ẩ' | 'Ẫ' | 'Ậ' | 'Ắ' | 'Ằ' | 'Ẳ' | 'Ẵ' | 'Ặ' => {
-            'A'
-        }
-        'ạ' | 'ả' | 'ấ' | 'ầ' | 'ẩ' | 'ẫ' | 'ậ' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' => {
-            'a'
-        }
-        'Ẹ' | 'Ẻ' | 'Ẽ' | 'Ế' | 'Ề' | 'Ể' | 'Ễ' | 'Ệ' => 'E',
-        'ẹ' | 'ẻ' | 'ẽ' | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' => 'e',
-        'Ỉ' | 'Ị' => 'I',
-        'ỉ' | 'ị' => 'i',
-        'Ọ' | 'Ỏ' | 'Ố' | 'Ồ' | 'Ổ' | 'Ỗ' | 'Ộ' | 'Ớ' | 'Ờ' | 'Ở' | 'Ỡ' | 'Ợ' => {
-            'O'
-        }
-        'ọ' | 'ỏ' | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' | 'ớ' | 'ờ' | 'ở' | 'ỡ' | 'ợ' => {
-            'o'
-        }
-        'Ụ' | 'Ủ' | 'Ứ' | 'Ừ' | 'Ử' | 'Ữ' | 'Ự' => 'U',
-        'ụ' | 'ủ' | 'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' => 'u',
-        'Ỳ' | 'Ỵ' | 'Ỷ' | 'Ỹ' => 'Y',
-        'ỳ' | 'ỵ' | 'ỷ' | 'ỹ' => 'y',
-        _ => c,
+/// Strip diacritical marks while preserving letter case (for OGC CQL2 `ACCENTI`).
+fn fold_accents(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+
+    if s.is_ascii() {
+        return s.to_string();
     }
+    s.nfd()
+        .filter(|&c| !is_combining_diacritic(c))
+        // Restore syllables such as Hangul so LIKE treats each as one character.
+        .nfc()
+        // Preserve existing folds for letters without a canonical decomposition.
+        .map(|c| match c {
+            'Ø' => 'O',
+            'ø' => 'o',
+            'Đ' => 'D',
+            'đ' => 'd',
+            'Ħ' => 'H',
+            'ħ' => 'h',
+            'ı' => 'i',
+            'Ŀ' | 'Ł' => 'L',
+            'ŀ' | 'ł' => 'l',
+            'Ŧ' => 'T',
+            'ŧ' => 't',
+            _ => c,
+        })
+        .collect()
 }
 
 fn like_match(text: &str, pattern: &str) -> bool {

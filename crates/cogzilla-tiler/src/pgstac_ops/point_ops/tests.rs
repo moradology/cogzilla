@@ -31,6 +31,10 @@ fn point_expression_evaluates_arithmetic_multi_output_nulls_and_errors() {
     let (vals, _, _) = point_expression("b1+b2", &[Value::Null, json!(30.0)], &descs).unwrap();
     assert_eq!(vals, vec![Value::Null]);
 
+    let (vals, _, _) = point_expression("b1;b2", &[Value::Null, json!(30.)], &descs).unwrap();
+    assert_eq!(vals, vec![Value::Null, Value::Null]);
+    let (vals, _, _) = point_expression("b2;B2", &[Value::Null, json!(30.)], &descs).unwrap();
+    assert_eq!(vals, vec![json!(30.), json!(30.)]);
     // Invalid expression returns BadRequest
     let err = point_expression("b1 +* b2", &[json!(1.0), json!(2.0)], &descs).unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(_)));
@@ -124,7 +128,8 @@ fn apply_point_asset_math_handles_noop_errors_and_per_asset_expressions() {
         false,
     )
     .unwrap();
-    assert_eq!(ok_doc["values"], json!([12.0, Value::Null, 20.0]));
+    // Both outputs of asset a use its shared mask. Asset b is independent.
+    assert_eq!(ok_doc["values"], json!([null, null, 20.0]));
     assert_eq!(ok_doc["band_names"], json!(["b1", "b2", "b3"]));
     assert_eq!(ok_doc["band_descriptions"].as_array().unwrap().len(), 3);
 }

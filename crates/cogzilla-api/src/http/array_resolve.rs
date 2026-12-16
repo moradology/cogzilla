@@ -7,6 +7,7 @@ use crate::stac::StacSource;
 use bytes::Bytes;
 use cogzilla_tiler::OutputFormat;
 use cogzilla_tiler::TilerError;
+use cogzilla_tiler::array_type::ArrayRule;
 use cogzilla_tiler::geotiff::GeoTiffWriteOptions;
 use cogzilla_tiler::output::array as tiler_ar;
 use hyper::Response;
@@ -56,7 +57,17 @@ pub(super) fn shown_array(
     pq: &ParsedQuery,
     first: Option<&cogzilla_tiler::OpenedCog>,
     data: &[u8],
-) -> Option<Bytes> {
+) -> Result<Option<Bytes>, TilerError> {
+    if cogzilla_tiler::output::select::is_geotiff(data) {
+        return tiler_ar::rescale_expression_geotiff(
+            data,
+            &pq.numeric_rescales()?,
+            pq.return_mask,
+            pq.geotiff_write_options(),
+        )
+        .ok_or_else(|| TilerError::Internal("failed to rescale staged GeoTIFF".into()))
+        .map(Some);
+    }
     let spec = tiler_ar::ShownPaintSpec {
         return_mask: pq.return_mask,
         colormap: pq.colormap,
@@ -65,25 +76,29 @@ pub(super) fn shown_array(
         rescale_ranges: pq.numeric_rescales().unwrap_or_default(),
         color_formula: pq.color_formula.as_deref(),
     };
-    tiler_ar::shown_array_bytes(&spec, data, |req| match first {
-        Some(f) => resolve_custom_lut(pq, f, req).ok(),
-        None => pq
-            .custom_colormap_json
-            .as_deref()
-            .map(|j| {
-                cogzilla_tiler::plan::dims::parse_custom_colormap(
-                    j,
-                    !pq.rescale.is_empty(),
-                    cogzilla_tiler::plan::dims::colormap_json_kind(
-                        pq.colormap_type_linear,
-                        pq.colormap_space,
-                    ),
-                )
-            })
-            .transpose()
-            .ok()
-            .map(Option::flatten),
-    })
+    Ok(tiler_ar::shown_array_bytes(
+        &spec,
+        data,
+        |req| match first {
+            Some(f) => resolve_custom_lut(pq, f, req).ok(),
+            None => pq
+                .custom_colormap_json
+                .as_deref()
+                .map(|j| {
+                    cogzilla_tiler::plan::dims::parse_custom_colormap(
+                        j,
+                        !pq.rescale.is_empty(),
+                        cogzilla_tiler::plan::dims::colormap_json_kind(
+                            pq.colormap_type_linear,
+                            pq.colormap_space,
+                        ),
+                    )
+                })
+                .transpose()
+                .ok()
+                .map(Option::flatten),
+        },
+    ))
 }
 
 async fn resolve_shown(
@@ -118,7 +133,7 @@ fn apply_asked<A: StacAssetLike>(
     assets: &[A],
     expr: Option<&str>,
     data: Bytes,
-) -> Bytes {
+) -> Result<Bytes, TilerError> {
     tiler_ar::apply_array_asked(
         Some(asked),
         assets,
@@ -133,9 +148,9 @@ pub(super) async fn cog_array_in_its_type(
     asked: Option<ArrayAsked>,
     source: CogSource<'_>,
     data: Bytes,
-) -> Bytes {
+) -> Result<Bytes, TilerError> {
     let Some(asked) = asked.filter(|_| may_be_f32_array(&data)) else {
-        return data;
+        return Ok(data);
     };
     let Ok(cogs) = source
         .open(engine, asked.shown_nodata(|pq| pq.nodata), None, None)
@@ -155,9 +170,9 @@ pub(super) async fn stac_items_array_in_its_type(
     asked: Option<ArrayAsked>,
     items: &[Arc<crate::stac::StacItem>],
     data: Bytes,
-) -> Bytes {
+) -> Result<Bytes, TilerError> {
     let Some(asked) = asked.filter(|_| may_be_f32_array(&data)) else {
-        return data;
+        return Ok(data);
     };
     let (pq_ref, expr, nodata) = asked.expr_and_nodata(|pq| pq.expr_raw.clone(), |pq| pq.nodata);
     let open_opts = pq_ref.stac_zarr_open_opts(nodata, true);
@@ -205,10 +220,20 @@ pub(super) async fn stac_items_array_in_its_type(
     let Some((assets, rw, sb, names_opt)) = resolved else {
         return asked.fallback(data, ParsedQuery::geotiff_write_options);
     };
-    let asked = match names_opt.as_deref() {
+    let mut asked = match names_opt.as_deref() {
         Some(names) => asked.remap_staged_if_needed(names),
         None => asked,
     };
+    if let ArrayAsked::Typed(ArrayRule::Data { unscale: false, .. }, _, None, false, None, None, pq) =
+        &mut asked
+        && let Some(names) = &names_opt
+        && assets.len() > 1
+        && !cogzilla_tiler::output::select::is_geotiff(&data)
+    {
+        // Match the renderer's logical slots before applying the global bidx.
+        let (expanded, _) = expand_stac_asset_bidx(pq, names, assets, rw.clone(), true)?;
+        return apply_asked(asked, &expanded, rw.as_deref(), data);
+    }
     let asked = match asked {
         ArrayAsked::Shown(mut pq)
             if pq.has_percentile_rescale() && assets.iter().all(|a| a.as_cog().is_some()) =>
@@ -244,7 +269,7 @@ pub(super) async fn mosaic_array_in_its_type(
     sel: cogzilla_tiler::Selection,
     data: Bytes,
     headers: Option<&cogzilla_tiler::mosaic::render_ops::MosaicHeaders>,
-) -> Bytes {
+) -> Result<Bytes, TilerError> {
     tiler_ar::apply_mosaic_array_asked(
         asked,
         urls,
@@ -286,9 +311,9 @@ pub(super) async fn stac_source_array_in_its_type(
     asked: Option<ArrayAsked>,
     source: &StacSource,
     data: Bytes,
-) -> Bytes {
+) -> Result<Bytes, TilerError> {
     let Some(asked) = asked.filter(|_| may_be_f32_array(&data)) else {
-        return data;
+        return Ok(data);
     };
     match source.load_epochs(engine).await {
         Ok(items) => stac_items_array_in_its_type(engine, Some(asked), &items, data).await,

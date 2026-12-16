@@ -148,12 +148,12 @@ impl TileWindow {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct StitchTileSpec<T = f32> {
+pub(crate) struct StitchTileSpec {
     pub(crate) band_in_tile: usize,
     pub(crate) tile_w: usize,
     pub(crate) tile_h: usize,
     pub(crate) eff_nodata: Option<f64>,
-    pub(crate) scale_off: Option<(T, T)>,
+    pub(crate) scale_off: Option<(f64, f64)>,
 }
 
 impl TileWindow {
@@ -192,7 +192,7 @@ impl TileWindow {
         &self,
         probe: &cogzilla_rt::work::CancelProbe,
         tiles: &[Option<Arc<DecodedTile>>],
-        spec: StitchTileSpec<f32>,
+        spec: StitchTileSpec,
         dst: &mut [f32],
     ) -> Result<(), cogzilla_rt::WorkError> {
         self.for_each_tile_rect(
@@ -202,7 +202,7 @@ impl TileWindow {
             spec.tile_w,
             spec.tile_h,
             |data, lx0, ly0, w, h, dx0, dy0| {
-                cogzilla_kernel::copy_band_data_rect_to_f32(
+                cogzilla_kernel::copy_band_data_rect_to_f32_with_f64_scale(
                     data,
                     spec.tile_w,
                     lx0,
@@ -225,7 +225,7 @@ impl TileWindow {
         &self,
         probe: &cogzilla_rt::work::CancelProbe,
         tiles: &[Option<Arc<DecodedTile>>],
-        spec: StitchTileSpec<f32>,
+        spec: StitchTileSpec,
     ) -> Result<Vec<f32>, cogzilla_rt::WorkError> {
         probe.check()?;
         let mut pixels = vec![f32::NAN; self.n_px];
@@ -237,7 +237,7 @@ impl TileWindow {
         &self,
         probe: &cogzilla_rt::work::CancelProbe,
         tiles: &[Option<Arc<DecodedTile>>],
-        spec: StitchTileSpec<f64>,
+        spec: StitchTileSpec,
         dst: &mut [f64],
     ) -> Result<(), cogzilla_rt::WorkError> {
         self.for_each_tile_rect(
@@ -270,22 +270,13 @@ impl TileWindow {
         &self,
         probe: &cogzilla_rt::work::CancelProbe,
         tiles: &[Option<Arc<DecodedTile>>],
-        spec: StitchTileSpec<f64>,
+        spec: StitchTileSpec,
     ) -> Result<Vec<f64>, cogzilla_rt::WorkError> {
         probe.check()?;
         let mut pixels = vec![f64::NAN; self.n_px];
         self.stitch_tiles_into_f64(probe, tiles, spec, &mut pixels)?;
         Ok(pixels)
     }
-}
-
-pub(crate) fn scale_offset(cog: &OpenedCog, b0: usize, unscale: bool) -> Option<(f32, f32)> {
-    unscale.then(|| {
-        (
-            cog.index.scales.get(b0).copied().unwrap_or(1.0),
-            cog.index.offsets.get(b0).copied().unwrap_or(0.0),
-        )
-    })
 }
 
 pub(crate) fn scale_offset_f64(cog: &OpenedCog, b0: usize, unscale: bool) -> Option<(f64, f64)> {
@@ -315,26 +306,6 @@ pub(crate) fn needed_expr_bands(exprs: &[(String, crate::ExprProgram)]) -> Vec<u
     needed
 }
 
-/// Insert the `area` / `length` fields of an empty zone of `kind` (`area: 0.0` for polygons,
-/// `area: null` plus `length: 0.0` for lines, `area: null` for points).
-pub(crate) fn insert_empty_geom_fields(
-    kind: GeomKind,
-    o: &mut serde_json::Map<String, serde_json::Value>,
-) {
-    match kind {
-        GeomKind::Polygon => {
-            o.insert("area".into(), serde_json::json!(0.0));
-        }
-        GeomKind::Line => {
-            o.insert("area".into(), serde_json::Value::Null);
-            o.insert("length".into(), serde_json::json!(0.0));
-        }
-        GeomKind::Point => {
-            o.insert("area".into(), serde_json::Value::Null);
-        }
-    }
-}
-
 /// Build one empty band-statistics JSON entry (`count = 0`, null summary fields,
 /// plus geometry-specific `area`/`length` fields or `"area": null` when `geom_kind` is `None`).
 pub(crate) fn empty_band_stats_json(
@@ -345,7 +316,7 @@ pub(crate) fn empty_band_stats_json(
     let mut empty = compute_f32_band_stats(&[], desc, opts);
     if let Some(o) = empty.as_object_mut() {
         match geom_kind {
-            Some(kind) => insert_empty_geom_fields(kind, o),
+            Some(kind) => crate::polygon_stats::insert_empty_geom_fields(kind, o),
             None => {
                 o.insert("area".into(), serde_json::Value::Null);
             }
@@ -512,7 +483,8 @@ impl ExactGeomContext {
         gpu: Option<&GpuBackend>,
         stats: &EngineStats,
     ) -> Result<serde_json::Value, ZonalError> {
-        if let Some(area_model) = self.geom.full_cell_areas()
+        if exprs.len() == 1
+            && let Some(area_model) = self.geom.full_cell_areas()
             && let Some(gpu) = gpu
             && let Some(vals) = try_gpu_weighted_polygon_exprs(
                 gpu,
@@ -536,9 +508,29 @@ impl ExactGeomContext {
         }
 
         let cov = self.cov();
+        let valid = (exprs.len() > 1).then(|| {
+            let mut valid = vec![true; cov.len()];
+            for b in needed_expr_bands(exprs) {
+                let Some((_, plane)) = band_bufs.iter().find(|(id, _)| *id == b) else {
+                    valid.fill(false);
+                    break;
+                };
+                for (ok, v) in valid.iter_mut().zip(plane) {
+                    *ok &= v.is_finite();
+                }
+            }
+            valid
+        });
         let mut expr_bufs: Vec<(&str, Vec<f32>)> = Vec::with_capacity(exprs.len());
         for (desc, prog) in exprs {
-            let expr_px = eval_zonal_expr_plane(prog, band_bufs, cov);
+            let mut expr_px = eval_zonal_expr_plane(prog, band_bufs, cov);
+            if let Some(valid) = &valid {
+                for (v, &ok) in expr_px.iter_mut().zip(valid) {
+                    if !ok {
+                        *v = f32::NAN;
+                    }
+                }
+            }
             expr_bufs.push((desc.as_str(), expr_px));
         }
 
@@ -570,22 +562,33 @@ pub(crate) fn eval_zonal_expr_plane(
     cov: &[f64],
 ) -> Vec<f32> {
     let mut expr_px = vec![f32::NAN; cov.len()];
-    let slot_bufs: Vec<Option<&[f32]>> = prog
-        .used_bands
-        .iter()
-        .map(|&b1| {
+    eval_zonal_expr_into(
+        prog,
+        |b1| {
             band_bufs
                 .iter()
                 .find(|(k, _)| *k == b1)
                 .map(|(_, buf)| buf.as_slice())
-        })
-        .collect();
+        },
+        Some(cov),
+        &mut expr_px,
+    );
+    expr_px
+}
+
+pub(crate) fn eval_zonal_expr_into<'a>(
+    prog: &crate::ExprProgram,
+    band: impl Fn(u16) -> Option<&'a [f32]>,
+    cov: Option<&[f64]>,
+    expr_px: &mut [f32],
+) {
+    let slot_bufs: Vec<_> = prog.used_bands.iter().copied().map(band).collect();
     let allow_nan = prog.contains_where();
     let eval_chunk = |start: usize, dst: &mut [f32]| {
         let mut b_vals = vec![0.0_f32; slot_bufs.len()];
         for (j, out_v) in dst.iter_mut().enumerate() {
             let i = start + j;
-            if cov[i] <= COV_EPS {
+            if cov.is_some_and(|c| c[i] <= COV_EPS) {
                 continue;
             }
             let mut all_valid = true;
@@ -610,11 +613,11 @@ pub(crate) fn eval_zonal_expr_plane(
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
-    if cov.len() >= 65_536 {
+    if expr_px.len() >= 65_536 {
         let threads = std::thread::available_parallelism()
             .map(|p| p.get().clamp(2, 8))
             .unwrap_or(4);
-        let chunk = cov.len().div_ceil(threads);
+        let chunk = expr_px.len().div_ceil(threads);
         std::thread::scope(|s| {
             for (ci, dst) in expr_px.chunks_mut(chunk).enumerate() {
                 let off = ci * chunk;
@@ -622,11 +625,10 @@ pub(crate) fn eval_zonal_expr_plane(
             }
         });
     } else {
-        eval_chunk(0, &mut expr_px);
+        eval_chunk(0, expr_px);
     }
     #[cfg(target_arch = "wasm32")]
-    eval_chunk(0, &mut expr_px);
-    expr_px
+    eval_chunk(0, expr_px);
 }
 
 /// Pick the IFD an exact-statistics read should use and enforce the shared pixel/block/sample
@@ -834,24 +836,10 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
         .iter()
         .map(|&b1| band_description(cog, b1))
         .collect();
-    let band_scale_offs: Vec<Option<(f32, f32)>> = if !use_f64 {
-        sel_bands
-            .iter()
-            .map(|&b1| scale_offset(cog, (b1 - 1) as usize, unscale))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    // Expressions stay on f32 planes; a band whose scale/offset f32 cannot hold is unscaled
-    // in f64 there and then narrowed, as `/statistics` expressions do.
-    let band_scale_offs_f64: Vec<Option<(f64, f64)>> = if use_f64 || unscale_needs_f64 {
-        sel_bands
-            .iter()
-            .map(|&b1| scale_offset_f64(cog, (b1 - 1) as usize, unscale))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let band_scale_offs: Vec<_> = sel_bands
+        .iter()
+        .map(|&b1| scale_offset_f64(cog, (b1 - 1) as usize, unscale))
+        .collect();
     let stitched_working_bytes = win
         .n_px
         .saturating_mul(sel_bands.len().max(1))
@@ -889,7 +877,7 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
                                 tile_w: win.tw,
                                 tile_h: win.th,
                                 eff_nodata: eff_nodata_f64,
-                                scale_off: band_scale_offs_f64[bi],
+                                scale_off: band_scale_offs[bi],
                             },
                         )?,
                     ))
@@ -907,7 +895,7 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
                     } else {
                         (&all_tiles[..], b0)
                     };
-                    if let Some(&Some((sc, off))) = band_scale_offs_f64.get(bi)
+                    if let Some(&Some((sc, off))) = band_scale_offs.get(bi)
                         && crate::statistics::scale_offset_needs_f64(sc, off)
                     {
                         let px = win.stitch_tiles_f64(
@@ -973,7 +961,7 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
                                 tile_w: win.tw,
                                 tile_h: win.th,
                                 eff_nodata: eff_nodata_f64,
-                                scale_off: band_scale_offs_f64[bi_sel],
+                                scale_off: band_scale_offs[bi_sel],
                             },
                             &mut pixels,
                         )?;

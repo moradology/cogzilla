@@ -12,6 +12,7 @@ use cogzilla_proj::tile_bounds_3857;
 
 use crate::block_store::CogBlockStore;
 use crate::cog::{TileDispatch, TileRequest, format_float_tile, tile_fetch_range_for_plan};
+use crate::cog_reader::{cog_band_meta, cog_nodata};
 use crate::context::TilerContext;
 use crate::dispatch::{ExecutionReceipt, GpuDecision};
 use crate::error::TilerError;
@@ -297,23 +298,11 @@ impl<S: CogBlockStore> MultiCogReader<S> {
                         ..crate::buffer::BandMeta::default()
                     };
                 };
-                let full = cog.index.full_res();
-                let desc = cog
-                    .index
-                    .band_descriptions
-                    .first()
-                    .filter(|s| !s.is_empty())
-                    .cloned();
-                crate::buffer::BandMeta {
-                    name: desc.clone().unwrap_or_else(|| format!("b{b1}")),
-                    source_sample_type: full.sample_type,
-                    nodata: cog.index.nodata.map(f64::from),
-                    scale: cog.index.scales_f64.first().copied().unwrap_or(1.0),
-                    offset: cog.index.offsets_f64.first().copied().unwrap_or(0.0),
-                    description: desc,
-                    wavelength: None,
-                    colorinterp: None,
+                let mut meta = cog_band_meta(cog, 1);
+                if meta.description.is_none() {
+                    meta.name = format!("b{b1}");
                 }
+                meta
             })
             .collect()
     }
@@ -388,13 +377,11 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
         opts: &crate::plan::ReadOpts,
     ) -> impl std::future::Future<Output = Result<crate::buffer::RasterBuffer, TilerError>>
     + cogzilla_io::MaybeSend {
-        let ctx = Arc::clone(&self.ctx);
-        let cogs = self.cogs.clone();
+        let mut reader = self.clone();
         let geobox = geobox.clone();
         let opts = opts.clone();
-        let meta_builder = self.clone();
         async move {
-            if cogs.is_empty() {
+            if reader.cogs.is_empty() {
                 return Err(TilerError::BadRequest(
                     "MultiCogReader requires at least one COG".into(),
                 ));
@@ -405,19 +392,19 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
             let w = geobox.width;
             let h = geobox.height;
             let pixels = (w as usize).saturating_mul(h as usize);
-            let cogs: Vec<Arc<OpenedCog>> = cogs
-                .iter()
-                .map(|c| ctx.with_nodata(c, opts.nodata_override))
-                .collect();
+            for cog in &mut reader.cogs {
+                *cog = reader.ctx.with_nodata(cog, opts.nodata_override);
+            }
 
-            let (style, out_bands, band_meta) =
-                crate::reader::resolve_band_selection(&opts.bands, cogs.len() as u16, |indices| {
-                    meta_builder.build_band_meta(indices)
-                })?;
+            let (style, out_bands, band_meta) = crate::reader::resolve_band_selection(
+                &opts.bands,
+                reader.cogs.len() as u16,
+                |indices| reader.build_band_meta(indices),
+            )?;
 
             let (slab, _) = crate::bbox::render_bbox_to_slab_with_ortho_and_affine(
-                &ctx,
-                &cogs,
+                &reader.ctx,
+                &reader.cogs,
                 &crate::bbox::BboxRenderRequest {
                     bbox,
                     dst_crs: &geobox.crs,
@@ -518,7 +505,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 let opts = opts.clone();
                 async move {
                     let cog = ctx.with_nodata(&cog, opts.nodata_override);
-                    crate::point_batch::sample_cog_points_at_ifd_with_ortho(
+                    let mut sampled = crate::point_batch::sample_cog_points_at_ifd_with_ortho(
                         &ctx,
                         &cog,
                         &[(norm_lon, lat)],
@@ -532,25 +519,23 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                             ortho: &opts.ortho,
                         },
                     )
-                    .await
+                    .await?;
+                    let value = sampled.exact_values.pop().flatten();
+                    Ok::<_, TilerError>((sampled, value))
                 }
             });
             let results = futures_util::future::try_join_all(futs).await?;
-            if results.iter().all(|s| s.blocks_fetched == 0) {
+            if results.iter().all(|(s, _)| s.blocks_fetched == 0) {
                 return Err(TilerError::NotFound(format!(
                     "point ({lon}, {lat}) is outside dataset bounds"
                 )));
             }
+            let mut exact_values = Vec::with_capacity(results.len());
             let mut values = Vec::with_capacity(results.len());
             let mut band_names = Vec::with_capacity(results.len());
-            for (i, sampled) in results.into_iter().enumerate() {
-                let val = sampled
-                    .values_as_json_rows()
-                    .into_iter()
-                    .next()
-                    .and_then(|row| row.into_iter().next())
-                    .and_then(|v| v.as_f64());
-                values.push(val);
+            for (i, (sampled, exact)) in results.into_iter().enumerate() {
+                exact_values.push(exact);
+                values.push(sampled.rows[0][0].is_finite().then_some(sampled.rows[0][0]));
                 let name = sampled
                     .band_names
                     .into_iter()
@@ -561,6 +546,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
             }
             Ok(crate::plan::PointResult {
                 coordinates: [lon, lat],
+                exact_values,
                 values,
                 band_names,
             })
@@ -644,7 +630,7 @@ fn build_multi_cog_dataset_info(
         height: full.height,
         band_count: cogs.len() as u16,
         sample_type: full.sample_type,
-        nodata: primary.index.nodata.map(f64::from),
+        nodata: cog_nodata(primary),
         band_descriptions,
         crs,
         native_affine: None,

@@ -70,6 +70,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
     // 2) render_ops.rs needs_bbox_mosaic RGBA path (buffer > 0)
     let mut failed = Vec::new();
     let opts_buf = MosaicTileRenderOpts {
+        common_nodata: None,
         headers: None,
         output_dtype: None,
         pixel_selection: Selection::First,
@@ -159,6 +160,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
     // 5) composite_ops.rs bbox composite path
     let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let bbox_opts = MosaicBboxCompositeOpts {
+        common_nodata: None,
         output_dtype: None,
         pixel_selection: Selection::First,
         nodata: None,
@@ -331,6 +333,7 @@ async fn styled_mosaic_npy_f64_and_raw_f64_preserve_header_bands_and_nodata() {
     let tiler = TilerContext::new(store, 16 * 1024 * 1024);
 
     let opts = MosaicTileRenderOpts {
+        common_nodata: None,
         headers: None,
         output_dtype: None,
         pixel_selection: Selection::First,
@@ -709,6 +712,7 @@ async fn render_mosaic_scenes_pixel_selection_quality_expr_scores_raw_bands_with
                 unscale: false,
             },
             &MosaicTileRenderOpts {
+                common_nodata: None,
                 headers: None,
                 output_dtype: None,
                 pixel_selection: method,
@@ -794,6 +798,7 @@ async fn render_mosaic_scenes_bidx_without_expression_scores_selected_band() {
             unscale: false,
         },
         &MosaicTileRenderOpts {
+            common_nodata: None,
             headers: None,
             output_dtype: None,
             pixel_selection: Selection::QualityHigh,
@@ -899,6 +904,7 @@ async fn render_mosaic_scenes_round_resampled_integer_scenes_2059() {
                     unscale: false,
                 },
                 &MosaicTileRenderOpts {
+                    common_nodata: None,
                     headers: None,
                     output_dtype: None,
                     pixel_selection: method,
@@ -1022,6 +1028,7 @@ async fn render_mosaic_scenes_quality_expr_skips_nan_expression_output() {
                 unscale: false,
             },
             &MosaicTileRenderOpts {
+                common_nodata: None,
                 headers: None,
                 output_dtype: None,
                 pixel_selection: method,
@@ -1129,5 +1136,228 @@ fn plain_look(colormap_explicit: bool) -> MosaicLook<'static> {
         color_formula: None,
         resample: ResampleMode::Nearest,
         reproject: ResampleMode::Nearest,
+    }
+}
+
+#[tokio::test]
+async fn visual_rgb_folds_preserve_straight_alpha_3216() {
+    use cogzilla_io::MemoryByteStore;
+    let tile = TileCoord::new(4, 8, 5);
+    let bbox = tile_bounds_3857(tile).to_array();
+    let style = RenderStyle::Rgb {
+        require_all_valid: false,
+        bands_1based: [1, 2, 3],
+        rescale_min: [0.; 3],
+        rescale_max: [255.; 3],
+    };
+    let look = MosaicLook {
+        resample: ResampleMode::Average,
+        reproject: ResampleMode::Average,
+        ..plain_look(false)
+    };
+    let format = OutputFormat::Png;
+    let (polygon, _) = PolygonMask::from_geojson(&serde_json::json!({
+        "type":"Polygon","coordinates":[[[-1,39],[24,39],[24,57],[-1,57],[-1,39]]]
+    }))
+    .unwrap();
+    for (pixels, nodata, expected) in [
+        ([240u8, 0, 0, 51, 0, 0, 240, 255], None, [40, 0, 200, 153]),
+        (
+            [0, 160, 40, 51, 100, 100, 100, 255],
+            Some(0.),
+            [100, 110, 90, 153],
+        ),
+    ] {
+        for (bits, kind) in [(8, 1), (16, 1), (32, 3)] {
+            let store = MemoryByteStore::new();
+            let mut data = Vec::new();
+            for (i, v) in pixels.into_iter().enumerate() {
+                match bits {
+                    8 => data.push(v),
+                    16 => {
+                        data.extend((u16::from(v) * if i % 4 == 3 { 257 } else { 1 }).to_le_bytes())
+                    }
+                    _ => data.extend(f32::from(v).to_le_bytes()),
+                }
+            }
+            let uri = "mem://alpha3216.tif";
+            store.insert(
+                uri,
+                GeoTiffBuilder::new(2, 1)
+                    .bounds(bbox)
+                    .epsg(3857)
+                    .raw_photometric(2)
+                    .extra_samples(&[2])
+                    .build_raw_ifd(4, bits, kind, &data),
+            );
+            let opaque = "mem://opaque3216.tif";
+            store.insert(
+                opaque,
+                GeoTiffBuilder::new(2, 1)
+                    .bounds(bbox)
+                    .epsg(3857)
+                    .raw_photometric(2)
+                    .build_raw_ifd(3, 8, 1, &[60; 6]),
+            );
+            let mut tiler = TilerContext::new(store, 4 * 1024 * 1024);
+            tiler.force_gpu_always();
+            #[cfg(feature = "gpu")]
+            eprintln!("3216 GPU available: {}", tiler.accelerated().is_some());
+            for cpu_only in [false, true] {
+                if cpu_only {
+                    tiler.gpu = crate::gpu::GpuSlot::none();
+                }
+                for method in [
+                    Selection::Highest,
+                    Selection::Lowest,
+                    Selection::Mean,
+                    Selection::Median,
+                    Selection::Stdev,
+                ] {
+                    for return_mask in [true, false] {
+                        for (count, opaque_first) in [(1, false), (2, false), (2, true)] {
+                            let mut scenes = vec![vec![uri.to_owned()]];
+                            let mut pixel = expected;
+                            if count == 2 {
+                                scenes.insert(usize::from(!opaque_first), vec![opaque.to_owned()]);
+                                for v in &mut pixel[..3] {
+                                    *v = match method {
+                                        Selection::Highest => (*v).max(60),
+                                        Selection::Lowest => (*v).min(60),
+                                        Selection::Stdev => u8::abs_diff(*v, 60) / 2,
+                                        _ => *v / 2 + 30,
+                                    };
+                                }
+                                pixel[3] = match method {
+                                    Selection::Highest => 255,
+                                    Selection::Lowest => 153,
+                                    _ => 204,
+                                };
+                            } else if method == Selection::Stdev {
+                                pixel[..3].fill(0);
+                            }
+                            let opts = MosaicBboxCompositeOpts {
+                                common_nodata: None,
+                                output_dtype: None,
+                                pixel_selection: method,
+                                nodata,
+                                unscale: false,
+                                return_mask,
+                                bidx_empty: false,
+                                has_expr: false,
+                                has_algorithm: false,
+                                has_custom_colormap: false,
+                                colormap: ColormapName::Grayscale,
+                                color_formula: None,
+                                quality_expr: None,
+                            };
+                            let (body, _, _) = render_mosaic_scenes_bbox_composite(
+                                &tiler,
+                                &scenes,
+                                bbox,
+                                &CrsModel::WEB_MERCATOR,
+                                1,
+                                1,
+                                opaque_first.then_some(&polygon),
+                                &opts,
+                                format,
+                                "image/png",
+                                |_, _| Ok(style.clone()),
+                                |_, _, _| format,
+                                |_, _| {},
+                                |_, _| Ok(None),
+                                |_| ResampleMode::Average,
+                                |s, n, b, l| look.paint(method, s, n, b, l),
+                                |b, _, _| b,
+                            )
+                            .await
+                            .unwrap();
+                            let want = crate::encode::encode_mosaic_rgba_output(
+                                &style,
+                                1,
+                                1,
+                                &pixel,
+                                format,
+                                return_mask,
+                            );
+                            assert_eq!(
+                                body, want,
+                                "bbox {bits} {method} {return_mask} {count} {nodata:?}"
+                            );
+                            let body = render_mosaic_scenes_pixel_selection(
+                                &tiler,
+                                &scenes,
+                                MosaicTileSpec {
+                                    tile,
+                                    tile_size: 1,
+                                    style: style.clone(),
+                                    resample: ResampleMode::Average,
+                                    format,
+                                    unscale: false,
+                                },
+                                &MosaicTileRenderOpts {
+                                    common_nodata: None,
+                                    headers: None,
+                                    output_dtype: None,
+                                    pixel_selection: method,
+                                    nodata,
+                                    buffer: 0.,
+                                    unscale: false,
+                                    return_mask,
+                                    bidx_empty: false,
+                                    has_expr: false,
+                                    has_algorithm: false,
+                                    look,
+                                    quality_expr: None,
+                                },
+                                &mut Vec::new(),
+                            )
+                            .await
+                            .unwrap();
+                            assert_eq!(
+                                body,
+                                encode_rgba_output(1, 1, &pixel, format, return_mask),
+                                "tile {bits} {method} {return_mask} {count} {nodata:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn first_coverage_probe_sees_partial_holes_even_with_positive_mask() {
+    for (first, missing) in [(f32::NAN, true), (1.0, false)] {
+        let values = [first, 2.0];
+        let raw32: Vec<_> = values.into_iter().flat_map(f32::to_le_bytes).collect();
+        let raw64: Vec<_> = values
+            .into_iter()
+            .flat_map(|v| f64::from(v).to_le_bytes())
+            .collect();
+        let npy =
+            cogzilla_kernel::encode_npy_typed(&values, 2, 1, 1, SampleType::Float32, None, true);
+        let npy64 = cogzilla_kernel::encode_npy_typed_f64(
+            &values.map(f64::from),
+            2,
+            1,
+            1,
+            SampleType::Float64,
+            None,
+            true,
+        );
+        for (format, bytes) in [
+            (OutputFormat::RawF32, raw32.as_slice()),
+            (OutputFormat::RawF64, &raw64),
+            (OutputFormat::Npy, &npy),
+            (OutputFormat::NpyF64, &npy64),
+        ] {
+            assert_eq!(
+                masked_output_has_unfilled_pixels(format, bytes, 1),
+                missing,
+                "{format:?}"
+            );
+        }
     }
 }

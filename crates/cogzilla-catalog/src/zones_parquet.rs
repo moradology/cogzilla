@@ -938,21 +938,18 @@ fn decode_prop_values(
                 .map(|o| o.map_or(ZoneValue::Null, ZoneValue::Bool))
                 .collect())
         }
+        PhysicalType::Int32 | PhysicalType::Int64 if leaf.is_unsigned_int() => {
+            let vals = dc.into_flat_u64().map_err(map_err)?;
+            Ok(vals
+                .into_iter()
+                .map(|o| o.map_or(ZoneValue::Null, ZoneValue::UInt))
+                .collect())
+        }
         PhysicalType::Int32 | PhysicalType::Int64 => {
-            let unsigned = leaf.is_unsigned_int();
-            let is_i32 = leaf.physical_type() == PhysicalType::Int32;
             let vals = dc.into_flat_i64().map_err(map_err)?;
             Ok(vals
                 .into_iter()
-                .map(|o| match o {
-                    Some(v) if unsigned => ZoneValue::UInt(if is_i32 {
-                        u64::from((v as i32) as u32)
-                    } else {
-                        v as u64
-                    }),
-                    Some(v) => ZoneValue::Int(v),
-                    None => ZoneValue::Null,
-                })
+                .map(|o| o.map_or(ZoneValue::Null, ZoneValue::Int))
                 .collect())
         }
         PhysicalType::Float | PhysicalType::Double => {

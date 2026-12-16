@@ -287,6 +287,8 @@ pub enum RenderStyle {
     },
     /// Three-band RGB composite.
     Rgb {
+        /// Direct RGB expressions share validity across all three channels.
+        require_all_valid: bool,
         /// 1-based band indices `[R, G, B]`.
         bands_1based: [u16; 3],
         /// Per-channel lower rescale bounds `[R_min, G_min, B_min]`.
@@ -483,7 +485,7 @@ impl RenderStyle {
     /// Fold GDAL `scale`/`offset` into rescale bounds for `SingleBand`/`Rgb` styles (zero per-pixel cost).
     pub(crate) fn fold_unscale(
         &mut self,
-        mut scale_offset_for_band: impl FnMut(u16) -> (f32, f32),
+        mut scale_offset_for_band: impl FnMut(u16) -> (f64, f64),
     ) {
         let mut adj = |b1: u16, mn: f32, mx: f32| -> (f32, f32) {
             let (sc, off) = scale_offset_for_band(b1);
@@ -494,8 +496,8 @@ impl RenderStyle {
             {
                 (mn, mx)
             } else {
-                let nmn = ((f64::from(mn) - f64::from(off)) / f64::from(sc)) as f32;
-                let nmx = ((f64::from(mx) - f64::from(off)) / f64::from(sc)) as f32;
+                let nmn = ((f64::from(mn) - off) / sc) as f32;
+                let nmx = ((f64::from(mx) - off) / sc) as f32;
                 if nmn.is_finite() && nmx.is_finite() {
                     (nmn, nmx)
                 } else {
@@ -512,6 +514,7 @@ impl RenderStyle {
                 *rescale = adj(*band_1based, rescale.0, rescale.1);
             }
             Self::Rgb {
+                require_all_valid: _,
                 bands_1based,
                 rescale_min,
                 rescale_max,
@@ -524,6 +527,28 @@ impl RenderStyle {
             }
             _ => {}
         }
+    }
+
+    pub(crate) fn requires_all_rgb_valid(&self) -> bool {
+        matches!(
+            self,
+            Self::Rgb {
+                require_all_valid: true,
+                ..
+            }
+        )
+    }
+
+    /// Scalar math over sampled planes. Spatial programs require the halo renderer.
+    pub(crate) fn pointwise_expression(&self) -> Option<&ExprProgram> {
+        #[cfg(feature = "expr-vm")]
+        if let Self::ExprVm { prog, .. } = self
+            && prog.pointwise().is_some()
+            && !prog.used_bands.is_empty()
+        {
+            return Some(prog);
+        }
+        None
     }
 
     /// 1-based source band indices for direct band-passthrough styles (`SingleBand`, `Rgb`, `MultiBand`).
@@ -825,6 +850,7 @@ impl RenderPlan {
     /// 3-band RGB composite of 1-based `bands_1based`, rescaled from `0..=255`.
     pub fn rgb(bands_1based: [u16; 3]) -> Self {
         Self::styled(RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based,
             rescale_min: [0.0; 3],
             rescale_max: [255.0; 3],
@@ -1036,7 +1062,7 @@ impl Target {
     }
 
     /// Resolve to the concrete [`GeoBox`]; `info` is only called for [`Target::Preview`], which
-    /// spans the dataset's WGS84 bounds at its native aspect ratio (never upscaled).
+    /// uses the native grid when available and otherwise spans the WGS84 bounds.
     pub fn geobox(
         &self,
         info: impl FnOnce() -> Result<DatasetInfo, TilerError>,
@@ -1052,24 +1078,11 @@ impl Target {
             )?),
             Self::Preview { max_size } => {
                 let info = info()?;
-                let max = match crate::MaxSize::from_raw(*max_size) {
-                    crate::MaxSize::Limited(n) => f64::from(n.get()),
-                    crate::MaxSize::Native if info.width > 0 && info.height > 0 => {
-                        f64::from(info.width.max(info.height))
-                    }
-                    crate::MaxSize::Native => {
-                        return Err(TilerError::BadRequest(
-                            "native preview requires a dataset with pixel dimensions".into(),
-                        ));
-                    }
-                };
-                if info.width > 0
-                    && info.height > 0
-                    && let (Some(crs), Some(affine)) = (&info.crs, info.native_affine)
-                {
-                    let scale = (max / f64::from(info.width.max(info.height))).min(1.0);
-                    let dim = |n: u32| ((f64::from(n) * scale).round() as u32).max(1);
-                    let (w, h) = (dim(info.width), dim(info.height));
+                if info.width > 0 && info.height > 0 {
+                    let (w, h) = dims::max_size_dims(info.width, info.height, *max_size);
+                    let (Some(crs), Some(affine)) = (&info.crs, info.native_affine) else {
+                        return Ok(GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, w, h)?);
+                    };
                     let (sx, sy) = (
                         f64::from(info.width) / f64::from(w),
                         f64::from(info.height) / f64::from(h),
@@ -1084,23 +1097,24 @@ impl Target {
                     };
                     return Ok(GeoBox::new(crs.clone(), scaled, w, h)?);
                 }
-                let (w, h) = if info.width > 0 && info.height > 0 {
-                    let scale = (max / f64::from(info.width.max(info.height))).min(1.0);
-                    let dim = |n: u32| ((f64::from(n) * scale).round() as u32).max(1);
-                    (dim(info.width), dim(info.height))
-                } else {
-                    // Virtual mosaic: aspect ratio of the (normalised) WGS84 bounds.
-                    let [west, south, east, north] =
-                        cogzilla_tms::geobox::normalize_bbox(info.bounds_wgs84, &CrsModel::WGS84)?;
-                    let (bw, bh) = (east - west, north - south);
-                    if !(bw.is_finite() && bh.is_finite() && bw > 0.0 && bh > 0.0) {
-                        return Err(TilerError::BadRequest(
-                            "preview needs non-empty WGS84 bounds".into(),
-                        ));
-                    }
-                    let dim = |r: f64| ((max * r.min(1.0)).round() as u32).max(1);
-                    (dim(bw / bw.max(bh)), dim(bh / bw.max(bh)))
+
+                let Some(limit) = crate::MaxSize::from_raw(*max_size).as_limit() else {
+                    return Err(TilerError::BadRequest(
+                        "native preview requires a dataset with pixel dimensions".into(),
+                    ));
                 };
+                let max = f64::from(limit.get());
+                // Virtual mosaic: aspect ratio of the (normalised) WGS84 bounds.
+                let [west, south, east, north] =
+                    cogzilla_tms::geobox::normalize_bbox(info.bounds_wgs84, &CrsModel::WGS84)?;
+                let (bw, bh) = (east - west, north - south);
+                if !(bw.is_finite() && bh.is_finite() && bw > 0.0 && bh > 0.0) {
+                    return Err(TilerError::BadRequest(
+                        "preview needs non-empty WGS84 bounds".into(),
+                    ));
+                }
+                let dim = |r: f64| ((max * r.min(1.0)).round() as u32).max(1);
+                let (w, h) = (dim(bw / bw.max(bh)), dim(bh / bw.max(bh)));
                 Ok(GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, w, h)?)
             }
         }
@@ -1184,14 +1198,62 @@ pub struct PointOpts {
 }
 
 /// Result of a single-point query on a dataset.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct PointResult {
     /// Query location `[lon, lat]` in WGS84 degrees (or caller-supplied CRS coordinates).
     pub coordinates: [f64; 2],
     /// Sampled value per band in dataset order; `None` indicates nodata or masked pixels.
     pub values: Vec<Option<f64>>,
+    /// Raw Int64/UInt64 samples aligned with `values`, empty for computed results.
+    #[serde(skip)]
+    pub exact_values: Vec<Option<serde_json::Number>>,
     /// Human-readable band identifiers aligned 1-to-1 with `values` (e.g. `"b1"`, `"b2"`).
     pub band_names: Vec<String>,
+}
+
+impl PointResult {
+    #[cfg(feature = "stac")]
+    pub(crate) fn sample_at(&self, i: usize) -> (Option<f64>, Option<serde_json::Number>) {
+        (
+            self.values.get(i).copied().flatten(),
+            self.exact_values.get(i).cloned().flatten(),
+        )
+    }
+
+    /// Prefer integer samples for the wire representation, retaining nulls and floats.
+    pub fn json_values(&self) -> Vec<Option<serde_json::Number>> {
+        point_numbers(&self.values, &self.exact_values)
+    }
+}
+
+pub(crate) fn point_numbers(
+    values: &[Option<f64>],
+    exact: &[Option<serde_json::Number>],
+) -> Vec<Option<serde_json::Number>> {
+    values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            v.and_then(|v| {
+                exact
+                    .get(i)
+                    .cloned()
+                    .flatten()
+                    .or_else(|| serde_json::Number::from_f64(v))
+            })
+        })
+        .collect()
+}
+
+impl Serialize for PointResult {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut result = serializer.serialize_struct("PointResult", 3)?;
+        result.serialize_field("coordinates", &self.coordinates)?;
+        result.serialize_field("values", &self.json_values())?;
+        result.serialize_field("band_names", &self.band_names)?;
+        result.end()
+    }
 }
 
 /// Options for [`crate::DatasetReader::statistics`].
@@ -1292,7 +1354,7 @@ pub struct DatasetInfo {
     /// Coordinate reference system of the dataset, when known.
     pub crs: Option<CrsModel>,
     /// Native pixel→CRS affine of the full-resolution grid (in [`Self::crs`]), when the dataset
-    /// has a single regular georeferenced grid (`None` for virtual mosaics, RPC/GCP, Zarr, ...).
+    /// has a single regular georeferenced grid (`None` for virtual mosaics, RPC/GCP, non-affine Zarr, ...).
     pub native_affine: Option<cogzilla_raster::Affine2D>,
 }
 

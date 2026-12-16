@@ -24,6 +24,7 @@ pub struct StacZarrSlotOpts {
 pub struct AssetSpec {
     pub name: String,
     pub bands: Option<Vec<u16>>,
+    pub band_names: Option<String>,
     pub expression: Option<String>,
     pub variable: Option<String>,
     pub group: Option<String>,
@@ -121,7 +122,12 @@ pub fn plan_multi_epoch_stac(
             )));
         }
         let explicit_bidx = entry
-            .and_then(|e| e.bands.clone())
+            .and_then(|e| e.band_names.as_deref())
+            .map(|names| {
+                super::resolve_band_names(asset_name, &item.assets[asset_name].band_names, names)
+            })
+            .transpose()?
+            .or_else(|| entry.and_then(|e| e.bands.clone()))
             .or_else(|| {
                 asset_bidx_by_name
                     .iter()
@@ -313,11 +319,6 @@ pub(crate) fn bind_multi_epoch_slots(
     if total_slots > MAX_STAC_EXPR_SLOTS {
         return Err(TilerError::BadRequest(format!(
             "{total_slots} bands across STAC epochs exceed maximum {MAX_STAC_EXPR_SLOTS} slots; select fewer assets or use |bidx="
-        )));
-    }
-    if expr_raw.is_none() && total_slots > 15 {
-        return Err(TilerError::BadRequest(format!(
-            "{total_slots} bands across STAC epochs exceed the 15 output bands allowed without 'expression'"
         )));
     }
 

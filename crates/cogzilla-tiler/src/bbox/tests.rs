@@ -272,6 +272,7 @@ async fn resolve_cog_grid_for_bbox_fetches_tiles_and_rejects_bad_bands() {
 async fn straight_alpha_weights_only_visual_rgb() {
     let bbox = [0.0, 0.0, 2.0, 1.0];
     let bands = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
@@ -322,5 +323,77 @@ async fn straight_alpha_weights_only_visual_rgb() {
         .await
         .unwrap();
         assert_eq!(&nearest[..], &[240, 0, 0, 51, 0, 0, 240, 255]);
+    }
+}
+
+#[tokio::test]
+async fn straight_alpha_nodata_is_per_channel() {
+    let bbox = [0.0, 0.0, 2.0, 1.0];
+    let style = RenderStyle::Rgb {
+        require_all_valid: false,
+        bands_1based: [1, 2, 3],
+        rescale_min: [0.0; 3],
+        rescale_max: [255.0; 3],
+    };
+    for (pixels, nodata, expected) in [
+        (
+            [0, 0, 0, 51, 100, 100, 100, 255],
+            Some(0.0),
+            [100, 100, 100, 153],
+        ),
+        (
+            [0, 0, 0, 127, 100, 100, 100, 255],
+            Some(0.0),
+            [100, 100, 100, 191],
+        ),
+        (
+            [0, 0, 0, 255, 100, 100, 100, 255],
+            Some(0.0),
+            [100, 100, 100, 255],
+        ),
+        (
+            [0, 100, 100, 51, 100, 100, 100, 255],
+            Some(0.0),
+            [100, 100, 100, 153],
+        ),
+        // Only red excludes the first tap. Green and blue retain its 1/6 weight.
+        (
+            [0, 160, 40, 51, 100, 100, 100, 255],
+            Some(0.0),
+            [100, 110, 90, 153],
+        ),
+        (
+            [240, 30, 50, 0, 100, 100, 100, 128],
+            None,
+            [100, 100, 100, 64],
+        ),
+    ] {
+        let store = MemoryByteStore::new();
+        let data = cogzilla_tiff::fixture::GeoTiffBuilder::new(2, 1)
+            .bounds(bbox)
+            .raw_photometric(2)
+            .extra_samples(&[2])
+            .nodata(nodata)
+            .build_raw_ifd(4, 8, 1, &pixels);
+        store.insert("mem://alpha.tif", data);
+        let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+        let cogs = [ctx.open_cog("mem://alpha.tif").await.unwrap()];
+        for mode in [
+            ResampleMode::Average,
+            ResampleMode::Bilinear,
+            ResampleMode::Cubic,
+            ResampleMode::Lanczos,
+        ] {
+            let rgba = render_bbox_with_request(
+                &ctx,
+                &cogs,
+                &BboxRenderRequest::new(bbox, 1, 1, &style, OutputFormat::RawRgba)
+                    .return_mask(true)
+                    .resample(mode),
+            )
+            .await
+            .unwrap();
+            assert_eq!(&rgba[..], &expected, "{pixels:?}, {mode}");
+        }
     }
 }

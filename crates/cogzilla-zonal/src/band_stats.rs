@@ -42,6 +42,8 @@ pub struct StatsOptions {
     pub bidx: Option<Vec<u16>>,
     /// Named expressions to evaluate on dataset bands before computing statistics.
     pub expressions: Option<Vec<(String, cogzilla_kernel::Program)>>,
+    /// Destination grid for masked dataset reads. None allows native coverage.
+    pub dst_crs: Option<cogzilla_proj::CrsModel>,
     /// Requested sampling width in pixels for dataset reads.
     pub width: Option<u32>,
     /// Requested sampling height in pixels for dataset reads.
@@ -69,6 +71,7 @@ impl Default for StatsOptions {
             categories: None,
             bidx: None,
             expressions: None,
+            dst_crs: None,
             width: None,
             height: None,
             max_size_explicit: false,
@@ -220,6 +223,16 @@ pub enum StatsFlavor {
 }
 
 impl StatsFlavor {
+    fn category_label(self, v: f64) -> serde_json::Value {
+        match self {
+            StatsFlavor::Dense
+            | StatsFlavor::WeightedStep {
+                integral_values: true,
+            } => category_number(v).map_or(serde_json::Value::Null, serde_json::Value::Number),
+            _ => serde_json::json!(v),
+        }
+    }
+
     /// The flavor of an engine result: zonal when it carries a geometry measure, dense when its
     /// count is an exact integer, weighted-step otherwise.
     pub fn infer(stats: &exactcover::BandStats) -> Self {
@@ -339,22 +352,6 @@ impl BandStats {
     ) -> Self {
         let empty = matches!(stats.count, StatCount::Int(0)) && stats.min.is_none();
         let int_counts = !matches!(flavor, StatsFlavor::Zonal);
-        let label = |v: f64| -> serde_json::Value {
-            let as_int = match flavor {
-                StatsFlavor::Dense => {
-                    v.fract() == 0.0 && v >= (i64::MIN as f64) && v <= (i64::MAX as f64)
-                }
-                StatsFlavor::WeightedStep { integral_values } => {
-                    integral_values && v.fract() == 0.0 && v.abs() < 9.0e15
-                }
-                StatsFlavor::Zonal => false,
-            };
-            if as_int {
-                serde_json::json!(v as i64)
-            } else {
-                serde_json::json!(v)
-            }
-        };
         let count = |c: f64| -> serde_json::Value {
             if int_counts {
                 serde_json::json!(c as u64)
@@ -372,7 +369,10 @@ impl BandStats {
             }
             Some(Histogram::Categorical(pairs)) => BandHistogram::Categorical(serde_json::json!([
                 pairs.iter().map(|&(_, c)| count(c)).collect::<Vec<_>>(),
-                pairs.iter().map(|&(v, _)| label(v)).collect::<Vec<_>>(),
+                pairs
+                    .iter()
+                    .map(|&(v, _)| flavor.category_label(v))
+                    .collect::<Vec<_>>(),
             ])),
             // `Histogram` is non-exhaustive; a missing histogram is an unrepresentable bin
             // request (or a reducer that does not build one).
@@ -490,22 +490,6 @@ impl BandStats {
     ) -> Self {
         let empty = matches!(stats.count, StatCount::Int(0)) && stats.min.is_none();
         let int_counts = !matches!(flavor, StatsFlavor::Zonal);
-        let label = |v: f64| -> serde_json::Value {
-            let as_int = match flavor {
-                StatsFlavor::Dense => {
-                    v.fract() == 0.0 && v >= (i64::MIN as f64) && v <= (i64::MAX as f64)
-                }
-                StatsFlavor::WeightedStep { integral_values } => {
-                    integral_values && v.fract() == 0.0 && v.abs() < 9.0e15
-                }
-                StatsFlavor::Zonal => false,
-            };
-            if as_int {
-                serde_json::json!(v as i64)
-            } else {
-                serde_json::json!(v)
-            }
-        };
         let count = |c: f64| -> serde_json::Value {
             if int_counts {
                 serde_json::json!(c as u64)
@@ -526,7 +510,10 @@ impl BandStats {
             }
             Some(Histogram::Categorical(pairs)) => BandHistogram::Categorical(serde_json::json!([
                 pairs.iter().map(|&(_, c)| count(c)).collect::<Vec<_>>(),
-                pairs.iter().map(|&(v, _)| label(v)).collect::<Vec<_>>(),
+                pairs
+                    .iter()
+                    .map(|&(v, _)| flavor.category_label(v))
+                    .collect::<Vec<_>>(),
             ])),
             // `Histogram` is non-exhaustive; a missing histogram is an unrepresentable bin
             // request (or a reducer that does not build one).
@@ -759,13 +746,19 @@ pub fn percentile_key(p: f64) -> String {
     }
 }
 
+// Both 64-bit maxima round up to the next power of two as f64.
+// Use an exclusive upper bound so 2^64 stays a float.
+fn category_number(v: f64) -> Option<serde_json::Number> {
+    if v.fract() == 0.0 && (i64::MIN as f64..u64::MAX as f64).contains(&v) {
+        serde_json::Number::from_i128(v as i128)
+    } else {
+        serde_json::Number::from_f64(v)
+    }
+}
+
 /// Format a numeric category as a statistics object key.
 pub fn format_category_key(v: f64) -> String {
-    if v.fract() == 0.0 && v.abs() < 1e15 {
-        format!("{}", v as i64)
-    } else {
-        format!("{v}")
-    }
+    category_number(v).map_or_else(|| v.to_string(), |n| n.to_string())
 }
 
 /// Serialize an empty band with the requested percentile and histogram layout.

@@ -403,13 +403,18 @@ pub async fn dispatch_raster_n<const N: usize>(
             .await
         }
         RenderStyle::Rgb {
+            require_all_valid,
             bands_1based,
             rescale_min,
             rescale_max,
         } => {
             let style = rgb_style(*rescale_min, *rescale_max);
             prep.run_array::<N, 3>(*bands_1based, |srcs| {
-                render_rgb_bands::<N>(&plan, srcs, &style)
+                if *require_all_valid {
+                    cogzilla_kernel::render_rgb_bands_strict(&plan, srcs, &style)
+                } else {
+                    render_rgb_bands::<N>(&plan, srcs, &style)
+                }
             })
             .await
         }

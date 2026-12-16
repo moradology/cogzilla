@@ -239,7 +239,7 @@ pub fn dem_defaults(alg: &DemAlgorithm, p: &DemParams) -> DemDefaults {
     };
     let (rescale, colormap, is_direct_terrain) = match alg {
         DemAlgorithm::Hillshade { .. } | DemAlgorithm::MultidirectionalHillshade { .. } => {
-            ((0.0, 255.0), cmap("gray", ColormapName::Grayscale), false)
+            ((0.0, 255.0), Some(ColormapName::Grayscale), false)
         }
         DemAlgorithm::ShadedRelief { .. } => (
             (

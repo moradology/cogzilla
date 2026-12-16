@@ -1123,6 +1123,17 @@ impl<S: CogBlockStore> TilerContext<S> {
         self.memoized_view(key, cog, |s| s.with_nodata(cog, nodata))
     }
 
+    /// Borrowed counterpart for the point API, which accepts an OpenedCog without its Arc.
+    pub(crate) fn point_nodata_view(&self, cog: &OpenedCog, nd: f64) -> Option<Arc<OpenedCog>> {
+        let key = ViewKey::nodata(cog.id, nd);
+        if let Some(hit) = self.view_cache.get(&key) {
+            return Some(hit);
+        }
+        let view = Arc::new(cog.nodata_view(nd, None, None)?);
+        self.view_cache.insert(key, Arc::clone(&view));
+        Some(view)
+    }
+
     /// `CogBlockStore::with_rpc`, memoized per `(cog.id, rpc)`; see [`Self::with_nodata`].
     pub fn with_rpc(&self, cog: &Arc<OpenedCog>, rpc: cogzilla_tiff::RpcCoeffs) -> Arc<OpenedCog> {
         if self.store.caches_opened_cogs() {

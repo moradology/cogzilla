@@ -29,7 +29,7 @@ use super::mosaic_render::catalog_query_from_pq;
 use super::responses::json_payload_ok as json_ok;
 use crate::http::mosaic_render::prepare_mosaic_pq;
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::open_query_urls;
+use crate::http::request_helpers::open_query_urls_exact;
 use crate::http::stac::helpers::stac_entry_options;
 
 pub(super) use cogzilla_tiler::analytics::{
@@ -96,7 +96,8 @@ pub(super) async fn handle_cog_points(
     body_bytes: &[u8],
 ) -> Result<(Bytes, &'static str), TilerError> {
     let (raw_coords, lonlat_pts) = parse_normalized_points(pq, body_bytes)?;
-    let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
+    let cogs =
+        open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
     let matrix = sample_cog_matrix(
         &engine.tiler,
         cogs,
@@ -122,7 +123,8 @@ pub(super) async fn handle_cog_profile(
     body_bytes: &[u8],
 ) -> Result<(Bytes, &'static str), TilerError> {
     let (params, norm_parts, is_multi) = parse_normalized_profile(pq, raw_query, body_bytes)?;
-    let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
+    let cogs =
+        open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
     let (prof, ds_m) = discretize_cog_profile(
         &engine.tiler,
         &cogs[0],
@@ -147,6 +149,18 @@ pub(super) async fn handle_cog_profile(
     json_ok(build_profile_response_json(&prof, &matrix)?)
 }
 
+// Resolve STAC assets without an f64-only override. Apply the original token once,
+// preserving the file's sparse fill and the exact integer decoded-block cache key.
+fn sample_view(
+    engine: &TileEngine,
+    pq: &ParsedQuery,
+    cog: &Arc<cogzilla_tiler::OpenedCog>,
+) -> Arc<cogzilla_tiler::OpenedCog> {
+    engine
+        .store
+        .with_nodata_exact(cog, pq.nodata, pq.nodata_i64, pq.nodata_u64)
+}
+
 /// Multi-epoch STAC matrix sampler for `POST /stac/points` and `POST /stac/profile`.
 async fn sample_multi_epoch_stac_matrix(
     engine: &Arc<TileEngine>,
@@ -168,7 +182,7 @@ async fn sample_multi_epoch_stac_matrix(
         engine,
         items,
         &plan,
-        &pq.stac_zarr_open_opts(pq.nodata, false),
+        &pq.stac_zarr_open_opts(None, false),
     )
     .await?;
     let cogs = match resolved {
@@ -184,7 +198,7 @@ async fn sample_multi_epoch_stac_matrix(
     for (idx, (cog, sel)) in cogs.iter().zip(&plan.selections).enumerate() {
         let (eng, cog_c, pts, bidx_sel) = (
             Arc::clone(engine),
-            Arc::clone(cog),
+            sample_view(engine, pq, cog),
             Arc::clone(&lonlat_pts),
             sel.explicit_bidx.clone(),
         );
@@ -259,6 +273,7 @@ async fn sample_multi_epoch_stac_matrix(
         .count();
 
     let mut matrix = SampledPointMatrix {
+        exact_values: Vec::new(),
         band_names: (1..=slot_descriptions.len())
             .map(|i| format!("b{i}"))
             .collect(),
@@ -314,9 +329,10 @@ pub(super) async fn handle_stac_points(
             &item,
             &pq.assets,
             pq.expr_raw.as_deref(),
-            pq.nodata,
+            None,
         )
         .await?;
+        let cogs: Vec<_> = cogs.iter().map(|c| sample_view(engine, pq, c)).collect();
         let opts = stac_sample_opts(stac_prefix, pq, &names);
         sample_stac_matrix(
             &engine.tiler,
@@ -358,7 +374,7 @@ pub(super) async fn handle_stac_profile(
                     engine,
                     &items,
                     &plan,
-                    &pq.stac_zarr_open_opts(pq.nodata, false),
+                    &pq.stac_zarr_open_opts(None, false),
                 )
                 .await?;
                 let ref_cog = match &resolved {
@@ -394,14 +410,10 @@ pub(super) async fn handle_stac_profile(
         .into_iter()
         .next()
         .ok_or_else(|| TilerError::BadRequest("missing ?url=".into()))?;
-    let (names, cogs, rw) = crate::stac::resolve_stac_assets(
-        engine,
-        &item,
-        &pq.assets,
-        pq.expr_raw.as_deref(),
-        pq.nodata,
-    )
-    .await?;
+    let (names, cogs, rw) =
+        crate::stac::resolve_stac_assets(engine, &item, &pq.assets, pq.expr_raw.as_deref(), None)
+            .await?;
+    let cogs: Vec<_> = cogs.iter().map(|c| sample_view(engine, pq, c)).collect();
     let ref_cog = cogs.first().ok_or_else(|| {
         TilerError::NotFound("no matching STAC assets resolved for profile".into())
     })?;
@@ -456,7 +468,7 @@ pub(super) async fn handle_mosaic_catalog_points(
         mosaic_sample_opts(&eff_pq),
         catalog,
         |bbox| catalog_query_from_pq(&eff_pq, bbox, None),
-        |c, nd| engine.store.with_nodata(c, nd),
+        |c, _| sample_view(engine, &eff_pq, c),
         &lonlat_pts,
         Some(&raw_coords),
         eff_pq.resample,
@@ -545,7 +557,7 @@ pub(super) async fn handle_mosaic_catalog_profile(
         mosaic_sample_opts(&eff_pq),
         catalog,
         |bbox| catalog_query_from_pq(&eff_pq, bbox, None),
-        |c, nd| engine.store.with_nodata(c, nd),
+        |c, _| sample_view(engine, &eff_pq, c),
         &prof.lonlat_pts,
         None,
         params.resample,

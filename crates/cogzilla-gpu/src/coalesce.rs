@@ -907,7 +907,7 @@ impl CoalescedJob {
                         radius: r @ 2..=32,
                         radius_m: None,
                         ..
-                    } => w.saturating_mul(h + 2 * u64::from(r)).saturating_mul(8),
+                    } => w.saturating_mul(h + 2 * u64::from(r)).saturating_mul(12),
                     _ => 0,
                 };
                 (b, b.max(aux_b))
@@ -929,7 +929,7 @@ impl CoalescedJob {
                         radius: r @ 2..=32,
                         radius_m: None,
                         ..
-                    } => w.saturating_mul(h + 2 * u64::from(r)).saturating_mul(8),
+                    } => w.saturating_mul(h + 2 * u64::from(r)).saturating_mul(12),
                     _ => 0,
                 };
                 (out_b, out_b.max(scratch_b).max(aux_b))
@@ -2796,7 +2796,8 @@ impl WorkerGpu {
             out.staging_words(),
         )?;
         if let Some(r) = tpi_window_r {
-            let aux_words = dst_w * (dst_h + 2 * r) * 2;
+            // Horizontal difference sum, finite count, and reference elevation.
+            let aux_words = dst_w * (dst_h + 2 * r) * 3;
             slot.ensure_aux_caps(&self.device, aux_words)?;
         }
 

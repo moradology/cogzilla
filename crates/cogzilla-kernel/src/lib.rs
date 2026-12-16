@@ -205,27 +205,28 @@ pub use render::{
     project_complex, project_complex_f64, quiver_bearing_deg, render_bandmath, render_bandmath1,
     render_bandmath2, render_bandmath3, render_bandmath4, render_complex_coherence_tile,
     render_complex_tile, render_dem_algorithm, render_f32_array, render_f32_array_to_size,
-    render_lupton_rgb, render_rgb_bands, render_sar_rgb, render_single_band, render_speckle_tile,
-    render_terrain_tile, render_wind_glyphs, rescale_byte, retype_f32_npy, retype_f32_npy_with,
-    retype_value_with_mask, rotate_uv_grid_to_earth, rotate_uv_grid_to_earth_sin_cos,
-    safe_rescale_denom, sample_bands_into, sample_complex_f64_general_scaled,
-    sample_complex_general_scaled, sample_complex_pair_scaled, sample_cubic, sample_f64_general,
-    sample_f64_kernel_widened, sample_f64_scaled, sample_general, sample_general_scaled,
-    sample_general_unwidened, sample_kernel_widened, sample_single_band_into, separable_axes,
-    separable_coord_scale, speckle_filter_plane, speckle_filter_plane_f64_cropped,
-    speckle_filter_plane_into, speckle_filter_unpadded, terrain_missing_planes,
-    terrain_missing_rgba, terrain_sample_f32, terrain_sample_rgba, widened_kernel_radius,
-    wrap_raw_f32_as_npy, wrap_raw_f32_as_npy_with_alpha_mask, wrap_raw_f32_as_npy_with_mask,
-    write_terrain_plane_rgba,
+    render_lupton_rgb, render_rgb_bands, render_rgb_bands_strict, render_sar_rgb,
+    render_single_band, render_speckle_tile, render_terrain_tile, render_wind_glyphs, rescale_byte,
+    retype_f32_npy, retype_f32_npy_with, retype_value_with_mask, rotate_uv_grid_to_earth,
+    rotate_uv_grid_to_earth_sin_cos, safe_rescale_denom, sample_bands_into,
+    sample_complex_f64_general_scaled, sample_complex_general_scaled, sample_complex_pair_scaled,
+    sample_cubic, sample_f64_general, sample_f64_kernel_widened, sample_f64_scaled, sample_general,
+    sample_general_scaled, sample_general_unwidened, sample_kernel_widened,
+    sample_single_band_into, separable_axes, separable_coord_scale, speckle_filter_plane,
+    speckle_filter_plane_f64_cropped, speckle_filter_plane_into, speckle_filter_unpadded,
+    terrain_missing_planes, terrain_missing_rgba, terrain_sample_f32, terrain_sample_rgba,
+    widened_kernel_radius, wrap_raw_f32_as_npy, wrap_raw_f32_as_npy_with_alpha_mask,
+    wrap_raw_f32_as_npy_with_mask, write_terrain_plane_rgba,
 };
 pub use render::{checked_bilinear_on_axis, checked_cubic_on_axis};
-#[cfg(feature = "expr-vm")]
-pub use source::band_math_blocks;
 pub use source::{
     BandSource, BandSourceError, alpha_full_opaque, apply_continuous_alpha_to_rgba,
     band_math_nan_to_num, band_math_nan_to_num_f64, copy_band_data_rect_to_f32,
-    copy_band_data_rect_to_f64, has_intermediate_alpha, sample_alpha_weighted,
+    copy_band_data_rect_to_f32_with_f64_scale, copy_band_data_rect_to_f64, has_intermediate_alpha,
+    sample_alpha_weighted,
 };
+#[cfg(feature = "expr-vm")]
+pub use source::{band_math_blocks, band_math_blocks_with_f64_scale};
 
 #[cfg(test)]
 mod standard_traits_tests;

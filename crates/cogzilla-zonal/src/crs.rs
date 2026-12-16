@@ -215,6 +215,47 @@ impl RawBounds {
 }
 
 impl PolygonMask {
+    /// Include edge samples when projecting a statistics grid envelope. A straight
+    /// source segment can bow outside the bounds of its projected endpoints.
+    pub fn densified_bbox_in_crs(&self, dst: &CrsModel) -> Option<[f64; 4]> {
+        let (src, mask) = self.source();
+        let mut bounds = self.bbox_in_crs(dst)?;
+        if same_crs(src, dst) {
+            return Some(bounds);
+        }
+        let project = transform_between(src, dst);
+        let exteriors = mask.polygons().iter().filter_map(|p| p.first());
+        let paths = exteriors
+            .map(|ring| (ring, true))
+            .chain(mask.lines().iter().map(|line| (line, false)));
+        const SEGMENTS: u32 = 32;
+        for (path, closed) in paths {
+            let end = path.first().filter(|_| closed);
+            for (&[x, y], &[u, v]) in path.iter().zip(path.iter().skip(1).chain(end)) {
+                let dx = u - x;
+                let dy = v - y;
+                if dx == 0. && dy == 0. {
+                    continue;
+                }
+                for i in 1..SEGMENTS {
+                    let t = f64::from(i) / f64::from(SEGMENTS);
+                    if let Some((u, v)) = project(x + t * dx, y + t * dy)
+                        && u.is_finite()
+                        && v.is_finite()
+                    {
+                        bounds = [
+                            bounds[0].min(u),
+                            bounds[1].min(v),
+                            bounds[2].max(u),
+                            bounds[3].max(v),
+                        ];
+                    }
+                }
+            }
+        }
+        Some(bounds)
+    }
+
     /// Empty mask (e.g. a Feature with `"geometry": null`), producing zero-count null statistics.
     pub fn empty() -> Self {
         Self::default()
@@ -482,6 +523,9 @@ impl PolygonMaskCrsExt for PolygonMask {
                 if same_crs(src, dst_crs) {
                     mask.rasterize_all_touched(&grid)
                 } else {
+                    // Keep source edges intact until exactcover can subdivide them
+                    // adaptively in pixel space. Projecting vertices first loses
+                    // cells touched only by the curve between those vertices.
                     mask.rasterize_all_touched_with(&grid, transform_between(src, dst_crs))
                 }
             })
@@ -1124,19 +1168,16 @@ pub fn burn_zone_iter_to_grid(
 // Exact-grid statistics
 // ---------------------------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
 fn exact_grid_stats<T: exactcover::Sample>(
     planes: &[(&str, &str, &[T])],
     grid_bbox: [f64; 4],
-    geographic: bool,
+    grid_crs: &CrsModel,
     win_w: usize,
     win_h: usize,
     pm: &PolygonMask,
     opts: &StatsOptions,
-    grid_crs: Option<&CrsModel>,
-    empty_stats: impl Fn(&str, &StatsOptions) -> serde_json::Value,
 ) -> Result<serde_json::Value, ZonalError> {
-    let kind = if geographic {
+    let kind = if grid_crs.is_geographic() {
         GridKind::Geographic
     } else {
         GridKind::Planar
@@ -1145,27 +1186,42 @@ fn exact_grid_stats<T: exactcover::Sample>(
         (Ok(w), Ok(h)) => Grid::from_bbox(grid_bbox, w, h, kind).ok(),
         _ => None,
     };
-    let mut out = serde_json::Map::new();
     let Some(grid) = grid else {
+        let mut out = serde_json::Map::new();
         for &(key, desc, _) in planes {
-            out.insert(key.to_string(), empty_stats(desc, opts));
+            out.insert(
+                key.to_string(),
+                crate::band_stats::compute_f32_band_stats(&[], desc, opts),
+            );
         }
         return Ok(serde_json::Value::Object(out));
     };
+    compute_exact_polygon_stats_on_grid(planes, &grid, grid_crs, pm, opts)
+}
+
+/// Exact statistics on an affine grid, including rotated or sheared pixel axes.
+/// Each band plane covers the whole grid in row-major order.
+pub fn compute_exact_polygon_stats_on_grid<T: exactcover::Sample>(
+    planes: &[(&str, &str, &[T])],
+    grid: &Grid,
+    crs: &CrsModel,
+    pm: &PolygonMask,
+    opts: &StatsOptions,
+) -> Result<serde_json::Value, ZonalError> {
+    let mut out = serde_json::Map::new();
     let core = opts.zonal_core();
     let bands: Vec<&[T]> = planes.iter().map(|&(_, _, data)| data).collect();
     let (src, mask) = pm.source();
-    let stats = if grid_crs.is_none() && pm.source_geometry.is_none() {
-        exactcover::zonal_stats(&grid, mask, &bands, &core, None)?
+    let stats = if crs.is_wgs84_degrees() && pm.source_geometry.is_none() {
+        exactcover::zonal_stats(grid, mask, &bands, &core, None)?
     } else {
-        let crs = grid_crs.unwrap_or(&WGS84);
         // The forward closure receives source coordinates, while ground areas
         // always need the inverse mapping from the destination to WGS84.
         let mapping = exactcover::CrsMapping {
             lonlat_to_grid: &transform_between(src, crs),
             grid_to_lonlat: &|x, y| crs.to_lonlat_deg(x, y),
         };
-        exactcover::zonal_stats(&grid, mask, &bands, &core, Some(mapping))?
+        exactcover::zonal_stats(grid, mask, &bands, &core, Some(mapping))?
     };
     for (&(key, desc, _), s) in planes.iter().zip(stats) {
         out.insert(
@@ -1188,17 +1244,7 @@ pub fn compute_exact_grid_polygon_stats(
     pm: &PolygonMask,
     opts: &StatsOptions,
 ) -> Result<serde_json::Value, ZonalError> {
-    exact_grid_stats(
-        planes,
-        wgs_bbox,
-        true,
-        win_w,
-        win_h,
-        pm,
-        opts,
-        None,
-        |d, o| crate::band_stats::compute_f32_band_stats(&[], d, o),
-    )
+    exact_grid_stats(planes, wgs_bbox, &WGS84, win_w, win_h, pm, opts)
 }
 
 /// `f64` twin of [`compute_exact_grid_polygon_stats`].
@@ -1210,17 +1256,7 @@ pub fn compute_exact_grid_polygon_stats_f64(
     pm: &PolygonMask,
     opts: &StatsOptions,
 ) -> Result<serde_json::Value, ZonalError> {
-    exact_grid_stats(
-        planes,
-        wgs_bbox,
-        true,
-        win_w,
-        win_h,
-        pm,
-        opts,
-        None,
-        |d, o| crate::band_stats::compute_f32_band_stats(&[], d, o),
-    )
+    exact_grid_stats(planes, wgs_bbox, &WGS84, win_w, win_h, pm, opts)
 }
 
 /// [`compute_exact_grid_polygon_stats`] on a grid in `grid_crs` covering `grid_bbox`, preserving
@@ -1234,19 +1270,7 @@ pub fn compute_exact_grid_polygon_stats_in_crs(
     pm: &PolygonMask,
     opts: &StatsOptions,
 ) -> Result<serde_json::Value, ZonalError> {
-    let mapped = (!grid_crs.is_wgs84_degrees()).then_some(grid_crs);
-    let geographic = mapped.is_none_or(CrsModel::is_geographic);
-    exact_grid_stats(
-        planes,
-        grid_bbox,
-        geographic,
-        win_w,
-        win_h,
-        pm,
-        opts,
-        mapped,
-        |d, o| crate::band_stats::compute_f32_band_stats(&[], d, o),
-    )
+    exact_grid_stats(planes, grid_bbox, grid_crs, win_w, win_h, pm, opts)
 }
 
 /// `f64` twin of [`compute_exact_grid_polygon_stats_in_crs`].
@@ -1259,19 +1283,7 @@ pub fn compute_exact_grid_polygon_stats_in_crs_f64(
     pm: &PolygonMask,
     opts: &StatsOptions,
 ) -> Result<serde_json::Value, ZonalError> {
-    let mapped = (!grid_crs.is_wgs84_degrees()).then_some(grid_crs);
-    let geographic = mapped.is_none_or(CrsModel::is_geographic);
-    exact_grid_stats(
-        planes,
-        grid_bbox,
-        geographic,
-        win_w,
-        win_h,
-        pm,
-        opts,
-        mapped,
-        |d, o| crate::band_stats::compute_f32_band_stats(&[], d, o),
-    )
+    exact_grid_stats(planes, grid_bbox, grid_crs, win_w, win_h, pm, opts)
 }
 
 /// Serialize a [`ZoneGeometry`] directly to RFC 7946 GeoJSON (reprojected to WGS84 when

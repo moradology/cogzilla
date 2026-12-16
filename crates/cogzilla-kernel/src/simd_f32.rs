@@ -678,30 +678,13 @@ pub(crate) mod ops {
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
 #[inline]
 pub(crate) unsafe fn rescale(value: ops::V, ramp: cogzilla_raster::RescaleSpec) -> ops::V {
-    // SAFETY: The caller enables the selected SIMD backend. Rescaling uses register operations only.
+    // A rounded f32 multiplier can cross a byte boundary. Use the scalar
+    // tail's f64 arithmetic and truncate before converting back to f32.
+    let mut lanes = [0.0; ops::LANES];
+    // SAFETY: The caller enables SIMD and both arrays hold one full vector.
     unsafe {
-        let zero = ops::splat(0.0);
-        let full = ops::splat(255.0);
-        let min = ops::splat(ramp.min());
-        let max = ops::splat(ramp.max());
-        if ramp.min() == ramp.max() {
-            return zero;
-        }
-        if ramp.scale() == 0.0 {
-            // Exceptional spans need the same wide subtraction as the scalar tail.
-            let mut lanes = [0.0; ops::LANES];
-            ops::store(lanes.as_mut_ptr(), value);
-            return ops::load(lanes.map(|v| f32::from(ramp.apply_u8(v))).as_ptr());
-        }
-        let at_end = if ramp.min() < ramp.max() {
-            ops::ge(value, max)
-        } else if ramp.min() > ramp.max() {
-            ops::le(value, max)
-        } else {
-            return zero;
-        };
-        let scaled = ops::mul(ops::sub(value, min), ops::splat(ramp.scale()));
-        ops::select(at_end, full, ops::min(ops::max(scaled, zero), full))
+        ops::store(lanes.as_mut_ptr(), value);
+        ops::load(lanes.map(|v| f32::from(ramp.apply_u8(v))).as_ptr())
     }
 }
 
@@ -714,6 +697,19 @@ fn rescale_vectors_match_scalar_color() {
         return;
     }
     for (min, max, value) in [
+        (0., 237., 79.),
+        (0., 237., 158.),
+        (0., 103., f32::from_bits(0x42cdffff)),
+        (237., 0., 158.),
+        (237., 0., 79.),
+        (-f32::MAX, f32::MAX, 0.),
+        (f32::MAX, -f32::MAX, 0.),
+        (0., 237., f32::INFINITY),
+        (0., 237., f32::NEG_INFINITY),
+        (f32::NAN, 237., 79.),
+        (0., f32::NAN, 79.),
+        (0., f32::INFINITY, 79.),
+        (f32::NEG_INFINITY, 0., -79.),
         (42., 42., 43.),
         (-3e38, 3e38, 0.),
         (0., 1e-25, 5e-26),
@@ -732,9 +728,16 @@ fn rescale_vectors_match_scalar_color() {
             )
         };
         assert_eq!(
-            output.map(|v| v as u8),
-            input.map(|v| crate::rescale_byte(v, min, max))
+            output,
+            input.map(|v| f32::from(ramp.apply_u8(v))),
+            "ramp {ramp:?}, input {input:?}"
         );
+        if min.is_finite() && max.is_finite() {
+            assert_eq!(
+                output.map(|v| v as u8),
+                input.map(|v| crate::rescale_byte(v, min, max))
+            );
+        }
     }
 }
 

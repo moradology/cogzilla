@@ -5,7 +5,7 @@ use cogzilla_kernel::ResampleMode;
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
 use crate::error::TilerError;
-use crate::geo::{native_bbox_dims_in_crs, native_bbox_dims_in_crs_f64};
+use crate::geo::native_bbox_dims_in_crs_f64;
 use crate::ortho::OrthoOptions;
 use crate::output::select::StacAssetLike;
 use crate::plan::RenderStyle;
@@ -14,17 +14,43 @@ use crate::plan::RenderStyle;
 /// side capped at 4096. Without a reference grid, native uses that output ceiling.
 /// Use [`max_size_dims`] when the native dimensions are known.
 pub fn aspect_preserving_dims(bbox: [f64; 4], max_size: u32) -> (u32, u32) {
+    bbox_aspect_dims(bbox, max_size, None, None)
+}
+
+/// With no reference raster, use the original spans for a requested axis.
+/// Rounding a max-size grid first can collapse a narrow window to one pixel.
+pub fn bbox_aspect_dims(
+    bbox: [f64; 4],
+    max_size: u32,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> (u32, u32) {
     let dx = (bbox[2] - bbox[0]).abs();
     let dy = (bbox[3] - bbox[1]).abs();
-    let max_size = crate::MaxSize::from_raw(max_size).capped(4096);
-    let max_s = f64::from(max_size);
-    if dx <= 0.0 || dy <= 0.0 {
-        return (max_size, max_size);
+    let cap = crate::MaxSize::from_raw(max_size).capped(4096);
+    if !dx.is_finite() || !dy.is_finite() || dx <= 0.0 || dy <= 0.0 {
+        return resolve_query_dims(cap, cap, width, height);
     }
-    if dx >= dy {
-        (max_s as u32, ((max_s * dy / dx).round() as u32).max(1))
+    if width.is_some() || height.is_some() {
+        return resolve_query_dims_f64(dx, dy, width, height);
+    }
+    fit_long_side(dy / dx, cap)
+}
+
+/// Ignore reprojection noise just above an integer pixel count. Bound the
+/// tolerance at the render limit so it stays subpixel even for large rasters.
+fn ceil_snapped(side: f64, limit: u32) -> u32 {
+    let tolerance = 1e-9 * side.clamp(1.0, 4096.0);
+    ((side - tolerance).ceil() as u32).clamp(1, limit)
+}
+
+fn fit_long_side(ratio: f64, max_size: u32) -> (u32, u32) {
+    let max_size = max_size.max(1);
+    let max_s = f64::from(max_size);
+    if ratio > 1.0 {
+        (ceil_snapped(max_s / ratio, max_size), max_size)
     } else {
-        (((max_s * dx / dy).round() as u32).max(1), max_s as u32)
+        (max_size, ceil_snapped(max_s * ratio, max_size))
     }
 }
 
@@ -41,13 +67,25 @@ pub fn max_size_dims(width: u32, height: u32, max_size: u32) -> (u32, u32) {
     if width.max(height) <= max_size {
         return (width, height);
     }
-    let max_s = f64::from(max_size);
-    let ratio = f64::from(height) / f64::from(width);
-    let short = |side: f64| side.ceil().clamp(1.0, max_s) as u32;
-    if ratio > 1.0 {
-        (short(max_s / ratio), max_size)
+    fit_long_side(f64::from(height) / f64::from(width), max_size)
+}
+
+/// A requested axis overrides max_size and uses the full raster aspect ratio.
+pub fn preview_dims(
+    width: u32,
+    height: u32,
+    max_size: u32,
+    q_w: Option<u32>,
+    q_h: Option<u32>,
+) -> (u32, u32) {
+    if q_w.is_some() || q_h.is_some() {
+        resolve_query_dims(width, height, q_w, q_h)
     } else {
-        (max_size, short(max_s * ratio))
+        max_size_dims(
+            width,
+            height,
+            crate::MaxSize::from_raw(max_size).capped(4096),
+        )
     }
 }
 
@@ -84,11 +122,11 @@ pub fn apply_unscale_cogs<A: StacAssetLike>(
         if let Some(sb) = slot_bands {
             let slot = i.min(cogs.len() - 1);
             let band = sb.get(slot).map_or(0, |b| usize::from(b.saturating_sub(1)));
-            cogs[slot].asset_scale_offset(band)
+            cogs[slot].asset_scale_offset_f64(band)
         } else if cogs.len() > 1 {
-            cogs[i.min(cogs.len() - 1)].asset_scale_offset(0)
+            cogs[i.min(cogs.len() - 1)].asset_scale_offset_f64(0)
         } else {
-            cogs[0].asset_scale_offset(i)
+            cogs[0].asset_scale_offset_f64(i)
         }
     });
 }
@@ -107,8 +145,14 @@ fn capped_native_bbox_dims<S: CogBlockStore>(
         return aspect_preserving_dims(dst_bbox, cap);
     };
     let (nat_w, nat_h) =
-        native_bbox_dims_in_crs(cog.index.full_res(), &crs, dst_crs, wgs_bbox, dst_bbox);
-    max_size_dims(nat_w.max(1), nat_h.max(1), cap)
+        native_bbox_dims_in_crs_f64(cog.index.full_res(), &crs, dst_crs, wgs_bbox, dst_bbox);
+    // rio-tiler rounds the native window before applying max_size. An intermediate
+    // 4096-pixel grid would round the short side twice.
+    max_size_dims(
+        nat_w.round_ties_even() as u32,
+        nat_h.round_ties_even() as u32,
+        cap,
+    )
 }
 
 /// Resolve output `(width, height)` for a target `dst_bbox` in `dst_crs` capped at `max_dim`,
@@ -143,20 +187,8 @@ pub fn resolve_bbox_query_dims_with_ortho<S: CogBlockStore>(
                         nat_w_f.round().clamp(1.0, cap as f64) as u32,
                         nat_h_f.round().clamp(1.0, cap as f64) as u32,
                     )
-                } else if nat_w_f >= nat_h_f {
-                    (
-                        cap,
-                        ((nat_h_f / nat_w_f) * cap as f64)
-                            .ceil()
-                            .clamp(1.0, cap as f64) as u32,
-                    )
                 } else {
-                    (
-                        ((nat_w_f / nat_h_f) * cap as f64)
-                            .ceil()
-                            .clamp(1.0, cap as f64) as u32,
-                        cap,
-                    )
+                    fit_long_side(nat_h_f / nat_w_f, cap)
                 }
             }
             _ => resolve_query_dims_f64(nat_w_f, nat_h_f, q_w, q_h),
@@ -178,9 +210,7 @@ pub fn resolve_bbox_query_dims_with_ortho<S: CogBlockStore>(
                     return resolve_query_dims_f64(nat_w, nat_h, q_w, q_h);
                 }
             }
-            let (def_w, def_h) =
-                capped_native_bbox_dims(tiler, cog, dst_crs, wgs_bbox, dst_bbox, cap);
-            resolve_query_dims(def_w, def_h, q_w, q_h)
+            bbox_aspect_dims(dst_bbox, cap, q_w, q_h)
         }
     }
 }
@@ -361,16 +391,18 @@ pub fn resolve_query_dims_f64(
     q_w: Option<u32>,
     q_h: Option<u32>,
 ) -> (u32, u32) {
+    // Match rio-tiler output_size, including the division order before ceil.
+    let ratio = default_h / default_w;
     match (q_w, q_h) {
         (Some(w), Some(h)) => (w.clamp(1, 4096), h.clamp(1, 4096)),
         (Some(w), None) => {
             let w = w.clamp(1, 4096);
-            let h = ((w as f64 * (default_h / default_w.max(1e-9))).round() as u32).clamp(1, 4096);
+            let h = ceil_snapped(f64::from(w) * ratio, 4096);
             (w, h)
         }
         (None, Some(h)) => {
             let h = h.clamp(1, 4096);
-            let w = ((h as f64 * (default_w / default_h.max(1e-9))).round() as u32).clamp(1, 4096);
+            let w = ceil_snapped(f64::from(h) / ratio, 4096);
             (w, h)
         }
         (None, None) => (

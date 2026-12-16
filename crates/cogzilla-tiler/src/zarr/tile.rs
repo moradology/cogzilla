@@ -339,9 +339,26 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
     };
     let (col, row) = (col as i32, row as i32);
 
+    let mut exact_values = Vec::with_capacity(bands.len());
     let mut values = Vec::with_capacity(bands.len());
     let mut band_names = Vec::with_capacity(bands.len());
     for (label, selection) in bands {
+        if !unscale
+            && compiled_exprs.is_none()
+            && matches!(
+                sel_var.meta.dtype,
+                crate::SampleType::Int64 | crate::SampleType::Uint64
+            )
+            && let ZarrBandSelection::Single(pinned) = selection
+        {
+            let n = ctx
+                .read_integer_point(pinned, col, row, caps, nodata)
+                .await?;
+            values.push(n.as_ref().and_then(serde_json::Number::as_f64));
+            exact_values.push(n);
+            band_names.push(label.clone());
+            continue;
+        }
         let wb = ctx
             .read_window(
                 selection,
@@ -371,6 +388,7 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
             let v = src.sample_checked(col, row);
             (!v.is_nan()).then_some(f64::from(v))
         };
+        exact_values.push(None);
         values.push(val);
         band_names.push(label.clone());
     }
@@ -409,6 +427,7 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
             out_names.push(format!("b{}", i + 1));
         }
         return Ok(PointResult {
+            exact_values: vec![],
             coordinates: [px, py],
             values: out_vals,
             band_names: out_names,
@@ -416,6 +435,7 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
     }
 
     Ok(PointResult {
+        exact_values,
         coordinates: [px, py],
         values,
         band_names,
@@ -437,11 +457,7 @@ pub fn compute_preview_dims(
             if max_s == 0 || (ifd_w <= max_s && ifd_h <= max_s) {
                 (ifd_w.min(2048), ifd_h.min(2048))
             } else {
-                let scale = (max_s as f64) / (ifd_w.max(ifd_h) as f64);
-                (
-                    ((ifd_w as f64 * scale).round() as u32).max(1),
-                    ((ifd_h as f64 * scale).round() as u32).max(1),
-                )
+                crate::plan::dims::max_size_dims(ifd_w, ifd_h, max_s.min(4096))
             }
         }
     }
@@ -583,9 +599,23 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
             raw
         };
 
+        let footprint = || {
+            (0..w * h).map(|i| {
+                cogzilla_kernel::render::sample_native_footprint(
+                    &src,
+                    i,
+                    w,
+                    h,
+                    opts.resample,
+                    range.is_some(),
+                )
+            })
+        };
         let band_stat = if is_wide_f64 {
             let mut pixels = if native {
                 sample_window_f64(&src, 0, 0, w, h)
+            } else if opts.resample.is_footprint() {
+                footprint().collect()
             } else {
                 coords.sample_plane_cpu_f64_with_fallback(&src, w, h, opts.resample, scale)
             };
@@ -600,6 +630,14 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
         } else {
             let mut pixels = if native {
                 sample_window_f32(&src, 0, 0, w, h)
+            } else if opts.resample.is_footprint() {
+                super::grid_coords::native_footprint_plane(
+                    &src,
+                    w,
+                    h,
+                    opts.resample,
+                    range.is_some(),
+                )
             } else {
                 coords.sample_plane_cpu_with_fallback(&src, w, h, opts.resample, None, scale)
             };

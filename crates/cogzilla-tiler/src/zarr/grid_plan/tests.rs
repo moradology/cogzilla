@@ -439,3 +439,47 @@ fn multiscale_downsample_factor_handles_invalid_same_crs_and_cross_crs() {
         "expected ~10.0, got {f_cross}"
     );
 }
+
+#[cfg(feature = "zonal")]
+#[test]
+fn feature_footprint_preserves_holes_unions_and_longitude_wrap() {
+    let geo = regular_geo_wgs84(3, 3, 0., 3., 1., -1.);
+    let poly = json!({"type":"Polygon","coordinates":[
+        [[0,0],[3,0],[3,3],[0,3],[0,0]],
+        [[0.9,0.9],[0.9,2.1],[2.1,2.1],[2.1,0.9],[0.9,0.9]]
+    ]});
+    let (mask, _) = PolygonMask::from_geojson_in_crs(&poly, None).unwrap();
+    let cells = sample_zarr_footprint_grid(&geo, geo.bounds, &CrsModel::WGS84, 3, 3, Some(&mask));
+    assert_eq!(
+        cells,
+        [true, true, true, true, false, true, true, true, true]
+    );
+
+    let a = json!([[[0, 0], [0.1, 0], [0.1, 0.1], [0, 0.1], [0, 0]]]);
+    let b = json!([[[3, 3], [2.9, 3], [2.9, 2.9], [3, 2.9], [3, 3]]]);
+    for shape in [
+        json!({"type":"MultiPolygon","coordinates":[a,b]}),
+        json!({"type":"FeatureCollection","features":[
+            {"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":a}},
+            {"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":b}}
+        ]}),
+    ] {
+        let (mask, _) = PolygonMask::from_geojson_in_crs(&shape, None).unwrap();
+        let cells =
+            sample_zarr_footprint_grid(&geo, geo.bounds, &CrsModel::WGS84, 3, 3, Some(&mask));
+        assert_eq!(
+            cells,
+            [false, false, true, false, false, false, true, false, false]
+        );
+    }
+
+    let geo = regular_geo_wgs84(4, 2, 178., 2., 1., -1.);
+    // RFC 7946 splits the crossing at ±180. The western piece must wrap onto this grid.
+    let seam = json!({"type":"MultiPolygon","coordinates":[
+        [[[179.9,0],[180,0],[180,2],[179.9,2],[179.9,0]]],
+        [[[-180,0],[-179.9,0],[-179.9,2],[-180,2],[-180,0]]]
+    ]});
+    let (mask, _) = PolygonMask::from_geojson_in_crs(&seam, None).unwrap();
+    let cells = sample_zarr_footprint_grid(&geo, geo.bounds, &CrsModel::WGS84, 4, 2, Some(&mask));
+    assert_eq!(cells, [false, true, true, false, false, true, true, false]);
+}

@@ -134,6 +134,7 @@ async fn cog_reader_takes_passthrough_and_matches_render_tile_byte_for_byte() {
     let geobox = GeoBox::from_tms_tile(tms, tile.z, tile.x, tile.y, Some(256)).unwrap();
     let plan = RenderPlan::new(
         RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1, 2, 3],
             rescale_min: [0.0, 0.0, 0.0],
             rescale_max: [255.0, 255.0, 255.0],
@@ -188,6 +189,7 @@ async fn cog_reader_styled_tiles_never_generic_and_byte_identical_to_render_tile
     // 2. RGB
     let rgb_plan = RenderPlan::new(
         RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1, 2, 3],
             rescale_min: [0.0, 0.0, 0.0],
             rescale_max: [400.0, 400.0, 400.0],
@@ -280,6 +282,7 @@ async fn multi_cog_reader_takes_fast_paths_and_passthrough_for_single_cog() {
     let reader = MultiCogReader::new(Arc::clone(&ctx), cogs);
     let plan = RenderPlan::new(
         RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1, 2, 3],
             rescale_min: [0.0, 0.0, 0.0],
             rescale_max: [300.0, 300.0, 300.0],
@@ -296,6 +299,7 @@ async fn multi_cog_reader_takes_fast_paths_and_passthrough_for_single_cog() {
     let jreader = MultiCogReader::new(jctx, vec![jcog]);
     let jplan = RenderPlan::new(
         RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1, 2, 3],
             rescale_min: [0.0, 0.0, 0.0],
             rescale_max: [255.0, 255.0, 255.0],

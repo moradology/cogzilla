@@ -22,6 +22,7 @@ fn empty_mosaicjson_resolved() -> ResolvedMosaic {
 
 fn default_rgb_style() -> RenderStyle {
     RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],

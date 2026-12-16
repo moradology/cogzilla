@@ -16,6 +16,7 @@ pub(crate) struct AssetEntry {
     pub(crate) name: String,
     pub(crate) expression: Option<String>,
     pub(crate) bands: Option<Vec<u16>>,
+    pub band_names: Option<String>,
     pub(crate) variable: Option<String>,
     pub(crate) group: Option<String>,
     pub(crate) sel: Vec<String>,

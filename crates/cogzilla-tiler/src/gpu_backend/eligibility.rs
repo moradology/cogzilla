@@ -267,7 +267,7 @@ impl GpuEligibility {
                 }
                 if !block.stats.all_nodata
                     && [block.stats.min, block.stats.max].into_iter().any(|v| {
-                        let value = v * scale as f32 + offset as f32;
+                        let value = (f64::from(v) * scale + offset) as f32;
                         v.is_finite()
                             && (!value.is_finite() || value.abs() > limit || value.is_subnormal())
                     })
@@ -305,11 +305,11 @@ impl GpuEligibility {
             let large = |v: f32| v.abs() >= 1e7;
             if instrs.iter().any(|ins| large(ins.imm_f32))
                 || srcs.iter().any(|src| {
-                    let (scale, offset) = src.scale_offset().unwrap_or((1., 0.));
+                    let (scale, offset) = src.scale_offset_f64().unwrap_or((1., 0.));
                     src.blocks().iter().flatten().any(|b| {
                         [b.stats.min, b.stats.max]
                             .iter()
-                            .any(|v| large(v * scale + offset))
+                            .any(|v| large((f64::from(*v) * scale + offset) as f32))
                     })
                 })
             {

@@ -489,3 +489,90 @@ async fn geoparquet_polar_and_dateline_geographic_queries_1884() {
         "UPSArcticWGS84Quad/0/0/0 should include north polar scene, got {ups_tile_assets:?}"
     );
 }
+
+fn dateline_mosaic() -> ResolvedMosaic {
+    let catalog = MosaicJsonCatalog::from_json_str(
+        r#"{"mosaicjson":"0.0.3","minzoom":0,"maxzoom":3,
+            "tiles":{"02":["shared","W","extra"],"03":["middle"],"13":["E","shared"]}}"#,
+    )
+    .unwrap();
+    ResolvedMosaic::MosaicJson(Arc::new(catalog))
+}
+
+#[tokio::test]
+async fn dateline_crossings_share_one_limit_after_deduplication() {
+    let mosaic = dateline_mosaic();
+    let expected = ["E", "shared", "W", "extra"];
+    for (west, east) in [(170., -170.), (170., 190.), (-190., -170.)] {
+        for limit in 0..=5 {
+            let params = CatalogFilterParams {
+                scan_limit: Some(limit),
+                ..Default::default()
+            };
+            let (scenes, grouped) =
+                query_scenes_wgs84(&mosaic, [west, 1., east, 2.], &params, None)
+                    .await
+                    .unwrap();
+            let want = &expected[..limit.min(expected.len())];
+            assert_eq!(
+                grouped,
+                want.iter().map(|href| vec![*href]).collect::<Vec<_>>(),
+                "{west}..{east}, limit={limit}"
+            );
+            assert_eq!(scenes.len(), want.len());
+        }
+    }
+}
+
+#[tokio::test]
+async fn dateline_wrapped_intervals_only_select_intersecting_tiles() {
+    let mosaic = dateline_mosaic();
+    let west = &["shared", "W", "extra"][..];
+    let east = &["E", "shared"][..];
+    let globe = &["shared", "W", "extra", "middle", "E"][..];
+    for (w, e, expected) in [
+        (190., 200., west),
+        (-200., -190., east),
+        (180., 200., west),
+        (-200., -180., east),
+        (550., 560., west),
+        (-560., -550., east),
+        (190., 550., globe),
+        (-400., 10., globe),
+        (-180., 180., globe),
+    ] {
+        let (_, grouped) = query_scenes_wgs84(
+            &mosaic,
+            [w, 1., e, 2.],
+            &CatalogFilterParams::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            grouped,
+            expected.iter().map(|href| vec![*href]).collect::<Vec<_>>(),
+            "{w}..{e}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn dateline_limit_respects_wrapped_catalog_priority() {
+    let catalog = cogzilla_catalog::InMemoryCatalog::from_json_str(
+        r#"[{"url":"E","bbox":[178,0,180,3],"priority":1},
+            {"url":"W","bbox":[-180,0,-178,3],"priority":2}]"#,
+    )
+    .unwrap();
+    let mosaic = ResolvedMosaic::Catalog {
+        catalog: Arc::new(catalog),
+    };
+    let params = CatalogFilterParams {
+        scan_limit: Some(1),
+        ..Default::default()
+    };
+    let (_, grouped) = query_scenes_wgs84(&mosaic, [170., 1., 190., 2.], &params, None)
+        .await
+        .unwrap();
+    assert_eq!(grouped, [vec!["W"]]);
+}

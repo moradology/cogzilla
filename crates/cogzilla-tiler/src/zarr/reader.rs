@@ -47,7 +47,7 @@ use super::grid_plan::{wgs84_bounds_for_geo, zoom_range_for_zarr_geo};
 use super::metadata::{
     ZarrMultiscaleTileParams, resolve_default_multiscale_target, resolve_multiscale_target_for_tile,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "vector", not(target_arch = "wasm32")))]
 use super::ops::eval_scalar_plane_expr_f32;
 use super::render::{
     ZarrAlg, ZarrBandSelection, ZarrCoordsTarget, ZarrRectScalarTarget, ZarrRenderOpts,
@@ -110,6 +110,22 @@ struct ZarrReaderInitParams<'a, S: ByteStore> {
     variable: Option<&'a str>,
     group: Option<&'a str>,
     opts: &'a ZarrOpenOpts,
+}
+
+impl<S: ByteStore> OpenedZarrAsset<S> {
+    pub(crate) fn band_meta(&self) -> BandMeta {
+        let (scale, offset) = self.meta.scale_offset_f64().unwrap_or((1.0, 0.0));
+        BandMeta {
+            name: self.variable.clone(),
+            source_sample_type: self.dtype,
+            nodata: self.meta.effective_nodata(),
+            scale,
+            offset,
+            description: Some(self.variable.clone()),
+            wavelength: None,
+            colorinterp: None,
+        }
+    }
 }
 
 impl<S: ByteStore> ZarrReader<S> {
@@ -375,36 +391,14 @@ impl<S: ByteStore> ZarrReader<S> {
             .unwrap_or_default()
     }
 
-    pub(super) fn band_meta(&self) -> BandMeta {
-        let (scale, offset) = self.asset.meta.scale_offset_f64().unwrap_or((1.0, 0.0));
-        BandMeta {
-            name: self.asset.variable.clone(),
-            source_sample_type: self.asset.dtype,
-            nodata: self.asset.meta.effective_nodata(),
-            scale,
-            offset,
-            description: Some(self.asset.variable.clone()),
-            wavelength: None,
-            colorinterp: None,
-        }
-    }
-
     fn dataset_info(&self) -> DatasetInfo {
         let (minzoom, maxzoom) = cogzilla_tms::lookup_tms("WebMercatorQuad")
             .map(|tms| zoom_range_for_zarr_geo(tms, &self.asset.geo))
             .unwrap_or((0, 24));
         DatasetInfo {
-            bounds_wgs84: self.asset.wgs84_bounds,
             minzoom,
             maxzoom,
-            width: self.asset.meta.shape[self.asset.dims.x_axis] as u32,
-            height: self.asset.meta.shape[self.asset.dims.y_axis] as u32,
-            band_count: 1,
-            sample_type: self.asset.dtype,
-            nodata: self.asset.meta.effective_nodata(),
-            band_descriptions: vec![self.asset.variable.clone()],
-            crs: Some(self.asset.geo.crs.model.clone()),
-            native_affine: None,
+            ..self.asset.dataset_info()
         }
     }
 
@@ -471,7 +465,7 @@ impl<S: ByteStore> ZarrReader<S> {
                     data: RasterPlanes::F32(slab),
                 },
                 mask: RasterMask::AlphaU8(vec![0u8; n_px]),
-                band_meta: vec![self.band_meta()],
+                band_meta: vec![self.asset.band_meta()],
             });
         };
 
@@ -492,10 +486,7 @@ impl<S: ByteStore> ZarrReader<S> {
         let src = wb.source(&refs);
 
         // Preserve f64 precision for wide dtypes when no Expr/Speckle/Complex transform is requested.
-        if (self.asset.dtype.needs_f64()
-            || (opts.unscale
-                && !self.asset.dtype.is_complex()
-                && self.asset.meta.scale_offset_f64().is_some()))
+        if self.asset.needs_f64_sampling(opts.unscale)
             && !self.selection.is_temporal()
             && matches!(opts.bands, BandSelection::All | BandSelection::Indices(_))
             && halo == 0
@@ -509,7 +500,7 @@ impl<S: ByteStore> ZarrReader<S> {
                     data: RasterPlanes::F64(vals),
                 },
                 mask,
-                band_meta: vec![self.band_meta()],
+                band_meta: vec![self.asset.band_meta()],
             });
         }
 
@@ -564,7 +555,7 @@ impl<S: ByteStore> ZarrReader<S> {
                 data: RasterPlanes::from_f32_planes(&[&plane]),
             },
             mask,
-            band_meta: vec![self.band_meta()],
+            band_meta: vec![self.asset.band_meta()],
         })
     }
 
@@ -592,19 +583,20 @@ impl<S: ByteStore> ZarrReader<S> {
                 ));
             };
             let sample_geobox = vector.sample_geobox(&target_geobox)?;
-            let (plane, render_spec, _) = self
-                .render_scalar_plane(
+            let opts = ZarrRenderOpts {
+                unscale: plan.unscale,
+                nodata: plan.nodata_override,
+                resample: plan.resample,
+                return_mask: plan.return_mask,
+                ..ZarrRenderOpts::default()
+            };
+            let vals = self
+                .render_scalar_values(
                     &sample_geobox.crs,
                     sample_geobox.bounds(),
                     sample_geobox.width,
                     sample_geobox.height,
-                    &ZarrRenderOpts {
-                        unscale: plan.unscale,
-                        nodata: plan.nodata_override,
-                        resample: plan.resample,
-                        return_mask: plan.return_mask,
-                        ..ZarrRenderOpts::default()
-                    },
+                    &opts,
                     ZarrRenderSpec {
                         expr: vector.math.cloned(),
                         ..ZarrRenderSpec::default()
@@ -613,7 +605,6 @@ impl<S: ByteStore> ZarrReader<S> {
                 )
                 .await
                 .map_err(TilerError::Zarr)?;
-            let vals = eval_scalar_plane_expr_f32(plane, &render_spec);
             vector.encode(
                 vals,
                 &target_geobox,
@@ -969,6 +960,29 @@ impl<S: ByteStore> ZarrReader<S> {
                 ),
             });
         }
+        if self.asset.dtype == cogzilla_raster::SampleType::Float64
+            && matches!(spec.alg, Some(ZarrAlg::TerrainRgb(alg)) if alg.is_terrain_rgb_encoding())
+            && spec.expr.is_none()
+        {
+            // Use the same precision-preserving sampler as PNG and NPY, then split the bytes.
+            let rgba = self
+                .render_rect(
+                    dst_crs,
+                    dst_bounds,
+                    dst_epsg,
+                    out_w,
+                    out_h,
+                    poly_mask,
+                    opts,
+                    &spec,
+                    OutputFormat::RawRgba,
+                    "application/octet-stream",
+                )
+                .await?;
+            let planes =
+                crate::encode::rgba_to_f32_chw(&rgba.bytes, out_w as usize * out_h as usize);
+            return Ok(super::render::f32_plane_to_le_bytes(&planes).into());
+        }
         let (plane, rem_spec, halo) = self
             .render_scalar_plane(dst_crs, dst_bounds, out_w, out_h, opts, spec, None)
             .await?;
@@ -980,16 +994,11 @@ impl<S: ByteStore> ZarrReader<S> {
         if let Some(mask) = poly_mask {
             let (w, h) = (out_w as usize, out_h as usize);
             let rw = w + 2 * halo;
-            let dx = (dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64);
-            let dy = (dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64);
-            for row in 0..h {
-                let y = dst_bounds[3] - (row as f64 + 0.5) * dy;
-                for col in 0..w {
-                    let x = dst_bounds[0] + (col as f64 + 0.5) * dx;
-                    let (lon, lat) = dst_crs.to_lonlat_deg(x, y);
-                    if !mask.contains(lon, lat) {
-                        plane[(row + halo) * rw + (col + halo)] = f32::NAN;
-                    }
+            use cogzilla_zonal::PolygonMaskCrsExt;
+            let touched = mask.rasterize_all_touched_in_crs(w, h, dst_bounds, dst_crs);
+            for (i, covered) in touched.into_iter().enumerate() {
+                if !covered {
+                    plane[(i / w + halo) * rw + (i % w + halo)] = f32::NAN;
                 }
             }
         }
@@ -998,7 +1007,72 @@ impl<S: ByteStore> ZarrReader<S> {
         ))
     }
 
-    /// Sample a scalar `f32` plane over `dst_bounds` (used by vector tiles and contours).
+    /// Sample vector input without rounding wide source values before extraction.
+    /// Spatial expressions and temporal reductions use their existing f32 pipelines.
+    #[cfg(all(feature = "vector", not(target_arch = "wasm32")))]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn render_scalar_values(
+        &self,
+        dst_crs: &CrsModel,
+        dst_bounds: [f64; 4],
+        out_w: u32,
+        out_h: u32,
+        opts: &ZarrRenderOpts,
+        spec: ZarrRenderSpec,
+        resample_override: Option<ResampleMode>,
+    ) -> Result<crate::vector::ScalarGridValues, ZarrError> {
+        if spec.expr.as_ref().is_some_and(|p| p.pointwise().is_none())
+            || self.selection.is_temporal()
+            || !self.asset.needs_f64_sampling(opts.unscale)
+        {
+            let (plane, remaining, _) = self
+                .render_scalar_plane(
+                    dst_crs,
+                    dst_bounds,
+                    out_w,
+                    out_h,
+                    opts,
+                    spec,
+                    resample_override,
+                )
+                .await?;
+            return Ok(eval_scalar_plane_expr_f32(plane, &remaining).into());
+        }
+
+        spec.validate_expr()?;
+        let resample = resample_override.unwrap_or(opts.resample);
+        let sel_var = self.asset.selected_variable();
+        let (grid, blocks) = super::render::read_scalar_grid(
+            self.var_ctx(&sel_var),
+            &ZarrRectCoordsParams {
+                dst_crs,
+                dst_bounds,
+                geo: &self.asset.geo,
+                out_w,
+                out_h,
+                halo: 0,
+                poly_mask: None,
+                resample,
+            },
+            &self.selection,
+            &self.asset.caps,
+            opts,
+            None,
+        )
+        .await?;
+        let refs = blocks.block_refs();
+        Ok(super::render::sample_wide_scalar(
+            &grid,
+            &blocks.source(&refs),
+            resample,
+            false,
+            opts.complex_mode,
+            spec.expr.as_ref(),
+        )
+        .into())
+    }
+
+    /// Sample a scalar `f32` plane over `dst_bounds`.
     #[allow(clippy::too_many_arguments)]
     pub async fn render_scalar_plane(
         &self,
@@ -1229,6 +1303,21 @@ impl<S: ByteStore> DatasetReader for ZarrReader<S> {
             ));
         }
         Ok(info)
+    }
+
+    #[cfg(feature = "polygon-stats")]
+    async fn stats_reference_grid(
+        &self,
+        _bounds: [f64; 4],
+        _ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<Option<GeoBox>, TilerError> {
+        let geo = &self.asset.geo;
+        Ok(Some(GeoBox::from_bbox(
+            geo.bounds,
+            geo.crs.model.clone(),
+            geo.width,
+            geo.height,
+        )?))
     }
 
     fn read(

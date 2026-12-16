@@ -62,6 +62,7 @@ async fn exercise_dataset_reader<R: DatasetReader>(reader: &R, geobox: &GeoBox) 
             geobox,
             &RenderPlan::new(
                 RenderStyle::Rgb {
+                    require_all_valid: false,
                     bands_1based: [1, 2, 3],
                     rescale_min: [0.0; 3],
                     rescale_max: [100.0; 3],
@@ -536,6 +537,7 @@ async fn render_multi_cog_tile_rejects_mismatched_grids_and_reexports_work() {
         tile: test_tile(),
         tile_size: 256,
         bands: RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1, 2, 1],
             rescale_min: [0.0; 3],
             rescale_max: [100.0; 3],
@@ -581,6 +583,7 @@ async fn render_multi_cog_tile_single_cog_delegates_and_outside_tile_short_circu
     // Tile (4, 0, 0) is far outside tile (4, 7, 6) and should short-circuit to empty tile.
     let before = ctx.stats.empty_short_circuits.load(Ordering::Relaxed);
     let style = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 1],
         rescale_min: [0.0; 3],
         rescale_max: [100.0; 3],
@@ -664,6 +667,7 @@ async fn render_multi_cog_tile_exact_raw_f64_and_npy_f64_paths() {
 
     // Heterogeneous stack -> RawF64 Rgb([1, 2, 1])
     let rgb_style = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 1],
         rescale_min: [0.0; 3],
         rescale_max: [100.0; 3],
@@ -751,6 +755,7 @@ async fn render_multi_cog_tile_float_format_fallback_npy_and_cubic_raw_f64() {
     let (ctx, cogs) = make_3857_stack(&[12.0, 24.0]).await;
     let ortho = crate::ortho::OrthoOptions::default();
     let style = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 1],
         rescale_min: [0.0; 3],
         rescale_max: [100.0; 3],
@@ -896,6 +901,7 @@ async fn render_multi_cog_tile_single_rgb_sar_rgb_and_lupton_rgb() {
 
     // 3. Rgb ([1, 2, 3])
     let rgb_rgba = render_png(RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [1.0, 0.15, 0.8],
@@ -1402,6 +1408,7 @@ async fn render_multi_cog_tile_rejects_out_of_range_bands_and_bbox_only_styles()
             colormap: cogzilla_kernel::ColormapName::Grayscale,
         },
         RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1, 2, 3],
             rescale_min: [0.0; 3],
             rescale_max: [100.0; 3],
@@ -1726,6 +1733,7 @@ async fn render_geotiff_auto_buffer_px_and_xyz_fast_path() {
     // Auto output defaults to PNG, with buffer_px > 0
     let mut auto_plan = RenderPlan::new(
         RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1, 2, 3],
             rescale_min: [0.0; 3],
             rescale_max: [100.0; 3],
@@ -1754,6 +1762,7 @@ async fn render_geotiff_auto_buffer_px_and_xyz_fast_path() {
     let xyz_box = GeoBox::from_bbox(bbox, CrsModel::WEB_MERCATOR, 256, 256).unwrap();
     let xyz_plan = RenderPlan::new(
         RenderStyle::Rgb {
+            require_all_valid: false,
             bands_1based: [1, 2, 3],
             rescale_min: [0.0; 3],
             rescale_max: [100.0; 3],

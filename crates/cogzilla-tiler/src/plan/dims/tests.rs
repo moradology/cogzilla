@@ -164,6 +164,7 @@ fn apply_unscale_cogs_handles_empty_single_and_multi_cog_slots() {
         },
     ];
     let mut rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3], // slot 0 -> cog 0; slot 1 -> cog 1; slot 2 -> clamped to cog 1
         rescale_min: [2.0, 8.0, 12.0],
         rescale_max: [10.0, 24.0, 28.0],
@@ -187,6 +188,7 @@ fn apply_unscale_cogs_handles_empty_single_and_multi_cog_slots() {
 
     // Multi-COG with explicit slot_bands: slot 0 -> band 2 of cog 0 (10.0, 0.0), slot 1 -> band 2 of cog 1 (5.0, 5.0)
     let mut rgb_slots = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 1],
         rescale_min: [10.0, 10.0, 20.0],
         rescale_max: [100.0, 55.0, 40.0],
@@ -230,7 +232,7 @@ fn apply_unscale_cogs_handles_empty_single_and_multi_cog_slots() {
         rescale: (0.0, 255.0),
         colormap: ColormapName::Grayscale,
     };
-    small_sc.fold_unscale(|_| (1e-13_f32, 100.0_f32));
+    small_sc.fold_unscale(|_| (1e-13, 100.0));
     match small_sc {
         RenderStyle::SingleBand { rescale, .. } => {
             assert!(rescale.0 < -1e14 && rescale.1 > 1e14, "got {:?}", rescale);
@@ -266,6 +268,24 @@ fn resolve_bbox_query_dims_with_ortho_handles_native_cap_overrides_and_crs_fallb
         geo_keys,
     );
     let bbox = [0.0, 0.0, 10.0, 5.0];
+
+    // 5000 x 3 at max_size 2000 needs ceil(1.2) rows. Rounding to
+    // 4096 x 2 first would lose the second row.
+    let wide = [0., 0., 50., 0.03];
+    assert_eq!(
+        resolve_bbox_query_dims_with_ortho(
+            &tiler,
+            &cog,
+            &CrsModel::WGS84,
+            wide,
+            wide,
+            2000,
+            None,
+            None,
+            &ortho,
+        ),
+        (2000, 2)
+    );
 
     // Explicit (Some(w), Some(h)) clamps to [1, 4096]
     assert_eq!(
@@ -599,6 +619,7 @@ fn reads_whole_numbers_checks_unscale_style_and_sample_type() {
         colormap: ColormapName::Grayscale,
     };
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
@@ -695,4 +716,53 @@ fn resolve_query_dims_and_zoom_range_handle_overrides_and_edge_cases() {
     assert_eq!(resolve_zoom_range(2, 12, None, Some(1)), (1, 1));
     assert_eq!(resolve_zoom_range(2, 12, Some(4), Some(10)), (4, 10));
     assert_eq!(resolve_zoom_range(2, 12, Some(10), Some(4)), (10, 10));
+}
+
+#[test]
+fn non_finite_aspects_keep_both_dimensions_positive() {
+    for bad in [f64::NAN, f64::INFINITY] {
+        let (w, h) = fit_long_side(bad, 256);
+        assert!(w > 0 && h > 0);
+        for (dx, dy) in [(bad, bad), (bad, 1.0), (1.0, bad)] {
+            let bbox = [0.0, 0.0, dx, dy];
+            assert_eq!(bbox_aspect_dims(bbox, 256, None, None), (256, 256));
+            assert_eq!(bbox_aspect_dims(bbox, 256, Some(64), None), (64, 64));
+        }
+    }
+}
+
+#[test]
+fn aspect_sizing_snaps_reprojection_noise_before_ceil() {
+    let dx = 1000.0;
+    let dy = 1000.0 + 1e-7;
+    assert_eq!(resolve_query_dims_f64(dx, dy, Some(256), None), (256, 256));
+    assert_eq!(resolve_query_dims_f64(dy, dx, None, Some(256)), (256, 256));
+    assert_eq!(
+        bbox_aspect_dims([0.0, 0.0, dx, dy], 512, Some(256), None),
+        (256, 256)
+    );
+    assert_eq!(
+        resolve_query_dims_f64(dx, dx + 1e-5, Some(256), None),
+        (256, 257)
+    );
+}
+
+#[test]
+fn aspect_sizing_uses_the_original_ratio_before_ceil_and_limits() {
+    for (w, h, cap, width, height, expected) in [
+        (5, 3, 1024, Some(2), None, (2, 2)),
+        (5, 3, 1024, None, Some(2), (4, 2)),
+        (5, 3, 2, None, None, (2, 2)),
+        (3, 5, 2, None, None, (2, 2)),
+        (1500, 2, 1024, None, Some(2), (1500, 2)),
+        (2, 1500, 1, Some(2), None, (2, 1500)),
+        (10000, 1, 1024, None, Some(2), (4096, 2)),
+        (1, 10000, 1024, Some(2), None, (2, 4096)),
+        (5, 3, 1, Some(8000), Some(9000), (4096, 4096)),
+    ] {
+        let bbox = [0., 0., f64::from(w), f64::from(h)];
+        assert_eq!(bbox_aspect_dims(bbox, cap, width, height), expected);
+        assert_eq!(preview_dims(w, h, cap, width, height), expected);
+    }
+    assert_eq!(preview_dims(5, 3, 1024, None, None), (5, 3));
 }

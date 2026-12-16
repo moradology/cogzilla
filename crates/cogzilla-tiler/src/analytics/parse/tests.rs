@@ -9,6 +9,7 @@ use std::sync::Arc;
 fn make_matrix(rows: Vec<Vec<f64>>, n_bands: usize, in_bounds: usize) -> SampledPointMatrix {
     let names: Vec<String> = (1..=n_bands).map(|i| format!("b{i}")).collect();
     SampledPointMatrix {
+        exact_values: Vec::new(),
         band_names: names.clone(),
         band_descriptions: names,
         rows,
@@ -32,6 +33,8 @@ fn apply_batch_expression_evaluates_arithmetic_spectral_presets_and_nodata() {
     assert!((ndvi.rows[0][0] - 0.6).abs() < 1e-12);
     assert!(ndvi.rows[1][0].is_nan());
 
+    let shared = apply_batch_expression(mat.clone(), Some("b1;b2")).unwrap();
+    assert!(shared.rows[1].iter().all(|v| v.is_nan()));
     // Multi-part semicolon expression combining preset + custom math
     let multi = apply_batch_expression(mat, Some("diff;b1+b2;ratio")).unwrap();
     assert_eq!(multi.band_names, vec!["b1", "b2", "b3"]);

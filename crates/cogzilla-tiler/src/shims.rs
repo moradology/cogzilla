@@ -17,6 +17,26 @@ pub use cogzilla_kernel::expr_vm::Op as ExprOp;
 #[cfg(feature = "expr-vm")]
 pub(crate) use cogzilla_kernel::point_expr::NumexprProgram as PointProgram;
 
+/// Numexpr exposes output source but no used-band list. Collect zero-based
+/// input slots once per parsed list, leaving single-output NaN handling intact.
+#[cfg(feature = "expr-vm")]
+pub(crate) fn shared_point_inputs(prog: &PointProgram) -> Vec<usize> {
+    let mut slots = Vec::new();
+    if prog.len() > 1 {
+        for output in prog.outputs() {
+            crate::algorithm_math::substitute_band_tokens(output.source(), |b| {
+                if let Some(i) = b.checked_sub(1) {
+                    slots.push(i);
+                }
+                None
+            });
+        }
+        slots.sort_unstable();
+        slots.dedup();
+    }
+    slots
+}
+
 /// Evaluate output `part` of a point expression; `NaN` when `part` is out of range.
 #[cfg(feature = "expr-vm")]
 #[inline]
@@ -30,7 +50,9 @@ pub(crate) fn point_describe(prog: &PointProgram, band_descriptions: &[String]) 
     cogzilla_kernel::point_expr::describe(prog, band_descriptions)
 }
 #[cfg(feature = "expr-vm")]
-pub(crate) use cogzilla_kernel::{band_math_blocks, render_expr_vm};
+pub(crate) use cogzilla_kernel::{
+    band_math_blocks_with_f64_scale as band_math_blocks, render_expr_vm,
+};
 
 /// Stub expression program used when `cogzilla-tiler` is built without the `expr-vm` feature.
 /// All compilation entry points return an error explaining that `expr-vm` is disabled.
@@ -165,6 +187,11 @@ impl PointProgram {
 }
 
 #[cfg(not(feature = "expr-vm"))]
+pub(crate) fn shared_point_inputs(_prog: &PointProgram) -> Vec<usize> {
+    Vec::new()
+}
+
+#[cfg(not(feature = "expr-vm"))]
 pub(crate) fn point_eval(_prog: &PointProgram, _part: usize, _bands: &[f64]) -> f64 {
     f64::NAN
 }
@@ -193,7 +220,7 @@ pub(crate) fn band_math_blocks(
     _inputs: &[(
         &[Option<&cogzilla_codec::DecodedBand>],
         Option<f64>,
-        Option<(f32, f32)>,
+        Option<(f64, f64)>,
     )],
 ) -> Vec<Option<cogzilla_codec::DecodedBand>> {
     Vec::new()
@@ -211,9 +238,11 @@ pub(crate) fn render_expr_vm<const N: usize>(
 }
 
 #[cfg(feature = "vector")]
-pub use crate::vector::MAX_CONTOUR_LEVELS;
+pub(crate) use crate::vector::DEFAULT_CONTOUR_INCREMENT;
+#[cfg(all(feature = "vector", feature = "zarr"))]
+pub(crate) use crate::vector::DEFAULT_CONTOUR_MAX_SIZE;
 #[cfg(feature = "vector")]
-pub(crate) use crate::vector::{DEFAULT_CONTOUR_INCREMENT, DEFAULT_CONTOUR_MAX_SIZE};
+pub use crate::vector::MAX_CONTOUR_LEVELS;
 
 #[cfg(not(feature = "vector"))]
 #[allow(dead_code)]

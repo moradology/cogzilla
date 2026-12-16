@@ -11,6 +11,149 @@ use crate::limiter::AimdLimiter;
 use crate::s3::{S3Config, fetch_s3_object_capped};
 use crate::test_http::{MockHttpServer, MockResponse};
 
+mod content_encoding {
+    use super::super::{
+        AttemptContext, AttemptError, IoError, IoMetrics, RangeResponse, ReadShape,
+        finish_classified_get_response,
+    };
+    use cogzilla_codec::compress_gzip;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    // Exercise the same response classifier as HTTP and signed cloud requests without a socket.
+    async fn fetch(
+        shape: ReadShape,
+        status: u16,
+        encoding: Option<&str>,
+        wire: &[u8],
+        cap: usize,
+    ) -> Result<RangeResponse, IoError> {
+        let mut response = hyper::Response::builder()
+            .status(status)
+            .header("ETag", "\"object\"")
+            .header("Content-Length", wire.len());
+        if let Some(value) = encoding {
+            response = response.header("Content-Encoding", value);
+        }
+        if status == 206 {
+            response = response.header("Content-Range", format!("bytes 0-{}/1024", wire.len() - 1));
+        }
+        let metrics = IoMetrics::default();
+        let timeout = Duration::from_secs(5);
+        let result = finish_classified_get_response(
+            response.body(wire.to_vec()).unwrap().into(),
+            None,
+            shape,
+            None,
+            Some(cap as u64),
+            Some(cap),
+            None,
+            AttemptContext {
+                attempt: 0,
+                fetch_deadline: timeout,
+                overall_deadline: tokio::time::Instant::now() + timeout,
+                redacted_url: "test".into(),
+                metrics: Some(&metrics),
+            },
+        )
+        .await;
+        match result {
+            Ok(response) => {
+                assert_eq!(
+                    metrics.remote_bytes_fetched.load(Ordering::Relaxed),
+                    wire.len() as u64
+                );
+                assert_eq!(response.etag.as_deref(), Some("\"object\""));
+                Ok(response)
+            }
+            Err(AttemptError::Fail(error)) => Err(error),
+            Err(AttemptError::Backoff(_, error)) => panic!("unexpected retry: {error}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn whole_gzip_decodes_at_exact_limit_and_preserves_wire_metrics() {
+        let data = [42; 512];
+        let wire = compress_gzip(&data).unwrap();
+        for encoding in ["gzip", "x-gzip", "  GZiP  ", "\tX-Gzip\t"] {
+            let response = fetch(ReadShape::Whole, 200, Some(encoding), &wire, data.len())
+                .await
+                .unwrap();
+            assert_eq!(response.total_size, Some(data.len() as u64));
+            assert_eq!(response.bytes.as_ref(), data);
+        }
+    }
+
+    #[tokio::test]
+    async fn gzip_limit_applies_to_wire_and_cumulative_output() {
+        let bomb = compress_gzip(&vec![0; 1024 * 1024]).unwrap();
+        assert!(bomb.len() < 4096);
+        let member = compress_gzip(&[0; 2049]).unwrap();
+        for wire in [bomb, member.repeat(2)] {
+            assert!(matches!(
+                fetch(ReadShape::Whole, 200, Some("gzip"), &wire, 4096).await,
+                Err(IoError::ResponseTooLarge {
+                    limit: 4096,
+                    actual: None
+                })
+            ));
+        }
+        let wire = compress_gzip(b"x").unwrap();
+        assert!(matches!(
+            fetch(ReadShape::Whole, 200, Some("gzip"), &wire, 1).await,
+            Err(IoError::ResponseTooLarge { limit: 1, actual: Some(n) }) if n == wire.len() as u64
+        ));
+    }
+
+    #[tokio::test]
+    async fn corrupt_gzip_is_a_decode_error() {
+        let mut wire = compress_gzip(b"object").unwrap();
+        let crc = wire.len() - 8;
+        wire[crc] ^= 1;
+        for bytes in [b"not gzip".as_slice(), &wire[..crc], &wire] {
+            assert!(matches!(
+                fetch(ReadShape::Whole, 200, Some("gzip"), bytes, 512).await,
+                Err(IoError::Codec(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn other_encodings_and_raw_gzip_files_pass_through() {
+        let wire = compress_gzip(b"raw file").unwrap();
+        for encoding in [None, Some("identity"), Some("br"), Some("gzip, br")] {
+            let response = fetch(ReadShape::Whole, 200, encoding, &wire, 512)
+                .await
+                .unwrap();
+            assert_eq!(response.bytes, wire);
+        }
+    }
+
+    #[tokio::test]
+    async fn gzip_ranges_keep_encoded_offsets_even_when_range_is_ignored() {
+        let wire = compress_gzip(&[0; 1024]).unwrap();
+        for (shape, status) in [
+            (ReadShape::From(0), 206),
+            (ReadShape::Whole, 206),
+            (ReadShape::From(0), 200),
+            (ReadShape::Suffix, 200),
+        ] {
+            let response = fetch(shape, status, Some("gzip"), &wire, wire.len())
+                .await
+                .unwrap();
+            assert_eq!(response.bytes, wire);
+            assert_eq!(
+                response.total_size,
+                Some(if status == 206 {
+                    1024
+                } else {
+                    wire.len() as u64
+                })
+            );
+        }
+    }
+}
+
 #[test]
 fn revalidation_requires_matching_strong_tags_on_both_sides() {
     let strong = crate::RemoteValidator {

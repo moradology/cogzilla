@@ -83,6 +83,15 @@ async fn render_bbox_stats_core<S: CogBlockStore>(
     stats_opts: &StatsOptions,
 ) -> Result<serde_json::Value, TilerError> {
     let n_px = (req.width.clamp(1, 4096) as usize) * (req.height.clamp(1, 4096) as usize);
+    if cogs.len() > 1 && !cogs_share_base_grid(cogs) {
+        let (slab, _) = render_bbox_to_slab_with_ortho_and_affine(engine, cogs, req, None).await?;
+        return Ok(compute_f32_band_stats_with_context(
+            engine,
+            &slab.as_slice()[..n_px.min(slab.len())],
+            description,
+            stats_opts,
+        ));
+    }
     match Box::pin(render_bbox_core_with_ortho(
         engine,
         cogs,
@@ -146,12 +155,23 @@ pub async fn render_wgs84_bbox_stats_style_with_ortho<S: CogBlockStore>(
     cogs: &[Arc<OpenedCog>],
     req: &BboxStatsRequest<'_>,
 ) -> Result<serde_json::Value, TilerError> {
+    render_bbox_stats_in_crs(engine, cogs, req, &cogzilla_proj::CrsModel::WGS84).await
+}
+
+#[cfg(feature = "zonal")]
+/// Render statistics with the request bounds expressed in the destination CRS.
+pub async fn render_bbox_stats_in_crs<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cogs: &[Arc<OpenedCog>],
+    req: &BboxStatsRequest<'_>,
+    dst_crs: &cogzilla_proj::CrsModel,
+) -> Result<serde_json::Value, TilerError> {
     render_bbox_stats_core(
         engine,
         cogs,
         &BboxRenderRequest {
             bbox: req.bbox,
-            dst_crs: &cogzilla_proj::CrsModel::WGS84,
+            dst_crs,
             native_preview: false,
             width: req.width,
             height: req.height,
@@ -248,6 +268,21 @@ pub(crate) async fn render_bbox_with_request_and_path<S: CogBlockStore>(
     let (b, receipt) =
         render_bbox_style_with_ortho_and_affine(engine, cogs, &clamped, None).await?;
     Ok((b, receipt.to_render_path()))
+}
+
+/// Carry the shared expression mask through numeric sinks that infer validity
+/// from any finite plane. Ordinary band reads retain their per-band validity.
+pub(crate) fn mask_expression_outputs(values: &mut [f32], pixels: usize) {
+    if pixels == 0 || values.len() <= pixels {
+        return;
+    }
+    for px in 0..pixels {
+        if values[px..].iter().step_by(pixels).any(|v| !v.is_finite()) {
+            for v in values[px..].iter_mut().step_by(pixels) {
+                *v = f32::NAN;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

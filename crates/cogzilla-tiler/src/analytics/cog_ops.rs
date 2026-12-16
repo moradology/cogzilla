@@ -337,13 +337,7 @@ pub fn resolve_cog_map_crs_and_bboxes<S: CogBlockStore>(
     };
     let (wgs_bbox, out_bbox) = if let Some(raw_bbox) = resolved_raw_bbox {
         let wb = crate::geo::bbox_to_wgs84(raw_bbox, bbox_crs.map(|(c, _)| c))?;
-        let ob = if (dst_epsg.is_some() && bbox_crs.map(|(_, e)| *e) == dst_epsg)
-            || (bbox_crs.is_none() && dst_epsg == Some(4326))
-        {
-            normalize_render_bbox(raw_bbox, &dst_crs)?
-        } else {
-            normalize_render_bbox(reproject_wgs84_bounds(wb, &dst_crs)?, &dst_crs)?
-        };
+        let ob = crate::geo::map_output_bbox(raw_bbox, bbox_crs.map(|(c, _)| c), &dst_crs)?;
         (wb, ob)
     } else {
         let wb = cog_wgs84_bounds_with_ortho(tiler, cog, ortho)?;

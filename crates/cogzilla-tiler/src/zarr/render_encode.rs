@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use bytes::Bytes;
 use cogzilla_kernel::{
     BandSource, ColormapName, DemPlaneGrid, OutputFormat, ResampleMode, encode_npy_header,
-    encode_npy_typed, encode_npy_typed_f64, encode_terrain_plane_rgba, eval_dem_scalar_plane,
+    encode_npy_typed, encode_npy_typed_f64_with, encode_terrain_plane_rgba, eval_dem_scalar_plane,
     eval_shaded_relief_plane_rgba,
 };
 use cogzilla_raster::{ComplexMode, SampleType};
@@ -134,9 +134,9 @@ pub fn zarr_wide_f64_dtype(
 ) -> Option<SampleType> {
     let has_cf_unscale =
         opts.unscale && !meta.dtype.is_complex() && meta.scale_offset_f64().is_some();
-    if (!meta.dtype.needs_f64() && !has_cf_unscale)
+    if (!meta.dtype.needs_f64() && (!has_cf_unscale || spec.expr.is_some()))
         || selection.is_temporal()
-        || spec.expr.is_some()
+        || spec.expr.as_ref().is_some_and(|p| p.pointwise().is_none())
         || spec.alg.is_some()
         || opts.rescale.is_some()
         || opts.colormap_explicit
@@ -145,7 +145,7 @@ pub fn zarr_wide_f64_dtype(
     {
         return None;
     }
-    if has_cf_unscale {
+    if has_cf_unscale || spec.expr.is_some() || opts.complex_mode.is_some() {
         Some(SampleType::Float64)
     } else {
         Some(meta.dtype)
@@ -181,15 +181,21 @@ pub fn encode_zarr_f64_plane(params: &ZarrF64EncodeParams<'_>) -> Bytes {
         fmt,
     } = *params;
     match fmt {
-        OutputFormat::Npy => encode_npy_typed_f64(
-            vals,
-            1,
-            out_h as usize,
-            out_w as usize,
-            out_dtype,
-            nodata,
-            return_mask,
-        ),
+        OutputFormat::Npy => {
+            let round = out_dtype
+                .storable_range()
+                .map(|_| crate::array_type::round_into(out_dtype));
+            encode_npy_typed_f64_with(
+                vals,
+                1,
+                out_h as usize,
+                out_w as usize,
+                out_dtype,
+                nodata,
+                return_mask,
+                |v| round.map_or(v, |f| f(v)),
+            )
+        }
         OutputFormat::RawF32 => write_geotiff_typed_f64_with_nodata_and_options(
             vals,
             1,
@@ -396,7 +402,7 @@ pub fn encode_zarr_raw_tif(
     }
 }
 
-fn encode_rgba_for_format(
+pub(super) fn encode_rgba_for_format(
     rgba: &[u8],
     out_w: u32,
     out_h: u32,
@@ -461,6 +467,16 @@ enum ZarrEvaluatedPlane<'a> {
     },
 }
 
+pub(super) fn apply_rgba_formula(mut rgba: Vec<u8>, spec: &ZarrRenderSpec) -> Vec<u8> {
+    if let Some(cf) = &spec.color_formula {
+        cf.apply_rgba(
+            rgba.as_chunks_mut::<4>().0,
+            cogzilla_kernel::color_formula::Transparent::Skip,
+        );
+    }
+    rgba
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_zarr_plane_with_halo<'a>(
     plane: &'a [f32],
@@ -507,15 +523,7 @@ fn eval_zarr_plane_with_halo<'a>(
         super::ops::eval_single_band_expr(base_plane.to_mut(), prog);
     }
 
-    let rgba_plane = |mut rgba: Vec<u8>| {
-        if let Some(ref cf) = spec.color_formula {
-            cf.apply_rgba(
-                rgba.as_chunks_mut::<4>().0,
-                cogzilla_kernel::color_formula::Transparent::Skip,
-            );
-        }
-        ZarrEvaluatedPlane::Rgba(rgba)
-    };
+    let rgba_plane = |rgba| ZarrEvaluatedPlane::Rgba(apply_rgba_formula(rgba, spec));
     let map_finite = |op: &dyn Fn(f32) -> f32| {
         let values = base_plane
             .iter()

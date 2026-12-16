@@ -214,6 +214,7 @@ pub fn parse_sel_params(params: &[String]) -> Result<Vec<SelDimSpec>, ZarrError>
 pub enum CfCalendar {
     Standard,
     ProlepticGregorian,
+    Julian,
     NoLeap,
     AllLeap,
     Days360,
@@ -226,10 +227,11 @@ impl CfCalendar {
             Some("proleptic_gregorian") => Ok(Self::ProlepticGregorian),
             Some("noleap") | Some("365_day") => Ok(Self::NoLeap),
             Some("all_leap") | Some("366_day") => Ok(Self::AllLeap),
+            Some("julian") => Ok(Self::Julian),
             Some("360_day") => Ok(Self::Days360),
             Some(other) => Err(ZarrError::UnsupportedCalendar {
                 calendar: other.to_string(),
-                detail: "supported CF calendars: standard, gregorian, proleptic_gregorian, noleap/365_day, all_leap/366_day, 360_day".into(),
+                detail: "supported CF calendars: standard, gregorian, proleptic_gregorian, julian, noleap/365_day, all_leap/366_day, 360_day".into(),
             }),
         }
     }
@@ -238,6 +240,7 @@ impl CfCalendar {
     pub const fn days_per_year(self) -> f64 {
         match self {
             Self::Standard | Self::ProlepticGregorian => 365.2425,
+            Self::Julian => 365.25,
             Self::NoLeap => 365.0,
             Self::AllLeap => 366.0,
             Self::Days360 => 360.0,
@@ -256,6 +259,13 @@ pub struct CfTimeUnits {
     pub calendar: CfCalendar,
 }
 
+const PS: i128 = 1_000_000_000_000;
+
+fn picoseconds(f: f64) -> Option<i128> {
+    let ps = (f * PS as f64).round() as i128;
+    (ps as f64 / PS as f64 == f).then_some(ps)
+}
+
 impl CfTimeUnits {
     /// Inspect an array's CF `units` and `calendar` attributes; returns `Ok(None)` if not a CF
     /// time coordinate, or `Err` if `units` looks like CF time (`"... since ..."`) with an
@@ -267,21 +277,32 @@ impl CfTimeUnits {
         let Some((step_raw, since_raw)) = split_since(units) else {
             return Ok(None);
         };
+        let cal_str = meta.attributes.get("calendar").and_then(Value::as_str);
+        let calendar = CfCalendar::parse(cal_str)?;
         let step_seconds = match step_raw.trim().to_ascii_lowercase().as_str() {
+            "milliseconds" | "millisecond" | "msecs" | "msec" | "ms" => 1e-3,
+            "microseconds" | "microsecond" | "usecs" | "usec" | "us" => 1e-6,
+            "months" | "month" if calendar == CfCalendar::Days360 => 30.0 * 86400.0,
             "seconds" | "second" | "secs" | "sec" | "s" => 1.0,
             "minutes" | "minute" | "mins" | "min" => 60.0,
             "hours" | "hour" | "hrs" | "hr" | "h" => 3600.0,
             "days" | "day" | "d" => 86400.0,
             other => {
-                return Err(ZarrError::InvalidSel {
+                return Err(ZarrError::BadField {
+                    field: "units",
                     detail: format!("unsupported CF time unit step {other:?} in {units:?}"),
                 });
             }
         };
-        let cal_str = meta.attributes.get("calendar").and_then(Value::as_str);
-        let calendar = CfCalendar::parse(cal_str)?;
-        let dt = parse_iso_datetime(since_raw.trim())?;
-        let (ref_days, ref_sec_of_day) = dt.to_utc_days_and_secs(calendar)?;
+        let units_error = |err| match err {
+            ZarrError::InvalidSel { detail } => ZarrError::BadField {
+                field: "units",
+                detail,
+            },
+            other => other,
+        };
+        let dt = parse_iso_datetime(since_raw.trim()).map_err(units_error)?;
+        let (ref_days, ref_sec_of_day) = dt.to_utc_days_and_secs(calendar).map_err(units_error)?;
 
         Ok(Some(Self {
             step_seconds,
@@ -290,6 +311,14 @@ impl CfTimeUnits {
             ref_fraction: dt.frac_second,
             calendar,
         }))
+    }
+
+    fn ticks_per_second(&self) -> Option<i128> {
+        match self.step_seconds {
+            1e-3 => Some(1000),
+            1e-6 => Some(1_000_000),
+            _ => None,
+        }
     }
 
     fn format_decoded_secs(&self, total_secs: i128, fraction: f64) -> Option<String> {
@@ -314,6 +343,19 @@ impl CfTimeUnits {
     /// Decode an exact integer CF time value to an ISO-8601 string without `f64` rounding,
     /// returning `None` if outside the representable calendar range.
     pub fn decode_i128_to_iso(&self, value: i128) -> Option<String> {
+        if let Some(ticks) = self.ticks_per_second() {
+            let seconds = value.div_euclid(ticks) + i128::from(self.ref_sec_of_day);
+            let remainder = value.rem_euclid(ticks);
+            // Combine decimal reference and tick fractions before rounding to f64.
+            let (carry, fraction) = if let Some(start) = picoseconds(self.ref_fraction) {
+                let sum = start + remainder * (PS / ticks);
+                (sum / PS, (sum % PS) as f64 / PS as f64)
+            } else {
+                let sum = self.ref_fraction + remainder as f64 / ticks as f64;
+                (sum.floor() as i128, sum.fract())
+            };
+            return self.format_decoded_secs(seconds + carry, fraction);
+        }
         let step = self.step_seconds as i128;
         let total_secs = value
             .checked_mul(step)?
@@ -327,7 +369,14 @@ impl CfTimeUnits {
         if !value.is_finite() {
             return None;
         }
-        let seconds = value * self.step_seconds;
+        let seconds = if let Some(ticks) = self.ticks_per_second() {
+            if value.fract() == 0.0 {
+                return self.decode_i128_to_iso(value as i128);
+            }
+            value / ticks as f64
+        } else {
+            value * self.step_seconds
+        };
         if !seconds.is_finite() {
             return None;
         }
@@ -348,18 +397,21 @@ impl CfTimeUnits {
     /// Encode an ISO-8601 date/datetime string back into numeric CF time units.
     pub fn encode_iso(&self, iso: &str) -> Result<f64, ZarrError> {
         let (seconds, fraction) = self.iso_parts(iso)?;
-        if fraction == self.ref_fraction {
+        if fraction == self.ref_fraction && self.ticks_per_second().is_none() {
             return Ok(seconds as f64 / self.step_seconds);
         }
         // The civil parser exposes fractions as f64. Every decimal through
         // picosecond precision round-trips to this integer scale. Subtract
         // before converting the offset, including across a second boundary.
-        const PS: i128 = 1_000_000_000_000;
-        let picoseconds = |f: f64| (f * PS as f64).round() as i128;
-        let start = picoseconds(self.ref_fraction);
-        let end = picoseconds(fraction);
-        if start as f64 / PS as f64 == self.ref_fraction && end as f64 / PS as f64 == fraction {
+        if let (Some(start), Some(end)) = (picoseconds(self.ref_fraction), picoseconds(fraction)) {
             let elapsed = seconds * PS + end - start;
+            if let Some(ticks) = self.ticks_per_second() {
+                let scale = PS / ticks;
+                if elapsed % scale == 0 {
+                    return Ok((elapsed / scale) as f64);
+                }
+                return Ok(elapsed as f64 / scale as f64);
+            }
             // Parse the combined decimal once. Converting a large count
             // to f64 before scaling, or adding a rounded fraction to whole
             // seconds, can both round an inclusive bound the wrong way.
@@ -988,13 +1040,40 @@ fn integer_limits(
 ) -> Result<(i128, i128), ZarrError> {
     if let Some(cf) = cf_time {
         let (lo, hi) = range_bounds(spec, parts, |s| cf.iso_parts(s))?;
+        if let Some(ticks) = cf.ticks_per_second() {
+            let bound = |(seconds, fraction): (i128, f64), lower: bool| {
+                let offset = match (picoseconds(fraction), picoseconds(cf.ref_fraction)) {
+                    (Some(end), Some(start)) => {
+                        let scale = PS / ticks;
+                        if lower {
+                            -(start - end).div_euclid(scale)
+                        } else {
+                            (end - start).div_euclid(scale)
+                        }
+                    }
+                    _ => {
+                        let delta = (fraction - cf.ref_fraction) * ticks as f64;
+                        if lower {
+                            delta.ceil() as i128
+                        } else {
+                            delta.floor() as i128
+                        }
+                    }
+                };
+                seconds * ticks + offset
+            };
+            return Ok((
+                lo.map_or(i128::MIN, |v| bound(v, true)),
+                hi.map_or(i128::MAX, |v| bound(v, false)),
+            ));
+        }
         let step = cf.step_seconds as i128;
         if step <= 0 || step as f64 != cf.step_seconds {
             return Err(ZarrError::InvalidSel {
                 detail: "expected a positive whole-second CF time step".into(),
             });
         }
-        // All supported steps are whole seconds. Round to a second first,
+        // Remaining steps are whole seconds. Round to a second first,
         // then use Euclidean division for bounds before and after the epoch.
         return Ok((
             lo.map_or(i128::MIN, |(seconds, fraction)| {
@@ -1166,6 +1245,44 @@ const ALLLEAP_MONTH_STARTS: [i64; 13] =
 
 const JULIAN_EPOCH: i64 = 719_530; // Days from Julian 0000-01-01 to Gregorian 1970-01-01.
 
+fn julian_days(y: i32, m: u32, d: u32) -> Result<i64, ZarrError> {
+    let starts = if y % 4 == 0 {
+        ALLLEAP_MONTH_STARTS
+    } else {
+        NOLEAP_MONTH_STARTS
+    };
+    if d == 0 || i64::from(d) > starts[m as usize] - starts[m as usize - 1] {
+        return Err(ZarrError::InvalidSel {
+            detail: format!("invalid Julian calendar date {y}-{m}-{d}"),
+        });
+    }
+    // Julian years in four-year cycles, with day zero aligned to the Unix epoch.
+    let y = i64::from(y);
+    Ok(365 * y + (y + 3).div_euclid(4) + starts[m as usize - 1] + i64::from(d) - 1 - JULIAN_EPOCH)
+}
+
+fn julian_date(days: i64) -> Option<(i32, u32, u32)> {
+    let z = days.checked_add(JULIAN_EPOCH)?;
+    let cycle_day = z.rem_euclid(1461);
+    let year = z
+        .div_euclid(1461)
+        .checked_mul(4)?
+        .checked_add((cycle_day - 1).max(0) / 365)?;
+    let year = i32::try_from(year).ok()?;
+    let doy = if cycle_day < 366 {
+        cycle_day
+    } else {
+        (cycle_day - 366) % 365
+    };
+    let starts = if cycle_day < 366 {
+        ALLLEAP_MONTH_STARTS
+    } else {
+        NOLEAP_MONTH_STARTS
+    };
+    let m = starts.partition_point(|&s| s <= doy);
+    Some((year, m as u32, (doy - starts[m - 1] + 1) as u32))
+}
+
 fn date_to_days(y: i32, m: u32, d: u32, cal: CfCalendar) -> Result<i64, ZarrError> {
     if !(1..=12).contains(&m) {
         return Err(ZarrError::InvalidSel {
@@ -1173,28 +1290,14 @@ fn date_to_days(y: i32, m: u32, d: u32, cal: CfCalendar) -> Result<i64, ZarrErro
         });
     }
     match cal {
+        CfCalendar::Julian => julian_days(y, m, d),
         CfCalendar::Standard if (y, m, d) < (1582, 10, 15) => {
-            let starts = if y % 4 == 0 {
-                ALLLEAP_MONTH_STARTS
-            } else {
-                NOLEAP_MONTH_STARTS
-            };
-            if y < 0
-                || (y, m, d) > (1582, 10, 4)
-                || d == 0
-                || i64::from(d) > starts[m as usize] - starts[m as usize - 1]
-            {
+            if y < 0 || (y, m, d) > (1582, 10, 4) {
                 return Err(ZarrError::InvalidSel {
                     detail: format!("invalid standard calendar date {y}-{m}-{d}"),
                 });
             }
-            // Julian years in four-year cycles, with day zero aligned to the Unix epoch.
-            let y = i64::from(y);
-            Ok(
-                365 * y + (y + 3).div_euclid(4) + starts[m as usize - 1] + i64::from(d)
-                    - 1
-                    - JULIAN_EPOCH,
-            )
+            julian_days(y, m, d)
         }
         CfCalendar::Standard | CfCalendar::ProlepticGregorian => {
             if cogzilla_raster::datetime::checked_civil_date(i64::from(y), m, d).is_none() {
@@ -1241,26 +1344,9 @@ fn date_to_days(y: i32, m: u32, d: u32, cal: CfCalendar) -> Result<i64, ZarrErro
 
 fn days_to_date(days: i64, cal: CfCalendar) -> Option<(i32, u32, u32)> {
     match cal {
+        CfCalendar::Julian => julian_date(days),
         CfCalendar::Standard if days < cogzilla_raster::datetime::days_from_civil(1582, 10, 15) => {
-            let z = days.checked_add(JULIAN_EPOCH)?;
-            let cycle_day = z.rem_euclid(1461);
-            let year = z
-                .div_euclid(1461)
-                .checked_mul(4)?
-                .checked_add((cycle_day - 1).max(0) / 365)?;
-            let year = i32::try_from(year).ok()?;
-            let doy = if cycle_day < 366 {
-                cycle_day
-            } else {
-                (cycle_day - 366) % 365
-            };
-            let starts = if cycle_day < 366 {
-                ALLLEAP_MONTH_STARTS
-            } else {
-                NOLEAP_MONTH_STARTS
-            };
-            let m = starts.partition_point(|&s| s <= doy);
-            Some((year, m as u32, (doy - starts[m - 1] + 1) as u32))
+            julian_date(days)
         }
         CfCalendar::Standard | CfCalendar::ProlepticGregorian => {
             days.checked_add(719_468)?;

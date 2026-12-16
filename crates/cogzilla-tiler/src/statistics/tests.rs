@@ -337,15 +337,13 @@ async fn statistics_native_f64_unscale_preserves_f64_scale_offset_precision_1698
 }
 
 #[tokio::test]
-async fn explicit_dims_polygon_burn_reserves_actual_peak_and_scopes_lease_1904() {
-    use super::estimate_all_touched_burn_bytes;
+async fn explicit_dims_polygon_grid_reserves_actual_peak_and_scopes_lease_1904() {
     use cogzilla_rt::{WorkError, WorkingMemoryBudget};
     use cogzilla_zonal::{PolygonMask, zone_types::ZoneGeometry};
 
-    // 1024x1024 explicit-dims burn allocates N (1 MiB bool mask) + 24*N + 8*H (~24 MiB)
-    // ≈ 25 MiB (previously under-charged as N/8 = 128 KiB).
-    let est = estimate_all_touched_burn_bytes(1024, 1024, true).unwrap();
-    assert_eq!(est, 25 * 1024 * 1024 + 8 * 1024);
+    // One f32 plane plus retained geometry and weighted reducer scratch.
+    let est = super::exact_grid_stats_bytes(1024, 1024, 1, false).unwrap();
+    assert_eq!(est, 52 * 1024 * 1024);
 
     let tif = GeoTiffBuilder::new(16, 16)
         .bounds([-10.0, 40.0, -9.0, 41.0])
@@ -364,7 +362,7 @@ async fn explicit_dims_polygon_burn_reserves_actual_peak_and_scopes_lease_1904()
         ..StatsOptions::default()
     };
 
-    // 1. Oversized (16 MiB budget < 25 MiB burn peak) -> WorkError::TooLarge.
+    // 1. Oversized (16 MiB budget < 52 MiB grid peak) -> WorkError::TooLarge.
     let store1 = MemoryByteStore::new();
     store1.insert("mem://burn.tif", tif.clone());
     let tight = Arc::new(WorkingMemoryBudget::new(16 * 1024 * 1024));
@@ -376,17 +374,17 @@ async fn explicit_dims_polygon_burn_reserves_actual_peak_and_scopes_lease_1904()
             .unwrap_err();
     assert!(
         matches!(err, TilerError::Work(WorkError::TooLarge { .. })),
-        "expected WorkError::TooLarge for 25 MiB explicit-dims burn on 16 MiB budget, got {err:?}"
+        "expected WorkError::TooLarge for 52 MiB explicit grid on 16 MiB budget, got {err:?}"
     );
     assert_eq!(tight.snapshot().live_bytes, 0);
 
-    // 2. Contended (32 MiB budget with 12 MiB held -> 20 MiB free < 25 MiB) -> WorkError::Busy.
+    // 2. Contended (128 MiB budget with 96 MiB held -> 32 MiB free < 52 MiB) -> WorkError::Busy.
     let store2 = MemoryByteStore::new();
     store2.insert("mem://burn.tif", tif);
-    let shared = Arc::new(WorkingMemoryBudget::new(32 * 1024 * 1024));
+    let shared = Arc::new(WorkingMemoryBudget::new(128 * 1024 * 1024));
     let ctx2 = TilerContext::new(store2, 4 * 1024 * 1024).with_working_mem(Arc::clone(&shared));
     let cog2 = ctx2.open_cog("mem://burn.tif").await.unwrap();
-    let held = shared.try_acquire(12 * 1024 * 1024).unwrap();
+    let held = shared.try_acquire(96 * 1024 * 1024).unwrap();
     let err_busy =
         compute_statistics_with_options(&ctx2, &cog2, 1024, Some(&pm), false, None, &explicit_opts)
             .await
@@ -396,7 +394,7 @@ async fn explicit_dims_polygon_burn_reserves_actual_peak_and_scopes_lease_1904()
         "expected WorkError::Busy when headroom is contended, got {err_busy:?}"
     );
 
-    // 3. Releasing contention allows the burn to succeed and drop its scoped lease cleanly.
+    // 3. Releasing contention allows the grid evaluation to succeed and drop its scoped lease cleanly.
     drop(held);
     let ok =
         compute_statistics_with_options(&ctx2, &cog2, 1024, Some(&pm), false, None, &explicit_opts)
@@ -480,5 +478,21 @@ async fn statistics_valid_percent_rounds_half_to_even() {
                 w * h
             );
         }
+    }
+}
+
+#[test]
+fn polygon_grid_bbox_contains_curved_utm_edge() {
+    let (mask,wgs) = cogzilla_zonal::PolygonMask::from_geojson(&serde_json::json!({
+        "type":"Polygon","coordinates":[[[-105.5,45],[-104.5,45],[-104.5,46],[-105.5,46],[-105.5,45]]]
+    })).unwrap();
+    let utm = cogzilla_proj::CrsModel::from_epsg(32613).unwrap();
+    let (_, south) = utm.from_lonlat_deg(-105., 45.);
+    assert!(mask.bbox_in_crs(&utm).unwrap()[1] > south + 100.);
+    let bounds = super::polygon_grid_bbox(&mask, wgs, &utm).unwrap();
+    for i in 0..=100 {
+        let (x, y) = utm.from_lonlat_deg(-105.5 + f64::from(i) / 100., 45.);
+        assert!((bounds[0]..=bounds[2]).contains(&x));
+        assert!((bounds[1]..=bounds[3]).contains(&y));
     }
 }

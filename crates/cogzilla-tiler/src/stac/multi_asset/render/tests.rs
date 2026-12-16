@@ -174,6 +174,7 @@ async fn render_multi_asset_bbox_with_ortho_band_selection_formats_and_errors() 
 
     // RGB selecting band 2 of c1 (50), band 2 of c2 (80), band 1 of c3 (30)
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [100.0; 3],
@@ -442,6 +443,38 @@ async fn render_mixed_raster_all_cog_dem_and_exact_f64_fast_paths() {
 }
 
 #[tokio::test]
+async fn mixed_grid_terrain_preserves_selected_float64_cog() {
+    let bounds = [0., 0., 8., 8.];
+    let store = MemoryByteStore::new();
+    store.insert("mem://first.tif", make_const_cog_bytes(8, 8, bounds, &[0.]));
+    store.insert(
+        "mem://dem.tif",
+        make_f64_cog_bytes(4, 4, bounds, 372.85, None),
+    );
+    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+    let cogs = [
+        ctx.open_cog("mem://first.tif").await.unwrap(),
+        ctx.open_cog("mem://dem.tif").await.unwrap(),
+    ];
+    let terrain = RenderStyle::Terrain {
+        band_1based: 2,
+        algorithm: DemAlgorithm::TerrainRgb {
+            nodata_height: None,
+        },
+        math: None,
+    };
+    let ortho = OrthoOptions::default();
+    let req = base_req(bounds, wgs84_ref(), 8, 8, &terrain, &ortho);
+    let bytes = render_multi_asset_bbox_with_ortho(&ctx, &cogs, &[1, 1], &req)
+        .await
+        .unwrap();
+    let planes = le_bytes_to_f32_vec(&bytes, 3 * 64);
+    for (plane, expected) in planes.chunks_exact(64).zip([1., 149., 48.]) {
+        assert_eq!(plane, [expected; 64]);
+    }
+}
+
+#[tokio::test]
 async fn render_mixed_raster_native_preview_target_grid_and_single_asset() {
     let store = MemoryByteStore::new();
     store.insert(
@@ -621,6 +654,7 @@ async fn render_mixed_raster_styles_colormaps_nodata_alpha_formula_and_formats()
 
     // 2. RGB with color_formula changes rendered output
     let rgb = RenderStyle::Rgb {
+        require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [100.0; 3],
@@ -1175,6 +1209,30 @@ async fn render_mixed_raster_expr_vm_rgb_multi_footprint_masks_and_focal_halo() 
         &ctx,
         &assets,
         &base_req(bbox, wgs84_ref(), 6, 2, &expr_rgb, &ortho),
+        None,
+    )
+    .await
+    .unwrap();
+    // With a shared mask, b1+b2 restricts all channels to the overlap.
+    let masked = le_bytes_to_f32_vec(&raw_rgb, 36);
+    for (plane, expected) in masked.as_chunks::<12>().0.iter().zip([40., 7., 10.]) {
+        for (i, &value) in plane.iter().enumerate() {
+            if matches!(i % 6, 2 | 3) {
+                assert!((value - expected).abs() < 1e-4);
+            } else {
+                assert!(value.is_nan());
+            }
+        }
+    }
+
+    // Without a shared mask each expression retains its own footprint.
+    let raw_rgb = render_mixed_raster_bbox_with_ortho(
+        &ctx,
+        &assets,
+        &BboxRenderRequest {
+            return_mask: false,
+            ..base_req(bbox, wgs84_ref(), 6, 2, &expr_rgb, &ortho)
+        },
         None,
     )
     .await

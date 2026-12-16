@@ -488,6 +488,44 @@ async fn cog_preview_bbox_map_feature_render_png_and_oob_tile_returns_404() {
     );
 }
 
+async fn viewshed_pixels(se: f64, width: usize, height: usize, radius: usize) -> Vec<u8> {
+    use cogzilla_tiff::geotiff::{
+        GeoTiffGridSpec, write_geotiff_typed_f64_with_nodata_and_options,
+    };
+    let bytes = write_geotiff_typed_f64_with_nodata_and_options(
+        &[100., 100., 100., se],
+        1,
+        SampleType::Float32,
+        Some(-9999.),
+        GeoTiffGridSpec::uncompressed(2, 2, [-0.01, -0.01, 0.01, 0.01], 4326, false),
+    );
+    let tif = TempTestFile::write_bytes("viewshed", "tif", &bytes);
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let uri = format!(
+        "/cog/viewshed.npy?url={}&lon=0&lat=0&width={width}&height={height}&radius={radius}&refraction=1",
+        tif.url()
+    );
+    let (status, _, body) = send_req(&engine, Method::GET, &uri, b"", &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let header = cogzilla_raster::parse_npy_header(&body).unwrap();
+    assert_eq!(header.shape, [height, width]);
+    assert_eq!(header.descr, "|u1");
+    body[header.data_offset..].to_vec()
+}
+
+#[tokio::test]
+async fn cog_viewshed_includes_exact_radius() {
+    assert_eq!(
+        viewshed_pixels(100., 3, 4, 1000).await,
+        [255, 1, 255, 1, 1, 1, 1, 1, 1, 255, 1, 255]
+    );
+}
+
+#[tokio::test]
+async fn cog_viewshed_preserves_declared_nodata() {
+    assert_eq!(viewshed_pixels(f64::NAN, 2, 2, 1200).await, [1, 1, 1, 255]);
+}
+
 #[tokio::test]
 async fn cog_viewshed_route_encodes_and_validates() {
     let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
@@ -679,6 +717,27 @@ async fn vector_field_algorithms_render_uv_tiles() {
         )
     };
 
+    for (alg, planes) in [
+        ("divergence", 1),
+        ("vorticity", 1),
+        ("shear_strain", 1),
+        ("wind_png", 2),
+    ] {
+        let (_, masked) = ok(tile("npy", &format!("algorithm={alg}"))).await;
+        let (_, bare) = ok(tile("npy", &format!("algorithm={alg}&return_mask=false"))).await;
+        let full = cogzilla_raster::parse_npy_header(&masked).unwrap();
+        let data = cogzilla_raster::parse_npy_header(&bare).unwrap();
+        assert_eq!(full.shape, [planes + 1, 256, 256], "{alg}");
+        assert_eq!(data.shape, [planes, 256, 256], "{alg}");
+        assert_eq!(data.descr, "<f4");
+        let len = planes * 256 * 256 * 4;
+        assert_eq!(masked.len() - full.data_offset, len + 256 * 256 * 4);
+        assert!(
+            bare[data.data_offset..] == masked[full.data_offset..full.data_offset + len],
+            "{alg}"
+        );
+    }
+
     for alg in ["divergence", "vorticity", "shear_strain"] {
         let (ct, png) = ok(tile("png", &format!("algorithm={alg}&colormap_name=rdbu"))).await;
         assert_eq!(ct, "image/png");
@@ -696,6 +755,16 @@ async fn vector_field_algorithms_render_uv_tiles() {
         rgba.chunks_exact(4)
             .filter(|p| p[3] != 255)
             .all(|p| p == [0, 0, 0, 0])
+    );
+    let (_, rgb) = ok(tile("png", "algorithm=wind_png&return_mask=false")).await;
+    assert_eq!(rgb[25], 2); // PNG IHDR truecolour without alpha
+    assert!(
+        cogzilla_codec::decode_png_rgba(&rgb)
+            .unwrap()
+            .2
+            .as_chunks::<4>()
+            .0
+            .contains(&[153, 128, 0, 255])
     );
     let (_, npy) = ok(tile("npy", "algorithm=wind_png")).await;
     let hdr = String::from_utf8_lossy(&npy[..128]);
@@ -1044,4 +1113,513 @@ async fn colormaps_2d_routes_list_and_draw_legends() {
             .0,
         StatusCode::NOT_FOUND
     );
+}
+
+async fn bake_matches_live(
+    engine: &Arc<TileEngine>,
+    tif: &TempTestFile,
+    query: &str,
+    format: &str,
+) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let req = bake::BakeRequest {
+        input: tif.url(),
+        output: dir.path().join("test.pmtiles"),
+        min_zoom: 0,
+        max_zoom: 0,
+        format: format.into(),
+        concurrency: 1,
+        query: Some(query.into()),
+    };
+    bake::bake_cog_pmtiles(engine, &req).await.unwrap();
+    let archive = std::fs::read(req.output).unwrap();
+    let header = cogzilla_pmtiles::PmTilesHeader::parse(&archive).unwrap();
+    let tile = header
+        .find_tile(cogzilla_tiler::TileCoord::new(0, 0, 0), |r| {
+            Ok(&archive[r.start as usize..r.end as usize])
+        })
+        .unwrap()
+        .unwrap();
+    let baked = &archive[tile.range().start as usize..tile.range().end as usize];
+    let uri = format!(
+        "/cog/tiles/WebMercatorQuad/0/0/0.{format}?url={}&{query}",
+        tif.url()
+    );
+    let (status, _, live) = send_req(engine, Method::GET, &uri, b"", &[]).await;
+    assert_eq!(status, StatusCode::OK, "{uri}");
+    if format != "png" {
+        assert!(baked == live.as_ref(), "{uri}");
+        return vec![];
+    }
+    if query.contains("colormap_2d=") {
+        assert!(baked == live.as_ref(), "{uri}");
+    }
+    let (_, _, rgba) = cogzilla_codec::decode_png_rgba(baked).unwrap();
+    assert!(
+        rgba == cogzilla_codec::decode_png_rgba(&live).unwrap().2,
+        "{uri}"
+    );
+    rgba
+}
+
+#[tokio::test]
+async fn bake_return_mask_matches_live_nodata() {
+    let tif = TempTif::create_wgs84([-180., -85., 180., 85.], &[0., 7., 7., 7.], 2, 2);
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    for mask in [true, false] {
+        let query = format!("nodata=0&return_mask={mask}");
+        let rgba = bake_matches_live(&engine, &tif, &query, "png").await;
+        let i = (64 * 256 + 64) * 4;
+        assert_eq!(&rgba[i..i + 4], &[0, 0, 0, if mask { 0 } else { 255 }]);
+        assert!(rgba.as_chunks::<4>().0.contains(&[7, 7, 7, 255]));
+        bake_matches_live(&engine, &tif, &query, "webp").await;
+        bake_matches_live(&engine, &tif, &query, "jpg").await;
+    }
+    let empty = TempTif::create_wgs84([-180., -85., 180., 85.], &[0.; 4], 2, 2);
+    let rgba = bake_matches_live(&engine, &empty, "nodata=0&return_mask=false", "png").await;
+    assert!(rgba.as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 0, 255]));
+}
+
+#[tokio::test]
+async fn colormap_2d_rejects_scientific_jxl() {
+    let tif = TempTestFile::write_geotiff(
+        "bivariate_jxl",
+        4326,
+        [-90., -45., 90., 45.],
+        2,
+        SampleType::Uint16,
+        &[1000., 2000.],
+        1,
+        1,
+    );
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    for route in [
+        "tiles/WebMercatorQuad/0/0/0.jxl",
+        "preview/4x2.jxl",
+        "bbox/-90,-45,90,45/4x2.jxl",
+    ] {
+        let uri = format!("/cog/{route}?url={}&colormap_2d=blue_orange", tif.url());
+        let (status, _, body) = send_req(&engine, Method::GET, &uri, b"", &[]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        assert!(
+            String::from_utf8_lossy(&body).contains("colormap_2d"),
+            "{uri}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bake_colormap_2d_matches_live_and_rectangular_outputs() {
+    let tif = TempTestFile::write_geotiff(
+        "bake2d",
+        4326,
+        [-90., -45., 90., 45.],
+        2,
+        SampleType::Uint8,
+        &[10., 20.],
+        1,
+        1,
+    );
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let base = "colormap_2d=blue_orange";
+    // Both channels at the lower bound paint neutral grey. A greyscale encoder
+    // would preserve the decoded pixels but change the encoded tile.
+    let neutral = format!("{base}&rescale=10,255&rescale=20,255");
+    let rgba = bake_matches_live(&engine, &tif, &neutral, "png").await;
+    assert!(rgba.as_chunks::<4>().0.contains(&[232, 232, 232, 255]));
+    bake_matches_live(&engine, &tif, &neutral, "jpg").await;
+
+    for selection in ["", "&bidx=1&bidx=2", "&expression=b1%3Bb2"] {
+        for ranges in ["", "&rescale=0,255", "&rescale=0,10&rescale=0,20"] {
+            let expected = if ranges.ends_with(",20") {
+                [60, 60, 70, 255]
+            } else {
+                [220, 222, 223, 255]
+            };
+            let query = format!("{base}{selection}{ranges}");
+            let rgba = bake_matches_live(&engine, &tif, &query, "png").await;
+            assert_eq!(&rgba[..4], &[0; 4]);
+            let i = (128 * 256 + 128) * 4;
+            assert_eq!(&rgba[i..i + 4], &expected, "{query}");
+            for route in ["preview/4x2.png", "bbox/-90,-45,90,45/4x2.png"] {
+                let uri = format!("/cog/{route}?url={}&{query}", tif.url());
+                let (status, _, body) = send_req(&engine, Method::GET, &uri, b"", &[]).await;
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "{uri} {}",
+                    String::from_utf8_lossy(&body)
+                );
+                let (w, h, rgba) = cogzilla_codec::decode_png_rgba(&body).unwrap();
+                assert_eq!((w, h), (4, 2));
+                assert!(
+                    rgba.as_chunks::<4>().0.iter().all(|p| *p == expected),
+                    "{uri} {rgba:?}"
+                );
+            }
+        }
+    }
+    let rgba = bake_matches_live(&engine, &tif, &format!("{base}&return_mask=false"), "png").await;
+    assert_eq!(&rgba[..4], &[0, 0, 0, 255]);
+
+    let single = TempTif::create_wgs84([-90., -45., 90., 45.], &[10.], 1, 1);
+    for (source, extra) in [(&single, ""), (&tif, "&rescale=0,30")] {
+        let query = format!("{base}&rescale=0,10&rescale=0,20{extra}");
+        for route in [
+            "tiles/WebMercatorQuad/0/0/0.png",
+            "preview.png",
+            "bbox/-90,-45,90,45.png",
+        ] {
+            let uri = format!("/cog/{route}?url={}&{query}", source.url());
+            assert_eq!(
+                send_req(&engine, Method::GET, &uri, b"", &[]).await.0,
+                StatusCode::BAD_REQUEST,
+                "{uri}"
+            );
+        }
+    }
+}
+
+fn projected_fixture() -> (TempTestFile, TempTestFile) {
+    let bounds = [-106.5, 36., -98.5, 44.];
+    let tif = TempTif::create_wgs84(bounds, &[1., 2., 3., 4.], 2, 2);
+    let item = TempTestFile::write_json(
+        "projected_item",
+        &serde_json::json!({
+            "type":"Feature","stac_version":"1.0.0","id":"projected","bbox":bounds,
+            "geometry":{"type":"Polygon","coordinates":[[[-106.5,36],[-98.5,36],[-98.5,44],[-106.5,44],[-106.5,36]]]},
+            "properties":{"datetime":"2025-01-01T00:00:00Z"},
+            "assets":{"data":{"href":tif.url(),"type":"image/tiff; application=geotiff"}}
+        }),
+    );
+    (tif, item)
+}
+
+#[tokio::test]
+async fn cross_utm_maps_sample_directly_projected_center() {
+    let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+    let (tif, item) = projected_fixture();
+    for route in [
+        format!("cog/map?url={}", tif.url()),
+        format!("stac/map?url={}&assets=data", item.url()),
+    ] {
+        let uri = format!(
+            "/{route}&bbox=100000,4200000,300000,4600000&bbox-crs=EPSG:32614&crs=EPSG:32613&width=1&height=1&resampling=nearest&f=png&rescale=0,255"
+        );
+        let (status, _, bytes) = send_req(&engine, Method::GET, &uri, b"", &[]).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {bytes:?}");
+        let (w, h, rgba) = cogzilla_codec::decode_png_rgba(&bytes).unwrap();
+        assert_eq!((w, h, rgba[0]), (1, 1, 3), "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn cross_utm_feature_keeps_curved_triangle_edge() {
+    let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+    let tif = TempTif::create_wgs84([-115., 30., -90., 50.], &[120.; 4], 2, 2);
+    let uri = format!(
+        "/cog/feature/2x2.png?url={}&coord_crs=EPSG:32614&dst_crs=EPSG:32613&return_mask=true",
+        tif.url()
+    );
+    let body = br#"{"type":"Polygon","coordinates":[[[400000,4100000],[100000,4700000],[100000,4100000],[400000,4100000]]]}"#;
+    let (status, _, bytes) = send_req(&engine, Method::POST, &uri, body, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{bytes:?}");
+    let (w, h, rgba) = cogzilla_codec::decode_png_rgba(&bytes).unwrap();
+    assert_eq!((w, h), (2, 2));
+    assert_eq!(
+        rgba.chunks_exact(4).map(|p| p[3]).collect::<Vec<_>>(),
+        [255; 4]
+    );
+}
+
+#[tokio::test]
+async fn projected_statistics_sample_requested_grid() {
+    use serde_json::{Value, json};
+    let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+    let (tif, item) = projected_fixture();
+    let mosaic = TempTestFile::write_json(
+        "projected_mosaic",
+        &json!({"mosaicjson":"0.0.3","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-106.5,36,-98.5,44],"tiles":{"":[tif.url()]}}),
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
+        .consolidated(true)
+        .lat_lon_f64(&[42., 38.], &[-104.5, -100.5])
+        .array_meta(
+            "v",
+            &[2, 2],
+            &[2, 2],
+            "|u1",
+            &["y", "x"],
+            json!(0),
+            json!({}),
+        )
+        .chunk("v", &[0, 0], vec![1, 2, 3, 4])
+        .write_to_dir(tmp.path());
+    let merc = cogzilla_tiler::CrsModel::from_epsg(3857).unwrap();
+    let (x, y) = merc.from_lonlat_deg(-105., 37.);
+    let (u, v) = merc.from_lonlat_deg(-103., 42.9);
+    let body = json!({
+        "type":"Feature","properties":{},
+        "geometry":{"type":"Polygon","coordinates":[[[x,y],[u,y],[u,v],[x,v],[x,y]]]}
+    })
+    .to_string();
+    // At height 32 the rectangle spans 9 Mercator columns (ceil of 8.31), versus 11 in degrees.
+    let uri = format!(
+        "/zarr/statistics?url={}&variable=v&coord_crs=EPSG:3857&dst_crs=EPSG:3857&height=32&area_weighted=false",
+        tmp.path().display()
+    );
+    let (status, _, bytes) = send_req(&engine, Method::POST, &uri, body.as_bytes(), &[]).await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {bytes:?}");
+    let doc: Value = serde_json::from_slice(&bytes).unwrap();
+    let band = doc["properties"]["statistics"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(band["count"].as_f64(), Some(288.), "{doc}");
+    for route in [
+        format!("stac/statistics?url={}&assets=data", item.url()),
+        format!("mosaicjson/statistics?url={}", mosaic.url()),
+        format!("zarr/statistics?url={}&variable=v", tmp.path().display()),
+        format!("cog/statistics?url={}", tif.url()),
+    ] {
+        // The geographic midpoint lies south of 40 degrees, the Mercator midpoint north.
+        for (epsg, width, height, sum) in [
+            (3857, 1, 1, 1.),
+            (4326, 1, 1, 3.),
+            (3857, 1, 2, 4.),
+            (3857, 2, 1, 2.),
+        ] {
+            let count = f64::from(width * height);
+            let uri = format!(
+                "/{route}&coord_crs=EPSG:3857&dst_crs=EPSG:{epsg}&width={width}&height={height}&resampling=nearest&area_weighted=false"
+            );
+            let (status, _, bytes) =
+                send_req(&engine, Method::POST, &uri, body.as_bytes(), &[]).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {bytes:?}");
+            let doc: Value = serde_json::from_slice(&bytes).unwrap();
+            let stats = &doc["properties"]["statistics"];
+            let band = stats.as_object().unwrap().values().next().unwrap();
+            for (key, want) in [("count", count), ("sum", sum), ("mean", sum / count)] {
+                assert_eq!(band[key].as_f64(), Some(want), "{uri}: {doc}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn cog_dem_statistics_size_grid_in_destination_crs() {
+    let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+    let (tif, _item) = projected_fixture();
+    let body = br#"{"type":"Polygon","coordinates":[[[-105,37],[-103,37],[-103,42.9],[-105,42.9],[-105,37]]]}"#;
+    for (epsg, dims, count) in [
+        (4326, "max_size=32", 352.),
+        (3857, "max_size=32", 288.),
+        (3857, "width=10&height=20", 200.),
+    ] {
+        let uri = format!(
+            "/cog/statistics?url={}&algorithm=slope&dst_crs=EPSG:{epsg}&{dims}",
+            tif.url()
+        );
+        let (status, _, bytes) = send_req(&engine, Method::POST, &uri, body, &[]).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {bytes:?}");
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            doc["properties"]["statistics"]["b1"]["count"].as_f64(),
+            Some(count),
+            "{uri}: {doc}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn multi_expr_partial_nodata_3147() {
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let values = [1., 2., 2., 2., 3., 3., 3., 3., 5., 5., 5., 5.];
+    let fixture = |bands| {
+        TempTestFile::write_geotiff(
+            "expr",
+            4326,
+            [0., 0., 2., 2.],
+            bands,
+            SampleType::Uint16,
+            &values[..4 * bands],
+            2,
+            2,
+        )
+    };
+    let pair = fixture(2);
+    let rgb = fixture(3);
+    for (ext, query) in [
+        ("npy", "expression=b1;b2"),
+        ("npy", "expression=b1/b2;b2"),
+        ("npy", "expression=b1%2Bb2"),
+        ("npy", "bidx=1&bidx=2"),
+        ("png", "expression=b3;b2;b1&rescale=0,10"),
+    ] {
+        let uri = format!(
+            "/cog/bbox/0,0,2,2/2x2.{ext}?url={}&nodata=1&{query}",
+            if ext == "png" { rgb.url() } else { pair.url() }
+        );
+        let (status, _, body) = send_req(&engine, Method::GET, &uri, &[], &[]).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        if ext == "png" {
+            let (_, _, rgba) = cogzilla_codec::decode_png_rgba(&body).unwrap();
+            assert_eq!((rgba[3], rgba[7]), (0, 255));
+        } else if query.starts_with("bidx") {
+            assert_eq!(&body[body.len() - 8..], &[255; 8]);
+        } else {
+            let hdr = cogzilla_raster::parse_npy_header(&body).unwrap();
+            assert_eq!(hdr.shape, [if query.contains(';') { 3 } else { 2 }, 2, 2]);
+            if query.contains('/') {
+                assert_eq!(hdr.descr, "<f8");
+                let mask: Vec<_> = body[hdr.data_offset + 8 * 8..]
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(f64::from_le_bytes)
+                    .collect();
+                assert_eq!(mask, [f64::MIN, f64::MAX, f64::MAX, f64::MAX]);
+                continue;
+            }
+            assert_eq!(hdr.descr, "<i4");
+            let values: Vec<_> = body[hdr.data_offset..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(i32::from_le_bytes)
+                .collect();
+            assert_eq!(
+                &values[values.len() - 4..],
+                &[i32::MIN, i32::MAX, i32::MAX, i32::MAX],
+                "{query}"
+            );
+            assert_eq!(values[1], if query.contains(';') { 2 } else { 5 });
+        }
+    }
+}
+
+#[tokio::test]
+async fn multi_expr_rescaled_tiff_3147() {
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let tif = TempTestFile::write_geotiff(
+        "expr",
+        4326,
+        [0., 0., 1., 1.],
+        3,
+        SampleType::Uint8,
+        &[9., 3., 11.],
+        1,
+        1,
+    );
+    let mosaic = TempTestFile::write_json(
+        "expr_mosaic",
+        &serde_json::json!({
+            "mosaicjson":"0.0.3", "version":"1.0.0","minzoom":0,"maxzoom":12,
+            "quadkey_zoom":0,"bounds":[0,0,1,1],"tiles":{"":[tif.url()]}
+        }),
+    );
+    let item = TempTestFile::write_json(
+        "expr_item",
+        &serde_json::json!({
+            "type":"Feature","stac_version":"1.0.0","id":"expr","geometry":null,
+            "bbox":[0,0,1,1],"properties":{"datetime":"2025-01-01T00:00:00Z"},
+            "assets":{"visual":{"href":tif.url(),"type":"image/tiff; application=geotiff"}},"links":[]
+        }),
+    );
+    for (route, url) in [
+        ("cog/bbox/0,0,1,1/1x1", tif.url()),
+        ("cog/tiles/WebMercatorQuad/10/512/511", tif.url()),
+        ("cog/preview", tif.url()),
+        ("cog/feature/1x1", tif.url()),
+        ("mosaicjson/bbox/0,0,1,1/1x1", mosaic.url()),
+        ("mosaicjson/tiles/WebMercatorQuad/10/512/511", mosaic.url()),
+        (
+            "stac/bbox/0,0,1,1/1x1",
+            format!("{}&assets=visual", item.url()),
+        ),
+    ] {
+        if route.contains("bbox") {
+            for (query, alpha) in [("expression=b3;b2;b1", 0), ("bidx=3&bidx=2&bidx=1", 255)] {
+                let uri = format!("/{route}.png?url={url}&{query}&rescale=0,12&nodata=9");
+                let (status, _, body) = send_req(&engine, Method::GET, &uri, &[], &[]).await;
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "{uri} {}",
+                    String::from_utf8_lossy(&body)
+                );
+                let (_, _, rgba) = cogzilla_codec::decode_png_rgba(&body).unwrap();
+                assert_eq!(rgba[3], alpha, "{uri}");
+            }
+        }
+        let uri = format!("/{route}.tif?url={url}&expression=b1/b2;b3&rescale=1,11");
+        let (method, payload): (_, &[u8]) = if route.contains("feature") {
+            (
+                Method::POST,
+                br#"{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,1],[0,0]]]}"#,
+            )
+        } else {
+            (Method::GET, &[])
+        };
+        let (status, _, body) = send_req(&engine, method, &uri, payload, &[]).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{uri} {}",
+            String::from_utf8_lossy(&body)
+        );
+        let index = cogzilla_tiff::parse_cog(&body).unwrap();
+        let image = index.full_res();
+        assert_eq!(
+            (image.sample_type, image.samples_per_pixel),
+            (SampleType::Uint8, 2),
+            "{uri}"
+        );
+        assert!(image.mask_ifd.is_some(), "{uri}");
+        let offset = image.tile_offsets[0] as usize;
+        assert_eq!(body[offset], 51, "{uri}");
+        assert_eq!(
+            body[image
+                .tile_offsets
+                .get(1)
+                .map_or(offset + 1, |&v| v as usize)],
+            255,
+            "{uri}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn multi_expr_tiff_independent_ranges_3147() {
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let tif = TempTestFile::write_geotiff(
+        "ranges",
+        4326,
+        [0., 0., 1., 1.],
+        2,
+        SampleType::Uint16,
+        &[10., 20.],
+        1,
+        1,
+    );
+    let uri = format!(
+        "/cog/bbox/0,0,1,1/1x1.tif?url={}&expression=b1;b2;b1;b2&rescale=0,10&rescale=0,100&rescale=0,50&rescale=20,30&return_mask=false",
+        tif.url()
+    );
+    let (status, _, body) = send_req(&engine, Method::GET, &uri, &[], &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let index = cogzilla_tiff::parse_cog(&body).unwrap();
+    let image = index.full_res();
+    assert_eq!(
+        (image.sample_type, image.samples_per_pixel),
+        (SampleType::Uint8, 4)
+    );
+    assert!(image.mask_ifd.is_none());
+    let offset = image.tile_offsets[0] as usize;
+    assert_eq!(&body[offset..offset + 4], &[255, 51, 51, 0]);
 }

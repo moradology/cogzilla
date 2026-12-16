@@ -11,7 +11,7 @@ use cogzilla_io::OpenedCog;
 use cogzilla_kernel::render::NativeFootprint;
 use cogzilla_kernel::{ResampleMode, footprint_cells, nearest_index_f64};
 use cogzilla_proj::LonDomain;
-use cogzilla_raster::SampleType;
+use cogzilla_raster::{NodataFill, SampleType};
 use cogzilla_tiff::PlanarConfig;
 
 use crate::block_store::CogBlockStore;
@@ -233,11 +233,27 @@ pub(crate) async fn sample_exact_array<S: CogBlockStore>(
     cog: &OpenedCog,
     req: &ExactF64RenderRequest<'_>,
 ) -> Result<ExactSamples, TilerError> {
+    sample_exact_array_with_expr(engine, cog, req, None).await
+}
+
+/// Expression inputs are sampled in VM slot order. The first plane becomes
+/// the scalar result, so even a many-band expression needs no extra plane.
+pub(crate) async fn sample_exact_array_with_expr<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cog: &OpenedCog,
+    req: &ExactF64RenderRequest<'_>,
+    expr: Option<&crate::ExprProgram>,
+) -> Result<ExactSamples, TilerError> {
     let bands = req.bands_1based.len();
     validate_bands(req.bands_1based, cog.index.full_res().samples_per_pixel)?;
     let kind = cog.index.full_res().sample_type;
     let mut samples = ExactSamples::new(req, bands, kind == req.out_kind);
-    sample_exact_into(engine, cog, req, &mut samples, 0).await?;
+    sample_exact_into(engine, cog, req, &mut samples, 0, expr).await?;
+    if expr.is_some()
+        && let ExactSamples::Float(values) = &mut samples
+    {
+        values.truncate(values.len() / bands);
+    }
     Ok(samples)
 }
 
@@ -248,6 +264,24 @@ pub(crate) enum ExactSamples {
 }
 
 impl ExactSamples {
+    pub(crate) fn mask_partial_rgb(&mut self) {
+        fn mask<T: Copy>(values: &mut [T], invalid: impl Fn(T) -> bool, absent: T) {
+            let pixels = values.len() / 3;
+            let (r, gb) = values.split_at_mut(pixels);
+            let (g, b) = gb.split_at_mut(pixels);
+            for ((r, g), b) in r.iter_mut().zip(g).zip(b) {
+                if invalid(*r) || invalid(*g) || invalid(*b) {
+                    (*r, *g, *b) = (absent, absent, absent);
+                }
+            }
+        }
+        match self {
+            Self::Float(v) => mask(v, |x| !x.is_finite(), f64::NAN),
+            Self::Signed(v) => mask(v, |x| x.is_none(), None),
+            Self::Unsigned(v) => mask(v, |x| x.is_none(), None),
+        }
+    }
+
     fn new(req: &ExactF64RenderRequest<'_>, bands: usize, preserve: bool) -> Self {
         let len = req.width.clamp(1, 4096) as usize * req.height.clamp(1, 4096) as usize * bands;
         match (preserve && req.integer_planes(), req.out_kind) {
@@ -262,6 +296,16 @@ impl ExactSamples {
         req: &ExactF64RenderRequest<'_>,
         fill: Option<&cogzilla_tiff::CogIndex>,
         bands: usize,
+    ) -> Bytes {
+        self.encode_with_fills(req, fill, bands, None)
+    }
+
+    fn encode_with_fills(
+        self,
+        req: &ExactF64RenderRequest<'_>,
+        fill: Option<&cogzilla_tiff::CogIndex>,
+        bands: usize,
+        per_band: Option<&[f64]>,
     ) -> Bytes {
         let (w, h) = (
             req.width.clamp(1, 4096) as usize,
@@ -318,7 +362,7 @@ impl ExactSamples {
                     h,
                     w,
                     req.out_kind,
-                    absent,
+                    per_band.map_or(NodataFill::Uniform(absent), NodataFill::PerBand),
                     mask,
                     |v| round.map_or(v, |f| f(v)),
                 )
@@ -360,10 +404,79 @@ pub(crate) async fn render_exact_stack<S: CogBlockStore>(
     slots: &[(usize, u16)],
     req: ExactF64RenderRequest<'_>,
     round_each_asset: bool,
+    style: &crate::RenderStyle,
 ) -> Result<Bytes, TilerError> {
-    let stack = sample_exact_stack(engine, cogs, slots, req, round_each_asset).await?;
+    let mut stack = sample_exact_stack(engine, cogs, slots, req, round_each_asset).await?;
+    if req.return_mask && style.requires_all_rgb_valid() {
+        stack.mask_partial_rgb();
+    }
     let fill = (!round_each_asset).then_some(cogs[0].index.as_ref());
-    Ok(stack.encode(&req, fill, slots.len()))
+    if req.return_mask || req.as_raw_f64 || req.unscale {
+        return Ok(stack.encode(&req, fill, slots.len()));
+    }
+    // The selected slots are already in output order, including repeated assets.
+    let sources = slots.iter().map(|&(slot, _)| cogs[slot].index.as_ref());
+    let nd = req.nodata_override;
+    let pixels = req.width.clamp(1, 4096) as usize * req.height.clamp(1, 4096) as usize;
+    match &mut stack {
+        ExactSamples::Float(_) => {
+            let fills: Vec<_> = sources
+                .map(|index| {
+                    nd.or(index.nodata_f64)
+                        .or_else(|| index.nodata.map(f64::from))
+                        .unwrap_or(f64::NAN)
+                })
+                .collect();
+            Ok(stack.encode_with_fills(&req, fill, slots.len(), Some(&fills)))
+        }
+        ExactSamples::Signed(values) => {
+            fill_integer_planes(
+                values,
+                pixels,
+                sources.map(|index| {
+                    resolve_exact_nodata(
+                        false,
+                        nd,
+                        index.nodata_i64,
+                        index.nodata_f64,
+                        cogzilla_raster::exact_i64_from_f64,
+                    )
+                }),
+            );
+            Ok(stack.encode(&req, None, slots.len()))
+        }
+        ExactSamples::Unsigned(values) => {
+            fill_integer_planes(
+                values,
+                pixels,
+                sources.map(|index| {
+                    resolve_exact_nodata(
+                        false,
+                        nd,
+                        index.nodata_u64,
+                        index.nodata_f64,
+                        cogzilla_raster::exact_u64_from_f64,
+                    )
+                }),
+            );
+            Ok(stack.encode(&req, None, slots.len()))
+        }
+    }
+}
+
+// Keep native 64-bit integer sentinels exact, including values beyond 2^53.
+fn fill_integer_planes<T: Copy>(
+    values: &mut [Option<T>],
+    pixels: usize,
+    fills: impl Iterator<Item = Option<T>>,
+) {
+    for (plane, fill) in values.chunks_exact_mut(pixels).zip(fills) {
+        if let Some(fill) = fill {
+            for value in plane {
+                value.get_or_insert(fill);
+            }
+        }
+    }
 }
 
 pub(crate) async fn sample_exact_stack<S: CogBlockStore>(
@@ -385,7 +498,7 @@ pub(crate) async fn sample_exact_stack<S: CogBlockStore>(
             bands_1based: &[band],
             ..req
         };
-        match sample_exact_into(engine, cog, &sub, &mut stack, plane).await {
+        match sample_exact_into(engine, cog, &sub, &mut stack, plane, None).await {
             // The stack starts with NaN/None planes. Leave missed slots untouched.
             Err(TilerError::NotFound(_)) if hits > 0 || plane + 1 < slots.len() => continue,
             result => result?,
@@ -410,6 +523,7 @@ async fn sample_exact_into<S: CogBlockStore>(
     req: &ExactF64RenderRequest<'_>,
     out: &mut ExactSamples,
     first_plane: usize,
+    expr: Option<&crate::ExprProgram>,
 ) -> Result<(), TilerError> {
     let ExactF64RenderRequest {
         mut bbox,
@@ -450,13 +564,9 @@ async fn sample_exact_into<S: CogBlockStore>(
     };
     let mut target_res: Option<(f64, f64)> = None;
     let ifd_idx = if native_preview {
-        let full = cog.index.full_res();
-        let rx0 = full.pixel_to_crs.a.hypot(full.pixel_to_crs.d);
-        let ry0 = full.pixel_to_crs.b.hypot(full.pixel_to_crs.e);
-        cog.index.select_ifd(
-            rx0 * (full.width as f64) / (w as f64),
-            ry0 * (full.height as f64) / (h as f64),
-        )
+        cog.index
+            .select_preview_ifd(w, h, resample == ResampleMode::Nearest)
+            .0
     } else if let Some(ref resolved) = rpc_ctx {
         let (rx, ry) = crate::ortho::target_deg_res_for_bbox(dst_crs, bbox, w, h);
         target_res = Some((rx, ry));
@@ -487,12 +597,18 @@ async fn sample_exact_into<S: CogBlockStore>(
         }
     };
     let ifd = &cog.index.ifds[ifd_idx];
+    let direct_grid = native_preview
+        || (resample.is_footprint()
+            && dst_crs == &crs
+            && rpc_ctx.is_none()
+            && req.poly_mask.is_none()
+            && crate::geo::full_grid_bbox(ifd, bbox));
     // Source-pixel footprint of one output pixel, for widened kernels and footprint modes.
-    let footprint = (!native_preview && rpc_ctx.is_none() && resample.is_footprint())
+    let footprint = (!direct_grid && rpc_ctx.is_none() && resample.is_footprint())
         .then(|| crate::geo::PixelFootprint::for_rotated_ifd(ifd, &crs, dst_crs, bbox, dlx, dly))
         .flatten();
     let oblique = footprint.filter(|p| p.oblique());
-    let (scale_x_f64, scale_y_f64) = if native_preview {
+    let (scale_x_f64, scale_y_f64) = if direct_grid {
         (ifd.width as f64 / w as f64, ifd.height as f64 / h as f64)
     } else if let Some(fp) = footprint {
         fp.extent()
@@ -518,7 +634,7 @@ async fn sample_exact_into<S: CogBlockStore>(
     let mut min_v = f64::INFINITY;
     let mut max_v = f64::NEG_INFINITY;
 
-    if native_preview {
+    if direct_grid {
         // Reuse the same centers for block planning and sampling.
         let center = |px, src, dst| {
             if resample == ResampleMode::Nearest {
@@ -661,7 +777,7 @@ async fn sample_exact_into<S: CogBlockStore>(
     }
 
     let pixels = w * h;
-    if !native_preview && !allow_empty && (!min_u.is_finite() || !min_v.is_finite()) {
+    if !direct_grid && !allow_empty && (!min_u.is_finite() || !min_v.is_finite()) {
         let full = cog.index.full_res();
         let outside = if let Some(ref resolved) = rpc_ctx {
             ortho.dem_url.is_none()
@@ -701,7 +817,7 @@ async fn sample_exact_into<S: CogBlockStore>(
             let start = (first_plane + bi) * pixels;
             let range = start..start + pixels;
             let cells = |i: usize| {
-                if native_preview {
+                if direct_grid {
                     NativeFootprint::new(src, i, w, h).cells()
                 } else {
                     (
@@ -745,7 +861,7 @@ async fn sample_exact_into<S: CogBlockStore>(
                     let dst = &mut dst[range];
                     for i in 0..pixels {
                         dst[i] = if src.is_complex() {
-                            let (re, im) = if native_preview && is_footprint_mode {
+                            let (re, im) = if direct_grid && is_footprint_mode {
                                 let fp = NativeFootprint::new(src, i, w, h);
                                 cogzilla_kernel::render::sample_complex_footprint_f64(
                                     src,
@@ -773,8 +889,15 @@ async fn sample_exact_into<S: CogBlockStore>(
                                 im,
                                 cogzilla_raster::ComplexMode::Amplitude,
                             )
-                        } else if native_preview && is_footprint_mode {
-                            NativeFootprint::new(src, i, w, h).sample_f64(src, resample)
+                        } else if direct_grid && is_footprint_mode {
+                            cogzilla_kernel::render::sample_native_footprint(
+                                src,
+                                i,
+                                w,
+                                h,
+                                resample,
+                                ifd.sample_type.storable_range().is_some() && !unscale,
+                            )
                         } else if let Some(fp) = oblique {
                             fp.sample(src, us[i], vs[i], resample)
                         } else if widen_kernel {
@@ -796,7 +919,28 @@ async fn sample_exact_into<S: CogBlockStore>(
             }
         },
     )
-    .await
+    .await?;
+
+    if let Some(prog) = expr
+        && let ExactSamples::Float(values) = out
+    {
+        let mut slots = vec![0.; bands_1based.len()];
+        for i in 0..pixels {
+            // A NaN-aware expression can fill nodata within the source, but
+            // must never paint outside its extent or the requested polygon.
+            if !cogzilla_kernel::BandSource::axis_contains_sample_f64(us[i], ifd.width as i32)
+                || !cogzilla_kernel::BandSource::axis_contains_sample_f64(vs[i], ifd.height as i32)
+            {
+                values[i] = f64::NAN;
+                continue;
+            }
+            for (b, slot) in slots.iter_mut().enumerate() {
+                *slot = values[b * pixels + i];
+            }
+            values[i] = prog.eval_f64(&slots);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

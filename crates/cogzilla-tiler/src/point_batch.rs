@@ -46,6 +46,8 @@ pub struct SampledPointMatrix {
     pub band_descriptions: Vec<String>,
     /// One row per requested point, one value per band.
     pub rows: Vec<Vec<f64>>,
+    /// Raw 64-bit integers in row-major order, empty for floating-point results.
+    pub exact_values: Vec<Option<serde_json::Number>>,
     /// Number of source blocks fetched for this batch.
     pub blocks_fetched: usize,
     /// Number of input points inside the sampling grid.
@@ -60,6 +62,7 @@ impl SampledPointMatrix {
             band_names,
             band_descriptions,
             rows: vec![vec![f64::NAN; nb]; n_pts],
+            exact_values: Vec::new(),
             blocks_fetched: 0,
             in_bounds_points: 0,
         }
@@ -67,16 +70,18 @@ impl SampledPointMatrix {
 
     /// Convert rows to JSON numbers, mapping non-finite samples to null.
     pub fn values_as_json_rows(&self) -> Vec<Vec<serde_json::Value>> {
+        let mut exact = self.exact_values.iter();
         self.rows
             .iter()
             .map(|row| {
                 row.iter()
                     .map(|&v| {
-                        if v.is_finite() {
-                            serde_json::json!(v)
-                        } else {
-                            serde_json::Value::Null
-                        }
+                        exact
+                            .next()
+                            .and_then(Option::as_ref)
+                            .cloned()
+                            .map(serde_json::Value::Number)
+                            .unwrap_or_else(|| serde_json::Value::from(v))
                     })
                     .collect()
             })
@@ -473,6 +478,57 @@ pub async fn sample_cog_points_at_ifd<S: CogBlockStore>(
     .await
 }
 
+// Chunky and planar storage differ only in how a band is located in the tile map.
+fn sample_cog_rows<'a>(
+    grid: StencilTileGrid,
+    mode: PointResample,
+    pixels: Vec<Option<(f64, f64)>>,
+    bands: &[usize],
+    unscale: impl Fn(usize, f64) -> f64,
+    mut exact: Option<&mut Vec<Option<serde_json::Number>>>,
+    lookup: impl Fn(u32, u32, usize) -> Option<&'a cogzilla_raster::BandData>,
+) -> Vec<Vec<f64>> {
+    let (tw, th) = (i64::from(grid.tile_w), i64::from(grid.tile_h));
+    let mut rows = Vec::with_capacity(pixels.len());
+    for pixel in pixels {
+        let Some((col, row)) = pixel else {
+            if let Some(out) = exact.as_mut() {
+                out.resize(out.len() + bands.len(), None);
+            }
+            rows.push(vec![f64::NAN; bands.len()]);
+            continue;
+        };
+        let mut values = Vec::with_capacity(bands.len());
+        for &b in bands {
+            let at = |x: i64, y: i64| {
+                let data = lookup((x / tw) as u32, (y / th) as u32, b)?;
+                let idx = ((y % th) * tw + x % tw) as usize;
+                Some((data, idx))
+            };
+            // Only raw nearest reads request the original integer.
+            // collect_stencil_tiles_with already checked the cell is in bounds.
+            let v = if let Some(out) = exact.as_mut() {
+                let sample = nearest_point_cell(col, grid.ifd_w)
+                    .zip(nearest_point_cell(row, grid.ifd_h))
+                    .and_then(|(x, y)| at(x, y));
+                out.push(sample.and_then(|(data, i)| {
+                    data.get_i64(i)
+                        .map(Into::into)
+                        .or_else(|| data.get_u64(i).map(Into::into))
+                }));
+                sample.map_or(f64::NAN, |(data, i)| data.get_f64(i))
+            } else {
+                eval_stencil_f64(col, row, grid.ifd_w, grid.ifd_h, mode, |x, y| {
+                    at(x, y).map_or(f64::NAN, |(data, i)| unscale(b, data.get_f64(i)))
+                })
+            };
+            values.push(v);
+        }
+        rows.push(values);
+    }
+    rows
+}
+
 /// Options for [`sample_cog_points_at_ifd_with_ortho`].
 #[derive(Clone, Copy, Debug)]
 pub struct CogPointSampleOptions<'a> {
@@ -485,6 +541,8 @@ pub struct CogPointSampleOptions<'a> {
     /// Apply band scale and offset.
     pub unscale: bool,
     /// Value to treat as missing instead of the source nodata value.
+    /// For an integer that cannot round-trip through f64, apply [`OpenedCog::nodata_view`]
+    /// with the exact integer before sampling and leave this field as `None`.
     pub nodata_override: Option<f64>,
     /// Maximum number of source blocks per batch.
     pub max_blocks: usize,
@@ -499,11 +557,26 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
     lonlat_pts: &[(f64, f64)],
     opts: &CogPointSampleOptions<'_>,
 ) -> Result<SampledPointMatrix, TilerError> {
+    sample_cog_inner(engine, cog, lonlat_pts, opts, true).await
+}
+
+pub(crate) async fn sample_cog_inner<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cog: &OpenedCog,
+    lonlat_pts: &[(f64, f64)],
+    opts: &CogPointSampleOptions<'_>,
+    preserve_integers: bool,
+) -> Result<SampledPointMatrix, TilerError> {
     let ifd_idx = opts.ifd_idx;
     let selected_bands_1based = opts.selected_bands_1based;
     let resample = opts.resample;
     let unscale = opts.unscale;
-    let nodata_override = opts.nodata_override;
+    // Decode against the replacement sentinel before converting integer samples to f64.
+    // Normal masked reads still honor internal masks and alpha.
+    let view = opts
+        .nodata_override
+        .and_then(|nd| engine.point_nodata_view(cog, nd));
+    let cog = view.as_deref().unwrap_or(cog);
     let max_blocks = opts.max_blocks;
     let ortho = opts.ortho;
     let mode = PointResample::from_mode(resample)?;
@@ -550,6 +623,13 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
     let rpc_scale_x = (full.width as f64) / (ifd.width.max(1) as f64);
     let rpc_scale_y = (full.height as f64) / (ifd.height.max(1) as f64);
 
+    let grid = StencilTileGrid {
+        x_topology: cogzilla_raster::AxisTopology::Bounded,
+        ifd_w,
+        ifd_h,
+        tile_w: ifd.tile_width,
+        tile_h: ifd.tile_height,
+    };
     let mut pixel_coords: Vec<Option<(f64, f64)>> = Vec::with_capacity(lonlat_pts.len());
     let mut touched_tiles = TouchedTiles::new();
 
@@ -572,19 +652,7 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
             let sx = lon_domain.wrap(sx);
             ifd.crs_to_pixel_pt(sx, sy)
         };
-        if collect_stencil_tiles_with(
-            col_f,
-            row_f,
-            StencilTileGrid {
-                x_topology: cogzilla_raster::AxisTopology::Bounded,
-                ifd_w,
-                ifd_h,
-                tile_w: ifd.tile_width,
-                tile_h: ifd.tile_height,
-            },
-            mode,
-            |t| touched_tiles.insert(t),
-        ) {
+        if collect_stencil_tiles_with(col_f, row_f, grid, mode, |t| touched_tiles.insert(t)) {
             pixel_coords.push(Some((col_f, row_f)));
         } else {
             pixel_coords.push(None);
@@ -606,12 +674,6 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
     }
 
     let maybe_unscale = |b: usize, v: f64| -> f64 {
-        if let Some(nd) = nodata_override
-            && !nd.is_nan()
-            && v == nd
-        {
-            return f64::NAN;
-        }
         if unscale && !v.is_nan() {
             let sc = cog.index.scales_f64.get(b).copied().unwrap_or(1.0);
             let off = cog.index.offsets_f64.get(b).copied().unwrap_or(0.0);
@@ -621,10 +683,15 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
         }
     };
 
-    let tw = ifd.tile_width as i64;
-    let th = ifd.tile_height as i64;
-    let tw_usize = ifd.tile_width as usize;
-
+    let mut exact_values = Vec::new();
+    let exact = (preserve_integers
+        && !unscale
+        && mode == PointResample::Nearest
+        && matches!(
+            ifd.sample_type,
+            crate::SampleType::Int64 | crate::SampleType::Uint64
+        ))
+    .then_some(&mut exact_values);
     let (rows, blocks_fetched) = match ifd.planar_config {
         PlanarConfig::Chunky => {
             if max_blocks > 0 && morton_tiles.len() > max_blocks {
@@ -646,29 +713,20 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
                     .zip(tiles.iter().map(Option::as_ref)),
             );
 
-            let mut out_rows = Vec::with_capacity(lonlat_pts.len());
-            for pc in pixel_coords {
-                let Some((col_f, row_f)) = pc else {
-                    out_rows.push(vec![f64::NAN; data_bands.len()]);
-                    continue;
-                };
-                let mut row_vals = Vec::with_capacity(data_bands.len());
-                for &b in &data_bands {
-                    let v = eval_stencil_f64(col_f, row_f, ifd_w, ifd_h, mode, |px, py| {
-                        let tx = (px / tw) as u32;
-                        let ty = (py / th) as u32;
-                        let pidx = ((py % th) as usize) * tw_usize + ((px % tw) as usize);
-                        let raw = tile_map
-                            .get(&(tx, ty))
-                            .and_then(|t| t.bands.get(b))
-                            .map(|band| band.data.get_f64(pidx))
-                            .unwrap_or(f64::NAN);
-                        maybe_unscale(b, raw)
-                    });
-                    row_vals.push(v);
-                }
-                out_rows.push(row_vals);
-            }
+            let out_rows = sample_cog_rows(
+                grid,
+                mode,
+                pixel_coords,
+                &data_bands,
+                maybe_unscale,
+                exact,
+                |tx, ty, b| {
+                    tile_map
+                        .get(&(tx, ty))
+                        .and_then(|t| t.bands.get(b))
+                        .map(|band| &band.data)
+                },
+            );
             (out_rows, n_blocks)
         }
         PlanarConfig::Planar => {
@@ -695,34 +753,26 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
             let tile_map =
                 TileLookup::from_pairs(keys.iter().copied().zip(tiles.iter().map(Option::as_ref)));
 
-            let mut out_rows = Vec::with_capacity(lonlat_pts.len());
-            for pc in pixel_coords {
-                let Some((col_f, row_f)) = pc else {
-                    out_rows.push(vec![f64::NAN; data_bands.len()]);
-                    continue;
-                };
-                let mut row_vals = Vec::with_capacity(data_bands.len());
-                for &b in &data_bands {
-                    let v = eval_stencil_f64(col_f, row_f, ifd_w, ifd_h, mode, |px, py| {
-                        let tx = (px / tw) as u32;
-                        let ty = (py / th) as u32;
-                        let pidx = ((py % th) as usize) * tw_usize + ((px % tw) as usize);
-                        let raw = tile_map
-                            .get(&(tx, ty, b))
-                            .and_then(|t| t.bands.first())
-                            .map(|band| band.data.get_f64(pidx))
-                            .unwrap_or(f64::NAN);
-                        maybe_unscale(b, raw)
-                    });
-                    row_vals.push(v);
-                }
-                out_rows.push(row_vals);
-            }
+            let out_rows = sample_cog_rows(
+                grid,
+                mode,
+                pixel_coords,
+                &data_bands,
+                maybe_unscale,
+                exact,
+                |tx, ty, b| {
+                    tile_map
+                        .get(&(tx, ty, b))
+                        .and_then(|t| t.bands.first())
+                        .map(|band| &band.data)
+                },
+            );
             (out_rows, blocks_needed)
         }
     };
 
     Ok(SampledPointMatrix {
+        exact_values,
         band_names: band_names.clone(),
         band_descriptions: band_names,
         rows,
@@ -1027,6 +1077,7 @@ pub async fn sample_zarr_points_bands(
     }
 
     Ok(SampledPointMatrix {
+        exact_values: Vec::new(),
         band_names: band_names.clone(),
         band_descriptions: band_names,
         rows: out_rows,
@@ -1048,11 +1099,11 @@ pub(crate) async fn sample_single_cog_point<S: CogBlockStore>(
     unscale: bool,
     nodata_override: Option<f64>,
     ortho: &crate::ortho::OrthoOptions,
-) -> Result<SampledPointMatrix, TilerError> {
+) -> Result<crate::PointResult, TilerError> {
     let outside =
         || TilerError::NotFound(format!("point ({lon}, {lat}) is outside dataset bounds"));
     let norm_lon = normalize_geographic_lon(lon).ok_or_else(outside)?;
-    let sampled = sample_cog_points_at_ifd_with_ortho(
+    let sampled = sample_cog_inner(
         ctx,
         cog,
         &[(norm_lon, lat)],
@@ -1061,14 +1112,25 @@ pub(crate) async fn sample_single_cog_point<S: CogBlockStore>(
             selected_bands_1based: None,
             resample: ResampleMode::Nearest,
             unscale,
-            nodata_override: crate::cog_reader::normalize_nodata_override(cog, nodata_override),
+            nodata_override,
             max_blocks: 0,
             ortho,
         },
+        true,
     )
     .await?;
     if sampled.in_bounds_points == 0 {
         return Err(outside());
     }
-    Ok(sampled)
+    Ok(crate::PointResult {
+        coordinates: [lon, lat],
+        values: sampled
+            .rows
+            .into_iter()
+            .flatten()
+            .map(|v| v.is_finite().then_some(v))
+            .collect(),
+        exact_values: sampled.exact_values,
+        band_names: sampled.band_names,
+    })
 }

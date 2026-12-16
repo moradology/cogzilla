@@ -75,10 +75,19 @@ pub struct MosaicAssetPoint {
     pub name: String,
     /// Sampled value per band in 1-based band order; `None` indicates nodata or masked pixels.
     pub values: Vec<Option<f64>>,
+    /// Raw 64-bit integer samples, aligned with `values` when present.
+    pub exact_values: Vec<Option<serde_json::Number>>,
     /// Band names aligned 1-to-1 with `values` (e.g. `"b1"`, `"b2"`).
     pub band_names: Vec<String>,
     /// Band or asset descriptions aligned 1-to-1 with `values`.
     pub band_descriptions: Vec<String>,
+}
+
+impl MosaicAssetPoint {
+    /// Point values with integer precision retained for JSON output.
+    pub fn json_values(&self) -> Vec<Option<serde_json::Number>> {
+        crate::plan::point_numbers(&self.values, &self.exact_values)
+    }
 }
 
 /// Spatial mosaic reader combining a [`TilerContext<S>`], a pluggable [`SceneCatalog`], and a
@@ -306,8 +315,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         allow_coverage_pruning: bool,
     ) -> Result<(Vec<SceneUris>, bool), TilerError> {
         let wgs = geobox.bounds_wgs84();
-        let [w, s, e, n] = wgs;
-        let (s_min, n_max) = (s.min(n), s.max(n));
+        let [w, _, e, _] = wgs;
         let is_dateline_split = e > 180.0 || w > e || w < -180.0;
         let mercator_rows = matches!(geobox.crs, CrsModel::WEB_MERCATOR);
         let grid_crs_supported = matches!(geobox.crs, CrsModel::WEB_MERCATOR | CrsModel::WGS84);
@@ -324,7 +332,16 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         } else {
             None
         };
-        let used_coverage_pruning = grid.is_some();
+        let hrefs = self.lookup_scenes(wgs, grid, self.query.scan_limit).await?;
+        Ok((hrefs, grid.is_some()))
+    }
+
+    async fn lookup_scenes(
+        &self,
+        wgs: [f64; 4],
+        grid: Option<cogzilla_catalog::coverage::SampleGrid>,
+        scan_limit: Option<usize>,
+    ) -> Result<Vec<SceneUris>, TilerError> {
         let make_query = |sub_wgs: [f64; 4]| CatalogQuery {
             bbox_3857: wgs84_bbox_to_3857(sub_wgs),
             wgs84_bbox: Some(sub_wgs),
@@ -334,35 +351,23 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             collections: self.query.collections.clone(),
             filter: self.query.cql2_filter.clone(),
             filter_lang: self.query.cql2_filter_lang.clone(),
-            scan_limit: self.query.scan_limit,
+            scan_limit,
             sort_by_datetime: self.query.sort_by_datetime,
-            allow_coverage_pruning: used_coverage_pruning,
+            allow_coverage_pruning: grid.is_some(),
         };
-        // Let wrap-aware catalogs union hits by scene identity and sort while
-        // timestamps and priority are still available, before resolving URIs.
-        let mut hrefs = if is_dateline_split && !self.catalog.supports_wrapped_bbox() {
-            let (w1, e2) = if e > 180.0 || w > e {
-                let e_wrapped = if e > 180.0 { e - 360.0 } else { e };
-                (w.clamp(-180.0, 180.0), e_wrapped.clamp(-180.0, 180.0))
-            } else {
-                ((w + 360.0).clamp(-180.0, 180.0), e.clamp(-180.0, 180.0))
-            };
-            let q1 = make_query([w1, s_min, 180.0, n_max]);
-            let mut out = self.catalog.lookup_scene_uris_3857(&q1).await?;
-            let q2 = make_query([-180.0, s_min, e2, n_max]);
-            for sc in self.catalog.lookup_scene_uris_3857(&q2).await? {
-                if !out.contains(&sc) {
-                    out.push(sc);
-                }
-            }
-            out
-        } else {
-            let cq = make_query([w, s_min, e, n_max]);
-            self.catalog.lookup_scene_uris_3857(&cq).await?
-        };
+        let mut hrefs = crate::mosaic::lookup_wgs84(
+            wgs,
+            self.catalog.supports_wrapped_bbox(),
+            scan_limit,
+            |bbox| {
+                let query = make_query(bbox);
+                async move { self.catalog.lookup_scene_uris_3857(&query).await }
+            },
+        )
+        .await?;
 
         hrefs.truncate(self.query.max_scenes.max(1));
-        Ok((hrefs, used_coverage_pruning))
+        Ok(hrefs)
     }
 
     pub(super) async fn unpruned_remainder(
@@ -389,7 +394,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         opts: &ReadOpts,
     ) -> Result<(RasterBuffer, usize, bool), TilerError> {
         let (planes, scenes_evaluated, gpu_used) =
-            self.composite_geobox_planes(geobox, opts).await?;
+            self.composite_geobox_planes(geobox, opts, false).await?;
         let mut slab = cogzilla_raster::AlignedF32Slab::new_uninit(planes.values.len());
         slab.as_mut_slice().copy_from_slice(&planes.values);
         Ok((
@@ -407,10 +412,71 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         ))
     }
 
+    // An intersecting catalog tile may miss the actual TIFF. Reuse that scene's
+    // header, or probe the catalog extent on a tile miss. Never decode pixels.
+    async fn default_band_count(&self, bounds: Option<[f64; 4]>) -> Result<usize, TilerError> {
+        let info = self.info();
+        let limit = self
+            .query
+            .max_scenes
+            .max(1)
+            .min(self.query.scan_limit.unwrap_or(usize::MAX));
+        let scenes = self
+            .lookup_scenes(bounds.unwrap_or(info.bounds_wgs84), None, Some(limit))
+            .await?;
+        for uri in scenes.iter().filter_map(SceneUris::first_str) {
+            match self.ctx.open_cog(uri).await {
+                Ok(cog) => {
+                    return Ok(usize::from(crate::output::data_band_count(
+                        cog.index.full_res(),
+                    )));
+                }
+                Err(e) if self.query.tolerate_asset_failure && is_skippable_scene_error(&e) => {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(usize::from(info.band_count))
+    }
+
+    // No scene supplied a plane count. Preserve the requested output schema,
+    // including reducers that consume the final score band.
+    pub(super) async fn empty_band_metas(
+        &self,
+        bands: &BandSelection,
+        bounds: Option<[f64; 4]>,
+    ) -> Result<Vec<BandMeta>, TilerError> {
+        let method = self.query.pixel_selection;
+        let raw = match bands {
+            _ if method == Selection::Count => 1,
+            BandSelection::Indices(indices) => indices.len(),
+            BandSelection::ExprMulti(progs) => progs.len(),
+            BandSelection::All if self.query.assets.is_empty() => {
+                self.default_band_count(bounds).await?
+            }
+            BandSelection::All => self.query.assets.len(),
+            _ => 1,
+        };
+        let nb = if method.by_last_band() {
+            raw.saturating_sub(1).max(1)
+        } else {
+            raw.max(1)
+        };
+        let expr = matches!(bands, BandSelection::Expr(_) | BandSelection::ExprMulti(_));
+        Ok(build_composite_band_metas(
+            method,
+            expr,
+            nb,
+            SampleType::Float32,
+        ))
+    }
+
     pub(super) async fn composite_geobox_planes(
         &self,
         geobox: &GeoBox,
         opts: &ReadOpts,
+        require_all_valid: bool,
     ) -> Result<(super::encoding::CompositedPlanes, usize, bool), TilerError> {
         let probe = crate::work::current_cancel_probe();
         let w = geobox.width as usize;
@@ -501,6 +567,9 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         };
                         let (mut slab, raw_nb, mut st, mut scene_rule, source_nodata) = item;
                         let mut flat_raw = slab.as_mut_slice();
+                        if require_all_valid {
+                            crate::bbox::mask_expression_outputs(flat_raw, n_px);
+                        }
                         let mut nb = raw_nb;
                         scenes_evaluated += 1;
                         // Each scene's values round as read (SceneRounding::of), the bands it reads
@@ -550,6 +619,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                                     }
                                 }
                             }
+                            crate::bbox::mask_expression_outputs(&mut out_flat, n_px);
                             nb = progs.len();
                             st = SampleType::Float32;
                             scene_rule = DtypeRule::of(SampleType::Float32);
@@ -711,24 +781,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 (bands, values, metas)
             }
             None => {
-                let nb = if method == Selection::Count {
-                    1
-                } else if let Some(ref progs) = post_exprs {
-                    let raw = progs.len();
-                    if method.by_last_band() {
-                        raw.saturating_sub(1).max(1)
-                    } else {
-                        raw.max(1)
-                    }
-                } else {
-                    1
-                };
-                let metas = build_composite_band_metas(
-                    method,
-                    post_exprs.is_some(),
-                    nb,
-                    SampleType::Float32,
-                );
+                let metas = self.empty_band_metas(&opts.bands, None).await?;
+                let nb = metas.len();
                 (nb, vec![f32::NAN; nb * n_px], metas)
             }
         };

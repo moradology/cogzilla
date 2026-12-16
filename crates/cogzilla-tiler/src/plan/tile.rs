@@ -37,7 +37,7 @@ pub struct MultibandDefaultHints {
     pub has_color_formula: bool,
 }
 
-/// Upgrade an unstyled 2-band or 4..=15-band default selection to
+/// Upgrade an unstyled 2-band or 4+-band default selection to
 /// [`RenderStyle::MultiBand`] for raw/array and unstyled GeoTIFF outputs.
 pub fn maybe_upgrade_multiband_default(
     bands: RenderStyle,
@@ -55,13 +55,15 @@ pub fn maybe_upgrade_multiband_default(
     if hints.bidx_empty
         && !hints.has_expr
         && !hints.has_algorithm
-        && (default_bands == 2 || (4..=15).contains(&default_bands))
-        && (matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32)
-            || (ct == GEOTIFF_CONTENT_TYPE
-                && !hints.has_rescale
-                && !hints.colormap_explicit
-                && !hints.has_custom_colormap
-                && !hints.has_color_formula))
+        && (default_bands == 2 || default_bands >= 4)
+        && (matches!(
+            fmt,
+            OutputFormat::Npy | OutputFormat::NpyF64 | OutputFormat::RawF32 | OutputFormat::RawF64
+        ) || (ct == GEOTIFF_CONTENT_TYPE
+            && !hints.has_rescale
+            && !hints.colormap_explicit
+            && !hints.has_custom_colormap
+            && !hints.has_color_formula))
     {
         return RenderStyle::MultiBand {
             bands_1based: (1..=default_bands).collect(),
@@ -88,7 +90,7 @@ pub struct AlgorithmBandHints<'a> {
     pub default_bands: u16,
 }
 
-/// Preserve multi-band selections (2 or 4..=15 bands) when running
+/// Preserve multi-band selections (2 or 4+ bands) when running
 /// band-preserving algorithms (`cast`, `ceil`, `floor`) into array/GeoTIFF outputs.
 pub fn keep_algorithm_bands(
     bands: RenderStyle,
@@ -96,7 +98,8 @@ pub fn keep_algorithm_bands(
     ct: &str,
     hints: &AlgorithmBandHints<'_>,
 ) -> RenderStyle {
-    let array = fmt == OutputFormat::Npy || ct == GEOTIFF_CONTENT_TYPE;
+    let array =
+        matches!(fmt, OutputFormat::Npy | OutputFormat::NpyF64) || ct == GEOTIFF_CONTENT_TYPE;
     let asked = if hints.bidx.is_empty() {
         usize::from(hints.default_bands)
     } else {
@@ -107,7 +110,7 @@ pub fn keep_algorithm_bands(
         && array
         && !hints.is_shown
         && !hints.has_asset_exprs
-        && (asked == 2 || (4..=15).contains(&asked))
+        && (asked == 2 || asked >= 4)
     {
         let bands_1based = if hints.bidx.is_empty() {
             (1..=hints.default_bands).collect()
@@ -119,10 +122,24 @@ pub fn keep_algorithm_bands(
     bands
 }
 
+/// Enforce the same limit for implicit stacks as for explicit selections.
+/// Scientific JPEG-XL defaults have a separate channel budget.
+pub fn validate_numeric_stack(style: &RenderStyle) -> Result<(), TilerError> {
+    if let RenderStyle::MultiBand { bands_1based } = style
+        && bands_1based.len() > crate::MAX_BIDX_BANDS
+    {
+        return Err(TilerError::BadRequest(format!(
+            "requested {} bands, maximum is {}. Select fewer bands with bidx",
+            bands_1based.len(),
+            crate::MAX_BIDX_BANDS
+        )));
+    }
+    Ok(())
+}
+
 /// Upgrade unstyled scientific `.jxl` requests ([`cogzilla_kernel::JxlIntent::Scientific`]) with
 /// no `bidx` to [`RenderStyle::MultiBand`] across `2` or `4..` bands (including `16+` band
-/// hyperspectral/multispectral COGs, up to JPEG-XL's 259-channel limit), without altering
-/// `.tif`/`.npy` `(4..=15)` parity.
+/// hyperspectral/multispectral COGs, up to JPEG-XL's 259-channel limit).
 #[allow(clippy::too_many_arguments)]
 pub fn upgrade_scientific_jxl_multiband_default(
     bands: RenderStyle,
@@ -264,7 +281,9 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
     let eff_default_bands = default_bands;
     let bq = &q.style;
     let changes_layout = q.pixel_selection.by_last_band() || q.pixel_selection == Selection::Count;
-    let style = if changes_layout {
+    let style = if q.colormap_2d.is_some() {
+        build_bivariate_style(bq, default_bands, sample_type)?
+    } else if changes_layout {
         crate::style::resolve::build_selection_read_style(
             bq,
             eff_default_bands,
@@ -298,6 +317,7 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
     } else {
         style
     };
+    validate_numeric_stack(&style)?;
     let style = if !changes_layout {
         upgrade_scientific_jxl_multiband_default(
             style,
@@ -342,20 +362,13 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         sample_type,
         false,
     );
+    if q.colormap_2d.is_some() {
+        validate_bivariate_output(format, content_type)?;
+    }
     let numeric = matches!(
         format,
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
     );
-    let style = if q.colormap_2d.is_some() {
-        bivariate_style(
-            style,
-            bq.bidx.is_empty() && bq.expr_raw.is_none(),
-            eff_default_bands,
-            numeric,
-        )?
-    } else {
-        style
-    };
     let vector_field = bq
         .algorithm
         .and_then(crate::algorithms::vector_field_algorithm)
@@ -370,7 +383,7 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         match style {
             RenderStyle::MultiBand { .. } => {
                 return Err(TilerError::BadRequest(
-                    "multi-band bidx (2 or 4..=15 bands) is only supported for .tif, .npy, or .f32 output"
+                    "multi-band bidx (2 or 4+ bands) is only supported for .tif, .npy, or .f32 output"
                         .into(),
                 ));
             }
@@ -426,25 +439,48 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
     ))
 }
 
-/// The two-channel style a `colormap_2d` request reads: two `bidx` bands, two `;`-separated
-/// expressions, or both bands of a 2-band source when neither is given.
-fn bivariate_style(
-    style: RenderStyle,
-    default_selection: bool,
-    default_bands: u16,
-    numeric: bool,
-) -> Result<RenderStyle, TilerError> {
-    if numeric {
+/// Check the resolved format because scientific JXL stages numeric samples.
+pub fn validate_bivariate_output(
+    format: OutputFormat,
+    content_type: &str,
+) -> Result<(), TilerError> {
+    if content_type == GEOTIFF_CONTENT_TYPE
+        || matches!(
+            format,
+            OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
+        )
+    {
         return Err(TilerError::BadRequest(
             "colormap_2d requires .png, .webp, or .jpg output".into(),
         ));
     }
+    Ok(())
+}
+
+/// The two-channel style a `colormap_2d` request reads: two `bidx` bands, two `;`-separated
+/// expressions, or both bands of a 2-band source when neither is given.
+pub fn build_bivariate_style(
+    inputs: &StyleInputs<'_>,
+    default_bands: u16,
+    sample_type: SampleType,
+) -> Result<RenderStyle, TilerError> {
+    if let Ok(ranges) = &inputs.rescale_vals
+        && ranges.len() > 2
+    {
+        return Err(TilerError::BadRequest(format!(
+            "colormap_2d takes 1 or 2 rescale ranges, got {}",
+            ranges.len()
+        )));
+    }
+    // Resolve the default before validating ranges, exactly as for bidx=1&bidx=2.
+    let mut inputs = inputs.clone();
+    if default_bands == 2 && inputs.bidx.is_empty() && inputs.expr_raw.is_none() {
+        inputs.bidx = &[1, 2];
+    }
+    let style = build_render_style(&inputs, default_bands, sample_type)?;
     match style {
         RenderStyle::MultiBand { ref bands_1based } if bands_1based.len() == 2 => Ok(style),
         RenderStyle::ExprMulti { ref progs } if progs.len() == 2 => Ok(style),
-        _ if default_selection && default_bands == 2 => Ok(RenderStyle::MultiBand {
-            bands_1based: vec![1, 2],
-        }),
         _ => Err(TilerError::BadRequest(
             "colormap_2d requires exactly 2 channels (bidx=a&bidx=b or expression=a;b)".into(),
         )),

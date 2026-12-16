@@ -456,22 +456,8 @@ impl CogStore {
         exact_u64: Option<u64>,
     ) -> Arc<OpenedCog> {
         let Some(nd) = nodata else { return cog.clone() };
-        // NaN is no data whatever the file says, so a NaN override over no nodata is no change.
-        // The file's value is compared at full f64/64-bit integer precision so large integer
-        // nodata overrides (> 2^24 and > 2^53) are never rounded.
         let nd_i64 = exact_i64.or_else(|| cogzilla_raster::exact_i64_from_f64(nd));
         let nd_u64 = exact_u64.or_else(|| cogzilla_raster::exact_u64_from_f64(nd));
-        let same = match cog.index.nodata_f64.or(cog.index.nodata.map(f64::from)) {
-            Some(own) => {
-                (own == nd || (own.is_nan() && nd.is_nan()))
-                    && cog.index.nodata_i64 == nd_i64
-                    && cog.index.nodata_u64 == nd_u64
-            }
-            None => nd.is_nan(),
-        };
-        if same {
-            return cog.clone();
-        }
         let key = (
             cog.id,
             if nd.is_nan() {
@@ -485,55 +471,10 @@ impl CogStore {
         if let Some(v) = self.inner.nodata_views.get(&key) {
             return v;
         }
-        // GDAL fills an unwritten tile with the file's nodata (0 with none); under the override
-        // that is data unless it is NaN or the override itself. A mask or alpha band still
-        // leaves such tiles transparent, so they are left as no data there.
-        let fill = cog
-            .index
-            .nodata_f64
-            .or(cog.index.nodata.map(f64::from))
-            .unwrap_or(0.0);
-        let masked = cog.index.ifds.iter().any(|ifd| {
-            ifd.mask_ifd.is_some()
-                || cogzilla_codec::alpha_channel_index(
-                    ifd.samples_per_pixel as usize,
-                    &ifd.extra_samples,
-                )
-                .is_some()
-        });
-        let fill_i64 = cog.index.nodata_i64.or_else(|| {
-            (cog.index.nodata_f64.is_none() && cog.index.nodata.is_none()).then_some(0)
-        });
-        let fill_u64 = cog.index.nodata_u64.or_else(|| {
-            (cog.index.nodata_f64.is_none() && cog.index.nodata.is_none()).then_some(0)
-        });
-        let fill_matches_override = (fill == nd || (fill.is_nan() && nd.is_nan()))
-            && fill_i64 == nd_i64
-            && fill_u64 == nd_u64;
-        let sparse_fill = (!fill.is_nan() && !fill_matches_override && !masked).then_some(fill);
-        let mut index = (*cog.index).clone();
-        index.nodata = Some(nd as f32);
-        index.nodata_f64 = Some(nd);
-        index.nodata_i64 = nd_i64;
-        index.nodata_u64 = nd_u64;
-        let view = Arc::new(OpenedCog {
-            id: next_dataset_id(),
-            source_id: cog.source_id,
-            sparse_fill,
-            uri: cog.uri.clone(),
-            index: Arc::new(index),
-            validator: cog.validator.clone(),
-            wgs84_bounds: cog
-                .wgs84_bounds
-                .get()
-                .copied()
-                .map(std::sync::OnceLock::from)
-                .unwrap_or_default(),
-            physical_indices: cog.physical_indices.clone(),
-            source: cog.source.clone(),
-            freshness: cog.freshness.as_ref().map(SourceFreshness::snapshot),
-        });
-        self.inner.nodata_views.get_or_insert(key, view)
+        let Some(view) = cog.nodata_view(nd, nd_i64, nd_u64) else {
+            return cog.clone();
+        };
+        self.inner.nodata_views.get_or_insert(key, Arc::new(view))
     }
 
     /// Return a memoized view of `cog` with an external RPC00B sensor model attached (e.g. from

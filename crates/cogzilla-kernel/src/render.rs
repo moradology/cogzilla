@@ -97,6 +97,7 @@ pub use self::pansharpen::{
 };
 pub use self::rgb::{
     LuptonParams, lupton_rgb_f32, lupton_rgb_u8, render_lupton_rgb, render_rgb_bands,
+    render_rgb_bands_strict,
 };
 pub use self::scalar_color::{
     ScalarColorizer, colorize_f32_plane_rgba, formula_levels, rescale_byte,
@@ -1869,6 +1870,78 @@ impl NativeFootprint {
 
     pub fn sample_f64(self, src: &BandSource<'_>, mode: ResampleMode) -> f64 {
         sample_footprint_exact_impl(src, self.x, self.y, mode)
+    }
+}
+
+/// Sample a full-raster preview without reconstructing edges from compact centers.
+pub fn sample_native_footprint(
+    src: &BandSource<'_>,
+    index: usize,
+    width: usize,
+    height: usize,
+    mode: ResampleMode,
+    integer: bool,
+) -> f64 {
+    if integer && mode == ResampleMode::Average {
+        native_average::<f64>(src, index, width, height)
+    } else {
+        NativeFootprint::new(src, index, width, height).sample_f64(src, mode)
+    }
+}
+
+/// Sample a real band on a full native grid without narrowing its edges to f32.
+pub fn sample_native_footprint_f32(
+    src: &BandSource<'_>,
+    index: usize,
+    width: usize,
+    height: usize,
+    mode: ResampleMode,
+    round_integer: bool,
+) -> f32 {
+    if mode == ResampleMode::Average {
+        let mean = native_average::<f32>(src, index, width, height);
+        // Round before narrowing so a value just below a tie cannot become a tie.
+        (if round_integer { mean.round() } else { mean }) as f32
+    } else {
+        let fp = NativeFootprint::new(src, index, width, height);
+        sample_footprint_exact_impl(src, fp.x, fp.y, mode)
+    }
+}
+
+// Measure overlaps in units of 1/count source pixels. The common denominator
+// cancels, so even a repeating scale cannot move a half-integer below the tie.
+fn native_average<T: ResampleFloat>(
+    src: &BandSource<'_>,
+    index: usize,
+    width: usize,
+    height: usize,
+) -> f64 {
+    fn axis(i: usize, size: i32, count: usize) -> impl Iterator<Item = (i32, u64)> + Clone {
+        let unit = count as u64;
+        let start = i as u64 * size as u64;
+        let end = start + size as u64;
+        (start / unit..end.div_ceil(unit)).map(move |cell| {
+            let overlap = end.min((cell + 1) * unit) - start.max(cell * unit);
+            (cell as i32, overlap)
+        })
+    }
+    let cols = axis(index % width, src.ifd_w(), width);
+    let rows = axis(index / width, src.ifd_h(), height);
+    let mut sum = 0.;
+    let mut weight = 0u64;
+    for (y, wy) in rows {
+        for (x, wx) in cols.clone() {
+            let value = T::sample_checked(src, x, y).to_f64();
+            if !value.is_nan() {
+                sum += value * (wx * wy) as f64;
+                weight += wx * wy;
+            }
+        }
+    }
+    if weight == 0 {
+        f64::NAN
+    } else {
+        sum / weight as f64
     }
 }
 
