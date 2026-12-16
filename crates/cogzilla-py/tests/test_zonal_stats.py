@@ -70,7 +70,7 @@ def test_zonal_stats_clips_before_max_size(tmp_path, kind):
     polygon = _polygon((10, bottom), (14, bottom), (14, 12), (10, 12))
     for cap in (0, 1024, 2048):
         row, = reader.zonal_stats(polygon, stats=["count", "sum"], exact=True,
-                                  resample="nearest", max_size=cap).to_dicts()
+                                  resampling="nearest", max_size=cap).to_dicts()
         assert (row["count"], row["sum"]) == pytest.approx((4, 16)), cap
 
 

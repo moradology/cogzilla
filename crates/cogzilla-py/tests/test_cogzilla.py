@@ -1099,7 +1099,7 @@ def test_read_max_size_ceil_matches_statistics():
     arr = cog.read(max_size=2, resampling="nearest")
     np.testing.assert_array_equal(arr.data, [[[0, 2], [3, 5]]])
     assert arr.geobox.bounds == cog.bounds
-    stats = cog.statistics(max_size=2, resample="nearest")["b1"]
+    stats = cog.statistics(max_size=2, resampling="nearest")["b1"]
     assert stats["count"] == arr.data.size == 4
     assert stats["sum"] == arr.data.sum()
 
