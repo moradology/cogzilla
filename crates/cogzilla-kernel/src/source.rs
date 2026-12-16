@@ -1150,12 +1150,12 @@ pub fn sample_alpha_weighted(
     color: &BandSource<'_>,
     alpha: &BandSource<'_>,
     sampled_alpha: &[f32],
-    sample: impl FnOnce(&BandSource<'_>) -> Vec<f32>,
+    mut sample: impl FnMut(&BandSource<'_>) -> Vec<f32>,
 ) -> Vec<f32> {
     use cogzilla_codec::{AlignedF32Slab, BlockStats};
 
     assert!(color.same_grid_as(alpha));
-    let products: Vec<_> = color
+    let mut products: Vec<_> = color
         .blocks
         .iter()
         .zip(alpha.blocks)
@@ -1196,21 +1196,57 @@ pub fn sample_alpha_weighted(
             })
         })
         .collect();
-    let refs: Vec<_> = products.iter().map(Option::as_ref).collect();
-    let src = BandSource::new(
-        color.ifd_w() as u32,
-        color.ifd_h() as u32,
-        color.tile_w(),
-        color.tile_h(),
-        color.tx0(),
-        color.ty0(),
-        color.grid_w(),
-        color.grid_h(),
-        &refs,
-    );
-    let mut plane = sample(&src);
+    let mut sample_blocks = |products: &[Option<DecodedBand>]| {
+        let refs: Vec<_> = products.iter().map(Option::as_ref).collect();
+        let src = BandSource::new(
+            color.ifd_w() as u32,
+            color.ifd_h() as u32,
+            color.tile_w(),
+            color.tile_h(),
+            color.tx0(),
+            color.ty0(),
+            color.grid_w(),
+            color.grid_h(),
+            &refs,
+        );
+        sample(&src)
+    };
+    let mut plane = sample_blocks(&products);
+    // Kernels renormalize over valid taps. Only when the product loses taps
+    // do we need a channel-specific denominator. Reuse the temporary slabs
+    // and keep the shared output opacity unchanged.
+    let masked = products
+        .iter()
+        .zip(alpha.blocks)
+        .any(|(product, a)| match product {
+            Some(block) => !block.stats.no_nodata,
+            None => a.is_some(),
+        });
+    let channel_alpha = masked.then(|| {
+        for (product, a) in products.iter_mut().zip(alpha.blocks) {
+            let (Some(block), Some(a)) = (product, a) else {
+                continue;
+            };
+            let BandData::F32(data) = &mut block.data else {
+                unreachable!()
+            };
+            // Validity flags stay the same because we retain the product mask.
+            block.stats.min = f32::INFINITY;
+            block.stats.max = f32::NEG_INFINITY;
+            for (i, value) in data.as_mut_slice().iter_mut().enumerate() {
+                if value.is_finite() {
+                    *value = sample_at(&a.data, i, None, alpha.scale_offset);
+                    block.stats.min = block.stats.min.min(*value);
+                    block.stats.max = block.stats.max.max(*value);
+                }
+            }
+        }
+        sample_blocks(&products)
+    });
+    let denominator = channel_alpha.as_deref().unwrap_or(sampled_alpha);
+    assert_eq!(plane.len(), denominator.len());
     assert_eq!(plane.len(), sampled_alpha.len());
-    for (value, &opacity) in plane.iter_mut().zip(sampled_alpha) {
+    for (value, &opacity) in plane.iter_mut().zip(denominator) {
         *value = if opacity > 0.0 {
             *value / opacity
         } else {
