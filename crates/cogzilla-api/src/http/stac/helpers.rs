@@ -29,7 +29,7 @@ use std::sync::Arc;
 use crate::http::query::AssetEntry;
 use crate::stac::resolve_stac_assets_poly;
 
-pub(super) fn bind_stac_band_names(
+pub(in crate::http) fn bind_stac_band_names(
     pq: &mut ParsedQuery,
     item: &StacItem,
 ) -> Result<(), TilerError> {
@@ -43,6 +43,7 @@ pub(super) fn bind_stac_band_names(
         let bands =
             cogzilla_tiler::stac::item::resolve_band_names(&entry.name, &meta.band_names, &names)?;
         entry.bands = Some(bands.clone());
+        pq.asset_bidx.retain(|(name, _)| name != &entry.name);
         pq.asset_bidx.push((entry.name.clone(), bands));
     }
     Ok(())

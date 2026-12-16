@@ -56,9 +56,9 @@ mod tile;
 mod validation;
 
 pub(super) use self::items::{
-    ItemExtent, ItemRoute, check_item_band_math_names, item_asset_options, item_drawn_placed,
-    item_fixup, item_passes_over, item_passes_over_error, item_placed, item_preview_by_query,
-    item_route,
+    ItemExtent, ItemRoute, check_item_band_math_names, item_drawn_placed, item_fixup,
+    item_passes_over, item_passes_over_error, item_placed, item_preview_by_query, item_route,
+    prepare_item_assets,
 };
 pub(super) use self::point::point_asset_math_reads;
 pub(super) use self::routes::{handle, openapi_paths};

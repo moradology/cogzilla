@@ -33,16 +33,29 @@ pub(super) fn point_asset_math(
     apply_point_asset_math(doc, &specs, chosen, as_band)
 }
 
-pub(in crate::http) fn point_asset_math_reads(pq: &mut ParsedQuery, pairs: &[(String, String)]) {
+pub(in crate::http) fn point_asset_math_reads(
+    pq: &mut ParsedQuery,
+    pairs: &[(String, String)],
+) -> Result<Vec<Option<Vec<u16>>>, Resp> {
     let Ok(specs) = parse_assets(pairs) else {
-        return;
+        return Ok(Vec::new());
     };
+    let mut inputs = Vec::new();
+    let entries: Vec<_> = pq.asset_entries.iter().filter(|e| e.listed).collect();
+    for (slot, _) in crate::pgstac_http::query_params::named_band_selections(pairs) {
+        let Some(bands) = entries.get(slot).and_then(|e| e.bands.as_ref()) else {
+            return Err(super::bad_request("missing resolved point bands".into()));
+        };
+        inputs.resize(slot + 1, None);
+        inputs[slot] = Some(bands.clone());
+    }
     pq.asset_bidx.clear();
     pq.assets = specs.into_iter().map(|s| s.name).collect();
     pq.bidx.clear();
     pq.asset_exprs.clear();
     pq.forget_asset_entries();
     pq.asset_as_band = false;
+    Ok(inputs)
 }
 
 const POINT_ITEMS_IN_FLIGHT: usize = 8;

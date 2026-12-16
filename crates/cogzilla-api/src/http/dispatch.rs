@@ -857,24 +857,14 @@ where
                 (pq.algorithm, pq.algorithm_error, pq.algorithm_params_unread) = (None, None, None);
             }
             pq.pixel_selection = Selection::First;
-            match pgstac::item_asset_options(rest, req_ctx.query_pairs) {
-                Err(resp) => return PgStacItemOutcome::Done(resp),
-                Ok(Some((per_asset, own))) => {
-                    pq.bidx = own;
-                    pq.asset_bidx = per_asset;
-                    pq.forget_asset_entries();
-                }
-                Ok(None) => {}
+            if let Err(resp) = pgstac::prepare_item_assets(rest, req_ctx.query_pairs, pq, &item) {
+                return PgStacItemOutcome::Done(resp);
             }
-            let has_asset_math = pgstac::asset_math_asked(req_ctx.query_pairs);
             if (pgstac::item_preview_route(rest) || matches!(rest, ["statistics"]))
                 && pq.asset_entries.iter().any(|e| e.listed)
             {
                 pq.asset_entries.retain(|e| e.listed);
                 pq.assets = pq.asset_entries.iter().map(|e| e.name.clone()).collect();
-            }
-            if matches!(rest, ["point", _]) && has_asset_math {
-                pgstac::point_asset_math_reads(pq, req_ctx.query_pairs);
             }
             if matches!(rest, ["point", _]) && pq.expr_raw.take().is_some() {
                 pq.bidx.clear();

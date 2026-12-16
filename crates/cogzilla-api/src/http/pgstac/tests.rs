@@ -97,7 +97,7 @@ fn stacked_bands_have_titiler_pgstacs_names() {
 #[test]
 fn asset_math_drops_the_assets_own_band_choice() {
     let options = |q: &str| {
-        item_asset_options(&["point", "1,2"], &query_pairs(q))
+        items::item_asset_options(&["point", "1,2"], &query_pairs(q))
             .ok()
             .flatten()
     };
@@ -238,7 +238,7 @@ fn point_asset_math_applies_each_assets_band_math() {
     let raw =
         "assets=red%7Cexpression%3Db1*2&assets=red&bidx=1&asset_bidx=red%7C1&asset_as_band=true";
     let mut pq = crate::http::query::parse_query(Some(raw));
-    point_asset_math_reads(&mut pq, &query_pairs(raw));
+    point_asset_math_reads(&mut pq, &query_pairs(raw)).unwrap();
     assert_eq!(pq.assets, strs(&["red", "red"]));
     assert!(
         pq.bidx.is_empty()

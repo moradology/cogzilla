@@ -300,3 +300,114 @@ async fn stac_point_named_bands() {
         }
     }
 }
+
+#[cfg(feature = "pgstac")]
+#[tokio::test]
+async fn pgstac_item_named_bands_with_math_and_indexes() {
+    use crate::http::{RequestCtx, pgstac, query};
+    use http_body_util::BodyExt;
+    let bounds = [10., 20., 11., 21.];
+    let pair = TempTestFile::write_geotiff(
+        "item-bands",
+        4326,
+        bounds,
+        2,
+        SampleType::Uint16,
+        &[23., 29.],
+        1,
+        1,
+    );
+    let asset =
+        json!({"href":pair.url(),"type":"image/tiff","bands":[{"name":"red"},{"name":"nir"}]});
+    let item = Arc::new(crate::stac::stac_item_from_json(
+        &json!({"type":"Feature","id":"i","stac_version":"1.1.0","geometry":null,"properties":{},"bbox":bounds,"assets":{"A":asset,"B":asset}}),
+        "",
+    ));
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    for route in ["info", "asset_statistics"] {
+        for raw in [
+            "assets=A|bidx=1&assets=B|bands=nir",
+            "assets=B|bidx=1|bands=nir",
+        ] {
+            let mut q = query::parse_searches_request(raw);
+            pgstac::prepare_item_assets(&[route], &q.pairs, &mut q.common, &item).unwrap();
+            assert_eq!(
+                super::helpers::stac_asset_selected_bands(&q.common, "B"),
+                Some(&[2][..])
+            );
+            assert_eq!(
+                q.common.asset_bidx.iter().filter(|(n, _)| n == "B").count(),
+                1
+            );
+            let mut bad = query::parse_searches_request(&raw.replace("nir", "bogus"));
+            assert_eq!(
+                pgstac::prepare_item_assets(&[route], &bad.pairs, &mut bad.common, &item)
+                    .unwrap_err()
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+    let prefix = "collections/c/items/i";
+    let sub = &["point", "10.5,20.5"];
+    for (raw, expected) in [
+        ("assets=B|bands=nir|expression=b1", vec![29.]),
+        ("assets=B|bands=nir,red|expression=b1-b2", vec![6.]),
+        (
+            "assets=A|expression=b1&assets=B|bidx=1|bands=nir",
+            vec![23., 29.],
+        ),
+        ("assets=B|bands=bogus|expression=b1", vec![]),
+        ("assets=A|bidx=1&assets=B|bands=nir", vec![23., 29.]),
+        ("assets=B|bidx=1|bands=nir", vec![29.]),
+        ("assets=B|bidx=1|bands=bogus", vec![]),
+        ("assets=B|bidx=1|bands=nir|expression=b1", vec![29.]),
+    ] {
+        let mut q = query::parse_searches_request(raw);
+        let resp = match pgstac::prepare_item_assets(sub, &q.pairs, &mut q.common, &item) {
+            Err(resp) => resp,
+            Ok(()) => {
+                super::handle(
+                    RequestCtx {
+                        engine: &engine,
+                        path: "/collections/c/items/i/point/10.5,20.5",
+                        raw_query: raw,
+                        query_pairs: &q.pairs,
+                        host: "localhost",
+                        forwarded_prefix: "",
+                        if_none_match: None,
+                    },
+                    Method::GET,
+                    sub,
+                    q.common,
+                    super::StacContext {
+                        route_mode: super::StacRouteMode::PgstacItem(prefix),
+                        pgstac_item: Some(item.clone()),
+                        pgstac_item_extent: None,
+                    },
+                    hyper::Request::new(http_body_util::Empty::<bytes::Bytes>::new()),
+                )
+                .await
+            }
+        };
+        let status = resp.status();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            status,
+            if expected.is_empty() {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::OK
+            },
+            "{raw} {body:?}"
+        );
+        if !expected.is_empty() {
+            let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                serde_json::from_value::<Vec<f64>>(doc["values"].clone()).unwrap(),
+                expected,
+                "{raw}"
+            );
+        }
+    }
+}

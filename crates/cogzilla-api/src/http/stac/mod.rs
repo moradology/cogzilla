@@ -95,6 +95,20 @@ where
         }
         stac_source = StacSource::Item(item);
     }
+    #[cfg(feature = "pgstac")]
+    let point_inputs = if route_mode.is_pgstac_item()
+        && matches!(sub, ["point", _])
+        && pgstac::asset_math_asked(query_pairs)
+    {
+        match pgstac::point_asset_math_reads(&mut pq, query_pairs) {
+            Ok(inputs) => inputs,
+            Err(resp) => return resp,
+        }
+    } else {
+        Vec::new()
+    };
+    #[cfg(not(feature = "pgstac"))]
+    let point_inputs = Vec::new();
     let stac_array = array_asked(&pq, sub.last());
     let stac_has_typed_retype = matches!(stac_array, Some(ArrayAsked::Typed(..)));
 
@@ -298,7 +312,15 @@ where
             .await
         }
         (Method::GET, ["point", coord]) => {
-            point::handle_point(&engine, &stac_source, route_mode.as_prefix(), &pq, coord).await
+            point::handle_point(
+                &engine,
+                &stac_source,
+                route_mode.as_prefix(),
+                &pq,
+                coord,
+                &point_inputs,
+            )
+            .await
         }
         (Method::GET, [p]) if *p == "preview" || p.starts_with("preview.") => {
             let rctx = render::StacRenderCtx {

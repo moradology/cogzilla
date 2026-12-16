@@ -93,7 +93,7 @@ pub(super) async fn part_image_of(
         let (drawn_crs, drawn_epsg) = resolve_dst_crs(pairs, (given_crs.clone(), given_epsg))?;
         let (mercator, arbitrary_crs) = (drawn_epsg == 3857, drawn_epsg != 4326 && drawn_epsg != 3857);
         let expression = pq.expr_raw.clone();
-        let names = if planes_needed && !arbitrary_crs { expression_names(&pq, &query)? } else { renderer_assets(&mut pq, &query)? };
+        let names = if !query.named_bands.is_empty() || (planes_needed && !arbitrary_crs) { expression_names(&pq, &query)? } else { renderer_assets(&mut pq, &query)? };
         if given_epsg != 4326 && mask.is_some() {
             return Err(detail(StatusCode::BAD_REQUEST, format!("coord_crs 'epsg:{given_epsg}' is not supported for a posted shape (use epsg:4326)")));
         }

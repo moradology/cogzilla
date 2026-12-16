@@ -116,7 +116,7 @@ pub(super) async fn render_non_mercator_tms_tile(
             .transpose().map_err(|e| detail(StatusCode::BAD_REQUEST, e.to_string()))?
             .flatten();
         let has_expr = pq.expr_raw.is_some();
-        let names = renderer_assets(&mut pq, &query)?;
+        let names = if query.named_bands.is_empty() { renderer_assets(&mut pq, &query)? } else { expression_names(&pq, &query)? };
         let explicit = ext_opt.map(str::to_string).or_else(|| pq.format_param.clone());
         let tiff = matches!(explicit.as_deref(), Some("tif" | "tiff"));
         let format = explicit.as_deref().map(|e| parse_pq_ext_format(e, &pq)).transpose().map_err(|e| engine_error(&e))?;

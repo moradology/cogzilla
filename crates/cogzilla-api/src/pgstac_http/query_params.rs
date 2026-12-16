@@ -339,6 +339,11 @@ pub fn entry_selections(pairs: &[(String, String)]) -> Vec<Option<Vec<u16>>> {
         .map(|entry| {
             let mut options = entry.split('|');
             let name = options.next().unwrap_or_default();
+            // Named bands were projected before numbering the point stack.
+            // Do not apply a second numeric selection to that slot.
+            if options.clone().any(|o| o.starts_with("bands=")) {
+                return None;
+            }
             let own = options
                 .filter_map(|o| {
                     o.strip_prefix("bidx=")
