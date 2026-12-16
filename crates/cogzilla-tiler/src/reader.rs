@@ -53,6 +53,12 @@ pub trait DatasetReader: MaybeSend + MaybeSync {
     /// Required (no default) so a wrapper cannot silently drop a delegate's error reporting.
     fn try_info(&self) -> Result<DatasetInfo, TilerError>;
 
+    /// Output band names for a disjoint zone, without reading pixel data.
+    #[cfg(feature = "polygon-stats")]
+    fn stats_band_names(&self, opts: &ReadOpts) -> Result<Vec<String>, TilerError> {
+        crate::polygon_stats::selected_names(&opts.bands, self.try_info()?)
+    }
+
     /// Reference raster for aligning polygon reads, if the dataset has a regular grid.
     #[cfg(feature = "polygon-stats")]
     fn stats_reference_grid(
@@ -280,6 +286,11 @@ impl<S: DatasetStore> DatasetReader for Dataset<S> {
     }
 
     #[cfg(feature = "polygon-stats")]
+    fn stats_band_names(&self, opts: &ReadOpts) -> Result<Vec<String>, TilerError> {
+        dispatch_dataset!(self, r => r.stats_band_names(opts))
+    }
+
+    #[cfg(feature = "polygon-stats")]
     async fn stats_reference_grid(
         &self,
         bounds: [f64; 4],
@@ -340,6 +351,11 @@ impl<R: DatasetReader> DatasetReader for Arc<R> {
 
     fn try_info(&self) -> Result<DatasetInfo, TilerError> {
         (**self).try_info()
+    }
+
+    #[cfg(feature = "polygon-stats")]
+    fn stats_band_names(&self, opts: &ReadOpts) -> Result<Vec<String>, TilerError> {
+        (**self).stats_band_names(opts)
     }
 
     #[cfg(feature = "polygon-stats")]

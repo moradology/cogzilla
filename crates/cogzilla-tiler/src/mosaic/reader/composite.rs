@@ -403,6 +403,27 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         ))
     }
 
+    // No scene supplied a plane count. Preserve the requested output schema,
+    // including reducers that consume the final score band.
+    pub(super) fn empty_band_metas(&self, bands: &BandSelection) -> Vec<BandMeta> {
+        let raw = match bands {
+            BandSelection::Indices(indices) => indices.len(),
+            BandSelection::ExprMulti(progs) => progs.len(),
+            BandSelection::All => self.query.assets.len(),
+            _ => 1,
+        };
+        let method = self.query.pixel_selection;
+        let nb = if method == Selection::Count {
+            1
+        } else if method.by_last_band() {
+            raw.saturating_sub(1).max(1)
+        } else {
+            raw.max(1)
+        };
+        let expr = matches!(bands, BandSelection::Expr(_) | BandSelection::ExprMulti(_));
+        build_composite_band_metas(method, expr, nb, SampleType::Float32)
+    }
+
     pub(super) async fn composite_geobox_planes(
         &self,
         geobox: &GeoBox,
@@ -712,24 +733,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 (bands, values, metas)
             }
             None => {
-                let nb = if method == Selection::Count {
-                    1
-                } else if let Some(ref progs) = post_exprs {
-                    let raw = progs.len();
-                    if method.by_last_band() {
-                        raw.saturating_sub(1).max(1)
-                    } else {
-                        raw.max(1)
-                    }
-                } else {
-                    1
-                };
-                let metas = build_composite_band_metas(
-                    method,
-                    post_exprs.is_some(),
-                    nb,
-                    SampleType::Float32,
-                );
+                let metas = self.empty_band_metas(&opts.bands);
+                let nb = metas.len();
                 (nb, vec![f32::NAN; nb * n_px], metas)
             }
         };

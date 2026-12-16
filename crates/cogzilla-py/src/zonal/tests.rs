@@ -521,3 +521,39 @@ fn zonal_stats_preserves_native_cell_coverage() {
         }
     });
 }
+
+#[test]
+fn zonal_stats_keeps_disjoint_rows_and_multiband_columns() {
+    Python::initialize();
+    Python::attach(|py| {
+        let tif = cogzilla_tiff::fixture::GeoTiffBuilder::new(2, 2)
+            .bounds([10., 10., 12., 12.])
+            .build_u8_planes(&[vec![1, 7, 1, 7], vec![3; 4]]);
+        let ds = open_cog(py, PyBytes::new(py, &tif).as_any(), None).unwrap();
+        let features = [13, 10].map(|x| serde_json::json!({
+            "type":"Feature","id":x,"properties":{},
+            "geometry":{"type":"Polygon","coordinates":[[[x,10],[x+2,10],[x+2,12],[x,12],[x,10]]]}
+        }));
+        let zones = serde_json::json!({"type":"FeatureCollection","features":features}).to_string();
+        let kwargs = pyo3::types::PyDict::new(py);
+        kwargs.set_item("stats", ["count", "sum", "mean"]).unwrap();
+        kwargs.set_item("bands", [2, 1]).unwrap();
+        let table = ds
+            .bind(py)
+            .call_method("zonal_stats", (zones,), Some(&kwargs))
+            .unwrap();
+        let table = table.cast::<PyTable>().unwrap().borrow();
+        let [empty, inside] = table.rows.as_slice() else {
+            panic!("expected two zones")
+        };
+        assert_eq!(empty["id"], 13);
+        assert_eq!(inside["id"], 10);
+        assert!(empty.keys().eq(inside.keys()));
+        for (band, sum) in [("b1", 12.), ("b2", 16.)] {
+            assert_eq!(empty[&format!("{band}_count")].as_f64(), Some(0.));
+            assert!(empty[&format!("{band}_mean")].is_null());
+            assert_eq!(inside[&format!("{band}_count")].as_f64(), Some(4.));
+            assert_eq!(inside[&format!("{band}_sum")].as_f64(), Some(sum));
+        }
+    });
+}

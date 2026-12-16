@@ -161,7 +161,7 @@ pub(super) fn combined_grid(
     GeoBox::from_bbox(b, crs, size.width, size.height).ok()
 }
 
-fn combine_asset_infos(
+pub(crate) fn combine_asset_infos(
     infos: Vec<DatasetInfo>,
     names: &[String],
     fallback_bbox: Option<[f64; 4]>,
@@ -615,17 +615,23 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
     }
 
     #[cfg(feature = "polygon-stats")]
+    fn stats_band_names(&self, opts: &ReadOpts) -> Result<Vec<String>, TilerError> {
+        let mut bands = opts.bands.clone();
+        apply_rewritten_expr_selection(self.rewritten_expr(), &mut bands)?;
+        crate::polygon_stats::selected_names(&bands, self.info_with_ortho(&opts.ortho)?)
+    }
+
+    #[cfg(feature = "polygon-stats")]
     async fn stats_reference_grid(
         &self,
         _bounds: [f64; 4],
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<Option<GeoBox>, TilerError> {
-        let assets = self.assets.as_polymorphic();
-        let Some(asset) = assets.first() else {
-            return Ok(None);
-        };
+        // Irregular Zarr axes still have a sampling envelope in the asset CRS.
         #[cfg(feature = "zarr")]
-        if let StacRasterAsset::Zarr(z) = asset {
+        if let ResolvedAssets::Mixed(assets) = &self.assets
+            && let [StacRasterAsset::Zarr(z)] = assets.as_slice()
+        {
             let geo = &z.geo;
             return Ok(Some(GeoBox::from_bbox(
                 geo.bounds,
@@ -634,9 +640,8 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
                 geo.height,
             )?));
         }
-        crate::polygon_stats::reference_grid(asset_dataset_info_with_ortho(
-            &self.ctx, asset, ortho,
-        )?)
+        // Clip against the union of the selected assets.
+        crate::polygon_stats::reference_grid(self.info_with_ortho(ortho)?)
     }
 
     fn read(

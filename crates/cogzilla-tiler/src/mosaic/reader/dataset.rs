@@ -2,25 +2,27 @@ use super::*;
 
 #[cfg(feature = "polygon-stats")]
 impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
-    async fn polygon_reference_cog(
-        &self,
-        bounds: [f64; 4],
-    ) -> Result<Option<Arc<cogzilla_io::OpenedCog>>, TilerError> {
+    async fn polygon_scenes(&self, bounds: [f64; 4]) -> Result<Vec<SceneUris>, TilerError> {
         let probe = GeoBox::from_bbox(bounds, CrsModel::WGS84, 1, 1)?;
-        let (scenes, _) = self.catalog_scene_hrefs(&probe, false).await?;
-        if scenes.is_empty() {
-            return Ok(None);
-        }
-        crate::mosaic::engine::stats_reference_cog(
-            &self.ctx,
-            scenes
-                .iter()
-                .filter_map(|scene| scene.first().map(|uri| uri.as_ref())),
-            self.query.tolerate_asset_failure,
-        )
-        .await
-        .map(Some)
+        Ok(self.catalog_scene_hrefs(&probe, false).await?.0)
     }
+}
+
+// A projected envelope is conservative for curved edges. Test all four
+// corners in pixel space so the same check also works on rotated grids.
+#[cfg(feature = "polygon-stats")]
+fn covers_zone(info: &DatasetInfo, bounds: [f64; 4]) -> bool {
+    let (Some(crs), Some(inverse)) = (&info.crs, info.native_affine.and_then(|a| a.invert()))
+    else {
+        return false;
+    };
+    let Some([w, s, e, n]) = crate::geo::project_wgs84_bounds(bounds, crs) else {
+        return false;
+    };
+    [(w, s), (w, n), (e, s), (e, n)].into_iter().all(|(x, y)| {
+        let (c, r) = inverse.forward(x, y);
+        (0.0..=f64::from(info.width)).contains(&c) && (0.0..=f64::from(info.height)).contains(&r)
+    })
 }
 
 impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<S, C> {
@@ -45,16 +47,50 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
     }
 
     #[cfg(feature = "polygon-stats")]
+    fn stats_band_names(&self, opts: &ReadOpts) -> Result<Vec<String>, TilerError> {
+        Ok(self
+            .empty_band_metas(&opts.bands)
+            .into_iter()
+            .map(|m| m.name)
+            .collect())
+    }
+
+    #[cfg(feature = "polygon-stats")]
     async fn stats_reference_grid(
         &self,
         bounds: [f64; 4],
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<Option<GeoBox>, TilerError> {
-        let Some(cog) = self.polygon_reference_cog(bounds).await? else {
-            return Ok(None);
-        };
-        let reader = crate::CogReader::from_opened(Arc::clone(&self.ctx), cog);
-        reader.stats_reference_grid(bounds, ortho).await
+        let scenes = self.polygon_scenes(bounds).await?;
+        if scenes.is_empty() {
+            // One masked cell is enough to obtain the empty composite's band schema.
+            return Ok(Some(GeoBox::from_bbox(bounds, CrsModel::WGS84, 1, 1)?));
+        }
+        // The first scene defines a lattice, but its footprint may exclude neighbors.
+        // Keep lazy opening when the first grid already contains the entire request.
+        let mut infos = Vec::new();
+        for uri in scenes.iter().flat_map(|scene| scene.as_slice()) {
+            let cog = match self.ctx.open_cog(uri.as_ref()).await {
+                Err(e) if self.query.tolerate_asset_failure && is_skippable_scene_error(&e) => {
+                    continue;
+                }
+                result => result?,
+            };
+            let info = CogReader::from_opened(self.ctx.clone(), cog).info_with_ortho(ortho)?;
+            if infos.is_empty() && covers_zone(&info, bounds) {
+                return crate::polygon_stats::reference_grid(info);
+            }
+            infos.push(info);
+        }
+        if infos.is_empty() {
+            return Err(TilerError::NotFound("no mosaic reference scene".into()));
+        }
+        crate::polygon_stats::reference_grid(crate::stac::reader::combine_asset_infos(
+            infos,
+            &[],
+            None,
+            EpochFootprintMode::Union,
+        ))
     }
 
     #[cfg(feature = "polygon-stats")]
@@ -65,12 +101,21 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
         height: Option<u32>,
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<(u32, u32), TilerError> {
-        let Some(cog) = self.polygon_reference_cog(bounds).await? else {
+        let scenes = self.polygon_scenes(bounds).await?;
+        if scenes.is_empty() {
             // An empty mosaic has no native scale. One masked cell suffices unless sized explicitly.
             return Ok(crate::plan::dims::bbox_aspect_dims(
                 bounds, 1, width, height,
             ));
-        };
+        }
+        let cog = crate::mosaic::engine::stats_reference_cog(
+            &self.ctx,
+            scenes
+                .iter()
+                .filter_map(|scene| scene.first().map(|uri| uri.as_ref())),
+            self.query.tolerate_asset_failure,
+        )
+        .await?;
         Ok(crate::plan::dims::resolve_bbox_query_dims_with_ortho(
             &self.ctx,
             &cog,

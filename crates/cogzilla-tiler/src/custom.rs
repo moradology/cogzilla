@@ -41,6 +41,12 @@ pub trait ErasedDatasetReader: MaybeSend + MaybeSync + 'static {
     /// Fallible version of [`Self::info`].
     fn try_info(&self) -> Result<DatasetInfo, TilerError>;
 
+    /// Output band names for a disjoint zone, without reading pixel data.
+    #[cfg(feature = "polygon-stats")]
+    fn stats_band_names(&self, opts: &ReadOpts) -> Result<Vec<String>, TilerError> {
+        crate::polygon_stats::selected_names(&opts.bands, self.try_info()?)
+    }
+
     /// Reference grid for polygon statistics.
     #[cfg(feature = "polygon-stats")]
     fn stats_reference_grid<'a>(
@@ -113,6 +119,11 @@ impl<R: DatasetReader + 'static> ErasedDatasetReader for R {
 
     fn try_info(&self) -> Result<DatasetInfo, TilerError> {
         DatasetReader::try_info(self)
+    }
+
+    #[cfg(feature = "polygon-stats")]
+    fn stats_band_names(&self, opts: &ReadOpts) -> Result<Vec<String>, TilerError> {
+        DatasetReader::stats_band_names(self, opts)
     }
 
     #[cfg(feature = "polygon-stats")]
@@ -193,6 +204,11 @@ impl DatasetReader for DynDatasetReader {
 
     fn try_info(&self) -> Result<DatasetInfo, TilerError> {
         (**self).try_info()
+    }
+
+    #[cfg(feature = "polygon-stats")]
+    fn stats_band_names(&self, opts: &ReadOpts) -> Result<Vec<String>, TilerError> {
+        (**self).stats_band_names(opts)
     }
 
     #[cfg(feature = "polygon-stats")]

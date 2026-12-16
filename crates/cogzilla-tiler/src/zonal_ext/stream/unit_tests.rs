@@ -360,10 +360,10 @@ async fn compute_dataset_polygon_stats_covers_continuous_nodata_empty_and_catego
     let cats = cat["b1"]["categories"].as_object().unwrap();
     assert!(cats.contains_key("1") && cats.contains_key("2"));
 
-    // Disjoint polygon -> NotFound (outside dataset bounds)
+    // A disjoint zone contributes an empty record instead of aborting the batch.
     let (pm_out, bbox_out) =
         PolygonMask::from_zone_geometry_in_crs(&square_poly(10.0, 10.0, 11.0, 11.0), None).unwrap();
-    let empty_err = compute_dataset_polygon_stats(
+    let empty = compute_dataset_polygon_stats(
         &reader,
         &pm_out,
         bbox_out,
@@ -372,8 +372,11 @@ async fn compute_dataset_polygon_stats_covers_continuous_nodata_empty_and_catego
         &StatsOptions::default(),
     )
     .await
-    .unwrap_err();
-    assert!(matches!(empty_err, TilerError::NotFound(_)));
+    .unwrap();
+    assert_eq!(empty["b1"]["count"].as_f64(), Some(0.));
+    assert_eq!(empty["b1"]["sum"].as_f64(), Some(0.));
+    assert_eq!(empty["b1"]["area"].as_f64(), Some(0.));
+    assert!(empty["b1"]["mean"].is_null());
 }
 
 #[tokio::test]
