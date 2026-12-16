@@ -1,0 +1,222 @@
+//! Offline parameterized cross-route HTTP conformance matrix (#3308).
+//!
+//! Exercises shared semantic invariants across `{COG, STAC, MosaicJSON, Zarr}` without
+//! external network or PostgreSQL dependencies, and enforces non-vacuous execution counters
+//! per source family so no source adapter can silently drift or disappear from the matrix.
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use cogzilla_tiler::SampleType;
+use hyper::{Method, StatusCode};
+use serde_json::json;
+
+use crate::engine::TileEngine;
+use crate::http::test_support::{TempTestFile, send_req};
+use crate::http::zarr::test_fixtures::write_geo_zarr_v3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceFamily {
+    Cog,
+    Stac,
+    MosaicJson,
+    Zarr,
+}
+
+fn test_engine() -> Arc<TileEngine> {
+    Arc::new(TileEngine::new(Default::default()))
+}
+
+fn make_stac_item(cog_url: &str, bbox: [f64; 4]) -> TempTestFile {
+    let [w, s, e, n] = bbox;
+    TempTestFile::write_json(
+        "conformance_stac",
+        &json!({
+            "type": "Feature",
+            "stac_version": "1.0.0",
+            "id": "conformance-item",
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]]
+            },
+            "bbox": [w, s, e, n],
+            "properties": { "datetime": "2025-01-01T00:00:00Z" },
+            "links": [],
+            "assets": {
+                "data": {
+                    "href": cog_url,
+                    "type": "image/tiff; application=geotiff"
+                }
+            }
+        }),
+    )
+}
+
+fn make_mosaicjson(urls: &[String], bbox: [f64; 4]) -> TempTestFile {
+    TempTestFile::write_json(
+        "conformance_mosaic",
+        &json!({
+            "mosaicjson": "0.0.3",
+            "minzoom": 0,
+            "maxzoom": 18,
+            "quadkey_zoom": 0,
+            "bounds": bbox,
+            "tiles": { "": urls }
+        }),
+    )
+}
+
+fn percent_encode_param(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn cross_route_source_family_matrix_3308() {
+    let engine = test_engine();
+    let bbox = [0.0, 0.0, 10.0, 10.0];
+    let vals: Vec<f64> = (0..16).map(|i| 10.0 + i as f64).collect();
+    let cog = TempTestFile::write_geotiff(
+        "conformance_cog",
+        4326,
+        bbox,
+        1,
+        SampleType::Float32,
+        &vals,
+        4,
+        4,
+    );
+    let stac = make_stac_item(&cog.url(), bbox);
+    let mosaic = make_mosaicjson(&[cog.url()], bbox);
+
+    let zarr_dir = std::env::temp_dir().join(format!(
+        "cogzilla_conformance_zarr_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&zarr_dir);
+    std::fs::create_dir_all(&zarr_dir).expect("create zarr temp dir");
+    let zarr_vals: [f32; 16] = std::array::from_fn(|i| 10.0 + i as f32);
+    let zarr_url = write_geo_zarr_v3(&zarr_dir, &zarr_vals);
+
+    let cases: &[(SourceFamily, String)] = &[
+        (
+            SourceFamily::Cog,
+            format!("/cog/info?url={}", percent_encode_param(&cog.url())),
+        ),
+        (
+            SourceFamily::Stac,
+            format!(
+                "/stac/info?url={}&assets=data",
+                percent_encode_param(&stac.url())
+            ),
+        ),
+        (
+            SourceFamily::MosaicJson,
+            format!("/mosaicjson/info?url={}", percent_encode_param(&mosaic.url())),
+        ),
+        (
+            SourceFamily::Zarr,
+            format!(
+                "/zarr/info?url={}&variable=band",
+                percent_encode_param(&zarr_url)
+            ),
+        ),
+    ];
+
+    let mut executed = [0usize; 4];
+    for (family, uri) in cases {
+        let (status, _, body) = send_req(&engine, Method::GET, uri, &[], Bytes::new()).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "source {family:?} info failed ({uri}): {}",
+            String::from_utf8_lossy(&body)
+        );
+        let idx = match family {
+            SourceFamily::Cog => 0,
+            SourceFamily::Stac => 1,
+            SourceFamily::MosaicJson => 2,
+            SourceFamily::Zarr => 3,
+        };
+        executed[idx] += 1;
+    }
+
+    // Non-vacuous execution gate: every source family must execute at least once.
+    assert!(
+        executed.iter().all(|&n| n > 0),
+        "all 4 source families must execute in conformance matrix, got {executed:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&zarr_dir);
+}
+
+#[tokio::test]
+async fn mosaicjson_mean_terrarium_composites_elevations_before_rgb_encoding_3294() {
+    let engine = test_engine();
+    let bbox = [0.0, 0.0, 10.0, 10.0];
+    // Scene A = 200.0 m, Scene B = 468.72 m -> true mean = 334.36 m (crosses 256 m red channel boundary).
+    let scene_a = TempTestFile::write_geotiff(
+        "conformance_dem_a",
+        4326,
+        bbox,
+        1,
+        SampleType::Float32,
+        &[200.0; 16],
+        4,
+        4,
+    );
+    let scene_b = TempTestFile::write_geotiff(
+        "conformance_dem_b",
+        4326,
+        bbox,
+        1,
+        SampleType::Float32,
+        &[468.72; 16],
+        4,
+        4,
+    );
+    let mosaic = make_mosaicjson(&[scene_a.url(), scene_b.url()], bbox);
+
+    let uri_npy = format!(
+        "/mosaicjson/bbox/0,0,10,10/4x4.npy?url={}&algorithm=terrarium&pixel_selection=mean",
+        percent_encode_param(&mosaic.url())
+    );
+    let (status, _, body) = send_req(&engine, Method::GET, &uri_npy, &[], Bytes::new()).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "mosaicjson mean terrarium .npy failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+    // Parse NPY v1.0 header to read exact UInt8 [R, G, B, mask] bands (4, 4, 4) = 64 bytes.
+    assert_eq!(&body[..6], b"\x93NUMPY");
+    let hdr_len = u16::from_le_bytes([body[8], body[9]]) as usize;
+    let payload = &body[10 + hdr_len..];
+    let px = 4 * 4;
+    assert_eq!(payload.len(), 4 * px, "expected 4x4x4 u8 terrarium NPY");
+    let (r, g, b) = (payload[0], payload[px], payload[2 * px]);
+    // 334.36 m -> (334.36 + 32768) = 33102.36 -> R=129, G=78, B=92/93 (NOT 128, 129, 92!).
+    let decoded_m = (f64::from(r) * 256.0 + f64::from(g) + f64::from(b) / 256.0) - 32768.0;
+    assert!(
+        (decoded_m - 334.36).abs() < 0.05,
+        "expected ~334.36 m from post-composite terrarium (#3294), got {decoded_m:.2} m (RGB=[{r},{g},{b}])"
+    );
+
+    // Also verify PNG returns 200 with valid PNG signature.
+    let uri_png = format!(
+        "/mosaicjson/bbox/0,0,10,10/4x4.png?url={}&algorithm=terrarium&pixel_selection=mean",
+        percent_encode_param(&mosaic.url())
+    );
+    let (status_png, _, body_png) =
+        send_req(&engine, Method::GET, &uri_png, &[], Bytes::new()).await;
+    assert_eq!(status_png, StatusCode::OK);
+    assert_eq!(&body_png[..8], b"\x89PNG\r\n\x1a\n");
+}
