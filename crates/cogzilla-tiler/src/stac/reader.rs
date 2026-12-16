@@ -640,19 +640,25 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
         let Some(first) = assets.first() else {
             return Ok(None);
         };
+        let extend = |grid| {
+            if assets.len() == 1 {
+                return Ok(grid);
+            }
+            crate::polygon_stats::union_reference_grid(grid, combined.bounds_wgs84)
+        };
         // Irregular Zarr axes still have a sampling envelope in the asset CRS.
         #[cfg(feature = "zarr")]
         if let StacRasterAsset::Zarr(z) = first {
             let geo = &z.geo;
-            return Ok(Some(GeoBox::from_bbox(
+            return extend(Some(GeoBox::from_bbox(
                 geo.bounds,
                 geo.crs.model.clone(),
                 geo.width,
                 geo.height,
             )?));
         }
-        crate::polygon_stats::reference_grid(asset_dataset_info_with_ortho(
-            &self.ctx, first, ortho,
+        extend(crate::polygon_stats::reference_grid(
+            asset_dataset_info_with_ortho(&self.ctx, first, ortho)?,
         )?)
     }
 

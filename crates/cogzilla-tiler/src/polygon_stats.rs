@@ -47,6 +47,45 @@ pub(crate) fn reference_grid(info: crate::DatasetInfo) -> Result<Option<GeoBox>,
     )?))
 }
 
+/// Extend the first lattice before exactcover clamps the polygon to its extent.
+#[cfg(feature = "stac")]
+pub(crate) fn union_reference_grid(
+    first: Option<GeoBox>,
+    bounds: [f64; 4],
+) -> Result<Option<GeoBox>, TilerError> {
+    let Some(grid) = first else { return Ok(None) };
+    let invalid = || TilerError::BadRequest("union exceeds the reference pixel grid".into());
+    let inv = grid.affine.invert().ok_or_else(invalid)?;
+    // Project densified edges, then enclose all four corners even on rotated grids.
+    let [west, south, east, north] = crate::geo::reproject_wgs84_bounds(bounds, &grid.crs)?;
+    let (mut left, mut top) = (0_f64, 0_f64);
+    let (mut right, mut bottom) = (f64::from(grid.width), f64::from(grid.height));
+    for x in [west, east] {
+        for y in [south, north] {
+            let (col, row) = inv.forward(x, y);
+            if !col.is_finite() || !row.is_finite() {
+                return Err(invalid());
+            }
+            left = left.min(col.floor());
+            top = top.min(row.floor());
+            right = right.max(col.ceil());
+            bottom = bottom.max(row.ceil());
+        }
+    }
+    let (width, height) = (right - left, bottom - top);
+    if width > f64::from(u32::MAX) || height > f64::from(u32::MAX) {
+        return Err(invalid());
+    }
+    let mut affine = grid.affine;
+    (affine.c, affine.f) = affine.forward(left, top);
+    Ok(Some(GeoBox::new(
+        grid.crs,
+        affine,
+        width as u32,
+        height as u32,
+    )?))
+}
+
 fn polygon_window(grid: &GeoBox, pm: &PolygonMask) -> Result<Option<Window>, TilerError> {
     let desc = GridDesc {
         width: grid.width,
@@ -65,6 +104,7 @@ fn polygon_window(grid: &GeoBox, pm: &PolygonMask) -> Result<Option<Window>, Til
         return Ok(window);
     }
 
+    // Only polygon masks take this seam path. Lines and points use the original window.
     // exactcover includes copies within half a pixel of the seam before clipping.
     // Shift the grid instead, with wrapping disabled, to clip each copy separately.
     let mut union: Option<Window> = None;

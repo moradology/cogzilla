@@ -92,13 +92,13 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
         };
         let combined =
             crate::stac::reader::combine_asset_infos(infos, &[], None, EpochFootprintMode::Union);
-        // Mixed CRSs have union bounds but only the first scene's dimensions.
-        let reference = if combined.native_affine.is_some() && combined.crs.is_some() {
-            combined
-        } else {
-            first
-        };
-        crate::polygon_stats::reference_grid(reference)
+        if combined.native_affine.is_some() && combined.crs.is_some() {
+            return crate::polygon_stats::reference_grid(combined);
+        }
+        crate::polygon_stats::union_reference_grid(
+            crate::polygon_stats::reference_grid(first)?,
+            combined.bounds_wgs84,
+        )
     }
 
     #[cfg(feature = "polygon-stats")]

@@ -376,7 +376,7 @@ async fn polygon_stats_mosaic_clips_to_both_adjacent_scenes() {
 
 #[cfg(feature = "mosaic")]
 #[tokio::test]
-async fn polygon_stats_mixed_crs_keeps_first_native_grid() {
+async fn polygon_stats_mixed_crs_extends_first_lattice_across_union() {
     use cogzilla_catalog::{InMemoryCatalog, SceneEntry, wgs84_bbox_to_3857};
     let store = cogzilla_io::MemoryByteStore::new();
     let mut scenes = Vec::new();
@@ -389,7 +389,7 @@ async fn polygon_stats_mixed_crs_keeps_first_native_grid() {
             cogzilla_tiff::fixture::GeoTiffBuilder::new(2, 2)
                 .epsg(epsg)
                 .bounds(if epsg == 3857 { bbox_3857 } else { bounds })
-                .build_u8_planes(&[vec![1; 4]]),
+                .build_u8_planes(&[vec![if epsg == 3857 { 1 } else { 7 }; 4]]),
         );
         scenes.push(SceneEntry {
             uri,
@@ -426,13 +426,40 @@ async fn polygon_stats_mixed_crs_keeps_first_native_grid() {
         Arc::new(InMemoryCatalog::new(scenes)),
         crate::MosaicQuery::default(),
     );
+    for (west, count, sum, first_count) in [(10, 8., 32., 4.), (12, 4., 28., 0.)] {
+        let (mask, bbox) = PolygonMask::from_geojson(&serde_json::json!({
+            "type":"Polygon","coordinates":[[[west,10],[14,10],[14,12],[west,12],[west,10]]]
+        }))
+        .unwrap();
+        let opts = ReadOpts {
+            resample: cogzilla_kernel::ResampleMode::Nearest,
+            ..Default::default()
+        };
+        let stats_opts = StatsOptions::default();
+        let m = compute_dataset_polygon_stats(&mosaic, &mask, bbox, 0, &opts, &stats_opts)
+            .await
+            .unwrap();
+        let s = compute_dataset_polygon_stats(&stac, &mask, bbox, 0, &opts, &stats_opts)
+            .await
+            .unwrap();
+        assert_eq!(s["b1"]["count"].as_f64(), Some(first_count), "{s}");
+        assert_eq!(s["b1"]["sum"].as_f64(), Some(first_count), "{s}");
+        assert_eq!(s["b2"]["count"].as_f64(), Some(4.), "{s}");
+        assert_eq!(s["b2"]["sum"].as_f64(), Some(28.), "{s}");
+        assert_eq!(m["b1"]["count"].as_f64(), Some(count), "{m}");
+        assert_eq!(m["b1"]["sum"].as_f64(), Some(sum), "{m}");
+    }
     let bounds = [10., 10., 14., 12.];
     let ortho = crate::ortho::OrthoOptions::default();
     for grid in [
         mosaic.stats_reference_grid(bounds, &ortho).await.unwrap(),
         stac.stats_reference_grid(bounds, &ortho).await.unwrap(),
     ] {
-        assert_eq!(grid.as_ref(), Some(&expected));
+        let grid = grid.unwrap();
+        assert_eq!(grid.crs, expected.crs);
+        grid.window_of(&expected).unwrap();
+        assert!(grid.width >= 4);
+        assert!(grid.height >= 2);
     }
 }
 
@@ -453,4 +480,22 @@ fn polygon_grid_clips_seam_copies_before_capping() {
         let win = polygon_window(&global, &mask).unwrap().unwrap();
         assert_eq!((win.col0, win.width, win.height), (col0, width, 100));
     }
+}
+
+#[cfg(feature = "stac")]
+#[test]
+fn union_reference_grid_snaps_rotated_axes_and_rejects_invalid_extents() {
+    let mut first = GeoBox::from_bbox([0., -2., 2., 0.], CrsModel::WGS84, 2, 2).unwrap();
+    first.affine.b = 1.;
+    first.affine.d = 1.;
+    let extend = |bounds| union_reference_grid(Some(first.clone()), bounds);
+    let grid = extend([-1., -2., 4., 2.]).unwrap().unwrap();
+    // Both pixel axes span [-1.5, 3], requiring two cells before the old origin.
+    let mut expected = first.affine;
+    (expected.c, expected.f) = expected.forward(-2., -2.);
+    assert_eq!(grid.affine, expected);
+    assert_eq!((grid.width, grid.height), (5, 5));
+    assert!(extend([f64::NAN, -2., 4., 2.]).is_err());
+    let tiny = GeoBox::from_bbox([0., 0., 1., 1.], CrsModel::WGS84, 100_000_000, 1).unwrap();
+    assert!(union_reference_grid(Some(tiny), [0., 0., 90., 1.]).is_err());
 }
