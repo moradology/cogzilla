@@ -1,6 +1,14 @@
 use super::*;
 use cogzilla_zarr::store::{ExternalRead, ExternalResponse, RangeWithValidator};
 
+fn prefix_validator_key(uri: &str, revision: Option<&ZarrSourceRevision>) -> String {
+    let scope = revision.map(ZarrSourceRevision::cache_scope_key);
+    format!(
+        "{}#prefix_validator",
+        scoped_cache_key(uri, scope.as_deref())
+    )
+}
+
 fn external_response(
     bytes: Bytes,
     total_size: Option<u64>,
@@ -384,6 +392,95 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 })
             }
             Self::Virtual(vs) => vs.size(key),
+        }
+    }
+
+    fn get_shard_index_prefix<'a>(
+        &'a self,
+        key: &'a str,
+        index_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<cogzilla_zarr::store::ShardIndexPrefix>, ZarrError>> {
+        match self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local { fs, .. } => fs.get_shard_index_prefix(key, index_bytes),
+            Self::Virtual(vs) => vs.get_shard_index_prefix(key, index_bytes),
+            Self::ByteStore {
+                base_uri,
+                store,
+                caches,
+                revision,
+                cache_policy,
+                ..
+            } => Box::pin(async move {
+                let uri = join_uri(base_uri, key);
+                let epoch = caches.remote_chunks.clear_epoch();
+                let response = match store.get_range_validated(&uri, 0, index_bytes, None).await {
+                    Ok(rr) => {
+                        let validator = encode_remote_validator(
+                            rr.etag.as_deref(),
+                            rr.last_modified.as_deref(),
+                        );
+                        // A fresh index must never be checked against an earlier revision's
+                        // cached size, even if the origin omitted the Content-Range total.
+                        let size = match rr.total_size {
+                            Some(n) => Some(n),
+                            None => store
+                                .get_size(&uri)
+                                .await
+                                .or_else(|e| map_io_err(key.into(), e))?,
+                        };
+                        Ok(Some((rr.bytes.to_vec(), size, validator)))
+                    }
+                    // Native HTTP rejects an ignored Range whose body exceeds the requested
+                    // length. Retry as a capped whole-object GET, retaining its own validator.
+                    Err(e) if matches!(e.root(), IoError::RangeNotSupported { .. }) => {
+                        Ok(self.uncached().get_with_validator(key).await?.map(
+                            |(bytes, validator)| {
+                                let size = bytes.len() as u64;
+                                (bytes, Some(size), validator)
+                            },
+                        ))
+                    }
+                    Err(e) => map_io_err(key.into(), e),
+                }?;
+                // A different request can hit a decoded sibling without reading its index.
+                // Keep only the observed revision, never reuse a prefix across fresh reads.
+                if *cache_policy == AdapterCachePolicy::Full && caches.decoded_chunks.is_enabled() {
+                    let token = match &response {
+                        Some((_, _, Some(v))) => Bytes::copy_from_slice(v.as_bytes()),
+                        Some(_) => Bytes::from_static(b"unvalidated"),
+                        None => Bytes::from_static(b"missing"),
+                    };
+                    caches.remote_chunks.put_if_epoch(
+                        Arc::from(prefix_validator_key(&uri, revision.as_deref())),
+                        token,
+                        epoch,
+                    );
+                }
+                Ok(response)
+            }),
+        }
+    }
+
+    fn shard_prefix_matches(&self, key: &str, validator: Option<&str>) -> bool {
+        match self {
+            Self::ByteStore {
+                base_uri,
+                caches,
+                revision,
+                ..
+            } => {
+                let uri = join_uri(base_uri, key);
+                caches
+                    .remote_chunks
+                    .get(&prefix_validator_key(&uri, revision.as_deref()))
+                    .is_some_and(|token| {
+                        token.as_ref() == validator.unwrap_or("unvalidated").as_bytes()
+                    })
+            }
+            Self::Virtual(vs) => vs.shard_prefix_matches(key, validator),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local { .. } => true,
         }
     }
 

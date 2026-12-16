@@ -323,3 +323,28 @@ async fn zarr_store_get_byte_range_matches_get_range() {
     );
     assert_eq!(store.get_byte_range("missing", r).await.unwrap(), None);
 }
+
+#[tokio::test]
+async fn only_missing_remote_root_metadata_is_not_found_3262() {
+    use crate::ZarrHierarchy;
+
+    let mut store = MinimalStore::remote();
+    assert!(matches!(
+        ZarrHierarchy::open(&store).await,
+        Err(ZarrError::NotFound { .. })
+    ));
+    store.insert(".zmetadata", br#"{"metadata":{}}"#);
+    assert!(matches!(
+        ZarrHierarchy::open(&store).await,
+        Err(ZarrError::NotAZarrStore { .. })
+    ));
+    store.insert("zarr.json", b"{");
+    assert!(matches!(
+        ZarrHierarchy::open(&store).await,
+        Err(ZarrError::Json(_))
+    ));
+    assert!(matches!(
+        ZarrHierarchy::open(&MinimalStore::local()).await,
+        Err(ZarrError::NotAZarrStore { .. })
+    ));
+}

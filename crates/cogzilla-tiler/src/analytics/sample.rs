@@ -24,9 +24,9 @@ use crate::error::TilerError;
 #[cfg(feature = "mosaic")]
 use crate::error::asset_fetch_error;
 use crate::ortho::OrthoOptions;
-use crate::point_batch::{
-    CogPointSampleOptions, SampledPointMatrix, sample_cog_points_at_ifd_with_ortho,
-};
+#[cfg(feature = "stac")]
+use crate::point_batch::sample_cog_points_at_ifd_with_ortho;
+use crate::point_batch::{CogPointSampleOptions, SampledPointMatrix};
 #[cfg(feature = "zarr")]
 use crate::point_batch::{normalize_batch_coords, sample_zarr_points_bands};
 #[cfg(feature = "zarr")]

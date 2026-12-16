@@ -14,6 +14,8 @@ use crate::ZarrError;
 pub type SuffixWithSize = (Vec<u8>, u64);
 /// Byte range payload paired with an optional object revision validator.
 pub type RangeWithValidator = (Vec<u8>, Option<String>);
+/// Start index bytes (or the entire shard), object size when known, and revision validator.
+pub type ShardIndexPrefix = (Vec<u8>, Option<u64>, Option<String>);
 /// Suffix byte payload paired with total object size and an optional object revision validator.
 pub type SuffixWithSizeAndValidator = (Vec<u8>, u64, Option<String>);
 
@@ -398,6 +400,29 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
     /// Return the byte length of `key`, or `Ok(None)` if missing.
     fn size<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
         Box::pin(async move { Ok(self.get(key).await?.map(|b| b.len() as u64)) })
+    }
+
+    /// Fetch the leading index of a shard. Prefer the size and validator from the same
+    /// response as the bytes. Stores without range support may return the entire shard.
+    fn get_shard_index_prefix<'a>(
+        &'a self,
+        key: &'a str,
+        index_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<ShardIndexPrefix>, ZarrError>> {
+        Box::pin(async move {
+            let Some((bytes, validator)) =
+                self.get_range_with_validator(key, 0, index_bytes).await?
+            else {
+                return Ok(None);
+            };
+            Ok(Some((bytes, self.size(key).await?, validator)))
+        })
+    }
+
+    /// Whether a decoded inner chunk is consistent with the last observed start index.
+    /// Stores without a shared prefix revision cache only reconcile within each window.
+    fn shard_prefix_matches(&self, _key: &str, _validator: Option<&str>) -> bool {
+        true
     }
 
     /// Fetch the last `suffix_bytes` of `key` AND return `(bytes, total_size)` in a single
