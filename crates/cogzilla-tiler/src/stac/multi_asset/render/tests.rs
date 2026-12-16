@@ -443,6 +443,38 @@ async fn render_mixed_raster_all_cog_dem_and_exact_f64_fast_paths() {
 }
 
 #[tokio::test]
+async fn mixed_grid_terrain_preserves_selected_float64_cog() {
+    let bounds = [0., 0., 8., 8.];
+    let store = MemoryByteStore::new();
+    store.insert("mem://first.tif", make_const_cog_bytes(8, 8, bounds, &[0.]));
+    store.insert(
+        "mem://dem.tif",
+        make_f64_cog_bytes(4, 4, bounds, 372.85, None),
+    );
+    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+    let cogs = [
+        ctx.open_cog("mem://first.tif").await.unwrap(),
+        ctx.open_cog("mem://dem.tif").await.unwrap(),
+    ];
+    let terrain = RenderStyle::Terrain {
+        band_1based: 2,
+        algorithm: DemAlgorithm::TerrainRgb {
+            nodata_height: None,
+        },
+        math: None,
+    };
+    let ortho = OrthoOptions::default();
+    let req = base_req(bounds, wgs84_ref(), 8, 8, &terrain, &ortho);
+    let bytes = render_multi_asset_bbox_with_ortho(&ctx, &cogs, &[1, 1], &req)
+        .await
+        .unwrap();
+    let planes = le_bytes_to_f32_vec(&bytes, 3 * 64);
+    for (plane, expected) in planes.chunks_exact(64).zip([1., 149., 48.]) {
+        assert_eq!(plane, [expected; 64]);
+    }
+}
+
+#[tokio::test]
 async fn render_mixed_raster_native_preview_target_grid_and_single_asset() {
     let store = MemoryByteStore::new();
     store.insert(

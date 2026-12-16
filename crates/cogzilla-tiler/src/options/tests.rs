@@ -144,6 +144,27 @@ fn expression_presets_multi_expr_and_sar_rgb() {
     ));
 }
 
+#[test]
+fn hillshade_defaults_to_identity_unless_gray_is_requested() {
+    let gray = cogzilla_kernel::parse_catalog_name("gray").unwrap();
+    assert_eq!(gray.lut().rgb()[33], [32; 3]);
+    for name in ["hillshade", "multidirectional_hillshade"] {
+        for (colormap, expected) in [(None, ColormapName::Grayscale), (Some("gray".into()), gray)] {
+            let plan = RenderOptions {
+                algorithm: Some(name.into()),
+                colormap,
+                ..Default::default()
+            }
+            .into_render_plan(|| 1)
+            .unwrap();
+            let RenderStyle::Dem { colormap, .. } = plan.style else {
+                panic!("expected DEM style for {name}");
+            };
+            assert_eq!(colormap, expected);
+        }
+    }
+}
+
 #[cfg(feature = "expr-vm")]
 #[test]
 fn dem_and_expression_compose_instead_of_dropping_algorithm() {
@@ -173,10 +194,7 @@ fn dem_and_expression_compose_instead_of_dropping_algorithm() {
                 }
             );
             assert_eq!(rescale, (0.0, 255.0));
-            assert_eq!(
-                colormap,
-                cogzilla_kernel::parse_catalog_name("gray").unwrap()
-            );
+            assert_eq!(colormap, ColormapName::Grayscale);
             assert!(math.is_some(), "pre-DEM math expression must be preserved");
         }
         other => panic!("expected Dem with math, got {other:?}"),

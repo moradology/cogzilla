@@ -380,21 +380,47 @@ impl<'a> BboxSampler<'a> {
             .map(PlaneBuf::Shared)
     }
 
-    pub(super) fn for_each_nearest_or_sample(
+    pub(super) fn for_each_terrain_sample(
         &self,
         src: &BandSource<'_>,
-        mut f: impl FnMut(usize, f32),
+        algorithm: cogzilla_kernel::DemAlgorithm,
+        mut f: impl FnMut(usize, f64),
     ) {
+        if algorithm.is_terrain_rgb_encoding() && src.has_f64_samples() {
+            let mode = self.resample;
+            self.coord_map.for_each_uv(self.w, self.h, |i, u, v| {
+                let elevation = if self.direct_grid && mode.is_footprint() {
+                    cogzilla_kernel::render::sample_native_footprint(
+                        src, i, self.w, self.h, mode, false,
+                    )
+                } else if let Some(fp) = self.oblique
+                    && mode.is_footprint()
+                {
+                    fp.sample(src, u.into(), v.into(), mode)
+                } else {
+                    cogzilla_kernel::sample_f64_scaled(
+                        src,
+                        u.into(),
+                        v.into(),
+                        self.footprint_sx.into(),
+                        self.footprint_sy.into(),
+                        mode,
+                    )
+                };
+                f(i, elevation);
+            });
+            return;
+        }
         if self.resample == ResampleMode::Nearest
             && let Some(p) = self.plane_of(src)
         {
             for (i, &v) in p[..self.w * self.h].iter().enumerate() {
-                f(i, v);
+                f(i, v.into());
             }
             return;
         }
         self.coord_map.for_each_uv(self.w, self.h, |i, u, v| {
-            f(i, self.sample_at(i, src, u, v));
+            f(i, self.sample_at(i, src, u, v).into());
         });
     }
 
