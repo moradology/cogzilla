@@ -200,24 +200,9 @@ impl Paint {
             (Self::Lupton(params), 3) => {
                 let (red, rest) = selected.values.split_at(pixels);
                 let (green, blue) = rest.split_at(pixels);
-                red.iter()
-                    .zip(green)
-                    .zip(blue)
-                    .map(|((r, g), b)| {
-                        if !r.is_finite() && !g.is_finite() && !b.is_finite() {
-                            NOTHING
-                        } else {
-                            let value = |v: f32| if v.is_finite() { v } else { 0.0 };
-                            let [ru, gu, bu] = cogzilla_kernel::lupton_rgb_u8(
-                                value(*r),
-                                value(*g),
-                                value(*b),
-                                params,
-                            );
-                            [ru, gu, bu, 255]
-                        }
-                    })
-                    .collect()
+                let mut out = vec![0u8; pixels * 4];
+                crate::encode::paint_lupton_planes_rgba(&mut out, [red, green, blue], params, None);
+                return out;
             }
             _ => {
                 // One band: the request's colour map, or grey for the count of an RGB request.
@@ -319,23 +304,24 @@ pub fn masked_npy_planes(npy: &[u8], pixels: usize) -> Result<Vec<f32>, crate::T
 
 /// Encode a 1-band composited elevation [`Selected`] into 3-band `[R, G, B]` terrain planes
 /// (`terrarium` / `terrainrgb`), preserving `algorithm`'s configured `nodata_height` (#3294).
+#[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
 pub(crate) fn encode_selected_terrain_f32(
     selected: Selected,
     pixels: usize,
     algorithm: cogzilla_kernel::DemAlgorithm,
 ) -> Selected {
-    let missing = cogzilla_kernel::terrain_missing_planes(algorithm);
     let mut out = vec![f32::NAN; 3 * pixels];
+    let n = pixels.min(selected.values.len());
     let (r_plane, rest) = out.split_at_mut(pixels);
     let (g_plane, b_plane) = rest.split_at_mut(pixels);
-    let src = &selected.values[..pixels.min(selected.values.len())];
-    for (i, &v) in src.iter().enumerate() {
-        let alpha = if v.is_finite() { 255 } else { 0 };
-        let [rv, gv, bv] = cogzilla_kernel::terrain_sample_f32(algorithm, v, alpha, missing);
-        r_plane[i] = rv;
-        g_plane[i] = gv;
-        b_plane[i] = bv;
-    }
+    crate::encode::eval_terrain_planes_f32(
+        &selected.values[..n],
+        algorithm,
+        None,
+        &mut r_plane[..n],
+        &mut g_plane[..n],
+        &mut b_plane[..n],
+    );
     Selected {
         bands: 3,
         values: out,
@@ -356,7 +342,21 @@ pub fn paint_selected(
     if let RenderStyle::Terrain { algorithm, .. } = *bands
         && selected.bands == 1
     {
-        selected = encode_selected_terrain_f32(selected, pixels, algorithm);
+        let mut rgba = vec![0u8; pixels * 4];
+        let n = pixels.min(selected.values.len());
+        crate::encode::paint_terrain_plane_rgba(
+            &mut rgba[..n * 4],
+            &selected.values[..n],
+            None,
+            algorithm,
+            formula,
+        );
+        if n < pixels
+            && let Some(fill) = bands.terrain_nodata_fill()
+        {
+            crate::encode::fill_clear_pixels(&mut rgba[n * 4..], fill);
+        }
+        return rgba;
     }
     let three = selected.bands >= 3;
     let paint = match (Paint::of(bands), bands) {

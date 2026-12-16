@@ -928,8 +928,14 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
         && src.has_f64_samples()
     {
         let elevations = built.sample_plane_cpu_f64(&src, opts.resample);
-        let rgba = cogzilla_kernel::encode_terrain_plane_rgba(&elevations, alg);
-        let rgba = super::render_encode::apply_rgba_formula(rgba, spec);
+        let mut rgba = vec![0u8; elevations.len() * 4];
+        crate::encode::paint_terrain_plane_rgba(
+            &mut rgba,
+            &elevations,
+            None,
+            alg,
+            spec.color_formula.as_ref(),
+        );
         return Ok((
             super::render_encode::encode_rgba_for_format(
                 &rgba, out_w, out_h, dst_bounds, dst_epsg, opts, fmt,

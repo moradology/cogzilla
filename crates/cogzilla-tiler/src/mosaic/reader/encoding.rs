@@ -144,23 +144,14 @@ fn encode_mosaic_planes_inner(
             let mut r = vec![f32::NAN; n];
             let mut g = vec![f32::NAN; n];
             let mut b = vec![f32::NAN; n];
-            for i in 0..n {
-                if alpha_at(i) == 0 {
-                    continue;
-                }
-                let (rv, gv, bv) = (planes[0][i], planes[1][i], planes[2][i]);
-                if rv.is_finite() || gv.is_finite() || bv.is_finite() {
-                    let [ro, go, bo] = cogzilla_kernel::lupton_rgb_f32(
-                        if rv.is_finite() { rv } else { 0.0 },
-                        if gv.is_finite() { gv } else { 0.0 },
-                        if bv.is_finite() { bv } else { 0.0 },
-                        params,
-                    );
-                    r[i] = ro;
-                    g[i] = go;
-                    b[i] = bo;
-                }
-            }
+            crate::encode::eval_lupton_planes_f32(
+                [planes[0], planes[1], planes[2]],
+                params,
+                alpha_slice,
+                &mut r,
+                &mut g,
+                &mut b,
+            );
             Some(vec![r, g, b])
         }
         RenderStyle::Terrain { algorithm, .. }
@@ -170,17 +161,17 @@ fn encode_mosaic_planes_inner(
                     | crate::output::product::ValidatedProduct::Numeric(_)
             ) =>
         {
-            let missing = cogzilla_kernel::terrain_missing_planes(*algorithm);
-            let mut r = Vec::with_capacity(n);
-            let mut g = Vec::with_capacity(n);
-            let mut b = Vec::with_capacity(n);
-            for (i, &v) in planes[0].iter().enumerate() {
-                let [rv, gv, bv] =
-                    cogzilla_kernel::terrain_sample_f32(*algorithm, v, alpha_at(i), missing);
-                r.push(rv);
-                g.push(gv);
-                b.push(bv);
-            }
+            let mut r = vec![0.0f32; n];
+            let mut g = vec![0.0f32; n];
+            let mut b = vec![0.0f32; n];
+            crate::encode::eval_terrain_planes_f32(
+                planes[0],
+                *algorithm,
+                alpha_slice,
+                &mut r,
+                &mut g,
+                &mut b,
+            );
             Some(vec![r, g, b])
         }
         _ => None,
@@ -264,15 +255,7 @@ fn encode_mosaic_planes_inner(
                 plan.color_formula.as_ref(),
             )
             .with_palette_alpha(plan.return_mask);
-            for (i, dst) in rgba.chunks_exact_mut(4).enumerate() {
-                let a = alpha_at(i);
-                let v = plane[i];
-                if a != 0 && v.is_finite() {
-                    let mut px = colorizer.rgba(v);
-                    px[3] = ((u16::from(px[3]) * u16::from(a)) / 255) as u8;
-                    dst.copy_from_slice(&px);
-                }
-            }
+            crate::encode::paint_scalar_plane_rgba(&mut rgba, plane, alpha_slice, &colorizer);
         }
         RenderStyle::Rgb {
             rescale_min,
@@ -285,19 +268,14 @@ fn encode_mosaic_planes_inner(
             ..
         } if planes.len() >= 3 => {
             apply_rgba_color_formula = true;
-            let ramps = cogzilla_raster::RescaleSpec::rgb(*rescale_min, *rescale_max);
-            for (i, dst) in rgba.chunks_exact_mut(4).enumerate() {
-                let a = alpha_at(i);
-                if a != 0 {
-                    for c in 0..3 {
-                        let v = planes[c][i];
-                        if v.is_finite() {
-                            dst[c] = ramps[c].apply_u8(v);
-                        }
-                    }
-                    dst[3] = a;
-                }
-            }
+            crate::encode::paint_rgb_planes_rgba(
+                &mut rgba,
+                [planes[0], planes[1], planes[2]],
+                *rescale_min,
+                *rescale_max,
+                alpha_slice,
+                crate::encode::RgbValidity::MaskDriven,
+            );
         }
         RenderStyle::SarRgb {
             rescale_min,
@@ -305,39 +283,22 @@ fn encode_mosaic_planes_inner(
             ..
         } if raw_planes.len() >= 3 => {
             apply_rgba_color_formula = true;
-            let ramps = cogzilla_raster::RescaleSpec::rgb(*rescale_min, *rescale_max);
-            for i in 0..n {
-                let a = alpha_at(i);
-                if a == 0 {
-                    continue;
-                }
-                let (vv, vh, diff) = (raw_planes[0][i], raw_planes[1][i], raw_planes[2][i]);
-                if vv.is_finite() && vh.is_finite() {
-                    rgba[i * 4] = ramps[0].apply_u8(vv);
-                    rgba[i * 4 + 1] = ramps[1].apply_u8(vh);
-                    rgba[i * 4 + 2] = ramps[2].apply_u8(diff);
-                    rgba[i * 4 + 3] = a;
-                }
-            }
+            crate::encode::paint_sar_rgb_planes_rgba(
+                &mut rgba,
+                [raw_planes[0], raw_planes[1], raw_planes[2]],
+                *rescale_min,
+                *rescale_max,
+                alpha_slice,
+            );
         }
         RenderStyle::LuptonRgb { params, .. } if planes.len() >= 3 => {
             apply_rgba_color_formula = true;
-            for i in 0..n {
-                let a = alpha_at(i);
-                if a == 0 {
-                    continue;
-                }
-                let (r, g, b) = (planes[0][i], planes[1][i], planes[2][i]);
-                if r.is_finite() || g.is_finite() || b.is_finite() {
-                    let [ru, gu, bu] = cogzilla_kernel::lupton_rgb_u8(
-                        if r.is_finite() { r } else { 0.0 },
-                        if g.is_finite() { g } else { 0.0 },
-                        if b.is_finite() { b } else { 0.0 },
-                        params,
-                    );
-                    rgba[i * 4..i * 4 + 4].copy_from_slice(&[ru, gu, bu, a]);
-                }
-            }
+            crate::encode::paint_lupton_planes_rgba(
+                &mut rgba,
+                [planes[0], planes[1], planes[2]],
+                params,
+                alpha_slice,
+            );
         }
         RenderStyle::Terrain { algorithm, .. } => {
             apply_rgba_color_formula = true;
@@ -365,11 +326,9 @@ fn encode_mosaic_planes_inner(
         }
     }
 
-    if apply_rgba_color_formula && let Some(cf) = plan.color_formula.as_ref() {
-        cf.apply_rgba(
-            rgba.as_chunks_mut::<4>().0,
-            cogzilla_kernel::color_formula::Transparent::Skip,
-        );
+    if apply_rgba_color_formula {
+        // Terrain nodata fill is applied after `color_formula` by `encode_mosaic_rgba_format`.
+        crate::encode::apply_post_rgba_color_formula(&mut rgba, plan.color_formula.as_ref(), None);
     }
 
     let (bytes, content_type) =

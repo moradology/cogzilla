@@ -150,11 +150,10 @@ pub(super) fn encode_f32_slab<S: CogBlockStore>(
             ..
         } => {
             let p = ev.terrain_plane(*band_1based);
-            let missing = cogzilla_kernel::terrain_missing_planes(*algorithm);
             let mut slab = AlignedF32Slab::new_uninit(3 * npix);
-            write_rgb_f32_iter(slab.as_mut_slice(), npix, |i| {
-                cogzilla_kernel::terrain_sample_f32(*algorithm, p[i], 255, missing)
-            });
+            let (r_dst, rest) = slab.as_mut_slice().split_at_mut(npix);
+            let (g_dst, b_dst) = rest.split_at_mut(npix);
+            crate::encode::eval_terrain_planes_f32(p, *algorithm, None, r_dst, g_dst, b_dst);
             Ok((slab, 3))
         }
         RenderStyle::Rgb {
@@ -226,19 +225,9 @@ pub(super) fn encode_f32_slab<S: CogBlockStore>(
                 return Ok((crate::cog_reader::raw_f32_bytes_to_slab(&raw, 3, npix)?, 3));
             }
             let mut slab = AlignedF32Slab::new_uninit(3 * npix);
-            write_rgb_f32_iter(slab.as_mut_slice(), npix, |i| {
-                let (r, g, b) = (p0[i], p1[i], p2[i]);
-                if !r.is_finite() && !g.is_finite() && !b.is_finite() {
-                    [f32::NAN; 3]
-                } else {
-                    cogzilla_kernel::lupton_rgb_f32(
-                        if r.is_finite() { r } else { 0.0 },
-                        if g.is_finite() { g } else { 0.0 },
-                        if b.is_finite() { b } else { 0.0 },
-                        params,
-                    )
-                }
-            });
+            let (r_dst, rest) = slab.as_mut_slice().split_at_mut(npix);
+            let (g_dst, b_dst) = rest.split_at_mut(npix);
+            crate::encode::eval_lupton_planes_f32([p0, p1, p2], params, None, r_dst, g_dst, b_dst);
             Ok((slab, 3))
         }
         RenderStyle::SarRgb { bands_1based, .. } => {
@@ -319,22 +308,12 @@ fn paint_rgb_planes(
     npix: usize,
     require_all_valid: bool,
 ) {
-    let ramps = cogzilla_raster::RescaleSpec::rgb(rmin, rmax);
-    for i in 0..npix {
-        let ch = [planes[0][i], planes[1][i], planes[2][i]];
-        let valid = if require_all_valid {
-            ch.iter().all(|v| v.is_finite())
-        } else {
-            !(ch[0].is_nan() && ch[1].is_nan() && ch[2].is_nan())
-        };
-        if valid {
-            for c in 0..3 {
-                let v = if ch[c].is_nan() { 0.0 } else { ch[c] };
-                rgba[i * 4 + c] = ramps[c].apply_u8(v);
-            }
-            rgba[i * 4 + 3] = 255;
-        }
-    }
+    let validity = if require_all_valid {
+        crate::encode::RgbValidity::AllFinite
+    } else {
+        crate::encode::RgbValidity::AnyNonNan
+    };
+    crate::encode::paint_rgb_planes_rgba(&mut rgba[..npix * 4], planes, rmin, rmax, None, validity);
 }
 
 pub(super) struct VisualEncodeParams<'a> {
@@ -437,20 +416,14 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
             algorithm,
             ..
         } => {
-            // Defer nodata_height fill until after `color_formula` so formulas cannot corrupt
-            // packed nodata elevations.
-            let missing = if color_formula.is_some() {
-                [0; 4]
-            } else {
-                cogzilla_kernel::terrain_missing_rgba(*algorithm)
-            };
-            cogzilla_kernel::write_terrain_plane_rgba(
+            crate::encode::paint_terrain_plane_rgba(
                 &mut rgba,
                 ev.terrain_plane(*band_1based),
                 None,
                 *algorithm,
-                missing,
+                color_formula,
             );
+            formula_applied = true;
         }
         RenderStyle::Spectral {
             bands_1based,
@@ -507,18 +480,7 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                 ctx.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
                 return Ok(bytes);
             }
-            for i in 0..npix {
-                let (r, g, b) = (p0[i], p1[i], p2[i]);
-                if r.is_finite() || g.is_finite() || b.is_finite() {
-                    let [ru, gu, bu] = cogzilla_kernel::lupton_rgb_u8(
-                        if r.is_finite() { r } else { 0.0 },
-                        if g.is_finite() { g } else { 0.0 },
-                        if b.is_finite() { b } else { 0.0 },
-                        params,
-                    );
-                    rgba[i * 4..i * 4 + 4].copy_from_slice(&[ru, gu, bu, 255]);
-                }
-            }
+            crate::encode::paint_lupton_planes_rgba(&mut rgba, [p0, p1, p2], params, None);
         }
         RenderStyle::SarRgb {
             bands_1based,
@@ -526,17 +488,14 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
             rescale_max,
         } => {
             let (p0, p1) = (ev.get_plane(bands_1based[0]), ev.get_plane(bands_1based[1]));
-            let ramps = cogzilla_raster::RescaleSpec::rgb(*rescale_min, *rescale_max);
-            for i in 0..npix {
-                let vv = cogzilla_kernel::fast_db_from_power(p0[i]);
-                let vh = cogzilla_kernel::fast_db_from_power(p1[i]);
-                if !vv.is_nan() && !vh.is_nan() {
-                    rgba[i * 4] = ramps[0].apply_u8(vv);
-                    rgba[i * 4 + 1] = ramps[1].apply_u8(vh);
-                    rgba[i * 4 + 2] = ramps[2].apply_u8(vv - vh);
-                    rgba[i * 4 + 3] = 255;
-                }
-            }
+            crate::encode::paint_sar_power_planes_rgba(
+                &mut rgba,
+                p0,
+                p1,
+                *rescale_min,
+                *rescale_max,
+                None,
+            );
         }
         RenderStyle::ExprVm {
             prog,
@@ -653,14 +612,12 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
             unreachable!("handled by render_pansharpen_strips / vector pipeline")
         }
     }
-    if !formula_applied && let Some(cf) = color_formula {
-        cf.apply_rgba(
-            rgba.as_chunks_mut::<4>().0,
-            cogzilla_kernel::color_formula::Transparent::Skip,
+    if !formula_applied {
+        crate::encode::apply_post_rgba_color_formula(
+            &mut rgba,
+            color_formula,
+            bands.terrain_nodata_fill(),
         );
-        if let Some(fill) = bands.terrain_nodata_fill() {
-            crate::encode::fill_clear_pixels(&mut rgba, fill);
-        }
     }
     Ok(encode_rgba_output(w, h, &rgba, format, return_mask))
 }
