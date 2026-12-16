@@ -17,9 +17,14 @@ fn maybe_upgrade_multiband_default_covers_all_branches() {
         ..Default::default()
     };
 
-    // 1. Npy and RawF32 upgrade 2-band and 4..=15-band defaults even when styled flags are set.
+    // 1. Npy/NpyF64 and RawF32/RawF64 upgrade 2-band and 4..=15-band defaults even when styled flags are set.
     for default_bands in [2u16, 4, 15] {
-        for fmt in [OutputFormat::Npy, OutputFormat::RawF32] {
+        for fmt in [
+            OutputFormat::Npy,
+            OutputFormat::NpyF64,
+            OutputFormat::RawF32,
+            OutputFormat::RawF64,
+        ] {
             let hints = MultibandDefaultHints {
                 has_rescale: true,
                 colormap_explicit: true,
@@ -164,16 +169,13 @@ fn keep_algorithm_bands_covers_all_branches() {
             algorithm: Some(alg),
             ..base
         };
-        let got = keep_algorithm_bands(
-            single_band(),
-            OutputFormat::Npy,
-            "application/x-npy",
-            &hints,
-        );
-        assert!(matches!(
-            got,
-            RenderStyle::MultiBand { ref bands_1based } if bands_1based == &[1, 2, 3, 4]
-        ));
+        for fmt in [OutputFormat::Npy, OutputFormat::NpyF64] {
+            let got = keep_algorithm_bands(single_band(), fmt, "application/x-npy", &hints);
+            assert!(matches!(
+                got,
+                RenderStyle::MultiBand { ref bands_1based } if bands_1based == &[1, 2, 3, 4]
+            ));
+        }
         let got_tif = keep_algorithm_bands(
             single_band(),
             OutputFormat::Png,
