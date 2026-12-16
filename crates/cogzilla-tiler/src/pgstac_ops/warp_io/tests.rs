@@ -1284,7 +1284,7 @@ async fn resampled_planes_and_f64_unscale_nodata_mask_empty_bands_oob_and_errors
     )
     .await
     .unwrap_err();
-    assert!(matches!(oob64, TilerError::NotFound(_)));
+    assert!(matches!(oob64, TilerError::OutOfBounds(_)));
 
     // 6. Invalid band index propagates error.
     let bad_band = resampled_planes(

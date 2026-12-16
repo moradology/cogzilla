@@ -65,7 +65,12 @@ pub(crate) fn transform_wide(
     nd: Option<cogzilla_raster::ScalarValue>,
     scale: Option<(f64, f64)>,
 ) -> f32 {
-    apply_float_transform(v, nd.map(cogzilla_raster::ScalarValue::as_f64), scale, false) as f32
+    apply_float_transform(
+        v,
+        nd.map(cogzilla_raster::ScalarValue::as_f64),
+        scale,
+        false,
+    ) as f32
 }
 
 #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -559,7 +564,8 @@ impl<'a> BandSource<'a> {
 
     #[inline(always)]
     pub fn nodata_override(&self) -> Option<f64> {
-        self.nodata_override.map(cogzilla_raster::ScalarValue::as_f64)
+        self.nodata_override
+            .map(cogzilla_raster::ScalarValue::as_f64)
     }
 
     #[inline(always)]
@@ -2182,6 +2188,41 @@ pub fn copy_band_data_rect_to_f32_with_f64_scale(
     scale_offset: Option<(f64, f64)>,
     reject_non_finite: bool,
 ) {
+    copy_band_data_rect_to_f32_with_f64_scale_scalar(
+        data,
+        src_stride,
+        lx0,
+        ly0,
+        copy_w,
+        copy_h,
+        dst,
+        dst_stride,
+        dst_x0,
+        dst_y0,
+        nodata_override.map(cogzilla_raster::ScalarValue::F64),
+        scale_offset,
+        reject_non_finite,
+    );
+}
+
+/// Like [`copy_band_data_rect_to_f32_with_f64_scale`], accepting an exact [`cogzilla_raster::ScalarValue`]
+/// nodata override without rounding 64-bit integers above `2^53` (#3321).
+#[allow(clippy::too_many_arguments)]
+pub fn copy_band_data_rect_to_f32_with_f64_scale_scalar(
+    data: &cogzilla_codec::BandData,
+    src_stride: usize,
+    lx0: usize,
+    ly0: usize,
+    copy_w: usize,
+    copy_h: usize,
+    dst: &mut [f32],
+    dst_stride: usize,
+    dst_x0: usize,
+    dst_y0: usize,
+    nodata_override: Option<cogzilla_raster::ScalarValue>,
+    scale_offset: Option<(f64, f64)>,
+    reject_non_finite: bool,
+) {
     let g = RectCopyGeom {
         src_stride,
         lx0,
@@ -2196,7 +2237,7 @@ pub fn copy_band_data_rect_to_f32_with_f64_scale(
         data,
         g,
         dst,
-        nodata_override.map(cogzilla_raster::ScalarValue::F64),
+        nodata_override,
         scale_offset,
         reject_non_finite,
     );

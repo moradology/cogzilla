@@ -441,14 +441,8 @@ pub fn fill_cell<F, G>(
                 let yq3 = y0 + (3 * h) / 4;
                 let q1 = project_px(xq1, yq1);
                 let q3 = project_px(xq3, yq3);
-                let eq1 = interp(
-                    (xq1 - x0) as f32 / w as f32,
-                    (yq1 - y0) as f32 / h as f32,
-                );
-                let eq3 = interp(
-                    (xq3 - x0) as f32 / w as f32,
-                    (yq3 - y0) as f32 / h as f32,
-                );
+                let eq1 = interp((xq1 - x0) as f32 / w as f32, (yq1 - y0) as f32 / h as f32);
+                let eq3 = interp((xq3 - x0) as f32 / w as f32, (yq3 - y0) as f32 / h as f32);
                 q1.0.is_finite()
                     && q1.1.is_finite()
                     && q3.0.is_finite()
@@ -474,83 +468,81 @@ pub fn fill_cell<F, G>(
             };
 
             if jump_ok && err <= 0.05 && sub_ok {
-                    let inv_w = 1.0f32 / (w as f32);
-                    let inv_h = 1.0f32 / (h as f32);
-                    // By convexity of bilinear interpolation, if all 4 corners lie inside
-                    // `[-1, fw] x [-1, fh]`, every interior pixel does too: update bounds ONCE
-                    // in O(1) and run a branchless auto-vectorizable inner fill loop.
-                    let c_min_u = c00.0.min(c10.0).min(c01.0).min(c11.0);
-                    let c_max_u = c00.0.max(c10.0).max(c01.0).max(c11.0);
-                    let c_min_v = c00.1.min(c10.1).min(c01.1).min(c11.1);
-                    let c_max_v = c00.1.max(c10.1).max(c01.1).max(c11.1);
-                    let all_in_src = c_min_u >= left - 1.0
-                        && c_max_u <= fw
-                        && c_min_v >= top - 1.0
-                        && c_max_v <= fh;
+                let inv_w = 1.0f32 / (w as f32);
+                let inv_h = 1.0f32 / (h as f32);
+                // By convexity of bilinear interpolation, if all 4 corners lie inside
+                // `[-1, fw] x [-1, fh]`, every interior pixel does too: update bounds ONCE
+                // in O(1) and run a branchless auto-vectorizable inner fill loop.
+                let c_min_u = c00.0.min(c10.0).min(c01.0).min(c11.0);
+                let c_max_u = c00.0.max(c10.0).max(c01.0).max(c11.0);
+                let c_min_v = c00.1.min(c10.1).min(c01.1).min(c11.1);
+                let c_max_v = c00.1.max(c10.1).max(c01.1).max(c11.1);
+                let all_in_src =
+                    c_min_u >= left - 1.0 && c_max_u <= fw && c_min_v >= top - 1.0 && c_max_v <= fh;
 
-                    if all_in_src {
-                        bounds.min_u = bounds.min_u.min(c_min_u);
-                        bounds.max_u = bounds.max_u.max(c_max_u);
-                        bounds.min_v = bounds.min_v.min(c_min_v);
-                        bounds.max_v = bounds.max_v.max(c_max_v);
-                        if x0 < interior_x1
-                            && x1 >= interior_x0
-                            && y0 < interior_y1
-                            && y1 >= interior_y0
+                if all_in_src {
+                    bounds.min_u = bounds.min_u.min(c_min_u);
+                    bounds.max_u = bounds.max_u.max(c_max_u);
+                    bounds.min_v = bounds.min_v.min(c_min_v);
+                    bounds.max_v = bounds.max_v.max(c_max_v);
+                    if x0 < interior_x1
+                        && x1 >= interior_x0
+                        && y0 < interior_y1
+                        && y1 >= interior_y0
+                    {
+                        bounds.any_in = true;
+                    }
+                    for py in y0..=y1 {
+                        let fy = (py - y0) as f32 * inv_h;
+                        let lu = c00.0 + (c01.0 - c00.0) * fy;
+                        let ru = c10.0 + (c11.0 - c10.0) * fy;
+                        let lv = c00.1 + (c01.1 - c00.1) * fy;
+                        let rv = c10.1 + (c11.1 - c10.1) * fy;
+                        let du = (ru - lu) * inv_w;
+                        let dv = (rv - lv) * inv_w;
+                        let row_off = py * cfg.grid_w;
+                        let u_row = &mut u[row_off + x0..=row_off + x1];
+                        let v_row = &mut v[row_off + x0..=row_off + x1];
+                        for (dx, (u_slot, v_slot)) in
+                            u_row.iter_mut().zip(v_row.iter_mut()).enumerate()
                         {
-                            bounds.any_in = true;
-                        }
-                        for py in y0..=y1 {
-                            let fy = (py - y0) as f32 * inv_h;
-                            let lu = c00.0 + (c01.0 - c00.0) * fy;
-                            let ru = c10.0 + (c11.0 - c10.0) * fy;
-                            let lv = c00.1 + (c01.1 - c00.1) * fy;
-                            let rv = c10.1 + (c11.1 - c10.1) * fy;
-                            let du = (ru - lu) * inv_w;
-                            let dv = (rv - lv) * inv_w;
-                            let row_off = py * cfg.grid_w;
-                            let u_row = &mut u[row_off + x0..=row_off + x1];
-                            let v_row = &mut v[row_off + x0..=row_off + x1];
-                            for (dx, (u_slot, v_slot)) in
-                                u_row.iter_mut().zip(v_row.iter_mut()).enumerate()
-                            {
-                                let dxf = dx as f32;
-                                *u_slot = lu + du * dxf;
-                                *v_slot = lv + dv * dxf;
-                            }
-                        }
-                    } else {
-                        for py in y0..=y1 {
-                            let fy = (py - y0) as f32 * inv_h;
-                            let lu = c00.0 + (c01.0 - c00.0) * fy;
-                            let ru = c10.0 + (c11.0 - c10.0) * fy;
-                            let lv = c00.1 + (c01.1 - c00.1) * fy;
-                            let rv = c10.1 + (c11.1 - c10.1) * fy;
-                            let du = (ru - lu) * inv_w;
-                            let dv = (rv - lv) * inv_w;
-                            let row_off = py * cfg.grid_w;
-                            let row_in_interior = py >= interior_y0 && py < interior_y1;
-                            let u_row = &mut u[row_off + x0..=row_off + x1];
-                            let v_row = &mut v[row_off + x0..=row_off + x1];
-                            for (dx, (u_slot, v_slot)) in
-                                u_row.iter_mut().zip(v_row.iter_mut()).enumerate()
-                            {
-                                let dxf = dx as f32;
-                                let uu = lu + du * dxf;
-                                let vv = lv + dv * dxf;
-                                *u_slot = uu;
-                                *v_slot = vv;
-                                let px = x0 + dx;
-                                bounds.record(
-                                    uu,
-                                    vv,
-                                    limits,
-                                    row_in_interior && px >= interior_x0 && px < interior_x1,
-                                );
-                            }
+                            let dxf = dx as f32;
+                            *u_slot = lu + du * dxf;
+                            *v_slot = lv + dv * dxf;
                         }
                     }
-                    return;
+                } else {
+                    for py in y0..=y1 {
+                        let fy = (py - y0) as f32 * inv_h;
+                        let lu = c00.0 + (c01.0 - c00.0) * fy;
+                        let ru = c10.0 + (c11.0 - c10.0) * fy;
+                        let lv = c00.1 + (c01.1 - c00.1) * fy;
+                        let rv = c10.1 + (c11.1 - c10.1) * fy;
+                        let du = (ru - lu) * inv_w;
+                        let dv = (rv - lv) * inv_w;
+                        let row_off = py * cfg.grid_w;
+                        let row_in_interior = py >= interior_y0 && py < interior_y1;
+                        let u_row = &mut u[row_off + x0..=row_off + x1];
+                        let v_row = &mut v[row_off + x0..=row_off + x1];
+                        for (dx, (u_slot, v_slot)) in
+                            u_row.iter_mut().zip(v_row.iter_mut()).enumerate()
+                        {
+                            let dxf = dx as f32;
+                            let uu = lu + du * dxf;
+                            let vv = lv + dv * dxf;
+                            *u_slot = uu;
+                            *v_slot = vv;
+                            let px = x0 + dx;
+                            bounds.record(
+                                uu,
+                                vv,
+                                limits,
+                                row_in_interior && px >= interior_x0 && px < interior_x1,
+                            );
+                        }
+                    }
+                }
+                return;
             }
         }
     }

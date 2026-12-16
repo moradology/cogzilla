@@ -901,7 +901,7 @@ async fn bbox_partial_and_total_miss_issue_3155() {
     let req = BboxRenderRequest::new([2., 0., 3., 1.], 8, 8, &style, OutputFormat::RawF32);
     assert!(matches!(
         crate::bbox::render_bbox_with_request(&ctx, &cogs, &req).await,
-        Err(TilerError::NotFound(_))
+        Err(TilerError::OutOfBounds(_))
     ));
 }
 

@@ -1,8 +1,8 @@
 use super::*;
-use cogzilla_proj::LonDomain;
 use crate::ortho::OrthoOptions;
 use cogzilla_io::MemoryByteStore;
 use cogzilla_proj::CrsModel;
+use cogzilla_proj::LonDomain;
 use cogzilla_raster::SampleType;
 use cogzilla_tiff::fixture::{GeoTiffBuilder, RawTiffBuilder};
 use cogzilla_tiff::geotiff::{
@@ -491,7 +491,7 @@ async fn resampling_modes_native_preview_bounds_errors_and_polygon_mask() {
     };
     assert!(matches!(
         render_exact_f64_array_with_ortho(&ctx, &cog, &outside_req).await,
-        Err(TilerError::NotFound(_))
+        Err(TilerError::OutOfBounds(_))
     ));
     let allow_empty_req = ExactF64RenderRequest {
         allow_empty: true,

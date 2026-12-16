@@ -56,6 +56,75 @@ pub fn encode_raw_f32_or_npy(
     }
 }
 
+/// Canonical planar `f32` GeoTIFF encoder with optional trailing alpha band for post-composite
+/// multi-band planes (#3317).
+#[cfg(all(feature = "mosaic", not(target_arch = "wasm32")))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_f32_planes_to_geotiff(
+    planes: &[&[f32]],
+    width: usize,
+    height: usize,
+    affine: [f64; 6],
+    bbox: [f64; 4],
+    epsg: u16,
+    nodata: Option<&str>,
+    return_mask: bool,
+    alpha_at: impl Fn(usize) -> u8,
+    gt_opts: cogzilla_tiff::geotiff::GeoTiffWriteOptions,
+) -> Result<Bytes, crate::error::TilerError> {
+    let n = width.saturating_mul(height);
+    let data_bands = u16::try_from(planes.len()).map_err(|_| {
+        crate::error::TilerError::BadRequest(format!(
+            "too many bands for GeoTIFF: {}",
+            planes.len()
+        ))
+    })?;
+    let total_bands = data_bands
+        .checked_add(u16::from(return_mask))
+        .ok_or_else(|| {
+            crate::error::TilerError::BadRequest(format!(
+                "too many bands for GeoTIFF: {}",
+                planes.len()
+            ))
+        })?;
+    let extra: Vec<u16> = (1..total_bands)
+        .map(|b| {
+            if return_mask && b + 1 == total_bands {
+                2
+            } else {
+                0
+            }
+        })
+        .collect();
+    let spec = cogzilla_tiff::geotiff::GeoTiffSpec {
+        width: width as u32,
+        height: height as u32,
+        bands: total_bands,
+        sample: cogzilla_tiff::geotiff::GeoTiffSample::F32,
+        sample_format_tag: true,
+        layout: cogzilla_tiff::geotiff::GeoTiffLayout::Planar,
+        photometric: cogzilla_tiff::geotiff::GeoTiffPhotometric::MinIsBlack,
+        extra_samples: &extra,
+        nodata,
+        bbox,
+        epsg,
+    };
+    cogzilla_tiff::geotiff::try_write_geotiff_affine_with_options(&spec, affine, gt_opts, |out| {
+        for p in planes {
+            for &v in p.iter().take(n) {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        if return_mask {
+            for i in 0..n {
+                let m: f32 = if alpha_at(i) != 0 { 255.0 } else { 0.0 };
+                out.extend_from_slice(&m.to_le_bytes());
+            }
+        }
+    })
+    .map_err(|e| crate::error::TilerError::BadRequest(e.to_string()))
+}
+
 /// Canonical numeric array encoder for CHW `f32` band planes (`RawF32`, `RawF64`, `Npy`, `NpyF64`)
 /// shared across post-composite encoding stacks (#3317).
 #[cfg(feature = "mosaic")]
@@ -73,7 +142,14 @@ pub(crate) fn encode_numeric_f32_planes(
             for p in planes {
                 vals.extend_from_slice(p);
             }
-            encode_raw_f32_or_npy(&vals, planes.len(), width as u32, height as u32, true, return_mask)
+            encode_raw_f32_or_npy(
+                &vals,
+                planes.len(),
+                width as u32,
+                height as u32,
+                true,
+                return_mask,
+            )
         }
         OutputFormat::NpyF64 => {
             let mut vals = Vec::with_capacity(planes.len().saturating_mul(n));

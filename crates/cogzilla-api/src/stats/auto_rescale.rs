@@ -66,7 +66,7 @@ pub(crate) struct ZarrRescaleRequest<'a> {
     pub(crate) expression: Option<&'a str>,
     pub(crate) spec: &'a cogzilla_tiler::zarr::ZarrRenderSpec,
     pub(crate) unscale: bool,
-    pub(crate) nodata: Option<f64>,
+    pub(crate) nodata: Option<cogzilla_tiler::ScalarValue>,
     pub(crate) complex_mode: Option<cogzilla_tiler::ComplexMode>,
     pub(crate) revision: &'a cogzilla_tiler::zarr::ZarrSourceRevision,
 }
@@ -83,7 +83,7 @@ pub(crate) async fn resolve_zarr_rescale(
         return Ok(None);
     };
     let rev_key = req.revision.cache_scope_key();
-    let (lo, hi, etag) = cogzilla_tiler::auto_rescale::resolve_zarr_rescale(
+    let (lo, hi, etag) = cogzilla_tiler::auto_rescale::resolve_zarr_rescale_scalar(
         &engine.auto_rescale_cache,
         store,
         hierarchy,

@@ -873,7 +873,8 @@ impl CogIndex {
         if let Some(v) = self.nodata_f64 {
             return Some(cogzilla_raster::ScalarValue::F64(v));
         }
-        self.nodata.map(|v| cogzilla_raster::ScalarValue::F64(f64::from(v)))
+        self.nodata
+            .map(|v| cogzilla_raster::ScalarValue::F64(f64::from(v)))
     }
 
     /// Resolve the `GDAL_NODATA` sentinel as an exact typed [`SampleValue`] for `sample_type`,

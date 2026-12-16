@@ -239,11 +239,11 @@ async fn cog_reader_vs_http_info_point_statistics_f32_with_nodata() {
     assert_eq!(r_override.values, vec![None]);
     assert_eq!(h_override["values"], json!([null]));
 
-    // 2d. point parity (out of bounds -> NotFound / 404)
+    // 2d. point parity (out of bounds -> OutOfBounds / 404)
     let r_oob = reader.point(80.0, 60.0, &PointOpts::default()).await;
     assert!(
-        matches!(r_oob, Err(TilerError::NotFound(_))),
-        "expected TilerError::NotFound for OOB point, got {r_oob:?}"
+        matches!(r_oob, Err(TilerError::OutOfBounds(_))),
+        "expected TilerError::OutOfBounds for OOB point, got {r_oob:?}"
     );
     let h_oob = get(&engine, &format!("/cog/point/80.0,60.0?url={url}")).await;
     assert_eq!(h_oob.status, StatusCode::NOT_FOUND);

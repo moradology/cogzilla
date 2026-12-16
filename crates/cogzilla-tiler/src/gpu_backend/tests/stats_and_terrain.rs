@@ -341,7 +341,7 @@ fn slab_key_folds_overrides_and_supports_large_grids() {
         ..z0.clone()
     };
     let z3 = ZarrGpuSourceKey {
-        nodata_override: Some(-7.0),
+        nodata_override: Some(cogzilla_raster::ScalarValue::F64(-7.0)),
         ..z0.clone()
     };
     let kz0 = GpuBackend::zarr_slab_key(&z0, 0, &base).unwrap();

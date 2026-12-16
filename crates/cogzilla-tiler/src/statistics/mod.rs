@@ -50,7 +50,7 @@ pub(crate) async fn expression_grid_mask<
     }
     let raw = match render(RenderStyle::MultiBand { bands_1based }).await {
         Ok(raw) => raw,
-        Err(TilerError::NotFound(_)) => return Ok(Some(vec![false; pixels])),
+        Err(e) if e.is_outside_coverage() => return Ok(Some(vec![false; pixels])),
         Err(e) => return Err(e),
     };
     if raw.len() / 4 / pixels < count {
@@ -435,7 +435,7 @@ async fn compute_on_grid<S: CogBlockStore>(
                 };
                 let raw = match render_expr(&bands).await {
                     Ok(b) => b,
-                    Err(TilerError::NotFound(_)) => Bytes::new(),
+                    Err(e) if e.is_outside_coverage() => Bytes::new(),
                     Err(e) => return Err(e),
                 };
                 let mut pixels = crate::bbox::mixed_grid::le_bytes_to_f32_vec(&raw, n_px);
@@ -480,7 +480,7 @@ async fn compute_on_grid<S: CogBlockStore>(
                 .await
                 {
                     Ok(b) => b,
-                    Err(TilerError::NotFound(_)) => Bytes::new(),
+                    Err(e) if e.is_outside_coverage() => Bytes::new(),
                     Err(e) => return Err(e),
                 };
                 for (ci, &b1) in chunk.iter().enumerate() {

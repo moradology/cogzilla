@@ -573,10 +573,7 @@ impl CogIndex {
         target_rx: f64,
         target_ry: f64,
     ) -> usize {
-        if !target_rx.is_finite()
-            || !target_ry.is_finite()
-            || target_rx <= 0.0
-            || target_ry <= 0.0
+        if !target_rx.is_finite() || !target_ry.is_finite() || target_rx <= 0.0 || target_ry <= 0.0
         {
             return self.ifds.len().saturating_sub(1);
         }
@@ -601,10 +598,7 @@ impl CogIndex {
     /// Select the best overview IFD for a target pixel resolution `(target_rx, target_ry)` in source CRS.
     /// General map requests allow up to 5% oversampling per non-degenerate axis (#3285).
     pub fn select_ifd(&self, target_rx: f64, target_ry: f64) -> usize {
-        if !target_rx.is_finite()
-            || !target_ry.is_finite()
-            || target_rx <= 0.0
-            || target_ry <= 0.0
+        if !target_rx.is_finite() || !target_ry.is_finite() || target_rx <= 0.0 || target_ry <= 0.0
         {
             return self.ifds.len().saturating_sub(1);
         }

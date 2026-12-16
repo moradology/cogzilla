@@ -1278,6 +1278,9 @@ pub struct SparseChunksRequest<'a> {
     /// (`_FillValue`, `missing_value`, and Zarr v2 storage `fill_value`) for written samples, as
     /// TiTiler does for Zarr. Unwritten/absent chunks remain masked.
     pub nodata_override: Option<f64>,
+    /// Optional exact scalar nodata override preserving 64-bit integer precision above `2^53`
+    /// (#3321). Takes precedence over [`Self::nodata_override`] when set.
+    pub nodata_scalar: Option<ScalarValue>,
     /// Cooperative cancellation probe checked between chunk batches and decodes.
     pub cancel_probe: CancelProbe,
 }
@@ -1293,6 +1296,7 @@ impl<'a> SparseChunksRequest<'a> {
             max_concurrency: DEFAULT_CHUNK_CONCURRENCY,
             caps: ZarrCaps::default(),
             nodata_override: None,
+            nodata_scalar: None,
             cancel_probe: CancelProbe::default(),
         }
     }
@@ -1318,7 +1322,21 @@ impl<'a> SparseChunksRequest<'a> {
     /// Override the array's declared nodata sentinel(s) at the chunk decode boundary.
     pub fn with_nodata_override(mut self, nodata_override: Option<f64>) -> Self {
         self.nodata_override = nodata_override;
+        self.nodata_scalar = nodata_override.map(ScalarValue::F64);
         self
+    }
+
+    /// Override the array's declared nodata sentinel(s) using an exact [`ScalarValue`] (#3321).
+    pub fn with_nodata_scalar(mut self, nodata_scalar: Option<ScalarValue>) -> Self {
+        self.nodata_scalar = nodata_scalar;
+        self.nodata_override = nodata_scalar.map(ScalarValue::as_f64);
+        self
+    }
+
+    #[inline]
+    fn effective_nodata_scalar(&self) -> Option<ScalarValue> {
+        self.nodata_scalar
+            .or_else(|| self.nodata_override.map(ScalarValue::F64))
     }
 
     /// Attach a cooperative [`CancelProbe`] to abort between chunk batches and decodes.
@@ -1347,7 +1365,7 @@ impl<'a> SparseChunksRequest<'a> {
                     coords: self.chunks,
                     max_concurrency: self.max_concurrency,
                     caps: &self.caps,
-                    nodata_override: self.nodata_override.map(ScalarValue::F64),
+                    nodata_override: self.effective_nodata_scalar(),
                 },
                 self.band_idx,
                 &self.cancel_probe,
@@ -3420,12 +3438,13 @@ impl<'a> TemporalWindowRequest<'a> {
             .filter(|_| self.op.is_harmonic())
             .unwrap_or_default()
             .to_bits();
-        let nodata = self
-            .effective_nodata_scalar()
-            .map_or_else(|| "-".into(), |n| {
+        let nodata = self.effective_nodata_scalar().map_or_else(
+            || "-".into(),
+            |n| {
                 let (tag, bits) = n.cache_key_bits();
                 format!("{tag}.{bits:016x}")
-            });
+            },
+        );
         format!(
             "{}/#tr1/{}/a{}.{}.{}/p{pins}/s{}.{fp:032x}/q{thr:016x}.{omega:016x}/n{nodata}/u{}",
             self.array_prefix.trim_matches('/'),

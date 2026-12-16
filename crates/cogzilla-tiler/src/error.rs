@@ -160,6 +160,16 @@ impl TilerError {
         }
     }
 
+    /// True when this error indicates a missing/outside-coverage dataset, tile, or point
+    /// ([`Self::NotFound`] or [`Self::OutOfBounds`]), including through [`Self::Shared`].
+    pub fn is_outside_coverage(&self) -> bool {
+        match self {
+            Self::Shared(inner) => inner.is_outside_coverage(),
+            Self::NotFound(_) | Self::OutOfBounds(_) => true,
+            _ => false,
+        }
+    }
+
     /// True when this error indicates an upstream object revision changed mid-read
     /// (`HTTP 412`, `ETag` / `Last-Modified` mismatch), including through [`Self::Shared`]
     /// and [`IoError::Shared`] wrappers.

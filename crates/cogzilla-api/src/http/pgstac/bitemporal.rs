@@ -658,7 +658,12 @@ async fn handle_temporal_part(
         out_bbox,
         &dst_crs,
         || {
-            cogzilla_tiler::plan::dims::bbox_aspect_dims(out_bbox, pq.image_max_size(), pq.width, pq.height)
+            cogzilla_tiler::plan::dims::bbox_aspect_dims(
+                out_bbox,
+                pq.image_max_size(),
+                pq.width,
+                pq.height,
+            )
         },
     )
     .await;
@@ -761,8 +766,12 @@ async fn handle_temporal_stats(
             rw.query.lookup,
         )
         .await?;
-        let (out_w, out_h) =
-            cogzilla_tiler::plan::dims::bbox_aspect_dims(wgs_b, pq.image_max_size(), pq.width, pq.height);
+        let (out_w, out_h) = cogzilla_tiler::plan::dims::bbox_aspect_dims(
+            wgs_b,
+            pq.image_max_size(),
+            pq.width,
+            pq.height,
+        );
         let comp = composite_pg_windows_raster(
             ctx.engine,
             &pq,

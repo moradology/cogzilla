@@ -117,7 +117,15 @@ impl ScalarValue {
         } else if let Some(v) = self.exact_u64() {
             (2, v)
         } else {
-            (3, self.as_f64().to_bits())
+            let f = self.as_f64();
+            (
+                3,
+                if f.is_nan() {
+                    f64::NAN.to_bits()
+                } else {
+                    f.to_bits()
+                },
+            )
         }
     }
 

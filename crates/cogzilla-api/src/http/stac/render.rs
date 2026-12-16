@@ -228,7 +228,12 @@ pub(super) async fn handle_map(
         normalize_render_bbox(reproject_wgs84_bounds(wb, &dst_crs)?, &dst_crs)?
     };
     let ((out_w, out_h), ext) = (
-        cogzilla_tiler::plan::dims::bbox_aspect_dims(out_bbox, pq.image_max_size(), pq.width, pq.height),
+        cogzilla_tiler::plan::dims::bbox_aspect_dims(
+            out_bbox,
+            pq.image_max_size(),
+            pq.width,
+            pq.height,
+        ),
         pq.format_param.clone().unwrap_or_else(|| "png".into()),
     );
     let style = prepare_render_style(

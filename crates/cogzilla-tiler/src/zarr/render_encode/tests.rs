@@ -713,13 +713,20 @@ fn encode_zarr_plane_typed_handles_pointwise_algs_expr_styling_and_formats() {
     )
     .unwrap();
     let (hdr, body) = parse_npy(&npy_floor);
-    assert!(hdr.contains("|u1"), "floor NPY must be uint8 (#3297): {hdr}");
+    assert!(
+        hdr.contains("|u1"),
+        "floor NPY must be uint8 (#3297): {hdr}"
+    );
     assert_eq!(&body[0..4], &[1, 3, 0, 255]);
     assert_eq!(&body[4..8], &[255, 255, 0, 255]);
 
     // #3297 wrapping check: 843.04 -> floor=75, ceil=76, cast=75.
     let wrap_plane = [843.04_f32, 843.04, 843.04, 843.04];
-    for (alg, exp) in [(ZarrAlg::Floor, 75u8), (ZarrAlg::Ceil, 76u8), (ZarrAlg::Cast, 75u8)] {
+    for (alg, exp) in [
+        (ZarrAlg::Floor, 75u8),
+        (ZarrAlg::Ceil, 76u8),
+        (ZarrAlg::Cast, 75u8),
+    ] {
         let npy = encode_zarr_plane_typed(
             &wrap_plane,
             2,
@@ -760,7 +767,10 @@ fn encode_zarr_plane_typed_handles_pointwise_algs_expr_styling_and_formats() {
     )
     .unwrap();
     let (hdr, body) = parse_npy(&npy_bit);
-    assert!(hdr.contains("|u1"), "bitonal NPY must be uint8 (#3297): {hdr}");
+    assert!(
+        hdr.contains("|u1"),
+        "bitonal NPY must be uint8 (#3297): {hdr}"
+    );
     assert_eq!(&body[0..4], &[0, 255, 0, 0]);
     assert_eq!(&body[4..8], &[255, 255, 0, 255]);
 

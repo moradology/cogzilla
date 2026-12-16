@@ -283,8 +283,8 @@ impl GpuContext {
                 ..wgpu::Limits::default()
             };
 
-            let (device, queue) = pollster::block_on(adapter.request_device(
-                &wgpu::DeviceDescriptor {
+            let (device, queue) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                     label: Some("cogzilla-gpu-device"),
                     required_features: wgpu::Features::empty(),
                     required_limits: limits,
@@ -292,8 +292,7 @@ impl GpuContext {
                     memory_hints: wgpu::MemoryHints::Performance,
                     trace: wgpu::Trace::Off,
                     default_queue: wgpu::QueueDescriptor::default(),
-                },
-            ))?;
+                }))?;
             (device, queue, info)
         };
 

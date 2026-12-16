@@ -184,10 +184,7 @@ impl PackedValidity {
         Self::from_meta_scalar(meta, nodata_override.map(ScalarValue::F64))
     }
 
-    pub(crate) fn from_meta_scalar(
-        meta: &ArrayMeta,
-        nodata_override: Option<ScalarValue>,
-    ) -> Self {
+    pub(crate) fn from_meta_scalar(meta: &ArrayMeta, nodata_override: Option<ScalarValue>) -> Self {
         use SampleType::*;
         let nodata_f64 = nodata_override.map(ScalarValue::as_f64);
         let needs_scalar = !matches!(meta.dtype, Int64 | Uint64);

@@ -95,7 +95,7 @@ pub fn build_vector_tile_plan(
     let mode = VectorExtractMode::from_tile_algorithm(algorithm)?;
     let n_cells = base_ts.clamp(16, 256);
     let Some(unbuffered_tb) = tms_def.tile_bounds(coord.z, coord.x, coord.y, 0.0, base_ts) else {
-        return Err(TilerError::NotFound(format!(
+        return Err(TilerError::OutOfBounds(format!(
             "tile {}/{}/{} out of range for {tms_name}",
             coord.z, coord.x, coord.y
         )));
@@ -418,7 +418,7 @@ pub async fn extract_cog_vector_tile<S: CogBlockStore>(
         }
     }
     if !any_intersects {
-        return Err(TilerError::NotFound("tile is outside COG bounds".into()));
+        return Err(TilerError::OutOfBounds("tile is outside COG bounds".into()));
     }
     let values = sample_cog_scalar_values_with_ortho(
         tiler,

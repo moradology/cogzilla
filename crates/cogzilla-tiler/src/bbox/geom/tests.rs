@@ -515,8 +515,8 @@ async fn build_bbox_grid_geom_non_separable_grid2d_and_out_of_bounds_error() {
     .err()
     .expect("OOB bbox must fail with NotFound");
     assert!(
-        matches!(&err, TilerError::NotFound(m) if m.contains("outside dataset bounds")),
-        "expected NotFound outside dataset bounds, got {err:?}"
+        matches!(&err, TilerError::OutOfBounds(m) if m.contains("outside dataset bounds")),
+        "expected OutOfBounds outside dataset bounds, got {err:?}"
     );
 }
 

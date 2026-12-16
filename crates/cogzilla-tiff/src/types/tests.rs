@@ -341,7 +341,10 @@ fn select_ifd_handles_anisotropic_and_single_pixel_axes_3285() {
     // Exact 2x target must select overview 1 (previously skipped because max(0.0004,0.0002) > min(0.0004,0.0002)*1.05).
     assert_eq!(aniso.select_ifd(0.0004, 0.0002), 1);
     assert_eq!(aniso.select_ifd(0.0008, 0.0004), 2);
-    assert_eq!(aniso.select_ifd_for_base_resolution(0.0002, 0.0001, 0.0004, 0.0002), 1);
+    assert_eq!(
+        aniso.select_ifd_for_base_resolution(0.0002, 0.0001, 0.0004, 0.0002),
+        1
+    );
 
     // 1x1024 raster with overviews 1x512, 1x256: degenerate width=1 axis must not block overview selection.
     let strip = CogIndexBuilder::from_ifds(vec![

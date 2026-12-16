@@ -16,10 +16,9 @@ use cogzilla_tiff::geotiff::{
 use cogzilla_tiler::zones::ZoneFeature;
 use cogzilla_tiler::{
     BurnMerge, BurnMode, BurnedLabels, ByteStore, CogBlockStore, CogReader, CrsModel,
-    DatasetReader, GeoBox, InMemoryCatalog, MosaicQuery,
-    MosaicReader, RasterBuffer, RasterMask, ReadOpts, RenderOptions, SceneCatalog,
-    SceneEntry, SpeckleAlgorithm, StacReader, TilerContext, ZarrCaches, ZarrOpenOpts, ZarrReader,
-    burn_zones_to_grid, parse_speckle_algorithm,
+    DatasetReader, GeoBox, InMemoryCatalog, MosaicQuery, MosaicReader, RasterBuffer, RasterMask,
+    ReadOpts, RenderOptions, SceneCatalog, SceneEntry, SpeckleAlgorithm, StacReader, TilerContext,
+    ZarrCaches, ZarrOpenOpts, ZarrReader, burn_zones_to_grid, parse_speckle_algorithm,
     wgs84_bbox_to_3857,
 };
 use futures_util::future::try_join_all;

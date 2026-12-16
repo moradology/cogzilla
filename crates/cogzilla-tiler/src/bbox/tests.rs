@@ -222,7 +222,10 @@ async fn bbox_render_round_trip_clamping_and_out_of_bounds() {
             .ortho(&ortho),
     )
     .await;
-    assert!(matches!(oob, Err(TilerError::NotFound(_))), "got {oob:?}");
+    assert!(
+        matches!(oob, Err(TilerError::OutOfBounds(_))),
+        "got {oob:?}"
+    );
 }
 
 #[tokio::test]

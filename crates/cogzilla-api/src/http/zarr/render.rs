@@ -59,7 +59,7 @@ pub(super) async fn resolve_zarr_auto_rescale(
                     expression: q.common.expr_raw.as_deref(),
                     spec,
                     unscale: q.common.unscale,
-                    nodata: q.common.nodata,
+                    nodata: q.common.nodata_scalar(),
                     complex_mode: q.common.complex_mode,
                     revision: &reader.asset.revision,
                 },

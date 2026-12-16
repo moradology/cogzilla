@@ -132,8 +132,7 @@ pub(super) fn scaled_preview_grid(
                 cogzilla_raster::Bounds::from_array(native.bounds()),
                 &native.crs,
                 dst,
-            )
-        {
+            ) {
             direct.to_array()
         } else {
             reproject_wgs84_bounds(wgs, dst)?
@@ -204,7 +203,10 @@ mod tests {
         .unwrap()
         .to_array();
         for (a, b) in out_bbox.iter().zip(expected.iter()) {
-            assert!((a - b).abs() < 1e-6, "got {out_bbox:?}, expected {expected:?}");
+            assert!(
+                (a - b).abs() < 1e-6,
+                "got {out_bbox:?}, expected {expected:?}"
+            );
         }
     }
 }

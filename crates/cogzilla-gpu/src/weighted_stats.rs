@@ -317,10 +317,9 @@ impl GpuWeightedStatsReducer {
         let init_cap = 1024usize;
         let init_instrs = 64usize;
         let limits = device.limits();
-        let max_storage_bytes =
-            limits
-                .max_storage_buffer_binding_size
-                .min(limits.max_buffer_size);
+        let max_storage_bytes = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
         let slots = vec![WeightedBandSlot::new(&device, init_cap)];
 
         Self {

@@ -18,10 +18,7 @@ use super::geom::{BboxGridGeomParams, build_bbox_grid_geom, select_ifd_for_bbox_
 use super::grid::validate_multi_cog_grid;
 
 #[inline]
-pub(crate) fn decode_mask_for_ifd(
-    ifd: &cogzilla_tiff::IfdMeta,
-    need_validity: bool,
-) -> DecodeMask {
+pub(crate) fn decode_mask_for_ifd(ifd: &cogzilla_tiff::IfdMeta, need_validity: bool) -> DecodeMask {
     DecodeMask::from_validity_need(cogzilla_io::ifd_has_alpha_or_mask(ifd), need_validity)
 }
 

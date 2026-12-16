@@ -32,7 +32,7 @@ pub fn effective_zarr_nodata(dtype: SampleType, nodata: Option<f64>) -> Option<f
 
 /// Scalar-precision variant of [`effective_zarr_nodata`] preserving exact 64-bit integer
 /// overrides above `2^53` (#3321).
-pub(super) fn effective_zarr_nodata_scalar(
+pub(crate) fn effective_zarr_nodata_scalar(
     dtype: SampleType,
     nodata: Option<cogzilla_raster::ScalarValue>,
 ) -> Option<cogzilla_raster::ScalarValue> {

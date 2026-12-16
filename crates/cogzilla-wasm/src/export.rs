@@ -20,8 +20,8 @@ use cogzilla_tiler::geotiff::GeoTiffWriteOptions;
 use cogzilla_tiler::{
     Affine2D, AlignedF32Slab, BandMeta, BandSelection, CogReader, Compression, CrsModel,
     DatasetReader, GeoBox, MultiCogReader, OpenedCog, OutputFormat, RasterBuffer, RasterMask,
-    RasterPlanes, RasterStorage, ReadOpts, RenderPlan, RenderStyle, ResampleMode,
-    SampleType, TilerOutputFormat, encode_raster_buffer,
+    RasterPlanes, RasterStorage, ReadOpts, RenderPlan, RenderStyle, ResampleMode, SampleType,
+    TilerOutputFormat, encode_raster_buffer,
 };
 use futures_util::future::try_join_all;
 use serde::{Deserialize, Serialize};

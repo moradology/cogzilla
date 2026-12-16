@@ -50,7 +50,8 @@ impl BandAlgorithm {
         };
         let one = |plane: Vec<f64>, name: &str| Ok((vec![plane], vec![name.to_string()]));
         let rgb_names = |a: &str, b: &str, c: &str| vec![a.into(), b.into(), c.into()];
-        let luma = |i: usize| crate::algorithm_math::rgb_luma_f64(bands[0][i], bands[1][i], bands[2][i]);
+        let luma =
+            |i: usize| crate::algorithm_math::rgb_luma_f64(bands[0][i], bands[1][i], bands[2][i]);
 
         match self {
             Self::Min => one(

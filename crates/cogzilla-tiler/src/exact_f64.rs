@@ -571,11 +571,9 @@ async fn sample_exact_into<S: CogBlockStore>(
             h,
             rpc_ctx.as_ref(),
         )?;
-    let target_res = (target_rx.is_finite()
-        && target_ry.is_finite()
-        && target_rx > 0.0
-        && target_ry > 0.0)
-        .then_some((target_rx, target_ry));
+    let target_res =
+        (target_rx.is_finite() && target_ry.is_finite() && target_rx > 0.0 && target_ry > 0.0)
+            .then_some((target_rx, target_ry));
     let ifd = &cog.index.ifds[ifd_idx];
     let crate::bbox::geom::FootprintGridParams {
         direct_grid,
@@ -649,24 +647,15 @@ async fn sample_exact_into<S: CogBlockStore>(
         let full = cog.index.full_res();
         let rpc_scale_x = (full.width as f64) / (ifd.width.max(1) as f64);
         let rpc_scale_y = (full.height as f64) / (ifd.height.max(1) as f64);
-        let dem = if rpc_ctx.is_some()
-            && let Some(ref dem_url) = ortho.dem_url
-        {
-            let wgs_b = crate::ortho::wgs84_bounds_for_dst_bbox(dst_crs, bbox);
-            let tres = target_res.unwrap_or((1e-5, 1e-5));
-            Some(
-                crate::ortho::prefetch_dem_for_wgs84_bounds(
-                    engine,
-                    dem_url,
-                    wgs_b,
-                    tres,
-                    ortho.rpc_height_offset,
-                )
-                .await?,
-            )
-        } else {
-            None
-        };
+        let dem = crate::bbox::geom::prefetch_rpc_dem_for_bbox(
+            engine,
+            dst_crs,
+            bbox,
+            rpc_ctx.as_ref(),
+            ortho,
+            target_res.unwrap_or((1e-5, 1e-5)),
+        )
+        .await?;
         let lon_domain = crs.lon_domain(&ifd.pixel_to_crs, ifd.width);
         let uv_ctx = crate::geo::DstToIfdUvContext {
             dst_crs,
@@ -757,26 +746,14 @@ async fn sample_exact_into<S: CogBlockStore>(
 
     let pixels = w * h;
     if !direct_grid && !allow_empty && (!min_u.is_finite() || !min_v.is_finite()) {
-        let full = cog.index.full_res();
-        let outside = if let Some(ref resolved) = rpc_ctx {
-            ortho.dem_url.is_none()
-                && !crate::ortho::wgs84_boxes_intersect(
-                    resolved
-                        .model
-                        .wgs84_bounds(full.width, full.height, resolved.base_height)
-                        .to_unwrapped_bounds()
-                        .to_array(),
-                    crate::ortho::wgs84_bounds_for_dst_bbox(dst_crs, bbox),
-                )
-        } else {
-            !crate::geo::tile_box_intersects_cog(&crs, full, dst_crs, bbox)
-        };
-        if outside {
-            return Err(TilerError::NotFound(format!(
-                "bbox [{}, {}, {}, {}] is outside dataset bounds",
-                bbox[0], bbox[1], bbox[2], bbox[3]
-            )));
-        }
+        crate::bbox::geom::check_bbox_intersects_cog(
+            cog,
+            &crs,
+            dst_crs,
+            bbox,
+            rpc_ctx.as_ref(),
+            ortho.dem_url.is_some(),
+        )?;
     }
     if !min_u.is_finite() || !min_v.is_finite() {
         return Ok(());

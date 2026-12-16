@@ -367,10 +367,9 @@ impl GpuMosaicCompositor {
         let scene_buf = SCENE_BUF_SPEC.new_shrinkable(&device);
         let limits = device.limits();
         let min_storage_align = limits.min_storage_buffer_offset_alignment.max(256) as u64;
-        let max_scene_bytes =
-            limits
-                .max_storage_buffer_binding_size
-                .min(limits.max_buffer_size);
+        let max_scene_bytes = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
 
         Self {
             device,

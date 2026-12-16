@@ -718,9 +718,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     tracker.rendered_any = true;
                     rendered
                 }
-                Err(SceneFailure::Unread(
-                    TilerError::NotFound(_) | TilerError::OutOfBounds(_),
-                )) => {
+                Err(SceneFailure::Unread(TilerError::NotFound(_) | TilerError::OutOfBounds(_))) => {
                     tracker.saw_oob = true;
                     continue;
                 }

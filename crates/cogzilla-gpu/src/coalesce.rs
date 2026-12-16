@@ -4553,10 +4553,9 @@ impl GpuCoalescer {
         let ring_depth = ctx.options.ring_depth.unwrap_or(default_depth).clamp(1, 4);
         let max_pending = ctx.options.max_queued.unwrap_or(4096).max(max_batch);
         let limits = ctx.device.limits();
-        let max_slot_storage_bytes =
-            limits
-                .max_storage_buffer_binding_size
-                .min(limits.max_buffer_size);
+        let max_slot_storage_bytes = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
         // Cap per-batch staging buffer at half of max_buffer_size (max 256 MiB) so coalescing
         // multiple large 4096² bboxes can never exceed `Device::limits().max_buffer_size`.
         let max_frame_staging_bytes = (limits.max_buffer_size / 2).min(256 * 1024 * 1024);

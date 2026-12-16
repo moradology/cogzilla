@@ -615,7 +615,7 @@ async fn render_bbox_core_rejects_invalid_assets_bboxes_visual_multiband_and_het
     let err = render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(&cog_a), &oob_req)
         .await
         .unwrap_err();
-    assert!(matches!(err, TilerError::NotFound(_)), "got {err:?}");
+    assert!(matches!(err, TilerError::OutOfBounds(_)), "got {err:?}");
 
     // Heterogeneous multi-COG grids -> BadRequest
     let err = render_same_grid_bbox_with_ortho(&ctx, &[cog_a, cog_b], &req)

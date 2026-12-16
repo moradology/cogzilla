@@ -332,7 +332,7 @@ fn zarr_rescale_cache_key(
     var_name: &str,
     band_idx: Option<u64>,
     unscale: bool,
-    nodata: Option<f64>,
+    nodata: Option<cogzilla_raster::ScalarValue>,
     expression: Option<&str>,
     spec: &ZarrRenderSpec,
     complex_mode: Option<cogzilla_raster::ComplexMode>,
@@ -351,13 +351,19 @@ fn zarr_rescale_cache_key(
         Some(ZarrAlg::Cast) => "cast".into(),
         _ => String::new(),
     };
+    let nodata_frag = nodata.map_or_else(
+        || "-".into(),
+        |v| {
+            let (tag, bits) = v.cache_key_bits();
+            format!("{tag}.{bits:016x}")
+        },
+    );
     format!(
-        "zarr:{validator}:{}:{}:b{}:u{}:nd{}:ex{}:alg{alg_key}:cx{}",
+        "zarr:{validator}:{}:{}:b{}:u{}:nd{nodata_frag}:ex{}:alg{alg_key}:cx{}",
         sample_group.unwrap_or(""),
         var_name,
         band_idx.unwrap_or(0),
         u8::from(unscale),
-        nodata_key_fragment(nodata),
         expression.unwrap_or(""),
         complex_mode.map_or("", cogzilla_raster::ComplexMode::as_str),
     )
@@ -489,6 +495,49 @@ pub async fn resolve_zarr_rescale(
         expression,
         spec,
         unscale,
+        nodata.map(cogzilla_raster::ScalarValue::F64),
+        complex_mode,
+        validator,
+        ZarrCaps::from_env(),
+    )
+    .await
+}
+
+/// Scalar-precision variant of [`resolve_zarr_rescale`] preserving 64-bit integer nodata
+/// overrides above `2^53` (#3321).
+#[cfg(feature = "zarr")]
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_zarr_rescale_scalar(
+    cache: &AutoRescaleCache,
+    store: &dyn ZarrStore,
+    hierarchy: &ZarrHierarchy,
+    sel_var: &SelectedVariable<'_>,
+    group_path: Option<&str>,
+    variable: Option<&str>,
+    band_idx: Option<u64>,
+    p_lo: f64,
+    p_hi: f64,
+    expression: Option<&str>,
+    spec: &ZarrRenderSpec,
+    unscale: bool,
+    nodata: Option<cogzilla_raster::ScalarValue>,
+    complex_mode: Option<cogzilla_raster::ComplexMode>,
+    validator: &str,
+) -> Result<(f32, f32, String), ZarrError> {
+    resolve_zarr_rescale_with_caps(
+        cache,
+        store,
+        hierarchy,
+        sel_var,
+        group_path,
+        variable,
+        band_idx,
+        p_lo,
+        p_hi,
+        expression,
+        spec,
+        unscale,
         nodata,
         complex_mode,
         validator,
@@ -512,7 +561,7 @@ async fn resolve_zarr_rescale_with_caps(
     expression: Option<&str>,
     spec: &ZarrRenderSpec,
     unscale: bool,
-    nodata: Option<f64>,
+    nodata: Option<cogzilla_raster::ScalarValue>,
     complex_mode: Option<cogzilla_raster::ComplexMode>,
     validator: &str,
     caps: ZarrCaps,
@@ -582,7 +631,7 @@ async fn resolve_zarr_rescale_with_caps(
             let read = async |coords: &[(u32, u32)]| {
                 SparseChunksRequest::new(&sample_prefix, &sample_meta, coords)
                     .with_band(band_idx)
-                    .with_nodata_override(crate::zarr::effective_zarr_nodata(
+                    .with_nodata_scalar(crate::zarr::effective_zarr_nodata_scalar(
                         sample_meta.dtype,
                         nodata,
                     ))

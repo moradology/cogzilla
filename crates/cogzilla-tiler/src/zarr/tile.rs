@@ -24,7 +24,7 @@ use crate::zarr::ctx::{ZarrExecCtx, ZarrVarCtx};
 use crate::zarr::grid_plan::build_zarr_tile_plan;
 use crate::zarr::render::{
     ZarrBandSelection, ZarrCoordsTarget, ZarrRenderOpts, ZarrRenderSpec, configure_band_source,
-    encode_zarr_npy, encode_zarr_raw_tif, make_zarr_slab_key, render_zarr_coords_with_ctx,
+    encode_zarr_npy, encode_zarr_raw_tif, make_zarr_slab_key_scalar, render_zarr_coords_with_ctx,
     resolve_zarr_tif_dtype, zarr_scientific_jxl_kind, zarr_wide_f64_dtype,
 };
 #[cfg(feature = "zonal")]
@@ -184,14 +184,14 @@ async fn render_zarr_tile_fast_256_with_ctx<Z: ZarrStore>(
     .with_origin(plan.origin());
     let lon_wrap_shift = geo.lon_0_360;
     let cache_key = ctx.gpu.and_then(|_| {
-        make_zarr_slab_key(
+        make_zarr_slab_key_scalar(
             ctx.store_url,
             ctx.revision,
             &sel_var.store_prefix,
             selection,
             opts.unscale,
             lon_wrap_shift,
-            opts.nodata,
+            opts.effective_nodata_scalar(),
             &src,
         )
     });

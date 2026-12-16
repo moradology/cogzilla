@@ -18,6 +18,76 @@ use crate::ortho::{OrthoOptions, PrefetchedDem, ResolvedCogRpc};
 use super::coord_map::BboxCoordMap;
 use cogzilla_kernel::{nearest_index, nearest_index_f64};
 
+/// Shared RPC DEM prefetch for bbox/preview renders (`bbox/geom.rs` and `exact_f64.rs`, #3318).
+pub(crate) async fn prefetch_rpc_dem_for_bbox<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    dst_crs: &CrsModel,
+    bbox: [f64; 4],
+    rpc_ctx: Option<&ResolvedCogRpc>,
+    ortho: &OrthoOptions,
+    target_res: (f64, f64),
+) -> Result<Option<PrefetchedDem>, TilerError> {
+    let Some(ref dem_url) = ortho.dem_url else {
+        return Ok(None);
+    };
+    if rpc_ctx.is_none() {
+        return Ok(None);
+    }
+    let wgs_b = crate::ortho::wgs84_bounds_for_dst_bbox(dst_crs, bbox);
+    Ok(Some(
+        crate::ortho::prefetch_dem_for_wgs84_bounds(
+            engine,
+            dem_url,
+            wgs_b,
+            target_res,
+            ortho.rpc_height_offset,
+        )
+        .await?,
+    ))
+}
+
+/// Shared outside-dataset-bounds check for both `f32` (`bbox/geom.rs`) and exact `f64`
+/// (`exact_f64.rs`) renders when no projected pixels landed inside the raster (#3318, #3326).
+pub(crate) fn check_bbox_intersects_cog(
+    primary: &OpenedCog,
+    crs: &CrsModel,
+    dst_crs: &CrsModel,
+    bbox: [f64; 4],
+    rpc_ctx: Option<&ResolvedCogRpc>,
+    has_dem: bool,
+) -> Result<(), TilerError> {
+    let full = primary.index.full_res();
+    if let Some(resolved) = rpc_ctx {
+        let rb = resolved
+            .model
+            .wgs84_bounds(full.width, full.height, resolved.base_height)
+            .to_unwrapped_bounds()
+            .to_array();
+        let wb = crate::ortho::wgs84_bounds_for_dst_bbox(dst_crs, bbox);
+        if !has_dem && !crate::ortho::wgs84_boxes_intersect(rb, wb) {
+            return Err(TilerError::OutOfBounds(format!(
+                "request is outside dataset bounds [{:.6}, {:.6}, {:.6}, {:.6}]",
+                rb[0], rb[1], rb[2], rb[3]
+            )));
+        }
+    } else if !crate::geo::tile_box_intersects_cog(crs, full, dst_crs, bbox) {
+        let rb = crs
+            .wgs84_bounds(
+                &full.pixel_to_crs,
+                full.gcp_poly.as_deref(),
+                full.width,
+                full.height,
+            )
+            .to_unwrapped_bounds()
+            .to_array();
+        return Err(TilerError::OutOfBounds(format!(
+            "request is outside dataset bounds [{:.6}, {:.6}, {:.6}, {:.6}]",
+            rb[0], rb[1], rb[2], rb[3]
+        )));
+    }
+    Ok(())
+}
+
 /// Shared direct-grid / footprint / pixel-scale geometry resolved for both `f32` (`bbox/geom.rs`)
 /// and exact `f64` (`exact_f64.rs`) bbox/preview renderers (#3318).
 pub(crate) struct FootprintGridParams {
@@ -484,25 +554,16 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
     #[cfg(not(feature = "zonal"))]
     let coverage = || None::<(Vec<u32>, usize)>;
     let ifd = &primary.index.ifds[ifd_idx];
-    let dem: Option<Arc<PrefetchedDem>> = if rpc_ctx.is_some() {
-        if let Some(ref dem_url) = ortho.dem_url {
-            let wgs_b = crate::ortho::wgs84_bounds_for_dst_bbox(dst_crs, bbox);
-            Some(Arc::new(
-                crate::ortho::prefetch_dem_for_wgs84_bounds(
-                    engine,
-                    dem_url,
-                    wgs_b,
-                    (target_rx, target_ry),
-                    ortho.rpc_height_offset,
-                )
-                .await?,
-            ))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let dem: Option<Arc<PrefetchedDem>> = prefetch_rpc_dem_for_bbox(
+        engine,
+        dst_crs,
+        bbox,
+        rpc_ctx.as_ref(),
+        ortho,
+        (target_rx, target_ry),
+    )
+    .await?
+    .map(Arc::new);
 
     let FootprintGridParams {
         direct_grid,
@@ -530,10 +591,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
     let (footprint_sx, footprint_sy) = if direct_grid || footprint.is_some() {
         (scale_x_f64 as f32, scale_y_f64 as f32)
     } else {
-        (
-            scale_x_f64.max(1e-3) as f32,
-            scale_y_f64.max(1e-3) as f32,
-        )
+        (scale_x_f64.max(1e-3) as f32, scale_y_f64.max(1e-3) as f32)
     };
 
     let is_footprint_mode = resample.is_footprint();
@@ -1020,86 +1078,58 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
     };
 
     let empty_but_overlapping = if !min_u.is_finite() {
-        let full = primary.index.full_res();
-        if let Some(ref resolved) = rpc_ctx {
-            let rb = resolved
-                .model
-                .wgs84_bounds(full.width, full.height, resolved.base_height)
-                .to_unwrapped_bounds()
-                .to_array();
-            let wb = crate::ortho::wgs84_bounds_for_dst_bbox(dst_crs, bbox);
-            if dem.is_none() && !crate::ortho::wgs84_boxes_intersect(rb, wb) {
-                return Err(TilerError::NotFound(format!(
-                    "request is outside dataset bounds [{:.6}, {:.6}, {:.6}, {:.6}]",
-                    rb[0], rb[1], rb[2], rb[3]
-                )));
-            }
-        } else if !crate::geo::tile_box_intersects_cog(crs, full, dst_crs, bbox) {
-            let rb = crs
-                .wgs84_bounds(
-                    &full.pixel_to_crs,
-                    full.gcp_poly.as_deref(),
-                    full.width,
-                    full.height,
-                )
-                .to_unwrapped_bounds()
-                .to_array();
-            return Err(TilerError::NotFound(format!(
-                "request is outside dataset bounds [{:.6}, {:.6}, {:.6}, {:.6}]",
-                rb[0], rb[1], rb[2], rb[3]
-            )));
-        }
+        check_bbox_intersects_cog(primary, crs, dst_crs, bbox, rpc_ctx.as_ref(), dem.is_some())?;
         true
     } else {
         false
     };
 
     let same_projected_crs = !crs.is_geographic() && dst_crs == crs;
-    let nonlinear_mapping = !direct_grid
-        && (!same_projected_crs || rpc_ctx.is_some() || ifd.gcp_poly.is_some());
+    let nonlinear_mapping =
+        !direct_grid && (!same_projected_crs || rpc_ctx.is_some() || ifd.gcp_poly.is_some());
     let halo_ring = (halo_out_px > 0
         && (w < 2 || h < 2 || nonlinear_mapping)
         && !empty_but_overlapping)
         .then(|| {
-        let full_res = primary.index.full_res();
-        let uv_ctx = crate::geo::DstToIfdUvContext {
-            dst_crs,
-            src_crs: crs,
-            lon_domain: crs.lon_domain(&ifd.pixel_to_crs, ifd.width),
-            crs_to_pixel: &ifd.crs_to_pixel,
-            gcp_poly: ifd.gcp_poly.as_deref(),
-            rpc_ctx: rpc_ctx.as_ref(),
-            dem: dem.as_deref(),
-            rpc_scale_x: (full_res.width as f64) / (ifd.width.max(1) as f64),
-            rpc_scale_y: (full_res.height as f64) / (ifd.height.max(1) as f64),
-        };
-        let halo = halo_out_px;
-        HaloRingUv::from_fn(w, h, halo, |rx, ry| {
-            let col = rx as f64 - halo as f64 + 0.5;
-            let row = ry as f64 - halo as f64 + 0.5;
-            if direct_grid {
-                (
-                    (col * (ifd.width as f64 / w as f64) - 0.5) as f32,
-                    (row * (ifd.height as f64 / h as f64) - 0.5) as f32,
-                )
-            } else {
-                let (x, y) = match dst_affine {
-                    Some(aff) => aff.forward(col, row),
-                    None => (bbox[0] + col * dlx, bbox[3] - row * dly),
-                };
-                let (u, v) = if same_projected_crs && rpc_ctx.is_none() {
-                    let (col_px, row_px) = match ifd.gcp_poly.as_deref() {
-                        Some(poly) => poly.crs_to_pixel(x, y),
-                        None => ifd.crs_to_pixel.forward(x, y),
-                    };
-                    (col_px - 0.5, row_px - 0.5)
+            let full_res = primary.index.full_res();
+            let uv_ctx = crate::geo::DstToIfdUvContext {
+                dst_crs,
+                src_crs: crs,
+                lon_domain: crs.lon_domain(&ifd.pixel_to_crs, ifd.width),
+                crs_to_pixel: &ifd.crs_to_pixel,
+                gcp_poly: ifd.gcp_poly.as_deref(),
+                rpc_ctx: rpc_ctx.as_ref(),
+                dem: dem.as_deref(),
+                rpc_scale_x: (full_res.width as f64) / (ifd.width.max(1) as f64),
+                rpc_scale_y: (full_res.height as f64) / (ifd.height.max(1) as f64),
+            };
+            let halo = halo_out_px;
+            HaloRingUv::from_fn(w, h, halo, |rx, ry| {
+                let col = rx as f64 - halo as f64 + 0.5;
+                let row = ry as f64 - halo as f64 + 0.5;
+                if direct_grid {
+                    (
+                        (col * (ifd.width as f64 / w as f64) - 0.5) as f32,
+                        (row * (ifd.height as f64 / h as f64) - 0.5) as f32,
+                    )
                 } else {
-                    project_dst_to_ifd_uv(&uv_ctx, x, y)
-                };
-                (compact(u), compact(v))
-            }
-        })
-    });
+                    let (x, y) = match dst_affine {
+                        Some(aff) => aff.forward(col, row),
+                        None => (bbox[0] + col * dlx, bbox[3] - row * dly),
+                    };
+                    let (u, v) = if same_projected_crs && rpc_ctx.is_none() {
+                        let (col_px, row_px) = match ifd.gcp_poly.as_deref() {
+                            Some(poly) => poly.crs_to_pixel(x, y),
+                            None => ifd.crs_to_pixel.forward(x, y),
+                        };
+                        (col_px - 0.5, row_px - 0.5)
+                    } else {
+                        project_dst_to_ifd_uv(&uv_ctx, x, y)
+                    };
+                    (compact(u), compact(v))
+                }
+            })
+        });
     // Fetch every block the projected halo touches, not only those near the interior.
     let in_raster =
         |&&(u, v): &&(f32, f32)| u >= -margin_x && u <= u_limit && v >= -margin_y && v <= v_limit;

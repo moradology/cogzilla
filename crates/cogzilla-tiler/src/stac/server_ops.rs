@@ -665,9 +665,7 @@ pub async fn eval_post_dem_polygon_stats_native<S: CogBlockStore>(
     let wgs84 = CrsModel::WGS84;
     let dst = stats_opts.dst_crs.as_ref().unwrap_or(&wgs84);
     let bbox = crate::statistics::polygon_grid_bbox(mask, poly_bbox, dst)?;
-    let dims = stats_grid_dims(
-        ctx, assets, ortho, poly_bbox, bbox, max_size, width, height,
-    )?;
+    let dims = stats_grid_dims(ctx, assets, ortho, poly_bbox, bbox, max_size, width, height)?;
     let req = raw_f32_stats_render_req(
         bbox,
         dst,

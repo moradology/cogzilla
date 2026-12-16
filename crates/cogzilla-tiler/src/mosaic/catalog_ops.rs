@@ -568,7 +568,7 @@ pub async fn query_mosaic_point_native<S: CogBlockStore>(
                             .unwrap_or_else(|| format!("b{}", bi + 1));
                         combined_descs.push(Value::String(desc));
                     }
-                    Err(TilerError::NotFound(_)) => continue 'scene,
+                    Err(e) if e.is_outside_coverage() => continue 'scene,
                     Err(e) => return Err(e),
                 }
             }

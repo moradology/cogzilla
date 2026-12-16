@@ -31,12 +31,35 @@ fn zarr_cache_key_separates_none_and_some_zero_nodata() {
         "temp",
         Some(0),
         false,
-        Some(0.0),
+        Some(cogzilla_raster::ScalarValue::F64(0.0)),
         None,
         &ZarrRenderSpec::default(),
         None,
     );
     assert_ne!(k_none, k_zero);
+    let k_even = zarr_rescale_cache_key(
+        "etag-1",
+        Some("0"),
+        "temp",
+        Some(0),
+        false,
+        Some(cogzilla_raster::ScalarValue::I64(1_i64 << 53)),
+        None,
+        &ZarrRenderSpec::default(),
+        None,
+    );
+    let k_odd = zarr_rescale_cache_key(
+        "etag-1",
+        Some("0"),
+        "temp",
+        Some(0),
+        false,
+        Some(cogzilla_raster::ScalarValue::I64((1_i64 << 53) + 1)),
+        None,
+        &ZarrRenderSpec::default(),
+        None,
+    );
+    assert_ne!(k_even, k_odd);
 }
 
 #[cfg(feature = "zarr")]
@@ -293,7 +316,7 @@ async fn zarr_speckle_sketch_matches_full_plane_across_chunks() {
             alg: Some(ZarrAlg::Speckle(alg)),
             ..Default::default()
         };
-        let nodata = Some(-999.);
+        let nodata = Some(cogzilla_raster::ScalarValue::F64(-999.));
         resolve_zarr_rescale_with_caps(
             &cache,
             &store,

@@ -794,7 +794,7 @@ async fn issue_3015_partial_overlap() {
     let outside = GeoBox::from_bbox([16., 45., 16.04, 45.1], CrsModel::WGS84, 4, 8).unwrap();
     assert!(matches!(
         reader.read(&outside, &opts).await,
-        Err(TilerError::NotFound(_))
+        Err(TilerError::OutOfBounds(_))
     ));
     assert!(matches!(
         reader
@@ -806,7 +806,7 @@ async fn issue_3015_partial_overlap() {
                 }
             )
             .await,
-        Err(TilerError::NotFound(_))
+        Err(TilerError::OutOfBounds(_))
     ));
     for format in [OutputFormat::RawF32, OutputFormat::RawF64] {
         let plan = RenderPlan::multi_band(vec![1, 2])
@@ -831,7 +831,7 @@ async fn issue_3015_partial_overlap() {
         assert!(
             matches!(
                 reader.render(&outside, &plan).await,
-                Err(TilerError::NotFound(_))
+                Err(TilerError::OutOfBounds(_))
             ),
             "{format:?}"
         );
@@ -866,7 +866,7 @@ async fn issue_3015_partial_overlap() {
     assert_eq!(point.values, vec![Some(1.), None]);
     assert!(matches!(
         reader.point(16., 45.095, &PointOpts::default()).await,
-        Err(TilerError::NotFound(_))
+        Err(TilerError::OutOfBounds(_))
     ));
 }
 

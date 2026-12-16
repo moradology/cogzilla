@@ -556,11 +556,19 @@ fn bilinear_typed_loop<const CLEAN: bool, T: Copy>(
             // SAFETY: Both rows contain max_lx + 2 samples and x <= max_lx.
             let v00 = apply_nd_scale(to_f32(unsafe { *row0.get_unchecked(x) }), nd_f64, sc_off);
             // SAFETY: Both rows contain max_lx + 2 samples and x <= max_lx.
-            let v10 = apply_nd_scale(to_f32(unsafe { *row0.get_unchecked(x + 1) }), nd_f64, sc_off);
+            let v10 = apply_nd_scale(
+                to_f32(unsafe { *row0.get_unchecked(x + 1) }),
+                nd_f64,
+                sc_off,
+            );
             // SAFETY: Both rows contain max_lx + 2 samples and x <= max_lx.
             let v01 = apply_nd_scale(to_f32(unsafe { *row1.get_unchecked(x) }), nd_f64, sc_off);
             // SAFETY: Both rows contain max_lx + 2 samples and x <= max_lx.
-            let v11 = apply_nd_scale(to_f32(unsafe { *row1.get_unchecked(x + 1) }), nd_f64, sc_off);
+            let v11 = apply_nd_scale(
+                to_f32(unsafe { *row1.get_unchecked(x + 1) }),
+                nd_f64,
+                sc_off,
+            );
             dst[i] = blend_quad::<CLEAN>(v00, v10, v01, v11, fx[i], fy);
         }
     }
@@ -681,7 +689,8 @@ fn sample_bilinear_block_run<const CLEAN: bool>(
             for i in 0..dst.len() {
                 let x3 = (lx[i] as usize) * 3 + ch;
                 // SAFETY: Both RGB rows include the next triplet and ch < 3.
-                let v00 = apply_nd_scale(to_f32(unsafe { *row0.get_unchecked(x3) }), nd_f64, sc_off);
+                let v00 =
+                    apply_nd_scale(to_f32(unsafe { *row0.get_unchecked(x3) }), nd_f64, sc_off);
                 let v10 = apply_nd_scale(
                     // SAFETY: Both RGB rows include the next triplet and ch < 3.
                     to_f32(unsafe { *row0.get_unchecked(x3 + 3) }),
@@ -689,7 +698,8 @@ fn sample_bilinear_block_run<const CLEAN: bool>(
                     sc_off,
                 );
                 // SAFETY: Both RGB rows include the next triplet and ch < 3.
-                let v01 = apply_nd_scale(to_f32(unsafe { *row1.get_unchecked(x3) }), nd_f64, sc_off);
+                let v01 =
+                    apply_nd_scale(to_f32(unsafe { *row1.get_unchecked(x3) }), nd_f64, sc_off);
                 let v11 = apply_nd_scale(
                     // SAFETY: Both RGB rows include the next triplet and ch < 3.
                     to_f32(unsafe { *row1.get_unchecked(x3 + 3) }),
