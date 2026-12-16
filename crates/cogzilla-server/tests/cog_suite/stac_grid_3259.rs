@@ -18,6 +18,10 @@ fn item(dir: &TempDir) -> String {
             .pixels_f32(&pixels)
             .write(&dir.join(format!("{name}.tif")));
     }
+    write_item(dir)
+}
+
+fn write_item(dir: &TempDir) -> String {
     let path = dir.join("item.json");
     std::fs::write(
         &path,
@@ -91,6 +95,57 @@ async fn mixed_resolution_preview_bbox_and_feature() {
             364,
             &bands,
         );
+    }
+}
+
+#[tokio::test]
+async fn same_grid_expression_statistics() {
+    let dir = TempDir::new("stac_same_grid_3259");
+    let url = item(&dir);
+    let engine = test_engine();
+    let uri = format!("/stac/statistics?url={url}&assets=red,nir&expression=nir-red");
+    let stats = get_ok_json(&engine, &uri).await;
+    let band = &stats["b1"];
+    assert_eq!(band["count"].as_f64(), Some(512. * 512.));
+    for key in ["min", "mean", "max"] {
+        assert_eq!(band[key].as_f64(), Some(5.), "{key}");
+    }
+}
+
+#[tokio::test]
+async fn zero_max_size_keeps_native_statistics_beyond_preview_limit() {
+    let dir = TempDir::new("stac_native_stats_3259");
+    for (name, scale) in [("red", 1), ("nir", 1), ("swir", 2)] {
+        let (w, h) = (6144 / scale, 8 / scale);
+        // A partial second render window contributes different values from the first.
+        let mut pixels = vec![3.; (w * h) as usize];
+        for row in pixels.chunks_mut(w as usize) {
+            row[w as usize / 2..].fill(7.);
+        }
+        GeoTiffBuilder::new(w, h)
+            .geo_projected(32614, 700000., 4250000., f64::from(scale))
+            .pixels_f32(&pixels)
+            .write(&dir.join(format!("{name}.tif")));
+    }
+    let url = write_item(&dir);
+    let engine = test_engine();
+    for assets in ["red,nir", "swir,red", "red,swir"] {
+        let uri = format!("/stac/statistics?url={url}&assets={assets}&max_size=0");
+        for (dims, count) in [("", 6144. * 8.), ("&width=128&height=2", 256.)] {
+            let stats = get_ok_json(&engine, &format!("{uri}{dims}")).await;
+            for key in ["b1", "b2"] {
+                assert_eq!(
+                    stats[key]["mean"].as_f64(),
+                    Some(5.),
+                    "{assets} {key} {dims}"
+                );
+                assert_eq!(
+                    stats[key]["count"].as_f64(),
+                    Some(count),
+                    "{assets} {key} {dims}"
+                );
+            }
+        }
     }
 }
 

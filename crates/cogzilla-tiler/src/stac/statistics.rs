@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::native_assets::{NativeResolvedAssets, NativeStacAsset as Asset};
 use super::route_ops::{
-    ResolvedStacExpanded, ResolvedStacRaw, assemble_asset_statistics_map,
+    ResolvedStacExpanded, ResolvedStacRaw, all_same_cog_grid, assemble_asset_statistics_map,
     describe_multi_epoch_expr_parts, eval_stac_post_polygon_stats_native,
     finalize_multi_epoch_render, shared_native_grid,
 };
@@ -29,6 +29,7 @@ use super::tile_helpers::{
     render_stac_raster_bbox_opt_with_ortho, union_assets_wgs84_bounds,
 };
 use super::{EpochFootprintMode, StacItem};
+use crate::block_store::CogBlockStore;
 use crate::ortho::OrthoOptions;
 use crate::output::select::{
     StacAssetLike, default_band_count, item_stack_names, reads_type, widest_sample_type,
@@ -158,6 +159,21 @@ pub struct ResolvedStatsInput<Q> {
     multi: bool,
     grid: Option<GeoBox>,
     pub bounds: Option<[f64; 4]>,
+}
+
+/// An aligned single-item COG stack can use the native preview statistics renderer.
+pub(super) fn summary_native_grid<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    assets: &[Asset<S>],
+    multi: bool,
+    footprint: EpochFootprintMode,
+    dst_crs: Option<&CrsModel>,
+    ortho: &OrthoOptions,
+) -> Option<GeoBox> {
+    if !multi && (assets.len() <= 1 || (dst_crs.is_none() && all_same_cog_grid(assets))) {
+        return None;
+    }
+    shared_native_grid(ctx, assets, footprint, ortho)
 }
 
 impl<Q: StatsQuery> ResolvedStatsInput<Q> {
@@ -322,17 +338,34 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
             .is_some_and(|alg| alg.id == crate::algorithms::AlgorithmId::Pansharpen);
         let mut grid = None;
         if route == StatsRoute::Summary
-            && (multi || assets.len() > 1)
             && !pan
-            && let Some(native) = shared_native_grid(ctx, &assets, footprint, &settings.ortho)
-        {
-            grid = Some(scaled_preview_grid(
-                native,
+            && let Some(native) = summary_native_grid(
+                ctx,
+                &assets,
+                multi,
+                footprint,
                 settings.dst_crs,
-                settings.max_size,
-                q.width,
-                q.height,
-            )?);
+                &settings.ortho,
+            )
+        {
+            // Plain statistics can sample the full grid beyond the preview render limit.
+            let keep_native = !spatial
+                && expressions.is_none()
+                && settings.max_size == 0
+                && q.width.is_none()
+                && q.height.is_none()
+                && settings.dst_crs.is_none_or(|dst| *dst == native.crs);
+            grid = Some(if keep_native {
+                native
+            } else {
+                scaled_preview_grid(
+                    native,
+                    settings.dst_crs,
+                    settings.max_size,
+                    q.width,
+                    q.height,
+                )?
+            });
         }
         if grid.is_none()
             && multi_stack

@@ -64,6 +64,14 @@ pub fn shared_native_grid<S: CogBlockStore>(
 
 pub use super::server_render::shared_grid_window_dims;
 
+pub(super) fn all_same_cog_grid<S: CogBlockStore>(assets: &[NativeStacAsset<S>]) -> bool {
+    assets
+        .iter()
+        .map(|a| a.as_cog().cloned())
+        .collect::<Option<Vec<_>>>()
+        .is_some_and(|cogs| cogs_share_base_grid(&cogs))
+}
+
 /// Resolved rendering target for `/stac/preview`.
 #[derive(Debug)]
 pub struct StacPreviewPlan {
@@ -105,15 +113,10 @@ pub fn choose_stac_preview_plan<S: CogBlockStore>(
         .flatten()
         .is_some();
     let nat_bbox = nat_bbox_opt.unwrap_or(bbox);
-    let all_same_cog_grid = assets.iter().all(|a| matches!(a, NativeStacAsset::Cog(_))) && {
-        let cogs: Vec<_> = assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
-        cogs_share_base_grid(&cogs)
-    };
-
     // The native-preview renderer takes its extent from one asset. For a
     // composite footprint pass the actual target grid through the bbox path.
     let composite =
-        !all_same_cog_grid || (multi_epoch && footprint_mode == EpochFootprintMode::Union);
+        !all_same_cog_grid(assets) || (multi_epoch && footprint_mode == EpochFootprintMode::Union);
     if (multi_epoch || assets.len() > 1)
         && (composite || dst_crs_opt.is_some())
         && (style_ct != GEOTIFF_CONTENT_TYPE || nat_epsg.is_some() || dst_crs_opt.is_some())

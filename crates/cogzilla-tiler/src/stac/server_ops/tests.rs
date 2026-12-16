@@ -266,6 +266,16 @@ async fn fanout_stac_point_queries_preserves_order_and_footprint_modes() {
     assert!(matches!(all_miss, TilerError::NotFound(_)));
 }
 
+#[test]
+fn statistics_footprints_tolerate_roundoff_but_not_a_shift() {
+    let bounds = [700000., 4249920., 700080., 4250000.];
+    let mut other: [f64; 4] = bounds;
+    other[2] = other[2].next_up();
+    assert!(same_footprint(bounds, other));
+    other[2] += 0.001;
+    assert!(!same_footprint(bounds, other));
+}
+
 #[tokio::test]
 async fn shared_grid_statistics_preserve_partial_asset_coverage() {
     let store = MemoryByteStore::new();
@@ -282,13 +292,22 @@ async fn shared_grid_statistics_preserve_partial_asset_coverage() {
         NativeStacAsset::Cog(ctx.open_cog("mem://a.tif").await.unwrap()),
         NativeStacAsset::Cog(ctx.open_cog("mem://b.tif").await.unwrap()),
     ];
-    let grid = crate::stac::route_ops::shared_native_grid(
-        &ctx,
-        &assets,
-        EpochFootprintMode::Union,
-        &OrthoOptions::default(),
-    )
-    .unwrap();
+    let plan = |assets: &[_]| {
+        crate::stac::statistics::summary_native_grid(
+            &ctx,
+            assets,
+            false,
+            EpochFootprintMode::Union,
+            None,
+            &OrthoOptions::default(),
+        )
+        .unwrap()
+    };
+    let grid = plan(&assets);
+    let reversed = plan(&[assets[1].clone(), assets[0].clone()]);
+    assert_eq!(grid.bounds(), [0., 0., 12., 8.]);
+    assert_eq!((grid.width, grid.height), (12, 8));
+    assert_eq!(grid, reversed);
     let result = fanout_per_asset_stats_native(
         &ctx,
         assets,
@@ -310,6 +329,35 @@ async fn shared_grid_statistics_preserve_partial_asset_coverage() {
         assert_eq!(stats["count"].as_f64(), Some(64.));
         assert_eq!(stats["masked_pixels"].as_f64(), Some(32.));
         assert_eq!(stats["mean"].as_f64(), Some(mean));
+    }
+}
+
+#[tokio::test]
+async fn native_statistics_keep_empty_windows_masked_across_bands() {
+    let store = MemoryByteStore::new();
+    store.insert(
+        "mem://bottom.tif",
+        make_f32_cog(2, 8, 8, [0., 0., 8., 8.], 3857, |b, _, _| 3. + b as f32),
+    );
+    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+    let cog = ctx.open_cog("mem://bottom.tif").await.unwrap();
+    let grid =
+        cogzilla_tms::GeoBox::from_bbox([0., 0., 8., 4112.], CrsModel::WEB_MERCATOR, 8, 4112)
+            .unwrap();
+    let stats = crate::statistics::compute_cog_grid_statistics(
+        &ctx,
+        &cog,
+        &grid,
+        false,
+        None,
+        &StatsOptions::default(),
+    )
+    .await
+    .unwrap();
+    for (key, mean) in [("b1", 3.), ("b2", 4.)] {
+        assert_eq!(stats[key]["mean"].as_f64(), Some(mean));
+        assert_eq!(stats[key]["count"].as_f64(), Some(64.));
+        assert_eq!(stats[key]["masked_pixels"].as_f64(), Some(4104. * 8.));
     }
 }
 
@@ -517,6 +565,24 @@ async fn eval_compiled_expr_stats_native_fast_and_general_paths() {
     ];
     let stats_opts = StatsOptions::default();
 
+    let plan = |multi, dst| {
+        crate::stac::statistics::summary_native_grid(
+            &ctx,
+            &assets,
+            multi,
+            EpochFootprintMode::Intersection,
+            dst,
+            &OrthoOptions::default(),
+        )
+    };
+    let grid = plan(false, None);
+    assert!(
+        grid.is_none(),
+        "same-grid expressions must use native preview"
+    );
+    assert!(plan(true, None).is_some());
+    assert!(plan(false, Some(&CrsModel::WEB_MERCATOR)).is_some());
+
     // Fast native-preview path (native_preview=true, slot_bands=None)
     let compiled_fast = vec![
         (
@@ -535,7 +601,7 @@ async fn eval_compiled_expr_stats_native_fast_and_general_paths() {
         compiled_fast,
         bbox,
         &CrsModel::WGS84,
-        true,
+        grid.is_none(),
         8,
         8,
         ResampleMode::Nearest,

@@ -129,6 +129,13 @@ pub async fn fanout_stac_point_queries<S: CogBlockStore>(
     Ok(ordered)
 }
 
+// Reconstructing a GeoBox from its bounds can round the far edge by an ulp.
+fn same_footprint(a: [f64; 4], b: [f64; 4]) -> bool {
+    a.into_iter()
+        .zip(b)
+        .all(|(x, y)| (x - y).abs() <= 2. * f64::EPSILON * x.abs().max(y.abs()).max(1.))
+}
+
 /// Concurrent per-asset statistics fanout across COG and Zarr STAC assets.
 #[allow(clippy::too_many_arguments)]
 pub async fn fanout_per_asset_stats_native<S: CogBlockStore>(
@@ -153,7 +160,14 @@ pub async fn fanout_per_asset_stats_native<S: CogBlockStore>(
         let ortho_i = ortho.cloned();
         let mut opts_c = stats_opts.clone();
         let grid = grid.cloned();
-        if let Some(grid) = &grid {
+        // Explicit query dimensions are capped. Leave them unset for native-size
+        // statistics beyond that cap so matching sources keep their native reads.
+        let oversized = grid
+            .as_ref()
+            .is_some_and(|g| g.width.max(g.height) > crate::reader::MAX_GEOTIFF_RENDER_DIM);
+        if let Some(grid) = &grid
+            && !oversized
+        {
             opts_c.width = Some(grid.width);
             opts_c.height = Some(grid.height);
         }
@@ -172,12 +186,18 @@ pub async fn fanout_per_asset_stats_native<S: CogBlockStore>(
         set.spawn(async move {
             let (nb, st) = match asset {
                 NativeStacAsset::Cog(cog) => {
-                    let nb = cog.index.full_res().samples_per_pixel as usize;
+                    let full = cog.index.full_res();
+                    let nb = full.samples_per_pixel as usize;
                     // Equal footprints only need shared dimensions. A shifted asset
                     // must be sampled in place, not stretched across the union.
                     let st = if let Some(grid) = &grid
                         && (grid.crs != ctx_c.get_or_build_crs(&cog)?
-                            || grid.bounds() != crate::geo::cog_native_epsg_and_bounds(&cog).1)
+                            || !same_footprint(
+                                grid.bounds(),
+                                crate::geo::cog_native_epsg_and_bounds(&cog).1,
+                            )
+                            || (oversized
+                                && (full.width, full.height) != (grid.width, grid.height)))
                     {
                         crate::statistics::compute_cog_grid_statistics(
                             &ctx_c, &cog, grid, unscale, nodata, &opts_c,
