@@ -10,6 +10,17 @@ use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::TilerError;
 
+/// Exact full extent only. A partial pixel at either edge changes footprint membership.
+pub(crate) fn full_grid_bbox(ifd: &cogzilla_tiff::IfdMeta, bbox: [f64; 4]) -> bool {
+    let a = ifd.pixel_to_crs;
+    if ifd.gcp_poly.is_some() || !a.is_axis_aligned() || a.a <= 0. || a.e >= 0. {
+        return false;
+    }
+    let (left, top) = a.forward(0., 0.);
+    let (right, bottom) = a.forward(ifd.width.into(), ifd.height.into());
+    bbox == [left, bottom, right, top]
+}
+
 /// Parse a user CRS string (`EPSG:32610`, `CRS84`, URN, OGC URL, PROJ4 fragment, ...) into
 /// `(CrsModel, authority_code)`, returning a human-readable error message on failure.
 pub fn parse_coord_crs_with_epsg(raw: &str) -> Result<(CrsModel, u32), String> {

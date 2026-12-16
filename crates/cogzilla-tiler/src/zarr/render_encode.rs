@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use bytes::Bytes;
 use cogzilla_kernel::{
     BandSource, ColormapName, DemPlaneGrid, OutputFormat, ResampleMode, encode_npy_header,
-    encode_npy_typed, encode_npy_typed_f64, encode_terrain_plane_rgba, eval_dem_scalar_plane,
+    encode_npy_typed, encode_npy_typed_f64_with, encode_terrain_plane_rgba, eval_dem_scalar_plane,
     eval_shaded_relief_plane_rgba,
 };
 use cogzilla_raster::{ComplexMode, SampleType};
@@ -181,15 +181,21 @@ pub fn encode_zarr_f64_plane(params: &ZarrF64EncodeParams<'_>) -> Bytes {
         fmt,
     } = *params;
     match fmt {
-        OutputFormat::Npy => encode_npy_typed_f64(
-            vals,
-            1,
-            out_h as usize,
-            out_w as usize,
-            out_dtype,
-            nodata,
-            return_mask,
-        ),
+        OutputFormat::Npy => {
+            let round = out_dtype
+                .storable_range()
+                .map(|_| crate::array_type::round_into(out_dtype));
+            encode_npy_typed_f64_with(
+                vals,
+                1,
+                out_h as usize,
+                out_w as usize,
+                out_dtype,
+                nodata,
+                return_mask,
+                |v| round.map_or(v, |f| f(v)),
+            )
+        }
         OutputFormat::RawF32 => write_geotiff_typed_f64_with_nodata_and_options(
             vals,
             1,

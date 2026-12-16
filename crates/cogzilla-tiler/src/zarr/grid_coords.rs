@@ -848,6 +848,29 @@ impl BuiltZarrRectCoords {
     }
 
     pub fn sample_plane_cpu_f64(&self, src: &BandSource<'_>, mode: ResampleMode) -> Vec<f64> {
+        self.sample_plane_cpu_f64_typed(src, mode, false)
+    }
+
+    pub(super) fn sample_plane_cpu_f64_typed(
+        &self,
+        src: &BandSource<'_>,
+        mode: ResampleMode,
+        integer: bool,
+    ) -> Vec<f64> {
+        if self.native_footprint && !src.is_complex() {
+            return (0..self.grid_w * self.grid_h)
+                .map(|i| {
+                    cogzilla_kernel::render::sample_native_footprint(
+                        src,
+                        i,
+                        self.grid_w,
+                        self.grid_h,
+                        mode,
+                        integer,
+                    )
+                })
+                .collect();
+        }
         if let Some(plane) = self.sample_footprints(f64::NAN, |u, v, sx, sy| {
             sample_f64_scaled(src, u.into(), v.into(), sx.into(), sy.into(), mode)
         }) {
