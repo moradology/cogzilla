@@ -52,7 +52,7 @@ fn paint_rgb_band_math(
                     rows[k][t] = if u.is_nan() {
                         f32::NAN
                     } else {
-                        sampler.sample(&srcs[k], u, v)
+                        sampler.sample_at(start + t, &srcs[k], u, v)
                     };
                 }
             }
@@ -103,7 +103,7 @@ fn write_band_f32_into(
         sampler
             .coord_map
             .for_each_uv_checked(probe, sampler.w, sampler.h, |i, u, v| {
-                dst[i] = sampler.sample(&src, u, v);
+                dst[i] = sampler.sample_at(i, &src, u, v);
             })?;
     }
     Ok(())
@@ -268,9 +268,9 @@ pub(super) fn render_cpu_f32_slab(
                 .coord_map
                 .for_each_uv_checked(probe, sampler.w, sampler.h, |i, u, v| {
                     let (r, g, b) = (
-                        sampler.sample(&s0, u, v),
-                        sampler.sample(&s1, u, v),
-                        sampler.sample(&s2, u, v),
+                        sampler.sample_at(i, &s0, u, v),
+                        sampler.sample_at(i, &s1, u, v),
+                        sampler.sample_at(i, &s2, u, v),
                     );
                     let [ro, go, bo] = if !r.is_finite() && !g.is_finite() && !b.is_finite() {
                         [f32::NAN; 3]
@@ -321,8 +321,8 @@ pub(super) fn render_cpu_f32_slab(
             sampler
                 .coord_map
                 .for_each_uv_checked(probe, sampler.w, sampler.h, |i, u, v| {
-                    let vv = fast_db_from_power(sampler.sample(&s0, u, v));
-                    let vh = fast_db_from_power(sampler.sample(&s1, u, v));
+                    let vv = fast_db_from_power(sampler.sample_at(i, &s0, u, v));
+                    let vh = fast_db_from_power(sampler.sample_at(i, &s1, u, v));
                     r_dst[i] = vv;
                     g_dst[i] = vh;
                     b_dst[i] = vv - vh;
@@ -427,7 +427,7 @@ pub(super) fn render_cpu_rgba(
                     .coord_map
                     .for_each_uv_checked(probe, w, h, |i, u, v| {
                         rgba[i * 4..i * 4 + 4]
-                            .copy_from_slice(&colorizer.rgba(sampler.sample(&src, u, v)));
+                            .copy_from_slice(&colorizer.rgba(sampler.sample_at(i, &src, u, v)));
                     })?;
             }
             formula_applied = true;
@@ -532,9 +532,9 @@ pub(super) fn render_cpu_rgba(
                     .for_each_uv_checked(probe, w, h, |i, u, v| {
                         paint_px(
                             &mut rgba[i * 4..i * 4 + 4],
-                            sampler.sample(&s0, u, v),
-                            sampler.sample(&s1, u, v),
-                            sampler.sample(&s2, u, v),
+                            sampler.sample_at(i, &s0, u, v),
+                            sampler.sample_at(i, &s1, u, v),
+                            sampler.sample_at(i, &s2, u, v),
                         );
                     })?;
             }
@@ -551,8 +551,8 @@ pub(super) fn render_cpu_rgba(
             sampler
                 .coord_map
                 .for_each_uv_checked(probe, w, h, |i, u, v| {
-                    let vv = fast_db_from_power(sampler.sample(&s0, u, v));
-                    let vh = fast_db_from_power(sampler.sample(&s1, u, v));
+                    let vv = fast_db_from_power(sampler.sample_at(i, &s0, u, v));
+                    let vh = fast_db_from_power(sampler.sample_at(i, &s1, u, v));
                     if !vv.is_nan() && !vh.is_nan() {
                         write_rgb_px(&mut rgba[i * 4..i * 4 + 4], [vv, vh, vv - vh], ramps);
                     }
@@ -626,9 +626,9 @@ pub(super) fn render_cpu_rgba(
                 .coord_map
                 .for_each_uv_checked(probe, w, h, |i, u, v| {
                     let (r, g, b) = (
-                        sampler.sample(&s0, u, v),
-                        sampler.sample(&s1, u, v),
-                        sampler.sample(&s2, u, v),
+                        sampler.sample_at(i, &s0, u, v),
+                        sampler.sample_at(i, &s1, u, v),
+                        sampler.sample_at(i, &s2, u, v),
                     );
                     if r.is_finite() || g.is_finite() || b.is_finite() {
                         let [ru, gu, bu] = cogzilla_kernel::lupton_rgb_u8(

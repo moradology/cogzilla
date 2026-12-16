@@ -20,6 +20,7 @@ mod local_cog_sigbus_and_registered_stat_1226;
 mod nodata_f64_replace_1280;
 mod point_expr_logical_not_1184;
 mod post_cog_statistics_wide_1157;
+mod preview_3174;
 mod short_tile_decode_1190;
 mod statistics_oob_1287;
 mod terrain_encoding_1049;

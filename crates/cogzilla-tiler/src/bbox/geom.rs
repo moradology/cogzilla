@@ -19,6 +19,7 @@ use super::coord_map::BboxCoordMap;
 use cogzilla_kernel::{nearest_index, nearest_index_f64};
 
 pub(super) struct BboxGridGeom {
+    pub(super) direct_grid: bool,
     pub(super) coord_map: BboxCoordMap,
     pub(super) footprint_sx: f32,
     pub(super) footprint_sy: f32,
@@ -1038,6 +1039,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         }
     };
     Ok(BboxGridGeom {
+        direct_grid,
         coord_map,
         halo_ring,
         footprint_sx,

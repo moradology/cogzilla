@@ -608,20 +608,24 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
             }
             compute_f64_band_stats(&pixels, &sel_var.name, &f64_opts)
         } else {
-            let pixels = if native {
+            let mut pixels = if native {
                 sample_window_f32(&src, 0, 0, w, h)
             } else if opts.resample.is_footprint() {
-                footprint().map(|v| finish(v) as f32).collect()
+                super::grid_coords::native_footprint_plane(
+                    &src,
+                    w,
+                    h,
+                    opts.resample,
+                    range.is_some(),
+                )
             } else {
-                let mut pixels =
-                    coords.sample_plane_cpu_with_fallback(&src, w, h, opts.resample, None, scale);
-                if range.is_some() {
-                    pixels
-                        .iter_mut()
-                        .for_each(|v| *v = finish(f64::from(*v)) as f32);
-                }
-                pixels
+                coords.sample_plane_cpu_with_fallback(&src, w, h, opts.resample, None, scale)
             };
+            if range.is_some() {
+                pixels
+                    .iter_mut()
+                    .for_each(|v| *v = finish(f64::from(*v)) as f32);
+            }
             if compiled_exprs.is_some() {
                 band_planes.push(pixels);
                 continue;

@@ -681,6 +681,27 @@ mod async_tests {
                 .chunk("data", &[0, 0], row.repeat(2));
             insert_fixture(&mem, uri, fixture);
             let asset = open_test_asset(&mem, uri, "data").await;
+            let pixels = crate::zarr::sample_zarr_plane(
+                &asset,
+                [0., -1., row.len() as f64, 1.],
+                &asset.geo.crs.model,
+                size,
+                2,
+                None,
+                resample,
+                None,
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+            let expected = match resample {
+                Q1 => vec![1., 1., 1., 201., 201., 201.],
+                Q3 => vec![201., 201., 201., 1., 1., 1.],
+                Average => vec![1., 1., 2.5],
+                _ => unreachable!(),
+            };
+            assert_eq!(pixels, expected.repeat(2));
             let sel_var = asset.selected_variable();
             let ctx = ZarrExecCtx {
                 var: ZarrVarCtx {

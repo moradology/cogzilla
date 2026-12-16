@@ -73,10 +73,8 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
         bands_1based: read_bands.clone(),
     };
     let wide_source = full.sample_type.needs_f64();
-    // RawF64 selects the native footprint sampler before coordinates are compacted.
-    let raw_f64 = wide_source || opts.resample.is_footprint();
-    let sample_bytes = if raw_f64 { 8 } else { 4 };
-    let format = if raw_f64 {
+    let sample_bytes = if wide_source { 8 } else { 4 };
+    let format = if wide_source {
         OutputFormat::RawF64
     } else {
         OutputFormat::RawF32
@@ -128,7 +126,7 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
         let (raw, _work_lease) = admitted_raw.into_parts();
         // Each band as read: GDAL rounds a resampled value into an integer type; NaN is masked.
         let value = |c: &[u8], (scale, offset): (f64, f64)| -> f64 {
-            let v = if raw_f64 {
+            let v = if wide_source {
                 f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
             } else {
                 f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]]))

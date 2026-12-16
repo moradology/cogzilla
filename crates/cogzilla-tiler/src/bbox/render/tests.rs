@@ -50,6 +50,7 @@ fn identity_resolved(w: usize, h: usize, crs: CrsModel) -> BboxResolvedRender {
         dlx: 1.0,
         dly: 1.0,
         geom: BboxGridGeom {
+            direct_grid: false,
             coord_map: BboxCoordMap::Separable {
                 u_cols: (0..w).map(|x| x as f32).collect(),
                 v_rows: (0..h).map(|y| y as f32).collect(),

@@ -165,6 +165,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         geom,
     } = resolved;
     let BboxGridGeom {
+        direct_grid,
         coord_map,
         footprint_sx,
         footprint_sy,
@@ -251,6 +252,9 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
     let ifd_tile_width = ifd.tile_width;
     let ifd_tile_height = ifd.tile_height;
     let num_cogs = cogs.len();
+    let integer_source = cogs
+        .iter()
+        .all(|c| c.index.full_res().sample_type.storable_range().is_some());
     let decode_mask = decode_mask_for_ifd(ifd, return_mask);
     let asset_decode_masks: Vec<crate::DecodeMask> = if num_cogs > 1 {
         cogs.iter()
@@ -359,6 +363,8 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 apply_source_unscale: $unscale,
                 nodata_override,
                 resample,
+                direct_grid,
+                integer_source,
                 footprint_sx,
                 footprint_sy,
                 oblique,

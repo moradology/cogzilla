@@ -82,6 +82,8 @@ fn default_params<'a>(
         apply_source_unscale: false,
         nodata_override: None,
         resample: ResampleMode::Nearest,
+        direct_grid: false,
+        integer_source: false,
         footprint_sx: 1.0,
         footprint_sy: 1.0,
         oblique: None,
@@ -109,7 +111,7 @@ fn sample_halo_ring_with_extrapolates_separable_rotated_and_1x1() {
     let rw = w + 2 * halo;
     let rh = h + 2 * halo;
     // Encode (u, v) uniquely as u * 1000.0 + v
-    let ring = sample_halo_ring_with(w, h, &sep, None, halo, |u, v| u * 1000.0 + v);
+    let ring = sample_halo_ring_with(w, h, &sep, None, halo, |_, u, v| u * 1000.0 + v);
     assert_eq!(ring.len(), rw * rh);
     for ry in 0..rh {
         let expected_v = 20.0 + (ry as isize - halo as isize) as f32 * 3.0;
@@ -138,7 +140,7 @@ fn sample_halo_ring_with_extrapolates_separable_rotated_and_1x1() {
     let h_exact = 1usize;
     let rw_e = ew + 2 * h_exact;
     let rh_e = eh + 2 * h_exact;
-    let ring_e = sample_halo_ring_with(ew, eh, &exact, None, h_exact, |u, v| u * 100.0 + v);
+    let ring_e = sample_halo_ring_with(ew, eh, &exact, None, h_exact, |_, u, v| u * 100.0 + v);
     for ry in 0..rh_e {
         let sy = ry as f32 - h_exact as f32;
         for rx in 0..rw_e {
@@ -159,7 +161,7 @@ fn sample_halo_ring_with_extrapolates_separable_rotated_and_1x1() {
         u_cols: vec![7.5],
         v_rows: vec![-2.5],
     };
-    let ring_1 = sample_halo_ring_with(1, 1, &one, None, 1, |u, v| u * 10.0 + v);
+    let ring_1 = sample_halo_ring_with(1, 1, &one, None, 1, |_, u, v| u * 10.0 + v);
     assert_eq!(ring_1.len(), 9);
     for &val in &ring_1 {
         assert!((val - 72.5).abs() < 1e-5, "got {val}");
@@ -1161,7 +1163,7 @@ fn hpm_through_halo_ring(
             })
             .collect(),
     };
-    let ring = sample_halo_ring_with(w, h, &cmap, Some(&projected), r, pan);
+    let ring = sample_halo_ring_with(w, h, &cmap, Some(&projected), r, |_, u, v| pan(u, v));
     let mut ms = vec![0.0f32; w * h];
     cmap.for_each_uv(w, h, |i, u, v| ms[i] = rgb(u, v));
     let params = cogzilla_kernel::PansharpenParams::from_weights(
