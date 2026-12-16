@@ -203,6 +203,12 @@ fn run_viewshed(
         .chain((1..2 * (height - 1)).flat_map(|r| [(0.0, r as f64 / 2.0), (wl, r as f64 / 2.0)]));
     for (tx, ty) in perimeter {
         let (rx, ry) = (tx - ox, ty - oy);
+        // Along a grid edge, half-cell endpoints add no new direction. Their shorter
+        // steps can miss a ridge yet tie the centre ray at zero perpendicular distance
+        // when the endpoint rounds into the next cell. Keep the whole-cell rays.
+        if (ry == 0.0 && tx.fract() != 0.0) || (rx == 0.0 && ty.fract() != 0.0) {
+            continue;
+        }
         let n = rx.abs().max(ry.abs()).ceil() as usize;
         let ray_len = rx.hypot(ry);
         let mut horizon = f64::NEG_INFINITY;
