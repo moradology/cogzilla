@@ -168,16 +168,7 @@ pub(crate) fn select_ifd_for_bbox_with_affine<S: CogBlockStore>(
             ry,
         )
     } else if native_preview {
-        let full = primary.index.full_res();
-        let rx0 = full.pixel_to_crs.a.hypot(full.pixel_to_crs.d);
-        let ry0 = full.pixel_to_crs.b.hypot(full.pixel_to_crs.e);
-        let target_rx = rx0 * (full.width as f64) / (w as f64);
-        let target_ry = ry0 * (full.height as f64) / (h as f64);
-        (
-            primary.index.select_ifd(target_rx, target_ry),
-            target_rx,
-            target_ry,
-        )
+        primary.index.select_preview_ifd(w, h)
     } else if *dst_crs == crs && !crs.is_geographic() {
         // Native projected units already describe the target pixel vectors.
         (primary.index.select_ifd(dlx, dly), dlx, dly)

@@ -472,13 +472,7 @@ async fn sample_exact_into<S: CogBlockStore>(
     };
     let mut target_res: Option<(f64, f64)> = None;
     let ifd_idx = if native_preview {
-        let full = cog.index.full_res();
-        let rx0 = full.pixel_to_crs.a.hypot(full.pixel_to_crs.d);
-        let ry0 = full.pixel_to_crs.b.hypot(full.pixel_to_crs.e);
-        cog.index.select_ifd(
-            rx0 * (full.width as f64) / (w as f64),
-            ry0 * (full.height as f64) / (h as f64),
-        )
+        cog.index.select_preview_ifd(w, h).0
     } else if let Some(ref resolved) = rpc_ctx {
         let (rx, ry) = crate::ortho::target_deg_res_for_bbox(dst_crs, bbox, w, h);
         target_res = Some((rx, ry));

@@ -14,21 +14,16 @@ use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
 use cogzilla_rt::WorkingMemorySite;
 use cogzilla_tiff::PlanarConfig;
-use cogzilla_zonal::{HistDtype, PolygonMask, PolygonMaskCrsExt, StatsOptions};
+use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions};
 
 use crate::band_stats::compute_f32_band_stats_with_context;
-use crate::bbox::{
-    BboxRenderRequest, BboxStatsRequest, render_bbox_stats_in_crs, render_bbox_with_request,
-};
+use crate::bbox::{BboxRenderRequest, BboxStatsRequest, render_bbox_with_request};
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
 use crate::error::TilerError;
 use crate::geo::native_bbox_dims_in_crs;
 use crate::plan::RenderStyle;
-use crate::work::{
-    acquire_lease_checked, exact_coverage_burn_bytes, exact_grid_stats_bytes,
-    ifd_decoded_blocks_bytes,
-};
+use crate::work::{acquire_lease_checked, exact_grid_stats_bytes, ifd_decoded_blocks_bytes};
 
 use self::cpu::{CpuStatsParams, compute_statistics_checked};
 use self::resampled::{ResampledStatsParams, compute_resampled_statistics};
@@ -125,22 +120,6 @@ pub(crate) fn band_hist_dtype(
         sample_type
     };
     cogzilla_zonal::hist_dtype_for(st, unscale)
-}
-
-/// Estimate peak transient working memory (bytes) for `PolygonMask::rasterize_all_touched_bits`:
-/// `N` bytes bool mask + (`24*N + 8*H` bytes exact-coverage & scanline scratch when polygons are
-/// present, or `N.div_ceil(8)` packed bitset words while `bools` is live).
-pub(crate) fn estimate_all_touched_burn_bytes(
-    w: usize,
-    h: usize,
-    has_polygons: bool,
-) -> Option<u64> {
-    let n = cogzilla_rt::checked_working_bytes(&[w, h])?;
-    if has_polygons {
-        n.checked_add(exact_coverage_burn_bytes(w, h)?)
-    } else {
-        n.checked_add(n.div_ceil(8))
-    }
 }
 
 /// TiTiler-compatible `/cog/statistics` computed from the finest overview whose target window
@@ -308,11 +287,11 @@ async fn compute_on_grid<S: CogBlockStore>(
         None
     };
     if let Some(pm) = poly_mask {
-        let coverage = crate::CoverageModel::for_statistics(opts);
+        // Explicit dimensions require exact coverage on the requested grid.
         if cogs.len() == 1
             && rpc_ctx.is_none()
             && (opts.dst_crs.is_none() || pm.is_empty())
-            && (pm.is_empty() || coverage == crate::CoverageModel::ExactAreaFraction)
+            && (pm.is_empty() || (opts.width.is_none() && opts.height.is_none()))
             && let Some(exact) = crate::zonal_native::compute_native_exact_polygon_stats(
                 engine,
                 cog,
@@ -403,7 +382,6 @@ async fn compute_on_grid<S: CogBlockStore>(
                 cogs,
                 &BboxRenderRequest::new(eff_bbox, out_w, out_h, style, OutputFormat::RawF32)
                     .dst_crs(dst)
-                    .poly_mask((coverage != crate::CoverageModel::ExactAreaFraction).then_some(pm))
                     .resample(opts.resample)
                     .nodata(nodata_override)
                     .return_mask(true)
@@ -420,288 +398,117 @@ async fn compute_on_grid<S: CogBlockStore>(
         } else {
             None
         };
-        // When we fell back from native exact stats because explicit `max_size > 0` required
-        // downsampling, run exact analytical coverage on the `max_size`-capped output grid so
-        // `area`, `length`, `category_areas`, and FeatureCollection schemas stay 100% consistent.
-        if coverage == crate::CoverageModel::ExactAreaFraction {
-            // Reserve retained rendered band planes + exact-grid coverage (24 B/px) upfront (#1755).
-            let est_bands = opts
-                .expressions
-                .as_ref()
-                .map(|e| e.len())
-                .or_else(|| opts.bidx.as_ref().map(|b| b.len()))
-                .unwrap_or(count as usize)
-                .max(1);
-            let poly_est = exact_grid_stats_bytes(
-                out_w as usize,
-                out_h as usize,
-                est_bands,
-                opts.area_weighted,
-            );
-            let _poly_lease = acquire_lease_checked(
-                &engine.working_mem,
-                WorkingMemorySite::StatisticsPolygonPlanes,
-                poly_est,
-            )?;
-            let mut rendered: Vec<(String, String, Vec<f32>)> = Vec::new();
-            let grid_opts = if let Some(ref exprs) = opts.expressions {
-                let expr_dtype = exprs.first().map(|(desc, _)| {
-                    HistDtype::for_expression(
-                        desc,
-                        cogzilla_zonal::hist_dtype_for(full.sample_type, unscale),
-                    )
-                });
-                for (i, (desc, prog)) in exprs.iter().enumerate() {
-                    let bands = RenderStyle::ExprVm {
-                        prog: crate::ExprProgram::from(prog.clone()),
-                        rescale: (0.0, 1.0),
-                        colormap: ColormapName::Grayscale,
-                    };
-                    let raw = match render_expr(&bands).await {
-                        Ok(b) => b,
-                        Err(TilerError::NotFound(_)) => Bytes::new(),
-                        Err(e) => return Err(e),
-                    };
-                    let mut pixels = crate::bbox::mixed_grid::le_bytes_to_f32_vec(&raw, n_px);
-                    mask_grid_values(&mut pixels, valid.as_deref());
-                    rendered.push((format!("b{}", i + 1), desc.clone(), pixels));
-                }
-                StatsOptions {
-                    hist_dtype: opts.hist_dtype.or(expr_dtype),
-                    ..opts.clone()
-                }
-            } else {
-                let sel_bands = select_non_alpha_bands(&opts.bidx, count, &full.extra_samples);
-                for chunk in sel_bands.chunks(15) {
-                    let bands_req = if chunk.len() == 1 {
-                        RenderStyle::SingleBand {
-                            band_1based: chunk[0],
-                            rescale: (0.0, 1.0),
-                            colormap: ColormapName::Grayscale,
-                        }
-                    } else {
-                        RenderStyle::MultiBand {
-                            bands_1based: chunk.to_vec(),
-                        }
-                    };
-                    let raw = match render_bbox_with_request(
-                        engine,
-                        cogs,
-                        &BboxRenderRequest::new(
-                            eff_bbox,
-                            out_w,
-                            out_h,
-                            &bands_req,
-                            OutputFormat::RawF32,
-                        )
-                        .dst_crs(dst)
-                        .resample(opts.resample)
-                        .nodata(nodata_override)
-                        .return_mask(true)
-                        .unscale(unscale)
-                        .ortho(ortho),
-                    )
-                    .await
-                    {
-                        Ok(b) => b,
-                        Err(TilerError::NotFound(_)) => Bytes::new(),
-                        Err(e) => return Err(e),
-                    };
-                    for (ci, &b1) in chunk.iter().enumerate() {
-                        let pixels = slice_raw_f32_band(&raw, ci, n_px, true);
-                        rendered.push((format!("b{b1}"), band_description(cog, b1), pixels));
-                    }
-                }
-                StatsOptions {
-                    hist_dtype: opts.hist_dtype.or(Some(cogzilla_zonal::hist_dtype_for(
-                        full.sample_type,
-                        unscale,
-                    ))),
-                    ..opts.clone()
-                }
-            };
-            let plane_refs: Vec<(&str, &str, &[f32])> = rendered
-                .iter()
-                .map(|(k, d, p)| (k.as_str(), d.as_str(), p.as_slice()))
-                .collect();
-            return Ok(cogzilla_zonal::compute_exact_grid_polygon_stats_in_crs(
-                &plane_refs,
-                eff_bbox,
-                dst,
-                out_w as usize,
-                out_h as usize,
-                pm,
-                &grid_opts,
-            )?);
-        }
-        // Reserve actual rasterization peak (`N` bool mask + `24*N + 8*H` coverage & scratch)
-        // scoped strictly to the burn so the lease releases before subsequent bbox renders (#1904).
-        let feature_covered_px = {
-            let burn_bytes = estimate_all_touched_burn_bytes(
-                out_w as usize,
-                out_h as usize,
-                !pm.polygons().is_empty(),
-            );
-            let _burn_lease = acquire_lease_checked(
-                &engine.working_mem,
-                WorkingMemorySite::StatisticsCoverage,
-                burn_bytes,
-            )?;
-            pm.rasterize_all_touched_bits_in_crs(out_w as usize, out_h as usize, eff_bbox, dst)
-                .1
-        };
-        let patch_valid_percent = |mut stat: serde_json::Value| -> serde_json::Value {
-            if feature_covered_px > 0
-                && let Some(obj) = stat.as_object_mut()
-                && let Some(vp) = obj.get("valid_pixels").and_then(|v| v.as_f64())
-            {
-                let pct = ((vp / feature_covered_px as f64) * 100.0).min(100.0);
-                obj.insert(
-                    "valid_percent".into(),
-                    serde_json::json!((pct * 100.0).round_ties_even() / 100.0),
-                );
-            }
-            stat
-        };
-        let mut out = serde_json::Map::new();
-        if let Some(ref exprs) = opts.expressions {
+        // Reserve rendered planes and peak exact reduction scratch upfront (#1755).
+        let est_bands = opts
+            .expressions
+            .as_ref()
+            .map(|e| e.len())
+            .or_else(|| opts.bidx.as_ref().map(|b| b.len()))
+            .unwrap_or(count as usize)
+            .max(1);
+        let poly_est = exact_grid_stats_bytes(
+            out_w as usize,
+            out_h as usize,
+            est_bands,
+            opts.area_weighted,
+        );
+        let _poly_lease = acquire_lease_checked(
+            &engine.working_mem,
+            WorkingMemorySite::StatisticsPolygonPlanes,
+            poly_est,
+        )?;
+        let mut rendered: Vec<(String, String, Vec<f32>)> = Vec::new();
+        let grid_opts = if let Some(ref exprs) = opts.expressions {
+            let expr_dtype = exprs.first().map(|(desc, _)| {
+                HistDtype::for_expression(
+                    desc,
+                    cogzilla_zonal::hist_dtype_for(full.sample_type, unscale),
+                )
+            });
             for (i, (desc, prog)) in exprs.iter().enumerate() {
                 let bands = RenderStyle::ExprVm {
                     prog: crate::ExprProgram::from(prog.clone()),
                     rescale: (0.0, 1.0),
                     colormap: ColormapName::Grayscale,
                 };
-                let expr_opts = StatsOptions {
-                    hist_dtype: opts.hist_dtype.or(Some(HistDtype::for_expression(
-                        desc,
-                        cogzilla_zonal::hist_dtype_for(full.sample_type, unscale),
-                    ))),
-                    ..opts.clone()
-                };
-                let stat = if valid.is_some() {
-                    let raw = match render_expr(&bands).await {
-                        Ok(b) => b,
-                        Err(TilerError::NotFound(_)) => Bytes::new(),
-                        Err(e) => return Err(e),
-                    };
-                    let mut pixels = crate::bbox::mixed_grid::le_bytes_to_f32_vec(&raw, n_px);
-                    mask_grid_values(&mut pixels, valid.as_deref());
-                    compute_f32_band_stats_with_context(engine, &pixels, desc, &expr_opts)
-                } else {
-                    match render_bbox_stats_in_crs(
-                        engine,
-                        cogs,
-                        &BboxStatsRequest {
-                            bbox: eff_bbox,
-                            width: out_w,
-                            height: out_h,
-                            poly_mask: Some(pm),
-                            style: &bands,
-                            resample: opts.resample,
-                            nodata_override,
-                            unscale,
-                            description: desc,
-                            stats_opts: &expr_opts,
-                            ortho,
-                        },
-                        dst,
-                    )
-                    .await
-                    {
-                        Ok(v) => v,
-                        Err(TilerError::NotFound(_)) => {
-                            compute_f32_band_stats_with_context(engine, &[], desc, &expr_opts)
-                        }
-                        Err(e) => return Err(e),
-                    }
-                };
-                out.insert(format!("b{}", i + 1), patch_valid_percent(stat));
-            }
-            return Ok(serde_json::Value::Object(out));
-        }
-        let sel_bands = select_non_alpha_bands(&opts.bidx, count, &full.extra_samples);
-        // Plain bands: numpy builds the histogram's edges in the band's own type.
-        let band_opts = StatsOptions {
-            hist_dtype: opts.hist_dtype.or(Some(cogzilla_zonal::hist_dtype_for(
-                full.sample_type,
-                unscale,
-            ))),
-            ..opts.clone()
-        };
-        for chunk in sel_bands.chunks(15) {
-            if chunk.len() == 1 {
-                let b1 = chunk[0];
-                let bands_req = RenderStyle::SingleBand {
-                    band_1based: b1,
-                    rescale: (0.0, 1.0),
-                    colormap: ColormapName::Grayscale,
-                };
-                let desc = band_description(cog, b1);
-                let stat = match render_bbox_stats_in_crs(
-                    engine,
-                    cogs,
-                    &BboxStatsRequest {
-                        bbox: eff_bbox,
-                        width: out_w,
-                        height: out_h,
-                        poly_mask: Some(pm),
-                        style: &bands_req,
-                        resample: opts.resample,
-                        nodata_override,
-                        unscale,
-                        description: &desc,
-                        stats_opts: &band_opts,
-                        ortho,
-                    },
-                    dst,
-                )
-                .await
-                {
-                    Ok(v) => v,
-                    Err(TilerError::NotFound(_)) => {
-                        compute_f32_band_stats_with_context(engine, &[], &desc, &band_opts)
-                    }
+                let raw = match render_expr(&bands).await {
+                    Ok(b) => b,
+                    Err(TilerError::NotFound(_)) => Bytes::new(),
                     Err(e) => return Err(e),
                 };
-                out.insert(format!("b{b1}"), patch_valid_percent(stat));
-                continue;
+                let mut pixels = crate::bbox::mixed_grid::le_bytes_to_f32_vec(&raw, n_px);
+                mask_grid_values(&mut pixels, valid.as_deref());
+                rendered.push((format!("b{}", i + 1), desc.clone(), pixels));
             }
-            let bands_req = RenderStyle::MultiBand {
-                bands_1based: chunk.to_vec(),
-            };
-            let raw = match render_bbox_with_request(
-                engine,
-                cogs,
-                &BboxRenderRequest::new(eff_bbox, out_w, out_h, &bands_req, OutputFormat::RawF32)
-                    .poly_mask(Some(pm))
+            StatsOptions {
+                hist_dtype: opts.hist_dtype.or(expr_dtype),
+                ..opts.clone()
+            }
+        } else {
+            let sel_bands = select_non_alpha_bands(&opts.bidx, count, &full.extra_samples);
+            for chunk in sel_bands.chunks(15) {
+                let bands_req = if chunk.len() == 1 {
+                    RenderStyle::SingleBand {
+                        band_1based: chunk[0],
+                        rescale: (0.0, 1.0),
+                        colormap: ColormapName::Grayscale,
+                    }
+                } else {
+                    RenderStyle::MultiBand {
+                        bands_1based: chunk.to_vec(),
+                    }
+                };
+                let raw = match render_bbox_with_request(
+                    engine,
+                    cogs,
+                    &BboxRenderRequest::new(
+                        eff_bbox,
+                        out_w,
+                        out_h,
+                        &bands_req,
+                        OutputFormat::RawF32,
+                    )
                     .dst_crs(dst)
                     .resample(opts.resample)
                     .nodata(nodata_override)
                     .return_mask(true)
                     .unscale(unscale)
                     .ortho(ortho),
-            )
-            .await
-            {
-                Ok(b) => b,
-                Err(TilerError::NotFound(_)) => Bytes::new(),
-                Err(e) => return Err(e),
-            };
-            for (ci, &b1) in chunk.iter().enumerate() {
-                let pixels = slice_raw_f32_band(&raw, ci, n_px, false);
-                let desc = band_description(cog, b1);
-                out.insert(
-                    format!("b{b1}"),
-                    patch_valid_percent(compute_f32_band_stats_with_context(
-                        engine, &pixels, &desc, &band_opts,
-                    )),
-                );
+                )
+                .await
+                {
+                    Ok(b) => b,
+                    Err(TilerError::NotFound(_)) => Bytes::new(),
+                    Err(e) => return Err(e),
+                };
+                for (ci, &b1) in chunk.iter().enumerate() {
+                    let pixels = slice_raw_f32_band(&raw, ci, n_px, true);
+                    rendered.push((format!("b{b1}"), band_description(cog, b1), pixels));
+                }
             }
-        }
-        return Ok(serde_json::Value::Object(out));
+            StatsOptions {
+                hist_dtype: opts.hist_dtype.or(Some(cogzilla_zonal::hist_dtype_for(
+                    full.sample_type,
+                    unscale,
+                ))),
+                ..opts.clone()
+            }
+        };
+        let plane_refs: Vec<(&str, &str, &[f32])> = rendered
+            .iter()
+            .map(|(k, d, p)| (k.as_str(), d.as_str(), p.as_slice()))
+            .collect();
+        return Ok(cogzilla_zonal::compute_exact_grid_polygon_stats_in_crs(
+            &plane_refs,
+            eff_bbox,
+            dst,
+            out_w as usize,
+            out_h as usize,
+            pm,
+            &grid_opts,
+        )?);
     }
-    // Unmasked full-image statistics: match rio-tiler's exact `max_size` target dimensions
-    // and select the coarsest IFD that is >= target dimensions (falling back to IFD 0).
+    // Unmasked full-image statistics use the same overview selection as preview.
     let full = cog.index.full_res();
     // rio-tiler rounds a derived side up (`math.ceil`), from the `height / width` ratio.
     let ratio = f64::from(full.height.max(1)) / f64::from(full.width.max(1));
@@ -805,12 +612,7 @@ async fn compute_on_grid<S: CogBlockStore>(
         }
         return Ok(serde_json::Value::Object(out));
     }
-    let mut ifd_idx = 0usize;
-    for (i, ifd) in cog.index.ifds.iter().enumerate() {
-        if (ifd.width as usize) >= out_w && (ifd.height as usize) >= out_h {
-            ifd_idx = i;
-        }
-    }
+    let (ifd_idx, ..) = cog.index.select_preview_ifd(out_w, out_h);
     let ifd = &cog.index.ifds[ifd_idx];
     let sample_dims = if (ifd.width as usize) == out_w && (ifd.height as usize) == out_h {
         None

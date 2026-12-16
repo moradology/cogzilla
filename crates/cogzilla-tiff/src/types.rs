@@ -561,9 +561,22 @@ impl CogIndex {
     }
 
     /// Select the best overview IFD for a target pixel resolution `(target_rx, target_ry)` in source CRS.
-    /// Picks the coarsest overview whose resolution is `<= target * 1.05` (matching GDAL/rio-tiler
-    /// so we never alias by picking an overly coarse overview, nor over-fetch full-res when zoomed out).
+    /// General map requests allow up to 5% oversampling.
     pub fn select_ifd(&self, target_rx: f64, target_ry: f64) -> usize {
+        self.select_ifd_with_threshold(target_rx, target_ry, 1.05)
+    }
+
+    /// Full-image previews and statistics share a 20% oversampling allowance.
+    /// Returns the IFD index and the requested pixel resolutions in source CRS.
+    pub fn select_preview_ifd(&self, width: usize, height: usize) -> (usize, f64, f64) {
+        let full = self.full_res();
+        let (rx, ry) = full.pixel_resolution();
+        let tx = rx * f64::from(full.width) / width as f64;
+        let ty = ry * f64::from(full.height) / height as f64;
+        (self.select_ifd_with_threshold(tx, ty, 1.2), tx, ty)
+    }
+
+    fn select_ifd_with_threshold(&self, target_rx: f64, target_ry: f64, threshold: f64) -> usize {
         let target = target_rx.min(target_ry);
         if !target.is_finite() || target <= 0.0 {
             return self.ifds.len().saturating_sub(1);
@@ -572,7 +585,7 @@ impl CogIndex {
         for (i, ifd) in self.ifds.iter().enumerate().skip(1) {
             let (rx, ry) = ifd.pixel_resolution();
             let res = rx.max(ry);
-            if res <= target * 1.05 {
+            if res <= target * threshold {
                 best = i;
             } else {
                 break;
