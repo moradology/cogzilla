@@ -506,6 +506,52 @@ mod ogc_regressions {
     }
 
     #[tokio::test]
+    async fn full_zarr_coverage_falls_back_to_wgs84_for_cf_albers() {
+        use serde_json::json;
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+        let dir = tempfile::tempdir().unwrap();
+        cogzilla_zarr::fixture::ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .array_meta(
+                "gm",
+                &[],
+                &[],
+                "int32",
+                &[],
+                json!(0),
+                json!({
+                    "grid_mapping_name": "albers_conical_equal_area",
+                    "standard_parallel": [29.5, 45.5],
+                    "latitude_of_projection_origin": 23.,
+                    "longitude_of_central_meridian": -96.
+                }),
+            )
+            .coord_f64("x", &[-500., 500.], json!({"units":"m"}))
+            .coord_f64("y", &[500., -500.], json!({"units":"m"}))
+            .array_meta(
+                "band",
+                &[2, 2],
+                &[2, 2],
+                "uint8",
+                &["y", "x"],
+                json!(0),
+                json!({"grid_mapping":"gm"}),
+            )
+            .chunk("band", &[0, 0], vec![42; 4])
+            .write_to_dir(dir.path());
+        let query = format!("url={}&variable=band", dir.path().display());
+        let (_, _, info) = get(&engine, &format!("/zarr/info?{query}")).await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&info).unwrap()["crs"],
+            "CF:albers_conical_equal_area"
+        );
+        let (status, _, body) = get(&engine, &format!("/zarr/coverage?{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let idx = cogzilla_tiff::parse_cog(&body).unwrap();
+        assert_eq!(idx.epsg(), Some(4326));
+    }
+
+    #[tokio::test]
     async fn native_zarr_grid_and_point_3179() {
         use serde_json::json;
         let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));

@@ -325,25 +325,33 @@ async fn coverage(
         bbox_crs
     } else if (native_axes || full_native) && subset_crs.is_none() {
         let info = fetch_json(engine, &format!("/{family}/info?{metadata}")).await?;
-        let native = info["crs"]
-            .as_str()
-            .ok_or_else(|| bad("native subset requires a dataset CRS"))?;
-        // Zarr's bbox route defaults to a 256-square image even on the source grid.
-        if family == "zarr"
-            && full_native
-            && !explicit_size
-            && let (Some(w), Some(h)) = (info["width"].as_u64(), info["height"].as_u64())
+        let native = info["crs"].as_str();
+        if !full_native {
+            Some(
+                native
+                    .ok_or_else(|| bad("native subset requires a dataset CRS"))?
+                    .to_owned(),
+            )
+        } else if let Some(native) =
+            native.filter(|crs| super::parse_coord_crs_with_epsg(crs).is_ok())
         {
-            passed.push_str(&format!("&width={w}&height={h}"));
+            // Zarr's bbox route defaults to a 256-square image even on the source grid.
+            if family == "zarr"
+                && !explicit_size
+                && let (Some(w), Some(h)) = (info["width"].as_u64(), info["height"].as_u64())
+            {
+                passed.push_str(&format!("&width={w}&height={h}"));
+            }
+            // Use the same envelope as domainset. A WGS84 round trip enlarges
+            // projected bounds even when the destination CRS is the source CRS.
+            if let Ok([w, s, e, n]) = serde_json::from_value::<[f64; 4]>(info["bounds"].clone()) {
+                (x, y) = (Some([w, e]), Some([s, n]));
+            }
+            Some(native.to_owned())
+        } else {
+            // Leave both axes unset so /bounds supplies the WGS84 envelope.
+            None
         }
-        // Use the same envelope as domainset. A WGS84 round trip enlarges
-        // projected bounds even when the destination CRS is the source CRS.
-        if full_native
-            && let Ok([w, s, e, n]) = serde_json::from_value::<[f64; 4]>(info["bounds"].clone())
-        {
-            (x, y) = (Some([w, e]), Some([s, n]));
-        }
-        Some(native.to_owned())
     } else {
         subset_crs
     }
