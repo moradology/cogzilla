@@ -649,9 +649,9 @@ async fn fetch_blocks_for_mask_mode_respects_return_mask_on_alpha_cog() {
     .unwrap();
     let v0 = f64::from_le_bytes(raw[0..8].try_into().unwrap());
     let v1 = f64::from_le_bytes(raw[8..16].try_into().unwrap());
-    assert!(
-        v0.is_nan(),
-        "masked pixel 0 must decode as NaN in as_raw_f64 mode (#3286), got {v0}"
+    assert_eq!(
+        v0, 77.0,
+        "return_mask=false must preserve raw unmasked sample on alpha COG, got {v0}"
     );
     assert_eq!(v1, 77.0);
 }
