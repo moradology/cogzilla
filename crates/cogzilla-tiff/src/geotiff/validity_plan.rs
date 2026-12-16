@@ -198,6 +198,7 @@ impl<T> OutputEncoding<T> {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct TiffValidityPlan<'a> {
     pub(super) spec: GeoTiffSpec<'a>,
+    pub(super) tags: super::RewriteTags<'a>,
     pub(super) alpha_band: Option<usize>,
     pub(super) int_nodata: Option<i128>,
     pub(super) float_nodata: Option<f64>,
@@ -247,6 +248,7 @@ impl<'a> TiffValidityPlan<'a> {
         });
         Self {
             spec,
+            tags: Default::default(),
             alpha_band,
             int_nodata,
             float_nodata,

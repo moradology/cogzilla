@@ -9,6 +9,8 @@
 
 use std::cell::RefCell;
 
+mod rewrite_tags;
+use rewrite_tags::RewriteTags;
 mod validity_plan;
 use cogzilla_raster::{BandValidityRule, NumericEligibility, Opacity, SampleValidity};
 use validity_plan::{MaskPlacement, OutputEncoding, OverviewValidity, TiffValidityPlan};
@@ -16,12 +18,13 @@ use validity_plan::{MaskPlacement, OutputEncoding, OverviewValidity, TiffValidit
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::tags::{
-    TAG_BITS_PER_SAMPLE, TAG_COMPRESSION, TAG_EXTRA_SAMPLES, TAG_GDAL_NODATA,
-    TAG_GEO_KEY_DIRECTORY, TAG_IMAGE_LENGTH, TAG_IMAGE_WIDTH, TAG_MODEL_PIXEL_SCALE,
-    TAG_MODEL_TIEPOINT, TAG_MODEL_TRANSFORMATION, TAG_NEW_SUBFILE_TYPE, TAG_PHOTOMETRIC,
-    TAG_PLANAR_CONFIG, TAG_PREDICTOR, TAG_ROWS_PER_STRIP, TAG_SAMPLE_FORMAT, TAG_SAMPLES_PER_PIXEL,
-    TAG_STRIP_BYTE_COUNTS, TAG_STRIP_OFFSETS, TAG_TILE_BYTE_COUNTS, TAG_TILE_LENGTH,
-    TAG_TILE_OFFSETS, TAG_TILE_WIDTH, TYPE_ASCII, TYPE_DOUBLE, TYPE_LONG, TYPE_LONG8, TYPE_SHORT,
+    TAG_BITS_PER_SAMPLE, TAG_COLOR_MAP, TAG_COMPRESSION, TAG_EXTRA_SAMPLES, TAG_GDAL_METADATA,
+    TAG_GDAL_NODATA, TAG_GEO_KEY_DIRECTORY, TAG_IMAGE_LENGTH, TAG_IMAGE_WIDTH,
+    TAG_MODEL_PIXEL_SCALE, TAG_MODEL_TIEPOINT, TAG_MODEL_TRANSFORMATION, TAG_NEW_SUBFILE_TYPE,
+    TAG_PHOTOMETRIC, TAG_PLANAR_CONFIG, TAG_PREDICTOR, TAG_ROWS_PER_STRIP, TAG_SAMPLE_FORMAT,
+    TAG_SAMPLES_PER_PIXEL, TAG_STRIP_BYTE_COUNTS, TAG_STRIP_OFFSETS, TAG_TILE_BYTE_COUNTS,
+    TAG_TILE_LENGTH, TAG_TILE_OFFSETS, TAG_TILE_WIDTH, TYPE_ASCII, TYPE_DOUBLE, TYPE_LONG,
+    TYPE_LONG8, TYPE_SHORT,
 };
 use crate::{ByteOrder, Compression, Predictor, TiffError};
 
@@ -558,16 +561,17 @@ fn backpatch_u64s(
 }
 
 /// Write the GeoKey directory for a PixelIsArea raster.
-fn push_geokey_directory(b: &mut IfdBuilder, epsg: u16) {
+fn push_geokey_directory(b: &mut IfdBuilder, epsg: u16, point: bool) {
     if epsg == 0 {
         return;
     }
+    let raster = if point { 2 } else { 1 };
     if epsg == 4979 {
         b.push_shorts(
             TAG_GEO_KEY_DIRECTORY,
             &[
                 1, 1, 1, 4, // GeoTIFF 1.1
-                1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326, // horizontal WGS 84
+                1024, 0, 1, 2, 1025, 0, 1, raster, 2048, 0, 1, 4326, // horizontal WGS 84
                 4096, 0, 1, 4979, // ellipsoidal height
             ],
         );
@@ -581,7 +585,7 @@ fn push_geokey_directory(b: &mut IfdBuilder, epsg: u16) {
     b.push_shorts(
         TAG_GEO_KEY_DIRECTORY,
         &[
-            1, 1, 0, 3, 1024, 0, 1, model, 1025, 0, 1, 1, key, 0, 1, epsg,
+            1, 1, 0, 3, 1024, 0, 1, model, 1025, 0, 1, raster, key, 0, 1, epsg,
         ],
     );
 }
@@ -621,6 +625,7 @@ struct RasterIfdParams<'a> {
     width: u32,
     height: u32,
     spec: &'a GeoTiffSpec<'a>,
+    tags: RewriteTags<'a>,
     options: GeoTiffWriteOptions,
     placement: GeoTiffPlacement,
     tile_dims: Option<(u32, u32)>,
@@ -637,6 +642,7 @@ fn build_raster_ifd(p: RasterIfdParams<'_>) -> IfdBuilder {
         options,
         placement,
         tile_dims,
+        tags,
     } = p;
     let bands = spec.bands as usize;
     let planar = spec.layout == GeoTiffLayout::Planar && bands > 1;
@@ -651,8 +657,14 @@ fn build_raster_ifd(p: RasterIfdParams<'_>) -> IfdBuilder {
     b.push_long(TAG_IMAGE_LENGTH, height);
     b.push_shorts(TAG_BITS_PER_SAMPLE, &vec![bits; bands]);
     b.push_short(TAG_COMPRESSION, options.compression.tiff_code());
-    b.push_short(TAG_PHOTOMETRIC, spec.photometric as u16);
-
+    b.push_short(
+        TAG_PHOTOMETRIC,
+        if tags.palette {
+            3
+        } else {
+            spec.photometric as u16
+        },
+    );
     if let Some((tw, th)) = tile_dims {
         let tiles_across = width.div_ceil(tw) as usize;
         let tiles_down = height.div_ceil(th) as usize;
@@ -663,6 +675,7 @@ fn build_raster_ifd(p: RasterIfdParams<'_>) -> IfdBuilder {
         if let Some(pred) = options.resolved_predictor(spec.sample) {
             b.push_short(TAG_PREDICTOR, pred);
         }
+        tags.push_colors(&mut b);
         b.push_long(TAG_TILE_WIDTH, tw);
         b.push_long(TAG_TILE_LENGTH, th);
         b.push_patch_table(TAG_TILE_OFFSETS, total_tiles, PatchKind::Offsets);
@@ -677,6 +690,7 @@ fn build_raster_ifd(p: RasterIfdParams<'_>) -> IfdBuilder {
         if let Some(pred) = options.resolved_predictor(spec.sample) {
             b.push_short(TAG_PREDICTOR, pred);
         }
+        tags.push_colors(&mut b);
     }
 
     if !spec.extra_samples.is_empty() {
@@ -703,7 +717,15 @@ fn build_raster_ifd(p: RasterIfdParams<'_>) -> IfdBuilder {
                 );
             }
         }
-        push_geokey_directory(&mut b, spec.epsg);
+        push_geokey_directory(&mut b, spec.epsg, tags.point);
+        if let Some(xml) = tags.xml {
+            b.push_raw(
+                TAG_GDAL_METADATA,
+                TYPE_ASCII,
+                xml.len() as u64,
+                xml.to_vec(),
+            );
+        }
     }
     if let Some(nodata) = spec.nodata {
         b.push_ascii(TAG_GDAL_NODATA, nodata);
@@ -767,7 +789,12 @@ fn pack_1bit_mask_rows(mask: &[u8], width: usize, height: usize) -> Vec<u8> {
 }
 
 /// Visit each overview pixel and its source pixels with integer overlap areas.
-fn overview_footprints(w: usize, h: usize, mut visit: impl FnMut(usize, &[(usize, u64)])) {
+fn overview_footprints(
+    w: usize,
+    h: usize,
+    palette: bool,
+    mut visit: impl FnMut(usize, &[(usize, u64)]),
+) {
     let (dw, dh) = (w.div_ceil(2), h.div_ceil(2));
     if w.is_multiple_of(2) && h.is_multiple_of(2) {
         for y in 0..dh {
@@ -786,8 +813,10 @@ fn overview_footprints(w: usize, h: usize, mut visit: impl FnMut(usize, &[(usize
     // cancels in the weighted mean, including after excluding nodata.
     let overlaps = |i: usize, src: usize, dst: usize| {
         let dst = dst as u64;
-        let left = i as u64 * src as u64;
-        let right = left + src as u64;
+        // Palette indices use disjoint 2x2 blocks, clipped at odd edges.
+        let span = if palette { 2 * dst } else { src as u64 };
+        let left = i as u64 * span;
+        let right = (left + span).min(src as u64 * dst);
         (left / dst..right.div_ceil(dst))
             .map(move |j| (j as usize, right.min((j + 1) * dst) - left.max(j * dst)))
     };
@@ -807,9 +836,9 @@ fn overview_footprints(w: usize, h: usize, mut visit: impl FnMut(usize, &[(usize
 }
 
 /// An overview mask pixel is valid if any overlapping source pixel is valid.
-fn downsample_2x_mask(src: &[u8], src_w: usize, src_h: usize) -> Vec<u8> {
+fn downsample_2x_mask(src: &[u8], src_w: usize, src_h: usize, palette: bool) -> Vec<u8> {
     let mut dst = vec![0; src_w.div_ceil(2) * src_h.div_ceil(2)];
-    overview_footprints(src_w, src_h, |i, taps| {
+    overview_footprints(src_w, src_h, palette, |i, taps| {
         dst[i] = u8::from(taps.iter().any(|&(j, _)| src[j] != 0));
     });
     dst
@@ -1175,13 +1204,14 @@ fn planned_classic_bytes(
 }
 
 fn should_use_bigtiff(
-    spec: &GeoTiffSpec<'_>,
+    plan: &TiffValidityPlan<'_>,
     options: GeoTiffWriteOptions,
     has_mask: bool,
 ) -> bool {
     bigtiff_for_size(
         options.bigtiff,
-        planned_classic_bytes(spec, options, has_mask),
+        planned_classic_bytes(&plan.spec, options, has_mask)
+            .saturating_add(plan.tags.payload_bytes(1)),
     )
 }
 
@@ -1337,6 +1367,7 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
     let pixel_bytes = pixels
         .checked_mul(bands)
         .and_then(|n| n.checked_mul(spec.sample.byte_width()))
+        .filter(|&n| n <= isize::MAX as usize)
         .ok_or_else(|| {
             cogzilla_codec::CodecError::Unsupported(format!(
                 "geotiff pixel byte count overflows usize (width={}, height={}, bands={}, bw={})",
@@ -1350,14 +1381,19 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
     let internal_mask = internal_mask.filter(|m| m.len() == pixels);
     let fast_uncompressed_strip = options.is_uncompressed_strip()
         && internal_mask.is_none()
-        && !should_use_bigtiff(spec, options, false);
+        && !should_use_bigtiff(plan, options, false);
 
     // Zero-scratch fast path for default uncompressed Classic single-strip TIFFs.
     if fast_uncompressed_strip {
-        return try_write_geotiff_placed(spec, placement, length_policy, write_pixels);
+        return try_write_geotiff_placed(plan, placement, length_policy, write_pixels);
     }
 
-    let mut raw_pixels = BytesMut::with_capacity(pixel_bytes);
+    // Reserve before invoking the callback. Unique Bytes converts to BytesMut in place.
+    let mut base = Vec::new();
+    base.try_reserve_exact(pixel_bytes).map_err(|err| {
+        cogzilla_codec::CodecError::Unsupported(format!("cannot allocate TIFF base image: {err}"))
+    })?;
+    let mut raw_pixels = BytesMut::from(Bytes::from(base));
     write_pixels(&mut raw_pixels);
     match length_policy {
         PayloadLengthPolicy::Strict => {
@@ -1409,9 +1445,14 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
                 levels.push(PyramidLevel {
                     width: next_w,
                     height: next_h,
-                    mask: mask
-                        .as_deref()
-                        .map(|m| downsample_2x_mask(m, *width as usize, *height as usize)),
+                    mask: mask.as_deref().map(|m| {
+                        downsample_2x_mask(
+                            m,
+                            *width as usize,
+                            *height as usize,
+                            plan.tags.colors.is_some(),
+                        )
+                    }),
                 });
                 pixels.push(Bytes::from(next_buf));
                 prev_valid = next_valid;
@@ -1455,7 +1496,7 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
     // Single-strip (or planar per-band strips) with compression / predictor / BigTIFF / internal mask IFD.
     let n_strips = if planar { bands } else { 1 };
     let strip_bytes = pixel_bytes / n_strips;
-    let is_bigtiff = should_use_bigtiff(spec, options, internal_mask.is_some());
+    let is_bigtiff = should_use_bigtiff(plan, options, internal_mask.is_some());
     let ifd = build_raster_ifd(RasterIfdParams {
         is_bigtiff,
         is_overview: false,
@@ -1464,6 +1505,7 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
         spec,
         options,
         placement,
+        tags: plan.tags,
         tile_dims: None,
     });
     let mask_ifd = internal_mask.as_ref().map(|_| {
@@ -1527,8 +1569,29 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
     Ok(out.freeze())
 }
 
+fn checked_tile_bytes(
+    tile_size: u32,
+    bands_in_tile: usize,
+    bw: usize,
+) -> Result<usize, cogzilla_codec::CodecError> {
+    (tile_size as usize)
+        .checked_mul(tile_size as usize)
+        .and_then(|n| n.checked_mul(bands_in_tile))
+        .and_then(|n| n.checked_mul(bw))
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or_else(|| {
+            cogzilla_codec::CodecError::Unsupported(format!(
+                "geotiff tile byte size overflows usize or exceeds isize::MAX (tile_size={tile_size}, bands={bands_in_tile}, bw={bw})"
+            ))
+        })
+}
+
 /// Fallible tiled COG writer where `fill_tile(tx, ty, band, tile_buf)` populates the valid
 /// pixels of each tile directly into the reusable `tile_buf` (pre-padded with nodata/zero).
+///
+/// When overviews are needed, the writer buffers the base image and its pyramid to
+/// emit coarsest tiles first, calling the producer only once per base tile and plane.
+/// Otherwise tiles stream directly to the encoder.
 ///
 /// Returns `Err(CodecError::Unsupported(_))` when `Compression::Zstd` is requested
 /// without the `zstd` and `c-codecs` features (or on `wasm32`), when `Compression::Deflate`
@@ -1546,6 +1609,52 @@ where
     let (pixel_size, corner) = spec.pixel_size_and_corner();
     let ts = validate_tile_size(options.tile_size.unwrap_or(256))?;
     let mut fill = fill_tile;
+    if options.overviews && (spec.width > ts || spec.height > ts) {
+        let planar = spec.layout == GeoTiffLayout::Planar;
+        let planes = if planar { spec.bands } else { 1 };
+        let bands = if planar { 1 } else { usize::from(spec.bands) };
+        let bw = spec.sample.byte_width();
+        let stride = bands * bw;
+        let tile_bytes = checked_tile_bytes(ts, bands, bw)?;
+        let mut tile = Vec::new();
+        tile.try_reserve_exact(tile_bytes).map_err(|err| {
+            cogzilla_codec::CodecError::Unsupported(format!("cannot allocate TIFF tile: {err}"))
+        })?;
+        let pad = TiffValidityPlan::declared(spec).pad_sample();
+        return try_write_geotiff_with_options(
+            spec,
+            GeoTiffWriteOptions {
+                tile_size: Some(ts),
+                ..options
+            },
+            |raw| {
+                raw.resize(spec.pixel_bytes(), 0);
+                tile.resize(tile_bytes, 0);
+                let width = spec.width as usize;
+                let height = spec.height as usize;
+                let side = ts as usize;
+                for band in 0..planes {
+                    for ty in 0..spec.height.div_ceil(ts) {
+                        for tx in 0..spec.width.div_ceil(ts) {
+                            let x = tx as usize * side;
+                            let y = ty as usize * side;
+                            let rows = (height - y).min(side);
+                            let bytes = (width - x).min(side) * stride;
+                            fill_pad_buffer(&mut tile, &pad, bw);
+                            fill(tx, ty, band, &mut tile);
+                            // Discard edge padding before footprint-weighted downsampling.
+                            for row in 0..rows {
+                                let start =
+                                    ((band as usize * height + y + row) * width + x) * stride;
+                                let src = row * side * stride;
+                                raw[start..start + bytes].copy_from_slice(&tile[src..src + bytes]);
+                            }
+                        }
+                    }
+                }
+            },
+        );
+    }
     try_write_geotiff_tiled_levels(
         &TiffValidityPlan::declared(spec),
         GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
@@ -1614,16 +1723,7 @@ where
     let planes = if planar { bands } else { 1 };
     let bands_in_tile = if planar { 1 } else { bands };
     let bw = spec.sample.byte_width();
-    let tile_bytes = (tile_size as usize)
-        .checked_mul(tile_size as usize)
-        .and_then(|n| n.checked_mul(bands_in_tile))
-        .and_then(|n| n.checked_mul(bw))
-        .filter(|&n| n <= isize::MAX as usize)
-        .ok_or_else(|| {
-            cogzilla_codec::CodecError::Unsupported(format!(
-                "geotiff tile byte size overflows usize or exceeds isize::MAX (tile_size={tile_size}, bands={bands_in_tile}, bw={bw})"
-            ))
-        })?;
+    let tile_bytes = checked_tile_bytes(tile_size, bands_in_tile, bw)?;
     let mut total_tiles_all = 0;
     for level in levels {
         let tiles = u64::from(level.width.div_ceil(tile_size))
@@ -1637,7 +1737,8 @@ where
             options,
             Some(tile_size),
             levels.iter().map(|l| (l.width, l.height, l.mask.is_some())),
-        ),
+        )
+        .saturating_add(plan.tags.payload_bytes(levels.len())),
     );
 
     let est_data_cap = if options.is_compressed() {
@@ -1670,6 +1771,7 @@ where
             spec,
             options,
             placement,
+            tags: plan.tags,
             tile_dims: Some((tile_size, tile_size)),
         });
         let data = emit(data_ifd, last && level.mask.is_none());
@@ -1874,7 +1976,8 @@ fn downsample_2x_raw(
         }
     };
 
-    overview_footprints(src_w, src_h, |pixel, taps| {
+    let palette = plan.tags.colors.is_some();
+    overview_footprints(src_w, src_h, palette, |pixel, taps| {
         let mut alpha_valid = [true; 9];
         if let Some(ab) = alpha_band {
             for (k, &(i, _)) in taps.iter().enumerate() {
@@ -1953,9 +2056,14 @@ fn downsample_2x_raw(
                     if any_valid { max } else { min }
                 } else {
                     let values = valid.map(|(i, w)| (read_int(i), w));
-                    let mean = integer_mean(values.filter(|&(v, _)| Some(v) != int_nodata));
-                    any_valid = mean.is_some();
-                    plan.integer_output(mean)
+                    let mut values = values.filter(|&(v, _)| Some(v) != int_nodata);
+                    let value = if palette {
+                        values.next().map(|(v, _)| v)
+                    } else {
+                        integer_mean(values)
+                    };
+                    any_valid = value.is_some();
+                    plan.integer_output(value)
                 };
                 out.copy_from_slice(&value.to_le_bytes()[..bw]);
             }
@@ -2020,11 +2128,12 @@ pub fn is_geotiff_compressed(bytes: &[u8]) -> bool {
 
 /// [`try_write_geotiff`] with explicit [`GeoTiffPlacement`] georeferencing (`spec.bbox` is not read).
 fn try_write_geotiff_placed(
-    spec: &GeoTiffSpec<'_>,
+    plan: &TiffValidityPlan<'_>,
     placement: GeoTiffPlacement,
     length_policy: PayloadLengthPolicy,
     write_pixels: impl FnOnce(&mut BytesMut),
 ) -> Result<Bytes, cogzilla_codec::CodecError> {
+    let spec = &plan.spec;
     let bands = spec.bands as usize;
     let pixel_bytes = spec.pixel_bytes();
     let planar = spec.layout == GeoTiffLayout::Planar && bands > 1;
@@ -2041,6 +2150,7 @@ fn try_write_geotiff_placed(
         spec,
         options: GeoTiffWriteOptions::default(),
         placement,
+        tags: plan.tags,
         tile_dims: None,
     });
     let pixel_off = 8 + ifd.serialized_bytes();
@@ -2295,7 +2405,13 @@ fn rewrite_georeferencing(index: &crate::CogIndex) -> Result<(GeoTiffPlacement, 
             "expected an invertible affine geotransform",
         ));
     }
-    let placement = GeoTiffPlacement::from_affine([t.a, t.b, t.c, t.d, t.e, t.f]);
+    // The parser normalizes point coordinates to the upper-left pixel corner.
+    let (mut c, mut f) = (t.c, t.f);
+    if index.geo_keys.raster_type == Some(2) {
+        c += 0.5 * (t.a + t.b);
+        f += 0.5 * (t.d + t.e);
+    }
+    let placement = GeoTiffPlacement::from_affine([t.a, t.b, c, t.d, t.e, f]);
     let keys = &index.geo_keys;
     if *keys == crate::GeoKeys::default() {
         return Ok((placement, 0));
@@ -2409,7 +2525,7 @@ pub fn try_reencode_staged_geotiff_if_needed(
             GeoTiffLayout::Chunky
         },
         photometric: match ifd.photometric {
-            1 => GeoTiffPhotometric::MinIsBlack,
+            1 | 3 => GeoTiffPhotometric::MinIsBlack,
             2 => GeoTiffPhotometric::Rgb,
             code => {
                 return Err(TiffError::UnsupportedPhotometric {
@@ -2429,8 +2545,10 @@ pub fn try_reencode_staged_geotiff_if_needed(
         }
         None => None,
     };
+    let mut plan = TiffValidityPlan::declared(&spec);
+    plan.tags = RewriteTags::read(tif, &index)?;
     try_write_geotiff_placed_with_options_and_mask(
-        &TiffValidityPlan::declared(&spec),
+        &plan,
         placement,
         options,
         OverviewValidity::default(),
@@ -2552,7 +2670,10 @@ fn retype_by_band(
         None => None,
     };
 
-    let plan = encoding.plan(width, height, layout, [0.0; 4], epsg);
+    let mut plan = encoding.plan(width, height, layout, [0.0; 4], epsg);
+    plan.tags = RewriteTags::read(tif, &index).ok()?;
+    // Retyped values may already be rescaled. Source SCALE/OFFSET no longer apply.
+    plan.tags.xml = None;
 
     let band_of_out = |i: usize| if planar { i / pixels } else { i % out_bands_us };
     let px_of_out = |i: usize| if planar { i % pixels } else { i / out_bands_us };

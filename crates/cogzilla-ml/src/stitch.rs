@@ -1306,10 +1306,25 @@ pub fn stitch_patches_with_budget(
                 * u128::from(ts.min(layout.height))
                 * 24;
             let output = layout.samples as u128 * sample.byte_width() as u128 * 4 / 3;
+            // With overviews the callback writer retains the base and all reduced
+            // levels alongside the encoded output. Count rounded dimensions exactly.
+            let mut buffered = 0u128;
+            let (mut w, mut h) = (layout.width, layout.height);
+            if w > ts || h > ts {
+                let bytes_per_pixel = layout.channels as u128 * sample.byte_width() as u128;
+                loop {
+                    buffered += u128::from(w) * u128::from(h) * bytes_per_pixel;
+                    if w <= ts && h <= ts {
+                        break;
+                    }
+                    w = w.div_ceil(2);
+                    h = h.div_ceil(2);
+                }
+            }
             // The planar writer reuses one full padded tile across bands and
             // a compression buffer. Widen before squaring even for u32::MAX.
             let tile = u128::from(ts).pow(2) * sample.byte_width() as u128;
-            layout.check_budget(strip + output + 2 * tile, max_working_bytes)?;
+            layout.check_budget(strip + output + buffered + 2 * tile, max_working_bytes)?;
             let extra_samples = vec![0u16; layout.channels.saturating_sub(1)];
             let bands = u16::try_from(layout.channels).map_err(|_| {
                 MlError::InvalidArgument(format!(
@@ -1339,7 +1354,7 @@ pub fn stitch_patches_with_budget(
                 bigtiff: BigTiffMode::Auto,
             };
 
-            // Bounded-RAM tile-strip cache: only one `ts`-row strip is materialized at a time!
+            // The stitch cache holds one strip in addition to the writer’s buffered pyramid.
             let mut cached_ty: Option<u32> = None;
             let mut cached_strip: Vec<u8> = Vec::new();
             let mut cached_strip_h: usize = 0;
