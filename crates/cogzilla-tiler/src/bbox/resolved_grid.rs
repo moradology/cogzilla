@@ -17,6 +17,118 @@ use super::coord_map::BboxCoordMap;
 use super::geom::{BboxGridGeomParams, build_bbox_grid_geom, select_ifd_for_bbox_with_affine};
 use super::grid::validate_multi_cog_grid;
 
+/// Canonical tile-window bounds and block-index planning shared between `bbox/resolved_grid.rs`
+/// and `exact_f64.rs` (#3318).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TileWindow {
+    pub(crate) tx0: u32,
+    pub(crate) ty0: u32,
+    pub(crate) tx1: u32,
+    pub(crate) ty1: u32,
+}
+
+impl TileWindow {
+    #[inline]
+    pub(crate) fn new(tx0: u32, ty0: u32, tx1: u32, ty1: u32) -> Self {
+        debug_assert!(
+            tx0 <= tx1 && ty0 <= ty1,
+            "TileWindow requires tx0 <= tx1 ({tx0}..={tx1}) and ty0 <= ty1 ({ty0}..={ty1})"
+        );
+        Self { tx0, ty0, tx1, ty1 }
+    }
+
+    #[inline]
+    pub(crate) fn from_pixel_bounds(
+        ifd: &cogzilla_tiff::IfdMeta,
+        (c0, c1, r0, r1): (u32, u32, u32, u32),
+    ) -> Self {
+        Self::new(
+            c0 / ifd.tile_width,
+            r0 / ifd.tile_height,
+            c1 / ifd.tile_width,
+            r1 / ifd.tile_height,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn grid_w(&self) -> u32 {
+        self.tx1 - self.tx0 + 1
+    }
+
+    #[inline]
+    pub(crate) fn grid_h(&self) -> u32 {
+        self.ty1 - self.ty0 + 1
+    }
+
+    #[inline]
+    pub(crate) fn grid_len(&self) -> usize {
+        (self.grid_w() as usize).saturating_mul(self.grid_h() as usize)
+    }
+
+    /// Number of active blocks fetched per plane after excluding any `hole_cols` (clamped to
+    /// `self.tx0..=self.tx1`), computed in checked `usize` arithmetic.
+    #[inline]
+    pub(crate) fn fetched_len(&self, hole_cols: Option<(u32, u32)>) -> usize {
+        let hole_w = hole_cols.map_or(0u32, |(a, b)| {
+            let lo = a.max(self.tx0);
+            let hi = b.min(self.tx1);
+            if lo <= hi { hi - lo + 1 } else { 0 }
+        });
+        let active_w = self.grid_w().saturating_sub(hole_w) as usize;
+        active_w.saturating_mul(self.grid_h() as usize)
+    }
+
+    /// Enforce `cogzilla_io::MAX_BLOCKS_PER_REQUEST` before allocating tile-index vectors.
+    pub(crate) fn check_budget(
+        &self,
+        planes: usize,
+        hole_cols: Option<(u32, u32)>,
+        suffix: &str,
+    ) -> Result<usize, TilerError> {
+        let planned_blocks = self.fetched_len(hole_cols).saturating_mul(planes.max(1));
+        if planned_blocks > cogzilla_io::MAX_BLOCKS_PER_REQUEST {
+            return Err(TilerError::BadRequest(format!(
+                "bbox request spans {planned_blocks} source blocks{suffix}, exceeding limit ({})",
+                cogzilla_io::MAX_BLOCKS_PER_REQUEST
+            )));
+        }
+        Ok(planned_blocks)
+    }
+
+    /// Build the `(grid_h * grid_w)` tile-index list for `plane` (0 for chunky, band index for
+    /// planar), leaving any `hole_cols` as `None`.
+    pub(crate) fn plane_indices(
+        &self,
+        ifd: &cogzilla_tiff::IfdMeta,
+        plane: u16,
+        hole_cols: Option<(u32, u32)>,
+    ) -> Vec<Option<u32>> {
+        let mut indices = Vec::with_capacity(self.grid_len());
+        self.push_plane_indices(ifd, plane, hole_cols, &mut indices);
+        indices
+    }
+
+    /// Append the `(grid_h * grid_w)` tile indices for `plane` into `out`.
+    pub(crate) fn push_plane_indices(
+        &self,
+        ifd: &cogzilla_tiff::IfdMeta,
+        plane: u16,
+        hole_cols: Option<(u32, u32)>,
+        out: &mut Vec<Option<u32>>,
+    ) {
+        for ty in self.ty0..=self.ty1 {
+            for tx in self.tx0..=self.tx1 {
+                let in_hole = hole_cols.is_some_and(|(a, b)| (a..=b).contains(&tx));
+                out.push(
+                    (!in_hole)
+                        .then(|| u32::try_from(ifd.tile_index(tx, ty, plane)).ok())
+                        .flatten(),
+                );
+            }
+        }
+    }
+}
+
 #[inline]
 pub(crate) fn decode_mask_for_ifd(ifd: &cogzilla_tiff::IfdMeta, need_validity: bool) -> DecodeMask {
     DecodeMask::from_validity_need(cogzilla_io::ifd_has_alpha_or_mask(ifd), need_validity)
@@ -249,57 +361,35 @@ pub(super) async fn fetch_bbox_cog_tiles<S: CogBlockStore>(
     return_mask: bool,
     hole_cols: Option<(u32, u32)>,
 ) -> Result<Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>, TilerError> {
-    let in_hole = |tx: u32| hole_cols.is_some_and(|(a, b)| (a..=b).contains(&tx));
-    let hole_w = hole_cols.map_or(0, |(a, b)| b - a + 1).min(tx1 - tx0 + 1);
+    let window = TileWindow::new(tx0, ty0, tx1, ty1);
     // Only blocks actually fetched count against MAX_BLOCKS_PER_REQUEST; the indices vectors
     // stay full-grid-shaped (hole columns are `None`) so tile lookup is unchanged.
-    let grid_len = ((tx1 - tx0 + 1) * (ty1 - ty0 + 1)) as usize;
-    let fetched_len = ((tx1 - tx0 + 1 - hole_w) * (ty1 - ty0 + 1)) as usize;
+    let grid_len = window.grid_len();
     let ifd = &cogs[0].index.ifds[ifd_idx];
     if cogs.len() == 1 {
-        let planned_blocks = fetched_len.saturating_mul(if is_single_planar {
+        let planes = if is_single_planar {
             planar_bands.len().max(1)
         } else {
             1
-        });
-        if planned_blocks > cogzilla_io::MAX_BLOCKS_PER_REQUEST {
-            return Err(TilerError::BadRequest(format!(
-                "bbox request spans {planned_blocks} source blocks, exceeding limit ({})",
-                cogzilla_io::MAX_BLOCKS_PER_REQUEST
-            )));
-        }
-        let mut indices = Vec::with_capacity(grid_len);
+        };
+        window.check_budget(planes, hole_cols, "")?;
         let bands: &[u16] = if is_single_planar { planar_bands } else { &[0] };
+        let mut indices = Vec::with_capacity(grid_len.saturating_mul(bands.len()));
         for &band in bands {
-            for ty in ty0..=ty1 {
-                for tx in tx0..=tx1 {
-                    indices.push((!in_hole(tx)).then(|| ifd.tile_index(tx, ty, band) as u32));
-                }
-            }
+            window.push_plane_indices(ifd, band, hole_cols, &mut indices);
         }
         return Ok(vec![
             fetch_blocks_for_mask_mode(engine, &cogs[0], ifd_idx, &indices, return_mask).await?,
         ]);
     }
-    if fetched_len > cogzilla_io::MAX_BLOCKS_PER_REQUEST {
-        return Err(TilerError::BadRequest(format!(
-            "bbox request spans {fetched_len} source blocks per asset, exceeding limit ({})",
-            cogzilla_io::MAX_BLOCKS_PER_REQUEST
-        )));
-    }
+    window.check_budget(1, hole_cols, " per asset")?;
     let mut per_cog_indices: Vec<Vec<Option<u32>>> = Vec::with_capacity(cogs.len());
     for (slot, c) in cogs.iter().enumerate() {
         let c_ifd = &c.index.ifds[ifd_idx];
         let plane = multi_slot_bands
             .filter(|_| c_ifd.planar_config == PlanarConfig::Planar)
             .map_or(0, |slots| slots[slot]);
-        let mut indices = Vec::with_capacity(grid_len);
-        for ty in ty0..=ty1 {
-            for tx in tx0..=tx1 {
-                indices.push((!in_hole(tx)).then(|| c_ifd.tile_index(tx, ty, plane) as u32));
-            }
-        }
-        per_cog_indices.push(indices);
+        per_cog_indices.push(window.plane_indices(c_ifd, plane, hole_cols));
     }
     Ok(futures_util::future::try_join_all(
         cogs.iter().zip(per_cog_indices.iter()).map(|(c, indices)| {
