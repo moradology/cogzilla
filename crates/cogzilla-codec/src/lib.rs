@@ -3368,11 +3368,12 @@ fn apply_rgba_alpha_if_present(
         }
     }
 
-    if !apply_alpha_mask {
-        return;
-    }
+    // #3100: Associated alpha (ExtraSamples=1) is a color encoding on the `base_samples` color
+    // channels, not masking — unpremultiply unconditionally (even under `IgnoreAlpha` / `Unmasked`),
+    // and never touch unrelated extra bands (e.g. RGB+NIR+Alpha).
     let needs_unpremul = alpha_kind == AlphaKind::Associated;
-    if !needs_unpremul && alpha_is_all_opaque(&bands[alpha_idx]) {
+    let base_samples = bands.len().saturating_sub(ifd.extra_samples.len());
+    if !needs_unpremul && (!apply_alpha_mask || alpha_is_all_opaque(&bands[alpha_idx])) {
         return;
     }
     let (before, rest) = bands.split_at_mut(alpha_idx);
@@ -3380,11 +3381,11 @@ fn apply_rgba_alpha_if_present(
         return;
     };
     if needs_unpremul {
-        for b in before.iter_mut().chain(after.iter_mut()) {
+        for b in before.iter_mut().take(base_samples) {
             unpremultiply_associated_alpha_band(b, &alpha_band.data, ifd.sample_type);
         }
     }
-    if !alpha_is_all_opaque(alpha_band) {
+    if apply_alpha_mask && !alpha_is_all_opaque(alpha_band) {
         for b in before.iter_mut().chain(after.iter_mut()) {
             apply_alpha_data_to_band(b, &alpha_band.data);
         }
@@ -3393,6 +3394,8 @@ fn apply_rgba_alpha_if_present(
 
 /// Convert premultiplied (`ExtraSamples=1`) color samples to straight RGB/gray (#3100).
 /// Leaves fully opaque (`alpha == alpha_max`) and fully transparent (`alpha == 0`) pixels untouched.
+/// When a `U8`/`U16` band carries an explicit `nodata` sentinel, promotes to `F32` before
+/// unpremultiplying so valid straight samples can never collide with the packed nodata sentinel.
 fn unpremultiply_associated_alpha_band(
     band: &mut DecodedBand,
     alpha: &BandData,
@@ -3427,13 +3430,8 @@ fn unpremultiply_associated_alpha_band(
         }
     };
     match &mut band.data {
-        BandData::U8 { data, nodata } => {
-            let nd = *nodata;
+        BandData::U8 { data, nodata: None } => {
             for (i, px) in data.iter_mut().enumerate() {
-                if nd == Some(*px) {
-                    observe(f32::NAN);
-                    continue;
-                }
                 if i < n {
                     let a = alpha.get_f64(i);
                     if a.is_finite() && a > 0.0 && a < alpha_max {
@@ -3445,13 +3443,8 @@ fn unpremultiply_associated_alpha_band(
                 observe(f32::from(*px));
             }
         }
-        BandData::U16 { data, nodata } => {
-            let nd = *nodata;
+        BandData::U16 { data, nodata: None } => {
             for (i, px) in data.iter_mut().enumerate() {
-                if nd == Some(*px) {
-                    observe(f32::NAN);
-                    continue;
-                }
                 if i < n {
                     let a = alpha.get_f64(i);
                     if a.is_finite() && a > 0.0 && a < alpha_max {
@@ -3491,7 +3484,9 @@ fn unpremultiply_associated_alpha_band(
                 if i < n && px.is_finite() {
                     let a = alpha.get_f64(i);
                     if a.is_finite() && a > 0.0 && a < alpha_max {
-                        *px = (f64::from(*px) * alpha_max / a) as f32;
+                        *px = (f64::from(*px) * alpha_max / a)
+                            .round()
+                            .clamp(0.0, alpha_max) as f32;
                     }
                 }
                 observe(*px);

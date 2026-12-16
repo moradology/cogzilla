@@ -415,16 +415,20 @@ pub(crate) fn cog_index(v: ch::CogIndex) -> Result<CogIndex, TiffError> {
             let base = spp - extra_len;
             let mut changed = false;
             for (pos, es) in meta_ifd.extra_samples.iter_mut().enumerate() {
-                if (*es == 1 || *es == 2)
-                    && let Some(band) = parts.bands.get(base + pos)
+                if let Some(band) = parts.bands.get(base + pos)
                     && let Some((_, ci)) = band
                         .metadata
                         .iter()
                         .find(|(k, _)| k.eq_ignore_ascii_case("colorinterp"))
-                    && !ci.trim().eq_ignore_ascii_case("alpha")
                 {
-                    *es = 0;
-                    changed = true;
+                    let is_alpha = ci.trim().eq_ignore_ascii_case("alpha");
+                    if (*es == 1 || *es == 2) && !is_alpha {
+                        *es = 0;
+                        changed = true;
+                    } else if *es == 0 && is_alpha {
+                        *es = 2;
+                        changed = true;
+                    }
                 }
             }
             if changed {

@@ -579,7 +579,7 @@ fn f32_plane_to_le_bytes_encode_zarr_npy_and_resolve_zarr_tif_dtype() {
     };
     assert_eq!(
         resolve_zarr_tif_dtype(SampleType::Uint8, &opts, Some(&spec_alg), false),
-        SampleType::Float32
+        SampleType::Uint8
     );
 }
 

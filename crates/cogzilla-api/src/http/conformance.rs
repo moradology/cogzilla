@@ -220,3 +220,53 @@ async fn mosaicjson_mean_terrarium_composites_elevations_before_rgb_encoding_329
     assert_eq!(status_png, StatusCode::OK);
     assert_eq!(&body_png[..8], b"\x89PNG\r\n\x1a\n");
 }
+
+#[tokio::test]
+async fn zarr_bbox_algorithms_emit_uint8_and_support_cast_and_reductions_3297() {
+    let engine = test_engine();
+    let zarr_dir = std::env::temp_dir().join(format!(
+        "cogzilla_conformance_zarr_alg_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&zarr_dir);
+    std::fs::create_dir_all(&zarr_dir).expect("create zarr temp dir");
+    let zarr_vals: [f32; 16] = [843.04_f32; 16];
+    let zarr_url = write_geo_zarr_v3(&zarr_dir, &zarr_vals);
+    let enc_url = percent_encode_param(&zarr_url);
+
+    // #3297: floor/ceil/cast emit uint8 |u1 with NumPy wrapping (843.04 -> floor=75, ceil=76, cast=75).
+    for (alg, expected) in [("floor", 75u8), ("ceil", 76u8), ("cast", 75u8)] {
+        let uri = format!(
+            "/zarr/bbox/0,0,4,4/4x4.npy?url={enc_url}&variable=band&algorithm={alg}"
+        );
+        let (status, _, body) = send_req(&engine, Method::GET, &uri, &[], Bytes::new()).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "zarr algorithm={alg} failed: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(&body[..6], b"\x93NUMPY");
+        let hdr_len = u16::from_le_bytes([body[8], body[9]]) as usize;
+        let hdr = std::str::from_utf8(&body[10..10 + hdr_len]).expect("utf8 npy header");
+        assert!(hdr.contains("|u1"), "algorithm={alg} must emit uint8: {hdr}");
+        let payload = &body[10 + hdr_len..];
+        assert_eq!(payload[0], expected, "algorithm={alg} wrapped value mismatch");
+    }
+
+    // #3297: min/max/mean/sum are accepted on single-band Zarr (200 OK).
+    for alg in ["min", "max", "mean", "sum"] {
+        let uri = format!(
+            "/zarr/bbox/0,0,4,4/4x4.npy?url={enc_url}&variable=band&algorithm={alg}"
+        );
+        let (status, _, body) = send_req(&engine, Method::GET, &uri, &[], Bytes::new()).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "zarr algorithm={alg} failed: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&zarr_dir);
+}
