@@ -12,7 +12,7 @@ use std::cell::RefCell;
 mod rewrite_tags;
 use rewrite_tags::RewriteTags;
 mod validity_plan;
-use cogzilla_raster::{BandValidityRule, NumericEligibility, Opacity, SampleValidity};
+use cogzilla_raster::{BandValidityRule, NodataFill, NumericEligibility, Opacity, SampleValidity};
 use validity_plan::{MaskPlacement, OutputEncoding, OverviewValidity, TiffValidityPlan};
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -2227,11 +2227,11 @@ enum SampleSource {
 
 /// Configuration for [`write_typed_sample_stream`].
 #[derive(Clone, Copy)]
-struct TypedSampleStreamConfig {
+struct TypedSampleStreamConfig<'a> {
     total_samples: usize,
     kind: cogzilla_raster::SampleType,
     mask: bool,
-    nodata_fill: Option<f64>,
+    nodata_fill: NodataFill<'a>,
     source: SampleSource,
 }
 
@@ -2240,7 +2240,8 @@ struct TypedSampleStreamConfig {
 /// appends them to `buf`.
 fn write_typed_sample_stream(
     buf: &mut BytesMut,
-    cfg: TypedSampleStreamConfig,
+    cfg: TypedSampleStreamConfig<'_>,
+    band_of: impl Fn(usize) -> usize,
     is_mask: impl Fn(usize) -> bool,
     read_mask_for: impl Fn(usize) -> f64,
     read_sample: impl Fn(usize) -> f64,
@@ -2269,11 +2270,10 @@ fn write_typed_sample_stream(
             for i in 0..total_samples {
                 let v = read_sample(i);
                 let x: $t = if !is_mask(i) {
-                    let val = if !mask && v.is_nan() {
-                        nodata_fill.unwrap_or(v)
+                    let val = if v.is_nan() {
+                        nodata_fill.missing(band_of(i), mask.then(|| read_mask_for(i)))
                     } else {
-                        let mask_sample = (mask && v.is_nan()).then(|| read_mask_for(i));
-                        cogzilla_raster::retype_value_with_mask(v, mask_sample, nodata_fill)
+                        v
                     };
                     let val = if nan_to_zero_for_int && !is_float && val.is_nan() { 0.0 } else { val };
                     cast(prepare(i, val))
@@ -2568,11 +2568,11 @@ pub fn try_reencode_staged_geotiff_if_needed(
 ///
 /// Unavailable Zstd falls back to Deflate, then to uncompressed. To require the
 /// requested codec, call [`GeoTiffWriteOptions::require_compression`] first.
-pub fn retype_f32_geotiff_with_options(
+pub fn retype_f32_geotiff_with_options<'a>(
     tif: &[u8],
     kind: cogzilla_raster::SampleType,
     mask: bool,
-    nodata_fill: Option<f64>,
+    nodata_fill: impl Into<NodataFill<'a>>,
     prepare: impl Fn(f64) -> f64,
     options: GeoTiffWriteOptions,
 ) -> Option<Bytes> {
@@ -2581,15 +2581,15 @@ pub fn retype_f32_geotiff_with_options(
 
 /// As in [`retype_f32_geotiff_with_options`], with the zero-based data band
 /// passed to the preparation callback for independent per-band scaling.
-pub fn retype_f32_geotiff_by_band(
+pub fn retype_f32_geotiff_by_band<'a>(
     tif: &[u8],
     kind: cogzilla_raster::SampleType,
     mask: bool,
-    nodata_fill: Option<f64>,
+    nodata_fill: impl Into<NodataFill<'a>>,
     prepare: impl Fn(usize, f64) -> f64,
     options: GeoTiffWriteOptions,
 ) -> Option<Bytes> {
-    retype_by_band(tif, kind, mask, nodata_fill, prepare, options, false)
+    retype_by_band(tif, kind, mask, nodata_fill.into(), prepare, options, false)
 }
 
 /// Rescale expression outputs, zeroing the entire pixel on missing input
@@ -2604,7 +2604,7 @@ pub fn rescale_f32_expression_geotiff(
         tif,
         cogzilla_raster::SampleType::Uint8,
         mask,
-        None,
+        NodataFill::Uniform(None),
         prepare,
         options,
         !mask,
@@ -2615,7 +2615,7 @@ fn retype_by_band(
     tif: &[u8],
     kind: cogzilla_raster::SampleType,
     mask: bool,
-    nodata_fill: Option<f64>,
+    nodata_fill: NodataFill<'_>,
     prepare: impl Fn(usize, f64) -> f64,
     options: GeoTiffWriteOptions,
     shared_validity: bool,
@@ -2641,10 +2641,13 @@ fn retype_by_band(
         return None;
     }
     let data_bands = if input_alpha { bands - 1 } else { bands };
-    let encoding = OutputEncoding::typed(data_bands, kind, mask, nodata_fill);
+    let encoding = OutputEncoding::typed(data_bands, kind, mask, nodata_fill.uniform());
     let mask_placement = encoding.placement;
     let out_bands_us = usize::from(encoding.out_bands);
-    let nodata_fill = encoding.fill;
+    let nodata_fill = match nodata_fill {
+        NodataFill::Uniform(_) => NodataFill::Uniform(encoding.fill),
+        per_band => per_band,
+    };
     let planar = matches!(ifd.planar_config, crate::PlanarConfig::Planar);
     let layout = if planar {
         GeoTiffLayout::Planar
@@ -2741,6 +2744,7 @@ fn retype_by_band(
                             nodata_fill,
                             source: SampleSource::Retyped,
                         },
+                        band_of_out,
                         is_mask,
                         |i| read_mask_px(px_of_out(i)),
                         |i| {
@@ -3009,9 +3013,10 @@ pub fn write_geotiff_typed_f64_affine_with_options(
                     total_samples,
                     kind,
                     mask: return_mask,
-                    nodata_fill: nodata,
+                    nodata_fill: nodata.into(),
                     source: SampleSource::Gridded,
                 },
+                |i| i / pixels,
                 is_mask,
                 |i| if px_valid(i % pixels) { 255.0 } else { 0.0 },
                 |i| {
@@ -3206,13 +3211,14 @@ fn try_write_geotiff_typed_f32_chw_placed_with_options(
                     total_samples,
                     kind,
                     mask: return_mask,
-                    nodata_fill,
+                    nodata_fill: nodata_fill.into(),
                     source: if alpha_plane.is_some() {
                         SampleSource::ChwAlphaMask
                     } else {
                         SampleSource::ChwBinaryMask
                     },
                 },
+                |i| i % spp_us,
                 is_mask,
                 |i| read_px_mask(i / spp_us),
                 |i| {

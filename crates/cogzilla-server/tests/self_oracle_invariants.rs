@@ -1890,6 +1890,184 @@ fn invariant_3_mosaic_scene_order_commutativity_and_dtype_widening() {
 // Invariant 4: Exact `unscale=true` Affine Law
 // ---------------------------------------------------------------------------
 
+fn decode_unscaled_array(
+    body: &[u8],
+    bands: usize,
+    w: usize,
+    h: usize,
+    masked: bool,
+    uri: &str,
+) -> (Vec<f32>, Option<Vec<bool>>) {
+    let (data, mask) = if uri.contains(".npy?") {
+        let npy = decode_typed_npy(body, bands, w, h, masked, uri);
+        (npy.data, npy.mask)
+    } else {
+        let tif = decode_typed_geotiff(body, uri);
+        assert_eq!(tif.nodata_str, None, "{uri}");
+        assert_eq!(tif.has_mask_ifd, masked, "{uri}");
+        assert!(!tif.has_alpha_band, "{uri}");
+        (tif.data, masked.then_some(tif.valid))
+    };
+    let TypedArray::F32(values) = data else {
+        panic!("expected float32 for {uri}")
+    };
+    assert_eq!(values.len(), bands * w * h, "{uri}");
+    (values, mask)
+}
+
+#[test]
+fn unscale_int16_and_nan_nodata() {
+    run_with_stack(|| async {
+        let tmp = TempDir::new("3256_nodata_types");
+        let engine = test_engine();
+        let metadata = r#"<GDALMetadata><Item name="SCALE" role="scale" sample="1">0.01</Item></GDALMetadata>"#;
+        let base = || {
+            GeoTiffBuilder::new(2, 1)
+                .bands(2)
+                .gdal_metadata(metadata)
+                .geo_4326_bbox([0., 0., 2., 1.])
+        };
+        let int = tmp.join("int16.tif");
+        base()
+            .bps(16)
+            .sample_format(2)
+            .nodata("-9999")
+            .pixels_bytes(
+                [1i16, -9999, 2, 300]
+                    .into_iter()
+                    .flat_map(i16::to_le_bytes)
+                    .collect(),
+            )
+            .write(&int);
+        let override_path = tmp.join("override.tif");
+        base()
+            .nodata("-9999")
+            .pixels_f32(&[1., -50., 2., -9999.])
+            .write(&override_path);
+        let nan = tmp.join("nan.tif");
+        base()
+            .nodata("nan")
+            .pixels_f32(&[1., f32::NAN, 2., 300.])
+            .write(&nan);
+        for ext in ["npy", "tif"] {
+            for (path, query, expected, other) in [
+                (&int, "", -99.99, 3.),
+                (&nan, "", f32::NAN, 3.),
+                (&override_path, "&nodata=-50", -0.5, -99.99),
+            ] {
+                let url = encode_url_param(&path.to_string_lossy());
+                let uri = format!(
+                    "/cog/preview/2x1.{ext}?url={url}&unscale=true&return_mask=true{query}"
+                );
+                let body = get_ok(&engine, &uri).await;
+                let (values, mask) = decode_unscaled_array(&body, 2, 2, 1, true, &uri);
+                assert_eq!(mask.unwrap(), [true, true], "{uri}");
+                assert_eq!(&values[..2], &[1., 2.], "{uri}");
+                assert!(
+                    values[2] == expected || (values[2].is_nan() && expected.is_nan()),
+                    "{uri}: {values:?}"
+                );
+                assert_eq!(values[3], other, "{uri}");
+            }
+        }
+    });
+}
+
+// #3256: a valid dataset mask can hide missing samples in individual bands.
+#[test]
+fn unscale_partial_band_nodata_across_cog_routes() {
+    run_with_stack(|| async {
+        let tmp = TempDir::new("3256_partial_nodata");
+        let engine = test_engine();
+        // Exactly one WorldCRS84Quad tile. Each source row expands to 64 tile rows.
+        let path = tmp.join("partial.tif");
+        let nd = -9999.0;
+        let rows = [[4., 5., 6.], [4., nd, 6.], [nd, 5., nd], [nd; 3]];
+        GeoTiffBuilder::new(4, 4)
+            .bands(3)
+            .nodata("-9999")
+            .gdal_metadata(
+                r#"<GDALMetadata>
+                <Item name="SCALE" role="scale" sample="0">-2</Item>
+                <Item name="OFFSET" role="offset" sample="0">8</Item>
+                <Item name="SCALE" role="scale" sample="1">2</Item>
+                <Item name="OFFSET" role="offset" sample="1">-3</Item>
+                <Item name="SCALE" role="scale" sample="2">0.5</Item>
+                <Item name="OFFSET" role="offset" sample="2">1</Item>
+            </GDALMetadata>"#,
+            )
+            .geo_4326_bbox([0., 0., 45., 45.])
+            .pixels_f32(
+                &rows
+                    .iter()
+                    .flat_map(|row| row.repeat(4))
+                    .collect::<Vec<_>>(),
+            )
+            .write(&path);
+        let url = encode_url_param(&path.to_string_lossy());
+        let polygon = json!({"type":"Polygon","coordinates":[[[0,0],[45,0],[45,45],[0,45],[0,0]]]});
+        let scaled = [
+            [0., 7., 4.],
+            [0., -20001., 4.],
+            [20006., 7., -4998.5],
+            [f32::NAN; 3],
+        ];
+        for (route, side) in [
+            ("preview/4x4", 4),
+            ("bbox/0,0,45,45/4x4", 4),
+            ("feature/4x4", 4),
+            ("tiles/WorldCRS84Quad/2/4/1", 256),
+        ] {
+            for ext in ["npy", "tif"] {
+                for (query, bands, masked) in [
+                    ("unscale=true", &[0, 1, 2][..], true),
+                    ("unscale=true&bidx=3&bidx=2", &[2, 1], true),
+                    ("unscale=true&return_mask=false", &[0, 1, 2], false),
+                    ("unscale=false", &[0, 1, 2], true),
+                ] {
+                    let uri = format!("/cog/{route}.{ext}?url={url}&resampling=nearest&{query}");
+                    let body = if route.starts_with("feature") {
+                        let resp = Box::pin(common::post_json_raw(&engine, &uri, &polygon)).await;
+                        assert_eq!(
+                            resp.status,
+                            StatusCode::OK,
+                            "{uri}: {}",
+                            String::from_utf8_lossy(&resp.body)
+                        );
+                        resp.body
+                    } else {
+                        get_ok(&engine, &uri).await
+                    };
+                    let (values, mask) =
+                        decode_unscaled_array(&body, bands.len(), side, side, masked, &uri);
+                    let pixels = side * side;
+                    for px in 0..pixels {
+                        let row = px * 4 / pixels;
+                        if let Some(valid) = &mask {
+                            assert_eq!(valid[px], row != 3, "{uri} pixel {px}");
+                        }
+                        for (out, &band) in bands.iter().enumerate() {
+                            let expected = if row == 3 || (!masked && rows[row][band] == nd) {
+                                f32::NAN
+                            } else if query == "unscale=false" {
+                                rows[row][band]
+                            } else {
+                                scaled[row][band]
+                            };
+                            let actual = values[out * pixels + px];
+                            assert!(
+                                actual == expected || (actual.is_nan() && expected.is_nan()),
+                                "{uri} pixel {px} band {} expected {expected}, got {actual}",
+                                band + 1
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
 #[test]
 fn invariant_4_unscale_affine_law() {
     run_with_stack(|| async {

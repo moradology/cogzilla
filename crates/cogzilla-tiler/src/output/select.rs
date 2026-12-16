@@ -146,11 +146,11 @@ pub fn array_in_its_type(
 /// numpy's `astype` puts it ([`crate::array_type::astype`]).
 ///
 /// On fallback, staged TIFFs keep their sample type and receive the requested encoding.
-pub fn array_in_its_type_rounded(
+pub fn array_in_its_type_rounded<'a>(
     data: Bytes,
     kind: Option<SampleType>,
     mask: bool,
-    nodata_fill: Option<f64>,
+    nodata_fill: impl Into<cogzilla_raster::NodataFill<'a>>,
     rounding: Option<fn(f64) -> f64>,
     tiff_options: GeoTiffWriteOptions,
 ) -> Bytes {
