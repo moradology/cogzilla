@@ -929,7 +929,13 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         false
     };
 
-    let halo_ring = (halo_out_px > 0 && (w < 2 || h < 2) && !empty_but_overlapping).then(|| {
+    let same_projected_crs = !crs.is_geographic() && dst_crs == crs;
+    let nonlinear_mapping = !direct_grid
+        && (!same_projected_crs || rpc_ctx.is_some() || ifd.gcp_poly.is_some());
+    let halo_ring = (halo_out_px > 0
+        && (w < 2 || h < 2 || nonlinear_mapping)
+        && !empty_but_overlapping)
+        .then(|| {
         let full_res = primary.index.full_res();
         let uv_ctx = crate::geo::DstToIfdUvContext {
             dst_crs,
@@ -942,7 +948,6 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
             rpc_scale_x: (full_res.width as f64) / (ifd.width.max(1) as f64),
             rpc_scale_y: (full_res.height as f64) / (ifd.height.max(1) as f64),
         };
-        let same_projected_crs = !crs.is_geographic() && dst_crs == crs;
         let halo = halo_out_px;
         let (rw, rh) = (w + 2 * halo, h + 2 * halo);
         let mut uv = Vec::with_capacity(rw * rh);

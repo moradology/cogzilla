@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::ortho::OrthoOptions;
 
 pub use crate::shims::MAX_CONTOUR_LEVELS;
+pub use grid::{SizingSpec, TargetGrid};
 
 /// Band or derived-band selection for [`crate::DatasetReader::read`].
 #[derive(Debug, Clone, Default)]
@@ -464,6 +465,36 @@ impl RenderStyle {
     /// mosaic writes the height into what no scene filled, which is where TiTiler applies it
     /// (to the merged picture).
     #[cfg(feature = "mosaic")]
+    /// When folding a non-`First` mosaic with [`RenderStyle::Terrain`] (`terrarium`/`terrainrgb`),
+    /// return the 1-band scalar elevation style to acquire per scene BEFORE compositing so
+    /// `pixel_selection` composites elevations rather than base-256 RGB bytes (#3294).
+    pub(crate) fn terrain_elevation_scene_style(&self) -> Option<Self> {
+        match self {
+            Self::Terrain {
+                band_1based, math, ..
+            } => Some(match math {
+                #[cfg(feature = "expr-vm")]
+                Some(prog) => Self::ExprVm {
+                    prog: prog.clone(),
+                    rescale: (0.0, 255.0),
+                    colormap: ColormapName::Grayscale,
+                },
+                #[cfg(not(feature = "expr-vm"))]
+                Some(_) => Self::SingleBand {
+                    band_1based: *band_1based,
+                    rescale: (0.0, 255.0),
+                    colormap: ColormapName::Grayscale,
+                },
+                None => Self::SingleBand {
+                    band_1based: *band_1based,
+                    rescale: (0.0, 255.0),
+                    colormap: ColormapName::Grayscale,
+                },
+            }),
+            _ => None,
+        }
+    }
+
     pub(crate) fn drop_terrain_nodata_height(&mut self) {
         if let Self::Terrain { algorithm, .. } = self {
             *algorithm = algorithm.without_nodata_height();

@@ -531,3 +531,37 @@ fn an_infinity_is_no_value_in_every_paint() {
         }
     }
 }
+
+#[test]
+fn paint_selected_encodes_composited_terrain_elevations_post_fold_3294() {
+    // #3294 reproducer: mean elevation = 334.36 m across scenes crossing 256 m boundary.
+    // Terrarium encoding of 334.36 m: v = 334.36 + 32768 = 33102.36 -> R=129, G=78, B=92/93.
+    let style = RenderStyle::Terrain {
+        band_1based: 1,
+        algorithm: cogzilla_kernel::DemAlgorithm::Terrarium {
+            nodata_height: None,
+        },
+        math: None,
+    };
+    let selected = Selected {
+        bands: 1,
+        values: vec![334.36_f32, f32::NAN],
+    };
+    let rgba = paint_selected(
+        selected,
+        2,
+        &style,
+        &[],
+        cogzilla_kernel::ColormapName::Grayscale,
+        None,
+        None,
+    );
+    assert_eq!(rgba.len(), 8);
+    // Pixel 0: valid 334.36 m -> R=129, G=78, B=92 or 93, A=255
+    assert_eq!(rgba[0], 129);
+    assert_eq!(rgba[1], 78);
+    assert!((rgba[2] as i32 - 92).abs() <= 1, "got B={}", rgba[2]);
+    assert_eq!(rgba[3], 255);
+    // Pixel 1: NaN with nodata_height=None -> transparent
+    assert_eq!(rgba[7], 0);
+}

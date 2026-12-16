@@ -11,6 +11,63 @@ use cogzilla_tms::GeoBox;
 
 use crate::error::TilerError;
 
+/// Request sizing inputs for [`TargetGrid::plan`] (#3303).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SizingSpec {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub max_size: crate::MaxSize,
+}
+
+/// Resolved output grid and halo-expanded acquisition window for a single render request (#3303).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TargetGrid {
+    pub output: GeoBox,
+    pub acquisition: GeoBox,
+    pub halo_px: u32,
+}
+
+impl TargetGrid {
+    /// Plan a validated north-up destination [`GeoBox`] and halo-expanded acquisition window
+    /// using the single shared sizing rules in [`crate::plan::dims`].
+    ///
+    /// - When `native_dims` is `Some((nw, nh))`, uses [`crate::plan::dims::preview_dims`]
+    ///   (ceil on derived axis, no upsampling past native under `max_size`).
+    /// - When `native_dims` is `None`, uses [`crate::plan::dims::bbox_aspect_dims`].
+    pub fn plan(
+        extent: [f64; 4],
+        crs: CrsModel,
+        native_dims: Option<(u32, u32)>,
+        sizing: SizingSpec,
+        halo_px: u32,
+    ) -> Result<Self, TilerError> {
+        let max_raw = sizing.max_size.as_limit().map_or(0, std::num::NonZeroU32::get);
+        let (w, h) = match native_dims {
+            Some((nw, nh)) => {
+                crate::plan::dims::preview_dims(nw, nh, max_raw, sizing.width, sizing.height)
+            }
+            None => crate::plan::dims::bbox_aspect_dims(extent, max_raw, sizing.width, sizing.height),
+        };
+        let output = GeoBox::from_bounds(
+            cogzilla_raster::Bounds::from_array(extent),
+            crs,
+            cogzilla_raster::Size::new(w, h),
+        )
+        .map_err(|e| TilerError::BadRequest(e.to_string()))?;
+        let validated = ValidatedGrid::try_new(&output)?;
+        let acquisition = if halo_px > 0 {
+            validated.padded_geobox(halo_px)?
+        } else {
+            output.clone()
+        };
+        Ok(Self {
+            output,
+            acquisition,
+            halo_px,
+        })
+    }
+}
+
 /// Orientation classification of a [`ValidatedGrid`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GridOrientation {
