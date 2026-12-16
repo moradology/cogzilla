@@ -2052,3 +2052,71 @@ async fn exact_stack_restores_each_native_sentinel_in_slot_order() {
         [second, first - 1, first, first - 1]
     );
 }
+
+#[cfg(feature = "expr-vm")]
+#[tokio::test]
+async fn wide_expression_tile_uses_vm_band_order_and_one_output_plane_3232() {
+    use crate::{ExprProgram, RenderStyle, TileRequest};
+    use cogzilla_kernel::{ColormapName, OutputFormat};
+    let tile = cogzilla_proj::TileCoord::new(8, 41, 90);
+    let store = MemoryByteStore::new();
+    let base = 1e12 + 0.25;
+    store.insert(
+        "mem://expr.tif",
+        RawTiffBuilder::new(2, 2)
+            .geo_bbox(3857, cogzilla_proj::tile_bounds_3857(tile).to_array())
+            .bands(2)
+            .nodata("-9999")
+            .pixels_f64(&[
+                base,
+                base + 1.,
+                base,
+                base + 2.,
+                base,
+                base + 3.,
+                base,
+                -9999.,
+            ])
+            .build(),
+    );
+    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+    let cog = ctx.open_cog("mem://expr.tif").await.unwrap();
+    for format in [OutputFormat::RawF64, OutputFormat::NpyF64] {
+        let req = TileRequest {
+            tile,
+            tile_size: 256,
+            bands: RenderStyle::ExprVm {
+                prog: ExprProgram::compile("b2 - b1").unwrap(),
+                rescale: (0., 1.),
+                colormap: ColormapName::Grayscale,
+            },
+            resample: ResampleMode::Nearest,
+            format,
+            unscale: false,
+        };
+        let bytes = ctx
+            .render_tile_with_ortho(&cog, &req, &OrthoOptions::default())
+            .await
+            .unwrap();
+        let pixels = 256 * 256;
+        let raw = if format == OutputFormat::NpyF64 {
+            let (header, raw) = parse_npy(&bytes);
+            assert!(
+                header.contains("<f8") && header.contains("(2, 256, 256)"),
+                "{header}"
+            );
+            let (data, mask) = raw.split_at(pixels * 8);
+            let mask = decode_raw_f64(mask);
+            assert_eq!(mask.len(), pixels);
+            assert_eq!(mask[0], f64::MAX);
+            assert_eq!(mask[pixels - 1], f64::MIN);
+            data
+        } else {
+            bytes.as_ref()
+        };
+        let values = decode_raw_f64(raw);
+        assert_eq!(values.len(), pixels);
+        assert_eq!([values[0], values[255], values[pixels - 256]], [1., 2., 3.]);
+        assert!(values[pixels - 1].is_nan());
+    }
+}

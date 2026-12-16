@@ -331,9 +331,17 @@ fn zarr_wide_f64_dtype_and_encode_zarr_f64_plane_handle_wide_cf_unscale_and_form
             None
         );
     }
+    let math = ZarrRenderSpec {
+        expr: Some(ZarrRenderSpec::compile_single_band_expr("b1 + 1.0").unwrap()),
+        ..ZarrRenderSpec::default()
+    };
+    assert_eq!(
+        zarr_wide_f64_dtype(&i32_meta, &default_opts, &math, &single),
+        Some(SampleType::Float64)
+    );
     for spec in [
         ZarrRenderSpec {
-            expr: Some(ZarrRenderSpec::compile_single_band_expr("b1 + 1.0").unwrap()),
+            expr: Some(ZarrRenderSpec::compile_single_band_expr("focal_mean(b1, 1)").unwrap()),
             ..ZarrRenderSpec::default()
         },
         ZarrRenderSpec {

@@ -1198,7 +1198,7 @@ async fn raw_f64_unscale_and_styled_f32_fallbacks() {
         .unwrap();
     assert_eq!(decode_f64(&raw_cf), expected_vals);
 
-    // ExprVm style (`b1 + 1`) bypasses exact_f64, computes in f32, and widens to <f8 NpyF64 and 8B RawF64
+    // Pointwise math on a wide source uses the same f64 sampler for NPY and raw output.
     #[cfg(feature = "expr-vm")]
     {
         let expr = RenderStyle::ExprVm {
@@ -1221,7 +1221,7 @@ async fn raw_f64_unscale_and_styled_f32_fallbacks() {
         let header = npy_header_str(&npy);
         assert!(
             header.contains("<f8"),
-            "NpyF64 fallback should widen to <f8, got: {header}"
+            "NpyF64 expression should produce <f8, got: {header}"
         );
 
         let expr_raw_req = default_req(

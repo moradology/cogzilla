@@ -993,13 +993,15 @@ pub fn build_render_style(
         // Direct-band fast path for trivial `bN` expressions.
         // Keep `ExprVm` for unstyled, unscaled Uint8 requests so `wants_f32_geotiff`
         // (Uint8 GeoTIFF -> RawF32 -> Int32) and `has_embedded_palette` remain 100% exact.
+        // Wide expressions use a floating result even for a direct integer band.
+        let needs_math = (sample_type == SampleType::Uint8 && !pq.unscale)
+            || (cfg!(feature = "expr-vm") && sample_type.needs_f64());
         let can_direct_single = !sample_type.is_complex()
             && (pq.has_any_rescale
                 || !rescale_vals.is_empty()
                 || pq.colormap_explicit
                 || pq.has_custom_colormap
-                || pq.unscale
-                || !matches!(sample_type, SampleType::Uint8));
+                || !needs_math);
         if can_direct_single
             && let Some(b) = parse_trivial_band_ref(parts[0])
             && b <= usize::from(default_bands)

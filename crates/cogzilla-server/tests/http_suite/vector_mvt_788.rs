@@ -35,6 +35,8 @@ struct ParsedMvtLayer {
     version: u32,
     extent: u32,
     keys: Vec<String>,
+    values: Vec<Option<f64>>,
+    tags: Vec<Vec<usize>>,
     features: Vec<(u32, Vec<Vec<[i32; 2]>>)>,
 }
 
@@ -57,6 +59,8 @@ fn parse_layer(bytes: &[u8]) -> ParsedMvtLayer {
         version: 0,
         extent: 4096,
         keys: Vec::new(),
+        values: Vec::new(),
+        tags: Vec::new(),
         features: Vec::new(),
     };
     let mut pos = 0;
@@ -70,7 +74,10 @@ fn parse_layer(bytes: &[u8]) -> ParsedMvtLayer {
             }
             (2, 2) => {
                 let l = read_varint(bytes, &mut pos) as usize;
-                out.features.push(parse_feature(&bytes[pos..pos + l]));
+                let mut tags = Vec::new();
+                out.features
+                    .push(parse_feature(&bytes[pos..pos + l], &mut tags));
+                out.tags.push(tags);
                 pos += l;
             }
             (3, 2) => {
@@ -81,6 +88,11 @@ fn parse_layer(bytes: &[u8]) -> ParsedMvtLayer {
             }
             (4, 2) => {
                 let l = read_varint(bytes, &mut pos) as usize;
+                // Value.double_value (field 3, fixed64)
+                out.values.push(match &bytes[pos..pos + l] {
+                    [0x19, data @ ..] => Some(f64::from_le_bytes(data.try_into().unwrap())),
+                    _ => None,
+                });
                 pos += l;
             }
             (5, 0) => out.extent = read_varint(bytes, &mut pos) as u32,
@@ -91,7 +103,7 @@ fn parse_layer(bytes: &[u8]) -> ParsedMvtLayer {
     out
 }
 
-fn parse_feature(bytes: &[u8]) -> (u32, Vec<Vec<[i32; 2]>>) {
+fn parse_feature(bytes: &[u8], tags: &mut Vec<usize>) -> (u32, Vec<Vec<[i32; 2]>>) {
     let mut gtype = 0u32;
     let mut geom = Vec::new();
     let mut pos = 0;
@@ -103,7 +115,10 @@ fn parse_feature(bytes: &[u8]) -> (u32, Vec<Vec<[i32; 2]>>) {
             }
             (2, 2) => {
                 let l = read_varint(bytes, &mut pos) as usize;
-                pos += l;
+                let end = pos + l;
+                while pos < end {
+                    tags.push(read_varint(bytes, &mut pos) as usize);
+                }
             }
             (3, 0) => gtype = read_varint(bytes, &mut pos) as u32,
             (4, 2) => {
@@ -484,5 +499,174 @@ async fn mvt_contours_isobands_and_polygonize_across_cog_stac_and_zarr() {
             StatusCode::BAD_REQUEST,
             "expected 400 for {bad_raster}"
         );
+    }
+}
+
+fn assert_contour_labels(response: common::TestResp, expected: &[f64]) {
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+    let layers = parse_mvt_layers(&response.body);
+    assert_eq!(layers.len(), 1);
+    let layer = &layers[0];
+    assert_eq!(layer.features.len(), expected.len());
+    for ((kind, lines), (tags, level)) in layer.features.iter().zip(layer.tags.iter().zip(expected))
+    {
+        assert_eq!(*kind, 2);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(tags.len(), 2);
+        assert_eq!(layer.keys[tags[0]], "elevation");
+        assert_eq!(layer.values[tags[1]], Some(*level));
+    }
+}
+
+fn wide_cog(tmp: &TempDir, name: &str, left: f64, right: f64, uint: bool) -> String {
+    let path = tmp.join(name);
+    let values = [left, right, left, right];
+    let pixels: Vec<u8> = if uint {
+        values
+            .iter()
+            .flat_map(|v| (*v as u32).to_le_bytes())
+            .collect()
+    } else {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    };
+    common::write_stripped_geotiff(
+        &path,
+        &common::StrippedGeoTiffSpec {
+            width: 2,
+            height: 2,
+            bbox: tile_bounds_3857(TileCoord::new(8, 41, 90)).to_array(),
+            epsg: 3857,
+            bits_per_sample: if uint { 32 } else { 64 },
+            sample_format: if uint { 1 } else { 3 },
+        },
+        &pixels,
+    );
+    path.display().to_string()
+}
+
+#[tokio::test]
+async fn contour_lattice_labels_3232() {
+    let engine = test_engine();
+    let tmp = TempDir::new("lattice_3232");
+    let a = 41_943_363. * 0.1;
+    let b = (1u64 << 53) as f64;
+    for (name, left, right, inc, levels) in [
+        ("offset.tif", a - 0.1, a + 0.1, 0.1, vec![a]),
+        (
+            "binary.tif",
+            1e9,
+            1e9 + 0.125,
+            1. / 64.,
+            (1..=7).map(|i| 1e9 + f64::from(i) / 64.).collect(),
+        ),
+        ("duplicate.tif", b, b + 8., 1., vec![b + 2., b + 4., b + 6.]),
+    ] {
+        let url = wide_cog(&tmp, name, left, right, false);
+        let uri = format!(
+            "/cog/tiles/WebMercatorQuad/8/41/90.mvt?url={url}&resampling=nearest&algorithm=contours&increment={inc}&minz={}&maxz={}",
+            levels[0],
+            levels.last().unwrap()
+        );
+        assert_contour_labels(get(&engine, &uri).await, &levels);
+    }
+}
+
+#[tokio::test]
+async fn wide_cog_expression_tiles_3232() {
+    let engine = test_engine();
+    let tmp = TempDir::new("wide_expr_3232");
+    for (name, base, uint) in [("float.tif", 1e12 + 0.25, false), ("uint.tif", 3e9, true)] {
+        let url = wide_cog(&tmp, name, base, base + 8., uint);
+        let query = format!("url={url}&resampling=nearest&expression=b1*1");
+        let tile = "/cog/tiles/WebMercatorQuad/8/41/90";
+        let response = get(&engine, &format!("{tile}.npy?{query}")).await;
+        assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+        let npy = common::parse_npy(&response.body);
+        assert_eq!(npy.shape, [2, 256, 256]);
+        let data = npy.as_f64();
+        let (values, mask) = data.split_at(256 * 256);
+        for (i, value) in values.iter().enumerate() {
+            assert_eq!(*value, if i % 256 < 128 { base } else { base + 8. });
+            assert_eq!(mask[i], f64::MAX);
+        }
+        let level = base + 4.;
+        let uri = format!(
+            "{tile}.mvt?{query}&algorithm=contours&increment=0.25&minz={level}&maxz={level}"
+        );
+        assert_contour_labels(get(&engine, &uri).await, &[level]);
+    }
+}
+
+#[tokio::test]
+async fn wide_zarr_contour_tiles_3232() {
+    let engine = test_engine();
+    let tmp = TempDir::new("wide_zarr_3232");
+    let b = tile_bounds_3857(TileCoord::new(8, 41, 90));
+    let (west, south) = mercator_to_lonlat_deg(b.min_x, b.min_y);
+    let (east, north) = mercator_to_lonlat_deg(b.max_x, b.max_y);
+    for (name, dtype, row, query, level) in [
+        (
+            "float",
+            "<f8",
+            vec![1e9, 1e9 + 8.],
+            "expression=b1",
+            1e9 + 4.,
+        ),
+        (
+            "amplitude",
+            "<c16",
+            vec![1e9, 1e5, 1e9 + 8., 1e5],
+            "complex_mode=amplitude",
+            1e9 + 9.,
+        ),
+        (
+            "intensity",
+            "<c16",
+            vec![1e9, 1e5, 1e9 + 8., 1e5],
+            "complex_mode=intensity",
+            1e18 + 18e9,
+        ),
+    ] {
+        let path = tmp.join(format!("{name}.zarr"));
+        let data: Vec<u8> = row
+            .repeat(2)
+            .into_iter()
+            .flat_map(f64::to_le_bytes)
+            .collect();
+        cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
+            .lat_lon_f64(&[north, south], &[west, east])
+            .array_meta(
+                "v",
+                &[2, 2],
+                &[2, 2],
+                dtype,
+                &["y", "x"],
+                json!(null),
+                json!({}),
+            )
+            .chunk("v", &[0, 0], data)
+            .write_to_dir(&path);
+        let tile = "/zarr/tiles/WebMercatorQuad/8/41/90";
+        let args = format!(
+            "url={}&variable=v&resampling=nearest&{query}",
+            path.display()
+        );
+        let uri =
+            format!("{tile}.mvt?{args}&algorithm=contours&increment=1&minz={level}&maxz={level}");
+        assert_contour_labels(get(&engine, &uri).await, &[level]);
+        let response = get(&engine, &format!("{tile}.npy?{args}&return_mask=false")).await;
+        assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+        let npy = common::parse_npy(&response.body);
+        assert_eq!(npy.shape, [1, 256, 256]);
+        let values = npy.as_f64();
+        for (i, &value) in values.iter().enumerate() {
+            let re: f64 = if i % 256 < 128 { 1e9 } else { 1e9 + 8. };
+            let expected = match name {
+                "amplitude" => re.hypot(1e5),
+                "intensity" => re * re + 1e10,
+                _ => re,
+            };
+            assert_eq!(value, expected, "{name} pixel {i}");
+        }
     }
 }

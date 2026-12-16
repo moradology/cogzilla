@@ -1666,3 +1666,66 @@ async fn zarr_vector_float64_exact_contours_and_band_areas() {
         0.5,
     );
 }
+
+#[cfg(feature = "vector")]
+#[tokio::test]
+async fn zarr_vector_complex128_projects_before_wide_math_3232() {
+    use cogzilla_raster::ComplexMode;
+    let mem = MemoryByteStore::new();
+    let url = "mem://complex128.zarr";
+    let samples = [(1e9, 1e5), (1e9 + 1., -1e5), (1e9 + 2., 3.), (1e9 + 3., 4.)];
+    let components: Vec<_> = samples.iter().flat_map(|&(re, im)| [re, im]).collect();
+    insert_fixture(
+        &mem,
+        url,
+        ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
+            .array_meta(
+                "z",
+                &[2, 2],
+                &[2, 2],
+                "<c16",
+                &["y", "x"],
+                json!(null),
+                json!({}),
+            )
+            .chunk("z", &[0, 0], f64_le_bytes(&components)),
+    );
+    let ctx = TilerContext::new(mem, 8 * 1024 * 1024);
+    let reader = ctx
+        .open_zarr(url, Some("z"), None, &ZarrOpenOpts::default_pinned())
+        .await
+        .unwrap();
+    for mode in [
+        None,
+        Some(ComplexMode::Amplitude),
+        Some(ComplexMode::Intensity),
+    ] {
+        let opts = ZarrRenderOpts {
+            complex_mode: mode,
+            resample: cogzilla_kernel::ResampleMode::Nearest,
+            ..Default::default()
+        };
+        let spec = ZarrRenderSpec {
+            expr: Some(crate::ExprProgram::compile("b1 / 2").unwrap()),
+            ..Default::default()
+        };
+        let grid = reader
+            .render_scalar_values(&CrsModel::WGS84, [0., 0., 2., 2.], 2, 2, &opts, spec, None)
+            .await
+            .unwrap();
+        let crate::vector::ScalarGridValues::F64(values) = grid else {
+            panic!("narrowed complex plane")
+        };
+        let expected = samples.map(|(re, im)| {
+            let scalar = if mode == Some(ComplexMode::Intensity) {
+                re * re + im * im
+            } else {
+                re.hypot(im)
+            };
+            scalar / 2.
+        });
+        assert_eq!(values, expected);
+    }
+}

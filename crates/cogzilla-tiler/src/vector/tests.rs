@@ -274,3 +274,52 @@ fn exact_vector_multiples_survive_decimal_cleanup() {
     let spec = ContourExtractSpec::from_opts(Some(0.1), Some(raw), Some(raw)).unwrap();
     assert_eq!(resolve_contour_levels(0., 1., &spec).unwrap(), [raw]);
 }
+
+#[test]
+fn contour_lattice_exact_products_at_large_offsets() {
+    let a = 41_943_363. * 0.1;
+    let base = 1e9;
+    let step = 1. / 64.;
+    let huge = (1u64 << 53) as f64;
+    for (left, right, inc, expected) in [
+        (a - 0.1, a + 0.1, 0.1, vec![a]),
+        (-a - 0.1, -a + 0.1, 0.1, vec![-a]),
+        (
+            base,
+            base + 0.125,
+            step,
+            (1..=7).map(|i| base + f64::from(i) * step).collect(),
+        ),
+        (huge, huge + 8., 1., vec![huge + 2., huge + 4., huge + 6.]),
+    ] {
+        let spec = ContourExtractSpec::from_opts(
+            Some(inc),
+            expected.first().copied(),
+            expected.last().copied(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_contour_levels(left, right, &spec).unwrap(),
+            expected
+        );
+        if expected.len() > 1 {
+            assert_eq!(
+                resolve_isoband_breaks(left, right, &spec).unwrap(),
+                expected
+            );
+        }
+        let bbox = [0., 0., 2., 2.];
+        let grid =
+            ContourGrid::from_pixel_centers(bbox, 2, 2, vec![left, right, left, right]).unwrap();
+        let lines = features(&grid, VectorExtractMode::Contours, &spec);
+        assert_eq!(lines.len(), expected.len());
+        for (line, level) in lines.iter().zip(expected) {
+            assert_eq!(line["properties"]["elevation"], level);
+            let x = 0.5 + (level - left) / (right - left);
+            assert_eq!(
+                line["geometry"]["coordinates"],
+                serde_json::json!([[[x, 0.5], [x, 1.5]]])
+            );
+        }
+    }
+}

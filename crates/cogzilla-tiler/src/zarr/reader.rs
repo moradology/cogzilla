@@ -1008,7 +1008,7 @@ impl<S: ByteStore> ZarrReader<S> {
     }
 
     /// Sample vector input without rounding wide source values before extraction.
-    /// Expressions, temporal reductions, and complex projections use the existing f32 evaluation pipeline.
+    /// Spatial expressions and temporal reductions use their existing f32 pipelines.
     #[cfg(all(feature = "vector", not(target_arch = "wasm32")))]
     #[allow(clippy::too_many_arguments)]
     pub async fn render_scalar_values(
@@ -1021,10 +1021,8 @@ impl<S: ByteStore> ZarrReader<S> {
         spec: ZarrRenderSpec,
         resample_override: Option<ResampleMode>,
     ) -> Result<crate::vector::ScalarGridValues, ZarrError> {
-        if spec.expr.is_some()
+        if spec.expr.as_ref().is_some_and(|p| p.pointwise().is_none())
             || self.selection.is_temporal()
-            || opts.complex_mode.is_some()
-            || self.asset.selected_variable().meta.dtype.is_complex()
             || !self.asset.needs_f64_sampling(opts.unscale)
         {
             let (plane, remaining, _) = self
@@ -1041,6 +1039,7 @@ impl<S: ByteStore> ZarrReader<S> {
             return Ok(eval_scalar_plane_expr_f32(plane, &remaining).into());
         }
 
+        spec.validate_expr()?;
         let resample = resample_override.unwrap_or(opts.resample);
         let sel_var = self.asset.selected_variable();
         let (grid, blocks) = super::render::read_scalar_grid(
@@ -1062,9 +1061,15 @@ impl<S: ByteStore> ZarrReader<S> {
         )
         .await?;
         let refs = blocks.block_refs();
-        Ok(grid
-            .sample_plane_cpu_f64(&blocks.source(&refs), resample)
-            .into())
+        Ok(super::render::sample_wide_scalar(
+            &grid,
+            &blocks.source(&refs),
+            resample,
+            false,
+            opts.complex_mode,
+            spec.expr.as_ref(),
+        )
+        .into())
     }
 
     /// Sample a scalar `f32` plane over `dst_bounds`.
