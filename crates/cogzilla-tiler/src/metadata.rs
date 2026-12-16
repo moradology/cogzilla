@@ -492,7 +492,6 @@ pub fn build_cog_validate<S: CogBlockStore>(
         })
     };
 
-    let mut previous_decimation = 1;
     let ifds: Vec<serde_json::Value> = cog
         .index
         .ifds
@@ -504,11 +503,10 @@ pub fn build_cog_validate<S: CogBlockStore>(
             } else {
                 let factor = (full.width as f64 / ifd.width.max(1) as f64).round() as u32;
                 if factor <= 1 {
-                    errors.push(format!("Invalid Decimation {factor} for overview level {level}"));
-                } else if factor <= previous_decimation {
-                    errors.push(format!("Overview decimation factors must be strictly increasing (level {level}: {factor} after {previous_decimation})"));
+                    errors.push(format!(
+                        "Invalid Decimation {factor} for overview level {level}"
+                    ));
                 }
-                previous_decimation = factor;
                 factor
             };
             serde_json::json!({

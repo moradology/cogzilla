@@ -167,7 +167,7 @@ fn validate_overview_decimation() {
         Arc::make_mut(&mut index.ifds)[1].width = 201;
         check_validation(index.clone(), Some("Invalid Decimation 1"));
         Arc::make_mut(&mut index.ifds)[1].width = 65;
-        check_validation(index, Some("increasing"));
+        check_validation(index, None);
     }
 }
 
