@@ -464,7 +464,7 @@ impl RenderStyle {
     /// has no elevation the pixel then stays clear, and the next scene can fill it. The
     /// mosaic writes the height into what no scene filled, which is where TiTiler applies it
     /// (to the merged picture).
-    #[cfg(feature = "mosaic")]
+    #[cfg(all(feature = "mosaic", not(target_arch = "wasm32")))]
     /// When folding a non-`First` mosaic with [`RenderStyle::Terrain`] (`terrarium`/`terrainrgb`),
     /// return the 1-band scalar elevation style to acquire per scene BEFORE compositing so
     /// `pixel_selection` composites elevations rather than base-256 RGB bytes (#3294).

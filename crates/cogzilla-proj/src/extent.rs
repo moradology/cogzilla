@@ -13,7 +13,14 @@ pub fn transform_extent_direct(bounds: Bounds, src: &CrsModel, dst: &CrsModel) -
     if src == dst {
         return Some(bounds);
     }
-    src.transformer_to(dst).bounds(bounds).ok()
+    src.transformer_to(dst).bounds(bounds).ok().filter(|b| {
+        b.min_x.is_finite()
+            && b.min_y.is_finite()
+            && b.max_x.is_finite()
+            && b.max_y.is_finite()
+            && b.min_x < b.max_x
+            && b.min_y < b.max_y
+    })
 }
 
 #[cfg(test)]

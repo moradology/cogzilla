@@ -208,6 +208,29 @@ async fn cross_route_source_family_matrix_3308() {
                 b"\x93NUMPY",
                 "source {family:?} {route} must return valid NPY"
             );
+            let hdr_len = u16::from_le_bytes([body[8], body[9]]) as usize;
+            let hdr = std::str::from_utf8(&body[10..10 + hdr_len]).expect("utf8 npy header");
+            let want_shape = if *route == "bbox_mask" {
+                "(2, 4, 4)"
+            } else {
+                "(1, 4, 4)"
+            };
+            assert!(
+                hdr.contains(want_shape),
+                "source {family:?} {route} expected shape {want_shape}, got {hdr}"
+            );
+        } else if *route == "point" {
+            let doc: serde_json::Value = serde_json::from_slice(&body)
+                .unwrap_or_else(|e| panic!("source {family:?} point invalid JSON: {e}"));
+            let first = doc["values"]
+                .as_array()
+                .or_else(|| doc["assets"].as_array()?.first()?["values"].as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_f64());
+            assert!(
+                first.is_some_and(|v| (10.0..=25.0).contains(&v)),
+                "source {family:?} point expected sample in [10, 25], got {doc}"
+            );
         }
         let idx = match family {
             SourceFamily::Cog => 0,

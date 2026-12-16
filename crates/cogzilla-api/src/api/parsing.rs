@@ -696,7 +696,7 @@ pub fn project_bounds_to_crs(
             if dst_crs.is_wgs84_degrees() {
                 return Ok(wgs84_bounds);
             }
-            return cogzilla_proj::transform_extent_direct(
+            return cogzilla_tiler::transform_extent_direct(
                 cogzilla_tiler::Bounds::from_array(native_bounds),
                 native_crs,
                 dst_crs,

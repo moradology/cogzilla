@@ -58,16 +58,15 @@ pub fn select_bbox_target_with_coord_crs(
     {
         let b = if coord_crs_epsg == Some(e) || coord_crs.is_some_and(|src| src == &c) {
             bbox
-        } else if let Some(src) = coord_crs.filter(|src| !src.is_wgs84_degrees()) {
-            cogzilla_proj::transform_extent_direct(
+        } else if let Some(src) =
+            coord_crs.filter(|src| !src.is_wgs84_degrees() && !c.is_wgs84_degrees())
+            && let Some(direct) = cogzilla_proj::transform_extent_direct(
                 cogzilla_raster::Bounds::from_array(bbox),
                 src,
                 &c,
             )
-            .map(cogzilla_raster::Bounds::to_array)
-            .ok_or_else(|| {
-                TilerError::BadRequest("bbox could not be projected to target CRS".into())
-            })?
+        {
+            direct.to_array()
         } else {
             reproject_wgs84_bounds(wgs_bbox, &c)?
         };
@@ -146,16 +145,15 @@ pub(super) fn scaled_preview_grid(
 ) -> Result<GeoBox, TilerError> {
     if let Some(dst) = dst.filter(|dst| **dst != native.crs) {
         let wgs = native.bounds_wgs84();
-        let bbox = if !native.crs.is_wgs84_degrees() {
-            cogzilla_proj::transform_extent_direct(
+        let bbox = if !native.crs.is_wgs84_degrees()
+            && !dst.is_wgs84_degrees()
+            && let Some(direct) = cogzilla_proj::transform_extent_direct(
                 cogzilla_raster::Bounds::from_array(native.bounds()),
                 &native.crs,
                 dst,
             )
-            .map(cogzilla_raster::Bounds::to_array)
-            .ok_or_else(|| {
-                TilerError::BadRequest("bounds could not be projected to target CRS".into())
-            })?
+        {
+            direct.to_array()
         } else {
             reproject_wgs84_bounds(wgs, dst)?
         };
