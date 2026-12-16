@@ -7,6 +7,8 @@
 use crate::PolygonMask;
 use cogzilla_proj::{AdaptiveGridConfig, CrsModel, Projection, fill_adaptive_grid};
 use cogzilla_zarr::{ZarrGeo, ZarrGrid};
+#[cfg(feature = "zonal")]
+use cogzilla_zonal::PolygonMaskCrsExt;
 
 use super::grid_coords::ZarrRectCoords;
 
@@ -289,6 +291,18 @@ pub fn plan_zarr_rect_uv(
     let fw = ifd_w as f32;
     let fh = ifd_h as f32;
 
+    // Coverage is a property of destination cells, independent of source geometry.
+    #[cfg(feature = "zonal")]
+    let touched = poly_mask.map(|mask| {
+        let hx = halo as f64 * step_x;
+        let hy = halo as f64 * step_y;
+        mask.rasterize_all_touched_in_crs(
+            grid_w,
+            grid_h,
+            [min_x - hx, min_y - hy, max_x + hx, max_y + hy],
+            dst_crs,
+        )
+    });
     let n_px = grid_w * grid_h;
     let mut u_coords = vec![f32::NAN; n_px];
     let mut v_coords = vec![f32::NAN; n_px];
@@ -307,7 +321,11 @@ pub fn plan_zarr_rect_uv(
         for px_g in 0..grid_w {
             let px_s = px_g as isize - halo as isize;
             let dx = min_x + (px_s as f64 + 0.5) * step_x;
-            let Some((sx, sy)) = proj.project_to_src(dx, dy, poly_mask) else {
+            #[cfg(feature = "zonal")]
+            if touched.as_ref().is_some_and(|cells| !cells[row_off + px_g]) {
+                continue;
+            }
+            let Some((sx, sy)) = proj.project_to_src(dx, dy) else {
                 continue;
             };
             if let Some((col, row)) = geo.crs_to_pixel_with_cursor(sx, sy, &mut cursor) {
@@ -371,26 +389,7 @@ impl<'a> ZarrDstProjector<'a> {
     }
 
     #[inline(always)]
-    pub(super) fn project_to_src(
-        &self,
-        dx: f64,
-        dy: f64,
-        poly_mask: Option<&PolygonMask>,
-    ) -> Option<(f64, f64)> {
-        #[cfg(not(feature = "zonal"))]
-        let _ = poly_mask;
-        #[cfg(feature = "zonal")]
-        if let Some(pm) = poly_mask {
-            let (lon, lat) = self.dst_crs.to_lonlat_deg(dx, dy);
-            if !lon.is_finite() || !lat.is_finite() || !pm.contains(lon, lat) {
-                return None;
-            }
-            return Some(if self.identity {
-                (dx, dy)
-            } else {
-                self.geo.crs.model.from_lonlat_deg(lon, lat)
-            });
-        }
+    pub(super) fn project_to_src(&self, dx: f64, dy: f64) -> Option<(f64, f64)> {
         if self.identity {
             Some((dx, dy))
         } else {
@@ -402,7 +401,7 @@ impl<'a> ZarrDstProjector<'a> {
 
     #[inline(always)]
     pub(super) fn project_to_uv(&self, dx: f64, dy: f64) -> (f32, f32) {
-        let Some((sx, sy)) = self.project_to_src(dx, dy, None) else {
+        let Some((sx, sy)) = self.project_to_src(dx, dy) else {
             return (f32::NAN, f32::NAN);
         };
         let Some((col, row)) = self.geo.crs_to_pixel(sx, sy) else {

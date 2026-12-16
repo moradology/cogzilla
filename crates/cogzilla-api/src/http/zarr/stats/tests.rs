@@ -377,3 +377,107 @@ async fn whole_zarr_statistics_honor_max_size_and_resampling() {
         }
     }
 }
+
+#[tokio::test]
+async fn zarr_feature_all_touched_and_unscaled_zero() {
+    use super::super::tests::{read_npy_f32, zarr_req};
+    use cogzilla_zarr::fixture::ZarrFixtureBuilder;
+    let tmp = make_temp_dir("feature_l");
+    ZarrFixtureBuilder::v2()
+        .consolidated(true)
+        .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
+        .array_meta(
+            "v",
+            &[2, 2],
+            &[2, 2],
+            "|u1",
+            &["y", "x"],
+            json!(0),
+            json!({"_FillValue":0,"scale_factor":2.0,"add_offset":-4.0}),
+        )
+        .chunk("v", &[0, 0], vec![2, 3, 4, 5])
+        .write_to_dir(&tmp.0);
+    let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+    let polygon = json!({"type":"Polygon","coordinates":[[[0,0],[2,0],[2,0.25],[0.25,0.25],[0.25,2],[0,2],[0,0]]]});
+    let mask = [255, 0, 255, 255];
+    for (fmt, query) in [
+        ("png", "&rescale=0,5"),
+        ("npy", ""),
+        ("tif", ""),
+        ("png", "&rescale=0,5&coord_crs=EPSG:4326&dst_crs=EPSG:3857"),
+        ("npy", "&unscale=true&return_mask=false"),
+        ("tif", "&unscale=true&return_mask=false"),
+    ] {
+        let uri = format!(
+            "/zarr/feature/2x2.{fmt}?url={}&variable=v{query}",
+            tmp.0.display()
+        );
+        let (status, _, bytes) = zarr_req(
+            &engine,
+            Method::POST,
+            &uri,
+            Some(("content-type", "application/json")),
+            Bytes::from(polygon.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {bytes:?}");
+        match fmt {
+            "png" => {
+                let (w, h, rgba) = cogzilla_codec::decode_png_rgba(&bytes).unwrap();
+                assert_eq!((w, h), (2, 2));
+                assert_eq!(
+                    rgba.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|p| p[3])
+                        .collect::<Vec<_>>(),
+                    mask
+                );
+            }
+            "npy" if query.is_empty() => {
+                let values = read_npy_f32(&bytes);
+                assert!(values[1].is_nan());
+                assert_eq!(&values[4..], &[f32::MAX, f32::MIN, f32::MAX, f32::MAX]);
+            }
+            "tif" if query.is_empty() => {
+                let cog = cogzilla_tiff::parse_cog(&bytes).unwrap();
+                let image = &cog.ifds[0];
+                assert_eq!(image.samples_per_pixel, 2);
+                let start = image.tile_offsets[0] as usize;
+                assert_eq!(
+                    bytes[start..start + 8]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|p| p[1])
+                        .collect::<Vec<_>>(),
+                    mask
+                );
+            }
+            _ => {
+                let data = if fmt == "npy" {
+                    let start = bytes.iter().position(|&b| b == b'\n').unwrap() + 1;
+                    &bytes[start..]
+                } else {
+                    let cog = cogzilla_tiff::parse_cog(&bytes).unwrap();
+                    assert!(cog.nodata_f64.is_none_or(f64::is_nan));
+                    let image = &cog.ifds[0];
+                    assert_eq!(image.samples_per_pixel, 1);
+                    assert!(image.mask_ifd.is_none());
+                    let start = image.tile_offsets[0] as usize;
+                    &bytes[start..start + image.tile_byte_counts[0] as usize]
+                };
+                let values: Vec<_> = data
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|v| f64::from_le_bytes(*v))
+                    .collect();
+                assert_eq!(values.len(), 4);
+                assert_eq!(values[0], 0.);
+                assert!(values[1].is_nan(), "{uri}: {values:?}");
+                assert_eq!(&values[2..], &[4., 6.]);
+            }
+        }
+    }
+}
