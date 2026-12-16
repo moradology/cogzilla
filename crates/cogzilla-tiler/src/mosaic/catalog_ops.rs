@@ -413,6 +413,44 @@ pub async fn resolve_catalog_from_register_spec<S: CogBlockStore>(
     Ok(catalog)
 }
 
+/// Read and parse a non-GeoParquet catalog JSON (or gzipped JSON) from `store`, enforcing
+/// `MAX_CATALOG_BODY_BYTES` and remote-to-local child-URI blocking (`load_catalog_json_str_for_uri`).
+#[cfg(feature = "parquet")]
+async fn load_json_catalog_from_store<S: ByteStore>(
+    store: &S,
+    uri: &str,
+) -> Result<Arc<dyn SceneCatalog>, TilerError> {
+    let bytes = store.get_bytes_capped(uri, MAX_CATALOG_BODY_BYTES).await?;
+    let decoded_buf: Vec<u8>;
+    let json_bytes: &[u8] = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        decoded_buf = cogzilla_codec::decompress_gzip_limited(&bytes, MAX_CATALOG_BODY_BYTES)
+            .map_err(|e| TilerError::BadRequest(format!("invalid gzipped catalog: {e}")))?;
+        &decoded_buf
+    } else {
+        &bytes
+    };
+    load_catalog_json_str_for_uri(&String::from_utf8_lossy(json_bytes), uri)
+        .map_err(TilerError::from)
+}
+
+/// Resolve a `SceneCatalog` directly from a URI without a GeoParquet cache (GeoParquet, plain
+/// JSON, or gzipped JSON), enforcing URL allowlist and remote-to-local child-URI blocking.
+#[cfg(feature = "parquet")]
+pub async fn open_catalog_from_uri_uncached<S: ByteStore + 'static>(
+    store: &Arc<S>,
+    uri: &str,
+    geoparquet_opts: GeoparquetOptions,
+) -> Result<Arc<dyn SceneCatalog>, TilerError> {
+    cogzilla_io::check_uri_allowed(uri)?;
+    if is_geoparquet_catalog_uri(uri) {
+        let cat = GeoparquetCatalog::open(Arc::clone(store), uri, geoparquet_opts)
+            .await
+            .map_err(TilerError::from)?;
+        return Ok(cat as Arc<dyn SceneCatalog>);
+    }
+    load_json_catalog_from_store(store.as_ref(), uri).await
+}
+
 /// Resolve a `SceneCatalog` directly from a URI (GeoParquet, plain JSON, or gzipped JSON).
 #[cfg(feature = "parquet")]
 pub async fn resolve_catalog_from_uri<S: ByteStore>(
@@ -426,17 +464,7 @@ pub async fn resolve_catalog_from_uri<S: ByteStore>(
         let cat = resolve_geoparquet_catalog_cached(cache, store, uri, geoparquet_opts).await?;
         return Ok(cat as Arc<dyn SceneCatalog>);
     }
-    let bytes = store.get_bytes_capped(uri, MAX_CATALOG_BODY_BYTES).await?;
-    let decoded_buf: Vec<u8>;
-    let json_bytes: &[u8] = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        decoded_buf = cogzilla_codec::decompress_gzip_limited(&bytes, MAX_CATALOG_BODY_BYTES)
-            .map_err(|e| TilerError::BadRequest(format!("invalid gzipped catalog: {e}")))?;
-        &decoded_buf
-    } else {
-        &bytes
-    };
-    load_catalog_json_str_for_uri(&String::from_utf8_lossy(json_bytes), uri)
-        .map_err(TilerError::from)
+    load_json_catalog_from_store(store.as_ref(), uri).await
 }
 
 /// Parameters for [`query_mosaic_point_native`].

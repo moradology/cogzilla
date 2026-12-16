@@ -48,11 +48,11 @@ impl Default for CoalescerConfig {
         Self {
             enabled: true,
             window_ms: 1,
-            // Matches `cogzilla_io::store::DEFAULT_RANGE_GAP_KB` (32 KiB): bridges COG
+            // Shared with `cogzilla_io::store::DEFAULT_RANGE_GAP_KB` (32 KiB): bridges COG
             // inter-tile alignment/leader padding (4B..32KiB) with 0% measured byte
             // amplification across dense/sparse COGs and sharded Zarr v3 while capping
             // worst-case bridged gap bytes at 32 KiB for browser/mobile links.
-            max_gap_bytes: 32 * 1024,
+            max_gap_bytes: cogzilla_tiler::DEFAULT_RANGE_GAP_KB * 1024,
             max_span_bytes: 2 * 1024 * 1024,
             early_flush_items: 32,
             early_flush_bytes: 2 * 1024 * 1024,

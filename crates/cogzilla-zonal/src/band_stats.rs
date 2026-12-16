@@ -295,6 +295,27 @@ pub struct BandStats {
     pub description: Option<String>,
 }
 
+/// Canonical scalar field names emitted by [`BandStats::to_json`] (excluding nested
+/// `histogram` and `categories` structures) — shared with `cogzilla-py` (#3326).
+pub const SCALAR_STAT_NAMES: &[&str] = &[
+    "min",
+    "max",
+    "mean",
+    "count",
+    "sum",
+    "std",
+    "median",
+    "majority",
+    "minority",
+    "unique",
+    "valid_percent",
+    "masked_pixels",
+    "valid_pixels",
+    "area",
+    "length",
+    "description",
+];
+
 impl BandStats {
     /// Fraction of valid pixels normalized to `[0.0, 1.0]` (`valid_percent / 100.0`, clamped).
     #[inline]
@@ -350,133 +371,7 @@ impl BandStats {
         opts: &exactcover::StatsOptions,
         dtype: Option<HistDtype>,
     ) -> Self {
-        let empty = matches!(stats.count, StatCount::Int(0)) && stats.min.is_none();
-        let int_counts = !matches!(flavor, StatsFlavor::Zonal);
-        let count = |c: f64| -> serde_json::Value {
-            if int_counts {
-                serde_json::json!(c as u64)
-            } else {
-                serde_json::json!(c)
-            }
-        };
-        let histogram = match stats.histogram {
-            Some(Histogram::Numeric { counts, edges }) => {
-                if int_counts {
-                    BandHistogram::NumericInt(counts.iter().map(|&c| c as u64).collect(), edges)
-                } else {
-                    BandHistogram::NumericFloat(counts, edges)
-                }
-            }
-            Some(Histogram::Categorical(pairs)) => BandHistogram::Categorical(serde_json::json!([
-                pairs.iter().map(|&(_, c)| count(c)).collect::<Vec<_>>(),
-                pairs
-                    .iter()
-                    .map(|&(v, _)| flavor.category_label(v))
-                    .collect::<Vec<_>>(),
-            ])),
-            // `Histogram` is non-exhaustive; a missing histogram is an unrepresentable bin
-            // request (or a reducer that does not build one).
-            _ => match opts.histogram.as_ref() {
-                Some(HistogramSpec::Categorical { .. }) => {
-                    BandHistogram::Categorical(serde_json::json!([[], []]))
-                }
-                Some(HistogramSpec::Bins {
-                    count: bins,
-                    range,
-                    dtype: spec_dtype,
-                }) => {
-                    let min_max = stats
-                        .min
-                        .zip(stats.max)
-                        .map(|(a, b)| (a.as_f64(), b.as_f64()));
-                    let dt = spec_dtype.or(dtype).unwrap_or(HistDtype::Float64);
-                    let msg = exactcover::histogram::bin_edges(
-                        (*bins).clamp(1, 1000),
-                        None,
-                        *range,
-                        min_max,
-                        dt,
-                    )
-                    .err()
-                    .map_or_else(
-                        || "histogram bins cannot be represented".to_string(),
-                        |e| e.to_string(),
-                    );
-                    BandHistogram::Error(msg)
-                }
-                _ => BandHistogram::Error("histogram bins cannot be represented".to_string()),
-            },
-        };
-        let (categories, category_areas) = match (&stats.categories, flavor) {
-            (_, StatsFlavor::WeightedStep { .. }) | (None, _) => (None, None),
-            (Some(cats), StatsFlavor::Dense) => (
-                Some(
-                    cats.iter()
-                        .map(|c| (format_category_key(c.value), count(c.count)))
-                        .collect(),
-                ),
-                None,
-            ),
-            (Some(cats), StatsFlavor::Zonal) => {
-                let counts = cats
-                    .iter()
-                    .map(|c| (format_category_key(c.value), serde_json::json!(c.count)))
-                    .collect();
-                let polygon = matches!(stats.measure, GeomMeasure::Polygon { .. });
-                let areas = (!empty
-                    && polygon
-                    && (cats.is_empty() || cats.iter().any(|c| c.area_m2.is_some())))
-                .then(|| {
-                    cats.iter()
-                        .map(|c| {
-                            (
-                                format_category_key(c.value),
-                                serde_json::json!(c.area_m2.unwrap_or(0.0)),
-                            )
-                        })
-                        .collect()
-                });
-                (Some(counts), areas)
-            }
-        };
-        let (area, length) = match stats.measure {
-            GeomMeasure::Polygon { area_m2 } => (Some(area_m2), None),
-            GeomMeasure::Line { length_m } => (Some(None), Some(length_m)),
-            GeomMeasure::Point => (Some(None), None),
-            _ => (None, None),
-        };
-        let description = match flavor {
-            StatsFlavor::Zonal if !empty => {
-                (!description.is_empty()).then(|| description.to_string())
-            }
-            _ => Some(description.to_string()),
-        };
-        Self {
-            min: stats.min,
-            max: stats.max,
-            mean: stats.mean,
-            count: stats.count,
-            sum: stats.sum,
-            std: stats.std,
-            median: stats.median,
-            majority: stats.majority,
-            minority: stats.minority,
-            unique: stats.unique.unwrap_or(StatCount::Int(0)),
-            valid_percent: valid_percent_half_even(
-                stats.valid_percent,
-                stats.valid_pixels,
-                stats.masked_pixels,
-            ),
-            masked_pixels: stats.masked_pixels,
-            valid_pixels: stats.valid_pixels,
-            percentiles: stats.percentiles,
-            histogram,
-            categories,
-            category_areas,
-            area,
-            length,
-            description,
-        }
+        Self::from_engine_ref(&stats, description, flavor, opts, dtype)
     }
 
     /// Convert an engine [`exactcover::BandStats`] into TiTiler response shape without cloning

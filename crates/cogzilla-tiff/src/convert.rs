@@ -434,6 +434,35 @@ pub(crate) fn cog_index(v: ch::CogIndex) -> Result<CogIndex, TiffError> {
             if changed {
                 meta_ifd.layout.extra_samples = meta_ifd.extra_samples.clone();
             }
+        } else if extra_len == 0 && spp > 1 {
+            // Synthesize ExtraSamples when the tag was omitted but GDAL_METADATA explicitly
+            // declares COLORINTERP=Alpha on an extra band (#3322).
+            let base = match meta_ifd.photometric {
+                0 | 1 => 1,
+                2 | 6 => 3,
+                5 => 4,
+                _ => continue,
+            };
+            if spp > base {
+                let mut synthesized = vec![0u16; spp - base];
+                let mut found_alpha = false;
+                for (pos, es) in synthesized.iter_mut().enumerate() {
+                    if let Some(band) = parts.bands.get(base + pos)
+                        && let Some((_, ci)) = band
+                            .metadata
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("colorinterp"))
+                        && ci.trim().eq_ignore_ascii_case("alpha")
+                    {
+                        *es = 2;
+                        found_alpha = true;
+                    }
+                }
+                if found_alpha {
+                    meta_ifd.extra_samples = synthesized.clone();
+                    meta_ifd.layout.extra_samples = synthesized;
+                }
+            }
         }
     }
     let ifds: Arc<[IfdMeta]> = ifds_vec.into();

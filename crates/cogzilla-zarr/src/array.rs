@@ -1009,7 +1009,7 @@ impl CfPacking {
         {
             return n as f64;
         }
-        self.unpack(value as f64)
+        cogzilla_raster::unpack_int_f64(value, self.scale, self.offset)
     }
 
     pub(crate) fn unpack(self, value: f64) -> f64 {

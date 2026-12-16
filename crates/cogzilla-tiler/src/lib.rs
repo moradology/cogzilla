@@ -370,7 +370,8 @@ pub use cogzilla_zarr::{
 };
 #[cfg(feature = "zonal")]
 pub use cogzilla_zonal::{
-    BurnMerge, BurnMode, BurnedLabels, MAX_POLYGON_VERTICES, PolygonMask, PolygonMaskCrsExt,
+    BurnMerge, BurnMode, BurnModeKind, BurnedLabels, MAX_POLYGON_VERTICES, PolygonMask,
+    PolygonMaskCrsExt, SCALAR_STAT_NAMES,
     StatsOptions, ZonalError, ZonalErrorExt, burn_zones_to_grid, compute_f32_band_stats,
     extract_geojson_crs, percentile_key, quantile_linear_type7_f32, zone_value_to_json,
 };
@@ -480,7 +481,8 @@ pub use crate::zonal_ext::{
 };
 pub use cogzilla_io::{DynByteStore, ErasedByteStore};
 pub use cogzilla_proj::transform_extent_direct;
-pub use cogzilla_raster::ScalarValue;
+pub use cogzilla_io::DEFAULT_RANGE_GAP_KB;
+pub use cogzilla_raster::{ScalarValue, parse_nodata_value};
 pub use cogzilla_rt::WorkError;
 
 pub mod vector_field;

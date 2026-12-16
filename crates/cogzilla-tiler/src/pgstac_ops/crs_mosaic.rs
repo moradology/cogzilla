@@ -201,11 +201,10 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
             }
         }
         let full = cogs[0].index.full_res();
-        if p.asset_as_band && full.samples_per_pixel > 1 {
-            return Err(TilerError::BadRequest(
-                "Can't use `asset_as_band` for multibands asset".into(),
-            ));
-        }
+        super::warp_math::validate_asset_as_band(
+            p.asset_as_band,
+            usize::from(full.samples_per_pixel),
+        )?;
         let crs = if p.fixed_dims.is_none() || p.dst_epsg == 4326 || p.dst_epsg == 3857 {
             Some(tiler.get_or_build_crs(&cogs[0])?)
         } else {

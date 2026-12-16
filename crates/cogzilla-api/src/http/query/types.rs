@@ -368,16 +368,7 @@ pub(in crate::http) fn parse_bool_encoded(v: &str) -> Option<bool> {
 }
 
 pub(in crate::http) fn parse_nodata_value(raw: &str) -> Option<f64> {
-    let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("nan") {
-        Some(f64::NAN)
-    } else if trimmed.eq_ignore_ascii_case("inf") || trimmed.eq_ignore_ascii_case("+inf") {
-        Some(f64::INFINITY)
-    } else if trimmed.eq_ignore_ascii_case("-inf") {
-        Some(f64::NEG_INFINITY)
-    } else {
-        trimmed.parse::<f64>().ok().filter(|nd| nd.is_finite())
-    }
+    cogzilla_tiler::parse_nodata_value(raw).ok()
 }
 
 pub(in crate::http) fn parse_histogram_bins_spec(

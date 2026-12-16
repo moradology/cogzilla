@@ -101,6 +101,19 @@ pub enum AssetBands {
     Math(Program),
 }
 
+/// Canonical `asset_as_band` single-band check shared across all pgSTAC routes (#3325).
+pub(crate) fn validate_asset_as_band(
+    asset_as_band: bool,
+    band_count: usize,
+) -> Result<(), TilerError> {
+    if asset_as_band && band_count != 1 {
+        return Err(TilerError::BadRequest(
+            "Can't use `asset_as_band` for multibands asset".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The bands an asset with `bands` bands contributes, and how TiTiler describes them.
 pub fn asset_bands(
     spec: &AssetSpec,
@@ -141,12 +154,8 @@ pub fn asset_bands(
             .collect();
         (AssetBands::Pick(picked), descriptions)
     };
+    validate_asset_as_band(as_band, descriptions.len())?;
     if as_band {
-        if descriptions.len() != 1 {
-            return Err(TilerError::BadRequest(
-                "Can't use `asset_as_band` for multibands asset".into(),
-            ));
-        }
         descriptions = vec![spec.name.clone()];
     }
     Ok((out, descriptions))

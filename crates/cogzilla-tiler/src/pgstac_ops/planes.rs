@@ -515,11 +515,7 @@ impl PlanesTile {
             Some(expression) => T::eval_band_math(expression, &planes)?,
             None => planes,
         };
-        if self.as_band && planes.len() != 1 {
-            return Err(TilerError::BadRequest(
-                "Can't use `asset_as_band` for multibands asset".into(),
-            ));
-        }
+        super::warp_math::validate_asset_as_band(self.as_band, planes.len())?;
         Ok((
             (planes, sample_type, spec.expression.is_none()),
             source_nodata,

@@ -1981,20 +1981,10 @@ where
 }
 
 /// Return the band index of the first alpha/validity mask band declared in `spec.extra_samples`
-/// (`ExtraSamples` value `1` = associated alpha, `2` = unassociated alpha / mask).
+/// (`ExtraSamples` value `1` = associated alpha, `2` = unassociated alpha / mask), delegating
+/// to `cogzilla_codec::alpha_channel`.
 fn alpha_band_index(spec: &GeoTiffSpec<'_>) -> Option<usize> {
-    let photo_bands = match spec.photometric {
-        GeoTiffPhotometric::MinIsBlack => 1usize,
-        GeoTiffPhotometric::Rgb => 3usize,
-    };
-    spec.extra_samples.iter().enumerate().find_map(|(i, &es)| {
-        if es == 1 || es == 2 {
-            let b = photo_bands + i;
-            (b < spec.bands as usize).then_some(b)
-        } else {
-            None
-        }
-    })
+    cogzilla_codec::alpha_channel(usize::from(spec.bands), spec.extra_samples).map(|(idx, _)| idx)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2736,8 +2726,11 @@ fn retype_by_band(
     let bands = ifd.samples_per_pixel;
     let bands_us = usize::from(bands);
     let src_mask_ifd = if mask { ifd.mask_ifd.as_deref() } else { None };
-    let input_alpha =
-        mask && (src_mask_ifd.is_none() || matches!(ifd.extra_samples.last(), Some(1 | 2)));
+    let input_alpha = mask
+        && (src_mask_ifd.is_none()
+            || ifd
+                .alpha_channel()
+                .is_some_and(|(idx, _)| idx + 1 == bands_us));
     if width == 0 || height == 0 || bands == 0 || (input_alpha && bands < 2) {
         return None;
     }

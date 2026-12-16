@@ -86,6 +86,58 @@ impl ScalarValue {
             _ => self.exact_eq(nodata),
         }
     }
+
+    /// Exact `i64` representation if this scalar equals an `i64` without rounding.
+    #[inline]
+    pub fn exact_i64(self) -> Option<i64> {
+        match self {
+            Self::I64(v) => Some(v),
+            Self::U64(v) => i64::try_from(v).ok(),
+            Self::F64(v) => crate::exact_i64_from_f64(v),
+        }
+    }
+
+    /// Exact `u64` representation if this scalar equals a `u64` without rounding.
+    #[inline]
+    pub fn exact_u64(self) -> Option<u64> {
+        match self {
+            Self::U64(v) => Some(v),
+            Self::I64(v) => u64::try_from(v).ok(),
+            Self::F64(v) => crate::exact_u64_from_f64(v),
+        }
+    }
+
+    /// Parse a nodata string (`"nan"`, `"inf"`, `"+inf"`, `"-inf"`, exact `i64`/`u64`, or finite `f64`).
+    pub fn parse_nodata(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("nan") {
+            return Ok(Self::F64(f64::NAN));
+        }
+        if trimmed.eq_ignore_ascii_case("inf") || trimmed.eq_ignore_ascii_case("+inf") {
+            return Ok(Self::F64(f64::INFINITY));
+        }
+        if trimmed.eq_ignore_ascii_case("-inf") {
+            return Ok(Self::F64(f64::NEG_INFINITY));
+        }
+        if let Ok(v) = trimmed.parse::<i64>() {
+            return Ok(Self::I64(v));
+        }
+        if let Ok(v) = trimmed.parse::<u64>() {
+            return Ok(Self::U64(v));
+        }
+        trimmed
+            .parse::<f64>()
+            .ok()
+            .filter(|nd| nd.is_finite())
+            .map(Self::F64)
+            .ok_or_else(|| format!("invalid nodata value {raw:?}"))
+    }
+}
+
+/// Canonical `f64` nodata string parser shared across HTTP, WASM, and bindings
+/// (`"nan"`, `"inf"`, `"+inf"`, `"-inf"`, or numeric `f64`).
+pub fn parse_nodata_value(raw: &str) -> Result<f64, String> {
+    ScalarValue::parse_nodata(raw).map(ScalarValue::as_f64)
 }
 
 impl fmt::Display for ScalarValue {

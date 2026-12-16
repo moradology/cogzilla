@@ -31,10 +31,10 @@ fn native_sample<F: CopyFloat>(
             if nd.and_then(cogzilla_raster::exact_i64_from_f64) == Some(v) {
                 return F::NAN;
             }
-            if scale.is_none() {
-                return F::from_i64(v);
+            if let Some((s, o)) = scale {
+                return F::from_f64(cogzilla_raster::unpack_int_f64(i128::from(v), s, o));
             }
-            v as f64
+            return F::from_i64(v);
         }
         BandData::U64 { .. } => {
             let Some(v) = data.get_u64(idx) else {
@@ -43,10 +43,10 @@ fn native_sample<F: CopyFloat>(
             if nd.and_then(cogzilla_raster::exact_u64_from_f64) == Some(v) {
                 return F::NAN;
             }
-            if scale.is_none() {
-                return F::from_u64(v);
+            if let Some((s, o)) = scale {
+                return F::from_f64(cogzilla_raster::unpack_int_f64(i128::from(v), s, o));
             }
-            v as f64
+            return F::from_u64(v);
         }
         _ => {
             let v = data.get_f64(idx);

@@ -236,9 +236,10 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
                 })
                 .await;
         }
-        if p.asset_as_band && full.samples_per_pixel > 1 {
-            return Err(TilerError::BadRequest("Can't use `asset_as_band` for multibands asset".into()));
-        }
+        super::warp_math::validate_asset_as_band(
+            p.asset_as_band,
+            usize::from(full.samples_per_pixel),
+        )?;
         let palette = |bands: &RenderStyle| {
             has_embedded_palette(
                 p.tile_inputs.style.has_custom_colormap, p.colormap_explicit, !p.rescale.is_empty(), &first, bands,

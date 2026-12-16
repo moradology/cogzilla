@@ -88,15 +88,16 @@ pub use segment::{SegmentBoundary, visit_segment_cells};
 pub use exactcover::{histogram, wgs84};
 
 pub use self::band_stats::{
-    BandHistogram, BandStats, BandStatsAcc, BandStatsFinalize, CoreStatsOptions, StatCount,
-    StatScalar, StatsFlavor, StatsOptions, TileStrideWindow, TileTransformParams, band_data,
-    band_stats_acc_for, compute_f32_band_stats, compute_f32_band_stats_typed,
+    BandHistogram, BandStats, BandStatsAcc, BandStatsFinalize, CoreStatsOptions, SCALAR_STAT_NAMES,
+    StatCount, StatScalar, StatsFlavor, StatsOptions, TileStrideWindow, TileTransformParams,
+    band_data, band_stats_acc_for, compute_f32_band_stats, compute_f32_band_stats_typed,
     compute_f64_band_stats, compute_weighted_step_band_stats, empty_band_stats_json,
     format_category_key, hist_dtype_for, percentile_key, quantile_linear_type7,
     quantile_linear_type7_f32, quantile_rank, sample_type, streaming_stats_json, to_titiler_json,
 };
 pub use self::crs::{
-    BurnMerge, BurnMode, BurnedLabels, DEFAULT_MAX_BURN_BYTES, GridDesc, GroundMapping,
+    BurnMerge, BurnMode, BurnModeKind, BurnedLabels, DEFAULT_MAX_BURN_BYTES, GridDesc,
+    GroundMapping,
     PolygonMask, PolygonMaskCrsExt, ZonalGeom, ZonalGeomParts, burn_zone_iter_to_grid,
     burn_zones_to_grid, cell_areas_in_crs, compute_exact_grid_polygon_stats,
     compute_exact_grid_polygon_stats_f64, compute_exact_grid_polygon_stats_in_crs,

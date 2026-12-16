@@ -218,9 +218,9 @@ pub fn burn_zones(
     source_crs: Option<&str>,
     ctx: Option<&PyContext>,
 ) -> PyResult<Py<PyAny>> {
-    let mode_lower = mode.to_ascii_lowercase();
-    let (frac_class_map, class_map) = match (mode_lower.as_str(), class_map) {
-        ("fractional" | "exact_fractional", Some(map)) => (
+    let burn_kind = cogzilla_tiler::BurnModeKind::parse(mode).map_err(PyValueError::new_err)?;
+    let (frac_class_map, class_map) = match (burn_kind, class_map) {
+        (cogzilla_tiler::BurnModeKind::Fractional, Some(map)) => (
             Some(parse_fractional_class_map(map.extract()?).map_err(PyValueError::new_err)?),
             None,
         ),
@@ -276,23 +276,23 @@ pub fn burn_zones(
     let attr_owned = attribute.clone();
     let burned = py
         .detach(move || {
-            let burn_mode = match mode_lower.as_str() {
-                "constant" | "binary" => BurnMode::Constant {
+            let burn_mode = match burn_kind {
+                cogzilla_tiler::BurnModeKind::Constant => BurnMode::Constant {
                     fill_value,
                     background,
                     all_touched,
                 },
-                "instance_id" | "instance" => BurnMode::InstanceId {
+                cogzilla_tiler::BurnModeKind::InstanceId => BurnMode::InstanceId {
                     all_touched,
                     merge: BurnMerge::Last,
                 },
-                "fractional" | "exact_fractional" => BurnMode::ExactFractional {
+                cogzilla_tiler::BurnModeKind::Fractional => BurnMode::ExactFractional {
                     attribute: attr_owned.as_deref(),
                     num_classes: num_classes.max(1),
                     class_map: frac_class_map.as_ref(),
                     max_bytes: None,
                 },
-                "class_id" | "class" => {
+                cogzilla_tiler::BurnModeKind::ClassId => {
                     if let Some(ref attr) = attr_owned {
                         BurnMode::ClassId {
                             attribute: attr.as_str(),
@@ -308,11 +308,6 @@ pub fn burn_zones(
                             all_touched,
                         }
                     }
-                }
-                other => {
-                    return Err(cogzilla_tiler::TilerError::BadRequest(format!(
-                        "unsupported burn mode '{other}' (expected 'class_id', 'constant', 'instance_id', or 'fractional')"
-                    )));
                 }
             };
             burn_zones_to_geobox(&gbox, &features, &src_crs, burn_mode)
@@ -336,25 +331,8 @@ fn parse_percentile_selector(stat: &str) -> Option<f64> {
         .filter(|p| (0.0..=100.0).contains(p))
 }
 
-// Scalar fields from BandStats::to_json. Nested histogram and category data are not table columns.
-const SCALAR_STATS: &[&str] = &[
-    "min",
-    "max",
-    "mean",
-    "count",
-    "sum",
-    "std",
-    "median",
-    "majority",
-    "minority",
-    "unique",
-    "valid_percent",
-    "masked_pixels",
-    "valid_pixels",
-    "area",
-    "length",
-    "description",
-];
+// Scalar fields from BandStats::to_json (re-exported from cogzilla-zonal).
+const SCALAR_STATS: &[&str] = cogzilla_tiler::SCALAR_STAT_NAMES;
 
 /// Validate selectors before opening zones. Use the same percentile values for computation
 /// and column filtering so p95 and P95.0 both select percentile_95.

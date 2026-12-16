@@ -1780,7 +1780,10 @@ pub fn build_openapi_spec() -> Value {
         (
             "/colorMaps",
             "ColorMaps",
-            "List all 211 rio-tiler colormaps",
+            &format!(
+                "List all {} rio-tiler colormaps",
+                cogzilla_tiler::COLORMAP_CATALOG_NAMES.len()
+            ),
             true,
             "application/json",
         ),

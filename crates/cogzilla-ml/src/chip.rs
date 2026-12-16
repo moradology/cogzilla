@@ -16,10 +16,10 @@ use cogzilla_tiff::geotiff::{
 use cogzilla_tiler::zones::ZoneFeature;
 use cogzilla_tiler::{
     BurnMerge, BurnMode, BurnedLabels, ByteStore, CogBlockStore, CogReader, CrsModel,
-    DatasetReader, GeoBox, GeoparquetCatalog, GeoparquetOptions, InMemoryCatalog, MosaicQuery,
+    DatasetReader, GeoBox, InMemoryCatalog, MosaicQuery,
     MosaicReader, RasterBuffer, RasterMask, ReadOpts, RenderOptions, SceneCatalog,
     SceneEntry, SpeckleAlgorithm, StacReader, TilerContext, ZarrCaches, ZarrOpenOpts, ZarrReader,
-    burn_zones_to_grid, is_geoparquet_catalog_uri, load_catalog_json_str, parse_speckle_algorithm,
+    burn_zones_to_grid, parse_speckle_algorithm,
     wgs84_bbox_to_3857,
 };
 use futures_util::future::try_join_all;
@@ -444,17 +444,17 @@ async fn open_mosaic_catalog<S: ByteStore + Clone + 'static>(
         return Ok(Arc::clone(cat));
     }
 
-    let catalog: Arc<dyn SceneCatalog> = if is_geoparquet_catalog_uri(uri) {
-        GeoparquetCatalog::open(Arc::new(store.clone()), uri, GeoparquetOptions::default()).await?
-    } else {
-        let rr = store.get_range(uri, 0, 64 * 1024 * 1024).await?;
-        let raw = String::from_utf8(rr.bytes.to_vec()).map_err(|e| {
-            MlError::InvalidArgument(format!("mosaic catalog {uri:?} is not valid UTF-8: {e}"))
+    let catalog: Arc<dyn SceneCatalog> =
+        cogzilla_tiler::mosaic::catalog_ops::open_catalog_from_uri_uncached(
+            &Arc::new(store.clone()),
+            uri,
+            cogzilla_tiler::GeoparquetOptions::default(),
+        )
+        .await
+        .map_err(|e| match e {
+            cogzilla_tiler::TilerError::Io(io) => MlError::CogIo(io),
+            other => MlError::InvalidArgument(other.to_string()),
         })?;
-        load_catalog_json_str(&raw).map_err(|e| {
-            MlError::InvalidArgument(format!("failed to parse mosaic catalog {uri:?}: {e}"))
-        })?
-    };
 
     if let Some(cache) = cache
         && let Ok(mut guard) = cache.lock()

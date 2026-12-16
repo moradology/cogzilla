@@ -171,14 +171,11 @@ pub(crate) enum LabelMode {
 
 impl LabelSpec {
     pub(crate) fn burn_mode(&self) -> Result<LabelMode, MlError> {
-        match self.mode.trim().to_ascii_lowercase().as_str() {
-            "constant" | "binary" => Ok(LabelMode::Constant),
-            "class_id" | "class" => Ok(LabelMode::ClassId),
-            "instance_id" | "instance" => Ok(LabelMode::InstanceId),
-            "fractional" | "exact_fractional" => Ok(LabelMode::Fractional),
-            other => Err(MlError::InvalidArgument(format!(
-                "unsupported label burn mode {other:?}"
-            ))),
+        match cogzilla_tiler::BurnModeKind::parse(&self.mode).map_err(MlError::InvalidArgument)? {
+            cogzilla_tiler::BurnModeKind::Constant => Ok(LabelMode::Constant),
+            cogzilla_tiler::BurnModeKind::ClassId => Ok(LabelMode::ClassId),
+            cogzilla_tiler::BurnModeKind::InstanceId => Ok(LabelMode::InstanceId),
+            cogzilla_tiler::BurnModeKind::Fractional => Ok(LabelMode::Fractional),
         }
     }
 }
