@@ -193,8 +193,8 @@ impl GpuTileBatcher {
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("cogzilla-batch-pl"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
         });
 
         let rgba8_pipeline = crate::wgpu_util::create_compute_pipeline(

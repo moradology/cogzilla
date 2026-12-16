@@ -232,8 +232,8 @@ impl StatsPipeline {
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("cogzilla-stats-pl"),
-            bind_group_layouts: &[&bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
         });
         let mk_pipe =
             |label: &str, entry: &str| create_compute_pipeline(device, label, &pl, &shader, entry);
@@ -438,7 +438,7 @@ impl GpuStatsReducer {
             return Ok(empty_stats(0, percentiles));
         }
         let needed_bytes = (pixels.len() as u64).saturating_mul(4);
-        let max_binding = self.device.limits().max_storage_buffer_binding_size as u64;
+        let max_binding = self.device.limits().max_storage_buffer_binding_size;
         if needed_bytes > max_binding {
             return Err(GpuError::InvalidDimensions(format!(
                 "stats input ({needed_bytes} bytes) exceeds adapter max_storage_buffer_binding_size ({max_binding} bytes)"

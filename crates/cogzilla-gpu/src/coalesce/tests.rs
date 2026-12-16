@@ -695,7 +695,7 @@ fn failed_or_timed_out_map_drops_staging_buffer_so_frame_reuses_cleanly() {
     let (req1, rx1) = mk_req(Arc::clone(&slab));
     assert!(state.submit_batch(0, vec![req1]));
     // Poll so the real staging buffer actually becomes mapped (worst-case for reuse bug!).
-    state.gpu.device.poll(wgpu::Maintain::Wait);
+    let _ = state.gpu.device.poll(wgpu::PollType::wait_indefinitely());
     // Replace map_rx with a channel whose sender stays alive so recv_timeout genuinely times out.
     let (_hold_tx, timeout_rx) = mpsc::channel();
     state.frames[0].state.mapping_batch_mut().map_rx = timeout_rx;
@@ -742,7 +742,7 @@ fn failed_or_timed_out_map_drops_staging_buffer_so_frame_reuses_cleanly() {
     // Case 2: Simulate map_async callback returning Err(BufferAsyncError).
     let (req3, rx3) = mk_req(Arc::clone(&slab));
     assert!(state.submit_batch(0, vec![req3]));
-    state.gpu.device.poll(wgpu::Maintain::Wait);
+    let _ = state.gpu.device.poll(wgpu::PollType::wait_indefinitely());
     let (err_tx, err_rx) = mpsc::channel();
     err_tx.send(Err(wgpu::BufferAsyncError)).unwrap();
     state.frames[0].state.mapping_batch_mut().map_rx = err_rx;

@@ -338,8 +338,8 @@ impl GpuMosaicCompositor {
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("cogzilla-mosaic-pl"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
         });
 
         let mk_pipe = |label, entry| {
@@ -368,7 +368,9 @@ impl GpuMosaicCompositor {
         let limits = device.limits();
         let min_storage_align = limits.min_storage_buffer_offset_alignment.max(256) as u64;
         let max_scene_bytes =
-            (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
+            limits
+                .max_storage_buffer_binding_size
+                .min(limits.max_buffer_size);
 
         Self {
             device,

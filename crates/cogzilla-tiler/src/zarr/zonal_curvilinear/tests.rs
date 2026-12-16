@@ -4,7 +4,7 @@ use super::*;
 fn duplicate_half_cell_and_crossing_triangles_are_scale_invariant() {
     for (w, h) in [(1.0, 1.0), (1e-14, 1.0), (1e-16, 1e-12)] {
         let corners = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)];
-        let polygon = |ring| PreparedPolygon {
+        let polygon = |ring: Vec<(f64, f64)>| PreparedPolygon {
             bounds: finite_points_bounds(&ring).unwrap(),
             rings: vec![ring],
             candidate_window: [0, 0, 1, 1],

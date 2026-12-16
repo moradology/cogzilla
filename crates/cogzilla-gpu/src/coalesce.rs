@@ -2324,8 +2324,8 @@ impl WorkerGpu {
 
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("cogzilla-coal-pl"),
-            bind_group_layouts: &[&bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
         });
 
         // 7-binding layout for terrain.wgsl (adds binding 6: aux_words for TPI(r=2..32)):
@@ -2343,8 +2343,8 @@ impl WorkerGpu {
         });
         let tr_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("cogzilla-coal-tr-pl"),
-            bind_group_layouts: &[&tr_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&tr_bgl)],
+            immediate_size: 0,
         });
 
         // 7-binding layout for expr.wgsl:
@@ -2363,8 +2363,8 @@ impl WorkerGpu {
         });
         let expr_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("cogzilla-coal-expr-pl"),
-            bind_group_layouts: &[&expr_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&expr_bgl)],
+            immediate_size: 0,
         });
 
         // 4-binding @group(1) layout for dual-CoordPlan pansharpening:
@@ -2380,8 +2380,8 @@ impl WorkerGpu {
         });
         let pansharpen_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("cogzilla-coal-pansharpen-pl"),
-            bind_group_layouts: &[&expr_bgl, &pan_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&expr_bgl), Some(&pan_bgl)],
+            immediate_size: 0,
         });
 
         let pipelines = std::array::from_fn(|i| {
@@ -4283,13 +4283,24 @@ impl WorkerState {
                 {
                     let _unmap = UnmapGuard(staging.buffer());
                     let slice = staging.buffer().slice(..batch.total_bytes);
-                    let mapped = slice.get_mapped_range();
-                    // Reply as each job is copied out, so a tile's encode starts while the rest
-                    // of the batch is still being copied.
-                    for job in batch.prepared {
-                        let start = job.staging_byte_off as usize;
-                        let len = job.output.staging_bytes();
-                        (job.reply)(Ok(job.output.extract_bytes(&mapped[start..start + len])));
+                    match slice.get_mapped_range() {
+                        Ok(mapped) => {
+                            // Reply as each job is copied out, so a tile's encode starts while the rest
+                            // of the batch is still being copied.
+                            for job in batch.prepared {
+                                let start = job.staging_byte_off as usize;
+                                let len = job.output.staging_bytes();
+                                (job.reply)(Ok(
+                                    job.output.extract_bytes(&mapped[start..start + len])
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            for job in batch.prepared {
+                                (job.reply)(Err(GpuError::BufferMap(msg.clone())));
+                            }
+                        }
                     }
                     // `mapped` drops before `_unmap` unmaps `staging.buffer()`.
                 }
@@ -4538,7 +4549,9 @@ impl GpuCoalescer {
         let max_pending = ctx.options.max_queued.unwrap_or(4096).max(max_batch);
         let limits = ctx.device.limits();
         let max_slot_storage_bytes =
-            (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
+            limits
+                .max_storage_buffer_binding_size
+                .min(limits.max_buffer_size);
         // Cap per-batch staging buffer at half of max_buffer_size (max 256 MiB) so coalescing
         // multiple large 4096² bboxes can never exceed `Device::limits().max_buffer_size`.
         let max_frame_staging_bytes = (limits.max_buffer_size / 2).min(256 * 1024 * 1024);
