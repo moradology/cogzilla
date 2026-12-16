@@ -744,6 +744,42 @@ fn empty_mask_stats(
     Value::Object(out)
 }
 
+fn mask_native_dims(geo: &ZarrGeo, mask: &PolygonMask) -> (u32, u32) {
+    let native = mask.bbox_in_crs(&geo.crs.model).unwrap_or(geo.bounds);
+    crate::plan::dims::native_window_dims(native, geo.bounds, geo.width, geo.height)
+}
+
+/// Apply the polygon preview cap only when the native window needs downsampling.
+/// Leaving dimensions unset preserves native coverage for small windows.
+pub fn apply_mask_max_size(
+    geo: &ZarrGeo,
+    mask: &PolygonMask,
+    opts: &mut StatsOptions,
+    max_size: Option<u32>,
+) {
+    let Some(cap) = max_size else {
+        return;
+    };
+    if cap == 0 || opts.width.is_some() || opts.height.is_some() || mask.is_empty() {
+        return;
+    }
+    let (w, h) = mask_native_dims(geo, mask);
+    if w.max(h) <= cap {
+        return;
+    }
+    let (width, height) =
+        if let Some(dst) = opts.dst_crs.as_ref().filter(|dst| **dst != geo.crs.model) {
+            let Some(bbox) = mask.densified_bbox_in_crs(dst) else {
+                return;
+            };
+            crate::plan::dims::aspect_preserving_dims(bbox, cap)
+        } else {
+            crate::plan::dims::max_size_dims(w, h, cap)
+        };
+    opts.width = Some(width);
+    opts.height = Some(height);
+}
+
 /// Explicit grids must sample the array at destination pixel centers before
 /// evaluating expressions and coverage. Native windows cannot represent that grid.
 async fn sampled_mask_stats<Z: ZarrStore>(
@@ -770,8 +806,7 @@ async fn sampled_mask_stats<Z: ZarrStore>(
         .ok_or_else(|| ZarrError::InvalidSelection {
             detail: "cannot project statistics geometry".into(),
         })?;
-    let native = mask.bbox_in_crs(&geo.crs.model).unwrap_or(geo.bounds);
-    let (nw, nh) = crate::plan::dims::native_window_dims(native, geo.bounds, geo.width, geo.height);
+    let (nw, nh) = mask_native_dims(geo, mask);
 
     for axis in 0..2 {
         if bbox[axis] == bbox[axis + 2] {

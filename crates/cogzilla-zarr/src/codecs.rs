@@ -462,19 +462,15 @@ fn decode_plan(
                 let quantize = matches!(&stage.op, StageOp::Quantize);
                 let codec = if quantize { "quantize" } else { "astype" };
                 ensure_exact_len(&buf, stage.wire_bytes, codec, chunk_key)?;
-                if quantize
-                    && stage.wire_dtype == stage.logical_dtype
-                    && (matches!(order, BufferOrder::Native) || in_endian == stage.logical_endian)
-                {
-                    continue;
+                if stage.wire_dtype != stage.logical_dtype || in_endian != native_endian() {
+                    buf = Cow::Owned(scientific::decode_astype(
+                        &buf,
+                        stage.wire_dtype,
+                        in_endian,
+                        stage.logical_dtype,
+                        chunk_key,
+                    )?);
                 }
-                buf = Cow::Owned(scientific::decode_astype(
-                    &buf,
-                    stage.wire_dtype,
-                    in_endian,
-                    stage.logical_dtype,
-                    chunk_key,
-                )?);
                 order = BufferOrder::Native;
             }
             StageOp::Pcodec => {
@@ -486,6 +482,14 @@ fn decode_plan(
                     chunk_key,
                 )?);
                 order = BufferOrder::Native;
+            }
+        }
+        if stage.swap_decoded && stage.logical_dtype.component_bytes() > 1 {
+            for sample in buf
+                .to_mut()
+                .chunks_exact_mut(stage.logical_dtype.component_bytes())
+            {
+                sample.reverse();
             }
         }
     }
