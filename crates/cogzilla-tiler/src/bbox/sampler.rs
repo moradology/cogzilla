@@ -589,6 +589,21 @@ impl<'a> BboxSampler<'a> {
         Some(plane)
     }
 
+    pub(super) fn sample_weighted_color(
+        &self,
+        src: &BandSource<'_>,
+        (band, full): (u16, f32),
+        opacity: &[f32],
+    ) -> Vec<f32> {
+        let (refs, _) = self.band_refs(band);
+        let alpha = self
+            .make_raw_src(&refs)
+            .with_scale_offset(255.0 / full, 0.0);
+        cogzilla_kernel::sample_alpha_weighted(src, &alpha, opacity, |product| {
+            self.sample_plane(product)
+        })
+    }
+
     pub(super) fn sample_plane(&self, src: &BandSource<'_>) -> Vec<f32> {
         if let Some(p) = self.plane_of(src) {
             return p[..self.w * self.h].to_vec();
