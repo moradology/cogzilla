@@ -18,7 +18,7 @@ use crate::gpu::{
     GpuBackend, GpuBboxBands, GpuBboxOutput, GpuBboxResult, MultiBandCacheKey, SlabCacheKey,
     ZarrGpuSourceKey,
 };
-use crate::zarr::ctx::{ZarrExecCtx, ZarrVarCtx};
+use crate::zarr::ctx::{GridBlocks, ZarrExecCtx, ZarrVarCtx};
 use crate::zarr::grid_coords::{BuiltZarrRectCoords, ZarrRectCoordsParams, build_zarr_rect_coords};
 
 pub use super::render_encode::{
@@ -607,6 +607,23 @@ pub(crate) struct ZarrRectScalarTarget<'a> {
     pub gpu: Option<&'a dyn TemporalCubeGpu>,
 }
 
+pub(super) async fn read_scalar_grid<Z: ZarrStore>(
+    ctx: ZarrVarCtx<'_, Z>,
+    params: &ZarrRectCoordsParams<'_>,
+    selection: &ZarrBandSelection,
+    caps: &ZarrCaps,
+    opts: &ZarrRenderOpts,
+    gpu: Option<&dyn TemporalCubeGpu>,
+) -> Result<(BuiltZarrRectCoords, GridBlocks), ZarrError> {
+    let built = build_zarr_rect_coords(params)?.ok_or_else(|| ZarrError::NotFound {
+        key: "requested bbox/tile lies outside Zarr dataset bounds".into(),
+    })?;
+    let blocks = ctx
+        .read_grid(selection, &built, caps, opts.nodata, opts.unscale, gpu)
+        .await?;
+    Ok((built, blocks))
+}
+
 pub(crate) async fn render_zarr_rect_scalar_with_ctx<Z: ZarrStore>(
     ctx: ZarrVarCtx<'_, Z>,
     target: ZarrRectScalarTarget<'_>,
@@ -629,25 +646,24 @@ pub(crate) async fn render_zarr_rect_scalar_with_ctx<Z: ZarrStore>(
     let expr_halo = spec.expr.as_ref().map_or(0, ExprProgram::halo_pixels);
     let alg_halo = alg_halo_pixels(spec.alg.as_ref(), dst_bounds, dst_crs, out_w, out_h);
     let halo = expr_halo + alg_halo;
-    let Some(built) = build_zarr_rect_coords(&ZarrRectCoordsParams {
-        dst_crs,
-        dst_bounds,
-        geo,
-        out_w,
-        out_h,
-        halo,
-        poly_mask: None,
-        resample: mode,
-    })?
-    else {
-        return Err(ZarrError::NotFound {
-            key: "requested bbox/tile lies outside Zarr dataset bounds".into(),
-        });
-    };
-
-    let wb = ctx
-        .read_grid(selection, &built, caps, opts.nodata, opts.unscale, gpu)
-        .await?;
+    let (built, wb) = read_scalar_grid(
+        ctx,
+        &ZarrRectCoordsParams {
+            dst_crs,
+            dst_bounds,
+            geo,
+            out_w,
+            out_h,
+            halo,
+            poly_mask: None,
+            resample: mode,
+        },
+        selection,
+        caps,
+        opts,
+        gpu,
+    )
+    .await?;
     let refs = wb.block_refs();
     let src = wb.source(&refs);
 

@@ -486,10 +486,7 @@ impl<S: ByteStore> ZarrReader<S> {
         let src = wb.source(&refs);
 
         // Preserve f64 precision for wide dtypes when no Expr/Speckle/Complex transform is requested.
-        if (self.asset.dtype.needs_f64()
-            || (opts.unscale
-                && !self.asset.dtype.is_complex()
-                && self.asset.meta.scale_offset_f64().is_some()))
+        if self.asset.needs_f64_sampling(opts.unscale)
             && !self.selection.is_temporal()
             && matches!(opts.bands, BandSelection::All | BandSelection::Indices(_))
             && halo == 0
@@ -586,28 +583,58 @@ impl<S: ByteStore> ZarrReader<S> {
                 ));
             };
             let sample_geobox = vector.sample_geobox(&target_geobox)?;
-            let (plane, render_spec, _) = self
-                .render_scalar_plane(
-                    &sample_geobox.crs,
-                    sample_geobox.bounds(),
-                    sample_geobox.width,
-                    sample_geobox.height,
-                    &ZarrRenderOpts {
-                        unscale: plan.unscale,
-                        nodata: plan.nodata_override,
-                        resample: plan.resample,
-                        return_mask: plan.return_mask,
-                        ..ZarrRenderOpts::default()
+            let opts = ZarrRenderOpts {
+                unscale: plan.unscale,
+                nodata: plan.nodata_override,
+                resample: plan.resample,
+                return_mask: plan.return_mask,
+                ..ZarrRenderOpts::default()
+            };
+            let vals: crate::vector::ScalarGridValues = if vector.math.is_none()
+                && !self.selection.is_temporal()
+                && self.asset.needs_f64_sampling(plan.unscale)
+            {
+                let sel_var = self.asset.selected_variable();
+                let (grid, blocks) = super::render::read_scalar_grid(
+                    self.var_ctx(&sel_var),
+                    &ZarrRectCoordsParams {
+                        dst_crs: &sample_geobox.crs,
+                        dst_bounds: sample_geobox.bounds(),
+                        geo: &self.asset.geo,
+                        out_w: sample_geobox.width,
+                        out_h: sample_geobox.height,
+                        halo: 0,
+                        poly_mask: None,
+                        resample: opts.resample,
                     },
-                    ZarrRenderSpec {
-                        expr: vector.math.cloned(),
-                        ..ZarrRenderSpec::default()
-                    },
+                    &self.selection,
+                    &self.asset.caps,
+                    &opts,
                     None,
                 )
                 .await
                 .map_err(TilerError::Zarr)?;
-            let vals = eval_scalar_plane_expr_f32(plane, &render_spec);
+                let refs = blocks.block_refs();
+                grid.sample_plane_cpu_f64(&blocks.source(&refs), opts.resample)
+                    .into()
+            } else {
+                let (plane, render_spec, _) = self
+                    .render_scalar_plane(
+                        &sample_geobox.crs,
+                        sample_geobox.bounds(),
+                        sample_geobox.width,
+                        sample_geobox.height,
+                        &opts,
+                        ZarrRenderSpec {
+                            expr: vector.math.cloned(),
+                            ..ZarrRenderSpec::default()
+                        },
+                        None,
+                    )
+                    .await
+                    .map_err(TilerError::Zarr)?;
+                eval_scalar_plane_expr_f32(plane, &render_spec).into()
+            };
             vector.encode(
                 vals,
                 &target_geobox,
