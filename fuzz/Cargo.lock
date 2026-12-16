@@ -328,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-api"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "ahash",
  "bytes",
@@ -346,7 +346,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-catalog"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "ahash",
  "bytes",
@@ -367,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-codec"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "brotli",
  "cogzilla-raster",
@@ -412,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-io"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "ahash",
  "base64 0.22.1",
@@ -446,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-kernel"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "bytes",
  "cmaps",
@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-pmtiles"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "cogzilla-codec",
  "cogzilla-raster",
@@ -479,7 +479,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-proj"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "cogzilla-raster",
  "cogzilla-rt",
@@ -488,7 +488,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-raster"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "pure-proj-core",
  "pure-proj-sensor",
@@ -497,11 +497,11 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-rt"
-version = "0.16.1"
+version = "0.17.0"
 
 [[package]]
 name = "cogzilla-tiff"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "bytes",
  "cog-header",
@@ -512,7 +512,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-tiler"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "ahash",
  "bytes",
@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-tms"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "cogzilla-proj",
  "cogzilla-raster",
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-zarr"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "base64 0.22.1",
  "blosc-decode",
@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-zonal"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "cogzilla-kernel",
  "cogzilla-proj",
