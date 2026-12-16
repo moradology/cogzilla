@@ -254,3 +254,44 @@ fn fractional_cell_size_includes_exact_radius_only() {
     p.max_distance_m = 999.99999;
     assert_eq!(render(&p)[1], 255);
 }
+
+#[test]
+fn perimeter_ridge_blocks_target_at_radius() {
+    let p = ViewshedParams {
+        max_distance_m: 2.0,
+        earth_radius_m: 6_378_137.0,
+        ..params(0.0, 0.0, 1.0, 1.0, 1.0)
+    };
+    let row = [0.0, 2.0, 2.5];
+    assert_eq!(compute_viewshed(&row, 3, 1, &p).unwrap(), [1, 1, 0]);
+    assert_eq!(
+        compute_viewshed(&row.repeat(2), 3, 2, &p).unwrap(),
+        [1, 1, 0, 1, 1, VIEWSHED_NODATA]
+    );
+
+    // Raising the target to the ridge's sight line makes it visible.
+    let raised = ViewshedParams {
+        target_height_m: 0.5,
+        ..p
+    };
+    assert_eq!(compute_viewshed(&row, 3, 1, &raised).unwrap(), [1, 1, 1]);
+}
+
+#[test]
+fn ridge_blocks_in_both_directions_along_axes_and_diagonals() {
+    for (w, h, start, end) in [(3, 1, 0, 2), (1, 3, 0, 2), (3, 3, 0, 8), (3, 3, 2, 6)] {
+        for (eye, target) in [(start, end), (end, start)] {
+            let mut dem = vec![0.0; w * h];
+            let ridge = (eye + target) / 2;
+            dem[ridge] = 2.0;
+            dem[target] = 2.5;
+            let p = params((eye % w) as f32, (eye / w) as f32, 1.0, 1.0, 1.0);
+            let out = compute_viewshed(&dem, w, h, &p).unwrap();
+            assert_eq!(
+                [out[eye], out[ridge], out[target]],
+                [1, 1, 0],
+                "{w}x{h} from {eye}"
+            );
+        }
+    }
+}
