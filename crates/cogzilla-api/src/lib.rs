@@ -39,21 +39,21 @@
 //!
 //! ```toml
 //! [dependencies]
-//! cogzilla-api = "0.16"
+//! cogzilla-api = "0.17"
 //! ```
 //!
 //! Slim downstream build (no GPU, no pgSTAC):
 //!
 //! ```toml
 //! [dependencies]
-//! cogzilla-api = { version = "0.16", default-features = false }
+//! cogzilla-api = { version = "0.17", default-features = false }
 //! ```
 //!
 //! Slim `axum` / `tower` embedder (no GPU, no pgSTAC, with `tower_service::Service`):
 //!
 //! ```toml
 //! [dependencies]
-//! cogzilla-api = { version = "0.16", default-features = false, features = ["tower"] }
+//! cogzilla-api = { version = "0.17", default-features = false, features = ["tower"] }
 //! ```
 //!
 //! Multiple [`Api`] / [`TileEngine`] instances can coexist in the same process with
