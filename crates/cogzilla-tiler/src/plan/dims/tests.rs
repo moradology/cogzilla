@@ -232,7 +232,7 @@ fn apply_unscale_cogs_handles_empty_single_and_multi_cog_slots() {
         rescale: (0.0, 255.0),
         colormap: ColormapName::Grayscale,
     };
-    small_sc.fold_unscale(|_| (1e-13_f32, 100.0_f32));
+    small_sc.fold_unscale(|_| (1e-13, 100.0));
     match small_sc {
         RenderStyle::SingleBand { rescale, .. } => {
             assert!(rescale.0 < -1e14 && rescale.1 > 1e14, "got {:?}", rescale);

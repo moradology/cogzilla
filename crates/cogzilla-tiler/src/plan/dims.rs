@@ -122,11 +122,11 @@ pub fn apply_unscale_cogs<A: StacAssetLike>(
         if let Some(sb) = slot_bands {
             let slot = i.min(cogs.len() - 1);
             let band = sb.get(slot).map_or(0, |b| usize::from(b.saturating_sub(1)));
-            cogs[slot].asset_scale_offset(band)
+            cogs[slot].asset_scale_offset_f64(band)
         } else if cogs.len() > 1 {
-            cogs[i.min(cogs.len() - 1)].asset_scale_offset(0)
+            cogs[i.min(cogs.len() - 1)].asset_scale_offset_f64(0)
         } else {
-            cogs[0].asset_scale_offset(i)
+            cogs[0].asset_scale_offset_f64(i)
         }
     });
 }

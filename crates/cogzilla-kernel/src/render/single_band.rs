@@ -65,7 +65,7 @@ fn apply_nd_scale(v: f32, nd_ov: Option<f64>, sc_off: Option<(f64, f64)>) -> f32
     if let Some((sc, off)) = sc_off
         && !v.is_nan()
     {
-        return v * sc as f32 + off as f32;
+        return (f64::from(v) * sc + off) as f32;
     }
     v
 }
@@ -295,7 +295,6 @@ fn sample_nearest_block_run(
         }
     }
 
-    let sc_off = sc_off.map(|(s, o)| (s as f32, o as f32));
     match (nd_ov, sc_off) {
         (Some(nd), Some((sc, off))) => {
             for o in dst.iter_mut() {
@@ -303,7 +302,7 @@ fn sample_nearest_block_run(
                 if f64::from(v) == nd {
                     *o = f32::NAN;
                 } else if !v.is_nan() {
-                    *o = v * sc + off;
+                    *o = (f64::from(v) * sc + off) as f32;
                 }
             }
         }
@@ -318,7 +317,7 @@ fn sample_nearest_block_run(
             for o in dst.iter_mut() {
                 let v = *o;
                 if !v.is_nan() {
-                    *o = v * sc + off;
+                    *o = (f64::from(v) * sc + off) as f32;
                 }
             }
         }
@@ -456,9 +455,9 @@ impl<const N: usize> SeparableBilinearPlan<N> {
                         },
                         &mut out[run.start..run.end],
                     );
-                    if CLEAN && let Some((sc, off)) = src.scale_offset() {
+                    if CLEAN && let Some((sc, off)) = src.scale_offset_f64() {
                         for value in &mut out[run.start..run.end] {
-                            *value = *value * sc + off;
+                            *value = (f64::from(*value) * sc + off) as f32;
                         }
                     }
                 }

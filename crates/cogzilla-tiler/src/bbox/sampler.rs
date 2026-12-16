@@ -280,7 +280,7 @@ pub(super) struct BboxSamplerParams<'a> {
     pub num_cogs: usize,
     pub is_single_planar: bool,
     pub planar_bands: &'a [u16],
-    pub band_scale_offsets: &'a [(f32, f32)],
+    pub band_scale_offsets: &'a [(f64, f64)],
     pub apply_source_unscale: bool,
     pub nodata_override: Option<f64>,
     pub resample: ResampleMode,
@@ -443,7 +443,7 @@ impl<'a> BboxSampler<'a> {
 
     /// Build tile-band references + `(scale, offset)` for a 1-based band index across single
     /// (chunky/planar) or multi-COG requests.
-    pub(super) fn band_refs(&self, b_1based: u16) -> (Vec<Option<&'a DecodedBand>>, (f32, f32)) {
+    pub(super) fn band_refs(&self, b_1based: u16) -> (Vec<Option<&'a DecodedBand>>, (f64, f64)) {
         let slot = (b_1based.saturating_sub(1) as usize).min(self.num_cogs.saturating_sub(1));
         let so = if !self.apply_source_unscale {
             (1.0, 0.0)
@@ -501,12 +501,12 @@ impl<'a> BboxSampler<'a> {
 
     pub(super) fn make_src<'b>(
         &self,
-        refs: &'b (Vec<Option<&'a DecodedBand>>, (f32, f32)),
+        refs: &'b (Vec<Option<&'a DecodedBand>>, (f64, f64)),
     ) -> BandSource<'b> {
         let (ref blocks, (sc, off)) = *refs;
         self.make_raw_src(blocks)
             .with_nodata_override(self.nodata_override)
-            .with_scale_offset(sc, off)
+            .with_scale_offset_f64(sc, off)
     }
 
     /// Evaluate a terrain/DEM band-math program block-by-block once on CPU fallback.

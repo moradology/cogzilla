@@ -243,10 +243,7 @@ fn fold_scene_unscale(cog: &OpenedCog, style: &RenderStyle, unscale: bool) -> Op
         let mut s = style.clone();
         s.fold_unscale(|b1| {
             let i = b1.saturating_sub(1) as usize;
-            (
-                cog.index.scales.get(i).copied().unwrap_or(1.0),
-                cog.index.offsets.get(i).copied().unwrap_or(0.0),
-            )
+            (cog.index.band_scale_f64(i), cog.index.band_offset_f64(i))
         });
         Some(s)
     } else {

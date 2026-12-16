@@ -34,7 +34,7 @@ pub struct ResolvedCogGrid {
     pub coord_map: BboxCoordMap,
     pub widen_kernel: bool,
     pub cog_tiles: Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>,
-    pub band_scale_offsets: Vec<(f32, f32)>,
+    pub band_scale_offsets: Vec<(f64, f64)>,
     pub src_bands_1based: Vec<u16>,
     pub(crate) bound_planes: BoundPlanes,
 }
@@ -45,7 +45,7 @@ impl ResolvedCogGrid {
         slot: usize,
         nodata_override: Option<f64>,
         apply_unscale: bool,
-    ) -> (Vec<Option<&cogzilla_codec::DecodedBand>>, f32, f32) {
+    ) -> (Vec<Option<&cogzilla_codec::DecodedBand>>, f64, f64) {
         let grid_len = (self.grid_w * self.grid_h) as usize;
         let Some(plane) = self.bound_planes.slot(slot) else {
             return (vec![None; grid_len], 1.0, 0.0);
@@ -295,26 +295,29 @@ pub(super) async fn fetch_bbox_cog_tiles<S: CogBlockStore>(
 pub(super) fn collect_band_scale_offsets(
     cogs: &[Arc<OpenedCog>],
     src_bands_1based: Option<&[u16]>,
-) -> Vec<(f32, f32)> {
+) -> Vec<(f64, f64)> {
     if cogs.len() > 1 {
         cogs.iter()
             .enumerate()
             .map(|(slot, c)| {
                 let idx = src_bands_1based.map_or(0, |b| b[slot].saturating_sub(1) as usize);
-                (
-                    c.index.scales.get(idx).copied().unwrap_or(1.0),
-                    c.index.offsets.get(idx).copied().unwrap_or(0.0),
-                )
+                (c.index.band_scale_f64(idx), c.index.band_offset_f64(idx))
             })
             .collect()
     } else {
         let primary = &cogs[0];
-        let n = primary.index.scales.len().max(primary.index.offsets.len());
+        let n = primary
+            .index
+            .scales
+            .len()
+            .max(primary.index.offsets.len())
+            .max(primary.index.scales_f64.len())
+            .max(primary.index.offsets_f64.len());
         (0..n)
             .map(|i| {
                 (
-                    primary.index.scales.get(i).copied().unwrap_or(1.0),
-                    primary.index.offsets.get(i).copied().unwrap_or(0.0),
+                    primary.index.band_scale_f64(i),
+                    primary.index.band_offset_f64(i),
                 )
             })
             .collect()

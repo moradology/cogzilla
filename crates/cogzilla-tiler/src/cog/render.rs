@@ -121,18 +121,8 @@ impl FetchedTileBands {
         let band = self.b0[slot_idx];
         let (sc, off) = if apply_unscale {
             (
-                grid.cog
-                    .index
-                    .scales
-                    .get(band as usize)
-                    .copied()
-                    .unwrap_or(1.0),
-                grid.cog
-                    .index
-                    .offsets
-                    .get(band as usize)
-                    .copied()
-                    .unwrap_or(0.0),
+                grid.cog.index.band_scale_f64(band as usize),
+                grid.cog.index.band_offset_f64(band as usize),
             )
         } else {
             (1.0, 0.0)
@@ -149,7 +139,7 @@ impl FetchedTileBands {
             refs,
         )
         .with_origin(origin)
-        .with_scale_offset(sc, off)
+        .with_scale_offset_f64(sc, off)
     }
 
     fn band_sources<'a>(
@@ -264,8 +254,8 @@ impl<'a> TileSourceKind<'a> {
         }
         let (sc, off) = if apply_unscale {
             (
-                cogs[idx].index.scales.first().copied().unwrap_or(1.0),
-                cogs[idx].index.offsets.first().copied().unwrap_or(0.0),
+                cogs[idx].index.band_scale_f64(0),
+                cogs[idx].index.band_offset_f64(0),
             )
         } else {
             (1.0, 0.0)
@@ -282,7 +272,7 @@ impl<'a> TileSourceKind<'a> {
             &all_refs[idx],
         )
         .with_origin(origin)
-        .with_scale_offset(sc, off))
+        .with_scale_offset_f64(sc, off))
     }
 }
 
@@ -512,7 +502,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                                     refs,
                                 )
                                 .with_origin(plan.origin())
-                                .with_scale_offset(sc, off)
+                                .with_scale_offset_f64(sc, off)
                             })
                             .collect();
                         let cache_key = crate::gpu::GpuBackend::multiband_key(
@@ -554,8 +544,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                         let idx = b.saturating_sub(1) as usize;
                         let scale_offset = req.unscale.then(|| {
                             (
-                                cogs[idx].index.scales.first().copied().unwrap_or(1.0),
-                                cogs[idx].index.offsets.first().copied().unwrap_or(0.0),
+                                cogs[idx].index.band_scale_f64(0),
+                                cogs[idx].index.band_offset_f64(0),
                             )
                         });
                         inputs.push((&all_refs[idx][..], None, scale_offset));

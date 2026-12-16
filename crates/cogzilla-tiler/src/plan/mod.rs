@@ -485,7 +485,7 @@ impl RenderStyle {
     /// Fold GDAL `scale`/`offset` into rescale bounds for `SingleBand`/`Rgb` styles (zero per-pixel cost).
     pub(crate) fn fold_unscale(
         &mut self,
-        mut scale_offset_for_band: impl FnMut(u16) -> (f32, f32),
+        mut scale_offset_for_band: impl FnMut(u16) -> (f64, f64),
     ) {
         let mut adj = |b1: u16, mn: f32, mx: f32| -> (f32, f32) {
             let (sc, off) = scale_offset_for_band(b1);
@@ -496,8 +496,8 @@ impl RenderStyle {
             {
                 (mn, mx)
             } else {
-                let nmn = ((f64::from(mn) - f64::from(off)) / f64::from(sc)) as f32;
-                let nmx = ((f64::from(mx) - f64::from(off)) / f64::from(sc)) as f32;
+                let nmn = ((f64::from(mn) - off) / sc) as f32;
+                let nmx = ((f64::from(mx) - off) / sc) as f32;
                 if nmn.is_finite() && nmx.is_finite() {
                     (nmn, nmx)
                 } else {
