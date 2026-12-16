@@ -108,7 +108,7 @@ pub fn select_ifd_for_bbox<S: CogBlockStore>(
         bbox,
         None,
         dst_crs,
-        native_preview,
+        native_preview.then_some(ResampleMode::Nearest),
         w,
         h,
         None,
@@ -122,12 +122,12 @@ pub(crate) fn select_ifd_for_bbox_with_affine<S: CogBlockStore>(
     bbox: [f64; 4],
     dst_affine: Option<cogzilla_raster::Affine2D>,
     dst_crs: &cogzilla_proj::CrsModel,
-    native_preview: bool,
+    preview_mode: Option<ResampleMode>,
     w: usize,
     h: usize,
     rpc: Option<&ResolvedCogRpc>,
 ) -> Result<(cogzilla_proj::CrsModel, usize, f64, f64, f64, f64), TilerError> {
-    let crs = if native_preview && !primary.index.is_georeferenced() {
+    let crs = if preview_mode.is_some() && !primary.index.is_georeferenced() {
         cogzilla_proj::CrsModel::WGS84
     } else {
         engine.get_or_build_crs(primary)?
@@ -167,17 +167,10 @@ pub(crate) fn select_ifd_for_bbox_with_affine<S: CogBlockStore>(
             rx,
             ry,
         )
-    } else if native_preview {
-        let full = primary.index.full_res();
-        let rx0 = full.pixel_to_crs.a.hypot(full.pixel_to_crs.d);
-        let ry0 = full.pixel_to_crs.b.hypot(full.pixel_to_crs.e);
-        let target_rx = rx0 * (full.width as f64) / (w as f64);
-        let target_ry = ry0 * (full.height as f64) / (h as f64);
-        (
-            primary.index.select_ifd(target_rx, target_ry),
-            target_rx,
-            target_ry,
-        )
+    } else if let Some(mode) = preview_mode {
+        primary
+            .index
+            .select_preview_ifd(w, h, mode == ResampleMode::Nearest)
     } else if *dst_crs == crs && !crs.is_geographic() {
         // Native projected units already describe the target pixel vectors.
         (primary.index.select_ifd(dlx, dly), dlx, dly)

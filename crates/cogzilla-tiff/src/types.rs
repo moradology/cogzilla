@@ -561,8 +561,7 @@ impl CogIndex {
     }
 
     /// Select the best overview IFD for a target pixel resolution `(target_rx, target_ry)` in source CRS.
-    /// Picks the coarsest overview whose resolution is `<= target * 1.05` (matching GDAL/rio-tiler
-    /// so we never alias by picking an overly coarse overview, nor over-fetch full-res when zoomed out).
+    /// General map requests allow up to 5% oversampling.
     pub fn select_ifd(&self, target_rx: f64, target_ry: f64) -> usize {
         let target = target_rx.min(target_ry);
         if !target.is_finite() || target <= 0.0 {
@@ -579,6 +578,37 @@ impl CogIndex {
             }
         }
         best
+    }
+
+    /// Choose a full-image overview by pixel dimensions, even for identity transforms.
+    /// Returns the IFD index and requested pixel resolutions in source CRS.
+    pub fn select_preview_ifd(
+        &self,
+        width: usize,
+        height: usize,
+        is_nearest: bool,
+    ) -> (usize, f64, f64) {
+        let full = self.full_res();
+        let (w, h) = (f64::from(full.width), f64::from(full.height));
+        let (dx, dy) = (w / width as f64, h / height as f64);
+        // GDALBandGetBestOverviewLevel2 uses the least reduced axis except for scanlines.
+        let desired = if height == 1 { dx } else { dx.min(dy) };
+        let threshold = if is_nearest { 1.2 } else { 1.0 };
+        const EPSILON: f64 = 0.1;
+        let mut best = 0;
+        let mut best_ratio = 0.0;
+        for (i, ifd) in self.ifds.iter().enumerate().skip(1) {
+            let ratio = (w / f64::from(ifd.width)).min(h / f64::from(ifd.height));
+            if ratio < desired * threshold + EPSILON && ratio > best_ratio {
+                best = i;
+                best_ratio = ratio;
+                if (desired - ratio).abs() < EPSILON {
+                    break;
+                }
+            }
+        }
+        let (rx, ry) = full.pixel_resolution();
+        (best, rx * dx, ry * dy)
     }
 
     /// Attach or override `RpcCoeffs` (e.g. from STAC `rpc:*` metadata or a `.RPB` sidecar).

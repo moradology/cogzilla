@@ -102,7 +102,7 @@ impl<S: CogBlockStore> CogReader<S> {
             bbox,
             grid.general_affine(),
             &geobox.crs,
-            false,
+            None,
             geobox.width as usize,
             geobox.height as usize,
             rpc.as_ref(),

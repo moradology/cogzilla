@@ -277,3 +277,45 @@ fn planar_tile_index_overflow_is_out_of_range() {
         Err(TiffError::TileOutOfRange { .. })
     ));
 }
+
+fn preview_pyramid(width: u32, height: u32, factors: &[u32]) -> CogIndex {
+    use crate::fixture::{CogIndexBuilder, IfdMetaBuilder};
+    CogIndexBuilder::from_ifds(
+        factors
+            .iter()
+            .map(|d| IfdMetaBuilder::new(width / d, height / d).build())
+            .collect(),
+    )
+    .geo_keys(GeoKeys::default())
+    .georeferenced(false)
+    .build()
+}
+
+#[test]
+fn preview_identity_transforms_use_dimensions() {
+    let index = preview_pyramid(1024, 1024, &[1, 2, 4]);
+    assert!(!index.is_georeferenced());
+    assert_eq!(index.select_preview_ifd(1024, 1024, true).0, 0);
+    assert_eq!(index.select_preview_ifd(512, 512, true).0, 1);
+}
+
+#[test]
+fn preview_ramp256_oversampling_depends_on_resampling() {
+    let index = preview_pyramid(256, 16, &[1, 2, 4, 8]);
+    assert_eq!(index.select_preview_ifd(36, 2, true).0, 3);
+    assert_eq!(index.select_preview_ifd(36, 2, false).0, 2);
+}
+
+#[test]
+fn preview_overview_epsilon_uses_least_reduced_axis() {
+    let index = preview_pyramid(1536, 1024, &[1, 2, 4, 8]);
+    for (w, h, expected) in [
+        (231, 154, 3),
+        (232, 155, 3),
+        (233, 155, 3),
+        (233, 156, 2),
+        (235, 157, 2),
+    ] {
+        assert_eq!(index.select_preview_ifd(w, h, true).0, expected, "{w}x{h}");
+    }
+}

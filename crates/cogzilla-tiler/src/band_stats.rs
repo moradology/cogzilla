@@ -32,13 +32,9 @@ impl CoverageModel {
         crate::zonal_grid::checked_cover_scale(cover_scale).map(Self::SubCellGrid)
     }
 
-    /// Polygon coverage selected by the TiTiler-compatible statistics route.
-    pub fn for_statistics(opts: &StatsOptions) -> Self {
-        if opts.width.is_some() || opts.height.is_some() {
-            Self::AllTouchedBinary
-        } else {
-            Self::ExactAreaFraction
-        }
+    /// Explicit dimensions change the statistics grid, never the polygon weights.
+    pub fn for_statistics(_opts: &StatsOptions) -> Self {
+        Self::ExactAreaFraction
     }
 }
 

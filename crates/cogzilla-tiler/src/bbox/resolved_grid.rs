@@ -136,7 +136,7 @@ pub(super) async fn resolve_grid_with_ortho<S: CogBlockStore>(
         bbox,
         None,
         dst_crs,
-        false,
+        None,
         w,
         h,
         rpc_ctx.as_ref(),

@@ -762,30 +762,22 @@ async fn cross_pipeline_exact_coverage_parity_with_varying_values_fractional_edg
         assert_same_stats(name, val, &r_native);
     }
 
-    // Contrast with CoverageModel::AllTouchedBinary (explicit width/height):
-    // binary all-touched counts half-covered edge pixels at weight 1.0 instead of 0.5.
-    let explicit_opts = StatsOptions {
-        width: Some(16),
-        height: Some(16),
-        ..StatsOptions::default()
-    };
-    let r_binary =
-        compute_statistics_with_options(&ctx, &cog, 64, Some(&pm), false, None, &explicit_opts)
-            .await
-            .unwrap();
-    assert_eq!(
-        crate::CoverageModel::for_statistics(&stats_opts),
-        crate::CoverageModel::ExactAreaFraction
-    );
-    assert_eq!(
-        crate::CoverageModel::for_statistics(&explicit_opts),
-        crate::CoverageModel::AllTouchedBinary
-    );
-    let binary_count = r_binary["b1"]["count"].as_f64().unwrap();
-    assert!(
-        binary_count > ref_count + 5.0,
-        "AllTouchedBinary count ({binary_count}) must exceed ExactAreaFraction count ({ref_count}) on fractional edges"
-    );
+    for (width, height) in [
+        (Some(16), None),
+        (None, Some(16)),
+        (Some(16), Some(16)),
+        (None, None),
+    ] {
+        let opts = StatsOptions {
+            width,
+            height,
+            ..StatsOptions::default()
+        };
+        assert_eq!(
+            crate::CoverageModel::for_statistics(&opts),
+            crate::CoverageModel::ExactAreaFraction
+        );
+    }
 
     // On the source grid the polygon spans 9 x 10 pixels. At scale three, each
     // half-pixel edge hits two sub-cells, giving 28 x 31 touched sub-cells.
@@ -796,17 +788,25 @@ async fn cross_pipeline_exact_coverage_parity_with_varying_values_fractional_edg
             Ok(crate::CoverageModel::SubCellGrid(3))
         );
         let shape = crate::pgstac_ops::rings_on_grid(&pm, bbox, (w, h), false);
-        let subcell = crate::pgstac_ops::compute_band_statistics_from_planes(
-            vec![pixels.iter().copied().map(f64::from).collect()],
-            &["b1".into()],
-            &shape,
-            w,
-            h,
-            &crate::zonal_grid::StatsOptions::default(),
-            3,
-            false,
-        )
-        .unwrap();
+        let stats_at_scale = |scale| {
+            crate::pgstac_ops::compute_band_statistics_from_planes(
+                vec![pixels.iter().copied().map(f64::from).collect()],
+                &["b1".into()],
+                &shape,
+                w,
+                h,
+                &crate::zonal_grid::StatsOptions::default(),
+                scale,
+                false,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            crate::CoverageModel::for_pgstac(1),
+            Ok(crate::CoverageModel::AllTouchedBinary)
+        );
+        let binary_count = stats_at_scale(1)["b1"]["count"].as_f64().unwrap();
+        let subcell = stats_at_scale(3);
         // Exclude the interior nodata pixel (9 cells) and the edge nodata pixel (6).
         let count = subcell["b1"]["count"].as_f64().unwrap();
         assert!(ref_count < count && count < binary_count);
