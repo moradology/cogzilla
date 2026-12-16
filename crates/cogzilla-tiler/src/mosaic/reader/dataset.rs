@@ -5,9 +5,12 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
     async fn polygon_reference_cog(
         &self,
         bounds: [f64; 4],
-    ) -> Result<Arc<cogzilla_io::OpenedCog>, TilerError> {
+    ) -> Result<Option<Arc<cogzilla_io::OpenedCog>>, TilerError> {
         let probe = GeoBox::from_bbox(bounds, CrsModel::WGS84, 1, 1)?;
         let (scenes, _) = self.catalog_scene_hrefs(&probe, false).await?;
+        if scenes.is_empty() {
+            return Ok(None);
+        }
         crate::mosaic::engine::stats_reference_cog(
             &self.ctx,
             scenes
@@ -16,6 +19,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             self.query.tolerate_asset_failure,
         )
         .await
+        .map(Some)
     }
 }
 
@@ -46,7 +50,9 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
         bounds: [f64; 4],
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<Option<GeoBox>, TilerError> {
-        let cog = self.polygon_reference_cog(bounds).await?;
+        let Some(cog) = self.polygon_reference_cog(bounds).await? else {
+            return Ok(None);
+        };
         let reader = crate::CogReader::from_opened(Arc::clone(&self.ctx), cog);
         reader.stats_reference_grid(bounds, ortho).await
     }
@@ -59,7 +65,12 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
         height: Option<u32>,
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<(u32, u32), TilerError> {
-        let cog = self.polygon_reference_cog(bounds).await?;
+        let Some(cog) = self.polygon_reference_cog(bounds).await? else {
+            // An empty mosaic has no native scale. One masked cell suffices unless sized explicitly.
+            return Ok(crate::plan::dims::bbox_aspect_dims(
+                bounds, 1, width, height,
+            ));
+        };
         Ok(crate::plan::dims::resolve_bbox_query_dims_with_ortho(
             &self.ctx,
             &cog,

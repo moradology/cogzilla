@@ -124,10 +124,14 @@ pub async fn compute_dataset_polygon_stats_with_mode<R: DatasetReader>(
     {
         polygon_grid(grid, pm, cap)?
     } else {
-        let (w, h) = reader
-            .native_stats_dims(bbox_wgs84, None, None, &read_opts.ortho)
-            .await?;
-        let (w, h) = crate::plan::dims::max_size_dims(w, h, cap);
+        let (w, h) = if max_size == 0 {
+            let (w, h) = reader
+                .native_stats_dims(bbox_wgs84, None, None, &read_opts.ortho)
+                .await?;
+            crate::plan::dims::max_size_dims(w, h, cap)
+        } else {
+            crate::plan::dims::aspect_preserving_dims(bbox_wgs84, cap)
+        };
         GeoBox::from_bbox(bbox_wgs84, CrsModel::WGS84, w, h)?
     };
     let (w, h) = (geobox.width, geobox.height);
