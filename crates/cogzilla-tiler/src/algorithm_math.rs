@@ -116,19 +116,24 @@ pub fn integer_band(
 
 /// ITU-R 601-2 in the shared CPU/GPU f32 VM. A 16-bit weighted sum can
 /// exceed 2^24. Split each channel into thousands and a floored remainder
-/// so both sums are exact, and round or compare before recombining them.
+/// so both sums are exact for 16-bit inputs. This also protects 32-bit
+/// inputs in that range, though f32 cannot represent every 32-bit integer.
 fn rgb_luma([r, g, b]: [u16; 3], whole: Option<SampleType>, threshold: Option<f32>) -> String {
     let weighted = |[r, g, b]: [String; 3]| format!("(299 * {r} + 587 * {g} + 114 * {b})");
-    if matches!(whole, Some(SampleType::Uint16 | SampleType::Int16)) {
+    if matches!(
+        whole,
+        Some(SampleType::Uint16 | SampleType::Int16 | SampleType::Uint32 | SampleType::Int32)
+    ) {
         let high = weighted([r, g, b].map(|n| format!("floor(b{n} / 1000)")));
         let low = weighted([r, g, b].map(|n| format!("(b{n} % 1000)")));
         if let Some(t) = threshold {
             return format!("where({low} > ({t} - {high}) * 1000, 255, 0)");
         }
         let fraction = format!("({low} / 1000)");
-        return if whole == Some(SampleType::Int16) {
-            // Truncation toward zero is ceil for a negative total.
-            format!("{high} + where({high} + {fraction} < 0, ceil({fraction}), floor({fraction}))")
+        return if matches!(whole, Some(SampleType::Int16 | SampleType::Int32)) {
+            // Adding before truncation can round a .999 tail up to the next integer.
+            // Correct floor toward zero only for negative, non-integral totals.
+            format!("{high} + floor({fraction}) + ({high} + {fraction} < 0) * (({low} % 1000) > 0)")
         } else {
             format!("{high} + floor({fraction})")
         };
@@ -217,16 +222,18 @@ pub fn band_math(
             format!("(b{first} - b{first}) / 0")
         }
         // TiTiler fails (a `500`) on fewer than three bands; its words, as a `400`.
-        "grayscale" if rgb.is_none() => {
-            return Err(format!(
-                "Cannot apply `grayscale` algorithm on image with {} bands.",
-                bands.len()
-            ));
-        }
+        "grayscale" => match rgb {
+            Some(rgb) => rgb_luma(rgb, whole, None),
+            None => {
+                return Err(format!(
+                    "Cannot apply `grayscale` algorithm on image with {} bands.",
+                    bands.len()
+                ));
+            }
+        },
         "bitonal" if bands.len() == 2 => {
             return Err("Cannot apply `bitonal` algorithm on image with 2 bands.".into());
         }
-        "grayscale" => rgb_luma(rgb.unwrap(), whole, None),
         "bitonal" => match rgb {
             Some(rgb) => rgb_luma(rgb, whole, Some(threshold)),
             None => {
@@ -377,12 +384,13 @@ pub fn over_results(
             .map_err(TilerError::BadRequest)?
             .op_count();
     }
-    let max_ops = if alg == "grayscale" && typed == Some(SampleType::Int16) {
-        // Signed luma reads each input twice for the high part and three times for the remainder.
-        5 * ops + 96
-    } else {
-        2 * ops + 64
-    };
+    let max_ops =
+        if alg == "grayscale" && matches!(typed, Some(SampleType::Int16 | SampleType::Int32)) {
+            // Signed luma reads each input twice for the high part and three times for the remainder.
+            5 * ops + 96
+        } else {
+            2 * ops + 64
+        };
     let whole = typed.and_then(|kind| whole_numbers(kind, false));
     let kind = typed.and_then(|kind| {
         let cast = (alg == "cast").then(|| cast_type(cast_dtype)).flatten();

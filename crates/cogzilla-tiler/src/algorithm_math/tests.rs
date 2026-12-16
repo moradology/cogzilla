@@ -326,3 +326,67 @@ fn rgb_luma_signed_float_and_nodata() {
         }
     }
 }
+
+#[cfg(feature = "expr-vm")]
+#[test]
+fn rgb_luma_unsigned_boundaries() {
+    for dtype in [SampleType::Uint16, SampleType::Uint32] {
+        let compile = |alg| {
+            let expr = band_math(alg, &[1, 2, 3], Some(dtype), None, 28595.).unwrap();
+            ExprProgram::compile(&expr).unwrap()
+        };
+        let gray = compile("grayscale");
+        let bit = compile("bitonal");
+        // Weighted numerators one unit below, at and above 28_595_000.
+        for (pixel, expected, binary) in [
+            ([28586., 28599., 28598.], 28594., 0.),
+            ([28595.; 3], 28595., 0.),
+            ([28604., 28591., 28592.], 28595., 255.),
+        ] {
+            assert_eq!(gray.eval(&pixel), expected);
+            assert_eq!(bit.eval(&pixel), binary);
+        }
+    }
+}
+
+#[cfg(feature = "expr-vm")]
+#[test]
+fn rgb_luma_signed_composition_budget() {
+    let parts = [1, 2, 3].map(|n| (format!("b{n}"), format!("b{n}{}", "+1".repeat(16))));
+    let ops: usize = parts
+        .iter()
+        .map(|(_, expr)| ExprProgram::compile(expr).unwrap().op_count())
+        .sum();
+    for dtype in [SampleType::Int16, SampleType::Int32] {
+        let composed = over_results("grayscale", Some(dtype), None, 127., &parts)
+            .unwrap()
+            .unwrap();
+        assert_eq!(composed.max_ops, 5 * ops + 96);
+        let program =
+            ExprProgram::compile_with_limit(&composed.outputs[0].1, composed.max_ops).unwrap();
+        assert!(program.op_count() > 2 * ops + 64);
+        assert!(!program.contains_where());
+        assert!(!program.observes_nan());
+        let expr = band_math("grayscale", &[1, 2, 3], Some(dtype), None, 127.).unwrap();
+        let gray = ExprProgram::compile(&expr).unwrap();
+        for pixel in [
+            [17504, 17517, 17516],
+            [-17400, -17413, -17412],
+            [-1001, 100, 100],
+            [-32768; 3],
+            [32767; 3],
+            [-9, 4, 3],
+            [9, -4, -3],
+            [-32768, 32767, -1],
+            [-28595; 3],
+        ] {
+            let [r, g, b] = pixel;
+            let expected = (299 * r + 587 * g + 114 * b) / 1000;
+            assert_eq!(
+                gray.eval(&pixel.map(|v| v as f32)),
+                expected as f32,
+                "{pixel:?}"
+            );
+        }
+    }
+}
