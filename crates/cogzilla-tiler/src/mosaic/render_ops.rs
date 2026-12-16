@@ -766,10 +766,51 @@ pub async fn render_scene_crs_bbox<S: CogBlockStore>(
     render_bbox_with_request(tiler, cogs, &req).await
 }
 
+/// Track metadata only for assets opened by the fold, preserving lazy First reads.
+#[derive(Debug, Default)]
+pub struct CommonNodata {
+    first: std::sync::OnceLock<Option<String>>,
+    mixed: std::sync::atomic::AtomicBool,
+}
+
+impl CommonNodata {
+    pub fn source(cog: &OpenedCog) -> Option<String> {
+        cog.index
+            .nodata_i64
+            .map(|v| v.to_string())
+            .or_else(|| cog.index.nodata_u64.map(|v| v.to_string()))
+            .or_else(|| cog.index.nodata_f64.map(|v| v.to_string()))
+    }
+
+    pub(crate) fn observe(&self, cogs: &[Arc<OpenedCog>]) {
+        for cog in cogs {
+            let value = Self::source(cog);
+            if self.first.get_or_init(|| value.clone()) != &value {
+                self.mixed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(crate) fn shared_fill(&self) -> Option<f64> {
+        self.shared()?
+            .parse::<f64>()
+            .ok()
+            .filter(|v| !v.is_infinite())
+    }
+
+    pub fn shared(&self) -> Option<&str> {
+        if self.mixed.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        self.first.get()?.as_deref()
+    }
+}
+
 /// Request parameters needed by mosaic tile rendering and pixel selection.
 #[derive(Debug, Clone)]
 pub struct MosaicTileRenderOpts<'a> {
     pub headers: Option<&'a MosaicHeaders>,
+    pub common_nodata: Option<&'a CommonNodata>,
     pub output_dtype: Option<SampleType>,
     pub pixel_selection: Selection,
     pub nodata: Option<f64>,
@@ -975,6 +1016,9 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
                     opened: None,
                 });
             };
+            if let Some(nd) = opts.common_nodata {
+                nd.observe(&cogs);
+            }
             let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
             let mut scene_bands = treq_style.clone();
             scene_bands.drop_terrain_nodata_height();
@@ -1414,6 +1458,15 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
             treq.tile_size,
         );
         let n_px = (out_dim as usize) * (out_dim as usize);
+        // NPY has no metadata writer to supply a tracker. Reuse the GeoTIFF
+        // tracker when present so the fill and tag reflect the same scenes.
+        let local_nodata = CommonNodata::default();
+        let inherited = (treq.format == OutputFormat::NpyF64
+            && !opts.has_expr
+            && opts.nodata.is_none()
+            && !opts.return_mask
+            && !opts.unscale)
+            .then_some(opts.common_nodata.unwrap_or(&local_nodata));
         // Only force per-scene masking when multiple scenes are being composited or when
         // probing a coverage-pruned front scene for unfilled holes. For a single scene with
         // `return_mask == false` and no rear scenes to probe, preserve raw RGB/band values
@@ -1466,6 +1519,9 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                 let Some(cogs) = cogs else {
                     continue;
                 };
+                if let Some(nd) = opts.common_nodata.or(inherited) {
+                    nd.observe(&cogs);
+                }
                 let scene_rule = matches!(scene_fmt, OutputFormat::RawF64).then(|| {
                     cogs.iter()
                         .map(|c| c.index.full_res().sample_type)
@@ -1578,7 +1634,11 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                 out_dim as usize,
                 treq.format,
                 kind,
-                crate::output::select::npy_absent_fill(opts.unscale, opts.return_mask, opts.nodata),
+                crate::output::select::npy_absent_fill(
+                    opts.unscale,
+                    opts.return_mask,
+                    opts.nodata.or_else(|| inherited?.shared_fill()),
+                ),
                 alpha_out.as_deref().filter(|_| used_continuous_alpha),
                 opts.return_mask,
             );

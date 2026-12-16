@@ -369,7 +369,22 @@ pub fn apply_array_asked<Q, A: StacAssetLike>(
             let nodata_fill = if matches!(rule, ArrayRule::Data { unscale: false, .. })
                 && expression_override.or(expression.as_deref()).is_none()
             {
-                query_nodata.or_else(|| assets[0].asset_nodata_f64())
+                query_nodata.or_else(|| {
+                    // A GeoTIFF tag applies to all bands and pixels, so both STAC
+                    // stacks and mosaics require agreement across assets. A
+                    // single COG satisfies this check trivially.
+                    let first = assets[0].asset_nodata_f64()?;
+                    if is_geotiff(&data)
+                        && !assets[1..].iter().all(|asset| {
+                            asset
+                                .asset_nodata_f64()
+                                .is_some_and(|v| v == first || (v.is_nan() && first.is_nan()))
+                        })
+                    {
+                        return None;
+                    }
+                    Some(first)
+                })
             } else {
                 None
             };

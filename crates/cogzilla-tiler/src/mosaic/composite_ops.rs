@@ -39,6 +39,7 @@ use crate::zonal_ext::native::compute_native_exact_mosaic_fold_stats_with_style;
 /// Request options for [`render_mosaic_scenes_bbox_composite`].
 #[derive(Debug, Clone)]
 pub struct MosaicBboxCompositeOpts<'a> {
+    pub common_nodata: Option<&'a super::render_ops::CommonNodata>,
     pub output_dtype: Option<SampleType>,
     pub pixel_selection: Selection,
     pub nodata: Option<f64>,
@@ -167,6 +168,16 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
     let out_h = out_h.clamp(1, 4096);
     let scenes = &scenes[..scenes.len().min(64)];
     let method = opts.pixel_selection;
+    // NPY has no metadata writer to supply a tracker. Reuse the GeoTIFF
+    // tracker when present so the fill and tag reflect the same scenes.
+    let local_nodata = super::render_ops::CommonNodata::default();
+    let inherited = (method == Selection::First
+        && fmt == OutputFormat::NpyF64
+        && !opts.has_expr
+        && opts.nodata.is_none()
+        && !opts.return_mask
+        && !opts.unscale)
+        .then_some(opts.common_nodata.unwrap_or(&local_nodata));
     let total_px = (out_w as usize).saturating_mul(out_h as usize);
     let mut lease = tiler.working_mem.try_acquire(0)?;
     let configured = tiler.working_mem_configured;
@@ -220,6 +231,9 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         else {
             continue;
         };
+        if let Some(nd) = opts.common_nodata.or(inherited) {
+            nd.observe(&cogs);
+        }
         let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
         let scene_rule: DtypeRule = cogs
             .iter()
@@ -595,7 +609,11 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             out_h as usize,
             final_fmt,
             opts.output_dtype.unwrap_or(kind),
-            crate::output::select::npy_absent_fill(opts.unscale, opts.return_mask, opts.nodata),
+            crate::output::select::npy_absent_fill(
+                opts.unscale,
+                opts.return_mask,
+                opts.nodata.or_else(|| inherited?.shared_fill()),
+            ),
             first_alpha_out
                 .as_deref()
                 .filter(|_| first_used_continuous_alpha),

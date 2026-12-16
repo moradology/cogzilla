@@ -83,6 +83,7 @@ fn make_u8_cog(planes: &[Vec<u8>], w: u32, h: u32, bbox: [f64; 4], nodata: Optio
 
 fn default_bbox_opts(selection: Selection) -> MosaicBboxCompositeOpts<'static> {
     MosaicBboxCompositeOpts {
+        common_nodata: None,
         output_dtype: None,
         pixel_selection: selection,
         nodata: None,
@@ -2123,4 +2124,71 @@ async fn mosaic_native_evaluates_expressions_before_mean_selection() {
     assert_eq!(v["b1"]["description"], "b1*b1");
     assert_eq!(v["b1"]["mean"], 24.5);
     assert_eq!(v["b2"]["mean"], 4.25);
+}
+
+#[tokio::test]
+async fn mosaic_first_typed_canvas_widens_only_for_reached_scenes() {
+    let bbox = [0., 0., 2., 2.];
+    let store = MemoryByteStore::new();
+    let front = "mem://front.tif";
+    let rear = "mem://rear.tif";
+    let wide = 16_777_217.5;
+    store.insert(
+        front,
+        make_f32_cog(&[vec![42., 0., 42., 0.]], 2, 2, bbox, Some(0.)),
+    );
+    store.insert(
+        rear,
+        make_f64_cog(&[vec![wide; 4]], 2, 2, bbox, Some(-9999.)),
+    );
+    let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+    for (first, second, shared) in [(front, rear, None), (rear, front, Some("-9999"))] {
+        let common = crate::mosaic::render_ops::CommonNodata::default();
+        let opts = MosaicBboxCompositeOpts {
+            common_nodata: Some(&common),
+            return_mask: false,
+            ..default_bbox_opts(Selection::First)
+        };
+        let scenes = vec![
+            vec![first.to_string()],
+            vec![second.to_string()],
+            vec!["mem://unreachable.tif".into()],
+        ];
+        let (bytes, used, failed) = render_mosaic_scenes_bbox_composite(
+            &tiler,
+            &scenes,
+            bbox,
+            &CrsModel::WGS84,
+            2,
+            2,
+            None,
+            &opts,
+            OutputFormat::NpyF64,
+            "application/x-npy",
+            |_, _| Ok(single_band_style()),
+            |_, _, _| OutputFormat::NpyF64,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            simple_paint_fn,
+            |b, _, _| b,
+        )
+        .await
+        .unwrap();
+        assert!(failed.is_empty());
+        assert_eq!(common.shared(), shared);
+        let h = cogzilla_raster::parse_npy_header(&bytes).unwrap();
+        assert_eq!(h.descr, "<f8");
+        let expected = if first == front {
+            assert_eq!(used, [front, rear]);
+            [42., wide, 42., wide]
+        } else {
+            assert_eq!(used, [rear]);
+            [wide; 4]
+        };
+        assert_eq!(
+            &bytes[h.data_offset..],
+            expected.map(f64::to_le_bytes).as_flattened()
+        );
+    }
 }

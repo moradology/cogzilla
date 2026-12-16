@@ -70,6 +70,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
     // 2) render_ops.rs needs_bbox_mosaic RGBA path (buffer > 0)
     let mut failed = Vec::new();
     let opts_buf = MosaicTileRenderOpts {
+        common_nodata: None,
         headers: None,
         output_dtype: None,
         pixel_selection: Selection::First,
@@ -159,6 +160,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
     // 5) composite_ops.rs bbox composite path
     let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let bbox_opts = MosaicBboxCompositeOpts {
+        common_nodata: None,
         output_dtype: None,
         pixel_selection: Selection::First,
         nodata: None,
@@ -331,6 +333,7 @@ async fn styled_mosaic_npy_f64_and_raw_f64_preserve_header_bands_and_nodata() {
     let tiler = TilerContext::new(store, 16 * 1024 * 1024);
 
     let opts = MosaicTileRenderOpts {
+        common_nodata: None,
         headers: None,
         output_dtype: None,
         pixel_selection: Selection::First,
@@ -709,6 +712,7 @@ async fn render_mosaic_scenes_pixel_selection_quality_expr_scores_raw_bands_with
                 unscale: false,
             },
             &MosaicTileRenderOpts {
+                common_nodata: None,
                 headers: None,
                 output_dtype: None,
                 pixel_selection: method,
@@ -794,6 +798,7 @@ async fn render_mosaic_scenes_bidx_without_expression_scores_selected_band() {
             unscale: false,
         },
         &MosaicTileRenderOpts {
+            common_nodata: None,
             headers: None,
             output_dtype: None,
             pixel_selection: Selection::QualityHigh,
@@ -899,6 +904,7 @@ async fn render_mosaic_scenes_round_resampled_integer_scenes_2059() {
                     unscale: false,
                 },
                 &MosaicTileRenderOpts {
+                    common_nodata: None,
                     headers: None,
                     output_dtype: None,
                     pixel_selection: method,
@@ -1022,6 +1028,7 @@ async fn render_mosaic_scenes_quality_expr_skips_nan_expression_output() {
                 unscale: false,
             },
             &MosaicTileRenderOpts {
+                common_nodata: None,
                 headers: None,
                 output_dtype: None,
                 pixel_selection: method,

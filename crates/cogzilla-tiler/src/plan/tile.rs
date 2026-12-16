@@ -56,12 +56,14 @@ pub fn maybe_upgrade_multiband_default(
         && !hints.has_expr
         && !hints.has_algorithm
         && (default_bands == 2 || (4..=15).contains(&default_bands))
-        && (matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32)
-            || (ct == GEOTIFF_CONTENT_TYPE
-                && !hints.has_rescale
-                && !hints.colormap_explicit
-                && !hints.has_custom_colormap
-                && !hints.has_color_formula))
+        && (matches!(
+            fmt,
+            OutputFormat::Npy | OutputFormat::NpyF64 | OutputFormat::RawF32 | OutputFormat::RawF64
+        ) || (ct == GEOTIFF_CONTENT_TYPE
+            && !hints.has_rescale
+            && !hints.colormap_explicit
+            && !hints.has_custom_colormap
+            && !hints.has_color_formula))
     {
         return RenderStyle::MultiBand {
             bands_1based: (1..=default_bands).collect(),
@@ -96,7 +98,8 @@ pub fn keep_algorithm_bands(
     ct: &str,
     hints: &AlgorithmBandHints<'_>,
 ) -> RenderStyle {
-    let array = fmt == OutputFormat::Npy || ct == GEOTIFF_CONTENT_TYPE;
+    let array =
+        matches!(fmt, OutputFormat::Npy | OutputFormat::NpyF64) || ct == GEOTIFF_CONTENT_TYPE;
     let asked = if hints.bidx.is_empty() {
         usize::from(hints.default_bands)
     } else {

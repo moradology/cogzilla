@@ -266,12 +266,28 @@ pub(super) struct PreparedRenderStyle {
     pub(super) geotiff_nodata: Option<String>,
 }
 
-/// Resolve the exact `GDAL_NODATA` tag string (preserving 64-bit integer sentinels `> 2^53`)
-/// for GeoTIFF outputs when `return_mask=false`, `unscale=false`, and no band-math expression
-/// is active.
+pub(super) fn resolve_mosaic_nodata(
+    pq: &ParsedQuery,
+    common: &cogzilla_tiler::mosaic::render_ops::CommonNodata,
+) -> Option<String> {
+    resolve_nodata_with(pq, || common.shared().map(str::to_owned))
+}
+
 pub(super) fn resolve_geotiff_nodata(
     pq: &ParsedQuery,
     primary_cog: Option<&cogzilla_tiler::OpenedCog>,
+) -> Option<String> {
+    resolve_nodata_with(pq, || {
+        cogzilla_tiler::mosaic::render_ops::CommonNodata::source(primary_cog?)
+    })
+}
+
+/// Resolve the exact `GDAL_NODATA` tag string (preserving 64-bit integer sentinels `> 2^53`)
+/// for GeoTIFF outputs when `return_mask=false`, `unscale=false`, and no band-math expression
+/// is active.
+fn resolve_nodata_with(
+    pq: &ParsedQuery,
+    inherited: impl FnOnce() -> Option<String>,
 ) -> Option<String> {
     if pq.return_mask || pq.unscale || pq.expr_raw.is_some() {
         return None;
@@ -285,14 +301,7 @@ pub(super) fn resolve_geotiff_nodata(
     if let Some(v) = pq.nodata {
         return Some(format!("{v}"));
     }
-    let cog = primary_cog?;
-    if let Some(v) = cog.index.nodata_i64 {
-        return Some(v.to_string());
-    }
-    if let Some(v) = cog.index.nodata_u64 {
-        return Some(v.to_string());
-    }
-    cog.index.nodata_f64.map(|v| format!("{v}"))
+    inherited()
 }
 
 #[derive(Debug, Clone, Copy)]
