@@ -236,6 +236,7 @@ async fn zarr_geo_cache_reuses_curvilinear_bvh_across_opens() {
         .await
         .expect("first open");
     assert!(matches!(r1.asset.geo.grid, ZarrGrid::Curvilinear2D(_)));
+    assert!(r1.info().native_affine.is_none());
     let st1 = ctx.zarr_caches.stats();
     assert_eq!(st1.geo_cache_misses, 1);
     assert_eq!(st1.geo_cache_hits, 0);

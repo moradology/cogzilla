@@ -112,37 +112,73 @@ fn compute_assets_info_with_ortho<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
     Ok(combined)
 }
 
+// Keep the exact footprint and use the finest source spacing on each axis.
+// Identical grids bypass this step to preserve rotation and axis orientation.
+fn combined_grid(
+    base: &DatasetInfo,
+    others: &[DatasetInfo],
+    combine: impl Fn([f64; 4], [f64; 4]) -> [f64; 4],
+) -> Option<GeoBox> {
+    let crs = base.crs.as_ref()?;
+    let mut bounds = None;
+    let (mut dx, mut dy) = (f64::INFINITY, f64::INFINITY);
+    for info in std::iter::once(base).chain(others) {
+        let a = info.native_affine?;
+        let grid = GeoBox::new(crs.clone(), a, info.width, info.height).ok()?;
+        let b = grid.bounds();
+        bounds = Some(bounds.map_or(b, |prev| combine(prev, b)));
+        dx = dx.min(a.a.hypot(a.d));
+        dy = dy.min(a.b.hypot(a.e));
+    }
+    let b = bounds?;
+    if b[0] >= b[2] || b[1] >= b[3] {
+        return None;
+    }
+    let size = GeoBox::from_bbox_resolution_capped(b, crs.clone(), dx, dy, false, u32::MAX).ok()?;
+    GeoBox::from_bbox(b, crs.clone(), size.width, size.height).ok()
+}
+
 fn combine_asset_infos(
     infos: Vec<DatasetInfo>,
     names: &[String],
     fallback_bbox: Option<[f64; 4]>,
     mode: EpochFootprintMode,
 ) -> DatasetInfo {
-    let mut bounds: Option<[f64; 4]> = None;
-    let mut first_info: Option<DatasetInfo> = None;
-
-    for info in infos {
-        let ab = info.bounds_wgs84;
-        if first_info.is_none() {
-            first_info = Some(info);
+    let combine = |cur: [f64; 4], ab: [f64; 4]| match mode {
+        EpochFootprintMode::Union => [
+            cur[0].min(ab[0]),
+            cur[1].min(ab[1]),
+            cur[2].max(ab[2]),
+            cur[3].max(ab[3]),
+        ],
+        EpochFootprintMode::Intersection => [
+            cur[0].max(ab[0]),
+            cur[1].max(ab[1]),
+            cur[2].min(ab[2]),
+            cur[3].min(ab[3]),
+        ],
+    };
+    let bounds = infos.iter().map(|i| i.bounds_wgs84).reduce(combine);
+    let mut infos = infos.into_iter();
+    let mut first_info = infos.next();
+    if let Some(base) = &mut first_info {
+        let others = infos.as_slice();
+        if others.iter().any(|i| i.crs != base.crs) {
+            // The planner uses the combined WGS84 footprint without a common grid.
+            base.crs = None;
+            base.native_affine = None;
+        } else if others.iter().any(|i| {
+            (i.native_affine, i.width, i.height) != (base.native_affine, base.width, base.height)
+        }) {
+            if let Some(grid) = combined_grid(base, others, combine) {
+                base.width = grid.width;
+                base.height = grid.height;
+                base.native_affine = Some(grid.affine);
+            } else {
+                base.native_affine = None;
+            }
         }
-        bounds = Some(match (bounds, mode) {
-            (None, _) => ab,
-            (Some(cur), EpochFootprintMode::Union) => [
-                cur[0].min(ab[0]),
-                cur[1].min(ab[1]),
-                cur[2].max(ab[2]),
-                cur[3].max(ab[3]),
-            ],
-            (Some(cur), EpochFootprintMode::Intersection) => [
-                cur[0].max(ab[0]),
-                cur[1].max(ab[1]),
-                cur[2].min(ab[2]),
-                cur[3].min(ab[3]),
-            ],
-        });
     }
-
     let bounds_wgs84 = bounds
         .or(fallback_bbox)
         .unwrap_or([-180.0, -90.0, 180.0, 90.0]);
