@@ -396,17 +396,9 @@ impl<S: ByteStore> ZarrReader<S> {
             .map(|tms| zoom_range_for_zarr_geo(tms, &self.asset.geo))
             .unwrap_or((0, 24));
         DatasetInfo {
-            bounds_wgs84: self.asset.wgs84_bounds,
             minzoom,
             maxzoom,
-            width: self.asset.meta.shape[self.asset.dims.x_axis] as u32,
-            height: self.asset.meta.shape[self.asset.dims.y_axis] as u32,
-            band_count: 1,
-            sample_type: self.asset.dtype,
-            nodata: self.asset.meta.effective_nodata(),
-            band_descriptions: vec![self.asset.variable.clone()],
-            crs: Some(self.asset.geo.crs.model.clone()),
-            native_affine: None,
+            ..self.asset.dataset_info()
         }
     }
 

@@ -1050,7 +1050,7 @@ impl Target {
     }
 
     /// Resolve to the concrete [`GeoBox`]; `info` is only called for [`Target::Preview`], which
-    /// spans the dataset's WGS84 bounds at its native aspect ratio (never upscaled).
+    /// uses the native grid when available and otherwise spans the WGS84 bounds.
     pub fn geobox(
         &self,
         info: impl FnOnce() -> Result<DatasetInfo, TilerError>,
@@ -1306,7 +1306,7 @@ pub struct DatasetInfo {
     /// Coordinate reference system of the dataset, when known.
     pub crs: Option<CrsModel>,
     /// Native pixel→CRS affine of the full-resolution grid (in [`Self::crs`]), when the dataset
-    /// has a single regular georeferenced grid (`None` for virtual mosaics, RPC/GCP, Zarr, ...).
+    /// has a single regular georeferenced grid (`None` for virtual mosaics, RPC/GCP, non-affine Zarr, ...).
     pub native_affine: Option<cogzilla_raster::Affine2D>,
 }
 

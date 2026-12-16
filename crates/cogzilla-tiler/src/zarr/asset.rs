@@ -225,7 +225,19 @@ impl<S: ByteStore> OpenedZarrAsset<S> {
             nodata: self.meta.effective_nodata(),
             band_descriptions: vec![self.variable.clone()],
             crs: Some(self.geo.crs.model.clone()),
-            native_affine: None,
+            // Zarr reads require north-up targets. Reverse descending X or
+            // ascending Y at the outer edge, leaving source indexing to the sampler.
+            native_affine: self.geo.regular_affine().copied().map(|mut a| {
+                if a.a < 0.0 {
+                    a.c += a.a * f64::from(self.geo.width);
+                    a.a = -a.a;
+                }
+                if a.e > 0.0 {
+                    a.f += a.e * f64::from(self.geo.height);
+                    a.e = -a.e;
+                }
+                a
+            }),
         }
     }
 

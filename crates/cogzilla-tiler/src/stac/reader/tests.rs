@@ -639,6 +639,47 @@ mod async_tests {
 
     #[cfg(feature = "zonal")]
     #[tokio::test]
+    async fn adjacent_native_grid_in_both_orders() {
+        let store = MemoryByteStore::new();
+        for (name, x, value) in [("left", 0., 10.), ("right", 4., 20.)] {
+            store.insert(
+                format!("mem://adjacent/{name}.tif"),
+                make_cog_f32(4, 4, [x, 0., x + 4., 4.], &[value]),
+            );
+        }
+        let uri = "mem://adjacent/item.json";
+        store.insert(uri,serde_json::json!({"type":"Feature","id":"adjacent","bbox":[0,0,8,4],"assets":{"left":{"href":"./left.tif"},"right":{"href":"./right.tif"}}}).to_string().into_bytes());
+        let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
+        for (names, right) in [(["left", "right"], 2), (["right", "left"], 1)] {
+            let reader = StacReader::open(ctx.clone(), uri, &names.map(String::from), None, None)
+                .await
+                .unwrap();
+            let grid = crate::plan::Target::preview(0)
+                .geobox(|| reader.try_info())
+                .unwrap();
+            assert_eq!(grid.bounds(), [0., 0., 8., 4.]);
+            assert_eq!((grid.width, grid.height), (8, 4));
+            let buf = reader
+                .read(
+                    &grid,
+                    &ReadOpts {
+                        bands: BandSelection::Indices(vec![right]),
+                        resample: ResampleMode::Nearest,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            for row in buf.band_f32_slice(0).unwrap().as_chunks::<8>().0 {
+                assert_eq!(&row[4..], &[20.; 4]);
+            }
+            for row in buf.mask().to_alpha_vec(32).as_chunks::<8>().0 {
+                assert_eq!(row, &[0, 0, 0, 0, 255, 255, 255, 255]);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn stac_reader_multi_cog_union_bounds_expr_and_wide_f64_geotiff() {
         let b_left = [0.0, 0.0, 2.0, 2.0];
         let b_right = [1.0, 0.0, 3.0, 2.0];
@@ -1256,4 +1297,45 @@ fn point_expression_preserves_f64_operands() {
     let (values, _) =
         eval_point_expression("b1 - b2", &[Some(16_777_217.0), Some(16_777_216.0)]).unwrap();
     assert_eq!(values, [Some(1.0)]);
+}
+
+#[test]
+fn identical_native_grids_preserve_rotation_and_mixed_crs_uses_wgs84() {
+    let mut left = sample_info([0., 0., 4., 4.], SampleType::Float32, 4, 4);
+    left.native_affine = Some(cogzilla_raster::Affine2D {
+        a: 0.,
+        b: 1.,
+        c: 0.,
+        d: 1.,
+        e: 0.,
+        f: 0.,
+    });
+    let merge = |other| {
+        combine_asset_infos(
+            vec![left.clone(), other],
+            &["left".into(), "right".into()],
+            None,
+            EpochFootprintMode::Union,
+        )
+    };
+    assert_eq!(merge(left.clone()).native_affine, left.native_affine);
+    let mut right = sample_info([4., 0., 8., 4.], SampleType::Float32, 4, 4);
+    right.crs = Some(CrsModel::WEB_MERCATOR);
+    right.native_affine = Some(
+        GeoBox::from_bbox(
+            [445277., 0., 890555., 445640.],
+            CrsModel::WEB_MERCATOR,
+            4,
+            4,
+        )
+        .unwrap()
+        .affine,
+    );
+    let mixed = merge(right);
+    assert!(mixed.native_affine.is_none());
+    let grid = crate::plan::Target::preview(0)
+        .geobox(|| Ok(mixed))
+        .unwrap();
+    assert_eq!(grid.crs, CrsModel::WGS84);
+    assert_eq!(grid.bounds(), [0., 0., 8., 4.]);
 }

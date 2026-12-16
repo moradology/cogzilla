@@ -808,3 +808,72 @@ async fn zarr_vector_geojson_projected_crs_and_corner_lattice_edge_stitching() {
         );
     }
 }
+
+#[tokio::test]
+async fn projected_native_grid() {
+    use cogzilla_zarr::fixture::ZarrFixtureBuilder;
+    for epsg in [3857, 32614, 3413, 3031] {
+        for (builder, dtype, y, dy) in [
+            (
+                ZarrFixtureBuilder::v2().consolidated(true),
+                "<f4",
+                [1500., 500.],
+                -1000.,
+            ),
+            (ZarrFixtureBuilder::v3(), "float32", [500., 1500.], 1000.),
+        ] {
+            let mem = MemoryByteStore::new();
+            let base = "mem://projected.zarr";
+            insert_fixture(
+                &mem,
+                base,
+                builder
+                    .coord_f64("x", &[500., 1500.], json!({}))
+                    .coord_f64("y", &y, json!({}))
+                    .array_meta(
+                        "temp",
+                        &[2, 2],
+                        &[2, 2],
+                        dtype,
+                        &["y", "x"],
+                        json!("NaN"),
+                        json!({"epsg":epsg}),
+                    )
+                    .chunk("temp", &[0, 0], f32_le_bytes(&[1., 2., 3., 4.])),
+            );
+            let reader = ZarrReader::open(
+                &mem,
+                &Arc::new(ZarrCaches::new()),
+                crate::gpu::GpuSlot::none(),
+                None,
+                base,
+                Some("temp"),
+                None,
+                &ZarrOpenOpts::default(),
+            )
+            .await
+            .unwrap();
+            let info = reader.dataset_info();
+            assert_eq!(info.native_affine.unwrap().e, -1000.);
+            let grid = crate::plan::Target::preview(0).geobox(|| Ok(info)).unwrap();
+            assert_eq!(grid.crs, CrsModel::from_epsg(epsg).unwrap());
+            assert_eq!(grid.bounds(), [0., 0., 2000., 2000.]);
+            let buf = reader
+                .read(
+                    &grid,
+                    &ReadOpts {
+                        resample: cogzilla_kernel::ResampleMode::Nearest,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let expected = if dy > 0. {
+                [3., 4., 1., 2.]
+            } else {
+                [1., 2., 3., 4.]
+            };
+            assert_eq!(buf.band_f32_slice(0).unwrap(), &expected);
+        }
+    }
+}
