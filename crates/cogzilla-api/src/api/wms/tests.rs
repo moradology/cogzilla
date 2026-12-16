@@ -72,10 +72,16 @@ fn wms_layer_crs_and_axis_order_helpers() {
     );
     assert!(!dup_check.contains(&"CRS:84".to_string()));
     assert_eq!(dup_check.iter().filter(|c| *c == "EPSG:4326").count(), 1);
+}
 
-    assert!(!wms_projected_crs_is_northing_first(4326));
-    assert!(!wms_projected_crs_is_northing_first(3857));
-    assert!(wms_projected_crs_is_northing_first(3035));
+#[test]
+fn projected_axis_order_uses_epsg_definitions() {
+    for epsg in [3006, 2180, 31467, 3844, 3301, 3035] {
+        assert!(wms_projected_crs_is_northing_first(epsg), "EPSG:{epsg}");
+    }
+    for epsg in [3857, 32632, 4326] {
+        assert!(!wms_projected_crs_is_northing_first(epsg), "EPSG:{epsg}");
+    }
 }
 
 #[test]
