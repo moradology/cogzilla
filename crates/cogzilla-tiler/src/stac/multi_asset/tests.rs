@@ -1057,7 +1057,7 @@ async fn zarr_and_mixed_cog_zarr_sampling_footprint_read_and_render() {
     let outside = GeoBox::from_bbox([40., 40., 41., 41.], CrsModel::WGS84, 4, 4).unwrap();
     assert!(matches!(
         read_mixed_raster_geobox(&ctx, &assets, None, &[], &outside, &ReadOpts::default()).await,
-        Err(TilerError::NotFound(_))
+        Err(TilerError::OutOfBounds(_))
     ));
 
     // 4. Mixed COG + Zarr render_mixed_raster_bbox_with_ortho (ExprVm + native_preview on Zarr)

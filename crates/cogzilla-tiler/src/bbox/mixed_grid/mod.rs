@@ -467,7 +467,9 @@ pub(crate) async fn join_asset_samples<T>(
     let results =
         futures_util::future::try_join_all(samples.into_iter().map(|sample| async move {
             match sample.await {
-                Err(e) if !matches!(e, TilerError::NotFound(_)) => Err(e),
+                Err(e) if !matches!(e, TilerError::NotFound(_) | TilerError::OutOfBounds(_)) => {
+                    Err(e)
+                }
                 result => Ok(result),
             }
         }))
@@ -522,7 +524,9 @@ pub(crate) async fn resolve_expr_footprint_mask<S: CogBlockStore, A: AssetSlotSo
             Some(pos) => pos,
             None => {
                 let mask_vec = match slots[slot].sample_footprint_preleased(ctx, p).await {
-                    Err(TilerError::NotFound(_)) if !prog.used_bands.is_empty() => {
+                    Err(TilerError::NotFound(_) | TilerError::OutOfBounds(_))
+                        if !prog.used_bands.is_empty() =>
+                    {
                         vec![false; p.w * p.h]
                     }
                     result => result?,
@@ -781,15 +785,17 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
     req: &BboxRenderRequest<'_>,
     asset_bands: Option<&[u16]>,
 ) -> Result<Option<Bytes>, TilerError> {
-    if cogs.is_empty()
-        || (req.unscale && req.format != OutputFormat::RawF64)
-        || req.color_formula.is_some()
-        || !crate::output::select::supports_exact_f64_resample(req.resample)
-        || !matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64)
-    {
+    if cogs.is_empty() || req.color_formula.is_some() {
         return Ok(None);
     }
-    let Some(bands_1based) = req.style.direct_band_indices() else {
+    let Some(bands_1based) = crate::exact_f64::select_exact_f64_bands(
+        req.style,
+        None,
+        req.format,
+        req.resample,
+        req.unscale,
+        true,
+    ) else {
         return Ok(None);
     };
     for &b1 in bands_1based {

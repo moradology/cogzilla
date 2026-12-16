@@ -383,17 +383,13 @@ pub fn resolve_pmtiles_tile_size(
     requested_tile_size: u32,
     max_ts: u32,
 ) -> Result<u32, TilerError> {
-    let ts = match scale_opt {
-        Some(sc) => tile_px.saturating_mul(sc),
-        None if has_explicit_ts => requested_tile_size,
-        None => tile_px,
-    };
-    if ts == 0 || ts > max_ts {
-        return Err(TilerError::BadRequest(format!(
-            "tile_size {ts} out of allowed range 1..={max_ts}"
-        )));
-    }
-    Ok(ts)
+    crate::plan::tile::resolve_scaled_tile_size(
+        tile_px,
+        scale_opt,
+        has_explicit_ts.then_some(requested_tile_size),
+        max_ts,
+        "PMTiles",
+    )
 }
 
 pub use crate::geo::web_mercator_buffered_3857_bbox;

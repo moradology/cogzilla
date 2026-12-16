@@ -286,7 +286,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
     };
     let grid = match build_tile_geobox(tms_def, tms, z, x, y, eff_ts, pq.buffer) {
         Ok(g) => g,
-        Err(TilerError::NotFound(_)) => {
+        Err(e) if e.is_outside_coverage() => {
             return to_http_response(
                 engine,
                 Err(TilerError::NotFound(format!(

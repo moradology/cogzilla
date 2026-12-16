@@ -71,6 +71,7 @@ pub(crate) fn is_skippable_scene_error(err: &TilerError) -> bool {
         | TilerError::Upstream(_)
         | TilerError::RequestTimeout(_)
         | TilerError::NotFound(_)
+        | TilerError::OutOfBounds(_)
         | TilerError::Proj(_) => true,
         #[cfg(feature = "zarr")]
         TilerError::Zarr(_) => true,
@@ -717,7 +718,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     tracker.rendered_any = true;
                     rendered
                 }
-                Err(SceneFailure::Unread(TilerError::NotFound(_))) => {
+                Err(SceneFailure::Unread(TilerError::NotFound(_) | TilerError::OutOfBounds(_))) => {
                     tracker.saw_oob = true;
                     continue;
                 }

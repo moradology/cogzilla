@@ -279,8 +279,7 @@ impl GpuTemporalReducer {
 
     fn max_binding_bytes(&self) -> usize {
         let lim = self.device.limits();
-        lim.max_storage_buffer_binding_size
-            .min(lim.max_buffer_size) as usize
+        lim.max_storage_buffer_binding_size.min(lim.max_buffer_size) as usize
     }
 
     fn ensure_cube_and_meta(

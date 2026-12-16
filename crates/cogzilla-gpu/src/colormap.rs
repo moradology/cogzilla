@@ -44,17 +44,15 @@ pub fn pack_rgb_lut(rgb: &[[u8; 3]; 256]) -> [u32; 256] {
     packed
 }
 
-/// Closest adjacent RGB pair, using the same distance and first-tie rule as the PNG palette.
+/// Closest adjacent RGB pair, delegating directly to `cogzilla_kernel::colormap::nodata_merged_index`
+/// (`NodataPalette::from_rgb`) so GPU indexed PNGs always match CPU bit-for-bit.
 pub(crate) fn nodata_merged(lut: &[u32; 256]) -> u32 {
-    (1..256)
-        .min_by_key(|&i| {
-            let a = lut[i - 1].to_le_bytes();
-            let b = lut[i].to_le_bytes();
-            (0..3)
-                .map(|k| u32::from(a[k].abs_diff(b[k])).pow(2))
-                .sum::<u32>()
-        })
-        .unwrap_or(1) as u32
+    let mut rgb = [[0u8; 3]; 256];
+    for (dst, &word) in rgb.iter_mut().zip(lut.iter()) {
+        let bytes = word.to_le_bytes();
+        *dst = [bytes[0], bytes[1], bytes[2]];
+    }
+    cogzilla_kernel::colormap::nodata_merged_index(&rgb)
 }
 
 #[cfg(test)]

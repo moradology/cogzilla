@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 
 use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
 pub use cogzilla_raster::PixelWindow;
-use cogzilla_raster::{exact_i64_from_f64, exact_u64_from_f64};
+use cogzilla_raster::ScalarValue;
 use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -708,6 +708,9 @@ pub struct ChunkWindowRequest<'a> {
     /// (`_FillValue`, `missing_value`, and Zarr v2 storage `fill_value`) for written samples, as
     /// TiTiler does for Zarr. Unwritten/absent chunks remain masked.
     pub nodata_override: Option<f64>,
+    /// Optional exact scalar nodata override preserving 64-bit integer precision above `2^53`
+    /// (#3321). Takes precedence over [`Self::nodata_override`] when set.
+    pub nodata_scalar: Option<ScalarValue>,
     /// Partition cached bands by the caller's scale policy. Scaling remains a render step.
     pub unscale: bool,
 }
@@ -735,6 +738,7 @@ impl<'a> ChunkWindowRequest<'a> {
             max_concurrency: DEFAULT_CHUNK_CONCURRENCY,
             caps: ZarrCaps::default(),
             nodata_override: None,
+            nodata_scalar: None,
             unscale: false,
         }
     }
@@ -780,7 +784,22 @@ impl<'a> ChunkWindowRequest<'a> {
     /// samples. Unwritten/absent chunks remain masked regardless of this override.
     pub fn with_nodata_override(mut self, nodata_override: Option<f64>) -> Self {
         self.nodata_override = nodata_override;
+        self.nodata_scalar = nodata_override.map(ScalarValue::F64);
         self
+    }
+
+    /// Override the array's declared nodata sentinel(s) using an exact [`ScalarValue`] (#3321),
+    /// preserving 64-bit integer precision above `2^53`.
+    pub fn with_nodata_scalar(mut self, nodata_scalar: Option<ScalarValue>) -> Self {
+        self.nodata_scalar = nodata_scalar;
+        self.nodata_override = nodata_scalar.map(ScalarValue::as_f64);
+        self
+    }
+
+    #[inline]
+    fn effective_nodata_scalar(&self) -> Option<ScalarValue> {
+        self.nodata_scalar
+            .or_else(|| self.nodata_override.map(ScalarValue::F64))
     }
 
     fn resolve_dims_and_window<'s>(
@@ -805,7 +824,7 @@ impl<'a> ChunkWindowRequest<'a> {
         &'s self,
         window: &ChunkWindow,
         coords: &'s [(u32, u32)],
-        nodata_override: Option<f64>,
+        nodata_override: Option<ScalarValue>,
     ) -> ChunkCoordsReadRequest<'s> {
         ChunkCoordsReadRequest {
             array_prefix: self.array_prefix,
@@ -861,7 +880,7 @@ impl<'a> ChunkWindowRequest<'a> {
             });
         }
         let coords = window.chunk_coords();
-        let req = self.coords_read_request(&window, &coords, self.nodata_override);
+        let req = self.coords_read_request(&window, &coords, self.effective_nodata_scalar());
         // Without a decoded cache every chunk is a miss. Keep admission before
         // the first fetch in that case, then release unused space for holes.
         let cache = store.has_decoded_chunk_cache();
@@ -957,7 +976,10 @@ impl<'a> ChunkWindowRequest<'a> {
             });
         }
         let coords = window.chunk_coords();
-        let effective_override = nodata_override.or(self.nodata_override);
+        let effective_override = self
+            .nodata_scalar
+            .or_else(|| nodata_override.map(ScalarValue::F64))
+            .or_else(|| self.nodata_override.map(ScalarValue::F64));
         // The override is masked in addition to the declared sentinels.
         let req = self.coords_read_request(&window, &coords, effective_override);
         let mut fill_probe = LazyFillProbe::new(self.meta, dtype, window.tile_w);
@@ -1211,7 +1233,7 @@ pub async fn read_strided_chunk_sample_with_nodata_and_probe(
                 coords: &coords,
                 max_concurrency,
                 caps,
-                nodata_override,
+                nodata_override: nodata_override.map(ScalarValue::F64),
             },
             band_idx,
             cancel_probe,
@@ -1256,6 +1278,9 @@ pub struct SparseChunksRequest<'a> {
     /// (`_FillValue`, `missing_value`, and Zarr v2 storage `fill_value`) for written samples, as
     /// TiTiler does for Zarr. Unwritten/absent chunks remain masked.
     pub nodata_override: Option<f64>,
+    /// Optional exact scalar nodata override preserving 64-bit integer precision above `2^53`
+    /// (#3321). Takes precedence over [`Self::nodata_override`] when set.
+    pub nodata_scalar: Option<ScalarValue>,
     /// Cooperative cancellation probe checked between chunk batches and decodes.
     pub cancel_probe: CancelProbe,
 }
@@ -1271,6 +1296,7 @@ impl<'a> SparseChunksRequest<'a> {
             max_concurrency: DEFAULT_CHUNK_CONCURRENCY,
             caps: ZarrCaps::default(),
             nodata_override: None,
+            nodata_scalar: None,
             cancel_probe: CancelProbe::default(),
         }
     }
@@ -1296,7 +1322,21 @@ impl<'a> SparseChunksRequest<'a> {
     /// Override the array's declared nodata sentinel(s) at the chunk decode boundary.
     pub fn with_nodata_override(mut self, nodata_override: Option<f64>) -> Self {
         self.nodata_override = nodata_override;
+        self.nodata_scalar = nodata_override.map(ScalarValue::F64);
         self
+    }
+
+    /// Override the array's declared nodata sentinel(s) using an exact [`ScalarValue`] (#3321).
+    pub fn with_nodata_scalar(mut self, nodata_scalar: Option<ScalarValue>) -> Self {
+        self.nodata_scalar = nodata_scalar;
+        self.nodata_override = nodata_scalar.map(ScalarValue::as_f64);
+        self
+    }
+
+    #[inline]
+    fn effective_nodata_scalar(&self) -> Option<ScalarValue> {
+        self.nodata_scalar
+            .or_else(|| self.nodata_override.map(ScalarValue::F64))
     }
 
     /// Attach a cooperative [`CancelProbe`] to abort between chunk batches and decodes.
@@ -1325,7 +1365,7 @@ impl<'a> SparseChunksRequest<'a> {
                     coords: self.chunks,
                     max_concurrency: self.max_concurrency,
                     caps: &self.caps,
-                    nodata_override: self.nodata_override,
+                    nodata_override: self.effective_nodata_scalar(),
                 },
                 self.band_idx,
                 &self.cancel_probe,
@@ -1379,7 +1419,7 @@ struct ChunkCoordsReadRequest<'a> {
     coords: &'a [(u32, u32)],
     max_concurrency: usize,
     caps: &'a ZarrCaps,
-    nodata_override: Option<f64>,
+    nodata_override: Option<ScalarValue>,
 }
 
 async fn read_chunk_coords_for_band_with_caps(
@@ -1409,7 +1449,7 @@ struct BandKey {
     shape: Vec<u64>,
     tile: (u32, u32),
     validity: PackedValidity,
-    nodata: Option<u64>,
+    nodata: Option<(u8, u64)>,
     unscale: bool,
     scale: Option<(u64, u64)>,
 }
@@ -1471,7 +1511,7 @@ async fn read_band_planes<T: PlaneOutput + From<DecodedBand>>(
     render: Option<(bool, &mut cogzilla_rt::WorkingMemoryLease)>,
 ) -> Result<Vec<Option<T>>, ZarrError> {
     let dtype = req.meta.numeric_dtype()?;
-    let validity = PackedValidity::from_meta(req.meta, req.nodata_override);
+    let validity = PackedValidity::from_meta_scalar(req.meta, req.nodata_override);
     let tile_w = req.grid.tile_w;
     let tile_h = req.grid.tile_h;
     let key = render.as_ref().map(|(unscale, _)| {
@@ -1481,7 +1521,7 @@ async fn read_band_planes<T: PlaneOutput + From<DecodedBand>>(
             shape: req.meta.chunk_shape.clone(),
             tile: (tile_w, tile_h),
             validity: validity.clone(),
-            nodata: req.nodata_override.map(f64::to_bits),
+            nodata: req.nodata_override.map(ScalarValue::cache_key_bits),
             unscale: *unscale,
             scale: req
                 .meta
@@ -2856,6 +2896,26 @@ impl TemporalChunkPlan {
         nodata_override: Option<f64>,
         unscale: bool,
     ) -> Result<Self, ZarrError> {
+        Self::new_scalar(
+            meta,
+            dims,
+            time_axis,
+            pinned,
+            slices,
+            nodata_override.map(ScalarValue::F64),
+            unscale,
+        )
+    }
+
+    pub fn new_scalar(
+        meta: &ArrayMeta,
+        dims: &ArrangedDims,
+        time_axis: usize,
+        pinned: &[(usize, u64)],
+        slices: &[TemporalSlice],
+        nodata_override: Option<ScalarValue>,
+        unscale: bool,
+    ) -> Result<Self, ZarrError> {
         meta.require_readable()?;
         let dtype = meta.numeric_dtype()?;
         let rank = meta.rank();
@@ -2957,7 +3017,7 @@ impl TemporalChunkPlan {
             sx: strides_elems[dims.x_axis],
             chunk_bytes,
             dtype,
-            validity: PackedValidity::from_meta(meta, nodata_override),
+            validity: PackedValidity::from_meta_scalar(meta, nodata_override),
             scale_offset_f64,
             has_fill: meta.can_fill_missing_chunk(),
             tz_groups,
@@ -3314,6 +3374,7 @@ pub struct TemporalWindowRequest<'a> {
     pub max_concurrency: usize,
     pub caps: ZarrCaps,
     pub nodata_override: Option<f64>,
+    pub nodata_scalar: Option<ScalarValue>,
     pub unscale: bool,
 }
 
@@ -3377,9 +3438,13 @@ impl<'a> TemporalWindowRequest<'a> {
             .filter(|_| self.op.is_harmonic())
             .unwrap_or_default()
             .to_bits();
-        let nodata = self
-            .nodata_override
-            .map_or_else(|| "-".into(), |n| format!("{:016x}", n.to_bits()));
+        let nodata = self.effective_nodata_scalar().map_or_else(
+            || "-".into(),
+            |n| {
+                let (tag, bits) = n.cache_key_bits();
+                format!("{tag}.{bits:016x}")
+            },
+        );
         format!(
             "{}/#tr1/{}/a{}.{}.{}/p{pins}/s{}.{fp:032x}/q{thr:016x}.{omega:016x}/n{nodata}/u{}",
             self.array_prefix.trim_matches('/'),
@@ -3442,6 +3507,7 @@ impl<'a> TemporalWindowRequest<'a> {
             max_concurrency: DEFAULT_CHUNK_CONCURRENCY,
             caps: ZarrCaps::default(),
             nodata_override: None,
+            nodata_scalar: None,
             unscale: false,
         }
     }
@@ -3479,7 +3545,21 @@ impl<'a> TemporalWindowRequest<'a> {
     /// Override the array's nodata/fill value during temporal reduction.
     pub fn with_nodata_override(mut self, nodata_override: Option<f64>) -> Self {
         self.nodata_override = nodata_override;
+        self.nodata_scalar = nodata_override.map(ScalarValue::F64);
         self
+    }
+
+    /// Override the array's nodata/fill value during temporal reduction using an exact [`ScalarValue`] (#3321).
+    pub fn with_nodata_scalar(mut self, nodata_scalar: Option<ScalarValue>) -> Self {
+        self.nodata_scalar = nodata_scalar;
+        self.nodata_override = nodata_scalar.map(ScalarValue::as_f64);
+        self
+    }
+
+    #[inline]
+    fn effective_nodata_scalar(&self) -> Option<ScalarValue> {
+        self.nodata_scalar
+            .or_else(|| self.nodata_override.map(ScalarValue::F64))
     }
 
     /// Apply CF `scale_factor` / `add_offset` unscaling before reduction when `true`.
@@ -3547,20 +3627,20 @@ impl<'a> TemporalWindowRequest<'a> {
             y1,
             max_concurrency,
             ref caps,
-            nodata_override,
             unscale,
             ..
         } = *self;
         params.validate_for_op(op, slices.len())?;
 
+        let effective_nodata = self.effective_nodata_scalar();
         let window = ChunkWindow::from_pixel_window_dims(meta, dims, x0, y0, x1, y1)?;
-        let plan = TemporalChunkPlan::new(
+        let plan = TemporalChunkPlan::new_scalar(
             meta,
             dims,
             time_axis,
             pinned,
             slices,
-            nodata_override,
+            effective_nodata,
             unscale,
         )?;
 
@@ -4233,7 +4313,7 @@ fn bytes_to_exact_int64_block(
     bytes: &[u8],
     dims: ChunkBlockDims,
     validity: &PackedValidity,
-    nodata_override: Option<f64>,
+    nodata_override: Option<ScalarValue>,
 ) -> ExactInt64Block {
     let ChunkBlockDims {
         tile_w,
@@ -4246,12 +4326,12 @@ fn bytes_to_exact_int64_block(
         PackedValidity::I64(rule) => ExactInt64BlockData::I64 {
             data: decode_ne_vec(bytes, total, i64::from_ne_bytes),
             nodata: rule.missing.clone(),
-            nodata_override: nodata_override.and_then(exact_i64_from_f64),
+            nodata_override: nodata_override.and_then(ScalarValue::exact_i64),
         },
         PackedValidity::U64(rule) => ExactInt64BlockData::U64 {
             data: decode_ne_vec(bytes, total, u64::from_ne_bytes),
             nodata: rule.missing.clone(),
-            nodata_override: nodata_override.and_then(exact_u64_from_f64),
+            nodata_override: nodata_override.and_then(ScalarValue::exact_u64),
         },
         _ => unreachable!("bytes_to_exact_int64_block called for non-int64/uint64 dtype"),
     };

@@ -1074,5 +1074,53 @@ pub fn map_output_bbox(
     normalize_render_bbox(bounds, dst)
 }
 
+/// Project `native_bounds` directly between projected CRSs when both `native_crs` and `dst_crs`
+/// are non-geographic, falling back to `reproject_wgs84_bounds(wgs84_bounds, dst_crs)` otherwise,
+/// and normalizing the output bounds in `dst_crs`.
+pub fn map_projected_bounds_or_wgs84(
+    native_bounds: [f64; 4],
+    native_crs: &CrsModel,
+    wgs84_bounds: [f64; 4],
+    dst_crs: &CrsModel,
+) -> Result<[f64; 4], TilerError> {
+    if native_crs == dst_crs {
+        return normalize_render_bbox(native_bounds, dst_crs);
+    }
+    if !native_crs.is_geographic()
+        && !dst_crs.is_geographic()
+        && let Ok(direct) = map_output_bbox(native_bounds, Some(native_crs), dst_crs)
+    {
+        return Ok(direct);
+    }
+    normalize_render_bbox(reproject_wgs84_bounds(wgs84_bounds, dst_crs)?, dst_crs)
+}
+
+/// Attach computed `statistics` onto a GeoJSON `Feature` or wrap a bare Geometry in a `Feature`.
+pub fn attach_feature_statistics(
+    mut geojson: serde_json::Value,
+    stats: serde_json::Value,
+) -> serde_json::Value {
+    if geojson.get("type").and_then(|v| v.as_str()) == Some("Feature") {
+        if let Some(props) = geojson
+            .get_mut("properties")
+            .and_then(|v| v.as_object_mut())
+        {
+            props.insert("statistics".into(), stats);
+        } else if let Some(obj) = geojson.as_object_mut() {
+            obj.insert(
+                "properties".into(),
+                serde_json::json!({"statistics": stats}),
+            );
+        }
+        geojson
+    } else {
+        serde_json::json!({
+            "type": "Feature",
+            "geometry": geojson,
+            "properties": { "statistics": stats },
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests;

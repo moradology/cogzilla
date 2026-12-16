@@ -84,8 +84,9 @@ pub use layout::RasterLayout;
 pub mod mercator;
 pub mod pansharpen;
 mod scalar;
-pub use scalar::ScalarValue;
+pub use scalar::{ScalarValue, parse_nodata_value};
 pub mod semantics;
+pub use semantics::unpack_int_f64;
 #[allow(unsafe_code)]
 pub mod slab;
 pub mod speckle;

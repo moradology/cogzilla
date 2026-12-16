@@ -4,8 +4,8 @@ use std::borrow::Cow;
 
 use bytes::Bytes;
 use cogzilla_kernel::{
-    BandSource, ColormapName, DemPlaneGrid, OutputFormat, ResampleMode, encode_npy_header,
-    encode_npy_typed, encode_npy_typed_f64_with, encode_terrain_plane_rgba, eval_dem_scalar_plane,
+    BandSource, ColormapName, DemPlaneGrid, OutputFormat, ResampleMode, encode_npy_typed,
+    encode_npy_typed_f64_with, encode_terrain_plane_rgba, eval_dem_scalar_plane,
     eval_shaded_relief_plane_rgba,
 };
 use cogzilla_raster::{ComplexMode, SampleType};
@@ -78,40 +78,24 @@ pub fn encode_zarr_exact_int64_plane(params: &ZarrExactInt64EncodeParams<'_>) ->
     if !matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32) {
         return Bytes::new();
     }
-    let pixels = (out_w as usize) * (out_h as usize);
-    let planes = 1 + usize::from(return_mask);
-    let descr = match plane {
-        ZarrExactInt64Plane::I64 { .. } => "<i8",
-        ZarrExactInt64Plane::U64 { .. } => "<u8",
+    let npy = match plane {
+        ZarrExactInt64Plane::I64 { vals, valid } => cogzilla_kernel::encode_npy_exact_i64_masked(
+            vals,
+            valid,
+            out_h as usize,
+            out_w as usize,
+            None,
+            return_mask,
+        ),
+        ZarrExactInt64Plane::U64 { vals, valid } => cogzilla_kernel::encode_npy_exact_u64_masked(
+            vals,
+            valid,
+            out_h as usize,
+            out_w as usize,
+            None,
+            return_mask,
+        ),
     };
-    let hdr = encode_npy_header(descr, &[planes, out_h as usize, out_w as usize]);
-    let mut out = Vec::with_capacity(hdr.len() + planes * pixels * 8);
-    out.extend_from_slice(&hdr);
-    match plane {
-        ZarrExactInt64Plane::I64 { vals, valid } => {
-            for (&v, &ok) in vals.iter().zip(valid.iter()).take(pixels) {
-                out.extend_from_slice(&(if ok { v } else { 0i64 }).to_le_bytes());
-            }
-            if return_mask {
-                for &ok in valid.iter().take(pixels) {
-                    let m = if ok { i64::MAX } else { i64::MIN };
-                    out.extend_from_slice(&m.to_le_bytes());
-                }
-            }
-        }
-        ZarrExactInt64Plane::U64 { vals, valid } => {
-            for (&v, &ok) in vals.iter().zip(valid.iter()).take(pixels) {
-                out.extend_from_slice(&(if ok { v } else { 0u64 }).to_le_bytes());
-            }
-            if return_mask {
-                for &ok in valid.iter().take(pixels) {
-                    let m = if ok { u64::MAX } else { u64::MIN };
-                    out.extend_from_slice(&m.to_le_bytes());
-                }
-            }
-        }
-    }
-    let npy = Bytes::from(out);
     match fmt {
         OutputFormat::Npy => npy,
         OutputFormat::RawF32 => encode_geotiff_from_npy_with_options(
@@ -437,8 +421,7 @@ pub(super) fn encode_rgba_for_format(
     let (w, h) = (out_w as usize, out_h as usize);
     match fmt {
         OutputFormat::Npy => {
-            let planes = crate::encode::rgba_to_f32_chw(rgba, w * h);
-            encode_npy_typed(&planes, 3, h, w, SampleType::Uint8, None, opts.return_mask)
+            crate::encode::rgba_to_npy_u8_with_policy(rgba, w, h, false, opts.return_mask, true)
         }
         OutputFormat::RawF32 => encode_geotiff_rgba_with_options(
             out_w,
@@ -637,11 +620,11 @@ fn eval_zarr_plane_with_halo<'a>(
                 default_cmap,
             }
         }
-        Some(ZarrAlg::Ceil) => map_finite(&|v| f32::from((v.ceil() as i64) as u8)),
-        Some(ZarrAlg::Floor) => map_finite(&|v| f32::from((v.floor() as i64) as u8)),
-        Some(ZarrAlg::Cast) => map_finite(&|v| f32::from((v.trunc() as i64) as u8)),
+        Some(ZarrAlg::Ceil) => map_finite(&|v| crate::algorithm_math::wrap_u8_f32(v.ceil())),
+        Some(ZarrAlg::Floor) => map_finite(&|v| crate::algorithm_math::wrap_u8_f32(v.floor())),
+        Some(ZarrAlg::Cast) => map_finite(&crate::algorithm_math::wrap_u8_f32),
         Some(ZarrAlg::Bitonal { threshold }) => {
-            map_finite(&|v| if v > threshold { 255.0 } else { 0.0 })
+            map_finite(&|v| crate::algorithm_math::bitonal_f32(v, threshold))
         }
         Some(ZarrAlg::Identity { .. }) | Some(ZarrAlg::Vector(_)) | None => {
             ZarrEvaluatedPlane::Scalar {
@@ -676,9 +659,9 @@ pub fn encode_zarr_plane_raw_f32(
     match eval_zarr_plane_with_halo(plane, out_w, out_h, halo, dst_bounds, dst_epsg, opts, spec) {
         ZarrEvaluatedPlane::Rgba(rgba) => {
             let planes = crate::encode::rgba_to_f32_chw(&rgba, (out_w as usize) * (out_h as usize));
-            Bytes::from(f32_plane_to_le_bytes(&planes))
+            crate::encode::f32_slice_to_le_bytes(&planes)
         }
-        ZarrEvaluatedPlane::Scalar { plane, .. } => Bytes::from(f32_plane_to_le_bytes(&plane)),
+        ZarrEvaluatedPlane::Scalar { plane, .. } => crate::encode::f32_slice_to_le_bytes(&plane),
     }
 }
 
@@ -864,19 +847,14 @@ pub fn encode_zarr_plane_with_halo_typed(
             .with_palette_alpha(opts.return_mask)
             .colorize(final_plane);
             if fmt == OutputFormat::Npy && grey_npy {
-                let out_planes = 1 + usize::from(opts.return_mask);
-                let hdr = encode_npy_header("|u1", &[out_planes, h, w]);
-                let mut out = Vec::with_capacity(hdr.len() + out_planes * w * h);
-                out.extend_from_slice(&hdr);
-                for px in rgba.chunks_exact(4) {
-                    out.push(if px[3] > 0 { px[0] } else { 0 });
-                }
-                if opts.return_mask {
-                    for px in rgba.chunks_exact(4) {
-                        out.push(if px[3] > 0 { 255 } else { 0 });
-                    }
-                }
-                return Ok(Bytes::from(out));
+                return Ok(crate::encode::rgba_to_npy_u8_with_policy(
+                    &rgba,
+                    w,
+                    h,
+                    true,
+                    opts.return_mask,
+                    true,
+                ));
             }
             encode_rgba_for_format(&rgba, out_w, out_h, dst_bounds, dst_epsg, opts, fmt)
         }

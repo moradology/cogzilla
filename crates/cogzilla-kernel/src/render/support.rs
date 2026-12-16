@@ -189,10 +189,7 @@ pub(super) fn footprint_axis(center: f64, scale: f64, size: i32) -> AxisBounds {
 pub(super) fn axis_bounds(lo: f64, hi: f64) -> AxisBounds {
     let span = (hi - lo).max(0.0);
     let mag = lo.abs().max(hi.abs());
-    let eps = (span * 1e-6)
-        .max(mag * 1.5e-7)
-        .min(1e-4)
-        .min(span * 0.25);
+    let eps = (span * 1e-6).max(mag * 1.5e-7).min(1e-4).min(span * 0.25);
     let start = {
         let f = lo.floor();
         if (f + 1.0) - lo <= eps && f + 1.0 < hi - eps {

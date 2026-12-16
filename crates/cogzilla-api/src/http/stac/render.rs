@@ -4,16 +4,14 @@
 use super::StacRouteMode;
 use super::helpers::{parse_dims_and_ext, resolve_bbox_dst_crs, resolve_feature_target};
 use crate::engine::TileEngine;
-use crate::http::band_request::{BboxDimsQuery, aspect_preserving_dims};
+use crate::http::band_request::BboxDimsQuery;
 use crate::http::format::{default_band_count, widest_sample_type};
 use crate::http::geo::{bbox_to_wgs84, normalize_render_bbox, reproject_wgs84_bounds};
 use crate::http::ogc::{
     FinalizeOutputSpec, OutputStyleSpec, PreparedRenderStyle, PreparedStyleSpec,
     effective_bbox_max_size, finalize_prepared_render_style,
 };
-use crate::http::parsing::{
-    parse_bbox4, parse_pq_ext_format, resolve_input_bbox, resolve_query_dims,
-};
+use crate::http::parsing::{parse_bbox4, parse_pq_ext_format, resolve_input_bbox};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::read_feature_polygon_mask;
 use crate::http::stac::helpers::{
@@ -229,9 +227,13 @@ pub(super) async fn handle_map(
         .await?;
         normalize_render_bbox(reproject_wgs84_bounds(wb, &dst_crs)?, &dst_crs)?
     };
-    let (def_w, def_h) = aspect_preserving_dims(out_bbox, pq.image_max_size());
     let ((out_w, out_h), ext) = (
-        resolve_query_dims(def_w, def_h, pq.width, pq.height),
+        cogzilla_tiler::plan::dims::bbox_aspect_dims(
+            out_bbox,
+            pq.image_max_size(),
+            pq.width,
+            pq.height,
+        ),
         pq.format_param.clone().unwrap_or_else(|| "png".into()),
     );
     let style = prepare_render_style(

@@ -17,8 +17,8 @@ use super::core::BboxRenderRequest;
 use super::cpu_render::{f32_slab_to_le_bytes, render_cpu_f32_slab, render_cpu_rgba};
 use super::geom::BboxGridGeom;
 use super::gpu_dispatch::GpuBboxDispatcher;
-use super::sampler::{BboxSampler, BboxSamplerParams};
 use super::resolved_grid::decode_mask_for_ifd;
+use super::sampler::{BboxSampler, BboxSamplerParams};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum BboxOutputTarget {
@@ -419,13 +419,8 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                            color_formula: Option<&ColorFormula>,
                            prior_gpu_declined: bool|
           -> Result<BboxRenderOutput, TilerError> {
-        let apply_source_unscale = should_apply_source_unscale(
-            unscale,
-            bands,
-            format,
-            custom_lut,
-            &band_scale_offsets,
-        );
+        let apply_source_unscale =
+            should_apply_source_unscale(unscale, bands, format, custom_lut, &band_scale_offsets);
         let sampler = build_sampler!(
             probe.clone(),
             &planar_bands,

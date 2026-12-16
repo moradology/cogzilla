@@ -787,12 +787,15 @@ async fn cog_reader_point_in_bounds_out_of_bounds_and_nodata() {
 
     // Out-of-bounds point returns NotFound
     let oob = reader.point(50.0, 50.0, &PointOpts::default()).await;
-    assert!(matches!(oob, Err(TilerError::NotFound(_))), "got {oob:?}");
+    assert!(
+        matches!(oob, Err(TilerError::OutOfBounds(_))),
+        "got {oob:?}"
+    );
 
     // Non-finite longitude returns NotFound
     let bad_lon = reader.point(f64::NAN, 4.0, &PointOpts::default()).await;
     assert!(
-        matches!(bad_lon, Err(TilerError::NotFound(_))),
+        matches!(bad_lon, Err(TilerError::OutOfBounds(_))),
         "got {bad_lon:?}"
     );
 }

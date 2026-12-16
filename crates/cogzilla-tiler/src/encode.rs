@@ -56,6 +56,138 @@ pub fn encode_raw_f32_or_npy(
     }
 }
 
+/// Canonical planar `f32` GeoTIFF encoder with optional trailing alpha band for post-composite
+/// multi-band planes (#3317).
+#[cfg(all(feature = "mosaic", not(target_arch = "wasm32")))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_f32_planes_to_geotiff(
+    planes: &[&[f32]],
+    width: usize,
+    height: usize,
+    affine: [f64; 6],
+    bbox: [f64; 4],
+    epsg: u16,
+    nodata: Option<&str>,
+    return_mask: bool,
+    alpha_at: impl Fn(usize) -> u8,
+    gt_opts: cogzilla_tiff::geotiff::GeoTiffWriteOptions,
+) -> Result<Bytes, crate::error::TilerError> {
+    let n = width.saturating_mul(height);
+    let data_bands = u16::try_from(planes.len()).map_err(|_| {
+        crate::error::TilerError::BadRequest(format!(
+            "too many bands for GeoTIFF: {}",
+            planes.len()
+        ))
+    })?;
+    let total_bands = data_bands
+        .checked_add(u16::from(return_mask))
+        .ok_or_else(|| {
+            crate::error::TilerError::BadRequest(format!(
+                "too many bands for GeoTIFF: {}",
+                planes.len()
+            ))
+        })?;
+    let extra: Vec<u16> = (1..total_bands)
+        .map(|b| {
+            if return_mask && b + 1 == total_bands {
+                2
+            } else {
+                0
+            }
+        })
+        .collect();
+    let spec = cogzilla_tiff::geotiff::GeoTiffSpec {
+        width: width as u32,
+        height: height as u32,
+        bands: total_bands,
+        sample: cogzilla_tiff::geotiff::GeoTiffSample::F32,
+        sample_format_tag: true,
+        layout: cogzilla_tiff::geotiff::GeoTiffLayout::Planar,
+        photometric: cogzilla_tiff::geotiff::GeoTiffPhotometric::MinIsBlack,
+        extra_samples: &extra,
+        nodata,
+        bbox,
+        epsg,
+    };
+    cogzilla_tiff::geotiff::try_write_geotiff_affine_with_options(&spec, affine, gt_opts, |out| {
+        for p in planes {
+            for &v in p.iter().take(n) {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        if return_mask {
+            for i in 0..n {
+                let m: f32 = if alpha_at(i) != 0 { 255.0 } else { 0.0 };
+                out.extend_from_slice(&m.to_le_bytes());
+            }
+        }
+    })
+    .map_err(|e| crate::error::TilerError::BadRequest(e.to_string()))
+}
+
+/// Canonical numeric array encoder for CHW `f32` band planes (`RawF32`, `RawF64`, `Npy`, `NpyF64`)
+/// shared across post-composite encoding stacks (#3317).
+#[cfg(feature = "mosaic")]
+pub(crate) fn encode_numeric_f32_planes(
+    planes: &[&[f32]],
+    width: usize,
+    height: usize,
+    fmt: OutputFormat,
+    return_mask: bool,
+) -> Bytes {
+    let n = width.saturating_mul(height);
+    match fmt {
+        OutputFormat::Npy => {
+            let mut vals = Vec::with_capacity(planes.len().saturating_mul(n));
+            for p in planes {
+                vals.extend_from_slice(p);
+            }
+            encode_raw_f32_or_npy(
+                &vals,
+                planes.len(),
+                width as u32,
+                height as u32,
+                true,
+                return_mask,
+            )
+        }
+        OutputFormat::NpyF64 => {
+            let mut vals = Vec::with_capacity(planes.len().saturating_mul(n));
+            for p in planes {
+                vals.extend(p.iter().map(|&v| f64::from(v)));
+            }
+            cogzilla_kernel::encode_npy_typed_f64(
+                &vals,
+                planes.len(),
+                height,
+                width,
+                SampleType::Float64,
+                None,
+                return_mask,
+            )
+        }
+        OutputFormat::RawF32 => {
+            let mut out = BytesMut::with_capacity(planes.len().saturating_mul(n).saturating_mul(4));
+            for p in planes {
+                for &v in *p {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            out.freeze()
+        }
+        OutputFormat::RawF64 => {
+            let mut out = BytesMut::with_capacity(planes.len().saturating_mul(n).saturating_mul(8));
+            for p in planes {
+                for &v in *p {
+                    out.extend_from_slice(&f64::from(v).to_le_bytes());
+                }
+            }
+            out.freeze()
+        }
+        _ => unreachable!("encode_numeric_f32_planes only supports RawF32/RawF64/Npy/NpyF64"),
+    }
+}
+
 /// Canonical MIME media type for a raster [`OutputFormat`].
 pub const fn raster_content_type(format: OutputFormat) -> &'static str {
     match format {
@@ -528,6 +660,19 @@ pub fn rgba_to_npy_u8(
     grey: bool,
     return_mask: bool,
 ) -> Bytes {
+    rgba_to_npy_u8_with_policy(rgba, width, height, grey, return_mask, false)
+}
+
+/// Like [`rgba_to_npy_u8`], with an explicit policy for whether transparent (`alpha == 0`) pixels
+/// have their RGB channels zeroed (used by Zarr visual `.npy` outputs).
+pub(crate) fn rgba_to_npy_u8_with_policy(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    grey: bool,
+    return_mask: bool,
+    zero_transparent: bool,
+) -> Bytes {
     let pixels = width.saturating_mul(height);
     let shown = if grey { 1 } else { 3 };
     let planes = shown + usize::from(return_mask);
@@ -537,7 +682,13 @@ pub fn rgba_to_npy_u8(
     for band in 0..shown {
         out.extend(
             rgba.chunks_exact(4)
-                .map(|px| px[band])
+                .map(|px| {
+                    if zero_transparent && px[3] == 0 {
+                        0
+                    } else {
+                        px[band]
+                    }
+                })
                 .chain(std::iter::repeat(0u8))
                 .take(pixels),
         );

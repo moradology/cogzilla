@@ -5,8 +5,7 @@ use crate::http::parsing::{
 };
 use crate::http::query::types::{
     ParsedQuery, QueryErrorKind, QueryParseError, RescaleSpec, parse_histogram_bins_spec,
-    parse_histogram_range_spec, parse_nodata_value, parse_resample_mode,
-    validate_stac_datetime_range,
+    parse_histogram_range_spec, parse_resample_mode, validate_stac_datetime_range,
 };
 use crate::http::query::{decode_non_empty, push_sel_spec};
 use cogzilla_tiler::ColormapName;
@@ -185,22 +184,13 @@ pub(super) fn parse_extended_param(
         "color_formula" => pq.color_formula = Some(percent_decode(v)),
         "nodata" => {
             let decoded = percent_decode(v);
-            match parse_nodata_value(&decoded) {
-                Some(nd) => {
-                    pq.nodata = Some(nd);
-                    let trimmed = decoded.trim();
-                    let int_tok = match trimmed.split_once('.') {
-                        Some((head, frac))
-                            if !frac.is_empty() && frac.bytes().all(|b| b == b'0') =>
-                        {
-                            head
-                        }
-                        _ => trimmed,
-                    };
-                    pq.nodata_i64 = int_tok.parse::<i64>().ok();
-                    pq.nodata_u64 = int_tok.parse::<u64>().ok();
+            match cogzilla_tiler::ScalarValue::parse_nodata(&decoded) {
+                Ok(sv) => {
+                    pq.nodata = Some(sv.as_f64());
+                    pq.nodata_i64 = sv.exact_i64();
+                    pq.nodata_u64 = sv.exact_u64();
                 }
-                None => bad("expected a number, nan, inf, or -inf"),
+                Err(_) => bad("expected a number, nan, inf, or -inf"),
             }
         }
         "unscale" => set_bool(&mut pq.unscale, v, &mut bad),
@@ -549,25 +539,29 @@ pub(super) fn parse_extended_param(
             Ok(n) if n >= 1 => pq.scan_limit = Some(n),
             _ => bad("expected positive integer scan_limit"),
         },
-        "tiff_compression" => match percent_decode(v).to_ascii_lowercase().as_str() {
-            "none" => pq.tiff_compression = cogzilla_tiler::Compression::None,
-            "deflate" | "zlib" => pq.tiff_compression = cogzilla_tiler::Compression::Deflate,
-            "zstd" => pq.tiff_compression = cogzilla_tiler::Compression::Zstd,
-            _ => bad("expected none, deflate, or zstd"),
-        },
-        "tiff_predictor" => match percent_decode(v).to_ascii_lowercase().as_str() {
-            "auto" => pq.tiff_predictor = None,
-            "1" | "none" => pq.tiff_predictor = Some(cogzilla_tiler::Predictor::None),
-            "2" | "horizontal" => {
-                pq.tiff_predictor = Some(cogzilla_tiler::Predictor::HorizontalInt)
+        "tiff_compression" => {
+            let decoded = percent_decode(v);
+            match cogzilla_tiler::GeoTiffWriteOptions::parse_compression(&decoded) {
+                Ok(comp) => pq.tiff_compression = comp,
+                Err(_) => bad("expected none, deflate, or zstd"),
             }
-            "3" | "floating_point" | "fp" => {
-                pq.tiff_predictor = Some(cogzilla_tiler::Predictor::FloatingPoint)
+        }
+        "tiff_predictor" => {
+            let decoded = percent_decode(v);
+            match cogzilla_tiler::GeoTiffWriteOptions::parse_predictor_str(&decoded) {
+                Ok(pred) => pq.tiff_predictor = pred,
+                Err(_) => bad("expected auto, 1 (none), 2 (horizontal), or 3 (floating_point)"),
             }
-            _ => bad("expected auto, 1 (none), 2 (horizontal), or 3 (floating_point)"),
-        },
+        }
         "tiff_tile_size" => match parse_u32_like(&percent_decode(v)) {
-            Some(sz) if (16..=4096).contains(&sz) && sz % 16 == 0 => {
+            Some(sz)
+                if sz >= 16
+                    && cogzilla_tiler::GeoTiffWriteOptions::validate_tile_size(
+                        Some(sz),
+                        Some(4096),
+                    )
+                    .is_ok() =>
+            {
                 pq.tiff_tile_size = Some(sz);
                 pq.tiff_tiled = true;
             }

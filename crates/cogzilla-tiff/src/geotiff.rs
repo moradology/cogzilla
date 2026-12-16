@@ -104,6 +104,30 @@ pub enum BigTiffMode {
     Force,
 }
 
+/// Typed validation error for [`GeoTiffWriteOptions::validate_tile_size`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileSizeError {
+    ExceedsMax { tile_size: u32, max: u32 },
+    NotMultipleOf16 { tile_size: u32 },
+}
+
+impl std::fmt::Display for TileSizeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::ExceedsMax { tile_size, max } => write!(
+                f,
+                "TIFF tile_size {tile_size} exceeds maximum allowed tile_size ({max})"
+            ),
+            Self::NotMultipleOf16 { tile_size } => write!(
+                f,
+                "invalid TIFF tile_size {tile_size}: must be a positive multiple of 16 (or None/0 for stripped)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TileSizeError {}
+
 /// Options controlling compression, predictor, tiling, overviews, and BigTIFF output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GeoTiffWriteOptions {
@@ -157,6 +181,65 @@ impl GeoTiffWriteOptions {
         matches!(self.compression, Compression::None)
             && self.tile_size.is_none()
             && matches!(self.bigtiff, BigTiffMode::Auto)
+    }
+
+    /// Canonical parser for TIFF compression names shared across HTTP, Python, WASM, and ML.
+    pub fn parse_compression(s: &str) -> Result<Compression, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "uncompressed" => Ok(Compression::None),
+            "deflate" | "zlib" => Ok(Compression::Deflate),
+            "zstd" => Ok(Compression::Zstd),
+            other => Err(format!(
+                "unsupported TIFF compression '{other}' (expected none, deflate, or zstd)"
+            )),
+        }
+    }
+
+    /// Canonical parser for TIFF predictor strings (`auto`/`0`, `1`/`none`, `2`/`horizontal`,
+    /// `3`/`floating_point`/`fp`).
+    pub fn parse_predictor_str(s: &str) -> Result<Option<Predictor>, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "0" => Ok(None),
+            "1" | "none" => Ok(Some(Predictor::None)),
+            "2" | "horizontal" => Ok(Some(Predictor::HorizontalInt)),
+            "3" | "floating_point" | "fp" => Ok(Some(Predictor::FloatingPoint)),
+            other => Err(format!(
+                "unsupported TIFF predictor '{other}' (expected auto/0, 1/none, 2/horizontal, or 3/floating_point)"
+            )),
+        }
+    }
+
+    /// Canonical parser for numeric TIFF predictor codes (`0` = auto, `1` = none, `2` = horizontal,
+    /// `3` = floating point).
+    pub fn parse_predictor_code(code: u16) -> Result<Option<Predictor>, String> {
+        match code {
+            0 => Ok(None),
+            1 => Ok(Some(Predictor::None)),
+            2 => Ok(Some(Predictor::HorizontalInt)),
+            3 => Ok(Some(Predictor::FloatingPoint)),
+            other => Err(format!(
+                "unsupported TIFF predictor {other} (expected 0/auto, 1, 2, or 3)"
+            )),
+        }
+    }
+
+    /// Validate a GeoTIFF tile size: `None` or `Some(0)` selects stripped output; otherwise the
+    /// size must be a positive multiple of 16 and (when `max_tile_size` is given) at most `max`.
+    pub fn validate_tile_size(
+        tile_size: Option<u32>,
+        max_tile_size: Option<u32>,
+    ) -> Result<Option<u32>, TileSizeError> {
+        match tile_size {
+            None | Some(0) => Ok(None),
+            Some(ts) if max_tile_size.is_some_and(|max| ts > max) => {
+                Err(TileSizeError::ExceedsMax {
+                    tile_size: ts,
+                    max: max_tile_size.unwrap_or(0),
+                })
+            }
+            Some(ts) if ts.is_multiple_of(16) => Ok(Some(ts)),
+            Some(ts) => Err(TileSizeError::NotMultipleOf16 { tile_size: ts }),
+        }
     }
 
     /// True when tile/strip payloads are already compressed (HTTP middleware should skip gzip/br).
@@ -1898,20 +1981,10 @@ where
 }
 
 /// Return the band index of the first alpha/validity mask band declared in `spec.extra_samples`
-/// (`ExtraSamples` value `1` = associated alpha, `2` = unassociated alpha / mask).
+/// (`ExtraSamples` value `1` = associated alpha, `2` = unassociated alpha / mask), delegating
+/// to `cogzilla_codec::alpha_channel`.
 fn alpha_band_index(spec: &GeoTiffSpec<'_>) -> Option<usize> {
-    let photo_bands = match spec.photometric {
-        GeoTiffPhotometric::MinIsBlack => 1usize,
-        GeoTiffPhotometric::Rgb => 3usize,
-    };
-    spec.extra_samples.iter().enumerate().find_map(|(i, &es)| {
-        if es == 1 || es == 2 {
-            let b = photo_bands + i;
-            (b < spec.bands as usize).then_some(b)
-        } else {
-            None
-        }
-    })
+    cogzilla_codec::alpha_channel(usize::from(spec.bands), spec.extra_samples).map(|(idx, _)| idx)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2653,8 +2726,11 @@ fn retype_by_band(
     let bands = ifd.samples_per_pixel;
     let bands_us = usize::from(bands);
     let src_mask_ifd = if mask { ifd.mask_ifd.as_deref() } else { None };
-    let input_alpha =
-        mask && (src_mask_ifd.is_none() || matches!(ifd.extra_samples.last(), Some(1 | 2)));
+    let input_alpha = mask
+        && (src_mask_ifd.is_none()
+            || ifd
+                .alpha_channel()
+                .is_some_and(|(idx, _)| idx + 1 == bands_us));
     if width == 0 || height == 0 || bands == 0 || (input_alpha && bands < 2) {
         return None;
     }

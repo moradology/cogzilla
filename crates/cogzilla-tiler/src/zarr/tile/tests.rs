@@ -50,9 +50,10 @@ fn compute_preview_dims_respects_explicit_max_size_and_caps() {
     assert_eq!(compute_preview_dims(100, 50, None, None), (100, 50));
     assert_eq!(compute_preview_dims(4000, 2000, None, None), (1024, 512));
     assert_eq!(compute_preview_dims(1000, 4000, None, None), (256, 1024));
+    // max_size=0 caps at 2048 while preserving aspect ratio (3000x1500 -> 2048x1024).
     assert_eq!(
         compute_preview_dims(3000, 1500, None, Some(0)),
-        (2048, 1500)
+        (2048, 1024)
     );
     assert_eq!(compute_preview_dims(500, 300, None, Some(0)), (500, 300));
     assert_eq!(compute_preview_dims(10_000, 1, None, Some(100)), (100, 1));
@@ -342,7 +343,7 @@ mod async_tests {
         let oob_err = render_zarr_tile_with_ctx(exec_ctx, &oob_target, &caps)
             .await
             .unwrap_err();
-        assert!(matches!(oob_err, ZarrError::NotFound { .. }));
+        assert!(matches!(oob_err, ZarrError::OutOfBounds { .. }));
     }
 
     #[tokio::test]
@@ -576,7 +577,7 @@ mod async_tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(oob, ZarrError::NotFound { .. }));
+        assert!(matches!(oob, ZarrError::OutOfBounds { .. }));
 
         let bad_lon = query_zarr_point_bands_with_ctx(
             var_ctx,
@@ -592,7 +593,7 @@ mod async_tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(bad_lon, ZarrError::NotFound { .. }));
+        assert!(matches!(bad_lon, ZarrError::OutOfBounds { .. }));
 
         // 6. Complex64 point query (3 + 4i => amplitude 5.0, phase atan2(4, 3)).
         let c_uri = "mem://zarr-tile-test/point-c64.zarr";

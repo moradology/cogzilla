@@ -8,6 +8,15 @@ pub mod colormap {
         ColormapError, ColormapErrorKind, ColormapLut, ColormapName, ColormapSpace, ColormapView,
         CustomColormap, JsonKind, NodataPalette, Rescale,
     };
+
+    /// Return the palette entry index (`1..=255`) merged with `index - 1` by
+    /// [`NodataPalette::from_rgb`] so GPU indexed-PNG quantization matches CPU bit-for-bit.
+    pub fn nodata_merged_index(rgb: &[[u8; 3]; 256]) -> u32 {
+        let pal = NodataPalette::from_rgb(rgb);
+        (1..=255u8)
+            .find(|&v| pal.index(v - 1) == pal.index(v))
+            .unwrap_or(1) as u32
+    }
 }
 
 /// The built-in rio-tiler colormap catalog (every [`ColormapName`] except the identity

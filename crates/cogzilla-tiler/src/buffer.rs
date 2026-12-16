@@ -1190,6 +1190,231 @@ impl RasterBuffer {
         self.storage.band_to_f32(band, self.pixels())
     }
 
+    /// Nodata sentinel shared by every band in `meta`, or `None` when any band lacks one or
+    /// bands disagree (NaN sentinels compare equal to each other).
+    pub fn shared_nodata_for_meta(meta: &[BandMeta]) -> Option<f64> {
+        let first = meta.first()?.nodata?;
+        meta.iter()
+            .all(|m| {
+                m.nodata
+                    .is_some_and(|nd| nd == first || (nd.is_nan() && first.is_nan()))
+            })
+            .then_some(first)
+    }
+
+    /// Nodata sentinel shared by every band, or `None` when any band lacks one or bands disagree
+    /// (NaN sentinels compare equal to each other).
+    pub fn shared_nodata(&self) -> Option<f64> {
+        Self::shared_nodata_for_meta(&self.band_meta)
+    }
+
+    /// Band labels in array order, defaulting to `b1`, `b2`, ... when metadata is absent or empty.
+    pub fn band_names_or_default(&self) -> Vec<String> {
+        if self.band_meta.is_empty() {
+            (1..=self.bands()).map(|i| format!("b{i}")).collect()
+        } else {
+            self.band_meta
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    if m.name.is_empty() {
+                        format!("b{}", i + 1)
+                    } else {
+                        m.name.clone()
+                    }
+                })
+                .collect()
+        }
+    }
+
+    /// Whether exporting this buffer as GeoTIFF requires a 1-bit internal validity mask rather
+    /// than relying solely on a global `GDAL_NODATA` tag: true when any pixel is masked OR when
+    /// any valid sample in any band collides with the emitted global nodata tag (band 0's nodata).
+    pub fn needs_internal_geotiff_mask(&self) -> bool {
+        if !self.mask.is_all_valid() {
+            return true;
+        }
+        let Some(nd) = self.band_meta.first().and_then(|m| m.nodata) else {
+            return false;
+        };
+        if !nd.is_finite() {
+            return false;
+        }
+        let pixels = self.pixels();
+        for b in 0..self.bands() {
+            let Some(slice) = self.band_slice(b) else {
+                continue;
+            };
+            let collides = match slice {
+                BandSlice::F32(s) => {
+                    let nd32 = nd as f32;
+                    nd32.is_finite()
+                        && s.iter().take(pixels).any(|&v| {
+                            v.is_finite()
+                                && (v - nd32).abs() <= 2.0 * f32::EPSILON * (v + nd32).abs()
+                        })
+                }
+                BandSlice::F64(s) => s.iter().take(pixels).any(|&v| v == nd),
+                BandSlice::U8(s) => {
+                    nd.fract() == 0.0
+                        && nd >= 0.0
+                        && nd <= f64::from(u8::MAX)
+                        && s.iter().take(pixels).any(|&v| v == nd as u8)
+                }
+                BandSlice::I8(s) => {
+                    nd.fract() == 0.0
+                        && nd >= f64::from(i8::MIN)
+                        && nd <= f64::from(i8::MAX)
+                        && s.iter().take(pixels).any(|&v| v == nd as i8)
+                }
+                BandSlice::U16(s) => {
+                    nd.fract() == 0.0
+                        && nd >= 0.0
+                        && nd <= f64::from(u16::MAX)
+                        && s.iter().take(pixels).any(|&v| v == nd as u16)
+                }
+                BandSlice::I16(s) => {
+                    nd.fract() == 0.0
+                        && nd >= f64::from(i16::MIN)
+                        && nd <= f64::from(i16::MAX)
+                        && s.iter().take(pixels).any(|&v| v == nd as i16)
+                }
+                BandSlice::U32(s) => {
+                    nd.fract() == 0.0
+                        && nd >= 0.0
+                        && nd <= f64::from(u32::MAX)
+                        && s.iter().take(pixels).any(|&v| v == nd as u32)
+                }
+                BandSlice::I32(s) => {
+                    nd.fract() == 0.0
+                        && nd >= f64::from(i32::MIN)
+                        && nd <= f64::from(i32::MAX)
+                        && s.iter().take(pixels).any(|&v| v == nd as i32)
+                }
+                _ => self
+                    .band_as_f64(b)
+                    .is_some_and(|s| s.iter().take(pixels).any(|&v| v == nd)),
+            };
+            if collides {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Reconcile per-band nodata metadata after crop/resample (`unscale` clears packed nodata in
+    /// favor of `NaN` when masked; an explicit `nodata_override` updates band metadata).
+    pub fn reconcile_crop_nodata(&mut self, nodata_override: Option<f64>, unscale: bool) {
+        let has_masked = !self.mask.is_all_valid();
+        for meta in &mut self.band_meta {
+            if unscale {
+                meta.nodata = has_masked.then_some(f64::NAN);
+            } else if let Some(ov) = nodata_override {
+                meta.nodata = Some(ov);
+            }
+        }
+    }
+
+    /// Convert a resampled `RasterBuffer` to `target` [`SampleType`].
+    ///
+    /// Integer targets fill masked or non-finite pixels with each band's clamped nodata sentinel
+    /// (or `0`); floating-point targets (`Float32`, `Float64`) preserve sample values verbatim
+    /// alongside the buffer's validity mask.
+    pub fn retype_to_sample_type(self, target: SampleType) -> Result<Self, TilerError> {
+        if let RasterStorage::ContiguousChw { ref data, .. } = self.storage
+            && data.sample_type() == target
+        {
+            return Ok(self);
+        }
+
+        let bands = self.bands();
+        let pixels = self.pixels();
+        let total = bands.checked_mul(pixels).ok_or_else(|| {
+            TilerError::BadRequest("raster sample count overflow during retype".into())
+        })?;
+        let alpha = self.mask.as_alpha_slice();
+
+        macro_rules! convert_int {
+            ($ty:ty, $variant:ident) => {{
+                let mut out = Vec::with_capacity(total);
+                for b in 0..bands {
+                    let Some(plane) = self.band_to_f64(b) else {
+                        return Err(TilerError::BadRequest(format!(
+                            "cannot retype band {b} to {target:?}"
+                        )));
+                    };
+                    let nd = self
+                        .band_meta
+                        .get(b)
+                        .and_then(|m| m.nodata)
+                        .filter(|v| v.is_finite())
+                        .map(|v| v.round().clamp(<$ty>::MIN as f64, <$ty>::MAX as f64) as $ty)
+                        .unwrap_or(0 as $ty);
+                    for (i, &v) in plane.iter().take(pixels).enumerate() {
+                        let invalid = !v.is_finite() || alpha.is_some_and(|a| a[i] == 0);
+                        if invalid {
+                            out.push(nd);
+                        } else {
+                            out.push(v.round().clamp(<$ty>::MIN as f64, <$ty>::MAX as f64) as $ty);
+                        }
+                    }
+                }
+                RasterPlanes::$variant(out)
+            }};
+        }
+
+        let planes = match target {
+            SampleType::Uint8 => convert_int!(u8, U8),
+            SampleType::Int8 => convert_int!(i8, I8),
+            SampleType::Uint16 => convert_int!(u16, U16),
+            SampleType::Int16 => convert_int!(i16, I16),
+            SampleType::Uint32 => convert_int!(u32, U32),
+            SampleType::Int32 => convert_int!(i32, I32),
+            SampleType::Float32 => {
+                let mut out = AlignedF32Slab::filled(total, 0.0);
+                let dst = out.as_mut_slice();
+                for b in 0..bands {
+                    let Some(plane) = self.band_as_f32(b) else {
+                        return Err(TilerError::BadRequest(format!(
+                            "cannot retype band {b} to {target:?}"
+                        )));
+                    };
+                    let n = pixels.min(plane.len());
+                    dst[b * pixels..b * pixels + n].copy_from_slice(&plane[..n]);
+                }
+                RasterPlanes::F32(out)
+            }
+            SampleType::Float64 => {
+                let mut out = Vec::with_capacity(total);
+                for b in 0..bands {
+                    let Some(plane) = self.band_as_f64(b) else {
+                        return Err(TilerError::BadRequest(format!(
+                            "cannot retype band {b} to {target:?}"
+                        )));
+                    };
+                    out.extend_from_slice(&plane[..pixels.min(plane.len())]);
+                }
+                RasterPlanes::F64(out)
+            }
+            other => {
+                return Err(TilerError::BadRequest(format!(
+                    "retyping RasterBuffer to {other:?} is not supported"
+                )));
+            }
+        };
+
+        let (geobox, _, mask, band_meta) = self.into_parts();
+        Self::try_new(
+            geobox,
+            RasterStorage::ContiguousChw {
+                bands,
+                data: planes,
+            },
+            mask,
+            band_meta,
+        )
+    }
+
     pub fn band_to_f64(&self, band: usize) -> Option<Vec<f64>> {
         self.storage.band_to_f64(band, self.pixels())
     }

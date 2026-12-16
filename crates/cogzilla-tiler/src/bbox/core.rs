@@ -515,15 +515,8 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
     let expr = bands
         .pointwise_expression()
         .filter(|_| cogs.len() == 1 && cogs[0].index.full_res().sample_type.needs_f64());
-    let exact_f64_bands: Option<&[u16]> = if dst_affine.is_none()
-        && (!unscale || format == OutputFormat::RawF64 || expr.is_some())
-        && color_formula.is_none()
-        && crate::output::select::supports_exact_f64_resample(resample)
-        && matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64)
-    {
-        bands
-            .direct_band_indices()
-            .or_else(|| expr.map(|p| p.used_bands.as_slice()))
+    let exact_f64_bands: Option<&[u16]> = if dst_affine.is_none() && color_formula.is_none() {
+        crate::exact_f64::select_exact_f64_bands(bands, expr, format, resample, unscale, true)
     } else {
         None
     };

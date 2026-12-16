@@ -67,6 +67,18 @@ impl Sentinel {
             .then_some(Self::Integer(NodataSentinel(value)))
     }
 
+    fn from_scalar(sample: GeoTiffSample, value: cogzilla_raster::ScalarValue) -> Option<Self> {
+        match value {
+            cogzilla_raster::ScalarValue::I64(v) if !sample.is_float() => {
+                Self::integer(sample, i128::from(v))
+            }
+            cogzilla_raster::ScalarValue::U64(v) if !sample.is_float() => {
+                Self::integer(sample, i128::from(v))
+            }
+            other => Self::numeric(sample, other.as_f64()),
+        }
+    }
+
     fn parse(sample: GeoTiffSample, text: &str) -> Option<Self> {
         let text = text.trim();
         // Preserve the low bits of exact i64/u64 strings, even above 2^53.
@@ -95,14 +107,33 @@ pub(super) struct OutputEncoding<T> {
 
 impl OutputEncoding<f64> {
     pub(super) fn typed(bands: u16, kind: SampleType, mask: bool, nodata: Option<f64>) -> Self {
+        Self::typed_scalar(
+            bands,
+            kind,
+            mask,
+            nodata.map(cogzilla_raster::ScalarValue::F64),
+        )
+    }
+
+    pub(super) fn typed_scalar(
+        bands: u16,
+        kind: SampleType,
+        mask: bool,
+        nodata: Option<cogzilla_raster::ScalarValue>,
+    ) -> Self {
         let sample = geotiff_sample(kind);
         let sentinel = nodata
-            .filter(|&v| {
-                kind.storable_range()
-                    .is_none_or(|(lo, hi)| (lo..=hi).contains(&v))
+            .filter(|v| match kind {
+                SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12 => {
+                    kind.storable_range().is_none_or(|(lo, hi)| {
+                        let f = v.as_f64();
+                        f.is_finite() && f >= lo && f <= hi
+                    })
+                }
+                _ => true,
             })
-            .and_then(|v| Sentinel::numeric(sample, v));
-        let fill = nodata.filter(|_| sentinel.is_some());
+            .and_then(|v| Sentinel::from_scalar(sample, v));
+        let fill = nodata.filter(|_| sentinel.is_some()).map(|v| v.as_f64());
         let tag = if mask {
             None
         } else {

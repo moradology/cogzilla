@@ -208,60 +208,19 @@ fn encode_mosaic_planes_inner(
                     nd.to_string()
                 }
             });
-            let data_bands = u16::try_from(raw_planes.len()).map_err(|_| {
-                TilerError::BadRequest(format!("too many bands for GeoTIFF: {}", raw_planes.len()))
-            })?;
-            let total_bands = data_bands
-                .checked_add(u16::from(plan.return_mask))
-                .ok_or_else(|| {
-                    TilerError::BadRequest(format!(
-                        "too many bands for GeoTIFF: {}",
-                        raw_planes.len()
-                    ))
-                })?;
-            let extra: Vec<u16> = (1..total_bands)
-                .map(|b| {
-                    if plan.return_mask && b + 1 == total_bands {
-                        2
-                    } else {
-                        0
-                    }
-                })
-                .collect();
             let a = geobox.affine;
-            let affine = [a.a, a.b, a.c, a.d, a.e, a.f];
-            let spec = cogzilla_tiff::geotiff::GeoTiffSpec {
-                width: w as u32,
-                height: h as u32,
-                bands: total_bands,
-                sample: cogzilla_tiff::geotiff::GeoTiffSample::F32,
-                sample_format_tag: true,
-                layout: cogzilla_tiff::geotiff::GeoTiffLayout::Planar,
-                photometric: cogzilla_tiff::geotiff::GeoTiffPhotometric::MinIsBlack,
-                extra_samples: &extra,
-                nodata: nodata_str.as_deref(),
-                bbox: geobox.bounds(),
+            let bytes = crate::encode::encode_f32_planes_to_geotiff(
+                &raw_planes,
+                w,
+                h,
+                [a.a, a.b, a.c, a.d, a.e, a.f],
+                geobox.bounds(),
                 epsg,
-            };
-            let bytes = cogzilla_tiff::geotiff::try_write_geotiff_affine_with_options(
-                &spec,
-                affine,
+                nodata_str.as_deref(),
+                plan.return_mask,
+                alpha_at,
                 gt_opts,
-                |out| {
-                    for p in &raw_planes {
-                        for &v in p.iter().take(n) {
-                            out.extend_from_slice(&v.to_le_bytes());
-                        }
-                    }
-                    if plan.return_mask {
-                        for i in 0..n {
-                            let m: f32 = if alpha_at(i) != 0 { 255.0 } else { 0.0 };
-                            out.extend_from_slice(&m.to_le_bytes());
-                        }
-                    }
-                },
-            )
-            .map_err(|e| TilerError::BadRequest(e.to_string()))?;
+            )?;
             return Ok(EncodedOutput {
                 bytes,
                 content_type: "image/tiff; application=geotiff",
@@ -269,56 +228,8 @@ fn encode_mosaic_planes_inner(
             });
         }
         ValidatedProduct::Numeric(fmt) => {
-            let bytes = match fmt {
-                OutputFormat::Npy => {
-                    let mut vals = Vec::with_capacity(raw_planes.len() * n);
-                    for p in &raw_planes {
-                        vals.extend_from_slice(p);
-                    }
-                    crate::encode::encode_raw_f32_or_npy(
-                        &vals,
-                        raw_planes.len(),
-                        w as u32,
-                        h as u32,
-                        true,
-                        plan.return_mask,
-                    )
-                }
-                OutputFormat::NpyF64 => {
-                    let mut vals = Vec::with_capacity(raw_planes.len() * n);
-                    for p in &raw_planes {
-                        vals.extend(p.iter().map(|&v| f64::from(v)));
-                    }
-                    cogzilla_kernel::encode_npy_typed_f64(
-                        &vals,
-                        raw_planes.len(),
-                        h,
-                        w,
-                        SampleType::Float64,
-                        None,
-                        plan.return_mask,
-                    )
-                }
-                OutputFormat::RawF32 => {
-                    let mut out = Vec::with_capacity(raw_planes.len() * n * 4);
-                    for p in &raw_planes {
-                        for &v in *p {
-                            out.extend_from_slice(&v.to_le_bytes());
-                        }
-                    }
-                    bytes::Bytes::from(out)
-                }
-                OutputFormat::RawF64 => {
-                    let mut out = Vec::with_capacity(raw_planes.len() * n * 8);
-                    for p in &raw_planes {
-                        for &v in *p {
-                            out.extend_from_slice(&f64::from(v).to_le_bytes());
-                        }
-                    }
-                    bytes::Bytes::from(out)
-                }
-                _ => unreachable!("ValidatedProduct::Numeric only wraps RawF32/RawF64/Npy/NpyF64"),
-            };
+            let bytes =
+                crate::encode::encode_numeric_f32_planes(&raw_planes, w, h, fmt, plan.return_mask);
             return Ok(EncodedOutput {
                 bytes,
                 content_type: raster_content_type(fmt),

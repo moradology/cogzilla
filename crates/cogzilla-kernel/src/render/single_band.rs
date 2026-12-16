@@ -160,7 +160,7 @@ impl<const N: usize> SeparableNearestPlan<N> {
 
         let row_off = (ly as usize) * (src.tile_w() as usize);
         let row_blocks = &src.blocks()[(gy * src.grid_w()) as usize..];
-        let nd_ov = src.nodata_override();
+        let nd_ov = src.nodata_override_scalar();
         let sc_off = src.scale_offset_f64();
 
         for run in &self.runs {
@@ -204,7 +204,7 @@ fn sample_nearest_block_run(
     row_off: usize,
     max_lx: usize,
     lx: &[u32],
-    nd_ov: Option<f64>,
+    nd_ov: Option<cogzilla_raster::ScalarValue>,
     sc_off: Option<(f64, f64)>,
     dst: &mut [f32],
 ) {
@@ -299,7 +299,7 @@ fn sample_nearest_block_run(
         (Some(nd), Some((sc, off))) => {
             for o in dst.iter_mut() {
                 let v = *o;
-                if f64::from(v) == nd {
+                if f64::from(v) == nd.as_f64() {
                     *o = f32::NAN;
                 } else if !v.is_nan() {
                     *o = (f64::from(v) * sc + off) as f32;
@@ -308,7 +308,7 @@ fn sample_nearest_block_run(
         }
         (Some(nd), None) => {
             for o in dst.iter_mut() {
-                if f64::from(*o) == nd {
+                if f64::from(*o) == nd.as_f64() {
                     *o = f32::NAN;
                 }
             }
@@ -428,7 +428,7 @@ impl<const N: usize> SeparableBilinearPlan<N> {
         let row0_off = (ly as usize) * tw;
         let row1_off = row0_off + tw;
         let row_blocks = &src.blocks()[(gy * src.grid_w()) as usize..];
-        let nd_ov = src.nodata_override();
+        let nd_ov = src.nodata_override_scalar();
         let sc_off = src.scale_offset_f64();
 
         for run in &self.runs {
@@ -517,7 +517,7 @@ struct BilinearRunParams<'a> {
     lx: &'a [u32],
     fx: &'a [f32],
     fy: f32,
-    nd_ov: Option<f64>,
+    nd_ov: Option<cogzilla_raster::ScalarValue>,
     sc_off: Option<(f64, f64)>,
 }
 
@@ -550,16 +550,25 @@ fn bilinear_typed_loop<const CLEAN: bool, T: Copy>(
             dst[i] = blend_quad::<CLEAN>(v00, v10, v01, v11, fx[i], fy);
         }
     } else {
+        let nd_f64 = nd_ov.map(cogzilla_raster::ScalarValue::as_f64);
         for i in 0..dst.len() {
             let x = lx[i] as usize;
             // SAFETY: Both rows contain max_lx + 2 samples and x <= max_lx.
-            let v00 = apply_nd_scale(to_f32(unsafe { *row0.get_unchecked(x) }), nd_ov, sc_off);
+            let v00 = apply_nd_scale(to_f32(unsafe { *row0.get_unchecked(x) }), nd_f64, sc_off);
             // SAFETY: Both rows contain max_lx + 2 samples and x <= max_lx.
-            let v10 = apply_nd_scale(to_f32(unsafe { *row0.get_unchecked(x + 1) }), nd_ov, sc_off);
+            let v10 = apply_nd_scale(
+                to_f32(unsafe { *row0.get_unchecked(x + 1) }),
+                nd_f64,
+                sc_off,
+            );
             // SAFETY: Both rows contain max_lx + 2 samples and x <= max_lx.
-            let v01 = apply_nd_scale(to_f32(unsafe { *row1.get_unchecked(x) }), nd_ov, sc_off);
+            let v01 = apply_nd_scale(to_f32(unsafe { *row1.get_unchecked(x) }), nd_f64, sc_off);
             // SAFETY: Both rows contain max_lx + 2 samples and x <= max_lx.
-            let v11 = apply_nd_scale(to_f32(unsafe { *row1.get_unchecked(x + 1) }), nd_ov, sc_off);
+            let v11 = apply_nd_scale(
+                to_f32(unsafe { *row1.get_unchecked(x + 1) }),
+                nd_f64,
+                sc_off,
+            );
             dst[i] = blend_quad::<CLEAN>(v00, v10, v01, v11, fx[i], fy);
         }
     }
@@ -676,22 +685,25 @@ fn sample_bilinear_block_run<const CLEAN: bool>(
                 Some(nd) if v == nd => f32::NAN,
                 _ => v as f32,
             };
+            let nd_f64 = nd_ov.map(cogzilla_raster::ScalarValue::as_f64);
             for i in 0..dst.len() {
                 let x3 = (lx[i] as usize) * 3 + ch;
                 // SAFETY: Both RGB rows include the next triplet and ch < 3.
-                let v00 = apply_nd_scale(to_f32(unsafe { *row0.get_unchecked(x3) }), nd_ov, sc_off);
+                let v00 =
+                    apply_nd_scale(to_f32(unsafe { *row0.get_unchecked(x3) }), nd_f64, sc_off);
                 let v10 = apply_nd_scale(
                     // SAFETY: Both RGB rows include the next triplet and ch < 3.
                     to_f32(unsafe { *row0.get_unchecked(x3 + 3) }),
-                    nd_ov,
+                    nd_f64,
                     sc_off,
                 );
                 // SAFETY: Both RGB rows include the next triplet and ch < 3.
-                let v01 = apply_nd_scale(to_f32(unsafe { *row1.get_unchecked(x3) }), nd_ov, sc_off);
+                let v01 =
+                    apply_nd_scale(to_f32(unsafe { *row1.get_unchecked(x3) }), nd_f64, sc_off);
                 let v11 = apply_nd_scale(
                     // SAFETY: Both RGB rows include the next triplet and ch < 3.
                     to_f32(unsafe { *row1.get_unchecked(x3 + 3) }),
-                    nd_ov,
+                    nd_f64,
                     sc_off,
                 );
                 dst[i] = blend_quad::<CLEAN>(v00, v10, v01, v11, fx[i], fy);

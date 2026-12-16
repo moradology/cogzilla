@@ -958,9 +958,10 @@ fn canonical_f64_bits(v: f64) -> u64 {
 }
 
 fn hash_band_overrides(h: &mut impl std::hash::Hasher, src: &BandSource<'_>) {
-    if let Some(nd) = src.nodata_override() {
-        h.write_u8(1);
-        h.write_u64(canonical_f64_bits(nd));
+    if let Some(nd) = src.nodata_override_scalar() {
+        let (tag, bits) = nd.cache_key_bits();
+        h.write_u8(tag);
+        h.write_u64(bits);
     } else {
         h.write_u8(0);
     }
@@ -1002,8 +1003,9 @@ fn zarr_dataset_id(zarr: &ZarrGpuSourceKey<'_>, srcs: &[&BandSource<'_>]) -> u64
     h.write(zarr.array_path.as_bytes());
     h.write_u32(zarr.lon_wrap_shift);
     if let Some(nd) = zarr.nodata_override {
-        h.write_u8(1);
-        h.write_u64(canonical_f64_bits(nd));
+        let (tag, bits) = nd.cache_key_bits();
+        h.write_u8(tag);
+        h.write_u64(bits);
     } else {
         h.write_u8(0);
     }

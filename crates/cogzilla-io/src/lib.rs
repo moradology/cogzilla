@@ -114,6 +114,10 @@
 #[forbid(unsafe_code)]
 pub mod allowlist;
 pub mod backend;
+/// Default gap threshold (in KiB) for bridging adjacent byte-range reads across native and WASM
+/// coalescers (`32 KiB`).
+pub const DEFAULT_RANGE_GAP_KB: u64 = 32;
+
 pub mod budget;
 #[forbid(unsafe_code)]
 pub mod byte_store;

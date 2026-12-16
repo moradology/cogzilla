@@ -228,21 +228,38 @@ fn eval_lupton_rgb(vr: f32, vg: f32, vb: f32) -> vec3<f32> {
     var rf = 0.0;
     var gf = 0.0;
     var bf = 0.0;
-    if (i_val > 0.0) {
+    let max_c = max(rl, max(gl, bl));
+    if (i_val > 0.0 && is_finite_f32(i_val)) {
         let qi = q * i_val;
-        let x = qi / stretch;
-        let ax = select(log(2.0 * x), log(x + sqrt(x * x + 1.0)), x < 1e12);
-        let s = ax / qi;
-        rf = rl * s;
-        gf = gl * s;
-        bf = bl * s;
-        let m = max(rf, max(gf, bf));
-        if (m > 1.0) {
-            let inv_m = 1.0 / m;
-            rf *= inv_m;
-            gf *= inv_m;
-            bf *= inv_m;
+        if (qi > 0.0 && is_finite_f32(qi)) {
+            let x = qi / stretch;
+            let ax = select(log(2.0 * x), log(x + sqrt(x * x + 1.0)), x < 1e12);
+            let s = ax / qi;
+            if (is_finite_f32(s)) {
+                rf = rl * s;
+                gf = gl * s;
+                bf = bl * s;
+                let m = max(rf, max(gf, bf));
+                if (m > 1.0) {
+                    let inv_m = 1.0 / m;
+                    rf *= inv_m;
+                    gf *= inv_m;
+                    bf *= inv_m;
+                }
+            }
+        } else if (max_c > 0.0 && is_finite_f32(max_c)) {
+            // Large finite inputs where q * i_val overflows f32 saturate to normalized ratios.
+            let inv_m = 1.0 / max_c;
+            rf = rl * inv_m;
+            gf = gl * inv_m;
+            bf = bl * inv_m;
         }
+    } else if (max_c > 0.0 && is_finite_f32(max_c)) {
+        // Large finite inputs where rl + gl + bl overflows f32 saturate to normalized ratios.
+        let inv_m = 1.0 / max_c;
+        rf = rl * inv_m;
+        gf = gl * inv_m;
+        bf = bl * inv_m;
     }
     return vec3<f32>(
         floor(clamp(rf * 255.0, 0.0, 255.0) + 0.5),

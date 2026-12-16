@@ -2,7 +2,6 @@
 
 use cogzilla_proj::CrsModel;
 use cogzilla_tms::GeoBox;
-use serde_json::{Value, json};
 
 use crate::error::TilerError;
 use crate::stac::item::{AssetFormat, StacItem};
@@ -79,25 +78,7 @@ pub fn select_bbox_target_with_coord_crs(
 }
 
 /// Attach computed `statistics` onto a GeoJSON Feature or wrap a bare Geometry in a Feature.
-pub fn attach_feature_statistics(mut geojson: Value, stats: Value) -> Value {
-    if geojson.get("type").and_then(|v| v.as_str()) == Some("Feature") {
-        if let Some(props) = geojson
-            .get_mut("properties")
-            .and_then(|v| v.as_object_mut())
-        {
-            props.insert("statistics".into(), stats);
-        } else if let Some(obj) = geojson.as_object_mut() {
-            obj.insert("properties".into(), json!({"statistics": stats}));
-        }
-        geojson
-    } else {
-        json!({
-            "type": "Feature",
-            "geometry": geojson,
-            "properties": { "statistics": stats },
-        })
-    }
-}
+pub use crate::geo::attach_feature_statistics;
 
 /// Single-asset fallback for native previews and the pansharpen target.
 pub use crate::bbox::mixed_grid::target_grid_asset_index;
@@ -151,8 +132,7 @@ pub(super) fn scaled_preview_grid(
                 cogzilla_raster::Bounds::from_array(native.bounds()),
                 &native.crs,
                 dst,
-            )
-        {
+            ) {
             direct.to_array()
         } else {
             reproject_wgs84_bounds(wgs, dst)?
@@ -223,7 +203,10 @@ mod tests {
         .unwrap()
         .to_array();
         for (a, b) in out_bbox.iter().zip(expected.iter()) {
-            assert!((a - b).abs() < 1e-6, "got {out_bbox:?}, expected {expected:?}");
+            assert!(
+                (a - b).abs() < 1e-6,
+                "got {out_bbox:?}, expected {expected:?}"
+            );
         }
     }
 }

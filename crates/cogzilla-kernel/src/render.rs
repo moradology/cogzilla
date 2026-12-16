@@ -85,11 +85,12 @@ pub use self::horizon::{
     eval_shaded_relief_horizon_plane, oklab_modulate_rgb_horizon,
 };
 pub use self::npy::{
-    encode_npy_exact_i64, encode_npy_exact_u64, encode_npy_f32_header, encode_npy_header,
-    encode_npy_typed, encode_npy_typed_f64, encode_npy_typed_f64_with,
-    encode_npy_typed_f64_with_alpha, f32_npy_shape, is_valid_mask_sample, npy_descr,
-    retype_f32_npy, retype_f32_npy_with, retype_value_with_mask, wrap_raw_f32_as_npy,
-    wrap_raw_f32_as_npy_with_alpha_mask, wrap_raw_f32_as_npy_with_mask,
+    encode_npy_exact_i64, encode_npy_exact_i64_masked, encode_npy_exact_u64,
+    encode_npy_exact_u64_masked, encode_npy_f32_header, encode_npy_header, encode_npy_typed,
+    encode_npy_typed_f64, encode_npy_typed_f64_with, encode_npy_typed_f64_with_alpha,
+    f32_npy_shape, is_valid_mask_sample, npy_descr, retype_f32_npy, retype_f32_npy_with,
+    retype_value_with_mask, wrap_raw_f32_as_npy, wrap_raw_f32_as_npy_with_alpha_mask,
+    wrap_raw_f32_as_npy_with_mask,
 };
 pub use self::pansharpen::{
     PansharpenMethod, PansharpenParams, lowpass_pan_box_into, pansharpen_hpm_strip,

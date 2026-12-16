@@ -11,15 +11,14 @@ use std::sync::Arc;
 use bytes::BufMut;
 use cogzilla_tiff::geotiff::{
     GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
-    retype_f32_geotiff_with_options, try_write_geotiff_affine_with_options,
+    try_write_geotiff_affine_with_options_and_mask,
 };
 use cogzilla_tiler::zones::ZoneFeature;
 use cogzilla_tiler::{
     BurnMerge, BurnMode, BurnedLabels, ByteStore, CogBlockStore, CogReader, CrsModel,
-    DatasetReader, GeoBox, GeoparquetCatalog, GeoparquetOptions, InMemoryCatalog, MosaicQuery,
-    MosaicReader, RasterBuffer, RasterMask, ReadOpts, RenderOptions, SampleType, SceneCatalog,
-    SceneEntry, SpeckleAlgorithm, StacReader, TilerContext, ZarrCaches, ZarrOpenOpts, ZarrReader,
-    burn_zones_to_grid, is_geoparquet_catalog_uri, load_catalog_json_str, parse_speckle_algorithm,
+    DatasetReader, GeoBox, InMemoryCatalog, MosaicQuery, MosaicReader, RasterBuffer, RasterMask,
+    ReadOpts, RenderOptions, SceneCatalog, SceneEntry, SpeckleAlgorithm, StacReader, TilerContext,
+    ZarrCaches, ZarrOpenOpts, ZarrReader, burn_zones_to_grid, parse_speckle_algorithm,
     wgs84_bbox_to_3857,
 };
 use futures_util::future::try_join_all;
@@ -444,17 +443,17 @@ async fn open_mosaic_catalog<S: ByteStore + Clone + 'static>(
         return Ok(Arc::clone(cat));
     }
 
-    let catalog: Arc<dyn SceneCatalog> = if is_geoparquet_catalog_uri(uri) {
-        GeoparquetCatalog::open(Arc::new(store.clone()), uri, GeoparquetOptions::default()).await?
-    } else {
-        let rr = store.get_range(uri, 0, 64 * 1024 * 1024).await?;
-        let raw = String::from_utf8(rr.bytes.to_vec()).map_err(|e| {
-            MlError::InvalidArgument(format!("mosaic catalog {uri:?} is not valid UTF-8: {e}"))
+    let catalog: Arc<dyn SceneCatalog> =
+        cogzilla_tiler::mosaic::catalog_ops::open_catalog_from_uri_uncached(
+            &Arc::new(store.clone()),
+            uri,
+            cogzilla_tiler::GeoparquetOptions::default(),
+        )
+        .await
+        .map_err(|e| match e {
+            cogzilla_tiler::TilerError::Io(io) => MlError::CogIo(io),
+            other => MlError::InvalidArgument(other.to_string()),
         })?;
-        load_catalog_json_str(&raw).map_err(|e| {
-            MlError::InvalidArgument(format!("failed to parse mosaic catalog {uri:?}: {e}"))
-        })?
-    };
 
     if let Some(cache) = cache
         && let Ok(mut guard) = cache.lock()
@@ -497,13 +496,7 @@ fn raster_buffer_to_evaluated(
     let nodata = if spec.unscale {
         None
     } else {
-        let meta = buf.band_meta();
-        meta.first().and_then(|b| b.nodata).filter(|&nd| {
-            meta.iter().all(|b| {
-                b.nodata
-                    .is_some_and(|v| v == nd || (v.is_nan() && nd.is_nan()))
-            })
-        })
+        buf.shared_nodata()
     };
     Ok(EvaluatedModality {
         name: spec.name.clone(),
@@ -1627,49 +1620,34 @@ fn encode_modality_geotiff(
     let fill = chip_geotiff_nodata(m);
     let mask = fill.is_none() && m.valid_mask.contains(&0);
     let nodata = fill.map(|v| f64::from(v).to_string());
-    // A chunky uncompressed TIFF lets the internal-mask encoder read directly
-    // from a single strip, with the final plane supplying pixel validity.
-    let options = if mask {
-        Default::default()
-    } else {
-        chip_tiff_options()
-    };
-    let encoded = encode_chip_geotiff(
+    let alpha_mask = mask.then(|| {
+        m.valid_mask
+            .iter()
+            .map(|&v| if v != 0 { 255u8 } else { 0u8 })
+            .collect::<Vec<u8>>()
+    });
+    encode_chip_geotiff_with_mask(
         patch,
         GeoTiffSample::F32,
-        m.channels + usize::from(mask),
+        m.channels,
         nodata.as_deref(),
         GeoTiffLayout::Chunky,
-        options,
+        chip_tiff_options(),
+        alpha_mask,
         |dst| {
             for (i, &valid) in m.valid_mask.iter().enumerate() {
                 for c in 0..m.channels {
                     let value = m.data_f32[c * pixels + i];
                     let value = match fill {
                         Some(nd) if valid == 0 || !value.is_finite() => nd,
+                        None if mask && valid == 0 => f32::NAN,
                         _ => value,
                     };
                     dst.put_f32_le(value);
                 }
-                if mask {
-                    dst.put_f32_le(f32::from(valid != 0));
-                }
             }
         },
-    )?;
-    if mask {
-        retype_f32_geotiff_with_options(
-            &encoded,
-            SampleType::Float32,
-            true,
-            Some(f64::NAN),
-            |v| v,
-            chip_tiff_options(),
-        )
-        .ok_or_else(|| MlError::Raster("failed to encode chip validity mask".into()))
-    } else {
-        Ok(encoded)
-    }
+    )
 }
 
 fn encode_label_geotiff(
@@ -1737,13 +1715,15 @@ fn chip_tiff_options() -> GeoTiffWriteOptions {
     }
 }
 
-fn encode_chip_geotiff(
+#[allow(clippy::too_many_arguments)]
+fn encode_chip_geotiff_with_mask(
     patch: &ManifestPatch,
     sample: GeoTiffSample,
     bands: usize,
     nodata: Option<&str>,
     layout: GeoTiffLayout,
     options: GeoTiffWriteOptions,
+    alpha_mask: Option<Vec<u8>>,
     write_pixels: impl FnOnce(&mut bytes::BytesMut),
 ) -> Result<bytes::Bytes, MlError> {
     let bands = u16::try_from(bands).map_err(|_| {
@@ -1762,8 +1742,35 @@ fn encode_chip_geotiff(
         bbox: patch.native_bounds(),
         epsg: patch.epsg,
     };
-    try_write_geotiff_affine_with_options(&spec, patch.affine, options, write_pixels)
-        .map_err(|e| MlError::Raster(format!("failed to encode chip GeoTIFF: {e}")))
+    try_write_geotiff_affine_with_options_and_mask(
+        &spec,
+        patch.affine,
+        options,
+        alpha_mask,
+        write_pixels,
+    )
+    .map_err(|e| MlError::Raster(format!("failed to encode chip GeoTIFF: {e}")))
+}
+
+fn encode_chip_geotiff(
+    patch: &ManifestPatch,
+    sample: GeoTiffSample,
+    bands: usize,
+    nodata: Option<&str>,
+    layout: GeoTiffLayout,
+    options: GeoTiffWriteOptions,
+    write_pixels: impl FnOnce(&mut bytes::BytesMut),
+) -> Result<bytes::Bytes, MlError> {
+    encode_chip_geotiff_with_mask(
+        patch,
+        sample,
+        bands,
+        nodata,
+        layout,
+        options,
+        None,
+        write_pixels,
+    )
 }
 
 fn write_dir_patch(out_dir: &Path, ep: &EvaluatedPatch, format: ChipFormat) -> Result<(), MlError> {

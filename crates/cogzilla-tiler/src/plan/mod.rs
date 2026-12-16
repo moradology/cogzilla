@@ -1189,18 +1189,16 @@ impl Target {
                         "native preview requires a dataset with pixel dimensions".into(),
                     ));
                 };
-                let max = f64::from(limit.get());
                 // Virtual mosaic: aspect ratio of the (normalised) WGS84 bounds.
-                let [west, south, east, north] =
+                let norm =
                     cogzilla_tms::geobox::normalize_bbox(info.bounds_wgs84, &CrsModel::WGS84)?;
-                let (bw, bh) = (east - west, north - south);
+                let (bw, bh) = (norm[2] - norm[0], norm[3] - norm[1]);
                 if !(bw.is_finite() && bh.is_finite() && bw > 0.0 && bh > 0.0) {
                     return Err(TilerError::BadRequest(
                         "preview needs non-empty WGS84 bounds".into(),
                     ));
                 }
-                let dim = |r: f64| ((max * r.min(1.0)).round() as u32).max(1);
-                let (w, h) = (dim(bw / bw.max(bh)), dim(bh / bw.max(bh)));
+                let (w, h) = crate::plan::dims::bbox_aspect_dims(norm, limit.get(), None, None);
                 Ok(GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, w, h)?)
             }
         }

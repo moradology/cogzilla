@@ -333,7 +333,7 @@ async fn read_grid_windows<S: CogBlockStore>(
             let tile =
                 match render_bbox_with_request(engine, std::slice::from_ref(cog), &window).await {
                     Ok(tile) => tile,
-                    Err(TilerError::NotFound(_)) => continue,
+                    Err(TilerError::NotFound(_) | TilerError::OutOfBounds(_)) => continue,
                     Err(e) => return Err(e),
                 };
             let row_bytes = width as usize * sample_bytes;

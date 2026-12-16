@@ -3,7 +3,7 @@
 mod coord_map;
 pub(crate) mod core;
 mod cpu_render;
-mod geom;
+pub(crate) mod geom;
 mod gpu_dispatch;
 pub(crate) mod grid;
 pub(crate) mod mixed_grid;

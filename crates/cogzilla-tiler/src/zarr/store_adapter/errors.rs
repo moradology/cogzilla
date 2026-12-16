@@ -80,7 +80,7 @@ use cogzilla_io::redact_urls_in_text;
 pub fn zarr_err_to_tiler_err(err: ZarrError) -> TilerError {
     match err {
         ZarrError::NotFound { key } => TilerError::NotFound(cogzilla_io::redact_http_url(&key)),
-        ZarrError::OutOfBounds { detail } => TilerError::NotFound(redact_urls_in_text(&detail)),
+        ZarrError::OutOfBounds { detail } => TilerError::OutOfBounds(redact_urls_in_text(&detail)),
         ZarrError::Forbidden(detail) => {
             TilerError::Io(IoError::Forbidden(redact_urls_in_text(&detail)))
         }

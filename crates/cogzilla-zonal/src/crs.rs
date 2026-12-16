@@ -901,8 +901,30 @@ impl ZonalGeom {
 // Burning
 // ---------------------------------------------------------------------------------------------
 
-/// Vector-to-raster label burning mode (Cogzilla's request shape; see
-/// [`exactcover::BurnMode`]).
+/// Canonical label burn mode selector parsed from user strings across Python and ML (#3326).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BurnModeKind {
+    Constant,
+    ClassId,
+    InstanceId,
+    Fractional,
+}
+
+impl BurnModeKind {
+    /// Parse a burn mode string (`constant`/`binary`, `class_id`/`class`,
+    /// `instance_id`/`instance`, `fractional`/`exact_fractional`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "constant" | "binary" => Ok(Self::Constant),
+            "class_id" | "class" => Ok(Self::ClassId),
+            "instance_id" | "instance" => Ok(Self::InstanceId),
+            "fractional" | "exact_fractional" => Ok(Self::Fractional),
+            other => Err(format!("unsupported label burn mode {other:?}")),
+        }
+    }
+}
+
+/// Vector-to-raster label burning mode (Cogzilla's request shape; see [`exactcover::BurnMode`]).
 #[derive(Debug, Clone)]
 pub enum BurnMode<'a> {
     /// Burn `fill_value` into pixels covered by any feature (binary mask), as `i32` labels.

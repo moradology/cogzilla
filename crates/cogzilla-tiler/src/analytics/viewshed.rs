@@ -112,7 +112,7 @@ pub async fn compute_cog_viewshed<S: CogBlockStore>(
     req.validate()?;
     let [minx, miny, maxx, maxy] = dataset_wgs84;
     if !lon_in_bounds(req.lon, minx, maxx) || !(miny..=maxy).contains(&req.lat) {
-        return Err(TilerError::NotFound(format!(
+        return Err(TilerError::OutOfBounds(format!(
             "observer ({}, {}) lies outside the dataset bounds",
             req.lon, req.lat
         )));

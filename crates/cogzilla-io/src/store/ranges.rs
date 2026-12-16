@@ -1,7 +1,7 @@
 use crate::cache::BlockKey;
 
 pub const RANGE_GAP_KB_ENV: &str = "COGZILLA_RANGE_GAP_KB";
-pub const DEFAULT_RANGE_GAP_KB: u64 = 32;
+pub use crate::DEFAULT_RANGE_GAP_KB;
 pub const MAX_RANGE_GAP_KB: u64 = 1024;
 pub(super) const MAX_COALESCED_SPAN: u64 = 4 * 1024 * 1024;
 

@@ -130,14 +130,14 @@ async fn query_cog_point_json_in_bounds_oob_nan_and_nodata() {
     let err = query_cog_point_json(&ctx, &cog, 20.0, 20.0, false, None, &ortho)
         .await
         .expect_err("oob should fail");
-    assert!(matches!(err, TilerError::NotFound(_)), "got {err:?}");
+    assert!(matches!(err, TilerError::OutOfBounds(_)), "got {err:?}");
 
     // Non-finite longitude returns NotFound via normalize_geographic_lon
     let err_nan = query_cog_point_json(&ctx, &cog, f64::NAN, 40.5, false, None, &ortho)
         .await
         .expect_err("NaN lon should fail");
     assert!(
-        matches!(err_nan, TilerError::NotFound(_)),
+        matches!(err_nan, TilerError::OutOfBounds(_)),
         "got {err_nan:?}"
     );
 
@@ -248,7 +248,7 @@ async fn fanout_stac_point_queries_preserves_order_and_footprint_modes() {
     )
     .await
     .expect_err("intersection rejects partial miss");
-    assert!(matches!(inter_err, TilerError::NotFound(_)));
+    assert!(matches!(inter_err, TilerError::OutOfBounds(_)));
 
     // Union fails when NO asset covers the point
     let all_miss = fanout_stac_point_queries(

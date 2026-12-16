@@ -95,7 +95,7 @@ pub fn build_vector_tile_plan(
     let mode = VectorExtractMode::from_tile_algorithm(algorithm)?;
     let n_cells = base_ts.clamp(16, 256);
     let Some(unbuffered_tb) = tms_def.tile_bounds(coord.z, coord.x, coord.y, 0.0, base_ts) else {
-        return Err(TilerError::NotFound(format!(
+        return Err(TilerError::OutOfBounds(format!(
             "tile {}/{}/{} out of range for {tms_name}",
             coord.z, coord.x, coord.y
         )));
@@ -337,20 +337,7 @@ pub fn resolve_contour_wgs_and_dst_bbox(
         } else {
             bbox_to_wgs84(raw_bbox, Some(in_crs))?
         };
-        let dst_b = if in_epsg == dst_epsg {
-            normalize_render_bbox(raw_bbox, dst_crs)?
-        } else if in_epsg == 4326 {
-            reproject_wgs84_bounds(wgs, dst_crs)?
-        } else {
-            in_crs
-                .transformer_to(dst_crs)
-                .bounds(cogzilla_proj::Bounds::from_array(raw_bbox))
-                .ok()
-                .map(cogzilla_proj::Bounds::to_array)
-                .ok_or_else(|| {
-                    TilerError::BadRequest("bounds could not be projected to target CRS".into())
-                })?
-        };
+        let dst_b = crate::geo::map_output_bbox(raw_bbox, Some(in_crs), dst_crs)?;
         Ok((wgs, dst_b))
     } else {
         let dst_b = if dst_epsg == 4326 {
@@ -431,7 +418,7 @@ pub async fn extract_cog_vector_tile<S: CogBlockStore>(
         }
     }
     if !any_intersects {
-        return Err(TilerError::NotFound("tile is outside COG bounds".into()));
+        return Err(TilerError::OutOfBounds("tile is outside COG bounds".into()));
     }
     let values = sample_cog_scalar_values_with_ortho(
         tiler,

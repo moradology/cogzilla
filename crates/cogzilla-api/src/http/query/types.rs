@@ -186,6 +186,18 @@ pub(crate) struct EpochWindow {
 }
 
 impl ParsedQuery {
+    /// Exact nodata override preserving 64-bit integer precision above `2^53`.
+    #[inline]
+    pub(crate) fn nodata_scalar(&self) -> Option<cogzilla_tiler::ScalarValue> {
+        if let Some(v) = self.nodata_i64 {
+            Some(cogzilla_tiler::ScalarValue::I64(v))
+        } else if let Some(v) = self.nodata_u64 {
+            Some(cogzilla_tiler::ScalarValue::U64(v))
+        } else {
+            self.nodata.map(cogzilla_tiler::ScalarValue::F64)
+        }
+    }
+
     /// Image grids retain their output ceiling even when native size is requested.
     pub(in crate::http) fn image_max_size(&self) -> u32 {
         self.max_size.capped(4096)
@@ -367,17 +379,9 @@ pub(in crate::http) fn parse_bool_encoded(v: &str) -> Option<bool> {
     parse_bool(percent_decode(v).trim())
 }
 
+#[cfg(test)]
 pub(in crate::http) fn parse_nodata_value(raw: &str) -> Option<f64> {
-    let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("nan") {
-        Some(f64::NAN)
-    } else if trimmed.eq_ignore_ascii_case("inf") || trimmed.eq_ignore_ascii_case("+inf") {
-        Some(f64::INFINITY)
-    } else if trimmed.eq_ignore_ascii_case("-inf") {
-        Some(f64::NEG_INFINITY)
-    } else {
-        trimmed.parse::<f64>().ok().filter(|nd| nd.is_finite())
-    }
+    cogzilla_tiler::parse_nodata_value(raw).ok()
 }
 
 pub(in crate::http) fn parse_histogram_bins_spec(

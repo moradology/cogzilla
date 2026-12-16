@@ -185,7 +185,9 @@ pub async fn sample_mosaic_points<S: crate::block_store::CogBlockStore>(
                 .await
                 {
                     Ok(s) if s.blocks_fetched > 0 => s,
-                    Ok(_) | Err(TilerError::NotFound(_)) => return Ok((idx, None)),
+                    Ok(_) | Err(TilerError::NotFound(_) | TilerError::OutOfBounds(_)) => {
+                        return Ok((idx, None));
+                    }
                     Err(e) => return Err(e),
                 };
                 let bands: Vec<f64> = sampled

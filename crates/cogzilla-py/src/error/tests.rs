@@ -88,14 +88,18 @@ fn exception_hierarchy_and_tiler_error_mapping() {
         assert!(io_trans.is_instance_of::<IoError>(py));
         assert!(io_trans.is_instance_of::<CogzillaError>(py));
 
-        for key in [
+        for detail in [
             "point (90, 45) outside Zarr dataset bounds",
             "tile WebMercatorQuad/2/3/0 outside Zarr dataset bounds",
             "requested bbox/tile lies outside Zarr dataset bounds",
             "longitude 200 out of range",
         ] {
-            let err = tiler_err(TilerError::Zarr(ZarrError::NotFound { key: key.into() }));
-            assert!(err.is_instance_of::<OutOfBoundsError>(py));
+            let zarr_oob = tiler_err(TilerError::Zarr(ZarrError::OutOfBounds {
+                detail: detail.into(),
+            }));
+            assert!(zarr_oob.is_instance_of::<OutOfBoundsError>(py));
+            let tiler_oob = tiler_err(TilerError::OutOfBounds(detail.into()));
+            assert!(tiler_oob.is_instance_of::<OutOfBoundsError>(py));
         }
 
         // Even spatial-looking store keys name missing assets.

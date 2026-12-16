@@ -57,6 +57,9 @@ pub fn try_build_zarr_render_plan(
             | OutputFormat::RawRgba
     ) || is_visual_jxl)
         || !matches!(dst_epsg, 3857 | 4326)
+        || opts
+            .effective_nodata_scalar()
+            .is_some_and(|s| !s.matches_nodata(cogzilla_raster::ScalarValue::F64(s.as_f64())))
     {
         return None;
     }
@@ -182,7 +185,7 @@ fn build_gpu_source_key<'a>(
     selection: &'a ZarrBandSelection,
     unscale: bool,
     lon_wrap_shift: bool,
-    nodata_override: Option<f64>,
+    nodata_override: Option<cogzilla_raster::ScalarValue>,
 ) -> ZarrGpuSourceKey<'a> {
     let (pinned_slices, temporal_axis, temporal_op, temporal_params, temporal_slices) =
         match selection {
@@ -221,6 +224,29 @@ pub fn make_zarr_slab_key(
     nodata_override: Option<f64>,
     src: &BandSource<'_>,
 ) -> Option<SlabCacheKey> {
+    make_zarr_slab_key_scalar(
+        store_url,
+        revision,
+        array_path,
+        selection,
+        unscale,
+        lon_wrap_shift,
+        nodata_override.map(cogzilla_raster::ScalarValue::F64),
+        src,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn make_zarr_slab_key_scalar(
+    store_url: &str,
+    revision: &super::cache::ZarrSourceRevision,
+    array_path: &str,
+    selection: &ZarrBandSelection,
+    unscale: bool,
+    lon_wrap_shift: bool,
+    nodata_override: Option<cogzilla_raster::ScalarValue>,
+    src: &BandSource<'_>,
+) -> Option<SlabCacheKey> {
     if !revision.is_chunk_immutable() {
         return None;
     }
@@ -246,6 +272,29 @@ pub fn make_zarr_multiband_key(
     unscale: bool,
     lon_wrap_shift: bool,
     nodata_override: Option<f64>,
+    src: &BandSource<'_>,
+) -> Option<MultiBandCacheKey> {
+    make_zarr_multiband_key_scalar(
+        store_url,
+        revision,
+        array_path,
+        selection,
+        unscale,
+        lon_wrap_shift,
+        nodata_override.map(cogzilla_raster::ScalarValue::F64),
+        src,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn make_zarr_multiband_key_scalar(
+    store_url: &str,
+    revision: &super::cache::ZarrSourceRevision,
+    array_path: &str,
+    selection: &ZarrBandSelection,
+    unscale: bool,
+    lon_wrap_shift: bool,
+    nodata_override: Option<cogzilla_raster::ScalarValue>,
     src: &BandSource<'_>,
 ) -> Option<MultiBandCacheKey> {
     if !revision.is_chunk_immutable() {
@@ -352,14 +401,14 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
     let coords = built
         .coords
         .as_bbox_coord_source(out_w as usize, out_h as usize);
-    let cache_key = make_zarr_slab_key(
+    let cache_key = make_zarr_slab_key_scalar(
         store_url,
         revision,
         array_path,
         selection,
         opts.unscale,
         built.lon_wrap_shift,
-        opts.nodata,
+        opts.effective_nodata_scalar(),
         src,
     );
     let dem_params = |alg: DemAlgorithm| -> (DemAlgorithm, f32, f32) {
@@ -389,14 +438,14 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
                 &f32_out,
             ),
             (Some(prog), None) => {
-                let mb_key = make_zarr_multiband_key(
+                let mb_key = make_zarr_multiband_key_scalar(
                     store_url,
                     revision,
                     array_path,
                     selection,
                     opts.unscale,
                     built.lon_wrap_shift,
-                    opts.nodata,
+                    opts.effective_nodata_scalar(),
                     src,
                 );
                 gpu.try_render_bbox(
@@ -501,14 +550,14 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
             true,
         ),
         (Some(prog), None) => {
-            let mb_key = make_zarr_multiband_key(
+            let mb_key = make_zarr_multiband_key_scalar(
                 store_url,
                 revision,
                 array_path,
                 selection,
                 opts.unscale,
                 built.lon_wrap_shift,
-                opts.nodata,
+                opts.effective_nodata_scalar(),
                 src,
             );
             render_styled(
@@ -615,11 +664,18 @@ pub(super) async fn read_scalar_grid<Z: ZarrStore>(
     opts: &ZarrRenderOpts,
     gpu: Option<&dyn TemporalCubeGpu>,
 ) -> Result<(BuiltZarrRectCoords, GridBlocks), ZarrError> {
-    let built = build_zarr_rect_coords(params)?.ok_or_else(|| ZarrError::NotFound {
-        key: "requested bbox/tile lies outside Zarr dataset bounds".into(),
+    let built = build_zarr_rect_coords(params)?.ok_or_else(|| ZarrError::OutOfBounds {
+        detail: "requested bbox/tile lies outside Zarr dataset bounds".into(),
     })?;
     let blocks = ctx
-        .read_grid(selection, &built, caps, opts.nodata, opts.unscale, gpu)
+        .read_grid_scalar(
+            selection,
+            &built,
+            caps,
+            opts.effective_nodata_scalar(),
+            opts.unscale,
+            gpu,
+        )
         .await?;
     Ok((built, blocks))
 }
@@ -787,9 +843,10 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
         .with_slices(&sel_var.dims, pinned)
         .with_concurrency(16)
         .with_caps(*caps)
+        .with_nodata_scalar(opts.effective_nodata_scalar())
         .read_chunk_window_exact_int64_with_probe(
             ctx.var.store,
-            opts.nodata,
+            None,
             &crate::work::current_cancel_probe(),
         )
         .await?;
@@ -815,11 +872,11 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
 
     let wb = ctx
         .var
-        .read_grid(
+        .read_grid_scalar(
             selection,
             &built,
             caps,
-            opts.nodata,
+            opts.effective_nodata_scalar(),
             opts.unscale,
             ctx.temporal_gpu(),
         )
@@ -937,11 +994,11 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
         } else {
             let wb_h = ctx
                 .var
-                .read_grid(
+                .read_grid_scalar(
                     selection,
                     &halo_built,
                     caps,
-                    opts.nodata,
+                    opts.effective_nodata_scalar(),
                     opts.unscale,
                     ctx.temporal_gpu(),
                 )

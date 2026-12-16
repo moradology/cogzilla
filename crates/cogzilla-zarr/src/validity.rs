@@ -2,7 +2,7 @@
 
 use crate::select::{ExactValidBound, exact_valid_min_max};
 use crate::{ArrayMeta, SampleType, StorageFillValue, ZarrVersion};
-use cogzilla_raster::{exact_i64_from_f64, exact_u64_from_f64};
+use cogzilla_raster::{ScalarValue, exact_i64_from_f64};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Scalar<T> {
@@ -181,14 +181,19 @@ fn wide_sentinels<T: Copy + PartialEq>(
 
 impl PackedValidity {
     pub(crate) fn from_meta(meta: &ArrayMeta, nodata_override: Option<f64>) -> Self {
+        Self::from_meta_scalar(meta, nodata_override.map(ScalarValue::F64))
+    }
+
+    pub(crate) fn from_meta_scalar(meta: &ArrayMeta, nodata_override: Option<ScalarValue>) -> Self {
         use SampleType::*;
+        let nodata_f64 = nodata_override.map(ScalarValue::as_f64);
         let needs_scalar = !matches!(meta.dtype, Int64 | Uint64);
         let mut values = if needs_scalar {
             meta.nodata_values()
         } else {
             Vec::new()
         };
-        if needs_scalar && let Some(v) = nodata_override {
+        if needs_scalar && let Some(v) = nodata_f64 {
             crate::push_unique_f64(&mut values, v);
         }
         let bounds = exact_valid_min_max(meta);
@@ -212,7 +217,7 @@ impl PackedValidity {
                     meta,
                     meta.storage_fill_i64(),
                     StorageFillValue::as_i64,
-                    nodata_override.and_then(exact_i64_from_f64),
+                    nodata_override.and_then(ScalarValue::exact_i64),
                 );
                 Self::I64(integer(missing, bounds, i64::MIN, i64::MAX))
             }
@@ -221,26 +226,67 @@ impl PackedValidity {
                     meta,
                     meta.storage_fill_u64(),
                     StorageFillValue::as_u64,
-                    nodata_override.and_then(exact_u64_from_f64),
+                    nodata_override.and_then(ScalarValue::exact_u64),
                 );
                 Self::U64(integer(missing, bounds, u64::MIN, u64::MAX))
             }
             Float16 => Self::F16(floating(&values, bounds, |v| crate::packed_f16(v).to_f32())),
             Float32 => Self::F32(floating(&values, bounds, |v| v as f32)),
             Float64 => Self::F64(floating(&values, bounds, |v| v)),
-            CInt16 => Self::CInt16(complex(meta, nodata_override, |v| {
+            CInt16 => Self::CInt16(complex(meta, nodata_f64, |v| {
                 exact_i64_from_f64(v)
                     .and_then(|n| i16::try_from(n).ok())
                     .map(f32::from)
             })),
-            CInt32 => Self::CInt32(complex(meta, nodata_override, |v| {
+            CInt32 => Self::CInt32(complex(meta, nodata_f64, |v| {
                 exact_i64_from_f64(v)
                     .and_then(|n| i32::try_from(n).ok())
                     .map(f64::from)
             })),
-            CFloat32 => Self::CFloat32(complex(meta, nodata_override, |v| Some(v as f32))),
-            CFloat64 => Self::CFloat64(complex(meta, nodata_override, Some)),
+            CFloat32 => Self::CFloat32(complex(meta, nodata_f64, |v| Some(v as f32))),
+            CFloat64 => Self::CFloat64(complex(meta, nodata_f64, Some)),
             Uint1 | Uint4 | Uint12 => unreachable!("bit-packed TIFF dtypes cannot occur in Zarr"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_meta(data_type: &str) -> ArrayMeta {
+        let json = format!(
+            r#"{{"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"{data_type}","chunk_grid":{{"name":"regular","configuration":{{"chunk_shape":[2,2]}}}},"chunk_key_encoding":{{"name":"default","configuration":{{"separator":"/"}}}},"fill_value":0,"codecs":[{{"name":"bytes","configuration":{{"endian":"little"}}}}],"dimension_names":["y","x"],"attributes":{{}}}}"#
+        );
+        ArrayMeta::from_v3(json.as_bytes()).expect("valid v3 meta")
+    }
+
+    #[test]
+    fn packed_validity_scalar_preserves_odd_64bit_integers_and_u64_max_3321() {
+        let odd_i64 = (1_i64 << 53) + 1;
+        let even_i64 = 1_i64 << 53;
+        let meta_i64 = test_meta("int64");
+        match PackedValidity::from_meta_scalar(&meta_i64, Some(ScalarValue::I64(odd_i64))) {
+            PackedValidity::I64(rule) => {
+                assert!(!rule.accepts(odd_i64), "exact i64 sentinel must be masked");
+                assert!(
+                    rule.accepts(even_i64),
+                    "adjacent i64 neighbor must stay valid"
+                );
+            }
+            other => panic!("expected I64 validity, got {other:?}"),
+        }
+
+        let meta_u64 = test_meta("uint64");
+        match PackedValidity::from_meta_scalar(&meta_u64, Some(ScalarValue::U64(u64::MAX))) {
+            PackedValidity::U64(rule) => {
+                assert!(!rule.accepts(u64::MAX), "u64::MAX sentinel must be masked");
+                assert!(
+                    rule.accepts(u64::MAX - 1),
+                    "u64::MAX - 1 neighbor must stay valid"
+                );
+            }
+            other => panic!("expected U64 validity, got {other:?}"),
         }
     }
 }

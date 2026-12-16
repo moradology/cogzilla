@@ -896,7 +896,7 @@ impl SceneErrorTracker {
         tolerate_failure: bool,
     ) -> Result<(), TilerError> {
         match err {
-            TilerError::NotFound(_) => self.saw_oob = true,
+            TilerError::NotFound(_) | TilerError::OutOfBounds(_) => self.saw_oob = true,
             e if tolerate_failure && is_skippable_scene_error(&e) => {
                 self.failed_assets
                     .extend(scene.iter().map(|u| u.as_ref().to_owned()));

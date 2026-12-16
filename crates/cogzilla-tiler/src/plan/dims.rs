@@ -39,12 +39,12 @@ pub fn bbox_aspect_dims(
 
 /// Ignore reprojection noise just above an integer pixel count. Bound the
 /// tolerance at the render limit so it stays subpixel even for large rasters.
-fn ceil_snapped(side: f64, limit: u32) -> u32 {
+pub(crate) fn ceil_snapped(side: f64, limit: u32) -> u32 {
     let tolerance = 1e-9 * side.clamp(1.0, 4096.0);
     ((side - tolerance).ceil() as u32).clamp(1, limit)
 }
 
-fn fit_long_side(ratio: f64, max_size: u32) -> (u32, u32) {
+pub(crate) fn fit_long_side(ratio: f64, max_size: u32) -> (u32, u32) {
     let max_size = max_size.max(1);
     let max_s = f64::from(max_size);
     if ratio > 1.0 {

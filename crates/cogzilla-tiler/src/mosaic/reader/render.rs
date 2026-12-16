@@ -224,7 +224,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             band_descriptions,
                         });
                     }
-                    Err(TilerError::NotFound(_)) => {
+                    Err(e) if e.is_outside_coverage() => {
                         continue;
                     }
                     Err(e) if tolerate && is_skippable_scene_error(&e) => {
@@ -262,7 +262,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                                 .unwrap_or_else(|| format!("b{}", bi + 1));
                             combined_descs.push(desc);
                         }
-                        Err(TilerError::NotFound(_)) => {
+                        Err(e) if e.is_outside_coverage() => {
                             skip_scene = true;
                             break;
                         }

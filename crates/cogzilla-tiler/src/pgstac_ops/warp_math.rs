@@ -35,37 +35,51 @@ pub enum PartSize {
     },
 }
 
-/// Output size of a part of a raster, by rio-tiler's rules. `res` is the raster's
-/// resolution in the output coordinate system.
+/// Output size of a part of a raster, delegating to [`crate::plan::dims`] so pgSTAC uses
+/// the same `ceil_snapped` / `max_size_dims` rounding policy as COG/STAC/MosaicJSON.
 pub fn part_dims(size: PartSize, bbox: [f64; 4], res: f64) -> (u64, u64) {
     let native_w = ((bbox[2] - bbox[0]) / res).round().max(1.0);
     let native_h = ((bbox[3] - bbox[1]) / res).round().max(1.0);
-    let ratio = native_h / native_w;
     let (w, h) = match size {
-        PartSize::Exact(w, h) => (f64::from(w), f64::from(h)),
+        PartSize::Exact(w, h) => (u64::from(w.max(1)), u64::from(h.max(1))),
         PartSize::Query {
             width: Some(w),
             height: Some(h),
             ..
-        } => (f64::from(w), f64::from(h)),
-        PartSize::Query { width: Some(w), .. } => (f64::from(w), (f64::from(w) * ratio).ceil()),
+        } => (u64::from(w.max(1)), u64::from(h.max(1))),
+        PartSize::Query { width: Some(w), .. } => {
+            let ratio = native_h / native_w;
+            (
+                u64::from(w.max(1)),
+                u64::from(crate::plan::dims::ceil_snapped(
+                    f64::from(w.max(1)) * ratio,
+                    u32::MAX,
+                )),
+            )
+        }
         PartSize::Query {
             height: Some(h), ..
-        } => ((f64::from(h) / ratio).ceil(), f64::from(h)),
+        } => {
+            let ratio = native_h / native_w;
+            (
+                u64::from(crate::plan::dims::ceil_snapped(
+                    f64::from(h.max(1)) / ratio,
+                    u32::MAX,
+                )),
+                u64::from(h.max(1)),
+            )
+        }
         PartSize::Query {
             max_size: Some(m), ..
         } if crate::MaxSize::from_raw(m).as_limit().is_some()
-            && native_w.max(native_h) >= f64::from(m) =>
+            && native_w.max(native_h) > f64::from(m) =>
         {
-            if ratio > 1.0 {
-                ((f64::from(m) / ratio).ceil(), f64::from(m))
-            } else {
-                (f64::from(m), (f64::from(m) * ratio).ceil())
-            }
+            let (mw, mh) = crate::plan::dims::fit_long_side(native_h / native_w, m);
+            (u64::from(mw), u64::from(mh))
         }
-        PartSize::Query { .. } => (native_w, native_h),
+        PartSize::Query { .. } => (native_w as u64, native_h as u64),
     };
-    (w.max(1.0) as u64, h.max(1.0) as u64)
+    (w.max(1), h.max(1))
 }
 
 /// One entry of `assets`: a name and, after a `|`, TiTiler's options for that asset.
@@ -85,6 +99,19 @@ pub enum AssetBands {
     Pick(Vec<usize>),
     /// The results of band math over its own bands.
     Math(Program),
+}
+
+/// Canonical `asset_as_band` single-band check shared across all pgSTAC routes (#3325).
+pub(crate) fn validate_asset_as_band(
+    asset_as_band: bool,
+    band_count: usize,
+) -> Result<(), TilerError> {
+    if asset_as_band && band_count != 1 {
+        return Err(TilerError::BadRequest(
+            "Can't use `asset_as_band` for multibands asset".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The bands an asset with `bands` bands contributes, and how TiTiler describes them.
@@ -127,12 +154,8 @@ pub fn asset_bands(
             .collect();
         (AssetBands::Pick(picked), descriptions)
     };
+    validate_asset_as_band(as_band, descriptions.len())?;
     if as_band {
-        if descriptions.len() != 1 {
-            return Err(TilerError::BadRequest(
-                "Can't use `asset_as_band` for multibands asset".into(),
-            ));
-        }
         descriptions = vec![spec.name.clone()];
     }
     Ok((out, descriptions))

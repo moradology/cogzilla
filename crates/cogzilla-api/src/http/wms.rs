@@ -430,6 +430,9 @@ async fn handle_cog_wms_inner(
                 .await
                 {
                     Ok(json) => json,
+                    Err(TilerError::OutOfBounds(_)) => {
+                        serde_json::json!({ "values": vec![serde_json::Value::Null; bands.max(1)] })
+                    }
                     Err(TilerError::NotFound(why)) if why.contains("is outside dataset bounds") => {
                         serde_json::json!({ "values": vec![serde_json::Value::Null; bands.max(1)] })
                     }
@@ -516,6 +519,7 @@ async fn handle_cog_wms_inner(
             // §7.3.3.6; WMS 1.1.1 §6.5.6 says "should".) The renderer refuses such a box.
             let rendered = match rendered {
                 Ok(data) => Some(data),
+                Err(TilerError::OutOfBounds(_)) => None,
                 Err(TilerError::NotFound(why)) if why.contains("is outside dataset bounds") => None,
                 Err(e) => return Err(e),
             };

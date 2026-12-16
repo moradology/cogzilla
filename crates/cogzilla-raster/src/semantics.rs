@@ -88,6 +88,25 @@ impl Rounding {
     }
 }
 
+/// Apply CF/GDAL linear unscaling `value * scale + offset` to an integer sample.
+///
+/// When both `scale` and `offset` are exact integers representable in `i128`, computes
+/// `value * scale + offset` in exact `i128` arithmetic before casting to `f64` (preserving
+/// cancellation precision above `2^53`). Fractional scales fall back to `(value as f64) * scale + offset`.
+#[inline]
+pub fn unpack_int_f64(value: i128, scale: f64, offset: f64) -> f64 {
+    let exact_i128 = |f: f64| {
+        (f.is_finite() && f.fract() == 0.0 && f >= i128::MIN as f64 && f < -(i128::MIN as f64))
+            .then_some(f as i128)
+    };
+    if let (Some(s), Some(o)) = (exact_i128(scale), exact_i128(offset))
+        && let Some(n) = value.checked_mul(s).and_then(|n| n.checked_add(o))
+    {
+        return n as f64;
+    }
+    (value as f64) * scale + offset
+}
+
 /// Which samples participate in an order statistic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PopulationPolicy {

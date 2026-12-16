@@ -101,34 +101,6 @@ fn is_out_of_bounds_message(msg: &str) -> bool {
         || detail.contains("out of range"))
 }
 
-/// The Zarr point and tile readers still encode these diagnostics in the key
-/// field. Match their complete forms so a directory name can never trigger them.
-fn is_zarr_bounds_diagnostic(key: &str) -> bool {
-    if let Some(lon) = key
-        .strip_prefix("longitude ")
-        .and_then(|s| s.strip_suffix(" out of range"))
-    {
-        return lon.parse::<f64>().is_ok();
-    }
-    let Some(subject) = key.strip_suffix(" outside Zarr dataset bounds") else {
-        return false;
-    };
-    if let Some(tile) = subject.strip_prefix("tile ") {
-        let mut parts = tile.split('/');
-        return parts.next().is_some_and(|tms| !tms.is_empty())
-            && parts.next().is_some_and(|z| z.parse::<u8>().is_ok())
-            && parts.next().is_some_and(|x| x.parse::<u32>().is_ok())
-            && parts.next().is_some_and(|y| y.parse::<u32>().is_ok())
-            && parts.next().is_none();
-    }
-    subject == "requested bbox/tile lies"
-        || subject
-            .strip_prefix("point (")
-            .and_then(|s| s.strip_suffix(')'))
-            .and_then(|s| s.split_once(", "))
-            .is_some_and(|(x, y)| x.parse::<f64>().is_ok() && y.parse::<f64>().is_ok())
-}
-
 fn kind_to_py_err(kind: ErrorKind, msg: String, fallback_is_io: bool) -> PyErr {
     match kind {
         ErrorKind::OutOfBounds => OutOfBoundsError::new_err(msg),
@@ -163,6 +135,7 @@ fn tiler_err_ref(err: &TilerError) -> PyErr {
             | CatalogError::InvalidCql2(msg),
         ) => BadRequestError::new_err(msg.clone()),
         TilerError::NotFound(msg)
+        | TilerError::OutOfBounds(msg)
         | TilerError::BadRequest(msg)
         | TilerError::NotImplemented(msg)
         | TilerError::LimitExceeded(msg)
@@ -174,9 +147,6 @@ fn tiler_err_ref(err: &TilerError) -> PyErr {
 
 fn zarr_err_ref(err: &ZarrError) -> PyErr {
     match err {
-        ZarrError::NotFound { key } if is_zarr_bounds_diagnostic(key) => {
-            OutOfBoundsError::new_err(err.to_string())
-        }
         ZarrError::NotAZarrStore { .. } | ZarrError::IrregularGrid { .. } => {
             CogzillaError::new_err(err.to_string())
         }

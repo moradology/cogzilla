@@ -1101,7 +1101,7 @@ pub(crate) async fn sample_single_cog_point<S: CogBlockStore>(
     ortho: &crate::ortho::OrthoOptions,
 ) -> Result<crate::PointResult, TilerError> {
     let outside =
-        || TilerError::NotFound(format!("point ({lon}, {lat}) is outside dataset bounds"));
+        || TilerError::OutOfBounds(format!("point ({lon}, {lat}) is outside dataset bounds"));
     let norm_lon = normalize_geographic_lon(lon).ok_or_else(outside)?;
     let sampled = sample_cog_inner(
         ctx,

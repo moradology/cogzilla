@@ -24,7 +24,7 @@ use crate::zarr::ctx::{ZarrExecCtx, ZarrVarCtx};
 use crate::zarr::grid_plan::build_zarr_tile_plan;
 use crate::zarr::render::{
     ZarrBandSelection, ZarrCoordsTarget, ZarrRenderOpts, ZarrRenderSpec, configure_band_source,
-    encode_zarr_npy, encode_zarr_raw_tif, make_zarr_slab_key, render_zarr_coords_with_ctx,
+    encode_zarr_npy, encode_zarr_raw_tif, make_zarr_slab_key_scalar, render_zarr_coords_with_ctx,
     resolve_zarr_tif_dtype, zarr_scientific_jxl_kind, zarr_wide_f64_dtype,
 };
 #[cfg(feature = "zonal")]
@@ -147,8 +147,8 @@ async fn render_zarr_tile_fast_256_with_ctx<Z: ZarrStore>(
 
     let plan = build_zarr_tile_plan::<256>(tms_id, coord, dst_crs, tile_bounds, geo);
     let Some(plan) = plan else {
-        return Err(ZarrError::NotFound {
-            key: format!(
+        return Err(ZarrError::OutOfBounds {
+            detail: format!(
                 "tile {tms_id}/{}/{}/{} outside Zarr dataset bounds",
                 coord.z, coord.x, coord.y
             ),
@@ -163,12 +163,12 @@ async fn render_zarr_tile_fast_256_with_ctx<Z: ZarrStore>(
     let wy1 = ((r1.max(0) as u32) + 1 + pad_y).min(ifd_h);
 
     let wb = ctx
-        .read_window(
+        .read_window_scalar(
             selection,
             (wx0, wy0, wx1, wy1),
             16,
             caps,
-            opts.nodata,
+            opts.effective_nodata_scalar(),
             opts.unscale,
         )
         .await?;
@@ -184,14 +184,14 @@ async fn render_zarr_tile_fast_256_with_ctx<Z: ZarrStore>(
     .with_origin(plan.origin());
     let lon_wrap_shift = geo.lon_0_360;
     let cache_key = ctx.gpu.and_then(|_| {
-        make_zarr_slab_key(
+        make_zarr_slab_key_scalar(
             ctx.store_url,
             ctx.revision,
             &sel_var.store_prefix,
             selection,
             opts.unscale,
             lon_wrap_shift,
-            opts.nodata,
+            opts.effective_nodata_scalar(),
             &src,
         )
     });
@@ -276,7 +276,7 @@ pub(crate) struct ZarrPointTarget {
     pub py: f64,
     pub coord_crs: Option<u16>,
     pub unscale: bool,
-    pub nodata: Option<f64>,
+    pub nodata: Option<cogzilla_raster::ScalarValue>,
     pub complex_mode: Option<ComplexMode>,
 }
 
@@ -311,13 +311,13 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
                 detail: e.to_string(),
             })?;
         let (lon, lat) = src_crs.to_lonlat_deg(px, py);
-        let norm = normalize_geographic_lon(lon).ok_or_else(|| ZarrError::NotFound {
-            key: format!("longitude {px} out of range"),
+        let norm = normalize_geographic_lon(lon).ok_or_else(|| ZarrError::OutOfBounds {
+            detail: format!("longitude {px} out of range"),
         })?;
         (norm, lat)
     } else {
-        let lon = normalize_geographic_lon(px).ok_or_else(|| ZarrError::NotFound {
-            key: format!("longitude {px} out of range"),
+        let lon = normalize_geographic_lon(px).ok_or_else(|| ZarrError::OutOfBounds {
+            detail: format!("longitude {px} out of range"),
         })?;
         (lon, py)
     };
@@ -325,16 +325,16 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
     let proj =
         ZarrPointProjection::new(sel_var.meta, sel_var.dims.x_axis, sel_var.dims.y_axis, geo)?;
     let Some((col_f, row_f)) = proj.project_lonlat(lon, lat) else {
-        return Err(ZarrError::NotFound {
-            key: format!("point ({px}, {py}) outside Zarr dataset bounds"),
+        return Err(ZarrError::OutOfBounds {
+            detail: format!("point ({px}, {py}) outside Zarr dataset bounds"),
         });
     };
     let (Some(col), Some(row)) = (
         crate::point_batch::nearest_point_cell(col_f, proj.ifd_w),
         crate::point_batch::nearest_point_cell(row_f, proj.ifd_h),
     ) else {
-        return Err(ZarrError::NotFound {
-            key: format!("point ({px}, {py}) outside Zarr dataset bounds"),
+        return Err(ZarrError::OutOfBounds {
+            detail: format!("point ({px}, {py}) outside Zarr dataset bounds"),
         });
     };
     let (col, row) = (col as i32, row as i32);
@@ -352,7 +352,7 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
             && let ZarrBandSelection::Single(pinned) = selection
         {
             let n = ctx
-                .read_integer_point(pinned, col, row, caps, nodata)
+                .read_integer_point_scalar(pinned, col, row, caps, nodata)
                 .await?;
             values.push(n.as_ref().and_then(serde_json::Number::as_f64));
             exact_values.push(n);
@@ -360,7 +360,7 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
             continue;
         }
         let wb = ctx
-            .read_window(
+            .read_window_scalar(
                 selection,
                 (col as u32, row as u32, (col as u32) + 1, (row as u32) + 1),
                 1,
@@ -371,7 +371,14 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
             )
             .await?;
         let refs = wb.block_refs();
-        let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, unscale, nodata, selection);
+        let src = configure_band_source(
+            &wb,
+            &refs,
+            sel_var.meta.dtype,
+            unscale,
+            nodata.map(cogzilla_raster::ScalarValue::as_f64),
+            selection,
+        );
 
         let val = if sel_var.meta.dtype.is_complex() && !selection.is_temporal() {
             let cm = complex_mode.unwrap_or(ComplexMode::Amplitude);
@@ -443,7 +450,8 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
 }
 
 /// Compute output preview dimensions from native `(ifd_w, ifd_h)`, optional explicit `dims`,
-/// and optional `max_size` (defaulting to 1024; `0` means full native capped at 2048).
+/// and optional `max_size` (defaulting to 1024; `0` means full native capped at 2048 while
+/// preserving aspect ratio via [`crate::plan::dims::max_size_dims`]).
 pub fn compute_preview_dims(
     ifd_w: u32,
     ifd_h: u32,
@@ -453,12 +461,12 @@ pub fn compute_preview_dims(
     match dims {
         Some((w, h)) => (w, h),
         None => {
-            let max_s = max_size.unwrap_or(1024);
-            if max_s == 0 || (ifd_w <= max_s && ifd_h <= max_s) {
-                (ifd_w.min(2048), ifd_h.min(2048))
-            } else {
-                crate::plan::dims::max_size_dims(ifd_w, ifd_h, max_s.min(4096))
-            }
+            let cap = match max_size {
+                Some(0) => 2048,
+                Some(m) => m.min(4096),
+                None => 1024,
+            };
+            crate::plan::dims::max_size_dims(ifd_w, ifd_h, cap)
         }
     }
 }

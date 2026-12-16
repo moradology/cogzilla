@@ -508,6 +508,7 @@ pub(super) fn error_to_full_http_response(err: &TilerError) -> Response<Full<Byt
             resp
         }
         TilerError::NotFound(msg)
+        | TilerError::OutOfBounds(msg)
         | TilerError::NotImplemented(msg)
         | TilerError::Upstream(msg)
         | TilerError::BadRequest(msg)

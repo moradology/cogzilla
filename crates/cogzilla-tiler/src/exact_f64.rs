@@ -18,6 +18,31 @@ use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
 use crate::error::TilerError;
 
+/// Canonical entry predicate deciding whether a render request should use the exact `f64`
+/// sampling path and returning the 1-based band indices to sample (#3318).
+pub(crate) fn select_exact_f64_bands<'a>(
+    style: &'a crate::plan::RenderStyle,
+    expr: Option<&'a crate::ExprProgram>,
+    format: crate::OutputFormat,
+    resample: ResampleMode,
+    unscale: bool,
+    allow_unscaled_raw_f64: bool,
+) -> Option<&'a [u16]> {
+    if !matches!(
+        format,
+        crate::OutputFormat::RawF64 | crate::OutputFormat::NpyF64
+    ) || (unscale
+        && !(allow_unscaled_raw_f64 && format == crate::OutputFormat::RawF64)
+        && expr.is_none())
+        || !crate::output::select::supports_exact_f64_resample(resample)
+    {
+        return None;
+    }
+    style
+        .direct_band_indices()
+        .or_else(|| expr.map(|p| p.used_bands.as_slice()))
+}
+
 /// Borrowed parameter bundle for [`render_exact_f64_array_with_ortho`].
 #[derive(Debug, Clone, Copy)]
 pub struct ExactF64RenderRequest<'a> {
@@ -473,7 +498,11 @@ pub(crate) async fn sample_exact_stack<S: CogBlockStore>(
         };
         match sample_exact_into(engine, cog, &sub, &mut stack, plane, None).await {
             // The stack starts with NaN/None planes. Leave missed slots untouched.
-            Err(TilerError::NotFound(_)) if hits > 0 || plane + 1 < slots.len() => continue,
+            Err(TilerError::NotFound(_) | TilerError::OutOfBounds(_))
+                if hits > 0 || plane + 1 < slots.len() =>
+            {
+                continue;
+            }
             result => result?,
         }
         hits += 1;
@@ -542,37 +571,34 @@ async fn sample_exact_into<S: CogBlockStore>(
             h,
             rpc_ctx.as_ref(),
         )?;
-    let target_res = (target_rx.is_finite()
-        && target_ry.is_finite()
-        && target_rx > 0.0
-        && target_ry > 0.0)
-        .then_some((target_rx, target_ry));
+    let target_res =
+        (target_rx.is_finite() && target_ry.is_finite() && target_rx > 0.0 && target_ry > 0.0)
+            .then_some((target_rx, target_ry));
     let ifd = &cog.index.ifds[ifd_idx];
-    let direct_grid = native_preview
-        || (resample.is_footprint()
-            && dst_crs == &crs
-            && rpc_ctx.is_none()
-            && req.poly_mask.is_none()
-            && crate::geo::full_grid_bbox(ifd, bbox));
-    // Source-pixel footprint of one output pixel, for widened kernels and footprint modes.
-    let footprint = (!direct_grid && rpc_ctx.is_none() && resample.is_footprint())
-        .then(|| crate::geo::PixelFootprint::for_rotated_ifd(ifd, &crs, dst_crs, bbox, dlx, dly))
-        .flatten();
+    let crate::bbox::geom::FootprintGridParams {
+        direct_grid,
+        footprint,
+        scale_x_f64,
+        scale_y_f64,
+    } = crate::bbox::geom::resolve_footprint_grid_params(
+        cog,
+        ifd,
+        &crs,
+        dst_crs,
+        bbox,
+        None,
+        dlx,
+        dly,
+        w,
+        h,
+        native_preview,
+        resample,
+        req.poly_mask.is_some(),
+        rpc_ctx.as_ref(),
+        target_rx,
+        target_ry,
+    );
     let oblique = footprint.filter(|p| p.oblique());
-    let (scale_x_f64, scale_y_f64) = if direct_grid {
-        (ifd.width as f64 / w as f64, ifd.height as f64 / h as f64)
-    } else if let Some(fp) = footprint {
-        fp.extent()
-    } else if let Some((rx, ry)) = target_res {
-        let ifd_rx = ifd.pixel_to_crs.a.hypot(ifd.pixel_to_crs.d);
-        let ifd_ry = ifd.pixel_to_crs.b.hypot(ifd.pixel_to_crs.e);
-        (
-            if ifd_rx > 0.0 { rx / ifd_rx } else { 1.0 },
-            if ifd_ry > 0.0 { ry / ifd_ry } else { 1.0 },
-        )
-    } else {
-        (1.0, 1.0)
-    };
     let (scale_x, scale_y) = (scale_x_f64 as f32, scale_y_f64 as f32);
     let widen_kernel = cogzilla_kernel::kernel_widens(resample, scale_x, scale_y);
     let is_footprint_mode = resample.is_footprint();
@@ -621,24 +647,15 @@ async fn sample_exact_into<S: CogBlockStore>(
         let full = cog.index.full_res();
         let rpc_scale_x = (full.width as f64) / (ifd.width.max(1) as f64);
         let rpc_scale_y = (full.height as f64) / (ifd.height.max(1) as f64);
-        let dem = if rpc_ctx.is_some()
-            && let Some(ref dem_url) = ortho.dem_url
-        {
-            let wgs_b = crate::ortho::wgs84_bounds_for_dst_bbox(dst_crs, bbox);
-            let tres = target_res.unwrap_or((1e-5, 1e-5));
-            Some(
-                crate::ortho::prefetch_dem_for_wgs84_bounds(
-                    engine,
-                    dem_url,
-                    wgs_b,
-                    tres,
-                    ortho.rpc_height_offset,
-                )
-                .await?,
-            )
-        } else {
-            None
-        };
+        let dem = crate::bbox::geom::prefetch_rpc_dem_for_bbox(
+            engine,
+            dst_crs,
+            bbox,
+            rpc_ctx.as_ref(),
+            ortho,
+            target_res.unwrap_or((1e-5, 1e-5)),
+        )
+        .await?;
         let lon_domain = crs.lon_domain(&ifd.pixel_to_crs, ifd.width);
         let uv_ctx = crate::geo::DstToIfdUvContext {
             dst_crs,
@@ -729,26 +746,14 @@ async fn sample_exact_into<S: CogBlockStore>(
 
     let pixels = w * h;
     if !direct_grid && !allow_empty && (!min_u.is_finite() || !min_v.is_finite()) {
-        let full = cog.index.full_res();
-        let outside = if let Some(ref resolved) = rpc_ctx {
-            ortho.dem_url.is_none()
-                && !crate::ortho::wgs84_boxes_intersect(
-                    resolved
-                        .model
-                        .wgs84_bounds(full.width, full.height, resolved.base_height)
-                        .to_unwrapped_bounds()
-                        .to_array(),
-                    crate::ortho::wgs84_bounds_for_dst_bbox(dst_crs, bbox),
-                )
-        } else {
-            !crate::geo::tile_box_intersects_cog(&crs, full, dst_crs, bbox)
-        };
-        if outside {
-            return Err(TilerError::NotFound(format!(
-                "bbox [{}, {}, {}, {}] is outside dataset bounds",
-                bbox[0], bbox[1], bbox[2], bbox[3]
-            )));
-        }
+        crate::bbox::geom::check_bbox_intersects_cog(
+            cog,
+            &crs,
+            dst_crs,
+            bbox,
+            rpc_ctx.as_ref(),
+            ortho.dem_url.is_some(),
+        )?;
     }
     if !min_u.is_finite() || !min_v.is_finite() {
         return Ok(());

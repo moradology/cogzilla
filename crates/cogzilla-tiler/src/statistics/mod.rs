@@ -50,7 +50,7 @@ pub(crate) async fn expression_grid_mask<
     }
     let raw = match render(RenderStyle::MultiBand { bands_1based }).await {
         Ok(raw) => raw,
-        Err(TilerError::NotFound(_)) => return Ok(Some(vec![false; pixels])),
+        Err(e) if e.is_outside_coverage() => return Ok(Some(vec![false; pixels])),
         Err(e) => return Err(e),
     };
     if raw.len() / 4 / pixels < count {
@@ -435,7 +435,7 @@ async fn compute_on_grid<S: CogBlockStore>(
                 };
                 let raw = match render_expr(&bands).await {
                     Ok(b) => b,
-                    Err(TilerError::NotFound(_)) => Bytes::new(),
+                    Err(e) if e.is_outside_coverage() => Bytes::new(),
                     Err(e) => return Err(e),
                 };
                 let mut pixels = crate::bbox::mixed_grid::le_bytes_to_f32_vec(&raw, n_px);
@@ -480,7 +480,7 @@ async fn compute_on_grid<S: CogBlockStore>(
                 .await
                 {
                     Ok(b) => b,
-                    Err(TilerError::NotFound(_)) => Bytes::new(),
+                    Err(e) if e.is_outside_coverage() => Bytes::new(),
                     Err(e) => return Err(e),
                 };
                 for (ci, &b1) in chunk.iter().enumerate() {
@@ -510,24 +510,20 @@ async fn compute_on_grid<S: CogBlockStore>(
             &grid_opts,
         )?);
     }
-    // Unmasked full-image statistics use the same overview selection as preview.
+    // Unmasked full-image statistics use the same overview selection and sizing as preview.
     let full = cog.index.full_res();
-    // rio-tiler rounds a derived side up (`math.ceil`), from the `height / width` ratio.
-    let ratio = f64::from(full.height.max(1)) / f64::from(full.width.max(1));
     let (out_w, out_h) = match (opts.width, opts.height) {
-        (Some(w), Some(h)) => (w.clamp(1, 4096) as usize, h.clamp(1, 4096) as usize),
-        (Some(w), None) => {
-            let w = w.clamp(1, 4096);
-            let h = (f64::from(w) * ratio).ceil().clamp(1.0, 4096.0);
-            (w as usize, h as usize)
-        }
-        (None, Some(h)) => {
-            let h = h.clamp(1, 4096);
-            let w = (f64::from(h) / ratio).ceil().clamp(1.0, 4096.0);
-            (w as usize, h as usize)
-        }
         (None, None) => {
             let (w, h) = crate::plan::dims::max_size_dims(full.width, full.height, max_size);
+            (w as usize, h as usize)
+        }
+        (w_opt, h_opt) => {
+            let (w, h) = crate::plan::dims::resolve_query_dims_f64(
+                f64::from(full.width.max(1)),
+                f64::from(full.height.max(1)),
+                w_opt,
+                h_opt,
+            );
             (w as usize, h as usize)
         }
     };

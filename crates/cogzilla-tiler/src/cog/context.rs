@@ -200,14 +200,15 @@ impl<S: CogBlockStore> TilerContext<S> {
     ) -> Result<(Bytes, crate::dispatch::ExecutionReceipt), TilerError> {
         use crate::dispatch::{ExecutionReceipt, GpuDecision};
         let expr = req.style.pointwise_expression();
-        if matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64)
-            && (!req.unscale || expr.is_some())
-            && crate::output::select::supports_exact_f64_resample(req.resample)
-            && cog.index.full_res().sample_type.needs_f64()
-            && let Some(b1) = req
-                .style
-                .direct_band_indices()
-                .or_else(|| expr.map(|p| p.used_bands.as_slice()))
+        if cog.index.full_res().sample_type.needs_f64()
+            && let Some(b1) = crate::exact_f64::select_exact_f64_bands(
+                req.style,
+                expr,
+                req.format,
+                req.resample,
+                req.unscale,
+                false,
+            )
         {
             let kind = cog.index.full_res().sample_type;
             let [minx, miny, maxx, maxy] = cogzilla_proj::tile_bounds_3857(req.tile).to_array();
@@ -524,9 +525,9 @@ impl<S: CogBlockStore> TilerContext<S> {
                             &refs,
                         );
                         if req.unscale
-                            && !req.style.can_fold_unscale(req.format, |b1| {
-                                band_scale_offset(cog, b1)
-                            })
+                            && !req
+                                .style
+                                .can_fold_unscale(req.format, |b1| band_scale_offset(cog, b1))
                         {
                             let (scale, offset) = band_scale_offset(cog, band);
                             src = src.with_scale_offset_f64(scale, offset);

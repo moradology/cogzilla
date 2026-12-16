@@ -97,10 +97,8 @@ async fn cross_route_source_family_matrix_3308() {
     let stac = make_stac_item(&cog.url(), bbox);
     let mosaic = make_mosaicjson(&[cog.url()], bbox);
 
-    let zarr_dir = std::env::temp_dir().join(format!(
-        "cogzilla_conformance_zarr_{}",
-        std::process::id()
-    ));
+    let zarr_dir =
+        std::env::temp_dir().join(format!("cogzilla_conformance_zarr_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&zarr_dir);
     std::fs::create_dir_all(&zarr_dir).expect("create zarr temp dir");
     let zarr_vals: [f32; 16] = std::array::from_fn(|i| 10.0 + i as f32);
@@ -113,7 +111,11 @@ async fn cross_route_source_family_matrix_3308() {
 
     let cases: &[(SourceFamily, &str, String)] = &[
         // Info across all 4 source families
-        (SourceFamily::Cog, "info", format!("/cog/info?url={cog_enc}")),
+        (
+            SourceFamily::Cog,
+            "info",
+            format!("/cog/info?url={cog_enc}"),
+        ),
         (
             SourceFamily::Stac,
             "info",
@@ -328,9 +330,7 @@ async fn zarr_bbox_algorithms_emit_uint8_and_support_cast_and_reductions_3297() 
 
     // #3297: floor/ceil/cast emit uint8 |u1 with NumPy wrapping (843.04 -> floor=75, ceil=76, cast=75).
     for (alg, expected) in [("floor", 75u8), ("ceil", 76u8), ("cast", 75u8)] {
-        let uri = format!(
-            "/zarr/bbox/0,0,4,4/4x4.npy?url={enc_url}&variable=band&algorithm={alg}"
-        );
+        let uri = format!("/zarr/bbox/0,0,4,4/4x4.npy?url={enc_url}&variable=band&algorithm={alg}");
         let (status, _, body) = send_req(&engine, Method::GET, &uri, &[], Bytes::new()).await;
         assert_eq!(
             status,
@@ -341,16 +341,20 @@ async fn zarr_bbox_algorithms_emit_uint8_and_support_cast_and_reductions_3297() 
         assert_eq!(&body[..6], b"\x93NUMPY");
         let hdr_len = u16::from_le_bytes([body[8], body[9]]) as usize;
         let hdr = std::str::from_utf8(&body[10..10 + hdr_len]).expect("utf8 npy header");
-        assert!(hdr.contains("|u1"), "algorithm={alg} must emit uint8: {hdr}");
+        assert!(
+            hdr.contains("|u1"),
+            "algorithm={alg} must emit uint8: {hdr}"
+        );
         let payload = &body[10 + hdr_len..];
-        assert_eq!(payload[0], expected, "algorithm={alg} wrapped value mismatch");
+        assert_eq!(
+            payload[0], expected,
+            "algorithm={alg} wrapped value mismatch"
+        );
     }
 
     // #3297: min/max/mean/sum are accepted on single-band Zarr (200 OK).
     for alg in ["min", "max", "mean", "sum"] {
-        let uri = format!(
-            "/zarr/bbox/0,0,4,4/4x4.npy?url={enc_url}&variable=band&algorithm={alg}"
-        );
+        let uri = format!("/zarr/bbox/0,0,4,4/4x4.npy?url={enc_url}&variable=band&algorithm={alg}");
         let (status, _, body) = send_req(&engine, Method::GET, &uri, &[], Bytes::new()).await;
         assert_eq!(
             status,

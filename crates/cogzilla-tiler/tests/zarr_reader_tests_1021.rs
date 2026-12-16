@@ -442,14 +442,14 @@ async fn zarr_point_in_bounds_nodata_and_out_of_bounds_and_statistics_nodata() {
         .expect("nodata point");
     assert_eq!(nodata_pt.values, vec![None]);
 
-    // Out-of-bounds point -> NotFound
+    // Out-of-bounds point -> OutOfBounds
     let oob_res = reader.point(50.0, -20.0, &PointOpts::default()).await;
     assert!(
         matches!(
             oob_res,
-            Err(TilerError::NotFound(_) | TilerError::Zarr(ZarrError::NotFound { .. }))
+            Err(TilerError::OutOfBounds(_) | TilerError::Zarr(ZarrError::OutOfBounds { .. }))
         ),
-        "expected NotFound for OOB point, got {oob_res:?}"
+        "expected OutOfBounds for OOB point, got {oob_res:?}"
     );
 
     // Statistics exclude the 2 NaN pixels (14 valid out of 16)

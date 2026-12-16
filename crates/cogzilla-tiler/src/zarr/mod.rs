@@ -11,6 +11,7 @@ mod reader;
 mod reader_cube;
 mod render_encode;
 mod selection;
+pub(crate) use self::selection::effective_zarr_nodata_scalar;
 pub mod store_adapter;
 mod store_open;
 

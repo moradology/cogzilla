@@ -413,6 +413,44 @@ pub async fn resolve_catalog_from_register_spec<S: CogBlockStore>(
     Ok(catalog)
 }
 
+/// Read and parse a non-GeoParquet catalog JSON (or gzipped JSON) from `store`, enforcing
+/// `MAX_CATALOG_BODY_BYTES` and remote-to-local child-URI blocking (`load_catalog_json_str_for_uri`).
+#[cfg(feature = "parquet")]
+async fn load_json_catalog_from_store<S: ByteStore>(
+    store: &S,
+    uri: &str,
+) -> Result<Arc<dyn SceneCatalog>, TilerError> {
+    let bytes = store.get_bytes_capped(uri, MAX_CATALOG_BODY_BYTES).await?;
+    let decoded_buf: Vec<u8>;
+    let json_bytes: &[u8] = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        decoded_buf = cogzilla_codec::decompress_gzip_limited(&bytes, MAX_CATALOG_BODY_BYTES)
+            .map_err(|e| TilerError::BadRequest(format!("invalid gzipped catalog: {e}")))?;
+        &decoded_buf
+    } else {
+        &bytes
+    };
+    load_catalog_json_str_for_uri(&String::from_utf8_lossy(json_bytes), uri)
+        .map_err(TilerError::from)
+}
+
+/// Resolve a `SceneCatalog` directly from a URI without a GeoParquet cache (GeoParquet, plain
+/// JSON, or gzipped JSON), enforcing URL allowlist and remote-to-local child-URI blocking.
+#[cfg(feature = "parquet")]
+pub async fn open_catalog_from_uri_uncached<S: ByteStore + 'static>(
+    store: &Arc<S>,
+    uri: &str,
+    geoparquet_opts: GeoparquetOptions,
+) -> Result<Arc<dyn SceneCatalog>, TilerError> {
+    cogzilla_io::check_uri_allowed(uri)?;
+    if is_geoparquet_catalog_uri(uri) {
+        let cat = GeoparquetCatalog::open(Arc::clone(store), uri, geoparquet_opts)
+            .await
+            .map_err(TilerError::from)?;
+        return Ok(cat as Arc<dyn SceneCatalog>);
+    }
+    load_json_catalog_from_store(store.as_ref(), uri).await
+}
+
 /// Resolve a `SceneCatalog` directly from a URI (GeoParquet, plain JSON, or gzipped JSON).
 #[cfg(feature = "parquet")]
 pub async fn resolve_catalog_from_uri<S: ByteStore>(
@@ -426,17 +464,7 @@ pub async fn resolve_catalog_from_uri<S: ByteStore>(
         let cat = resolve_geoparquet_catalog_cached(cache, store, uri, geoparquet_opts).await?;
         return Ok(cat as Arc<dyn SceneCatalog>);
     }
-    let bytes = store.get_bytes_capped(uri, MAX_CATALOG_BODY_BYTES).await?;
-    let decoded_buf: Vec<u8>;
-    let json_bytes: &[u8] = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        decoded_buf = cogzilla_codec::decompress_gzip_limited(&bytes, MAX_CATALOG_BODY_BYTES)
-            .map_err(|e| TilerError::BadRequest(format!("invalid gzipped catalog: {e}")))?;
-        &decoded_buf
-    } else {
-        &bytes
-    };
-    load_catalog_json_str_for_uri(&String::from_utf8_lossy(json_bytes), uri)
-        .map_err(TilerError::from)
+    load_json_catalog_from_store(store.as_ref(), uri).await
 }
 
 /// Parameters for [`query_mosaic_point_native`].
@@ -515,7 +543,7 @@ pub async fn query_mosaic_point_native<S: CogBlockStore>(
             match query_cog_point_json(ctx, &cogs[0], lon, lat, unscale, None, &default_ortho).await
             {
                 Ok(p) => p,
-                Err(TilerError::NotFound(_)) => continue,
+                Err(TilerError::NotFound(_) | TilerError::OutOfBounds(_)) => continue,
                 Err(e) => return Err(e),
             }
         } else {
@@ -540,7 +568,7 @@ pub async fn query_mosaic_point_native<S: CogBlockStore>(
                             .unwrap_or_else(|| format!("b{}", bi + 1));
                         combined_descs.push(Value::String(desc));
                     }
-                    Err(TilerError::NotFound(_)) => continue 'scene,
+                    Err(e) if e.is_outside_coverage() => continue 'scene,
                     Err(e) => return Err(e),
                 }
             }
@@ -678,6 +706,10 @@ pub fn resolve_mosaic_bbox_grid(
     });
     let out_bbox = if coord_crs_epsg == Some(dst_epsg) {
         bbox
+    } else if let Some(src_epsg) = coord_crs_epsg
+        && let Ok(src_crs) = cogzilla_proj::CrsModel::from_epsg(u32::from(src_epsg))
+    {
+        crate::geo::map_projected_bounds_or_wgs84(bbox, &src_crs, wgs_bbox, &dst_crs)?
     } else {
         crate::stac::server_helpers::reproject_wgs84_bounds(wgs_bbox, &dst_crs)?
     };

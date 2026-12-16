@@ -31,6 +31,8 @@ pub enum TilerError {
     RequestTimeout(String),
     #[error("dataset not found: {0}")]
     NotFound(String),
+    #[error("{0}")]
+    OutOfBounds(String),
     #[error("not implemented: {0}")]
     NotImplemented(String),
     #[error("upstream error: {0}")]
@@ -145,6 +147,7 @@ impl TilerError {
             Self::LimitExceeded(_) => ErrorKind::LimitExceeded,
             Self::RequestTimeout(_) => ErrorKind::Timeout,
             Self::NotFound(_) => ErrorKind::NotFound,
+            Self::OutOfBounds(_) => ErrorKind::OutOfBounds,
             Self::NotImplemented(_) => ErrorKind::Unsupported,
             Self::Upstream(_) => ErrorKind::Upstream,
             Self::Empty => ErrorKind::OutOfBounds,
@@ -154,6 +157,16 @@ impl TilerError {
                     ErrorKind::LimitExceeded
                 }
             },
+        }
+    }
+
+    /// True when this error indicates a missing/outside-coverage dataset, tile, or point
+    /// ([`Self::NotFound`] or [`Self::OutOfBounds`]), including through [`Self::Shared`].
+    pub fn is_outside_coverage(&self) -> bool {
+        match self {
+            Self::Shared(inner) => inner.is_outside_coverage(),
+            Self::NotFound(_) | Self::OutOfBounds(_) => true,
+            _ => false,
         }
     }
 

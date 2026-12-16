@@ -785,12 +785,7 @@ impl<S: ByteStore> ZarrReader<S> {
                     spec,
                 )
                 .await
-                .map_err(|e| match e {
-                    ZarrError::NotFound { key } if key.contains("outside Zarr dataset bounds") => {
-                        TilerError::Zarr(ZarrError::OutOfBounds { detail: key })
-                    }
-                    other => TilerError::Zarr(other),
-                })?;
+                .map_err(TilerError::Zarr)?;
             return Ok(EncodedOutput {
                 bytes,
                 content_type: raster_content_type(OutputFormat::RawF32),
@@ -1114,6 +1109,32 @@ impl<S: ByteStore> ZarrReader<S> {
         coord_crs: Option<u16>,
         unscale: bool,
         nodata: Option<f64>,
+        complex_mode: Option<ComplexMode>,
+        bands: &[(String, ZarrBandSelection)],
+        expression: Option<&str>,
+    ) -> Result<PointResult, ZarrError> {
+        self.point_zarr_bands_scalar(
+            px,
+            py,
+            coord_crs,
+            unscale,
+            nodata.map(cogzilla_raster::ScalarValue::F64),
+            complex_mode,
+            bands,
+            expression,
+        )
+        .await
+    }
+
+    /// Point query variant preserving exact 64-bit integer nodata overrides above `2^53` (#3321).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn point_zarr_bands_scalar(
+        &self,
+        px: f64,
+        py: f64,
+        coord_crs: Option<u16>,
+        unscale: bool,
+        nodata: Option<cogzilla_raster::ScalarValue>,
         complex_mode: Option<ComplexMode>,
         bands: &[(String, ZarrBandSelection)],
         expression: Option<&str>,

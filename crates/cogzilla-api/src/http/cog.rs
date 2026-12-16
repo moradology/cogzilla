@@ -8,8 +8,8 @@ use crate::http::array_resolve::{
     ArrayAsked, array_asked, cog_array_in_its_type, cog_tile_in_its_type, geotiff_stage_options,
 };
 use crate::http::band_request::{
-    BboxDimsQuery, apply_unscale_cogs, aspect_preserving_dims, build_render_style,
-    resolve_bbox_query_dims_with_ortho, resolve_resample,
+    BboxDimsQuery, apply_unscale_cogs, build_render_style, resolve_bbox_query_dims_with_ortho,
+    resolve_resample,
 };
 use crate::http::format::{
     FormatRequest, FormatSource, GEOTIFF_CONTENT_TYPE, data_band_count, target_grid_cog,
@@ -17,8 +17,7 @@ use crate::http::format::{
 };
 use crate::http::geo::{
     bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat,
-    dataset_native_crs_and_bounds_with_ortho,
-    tile_intersects_cog_with_ortho,
+    dataset_native_crs_and_bounds_with_ortho, tile_intersects_cog_with_ortho,
 };
 use crate::http::ogc::{
     FinalizeOutputSpec, OutputStyleSpec, PreparedRenderStyle, PreparedStyleSpec, TileRequestParams,
@@ -31,8 +30,8 @@ use crate::http::ogc::{
 use crate::http::parsing::{
     ParsedTilePath, apply_info_bounds_crs_with_native, apply_tilejson_overrides, parse_bbox4,
     parse_point_coord, parse_pq_ext_format, parse_tile_path, parse_wxh_ext, percent_decode,
-    project_bounds_to_crs, query_key, resolve_input_bbox, resolve_query_dims,
-    resolve_query_dims_f64, resolve_zoom_range,
+    project_bounds_to_crs, query_key, resolve_input_bbox, resolve_query_dims_f64,
+    resolve_zoom_range,
 };
 use crate::http::query::ParsedQuery;
 use crate::http::query::parse_bool_encoded as parse_bool_param;
@@ -1432,12 +1431,8 @@ async fn handle_cog_preview(
     {
         let native = cog_native_crs_and_bounds_opt(engine, grid_cog, &r.ortho)?;
         let native_ref = native.as_ref().map(|(c, e, b)| (c, *e, *b));
-        let dst_bbox = crate::api::parsing::project_bounds_to_crs(
-            bbox,
-            native_ref,
-            dst_crs,
-            dst_epsg,
-        )?;
+        let dst_bbox =
+            crate::api::parsing::project_bounds_to_crs(bbox, native_ref, dst_crs, dst_epsg)?;
         let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
             resolve_bbox_query_dims_with_ortho(
                 engine,
@@ -1932,8 +1927,12 @@ where
                             &ortho_i,
                         )
                     } else {
-                        let (w, h) = aspect_preserving_dims(bbox, pq_i.image_max_size());
-                        resolve_query_dims(w, h, pq_i.width, pq_i.height)
+                        cogzilla_tiler::plan::dims::bbox_aspect_dims(
+                            bbox,
+                            pq_i.image_max_size(),
+                            pq_i.width,
+                            pq_i.height,
+                        )
                     };
                     let bands = build_dem_bands(&pq_i, &cogs_i)?;
                     let stat = render_bbox_stats_in_crs(

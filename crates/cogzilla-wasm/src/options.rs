@@ -124,22 +124,11 @@ where
         where
             E: serde::de::Error,
         {
-            let trimmed = v.trim();
-            if trimmed.eq_ignore_ascii_case("nan") {
-                Ok(Some(f64::NAN))
-            } else if trimmed.eq_ignore_ascii_case("inf") || trimmed.eq_ignore_ascii_case("+inf") {
-                Ok(Some(f64::INFINITY))
-            } else if trimmed.eq_ignore_ascii_case("-inf") {
-                Ok(Some(f64::NEG_INFINITY))
-            } else if let Ok(nd) = trimmed.parse::<f64>()
-                && nd.is_finite()
-            {
-                Ok(Some(nd))
-            } else {
-                Err(E::custom(format!(
+            cogzilla_tiler::parse_nodata_value(v).map(Some).map_err(|_| {
+                E::custom(format!(
                     "invalid nodata string {v:?}; expected a finite number or \"nan\", \"inf\", \"+inf\", \"-inf\""
-                )))
-            }
+                ))
+            })
         }
     }
 

@@ -297,14 +297,18 @@ pub fn reproject_zarr_wgs84_bounds(wgs84: [f64; 4], dst: &CrsModel) -> Result<[f
     })
 }
 
-/// Reproject a bounding box from `src_crs` to `dst_crs` via WGS84.
+/// Reproject a bounding box from `src_crs` to `dst_crs` directly when both are projected,
+/// delegating to [`crate::geo::map_output_bbox`].
 pub fn reproject_bbox_between_crs(
     bbox: [f64; 4],
     src_crs: &CrsModel,
     dst_crs: &CrsModel,
 ) -> Result<[f64; 4], ZarrError> {
-    let wgs_bbox = zarr_bbox_to_wgs84(bbox, src_crs)?;
-    reproject_zarr_wgs84_bounds(wgs_bbox, dst_crs)
+    crate::geo::map_output_bbox(bbox, Some(src_crs), dst_crs).map_err(|e| {
+        ZarrError::InvalidSelection {
+            detail: e.to_string(),
+        }
+    })
 }
 
 /// Parse `/zarr/bbox/{minx,miny,maxx,maxy}` and resolve `(dst_crs, dst_epsg, dst_bounds)`.
@@ -593,22 +597,9 @@ pub async fn resolve_zarr_profile_target<'a, Z: ZarrStore>(
     base
 }
 
-/// Attach computed statistics JSON to a single GeoJSON `Feature` or wrap a bare Geometry.
-pub fn wrap_feature_statistics(mut geojson: Value, stats: Value) -> Value {
-    if geojson.get("type").and_then(Value::as_str) == Some("Feature") {
-        if !geojson.get("properties").is_some_and(Value::is_object) {
-            geojson["properties"] = json!({});
-        }
-        geojson["properties"]["statistics"] = stats;
-        geojson
-    } else {
-        json!({
-            "type": "Feature",
-            "geometry": geojson,
-            "properties": { "statistics": stats },
-        })
-    }
-}
+/// Attach computed statistics JSON to a single GeoJSON `Feature` or wrap a bare Geometry,
+/// delegating to [`crate::geo::attach_feature_statistics`].
+pub use crate::geo::attach_feature_statistics as wrap_feature_statistics;
 
 /// Format [`ZarrCacheStats`] as JSON for `GET /stats`.
 pub fn format_zarr_stats_json(st: &ZarrCacheStats) -> Value {

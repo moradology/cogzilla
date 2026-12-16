@@ -1051,7 +1051,7 @@ mod async_tests {
             .point(0.5, 1.0, &PointOpts::default())
             .await
             .unwrap_err();
-        assert!(matches!(pt_oob, TilerError::NotFound(_)));
+        assert!(matches!(pt_oob, TilerError::OutOfBounds(_)));
 
         let stats = diff_reader
             .statistics(&DatasetStatsOpts::default())

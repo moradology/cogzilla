@@ -268,7 +268,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 // Out of bounds is held back, so a sibling's failed open (an error) wins over it.
                 match reader.read(geobox, &opts).await {
                     Ok(buf) => Ok::<_, TilerError>(Ok((buf, st, source_nodata))),
-                    Err(e @ TilerError::NotFound(_)) => Ok(Err(e)),
+                    Err(e @ (TilerError::NotFound(_) | TilerError::OutOfBounds(_))) => Ok(Err(e)),
                     Err(e) => Err(e),
                 }
             }

@@ -24,7 +24,7 @@ use crate::plan::RenderStyle;
 use crate::stac::item::{
     EpochFootprintMode, inspect_temporal_window_expr, rewrite_temporal_window_expr,
 };
-use crate::stac::server_helpers::{aspect_preserving_dims, expression_parts, resolve_query_dims};
+use crate::stac::server_helpers::expression_parts;
 
 pub use crate::plan::TemporalWindow;
 
@@ -934,8 +934,7 @@ async fn composite_temporal_for_bbox<S: CogBlockStore>(
             &OrthoOptions::default(),
         )
     } else {
-        let (def_w, def_h) = aspect_preserving_dims(bbox, max_size);
-        resolve_query_dims(def_w, def_h, width, height)
+        crate::plan::dims::bbox_aspect_dims(bbox, max_size, width, height)
     };
     let comp = composite_temporal_windows_raster(
         ctx,
