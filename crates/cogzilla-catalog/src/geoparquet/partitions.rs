@@ -176,6 +176,11 @@ pub(super) async fn open_parquet_partition_inner<S: ByteStore>(
         .leaf_by_path(&[geom_col_name.as_str()])
         .filter(|l| l.physical_type() == PhysicalType::ByteArray)
         .map(|l| l.leaf_index());
+    if bbox_cols.is_none() && geometry_leaf.is_none() {
+        return Err(CatalogError::BadRequest(format!(
+            "GeoParquet catalog {uri:?} has no bbox covering columns or WKB geometry column"
+        )));
+    }
     let top_or_prop = |name: &str| {
         meta.leaf_by_path(&[name])
             .or_else(|| meta.leaf_by_path(&["properties", name]))
