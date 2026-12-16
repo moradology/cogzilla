@@ -360,7 +360,7 @@ impl IfdMeta {
 
     /// Resolve nodata and masking for a tile in TIFF storage order. A direct read of a planar
     /// alpha tile uses the default (absent) nodata value. An internal mask takes precedence
-    /// over alpha while preserving intrinsic LERC validity.
+    /// over both alpha and dataset `GDAL_NODATA` while preserving intrinsic LERC validity.
     #[inline]
     pub fn tile_decode_policy<T: Default>(
         &self,
@@ -372,14 +372,17 @@ impl IfdMeta {
             let per_plane = u64::from(self.tiles_across) * u64::from(self.tiles_down);
             (idx as u64 / per_plane.max(1)) as usize
         });
-        let nodata = if plane.is_some() && plane == self.planar_alpha_plane() {
-            T::default()
-        } else {
-            nodata
-        };
+        let has_internal_mask =
+            apply_mask && matches!(self.validity_sidecar(true), ValiditySidecar::Mask(_));
+        let nodata =
+            if has_internal_mask || (plane.is_some() && plane == self.planar_alpha_plane()) {
+                T::default()
+            } else {
+                nodata
+            };
         let mode = if !apply_mask {
             TileDecodeMode::Unmasked
-        } else if matches!(self.validity_sidecar(true), ValiditySidecar::Mask(_)) {
+        } else if has_internal_mask {
             TileDecodeMode::IgnoreAlpha
         } else {
             TileDecodeMode::Masked

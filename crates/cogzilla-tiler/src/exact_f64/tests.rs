@@ -620,6 +620,39 @@ async fn fetch_blocks_for_mask_mode_respects_return_mask_on_alpha_cog() {
         .await
         .unwrap();
     assert_eq!(unmasked[0].as_ref().unwrap().bands[0].data.get_f64(0), 77.0);
+
+    // #3286: raw f64 analytical reads (e.g. wide-dtype contours) pass return_mask=false
+    // because they do not emit a separate mask plane, yet MUST still honor TIFF validity masks.
+    let raw = render_exact_f64_array_with_ortho(
+        &ctx,
+        &cog,
+        &ExactF64RenderRequest {
+            bbox: [0.0, 0.0, 16.0, 16.0],
+            dst_crs: &cogzilla_proj::CrsModel::WGS84,
+            native_preview: true,
+            width: 16,
+            height: 16,
+            poly_mask: None,
+            bands_1based: &[1],
+            resample: ResampleMode::Nearest,
+            nodata_override: None,
+            unscale: false,
+            out_kind: SampleType::Float64,
+            return_mask: false,
+            as_raw_f64: true,
+            allow_empty: true,
+            ortho: &crate::ortho::OrthoOptions::default(),
+        },
+    )
+    .await
+    .unwrap();
+    let v0 = f64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let v1 = f64::from_le_bytes(raw[8..16].try_into().unwrap());
+    assert!(
+        v0.is_nan(),
+        "masked pixel 0 must decode as NaN in as_raw_f64 mode (#3286), got {v0}"
+    );
+    assert_eq!(v1, 77.0);
 }
 
 #[cfg(feature = "zonal")]

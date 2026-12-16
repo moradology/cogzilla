@@ -14,36 +14,10 @@ use cogzilla_proj::LonDomain;
 use cogzilla_raster::{NodataFill, SampleType};
 use cogzilla_tiff::PlanarConfig;
 
+use crate::bbox::resolved_grid::fetch_blocks_for_mask_mode;
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
 use crate::error::TilerError;
-
-#[inline]
-pub(crate) fn decode_mask_for_ifd(
-    ifd: &cogzilla_tiff::IfdMeta,
-    return_mask: bool,
-) -> cogzilla_raster::DecodeMask {
-    cogzilla_raster::DecodeMask::from_mask_mode(
-        cogzilla_io::ifd_has_alpha_or_mask(ifd),
-        return_mask,
-    )
-}
-
-pub(crate) async fn fetch_blocks_for_mask_mode<S: CogBlockStore>(
-    ctx: &TilerContext<S>,
-    cog: &cogzilla_io::OpenedCog,
-    ifd_idx: usize,
-    indices: &[Option<u32>],
-    return_mask: bool,
-) -> Result<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>, cogzilla_io::IoError> {
-    if decode_mask_for_ifd(&cog.index.ifds[ifd_idx], return_mask)
-        == cogzilla_raster::DecodeMask::Bypass
-    {
-        ctx.get_blocks_unmasked(cog, ifd_idx, indices).await
-    } else {
-        ctx.get_blocks(cog, ifd_idx, indices).await
-    }
-}
 
 /// Borrowed parameter bundle for [`render_exact_f64_array_with_ortho`].
 #[derive(Debug, Clone, Copy)]
@@ -541,10 +515,11 @@ async fn sample_exact_into<S: CogBlockStore>(
         unscale,
         out_kind: _,
         return_mask,
-        as_raw_f64: _,
+        as_raw_f64,
         allow_empty,
         ortho,
     } = *req;
+    let need_validity = return_mask || as_raw_f64;
     if !native_preview {
         bbox = crate::geo::normalize_render_bbox(bbox, dst_crs)?;
     }
@@ -810,7 +785,7 @@ async fn sample_exact_into<S: CogBlockStore>(
         ifd_idx,
         (c0, c1, r0, r1),
         bands_1based,
-        return_mask,
+        need_validity,
         nodata_override,
         unscale,
         |bi, src| {

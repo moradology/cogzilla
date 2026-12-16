@@ -281,7 +281,7 @@ pub(crate) fn fold_plan_unscale_for_cogs(
     fmt: OutputFormat,
     cogs: &[Arc<OpenedCog>],
 ) -> Option<Box<RenderStyle>> {
-    if !unscale || style.needs_source_unscale(fmt) {
+    if !unscale || crate::plan::dims::needs_source_unscale_cogs(style, fmt, cogs, None) {
         return None;
     }
     let mut s = Box::new(style.clone());

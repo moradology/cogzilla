@@ -107,6 +107,38 @@ pub(crate) fn native_window_dims(
     max_size_dims(side(0, width), side(1, height), 4096)
 }
 
+fn cog_band_scale_offset<A: StacAssetLike>(
+    cogs: &[A],
+    slot_bands: Option<&[u16]>,
+    b1: u16,
+) -> (f64, f64) {
+    let i = b1.saturating_sub(1) as usize;
+    if let Some(sb) = slot_bands {
+        let slot = i.min(cogs.len() - 1);
+        let band = sb.get(slot).map_or(0, |b| usize::from(b.saturating_sub(1)));
+        cogs[slot].asset_scale_offset_f64(band)
+    } else if cogs.len() > 1 {
+        cogs[i.min(cogs.len() - 1)].asset_scale_offset_f64(0)
+    } else {
+        cogs[0].asset_scale_offset_f64(i)
+    }
+}
+
+/// Returns `true` when `unscale` must be applied per-sample in `BandSource` for `cogs`
+/// (either because `bands.needs_source_unscale(format)` is true, or because a referenced band
+/// cannot be algebraically folded into rescale bounds, e.g. `scale == 0.0`, #3109).
+pub(crate) fn needs_source_unscale_cogs<A: StacAssetLike>(
+    bands: &RenderStyle,
+    format: cogzilla_kernel::OutputFormat,
+    cogs: &[A],
+    slot_bands: Option<&[u16]>,
+) -> bool {
+    if cogs.is_empty() {
+        return bands.needs_source_unscale(format);
+    }
+    !bands.can_fold_unscale(format, |b1| cog_band_scale_offset(cogs, slot_bands, b1))
+}
+
 /// Fold GDAL `scale`/`offset` into rescale bounds when unscaling is enabled (zero per-pixel cost!).
 #[doc(hidden)]
 pub fn apply_unscale_cogs<A: StacAssetLike>(
@@ -117,18 +149,7 @@ pub fn apply_unscale_cogs<A: StacAssetLike>(
     if cogs.is_empty() {
         return;
     }
-    bands.fold_unscale(|b1| {
-        let i = b1.saturating_sub(1) as usize;
-        if let Some(sb) = slot_bands {
-            let slot = i.min(cogs.len() - 1);
-            let band = sb.get(slot).map_or(0, |b| usize::from(b.saturating_sub(1)));
-            cogs[slot].asset_scale_offset_f64(band)
-        } else if cogs.len() > 1 {
-            cogs[i.min(cogs.len() - 1)].asset_scale_offset_f64(0)
-        } else {
-            cogs[0].asset_scale_offset_f64(i)
-        }
-    });
+    bands.fold_unscale(|b1| cog_band_scale_offset(cogs, slot_bands, b1));
 }
 
 /// Compute native-resolution `(width, height)` for `dst_bbox` capped at `max_dim`,

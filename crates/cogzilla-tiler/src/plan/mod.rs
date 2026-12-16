@@ -482,28 +482,68 @@ impl RenderStyle {
         }
     }
 
+    /// Whether `unscale` can be algebraically folded into rescale bounds for every band
+    /// referenced by `self`.
+    ///
+    /// Returns `false` when `self.needs_source_unscale(format)` is true, or when any referenced
+    /// band has a zero/non-finite scale or non-finite offset, or when inverse-scaling the
+    /// rescale bounds overflows to non-finite `f32` (#3109).
+    pub(crate) fn can_fold_unscale(
+        &self,
+        format: OutputFormat,
+        mut scale_offset_for_band: impl FnMut(u16) -> (f64, f64),
+    ) -> bool {
+        if self.needs_source_unscale(format) {
+            return false;
+        }
+        let mut band_foldable = |b1: u16, mn: f32, mx: f32| -> bool {
+            let (sc, off) = scale_offset_for_band(b1);
+            if !sc.is_finite() || !off.is_finite() || sc == 0.0 {
+                return false;
+            }
+            if (sc - 1.0).abs() < 1e-9 && off.abs() < 1e-9 {
+                return true;
+            }
+            let nmn = ((f64::from(mn) - off) / sc) as f32;
+            let nmx = ((f64::from(mx) - off) / sc) as f32;
+            nmn.is_finite() && nmx.is_finite()
+        };
+        match self {
+            Self::SingleBand {
+                band_1based,
+                rescale,
+                ..
+            } => band_foldable(*band_1based, rescale.0, rescale.1),
+            Self::Rgb {
+                bands_1based,
+                rescale_min,
+                rescale_max,
+                ..
+            } => (0..3).all(|k| band_foldable(bands_1based[k], rescale_min[k], rescale_max[k])),
+            _ => false,
+        }
+    }
+
     /// Fold GDAL `scale`/`offset` into rescale bounds for `SingleBand`/`Rgb` styles (zero per-pixel cost).
+    ///
+    /// Returns `true` if every referenced band was algebraically folded (or identity), and
+    /// `false` (leaving `self` untouched) if any referenced band requires per-sample unscaling
+    /// (for example `scale == 0.0` with a nonzero `offset`, #3109).
     pub(crate) fn fold_unscale(
         &mut self,
         mut scale_offset_for_band: impl FnMut(u16) -> (f64, f64),
-    ) {
-        let mut adj = |b1: u16, mn: f32, mx: f32| -> (f32, f32) {
+    ) -> bool {
+        let mut adj = |b1: u16, mn: f32, mx: f32| -> Option<(f32, f32)> {
             let (sc, off) = scale_offset_for_band(b1);
-            if ((sc - 1.0).abs() < 1e-9 && off.abs() < 1e-9)
-                || sc == 0.0
-                || !sc.is_finite()
-                || !off.is_finite()
-            {
-                (mn, mx)
-            } else {
-                let nmn = ((f64::from(mn) - off) / sc) as f32;
-                let nmx = ((f64::from(mx) - off) / sc) as f32;
-                if nmn.is_finite() && nmx.is_finite() {
-                    (nmn, nmx)
-                } else {
-                    (mn, mx)
-                }
+            if !sc.is_finite() || !off.is_finite() || sc == 0.0 {
+                return None;
             }
+            if (sc - 1.0).abs() < 1e-9 && off.abs() < 1e-9 {
+                return Some((mn, mx));
+            }
+            let nmn = ((f64::from(mn) - off) / sc) as f32;
+            let nmx = ((f64::from(mx) - off) / sc) as f32;
+            (nmn.is_finite() && nmx.is_finite()).then_some((nmn, nmx))
         };
         match self {
             Self::SingleBand {
@@ -511,7 +551,11 @@ impl RenderStyle {
                 rescale,
                 ..
             } => {
-                *rescale = adj(*band_1based, rescale.0, rescale.1);
+                let Some(next) = adj(*band_1based, rescale.0, rescale.1) else {
+                    return false;
+                };
+                *rescale = next;
+                true
             }
             Self::Rgb {
                 require_all_valid: _,
@@ -519,13 +563,21 @@ impl RenderStyle {
                 rescale_min,
                 rescale_max,
             } => {
+                let mut next_min = *rescale_min;
+                let mut next_max = *rescale_max;
                 for k in 0..3 {
-                    let (mn, mx) = adj(bands_1based[k], rescale_min[k], rescale_max[k]);
-                    rescale_min[k] = mn;
-                    rescale_max[k] = mx;
+                    let Some((mn, mx)) = adj(bands_1based[k], rescale_min[k], rescale_max[k])
+                    else {
+                        return false;
+                    };
+                    next_min[k] = mn;
+                    next_max[k] = mx;
                 }
+                *rescale_min = next_min;
+                *rescale_max = next_max;
+                true
             }
-            _ => {}
+            _ => false,
         }
     }
 
