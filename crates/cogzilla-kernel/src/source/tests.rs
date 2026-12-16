@@ -1025,3 +1025,50 @@ fn local_half_pixel_bounds_round_inward_at_large_offsets() {
         assert_eq!(src.floor_x(f32::INFINITY).0, i32::MAX);
     }
 }
+
+#[test]
+fn straight_alpha_nodata_is_per_channel() {
+    use crate::{ResampleMode, sample_general_scaled};
+    let block = |first: f32, second: f32| {
+        let mut data = AlignedF32Slab::new_uninit(2);
+        data.as_mut_slice().copy_from_slice(&[first, second]);
+        DecodedBand {
+            width: 2,
+            height: 1,
+            data: BandData::F32(data),
+            stats: BlockStats {
+                min: first.min(second),
+                max: first.max(second),
+                all_nodata: false,
+                no_nodata: true,
+            },
+        }
+    };
+    for (a, b, first, nodata) in [
+        (51., 255., 0., Some(0.)),
+        (127., 255., 0., Some(0.)),
+        (255., 255., 0., Some(0.)),
+        (51., 255., 100., Some(0.)),
+        (0., 255., 240., None),
+    ] {
+        let colors = block(first, 100.);
+        let opacity = block(a, b);
+        let (c, o) = ([Some(&colors)], [Some(&opacity)]);
+        let color = BandSource::new(2, 1, 2, 1, 0, 0, 1, 1, &c).with_nodata_override(nodata);
+        let alpha = BandSource::new(2, 1, 2, 1, 0, 0, 1, 1, &o);
+        for mode in [
+            ResampleMode::Average,
+            ResampleMode::Bilinear,
+            ResampleMode::Cubic,
+            ResampleMode::Lanczos,
+        ] {
+            let sample =
+                |src: &BandSource<'_>| vec![sample_general_scaled(src, 0.5, 0., 2., 1., mode)];
+            let result = sample_alpha_weighted(&color, &alpha, &sample(&alpha), sample);
+            assert!(
+                (result[0] - 100.).abs() < 1e-4,
+                "{mode} alpha={a} first={first}: {result:?}"
+            );
+        }
+    }
+}
