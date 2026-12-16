@@ -986,7 +986,7 @@ impl<S: ByteStore> ZarrReader<S> {
 
     /// Sample vector input without rounding wide source values before extraction.
     /// Expressions, temporal reductions, and complex projections use the existing f32 evaluation pipeline.
-    #[cfg(feature = "vector")]
+    #[cfg(all(feature = "vector", not(target_arch = "wasm32")))]
     #[allow(clippy::too_many_arguments)]
     pub async fn render_scalar_values(
         &self,
