@@ -343,7 +343,7 @@ mod async_tests {
         let oob_err = render_zarr_tile_with_ctx(exec_ctx, &oob_target, &caps)
             .await
             .unwrap_err();
-        assert!(matches!(oob_err, ZarrError::NotFound { .. }));
+        assert!(matches!(oob_err, ZarrError::OutOfBounds { .. }));
     }
 
     #[tokio::test]
@@ -577,7 +577,7 @@ mod async_tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(oob, ZarrError::NotFound { .. }));
+        assert!(matches!(oob, ZarrError::OutOfBounds { .. }));
 
         let bad_lon = query_zarr_point_bands_with_ctx(
             var_ctx,
@@ -593,7 +593,7 @@ mod async_tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(bad_lon, ZarrError::NotFound { .. }));
+        assert!(matches!(bad_lon, ZarrError::OutOfBounds { .. }));
 
         // 6. Complex64 point query (3 + 4i => amplitude 5.0, phase atan2(4, 3)).
         let c_uri = "mem://zarr-tile-test/point-c64.zarr";

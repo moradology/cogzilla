@@ -31,6 +31,8 @@ pub enum TilerError {
     RequestTimeout(String),
     #[error("dataset not found: {0}")]
     NotFound(String),
+    #[error("{0}")]
+    OutOfBounds(String),
     #[error("not implemented: {0}")]
     NotImplemented(String),
     #[error("upstream error: {0}")]
@@ -145,6 +147,7 @@ impl TilerError {
             Self::LimitExceeded(_) => ErrorKind::LimitExceeded,
             Self::RequestTimeout(_) => ErrorKind::Timeout,
             Self::NotFound(_) => ErrorKind::NotFound,
+            Self::OutOfBounds(_) => ErrorKind::OutOfBounds,
             Self::NotImplemented(_) => ErrorKind::Unsupported,
             Self::Upstream(_) => ErrorKind::Upstream,
             Self::Empty => ErrorKind::OutOfBounds,

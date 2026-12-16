@@ -269,7 +269,7 @@ async fn prepare_slots_and_eval_zone_slice_stats_dedup_chunks_and_handle_empty_o
         &mut active_map,
         &mut active_chunks,
     );
-    assert!(matches!(outside_err, Err(TilerError::NotFound(_))));
+    assert!(matches!(outside_err, Err(TilerError::OutOfBounds(_))));
 
     // Invalid GeoJSON -> BadRequest
     let bad_gj = prepare_feature_slots(

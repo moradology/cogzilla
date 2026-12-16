@@ -20,7 +20,7 @@ fn is_wide(data: &BandData) -> bool {
 fn native_sample<F: CopyFloat>(
     data: &BandData,
     idx: usize,
-    nd: Option<f64>,
+    nd: Option<cogzilla_raster::ScalarValue>,
     scale: Option<(f64, f64)>,
 ) -> F {
     let v = match data {
@@ -28,7 +28,7 @@ fn native_sample<F: CopyFloat>(
             let Some(v) = data.get_i64(idx) else {
                 return F::NAN;
             };
-            if nd.and_then(cogzilla_raster::exact_i64_from_f64) == Some(v) {
+            if nd.and_then(cogzilla_raster::ScalarValue::exact_i64) == Some(v) {
                 return F::NAN;
             }
             if let Some((s, o)) = scale {
@@ -40,7 +40,7 @@ fn native_sample<F: CopyFloat>(
             let Some(v) = data.get_u64(idx) else {
                 return F::NAN;
             };
-            if nd.and_then(cogzilla_raster::exact_u64_from_f64) == Some(v) {
+            if nd.and_then(cogzilla_raster::ScalarValue::exact_u64) == Some(v) {
                 return F::NAN;
             }
             if let Some((s, o)) = scale {
@@ -50,7 +50,7 @@ fn native_sample<F: CopyFloat>(
         }
         _ => {
             let v = data.get_f64(idx);
-            if nd == Some(v) {
+            if nd.map(cogzilla_raster::ScalarValue::as_f64) == Some(v) {
                 return F::NAN;
             }
             v
@@ -60,8 +60,12 @@ fn native_sample<F: CopyFloat>(
 }
 
 #[inline(always)]
-pub(crate) fn transform_wide(v: f64, nd: Option<f64>, scale: Option<(f64, f64)>) -> f32 {
-    apply_float_transform(v, nd, scale, false) as f32
+pub(crate) fn transform_wide(
+    v: f64,
+    nd: Option<cogzilla_raster::ScalarValue>,
+    scale: Option<(f64, f64)>,
+) -> f32 {
+    apply_float_transform(v, nd.map(cogzilla_raster::ScalarValue::as_f64), scale, false) as f32
 }
 
 #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -69,13 +73,18 @@ pub(crate) fn transform_wide(v: f64, nd: Option<f64>, scale: Option<(f64, f64)>)
 pub(crate) fn sample_at(
     data: &BandData,
     idx: usize,
-    nd: Option<f64>,
+    nd: Option<cogzilla_raster::ScalarValue>,
     scale: Option<(f64, f64)>,
 ) -> f32 {
     if is_wide(data) {
         native_sample(data, idx, nd, scale)
     } else {
-        apply_float_transform(data.get_f32(idx), nd, scale, false)
+        apply_float_transform(
+            data.get_f32(idx),
+            nd.map(cogzilla_raster::ScalarValue::as_f64),
+            scale,
+            false,
+        )
     }
 }
 
@@ -164,7 +173,9 @@ pub struct BandSource<'a> {
     clean_interpolation: bool,
     is_complex: bool,
     /// Optional runtime nodata override; when `Some(nd)`, values equal to `nd` become `NaN`.
-    nodata_override: Option<f64>,
+    /// Stored as [`cogzilla_raster::ScalarValue`] so 64-bit integer overrides above `2^53` match
+    /// exact pixels without `f64` narrowing (#3321).
+    nodata_override: Option<cogzilla_raster::ScalarValue>,
     /// Single authoritative GDAL/CF `scale`/`offset` (`v * scale + offset`) stored in `f64`
     /// so scalar and complex `f64` paths preserve full double precision.
     scale_offset: Option<(f64, f64)>,
@@ -379,9 +390,16 @@ impl<'a> BandSource<'a> {
     }
 
     #[inline(always)]
-    pub fn with_nodata_override(mut self, nodata: Option<f64>) -> Self {
+    pub fn with_nodata_override(self, nodata: Option<f64>) -> Self {
+        self.with_nodata_scalar(nodata.map(cogzilla_raster::ScalarValue::F64))
+    }
+
+    /// Set an exact [`cogzilla_raster::ScalarValue`] runtime nodata override so `Int64`/`UInt64`
+    /// overrides above `2^53` (including `u64::MAX`) match exact pixels without `f64` rounding (#3321).
+    #[inline(always)]
+    pub fn with_nodata_scalar(mut self, nodata: Option<cogzilla_raster::ScalarValue>) -> Self {
         if let Some(nd) = nodata
-            && !nd.is_nan()
+            && !matches!(nd, cogzilla_raster::ScalarValue::F64(f) if f.is_nan())
         {
             self.nodata_override = Some(nd);
             self.no_nodata = false;
@@ -541,6 +559,11 @@ impl<'a> BandSource<'a> {
 
     #[inline(always)]
     pub fn nodata_override(&self) -> Option<f64> {
+        self.nodata_override.map(cogzilla_raster::ScalarValue::as_f64)
+    }
+
+    #[inline(always)]
+    pub fn nodata_override_scalar(&self) -> Option<cogzilla_raster::ScalarValue> {
         self.nodata_override
     }
 
@@ -559,7 +582,7 @@ impl<'a> BandSource<'a> {
     /// `dataset_mask()` semantics for multi-band RGB imagery). Returns `0.0` when no
     /// scalar nodata value is present.
     pub fn nodata_fill(&self) -> f32 {
-        let raw = self.nodata_override.or_else(|| {
+        let raw = self.nodata_override().or_else(|| {
             self.blocks.iter().flatten().find_map(|b| match b.data {
                 cogzilla_codec::BandData::U8 {
                     nodata: Some(nd), ..
@@ -800,7 +823,7 @@ impl<'a> BandSource<'a> {
         if !re.is_finite() || !im.is_finite() {
             return (f32::NAN, f32::NAN);
         }
-        if let Some(nd) = self.nodata_override
+        if let Some(nd) = self.nodata_override()
             && f64::from(re) == nd
             && (im == 0.0 || f64::from(im) == nd)
         {
@@ -820,16 +843,19 @@ impl<'a> BandSource<'a> {
 
     #[inline]
     fn complex_at(&self, data: &BandData, pidx: usize) -> (f64, f64) {
-        let (re, im) = if data.is_complex() {
-            data.get_complex_f64(pidx)
-        } else {
-            (native_sample(data, pidx, self.nodata_override, None), 0.0)
-        };
+        if !data.is_complex() {
+            let re: f64 = native_sample(data, pidx, self.nodata_override, self.scale_offset);
+            return if re.is_finite() {
+                (re, 0.0)
+            } else {
+                (f64::NAN, f64::NAN)
+            };
+        }
+        let (re, im) = data.get_complex_f64(pidx);
         if !re.is_finite() || !im.is_finite() {
             return (f64::NAN, f64::NAN);
         }
-        if data.is_complex()
-            && let Some(nd) = self.nodata_override
+        if let Some(nd) = self.nodata_override()
             && re == nd
             && (im == 0.0 || im == nd)
         {
@@ -881,7 +907,7 @@ impl<'a> BandSource<'a> {
         // SAFETY: `resolve_checked` guarantees `pidx < blk.data.len()`.
         let v = unsafe { blk.data.get_i64_unchecked(pidx) }?;
         if let Some(nd) = self.nodata_override
-            && cogzilla_raster::exact_i64_from_f64(nd) == Some(v)
+            && nd.exact_i64() == Some(v)
         {
             return None;
         }
@@ -896,7 +922,7 @@ impl<'a> BandSource<'a> {
         // SAFETY: `resolve_checked` guarantees `pidx < blk.data.len()`.
         let v = unsafe { blk.data.get_u64_unchecked(pidx) }?;
         if let Some(nd) = self.nodata_override
-            && cogzilla_raster::exact_u64_from_f64(nd) == Some(v)
+            && nd.exact_u64() == Some(v)
         {
             return None;
         }
@@ -2036,7 +2062,12 @@ fn copy_band_data_rect<F: CopyFloat>(
                 let s0 = (g.ly0 + dy) * g.src_stride + g.lx0;
                 let drow = &mut dst[(g.dst_y0 + dy) * g.dst_stride + g.dst_x0..][..g.copy_w];
                 for (dx, d) in drow.iter_mut().enumerate() {
-                    let value: F = native_sample(data, s0 + dx, nd_ovr, scale_offset);
+                        let value: F = native_sample(
+                        data,
+                        s0 + dx,
+                        nd_ovr.map(cogzilla_raster::ScalarValue::F64),
+                        scale_offset,
+                    );
                     *d = if reject_non_finite && !value.is_finite() {
                         F::NAN
                     } else {

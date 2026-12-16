@@ -958,6 +958,56 @@ fn wide_complex_native_pair_override() {
 }
 
 #[test]
+fn scalar_nodata_override_preserves_odd_64bit_integers_and_u64_max_3321() {
+    let base = 1_i64 << 53;
+    let i64_block = DecodedBand {
+        width: 2,
+        height: 1,
+        data: BandData::I64 {
+            data: Box::new([base, base + 1]),
+            nodata: None,
+            valid: None,
+        },
+        stats: BlockStats {
+            all_nodata: false,
+            no_nodata: true,
+            min: base as f32,
+            max: base as f32,
+        },
+    };
+    let blocks = [Some(&i64_block)];
+    let src = BandSource::new(2, 1, 2, 1, 0, 0, 1, 1, &blocks)
+        .with_nodata_scalar(Some(cogzilla_raster::ScalarValue::I64(base + 1)));
+    assert_eq!(src.sample_i64_checked(0, 0), Some(base));
+    assert_eq!(src.sample_i64_checked(1, 0), None);
+    assert!(!src.sample_f64_checked(0, 0).is_nan());
+    assert!(src.sample_f64_checked(1, 0).is_nan());
+
+    let u64_block = DecodedBand {
+        width: 2,
+        height: 1,
+        data: BandData::U64 {
+            data: Box::new([u64::MAX - 1, u64::MAX]),
+            nodata: None,
+            valid: None,
+        },
+        stats: BlockStats {
+            all_nodata: false,
+            no_nodata: true,
+            min: (u64::MAX - 1) as f32,
+            max: u64::MAX as f32,
+        },
+    };
+    let blocks = [Some(&u64_block)];
+    let src = BandSource::new(2, 1, 2, 1, 0, 0, 1, 1, &blocks)
+        .with_nodata_scalar(Some(cogzilla_raster::ScalarValue::U64(u64::MAX)));
+    assert_eq!(src.sample_u64_checked(0, 0), Some(u64::MAX - 1));
+    assert_eq!(src.sample_u64_checked(1, 0), None);
+    assert!(!src.sample_f64_checked(0, 0).is_nan());
+    assert!(src.sample_f64_checked(1, 0).is_nan());
+}
+
+#[test]
 fn integer_nodata_is_compared_before_f64_rounding() {
     let base = 1_u64 << 53;
     let values = [base, base + 1];

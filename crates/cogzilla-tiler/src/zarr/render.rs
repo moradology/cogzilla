@@ -615,8 +615,8 @@ pub(super) async fn read_scalar_grid<Z: ZarrStore>(
     opts: &ZarrRenderOpts,
     gpu: Option<&dyn TemporalCubeGpu>,
 ) -> Result<(BuiltZarrRectCoords, GridBlocks), ZarrError> {
-    let built = build_zarr_rect_coords(params)?.ok_or_else(|| ZarrError::NotFound {
-        key: "requested bbox/tile lies outside Zarr dataset bounds".into(),
+    let built = build_zarr_rect_coords(params)?.ok_or_else(|| ZarrError::OutOfBounds {
+        detail: "requested bbox/tile lies outside Zarr dataset bounds".into(),
     })?;
     let blocks = ctx
         .read_grid(selection, &built, caps, opts.nodata, opts.unscale, gpu)

@@ -785,12 +785,7 @@ impl<S: ByteStore> ZarrReader<S> {
                     spec,
                 )
                 .await
-                .map_err(|e| match e {
-                    ZarrError::NotFound { key } if key.contains("outside Zarr dataset bounds") => {
-                        TilerError::Zarr(ZarrError::OutOfBounds { detail: key })
-                    }
-                    other => TilerError::Zarr(other),
-                })?;
+                .map_err(TilerError::Zarr)?;
             return Ok(EncodedOutput {
                 bytes,
                 content_type: raster_content_type(OutputFormat::RawF32),

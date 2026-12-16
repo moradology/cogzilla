@@ -147,8 +147,8 @@ async fn render_zarr_tile_fast_256_with_ctx<Z: ZarrStore>(
 
     let plan = build_zarr_tile_plan::<256>(tms_id, coord, dst_crs, tile_bounds, geo);
     let Some(plan) = plan else {
-        return Err(ZarrError::NotFound {
-            key: format!(
+        return Err(ZarrError::OutOfBounds {
+            detail: format!(
                 "tile {tms_id}/{}/{}/{} outside Zarr dataset bounds",
                 coord.z, coord.x, coord.y
             ),
@@ -311,13 +311,13 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
                 detail: e.to_string(),
             })?;
         let (lon, lat) = src_crs.to_lonlat_deg(px, py);
-        let norm = normalize_geographic_lon(lon).ok_or_else(|| ZarrError::NotFound {
-            key: format!("longitude {px} out of range"),
+        let norm = normalize_geographic_lon(lon).ok_or_else(|| ZarrError::OutOfBounds {
+            detail: format!("longitude {px} out of range"),
         })?;
         (norm, lat)
     } else {
-        let lon = normalize_geographic_lon(px).ok_or_else(|| ZarrError::NotFound {
-            key: format!("longitude {px} out of range"),
+        let lon = normalize_geographic_lon(px).ok_or_else(|| ZarrError::OutOfBounds {
+            detail: format!("longitude {px} out of range"),
         })?;
         (lon, py)
     };
@@ -325,16 +325,16 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
     let proj =
         ZarrPointProjection::new(sel_var.meta, sel_var.dims.x_axis, sel_var.dims.y_axis, geo)?;
     let Some((col_f, row_f)) = proj.project_lonlat(lon, lat) else {
-        return Err(ZarrError::NotFound {
-            key: format!("point ({px}, {py}) outside Zarr dataset bounds"),
+        return Err(ZarrError::OutOfBounds {
+            detail: format!("point ({px}, {py}) outside Zarr dataset bounds"),
         });
     };
     let (Some(col), Some(row)) = (
         crate::point_batch::nearest_point_cell(col_f, proj.ifd_w),
         crate::point_batch::nearest_point_cell(row_f, proj.ifd_h),
     ) else {
-        return Err(ZarrError::NotFound {
-            key: format!("point ({px}, {py}) outside Zarr dataset bounds"),
+        return Err(ZarrError::OutOfBounds {
+            detail: format!("point ({px}, {py}) outside Zarr dataset bounds"),
         });
     };
     let (col, row) = (col as i32, row as i32);

@@ -722,6 +722,9 @@ fn tiler_err_to_zarr(e: &TilerError) -> ZarrError {
         TilerError::Shared(inner) => tiler_err_to_zarr(inner),
         TilerError::Work(work) => ZarrError::Work(work.clone()),
         TilerError::NotFound(k) => ZarrError::NotFound { key: k.clone() },
+        TilerError::OutOfBounds(detail) => ZarrError::OutOfBounds {
+            detail: detail.clone(),
+        },
         TilerError::RequestTimeout(detail) => ZarrError::UpstreamTimeout {
             key: String::new(),
             detail: detail.clone(),

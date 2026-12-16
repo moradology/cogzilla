@@ -467,7 +467,9 @@ pub(crate) async fn join_asset_samples<T>(
     let results =
         futures_util::future::try_join_all(samples.into_iter().map(|sample| async move {
             match sample.await {
-                Err(e) if !matches!(e, TilerError::NotFound(_)) => Err(e),
+                Err(e) if !matches!(e, TilerError::NotFound(_) | TilerError::OutOfBounds(_)) => {
+                    Err(e)
+                }
                 result => Ok(result),
             }
         }))
@@ -522,7 +524,9 @@ pub(crate) async fn resolve_expr_footprint_mask<S: CogBlockStore, A: AssetSlotSo
             Some(pos) => pos,
             None => {
                 let mask_vec = match slots[slot].sample_footprint_preleased(ctx, p).await {
-                    Err(TilerError::NotFound(_)) if !prog.used_bands.is_empty() => {
+                    Err(TilerError::NotFound(_) | TilerError::OutOfBounds(_))
+                        if !prog.used_bands.is_empty() =>
+                    {
                         vec![false; p.w * p.h]
                     }
                     result => result?,
