@@ -1125,3 +1125,42 @@ fn zarr_geographic_dem_slope_scales_degrees_to_meters_at_60n_and_preserves_3857_
         "Zarr EPSG:3857 projection-meter parity slope at 60N: expected ~{expected_slope:.3}°, got {s_3857:.4}°"
     );
 }
+
+#[test]
+fn integer_npy_rounds_and_saturates_without_changing_missing_pixels() {
+    macro_rules! check {
+        ($kind:ident, $ty:ty, $negative:expr) => {{
+            let npy = encode_zarr_f64_plane(&ZarrF64EncodeParams {
+                vals: &[-1.5, 1.5, -1e30, 1e30, f64::NAN],
+                out_w: 5,
+                out_h: 1,
+                dst_bounds: [0., 0., 5., 1.],
+                dst_epsg: 4326,
+                out_dtype: SampleType::$kind,
+                nodata: Some(7.),
+                return_mask: true,
+                tiff_options: GeoTiffWriteOptions::default(),
+                fmt: OutputFormat::Npy,
+            });
+            let (_, body) = parse_npy(&npy);
+            let lo = <$ty>::MIN;
+            let hi = <$ty>::MAX;
+            let expected = [$negative, 2, lo, hi, 7, hi, hi, hi, hi, lo];
+            assert_eq!(
+                body,
+                expected
+                    .into_iter()
+                    .flat_map(<$ty>::to_le_bytes)
+                    .collect::<Vec<_>>()
+            );
+        }};
+    }
+    check!(Int8, i8, -2);
+    check!(Uint8, u8, 0);
+    check!(Int16, i16, -2);
+    check!(Uint16, u16, 0);
+    check!(Int32, i32, -2);
+    check!(Uint32, u32, 0);
+    check!(Int64, i64, -2);
+    check!(Uint64, u64, 0);
+}

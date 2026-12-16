@@ -373,7 +373,13 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         && dst_affine.unwrap_or_else(|| {
             cogzilla_raster::Affine2D::from_gdal([bbox[0], dlx, 0., bbox[3], 0., -dly])
         }) == ifd.pixel_to_crs;
-    let direct_grid = native_preview || native_identity;
+    let native_footprint = resample.is_footprint()
+        && dst_crs == crs
+        && rpc_ctx.is_none()
+        && poly_mask.is_none()
+        && dst_affine.is_none()
+        && crate::geo::full_grid_bbox(ifd, bbox);
+    let direct_grid = native_preview || native_identity || native_footprint;
     let footprint = (!direct_grid && rpc_ctx.is_none() && resample.is_footprint())
         .then(|| {
             let (dx, dy) = dst_affine.map_or((dlx, dly), |aff| (aff.a, -aff.e));

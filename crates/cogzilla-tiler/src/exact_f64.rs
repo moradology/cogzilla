@@ -509,12 +509,18 @@ async fn sample_exact_into<S: CogBlockStore>(
         }
     };
     let ifd = &cog.index.ifds[ifd_idx];
+    let direct_grid = native_preview
+        || (resample.is_footprint()
+            && dst_crs == &crs
+            && rpc_ctx.is_none()
+            && req.poly_mask.is_none()
+            && crate::geo::full_grid_bbox(ifd, bbox));
     // Source-pixel footprint of one output pixel, for widened kernels and footprint modes.
-    let footprint = (!native_preview && rpc_ctx.is_none() && resample.is_footprint())
+    let footprint = (!direct_grid && rpc_ctx.is_none() && resample.is_footprint())
         .then(|| crate::geo::PixelFootprint::for_rotated_ifd(ifd, &crs, dst_crs, bbox, dlx, dly))
         .flatten();
     let oblique = footprint.filter(|p| p.oblique());
-    let (scale_x_f64, scale_y_f64) = if native_preview {
+    let (scale_x_f64, scale_y_f64) = if direct_grid {
         (ifd.width as f64 / w as f64, ifd.height as f64 / h as f64)
     } else if let Some(fp) = footprint {
         fp.extent()
@@ -540,7 +546,7 @@ async fn sample_exact_into<S: CogBlockStore>(
     let mut min_v = f64::INFINITY;
     let mut max_v = f64::NEG_INFINITY;
 
-    if native_preview {
+    if direct_grid {
         // Reuse the same centers for block planning and sampling.
         let center = |px, src, dst| {
             if resample == ResampleMode::Nearest {
@@ -683,7 +689,7 @@ async fn sample_exact_into<S: CogBlockStore>(
     }
 
     let pixels = w * h;
-    if !native_preview && !allow_empty && (!min_u.is_finite() || !min_v.is_finite()) {
+    if !direct_grid && !allow_empty && (!min_u.is_finite() || !min_v.is_finite()) {
         let full = cog.index.full_res();
         let outside = if let Some(ref resolved) = rpc_ctx {
             ortho.dem_url.is_none()
@@ -723,7 +729,7 @@ async fn sample_exact_into<S: CogBlockStore>(
             let start = (first_plane + bi) * pixels;
             let range = start..start + pixels;
             let cells = |i: usize| {
-                if native_preview {
+                if direct_grid {
                     NativeFootprint::new(src, i, w, h).cells()
                 } else {
                     (
@@ -767,7 +773,7 @@ async fn sample_exact_into<S: CogBlockStore>(
                     let dst = &mut dst[range];
                     for i in 0..pixels {
                         dst[i] = if src.is_complex() {
-                            let (re, im) = if native_preview && is_footprint_mode {
+                            let (re, im) = if direct_grid && is_footprint_mode {
                                 let fp = NativeFootprint::new(src, i, w, h);
                                 cogzilla_kernel::render::sample_complex_footprint_f64(
                                     src,
@@ -795,7 +801,7 @@ async fn sample_exact_into<S: CogBlockStore>(
                                 im,
                                 cogzilla_raster::ComplexMode::Amplitude,
                             )
-                        } else if native_preview && is_footprint_mode {
+                        } else if direct_grid && is_footprint_mode {
                             cogzilla_kernel::render::sample_native_footprint(
                                 src,
                                 i,

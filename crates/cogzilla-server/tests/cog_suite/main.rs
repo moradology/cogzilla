@@ -11,6 +11,7 @@ mod cog_cloud_revalidation_1221;
 mod cog_int64_uint64_exact_1160;
 mod cog_mode_average_wide_1259;
 mod contours_734;
+mod footprint_3219;
 mod geodesic_profile_732;
 mod geometry_union_coverage;
 mod geotiff_cog_786;

@@ -808,7 +808,11 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
     if matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32)
         && let Some(out_dtype) = zarr_wide_f64_dtype(sel_var.meta, opts, spec, selection)
     {
-        let vals = built.sample_plane_cpu_f64(&src, opts.resample);
+        let vals = built.sample_plane_cpu_f64_typed(
+            &src,
+            opts.resample,
+            out_dtype.storable_range().is_some(),
+        );
         // Packed nodata was applied on read and may be valid in physical units.
         let meta = sel_var.meta;
         let has_cf_unscale =
