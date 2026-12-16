@@ -4110,3 +4110,48 @@ async fn hive_constant_does_not_replace_physical_null() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].collection, None);
 }
+
+#[tokio::test]
+async fn hive_partition_strings_reach_cql2_unchanged() {
+    use crate::parquet_fixture::writer::{WriteColumn as Col, WriteColumnData::*, write_parquet};
+    let bbox = [0., 0., 1., 1.];
+    for (values, filter, expected) in [
+        (&["001", "A"][..], "code = '001'", vec!["0"]),
+        (&["001", "002"], "code >= 2", vec!["1"]),
+        (&["123", "A"], "code = '123'", vec!["0"]),
+        (&[" abc "], "code = ' abc '", vec!["0"]),
+        (&[" abc "], "code = 'abc'", vec![]),
+        (&[""], "code = ''", vec!["0"]),
+        (&[""], "code IS NULL", vec![]),
+        (&["__HIVE_DEFAULT_PARTITION__"], "code IS NULL", vec!["0"]),
+    ] {
+        let store = Arc::new(cogzilla_io::MemoryByteStore::new());
+        for (i, value) in values.iter().enumerate() {
+            let cols = [
+                Col::required("bbox", BboxStruct(vec![bbox])),
+                Col::required("id", Utf8(vec![Some(i.to_string())])),
+                Col::required(
+                    "href",
+                    Utf8(vec![Some(format!("https://example.org/{i}.tif"))]),
+                ),
+            ];
+            store.insert(
+                format!("mem://hive/code={value}/part.parquet"),
+                write_parquet(&cols, &Default::default()).unwrap(),
+            );
+        }
+        let cat = GeoparquetCatalog::open(store, "mem://hive/", Default::default())
+            .await
+            .unwrap();
+        let q = CatalogQuery {
+            filter: Some(filter.into()),
+            ..Default::default()
+        };
+        let hits = cat
+            .query_scenes_wgs84_with_opts(bbox, None, &q)
+            .await
+            .unwrap();
+        let ids: Vec<_> = hits.iter().map(|hit| hit.id.as_deref().unwrap()).collect();
+        assert_eq!(ids, expected, "{values:?} {filter}");
+    }
+}
