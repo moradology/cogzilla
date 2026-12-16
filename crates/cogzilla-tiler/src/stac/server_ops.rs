@@ -108,7 +108,7 @@ pub async fn fanout_stac_point_queries<S: CogBlockStore>(
         }
     }
     if !ordered.is_empty() && ordered.iter().all(Option::is_none) {
-        return Err(TilerError::NotFound(
+        return Err(TilerError::OutOfBounds(
             "Point is outside all STAC asset bounds".into(),
         ));
     }

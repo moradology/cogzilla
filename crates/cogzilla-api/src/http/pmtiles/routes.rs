@@ -503,7 +503,7 @@ async fn handle_point(
     let Some(norm_lon) = cogzilla_tiler::normalize_geographic_lon(lon)
         .filter(|_| lat.is_finite() && lat.abs() <= cogzilla_tiler::WEB_MERCATOR_MAX_LAT)
     else {
-        return Err(TilerError::NotFound(format!(
+        return Err(TilerError::OutOfBounds(format!(
             "point ({px}, {py}) is outside WebMercator bounds"
         )));
     };
@@ -702,7 +702,7 @@ async fn handle_tile(
             Err(e) => return Err(e),
         };
         if !archive.header.tile_within_bounds(z, x, y) {
-            return Err(TilerError::NotFound(format!(
+            return Err(TilerError::OutOfBounds(format!(
                 "tile {z}/{x}/{y} is outside PMTiles archive zoom range ({}..={}) or bounds",
                 archive.header.min_zoom, archive.header.max_zoom
             )));

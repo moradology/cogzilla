@@ -1969,14 +1969,14 @@ async fn point_and_statistics_handle_oob_non_finite_and_nodata_override() {
         .point(f64::NAN, 40.5, &PointOpts::default())
         .await
         .unwrap_err();
-    assert!(matches!(err, TilerError::NotFound(_)));
+    assert!(matches!(err, TilerError::OutOfBounds(_)));
 
     // Out-of-bounds point -> NotFound
     let err = reader
         .point(10.0, 0.0, &PointOpts::default())
         .await
         .unwrap_err();
-    assert!(matches!(err, TilerError::NotFound(_)));
+    assert!(matches!(err, TilerError::OutOfBounds(_)));
 
     // In-bounds with nodata_override matching band 1 -> [None, Some(20.0)]
     let pt = reader

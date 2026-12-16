@@ -413,7 +413,9 @@ pub async fn discretize_temporal_profile_native<S: CogBlockStore>(
                 Vec::new()
             };
             let first_url = candidates.first().ok_or_else(|| {
-                TilerError::NotFound("profile transect is completely outside mosaic bounds".into())
+                TilerError::OutOfBounds(
+                    "profile transect is completely outside mosaic bounds".into(),
+                )
             })?;
             let cog = ctx.open_cog(first_url).await.map_err(|e| match e {
                 TilerError::Io(io_err) => asset_fetch_error(first_url, io_err),

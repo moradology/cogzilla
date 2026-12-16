@@ -358,13 +358,16 @@ fn zarr_rescale_cache_key(
             format!("{tag}.{bits:016x}")
         },
     );
+    let group = sample_group.unwrap_or("");
+    let expr = expression.unwrap_or("");
     format!(
-        "zarr:{validator}:{}:{}:b{}:u{}:nd{nodata_frag}:ex{}:alg{alg_key}:cx{}",
-        sample_group.unwrap_or(""),
-        var_name,
+        "zarr:{}/{validator}:{}/{group}:{}/{var_name}:b{}:u{}:nd{nodata_frag}:ex{}/{expr}:alg{alg_key}:cx{}",
+        validator.len(),
+        group.len(),
+        var_name.len(),
         band_idx.unwrap_or(0),
         u8::from(unscale),
-        expression.unwrap_or(""),
+        expr.len(),
         complex_mode.map_or("", cogzilla_raster::ComplexMode::as_str),
     )
 }

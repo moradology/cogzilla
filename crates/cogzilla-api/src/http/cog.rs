@@ -871,7 +871,7 @@ async fn render_cog_raster_tile(
         }
         if !any_intersects {
             let b = cog_bounds(engine, &cogs[0], &ortho).unwrap_or([-180.0, -90.0, 180.0, 90.0]);
-            return Err(TilerError::NotFound(format!(
+            return Err(TilerError::OutOfBounds(format!(
                 "Tile {tms}/{z}/{x}/{y} is outside dataset bounds [{:.6}, {:.6}, {:.6}, {:.6}]",
                 b[0], b[1], b[2], b[3]
             )));

@@ -244,7 +244,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
     if z > 30 {
         return to_http_response(
             engine,
-            Err(TilerError::NotFound(format!(
+            Err(TilerError::OutOfBounds(format!(
                 "invalid zoom level z={z} (expected 0..=30)"
             ))),
             if_none_match,
@@ -289,7 +289,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
         Err(e) if e.is_outside_coverage() => {
             return to_http_response(
                 engine,
-                Err(TilerError::NotFound(format!(
+                Err(TilerError::OutOfBounds(format!(
                     "tile coordinate ({z}/{x}/{y}) out of range for TileMatrixSet '{tms}'"
                 ))),
                 if_none_match,

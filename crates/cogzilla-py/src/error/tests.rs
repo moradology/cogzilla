@@ -9,16 +9,16 @@ use super::*;
 fn exception_hierarchy_and_tiler_error_mapping() {
     Python::initialize();
     Python::attach(|py| {
-        // Outside-bounds NotFound -> OutOfBoundsError (CogzillaError), NOT FileNotFoundError
-        let oob = tiler_err(TilerError::NotFound(
+        // Structured OutOfBounds -> OutOfBoundsError (CogzillaError), NOT FileNotFoundError
+        let oob = tiler_err(TilerError::OutOfBounds(
             "point (100.0, 50.0) is outside dataset bounds".to_string(),
         ));
         assert!(oob.is_instance_of::<OutOfBoundsError>(py));
         assert!(oob.is_instance_of::<CogzillaError>(py));
         assert!(!oob.is_instance_of::<pyo3::exceptions::PyFileNotFoundError>(py));
 
-        // Out-of-bounds phrase variant -> OutOfBoundsError
-        let oob2 = tiler_err(TilerError::NotFound("tile is out of bounds".to_string()));
+        // Structured OutOfBounds -> OutOfBoundsError regardless of message wording
+        let oob2 = tiler_err(TilerError::OutOfBounds("tile is out of bounds".to_string()));
         assert!(oob2.is_instance_of::<OutOfBoundsError>(py));
 
         // Regular NotFound -> NotFoundError (CogzillaError)
@@ -55,7 +55,7 @@ fn exception_hierarchy_and_tiler_error_mapping() {
         assert!(to.is_instance_of::<CogzillaError>(py));
 
         // Shared wrapper unwraps to the inner exception type
-        let shared_oob = tiler_err(TilerError::Shared(Arc::new(TilerError::NotFound(
+        let shared_oob = tiler_err(TilerError::Shared(Arc::new(TilerError::OutOfBounds(
             "tile is outside COG bounds".to_string(),
         ))));
         assert!(shared_oob.is_instance_of::<OutOfBoundsError>(py));
@@ -448,9 +448,15 @@ fn tiler_error_kind_aligns_with_python_exception_mapping() {
                 is_not_found,
             ),
             (
-                "NotFound out-of-range phrase",
+                "NotFound out-of-range phrase no longer sniffed",
                 TilerError::NotFound("zoom level OUT OF RANGE".into()),
                 ErrorKind::NotFound,
+                is_not_found,
+            ),
+            (
+                "OutOfBounds structured",
+                TilerError::OutOfBounds("zoom level OUT OF RANGE".into()),
+                ErrorKind::OutOfBounds,
                 is_oob,
             ),
             (

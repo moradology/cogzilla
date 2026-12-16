@@ -732,7 +732,7 @@ async fn sample_pmtiles_point_inner<S: CogBlockStore>(
             ));
         }
         if !archive.header.point_within_bounds(norm_lon, lat) {
-            return Err(TilerError::NotFound(format!(
+            return Err(TilerError::OutOfBounds(format!(
                 "point ({orig_px}, {orig_py}) is outside PMTiles archive bounds"
             )));
         }
@@ -740,7 +740,7 @@ async fn sample_pmtiles_point_inner<S: CogBlockStore>(
         let z = match z_override {
             Some(zv) => {
                 if zv < archive.header.min_zoom || zv > archive.header.max_zoom {
-                    return Err(TilerError::NotFound(format!(
+                    return Err(TilerError::OutOfBounds(format!(
                         "zoom z={zv} outside PMTiles zoom range {}..={}",
                         archive.header.min_zoom, archive.header.max_zoom
                     )));

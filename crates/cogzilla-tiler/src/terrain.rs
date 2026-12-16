@@ -72,7 +72,7 @@ pub async fn render_cog_terrain_tile<S: CogBlockStore>(
     let tms_def = terrain_tms()?;
     let TileCoord { z, x, y } = req.tile;
     let tb = tms_def.tile_bounds(z, x, y, 0.0, 256).ok_or_else(|| {
-        TilerError::NotFound(format!("tile {z}/{x}/{y} is outside {TERRAIN_TMS}"))
+        TilerError::OutOfBounds(format!("tile {z}/{x}/{y} is outside {TERRAIN_TMS}"))
     })?;
     let mut any = false;
     for c in cogs {

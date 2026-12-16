@@ -485,8 +485,8 @@ async fn handle_mosaic_catalog_points_and_profile_cover_in_and_out_of_bounds() {
             .await
             .unwrap_err();
     assert!(
-        matches!(err, TilerError::NotFound(ref msg) if msg.contains("completely outside mosaic bounds")),
-        "expected NotFound outside mosaic bounds, got {err:?}"
+        matches!(err, TilerError::OutOfBounds(ref msg) if msg.contains("completely outside mosaic bounds")),
+        "expected OutOfBounds outside mosaic bounds, got {err:?}"
     );
 
     // Empty catalog also hits the mosaic-bounds NotFound branch directly.
@@ -496,8 +496,8 @@ async fn handle_mosaic_catalog_points_and_profile_cover_in_and_out_of_bounds() {
             .await
             .unwrap_err();
     assert!(
-        matches!(empty_err, TilerError::NotFound(ref msg) if msg.contains("completely outside mosaic bounds")),
-        "expected NotFound outside mosaic bounds, got {empty_err:?}"
+        matches!(empty_err, TilerError::OutOfBounds(ref msg) if msg.contains("completely outside mosaic bounds")),
+        "expected OutOfBounds outside mosaic bounds, got {empty_err:?}"
     );
 }
 

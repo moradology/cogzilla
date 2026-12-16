@@ -757,7 +757,7 @@ pub async fn query_mosaic_tile_assets(
     params: &CatalogFilterParams,
 ) -> Result<Vec<String>, TilerError> {
     if z > 30 {
-        return Err(TilerError::NotFound(format!(
+        return Err(TilerError::OutOfBounds(format!(
             "invalid zoom level z={z} (expected 0..=30)"
         )));
     }
@@ -766,7 +766,7 @@ pub async fn query_mosaic_tile_assets(
     let (_, grouped) = if tms == "WebMercatorQuad" {
         let max_xy = 1u64 << (z as u32);
         if (x as u64) >= max_xy || (y as u64) >= max_xy {
-            return Err(TilerError::NotFound(format!(
+            return Err(TilerError::OutOfBounds(format!(
                 "tile coordinate ({x}, {y}) out of range for WebMercatorQuad z={z} (expected x, y < {max_xy})"
             )));
         }
@@ -777,7 +777,7 @@ pub async fn query_mosaic_tile_assets(
         let tb = tms_def
             .tile_bounds(z, x, y, buffer, tile_size)
             .ok_or_else(|| {
-                TilerError::NotFound(format!(
+                TilerError::OutOfBounds(format!(
                     "tile coordinate ({z}/{x}/{y}) out of range for TileMatrixSet '{tms}'"
                 ))
             })?;
@@ -799,7 +799,7 @@ pub fn empty_mosaic_tile_error(
 ) -> TilerError {
     let mb = mosaic.effective_bounds_wgs84();
     if !crate::stac::server_helpers::wgs84_boxes_intersect(tile_wgs, mb) {
-        return TilerError::NotFound(format!(
+        return TilerError::OutOfBounds(format!(
             "Tile {tms}/{z}/{x}/{y} is outside mosaic bounds [{:.6}, {:.6}, {:.6}, {:.6}]",
             mb[0], mb[1], mb[2], mb[3]
         ));

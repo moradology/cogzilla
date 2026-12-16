@@ -498,7 +498,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 ));
             }
             let Some(norm_lon) = cogzilla_proj::normalize_geographic_lon(lon) else {
-                return Err(TilerError::NotFound(format!(
+                return Err(TilerError::OutOfBounds(format!(
                     "point ({lon}, {lat}) is outside dataset bounds"
                 )));
             };
@@ -529,7 +529,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
             });
             let results = futures_util::future::try_join_all(futs).await?;
             if results.iter().all(|(s, _)| s.blocks_fetched == 0) {
-                return Err(TilerError::NotFound(format!(
+                return Err(TilerError::OutOfBounds(format!(
                     "point ({lon}, {lat}) is outside dataset bounds"
                 )));
             }

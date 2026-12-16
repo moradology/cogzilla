@@ -86,7 +86,7 @@ pub fn combine_epoch_bboxes(
         };
     }
     if !acc.iter().all(|v| v.is_finite()) || acc[0] >= acc[2] || acc[1] >= acc[3] {
-        return Err(TilerError::NotFound(
+        return Err(TilerError::OutOfBounds(
             "multi-epoch STAC items have no spatial overlap".into(),
         ));
     }
@@ -118,7 +118,7 @@ pub fn check_epoch_bounds_overlap(
         EpochFootprintMode::Union => epoch_hit.iter().any(|&h| h),
     };
     if !ok {
-        return Err(TilerError::NotFound(
+        return Err(TilerError::OutOfBounds(
             "query bounds are outside multi-epoch STAC overlap".into(),
         ));
     }

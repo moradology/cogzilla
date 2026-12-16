@@ -61,7 +61,7 @@ pub(super) fn build_tile_geobox_with_margin(
     tile_size: u32,
     margin: cogzilla_tiler::HalfPixels,
 ) -> Result<TileGridPlan, TilerError> {
-    let oob = || TilerError::NotFound(format!("Tile {z}/{x}/{y} is outside {tms_name} matrix"));
+    let oob = || TilerError::OutOfBounds(format!("Tile {z}/{x}/{y} is outside {tms_name} matrix"));
     if margin.units().is_multiple_of(2) {
         let geobox = cogzilla_tiler::GeoBox::from_tms_tile(tms_def, z, x, y, Some(tile_size))
             .map_err(|_| oob())?;

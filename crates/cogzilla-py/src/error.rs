@@ -73,34 +73,6 @@ create_exception!(
     "Raised when a request exceeds a configured size, memory, or response limit."
 );
 
-/// The tiler also forwards missing Zarr paths as plain NotFound messages. Only
-/// interpret bounds phrases in diagnostics with a spatial subject.
-fn is_out_of_bounds_message(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    let Some((subject, detail)) = lower.split_once(' ') else {
-        return false;
-    };
-    matches!(
-        subject,
-        "point"
-            | "tile"
-            | "bbox"
-            | "zoom"
-            | "longitude"
-            | "latitude"
-            | "observer"
-            | "profile"
-            | "query"
-            | "request"
-            | "requested"
-            | "bounds"
-    ) && (detail
-        .split_ascii_whitespace()
-        .any(|word| word == "outside")
-        || detail.contains("out of bounds")
-        || detail.contains("out of range"))
-}
-
 fn kind_to_py_err(kind: ErrorKind, msg: String, fallback_is_io: bool) -> PyErr {
     match kind {
         ErrorKind::OutOfBounds => OutOfBoundsError::new_err(msg),
@@ -123,11 +95,6 @@ fn tiler_err_ref(err: &TilerError) -> PyErr {
         TilerError::Empty => CogzillaError::new_err(err.to_string()),
         TilerError::Io(io) => io_err_ref(io),
         TilerError::Zarr(z) => zarr_err_ref(z),
-        TilerError::NotFound(msg) | TilerError::Catalog(CatalogError::NotFound(msg))
-            if is_out_of_bounds_message(msg) =>
-        {
-            OutOfBoundsError::new_err(msg.clone())
-        }
         TilerError::Catalog(CatalogError::NotFound(msg)) => NotFoundError::new_err(msg.clone()),
         TilerError::Catalog(
             CatalogError::BadRequest(msg)

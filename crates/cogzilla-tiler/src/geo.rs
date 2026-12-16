@@ -207,12 +207,12 @@ pub fn coord_to_lonlat(
 ) -> Result<(f64, f64), TilerError> {
     let (lon, lat) = raw_coord_to_wgs84(x, y, coord_crs)?;
     if lat.abs() > 90.0 {
-        return Err(TilerError::NotFound(format!(
+        return Err(TilerError::OutOfBounds(format!(
             "point ({x}, {y}) is outside dataset bounds"
         )));
     }
     let Some(norm_lon) = cogzilla_proj::normalize_geographic_lon(lon) else {
-        return Err(TilerError::NotFound(format!(
+        return Err(TilerError::OutOfBounds(format!(
             "point ({x}, {y}) is outside dataset bounds"
         )));
     };
@@ -233,7 +233,7 @@ pub fn bbox_to_wgs84(bbox: [f64; 4], coord_crs: Option<&CrsModel>) -> Result<[f6
             .ok()
             .map(cogzilla_proj::Bounds::to_array)
             .ok_or_else(|| {
-                TilerError::NotFound(format!(
+                TilerError::OutOfBounds(format!(
                     "bbox {bbox:?} is outside Mollweide projection domain"
                 ))
             });

@@ -911,7 +911,7 @@ async fn sample_pmtiles_point_rgb_rgba_terrain_and_mvt() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(oob_err, TilerError::NotFound(_)));
+    assert!(matches!(oob_err, TilerError::OutOfBounds(_)));
 
     // Interior sparse hole (1/0/0 absent inside bounds spanning 1/1/0 and 1/0/1) -> NoContent.
     let mut sparse_builder = PmTilesBuilder::new(TileType::Png)
