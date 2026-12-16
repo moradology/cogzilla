@@ -122,7 +122,17 @@ impl OutputEncoding<f64> {
         nodata: Option<cogzilla_raster::ScalarValue>,
     ) -> Self {
         let sample = geotiff_sample(kind);
-        let sentinel = nodata.and_then(|v| Sentinel::from_scalar(sample, v));
+        let sentinel = nodata
+            .filter(|v| match kind {
+                SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12 => {
+                    kind.storable_range().is_none_or(|(lo, hi)| {
+                        let f = v.as_f64();
+                        f.is_finite() && f >= lo && f <= hi
+                    })
+                }
+                _ => true,
+            })
+            .and_then(|v| Sentinel::from_scalar(sample, v));
         let fill = nodata.filter(|_| sentinel.is_some()).map(|v| v.as_f64());
         let tag = if mask {
             None

@@ -498,7 +498,11 @@ pub(crate) async fn sample_exact_stack<S: CogBlockStore>(
         };
         match sample_exact_into(engine, cog, &sub, &mut stack, plane, None).await {
             // The stack starts with NaN/None planes. Leave missed slots untouched.
-            Err(TilerError::NotFound(_)) if hits > 0 || plane + 1 < slots.len() => continue,
+            Err(TilerError::NotFound(_) | TilerError::OutOfBounds(_))
+                if hits > 0 || plane + 1 < slots.len() =>
+            {
+                continue;
+            }
             result => result?,
         }
         hits += 1;
@@ -573,31 +577,30 @@ async fn sample_exact_into<S: CogBlockStore>(
         && target_ry > 0.0)
         .then_some((target_rx, target_ry));
     let ifd = &cog.index.ifds[ifd_idx];
-    let direct_grid = native_preview
-        || (resample.is_footprint()
-            && dst_crs == &crs
-            && rpc_ctx.is_none()
-            && req.poly_mask.is_none()
-            && crate::geo::full_grid_bbox(ifd, bbox));
-    // Source-pixel footprint of one output pixel, for widened kernels and footprint modes.
-    let footprint = (!direct_grid && rpc_ctx.is_none() && resample.is_footprint())
-        .then(|| crate::geo::PixelFootprint::for_rotated_ifd(ifd, &crs, dst_crs, bbox, dlx, dly))
-        .flatten();
+    let crate::bbox::geom::FootprintGridParams {
+        direct_grid,
+        footprint,
+        scale_x_f64,
+        scale_y_f64,
+    } = crate::bbox::geom::resolve_footprint_grid_params(
+        cog,
+        ifd,
+        &crs,
+        dst_crs,
+        bbox,
+        None,
+        dlx,
+        dly,
+        w,
+        h,
+        native_preview,
+        resample,
+        req.poly_mask.is_some(),
+        rpc_ctx.as_ref(),
+        target_rx,
+        target_ry,
+    );
     let oblique = footprint.filter(|p| p.oblique());
-    let (scale_x_f64, scale_y_f64) = if direct_grid {
-        (ifd.width as f64 / w as f64, ifd.height as f64 / h as f64)
-    } else if let Some(fp) = footprint {
-        fp.extent()
-    } else if let Some((rx, ry)) = target_res {
-        let ifd_rx = ifd.pixel_to_crs.a.hypot(ifd.pixel_to_crs.d);
-        let ifd_ry = ifd.pixel_to_crs.b.hypot(ifd.pixel_to_crs.e);
-        (
-            if ifd_rx > 0.0 { rx / ifd_rx } else { 1.0 },
-            if ifd_ry > 0.0 { ry / ifd_ry } else { 1.0 },
-        )
-    } else {
-        (1.0, 1.0)
-    };
     let (scale_x, scale_y) = (scale_x_f64 as f32, scale_y_f64 as f32);
     let widen_kernel = cogzilla_kernel::kernel_widens(resample, scale_x, scale_y);
     let is_footprint_mode = resample.is_footprint();

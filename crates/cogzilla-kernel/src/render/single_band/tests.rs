@@ -1853,9 +1853,23 @@ fn bilinear_preserves_negative_zero_bits_and_handles_i32_max_saturated_coords() 
 
 // Expected samples are computed from the original typed arrays, independently of
 // BandData accessors and the generic renderer. Both rows are identical.
-fn check_wide_samples(blk: &DecodedBand, nd: f64, raw: [Option<f64>; 8]) {
+fn check_wide_samples(
+    blk: &DecodedBand,
+    nd: f64,
+    raw: [Option<cogzilla_raster::ScalarValue>; 8],
+) {
     let blocks = [Some(blk)];
     let xs = std::array::from_fn::<_, 8, _>(|i| i as f32);
+    let unpack = |v: cogzilla_raster::ScalarValue, scale: Option<(f64, f64)>| match (v, scale) {
+        (cogzilla_raster::ScalarValue::I64(i), Some((s, o))) => {
+            cogzilla_raster::unpack_int_f64(i128::from(i), s, o)
+        }
+        (cogzilla_raster::ScalarValue::U64(u), Some((s, o))) => {
+            cogzilla_raster::unpack_int_f64(i128::from(u), s, o)
+        }
+        (v, Some((s, o))) => v.as_f64() * s + o,
+        (v, None) => v.as_f64(),
+    };
     for scale in [
         None,
         Some((1.0, -16_777_216.0)),
@@ -1866,7 +1880,7 @@ fn check_wide_samples(blk: &DecodedBand, nd: f64, raw: [Option<f64>; 8]) {
         if let Some((s, o)) = scale {
             src = src.with_scale_offset_f64(s, o);
         }
-        let expected = raw.map(|v| v.map_or(f64::NAN, |v| scale.map_or(v, |(s, o)| v * s + o)));
+        let expected = raw.map(|v| v.map_or(f64::NAN, |v| unpack(v, scale)));
         let mut row = [0.; 8];
         src.read_row_segment(0, 0, &mut row);
         let mut nearest = [0.; 8];
@@ -1932,7 +1946,7 @@ fn check_wide_samples(blk: &DecodedBand, nd: f64, raw: [Option<f64>; 8]) {
                 bilinear[i]
             );
             let want = raw[i].map_or(f32::NAN, |v| {
-                scale.map_or(v, |(s, o)| v * f64::from(s as f32) + f64::from(o as f32)) as f32
+                unpack(v, scale.map(|(s, o)| (f64::from(s as f32), f64::from(o as f32)))) as f32
             });
             assert!(rect[i].to_bits() == want.to_bits() || (rect[i].is_nan() && want.is_nan()));
         }
@@ -1956,7 +1970,7 @@ fn wide_float_native_oracle() {
         check_wide_samples(
             &blk,
             nd,
-            values.map(|v| (v != nd && !v.is_nan()).then_some(v)),
+            values.map(|v| (v != nd && !v.is_nan()).then_some(cogzilla_raster::ScalarValue::F64(v))),
         );
     }
 }
@@ -1996,20 +2010,20 @@ fn wide_integer_native_oracle() {
         check_wide_samples(
             &blk,
             nd as f64,
-            signed.map(|v| (i128::from(v) != nd).then_some(v as f64)),
+            signed.map(|v| (i128::from(v) != nd).then_some(cogzilla_raster::ScalarValue::I64(v))),
         );
         let blk = u64_band(8, 2, None, |x, _| unsigned[x as usize]);
         check_wide_samples(
             &blk,
             nd as f64,
-            unsigned.map(|v| (i128::from(v) != nd).then_some(v as f64)),
+            unsigned.map(|v| (i128::from(v) != nd).then_some(cogzilla_raster::ScalarValue::U64(v))),
         );
     }
     let blk = u64_band(8, 2, Some(u64::MAX), |x, _| unsigned[x as usize]);
     check_wide_samples(
         &blk,
         0.1,
-        unsigned.map(|v| (v != u64::MAX).then_some(v as f64)),
+        unsigned.map(|v| (v != u64::MAX).then_some(cogzilla_raster::ScalarValue::U64(v))),
     );
 }
 

@@ -12,7 +12,7 @@ use crate::engine_stats::EngineStats;
 use crate::gpu::GpuBackend;
 
 use super::cache::{ZarrCaches, ZarrSourceRevision};
-use super::selection::{ZarrBandSelection, effective_zarr_nodata};
+use super::selection::ZarrBandSelection;
 
 #[derive(Debug)]
 pub(super) struct AdmittedWindow {
@@ -122,8 +122,28 @@ impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
         unscale: bool,
         gpu: Option<&dyn TemporalCubeGpu>,
     ) -> Result<GridBlocks, ZarrError> {
+        self.read_grid_scalar(
+            selection,
+            grid,
+            caps,
+            nodata.map(cogzilla_raster::ScalarValue::F64),
+            unscale,
+            gpu,
+        )
+        .await
+    }
+
+    pub(super) async fn read_grid_scalar(
+        self,
+        selection: &ZarrBandSelection,
+        grid: &super::grid_coords::BuiltZarrRectCoords,
+        caps: &ZarrCaps,
+        nodata: Option<cogzilla_raster::ScalarValue>,
+        unscale: bool,
+        gpu: Option<&dyn TemporalCubeGpu>,
+    ) -> Result<GridBlocks, ZarrError> {
         let read = |x0, x1| {
-            self.read_window(
+            self.read_window_scalar(
                 selection,
                 (x0, grid.wy0, x1, grid.wy1),
                 16,
@@ -149,16 +169,18 @@ impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
                 high.grid_w += low.grid_w;
                 let time_chunks = match selection {
                     ZarrBandSelection::Single(_) => 1,
-                    ZarrBandSelection::Temporal(plan) => cogzilla_zarr::TemporalChunkPlan::new(
-                        meta,
-                        dims,
-                        plan.time_axis,
-                        &plan.pinned,
-                        &plan.slices,
-                        nodata,
-                        unscale,
-                    )?
-                    .num_time_chunks(),
+                    ZarrBandSelection::Temporal(plan) => {
+                        cogzilla_zarr::TemporalChunkPlan::new_scalar(
+                            meta,
+                            dims,
+                            plan.time_axis,
+                            &plan.pinned,
+                            &plan.slices,
+                            nodata,
+                            unscale,
+                        )?
+                        .num_time_chunks()
+                    }
                 };
                 high.check_caps_for_time_chunks(meta, caps, time_chunks)?;
                 split = Some(gap);
@@ -189,6 +211,24 @@ impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
         caps: &ZarrCaps,
         nodata: Option<f64>,
     ) -> Result<Option<serde_json::Number>, ZarrError> {
+        self.read_integer_point_scalar(
+            pinned,
+            col,
+            row,
+            caps,
+            nodata.map(cogzilla_raster::ScalarValue::F64),
+        )
+        .await
+    }
+
+    pub(super) async fn read_integer_point_scalar(
+        self,
+        pinned: &[(usize, u64)],
+        col: i32,
+        row: i32,
+        caps: &ZarrCaps,
+        nodata: Option<cogzilla_raster::ScalarValue>,
+    ) -> Result<Option<serde_json::Number>, ZarrError> {
         let var = self.sel_var;
         let (x, y) = (col as u32, row as u32);
         let window = cogzilla_zarr::ChunkWindow::from_pixel_window_dims(
@@ -213,9 +253,10 @@ impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
                 .with_slices(&var.dims, pinned)
                 .with_concurrency(1)
                 .with_caps(*caps)
+                .with_nodata_scalar(nodata)
                 .read_chunk_window_exact_int64_with_probe(
                     self.store,
-                    nodata,
+                    None,
                     &crate::work::current_cancel_probe(),
                 )
                 .await?;
@@ -228,14 +269,38 @@ impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
 
     /// Read a 2-D spatial window `(x0, y0, x1, y1)` for a single or temporal band selection and
     /// record decoded/cached chunk metrics in [`ZarrCaches`].
+    #[cfg(any(feature = "zonal", test))]
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn read_window(
+        self,
+        selection: &ZarrBandSelection,
+        rect: (u32, u32, u32, u32),
+        max_concurrency: usize,
+        caps: &ZarrCaps,
+        nodata: Option<f64>,
+        unscale: bool,
+        gpu: Option<&dyn TemporalCubeGpu>,
+    ) -> Result<AdmittedWindow, ZarrError> {
+        self.read_window_scalar(
+            selection,
+            rect,
+            max_concurrency,
+            caps,
+            nodata.map(cogzilla_raster::ScalarValue::F64),
+            unscale,
+            gpu,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn read_window_scalar(
         self,
         selection: &ZarrBandSelection,
         (x0, y0, x1, y1): (u32, u32, u32, u32),
         max_concurrency: usize,
         caps: &ZarrCaps,
-        nodata: Option<f64>,
+        nodata: Option<cogzilla_raster::ScalarValue>,
         unscale: bool,
         gpu: Option<&dyn TemporalCubeGpu>,
     ) -> Result<AdmittedWindow, ZarrError> {
@@ -266,7 +331,10 @@ impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
                 .with_slices(&self.sel_var.dims, pinned)
                 .with_concurrency(max_concurrency)
                 .with_caps(*caps)
-                .with_nodata_override(effective_zarr_nodata(self.sel_var.meta.dtype, nodata))
+                .with_nodata_scalar(super::selection::effective_zarr_nodata_scalar(
+                    self.sel_var.meta.dtype,
+                    nodata,
+                ))
                 .with_unscale(unscale)
                 .read_chunk_window_with_lease(self.store, &probe, &mut lease)
                 .await?
@@ -294,7 +362,10 @@ impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
                 .with_params(plan.params)
                 .with_concurrency(max_concurrency)
                 .with_caps(*caps)
-                .with_nodata_override(effective_zarr_nodata(self.sel_var.meta.dtype, nodata))
+                .with_nodata_scalar(super::selection::effective_zarr_nodata_scalar(
+                    self.sel_var.meta.dtype,
+                    nodata,
+                ))
                 .with_unscale(unscale)
                 .read_temporal_window_with_gpu_and_probe(self.store, gpu, &probe)
                 .await?
@@ -379,17 +450,17 @@ impl<'a, Z: ZarrStore> ZarrExecCtx<'a, Z> {
 
     /// Read a 2-D spatial window using this execution context's temporal GPU backend (if any).
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn read_window(
+    pub(super) async fn read_window_scalar(
         self,
         selection: &ZarrBandSelection,
         rect: (u32, u32, u32, u32),
         max_concurrency: usize,
         caps: &ZarrCaps,
-        nodata: Option<f64>,
+        nodata: Option<cogzilla_raster::ScalarValue>,
         unscale: bool,
     ) -> Result<AdmittedWindow, ZarrError> {
         self.var
-            .read_window(
+            .read_window_scalar(
                 selection,
                 rect,
                 max_concurrency,

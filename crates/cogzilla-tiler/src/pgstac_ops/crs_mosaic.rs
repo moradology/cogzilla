@@ -314,14 +314,15 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
                     count
                 };
                 let can_use_f64 = raw_values
-                    && !p.unscale
-                    && crate::output::select::supports_exact_f64_resample(resample)
-                    && matches!(
-                        bands,
-                        RenderStyle::SingleBand { .. }
-                            | RenderStyle::Rgb { .. }
-                            | RenderStyle::MultiBand { .. }
-                    );
+                    && crate::exact_f64::select_exact_f64_bands(
+                        &bands,
+                        None,
+                        OutputFormat::NpyF64,
+                        resample,
+                        p.unscale,
+                        false,
+                    )
+                    .is_some();
                 // First can switch precision on demand, using only scenes that
                 // can still contribute a value.
                 let widen_on_wide = can_use_f64 && method == Selection::First;

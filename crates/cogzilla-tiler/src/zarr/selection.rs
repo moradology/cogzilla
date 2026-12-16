@@ -30,6 +30,23 @@ pub fn effective_zarr_nodata(dtype: SampleType, nodata: Option<f64>) -> Option<f
     })
 }
 
+/// Scalar-precision variant of [`effective_zarr_nodata`] preserving exact 64-bit integer
+/// overrides above `2^53` (#3321).
+pub(super) fn effective_zarr_nodata_scalar(
+    dtype: SampleType,
+    nodata: Option<cogzilla_raster::ScalarValue>,
+) -> Option<cogzilla_raster::ScalarValue> {
+    nodata.map(|nd| {
+        if dtype == SampleType::Float16 && !nd.as_f64().is_nan() {
+            cogzilla_raster::ScalarValue::F64(f64::from(cogzilla_codec::quantize_f16_nodata(
+                nd.as_f64() as f32,
+            )))
+        } else {
+            nd
+        }
+    })
+}
+
 /// Resolved single-band Zarr algorithm.
 #[derive(Clone, Debug)]
 pub enum ZarrAlg {
@@ -211,6 +228,9 @@ impl ZarrRenderSpec {
 pub struct ZarrRenderOpts {
     pub unscale: bool,
     pub nodata: Option<f64>,
+    /// Exact scalar nodata override preserving 64-bit integer precision above `2^53` (#3321).
+    /// Takes precedence over `nodata` when set.
+    pub nodata_scalar: Option<cogzilla_raster::ScalarValue>,
     pub resample: ResampleMode,
     pub complex_mode: Option<ComplexMode>,
     pub rescale: Option<(f32, f32)>,
@@ -220,11 +240,21 @@ pub struct ZarrRenderOpts {
     pub tiff_options: GeoTiffWriteOptions,
 }
 
+impl ZarrRenderOpts {
+    /// Return the exact scalar nodata override if set, falling back to `nodata` as `ScalarValue::F64`.
+    #[inline]
+    pub fn effective_nodata_scalar(&self) -> Option<cogzilla_raster::ScalarValue> {
+        self.nodata_scalar
+            .or_else(|| self.nodata.map(cogzilla_raster::ScalarValue::F64))
+    }
+}
+
 impl Default for ZarrRenderOpts {
     fn default() -> Self {
         Self {
             unscale: false,
             nodata: None,
+            nodata_scalar: None,
             resample: ResampleMode::Bilinear,
             complex_mode: None,
             rescale: None,

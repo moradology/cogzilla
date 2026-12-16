@@ -5,8 +5,7 @@ use crate::http::parsing::{
 };
 use crate::http::query::types::{
     ParsedQuery, QueryErrorKind, QueryParseError, RescaleSpec, parse_histogram_bins_spec,
-    parse_histogram_range_spec, parse_nodata_value, parse_resample_mode,
-    validate_stac_datetime_range,
+    parse_histogram_range_spec, parse_resample_mode, validate_stac_datetime_range,
 };
 use crate::http::query::{decode_non_empty, push_sel_spec};
 use cogzilla_tiler::ColormapName;
@@ -185,22 +184,13 @@ pub(super) fn parse_extended_param(
         "color_formula" => pq.color_formula = Some(percent_decode(v)),
         "nodata" => {
             let decoded = percent_decode(v);
-            match parse_nodata_value(&decoded) {
-                Some(nd) => {
-                    pq.nodata = Some(nd);
-                    let trimmed = decoded.trim();
-                    let int_tok = match trimmed.split_once('.') {
-                        Some((head, frac))
-                            if !frac.is_empty() && frac.bytes().all(|b| b == b'0') =>
-                        {
-                            head
-                        }
-                        _ => trimmed,
-                    };
-                    pq.nodata_i64 = int_tok.parse::<i64>().ok();
-                    pq.nodata_u64 = int_tok.parse::<u64>().ok();
+            match cogzilla_tiler::ScalarValue::parse_nodata(&decoded) {
+                Ok(sv) => {
+                    pq.nodata = Some(sv.as_f64());
+                    pq.nodata_i64 = sv.exact_i64();
+                    pq.nodata_u64 = sv.exact_u64();
                 }
-                None => bad("expected a number, nan, inf, or -inf"),
+                Err(_) => bad("expected a number, nan, inf, or -inf"),
             }
         }
         "unscale" => set_bool(&mut pq.unscale, v, &mut bad),

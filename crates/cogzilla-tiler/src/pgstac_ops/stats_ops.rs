@@ -231,7 +231,7 @@ async fn read_stats_asset_planes<T: PlaneFloat, S: CogBlockStore>(
                 .collect();
             Ok(Some((plan.planes_typed(&read), described)))
         }
-        Err(TilerError::NotFound(_)) => Ok(None),
+        Err(TilerError::NotFound(_) | TilerError::OutOfBounds(_)) => Ok(None),
         Err(e) => Err(e),
     }
 }

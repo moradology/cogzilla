@@ -2022,7 +2022,7 @@ fn copy_band_data_rect<F: CopyFloat>(
     data: &cogzilla_codec::BandData,
     g: RectCopyGeom,
     dst: &mut [F],
-    nodata_override: Option<f64>,
+    nodata_override: Option<cogzilla_raster::ScalarValue>,
     scale_offset: Option<(f64, f64)>,
     reject_non_finite: bool,
 ) {
@@ -2043,7 +2043,8 @@ fn copy_band_data_rect<F: CopyFloat>(
         return;
     }
 
-    let nd_ovr = nodata_override.filter(|nd| !nd.is_nan());
+    let nd_scalar = nodata_override.filter(|nd| !nd.as_f64().is_nan());
+    let nd_ovr = nd_scalar.map(cogzilla_raster::ScalarValue::as_f64);
 
     match data {
         BandData::F32(slab) => F::copy_f32_rect(
@@ -2062,12 +2063,7 @@ fn copy_band_data_rect<F: CopyFloat>(
                 let s0 = (g.ly0 + dy) * g.src_stride + g.lx0;
                 let drow = &mut dst[(g.dst_y0 + dy) * g.dst_stride + g.dst_x0..][..g.copy_w];
                 for (dx, d) in drow.iter_mut().enumerate() {
-                        let value: F = native_sample(
-                        data,
-                        s0 + dx,
-                        nd_ovr.map(cogzilla_raster::ScalarValue::F64),
-                        scale_offset,
-                    );
+                    let value: F = native_sample(data, s0 + dx, nd_scalar, scale_offset);
                     *d = if reject_non_finite && !value.is_finite() {
                         F::NAN
                     } else {
@@ -2200,7 +2196,7 @@ pub fn copy_band_data_rect_to_f32_with_f64_scale(
         data,
         g,
         dst,
-        nodata_override,
+        nodata_override.map(cogzilla_raster::ScalarValue::F64),
         scale_offset,
         reject_non_finite,
     );
@@ -2243,7 +2239,7 @@ pub fn copy_band_data_rect_to_f64(
         data,
         g,
         dst,
-        nodata_override,
+        nodata_override.map(cogzilla_raster::ScalarValue::F64),
         scale_offset,
         reject_non_finite,
     );

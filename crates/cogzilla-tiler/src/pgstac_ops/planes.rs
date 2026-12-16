@@ -241,7 +241,7 @@ impl Window {
                     .await
                     {
                         Ok(planes) => planes,
-                        Err(TilerError::NotFound(_)) => {
+                        Err(TilerError::NotFound(_) | TilerError::OutOfBounds(_)) => {
                             vec![vec![T::NAN; side * side]; wanted.len()]
                         }
                         Err(e) => return Err(e),
@@ -339,7 +339,9 @@ impl Window {
                 .await
                 {
                     Ok(planes) => T::in_raster_type(planes, sample_type, unscale),
-                    Err(TilerError::NotFound(_)) => vec![vec![T::NAN; out.0 * out.1]; wanted.len()],
+                    Err(TilerError::NotFound(_) | TilerError::OutOfBounds(_)) => {
+                        vec![vec![T::NAN; out.0 * out.1]; wanted.len()]
+                    }
                     Err(e) => return Err(e),
                 }
             } else {
@@ -393,7 +395,9 @@ impl Window {
                 .await
                 {
                     Ok(read) => read,
-                    Err(TilerError::NotFound(_)) => vec![vec![T::NAN; own.0 * own.1]; all],
+                    Err(TilerError::NotFound(_) | TilerError::OutOfBounds(_)) => {
+                        vec![vec![T::NAN; own.0 * own.1]; all]
+                    }
                     Err(e) => return Err(e),
                 };
                 let mut planes: Vec<Vec<T>> = Vec::with_capacity(wanted.len());

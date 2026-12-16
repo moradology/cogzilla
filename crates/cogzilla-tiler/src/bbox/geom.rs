@@ -18,6 +18,93 @@ use crate::ortho::{OrthoOptions, PrefetchedDem, ResolvedCogRpc};
 use super::coord_map::BboxCoordMap;
 use cogzilla_kernel::{nearest_index, nearest_index_f64};
 
+/// Shared direct-grid / footprint / pixel-scale geometry resolved for both `f32` (`bbox/geom.rs`)
+/// and exact `f64` (`exact_f64.rs`) bbox/preview renderers (#3318).
+pub(crate) struct FootprintGridParams {
+    pub(crate) direct_grid: bool,
+    pub(crate) footprint: Option<crate::geo::PixelFootprint>,
+    pub(crate) scale_x_f64: f64,
+    pub(crate) scale_y_f64: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_footprint_grid_params(
+    primary: &OpenedCog,
+    ifd: &cogzilla_tiff::IfdMeta,
+    crs: &CrsModel,
+    dst_crs: &CrsModel,
+    bbox: [f64; 4],
+    dst_affine: Option<cogzilla_raster::Affine2D>,
+    dlx: f64,
+    dly: f64,
+    w: usize,
+    h: usize,
+    native_preview: bool,
+    resample: ResampleMode,
+    poly_mask_present: bool,
+    rpc_ctx: Option<&ResolvedCogRpc>,
+    target_rx: f64,
+    target_ry: f64,
+) -> FootprintGridParams {
+    // Compare forward transforms before inverting a large translated affine.
+    // Identity reads can use integer grid coordinates even for rotated grids.
+    let native_identity = dst_crs == crs
+        && rpc_ctx.is_none()
+        && ifd.gcp_poly.is_none()
+        && !poly_mask_present
+        && w == ifd.width as usize
+        && h == ifd.height as usize
+        && dst_affine.unwrap_or_else(|| {
+            cogzilla_raster::Affine2D::from_gdal([bbox[0], dlx, 0., bbox[3], 0., -dly])
+        }) == ifd.pixel_to_crs;
+    let native_footprint = resample.is_footprint()
+        && dst_crs == crs
+        && rpc_ctx.is_none()
+        && !poly_mask_present
+        && dst_affine.is_none()
+        && crate::geo::full_grid_bbox(ifd, bbox);
+    let direct_grid = native_preview || native_identity || native_footprint;
+    let footprint = (!direct_grid && rpc_ctx.is_none() && resample.is_footprint())
+        .then(|| {
+            let (dx, dy) = dst_affine.map_or((dlx, dly), |aff| (aff.a, -aff.e));
+            crate::geo::PixelFootprint::for_rotated_ifd(ifd, crs, dst_crs, bbox, dx, dy)
+        })
+        .flatten();
+    let (scale_x_f64, scale_y_f64) = if direct_grid {
+        (ifd.width as f64 / w as f64, ifd.height as f64 / h as f64)
+    } else if let Some(fp) = footprint {
+        fp.extent()
+    } else {
+        let (ifd_rx, ifd_ry) = if let Some(resolved) = rpc_ctx {
+            let full = primary.index.full_res();
+            let (rx0, ry0) = resolved.model.nominal_deg_per_px();
+            (
+                rx0 * (full.width as f64) / (ifd.width.max(1) as f64),
+                ry0 * (full.height as f64) / (ifd.height.max(1) as f64),
+            )
+        } else {
+            (
+                ifd.pixel_to_crs.a.hypot(ifd.pixel_to_crs.d),
+                ifd.pixel_to_crs.b.hypot(ifd.pixel_to_crs.e),
+            )
+        };
+        let scale = |target: f64, src: f64| {
+            if target.is_finite() && target > 0.0 && src > 0.0 {
+                target / src
+            } else {
+                1.0
+            }
+        };
+        (scale(target_rx, ifd_rx), scale(target_ry, ifd_ry))
+    };
+    FootprintGridParams {
+        direct_grid,
+        footprint,
+        scale_x_f64,
+        scale_y_f64,
+    }
+}
+
 pub(super) struct BboxGridGeom {
     pub(super) direct_grid: bool,
     pub(super) coord_map: BboxCoordMap,
@@ -417,60 +504,36 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         None
     };
 
-    // Compare forward transforms before inverting a large translated affine.
-    // Identity reads can use integer grid coordinates even for rotated grids.
-    let native_identity = dst_crs == crs
-        && rpc_ctx.is_none()
-        && ifd.gcp_poly.is_none()
-        && poly_mask.is_none()
-        && w == ifd.width as usize
-        && h == ifd.height as usize
-        && dst_affine.unwrap_or_else(|| {
-            cogzilla_raster::Affine2D::from_gdal([bbox[0], dlx, 0., bbox[3], 0., -dly])
-        }) == ifd.pixel_to_crs;
-    let native_footprint = resample.is_footprint()
-        && dst_crs == crs
-        && rpc_ctx.is_none()
-        && poly_mask.is_none()
-        && dst_affine.is_none()
-        && crate::geo::full_grid_bbox(ifd, bbox);
-    let direct_grid = native_preview || native_identity || native_footprint;
-    let footprint = (!direct_grid && rpc_ctx.is_none() && resample.is_footprint())
-        .then(|| {
-            let (dx, dy) = dst_affine.map_or((dlx, dly), |aff| (aff.a, -aff.e));
-            crate::geo::PixelFootprint::for_rotated_ifd(ifd, crs, dst_crs, bbox, dx, dy)
-        })
-        .flatten();
-    let (footprint_sx, footprint_sy) = if direct_grid {
-        (
-            (ifd.width as f64 / w as f64) as f32,
-            (ifd.height as f64 / h as f64) as f32,
-        )
-    } else if let Some(fp) = footprint {
-        let (sx, sy) = fp.extent();
-        (sx as f32, sy as f32)
+    let FootprintGridParams {
+        direct_grid,
+        footprint,
+        scale_x_f64,
+        scale_y_f64,
+    } = resolve_footprint_grid_params(
+        primary,
+        ifd,
+        crs,
+        dst_crs,
+        bbox,
+        dst_affine,
+        dlx,
+        dly,
+        w,
+        h,
+        native_preview,
+        resample,
+        poly_mask.is_some(),
+        rpc_ctx.as_ref(),
+        target_rx,
+        target_ry,
+    );
+    let (footprint_sx, footprint_sy) = if direct_grid || footprint.is_some() {
+        (scale_x_f64 as f32, scale_y_f64 as f32)
     } else {
-        let (ifd_rx, ifd_ry) = if let Some(ref resolved) = rpc_ctx {
-            let full = primary.index.full_res();
-            let (rx0, ry0) = resolved.model.nominal_deg_per_px();
-            (
-                rx0 * (full.width as f64) / (ifd.width.max(1) as f64),
-                ry0 * (full.height as f64) / (ifd.height.max(1) as f64),
-            )
-        } else {
-            (
-                ifd.pixel_to_crs.a.hypot(ifd.pixel_to_crs.d),
-                ifd.pixel_to_crs.b.hypot(ifd.pixel_to_crs.e),
-            )
-        };
-        let scale = |target: f64, src: f64| {
-            if target.is_finite() && src > 0.0 {
-                (target / src).max(1e-3) as f32
-            } else {
-                1.0
-            }
-        };
-        (scale(target_rx, ifd_rx), scale(target_ry, ifd_ry))
+        (
+            scale_x_f64.max(1e-3) as f32,
+            scale_y_f64.max(1e-3) as f32,
+        )
     };
 
     let is_footprint_mode = resample.is_footprint();

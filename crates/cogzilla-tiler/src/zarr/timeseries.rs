@@ -673,18 +673,18 @@ impl PreparedPointTimeseries {
             (px, py)
         };
         let norm_lon = normalize_geographic_lon(lon)
-            .ok_or_else(|| TilerError::NotFound(format!("longitude {px} out of range")))?;
+            .ok_or_else(|| TilerError::OutOfBounds(format!("longitude {px} out of range")))?;
 
         let proj = ZarrPointProjection::new(meta, dims.x_axis, dims.y_axis, geo)
             .map_err(zarr_err_to_tiler_err)?;
         let Some((col_f, row_f)) = proj.project_lonlat(norm_lon, lat) else {
-            return Err(TilerError::NotFound(format!(
+            return Err(TilerError::OutOfBounds(format!(
                 "point ({px}, {py}) outside Zarr dataset bounds"
             )));
         };
         let mut touched_chunks = HashSet::new();
         if !proj.collect_stencil(col_f, row_f, mode, &mut touched_chunks) {
-            return Err(TilerError::NotFound(format!(
+            return Err(TilerError::OutOfBounds(format!(
                 "point ({px}, {py}) outside Zarr dataset bounds"
             )));
         }

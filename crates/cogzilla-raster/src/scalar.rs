@@ -107,6 +107,20 @@ impl ScalarValue {
         }
     }
 
+    /// Canonical cache-key discriminator `(tag, bits)` distinguishing `I64`, `U64`, and `F64`
+    /// so adjacent 64-bit integers above `2^53` never collide in caches, while equal integer
+    /// values (e.g. `I64(5)` and `F64(5.0)`) canonicalize to the same key.
+    #[inline]
+    pub fn cache_key_bits(self) -> (u8, u64) {
+        if let Some(v) = self.exact_i64() {
+            (1, v as u64)
+        } else if let Some(v) = self.exact_u64() {
+            (2, v)
+        } else {
+            (3, self.as_f64().to_bits())
+        }
+    }
+
     /// Parse a nodata string (`"nan"`, `"inf"`, `"+inf"`, `"-inf"`, exact `i64`/`u64`, or finite `f64`).
     pub fn parse_nodata(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
@@ -119,10 +133,14 @@ impl ScalarValue {
         if trimmed.eq_ignore_ascii_case("-inf") {
             return Ok(Self::F64(f64::NEG_INFINITY));
         }
-        if let Ok(v) = trimmed.parse::<i64>() {
+        let int_tok = match trimmed.split_once('.') {
+            Some((head, frac)) if !frac.is_empty() && frac.bytes().all(|b| b == b'0') => head,
+            _ => trimmed,
+        };
+        if let Ok(v) = int_tok.parse::<i64>() {
             return Ok(Self::I64(v));
         }
-        if let Ok(v) = trimmed.parse::<u64>() {
+        if let Ok(v) = int_tok.parse::<u64>() {
             return Ok(Self::U64(v));
         }
         trimmed

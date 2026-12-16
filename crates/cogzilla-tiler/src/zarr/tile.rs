@@ -163,12 +163,12 @@ async fn render_zarr_tile_fast_256_with_ctx<Z: ZarrStore>(
     let wy1 = ((r1.max(0) as u32) + 1 + pad_y).min(ifd_h);
 
     let wb = ctx
-        .read_window(
+        .read_window_scalar(
             selection,
             (wx0, wy0, wx1, wy1),
             16,
             caps,
-            opts.nodata,
+            opts.effective_nodata_scalar(),
             opts.unscale,
         )
         .await?;
@@ -276,7 +276,7 @@ pub(crate) struct ZarrPointTarget {
     pub py: f64,
     pub coord_crs: Option<u16>,
     pub unscale: bool,
-    pub nodata: Option<f64>,
+    pub nodata: Option<cogzilla_raster::ScalarValue>,
     pub complex_mode: Option<ComplexMode>,
 }
 
@@ -352,7 +352,7 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
             && let ZarrBandSelection::Single(pinned) = selection
         {
             let n = ctx
-                .read_integer_point(pinned, col, row, caps, nodata)
+                .read_integer_point_scalar(pinned, col, row, caps, nodata)
                 .await?;
             values.push(n.as_ref().and_then(serde_json::Number::as_f64));
             exact_values.push(n);
@@ -360,7 +360,7 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
             continue;
         }
         let wb = ctx
-            .read_window(
+            .read_window_scalar(
                 selection,
                 (col as u32, row as u32, (col as u32) + 1, (row as u32) + 1),
                 1,
@@ -371,7 +371,14 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
             )
             .await?;
         let refs = wb.block_refs();
-        let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, unscale, nodata, selection);
+        let src = configure_band_source(
+            &wb,
+            &refs,
+            sel_var.meta.dtype,
+            unscale,
+            nodata.map(cogzilla_raster::ScalarValue::as_f64),
+            selection,
+        );
 
         let val = if sel_var.meta.dtype.is_complex() && !selection.is_temporal() {
             let cm = complex_mode.unwrap_or(ComplexMode::Amplitude);

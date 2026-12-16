@@ -543,7 +543,7 @@ pub async fn query_mosaic_point_native<S: CogBlockStore>(
             match query_cog_point_json(ctx, &cogs[0], lon, lat, unscale, None, &default_ortho).await
             {
                 Ok(p) => p,
-                Err(TilerError::NotFound(_)) => continue,
+                Err(TilerError::NotFound(_) | TilerError::OutOfBounds(_)) => continue,
                 Err(e) => return Err(e),
             }
         } else {

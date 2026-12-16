@@ -102,7 +102,7 @@ pub async fn fanout_stac_point_queries<S: CogBlockStore>(
         let (idx, pt_res) = res.map_err(|e| TilerError::BadRequest(format!("join error: {e}")))?;
         match pt_res {
             Ok(pt) => ordered[idx] = Some(pt),
-            Err(TilerError::NotFound(_))
+            Err(TilerError::NotFound(_) | TilerError::OutOfBounds(_))
                 if tolerate_not_found != Some(EpochFootprintMode::Intersection) => {}
             Err(e) => return Err(e),
         }

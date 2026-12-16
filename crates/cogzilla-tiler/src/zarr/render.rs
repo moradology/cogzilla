@@ -57,6 +57,9 @@ pub fn try_build_zarr_render_plan(
             | OutputFormat::RawRgba
     ) || is_visual_jxl)
         || !matches!(dst_epsg, 3857 | 4326)
+        || opts.effective_nodata_scalar().is_some_and(|s| {
+            !s.matches_nodata(cogzilla_raster::ScalarValue::F64(s.as_f64()))
+        })
     {
         return None;
     }
@@ -619,7 +622,14 @@ pub(super) async fn read_scalar_grid<Z: ZarrStore>(
         detail: "requested bbox/tile lies outside Zarr dataset bounds".into(),
     })?;
     let blocks = ctx
-        .read_grid(selection, &built, caps, opts.nodata, opts.unscale, gpu)
+        .read_grid_scalar(
+            selection,
+            &built,
+            caps,
+            opts.effective_nodata_scalar(),
+            opts.unscale,
+            gpu,
+        )
         .await?;
     Ok((built, blocks))
 }
@@ -787,9 +797,10 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
         .with_slices(&sel_var.dims, pinned)
         .with_concurrency(16)
         .with_caps(*caps)
+        .with_nodata_scalar(opts.effective_nodata_scalar())
         .read_chunk_window_exact_int64_with_probe(
             ctx.var.store,
-            opts.nodata,
+            None,
             &crate::work::current_cancel_probe(),
         )
         .await?;
@@ -815,11 +826,11 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
 
     let wb = ctx
         .var
-        .read_grid(
+        .read_grid_scalar(
             selection,
             &built,
             caps,
-            opts.nodata,
+            opts.effective_nodata_scalar(),
             opts.unscale,
             ctx.temporal_gpu(),
         )
@@ -937,11 +948,11 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
         } else {
             let wb_h = ctx
                 .var
-                .read_grid(
+                .read_grid_scalar(
                     selection,
                     &halo_built,
                     caps,
-                    opts.nodata,
+                    opts.effective_nodata_scalar(),
                     opts.unscale,
                     ctx.temporal_gpu(),
                 )

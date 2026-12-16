@@ -395,7 +395,7 @@ async fn prepared_point_timeseries_handles_single_batch_crs_errors_and_eval() {
             None,
             PointResample::Nearest,
         ),
-        Err(TilerError::NotFound(_))
+        Err(TilerError::OutOfBounds(_))
     ));
     assert!(matches!(
         PreparedPointTimeseries::prepare_single(
@@ -407,7 +407,7 @@ async fn prepared_point_timeseries_handles_single_batch_crs_errors_and_eval() {
             None,
             PointResample::Nearest,
         ),
-        Err(TilerError::NotFound(_))
+        Err(TilerError::OutOfBounds(_))
     ));
 
     // Batch with in-bounds + out-of-bounds + bilinear midpoint

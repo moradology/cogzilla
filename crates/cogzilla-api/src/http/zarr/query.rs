@@ -85,6 +85,7 @@ impl ZarrQuery {
         ZarrRenderOpts {
             unscale: c.unscale,
             nodata: c.nodata,
+            nodata_scalar: c.nodata_scalar(),
             resample: self.zp.resample,
             complex_mode: c.complex_mode,
             rescale: self.rescale.and_then(|r| r.as_numeric()),

@@ -329,11 +329,11 @@ mod async_tests {
 
         assert!(matches!(
             query_zarr_point_value(&temp, 50.0, 50.0, 50.0, 50.0, true, None).await,
-            Err(TilerError::NotFound(_))
+            Err(TilerError::OutOfBounds(_))
         ));
         assert!(matches!(
             query_zarr_point_value(&temp, f64::NAN, 0.0, f64::NAN, 0.0, true, None).await,
-            Err(TilerError::NotFound(_))
+            Err(TilerError::OutOfBounds(_))
         ));
 
         // Scaled array: unscale=true applies 0.5*v + 100.0 (f64 path); unscale=false returns raw.

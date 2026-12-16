@@ -693,12 +693,12 @@ pub(super) async fn handle_point(
     let reader = open_zarr_reader(engine, q, true, false).await?;
     let bands = resolve_zarr_band_selections(&reader, q)?;
     let pt = reader
-        .point_zarr_bands(
+        .point_zarr_bands_scalar(
             px,
             py,
             q.coord_crs,
             q.common.unscale,
-            q.common.nodata,
+            q.common.nodata_scalar(),
             q.common.complex_mode,
             &bands,
             q.common.expr_raw.as_deref(),

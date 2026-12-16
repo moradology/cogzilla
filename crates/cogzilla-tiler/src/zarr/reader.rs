@@ -1113,6 +1113,32 @@ impl<S: ByteStore> ZarrReader<S> {
         bands: &[(String, ZarrBandSelection)],
         expression: Option<&str>,
     ) -> Result<PointResult, ZarrError> {
+        self.point_zarr_bands_scalar(
+            px,
+            py,
+            coord_crs,
+            unscale,
+            nodata.map(cogzilla_raster::ScalarValue::F64),
+            complex_mode,
+            bands,
+            expression,
+        )
+        .await
+    }
+
+    /// Point query variant preserving exact 64-bit integer nodata overrides above `2^53` (#3321).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn point_zarr_bands_scalar(
+        &self,
+        px: f64,
+        py: f64,
+        coord_crs: Option<u16>,
+        unscale: bool,
+        nodata: Option<cogzilla_raster::ScalarValue>,
+        complex_mode: Option<ComplexMode>,
+        bands: &[(String, ZarrBandSelection)],
+        expression: Option<&str>,
+    ) -> Result<PointResult, ZarrError> {
         let sel_var = self.asset.selected_variable();
         query_zarr_point_bands_with_ctx(
             self.var_ctx(&sel_var),
