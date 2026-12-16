@@ -380,7 +380,25 @@ fn crs_from_cf_grid_mapping(
                 .unwrap_or(0.0),
         },
         "lambert_cylindrical_equal_area" => ProjectionMethod::CylindricalEqualArea {
-            lat_ts_deg: attr_f64(attrs, "standard_parallel").unwrap_or(0.0),
+            lat_ts_deg: if let Some(parallel) = attr_f64(attrs, "standard_parallel") {
+                parallel
+            } else if attrs.contains_key("scale_factor_at_projection_origin") {
+                let k0 = require_attr_f64(attrs, "scale_factor_at_projection_origin", name)?;
+                if !(k0 > 0.0 && k0 <= 1.0) {
+                    return Err(ZarrError::UnsupportedCrs {
+                        crs: name.to_string(),
+                        detail: "scale_factor_at_projection_origin must be in (0, 1]".into(),
+                    });
+                }
+                // Invert k0 = cos(phi) / sqrt(1 - e² sin²(phi)) for true-scale latitude.
+                // atan2 retains precision near the pole, where sin(phi) rounds to one.
+                ((1.0 - k0) * (1.0 + k0))
+                    .sqrt()
+                    .atan2(k0 * (1.0 - ellip.e2()).sqrt())
+                    .to_degrees()
+            } else {
+                0.0
+            },
             lon0_deg: attr_f64(attrs, "longitude_of_central_meridian").unwrap_or(0.0),
         },
         "equal_earth" => ProjectionMethod::EqualEarth {
@@ -464,7 +482,8 @@ fn crs_from_cf_grid_mapping(
                 lat0_deg,
                 lonc_deg,
                 alpha_deg,
-                gamma_deg: attr_f64(attrs, "rectified_grid_angle").unwrap_or(alpha_deg),
+                // Match pyproj's CF importer, which sets gamma independently of azimuth.
+                gamma_deg: attr_f64(attrs, "rectified_grid_angle").unwrap_or(90.0),
                 k0: attr_f64(attrs, "scale_factor_at_projection_origin").unwrap_or(1.0),
                 no_uoff: attrs
                     .get("no_uoff")
