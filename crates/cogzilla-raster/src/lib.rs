@@ -83,6 +83,8 @@ mod layout;
 pub use layout::RasterLayout;
 pub mod mercator;
 pub mod pansharpen;
+mod scalar;
+pub use scalar::ScalarValue;
 pub mod semantics;
 #[allow(unsafe_code)]
 pub mod slab;

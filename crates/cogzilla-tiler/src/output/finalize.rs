@@ -7,6 +7,54 @@ use cogzilla_kernel::OutputFormat;
 use crate::TilerError;
 use crate::encode::{GEOTIFF_CONTENT_TYPE, encode_auto_image};
 use crate::output::select::{ScientificJxlKind, try_wrap_geotiff_fmt_with_nodata};
+use cogzilla_raster::ScalarValue;
+
+/// Output-domain finalization policy shared across encoders (#3305).
+///
+/// Separates internal validity from serialized output masking so packed source nodata
+/// sentinels can never leak onto valid unscaled pixels and `return_mask=false` fills
+/// invalid samples consistently per band.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OutputPolicy {
+    pub return_mask: bool,
+    pub output_nodata: Option<ScalarValue>,
+}
+
+/// Finalize per-band `f32` planes against explicit per-band validity masks according to `policy`.
+///
+/// - When `policy.return_mask` is `true`, invalid samples become `f32::NAN` and a combined
+///   per-pixel validity mask (`255` if any band is valid, `0` otherwise) is returned.
+/// - When `policy.return_mask` is `false`, invalid samples in each band are filled with
+///   `policy.output_nodata` (if provided) or `0.0`, while valid samples (including valid
+///   unscaled `0.0`) are preserved untouched, and `None` is returned.
+pub fn finalize_masked_planes_f32(
+    planes: &mut [Vec<f32>],
+    band_valid: &[Vec<bool>],
+    policy: OutputPolicy,
+) -> Option<Vec<u8>> {
+    debug_assert_eq!(planes.len(), band_valid.len());
+    let pixels = planes.first().map_or(0, Vec::len);
+    let fill = if policy.return_mask {
+        f32::NAN
+    } else {
+        policy.output_nodata.map_or(0.0, |v| v.as_f64() as f32)
+    };
+    let mut pixel_mask = policy.return_mask.then(|| vec![0u8; pixels]);
+    for (plane, valid) in planes.iter_mut().zip(band_valid.iter()) {
+        for (i, (sample, &ok)) in plane.iter_mut().zip(valid.iter()).enumerate() {
+            if ok {
+                if let Some(mask) = pixel_mask.as_mut()
+                    && i < mask.len()
+                {
+                    mask[i] = 255;
+                }
+            } else {
+                *sample = fill;
+            }
+        }
+    }
+    pixel_mask
+}
 
 /// GeoTIFF options for [`try_wrap_geotiff_fmt_with_nodata`]: emit an uncompressed single-strip stage
 /// when a downstream typed retype pass will rewrite the final GeoTIFF (fallback paths that keep

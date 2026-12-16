@@ -862,6 +862,26 @@ impl DecodedTiffBand {
 }
 
 impl CogIndex {
+    /// Resolve `GDAL_NODATA` as an exact [`cogzilla_raster::ScalarValue`] preserving full
+    /// 64-bit integer precision above `2^53` without lossy `f64` narrowing (#3304).
+    pub fn scalar_nodata(&self) -> Option<cogzilla_raster::ScalarValue> {
+        let st = self.full_res().sample_type;
+        if let Some(sv) = self.typed_nodata(st)
+            && let Some(scalar) = cogzilla_raster::ScalarValue::from_sample(sv)
+        {
+            return Some(scalar);
+        }
+        if let Some(v) = self.nodata_i64 {
+            return Some(cogzilla_raster::ScalarValue::I64(v));
+        }
+        if let Some(v) = self.nodata_u64 {
+            return Some(cogzilla_raster::ScalarValue::U64(v));
+        }
+        self.nodata_f64
+            .or_else(|| self.nodata.map(f64::from))
+            .map(cogzilla_raster::ScalarValue::F64)
+    }
+
     /// Resolve the `GDAL_NODATA` sentinel as an exact typed [`SampleValue`] for `sample_type`,
     /// preserving full integer precision without lossy `f32` rounding.
     pub fn typed_nodata(&self, sample_type: SampleType) -> Option<SampleValue> {
