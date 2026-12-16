@@ -152,8 +152,9 @@ impl BandIndex {
     }
 }
 
-/// Limit for explicit render selections. Statistics and raw reads can have different limits.
-pub const MAX_BIDX_BANDS: usize = 15;
+/// Bound render fan-out even for repeated indices. At 64 bands one 256×256
+/// f64 canvas is 32 MiB. Larger grids are also subject to working-memory admission.
+pub const MAX_BIDX_BANDS: usize = 64;
 
 /// Validate a supplied selection. Callers handle omission separately.
 pub fn validate_bidx_selection(bands: &[u16], max_bands: usize) -> Result<(), String> {

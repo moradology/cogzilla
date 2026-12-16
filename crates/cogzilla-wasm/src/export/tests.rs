@@ -468,8 +468,9 @@ async fn plain_crop_rejects_invalid_explicit_bands_before_block_reads() {
         vec![],
         vec![0],
         vec![1, 0],
+        vec![1; cogzilla_tiler::MAX_BIDX_BANDS + 1],
+        vec![1; cogzilla_tiler::MAX_BIDX_BANDS],
         vec![1; 16],
-        vec![1; 15],
         vec![1],
     ] {
         let req: CogExportRequest = serde_json::from_value(serde_json::json!({
@@ -477,7 +478,7 @@ async fn plain_crop_rejects_invalid_explicit_bands_before_block_reads() {
         }))
         .unwrap();
         let result = engine.export_cog(url, &req).await;
-        if bands.is_empty() || bands.contains(&0) || bands.len() > 15 {
+        if bands.is_empty() || bands.contains(&0) || bands.len() > cogzilla_tiler::MAX_BIDX_BANDS {
             let err = result.unwrap_err();
             assert_eq!(err.code, WasmError::BAD_REQUEST);
             assert!(err.message.contains("bidx"));

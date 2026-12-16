@@ -1326,3 +1326,38 @@ async fn visual_rgb_folds_preserve_straight_alpha_3216() {
         }
     }
 }
+
+#[test]
+fn first_coverage_probe_sees_partial_holes_even_with_positive_mask() {
+    for (first, missing) in [(f32::NAN, true), (1.0, false)] {
+        let values = [first, 2.0];
+        let raw32: Vec<_> = values.into_iter().flat_map(f32::to_le_bytes).collect();
+        let raw64: Vec<_> = values
+            .into_iter()
+            .flat_map(|v| f64::from(v).to_le_bytes())
+            .collect();
+        let npy =
+            cogzilla_kernel::encode_npy_typed(&values, 2, 1, 1, SampleType::Float32, None, true);
+        let npy64 = cogzilla_kernel::encode_npy_typed_f64(
+            &values.map(f64::from),
+            2,
+            1,
+            1,
+            SampleType::Float64,
+            None,
+            true,
+        );
+        for (format, bytes) in [
+            (OutputFormat::RawF32, raw32.as_slice()),
+            (OutputFormat::RawF64, &raw64),
+            (OutputFormat::Npy, &npy),
+            (OutputFormat::NpyF64, &npy64),
+        ] {
+            assert_eq!(
+                masked_output_has_unfilled_pixels(format, bytes, 1),
+                missing,
+                "{format:?}"
+            );
+        }
+    }
+}

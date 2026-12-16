@@ -261,7 +261,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             match bands {
                 RenderStyle::MultiBand { .. } => {
                     return Err(TilerError::BadRequest(
-                        "multi-band bidx (2 or 4..=15 bands) is only supported for .tif, .npy, or .f32 output"
+                        "multi-band bidx (2 or 4+ bands) is only supported for .tif, .npy, or .f32 output"
                             .into(),
                     ));
                 }

@@ -54,7 +54,7 @@ fn per_scene_expression_staging_mean_of_square_equals_ten() {
 }
 
 #[test]
-fn first_selection_band2_alone_claims_whole_scene_tuple() {
+fn first_selection_fills_missing_bands_from_later_scenes() {
     // 2 bands, 2 pixels:
     // Scene 1: pixel 0 has band1=NaN, band2=5.0 (valid!); pixel 1 has both NaN.
     // Scene 2: pixel 0 has band1=100.0, band2=200.0; pixel 1 has band1=7.0, band2=8.0.
@@ -77,8 +77,7 @@ fn first_selection_band2_alone_claims_whole_scene_tuple() {
     assert!(acc.push_f32_bytes(&s2).unwrap());
     let (_, canvas, _, filled) = acc.into_f32(2);
     assert_eq!(filled, 2);
-    // Pixel 0 stayed owned by scene 1 (band1=NaN, band2=5.0), NOT mixed with scene 2's band1=100!
-    assert!(canvas[0].is_nan());
+    assert_eq!(canvas[0], 100.0);
     assert_eq!(canvas[2], 5.0);
     // Pixel 1 took scene 2 cleanly.
     assert_eq!(canvas[1], 7.0);
@@ -206,8 +205,8 @@ fn band_permutation_is_not_mistaken_for_identity() {
 }
 
 #[test]
-fn f64_or_widened_f32_preserves_whole_scene_tuple_and_precision() {
-    // 1. FirstCanvas::f64 claims the whole-scene tuple when any band is non-NaN.
+fn f64_or_widened_f32_fills_missing_bands_and_preserves_precision() {
+    // 1. Widen the missing samples only.
     let mut acc = super::FirstCanvas::f64(2, Some(2));
     let s1: Vec<u8> = [f64::NAN, f64::NAN, 1_000_000_000_001.0f64, f64::NAN]
         .into_iter()
@@ -237,7 +236,7 @@ fn f64_or_widened_f32_preserves_whole_scene_tuple_and_precision() {
     assert!(acc.is_complete());
     let (nb, vals, _, filled, _) = acc.into_f64(2);
     assert_eq!((nb, filled), (2, 2));
-    assert!(vals[0].is_nan());
+    assert_eq!(vals[0], 50.0);
     assert_eq!(vals[2], 1_000_000_000_001.0);
     assert_eq!(vals[1], 7.0);
     assert_eq!(vals[3], 8.0);
@@ -431,7 +430,11 @@ fn first_scene_selection_matches_across_precisions_and_alpha_sources() {
                         .unwrap();
                 }
                 for acc in [&narrow, &wide, &widened] {
-                    assert_eq!(acc.is_complete(), i == 1 || wins, "{front:?}, {alpha:?}");
+                    assert_eq!(
+                        acc.is_complete(),
+                        i == 1 || (wins && front.iter().all(|v| !v.is_nan())),
+                        "{front:?}, {alpha:?}"
+                    );
                 }
             }
             let (_, x, _, n) = narrow.into_f32(bands);
@@ -441,7 +444,8 @@ fn first_scene_selection_matches_across_precisions_and_alpha_sources() {
             if let Some(alpha) = alpha {
                 assert_eq!(a, [if wins { alpha } else { 255.0 }]);
             }
-            for (i, &v) in (if wins { front } else { &rear }).iter().enumerate() {
+            for (i, &v) in front.iter().enumerate() {
+                let v = if wins && !v.is_nan() { v } else { rear[i] };
                 for got in [f64::from(x[i]), y[i], z[i]] {
                     assert!(
                         got == f64::from(v) || (got.is_nan() && v.is_nan()),

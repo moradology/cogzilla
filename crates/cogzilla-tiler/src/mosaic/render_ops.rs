@@ -1401,36 +1401,21 @@ pub fn masked_output_has_unfilled_pixels(fmt: OutputFormat, bytes: &[u8], n_px: 
             if bytes.len() < n_px * 4 || !bytes.len().is_multiple_of(n_px * 4) {
                 return false;
             }
-            let nb = bytes.len() / (n_px * 4);
-            (0..n_px).any(|i| {
-                (0..nb).all(|b| {
-                    let off = (b * n_px + i) * 4;
-                    f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-                        .is_nan()
-                })
-            })
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|&v| f32::from_le_bytes(v).is_nan())
         }
         OutputFormat::RawF64 => {
             if bytes.len() < n_px * 8 || !bytes.len().is_multiple_of(n_px * 8) {
                 return false;
             }
-            let nb = bytes.len() / (n_px * 8);
-            (0..n_px).any(|i| {
-                (0..nb).all(|b| {
-                    let off = (b * n_px + i) * 8;
-                    f64::from_le_bytes([
-                        bytes[off],
-                        bytes[off + 1],
-                        bytes[off + 2],
-                        bytes[off + 3],
-                        bytes[off + 4],
-                        bytes[off + 5],
-                        bytes[off + 6],
-                        bytes[off + 7],
-                    ])
-                    .is_nan()
-                })
-            })
+            bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .any(|&v| f64::from_le_bytes(v).is_nan())
         }
         OutputFormat::Npy | OutputFormat::NpyF64 => {
             let Some(parsed) = cogzilla_raster::parse_npy_header(bytes) else {
@@ -1488,7 +1473,26 @@ pub fn masked_output_has_unfilled_pixels(fmt: OutputFormat, bytes: &[u8], n_px: 
             {
                 return false;
             }
-            let mask_plane = &data[data.len() - plane_bytes..];
+            let (samples, mask_plane) = data.split_at(data.len() - plane_bytes);
+            // The dataset mask can be positive with missing bands. Integer
+            // encoding loses that distinction, so recheck the unpruned scenes.
+            if samples.len() > plane_bytes
+                && match mask_kind {
+                    MaskKind::F32 => samples
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|&v| f32::from_le_bytes(v).is_nan()),
+                    MaskKind::F64 => samples
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .any(|&v| f64::from_le_bytes(v).is_nan()),
+                    _ => true,
+                }
+            {
+                return true;
+            }
             match mask_kind {
                 MaskKind::F64 => mask_plane.chunks_exact(8).any(|c| {
                     let v = f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);

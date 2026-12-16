@@ -7,6 +7,7 @@ use crate::stac::StacSource;
 use bytes::Bytes;
 use cogzilla_tiler::OutputFormat;
 use cogzilla_tiler::TilerError;
+use cogzilla_tiler::array_type::ArrayRule;
 use cogzilla_tiler::geotiff::GeoTiffWriteOptions;
 use cogzilla_tiler::output::array as tiler_ar;
 use hyper::Response;
@@ -219,10 +220,20 @@ pub(super) async fn stac_items_array_in_its_type(
     let Some((assets, rw, sb, names_opt)) = resolved else {
         return asked.fallback(data, ParsedQuery::geotiff_write_options);
     };
-    let asked = match names_opt.as_deref() {
+    let mut asked = match names_opt.as_deref() {
         Some(names) => asked.remap_staged_if_needed(names),
         None => asked,
     };
+    if let ArrayAsked::Typed(ArrayRule::Data { unscale: false, .. }, _, None, false, None, None, pq) =
+        &mut asked
+        && let Some(names) = &names_opt
+        && assets.len() > 1
+        && !cogzilla_tiler::output::select::is_geotiff(&data)
+    {
+        // Match the renderer's logical slots before applying the global bidx.
+        let (expanded, _) = expand_stac_asset_bidx(pq, names, assets, rw.clone(), true)?;
+        return apply_asked(asked, &expanded, rw.as_deref(), data);
+    }
     let asked = match asked {
         ArrayAsked::Shown(mut pq)
             if pq.has_percentile_rescale() && assets.iter().all(|a| a.as_cog().is_some()) =>

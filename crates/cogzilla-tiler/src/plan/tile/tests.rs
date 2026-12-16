@@ -17,8 +17,8 @@ fn maybe_upgrade_multiband_default_covers_all_branches() {
         ..Default::default()
     };
 
-    // 1. Npy/NpyF64 and RawF32/RawF64 upgrade 2-band and 4..=15-band defaults even when styled flags are set.
-    for default_bands in [2u16, 4, 15] {
+    // 1. Npy/NpyF64 and RawF32/RawF64 upgrade 2-band and 4+-band defaults even when styled flags are set.
+    for default_bands in [2u16, 4, 15, 16, crate::MAX_BIDX_BANDS as u16] {
         for fmt in [
             OutputFormat::Npy,
             OutputFormat::NpyF64,
@@ -47,8 +47,8 @@ fn maybe_upgrade_multiband_default_covers_all_branches() {
         }
     }
 
-    // 2. Band counts outside {2} U 4..=15 (e.g. 1, 3, 16) do not upgrade.
-    for default_bands in [1u16, 3, 16] {
+    // 2. Single-band and RGB defaults already include every band.
+    for default_bands in [1u16, 3] {
         let got = maybe_upgrade_multiband_default(
             single_band(),
             OutputFormat::Npy,
@@ -188,7 +188,7 @@ fn keep_algorithm_bands_covers_all_branches() {
         ));
     }
 
-    // 2. Explicit bidx is preserved verbatim for 2 or 4..=15 bands.
+    // 2. Explicit bidx is preserved verbatim for 2 or 4+ bands.
     let explicit = AlgorithmBandHints {
         bidx: &[3, 1],
         default_bands: 3,

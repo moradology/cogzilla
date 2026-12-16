@@ -662,3 +662,51 @@ fn semicolon_rescale_preserves_explicit_tiff_mask() {
             .is_some()
     );
 }
+
+#[test]
+fn unmasked_stac_npy_follows_reordered_repeated_slots_and_query_override() {
+    let assets = [Some(-2.), None, Some(-9999.)].map(|nodata| MockAsset {
+        transforms: &[(1., 0.)],
+        sample_type: SampleType::Float32,
+        nodata,
+    });
+    let q = MockQuery {
+        bidx: vec![3, 2, 1, 3],
+        ..Default::default()
+    };
+    for nd in [None, Some(-7.)] {
+        let asked = build_array_asked(
+            &q,
+            Some(&"a.npy"),
+            vec!["a".into(), "b".into(), "c".into()],
+            None,
+            false,
+            None,
+            nd,
+            None,
+        );
+        let data = make_f32_npy(&vec![vec![f32::NAN, 42.]; 4], 1, 2);
+        let out = apply_array_asked(
+            asked,
+            &assets,
+            None,
+            data,
+            |_| GeoTiffWriteOptions::default(),
+            |_, _, _| Ok(None),
+        )
+        .unwrap();
+        let (_, start) = f32_npy_shape(&out).unwrap();
+        let values: Vec<_> = out[start..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
+            .collect();
+        for (plane, fill) in values.chunks_exact(2).zip([-9999., f32::NAN, -2., -9999.]) {
+            let expected = nd.map_or(fill, |v| v as f32);
+            assert!(plane[0] == expected || (plane[0].is_nan() && expected.is_nan()));
+            assert_eq!(plane[1], 42.);
+        }
+    }
+}

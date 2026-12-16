@@ -37,7 +37,7 @@ pub struct MultibandDefaultHints {
     pub has_color_formula: bool,
 }
 
-/// Upgrade an unstyled 2-band or 4..=15-band default selection to
+/// Upgrade an unstyled 2-band or 4+-band default selection to
 /// [`RenderStyle::MultiBand`] for raw/array and unstyled GeoTIFF outputs.
 pub fn maybe_upgrade_multiband_default(
     bands: RenderStyle,
@@ -55,7 +55,7 @@ pub fn maybe_upgrade_multiband_default(
     if hints.bidx_empty
         && !hints.has_expr
         && !hints.has_algorithm
-        && (default_bands == 2 || (4..=15).contains(&default_bands))
+        && (default_bands == 2 || default_bands >= 4)
         && (matches!(
             fmt,
             OutputFormat::Npy | OutputFormat::NpyF64 | OutputFormat::RawF32 | OutputFormat::RawF64
@@ -90,7 +90,7 @@ pub struct AlgorithmBandHints<'a> {
     pub default_bands: u16,
 }
 
-/// Preserve multi-band selections (2 or 4..=15 bands) when running
+/// Preserve multi-band selections (2 or 4+ bands) when running
 /// band-preserving algorithms (`cast`, `ceil`, `floor`) into array/GeoTIFF outputs.
 pub fn keep_algorithm_bands(
     bands: RenderStyle,
@@ -110,7 +110,7 @@ pub fn keep_algorithm_bands(
         && array
         && !hints.is_shown
         && !hints.has_asset_exprs
-        && (asked == 2 || (4..=15).contains(&asked))
+        && (asked == 2 || asked >= 4)
     {
         let bands_1based = if hints.bidx.is_empty() {
             (1..=hints.default_bands).collect()
@@ -122,10 +122,24 @@ pub fn keep_algorithm_bands(
     bands
 }
 
+/// Enforce the same limit for implicit stacks as for explicit selections.
+/// Scientific JPEG-XL defaults have a separate channel budget.
+pub fn validate_numeric_stack(style: &RenderStyle) -> Result<(), TilerError> {
+    if let RenderStyle::MultiBand { bands_1based } = style
+        && bands_1based.len() > crate::MAX_BIDX_BANDS
+    {
+        return Err(TilerError::BadRequest(format!(
+            "requested {} bands, maximum is {}. Select fewer bands with bidx",
+            bands_1based.len(),
+            crate::MAX_BIDX_BANDS
+        )));
+    }
+    Ok(())
+}
+
 /// Upgrade unstyled scientific `.jxl` requests ([`cogzilla_kernel::JxlIntent::Scientific`]) with
 /// no `bidx` to [`RenderStyle::MultiBand`] across `2` or `4..` bands (including `16+` band
-/// hyperspectral/multispectral COGs, up to JPEG-XL's 259-channel limit), without altering
-/// `.tif`/`.npy` `(4..=15)` parity.
+/// hyperspectral/multispectral COGs, up to JPEG-XL's 259-channel limit).
 #[allow(clippy::too_many_arguments)]
 pub fn upgrade_scientific_jxl_multiband_default(
     bands: RenderStyle,
@@ -303,6 +317,7 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
     } else {
         style
     };
+    validate_numeric_stack(&style)?;
     let style = if !changes_layout {
         upgrade_scientific_jxl_multiband_default(
             style,
@@ -368,7 +383,7 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         match style {
             RenderStyle::MultiBand { .. } => {
                 return Err(TilerError::BadRequest(
-                    "multi-band bidx (2 or 4..=15 bands) is only supported for .tif, .npy, or .f32 output"
+                    "multi-band bidx (2 or 4+ bands) is only supported for .tif, .npy, or .f32 output"
                         .into(),
                 ));
             }

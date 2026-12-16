@@ -321,11 +321,6 @@ pub(crate) fn bind_multi_epoch_slots(
             "{total_slots} bands across STAC epochs exceed maximum {MAX_STAC_EXPR_SLOTS} slots; select fewer assets or use |bidx="
         )));
     }
-    if expr_raw.is_none() && total_slots > 15 {
-        return Err(TilerError::BadRequest(format!(
-            "{total_slots} bands across STAC epochs exceed the 15 output bands allowed without 'expression'"
-        )));
-    }
 
     let mut at = 0usize;
     let offsets: Vec<usize> = picked
