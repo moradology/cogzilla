@@ -1228,6 +1228,21 @@ impl<S: ByteStore> DatasetReader for ZarrReader<S> {
         Ok(info)
     }
 
+    #[cfg(feature = "polygon-stats")]
+    async fn stats_reference_grid(
+        &self,
+        _bounds: [f64; 4],
+        _ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<Option<GeoBox>, TilerError> {
+        let geo = &self.asset.geo;
+        Ok(Some(GeoBox::from_bbox(
+            geo.bounds,
+            geo.crs.model.clone(),
+            geo.width,
+            geo.height,
+        )?))
+    }
+
     fn read(
         &self,
         geobox: &GeoBox,

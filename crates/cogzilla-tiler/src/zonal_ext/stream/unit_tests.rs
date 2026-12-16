@@ -380,7 +380,7 @@ async fn compute_dataset_polygon_stats_covers_continuous_nodata_empty_and_catego
 async fn compute_dataset_polygon_stats_enforces_working_mem_too_large_and_busy_1904() {
     use cogzilla_rt::{WorkError, WorkingMemoryBudget};
 
-    let tif = GeoTiffBuilder::new(16, 16)
+    let tif = GeoTiffBuilder::new(1024, 1024)
         .bounds([-10.0, 40.0, -9.0, 41.0])
         .build_f32_const(&[5.0]);
     let (pm, bbox) =

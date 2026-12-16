@@ -489,3 +489,35 @@ fn fractional_class_map_rejects_negative_indices() {
         }
     }
 }
+
+#[test]
+fn zonal_stats_preserves_native_cell_coverage() {
+    Python::initialize();
+    Python::attach(|py| {
+        let tif = cogzilla_tiff::fixture::GeoTiffBuilder::new(2, 2)
+            .bounds([0., 0., 2., 2.])
+            .build_u8_planes(&[vec![1, 7, 1, 7]]);
+        let ds = open_cog(py, PyBytes::new(py, &tif).as_any(), None).unwrap();
+        for (x, expected) in [(1.25, [2.5, 5.5, 2.2]), (2., [4., 16., 4.])] {
+            let zone = serde_json::json!({"type":"Polygon","coordinates":[[[0,0],[x,0],[x,2],[0,2],[0,0]]]}).to_string();
+            for cap in [Some(0), None] {
+                let kwargs = pyo3::types::PyDict::new(py);
+                kwargs.set_item("stats", ["count", "sum", "mean"]).unwrap();
+                if let Some(size) = cap {
+                    kwargs.set_item("max_size", size).unwrap();
+                }
+                let table = ds
+                    .bind(py)
+                    .call_method("zonal_stats", (&zone,), Some(&kwargs))
+                    .unwrap();
+                let table = table.cast::<PyTable>().unwrap().borrow();
+                for (key, value) in ["count", "sum", "mean"].into_iter().zip(expected) {
+                    assert!(
+                        (table.rows[0][key].as_f64().unwrap() - value).abs() < 1e-6,
+                        "{key} {x} {cap:?}"
+                    );
+                }
+            }
+        }
+    });
+}

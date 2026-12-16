@@ -552,6 +552,31 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
         self.info_with_ortho(&crate::ortho::OrthoOptions::default())
     }
 
+    #[cfg(feature = "polygon-stats")]
+    async fn stats_reference_grid(
+        &self,
+        _bounds: [f64; 4],
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<Option<GeoBox>, TilerError> {
+        let assets = self.assets.as_polymorphic();
+        let Some(asset) = assets.first() else {
+            return Ok(None);
+        };
+        #[cfg(feature = "zarr")]
+        if let StacRasterAsset::Zarr(z) = asset {
+            let geo = &z.geo;
+            return Ok(Some(GeoBox::from_bbox(
+                geo.bounds,
+                geo.crs.model.clone(),
+                geo.width,
+                geo.height,
+            )?));
+        }
+        crate::polygon_stats::reference_grid(asset_dataset_info_with_ortho(
+            &self.ctx, asset, ortho,
+        )?)
+    }
+
     fn read(
         &self,
         geobox: &GeoBox,

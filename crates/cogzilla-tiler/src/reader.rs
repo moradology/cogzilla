@@ -53,6 +53,16 @@ pub trait DatasetReader: MaybeSend + MaybeSync {
     /// Required (no default) so a wrapper cannot silently drop a delegate's error reporting.
     fn try_info(&self) -> Result<DatasetInfo, TilerError>;
 
+    /// Reference raster for aligning polygon reads, if the dataset has a regular grid.
+    #[cfg(feature = "polygon-stats")]
+    fn stats_reference_grid(
+        &self,
+        _bounds: [f64; 4],
+        _ortho: &crate::ortho::OrthoOptions,
+    ) -> impl Future<Output = Result<Option<GeoBox>, TilerError>> + MaybeSend {
+        async move { crate::polygon_stats::reference_grid(self.try_info()?) }
+    }
+
     /// Resolve a native WGS84 statistics window, allowing catalogs to select a reference scene.
     #[cfg(feature = "polygon-stats")]
     fn native_stats_dims(
@@ -270,6 +280,15 @@ impl<S: DatasetStore> DatasetReader for Dataset<S> {
     }
 
     #[cfg(feature = "polygon-stats")]
+    async fn stats_reference_grid(
+        &self,
+        bounds: [f64; 4],
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<Option<GeoBox>, TilerError> {
+        dispatch_dataset!(self, r => r.stats_reference_grid(bounds, ortho).await)
+    }
+
+    #[cfg(feature = "polygon-stats")]
     async fn native_stats_dims(
         &self,
         bounds: [f64; 4],
@@ -321,6 +340,15 @@ impl<R: DatasetReader> DatasetReader for Arc<R> {
 
     fn try_info(&self) -> Result<DatasetInfo, TilerError> {
         (**self).try_info()
+    }
+
+    #[cfg(feature = "polygon-stats")]
+    async fn stats_reference_grid(
+        &self,
+        bounds: [f64; 4],
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<Option<GeoBox>, TilerError> {
+        (**self).stats_reference_grid(bounds, ortho).await
     }
 
     #[cfg(feature = "polygon-stats")]

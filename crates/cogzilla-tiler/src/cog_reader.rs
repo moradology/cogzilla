@@ -798,6 +798,15 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         self.info_with_ortho(&OrthoOptions::default())
     }
 
+    #[cfg(feature = "polygon-stats")]
+    async fn stats_reference_grid(
+        &self,
+        _bounds: [f64; 4],
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<Option<GeoBox>, TilerError> {
+        crate::polygon_stats::reference_grid(self.info_with_ortho(ortho)?)
+    }
+
     fn read(
         &self,
         geobox: &GeoBox,

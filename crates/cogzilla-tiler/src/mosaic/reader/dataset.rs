@@ -1,5 +1,24 @@
 use super::*;
 
+#[cfg(feature = "polygon-stats")]
+impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
+    async fn polygon_reference_cog(
+        &self,
+        bounds: [f64; 4],
+    ) -> Result<Arc<cogzilla_io::OpenedCog>, TilerError> {
+        let probe = GeoBox::from_bbox(bounds, CrsModel::WGS84, 1, 1)?;
+        let (scenes, _) = self.catalog_scene_hrefs(&probe, false).await?;
+        crate::mosaic::engine::stats_reference_cog(
+            &self.ctx,
+            scenes
+                .iter()
+                .filter_map(|scene| scene.first().map(|uri| uri.as_ref())),
+            self.query.tolerate_asset_failure,
+        )
+        .await
+    }
+}
+
 impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<S, C> {
     fn working_mem(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
         Some(&self.ctx.working_mem)
@@ -22,6 +41,17 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
     }
 
     #[cfg(feature = "polygon-stats")]
+    async fn stats_reference_grid(
+        &self,
+        bounds: [f64; 4],
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<Option<GeoBox>, TilerError> {
+        let cog = self.polygon_reference_cog(bounds).await?;
+        let reader = crate::CogReader::from_opened(Arc::clone(&self.ctx), cog);
+        reader.stats_reference_grid(bounds, ortho).await
+    }
+
+    #[cfg(feature = "polygon-stats")]
     async fn native_stats_dims(
         &self,
         bounds: [f64; 4],
@@ -29,16 +59,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
         height: Option<u32>,
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<(u32, u32), TilerError> {
-        let probe = GeoBox::from_bbox(bounds, CrsModel::WGS84, 1, 1)?;
-        let (scenes, _) = self.catalog_scene_hrefs(&probe, false).await?;
-        let cog = crate::mosaic::engine::stats_reference_cog(
-            &self.ctx,
-            scenes
-                .iter()
-                .filter_map(|scene| scene.first().map(|uri| uri.as_ref())),
-            self.query.tolerate_asset_failure,
-        )
-        .await?;
+        let cog = self.polygon_reference_cog(bounds).await?;
         Ok(crate::plan::dims::resolve_bbox_query_dims_with_ortho(
             &self.ctx,
             &cog,
