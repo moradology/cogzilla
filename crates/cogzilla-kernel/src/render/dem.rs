@@ -1183,7 +1183,9 @@ pub fn eval_dem_stencil(
             }
             // Downhill vector in (East, North) is (-dz_dx, +dz_dy)
             let bearing = crate::math_fast::fast_atan2_f32(-dz_dx, dz_dy).to_degrees();
-            bearing.rem_euclid(360.0)
+            // Adding 360 to a tiny negative angle can round to 360 in f32.
+            let wrapped = bearing.rem_euclid(360.0);
+            if wrapped >= 360.0 { 0.0 } else { wrapped }
         }
         DemAlgorithm::Curvature { kind, z_factor } => {
             let zf = z_factor as f64;
