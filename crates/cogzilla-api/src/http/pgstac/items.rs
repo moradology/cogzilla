@@ -45,6 +45,25 @@ pub(in crate::http) fn item_asset_options(
     check_item_asset_options(rest, pairs).map_err(param_error)
 }
 
+pub(in crate::http) fn prepare_item_assets(
+    rest: &[&str],
+    pairs: &[(String, String)],
+    pq: &mut ParsedQuery,
+    item: &StacItem,
+) -> Result<(), Resp> {
+    if let Some((per_asset, own)) = item_asset_options(rest, pairs)? {
+        // Point math needs the individual slots until STAC has bound their names.
+        if matches!(rest, ["point", _]) && super::asset_math_asked(pairs) {
+            return Ok(());
+        }
+        pq.bidx = own;
+        pq.asset_bidx = per_asset;
+        crate::http::stac::helpers::bind_stac_band_names(pq, item).map_err(|e| engine_error(&e))?;
+        pq.forget_asset_entries();
+    }
+    Ok(())
+}
+
 fn item_route_reads(method: &Method, rest: &[&str], name: &str) -> bool {
     crate::pgstac_http::item_meta::item_route_reads(*method == Method::POST, rest, name)
 }
@@ -326,10 +345,10 @@ pub(in crate::http) async fn item_route(
                 .as_str()
                 .filter(|h| !h.is_empty())
         {
-            item.assets.insert(
-                name.clone(),
-                crate::stac::StacAssetMeta::cog(crate::stac::resolve_href(self_href, href)),
-            );
+            let mut meta =
+                crate::stac::StacAssetMeta::cog(crate::stac::resolve_href(self_href, href));
+            meta.band_names = cogzilla_tiler::stac::item::asset_band_names(&doc["assets"][name]);
+            item.assets.insert(name.clone(), meta);
         }
     }
     if self_href.is_empty() {

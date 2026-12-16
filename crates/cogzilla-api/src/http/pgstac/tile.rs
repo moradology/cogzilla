@@ -110,13 +110,13 @@ pub(super) async fn render_non_mercator_tms_tile(
         let dst_crs = tms_def.crs_model().map_err(|e| engine_error(&e.into()))?;
         let ext_opt = (!ext.is_empty()).then_some(ext);
         let _index = normalized_index_as_band_math(&mut pq, ext_opt);
-        let query = check_mosaic_query(&pq, pairs)?;
+        let mut query = check_mosaic_query(&pq, pairs)?;
         let custom_lut = pq.custom_colormap_json.as_deref()
             .map(|j| cogzilla_tiler::plan::dims::parse_custom_colormap(j, !pq.rescale.is_empty(), cogzilla_tiler::plan::dims::colormap_json_kind(pq.colormap_type_linear, pq.colormap_space)))
             .transpose().map_err(|e| detail(StatusCode::BAD_REQUEST, e.to_string()))?
             .flatten();
         let has_expr = pq.expr_raw.is_some();
-        let names = renderer_assets(&mut pq, &query)?;
+        let names = if query.named_bands.is_empty() { renderer_assets(&mut pq, &query)? } else { expression_names(&pq, &query)? };
         let explicit = ext_opt.map(str::to_string).or_else(|| pq.format_param.clone());
         let tiff = matches!(explicit.as_deref(), Some("tif" | "tiff"));
         let format = explicit.as_deref().map(|e| parse_pq_ext_format(e, &pq)).transpose().map_err(|e| engine_error(&e))?;
@@ -125,6 +125,10 @@ pub(super) async fn render_non_mercator_tms_tile(
         }
         let items = pixel_items(ctx, pg, &PixelItemsQuery { geometry: &under, source, limits: query.limits, names: &names, grid: None, lookup: query.lookup }).await.map_err(|e| db_error(&e))?;
         if items.is_empty() { return Ok(no_content()); }
+        if !query.named_bands.is_empty() {
+            query.bind_scene_bands(&items)?;
+            renderer_assets(&mut pq, &query)?;
+        }
         let scenes = collect_scenes(&items, &names)?;
         let dim = grown as usize;
         let params = CrsMosaicParams {
@@ -182,7 +186,7 @@ pub(super) async fn tile(
             return Ok(Box::pin(part_image_of(ctx, pg, &PartImageSpec { source, geometry: &under, searched: Some(&under), bbox, mask: None, size: PartSize::Exact(grown, grown), ext: path_ext }, pq, &filtered, output_dtype)).await);
         }
         let index = normalized_index_as_band_math(&mut pq, explicit);
-        let query = check_mosaic_query(&pq, pairs)?;
+        let mut query = check_mosaic_query(&pq, pairs)?;
         let custom = pq
             .custom_colormap_json
             .as_deref()
@@ -200,6 +204,7 @@ pub(super) async fn tile(
         let tile_geom = tile_polygon(tile);
         let items = pixel_items(ctx, pg, &PixelItemsQuery { geometry: &tile_geom, source, limits: query.limits, names: &names, grid, lookup: query.lookup }).await.map_err(|e| db_error(&e))?;
         if items.is_empty() { return Ok(no_content()); }
+        query.bind_scene_bands(&items)?;
         let scenes = collect_scenes(&items, &names)?;
 
         let tiff = matches!(explicit, Some("tif" | "tiff"));
@@ -215,10 +220,14 @@ pub(super) async fn tile(
             let _ = crate::http::request_helpers::ensure_sources_fresh_for_cache(engine, &scene_uris, pq.dem_url.as_deref()).await;
         }
         let scene_id = source_identity(&scenes);
-        let cache_key = match output_dtype {
+        let mut cache_key = match output_dtype {
             Some(dtype) => format!("{}?{}#{scene_id:x}|output_dtype={}", ctx.path, ctx.raw_query, dtype.numpy_name()),
             None => format!("{}?{}#{scene_id:x}", ctx.path, ctx.raw_query),
         };
+        // The same href can acquire a different band layout in updated metadata.
+        for (slot, _) in &query.named_bands {
+            cache_key.push_str(&format!("|{slot}={:?}", query.assets[*slot].indexes));
+        }
         let render = || async {
             let params = WebMercatorTileParams {
                 output_dtype,

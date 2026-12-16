@@ -178,6 +178,7 @@ pub(crate) fn asset_specs(asset_entries: &[crate::http::query::AssetEntry]) -> V
         .map(|e| AssetSpec {
             name: e.name.clone(),
             bands: e.bands.clone(),
+            band_names: e.band_names.clone(),
             expression: e.expression.clone(),
             variable: e.variable.clone(),
             group: e.group.clone(),

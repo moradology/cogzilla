@@ -539,6 +539,19 @@ pub fn build_collection_search<E: std::fmt::Display>(
                 "Input should be a valid datetime",
             ));
         }
+        // The catalog compares UTC instants and treats a date-only upper bound
+        // as inclusive through the end of that day. Preserve numeric inputs.
+        if let Some((begin, end)) = v.split_once('/')
+            && looks_like_datetime(begin)
+            && looks_like_datetime(end)
+            && cogzilla_tiler::cql2::parse_datetime_param(v).is_err()
+        {
+            return Err(ParamError::invalid(
+                "query",
+                "datetime",
+                "Invalid datetime range. Begin date after end date.",
+            ));
+        }
         search.insert("datetime".into(), json!(v));
     }
     if let Some(v) = query_value(pairs, "sortby") {
