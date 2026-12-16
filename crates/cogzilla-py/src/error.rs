@@ -1,11 +1,11 @@
 //! Python exception hierarchy and conversion from Cogzilla engine errors (zero `unsafe`).
 //!
-//! All Cogzilla engine exceptions inherit from [`CogzillaError`]:
+//! Python exception bases:
 //!
 //! - [`CogzillaError`] (`Exception`)
 //! - [`OutOfBoundsError`] (`CogzillaError`)
 //! - [`NotFoundError`] (`CogzillaError`)
-//! - [`BadRequestError`] (`CogzillaError`, `ValueError`)
+//! - [`BadRequestError`] (`ValueError`)
 //! - [`UnsupportedError`] (`CogzillaError`)
 //! - [`IoError`] (`CogzillaError`)
 //! - [`TimeoutError`] (`CogzillaError`)
@@ -14,17 +14,14 @@
 use cogzilla_tiler::{
     CatalogError, ErrorKind, IoError as EngineIoError, TilerError, TmsError, ZarrError,
 };
-use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyValueError};
-use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyType};
+use pyo3::{PyErr, create_exception};
 
 create_exception!(
     cogzilla,
     CogzillaError,
     PyException,
-    "Base exception for all Cogzilla errors."
+    "Base exception for Cogzilla errors other than invalid requests."
 );
 
 create_exception!(
@@ -41,40 +38,12 @@ create_exception!(
     "Raised when a dataset, asset, variable, or catalog entry cannot be found."
 );
 
-/// PyO3 0.30's create_exception! supports only one base. Use Python's
-/// type(name, bases, namespace) and share the class across module and error creation.
-pub struct BadRequestError;
-
-impl BadRequestError {
-    pub fn class<'py>(py: Python<'py>) -> PyResult<&'py Bound<'py, PyType>> {
-        static CLASS: PyOnceLock<Py<PyType>> = PyOnceLock::new();
-        CLASS
-            .get_or_try_init(py, || -> PyResult<Py<PyType>> {
-                let namespace = PyDict::new(py);
-                namespace.set_item("__module__", "cogzilla")?;
-                namespace.set_item(
-                    "__doc__",
-                    "Raised when an invalid request, CRS, colormap, or filter is supplied.",
-                )?;
-                let bases = (
-                    py.get_type::<CogzillaError>(),
-                    py.get_type::<PyValueError>(),
-                );
-                Ok(py
-                    .get_type::<PyType>()
-                    .call1(("BadRequestError", bases, namespace))?
-                    .extract()?)
-            })
-            .map(|cls| cls.bind(py))
-    }
-
-    pub fn new_err(message: impl Into<String>) -> PyErr {
-        Python::attach(|py| match Self::class(py) {
-            Ok(cls) => PyErr::from_type(cls.clone(), (message.into(),)),
-            Err(err) => err,
-        })
-    }
-}
+create_exception!(
+    cogzilla,
+    BadRequestError,
+    PyValueError,
+    "Raised when an invalid argument, CRS, resampling mode, colormap, or filter is supplied."
+);
 
 create_exception!(
     cogzilla,

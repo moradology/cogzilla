@@ -73,7 +73,7 @@ fn parse_crs_valid_forms_and_rejects_invalid() {
         for bad in ["", "   ", "EPSG:notanumber", "UNKNOWN:4326", "9999"] {
             let err = parse_crs_with_epsg(bad).expect_err("invalid CRS must fail");
             assert!(
-                err.is_instance(py, BadRequestError::class(py).unwrap()),
+                err.is_instance_of::<BadRequestError>(py),
                 "expected BadRequestError for '{bad}', got {err}"
             );
         }
@@ -101,7 +101,7 @@ fn geobox_from_bbox_validates_bounds_dimensions_and_crs() {
         // In projected CRS (EPSG:3857), inverted x is invalid -> BadRequestError
         let err_proj_inv_x = PyGeoBox::from_bbox([10.0, 0.0, 0.0, 10.0], "EPSG:3857", 16, 16)
             .expect_err("inverted x in projected CRS must fail");
-        assert!(err_proj_inv_x.is_instance(py, BadRequestError::class(py).unwrap()));
+        assert!(err_proj_inv_x.is_instance_of::<BadRequestError>(py));
 
         // Invalid bboxes: inverted y, zero width, zero height, NaN, Inf
         for bad_bbox in [
@@ -114,7 +114,7 @@ fn geobox_from_bbox_validates_bounds_dimensions_and_crs() {
             let err = PyGeoBox::from_bbox(bad_bbox, "EPSG:4326", 16, 16)
                 .expect_err("invalid bbox must fail");
             assert!(
-                err.is_instance(py, BadRequestError::class(py).unwrap()),
+                err.is_instance_of::<BadRequestError>(py),
                 "expected BadRequestError for {bad_bbox:?}, got {err}"
             );
         }
@@ -122,16 +122,16 @@ fn geobox_from_bbox_validates_bounds_dimensions_and_crs() {
         // Zero width or height -> BadRequestError
         let err_w = PyGeoBox::from_bbox([0.0, 0.0, 10.0, 10.0], "EPSG:4326", 0, 16)
             .expect_err("zero width must fail");
-        assert!(err_w.is_instance(py, BadRequestError::class(py).unwrap()));
+        assert!(err_w.is_instance_of::<BadRequestError>(py));
 
         let err_h = PyGeoBox::from_bbox([0.0, 0.0, 10.0, 10.0], "EPSG:4326", 16, 0)
             .expect_err("zero height must fail");
-        assert!(err_h.is_instance(py, BadRequestError::class(py).unwrap()));
+        assert!(err_h.is_instance_of::<BadRequestError>(py));
 
         // Unknown CRS -> BadRequestError
         let err_crs = PyGeoBox::from_bbox([0.0, 0.0, 10.0, 10.0], "BAD:CRS", 16, 16)
             .expect_err("invalid CRS must fail");
-        assert!(err_crs.is_instance(py, BadRequestError::class(py).unwrap()));
+        assert!(err_crs.is_instance_of::<BadRequestError>(py));
     });
 }
 
@@ -161,7 +161,7 @@ fn geobox_from_bbox_resolution_pad_crop_and_centered_utm_validation() {
         let err_none =
             PyGeoBox::from_bbox_resolution([0.0, 0.0, 10.0, 10.0], "EPSG:4326", None, false)
                 .expect_err("None resolution must fail");
-        assert!(err_none.is_instance(py, BadRequestError::class(py).unwrap()));
+        assert!(err_none.is_instance_of::<BadRequestError>(py));
 
         // Wrong type resolution -> BadRequestError
         let bad_type = "ten".into_pyobject(py).unwrap().into_any();
@@ -172,7 +172,7 @@ fn geobox_from_bbox_resolution_pad_crop_and_centered_utm_validation() {
             false,
         )
         .expect_err("string resolution must fail");
-        assert!(err_type.is_instance(py, BadRequestError::class(py).unwrap()));
+        assert!(err_type.is_instance_of::<BadRequestError>(py));
 
         // Non-positive resolution -> BadRequestError
         for bad_res in [0.0f64, -1.0f64] {
@@ -184,7 +184,7 @@ fn geobox_from_bbox_resolution_pad_crop_and_centered_utm_validation() {
                 false,
             )
             .expect_err("non-positive resolution must fail");
-            assert!(err.is_instance(py, BadRequestError::class(py).unwrap()));
+            assert!(err.is_instance_of::<BadRequestError>(py));
         }
 
         // Pad and crop roundtrip + over-crop rejection
@@ -195,7 +195,7 @@ fn geobox_from_bbox_resolution_pad_crop_and_centered_utm_validation() {
         let over_crop = gb
             .crop(5)
             .expect_err("cropping away entire height must fail");
-        assert!(over_crop.is_instance(py, BadRequestError::class(py).unwrap()));
+        assert!(over_crop.is_instance_of::<BadRequestError>(py));
 
         // centered_utm valid + invalid lat/resolution
         let utm = PyGeoBox::centered_utm(10.0, 45.0, 64, 64, 10.0).unwrap();
@@ -204,11 +204,11 @@ fn geobox_from_bbox_resolution_pad_crop_and_centered_utm_validation() {
 
         let bad_lat =
             PyGeoBox::centered_utm(10.0, 95.0, 64, 64, 10.0).expect_err("lat > 90 must fail");
-        assert!(bad_lat.is_instance(py, BadRequestError::class(py).unwrap()));
+        assert!(bad_lat.is_instance_of::<BadRequestError>(py));
 
         let bad_utm_res = PyGeoBox::centered_utm(10.0, 45.0, 64, 64, 0.0)
             .expect_err("zero resolution_m must fail");
-        assert!(bad_utm_res.is_instance(py, BadRequestError::class(py).unwrap()));
+        assert!(bad_utm_res.is_instance_of::<BadRequestError>(py));
 
         // TMS discovery & validation
         let all_tms = PyTms::list_all();
@@ -218,7 +218,7 @@ fn geobox_from_bbox_resolution_pad_crop_and_centered_utm_validation() {
         let bad_tms = PyTms::new("DoesNotExist")
             .err()
             .expect("unknown TMS must fail");
-        assert!(bad_tms.is_instance(py, BadRequestError::class(py).unwrap()));
+        assert!(bad_tms.is_instance_of::<BadRequestError>(py));
 
         let tms = PyTms::new("WebMercatorQuad").unwrap();
         assert_eq!(tms.id(), "WebMercatorQuad");
@@ -228,7 +228,7 @@ fn geobox_from_bbox_resolution_pad_crop_and_centered_utm_validation() {
         let bad_tile = tms
             .tile_geobox(0, 2, 0, Some(256))
             .expect_err("out-of-range tile coord must fail");
-        assert!(bad_tile.is_instance(py, BadRequestError::class(py).unwrap()));
+        assert!(bad_tile.is_instance_of::<BadRequestError>(py));
     });
 }
 

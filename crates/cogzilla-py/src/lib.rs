@@ -96,7 +96,7 @@ fn _cogzilla(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("CogzillaError", py.get_type::<error::CogzillaError>())?;
     m.add("OutOfBoundsError", py.get_type::<error::OutOfBoundsError>())?;
     m.add("NotFoundError", py.get_type::<error::NotFoundError>())?;
-    m.add("BadRequestError", error::BadRequestError::class(py)?)?;
+    m.add("BadRequestError", py.get_type::<error::BadRequestError>())?;
     m.add("UnsupportedError", py.get_type::<error::UnsupportedError>())?;
     m.add("IoError", py.get_type::<error::IoError>())?;
     m.add("TimeoutError", py.get_type::<error::TimeoutError>())?;

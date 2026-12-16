@@ -115,6 +115,11 @@ import cogzilla
 data = cogzilla.open_cog(url).read().to_xarray()
 ```
 
+Reader options are keyword-only. Use `bands=1` for one band or `bands=[1, 2, 3]`
+for several. Band numbers start at 1. For example, `reader.render(bands=1,
+resampling="nearest", colormap="viridis")` renders a single band.
+Use `max_scenes` to cap catalog searches and mosaics.
+
 #### JavaScript / WASM
 
 Render a PNG tile in the browser with [`@cogzilla/wasm`](packages/cogzilla-wasm/README.md).

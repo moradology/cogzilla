@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use pyo3::Python;
+use pyo3::types::PyTypeMethods;
 
 use super::*;
 
@@ -26,19 +27,17 @@ fn exception_hierarchy_and_tiler_error_mapping() {
         assert!(nf.is_instance_of::<CogzillaError>(py));
         assert!(!nf.is_instance_of::<OutOfBoundsError>(py));
 
-        let cls = BadRequestError::class(py).unwrap();
-        assert!(cls.is_subclass_of::<CogzillaError>().unwrap());
+        let cls = py.get_type::<BadRequestError>();
+        assert!(!cls.is_subclass_of::<CogzillaError>().unwrap());
         assert!(cls.is_subclass_of::<PyValueError>().unwrap());
         let invalid = crate::readers::parse_resample("bogus").unwrap_err();
-        assert!(invalid.is_instance(py, cls));
+        assert!(invalid.is_instance(py, &cls));
         assert!(invalid.is_instance_of::<PyValueError>(py));
-        assert!(invalid.is_instance_of::<CogzillaError>(py));
 
-        // BadRequest -> BadRequestError (CogzillaError, ValueError)
+        // BadRequest -> BadRequestError (ValueError)
         let br = tiler_err(TilerError::BadRequest("bad band".to_string()));
-        assert!(br.is_instance(py, cls));
+        assert!(br.is_instance(py, &cls));
         assert!(br.is_instance_of::<PyValueError>(py));
-        assert!(br.is_instance_of::<CogzillaError>(py));
 
         // NotImplemented -> UnsupportedError (CogzillaError)
         let unsup = tiler_err(TilerError::NotImplemented("unsupported codec".to_string()));
@@ -83,7 +82,7 @@ fn exception_hierarchy_and_tiler_error_mapping() {
         assert!(io_limit.is_instance_of::<LimitError>(py));
 
         let io_uri = io_err(EngineIoError::InvalidUri("bad://uri".to_string()));
-        assert!(io_uri.is_instance(py, BadRequestError::class(py).unwrap()));
+        assert!(io_uri.is_instance_of::<BadRequestError>(py));
 
         let io_trans = io_err(EngineIoError::Transport("connection reset".to_string()));
         assert!(io_trans.is_instance_of::<IoError>(py));
@@ -150,8 +149,8 @@ fn io_error_all_variants_and_nested_shared_unwrap() {
         let bad_zone = io_err(EngineIoError::InvalidZone(
             "empty zone geometry".to_string(),
         ));
-        assert!(bad_zone.is_instance(py, BadRequestError::class(py).unwrap()));
-        assert!(bad_zone.is_instance_of::<CogzillaError>(py));
+        assert!(bad_zone.is_instance_of::<BadRequestError>(py));
+        assert!(bad_zone.is_instance_of::<PyValueError>(py));
 
         // Unsupported -> UnsupportedError
         let unsup = io_err(EngineIoError::Unsupported("ftp scheme".to_string()));
@@ -289,7 +288,7 @@ fn zarr_error_all_variants_mapping() {
             },
         ] {
             let py_err = tiler_err(TilerError::Zarr(err));
-            assert!(py_err.is_instance(py, BadRequestError::class(py).unwrap()));
+            assert!(py_err.is_instance_of::<BadRequestError>(py));
         }
 
         // Unsupported* -> UnsupportedError
@@ -366,7 +365,7 @@ fn zarr_error_all_variants_mapping() {
             let py_err = tiler_err(TilerError::Zarr(err));
             assert!(py_err.is_instance_of::<CogzillaError>(py));
             assert!(!py_err.is_instance_of::<IoError>(py));
-            assert!(!py_err.is_instance(py, BadRequestError::class(py).unwrap()));
+            assert!(!py_err.is_instance_of::<BadRequestError>(py));
             assert!(!py_err.is_instance_of::<NotFoundError>(py));
             assert!(!py_err.is_instance_of::<UnsupportedError>(py));
             assert!(!py_err.is_instance_of::<LimitError>(py));
@@ -384,7 +383,7 @@ fn tiler_error_kind_aligns_with_python_exception_mapping() {
     Python::attach(|py| {
         // (TilerError, expected ErrorKind, expected Python exception checker)
         type Checker = fn(Python<'_>, &PyErr) -> bool;
-        let is_bad_req: Checker = |py, e| e.is_instance(py, BadRequestError::class(py).unwrap());
+        let is_bad_req: Checker = |py, e| e.is_instance_of::<BadRequestError>(py);
         let is_not_found: Checker = |py, e| e.is_instance_of::<NotFoundError>(py);
         let is_oob: Checker = |py, e| e.is_instance_of::<OutOfBoundsError>(py);
         let is_unsup: Checker = |py, e| e.is_instance_of::<UnsupportedError>(py);
@@ -393,7 +392,7 @@ fn tiler_error_kind_aligns_with_python_exception_mapping() {
         let is_io: Checker = |py, e| e.is_instance_of::<IoError>(py);
         let is_base_only: Checker = |py, e| {
             e.is_instance_of::<CogzillaError>(py)
-                && !e.is_instance(py, BadRequestError::class(py).unwrap())
+                && !e.is_instance_of::<BadRequestError>(py)
                 && !e.is_instance_of::<NotFoundError>(py)
                 && !e.is_instance_of::<OutOfBoundsError>(py)
                 && !e.is_instance_of::<UnsupportedError>(py)
@@ -563,8 +562,8 @@ fn tiler_error_kind_aligns_with_python_exception_mapping() {
             assert_eq!(err.kind(), expected_kind, "{label}: unexpected ErrorKind");
             let py_err = tiler_err(err);
             assert!(
-                py_err.is_instance_of::<CogzillaError>(py),
-                "{label}: must inherit from CogzillaError"
+                py_err.is_instance_of::<CogzillaError>(py) || is_bad_req(py, &py_err),
+                "{label}: must inherit from CogzillaError or BadRequestError"
             );
             assert!(
                 check(py, &py_err),
@@ -578,7 +577,7 @@ fn tiler_error_kind_aligns_with_python_exception_mapping() {
 fn tms_and_catalog_error_mapping() {
     Python::initialize();
     Python::attach(|py| {
-        // All TmsError variants map to BadRequestError (CogzillaError)
+        // All TmsError variants map to BadRequestError (ValueError)
         for err in [
             TmsError::UnknownTileMatrixSet("Unknown".into()),
             TmsError::InvalidTileCoord {
@@ -598,8 +597,8 @@ fn tms_and_catalog_error_mapping() {
             },
         ] {
             let py_err = tms_err(err);
-            assert!(py_err.is_instance(py, BadRequestError::class(py).unwrap()));
-            assert!(py_err.is_instance_of::<CogzillaError>(py));
+            assert!(py_err.is_instance_of::<BadRequestError>(py));
+            assert!(py_err.is_instance_of::<PyValueError>(py));
         }
 
         // CatalogError variants
@@ -612,7 +611,7 @@ fn tms_and_catalog_error_mapping() {
             CatalogError::InvalidCql2("bad cql2".into()),
         ] {
             let py_err = catalog_err(err);
-            assert!(py_err.is_instance(py, BadRequestError::class(py).unwrap()));
+            assert!(py_err.is_instance_of::<BadRequestError>(py));
         }
 
         // CatalogError::Io delegates through io_err

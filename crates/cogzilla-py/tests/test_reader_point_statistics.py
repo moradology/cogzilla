@@ -207,9 +207,9 @@ def test_cog_reader_point_and_statistics_multiband_and_options():
     assert nd_stats["b1"]["masked_pixels"] >= 1
     assert nd_stats["b1"]["valid_percent"] < 100.0
 
-    # Invalid resample mode raises ValueError.
+    # Invalid resampling mode raises ValueError.
     with pytest.raises(ValueError):
-        ds.statistics(resample="not_a_resample_mode")
+        ds.statistics(resampling="not_a_resample_mode")
 
 
 def test_all_readers_point_and_statistics_consistency(tmp_path):

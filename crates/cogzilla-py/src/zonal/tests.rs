@@ -35,11 +35,15 @@ fn zonal_stats_uses_reader_runtime_unless_overridden() {
         kwargs
             .set_item("ctx", Py::new(py, other.clone()).unwrap())
             .unwrap();
-        ds.bind(py)
-            .call_method("zonal_stats", (zones,), Some(&kwargs))
-            .unwrap();
+        free.call((ds.bind(py), zones), Some(&kwargs)).unwrap();
         assert_eq!(other.inner.runtime.owner_pid(), std::process::id());
         assert_ne!(inherited.inner.runtime.owner_pid(), std::process::id());
+
+        let err = ds
+            .bind(py)
+            .call_method("zonal_stats", (zones,), Some(&kwargs))
+            .unwrap_err();
+        assert!(err.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
 
         ds.bind(py).call_method1("zonal_stats", (zones,)).unwrap();
         assert_eq!(inherited.inner.runtime.owner_pid(), std::process::id());
@@ -82,8 +86,6 @@ fn zonal_stats_honours_exact_and_resample() {
             None,
             None,
             Some("nearest"),
-            None,
-            None,
         )
         .unwrap();
         let approx_tbl = zonal_stats(
@@ -100,8 +102,6 @@ fn zonal_stats_honours_exact_and_resample() {
             None,
             None,
             Some("bilinear"),
-            None,
-            None,
         )
         .unwrap();
 
@@ -132,8 +132,6 @@ fn zonal_stats_honours_exact_and_resample() {
             None,
             None,
             Some("not_a_resample_mode"),
-            None,
-            None,
         );
         assert!(bad_resample.is_err());
         assert!(
@@ -307,8 +305,6 @@ fn zonal_stats_returns_requested_percentiles() {
                 None,
                 None,
                 Some("nearest"),
-                None,
-                None,
             )
             .unwrap();
             let row = &tbl.rows[0];
@@ -423,8 +419,6 @@ fn zonal_stats_resolved_id_is_not_overwritten_by_id_property() {
                         None,
                         8,
                         id_field.map(str::to_string),
-                        None,
-                        None,
                         None,
                         None,
                     )

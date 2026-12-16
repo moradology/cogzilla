@@ -72,14 +72,49 @@ def test_reader_properties_and_default_grid():
     assert ds.geobox == arr.geobox
     assert arr.shape == (1, 8, 16)
     assert np.all(arr.data == 42)
-    assert ds.render() == ds.render(ds.geobox, "png")
+    assert ds.render() == ds.render(ds.geobox, format="png")
 
-    small = ds.read(None, bidx=1, max_size=6)
+    small = ds.read(None, bands=1, max_size=6)
     assert small.shape == (1, 3, 6)
     assert small.geobox.bounds == ds.bounds
     assert ds.render(geobox=None, max_size=6) == ds.render(small.geobox)
-    assert ds.read(ds.geobox, [1], max_size=2).shape == arr.shape
+    assert ds.read(ds.geobox, bands=[1], max_size=2).shape == arr.shape
     assert ds.render(ds.geobox, max_size=2) == ds.render()
+
+
+def test_reader_band_selection():
+    grid = cogzilla.GeoBox.from_bbox([0, 0, 16, 16], width=16, height=16)
+    data = np.stack([np.full((16, 16), i, dtype=np.uint8) for i in (10, 20, 30)])
+    raster = cogzilla.RasterArray.from_numpy(data, grid)
+    ds = cogzilla.open_cog(raster.to_cog_bytes(tile_size=16, overviews=False))
+
+    np.testing.assert_array_equal(ds.read(bands=1).data, data[:1])
+    np.testing.assert_array_equal(ds.read(bands=[1, 2, 3]).data, data)
+    np.testing.assert_array_equal(ds.read(bands=(3, 1)).data, data[[2, 0]])
+    assert ds.render(bands=1, colormap="viridis").startswith(b"\x89PNG")
+
+
+def test_reader_keyword_only_options():
+    ds = cogzilla.open_cog(_make_minimal_geotiff_bytes())
+    with pytest.raises(TypeError):
+        ds.read(ds.geobox, None, None, "nearest")
+    with pytest.raises(TypeError):
+        ds.render(ds.geobox, "png")
+    with pytest.raises(TypeError):
+        ds.read_tile(0, 0, 0, "WebMercatorQuad")
+    with pytest.raises(TypeError):
+        ds.statistics([1])
+    for name, value in [("bidx", 1), ("resample", "nearest"), ("colormap_name", "viridis")]:
+        with pytest.raises(TypeError):
+            ds.render(**{name: value})
+
+
+def test_invalid_resampling_is_a_value_error():
+    assert issubclass(cogzilla.BadRequestError, ValueError)
+    ds = cogzilla.open_cog(_make_minimal_geotiff_bytes())
+    for method in (ds.read, ds.render):
+        with pytest.raises(ValueError):
+            method(resampling="invalid")
 
 
 def test_projected_reader_bounds():
@@ -112,15 +147,17 @@ def test_reader_zonal_stats_with_context():
         "type": "Polygon",
         "coordinates": [[[1, 1], [5, 1], [5, 5], [1, 5], [1, 1]]],
     }
-    opts = dict(stats=["mean"], bidx=1, resampling="nearest")
+    opts = dict(stats=["mean"], bands=1, resampling="nearest")
     expected = cogzilla.zonal_stats(ds, zones, ctx=ctx, **opts).to_dicts()
     assert expected[0]["mean"] == pytest.approx(42)
     assert cogzilla.zonal_stats(ds, zones, ctx=None, **opts).to_dicts() == expected
     assert ds.zonal_stats(zones, **opts).to_dicts() == expected
     override = cogzilla.Context(cache_mb=8)
-    assert ds.zonal_stats(zones, ctx=override, **opts).to_dicts() == expected
-    with pytest.raises(ValueError, match="bidx"):
-        ds.zonal_stats(zones, bands=[1], **opts)
+    assert cogzilla.zonal_stats(ds, zones, ctx=override, **opts).to_dicts() == expected
+    with pytest.raises(TypeError):
+        ds.zonal_stats(zones, ctx=override)
+    with pytest.raises(TypeError):
+        cogzilla.zonal_stats(ds, zones, ["mean"])
 
 
 def test_geobox_and_tms():
@@ -156,7 +193,7 @@ def test_zero_copy_memoryview_cog_read_and_numpy_ownership():
     assert info["band_count"] == 1
 
     gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 16.0, 16.0], crs="EPSG:4326", width=16, height=16)
-    arr = ds.read(gbox, resample="nearest")
+    arr = ds.read(gbox, resampling="nearest")
     data = arr.data
 
     assert data.shape == (1, 16, 16)
@@ -181,7 +218,7 @@ def test_dlpack_and_cog_bytes_roundtrip():
     raw = _make_minimal_geotiff_bytes(16, 16, fill=123)
     ds = cogzilla.open_cog(raw)
     gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 16.0, 16.0], crs="EPSG:4326", width=16, height=16)
-    arr = ds.read(gbox, resample="nearest")
+    arr = ds.read(gbox, resampling="nearest")
 
     assert arr.__dlpack_device__() == (1, 0)
     if hasattr(np, "from_dlpack"):
@@ -194,7 +231,7 @@ def test_dlpack_and_cog_bytes_roundtrip():
     cog_bytes = arr.to_cog_bytes(compression="deflate", predictor=2, tile_size=16, overviews=False)
     assert len(cog_bytes) > 64
     ds2 = cogzilla.open_cog(cog_bytes)
-    arr2 = ds2.read(gbox, resample="nearest")
+    arr2 = ds2.read(gbox, resampling="nearest")
     assert arr2.shape == (1, 16, 16)
     assert float(arr2.data[0, 4, 4]) == pytest.approx(123.0, abs=1e-4)
 
@@ -207,7 +244,7 @@ def test_read_batch_and_multithreaded_gil_release():
         for _ in range(8)
     ]
 
-    batch = cogzilla.read_batch(ds, gboxes, max_concurrency=4, resample="nearest")
+    batch = cogzilla.read_batch(ds, gboxes, max_concurrency=4, resampling="nearest")
     assert len(batch) == 8
     for item in batch:
         assert item.shape == (1, 8, 8)
@@ -215,7 +252,7 @@ def test_read_batch_and_multithreaded_gil_release():
 
     # Multithreaded ThreadPoolExecutor concurrency
     def _worker(gb):
-        return int(ds.read(gb, resample="nearest").data[0, 2, 2])
+        return int(ds.read(gb, resampling="nearest").data[0, 2, 2])
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         vals = list(pool.map(_worker, gboxes))
@@ -281,7 +318,7 @@ def test_fork_safety_simulating_pytorch_dataloader():
     ds = cogzilla.open_cog(raw, ctx=ctx)
     gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 16.0, 16.0], crs="EPSG:4326", width=8, height=8)
     # Warm parent runtime before fork
-    assert int(ds.read(gbox, resample="nearest").data[0, 0, 0]) == 33
+    assert int(ds.read(gbox, resampling="nearest").data[0, 0, 0]) == 33
 
     r_fd, w_fd = os.pipe()
     pid = os.fork()
@@ -289,7 +326,7 @@ def test_fork_safety_simulating_pytorch_dataloader():
         os.close(r_fd)
         try:
             # Child process uses inherited Context + CogReader after fork
-            arr = ds.read(gbox, resample="nearest")
+            arr = ds.read(gbox, resampling="nearest")
             val = int(arr.data[0, 4, 4])
             os.write(w_fd, str(val).encode("ascii"))
             os.close(w_fd)
@@ -304,7 +341,7 @@ def test_fork_safety_simulating_pytorch_dataloader():
         assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
         assert out == "33"
         # Parent runtime must remain completely unaffected
-        assert int(ds.read(gbox, resample="nearest").data[0, 4, 4]) == 33
+        assert int(ds.read(gbox, resampling="nearest").data[0, 4, 4]) == 33
 
 
 def test_stress_arc_ownership_no_crash():
@@ -312,7 +349,7 @@ def test_stress_arc_ownership_no_crash():
     ds = cogzilla.open_cog(raw)
     gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 8.0, 8.0], crs="EPSG:4326", width=8, height=8)
     for _ in range(200):
-        arr = ds.read(gbox, resample="nearest")
+        arr = ds.read(gbox, resampling="nearest")
         view = arr.data
         del arr
         assert int(view[0, 0, 0]) == 19
@@ -500,7 +537,7 @@ def test_uniform_dataset_reader_api_point_statistics_render_and_pairs(tmp_path):
     )
     cat = cogzilla.open_catalog(str(cat_path), ctx=ctx)
     mosaic = cogzilla.MosaicReader(cat, assets=["data"], ctx=ctx)
-    via_catalog = cat.mosaic(assets=["data"], scan_limit=1)
+    via_catalog = cat.mosaic(assets=["data"], max_scenes=1)
     assert isinstance(via_catalog, cogzilla.MosaicReader)
     assert via_catalog.info() == mosaic.info()
     assert via_catalog.crs is None
@@ -510,8 +547,13 @@ def test_uniform_dataset_reader_api_point_statistics_render_and_pairs(tmp_path):
         assert reader.bounds == pytest.approx((0, 0, 16, 16))
         assert reader.read(max_size=8).shape == (1, 8, 8)
         assert reader.render(max_size=8).startswith(b"\x89PNG")
-    with pytest.raises(ValueError, match="scan_limit"):
-        cat.mosaic(scan_limit=1, max_scenes=1)
+    assert len(cat.search(max_scenes=1)) == 1
+    with pytest.raises(TypeError):
+        cat.mosaic(ctx=ctx)
+    with pytest.raises(TypeError):
+        cat.mosaic(scan_limit=1)
+    with pytest.raises(TypeError):
+        cat.mosaic(["data"])
 
     gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 16.0, 16.0], crs="EPSG:4326", width=8, height=8)
     for reader in (cog, stac, mosaic):
@@ -522,14 +564,14 @@ def test_uniform_dataset_reader_api_point_statistics_render_and_pairs(tmp_path):
         assert len(stats) >= 1
         first_band = next(iter(stats.values()))
         assert first_band["mean"] == pytest.approx(64.0, abs=1e-4)
-        png = reader.render(gbox, format="png", resample="nearest")
+        png = reader.render(gbox, format="png", resampling="nearest")
         assert png.startswith(b"\x89PNG")
         # ortho_dem=None accepted consistently on read, read_tile, and read_batch
-        assert reader.read(gbox, resample="nearest", ortho_dem=None).shape == (1, 8, 8)
-        assert len(reader.read_batch([gbox], resample="nearest", ortho_dem=None)) == 1
+        assert reader.read(gbox, resampling="nearest", ortho_dem=None).shape == (1, 8, 8)
+        assert len(reader.read_batch([gbox], resampling="nearest", ortho_dem=None)) == 1
 
     # Module-level read_batch supports (reader, geobox) pairs
-    pair_batch = cogzilla.read_batch([(cog, gbox), (stac, gbox)], resample="nearest")
+    pair_batch = cogzilla.read_batch([(cog, gbox), (stac, gbox)], resampling="nearest")
     assert len(pair_batch) == 2
     assert int(pair_batch[0].data[0, 2, 2]) == 64
     assert int(pair_batch[1].data[0, 2, 2]) == 64
@@ -621,8 +663,8 @@ def test_fork_safety_file_cog_and_zarr_readers_with_disk_cache(tmp_path):
     zarr_gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 4.0, 4.0], crs="EPSG:4326", width=4, height=4)
 
     # Warm both readers in the parent process before fork().
-    assert np.all(cog.read(cog_gbox, resample="nearest").data == 73.0)
-    assert np.all(zarr.read(zarr_gbox, resample="nearest").data == 30.0)
+    assert np.all(cog.read(cog_gbox, resampling="nearest").data == 73.0)
+    assert np.all(zarr.read(zarr_gbox, resampling="nearest").data == 30.0)
 
     r_fd, w_fd = os.pipe()
     pid = os.fork()
@@ -630,14 +672,14 @@ def test_fork_safety_file_cog_and_zarr_readers_with_disk_cache(tmp_path):
         os.close(r_fd)
         try:
             cog_info = cog.info()
-            cog_arr = cog.read(cog_gbox, resample="nearest")
-            cog_png = cog.render(cog_gbox, format="png", resample="nearest")
+            cog_arr = cog.read(cog_gbox, resampling="nearest")
+            cog_png = cog.render(cog_gbox, format="png", resampling="nearest")
             cog_pt = cog.point(8.0, 8.0)["values"][0]
             cog_mean = cog.statistics()["b1"]["mean"]
 
             zarr_info = zarr.info()
-            zarr_arr = zarr.read(zarr_gbox, resample="nearest")
-            zarr_png = zarr.render(zarr_gbox, format="png", resample="nearest")
+            zarr_arr = zarr.read(zarr_gbox, resampling="nearest")
+            zarr_png = zarr.render(zarr_gbox, format="png", resampling="nearest")
             zarr_pt = zarr.point(2.0, 2.0)["values"][0]
             zarr_mean = zarr.statistics()["b1"]["mean"]
 
@@ -687,12 +729,12 @@ def test_fork_safety_file_cog_and_zarr_readers_with_disk_cache(tmp_path):
         assert res["zarr_mean"] == pytest.approx(30.0, abs=1e-4)
 
         # Parent readers remain unaffected after child exits.
-        assert np.all(cog.read(cog_gbox, resample="nearest").data == 73.0)
-        assert np.all(zarr.read(zarr_gbox, resample="nearest").data == 30.0)
+        assert np.all(cog.read(cog_gbox, resampling="nearest").data == 73.0)
+        assert np.all(zarr.read(zarr_gbox, resampling="nearest").data == 30.0)
 
 
-def test_zonal_stats_exact_vs_non_exact_and_resample():
-    """Verify zonal_stats honours exact=True vs exact=False and the resample parameter."""
+def test_zonal_stats_exact_vs_non_exact_and_resampling():
+    """Verify zonal_stats honours exact=True vs exact=False and the resampling parameter."""
     raw = _make_minimal_geotiff_bytes(16, 16, fill=50)
     ds = cogzilla.open_cog(raw)
     tri = {
@@ -705,17 +747,17 @@ def test_zonal_stats_exact_vs_non_exact_and_resample():
         },
     }
     exact_row = cogzilla.zonal_stats(
-        ds, tri, stats=["count", "mean"], exact=True, max_size=16, resample="nearest"
+        ds, tri, stats=["count", "mean"], exact=True, max_size=16, resampling="nearest"
     ).to_dicts()[0]
     approx_row = cogzilla.zonal_stats(
-        ds, tri, stats=["count", "mean"], exact=False, max_size=16, resample="bilinear"
+        ds, tri, stats=["count", "mean"], exact=False, max_size=16, resampling="bilinear"
     ).to_dicts()[0]
 
     assert abs(exact_row["count"] - approx_row["count"]) > 0.1
     assert approx_row["count"] == pytest.approx(round(approx_row["count"]), abs=1e-9)
 
     with pytest.raises(ValueError):
-        cogzilla.zonal_stats(ds, tri, resample="bogus_mode")
+        cogzilla.zonal_stats(ds, tri, resampling="bogus_mode")
 
 
 @pytest.mark.parametrize("invalid", ["meen", "p101", "p-1", "pabc", "percentile_101"])
@@ -1057,7 +1099,7 @@ def test_read_max_size_ceil_matches_statistics():
     arr = cog.read(max_size=2, resampling="nearest")
     np.testing.assert_array_equal(arr.data, [[[0, 2], [3, 5]]])
     assert arr.geobox.bounds == cog.bounds
-    stats = cog.statistics(max_size=2, resample="nearest")["b1"]
+    stats = cog.statistics(max_size=2, resampling="nearest")["b1"]
     assert stats["count"] == arr.data.size == 4
     assert stats["sum"] == arr.data.sum()
 
@@ -1132,7 +1174,7 @@ def test_to_xarray_valid_mask_and_masked_reductions():
     # Reading one pixel beyond the image on every side leaves a ring of invalid pixels.
     ds = cogzilla.open_cog(full.to_cog_bytes(tile_size=16, overviews=False))
     padded = cogzilla.GeoBox.from_bbox([-1.0, -1.0, 5.0, 5.0], crs="EPSG:4326", width=6, height=6)
-    arr = ds.read(padded, resample="nearest")
+    arr = ds.read(padded, resampling="nearest")
     valid = np.zeros((6, 6), dtype=bool)
     valid[1:5, 1:5] = True
     oracle = np.ma.masked_array(np.zeros((1, 6, 6)), mask=~valid[None])
@@ -1248,7 +1290,7 @@ def test_pathlike_openers_and_zone_files(tmp_path):
     for reader in (
         cogzilla.open_stac(stac, assets=["data"], ctx=ctx),
         cogzilla.open_catalog(catalog, ctx=ctx).mosaic(assets=["data"]),
-        cogzilla.open_mosaic(catalog, assets=["data"], scan_limit=1, ctx=ctx),
+        cogzilla.open_mosaic(catalog, assets=["data"], max_scenes=1, ctx=ctx),
     ):
         np.testing.assert_array_equal(reader.read(ds.geobox).data, ds.read().data)
 
@@ -1279,10 +1321,9 @@ def test_pathlike_openers_and_zone_files(tmp_path):
         assert cogzilla.zonal_stats(ds, source, ctx=ctx, **opts).to_dicts() == expected
 
 
-@pytest.mark.parametrize("keyword", ["resampling", "resample"])
-def test_resampling_errors_are_consistent(keyword):
+def test_resampling_errors_are_consistent():
     assert issubclass(cogzilla.BadRequestError, ValueError)
-    assert issubclass(cogzilla.BadRequestError, cogzilla.CogzillaError)
+    assert not issubclass(cogzilla.BadRequestError, cogzilla.CogzillaError)
     ds = cogzilla.open_cog(_make_minimal_geotiff_bytes())
     calls = [
         (ds.read, ()), (ds.render, ()), (ds.statistics, ()),
@@ -1293,14 +1334,13 @@ def test_resampling_errors_are_consistent(keyword):
     errors = []
     for func, args in calls:
         with pytest.raises(ValueError) as exc:
-            func(*args, **{keyword: "bogus_mode"})
+            func(*args, resampling="bogus_mode")
         assert isinstance(exc.value, cogzilla.BadRequestError)
-        assert isinstance(exc.value, cogzilla.CogzillaError)
         errors.append((type(exc.value), str(exc.value)))
     assert len(set(errors)) == 1
     with pytest.raises(cogzilla.BadRequestError) as bad_format:
         ds.render(format="bogus_format")
-    assert isinstance(bad_format.value, cogzilla.CogzillaError)
+    assert isinstance(bad_format.value, ValueError)
 
 
 def test_unknown_stats_report_all_errors_before_zone_io(tmp_path):

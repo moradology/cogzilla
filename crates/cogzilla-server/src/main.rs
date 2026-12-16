@@ -425,9 +425,7 @@ async fn async_main() {
 #[cfg(test)]
 #[tokio::test]
 async fn startup_uses_bound_port_and_rejects_an_occupied_address() {
-    let (listener, addr) = bind_listener("127.0.0.1:0".parse().unwrap())
-        .await
-        .unwrap();
+    let (listener, addr) = bind_listener("127.0.0.1:0".parse().unwrap()).await.unwrap();
     assert_ne!(addr.port(), 0);
     assert_eq!(listener.local_addr().unwrap(), addr);
     assert_eq!(format_open_url(addr), format!("http://{addr}/"));

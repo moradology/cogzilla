@@ -192,7 +192,6 @@ fn uniform_reader_api_point_statistics_render_and_zarr_sel() {
             None,
             Some(16),
             None,
-            None,
         )
         .unwrap();
         let mosaic = Py::new(py, mosaic_init).unwrap();
@@ -254,8 +253,6 @@ fn uniform_reader_api_point_statistics_render_and_zarr_sel() {
             false,
             None,
             None,
-            None,
-            None,
         )
         .unwrap();
         assert_eq!(batch_pairs.len(), 2);
@@ -279,7 +276,7 @@ fn uniform_reader_api_point_statistics_render_and_zarr_sel() {
         let nd_vals: Vec<Option<f64>> = nd_pt.get_item("values").unwrap().extract().unwrap();
         assert_eq!(nd_vals, vec![None]);
 
-        // 7. Catalog.search(limit=...) truncates results even on JSON scene catalogs.
+        // 7. Catalog.search(max_scenes=...) truncates results even on JSON scene catalogs.
         let multi_cat_path = tmp.join("multi_catalog.json");
         let multi_cat_json = serde_json::json!([
             { "id": "s1", "href": tif_path.to_string_lossy(), "bbox": [0.0, 0.0, 16.0, 16.0] },
@@ -290,11 +287,11 @@ fn uniform_reader_api_point_statistics_render_and_zarr_sel() {
         let multi_cat =
             open_catalog(py, multi_cat_path.to_string_lossy().into_owned(), None).unwrap();
         let full_tbl = multi_cat
-            .search(py, None, None, None, None, None, None, None)
+            .search(py, None, None, None, None, None, None)
             .unwrap();
         assert_eq!(full_tbl.rows.len(), 3);
         let lim_tbl = multi_cat
-            .search(py, None, None, None, None, None, Some(1), None)
+            .search(py, None, None, None, None, None, Some(1))
             .unwrap();
         assert_eq!(lim_tbl.rows.len(), 1);
 
@@ -413,7 +410,6 @@ fn readers_reopen_against_fresh_tiler_context_on_simulated_fork() {
             None,
             Some(16),
             Some(&ctx),
-            None,
         )
         .unwrap();
         let mosaic = Py::new(py, mosaic_init).unwrap();
@@ -675,7 +671,7 @@ fn parse_output_format_accepts_canonical_aliases_and_rejects_unknown() {
         for bad in ["", "   ", "bmp", "gif", "bmp_unsupported"] {
             let err = parse_output_format(bad).expect_err("invalid format must fail");
             assert!(
-                err.is_instance(py, BadRequestError::class(py).unwrap()),
+                err.is_instance_of::<BadRequestError>(py),
                 "expected BadRequestError for '{bad}', got {err}"
             );
             let msg = err.to_string();
@@ -732,7 +728,7 @@ fn parse_pixel_selection_accepts_canonical_aliases_and_rejects_unknown() {
         for bad in ["", "   ", "p0", "p100", "not_a_selection"] {
             let err = parse_pixel_selection(bad).expect_err("invalid pixel_selection must fail");
             assert!(
-                err.is_instance(py, BadRequestError::class(py).unwrap()),
+                err.is_instance_of::<BadRequestError>(py),
                 "expected BadRequestError for '{bad}', got {err}"
             );
             let msg = err.to_string();
@@ -762,7 +758,7 @@ fn parse_colormap_name_accepts_canonical_and_rejects_unknown() {
         for bad in ["", "   ", "nonexistent_colormap_xyz"] {
             let err = parse_colormap_name(bad).expect_err("invalid colormap must fail");
             assert!(
-                err.is_instance(py, BadRequestError::class(py).unwrap()),
+                err.is_instance_of::<BadRequestError>(py),
                 "expected BadRequestError for '{bad}', got {err}"
             );
             let msg = err.to_string();
@@ -912,7 +908,7 @@ fn build_render_plan_validates_format_rescale_colormap_bands_and_nodata() {
             },
         )
         .expect_err("unsupported format must fail");
-        assert!(bad_fmt.is_instance(py, BadRequestError::class(py).unwrap()));
+        assert!(bad_fmt.is_instance_of::<BadRequestError>(py));
 
         // Single-band rescale + colormap + nodata propagation
         let single = build_render_plan(
@@ -987,7 +983,7 @@ fn build_render_plan_validates_format_rescale_colormap_bands_and_nodata() {
             },
         )
         .expect_err("unknown colormap must fail");
-        assert!(bad_cmap.is_instance(py, BadRequestError::class(py).unwrap()));
+        assert!(bad_cmap.is_instance_of::<BadRequestError>(py));
 
         // Invalid or empty resample -> ValueError
         for bad in ["invalid_mode", "", "   "] {
@@ -1027,7 +1023,7 @@ fn build_render_plan_validates_format_rescale_colormap_bands_and_nodata() {
             },
         )
         .expect_err("empty format must fail");
-        assert!(empty_fmt.is_instance(py, BadRequestError::class(py).unwrap()));
+        assert!(empty_fmt.is_instance_of::<BadRequestError>(py));
 
         // Empty/whitespace colormap -> BadRequestError
         let empty_cmap = build_render_plan(
@@ -1046,7 +1042,7 @@ fn build_render_plan_validates_format_rescale_colormap_bands_and_nodata() {
             },
         )
         .expect_err("empty colormap must fail");
-        assert!(empty_cmap.is_instance(py, BadRequestError::class(py).unwrap()));
+        assert!(empty_cmap.is_instance_of::<BadRequestError>(py));
 
         // WebP preserves DEFAULT_WEBP_QUALITY (85.0) and unsupported raw/pbf formats fail.
         assert!(matches!(
@@ -1056,7 +1052,7 @@ fn build_render_plan_validates_format_rescale_colormap_bands_and_nodata() {
         for rejected in ["pbf", "raw_f32", "raw_f64", "npy_f64", "raw_rgba"] {
             let err = parse_output_format(rejected).expect_err("must reject unsupported format");
             assert!(
-                err.is_instance(py, BadRequestError::class(py).unwrap()),
+                err.is_instance_of::<BadRequestError>(py),
                 "format={rejected}"
             );
         }
@@ -1078,17 +1074,17 @@ fn tile_geobox_for_validates_tms_coords_and_tile_size() {
         // Unknown TMS -> BadRequestError
         let bad_tms =
             tile_geobox_for("NoSuchTileMatrixSet", 0, 0, 0, Some(256)).expect_err("unknown TMS");
-        assert!(bad_tms.is_instance(py, BadRequestError::class(py).unwrap()));
+        assert!(bad_tms.is_instance_of::<BadRequestError>(py));
 
         // Out-of-range tile coord at z=0 -> BadRequestError
         let bad_coord =
             tile_geobox_for("WebMercatorQuad", 0, 1, 0, Some(256)).expect_err("bad tile coord");
-        assert!(bad_coord.is_instance(py, BadRequestError::class(py).unwrap()));
+        assert!(bad_coord.is_instance_of::<BadRequestError>(py));
 
         // Zero tile_size -> BadRequestError
         let bad_size =
             tile_geobox_for("WebMercatorQuad", 0, 0, 0, Some(0)).expect_err("zero tile_size");
-        assert!(bad_size.is_instance(py, BadRequestError::class(py).unwrap()));
+        assert!(bad_size.is_instance_of::<BadRequestError>(py));
     });
 }
 
@@ -1122,11 +1118,10 @@ fn mosaic_reader_rejects_unknown_pixel_selection() {
             None,
             Some(16),
             None,
-            None,
         )
         .err()
         .expect("unknown pixel_selection must fail");
-        assert!(err.is_instance(py, BadRequestError::class(py).unwrap()));
+        assert!(err.is_instance_of::<BadRequestError>(py));
     });
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -1190,9 +1185,7 @@ fn any_reader_forwards_working_mem_and_try_info() {
 }
 
 #[test]
-fn python_canonical_option_names_table_parity_973() {
-    use cogzilla_tiler::CANONICAL_OPTION_NAMES;
-
+fn python_canonical_option_names_973() {
     Python::initialize();
     Python::attach(|py| {
         let m = PyModule::new(py, "_cogzilla_parity_973").unwrap();
@@ -1226,133 +1219,29 @@ fn python_canonical_option_names_table_parity_973() {
             .set_item("cat_path", cat_path.to_string_lossy().as_ref())
             .unwrap();
 
-        for spec in CANONICAL_OPTION_NAMES {
-            let script = match spec.concept {
-                "bands" => {
-                    assert_eq!(spec.canonical, "bidx");
-                    format!(
-                        r#"
+        let script = r#"
 r = cz.open_cog(tif_bytes)
 gb = cz.GeoBox.from_bbox([-10.0, 40.0, -9.0, 41.0], crs="EPSG:4326", width=8, height=8)
-a1 = r.read(gb, {canon}=[1])
-a2 = r.read(gb, {canon}=1)
-a3 = r.read(gb, bands=[1])
-assert a1.shape == (1, 8, 8) and a2.shape == (1, 8, 8) and a3.shape == (1, 8, 8)
-try:
-    r.read(gb, {canon}=[1], bands=[1])
-    raise AssertionError("expected ValueError when passing both bidx and bands")
-except ValueError:
-    pass
-"#,
-                        canon = spec.canonical
-                    )
-                }
-                "resampling" => {
-                    assert_eq!(spec.canonical, "resampling");
-                    format!(
-                        r#"
-r = cz.open_cog(tif_bytes)
-gb = cz.GeoBox.from_bbox([-10.0, 40.0, -9.0, 41.0], crs="EPSG:4326", width=8, height=8)
-r.read(gb, {canon}="cubic")
-r.read(gb, resample="cubic")
-r.statistics({canon}="nearest")
-r.statistics(resample="nearest")
-try:
-    r.read(gb, {canon}="cubic", resample="nearest")
-    raise AssertionError("expected ValueError when passing both resampling and resample")
-except ValueError:
-    pass
-"#,
-                        canon = spec.canonical
-                    )
-                }
-                "colormap" => {
-                    assert_eq!(spec.canonical, "colormap_name");
-                    format!(
-                        r#"
-r = cz.open_cog(tif_bytes)
-gb = cz.GeoBox.from_bbox([-10.0, 40.0, -9.0, 41.0], crs="EPSG:4326", width=8, height=8)
-p1 = r.render(gb, bidx=1, {canon}="viridis")
-p2 = r.render(gb, bidx=1, colormap="viridis")
-assert len(p1) > 8 and len(p2) > 8
-try:
-    r.render(gb, bidx=1, {canon}="viridis", colormap="magma")
-    raise AssertionError("expected BadRequestError when passing both colormap_name and colormap")
-except cz.BadRequestError:
-    pass
-"#,
-                        canon = spec.canonical
-                    )
-                }
-                "rescale" => {
-                    assert_eq!(spec.canonical, "rescale");
-                    format!(
-                        r#"
-r = cz.open_cog(tif_bytes)
-gb = cz.GeoBox.from_bbox([-10.0, 40.0, -9.0, 41.0], crs="EPSG:4326", width=8, height=8)
-p = r.render(gb, bidx=1, {canon}=(0.0, 255.0))
-assert len(p) > 8
-"#,
-                        canon = spec.canonical
-                    )
-                }
-                "nodata" => {
-                    assert_eq!(spec.canonical, "nodata");
-                    format!(
-                        r#"
-r = cz.open_cog(tif_bytes)
-gb = cz.GeoBox.from_bbox([-10.0, 40.0, -9.0, 41.0], crs="EPSG:4326", width=8, height=8)
-a = r.read(gb, {canon}=0.0)
-assert a.shape == (2, 8, 8)
-"#,
-                        canon = spec.canonical
-                    )
-                }
-                "return_mask" => {
-                    assert_eq!(spec.canonical, "return_mask");
-                    format!(
-                        r#"
-r = cz.open_cog(tif_bytes)
-gb = cz.GeoBox.from_bbox([-10.0, 40.0, -9.0, 41.0], crs="EPSG:4326", width=8, height=8)
-p = r.render(gb, bidx=1, {canon}=False)
-assert len(p) > 8
-"#,
-                        canon = spec.canonical
-                    )
-                }
-                "scan_limit" => {
-                    assert_eq!(spec.canonical, "scan_limit");
-                    format!(
-                        r#"
+assert r.read(gb, bands=[1]).shape == r.read(gb, bands=1).shape == (1, 8, 8)
+assert r.read(gb, nodata=0.0, resampling="cubic").shape == (2, 8, 8)
+r.statistics(resampling="nearest")
+assert len(r.render(gb, bands=1, colormap="viridis", rescale=(0.0, 255.0), return_mask=False)) > 8
 cat = cz.open_catalog(cat_path)
-t1 = cat.search({canon}=1)
-t2 = cat.search(limit=1)
-assert len(t1) == 1 and len(t2) == 1
-m1 = cz.MosaicReader(cat, {canon}=8)
-m2 = cz.MosaicReader(cat, max_scenes=8)
-assert m1 is not None and m2 is not None
-try:
-    cat.search({canon}=1, limit=1)
-    raise AssertionError("expected ValueError when passing both scan_limit and limit")
-except ValueError:
-    pass
-try:
-    cz.MosaicReader(cat, {canon}=8, max_scenes=8)
-    raise AssertionError("expected ValueError when passing both scan_limit and max_scenes")
-except ValueError:
-    pass
-"#,
-                        canon = spec.canonical
-                    )
-                }
-                other => panic!("unhandled concept '{other}' in Python parity test"),
-            };
-
-            let code = std::ffi::CString::new(script).unwrap();
-            py.run(&code, None, Some(&locals)).unwrap_or_else(|e| {
-                panic!("Python parity check failed for '{}': {e}", spec.concept)
-            });
-        }
+assert len(cat.search(max_scenes=1)) == 1
+assert cz.MosaicReader(cat, max_scenes=8) is not None
+for method, kwargs in [
+    (r.read, {"bidx": 1}), (r.read, {"resample": "nearest"}),
+    (r.render, {"colormap_name": "viridis"}), (cat.search, {"limit": 1}),
+    (cat.mosaic, {"scan_limit": 1}),
+]:
+    try:
+        method(**kwargs)
+    except TypeError:
+        continue
+    raise AssertionError(f"unexpectedly accepted {kwargs}")
+"#;
+        let code = std::ffi::CString::new(script).unwrap();
+        py.run(&code, None, Some(&locals)).unwrap();
 
         let _ = std::fs::remove_file(&cat_path);
     });
@@ -1377,7 +1266,6 @@ fn catalog_search_ranks_antimeridian_hits_before_limiting() {
                 cat.search(
                     py,
                     Some([170.0, -10.0, east, 10.0]),
-                    None,
                     None,
                     None,
                     None,
@@ -1450,7 +1338,7 @@ fn stac_native_grid_default_read() {
             [0., 0., 8., 4.]
         );
         let kwargs = PyDict::new(py);
-        kwargs.set_item("bidx", 2).unwrap();
+        kwargs.set_item("bands", 2).unwrap();
         kwargs.set_item("resampling", "nearest").unwrap();
         let result = ds.call_method("read", (), Some(&kwargs)).unwrap();
         let array = result.cast::<PyRasterArray>().unwrap().borrow();

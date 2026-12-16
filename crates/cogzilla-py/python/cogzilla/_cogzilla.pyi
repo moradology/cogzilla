@@ -25,7 +25,7 @@ _Zones = _Path | bytes | bytearray | memoryview | Mapping[str, Any] | _ArrowStre
 class CogzillaError(Exception): ...
 class OutOfBoundsError(CogzillaError): ...
 class NotFoundError(CogzillaError): ...
-class BadRequestError(CogzillaError, ValueError): ...
+class BadRequestError(ValueError): ...
 class UnsupportedError(CogzillaError): ...
 class IoError(CogzillaError): ...
 class TimeoutError(CogzillaError): ...
@@ -212,15 +212,13 @@ class DatasetReader:
     def read(
         self,
         geobox: GeoBox | None = None,
-        bands: Sequence[int] | None = None,
+        *,
+        bands: int | Sequence[int] | None = None,
         expression: str | None = None,
-        resample: str | None = None,
+        resampling: str | None = None,
         unscale: bool = False,
         nodata: float | None = None,
         ortho_dem: _Path | None = None,
-        *,
-        bidx: int | Sequence[int] | None = None,
-        resampling: str | None = None,
         max_size: int = 1024,
     ) -> RasterArray: ...
     def read_tile(
@@ -228,34 +226,29 @@ class DatasetReader:
         z: int,
         x: int,
         y: int,
+        *,
         tms: str = "WebMercatorQuad",
         tile_size: int = 256,
-        bands: Sequence[int] | None = None,
+        bands: int | Sequence[int] | None = None,
         expression: str | None = None,
-        resample: str | None = None,
+        resampling: str | None = None,
         unscale: bool = False,
         nodata: float | None = None,
         ortho_dem: _Path | None = None,
-        *,
-        bidx: int | Sequence[int] | None = None,
-        resampling: str | None = None,
     ) -> RasterArray: ...
     def render(
         self,
         geobox: GeoBox | None = None,
+        *,
         format: str = "png",
-        bands: Sequence[int] | None = None,
+        bands: int | Sequence[int] | None = None,
         expression: str | None = None,
-        resample: str | None = None,
+        resampling: str | None = None,
         rescale: tuple[float, float] | None = None,
         colormap: str | None = None,
         unscale: bool = False,
         nodata: float | None = None,
         ortho_dem: _Path | None = None,
-        *,
-        bidx: int | Sequence[int] | None = None,
-        resampling: str | None = None,
-        colormap_name: str | None = None,
         return_mask: bool | None = None,
         max_size: int = 1024,
     ) -> bytes: ...
@@ -264,41 +257,37 @@ class DatasetReader:
         z: int,
         x: int,
         y: int,
+        *,
         tms: str = "WebMercatorQuad",
         tile_size: int = 256,
         format: str = "png",
-        bands: Sequence[int] | None = None,
+        bands: int | Sequence[int] | None = None,
         expression: str | None = None,
-        resample: str | None = None,
+        resampling: str | None = None,
         rescale: tuple[float, float] | None = None,
         colormap: str | None = None,
         unscale: bool = False,
         nodata: float | None = None,
         ortho_dem: _Path | None = None,
-        *,
-        bidx: int | Sequence[int] | None = None,
-        resampling: str | None = None,
-        colormap_name: str | None = None,
         return_mask: bool | None = None,
     ) -> bytes: ...
     def read_batch(
         self,
         geoboxes: Sequence[GeoBox],
+        *,
         max_concurrency: int = 32,
-        bands: Sequence[int] | None = None,
+        bands: int | Sequence[int] | None = None,
         expression: str | None = None,
-        resample: str | None = None,
+        resampling: str | None = None,
         unscale: bool = False,
         nodata: float | None = None,
         ortho_dem: _Path | None = None,
-        *,
-        bidx: int | Sequence[int] | None = None,
-        resampling: str | None = None,
     ) -> list[RasterArray]: ...
     def point(
         self,
         lon: float,
         lat: float,
+        *,
         unscale: bool = False,
         nodata: float | None = None,
         ortho_dem: _Path | None = None,
@@ -306,34 +295,29 @@ class DatasetReader:
     def zonal_stats(
         self,
         zones: _Zones,
+        *,
         stats: Sequence[str] | None = None,
         exact: bool = True,
-        bands: Sequence[int] | None = None,
+        bands: int | Sequence[int] | None = None,
         expression: str | None = None,
         unscale: bool = False,
         nodata: float | None = None,
         max_size: int = 1024,
         id_field: str | None = None,
-        ctx: Context | None = None,
-        resample: str | None = None,
-        *,
-        bidx: int | Sequence[int] | None = None,
         resampling: str | None = None,
     ) -> Table: ...
     def statistics(
         self,
-        bands: Sequence[int] | None = None,
+        *,
+        bands: int | Sequence[int] | None = None,
         max_size: int = 1024,
         percentiles: Sequence[float] | None = None,
         histogram_bins: int | None = None,
         categorical: bool = False,
-        resample: str | None = None,
+        resampling: str | None = None,
         unscale: bool = False,
         nodata: float | None = None,
         ortho_dem: _Path | None = None,
-        *,
-        bidx: int | Sequence[int] | None = None,
-        resampling: str | None = None,
     ) -> dict[str, dict[str, Any]]: ...
     def close(self) -> None: ...
     def __enter__(self) -> Self: ...
@@ -354,32 +338,30 @@ class Catalog:
     def __init__(self, _unconstructible: NoReturn, /) -> NoReturn: ...
     def mosaic(
         self,
+        *,
         assets: Sequence[str] | None = None,
         pixel_selection: str = "first",
         filter: str | None = None,
         datetime: str | None = None,
         collections: Sequence[str] | None = None,
         max_scenes: int | None = None,
-        ctx: Context | None = None,
-        *,
-        scan_limit: int | None = None,
     ) -> MosaicReader: ...
     def search(
         self,
+        *,
         bbox: Sequence[float] | None = None,
         datetime: str | None = None,
         collections: Sequence[str] | None = None,
         filter: str | None = None,
         assets: Sequence[str] | None = None,
-        limit: int | None = None,
-        *,
-        scan_limit: int | None = None,
+        max_scenes: int | None = None,
     ) -> Table: ...
 
 class MosaicReader(DatasetReader):
     def __init__(
         self,
         catalog: Catalog,
+        *,
         assets: Sequence[str] | None = None,
         pixel_selection: str = "first",
         filter: str | None = None,
@@ -387,17 +369,17 @@ class MosaicReader(DatasetReader):
         collections: Sequence[str] | None = None,
         max_scenes: int | None = None,
         ctx: Context | None = None,
-        *,
-        scan_limit: int | None = None,
     ) -> None: ...
 
 def open_cog(
     url_or_bytes: _Path | bytes | bytearray | memoryview,
+    *,
     ctx: Context | None = None,
 ) -> CogReader: ...
 
 def open_zarr(
     url: _Path,
+    *,
     variable: str | None = None,
     group: str | None = None,
     sel: Sequence[str] | None = None,
@@ -406,6 +388,7 @@ def open_zarr(
 
 def open_stac(
     item_url_or_dict: _Path | Mapping[str, Any],
+    *,
     assets: Sequence[str] | None = None,
     expression: str | None = None,
     nodata: float | None = None,
@@ -414,11 +397,13 @@ def open_stac(
 
 def open_catalog(
     url: _Path,
+    *,
     ctx: Context | None = None,
 ) -> Catalog: ...
 
 def open_mosaic(
     url: _Path,
+    *,
     assets: Sequence[str] | None = None,
     pixel_selection: str = "first",
     filter: str | None = None,
@@ -426,44 +411,39 @@ def open_mosaic(
     collections: Sequence[str] | None = None,
     max_scenes: int | None = None,
     ctx: Context | None = None,
-    *,
-    scan_limit: int | None = None,
 ) -> MosaicReader: ...
 
 @overload
 def read_batch(
     reader: DatasetReader,
     geoboxes: Sequence[GeoBox],
+    *,
     max_concurrency: int = 32,
-    bands: Sequence[int] | None = None,
+    bands: int | Sequence[int] | None = None,
     expression: str | None = None,
-    resample: str | None = None,
+    resampling: str | None = None,
     unscale: bool = False,
     nodata: float | None = None,
     ortho_dem: _Path | None = None,
-    *,
-    bidx: int | Sequence[int] | None = None,
-    resampling: str | None = None,
 ) -> list[RasterArray]: ...
 @overload
 def read_batch(
     reader: Iterable[tuple[DatasetReader, GeoBox]],
     geoboxes: None = None,
+    *,
     max_concurrency: int = 32,
-    bands: Sequence[int] | None = None,
+    bands: int | Sequence[int] | None = None,
     expression: str | None = None,
-    resample: str | None = None,
+    resampling: str | None = None,
     unscale: bool = False,
     nodata: float | None = None,
     ortho_dem: _Path | None = None,
-    *,
-    bidx: int | Sequence[int] | None = None,
-    resampling: str | None = None,
 ) -> list[RasterArray]: ...
 
 def burn_zones(
     geobox: GeoBox,
     zones: _Zones,
+    *,
     attribute: str | None = None,
     mode: str = "class_id",
     all_touched: bool = False,
@@ -476,20 +456,18 @@ def burn_zones(
 ) -> NDArray[Any]: ...
 
 def zonal_stats(
-    ds: DatasetReader,
+    reader: DatasetReader,
     zones: _Zones,
+    *,
     stats: Sequence[str] | None = None,
     exact: bool = True,
-    bands: Sequence[int] | None = None,
+    bands: int | Sequence[int] | None = None,
     expression: str | None = None,
     unscale: bool = False,
     nodata: float | None = None,
     max_size: int = 1024,
     id_field: str | None = None,
     ctx: Context | None = None,
-    resample: str | None = None,
-    *,
-    bidx: int | Sequence[int] | None = None,
     resampling: str | None = None,
 ) -> Table: ...
 
