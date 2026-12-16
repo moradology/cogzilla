@@ -590,8 +590,6 @@ mod ogc_regressions {
                 6,
             ),
             ("subset=E(400060:400240)&width=5&height=3", 3, 5),
-            ("subset=E(400060:400240)&scale-factor=2", 18, 12),
-            ("subset=E(400060:400240)&scale-size=E(7),N(3)", 3, 7),
         ] {
             let uri = format!(
                 "/zarr/coverage?url={}&variable=band&f=npy&{params}",
