@@ -495,6 +495,9 @@ impl RenderStyle {
         }
     }
 
+    /// Drop any terrain `nodata_height` before rendering an individual mosaic scene so
+    /// missing pixels stay transparent for later scenes.
+    #[cfg(feature = "mosaic")]
     pub(crate) fn drop_terrain_nodata_height(&mut self) {
         if let Self::Terrain { algorithm, .. } = self {
             *algorithm = algorithm.without_nodata_height();

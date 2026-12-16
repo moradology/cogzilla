@@ -358,4 +358,5 @@ fn select_ifd_handles_anisotropic_and_single_pixel_axes_3285() {
     .build();
     assert_eq!(strip.select_ifd(10.0, 40.0), 2);
     assert_eq!(strip.select_preview_ifd(1, 256, false).0, 2);
+    assert_eq!(strip.select_preview_ifd(1, 1, false).0, 2);
 }

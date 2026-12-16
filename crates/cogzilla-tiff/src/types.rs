@@ -635,11 +635,13 @@ impl CogIndex {
         let (w, h) = (f64::from(full.width), f64::from(full.height));
         let (dx, dy) = (w / width as f64, h / height as f64);
         // GDALBandGetBestOverviewLevel2 uses the least reduced axis except for 1-pixel axes (#3285).
-        let deg_y = full.height <= 1 || height == 1;
-        let deg_x = full.width <= 1 || width == 1;
-        let desired = if deg_y {
+        // Prioritize source-intrinsic 1-pixel axes before target 1-pixel axes so a 1x1024 raster
+        // reduced to 1x1 uses dy (1024) rather than dx (1).
+        let use_x = full.height <= 1 || (full.width > 1 && height == 1 && width > 1);
+        let use_y = !use_x && (full.width <= 1 || width == 1);
+        let desired = if use_x {
             dx
-        } else if deg_x {
+        } else if use_y {
             dy
         } else {
             dx.min(dy)
@@ -651,9 +653,9 @@ impl CogIndex {
         for (i, ifd) in self.ifds.iter().enumerate().skip(1) {
             let rx_ratio = w / f64::from(ifd.width.max(1));
             let ry_ratio = h / f64::from(ifd.height.max(1));
-            let ratio = if deg_y {
+            let ratio = if use_x {
                 rx_ratio
-            } else if deg_x {
+            } else if use_y {
                 ry_ratio
             } else {
                 rx_ratio.min(ry_ratio)

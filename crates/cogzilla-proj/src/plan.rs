@@ -433,7 +433,32 @@ pub fn fill_cell<F, G>(
                 || pts.iter().all(|p| p.0 > fw + margin)
                 || pts.iter().all(|p| p.1 < top - margin)
                 || pts.iter().all(|p| p.1 > fh + margin);
-            if all_outside && err < 4.0 {
+            let sub_ok = if cfg.check_subcell && (w >= 4 || h >= 4) && (err <= 0.05 || all_outside)
+            {
+                let xq1 = x0 + w / 4;
+                let yq1 = y0 + h / 4;
+                let xq3 = x0 + (3 * w) / 4;
+                let yq3 = y0 + (3 * h) / 4;
+                let q1 = project_px(xq1, yq1);
+                let q3 = project_px(xq3, yq3);
+                let eq1 = interp(
+                    (xq1 - x0) as f32 / w as f32,
+                    (yq1 - y0) as f32 / h as f32,
+                );
+                let eq3 = interp(
+                    (xq3 - x0) as f32 / w as f32,
+                    (yq3 - y0) as f32 / h as f32,
+                );
+                q1.0.is_finite()
+                    && q1.1.is_finite()
+                    && q3.0.is_finite()
+                    && q3.1.is_finite()
+                    && (q1.0 - eq1.0).abs().max((q1.1 - eq1.1).abs()) <= 0.05
+                    && (q3.0 - eq3.0).abs().max((q3.1 - eq3.1).abs()) <= 0.05
+            } else {
+                true
+            };
+            if all_outside && err < 4.0 && sub_ok {
                 return;
             }
 
@@ -448,32 +473,7 @@ pub fn fill_cell<F, G>(
                     && (v_max - v_min) <= 0.35 * (cfg.src_h as f32).max(4.0)
             };
 
-            if jump_ok && err <= 0.05 {
-                let sub_ok = if cfg.check_subcell && (w >= 4 || h >= 4) {
-                    let xq1 = x0 + w / 4;
-                    let yq1 = y0 + h / 4;
-                    let xq3 = x0 + (3 * w) / 4;
-                    let yq3 = y0 + (3 * h) / 4;
-                    let q1 = project_px(xq1, yq1);
-                    let q3 = project_px(xq3, yq3);
-                    let eq1 = interp(
-                        (xq1 - x0) as f32 / w as f32,
-                        (yq1 - y0) as f32 / h as f32,
-                    );
-                    let eq3 = interp(
-                        (xq3 - x0) as f32 / w as f32,
-                        (yq3 - y0) as f32 / h as f32,
-                    );
-                    q1.0.is_finite()
-                        && q1.1.is_finite()
-                        && q3.0.is_finite()
-                        && q3.1.is_finite()
-                        && (q1.0 - eq1.0).abs().max((q1.1 - eq1.1).abs()) <= 0.05
-                        && (q3.0 - eq3.0).abs().max((q3.1 - eq3.1).abs()) <= 0.05
-                } else {
-                    true
-                };
-                if sub_ok {
+            if jump_ok && err <= 0.05 && sub_ok {
                     let inv_w = 1.0f32 / (w as f32);
                     let inv_h = 1.0f32 / (h as f32);
                     // By convexity of bilinear interpolation, if all 4 corners lie inside
@@ -551,7 +551,6 @@ pub fn fill_cell<F, G>(
                         }
                     }
                     return;
-                }
             }
         }
     }

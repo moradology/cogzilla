@@ -188,7 +188,11 @@ pub(super) fn footprint_axis(center: f64, scale: f64, size: i32) -> AxisBounds {
 #[inline]
 pub(super) fn axis_bounds(lo: f64, hi: f64) -> AxisBounds {
     let span = (hi - lo).max(0.0);
-    let eps = (span * 1e-6).min(1e-5);
+    let mag = lo.abs().max(hi.abs());
+    let eps = (span * 1e-6)
+        .max(mag * 1.5e-7)
+        .min(1e-4)
+        .min(span * 0.25);
     let start = {
         let f = lo.floor();
         if (f + 1.0) - lo <= eps && f + 1.0 < hi - eps {
@@ -236,6 +240,15 @@ mod tests {
             fp.cells(),
             0..1,
             "sliver overshoot past 1.0 must not admit cell 1 (#3089)"
+        );
+
+        // Large-coordinate f32 ULP overshoot: center = f32(16 + 1/3), scale = f32(1/3) -> hi = 17.00000064
+        let big_center = f64::from((16.0_f64 + 1.0 / 3.0) as f32);
+        let big_fp = FootprintAxis::clipped(big_center, scale, 32);
+        assert_eq!(
+            big_fp.cells(),
+            16..17,
+            "magnitude-scaled sliver overshoot past 17.0 must not admit cell 17 (#3089)"
         );
 
         // Exact 2x upsampling stays 0..1.

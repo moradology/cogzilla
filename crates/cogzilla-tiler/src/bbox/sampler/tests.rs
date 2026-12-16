@@ -1153,16 +1153,9 @@ fn hpm_through_halo_ring(
         u_cols: (0..w).map(|x| u0 + x as f32).collect(),
         v_rows: (0..h).map(|y| v0 + y as f32).collect(),
     };
-    let (rw, rh) = (w + 2 * r, h + 2 * r);
-    let projected = crate::bbox::geom::HaloRingUv {
-        halo: r,
-        uv: (0..rw * rh)
-            .map(|i| {
-                let (rx, ry) = ((i % rw) as f32 - r as f32, (i / rw) as f32 - r as f32);
-                (u0 + rx, v0 + ry)
-            })
-            .collect(),
-    };
+    let projected = crate::bbox::geom::HaloRingUv::from_fn(w, h, r, |rx, ry| {
+        (u0 + rx as f32 - r as f32, v0 + ry as f32 - r as f32)
+    });
     let ring = sample_halo_ring_with(w, h, &cmap, Some(&projected), r, |_, u, v| pan(u, v));
     let mut ms = vec![0.0f32; w * h];
     cmap.for_each_uv(w, h, |i, u, v| ms[i] = rgb(u, v));
