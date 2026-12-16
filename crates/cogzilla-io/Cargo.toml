@@ -27,6 +27,7 @@ full-codecs = ["cogzilla-codec/all-pure", "deflate", "zstd", "jpeg", "webp"]
 test-util = ["native-io"]
 parquet = ["dep:parqour"]
 native-io = [
+    "cogzilla-codec/deflate",
     "dep:tokio",
     "dep:reqwest",
     "dep:ring",
