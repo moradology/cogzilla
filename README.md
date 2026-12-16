@@ -12,19 +12,19 @@
 
 ## Benchmarks
 
-Measured against TiTiler 2.5.0 on a 24-core / 48-thread Threadripper 3960X + RTX 3090 Ti (see [the v0.15 report](docs/benchmarks-v0.15.md) for full methodology, hardware details, raw JSON results, and caveats).
+Measured against TiTiler 2.5.0 on a 24-core / 48-thread Threadripper 3960X + RTX 3090 Ti (see [the v0.17 report](docs/benchmarks-v0.17.md) for full methodology, hardware details, raw JSON results, and caveats).
 
 | Workload | `cogzilla` | TiTiler 2.5 | Speedup |
 | :--- | ---: | ---: | :--- |
-| **Cold S3 COGs** (Sentinel-2 TCI / USGS 3DEP, 4×4 view & pan) | **1.2 s** view / **262–651 ms** pan | 2.0–2.7 s view / 736–1,605 ms pan | **1.6–2.2× faster views, 2.5–2.8× faster pans** |
-| **Cold GCS Zarr v2 / S3 Zarr v3** (ARCO-ERA5 / AlphaEarth) | **658 ms** / **20.5 s** view | 1,963 ms / 51.7 s view | **2.5–3.0× faster views, 21–39× less RAM** |
-| **Warm 256² RGB Bilinear PNG** (48 threads) | **12,283 req/s** (2.2 CPU-s/1k) | 556 req/s (49.6 CPU-s/1k) | **22× throughput, 23× less CPU** |
-| **Warm 512² RGB Lanczos3 JPEG** (48 threads) | **4,312 req/s** (6.5 CPU-s/1k) | 325 req/s (91.8 CPU-s/1k) | **13× throughput, 14× less CPU** |
-| **Memory under load** (cold cloud / 48-thread warm) | **62–536 MiB** / **201–262 MiB** | 2.0–10.7 GiB / 9.1 GiB | **15–46× less RAM** |
+| **Cold S3 COGs** (Sentinel-2 TCI / USGS 3DEP, 4×4 view & pan) | **0.88–1.03 s** view / **253–428 ms** pan | 1.75–1.89 s view / 666–1,151 ms pan | **1.8–2.0× faster views, 2.6–2.7× faster pans** |
+| **Cold GCS Zarr v2 / S3 Zarr v3** (ARCO-ERA5 / AlphaEarth) | **458 ms** / **1.62 s** view | 1,727 ms / 38.9 s view | **3.8–24× faster views, 38–49× less RAM** |
+| **Warm 256² RGB Bilinear PNG** (48 threads) | **10,636 req/s** (2.5 CPU-s/1k) | 537 req/s (53.3 CPU-s/1k) | **20× throughput, 21× less CPU** |
+| **Warm 512² RGB Lanczos3 JPEG** (48 threads) | **3,691 req/s** (7.7 CPU-s/1k) | 255 req/s (111.5 CPU-s/1k) | **14.5× throughput, 14.5× less CPU** |
+| **Memory under load** (cold cloud / 48-thread warm) | **48–274 MiB** / **269–273 MiB** | 2.0–10.3 GiB / 9.1–9.2 GiB | **15–49× less RAM** |
 
 ### Lean cloud I/O
 
-`cogzilla` coalesces range reads, deduplicates in-flight fetches across concurrent tiles, and batches remote misses across requests. The server defaults to a 3 ms adaptive window with a 10 ms maximum. Set `COGZILLA_RANGE_COALESCE_MS=0` to disable it, the default for `CogStore::new()`. On public S3/GCS datasets, first views are 1.4–3.0× faster and pans are 2.5–20× faster, using 15–32× less memory and 15–49× less CPU.
+`cogzilla` coalesces range reads, deduplicates in-flight fetches across concurrent tiles, and batches remote misses across requests. The server defaults to a 3 ms adaptive window with a 10 ms maximum. Set `COGZILLA_RANGE_COALESCE_MS=0` to disable it, the default for `CogStore::new()`. On public S3/GCS datasets, first views are 1.2–24× faster and pans are up to 22× faster, using 15–49× less memory and 18–43× less CPU.
 
 <p align="center">
   <img src="assets/bench-io-cold-remote.png" alt="Cold first view and pan on real public S3 COGs, Google ARCO-ERA5 Zarr v2 and AlphaEarth S3 Zarr v3 against TiTiler 2.5" width="100%" />
@@ -32,7 +32,7 @@ Measured against TiTiler 2.5.0 on a 24-core / 48-thread Threadripper 3960X + RTX
 
 ### Fast native CPU rendering
 
-Tiles are decoded, reprojected, resampled, and encoded in native Rust with no Python or GDAL in the request path. Rendering costs 2–7 CPU-seconds per 1,000 tiles (vs 33–92 for TiTiler) and scales cleanly across cores: from 587 to 12,283 PNG tiles/s between 1 and 48 threads.
+Tiles are decoded, reprojected, resampled, and encoded in native Rust with no Python or GDAL in the request path. Rendering costs 2–8 CPU-seconds per 1,000 tiles (vs 35–112 for TiTiler) and scales cleanly across cores: from 504 to 10,636 PNG tiles/s between 1 and 48 threads.
 
 <p align="center">
   <img src="assets/bench-concurrency-overload.png" alt="Throughput, median latency, CPU cost per 1,000 tiles and memory for cogzilla and TiTiler 2.5 as cores scale from 1 to 48" width="100%" />
@@ -40,16 +40,16 @@ Tiles are decoded, reprojected, resampled, and encoded in native Rust with no Py
 
 ### Flat memory and bounded tail latency
 
-Because `cogzilla` runs as a single process with shared caches, memory stays predictable instead of multiplying per worker. Under overload, built-in AIMD admission control sheds excess traffic with `429` before queues build up—at 1,800 req/s on 4 cores (~2.6× capacity), it keeps `200 OK` p99 at **93 ms** vs **773 ms** (**8.3× lower**), holds `/healthz` p99 at **1.1 ms**, and sustains 99.4% of peak goodput. `--cache-mb` and `COGZILLA_MAX_WORKING_MEM_MB` let you tune cache footprint and in-flight working memory directly.
+Because `cogzilla` runs as a single process with shared caches, memory stays predictable instead of multiplying per worker. Under overload, built-in AIMD admission control sheds excess traffic with `429` before queues build up—at 1,800 req/s on 4 cores (~3× capacity), it keeps `200 OK` p99 at **97 ms** vs **967 ms** (**9.9× lower**) and holds `/healthz` p99 at **1.5 ms**. `--cache-mb` and `COGZILLA_MAX_WORKING_MEM_MB` let you tune cache footprint and in-flight working memory directly.
 
 <p align="center">
   <img src="assets/bench-aimd-knobs.png" alt="Open-loop overload protection on vs off from 300 to 1,800 req/s, throughput and memory against the cache-size setting, and the working-memory cap" width="100%" />
 </p>
 
 <details>
-<summary><strong>GPU acceleration (Vulkan / Metal)</strong>: 1.5× faster on band math, automatic CPU fallback</summary>
+<summary><strong>GPU acceleration (Vulkan / Metal)</strong>: 1.6× faster on band math, automatic CPU fallback</summary>
 
-When a hardware GPU is available, `cogzilla-server` automatically offloads compute-heavy shaders and falls back to CPU otherwise. On an RTX 3090 Ti vs 48 CPU threads, 512² band-math PNGs jump from 4,818 to **7,399 req/s** (**1.5×**), while 512² JPEG tiles and 2048² `/bbox` exports match the 48-thread CPU. See [docs/gpu-benchmarks.md](docs/gpu-benchmarks.md) for full results and memory trade-offs.
+When a hardware GPU is available, `cogzilla-server` automatically offloads compute-heavy shaders and falls back to CPU otherwise. On an RTX 3090 Ti vs 48 CPU threads, 512² band-math PNGs jump from 4,113 to **6,527 req/s** (**1.6×**), while 512² JPEG tiles and 2048² `/bbox` exports match the 48-thread CPU. See [docs/gpu-benchmarks.md](docs/gpu-benchmarks.md) for full results and memory trade-offs.
 
 <p align="center">
   <img src="assets/bench-gpu-vs-cpu.png" alt="RTX 3090 Ti Vulkan against 48-thread Threadripper CPU on 512 by 512 JPEG, band-math tiles, and 2048 by 2048 bbox exports" width="100%" />
