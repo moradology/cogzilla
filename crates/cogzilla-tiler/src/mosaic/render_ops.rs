@@ -595,8 +595,10 @@ impl OpacityFold {
         } else {
             method
         };
-        let at =
-            |buf: &[u8], i: usize| f32::from_le_bytes(buf[4 * i..4 * i + 4].try_into().unwrap());
+        let at = |buf: &[u8], i: usize| {
+            let b = &buf[4 * i..4 * i + 4];
+            f32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        };
         let valid = |i: usize| (0..3).any(|c| at(raw, c * pixels + i).is_finite());
         self.scenes += 1;
         if alpha.is_none() && self.fold.is_none() {
@@ -665,6 +667,7 @@ pub(crate) struct RenderedFoldScene {
 /// Render one scene's output buffer together with optional raw pre-expression score planes
 /// as a single fallible operation so callers can pass the pair through
 /// [`SceneErrorTracker::observe_render`] once.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn render_scene_with_prepaid_score_raw<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     has_expr: bool,
@@ -1264,8 +1267,7 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
                 score_raw,
                 last_band_scores,
             }) = rendered?
-            {
-                if fold_state.push_raw(
+                && fold_state.push_raw(
                     default_raw_band_count(&scene_bands, Selection::First),
                     &RawSceneFoldParams {
                         working_limit: MAX_MEDIAN_BUFFER_BYTES,
@@ -1278,12 +1280,12 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
                         quality_expr: opts.quality_expr,
                         limit_hint: "tile_size, buffer, or band count",
                     },
-                )? && visual_rgb
-                    && opts.return_mask
-                    && (alpha.is_some() || scenes.len() > 1)
-                {
-                    opacity.push(method, &raw, alpha.as_deref(), n_px)?;
-                }
+                )?
+                && visual_rgb
+                && opts.return_mask
+                && (alpha.is_some() || scenes.len() > 1)
+            {
+                opacity.push(method, &raw, alpha.as_deref(), n_px)?;
             }
         }
     }
