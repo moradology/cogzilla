@@ -57,7 +57,13 @@ impl BandAlgorithm {
                 (v.trunc() as i64).rem_euclid(256) as f64
             }
         };
-        let luma = |i: usize| bands[0][i] * 0.299 + bands[1][i] * 0.587 + bands[2][i] * 0.114;
+        // Keep the integer ratios exact without overflowing large float samples.
+        let luma = |i: usize| {
+            (bands[0][i] * (299.0 / 1024.0)
+                + bands[1][i] * (587.0 / 1024.0)
+                + bands[2][i] * (114.0 / 1024.0))
+                / (1000.0 / 1024.0)
+        };
 
         match self {
             Self::Min => one(

@@ -782,3 +782,44 @@ fn semantic_fallback_preserves_health() {
     assert_eq!(auto_after.policy_declines, auto_before.policy_declines);
     assert!(auto_gpu.is_healthy());
 }
+
+#[test]
+fn rgb_luma_gpu_parity() {
+    use cogzilla_raster::SampleType;
+    let gpu = GpuBackend::try_init_always(16 * 1024 * 1024);
+    if let Some(gpu) = &gpu {
+        eprintln!("luma adapter {:?}", gpu.ctx.info);
+    } else {
+        eprintln!("No adapter, checking luma translation only");
+    }
+    for (name, dtype, rgb, expected) in [
+        ("grayscale", SampleType::Uint16, [28595.; 3], 28595.),
+        ("grayscale", SampleType::Int16, [-101., -200., -50.], -153.),
+        ("bitonal", SampleType::Uint8, [15., 179., 153.], 0.),
+    ] {
+        let expr =
+            crate::algorithm_math::band_math(name, &[1, 2, 3], Some(dtype), None, 127.).unwrap();
+        let prog = ExprProgram::compile(&expr).unwrap();
+        GpuBackend::compile_expr_to_gpu(&prog).unwrap();
+        let cpu = prog.eval(&rgb);
+        assert_eq!(cpu, expected);
+        ConformanceCase {
+            name,
+            policy: ComparisonPolicy::Exact,
+            cpu: vec![cpu; 256],
+        }
+        .check(gpu.as_deref(), |gpu| {
+            let bands = rgb.map(|v| make_f32_band(16, 16, &[v; 256]));
+            let blocks = bands.each_ref().map(|b| [Some(b)]);
+            let sources = blocks
+                .each_ref()
+                .map(|block| BandSource::new(16, 16, 16, 16, 0, 0, 1, 1, block));
+            let axis: Vec<_> = (0..16).map(|v| v as f32).collect();
+            let coords = BboxCoordSource::Separable { u: &axis, v: &axis };
+            let raw = gpu
+                .try_render_bbox_expr_f32(None, coords, &sources, &prog, ResampleMode::Nearest)
+                .expect("luma must dispatch");
+            decode_f32_le(&raw)
+        });
+    }
+}
