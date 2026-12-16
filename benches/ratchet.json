@@ -255,7 +255,7 @@
       "benchmark_id": "wasm-simd128",
       "group": "wasm",
       "metric": "raw_bytes",
-      "value": 6675139,
+      "value": 7500000,
       "deterministic": true,
       "unit": "bytes",
       "direction": "lower_is_better",
@@ -270,6 +270,14 @@
       "new_value": 3000000,
       "reason": "Raise wasm-simd128 gzip_bytes budget to 3000000 ahead of v0.16.0 to accommodate new architecture surface (#3067-#3075)",
       "pr": 3080
+    },
+    {
+      "benchmark_id": "wasm-simd128",
+      "metric": "raw_bytes",
+      "old_value": 6675139,
+      "new_value": 7500000,
+      "reason": "Raise wasm-simd128 raw_bytes budget to 7500000 for v0.17.0 (measured 7326611 B after sibling crate upgrades #3315; gzip_bytes remains 2802241 B under 3000000 B budget)",
+      "pr": 3343
     }
   ]
 }
