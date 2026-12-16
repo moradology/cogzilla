@@ -259,6 +259,19 @@ pub(crate) enum RgbValidity {
     MaskDriven,
 }
 
+#[inline]
+fn validate_rgba_planes(rgba: &[u8], planes: &[&[f32]], alpha: Option<&[u8]>) -> usize {
+    let npix = rgba.len() / 4;
+    assert_eq!(rgba.len(), npix * 4);
+    for p in planes {
+        assert!(p.len() >= npix);
+    }
+    if let Some(m) = alpha {
+        assert!(m.len() >= npix);
+    }
+    npix
+}
+
 /// Paint a single scalar `f32` plane into a zero-initialized `RGBA8` buffer via
 /// [`cogzilla_kernel::ScalarColorizer`], optionally modulating output alpha by a per-pixel
 /// validity mask (#3317).
@@ -270,22 +283,12 @@ pub(crate) fn paint_scalar_plane_rgba(
     colorizer: &cogzilla_kernel::ScalarColorizer<'_>,
 ) {
     let npix = plane.len();
-    assert!(
-        rgba.len() >= npix * 4,
-        "paint_scalar_plane_rgba: rgba len {} < {} * 4",
-        rgba.len(),
-        npix
-    );
+    assert!(rgba.len() >= npix * 4);
     let Some(mask) = alpha else {
         colorizer.colorize_into(&mut rgba[..npix * 4], plane);
         return;
     };
-    assert!(
-        mask.len() >= npix,
-        "paint_scalar_plane_rgba: alpha len {} < {}",
-        mask.len(),
-        npix
-    );
+    assert!(mask.len() >= npix);
     for ((dst, &v), &a) in rgba[..npix * 4]
         .chunks_exact_mut(4)
         .zip(plane.iter())
@@ -309,67 +312,45 @@ pub(crate) fn paint_rgb_planes_rgba(
     alpha: Option<&[u8]>,
     validity: RgbValidity,
 ) {
-    let npix = rgba.len() / 4;
-    assert_eq!(
-        rgba.len(),
-        npix * 4,
-        "paint_rgb_planes_rgba: rgba len not multiple of 4"
-    );
-    for (c, p) in planes.iter().enumerate() {
-        assert!(
-            p.len() >= npix,
-            "paint_rgb_planes_rgba: plane {c} len {} < {npix}",
-            p.len()
-        );
-    }
+    let npix = validate_rgba_planes(rgba, &planes, alpha);
     let ramps = cogzilla_raster::RescaleSpec::rgb(rmin, rmax);
     let (p0, p1, p2) = (&planes[0][..npix], &planes[1][..npix], &planes[2][..npix]);
-    let write_pixel = |dst: &mut [u8], ch: [f32; 3], a: u8| match validity {
-        RgbValidity::AllFinite => {
-            if ch.iter().all(|v| v.is_finite()) {
+    for (i, dst) in rgba.chunks_exact_mut(4).enumerate() {
+        let a = match alpha {
+            Some(m) => m[i],
+            None => 255,
+        };
+        if a == 0 {
+            continue;
+        }
+        let ch = [p0[i], p1[i], p2[i]];
+        match validity {
+            RgbValidity::AllFinite => {
+                if ch.iter().all(|v| v.is_finite()) {
+                    for c in 0..3 {
+                        dst[c] = ramps[c].apply_u8(ch[c]);
+                    }
+                    dst[3] = a;
+                }
+            }
+            RgbValidity::AnyNonNan => {
+                if !(ch[0].is_nan() && ch[1].is_nan() && ch[2].is_nan()) {
+                    for c in 0..3 {
+                        let v = if ch[c].is_nan() { 0.0 } else { ch[c] };
+                        dst[c] = ramps[c].apply_u8(v);
+                    }
+                    dst[3] = a;
+                }
+            }
+            #[cfg(feature = "mosaic")]
+            RgbValidity::MaskDriven => {
                 for c in 0..3 {
-                    dst[c] = ramps[c].apply_u8(ch[c]);
+                    if ch[c].is_finite() {
+                        dst[c] = ramps[c].apply_u8(ch[c]);
+                    }
                 }
                 dst[3] = a;
             }
-        }
-        RgbValidity::AnyNonNan => {
-            if !(ch[0].is_nan() && ch[1].is_nan() && ch[2].is_nan()) {
-                for c in 0..3 {
-                    let v = if ch[c].is_nan() { 0.0 } else { ch[c] };
-                    dst[c] = ramps[c].apply_u8(v);
-                }
-                dst[3] = a;
-            }
-        }
-        #[cfg(feature = "mosaic")]
-        RgbValidity::MaskDriven => {
-            for c in 0..3 {
-                if ch[c].is_finite() {
-                    dst[c] = ramps[c].apply_u8(ch[c]);
-                }
-            }
-            dst[3] = a;
-        }
-    };
-    if let Some(mask) = alpha {
-        assert!(
-            mask.len() >= npix,
-            "paint_rgb_planes_rgba: alpha len {} < {npix}",
-            mask.len()
-        );
-        for (i, (dst, &a)) in rgba
-            .chunks_exact_mut(4)
-            .zip(mask[..npix].iter())
-            .enumerate()
-        {
-            if a != 0 {
-                write_pixel(dst, [p0[i], p1[i], p2[i]], a);
-            }
-        }
-    } else {
-        for (i, dst) in rgba.chunks_exact_mut(4).enumerate() {
-            write_pixel(dst, [p0[i], p1[i], p2[i]], 255);
         }
     }
 }
@@ -384,52 +365,23 @@ pub(crate) fn paint_sar_rgb_planes_rgba(
     rmax: [f32; 3],
     alpha: Option<&[u8]>,
 ) {
-    let npix = rgba.len() / 4;
-    assert_eq!(
-        rgba.len(),
-        npix * 4,
-        "paint_sar_rgb_planes_rgba: rgba len not multiple of 4"
-    );
-    for (c, p) in planes.iter().enumerate() {
-        assert!(
-            p.len() >= npix,
-            "paint_sar_rgb_planes_rgba: plane {c} len {} < {npix}",
-            p.len()
-        );
-    }
+    let npix = validate_rgba_planes(rgba, &planes, alpha);
     let ramps = cogzilla_raster::RescaleSpec::rgb(rmin, rmax);
     let (p0, p1, p2) = (&planes[0][..npix], &planes[1][..npix], &planes[2][..npix]);
-    if let Some(mask) = alpha {
-        assert!(
-            mask.len() >= npix,
-            "paint_sar_rgb_planes_rgba: alpha len {} < {npix}",
-            mask.len()
-        );
-        for (i, (dst, &a)) in rgba
-            .chunks_exact_mut(4)
-            .zip(mask[..npix].iter())
-            .enumerate()
-        {
-            if a == 0 {
-                continue;
-            }
-            let (vv, vh, diff) = (p0[i], p1[i], p2[i]);
-            if vv.is_finite() && vh.is_finite() {
-                dst[0] = ramps[0].apply_u8(vv);
-                dst[1] = ramps[1].apply_u8(vh);
-                dst[2] = ramps[2].apply_u8(diff);
-                dst[3] = a;
-            }
+    for (i, dst) in rgba.chunks_exact_mut(4).enumerate() {
+        let a = match alpha {
+            Some(m) => m[i],
+            None => 255,
+        };
+        if a == 0 {
+            continue;
         }
-    } else {
-        for (i, dst) in rgba.chunks_exact_mut(4).enumerate() {
-            let (vv, vh, diff) = (p0[i], p1[i], p2[i]);
-            if vv.is_finite() && vh.is_finite() {
-                dst[0] = ramps[0].apply_u8(vv);
-                dst[1] = ramps[1].apply_u8(vh);
-                dst[2] = ramps[2].apply_u8(diff);
-                dst[3] = 255;
-            }
+        let (vv, vh, diff) = (p0[i], p1[i], p2[i]);
+        if vv.is_finite() && vh.is_finite() {
+            dst[0] = ramps[0].apply_u8(vv);
+            dst[1] = ramps[1].apply_u8(vh);
+            dst[2] = ramps[2].apply_u8(diff);
+            dst[3] = a;
         }
     }
 }
@@ -444,57 +396,24 @@ pub(crate) fn paint_sar_power_planes_rgba(
     rmax: [f32; 3],
     alpha: Option<&[u8]>,
 ) {
-    let npix = rgba.len() / 4;
-    assert_eq!(
-        rgba.len(),
-        npix * 4,
-        "paint_sar_power_planes_rgba: rgba len not multiple of 4"
-    );
-    assert!(
-        p0.len() >= npix,
-        "paint_sar_power_planes_rgba: p0 len {} < {npix}",
-        p0.len()
-    );
-    assert!(
-        p1.len() >= npix,
-        "paint_sar_power_planes_rgba: p1 len {} < {npix}",
-        p1.len()
-    );
+    let npix = validate_rgba_planes(rgba, &[p0, p1], alpha);
     let ramps = cogzilla_raster::RescaleSpec::rgb(rmin, rmax);
     let (p0, p1) = (&p0[..npix], &p1[..npix]);
-    if let Some(mask) = alpha {
-        assert!(
-            mask.len() >= npix,
-            "paint_sar_power_planes_rgba: alpha len {} < {npix}",
-            mask.len()
-        );
-        for (i, (dst, &a)) in rgba
-            .chunks_exact_mut(4)
-            .zip(mask[..npix].iter())
-            .enumerate()
-        {
-            if a == 0 {
-                continue;
-            }
-            let vv = cogzilla_kernel::fast_db_from_power(p0[i]);
-            let vh = cogzilla_kernel::fast_db_from_power(p1[i]);
-            if vv.is_finite() && vh.is_finite() {
-                dst[0] = ramps[0].apply_u8(vv);
-                dst[1] = ramps[1].apply_u8(vh);
-                dst[2] = ramps[2].apply_u8(vv - vh);
-                dst[3] = a;
-            }
+    for (i, dst) in rgba.chunks_exact_mut(4).enumerate() {
+        let a = match alpha {
+            Some(m) => m[i],
+            None => 255,
+        };
+        if a == 0 {
+            continue;
         }
-    } else {
-        for (i, dst) in rgba.chunks_exact_mut(4).enumerate() {
-            let vv = cogzilla_kernel::fast_db_from_power(p0[i]);
-            let vh = cogzilla_kernel::fast_db_from_power(p1[i]);
-            if vv.is_finite() && vh.is_finite() {
-                dst[0] = ramps[0].apply_u8(vv);
-                dst[1] = ramps[1].apply_u8(vh);
-                dst[2] = ramps[2].apply_u8(vv - vh);
-                dst[3] = 255;
-            }
+        let vv = cogzilla_kernel::fast_db_from_power(p0[i]);
+        let vh = cogzilla_kernel::fast_db_from_power(p1[i]);
+        if vv.is_finite() && vh.is_finite() {
+            dst[0] = ramps[0].apply_u8(vv);
+            dst[1] = ramps[1].apply_u8(vh);
+            dst[2] = ramps[2].apply_u8(vv - vh);
+            dst[3] = a;
         }
     }
 }
@@ -507,57 +426,25 @@ pub(crate) fn paint_lupton_planes_rgba(
     params: &cogzilla_kernel::LuptonParams,
     alpha: Option<&[u8]>,
 ) {
-    let npix = rgba.len() / 4;
-    assert_eq!(
-        rgba.len(),
-        npix * 4,
-        "paint_lupton_planes_rgba: rgba len not multiple of 4"
-    );
-    for (c, p) in planes.iter().enumerate() {
-        assert!(
-            p.len() >= npix,
-            "paint_lupton_planes_rgba: plane {c} len {} < {npix}",
-            p.len()
-        );
-    }
+    let npix = validate_rgba_planes(rgba, &planes, alpha);
     let (p0, p1, p2) = (&planes[0][..npix], &planes[1][..npix], &planes[2][..npix]);
-    if let Some(mask) = alpha {
-        assert!(
-            mask.len() >= npix,
-            "paint_lupton_planes_rgba: alpha len {} < {npix}",
-            mask.len()
-        );
-        for (i, (dst, &a)) in rgba
-            .chunks_exact_mut(4)
-            .zip(mask[..npix].iter())
-            .enumerate()
-        {
-            if a == 0 {
-                continue;
-            }
-            let (r, g, b) = (p0[i], p1[i], p2[i]);
-            if r.is_finite() || g.is_finite() || b.is_finite() {
-                let [ru, gu, bu] = cogzilla_kernel::lupton_rgb_u8(
-                    if r.is_finite() { r } else { 0.0 },
-                    if g.is_finite() { g } else { 0.0 },
-                    if b.is_finite() { b } else { 0.0 },
-                    params,
-                );
-                dst.copy_from_slice(&[ru, gu, bu, a]);
-            }
+    for (i, dst) in rgba.chunks_exact_mut(4).enumerate() {
+        let a = match alpha {
+            Some(m) => m[i],
+            None => 255,
+        };
+        if a == 0 {
+            continue;
         }
-    } else {
-        for (i, dst) in rgba.chunks_exact_mut(4).enumerate() {
-            let (r, g, b) = (p0[i], p1[i], p2[i]);
-            if r.is_finite() || g.is_finite() || b.is_finite() {
-                let [ru, gu, bu] = cogzilla_kernel::lupton_rgb_u8(
-                    if r.is_finite() { r } else { 0.0 },
-                    if g.is_finite() { g } else { 0.0 },
-                    if b.is_finite() { b } else { 0.0 },
-                    params,
-                );
-                dst.copy_from_slice(&[ru, gu, bu, 255]);
-            }
+        let (r, g, b) = (p0[i], p1[i], p2[i]);
+        if r.is_finite() || g.is_finite() || b.is_finite() {
+            let [ru, gu, bu] = cogzilla_kernel::lupton_rgb_u8(
+                if r.is_finite() { r } else { 0.0 },
+                if g.is_finite() { g } else { 0.0 },
+                if b.is_finite() { b } else { 0.0 },
+                params,
+            );
+            dst.copy_from_slice(&[ru, gu, bu, a]);
         }
     }
 }
@@ -573,64 +460,34 @@ pub(crate) fn eval_lupton_planes_f32(
     dst_b: &mut [f32],
 ) {
     let npix = dst_r.len();
-    assert_eq!(
-        dst_g.len(),
-        npix,
-        "eval_lupton_planes_f32: dst_g len mismatch"
-    );
-    assert_eq!(
-        dst_b.len(),
-        npix,
-        "eval_lupton_planes_f32: dst_b len mismatch"
-    );
-    for (c, p) in planes.iter().enumerate() {
-        assert!(
-            p.len() >= npix,
-            "eval_lupton_planes_f32: plane {c} len {} < {npix}",
-            p.len()
-        );
+    assert_eq!(dst_g.len(), npix);
+    assert_eq!(dst_b.len(), npix);
+    for p in planes {
+        assert!(p.len() >= npix);
+    }
+    if let Some(m) = alpha {
+        assert!(m.len() >= npix);
     }
     let (p0, p1, p2) = (&planes[0][..npix], &planes[1][..npix], &planes[2][..npix]);
-    if let Some(mask) = alpha {
-        assert!(
-            mask.len() >= npix,
-            "eval_lupton_planes_f32: alpha len {} < {npix}",
-            mask.len()
-        );
-        for i in 0..npix {
-            let (r, g, b) = (p0[i], p1[i], p2[i]);
-            let [ro, go, bo] =
-                if mask[i] == 0 || (!r.is_finite() && !g.is_finite() && !b.is_finite()) {
-                    [f32::NAN; 3]
-                } else {
-                    cogzilla_kernel::lupton_rgb_f32(
-                        if r.is_finite() { r } else { 0.0 },
-                        if g.is_finite() { g } else { 0.0 },
-                        if b.is_finite() { b } else { 0.0 },
-                        params,
-                    )
-                };
-            dst_r[i] = ro;
-            dst_g[i] = go;
-            dst_b[i] = bo;
-        }
-    } else {
-        for i in 0..npix {
-            let (r, g, b) = (p0[i], p1[i], p2[i]);
-            let [ro, go, bo] = if !r.is_finite() && !g.is_finite() && !b.is_finite() {
-                [f32::NAN; 3]
-            } else {
-                cogzilla_kernel::lupton_rgb_f32(
-                    if r.is_finite() { r } else { 0.0 },
-                    if g.is_finite() { g } else { 0.0 },
-                    if b.is_finite() { b } else { 0.0 },
-                    params,
-                )
-            };
-            dst_r[i] = ro;
-            dst_g[i] = go;
-            dst_b[i] = bo;
-        }
+    for i in 0..npix {
+        let a = match alpha {
+            Some(m) => m[i],
+            None => 255,
+        };
+        let (r, g, b) = (p0[i], p1[i], p2[i]);
+        let [ro, go, bo] = if a == 0 || (!r.is_finite() && !g.is_finite() && !b.is_finite()) {
+            [f32::NAN; 3]
+        } else {
+            cogzilla_kernel::lupton_rgb_f32(
+                if r.is_finite() { r } else { 0.0 },
+                if g.is_finite() { g } else { 0.0 },
+                if b.is_finite() { b } else { 0.0 },
+                params,
+            )
+        };
+        dst_r[i] = ro;
+        dst_g[i] = go;
+        dst_b[i] = bo;
     }
 }
 
@@ -645,43 +502,22 @@ pub(crate) fn eval_terrain_planes_f32(
     dst_b: &mut [f32],
 ) {
     let npix = dst_r.len();
-    assert_eq!(
-        dst_g.len(),
-        npix,
-        "eval_terrain_planes_f32: dst_g len mismatch"
-    );
-    assert_eq!(
-        dst_b.len(),
-        npix,
-        "eval_terrain_planes_f32: dst_b len mismatch"
-    );
-    assert!(
-        plane.len() >= npix,
-        "eval_terrain_planes_f32: plane len {} < {npix}",
-        plane.len()
-    );
+    assert_eq!(dst_g.len(), npix);
+    assert_eq!(dst_b.len(), npix);
+    assert!(plane.len() >= npix);
+    if let Some(m) = alpha {
+        assert!(m.len() >= npix);
+    }
     let missing = cogzilla_kernel::terrain_missing_planes(algorithm);
-    if let Some(mask) = alpha {
-        assert!(
-            mask.len() >= npix,
-            "eval_terrain_planes_f32: alpha len {} < {npix}",
-            mask.len()
-        );
-        for i in 0..npix {
-            let [ro, go, bo] =
-                cogzilla_kernel::terrain_sample_f32(algorithm, plane[i], mask[i], missing);
-            dst_r[i] = ro;
-            dst_g[i] = go;
-            dst_b[i] = bo;
-        }
-    } else {
-        for i in 0..npix {
-            let [ro, go, bo] =
-                cogzilla_kernel::terrain_sample_f32(algorithm, plane[i], 255, missing);
-            dst_r[i] = ro;
-            dst_g[i] = go;
-            dst_b[i] = bo;
-        }
+    for i in 0..npix {
+        let a = match alpha {
+            Some(m) => m[i],
+            None => 255,
+        };
+        let [ro, go, bo] = cogzilla_kernel::terrain_sample_f32(algorithm, plane[i], a, missing);
+        dst_r[i] = ro;
+        dst_g[i] = go;
+        dst_b[i] = bo;
     }
 }
 
