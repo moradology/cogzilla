@@ -1062,7 +1062,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         let opts = opts.clone();
         async move {
             let cog = ctx.with_nodata(&cog, opts.nodata_override);
-            let sampled = sample_single_cog_point(
+            sample_single_cog_point(
                 &ctx,
                 &cog,
                 (lon, lat),
@@ -1070,20 +1070,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 opts.nodata_override,
                 &opts.ortho,
             )
-            .await?;
-            let values = sampled
-                .values_as_json_rows()
-                .into_iter()
-                .next()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|v| v.as_f64())
-                .collect();
-            Ok(PointResult {
-                coordinates: [lon, lat],
-                values,
-                band_names: sampled.band_names,
-            })
+            .await
         }
     }
 

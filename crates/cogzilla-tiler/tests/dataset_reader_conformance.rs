@@ -922,6 +922,7 @@ impl DatasetReader for SyntheticCustomReader {
             return Err(TilerError::Empty);
         }
         Ok(cogzilla_tiler::PointResult {
+            exact_values: vec![],
             coordinates: [lon, lat],
             values: vec![Some(f64::from(self.value))],
             band_names: vec!["synthetic".into()],

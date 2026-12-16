@@ -339,9 +339,26 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
     };
     let (col, row) = (col as i32, row as i32);
 
+    let mut exact_values = Vec::with_capacity(bands.len());
     let mut values = Vec::with_capacity(bands.len());
     let mut band_names = Vec::with_capacity(bands.len());
     for (label, selection) in bands {
+        if !unscale
+            && compiled_exprs.is_none()
+            && matches!(
+                sel_var.meta.dtype,
+                crate::SampleType::Int64 | crate::SampleType::Uint64
+            )
+            && let ZarrBandSelection::Single(pinned) = selection
+        {
+            let n = ctx
+                .read_integer_point(pinned, col, row, caps, nodata)
+                .await?;
+            values.push(n.as_ref().and_then(serde_json::Number::as_f64));
+            exact_values.push(n);
+            band_names.push(label.clone());
+            continue;
+        }
         let wb = ctx
             .read_window(
                 selection,
@@ -371,6 +388,7 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
             let v = src.sample_checked(col, row);
             (!v.is_nan()).then_some(f64::from(v))
         };
+        exact_values.push(None);
         values.push(val);
         band_names.push(label.clone());
     }
@@ -409,6 +427,7 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
             out_names.push(format!("b{}", i + 1));
         }
         return Ok(PointResult {
+            exact_values: vec![],
             coordinates: [px, py],
             values: out_vals,
             band_names: out_names,
@@ -416,6 +435,7 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
     }
 
     Ok(PointResult {
+        exact_values,
         coordinates: [px, py],
         values,
         band_names,

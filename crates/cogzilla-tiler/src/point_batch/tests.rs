@@ -278,3 +278,42 @@ async fn exact_nodata_view_3142() {
         }
     }
 }
+
+#[tokio::test]
+async fn raw_point_integers_3179() {
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
+    for (format, bits, expected) in [
+        (
+            2,
+            9007199254740993_u64,
+            serde_json::json!(9007199254740993_i64),
+        ),
+        (
+            2,
+            (-9007199254740993_i64) as u64,
+            serde_json::json!(-9007199254740993_i64),
+        ),
+        (
+            1,
+            2758533039058025084,
+            serde_json::json!(2758533039058025084_u64),
+        ),
+        (1, u64::MAX, serde_json::json!(u64::MAX)),
+    ] {
+        let store = cogzilla_io::MemoryByteStore::new();
+        store.insert(
+            "mem://wide",
+            GeoTiffBuilder::new(2, 1).build_raw_ifd(1, 64, format, &bits.to_le_bytes().repeat(2)),
+        );
+        let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+        let cog = ctx.open_cog("mem://wide").await.unwrap();
+        let point =
+            sample_single_cog_point(&ctx, &cog, (0.5, 0.5), false, None, &Default::default())
+                .await
+                .unwrap();
+        assert_eq!(point.values, [expected.as_f64()]);
+        let doc = serde_json::to_value(&point).unwrap();
+        assert_eq!(doc["values"][0], expected);
+        assert!(doc.get("exact_values").is_none());
+    }
+}

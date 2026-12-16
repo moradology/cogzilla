@@ -64,21 +64,11 @@ pub async fn query_cog_point_json<S: CogBlockStore>(
 ) -> Result<Value, TilerError> {
     let sampled =
         sample_single_cog_point(ctx, cog, (lon, lat), unscale, nodata_override, ortho).await?;
-    if sampled.blocks_fetched == 0 {
-        return Err(TilerError::NotFound(format!(
-            "point ({lon}, {lat}) is outside dataset bounds"
-        )));
-    }
-    let values = sampled
-        .values_as_json_rows()
-        .into_iter()
-        .next()
-        .unwrap_or_default();
     Ok(json!({
         "coordinates": [lon, lat],
-        "values": values,
+        "values": sampled.json_values(),
         "band_names": sampled.band_names,
-        "band_descriptions": sampled.band_descriptions,
+        "band_descriptions": sampled.band_names,
     }))
 }
 
@@ -109,7 +99,7 @@ pub async fn fanout_stac_point_queries<S: CogBlockStore>(
                 NativeStacAsset::Zarr(zarr) => {
                     query_zarr_point_value(&zarr, lon, lat, x, y, unscale, nodata)
                         .await
-                        .map(|pt| json!({ "coordinates": pt.coordinates, "values": pt.values, "band_names": pt.band_names }))
+                        .map(|pt| json!({ "coordinates": pt.coordinates, "values": pt.json_values(), "band_names": pt.band_names }))
                 }
                 #[cfg(not(feature = "zarr"))]
                 NativeStacAsset::_Phantom(_, never) => {

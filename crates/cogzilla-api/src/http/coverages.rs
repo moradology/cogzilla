@@ -200,6 +200,8 @@ async fn coverage(
     let mut bbox_crs = None;
     let mut bbox = None;
     let mut native_axes = false;
+    let mut explicit_crs = false;
+    let mut explicit_size = false;
     let mut passed: Vec<String> = Vec::new();
     for pair in raw_query.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
@@ -263,7 +265,11 @@ async fn coverage(
                     }
                 }
             }
-            _ => passed.push(pair.to_string()),
+            key => {
+                explicit_crs |= matches!(key, "crs" | "coord_crs" | "dst_crs");
+                explicit_size |= matches!(key, "width" | "height" | "max_size");
+                passed.push(pair.to_string());
+            }
         }
     }
     let accept_selects = format.is_none();
@@ -309,19 +315,43 @@ async fn coverage(
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join("&");
-    let passed = passed.join("&");
+    let full_native = x.is_none() && y.is_none() && !explicit_crs;
+    let mut passed = passed.join("&");
     let crs = if let Some((bx, by)) = bbox {
         if x.is_some() || y.is_some() {
             return Err(bad("bbox and spatial subset cannot be combined"));
         }
         (x, y) = (Some(bx), Some(by));
         bbox_crs
-    } else if native_axes && subset_crs.is_none() {
+    } else if (native_axes || full_native) && subset_crs.is_none() {
         let info = fetch_json(engine, &format!("/{family}/info?{metadata}")).await?;
-        let native = info["crs"]
-            .as_str()
-            .ok_or_else(|| bad("native subset requires a dataset CRS"))?;
-        Some(native.to_owned())
+        let native = info["crs"].as_str();
+        if !full_native {
+            Some(
+                native
+                    .ok_or_else(|| bad("native subset requires a dataset CRS"))?
+                    .to_owned(),
+            )
+        } else if let Some(native) =
+            native.filter(|crs| super::parse_coord_crs_with_epsg(crs).is_ok())
+        {
+            // Zarr's bbox route defaults to a 256-square image even on the source grid.
+            if family == "zarr"
+                && !explicit_size
+                && let (Some(w), Some(h)) = (info["width"].as_u64(), info["height"].as_u64())
+            {
+                passed.push_str(&format!("&width={w}&height={h}"));
+            }
+            // Use the same envelope as domainset. A WGS84 round trip enlarges
+            // projected bounds even when the destination CRS is the source CRS.
+            if let Ok([w, s, e, n]) = serde_json::from_value::<[f64; 4]>(info["bounds"].clone()) {
+                (x, y) = (Some([w, e]), Some([s, n]));
+            }
+            Some(native.to_owned())
+        } else {
+            // Leave both axes unset so /bounds supplies the WGS84 envelope.
+            None
+        }
     } else {
         subset_crs
     }

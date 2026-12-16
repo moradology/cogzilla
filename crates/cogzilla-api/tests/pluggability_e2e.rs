@@ -165,6 +165,7 @@ impl DatasetReader for SyntheticDataset {
             return Err(TilerError::Empty);
         }
         Ok(PointResult {
+            exact_values: vec![],
             coordinates: [lon, lat],
             values: vec![Some(f64::from(self.value))],
             band_names: vec!["temperature".into()],

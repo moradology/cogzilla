@@ -179,6 +179,53 @@ impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
         })
     }
 
+    /// The ordinary window decodes wide integer bands into floating point.
+    /// Use the exact reader for raw point output, under the same chunk limits.
+    pub(super) async fn read_integer_point(
+        self,
+        pinned: &[(usize, u64)],
+        col: i32,
+        row: i32,
+        caps: &ZarrCaps,
+        nodata: Option<f64>,
+    ) -> Result<Option<serde_json::Number>, ZarrError> {
+        let var = self.sel_var;
+        let (x, y) = (col as u32, row as u32);
+        let window = cogzilla_zarr::ChunkWindow::from_pixel_window_dims(
+            var.meta,
+            &var.dims,
+            x,
+            y,
+            x + 1,
+            y + 1,
+        )?;
+        window.check_caps(var.meta, caps)?;
+        let budget = &self.caches.working_mem;
+        let bytes = cogzilla_rt::checked_working_bytes(&[
+            window.tile_w as usize,
+            window.tile_h as usize,
+            8,
+        ])
+        .ok_or_else(|| budget.reject_too_large(u64::MAX))?;
+        let _lease = budget.try_acquire(bytes)?;
+        let win =
+            cogzilla_zarr::ChunkWindowRequest::new(&var.store_prefix, var.meta, x, y, x + 1, y + 1)
+                .with_slices(&var.dims, pinned)
+                .with_concurrency(1)
+                .with_caps(*caps)
+                .read_chunk_window_exact_int64_with_probe(
+                    self.store,
+                    nodata,
+                    &crate::work::current_cancel_probe(),
+                )
+                .await?;
+        self.caches.record_exact_int64_window_metrics(&win);
+        Ok(win
+            .sample_i64_checked(col, row)
+            .map(Into::into)
+            .or_else(|| win.sample_u64_checked(col, row).map(Into::into)))
+    }
+
     /// Read a 2-D spatial window `(x0, y0, x1, y1)` for a single or temporal band selection and
     /// record decoded/cached chunk metrics in [`ZarrCaches`].
     #[allow(clippy::too_many_arguments)]

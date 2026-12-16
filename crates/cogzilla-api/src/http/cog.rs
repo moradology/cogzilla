@@ -1385,6 +1385,7 @@ pub(super) async fn cog_point_json(
             .await?
     };
     if let (Some(datum), Some(elevation)) = (pq.vertical_datum, elevation) {
+        pt.exact_values.clear();
         crate::http::vertical::shift_point(engine, elevation, datum, (lon, lat), &mut pt.values)
             .await?;
     }
@@ -1394,7 +1395,7 @@ pub(super) async fn cog_point_json(
         } else {
             pt.coordinates
         },
-        &pt.values,
+        pt.json_values(),
         &pt.band_names,
         &pt.band_names,
     );
