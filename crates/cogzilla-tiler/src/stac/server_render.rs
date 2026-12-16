@@ -29,12 +29,45 @@ pub fn select_bbox_target(
     coord_crs_epsg: Option<u16>,
     coord_crs_3857: bool,
 ) -> Result<(CrsModel, [f64; 4], u16), TilerError> {
+    select_bbox_target_with_coord_crs(
+        bbox,
+        wgs_bbox,
+        None,
+        resolved_dst_crs,
+        explicit_dst_crs,
+        coord_crs_epsg,
+        coord_crs_3857,
+    )
+}
+
+/// Select `(dst_crs, out_bbox, epsg)` for a `/bbox` request, projecting directly from
+/// `coord_crs` to `dst_crs` via [`cogzilla_proj::transform_extent_direct`] whenever `coord_crs`
+/// is a projected CRS so no implicit WGS84 round-trip occurs (#3306).
+pub fn select_bbox_target_with_coord_crs(
+    bbox: [f64; 4],
+    wgs_bbox: [f64; 4],
+    coord_crs: Option<&CrsModel>,
+    resolved_dst_crs: Option<(CrsModel, u16)>,
+    explicit_dst_crs: Option<(CrsModel, u16)>,
+    coord_crs_epsg: Option<u16>,
+    coord_crs_3857: bool,
+) -> Result<(CrsModel, [f64; 4], u16), TilerError> {
     if let Some((c, e)) = resolved_dst_crs
         .filter(|(_, e)| *e != 4326 && *e != 3857)
         .or(explicit_dst_crs)
     {
-        let b = if coord_crs_epsg == Some(e) {
+        let b = if coord_crs_epsg == Some(e) || coord_crs.is_some_and(|src| src == &c) {
             bbox
+        } else if let Some(src) = coord_crs.filter(|src| !src.is_wgs84_degrees()) {
+            cogzilla_proj::transform_extent_direct(
+                cogzilla_raster::Bounds::from_array(bbox),
+                src,
+                &c,
+            )
+            .map(cogzilla_raster::Bounds::to_array)
+            .ok_or_else(|| {
+                TilerError::BadRequest("bbox could not be projected to target CRS".into())
+            })?
         } else {
             reproject_wgs84_bounds(wgs_bbox, &c)?
         };
@@ -113,7 +146,19 @@ pub(super) fn scaled_preview_grid(
 ) -> Result<GeoBox, TilerError> {
     if let Some(dst) = dst.filter(|dst| **dst != native.crs) {
         let wgs = native.bounds_wgs84();
-        let bbox = reproject_wgs84_bounds(wgs, dst)?;
+        let bbox = if !native.crs.is_wgs84_degrees() {
+            cogzilla_proj::transform_extent_direct(
+                cogzilla_raster::Bounds::from_array(native.bounds()),
+                &native.crs,
+                dst,
+            )
+            .map(cogzilla_raster::Bounds::to_array)
+            .ok_or_else(|| {
+                TilerError::BadRequest("bounds could not be projected to target CRS".into())
+            })?
+        } else {
+            reproject_wgs84_bounds(wgs, dst)?
+        };
         let (w, h) = shared_grid_window_dims(&native, dst, wgs, bbox, max_size, width, height);
         return Ok(GeoBox::from_bbox(bbox, dst.clone(), w, h)?);
     }
@@ -147,3 +192,40 @@ pub fn select_multi_epoch_stats_grid(
 }
 
 pub use crate::plan::dims::preview_dims as preview_scaled_dims;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_bbox_target_with_coord_crs_avoids_wgs84_round_trip_3306() {
+        let src = CrsModel::from_epsg(32610).expect("EPSG:32610");
+        let dst = CrsModel::from_epsg(32611).expect("EPSG:32611");
+        let bbox = [500_000.0, 4_100_000.0, 510_000.0, 4_110_000.0];
+        // Deliberately pass a bogus WGS84 bbox to prove select_bbox_target_with_coord_crs
+        // projects directly from `coord_crs` without round-tripping through `wgs_bbox`.
+        let bogus_wgs = [0.0, 0.0, 1.0, 1.0];
+        let (out_crs, out_bbox, epsg) = select_bbox_target_with_coord_crs(
+            bbox,
+            bogus_wgs,
+            Some(&src),
+            Some((dst.clone(), 32611)),
+            Some((dst.clone(), 32611)),
+            Some(32610),
+            false,
+        )
+        .expect("direct projected transform");
+        assert_eq!(out_crs, dst);
+        assert_eq!(epsg, 32611);
+        let expected = cogzilla_proj::transform_extent_direct(
+            cogzilla_raster::Bounds::from_array(bbox),
+            &src,
+            &dst,
+        )
+        .unwrap()
+        .to_array();
+        for (a, b) in out_bbox.iter().zip(expected.iter()) {
+            assert!((a - b).abs() < 1e-6, "got {out_bbox:?}, expected {expected:?}");
+        }
+    }
+}

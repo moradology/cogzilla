@@ -696,15 +696,15 @@ pub fn project_bounds_to_crs(
             if dst_crs.is_wgs84_degrees() {
                 return Ok(wgs84_bounds);
             }
-            return native_crs
-                .transformer_to(dst_crs)
-                .bounds(cogzilla_tiler::Bounds::from_array(native_bounds))
-                .ok()
-                .map(cogzilla_tiler::Bounds::to_array)
-                .filter(|b| b.iter().all(|v| v.is_finite()) && b[0] < b[2] && b[1] < b[3])
-                .ok_or_else(|| {
-                    TilerError::BadRequest("bounds could not be projected to target CRS".into())
-                });
+            return cogzilla_proj::transform_extent_direct(
+                cogzilla_tiler::Bounds::from_array(native_bounds),
+                native_crs,
+                dst_crs,
+            )
+            .map(cogzilla_tiler::Bounds::to_array)
+            .ok_or_else(|| {
+                TilerError::BadRequest("bounds could not be projected to target CRS".into())
+            });
         }
     }
     cogzilla_tiler::geo::reproject_wgs84_bounds(wgs84_bounds, dst_crs)

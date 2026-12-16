@@ -1601,14 +1601,16 @@ async fn handle_cog_bbox(
     let grid_cog = target_grid_cog(&r.cogs, &r.render.style);
     let wgs_bbox = bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?;
     let bbox_max = effective_bbox_max_size(pq);
-    let (dst_crs, out_bbox, epsg) = cogzilla_tiler::stac::server_render::select_bbox_target(
-        bbox,
-        wgs_bbox,
-        resolve_bbox_dst_crs(pq),
-        pq.dst_crs.clone(),
-        pq.coord_crs_epsg,
-        pq.coord_crs_3857,
-    )?;
+    let (dst_crs, out_bbox, epsg) =
+        cogzilla_tiler::stac::server_render::select_bbox_target_with_coord_crs(
+            bbox,
+            wgs_bbox,
+            pq.coord_crs.as_ref(),
+            resolve_bbox_dst_crs(pq),
+            pq.dst_crs.clone(),
+            pq.coord_crs_epsg,
+            pq.coord_crs_3857,
+        )?;
     let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
         resolve_bbox_query_dims_with_ortho(
             engine,
