@@ -144,7 +144,9 @@ impl HeaderBytes {
             ch::Parse::Incomplete(ranges) => Ok(HeaderParse::Incomplete(
                 ranges
                     .into_iter()
-                    .filter_map(|r| ByteRange::from_start_end(r.start(), r.end()))
+                    // The store adds its own read-ahead. Only the required prefix
+                    // must be present when a speculative IFD read crosses EOF.
+                    .filter_map(|r| ByteRange::from_start_end(r.start(), r.required_end()))
                     .collect(),
             )),
         }

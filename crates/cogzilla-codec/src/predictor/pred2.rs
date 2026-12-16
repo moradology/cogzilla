@@ -1041,7 +1041,7 @@ pub fn reconstruct_u8(
 /// Apply TIFF Predictor 2 (horizontal sample-width wrapping differencing, little-endian)
 /// in-place across each scanline of a tile/strip buffer.
 ///
-/// `bytes_per_sample` must be `1`, `2`, `4`, or `8`, and `bands_in_tile` is the sample
+/// `bytes_per_sample` must be `1`, `2`, `4`, `8`, or `16`, and `bands_in_tile` is the sample
 /// stride within each scanline (`samples_per_pixel` for Chunky, `1` for Planar).
 pub fn encode_predictor2_le(
     buf: &mut [u8],

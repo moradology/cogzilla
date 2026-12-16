@@ -319,6 +319,14 @@ fn reconstruct_complex_int_cint16_and_cint32_nodata_and_amplitude_stats() {
 }
 
 #[test]
+fn encode_predictor2_le_wraps_across_the_full_128_bit_sample() {
+    let mut buf = [u128::MAX.to_le_bytes(), 0u128.to_le_bytes()].concat();
+    encode_predictor2_le(&mut buf, 2, 1, 1, 16).unwrap();
+    assert_eq!(&buf[..16], &u128::MAX.to_le_bytes());
+    assert_eq!(&buf[16..], &1u128.to_le_bytes());
+}
+
+#[test]
 fn encode_predictor2_le_zero_dims_and_error_paths() {
     let mut empty: [u8; 0] = [];
     encode_predictor2_le(&mut empty, 0, 4, 1, 1).unwrap();
@@ -331,7 +339,10 @@ fn encode_predictor2_le_zero_dims_and_error_paths() {
     ));
     assert!(matches!(
         encode_predictor2_le(&mut buf, 2, 2, 1, 16),
-        Err(CodecError::Unsupported(_))
+        Err(CodecError::SizeMismatch {
+            expected: 64,
+            got: 7
+        })
     ));
     assert!(matches!(
         encode_predictor2_le(&mut buf, 2, 2, 0, 2),

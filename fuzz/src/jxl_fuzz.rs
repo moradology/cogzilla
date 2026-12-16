@@ -219,6 +219,24 @@ fn fill_f32(body: &[u8], len: usize, pattern: u8) -> Vec<f32> {
     }
 }
 
+fn max_u8_quant_err(quality: Option<f32>, lossless: bool) -> u8 {
+    if lossless {
+        return 0;
+    }
+    let q = quality
+        .filter(|v| v.is_finite())
+        .unwrap_or(85.0)
+        .clamp(1.0, 100.0);
+    let q_step = if q >= 99.5 {
+        1
+    } else if q >= 75.0 {
+        (1 + ((100.0 - q) * 0.20).round() as u32).max(2)
+    } else {
+        (6 + ((75.0 - q) * 0.35).round() as u32).clamp(6, 32)
+    };
+    (q_step / 2) as u8
+}
+
 /// Execute one differential fuzz iteration on arbitrary bytes.
 pub fn run(data: &[u8]) {
     if data.len() < 4 {
@@ -273,10 +291,7 @@ pub fn run(data: &[u8]) {
                 None,
             )
             .expect("decode rgba8");
-            let q_step = jxl_encode_options(quality, lossless)
-                .with_alpha(AlphaMode::Auto)
-                .quant_step(JxlBitDepth::Uint8);
-            let max_err = (q_step / 2) as u8;
+            let max_err = max_u8_quant_err(quality, lossless);
             let r = band_u8(&bands[0]);
             let g = band_u8(&bands[1]);
             let b = band_u8(&bands[2]);
@@ -314,10 +329,7 @@ pub fn run(data: &[u8]) {
 
             let bands = decode_jxl_tile(&jxl, &layout(w, h, 3, SampleType::Uint8), h, 3, None)
                 .expect("decode rgb8");
-            let q_step = jxl_encode_options(quality, lossless)
-                .with_alpha(AlphaMode::Auto)
-                .quant_step(JxlBitDepth::Uint8);
-            let max_err = (q_step / 2) as u8;
+            let max_err = max_u8_quant_err(quality, lossless);
             for c in 0..3 {
                 let got = band_u8(&bands[c]);
                 for (i, px) in rgb.chunks_exact(3).enumerate() {
@@ -334,10 +346,7 @@ pub fn run(data: &[u8]) {
         // 2: Gray8 & GrayAlpha8 (lossless + near-lossless)
         2 => {
             let with_alpha = flags & 0x10 != 0;
-            let q_step = jxl_encode_options(quality, lossless)
-                .with_alpha(AlphaMode::Auto)
-                .quant_step(JxlBitDepth::Uint8);
-            let max_err = (q_step / 2) as u8;
+            let max_err = max_u8_quant_err(quality, lossless);
             if with_alpha {
                 let mut la = fill_bytes(body, npix * 2, pattern);
                 if flags & 0x20 != 0 {
