@@ -475,6 +475,25 @@ pub fn tile_intersects_cog_with_ortho<S: CogBlockStore>(
         };
         let dst_crs = tms_def.crs_model()?;
         if cw.is_finite() && cs.is_finite() && ce.is_finite() && cn.is_finite() {
+            let is_cylindrical = full.gcp_poly.is_none()
+                && full.pixel_to_crs.is_axis_aligned()
+                && (crs.is_web_mercator()
+                    || crs.is_geographic()
+                    || (crs.datum_bridge().is_wgs84()
+                        && matches!(crs.projection(), Projection::CylindricalEqualArea(_))));
+            // #3265: Non-cylindrical projections (conic/azimuthal/polar/GCP) bow between edge
+            // samples in WGS84. Pad the cheap WGS84 pre-filter by 2° so bowed edges never get
+            // falsely rejected as 404 before exact `tile_box_intersects_cog` runs.
+            let prefilter_box = if is_cylindrical {
+                [cw, cs, ce, cn]
+            } else {
+                [
+                    cw - 2.0,
+                    (cs - 2.0).max(-90.0),
+                    ce + 2.0,
+                    (cn + 2.0).min(90.0),
+                ]
+            };
             match dst_crs {
                 CrsModel::WEB_MERCATOR => {
                     let (lon0, lat0) = mercator_to_lonlat_deg(tb[0], tb[1]);
@@ -485,30 +504,18 @@ pub fn tile_intersects_cog_with_ortho<S: CogBlockStore>(
                         lon0.max(lon1),
                         lat0.max(lat1),
                     ];
-                    if !wgs84_bboxes_intersect(tw, [cw, cs, ce, cn]) {
+                    if !wgs84_bboxes_intersect(tw, prefilter_box) {
                         return Ok(false);
                     }
-                    if full.gcp_poly.is_none()
-                        && full.pixel_to_crs.is_axis_aligned()
-                        && (crs.is_web_mercator()
-                            || crs.is_geographic()
-                            || (crs.datum_bridge().is_wgs84()
-                                && matches!(crs.projection(), Projection::CylindricalEqualArea(_))))
-                    {
+                    if is_cylindrical {
                         return Ok(true);
                     }
                 }
                 CrsModel::WGS84 => {
-                    if !wgs84_bboxes_intersect(tb, [cw, cs, ce, cn]) {
+                    if !wgs84_bboxes_intersect(tb, prefilter_box) {
                         return Ok(false);
                     }
-                    if full.gcp_poly.is_none()
-                        && full.pixel_to_crs.is_axis_aligned()
-                        && (crs.is_web_mercator()
-                            || crs.is_geographic()
-                            || (crs.datum_bridge().is_wgs84()
-                                && matches!(crs.projection(), Projection::CylindricalEqualArea(_))))
-                    {
+                    if is_cylindrical {
                         return Ok(true);
                     }
                 }
@@ -1060,9 +1067,8 @@ pub fn map_output_bbox(
     } else if dst.is_wgs84_degrees() {
         bbox_to_wgs84(raw, Some(src))?
     } else {
-        src.transformer_to(dst)
-            .bounds(Bounds::from_array(raw))
-            .map_err(|_| TilerError::BadRequest("cannot project map bounds".into()))?
+        cogzilla_proj::transform_extent_direct(Bounds::from_array(raw), src, dst)
+            .ok_or_else(|| TilerError::BadRequest("cannot project map bounds".into()))?
             .to_array()
     };
     normalize_render_bbox(bounds, dst)
