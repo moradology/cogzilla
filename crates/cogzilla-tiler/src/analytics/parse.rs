@@ -88,6 +88,7 @@ pub fn apply_batch_expression(
         rows.push(out_row);
     }
     Ok(SampledPointMatrix {
+        exact_values: Vec::new(),
         band_names: names,
         band_descriptions: descs,
         rows,
@@ -120,6 +121,11 @@ pub fn select_matrix_bands(
         .map(|r| bidx.iter().map(|&b| r[(b - 1) as usize]).collect())
         .collect();
     Ok(SampledPointMatrix {
+        exact_values: matrix
+            .exact_values
+            .chunks(nb.max(1))
+            .flat_map(|row| bidx.iter().map(move |&b| row[usize::from(b) - 1].clone()))
+            .collect(),
         band_names,
         band_descriptions,
         rows,

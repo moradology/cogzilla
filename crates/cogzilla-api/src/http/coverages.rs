@@ -202,6 +202,8 @@ async fn coverage(
     let mut native_axes = false;
     let mut explicit_crs = false;
     let mut explicit_size = false;
+    let mut scale_factor = 1.;
+    let mut scale_size = [None; 2];
     let mut passed: Vec<String> = Vec::new();
     for pair in raw_query.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
@@ -210,6 +212,31 @@ async fn coverage(
             "f" => format = Some(v),
             "subset-crs" => subset_crs = Some(v),
             "bbox-crs" => bbox_crs = Some(v),
+            "scale-factor" if family == "zarr" => {
+                scale_factor = v
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite() && *n > 0.)
+                    .ok_or_else(|| bad("scale-factor must be positive"))?;
+            }
+            "scale-size" if family == "zarr" => {
+                for (axis, values) in parse_subset(&v)? {
+                    let slot = match axis.to_ascii_lowercase().as_str() {
+                        "x" | "e" | "lon" | "long" | "longitude" | "i" => 0,
+                        "y" | "n" | "lat" | "latitude" | "j" => 1,
+                        _ => return Err(bad("scale-size requires spatial axes")),
+                    };
+                    let [size] = values.as_slice() else {
+                        return Err(bad("expected scale-size=axis(size)"));
+                    };
+                    scale_size[slot] = Some(
+                        size.parse::<u32>()
+                            .ok()
+                            .filter(|n| *n > 0)
+                            .ok_or_else(|| bad("scale-size must be positive"))?,
+                    );
+                }
+            }
             "bbox" => {
                 let n = v
                     .split(',')
@@ -315,16 +342,22 @@ async fn coverage(
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join("&");
-    let full_native = x.is_none() && y.is_none() && !explicit_crs;
-    let mut passed = passed.join("&");
+    let full_native = bbox.is_none() && x.is_none() && y.is_none() && !explicit_crs;
+    let infer_size = family == "zarr" && !explicit_size;
+    let need_native = bbox.is_none() && (native_axes || full_native) && subset_crs.is_none();
+    let info = if infer_size || need_native {
+        fetch_json(engine, &format!("/{family}/info?{metadata}")).await?
+    } else {
+        Value::Null
+    };
+    let passed = passed.join("&");
     let crs = if let Some((bx, by)) = bbox {
         if x.is_some() || y.is_some() {
             return Err(bad("bbox and spatial subset cannot be combined"));
         }
         (x, y) = (Some(bx), Some(by));
         bbox_crs
-    } else if (native_axes || full_native) && subset_crs.is_none() {
-        let info = fetch_json(engine, &format!("/{family}/info?{metadata}")).await?;
+    } else if need_native {
         let native = info["crs"].as_str();
         if !full_native {
             Some(
@@ -335,13 +368,6 @@ async fn coverage(
         } else if let Some(native) =
             native.filter(|crs| super::parse_coord_crs_with_epsg(crs).is_ok())
         {
-            // Zarr's bbox route defaults to a 256-square image even on the source grid.
-            if family == "zarr"
-                && !explicit_size
-                && let (Some(w), Some(h)) = (info["width"].as_u64(), info["height"].as_u64())
-            {
-                passed.push_str(&format!("&width={w}&height={h}"));
-            }
             // Use the same envelope as domainset. A WGS84 round trip enlarges
             // projected bounds even when the destination CRS is the source CRS.
             if let Ok([w, s, e, n]) = serde_json::from_value::<[f64; 4]>(info["bounds"].clone()) {
@@ -354,27 +380,57 @@ async fn coverage(
         }
     } else {
         subset_crs
-    }
-    .map(|c| encode_component(c.trim()));
-    let query = match &crs {
-        Some(crs) => format!("{passed}&coord_crs={crs}"),
-        None => passed,
     };
-    // An axis not subset spans the coverage, in the CRS the other axis was given in.
-    let (x, y) = match (x, y) {
-        (Some(x), Some(y)) => (x, y),
-        _ => {
+    let mut query = passed;
+    if let Some(c) = &crs {
+        query.push_str(&format!("&coord_crs={}", encode_component(c.trim())));
+    }
+    // An omitted axis spans the grid. For Zarr we also need its envelope
+    // to derive the pixel spacing, since /zarr/bbox defaults to 256 square.
+    let (x, y) = if let (Some(x), Some(y)) = (x, y)
+        && !infer_size
+    {
+        (x, y)
+    } else {
+        let epsg = |s: &str| {
+            super::parse_coord_crs_with_epsg(s.trim())
+                .ok()
+                .map(|(_, code)| code)
+        };
+        let native = info["crs"].as_str().and_then(epsg);
+        let requested = epsg(crs.as_deref().unwrap_or("EPSG:4326"));
+        let [west, south, east, north] = if infer_size
+            && native.is_some()
+            && native == requested
+            && let Ok(bounds) = serde_json::from_value::<[f64; 4]>(info["bounds"].clone())
+        {
+            bounds
+        } else {
+            // For a different CRS (including CF fallback), compare extents
+            // in the same units as the request.
             let bounds_query = match &crs {
-                // `/bounds` takes its output CRS as `crs=` (and refuses `coord_crs`).
-                Some(crs) => format!("{metadata}&crs={crs}"),
+                Some(c) => format!("{metadata}&crs={}", encode_component(c.trim())),
                 None => metadata,
             };
-            let bounds = bounds_of(engine, family, &bounds_query).await?;
-            (
-                x.unwrap_or([bounds[0], bounds[2]]),
-                y.unwrap_or([bounds[1], bounds[3]]),
-            )
+            bounds_of(engine, family, &bounds_query).await?
+        };
+        let xr = x.unwrap_or([west, east]);
+        let yr = y.unwrap_or([south, north]);
+        if infer_size && let (Some(w), Some(h)) = (info["width"].as_u64(), info["height"].as_u64())
+        {
+            let size = |range: [f64; 2], span: f64, pixels: u64| {
+                let spacing = span.abs() / pixels as f64;
+                let cells = ((range[1] - range[0]).abs() / spacing)
+                    .round()
+                    .min(pixels as f64)
+                    .max(1.);
+                (cells * scale_factor).round().max(1.) as u32
+            };
+            let width = scale_size[0].unwrap_or_else(|| size(xr, east - west, w));
+            let height = scale_size[1].unwrap_or_else(|| size(yr, north - south, h));
+            query.push_str(&format!("&width={width}&height={height}"));
         }
+        (xr, yr)
     };
     let mut resp = internal_get_resp(
         engine,
