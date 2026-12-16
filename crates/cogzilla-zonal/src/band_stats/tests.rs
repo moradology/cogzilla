@@ -414,12 +414,12 @@ fn categorical_float32_at_i64_boundary_does_not_saturate() {
     let stats = compute_f32_band_stats(&[-limit, limit], "c", &opts);
     assert_eq!(
         stats["histogram"][1],
-        serde_json::json!([i64::MIN, f64::from(limit)])
+        serde_json::json!([i64::MIN, 1_u64 << 63])
     );
 }
 
 #[test]
-fn titiler_json_preserves_signed_category_boundaries() {
+fn titiler_json_preserves_signed_and_unsigned_category_boundaries() {
     let limit = 2_f64.powi(63);
     let opts = StatsOptions {
         categorical: true,
@@ -427,5 +427,42 @@ fn titiler_json_preserves_signed_category_boundaries() {
     };
     let stats = exactcover::dense_stats(&[-limit, limit], &opts.core()).unwrap();
     let doc = to_titiler_json(&stats, "c");
-    assert_eq!(doc["histogram"][1], serde_json::json!([i64::MIN, limit]));
+    assert_eq!(doc["categories"]["9223372036854775808"], 1);
+    assert_eq!(
+        doc["histogram"][1],
+        serde_json::json!([i64::MIN, 1_u64 << 63])
+    );
+}
+
+#[test]
+fn categorical_keys_match_histogram_labels() {
+    let opts = StatsOptions {
+        categorical: true,
+        ..Default::default()
+    };
+    for (value, expected) in [
+        (i64::MIN as f64, "-9223372036854775808"),
+        (2_f64.powi(53), "9007199254740992"),
+        (2_f64.powi(62), "4611686018427387904"),
+        (2_f64.powi(63), "9223372036854775808"),
+        (2_f64.powi(64) - 2048.0, "18446744073709549568"),
+        (-0.0, "0"),
+        (-7.0, "-7"),
+        (42.0, "42"),
+        (1.5, "1.5"),
+    ] {
+        let doc = compute_f64_band_stats(&[value], "c", &opts);
+        assert_eq!(doc["histogram"][1][0].to_string(), expected);
+        assert_eq!(doc["categories"][expected], 1, "{doc}");
+    }
+    let weighted =
+        compute_weighted_step_band_stats(&[2_f64.powi(63)], &[1.0], "c", &opts).to_json();
+    assert_eq!(weighted["histogram"][1][0], 1_u64 << 63);
+
+    for value in [2_f64.powi(64), 1e25, -1e25, 1e-9] {
+        let doc = compute_f64_band_stats(&[value], "c", &opts);
+        let label = &doc["histogram"][1][0];
+        assert!(label.is_f64());
+        assert_eq!(doc["categories"][label.to_string()], 1, "{doc}");
+    }
 }
