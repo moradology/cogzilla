@@ -565,3 +565,35 @@ fn paint_selected_encodes_composited_terrain_elevations_post_fold_3294() {
     // Pixel 1: NaN with nodata_height=None -> transparent
     assert_eq!(rgba[7], 0);
 }
+
+#[test]
+fn paint_selected_terrain_nodata_height_not_mutated_by_color_formula() {
+    let alg = cogzilla_kernel::DemAlgorithm::TerrainRgb {
+        nodata_height: Some(-9999.0),
+    };
+    let style = RenderStyle::Terrain {
+        band_1based: 1,
+        algorithm: alg,
+        math: None,
+    };
+    let formula = ColorFormula::parse("Gamma RGB 2.0").expect("valid formula");
+    let selected = Selected {
+        bands: 1,
+        values: vec![100.0_f32, f32::NAN],
+    };
+    let rgba = paint_selected(
+        selected,
+        2,
+        &style,
+        &[],
+        cogzilla_kernel::ColormapName::Grayscale,
+        None,
+        Some(&formula),
+    );
+    let expected_nodata = cogzilla_kernel::terrain_missing_rgba(alg);
+    assert_eq!(
+        &rgba[4..8],
+        &expected_nodata,
+        "missing terrain pixel must keep exact nodata_height fill unaffected by color_formula"
+    );
+}

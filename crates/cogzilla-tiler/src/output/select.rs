@@ -24,6 +24,8 @@ pub use compat::{
     wants_scientific_jxl, wants_u16_png, widest_sample_type,
 };
 
+pub(crate) use compat::{ScientificJxlSource, resolve_scientific_jxl_kind};
+
 /// Single source of truth for the `absent` fill value passed to typed `.npy` encoders:
 /// - When `return_mask == true`, the explicit mask plane carries validity so absent float pixels
 ///   stay `NaN` and absent integer pixels stay `0` (`None`).
@@ -541,6 +543,36 @@ mod compat {
             && !(has_rescale || has_colormap || has_color_formula || is_shown || has_palette)
     }
 
+    /// Pipeline source classification for scientific JPEG-XL resolution (#3317).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum ScientificJxlSource {
+        /// Inherently visual or 8-bit output (never scientific JXL).
+        VisualOnly,
+        /// Derived float pipeline (unscale, expression, temporal, complex, or f32 algorithm).
+        DerivedF32,
+        /// Raw unstyled source sample values (delegates to [`scientific_jxl_kind`]).
+        RawSample,
+    }
+
+    /// Canonical scientific JPEG-XL representation rule shared across COG, STAC, Mosaic, and Zarr
+    /// pipelines (#3317).
+    pub(crate) fn resolve_scientific_jxl_kind(
+        fmt: OutputFormat,
+        ct: &str,
+        styling: JxlStyling,
+        source: ScientificJxlSource,
+        sample_type: SampleType,
+    ) -> Result<Option<ScientificJxlKind>, WideJxlSampleType> {
+        if !is_unstyled(fmt, ct, styling) {
+            return Ok(None);
+        }
+        match source {
+            ScientificJxlSource::VisualOnly => Ok(None),
+            ScientificJxlSource::DerivedF32 => Ok(Some(ScientificJxlKind::Float32)),
+            ScientificJxlSource::RawSample => scientific_jxl_kind(sample_type),
+        }
+    }
+
     /// Return `Some(ScientificJxlKind)` when an unstyled scientific `.jxl` request on non-`uint8`
     /// data should emit bit-exact Modular JXL instead of visual 8-bit RGB/RGBA. Raw band styles on
     /// types wider than `float32` are rejected rather than silently narrowed.
@@ -552,13 +584,10 @@ mod compat {
         bands: &RenderStyle,
         sample_type: SampleType,
     ) -> Result<Option<ScientificJxlKind>, TilerError> {
-        if !is_unstyled(fmt, ct, q.jxl_styling(source_cog)) {
-            return Ok(None);
-        }
-        Ok(match bands {
+        let source = match bands {
             RenderStyle::Terrain { .. }
             | RenderStyle::LuptonRgb { .. }
-            | RenderStyle::Vector { .. } => None,
+            | RenderStyle::Vector { .. } => ScientificJxlSource::VisualOnly,
             RenderStyle::Dem { algorithm, .. } => {
                 let is_u8 = if let Some(name) = q.algorithm
                     && let Some(def) = crate::algorithms::lookup_algorithm(name)
@@ -567,16 +596,20 @@ mod compat {
                 } else {
                     algorithm.is_uint8_output()
                 };
-                (!is_u8).then_some(ScientificJxlKind::Float32)
+                if is_u8 {
+                    ScientificJxlSource::VisualOnly
+                } else {
+                    ScientificJxlSource::DerivedF32
+                }
             }
             RenderStyle::SingleBand { .. }
             | RenderStyle::Rgb { .. }
             | RenderStyle::Pansharpen { .. }
             | RenderStyle::MultiBand { .. } => {
                 if q.unscale {
-                    Some(ScientificJxlKind::Float32)
+                    ScientificJxlSource::DerivedF32
                 } else {
-                    scientific_jxl_kind(sample_type)?
+                    ScientificJxlSource::RawSample
                 }
             }
             RenderStyle::ExprVm { .. }
@@ -586,8 +619,10 @@ mod compat {
             | RenderStyle::Complex { .. }
             | RenderStyle::ComplexCoherence { .. }
             | RenderStyle::Spectral { .. }
-            | RenderStyle::SarRgb { .. } => Some(ScientificJxlKind::Float32),
-        })
+            | RenderStyle::SarRgb { .. } => ScientificJxlSource::DerivedF32,
+        };
+        resolve_scientific_jxl_kind(fmt, ct, q.jxl_styling(source_cog), source, sample_type)
+            .map_err(Into::into)
     }
 
     /// Return true when a `.tif`/`.tiff` request should emit a native IEEE Float32 GeoTIFF

@@ -1188,3 +1188,36 @@ fn integer_npy_rounds_and_saturates_without_changing_missing_pixels() {
     check!(Int64, i64, -2);
     check!(Uint64, u64, 0);
 }
+
+#[test]
+fn zarr_terrain_nodata_height_not_mutated_by_color_formula() {
+    let alg = cogzilla_kernel::DemAlgorithm::TerrainRgb {
+        nodata_height: Some(-9999.0),
+    };
+    let spec = ZarrRenderSpec {
+        alg: Some(ZarrAlg::TerrainRgb(alg)),
+        color_formula: Some(cogzilla_kernel::ColorFormula::parse("Gamma RGB 2.0").unwrap()),
+        ..Default::default()
+    };
+    let opts = ZarrRenderOpts::default();
+    let plane = [100.0_f32, f32::NAN];
+    let bytes = encode_zarr_plane_typed(
+        &plane,
+        2,
+        1,
+        [0.0, 0.0, 2.0, 1.0],
+        4326,
+        &opts,
+        &spec,
+        OutputFormat::RawRgba,
+        SampleType::Float32,
+        false,
+    )
+    .expect("zarr terrain encode");
+    let expected_nodata = cogzilla_kernel::terrain_missing_rgba(alg);
+    assert_eq!(
+        &bytes[4..8],
+        &expected_nodata,
+        "zarr missing terrain pixel must keep exact nodata_height fill unaffected by color_formula"
+    );
+}
