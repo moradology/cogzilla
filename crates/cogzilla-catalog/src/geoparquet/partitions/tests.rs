@@ -189,7 +189,7 @@ fn parse_hive_partition_metadata_dates_leap_years_and_custom_props() {
     assert_eq!(dt_bad, None);
 
     // Out-of-range month/day ignored; explicit date= takes precedence over year/month/day
-    let (dt_override, cols2, props2) = parse_hive_partition_metadata(
+    let (dt_override, cols2, mut props2) = parse_hive_partition_metadata(
         "year=2024/month=13/day=0/date=2024-05-01/collection=sentinel-2-l2a/\
              eo_cloud_cover=15/gsd=10.5/bad_float=NaN/mgrs=18TXL/\
              skip=__HIVE_DEFAULT_PARTITION__/=empty/empty=/collection=export.parquet",
@@ -200,7 +200,8 @@ fn parse_hive_partition_metadata_dates_leap_years_and_custom_props() {
     assert!(!props2.contains_key("month"));
     assert!(!props2.contains_key("day"));
     assert!(!props2.contains_key("skip"));
-    assert!(!props2.contains_key("empty"));
+    infer_hive_types(std::iter::once(&mut props2));
+    assert!(matches!(&props2["empty"].bound, Some(PropertyBound::StrValues(v)) if v == &[""]));
     assert!(matches!(
         props2.get("eo_cloud_cover").and_then(|s| s.bound.as_ref()),
         Some(PropertyBound::Int(15, 15))
@@ -691,4 +692,14 @@ async fn open_parquet_partition_handles_not_found_and_no_suffix_fallback() {
         SpatialBoundEvidence::KnownOuterBound([-10.0, -5.0, 10.0, 5.0])
     );
     assert!(opened.bbox_cols.is_some());
+}
+
+#[test]
+fn hive_numeric_types_span_files() {
+    let mut a = parse_hive_partition_metadata("x=1/y=123/a.parquet").2;
+    let mut b = parse_hive_partition_metadata("x=1.5/y=A/b.parquet").2;
+    infer_hive_types([&mut a, &mut b].into_iter());
+    assert!(matches!(a["x"].bound, Some(PropertyBound::Float(1.0, 1.0))));
+    assert!(matches!(b["x"].bound, Some(PropertyBound::Float(1.5, 1.5))));
+    assert!(matches!(&a["y"].bound, Some(PropertyBound::StrValues(v)) if v == &["123"]));
 }

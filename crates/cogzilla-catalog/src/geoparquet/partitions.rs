@@ -296,6 +296,63 @@ pub(super) type HivePartitionMetadata = (
     HashMap<String, ColumnStatSummary>,
 );
 
+// Keep decoded spellings until every file has contributed to the column type.
+// Pruning and row evaluation both consume these same bounds.
+pub(super) fn infer_hive_types<'a>(
+    properties: impl Iterator<Item = &'a mut HashMap<String, ColumnStatSummary>>,
+) {
+    let mut columns: HashMap<&str, Vec<&mut PropertyBound>> = HashMap::new();
+    for props in properties {
+        for (key, stat) in props {
+            if matches!(key.as_str(), "collection" | "date" | "datetime") {
+                continue;
+            }
+            if let Some(bound @ PropertyBound::StrValues(_)) = &mut stat.bound {
+                columns.entry(key).or_default().push(bound);
+            }
+        }
+    }
+    for column in columns.into_values() {
+        let Some(numbers) = column
+            .iter()
+            .map(|bound| hive_number(bound))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let promote = numbers
+            .iter()
+            .any(|n| matches!(n, PropertyBound::Float(..)));
+        for (bound, number) in column.into_iter().zip(numbers) {
+            *bound = match number {
+                PropertyBound::Int(n, _) if promote => PropertyBound::Float(n as f64, n as f64),
+                other => other,
+            };
+        }
+    }
+}
+
+fn hive_number(bound: &PropertyBound) -> Option<PropertyBound> {
+    let PropertyBound::StrValues(values) = bound else {
+        return None;
+    };
+    let [v] = values.as_slice() else { return None };
+    // Preserve identifiers with leading zeros or an explicit plus sign.
+    let unsigned = v.strip_prefix('-').unwrap_or(v);
+    if v.starts_with('+') || matches!(unsigned.as_bytes(), [b'0', b'0'..=b'9', ..]) {
+        return None;
+    }
+    if let Ok(n) = v.parse::<i64>() {
+        return Some(PropertyBound::Int(n, n));
+    }
+    // An overflowing integer must not silently round to a float.
+    if !v.contains(['.', 'e', 'E']) {
+        return None;
+    }
+    let n = v.parse::<f64>().ok()?;
+    n.is_finite().then_some(PropertyBound::Float(n, n))
+}
+
 pub(super) fn parse_hive_partition_metadata(rel_path: &str) -> HivePartitionMetadata {
     let mut year: Option<i64> = None;
     let mut month: Option<i64> = None;
@@ -313,11 +370,11 @@ pub(super) fn parse_hive_partition_metadata(rel_path: &str) -> HivePartitionMeta
         // Decode only metadata, after splitting delimiters. The file key stays untouched.
         let (Ok(k), Ok(v)) = (
             percent_decode_utf8(k_raw.trim(), false),
-            percent_decode_utf8(v_raw.trim(), false),
+            percent_decode_utf8(v_raw, false),
         ) else {
             continue;
         };
-        if k.is_empty() || v.is_empty() || v == "__HIVE_DEFAULT_PARTITION__" {
+        if k.is_empty() || v == "__HIVE_DEFAULT_PARTITION__" {
             continue;
         }
         let bound = match k.as_str() {
@@ -345,17 +402,7 @@ pub(super) fn parse_hive_partition_metadata(rel_path: &str) -> HivePartitionMeta
                 collections = Some(vec![v.clone()]);
                 PropertyBound::StrValues(vec![v])
             }
-            _ => {
-                if let Ok(n) = v.parse::<i64>() {
-                    PropertyBound::Int(n, n)
-                } else if let Ok(f) = v.parse::<f64>()
-                    && f.is_finite()
-                {
-                    PropertyBound::Float(f, f)
-                } else {
-                    PropertyBound::StrValues(vec![v])
-                }
-            }
+            _ => PropertyBound::StrValues(vec![v]),
         };
         props.insert(
             k,

@@ -323,6 +323,11 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                     num_rows: None,
                 });
             }
+            partitions::infer_hive_types(
+                partitions
+                    .iter_mut()
+                    .map(|part| &mut part.properties_bounds),
+            );
             let bounds_wgs84 = union_partition_bounds(&partitions);
             let partition_count = partitions.len();
             return Ok(Arc::new(Self {
