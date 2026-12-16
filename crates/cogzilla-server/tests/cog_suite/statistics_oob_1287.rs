@@ -375,3 +375,24 @@ async fn statistics_oob_polygon_returns_empty_stats_across_all_route_families() 
         "/mosaicjson/statistics (pixel_selection=count)",
     );
 }
+
+#[tokio::test]
+async fn disjoint_cog_bbox_still_reports_out_of_bounds() {
+    let tmp = TempDir::new("bbox_oob_3228");
+    let path = tmp.join("scene.tif");
+    std::fs::write(&path, mk_rgb_cog([10., 10., 12., 12.], 2, 2)).unwrap();
+    let engine = test_engine();
+    let (status, body) = common::get_json(
+        &engine,
+        &format!("/cog/bbox/13,10,15,12/2x2.png?url={}", path.display()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap()
+            .contains("outside dataset bounds"),
+        "{body}"
+    );
+}

@@ -2,7 +2,9 @@
 
 use cogzilla_proj::CrsModel;
 use cogzilla_tms::GeoBox;
-use cogzilla_zonal::compute_exact_grid_polygon_stats_in_crs;
+use cogzilla_zonal::{
+    GeomKind, GridDesc, Window, compute_exact_polygon_stats_on_grid, ec_grid, project_mask_to_grid,
+};
 pub use cogzilla_zonal::{PolygonMask, StatsOptions};
 
 use crate::error::TilerError;
@@ -33,13 +35,10 @@ pub(crate) fn reference_grid(info: crate::DatasetInfo) -> Result<Option<GeoBox>,
     if info.width == 0 || info.height == 0 {
         return Ok(None);
     }
-    if let (Some(crs), Some(a)) = (info.crs, info.native_affine)
-        && a.b == 0.
-        && a.d == 0.
-    {
+    if let (Some(crs), Some(a)) = (info.crs, info.native_affine) {
         return Ok(Some(GeoBox::new(crs, a, info.width, info.height)?));
     }
-    // Readers without an axis-aligned affine expose only an approximate WGS84 grid.
+    // Readers without a native affine expose only an approximate WGS84 grid.
     Ok(Some(GeoBox::from_bbox(
         info.bounds_wgs84,
         CrsModel::WGS84,
@@ -48,35 +47,169 @@ pub(crate) fn reference_grid(info: crate::DatasetInfo) -> Result<Option<GeoBox>,
     )?))
 }
 
-// Round outwards on the reference lattice, allowing for projection noise at cell edges.
-// The lattice may extend beyond the reference scene for multi-scene reads.
-fn cell_span(lo: f64, hi: f64, origin: f64, step: f64) -> (f64, f64, u32) {
-    let index = |x: f64| {
-        let i = (x - origin) / step;
-        if (i - i.round()).abs() < 1e-9 {
-            i.round()
-        } else {
-            i
+/// Extend the first lattice before exactcover clamps the polygon to its extent.
+#[cfg(feature = "stac")]
+pub(crate) fn union_reference_grid(
+    first: Option<GeoBox>,
+    bounds: [f64; 4],
+) -> Result<Option<GeoBox>, TilerError> {
+    let Some(grid) = first else { return Ok(None) };
+    let invalid = || TilerError::BadRequest("union exceeds the reference pixel grid".into());
+    let inv = grid.affine.invert().ok_or_else(invalid)?;
+    // Project densified edges, then enclose all four corners even on rotated grids.
+    let [west, south, east, north] = crate::geo::reproject_wgs84_bounds(bounds, &grid.crs)?;
+    let (mut left, mut top) = (0_f64, 0_f64);
+    let (mut right, mut bottom) = (f64::from(grid.width), f64::from(grid.height));
+    for x in [west, east] {
+        for y in [south, north] {
+            let (col, row) = inv.forward(x, y);
+            if !col.is_finite() || !row.is_finite() {
+                return Err(invalid());
+            }
+            left = left.min(col.floor());
+            top = top.min(row.floor());
+            right = right.max(col.ceil());
+            bottom = bottom.max(row.ceil());
         }
-    };
-    let start = index(lo).floor();
-    let end = index(hi).ceil().max(start + 1.);
-    (
-        origin + start * step,
-        origin + end * step,
-        (end - start) as u32,
-    )
+    }
+    let (width, height) = (right - left, bottom - top);
+    if width > f64::from(u32::MAX) || height > f64::from(u32::MAX) {
+        return Err(invalid());
+    }
+    let mut affine = grid.affine;
+    (affine.c, affine.f) = affine.forward(left, top);
+    Ok(Some(GeoBox::new(
+        grid.crs,
+        affine,
+        width as u32,
+        height as u32,
+    )?))
 }
 
-fn polygon_grid(grid: GeoBox, pm: &PolygonMask, cap: u32) -> Result<GeoBox, TilerError> {
-    let [left, bottom, right, top] = pm
-        .densified_bbox_in_crs(&grid.crs)
-        .ok_or_else(|| TilerError::BadRequest("cannot project statistics geometry".into()))?;
-    let a = grid.affine;
-    let (x0, x1, w) = cell_span(left, right, a.c, a.a.abs());
-    let (y0, y1, h) = cell_span(bottom, top, a.f, a.e.abs());
-    let (w, h) = crate::plan::dims::max_size_dims(w, h, cap);
-    Ok(GeoBox::from_bbox([x0, y0, x1, y1], grid.crs, w, h)?)
+fn polygon_window(grid: &GeoBox, pm: &PolygonMask) -> Result<Option<Window>, TilerError> {
+    let desc = GridDesc {
+        width: grid.width,
+        height: grid.height,
+        pixel_to_crs: grid.affine,
+        gcp_poly: None,
+    };
+    let projected = project_mask_to_grid(pm, &grid.crs, &desc, grid.crs.is_geographic())?;
+    let window = projected.window();
+    if !grid.crs.is_geographic()
+        || !projected.clipped_outside()
+        || window.is_none_or(|w| w.width != grid.width as usize)
+        || !pm.lines().is_empty()
+        || !pm.points().is_empty()
+    {
+        return Ok(window);
+    }
+
+    // Only polygon masks take this seam path. Lines and points use the original window.
+    // exactcover includes copies within half a pixel of the seam before clipping.
+    // Shift the grid instead, with wrapping disabled, to clip each copy separately.
+    let mut union: Option<Window> = None;
+    for shift in [0., -360., 360.] {
+        let mut shifted = desc;
+        shifted.pixel_to_crs.c += shift;
+        let Some(w) = project_mask_to_grid(pm, &grid.crs, &shifted, false)?.window() else {
+            continue;
+        };
+        union = Some(match union {
+            None => w,
+            Some(prev) => {
+                let col = prev.col0.min(w.col0);
+                let row = prev.row0.min(w.row0);
+                Window::new(
+                    col,
+                    row,
+                    prev.col_end().max(w.col_end()) - col,
+                    prev.row_end().max(w.row_end()) - row,
+                )
+            }
+        });
+    }
+    Ok(union)
+}
+
+fn polygon_grid(grid: GeoBox, pm: &PolygonMask, cap: u32) -> Result<Option<GeoBox>, TilerError> {
+    let Some(win) = polygon_window(&grid, pm)? else {
+        return Ok(None);
+    };
+    let (cols, rows) = (win.width as u32, win.height as u32);
+    let (w, h) = crate::plan::dims::max_size_dims(cols, rows, cap);
+    let mut a = grid.affine;
+    (a.c, a.f) = a.forward(win.col0 as f64, win.row0 as f64);
+    // Scale each pixel basis vector independently, keeping the same four corners.
+    let sx = f64::from(cols) / f64::from(w);
+    let sy = f64::from(rows) / f64::from(h);
+    a.a *= sx;
+    a.d *= sx;
+    a.b *= sy;
+    a.e *= sy;
+    Ok(Some(GeoBox::new(grid.crs, a, w, h)?))
+}
+
+pub(crate) fn selected_names(
+    bands: &crate::BandSelection,
+    info: crate::DatasetInfo,
+) -> Result<Vec<String>, TilerError> {
+    let (style, count, metas) =
+        crate::reader::resolve_band_selection(bands, info.band_count, |_| Vec::new())?;
+    if let Some(indices) = style.direct_band_indices() {
+        return indices
+            .iter()
+            .map(|&b| {
+                let idx = crate::plan::stack::Band0::from_1based(b, info.band_count)?;
+                Ok(info
+                    .band_descriptions
+                    .get(idx.as_usize())
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| format!("b{b}")))
+            })
+            .collect();
+    }
+    if metas.is_empty() {
+        return Ok((1..=count).map(|i| format!("b{i}")).collect());
+    }
+    Ok(metas.into_iter().map(|m| m.name).collect())
+}
+
+/// Insert the `area` / `length` fields of an empty zone of `kind` (`area: 0.0` for polygons,
+/// `area: null` plus `length: 0.0` for lines, `area: null` for points).
+pub(crate) fn insert_empty_geom_fields(
+    kind: GeomKind,
+    o: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    match kind {
+        GeomKind::Polygon => {
+            o.insert("area".into(), serde_json::json!(0.0));
+        }
+        GeomKind::Line => {
+            o.insert("area".into(), serde_json::Value::Null);
+            o.insert("length".into(), serde_json::json!(0.0));
+        }
+        GeomKind::Point => {
+            o.insert("area".into(), serde_json::Value::Null);
+        }
+    }
+}
+
+fn empty_stats(
+    names: Vec<String>,
+    pm: &PolygonMask,
+    opts: &StatsOptions,
+    exact: bool,
+) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    for (i, name) in names.iter().enumerate() {
+        let mut stats = cogzilla_zonal::compute_f32_band_stats(&[], name, opts);
+        if exact && let Some(obj) = stats.as_object_mut() {
+            insert_empty_geom_fields(pm.geom_kind(), obj);
+        }
+        out.insert(format!("b{}", i + 1), stats);
+    }
+    serde_json::Value::Object(out)
 }
 
 /// Compute zonal statistics for a single [`PolygonMask`] against any [`DatasetReader`] by reading
@@ -108,6 +241,23 @@ pub async fn compute_dataset_polygon_stats_with_mode<R: DatasetReader>(
     exact: bool,
 ) -> Result<serde_json::Value, TilerError> {
     let cap = crate::MaxSize::from_raw(max_size).capped(4096);
+    let reference = reader
+        .stats_reference_grid(bbox_wgs84, &read_opts.ortho)
+        .await?;
+    let window = if let Some(grid) = reference {
+        let Some(window) = polygon_grid(grid, pm, cap)? else {
+            // Only a geometric miss is empty. Propagate all actual reader failures.
+            return Ok(empty_stats(
+                reader.stats_band_names(bbox_wgs84, read_opts).await?,
+                pm,
+                stats_opts,
+                exact,
+            ));
+        };
+        Some(window)
+    } else {
+        None
+    };
     let geobox = if stats_opts.width.is_some() || stats_opts.height.is_some() {
         let (w, h) = reader
             .native_stats_dims(
@@ -118,11 +268,8 @@ pub async fn compute_dataset_polygon_stats_with_mode<R: DatasetReader>(
             )
             .await?;
         GeoBox::from_bbox(bbox_wgs84, CrsModel::WGS84, w, h)?
-    } else if let Some(grid) = reader
-        .stats_reference_grid(bbox_wgs84, &read_opts.ortho)
-        .await?
-    {
-        polygon_grid(grid, pm, cap)?
+    } else if let Some(window) = window {
+        window
     } else {
         let (w, h) = if max_size == 0 {
             let (w, h) = reader
@@ -237,12 +384,11 @@ pub async fn compute_dataset_polygon_stats_with_mode<R: DatasetReader>(
         .enumerate()
         .map(|(i, p)| (keys[i].as_str(), names[i].as_str(), p.as_slice()))
         .collect();
-    Ok(compute_exact_grid_polygon_stats_in_crs(
+    let grid = ec_grid(&geobox.affine, w, h, geobox.crs.is_geographic())?;
+    Ok(compute_exact_polygon_stats_on_grid(
         &band_slices,
-        geobox.bounds(),
+        &grid,
         &geobox.crs,
-        w as usize,
-        h as usize,
         pm,
         stats_opts,
     )?)

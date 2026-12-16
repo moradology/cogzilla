@@ -332,7 +332,16 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         } else {
             None
         };
-        let used_coverage_pruning = grid.is_some();
+        let hrefs = self.lookup_scenes(wgs, grid, self.query.scan_limit).await?;
+        Ok((hrefs, grid.is_some()))
+    }
+
+    async fn lookup_scenes(
+        &self,
+        wgs: [f64; 4],
+        grid: Option<cogzilla_catalog::coverage::SampleGrid>,
+        scan_limit: Option<usize>,
+    ) -> Result<Vec<SceneUris>, TilerError> {
         let make_query = |sub_wgs: [f64; 4]| CatalogQuery {
             bbox_3857: wgs84_bbox_to_3857(sub_wgs),
             wgs84_bbox: Some(sub_wgs),
@@ -342,14 +351,14 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             collections: self.query.collections.clone(),
             filter: self.query.cql2_filter.clone(),
             filter_lang: self.query.cql2_filter_lang.clone(),
-            scan_limit: self.query.scan_limit,
+            scan_limit,
             sort_by_datetime: self.query.sort_by_datetime,
-            allow_coverage_pruning: used_coverage_pruning,
+            allow_coverage_pruning: grid.is_some(),
         };
         let mut hrefs = crate::mosaic::lookup_wgs84(
             wgs,
             self.catalog.supports_wrapped_bbox(),
-            self.query.scan_limit,
+            scan_limit,
             |bbox| {
                 let query = make_query(bbox);
                 async move { self.catalog.lookup_scene_uris_3857(&query).await }
@@ -358,7 +367,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         .await?;
 
         hrefs.truncate(self.query.max_scenes.max(1));
-        Ok((hrefs, used_coverage_pruning))
+        Ok(hrefs)
     }
 
     pub(super) async fn unpruned_remainder(
@@ -400,6 +409,66 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             },
             scenes_evaluated,
             gpu_used,
+        ))
+    }
+
+    // An intersecting catalog tile may miss the actual TIFF. Reuse that scene's
+    // header, or probe the catalog extent on a tile miss. Never decode pixels.
+    async fn default_band_count(&self, bounds: Option<[f64; 4]>) -> Result<usize, TilerError> {
+        let info = self.info();
+        let limit = self
+            .query
+            .max_scenes
+            .max(1)
+            .min(self.query.scan_limit.unwrap_or(usize::MAX));
+        let scenes = self
+            .lookup_scenes(bounds.unwrap_or(info.bounds_wgs84), None, Some(limit))
+            .await?;
+        for uri in scenes.iter().filter_map(SceneUris::first_str) {
+            match self.ctx.open_cog(uri).await {
+                Ok(cog) => {
+                    return Ok(usize::from(crate::output::data_band_count(
+                        cog.index.full_res(),
+                    )));
+                }
+                Err(e) if self.query.tolerate_asset_failure && is_skippable_scene_error(&e) => {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(usize::from(info.band_count))
+    }
+
+    // No scene supplied a plane count. Preserve the requested output schema,
+    // including reducers that consume the final score band.
+    pub(super) async fn empty_band_metas(
+        &self,
+        bands: &BandSelection,
+        bounds: Option<[f64; 4]>,
+    ) -> Result<Vec<BandMeta>, TilerError> {
+        let method = self.query.pixel_selection;
+        let raw = match bands {
+            _ if method == Selection::Count => 1,
+            BandSelection::Indices(indices) => indices.len(),
+            BandSelection::ExprMulti(progs) => progs.len(),
+            BandSelection::All if self.query.assets.is_empty() => {
+                self.default_band_count(bounds).await?
+            }
+            BandSelection::All => self.query.assets.len(),
+            _ => 1,
+        };
+        let nb = if method.by_last_band() {
+            raw.saturating_sub(1).max(1)
+        } else {
+            raw.max(1)
+        };
+        let expr = matches!(bands, BandSelection::Expr(_) | BandSelection::ExprMulti(_));
+        Ok(build_composite_band_metas(
+            method,
+            expr,
+            nb,
+            SampleType::Float32,
         ))
     }
 
@@ -712,24 +781,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 (bands, values, metas)
             }
             None => {
-                let nb = if method == Selection::Count {
-                    1
-                } else if let Some(ref progs) = post_exprs {
-                    let raw = progs.len();
-                    if method.by_last_band() {
-                        raw.saturating_sub(1).max(1)
-                    } else {
-                        raw.max(1)
-                    }
-                } else {
-                    1
-                };
-                let metas = build_composite_band_metas(
-                    method,
-                    post_exprs.is_some(),
-                    nb,
-                    SampleType::Float32,
-                );
+                let metas = self.empty_band_metas(&opts.bands, None).await?;
+                let nb = metas.len();
                 (nb, vec![f32::NAN; nb * n_px], metas)
             }
         };

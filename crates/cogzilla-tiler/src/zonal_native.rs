@@ -306,26 +306,6 @@ pub(crate) fn needed_expr_bands(exprs: &[(String, crate::ExprProgram)]) -> Vec<u
     needed
 }
 
-/// Insert the `area` / `length` fields of an empty zone of `kind` (`area: 0.0` for polygons,
-/// `area: null` plus `length: 0.0` for lines, `area: null` for points).
-pub(crate) fn insert_empty_geom_fields(
-    kind: GeomKind,
-    o: &mut serde_json::Map<String, serde_json::Value>,
-) {
-    match kind {
-        GeomKind::Polygon => {
-            o.insert("area".into(), serde_json::json!(0.0));
-        }
-        GeomKind::Line => {
-            o.insert("area".into(), serde_json::Value::Null);
-            o.insert("length".into(), serde_json::json!(0.0));
-        }
-        GeomKind::Point => {
-            o.insert("area".into(), serde_json::Value::Null);
-        }
-    }
-}
-
 /// Build one empty band-statistics JSON entry (`count = 0`, null summary fields,
 /// plus geometry-specific `area`/`length` fields or `"area": null` when `geom_kind` is `None`).
 pub(crate) fn empty_band_stats_json(
@@ -336,7 +316,7 @@ pub(crate) fn empty_band_stats_json(
     let mut empty = compute_f32_band_stats(&[], desc, opts);
     if let Some(o) = empty.as_object_mut() {
         match geom_kind {
-            Some(kind) => insert_empty_geom_fields(kind, o),
+            Some(kind) => crate::polygon_stats::insert_empty_geom_fields(kind, o),
             None => {
                 o.insert("area".into(), serde_json::Value::Null);
             }
