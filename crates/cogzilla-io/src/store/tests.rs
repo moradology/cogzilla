@@ -2829,3 +2829,52 @@ fn builder_env_defaults_and_warnings() {
     }
     assert!(!stderr.contains("warning: COGZILLA_MAX_UPSTREAM_ORIGINS="));
 }
+
+#[tokio::test]
+async fn planar_associated_alpha_unpremultiplies_color_planes_only_3100() {
+    use cogzilla_tiff::geotiff::{
+        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
+    };
+
+    // 2x1 5-band Planar RGB + NIR (ExtraSamples=0) + Associated Alpha (ExtraSamples=1):
+    // Pixel 0: premul R=64, G=32, B=16, NIR=90, A=128 -> straight R=128, G=64, B=32, NIR=90 (untouched).
+    // Pixel 1: A=0 -> masked to NaN on all non-alpha bands.
+    let spec = GeoTiffSpec {
+        width: 2,
+        height: 1,
+        bands: 5,
+        sample: GeoTiffSample::U8,
+        sample_format_tag: false,
+        layout: GeoTiffLayout::Planar,
+        photometric: GeoTiffPhotometric::Rgb,
+        extra_samples: &[0, 1],
+        nodata: None,
+        bbox: [0.0, 0.0, 2.0, 1.0],
+        epsg: 4326,
+    };
+    let tiff = write_geotiff(&spec, |out| {
+        out.extend_from_slice(&[64, 10, 32, 20, 16, 30, 90, 40, 128, 0]);
+    });
+    let store = crate::MemoryByteStore::new();
+    store.insert("mem://planar_premul.tif", tiff);
+    let cache = Arc::new(SingleflightBlockCache::new(1024 * 1024));
+    let cog = open_cog_with_store(&store, "mem://planar_premul.tif", 1)
+        .await
+        .expect("open planar premul cog");
+    let tiles = fetch_cog_blocks_with_store::<_, true>(&store, &cache, None, &cog, 0, &[0, 1, 2, 3], 4)
+        .await
+        .expect("fetch planar bands");
+    // Color planes (R, G, B) are unpremultiplied at px0 and masked at px1.
+    let r = &tiles[0].as_ref().unwrap().bands[0].data;
+    let g = &tiles[1].as_ref().unwrap().bands[0].data;
+    let b = &tiles[2].as_ref().unwrap().bands[0].data;
+    let nir = &tiles[3].as_ref().unwrap().bands[0].data;
+    assert_eq!(r.get_f32(0).round(), 128.0);
+    assert_eq!(g.get_f32(0).round(), 64.0);
+    assert_eq!(b.get_f32(0).round(), 32.0);
+    // Unspecified extra band (NIR, plane 3 >= base_samples=3) is NOT unpremultiplied.
+    assert_eq!(nir.get_f32(0), 90.0);
+    // Transparent pixel (A=0) is masked on all bands.
+    assert!(r.get_f32(1).is_nan());
+    assert!(nir.get_f32(1).is_nan());
+}

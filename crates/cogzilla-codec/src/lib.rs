@@ -3893,6 +3893,18 @@ fn mask_band_where(
     };
 }
 
+/// Unpremultiply associated alpha (`ExtraSamples=1`) on a single-plane decoded tile
+/// (used for `PlanarConfig::Planar` COGs when the plane belongs to the base color channels).
+pub fn unpremultiply_alpha_band_on_tile(
+    tile: &mut DecodedTile,
+    alpha: &DecodedBand,
+    sample_type: SampleType,
+) {
+    for b in &mut tile.bands {
+        unpremultiply_associated_alpha_band(b, &alpha.data, sample_type);
+    }
+}
+
 /// Mask transparent pixels (`alpha == 0` or `NaN`) to `f32::NAN` in a single-band decoded tile
 /// (used for `PlanarConfig::Planar` Gray+Alpha / RGBA COGs where the alpha channel lives in a separate plane).
 pub fn apply_alpha_band_to_tile(tile: &mut DecodedTile, alpha: &DecodedBand) {
