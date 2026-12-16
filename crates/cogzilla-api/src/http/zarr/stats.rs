@@ -48,7 +48,13 @@ struct ZarrMaskRunner {
 }
 
 impl ZarrMaskRunner {
-    async fn run(self, mask: Arc<PolygonMask>) -> Result<Value, TilerError> {
+    async fn run(mut self, mask: Arc<PolygonMask>) -> Result<Value, TilerError> {
+        cogzilla_tiler::zarr::zonal::apply_mask_max_size(
+            &self.reader.asset.geo,
+            &mask,
+            Arc::make_mut(&mut self.opts),
+            self.q.max_size(),
+        );
         Ok(self
             .reader
             .mask_statistics_bands_json(

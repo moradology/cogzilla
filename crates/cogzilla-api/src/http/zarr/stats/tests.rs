@@ -481,3 +481,53 @@ async fn zarr_feature_all_touched_and_unscaled_zero() {
         }
     }
 }
+
+#[tokio::test]
+async fn zarr_polygon_statistics_max_size_and_explicit_dimensions() {
+    use super::super::tests::zarr_req;
+    use cogzilla_zarr::fixture::ZarrFixtureBuilder;
+    let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+    let tmp = make_temp_dir("polygon_stats_size");
+    let axis: Vec<_> = (0..32).map(|x| f64::from(x) + 0.5).collect();
+    let shape = [32, 32];
+    ZarrFixtureBuilder::v2()
+        .consolidated(true)
+        .lat_lon_f64(&axis.iter().copied().rev().collect::<Vec<_>>(), &axis)
+        .array_meta("v", &shape, &shape, "|u1", &["y", "x"], json!(0), json!({}))
+        .chunk("v", &[0, 0], vec![1; 1024])
+        .write_to_dir(&tmp.0);
+    let feature = json!({"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[[[0,0],[32,0],[32,32],[0,32],[0,0]]]}});
+    for (query, count) in [
+        ("max_size=16", 256),
+        ("max_size=64", 1024),
+        ("max_size=0", 1024),
+        ("max_size=16&width=8&height=4", 32),
+        ("max_size=4&width=8", 64),
+    ] {
+        let uri = format!(
+            "/zarr/statistics?url={}&variable=v&{query}",
+            tmp.0.display()
+        );
+        let (status, _, bytes) = zarr_req(
+            &engine,
+            Method::POST,
+            &uri,
+            Some(("content-type", "application/json")),
+            Bytes::from(feature.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {bytes:?}");
+        let doc: Value = serde_json::from_slice(&bytes).unwrap();
+        let band = doc["properties"]["statistics"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
+        assert_eq!(
+            band["count"].as_f64(),
+            Some(f64::from(count)),
+            "{uri}: {doc}"
+        );
+    }
+}

@@ -1074,3 +1074,28 @@ fn curvilinear_zonal_holes_multipart_union_and_mixed_geometry_1879() {
     assert!((z_mixed.cov()[0] - 2.0).abs() < 1e-9);
     assert!(matches!(z_mixed.geom, ZarrZoneGeom::Point));
 }
+
+#[test]
+fn zarr_mask_default_cap_and_native_override() {
+    let geo = test_zarr_geo(
+        CrsModel::WGS84,
+        ZarrGrid::Regular(Affine2D {
+            a: 0.01,
+            b: 0.,
+            c: 0.,
+            d: 0.,
+            e: -0.01,
+            f: 10.24,
+        }),
+        2048,
+        1024,
+        [0., 0., 20.48, 10.24],
+    );
+    let polygon = serde_json::json!({"type":"Polygon","coordinates":[[[0,0],[20.48,0],[20.48,10.24],[0,10.24],[0,0]]]});
+    let (mask, _) = PolygonMask::from_geojson_in_crs(&polygon, None).unwrap();
+    let mut opts = StatsOptions::default();
+    apply_mask_max_size(&geo, &mask, &mut opts, Some(0));
+    assert_eq!((opts.width, opts.height), (None, None));
+    apply_mask_max_size(&geo, &mask, &mut opts, None);
+    assert_eq!((opts.width, opts.height), (Some(1024), Some(512)));
+}

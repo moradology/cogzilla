@@ -1595,3 +1595,71 @@ fn invalid_v3_stage_order_is_rejected_for_chunks_and_shards() {
         }
     }
 }
+
+#[test]
+fn v2_filter_byte_order_at_array_and_intermediate_boundaries() {
+    use serde_json::json;
+    // numcodecs views the input bytes as dtype before casting to astype.
+    for (array, filter, bytes) in [(">i2", "<i2", [0, 1]), ("<i2", ">i2", [1, 0])] {
+        for config in [
+            json!({"id":"delta","dtype":filter}),
+            json!({"id":"fixedscaleoffset","dtype":filter,"scale":1,"offset":0}),
+            json!({"id":"astype","decode_dtype":filter,"encode_dtype":filter}),
+        ] {
+            let meta = v2_filters(array, &[1, 1], json!([config]));
+            assert_eq!(
+                decode_chunk_bytes(&meta, &bytes, "0.0").unwrap(),
+                1i16.to_ne_bytes(),
+                "{array} {config}"
+            );
+        }
+    }
+    // Delta views [1, 3] as [256, 768], then stores [256, 512] little-endian.
+    let meta = v2_filters(
+        "<i2",
+        &[2],
+        json!([{"id":"delta","dtype":">i2","astype":"<i2"}]),
+    );
+    assert_eq!(
+        decode_chunk_bytes(&meta, &[0, 1, 0, 2], "0").unwrap(),
+        [1i16.to_ne_bytes(), 3i16.to_ne_bytes()].concat()
+    );
+    // The second filter views the first filter's big-endian [1, 2] as [256, 512].
+    let chain = v2_filters(
+        "<i2",
+        &[2],
+        json!([{"id":"delta","dtype":"<i2","astype":">i2"},{"id":"delta","dtype":"<i2","astype":">i2"}]),
+    );
+    assert_eq!(
+        decode_chunk_bytes(&chain, &[1, 0, 1, 0], "0").unwrap(),
+        [1i16.to_ne_bytes(), 3i16.to_ne_bytes()].concat()
+    );
+    let quant = v2_filters(
+        ">f4",
+        &[1],
+        json!([{"id":"quantize","digits":2,"dtype":"<f4","astype":">f4"}]),
+    );
+    assert_eq!(
+        decode_chunk_bytes(&quant, &1f32.to_be_bytes(), "0").unwrap(),
+        1f32.to_bits().swap_bytes().to_ne_bytes()
+    );
+    let rounded = v2_filters(
+        "<f4",
+        &[1],
+        json!([{"id":"bitround","keepbits":8},{"id":"delta","dtype":">i4","astype":"<i4"}]),
+    );
+    assert_eq!(
+        decode_chunk_bytes(&rounded, &1f32.to_be_bytes(), "0").unwrap(),
+        1f32.to_ne_bytes()
+    );
+
+    let native = v2_filters(
+        ">i2",
+        &[1],
+        json!([{"id":"delta","dtype":">i2","astype":"=i2"}]),
+    );
+    assert_eq!(
+        decode_chunk_bytes(&native, &1i16.to_ne_bytes(), "0").unwrap(),
+        1i16.to_ne_bytes()
+    );
+}

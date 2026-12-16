@@ -135,8 +135,8 @@ fn validate_stage_dtype_field(
     logical_dtype: SampleType,
     chunk_key: &str,
     require_float: bool,
-) -> Result<(), ZarrError> {
-    if let Some((dt, _)) = parse_optional_dtype_field(cfg, field, codec, chunk_key)? {
+) -> Result<Option<Endianness>, ZarrError> {
+    if let Some((dt, endian)) = parse_optional_dtype_field(cfg, field, codec, chunk_key)? {
         if require_float && !is_float_dtype(dt) {
             return Err(codec_err(
                 codec,
@@ -158,8 +158,14 @@ fn validate_stage_dtype_field(
                 ),
             ));
         }
+        return Ok(Some(endian.unwrap_or_else(native_endian)));
     }
-    Ok(())
+    Ok(None)
+}
+
+pub(crate) struct FilterDtypes {
+    pub wire: (SampleType, Endianness),
+    pub decoded_endian: Option<Endianness>,
 }
 
 fn resolve_optional_wire_dtype(
@@ -192,7 +198,7 @@ pub(crate) fn parse_quantize_config(
     logical_dtype: SampleType,
     logical_endian: Endianness,
     chunk_key: &str,
-) -> Result<(SampleType, Endianness), ZarrError> {
+) -> Result<FilterDtypes, ZarrError> {
     if !is_float_dtype(logical_dtype) {
         return Err(codec_err(
             "quantize",
@@ -213,15 +219,20 @@ pub(crate) fn parse_quantize_config(
             format!("digits must be an integer, got {digits_val}"),
         ));
     }
-    validate_stage_dtype_field(cfg, "dtype", "quantize", logical_dtype, chunk_key, true)?;
-    resolve_optional_wire_dtype(
+    let decoded_endian =
+        validate_stage_dtype_field(cfg, "dtype", "quantize", logical_dtype, chunk_key, true)?;
+    let wire = resolve_optional_wire_dtype(
         cfg,
         "quantize",
         logical_dtype,
-        logical_endian,
+        decoded_endian.unwrap_or(logical_endian),
         chunk_key,
         true,
-    )
+    )?;
+    Ok(FilterDtypes {
+        wire,
+        decoded_endian,
+    })
 }
 
 /// Validated `fixedscaleoffset` parameters and resolved wire `(dtype, endian)`.
@@ -230,6 +241,7 @@ pub(crate) struct FixedScaleOffsetConfig {
     pub offset: f64,
     pub wire_dtype: SampleType,
     pub wire_endian: Endianness,
+    pub decoded_endian: Option<Endianness>,
 }
 
 pub(crate) fn parse_fixedscaleoffset_config(
@@ -261,7 +273,7 @@ pub(crate) fn parse_fixedscaleoffset_config(
             format!("offset must be finite, got {offset}"),
         ));
     }
-    validate_stage_dtype_field(
+    let decoded_endian = validate_stage_dtype_field(
         cfg,
         "dtype",
         "fixedscaleoffset",
@@ -273,7 +285,7 @@ pub(crate) fn parse_fixedscaleoffset_config(
         cfg,
         "fixedscaleoffset",
         logical_dtype,
-        logical_endian,
+        decoded_endian.unwrap_or(logical_endian),
         chunk_key,
         false,
     )?;
@@ -283,6 +295,7 @@ pub(crate) fn parse_fixedscaleoffset_config(
         offset,
         wire_dtype,
         wire_endian,
+        decoded_endian,
     })
 }
 
@@ -292,7 +305,7 @@ pub(crate) fn parse_delta_config(
     logical_dtype: SampleType,
     logical_endian: Endianness,
     chunk_key: &str,
-) -> Result<(SampleType, Endianness), ZarrError> {
+) -> Result<FilterDtypes, ZarrError> {
     ensure_numeric_zarr_dtype(logical_dtype, "delta", chunk_key)?;
     if logical_dtype == SampleType::Bool {
         return Err(codec_err(
@@ -301,15 +314,20 @@ pub(crate) fn parse_delta_config(
             "delta does not support bool dtype",
         ));
     }
-    validate_stage_dtype_field(cfg, "dtype", "delta", logical_dtype, chunk_key, false)?;
-    resolve_optional_wire_dtype(
+    let decoded_endian =
+        validate_stage_dtype_field(cfg, "dtype", "delta", logical_dtype, chunk_key, false)?;
+    let wire = resolve_optional_wire_dtype(
         cfg,
         "delta",
         logical_dtype,
-        logical_endian,
+        decoded_endian.unwrap_or(logical_endian),
         chunk_key,
         false,
-    )
+    )?;
+    Ok(FilterDtypes {
+        wire,
+        decoded_endian,
+    })
 }
 
 /// Validated `astype` wire `(dtype, endian)`.
@@ -317,9 +335,9 @@ pub(crate) fn parse_astype_config(
     cfg: &Value,
     logical_dtype: SampleType,
     chunk_key: &str,
-) -> Result<(SampleType, Endianness), ZarrError> {
+) -> Result<FilterDtypes, ZarrError> {
     ensure_numeric_zarr_dtype(logical_dtype, "astype", chunk_key)?;
-    validate_stage_dtype_field(
+    let decoded_endian = validate_stage_dtype_field(
         cfg,
         "decode_dtype",
         "astype",
@@ -336,7 +354,10 @@ pub(crate) fn parse_astype_config(
             "missing required encode_dtype",
         ));
     };
-    Ok((enc, enc_end.unwrap_or_else(native_endian)))
+    Ok(FilterDtypes {
+        wire: (enc, enc_end.unwrap_or_else(native_endian)),
+        decoded_endian,
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -654,24 +675,26 @@ pub(crate) fn decode_delta(
         }
         SampleType::Float16 => {
             let mut acc: f32 = 0.0;
-            for chunk in src.chunks_exact(in_bps) {
+            for (i, chunk) in src.chunks_exact(in_bps).enumerate() {
                 let x = read_scalar(chunk, in_dtype, in_endian).as_f32();
-                let f = f16::from_f64((acc + x) as f64);
+                let f = f16::from_f64(f64::from(if i == 0 { x } else { acc + x }));
                 acc = f.to_f32();
                 write_scalar_ne(&mut out, out_dtype, Scalar::F16(f.to_bits()));
             }
         }
         SampleType::Float32 => {
             let mut acc: f32 = 0.0;
-            for chunk in src.chunks_exact(in_bps) {
-                acc += read_scalar(chunk, in_dtype, in_endian).as_f32();
+            for (i, chunk) in src.chunks_exact(in_bps).enumerate() {
+                let x = read_scalar(chunk, in_dtype, in_endian).as_f32();
+                acc = if i == 0 { x } else { acc + x };
                 write_scalar_ne(&mut out, out_dtype, Scalar::F32(acc));
             }
         }
         SampleType::Float64 => {
             let mut acc: f64 = 0.0;
-            for chunk in src.chunks_exact(in_bps) {
-                acc += read_scalar(chunk, in_dtype, in_endian).as_f64();
+            for (i, chunk) in src.chunks_exact(in_bps).enumerate() {
+                let x = read_scalar(chunk, in_dtype, in_endian).as_f64();
+                acc = if i == 0 { x } else { acc + x };
                 write_scalar_ne(&mut out, out_dtype, Scalar::F64(acc));
             }
         }
