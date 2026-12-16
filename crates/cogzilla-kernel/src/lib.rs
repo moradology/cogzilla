@@ -198,7 +198,7 @@ pub use render::{
     eval_coherence_plane, eval_dem_scalar_plane, eval_dem_stencil, eval_horizon_plane,
     eval_horizon_plane_with_clean, eval_shaded_relief_horizon_plane, eval_shaded_relief_pixel,
     eval_shaded_relief_plane, eval_shaded_relief_plane_rgba, eval_tpi_windowed, exact_coord_scale,
-    f32_npy_shape, footprint_cells, formula_levels, grid_coord_scale, is_valid_mask_sample,
+    FootprintAxis, f32_npy_shape, footprint_cells, formula_levels, grid_coord_scale, is_valid_mask_sample,
     kernel_widens, lowpass_pan_box_into, lupton_rgb_f32, lupton_rgb_u8, nearest_index,
     nearest_index_f64, npy_descr, oklab_modulate_rgb, oklab_modulate_rgb_horizon,
     pack_wind_png_rgba, pansharpen_hpm_strip, pansharpen_pixel, pansharpen_scanline,

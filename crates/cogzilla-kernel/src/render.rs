@@ -51,7 +51,7 @@ mod wind_glyph;
 pub use stencil::{
     checked_bilinear, checked_bilinear_on_axis, checked_cubic, checked_cubic_on_axis,
 };
-pub use support::footprint_cells;
+pub use support::{FootprintAxis, footprint_cells};
 
 pub use self::array::{
     ArrayEncoding, encode_f32_array, render_f32_array, render_f32_array_to_size,
@@ -1954,26 +1954,12 @@ fn sample_footprint_exact_impl<T: ResampleFloat>(
     (y0, y1, rows): support::AxisBounds,
     mode: ResampleMode,
 ) -> T {
-    if x1 <= x0 || y1 <= y0 {
+    if x1 <= x0 || y1 <= y0 || cols.is_empty() || rows.is_empty() {
         return T::NAN;
     }
-    // GDAL's GWKAverageOrModeComputeSourceCoords bounds ignore roundoff at integral footprint edges.
-    // A sliver would otherwise get a full vote in an order statistic.
-    let bounds = |lo: f64, hi: f64, cells: std::ops::Range<i32>| {
-        if matches!(
-            mode,
-            ResampleMode::Med | ResampleMode::Q1 | ResampleMode::Q3
-        ) {
-            const EPS: f64 = 1e-10;
-            let start = (lo + EPS).floor() as i32;
-            let end = (hi - EPS).ceil() as i32;
-            (start, (end - 1).max(start))
-        } else {
-            (cells.start, cells.end - 1)
-        }
-    };
-    let (ix0, ix1) = bounds(x0, x1, cols);
-    let (iy0, iy1) = bounds(y0, y1, rows);
+    // Sliver snapping at integral footprint edges is handled uniformly in `support::axis_bounds` (#3089).
+    let (ix0, ix1) = (cols.start, cols.end - 1);
+    let (iy0, iy1) = (rows.start, rows.end - 1);
 
     // Fast 1-pixel path: exact 1:1 overview read or upsampling strictly inside one source pixel.
     if ix0 == ix1 && iy0 == iy1 {

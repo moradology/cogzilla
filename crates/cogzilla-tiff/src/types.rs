@@ -560,18 +560,61 @@ impl CogIndex {
         }
     }
 
-    /// Select the best overview IFD for a target pixel resolution `(target_rx, target_ry)` in source CRS.
-    /// General map requests allow up to 5% oversampling.
-    pub fn select_ifd(&self, target_rx: f64, target_ry: f64) -> usize {
-        let target = target_rx.min(target_ry);
-        if !target.is_finite() || target <= 0.0 {
+    /// Select the best overview IFD given nominal full-resolution pixel spacing `(base_rx, base_ry)`
+    /// and target pixel spacing `(target_rx, target_ry)` in the same coordinate units.
+    ///
+    /// Checks each non-degenerate axis independently (`rx <= target_rx * 1.05 && ry <= target_ry * 1.05`)
+    /// so anisotropic rasters (e.g. Copernicus DEM >=50°N where `dx = 2*dy`) and 1-pixel axes
+    /// select the matching overview instead of skipping to full resolution (#3285).
+    pub fn select_ifd_for_base_resolution(
+        &self,
+        base_rx: f64,
+        base_ry: f64,
+        target_rx: f64,
+        target_ry: f64,
+    ) -> usize {
+        if !target_rx.is_finite()
+            || !target_ry.is_finite()
+            || target_rx <= 0.0
+            || target_ry <= 0.0
+        {
             return self.ifds.len().saturating_sub(1);
         }
+        let full = self.full_res();
+        let bw = f64::from(full.width.max(1));
+        let bh = f64::from(full.height.max(1));
+        let mut best = 0usize;
+        for (i, ifd) in self.ifds.iter().enumerate().skip(1) {
+            let rx = base_rx * (bw / f64::from(ifd.width.max(1)));
+            let ry = base_ry * (bh / f64::from(ifd.height.max(1)));
+            let x_ok = full.width <= 1 || rx <= target_rx * 1.05;
+            let y_ok = full.height <= 1 || ry <= target_ry * 1.05;
+            if x_ok && y_ok {
+                best = i;
+            } else {
+                break;
+            }
+        }
+        best
+    }
+
+    /// Select the best overview IFD for a target pixel resolution `(target_rx, target_ry)` in source CRS.
+    /// General map requests allow up to 5% oversampling per non-degenerate axis (#3285).
+    pub fn select_ifd(&self, target_rx: f64, target_ry: f64) -> usize {
+        if !target_rx.is_finite()
+            || !target_ry.is_finite()
+            || target_rx <= 0.0
+            || target_ry <= 0.0
+        {
+            return self.ifds.len().saturating_sub(1);
+        }
+        let full = self.full_res();
         let mut best = 0usize;
         for (i, ifd) in self.ifds.iter().enumerate().skip(1) {
             let (rx, ry) = ifd.pixel_resolution();
-            let res = rx.max(ry);
-            if res <= target * 1.05 {
+            let x_ok = full.width <= 1 || rx <= target_rx * 1.05;
+            let y_ok = full.height <= 1 || ry <= target_ry * 1.05;
+            if x_ok && y_ok {
                 best = i;
             } else {
                 break;
@@ -591,14 +634,30 @@ impl CogIndex {
         let full = self.full_res();
         let (w, h) = (f64::from(full.width), f64::from(full.height));
         let (dx, dy) = (w / width as f64, h / height as f64);
-        // GDALBandGetBestOverviewLevel2 uses the least reduced axis except for scanlines.
-        let desired = if height == 1 { dx } else { dx.min(dy) };
+        // GDALBandGetBestOverviewLevel2 uses the least reduced axis except for 1-pixel axes (#3285).
+        let deg_y = full.height <= 1 || height == 1;
+        let deg_x = full.width <= 1 || width == 1;
+        let desired = if deg_y {
+            dx
+        } else if deg_x {
+            dy
+        } else {
+            dx.min(dy)
+        };
         let threshold = if is_nearest { 1.2 } else { 1.0 };
         const EPSILON: f64 = 0.1;
         let mut best = 0;
         let mut best_ratio = 0.0;
         for (i, ifd) in self.ifds.iter().enumerate().skip(1) {
-            let ratio = (w / f64::from(ifd.width)).min(h / f64::from(ifd.height));
+            let rx_ratio = w / f64::from(ifd.width.max(1));
+            let ry_ratio = h / f64::from(ifd.height.max(1));
+            let ratio = if deg_y {
+                rx_ratio
+            } else if deg_x {
+                ry_ratio
+            } else {
+                rx_ratio.min(ry_ratio)
+            };
             if ratio < desired * threshold + EPSILON && ratio > best_ratio {
                 best = i;
                 best_ratio = ratio;
