@@ -306,3 +306,57 @@ fn buffered_tile_size_is_checked_for_every_tile_path() {
     );
     assert!(buffered_tile_dim(4096, 256.0, 4096, "WebMercatorQuad").is_err());
 }
+
+#[tokio::test]
+async fn zarr_float64_vector_tiles_preserve_contours_and_band_areas() {
+    use cogzilla_zarr::fixture::ZarrFixtureBuilder;
+
+    let tmp = make_temp_dir("wide_vector");
+    let base = 1e9_f64;
+    let high = base + 2.;
+    ZarrFixtureBuilder::v2()
+        .consolidated(true)
+        .lat_lon_f64(&[45., -45.], &[-90., 90.])
+        .array_meta(
+            "z",
+            &[2, 2],
+            &[2, 2],
+            "<f8",
+            &["y", "x"],
+            json!("NaN"),
+            json!({}),
+        )
+        .chunk(
+            "z",
+            &[0, 0],
+            [base, high, base, high]
+                .into_iter()
+                .flat_map(f64::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+        .write_to_dir(&tmp.0);
+
+    let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+    for (algorithm, count) in [("contours", 1), ("isobands", 2)] {
+        let uri = format!(
+            "/zarr/tiles/WebMercatorQuad/0/0/0.geojson?url={}&variable=z&algorithm={algorithm}&increment=1&minz=1000000000.5&maxz=1000000001.5&buffer=0&resample=nearest",
+            tmp.0.display()
+        );
+        let (status, _, body) = zarr_get(&engine, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let fc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let features = fc["features"].as_array().unwrap();
+        assert_eq!(features.len(), count, "{algorithm}");
+        if algorithm == "isobands" {
+            for feature in features {
+                let polygons: Vec<Vec<Vec<[f64; 2]>>> =
+                    serde_json::from_value(feature["geometry"]["coordinates"].clone()).unwrap();
+                let twice_area = polygons[0][0]
+                    .windows(2)
+                    .map(|p| p[0][0] * p[1][1] - p[1][0] * p[0][1])
+                    .sum::<f64>();
+                assert!(twice_area.abs() > 0.);
+            }
+        }
+    }
+}

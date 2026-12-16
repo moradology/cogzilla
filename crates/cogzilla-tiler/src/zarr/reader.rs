@@ -590,51 +590,21 @@ impl<S: ByteStore> ZarrReader<S> {
                 return_mask: plan.return_mask,
                 ..ZarrRenderOpts::default()
             };
-            let vals: crate::vector::ScalarGridValues = if vector.math.is_none()
-                && !self.selection.is_temporal()
-                && self.asset.needs_f64_sampling(plan.unscale)
-            {
-                let sel_var = self.asset.selected_variable();
-                let (grid, blocks) = super::render::read_scalar_grid(
-                    self.var_ctx(&sel_var),
-                    &ZarrRectCoordsParams {
-                        dst_crs: &sample_geobox.crs,
-                        dst_bounds: sample_geobox.bounds(),
-                        geo: &self.asset.geo,
-                        out_w: sample_geobox.width,
-                        out_h: sample_geobox.height,
-                        halo: 0,
-                        poly_mask: None,
-                        resample: opts.resample,
-                    },
-                    &self.selection,
-                    &self.asset.caps,
+            let vals = self
+                .render_scalar_values(
+                    &sample_geobox.crs,
+                    sample_geobox.bounds(),
+                    sample_geobox.width,
+                    sample_geobox.height,
                     &opts,
+                    ZarrRenderSpec {
+                        expr: vector.math.cloned(),
+                        ..ZarrRenderSpec::default()
+                    },
                     None,
                 )
                 .await
                 .map_err(TilerError::Zarr)?;
-                let refs = blocks.block_refs();
-                grid.sample_plane_cpu_f64(&blocks.source(&refs), opts.resample)
-                    .into()
-            } else {
-                let (plane, render_spec, _) = self
-                    .render_scalar_plane(
-                        &sample_geobox.crs,
-                        sample_geobox.bounds(),
-                        sample_geobox.width,
-                        sample_geobox.height,
-                        &opts,
-                        ZarrRenderSpec {
-                            expr: vector.math.cloned(),
-                            ..ZarrRenderSpec::default()
-                        },
-                        None,
-                    )
-                    .await
-                    .map_err(TilerError::Zarr)?;
-                eval_scalar_plane_expr_f32(plane, &render_spec).into()
-            };
             vector.encode(
                 vals,
                 &target_geobox,
@@ -1014,7 +984,65 @@ impl<S: ByteStore> ZarrReader<S> {
         ))
     }
 
-    /// Sample a scalar `f32` plane over `dst_bounds` (used by vector tiles and contours).
+    /// Sample vector input without rounding wide source values before extraction.
+    /// Expressions and temporal reductions use the existing f32 evaluation pipeline.
+    #[cfg(feature = "vector")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn render_scalar_values(
+        &self,
+        dst_crs: &CrsModel,
+        dst_bounds: [f64; 4],
+        out_w: u32,
+        out_h: u32,
+        opts: &ZarrRenderOpts,
+        spec: ZarrRenderSpec,
+        resample_override: Option<ResampleMode>,
+    ) -> Result<crate::vector::ScalarGridValues, ZarrError> {
+        if spec.expr.is_some()
+            || self.selection.is_temporal()
+            || !self.asset.needs_f64_sampling(opts.unscale)
+        {
+            let (plane, remaining, _) = self
+                .render_scalar_plane(
+                    dst_crs,
+                    dst_bounds,
+                    out_w,
+                    out_h,
+                    opts,
+                    spec,
+                    resample_override,
+                )
+                .await?;
+            return Ok(eval_scalar_plane_expr_f32(plane, &remaining).into());
+        }
+
+        let resample = resample_override.unwrap_or(opts.resample);
+        let sel_var = self.asset.selected_variable();
+        let (grid, blocks) = super::render::read_scalar_grid(
+            self.var_ctx(&sel_var),
+            &ZarrRectCoordsParams {
+                dst_crs,
+                dst_bounds,
+                geo: &self.asset.geo,
+                out_w,
+                out_h,
+                halo: 0,
+                poly_mask: None,
+                resample,
+            },
+            &self.selection,
+            &self.asset.caps,
+            opts,
+            None,
+        )
+        .await?;
+        let refs = blocks.block_refs();
+        Ok(grid
+            .sample_plane_cpu_f64(&blocks.source(&refs), resample)
+            .into())
+    }
+
+    /// Sample a scalar `f32` plane over `dst_bounds`.
     #[allow(clippy::too_many_arguments)]
     pub async fn render_scalar_plane(
         &self,
