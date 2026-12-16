@@ -106,24 +106,110 @@ fn halo_padding(halo: usize, scale: f64) -> i32 {
 
 /// Raster-clipped half-open range of cells overlapped by an axis-aligned footprint.
 pub fn footprint_cells(center: f64, scale: f64, size: i32) -> std::ops::Range<i32> {
-    footprint_axis(center, scale, size).2
+    FootprintAxis::clipped(center, scale, size).cells()
+}
+
+/// Axis-aligned source footprint `[lo, hi]` with sliver-free integer cell admission (#3089).
+///
+/// Snaps `lo` upward / `hi` downward when an endpoint overshoots an integer pixel boundary
+/// by less than `(span * 1e-6).min(1e-5)` (e.g., `f32` coordinate rounding like `1.0000000149`),
+/// preventing mathematically zero-overlap neighbor cells from leaking into `average`, `mode`,
+/// `max`, `min`, `rms`, `sum`, `med`, `q1`, and `q3`.
+#[derive(Debug, Clone)]
+pub struct FootprintAxis {
+    lo: f64,
+    hi: f64,
+    cells: std::ops::Range<i32>,
+}
+
+impl FootprintAxis {
+    /// Construct a footprint from explicit `[lo, hi]` source-pixel bounds.
+    #[inline]
+    pub fn from_bounds(lo: f64, hi: f64) -> Self {
+        let (lo, hi, cells) = axis_bounds(lo, hi);
+        Self { lo, hi, cells }
+    }
+
+    /// Construct a raster-clipped footprint for a destination pixel centered at `center` with
+    /// source-pixel width `scale` inside `0..size`.
+    #[inline]
+    pub fn clipped(center: f64, scale: f64, size: i32) -> Self {
+        let edge = center + 0.5;
+        let half = 0.5 * scale.abs().max(1e-6);
+        let limit = f64::from(size.max(0));
+        Self::from_bounds(
+            (edge - half).clamp(0.0, limit),
+            (edge + half).clamp(0.0, limit),
+        )
+    }
+
+    /// Construct a periodic horizontal footprint bounded to one full wrap of `width` cells.
+    #[inline]
+    pub fn periodic(center: f64, scale: f64, width: i32) -> Self {
+        let edge = center + 0.5;
+        let half = 0.5 * scale.abs().max(1e-6).min(f64::from(width.max(0)));
+        Self::from_bounds(edge - half, edge + half)
+    }
+
+    /// Lower source-pixel edge.
+    #[inline]
+    pub const fn lo(&self) -> f64 {
+        self.lo
+    }
+
+    /// Upper source-pixel edge.
+    #[inline]
+    pub const fn hi(&self) -> f64 {
+        self.hi
+    }
+
+    /// Admitted half-open integer cell range.
+    #[inline]
+    pub fn cells(&self) -> std::ops::Range<i32> {
+        self.cells.clone()
+    }
+
+    /// Positive overlap length of integer source cell `cell` (`[cell, cell + 1]`) with `[lo, hi]`.
+    #[inline]
+    pub fn overlap(&self, cell: i32) -> f64 {
+        let c = f64::from(cell);
+        (self.hi.min(c + 1.0) - self.lo.max(c)).max(0.0)
+    }
 }
 
 pub(super) type AxisBounds = (f64, f64, std::ops::Range<i32>);
 
 #[inline]
 pub(super) fn footprint_axis(center: f64, scale: f64, size: i32) -> AxisBounds {
-    let edge = center + 0.5;
-    let half = 0.5 * scale.abs().max(1e-6);
-    let limit = f64::from(size.max(0));
-    axis_bounds(
-        (edge - half).clamp(0.0, limit),
-        (edge + half).clamp(0.0, limit),
-    )
+    let f = FootprintAxis::clipped(center, scale, size);
+    (f.lo, f.hi, f.cells)
 }
 
+#[inline]
 pub(super) fn axis_bounds(lo: f64, hi: f64) -> AxisBounds {
-    (lo, hi, lo.floor() as i32..hi.ceil() as i32)
+    let span = (hi - lo).max(0.0);
+    let mag = lo.abs().max(hi.abs());
+    let eps = (span * 1e-6)
+        .max(mag * 1.5e-7)
+        .min(1e-4)
+        .min(span * 0.25);
+    let start = {
+        let f = lo.floor();
+        if (f + 1.0) - lo <= eps && f + 1.0 < hi - eps {
+            (f as i32).saturating_add(1)
+        } else {
+            f as i32
+        }
+    };
+    let end = {
+        let c = hi.ceil();
+        if hi - (c - 1.0) <= eps && c - 1.0 > lo + eps {
+            (c as i32).saturating_sub(1)
+        } else {
+            c as i32
+        }
+    };
+    (lo, hi, start..end.max(start))
 }
 
 /// Keep the horizontal footprint continuous across the seam. The checked
@@ -136,7 +222,41 @@ pub(super) fn horizontal_footprint(
     if !src.periodic_x() {
         return footprint_axis(center, scale, src.ifd_w());
     }
-    let edge = center + 0.5;
-    let half = 0.5 * scale.abs().max(1e-6).min(f64::from(src.ifd_w()));
-    axis_bounds(edge - half, edge + half)
+    let f = FootprintAxis::periodic(center, scale, src.ifd_w());
+    (f.lo, f.hi, f.cells)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn footprint_axis_snaps_f32_boundary_slivers_3089() {
+        // #3089 reproducer: 2x1 raster upsampled to 6x1, pixel 2 has f32 center=1/3, scale=1/3.
+        let center = f64::from((2.5_f64 / 3.0 - 0.5) as f32);
+        let scale = f64::from((1.0_f64 / 3.0) as f32);
+        let fp = FootprintAxis::clipped(center, scale, 2);
+        assert_eq!(
+            fp.cells(),
+            0..1,
+            "sliver overshoot past 1.0 must not admit cell 1 (#3089)"
+        );
+
+        // Large-coordinate f32 ULP overshoot: center = f32(16 + 1/3), scale = f32(1/3) -> hi = 17.00000064
+        let big_center = f64::from((16.0_f64 + 1.0 / 3.0) as f32);
+        let big_fp = FootprintAxis::clipped(big_center, scale, 32);
+        assert_eq!(
+            big_fp.cells(),
+            16..17,
+            "magnitude-scaled sliver overshoot past 17.0 must not admit cell 17 (#3089)"
+        );
+
+        // Exact 2x upsampling stays 0..1.
+        assert_eq!(FootprintAxis::clipped(0.25, 0.5, 2).cells(), 0..1);
+        // Genuine symmetric overlap across 1.0 still admits both cells 0 and 1.
+        assert_eq!(FootprintAxis::clipped(0.5, 0.5, 2).cells(), 0..2);
+        // Tiny genuinely straddling footprint centered at 1.0 still admits both cells 0 and 1.
+        let tiny = FootprintAxis::from_bounds(0.9999999, 1.0000001);
+        assert_eq!(tiny.cells(), 0..2);
+    }
 }

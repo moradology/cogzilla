@@ -497,7 +497,7 @@ pub(super) fn fill_adaptive_uv_grid(
         out_h: out_h as usize,
         src_w: geo.width as f64,
         src_h: geo.height as f64,
-        check_subcell: false,
+        check_subcell: true,
         jump_guard: true,
     };
     let bounds = fill_adaptive_grid(&cfg, project_px, skip_all_nan_cell, &mut u, &mut v);

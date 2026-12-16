@@ -317,6 +317,31 @@ pub fn masked_npy_planes(npy: &[u8], pixels: usize) -> Result<Vec<f32>, crate::T
         .collect())
 }
 
+/// Encode a 1-band composited elevation [`Selected`] into 3-band `[R, G, B]` terrain planes
+/// (`terrarium` / `terrainrgb`), preserving `algorithm`'s configured `nodata_height` (#3294).
+pub(crate) fn encode_selected_terrain_f32(
+    selected: Selected,
+    pixels: usize,
+    algorithm: cogzilla_kernel::DemAlgorithm,
+) -> Selected {
+    let missing = cogzilla_kernel::terrain_missing_planes(algorithm);
+    let mut out = vec![f32::NAN; 3 * pixels];
+    let (r_plane, rest) = out.split_at_mut(pixels);
+    let (g_plane, b_plane) = rest.split_at_mut(pixels);
+    let src = &selected.values[..pixels.min(selected.values.len())];
+    for (i, &v) in src.iter().enumerate() {
+        let alpha = if v.is_finite() { 255 } else { 0 };
+        let [rv, gv, bv] = cogzilla_kernel::terrain_sample_f32(algorithm, v, alpha, missing);
+        r_plane[i] = rv;
+        g_plane[i] = gv;
+        b_plane[i] = bv;
+    }
+    Selected {
+        bands: 3,
+        values: out,
+    }
+}
+
 /// Paint a composited [`Selected`] raster into an RGBA byte buffer using `bands`, optional
 /// per-band numeric rescales, colormap, custom LUT, and color formula.
 pub fn paint_selected(
@@ -328,6 +353,11 @@ pub fn paint_selected(
     custom: Option<&cogzilla_kernel::CustomColormapLookup>,
     formula: Option<&ColorFormula>,
 ) -> Vec<u8> {
+    if let RenderStyle::Terrain { algorithm, .. } = *bands
+        && selected.bands == 1
+    {
+        selected = encode_selected_terrain_f32(selected, pixels, algorithm);
+    }
     let three = selected.bands >= 3;
     let paint = match (Paint::of(bands), bands) {
         (Some(p @ (Paint::Rgb { .. } | Paint::Lupton(_))), _) if three => p,

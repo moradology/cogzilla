@@ -39,8 +39,9 @@ enforced_by:
 3. **Every submit path must gate on `check_healthy()` or use `GpuCoalescer`:** After `device.destroy()`, `GpuCoalescer::submit` must return `Err(GpuError::DeviceLost(_))` so callers fall back to CPU rather than hanging on `map_async`.
 4. **Admit `cogzilla-tiler` dispatches through `GpuBackend::admit()` + `decide_at_load()` (#2596):** Every tiler GPU entry point must acquire a `GpuTicket` (health check + `InFlightGuard`) and pass `ticket.active()` to `decide_at_load` (or `decide_for_next_arrival` when probing), never hand-computing `DispatchRequest::in_flight`, so policy units (`active.saturating_sub(1) / 32`) cannot drift across call sites.
 5. **Software adapters are opt-in:** Lavapipe/llvmpipe adapters are excluded unless `GpuOptions::allow_software` or `COGZILLA_ALLOW_SOFTWARE_GPU` is enabled, so GPU-less hosts return `NoAdapter` instead of slow software emulation.
-6. **GPU tests silently skip without an adapter:** Set `COGZILLA_REQUIRE_GPU=1` (plus `COGZILLA_ALLOW_SOFTWARE_GPU=1` on Lavapipe) when verifying GPU changes so a missing adapter fails loudly instead of reporting green.
+6. **GPU tests silently skip without an adapter:** Set `COGZILLA_REQUIRE_GPU=1` (and `COGZILLA_REQUIRE_GPU_CONFORMANCE=1` for live tiler conformance parity) (plus `COGZILLA_ALLOW_SOFTWARE_GPU=1` on Lavapipe) when verifying GPU changes so a missing adapter fails loudly instead of reporting green (#3307).
 7. **Check semantic eligibility before dispatch.** Even under `PolicyOverride::Always`, an unsupported input must return control to the CPU path. Record the reason in `GpuBackend::fallback_snapshot().fallbacks[reason.index()]`. Leave `GpuHealth`, the first device error and cost-policy counters unchanged. The next eligible request can use the same device.
+8. **Indexed-u8 GPU colormap parity (`lut_supports_indexed_u8`, #3269, #3307):** Grayscale LUTs route through `Rgba8` (matching CPU unmerged L/LA PNG), while non-grayscale LUTs route through `IndexedU8` via `styled_pixel_output_for_lut` across both `gpu_backend/tile.rs` and `gpu_backend/mosaic.rs` so GPU `PLTE`/`tRNS` output matches CPU `build_plte_nodata` bit-for-bit.
 
 ## Numerical domains
 

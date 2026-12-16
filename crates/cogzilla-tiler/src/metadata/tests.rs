@@ -112,8 +112,36 @@ fn uncompressed_ycbcr_1x1_advertises_honest_rgb_colorinterp_1698() {
     ifd.layout.photometric = 6;
     ifd.layout.samples_per_pixel = 3;
     cog_idx.ifds = std::sync::Arc::from([ifd]);
-    let colorinterp = infer_colorinterp(cog_idx.full_res(), false);
+    let colorinterp = infer_colorinterp(cog_idx.full_res(), false, &[]);
     assert_eq!(colorinterp, vec!["red", "green", "blue"]);
+}
+
+#[test]
+fn scalar_nodata_preserves_64bit_integers_3304() {
+    use cogzilla_raster::ScalarValue;
+
+    let big_i64 = (1_i64 << 53) + 1;
+    assert_eq!(
+        scalar_nodata_to_json(ScalarValue::I64(big_i64), false),
+        serde_json::json!(big_i64)
+    );
+    assert_eq!(
+        scalar_nodata_to_json(ScalarValue::U64(u64::MAX), true),
+        serde_json::json!(u64::MAX)
+    );
+    // Small integers remain f64 JSON for backwards-compatible /cog/info snapshots.
+    assert_eq!(
+        scalar_nodata_to_json(ScalarValue::I64(-9999), false),
+        serde_json::json!(-9999.0)
+    );
+    assert_eq!(
+        scalar_nodata_to_json(ScalarValue::F64(f64::NAN), false),
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        scalar_nodata_to_json(ScalarValue::F64(f64::NAN), true),
+        serde_json::json!("nan")
+    );
 }
 
 // GDAL COG driver, 257x17 Byte EPSG:3857, DEFLATE, BLOCKSIZE=128,

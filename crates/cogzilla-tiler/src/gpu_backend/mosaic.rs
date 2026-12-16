@@ -131,16 +131,12 @@ impl GpuBackend {
                         return_mask,
                     },
                 ) if GpuEligibility::mosaic_scenes(planes.len()).is_ok() => {
-                    let out_kind = match format {
-                        OutputFormat::Png if *return_mask => Some(GpuPixelOutput::IndexedU8),
-                        OutputFormat::Png
-                        | OutputFormat::Webp { .. }
-                        | OutputFormat::Avif { .. }
-                        | OutputFormat::Jxl { .. }
-                        | OutputFormat::Jpeg { .. }
-                        | OutputFormat::RawRgba => Some(GpuPixelOutput::Rgba8),
-                        _ => None,
-                    };
+                    let out_kind = styled_pixel_output_for_lut(
+                        *format,
+                        *return_mask,
+                        false,
+                        colormap.lut().rgb(),
+                    );
                     out_kind.map(|out_kind| {
                         let rb = match (format, out_kind) {
                             (OutputFormat::Jpeg { .. }, _) => jpeg_readback(),

@@ -734,9 +734,10 @@ fn is_rgba_format(format: OutputFormat) -> bool {
     )
 }
 
-/// True iff the 256-entry colormap LUT can be emitted via `IndexedU8`.
+/// True iff the 256-entry colormap LUT can be emitted via `IndexedU8` PNG (#3269, #3307).
+///
 /// Grayscale routes through `Rgba8` because CPU emits unmerged L/LA PNG; all non-grayscale
-/// palettes match CPU `build_nodata_plte` bit-for-bit via `nodata_merged`.
+/// palettes match CPU `build_plte_nodata` bit-for-bit via `NodataPalette::from_rgb`.
 fn lut_supports_indexed_u8(rgb: &[[u8; 3]; 256]) -> bool {
     !rgb.iter().all(|c| c[0] == c[1] && c[1] == c[2])
 }

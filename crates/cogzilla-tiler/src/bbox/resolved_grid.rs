@@ -16,7 +16,28 @@ use crate::plan::stack::BoundPlanes;
 use super::coord_map::BboxCoordMap;
 use super::geom::{BboxGridGeomParams, build_bbox_grid_geom, select_ifd_for_bbox_with_affine};
 use super::grid::validate_multi_cog_grid;
-use crate::exact_f64::{decode_mask_for_ifd, fetch_blocks_for_mask_mode};
+
+#[inline]
+pub(crate) fn decode_mask_for_ifd(
+    ifd: &cogzilla_tiff::IfdMeta,
+    need_validity: bool,
+) -> DecodeMask {
+    DecodeMask::from_validity_need(cogzilla_io::ifd_has_alpha_or_mask(ifd), need_validity)
+}
+
+pub(crate) async fn fetch_blocks_for_mask_mode<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    cog: &OpenedCog,
+    ifd_idx: usize,
+    indices: &[Option<u32>],
+    need_validity: bool,
+) -> Result<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>, cogzilla_io::IoError> {
+    if decode_mask_for_ifd(&cog.index.ifds[ifd_idx], need_validity) == DecodeMask::Bypass {
+        ctx.get_blocks_unmasked(cog, ifd_idx, indices).await
+    } else {
+        ctx.get_blocks(cog, ifd_idx, indices).await
+    }
+}
 
 #[derive(Debug)]
 pub struct ResolvedCogGrid {

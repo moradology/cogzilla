@@ -1134,8 +1134,25 @@ async fn render_asset_slots_bbox_inner<S: CogBlockStore, A: AssetSlotSource>(
     }
 
     let sub_unscale = unscale
-        && (bands.needs_source_unscale(format)
-            || custom_lut.is_some_and(|l| l.keys() == cogzilla_kernel::ColormapKeys::Raw));
+        && (custom_lut.is_some_and(|l| l.keys() == cogzilla_kernel::ColormapKeys::Raw)
+            || !bands.can_fold_unscale(format, |b1| {
+                let i = usize::from(b1.saturating_sub(1));
+                let (slot, band) = if let Some(sb) = asset_bands {
+                    let slot = i.min(slots.len().saturating_sub(1));
+                    let band = sb.get(slot).map_or(0, |b| usize::from(b.saturating_sub(1)));
+                    (slot, band)
+                } else if slots.len() > 1 {
+                    (i.min(slots.len().saturating_sub(1)), 0)
+                } else {
+                    (0, i)
+                };
+                slots
+                    .get(slot)
+                    .and_then(|s| s.as_cog())
+                    .map_or((1.0, 0.0), |c| {
+                        (c.index.band_scale_f64(band), c.index.band_offset_f64(band))
+                    })
+            }));
     let mut planes: Vec<(u16, Vec<f32>)> = Vec::with_capacity(needed.len());
     let slot_complex_mode = match bands {
         RenderStyle::Complex { mode, .. } => Some(*mode),

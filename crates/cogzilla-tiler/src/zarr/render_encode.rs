@@ -322,12 +322,35 @@ pub fn encode_zarr_npy(plane: &[f32], out_w: u32, out_h: u32, return_mask: bool)
     )
 }
 
+/// Authoritative output dtype declared by a [`ZarrAlg`], shared by `.npy` and `.tif` (#3297).
+fn zarr_alg_output_dtype(alg: &Option<ZarrAlg>) -> Option<SampleType> {
+    match alg {
+        Some(
+            ZarrAlg::Ceil
+            | ZarrAlg::Floor
+            | ZarrAlg::Cast
+            | ZarrAlg::Bitonal { .. }
+            | ZarrAlg::DemStencil {
+                alg:
+                    cogzilla_kernel::DemAlgorithm::Hillshade { .. }
+                    | cogzilla_kernel::DemAlgorithm::MultidirectionalHillshade { .. },
+                ..
+            },
+        ) => Some(SampleType::Uint8),
+        Some(ZarrAlg::Identity { out_dtype }) => *out_dtype,
+        _ => None,
+    }
+}
+
 pub fn resolve_zarr_tif_dtype(
     src_dtype: SampleType,
     opts: &ZarrRenderOpts,
     spec: Option<&ZarrRenderSpec>,
     is_temporal: bool,
 ) -> SampleType {
+    if let Some(dtype) = spec.and_then(|s| zarr_alg_output_dtype(&s.alg)) {
+        return dtype;
+    }
     if is_temporal
         || opts.unscale
         || opts.complex_mode.is_some()
@@ -614,20 +637,23 @@ fn eval_zarr_plane_with_halo<'a>(
                 default_cmap,
             }
         }
-        Some(ZarrAlg::Ceil) => map_finite(&f32::ceil),
-        Some(ZarrAlg::Floor) => map_finite(&f32::floor),
+        Some(ZarrAlg::Ceil) => map_finite(&|v| f32::from((v.ceil() as i64) as u8)),
+        Some(ZarrAlg::Floor) => map_finite(&|v| f32::from((v.floor() as i64) as u8)),
+        Some(ZarrAlg::Cast) => map_finite(&|v| f32::from((v.trunc() as i64) as u8)),
         Some(ZarrAlg::Bitonal { threshold }) => {
             map_finite(&|v| if v > threshold { 255.0 } else { 0.0 })
         }
-        Some(ZarrAlg::Vector(_)) | None => ZarrEvaluatedPlane::Scalar {
-            plane: base_plane,
-            default_rescale: opts
-                .complex_mode
-                .map_or(default_rescale, |cm| cm.default_rescale()),
-            default_cmap: (opts.complex_mode == Some(ComplexMode::Phase)).then(|| {
-                cogzilla_kernel::parse_catalog_name("twilight").unwrap_or(ColormapName::Viridis)
-            }),
-        },
+        Some(ZarrAlg::Identity { .. }) | Some(ZarrAlg::Vector(_)) | None => {
+            ZarrEvaluatedPlane::Scalar {
+                plane: base_plane,
+                default_rescale: opts
+                    .complex_mode
+                    .map_or(default_rescale, |cm| cm.default_rescale()),
+                default_cmap: (opts.complex_mode == Some(ComplexMode::Phase)).then(|| {
+                    cogzilla_kernel::parse_catalog_name("twilight").unwrap_or(ColormapName::Viridis)
+                }),
+            }
+        }
     }
 }
 
@@ -805,9 +831,18 @@ pub fn encode_zarr_plane_with_halo_typed(
     let styled_tif = fmt == OutputFormat::RawF32 && is_styled;
     let styled_npy = fmt == OutputFormat::Npy && is_styled;
     Ok(match fmt {
-        OutputFormat::Npy if !styled_npy => {
-            encode_zarr_npy(final_plane, out_w, out_h, opts.return_mask)
-        }
+        OutputFormat::Npy if !styled_npy => match zarr_alg_output_dtype(&spec.alg) {
+            Some(dtype) => encode_npy_typed(
+                final_plane,
+                1,
+                out_h as usize,
+                out_w as usize,
+                dtype,
+                None,
+                opts.return_mask,
+            ),
+            None => encode_zarr_npy(final_plane, out_w, out_h, opts.return_mask),
+        },
         OutputFormat::RawF32 if !styled_tif => {
             let raw = f32_plane_to_le_bytes(final_plane);
             let kind = resolve_zarr_tif_dtype(src_dtype, opts, Some(spec), is_temporal);

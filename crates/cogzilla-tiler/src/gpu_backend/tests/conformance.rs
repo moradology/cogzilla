@@ -579,7 +579,13 @@ fn cpu_conformance_controls() {
 
 #[test]
 fn live_gpu_conformance() {
+    let require_gpu = std::env::var("COGZILLA_REQUIRE_GPU_CONFORMANCE")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let Some(gpu) = GpuBackend::try_init_always(16 * 1024 * 1024) else {
+        assert!(
+            !require_gpu,
+            "COGZILLA_REQUIRE_GPU_CONFORMANCE=1 set, but no GPU adapter initialized (#3307)"
+        );
         return;
     };
     eprintln!("conformance adapter {:?}", gpu.ctx.info);

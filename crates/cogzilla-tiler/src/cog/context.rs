@@ -523,7 +523,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                             grid_h,
                             &refs,
                         );
-                        if req.unscale && req.style.needs_source_unscale(req.format) {
+                        if req.unscale
+                            && !req.style.can_fold_unscale(req.format, |b1| {
+                                band_scale_offset(cog, b1)
+                            })
+                        {
                             let (scale, offset) = band_scale_offset(cog, band);
                             src = src.with_scale_offset_f64(scale, offset);
                         }

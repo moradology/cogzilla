@@ -102,26 +102,8 @@ pub fn select_rpc_ifd(
     if !index.has_geo_transform() {
         return index.select_ifd(target_rx_deg, target_ry_deg);
     }
-    let target = target_rx_deg.min(target_ry_deg);
-    if !target.is_finite() || target <= 0.0 {
-        return index.ifds.len().saturating_sub(1);
-    }
     let (rx0, ry0) = model.nominal_deg_per_px();
-    let full = index.full_res();
-    let bw = full.width.max(1) as f64;
-    let bh = full.height.max(1) as f64;
-    let mut best = 0usize;
-    for (i, ifd) in index.ifds.iter().enumerate().skip(1) {
-        let sx = bw / (ifd.width.max(1) as f64);
-        let sy = bh / (ifd.height.max(1) as f64);
-        let res = (rx0 * sx).max(ry0 * sy);
-        if res <= target * 1.05 {
-            best = i;
-        } else {
-            break;
-        }
-    }
-    best
+    index.select_ifd_for_base_resolution(rx0, ry0, target_rx_deg, target_ry_deg)
 }
 
 /// Compute WGS84 `[min_lon, min_lat, max_lon, max_lat]` bounds for `cog`, using `RpcModel` when

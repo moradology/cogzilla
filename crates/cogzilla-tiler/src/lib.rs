@@ -479,6 +479,8 @@ pub use crate::zonal_ext::{
     burn_zones_to_geobox, compute_dataset_polygon_stats, compute_dataset_polygon_stats_with_mode,
 };
 pub use cogzilla_io::{DynByteStore, ErasedByteStore};
+pub use cogzilla_proj::transform_extent_direct;
+pub use cogzilla_raster::ScalarValue;
 pub use cogzilla_rt::WorkError;
 
 pub mod vector_field;

@@ -403,6 +403,39 @@ pub(crate) fn cog_index(v: ch::CogIndex) -> Result<CogIndex, TiffError> {
         });
         ifds_vec.push(ifd(level, poly)?);
     }
+
+    // #3255: GDAL_METADATA COLORINTERP overrides take precedence over Photometric/ExtraSamples.
+    // E.g. GDAL 3.12 default 4-band UInt8 COGs carry ExtraSamples=[2] alongside
+    // <Item name="COLORINTERP" sample="3" role="colorinterp">Undefined</Item>.
+    // Clear alpha ExtraSamples entries for any band explicitly declared non-alpha.
+    for meta_ifd in &mut ifds_vec {
+        let spp = meta_ifd.samples_per_pixel as usize;
+        let extra_len = meta_ifd.extra_samples.len();
+        if extra_len > 0 && extra_len < spp {
+            let base = spp - extra_len;
+            let mut changed = false;
+            for (pos, es) in meta_ifd.extra_samples.iter_mut().enumerate() {
+                if let Some(band) = parts.bands.get(base + pos)
+                    && let Some((_, ci)) = band
+                        .metadata
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("colorinterp"))
+                {
+                    let is_alpha = ci.trim().eq_ignore_ascii_case("alpha");
+                    if (*es == 1 || *es == 2) && !is_alpha {
+                        *es = 0;
+                        changed = true;
+                    } else if *es == 0 && is_alpha {
+                        *es = 2;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                meta_ifd.layout.extra_samples = meta_ifd.extra_samples.clone();
+            }
+        }
+    }
     let ifds: Arc<[IfdMeta]> = ifds_vec.into();
 
     let (nodata_f64, nodata_i64, nodata_u64, nodata_raw) = nodata_views(parts.nodata.as_ref());

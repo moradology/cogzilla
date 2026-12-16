@@ -232,12 +232,39 @@ fn apply_unscale_cogs_handles_empty_single_and_multi_cog_slots() {
         rescale: (0.0, 255.0),
         colormap: ColormapName::Grayscale,
     };
-    small_sc.fold_unscale(|_| (1e-13, 100.0));
+    assert!(small_sc.fold_unscale(|_| (1e-13, 100.0)));
     match small_sc {
         RenderStyle::SingleBand { rescale, .. } => {
             assert!(rescale.0 < -1e14 && rescale.1 > 1e14, "got {:?}", rescale);
         }
         _ => panic!("expected SingleBand"),
+    }
+
+    // Zero scale with nonzero offset (#3109) is NOT algebraically foldable into rescale bounds;
+    // fold_unscale must return false and leave ALL 3 RGB channels untouched so per-sample unscale runs.
+    let mut rgb_zero_scale = RenderStyle::Rgb {
+        bands_1based: [1, 2, 3],
+        rescale_min: [0.0, 0.0, 0.0],
+        rescale_max: [255.0, 255.0, 255.0],
+        require_all_valid: false,
+    };
+    let scale_off = |b1: u16| match b1 {
+        1 => (2.0, 1.0),
+        2 => (0.0, 70.0),
+        _ => (-1.0, 100.0),
+    };
+    assert!(!rgb_zero_scale.can_fold_unscale(cogzilla_kernel::OutputFormat::Png, scale_off));
+    assert!(!rgb_zero_scale.fold_unscale(scale_off));
+    match rgb_zero_scale {
+        RenderStyle::Rgb {
+            rescale_min,
+            rescale_max,
+            ..
+        } => {
+            assert_eq!(rescale_min, [0.0, 0.0, 0.0]);
+            assert_eq!(rescale_max, [255.0, 255.0, 255.0]);
+        }
+        _ => panic!("expected Rgb"),
     }
 }
 

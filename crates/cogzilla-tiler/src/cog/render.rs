@@ -866,7 +866,19 @@ impl<S: CogBlockStore> TilerContext<S> {
         let ifd = source.ifd();
         let ifd_idx = source.ifd_idx();
         let is_single = matches!(source, TileSourceKind::Single { .. });
-        let apply_unscale_visual = req.unscale && req.style.needs_source_unscale(req.format);
+        let apply_unscale_visual = req.unscale
+            && !req.style.can_fold_unscale(req.format, |b1| match &source {
+                TileSourceKind::Single { cog, .. } => {
+                    let b0 = usize::from(b1.saturating_sub(1));
+                    (cog.index.band_scale_f64(b0), cog.index.band_offset_f64(b0))
+                }
+                TileSourceKind::Multi { cogs, .. } => {
+                    let idx = usize::from(b1.saturating_sub(1)).min(cogs.len().saturating_sub(1));
+                    cogs.get(idx).map_or((1.0, 0.0), |c| {
+                        (c.index.band_scale_f64(0), c.index.band_offset_f64(0))
+                    })
+                }
+            });
         let apply_unscale_math = if is_single {
             req.unscale
         } else {

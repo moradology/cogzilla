@@ -81,7 +81,7 @@ pub(in crate::http) fn write_geo_zarr_v3_grid(
 }
 
 /// Write a minimal 4×4 geographic (EPSG:4326) Zarr v3 store covering lon [0, 4], lat [0, 4].
-pub(super) fn write_geo_zarr_v3(dir: &Path, vals: &[f32; 16]) -> String {
+pub(in crate::http) fn write_geo_zarr_v3(dir: &Path, vals: &[f32; 16]) -> String {
     write_geo_zarr_v3_grid(dir, &[0.5, 1.5, 2.5, 3.5], &[3.5, 2.5, 1.5, 0.5], vals)
 }
 

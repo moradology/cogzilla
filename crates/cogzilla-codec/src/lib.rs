@@ -3249,7 +3249,7 @@ fn apply_rgba_alpha_if_present(
     if ifd.planar_config != PlanarConfig::Chunky {
         return;
     }
-    let Some(alpha_idx) = alpha_channel_index(bands.len(), &ifd.extra_samples) else {
+    let Some((alpha_idx, alpha_kind)) = alpha_channel(bands.len(), &ifd.extra_samples) else {
         return;
     };
     // Clear any GDAL_NODATA metadata accidentally attached to a U8/U16 alpha band so e.g.
@@ -3371,6 +3371,7 @@ fn apply_rgba_alpha_if_present(
     if !apply_alpha_mask || alpha_is_all_opaque(&bands[alpha_idx]) {
         return;
     }
+    let _ = alpha_kind;
     let (before, rest) = bands.split_at_mut(alpha_idx);
     let Some((alpha_band, after)) = rest.split_first_mut() else {
         return;

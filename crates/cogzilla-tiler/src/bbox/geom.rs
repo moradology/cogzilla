@@ -40,13 +40,75 @@ pub(super) struct BboxGridGeom {
     pub(super) halo_ring: Option<HaloRingUv>,
 }
 
-/// Source `(u, v)` of every pixel of a `(w + 2*halo) x (h + 2*halo)` ring, row-major, each
-/// projected through the same output-to-source mapping as the interior (so antimeridian wraps
-/// and nonlinear reprojections land where the source pixel really is).
+/// Source `(u, v)` of the outer `halo`-wide perimeter ring of a `(w + 2*halo) x (h + 2*halo)`
+/// grid, projected through the same output-to-source mapping as the interior without allocating
+/// or reprojecting the `w * h` interior pixels (#3296).
 #[derive(Debug, Clone)]
 pub(crate) struct HaloRingUv {
     pub(crate) halo: usize,
+    pub(crate) w: usize,
+    pub(crate) h: usize,
+    /// Layout: top `halo * (w + 2*halo)`, bottom `halo * (w + 2*halo)`,
+    /// left `h * halo`, right `h * halo`.
     pub(crate) uv: Vec<(f32, f32)>,
+}
+
+impl HaloRingUv {
+    /// Build a perimeter-only halo ring by invoking `project(rx, ry)` ONLY for outer border
+    /// pixels (`!(ry >= halo && ry < halo + h && rx >= halo && rx < halo + w)`).
+    pub(crate) fn from_fn(
+        w: usize,
+        h: usize,
+        halo: usize,
+        mut project: impl FnMut(usize, usize) -> (f32, f32),
+    ) -> Self {
+        let (rw, rh) = (w + 2 * halo, h + 2 * halo);
+        let mut uv = Vec::with_capacity(2 * halo * rw + 2 * h * halo);
+        for ry in 0..halo {
+            for rx in 0..rw {
+                uv.push(project(rx, ry));
+            }
+        }
+        for ry in (halo + h)..rh {
+            for rx in 0..rw {
+                uv.push(project(rx, ry));
+            }
+        }
+        for ry in halo..(halo + h) {
+            for rx in 0..halo {
+                uv.push(project(rx, ry));
+            }
+        }
+        for ry in halo..(halo + h) {
+            for rx in (halo + w)..rw {
+                uv.push(project(rx, ry));
+            }
+        }
+        Self { halo, w, h, uv }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, halo: usize, rx: usize, ry: usize) -> (f32, f32) {
+        let off = self.halo - halo;
+        let px = rx + off;
+        let py = ry + off;
+        let rw = self.w + 2 * self.halo;
+        let top_len = self.halo * rw;
+        if py < self.halo {
+            self.uv[py * rw + px]
+        } else if py >= self.halo + self.h {
+            self.uv[top_len + (py - (self.halo + self.h)) * rw + px]
+        } else {
+            let iy = py - self.halo;
+            let side_base = 2 * top_len;
+            if px < self.halo {
+                self.uv[side_base + iy * self.halo + px]
+            } else {
+                self.uv
+                    [side_base + self.h * self.halo + iy * self.halo + (px - (self.halo + self.w))]
+            }
+        }
+    }
 }
 
 /// Largest run of block columns in `tx0..=tx1` that no sampled `u` touches, when that run is
@@ -929,7 +991,13 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         false
     };
 
-    let halo_ring = (halo_out_px > 0 && (w < 2 || h < 2) && !empty_but_overlapping).then(|| {
+    let same_projected_crs = !crs.is_geographic() && dst_crs == crs;
+    let nonlinear_mapping = !direct_grid
+        && (!same_projected_crs || rpc_ctx.is_some() || ifd.gcp_poly.is_some());
+    let halo_ring = (halo_out_px > 0
+        && (w < 2 || h < 2 || nonlinear_mapping)
+        && !empty_but_overlapping)
+        .then(|| {
         let full_res = primary.index.full_res();
         let uv_ctx = crate::geo::DstToIfdUvContext {
             dst_crs,
@@ -942,40 +1010,32 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
             rpc_scale_x: (full_res.width as f64) / (ifd.width.max(1) as f64),
             rpc_scale_y: (full_res.height as f64) / (ifd.height.max(1) as f64),
         };
-        let same_projected_crs = !crs.is_geographic() && dst_crs == crs;
         let halo = halo_out_px;
-        let (rw, rh) = (w + 2 * halo, h + 2 * halo);
-        let mut uv = Vec::with_capacity(rw * rh);
-        for ry in 0..rh {
-            for rx in 0..rw {
-                // Output pixel centre, offset by the halo, in output pixel units.
-                let col = rx as f64 - halo as f64 + 0.5;
-                let row = ry as f64 - halo as f64 + 0.5;
-                let (u, v) = if direct_grid {
-                    (
-                        (col * (ifd.width as f64 / w as f64) - 0.5) as f32,
-                        (row * (ifd.height as f64 / h as f64) - 0.5) as f32,
-                    )
-                } else {
-                    let (x, y) = match dst_affine {
-                        Some(aff) => aff.forward(col, row),
-                        None => (bbox[0] + col * dlx, bbox[3] - row * dly),
-                    };
-                    let (u, v) = if same_projected_crs && rpc_ctx.is_none() {
-                        let (col_px, row_px) = match ifd.gcp_poly.as_deref() {
-                            Some(poly) => poly.crs_to_pixel(x, y),
-                            None => ifd.crs_to_pixel.forward(x, y),
-                        };
-                        (col_px - 0.5, row_px - 0.5)
-                    } else {
-                        project_dst_to_ifd_uv(&uv_ctx, x, y)
-                    };
-                    (compact(u), compact(v))
+        HaloRingUv::from_fn(w, h, halo, |rx, ry| {
+            let col = rx as f64 - halo as f64 + 0.5;
+            let row = ry as f64 - halo as f64 + 0.5;
+            if direct_grid {
+                (
+                    (col * (ifd.width as f64 / w as f64) - 0.5) as f32,
+                    (row * (ifd.height as f64 / h as f64) - 0.5) as f32,
+                )
+            } else {
+                let (x, y) = match dst_affine {
+                    Some(aff) => aff.forward(col, row),
+                    None => (bbox[0] + col * dlx, bbox[3] - row * dly),
                 };
-                uv.push((u, v));
+                let (u, v) = if same_projected_crs && rpc_ctx.is_none() {
+                    let (col_px, row_px) = match ifd.gcp_poly.as_deref() {
+                        Some(poly) => poly.crs_to_pixel(x, y),
+                        None => ifd.crs_to_pixel.forward(x, y),
+                    };
+                    (col_px - 0.5, row_px - 0.5)
+                } else {
+                    project_dst_to_ifd_uv(&uv_ctx, x, y)
+                };
+                (compact(u), compact(v))
             }
-        }
-        HaloRingUv { halo, uv }
+        })
     });
     // Fetch every block the projected halo touches, not only those near the interior.
     let in_raster =

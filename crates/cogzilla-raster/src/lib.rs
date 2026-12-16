@@ -83,6 +83,8 @@ mod layout;
 pub use layout::RasterLayout;
 pub mod mercator;
 pub mod pansharpen;
+mod scalar;
+pub use scalar::ScalarValue;
 pub mod semantics;
 #[allow(unsafe_code)]
 pub mod slab;
@@ -146,14 +148,25 @@ pub enum DecodeMask {
 
 impl DecodeMask {
     /// Resolve the decode mask mode given whether the source IFD has an alpha/mask band
-    /// and whether the caller requested mask application (`return_mask`).
+    /// and whether the caller needs input validity during decode (`need_validity`).
+    ///
+    /// Note: callers that perform analytical operations (e.g., contours, statistics, raw-f64
+    /// sampling) need input validity (`need_validity = true`) even when they do not emit an
+    /// output mask band (`return_mask = false`).
     #[inline]
-    pub const fn from_mask_mode(has_alpha_or_mask: bool, return_mask: bool) -> Self {
-        if !return_mask && has_alpha_or_mask {
+    pub const fn from_validity_need(has_alpha_or_mask: bool, need_validity: bool) -> Self {
+        if !need_validity && has_alpha_or_mask {
             Self::Bypass
         } else {
             Self::Apply
         }
+    }
+
+    /// Resolve the decode mask mode given whether the source IFD has an alpha/mask band
+    /// and whether the caller requested mask application (`return_mask`).
+    #[inline]
+    pub const fn from_mask_mode(has_alpha_or_mask: bool, return_mask: bool) -> Self {
+        Self::from_validity_need(has_alpha_or_mask, return_mask)
     }
 }
 

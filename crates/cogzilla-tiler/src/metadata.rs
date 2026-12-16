@@ -8,42 +8,99 @@ use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
 use crate::error::TilerError;
 
-fn infer_colorinterp(full: &cogzilla_tiff::IfdMeta, has_color_map: bool) -> Vec<&'static str> {
+fn normalize_gdal_colorinterp(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "undefined" => Some("undefined"),
+        "gray" | "grey" => Some("gray"),
+        "palette" | "paletteindex" => Some("palette"),
+        "red" => Some("red"),
+        "green" => Some("green"),
+        "blue" => Some("blue"),
+        "alpha" => Some("alpha"),
+        "hue" => Some("hue"),
+        "saturation" => Some("saturation"),
+        "lightness" => Some("lightness"),
+        "cyan" => Some("cyan"),
+        "magenta" => Some("magenta"),
+        "yellow" => Some("yellow"),
+        "black" => Some("black"),
+        "ycbcr_y" => Some("ycbcr_y"),
+        "ycbcr_cb" => Some("ycbcr_cb"),
+        "ycbcr_cr" => Some("ycbcr_cr"),
+        "pan" => Some("pan"),
+        "coastal" => Some("coastal"),
+        "rededge" => Some("rededge"),
+        "nir" => Some("nir"),
+        "swir" => Some("swir"),
+        "mwir" => Some("mwir"),
+        "lwir" => Some("lwir"),
+        "tir" => Some("tir"),
+        "otherir" => Some("otherir"),
+        "sar_ka" => Some("sar_ka"),
+        "sar_k" => Some("sar_k"),
+        "sar_ku" => Some("sar_ku"),
+        "sar_x" => Some("sar_x"),
+        "sar_c" => Some("sar_c"),
+        "sar_s" => Some("sar_s"),
+        "sar_l" => Some("sar_l"),
+        "sar_p" => Some("sar_p"),
+        _ => None,
+    }
+}
+
+fn infer_colorinterp(
+    full: &cogzilla_tiff::IfdMeta,
+    has_color_map: bool,
+    band_metadata: &[Vec<(String, String)>],
+) -> Vec<&'static str> {
     let count = full.samples_per_pixel as usize;
-    if has_color_map || full.photometric == 3 {
-        return vec!["palette"; count];
+    let mut out: Vec<&'static str> = if has_color_map || full.photometric == 3 {
+        vec!["palette"; count]
+    } else {
+        let alpha_idx = cogzilla_codec::alpha_channel_index(count, &full.extra_samples);
+        match full.photometric {
+            // RGB (2) or YCbCr (6) — accepted YCbCr IFDs are always decoded to RGB by the codec
+            // (JPEG color-aware decode or ITU-R BT.601 1x1 conversion), so band order is R, G, B.
+            2 | 6 if count >= 3 => (0..count)
+                .map(|i| match i {
+                    0 => "red",
+                    1 => "green",
+                    2 => "blue",
+                    _ if Some(i) == alpha_idx => "alpha",
+                    _ => "undefined",
+                })
+                .collect(),
+            // MinIsWhite (0) or MinIsBlack (1)
+            0 | 1 => (0..count)
+                .map(|i| {
+                    if Some(i) == alpha_idx {
+                        "alpha"
+                    } else if i == 0 {
+                        "gray"
+                    } else {
+                        "undefined"
+                    }
+                })
+                .collect(),
+            _ => match count {
+                3 => vec!["red", "green", "blue"],
+                4 => vec!["red", "green", "blue", "alpha"],
+                _ => vec!["gray"; count],
+            },
+        }
+    };
+    // #3255: explicit GDAL_METADATA COLORINTERP overrides take precedence over Photometric/ExtraSamples.
+    for (i, slot) in out.iter_mut().enumerate() {
+        if let Some(meta) = band_metadata.get(i)
+            && let Some((_, raw)) = meta
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("colorinterp"))
+            && let Some(ci) = normalize_gdal_colorinterp(raw)
+        {
+            *slot = ci;
+        }
     }
-    let alpha_idx = cogzilla_codec::alpha_channel_index(count, &full.extra_samples);
-    match full.photometric {
-        // RGB (2) or YCbCr (6) — accepted YCbCr IFDs are always decoded to RGB by the codec
-        // (JPEG color-aware decode or ITU-R BT.601 1x1 conversion), so band order is R, G, B.
-        2 | 6 if count >= 3 => (0..count)
-            .map(|i| match i {
-                0 => "red",
-                1 => "green",
-                2 => "blue",
-                _ if Some(i) == alpha_idx => "alpha",
-                _ => "undefined",
-            })
-            .collect(),
-        // MinIsWhite (0) or MinIsBlack (1)
-        0 | 1 => (0..count)
-            .map(|i| {
-                if Some(i) == alpha_idx {
-                    "alpha"
-                } else if i == 0 {
-                    "gray"
-                } else {
-                    "undefined"
-                }
-            })
-            .collect(),
-        _ => match count {
-            3 => vec!["red", "green", "blue"],
-            4 => vec!["red", "green", "blue", "alpha"],
-            _ => vec!["gray"; count],
-        },
-    }
+    out
 }
 
 #[derive(Debug)]
@@ -62,7 +119,7 @@ struct CogDatasetDesc {
     colorinterp: Vec<&'static str>,
     scales: Vec<f64>,
     offsets: Vec<f64>,
-    nodata_exact: Option<f64>,
+    nodata_exact: Option<cogzilla_raster::ScalarValue>,
     geo: Option<CogGeoDesc>,
 }
 
@@ -80,17 +137,18 @@ fn describe_cog_dataset<S: CogBlockStore>(
     let full = cog.index.full_res();
     let count = full.samples_per_pixel as usize;
     let has_alpha = cogzilla_codec::alpha_channel_index(count, &full.extra_samples).is_some();
-    let colorinterp = infer_colorinterp(full, cog.index.color_map.is_some());
+    let colorinterp = infer_colorinterp(
+        full,
+        cog.index.color_map.is_some(),
+        &cog.index.band_metadata,
+    );
     let scales: Vec<f64> = (0..count)
         .map(|i| cog.index.scales_f64.get(i).copied().unwrap_or(1.0))
         .collect();
     let offsets: Vec<f64> = (0..count)
         .map(|i| cog.index.offsets_f64.get(i).copied().unwrap_or(0.0))
         .collect();
-    let nodata_exact = cog
-        .index
-        .nodata_f64
-        .or_else(|| cog.index.nodata.map(|v| v as f64));
+    let nodata_exact = cog.index.scalar_nodata();
 
     let geo = if !cog.index.is_georeferenced() {
         if let Some(w) = warnings {
@@ -220,16 +278,7 @@ pub fn build_cog_info_with_ortho<S: CogBlockStore>(
         .collect();
 
     let (nodata_type, nodata_value) = match desc.nodata_exact {
-        Some(v) if v.is_nan() => ("Nodata", Some(serde_json::Value::Null)),
-        Some(v) if v.is_infinite() => (
-            "Nodata",
-            Some(serde_json::json!(if v.is_sign_negative() {
-                "-inf"
-            } else {
-                "inf"
-            })),
-        ),
-        Some(v) => ("Nodata", Some(serde_json::json!(v))),
+        Some(v) => ("Nodata", Some(scalar_nodata_to_json(v, false))),
         None if desc.has_alpha => ("Alpha", None),
         None if full.mask_ifd.is_some() => ("Mask", None),
         None => ("None", None),
@@ -463,11 +512,7 @@ pub fn build_cog_validate<S: CogBlockStore>(
         PlanarConfig::Planar => "band",
     };
     let nodata_json = match desc.nodata_exact {
-        Some(v) if v.is_nan() => serde_json::json!("nan"),
-        Some(v) if v.is_infinite() => {
-            serde_json::json!(if v.is_sign_negative() { "-inf" } else { "inf" })
-        }
-        Some(v) => serde_json::json!(v),
+        Some(v) => scalar_nodata_to_json(v, true),
         None => serde_json::Value::Null,
     };
 
@@ -547,6 +592,38 @@ pub fn build_cog_validate<S: CogBlockStore>(
         "Tags": {},
         "IFD": ifds,
     }))
+}
+
+/// Serialize a [`cogzilla_raster::ScalarValue`] nodata sentinel to JSON without losing 64-bit
+/// integer precision above `2^53`, while keeping existing float JSON formatting for values
+/// representable exactly in `f64` (#3304).
+fn scalar_nodata_to_json(nd: cogzilla_raster::ScalarValue, nan_as_str: bool) -> serde_json::Value {
+    match nd {
+        cogzilla_raster::ScalarValue::I64(v)
+            if cogzilla_raster::exact_i64_from_f64(v as f64) != Some(v) =>
+        {
+            serde_json::json!(v)
+        }
+        cogzilla_raster::ScalarValue::U64(v)
+            if cogzilla_raster::exact_u64_from_f64(v as f64) != Some(v) =>
+        {
+            serde_json::json!(v)
+        }
+        other => {
+            let v = other.as_f64();
+            if v.is_nan() {
+                if nan_as_str {
+                    serde_json::json!("nan")
+                } else {
+                    serde_json::Value::Null
+                }
+            } else if v.is_infinite() {
+                serde_json::json!(if v.is_sign_negative() { "-inf" } else { "inf" })
+            } else {
+                serde_json::json!(v)
+            }
+        }
+    }
 }
 
 /// Legacy re-export for `cogzilla-api` WMS XML builders (use `cogzilla_rt::text::xml_escape`).

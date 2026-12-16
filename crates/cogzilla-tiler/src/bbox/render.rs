@@ -18,7 +18,7 @@ use super::cpu_render::{f32_slab_to_le_bytes, render_cpu_f32_slab, render_cpu_rg
 use super::geom::BboxGridGeom;
 use super::gpu_dispatch::GpuBboxDispatcher;
 use super::sampler::{BboxSampler, BboxSamplerParams};
-use crate::exact_f64::decode_mask_for_ifd;
+use super::resolved_grid::decode_mask_for_ifd;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum BboxOutputTarget {
@@ -419,7 +419,13 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                            color_formula: Option<&ColorFormula>,
                            prior_gpu_declined: bool|
           -> Result<BboxRenderOutput, TilerError> {
-        let apply_source_unscale = should_apply_source_unscale(unscale, bands, format, custom_lut);
+        let apply_source_unscale = should_apply_source_unscale(
+            unscale,
+            bands,
+            format,
+            custom_lut,
+            &band_scale_offsets,
+        );
         let sampler = build_sampler!(
             probe.clone(),
             &planar_bands,
@@ -575,8 +581,13 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
 
             let phase1 = admission
                 .run(engine, move |probe| {
-                    let apply_source_unscale =
-                        should_apply_source_unscale(unscale, &bands_p1, format, lut_p1.as_ref());
+                    let apply_source_unscale = should_apply_source_unscale(
+                        unscale,
+                        &bands_p1,
+                        format,
+                        lut_p1.as_ref(),
+                        &band_scale_offsets_p1,
+                    );
                     let continuous_alpha;
                     let (prepared_opt, prepare_declined) = {
                         let sampler = build_sampler!(
@@ -704,6 +715,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                 &bands_owned,
                                 format,
                                 lut_owned.as_ref(),
+                                &band_scale_offsets_async,
                             );
                             let sampler = build_sampler!(
                                 probe.clone(),
@@ -766,10 +778,16 @@ fn should_apply_source_unscale(
     bands: &RenderStyle,
     format: OutputFormat,
     custom_lut: Option<&CustomColormapLookup>,
+    band_scale_offsets: &[(f64, f64)],
 ) -> bool {
     unscale
-        && (bands.needs_source_unscale(format)
-            || custom_lut.is_some_and(|l| l.keys() == cogzilla_kernel::ColormapKeys::Raw))
+        && (custom_lut.is_some_and(|l| l.keys() == cogzilla_kernel::ColormapKeys::Raw)
+            || !bands.can_fold_unscale(format, |b1| {
+                band_scale_offsets
+                    .get(usize::from(b1.saturating_sub(1)))
+                    .copied()
+                    .unwrap_or((1.0, 0.0))
+            }))
 }
 
 #[allow(clippy::too_many_arguments)]

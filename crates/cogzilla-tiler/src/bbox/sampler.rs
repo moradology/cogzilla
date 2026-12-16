@@ -973,8 +973,12 @@ pub(super) fn sample_halo_ring_with(
     if w == 0 || h == 0 {
         return ring;
     }
-    let projected =
-        projected.filter(|p| p.halo >= halo && p.uv.len() == (w + 2 * p.halo) * (h + 2 * p.halo));
+    let projected = projected.filter(|p| {
+        p.w == w
+            && p.h == h
+            && p.halo >= halo
+            && p.uv.len() == 2 * p.halo * (w + 2 * p.halo) + 2 * h * p.halo
+    });
     // Source `(u, v)` at output column `px` (possibly outside the grid) on in-grid row `py`.
     let col_ext = |px: isize, py: usize| -> (f32, f32) {
         let cx = px.clamp(0, w as isize - 1);
@@ -1024,11 +1028,8 @@ pub(super) fn sample_halo_ring_with(
                 continue;
             }
             let (u, v) = match projected {
-                Some(p) if w < 2 || h < 2 => {
-                    let (off, prw) = (p.halo - halo, w + 2 * p.halo);
-                    p.uv[(ry + off) * prw + rx + off]
-                }
-                _ => uv_ext(rx as isize - hi, ry as isize - hi),
+                Some(p) => p.get(halo, rx, ry),
+                None => uv_ext(rx as isize - hi, ry as isize - hi),
             };
             ring[ry * rw + rx] = eval(None, u, v);
         }

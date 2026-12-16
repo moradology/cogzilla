@@ -579,7 +579,7 @@ fn f32_plane_to_le_bytes_encode_zarr_npy_and_resolve_zarr_tif_dtype() {
     };
     assert_eq!(
         resolve_zarr_tif_dtype(SampleType::Uint8, &opts, Some(&spec_alg), false),
-        SampleType::Float32
+        SampleType::Uint8
     );
 }
 
@@ -671,7 +671,7 @@ fn encode_zarr_plane_typed_handles_pointwise_algs_expr_styling_and_formats() {
         ..ZarrRenderOpts::default()
     };
 
-    // Ceil via unstyled NPY (return_mask=true: plane 0 preserves NaN for absent float pixels, plane 1 has mask)
+    // Ceil via unstyled NPY (#3297: TiTiler Floor/Ceil/Bitonal emit uint8 with wrapping cast).
     let spec_ceil = ZarrRenderSpec {
         alg: Some(ZarrAlg::Ceil),
         ..ZarrRenderSpec::default()
@@ -689,18 +689,12 @@ fn encode_zarr_plane_typed_handles_pointwise_algs_expr_styling_and_formats() {
         false,
     )
     .unwrap();
-    let (_, body) = parse_npy(&npy_ceil);
-    let vals: Vec<f32> = body
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    assert_eq!(vals[0], 2.0);
-    assert_eq!(vals[1], 4.0);
-    assert!(vals[2].is_nan());
-    assert_eq!(vals[3], 0.0);
-    assert_eq!(&vals[4..8], &[f32::MAX, f32::MAX, f32::MIN, f32::MAX]);
+    let (hdr, body) = parse_npy(&npy_ceil);
+    assert!(hdr.contains("|u1"), "ceil NPY must be uint8 (#3297): {hdr}");
+    assert_eq!(&body[0..4], &[2, 4, 0, 0]);
+    assert_eq!(&body[4..8], &[255, 255, 0, 255]);
 
-    // Floor via unstyled NPY
+    // Floor via unstyled NPY (including wrapping: floor(-0.5) = -1 -> 255, floor(843.4) -> 75).
     let spec_floor = ZarrRenderSpec {
         alg: Some(ZarrAlg::Floor),
         ..ZarrRenderSpec::default()
@@ -718,18 +712,36 @@ fn encode_zarr_plane_typed_handles_pointwise_algs_expr_styling_and_formats() {
         false,
     )
     .unwrap();
-    let (_, body) = parse_npy(&npy_floor);
-    let vals: Vec<f32> = body
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    assert_eq!(vals[0], 1.0);
-    assert_eq!(vals[1], 3.0);
-    assert!(vals[2].is_nan());
-    assert_eq!(vals[3], -1.0);
-    assert_eq!(&vals[4..8], &[f32::MAX, f32::MAX, f32::MIN, f32::MAX]);
+    let (hdr, body) = parse_npy(&npy_floor);
+    assert!(hdr.contains("|u1"), "floor NPY must be uint8 (#3297): {hdr}");
+    assert_eq!(&body[0..4], &[1, 3, 0, 255]);
+    assert_eq!(&body[4..8], &[255, 255, 0, 255]);
 
-    // Bitonal via unstyled NPY
+    // #3297 wrapping check: 843.04 -> floor=75, ceil=76, cast=75.
+    let wrap_plane = [843.04_f32, 843.04, 843.04, 843.04];
+    for (alg, exp) in [(ZarrAlg::Floor, 75u8), (ZarrAlg::Ceil, 76u8), (ZarrAlg::Cast, 75u8)] {
+        let npy = encode_zarr_plane_typed(
+            &wrap_plane,
+            2,
+            2,
+            bounds,
+            4326,
+            &opts,
+            &ZarrRenderSpec {
+                alg: Some(alg),
+                ..ZarrRenderSpec::default()
+            },
+            OutputFormat::Npy,
+            SampleType::Float32,
+            false,
+        )
+        .unwrap();
+        let (hdr, body) = parse_npy(&npy);
+        assert!(hdr.contains("|u1"));
+        assert_eq!(&body[0..4], &[exp; 4]);
+    }
+
+    // Bitonal via unstyled NPY (#3297: uint8 0/255).
     let spec_bitonal = ZarrRenderSpec {
         alg: Some(ZarrAlg::Bitonal { threshold: 2.0 }),
         ..ZarrRenderSpec::default()
@@ -747,16 +759,10 @@ fn encode_zarr_plane_typed_handles_pointwise_algs_expr_styling_and_formats() {
         false,
     )
     .unwrap();
-    let (_, body) = parse_npy(&npy_bit);
-    let vals: Vec<f32> = body
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    assert_eq!(vals[0], 0.0);
-    assert_eq!(vals[1], 255.0);
-    assert!(vals[2].is_nan());
-    assert_eq!(vals[3], 0.0);
-    assert_eq!(&vals[4..8], &[f32::MAX, f32::MAX, f32::MIN, f32::MAX]);
+    let (hdr, body) = parse_npy(&npy_bit);
+    assert!(hdr.contains("|u1"), "bitonal NPY must be uint8 (#3297): {hdr}");
+    assert_eq!(&body[0..4], &[0, 255, 0, 0]);
+    assert_eq!(&body[4..8], &[255, 255, 0, 255]);
 
     // Expression b1 * 2 + 1 via unstyled NPY
     let spec_expr = ZarrRenderSpec {

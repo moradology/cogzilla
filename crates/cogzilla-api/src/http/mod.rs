@@ -15,6 +15,8 @@ pub(crate) mod array_type;
 mod asset_query_pins;
 mod band_request;
 mod cog;
+#[cfg(test)]
+mod conformance;
 mod contours;
 mod coverages;
 mod custom_dataset;

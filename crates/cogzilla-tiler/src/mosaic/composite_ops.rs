@@ -281,6 +281,11 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         let direct_scene =
             scenes.len() == 1 && method == Selection::First && opts.output_dtype.is_none();
         if !direct_scene {
+            if method != Selection::First
+                && let Some(elev_style) = bands.terrain_elevation_scene_style()
+            {
+                bands = elev_style;
+            }
             bands.drop_terrain_nodata_height();
         }
         promote_by_last_band_style(
@@ -664,6 +669,23 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                     *v = f32::NAN;
                 }
             }
+        }
+        let (mut out_nb, mut combined) = (out_nb, combined);
+        if let Some(RenderStyle::Terrain { algorithm, .. }) = first_bands.as_ref()
+            && method != Selection::First
+            && method != Selection::Count
+            && out_nb == 1
+        {
+            let encoded = crate::style::paint::encode_selected_terrain_f32(
+                Selected {
+                    bands: out_nb,
+                    values: combined,
+                },
+                total_px,
+                *algorithm,
+            );
+            out_nb = encoded.bands;
+            combined = encoded.values;
         }
         if matches!(final_fmt, OutputFormat::RawF32 | OutputFormat::Npy) {
             let raw = f32_slice_to_le_bytes(&combined);

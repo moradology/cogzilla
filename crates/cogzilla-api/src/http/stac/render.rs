@@ -31,7 +31,7 @@ use cogzilla_tiler::TilerError;
 use cogzilla_tiler::stac::route_ops::{
     choose_stac_preview_plan, shared_grid_window_dims, shared_native_grid,
 };
-use cogzilla_tiler::stac::server_render::select_bbox_target;
+use cogzilla_tiler::stac::server_render::select_bbox_target_with_coord_crs;
 use cogzilla_tiler::stac::tile_helpers::render_stac_raster_bbox_opt_with_ortho;
 use hyper::Request;
 use std::sync::Arc;
@@ -475,9 +475,10 @@ pub(super) async fn handle_bbox(
         auto_fmt,
     )
     .await?;
-    let (dst_crs, out_bbox, epsg) = select_bbox_target(
+    let (dst_crs, out_bbox, epsg) = select_bbox_target_with_coord_crs(
         bbox,
         wgs_bbox,
+        pq.coord_crs.as_ref(),
         resolve_bbox_dst_crs(&pq),
         pq.dst_crs.clone(),
         pq.coord_crs_epsg,

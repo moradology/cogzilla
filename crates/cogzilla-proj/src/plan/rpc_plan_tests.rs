@@ -261,6 +261,45 @@ fn fill_adaptive_grid_check_subcell_catches_quarter_point_bump() {
 }
 
 #[test]
+fn fill_adaptive_grid_catches_5x5_symmetric_equator_inflection_3268() {
+    // #3268 reproducer: 5x5 cell (w=4, h=4) with odd-symmetric curvature (like Mercator
+    // straddling the equator) where corners AND midpoints are collinear (0 error), so
+    // only quarter-point validation detects the 3.17 px inflection at (1,1) and (3,3).
+    let project = |px: usize, py: usize| -> (f32, f32) {
+        let t = (py as f32 - 2.0) / 2.0; // -1, -0.5, 0, +0.5, +1
+        let odd_curve = (t - t * t * t) * 8.45; // 0 at t=-1,0,+1; +/-3.17 at t=+/-0.5
+        (px as f32, py as f32 + odd_curve)
+    };
+    let cfg = AdaptiveGridConfig {
+        origin: Default::default(),
+        grid_w: 5,
+        grid_h: 5,
+        halo: 0,
+        out_w: 5,
+        out_h: 5,
+        src_w: 100.0,
+        src_h: 100.0,
+        check_subcell: true,
+        jump_guard: true,
+    };
+    let mut u = vec![f32::NAN; 25];
+    let mut v = vec![f32::NAN; 25];
+    fill_adaptive_grid(&cfg, project, |_, _, _, _| false, &mut u, &mut v);
+    for py in 0..5 {
+        for px in 0..5 {
+            let (eu, ev) = project(px, py);
+            let idx = py * 5 + px;
+            assert!(
+                (u[idx] - eu).abs() <= 0.05 && (v[idx] - ev).abs() <= 0.05,
+                "5x5 symmetric inflection missed at ({px},{py}): got ({}, {}), expected ({eu}, {ev})",
+                u[idx],
+                v[idx]
+            );
+        }
+    }
+}
+
+#[test]
 fn fill_adaptive_grid_skips_all_nan_cell() {
     let calls = std::cell::Cell::new(0usize);
     let cfg = AdaptiveGridConfig {

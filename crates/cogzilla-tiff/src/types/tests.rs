@@ -319,3 +319,44 @@ fn preview_overview_epsilon_uses_least_reduced_axis() {
         assert_eq!(index.select_preview_ifd(w, h, true).0, expected, "{w}x{h}");
     }
 }
+
+#[test]
+fn select_ifd_handles_anisotropic_and_single_pixel_axes_3285() {
+    use crate::fixture::{CogIndexBuilder, IfdMetaBuilder};
+    use cogzilla_raster::Affine2D;
+
+    // Copernicus GLO-30 60°N layout: dx=0.0002°, dy=0.0001° (2x anisotropic), overviews 2x and 4x.
+    let aniso = CogIndexBuilder::from_ifds(vec![
+        IfdMetaBuilder::new(1024, 1024)
+            .pixel_to_crs(Affine2D::from_gdal([0.0, 0.0002, 0.0, 60.0, 0.0, -0.0001]))
+            .build(),
+        IfdMetaBuilder::new(512, 512)
+            .pixel_to_crs(Affine2D::from_gdal([0.0, 0.0004, 0.0, 60.0, 0.0, -0.0002]))
+            .build(),
+        IfdMetaBuilder::new(256, 256)
+            .pixel_to_crs(Affine2D::from_gdal([0.0, 0.0008, 0.0, 60.0, 0.0, -0.0004]))
+            .build(),
+    ])
+    .build();
+    // Exact 2x target must select overview 1 (previously skipped because max(0.0004,0.0002) > min(0.0004,0.0002)*1.05).
+    assert_eq!(aniso.select_ifd(0.0004, 0.0002), 1);
+    assert_eq!(aniso.select_ifd(0.0008, 0.0004), 2);
+    assert_eq!(aniso.select_ifd_for_base_resolution(0.0002, 0.0001, 0.0004, 0.0002), 1);
+
+    // 1x1024 raster with overviews 1x512, 1x256: degenerate width=1 axis must not block overview selection.
+    let strip = CogIndexBuilder::from_ifds(vec![
+        IfdMetaBuilder::new(1, 1024)
+            .pixel_to_crs(Affine2D::from_gdal([0.0, 10.0, 0.0, 10240.0, 0.0, -10.0]))
+            .build(),
+        IfdMetaBuilder::new(1, 512)
+            .pixel_to_crs(Affine2D::from_gdal([0.0, 10.0, 0.0, 10240.0, 0.0, -20.0]))
+            .build(),
+        IfdMetaBuilder::new(1, 256)
+            .pixel_to_crs(Affine2D::from_gdal([0.0, 10.0, 0.0, 10240.0, 0.0, -40.0]))
+            .build(),
+    ])
+    .build();
+    assert_eq!(strip.select_ifd(10.0, 40.0), 2);
+    assert_eq!(strip.select_preview_ifd(1, 256, false).0, 2);
+    assert_eq!(strip.select_preview_ifd(1, 1, false).0, 2);
+}

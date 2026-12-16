@@ -286,10 +286,17 @@ fn gpu_eligibility_guards_modes_scales_bands_scenes_formula_and_expr() {
 
 #[test]
 fn styled_pixel_output_for_lut_routes_indexed_rgba_and_unsupported_formats() {
+    // Non-grayscale palettes route through IndexedU8 to match CPU build_plte_nodata bit-for-bit.
     let viridis = ColormapName::Viridis.lut().rgb();
     assert_eq!(
         styled_pixel_output_for_lut(OutputFormat::Png, true, false, viridis),
         Some(GpuPixelOutput::IndexedU8)
+    );
+    // Grayscale routes through exact Rgba8 (CPU emits unmerged L/LA PNG).
+    let gray = ColormapName::Grayscale.lut().rgb();
+    assert_eq!(
+        styled_pixel_output_for_lut(OutputFormat::Png, true, false, gray),
+        Some(GpuPixelOutput::Rgba8)
     );
     assert_eq!(
         styled_pixel_output_for_lut(OutputFormat::Png, false, false, viridis),
@@ -632,7 +639,7 @@ fn prepare_bbox_single_band_and_f32_guards_and_job_shape() {
         other => panic!("expected Colormap job, got {other:?}"),
     }
 
-    // 7. Valid styled masked PNG with smooth LUT -> IndexedU8.
+    // 7. Valid styled masked PNG with 256-unique-color Viridis LUT -> exact Rgba8 (#3269).
     let style_png = default_single_style(OutputFormat::Png, ResampleMode::Nearest);
     let (_, png_kind, _, _) = gpu
         .prepare_bbox_single_band(
@@ -827,11 +834,11 @@ fn try_render_bbox_unfilled_cells_and_prepare_bbox_job_variants() {
             &single_bands,
             &GpuBboxOutput::StyledLut {
                 style: &style_png,
-                rgb_lut: lut,
+                rgb_lut: ColormapName::Accent.lut().rgb(),
                 return_mask: true,
             },
         )
-        .expect("Single+StyledLut(Png,Viridis) should prepare");
+        .expect("Single+StyledLut(Png,Accent) should prepare");
     assert!(matches!(
         prep_indexed.post,
         PreparedGpuBboxPost::StyledIndexed {

@@ -360,7 +360,7 @@ impl IfdMeta {
 
     /// Resolve nodata and masking for a tile in TIFF storage order. A direct read of a planar
     /// alpha tile uses the default (absent) nodata value. An internal mask takes precedence
-    /// over alpha while preserving intrinsic LERC validity.
+    /// over both alpha and dataset `GDAL_NODATA` while preserving intrinsic LERC validity.
     #[inline]
     pub fn tile_decode_policy<T: Default>(
         &self,
@@ -372,6 +372,8 @@ impl IfdMeta {
             let per_plane = u64::from(self.tiles_across) * u64::from(self.tiles_down);
             (idx as u64 / per_plane.max(1)) as usize
         });
+        let has_internal_mask =
+            apply_mask && matches!(self.validity_sidecar(true), ValiditySidecar::Mask(_));
         let nodata = if plane.is_some() && plane == self.planar_alpha_plane() {
             T::default()
         } else {
@@ -379,7 +381,7 @@ impl IfdMeta {
         };
         let mode = if !apply_mask {
             TileDecodeMode::Unmasked
-        } else if matches!(self.validity_sidecar(true), ValiditySidecar::Mask(_)) {
+        } else if has_internal_mask {
             TileDecodeMode::IgnoreAlpha
         } else {
             TileDecodeMode::Masked
@@ -859,6 +861,21 @@ impl DecodedTiffBand {
 }
 
 impl CogIndex {
+    /// Resolve `GDAL_NODATA` as an exact [`cogzilla_raster::ScalarValue`] preserving full
+    /// 64-bit integer precision above `2^53` without lossy `f64` narrowing (#3304).
+    pub fn scalar_nodata(&self) -> Option<cogzilla_raster::ScalarValue> {
+        if let Some(v) = self.nodata_i64 {
+            return Some(cogzilla_raster::ScalarValue::I64(v));
+        }
+        if let Some(v) = self.nodata_u64 {
+            return Some(cogzilla_raster::ScalarValue::U64(v));
+        }
+        if let Some(v) = self.nodata_f64 {
+            return Some(cogzilla_raster::ScalarValue::F64(v));
+        }
+        self.nodata.map(|v| cogzilla_raster::ScalarValue::F64(f64::from(v)))
+    }
+
     /// Resolve the `GDAL_NODATA` sentinel as an exact typed [`SampleValue`] for `sample_type`,
     /// preserving full integer precision without lossy `f32` rounding.
     pub fn typed_nodata(&self, sample_type: SampleType) -> Option<SampleValue> {

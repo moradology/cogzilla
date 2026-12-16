@@ -1155,7 +1155,9 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
                 nd.observe(&cogs);
             }
             let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
-            let mut scene_bands = treq_style.clone();
+            let mut scene_bands = treq_style
+                .terrain_elevation_scene_style()
+                .unwrap_or_else(|| treq_style.clone());
             scene_bands.drop_terrain_nodata_height();
             promote_by_last_band_style(
                 &mut scene_bands,
@@ -1336,7 +1338,13 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
         } else {
             f32::NAN
         };
-        let selected = fold_state.finish_f32(gpu_selected, default_nb, n_px, empty_fill);
+        let mut selected = fold_state.finish_f32(gpu_selected, default_nb, n_px, empty_fill);
+        if let RenderStyle::Terrain { algorithm, .. } = treq.style
+            && method != Selection::Count
+            && selected.bands == 1
+        {
+            selected = crate::style::paint::encode_selected_terrain_f32(selected, n_px, algorithm);
+        }
 
         if matches!(
             treq.format,
