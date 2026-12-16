@@ -253,7 +253,8 @@ async fn empty_catalog_tiles_keep_dispersion_dtype() {
 fn mixed_scenes(
     front: SampleType,
     back: SampleType,
-    value: f64,
+    front_nd: f64,
+    back_values: [f64; 4],
     back_nd: f64,
 ) -> [TempTestFile; 3] {
     use cogzilla_tiff::geotiff::{
@@ -269,8 +270,8 @@ fn mixed_scenes(
         );
         TempTestFile::write_bytes("mixed", "tif", &bytes)
     };
-    let a = scene(front, &[42., 0., 42., 0.], 0.);
-    let b = scene(back, &[value; 4], back_nd);
+    let a = scene(front, &[42., front_nd, 42., front_nd], front_nd);
+    let b = scene(back, &back_values, back_nd);
     let mosaic = TempTestFile::write_json(
         "mixed",
         &json!({
@@ -291,7 +292,7 @@ async fn mosaic_first_preserves_later_numeric_samples() {
         (Float32, Float64, 16_777_217.5),
         (Uint16, Int32, 16_777_217.),
     ] {
-        let files = mixed_scenes(front, back, value, -9999.);
+        let files = mixed_scenes(front, back, 0., [value; 4], -9999.);
         for route in ["bbox/0,0,1,1/2x2", "feature/2x2"] {
             for ext in ["tif", "npy"] {
                 let uri = format!(
@@ -333,7 +334,7 @@ async fn mosaic_geotiff_only_inherits_shared_nodata() {
         (0., "", Some(0.)),
         (-9999., "&nodata=-7", Some(-7.)),
     ] {
-        let files = mixed_scenes(SampleType::Int16, SampleType::Int16, 0., nd);
+        let files = mixed_scenes(SampleType::Int16, SampleType::Int16, 0., [0.; 4], nd);
         for route in [
             "bbox/0,0,1,1/2x2",
             "feature/2x2",
@@ -362,6 +363,53 @@ async fn mosaic_geotiff_only_inherits_shared_nodata() {
                     "{uri}"
                 );
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn mosaic_first_fills_shared_nodata_holes() {
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    use cogzilla_raster::SampleValue::I16;
+    let nd = -9999.;
+    let files = mixed_scenes(
+        SampleType::Int16,
+        SampleType::Int16,
+        nd,
+        [7., nd, 7., 0.],
+        nd,
+    );
+    for (route, w) in [
+        ("bbox/0,0,1,1/2x2", 2usize),
+        ("tiles/WebMercatorQuad/9/256/255", 256),
+    ] {
+        let positions = [0, w - 1, w * (w - 1), w * w - 1];
+        for ext in ["tif", "npy"] {
+            let uri = format!(
+                "/mosaicjson/{route}.{ext}?url={}&pixel_selection=first&return_mask=false&resampling=nearest",
+                files[2].url()
+            );
+            let bytes = request(&engine, &uri).await;
+            let corners = if ext == "tif" {
+                let index = cogzilla_tiff::parse_cog(&bytes).unwrap();
+                assert_eq!(index.nodata_f64, Some(nd), "{uri}");
+                let image = index.full_res();
+                assert_eq!(image.sample_type, SampleType::Int16);
+                let block = index
+                    .block(0, (0, 0), cogzilla_raster::BandIndex::new(1).unwrap())
+                    .unwrap()
+                    .unwrap();
+                let decoded = block.decode_from_slice(&bytes).unwrap();
+                assert_eq!(image.width as usize, w);
+                positions.map(|i| decoded.sample(i).unwrap().value)
+            } else {
+                let h = cogzilla_raster::parse_npy_header(&bytes).unwrap();
+                assert_eq!(h.descr, SampleType::Int16.npy_descr());
+                assert_eq!(h.shape, [1, w, w]);
+                let data = &bytes[h.data_offset..];
+                positions.map(|i| I16(i16::from_le_bytes([data[2 * i], data[2 * i + 1]])))
+            };
+            assert_eq!(corners, [I16(42), I16(-9999), I16(42), I16(0)], "{uri}");
         }
     }
 }

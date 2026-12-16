@@ -370,8 +370,9 @@ pub fn apply_array_asked<Q, A: StacAssetLike>(
                 && expression_override.or(expression.as_deref()).is_none()
             {
                 query_nodata.or_else(|| {
-                    // A GeoTIFF tag applies to every pixel. Retyping must not
-                    // restore a sentinel that was omitted by the mosaic fold.
+                    // A GeoTIFF tag applies to all bands and pixels, so both STAC
+                    // stacks and mosaics require agreement across assets. A
+                    // single COG satisfies this check trivially.
                     let first = assets[0].asset_nodata_f64()?;
                     if is_geotiff(&data)
                         && !assets[1..].iter().all(|asset| {

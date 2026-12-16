@@ -791,6 +791,13 @@ impl CommonNodata {
         }
     }
 
+    pub(crate) fn shared_fill(&self) -> Option<f64> {
+        self.shared()?
+            .parse::<f64>()
+            .ok()
+            .filter(|v| !v.is_infinite())
+    }
+
     pub fn shared(&self) -> Option<&str> {
         if self.mixed.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
@@ -1451,6 +1458,15 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
             treq.tile_size,
         );
         let n_px = (out_dim as usize) * (out_dim as usize);
+        // NPY has no metadata writer to supply a tracker. Reuse the GeoTIFF
+        // tracker when present so the fill and tag reflect the same scenes.
+        let local_nodata = CommonNodata::default();
+        let inherited = (treq.format == OutputFormat::NpyF64
+            && !opts.has_expr
+            && opts.nodata.is_none()
+            && !opts.return_mask
+            && !opts.unscale)
+            .then_some(opts.common_nodata.unwrap_or(&local_nodata));
         // Only force per-scene masking when multiple scenes are being composited or when
         // probing a coverage-pruned front scene for unfilled holes. For a single scene with
         // `return_mask == false` and no rear scenes to probe, preserve raw RGB/band values
@@ -1503,7 +1519,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                 let Some(cogs) = cogs else {
                     continue;
                 };
-                if let Some(nd) = opts.common_nodata {
+                if let Some(nd) = opts.common_nodata.or(inherited) {
                     nd.observe(&cogs);
                 }
                 let scene_rule = matches!(scene_fmt, OutputFormat::RawF64).then(|| {
@@ -1618,7 +1634,11 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                 out_dim as usize,
                 treq.format,
                 kind,
-                crate::output::select::npy_absent_fill(opts.unscale, opts.return_mask, opts.nodata),
+                crate::output::select::npy_absent_fill(
+                    opts.unscale,
+                    opts.return_mask,
+                    opts.nodata.or_else(|| inherited?.shared_fill()),
+                ),
                 alpha_out.as_deref().filter(|_| used_continuous_alpha),
                 opts.return_mask,
             );
