@@ -1324,3 +1324,57 @@ async fn directory_resume_rebuilds_missing_secondary_modality() {
         assert!(path.is_file());
     }
 }
+
+#[tokio::test]
+async fn unscaled_chip_preserves_valid_zero_and_masks_packed_nodata() {
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
+
+    let patch = ManifestPatch {
+        width: 2,
+        height: 1,
+        epsg: 4326,
+        affine: [0.125, 0., 1., 0., -0.125, 3.],
+        bbox: [1., 2.875, 1.25, 3.],
+        ..dummy_patch("p")
+    };
+    let grid = patch.to_geobox().unwrap();
+    for (offset, expected) in [(-1, 0.), (0, 1.)] {
+        let store = cogzilla_tiler::MemoryByteStore::new();
+        let ctx = Arc::new(TilerContext::new(store.clone(), 1 << 20));
+        let source = GeoTiffBuilder::new(2, 1)
+            .epsg(4326)
+            .bounds(patch.bbox)
+            .nodata(Some(0.))
+            .gdal_metadata(format!(
+                r#"<GDALMetadata>
+                <Item name="SCALE" sample="0" role="scale">1.0</Item>
+                <Item name="OFFSET" sample="0" role="offset">{offset}.0</Item>
+                </GDALMetadata>"#
+            ))
+            .build_raw_ifd(1, 8, 1, &[1, 0]);
+        store.insert("mem://packed.tif", source);
+        let mut recipe = single_cog_recipe("mem://packed.tif");
+        let spec = &mut recipe.modalities[0];
+        spec.unscale = true;
+        let m = fetch_modality(ctx.clone(), Arc::default(), None, spec, &grid, &[], None)
+            .await
+            .unwrap();
+        assert_eq!(m.valid_mask, [1, 0]);
+        assert_eq!(m.data_f32[0], expected);
+        assert!(m.data_f32[1].is_nan());
+        store.insert(
+            "mem://chip.tif",
+            encode_modality_geotiff(&patch, &m).unwrap().to_vec(),
+        );
+        let reader = CogReader::open(ctx, "mem://chip.tif").await.unwrap();
+        assert_ne!(reader.cog.index.nodata, Some(0.));
+        assert!(reader.cog.index.full_res().mask_ifd.is_some());
+        assert_eq!(m.nodata, None);
+        let buf = reader
+            .read(&grid, &build_modality_read_opts(spec, true, true).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(buf.band_to_f32(0).unwrap()[0], expected);
+        assert!(matches!(buf.mask(), RasterMask::AlphaU8(v) if v[0] != 0 && v[1] == 0));
+    }
+}

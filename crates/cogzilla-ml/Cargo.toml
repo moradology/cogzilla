@@ -42,6 +42,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+cogzilla-tiff = { workspace = true, features = ["test-util"] }
 cogzilla-catalog = { workspace = true, features = ["test-util"] }
 
 [lints]
