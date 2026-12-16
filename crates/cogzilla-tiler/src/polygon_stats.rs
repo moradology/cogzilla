@@ -2,7 +2,7 @@
 
 use cogzilla_proj::CrsModel;
 use cogzilla_tms::GeoBox;
-use cogzilla_zonal::compute_exact_grid_polygon_stats;
+use cogzilla_zonal::compute_exact_grid_polygon_stats_in_crs;
 pub use cogzilla_zonal::{PolygonMask, StatsOptions};
 
 use crate::error::TilerError;
@@ -27,6 +27,56 @@ pub(crate) fn estimate_dataset_zonal_working_bytes(
         cogzilla_rt::checked_working_bytes(&[w, h, bands, typed_sample_bytes.max(1)])?;
     let convert_peak = typed_bytes.checked_add(n)?.checked_add(planes_bytes)?;
     Some(convert_peak.max(stats_peak))
+}
+
+pub(crate) fn reference_grid(info: crate::DatasetInfo) -> Result<Option<GeoBox>, TilerError> {
+    if info.width == 0 || info.height == 0 {
+        return Ok(None);
+    }
+    if let (Some(crs), Some(a)) = (info.crs, info.native_affine)
+        && a.b == 0.
+        && a.d == 0.
+    {
+        return Ok(Some(GeoBox::new(crs, a, info.width, info.height)?));
+    }
+    // Readers without an axis-aligned affine expose only an approximate WGS84 grid.
+    Ok(Some(GeoBox::from_bbox(
+        info.bounds_wgs84,
+        CrsModel::WGS84,
+        info.width,
+        info.height,
+    )?))
+}
+
+// Round outwards on the reference lattice, allowing for projection noise at cell edges.
+// The lattice may extend beyond the reference scene for multi-scene reads.
+fn cell_span(lo: f64, hi: f64, origin: f64, step: f64) -> (f64, f64, u32) {
+    let index = |x: f64| {
+        let i = (x - origin) / step;
+        if (i - i.round()).abs() < 1e-9 {
+            i.round()
+        } else {
+            i
+        }
+    };
+    let start = index(lo).floor();
+    let end = index(hi).ceil().max(start + 1.);
+    (
+        origin + start * step,
+        origin + end * step,
+        (end - start) as u32,
+    )
+}
+
+fn polygon_grid(grid: GeoBox, pm: &PolygonMask, cap: u32) -> Result<GeoBox, TilerError> {
+    let [left, bottom, right, top] = pm
+        .densified_bbox_in_crs(&grid.crs)
+        .ok_or_else(|| TilerError::BadRequest("cannot project statistics geometry".into()))?;
+    let a = grid.affine;
+    let (x0, x1, w) = cell_span(left, right, a.c, a.a.abs());
+    let (y0, y1, h) = cell_span(bottom, top, a.f, a.e.abs());
+    let (w, h) = crate::plan::dims::max_size_dims(w, h, cap);
+    Ok(GeoBox::from_bbox([x0, y0, x1, y1], grid.crs, w, h)?)
 }
 
 /// Compute zonal statistics for a single [`PolygonMask`] against any [`DatasetReader`] by reading
@@ -57,24 +107,34 @@ pub async fn compute_dataset_polygon_stats_with_mode<R: DatasetReader>(
     stats_opts: &StatsOptions,
     exact: bool,
 ) -> Result<serde_json::Value, TilerError> {
-    let dim = max_size.clamp(16, 4096);
-    let dx = (bbox_wgs84[2] - bbox_wgs84[0]).abs().max(1e-9);
-    let dy = (bbox_wgs84[3] - bbox_wgs84[1]).abs().max(1e-9);
-    let (w, h) = if crate::MaxSize::from_raw(max_size) == crate::MaxSize::Native {
-        reader
+    let cap = crate::MaxSize::from_raw(max_size).capped(4096);
+    let geobox = if stats_opts.width.is_some() || stats_opts.height.is_some() {
+        let (w, h) = reader
             .native_stats_dims(
                 bbox_wgs84,
                 stats_opts.width,
                 stats_opts.height,
                 &read_opts.ortho,
             )
-            .await?
-    } else if dx >= dy {
-        (dim, ((dim as f64 * (dy / dx)).round() as u32).clamp(1, dim))
+            .await?;
+        GeoBox::from_bbox(bbox_wgs84, CrsModel::WGS84, w, h)?
+    } else if let Some(grid) = reader
+        .stats_reference_grid(bbox_wgs84, &read_opts.ortho)
+        .await?
+    {
+        polygon_grid(grid, pm, cap)?
     } else {
-        (((dim as f64 * (dx / dy)).round() as u32).clamp(1, dim), dim)
+        let (w, h) = if max_size == 0 {
+            let (w, h) = reader
+                .native_stats_dims(bbox_wgs84, None, None, &read_opts.ortho)
+                .await?;
+            crate::plan::dims::max_size_dims(w, h, cap)
+        } else {
+            crate::plan::dims::aspect_preserving_dims(bbox_wgs84, cap)
+        };
+        GeoBox::from_bbox(bbox_wgs84, CrsModel::WGS84, w, h)?
     };
-    let geobox = GeoBox::from_bbox(bbox_wgs84, CrsModel::WGS84, w, h)?;
+    let (w, h) = (geobox.width, geobox.height);
     // Let `reader.read` admit its own I/O & decode buffers without holding a nested reservation
     // for downstream conversion/coverage buffers that do not exist yet (#1904).
     let buf = reader.read(&geobox, read_opts).await?;
@@ -142,9 +202,9 @@ pub async fn compute_dataset_polygon_stats_with_mode<R: DatasetReader>(
         let (w_us, h_us) = (w as usize, h as usize);
         let mut center_inside = vec![false; w_us * h_us];
         for r in 0..h_us {
-            let lat = bbox_wgs84[3] - (r as f64 + 0.5) * dy / (h as f64);
             for c in 0..w_us {
-                let lon = bbox_wgs84[0] + (c as f64 + 0.5) * dx / (w as f64);
+                let (x, y) = geobox.affine.forward(c as f64 + 0.5, r as f64 + 0.5);
+                let (lon, lat) = crate::ortho::dst_xy_to_lonlat_deg(&geobox.crs, x, y);
                 if pm.contains(lon, lat) {
                     center_inside[r * w_us + c] = true;
                 }
@@ -177,12 +237,16 @@ pub async fn compute_dataset_polygon_stats_with_mode<R: DatasetReader>(
         .enumerate()
         .map(|(i, p)| (keys[i].as_str(), names[i].as_str(), p.as_slice()))
         .collect();
-    Ok(compute_exact_grid_polygon_stats(
+    Ok(compute_exact_grid_polygon_stats_in_crs(
         &band_slices,
-        bbox_wgs84,
+        geobox.bounds(),
+        &geobox.crs,
         w as usize,
         h as usize,
         pm,
         stats_opts,
     )?)
 }
+
+#[cfg(test)]
+mod tests;
