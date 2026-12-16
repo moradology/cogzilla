@@ -1980,3 +1980,66 @@ async fn geostationary_spatial_ref_wkt_never_leaks_epsg_zero_and_honors_rad_unit
         "expected error for conflicting sweep_angle_axis and fixed_angle_axis, got: {err_conflicting_axes:?}"
     );
 }
+
+#[tokio::test]
+async fn cf_cea_scale_factor() {
+    let mut attrs = serde_json::json!({
+        "grid_mapping_name": "lambert_cylindrical_equal_area",
+        "longitude_of_central_meridian": 0.0,
+        "scale_factor_at_projection_origin": 0.8,
+        "semi_major_axis": 6378137.0,
+        "inverse_flattening": 298.257223563
+    });
+    // PROJ +proj=cea +k_0=0.8 on WGS84 (lat_ts = 36.9623047652689 degrees).
+    for (inv_f, scale, expected_x) in [
+        (298.257223563, 0.8, 300000.0),
+        (298.257223563, 1.0, 375000.0),
+        (0.0, 0.8, 300000.0),
+    ] {
+        attrs["inverse_flattening"] = inv_f.into();
+        attrs["scale_factor_at_projection_origin"] = scale.into();
+        let crs = resolve_cf_grid_mapping(attrs.clone()).await.unwrap();
+        let (x, y) = crs.model.from_lonlat_deg(3.3686823154482064, 0.0);
+        assert!(
+            (x - expected_x).abs() < 1e-6 && y.abs() < 1e-6,
+            "{attrs}: {x}, {y}"
+        );
+    }
+    for scale in [-0.1, 0.0, 1.01] {
+        attrs["scale_factor_at_projection_origin"] = scale.into();
+        assert!(matches!(
+            resolve_cf_grid_mapping(attrs.clone()).await,
+            Err(ZarrError::UnsupportedCrs { .. })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn cf_oblique_mercator_rectified_grid_angle() {
+    let mut attrs = serde_json::json!({
+        "grid_mapping_name": "oblique_mercator",
+        "latitude_of_projection_origin": 35.0,
+        "longitude_of_projection_origin": -95.0,
+        "azimuth_of_central_line": 30.0,
+        "scale_factor_at_projection_origin": 1.0,
+        "semi_major_axis": 6378137.0,
+        "inverse_flattening": 298.257223563
+    });
+    // pyproj CRS.from_cf defaults to gamma=90. Compare explicit PROJ +gamma=30.
+    for (angle, expected_x, expected_y) in [
+        (None, 100000.0, 100000.0),
+        (Some(30.0), -36602.5403784434, 136602.54037844355),
+    ] {
+        if let Some(angle) = angle {
+            attrs["rectified_grid_angle"] = angle.into();
+        }
+        let crs = resolve_cf_grid_mapping(attrs.clone()).await.unwrap();
+        let (x, y) = crs
+            .model
+            .from_lonlat_deg(-95.40716005298955, 36.23044367598445);
+        assert!(
+            (x - expected_x).abs() < 1e-6 && (y - expected_y).abs() < 1e-6,
+            "{attrs}: {x}, {y}"
+        );
+    }
+}
