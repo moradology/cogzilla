@@ -72,7 +72,15 @@ pub fn apply_batch_expression(
     let descs = crate::shims::point_describe(&prog, &matrix.band_descriptions);
     let names: Vec<String> = (1..=out_len).map(|i| format!("b{i}")).collect();
     let mut rows = Vec::with_capacity(matrix.rows.len());
+    let inputs = crate::shims::shared_point_inputs(&prog);
     for row in &matrix.rows {
+        if inputs
+            .iter()
+            .any(|&i| row.get(i).is_none_or(|v| !v.is_finite()))
+        {
+            rows.push(vec![f64::NAN; out_len]);
+            continue;
+        }
         let mut out_row = Vec::with_capacity(out_len);
         for part in 0..out_len {
             out_row.push(crate::shims::point_eval(&prog, part, row));

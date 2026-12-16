@@ -55,51 +55,36 @@ pub(super) fn compute_expression_statistics_cpu(
     let count = ifd.samples_per_pixel as usize;
     let tw = ifd.tile_width as usize;
 
-    let has_where: Vec<bool> = exprs
-        .iter()
-        .map(|(_, prog)| prog.contains_where())
-        .collect();
-    let has_const_expr = exprs.iter().any(|(_, prog)| prog.used_bands.is_empty());
-    let needs_empty_tiles = has_const_expr || has_where.iter().any(|&w| w);
-
+    // Read each referenced band once. Missing inputs invalidate the whole
+    // list, while nonfinite arithmetic results only exclude their own output.
+    let used = crate::zonal_native::needed_expr_bands(exprs);
+    let allow_nan = exprs.len() == 1 && exprs[0].1.contains_where();
+    let needs_empty_tiles = used.is_empty() || allow_nan;
+    let mut values = vec![f32::NAN; usize::from(used.iter().copied().max().unwrap_or(0))];
     let mut eval_px = |bands: &[Option<&cogzilla_codec::BandData>], idx: usize| {
-        let mut slot_vals = [0.0f32; 16];
-        for (ei, (_, prog)) in exprs.iter().enumerate() {
-            let allow_nan = has_where[ei];
-            let mut valid = true;
-            for (si, &b1) in prog.used_bands.iter().enumerate() {
-                let bi = (b1.saturating_sub(1)) as usize;
-                let Some(Some(bd)) = bands.get(bi) else {
-                    if allow_nan {
-                        slot_vals[si] = f32::NAN;
-                        continue;
-                    }
-                    valid = false;
-                    break;
-                };
-                let raw = bd.get_f64(idx);
-                if !raw.is_finite() || nodata_override == Some(raw) {
-                    if allow_nan {
-                        slot_vals[si] = f32::NAN;
-                        continue;
-                    }
-                    valid = false;
-                    break;
-                }
-                let v = if unscale {
-                    let sc = cog.index.band_scale_f64(bi);
-                    let off = cog.index.band_offset_f64(bi);
-                    raw * sc + off
-                } else {
-                    raw
-                };
-                slot_vals[si] = v as f32;
+        for &b in &used {
+            let bi = usize::from(b - 1);
+            let raw = bands
+                .get(bi)
+                .copied()
+                .flatten()
+                .map_or(f64::NAN, |bd| bd.get_f64(idx));
+            let value = if !raw.is_finite() || nodata_override == Some(raw) {
+                f32::NAN
+            } else if unscale {
+                (raw * cog.index.band_scale_f64(bi) + cog.index.band_offset_f64(bi)) as f32
+            } else {
+                raw as f32
+            };
+            if !allow_nan && !value.is_finite() {
+                return;
             }
-            if valid {
-                let r = prog.eval(&slot_vals[..prog.used_bands.len()]);
-                if r.is_finite() {
-                    accs[ei].push(r);
-                }
+            values[bi] = value;
+        }
+        for (acc, (_, prog)) in accs.iter_mut().zip(exprs) {
+            let result = prog.eval_by_band(&values);
+            if result.is_finite() {
+                acc.push(result);
             }
         }
     };

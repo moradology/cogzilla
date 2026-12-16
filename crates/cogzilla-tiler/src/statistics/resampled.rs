@@ -176,6 +176,12 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
         };
         let mut out = serde_json::Map::new();
         if let Some(exprs) = &opts.expressions {
+            // read_bands is the deduplicated union of expression inputs.
+            let valid = (exprs.len() > 1).then(|| {
+                (0..n_px)
+                    .map(|p| planes.iter().all(|band| band[p].is_finite()))
+                    .collect::<Vec<_>>()
+            });
             let slot = |b: u16| read_bands.iter().position(|&r| r == b);
             for (i, (expr_str, prog)) in exprs.iter().enumerate() {
                 probe.check()?;
@@ -185,6 +191,9 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
                 let allow_nan = prog.contains_where();
                 let values: Vec<f32> = (0..n_px)
                     .map(|p| {
+                        if valid.as_ref().is_some_and(|mask| !mask[p]) {
+                            return f32::NAN;
+                        }
                         for &b in &prog.used_bands {
                             px[(b - 1) as usize] = slot(b).map_or(f32::NAN, |s| planes[s][p]);
                         }

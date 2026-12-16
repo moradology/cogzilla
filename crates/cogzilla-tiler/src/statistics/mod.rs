@@ -34,6 +34,50 @@ use self::cpu::{CpuStatsParams, compute_statistics_checked};
 use self::resampled::{ResampledStatsParams, compute_resampled_statistics};
 use self::tiles::StatsTiles;
 
+/// Render the input union once on the same grid as the expression outputs.
+/// Testing outputs instead would mask siblings on e.g. division by zero.
+pub(crate) async fn expression_grid_mask<
+    F: std::future::Future<Output = Result<Bytes, TilerError>>,
+>(
+    exprs: &[(String, crate::ExprProgram)],
+    pixels: usize,
+    render: impl FnOnce(RenderStyle) -> F,
+) -> Result<Option<Vec<bool>>, TilerError> {
+    if exprs.len() < 2 {
+        return Ok(None);
+    }
+    let bands_1based = crate::zonal_native::needed_expr_bands(exprs);
+    let count = bands_1based.len();
+    if count == 0 || pixels == 0 {
+        return Ok(None);
+    }
+    let raw = match render(RenderStyle::MultiBand { bands_1based }).await {
+        Ok(raw) => raw,
+        Err(TilerError::NotFound(_)) => return Ok(Some(vec![false; pixels])),
+        Err(e) => return Err(e),
+    };
+    if raw.len() / 4 / pixels < count {
+        return Err(TilerError::Internal("short expression input grid".into()));
+    }
+    let mut valid = vec![true; pixels];
+    for plane in raw.chunks_exact(pixels * 4).take(count) {
+        for (ok, sample) in valid.iter_mut().zip(plane.as_chunks::<4>().0) {
+            *ok &= f32::from_le_bytes(*sample).is_finite();
+        }
+    }
+    Ok(Some(valid))
+}
+
+pub(crate) fn mask_grid_values(values: &mut [f32], valid: Option<&[bool]>) {
+    if let Some(valid) = valid {
+        for (v, &ok) in values.iter_mut().zip(valid) {
+            if !ok {
+                *v = f32::NAN;
+            }
+        }
+    }
+}
+
 /// Use original geometry coordinates when available. A WGS84 envelope
 /// can be larger than the transformed polygon, especially between UTM zones.
 pub fn polygon_grid_bbox(
@@ -353,6 +397,29 @@ async fn compute_on_grid<S: CogBlockStore>(
         };
 
         let n_px = (out_w as usize) * (out_h as usize);
+        let render_expr = async |style: &RenderStyle| {
+            render_bbox_with_request(
+                engine,
+                cogs,
+                &BboxRenderRequest::new(eff_bbox, out_w, out_h, style, OutputFormat::RawF32)
+                    .dst_crs(dst)
+                    .poly_mask((coverage != crate::CoverageModel::ExactAreaFraction).then_some(pm))
+                    .resample(opts.resample)
+                    .nodata(nodata_override)
+                    .return_mask(true)
+                    .unscale(unscale)
+                    .ortho(ortho),
+            )
+            .await
+        };
+        let valid = if let Some(exprs) = opts.expressions.as_ref().filter(|e| e.len() > 1) {
+            expression_grid_mask(&crate::ExprProgram::wrap_all(exprs), n_px, async |style| {
+                render_expr(&style).await
+            })
+            .await?
+        } else {
+            None
+        };
         // When we fell back from native exact stats because explicit `max_size > 0` required
         // downsampling, run exact analytical coverage on the `max_size`-capped output grid so
         // `area`, `length`, `category_areas`, and FeatureCollection schemas stay 100% consistent.
@@ -390,37 +457,13 @@ async fn compute_on_grid<S: CogBlockStore>(
                         rescale: (0.0, 1.0),
                         colormap: ColormapName::Grayscale,
                     };
-                    let raw = match render_bbox_with_request(
-                        engine,
-                        cogs,
-                        &BboxRenderRequest::new(
-                            eff_bbox,
-                            out_w,
-                            out_h,
-                            &bands,
-                            OutputFormat::RawF32,
-                        )
-                        .dst_crs(dst)
-                        .resample(opts.resample)
-                        .nodata(nodata_override)
-                        .return_mask(true)
-                        .unscale(unscale)
-                        .ortho(ortho),
-                    )
-                    .await
-                    {
+                    let raw = match render_expr(&bands).await {
                         Ok(b) => b,
                         Err(TilerError::NotFound(_)) => Bytes::new(),
                         Err(e) => return Err(e),
                     };
-                    let mut pixels: Vec<f32> = raw
-                        .chunks_exact(4)
-                        .take(n_px)
-                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                        .collect();
-                    if pixels.len() < n_px {
-                        pixels.resize(n_px, f32::NAN);
-                    }
+                    let mut pixels = crate::bbox::mixed_grid::le_bytes_to_f32_vec(&raw, n_px);
+                    mask_grid_values(&mut pixels, valid.as_deref());
                     rendered.push((format!("b{}", i + 1), desc.clone(), pixels));
                 }
                 StatsOptions {
@@ -535,31 +578,42 @@ async fn compute_on_grid<S: CogBlockStore>(
                     ))),
                     ..opts.clone()
                 };
-                let stat = match render_bbox_stats_in_crs(
-                    engine,
-                    cogs,
-                    &BboxStatsRequest {
-                        bbox: eff_bbox,
-                        width: out_w,
-                        height: out_h,
-                        poly_mask: Some(pm),
-                        style: &bands,
-                        resample: opts.resample,
-                        nodata_override,
-                        unscale,
-                        description: desc,
-                        stats_opts: &expr_opts,
-                        ortho,
-                    },
-                    dst,
-                )
-                .await
-                {
-                    Ok(v) => v,
-                    Err(TilerError::NotFound(_)) => {
-                        compute_f32_band_stats_with_context(engine, &[], desc, &expr_opts)
+                let stat = if valid.is_some() {
+                    let raw = match render_expr(&bands).await {
+                        Ok(b) => b,
+                        Err(TilerError::NotFound(_)) => Bytes::new(),
+                        Err(e) => return Err(e),
+                    };
+                    let mut pixels = crate::bbox::mixed_grid::le_bytes_to_f32_vec(&raw, n_px);
+                    mask_grid_values(&mut pixels, valid.as_deref());
+                    compute_f32_band_stats_with_context(engine, &pixels, desc, &expr_opts)
+                } else {
+                    match render_bbox_stats_in_crs(
+                        engine,
+                        cogs,
+                        &BboxStatsRequest {
+                            bbox: eff_bbox,
+                            width: out_w,
+                            height: out_h,
+                            poly_mask: Some(pm),
+                            style: &bands,
+                            resample: opts.resample,
+                            nodata_override,
+                            unscale,
+                            description: desc,
+                            stats_opts: &expr_opts,
+                            ortho,
+                        },
+                        dst,
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(TilerError::NotFound(_)) => {
+                            compute_f32_band_stats_with_context(engine, &[], desc, &expr_opts)
+                        }
+                        Err(e) => return Err(e),
                     }
-                    Err(e) => return Err(e),
                 };
                 out.insert(format!("b{}", i + 1), patch_valid_percent(stat));
             }
@@ -681,6 +735,32 @@ async fn compute_on_grid<S: CogBlockStore>(
             .to_unwrapped_bounds()
             .to_array();
         let mut out = serde_json::Map::new();
+        let render = async |style: &RenderStyle| {
+            render_bbox_with_request(
+                engine,
+                cogs,
+                &BboxRenderRequest::new(
+                    bbox,
+                    out_w as u32,
+                    out_h as u32,
+                    style,
+                    OutputFormat::RawF32,
+                )
+                .native_preview()
+                .resample(opts.resample)
+                .nodata(nodata_override)
+                .return_mask(true)
+                .unscale(unscale)
+                .ortho(ortho),
+            )
+            .await
+        };
+        let valid = expression_grid_mask(
+            &crate::ExprProgram::wrap_all(exprs),
+            out_w * out_h,
+            async |style| render(&style).await,
+        )
+        .await?;
         for (i, (desc, prog)) in exprs.iter().enumerate() {
             let style = RenderStyle::ExprVm {
                 prog: crate::ExprProgram::from(prog.clone()),
@@ -694,24 +774,33 @@ async fn compute_on_grid<S: CogBlockStore>(
                 ))),
                 ..opts.clone()
             };
-            let stat = crate::bbox::render_native_preview_stats_style(
-                engine,
-                cogs,
-                &BboxStatsRequest {
-                    bbox,
-                    width: out_w as u32,
-                    height: out_h as u32,
-                    poly_mask: None,
-                    style: &style,
-                    resample: opts.resample,
-                    nodata_override,
-                    unscale,
-                    description: desc,
-                    stats_opts: &expr_opts,
-                    ortho,
-                },
-            )
-            .await?;
+            let stat = if valid.is_some() {
+                let mut pixels = crate::bbox::mixed_grid::le_bytes_to_f32_vec(
+                    &render(&style).await?,
+                    out_w * out_h,
+                );
+                mask_grid_values(&mut pixels, valid.as_deref());
+                compute_f32_band_stats_with_context(engine, &pixels, desc, &expr_opts)
+            } else {
+                crate::bbox::render_native_preview_stats_style(
+                    engine,
+                    cogs,
+                    &BboxStatsRequest {
+                        bbox,
+                        width: out_w as u32,
+                        height: out_h as u32,
+                        poly_mask: None,
+                        style: &style,
+                        resample: opts.resample,
+                        nodata_override,
+                        unscale,
+                        description: desc,
+                        stats_opts: &expr_opts,
+                        ortho,
+                    },
+                )
+                .await?
+            };
             out.insert(format!("b{}", i + 1), stat);
         }
         return Ok(serde_json::Value::Object(out));

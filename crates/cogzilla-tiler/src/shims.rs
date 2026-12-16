@@ -17,6 +17,26 @@ pub use cogzilla_kernel::expr_vm::Op as ExprOp;
 #[cfg(feature = "expr-vm")]
 pub(crate) use cogzilla_kernel::point_expr::NumexprProgram as PointProgram;
 
+/// Numexpr exposes output source but no used-band list. Collect zero-based
+/// input slots once per parsed list, leaving single-output NaN handling intact.
+#[cfg(feature = "expr-vm")]
+pub(crate) fn shared_point_inputs(prog: &PointProgram) -> Vec<usize> {
+    let mut slots = Vec::new();
+    if prog.len() > 1 {
+        for output in prog.outputs() {
+            crate::algorithm_math::substitute_band_tokens(output.source(), |b| {
+                if let Some(i) = b.checked_sub(1) {
+                    slots.push(i);
+                }
+                None
+            });
+        }
+        slots.sort_unstable();
+        slots.dedup();
+    }
+    slots
+}
+
 /// Evaluate output `part` of a point expression; `NaN` when `part` is out of range.
 #[cfg(feature = "expr-vm")]
 #[inline]
@@ -164,6 +184,11 @@ impl PointProgram {
     pub(crate) fn outputs(&self) -> std::iter::Empty<()> {
         std::iter::empty()
     }
+}
+
+#[cfg(not(feature = "expr-vm"))]
+pub(crate) fn shared_point_inputs(_prog: &PointProgram) -> Vec<usize> {
+    Vec::new()
 }
 
 #[cfg(not(feature = "expr-vm"))]

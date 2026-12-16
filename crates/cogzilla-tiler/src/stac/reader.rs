@@ -280,6 +280,7 @@ fn eval_point_expression(
     expr_str: &str,
     slot_vals: &[Option<f64>],
 ) -> Result<(Vec<Option<f64>>, Vec<String>), TilerError> {
+    let mut inputs_valid = true;
     let mut expr_vals = Vec::new();
     let mut expr_names = Vec::new();
     for (ei, part) in expression_parts(expr_str).enumerate() {
@@ -290,18 +291,25 @@ fn eval_point_expression(
         for &b1 in &prog.used_bands {
             match slot_vals.get((b1 - 1) as usize).copied().flatten() {
                 Some(v) if v.is_finite() => b_vals.push(v),
-                _ if allow_nan => b_vals.push(f64::NAN),
+                _ if allow_nan => {
+                    inputs_valid = false;
+                    b_vals.push(f64::NAN);
+                }
                 _ => {
                     all_valid = false;
                     break;
                 }
             }
         }
+        inputs_valid &= all_valid;
         let out_v = all_valid
             .then(|| prog.eval_f64(&b_vals))
             .filter(|r| r.is_finite());
         expr_vals.push(out_v);
         expr_names.push(format!("b{}", ei + 1));
+    }
+    if expr_vals.len() > 1 && !inputs_valid {
+        expr_vals.fill(None);
     }
     Ok((expr_vals, expr_names))
 }

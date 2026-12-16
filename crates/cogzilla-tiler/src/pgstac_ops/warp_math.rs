@@ -147,6 +147,7 @@ impl AssetBands {
                 .collect(),
             AssetBands::Math(program) => {
                 let len = bands.first().map_or(0, Vec::len);
+                let inputs = crate::shims::shared_point_inputs(program);
                 let outputs: Vec<_> = program.outputs().collect();
                 let mut out = vec![Vec::with_capacity(len); outputs.len()];
                 let mut pixel = vec![0f64; bands.len()];
@@ -157,6 +158,7 @@ impl AssetBands {
                         *value = v;
                         any |= !v.is_nan();
                     }
+                    any &= inputs.iter().all(|&j| pixel[j].is_finite());
                     for (output, plane) in outputs.iter().zip(out.iter_mut()) {
                         let v = if any { output.eval(&pixel) } else { f64::NAN };
                         plane.push(if v.is_finite() { v } else { f64::NAN });
@@ -181,6 +183,13 @@ impl AssetBands {
     pub fn pixel(&self, bands: &[f64], out: &mut Vec<f64>) {
         match self {
             AssetBands::Pick(picked) => out.extend(picked.iter().map(|&i| bands[i])),
+            AssetBands::Math(program)
+                if crate::shims::shared_point_inputs(program)
+                    .iter()
+                    .any(|&i| !bands[i].is_finite()) =>
+            {
+                out.resize(out.len() + program.len(), f64::NAN)
+            }
             AssetBands::Math(program) => out.extend(program.outputs().map(|output| {
                 let v = output.eval(bands);
                 if v.is_finite() { v } else { f64::NAN }

@@ -925,3 +925,91 @@ async fn strict_vs_preview_bounds_union_error_and_partial_success() {
     });
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn semicolon_cog_stac_statistics_and_points_share_input_mask() {
+    let store = MemoryByteStore::new();
+    let uri = "mem://semicolon.tif";
+    let bbox = [0., 0., 2., 2.];
+    store.insert(
+        uri,
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(2, 2)
+            .bounds(bbox)
+            .epsg(4326)
+            .nodata(Some(0.))
+            .build_typed_f64(
+                cogzilla_raster::SampleType::Uint16,
+                2,
+                &[0., 0., 4., 6., 10., 20., 30., 40.],
+            ),
+    );
+    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+    let cog = ctx.open_cog(uri).await.unwrap();
+    let compiled: Vec<_> = ["b1", "b2"]
+        .into_iter()
+        .map(|s| (s.to_string(), ExprProgram::compile(s).unwrap()))
+        .collect();
+    let opts = StatsOptions {
+        expressions: Some(ExprProgram::unwrap_all(compiled.clone())),
+        ..Default::default()
+    };
+    let stats =
+        crate::statistics::compute_statistics_with_options(&ctx, &cog, 0, None, false, None, &opts)
+            .await
+            .unwrap();
+    let check = |s: Value| {
+        for (key, mean) in [("b1", 5.), ("b2", 35.)] {
+            assert_eq!(s[key]["count"].as_f64(), Some(2.), "{s}");
+            assert_eq!(s[key]["mean"].as_f64(), Some(mean));
+        }
+    };
+    check(stats);
+    for native in [true, false] {
+        let asset = NativeStacAsset::Cog(cog.clone());
+        let assets = if native {
+            vec![asset]
+        } else {
+            vec![asset.clone(), asset]
+        };
+        check(
+            eval_compiled_expr_stats_native(
+                &ctx,
+                &assets,
+                (!native).then_some(&[1, 2][..]),
+                compiled.clone(),
+                bbox,
+                &CrsModel::WGS84,
+                native,
+                2,
+                2,
+                ResampleMode::Nearest,
+                None,
+                false,
+                &StatsOptions::default(),
+                |_| {},
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    for (lat, expected) in [(1.5, json!([null, null])), (0.5, json!([4.0, 30.0]))] {
+        let mut pt =
+            query_cog_point_json(&ctx, &cog, 0.5, lat, false, None, &OrthoOptions::default())
+                .await
+                .unwrap();
+        let stac = crate::stac::server_helpers::assemble_multi_epoch_stac_point(
+            &[None],
+            &[2],
+            vec![Some(pt.clone())],
+            &["b1".into(), "b2".into()],
+            Some("b1;b2"),
+            false,
+            &[],
+            (0.5, lat),
+        )
+        .unwrap();
+        crate::stac::server_helpers::apply_point_filters(&mut pt, Some("b1;b2"), &[]).unwrap();
+        assert_eq!(pt["values"], expected);
+        assert_eq!(stac["values"], expected);
+    }
+}

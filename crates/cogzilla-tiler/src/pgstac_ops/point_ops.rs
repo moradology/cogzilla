@@ -19,10 +19,20 @@ pub fn point_expression(
     values: &[Value],
     descriptions: &[String],
 ) -> Result<PointExpressionResult, TilerError> {
-    let numbers: Vec<Option<f64>> = values.iter().map(Value::as_f64).collect();
-    let (results, described) =
-        cogzilla_kernel::point_expr::apply(expression, &numbers, descriptions)
-            .map_err(|e| TilerError::BadRequest(e.to_string()))?;
+    let program = cogzilla_kernel::point_expr::NumexprProgram::parse(expression, values.len())
+        .map_err(|e| TilerError::BadRequest(e.to_string()))?;
+    let described = crate::shims::point_describe(&program, descriptions);
+    let numbers: Vec<_> = values
+        .iter()
+        .map(|v| v.as_f64().unwrap_or(f64::NAN))
+        .collect();
+    let valid = crate::shims::shared_point_inputs(&program)
+        .iter()
+        .all(|&i| numbers[i].is_finite());
+    let results: Vec<_> = program
+        .outputs()
+        .map(|o| valid.then(|| o.eval(&numbers)).filter(|v| v.is_finite()))
+        .collect();
     let names = (1..=results.len()).map(|i| format!("b{i}")).collect();
     let values = results
         .into_iter()

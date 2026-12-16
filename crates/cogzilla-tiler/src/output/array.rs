@@ -121,11 +121,9 @@ pub fn rescale_expression_geotiff(
         .map(|&(lo, hi)| cogzilla_raster::RescaleSpec::new(lo, hi))
         .collect();
     let first = *ramps.first()?;
-    cogzilla_tiff::geotiff::retype_f32_geotiff_by_band(
+    cogzilla_tiff::geotiff::rescale_f32_expression_geotiff(
         data,
-        SampleType::Uint8,
         return_mask,
-        None,
         |band, value| {
             let ramp = ramps.get(band).copied().unwrap_or(first);
             f64::from(ramp.apply_u8(value as f32))
@@ -245,7 +243,7 @@ pub fn shown_array_bytes(
         .map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]))
         .collect();
     let (values, there) = floats.split_at(bands * pixels);
-    let values: Vec<f32> = if mask {
+    let mut values: Vec<f32> = if mask {
         values
             .iter()
             .enumerate()
@@ -261,6 +259,9 @@ pub fn shown_array_bytes(
     } else {
         values.to_vec()
     };
+    if !mask && spec.has_expr && spec.has_rescale {
+        crate::bbox::mask_expression_outputs(&mut values, pixels);
+    }
     let r0 = spec.rescale_ranges.first().copied();
     let request = if bands == 1 && !spec.has_expr {
         RenderStyle::SingleBand {

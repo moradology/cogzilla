@@ -502,3 +502,88 @@ async fn apply_mosaic_array_asked_short_circuits_on_count_stdev_iqr() {
     );
     assert_eq!(mosaic_selection_dtype(Selection::First, false), None);
 }
+
+#[test]
+fn semicolon_rescale_zeros_partial_nodata_npy_with_and_without_mask() {
+    for bands in [vec![2], vec![4, 2], vec![1, 2, 3], vec![1, 2, 3, 4]] {
+        let planes: Vec<_> = bands
+            .iter()
+            .map(|&b| vec![if b == 2 { f32::NAN } else { 800. }, 4000.])
+            .collect();
+        let spec = ShownPaintSpec {
+            return_mask: false,
+            colormap: ColormapName::Grayscale,
+            has_expr: true,
+            has_rescale: true,
+            rescale_ranges: vec![(0., 4000.)],
+            color_formula: None,
+        };
+        let out = shown_array_bytes(&spec, &make_f32_npy(&planes, 1, 2), |_| Some(None)).unwrap();
+        assert_eq!(
+            &out[out.len() - 2 * bands.len()..],
+            [0, 255].repeat(bands.len()),
+            "{bands:?}"
+        );
+        let mut masked = planes;
+        masked.push(vec![0., 255.]);
+        let spec = ShownPaintSpec {
+            return_mask: true,
+            ..spec
+        };
+        let out = shown_array_bytes(&spec, &make_f32_npy(&masked, 1, 2), |_| Some(None)).unwrap();
+        assert_eq!(
+            &out[out.len() - 2 * masked.len()..],
+            [0, 255].repeat(masked.len())
+        );
+    }
+}
+
+#[cfg(feature = "writer")]
+#[test]
+fn semicolon_rescale_without_mask_zeros_partial_nodata_tiff() {
+    for n in [1, 2, 4, 5] {
+        let raw: Vec<_> = (0..n)
+            .flat_map(|b| [if b == 1 || n == 1 { f32::NAN } else { 800. }, 4000.])
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let tif =
+            cogzilla_tiff::geotiff::encode_geotiff_f32(2, 1, &raw, [0., 0., 2., 1.], 4326, false);
+        let out =
+            rescale_expression_geotiff(&tif, &[(0., 4000.)], false, Default::default()).unwrap();
+        let index = cogzilla_tiff::parse_cog(&out).unwrap();
+        let ifd = index.full_res();
+        assert_eq!(ifd.samples_per_pixel as usize, n);
+        let start = ifd.tile_offsets[0] as usize;
+        assert_eq!(&out[start..start + n], vec![0; n]);
+        assert_eq!(&out[start + n..start + 2 * n], vec![255; n]);
+    }
+}
+
+#[cfg(feature = "writer")]
+#[test]
+fn semicolon_rescale_preserves_explicit_tiff_mask() {
+    let raw: Vec<_> = [f32::NAN, 800., f32::NAN, 4000.]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let tif = cogzilla_tiff::geotiff::encode_geotiff_f32(2, 1, &raw, [0., 0., 2., 1.], 4326, true);
+    let out = rescale_expression_geotiff(&tif, &[(0., 4000.)], true, Default::default()).unwrap();
+    let ramp = cogzilla_raster::RescaleSpec::new(0., 4000.);
+    let prior = cogzilla_tiff::geotiff::retype_f32_geotiff_by_band(
+        &tif,
+        SampleType::Uint8,
+        true,
+        None,
+        |_, v| f64::from(ramp.apply_u8(v as f32)),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(out, prior);
+    assert!(
+        cogzilla_tiff::parse_cog(&out)
+            .unwrap()
+            .full_res()
+            .mask_ifd
+            .is_some()
+    );
+}

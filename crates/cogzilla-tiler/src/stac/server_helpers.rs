@@ -265,6 +265,7 @@ pub fn names_in_expression(expr: &str, names: &[String]) -> bool {
 fn eval_point_expr_prog(
     prog: &ExprProgram,
     vs: &[Value],
+    inputs_valid: &mut bool,
     out_of_range_msg: impl FnOnce(u16) -> String,
 ) -> Result<Value, TilerError> {
     if prog.halo_pixels() > 0 {
@@ -280,6 +281,7 @@ fn eval_point_expr_prog(
         }
         slot_vals.push(vs[(b - 1) as usize].as_f64().map_or(f32::NAN, |v| v as f32));
     }
+    *inputs_valid &= slot_vals.iter().all(|v| v.is_finite());
     let r = prog.eval(&slot_vals);
     Ok(if r.is_finite() { json!(r) } else { Value::Null })
 }
@@ -318,12 +320,19 @@ pub fn apply_point_filters(
         let n_bands = vals.len();
         let mut out_vals = Vec::with_capacity(parts.len());
         let mut out_names = Vec::with_capacity(parts.len());
+        let mut inputs_valid = true;
         for expr in parts {
             let prog = compile_expr_or_preset(expr, ExprProgram::MAX_OPS, &[])?;
-            out_vals.push(eval_point_expr_prog(&prog, &vals, |b| {
-                format!("expression references b{b} but point query only has {n_bands} bands")
-            })?);
+            out_vals.push(eval_point_expr_prog(
+                &prog,
+                &vals,
+                &mut inputs_valid,
+                |b| format!("expression references b{b} but point query only has {n_bands} bands"),
+            )?);
             out_names.push(json!(expr));
+        }
+        if out_vals.len() > 1 && !inputs_valid {
+            out_vals.fill(Value::Null);
         }
         let band_names: Vec<Value> = (1..=out_vals.len())
             .map(|i| json!(format!("b{i}")))
@@ -540,9 +549,11 @@ pub fn assemble_single_epoch_stac_point(
             if !mode.is_single_asset()
                 && let Some(expr_str) = own.as_deref()
             {
+                let start = all_vals.len();
+                let mut inputs_valid = true;
                 for expr in expression_parts(expr_str) {
                     let prog = ExprProgram::compile(expr).map_err(TilerError::BadRequest)?;
-                    let val = eval_point_expr_prog(&prog, vs, |b| {
+                    let val = eval_point_expr_prog(&prog, vs, &mut inputs_valid, |b| {
                         format!(
                             "expression references b{b} out of range for asset '{name}' (dataset has {} bands)",
                             vs.len()
@@ -551,6 +562,9 @@ pub fn assemble_single_epoch_stac_point(
                     all_vals.push(val);
                     all_names.push(format!("{name}_{expr}"));
                     on_stack.push(0);
+                }
+                if all_vals.len() - start > 1 && !inputs_valid {
+                    all_vals[start..].fill(Value::Null);
                 }
             } else if !mode.is_single_asset()
                 && let Some(sel) = sel.as_deref()
