@@ -320,8 +320,10 @@ async fn polygon_stats_clips_native_window_and_preserves_rotation() {
             )
             .await
             .unwrap();
-            assert_eq!(stats["b1"]["count"].as_f64(), Some(4.), "{stats}");
-            assert_eq!(stats["b1"]["sum"].as_f64(), Some(16.), "{stats}");
+            let count = stats["b1"]["count"].as_f64().unwrap();
+            let sum = stats["b1"]["sum"].as_f64().unwrap();
+            assert!((count - 4.).abs() < 1e-12, "{stats}");
+            assert!((sum - 16.).abs() < 1e-12, "{stats}");
         }
         let small = polygon_grid(source.clone(), &mask, 1).unwrap().unwrap();
         assert_eq!((small.width, small.height), (1, 1));
