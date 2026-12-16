@@ -149,11 +149,20 @@ fn trusted_roots(root_cert: Option<&str>) -> Result<RootCertStore, PgStacError> 
     }
 }
 
+/// Return the workspace's `ring`-backed `rustls` crypto provider.
+// `rustls` 0.23.48 deprecated `ring::default_provider` for lacking post-quantum
+// key exchange; cogzilla intentionally keeps `ring` to avoid `aws-lc-rs` build
+// toolchain requirements.
+#[allow(deprecated)]
+fn ring_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 pub(crate) fn make_connector(
     verify: TlsVerify,
     root_cert: Option<&str>,
 ) -> Result<MakeRustlsConnect, PgStacError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = ring_provider();
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|e| PgStacError::Config(format!("TLS setup failed: {e}")))?;
