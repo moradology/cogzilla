@@ -654,7 +654,7 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
             bbox,
             dst_affine,
             dst_crs,
-            native_preview,
+            native_preview.then_some(resample),
             w,
             h,
             rpc_ctx.as_ref(),

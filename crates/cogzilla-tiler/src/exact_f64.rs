@@ -472,7 +472,9 @@ async fn sample_exact_into<S: CogBlockStore>(
     };
     let mut target_res: Option<(f64, f64)> = None;
     let ifd_idx = if native_preview {
-        cog.index.select_preview_ifd(w, h).0
+        cog.index
+            .select_preview_ifd(w, h, resample == ResampleMode::Nearest)
+            .0
     } else if let Some(ref resolved) = rpc_ctx {
         let (rx, ry) = crate::ortho::target_deg_res_for_bbox(dst_crs, bbox, w, h);
         target_res = Some((rx, ry));

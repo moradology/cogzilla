@@ -72,6 +72,14 @@ async fn statistics_ramp_overviews() {
     });
     std::fs::write(&item, stac.to_string()).unwrap();
     let engine = test_engine();
+    // Rasterio 1.5.2 / GDAL 3.12.2 reads the 4x overview for bilinear.
+    let uri = format!(
+        "/cog/statistics?url={}&width=36&height=2&resampling=bilinear",
+        path.display()
+    );
+    let body = get_ok_json(&engine, &uri).await;
+    assert_eq!(body["b1"]["max"].as_f64(), Some(250.));
+    assert_eq!(body["b1"]["sum"].as_f64(), Some(9072.));
     // 36/32 exceeds the old 1.05 cutoff. 39/32 also exceeds 1.2.
     for (width, max) in [(33, 248), (36, 248), (39, 252)] {
         let dims = format!("width={width}&height=2");
@@ -96,5 +104,34 @@ async fn statistics_ramp_overviews() {
             assert_eq!(band["sum"].as_f64(), Some(f64::from(sum)), "{uri}: {body}");
             assert_eq!(band["max"].as_f64(), Some(f64::from(max)));
         }
+    }
+}
+
+#[tokio::test]
+async fn statistics_max_size_overview_boundary() {
+    let tmp = TempDir::new("max_size_3246");
+    let path = tmp.join("levels.tif");
+    // Each level stores its own decimation factor.
+    let level = |d: u32| {
+        let (w, h) = (1536 / d, 1024 / d);
+        GeoTiffBuilder::new(w, h)
+            .geo_4326_bbox([0., 0., 3., 2.])
+            .pixels_u8(&vec![d as u8; (w * h) as usize])
+    };
+    std::fs::write(
+        &path,
+        level(1)
+            .overview(level(2))
+            .overview(level(4))
+            .overview(level(8))
+            .build(),
+    )
+    .unwrap();
+    let engine = test_engine();
+    // At 233 the short side rounds up to 156, crossing GDAL's cutoff.
+    for (size, expected) in [(231, 8.), (232, 8.), (233, 4.), (235, 4.)] {
+        let uri = format!("/cog/statistics?url={}&max_size={size}", path.display());
+        let body = get_ok_json(&engine, &uri).await;
+        assert_eq!(body["b1"]["max"].as_f64(), Some(expected), "{uri}");
     }
 }

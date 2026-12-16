@@ -612,7 +612,9 @@ async fn compute_on_grid<S: CogBlockStore>(
         }
         return Ok(serde_json::Value::Object(out));
     }
-    let (ifd_idx, ..) = cog.index.select_preview_ifd(out_w, out_h);
+    let (ifd_idx, ..) =
+        cog.index
+            .select_preview_ifd(out_w, out_h, opts.resample == ResampleMode::Nearest);
     let ifd = &cog.index.ifds[ifd_idx];
     let sample_dims = if (ifd.width as usize) == out_w && (ifd.height as usize) == out_h {
         None
