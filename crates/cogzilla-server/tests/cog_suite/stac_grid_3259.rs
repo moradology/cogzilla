@@ -99,6 +99,27 @@ async fn mixed_resolution_preview_bbox_and_feature() {
 }
 
 #[tokio::test]
+async fn mixed_resolution_preview_preserves_first_band_selections() {
+    let dir = TempDir::new("stac_bands_3259");
+    for (name, size, bands) in [("red", 64, [3., 5.]), ("swir", 32, [7., 9.])] {
+        GeoTiffBuilder::new(size, size)
+            .bands(2)
+            .geo_4326(10., 40.64, 0.64 / f64::from(size))
+            .pixels_f32(&bands.repeat((size * size) as usize))
+            .write(&dir.join(format!("{name}.tif")));
+    }
+    let url = write_item(&dir);
+    let engine = test_engine();
+    for (assets, expected) in [("red,swir", 4.), ("swir,red", -4.)] {
+        // b2 is the second asset's first band, not the first asset's second band.
+        let uri = format!(
+            "/stac/preview.npy?url={url}&assets={assets}&asset_bidx=red%7C1&asset_bidx=swir%7C1&expression=b2-b1&max_size=16&return_mask=false"
+        );
+        check_image(get(&engine, &uri).await, 16, 16, &[expected]);
+    }
+}
+
+#[tokio::test]
 async fn same_grid_expression_statistics() {
     let dir = TempDir::new("stac_same_grid_3259");
     let url = item(&dir);
