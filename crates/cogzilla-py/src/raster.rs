@@ -356,6 +356,8 @@ impl PyRasterArray {
     }
 
     /// Encode this raster cube as a Cloud Optimized GeoTIFF (`bytes`) without holding the GIL.
+    /// Nontrivial validity is stored in an internal dataset mask, without an extra band
+    /// or a competing nodata tag.
     #[pyo3(signature = (compression="deflate", predictor=2, tile_size=256, overviews=true))]
     fn to_cog_bytes<'py>(
         &self,
@@ -410,9 +412,17 @@ impl PyRasterArray {
             },
             TilerOutputFormat::GeoTiff(opts),
         );
-        plan.return_mask = !buf.mask().is_all_valid();
+        let nodata = self.nodata();
         let encoded = py
-            .detach(move || encode_raster_buffer(&buf, &plan))
+            .detach(move || {
+                // A valid sample can equal the sentinel after conversion to float32
+                // (e.g. 16_777_217 rounds to 16_777_216), even on an all-valid grid.
+                plan.return_mask = !buf.mask().is_all_valid()
+                    || nodata
+                        .zip(buf.contiguous_f32())
+                        .is_some_and(|(nd, data)| data.contains(&(nd as f32)));
+                encode_raster_buffer(&buf, &plan)
+            })
             .map_err(tiler_err)?;
         Ok(PyBytes::new(py, &encoded.bytes))
     }

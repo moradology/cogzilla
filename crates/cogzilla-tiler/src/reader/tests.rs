@@ -42,6 +42,41 @@ fn geotiff_single_band_plan() -> RenderPlan {
 
 #[cfg(feature = "writer")]
 #[tokio::test]
+async fn geotiff_buffer_mask_combines_source_alpha_and_effective_nodata() {
+    let store = MemoryByteStore::new();
+    let bytes = GeoTiffBuilder::new(3, 1)
+        .nodata(Some(0.0))
+        .extra_samples(&[2])
+        .build_raw(2, GeoTiffSample::U8, GeoTiffLayout::Chunky, |out| {
+            out.extend_from_slice(&[0, 255, 1, 255, 2, 0]);
+        });
+    store.insert("mem://gray-alpha.tif", bytes);
+    let ctx = Arc::new(TilerContext::new(store, 1 << 20));
+    let reader = CogReader::open(ctx, "mem://gray-alpha.tif").await.unwrap();
+    let grid = Target::preview(0).geobox(|| reader.try_info()).unwrap();
+    let plan = geotiff_single_band_plan().with_return_mask(true);
+    for (nodata_override, expected) in [(None, [0, 255, 0]), (Some(1.), [255, 0, 0])] {
+        let opts = ReadOpts {
+            resample: ResampleMode::Nearest,
+            nodata_override,
+            ..Default::default()
+        };
+        let buf = reader.read(&grid, &opts).await.unwrap();
+        assert_eq!(buf.mask().to_alpha_vec(3), expected);
+        let out = encode_raster_buffer(&buf, &plan).unwrap();
+        let index = cogzilla_tiff::parse_cog(&out.bytes).unwrap();
+        assert_eq!(index.nodata_f64, None);
+        assert_eq!(index.full_res().samples_per_pixel, 1);
+        let mask = index.full_res().mask_ifd.as_ref().unwrap();
+        let (start, len) = mask.tile_byte_range(0).unwrap();
+        let bytes = &out.bytes[start as usize..][..len as usize];
+        let decoded = cogzilla_codec::decode_mask_tile_rows(bytes, &mask.layout, 1).unwrap();
+        assert_eq!(decoded, expected);
+    }
+}
+
+#[cfg(feature = "writer")]
+#[tokio::test]
 async fn geotiff_utm_crs_tagging_via_cog_reader_and_encode_raster_buffer() {
     let store = MemoryByteStore::new();
     store.insert("mem://sf.tif", make_sf_wgs84_cog_bytes());

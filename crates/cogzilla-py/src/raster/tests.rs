@@ -181,6 +181,32 @@ fn u8_raster(values: Vec<u8>, mask: RasterMask, nodata: &[Option<f64>]) -> PyRas
     )
 }
 
+#[test]
+fn to_cog_bytes_preserves_dataset_mask_across_bands() {
+    Python::initialize();
+    Python::attach(|py| {
+        // Valid zeros and invalid nonzeros rule out inferring the mask from samples.
+        let arr = u8_raster(
+            [0, 1, 2, 3, 0, 5].repeat(2),
+            RasterMask::AlphaU8(vec![255, 0, 255, 0, 255, 0]),
+            &[Some(0.0), Some(0.0)],
+        );
+        let bytes = arr.to_cog_bytes(py, "none", 1, None, false).unwrap();
+        let raw = bytes.as_bytes();
+        let index = cogzilla_tiff::parse_cog(raw).unwrap();
+        assert_eq!(index.nodata_f64, None);
+        assert_eq!(index.full_res().samples_per_pixel, 2);
+        let mask = index.full_res().mask_ifd.as_ref().unwrap();
+        assert_eq!(mask.bits_per_sample, 1);
+        let (offset, len) = mask.tile_byte_range(0).unwrap();
+        let start = offset as usize;
+        assert_eq!(
+            &raw[start..start + len as usize],
+            &[0b1010_0000, 0b0100_0000]
+        );
+    });
+}
+
 /// Regression test for #2763. Mask-backed rasters with zero-filled invalid pixels and
 /// per-band nodata cannot be built through the Python API, so the Rust-built rasters are
 /// checked against NumPy oracles in the embedded interpreter (needs `numpy` and `xarray`

@@ -368,6 +368,46 @@ fn planar(
 }
 
 #[test]
+fn affine_dataset_mask_replaces_nodata_at_every_resolution() {
+    let spec = GeoTiffSpec {
+        width: 32,
+        height: 2,
+        nodata: Some("0"),
+        ..planar(GeoTiffSample::U8, 1, GeoTiffPhotometric::MinIsBlack, &[])
+    };
+    let options = GeoTiffWriteOptions {
+        tile_size: Some(16),
+        overviews: true,
+        ..Default::default()
+    };
+    let write = |mask| {
+        try_write_geotiff_affine_with_options_and_mask(
+            &spec,
+            [1., 0., 0., 0., -1., 2.],
+            options,
+            Some(mask),
+            |out| out.extend_from_slice(&[0, 100, 100, 100].repeat(16)),
+        )
+    };
+    assert!(matches!(
+        write(vec![255; 63]),
+        Err(cogzilla_codec::CodecError::SizeMismatch {
+            expected: 64,
+            got: 63
+        })
+    ));
+    let mask = [255, 0, 0, 0].repeat(16);
+    let bytes = write(mask.clone()).unwrap();
+    let index = parse_cog(&bytes).unwrap();
+    assert_eq!(index.nodata_f64, None);
+    assert_eq!(index.ifds.len(), 2);
+    for (ifd, expected) in index.ifds.iter().zip([mask, [255, 0].repeat(8)]) {
+        let mask_ifd = ifd.mask_ifd.as_ref().unwrap();
+        assert_eq!(decode_mask_ifd_pixels(&bytes, mask_ifd).unwrap(), expected);
+    }
+}
+
+#[test]
 fn planar_single_band_uint16_is_one_inline_strip() {
     let spec = planar(GeoTiffSample::U16, 1, GeoTiffPhotometric::MinIsBlack, &[]);
     let file = write_and_check(&spec, &pixels(&spec));

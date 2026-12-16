@@ -11,7 +11,7 @@ use cogzilla_raster::SampleType;
 #[cfg(feature = "writer")]
 use cogzilla_tiff::geotiff::{
     GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec,
-    try_write_geotiff_affine_with_options,
+    try_write_geotiff_affine_with_options_and_mask,
 };
 use cogzilla_tms::GeoBox;
 #[cfg(feature = "zonal")]
@@ -858,62 +858,6 @@ fn write_raster_planes_le(out: &mut bytes::BytesMut, planes: &RasterPlanes, coun
     }
 }
 
-#[cfg(feature = "writer")]
-fn write_mask_plane_le(out: &mut bytes::BytesMut, alpha: &[u8], sample: GeoTiffSample) {
-    match sample {
-        GeoTiffSample::U8 => {
-            for &a in alpha {
-                out.extend_from_slice(&[if a != 0 { 255u8 } else { 0u8 }]);
-            }
-        }
-        GeoTiffSample::I8 => {
-            for &a in alpha {
-                out.extend_from_slice(&(if a != 0 { 127i8 } else { 0i8 }).to_le_bytes());
-            }
-        }
-        GeoTiffSample::U16 => {
-            for &a in alpha {
-                out.extend_from_slice(&(if a != 0 { 255u16 } else { 0u16 }).to_le_bytes());
-            }
-        }
-        GeoTiffSample::I16 => {
-            for &a in alpha {
-                out.extend_from_slice(&(if a != 0 { 255i16 } else { 0i16 }).to_le_bytes());
-            }
-        }
-        GeoTiffSample::U32 => {
-            for &a in alpha {
-                out.extend_from_slice(&(if a != 0 { 255u32 } else { 0u32 }).to_le_bytes());
-            }
-        }
-        GeoTiffSample::I32 => {
-            for &a in alpha {
-                out.extend_from_slice(&(if a != 0 { 255i32 } else { 0i32 }).to_le_bytes());
-            }
-        }
-        GeoTiffSample::U64 => {
-            for &a in alpha {
-                out.extend_from_slice(&(if a != 0 { 255u64 } else { 0u64 }).to_le_bytes());
-            }
-        }
-        GeoTiffSample::I64 => {
-            for &a in alpha {
-                out.extend_from_slice(&(if a != 0 { 255i64 } else { 0i64 }).to_le_bytes());
-            }
-        }
-        GeoTiffSample::F32 => {
-            for &a in alpha {
-                out.extend_from_slice(&(if a != 0 { 255.0f32 } else { 0.0f32 }).to_le_bytes());
-            }
-        }
-        GeoTiffSample::F64 => {
-            for &a in alpha {
-                out.extend_from_slice(&(if a != 0 { 255.0f64 } else { 0.0f64 }).to_le_bytes());
-            }
-        }
-    }
-}
-
 fn encode_geotiff_from_buffer(
     buf: &RasterBuffer,
     opts: GeoTiffWriteOptions,
@@ -950,12 +894,10 @@ fn encode_geotiff_from_buffer(
 
         let data_bands = u16::try_from(bands)
             .map_err(|_| TilerError::BadRequest(format!("too many bands for GeoTIFF: {bands}")))?;
-        let total_bands = data_bands
-            .checked_add(u16::from(return_mask))
-            .ok_or_else(|| {
-                TilerError::BadRequest(format!("too many bands for GeoTIFF: {bands}"))
-            })?;
 
+        // GDAL does not use floating-point alpha for data-band validity. Keep the
+        // buffer mask independent of both sample type and the source nodata value.
+        let mask = return_mask.then(|| buf.mask.to_alpha_vec(n));
         let write_with_spec = |sample: GeoTiffSample,
                                write_data: &mut dyn FnMut(&mut bytes::BytesMut)|
          -> Result<bytes::Bytes, TilerError> {
@@ -965,20 +907,11 @@ fn encode_geotiff_from_buffer(
             } else {
                 GeoTiffPhotometric::MinIsBlack
             };
-            let first_extra = if is_rgb { 3 } else { 1 };
-            let extra: Vec<u16> = (first_extra..total_bands)
-                .map(|b| {
-                    if return_mask && b + 1 == total_bands {
-                        2
-                    } else {
-                        0
-                    }
-                })
-                .collect();
+            let extra = vec![0; usize::from(data_bands - if is_rgb { 3 } else { 1 })];
             let spec = GeoTiffSpec {
                 width: w as u32,
                 height: h as u32,
-                bands: total_bands,
+                bands: data_bands,
                 sample,
                 sample_format_tag: true,
                 layout: GeoTiffLayout::Planar,
@@ -988,14 +921,8 @@ fn encode_geotiff_from_buffer(
                 bbox: buf.geobox.bounds(),
                 epsg,
             };
-            try_write_geotiff_affine_with_options(&spec, affine, opts, |out| {
-                write_data(out);
-                if return_mask {
-                    let alpha = buf.mask.to_alpha_vec(n);
-                    write_mask_plane_le(out, &alpha, sample);
-                }
-            })
-            .map_err(|e| TilerError::BadRequest(e.to_string()))
+            try_write_geotiff_affine_with_options_and_mask(&spec, affine, opts, mask, write_data)
+                .map_err(|e| TilerError::BadRequest(e.to_string()))
         };
 
         let bytes = match &buf.storage {

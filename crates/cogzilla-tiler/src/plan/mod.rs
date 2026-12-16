@@ -1066,24 +1066,11 @@ impl Target {
             )?),
             Self::Preview { max_size } => {
                 let info = info()?;
-                let max = match crate::MaxSize::from_raw(*max_size) {
-                    crate::MaxSize::Limited(n) => f64::from(n.get()),
-                    crate::MaxSize::Native if info.width > 0 && info.height > 0 => {
-                        f64::from(info.width.max(info.height))
-                    }
-                    crate::MaxSize::Native => {
-                        return Err(TilerError::BadRequest(
-                            "native preview requires a dataset with pixel dimensions".into(),
-                        ));
-                    }
-                };
-                if info.width > 0
-                    && info.height > 0
-                    && let (Some(crs), Some(affine)) = (&info.crs, info.native_affine)
-                {
-                    let scale = (max / f64::from(info.width.max(info.height))).min(1.0);
-                    let dim = |n: u32| ((f64::from(n) * scale).round() as u32).max(1);
-                    let (w, h) = (dim(info.width), dim(info.height));
+                if info.width > 0 && info.height > 0 {
+                    let (w, h) = dims::max_size_dims(info.width, info.height, *max_size);
+                    let (Some(crs), Some(affine)) = (&info.crs, info.native_affine) else {
+                        return Ok(GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, w, h)?);
+                    };
                     let (sx, sy) = (
                         f64::from(info.width) / f64::from(w),
                         f64::from(info.height) / f64::from(h),
@@ -1098,23 +1085,24 @@ impl Target {
                     };
                     return Ok(GeoBox::new(crs.clone(), scaled, w, h)?);
                 }
-                let (w, h) = if info.width > 0 && info.height > 0 {
-                    let scale = (max / f64::from(info.width.max(info.height))).min(1.0);
-                    let dim = |n: u32| ((f64::from(n) * scale).round() as u32).max(1);
-                    (dim(info.width), dim(info.height))
-                } else {
-                    // Virtual mosaic: aspect ratio of the (normalised) WGS84 bounds.
-                    let [west, south, east, north] =
-                        cogzilla_tms::geobox::normalize_bbox(info.bounds_wgs84, &CrsModel::WGS84)?;
-                    let (bw, bh) = (east - west, north - south);
-                    if !(bw.is_finite() && bh.is_finite() && bw > 0.0 && bh > 0.0) {
-                        return Err(TilerError::BadRequest(
-                            "preview needs non-empty WGS84 bounds".into(),
-                        ));
-                    }
-                    let dim = |r: f64| ((max * r.min(1.0)).round() as u32).max(1);
-                    (dim(bw / bw.max(bh)), dim(bh / bw.max(bh)))
+
+                let Some(limit) = crate::MaxSize::from_raw(*max_size).as_limit() else {
+                    return Err(TilerError::BadRequest(
+                        "native preview requires a dataset with pixel dimensions".into(),
+                    ));
                 };
+                let max = f64::from(limit.get());
+                // Virtual mosaic: aspect ratio of the (normalised) WGS84 bounds.
+                let [west, south, east, north] =
+                    cogzilla_tms::geobox::normalize_bbox(info.bounds_wgs84, &CrsModel::WGS84)?;
+                let (bw, bh) = (east - west, north - south);
+                if !(bw.is_finite() && bh.is_finite() && bw > 0.0 && bh > 0.0) {
+                    return Err(TilerError::BadRequest(
+                        "preview needs non-empty WGS84 bounds".into(),
+                    ));
+                }
+                let dim = |r: f64| ((max * r.min(1.0)).round() as u32).max(1);
+                let (w, h) = (dim(bw / bw.max(bh)), dim(bh / bw.max(bh)));
                 Ok(GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, w, h)?)
             }
         }
