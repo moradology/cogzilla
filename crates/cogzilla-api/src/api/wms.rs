@@ -153,14 +153,40 @@ pub fn wms_layer_crs(native: Option<WmsNativeCrs>, version: WmsVersion) -> Vec<S
 /// Whether WMS 1.3.0 takes the coordinates of projected `EPSG:<epsg>` northing first. "The
 /// order in which ordinates in each pair are listed shall be as defined by the Layer CRS; x
 /// corresponds to the first axis in the Layer CRS and y to the second." (WMS 1.3.0 §6.7.4)
-/// Known for the TileMatrixSet reference systems, whose definitions state their axis order
-/// (ETRS89-LAEA, NZTM2000 and the Ross Sea grid are northing, easting); any other projected
-/// reference system is taken easting first.
+/// The locked pure-proj tables omit axis order. Use the first axis name, since
+/// polar grids can have both axes pointing north or both pointing south.
+/// Regenerate from PROJ's proj.db (EPSG v12.029), merging consecutive codes:
+/// ```sql
+/// SELECT p.code FROM projected_crs p JOIN axis a
+/// USING (coordinate_system_auth_name, coordinate_system_code)
+/// WHERE p.auth_name = 'EPSG' AND a.coordinate_system_order = 1
+/// AND a.name = 'Northing' ORDER BY p.code
+/// ```
 pub fn wms_projected_crs_is_northing_first(epsg: u16) -> bool {
-    epsg != 4326
-        && cogzilla_tiler::ALL_TMS
-            .iter()
-            .any(|tms| tms.epsg == u32::from(epsg) && tms.invert_axis)
+    matches!(
+        epsg,
+        2036 | 2044..=2045 | 2081..=2083 | 2085..=2086 | 2091..=2093 | 2096..=2098 | 2105..=2132
+            | 2166..=2180 | 2193 | 2199..=2200 | 2206..=2212 | 2218 | 2221 | 2296..=2307
+            | 2319..=2549 | 2551..=2735 | 2738..=2758 | 2935..=2941 | 2953 | 3006..=3030
+            | 3034..=3035 | 3038..=3051 | 3058..=3059 | 3068 | 3114..=3118 | 3120 | 3126..=3140
+            | 3144..=3147 | 3150..=3152 | 3173 | 3300..=3301 | 3328..=3335 | 3346 | 3350..=3352
+            | 3366 | 3386..=3390 | 3396..=3399 | 3407 | 3414 | 3416 | 3764 | 3788..=3791 | 3793
+            | 3795..=3796 | 3833..=3852 | 3854 | 3873..=3885 | 3907..=3911 | 4026 | 4037..=4038
+            | 4417 | 4434 | 4491..=4554 | 4568..=4589 | 4652..=4656 | 4766..=4800 | 4812 | 4822
+            | 4839 | 4855..=4880 | 5048 | 5105..=5130 | 5167..=5188 | 5253..=5259 | 5269..=5275
+            | 5343..=5349 | 5367 | 5479..=5482 | 5518..=5520 | 5562..=5583 | 5588 | 5632..=5639
+            | 5651..=5653 | 6244..=6275 | 6362 | 6372 | 6381..=6387 | 6669..=6687 | 6707..=6709
+            | 6870 | 6875..=6876 | 6962 | 7799..=7801 | 7825..=7831 | 8433 | 8441 | 9039..=9040
+            | 9221..=9222 | 9249..=9250 | 9252 | 9254 | 9271..=9273 | 9284..=9285 | 9377 | 9498
+            | 9821 | 9831..=9841 | 9851..=9865 | 9895 | 10286 | 10288 | 10290 | 10306 | 10329
+            | 10833 | 10836..=10837 | 10979..=10980 | 11012..=11019 | 11114..=11118
+            | 20004..=20032 | 20064..=20092 | 20904..=20932 | 21004..=21032 | 21207..=21264
+            | 21307..=21364 | 21413..=21423 | 21453..=21463 | 21473..=21483 | 21896..=21899
+            | 22171..=22177 | 22181..=22187 | 22191..=22197 | 22240 | 23301..=23333 | 25884
+            | 27205..=27232 | 27391..=27398 | 27492 | 28402..=28432 | 28462..=28492
+            | 29701..=29702 | 30161..=30179 | 30800 | 31251..=31259 | 31275..=31279
+            | 31281..=31290 | 31466..=31469 | 31700 | 32661 | 32761
+    )
 }
 
 /// Build the OGC WMS `GetCapabilities` document for a COG dataset: `WMS_Capabilities` for

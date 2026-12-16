@@ -970,3 +970,60 @@ async fn handle_cog_wms_getfeatureinfo_returns_pixel_values_expressions_and_oob_
     .unwrap();
     assert_eq!(body, "nan,nan");
 }
+
+#[tokio::test]
+async fn wms_sweref99_tm_native_axis_order() {
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let tif = TempTif::create(
+        3006,
+        [500000.0, 6600000.0, 500040.0, 6600040.0],
+        1,
+        SampleType::Uint8,
+        &[42.0; 16],
+        4,
+        4,
+    );
+    let url = tif.url();
+    let request = async |query: String| {
+        let pq = parse_query(Some(&query));
+        let resp = handle_cog_wms(&engine, "http://example.test", &query, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{query}");
+        resp.into_body().collect().await.unwrap().to_bytes()
+    };
+    for (version, key, pixel, [a, b, c, d]) in [
+        (
+            "1.3.0",
+            "CRS",
+            "I=1&J=1",
+            [6600000, 500000, 6600040, 500040],
+        ),
+        (
+            "1.1.1",
+            "SRS",
+            "X=1&Y=1",
+            [500000, 6600000, 500040, 6600040],
+        ),
+    ] {
+        let common = format!("SERVICE=WMS&VERSION={version}&url={url}");
+        let xml = request(format!("{common}&REQUEST=GetCapabilities")).await;
+        let bbox = format!(
+            r#"<BoundingBox {key}="EPSG:3006" minx="{a}" miny="{b}" maxx="{c}" maxy="{d}"/>"#
+        );
+        assert!(std::str::from_utf8(&xml).unwrap().contains(&bbox), "{bbox}");
+
+        let map = format!(
+            "{common}&LAYERS=cog&STYLES=&{key}=EPSG:3006&BBOX={a},{b},{c},{d}&WIDTH=4&HEIGHT=4&FORMAT=image/png&TRANSPARENT=TRUE"
+        );
+        let png = request(format!("{map}&REQUEST=GetMap")).await;
+        let (w, h, rgba) = cogzilla_codec::decode_png_rgba(&png).unwrap();
+        assert_eq!((w, h), (4, 4));
+        assert_eq!(rgba, [42, 42, 42, 255].repeat(16));
+
+        let info = request(format!(
+            "{map}&REQUEST=GetFeatureInfo&QUERY_LAYERS=cog&INFO_FORMAT={}&{pixel}",
+            WMS_INFO_FORMATS[0]
+        ))
+        .await;
+        assert_eq!(info, "42");
+    }
+}
