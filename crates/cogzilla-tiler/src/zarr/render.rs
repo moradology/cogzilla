@@ -794,10 +794,13 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
     {
         let vals = built.sample_plane_cpu_f64(&src, opts.resample);
         // Packed nodata was applied on read and may be valid in physical units.
-        let eff_nodata = if opts.unscale {
+        let meta = sel_var.meta;
+        let has_cf_unscale =
+            opts.unscale && !meta.dtype.is_complex() && meta.scale_offset_f64().is_some();
+        let eff_nodata = if has_cf_unscale {
             None
         } else {
-            opts.nodata.or_else(|| sel_var.meta.effective_nodata())
+            opts.nodata.or_else(|| meta.effective_nodata())
         };
         return Ok((
             encode_zarr_f64_plane(&ZarrF64EncodeParams {

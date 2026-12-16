@@ -706,3 +706,59 @@ async fn zarr_unscale_masks_packed_zero_before_scaling() {
     let (offset, len) = cog.ifds[0].tile_byte_range(0, 0, 0).unwrap();
     assert_eq!(&tif[offset as usize..offset as usize + len as usize], body);
 }
+
+#[tokio::test]
+async fn zarr_unscale_without_cf_transform_preserves_uint32_nodata() {
+    let samples = [0, u32::MAX, 42, u32::MAX - 1];
+    let raw: Vec<_> = samples.into_iter().flat_map(u32::to_le_bytes).collect();
+    let store = build_2x2_v3_store("uint32", &u32::MAX.to_string(), raw.clone());
+    let hier = ZarrHierarchy::open(&store).await.unwrap();
+    let group = hier.group(None).unwrap();
+    let sel_var = select_variable(&hier, None, Some("data")).unwrap();
+    let geo = resolve_geo(&store, &group, sel_var.meta).await.unwrap();
+    let dst_crs = CrsModel::from_epsg(4326).unwrap();
+    let dst_bounds = [0.0, 0.0, 2.0, 2.0];
+    let caches = ZarrCaches::new();
+    let selection = ZarrBandSelection::Single(vec![]);
+    let spec = ZarrRenderSpec::default();
+    let opts = ZarrRenderOpts {
+        resample: ResampleMode::Nearest,
+        return_mask: false,
+        unscale: true,
+        ..ZarrRenderOpts::default()
+    };
+
+    let caps = ZarrCaps::from_env();
+    let test_rev = crate::zarr::ZarrSourceRevision::Virtual;
+    let ctx = ZarrExecCtx::new(
+        ZarrVarCtx::new(&store, &caches, &sel_var),
+        None,
+        None,
+        "mem://uint32",
+        &test_rev,
+    );
+    let target = |fmt| ZarrCoordsTarget {
+        geo: &geo,
+        selection: &selection,
+        dst_crs: &dst_crs,
+        dst_bounds,
+        dst_epsg: 4326,
+        out_w: 2,
+        out_h: 2,
+        poly_mask: None,
+        opts: &opts,
+        spec: &spec,
+        fmt,
+    };
+
+    let (tif, _) = render_zarr_coords_with_ctx(ctx, &target(OutputFormat::RawF32), &caps)
+        .await
+        .unwrap();
+    let cog = cogzilla_tiff::parse_cog(&tif).unwrap();
+    let ifd = &cog.ifds[0];
+    assert_eq!(ifd.sample_type, SampleType::Uint32);
+    assert!(ifd.mask_ifd.is_none());
+    assert_eq!(cog.nodata_f64, Some(f64::from(u32::MAX)));
+    let (offset, len) = ifd.tile_byte_range(0, 0, 0).unwrap();
+    assert_eq!(&tif[offset as usize..offset as usize + len as usize], raw);
+}
