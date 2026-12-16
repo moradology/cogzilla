@@ -1004,3 +1004,58 @@ async fn resampled_statistics_out_of_range_band_errors() {
     .await;
     assert!(res.is_err(), "expected error for out-of-range band index");
 }
+
+#[tokio::test]
+async fn native_fractional_footprints_u8() {
+    use cogzilla_kernel::ResampleMode::{Average, Q1, Q3};
+    let mut sums = Vec::new();
+    for (row, size, resample) in [
+        (vec![1, 1, 1, 1, 201, 201, 201, 201], 6, Q1),
+        (vec![201, 201, 201, 201, 1, 1, 1, 1], 6, Q3),
+        (vec![1, 1, 1, 3], 3, Average),
+    ] {
+        let opts = StatsOptions {
+            resample,
+            ..Default::default()
+        };
+        let (ctx, cog) = open_u8_cog(
+            "mem://fractional.tif",
+            row.len() as u32,
+            2,
+            1,
+            &row.repeat(2),
+            None,
+            &[],
+            GeoTiffPhotometric::MinIsBlack,
+        )
+        .await;
+        let style = crate::plan::RenderStyle::MultiBand {
+            bands_1based: vec![1],
+        };
+        let req =
+            super::BboxRenderRequest::new([0.; 4], size, 2, &style, super::OutputFormat::RawF32)
+                .native_preview()
+                .resample(resample);
+        let bytes = super::render_bbox_with_request(&ctx, std::slice::from_ref(&cog), &req)
+            .await
+            .unwrap();
+        let pixels: Vec<_> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        let expected = match resample {
+            Q1 => vec![1., 1., 1., 201., 201., 201.],
+            Q3 => vec![201., 201., 201., 1., 1., 1.],
+            Average => vec![1., 1., 3.],
+            _ => unreachable!(),
+        };
+        assert_eq!(pixels, expected.repeat(2));
+        let stats = compute_statistics_with_options(&ctx, &cog, size, None, false, None, &opts)
+            .await
+            .unwrap();
+        sums.push(stats["b1"]["sum"].as_f64().unwrap());
+    }
+    assert_eq!(sums, [1212., 1212., 10.]);
+}

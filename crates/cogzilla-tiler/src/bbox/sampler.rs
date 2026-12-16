@@ -284,6 +284,8 @@ pub(super) struct BboxSamplerParams<'a> {
     pub apply_source_unscale: bool,
     pub nodata_override: Option<f64>,
     pub resample: ResampleMode,
+    pub direct_grid: bool,
+    pub integer_source: bool,
     pub footprint_sx: f32,
     pub footprint_sy: f32,
     pub oblique: Option<crate::geo::PixelFootprint>,
@@ -392,7 +394,7 @@ impl<'a> BboxSampler<'a> {
             return;
         }
         self.coord_map.for_each_uv(self.w, self.h, |i, u, v| {
-            f(i, self.sample(src, u, v));
+            f(i, self.sample_at(i, src, u, v));
         });
     }
 
@@ -435,6 +437,20 @@ impl<'a> BboxSampler<'a> {
             self.footprint_sy,
             mode,
         )
+    }
+
+    pub(super) fn sample_at(&self, i: usize, src: &BandSource<'_>, u: f32, v: f32) -> f32 {
+        if self.direct_grid && self.resample.is_footprint() && !src.is_complex() {
+            return cogzilla_kernel::render::sample_native_footprint_f32(
+                src,
+                i,
+                self.w,
+                self.h,
+                self.resample,
+                self.integer_source && src.scale_offset_f64().is_none(),
+            );
+        }
+        self.sample(src, u, v)
     }
 
     pub(super) fn sample(&self, src: &BandSource<'_>, u: f32, v: f32) -> f32 {
@@ -579,7 +595,7 @@ impl<'a> BboxSampler<'a> {
         }
         let mut buf = vec![0.0; self.w * self.h];
         self.coord_map.for_each_uv(self.w, self.h, |i, u, v| {
-            buf[i] = self.sample(src, u, v);
+            buf[i] = self.sample_at(i, src, u, v);
         });
         buf
     }
@@ -591,7 +607,7 @@ impl<'a> BboxSampler<'a> {
             self.coord_map,
             self.halo_ring,
             halo,
-            |u, v| {
+            |index, u, v| {
                 if src.is_complex() {
                     cogzilla_kernel::sample_complex_general_scaled(
                         src,
@@ -602,6 +618,8 @@ impl<'a> BboxSampler<'a> {
                         self.resample,
                         cogzilla_raster::ComplexMode::Intensity,
                     )
+                } else if let Some(i) = index {
+                    self.sample_at(i, src, u, v)
                 } else {
                     self.sample(src, u, v)
                 }
@@ -641,7 +659,7 @@ impl<'a> BboxSampler<'a> {
                     return;
                 }
                 for k in 0..nb {
-                    vals[k] = self.sample(&srcs[k], u, v);
+                    vals[k] = self.sample_at(i, &srcs[k], u, v);
                 }
                 plane[i] = prog.eval(&vals[..nb]);
             });
@@ -716,7 +734,7 @@ impl<'a> BboxSampler<'a> {
         let mut vals = [0.0f32; 4];
         self.coord_map.for_each_uv(self.w, self.h, |i, u, v| {
             for (slot, s) in srcs.iter().enumerate() {
-                let val = self.sample(s, u, v);
+                let val = self.sample_at(i, s, u, v);
                 if val.is_nan() {
                     return;
                 }
@@ -766,7 +784,7 @@ impl<'a> BboxSampler<'a> {
                 self.coord_map,
                 self.halo_ring,
                 halo,
-                |u, v| {
+                |_, u, v| {
                     cogzilla_kernel::sample_complex_pair_scaled(
                         src,
                         u,
@@ -784,7 +802,7 @@ impl<'a> BboxSampler<'a> {
                 self.coord_map,
                 self.halo_ring,
                 halo,
-                |u, v| {
+                |_, u, v| {
                     cogzilla_kernel::sample_complex_pair_scaled(
                         src,
                         u,
@@ -882,7 +900,7 @@ impl<'a> BboxSampler<'a> {
                     self.sample_mode(&s1, u, v, ms_resample),
                     self.sample_mode(&s2, u, v, ms_resample),
                     s3.as_ref().map(|s| self.sample_mode(s, u, v, ms_resample)),
-                    self.sample(&s_pan, u, v),
+                    self.sample_at(i, &s_pan, u, v),
                     params,
                 );
                 out_r[i] = ro;
@@ -906,7 +924,7 @@ pub(super) fn sample_halo_ring_with(
     coord_map: &BboxCoordMap,
     projected: Option<&super::geom::HaloRingUv>,
     halo: usize,
-    mut eval: impl FnMut(f32, f32) -> f32,
+    mut eval: impl FnMut(Option<usize>, f32, f32) -> f32,
 ) -> Vec<f32> {
     let rw = w + 2 * halo;
     let rh = h + 2 * halo;
@@ -955,7 +973,7 @@ pub(super) fn sample_halo_ring_with(
     coord_map.for_each_uv(w, h, |i, u, v| {
         let py = i / w;
         let px = i % w;
-        ring[(py + halo) * rw + px + halo] = eval(u, v);
+        ring[(py + halo) * rw + px + halo] = eval(Some(i), u, v);
     });
     let hi = halo as isize;
     for ry in 0..rh {
@@ -971,7 +989,7 @@ pub(super) fn sample_halo_ring_with(
                 }
                 _ => uv_ext(rx as isize - hi, ry as isize - hi),
             };
-            ring[ry * rw + rx] = eval(u, v);
+            ring[ry * rw + rx] = eval(None, u, v);
         }
     }
     ring

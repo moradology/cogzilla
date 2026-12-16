@@ -346,7 +346,7 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
             || opts.colormap_explicit
             || spec.custom_cmap.is_some()
             || spec.color_formula.is_some());
-    if styled_tif || built.footprint_sizes.is_some() || src.periodic_x() {
+    if styled_tif || built.native_footprint || built.footprint_sizes.is_some() || src.periodic_x() {
         return None;
     }
     let coords = built
@@ -906,7 +906,16 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
         ));
     }
 
-    let plane = built.sample_plane_cpu(&src, mode, effective_cm);
+    let plane = if built.native_footprint
+        && mode == ResampleMode::Average
+        && !selection.is_temporal()
+        && sel_var.meta.dtype.storable_range().is_some()
+        && src.scale_offset_f64().is_none()
+    {
+        super::grid_coords::native_footprint_plane(&src, built.grid_w, built.grid_h, mode, true)
+    } else {
+        built.sample_plane_cpu(&src, mode, effective_cm)
+    };
     Ok((
         encode_zarr_plane_typed(
             &plane,

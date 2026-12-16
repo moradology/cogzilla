@@ -790,7 +790,22 @@ pub struct BuiltZarrRectCoords {
     /// When present, skip this interior gap and fetch only the two seam strips.
     pub(super) skip_columns: Option<std::ops::Range<u32>>,
     pub fallback_scale: (f32, f32),
+    pub(super) native_footprint: bool,
     pub(super) footprint_sizes: Option<(Vec<f32>, Vec<f32>)>,
+}
+
+pub(super) fn native_footprint_plane(
+    src: &BandSource<'_>,
+    w: usize,
+    h: usize,
+    mode: ResampleMode,
+    round_integer: bool,
+) -> Vec<f32> {
+    (0..w * h)
+        .map(|i| {
+            cogzilla_kernel::render::sample_native_footprint_f32(src, i, w, h, mode, round_integer)
+        })
+        .collect()
 }
 
 impl BuiltZarrRectCoords {
@@ -814,6 +829,9 @@ impl BuiltZarrRectCoords {
         mode: ResampleMode,
         complex_mode: Option<cogzilla_raster::ComplexMode>,
     ) -> Vec<f32> {
+        if self.native_footprint && complex_mode.is_none() && !src.is_complex() {
+            return native_footprint_plane(src, self.grid_w, self.grid_h, mode, false);
+        }
         if let Some(plane) = self.sample_footprints(f32::NAN, |u, v, sx, sy| {
             sample_zarr_scalar(src, u, v, sx, sy, mode, complex_mode)
         }) {
@@ -1026,6 +1044,7 @@ fn rectilinear_footprints(
         x_topology: p.geo.x_topology(),
         skip_columns: None,
         fallback_scale: (1.0, 1.0),
+        native_footprint: false,
         footprint_sizes: Some((widths, heights)),
     })
 }
@@ -1055,6 +1074,15 @@ pub(super) fn build_rect_coords(
             detail: e.to_string(),
         }
     })?;
+    // Regular Zarr previews also arrive as a request for the full source bounds.
+    let native_preview = native_preview
+        || (resample.is_footprint()
+            && halo == 0
+            && poly_mask.is_none()
+            && *dst_crs == geo.crs.model
+            && dst_bounds == geo.bounds
+            && matches!(&geo.grid, cogzilla_zarr::ZarrGrid::Regular(a)
+                if a.is_axis_aligned() && a.a > 0. && a.e < 0.));
     if !native_preview
         && resample.is_footprint()
         && let Some(built) = rectilinear_footprints(params, layout)
@@ -1149,6 +1177,10 @@ pub(super) fn build_rect_coords(
         x_topology,
         skip_columns,
         fallback_scale,
+        native_footprint: native_preview
+            && resample.is_footprint()
+            && halo == 0
+            && poly_mask.is_none(),
         footprint_sizes: None,
     }))
 }

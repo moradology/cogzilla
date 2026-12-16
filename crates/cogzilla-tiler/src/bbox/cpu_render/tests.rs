@@ -112,6 +112,8 @@ fn sampler_params<'a>(
         apply_source_unscale: false,
         nodata_override: None,
         resample: ResampleMode::Nearest,
+        direct_grid: false,
+        integer_source: false,
         footprint_sx: 1.0,
         footprint_sy: 1.0,
         oblique: None,

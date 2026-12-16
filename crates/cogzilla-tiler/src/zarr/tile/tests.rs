@@ -641,6 +641,97 @@ mod async_tests {
 
     #[cfg(feature = "zonal")]
     #[tokio::test]
+    async fn native_fractional_footprints_u8() {
+        use cogzilla_kernel::ResampleMode::{Average, Q1, Q3};
+        let mut sums = Vec::new();
+        for (row, size, resample) in [
+            (vec![1, 1, 1, 1, 201, 201, 201, 201], 6, Q1),
+            (vec![201, 201, 201, 201, 1, 1, 1, 1], 6, Q3),
+            (vec![1, 1, 1, 3], 3, Average),
+        ] {
+            let opts = StatsOptions {
+                resample,
+                ..Default::default()
+            };
+            let mem = MemoryByteStore::new();
+            let uri = "mem://zarr-tile-test/fractional.zarr";
+            let shape = [2, row.len() as u64];
+            let x: Vec<_> = (0..row.len()).map(|i| i as f64 + 0.5).collect();
+            let fixture = cogzilla_zarr::fixture::ZarrFixtureBuilder::v3()
+                .consolidated(true)
+                .coord_f64(
+                    "x",
+                    &x,
+                    json!({"standard_name":"longitude","units":"degrees_east"}),
+                )
+                .coord_f64(
+                    "y",
+                    &[0.5, -0.5],
+                    json!({"standard_name":"latitude","units":"degrees_north"}),
+                )
+                .array_meta(
+                    "data",
+                    &shape,
+                    &shape,
+                    "uint8",
+                    &["y", "x"],
+                    json!(0),
+                    json!({}),
+                )
+                .chunk("data", &[0, 0], row.repeat(2));
+            insert_fixture(&mem, uri, fixture);
+            let asset = open_test_asset(&mem, uri, "data").await;
+            let pixels = crate::zarr::sample_zarr_plane(
+                &asset,
+                [0., -1., row.len() as f64, 1.],
+                &asset.geo.crs.model,
+                size,
+                2,
+                None,
+                resample,
+                None,
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+            let expected = match resample {
+                Q1 => vec![1., 1., 1., 201., 201., 201.],
+                Q3 => vec![201., 201., 201., 1., 1., 1.],
+                Average => vec![1., 1., 2.5],
+                _ => unreachable!(),
+            };
+            assert_eq!(pixels, expected.repeat(2));
+            let sel_var = asset.selected_variable();
+            let ctx = ZarrExecCtx {
+                var: ZarrVarCtx {
+                    caches: &asset.caches,
+                    store: &asset.store,
+                    sel_var: &sel_var,
+                },
+                gpu: None,
+                stats: None,
+                store_url: &asset.store_url,
+                revision: &asset.revision,
+            };
+            let stats = compute_zarr_whole_stats_bands_with_ctx(
+                ctx,
+                false,
+                None,
+                &opts,
+                &ZarrCaps::default(),
+                &[("b1".into(), ZarrBandSelection::Single(vec![]))],
+                None,
+                Some(size),
+            )
+            .await
+            .unwrap();
+            sums.push(stats["b1"]["sum"].as_f64().unwrap());
+        }
+        assert_eq!(sums, [1212., 1212., 10.]);
+    }
+    #[cfg(feature = "zonal")]
+    #[tokio::test]
     async fn query_zarr_point_bands_and_whole_stats_with_expressions_and_f64() {
         let mem = MemoryByteStore::new();
         let uri_3d = "mem://zarr-tile-test/bands-3d.zarr";

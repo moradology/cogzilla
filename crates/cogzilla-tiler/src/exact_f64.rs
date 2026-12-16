@@ -796,7 +796,14 @@ async fn sample_exact_into<S: CogBlockStore>(
                                 cogzilla_raster::ComplexMode::Amplitude,
                             )
                         } else if native_preview && is_footprint_mode {
-                            NativeFootprint::new(src, i, w, h).sample_f64(src, resample)
+                            cogzilla_kernel::render::sample_native_footprint(
+                                src,
+                                i,
+                                w,
+                                h,
+                                resample,
+                                ifd.sample_type.storable_range().is_some() && !unscale,
+                            )
                         } else if let Some(fp) = oblique {
                             fp.sample(src, us[i], vs[i], resample)
                         } else if widen_kernel {
