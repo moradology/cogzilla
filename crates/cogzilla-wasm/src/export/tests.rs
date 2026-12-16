@@ -212,12 +212,46 @@ async fn encode_cog_buffer_supports_masked_f32_product_with_affine() {
         .open_cog(&engine.resolve_uri("local://masked_f32.tif"))
         .await
         .expect("parse masked f32 COG");
-    assert_eq!(
-        cog.index.full_res().samples_per_pixel,
-        2,
-        "1 data band + 1 alpha mask band"
-    );
-    assert_eq!(cog.index.full_res().sample_type, SampleType::Float32);
+    let full = cog.index.full_res();
+    assert_eq!(full.samples_per_pixel, 2, "1 data band + 1 alpha mask band");
+    assert_eq!(full.extra_samples, [2]);
+    assert!(full.mask_ifd.is_none());
+    assert_eq!(full.sample_type, SampleType::Float32);
+
+    let reader = CogReader::open(
+        Arc::clone(&engine.ctx),
+        &engine.resolve_uri("local://masked_f32.tif"),
+    )
+    .await
+    .expect("open masked f32 COG");
+    let geobox = GeoBox::new(
+        CrsModel::from_epsg(3857).unwrap(),
+        Affine2D {
+            a: 10.0,
+            b: 0.0,
+            c: 500_000.0,
+            d: 0.0,
+            e: -10.0,
+            f: 5_000_000.0,
+        },
+        w,
+        h,
+    )
+    .unwrap();
+    let buf = reader
+        .read(
+            &geobox,
+            &ReadOpts {
+                resample: ResampleMode::Nearest,
+                ..ReadOpts::default()
+            },
+        )
+        .await
+        .expect("read masked f32 COG");
+    let alpha = buf.mask().to_alpha_vec((w * h) as usize);
+    assert_eq!(alpha[0], 0);
+    assert_eq!(alpha[16 * (w as usize) + 16], 255);
+    assert_eq!(buf.band_f32_slice(0).unwrap()[16 * (w as usize) + 16], 8.0);
 }
 
 #[test]

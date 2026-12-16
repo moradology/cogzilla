@@ -180,12 +180,18 @@ impl<S: CogBlockStore> CogReader<S> {
             height: full.height,
             band_count: full.samples_per_pixel,
             sample_type: full.sample_type,
-            nodata: self.cog.index.nodata.map(f64::from),
+            nodata: cog_nodata(&self.cog),
             band_descriptions: self.cog.index.band_descriptions.clone(),
             crs: Some(crs),
             native_affine: (full.gcp_poly.is_none() && !rpc).then_some(full.pixel_to_crs),
         })
     }
+}
+
+pub(crate) fn cog_nodata(cog: &OpenedCog) -> Option<f64> {
+    cog.index
+        .nodata_f64
+        .or_else(|| cog.index.nodata.map(f64::from))
 }
 
 pub(crate) fn cog_band_meta(cog: &OpenedCog, b1: u16) -> BandMeta {
@@ -200,10 +206,7 @@ pub(crate) fn cog_band_meta(cog: &OpenedCog, b1: u16) -> BandMeta {
     BandMeta {
         name: desc.clone().unwrap_or_else(|| format!("b{b1}")),
         source_sample_type: full.sample_type,
-        nodata: cog
-            .index
-            .nodata_f64
-            .or_else(|| cog.index.nodata.map(f64::from)),
+        nodata: cog_nodata(cog),
         scale: cog.index.scales_f64.get(idx).copied().unwrap_or(1.0),
         offset: cog.index.offsets_f64.get(idx).copied().unwrap_or(0.0),
         description: desc,
@@ -253,14 +256,14 @@ async fn try_auto_jpeg_passthrough_inner<S: CogBlockStore>(
 
 /// Normalize a caller-supplied `nodata_override` against the COG's own nodata metadata.
 ///
-/// When `override_nd` matches `cog.index.nodata` (full-precision `f64` equality or both `NaN`,
+/// When `override_nd` matches the file nodata (full-precision `f64` equality or both `NaN`,
 /// or `NaN` on a COG with no declared nodata since `NaN` is already treated as invalid), the
 /// override is redundant and normalized to `None` so fused/passthrough/single-block fast paths
 /// remain enabled.
 #[inline]
 pub(crate) fn normalize_nodata_override(cog: &OpenedCog, override_nd: Option<f64>) -> Option<f64> {
     let nd = override_nd?;
-    let same = match cog.index.nodata_f64.or(cog.index.nodata.map(f64::from)) {
+    let same = match cog_nodata(cog) {
         Some(own) => own == nd || (own.is_nan() && nd.is_nan()),
         None => nd.is_nan(),
     };
@@ -588,9 +591,7 @@ pub(crate) async fn render_cog_slice_with_receipt<S: CogBlockStore>(
                 let nodata = if plan.unscale {
                     None
                 } else {
-                    plan.nodata_override
-                        .or(cogs[0].index.nodata_f64)
-                        .or_else(|| cogs[0].index.nodata.map(f64::from))
+                    plan.nodata_override.or_else(|| cog_nodata(&cogs[0]))
                 };
                 let out = crate::reader::encode_geotiff_f32_chw_output(
                     &geobox,
@@ -782,7 +783,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     height: full.height,
                     band_count: full.samples_per_pixel,
                     sample_type: full.sample_type,
-                    nodata: self.cog.index.nodata.map(f64::from),
+                    nodata: cog_nodata(&self.cog),
                     band_descriptions: self.cog.index.band_descriptions.clone(),
                     crs: self.ctx.get_or_build_crs(&self.cog).ok(),
                     native_affine: None,

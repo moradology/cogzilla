@@ -1071,10 +1071,29 @@ pub fn try_write_geotiff_affine_with_options(
     options: GeoTiffWriteOptions,
     write_pixels: impl FnOnce(&mut BytesMut),
 ) -> Result<Bytes, cogzilla_codec::CodecError> {
-    try_write_geotiff_placed_with_options(
-        spec,
+    try_write_geotiff_affine_with_options_and_mask(spec, affine, options, None, write_pixels)
+}
+
+/// Like [`try_write_geotiff_affine_with_options`], with optional row-major dataset validity
+/// (one byte per pixel, zero = invalid). An explicit mask replaces `spec.nodata` and is
+/// stored in an internal 1-bit mask IFD at each resolution, without adding a data band.
+pub fn try_write_geotiff_affine_with_options_and_mask(
+    spec: &GeoTiffSpec<'_>,
+    affine: [f64; 6],
+    options: GeoTiffWriteOptions,
+    mask: Option<Vec<u8>>,
+    write_pixels: impl FnOnce(&mut BytesMut),
+) -> Result<Bytes, cogzilla_codec::CodecError> {
+    let mut spec = *spec;
+    if mask.is_some() {
+        spec.nodata = None;
+    }
+    try_write_geotiff_placed_with_options_and_mask(
+        &TiffValidityPlan::declared(&spec),
         GeoTiffPlacement::from_affine(affine),
         options,
+        OverviewValidity::default(),
+        mask,
         write_pixels,
     )
 }
@@ -1378,7 +1397,14 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
             ))
         })?;
     let planar = spec.layout == GeoTiffLayout::Planar && bands > 1;
-    let internal_mask = internal_mask.filter(|m| m.len() == pixels);
+    if let Some(mask) = &internal_mask
+        && mask.len() != pixels
+    {
+        return Err(cogzilla_codec::CodecError::SizeMismatch {
+            expected: pixels,
+            got: mask.len(),
+        });
+    }
     let fast_uncompressed_strip = options.is_uncompressed_strip()
         && internal_mask.is_none()
         && !should_use_bigtiff(plan, options, false);

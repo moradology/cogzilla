@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use cogzilla_tiler::geotiff::GeoTiffWriteOptions;
 use cogzilla_tiler::{
-    BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage, RenderPlan, RenderStyle,
-    TilerOutputFormat, encode_raster_buffer,
+    BandMeta, GeoTiffBufferMask, RasterBuffer, RasterMask, RasterPlanes, RasterStorage,
+    encode_geotiff_from_buffer,
 };
 use cogzilla_tiler::{Compression, Predictor};
 use numpy::{
@@ -43,12 +43,13 @@ fn import_extra<'py>(py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyModul
     })
 }
 
-fn cog_band_indices(band_count: usize) -> Result<Vec<u16>, String> {
-    let count = u16::try_from(band_count)
-        .ok()
-        .filter(|&n| n != 0)
-        .ok_or_else(|| format!("COG band count must be in 1..=65535, got {band_count}"))?;
-    Ok((1..=count).collect())
+fn validate_cog_band_count(band_count: usize) -> Result<(), String> {
+    if !(1..=usize::from(u16::MAX)).contains(&band_count) {
+        return Err(format!(
+            "COG band count must be in 1..=65535, got {band_count}"
+        ));
+    }
+    Ok(())
 }
 
 /// `(C, H, W)` raster cube returned by Cogzilla readers.
@@ -356,6 +357,8 @@ impl PyRasterArray {
     }
 
     /// Encode this raster cube as a Cloud Optimized GeoTIFF (`bytes`) without holding the GIL.
+    /// Nontrivial validity is stored in an internal dataset mask, without an extra band
+    /// or a competing nodata tag.
     #[pyo3(signature = (compression="deflate", predictor=2, tile_size=256, overviews=true))]
     fn to_cog_bytes<'py>(
         &self,
@@ -403,16 +406,23 @@ impl PyRasterArray {
             ..GeoTiffWriteOptions::default()
         };
         let buf = Arc::clone(&self.buf);
-        let bands = cog_band_indices(buf.bands()).map_err(PyValueError::new_err)?;
-        let mut plan = RenderPlan::new(
-            RenderStyle::MultiBand {
-                bands_1based: bands,
-            },
-            TilerOutputFormat::GeoTiff(opts),
-        );
-        plan.return_mask = !buf.mask().is_all_valid();
+        validate_cog_band_count(buf.bands()).map_err(PyValueError::new_err)?;
+        let nodata = self.nodata();
         let encoded = py
-            .detach(move || encode_raster_buffer(&buf, &plan))
+            .detach(move || {
+                // A valid sample can equal the sentinel after conversion to float32
+                // (e.g. 16_777_217 rounds to 16_777_216), even on an all-valid grid.
+                let needs_mask = !buf.mask().is_all_valid()
+                    || nodata
+                        .zip(buf.contiguous_f32())
+                        .is_some_and(|(nd, data)| data.contains(&(nd as f32)));
+                let placement = if needs_mask {
+                    GeoTiffBufferMask::Internal
+                } else {
+                    GeoTiffBufferMask::None
+                };
+                encode_geotiff_from_buffer(&buf, opts, placement)
+            })
             .map_err(tiler_err)?;
         Ok(PyBytes::new(py, &encoded.bytes))
     }

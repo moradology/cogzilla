@@ -798,6 +798,70 @@ async fn cog_reader_point_in_bounds_out_of_bounds_and_nodata() {
 }
 
 #[tokio::test]
+async fn wide_nodata_is_exact_in_single_and_multi_cog_metadata() {
+    let store = MemoryByteStore::new();
+    let nd = 16_777_217.0;
+    store.insert(
+        "mem://wide.tif",
+        GeoTiffBuilder::new(2, 1).nodata(Some(nd)).build_typed_f64(
+            SampleType::Uint32,
+            1,
+            &[nd - 1.0, nd],
+        ),
+    );
+    let ctx = Arc::new(TilerContext::new(store, 1 << 20));
+    let reader = CogReader::open(ctx.clone(), "mem://wide.tif")
+        .await
+        .unwrap();
+    let multi = crate::MultiCogReader::new(ctx, vec![reader.cog.clone()]);
+    let grid = GeoBox::from_bbox([0., 0., 2., 1.], CrsModel::WGS84, 2, 1).unwrap();
+    for nodata_override in [Some(nd - 1.0), None] {
+        let opts = ReadOpts {
+            nodata_override,
+            resample: ResampleMode::Nearest,
+            ..Default::default()
+        };
+        let single = reader.read(&grid, &opts).await.unwrap();
+        let stack = multi.read(&grid, &opts).await.unwrap();
+        for buf in [single, stack] {
+            assert_eq!(buf.band_meta()[0].nodata, nodata_override.or(Some(nd)));
+            let expected = if nodata_override.is_some() {
+                [0, 255]
+            } else {
+                [255, 0]
+            };
+            assert_eq!(buf.mask().to_alpha_vec(2), expected);
+        }
+    }
+    assert_eq!(reader.try_info().unwrap().nodata, Some(nd));
+    assert_eq!(multi.try_info().unwrap().nodata, Some(nd));
+}
+
+#[tokio::test]
+async fn nearest_preview_ceil_preserves_both_rows() {
+    let store = MemoryByteStore::new();
+    store.insert(
+        "mem://preview.tif",
+        GeoTiffBuilder::new(3, 2).build_typed_f64(SampleType::Uint8, 1, &[0., 1., 2., 3., 4., 5.]),
+    );
+    let ctx = Arc::new(TilerContext::new(store, 1 << 20));
+    let reader = CogReader::open(ctx, "mem://preview.tif").await.unwrap();
+    let mut info = reader.try_info().unwrap();
+    let preview = crate::plan::Target::preview(2);
+    let grid = preview.geobox(|| Ok(info.clone())).unwrap();
+    assert_eq!((grid.width, grid.height), (2, 2));
+    assert_eq!(grid.bounds(), info.bounds_wgs84);
+    info.native_affine = None;
+    assert_eq!(preview.geobox(|| Ok(info)).unwrap(), grid);
+    let opts = ReadOpts {
+        resample: ResampleMode::Nearest,
+        ..Default::default()
+    };
+    let buf = reader.read(&grid, &opts).await.unwrap();
+    assert_eq!(buf.band_f32_slice(0).unwrap(), [0., 2., 3., 5.]);
+}
+
+#[tokio::test]
 async fn read_band_meta_tracks_effective_nodata_without_mutating_source() {
     let store = MemoryByteStore::new();
     store.insert(
