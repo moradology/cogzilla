@@ -410,6 +410,20 @@ fn terrain_encodings_mask_or_write_nodata_height_where_there_is_no_sample() {
 }
 
 #[test]
+fn dem_aspect_just_west_of_north_wraps_to_zero() {
+    let grid = DemPlaneGrid {
+        w: 2,
+        h: 2,
+        halo: 0,
+        dx_m: 1.0,
+        dy_m: 1.0,
+    };
+    let aspect = eval_dem_scalar_plane(&[0.0, 1e-7, 1.0, 0.0], grid, DemAlgorithm::Aspect);
+    assert!((0.0..360.0).contains(&aspect[0]), "aspect = {}", aspect[0]);
+    assert_eq!(aspect[0], 0.0);
+}
+
+#[test]
 fn dem_stencil_matches_analytical_flat_and_45deg_east_ramp() {
     let inv_dx = 0.1f32;
     let flat = |alg| {

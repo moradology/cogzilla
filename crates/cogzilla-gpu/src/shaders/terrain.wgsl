@@ -225,7 +225,8 @@ fn eval_dem_from_shared(lx: u32, ly: u32) -> f32 {
         if (bearing < 0.0) {
             bearing += 360.0;
         }
-        return bearing;
+        // Adding 360 to a tiny negative angle can round to 360 in f32.
+        return select(bearing, 0.0, bearing >= 360.0);
     } else if (params.alg_mode == 5u) {
         // Four-azimuth aspect-weighted multidirectional hillshade (225, 270, 315, 360 deg).
         // Aspect-free closed form w_i = 1 - p_i^2 / r^2 avoids 0/0 NaN on flat terrain.
