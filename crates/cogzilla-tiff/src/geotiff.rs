@@ -789,7 +789,12 @@ fn pack_1bit_mask_rows(mask: &[u8], width: usize, height: usize) -> Vec<u8> {
 }
 
 /// Visit each overview pixel and its source pixels with integer overlap areas.
-fn overview_footprints(w: usize, h: usize, mut visit: impl FnMut(usize, &[(usize, u64)])) {
+fn overview_footprints(
+    w: usize,
+    h: usize,
+    palette: bool,
+    mut visit: impl FnMut(usize, &[(usize, u64)]),
+) {
     let (dw, dh) = (w.div_ceil(2), h.div_ceil(2));
     if w.is_multiple_of(2) && h.is_multiple_of(2) {
         for y in 0..dh {
@@ -808,8 +813,10 @@ fn overview_footprints(w: usize, h: usize, mut visit: impl FnMut(usize, &[(usize
     // cancels in the weighted mean, including after excluding nodata.
     let overlaps = |i: usize, src: usize, dst: usize| {
         let dst = dst as u64;
-        let left = i as u64 * src as u64;
-        let right = left + src as u64;
+        // Palette indices use disjoint 2x2 blocks, clipped at odd edges.
+        let span = if palette { 2 * dst } else { src as u64 };
+        let left = i as u64 * span;
+        let right = (left + span).min(src as u64 * dst);
         (left / dst..right.div_ceil(dst))
             .map(move |j| (j as usize, right.min((j + 1) * dst) - left.max(j * dst)))
     };
@@ -829,9 +836,9 @@ fn overview_footprints(w: usize, h: usize, mut visit: impl FnMut(usize, &[(usize
 }
 
 /// An overview mask pixel is valid if any overlapping source pixel is valid.
-fn downsample_2x_mask(src: &[u8], src_w: usize, src_h: usize) -> Vec<u8> {
+fn downsample_2x_mask(src: &[u8], src_w: usize, src_h: usize, palette: bool) -> Vec<u8> {
     let mut dst = vec![0; src_w.div_ceil(2) * src_h.div_ceil(2)];
-    overview_footprints(src_w, src_h, |i, taps| {
+    overview_footprints(src_w, src_h, palette, |i, taps| {
         dst[i] = u8::from(taps.iter().any(|&(j, _)| src[j] != 0));
     });
     dst
@@ -1381,7 +1388,12 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
         return try_write_geotiff_placed(plan, placement, length_policy, write_pixels);
     }
 
-    let mut raw_pixels = BytesMut::with_capacity(pixel_bytes);
+    // Reserve before invoking the callback. Unique Bytes converts to BytesMut in place.
+    let mut base = Vec::new();
+    base.try_reserve_exact(pixel_bytes).map_err(|err| {
+        cogzilla_codec::CodecError::Unsupported(format!("cannot allocate TIFF base image: {err}"))
+    })?;
+    let mut raw_pixels = BytesMut::from(Bytes::from(base));
     write_pixels(&mut raw_pixels);
     match length_policy {
         PayloadLengthPolicy::Strict => {
@@ -1433,9 +1445,14 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
                 levels.push(PyramidLevel {
                     width: next_w,
                     height: next_h,
-                    mask: mask
-                        .as_deref()
-                        .map(|m| downsample_2x_mask(m, *width as usize, *height as usize)),
+                    mask: mask.as_deref().map(|m| {
+                        downsample_2x_mask(
+                            m,
+                            *width as usize,
+                            *height as usize,
+                            plan.tags.colors.is_some(),
+                        )
+                    }),
                 });
                 pixels.push(Bytes::from(next_buf));
                 prev_valid = next_valid;
@@ -1959,7 +1976,8 @@ fn downsample_2x_raw(
         }
     };
 
-    overview_footprints(src_w, src_h, |pixel, taps| {
+    let palette = plan.tags.colors.is_some();
+    overview_footprints(src_w, src_h, palette, |pixel, taps| {
         let mut alpha_valid = [true; 9];
         if let Some(ab) = alpha_band {
             for (k, &(i, _)) in taps.iter().enumerate() {
@@ -2038,9 +2056,14 @@ fn downsample_2x_raw(
                     if any_valid { max } else { min }
                 } else {
                     let values = valid.map(|(i, w)| (read_int(i), w));
-                    let mean = integer_mean(values.filter(|&(v, _)| Some(v) != int_nodata));
-                    any_valid = mean.is_some();
-                    plan.integer_output(mean)
+                    let mut values = values.filter(|&(v, _)| Some(v) != int_nodata);
+                    let value = if palette {
+                        values.next().map(|(v, _)| v)
+                    } else {
+                        integer_mean(values)
+                    };
+                    any_valid = value.is_some();
+                    plan.integer_output(value)
                 };
                 out.copy_from_slice(&value.to_le_bytes()[..bw]);
             }
@@ -2618,6 +2641,8 @@ pub fn retype_f32_geotiff_by_band(
 
     let mut plan = encoding.plan(width, height, layout, [0.0; 4], epsg);
     plan.tags = RewriteTags::read(tif, &index).ok()?;
+    // Retyped values may already be rescaled. Source SCALE/OFFSET no longer apply.
+    plan.tags.xml = None;
 
     let band_of_out = |i: usize| if planar { i / pixels } else { i % out_bands_us };
     let px_of_out = |i: usize| if planar { i % pixels } else { i / out_bands_us };

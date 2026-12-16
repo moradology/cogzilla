@@ -36,12 +36,16 @@ impl<'a> RewriteTags<'a> {
         let mut entries = dir[prefix..].chunks_exact(4 + 2 * word);
         for _ in 0..count {
             let entry = entries.next().ok_or_else(bad)?;
-            let (slot, ty, size) = match number(&entry[..2]) as u16 {
+            let tag = number(&entry[..2]) as u16;
+            let (slot, ty, size) = match tag {
                 TAG_GDAL_METADATA => (&mut tags.xml, TYPE_ASCII, 1),
                 TAG_COLOR_MAP => (&mut tags.colors, TYPE_SHORT, 2),
                 _ => continue,
             };
             if number(&entry[2..4]) != u64::from(ty) {
+                if tag == TAG_GDAL_METADATA {
+                    continue;
+                }
                 return Err(bad());
             }
             let n = usize::try_from(number(&entry[4..4 + word]))

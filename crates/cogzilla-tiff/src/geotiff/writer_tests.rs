@@ -955,11 +955,9 @@ fn staged_rewrite_preserves_point_and_band_metadata() {
         parse_cog(&compressed).unwrap().full_res().compression,
         Compression::Deflate
     );
-    for file in [
-        compressed,
-        retype_f32_geotiff(&float, SampleType::Uint8, false).unwrap(),
-    ] {
-        let idx = parse_cog(&file).unwrap();
+    let retyped = retype_f32_geotiff(&float, SampleType::Uint8, false).unwrap();
+    for file in [&compressed, &retyped] {
+        let idx = parse_cog(file).unwrap();
         assert_eq!(idx.epsg(), Some(32614));
         assert_eq!(idx.geo_keys.raster_type, Some(2));
         let t = idx.full_res().pixel_to_crs;
@@ -974,14 +972,19 @@ fn staged_rewrite_preserves_point_and_band_metadata() {
         )
         .unwrap();
         assert_eq!(decoded.bands[0].data.get_f64(0), 7.);
-        assert_eq!(idx.scales_f64, [2.]);
-        assert_eq!(idx.offsets_f64, [10.]);
-        assert_eq!(idx.band_descriptions, ["elevation"]);
-        assert_eq!(
-            read_ifd(&file).payload(TAG_GDAL_METADATA, TYPE_ASCII),
-            format!("{xml}\0").as_bytes()
-        );
     }
+    let idx = parse_cog(&compressed).unwrap();
+    assert_eq!(idx.scales_f64, [2.]);
+    assert_eq!(idx.offsets_f64, [10.]);
+    assert_eq!(idx.band_descriptions, ["elevation"]);
+    assert_eq!(
+        read_ifd(&compressed).payload(TAG_GDAL_METADATA, TYPE_ASCII),
+        format!("{xml}\0").as_bytes()
+    );
+    let idx = parse_cog(&retyped).unwrap();
+    assert_eq!(idx.scales_f64, [1.]);
+    assert_eq!(idx.offsets_f64, [0.]);
+    assert!(!read_ifd(&retyped).has(TAG_GDAL_METADATA));
 }
 
 #[test]

@@ -1023,7 +1023,7 @@ fn odd_overview_preserves_integer_precision_and_mask_footprint() {
         },
         p,
     );
-    let overview_mask = downsample_2x_mask(&mask, 17, 17);
+    let overview_mask = downsample_2x_mask(&mask, 17, 17, false);
     let valid = valid.view(1, 81, None);
     for (i, &m) in overview_mask.iter().enumerate() {
         assert_eq!(valid.is_sample_valid(0, i), m != 0);
@@ -2922,5 +2922,59 @@ fn callback_pyramids_match_buffered_pixels_and_cog_order() {
             }
         }
         assert_eq!(file, buffered);
+    }
+}
+
+#[test]
+fn palette_overviews_select_first_valid_index() {
+    let pattern = [2, 200, 200, 2, 200, 2, 2, 200, 0, 200, 2, 200, 2, 2, 200, 2];
+    let spec = sizing_spec_2836(
+        (4, 4),
+        1,
+        GeoTiffSample::U8,
+        GeoTiffLayout::Chunky,
+        Some("0"),
+    );
+    let mut plan = TiffValidityPlan::declared(&spec);
+    plan.tags.colors = Some(&[0; 768 * 2]);
+    let (raw, _) = downsample_2x_raw(
+        &pattern,
+        SampleValidity::ALL_VALID,
+        Downsample2xParams {
+            src_w: 4,
+            src_h: 4,
+            plan: &plan,
+        },
+    );
+    assert_eq!(raw, [2, 200, 200, 2]);
+
+    // Repeat the pattern across a raster larger than the minimum 16-pixel tile.
+    let pixels: Vec<_> = pattern
+        .chunks_exact(4)
+        .flat_map(|row| row.repeat(8))
+        .collect();
+    for photo in [1, 3] {
+        let staged = crate::fixture::RawTiffBuilder::new(32, 4)
+            .geo_projected(32614, 500000., 4000000., 1.)
+            .colormap(vec![0; 768])
+            .photometric(photo)
+            .nodata("0")
+            .pixels_u8(&pixels)
+            .build();
+        let file = try_reencode_staged_geotiff_if_needed(
+            staged.into(),
+            GeoTiffWriteOptions {
+                tile_size: Some(16),
+                overviews: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let idx = parse_cog(&file).unwrap();
+        let overview = read_ifd_band_u8(&file, &idx.ifds[1]);
+        assert_eq!(
+            overview[0],
+            [[2, 200].repeat(8), [200, 2].repeat(8)].concat()
+        );
     }
 }
