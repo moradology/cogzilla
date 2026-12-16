@@ -7,6 +7,7 @@ use crate::ExprProgram;
 use cogzilla_io::{ByteStore, OpenedCog};
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::{CrsModel, TileCoord};
+use cogzilla_tms::GeoBox;
 use cogzilla_zonal::{PolygonMask, StatsOptions};
 use serde_json::Value;
 
@@ -27,6 +28,49 @@ use crate::stac::server_ops::{
     eval_post_expr_polygon_stats_native, fanout_per_asset_stats_native,
 };
 use crate::stac::server_render::preview_scaled_dims;
+
+/// A stack of regular rasters in one CRS can be sampled directly on its native
+/// footprint. Leave RPC, irregular and mixed-CRS grids to the existing warp planner.
+pub fn shared_native_grid<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    assets: &[NativeStacAsset<S>],
+    mode: EpochFootprintMode,
+    ortho: &OrthoOptions,
+) -> Option<GeoBox> {
+    let grids = assets.iter().map(|asset| match asset {
+        NativeStacAsset::Cog(cog) => {
+            let f = cog.index.full_res();
+            let a = f.pixel_to_crs;
+            if !a.is_axis_aligned()
+                || a.a <= 0.
+                || a.e >= 0.
+                || f.gcp_poly.is_some()
+                || resolve_cog_rpc(cog, ortho).ok()?.is_some()
+            {
+                return None;
+            }
+            GeoBox::new(tiler.get_or_build_crs(cog).ok()?, a, f.width, f.height).ok()
+        }
+        #[cfg(feature = "zarr")]
+        NativeStacAsset::Zarr(z) => {
+            let info = z.dataset_info();
+            GeoBox::new(info.crs?, info.native_affine?, info.width, info.height).ok()
+        }
+        #[cfg(not(feature = "zarr"))]
+        NativeStacAsset::_Phantom(_, never) => match *never {},
+    });
+    super::reader::combined_grid(grids, mode)
+}
+
+pub use super::server_render::shared_grid_window_dims;
+
+pub(super) fn all_same_cog_grid<S: CogBlockStore>(assets: &[NativeStacAsset<S>]) -> bool {
+    assets
+        .iter()
+        .map(|a| a.as_cog().cloned())
+        .collect::<Option<Vec<_>>>()
+        .is_some_and(|cogs| cogs_share_base_grid(&cogs))
+}
 
 /// Resolved rendering target for `/stac/preview`.
 #[derive(Debug)]
@@ -69,11 +113,39 @@ pub fn choose_stac_preview_plan<S: CogBlockStore>(
         .flatten()
         .is_some();
     let nat_bbox = nat_bbox_opt.unwrap_or(bbox);
-    let all_same_cog_grid = assets.iter().all(|a| matches!(a, NativeStacAsset::Cog(_))) && {
-        let cogs: Vec<_> = assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
-        cogs_share_base_grid(&cogs)
-    };
-
+    // The native-preview renderer takes its extent from one asset. For a
+    // composite footprint pass the actual target grid through the bbox path.
+    let composite =
+        !all_same_cog_grid(assets) || (multi_epoch && footprint_mode == EpochFootprintMode::Union);
+    if (multi_epoch || assets.len() > 1)
+        && (composite || dst_crs_opt.is_some())
+        && (style_ct != GEOTIFF_CONTENT_TYPE || nat_epsg.is_some() || dst_crs_opt.is_some())
+        && let Some(native) = shared_native_grid(tiler, assets, footprint_mode, ortho)
+    {
+        let (width, height) = explicit_dims.map_or((req_w, req_h), |(w, h)| (Some(w), Some(h)));
+        let grid = super::server_render::scaled_preview_grid(
+            native,
+            dst_crs_opt.map(|(crs, _)| crs),
+            max_size,
+            width,
+            height,
+        )?;
+        let bounds = grid.bounds();
+        return Ok(StacPreviewPlan {
+            render_bbox: bounds,
+            out_bbox: bounds,
+            dst_crs: grid.crs,
+            out_epsg: dst_crs_opt
+                .map(|(_, epsg)| *epsg)
+                .or(nat_epsg)
+                .unwrap_or(4326),
+            native_preview: false,
+            out_w: grid.width,
+            out_h: grid.height,
+            use_primary_resample: true,
+            use_default_ortho: multi_epoch && dst_crs_opt.is_none(),
+        });
+    }
     if let Some((dst_crs, dst_epsg)) = dst_crs_opt {
         let dst_bbox = reproject_wgs84_bounds(bbox, dst_crs)?;
         let (out_w, out_h) = explicit_dims.unwrap_or_else(|| resolve_dst_dims(dst_crs, dst_bbox));
@@ -89,7 +161,7 @@ pub fn choose_stac_preview_plan<S: CogBlockStore>(
             use_default_ortho: false,
         });
     }
-    if multi_epoch && (!all_same_cog_grid || footprint_mode == EpochFootprintMode::Union) {
+    if multi_epoch && composite {
         let (eval_crs, eval_epsg) = if nat_epsg.is_some() && !matches!(crs, CrsModel::WGS84) {
             (crs, nat_epsg.unwrap_or(4326))
         } else {
@@ -320,6 +392,7 @@ pub async fn eval_stac_post_polygon_stats_native<S: CogBlockStore>(
     let ordered = fanout_per_asset_stats_native(
         tiler,
         assets.to_vec(),
+        None,
         entry_opts,
         stats_opts,
         max_size,

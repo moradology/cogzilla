@@ -4,14 +4,15 @@ use std::sync::Arc;
 use crate::ExprProgram;
 use cogzilla_io::{CogStore, OpenedCog};
 use cogzilla_proj::CrsModel;
+use cogzilla_tms::GeoBox;
 use cogzilla_zonal::{PolygonMask, StatsOptions};
 use serde_json::Value;
 
 use super::native_assets::{NativeResolvedAssets, NativeStacAsset as Asset};
 use super::route_ops::{
-    ResolvedStacExpanded, ResolvedStacRaw, assemble_asset_statistics_map,
+    ResolvedStacExpanded, ResolvedStacRaw, all_same_cog_grid, assemble_asset_statistics_map,
     describe_multi_epoch_expr_parts, eval_stac_post_polygon_stats_native,
-    finalize_multi_epoch_render,
+    finalize_multi_epoch_render, shared_native_grid,
 };
 use super::server_helpers::{
     StacRouteMode, check_stats_algorithm, merge_per_asset_stats, raw_f32_planes_to_stats_map,
@@ -20,13 +21,15 @@ use super::server_ops::{
     eval_compiled_expr_stats_native, fanout_per_asset_stats_native, raw_f32_stats_render_req,
 };
 use super::server_render::{
-    preview_scaled_dims, select_multi_epoch_stats_grid, target_grid_asset_index,
+    preview_scaled_dims, scaled_preview_grid, select_multi_epoch_stats_grid,
+    target_grid_asset_index,
 };
 use super::tile_helpers::{
     eval_single_epoch_spatial_alg_stats_native, expression_parts,
     render_stac_raster_bbox_opt_with_ortho, union_assets_wgs84_bounds,
 };
 use super::{EpochFootprintMode, StacItem};
+use crate::block_store::CogBlockStore;
 use crate::ortho::OrthoOptions;
 use crate::output::select::{
     StacAssetLike, default_band_count, item_stack_names, reads_type, widest_sample_type,
@@ -154,8 +157,23 @@ pub struct ResolvedStatsInput<Q> {
     spatial: bool,
     all_cog: bool,
     multi: bool,
-    grid: Option<(CrsModel, [f64; 4], u32, u32)>,
+    grid: Option<GeoBox>,
     pub bounds: Option<[f64; 4]>,
+}
+
+/// An aligned single-item COG stack can use the native preview statistics renderer.
+pub(super) fn summary_native_grid<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    assets: &[Asset<S>],
+    multi: bool,
+    footprint: EpochFootprintMode,
+    dst_crs: Option<&CrsModel>,
+    ortho: &OrthoOptions,
+) -> Option<GeoBox> {
+    if !multi && (assets.len() <= 1 || (dst_crs.is_none() && all_same_cog_grid(assets))) {
+        return None;
+    }
+    shared_native_grid(ctx, assets, footprint, ortho)
 }
 
 impl<Q: StatsQuery> ResolvedStatsInput<Q> {
@@ -171,7 +189,7 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
         let q = &settings.stats;
         let mut spatial = false;
         let mut math = None;
-        let mut grid = None;
+        let footprint = raw.footprint_mode();
         let polygon = route == StatsRoute::Polygon;
         let needs_stack = q.expr_raw.is_some() || q.algorithm.is_some() || settings.has_asset_expr;
         let (names, assets, entries, slots, multi, all_cog, bounds) = match raw {
@@ -219,30 +237,6 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
                     )
                     .await;
                 let bounds = if polygon { bounds.ok() } else { Some(bounds?) };
-                if let Some(bounds) = bounds
-                    && !polygon
-                {
-                    let (crs, w, h, source, _, epsg, _) =
-                        r.assets[0].crs_and_bounds_with_ortho(ctx, &OrthoOptions::default())?;
-                    let (width, height) = if crate::MaxSize::from_raw(settings.max_size)
-                        == crate::MaxSize::Native
-                    {
-                        let (w, h) = crate::plan::dims::native_window_dims(bounds, source, w, h);
-                        let (w, h) = crate::plan::dims::resolve_query_dims(w, h, q.width, q.height);
-                        (Some(w), Some(h))
-                    } else {
-                        (q.width, q.height)
-                    };
-                    grid = Some(select_multi_epoch_stats_grid(
-                        bounds,
-                        settings.dst_crs,
-                        crs,
-                        epsg,
-                        settings.max_size,
-                        width,
-                        height,
-                    )?);
-                }
                 spatial = check_stats_algorithm(q.algorithm, !polygon)?.1;
                 if let Some(expr) = &r.rewritten_expr
                     && (polygon || !spatial)
@@ -307,12 +301,10 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
         };
         let settings = query.settings();
         let q = &settings.stats;
+        let multi_stack = multi && needs_stack && !polygon;
         let (expressions, hist) = if let Some((compiled, hist)) = math {
             (Some(compiled), hist)
-        } else if route != StatsRoute::Asset
-            && !spatial
-            && (q.algorithm.is_some() || grid.is_some())
-        {
+        } else if route != StatsRoute::Asset && !spatial && (q.algorithm.is_some() || multi_stack) {
             let opts = build_stats_options_with_bands(
                 q,
                 true,
@@ -323,7 +315,7 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
                 .expressions
                 .as_deref()
                 .map(crate::ExprProgram::wrap_all);
-            if grid.is_some() {
+            if multi_stack {
                 (Some(wrapped.unwrap_or_default()), opts.hist_dtype)
             } else {
                 (wrapped, None)
@@ -340,6 +332,66 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
         } else {
             None
         };
+        let pan = q
+            .algorithm
+            .and_then(crate::algorithms::lookup_algorithm)
+            .is_some_and(|alg| alg.id == crate::algorithms::AlgorithmId::Pansharpen);
+        let mut grid = None;
+        if route == StatsRoute::Summary
+            && !pan
+            && let Some(native) = summary_native_grid(
+                ctx,
+                &assets,
+                multi,
+                footprint,
+                settings.dst_crs,
+                &settings.ortho,
+            )
+        {
+            // Plain statistics can sample the full grid beyond the preview render limit.
+            let keep_native = !spatial
+                && expressions.is_none()
+                && settings.max_size == 0
+                && q.width.is_none()
+                && q.height.is_none()
+                && settings.dst_crs.is_none_or(|dst| *dst == native.crs);
+            grid = Some(if keep_native {
+                native
+            } else {
+                scaled_preview_grid(
+                    native,
+                    settings.dst_crs,
+                    settings.max_size,
+                    q.width,
+                    q.height,
+                )?
+            });
+        }
+        if grid.is_none()
+            && multi_stack
+            && let Some(bounds) = bounds
+        {
+            let (crs, w, h, source, _, epsg, _) =
+                assets[0].crs_and_bounds_with_ortho(ctx, &OrthoOptions::default())?;
+            let (width, height) =
+                if crate::MaxSize::from_raw(settings.max_size) == crate::MaxSize::Native {
+                    let (w, h) = crate::plan::dims::native_window_dims(bounds, source, w, h);
+                    let (w, h) = crate::plan::dims::resolve_query_dims(w, h, q.width, q.height);
+                    (Some(w), Some(h))
+                } else {
+                    (q.width, q.height)
+                };
+            let (crs, bbox, w, h) = select_multi_epoch_stats_grid(
+                bounds,
+                settings.dst_crs,
+                crs,
+                epsg,
+                settings.max_size,
+                width,
+                height,
+            )?;
+            grid = Some(GeoBox::from_bbox(bbox, crs, w, h)?);
+        }
         Ok(Self {
             query,
             route,
@@ -366,6 +418,7 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
             let ordered = fanout_per_asset_stats_native(
                 ctx,
                 self.assets,
+                self.grid.as_ref(),
                 &self.entries,
                 &self.options,
                 s.max_size,
@@ -403,8 +456,9 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
         } else {
             None
         };
+        let native_preview = self.grid.is_none();
         let (crs, bbox, w, h) = match self.grid {
-            Some(grid) => grid,
+            Some(grid) => (grid.crs.clone(), grid.bounds(), grid.width, grid.height),
             None => {
                 let i = style
                     .as_ref()
@@ -417,7 +471,7 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
         };
         let alg = q.algorithm.unwrap_or("algorithm");
         if let Some(style) = style {
-            if !self.multi {
+            if native_preview {
                 return eval_single_epoch_spatial_alg_stats_native(
                     ctx,
                     &self.assets,
@@ -464,7 +518,7 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
             self.expressions.unwrap_or_default(),
             bbox,
             &crs,
-            !self.multi,
+            native_preview,
             w,
             h,
             q.resample,

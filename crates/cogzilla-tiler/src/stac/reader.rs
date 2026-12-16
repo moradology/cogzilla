@@ -112,39 +112,8 @@ fn compute_assets_info_with_ortho<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
     Ok(combined)
 }
 
-// Keep the exact footprint and use the finest source spacing on each axis.
-// Identical grids bypass this step to preserve rotation and axis orientation.
-fn combined_grid(
-    base: &DatasetInfo,
-    others: &[DatasetInfo],
-    combine: impl Fn([f64; 4], [f64; 4]) -> [f64; 4],
-) -> Option<GeoBox> {
-    let crs = base.crs.as_ref()?;
-    let mut bounds = None;
-    let (mut dx, mut dy) = (f64::INFINITY, f64::INFINITY);
-    for info in std::iter::once(base).chain(others) {
-        let a = info.native_affine?;
-        let grid = GeoBox::new(crs.clone(), a, info.width, info.height).ok()?;
-        let b = grid.bounds();
-        bounds = Some(bounds.map_or(b, |prev| combine(prev, b)));
-        dx = dx.min(a.a.hypot(a.d));
-        dy = dy.min(a.b.hypot(a.e));
-    }
-    let b = bounds?;
-    if b[0] >= b[2] || b[1] >= b[3] {
-        return None;
-    }
-    let size = GeoBox::from_bbox_resolution_capped(b, crs.clone(), dx, dy, false, u32::MAX).ok()?;
-    GeoBox::from_bbox(b, crs.clone(), size.width, size.height).ok()
-}
-
-fn combine_asset_infos(
-    infos: Vec<DatasetInfo>,
-    names: &[String],
-    fallback_bbox: Option<[f64; 4]>,
-    mode: EpochFootprintMode,
-) -> DatasetInfo {
-    let combine = |cur: [f64; 4], ab: [f64; 4]| match mode {
+fn combine_bounds(mode: EpochFootprintMode, cur: [f64; 4], ab: [f64; 4]) -> [f64; 4] {
+    match mode {
         EpochFootprintMode::Union => [
             cur[0].min(ab[0]),
             cur[1].min(ab[1]),
@@ -157,7 +126,48 @@ fn combine_asset_infos(
             cur[2].min(ab[2]),
             cur[3].min(ab[3]),
         ],
+    }
+}
+
+// Keep the exact footprint and use the finest source spacing on each axis.
+// Identical grids bypass this step to preserve rotation and axis orientation.
+pub(super) fn combined_grid(
+    grids: impl IntoIterator<Item = Option<GeoBox>>,
+    mode: EpochFootprintMode,
+) -> Option<GeoBox> {
+    let mut grids = grids.into_iter();
+    let first = grids.next()??;
+    let spacing = |grid: &GeoBox| {
+        let a = grid.affine;
+        (a.a.hypot(a.d), a.b.hypot(a.e))
     };
+    let mut b = first.bounds();
+    let (mut dx, mut dy) = spacing(&first);
+    let crs = first.crs;
+    for grid in grids {
+        let grid = grid?;
+        if grid.crs != crs {
+            return None;
+        }
+        b = combine_bounds(mode, b, grid.bounds());
+        let (x, y) = spacing(&grid);
+        dx = dx.min(x);
+        dy = dy.min(y);
+    }
+    if b[0] >= b[2] || b[1] >= b[3] {
+        return None;
+    }
+    let size = GeoBox::from_bbox_resolution_capped(b, crs.clone(), dx, dy, false, u32::MAX).ok()?;
+    GeoBox::from_bbox(b, crs, size.width, size.height).ok()
+}
+
+fn combine_asset_infos(
+    infos: Vec<DatasetInfo>,
+    names: &[String],
+    fallback_bbox: Option<[f64; 4]>,
+    mode: EpochFootprintMode,
+) -> DatasetInfo {
+    let combine = |a, b| combine_bounds(mode, a, b);
     let bounds = infos.iter().map(|i| i.bounds_wgs84).reduce(combine);
     let mut infos = infos.into_iter();
     let mut first_info = infos.next();
@@ -170,7 +180,16 @@ fn combine_asset_infos(
         } else if others.iter().any(|i| {
             (i.native_affine, i.width, i.height) != (base.native_affine, base.width, base.height)
         }) {
-            if let Some(grid) = combined_grid(base, others, combine) {
+            let grids = std::iter::once(&*base).chain(others).map(|info| {
+                GeoBox::new(
+                    info.crs.clone()?,
+                    info.native_affine?,
+                    info.width,
+                    info.height,
+                )
+                .ok()
+            });
+            if let Some(grid) = combined_grid(grids, mode) {
                 base.width = grid.width;
                 base.height = grid.height;
                 base.native_affine = Some(grid.affine);
@@ -1208,22 +1227,37 @@ impl<S: CogBlockStore> DatasetReader for StacMultiEpochReader<S> {
         let rewritten_expr = self.rewritten_expr.clone();
         let opts = opts.clone();
         async move {
-            let (w, h) = if opts.size() == crate::MaxSize::Native
-                && let Some(first) = assets.first()
+            let geobox = if let (Some(crs), Some(affine)) = (info.crs, info.native_affine)
+                && affine.is_axis_aligned()
+                && affine.a > 0.
+                && affine.e < 0.
             {
-                let reference = asset_dataset_info_with_ortho(&ctx, first, &opts.ortho)?;
-                let (w, h) = crate::plan::dims::native_window_dims(
-                    info.bounds_wgs84,
-                    reference.bounds_wgs84,
-                    reference.width,
-                    reference.height,
-                );
-                crate::plan::dims::resolve_query_dims(w, h, opts.stats.width, opts.stats.height)
+                let native = GeoBox::new(crs, affine, info.width, info.height)?;
+                super::server_render::scaled_preview_grid(
+                    native,
+                    None,
+                    opts.max_size,
+                    opts.stats.width,
+                    opts.stats.height,
+                )?
             } else {
-                let dim = opts.max_size.clamp(16, 1024);
-                (dim, dim)
+                let (w, h) = if opts.size() == crate::MaxSize::Native
+                    && let Some(first) = assets.first()
+                {
+                    let reference = asset_dataset_info_with_ortho(&ctx, first, &opts.ortho)?;
+                    let (w, h) = crate::plan::dims::native_window_dims(
+                        info.bounds_wgs84,
+                        reference.bounds_wgs84,
+                        reference.width,
+                        reference.height,
+                    );
+                    crate::plan::dims::resolve_query_dims(w, h, opts.stats.width, opts.stats.height)
+                } else {
+                    let dim = opts.max_size.clamp(16, 1024);
+                    (dim, dim)
+                };
+                GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, w, h)?
             };
-            let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, w, h)?;
             let mut read_opts = ReadOpts {
                 bands: BandSelection::All,
                 unscale: opts.unscale,

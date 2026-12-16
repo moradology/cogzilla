@@ -1058,7 +1058,8 @@ mod async_tests {
             .await
             .unwrap();
         let b1_stat = stats.bands.get("b1").expect("b1 stats");
-        assert!(matches!(b1_stat.valid_pixels, StatCount::Int(n) if n > 0));
+        // The overlap is 8 x 16 native pixels, with four nodata columns.
+        assert!(matches!(b1_stat.valid_pixels, StatCount::Int(64)));
         assert!((b1_stat.mean.unwrap() - 25.0).abs() < 1e-2);
 
         // 2. `where(...)` expression switches to Union mode and allows NaN slots in point().

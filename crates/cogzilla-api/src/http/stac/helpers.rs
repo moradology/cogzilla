@@ -244,6 +244,12 @@ pub(super) async fn render_stac_with_plan(
     geobox: &GeoBox,
     plan: &RenderPlan,
 ) -> Result<Bytes, TilerError> {
+    // Resolved multi-asset requests omit the slot map when every slot selects
+    // band 1. StacReader interprets an absent map as all bands of each asset.
+    let slot_bands = slot_bands.or_else(|| {
+        (assets.len() > 1 && assets.iter().any(|asset| asset.band_count() > 1))
+            .then(|| vec![1; assets.len()])
+    });
     let reader = stac_reader_from_assets(engine, item, names, assets, slot_bands, None);
     let out = reader.render(geobox, plan).await?;
     debug_assert_ne!(out.path, RenderPath::Generic);
