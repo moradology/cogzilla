@@ -871,7 +871,8 @@ pub async fn sample_cog_scalar_values_with_ortho<S: CogBlockStore>(
                 nodata_override,
                 unscale,
                 out_kind: SampleType::Float64,
-                return_mask: false,
+                // RawF64 keeps one plane and represents masked elevations as NaN.
+                return_mask: true,
                 as_raw_f64: true,
                 allow_empty: true,
                 ortho,

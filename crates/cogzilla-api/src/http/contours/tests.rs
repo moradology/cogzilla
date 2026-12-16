@@ -178,3 +178,55 @@ async fn stac_contours_preserves_exact_f64_precision_and_rejects_complex() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn stac_contours_apply_internal_mask_even_when_output_mask_is_disabled() {
+    use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
+
+    let bbox = [0., 0., 2., 2.];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("masked.tif");
+    std::fs::write(
+        &path,
+        write_geotiff_typed_f64(
+            &[9., f64::NAN, 9., f64::NAN],
+            1,
+            cogzilla_tiler::SampleType::Int32,
+            GeoTiffGridSpec::uncompressed(2, 2, bbox, 4326, true),
+        ),
+    )
+    .unwrap();
+    let engine = Arc::new(TileEngine::new(1024 * 1024));
+    let cog = engine
+        .store
+        .open_uri(&path.to_string_lossy())
+        .await
+        .unwrap();
+    assert!(cog.index.full_res().mask_ifd.is_some());
+    let stac = StacContourCogs {
+        cogs: vec![cog],
+        slot_bands: None,
+        pq: parse_query(Some("return_mask=false")),
+        slot_epochs: vec![1],
+        referenced_epochs: vec![1],
+        footprint_mode: crate::stac::EpochFootprintMode::Union,
+    };
+    let values = render_stac_scalar_grid(
+        &engine,
+        &stac,
+        &ScalarGridSpec {
+            bbox,
+            crs: &CrsModel::WGS84,
+            w: 2,
+            h: 2,
+            resample: ResampleMode::Nearest,
+            ortho: &cogzilla_tiler::ortho::OrthoOptions::default(),
+            label: "masked STAC contour",
+        },
+    )
+    .await
+    .unwrap()
+    .into_f64_vec();
+    assert_eq!([values[0], values[2]], [9., 9.]);
+    assert!(values[1].is_nan() && values[3].is_nan());
+}

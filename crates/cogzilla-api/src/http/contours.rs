@@ -305,41 +305,22 @@ async fn render_stac_scalar_grid(
             .as_deref()
             .and_then(|sb| sb.get(usize::from(*band_1based).saturating_sub(1)).copied())
             .unwrap_or(*band_1based);
-        let raw = cogzilla_tiler::bbox::render_exact_f64_array_with_ortho(
+        return cogzilla_tiler::vector::sample_cog_scalar_values_with_ortho(
             &engine.tiler,
-            &stac.cogs[0],
-            &cogzilla_tiler::bbox::ExactF64RenderRequest {
-                bbox,
-                dst_crs: crs,
-                native_preview: false,
+            &stac.cogs,
+            &cogzilla_tiler::vector::CogScalarGridRequest {
+                render_bbox: bbox,
+                grid_crs: crs,
                 width: w,
                 height: h,
-                poly_mask: None,
-                bands_1based: &[phys_band],
+                bands: &cogzilla_tiler::RenderPlan::single_band(phys_band).style,
                 resample,
                 nodata_override: None,
                 unscale: stac.pq.unscale,
-                out_kind: cogzilla_tiler::SampleType::Float64,
-                return_mask: false,
-                as_raw_f64: true,
-                allow_empty: true,
                 ortho,
             },
         )
-        .await?;
-        let expected_len = (w as usize).saturating_mul(h as usize);
-        if raw.len() != expected_len * 8 {
-            return Err(TilerError::BadRequest(format!(
-                "unexpected {label} f64 byte length {} (expected {})",
-                raw.len(),
-                expected_len * 8
-            )));
-        }
-        let mut out = Vec::with_capacity(expected_len);
-        for &chunk in raw.as_chunks::<8>().0 {
-            out.push(f64::from_le_bytes(chunk));
-        }
-        return Ok(ScalarGridValues::F64(out));
+        .await;
     }
     let raw = cogzilla_tiler::stac::tile_helpers::render_stac_bbox_opt_with_ortho(
         &engine.tiler,
