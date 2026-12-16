@@ -638,6 +638,10 @@ pub trait ArrayRuleQuery {
     fn has_expr_raw(&self) -> bool;
     fn has_asset_exprs(&self) -> bool;
     fn unscale(&self) -> bool;
+    /// One-based source bands in output order, empty for the default selection.
+    fn bidx(&self) -> &[u16] {
+        &[]
+    }
     fn is_resampled(&self) -> bool;
     fn is_shown(&self) -> bool;
 }

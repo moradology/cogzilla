@@ -1,7 +1,7 @@
 //! NumPy v1.0 `.npy` array serialization and retyping.
 
 use bytes::{BufMut, Bytes, BytesMut};
-use cogzilla_raster::SampleType;
+use cogzilla_raster::{NodataFill, SampleType};
 
 /// Encode a 64-byte-aligned NumPy v1.0 `.npy` header for a C-contiguous array of the
 /// dtype `descr` (`<f4`, `|u1`, ...) and of `shape`: the magic, the version, the length of
@@ -247,13 +247,14 @@ pub fn retype_f32_npy(npy: &[u8], kind: SampleType, mask: bool) -> Option<Bytes>
 /// [`retype_f32_npy`], each value (not the mask) passed through `prepare` before it is cast:
 /// how an algorithm rounds or wraps it into `kind`. `nodata_fill` is substituted for per-band
 /// `NaN`s on pixels whose dataset mask is valid (#636).
-pub fn retype_f32_npy_with(
+pub fn retype_f32_npy_with<'a>(
     npy: &[u8],
     kind: SampleType,
     mask: bool,
-    nodata_fill: Option<f64>,
+    nodata_fill: impl Into<NodataFill<'a>>,
     prepare: impl Fn(f64) -> f64,
 ) -> Option<Bytes> {
+    let nodata_fill = nodata_fill.into();
     let (shape, start) = f32_npy_shape(npy)?;
     let [planes, height, width] = shape[..] else {
         return None;
@@ -274,23 +275,12 @@ pub fn retype_f32_npy_with(
         .enumerate()
         .map(|(i, v)| {
             let x = f64::from(f32::from_le_bytes([v[0], v[1], v[2], v[3]]));
-            let val = if !mask && x.is_nan() {
-                nodata_fill.unwrap_or(x)
+            let val = if x.is_nan() {
+                let mask_sample = mask_slice
+                    .map(|ms| f64::from(f32::from_le_bytes(ms.as_chunks::<4>().0[i % pixels])));
+                nodata_fill.missing(i / pixels, mask_sample)
             } else {
-                let mask_sample = if x.is_nan() {
-                    mask_slice.map(|ms| {
-                        let off = (i % pixels) * 4;
-                        f64::from(f32::from_le_bytes([
-                            ms[off],
-                            ms[off + 1],
-                            ms[off + 2],
-                            ms[off + 3],
-                        ]))
-                    })
-                } else {
-                    None
-                };
-                retype_value_with_mask(x, mask_sample, nodata_fill)
+                x
             };
             prepare(val)
         });

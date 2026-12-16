@@ -8,6 +8,7 @@ struct MockQuery {
     has_expr_raw: bool,
     has_asset_exprs: bool,
     unscale: bool,
+    bidx: Vec<u16>,
     is_resampled: bool,
     is_shown: bool,
     expr: Option<String>,
@@ -30,6 +31,9 @@ impl ArrayRuleQuery for MockQuery {
     fn unscale(&self) -> bool {
         self.unscale
     }
+    fn bidx(&self) -> &[u16] {
+        &self.bidx
+    }
     fn is_resampled(&self) -> bool {
         self.is_resampled
     }
@@ -41,18 +45,23 @@ impl ArrayRuleQuery for MockQuery {
 #[derive(Clone)]
 struct MockAsset {
     sample_type: SampleType,
+    transforms: &'static [(f64, f64)],
     nodata: Option<f64>,
 }
 
 impl StacAssetLike for MockAsset {
     fn asset_band_count(&self) -> u16 {
-        1
+        self.transforms.len() as u16
     }
     fn asset_sample_type(&self) -> SampleType {
         self.sample_type
     }
-    fn asset_scale_offset(&self, _band_0based: usize) -> (f32, f32) {
-        (1.0, 0.0)
+    fn asset_scale_offset(&self, band: usize) -> (f32, f32) {
+        let (s, o) = self.transforms[band];
+        (s as f32, o as f32)
+    }
+    fn asset_scale_offset_f64(&self, band: usize) -> (f64, f64) {
+        self.transforms[band]
     }
     fn asset_nodata_f64(&self) -> Option<f64> {
         self.nodata
@@ -330,6 +339,7 @@ fn shown_array_bytes_rejects_invalid_or_truncated_npy() {
 fn apply_array_asked_handles_typed_shown_empty_and_non_f32() {
     let npy = make_f32_npy(&[vec![10.0, 20.0, f32::NAN, 40.0]], 2, 2);
     let assets = [MockAsset {
+        transforms: &[(1., 0.)],
         sample_type: SampleType::Uint8,
         nodata: Some(0.0),
     }];
@@ -407,11 +417,76 @@ fn apply_array_asked_handles_typed_shown_empty_and_non_f32() {
 }
 
 #[test]
+fn unscale_retypes_missing_samples_in_selected_band_order() {
+    let asset = MockAsset {
+        sample_type: SampleType::Int16,
+        transforms: &[(1., 0.), (0.01, 0.), (2., -3.)],
+        nodata: Some(-9999.),
+    };
+    assert_eq!(
+        unscaled_nodata(&asset, &[], None),
+        [-9999., -9999. * 0.01, -20001.]
+    );
+    let q = MockQuery {
+        unscale: true,
+        bidx: vec![3, 1, 2, 3],
+        ..Default::default()
+    };
+    // The query sentinel replaces the file sentinel. The first pixel is
+    // partially valid, the second is fully masked.
+    let nan = f32::NAN;
+    let npy = make_f32_npy(
+        &[
+            vec![nan, nan],
+            vec![0., nan],
+            vec![nan, nan],
+            vec![nan, nan],
+            vec![255., 0.],
+        ],
+        1,
+        2,
+    );
+    let asked = build_array_asked(
+        &q,
+        Some(&"a.npy"),
+        vec![],
+        None,
+        true,
+        None,
+        Some(-100.),
+        None,
+    );
+    let out = apply_array_asked(
+        asked,
+        &[asset],
+        None,
+        npy,
+        |_| Default::default(),
+        |_, _, _| Ok(None),
+    )
+    .unwrap();
+    let (_, start) = f32_npy_shape(&out).unwrap();
+    let values: Vec<_> = out[start..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
+        .collect();
+    for (plane, expected) in [-203., 0., -1., -203., f32::MAX].into_iter().enumerate() {
+        assert_eq!(values[plane * 2], expected);
+    }
+    assert!((0..4).all(|plane| values[plane * 2 + 1].is_nan()));
+    assert_eq!(values[9], f32::MIN);
+}
+
+#[test]
 fn apply_array_asked_unscale_return_mask_false_preserves_nan_nodata() {
     // When unscale=true and return_mask=false, invalid pixels must remain NaN instead of
     // being filled with the raw pre-unscale integer nodata sentinel.
     let npy = make_f32_npy(&[vec![1.5, f32::NAN, 3.25, 4.0]], 2, 2);
     let assets = [MockAsset {
+        transforms: &[(1., 0.)],
         sample_type: SampleType::Int16,
         nodata: Some(-9999.0),
     }];

@@ -204,6 +204,46 @@ fn retype_f32_geotiff_replaces_nan_with_zero_on_valid_masked_pixels() {
 }
 
 #[test]
+fn retype_planar_float_uses_output_band_fills_before_casting() {
+    // Two planar data strips and a mask. The last pixel is fully absent.
+    let nan = f32::NAN;
+    let input = RawTiffBuilder::new(3, 1)
+        .geo_4326_bbox([0., 0., 3., 1.])
+        .bands(3)
+        .planar(2)
+        .bps(32)
+        .sample_format(3)
+        .extra_samples(2)
+        .tiles_bytes(vec![
+            f32s(&[nan, 1., nan]),
+            f32s(&[0., nan, nan]),
+            f32s(&[255., 255., 0.]),
+        ])
+        .build();
+    let out = retype_f32_geotiff_with_options(
+        &input,
+        T::Float32,
+        true,
+        NodataFill::PerBand(&[-20001., -99.99]),
+        |v| v,
+        Default::default(),
+    )
+    .unwrap();
+    let idx = crate::parse_cog(&out).unwrap();
+    let ifd = idx.full_res();
+    assert!(idx.nodata_raw.is_none());
+    assert_eq!(ifd.planar_config, crate::PlanarConfig::Planar);
+    assert_eq!(
+        decode_mask_ifd_pixels(&out, ifd.mask_ifd.as_ref().unwrap()).unwrap(),
+        [255, 255, 0]
+    );
+    for (band, expected) in [[-20001., 1., nan], [0., -99.99, nan]].iter().enumerate() {
+        let off = ifd.tile_offsets[band] as usize;
+        assert_eq!(&out[off..off + 12], f32s(expected));
+    }
+}
+
+#[test]
 fn retype_npy_and_geotiff_agree_across_both_mask_conventions() {
     let bbox = [0.0, 0.0, 2.0, 1.0];
     // Both mask conventions: (255.0 / 0.0) and (f32::MAX / f32::MIN).

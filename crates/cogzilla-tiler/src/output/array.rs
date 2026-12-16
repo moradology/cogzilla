@@ -9,7 +9,7 @@ use cogzilla_kernel::pixel_selection::{Selected, Selection};
 use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormapLookup, encode_npy_header, f32_npy_shape,
 };
-use cogzilla_raster::SampleType;
+use cogzilla_raster::{NodataFill, SampleType};
 
 use crate::TilerError;
 use crate::array_type::{ArrayRule, ArrayRuleQuery};
@@ -335,8 +335,29 @@ pub fn shown_array_bytes(
     ))
 }
 
+/// A valid dataset pixel can still be missing individual bands (#3256).
+/// Restore each sentinel in the same units and order as the selected samples.
+fn unscaled_nodata(
+    asset: &impl StacAssetLike,
+    bidx: &[u16],
+    query_nodata: Option<f64>,
+) -> Vec<f64> {
+    let nd = query_nodata
+        .or_else(|| asset.asset_nodata_f64())
+        .unwrap_or(f64::NAN);
+    let unscale = |b: u16| {
+        let (scale, offset) = asset.asset_scale_offset_f64(usize::from(b.saturating_sub(1)));
+        nd * scale + offset
+    };
+    if bidx.is_empty() {
+        (1..=asset.asset_band_count()).map(unscale).collect()
+    } else {
+        bidx.iter().copied().map(unscale).collect()
+    }
+}
+
 /// Apply [`ArrayAsked`] over already-opened `assets`.
-pub fn apply_array_asked<Q, A: StacAssetLike>(
+pub fn apply_array_asked<Q: ArrayRuleQuery, A: StacAssetLike>(
     asked: Option<ArrayAsked<Q>>,
     assets: &[A],
     expression_override: Option<&str>,
@@ -355,22 +376,31 @@ pub fn apply_array_asked<Q, A: StacAssetLike>(
         return asked.fallback(data, geotiff_opts);
     }
     match asked {
-        ArrayAsked::Typed(rule, _, expression, mask, stages, query_nodata, pq) => {
+        ArrayAsked::Typed(rule, entries, expression, mask, stages, query_nodata, pq) => {
             let reads: Vec<_> = assets
                 .iter()
                 .map(StacAssetLike::asset_sample_type)
                 .collect();
+            let expression = expression_override.or(expression.as_deref());
             let kind = match &stages {
                 Some((own, request)) if own.len() == reads.len() => {
                     rule.staged_kind(&reads, own, request)
                 }
-                _ => rule.kind(&reads, expression_override.or(expression.as_deref())),
+                _ => rule.kind(&reads, expression),
             };
             let rounding = kind.and_then(|k| rule.rounding(k));
-            let nodata_fill = if matches!(rule, ArrayRule::Data { unscale: false, .. })
-                && expression_override.or(expression.as_deref()).is_none()
+            let direct = expression.is_none();
+            let fills;
+            let nodata_fill = if direct
+                && mask
+                && matches!(rule, ArrayRule::Data { unscale: true, .. })
+                && entries.is_empty()
+                && let [asset] = assets
             {
-                query_nodata.or_else(|| {
+                fills = unscaled_nodata(asset, pq.bidx(), query_nodata);
+                NodataFill::PerBand(&fills)
+            } else if direct && matches!(rule, ArrayRule::Data { unscale: false, .. }) {
+                NodataFill::Uniform(query_nodata.or_else(|| {
                     // A GeoTIFF tag applies to all bands and pixels, so both STAC
                     // stacks and mosaics require agreement across assets. A
                     // single COG satisfies this check trivially.
@@ -385,9 +415,9 @@ pub fn apply_array_asked<Q, A: StacAssetLike>(
                         return None;
                     }
                     Some(first)
-                })
+                }))
             } else {
-                None
+                NodataFill::Uniform(None)
             };
             Ok(array_in_its_type_rounded(
                 data,
@@ -436,6 +466,7 @@ pub async fn apply_mosaic_array_asked<Q, A, F, Fut>(
     ) -> Result<Option<Bytes>, TilerError>,
 ) -> Result<Bytes, TilerError>
 where
+    Q: ArrayRuleQuery,
     A: StacAssetLike,
     F: FnOnce(usize) -> Fut,
     Fut: Future<Output = Vec<A>>,

@@ -33,6 +33,9 @@ impl cogzilla_tiler::array_type::ArrayRuleQuery for ParsedQuery {
     fn unscale(&self) -> bool {
         self.unscale
     }
+    fn bidx(&self) -> &[u16] {
+        &self.bidx
+    }
     fn is_resampled(&self) -> bool {
         self.resample != ResampleMode::Nearest || self.reproject != ResampleMode::Nearest
     }
