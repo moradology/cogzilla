@@ -115,3 +115,74 @@ fn uncompressed_ycbcr_1x1_advertises_honest_rgb_colorinterp_1698() {
     let colorinterp = infer_colorinterp(cog_idx.full_res(), false);
     assert_eq!(colorinterp, vec!["red", "green", "blue"]);
 }
+
+// GDAL COG driver, 257x17 Byte EPSG:3857, DEFLATE, BLOCKSIZE=128,
+// OVERVIEW_COUNT=2, internal mask, BIGTIFF=NO/YES. Both pass rio-cogeo 7.0.4 strict.
+const MASKED_COGS: [&[u8]; 2] = [
+    include_bytes!("fixtures/classic.tif"),
+    include_bytes!("fixtures/big.tif"),
+];
+
+fn check_validation(index: cogzilla_tiff::CogIndex, expected: Option<&str>) {
+    let ctx = TilerContext::new(MemoryByteStore::new(), 1024 * 1024);
+    let cog = OpenedCog::from_index(9010, "mem://masked.tif", index);
+    for strict in [false, true] {
+        let v = build_cog_validate(&ctx, &cog, &cog.uri, strict).unwrap();
+        assert_eq!(v["Profile"]["InternalMask"], true);
+        assert_eq!(v["COG"], expected.is_none(), "{v}");
+        let errors = v["COG_errors"].as_array().unwrap();
+        assert_eq!(errors.len(), usize::from(expected.is_some()), "{v}");
+        if let Some(msg) = expected {
+            assert!(errors[0].as_str().unwrap().contains(msg), "{v}");
+        }
+    }
+}
+
+#[test]
+fn validate_overview_directory_order() {
+    for bytes in MASKED_COGS {
+        let index = cogzilla_tiff::parse_cog(bytes).unwrap();
+        let width = if index.is_bigtiff { 8 } else { 4 };
+        let first = index.ifd_offsets[1] as usize;
+        let second = index.ifd_offsets[2] as usize;
+        check_validation(index, None);
+
+        // These little-endian fixtures have two adjacent equal-size overview directories.
+        // Move them and relink the preceding mask and finer overview, leaving blocks intact.
+        let mut reversed = bytes.to_vec();
+        let end = second + (second - first);
+        reversed[first..end].rotate_left(second - first);
+        reversed[first - width..first].copy_from_slice(&(second as u64).to_le_bytes()[..width]);
+        reversed[end - width..end].copy_from_slice(&(first as u64).to_le_bytes()[..width]);
+        let index = cogzilla_tiff::parse_cog(&reversed).unwrap();
+        check_validation(index, Some("overview IFD offset"));
+    }
+}
+
+#[test]
+fn validate_overview_decimation() {
+    for bytes in MASKED_COGS {
+        let mut index = cogzilla_tiff::parse_cog(bytes).unwrap();
+        assert_eq!((index.ifds[0].width, index.ifds[0].height), (257, 17));
+        Arc::make_mut(&mut index.ifds)[1].width = 201;
+        check_validation(index.clone(), Some("Invalid Decimation 1"));
+        Arc::make_mut(&mut index.ifds)[1].width = 65;
+        check_validation(index, None);
+    }
+}
+
+#[test]
+fn validate_gdal_ghost_header() {
+    for bytes in MASKED_COGS {
+        let mut edited = bytes.to_vec();
+        let at = edited.windows(4).position(|s| s == b"NO\n ").unwrap();
+        edited[at..at + 4].copy_from_slice(b"YES\n");
+        let index = cogzilla_tiff::parse_cog(&edited).unwrap();
+        check_validation(index, Some("KNOWN_INCOMPATIBLE_EDITION=YES"));
+        let header = cogzilla_tiff::HeaderBytes::with_chunk(0, edited);
+        let cogzilla_tiff::HeaderParse::Complete(index) = header.parse().unwrap() else {
+            panic!("complete fixture");
+        };
+        check_validation(*index, Some("KNOWN_INCOMPATIBLE_EDITION=YES"));
+    }
+}
