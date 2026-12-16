@@ -41,6 +41,48 @@ fn geotiff_single_band_plan() -> RenderPlan {
 }
 
 #[cfg(feature = "writer")]
+#[test]
+fn encode_raster_buffer_keeps_typed_alpha_when_requested() {
+    let geobox = GeoBox::from_bbox([0., 0., 2., 1.], CrsModel::WGS84, 2, 1).unwrap();
+    let mut floats = AlignedF32Slab::new_uninit(2);
+    floats.as_mut_slice().copy_from_slice(&[1., 2.]);
+    for (data, expected_alpha) in [
+        (RasterPlanes::U8(vec![1, 2]), vec![255, 0]),
+        (RasterPlanes::U16(vec![1, 2]), vec![255, 0, 0, 0]),
+        (
+            RasterPlanes::F32(floats),
+            [255.0_f32.to_le_bytes(), 0.0_f32.to_le_bytes()].concat(),
+        ),
+    ] {
+        let sample = data.sample_type();
+        let buf = RasterBuffer::try_new(
+            geobox.clone(),
+            RasterStorage::ContiguousChw { bands: 1, data },
+            RasterMask::AlphaU8(vec![255, 0]),
+            vec![BandMeta::default()],
+        )
+        .unwrap();
+        for return_mask in [true, false] {
+            let plan = geotiff_single_band_plan().with_return_mask(return_mask);
+            let out = encode_raster_buffer(&buf, &plan).unwrap();
+            let index = cogzilla_tiff::parse_cog(&out.bytes).unwrap();
+            let image = index.full_res();
+            assert_eq!(image.sample_type, sample);
+            assert!(image.mask_ifd.is_none());
+            if return_mask {
+                assert_eq!(image.samples_per_pixel, 2);
+                assert_eq!(image.extra_samples, [2]);
+                let (start, len) = image.tile_byte_range(0, 0, 1).unwrap();
+                assert_eq!(&out.bytes[start as usize..][..len as usize], expected_alpha);
+            } else {
+                assert_eq!(image.samples_per_pixel, 1);
+                assert!(image.extra_samples.is_empty());
+            }
+        }
+    }
+}
+
+#[cfg(feature = "writer")]
 #[tokio::test]
 async fn geotiff_buffer_mask_combines_source_alpha_and_effective_nodata() {
     let store = MemoryByteStore::new();
@@ -54,7 +96,6 @@ async fn geotiff_buffer_mask_combines_source_alpha_and_effective_nodata() {
     let ctx = Arc::new(TilerContext::new(store, 1 << 20));
     let reader = CogReader::open(ctx, "mem://gray-alpha.tif").await.unwrap();
     let grid = Target::preview(0).geobox(|| reader.try_info()).unwrap();
-    let plan = geotiff_single_band_plan().with_return_mask(true);
     for (nodata_override, expected) in [(None, [0, 255, 0]), (Some(1.), [255, 0, 0])] {
         let opts = ReadOpts {
             resample: ResampleMode::Nearest,
@@ -63,7 +104,12 @@ async fn geotiff_buffer_mask_combines_source_alpha_and_effective_nodata() {
         };
         let buf = reader.read(&grid, &opts).await.unwrap();
         assert_eq!(buf.mask().to_alpha_vec(3), expected);
-        let out = encode_raster_buffer(&buf, &plan).unwrap();
+        let out = encode_geotiff_from_buffer(
+            &buf,
+            GeoTiffWriteOptions::default(),
+            GeoTiffBufferMask::Internal,
+        )
+        .unwrap();
         let index = cogzilla_tiff::parse_cog(&out.bytes).unwrap();
         assert_eq!(index.nodata_f64, None);
         assert_eq!(index.full_res().samples_per_pixel, 1);

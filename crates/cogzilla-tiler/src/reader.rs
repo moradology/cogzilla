@@ -858,14 +858,82 @@ fn write_raster_planes_le(out: &mut bytes::BytesMut, planes: &RasterPlanes, coun
     }
 }
 
-fn encode_geotiff_from_buffer(
+#[cfg(feature = "writer")]
+fn write_mask_plane_le(out: &mut bytes::BytesMut, alpha: &[u8], sample: GeoTiffSample) {
+    match sample {
+        GeoTiffSample::U8 => {
+            for &a in alpha {
+                out.extend_from_slice(&[if a != 0 { 255u8 } else { 0u8 }]);
+            }
+        }
+        GeoTiffSample::I8 => {
+            for &a in alpha {
+                out.extend_from_slice(&(if a != 0 { 127i8 } else { 0i8 }).to_le_bytes());
+            }
+        }
+        GeoTiffSample::U16 => {
+            for &a in alpha {
+                out.extend_from_slice(&(if a != 0 { 255u16 } else { 0u16 }).to_le_bytes());
+            }
+        }
+        GeoTiffSample::I16 => {
+            for &a in alpha {
+                out.extend_from_slice(&(if a != 0 { 255i16 } else { 0i16 }).to_le_bytes());
+            }
+        }
+        GeoTiffSample::U32 => {
+            for &a in alpha {
+                out.extend_from_slice(&(if a != 0 { 255u32 } else { 0u32 }).to_le_bytes());
+            }
+        }
+        GeoTiffSample::I32 => {
+            for &a in alpha {
+                out.extend_from_slice(&(if a != 0 { 255i32 } else { 0i32 }).to_le_bytes());
+            }
+        }
+        GeoTiffSample::U64 => {
+            for &a in alpha {
+                out.extend_from_slice(&(if a != 0 { 255u64 } else { 0u64 }).to_le_bytes());
+            }
+        }
+        GeoTiffSample::I64 => {
+            for &a in alpha {
+                out.extend_from_slice(&(if a != 0 { 255i64 } else { 0i64 }).to_le_bytes());
+            }
+        }
+        GeoTiffSample::F32 => {
+            for &a in alpha {
+                out.extend_from_slice(&(if a != 0 { 255.0f32 } else { 0.0f32 }).to_le_bytes());
+            }
+        }
+        GeoTiffSample::F64 => {
+            for &a in alpha {
+                out.extend_from_slice(&(if a != 0 { 255.0f64 } else { 0.0f64 }).to_le_bytes());
+            }
+        }
+    }
+}
+
+/// How to store pixel validity when exporting a raster buffer to GeoTIFF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeoTiffBufferMask {
+    /// Keep the source nodata tag without writing a mask.
+    None,
+    /// Append a binary alpha band in the data sample type, as in [`encode_raster_buffer`].
+    Alpha,
+    /// Write a 1-bit dataset mask instead of a nodata tag, preserving the data band count.
+    Internal,
+}
+
+/// Encode all bands of a [`RasterBuffer`] with explicit GeoTIFF mask placement.
+pub fn encode_geotiff_from_buffer(
     buf: &RasterBuffer,
     opts: GeoTiffWriteOptions,
-    return_mask: bool,
+    placement: GeoTiffBufferMask,
 ) -> Result<EncodedOutput, TilerError> {
     #[cfg(not(feature = "writer"))]
     {
-        let _ = (buf, opts, return_mask);
+        let _ = (buf, opts, placement);
         return Err(TilerError::BadRequest(
             "GeoTIFF encoding requires the `writer` feature".into(),
         ));
@@ -895,9 +963,11 @@ fn encode_geotiff_from_buffer(
         let data_bands = u16::try_from(bands)
             .map_err(|_| TilerError::BadRequest(format!("too many bands for GeoTIFF: {bands}")))?;
 
-        // GDAL does not use floating-point alpha for data-band validity. Keep the
-        // buffer mask independent of both sample type and the source nodata value.
-        let mask = return_mask.then(|| buf.mask.to_alpha_vec(n));
+        let alpha = placement == GeoTiffBufferMask::Alpha;
+        let total_bands = data_bands.checked_add(u16::from(alpha)).ok_or_else(|| {
+            TilerError::BadRequest(format!("too many bands for GeoTIFF: {bands}"))
+        })?;
+        let mask = (placement == GeoTiffBufferMask::Internal).then(|| buf.mask.to_alpha_vec(n));
         let write_with_spec = |sample: GeoTiffSample,
                                write_data: &mut dyn FnMut(&mut bytes::BytesMut)|
          -> Result<bytes::Bytes, TilerError> {
@@ -907,11 +977,14 @@ fn encode_geotiff_from_buffer(
             } else {
                 GeoTiffPhotometric::MinIsBlack
             };
-            let extra = vec![0; usize::from(data_bands - if is_rgb { 3 } else { 1 })];
+            let mut extra = vec![0; usize::from(data_bands - if is_rgb { 3 } else { 1 })];
+            if alpha {
+                extra.push(2); // Unassociated alpha.
+            }
             let spec = GeoTiffSpec {
                 width: w as u32,
                 height: h as u32,
-                bands: data_bands,
+                bands: total_bands,
                 sample,
                 sample_format_tag: true,
                 layout: GeoTiffLayout::Planar,
@@ -921,8 +994,13 @@ fn encode_geotiff_from_buffer(
                 bbox: buf.geobox.bounds(),
                 epsg,
             };
-            try_write_geotiff_affine_with_options_and_mask(&spec, affine, opts, mask, write_data)
-                .map_err(|e| TilerError::BadRequest(e.to_string()))
+            try_write_geotiff_affine_with_options_and_mask(&spec, affine, opts, mask, |out| {
+                write_data(out);
+                if alpha {
+                    write_mask_plane_le(out, &buf.mask.to_alpha_vec(n), sample);
+                }
+            })
+            .map_err(|e| TilerError::BadRequest(e.to_string()))
         };
 
         let bytes = match &buf.storage {
@@ -1029,7 +1107,12 @@ fn encode_raster_buffer_validated(
             ));
         }
         ValidatedProduct::GeoTiff(opts) => {
-            return encode_geotiff_from_buffer(buf, opts, plan.return_mask);
+            let placement = if plan.return_mask {
+                GeoTiffBufferMask::Alpha
+            } else {
+                GeoTiffBufferMask::None
+            };
+            return encode_geotiff_from_buffer(buf, opts, placement);
         }
         ValidatedProduct::Numeric(fmt @ (OutputFormat::RawF64 | OutputFormat::NpyF64)) => {
             let shape = crate::buffer::ChwShape::new(c, h, w);

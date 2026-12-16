@@ -438,7 +438,8 @@ pub use crate::plan::{
 #[cfg(feature = "zonal")]
 pub use crate::plan::{DatasetStatistics, DatasetStatsOpts};
 pub use crate::reader::{
-    Dataset, DatasetReader, DatasetStore, encode_raster_buffer, render_via_read,
+    Dataset, DatasetReader, DatasetStore, GeoTiffBufferMask, encode_geotiff_from_buffer,
+    encode_raster_buffer, render_via_read,
 };
 #[cfg(feature = "stac")]
 pub use crate::stac::assets::{OpenStacAssetsOpts, ResolvedAssets, StacRasterAsset};

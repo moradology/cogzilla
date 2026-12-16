@@ -97,14 +97,11 @@ fn raster_array_crs_matches_geobox_crs_for_utm() {
 }
 
 #[test]
-fn cog_band_indices_match_one_based_range() {
+fn cog_band_count_fits_nonzero_u16() {
     for n in [0, 1, 2, 3, 255, 65535, 65536, 65537, usize::MAX] {
-        let result = cog_band_indices(n);
+        let result = validate_cog_band_count(n);
         if (1..=65535).contains(&n) {
-            assert!(
-                result.unwrap().into_iter().map(usize::from).eq(1..=n),
-                "n={n}"
-            );
+            result.unwrap();
         } else {
             assert!(result.unwrap_err().contains(&n.to_string()));
         }
@@ -204,6 +201,40 @@ fn to_cog_bytes_preserves_dataset_mask_across_bands() {
             &raw[start..start + len as usize],
             &[0b1010_0000, 0b0100_0000]
         );
+    });
+}
+
+#[test]
+fn to_cog_bytes_preserves_internal_mask_in_overview() {
+    Python::initialize();
+    Python::attach(|py| {
+        let grid = GeoBox::from_bbox([0., 0., 32., 32.], CrsModel::WGS84, 32, 32).unwrap();
+        let arr = PyRasterArray::from_buffer(
+            RasterBuffer::try_new(
+                grid,
+                RasterStorage::ContiguousChw {
+                    bands: 1,
+                    data: RasterPlanes::U8([0, 1, 2, 3].repeat(256)),
+                },
+                RasterMask::AlphaU8([255, 0, 0, 0].repeat(256)),
+                meta_with_nodata(&[Some(0.)]),
+            )
+            .unwrap(),
+        );
+        let bytes = arr.to_cog_bytes(py, "none", 1, Some(16), true).unwrap();
+        let raw = bytes.as_bytes();
+        let index = cogzilla_tiff::parse_cog(raw).unwrap();
+        assert_eq!(index.nodata_f64, None);
+        assert_eq!(index.ifds.len(), 2);
+        // Each 2x2 footprint with at least one valid pixel stays valid.
+        for (image, packed) in index.ifds.iter().zip([0b1000_1000, 0b1010_1010]) {
+            assert_eq!(image.samples_per_pixel, 1);
+            assert!(image.extra_samples.is_empty());
+            let mask = image.mask_ifd.as_ref().unwrap();
+            assert_eq!(mask.bits_per_sample, 1);
+            let (offset, len) = mask.tile_byte_range(0).unwrap();
+            assert_eq!(&raw[offset as usize..][..len as usize], &[packed; 32]);
+        }
     });
 }
 
