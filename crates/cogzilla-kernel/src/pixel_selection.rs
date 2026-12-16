@@ -125,22 +125,28 @@ impl Selection {
         matches!(self, Self::LastBandLow | Self::LastBandHigh)
     }
 
-    /// Whether the GPU mosaic path can composite this method (mirrors the GPU wire mapping).
+    /// The `method` wire code written into `mosaic.wgsl`, or `None` for CPU-only methods
+    /// (`LastBand*`, `Quality*`).
+    pub const fn gpu_mode(self) -> Option<u32> {
+        match self {
+            Self::First => Some(0),
+            Self::Highest => Some(1),
+            Self::Lowest => Some(2),
+            Self::Mean => Some(3),
+            Self::Median => Some(4),
+            Self::Stdev => Some(5),
+            Self::Count => Some(6),
+            Self::Percentile(_) => Some(7),
+            Self::Iqr => Some(8),
+            Self::Medoid => Some(9),
+            Self::LastBandLow | Self::LastBandHigh | Self::QualityHigh | Self::QualityLow => None,
+        }
+    }
+
+    /// Whether the GPU mosaic path can composite this method (derived from [`Self::gpu_mode`]).
     /// Last-band and quality-score methods are CPU-only.
     pub const fn gpu_capable(self) -> bool {
-        match self {
-            Self::First
-            | Self::Highest
-            | Self::Lowest
-            | Self::Mean
-            | Self::Median
-            | Self::Stdev
-            | Self::Count
-            | Self::Percentile(_)
-            | Self::Iqr
-            | Self::Medoid => true,
-            Self::LastBandLow | Self::LastBandHigh | Self::QualityHigh | Self::QualityLow => false,
-        }
+        self.gpu_mode().is_some()
     }
 
     /// Whether the method requires an explicit quality score formula (`quality_expr`).

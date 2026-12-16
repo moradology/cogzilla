@@ -24,8 +24,7 @@ use crate::stac::item::EpochFootprintMode;
 use crate::stac::multi_asset::{le_bytes_to_f32_vec, render_mixed_raster_bbox_with_ortho};
 use crate::stac::native_assets::NativeStacAsset;
 use crate::stac::server_helpers::{
-    aspect_preserving_dims, empty_alg_stats_map, empty_expr_stats_map, raw_f32_planes_to_stats_map,
-    resolve_query_dims,
+    empty_alg_stats_map, empty_expr_stats_map, raw_f32_planes_to_stats_map, resolve_query_dims,
 };
 use crate::statistics::{
     compute_statistics_with_options, compute_statistics_with_options_and_ortho,
@@ -615,6 +614,7 @@ pub struct PostDemPolygonStatsParams<'a> {
     pub ortho: &'a OrthoOptions,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stats_grid_dims<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     assets: &[NativeStacAsset<S>],
@@ -622,14 +622,19 @@ fn stats_grid_dims<S: CogBlockStore>(
     wgs: [f64; 4],
     bbox: [f64; 4],
     max_size: u32,
+    width: Option<u32>,
+    height: Option<u32>,
 ) -> Result<(u32, u32), TilerError> {
     if crate::MaxSize::from_raw(max_size) == crate::MaxSize::Native
         && let Some(first) = assets.first()
     {
         let (_, w, h, source, _, _, _) = first.crs_and_bounds_with_ortho(ctx, ortho)?;
-        return Ok(crate::plan::dims::native_window_dims(wgs, source, w, h));
+        let (nw, nh) = crate::plan::dims::native_window_dims(wgs, source, w, h);
+        return Ok(resolve_query_dims(nw, nh, width, height));
     }
-    Ok(aspect_preserving_dims(bbox, max_size))
+    Ok(crate::plan::dims::bbox_aspect_dims(
+        bbox, max_size, width, height,
+    ))
 }
 
 /// Evaluate a DEM/spatial algorithm over a polygon mask for `POST /stac/statistics`.
@@ -660,8 +665,9 @@ pub async fn eval_post_dem_polygon_stats_native<S: CogBlockStore>(
     let wgs84 = CrsModel::WGS84;
     let dst = stats_opts.dst_crs.as_ref().unwrap_or(&wgs84);
     let bbox = crate::statistics::polygon_grid_bbox(mask, poly_bbox, dst)?;
-    let (def_w, def_h) = stats_grid_dims(ctx, assets, ortho, poly_bbox, bbox, max_size)?;
-    let dims = resolve_query_dims(def_w, def_h, width, height);
+    let dims = stats_grid_dims(
+        ctx, assets, ortho, poly_bbox, bbox, max_size, width, height,
+    )?;
     let req = raw_f32_stats_render_req(
         bbox,
         dst,
@@ -800,8 +806,9 @@ pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore>(
             eval_bbox[3] += 0.5 * px_dy;
         }
     }
-    let (def_w, def_h) = stats_grid_dims(ctx, assets, ortho, poly_bbox, eval_bbox, max_size)?;
-    let (out_w, out_h) = resolve_query_dims(def_w, def_h, width, height);
+    let (out_w, out_h) = stats_grid_dims(
+        ctx, assets, ortho, poly_bbox, eval_bbox, max_size, width, height,
+    )?;
     let render = async |style: &RenderStyle| {
         let req = raw_f32_stats_render_req(
             eval_bbox,

@@ -19,8 +19,8 @@ use cogzilla_tiler::geo::cog_native_epsg_and_bounds;
 use cogzilla_tiler::geotiff::GeoTiffWriteOptions;
 use cogzilla_tiler::{
     Affine2D, AlignedF32Slab, BandMeta, BandSelection, CogReader, Compression, CrsModel,
-    DatasetReader, GeoBox, MultiCogReader, OpenedCog, OutputFormat, Predictor, RasterBuffer,
-    RasterMask, RasterPlanes, RasterStorage, ReadOpts, RenderPlan, RenderStyle, ResampleMode,
+    DatasetReader, GeoBox, MultiCogReader, OpenedCog, OutputFormat, RasterBuffer, RasterMask,
+    RasterPlanes, RasterStorage, ReadOpts, RenderPlan, RenderStyle, ResampleMode,
     SampleType, TilerOutputFormat, encode_raster_buffer,
 };
 use futures_util::future::try_join_all;
@@ -81,53 +81,31 @@ impl Default for CogWriteOptions {
 impl CogWriteOptions {
     /// Validate and convert into `cogzilla_tiff::geotiff::GeoTiffWriteOptions`.
     pub fn to_geotiff_options(&self) -> Result<GeoTiffWriteOptions, WasmError> {
-        let compression = match self.compression.trim().to_ascii_lowercase().as_str() {
-            "" | "deflate" | "zlib" => Compression::Deflate,
-            "zstd" => {
-                #[cfg(target_arch = "wasm32")]
-                {
-                    return Err(WasmError::unsupported(
-                        "COG zstd encoding is not supported on wasm32 (use 'deflate' or 'none')",
-                    ));
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                Compression::Zstd
-            }
-            "none" | "uncompressed" => Compression::None,
-            other => {
-                return Err(WasmError::bad_request(format!(
-                    "unsupported COG compression '{other}' (expected 'deflate' or 'none')"
-                )));
-            }
-        };
-        let predictor = match self.predictor {
-            0 => None,
-            1 => Some(Predictor::None),
-            2 => Some(Predictor::HorizontalInt),
-            3 => Some(Predictor::FloatingPoint),
-            other => {
-                return Err(WasmError::bad_request(format!(
-                    "unsupported TIFF predictor {other} (expected 0/auto, 1, 2, or 3)"
-                )));
-            }
-        };
-        let tile_size = match self.tile_size {
-            None | Some(0) => None,
-            Some(ts) if ts > MAX_EXPORT_TILE_SIZE => {
-                return Err(WasmError::new(
-                    WasmError::OUTPUT_LIMIT_EXCEEDED,
-                    format!(
-                        "TIFF tile_size {ts} exceeds maximum allowed tile_size ({MAX_EXPORT_TILE_SIZE})"
-                    ),
+        let compression = if self.compression.trim().is_empty() {
+            Compression::Deflate
+        } else {
+            let parsed = GeoTiffWriteOptions::parse_compression(&self.compression)
+                .map_err(WasmError::bad_request)?;
+            #[cfg(target_arch = "wasm32")]
+            if parsed == Compression::Zstd {
+                return Err(WasmError::unsupported(
+                    "COG zstd encoding is not supported on wasm32 (use 'deflate' or 'none')",
                 ));
             }
-            Some(ts) if ts.is_multiple_of(16) => Some(ts),
-            Some(ts) => {
-                return Err(WasmError::bad_request(format!(
-                    "invalid TIFF tile_size {ts}: must be a positive multiple of 16 (or 0/null for stripped)"
-                )));
-            }
+            parsed
         };
+        let predictor = GeoTiffWriteOptions::parse_predictor_code(self.predictor)
+            .map_err(WasmError::bad_request)?;
+        let tile_size =
+            GeoTiffWriteOptions::validate_tile_size(self.tile_size, Some(MAX_EXPORT_TILE_SIZE))
+                .map_err(|e| match e {
+                    cogzilla_tiler::geotiff::TileSizeError::ExceedsMax { .. } => {
+                        WasmError::new(WasmError::OUTPUT_LIMIT_EXCEEDED, e.to_string())
+                    }
+                    cogzilla_tiler::geotiff::TileSizeError::NotMultipleOf16 { .. } => {
+                        WasmError::bad_request(e.to_string())
+                    }
+                })?;
         Ok(GeoTiffWriteOptions {
             compression,
             predictor,
@@ -684,7 +662,9 @@ fn finish_crop_export(
         None => buf,
     };
     on_progress("encoding", 0.85);
-    let return_mask = req.include_mask.unwrap_or(!buf.mask().is_all_valid());
+    let return_mask = req
+        .include_mask
+        .unwrap_or_else(|| buf.needs_internal_geotiff_mask());
     let bytes = encode_geotiff_buffer(&buf, gt_opts, return_mask)?;
     on_progress("done", 1.0);
     Ok(bytes)
@@ -696,74 +676,7 @@ fn retype_buffer_to_sample_type(
     buf: RasterBuffer,
     target: SampleType,
 ) -> Result<RasterBuffer, WasmError> {
-    if let RasterStorage::ContiguousChw { ref data, .. } = *buf.storage()
-        && data.sample_type() == target
-    {
-        return Ok(buf);
-    }
-
-    let bands = buf.bands();
-    let pixels = buf.pixels();
-    let total = bands * pixels;
-    let alpha = buf.mask().as_alpha_slice();
-
-    macro_rules! convert_int {
-        ($ty:ty, $variant:ident) => {{
-            let mut out = Vec::with_capacity(total);
-            for b in 0..bands {
-                let Some(plane) = buf.band_to_f64(b) else {
-                    return Ok(buf);
-                };
-                let nd = buf
-                    .band_meta()
-                    .get(b)
-                    .and_then(|m| m.nodata)
-                    .filter(|v| v.is_finite())
-                    .map(|v| v.round().clamp(<$ty>::MIN as f64, <$ty>::MAX as f64) as $ty)
-                    .unwrap_or(0 as $ty);
-                for (i, &v) in plane.iter().take(pixels).enumerate() {
-                    let invalid = !v.is_finite() || alpha.is_some_and(|a| a[i] == 0);
-                    if invalid {
-                        out.push(nd);
-                    } else {
-                        out.push(v.round().clamp(<$ty>::MIN as f64, <$ty>::MAX as f64) as $ty);
-                    }
-                }
-            }
-            RasterPlanes::$variant(out)
-        }};
-    }
-
-    let planes = match target {
-        SampleType::Uint8 => convert_int!(u8, U8),
-        SampleType::Int8 => convert_int!(i8, I8),
-        SampleType::Uint16 => convert_int!(u16, U16),
-        SampleType::Int16 => convert_int!(i16, I16),
-        SampleType::Uint32 => convert_int!(u32, U32),
-        SampleType::Int32 => convert_int!(i32, I32),
-        SampleType::Float64 => {
-            let mut out = Vec::with_capacity(total);
-            for b in 0..bands {
-                let Some(plane) = buf.band_to_f64(b) else {
-                    return Ok(buf);
-                };
-                out.extend_from_slice(&plane[..pixels.min(plane.len())]);
-            }
-            RasterPlanes::F64(out)
-        }
-        _ => return Ok(buf),
-    };
-
-    let (geobox, _, mask, band_meta) = buf.into_parts();
-    Ok(RasterBuffer::try_new(
-        geobox,
-        RasterStorage::ContiguousChw {
-            bands,
-            data: planes,
-        },
-        mask,
-        band_meta,
-    )?)
+    Ok(buf.retype_to_sample_type(target)?)
 }
 
 /// Wrap raw CHW `f32` bytes (produced by `render(..., OutputFormat::RawF32)` for derived
@@ -784,14 +697,7 @@ fn resolve_export_bands(req: &CogExportRequest, cog: &OpenedCog) -> Vec<u16> {
 }
 
 fn reconcile_crop_nodata(buf: &mut RasterBuffer, nodata_override: Option<f64>, unscale: bool) {
-    let has_masked = !buf.mask().is_all_valid();
-    for meta in buf.band_meta_mut() {
-        if unscale {
-            meta.nodata = has_masked.then_some(f64::NAN);
-        } else if let Some(ov) = nodata_override {
-            meta.nodata = Some(ov);
-        }
-    }
+    buf.reconcile_crop_nodata(nodata_override, unscale);
 }
 
 fn encode_derived_raw_f32_cog(

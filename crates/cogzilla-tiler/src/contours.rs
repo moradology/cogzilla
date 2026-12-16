@@ -337,20 +337,7 @@ pub fn resolve_contour_wgs_and_dst_bbox(
         } else {
             bbox_to_wgs84(raw_bbox, Some(in_crs))?
         };
-        let dst_b = if in_epsg == dst_epsg {
-            normalize_render_bbox(raw_bbox, dst_crs)?
-        } else if in_epsg == 4326 {
-            reproject_wgs84_bounds(wgs, dst_crs)?
-        } else {
-            in_crs
-                .transformer_to(dst_crs)
-                .bounds(cogzilla_proj::Bounds::from_array(raw_bbox))
-                .ok()
-                .map(cogzilla_proj::Bounds::to_array)
-                .ok_or_else(|| {
-                    TilerError::BadRequest("bounds could not be projected to target CRS".into())
-                })?
-        };
+        let dst_b = crate::geo::map_output_bbox(raw_bbox, Some(in_crs), dst_crs)?;
         Ok((wgs, dst_b))
     } else {
         let dst_b = if dst_epsg == 4326 {

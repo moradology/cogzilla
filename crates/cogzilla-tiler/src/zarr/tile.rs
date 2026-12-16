@@ -443,7 +443,8 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
 }
 
 /// Compute output preview dimensions from native `(ifd_w, ifd_h)`, optional explicit `dims`,
-/// and optional `max_size` (defaulting to 1024; `0` means full native capped at 2048).
+/// and optional `max_size` (defaulting to 1024; `0` means full native capped at 2048 while
+/// preserving aspect ratio via [`crate::plan::dims::max_size_dims`]).
 pub fn compute_preview_dims(
     ifd_w: u32,
     ifd_h: u32,
@@ -453,12 +454,12 @@ pub fn compute_preview_dims(
     match dims {
         Some((w, h)) => (w, h),
         None => {
-            let max_s = max_size.unwrap_or(1024);
-            if max_s == 0 || (ifd_w <= max_s && ifd_h <= max_s) {
-                (ifd_w.min(2048), ifd_h.min(2048))
-            } else {
-                crate::plan::dims::max_size_dims(ifd_w, ifd_h, max_s.min(4096))
-            }
+            let cap = match max_size {
+                Some(0) => 2048,
+                Some(m) => m.min(4096),
+                None => 1024,
+            };
+            crate::plan::dims::max_size_dims(ifd_w, ifd_h, cap)
         }
     }
 }

@@ -297,14 +297,18 @@ pub fn reproject_zarr_wgs84_bounds(wgs84: [f64; 4], dst: &CrsModel) -> Result<[f
     })
 }
 
-/// Reproject a bounding box from `src_crs` to `dst_crs` via WGS84.
+/// Reproject a bounding box from `src_crs` to `dst_crs` directly when both are projected,
+/// delegating to [`crate::geo::map_output_bbox`].
 pub fn reproject_bbox_between_crs(
     bbox: [f64; 4],
     src_crs: &CrsModel,
     dst_crs: &CrsModel,
 ) -> Result<[f64; 4], ZarrError> {
-    let wgs_bbox = zarr_bbox_to_wgs84(bbox, src_crs)?;
-    reproject_zarr_wgs84_bounds(wgs_bbox, dst_crs)
+    crate::geo::map_output_bbox(bbox, Some(src_crs), dst_crs).map_err(|e| {
+        ZarrError::InvalidSelection {
+            detail: e.to_string(),
+        }
+    })
 }
 
 /// Parse `/zarr/bbox/{minx,miny,maxx,maxy}` and resolve `(dst_crs, dst_epsg, dst_bounds)`.

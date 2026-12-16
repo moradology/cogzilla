@@ -107,37 +107,18 @@ pub(super) fn resolve_zarr_tile_size(
         });
     }
     let max_ts = crate::config::Config::global().max_tilesize;
-    let tile_size = match scale_opt {
-        Some(sc) if (1..=4).contains(&sc) => {
-            let sz = sc.saturating_mul(base_tile_size);
-            if sz > max_ts {
-                return Err(ZarrError::InvalidSelection {
-                    detail: format!(
-                        "scaled tile size {sz} exceeds maximum ({max_ts}) for {tms_id}"
-                    ),
-                });
-            }
-            sz
-        }
-        Some(other) => {
-            return Err(ZarrError::InvalidSelection {
-                detail: format!("invalid tile scale @{other}x (expected 1..=4)"),
-            });
-        }
-        None => {
-            if q.common.has_explicit_tile_size() {
-                q.common.tile_size
-            } else {
-                base_tile_size
-            }
-        }
-    };
-    if tile_size == 0 || tile_size > max_ts {
-        return Err(ZarrError::InvalidSelection {
-            detail: format!("tilesize {tile_size} out of allowed range 1..={max_ts}"),
-        });
-    }
-    Ok(tile_size)
+    cogzilla_tiler::plan::tile::resolve_scaled_tile_size(
+        base_tile_size,
+        scale_opt,
+        q.common
+            .has_explicit_tile_size()
+            .then_some(q.common.tile_size),
+        max_ts,
+        tms_id,
+    )
+    .map_err(|e| ZarrError::InvalidSelection {
+        detail: e.to_string(),
+    })
 }
 
 /// Side of a tile of `tile_size` with `buffer` pixels on each side, refused past `max_buffered`.

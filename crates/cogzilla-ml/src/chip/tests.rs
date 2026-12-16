@@ -1,4 +1,5 @@
 use super::*;
+use cogzilla_tiler::SampleType;
 
 #[test]
 fn validate_patch_id_rejects_traversal_and_unsafe_characters() {

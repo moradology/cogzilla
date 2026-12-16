@@ -3,31 +3,12 @@
 use crate::color_formula::{ColorFormula, Transparent};
 use crate::colormap::{ColormapLut, ColormapName, CustomColormapLookup};
 
-/// A value as a byte, by rio-tiler's `linear_rescale` step for step and in its double
-/// precision: clip to the range, take the share of it, scale to 255, drop the fraction.
-/// Done in another order or in single precision, a value on a boundary lands a level off.
-///
-/// The cast is numpy's and the clamp besides: it drops the fraction, and takes what is
-/// under 0 (or not a number) as 0 and what is over 255 as 255.
-///
-/// An inverted range (`min > max`, e.g. `min = 255.0, max = 0.0`) is the one place this
-/// leaves rio-tiler, which has no such stretch: numpy's `clip` with its bounds crossed
-/// answers the upper one, so every pixel comes out 255. Here it is the ramp inverted, as
-/// the renderer draws it for a single scene.
+/// A value as a byte, delegating to [`cogzilla_raster::RescaleSpec::apply_u8`] so every
+/// CPU rescaler uses the exact same `f64` multiply-before-divide rounding and inverted-ramp
+/// semantics.
 #[inline(always)]
 pub fn rescale_byte(v: f32, min: f32, max: f32) -> u8 {
-    let (v, min, max) = (f64::from(v), f64::from(min), f64::from(max));
-    if min == max {
-        return 0;
-    }
-    let span = max - min;
-    // Either way, what is not a number lands on `min` and so on 0.
-    let within = if min <= max {
-        v.max(min).min(max)
-    } else {
-        v.min(min).max(max)
-    };
-    ((within - min) / span * 255.0) as u8
+    cogzilla_raster::RescaleSpec::new(min, max).apply_u8(v)
 }
 
 /// What a [`ColorFormula`] makes of each grey level (`0..=255`).

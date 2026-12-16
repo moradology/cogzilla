@@ -25,12 +25,10 @@ use serde_json::{Value, json};
 use crate::engine::TileEngine;
 use crate::http::Resp;
 use crate::http::array_resolve::attach_x_assets;
-use crate::http::band_request::{apply_unscale_cogs, aspect_preserving_dims};
+use crate::http::band_request::apply_unscale_cogs;
 use crate::http::mosaic_bitemporal::{TemporalOutputSpec, encode_temporal_selected_output};
 use crate::http::ogc::{TileRequestParams, build_tile_request};
-use crate::http::parsing::{
-    parse_pq_ext_format, parse_y_scale_ext, reads_whole_numbers, resolve_query_dims,
-};
+use crate::http::parsing::{parse_pq_ext_format, parse_y_scale_ext, reads_whole_numbers};
 use crate::http::query::ParsedQuery;
 use crate::http::responses::to_http_response_cached;
 use crate::stats::{PolygonMask, extract_geojson_crs};
@@ -660,8 +658,7 @@ async fn handle_temporal_part(
         out_bbox,
         &dst_crs,
         || {
-            let (dw, dh) = aspect_preserving_dims(out_bbox, pq.image_max_size());
-            resolve_query_dims(dw, dh, pq.width, pq.height)
+            cogzilla_tiler::plan::dims::bbox_aspect_dims(out_bbox, pq.image_max_size(), pq.width, pq.height)
         },
     )
     .await;
@@ -764,8 +761,8 @@ async fn handle_temporal_stats(
             rw.query.lookup,
         )
         .await?;
-        let (dw, dh) = aspect_preserving_dims(wgs_b, pq.image_max_size());
-        let (out_w, out_h) = resolve_query_dims(dw, dh, pq.width, pq.height);
+        let (out_w, out_h) =
+            cogzilla_tiler::plan::dims::bbox_aspect_dims(wgs_b, pq.image_max_size(), pq.width, pq.height);
         let comp = composite_pg_windows_raster(
             ctx.engine,
             &pq,

@@ -173,25 +173,13 @@ fn resolve_vector_tile_size(
             .map(|m| m.tile_width.clamp(64, max_ts))
             .unwrap_or(256)
     };
-    match scale_opt {
-        Some(sc) if (1..=4).contains(&sc) => {
-            let sz = sc.saturating_mul(base_tile_size);
-            if sz > max_ts {
-                return Err(TilerError::BadRequest(format!(
-                    "scaled tile size {sz} exceeds maximum ({max_ts}) for {tms}"
-                )));
-            }
-            Ok(sz)
-        }
-        Some(other) => Err(TilerError::BadRequest(format!(
-            "invalid tile scale @{other}x (expected 1..=4)"
-        ))),
-        None => Ok(if pq.has_explicit_tile_size() {
-            pq.tile_size
-        } else {
-            base_tile_size
-        }),
-    }
+    cogzilla_tiler::plan::tile::resolve_scaled_tile_size(
+        base_tile_size,
+        scale_opt,
+        pq.has_explicit_tile_size().then_some(pq.tile_size),
+        max_ts,
+        tms,
+    )
 }
 
 fn plan_vector_tile_from_query(

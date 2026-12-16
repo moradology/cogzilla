@@ -12,7 +12,9 @@ use cogzilla_tiler::style::resolve as core_style;
 
 #[cfg(test)]
 pub(super) use cogzilla_tiler::array_type::default_rescale_for_dtype;
-pub(super) use core_dims::{apply_unscale_cogs, aspect_preserving_dims};
+pub(super) use core_dims::apply_unscale_cogs;
+#[cfg(test)]
+pub(super) use core_dims::aspect_preserving_dims;
 
 pub(super) fn dem_params(pq: &ParsedQuery) -> cogzilla_tiler::DemParams {
     cogzilla_tiler::algorithms::DemParams {

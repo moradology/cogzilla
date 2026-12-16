@@ -223,6 +223,40 @@ pub struct ResolvedTileRequest {
     pub unscale: bool,
 }
 
+/// Resolve final tile pixel side from `base_tile_size`, optional `@scale` (`1..=4`),
+/// optional explicit `tile_size`, and `max_tile_size` bound.
+pub fn resolve_scaled_tile_size(
+    base_tile_size: u32,
+    scale_opt: Option<u32>,
+    explicit_tile_size: Option<u32>,
+    max_tile_size: u32,
+    tms_id: &str,
+) -> Result<u32, TilerError> {
+    let tile_size = match scale_opt {
+        Some(sc) if (1..=4).contains(&sc) => {
+            let sz = sc.saturating_mul(base_tile_size);
+            if sz > max_tile_size {
+                return Err(TilerError::BadRequest(format!(
+                    "scaled tile size {sz} exceeds maximum ({max_tile_size}) for {tms_id}"
+                )));
+            }
+            sz
+        }
+        Some(other) => {
+            return Err(TilerError::BadRequest(format!(
+                "invalid tile scale @{other}x (expected 1..=4)"
+            )));
+        }
+        None => explicit_tile_size.unwrap_or(base_tile_size),
+    };
+    if tile_size == 0 || tile_size > max_tile_size {
+        return Err(TilerError::BadRequest(format!(
+            "tile_size {tile_size} out of allowed range 1..={max_tile_size}"
+        )));
+    }
+    Ok(tile_size)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_tile_request_for_tms<S: CogBlockStore>(
     tiler: Option<&TilerContext<S>>,

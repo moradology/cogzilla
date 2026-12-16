@@ -134,12 +134,13 @@ fn shared_nodata_requires_every_band_to_agree() {
     ];
     for (nodata, expected) in cases {
         assert_eq!(
-            shared_nodata(&meta_with_nodata(nodata)),
+            RasterBuffer::shared_nodata_for_meta(&meta_with_nodata(nodata)),
             expected,
             "{nodata:?}"
         );
     }
-    let nan = shared_nodata(&meta_with_nodata(&[Some(f64::NAN), Some(f64::NAN)]));
+    let nan =
+        RasterBuffer::shared_nodata_for_meta(&meta_with_nodata(&[Some(f64::NAN), Some(f64::NAN)]));
     assert!(
         nan.is_some_and(f64::is_nan),
         "identical NaN sentinels agree"

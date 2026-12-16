@@ -53,16 +53,7 @@ pub(super) async fn handle_info(
     )
     .await?;
     if let Some((dst, epsg)) = q.common.bounds_crs.as_ref() {
-        let proj_bounds = if reader.asset.geo.crs.epsg == Some(u32::from(*epsg)) {
-            reader.asset.geo.bounds
-        } else {
-            crate::http::geo::reproject_wgs84_bounds(wgs84, dst).map_err(|e| {
-                ZarrError::UnsupportedCrs {
-                    crs: format!("EPSG:{epsg}"),
-                    detail: e.to_string(),
-                }
-            })?
-        };
+        let proj_bounds = project_zarr_bounds(&reader.asset.geo, wgs84, dst, *epsg)?;
         if let Some(obj) = info.as_object_mut() {
             obj.insert("bounds".into(), serde_json::json!(proj_bounds));
             obj.insert(
@@ -81,21 +72,34 @@ pub(super) async fn handle_info(
     }
 }
 
+fn project_zarr_bounds(
+    geo: &cogzilla_tiler::ZarrGeo,
+    wgs84: [f64; 4],
+    dst: &cogzilla_tiler::CrsModel,
+    epsg: u16,
+) -> Result<[f64; 4], ZarrError> {
+    if geo.crs.epsg == Some(u32::from(epsg)) {
+        return Ok(geo.bounds);
+    }
+    cogzilla_tiler::geo::map_projected_bounds_or_wgs84(geo.bounds, &geo.crs.model, wgs84, dst)
+        .map_err(|e| ZarrError::UnsupportedCrs {
+            crs: format!("EPSG:{epsg}"),
+            detail: e.to_string(),
+        })
+}
+
 pub(super) async fn handle_bounds(
     engine: &Arc<TileEngine>,
     q: &ZarrQuery,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let reader = open_zarr_reader(engine, q, false, false).await?;
     let asked = q.common.bounds_crs.as_ref();
-    let mut bounds = reader.info().bounds_wgs84;
-    if let Some((dst, epsg)) = asked {
-        bounds = crate::http::geo::reproject_wgs84_bounds(bounds, dst).map_err(|e| {
-            ZarrError::UnsupportedCrs {
-                crs: format!("EPSG:{epsg}"),
-                detail: e.to_string(),
-            }
-        })?;
-    }
+    let wgs84 = reader.info().bounds_wgs84;
+    let bounds = if let Some((dst, epsg)) = asked {
+        project_zarr_bounds(&reader.asset.geo, wgs84, dst, *epsg)?
+    } else {
+        wgs84
+    };
     Ok(json_ok(
         &crate::http::geo::bounds_document(bounds, asked),
         "application/json",

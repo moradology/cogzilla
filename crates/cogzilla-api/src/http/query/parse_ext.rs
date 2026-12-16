@@ -549,25 +549,29 @@ pub(super) fn parse_extended_param(
             Ok(n) if n >= 1 => pq.scan_limit = Some(n),
             _ => bad("expected positive integer scan_limit"),
         },
-        "tiff_compression" => match percent_decode(v).to_ascii_lowercase().as_str() {
-            "none" => pq.tiff_compression = cogzilla_tiler::Compression::None,
-            "deflate" | "zlib" => pq.tiff_compression = cogzilla_tiler::Compression::Deflate,
-            "zstd" => pq.tiff_compression = cogzilla_tiler::Compression::Zstd,
-            _ => bad("expected none, deflate, or zstd"),
-        },
-        "tiff_predictor" => match percent_decode(v).to_ascii_lowercase().as_str() {
-            "auto" => pq.tiff_predictor = None,
-            "1" | "none" => pq.tiff_predictor = Some(cogzilla_tiler::Predictor::None),
-            "2" | "horizontal" => {
-                pq.tiff_predictor = Some(cogzilla_tiler::Predictor::HorizontalInt)
+        "tiff_compression" => {
+            let decoded = percent_decode(v);
+            match cogzilla_tiler::GeoTiffWriteOptions::parse_compression(&decoded) {
+                Ok(comp) => pq.tiff_compression = comp,
+                Err(_) => bad("expected none, deflate, or zstd"),
             }
-            "3" | "floating_point" | "fp" => {
-                pq.tiff_predictor = Some(cogzilla_tiler::Predictor::FloatingPoint)
+        }
+        "tiff_predictor" => {
+            let decoded = percent_decode(v);
+            match cogzilla_tiler::GeoTiffWriteOptions::parse_predictor_str(&decoded) {
+                Ok(pred) => pq.tiff_predictor = pred,
+                Err(_) => bad("expected auto, 1 (none), 2 (horizontal), or 3 (floating_point)"),
             }
-            _ => bad("expected auto, 1 (none), 2 (horizontal), or 3 (floating_point)"),
-        },
+        }
         "tiff_tile_size" => match parse_u32_like(&percent_decode(v)) {
-            Some(sz) if (16..=4096).contains(&sz) && sz % 16 == 0 => {
+            Some(sz)
+                if sz >= 16
+                    && cogzilla_tiler::GeoTiffWriteOptions::validate_tile_size(
+                        Some(sz),
+                        Some(4096),
+                    )
+                    .is_ok() =>
+            {
                 pq.tiff_tile_size = Some(sz);
                 pq.tiff_tiled = true;
             }

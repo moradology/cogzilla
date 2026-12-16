@@ -678,6 +678,10 @@ pub fn resolve_mosaic_bbox_grid(
     });
     let out_bbox = if coord_crs_epsg == Some(dst_epsg) {
         bbox
+    } else if let Some(src_epsg) = coord_crs_epsg
+        && let Ok(src_crs) = cogzilla_proj::CrsModel::from_epsg(u32::from(src_epsg))
+    {
+        crate::geo::map_projected_bounds_or_wgs84(bbox, &src_crs, wgs_bbox, &dst_crs)?
     } else {
         crate::stac::server_helpers::reproject_wgs84_bounds(wgs_bbox, &dst_crs)?
     };

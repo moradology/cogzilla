@@ -8,7 +8,6 @@ use cogzilla_tiler::{
     BandMeta, GeoTiffBufferMask, RasterBuffer, RasterMask, RasterPlanes, RasterStorage,
     encode_geotiff_from_buffer,
 };
-use cogzilla_tiler::{Compression, Predictor};
 use numpy::{
     PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray3, PyUntypedArray, PyUntypedArrayMethods,
 };
@@ -81,18 +80,6 @@ impl PyRasterArray {
             RasterStorage::Heterogeneous(_) => "float32",
         }
     }
-}
-
-/// Nodata sentinel shared by every band, or `None` when any band lacks one or bands disagree
-/// (NaN sentinels compare equal to each other).
-fn shared_nodata(meta: &[BandMeta]) -> Option<f64> {
-    let first = meta.first()?.nodata?;
-    meta.iter()
-        .all(|m| {
-            m.nodata
-                .is_some_and(|nd| nd == first || (nd.is_nan() && first.is_nan()))
-        })
-        .then_some(first)
 }
 
 /// Row-major per-pixel validity (`alpha != 0`, as the tiler's readers treat it) when
@@ -332,22 +319,7 @@ impl PyRasterArray {
     /// Band labels in array order, defaulting to b1, b2, and so on.
     #[getter]
     fn band_names(&self) -> Vec<String> {
-        if self.buf.band_meta().is_empty() {
-            (1..=self.buf.bands()).map(|i| format!("b{i}")).collect()
-        } else {
-            self.buf
-                .band_meta()
-                .iter()
-                .enumerate()
-                .map(|(i, m)| {
-                    if m.name.is_empty() {
-                        format!("b{}", i + 1)
-                    } else {
-                        m.name.clone()
-                    }
-                })
-                .collect()
-        }
+        self.buf.band_names_or_default()
     }
 
     /// Nodata value of the first band, or None if unspecified.
@@ -368,36 +340,12 @@ impl PyRasterArray {
         tile_size: Option<u32>,
         overviews: bool,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let comp = match compression.to_ascii_lowercase().as_str() {
-            "none" | "uncompressed" => Compression::None,
-            "deflate" | "zlib" => Compression::Deflate,
-            "zstd" => Compression::Zstd,
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unsupported COG compression '{other}' (expected 'none', 'deflate', or 'zstd')"
-                )));
-            }
-        };
-        let pred = match predictor {
-            1 => Some(Predictor::None),
-            2 => Some(Predictor::HorizontalInt),
-            3 => Some(Predictor::FloatingPoint),
-            0 => None,
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unsupported TIFF predictor {other} (expected 0/auto, 1, 2, or 3)"
-                )));
-            }
-        };
-        let tile_size = match tile_size {
-            None | Some(0) => None,
-            Some(ts) if ts.is_multiple_of(16) => Some(ts),
-            Some(ts) => {
-                return Err(PyValueError::new_err(format!(
-                    "invalid TIFF tile_size {ts}: tile width and height must be a positive multiple of 16 (or None for stripped)"
-                )));
-            }
-        };
+        let comp =
+            GeoTiffWriteOptions::parse_compression(compression).map_err(PyValueError::new_err)?;
+        let pred =
+            GeoTiffWriteOptions::parse_predictor_code(predictor).map_err(PyValueError::new_err)?;
+        let tile_size = GeoTiffWriteOptions::validate_tile_size(tile_size, None)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let opts = GeoTiffWriteOptions {
             compression: comp,
             predictor: pred,
@@ -407,16 +355,9 @@ impl PyRasterArray {
         };
         let buf = Arc::clone(&self.buf);
         validate_cog_band_count(buf.bands()).map_err(PyValueError::new_err)?;
-        let nodata = self.nodata();
         let encoded = py
             .detach(move || {
-                // A valid sample can equal the sentinel after conversion to float32
-                // (e.g. 16_777_217 rounds to 16_777_216), even on an all-valid grid.
-                let needs_mask = !buf.mask().is_all_valid()
-                    || nodata
-                        .zip(buf.contiguous_f32())
-                        .is_some_and(|(nd, data)| data.contains(&(nd as f32)));
-                let placement = if needs_mask {
+                let placement = if buf.needs_internal_geotiff_mask() {
                     GeoTiffBufferMask::Internal
                 } else {
                     GeoTiffBufferMask::None
@@ -529,7 +470,7 @@ impl PyRasterArray {
         attrs.set_item("crs", self.crs())?;
         attrs.set_item("transform", self.transform())?;
         let band_meta = self.buf.band_meta();
-        if let Some(nd) = shared_nodata(band_meta) {
+        if let Some(nd) = self.buf.shared_nodata() {
             attrs.set_item("nodata", nd)?;
         } else if band_meta.iter().any(|m| m.nodata.is_some()) {
             let per_band: Vec<f64> = band_meta

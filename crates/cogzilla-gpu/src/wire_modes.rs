@@ -242,3 +242,162 @@ fn dem_algorithm_gpu_submodes_match_terrain_wgsl() {
         "terrain.wgsl TPI(r=2..32) branch vs DemAlgorithm::Tpi.gpu_submode()",
     );
 }
+
+#[test]
+fn dem_algorithm_gpu_modes_match_terrain_wgsl() {
+    let all = [
+        DemAlgorithm::Hillshade {
+            azimuth_deg: 315.0,
+            altitude_deg: 45.0,
+            z_factor: 1.0,
+        },
+        DemAlgorithm::Slope { z_factor: 1.0 },
+        DemAlgorithm::Aspect,
+        DemAlgorithm::Terrarium {
+            nodata_height: None,
+        },
+        DemAlgorithm::TerrainRgb {
+            nodata_height: None,
+        },
+        DemAlgorithm::MultidirectionalHillshade {
+            altitude_deg: 45.0,
+            z_factor: 1.0,
+        },
+        DemAlgorithm::ShadedRelief {
+            azimuth_deg: 315.0,
+            altitude_deg: 45.0,
+            z_factor: 1.0,
+            blend_intensity: 0.7,
+            multidirectional: false,
+            cast_shadows: false,
+            ambient_svf: 0.0,
+            shadow_radius: 16,
+            penumbra_deg: 0.0,
+        },
+        DemAlgorithm::Curvature {
+            kind: CurvatureKind::ALL[0],
+            z_factor: 1.0,
+        },
+        DemAlgorithm::Tri { normalize: false },
+        DemAlgorithm::Roughness { normalize: false },
+        DemAlgorithm::Tpi {
+            radius: 1,
+            radius_m: None,
+            normalize: false,
+        },
+        DemAlgorithm::Svf {
+            radius: 16,
+            directions: 8,
+            z_factor: 1.0,
+        },
+        DemAlgorithm::Openness {
+            kind: OpennessKind::Positive,
+            radius: 16,
+            directions: 8,
+            z_factor: 1.0,
+        },
+        DemAlgorithm::Shadows {
+            azimuth_deg: 315.0,
+            altitude_deg: 45.0,
+            radius: 32,
+            z_factor: 1.0,
+            penumbra_deg: 0.0,
+        },
+        DemAlgorithm::Contours {
+            thickness: 1,
+            increment: 10.0,
+            minz: 0.0,
+            maxz: 100.0,
+        },
+        DemAlgorithm::Tpi {
+            radius: 4,
+            radius_m: None,
+            normalize: false,
+        },
+    ];
+    let rust_modes: BTreeSet<u32> = all.into_iter().filter_map(DemAlgorithm::gpu_mode).collect();
+    assert_wire_modes(
+        include_str!("shaders/terrain.wgsl"),
+        "params.alg_mode == ",
+        &rust_modes,
+        "terrain.wgsl vs DemAlgorithm::gpu_mode()",
+    );
+}
+
+#[test]
+fn pixel_selection_gpu_modes_match_mosaic_wgsl_and_kernel() {
+    use crate::mosaic::GpuPixelSelection;
+    use cogzilla_kernel::pixel_selection::Selection;
+
+    let all = [
+        Selection::First,
+        Selection::Highest,
+        Selection::Lowest,
+        Selection::Mean,
+        Selection::Median,
+        Selection::Stdev,
+        Selection::Count,
+        Selection::Percentile(50),
+        Selection::Iqr,
+        Selection::Medoid,
+        Selection::LastBandLow,
+        Selection::LastBandHigh,
+        Selection::QualityHigh,
+        Selection::QualityLow,
+    ];
+    let mut rust_modes = BTreeSet::new();
+    for sel in all {
+        let gpu = GpuPixelSelection::from_selection(sel);
+        assert_eq!(
+            gpu.map(GpuPixelSelection::as_u32),
+            sel.gpu_mode(),
+            "GpuPixelSelection::from_selection({sel:?}) must match Selection::gpu_mode()"
+        );
+        assert_eq!(
+            sel.gpu_capable(),
+            gpu.is_some(),
+            "Selection::gpu_capable({sel:?}) must agree with GpuPixelSelection::from_selection"
+        );
+        if let Some(m) = sel.gpu_mode() {
+            rust_modes.insert(m);
+        }
+    }
+    assert_wire_modes(
+        include_str!("shaders/mosaic.wgsl"),
+        "params.method == ",
+        &rust_modes,
+        "mosaic.wgsl vs GpuPixelSelection::as_u32()",
+    );
+}
+
+#[test]
+fn colormap_mode_coord_mode_and_formula_flags_match_wgsl() {
+    use crate::colormap::GpuColormapMode;
+
+    let cm_modes: BTreeSet<u32> = [
+        GpuColormapMode::Bilinear,
+        GpuColormapMode::Cubic,
+        GpuColormapMode::Lanczos3,
+        GpuColormapMode::Nearest,
+    ]
+    .into_iter()
+    .map(GpuColormapMode::as_u32)
+    .collect();
+    // common_math.wgsl dispatches 0/1/2 (bilinear/cubic/lanczos3); common_sample.wgsl dispatches 0/1/3 (nearest).
+    let mut observed_cm = BTreeSet::new();
+    for wgsl in [
+        include_str!("shaders/common_math.wgsl"),
+        include_str!("shaders/common_sample.wgsl"),
+    ] {
+        for part in wgsl.split("mode == ").skip(1) {
+            let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(m) = digits.parse::<u32>() {
+                observed_cm.insert(m);
+            }
+        }
+    }
+    assert_eq!(
+        observed_cm, cm_modes,
+        "common_math.wgsl + common_sample.wgsl `mode == N` literals must match GpuColormapMode::as_u32()"
+    );
+}
