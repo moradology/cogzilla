@@ -492,12 +492,18 @@ fn raster_buffer_to_evaluated(
         RasterMask::AlphaU8(v) => v.iter().map(|&b| u8::from(b != 0)).collect(),
     };
     let band_names: Vec<String> = buf.band_meta().iter().map(|b| b.name.clone()).collect();
-    // Band metadata describes packed samples. Unscaled f32 chips use NaN and
-    // the validity mask because a valid value can equal the packed sentinel.
+    // Only a shared packed sentinel can describe the entire modality. Unscaled
+    // values can equal that sentinel, and different assets can disagree on it.
     let nodata = if spec.unscale {
         None
     } else {
-        buf.band_meta().first().and_then(|b| b.nodata)
+        let meta = buf.band_meta();
+        meta.first().and_then(|b| b.nodata).filter(|&nd| {
+            meta.iter().all(|b| {
+                b.nodata
+                    .is_some_and(|v| v == nd || (v.is_nan() && nd.is_nan()))
+            })
+        })
     };
     Ok(EvaluatedModality {
         name: spec.name.clone(),
@@ -1580,6 +1586,28 @@ where
     Ok(summary)
 }
 
+fn chip_geotiff_nodata(m: &EvaluatedModality) -> Option<f32> {
+    // Nodata was applied before conversion to f32. A valid sample can now
+    // round to the sentinel, or be close enough for GDAL's float mask test.
+    if let Some(nd) = m.nodata.map(|v| v as f32) {
+        let collides =
+            |&v: &f32| v.is_finite() && (v - nd).abs() <= 2.0 * f32::EPSILON * (v + nd).abs();
+        if nd.is_nan() || (nd.is_finite() && !m.data_f32.iter().any(collides)) {
+            return Some(nd);
+        }
+    }
+
+    // A dataset mask takes precedence over per-band nodata in GDAL. Use
+    // tagged NaNs if a missing sample shares a pixel with a valid band.
+    let partial = m.channels > 1
+        && m.data_f32.chunks_exact(m.valid_mask.len()).any(|band| {
+            band.iter()
+                .zip(&m.valid_mask)
+                .any(|(&v, &valid)| valid != 0 && !v.is_finite())
+        });
+    partial.then_some(f32::NAN)
+}
+
 fn encode_modality_geotiff(
     patch: &ManifestPatch,
     m: &EvaluatedModality,
@@ -1596,8 +1624,9 @@ fn encode_modality_geotiff(
             m.name
         )));
     }
-    let mask = m.nodata.is_none() && m.valid_mask.contains(&0);
-    let nodata = m.nodata.map(|v| f64::from(v as f32).to_string());
+    let fill = chip_geotiff_nodata(m);
+    let mask = fill.is_none() && m.valid_mask.contains(&0);
+    let nodata = fill.map(|v| f64::from(v).to_string());
     // A chunky uncompressed TIFF lets the internal-mask encoder read directly
     // from a single strip, with the final plane supplying pixel validity.
     let options = if mask {
@@ -1616,8 +1645,8 @@ fn encode_modality_geotiff(
             for (i, &valid) in m.valid_mask.iter().enumerate() {
                 for c in 0..m.channels {
                     let value = m.data_f32[c * pixels + i];
-                    let value = match m.nodata {
-                        Some(nd) if valid == 0 || value.is_nan() => nd as f32,
+                    let value = match fill {
+                        Some(nd) if valid == 0 || !value.is_finite() => nd,
                         _ => value,
                     };
                     dst.put_f32_le(value);

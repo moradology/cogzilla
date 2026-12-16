@@ -186,13 +186,6 @@ impl<S: CogBlockStore> CogReader<S> {
             native_affine: (full.gcp_poly.is_none() && !rpc).then_some(full.pixel_to_crs),
         })
     }
-
-    fn build_band_meta(&self, indices_1based: &[u16]) -> Vec<BandMeta> {
-        indices_1based
-            .iter()
-            .map(|&b| cog_band_meta(&self.cog, b))
-            .collect()
-    }
 }
 
 pub(crate) fn cog_band_meta(cog: &OpenedCog, b1: u16) -> BandMeta {
@@ -207,7 +200,10 @@ pub(crate) fn cog_band_meta(cog: &OpenedCog, b1: u16) -> BandMeta {
     BandMeta {
         name: desc.clone().unwrap_or_else(|| format!("b{b1}")),
         source_sample_type: full.sample_type,
-        nodata: cog.index.nodata.map(f64::from),
+        nodata: cog
+            .index
+            .nodata_f64
+            .or_else(|| cog.index.nodata.map(f64::from)),
         scale: cog.index.scales_f64.get(idx).copied().unwrap_or(1.0),
         offset: cog.index.offsets_f64.get(idx).copied().unwrap_or(0.0),
         description: desc,
@@ -816,7 +812,6 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         let cog = Arc::clone(&self.cog);
         let geobox = geobox.clone();
         let opts = opts.clone();
-        let band_meta_builder = self.clone();
         async move {
             let grid = crate::plan::grid::ValidatedGrid::try_new(&geobox)?;
             let full = cog.index.full_res();
@@ -934,7 +929,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                         data: RasterPlanes::ComplexF32(pairs),
                     },
                     mask,
-                    band_meta_builder.build_band_meta(&[band_1based]),
+                    vec![cog_band_meta(&cog, band_1based)],
                 );
             }
 
@@ -956,7 +951,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
             let (style, out_bands, band_meta) = crate::reader::resolve_band_selection(
                 selection,
                 full.samples_per_pixel.max(1),
-                |indices| band_meta_builder.build_band_meta(indices),
+                |indices| indices.iter().map(|&b| cog_band_meta(&cog, b)).collect(),
             )?;
             if let Some(bands_1based) = style.direct_band_indices()
                 && opts.return_mask
