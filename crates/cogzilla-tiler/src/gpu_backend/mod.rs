@@ -734,11 +734,16 @@ fn is_rgba_format(format: OutputFormat) -> bool {
     )
 }
 
-/// True iff the 256-entry colormap LUT can be emitted via `IndexedU8`.
-/// Grayscale routes through `Rgba8` because CPU emits unmerged L/LA PNG; all non-grayscale
-/// palettes match CPU `build_nodata_plte` bit-for-bit via `nodata_merged`.
+/// True iff the 256-entry colormap LUT can be emitted losslessly via `IndexedU8` PNG
+/// with a dedicated transparent nodata slot (#3269).
+///
+/// Grayscale routes through `Rgba8` because CPU emits unmerged L/LA PNG.
+/// `NodataPalette::from_rgb` reserves slot 0 for transparency by merging LUT entries `0` and `1`;
+/// that merge is lossless iff `rgb[0] == rgb[1]`. Palettes where `rgb[0] != rgb[1]` (such as
+/// `viridis`, `plasma`, `turbo`, etc.) route through exact `Rgba8` to match CPU `ScalarColorizer`
+/// bit-for-bit.
 fn lut_supports_indexed_u8(rgb: &[[u8; 3]; 256]) -> bool {
-    !rgb.iter().all(|c| c[0] == c[1] && c[1] == c[2])
+    rgb[0] == rgb[1] && !rgb.iter().all(|c| c[0] == c[1] && c[1] == c[2])
 }
 
 fn styled_pixel_output(

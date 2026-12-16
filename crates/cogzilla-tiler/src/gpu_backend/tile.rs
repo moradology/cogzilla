@@ -430,15 +430,8 @@ impl GpuBackend {
             );
         }
         let gpu_mode = gpu_mode?;
-        let out_kind = match style.format {
-            OutputFormat::Png => GpuPixelOutput::IndexedU8,
-            OutputFormat::Webp { .. }
-            | OutputFormat::Avif { .. }
-            | OutputFormat::Jxl { .. }
-            | OutputFormat::Jpeg { .. }
-            | OutputFormat::RawRgba => GpuPixelOutput::Rgba8,
-            _ => return None,
-        };
+        let out_kind =
+            styled_pixel_output_for_lut(style.format, true, false, style.colormap.lut().rgb())?;
 
         let key = source_slab_key(
             source_id.cog_id,
