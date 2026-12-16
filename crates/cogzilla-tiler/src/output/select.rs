@@ -565,12 +565,7 @@ mod compat {
                 {
                     def.out_dtype.is_uint8()
                 } else {
-                    matches!(
-                        algorithm,
-                        cogzilla_kernel::DemAlgorithm::Hillshade { .. }
-                            | cogzilla_kernel::DemAlgorithm::MultidirectionalHillshade { .. }
-                            | cogzilla_kernel::DemAlgorithm::Contours { .. }
-                    )
+                    algorithm.is_uint8_output()
                 };
                 (!is_u8).then_some(ScientificJxlKind::Float32)
             }
@@ -628,12 +623,7 @@ mod compat {
                 {
                     return !def.out_dtype.is_uint8();
                 }
-                !matches!(
-                    algorithm,
-                    cogzilla_kernel::DemAlgorithm::Hillshade { .. }
-                        | cogzilla_kernel::DemAlgorithm::MultidirectionalHillshade { .. }
-                        | cogzilla_kernel::DemAlgorithm::Contours { .. }
-                )
+                !algorithm.is_uint8_output()
             }
             RenderStyle::SingleBand { .. } => {
                 q.unscale

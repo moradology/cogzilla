@@ -306,33 +306,13 @@ pub fn encode_zarr_npy(plane: &[f32], out_w: u32, out_h: u32, return_mask: bool)
     )
 }
 
-/// Authoritative output dtype declared by a [`ZarrAlg`], shared by `.npy` and `.tif` (#3297).
-fn zarr_alg_output_dtype(alg: &Option<ZarrAlg>) -> Option<SampleType> {
-    match alg {
-        Some(
-            ZarrAlg::Ceil
-            | ZarrAlg::Floor
-            | ZarrAlg::Cast
-            | ZarrAlg::Bitonal { .. }
-            | ZarrAlg::DemStencil {
-                alg:
-                    cogzilla_kernel::DemAlgorithm::Hillshade { .. }
-                    | cogzilla_kernel::DemAlgorithm::MultidirectionalHillshade { .. },
-                ..
-            },
-        ) => Some(SampleType::Uint8),
-        Some(ZarrAlg::Identity { out_dtype }) => *out_dtype,
-        _ => None,
-    }
-}
-
 pub fn resolve_zarr_tif_dtype(
     src_dtype: SampleType,
     opts: &ZarrRenderOpts,
     spec: Option<&ZarrRenderSpec>,
     is_temporal: bool,
 ) -> SampleType {
-    if let Some(dtype) = spec.and_then(|s| zarr_alg_output_dtype(&s.alg)) {
+    if let Some(dtype) = spec.and_then(|s| s.alg.as_ref().and_then(ZarrAlg::output_dtype)) {
         return dtype;
     }
     if is_temporal
@@ -692,21 +672,12 @@ pub fn zarr_scientific_jxl_kind(
     ) {
         return Ok(None);
     }
-    match &spec.alg {
-        Some(
-            ZarrAlg::ShadedRelief { .. }
-            | ZarrAlg::TerrainRgb(_)
-            | ZarrAlg::Bitonal { .. }
-            | ZarrAlg::Vector(_),
-        ) => return Ok(None),
-        Some(ZarrAlg::DemStencil {
-            alg:
-                cogzilla_kernel::DemAlgorithm::Hillshade { .. }
-                | cogzilla_kernel::DemAlgorithm::MultidirectionalHillshade { .. }
-                | cogzilla_kernel::DemAlgorithm::Contours { .. },
-            ..
-        }) => return Ok(None),
-        _ => {}
+    if spec
+        .alg
+        .as_ref()
+        .is_some_and(ZarrAlg::is_non_scientific_jxl)
+    {
+        return Ok(None);
     }
     if is_temporal
         || opts.unscale
@@ -814,7 +785,8 @@ pub fn encode_zarr_plane_with_halo_typed(
     let styled_tif = fmt == OutputFormat::RawF32 && is_styled;
     let styled_npy = fmt == OutputFormat::Npy && is_styled;
     Ok(match fmt {
-        OutputFormat::Npy if !styled_npy => match zarr_alg_output_dtype(&spec.alg) {
+        OutputFormat::Npy if !styled_npy => match spec.alg.as_ref().and_then(ZarrAlg::output_dtype)
+        {
             Some(dtype) => encode_npy_typed(
                 final_plane,
                 1,

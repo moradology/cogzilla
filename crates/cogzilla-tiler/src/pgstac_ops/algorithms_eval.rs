@@ -241,10 +241,7 @@ impl BandAlgorithm {
                         "Shape of array too small to calculate a numerical gradient, at least (edge_order + 1) elements are required.".into(),
                     ));
                 }
-                let lut = &cogzilla_kernel::parse_catalog_name("terrain")
-                    .ok_or_else(|| TilerError::BadRequest("no terrain colour map".into()))?
-                    .lut()
-                    .rgb();
+                let lut = cogzilla_kernel::ColormapName::Terrain.lut().rgb();
                 let ramp = cogzilla_raster::RescaleSpec::new(*minz as f32, *maxz as f32);
                 let alg = DemAlgorithm::ShadedRelief {
                     azimuth_deg: (*azimuth as f32 - 90.0).rem_euclid(360.0),
@@ -370,26 +367,14 @@ impl BandAlgorithm {
                         "invalid contour bounds: minz ({minz}) must be finite and < maxz ({maxz})"
                     )));
                 }
-                let lut = &cogzilla_kernel::parse_catalog_name("terrain")
-                    .ok_or_else(|| TilerError::BadRequest("no terrain colour map".into()))?
-                    .lut()
-                    .rgb();
-                let mut out: Vec<Vec<f64>> = (0..3).map(|_| Vec::with_capacity(len)).collect();
-                for v in &bands[0] {
-                    let rgb = if v.is_nan() {
-                        [f64::NAN; 3]
-                    } else if v.rem_euclid(*increment) < *thickness {
-                        [0.0; 3]
-                    } else {
-                        let at =
-                            ((v.clamp(*minz, *maxz) - minz) / (maxz - minz) * 254.0 + 1.0).trunc();
-                        lut[(at as i64).rem_euclid(256) as usize].map(f64::from)
-                    };
-                    for (band, value) in out.iter_mut().zip(rgb) {
-                        band.push(value);
-                    }
-                }
-                Ok((out, rgb_names("contours_r", "contours_g", "contours_b")))
+                Ok((
+                    terrain_planes(&bands[0], |v| {
+                        cogzilla_kernel::encode_contours_rgb_f64(
+                            v, *increment, *thickness, *minz, *maxz,
+                        )
+                    }),
+                    rgb_names("contours_r", "contours_g", "contours_b"),
+                ))
             }
             Self::Speckle(alg) => {
                 let buf = alg.halo_pixels();
