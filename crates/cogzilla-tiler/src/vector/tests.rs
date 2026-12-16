@@ -248,3 +248,29 @@ fn isoband_limit_counts_partial_bands_once() {
     );
     assert!(resolve_isoband_breaks(0., 256.5e-9, &spec).is_err());
 }
+
+#[test]
+fn exact_vector_multiples_survive_decimal_cleanup() {
+    for d in [1000.000000000001, 1.0000000000000003e-15] {
+        let spec = ContourExtractSpec::from_opts(Some(d), Some(d), Some(d)).unwrap();
+        assert_eq!(resolve_contour_levels(0., 2. * d, &spec).unwrap(), [d]);
+        let top = 256. * d;
+        let spec = ContourExtractSpec::from_opts(Some(d), Some(0.), Some(top)).unwrap();
+        let breaks = resolve_isoband_breaks(0., top, &spec).unwrap();
+        assert_eq!(
+            breaks,
+            (0..=256).map(|k| f64::from(k) * d).collect::<Vec<_>>()
+        );
+        assert!(
+            resolve_isoband_breaks(
+                0.,
+                top.next_up(),
+                &ContourExtractSpec::from_opts(Some(d), None, None).unwrap()
+            )
+            .is_err()
+        );
+    }
+    let raw = 3. * 0.1;
+    let spec = ContourExtractSpec::from_opts(Some(0.1), Some(raw), Some(raw)).unwrap();
+    assert_eq!(resolve_contour_levels(0., 1., &spec).unwrap(), [raw]);
+}

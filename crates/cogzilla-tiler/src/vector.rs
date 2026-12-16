@@ -321,17 +321,26 @@ fn clamp_spec_range(data_min: f64, data_max: f64, spec: &ContourExtractSpec) -> 
     (lo.is_finite() && hi.is_finite() && lo <= hi).then_some((lo, hi))
 }
 
-#[inline]
-fn round_contour_level(k: i64, inc: f64) -> f64 {
-    // Round tiny IEEE-754 representation tails (e.g. `3 * 0.1 = 0.30000000000000004`).
-    let raw = (k as f64) * inc;
-    // Keep 15 significant digits at any scale. At large offsets even that
-    // rounding can span multiple steps, so limit the change in step units.
-    let clean = format!("{raw:.14e}").parse::<f64>().unwrap_or(raw);
-    if (clean - raw).abs() <= inc * 1e-3 {
-        clean
-    } else {
-        raw
+/// Use the same representative for counting bands and emitting their breaks.
+/// Decimal cleanup must preserve both precise increments and exact product bounds.
+fn contour_lattice(inc: f64, lo: f64, hi: f64) -> impl Fn(i64) -> f64 {
+    let rounded = |v: f64| format!("{v:.14e}").parse::<f64>().unwrap_or(v);
+    let decimal = rounded(inc) == inc;
+    move |k| {
+        let raw = (k as f64) * inc;
+        if !decimal || raw == lo || raw == hi {
+            return raw;
+        }
+        // Suppress multiplication noise (3 * 0.1), but never shift multiple
+        // steps at large offsets or move an in-range level outside the grid.
+        let clean = rounded(raw);
+        if (clean - raw).abs() <= inc * 1e-3
+            && (!(lo..=hi).contains(&raw) || (lo..=hi).contains(&clean))
+        {
+            clean
+        } else {
+            raw
+        }
     }
 }
 
@@ -366,9 +375,10 @@ pub fn resolve_contour_levels(
         )));
     }
 
+    let multiple = contour_lattice(inc, lo, hi);
     let mut levels = Vec::with_capacity(count);
     for k in k_start..=k_end {
-        let clean = round_contour_level(k, inc);
+        let clean = multiple(k);
         if (lo..=hi).contains(&clean) {
             levels.push(clean);
         }
@@ -447,12 +457,13 @@ pub fn resolve_isoband_breaks(
     // may extend to the surrounding multiple beyond the sampled range.
     // Compare the nearest cleaned multiple before stepping outward, since
     // division can land just across an integer (e.g. 0.3 / 0.1).
+    let multiple = contour_lattice(inc, lo, hi);
     let mut k_start = (lo / inc).round() as i64;
     let mut k_end = (hi / inc).round() as i64;
-    if round_contour_level(k_start, inc) > lo {
+    if multiple(k_start) > lo {
         k_start = k_start.saturating_sub(1);
     }
-    if round_contour_level(k_end, inc) < hi {
+    if multiple(k_end) < hi {
         k_end = k_end.saturating_add(1);
     }
     // A flat grid on a break belongs to the band above it.
@@ -468,7 +479,7 @@ pub fn resolve_isoband_breaks(
 
     let mut breaks = Vec::with_capacity(band_count + 1);
     for k in k_start..=k_end {
-        let level = round_contour_level(k, inc)
+        let level = multiple(k)
             .max(spec.minz.unwrap_or(f64::NEG_INFINITY))
             .min(spec.maxz.unwrap_or(f64::INFINITY));
         if breaks.last() != Some(&level) {

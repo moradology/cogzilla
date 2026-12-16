@@ -486,10 +486,7 @@ impl<S: ByteStore> ZarrReader<S> {
         let src = wb.source(&refs);
 
         // Preserve f64 precision for wide dtypes when no Expr/Speckle/Complex transform is requested.
-        if (self.asset.dtype.needs_f64()
-            || (opts.unscale
-                && !self.asset.dtype.is_complex()
-                && self.asset.meta.scale_offset_f64().is_some()))
+        if self.asset.needs_f64_sampling(opts.unscale)
             && !self.selection.is_temporal()
             && matches!(opts.bands, BandSelection::All | BandSelection::Indices(_))
             && halo == 0
@@ -586,19 +583,20 @@ impl<S: ByteStore> ZarrReader<S> {
                 ));
             };
             let sample_geobox = vector.sample_geobox(&target_geobox)?;
-            let (plane, render_spec, _) = self
-                .render_scalar_plane(
+            let opts = ZarrRenderOpts {
+                unscale: plan.unscale,
+                nodata: plan.nodata_override,
+                resample: plan.resample,
+                return_mask: plan.return_mask,
+                ..ZarrRenderOpts::default()
+            };
+            let vals = self
+                .render_scalar_values(
                     &sample_geobox.crs,
                     sample_geobox.bounds(),
                     sample_geobox.width,
                     sample_geobox.height,
-                    &ZarrRenderOpts {
-                        unscale: plan.unscale,
-                        nodata: plan.nodata_override,
-                        resample: plan.resample,
-                        return_mask: plan.return_mask,
-                        ..ZarrRenderOpts::default()
-                    },
+                    &opts,
                     ZarrRenderSpec {
                         expr: vector.math.cloned(),
                         ..ZarrRenderSpec::default()
@@ -607,7 +605,6 @@ impl<S: ByteStore> ZarrReader<S> {
                 )
                 .await
                 .map_err(TilerError::Zarr)?;
-            let vals = eval_scalar_plane_expr_f32(plane, &render_spec);
             vector.encode(
                 vals,
                 &target_geobox,
@@ -987,7 +984,67 @@ impl<S: ByteStore> ZarrReader<S> {
         ))
     }
 
-    /// Sample a scalar `f32` plane over `dst_bounds` (used by vector tiles and contours).
+    /// Sample vector input without rounding wide source values before extraction.
+    /// Expressions, temporal reductions, and complex projections use the existing f32 evaluation pipeline.
+    #[cfg(all(feature = "vector", not(target_arch = "wasm32")))]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn render_scalar_values(
+        &self,
+        dst_crs: &CrsModel,
+        dst_bounds: [f64; 4],
+        out_w: u32,
+        out_h: u32,
+        opts: &ZarrRenderOpts,
+        spec: ZarrRenderSpec,
+        resample_override: Option<ResampleMode>,
+    ) -> Result<crate::vector::ScalarGridValues, ZarrError> {
+        if spec.expr.is_some()
+            || self.selection.is_temporal()
+            || opts.complex_mode.is_some()
+            || self.asset.selected_variable().meta.dtype.is_complex()
+            || !self.asset.needs_f64_sampling(opts.unscale)
+        {
+            let (plane, remaining, _) = self
+                .render_scalar_plane(
+                    dst_crs,
+                    dst_bounds,
+                    out_w,
+                    out_h,
+                    opts,
+                    spec,
+                    resample_override,
+                )
+                .await?;
+            return Ok(eval_scalar_plane_expr_f32(plane, &remaining).into());
+        }
+
+        let resample = resample_override.unwrap_or(opts.resample);
+        let sel_var = self.asset.selected_variable();
+        let (grid, blocks) = super::render::read_scalar_grid(
+            self.var_ctx(&sel_var),
+            &ZarrRectCoordsParams {
+                dst_crs,
+                dst_bounds,
+                geo: &self.asset.geo,
+                out_w,
+                out_h,
+                halo: 0,
+                poly_mask: None,
+                resample,
+            },
+            &self.selection,
+            &self.asset.caps,
+            opts,
+            None,
+        )
+        .await?;
+        let refs = blocks.block_refs();
+        Ok(grid
+            .sample_plane_cpu_f64(&blocks.source(&refs), resample)
+            .into())
+    }
+
+    /// Sample a scalar `f32` plane over `dst_bounds`.
     #[allow(clippy::too_many_arguments)]
     pub async fn render_scalar_plane(
         &self,

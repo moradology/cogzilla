@@ -1572,3 +1572,97 @@ async fn zarr_v2_null_fill_sparse_axes_and_data_3006() {
     let buf = mean.read(&geobox, &ReadOpts::default()).await.unwrap();
     assert_eq!(buf.band_f32_slice(0).unwrap(), &[12., 12., 12., 8.]);
 }
+
+#[cfg(feature = "vector")]
+#[tokio::test]
+async fn zarr_vector_float64_exact_contours_and_band_areas() {
+    use crate::plan::{ContourExtractSpec, VectorExtractMode};
+    use VectorExtractMode::{Contours, Isobands};
+
+    async fn render(
+        base: f64,
+        high: f64,
+        d: f64,
+        min: f64,
+        max: f64,
+        mode: VectorExtractMode,
+    ) -> Vec<serde_json::Value> {
+        let mem = MemoryByteStore::new();
+        let url = "mem://wide.zarr";
+        insert_fixture(
+            &mem,
+            url,
+            ZarrFixtureBuilder::v2()
+                .consolidated(true)
+                .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
+                .array_meta(
+                    "z",
+                    &[2, 2],
+                    &[2, 2],
+                    "<f8",
+                    &["y", "x"],
+                    json!("NaN"),
+                    json!({}),
+                )
+                .chunk("z", &[0, 0], f64_le_bytes(&[base, high, base, high])),
+        );
+        let ctx = TilerContext::new(mem, 8 * 1024 * 1024);
+        let reader = ctx
+            .open_zarr(url, Some("z"), None, &ZarrOpenOpts::default_pinned())
+            .await
+            .unwrap();
+        let geobox = GeoBox::from_bbox([0., 0., 2., 2.], CrsModel::WGS84, 2, 2).unwrap();
+        let plan = RenderPlan::new(
+            RenderStyle::Vector {
+                band_1based: 1,
+                math: None,
+                mode,
+                spec: ContourExtractSpec::from_opts(Some(d), Some(min), Some(max)).unwrap(),
+                mvt_extent: 4096,
+                mvt_buffer: 0,
+                corner_lattice: false,
+            },
+            TilerOutputFormat::GeoJson,
+        );
+        let output = reader.render(&geobox, &plan).await.unwrap();
+        let fc: serde_json::Value = serde_json::from_slice(&output.bytes).unwrap();
+        fc["features"].as_array().unwrap().clone()
+    }
+
+    let check_line = |lines: Vec<serde_json::Value>| {
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0]["geometry"]["coordinates"],
+            json!([[[1., 0.5], [1., 1.5]]])
+        );
+    };
+    let check_bands = |features: Vec<serde_json::Value>, count: usize, area: f64| {
+        assert_eq!(features.len(), count);
+        let mut total = 0.;
+        for feature in features {
+            let polygons: Vec<Vec<Vec<[f64; 2]>>> =
+                serde_json::from_value(feature["geometry"]["coordinates"].clone()).unwrap();
+            let ring = &polygons[0][0];
+            total += ring
+                .windows(2)
+                .map(|p| p[0][0] * p[1][1] - p[1][0] * p[0][1])
+                .sum::<f64>()
+                .abs()
+                / 2.;
+        }
+        assert!((total - area).abs() < 1e-9, "{total} != {area}");
+    };
+
+    for d in [1000.000000000001, 1.0000000000000003e-15] {
+        check_line(render(0., 2. * d, d, d, d, Contours).await);
+        let top = 256. * d;
+        check_bands(render(0., top, d, 0., top, Isobands).await, 256, 1.);
+    }
+    let base = 1e9;
+    check_line(render(base, base + 2., 1., base + 0.5, base + 1.5, Contours).await);
+    check_bands(
+        render(base, base + 2., 1., base + 0.5, base + 1.5, Isobands).await,
+        2,
+        0.5,
+    );
+}
