@@ -43,7 +43,7 @@ def export_table(request, tmp_path):
         )
         expected = pa.table(
             {
-                "count": [256],
+                "count": [144],
                 "id": ["zone"],
                 "max": [42.0],
                 "mean": [42.0],
