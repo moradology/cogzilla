@@ -43,8 +43,12 @@ pub trait ErasedDatasetReader: MaybeSend + MaybeSync + 'static {
 
     /// Output band names for a disjoint zone, without reading pixel data.
     #[cfg(feature = "polygon-stats")]
-    fn stats_band_names(&self, opts: &ReadOpts) -> Result<Vec<String>, TilerError> {
-        crate::polygon_stats::selected_names(&opts.bands, self.try_info()?)
+    fn stats_band_names<'a>(
+        &'a self,
+        _bounds: [f64; 4],
+        opts: &'a ReadOpts,
+    ) -> TilerBoxFuture<'a, Result<Vec<String>, TilerError>> {
+        Box::pin(async move { crate::polygon_stats::selected_names(&opts.bands, self.try_info()?) })
     }
 
     /// Reference grid for polygon statistics.
@@ -122,8 +126,12 @@ impl<R: DatasetReader + 'static> ErasedDatasetReader for R {
     }
 
     #[cfg(feature = "polygon-stats")]
-    fn stats_band_names(&self, opts: &ReadOpts) -> Result<Vec<String>, TilerError> {
-        DatasetReader::stats_band_names(self, opts)
+    fn stats_band_names<'a>(
+        &'a self,
+        bounds: [f64; 4],
+        opts: &'a ReadOpts,
+    ) -> TilerBoxFuture<'a, Result<Vec<String>, TilerError>> {
+        Box::pin(DatasetReader::stats_band_names(self, bounds, opts))
     }
 
     #[cfg(feature = "polygon-stats")]
@@ -207,8 +215,12 @@ impl DatasetReader for DynDatasetReader {
     }
 
     #[cfg(feature = "polygon-stats")]
-    fn stats_band_names(&self, opts: &ReadOpts) -> Result<Vec<String>, TilerError> {
-        (**self).stats_band_names(opts)
+    async fn stats_band_names(
+        &self,
+        bounds: [f64; 4],
+        opts: &ReadOpts,
+    ) -> Result<Vec<String>, TilerError> {
+        (**self).stats_band_names(bounds, opts).await
     }
 
     #[cfg(feature = "polygon-stats")]

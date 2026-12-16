@@ -173,12 +173,19 @@ async fn polygon_stats_sparse_mosaic_preserves_empty_zone() {
         Arc::new(catalog),
         crate::MosaicQuery::default(),
     ));
-    for cap in [1024, 0] {
+    for (cap, bands) in [
+        (1024, crate::BandSelection::All),
+        (0, crate::BandSelection::All),
+        (1024, crate::BandSelection::Indices(vec![1, 2])),
+        (0, crate::BandSelection::Indices(vec![1, 2])),
+    ] {
         for exact in [true, false] {
             let features = cogzilla_catalog::zones::geojson_value_to_zone_features(&zones).unwrap();
             let mosaic = reader.clone();
+            let bands = bands.clone();
             let compute = Arc::new(move |mask: Arc<PolygonMask>, bbox| {
                 let mosaic = mosaic.clone();
+                let bands = bands.clone();
                 async move {
                     let stats = compute_dataset_polygon_stats_with_mode(
                         mosaic.as_ref(),
@@ -186,7 +193,7 @@ async fn polygon_stats_sparse_mosaic_preserves_empty_zone() {
                         bbox,
                         cap,
                         &ReadOpts {
-                            bands: crate::BandSelection::Indices(vec![1, 2]),
+                            bands,
                             ..Default::default()
                         },
                         &StatsOptions::default(),
@@ -365,4 +372,85 @@ async fn polygon_stats_mosaic_clips_to_both_adjacent_scenes() {
     .unwrap();
     assert_eq!(stats["b1"]["count"].as_f64(), Some(8.), "{stats}");
     assert_eq!(stats["b1"]["sum"].as_f64(), Some(32.), "{stats}");
+}
+
+#[cfg(feature = "mosaic")]
+#[tokio::test]
+async fn polygon_stats_mixed_crs_keeps_first_native_grid() {
+    use cogzilla_catalog::{InMemoryCatalog, SceneEntry, wgs84_bbox_to_3857};
+    let store = cogzilla_io::MemoryByteStore::new();
+    let mut scenes = Vec::new();
+    for (x, epsg) in [(10., 3857), (12., 4326)] {
+        let bounds = [x, 10., x + 2., 12.];
+        let uri = format!("mem://test/{epsg}.tif");
+        let bbox_3857 = wgs84_bbox_to_3857(bounds);
+        store.insert(
+            &uri,
+            cogzilla_tiff::fixture::GeoTiffBuilder::new(2, 2)
+                .epsg(epsg)
+                .bounds(if epsg == 3857 { bbox_3857 } else { bounds })
+                .build_u8_planes(&[vec![1; 4]]),
+        );
+        scenes.push(SceneEntry {
+            uri,
+            bbox_3857,
+            priority: 1,
+        });
+    }
+    store.insert(
+        "mem://test/item.json",
+        serde_json::json!({
+            "type":"Feature","id":"mixed","bbox":[10,10,14,12],
+            "assets":{"a":{"href":"./3857.tif"},"b":{"href":"./4326.tif"}}
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    let ctx = Arc::new(crate::TilerContext::new(store, 4 * 1024 * 1024));
+    let first = crate::CogReader::open(ctx.clone(), &scenes[0].uri)
+        .await
+        .unwrap();
+    let expected = reference_grid(first.try_info().unwrap()).unwrap().unwrap();
+    assert_eq!(expected.crs, CrsModel::WEB_MERCATOR);
+    let stac = crate::stac::StacReader::open(
+        ctx.clone(),
+        "mem://test/item.json",
+        &["a".into(), "b".into()],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let mosaic = crate::MosaicReader::new(
+        ctx,
+        Arc::new(InMemoryCatalog::new(scenes)),
+        crate::MosaicQuery::default(),
+    );
+    let bounds = [10., 10., 14., 12.];
+    let ortho = crate::ortho::OrthoOptions::default();
+    for grid in [
+        mosaic.stats_reference_grid(bounds, &ortho).await.unwrap(),
+        stac.stats_reference_grid(bounds, &ortho).await.unwrap(),
+    ] {
+        assert_eq!(grid.as_ref(), Some(&expected));
+    }
+}
+
+#[test]
+fn polygon_grid_clips_seam_copies_before_capping() {
+    let global =
+        GeoBox::from_bbox([-180., -90., 180., 90.], CrsModel::WGS84, 36000, 18000).unwrap();
+    for (west, east, col0, width) in [
+        (170., 180., 35000, 1000),
+        (-180., -170., 0, 1000),
+        (170., 179.997, 35000, 1000), // Within half a pixel, still no overlap.
+        (170., 181., 0, 36000),       // A real crossing touches both ends.
+    ] {
+        let (mask, _) = PolygonMask::from_geojson(&serde_json::json!({
+            "type":"Polygon","coordinates":[[[west,0],[east,0],[east,1],[west,1],[west,0]]]
+        }))
+        .unwrap();
+        let win = polygon_window(&global, &mask).unwrap().unwrap();
+        assert_eq!((win.col0, win.width, win.height), (col0, width, 100));
+    }
 }

@@ -47,9 +47,14 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
     }
 
     #[cfg(feature = "polygon-stats")]
-    fn stats_band_names(&self, opts: &ReadOpts) -> Result<Vec<String>, TilerError> {
+    async fn stats_band_names(
+        &self,
+        bounds: [f64; 4],
+        opts: &ReadOpts,
+    ) -> Result<Vec<String>, TilerError> {
         Ok(self
-            .empty_band_metas(&opts.bands)
+            .empty_band_metas(&opts.bands, Some(bounds))
+            .await?
             .into_iter()
             .map(|m| m.name)
             .collect())
@@ -82,15 +87,18 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
             }
             infos.push(info);
         }
-        if infos.is_empty() {
+        let Some(first) = infos.first().cloned() else {
             return Err(TilerError::NotFound("no mosaic reference scene".into()));
-        }
-        crate::polygon_stats::reference_grid(crate::stac::reader::combine_asset_infos(
-            infos,
-            &[],
-            None,
-            EpochFootprintMode::Union,
-        ))
+        };
+        let combined =
+            crate::stac::reader::combine_asset_infos(infos, &[], None, EpochFootprintMode::Union);
+        // Mixed CRSs have union bounds but only the first scene's dimensions.
+        let reference = if combined.native_affine.is_some() && combined.crs.is_some() {
+            combined
+        } else {
+            first
+        };
+        crate::polygon_stats::reference_grid(reference)
     }
 
     #[cfg(feature = "polygon-stats")]

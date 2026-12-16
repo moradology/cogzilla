@@ -3,7 +3,7 @@
 use cogzilla_proj::CrsModel;
 use cogzilla_tms::GeoBox;
 use cogzilla_zonal::{
-    GeomKind, GridDesc, compute_exact_polygon_stats_on_grid, ec_grid, project_mask_to_grid,
+    GeomKind, GridDesc, Window, compute_exact_polygon_stats_on_grid, ec_grid, project_mask_to_grid,
 };
 pub use cogzilla_zonal::{PolygonMask, StatsOptions};
 
@@ -47,9 +47,7 @@ pub(crate) fn reference_grid(info: crate::DatasetInfo) -> Result<Option<GeoBox>,
     )?))
 }
 
-fn polygon_grid(grid: GeoBox, pm: &PolygonMask, cap: u32) -> Result<Option<GeoBox>, TilerError> {
-    // Project the actual edges (including longitude wrapping) onto the native lattice.
-    // exactcover rounds out and clips the pixel window before we apply the size cap.
+fn polygon_window(grid: &GeoBox, pm: &PolygonMask) -> Result<Option<Window>, TilerError> {
     let desc = GridDesc {
         width: grid.width,
         height: grid.height,
@@ -57,7 +55,44 @@ fn polygon_grid(grid: GeoBox, pm: &PolygonMask, cap: u32) -> Result<Option<GeoBo
         gcp_poly: None,
     };
     let projected = project_mask_to_grid(pm, &grid.crs, &desc, grid.crs.is_geographic())?;
-    let Some(win) = projected.window() else {
+    let window = projected.window();
+    if !grid.crs.is_geographic()
+        || !projected.clipped_outside()
+        || window.is_none_or(|w| w.width != grid.width as usize)
+        || !pm.lines().is_empty()
+        || !pm.points().is_empty()
+    {
+        return Ok(window);
+    }
+
+    // exactcover includes copies within half a pixel of the seam before clipping.
+    // Shift the grid instead, with wrapping disabled, to clip each copy separately.
+    let mut union: Option<Window> = None;
+    for shift in [0., -360., 360.] {
+        let mut shifted = desc;
+        shifted.pixel_to_crs.c += shift;
+        let Some(w) = project_mask_to_grid(pm, &grid.crs, &shifted, false)?.window() else {
+            continue;
+        };
+        union = Some(match union {
+            None => w,
+            Some(prev) => {
+                let col = prev.col0.min(w.col0);
+                let row = prev.row0.min(w.row0);
+                Window::new(
+                    col,
+                    row,
+                    prev.col_end().max(w.col_end()) - col,
+                    prev.row_end().max(w.row_end()) - row,
+                )
+            }
+        });
+    }
+    Ok(union)
+}
+
+fn polygon_grid(grid: GeoBox, pm: &PolygonMask, cap: u32) -> Result<Option<GeoBox>, TilerError> {
+    let Some(win) = polygon_window(&grid, pm)? else {
         return Ok(None);
     };
     let (cols, rows) = (win.width as u32, win.height as u32);
@@ -173,7 +208,7 @@ pub async fn compute_dataset_polygon_stats_with_mode<R: DatasetReader>(
         let Some(window) = polygon_grid(grid, pm, cap)? else {
             // Only a geometric miss is empty. Propagate all actual reader failures.
             return Ok(empty_stats(
-                reader.stats_band_names(read_opts)?,
+                reader.stats_band_names(bbox_wgs84, read_opts).await?,
                 pm,
                 stats_opts,
                 exact,

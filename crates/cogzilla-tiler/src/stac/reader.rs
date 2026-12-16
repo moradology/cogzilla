@@ -615,7 +615,11 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
     }
 
     #[cfg(feature = "polygon-stats")]
-    fn stats_band_names(&self, opts: &ReadOpts) -> Result<Vec<String>, TilerError> {
+    async fn stats_band_names(
+        &self,
+        _bounds: [f64; 4],
+        opts: &ReadOpts,
+    ) -> Result<Vec<String>, TilerError> {
         let mut bands = opts.bands.clone();
         apply_rewritten_expr_selection(self.rewritten_expr(), &mut bands)?;
         crate::polygon_stats::selected_names(&bands, self.info_with_ortho(&opts.ortho)?)
@@ -627,11 +631,18 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
         _bounds: [f64; 4],
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<Option<GeoBox>, TilerError> {
+        let combined = self.info_with_ortho(ortho)?;
+        if combined.native_affine.is_some() && combined.crs.is_some() {
+            return crate::polygon_stats::reference_grid(combined);
+        }
+        // Without a common grid the union bounds have no corresponding pixel size.
+        let assets = self.assets.as_polymorphic();
+        let Some(first) = assets.first() else {
+            return Ok(None);
+        };
         // Irregular Zarr axes still have a sampling envelope in the asset CRS.
         #[cfg(feature = "zarr")]
-        if let ResolvedAssets::Mixed(assets) = &self.assets
-            && let [StacRasterAsset::Zarr(z)] = assets.as_slice()
-        {
+        if let StacRasterAsset::Zarr(z) = first {
             let geo = &z.geo;
             return Ok(Some(GeoBox::from_bbox(
                 geo.bounds,
@@ -640,8 +651,9 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
                 geo.height,
             )?));
         }
-        // Clip against the union of the selected assets.
-        crate::polygon_stats::reference_grid(self.info_with_ortho(ortho)?)
+        crate::polygon_stats::reference_grid(asset_dataset_info_with_ortho(
+            &self.ctx, first, ortho,
+        )?)
     }
 
     fn read(

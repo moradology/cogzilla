@@ -55,8 +55,12 @@ pub trait DatasetReader: MaybeSend + MaybeSync {
 
     /// Output band names for a disjoint zone, without reading pixel data.
     #[cfg(feature = "polygon-stats")]
-    fn stats_band_names(&self, opts: &ReadOpts) -> Result<Vec<String>, TilerError> {
-        crate::polygon_stats::selected_names(&opts.bands, self.try_info()?)
+    fn stats_band_names(
+        &self,
+        _bounds: [f64; 4],
+        opts: &ReadOpts,
+    ) -> impl Future<Output = Result<Vec<String>, TilerError>> + MaybeSend {
+        async move { crate::polygon_stats::selected_names(&opts.bands, self.try_info()?) }
     }
 
     /// Reference raster for aligning polygon reads, if the dataset has a regular grid.
@@ -286,8 +290,12 @@ impl<S: DatasetStore> DatasetReader for Dataset<S> {
     }
 
     #[cfg(feature = "polygon-stats")]
-    fn stats_band_names(&self, opts: &ReadOpts) -> Result<Vec<String>, TilerError> {
-        dispatch_dataset!(self, r => r.stats_band_names(opts))
+    async fn stats_band_names(
+        &self,
+        bounds: [f64; 4],
+        opts: &ReadOpts,
+    ) -> Result<Vec<String>, TilerError> {
+        dispatch_dataset!(self, r => r.stats_band_names(bounds, opts).await)
     }
 
     #[cfg(feature = "polygon-stats")]
@@ -354,8 +362,12 @@ impl<R: DatasetReader> DatasetReader for Arc<R> {
     }
 
     #[cfg(feature = "polygon-stats")]
-    fn stats_band_names(&self, opts: &ReadOpts) -> Result<Vec<String>, TilerError> {
-        (**self).stats_band_names(opts)
+    async fn stats_band_names(
+        &self,
+        bounds: [f64; 4],
+        opts: &ReadOpts,
+    ) -> Result<Vec<String>, TilerError> {
+        (**self).stats_band_names(bounds, opts).await
     }
 
     #[cfg(feature = "polygon-stats")]

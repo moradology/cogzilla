@@ -796,7 +796,11 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
     }
 
     #[cfg(feature = "polygon-stats")]
-    fn stats_band_names(&self, opts: &ReadOpts) -> Result<Vec<String>, TilerError> {
+    async fn stats_band_names(
+        &self,
+        _bounds: [f64; 4],
+        opts: &ReadOpts,
+    ) -> Result<Vec<String>, TilerError> {
         let mut info = self.info_with_ortho(&opts.ortho)?;
         if matches!(opts.bands, BandSelection::All) {
             info.band_count = crate::output::data_band_count(self.cog.index.full_res());

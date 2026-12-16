@@ -94,15 +94,16 @@ def test_zonal_stats_rotated_native_cells(tmp_path, kind):
     ("cog", 2), ("stac", 2), ("mosaic", 2),
 ])
 @pytest.mark.parametrize("exact", [True, False])
-def test_zonal_stats_disjoint_feature(tmp_path, kind, bands, exact):
+@pytest.mark.parametrize("default_bands", [True, False])
+def test_zonal_stats_disjoint_feature(tmp_path, kind, bands, exact, default_bands):
     reader = _reader(tmp_path, kind, Affine(1, 0, 10, 0, -1, 12), bands)
     zones = {"type": "FeatureCollection", "features": [
         {"type": "Feature", "id": x, "properties": {},
          "geometry": _polygon((x, 10), (x + 2, 10), (x + 2, 12), (x, 12))}
         for x in (10, 13, -12)
     ]}
-    rows = reader.zonal_stats(zones, stats=["count", "sum"], exact=exact,
-                              bands=list(range(1, bands + 1))).to_dicts()
+    kwargs = {} if default_bands else {"bands": list(range(1, bands + 1))}
+    rows = reader.zonal_stats(zones, stats=["count", "sum"], exact=exact, **kwargs).to_dicts()
     assert [row["id"] for row in rows] == [10, 13, -12]
     for band in range(1, bands + 1):
         prefix = "" if bands == 1 else f"b{band}_"
@@ -110,6 +111,14 @@ def test_zonal_stats_disjoint_feature(tmp_path, kind, bands, exact):
         assert [row[prefix + "sum"] for row in rows] == [16 * band, 0, 0]
     if bands == 2:
         assert all("count" not in row for row in rows)
+
+
+def test_zonal_stats_empty_mosaic_before_first_read(tmp_path):
+    reader = _reader(tmp_path, "mosaic", Affine(1, 0, 10, 0, -1, 12), 2)
+    outside = _polygon((-12, 10), (-10, 10), (-10, 12), (-12, 12))
+    row, = reader.zonal_stats(outside, stats=["count"]).to_dicts()
+    assert row["b1_count"] == row["b2_count"] == 0
+    assert "count" not in row
 
 
 @pytest.mark.parametrize("selection", ["count", "lastbandhigh"])
