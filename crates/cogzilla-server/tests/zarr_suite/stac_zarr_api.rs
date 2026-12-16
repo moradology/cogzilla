@@ -456,6 +456,16 @@ async fn stac_mixed_cog_and_zarr_compositing_and_band_math() {
     );
     assert_eq!(get_ok_json(&engine, &format!("/stac/statistics?url={url}&assets=red_cog&assets=nir_zarr&expression=nir_zarr-red_cog")).await["b1"]["mean"], 20.0);
 
+    let stats = get_ok_json(
+        &engine,
+        &format!("/stac/statistics?url={url}&assets=nir_zarr,red_cog&width=16&height=8"),
+    )
+    .await;
+    for (band, expected) in [("b1", 30.), ("b2", 10.)] {
+        assert_eq!(stats[band]["count"].as_f64(), Some(128.));
+        assert_eq!(stats[band]["mean"].as_f64(), Some(expected));
+    }
+
     let poly = json!({
         "type": "Feature", "properties": {},
         "geometry": { "type": "Polygon", "coordinates": [[[10.25, 20.25], [11.75, 20.25], [11.75, 21.75], [10.25, 21.75], [10.25, 20.25]]] }

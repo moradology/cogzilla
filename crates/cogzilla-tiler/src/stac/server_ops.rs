@@ -134,6 +134,7 @@ pub async fn fanout_stac_point_queries<S: CogBlockStore>(
 pub async fn fanout_per_asset_stats_native<S: CogBlockStore>(
     ctx: &Arc<TilerContext<S>>,
     assets: Vec<NativeStacAsset<S>>,
+    grid: Option<&cogzilla_tms::GeoBox>,
     entry_opts: &[(Option<String>, Option<Vec<u16>>)],
     stats_opts: &StatsOptions,
     max_size: u32,
@@ -151,6 +152,11 @@ pub async fn fanout_per_asset_stats_native<S: CogBlockStore>(
         let mask_c = mask.clone();
         let ortho_i = ortho.cloned();
         let mut opts_c = stats_opts.clone();
+        let grid = grid.cloned();
+        if let Some(grid) = &grid {
+            opts_c.width = Some(grid.width);
+            opts_c.height = Some(grid.height);
+        }
         if let Some(expr_str) = entry_opts[idx].0.as_deref() {
             let prog = ExprProgram::compile(expr_str).map_err(TilerError::BadRequest)?;
             if reject_spatial_own_expr && prog.halo_pixels() > 0 {
@@ -167,7 +173,17 @@ pub async fn fanout_per_asset_stats_native<S: CogBlockStore>(
             let (nb, st) = match asset {
                 NativeStacAsset::Cog(cog) => {
                     let nb = cog.index.full_res().samples_per_pixel as usize;
-                    let st = if let Some(ref o) = ortho_i {
+                    // Equal footprints only need shared dimensions. A shifted asset
+                    // must be sampled in place, not stretched across the union.
+                    let st = if let Some(grid) = &grid
+                        && (grid.crs != ctx_c.get_or_build_crs(&cog)?
+                            || grid.bounds() != crate::geo::cog_native_epsg_and_bounds(&cog).1)
+                    {
+                        crate::statistics::compute_cog_grid_statistics(
+                            &ctx_c, &cog, grid, unscale, nodata, &opts_c,
+                        )
+                        .await?
+                    } else if let Some(ref o) = ortho_i {
                         compute_statistics_with_options_and_ortho(
                             &ctx_c,
                             &cog,
@@ -195,7 +211,17 @@ pub async fn fanout_per_asset_stats_native<S: CogBlockStore>(
                 }
                 #[cfg(feature = "zarr")]
                 NativeStacAsset::Zarr(zarr) => {
-                    let st = if let Some(ref m) = mask_c {
+                    let st = if let Some(grid) = grid {
+                        crate::zarr::compute_zarr_grid_stats(
+                            ctx_c.gpu.as_deref(),
+                            &zarr,
+                            Some(&grid),
+                            unscale,
+                            nodata,
+                            &opts_c,
+                        )
+                        .await?
+                    } else if let Some(ref m) = mask_c {
                         compute_zarr_polygon_stats(
                             ctx_c.gpu.as_deref(),
                             Some(&ctx_c.stats),

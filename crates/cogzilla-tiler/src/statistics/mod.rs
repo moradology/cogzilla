@@ -5,6 +5,8 @@ mod expr;
 #[doc(hidden)]
 pub mod options;
 mod resampled;
+#[cfg(all(feature = "stac", feature = "native-io", not(target_arch = "wasm32")))]
+pub(crate) use resampled::compute_cog_grid_statistics;
 mod tiles;
 
 use std::sync::Arc;

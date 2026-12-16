@@ -550,6 +550,26 @@ pub fn native_bbox_dims_in_crs_f64(
     wgs_bbox: [f64; 4],
     dst_bbox: [f64; 4],
 ) -> (f64, f64) {
+    grid_bbox_dims_in_crs_f64(
+        &ifd.pixel_to_crs,
+        (ifd.width, ifd.height),
+        ifd.gcp_poly.is_none(),
+        src_crs,
+        dst_crs,
+        wgs_bbox,
+        dst_bbox,
+    )
+}
+
+pub(crate) fn grid_bbox_dims_in_crs_f64(
+    affine: &cogzilla_raster::Affine2D,
+    (width, height): (u32, u32),
+    use_affine: bool,
+    src_crs: &CrsModel,
+    dst_crs: &CrsModel,
+    wgs_bbox: [f64; 4],
+    dst_bbox: [f64; 4],
+) -> (f64, f64) {
     let dx =
         if dst_bbox[2] < dst_bbox[0] && dst_bbox[0].abs() <= 180.0 && dst_bbox[2].abs() <= 180.0 {
             (dst_bbox[2] + 360.0) - dst_bbox[0]
@@ -558,13 +578,11 @@ pub fn native_bbox_dims_in_crs_f64(
         };
     let dy = (dst_bbox[3] - dst_bbox[1]).abs();
 
-    if dx > 1e-12 && dy > 1e-12 && ifd.width > 0 && ifd.height > 0 && ifd.gcp_poly.is_none() {
-        let (sx0, sy0) = ifd.pixel_to_crs.forward(0.0, 0.0);
-        let (sx1, sy1) = ifd
-            .pixel_to_crs
-            .forward(ifd.width as f64, ifd.height as f64);
+    if dx > 1e-12 && dy > 1e-12 && width > 0 && height > 0 && use_affine {
+        let (sx0, sy0) = affine.forward(0.0, 0.0);
+        let (sx1, sy1) = affine.forward(width as f64, height as f64);
         let native_dims = || {
-            let a = &ifd.pixel_to_crs;
+            let a = affine;
             let (w, h) = if a.is_axis_aligned() {
                 (dx / a.a.abs(), dy / a.e.abs())
             } else {
@@ -581,7 +599,7 @@ pub fn native_bbox_dims_in_crs_f64(
         }
         let (lon0, mut lat0) = src_crs.to_lonlat_deg(sx0, sy0);
         let (lon1, mut lat1) = src_crs.to_lonlat_deg(sx1, sy1);
-        let mut eff_h = ifd.height as f64;
+        let mut eff_h = height as f64;
         if src_crs.is_geographic()
             && dst_crs.is_web_mercator()
             && (lat0.abs() > cogzilla_proj::WEB_MERCATOR_MAX_LAT
@@ -620,7 +638,7 @@ pub fn native_bbox_dims_in_crs_f64(
                 }
             }
             let ddy = dy1 - dy0;
-            let px_diag = (ifd.width as f64).hypot(eff_h);
+            let px_diag = (width as f64).hypot(eff_h);
             let res = ddx.hypot(ddy) / px_diag;
             if res.is_finite() && res > 0.0 {
                 return (dx / res, dy / res);
@@ -648,10 +666,10 @@ pub fn native_bbox_dims_in_crs_f64(
     let mut cmax = f64::NEG_INFINITY;
     let mut rmin = f64::INFINITY;
     let mut rmax = f64::NEG_INFINITY;
-    let Some(crs_to_px) = ifd.pixel_to_crs.invert() else {
+    let Some(crs_to_px) = affine.invert() else {
         return (1.0, 1.0);
     };
-    let lon_domain = src_crs.lon_domain(&ifd.pixel_to_crs, ifd.width);
+    let lon_domain = src_crs.lon_domain(affine, width);
     for (lon, lat) in pts {
         let (sx, sy) = src_crs.from_lonlat_deg(lon, lat);
         let sx = lon_domain.wrap(sx);

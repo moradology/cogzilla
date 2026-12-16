@@ -1,6 +1,7 @@
 //! Pure (wasm32-clean) STAC rendering and GeoJSON feature-stats helpers.
 
 use cogzilla_proj::CrsModel;
+use cogzilla_tms::GeoBox;
 use serde_json::{Value, json};
 
 use crate::error::TilerError;
@@ -66,10 +67,64 @@ pub fn attach_feature_statistics(mut geojson: Value, stats: Value) -> Value {
     }
 }
 
-/// Select the primary grid asset index for pansharpen or default asset 0.
+/// Single-asset fallback for native previews and the pansharpen target.
 pub use crate::bbox::mixed_grid::target_grid_asset_index;
 
-/// Resolve the evaluation CRS, bbox, and dimensions for multi-epoch GET statistics.
+/// Size a window on the combined grid before applying query overrides or the cap.
+pub fn shared_grid_window_dims(
+    grid: &GeoBox,
+    dst_crs: &CrsModel,
+    wgs_bbox: [f64; 4],
+    dst_bbox: [f64; 4],
+    max_size: u32,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> (u32, u32) {
+    let (w, h) = crate::geo::grid_bbox_dims_in_crs_f64(
+        &grid.affine,
+        (grid.width, grid.height),
+        true,
+        &grid.crs,
+        dst_crs,
+        wgs_bbox,
+        dst_bbox,
+    );
+    if width.is_some() || height.is_some() {
+        crate::plan::dims::resolve_query_dims_f64(w, h, width, height)
+    } else {
+        preview_scaled_dims(
+            w.round_ties_even() as u32,
+            h.round_ties_even() as u32,
+            max_size,
+            None,
+            None,
+        )
+    }
+}
+
+/// Keep the exact native footprint unless the caller requests a different CRS.
+#[cfg(feature = "zonal")]
+pub(super) fn scaled_preview_grid(
+    native: GeoBox,
+    dst: Option<&CrsModel>,
+    max_size: u32,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<GeoBox, TilerError> {
+    if let Some(dst) = dst.filter(|dst| **dst != native.crs) {
+        let wgs = native.bounds_wgs84();
+        let bbox = reproject_wgs84_bounds(wgs, dst)?;
+        let (w, h) = shared_grid_window_dims(&native, dst, wgs, bbox, max_size, width, height);
+        return Ok(GeoBox::from_bbox(bbox, dst.clone(), w, h)?);
+    }
+    let (w, h) = preview_scaled_dims(native.width, native.height, max_size, width, height);
+    if (w, h) == (native.width, native.height) {
+        return Ok(native);
+    }
+    Ok(GeoBox::from_bbox(native.bounds(), native.crs, w, h)?)
+}
+
+/// Fallback for multi-epoch statistics without a common native grid.
 pub fn select_multi_epoch_stats_grid(
     eval_wgs: [f64; 4],
     dst_crs: Option<&CrsModel>,

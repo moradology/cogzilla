@@ -267,6 +267,53 @@ async fn fanout_stac_point_queries_preserves_order_and_footprint_modes() {
 }
 
 #[tokio::test]
+async fn shared_grid_statistics_preserve_partial_asset_coverage() {
+    let store = MemoryByteStore::new();
+    store.insert(
+        "mem://a.tif",
+        make_f32_cog(1, 8, 8, [0., 0., 8., 8.], 4326, |_, _, _| 3.),
+    );
+    store.insert(
+        "mem://b.tif",
+        make_f32_cog(1, 4, 4, [4., 0., 12., 8.], 4326, |_, _, _| 7.),
+    );
+    let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
+    let assets = vec![
+        NativeStacAsset::Cog(ctx.open_cog("mem://a.tif").await.unwrap()),
+        NativeStacAsset::Cog(ctx.open_cog("mem://b.tif").await.unwrap()),
+    ];
+    let grid = crate::stac::route_ops::shared_native_grid(
+        &ctx,
+        &assets,
+        EpochFootprintMode::Union,
+        &OrthoOptions::default(),
+    )
+    .unwrap();
+    let result = fanout_per_asset_stats_native(
+        &ctx,
+        assets,
+        Some(&grid),
+        &[(None, None), (None, None)],
+        &StatsOptions::default(),
+        1024,
+        None,
+        false,
+        false,
+        None,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    for (entry, mean) in result.into_iter().zip([3., 7.]) {
+        let stats = &entry.unwrap().1["b1"];
+        assert_eq!(stats["count"].as_f64(), Some(64.));
+        assert_eq!(stats["masked_pixels"].as_f64(), Some(32.));
+        assert_eq!(stats["mean"].as_f64(), Some(mean));
+    }
+}
+
+#[tokio::test]
 async fn fanout_per_asset_stats_native_handles_bidx_expr_and_spatial_rejection() {
     let store = MemoryByteStore::new();
     let uri_a = "mem://stac_server_ops_per_asset_a.tif";
@@ -293,6 +340,7 @@ async fn fanout_per_asset_stats_native_handles_bidx_expr_and_spatial_rejection()
             NativeStacAsset::Cog(Arc::clone(&cog_a)),
             NativeStacAsset::Cog(Arc::clone(&cog_b)),
         ],
+        None,
         &[(None, Some(vec![2])), (Some("b1 * 4".into()), None)],
         &opts,
         64,
@@ -317,6 +365,7 @@ async fn fanout_per_asset_stats_native_handles_bidx_expr_and_spatial_rejection()
     let spatial_err = fanout_per_asset_stats_native(
         &ctx,
         vec![NativeStacAsset::Cog(Arc::clone(&cog_b))],
+        None,
         &[(Some("focal_mean(b1, 3)".into()), None)],
         &opts,
         64,
@@ -338,6 +387,7 @@ async fn fanout_per_asset_stats_native_handles_bidx_expr_and_spatial_rejection()
     let syntax_err = fanout_per_asset_stats_native(
         &ctx,
         vec![NativeStacAsset::Cog(cog_b)],
+        None,
         &[(Some("b1 + *".into()), None)],
         &opts,
         64,

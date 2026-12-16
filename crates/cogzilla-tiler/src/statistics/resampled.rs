@@ -36,6 +36,39 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
     engine: &TilerContext<S>,
     p: &ResampledStatsParams<'_>,
 ) -> Result<serde_json::Value, TilerError> {
+    compute_on_target(engine, p, None).await
+}
+
+#[cfg(all(feature = "stac", feature = "native-io", not(target_arch = "wasm32")))]
+pub(crate) async fn compute_cog_grid_statistics<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cog: &Arc<OpenedCog>,
+    grid: &cogzilla_tms::GeoBox,
+    unscale: bool,
+    nodata_override: Option<f64>,
+    opts: &StatsOptions,
+) -> Result<serde_json::Value, TilerError> {
+    compute_on_target(
+        engine,
+        &ResampledStatsParams {
+            cog,
+            crs: &grid.crs,
+            out_w: grid.width as usize,
+            out_h: grid.height as usize,
+            unscale,
+            nodata_override,
+            opts,
+        },
+        Some(grid.bounds()),
+    )
+    .await
+}
+
+async fn compute_on_target<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    p: &ResampledStatsParams<'_>,
+    dst_bbox: Option<[f64; 4]>,
+) -> Result<serde_json::Value, TilerError> {
     let ResampledStatsParams {
         cog,
         crs,
@@ -60,15 +93,16 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
     if read_bands.is_empty() {
         return Ok(serde_json::Value::Object(serde_json::Map::new()));
     }
-    let bbox = crs
-        .wgs84_bounds(
+    let bbox = dst_bbox.unwrap_or_else(|| {
+        crs.wgs84_bounds(
             &full.pixel_to_crs,
             full.gcp_poly.as_deref(),
             full.width,
             full.height,
         )
         .to_unwrapped_bounds()
-        .to_array();
+        .to_array()
+    });
     let request = RenderStyle::MultiBand {
         bands_1based: read_bands.clone(),
     };
@@ -80,9 +114,13 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
         OutputFormat::RawF32
     };
     let req = BboxRenderRequest::new(bbox, out_w as u32, out_h as u32, &request, format)
-        .native_preview()
         .resample(opts.resample)
         .nodata(nodata_override);
+    let req = if dst_bbox.is_some() {
+        req.dst_crs(crs)
+    } else {
+        req.native_preview()
+    };
     let raw = render_bbox_with_request(engine, std::slice::from_ref(cog), &req).await?;
     let n_px = out_w * out_h;
     if raw.len() < n_px * sample_bytes * read_bands.len() {
