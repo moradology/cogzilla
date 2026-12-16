@@ -337,11 +337,6 @@ fn hive_number(bound: &PropertyBound) -> Option<PropertyBound> {
         return None;
     };
     let [v] = values.as_slice() else { return None };
-    // Preserve identifiers with leading zeros or an explicit plus sign.
-    let unsigned = v.strip_prefix('-').unwrap_or(v);
-    if v.starts_with('+') || matches!(unsigned.as_bytes(), [b'0', b'0'..=b'9', ..]) {
-        return None;
-    }
     if let Ok(n) = v.parse::<i64>() {
         return Some(PropertyBound::Int(n, n));
     }

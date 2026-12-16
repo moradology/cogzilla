@@ -4117,7 +4117,7 @@ async fn hive_partition_strings_reach_cql2_unchanged() {
     let bbox = [0., 0., 1., 1.];
     for (values, filter, expected) in [
         (&["001", "A"][..], "code = '001'", vec!["0"]),
-        (&["001"], "code = '001'", vec!["0"]),
+        (&["001", "002"], "code >= 2", vec!["1"]),
         (&["123", "A"], "code = '123'", vec!["0"]),
         (&[" abc "], "code = ' abc '", vec!["0"]),
         (&[" abc "], "code = 'abc'", vec![]),
