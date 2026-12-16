@@ -1097,5 +1097,7 @@ fn zarr_mask_default_cap_and_native_override() {
     apply_mask_max_size(&geo, &mask, &mut opts, Some(0));
     assert_eq!((opts.width, opts.height), (None, None));
     apply_mask_max_size(&geo, &mask, &mut opts, None);
+    assert_eq!((opts.width, opts.height), (None, None));
+    apply_mask_max_size(&geo, &mask, &mut opts, Some(1024));
     assert_eq!((opts.width, opts.height), (Some(1024), Some(512)));
 }

@@ -757,7 +757,9 @@ pub fn apply_mask_max_size(
     opts: &mut StatsOptions,
     max_size: Option<u32>,
 ) {
-    let cap = max_size.unwrap_or(1024);
+    let Some(cap) = max_size else {
+        return;
+    };
     if cap == 0 || opts.width.is_some() || opts.height.is_some() || mask.is_empty() {
         return;
     }
