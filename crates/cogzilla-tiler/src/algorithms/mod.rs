@@ -329,7 +329,7 @@ impl OutputDtype {
             } else {
                 T::Float64
             }),
-            Self::AspectNative => None,
+            Self::AspectNative => Some(T::Float32),
         }
     }
 

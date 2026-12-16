@@ -132,13 +132,27 @@ fn zarr_alg_rejects_unknown_and_unsupported_single_band_algorithms() {
         "unexpected error: {err}"
     );
 
+    // #3297: single-band Zarr supports cast, min, max, mean, sum (matching titiler.xarray).
+    assert!(matches!(
+        ZarrAlg::from_name("cast", &dem, 0.5, 5, 1.0, false).unwrap(),
+        ZarrAlg::Cast
+    ));
+    for (name, expected_dtype) in [
+        ("min", None),
+        ("max", None),
+        ("sum", None),
+        ("mean", Some(cogzilla_raster::SampleType::Float64)),
+    ] {
+        assert!(matches!(
+            ZarrAlg::from_name(name, &dem, 0.5, 5, 1.0, false).unwrap(),
+            ZarrAlg::Identity { out_dtype } if out_dtype == expected_dtype
+        ));
+    }
+
     for unsupported in [
         AlgorithmId::NormalizedIndex,
-        AlgorithmId::Mean,
-        AlgorithmId::Min,
         AlgorithmId::LuptonRgb,
         AlgorithmId::Pansharpen,
-        AlgorithmId::Cast,
     ] {
         let err =
             ZarrAlg::from_algorithm_id(unsupported, unsupported.as_str(), &dem, 0.0, 5, 1.0, false)

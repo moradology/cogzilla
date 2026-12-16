@@ -45,6 +45,10 @@ pub enum ZarrAlg {
     TerrainRgb(DemAlgorithm),
     Ceil,
     Floor,
+    Cast,
+    Identity {
+        out_dtype: Option<cogzilla_raster::SampleType>,
+    },
     Bitonal {
         threshold: f32,
     },
@@ -107,6 +111,13 @@ impl ZarrAlg {
         match id {
             AlgorithmId::Ceil => Ok(Self::Ceil),
             AlgorithmId::Floor => Ok(Self::Floor),
+            AlgorithmId::Cast => Ok(Self::Cast),
+            AlgorithmId::Min | AlgorithmId::Max | AlgorithmId::Sum => {
+                Ok(Self::Identity { out_dtype: None })
+            }
+            AlgorithmId::Mean => Ok(Self::Identity {
+                out_dtype: Some(cogzilla_raster::SampleType::Float64),
+            }),
             AlgorithmId::Bitonal => Ok(Self::Bitonal { threshold }),
             AlgorithmId::Lee | AlgorithmId::GammaMap | AlgorithmId::RefinedLee => {
                 let Some(alg) =

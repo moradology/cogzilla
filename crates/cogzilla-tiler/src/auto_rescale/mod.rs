@@ -348,6 +348,7 @@ fn zarr_rescale_cache_key(
         Some(ZarrAlg::Bitonal { threshold }) => format!("bitonal:{:08x}", threshold.to_bits()),
         Some(ZarrAlg::Ceil) => "ceil".into(),
         Some(ZarrAlg::Floor) => "floor".into(),
+        Some(ZarrAlg::Cast) => "cast".into(),
         _ => String::new(),
     };
     format!(
@@ -676,8 +677,13 @@ async fn resolve_zarr_rescale_with_caps(
                             };
                             if final_v.is_finite() {
                                 final_v = match spec.alg {
-                                    Some(ZarrAlg::Ceil) => final_v.ceil(),
-                                    Some(ZarrAlg::Floor) => final_v.floor(),
+                                    Some(ZarrAlg::Ceil) => f64::from((final_v.ceil() as i64) as u8),
+                                    Some(ZarrAlg::Floor) => {
+                                        f64::from((final_v.floor() as i64) as u8)
+                                    }
+                                    Some(ZarrAlg::Cast) => {
+                                        f64::from((final_v.trunc() as i64) as u8)
+                                    }
                                     Some(ZarrAlg::Bitonal { threshold }) => {
                                         if final_v > f64::from(threshold) {
                                             255.0

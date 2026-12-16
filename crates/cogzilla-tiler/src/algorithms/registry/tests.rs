@@ -821,7 +821,7 @@ fn output_dtype_schema_names_and_resolution() {
     );
     assert_eq!(
         OutputDtype::AspectNative.resolve(None, SampleType::Float32),
-        None
+        Some(SampleType::Float32)
     );
 }
 
