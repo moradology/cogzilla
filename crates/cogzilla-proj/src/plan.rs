@@ -449,15 +449,21 @@ pub fn fill_cell<F, G>(
             };
 
             if jump_ok && err <= 0.05 {
-                let sub_ok = if cfg.check_subcell && w >= 8 && h >= 8 {
+                let sub_ok = if cfg.check_subcell && (w >= 4 || h >= 4) {
                     let xq1 = x0 + w / 4;
                     let yq1 = y0 + h / 4;
                     let xq3 = x0 + (3 * w) / 4;
                     let yq3 = y0 + (3 * h) / 4;
                     let q1 = project_px(xq1, yq1);
                     let q3 = project_px(xq3, yq3);
-                    let eq1 = interp((xq1 - x0) as f32 / w as f32, (yq1 - y0) as f32 / h as f32);
-                    let eq3 = interp((xq3 - x0) as f32 / w as f32, (yq3 - y0) as f32 / h as f32);
+                    let eq1 = interp(
+                        (xq1 - x0) as f32 / w as f32,
+                        (yq1 - y0) as f32 / h as f32,
+                    );
+                    let eq3 = interp(
+                        (xq3 - x0) as f32 / w as f32,
+                        (yq3 - y0) as f32 / h as f32,
+                    );
                     q1.0.is_finite()
                         && q1.1.is_finite()
                         && q3.0.is_finite()
@@ -1297,7 +1303,7 @@ impl<const N: usize> CoordPlan<N> {
             out_h: N,
             src_w: ifd_w.into(),
             src_h: ifd_h.into(),
-            check_subcell: false,
+            check_subcell: true,
             jump_guard: true,
         };
         let bounds = fill_adaptive_grid(

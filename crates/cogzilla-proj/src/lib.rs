@@ -101,8 +101,10 @@ pub use cogzilla_raster::mercator::{
     mercator_to_lonlat_deg, mercator_to_lonlat_rad, tile_bounds_3857, tile_ground_dxy_3857,
 };
 
+mod extent;
 pub use cogzilla_rt::ErrorKind;
 pub use crs_bridge::{crs_model_from_crs, crs_of_model, target_resolution_for_tile};
+pub use extent::transform_extent_direct;
 pub use plan::{
     AdaptiveCell, AdaptiveGridBounds, AdaptiveGridConfig, ControlGrid, CoordPlan, FilterFootprint,
     GRID_DIM, GridPlan, PlanOrigin, RpcPlanSpec, checked_src_bounds, fill_adaptive_grid, fill_cell,
