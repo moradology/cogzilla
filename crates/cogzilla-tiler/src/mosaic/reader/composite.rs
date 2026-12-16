@@ -75,10 +75,19 @@ pub struct MosaicAssetPoint {
     pub name: String,
     /// Sampled value per band in 1-based band order; `None` indicates nodata or masked pixels.
     pub values: Vec<Option<f64>>,
+    /// Raw 64-bit integer samples, aligned with `values` when present.
+    pub exact_values: Vec<Option<serde_json::Number>>,
     /// Band names aligned 1-to-1 with `values` (e.g. `"b1"`, `"b2"`).
     pub band_names: Vec<String>,
     /// Band or asset descriptions aligned 1-to-1 with `values`.
     pub band_descriptions: Vec<String>,
+}
+
+impl MosaicAssetPoint {
+    /// Point values with integer precision retained for JSON output.
+    pub fn json_values(&self) -> Vec<Option<serde_json::Number>> {
+        crate::plan::point_numbers(&self.values, &self.exact_values)
+    }
 }
 
 /// Spatial mosaic reader combining a [`TilerContext<S>`], a pluggable [`SceneCatalog`], and a

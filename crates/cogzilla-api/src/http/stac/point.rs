@@ -110,7 +110,7 @@ pub(super) async fn handle_point(
                 .map(|pt| {
                     Some(crate::http::request_helpers::point_result_json(
                         [x, y],
-                        &pt.values,
+                        pt.json_values(),
                         &pt.band_names,
                         &pt.band_names,
                     ))

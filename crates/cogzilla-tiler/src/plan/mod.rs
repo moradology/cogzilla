@@ -1198,14 +1198,62 @@ pub struct PointOpts {
 }
 
 /// Result of a single-point query on a dataset.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct PointResult {
     /// Query location `[lon, lat]` in WGS84 degrees (or caller-supplied CRS coordinates).
     pub coordinates: [f64; 2],
     /// Sampled value per band in dataset order; `None` indicates nodata or masked pixels.
     pub values: Vec<Option<f64>>,
+    /// Raw Int64/UInt64 samples aligned with `values`, empty for computed results.
+    #[serde(skip)]
+    pub exact_values: Vec<Option<serde_json::Number>>,
     /// Human-readable band identifiers aligned 1-to-1 with `values` (e.g. `"b1"`, `"b2"`).
     pub band_names: Vec<String>,
+}
+
+impl PointResult {
+    #[cfg(feature = "stac")]
+    pub(crate) fn sample_at(&self, i: usize) -> (Option<f64>, Option<serde_json::Number>) {
+        (
+            self.values.get(i).copied().flatten(),
+            self.exact_values.get(i).cloned().flatten(),
+        )
+    }
+
+    /// Prefer integer samples for the wire representation, retaining nulls and floats.
+    pub fn json_values(&self) -> Vec<Option<serde_json::Number>> {
+        point_numbers(&self.values, &self.exact_values)
+    }
+}
+
+pub(crate) fn point_numbers(
+    values: &[Option<f64>],
+    exact: &[Option<serde_json::Number>],
+) -> Vec<Option<serde_json::Number>> {
+    values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            v.and_then(|v| {
+                exact
+                    .get(i)
+                    .cloned()
+                    .flatten()
+                    .or_else(|| serde_json::Number::from_f64(v))
+            })
+        })
+        .collect()
+}
+
+impl Serialize for PointResult {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut result = serializer.serialize_struct("PointResult", 3)?;
+        result.serialize_field("coordinates", &self.coordinates)?;
+        result.serialize_field("values", &self.json_values())?;
+        result.serialize_field("band_names", &self.band_names)?;
+        result.end()
+    }
 }
 
 /// Options for [`crate::DatasetReader::statistics`].

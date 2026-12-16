@@ -809,7 +809,7 @@ pub(super) async fn handle_mosaic_get(
             let mut assets_out = Vec::with_capacity(raw_pts.len());
             for ap in raw_pts {
                 let mut pt = serde_json::json!({
-                    "values": ap.values,
+                    "values": ap.json_values(),
                     "band_names": ap.band_names,
                     "band_descriptions": ap.band_descriptions,
                 });

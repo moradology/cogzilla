@@ -123,18 +123,24 @@ pub(super) fn raster_buffer_to_point_result(
     lat: f64,
     use_meta_names: bool,
 ) -> PointResult {
+    use crate::buffer::BandSlice;
     let alpha = buf.mask.to_alpha_vec(1);
+    let mut exact_values = Vec::with_capacity(buf.bands());
     let mut values = Vec::with_capacity(buf.bands());
     let mut band_names = Vec::with_capacity(buf.bands());
     for b in 0..buf.bands() {
         let v = if alpha[0] != 0 {
-            buf.band_to_f32(b)
+            buf.band_as_f64(b)
                 .and_then(|p| p.first().copied())
                 .filter(|x| x.is_finite())
-                .map(f64::from)
         } else {
             None
         };
+        exact_values.push(match (v, buf.band_slice(b)) {
+            (Some(_), Some(BandSlice::I64([n, ..]))) => Some((*n).into()),
+            (Some(_), Some(BandSlice::U64([n, ..]))) => Some((*n).into()),
+            _ => None,
+        });
         values.push(v);
         band_names.push(if use_meta_names {
             buf.band_meta
@@ -146,6 +152,7 @@ pub(super) fn raster_buffer_to_point_result(
         });
     }
     PointResult {
+        exact_values,
         coordinates: [lon, lat],
         values,
         band_names,

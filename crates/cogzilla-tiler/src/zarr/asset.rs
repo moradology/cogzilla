@@ -32,7 +32,6 @@ use crate::plan::{DatasetStatistics, DatasetStatsOpts};
 use crate::reader::json_to_band_stats;
 
 use super::cache::{ZarrCaches, ZarrSourceRevision};
-#[cfg(feature = "zonal")]
 use super::ctx::ZarrVarCtx;
 use super::grid_coords::ZarrRectCoordsParams;
 #[cfg(feature = "zonal")]
@@ -481,7 +480,7 @@ pub async fn sample_zarr_plane<S: ByteStore>(
         return Ok(vec![f32::NAN; n_px]);
     };
     let variable = z.selected_variable();
-    let ctx = super::ctx::ZarrVarCtx::new(&z.store, &z.caches, &variable);
+    let ctx = ZarrVarCtx::new(&z.store, &z.caches, &variable);
     let selection = super::selection::ZarrBandSelection::Single(z.pinned.clone());
     let wb = ctx
         .read_grid(&selection, &built, &z.caps, nodata_override, unscale, None)
@@ -534,6 +533,20 @@ pub async fn query_zarr_point_value<S: ByteStore>(
     };
     let (col, row) = (col as i32, row as i32);
 
+    if !unscale && matches!(z.dtype, SampleType::Int64 | SampleType::Uint64) {
+        let variable = z.selected_variable();
+        let n = ZarrVarCtx::new(&z.store, &z.caches, &variable)
+            .read_integer_point(&z.pinned, col, row, &z.caps, nodata_override)
+            .await
+            .map_err(zarr_err_to_tiler_err)?;
+        return Ok(PointResult {
+            coordinates: [orig_x, orig_y],
+            values: vec![n.as_ref().and_then(serde_json::Number::as_f64)],
+            exact_values: vec![n],
+            band_names: vec!["b1".into()],
+        });
+    }
+
     let wb = read_asset_window(
         z,
         col as u32,
@@ -556,6 +569,7 @@ pub async fn query_zarr_point_value<S: ByteStore>(
     };
 
     Ok(PointResult {
+        exact_values: vec![],
         coordinates: [orig_x, orig_y],
         values: vec![val],
         band_names: vec!["b1".into()],

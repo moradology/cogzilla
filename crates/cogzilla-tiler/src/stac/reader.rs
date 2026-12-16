@@ -198,7 +198,7 @@ async fn sample_assets_point_values<S: CogBlockStore, Z: ByteStore>(
     lat: f64,
     opts: &PointOpts,
     mode: EpochFootprintMode,
-) -> Result<Vec<Option<f64>>, TilerError> {
+) -> Result<Vec<(Option<f64>, Option<serde_json::Number>)>, TilerError> {
     let futs = assets.iter().enumerate().map(|(idx, asset)| {
         let ctx = Arc::clone(ctx);
         let opts = opts.clone();
@@ -209,9 +209,7 @@ async fn sample_assets_point_values<S: CogBlockStore, Z: ByteStore>(
                     let pr = CogReader::from_opened(ctx, Arc::clone(cog))
                         .point(lon, lat, &opts)
                         .await?;
-                    Ok::<_, TilerError>(
-                        pr.values.get((band_1based - 1) as usize).copied().flatten(),
-                    )
+                    Ok::<_, TilerError>(pr.sample_at(usize::from(band_1based - 1)))
                 }
                 #[cfg(feature = "zarr")]
                 StacRasterAsset::Zarr(z) => {
@@ -225,7 +223,7 @@ async fn sample_assets_point_values<S: CogBlockStore, Z: ByteStore>(
                         opts.nodata_override,
                     )
                     .await?;
-                    Ok::<_, TilerError>(pr.values.first().copied().flatten())
+                    Ok::<_, TilerError>(pr.sample_at(0))
                 }
                 #[cfg(not(feature = "zarr"))]
                 StacRasterAsset::_Phantom(_, never) => match *never {},
@@ -233,7 +231,7 @@ async fn sample_assets_point_values<S: CogBlockStore, Z: ByteStore>(
         }
     });
     match mode {
-        EpochFootprintMode::Union => join_asset_samples(futs, |_| None).await,
+        EpochFootprintMode::Union => join_asset_samples(futs, |_| (None, None)).await,
         EpochFootprintMode::Intersection => futures_util::future::try_join_all(futs).await,
     }
 }
@@ -433,6 +431,7 @@ impl<S: CogBlockStore, Z: ByteStore> StacReader<S, Z> {
         join_asset_samples(futs, |i| {
             let count = poly[i].band_count() as usize;
             PointResult {
+                exact_values: vec![],
                 coordinates: [lon, lat],
                 values: vec![None; count],
                 band_names: (1..=count).map(|b| format!("b{b}")).collect(),
@@ -818,23 +817,24 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
 
     async fn point(&self, lon: f64, lat: f64, opts: &PointOpts) -> Result<PointResult, TilerError> {
         let samples = self.point_per_asset(lon, lat, opts).await?;
-        let (values, band_names): (Vec<_>, Vec<_>) = self
-            .band_slots(&self.assets.as_polymorphic())
-            .map(|(i, b, name)| {
-                let value = b
-                    .checked_sub(1)
-                    .and_then(|idx| samples[i].values.get(usize::from(idx)))
-                    .copied()
-                    .flatten();
-                (value, name)
-            })
-            .unzip();
-        let (values, band_names) = if let Some(expr) = self.rewritten_expr() {
-            eval_point_expression(expr, &values)?
-        } else {
-            (values, band_names)
-        };
+        let mut values = Vec::new();
+        let mut exact_values = Vec::new();
+        let mut band_names = Vec::new();
+        for (i, b, name) in self.band_slots(&self.assets.as_polymorphic()) {
+            let (value, exact) = b
+                .checked_sub(1)
+                .map(|idx| samples[i].sample_at(usize::from(idx)))
+                .unwrap_or_default();
+            values.push(value);
+            exact_values.push(exact);
+            band_names.push(name);
+        }
+        if let Some(expr) = self.rewritten_expr() {
+            (values, band_names) = eval_point_expression(expr, &values)?;
+            exact_values.clear();
+        }
         Ok(PointResult {
+            exact_values,
             coordinates: [lon, lat],
             values,
             band_names,
@@ -1095,7 +1095,7 @@ impl<S: CogBlockStore> DatasetReader for StacMultiEpochReader<S> {
         let rewritten_expr = self.rewritten_expr.clone();
         let opts = opts.clone();
         async move {
-            let slot_vals = sample_assets_point_values(
+            let (slot_vals, exact_values): (Vec<_>, Vec<_>) = sample_assets_point_values(
                 &ctx,
                 &assets,
                 slot_bands.as_deref(),
@@ -1104,16 +1104,20 @@ impl<S: CogBlockStore> DatasetReader for StacMultiEpochReader<S> {
                 &opts,
                 self.footprint_mode(),
             )
-            .await?;
+            .await?
+            .into_iter()
+            .unzip();
             if let Some(ref expr_str) = rewritten_expr {
                 let (values, band_names) = eval_point_expression(expr_str, &slot_vals)?;
                 return Ok(PointResult {
+                    exact_values: vec![],
                     coordinates: [lon, lat],
                     values,
                     band_names,
                 });
             }
             Ok(PointResult {
+                exact_values,
                 coordinates: [lon, lat],
                 values: slot_vals,
                 band_names: names,

@@ -518,7 +518,8 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 let opts = opts.clone();
                 async move {
                     let cog = ctx.with_nodata(&cog, opts.nodata_override);
-                    crate::point_batch::sample_cog_points_at_ifd_with_ortho(
+                    let mut exact = Vec::new();
+                    let sampled = crate::point_batch::sample_cog_inner(
                         &ctx,
                         &cog,
                         &[(norm_lon, lat)],
@@ -531,26 +532,24 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                             max_blocks: 0,
                             ortho: &opts.ortho,
                         },
+                        Some(&mut exact),
                     )
-                    .await
+                    .await?;
+                    Ok::<_, TilerError>((sampled, exact.pop().flatten()))
                 }
             });
             let results = futures_util::future::try_join_all(futs).await?;
-            if results.iter().all(|s| s.blocks_fetched == 0) {
+            if results.iter().all(|(s, _)| s.blocks_fetched == 0) {
                 return Err(TilerError::NotFound(format!(
                     "point ({lon}, {lat}) is outside dataset bounds"
                 )));
             }
+            let mut exact_values = Vec::with_capacity(results.len());
             let mut values = Vec::with_capacity(results.len());
             let mut band_names = Vec::with_capacity(results.len());
-            for (i, sampled) in results.into_iter().enumerate() {
-                let val = sampled
-                    .values_as_json_rows()
-                    .into_iter()
-                    .next()
-                    .and_then(|row| row.into_iter().next())
-                    .and_then(|v| v.as_f64());
-                values.push(val);
+            for (i, (sampled, exact)) in results.into_iter().enumerate() {
+                exact_values.push(exact);
+                values.push(sampled.rows[0][0].is_finite().then_some(sampled.rows[0][0]));
                 let name = sampled
                     .band_names
                     .into_iter()
@@ -561,6 +560,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
             }
             Ok(crate::plan::PointResult {
                 coordinates: [lon, lat],
+                exact_values,
                 values,
                 band_names,
             })

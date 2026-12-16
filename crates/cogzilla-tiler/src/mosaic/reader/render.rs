@@ -219,6 +219,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         out.push(MosaicAssetPoint {
                             name: scene_meta.id.unwrap_or_else(|| hrefs[0].clone()),
                             values: pt.values,
+                            exact_values: pt.exact_values,
                             band_names: pt.band_names,
                             band_descriptions,
                         });
@@ -233,6 +234,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     Err(e) => return Err(open_error(&hrefs[0], e)),
                 }
             } else {
+                let mut combined_exact = Vec::with_capacity(hrefs.len());
                 let mut combined_vals = Vec::with_capacity(hrefs.len());
                 let mut combined_names = Vec::with_capacity(hrefs.len());
                 let mut combined_descs = Vec::with_capacity(hrefs.len());
@@ -249,6 +251,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     };
                     match reader.point(lon, lat, opts).await {
                         Ok(pt) => {
+                            combined_exact.push(pt.exact_values.first().cloned().flatten());
                             combined_vals.push(pt.values.first().copied().flatten());
                             combined_names.push(format!("b{}", bi + 1));
                             let desc = self
@@ -277,6 +280,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 out.push(MosaicAssetPoint {
                     name: scene_meta.id.unwrap_or_else(|| hrefs.join(",")),
                     values: combined_vals,
+                    exact_values: combined_exact,
                     band_names: combined_names,
                     band_descriptions: combined_descs,
                 });
