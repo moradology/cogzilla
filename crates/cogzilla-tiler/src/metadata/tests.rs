@@ -116,6 +116,55 @@ fn uncompressed_ycbcr_1x1_advertises_honest_rgb_colorinterp_1698() {
     assert_eq!(colorinterp, vec!["red", "green", "blue"]);
 }
 
+#[test]
+fn scalar_nodata_and_point_result_preserve_64bit_integers_3304() {
+    use cogzilla_raster::ScalarValue;
+
+    let big_i64 = (1_i64 << 53) + 1;
+    assert_eq!(
+        scalar_nodata_to_json(ScalarValue::I64(big_i64), false),
+        serde_json::json!(big_i64)
+    );
+    assert_eq!(
+        scalar_nodata_to_json(ScalarValue::U64(u64::MAX), true),
+        serde_json::json!(u64::MAX)
+    );
+    // Small integers remain f64 JSON for backwards-compatible /cog/info snapshots.
+    assert_eq!(
+        scalar_nodata_to_json(ScalarValue::I64(-9999), false),
+        serde_json::json!(-9999.0)
+    );
+    assert_eq!(
+        scalar_nodata_to_json(ScalarValue::F64(f64::NAN), false),
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        scalar_nodata_to_json(ScalarValue::F64(f64::NAN), true),
+        serde_json::json!("nan")
+    );
+
+    let pt = crate::PointResult {
+        coordinates: [0.0, 0.0],
+        values: vec![Some(big_i64 as f64), Some(u64::MAX as f64), Some(3.25), None],
+        exact_values: vec![
+            Some(serde_json::Number::from(big_i64)),
+            Some(serde_json::Number::from(u64::MAX)),
+            None,
+            None,
+        ],
+        band_names: vec!["b1".into(), "b2".into(), "b3".into(), "b4".into()],
+    };
+    assert_eq!(
+        pt.scalar_values(),
+        vec![
+            Some(ScalarValue::I64(big_i64)),
+            Some(ScalarValue::U64(u64::MAX)),
+            Some(ScalarValue::F64(3.25)),
+            None,
+        ]
+    );
+}
+
 // GDAL COG driver, 257x17 Byte EPSG:3857, DEFLATE, BLOCKSIZE=128,
 // OVERVIEW_COUNT=2, internal mask, BIGTIFF=NO/YES. Both pass rio-cogeo 7.0.4 strict.
 const MASKED_COGS: [&[u8]; 2] = [

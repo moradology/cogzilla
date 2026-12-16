@@ -119,7 +119,7 @@ struct CogDatasetDesc {
     colorinterp: Vec<&'static str>,
     scales: Vec<f64>,
     offsets: Vec<f64>,
-    nodata_exact: Option<f64>,
+    nodata_exact: Option<cogzilla_raster::ScalarValue>,
     geo: Option<CogGeoDesc>,
 }
 
@@ -148,10 +148,7 @@ fn describe_cog_dataset<S: CogBlockStore>(
     let offsets: Vec<f64> = (0..count)
         .map(|i| cog.index.offsets_f64.get(i).copied().unwrap_or(0.0))
         .collect();
-    let nodata_exact = cog
-        .index
-        .nodata_f64
-        .or_else(|| cog.index.nodata.map(|v| v as f64));
+    let nodata_exact = cog.index.scalar_nodata();
 
     let geo = if !cog.index.is_georeferenced() {
         if let Some(w) = warnings {
@@ -281,16 +278,7 @@ pub fn build_cog_info_with_ortho<S: CogBlockStore>(
         .collect();
 
     let (nodata_type, nodata_value) = match desc.nodata_exact {
-        Some(v) if v.is_nan() => ("Nodata", Some(serde_json::Value::Null)),
-        Some(v) if v.is_infinite() => (
-            "Nodata",
-            Some(serde_json::json!(if v.is_sign_negative() {
-                "-inf"
-            } else {
-                "inf"
-            })),
-        ),
-        Some(v) => ("Nodata", Some(serde_json::json!(v))),
+        Some(v) => ("Nodata", Some(scalar_nodata_to_json(v, false))),
         None if desc.has_alpha => ("Alpha", None),
         None if full.mask_ifd.is_some() => ("Mask", None),
         None => ("None", None),
@@ -524,11 +512,7 @@ pub fn build_cog_validate<S: CogBlockStore>(
         PlanarConfig::Planar => "band",
     };
     let nodata_json = match desc.nodata_exact {
-        Some(v) if v.is_nan() => serde_json::json!("nan"),
-        Some(v) if v.is_infinite() => {
-            serde_json::json!(if v.is_sign_negative() { "-inf" } else { "inf" })
-        }
-        Some(v) => serde_json::json!(v),
+        Some(v) => scalar_nodata_to_json(v, true),
         None => serde_json::Value::Null,
     };
 
@@ -608,6 +592,38 @@ pub fn build_cog_validate<S: CogBlockStore>(
         "Tags": {},
         "IFD": ifds,
     }))
+}
+
+/// Serialize a [`cogzilla_raster::ScalarValue`] nodata sentinel to JSON without losing 64-bit
+/// integer precision above `2^53`, while keeping existing float JSON formatting for values
+/// representable exactly in `f64` (#3304).
+fn scalar_nodata_to_json(nd: cogzilla_raster::ScalarValue, nan_as_str: bool) -> serde_json::Value {
+    match nd {
+        cogzilla_raster::ScalarValue::I64(v)
+            if cogzilla_raster::exact_i64_from_f64(v as f64) != Some(v) =>
+        {
+            serde_json::json!(v)
+        }
+        cogzilla_raster::ScalarValue::U64(v)
+            if cogzilla_raster::exact_u64_from_f64(v as f64) != Some(v) =>
+        {
+            serde_json::json!(v)
+        }
+        other => {
+            let v = other.as_f64();
+            if v.is_nan() {
+                if nan_as_str {
+                    serde_json::json!("nan")
+                } else {
+                    serde_json::Value::Null
+                }
+            } else if v.is_infinite() {
+                serde_json::json!(if v.is_sign_negative() { "-inf" } else { "inf" })
+            } else {
+                serde_json::json!(v)
+            }
+        }
+    }
 }
 
 /// Legacy re-export for `cogzilla-api` WMS XML builders (use `cogzilla_rt::text::xml_escape`).

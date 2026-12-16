@@ -1310,6 +1310,28 @@ impl PointResult {
     pub fn json_values(&self) -> Vec<Option<serde_json::Number>> {
         point_numbers(&self.values, &self.exact_values)
     }
+
+    /// Exact typed scalar readouts per band, preserving 64-bit signed/unsigned integers
+    /// above `2^53` without `f64` narrowing (#3304).
+    pub fn scalar_values(&self) -> Vec<Option<cogzilla_raster::ScalarValue>> {
+        self.values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                v.map(|f| {
+                    if let Some(exact) = self.exact_values.get(i).and_then(Option::as_ref) {
+                        if let Some(iv) = exact.as_i64() {
+                            return cogzilla_raster::ScalarValue::I64(iv);
+                        }
+                        if let Some(uv) = exact.as_u64() {
+                            return cogzilla_raster::ScalarValue::U64(uv);
+                        }
+                    }
+                    cogzilla_raster::ScalarValue::F64(f)
+                })
+            })
+            .collect()
+    }
 }
 
 pub(crate) fn point_numbers(
