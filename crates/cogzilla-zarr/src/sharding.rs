@@ -524,57 +524,59 @@ impl ShardIndexCache {
         shard_key: &str,
         cfg: &ShardingConfig,
     ) -> Result<Option<Arc<ShardIndex>>, ZarrError> {
+        Ok(self
+            .get_or_fetch_with_payload(store, shard_key, cfg)
+            .await?
+            .0)
+    }
+
+    async fn get_or_fetch_with_payload(
+        &self,
+        store: &dyn ZarrStore,
+        shard_key: &str,
+        cfg: &ShardingConfig,
+    ) -> Result<(Option<Arc<ShardIndex>>, Option<Vec<u8>>), ZarrError> {
         if let Ok(guard) = self.indices.read()
             && let Some(cached) = guard.get(shard_key)
         {
-            return Ok(cached.clone());
+            return Ok((cached.clone(), None));
         }
 
         let index_bytes = cfg.index_encoded_bytes(shard_key)?;
-        let (raw_opt, known_total_size, validator) = match cfg.index_location {
-            IndexLocation::Start => match store
-                .get_range_with_validator(shard_key, 0, index_bytes)
+        let response = match cfg.index_location {
+            IndexLocation::Start => store.get_shard_index_prefix(shard_key, index_bytes).await?,
+            IndexLocation::End => store
+                .get_suffix_with_size_and_validator(shard_key, index_bytes)
                 .await?
-            {
-                Some((raw, val)) => (Some(raw), None, val),
-                None => (None, None, None),
-            },
-            IndexLocation::End => {
-                match store
-                    .get_suffix_with_size_and_validator(shard_key, index_bytes)
-                    .await?
-                {
-                    Some((raw, total_size, val)) => {
-                        if total_size < index_bytes {
-                            return Err(ZarrError::Codec {
-                                codec: "sharding_indexed".into(),
-                                chunk_key: shard_key.into(),
-                                detail: format!(
-                                    "shard size {total_size} smaller than index size {index_bytes}"
-                                ),
-                            });
-                        }
-                        (Some(raw), Some(total_size), val)
-                    }
-                    None => (None, None, None),
-                }
-            }
+                .map(|(raw, total, val)| (raw, Some(total), val)),
         };
-
-        let Some(raw) = raw_opt else {
+        let Some((raw, total_size, validator)) = response else {
             if let Ok(mut guard) = self.indices.write() {
                 guard.insert(shard_key.to_string(), None);
             }
-            return Ok(None);
+            return Ok((None, None));
         };
-
-        let total_size_opt = match known_total_size {
-            Some(sz) => Some(sz),
-            None => store.size(shard_key).await?,
-        };
-        let parsed =
-            self.parse_validate_and_cache(shard_key, cfg, &raw, total_size_opt, validator)?;
-        Ok(Some(parsed))
+        if let Some(size) = total_size
+            && size < index_bytes
+        {
+            return Err(ZarrError::Codec {
+                codec: "sharding_indexed".into(),
+                chunk_key: shard_key.into(),
+                detail: format!("shard size {size} smaller than index size {index_bytes}"),
+            });
+        }
+        if cfg.index_location == IndexLocation::Start
+            && raw.len() as u64 > index_bytes
+            && total_size == Some(raw.len() as u64)
+        {
+            // Range was ignored. Serve payloads from this response and avoid caching an
+            // index that would require unsupported range requests on subsequent reads.
+            let mut parsed = ShardIndex::from_buffer(cfg, &raw, shard_key)?;
+            parsed.validator = validator;
+            return Ok((Some(Arc::new(parsed)), Some(raw)));
+        }
+        let parsed = self.parse_validate_and_cache(shard_key, cfg, &raw, total_size, validator)?;
+        Ok((Some(parsed), None))
     }
 }
 
@@ -848,7 +850,7 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta_and_prefix(
             .map(|group| async move {
                 let mut replaced = false;
                 loop {
-                    let mut tail_buf: Option<crate::ShardIndexTail> = None;
+                    let mut payload_buf = None;
                     let shard_index_opt = if cfg.index_location == IndexLocation::End {
                         if let Ok(guard) = index_cache.indices.read()
                             && let Some(cached) = guard.get(&group.shard_key)
@@ -895,16 +897,18 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta_and_prefix(
                                         tail.validator.clone(),
                                     )?;
                                     if (tail.raw.len() as u64) > index_bytes {
-                                        tail_buf = Some(tail);
+                                        payload_buf = Some((tail.start, tail.raw));
                                     }
                                     Some(parsed)
                                 }
                             }
                         }
                     } else {
-                        index_cache
-                            .get_or_fetch(store, &group.shard_key, cfg)
-                            .await?
+                        let (index, payload) = index_cache
+                            .get_or_fetch_with_payload(store, &group.shard_key, cfg)
+                            .await?;
+                        payload_buf = payload.map(|raw| (0, raw));
+                        index
                     };
 
                     let Some(shard_index) = shard_index_opt else {
@@ -953,16 +957,16 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta_and_prefix(
                             detail: "inner chunk byte range overflow".into(),
                         })?;
 
-                        // Fast 1-RTT path: fulfill directly if wholly covered by the speculative tail.
-                        if let Some(ref tail) = tail_buf
-                            && offset >= tail.start
-                            && end <= tail.start.saturating_add(tail.raw.len() as u64)
+                        // The index read may already cover the payload (tail or whole shard).
+                        if let Some((start, ref raw)) = payload_buf
+                            && offset >= start
+                            && end <= start.saturating_add(raw.len() as u64)
                         {
-                            let rel_s = (offset - tail.start) as usize;
-                            let rel_e = (end - tail.start) as usize;
+                            let rel_s = (offset - start) as usize;
+                            let rel_e = (end - start) as usize;
                             delivered.push((
                                 item.slots.clone(),
-                                tail.raw[rel_s..rel_e].to_vec(),
+                                raw[rel_s..rel_e].to_vec(),
                                 format!("{}#{:?}", group.shard_key, item.local_idx),
                                 None,
                             ));

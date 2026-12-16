@@ -2039,3 +2039,147 @@ async fn external_suffix_uses_absolute_uri_and_supports_size_probes() {
         );
     }
 }
+
+#[tokio::test]
+async fn shard_prefix_uses_response_bounds_and_validator_over_cached_size_3262() {
+    let store = MemoryByteStore::new();
+    let caches = Arc::new(ZarrCaches::new());
+    let adapter =
+        ByteStoreZarrAdapter::from_url("https://example.org/a", store.clone(), caches).unwrap();
+    let uri = "https://example.org/a/c/0";
+    store.insert(uri, b"old".as_slice());
+    assert_eq!(adapter.size("c/0").await.unwrap(), Some(3));
+    let (_, _, old) = adapter
+        .get_shard_index_prefix("c/0", 2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(adapter.shard_prefix_matches("c/0", old.as_deref()));
+
+    store.insert(uri, b"new version".as_slice());
+    store.reset_counters();
+    let (index, size, new) = adapter
+        .get_shard_index_prefix("c/0", 2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(index, b"ne");
+    assert_eq!(size, Some(11));
+    assert_eq!(store.requests(), 1);
+    assert_eq!(store.bytes_read(), 2);
+    assert!(new.is_some());
+    assert_ne!(new, old);
+    assert!(!adapter.shard_prefix_matches("c/0", old.as_deref()));
+    assert!(adapter.shard_prefix_matches("c/0", new.as_deref()));
+    assert!(matches!(
+        adapter
+            .get_range_validated("c/0", 2, 5, old.as_deref())
+            .await,
+        Err(ZarrError::SourceChanged { .. })
+    ));
+}
+
+#[tokio::test]
+async fn start_index_decoded_hits_without_raw_cache_3262() {
+    let meta = cogzilla_zarr::ArrayMeta::from_v3_value(&serde_json::json!({
+        "zarr_format": 3, "node_type": "array", "data_type": "uint8",
+        "shape": [1, 1], "dimension_names": ["y", "x"], "fill_value": 0,
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 1]}},
+        "codecs": [{"name": "sharding_indexed", "configuration": {
+            "index_location": "start", "chunk_shape": [1, 1], "codecs": ["bytes"],
+            "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]
+        }}]
+    }))
+    .unwrap();
+    let request = cogzilla_zarr::ChunkWindowRequest::new("", &meta, 0, 0, 1, 1);
+    let store = MemoryByteStore::new();
+    let mut shard: Vec<_> = [16u64, 1].into_iter().flat_map(u64::to_le_bytes).collect();
+    shard.push(73);
+    store.insert("https://example.org/a/c/0/0", shard);
+    let caches = Arc::new(ZarrCaches::with_split_budgets(0, 4096, 0));
+    let adapter =
+        ByteStoreZarrAdapter::from_url("https://example.org/a", store.clone(), caches.clone())
+            .unwrap();
+
+    for (policy, adapter) in [
+        ("full", adapter.clone()),
+        ("bypass object GET", adapter.uncached()),
+        ("bypass range and index", adapter.uncached_ranges()),
+    ] {
+        caches.clear();
+        store.reset_counters();
+        for expected_requests in [2, 0] {
+            let window = request.read_chunk_window(&adapter).await.unwrap();
+            let band = window.blocks[0].as_ref().unwrap();
+            assert_eq!(band.data.as_u8_slice().unwrap(), &[73]);
+            assert!(caches.remote_chunks.is_empty());
+            assert_eq!(caches.decoded_chunks.len(), 1);
+            assert_eq!(store.requests(), expected_requests, "{policy}");
+            store.reset_counters();
+        }
+    }
+}
+
+#[tokio::test]
+async fn ignored_range_shard_uses_bounded_whole_response_3262() {
+    #[derive(Clone)]
+    struct WholeOnly;
+    impl ByteStore for WholeOnly {
+        async fn get_range(
+            &self,
+            uri: &str,
+            offset: u64,
+            len: u64,
+        ) -> Result<cogzilla_io::RangeResponse, IoError> {
+            assert_eq!((offset, len), (0, 16));
+            Err(IoError::RangeNotSupported { url: uri.into() })
+        }
+        async fn get_size(&self, _: &str) -> Result<Option<u64>, IoError> {
+            panic!("unexpected HEAD")
+        }
+        async fn get_suffix(
+            &self,
+            _: &str,
+            _: u64,
+        ) -> Result<Option<cogzilla_io::RangeResponse>, IoError> {
+            unreachable!()
+        }
+        async fn get_bytes_capped(&self, _: &str, cap: usize) -> Result<Bytes, IoError> {
+            assert_eq!(cap, cogzilla_zarr::MAX_DECODED_CHUNK_BYTES);
+            let mut shard: Vec<_> = [16u64, 1].into_iter().flat_map(u64::to_le_bytes).collect();
+            shard.push(73);
+            Ok(shard.into())
+        }
+    }
+    let adapter = ByteStoreZarrAdapter::from_url(
+        "https://example.org/a",
+        WholeOnly,
+        Arc::new(ZarrCaches::new()),
+    )
+    .unwrap();
+    let meta = cogzilla_zarr::ArrayMeta::from_v3_value(&serde_json::json!({
+        "zarr_format":3,"node_type":"array","data_type":"uint8","shape":[1],
+        "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1]}},
+        "fill_value":0,
+        "codecs":[{"name":"sharding_indexed","configuration":{
+            "index_location":"start","chunk_shape":[1],"codecs":["bytes"],"index_codecs":[{"name":"bytes","configuration":{"endian":"little"}}]
+        }}]
+    })).unwrap();
+    let cfg = cogzilla_zarr::ShardingConfig::from_meta(&meta)
+        .unwrap()
+        .unwrap();
+    let cache = cogzilla_zarr::ShardIndexCache::new();
+    for _ in 0..2 {
+        let value = cogzilla_zarr::sharding::read_sharded_inner_chunk(
+            &adapter,
+            "",
+            &meta,
+            &cfg,
+            &cache,
+            &[0],
+        )
+        .await
+        .unwrap();
+        assert_eq!(value, Some(vec![73]));
+    }
+}

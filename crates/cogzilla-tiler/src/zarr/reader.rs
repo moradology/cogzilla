@@ -47,7 +47,7 @@ use super::grid_plan::{wgs84_bounds_for_geo, zoom_range_for_zarr_geo};
 use super::metadata::{
     ZarrMultiscaleTileParams, resolve_default_multiscale_target, resolve_multiscale_target_for_tile,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "vector", not(target_arch = "wasm32")))]
 use super::ops::eval_scalar_plane_expr_f32;
 use super::render::{
     ZarrAlg, ZarrBandSelection, ZarrCoordsTarget, ZarrRectScalarTarget, ZarrRenderOpts,

@@ -303,6 +303,8 @@ fn maybe_upgrade_kerchunk_parquet_from_bytes<S: ByteStore>(
     hierarchy: Arc<ZarrHierarchy>,
     zmeta_bytes: &[u8],
 ) -> Result<OpenedHierarchy, ZarrError> {
+    #[cfg(not(feature = "parquet"))]
+    let _ = store;
     if hierarchy.open_mode == cogzilla_zarr::OpenMode::V2Consolidated
         && is_kerchunk_parquet_store(manifest_uri, zmeta_bytes)
     {
@@ -897,12 +899,13 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
             };
             let (hierarchy, virtual_store, parquet_revalidator) = match open_res {
                 Ok(triple) => triple,
-                Err(ZarrError::NotAZarrStore { .. })
-                    if cogzilla_zarr::icechunk::looks_like_icechunk(
-                        &adapter.uncached(),
-                        ice_ref,
-                    )
-                    .await =>
+                Err(ZarrError::NotAZarrStore { .. } | ZarrError::NotFound { .. })
+                    if !cogzilla_zarr::is_kerchunk_json_path(base_uri)
+                        && cogzilla_zarr::icechunk::looks_like_icechunk(
+                            &adapter.uncached(),
+                            ice_ref,
+                        )
+                        .await =>
                 {
                     let backing_clone = adapter.clone();
                     drop(guard);

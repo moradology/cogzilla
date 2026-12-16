@@ -147,9 +147,18 @@ impl ZarrHierarchy {
             });
         }
 
-        Err(ZarrError::NotAZarrStore {
-            searched: "zarr.json, .zmetadata, .zgroup, .zarray",
-        })
+        // Remote prefixes have no directory entry. Only four absent root keys establish
+        // a miss. Parsing errors (including an empty .zmetadata) must stay invalid input.
+        const ROOT_KEYS: &str = "zarr.json, .zmetadata, .zgroup, .zarray";
+        if store.is_remote_store() {
+            Err(ZarrError::NotFound {
+                key: ROOT_KEYS.into(),
+            })
+        } else {
+            Err(ZarrError::NotAZarrStore {
+                searched: ROOT_KEYS,
+            })
+        }
     }
 
     async fn open_v3(store: &dyn ZarrStore, root_val: &Value) -> Result<Self, ZarrError> {

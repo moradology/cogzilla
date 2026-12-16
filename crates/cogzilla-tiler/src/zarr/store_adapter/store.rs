@@ -1,6 +1,11 @@
 use super::*;
 use cogzilla_zarr::store::{ExternalRead, ExternalResponse, RangeWithValidator};
 
+fn prefix_validator_key(uri: &str, revision: Option<&ZarrSourceRevision>) -> String {
+    let scope = revision.map(ZarrSourceRevision::cache_scope_key);
+    scoped_cache_key(uri, scope.as_deref())
+}
+
 fn external_response(
     bytes: Bytes,
     total_size: Option<u64>,
@@ -387,6 +392,97 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
         }
     }
 
+    fn get_shard_index_prefix<'a>(
+        &'a self,
+        key: &'a str,
+        index_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<cogzilla_zarr::store::ShardIndexPrefix>, ZarrError>> {
+        match self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local { fs, .. } => fs.get_shard_index_prefix(key, index_bytes),
+            Self::Virtual(vs) => vs.get_shard_index_prefix(key, index_bytes),
+            Self::ByteStore {
+                base_uri,
+                store,
+                caches,
+                revision,
+                ..
+            } => Box::pin(async move {
+                let uri = join_uri(base_uri, key);
+                let validators = &caches.decoded_chunks.prefix_validators;
+                let epoch = validators.clear_epoch();
+                let response = match store.get_range_validated(&uri, 0, index_bytes, None).await {
+                    Ok(rr) => {
+                        let validator = encode_remote_validator(
+                            rr.etag.as_deref(),
+                            rr.last_modified.as_deref(),
+                        );
+                        // A fresh index must never be checked against an earlier revision's
+                        // cached size, even if the origin omitted the Content-Range total.
+                        let size = match rr.total_size {
+                            Some(n) => Some(n),
+                            None => store
+                                .get_size(&uri)
+                                .await
+                                .or_else(|e| map_io_err(key.into(), e))?,
+                        };
+                        Ok(Some((rr.bytes.to_vec(), size, validator)))
+                    }
+                    // Native HTTP rejects an ignored Range whose body exceeds the requested
+                    // length. Retry as a capped whole-object GET, retaining its own validator.
+                    Err(e) if matches!(e.root(), IoError::RangeNotSupported { .. }) => {
+                        Ok(self.uncached().get_with_validator(key).await?.map(
+                            |(bytes, validator)| {
+                                let size = bytes.len() as u64;
+                                (bytes, Some(size), validator)
+                            },
+                        ))
+                    }
+                    Err(e) => map_io_err(key.into(), e),
+                }?;
+                // A different request can hit a decoded sibling without reading its index.
+                // All raw-cache policies allow decoded hits, so record the revision for each.
+                if caches.decoded_chunks.is_enabled() {
+                    let token = match &response {
+                        Some((_, _, Some(v))) => Bytes::copy_from_slice(v.as_bytes()),
+                        Some(_) => Bytes::from_static(b"unvalidated"),
+                        None => Bytes::from_static(b"missing"),
+                    };
+                    validators.put_if_epoch(
+                        Arc::from(prefix_validator_key(&uri, revision.as_deref())),
+                        token,
+                        1,
+                        epoch,
+                    );
+                }
+                Ok(response)
+            }),
+        }
+    }
+
+    fn shard_prefix_matches(&self, key: &str, validator: Option<&str>) -> bool {
+        match self {
+            Self::ByteStore {
+                base_uri,
+                caches,
+                revision,
+                ..
+            } => {
+                let uri = join_uri(base_uri, key);
+                caches
+                    .decoded_chunks
+                    .prefix_validators
+                    .get(&prefix_validator_key(&uri, revision.as_deref()))
+                    .is_some_and(|token| {
+                        token.as_ref() == validator.unwrap_or("unvalidated").as_bytes()
+                    })
+            }
+            Self::Virtual(vs) => vs.shard_prefix_matches(key, validator),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local { .. } => true,
+        }
+    }
+
     fn get_suffix_with_size<'a>(
         &'a self,
         key: &'a str,
@@ -758,16 +854,24 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
     }
 
     fn is_remote_store(&self) -> bool {
+        matches!(
+            self,
+            Self::ByteStore {
+                is_remote: true,
+                ..
+            }
+        )
+    }
+
+    fn has_remote_origin(&self) -> bool {
         match self {
-            Self::ByteStore { is_remote, .. } => *is_remote,
-            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            Self::Local { .. } => false,
-            Self::Virtual(vs) => vs.is_remote_store(),
+            Self::Virtual(vs) => vs.has_remote_origin(),
+            _ => self.is_remote_store(),
         }
     }
 
     fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {
-        if self.is_remote_store() && cogzilla_zarr::is_local_or_non_remote_uri(uri) {
+        if self.has_remote_origin() && cogzilla_zarr::is_local_or_non_remote_uri(uri) {
             return Err(ZarrError::Forbidden(cogzilla_io::redact_http_url(uri)));
         }
         if cogzilla_io::check_uri_allowed(uri).is_err() {

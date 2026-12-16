@@ -14,6 +14,8 @@ use crate::ZarrError;
 pub type SuffixWithSize = (Vec<u8>, u64);
 /// Byte range payload paired with an optional object revision validator.
 pub type RangeWithValidator = (Vec<u8>, Option<String>);
+/// Start index bytes (or the entire shard), object size when known, and revision validator.
+pub type ShardIndexPrefix = (Vec<u8>, Option<u64>, Option<String>);
 /// Suffix byte payload paired with total object size and an optional object revision validator.
 pub type SuffixWithSizeAndValidator = (Vec<u8>, u64, Option<String>);
 
@@ -400,6 +402,29 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         Box::pin(async move { Ok(self.get(key).await?.map(|b| b.len() as u64)) })
     }
 
+    /// Fetch the leading index of a shard. Prefer the size and validator from the same
+    /// response as the bytes. Stores without range support may return the entire shard.
+    fn get_shard_index_prefix<'a>(
+        &'a self,
+        key: &'a str,
+        index_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<ShardIndexPrefix>, ZarrError>> {
+        Box::pin(async move {
+            let Some((bytes, validator)) =
+                self.get_range_with_validator(key, 0, index_bytes).await?
+            else {
+                return Ok(None);
+            };
+            Ok(Some((bytes, self.size(key).await?, validator)))
+        })
+    }
+
+    /// Whether a decoded inner chunk is consistent with the last observed start index.
+    /// Stores without a shared prefix revision cache only reconcile within each window.
+    fn shard_prefix_matches(&self, _key: &str, _validator: Option<&str>) -> bool {
+        true
+    }
+
     /// Fetch the last `suffix_bytes` of `key` AND return `(bytes, total_size)` in a single
     /// round-trip when supported (e.g. HTTP/S3 `Range: bytes=-N` + `Content-Range`).
     /// Clamps `start = total_size.saturating_sub(suffix_bytes)` when the object is smaller than
@@ -528,9 +553,16 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         None
     }
 
-    /// Whether this store came from a non-local origin (`http://`, `s3://`, etc.).
+    /// Whether missing root keys indicate a missing remote prefix. An opened virtual
+    /// manifest already exists, even when it came from a remote origin.
     fn is_remote_store(&self) -> bool {
         false
+    }
+
+    /// Whether external references must follow remote-origin restrictions, including
+    /// through virtual store wrappers.
+    fn has_remote_origin(&self) -> bool {
+        self.is_remote_store()
     }
 
     /// Whether this store has an active decoded-chunk cache. Callers skip key formatting and
@@ -601,7 +633,7 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
 
     /// Pre-flight SSRF & allowlist check for an external URI resolved from a virtual manifest.
     fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {
-        if self.is_remote_store() && is_local_or_non_remote_uri(uri) {
+        if self.has_remote_origin() && is_local_or_non_remote_uri(uri) {
             return Err(ZarrError::Forbidden(uri.to_string()));
         }
         Ok(())

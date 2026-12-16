@@ -1225,7 +1225,7 @@ macro_rules! impl_store_forwarding {
         }
     };
     (@group $field:ident; external_io) => {
-        fn is_remote_store(&self) -> bool { self.$field.is_remote_store() }
+        fn has_remote_origin(&self) -> bool { self.$field.has_remote_origin() }
         fn check_external_uri(&self, uri: &str) -> Result<(), $crate::ZarrError> {
             self.$field.check_external_uri(uri)
         }
@@ -1259,12 +1259,12 @@ impl<S: ZarrStore, R: VirtualChunkResolver> ZarrStore for VirtualZarrStore<S, R>
         Some(&self.resolver)
     }
 
-    fn is_remote_store(&self) -> bool {
-        self.remote || self.inner.is_remote_store()
+    fn has_remote_origin(&self) -> bool {
+        self.remote || self.inner.has_remote_origin()
     }
 
     fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {
-        if self.is_remote_store() && is_local_or_non_remote_uri(uri) {
+        if self.has_remote_origin() && is_local_or_non_remote_uri(uri) {
             return Err(ZarrError::Forbidden(uri.to_string()));
         }
         self.inner.check_external_uri(uri)

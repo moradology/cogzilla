@@ -223,6 +223,7 @@ impl<S: ByteStore> ByteStoreZarrAdapter<S> {
     /// Return a clone whose range, size, and suffix reads bypass `remote_chunks` and
     /// `shard_indexes` for mutable Kerchunk Parquet partition files while keeping external
     /// virtual-chunk targets cached.
+    #[cfg(any(feature = "parquet", test))]
     pub(crate) fn uncached_ranges(&self) -> Self {
         self.with_cache_policy(AdapterCachePolicy::BypassRangeAndIndex)
     }
