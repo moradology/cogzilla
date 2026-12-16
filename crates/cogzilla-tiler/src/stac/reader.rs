@@ -782,12 +782,11 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
                         (0, i)
                     };
                     match &poly[slot] {
-                        StacRasterAsset::Cog(c) => (
-                            c.index.scales.get(band).copied().unwrap_or(1.0),
-                            c.index.offsets.get(band).copied().unwrap_or(0.0),
-                        ),
+                        StacRasterAsset::Cog(c) => {
+                            (c.index.band_scale_f64(band), c.index.band_offset_f64(band))
+                        }
                         #[cfg(feature = "zarr")]
-                        StacRasterAsset::Zarr(z) => z.meta.scale_offset().unwrap_or((1.0, 0.0)),
+                        StacRasterAsset::Zarr(z) => z.meta.scale_offset_f64().unwrap_or((1.0, 0.0)),
                         #[cfg(not(feature = "zarr"))]
                         StacRasterAsset::_Phantom(_, never) => match *never {},
                     }

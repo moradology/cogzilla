@@ -2182,3 +2182,23 @@ fn local_and_absolute_plans_agree_for_every_mode() {
         }
     }
 }
+
+#[test]
+fn unscale_cancellation_separable_runs() {
+    // Even exactly representable coefficients can lose a unit in the product.
+    for (raw, scale, offset) in [
+        (1., -16_777_216., 16_777_217.),
+        (3., 5_592_407., -16_777_220.),
+    ] {
+        let band = f32_band_strided(8, 2, 8, true, |_, _| raw);
+        let blocks = [Some(&band)];
+        let src =
+            BandSource::new(8, 2, 8, 2, 0, 0, 1, 1, &blocks).with_scale_offset_f64(scale, offset);
+        let xs = std::array::from_fn::<_, 8, _>(|i| i as f32 * 0.75);
+        let mut out = [0.; 8];
+        SeparableNearestPlan::build::<false>(&xs, &src).sample_row::<false>(&src, 0., &mut out);
+        assert_eq!(out, [1.; 8]);
+        SeparableBilinearPlan::build(&xs, &src).sample_row::<false>(&src, &xs, 0.5, &mut out);
+        assert_eq!(out, [1.; 8]);
+    }
+}

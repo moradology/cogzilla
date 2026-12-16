@@ -1072,3 +1072,49 @@ fn straight_alpha_nodata_is_per_channel() {
         }
     }
 }
+
+#[test]
+fn unscale_cancellation_preserves_valid_pixels_and_masks_raw_nodata() {
+    // Int16 is decoded to an f32 slab.
+    let mut slab = AlignedF32Slab::new_uninit(4);
+    slab.as_mut_slice().copy_from_slice(&[1., 7., 1., 1.]);
+    let band = DecodedBand {
+        width: 2,
+        height: 2,
+        data: BandData::F32(slab),
+        stats: BlockStats {
+            all_nodata: false,
+            no_nodata: true,
+            min: 1.,
+            max: 7.,
+        },
+    };
+    let blocks = [Some(&band)];
+    let affine = (-16_777_216., 16_777_217.);
+    let src = BandSource::new(2, 2, 2, 2, 0, 0, 1, 1, &blocks)
+        .with_nodata_override(Some(7.))
+        .with_scale_offset_f64(affine.0, affine.1);
+    assert_eq!(src.sample_checked(0, 0), 1.);
+    assert_eq!(src.sample_f64_checked(0, 0), 1.);
+    let (a, b, c, d) = src.sample_quad_inbounds(0, 0);
+    assert_eq!([a, c, d], [1.; 3]);
+    assert!(b.is_nan());
+    let mut out = [0.; 4];
+    copy_band_data_rect_to_f32_with_f64_scale(
+        &band.data,
+        2,
+        0,
+        0,
+        2,
+        2,
+        &mut out,
+        2,
+        0,
+        0,
+        Some(7.),
+        Some(affine),
+        true,
+    );
+    assert_eq!([out[0], out[2], out[3]], [1.; 3]);
+    assert!(out[1].is_nan());
+}

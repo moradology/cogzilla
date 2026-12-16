@@ -8,6 +8,8 @@ use cogzilla_kernel::{
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{AxisTopology, SampleType};
 use cogzilla_zarr::{ZarrExactInt64Window, ZarrGeo};
+#[cfg(feature = "zonal")]
+use cogzilla_zonal::PolygonMaskCrsExt;
 
 use super::grid::{ZarrRectUvParams, plan_zarr_rect_uv};
 
@@ -986,16 +988,18 @@ fn rectilinear_footprints(
     let coords = ZarrRectCoords::Separable { u_cols, v_rows };
     #[cfg(feature = "zonal")]
     let coords = if let Some(mask) = p.poly_mask {
-        let mut mask_bits = vec![0; layout.sampled_len().div_ceil(32)];
+        let w = layout.sampled_w();
+        let h = layout.sampled_h();
+        let bounds = [
+            edge(x0, dx, 0),
+            edge(y1, dy, h),
+            edge(x0, dx, w),
+            edge(y1, dy, 0),
+        ];
+        let (mut mask_bits, _) = mask.rasterize_all_touched_bits_in_crs(w, h, bounds, p.dst_crs);
         for i in 0..layout.sampled_len() {
-            let (col, row) = (i % layout.sampled_w(), i / layout.sampled_w());
-            if u_cols[col].is_finite() && v_rows[row].is_finite() {
-                let x = edge(x0, dx, col) + dx * 0.5;
-                let y = edge(y1, dy, row) + dy * 0.5;
-                let (lon, lat) = p.dst_crs.to_lonlat_deg(x, y);
-                if mask.contains(lon, lat) {
-                    mask_bits[i >> 5] |= 1 << (i & 31);
-                }
+            if !u_cols[i % w].is_finite() || !v_rows[i / w].is_finite() {
+                mask_bits[i >> 5] &= !(1 << (i & 31));
             }
         }
         if mask_bits.iter().all(|&bits| bits == 0) {

@@ -4,6 +4,8 @@ use crate::PolygonMask;
 use cogzilla_proj::{CoordPlan, CrsModel, GRID_DIM, GridPlan, TileCoord};
 use cogzilla_tms::TmsDef;
 use cogzilla_zarr::{ZarrGeo, ZarrGrid};
+#[cfg(feature = "zonal")]
+use cogzilla_zonal::PolygonMaskCrsExt;
 
 use super::grid::{
     compact_center, fill_adaptive_uv_grid, is_separable_crs_pair, map_separable_x_val,
@@ -393,6 +395,10 @@ pub fn sample_zarr_footprint_grid(
 ) -> Vec<bool> {
     #[cfg(not(feature = "zonal"))]
     let _ = poly_mask;
+    #[cfg(feature = "zonal")]
+    let touched = poly_mask.map(|mask| {
+        mask.rasterize_all_touched_in_crs(out_w as usize, out_h as usize, dst_bounds, dst_crs)
+    });
     let n_px = (out_w as usize) * (out_h as usize);
     let mut out = vec![false; n_px];
     let ifd_w = geo.width as f64;
@@ -409,7 +415,11 @@ pub fn sample_zarr_footprint_grid(
         let row_off = py * (out_w as usize);
         for px in 0..out_w as usize {
             let dx = min_x + (px as f64 + 0.5) * step_x;
-            let Some((sx, sy)) = proj.project_to_src(dx, dy, poly_mask) else {
+            #[cfg(feature = "zonal")]
+            if touched.as_ref().is_some_and(|cells| !cells[row_off + px]) {
+                continue;
+            }
+            let Some((sx, sy)) = proj.project_to_src(dx, dy) else {
                 continue;
             };
             if let Some((col, row)) = geo.crs_to_pixel_with_cursor(sx, sy, &mut cursor)

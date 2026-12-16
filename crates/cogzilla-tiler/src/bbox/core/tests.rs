@@ -2035,3 +2035,74 @@ async fn hpm_1x1_same_projected_crs_preserves_exact_nearest_boundary() {
         );
     }
 }
+
+#[cfg(feature = "expr-vm")]
+#[tokio::test]
+async fn unscale_cancellation_bbox_and_preview() {
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
+    let bounds = [0., 0., 2., 2.];
+    let store = MemoryByteStore::new();
+    let xml = r#"<GDALMetadata>
+        <Item name="SCALE" role="scale" sample="0">-16777216</Item>
+        <Item name="OFFSET" role="offset" sample="0">16777217</Item>
+    </GDALMetadata>"#;
+    let data = GeoTiffBuilder::new(2, 2)
+        .bounds(bounds)
+        .epsg(4326)
+        .nodata(Some(7.))
+        .gdal_metadata(xml)
+        .build_raw_ifd(
+            1,
+            16,
+            2,
+            &[1i16, 7, 1, 1]
+                .into_iter()
+                .flat_map(i16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+    store.insert("mem://packed.tif", data);
+    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+    let cog = ctx.open_cog("mem://packed.tif").await.unwrap();
+    assert_eq!(cog.index.band_scale_f64(0), -16_777_216.);
+    assert_eq!(cog.index.band_offset_f64(0), 16_777_217.);
+    let ortho = OrthoOptions::default();
+    let expr = RenderStyle::ExprVm {
+        prog: crate::ExprProgram::compile("b1*2+3").unwrap(),
+        rescale: (0., 255.),
+        colormap: ColormapName::Grayscale,
+    };
+    for (style, expected) in [(single_style(1), 1.), (expr, 5.)] {
+        for native_preview in [false, true] {
+            let req = BboxRenderRequest {
+                unscale: true,
+                native_preview,
+                ..default_req(
+                    bounds,
+                    wgs84_ref(),
+                    2,
+                    2,
+                    &style,
+                    OutputFormat::RawF32,
+                    &ortho,
+                )
+            };
+            let raw = render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(&cog), &req)
+                .await
+                .unwrap();
+            let vals = decode_f32s(&raw);
+            assert_eq!([vals[0], vals[2], vals[3]], [expected; 3]);
+            assert!(vals[1].is_nan());
+            #[cfg(feature = "stac")]
+            {
+                let asset = crate::stac::StacRasterAsset::<MemoryByteStore>::Cog(cog.clone());
+                let stacked =
+                    crate::stac::render_mixed_raster_bbox_with_ortho(&ctx, &[asset], &req, None)
+                        .await
+                        .unwrap();
+                let vals = decode_f32s(&stacked);
+                assert_eq!([vals[0], vals[2], vals[3]], [expected; 3]);
+                assert!(vals[1].is_nan());
+            }
+        }
+    }
+}

@@ -79,12 +79,9 @@ impl TerrainBlocks {
     }
 }
 
-pub(super) fn band_scale_offset(cog: &OpenedCog, b_1based: u16) -> (f32, f32) {
+pub(super) fn band_scale_offset(cog: &OpenedCog, b_1based: u16) -> (f64, f64) {
     let b = usize::from(b_1based.saturating_sub(1));
-    (
-        cog.index.scales.get(b).copied().unwrap_or(1.0),
-        cog.index.offsets.get(b).copied().unwrap_or(0.0),
-    )
+    (cog.index.band_scale_f64(b), cog.index.band_offset_f64(b))
 }
 
 impl<S: CogBlockStore> TilerContext<S> {
@@ -521,7 +518,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         );
                         if req.unscale && req.style.needs_source_unscale(req.format) {
                             let (scale, offset) = band_scale_offset(cog, band);
-                            src = src.with_scale_offset(scale, offset);
+                            src = src.with_scale_offset_f64(scale, offset);
                         }
                         let plane = cogzilla_kernel::sample_alpha_weighted(
                             &src,

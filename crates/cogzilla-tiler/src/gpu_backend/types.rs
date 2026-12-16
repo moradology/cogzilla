@@ -323,7 +323,7 @@ fn stitch_band_row_strip(src: &BandSource<'_>, w_us: usize, gy: usize, strip: &m
         }
         let copy_h = max_rows.min(blk.height as usize);
         let copy_w = max_cols.min(blk.width as usize);
-        cogzilla_kernel::copy_band_data_rect_to_f32(
+        cogzilla_kernel::copy_band_data_rect_to_f32_with_f64_scale(
             &blk.data,
             tw,
             0,
@@ -335,7 +335,7 @@ fn stitch_band_row_strip(src: &BandSource<'_>, w_us: usize, gy: usize, strip: &m
             dst_x0,
             0,
             src.nodata_override(),
-            src.scale_offset(),
+            src.scale_offset_f64(),
             false,
         );
     }
