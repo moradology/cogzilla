@@ -985,7 +985,7 @@ impl<S: ByteStore> ZarrReader<S> {
     }
 
     /// Sample vector input without rounding wide source values before extraction.
-    /// Expressions and temporal reductions use the existing f32 evaluation pipeline.
+    /// Expressions, temporal reductions, and complex projections use the existing f32 evaluation pipeline.
     #[cfg(feature = "vector")]
     #[allow(clippy::too_many_arguments)]
     pub async fn render_scalar_values(
@@ -1000,6 +1000,8 @@ impl<S: ByteStore> ZarrReader<S> {
     ) -> Result<crate::vector::ScalarGridValues, ZarrError> {
         if spec.expr.is_some()
             || self.selection.is_temporal()
+            || opts.complex_mode.is_some()
+            || self.asset.selected_variable().meta.dtype.is_complex()
             || !self.asset.needs_f64_sampling(opts.unscale)
         {
             let (plane, remaining, _) = self
