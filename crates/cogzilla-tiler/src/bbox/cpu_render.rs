@@ -505,15 +505,8 @@ pub(super) fn render_cpu_rgba(
             };
             if let (Some((band, full)), Some(opacity)) = (sampler.straight_alpha, continuous_alpha)
             {
-                let (refs, _) = sampler.band_refs(band);
-                let alpha = sampler
-                    .make_raw_src(&refs)
-                    .with_scale_offset(255.0 / full, 0.0);
-                let [red, green, blue] = [&s0, &s1, &s2].map(|src| {
-                    cogzilla_kernel::sample_alpha_weighted(src, &alpha, opacity, |product| {
-                        sampler.sample_plane(product)
-                    })
-                });
+                let [red, green, blue] = [&s0, &s1, &s2]
+                    .map(|src| sampler.sample_weighted_color(src, (band, full), opacity));
                 for (i, dst) in rgba.chunks_exact_mut(4).enumerate() {
                     paint_px(dst, red[i], green[i], blue[i]);
                 }

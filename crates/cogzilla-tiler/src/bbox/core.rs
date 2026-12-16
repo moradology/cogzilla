@@ -181,12 +181,25 @@ pub(crate) async fn render_same_grid_bbox_with_ortho<S: CogBlockStore>(
     cogs: &[Arc<OpenedCog>],
     req: &BboxRenderRequest<'_>,
 ) -> Result<Bytes, TilerError> {
+    render_scene_bytes(engine, cogs, req, false).await
+}
+
+pub(crate) async fn render_scene_bytes<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cogs: &[Arc<OpenedCog>],
+    req: &BboxRenderRequest<'_>,
+    visual_rgb_fold: bool,
+) -> Result<Bytes, TilerError> {
     match Box::pin(render_bbox_core_with_ortho_inner(
         engine,
         cogs,
         *req,
         None,
-        BboxOutputTarget::Encoded,
+        if visual_rgb_fold {
+            BboxOutputTarget::MosaicRgb
+        } else {
+            BboxOutputTarget::Encoded
+        },
         None,
         true,
     ))
@@ -535,7 +548,9 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
         let use_exact_f64 = exact_f64_bands.is_some();
         let widen_to_f64 =
             !use_exact_f64 && matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64);
-        let mask_elem_bytes = if !return_mask {
+        let mask_elem_bytes = if output_target == BboxOutputTarget::MosaicRgb {
+            4
+        } else if !return_mask {
             0
         } else {
             match format {

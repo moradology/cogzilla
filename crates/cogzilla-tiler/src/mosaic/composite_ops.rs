@@ -28,10 +28,10 @@ use crate::mosaic::fold::{
     encode_rgba_with_gpu_fallback, promote_by_last_band_style, resolve_f64_npy_sample_type,
 };
 use crate::mosaic::render_ops::{
-    MAX_MEDIAN_BUFFER_BYTES, MosaicHeaders, RawSceneFoldParams, RenderedFoldScene,
+    MAX_MEDIAN_BUFFER_BYTES, MosaicHeaders, OpacityFold, RawSceneFoldParams, RenderedFoldScene,
     SceneCrsBboxParams, SceneFoldMeta, default_raw_band_count, reads_whole_numbers,
     render_first_scene_payload, render_scene_crs_bbox, render_scene_with_prepaid_score_raw,
-    scene_data_bands_and_dtype, try_open_scene_cogs,
+    scene_data_bands_and_dtype, try_open_scene_cogs, visual_rgb_fold,
 };
 use crate::plan::RenderStyle;
 use crate::zonal_ext::native::compute_native_exact_mosaic_fold_stats_with_style;
@@ -187,6 +187,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
     let mut first_acc: Option<FirstCanvas> = None;
     let mut first_alpha_out: Option<Vec<f32>> = None;
     let mut first_used_continuous_alpha = false;
+    let mut opacity = OpacityFold::default();
     let mut fold_state = MosaicFoldState::new_f32();
     let mut tracker = SceneErrorTracker::default();
 
@@ -336,11 +337,17 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             ));
         }
         let use_f64 = matches!(scene_fmt, OutputFormat::RawF64 | OutputFormat::NpyF64);
+        let visual_rgb = visual_rgb_fold(method, scene_fmt, &bands, opts.has_expr);
+        let may_sample_alpha =
+            visual_rgb && cogs.len() == 1 && cogs[0].index.full_res().alpha_channel().is_some();
+        let carry_opacity =
+            visual_rgb && opts.return_mask && (may_sample_alpha || opacity.active());
         let nb = bands.output_bands().max(1);
         let scene_bytes = if method == Selection::First && !is_float_out {
             total_px.saturating_mul(4)
         } else {
-            nb.saturating_mul(total_px)
+            (nb + usize::from(may_sample_alpha))
+                .saturating_mul(total_px)
                 .saturating_mul(if use_f64 { 8 } else { 4 })
         };
         let carry_alpha = method == Selection::First
@@ -374,7 +381,12 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             } else if use_f64 {
                 numeric_fold_bytes::<f64>(method, nb, total_px, scene_i + 1)
             } else {
-                numeric_fold_bytes::<f32>(method, nb, total_px, scene_i + 1)
+                numeric_fold_bytes::<f32>(
+                    method,
+                    nb + usize::from(carry_opacity),
+                    total_px,
+                    scene_i + 1,
+                )
             };
             if scene_has_alpha && scene_needs_f64 {
                 scratch =
@@ -447,7 +459,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             let planned_nb = default_raw_band_count(&bands, method).max(1);
             preflight_mosaic_scene_working_budget(
                 method,
-                planned_nb,
+                planned_nb + usize::from(carry_opacity),
                 total_px,
                 use_f64,
                 false,
@@ -465,6 +477,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             };
             let raw_params = make_scene_params(raw_fmt, false, true);
             let Some(RenderedFoldScene {
+                alpha,
                 raw,
                 score_raw,
                 last_band_scores,
@@ -476,6 +489,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                     data_bands,
                     &raw_params,
                     opts.nodata,
+                    visual_rgb,
                     (
                         credit,
                         if configured {
@@ -519,6 +533,9 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 },
             )? {
                 continue;
+            }
+            if visual_rgb && opts.return_mask && (alpha.is_some() || scenes.len() > 1) {
+                opacity.push(method, &raw, alpha.as_deref(), total_px)?;
             }
             tracker.used_assets.extend(scene.iter().cloned());
             if fold_state.is_done() {
@@ -681,7 +698,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             colormap: opts.colormap,
         };
         let paint_bands = first_bands.as_ref().unwrap_or(&fallback_bands);
-        let rgba = paint_fn(
+        let mut rgba = paint_fn(
             Selected {
                 bands: out_nb,
                 values: combined,
@@ -690,6 +707,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             paint_bands,
             first_lut.as_ref(),
         )?;
+        opacity.apply(&mut rgba);
         let data = crate::encode::encode_mosaic_rgba_output(
             paint_bands,
             out_w as usize,
@@ -1055,6 +1073,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             unscale: opts.unscale,
         };
         let Some(RenderedFoldScene {
+            alpha: _,
             raw,
             score_raw,
             last_band_scores,
@@ -1066,6 +1085,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
                 data_bands,
                 &stats_params,
                 opts.nodata,
+                false,
                 (scene_credit as u64, score_credit as u64),
             )
             .await,
