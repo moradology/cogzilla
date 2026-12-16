@@ -134,6 +134,7 @@ fn eval_program_into(
     single: bool,
     probe: &cogzilla_rt::work::CancelProbe,
 ) -> Result<(), TilerError> {
+    let inputs = crate::shims::shared_point_inputs(program);
     let mut pixel = vec![0f64; planes.len()];
     let n_px = dst.first().map_or(0, Vec::len);
     for start in (0..n_px).step_by(CANCEL_BLOCK_PIXELS) {
@@ -144,6 +145,9 @@ fn eval_program_into(
             }
             for (value, plane) in pixel.iter_mut().zip(planes) {
                 *value = plane[i];
+            }
+            if inputs.iter().any(|&i| !pixel[i].is_finite()) {
+                continue;
             }
             for (part, band) in dst.iter_mut().enumerate() {
                 if band[i].is_nan() {

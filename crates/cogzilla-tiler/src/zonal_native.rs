@@ -503,7 +503,8 @@ impl ExactGeomContext {
         gpu: Option<&GpuBackend>,
         stats: &EngineStats,
     ) -> Result<serde_json::Value, ZonalError> {
-        if let Some(area_model) = self.geom.full_cell_areas()
+        if exprs.len() == 1
+            && let Some(area_model) = self.geom.full_cell_areas()
             && let Some(gpu) = gpu
             && let Some(vals) = try_gpu_weighted_polygon_exprs(
                 gpu,
@@ -527,9 +528,29 @@ impl ExactGeomContext {
         }
 
         let cov = self.cov();
+        let valid = (exprs.len() > 1).then(|| {
+            let mut valid = vec![true; cov.len()];
+            for b in needed_expr_bands(exprs) {
+                let Some((_, plane)) = band_bufs.iter().find(|(id, _)| *id == b) else {
+                    valid.fill(false);
+                    break;
+                };
+                for (ok, v) in valid.iter_mut().zip(plane) {
+                    *ok &= v.is_finite();
+                }
+            }
+            valid
+        });
         let mut expr_bufs: Vec<(&str, Vec<f32>)> = Vec::with_capacity(exprs.len());
         for (desc, prog) in exprs {
-            let expr_px = eval_zonal_expr_plane(prog, band_bufs, cov);
+            let mut expr_px = eval_zonal_expr_plane(prog, band_bufs, cov);
+            if let Some(valid) = &valid {
+                for (v, &ok) in expr_px.iter_mut().zip(valid) {
+                    if !ok {
+                        *v = f32::NAN;
+                    }
+                }
+            }
             expr_bufs.push((desc.as_str(), expr_px));
         }
 

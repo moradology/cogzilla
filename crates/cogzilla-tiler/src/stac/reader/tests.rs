@@ -1339,3 +1339,19 @@ fn identical_native_grids_preserve_rotation_and_mixed_crs_uses_wgs84() {
     assert_eq!(grid.crs, CrsModel::WGS84);
     assert_eq!(grid.bounds(), [0., 0., 8., 4.]);
 }
+
+#[test]
+fn semicolon_point_expression_shares_inputs_only() {
+    assert_eq!(
+        eval_point_expression("b1;b2", &[None, Some(10.)])
+            .unwrap()
+            .0,
+        [None, None]
+    );
+    assert_eq!(
+        eval_point_expression("b1 / b2;b1", &[Some(4.), Some(0.), None])
+            .unwrap()
+            .0,
+        [None, Some(4.)]
+    );
+}

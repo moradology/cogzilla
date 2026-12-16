@@ -623,10 +623,10 @@ async fn resampled_statistics_expressions_and_nan_propagation() {
     .await
     .unwrap();
 
-    // First expression ("b3 - b1") only depends on b1 and b3 -> all 16 pixels valid, value = 40.
+    // b2 is referenced by the second output, so its top half masks both.
     let e1 = &json["b1"];
-    assert_eq!(e1["valid_pixels"].as_u64(), Some(16));
-    assert_eq!(e1["masked_pixels"].as_u64(), Some(0));
+    assert_eq!(e1["valid_pixels"].as_u64(), Some(8));
+    assert_eq!(e1["masked_pixels"].as_u64(), Some(8));
     assert!((e1["mean"].as_f64().unwrap() - 40.0).abs() < 1e-4);
 
     // Second expression ("b2 + b3 + b2") depends on b2 -> top 8 pixels masked by NaN propagation,

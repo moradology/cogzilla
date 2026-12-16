@@ -240,7 +240,12 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
         {
             let prog = PointProgram::parse(own_expr, nb)
                 .map_err(|e| TilerError::BadRequest(e.to_string()))?;
+            let inputs = crate::shims::shared_point_inputs(&prog);
             for (r_i, row) in mat.rows.iter().enumerate() {
+                if inputs.iter().any(|&i| !row[i].is_finite()) {
+                    stack_rows[r_i].extend(std::iter::repeat_n(f64::NAN, prog.outputs().len()));
+                    continue;
+                }
                 for part in 0..prog.outputs().len() {
                     stack_rows[r_i].push(crate::shims::point_eval(&prog, part, row));
                 }
@@ -547,6 +552,10 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
     } else {
         None
     };
+    let inputs = expr_prog
+        .as_ref()
+        .map(crate::shims::shared_point_inputs)
+        .unwrap_or_default();
     let fold_nb = expr_prog.as_ref().map_or(raw_nb, |p| p.outputs().len());
     if opts.pixel_selection.by_last_band() && fold_nb < 2 {
         return Err(TilerError::BadRequest(
@@ -608,7 +617,7 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
                 continue;
             };
             if let Some(prog) = &expr_prog {
-                if row.iter().all(|v| v.is_nan()) {
+                if row.iter().all(|v| v.is_nan()) || inputs.iter().any(|&i| !row[i].is_finite()) {
                     continue;
                 }
                 expr_row.clear();

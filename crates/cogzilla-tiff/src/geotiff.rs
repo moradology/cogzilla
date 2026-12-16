@@ -2471,6 +2471,37 @@ pub fn retype_f32_geotiff_by_band(
     prepare: impl Fn(usize, f64) -> f64,
     options: GeoTiffWriteOptions,
 ) -> Option<Bytes> {
+    retype_by_band(tif, kind, mask, nodata_fill, prepare, options, false)
+}
+
+/// Rescale expression outputs, zeroing the entire pixel on missing input
+/// when the staged array carries validity only through nonfinite samples.
+pub fn rescale_f32_expression_geotiff(
+    tif: &[u8],
+    mask: bool,
+    prepare: impl Fn(usize, f64) -> f64,
+    options: GeoTiffWriteOptions,
+) -> Option<Bytes> {
+    retype_by_band(
+        tif,
+        cogzilla_raster::SampleType::Uint8,
+        mask,
+        None,
+        prepare,
+        options,
+        !mask,
+    )
+}
+
+fn retype_by_band(
+    tif: &[u8],
+    kind: cogzilla_raster::SampleType,
+    mask: bool,
+    nodata_fill: Option<f64>,
+    prepare: impl Fn(usize, f64) -> f64,
+    options: GeoTiffWriteOptions,
+    shared_validity: bool,
+) -> Option<Bytes> {
     let index = crate::parse_cog(tif).ok()?;
     let ifd = index.full_res();
     let width = ifd.width;
@@ -2532,6 +2563,20 @@ pub fn retype_f32_geotiff_by_band(
     macro_rules! emit_retype {
         ($read_out_data:expr, $read_mask_px:expr) => {{
             let read_out_data = $read_out_data;
+            let valid = shared_validity.then(|| {
+                (0..pixels)
+                    .map(|px| {
+                        (0..bands_us).all(|b| {
+                            read_out_data(if planar {
+                                b * pixels + px
+                            } else {
+                                px * bands_us + b
+                            })
+                            .is_finite()
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            });
             let read_alpha = $read_mask_px;
             let read_mask_px = |px: usize| {
                 if decoded_src_mask_ifd.as_ref().is_some_and(|m| m[px] == 0) {
@@ -2584,7 +2629,13 @@ pub fn retype_f32_geotiff_by_band(
                                 read_out_data(i)
                             }
                         },
-                        |i, v| prepare(band_of_out(i), v),
+                        |i, v| {
+                            if valid.as_ref().is_some_and(|m| !m[px_of_out(i)]) {
+                                0.0
+                            } else {
+                                prepare(band_of_out(i), v)
+                            }
+                        },
                     );
                 },
             )

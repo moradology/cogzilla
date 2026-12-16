@@ -29,6 +29,7 @@ use crate::stac::server_helpers::{
 };
 use crate::statistics::{
     compute_statistics_with_options, compute_statistics_with_options_and_ortho,
+    expression_grid_mask, mask_grid_values,
 };
 #[cfg(feature = "zarr")]
 use crate::zarr::{
@@ -38,19 +39,6 @@ use crate::zarr::{
 use crate::zonal_ext::native::compute_native_exact_multi_cog_expr_stats;
 
 pub(crate) use crate::band_stats::is_single_band_fast_stats;
-
-async fn render_expr_f32_plane<S: CogBlockStore>(
-    ctx: &TilerContext<S>,
-    tiler_assets: &[crate::stac::StacRasterAsset<Arc<S>>],
-    req: &crate::bbox::BboxRenderRequest<'_>,
-    slot_bands: Option<&[u16]>,
-) -> Result<Vec<f32>, TilerError> {
-    let raw = render_mixed_raster_bbox_with_ortho(ctx, tiler_assets, req, slot_bands).await?;
-    Ok(le_bytes_to_f32_vec(
-        &raw,
-        (req.width as usize) * (req.height as usize),
-    ))
-}
 
 /// Query a single WGS84 point against a COG, returning `{coordinates, values, band_names, band_descriptions}`.
 pub async fn query_cog_point_json<S: CogBlockStore>(
@@ -497,26 +485,50 @@ pub async fn eval_compiled_expr_stats_native<S: CogBlockStore>(
         (native_preview && all_cog && slot_bands.is_none())
             .then(|| assets.iter().filter_map(|a| a.as_cog().cloned()).collect());
     let default_ortho = OrthoOptions::default();
-    let mut map = Map::new();
-    for (idx, (desc, prog)) in compiled.into_iter().enumerate() {
-        let bands = build_expr_stats_style(prog, unscale, &apply_unscale);
+    let render = async |style: &RenderStyle| {
         let req = raw_f32_stats_render_req(
             bbox,
             eval_crs,
             native_preview,
             (out_w, out_h),
             None,
-            &bands,
+            style,
             resample,
             nodata,
             unscale,
             &default_ortho,
         );
-        let stat = if let Some(ref cogs) = cogs_fast {
+        if let Some(cogs) = &cogs_fast {
+            crate::bbox::render_bbox_with_request(ctx, cogs, &req).await
+        } else {
+            render_mixed_raster_bbox_with_ortho(ctx, assets, &req, slot_bands).await
+        }
+    };
+    let n = out_w as usize * out_h as usize;
+    let valid = expression_grid_mask(&compiled, n, async |style| render(&style).await).await?;
+    let mut map = Map::new();
+    for (idx, (desc, prog)) in compiled.into_iter().enumerate() {
+        let bands = build_expr_stats_style(prog, unscale, &apply_unscale);
+        let stat = if let Some(cogs) = &cogs_fast
+            && valid.is_none()
+        {
+            let req = raw_f32_stats_render_req(
+                bbox,
+                eval_crs,
+                native_preview,
+                (out_w, out_h),
+                None,
+                &bands,
+                resample,
+                nodata,
+                unscale,
+                &default_ortho,
+            );
             let stats_req = bbox_stats_req_from_render(&req, &desc, stats_opts);
             render_native_preview_stats_style(ctx, cogs, &stats_req).await?
         } else {
-            let pixels = render_expr_f32_plane(ctx, assets, &req, slot_bands).await?;
+            let mut pixels = le_bytes_to_f32_vec(&render(&bands).await?, n);
+            mask_grid_values(&mut pixels, valid.as_deref());
             compute_f32_band_stats_with_context(ctx, &pixels, &desc, stats_opts)
         };
         map.insert(expr_band_key(idx), stat);
@@ -744,22 +756,28 @@ pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore>(
     }
     let (def_w, def_h) = stats_grid_dims(ctx, assets, ortho, poly_bbox, eval_bbox, max_size)?;
     let (out_w, out_h) = resolve_query_dims(def_w, def_h, width, height);
-    let mut rendered = Vec::with_capacity(compiled.len());
-    for (idx, (desc, prog)) in compiled.into_iter().enumerate() {
-        let bands = build_expr_stats_style(prog, unscale, &apply_unscale);
+    let render = async |style: &RenderStyle| {
         let req = raw_f32_stats_render_req(
             eval_bbox,
             &eval_crs,
             false,
             (out_w, out_h),
             None,
-            &bands,
+            style,
             resample,
             nodata,
             unscale,
             ortho,
         );
-        let pixels = render_expr_f32_plane(ctx, assets, &req, slots).await?;
+        render_mixed_raster_bbox_with_ortho(ctx, assets, &req, slots).await
+    };
+    let n = out_w as usize * out_h as usize;
+    let valid = expression_grid_mask(&compiled, n, async |style| render(&style).await).await?;
+    let mut rendered = Vec::with_capacity(compiled.len());
+    for (idx, (desc, prog)) in compiled.into_iter().enumerate() {
+        let bands = build_expr_stats_style(prog, unscale, &apply_unscale);
+        let mut pixels = le_bytes_to_f32_vec(&render(&bands).await?, n);
+        mask_grid_values(&mut pixels, valid.as_deref());
         rendered.push((expr_band_key(idx), desc, pixels));
     }
     let plane_refs: Vec<(&str, &str, &[f32])> = rendered

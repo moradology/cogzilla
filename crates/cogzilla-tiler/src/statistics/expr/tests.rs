@@ -306,33 +306,45 @@ fn where_expression_receives_nan_on_missing_nodata_and_empty_tiles() {
         "where(isnan(b5), 3.0, b5)",
     ]);
     let opts = StatsOptions::default();
-    let out = compute_expression_statistics_cpu(
-        &ExprStatsParams {
-            cog: &cog,
-            ifd_idx: 0,
-            ifd: &cog.index.ifds[0],
-            poly_mask: None,
-            unscale: false,
-            nodata_override: Some(-999.0),
-            step: 1,
-            tile_xs: &None,
-            tile_ys: &None,
-            denom_pixels: 8,
-            opts: &opts,
-            exprs: &exprs,
-            gpu: None,
-        },
-        StatsTiles::Chunky {
-            tiles: vec![Some(t0), None],
-            tile_masks: None,
-            mask_total_pixels: 0,
-        },
-    );
+    let run = |exprs: &[(String, ExprProgram)]| {
+        compute_expression_statistics_cpu(
+            &ExprStatsParams {
+                cog: &cog,
+                ifd_idx: 0,
+                ifd: &cog.index.ifds[0],
+                poly_mask: None,
+                unscale: false,
+                nodata_override: Some(-999.0),
+                step: 1,
+                tile_xs: &None,
+                tile_ys: &None,
+                denom_pixels: 8,
+                opts: &opts,
+                exprs,
+                gpu: None,
+            },
+            StatsTiles::Chunky {
+                tiles: vec![Some(t0.clone()), None],
+                tile_masks: None,
+                mask_total_pixels: 0,
+            },
+        )
+    };
 
+    // Multi-output expressions cannot recover a missing shared input.
+    let shared = run(&exprs[..3]);
+    for key in ["b1", "b2", "b3"] {
+        assert_eq!(shared[key]["valid_pixels"].as_u64(), Some(0));
+    }
+    // A single expression can still explicitly handle NaN.
+    let out: Vec<_> = exprs
+        .iter()
+        .map(|e| run(std::slice::from_ref(e))["b1"].clone())
+        .collect();
     // Expr 1: where(isnan(b1), -1, b1)
     // Tile 0 -> [10, -1, -1, -1], Tile 1 (None) -> [-1, -1, -1, -1]
     // Sum = 10 - 7 = 3, valid = 8
-    let e1 = &out["b1"];
+    let e1 = &out[0];
     assert_eq!(e1["valid_pixels"].as_u64(), Some(8));
     assert_eq!(e1["masked_pixels"].as_u64(), Some(0));
     assert_eq!(e1["min"].as_f64(), Some(-1.0));
@@ -340,20 +352,20 @@ fn where_expression_receives_nan_on_missing_nodata_and_empty_tiles() {
     assert!((e1["sum"].as_f64().unwrap() - 3.0).abs() < 1e-5);
 
     // Expr 2: plain b1 -> only 1 valid pixel (10.0)
-    let e2 = &out["b2"];
+    let e2 = &out[1];
     assert_eq!(e2["valid_pixels"].as_u64(), Some(1));
     assert_eq!(e2["masked_pixels"].as_u64(), Some(7));
     assert_eq!(e2["min"].as_f64(), Some(10.0));
     assert_eq!(e2["max"].as_f64(), Some(10.0));
 
     // Expr 3: where(isnan(b2), 7, b2) -> b2 is all_nodata in tile 0 and None in tile 1 -> all 8 pixels = 7.0
-    let e3 = &out["b3"];
+    let e3 = &out[2];
     assert_eq!(e3["valid_pixels"].as_u64(), Some(8));
     assert_eq!(e3["min"].as_f64(), Some(7.0));
     assert_eq!(e3["max"].as_f64(), Some(7.0));
 
     // Expr 4: out-of-bounds band b5 inside where -> treated as NaN -> all 8 pixels = 3.0
-    let e4 = &out["b4"];
+    let e4 = &out[3];
     assert_eq!(e4["valid_pixels"].as_u64(), Some(8));
     assert_eq!(e4["min"].as_f64(), Some(3.0));
     assert_eq!(e4["max"].as_f64(), Some(3.0));
@@ -577,7 +589,7 @@ fn planar_layout_clips_edge_tiles_and_handles_missing_band_tiles() {
         ],
     ];
 
-    let exprs = compile_exprs(&["b1 + b2", "b1", "b3"]);
+    let exprs = compile_exprs(&["b1 + b2", "b1"]);
     let opts = StatsOptions::default();
     let out = compute_expression_statistics_cpu(
         &ExprStatsParams {
@@ -608,16 +620,11 @@ fn planar_layout_clips_edge_tiles_and_handles_missing_band_tiles() {
     assert_eq!(out["b1"]["min"].as_f64(), Some(12.0));
     assert_eq!(out["b1"]["max"].as_f64(), Some(12.0));
 
-    // b1: 15 valid pixels, 12*10 + 3*20 = 180, mean = 12.0
-    assert_eq!(out["b2"]["valid_pixels"].as_u64(), Some(15));
+    // b1 also loses the three pixels on the tile missing b2.
+    assert_eq!(out["b2"]["valid_pixels"].as_u64(), Some(12));
     assert_eq!(out["b2"]["min"].as_f64(), Some(10.0));
-    assert_eq!(out["b2"]["max"].as_f64(), Some(20.0));
-    assert!((out["b2"]["sum"].as_f64().unwrap() - 180.0).abs() < 1e-5);
-
-    // b3: out-of-bounds band without where -> 0 valid pixels
-    assert_eq!(out["b3"]["valid_pixels"].as_u64(), Some(0));
-    assert_eq!(out["b3"]["masked_pixels"].as_u64(), Some(15));
-    assert!(out["b3"]["min"].is_null());
+    assert_eq!(out["b2"]["max"].as_f64(), Some(10.0));
+    assert_eq!(out["b2"]["sum"].as_f64(), Some(120.0));
 }
 
 #[test]
