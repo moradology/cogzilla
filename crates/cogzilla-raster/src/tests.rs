@@ -611,14 +611,16 @@ fn named_enums_display_and_from_str_roundtrip() {
 }
 
 #[test]
-fn per_band_fill_only_replaces_missing_samples_on_valid_pixels() {
+fn per_band_fill_respects_absent_and_invalid_masks() {
     let fill = NodataFill::PerBand(&[-20001., 20006., f64::NAN]);
     assert_eq!(fill.uniform(), None);
     assert_eq!(fill.missing(0, Some(255.)), -20001.);
     assert_eq!(fill.missing(1, Some(f64::MAX)), 20006.);
     assert!(fill.missing(2, Some(1.)).is_nan());
     assert!(fill.missing(3, Some(1.)).is_nan());
-    for mask in [None, Some(0.), Some(f64::MIN), Some(f64::NAN)] {
+    assert_eq!(fill.missing(1, None), 20006.);
+    assert!(fill.missing(2, None).is_nan());
+    for mask in [Some(0.), Some(f64::MIN), Some(f64::NAN)] {
         assert!(fill.missing(0, mask).is_nan());
     }
     let raw = NodataFill::Uniform(Some(-9999.));

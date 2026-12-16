@@ -570,3 +570,29 @@ fn resolve_geotiff_nodata_and_finalize_output_propagate_gdal_nodata() {
     assert_eq!(idx.nodata_i64, Some(9_007_199_254_740_993));
     assert_eq!(geo_meta, Some(([0.0, 0.0, 1.0, 1.0], Some(4326), false)));
 }
+
+#[test]
+fn numeric_stacks_enforce_the_same_budget_for_default_and_explicit_bands() {
+    let max = cogzilla_tiler::MAX_BIDX_BANDS;
+    for count in [16, max, max + 1] {
+        let explicit = "bidx=1&".repeat(count);
+        for query in [None, Some(explicit.as_str()), Some("algorithm=ceil")] {
+            let pq = parse_query(query);
+            let style = build_style_for_output(
+                &pq,
+                count as u16,
+                SampleType::Uint16,
+                OutputFormat::Npy,
+                "application/x-npy",
+            );
+            if count > max {
+                assert!(
+                    matches!(style,Err(TilerError::BadRequest(ref msg)) if msg.contains("bidx")),
+                    "{style:?}"
+                );
+            } else {
+                assert_eq!(style.unwrap().output_bands(), count);
+            }
+        }
+    }
+}

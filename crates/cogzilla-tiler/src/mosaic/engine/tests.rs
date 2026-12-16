@@ -219,12 +219,10 @@ async fn mosaic_f64_matches_f32_with_partial_band_coverage_and_no_early_exit() {
         assert_eq!(m32, m64, "mask mismatch at pixel {i}: f32={m32}, f64={m64}");
     }
 
-    // Verify left half came from scene 1 (NaN, 10, 20) — a pixel is valid as long as ANY
-    // band is non-NaN, and `filled_mask` prevents scene 2 from overwriting or double-counting
-    // `filled`; right-top came from scene 3 (40, 50, 60) proving scene 3 was NOT skipped by
-    // early exit; and bottom-right (all bands NaN) is masked.
+    // Scene 2 fills only the missing left band. Scene 3 must still supply
+    // the right half, leaving the bottom-right hole masked.
     let left_px = 0usize;
-    assert!(vals_f64[left_px].is_nan());
+    assert_eq!(vals_f64[left_px], 100.0);
     assert_eq!(vals_f64[n_px + left_px], 10.0);
     assert_eq!(vals_f64[2 * n_px + left_px], 20.0);
     assert!(vals_f64[3 * n_px + left_px] > 0.0);
@@ -358,14 +356,14 @@ fn composite_float_first_masks_only_when_all_bands_are_nan() {
     assert_eq!(filled, 3);
     assert_eq!(filled_mask, [true, true, true, false]);
 
-    // px 0 & 1 retained scene 1's values (not overwritten by scene 2).
-    assert!(canvas[0].is_nan());
+    // Keep the valid front samples and fill only the gaps.
+    assert_eq!(canvas[0], 100.0);
     assert_eq!(canvas[n_px], 10.0);
     assert_eq!(canvas[2 * n_px], 30.0);
 
-    assert!(canvas[1].is_nan());
+    assert_eq!(canvas[1], 101.0);
     assert_eq!(canvas[n_px + 1], 20.0);
-    assert!(canvas[2 * n_px + 1].is_nan());
+    assert_eq!(canvas[2 * n_px + 1], 301.0);
 
     // px 2 came from scene 2.
     assert_eq!(canvas[2], 102.0);

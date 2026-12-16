@@ -5475,8 +5475,13 @@ async fn stac_stacks_every_band_of_several_assets() {
     }
 
     let sixteen = "&assets=a".repeat(8);
-    srv.get_status(&format!("/stac/preview.npy?url={url}{sixteen}"), 400)
-        .await;
+    assert_eq!(
+        npy_middle_bands(
+            &srv.get_npy(&format!("/stac/preview.npy?url={url}&max_size=16{sixteen}"))
+                .await
+        ),
+        [3.0, 5.0].repeat(8)
+    );
     assert_eq!(
         npy_middle_bands(
             &srv.get_npy(&format!(

@@ -1038,32 +1038,14 @@ impl<T: Sample> Fold<T> {
         }
     }
 
-    /// Add a bbox scene, claiming whole pixels for First. Returns true if later scenes
+    /// Add a bbox scene using the same per-sample reduction as streamed tiles. Returns true if later scenes
     /// can no longer contribute. The input is band-major with one sample per band and pixel.
     pub fn add_pixels(&mut self, scene: &[T], integer: bool) -> bool {
         if scene.len() != self.bands * self.pixels {
             return false;
         }
-        let (Selection::First, State::Kept(kept)) = (self.method, &mut self.state) else {
-            self.add(scene.iter().copied(), integer);
-            return false;
-        };
-        self.scenes += 1;
-        let mut complete = true;
-        for i in 0..self.pixels {
-            let indices = (i..kept.len()).step_by(self.pixels);
-            if indices.clone().any(|at| !kept[at].is_nan()) {
-                continue;
-            }
-            if indices.clone().any(|at| !scene[at].is_nan()) {
-                for at in indices {
-                    kept[at] = scene[at];
-                }
-            } else {
-                complete = false;
-            }
-        }
-        complete
+        self.add(scene.iter().copied(), integer);
+        self.is_done()
     }
 
     /// Whether nothing a later scene holds could change the result: with `first`, once

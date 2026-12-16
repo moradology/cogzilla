@@ -372,6 +372,52 @@ pub fn apply_array_asked<Q: ArrayRuleQuery, A: StacAssetLike>(
     let Some(asked) = asked.filter(|_| may_be_f32_array(&data)) else {
         return Ok(data);
     };
+    // Here each logical slot is one asset. Mosaic inputs instead represent
+    // successive scenes and bypass this mapping, even with an assets query.
+    let fills = match &asked {
+        ArrayAsked::Typed(ArrayRule::Data { unscale: false, .. }, _, None, false, _, None, pq)
+            if assets.len() > 1 && expression_override.is_none() && !is_geotiff(&data) =>
+        {
+            let sentinel = |a: &A| a.asset_nodata_f64().unwrap_or(f64::NAN);
+            Some(if pq.bidx().is_empty() {
+                assets.iter().map(sentinel).collect::<Vec<_>>()
+            } else {
+                pq.bidx()
+                    .iter()
+                    .map(|&b| {
+                        b.checked_sub(1)
+                            .and_then(|i| assets.get(usize::from(i)))
+                            .map_or(f64::NAN, sentinel)
+                    })
+                    .collect()
+            })
+        }
+        _ => None,
+    };
+    apply_resolved_array(
+        asked,
+        assets,
+        expression_override,
+        fills.as_deref(),
+        data,
+        geotiff_opts,
+        paint_shown,
+    )
+}
+
+fn apply_resolved_array<Q: ArrayRuleQuery, A: StacAssetLike>(
+    asked: ArrayAsked<Q>,
+    assets: &[A],
+    expression_override: Option<&str>,
+    stack_fills: Option<&[f64]>,
+    data: Bytes,
+    geotiff_opts: impl FnOnce(&Q) -> GeoTiffWriteOptions,
+    paint_shown: impl FnOnce(
+        &Q,
+        Option<&cogzilla_io::OpenedCog>,
+        &[u8],
+    ) -> Result<Option<Bytes>, TilerError>,
+) -> Result<Bytes, TilerError> {
     if assets.is_empty() {
         return asked.fallback(data, geotiff_opts);
     }
@@ -391,7 +437,9 @@ pub fn apply_array_asked<Q: ArrayRuleQuery, A: StacAssetLike>(
             let rounding = kind.and_then(|k| rule.rounding(k));
             let direct = expression.is_none();
             let fills;
-            let nodata_fill = if direct
+            let nodata_fill = if let Some(values) = stack_fills {
+                NodataFill::PerBand(values)
+            } else if direct
                 && mask
                 && matches!(rule, ArrayRule::Data { unscale: true, .. })
                 && entries.is_empty()
@@ -480,7 +528,7 @@ where
         return Ok(array_in_its_type(data, Some(kind), *mask, geotiff_opts(pq)));
     }
     let cogs = open_cogs(urls.len().min(64)).await;
-    apply_array_asked(Some(asked), &cogs, None, data, geotiff_opts, paint_shown)
+    apply_resolved_array(asked, &cogs, None, None, data, geotiff_opts, paint_shown)
 }
 
 #[cfg(test)]

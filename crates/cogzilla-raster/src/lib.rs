@@ -202,7 +202,7 @@ pub fn exact_u64_from_f64(v: f64) -> Option<u64> {
 pub enum NodataFill<'a> {
     /// A dataset-wide sentinel, also usable without a mask.
     Uniform(Option<f64>),
-    /// Transformed sentinels in output order, only for mask-valid pixels.
+    /// Sentinels in output order for unmasked arrays or mask-valid pixels.
     /// These cannot be represented by a single GDAL_NODATA tag.
     PerBand(&'a [f64]),
 }
@@ -224,13 +224,13 @@ impl NodataFill<'_> {
     /// Resolve a missing sample using a zero-based output band and the dataset mask.
     #[inline]
     pub fn missing(self, band: usize, mask: Option<f64>) -> f64 {
-        if mask.is_none() {
-            return self.uniform().unwrap_or(f64::NAN);
-        }
         let fill = match self {
             Self::Uniform(value) => value,
             Self::PerBand(values) => Some(values.get(band).copied().unwrap_or(f64::NAN)),
         };
+        if mask.is_none() {
+            return fill.unwrap_or(f64::NAN);
+        }
         retype_value_with_mask(f64::NAN, mask, fill)
     }
 }

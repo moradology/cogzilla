@@ -1993,3 +1993,62 @@ async fn native_nearest_exact_half_pixel_tie() {
         .unwrap();
     assert_eq!(decode_raw_f64(&bytes)[5], 15.0);
 }
+
+#[tokio::test]
+async fn exact_stack_restores_each_native_sentinel_in_slot_order() {
+    let store = MemoryByteStore::new();
+    let first = (1_i64 << 53) + 1;
+    let second = first + 2;
+    for (url, nd) in [("mem://a.tif", first), ("mem://b.tif", second)] {
+        let raw: Vec<_> = [nd, first - 1]
+            .into_iter()
+            .flat_map(i64::to_le_bytes)
+            .collect();
+        store.insert(
+            url,
+            make_tif(
+                2,
+                1,
+                1,
+                GeoTiffSample::I64,
+                GeoTiffLayout::Chunky,
+                &[],
+                Some(&nd.to_string()),
+                [0., 0., 2., 1.],
+                &raw,
+            ),
+        );
+    }
+    let ctx = TilerContext::new(store, 1024 * 1024);
+    let cogs = [
+        ctx.open_cog("mem://a.tif").await.unwrap(),
+        ctx.open_cog("mem://b.tif").await.unwrap(),
+    ];
+    let req = ExactF64RenderRequest {
+        bbox: [0., 0., 2., 1.],
+        dst_crs: &CrsModel::WGS84,
+        native_preview: false,
+        width: 2,
+        height: 1,
+        poly_mask: None,
+        bands_1based: &[2, 1],
+        resample: ResampleMode::Nearest,
+        nodata_override: None,
+        unscale: false,
+        out_kind: SampleType::Int64,
+        return_mask: false,
+        as_raw_f64: false,
+        allow_empty: false,
+        ortho: &OrthoOptions::default(),
+    };
+    let style = crate::RenderStyle::MultiBand {
+        bands_1based: vec![2, 1],
+    };
+    let npy = render_exact_stack(&ctx, &cogs, &[(1, 1), (0, 1)], req, false, &style)
+        .await
+        .unwrap();
+    assert_eq!(
+        decode_i64_le(parse_npy(&npy).1),
+        [second, first - 1, first, first - 1]
+    );
+}

@@ -173,7 +173,7 @@ pub fn encode_npy_typed(
         height,
         width,
         kind,
-        absent.map(f64::from),
+        absent.map(f64::from).into(),
         None,
         mask,
         f64::from,
@@ -187,7 +187,7 @@ fn encode_npy_typed_slice<T: Copy>(
     height: usize,
     width: usize,
     kind: SampleType,
-    absent: Option<f64>,
+    absent: NodataFill<'_>,
     alpha_mask: Option<&[f32]>,
     mask: bool,
     to_f64: impl Fn(T) -> f64,
@@ -197,15 +197,20 @@ fn encode_npy_typed_slice<T: Copy>(
     let hdr = encode_npy_header(npy_descr(kind), &[planes, height, width]);
     let mut out = Vec::with_capacity(hdr.len() + planes * pixels * kind.bytes_per_sample());
     out.extend_from_slice(&hdr);
-    let absent = absent.unwrap_or(if kind.storable_range().is_none() {
-        f64::NAN
-    } else {
-        0.0
-    });
+    let absent = match absent {
+        NodataFill::Uniform(None) if kind.storable_range().is_some() => {
+            NodataFill::Uniform(Some(0.0))
+        }
+        other => other,
+    };
     let data = &values[..(bands * pixels).min(values.len())];
-    let vals = data.iter().map(|&v| {
+    let vals = data.iter().enumerate().map(|(i, &v)| {
         let f = to_f64(v);
-        if f.is_nan() { absent } else { f }
+        if f.is_nan() {
+            absent.missing(i / pixels, None)
+        } else {
+            f
+        }
     });
     if mask && let Some(alpha) = alpha_mask.filter(|a| a.len() == pixels) {
         if supports_continuous_alpha(kind) {
@@ -377,13 +382,13 @@ pub fn encode_npy_typed_f64(
 /// Like [`encode_npy_typed_f64`], applying `prepare` (e.g. GDAL integer rounding) to each
 /// non-NaN value before casting into `kind`.
 #[allow(clippy::too_many_arguments)]
-pub fn encode_npy_typed_f64_with(
+pub fn encode_npy_typed_f64_with<'a>(
     values: &[f64],
     bands: usize,
     height: usize,
     width: usize,
     kind: SampleType,
-    absent: Option<f64>,
+    absent: impl Into<NodataFill<'a>>,
     mask: bool,
     prepare: impl Fn(f64) -> f64,
 ) -> Bytes {
@@ -395,13 +400,13 @@ pub fn encode_npy_typed_f64_with(
 /// Like [`encode_npy_typed_f64_with`], optionally writing a continuous `0.0..=255.0` alpha mask
 /// plane when `mask` is `true` and `alpha_mask` is provided.
 #[allow(clippy::too_many_arguments)]
-pub fn encode_npy_typed_f64_with_alpha(
+pub fn encode_npy_typed_f64_with_alpha<'a>(
     values: &[f64],
     bands: usize,
     height: usize,
     width: usize,
     kind: SampleType,
-    absent: Option<f64>,
+    absent: impl Into<NodataFill<'a>>,
     alpha_mask: Option<&[f32]>,
     mask: bool,
     prepare: impl Fn(f64) -> f64,
@@ -412,7 +417,7 @@ pub fn encode_npy_typed_f64_with_alpha(
         height,
         width,
         kind,
-        absent,
+        absent.into(),
         alpha_mask,
         mask,
         |v| {

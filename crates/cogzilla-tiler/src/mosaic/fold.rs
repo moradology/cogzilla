@@ -16,7 +16,7 @@ use cogzilla_kernel::OutputFormat;
 ))]
 use cogzilla_kernel::pixel_selection::Selected;
 use cogzilla_kernel::pixel_selection::{Fold, Sample, Selection};
-use cogzilla_raster::{BandValidityRule, NumericEligibility, Opacity, SampleType};
+use cogzilla_raster::{NumericEligibility, Opacity, SampleType};
 
 use crate::array_type::{DtypeRule, SceneRounding};
 #[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
@@ -363,12 +363,14 @@ impl<T: Sample> ClosedFold<T> {
     }
 }
 
-/// One whole-scene tuple wins a pixel, including any NaN bands it contains.
+/// NaNs in the canvas are still open to later scenes. The per-pixel mask
+/// records the first contributor for alpha and terrain fill only.
 #[cfg_attr(test, derive(Clone))]
 pub(crate) struct FirstAccumulator<T> {
     bands: Option<usize>,
     buf: Vec<T>,
     filled_mask: Vec<bool>,
+    filled_samples: usize,
     filled: usize,
 }
 
@@ -378,12 +380,13 @@ impl<T: FloatPixel> FirstAccumulator<T> {
             bands,
             buf: vec![T::NAN; bands.unwrap_or(0).saturating_mul(n_px)],
             filled_mask: vec![false; n_px],
+            filled_samples: 0,
             filled: 0,
         }
     }
 
     /// Validate the entire scene before binding the first accepted band count.
-    /// Read eligibility in source precision, then widen/round only the winning tuple.
+    /// Read eligibility in source precision, then widen/round only the winning samples.
     fn push<S: FloatPixel>(
         &mut self,
         raw: &[u8],
@@ -413,25 +416,29 @@ impl<T: FloatPixel> FirstAccumulator<T> {
         for start in (0..n).step_by(crate::work::CANCEL_BLOCK_PIXELS) {
             probe.check()?;
             for i in start..(start + crate::work::CANCEL_BLOCK_PIXELS).min(n) {
-                if self.filled_mask[i] {
-                    continue;
-                }
                 let a = alpha.map_or(255.0, |values| f32::from_le_bytes(values[i]));
-                let read = |b: usize| S::read_le(raw, b * n + i);
-                if !Opacity::F32(&[a]).is_positive(0)
-                    || !BandValidityRule::Any
-                        .evaluate(bands, |b| read(b).eligible(NumericEligibility::NonNan))
-                {
+                if !Opacity::F32(&[a]).is_positive(0) {
                     continue;
                 }
                 for b in 0..bands {
-                    self.buf[b * n + i] = prepare(T::from(read(b)));
+                    let at = b * n + i;
+                    if self.buf[at].eligible(NumericEligibility::NonNan) {
+                        continue;
+                    }
+                    let value = S::read_le(raw, at);
+                    if !value.eligible(NumericEligibility::NonNan) {
+                        continue;
+                    }
+                    self.buf[at] = prepare(T::from(value));
+                    self.filled_samples += 1;
+                    if !self.filled_mask[i] {
+                        if let Some(out) = alpha_out.as_deref_mut() {
+                            out[i] = a;
+                        }
+                        self.filled_mask[i] = true;
+                        self.filled += 1;
+                    }
                 }
-                if let Some(out) = alpha_out.as_deref_mut() {
-                    out[i] = a;
-                }
-                self.filled_mask[i] = true;
-                self.filled += 1;
             }
         }
         Ok(true)
@@ -586,8 +593,8 @@ impl FirstCanvas {
     pub(crate) fn is_complete(&self) -> bool {
         match self {
             Self::Rgba { filled, n_px, .. } => filled >= n_px,
-            Self::F32(a) => a.filled == a.filled_mask.len(),
-            Self::F64(a, _) => a.filled == a.filled_mask.len(),
+            Self::F32(a) => a.bands.is_some() && a.filled_samples == a.buf.len(),
+            Self::F64(a, _) => a.bands.is_some() && a.filled_samples == a.buf.len(),
         }
     }
 

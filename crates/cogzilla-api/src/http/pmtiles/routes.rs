@@ -836,7 +836,7 @@ async fn handle_tile(
                                     match style {
                                         cogzilla_tiler::RenderStyle::MultiBand { .. } => {
                                             return Err(TilerError::BadRequest(
-                                                "multi-band bidx (2 or 4..=15 bands) is only supported for numeric .tif, .npy, or .f32 output"
+                                                "multi-band bidx (2 or 4+ bands) is only supported for numeric .tif, .npy, or .f32 output"
                                                     .into(),
                                             ));
                                         }

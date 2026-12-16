@@ -438,6 +438,7 @@ pub(super) fn build_style_for_output(
     let style = build_render_style(pq, default_bands, sample_type)?;
     let style = maybe_upgrade_multiband_default(style, fmt, ct, pq, default_bands);
     let style = keep_algorithm_bands(style, fmt, ct, pq, default_bands);
+    core_tile::validate_numeric_stack(&style)?;
     core_tile::upgrade_scientific_jxl_multiband_default(
         style,
         fmt,

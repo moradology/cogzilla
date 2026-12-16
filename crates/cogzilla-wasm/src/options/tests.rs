@@ -633,14 +633,16 @@ fn bidx_accepts_single_or_array_and_forwards_unscale_nodata_color_formula() {
 }
 
 #[test]
-fn bidx_rejects_empty_zero_and_over_15_bands() {
+fn bidx_rejects_empty_zero_and_excessive_band_counts() {
+    let over_limit =
+        serde_json::json!({"bidx": vec![1; cogzilla_tiler::MAX_BIDX_BANDS + 1]}).to_string();
     for bad_json in [
         r#"{"bidx":[]}"#,
         r#"{"bands":[]}"#,
         r#"{"bidx":0}"#,
         r#"{"bidx":[0,1,2]}"#,
         r#"{"bands":[1,0,3]}"#,
-        r#"{"bidx":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]}"#,
+        &over_limit,
     ] {
         let opts: RenderOptions = serde_json::from_str(bad_json).unwrap();
         let err = build_render_plan(&opts, 16, 1).unwrap_err();
@@ -651,13 +653,14 @@ fn bidx_rejects_empty_zero_and_over_15_bands() {
         assert!(resolve_render_style(&opts, 16, 1).is_err());
     }
 
-    // Exactly 15 1-based bands is accepted.
+    let limit = cogzilla_tiler::MAX_BIDX_BANDS;
     let max_valid: RenderOptions =
-        serde_json::from_str(r#"{"bidx":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]}"#).unwrap();
-    let plan = build_render_plan(&max_valid, 16, 1).unwrap();
+        serde_json::from_value(serde_json::json!({"bidx": (1..=limit).collect::<Vec<_>>()}))
+            .unwrap();
+    let plan = build_render_plan(&max_valid, limit as u16, 1).unwrap();
     assert!(matches!(
         plan.style,
-        RenderStyle::MultiBand { ref bands_1based } if bands_1based.len() == 15
+        RenderStyle::MultiBand { ref bands_1based } if bands_1based.len() == limit
     ));
 }
 

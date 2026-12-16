@@ -653,6 +653,13 @@ pub fn build_render_style(
     default_bands: u16,
     sample_type: SampleType,
 ) -> Result<RenderStyle, TilerError> {
+    if pq.bidx.len() > crate::MAX_BIDX_BANDS {
+        return Err(TilerError::BadRequest(format!(
+            "bidx count {} exceeds maximum of {} bands",
+            pq.bidx.len(),
+            crate::MAX_BIDX_BANDS
+        )));
+    }
     if let Some(err) = pq.complex_mode_error {
         return Err(TilerError::BadRequest(err.to_owned()));
     }
@@ -1071,13 +1078,6 @@ pub fn build_render_style(
     }
 
     if !pq.bidx.is_empty() && pq.bidx.len() != 1 && pq.bidx.len() != 3 {
-        if pq.bidx.len() > crate::MAX_BIDX_BANDS {
-            return Err(TilerError::BadRequest(format!(
-                "bidx count {} exceeds maximum of {} bands",
-                pq.bidx.len(),
-                crate::MAX_BIDX_BANDS
-            )));
-        }
         if pq.bidx.len() != 2 {
             reject_colormap(pq, "colormap cannot be applied to multi-band output")?;
         }

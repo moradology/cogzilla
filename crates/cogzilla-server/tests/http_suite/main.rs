@@ -8,6 +8,7 @@ mod connection_timeouts_1217;
 mod debug_stack_1143;
 mod gzip_content_encoding_3261;
 mod html_security_headers_1218;
+mod multiband_3233;
 mod reader_server_parity_957;
 mod route_parity_930;
 mod scoped_invalidation_1224;

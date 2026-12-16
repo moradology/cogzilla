@@ -247,11 +247,7 @@ pub fn expand_stac_asset_bidx_plan(
             "{slots} bands over the assets are more than the 16 read at once; choose bands with `|bidx=`"
         )));
     }
-    if expr_raw.is_none() && bidx_empty && slots > 15 {
-        return Err(TilerError::BadRequest(format!(
-            "{slots} bands over the assets are more than the 15 an answer holds; choose bands with `|bidx=` or `expression`"
-        )));
-    }
+
     let expanded_slots = picked
         .into_iter()
         .enumerate()

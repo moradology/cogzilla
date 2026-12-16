@@ -11,7 +11,7 @@ use cogzilla_io::OpenedCog;
 use cogzilla_kernel::render::NativeFootprint;
 use cogzilla_kernel::{ResampleMode, footprint_cells, nearest_index_f64};
 use cogzilla_proj::LonDomain;
-use cogzilla_raster::SampleType;
+use cogzilla_raster::{NodataFill, SampleType};
 use cogzilla_tiff::PlanarConfig;
 
 use crate::block_store::CogBlockStore;
@@ -281,6 +281,16 @@ impl ExactSamples {
         fill: Option<&cogzilla_tiff::CogIndex>,
         bands: usize,
     ) -> Bytes {
+        self.encode_with_fills(req, fill, bands, None)
+    }
+
+    fn encode_with_fills(
+        self,
+        req: &ExactF64RenderRequest<'_>,
+        fill: Option<&cogzilla_tiff::CogIndex>,
+        bands: usize,
+        per_band: Option<&[f64]>,
+    ) -> Bytes {
         let (w, h) = (
             req.width.clamp(1, 4096) as usize,
             req.height.clamp(1, 4096) as usize,
@@ -336,7 +346,7 @@ impl ExactSamples {
                     h,
                     w,
                     req.out_kind,
-                    absent,
+                    per_band.map_or(NodataFill::Uniform(absent), NodataFill::PerBand),
                     mask,
                     |v| round.map_or(v, |f| f(v)),
                 )
@@ -385,7 +395,72 @@ pub(crate) async fn render_exact_stack<S: CogBlockStore>(
         stack.mask_partial_rgb();
     }
     let fill = (!round_each_asset).then_some(cogs[0].index.as_ref());
-    Ok(stack.encode(&req, fill, slots.len()))
+    if req.return_mask || req.as_raw_f64 || req.unscale {
+        return Ok(stack.encode(&req, fill, slots.len()));
+    }
+    // The selected slots are already in output order, including repeated assets.
+    let sources = slots.iter().map(|&(slot, _)| cogs[slot].index.as_ref());
+    let nd = req.nodata_override;
+    let pixels = req.width.clamp(1, 4096) as usize * req.height.clamp(1, 4096) as usize;
+    match &mut stack {
+        ExactSamples::Float(_) => {
+            let fills: Vec<_> = sources
+                .map(|index| {
+                    nd.or(index.nodata_f64)
+                        .or_else(|| index.nodata.map(f64::from))
+                        .unwrap_or(f64::NAN)
+                })
+                .collect();
+            Ok(stack.encode_with_fills(&req, fill, slots.len(), Some(&fills)))
+        }
+        ExactSamples::Signed(values) => {
+            fill_integer_planes(
+                values,
+                pixels,
+                sources.map(|index| {
+                    resolve_exact_nodata(
+                        false,
+                        nd,
+                        index.nodata_i64,
+                        index.nodata_f64,
+                        cogzilla_raster::exact_i64_from_f64,
+                    )
+                }),
+            );
+            Ok(stack.encode(&req, None, slots.len()))
+        }
+        ExactSamples::Unsigned(values) => {
+            fill_integer_planes(
+                values,
+                pixels,
+                sources.map(|index| {
+                    resolve_exact_nodata(
+                        false,
+                        nd,
+                        index.nodata_u64,
+                        index.nodata_f64,
+                        cogzilla_raster::exact_u64_from_f64,
+                    )
+                }),
+            );
+            Ok(stack.encode(&req, None, slots.len()))
+        }
+    }
+}
+
+// Keep native 64-bit integer sentinels exact, including values beyond 2^53.
+fn fill_integer_planes<T: Copy>(
+    values: &mut [Option<T>],
+    pixels: usize,
+    fills: impl Iterator<Item = Option<T>>,
+) {
+    for (plane, fill) in values.chunks_exact_mut(pixels).zip(fills) {
+        if let Some(fill) = fill {
+            for value in plane {
+                value.get_or_insert(fill);
+            }
+        }
+    }
 }
 
 pub(crate) async fn sample_exact_stack<S: CogBlockStore>(

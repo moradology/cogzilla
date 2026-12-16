@@ -548,6 +548,8 @@ fn compile_render_and_zarr_options_validate_upfront_and_cache_custom_colormap() 
     let engine = WasmEngine::default();
 
     // Reject invalid color_formula, custom_colormap, expression, bidx, and RGB+custom_colormap.
+    let over_limit =
+        serde_json::json!({"bidx": vec![1; cogzilla_tiler::MAX_BIDX_BANDS + 1]}).to_string();
     for bad_json in [
         r#"{"color_formula":"NotAFormula 9"}"#,
         r#"{"custom_colormap":"not json"}"#,
@@ -557,7 +559,7 @@ fn compile_render_and_zarr_options_validate_upfront_and_cache_custom_colormap() 
         r#"{"expression":"sar_rgb","custom_colormap":"{\"1\":[255,0,0,255]}"}"#,
         r#"{"bidx":0}"#,
         r#"{"bidx":[]}"#,
-        r#"{"bidx":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]}"#,
+        &over_limit,
     ] {
         let opts: RenderOptions = serde_json::from_str(bad_json).unwrap();
         let err = engine.compile_render_options(opts).unwrap_err();
