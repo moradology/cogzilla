@@ -40,11 +40,11 @@ fn stats_options_core_maps_histogram_and_weighting() {
     assert_eq!(core.percentiles, vec![10.0, 90.0]);
     assert_eq!(
         core.histogram,
-        HistogramSpec::Bins {
+        Some(HistogramSpec::Bins {
             count: 7,
             range: None,
             dtype: None
-        }
+        })
     );
     assert_eq!(core.weighting, Weighting::Area);
 
@@ -55,9 +55,9 @@ fn stats_options_core_maps_histogram_and_weighting() {
     };
     assert_eq!(
         cat.core().histogram,
-        HistogramSpec::Categorical {
+        Some(HistogramSpec::Categorical {
             categories: Some(vec![1.0])
-        }
+        })
     );
     let cats_only = StatsOptions {
         categories: Some(vec![1.0]),
@@ -65,11 +65,11 @@ fn stats_options_core_maps_histogram_and_weighting() {
     };
     assert!(matches!(
         cats_only.core().histogram,
-        HistogramSpec::Bins { .. }
+        Some(HistogramSpec::Bins { .. })
     ));
     assert!(matches!(
         cats_only.zonal_core().histogram,
-        HistogramSpec::Categorical { .. }
+        Some(HistogramSpec::Categorical { .. })
     ));
 
     let edges = StatsOptions {
@@ -78,7 +78,10 @@ fn stats_options_core_maps_histogram_and_weighting() {
         ..Default::default()
     };
     let core = edges.core();
-    assert_eq!(core.histogram, HistogramSpec::Edges(vec![0.0, 1.0, 2.0]));
+    assert_eq!(
+        core.histogram,
+        Some(HistogramSpec::Edges(vec![0.0, 1.0, 2.0]))
+    );
     assert_eq!(core.weighting, Weighting::Coverage);
 }
 

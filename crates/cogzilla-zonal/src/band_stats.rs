@@ -376,15 +376,15 @@ impl BandStats {
             ])),
             // `Histogram` is non-exhaustive; a missing histogram is an unrepresentable bin
             // request (or a reducer that does not build one).
-            _ => match &opts.histogram {
-                HistogramSpec::Categorical { .. } => {
+            _ => match opts.histogram.as_ref() {
+                Some(HistogramSpec::Categorical { .. }) => {
                     BandHistogram::Categorical(serde_json::json!([[], []]))
                 }
-                HistogramSpec::Bins {
+                Some(HistogramSpec::Bins {
                     count: bins,
                     range,
                     dtype: spec_dtype,
-                } => {
+                }) => {
                     let min_max = stats
                         .min
                         .zip(stats.max)
@@ -517,15 +517,15 @@ impl BandStats {
             ])),
             // `Histogram` is non-exhaustive; a missing histogram is an unrepresentable bin
             // request (or a reducer that does not build one).
-            _ => match &opts.histogram {
-                HistogramSpec::Categorical { .. } => {
+            _ => match opts.histogram.as_ref() {
+                Some(HistogramSpec::Categorical { .. }) => {
                     BandHistogram::Categorical(serde_json::json!([[], []]))
                 }
-                HistogramSpec::Bins {
+                Some(HistogramSpec::Bins {
                     count: bins,
                     range,
                     dtype: spec_dtype,
-                } => {
+                }) => {
                     let min_max = stats
                         .min
                         .zip(stats.max)
