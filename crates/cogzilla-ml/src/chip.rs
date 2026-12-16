@@ -390,7 +390,7 @@ where
                 .await?
         }
     };
-    raster_buffer_to_evaluated(&spec.name, &buf)
+    raster_buffer_to_evaluated(spec, &buf)
 }
 
 fn build_modality_read_opts(
@@ -473,7 +473,7 @@ pub fn parse_speckle_algo(s: &str) -> Result<SpeckleAlgorithm, MlError> {
 }
 
 fn raster_buffer_to_evaluated(
-    name: &str,
+    spec: &ModalitySpec,
     buf: &RasterBuffer,
 ) -> Result<EvaluatedModality, MlError> {
     let w = buf.geobox().width as usize;
@@ -492,9 +492,15 @@ fn raster_buffer_to_evaluated(
         RasterMask::AlphaU8(v) => v.iter().map(|&b| u8::from(b != 0)).collect(),
     };
     let band_names: Vec<String> = buf.band_meta().iter().map(|b| b.name.clone()).collect();
-    let nodata = buf.band_meta().first().and_then(|b| b.nodata);
+    // Band metadata describes packed samples. Unscaled f32 chips use NaN and
+    // the validity mask because a valid value can equal the packed sentinel.
+    let nodata = if spec.unscale {
+        None
+    } else {
+        buf.band_meta().first().and_then(|b| b.nodata)
+    };
     Ok(EvaluatedModality {
-        name: name.to_string(),
+        name: spec.name.clone(),
         channels,
         width: w,
         height: h,
