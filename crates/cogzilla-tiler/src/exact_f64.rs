@@ -10,7 +10,6 @@ use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::render::NativeFootprint;
 use cogzilla_kernel::{ResampleMode, footprint_cells, nearest_index_f64};
-use cogzilla_proj::LonDomain;
 use cogzilla_raster::{NodataFill, SampleType};
 use cogzilla_tiff::PlanarConfig;
 
@@ -525,52 +524,29 @@ async fn sample_exact_into<S: CogBlockStore>(
     }
     let w = width.clamp(1, 4096) as usize;
     let h = height.clamp(1, 4096) as usize;
-    let crs = if native_preview && !cog.index.is_georeferenced() {
-        cogzilla_proj::CrsModel::WGS84
-    } else {
-        engine.get_or_build_crs(cog)?
-    };
-    let dlx = (bbox[2] - bbox[0]) / (w as f64);
-    let dly = (bbox[3] - bbox[1]) / (h as f64);
     let rpc_ctx = if !native_preview {
         crate::ortho::resolve_cog_rpc(cog, ortho)?
     } else {
         None
     };
-    let mut target_res: Option<(f64, f64)> = None;
-    let ifd_idx = if native_preview {
-        cog.index
-            .select_preview_ifd(w, h, resample == ResampleMode::Nearest)
-            .0
-    } else if let Some(ref resolved) = rpc_ctx {
-        let (rx, ry) = crate::ortho::target_deg_res_for_bbox(dst_crs, bbox, w, h);
-        target_res = Some((rx, ry));
-        crate::ortho::select_rpc_ifd(&cog.index, &resolved.model, rx, ry)
-    } else {
-        let cx = 0.5 * (bbox[0] + bbox[2]);
-        let cy = 0.5 * (bbox[1] + bbox[3]);
-        let (s0x, s0y) = crate::geo::dst_to_src_crs(dst_crs, &crs, LonDomain::Unwrapped, cx, cy);
-        let (s1x, s1y) =
-            crate::geo::dst_to_src_crs(dst_crs, &crs, LonDomain::Unwrapped, cx + dlx, cy);
-        let (s2x, s2y) =
-            crate::geo::dst_to_src_crs(dst_crs, &crs, LonDomain::Unwrapped, cx, cy + dly);
-        let distance = |x: f64, y: f64| {
-            let x = if crs.is_geographic() && (x - s0x).abs() > 180.0 {
-                cogzilla_proj::unwrap_lon_near(x, s0x)
-            } else {
-                x
-            };
-            (x - s0x).hypot(y - s0y)
-        };
-        let rx = distance(s1x, s1y);
-        let ry = distance(s2x, s2y);
-        if rx.is_finite() && ry.is_finite() && rx > 0.0 && ry > 0.0 {
-            target_res = Some((rx, ry));
-            cog.index.select_ifd(rx, ry)
-        } else {
-            0
-        }
-    };
+    let preview_mode = native_preview.then_some(resample);
+    let (crs, ifd_idx, dlx, dly, target_rx, target_ry) =
+        crate::bbox::select_ifd_for_bbox_with_affine(
+            engine,
+            cog,
+            bbox,
+            None,
+            dst_crs,
+            preview_mode,
+            w,
+            h,
+            rpc_ctx.as_ref(),
+        )?;
+    let target_res = (target_rx.is_finite()
+        && target_ry.is_finite()
+        && target_rx > 0.0
+        && target_ry > 0.0)
+        .then_some((target_rx, target_ry));
     let ifd = &cog.index.ifds[ifd_idx];
     let direct_grid = native_preview
         || (resample.is_footprint()

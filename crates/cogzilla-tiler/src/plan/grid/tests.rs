@@ -65,29 +65,3 @@ fn validated_grid_rejects_degenerate_and_classifies_orientations() {
     assert!(gr.north_up().is_none());
     assert_eq!(gr.pixel_center(0.0, 0.0), (10.25, 19.75));
 }
-
-#[test]
-fn target_grid_plan_preserves_native_dims_and_expands_halo_3303() {
-    use super::{SizingSpec, TargetGrid};
-    let sizing = SizingSpec {
-        width: None,
-        height: None,
-        max_size: crate::MaxSize::from_raw(512),
-    };
-    // Native raster smaller than max_size is NOT upsampled.
-    let g = TargetGrid::plan([0.0, 0.0, 10.0, 10.0], CrsModel::WGS84, Some((100, 50)), sizing, 2)
-        .unwrap();
-    assert_eq!((g.output.width, g.output.height), (100, 50));
-    assert_eq!((g.acquisition.width, g.acquisition.height), (104, 54));
-    assert_eq!(g.halo_px, 2);
-
-    // Native raster larger than max_size caps long edge at max_size and ceils short edge.
-    let g2 = TargetGrid::plan([0.0, 0.0, 10.0, 10.0], CrsModel::WGS84, Some((1000, 333)), sizing, 0)
-        .unwrap();
-    assert_eq!((g2.output.width, g2.output.height), (512, 171));
-    assert_eq!(g2.acquisition, g2.output);
-
-    // Missing native dims falls back to bbox aspect sizing.
-    let g3 = TargetGrid::plan([0.0, 0.0, 20.0, 10.0], CrsModel::WGS84, None, sizing, 0).unwrap();
-    assert_eq!((g3.output.width, g3.output.height), (512, 256));
-}

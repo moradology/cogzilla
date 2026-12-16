@@ -362,3 +362,77 @@ async fn zarr_bbox_algorithms_emit_uint8_and_support_cast_and_reductions_3297() 
 
     let _ = std::fs::remove_dir_all(&zarr_dir);
 }
+
+#[tokio::test]
+async fn cross_route_dtype_dst_crs_and_max_size_matrix_3308() {
+    let engine = test_engine();
+    let bbox = [0.0, 0.0, 10.0, 10.0];
+    let vals: Vec<f64> = (0..16).map(|i| 10.0 + i as f64).collect();
+    let mut executed = 0usize;
+
+    for (tag, dtype, npy_descr) in [
+        ("u8", SampleType::Uint8, "|u1"),
+        ("i16", SampleType::Int16, "<i2"),
+        ("f32", SampleType::Float32, "<f4"),
+        ("f64", SampleType::Float64, "<f8"),
+    ] {
+        let cog = TempTestFile::write_geotiff(
+            &format!("conformance_{tag}"),
+            4326,
+            bbox,
+            1,
+            dtype,
+            &vals,
+            4,
+            4,
+        );
+        let stac = make_stac_item(&cog.url(), bbox);
+        let mosaic = make_mosaicjson(&[cog.url()], bbox);
+        let cog_enc = percent_encode_param(&cog.url());
+        let stac_enc = percent_encode_param(&stac.url());
+        let mosaic_enc = percent_encode_param(&mosaic.url());
+
+        for (label, uri) in [
+            (
+                "cog",
+                format!("/cog/bbox/0,0,10,10.npy?url={cog_enc}&dst_crs=EPSG:3857&max_size=2"),
+            ),
+            (
+                "stac",
+                format!(
+                    "/stac/bbox/0,0,10,10.npy?url={stac_enc}&assets=data&dst_crs=EPSG:3857&max_size=2"
+                ),
+            ),
+            (
+                "mosaic",
+                format!(
+                    "/mosaicjson/bbox/0,0,10,10.npy?url={mosaic_enc}&dst_crs=EPSG:3857&max_size=2"
+                ),
+            ),
+        ] {
+            let (status, _, body) = send_req(&engine, Method::GET, &uri, &[], Bytes::new()).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{label} {tag} dst_crs+max_size failed: {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert_eq!(&body[..6], b"\x93NUMPY");
+            let hdr_len = u16::from_le_bytes([body[8], body[9]]) as usize;
+            let hdr = std::str::from_utf8(&body[10..10 + hdr_len]).expect("utf8 npy header");
+            assert!(
+                hdr.contains("(2, 2, 2)"),
+                "{label} {tag} expected max_size=2 shape (2, 2, 2), got {hdr}"
+            );
+            // COG & STAC preserve native dtype on NPY; MosaicJSON normalizes to f32/native.
+            if label != "mosaic" {
+                assert!(
+                    hdr.contains(npy_descr),
+                    "{label} {tag} expected dtype {npy_descr}, got {hdr}"
+                );
+            }
+            executed += 1;
+        }
+    }
+    assert_eq!(executed, 12, "all 4 dtypes x 3 raster routes must execute");
+}

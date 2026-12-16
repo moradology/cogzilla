@@ -117,7 +117,7 @@ fn uncompressed_ycbcr_1x1_advertises_honest_rgb_colorinterp_1698() {
 }
 
 #[test]
-fn scalar_nodata_and_point_result_preserve_64bit_integers_3304() {
+fn scalar_nodata_preserves_64bit_integers_3304() {
     use cogzilla_raster::ScalarValue;
 
     let big_i64 = (1_i64 << 53) + 1;
@@ -141,27 +141,6 @@ fn scalar_nodata_and_point_result_preserve_64bit_integers_3304() {
     assert_eq!(
         scalar_nodata_to_json(ScalarValue::F64(f64::NAN), true),
         serde_json::json!("nan")
-    );
-
-    let pt = crate::PointResult {
-        coordinates: [0.0, 0.0],
-        values: vec![Some(big_i64 as f64), Some(u64::MAX as f64), Some(3.25), None],
-        exact_values: vec![
-            Some(serde_json::Number::from(big_i64)),
-            Some(serde_json::Number::from(u64::MAX)),
-            None,
-            None,
-        ],
-        band_names: vec!["b1".into(), "b2".into(), "b3".into(), "b4".into()],
-    };
-    assert_eq!(
-        pt.scalar_values(),
-        vec![
-            Some(ScalarValue::I64(big_i64)),
-            Some(ScalarValue::U64(u64::MAX)),
-            Some(ScalarValue::F64(3.25)),
-            None,
-        ]
     );
 }
 

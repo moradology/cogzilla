@@ -29,7 +29,6 @@ use serde::{Deserialize, Serialize};
 use crate::ortho::OrthoOptions;
 
 pub use crate::shims::MAX_CONTOUR_LEVELS;
-pub use grid::{SizingSpec, TargetGrid};
 
 /// Band or derived-band selection for [`crate::DatasetReader::read`].
 #[derive(Debug, Clone, Default)]
@@ -1309,28 +1308,6 @@ impl PointResult {
     /// Prefer integer samples for the wire representation, retaining nulls and floats.
     pub fn json_values(&self) -> Vec<Option<serde_json::Number>> {
         point_numbers(&self.values, &self.exact_values)
-    }
-
-    /// Exact typed scalar readouts per band, preserving 64-bit signed/unsigned integers
-    /// above `2^53` without `f64` narrowing (#3304).
-    pub fn scalar_values(&self) -> Vec<Option<cogzilla_raster::ScalarValue>> {
-        self.values
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                v.map(|f| {
-                    if let Some(exact) = self.exact_values.get(i).and_then(Option::as_ref) {
-                        if let Some(iv) = exact.as_i64() {
-                            return cogzilla_raster::ScalarValue::I64(iv);
-                        }
-                        if let Some(uv) = exact.as_u64() {
-                            return cogzilla_raster::ScalarValue::U64(uv);
-                        }
-                    }
-                    cogzilla_raster::ScalarValue::F64(f)
-                })
-            })
-            .collect()
     }
 }
 
