@@ -106,40 +106,109 @@ async fn cross_route_source_family_matrix_3308() {
     let zarr_vals: [f32; 16] = std::array::from_fn(|i| 10.0 + i as f32);
     let zarr_url = write_geo_zarr_v3(&zarr_dir, &zarr_vals);
 
-    let cases: &[(SourceFamily, String)] = &[
-        (
-            SourceFamily::Cog,
-            format!("/cog/info?url={}", percent_encode_param(&cog.url())),
-        ),
+    let cog_enc = percent_encode_param(&cog.url());
+    let stac_enc = percent_encode_param(&stac.url());
+    let mosaic_enc = percent_encode_param(&mosaic.url());
+    let zarr_enc = percent_encode_param(&zarr_url);
+
+    let cases: &[(SourceFamily, &str, String)] = &[
+        // Info across all 4 source families
+        (SourceFamily::Cog, "info", format!("/cog/info?url={cog_enc}")),
         (
             SourceFamily::Stac,
-            format!(
-                "/stac/info?url={}&assets=data",
-                percent_encode_param(&stac.url())
-            ),
+            "info",
+            format!("/stac/info?url={stac_enc}&assets=data"),
         ),
         (
             SourceFamily::MosaicJson,
-            format!("/mosaicjson/info?url={}", percent_encode_param(&mosaic.url())),
+            "info",
+            format!("/mosaicjson/info?url={mosaic_enc}"),
         ),
         (
             SourceFamily::Zarr,
-            format!(
-                "/zarr/info?url={}&variable=band",
-                percent_encode_param(&zarr_url)
-            ),
+            "info",
+            format!("/zarr/info?url={zarr_enc}&variable=band"),
+        ),
+        // Bbox NPY (return_mask=true & return_mask=false) across all 4 source families
+        (
+            SourceFamily::Cog,
+            "bbox_mask",
+            format!("/cog/bbox/0,0,4,4/4x4.npy?url={cog_enc}&return_mask=true"),
+        ),
+        (
+            SourceFamily::Cog,
+            "bbox_nomask",
+            format!("/cog/bbox/0,0,4,4/4x4.npy?url={cog_enc}&return_mask=false"),
+        ),
+        (
+            SourceFamily::Stac,
+            "bbox_mask",
+            format!("/stac/bbox/0,0,4,4/4x4.npy?url={stac_enc}&assets=data&return_mask=true"),
+        ),
+        (
+            SourceFamily::Stac,
+            "bbox_nomask",
+            format!("/stac/bbox/0,0,4,4/4x4.npy?url={stac_enc}&assets=data&return_mask=false"),
+        ),
+        (
+            SourceFamily::MosaicJson,
+            "bbox_mask",
+            format!("/mosaicjson/bbox/0,0,4,4/4x4.npy?url={mosaic_enc}&return_mask=true"),
+        ),
+        (
+            SourceFamily::MosaicJson,
+            "bbox_nomask",
+            format!("/mosaicjson/bbox/0,0,4,4/4x4.npy?url={mosaic_enc}&return_mask=false"),
+        ),
+        (
+            SourceFamily::Zarr,
+            "bbox_mask",
+            format!("/zarr/bbox/0,0,4,4/4x4.npy?url={zarr_enc}&variable=band&return_mask=true"),
+        ),
+        (
+            SourceFamily::Zarr,
+            "bbox_nomask",
+            format!("/zarr/bbox/0,0,4,4/4x4.npy?url={zarr_enc}&variable=band&return_mask=false"),
+        ),
+        // Point readout across all 4 source families
+        (
+            SourceFamily::Cog,
+            "point",
+            format!("/cog/point/2,2?url={cog_enc}"),
+        ),
+        (
+            SourceFamily::Stac,
+            "point",
+            format!("/stac/point/2,2?url={stac_enc}&assets=data"),
+        ),
+        (
+            SourceFamily::MosaicJson,
+            "point",
+            format!("/mosaicjson/point/2,2?url={mosaic_enc}"),
+        ),
+        (
+            SourceFamily::Zarr,
+            "point",
+            format!("/zarr/point/2,2?url={zarr_enc}&variable=band"),
         ),
     ];
 
     let mut executed = [0usize; 4];
-    for (family, uri) in cases {
+    for (family, route, uri) in cases {
         let (status, _, body) = send_req(&engine, Method::GET, uri, &[], Bytes::new()).await;
         assert_eq!(
             status,
             StatusCode::OK,
-            "source {family:?} info failed ({uri}): {}",
+            "source {family:?} {route} failed ({uri}): {}",
             String::from_utf8_lossy(&body)
         );
+        if *route == "bbox_mask" || *route == "bbox_nomask" {
+            assert_eq!(
+                &body[..6],
+                b"\x93NUMPY",
+                "source {family:?} {route} must return valid NPY"
+            );
+        }
         let idx = match family {
             SourceFamily::Cog => 0,
             SourceFamily::Stac => 1,
@@ -149,10 +218,10 @@ async fn cross_route_source_family_matrix_3308() {
         executed[idx] += 1;
     }
 
-    // Non-vacuous execution gate: every source family must execute at least once.
+    // Non-vacuous execution gate: every source family must execute all 4 matrix routes.
     assert!(
-        executed.iter().all(|&n| n > 0),
-        "all 4 source families must execute in conformance matrix, got {executed:?}"
+        executed.iter().all(|&n| n == 4),
+        "all 4 source families must execute 4 routes in conformance matrix, got {executed:?}"
     );
 
     let _ = std::fs::remove_dir_all(&zarr_dir);
