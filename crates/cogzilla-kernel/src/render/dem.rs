@@ -113,17 +113,18 @@ impl DemStencil3x3 {
 }
 
 #[inline(always)]
-pub fn encode_terrain_pixel(algorithm: DemAlgorithm, elev_m: f32) -> [u8; 3] {
+pub fn encode_terrain_pixel(algorithm: DemAlgorithm, elev_m: impl Into<f64>) -> [u8; 3] {
+    let elev_m = elev_m.into();
     match algorithm {
         DemAlgorithm::Terrarium { .. } => encode_terrarium_rgb(elev_m),
         DemAlgorithm::TerrainRgb { .. } => encode_terrain_rgb(elev_m),
-        DemAlgorithm::TerrainRgbCustom { spec, .. } => spec.encode_pixel(elev_m.into()),
+        DemAlgorithm::TerrainRgbCustom { spec, .. } => spec.encode_pixel(elev_m),
         DemAlgorithm::Contours {
             increment,
             thickness,
             minz,
             maxz,
-        } => encode_contours_rgb(elev_m, increment, thickness, minz, maxz),
+        } => encode_contours_rgb(elev_m as f32, increment, thickness, minz, maxz),
         DemAlgorithm::Hillshade { .. }
         | DemAlgorithm::MultidirectionalHillshade { .. }
         | DemAlgorithm::ShadedRelief { .. }
@@ -164,12 +165,12 @@ pub fn encode_contours_rgb(
 }
 
 #[inline(always)]
-pub fn encode_terrarium_rgb(elev_m: f32) -> [u8; 3] {
+pub fn encode_terrarium_rgb(elev_m: impl Into<f64>) -> [u8; 3] {
     crate::TerrariumSpec::DEFAULT.encode_pixel(elev_m.into())
 }
 
 #[inline(always)]
-pub fn encode_terrain_rgb(elev_m: f32) -> [u8; 3] {
+pub fn encode_terrain_rgb(elev_m: impl Into<f64>) -> [u8; 3] {
     crate::TerrainRgbSpec::DEFAULT.encode_pixel(elev_m.into())
 }
 
@@ -385,7 +386,7 @@ pub fn render_terrain_tile<const N: usize>(
     let missing_planes = terrain_missing_planes(algorithm);
     let clean = super::clean_sampler(plan, resample)(src);
 
-    let encode_px = |v: f32| -> [u8; 3] { encode_terrain_pixel(algorithm, v) };
+    let precise = algorithm.is_terrain_rgb_encoding() && src.has_f64_samples();
     let (scale_x, scale_y) = coord_plan_scale(plan);
     let widen = resample != ResampleMode::Nearest && plan_widened_scale(plan, resample).is_some();
     let wide = widen.then(|| WidenedSampler::new(resample, scale_x, scale_y));
@@ -421,17 +422,33 @@ pub fn render_terrain_tile<const N: usize>(
     // Native fuses sampling and encoding. Wasm shares its sampling loops with the DEM halo.
     macro_rules! terrain_row {
         ($py:expr, |$px:ident, $elev:ident| $encode:block) => {{
-            #[cfg(not(target_arch = "wasm32"))]
-            for_each_pixel_in_row(plan, $py, |$px, u, v| {
-                let $elev = sample_px(u, v);
-                $encode
-            });
-            #[cfg(target_arch = "wasm32")]
-            {
-                let mut row = [0.0; N];
-                let len = sampler.sample_terrain_row(plan, $py, &mut row);
-                for ($px, &$elev) in row[..len].iter().enumerate() {
+            if precise {
+                // CoordPlan offsets are local, while the f64 sampler takes absolute pixels.
+                let origin = plan.origin();
+                for_each_pixel_in_row(plan, $py, |$px, u, v| {
+                    let $elev = super::sample_f64_scaled(
+                        src,
+                        f64::from(origin.col) + f64::from(u),
+                        f64::from(origin.row) + f64::from(v),
+                        scale_x.into(),
+                        scale_y.into(),
+                        resample,
+                    );
                     $encode
+                });
+            } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                for_each_pixel_in_row(plan, $py, |$px, u, v| {
+                    let $elev = sample_px(u, v);
+                    $encode
+                });
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let mut row = [0.0; N];
+                    let len = sampler.sample_terrain_row(plan, $py, &mut row);
+                    for ($px, &$elev) in row[..len].iter().enumerate() {
+                        $encode
+                    }
                 }
             }
         }};
@@ -492,7 +509,7 @@ pub fn render_terrain_tile<const N: usize>(
                                 frow,
                             );
                             for px in 0..N {
-                                let [r, g, b] = encode_px(frow[px]);
+                                let [r, g, b] = encode_terrain_pixel(algorithm, frow[px]);
                                 let off = px * 3;
                                 row_rgb[off] = r;
                                 row_rgb[off + 1] = g;
@@ -500,7 +517,7 @@ pub fn render_terrain_tile<const N: usize>(
                             }
                         } else {
                             terrain_row!(py, |px, elev| {
-                                let [r, g, b] = encode_px(elev);
+                                let [r, g, b] = encode_terrain_pixel(algorithm, elev);
                                 let off = px * 3;
                                 row_rgb[off] = r;
                                 row_rgb[off + 1] = g;
@@ -520,7 +537,7 @@ pub fn render_terrain_tile<const N: usize>(
             super::rgb::encode_packed_rgb_rows::<N, true>(format, |py, row_rgba| {
                 if clean {
                     terrain_row!(py, |px, elev| {
-                        let [r, g, b] = encode_px(elev);
+                        let [r, g, b] = encode_terrain_pixel(algorithm, elev);
                         let off = px * 4;
                         row_rgba[off] = r;
                         row_rgba[off + 1] = g;
@@ -2211,10 +2228,11 @@ pub fn eval_shaded_relief_plane_rgba(
 #[inline(always)]
 pub fn terrain_sample_rgba(
     alg: DemAlgorithm,
-    elevation: f32,
+    elevation: impl Into<f64>,
     alpha: u8,
     missing: [u8; 4],
 ) -> [u8; 4] {
+    let elevation = elevation.into();
     if alpha != 0 && elevation.is_finite() {
         let [r, g, b] = encode_terrain_pixel(alg, elevation);
         [r, g, b, alpha]
@@ -2228,10 +2246,11 @@ pub fn terrain_sample_rgba(
 #[inline(always)]
 pub fn terrain_sample_f32(
     alg: DemAlgorithm,
-    elevation: f32,
+    elevation: impl Into<f64>,
     alpha: u8,
     missing: [f32; 3],
 ) -> [f32; 3] {
+    let elevation = elevation.into();
     if alpha != 0 && elevation.is_finite() {
         encode_terrain_pixel(alg, elevation).map(f32::from)
     } else {
@@ -2246,7 +2265,7 @@ pub fn terrain_sample_f32(
 /// verbatim as `missing`.
 pub fn write_terrain_plane_rgba(
     dst: &mut [u8],
-    plane: &[f32],
+    plane: &[impl Copy + Into<f64>],
     alpha: Option<&[u8]>,
     alg: DemAlgorithm,
     missing: [u8; 4],
@@ -2278,7 +2297,7 @@ pub fn write_terrain_plane_rgba(
 
 /// Encode a scalar elevation plane into a packed `plane.len() * 4` Terrain-RGB / Terrarium RGBA
 /// byte buffer, applying [`terrain_missing_rgba`] for non-finite samples when configured.
-pub fn encode_terrain_plane_rgba(plane: &[f32], alg: DemAlgorithm) -> Vec<u8> {
+pub fn encode_terrain_plane_rgba(plane: &[impl Copy + Into<f64>], alg: DemAlgorithm) -> Vec<u8> {
     let mut rgba = vec![0u8; plane.len() * 4];
     write_terrain_plane_rgba(&mut rgba, plane, None, alg, terrain_missing_rgba(alg));
     rgba

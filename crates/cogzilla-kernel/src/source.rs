@@ -700,6 +700,14 @@ impl<'a> BandSource<'a> {
         self.sample_inbounds(col as u32, row as u32)
     }
 
+    /// True if any loaded block stores scalar double-precision samples.
+    pub fn has_f64_samples(&self) -> bool {
+        self.blocks()
+            .iter()
+            .flatten()
+            .any(|b| matches!(b.data, BandData::F64(_)))
+    }
+
     /// True if any loaded block in this source stores paired `(re, im)` complex samples.
     #[inline(always)]
     pub fn is_complex(&self) -> bool {

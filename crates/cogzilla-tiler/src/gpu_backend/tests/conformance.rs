@@ -588,6 +588,28 @@ fn live_gpu_conformance() {
 }
 
 #[test]
+fn float64_terrain_declines_before_gpu_upload() {
+    let mut band = make_f32_band(2, 1, &[372.85, -0.05]);
+    band.data = cogzilla_raster::BandData::F64(Box::new([372.85, -0.05]));
+    let blocks = [Some(&band)];
+    let src = BandSource::new(2, 1, 2, 1, 0, 0, 1, 1, &blocks);
+    for alg in [
+        DemAlgorithm::TerrainRgb {
+            nodata_height: None,
+        },
+        DemAlgorithm::Terrarium {
+            nodata_height: None,
+        },
+    ] {
+        let op = GpuOp::dem(alg, GpuColormapMode::Nearest);
+        assert_eq!(
+            GpuEligibility::sources(std::slice::from_ref(&src), op),
+            GpuEligibility::Fallback(GpuFallbackReason::PrecisionDomainExceeded)
+        );
+    }
+}
+
+#[test]
 fn semantic_boundaries() {
     use GpuEligibility::{Eligible, Fallback};
     use GpuFallbackReason::*;

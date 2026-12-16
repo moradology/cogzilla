@@ -1039,6 +1039,51 @@ async fn render_asset_slots_bbox_inner<S: CogBlockStore, A: AssetSlotSource>(
 
     let needed = collect_needed_bands(bands, slots.len() as u16)?;
 
+    // A direct terrain encoding reads only one asset. Keep the target grid but let the
+    // selected COG quantize its own samples before the mixed-grid f32 plane conversion.
+    if let RenderStyle::Terrain {
+        band_1based,
+        algorithm,
+        math: None,
+    } = bands
+        && algorithm.is_terrain_rgb_encoding()
+        && let Some(cog) = slots[usize::from(*band_1based - 1)].as_cog()
+        && cog.index.full_res().sample_type == cogzilla_raster::SampleType::Float64
+    {
+        let style = RenderStyle::Terrain {
+            band_1based: slot_band_at(asset_bands, *band_1based),
+            algorithm: *algorithm,
+            math: None,
+        };
+        let single = BboxRenderRequest {
+            bbox: eff_bbox,
+            dst_crs: eff_crs,
+            native_preview: native_preview && slots.len() == 1,
+            style: &style,
+            ..*req
+        };
+        let cogs = std::slice::from_ref(cog);
+        return if want_slab {
+            let (slab, _) = render_same_grid_bbox_to_slab_with_ortho_and_affine(
+                ctx,
+                cogs,
+                &single,
+                slot_affine,
+            )
+            .await?;
+            Ok(MixedGridOutput::F32Slab(slab))
+        } else {
+            let (bytes, _) = super::core::render_same_grid_bbox_with_ortho_and_affine(
+                ctx,
+                cogs,
+                &single,
+                slot_affine,
+            )
+            .await?;
+            Ok(MixedGridOutput::Bytes(bytes))
+        };
+    }
+
     if let RenderStyle::Pansharpen {
         bands_1based,
         band_count,

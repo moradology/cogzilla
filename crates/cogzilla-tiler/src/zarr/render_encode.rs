@@ -402,7 +402,7 @@ pub fn encode_zarr_raw_tif(
     }
 }
 
-fn encode_rgba_for_format(
+pub(super) fn encode_rgba_for_format(
     rgba: &[u8],
     out_w: u32,
     out_h: u32,
@@ -467,6 +467,16 @@ enum ZarrEvaluatedPlane<'a> {
     },
 }
 
+pub(super) fn apply_rgba_formula(mut rgba: Vec<u8>, spec: &ZarrRenderSpec) -> Vec<u8> {
+    if let Some(cf) = &spec.color_formula {
+        cf.apply_rgba(
+            rgba.as_chunks_mut::<4>().0,
+            cogzilla_kernel::color_formula::Transparent::Skip,
+        );
+    }
+    rgba
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_zarr_plane_with_halo<'a>(
     plane: &'a [f32],
@@ -513,15 +523,7 @@ fn eval_zarr_plane_with_halo<'a>(
         super::ops::eval_single_band_expr(base_plane.to_mut(), prog);
     }
 
-    let rgba_plane = |mut rgba: Vec<u8>| {
-        if let Some(ref cf) = spec.color_formula {
-            cf.apply_rgba(
-                rgba.as_chunks_mut::<4>().0,
-                cogzilla_kernel::color_formula::Transparent::Skip,
-            );
-        }
-        ZarrEvaluatedPlane::Rgba(rgba)
-    };
+    let rgba_plane = |rgba| ZarrEvaluatedPlane::Rgba(apply_rgba_formula(rgba, spec));
     let map_finite = |op: &dyn Fn(f32) -> f32| {
         let values = base_plane
             .iter()

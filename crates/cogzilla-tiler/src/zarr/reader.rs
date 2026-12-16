@@ -960,6 +960,29 @@ impl<S: ByteStore> ZarrReader<S> {
                 ),
             });
         }
+        if self.asset.dtype == cogzilla_raster::SampleType::Float64
+            && matches!(spec.alg, Some(ZarrAlg::TerrainRgb(alg)) if alg.is_terrain_rgb_encoding())
+            && spec.expr.is_none()
+        {
+            // Use the same precision-preserving sampler as PNG and NPY, then split the bytes.
+            let rgba = self
+                .render_rect(
+                    dst_crs,
+                    dst_bounds,
+                    dst_epsg,
+                    out_w,
+                    out_h,
+                    poly_mask,
+                    opts,
+                    &spec,
+                    OutputFormat::RawRgba,
+                    "application/octet-stream",
+                )
+                .await?;
+            let planes =
+                crate::encode::rgba_to_f32_chw(&rgba.bytes, out_w as usize * out_h as usize);
+            return Ok(super::render::f32_plane_to_le_bytes(&planes).into());
+        }
         let (plane, rem_spec, halo) = self
             .render_scalar_plane(dst_crs, dst_bounds, out_w, out_h, opts, spec, None)
             .await?;

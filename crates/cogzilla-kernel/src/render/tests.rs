@@ -347,6 +347,68 @@ fn fused_rgb_bilinear_matches_scalar_for_u8_u16_and_f32() {
 }
 
 #[test]
+fn terrain_encodings_quantize_before_narrowing() {
+    assert_eq!(encode_terrain_rgb(372.85_f64), [1, 149, 48]);
+    assert_eq!(encode_terrain_rgb(-0.05_f64), [1, 134, 160]);
+    // Float32 sources really are on the other side of each half-step.
+    assert_eq!(encode_terrain_rgb(372.85_f32), [1, 149, 49]);
+    assert_eq!(encode_terrain_rgb(-0.05_f32), [1, 134, 159]);
+    let custom = DemAlgorithm::TerrainRgbCustom {
+        spec: crate::TerrainRgbSpec::new(-1000.0, 0.1).unwrap(),
+        nodata_height: None,
+    };
+    assert_eq!(encode_terrain_pixel(custom, 372.85_f64), [0, 53, 160]);
+
+    // Just below the first Terrarium fraction above 1000 m.
+    let elevation = 1000.003905_f64;
+    assert_eq!(encode_terrarium_rgb(elevation), [131, 232, 0]);
+    assert_eq!(encode_terrarium_rgb(elevation as f32), [131, 232, 1]);
+}
+
+#[test]
+fn terrain_float64_tile_uses_absolute_coordinates_and_preserves_missing() {
+    let band = DecodedBand {
+        width: 3,
+        height: 3,
+        data: BandData::F64(Box::new([
+            0.,
+            0.,
+            0.,
+            0.,
+            372.85,
+            -0.05,
+            0.,
+            1000.003905,
+            f64::NAN,
+        ])),
+        stats: BlockStats {
+            no_nodata: false,
+            ..clean_stats(-1., 1001.)
+        },
+    };
+    let blocks = [Some(&band)];
+    let mut plan = sep_plan::<2>((0., 1.), (0., 1.), (1, 2), (1, 2));
+    let CoordPlan::Separable1D { origin, .. } = &mut plan else {
+        unreachable!()
+    };
+    *origin = cogzilla_proj::PlanOrigin { col: 1, row: 1 };
+    let src = single_src(&blocks).with_origin(*origin);
+    for mode in [ResampleMode::Nearest, ResampleMode::Bilinear] {
+        let rgb = DemAlgorithm::TerrainRgb {
+            nodata_height: None,
+        };
+        let pixels = render_terrain_tile(&plan, &src, rgb, mode, OutputFormat::RawRgba);
+        assert_eq!(&pixels[..8], &[1, 149, 48, 255, 1, 134, 160, 255]);
+        assert_eq!(&pixels[12..], &[0; 4]);
+        let terrarium = DemAlgorithm::Terrarium {
+            nodata_height: Some(0.),
+        };
+        let pixels = render_terrain_tile(&plan, &src, terrarium, mode, OutputFormat::RawRgba);
+        assert_eq!(&pixels[8..], &[131, 232, 0, 255, 128, 0, 0, 255]);
+    }
+}
+
+#[test]
 fn terrain_encodings_round_trip_accurately() {
     for &elev in &[-430.5f32, -10.25, 0.0, 123.45, 2450.7, 8848.86] {
         let [r, g, b] = encode_terrarium_rgb(elev);

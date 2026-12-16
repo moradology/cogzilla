@@ -839,6 +839,23 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
         ));
     }
 
+    // Direct elevation codes must be quantized before reducing the sampled plane to f32.
+    if let Some(ZarrAlg::TerrainRgb(alg)) = spec.alg
+        && alg.is_terrain_rgb_encoding()
+        && spec.expr.is_none()
+        && src.has_f64_samples()
+    {
+        let elevations = built.sample_plane_cpu_f64(&src, opts.resample);
+        let rgba = cogzilla_kernel::encode_terrain_plane_rgba(&elevations, alg);
+        let rgba = super::render_encode::apply_rgba_formula(rgba, spec);
+        return Ok((
+            super::render_encode::encode_rgba_for_format(
+                &rgba, out_w, out_h, dst_bounds, dst_epsg, opts, fmt,
+            ),
+            RenderPath::FusedCpu,
+        ));
+    }
+
     if !src.is_complex()
         && let Some(gpu_bytes) = try_render_zarr_gpu(&ZarrGpuRenderParams {
             gpu: ctx.gpu,

@@ -223,7 +223,7 @@ pub(super) fn render_cpu_f32_slab(
                 let (r_dst, rest) = slab.as_mut_slice().split_at_mut(npix);
                 let (g_dst, b_dst) = rest.split_at_mut(npix);
                 let miss = cogzilla_kernel::terrain_missing_planes(*algorithm);
-                sampler.for_each_nearest_or_sample(src, |i, elev| {
+                sampler.for_each_terrain_sample(src, *algorithm, |i, elev| {
                     let [r, g, b] =
                         cogzilla_kernel::terrain_sample_f32(*algorithm, elev, 255, miss);
                     r_dst[i] = r;
@@ -445,7 +445,7 @@ pub(super) fn render_cpu_rgba(
                 cogzilla_kernel::terrain_missing_rgba(*algorithm)
             };
             with_dem_src(sampler, *band_1based, math.as_ref(), |src| {
-                sampler.for_each_nearest_or_sample(src, |i, val| {
+                sampler.for_each_terrain_sample(src, *algorithm, |i, val| {
                     rgba[i * 4..i * 4 + 4].copy_from_slice(&cogzilla_kernel::terrain_sample_rgba(
                         *algorithm, val, 255, missing,
                     ));
