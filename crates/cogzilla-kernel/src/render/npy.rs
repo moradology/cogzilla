@@ -505,6 +505,86 @@ pub fn encode_npy_exact_u64(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn encode_npy_exact_int_masked<T: Copy>(
+    descr: &str,
+    values: &[T],
+    valid: &[bool],
+    height: usize,
+    width: usize,
+    absent: T,
+    mask: bool,
+    valid_mask: T,
+    invalid_mask: T,
+    to_le: fn(T) -> [u8; 8],
+) -> Bytes {
+    let pixels = height.saturating_mul(width);
+    let planes = 1 + usize::from(mask);
+    let hdr = encode_npy_header(descr, &[planes, height, width]);
+    let mut out = Vec::with_capacity(
+        hdr.len()
+            .saturating_add(planes.saturating_mul(pixels).saturating_mul(8)),
+    );
+    out.extend_from_slice(&hdr);
+    for (&v, &ok) in values.iter().zip(valid.iter()).take(pixels) {
+        out.extend_from_slice(&to_le(if ok { v } else { absent }));
+    }
+    if mask {
+        for &ok in valid.iter().take(pixels) {
+            out.extend_from_slice(&to_le(if ok { valid_mask } else { invalid_mask }));
+        }
+    }
+    Bytes::from(out)
+}
+
+/// Encode a single-band `i64` plane with a separate `valid` mask as `<i8` `.npy` without
+/// materializing an intermediate `Vec<Option<i64>>` (#3317).
+pub fn encode_npy_exact_i64_masked(
+    values: &[i64],
+    valid: &[bool],
+    height: usize,
+    width: usize,
+    absent: Option<i64>,
+    mask: bool,
+) -> Bytes {
+    encode_npy_exact_int_masked(
+        "<i8",
+        values,
+        valid,
+        height,
+        width,
+        absent.unwrap_or(0),
+        mask,
+        i64::MAX,
+        i64::MIN,
+        i64::to_le_bytes,
+    )
+}
+
+/// Encode a single-band `u64` plane with a separate `valid` mask as `<u8` `.npy` without
+/// materializing an intermediate `Vec<Option<u64>>` (#3317).
+pub fn encode_npy_exact_u64_masked(
+    values: &[u64],
+    valid: &[bool],
+    height: usize,
+    width: usize,
+    absent: Option<u64>,
+    mask: bool,
+) -> Bytes {
+    encode_npy_exact_int_masked(
+        "<u8",
+        values,
+        valid,
+        height,
+        width,
+        absent.unwrap_or(0),
+        mask,
+        u64::MAX,
+        u64::MIN,
+        u64::to_le_bytes,
+    )
+}
+
 /// Prepend a NumPy v1.0 `.npy` `<f4` header to raw CHW little-endian float32 bytes.
 pub fn wrap_raw_f32_as_npy(raw: Bytes, bands: usize, height: u32, width: u32) -> Bytes {
     wrap_raw_f32_as_npy_with_mask(raw, bands, height, width, false)

@@ -71,6 +71,61 @@ pub fn whole_numbers(source: SampleType, unscale: bool) -> Option<SampleType> {
     (!unscale && source.storable_range().is_some()).then_some(source)
 }
 
+/// Canonical ITU-R 601-2 RGB luminance in `f64` without overflowing large finite floats (#3316).
+#[cfg(all(feature = "mosaic", feature = "zonal"))]
+#[inline]
+pub(crate) fn rgb_luma_f64(r: f64, g: f64, b: f64) -> f64 {
+    (r * (299.0 / 1024.0) + g * (587.0 / 1024.0) + b * (114.0 / 1024.0)) / (1000.0 / 1024.0)
+}
+
+/// NumPy `astype(uint8)` modular wrap for `cast`/`ceil`/`floor` in `f64` (#3316).
+#[cfg(all(feature = "mosaic", feature = "zonal"))]
+#[inline]
+pub(crate) fn wrap_u8_f64(v: f64) -> f64 {
+    if v.is_nan() {
+        v
+    } else {
+        (v.trunc() as i64).rem_euclid(256) as f64
+    }
+}
+
+/// NumPy `astype(uint8)` modular wrap for `cast`/`ceil`/`floor` in `f32` (#3316).
+#[cfg(feature = "zarr")]
+#[inline]
+pub(crate) fn wrap_u8_f32(v: f32) -> f32 {
+    if v.is_nan() {
+        v
+    } else {
+        f32::from((v.trunc() as i64).rem_euclid(256) as u8)
+    }
+}
+
+/// Canonical bitonal threshold step in `f64` (`NaN` preserved, `v > threshold => 255.0`, else `0.0`; #3316).
+#[cfg(all(feature = "mosaic", feature = "zonal"))]
+#[inline]
+pub(crate) fn bitonal_f64(v: f64, threshold: f64) -> f64 {
+    if v.is_nan() {
+        v
+    } else if v > threshold {
+        255.0
+    } else {
+        0.0
+    }
+}
+
+/// Canonical bitonal threshold step in `f32` (`NaN` preserved, `v > threshold => 255.0`, else `0.0`; #3316).
+#[cfg(feature = "zarr")]
+#[inline]
+pub(crate) fn bitonal_f32(v: f32, threshold: f32) -> f32 {
+    if v.is_nan() {
+        v
+    } else if v > threshold {
+        255.0
+    } else {
+        0.0
+    }
+}
+
 /// `b{band}` as TiTiler's `cast` (to `dtype`, uint8 when none is named), `ceil` or
 /// `floor` leaves it: rounded (`cast` truncates toward zero), then wrapped into a type of up
 /// to 32 bits, and the type's range, which a picture of it spans.

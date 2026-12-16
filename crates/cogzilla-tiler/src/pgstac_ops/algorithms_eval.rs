@@ -50,20 +50,7 @@ impl BandAlgorithm {
         };
         let one = |plane: Vec<f64>, name: &str| Ok((vec![plane], vec![name.to_string()]));
         let rgb_names = |a: &str, b: &str, c: &str| vec![a.into(), b.into(), c.into()];
-        let byte = |v: f64| {
-            if v.is_nan() {
-                v
-            } else {
-                (v.trunc() as i64).rem_euclid(256) as f64
-            }
-        };
-        // Keep the integer ratios exact without overflowing large float samples.
-        let luma = |i: usize| {
-            (bands[0][i] * (299.0 / 1024.0)
-                + bands[1][i] * (587.0 / 1024.0)
-                + bands[2][i] * (114.0 / 1024.0))
-                / (1000.0 / 1024.0)
-        };
+        let luma = |i: usize| crate::algorithm_math::rgb_luma_f64(bands[0][i], bands[1][i], bands[2][i]);
 
         match self {
             Self::Min => one(
@@ -131,15 +118,7 @@ impl BandAlgorithm {
                 one(
                     source
                         .into_iter()
-                        .map(|v| {
-                            if v.is_nan() {
-                                v
-                            } else if v > threshold {
-                                255.0
-                            } else {
-                                0.0
-                            }
-                        })
+                        .map(|v| crate::algorithm_math::bitonal_f64(v, threshold))
                         .collect(),
                     "bitonal",
                 )
@@ -153,7 +132,11 @@ impl BandAlgorithm {
                 Ok((
                     bands
                         .into_iter()
-                        .map(|b| b.into_iter().map(|v| byte(round(v))).collect())
+                        .map(|b| {
+                            b.into_iter()
+                                .map(|v| crate::algorithm_math::wrap_u8_f64(round(v)))
+                                .collect()
+                        })
                         .collect(),
                     Vec::new(),
                 ))

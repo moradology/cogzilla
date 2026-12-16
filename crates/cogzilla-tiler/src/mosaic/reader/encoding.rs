@@ -269,56 +269,13 @@ fn encode_mosaic_planes_inner(
             });
         }
         ValidatedProduct::Numeric(fmt) => {
-            let bytes = match fmt {
-                OutputFormat::Npy => {
-                    let mut vals = Vec::with_capacity(raw_planes.len() * n);
-                    for p in &raw_planes {
-                        vals.extend_from_slice(p);
-                    }
-                    crate::encode::encode_raw_f32_or_npy(
-                        &vals,
-                        raw_planes.len(),
-                        w as u32,
-                        h as u32,
-                        true,
-                        plan.return_mask,
-                    )
-                }
-                OutputFormat::NpyF64 => {
-                    let mut vals = Vec::with_capacity(raw_planes.len() * n);
-                    for p in &raw_planes {
-                        vals.extend(p.iter().map(|&v| f64::from(v)));
-                    }
-                    cogzilla_kernel::encode_npy_typed_f64(
-                        &vals,
-                        raw_planes.len(),
-                        h,
-                        w,
-                        SampleType::Float64,
-                        None,
-                        plan.return_mask,
-                    )
-                }
-                OutputFormat::RawF32 => {
-                    let mut out = Vec::with_capacity(raw_planes.len() * n * 4);
-                    for p in &raw_planes {
-                        for &v in *p {
-                            out.extend_from_slice(&v.to_le_bytes());
-                        }
-                    }
-                    bytes::Bytes::from(out)
-                }
-                OutputFormat::RawF64 => {
-                    let mut out = Vec::with_capacity(raw_planes.len() * n * 8);
-                    for p in &raw_planes {
-                        for &v in *p {
-                            out.extend_from_slice(&f64::from(v).to_le_bytes());
-                        }
-                    }
-                    bytes::Bytes::from(out)
-                }
-                _ => unreachable!("ValidatedProduct::Numeric only wraps RawF32/RawF64/Npy/NpyF64"),
-            };
+            let bytes = crate::encode::encode_numeric_f32_planes(
+                &raw_planes,
+                w,
+                h,
+                fmt,
+                plan.return_mask,
+            );
             return Ok(EncodedOutput {
                 bytes,
                 content_type: raster_content_type(fmt),
