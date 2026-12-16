@@ -1,8 +1,5 @@
 //! Exact f64 array extraction over bounding boxes with optional orthorectification.
 
-#[cfg(feature = "zonal")]
-#[allow(unused_imports)]
-use cogzilla_zonal::PolygonMaskCrsExt;
 use std::sync::Arc;
 
 use crate::PolygonMask;
@@ -13,7 +10,7 @@ use cogzilla_kernel::{ResampleMode, footprint_cells, nearest_index_f64};
 use cogzilla_raster::{NodataFill, SampleType};
 use cogzilla_tiff::PlanarConfig;
 
-use crate::bbox::resolved_grid::fetch_blocks_for_mask_mode;
+use crate::bbox::resolved_grid::{TileWindow, fetch_blocks_for_mask_mode};
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
 use crate::error::TilerError;
@@ -91,14 +88,13 @@ async fn for_each_band_source<S: CogBlockStore>(
     mut on_band: impl FnMut(usize, &cogzilla_kernel::BandSource<'_>),
 ) -> Result<(), TilerError> {
     let ifd = &cog.index.ifds[ifd_idx];
-    let (tx0, tx1) = (c0 / ifd.tile_width, c1 / ifd.tile_width);
-    let (ty0, ty1) = (r0 / ifd.tile_height, r1 / ifd.tile_height);
-    let (gw, gh) = (tx1 - tx0 + 1, ty1 - ty0 + 1);
-    let tile_indices = |plane: u16| -> Vec<Option<u32>> {
-        (ty0..=ty1)
-            .flat_map(|ty| (tx0..=tx1).map(move |tx| Some(ifd.tile_index(tx, ty, plane) as u32)))
-            .collect()
+    let window = TileWindow::from_pixel_bounds(ifd, (c0, c1, r0, r1));
+    let planes = match ifd.planar_config {
+        PlanarConfig::Chunky => 1,
+        PlanarConfig::Planar => bands_1based.len().max(1),
     };
+    window.check_budget(planes, None, "")?;
+    let (tx0, ty0, gw, gh) = (window.tx0, window.ty0, window.grid_w(), window.grid_h());
     let mut run_band = |bi: usize,
                         b0: usize,
                         band_refs: &[Option<&cogzilla_codec::DecodedBand>]| {
@@ -122,9 +118,9 @@ async fn for_each_band_source<S: CogBlockStore>(
     };
     match ifd.planar_config {
         PlanarConfig::Chunky => {
+            let indices = window.plane_indices(ifd, 0, None);
             let tiles =
-                fetch_blocks_for_mask_mode(engine, cog, ifd_idx, &tile_indices(0), return_mask)
-                    .await?;
+                fetch_blocks_for_mask_mode(engine, cog, ifd_idx, &indices, return_mask).await?;
             for (bi, &b1) in bands_1based.iter().enumerate() {
                 let b0 = (b1 - 1) as usize;
                 let band_refs: Vec<_> = tiles
@@ -137,14 +133,9 @@ async fn for_each_band_source<S: CogBlockStore>(
         PlanarConfig::Planar => {
             for (bi, &b1) in bands_1based.iter().enumerate() {
                 let b0 = (b1 - 1) as usize;
-                let tiles = fetch_blocks_for_mask_mode(
-                    engine,
-                    cog,
-                    ifd_idx,
-                    &tile_indices(b0 as u16),
-                    return_mask,
-                )
-                .await?;
+                let indices = window.plane_indices(ifd, b0 as u16, None);
+                let tiles =
+                    fetch_blocks_for_mask_mode(engine, cog, ifd_idx, &indices, return_mask).await?;
                 let band_refs: Vec<_> = tiles
                     .iter()
                     .map(|t| t.as_ref().and_then(|dt| dt.bands.first()))
@@ -533,10 +524,7 @@ async fn sample_exact_into<S: CogBlockStore>(
         native_preview,
         width,
         height,
-        #[cfg(feature = "zonal")]
         poly_mask,
-        #[cfg(not(feature = "zonal"))]
-            poly_mask: _,
         bands_1based,
         resample,
         nodata_override,
@@ -604,145 +592,36 @@ async fn sample_exact_into<S: CogBlockStore>(
     let is_footprint_mode = resample.is_footprint();
     validate_bands(bands_1based, ifd.samples_per_pixel)?;
 
-    let mut us = vec![f64::NAN; w * h];
-    let mut vs = vec![f64::NAN; w * h];
-    let mut min_u = f64::INFINITY;
-    let mut max_u = f64::NEG_INFINITY;
-    let mut min_v = f64::INFINITY;
-    let mut max_v = f64::NEG_INFINITY;
-
-    if direct_grid {
-        // Reuse the same centers for block planning and sampling.
-        let center = |px, src, dst| {
-            if resample == ResampleMode::Nearest {
-                f64::from(cogzilla_raster::native_nearest_index(px, src, dst))
-            } else {
-                (px as f64 + 0.5) * (src as f64 / dst as f64) - 0.5
-            }
-        };
-        for (px, u) in us[..w].iter_mut().enumerate() {
-            *u = center(px, ifd.width, w);
-        }
-        min_u = us[0];
-        max_u = us[w - 1];
-        for py in 0..h {
-            if py != 0 {
-                us.copy_within(..w, py * w);
-            }
-            let v = center(py, ifd.height, h);
-            vs[py * w..(py + 1) * w].fill(v);
-        }
-        min_v = vs[0];
-        max_v = vs[w * h - 1];
-    } else {
-        #[cfg(feature = "zonal")]
-        if let Some(pm) = poly_mask {
-            pm.check_work_budget(w * h)?;
-        }
-        #[cfg(not(feature = "zonal"))]
-        let touched_mask: Option<Vec<bool>> = None;
-        #[cfg(feature = "zonal")]
-        let touched_mask: Option<Vec<bool>> =
-            poly_mask.map(|pm| pm.rasterize_all_touched_in_crs(w, h, bbox, dst_crs));
-        let full = cog.index.full_res();
-        let rpc_scale_x = (full.width as f64) / (ifd.width.max(1) as f64);
-        let rpc_scale_y = (full.height as f64) / (ifd.height.max(1) as f64);
-        let dem = crate::bbox::geom::prefetch_rpc_dem_for_bbox(
-            engine,
+    let crate::bbox::geom::BboxUvF64Grid {
+        us,
+        vs,
+        min_u,
+        max_u,
+        min_v,
+        max_v,
+    } = crate::bbox::geom::project_bbox_uv_f64(
+        engine,
+        cog,
+        ifd_idx,
+        crate::bbox::geom::ProjectBboxUvF64Params {
+            crs: &crs,
             dst_crs,
             bbox,
-            rpc_ctx.as_ref(),
-            ortho,
-            target_res.unwrap_or((1e-5, 1e-5)),
-        )
-        .await?;
-        let lon_domain = crs.lon_domain(&ifd.pixel_to_crs, ifd.width);
-        let uv_ctx = crate::geo::DstToIfdUvContext {
-            dst_crs,
-            src_crs: &crs,
-            lon_domain,
-            crs_to_pixel: &ifd.crs_to_pixel,
-            gcp_poly: ifd.gcp_poly.as_deref(),
+            dlx,
+            dly,
+            w,
+            h,
+            direct_grid,
+            scale_x_f64,
+            scale_y_f64,
+            resample,
+            poly_mask,
             rpc_ctx: rpc_ctx.as_ref(),
-            dem: dem.as_ref(),
-            rpc_scale_x,
-            rpc_scale_y,
-        };
-        let mut record = |idx: usize, u: f64, v: f64| {
-            if u.is_finite() && v.is_finite() {
-                us[idx] = u;
-                vs[idx] = v;
-                let overlaps = if is_footprint_mode {
-                    !footprint_cells(u, scale_x_f64, ifd.width as i32).is_empty()
-                        && !footprint_cells(v, scale_y_f64, ifd.height as i32).is_empty()
-                } else {
-                    u >= -1.0 && v >= -1.0 && u <= ifd.width as f64 && v <= ifd.height as f64
-                };
-                if overlaps {
-                    min_u = min_u.min(u);
-                    max_u = max_u.max(u);
-                    min_v = min_v.min(v);
-                    max_v = max_v.max(v);
-                }
-            }
-        };
-        // As in bbox::geom, same-CRS projected reads need only the affine.
-        // Geographic grids still need longitude wrapping.
-        if resample == ResampleMode::Nearest
-            && rpc_ctx.is_none()
-            && ifd.gcp_poly.is_none()
-            && crs == *dst_crs
-            && ifd.crs_to_pixel.is_axis_aligned()
-        {
-            // Subtracting a large affine origin can put an exact interior pixel
-            // edge a few ulps below the nearest-neighbor tie (e.g. 15.025°).
-            let edge = |value: f64, offset: f64, size: u32| {
-                let i = (value + 0.5).round();
-                if i > 0.
-                    && i < f64::from(size)
-                    && (value + 0.5 - i).abs() <= 2. * f64::EPSILON * offset.abs()
-                {
-                    i - 0.5
-                } else {
-                    value
-                }
-            };
-            let affine = &ifd.crs_to_pixel;
-            let columns: Vec<_> = (0..w)
-                .map(|px| {
-                    let x = bbox[0] + (px as f64 + 0.5) * dlx;
-                    let sx = if crs.is_geographic() {
-                        crate::geo::dst_to_src_crs(dst_crs, &crs, lon_domain, x, 0.).0
-                    } else {
-                        x
-                    };
-                    edge(affine.a * sx + affine.c - 0.5, affine.c, ifd.width)
-                })
-                .collect();
-            for py in 0..h {
-                let y = bbox[3] - (py as f64 + 0.5) * dly;
-                let v = edge(affine.e * y + affine.f - 0.5, affine.f, ifd.height);
-                for (px, &u) in columns.iter().enumerate() {
-                    let idx = py * w + px;
-                    if touched_mask.as_ref().is_none_or(|mask| mask[idx]) {
-                        record(idx, u, v);
-                    }
-                }
-            }
-        } else {
-            for py in 0..h {
-                let y = bbox[3] - (py as f64 + 0.5) * dly;
-                for px in 0..w {
-                    if touched_mask.as_ref().is_some_and(|mask| !mask[py * w + px]) {
-                        continue;
-                    }
-                    let x = bbox[0] + (px as f64 + 0.5) * dlx;
-                    let (u, v) = crate::geo::project_dst_to_ifd_uv(&uv_ctx, x, y);
-                    record(py * w + px, u, v);
-                }
-            }
-        }
-    }
+            ortho,
+            target_res,
+        },
+    )
+    .await?;
 
     let pixels = w * h;
     if !direct_grid && !allow_empty && (!min_u.is_finite() || !min_v.is_finite()) {
@@ -840,6 +719,11 @@ async fn sample_exact_into<S: CogBlockStore>(
                                     resample,
                                 )
                             };
+                            // `select_exact_f64_bands` only selects non-`Complex` passthrough
+                            // styles; explicit `RenderStyle::Complex` modes (including incoherent
+                            // power footprints for `Intensity`/`Db` and 2-band `Coherence`) use
+                            // the dedicated complex kernel. Raw passthrough of complex COGs
+                            // defaults to `Amplitude`.
                             cogzilla_kernel::project_complex_f64(
                                 re,
                                 im,

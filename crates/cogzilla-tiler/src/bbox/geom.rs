@@ -175,6 +175,237 @@ pub(crate) fn resolve_footprint_grid_params(
     }
 }
 
+/// Shared fractional direct-grid pixel center in full `f64` precision for non-`Nearest`
+/// resampling (`bbox/geom.rs` and `exact_f64.rs`, #3318).
+#[inline]
+pub(crate) fn direct_grid_fractional_center_f64(px: usize, src: u32, dst: usize) -> f64 {
+    (px as f64 + 0.5) * (src as f64 / dst as f64) - 0.5
+}
+
+/// Direct-grid coordinate in full `f64` precision for `exact_f64.rs`: returns the exact integer
+/// source index for `Nearest` (`native_nearest_index`) and the fractional center otherwise
+/// (#3318).
+#[inline]
+pub(crate) fn direct_grid_coord_f64(
+    px: usize,
+    src: u32,
+    dst: usize,
+    resample: ResampleMode,
+) -> f64 {
+    if resample == ResampleMode::Nearest {
+        f64::from(cogzilla_raster::native_nearest_index(px, src, dst))
+    } else {
+        direct_grid_fractional_center_f64(px, src, dst)
+    }
+}
+
+/// Full-precision `f64` projected `(u, v)` coordinate grid and overlap bounds for `exact_f64.rs`,
+/// sharing `direct_grid`, `PolygonMask`, `prefetch_rpc_dem_for_bbox`, separable axis-aligned
+/// nearest tie-biasing, and `DstToIfdUvContext` projection with `bbox/geom.rs` (#3318).
+pub(crate) struct BboxUvF64Grid {
+    pub(crate) us: Vec<f64>,
+    pub(crate) vs: Vec<f64>,
+    pub(crate) min_u: f64,
+    pub(crate) max_u: f64,
+    pub(crate) min_v: f64,
+    pub(crate) max_v: f64,
+}
+
+/// Input parameters for [`project_bbox_uv_f64`].
+pub(crate) struct ProjectBboxUvF64Params<'a> {
+    pub(crate) crs: &'a CrsModel,
+    pub(crate) dst_crs: &'a CrsModel,
+    pub(crate) bbox: [f64; 4],
+    pub(crate) dlx: f64,
+    pub(crate) dly: f64,
+    pub(crate) w: usize,
+    pub(crate) h: usize,
+    pub(crate) direct_grid: bool,
+    pub(crate) scale_x_f64: f64,
+    pub(crate) scale_y_f64: f64,
+    pub(crate) resample: ResampleMode,
+    #[cfg_attr(not(feature = "zonal"), allow(dead_code))]
+    pub(crate) poly_mask: Option<&'a PolygonMask>,
+    pub(crate) rpc_ctx: Option<&'a ResolvedCogRpc>,
+    pub(crate) ortho: &'a OrthoOptions,
+    pub(crate) target_res: Option<(f64, f64)>,
+}
+
+/// Project an output `(w, h)` bbox grid into full-precision `f64` IFD `(u, v)` coordinates
+/// without narrowing to `f32`, sharing `direct_grid`, `PolygonMask` rasterization, RPC DEM
+/// prefetch, separable nearest tie-biasing, and `DstToIfdUvContext` projection (#3318).
+pub(crate) async fn project_bbox_uv_f64<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cog: &OpenedCog,
+    ifd_idx: usize,
+    params: ProjectBboxUvF64Params<'_>,
+) -> Result<BboxUvF64Grid, TilerError> {
+    let ProjectBboxUvF64Params {
+        crs,
+        dst_crs,
+        bbox,
+        dlx,
+        dly,
+        w,
+        h,
+        direct_grid,
+        scale_x_f64,
+        scale_y_f64,
+        resample,
+        #[cfg(feature = "zonal")]
+        poly_mask,
+        #[cfg(not(feature = "zonal"))]
+            poly_mask: _,
+        rpc_ctx,
+        ortho,
+        target_res,
+    } = params;
+    let ifd = &cog.index.ifds[ifd_idx];
+    let is_footprint_mode = resample.is_footprint();
+
+    let mut us = vec![f64::NAN; w * h];
+    let mut vs = vec![f64::NAN; w * h];
+    let mut min_u = f64::INFINITY;
+    let mut max_u = f64::NEG_INFINITY;
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+
+    if direct_grid {
+        // Reuse the same centers for block planning and sampling.
+        for (px, u) in us[..w].iter_mut().enumerate() {
+            *u = direct_grid_coord_f64(px, ifd.width, w, resample);
+        }
+        min_u = us[0];
+        max_u = us[w - 1];
+        for py in 0..h {
+            if py != 0 {
+                us.copy_within(..w, py * w);
+            }
+            let v = direct_grid_coord_f64(py, ifd.height, h, resample);
+            vs[py * w..(py + 1) * w].fill(v);
+        }
+        min_v = vs[0];
+        max_v = vs[w * h - 1];
+    } else {
+        #[cfg(feature = "zonal")]
+        if let Some(pm) = poly_mask {
+            pm.check_work_budget(w * h)?;
+        }
+        #[cfg(not(feature = "zonal"))]
+        let touched_mask: Option<Vec<bool>> = None;
+        #[cfg(feature = "zonal")]
+        let touched_mask: Option<Vec<bool>> =
+            poly_mask.map(|pm| pm.rasterize_all_touched_in_crs(w, h, bbox, dst_crs));
+        let full = cog.index.full_res();
+        let rpc_scale_x = (full.width as f64) / (ifd.width.max(1) as f64);
+        let rpc_scale_y = (full.height as f64) / (ifd.height.max(1) as f64);
+        let dem = prefetch_rpc_dem_for_bbox(
+            engine,
+            dst_crs,
+            bbox,
+            rpc_ctx,
+            ortho,
+            target_res.unwrap_or((1e-5, 1e-5)),
+        )
+        .await?;
+        let lon_domain = crs.lon_domain(&ifd.pixel_to_crs, ifd.width);
+        let uv_ctx = crate::geo::DstToIfdUvContext {
+            dst_crs,
+            src_crs: crs,
+            lon_domain,
+            crs_to_pixel: &ifd.crs_to_pixel,
+            gcp_poly: ifd.gcp_poly.as_deref(),
+            rpc_ctx,
+            dem: dem.as_ref(),
+            rpc_scale_x,
+            rpc_scale_y,
+        };
+        let mut record = |idx: usize, u: f64, v: f64| {
+            if u.is_finite() && v.is_finite() {
+                us[idx] = u;
+                vs[idx] = v;
+                let overlaps = if is_footprint_mode {
+                    !cogzilla_kernel::footprint_cells(u, scale_x_f64, ifd.width as i32).is_empty()
+                        && !cogzilla_kernel::footprint_cells(v, scale_y_f64, ifd.height as i32)
+                            .is_empty()
+                } else {
+                    u >= -1.0 && v >= -1.0 && u <= ifd.width as f64 && v <= ifd.height as f64
+                };
+                if overlaps {
+                    min_u = min_u.min(u);
+                    max_u = max_u.max(u);
+                    min_v = min_v.min(v);
+                    max_v = max_v.max(v);
+                }
+            }
+        };
+        // Same-CRS projected reads need only the affine; geographic grids still wrap longitude.
+        if resample == ResampleMode::Nearest
+            && rpc_ctx.is_none()
+            && ifd.gcp_poly.is_none()
+            && *crs == *dst_crs
+            && ifd.crs_to_pixel.is_axis_aligned()
+        {
+            // Subtracting a large affine origin can put an exact interior pixel edge a few ulps
+            // below the nearest-neighbor tie (e.g. 15.025°).
+            let edge = |value: f64, offset: f64, size: u32| {
+                let i = (value + 0.5).round();
+                if i > 0.
+                    && i < f64::from(size)
+                    && (value + 0.5 - i).abs() <= 2. * f64::EPSILON * offset.abs()
+                {
+                    i - 0.5
+                } else {
+                    value
+                }
+            };
+            let affine = &ifd.crs_to_pixel;
+            let columns: Vec<_> = (0..w)
+                .map(|px| {
+                    let x = bbox[0] + (px as f64 + 0.5) * dlx;
+                    let sx = if crs.is_geographic() {
+                        dst_to_src_crs(dst_crs, crs, lon_domain, x, 0.).0
+                    } else {
+                        x
+                    };
+                    edge(affine.a * sx + affine.c - 0.5, affine.c, ifd.width)
+                })
+                .collect();
+            for py in 0..h {
+                let y = bbox[3] - (py as f64 + 0.5) * dly;
+                let v = edge(affine.e * y + affine.f - 0.5, affine.f, ifd.height);
+                for (px, &u) in columns.iter().enumerate() {
+                    let idx = py * w + px;
+                    if touched_mask.as_ref().is_none_or(|mask| mask[idx]) {
+                        record(idx, u, v);
+                    }
+                }
+            }
+        } else {
+            for py in 0..h {
+                let y = bbox[3] - (py as f64 + 0.5) * dly;
+                for px in 0..w {
+                    if touched_mask.as_ref().is_some_and(|mask| !mask[py * w + px]) {
+                        continue;
+                    }
+                    let x = bbox[0] + (px as f64 + 0.5) * dlx;
+                    let (u, v) = project_dst_to_ifd_uv(&uv_ctx, x, y);
+                    record(py * w + px, u, v);
+                }
+            }
+        }
+    }
+
+    Ok(BboxUvF64Grid {
+        us,
+        vs,
+        min_u,
+        max_u,
+        min_v,
+        max_v,
+    })
+}
+
 pub(super) struct BboxGridGeom {
     pub(super) direct_grid: bool,
     pub(super) coord_map: BboxCoordMap,
@@ -620,7 +851,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
             if resample == ResampleMode::Nearest {
                 cogzilla_kernel::render::native_center_f32(px, src, dst)
             } else {
-                ((px as f64 + 0.5) * (src as f64 / dst as f64) - 0.5) as f32
+                direct_grid_fractional_center_f64(px, src, dst) as f32
             }
         };
         let u_cols: Vec<f32> = (0..w).map(|px| center(px, ifd.width, w)).collect();

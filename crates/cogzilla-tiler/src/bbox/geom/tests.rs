@@ -768,3 +768,32 @@ fn antimeridian_hole_ignores_small_gaps_and_contiguous_reads() {
         None
     );
 }
+
+#[test]
+fn tile_window_clamps_partial_holes_and_enforces_block_budget() {
+    use crate::bbox::resolved_grid::TileWindow;
+    let w = TileWindow::new(5, 0, 14, 1); // 10 x 2 = 20 blocks
+    assert_eq!(w.grid_len(), 20);
+    assert_eq!(w.fetched_len(None), 20);
+    // Hole [0..=7] overlaps only [5..=7] (3 cols) inside [5..=14] -> 7 * 2 = 14 active blocks.
+    assert_eq!(w.fetched_len(Some((0, 7))), 14);
+    // Hole completely outside window -> all 20 blocks active.
+    assert_eq!(w.fetched_len(Some((20, 30))), 20);
+    assert!(w.check_budget(1, None, "").is_ok());
+
+    let huge = TileWindow::new(0, 0, 99, 99); // 10,000 blocks > MAX_BLOCKS_PER_REQUEST
+    assert!(huge.check_budget(1, None, "").is_err());
+    // Multi-plane planar budget multiplies by plane count before allocating.
+    let planar = TileWindow::new(0, 0, 15, 15); // 256 blocks
+    assert!(planar.check_budget(1, None, "").is_ok());
+    assert!(planar.check_budget(3, None, "").is_err());
+}
+
+#[test]
+fn direct_grid_coord_f64_preserves_full_f64_precision() {
+    // 0.5 * (10 / 3) - 0.5 = 7/6 is not exactly representable in f32; must keep full f64.
+    let c = super::direct_grid_fractional_center_f64(0, 10, 3);
+    let expected = 0.5_f64 * (10.0_f64 / 3.0_f64) - 0.5_f64;
+    assert_eq!(c, expected);
+    assert_ne!(c, (c as f32) as f64);
+}
