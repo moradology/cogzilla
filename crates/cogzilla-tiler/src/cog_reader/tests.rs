@@ -798,6 +798,34 @@ async fn cog_reader_point_in_bounds_out_of_bounds_and_nodata() {
 }
 
 #[tokio::test]
+async fn read_band_meta_tracks_effective_nodata_without_mutating_source() {
+    let store = MemoryByteStore::new();
+    store.insert(
+        "mem://bands.tif",
+        make_2band_wgs84_cog_bytes(2, 1, Some("-9999")),
+    );
+    let ctx = Arc::new(TilerContext::new(store, 1 << 20));
+    let reader = CogReader::open(ctx, "mem://bands.tif").await.unwrap();
+    let grid = GeoBox::from_bbox([0., 0., 2., 1.], CrsModel::WGS84, 2, 1).unwrap();
+    for nodata_override in [Some(1.), Some(16_777_217.), None] {
+        let opts = ReadOpts {
+            nodata_override,
+            resample: ResampleMode::Nearest,
+            ..Default::default()
+        };
+        let buf = reader.read(&grid, &opts).await.unwrap();
+        assert_eq!(buf.band_meta().len(), 2);
+        for meta in buf.band_meta() {
+            assert_eq!(meta.nodata, nodata_override.or(Some(-9999.)));
+        }
+        let first = buf.band_f32_slice(0).unwrap();
+        assert_eq!(first[0].is_nan(), nodata_override.is_none());
+        assert_eq!(first[1].is_nan(), nodata_override == Some(1.));
+    }
+    assert_eq!(reader.info().nodata, Some(-9999.));
+}
+
+#[tokio::test]
 async fn cog_reader_scale_offset_unscale_and_nodata_override() {
     let store = MemoryByteStore::new();
     store.insert(

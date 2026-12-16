@@ -1326,6 +1326,175 @@ async fn directory_resume_rebuilds_missing_secondary_modality() {
 }
 
 #[tokio::test]
+async fn chip_geotiff_recipe_nodata_replaces_source_tag() {
+    check_chip_masks(SampleType::Int16, Some(9.), Some(7.), &[[9., 7.]]).await;
+}
+
+#[tokio::test]
+async fn chip_geotiff_partial_band_validity_with_recipe_nodata() {
+    // The first two pixels have opposite masks. The last is invalid in both bands.
+    check_chip_masks(
+        SampleType::Int16,
+        None,
+        Some(7.),
+        &[[7., 1., 7.], [2., 7., 7.]],
+    )
+    .await;
+    // Partial validity also needs a nodata tag when the dataset mask is all valid.
+    check_chip_masks(SampleType::Int16, None, Some(7.), &[[7., 1.], [2., 7.]]).await;
+}
+
+#[tokio::test]
+async fn chip_geotiff_distinct_asset_nodata() {
+    let patch = chip_mask_patch(3);
+    let grid = patch.to_geobox().unwrap();
+    let store = cogzilla_tiler::MemoryByteStore::new();
+    let ctx = Arc::new(TilerContext::new(store.clone(), 1 << 20));
+    // Each asset's nodata is valid in the other asset.
+    for (name, nd) in [("a", 7.), ("b", 9.)] {
+        let source = cogzilla_tiff::fixture::GeoTiffBuilder::new(3, 1)
+            .nodata(Some(nd))
+            .build_typed_f64(SampleType::Int16, 1, &[7., 9., nd]);
+        store.insert(format!("mem://{name}.tif"), source);
+    }
+    let item = json!({
+        "type": "Feature", "stac_version": "1.0.0", "id": "pair",
+        "bbox": patch.bbox, "properties": {"datetime": "2025-05-10T00:00:00Z"},
+        "assets": {"a": {"href": "mem://a.tif"}, "b": {"href": "mem://b.tif"}}
+    });
+    store.insert("mem://item.json", item.to_string().into_bytes());
+    let mut recipe = single_cog_recipe("mem://item.json");
+    let spec = &mut recipe.modalities[0];
+    spec.kind = ModalityKind::Stac;
+    spec.assets = vec!["a".into(), "b".into()];
+    for unscale in [false, true] {
+        spec.unscale = unscale;
+        let m = fetch_modality(ctx.clone(), Arc::default(), None, spec, &grid, &[], None)
+            .await
+            .unwrap();
+        assert_eq!(m.nodata, None);
+        assert_eq!(m.valid_mask, [1, 1, 0]);
+        let buf = reopen_chip(&patch, &m).await;
+        let a = buf.band_f32_slice(0).unwrap();
+        let b = buf.band_f32_slice(1).unwrap();
+        assert!(a[0].is_nan() && a[1] == 9. && a[2].is_nan());
+        assert!(b[0] == 7. && b[1].is_nan() && b[2].is_nan());
+    }
+}
+
+#[tokio::test]
+async fn chip_geotiff_wide_integer_nodata_collisions() {
+    let nd = 16_777_216.;
+    for kind in [
+        SampleType::Int32,
+        SampleType::Uint32,
+        SampleType::Int64,
+        SampleType::Uint64,
+    ] {
+        check_chip_masks(kind, Some(nd), None, &[[nd + 1., nd]]).await;
+        check_chip_masks(kind, Some(nd + 1.), None, &[[nd, nd + 1.]]).await;
+    }
+    check_chip_masks(SampleType::Int32, Some(nd), None, &[[nd + 1., 1.]]).await;
+    // GDAL's Float32 nodata comparison also masks the next representable float.
+    check_chip_masks(SampleType::Int32, Some(nd), None, &[[nd + 2., nd]]).await;
+    check_chip_masks(
+        SampleType::Int32,
+        None,
+        Some(nd),
+        &[[nd, nd + 1., nd], [nd + 1., nd, nd]],
+    )
+    .await;
+}
+
+fn chip_mask_patch(width: u32) -> ManifestPatch {
+    ManifestPatch {
+        width,
+        height: 1,
+        epsg: 4326,
+        affine: [1., 0., 0., 0., -1., 1.],
+        bbox: [0., 0., f64::from(width), 1.],
+        ..dummy_patch("p")
+    }
+}
+
+async fn reopen_chip(patch: &ManifestPatch, m: &EvaluatedModality) -> RasterBuffer {
+    let store = cogzilla_tiler::MemoryByteStore::new();
+    store.insert(
+        "mem://chip.tif",
+        encode_modality_geotiff(patch, m).unwrap().to_vec(),
+    );
+    let ctx = Arc::new(TilerContext::new(store, 1 << 20));
+    let reader = CogReader::open(ctx, "mem://chip.tif").await.unwrap();
+    // These multiband fixtures have partial validity. A shared mask IFD
+    // would override their per-band nodata in GDAL.
+    if m.channels > 1 {
+        assert!(reader.cog.index.nodata.is_some());
+        assert!(reader.cog.index.full_res().mask_ifd.is_none());
+    }
+    let opts = ReadOpts {
+        resample: cogzilla_tiler::ResampleMode::Nearest,
+        ..Default::default()
+    };
+    reader
+        .read(&patch.to_geobox().unwrap(), &opts)
+        .await
+        .unwrap()
+}
+
+async fn check_chip_masks<const W: usize>(
+    kind: SampleType,
+    source_nodata: Option<f64>,
+    recipe_nodata: Option<f64>,
+    bands: &[[f64; W]],
+) {
+    let patch = chip_mask_patch(W as u32);
+    let grid = patch.to_geobox().unwrap();
+    let source = cogzilla_tiff::fixture::GeoTiffBuilder::new(patch.width, 1)
+        .nodata(source_nodata)
+        .build_typed_f64(kind, bands.len(), bands.as_flattened());
+    let store = cogzilla_tiler::MemoryByteStore::new();
+    store.insert("mem://source.tif", source);
+    let ctx = Arc::new(TilerContext::new(store, 1 << 20));
+    let mut recipe = single_cog_recipe("mem://source.tif");
+    let spec = &mut recipe.modalities[0];
+    spec.nodata = recipe_nodata;
+    let nd = recipe_nodata.or(source_nodata).unwrap();
+    let valid: [u8; W] = std::array::from_fn(|i| u8::from(bands.iter().any(|b| b[i] != nd)));
+    for unscale in [false, true] {
+        spec.unscale = unscale;
+        let m = fetch_modality(ctx.clone(), Arc::default(), None, spec, &grid, &[], None)
+            .await
+            .unwrap();
+        assert_eq!(m.valid_mask, valid, "{kind:?} unscale={unscale}");
+        assert_eq!(m.nodata, (!unscale).then_some(nd));
+        let buf = reopen_chip(&patch, &m).await;
+        // Only the packed Int16 fixtures have a safe numeric sentinel.
+        let numeric_tag = buf.band_meta()[0].nodata.filter(|v| v.is_finite());
+        assert_eq!(
+            numeric_tag,
+            (kind == SampleType::Int16 && !unscale).then_some(nd)
+        );
+        for (i, &expected) in valid.iter().enumerate() {
+            let actual = buf.mask().as_alpha_slice().is_none_or(|a| a[i] != 0);
+            assert_eq!(
+                u8::from(actual),
+                expected,
+                "{kind:?} unscale={unscale} pixel {i}"
+            );
+        }
+        for (c, band) in bands.iter().enumerate() {
+            for (&actual, &raw) in buf.band_f32_slice(c).unwrap().iter().zip(band) {
+                if raw == nd {
+                    assert!(actual.is_nan());
+                } else {
+                    assert_eq!(actual, raw as f32, "{kind:?} unscale={unscale} band {c}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn unscaled_chip_preserves_valid_zero_and_masks_packed_nodata() {
     use cogzilla_tiff::fixture::GeoTiffBuilder;
 
