@@ -637,7 +637,6 @@ mod async_tests {
         assert!(stats.bands.contains_key("ramp"));
     }
 
-    #[cfg(feature = "zonal")]
     #[tokio::test]
     async fn adjacent_native_grid_in_both_orders() {
         let store = MemoryByteStore::new();
@@ -679,6 +678,7 @@ mod async_tests {
         }
     }
 
+    #[cfg(feature = "zonal")]
     #[tokio::test]
     async fn stac_reader_multi_cog_union_bounds_expr_and_wide_f64_geotiff() {
         let b_left = [0.0, 0.0, 2.0, 2.0];
