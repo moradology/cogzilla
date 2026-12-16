@@ -376,6 +376,24 @@ impl DemAlgorithm {
         self.output_channels() == 3
     }
 
+    /// True when a scalar DEM algorithm emits quantized `uint8` values (`[0..=255]`) rather than
+    /// continuous `float32` values (#3316).
+    #[inline(always)]
+    pub const fn is_uint8_scalar_output(self) -> bool {
+        matches!(
+            self,
+            Self::Hillshade { .. } | Self::MultidirectionalHillshade { .. }
+        )
+    }
+
+    /// True when the algorithm's canonical output dtype is `uint8` (either quantized 1-band
+    /// hillshade or 3-channel colorized RGB/RGBA), keeping it off the `float32` scientific JXL
+    /// and `float32` GeoTIFF paths (#3316).
+    #[inline(always)]
+    pub const fn is_uint8_output(self) -> bool {
+        self.is_uint8_scalar_output() || self.is_colorized_rgba()
+    }
+
     /// Optional GPU sub-mode written into `TerrainParams.alg_submode`.
     #[inline(always)]
     pub const fn gpu_submode(self) -> u32 {

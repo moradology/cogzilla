@@ -74,6 +74,29 @@ pub enum ZarrAlg {
 }
 
 impl ZarrAlg {
+    /// Authoritative output dtype declared by this Zarr algorithm, shared by `.npy` and `.tif` (#3316).
+    pub fn output_dtype(&self) -> Option<SampleType> {
+        match self {
+            Self::Ceil | Self::Floor | Self::Cast | Self::Bitonal { .. } => Some(SampleType::Uint8),
+            Self::DemStencil { alg, .. } if alg.is_uint8_scalar_output() => Some(SampleType::Uint8),
+            Self::Identity { out_dtype } => *out_dtype,
+            _ => None,
+        }
+    }
+
+    /// True when this algorithm emits visual/quantized `uint8` or vector output rather than
+    /// continuous floating-point data (keeping it off the scientific JXL path; #3316).
+    pub fn is_non_scientific_jxl(&self) -> bool {
+        match self {
+            Self::ShadedRelief { .. }
+            | Self::TerrainRgb(_)
+            | Self::Bitonal { .. }
+            | Self::Vector(_) => true,
+            Self::DemStencil { alg, .. } => alg.is_uint8_output(),
+            _ => false,
+        }
+    }
+
     /// Resolve a Zarr single-band algorithm by canonical name or alias using
     /// [`crate::algorithms::resolve_dem_spec`].
     pub fn from_name(

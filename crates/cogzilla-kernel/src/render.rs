@@ -66,9 +66,9 @@ pub use self::complex::{
 
 pub use self::dem::{
     CurvatureKind, DemAlgorithm, DemPlaneGrid, DemStencil3x3, OpennessKind, ShadedReliefStyle,
-    dem_gradient, empty_terrain_tile_bytes, encode_contours_rgb, encode_terrain_pixel,
-    encode_terrain_plane_rgba, encode_terrain_rgb, encode_terrarium_rgb, eval_dem_scalar_plane,
-    eval_dem_stencil, eval_shaded_relief_pixel, eval_shaded_relief_plane,
+    dem_gradient, empty_terrain_tile_bytes, encode_contours_rgb, encode_contours_rgb_f64,
+    encode_terrain_pixel, encode_terrain_plane_rgba, encode_terrain_rgb, encode_terrarium_rgb,
+    eval_dem_scalar_plane, eval_dem_stencil, eval_shaded_relief_pixel, eval_shaded_relief_plane,
     eval_shaded_relief_plane_rgba, eval_tpi_windowed, oklab_modulate_rgb, render_dem_algorithm,
     render_terrain_tile, safe_rescale_denom, terrain_missing_planes, terrain_missing_rgba,
     terrain_sample_f32, terrain_sample_rgba, write_terrain_plane_rgba,

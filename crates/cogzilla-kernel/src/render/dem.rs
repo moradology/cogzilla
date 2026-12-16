@@ -140,6 +140,29 @@ pub fn encode_terrain_pixel(algorithm: DemAlgorithm, elev_m: impl Into<f64>) -> 
     }
 }
 
+/// Canonical `f64` contour-line + terrain-ramp RGB encoder shared across COG/Zarr (`f32`)
+/// and pgSTAC (`f64`) pipelines (#3316).
+#[inline(always)]
+pub fn encode_contours_rgb_f64(
+    data: f64,
+    increment: f64,
+    thickness: f64,
+    minz: f64,
+    maxz: f64,
+) -> [u8; 3] {
+    if increment > 0.0 && thickness > 0.0 && data.rem_euclid(increment) < thickness {
+        return [0, 0, 0];
+    }
+    let denom = if (maxz - minz).abs() < 1e-12 {
+        1.0
+    } else {
+        maxz - minz
+    };
+    let idx = (((data - minz) / denom) * 254.0 + 1.0).clamp(1.0, 255.0) as u8;
+    let lut = crate::colormap::ColormapName::Terrain.lut();
+    lut.rgb()[idx as usize]
+}
+
 #[inline(always)]
 pub fn encode_contours_rgb(
     elev_m: f32,
@@ -148,20 +171,13 @@ pub fn encode_contours_rgb(
     minz: f32,
     maxz: f32,
 ) -> [u8; 3] {
-    let data = elev_m as f64;
-    if increment > 0.0 && thickness > 0 && data.rem_euclid(increment as f64) < thickness as f64 {
-        return [0, 0, 0];
-    }
-    let lo = minz as f64;
-    let hi = maxz as f64;
-    let denom = if (hi - lo).abs() < 1e-12 {
-        1.0
-    } else {
-        hi - lo
-    };
-    let idx = (((data - lo) / denom) * 254.0 + 1.0).clamp(1.0, 255.0) as u8;
-    let lut = crate::colormap::ColormapName::Terrain.lut();
-    lut.rgb()[idx as usize]
+    encode_contours_rgb_f64(
+        f64::from(elev_m),
+        f64::from(increment),
+        f64::from(thickness),
+        f64::from(minz),
+        f64::from(maxz),
+    )
 }
 
 #[inline(always)]
