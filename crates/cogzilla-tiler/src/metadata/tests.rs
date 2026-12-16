@@ -112,7 +112,7 @@ fn uncompressed_ycbcr_1x1_advertises_honest_rgb_colorinterp_1698() {
     ifd.layout.photometric = 6;
     ifd.layout.samples_per_pixel = 3;
     cog_idx.ifds = std::sync::Arc::from([ifd]);
-    let colorinterp = infer_colorinterp(cog_idx.full_res(), false);
+    let colorinterp = infer_colorinterp(cog_idx.full_res(), false, &[]);
     assert_eq!(colorinterp, vec!["red", "green", "blue"]);
 }
 

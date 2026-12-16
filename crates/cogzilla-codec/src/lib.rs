@@ -3249,7 +3249,7 @@ fn apply_rgba_alpha_if_present(
     if ifd.planar_config != PlanarConfig::Chunky {
         return;
     }
-    let Some(alpha_idx) = alpha_channel_index(bands.len(), &ifd.extra_samples) else {
+    let Some((alpha_idx, alpha_kind)) = alpha_channel(bands.len(), &ifd.extra_samples) else {
         return;
     };
     // Clear any GDAL_NODATA metadata accidentally attached to a U8/U16 alpha band so e.g.
@@ -3368,16 +3368,137 @@ fn apply_rgba_alpha_if_present(
         }
     }
 
-    if !apply_alpha_mask || alpha_is_all_opaque(&bands[alpha_idx]) {
+    if !apply_alpha_mask {
+        return;
+    }
+    let needs_unpremul = alpha_kind == AlphaKind::Associated;
+    if !needs_unpremul && alpha_is_all_opaque(&bands[alpha_idx]) {
         return;
     }
     let (before, rest) = bands.split_at_mut(alpha_idx);
     let Some((alpha_band, after)) = rest.split_first_mut() else {
         return;
     };
-    for b in before.iter_mut().chain(after.iter_mut()) {
-        apply_alpha_data_to_band(b, &alpha_band.data);
+    if needs_unpremul {
+        for b in before.iter_mut().chain(after.iter_mut()) {
+            unpremultiply_associated_alpha_band(b, &alpha_band.data, ifd.sample_type);
+        }
     }
+    if !alpha_is_all_opaque(alpha_band) {
+        for b in before.iter_mut().chain(after.iter_mut()) {
+            apply_alpha_data_to_band(b, &alpha_band.data);
+        }
+    }
+}
+
+/// Convert premultiplied (`ExtraSamples=1`) color samples to straight RGB/gray (#3100).
+/// Leaves fully opaque (`alpha == alpha_max`) and fully transparent (`alpha == 0`) pixels untouched.
+fn unpremultiply_associated_alpha_band(
+    band: &mut DecodedBand,
+    alpha: &BandData,
+    sample_type: SampleType,
+) {
+    let alpha_max = match sample_type {
+        SampleType::Uint8 => 255.0_f64,
+        SampleType::Uint12 => 4095.0_f64,
+        SampleType::Uint16 => 65535.0_f64,
+        SampleType::Float16 | SampleType::Float32 | SampleType::Float64 => 1.0_f64,
+        _ => return,
+    };
+    let n = band.data.len().min(alpha.len());
+    let has_partial = (0..n).any(|i| {
+        let a = alpha.get_f64(i);
+        a.is_finite() && a > 0.0 && a < alpha_max
+    });
+    if !has_partial {
+        return;
+    }
+    let mut any_valid = false;
+    let mut any_nodata = false;
+    let mut min = f32::INFINITY;
+    let mut max = f32::NEG_INFINITY;
+    let mut observe = |v: f32| {
+        if v.is_finite() {
+            any_valid = true;
+            min = min.min(v);
+            max = max.max(v);
+        } else {
+            any_nodata = true;
+        }
+    };
+    match &mut band.data {
+        BandData::U8 { data, nodata } => {
+            let nd = *nodata;
+            for (i, px) in data.iter_mut().enumerate() {
+                if nd == Some(*px) {
+                    observe(f32::NAN);
+                    continue;
+                }
+                if i < n {
+                    let a = alpha.get_f64(i);
+                    if a.is_finite() && a > 0.0 && a < alpha_max {
+                        *px = ((f64::from(*px) * alpha_max / a)
+                            .round()
+                            .clamp(0.0, alpha_max)) as u8;
+                    }
+                }
+                observe(f32::from(*px));
+            }
+        }
+        BandData::U16 { data, nodata } => {
+            let nd = *nodata;
+            for (i, px) in data.iter_mut().enumerate() {
+                if nd == Some(*px) {
+                    observe(f32::NAN);
+                    continue;
+                }
+                if i < n {
+                    let a = alpha.get_f64(i);
+                    if a.is_finite() && a > 0.0 && a < alpha_max {
+                        *px = ((f64::from(*px) * alpha_max / a)
+                            .round()
+                            .clamp(0.0, alpha_max)) as u16;
+                    }
+                }
+                observe(f32::from(*px));
+            }
+        }
+        BandData::F32(slab) => {
+            for (i, px) in slab.as_mut_slice().iter_mut().enumerate() {
+                if i < n && px.is_finite() {
+                    let a = alpha.get_f64(i);
+                    if a.is_finite() && a > 0.0 && a < alpha_max {
+                        *px = (f64::from(*px) * alpha_max / a) as f32;
+                    }
+                }
+                observe(*px);
+            }
+        }
+        BandData::F64(data) => {
+            for (i, px) in data.iter_mut().enumerate() {
+                if i < n && px.is_finite() {
+                    let a = alpha.get_f64(i);
+                    if a.is_finite() && a > 0.0 && a < alpha_max {
+                        *px = *px * alpha_max / a;
+                    }
+                }
+                observe(predictor::clamp_f64_stat(*px));
+            }
+        }
+        _ => {
+            let slab = band.data.make_f32_mut();
+            for (i, px) in slab.iter_mut().enumerate() {
+                if i < n && px.is_finite() {
+                    let a = alpha.get_f64(i);
+                    if a.is_finite() && a > 0.0 && a < alpha_max {
+                        *px = (f64::from(*px) * alpha_max / a) as f32;
+                    }
+                }
+                observe(*px);
+            }
+        }
+    }
+    band.stats = predictor::finalize_stats(any_valid, any_nodata, min, max);
 }
 
 enum RawTileBuf<'a> {
