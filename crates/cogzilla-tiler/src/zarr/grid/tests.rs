@@ -393,3 +393,43 @@ fn plan_zarr_rect_uv_with_polygon_mask_filters_outside_pixels() {
         .is_none()
     );
 }
+
+#[cfg(feature = "zonal")]
+#[test]
+fn feature_coverage_uses_destination_cells_across_grid_types() {
+    use crate::zarr::grid_coords::{ZarrRectCoordsParams, build_zarr_rect_coords};
+    for (geo, x, y) in [
+        (regular_geo_wgs84(2, 2, 0., 2., 1., -1.), 0., 0.),
+        (curvilinear_geo_wgs84(4, 4), 10.5, 20.5),
+        (rectilinear_geo_wgs84(&[0.5, 1.5], &[1.5, 0.5]), 0., 0.),
+    ] {
+        let polygon = json!({"type":"Polygon","coordinates":[[
+            [x,y],[x+2.,y],[x+2.,y+0.25],[x+0.25,y+0.25],[x+0.25,y+2.],[x,y+2.],[x,y]
+        ]]});
+        let (mask, bounds) = PolygonMask::from_geojson_in_crs(&polygon, None).unwrap();
+        let built = build_zarr_rect_coords(&ZarrRectCoordsParams {
+            geo: &geo,
+            dst_crs: &CrsModel::WGS84,
+            dst_bounds: bounds,
+            out_w: 2,
+            out_h: 2,
+            halo: 0,
+            poly_mask: Some(&mask),
+            resample: cogzilla_kernel::ResampleMode::Average,
+        })
+        .unwrap()
+        .unwrap();
+        match built.coords {
+            ZarrRectCoords::Exact2D { u_map, v_map } => {
+                for map in [u_map, v_map] {
+                    assert_eq!(
+                        map.iter().map(|v| v.is_finite()).collect::<Vec<_>>(),
+                        [true, false, true, true]
+                    );
+                }
+            }
+            ZarrRectCoords::SeparableMasked { mask_bits, .. } => assert_eq!(mask_bits, [0b1101]),
+            _ => panic!("expected masked grid"),
+        }
+    }
+}

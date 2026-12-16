@@ -982,16 +982,11 @@ impl<S: ByteStore> ZarrReader<S> {
         if let Some(mask) = poly_mask {
             let (w, h) = (out_w as usize, out_h as usize);
             let rw = w + 2 * halo;
-            let dx = (dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64);
-            let dy = (dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64);
-            for row in 0..h {
-                let y = dst_bounds[3] - (row as f64 + 0.5) * dy;
-                for col in 0..w {
-                    let x = dst_bounds[0] + (col as f64 + 0.5) * dx;
-                    let (lon, lat) = dst_crs.to_lonlat_deg(x, y);
-                    if !mask.contains(lon, lat) {
-                        plane[(row + halo) * rw + (col + halo)] = f32::NAN;
-                    }
+            use cogzilla_zonal::PolygonMaskCrsExt;
+            let touched = mask.rasterize_all_touched_in_crs(w, h, dst_bounds, dst_crs);
+            for (i, covered) in touched.into_iter().enumerate() {
+                if !covered {
+                    plane[(i / w + halo) * rw + (i % w + halo)] = f32::NAN;
                 }
             }
         }

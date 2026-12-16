@@ -793,7 +793,12 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
         && let Some(out_dtype) = zarr_wide_f64_dtype(sel_var.meta, opts, spec, selection)
     {
         let vals = built.sample_plane_cpu_f64(&src, opts.resample);
-        let eff_nodata = opts.nodata.or_else(|| sel_var.meta.effective_nodata());
+        // Packed nodata was applied on read and may be valid in physical units.
+        let eff_nodata = if opts.unscale {
+            None
+        } else {
+            opts.nodata.or_else(|| sel_var.meta.effective_nodata())
+        };
         return Ok((
             encode_zarr_f64_plane(&ZarrF64EncodeParams {
                 vals: &vals,

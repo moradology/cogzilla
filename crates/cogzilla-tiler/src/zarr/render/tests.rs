@@ -628,3 +628,81 @@ fn try_build_zarr_render_plan_handles_formats_epsg_and_complex_flag() {
             .is_some()
     );
 }
+
+#[tokio::test]
+async fn zarr_unscale_masks_packed_zero_before_scaling() {
+    let store = cogzilla_zarr::fixture::ZarrFixtureBuilder::v3()
+        .array_meta(
+            "data",
+            &[2, 2],
+            &[2, 2],
+            "uint8",
+            &["y", "x"],
+            serde_json::json!(0),
+            serde_json::json!({"_FillValue":0,"scale_factor":2.0,"add_offset":-4.0}),
+        )
+        .chunk("data", &[0, 0], vec![2, 0, 4, 5])
+        .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
+        .build_memory();
+    let hier = ZarrHierarchy::open(&store).await.unwrap();
+    let group = hier.group(None).unwrap();
+    let sel_var = select_variable(&hier, None, Some("data")).unwrap();
+    let geo = resolve_geo(&store, &group, sel_var.meta).await.unwrap();
+    let dst_crs = CrsModel::from_epsg(4326).unwrap();
+    let dst_bounds = [0.0, 0.0, 2.0, 2.0];
+    let caches = ZarrCaches::new();
+    let selection = ZarrBandSelection::Single(vec![]);
+    let spec = ZarrRenderSpec::default();
+    let opts = ZarrRenderOpts {
+        resample: ResampleMode::Nearest,
+        return_mask: false,
+        unscale: true,
+        ..ZarrRenderOpts::default()
+    };
+
+    let caps = ZarrCaps::from_env();
+    let test_rev = crate::zarr::ZarrSourceRevision::Virtual;
+    let ctx = ZarrExecCtx::new(
+        ZarrVarCtx::new(&store, &caches, &sel_var),
+        None,
+        None,
+        "mem://packed",
+        &test_rev,
+    );
+    let target = |fmt| ZarrCoordsTarget {
+        geo: &geo,
+        selection: &selection,
+        dst_crs: &dst_crs,
+        dst_bounds,
+        dst_epsg: 4326,
+        out_w: 2,
+        out_h: 2,
+        poly_mask: None,
+        opts: &opts,
+        spec: &spec,
+        fmt,
+    };
+
+    let (npy, _) = render_zarr_coords_with_ctx(ctx, &target(OutputFormat::Npy), &caps)
+        .await
+        .unwrap();
+
+    let (hdr, body) = parse_npy_header_and_body(&npy);
+    assert!(hdr.contains("<f8"));
+    let values: Vec<_> = body
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|v| f64::from_le_bytes(*v))
+        .collect();
+    assert_eq!(values[0], 0.);
+    assert!(values[1].is_nan());
+    assert_eq!(&values[2..], &[4., 6.]);
+    let (tif, _) = render_zarr_coords_with_ctx(ctx, &target(OutputFormat::RawF32), &caps)
+        .await
+        .unwrap();
+    let cog = cogzilla_tiff::parse_cog(&tif).unwrap();
+    assert!(cog.nodata_f64.is_none_or(f64::is_nan));
+    let (offset, len) = cog.ifds[0].tile_byte_range(0, 0, 0).unwrap();
+    assert_eq!(&tif[offset as usize..offset as usize + len as usize], body);
+}
