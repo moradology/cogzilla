@@ -628,9 +628,9 @@ fn cf_time_units_apply_utc_offsets_and_parse_strictly_1171() {
         assert!(
             matches!(
                 CfTimeUnits::from_meta(&time_meta(&units, Some("standard"))),
-                Err(ZarrError::InvalidSel { .. })
+                Err(ZarrError::BadField { .. })
             ),
-            "expected InvalidSel for CF units {units:?}"
+            "expected BadField for CF units {units:?}"
         );
     }
 }
@@ -1280,4 +1280,125 @@ fn inclusive_range_with_fractional_epoch_keeps_both_endpoints() {
         1e-12
     );
     assert_eq!(cf.encode_iso("1999-12-31T23:59:59.7").unwrap(), -0.5);
+}
+
+#[test]
+fn cf_time_oracle_rows_3238() {
+    let days = [
+        "2000-01-01T00:00:00",
+        "2000-01-02T00:00:00",
+        "2000-01-03T00:00:00",
+    ];
+    for (units, calendar, values, expected) in [
+        (
+            "milliseconds since 1970-01-01",
+            "standard",
+            [946684800000_i128, 946771200000, 946857600000],
+            days,
+        ),
+        (
+            "microseconds since 2000-01-01",
+            "proleptic_gregorian",
+            [0, 86400000000, 172800000000],
+            days,
+        ),
+        (
+            "msec since 2000-01-01",
+            "standard",
+            [0, 1000, 86400000],
+            [days[0], "2000-01-01T00:00:01", days[1]],
+        ),
+        ("days since 2000-01-01", "julian", [0, 1, 2], days),
+        (
+            "months since 2000-01-01",
+            "360_day",
+            [0, 1, 2],
+            [days[0], "2000-02-01T00:00:00", "2000-03-01T00:00:00"],
+        ),
+    ] {
+        let cf = CfTimeUnits::from_meta(&time_meta(units, Some(calendar)))
+            .unwrap()
+            .unwrap();
+        for (value, label) in values.into_iter().zip(expected) {
+            assert_eq!(
+                cf.decode_i128_to_iso(value).as_deref(),
+                Some(label),
+                "{units}"
+            );
+            assert_eq!(
+                cf.decode_to_iso(value as f64).as_deref(),
+                Some(label),
+                "{units}"
+            );
+            assert_eq!(cf.encode_iso(label).unwrap(), value as f64, "{units}");
+        }
+    }
+}
+
+#[test]
+fn julian_leap_days_and_signed_cycles() {
+    for year in [-400, -4, 0, 4, 1500, 1900, 2000, 2100] {
+        let leap = date_to_days(year, 2, 29, CfCalendar::Julian).unwrap();
+        for (offset, m, d) in [(-1, 2, 28), (0, 2, 29), (1, 3, 1)] {
+            assert_eq!(
+                days_to_date(leap + offset, CfCalendar::Julian),
+                Some((year, m, d))
+            );
+            assert_eq!(
+                date_to_days(year, m, d, CfCalendar::Julian).unwrap(),
+                leap + offset
+            );
+        }
+        assert!(date_to_days(year + 1, 2, 29, CfCalendar::Julian).is_err());
+    }
+    let cf = CfTimeUnits::from_meta(&time_meta("days since 1900-02-28", Some("julian")))
+        .unwrap()
+        .unwrap();
+    assert_eq!(cf.decode_i128_to_iso(1).unwrap(), "1900-02-29T00:00:00");
+    assert_eq!(cf.encode_iso("1900-02-29").unwrap(), 1.);
+    assert_eq!(cf.encode_iso("1900-03-01").unwrap(), 2.);
+}
+
+#[test]
+fn cf_metadata_errors_are_not_selection_errors() {
+    for cal in [
+        "standard",
+        "gregorian",
+        "proleptic_gregorian",
+        "noleap",
+        "all_leap",
+        "julian",
+    ] {
+        let err =
+            CfTimeUnits::from_meta(&time_meta("months since 2000-01-01", Some(cal))).unwrap_err();
+        assert!(matches!(err, ZarrError::BadField { field: "units", .. }));
+        assert!(!err.to_string().contains("invalid sel parameter"));
+    }
+    let err =
+        CfTimeUnits::from_meta(&time_meta("days since 2000-01-01", Some("unknown"))).unwrap_err();
+    assert!(matches!(err, ZarrError::UnsupportedCalendar { .. }));
+    assert!(!err.to_string().contains("invalid sel parameter"));
+}
+
+#[test]
+fn cf_subsecond_fractional_epoch_and_integer_bounds() {
+    let cf = CfTimeUnits::from_meta(&time_meta("us since 2000-01-01T00:00:00.000001", None))
+        .unwrap()
+        .unwrap();
+    for (n, label) in [
+        (-2, "1999-12-31T23:59:59.999999"),
+        (-1, "2000-01-01T00:00:00"),
+        (1, "2000-01-01T00:00:00.000002"),
+    ] {
+        assert_eq!(cf.decode_i128_to_iso(n).unwrap(), label);
+        assert_eq!(cf.encode_iso(label).unwrap(), n as f64);
+    }
+    let spec =
+        parse_sel_params(&["time=1999-12-31T23:59:59.9999991..2000-01-01T00:00:00.0000009".into()])
+            .unwrap();
+    assert_eq!(
+        resolve_sel_range_indices_values(&spec[0], &CoordValues::Int64(vec![-2, -1, 0]), Some(&cf))
+            .unwrap(),
+        vec![(1, -1.)]
+    );
 }
