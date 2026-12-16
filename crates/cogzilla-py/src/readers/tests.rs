@@ -1338,7 +1338,7 @@ fn stac_native_grid_default_read() {
             [0., 0., 8., 4.]
         );
         let kwargs = PyDict::new(py);
-        kwargs.set_item("bidx", 2).unwrap();
+        kwargs.set_item("bands", 2).unwrap();
         kwargs.set_item("resampling", "nearest").unwrap();
         let result = ds.call_method("read", (), Some(&kwargs)).unwrap();
         let array = result.cast::<PyRasterArray>().unwrap().borrow();
