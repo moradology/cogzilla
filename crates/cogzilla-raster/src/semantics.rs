@@ -32,7 +32,7 @@ impl RescaleSpec {
         self.max
     }
 
-    /// Interior multiplier for vector kernels. Clamp endpoints separately.
+    /// Approximate interior multiplier for vector kernels. Clamp endpoints separately.
     /// Zero signals that the kernel must use the endpoints directly.
     pub const fn scale(self) -> f32 {
         self.scale
@@ -59,12 +59,11 @@ impl RescaleSpec {
         } else {
             return 0;
         }
-        if self.scale == 0.0 {
-            // Widen before subtracting: even finite endpoints can overflow f32.
-            let min = f64::from(self.min);
-            return ((f64::from(value) - min) / (f64::from(self.max) - min) * 255.0) as u8;
-        }
-        ((value - self.min) * self.scale) as u8
+        // Widen before subtraction and divide last so a rounded reciprocal
+        // cannot move an exact integer ratio below its byte boundary.
+        let min = f64::from(self.min);
+        let span = f64::from(self.max) - min;
+        ((f64::from(value) - min) * 255.0 / span) as u8
     }
 }
 
