@@ -4280,29 +4280,34 @@ impl WorkerState {
                     &COALESCER_READBACK_US_BOUNDS,
                     duration_to_us(batch.map_started_at.elapsed()),
                 );
-                {
+                let replies: Vec<_> = {
                     let _unmap = UnmapGuard(staging.buffer());
                     let slice = staging.buffer().slice(..batch.total_bytes);
                     match slice.get_mapped_range() {
-                        Ok(mapped) => {
-                            // Reply as each job is copied out, so a tile's encode starts while the rest
-                            // of the batch is still being copied.
-                            for job in batch.prepared {
+                        Ok(mapped) => batch
+                            .prepared
+                            .into_iter()
+                            .map(|job| {
                                 let start = job.staging_byte_off as usize;
                                 let len = job.output.staging_bytes();
-                                (job.reply)(Ok(
-                                    job.output.extract_bytes(&mapped[start..start + len])
-                                ));
-                            }
-                        }
+                                let bytes = job.output.extract_bytes(&mapped[start..start + len]);
+                                (job.reply, Ok(bytes))
+                            })
+                            .collect(),
                         Err(err) => {
                             let msg = err.to_string();
-                            for job in batch.prepared {
-                                (job.reply)(Err(GpuError::BufferMap(msg.clone())));
-                            }
+                            batch
+                                .prepared
+                                .into_iter()
+                                .map(|job| (job.reply, Err(GpuError::BufferMap(msg.clone()))))
+                                .collect()
                         }
                     }
-                    // `mapped` drops before `_unmap` unmaps `staging.buffer()`.
+                    // `mapped` drops and `_unmap` unmaps `staging.buffer()` BEFORE any caller wakes up
+                    // so an immediate `device.destroy()` on the caller thread cannot race a live BufferView.
+                };
+                for (reply, res) in replies {
+                    reply(res);
                 }
                 let used_oversized_staging =
                     batch.total_bytes > (MAX_RETAINED_STAGING_WORDS as u64) * 4;
