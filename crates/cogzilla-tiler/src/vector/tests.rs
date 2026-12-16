@@ -323,3 +323,128 @@ fn contour_lattice_exact_products_at_large_offsets() {
         }
     }
 }
+
+#[tokio::test]
+async fn wide_contours_and_isobands_respect_source_masks() {
+    use cogzilla_tiff::fixture::RawTiffBuilder;
+
+    let base = RawTiffBuilder::new(2, 2)
+        .geo_bbox(4326, BBOX)
+        .tiled(2, 2)
+        .gdal_metadata(
+            r#"<GDALMetadata>
+        <Item name="SCALE" role="scale" sample="0">2</Item>
+        <Item name="OFFSET" role="offset" sample="0">1</Item>
+        </GDALMetadata>"#,
+        );
+    let i32_grid = base.clone().pixels_i32(&[1, 9, 1, 9]);
+    let i64_grid = base.clone().bps(64).sample_format(2).pixels_bytes(
+        [1_i64, 9, 1, 9]
+            .into_iter()
+            .flat_map(i64::to_le_bytes)
+            .collect(),
+    );
+    let mask = RawTiffBuilder::new(2, 2)
+        .new_subfile_type(4)
+        .photometric(4)
+        .bps(1)
+        .tiled(2, 2)
+        .pixels_bytes(vec![0x80, 0x80]);
+    for (name, image) in [
+        ("i32", i32_grid.clone()),
+        ("u32", i32_grid.sample_format(1)),
+        ("f64", base.clone().pixels_f64(&[1., 9., 1., 9.])),
+        ("i64", i64_grid.clone()),
+        ("u64", i64_grid.sample_format(1)),
+    ] {
+        let store = cogzilla_io::MemoryByteStore::new();
+        store.insert("mem://plain", image.clone().build());
+        store.insert("mem://masked", image.page(mask.clone()).build());
+        let mut cases = vec![("mem://plain", false), ("mem://masked", true)];
+        if name == "i32" {
+            store.insert(
+                "mem://alpha",
+                base.clone()
+                    .bands(2)
+                    .extra_samples(2)
+                    .pixels_i32(&[1, 255, 9, 0, 1, 255, 9, 0])
+                    .build(),
+            );
+            cases.push(("mem://alpha", true));
+        }
+        let ctx = TilerContext::new(store, 1024 * 1024);
+        for (uri, masked) in cases {
+            let cog = ctx.open_cog(uri).await.unwrap();
+            assert_eq!(
+                cog.index.full_res().mask_ifd.is_some(),
+                uri == "mem://masked"
+            );
+            for plan in [
+                RenderPlan::single_band(1),
+                RenderPlan::expr_str("b1 + 0").unwrap(),
+            ] {
+                for unscale in [true, false] {
+                    for resample in [
+                        ResampleMode::Nearest,
+                        ResampleMode::Bilinear,
+                        ResampleMode::Average,
+                    ] {
+                        let values = sample_cog_scalar_grid_with_ortho(
+                            &ctx,
+                            std::slice::from_ref(&cog),
+                            &CogScalarGridRequest {
+                                render_bbox: BBOX,
+                                grid_crs: &CrsModel::WGS84,
+                                width: 2,
+                                height: 2,
+                                bands: &plan.style,
+                                resample,
+                                nodata_override: None,
+                                unscale,
+                                ortho: &crate::ortho::OrthoOptions::default(),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                        assert_wide_ramp(values, masked, unscale);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn assert_wide_ramp(values: Vec<f64>, masked: bool, unscale: bool) {
+    // Level 10 only crosses the scaled ramp. Level 5 catches a raw mask bypass.
+    let (low, high, level) = if unscale {
+        (3., 19., 10.)
+    } else {
+        (1., 9., 5.)
+    };
+    for row in values.chunks_exact(2) {
+        assert_eq!(row[0], low);
+        if masked {
+            assert!(row[1].is_nan(), "{values:?}");
+        } else {
+            assert_eq!(row[1], high);
+        }
+    }
+    let grid = ContourGrid::from_pixel_centers(BBOX, 2, 2, values).unwrap();
+    if !unscale {
+        assert!(
+            grid.contours(&[10.], MAX_CONTOUR_VERTICES)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let spec = ContourExtractSpec::from_opts(Some(level), None, None).unwrap();
+    let lines = features(&grid, VectorExtractMode::Contours, &spec);
+    assert_eq!(lines.len(), usize::from(!masked));
+    if !masked {
+        assert_eq!(lines[0]["properties"]["elevation"], level);
+    }
+    assert_eq!(
+        features(&grid, VectorExtractMode::Isobands, &spec).is_empty(),
+        masked
+    );
+}
