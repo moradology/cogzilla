@@ -579,9 +579,23 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
             raw
         };
 
+        let footprint = || {
+            (0..w * h).map(|i| {
+                cogzilla_kernel::render::sample_native_footprint(
+                    &src,
+                    i,
+                    w,
+                    h,
+                    opts.resample,
+                    range.is_some(),
+                )
+            })
+        };
         let band_stat = if is_wide_f64 {
             let mut pixels = if native {
                 sample_window_f64(&src, 0, 0, w, h)
+            } else if opts.resample.is_footprint() {
+                footprint().collect()
             } else {
                 coords.sample_plane_cpu_f64_with_fallback(&src, w, h, opts.resample, scale)
             };
@@ -594,16 +608,20 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
             }
             compute_f64_band_stats(&pixels, &sel_var.name, &f64_opts)
         } else {
-            let mut pixels = if native {
+            let pixels = if native {
                 sample_window_f32(&src, 0, 0, w, h)
+            } else if opts.resample.is_footprint() {
+                footprint().map(|v| finish(v) as f32).collect()
             } else {
-                coords.sample_plane_cpu_with_fallback(&src, w, h, opts.resample, None, scale)
-            };
-            if range.is_some() {
+                let mut pixels =
+                    coords.sample_plane_cpu_with_fallback(&src, w, h, opts.resample, None, scale);
+                if range.is_some() {
+                    pixels
+                        .iter_mut()
+                        .for_each(|v| *v = finish(f64::from(*v)) as f32);
+                }
                 pixels
-                    .iter_mut()
-                    .for_each(|v| *v = finish(f64::from(*v)) as f32);
-            }
+            };
             if compiled_exprs.is_some() {
                 band_planes.push(pixels);
                 continue;

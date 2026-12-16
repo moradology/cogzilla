@@ -1004,3 +1004,35 @@ async fn resampled_statistics_out_of_range_band_errors() {
     .await;
     assert!(res.is_err(), "expected error for out-of-range band index");
 }
+
+#[tokio::test]
+async fn native_fractional_footprints_u8() {
+    use cogzilla_kernel::ResampleMode::{Average, Q1, Q3};
+    let mut sums = Vec::new();
+    for (row, size, resample) in [
+        (vec![1, 1, 1, 1, 201, 201, 201, 201], 6, Q1),
+        (vec![201, 201, 201, 201, 1, 1, 1, 1], 6, Q3),
+        (vec![1, 1, 1, 3], 3, Average),
+    ] {
+        let opts = StatsOptions {
+            resample,
+            ..Default::default()
+        };
+        let (ctx, cog) = open_u8_cog(
+            "mem://fractional.tif",
+            row.len() as u32,
+            2,
+            1,
+            &row.repeat(2),
+            None,
+            &[],
+            GeoTiffPhotometric::MinIsBlack,
+        )
+        .await;
+        let stats = compute_statistics_with_options(&ctx, &cog, size, None, false, None, &opts)
+            .await
+            .unwrap();
+        sums.push(stats["b1"]["sum"].as_f64().unwrap());
+    }
+    assert_eq!(sums, [1212., 1212., 10.]);
+}

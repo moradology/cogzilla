@@ -4279,3 +4279,43 @@ fn gdal_order_statistics_count_partial_cells_once() {
     assert_eq!(ranks(1.0, 3.0), [20.0, 20.0, 30.0]);
     assert_eq!(ranks(1.0 - 1e-12, 3.0 + 1e-12), [20.0, 20.0, 30.0]);
 }
+
+#[test]
+fn native_fractional_footprints_u8() {
+    use ResampleMode::{Max, Med, Min, Mode, Q1, Q3};
+    for (lo, hi, modes) in [
+        (1, 201, [Q1, Min, Med, Mode]),
+        (201, 1, [Q3, Max, Med, Mode]),
+    ] {
+        let band = u8_band(8, 2, |i| if i % 8 < 4 { lo } else { hi });
+        let blocks = [Some(&band)];
+        let src = single_src(&blocks);
+        for mode in modes {
+            for i in 0..12 {
+                let actual = sample_native_footprint(&src, i, 6, 2, mode, true);
+                assert_eq!(
+                    actual,
+                    f64::from(if i % 6 < 3 { lo } else { hi }),
+                    "{mode:?} at {i}"
+                );
+            }
+        }
+    }
+    // The first footprint overlaps the second cell by just 1/100001.
+    let band = u8_band(100_002, 1, |i| if i == 0 { 201 } else { 1 });
+    let blocks = [Some(&band)];
+    let src = single_src(&blocks);
+    assert_eq!(sample_native_footprint(&src, 0, 100_001, 1, Q1, true), 1.0);
+
+    for (last, expected) in [(3, 2.5), (19, 14.5)] {
+        let band = u8_band(4, 2, |i| if i % 4 == 3 { last } else { 1 });
+        let blocks = [Some(&band)];
+        let src = single_src(&blocks);
+        for i in 0..6 {
+            assert_eq!(
+                sample_native_footprint(&src, i, 3, 2, ResampleMode::Average, true),
+                if i % 3 == 2 { expected } else { 1. }
+            );
+        }
+    }
+}

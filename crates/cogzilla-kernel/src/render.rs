@@ -1873,6 +1873,54 @@ impl NativeFootprint {
     }
 }
 
+/// Sample a full-raster preview without reconstructing edges from compact centers.
+pub fn sample_native_footprint(
+    src: &BandSource<'_>,
+    index: usize,
+    width: usize,
+    height: usize,
+    mode: ResampleMode,
+    integer: bool,
+) -> f64 {
+    if integer && mode == ResampleMode::Average {
+        native_integer_average(src, index, width, height)
+    } else {
+        NativeFootprint::new(src, index, width, height).sample_f64(src, mode)
+    }
+}
+
+// Measure overlaps in units of 1/count source pixels. The common denominator
+// cancels, so even a repeating scale cannot move a half-integer below the tie.
+fn native_integer_average(src: &BandSource<'_>, index: usize, width: usize, height: usize) -> f64 {
+    fn axis(i: usize, size: i32, count: usize) -> impl Iterator<Item = (i32, u64)> + Clone {
+        let unit = count as u64;
+        let start = i as u64 * size as u64;
+        let end = start + size as u64;
+        (start / unit..end.div_ceil(unit)).map(move |cell| {
+            let overlap = end.min((cell + 1) * unit) - start.max(cell * unit);
+            (cell as i32, overlap)
+        })
+    }
+    let cols = axis(index % width, src.ifd_w(), width);
+    let rows = axis(index / width, src.ifd_h(), height);
+    let mut sum = 0.;
+    let mut weight = 0u64;
+    for (y, wy) in rows {
+        for (x, wx) in cols.clone() {
+            let value = src.sample_f64_checked(x, y);
+            if !value.is_nan() {
+                sum += value * (wx * wy) as f64;
+                weight += wx * wy;
+            }
+        }
+    }
+    if weight == 0 {
+        f64::NAN
+    } else {
+        sum / weight as f64
+    }
+}
+
 /// Aggregate valid source pixels inside the source corner box.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
