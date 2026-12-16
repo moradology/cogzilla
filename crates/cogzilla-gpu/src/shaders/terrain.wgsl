@@ -51,8 +51,9 @@ const RAD_TO_DEG: f32 = 57.29577951308232;
 var<workgroup> shared_elev: array<f32, 324>;
 // For packed IndexedU8 output (4 pixels per u32) inside a 16x16 workgroup (1 KiB).
 var<workgroup> shared_idx: array<u32, 256>;
-// Two-pass separable TPI(r=2..32) vertical accumulation tiles: 16 x (16 + 2*32) = 1280 cells (10 KiB).
-// Total workgroup storage in terrain.wgsl: 12.27 KiB <= 16 KiB limit.
+// Two-pass separable TPI(r=2..32) vertical accumulation tiles: 16 x (16 + 2*32) = 1280 cells (15 KiB).
+// The indexed vertical pass also uses shared_idx (16 KiB total), never shared_elev.
+var<workgroup> tpi_sh_ref: array<f32, 1280>;
 var<workgroup> tpi_sh_sum: array<f32, 1280>;
 var<workgroup> tpi_sh_cnt: array<u32, 1280>;
 
@@ -350,20 +351,20 @@ fn eval_dem_from_shared(lx: u32, ly: u32) -> f32 {
         let ne = shared_elev[(cy - 1u) * 18u + cx + 1u];
         let sw = shared_elev[(cy + 1u) * 18u + cx - 1u];
         let se = shared_elev[(cy + 1u) * 18u + cx + 1u];
-        var sum: f32 = 0.0;
+        var diff_sum: f32 = 0.0;
         var cnt: u32 = 0u;
         let nbrs = array<f32, 8>(nw, n, ne, w, e, sw, s, se);
         for (var i: u32 = 0u; i < 8u; i += 1u) {
             let v = nbrs[i];
             if (is_finite_f32(v)) {
-                sum += v;
+                diff_sum += select(v - z_c, 0.0, v == z_c);
                 cnt += 1u;
             }
         }
         if (cnt == 0u) {
             return 0.0;
         }
-        let raw = z_c - sum / f32(cnt);
+        let raw = select(-diff_sum / f32(cnt), 0.0, diff_sum == 0.0);
         if (params.alg_submode == 1u) { return raw * params._pad3; }
         return raw;
     } else {
@@ -703,10 +704,11 @@ fn dem_terrain_rgb_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
     dst_words[2u * plane_pix + pix] = bitcast<u32>(f32((word >> 16u) & 0xffu));
 }
 
-// ---- Two-pass separable shared-memory multi-scale TPI (radius = 2..=32, alg_mode == 12u) ----
+// ---- Two-pass separable shared-memory multi-scale TPI (radius = 2..=32, alg_mode == 15u) ----
 
 /// Pass 1: horizontal sliding-window Neumaier sum + count across `(dst_h + 2*r)` rows.
-/// Writes interleaved `(bitcast<u32>(h_sum), h_cnt)` into `dst_words` (bound to `aux_buf`).
+/// Store (sum of differences, count, reference) per window. Choosing the first
+/// finite sample here also handles elevations produced by a GPU expression.
 @compute @workgroup_size(256, 1, 1)
 fn tpi_horiz_pass(
     @builtin(workgroup_id) wg_id: vec3<u32>,
@@ -739,10 +741,13 @@ fn tpi_horiz_pass(
     let win = 2u * r_u + 1u;
     var s = 0.0;
     var c = 0.0;
+    var ref_z = 0.0;
     var cnt = 0u;
     for (var k: u32 = 0u; k < win; k += 1u) {
-        let v = shared_elev[lid.x + k];
-        if (is_finite_f32(v)) {
+        let z = shared_elev[lid.x + k];
+        if (is_finite_f32(z)) {
+            if (cnt == 0u) { ref_z = z; }
+            let v = select(z - ref_z, 0.0, z == ref_z);
             let t = s + v;
             if (abs(s) >= abs(v)) {
                 c += (s - t) + v;
@@ -754,8 +759,9 @@ fn tpi_horiz_pass(
         }
     }
     let cell_idx = ry * params.dst_w + px;
-    dst_words[2u * cell_idx] = bitcast<u32>(s + c);
-    dst_words[2u * cell_idx + 1u] = cnt;
+    dst_words[3u * cell_idx] = bitcast<u32>(s + c);
+    dst_words[3u * cell_idx + 1u] = cnt;
+    dst_words[3u * cell_idx + 2u] = bitcast<u32>(ref_z);
 }
 
 fn load_tpi_vert_tile(wg_id: vec3<u32>, lid: vec3<u32>, r: u32) {
@@ -775,11 +781,14 @@ fn load_tpi_vert_tile(wg_id: vec3<u32>, lid: vec3<u32>, r: u32) {
         let gry = base_ry + ty;
         var hs = 0.0;
         var hc = 0u;
+        var ref_z = 0.0;
         if (gx < params.dst_w && gry < rh) {
             let cell_idx = gry * params.dst_w + gx;
-            hs = bitcast<f32>(aux_words[2u * cell_idx]);
-            hc = aux_words[2u * cell_idx + 1u];
+            hs = bitcast<f32>(aux_words[3u * cell_idx]);
+            hc = aux_words[3u * cell_idx + 1u];
+            ref_z = bitcast<f32>(aux_words[3u * cell_idx + 2u]);
         }
+        tpi_sh_ref[idx] = ref_z;
         tpi_sh_sum[idx] = hs;
         tpi_sh_cnt[idx] = hc;
         idx += 256u;
@@ -804,7 +813,9 @@ fn eval_tpi_from_vert(px: u32, py: u32, lx: u32, ly: u32, r: u32) -> f32 {
         let idx = (ly + k) * 16u + lx;
         let v = tpi_sh_sum[idx];
         let hc = tpi_sh_cnt[idx];
-        let d = v - f32(hc) * z_c;
+        // Rebase each row to the center. The center contributes zero.
+        let ref_z = tpi_sh_ref[idx];
+        let d = v + f32(hc) * select(ref_z - z_c, 0.0, ref_z == z_c);
         let t = s + d;
         if (abs(s) >= abs(d)) {
             c += (s - t) + d;
@@ -817,7 +828,8 @@ fn eval_tpi_from_vert(px: u32, py: u32, lx: u32, ly: u32, r: u32) -> f32 {
     if (cnt <= 1u) {
         return 0.0;
     }
-    let raw = -(s + c) / f32(cnt - 1u);
+    let diff_sum = s + c;
+    let raw = select(-diff_sum / f32(cnt - 1u), 0.0, diff_sum == 0.0);
     if (params.alg_submode == 1u) {
         return raw * params._pad3;
     }

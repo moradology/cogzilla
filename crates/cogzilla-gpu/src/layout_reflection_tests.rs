@@ -453,3 +453,31 @@ fn check_metal_translation(module: &naga::Module) {
         name.unwrap();
     }
 }
+
+#[test]
+fn tpi_vertical_passes_fit_minimum_workgroup_storage() {
+    let module = parse_shader("TERRAIN_WGSL", crate::shaders::TERRAIN_WGSL);
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::default(),
+    )
+    .validate(&module)
+    .unwrap();
+    let mut layouts = naga::proc::Layouter::default();
+    layouts.update(module.to_ctx()).unwrap();
+    for name in ["tpi_vert_rgba8", "tpi_vert_f32", "tpi_vert_indexed_u8"] {
+        let index = module
+            .entry_points
+            .iter()
+            .position(|ep| ep.name == name)
+            .unwrap();
+        let uses = info.get_entry_point(index);
+        let bytes: u32 = module
+            .global_variables
+            .iter()
+            .filter(|(id, var)| var.space == naga::AddressSpace::WorkGroup && !uses[*id].is_empty())
+            .map(|(_, var)| layouts[var.ty].size.next_multiple_of(16))
+            .sum();
+        assert!(bytes <= 16 * 1024, "{name} uses {bytes} workgroup bytes");
+    }
+}
