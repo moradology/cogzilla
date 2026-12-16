@@ -397,3 +397,46 @@ async fn straight_alpha_nodata_is_per_channel() {
         }
     }
 }
+
+#[cfg(feature = "expr-vm")]
+#[tokio::test]
+async fn rgb_luma_algorithm_renders_exact_geotiff_pixel() {
+    use crate::style::resolve::{StyleInputs, build_render_style};
+    use cogzilla_raster::SampleType;
+    let bbox = [0., 0., 1., 1.];
+    for (algorithm, dtype, rgb, expected) in [
+        ("grayscale", SampleType::Uint16, [28595.; 3], 28595.),
+        ("bitonal", SampleType::Uint8, [15., 179., 153.], 0.),
+    ] {
+        let store = MemoryByteStore::new();
+        let data = cogzilla_tiff::fixture::GeoTiffBuilder::new(1, 1)
+            .bounds(bbox)
+            .build_typed_f64(dtype, 3, &rgb);
+        store.insert("mem://rgb.tif", data);
+        let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+        let cogs = [ctx.open_cog("mem://rgb.tif").await.unwrap()];
+        let style = build_render_style(
+            &StyleInputs {
+                algorithm: Some(algorithm),
+                ..Default::default()
+            },
+            3,
+            dtype,
+        )
+        .unwrap();
+        let npy = render_bbox_with_request(
+            &ctx,
+            &cogs,
+            &BboxRenderRequest::new(bbox, 1, 1, &style, OutputFormat::Npy)
+                .return_mask(true)
+                .resample(ResampleMode::Nearest),
+        )
+        .await
+        .unwrap();
+        let pixel: Vec<_> = npy[npy.len() - 8..]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(pixel, [expected, 255.], "{algorithm}");
+    }
+}

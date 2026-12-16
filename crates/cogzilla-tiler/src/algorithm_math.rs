@@ -114,6 +114,40 @@ pub fn integer_band(
     (expr, Some((lo as f32, hi as f32)))
 }
 
+/// ITU-R 601-2 in the shared CPU/GPU f32 VM. A 16-bit weighted sum can
+/// exceed 2^24. Split each channel into thousands and a floored remainder
+/// so both sums are exact, and round or compare before recombining them.
+fn rgb_luma([r, g, b]: [u16; 3], whole: Option<SampleType>, threshold: Option<f32>) -> String {
+    let weighted = |[r, g, b]: [String; 3]| format!("(299 * {r} + 587 * {g} + 114 * {b})");
+    if matches!(whole, Some(SampleType::Uint16 | SampleType::Int16)) {
+        let high = weighted([r, g, b].map(|n| format!("floor(b{n} / 1000)")));
+        let low = weighted([r, g, b].map(|n| format!("(b{n} % 1000)")));
+        if let Some(t) = threshold {
+            return format!("where({low} > ({t} - {high}) * 1000, 255, 0)");
+        }
+        let fraction = format!("({low} / 1000)");
+        return if whole == Some(SampleType::Int16) {
+            // Truncation toward zero is ceil for a negative total.
+            format!("{high} + where({high} + {fraction} < 0, ceil({fraction}), floor({fraction}))")
+        } else {
+            format!("{high} + floor({fraction})")
+        };
+    }
+    let luma = if whole.is_none() {
+        // Scale by a power of two to avoid overflowing finite float channels.
+        let sum = weighted([r, g, b].map(|n| format!("(b{n} / 1024)")));
+        format!("{sum} / (1000 / 1024)")
+    } else {
+        let sum = weighted([r, g, b].map(|n| format!("b{n}")));
+        format!("{sum} / 1000")
+    };
+    match threshold {
+        Some(t) => format!("where({luma} > {t}, 255, 0)"),
+        None if whole.is_some() => format!("trunc({luma})"),
+        None => luma,
+    }
+}
+
 /// The band math of TiTiler's one-output algorithm `alg` (lowercase) over `bands`, its
 /// `cast` to `cast_dtype` and its `bitonal` split at `threshold`; an error for an algorithm
 /// that is not band math, or `normalizedIndex` over fewer than two bands.
@@ -131,8 +165,6 @@ pub fn band_math(
             .collect::<Vec<_>>()
             .join(sep)
     };
-    // TiTiler's ITU-R 601-2 luma, as floats; `grayscale` truncates it for whole numbers.
-    let luma = |[r, g, b]: [u16; 3]| format!("0.299 * b{r} + 0.587 * b{g} + 0.114 * b{b}");
     let rgb = (bands.len() >= 3).then(|| [bands[0], bands[1], bands[2]]);
     Ok(match alg {
         "normalizedindex" => {
@@ -194,27 +226,16 @@ pub fn band_math(
         "bitonal" if bands.len() == 2 => {
             return Err("Cannot apply `bitonal` algorithm on image with 2 bands.".into());
         }
-        "grayscale" => match (rgb, whole) {
-            (None, _) => unreachable!("fewer than three bands is refused above"),
-            (Some(rgb), None) => luma(rgb),
-            // In whole numbers the sum is exact and one division rounds it once, as close to
-            // numpy's float64 as single precision comes; then truncated toward zero.
-            (Some([r, g, b]), Some(_)) => {
-                format!("trunc((b{r} * 299 + b{g} * 587 + b{b} * 114) / 1000)")
+        "grayscale" => rgb_luma(rgb.unwrap(), whole, None),
+        "bitonal" => match rgb {
+            Some(rgb) => rgb_luma(rgb, whole, Some(threshold)),
+            None => {
+                let Some(&first) = bands.first() else {
+                    return Err("algorithm 'bitonal' requires at least 1 band".into());
+                };
+                format!("where(b{first} > {threshold}, 255, 0)")
             }
         },
-        "bitonal" => {
-            let src = match rgb {
-                Some(rgb) => format!("({})", luma(rgb)),
-                None => {
-                    let Some(&first) = bands.first() else {
-                        return Err("algorithm 'bitonal' requires at least 1 band".into());
-                    };
-                    format!("b{first}")
-                }
-            };
-            format!("where({src} > {threshold}, 255, 0)")
-        }
         "cast" | "ceil" | "floor" => {
             let Some(&first) = bands.first() else {
                 return Err(format!("algorithm '{alg}' requires at least 1 band"));
@@ -309,7 +330,7 @@ pub struct Composed {
     /// Each output's description and band math.
     pub outputs: Vec<(String, String)>,
     /// The ops the outputs may compile to: as many as the band math they are made of took,
-    /// twice over where the algorithm reads an output twice (`normalizedIndex`).
+    /// including repeated reads by the algorithm.
     pub max_ops: usize,
     /// The type TiTiler's algorithm writes its outputs in, when the band math's is known.
     pub kind: Option<SampleType>,
@@ -356,7 +377,12 @@ pub fn over_results(
             .map_err(TilerError::BadRequest)?
             .op_count();
     }
-    let max_ops = 2 * ops + 64;
+    let max_ops = if alg == "grayscale" && typed == Some(SampleType::Int16) {
+        // Signed luma reads each input twice for the high part and three times for the remainder.
+        5 * ops + 96
+    } else {
+        2 * ops + 64
+    };
     let whole = typed.and_then(|kind| whole_numbers(kind, false));
     let kind = typed.and_then(|kind| {
         let cast = (alg == "cast").then(|| cast_type(cast_dtype)).flatten();

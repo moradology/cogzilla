@@ -265,3 +265,22 @@ fn terrain_planes_match_kernel_bytes_and_preserve_missing_values() {
             .is_err()
     );
 }
+
+#[test]
+fn rgb_luma_uses_exact_integer_weights() {
+    let values: Vec<_> = (0..=u16::MAX).map(f64::from).collect();
+    let (out, _) = BandAlgorithm::Grayscale
+        .apply(vec![values.clone(); 3], true, values.len(), (1., 1.))
+        .unwrap();
+    assert_eq!(out[0], values);
+    let (out, _) = BandAlgorithm::Bitonal
+        .apply(
+            vec![vec![15., f64::NAN], vec![179.; 2], vec![153.; 2]],
+            true,
+            2,
+            (1., 1.),
+        )
+        .unwrap();
+    assert_eq!(out[0][0], 0.);
+    assert!(out[0][1].is_nan());
+}

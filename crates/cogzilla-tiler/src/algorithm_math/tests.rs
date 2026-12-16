@@ -243,3 +243,86 @@ fn an_algorithm_works_over_band_math_results() {
             .is_some()
     );
 }
+
+#[cfg(feature = "expr-vm")]
+#[test]
+fn rgb_luma_preserves_every_uint16_gray() {
+    let expr = band_math(
+        "grayscale",
+        &[1, 2, 3],
+        Some(SampleType::Uint16),
+        None,
+        127.,
+    )
+    .unwrap();
+    let program = ExprProgram::compile(&expr).unwrap();
+    let mut failures = 0;
+    for v in 0..=u16::MAX {
+        failures += usize::from(program.eval(&[v as f32; 3]) != v as f32);
+    }
+    assert_eq!(failures, 0);
+    assert!(program.eval(&[1., f32::NAN, 3.]).is_nan());
+}
+
+#[cfg(feature = "expr-vm")]
+#[test]
+fn rgb_luma_bitonal_strict_boundaries() {
+    for threshold in [127, 80] {
+        let expr = band_math(
+            "bitonal",
+            &[1, 2, 3],
+            Some(SampleType::Uint8),
+            None,
+            threshold as f32,
+        )
+        .unwrap();
+        let program = ExprProgram::compile(&expr).unwrap();
+        let mut counts = [0; 3];
+        let mut failures = 0;
+        for r in 0..=255 {
+            for g in 0..=255 {
+                for delta in -1..=1 {
+                    let blue = threshold * 1000 + delta - 299 * r - 587 * g;
+                    if !(0..=114 * 255).contains(&blue) || blue % 114 != 0 {
+                        continue;
+                    }
+                    counts[(delta + 1) as usize] += 1;
+                    let pixel = [r as f32, g as f32, (blue / 114) as f32];
+                    failures +=
+                        usize::from(program.eval(&pixel) != if delta > 0 { 255. } else { 0. });
+                }
+            }
+        }
+        if threshold == 127 {
+            assert_eq!(counts[1], 111);
+        }
+        assert!(counts.iter().all(|&n| n > 0));
+        assert_eq!(failures, 0);
+    }
+}
+
+#[cfg(feature = "expr-vm")]
+#[test]
+fn rgb_luma_signed_float_and_nodata() {
+    use SampleType as T;
+    for dtype in [T::Uint8, T::Uint16, T::Int16, T::Float32] {
+        let whole = whole_numbers(dtype, false);
+        let gray = band_math("grayscale", &[1, 2, 3], whole, None, 127.).unwrap();
+        let bit = band_math("bitonal", &[1, 2, 3], whole, None, 127.).unwrap();
+        assert!(eval(&gray, &[1., f32::NAN, 3.]).is_nan());
+        assert!(eval(&bit, &[1., f32::NAN, 3.]).is_nan());
+        assert_eq!(eval(&bit, &[15., 179., 153.]), 0.);
+        match dtype {
+            T::Int16 => {
+                assert_eq!(eval(&gray, &[-32768.; 3]), -32768.);
+                assert_eq!(eval(&gray, &[-1001., 100., 100.]), -229.);
+            }
+            T::Uint16 => assert_eq!(eval(&gray, &[65535., 65535., 65534.]), 65534.),
+            T::Float32 => {
+                assert_eq!(eval(&gray, &[127.5; 3]), 127.5);
+                assert!(eval(&gray, &[1e38; 3]).is_finite());
+            }
+            _ => {}
+        }
+    }
+}
