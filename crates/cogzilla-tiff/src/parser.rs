@@ -131,8 +131,9 @@ impl HeaderBytes {
         {
             ch::Parse::Complete(index) => {
                 let mut index = cog_index(index)?;
-                if let Some(range) = ghost_range(&index) {
-                    let span = ch::ByteRange::from_start_end(range.start, range.end).unwrap();
+                if let Some(range) = ghost_range(&index)
+                    && let Some(span) = ch::ByteRange::from_start_end(range.start, range.end)
+                {
                     let Some(bytes) = self.buf.get(span) else {
                         return Ok(HeaderParse::Incomplete(self.missing(range)));
                     };
