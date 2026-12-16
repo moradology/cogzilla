@@ -238,9 +238,11 @@ pub(crate) fn render_expr_vm<const N: usize>(
 }
 
 #[cfg(feature = "vector")]
-pub use crate::vector::MAX_CONTOUR_LEVELS;
+pub(crate) use crate::vector::DEFAULT_CONTOUR_INCREMENT;
+#[cfg(all(feature = "vector", feature = "zarr"))]
+pub(crate) use crate::vector::DEFAULT_CONTOUR_MAX_SIZE;
 #[cfg(feature = "vector")]
-pub(crate) use crate::vector::{DEFAULT_CONTOUR_INCREMENT, DEFAULT_CONTOUR_MAX_SIZE};
+pub use crate::vector::MAX_CONTOUR_LEVELS;
 
 #[cfg(not(feature = "vector"))]
 #[allow(dead_code)]

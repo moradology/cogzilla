@@ -539,6 +539,18 @@ impl RenderStyle {
         )
     }
 
+    /// Scalar math over sampled planes. Spatial programs require the halo renderer.
+    pub(crate) fn pointwise_expression(&self) -> Option<&ExprProgram> {
+        #[cfg(feature = "expr-vm")]
+        if let Self::ExprVm { prog, .. } = self
+            && prog.pointwise().is_some()
+            && !prog.used_bands.is_empty()
+        {
+            return Some(prog);
+        }
+        None
+    }
+
     /// 1-based source band indices for direct band-passthrough styles (`SingleBand`, `Rgb`, `MultiBand`).
     pub(crate) fn direct_band_indices(&self) -> Option<&[u16]> {
         match self {

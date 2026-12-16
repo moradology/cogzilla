@@ -19,7 +19,7 @@ use super::grid::validate_multi_cog_grid;
 use super::render::{
     BboxOutputTarget, BboxRenderOutput, BboxResolvedRender, render_bbox_with_geom,
 };
-use crate::exact_f64::{ExactF64RenderRequest, sample_exact_array};
+use crate::exact_f64::{ExactF64RenderRequest, sample_exact_array_with_expr};
 
 type BboxReservation = (
     Option<crate::context::BulkExportPermit>,
@@ -503,8 +503,7 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
     )?;
     // Exact f64 data path for wide sample types (`Uint32`, `Int32`, `Uint64`, `Int64`, `Float64`,
     // including promoted multi-asset integer stacks like `Uint16 + Int16 -> Int32`) on unstyled
-    // `.npy` / `.tif` requests (single-COG and multi-COG stacks): bypasses `f32` quantization
-    // while leaving the hot 8-bit / f32 render path completely untouched (#619).
+    // `.npy` / `.tif` requests, including pointwise expressions on a single wide COG.
     // Compute the exact-f64 condition first so the working-memory reservation uses the exact same
     // predicate that selects `Vec<f64>` planes (#1759).
     if let Some(aff) = dst_affine {
@@ -513,14 +512,18 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
             .any(|c| c.index.full_res().sample_type.needs_f64());
         check_general_affine_render(aff, &BboxRenderRequest { bbox: *bbox, ..req }, has_wide)?;
     }
+    let expr = bands
+        .pointwise_expression()
+        .filter(|_| cogs.len() == 1 && cogs[0].index.full_res().sample_type.needs_f64());
     let exact_f64_bands: Option<&[u16]> = if dst_affine.is_none()
-        && !cogs.is_empty()
-        && (!unscale || format == OutputFormat::RawF64)
+        && (!unscale || format == OutputFormat::RawF64 || expr.is_some())
         && color_formula.is_none()
         && crate::output::select::supports_exact_f64_resample(resample)
         && matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64)
     {
-        bands.direct_band_indices()
+        bands
+            .direct_band_indices()
+            .or_else(|| expr.map(|p| p.used_bands.as_slice()))
     } else {
         None
     };
@@ -536,7 +539,11 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
         resample,
         nodata_override,
         unscale,
-        out_kind: crate::exact_f64::exact_output_kind(cogs, b1),
+        out_kind: if expr.is_some() {
+            cogzilla_raster::SampleType::Float64
+        } else {
+            crate::exact_f64::exact_output_kind(cogs, b1)
+        },
         return_mask,
         as_raw_f64: format == OutputFormat::RawF64,
         allow_empty: false,
@@ -569,6 +576,16 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
         )
         .and_then(|bytes| {
             if let Some(req) = &exact
+                && expr.is_some()
+            {
+                // The normal estimate includes the first (output) plane.
+                bytes.checked_add(cogzilla_rt::checked_working_bytes(&[
+                    width.clamp(1, 4096) as usize,
+                    height.clamp(1, 4096) as usize,
+                    req.bands_1based.len() - 1,
+                    size_of::<f64>(),
+                ])?)
+            } else if let Some(req) = &exact
                 && req.integer_planes()
             {
                 let slots = cogzilla_rt::checked_working_bytes(&[
@@ -611,11 +628,11 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
     if let Some(exact) = exact {
         let b1 = exact.bands_1based;
         let bytes = if cogs.len() == 1 {
-            let mut samples = sample_exact_array(engine, &cogs[0], &exact).await?;
+            let mut samples = sample_exact_array_with_expr(engine, &cogs[0], &exact, expr).await?;
             if return_mask && bands.requires_all_rgb_valid() {
                 samples.mask_partial_rgb();
             }
-            samples.encode(&exact, Some(&cogs[0].index), b1.len())
+            samples.encode(&exact, Some(&cogs[0].index), bands.output_bands())
         } else {
             let slots = b1
                 .iter()

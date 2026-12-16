@@ -134,9 +134,9 @@ pub fn zarr_wide_f64_dtype(
 ) -> Option<SampleType> {
     let has_cf_unscale =
         opts.unscale && !meta.dtype.is_complex() && meta.scale_offset_f64().is_some();
-    if (!meta.dtype.needs_f64() && !has_cf_unscale)
+    if (!meta.dtype.needs_f64() && (!has_cf_unscale || spec.expr.is_some()))
         || selection.is_temporal()
-        || spec.expr.is_some()
+        || spec.expr.as_ref().is_some_and(|p| p.pointwise().is_none())
         || spec.alg.is_some()
         || opts.rescale.is_some()
         || opts.colormap_explicit
@@ -145,7 +145,7 @@ pub fn zarr_wide_f64_dtype(
     {
         return None;
     }
-    if has_cf_unscale {
+    if has_cf_unscale || spec.expr.is_some() || opts.complex_mode.is_some() {
         Some(SampleType::Float64)
     } else {
         Some(meta.dtype)

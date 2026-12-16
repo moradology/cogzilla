@@ -328,13 +328,15 @@ fn contour_lattice(inc: f64, lo: f64, hi: f64) -> impl Fn(i64) -> f64 {
     let decimal = rounded(inc) == inc;
     move |k| {
         let raw = (k as f64) * inc;
-        if !decimal || raw == lo || raw == hi {
+        // An exact product (including binary fractional increments) needs no cleanup.
+        if !decimal || raw == lo || raw == hi || (k as f64).mul_add(inc, -raw) == 0.0 {
             return raw;
         }
         // Suppress multiplication noise (3 * 0.1), but never shift multiple
         // steps at large offsets or move an in-range level outside the grid.
         let clean = rounded(raw);
-        if (clean - raw).abs() <= inc * 1e-3
+        if (raw.next_down()..=raw.next_up()).contains(&clean)
+            && (clean - raw).abs() <= inc * 1e-3
             && (!(lo..=hi).contains(&raw) || (lo..=hi).contains(&clean))
         {
             clean
@@ -363,25 +365,24 @@ pub fn resolve_contour_levels(
         )));
     }
 
-    let k_start = (lo / inc - 1e-9).ceil() as i64;
-    let k_end = (hi / inc + 1e-9).floor() as i64;
-    if k_end < k_start {
-        return Ok(Vec::new());
+    // Division can put an exact product on either side of an integer. Include
+    // the neighbouring candidates, then check the actual products against the
+    // bounds. Above 2^53 several indices can denote the same elevation.
+    let k_start = (lo / inc).next_down().round() as i64;
+    let k_end = (hi / inc).next_up().round() as i64;
+    let multiple = contour_lattice(inc, lo, hi);
+    let mut levels = Vec::new();
+    for k in k_start..=k_end {
+        let level = multiple(k);
+        if (lo..=hi).contains(&level) && levels.last() != Some(&level) {
+            levels.push(level);
+        }
     }
-    let count = (k_end - k_start + 1) as usize;
+    let count = levels.len();
     if count > max_levels {
         return Err(TilerError::BadRequest(format!(
             "requested contour range ({hi:.4} - {lo:.4}) / {inc} ({count} levels) exceeds maximum {max_levels} contour levels"
         )));
-    }
-
-    let multiple = contour_lattice(inc, lo, hi);
-    let mut levels = Vec::with_capacity(count);
-    for k in k_start..=k_end {
-        let clean = multiple(k);
-        if (lo..=hi).contains(&clean) {
-            levels.push(clean);
-        }
     }
     Ok(levels)
 }
@@ -829,8 +830,7 @@ pub struct CogScalarGridRequest<'a> {
 }
 
 /// Sample a single-band scalar grid from COG/STAC datasets, preserving native `f32` samples
-/// without widening to `f64` unless the source is an unstyled wide-dtype single-COG dataset
-/// that requires lossless `f64` rendering.
+/// without widening to `f64` unless a wide COG band or pointwise expression requires it.
 pub async fn sample_cog_scalar_values_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
@@ -854,10 +854,8 @@ pub async fn sample_cog_scalar_values_with_ortho<S: CogBlockStore>(
     let h = height as usize;
     let expected_len = w.saturating_mul(h);
 
-    if cogs.len() == 1
-        && let RenderStyle::SingleBand { band_1based, .. } = bands
-        && cogs[0].index.full_res().sample_type.needs_f64()
-    {
+    let wide = cogs.len() == 1 && cogs[0].index.full_res().sample_type.needs_f64();
+    if wide && let RenderStyle::SingleBand { band_1based, .. } = bands {
         let raw = render_exact_f64_array_with_ortho(
             engine,
             &cogs[0],
@@ -880,11 +878,7 @@ pub async fn sample_cog_scalar_values_with_ortho<S: CogBlockStore>(
             },
         )
         .await?;
-        let mut out = Vec::with_capacity(expected_len);
-        for &chunk in raw.as_chunks::<8>().0 {
-            out.push(f64::from_le_bytes(chunk));
-        }
-        return Ok(ScalarGridValues::F64(out));
+        return decode_scalar_grid(&raw, expected_len, true);
     }
 
     // Ensure single-band output from RenderStyle for contour marching.
@@ -899,6 +893,7 @@ pub async fn sample_cog_scalar_values_with_ortho<S: CogBlockStore>(
         }
     }
 
+    let wide_expr = wide && bands.pointwise_expression().is_some();
     let raw = render_bbox_with_request(
         engine,
         cogs,
@@ -911,7 +906,11 @@ pub async fn sample_cog_scalar_values_with_ortho<S: CogBlockStore>(
             poly_mask: None,
             style: bands,
             resample,
-            format: OutputFormat::RawF32,
+            format: if wide_expr {
+                OutputFormat::RawF64
+            } else {
+                OutputFormat::RawF32
+            },
             nodata_override,
             custom_lut: None,
             color_formula: None,
@@ -922,18 +921,38 @@ pub async fn sample_cog_scalar_values_with_ortho<S: CogBlockStore>(
     )
     .await?;
 
-    if raw.len() != expected_len * 4 {
+    decode_scalar_grid(&raw, expected_len, wide_expr)
+}
+
+fn decode_scalar_grid(
+    raw: &[u8],
+    pixels: usize,
+    wide: bool,
+) -> Result<ScalarGridValues, TilerError> {
+    let expected = pixels.saturating_mul(if wide { 8 } else { 4 });
+    if raw.len() != expected {
         return Err(TilerError::BadRequest(format!(
-            "unexpected scalar contour grid byte length {} (expected {})",
-            raw.len(),
-            expected_len * 4
+            "unexpected scalar contour grid byte length {} (expected {expected})",
+            raw.len()
         )));
     }
-    let mut out = Vec::with_capacity(expected_len);
-    for &chunk in raw.as_chunks::<4>().0 {
-        out.push(f32::from_le_bytes(chunk));
-    }
-    Ok(ScalarGridValues::F32(out))
+    Ok(if wide {
+        ScalarGridValues::F64(
+            raw.as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&v| f64::from_le_bytes(v))
+                .collect(),
+        )
+    } else {
+        ScalarGridValues::F32(
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&v| f32::from_le_bytes(v))
+                .collect(),
+        )
+    })
 }
 
 /// Sample a single-band scalar `f64` grid from COG/STAC datasets via `render_bbox_with_request`

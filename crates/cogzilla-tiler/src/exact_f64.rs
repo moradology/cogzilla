@@ -233,11 +233,27 @@ pub(crate) async fn sample_exact_array<S: CogBlockStore>(
     cog: &OpenedCog,
     req: &ExactF64RenderRequest<'_>,
 ) -> Result<ExactSamples, TilerError> {
+    sample_exact_array_with_expr(engine, cog, req, None).await
+}
+
+/// Expression inputs are sampled in VM slot order. The first plane becomes
+/// the scalar result, so even a many-band expression needs no extra plane.
+pub(crate) async fn sample_exact_array_with_expr<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cog: &OpenedCog,
+    req: &ExactF64RenderRequest<'_>,
+    expr: Option<&crate::ExprProgram>,
+) -> Result<ExactSamples, TilerError> {
     let bands = req.bands_1based.len();
     validate_bands(req.bands_1based, cog.index.full_res().samples_per_pixel)?;
     let kind = cog.index.full_res().sample_type;
     let mut samples = ExactSamples::new(req, bands, kind == req.out_kind);
-    sample_exact_into(engine, cog, req, &mut samples, 0).await?;
+    sample_exact_into(engine, cog, req, &mut samples, 0, expr).await?;
+    if expr.is_some()
+        && let ExactSamples::Float(values) = &mut samples
+    {
+        values.truncate(values.len() / bands);
+    }
     Ok(samples)
 }
 
@@ -482,7 +498,7 @@ pub(crate) async fn sample_exact_stack<S: CogBlockStore>(
             bands_1based: &[band],
             ..req
         };
-        match sample_exact_into(engine, cog, &sub, &mut stack, plane).await {
+        match sample_exact_into(engine, cog, &sub, &mut stack, plane, None).await {
             // The stack starts with NaN/None planes. Leave missed slots untouched.
             Err(TilerError::NotFound(_)) if hits > 0 || plane + 1 < slots.len() => continue,
             result => result?,
@@ -507,6 +523,7 @@ async fn sample_exact_into<S: CogBlockStore>(
     req: &ExactF64RenderRequest<'_>,
     out: &mut ExactSamples,
     first_plane: usize,
+    expr: Option<&crate::ExprProgram>,
 ) -> Result<(), TilerError> {
     let ExactF64RenderRequest {
         mut bbox,
@@ -902,7 +919,28 @@ async fn sample_exact_into<S: CogBlockStore>(
             }
         },
     )
-    .await
+    .await?;
+
+    if let Some(prog) = expr
+        && let ExactSamples::Float(values) = out
+    {
+        let mut slots = vec![0.; bands_1based.len()];
+        for i in 0..pixels {
+            // A NaN-aware expression can fill nodata within the source, but
+            // must never paint outside its extent or the requested polygon.
+            if !cogzilla_kernel::BandSource::axis_contains_sample_f64(us[i], ifd.width as i32)
+                || !cogzilla_kernel::BandSource::axis_contains_sample_f64(vs[i], ifd.height as i32)
+            {
+                values[i] = f64::NAN;
+                continue;
+            }
+            for (b, slot) in slots.iter_mut().enumerate() {
+                *slot = values[b * pixels + i];
+            }
+            values[i] = prog.eval_f64(&slots);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

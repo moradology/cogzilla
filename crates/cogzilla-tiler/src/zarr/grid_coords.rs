@@ -482,6 +482,19 @@ impl ZarrRectCoords {
         mode: ResampleMode,
         fallback_scale: (f32, f32),
     ) -> Vec<f64> {
+        self.sample_scaled_f64(src, grid_w, grid_h, fallback_scale, |u, v, sx, sy| {
+            sample_f64_scaled(src, u.into(), v.into(), sx.into(), sy.into(), mode)
+        })
+    }
+
+    fn sample_scaled_f64(
+        &self,
+        src: &BandSource<'_>,
+        grid_w: usize,
+        grid_h: usize,
+        fallback_scale: (f32, f32),
+        sample: impl Fn(f32, f32, f32, f32) -> f64,
+    ) -> Vec<f64> {
         let mut plane = vec![f64::NAN; grid_w * grid_h];
         self.for_each_uv_scaled(
             grid_w,
@@ -490,7 +503,7 @@ impl ZarrRectCoords {
             src.x_topology(),
             fallback_scale,
             |i, u, v, sx, sy| {
-                plane[i] = sample_f64_scaled(src, u as f64, v as f64, sx as f64, sy as f64, mode);
+                plane[i] = sample(u, v, sx, sy);
             },
         );
         plane
@@ -848,7 +861,7 @@ impl BuiltZarrRectCoords {
     }
 
     pub fn sample_plane_cpu_f64(&self, src: &BandSource<'_>, mode: ResampleMode) -> Vec<f64> {
-        self.sample_plane_cpu_f64_typed(src, mode, false)
+        self.sample_plane_cpu_f64_typed(src, mode, false, None)
     }
 
     pub(super) fn sample_plane_cpu_f64_typed(
@@ -856,8 +869,9 @@ impl BuiltZarrRectCoords {
         src: &BandSource<'_>,
         mode: ResampleMode,
         integer: bool,
+        complex_mode: Option<cogzilla_raster::ComplexMode>,
     ) -> Vec<f64> {
-        if self.native_footprint && !src.is_complex() {
+        if self.native_footprint && complex_mode.is_none() && !src.is_complex() {
             return (0..self.grid_w * self.grid_h)
                 .map(|i| {
                     cogzilla_kernel::render::sample_native_footprint(
@@ -871,18 +885,21 @@ impl BuiltZarrRectCoords {
                 })
                 .collect();
         }
-        if let Some(plane) = self.sample_footprints(f64::NAN, |u, v, sx, sy| {
-            sample_f64_scaled(src, u.into(), v.into(), sx.into(), sy.into(), mode)
-        }) {
-            return plane;
-        }
-        self.coords.sample_plane_cpu_f64_with_fallback(
-            src,
-            self.grid_w,
-            self.grid_h,
-            mode,
-            self.fallback_scale,
-        )
+        let sample = |u: f32, v: f32, sx: f32, sy: f32| match complex_mode {
+            Some(cm) => {
+                cogzilla_kernel::sample_complex_f64_general_scaled(src, u, v, sx, sy, mode, cm)
+            }
+            None => sample_f64_scaled(src, u.into(), v.into(), sx.into(), sy.into(), mode),
+        };
+        self.sample_footprints(f64::NAN, sample).unwrap_or_else(|| {
+            self.coords.sample_scaled_f64(
+                src,
+                self.grid_w,
+                self.grid_h,
+                self.fallback_scale,
+                sample,
+            )
+        })
     }
 }
 

@@ -687,6 +687,28 @@ pub(crate) async fn render_zarr_rect_scalar_with_ctx<Z: ZarrStore>(
     Ok((plane, spec, alg_halo))
 }
 
+/// Project after resampling Cartesian components, then evaluate validated
+/// pointwise math. Even a constant expression inherits the source mask.
+pub(super) fn sample_wide_scalar(
+    grid: &BuiltZarrRectCoords,
+    src: &BandSource<'_>,
+    mode: ResampleMode,
+    integer: bool,
+    complex_mode: Option<ComplexMode>,
+    expr: Option<&ExprProgram>,
+) -> Vec<f64> {
+    let projection = complex_mode.or_else(|| src.is_complex().then_some(ComplexMode::Amplitude));
+    let mut plane = grid.sample_plane_cpu_f64_typed(src, mode, integer, projection);
+    if let Some(prog) = expr {
+        for value in &mut plane {
+            if value.is_finite() {
+                *value = prog.eval_f64(&[*value][..prog.used_bands.len()]);
+            }
+        }
+    }
+    plane
+}
+
 pub(crate) struct ZarrCoordsTarget<'a> {
     pub geo: &'a ZarrGeo,
     pub selection: &'a ZarrBandSelection,
@@ -808,10 +830,13 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
     if matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32)
         && let Some(out_dtype) = zarr_wide_f64_dtype(sel_var.meta, opts, spec, selection)
     {
-        let vals = built.sample_plane_cpu_f64_typed(
+        let vals = sample_wide_scalar(
+            &built,
             &src,
             opts.resample,
             out_dtype.storable_range().is_some(),
+            opts.complex_mode,
+            spec.expr.as_ref(),
         );
         // Packed nodata was applied on read and may be valid in physical units.
         let meta = sel_var.meta;

@@ -667,18 +667,12 @@ mod compat {
     ) -> OutputFormat {
         let can_exact_f64 = allow_f64
             && sample_type.needs_f64()
-            && !q.unscale
             && !q.is_shown
             && q.algorithm.is_none()
-            && !q.has_expr_raw
             && supports_exact_f64_resample(q.resample)
             && supports_exact_f64_resample(q.reproject)
-            && matches!(
-                bands,
-                RenderStyle::SingleBand { .. }
-                    | RenderStyle::Rgb { .. }
-                    | RenderStyle::MultiBand { .. }
-            );
+            && (bands.pointwise_expression().is_some()
+                || (!q.unscale && !q.has_expr_raw && bands.direct_band_indices().is_some()));
         if wants_f32_geotiff(ct, q, source_cog, bands, sample_type) {
             if can_exact_f64 {
                 if matches!(sample_type, SampleType::Int64 | SampleType::Uint64)

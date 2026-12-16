@@ -199,38 +199,45 @@ impl<S: CogBlockStore> TilerContext<S> {
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<(Bytes, crate::dispatch::ExecutionReceipt), TilerError> {
         use crate::dispatch::{ExecutionReceipt, GpuDecision};
+        let expr = req.style.pointwise_expression();
         if matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64)
-            && !req.unscale
+            && (!req.unscale || expr.is_some())
             && crate::output::select::supports_exact_f64_resample(req.resample)
             && cog.index.full_res().sample_type.needs_f64()
-            && let Some(b1) = req.style.direct_band_indices()
+            && let Some(b1) = req
+                .style
+                .direct_band_indices()
+                .or_else(|| expr.map(|p| p.used_bands.as_slice()))
         {
             let kind = cog.index.full_res().sample_type;
             let [minx, miny, maxx, maxy] = cogzilla_proj::tile_bounds_3857(req.tile).to_array();
-            let bytes = Box::pin(crate::exact_f64::render_exact_f64_array_with_ortho(
-                self,
-                cog,
-                &crate::exact_f64::ExactF64RenderRequest {
-                    bbox: [minx, miny, maxx, maxy],
-                    dst_crs: &CrsModel::WEB_MERCATOR,
-                    native_preview: false,
-                    width: N as u32,
-                    height: N as u32,
-                    poly_mask: None,
-                    bands_1based: b1,
-                    resample: req.resample,
-                    nodata_override: None,
-                    unscale: req.unscale,
-                    out_kind: kind,
-                    return_mask: true,
-                    as_raw_f64: matches!(req.format, OutputFormat::RawF64),
-                    allow_empty: true,
-                    ortho,
+            let exact = crate::exact_f64::ExactF64RenderRequest {
+                bbox: [minx, miny, maxx, maxy],
+                dst_crs: &CrsModel::WEB_MERCATOR,
+                native_preview: false,
+                width: N as u32,
+                height: N as u32,
+                poly_mask: None,
+                bands_1based: b1,
+                resample: req.resample,
+                nodata_override: None,
+                unscale: req.unscale,
+                out_kind: if expr.is_some() {
+                    cogzilla_raster::SampleType::Float64
+                } else {
+                    kind
                 },
+                return_mask: true,
+                as_raw_f64: matches!(req.format, OutputFormat::RawF64),
+                allow_empty: true,
+                ortho,
+            };
+            let samples = Box::pin(crate::exact_f64::sample_exact_array_with_expr(
+                self, cog, &exact, expr,
             ))
             .await?;
             return Ok((
-                bytes,
+                samples.encode(&exact, Some(&cog.index), req.style.output_bands()),
                 ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted),
             ));
         }

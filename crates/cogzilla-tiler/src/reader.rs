@@ -18,8 +18,8 @@ use cogzilla_tms::GeoBox;
 use cogzilla_zonal::{BandHistogram, BandStats, StatCount, StatScalar};
 
 #[cfg(feature = "writer")]
-use crate::buffer::{BandBuffer, RasterStorage};
-use crate::buffer::{BandMeta, RasterBuffer, RasterPlanes};
+use crate::buffer::{BandBuffer, RasterPlanes, RasterStorage};
+use crate::buffer::{BandMeta, RasterBuffer};
 use crate::encode::{encode_npy_f32_planes, encode_rgba_output, raster_content_type};
 use crate::error::TilerError;
 use crate::output::product::ValidatedProduct;
@@ -808,6 +808,7 @@ pub(crate) fn check_geotiff_render_dims(geobox: &GeoBox) -> Result<(), TilerErro
 /// Validates that any explicit [`GeoBox::epsg`] tag is consistent with [`GeoBox::crs`],
 /// returning [`TilerError::BadRequest`] on mismatch or when the CRS has no known EPSG code
 /// rather than silently tagging a projected CRS as `EPSG:4326`.
+#[cfg(any(not(target_arch = "wasm32"), feature = "writer", feature = "stac"))]
 pub(crate) fn geobox_geotiff_epsg(geobox: &GeoBox) -> Result<u16, TilerError> {
     let epsg = geobox
         .validated_epsg()
@@ -849,6 +850,7 @@ fn raster_planes_geotiff_sample(planes: &RasterPlanes) -> Result<GeoTiffSample, 
     }
 }
 
+#[cfg(feature = "writer")]
 fn write_raster_planes_le(out: &mut bytes::BytesMut, planes: &RasterPlanes, count: usize) {
     if !matches!(
         planes,
