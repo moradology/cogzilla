@@ -39,6 +39,7 @@ use crate::zonal_ext::native::compute_native_exact_mosaic_fold_stats_with_style;
 /// Request options for [`render_mosaic_scenes_bbox_composite`].
 #[derive(Debug, Clone)]
 pub struct MosaicBboxCompositeOpts<'a> {
+    pub common_nodata: Option<&'a super::render_ops::CommonNodata>,
     pub output_dtype: Option<SampleType>,
     pub pixel_selection: Selection,
     pub nodata: Option<f64>,
@@ -220,6 +221,9 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         else {
             continue;
         };
+        if let Some(nd) = opts.common_nodata {
+            nd.observe(&cogs);
+        }
         let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
         let scene_rule: DtypeRule = cogs
             .iter()

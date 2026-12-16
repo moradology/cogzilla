@@ -33,7 +33,14 @@ pub(super) fn registered_output_dtype(
         .transpose()
 }
 
-pub(super) fn numeric_mosaic_tile(pq: &ParsedQuery, ext: Option<&str>) -> bool {
+pub(super) fn infer_first_dtype(pq: &ParsedQuery, ext: Option<&str>) -> bool {
+    pq.pixel_selection == Selection::First
+        && pq.expr_raw.is_none()
+        && pq.asset_exprs.is_empty()
+        && numeric_mosaic_output(pq, ext)
+}
+
+fn numeric_mosaic_output(pq: &ParsedQuery, ext: Option<&str>) -> bool {
     matches!(
         ext.filter(|ext| !ext.is_empty())
             .or(pq.format_param.as_deref()),
@@ -55,7 +62,7 @@ pub(super) fn resolve_output_dtype(
         .as_deref()
         .map(|name| parse_output_dtype(Some(name)))
         .transpose()?;
-    if numeric_mosaic_tile(pq, ext) {
+    if numeric_mosaic_output(pq, ext) {
         Ok(requested.or(default))
     } else if requested.is_some() {
         Err(TilerError::BadRequest(
@@ -275,6 +282,7 @@ pub(super) async fn render_mosaic_scenes_styled_with_coverage(
     first_on_one_grid: bool,
     probe_unfilled: bool,
     failed_out: &mut Vec<String>,
+    common_nodata: Option<&render_ops::CommonNodata>,
     headers: Option<&MosaicHeaders>,
     output_dtype: Option<SampleType>,
 ) -> Result<render_ops::MosaicStyledTile, TilerError> {
@@ -288,6 +296,7 @@ pub(super) async fn render_mosaic_scenes_styled_with_coverage(
         unscale: treq.unscale,
     };
     let opts = MosaicTileRenderOpts {
+        common_nodata,
         headers,
         output_dtype,
         pixel_selection: pq.pixel_selection,

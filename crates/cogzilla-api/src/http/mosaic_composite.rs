@@ -9,7 +9,7 @@ use crate::http::format::{
     ScientificJxlKind, try_wrap_geotiff_fmt_with_nodata, wants_scientific_jxl,
 };
 use crate::http::mosaic_render::{mosaic_look, mosaic_render_format, prepare_mosaic_pq};
-use crate::http::ogc::{build_style_for_output, resolve_geotiff_nodata};
+use crate::http::ogc::{build_style_for_output, resolve_mosaic_nodata};
 use crate::http::query::ParsedQuery;
 use crate::stats::PolygonMask;
 use bytes::Bytes;
@@ -47,7 +47,10 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
     } = *target;
     let eff_pq = prepare_mosaic_pq(pq)?;
     let (pq, cf) = (&eff_pq, eff_pq.parse_color_formula()?);
+    let common = cogzilla_tiler::mosaic::render_ops::CommonNodata::default();
     let opts = MosaicBboxCompositeOpts {
+        common_nodata: (ct == crate::http::format::GEOTIFF_CONTENT_TYPE && !pq.return_mask)
+            .then_some(&common),
         output_dtype,
         pixel_selection: pq.pixel_selection,
         nodata: pq.nodata,
@@ -63,7 +66,6 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
     };
     let look = mosaic_look(pq, cf.as_ref());
     let typed = matches!(array_asked(pq, None), Some(ArrayAsked::Typed(..)));
-    let primary_nodata: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let primary_jxl_kind: std::sync::OnceLock<Option<ScientificJxlKind>> =
         std::sync::OnceLock::new();
     let wrap_err: std::sync::Mutex<Option<TilerError>> = std::sync::Mutex::new(None);
@@ -95,7 +97,6 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
             Ok(style)
         },
         |cog, bands, st| {
-            let _ = primary_nodata.set(resolve_geotiff_nodata(pq, Some(cog)));
             // Wide sample types were rejected when the style was built above.
             let _ = primary_jxl_kind.set(
                 wants_scientific_jxl(fmt, ct, pq, Some(cog), bands, st)
@@ -118,14 +119,7 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
             } else {
                 pq.geotiff_write_options()
             };
-            let fallback_nodata;
-            let nodata = match primary_nodata.get() {
-                Some(nd) => nd.as_deref(),
-                None => {
-                    fallback_nodata = resolve_geotiff_nodata(pq, None);
-                    fallback_nodata.as_deref()
-                }
-            };
+            let nodata = resolve_mosaic_nodata(pq, &common);
             let jxl_kind = primary_jxl_kind.get().copied().flatten();
             match try_wrap_geotiff_fmt_with_nodata(
                 data,
@@ -137,7 +131,7 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
                 bbox,
                 epsg,
                 pq.return_mask,
-                nodata,
+                nodata.as_deref(),
                 gt_opts,
             ) {
                 Ok(b) => b,

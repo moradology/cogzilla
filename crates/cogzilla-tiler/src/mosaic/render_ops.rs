@@ -766,10 +766,44 @@ pub async fn render_scene_crs_bbox<S: CogBlockStore>(
     render_bbox_with_request(tiler, cogs, &req).await
 }
 
+/// Track metadata only for assets opened by the fold, preserving lazy First reads.
+#[derive(Debug, Default)]
+pub struct CommonNodata {
+    first: std::sync::OnceLock<Option<String>>,
+    mixed: std::sync::atomic::AtomicBool,
+}
+
+impl CommonNodata {
+    pub fn source(cog: &OpenedCog) -> Option<String> {
+        cog.index
+            .nodata_i64
+            .map(|v| v.to_string())
+            .or_else(|| cog.index.nodata_u64.map(|v| v.to_string()))
+            .or_else(|| cog.index.nodata_f64.map(|v| v.to_string()))
+    }
+
+    pub(crate) fn observe(&self, cogs: &[Arc<OpenedCog>]) {
+        for cog in cogs {
+            let value = Self::source(cog);
+            if self.first.get_or_init(|| value.clone()) != &value {
+                self.mixed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn shared(&self) -> Option<&str> {
+        if self.mixed.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        self.first.get()?.as_deref()
+    }
+}
+
 /// Request parameters needed by mosaic tile rendering and pixel selection.
 #[derive(Debug, Clone)]
 pub struct MosaicTileRenderOpts<'a> {
     pub headers: Option<&'a MosaicHeaders>,
+    pub common_nodata: Option<&'a CommonNodata>,
     pub output_dtype: Option<SampleType>,
     pub pixel_selection: Selection,
     pub nodata: Option<f64>,
@@ -975,6 +1009,9 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
                     opened: None,
                 });
             };
+            if let Some(nd) = opts.common_nodata {
+                nd.observe(&cogs);
+            }
             let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
             let mut scene_bands = treq_style.clone();
             scene_bands.drop_terrain_nodata_height();
@@ -1466,6 +1503,9 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                 let Some(cogs) = cogs else {
                     continue;
                 };
+                if let Some(nd) = opts.common_nodata {
+                    nd.observe(&cogs);
+                }
                 let scene_rule = matches!(scene_fmt, OutputFormat::RawF64).then(|| {
                     cogs.iter()
                         .map(|c| c.index.full_res().sample_type)

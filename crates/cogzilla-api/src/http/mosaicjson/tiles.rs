@@ -260,10 +260,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
             Ok(dtype) => dtype,
             Err(e) => return to_http_response(engine, Err(e), if_none_match),
         };
-    let infer_first = pq.pixel_selection == Selection::First
-        && pq.expr_raw.is_none()
-        && pq.asset_exprs.is_empty()
-        && crate::http::mosaic_render::numeric_mosaic_tile(pq, ext);
+    let infer_first = crate::http::mosaic_render::infer_first_dtype(pq, ext);
     let native_dtype =
         output_dtype.or_else(|| (infer_first && pq.unscale).then_some(SampleType::Float32));
     let Some(tms_def) = cogzilla_tiler::lookup_tms(tms) else {
@@ -417,7 +414,8 @@ pub(super) async fn render_mosaic_endpoint_tile(
 
                 let mut cur_scenes = scenes;
                 let mut tried_unpruned = matches!(mosaic, ResolvedMosaic::MosaicJson(_));
-                let (b, failed) = loop {
+                let (b, failed, common) = loop {
+                    let common = cogzilla_tiler::mosaic::render_ops::CommonNodata::default();
                     let mut failed = Vec::new();
                     let probe_unfilled = !tried_unpruned && pq.pixel_selection == Selection::First;
                     let fast_report = if !native_array && allow_fast
@@ -461,7 +459,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
                             );
                         (report.output.bytes, unfilled)
                     } else {
-                        let rendered = Box::pin(render_mosaic_scenes_styled_with_coverage(engine, &cur_scenes, treq.clone(), pq, first_has_colormap, first_on_one_grid, probe_unfilled, &mut failed, headers.as_ref(), native_dtype.filter(|_| native_array))).await?;
+                        let rendered = Box::pin(render_mosaic_scenes_styled_with_coverage(engine, &cur_scenes, treq.clone(), pq, first_has_colormap, first_on_one_grid, probe_unfilled, &mut failed, (ct == crate::http::format::GEOTIFF_CONTENT_TYPE && !pq.return_mask).then_some(&common), headers.as_ref(), native_dtype.filter(|_| native_array))).await?;
                         (rendered.bytes, rendered.has_unfilled_pixels)
                     };
                     // Two-phase coverage-pruning fallback for `Selection::First`:
@@ -487,7 +485,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
                             continue;
                         }
                     }
-                    break (b, failed);
+                    break (b, failed, common);
                 };
                 let eff_st = headers
                     .as_ref()
@@ -512,6 +510,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
                         auto_fmt,
                         out_dim,
                         buf_bbox,
+                        common: &common,
                         first_cog: first_cogs.first().map(Arc::as_ref),
                         all_assets: cur_scenes.into_iter().flatten(),
                         failed: &failed,
@@ -536,6 +535,7 @@ pub(super) struct MosaicTileFinalizeSpec<'a, I> {
     pub auto_fmt: bool,
     pub out_dim: u32,
     pub buf_bbox: [f64; 4],
+    pub common: &'a cogzilla_tiler::mosaic::render_ops::CommonNodata,
     pub first_cog: Option<&'a cogzilla_tiler::OpenedCog>,
     pub all_assets: I,
     pub failed: &'a [String],
@@ -556,7 +556,11 @@ pub(super) async fn finalize_mosaic_tile_output<I: Iterator<Item = String>>(
         .filter(|a| !spec.failed.contains(a))
         .collect();
     extra_headers.push_assets(&ok_assets);
-    let geotiff_nodata = crate::http::ogc::resolve_geotiff_nodata(pq, spec.first_cog);
+    let geotiff_nodata = if ok_assets.len() == 1 && spec.failed.is_empty() {
+        crate::http::ogc::resolve_geotiff_nodata(pq, spec.first_cog)
+    } else {
+        crate::http::ogc::resolve_mosaic_nodata(pq, spec.common)
+    };
     let (data, out_ct) = try_finalize_image_output_with_nodata(
         raw,
         spec.ct,

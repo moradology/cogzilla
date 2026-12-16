@@ -495,6 +495,7 @@ async fn mosaic_npy_single_band_nodata_matches_cog_for_u8_and_i16() {
         let mut failed = Vec::new();
         let style = req.bands.clone();
         let opts = MosaicTileRenderOpts {
+            common_nodata: None,
             headers: None,
             output_dtype: None,
             pixel_selection: Selection::First,
@@ -795,6 +796,7 @@ async fn unscale_cancellation_cog_tile_expression_and_mosaic_selection() {
         let mut failed = Vec::new();
         let style = req.bands.clone();
         let opts = MosaicTileRenderOpts {
+            common_nodata: None,
             headers: None,
             output_dtype: None,
             pixel_selection: selection,
