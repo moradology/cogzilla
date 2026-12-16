@@ -699,6 +699,7 @@ impl CogIndexBuilder {
             georef: self.georef,
             rpc: None,
             main_ifd_offset: 8,
+            known_incompatible_edition: false,
             ifd_offsets,
             nodata: self.nodata.map(|v| v as f32),
             nodata_f64: self.nodata,

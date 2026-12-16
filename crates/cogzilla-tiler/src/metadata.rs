@@ -377,6 +377,18 @@ pub fn build_cog_validate<S: CogBlockStore>(
             cog.index.main_ifd_offset
         ));
     }
+    if cog.index.known_incompatible_edition {
+        errors.push("GDAL structural metadata reports KNOWN_INCOMPATIBLE_EDITION=YES".into());
+    }
+    // Image directories exclude the masks attached to each level.
+    for (idx, pair) in cog.index.ifd_offsets.windows(2).enumerate() {
+        if pair[1] <= pair[0] {
+            errors.push(format!(
+                "The overview IFD offset at level {} ({}) must exceed the preceding IFD offset ({})",
+                idx + 1, pair[1], pair[0]
+            ));
+        }
+    }
     let first_block_offset = |ifd: &cogzilla_tiff::IfdMeta| -> Option<u64> {
         ifd.tile_offsets.iter().copied().find(|&o| o > 0)
     };
@@ -432,8 +444,6 @@ pub fn build_cog_validate<S: CogBlockStore>(
         ));
     }
 
-    let is_cog = errors.is_empty() && (!strict || warnings.is_empty());
-
     let compression = match full.compression {
         cogzilla_tiff::Compression::None => None,
         cogzilla_tiff::Compression::Lzw => Some("LZW"),
@@ -482,6 +492,7 @@ pub fn build_cog_validate<S: CogBlockStore>(
         })
     };
 
+    let mut previous_decimation = 1;
     let ifds: Vec<serde_json::Value> = cog
         .index
         .ifds
@@ -491,7 +502,14 @@ pub fn build_cog_validate<S: CogBlockStore>(
             let decimation = if level == 0 {
                 0
             } else {
-                (full.width as f64 / ifd.width.max(1) as f64).round() as u32
+                let factor = (full.width as f64 / ifd.width.max(1) as f64).round() as u32;
+                if factor <= 1 {
+                    errors.push(format!("Invalid Decimation {factor} for overview level {level}"));
+                } else if factor <= previous_decimation {
+                    errors.push(format!("Overview decimation factors must be strictly increasing (level {level}: {factor} after {previous_decimation})"));
+                }
+                previous_decimation = factor;
+                factor
             };
             serde_json::json!({
                 "Level": level,
@@ -503,6 +521,7 @@ pub fn build_cog_validate<S: CogBlockStore>(
         })
         .collect();
 
+    let is_cog = errors.is_empty() && (!strict || warnings.is_empty());
     Ok(serde_json::json!({
         "Path": url,
         "Driver": "GTiff",

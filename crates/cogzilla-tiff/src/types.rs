@@ -430,6 +430,8 @@ pub struct CogIndex {
     pub rpc: Option<Box<crate::rpc::RpcCoeffs>>,
     /// Byte offset of the main (first) IFD read from the TIFF/BigTIFF header.
     pub main_ifd_offset: u64,
+    /// GDAL marked the original COG layout as invalidated by a later edit.
+    pub known_incompatible_edition: bool,
     /// Byte offsets of each image IFD corresponding 1:1 with `ifds`.
     pub ifd_offsets: Vec<u64>,
     /// `None` means no explicit GDAL_NODATA tag (NaN is still always treated as nodata).

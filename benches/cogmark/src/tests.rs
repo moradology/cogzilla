@@ -87,6 +87,7 @@ async fn reader_route_passthrough_is_byte_identical_and_non_generic() {
         georef: Georef::Affine,
         rpc: None,
         main_ifd_offset: 8,
+        known_incompatible_edition: false,
         ifd_offsets: vec![8],
         geo_keys: {
             let mut gk = GeoKeys::default();

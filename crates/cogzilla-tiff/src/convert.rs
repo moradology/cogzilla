@@ -428,6 +428,7 @@ pub(crate) fn cog_index(v: ch::CogIndex) -> Result<CogIndex, TiffError> {
         georef,
         rpc: rpc.map(|r| Box::new(rpc_coeffs(r.into_coeffs()))),
         main_ifd_offset,
+        known_incompatible_edition: false,
         ifd_offsets,
         nodata: nodata_f64.map(|v| v as f32),
         nodata_f64,

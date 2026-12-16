@@ -23,7 +23,28 @@ pub mod gtg;
 /// If an IFD or tag array lies beyond `bytes.len()`, returns `Err(TiffError::NeedMoreBytes { required, .. })`.
 pub fn parse_cog(bytes: &[u8]) -> Result<CogIndex, TiffError> {
     let index = ch::parse_cog(bytes).map_err(tiff_error)?;
-    cog_index(index)
+    let mut index = cog_index(index)?;
+    if let Some(range) = ghost_range(&index) {
+        index.known_incompatible_edition =
+            incompatible_edition(&bytes[range.start as usize..range.end as usize]);
+    }
+    Ok(index)
+}
+
+// Never fetch a large gap for a TIFF with a distant first directory.
+fn ghost_range(index: &CogIndex) -> Option<ByteRange> {
+    let start = if index.is_bigtiff { 16 } else { 8 };
+    (start < index.main_ifd_offset && index.main_ifd_offset <= start + 4096).then_some(ByteRange {
+        start,
+        end: index.main_ifd_offset,
+    })
+}
+
+fn incompatible_edition(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"GDAL_STRUCTURAL_METADATA_SIZE=")
+        && bytes
+            .split(|&b| b == b'\n')
+            .any(|line| line.trim_ascii() == b"KNOWN_INCOMPATIBLE_EDITION=YES")
 }
 
 /// Outcome of [`HeaderBytes::parse`].
@@ -108,7 +129,17 @@ impl HeaderBytes {
             .parse(&ch::ParseLimits::default())
             .map_err(tiff_error)?
         {
-            ch::Parse::Complete(index) => Ok(HeaderParse::Complete(Box::new(cog_index(index)?))),
+            ch::Parse::Complete(index) => {
+                let mut index = cog_index(index)?;
+                if let Some(range) = ghost_range(&index) {
+                    let span = ch::ByteRange::from_start_end(range.start, range.end).unwrap();
+                    let Some(bytes) = self.buf.get(span) else {
+                        return Ok(HeaderParse::Incomplete(self.missing(range)));
+                    };
+                    index.known_incompatible_edition = incompatible_edition(bytes);
+                }
+                Ok(HeaderParse::Complete(Box::new(index)))
+            }
             ch::Parse::Incomplete(ranges) => Ok(HeaderParse::Incomplete(
                 ranges
                     .into_iter()
