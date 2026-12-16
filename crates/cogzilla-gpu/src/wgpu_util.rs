@@ -244,11 +244,11 @@ pub(crate) fn with_error_scopes<T>(
     let _scope_guard = ERROR_SCOPE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let out = f();
-    let val_err = pollster::block_on(device.pop_error_scope());
-    let oom_err = pollster::block_on(device.pop_error_scope());
+    let val_err = pollster::block_on(val_scope.pop());
+    let oom_err = pollster::block_on(oom_scope.pop());
     drop(_scope_guard);
     if let Some(err) = oom_err.or(val_err) {
         return Err(GpuError::DeviceError(err.to_string()));
@@ -438,9 +438,9 @@ pub(crate) fn safe_unmap(device: &wgpu::Device, buf: &wgpu::Buffer) {
     let _scope_guard = ERROR_SCOPE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     buf.unmap();
-    let _ = pollster::block_on(device.pop_error_scope());
+    let _ = pollster::block_on(val_scope.pop());
 }
 
 /// Allocate a `STORAGE` buffer of `total_elems` `f32`s with `mapped_at_creation: true`,
@@ -462,7 +462,7 @@ where
     let limits = device.limits();
     let max_bytes = limits
         .max_buffer_size
-        .min(limits.max_storage_buffer_binding_size as u64);
+        .min(limits.max_storage_buffer_binding_size);
     if byte_size > max_bytes {
         return Err(GpuError::InvalidDimensions(format!(
             "{label} {byte_size} B exceeds adapter limit {max_bytes} B"
@@ -477,13 +477,16 @@ where
             mapped_at_creation: true,
         },
     )?;
-    let res = {
+    let mut staging = vec![0.0_f32; total_elems];
+    fill(&mut staging)?;
+    {
         let _unmap = UnmapGuard(&buffer);
-        let mut mapped = buffer.slice(..).get_mapped_range_mut();
-        let dst: &mut [f32] = bytemuck::cast_slice_mut(&mut mapped);
-        fill(dst)
-    };
-    res?;
+        let mut mapped = buffer
+            .slice(..)
+            .get_mapped_range_mut()
+            .map_err(|e| GpuError::BufferMap(e.to_string()))?;
+        mapped.copy_from_slice(bytemuck::cast_slice(&staging));
+    }
     Ok(buffer)
 }
 
@@ -655,7 +658,7 @@ impl GpuCompletionPoller {
                         st.pending > 0
                     };
                     if should_poll {
-                        worker_device.poll(wgpu::Maintain::Poll);
+                        let _ = worker_device.poll(wgpu::PollType::Poll);
                     }
                     let st = lock.lock().unwrap_or_else(|e| e.into_inner());
                     if st.shutdown {
@@ -803,7 +806,9 @@ impl GpuCompletionPoller {
         let _unmap = UnmapGuard(staging_buf);
         let out = {
             let slice = staging_buf.slice(..byte_len);
-            let mapped = slice.get_mapped_range();
+            let mapped = slice
+                .get_mapped_range()
+                .map_err(|e| GpuError::BufferMap(e.to_string()))?;
             f(&mapped)
         };
         drop(_unmap);

@@ -243,8 +243,8 @@ impl GpuTemporalReducer {
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("cogzilla-temporal-pl"),
-            bind_group_layouts: &[&bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
         });
         let mk_pipe =
             |label: &str, entry: &str| create_compute_pipeline(&device, label, &pl, &shader, entry);
@@ -279,7 +279,8 @@ impl GpuTemporalReducer {
 
     fn max_binding_bytes(&self) -> usize {
         let lim = self.device.limits();
-        (lim.max_storage_buffer_binding_size as u64).min(lim.max_buffer_size) as usize
+        lim.max_storage_buffer_binding_size
+            .min(lim.max_buffer_size) as usize
     }
 
     fn ensure_cube_and_meta(

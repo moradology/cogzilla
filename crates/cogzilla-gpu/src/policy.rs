@@ -218,7 +218,7 @@ impl GpuProfile {
             });
             loop {
                 check()?;
-                ctx.device.poll(wgpu::Maintain::Poll);
+                let _ = ctx.device.poll(wgpu::PollType::Poll);
                 check()?;
                 match rx.try_recv() {
                     Ok(()) => return Ok(()),
@@ -246,7 +246,7 @@ impl GpuProfile {
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("cogzilla-cal-noop-pl"),
                 bind_group_layouts: &[],
-                push_constant_ranges: &[],
+                immediate_size: 0,
             });
         let noop_pipeline = ctx
             .device
@@ -336,7 +336,9 @@ impl GpuProfile {
         map_read(&slice, deadline.saturating_duration_since(Instant::now()))?;
         check()?;
         {
-            let mapped = slice.get_mapped_range();
+            let mapped = slice
+                .get_mapped_range()
+                .map_err(|e| GpuError::BufferMap(e.to_string()))?;
             std::hint::black_box(mapped[0]);
             std::hint::black_box(mapped[mapped.len() - 1]);
         }

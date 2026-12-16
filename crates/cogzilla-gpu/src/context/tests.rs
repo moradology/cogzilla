@@ -21,7 +21,7 @@ fn uncaptured_error_marks_context_unhealthy_without_panicking() {
         usage: wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
     });
-    ctx.device.poll(wgpu::Maintain::Wait);
+    let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
 
     assert!(
         !ctx.is_healthy(),
@@ -100,7 +100,7 @@ fn device_destroy_marks_context_unhealthy_and_coalescer_returns_err() {
     // Destroy the wgpu device. Must not panic/abort, must mark unhealthy, and subsequent
     // submissions must return Err so callers can fall back to CPU cleanly.
     ctx.device.destroy();
-    ctx.device.poll(wgpu::Maintain::Wait);
+    let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
     assert!(
         !ctx.is_healthy(),
         "device.destroy() must mark GpuContext unhealthy via device-lost callback"
@@ -225,9 +225,14 @@ fn gpu_adapter_info_from_wgpu_sets_unified_memory_only_for_metal_integrated() {
         vendor: 0x106B,
         device: 1,
         device_type,
+        device_pci_bus_id: String::new(),
         driver: "drv".into(),
         driver_info: "drv-info".into(),
         backend,
+        subgroup_min_size: 0,
+        subgroup_max_size: 0,
+        transient_saves_memory: Some(false),
+        limit_bucket: None,
     };
 
     let apple = GpuAdapterInfo::from_wgpu(

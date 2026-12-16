@@ -19,7 +19,7 @@ pub enum GpuError {
     },
     /// The driver declined device creation.
     #[error("failed to request GPU device: {0}")]
-    RequestDevice(#[from] wgpu::RequestDeviceError),
+    RequestDevice(String),
     /// A GPU buffer could not be mapped.
     #[error("GPU buffer map failed: {0}")]
     BufferMap(String),
@@ -35,6 +35,12 @@ pub enum GpuError {
     /// The device reported an error.
     #[error("GPU device error: {0}")]
     DeviceError(String),
+}
+
+impl From<wgpu::RequestDeviceError> for GpuError {
+    fn from(err: wgpu::RequestDeviceError) -> Self {
+        Self::RequestDevice(err.to_string())
+    }
 }
 
 /// Shared health state for a [`GpuContext`] and all pipelines/coalescers attached to it.
@@ -218,23 +224,22 @@ impl GpuContext {
 
     fn create_instance() -> wgpu::Instance {
         let backends = wgpu::Backends::METAL | wgpu::Backends::VULKAN | wgpu::Backends::DX12;
-        wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
-            ..Default::default()
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
         })
     }
 
     fn enumerate_hardware(instance: &wgpu::Instance, allow_software: bool) -> Vec<wgpu::Adapter> {
-        let mut adapters: Vec<wgpu::Adapter> = instance
-            .enumerate_adapters(
-                wgpu::Backends::METAL | wgpu::Backends::VULKAN | wgpu::Backends::DX12,
-            )
-            .into_iter()
-            .filter(|a| {
-                let dt = a.get_info().device_type;
-                allow_software || dt != wgpu::DeviceType::Cpu
-            })
-            .collect();
+        let mut adapters: Vec<wgpu::Adapter> = pollster::block_on(instance.enumerate_adapters(
+            wgpu::Backends::METAL | wgpu::Backends::VULKAN | wgpu::Backends::DX12,
+        ))
+        .into_iter()
+        .filter(|a| {
+            let dt = a.get_info().device_type;
+            allow_software || dt != wgpu::DeviceType::Cpu
+        })
+        .collect();
         // Prefer DiscreteGpu and IntegratedGpu ahead of VirtualGpu / Other / Cpu.
         adapters.sort_by_key(|a| match a.get_info().device_type {
             wgpu::DeviceType::DiscreteGpu => 0,
@@ -272,6 +277,9 @@ impl GpuContext {
                     .max_storage_buffer_binding_size
                     .min(512 * 1024 * 1024),
                 max_buffer_size: adapter_limits.max_buffer_size.min(512 * 1024 * 1024),
+                max_storage_buffers_per_shader_stage: adapter_limits
+                    .max_storage_buffers_per_shader_stage
+                    .min(16),
                 ..wgpu::Limits::default()
             };
 
@@ -280,9 +288,11 @@ impl GpuContext {
                     label: Some("cogzilla-gpu-device"),
                     required_features: wgpu::Features::empty(),
                     required_limits: limits,
+                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
                     memory_hints: wgpu::MemoryHints::Performance,
+                    trace: wgpu::Trace::Off,
+                    default_queue: wgpu::QueueDescriptor::default(),
                 },
-                None,
             ))?;
             (device, queue, info)
         };
@@ -290,7 +300,7 @@ impl GpuContext {
         let health = Arc::new(GpuHealth::new());
         {
             let h = Arc::clone(&health);
-            device.on_uncaptured_error(Box::new(move |err| {
+            device.on_uncaptured_error(Arc::new(move |err| {
                 h.mark_unhealthy(format!("uncaptured wgpu error: {err}"));
             }));
         }
@@ -353,7 +363,7 @@ impl GpuContext {
 
     /// Block until all currently queued device callbacks (including error/lost callbacks) settle.
     pub fn poll_wait(&self) {
-        self.device.poll(wgpu::Maintain::Wait);
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 
     #[inline]

@@ -94,11 +94,14 @@ fn rescale_byte(val: f32, start: f32, end: f32, scale: f32, offset: f32) -> u32 
         return u32(offset);
     }
     if (scale == 0.0) {
-        // WGSL lacks f64. Halve large endpoints before subtraction to avoid
-        // overflow, and divide tiny spans directly before multiplying by 255.
-        let factor = select(1.0, 0.5, max(abs(start), abs(end)) > 1e38);
-        let lo = start * factor;
-        let share = (val * factor - lo) / (end * factor - lo);
+        // WGSL lacks f64, and Metal fast-math turns `a / b` into `a * rcp(b)` with flush-to-zero
+        // on subnormals (`1.0 / 1.5e38 < FLT_MIN` flushes to 0). Shifting large endpoints down by
+        // 2^-16 keeps both `hi - lo` finite and `1.0 / (hi - lo)` well above `FLT_MIN`.
+        let shift = select(0, -16, max(abs(start), abs(end)) > 1e35);
+        let lo = ldexp(start, shift);
+        let hi = ldexp(end, shift);
+        let v = ldexp(val, shift);
+        let share = (v - lo) / (hi - lo);
         return u32(clamp(share, 0.0, 1.0) * (255.0 - offset) + offset);
     }
     return u32(clamp((val - start) * scale + offset, offset, 255.0));

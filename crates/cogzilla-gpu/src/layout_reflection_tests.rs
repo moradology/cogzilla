@@ -430,7 +430,7 @@ fn check_metal_translation(module: &naga::Module) {
         if let Some(binding) = &global.binding {
             let slot = bindings.resources.len() as u8;
             bindings.resources.insert(
-                binding.clone(),
+                *binding,
                 msl::BindTarget {
                     buffer: Some(slot),
                     ..Default::default()
