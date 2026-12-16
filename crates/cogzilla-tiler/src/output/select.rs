@@ -324,6 +324,10 @@ mod compat {
         fn asset_band_count(&self) -> u16;
         fn asset_sample_type(&self) -> SampleType;
         fn asset_scale_offset(&self, band_0based: usize) -> (f32, f32);
+        fn asset_scale_offset_f64(&self, band: usize) -> (f64, f64) {
+            let (s, o) = self.asset_scale_offset(band);
+            (f64::from(s), f64::from(o))
+        }
         fn asset_nodata_f64(&self) -> Option<f64>;
         fn asset_as_cog(&self) -> Option<&cogzilla_io::OpenedCog>;
     }
@@ -336,9 +340,13 @@ mod compat {
             self.index.full_res().sample_type
         }
         fn asset_scale_offset(&self, band_0based: usize) -> (f32, f32) {
+            let (s, o) = self.asset_scale_offset_f64(band_0based);
+            (s as f32, o as f32)
+        }
+        fn asset_scale_offset_f64(&self, band_0based: usize) -> (f64, f64) {
             (
-                self.index.scales.get(band_0based).copied().unwrap_or(1.0),
-                self.index.offsets.get(band_0based).copied().unwrap_or(0.0),
+                self.index.band_scale_f64(band_0based),
+                self.index.band_offset_f64(band_0based),
             )
         }
         fn asset_nodata_f64(&self) -> Option<f64> {
@@ -360,11 +368,15 @@ mod compat {
             self.sample_type()
         }
         fn asset_scale_offset(&self, band_0based: usize) -> (f32, f32) {
+            let (s, o) = self.asset_scale_offset_f64(band_0based);
+            (s as f32, o as f32)
+        }
+        fn asset_scale_offset_f64(&self, band_0based: usize) -> (f64, f64) {
             match self {
-                crate::stac::StacRasterAsset::Cog(cog) => cog.asset_scale_offset(band_0based),
+                crate::stac::StacRasterAsset::Cog(cog) => cog.asset_scale_offset_f64(band_0based),
                 #[cfg(feature = "zarr")]
                 crate::stac::StacRasterAsset::Zarr(z) => {
-                    z.meta.scale_offset().unwrap_or((1.0, 0.0))
+                    z.meta.scale_offset_f64().unwrap_or((1.0, 0.0))
                 }
                 #[cfg(not(feature = "zarr"))]
                 crate::stac::StacRasterAsset::_Phantom(_, never) => match *never {},

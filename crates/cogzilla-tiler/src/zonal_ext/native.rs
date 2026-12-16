@@ -32,7 +32,7 @@ use crate::work::{
 };
 use crate::zonal_native::{
     ExactGeomContext, ExactWindowAdmission, ExactWindowCaps, TileWindow, admit_exact_window,
-    empty_zonal_stats_json, needed_expr_bands, scale_offset, stitch_parallel,
+    empty_zonal_stats_json, needed_expr_bands, scale_offset_f64, stitch_parallel,
 };
 #[cfg(feature = "mosaic")]
 use crate::zonal_native::{MAX_EXACT_BLOCKS, band_description, select_default_bands};
@@ -295,7 +295,7 @@ pub async fn compute_native_exact_multi_cog_expr_stats<S: CogBlockStore>(
                             .nodata_f64
                             .or_else(|| asset_cog.index.nodata.map(f64::from))
                     }),
-                    scale_off: scale_offset(asset_cog, b0, unscale),
+                    scale_off: scale_offset_f64(asset_cog, b0, unscale),
                 },
             )?;
             Ok::<_, cogzilla_rt::WorkError>((*b1, px))
@@ -672,7 +672,7 @@ pub(crate) async fn compute_native_exact_mosaic_fold_stats_with_style<S: CogBloc
                     tile_w: win.tw,
                     tile_h: win.th,
                     eff_nodata,
-                    scale_off: scale_offset(asset_cog, b0, unscale),
+                    scale_off: scale_offset_f64(asset_cog, b0, unscale),
                 },
                 dst_plane,
             )?;

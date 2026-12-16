@@ -172,7 +172,7 @@ fn band_refs_handles_chunky_planar_and_multi_cog_layouts_and_unscale() {
         u_cols: vec![0.0, 1.0],
         v_rows: vec![0.0, 1.0],
     };
-    let scale_offsets = [(2.0f32, 10.0f32), (0.5, -3.0)];
+    let scale_offsets = [(2.0f64, 10.0f64), (0.5, -3.0)];
 
     // 1. Single-COG chunky with 2 bands
     let chunky_tile = Arc::new(DecodedTile {
@@ -438,7 +438,7 @@ fn dem_dxy_and_dem_math_refs_cache_and_scale_correctly() {
         bands: vec![make_const_band(2, 2, 3.0), make_const_band(2, 2, 4.0)],
     });
     let tiles = vec![vec![Some(tile)]];
-    let so = [(2.0f32, 1.0f32), (1.0f32, 0.0f32)];
+    let so = [(2.0f64, 1.0f64), (1.0f64, 0.0f64)];
     let mut p = default_params(2, 2, 2, 2, &cmap, &tiles);
     p.band_scale_offsets = &so;
     p.apply_source_unscale = true;
@@ -881,7 +881,7 @@ fn nearest_grid_bit_identical_across_dtypes_seams_missing_blocks_scale_override_
                 u_cols: us.clone(),
                 v_rows: vs.clone(),
             };
-            let so = [(2.5f32, -10.0f32)];
+            let so = [(2.5f64, -10.0f64)];
             let mut p = default_params(us.len(), vs.len(), 8, 8, &cmap, &tiles_grid);
             p.ifd_tile_width = 4;
             p.ifd_tile_height = 4;
@@ -964,7 +964,7 @@ fn nearest_grid_bit_identical_across_dtypes_seams_missing_blocks_scale_override_
         u_cols: vec![-0.6, 0.0, 0.4, 1.2, 2.0, 3.0, 3.6],
         v_rows: vec![0.0, 0.2, 1.0, 1.6],
     };
-    let so = [(0.5f32, 3.0f32); 6];
+    let so = [(0.5f64, 3.0f64); 6];
     let mut p_dt = default_params(7, 4, 4, 2, &dtype_cmap, &dtype_tiles);
     p_dt.ifd_tile_width = 4;
     p_dt.ifd_tile_height = 2;
@@ -994,7 +994,7 @@ fn nearest_grid_bit_identical_across_dtypes_seams_missing_blocks_scale_override_
         u_cols: vec![0.0, 1.0],
         v_rows: vec![0.0, 1.0],
     };
-    let c_so = [(2.0f32, 1.0f32)];
+    let c_so = [(2.0f64, 1.0f64)];
     let mut p_c = default_params(2, 2, 2, 2, &c_cmap, &ctiles);
     p_c.resample = ResampleMode::Nearest;
     p_c.nodata_override = Some(9.0);

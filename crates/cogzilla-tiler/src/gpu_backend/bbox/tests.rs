@@ -1171,3 +1171,16 @@ fn large_slab_rebases_different_plan_origins_before_narrowing() {
         assert_eq!(v, [0.0, 1.0]);
     }
 }
+
+#[test]
+fn unscale_cancellation_requires_gpu_fallback() {
+    let band = make_f32_band(2, 2, |x, y| if (x, y) == (1, 0) { 7. } else { 1. });
+    let blocks = [Some(&band)];
+    let src = BandSource::new(2, 2, 2, 2, 0, 0, 1, 1, &blocks)
+        .with_nodata_override(Some(7.))
+        .with_scale_offset_f64(-16_777_216., 16_777_217.);
+    assert_eq!(
+        GpuEligibility::sources(&[src], GpuOp::FusedColormapBilinear),
+        GpuEligibility::Fallback(GpuFallbackReason::PrecisionDomainExceeded)
+    );
+}

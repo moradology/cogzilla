@@ -346,6 +346,87 @@ mod async_tests {
     }
 
     #[tokio::test]
+    async fn unscale_cancellation_zarr_expression() {
+        let mem = MemoryByteStore::new();
+        let uri = "mem://packed.zarr";
+        let builder = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
+            .array_meta(
+                "temp",
+                &[2, 2],
+                &[2, 2],
+                "<i2",
+                &["y", "x"],
+                json!(7),
+                json!({"scale_factor":-16777216.0,"add_offset":16777217.0}),
+            )
+            .chunk(
+                "temp",
+                &[0, 0],
+                [1i16, 7, 1, 1]
+                    .into_iter()
+                    .flat_map(i16::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            );
+        insert_fixture(&mem, uri, builder);
+        let asset = open_test_asset(&mem, uri, "temp").await;
+        let sel_var = asset.selected_variable();
+        let selection = ZarrBandSelection::Single(asset.pinned.clone());
+        let opts = ZarrRenderOpts {
+            unscale: true,
+
+            resample: ResampleMode::Nearest,
+            ..Default::default()
+        };
+        let spec = ZarrRenderSpec {
+            expr: Some(crate::ExprProgram::compile("b1*2+3").unwrap()),
+            ..Default::default()
+        };
+        let caps = ZarrCaps::default();
+
+        let exec_ctx = ZarrExecCtx {
+            var: ZarrVarCtx {
+                caches: &asset.caches,
+                store: &asset.store,
+                sel_var: &sel_var,
+            },
+            gpu: None,
+            stats: None,
+            store_url: &asset.store_url,
+            revision: &asset.revision,
+        };
+        let base_target = ZarrTileTarget {
+            geo: &asset.geo,
+            selection: &selection,
+            tms_id: "WorldCRS84Quad",
+            tms_epsg: 4326,
+            coord: TileCoord::new(2, 4, 1),
+            dst_crs: &CrsModel::WGS84,
+            tile_bounds: [0.0, 0.0, 2.0, 2.0],
+            tile_size: 2,
+            out_dim: 2,
+            buffer: 0.0,
+            opts: &opts,
+            spec: &spec,
+            fmt: OutputFormat::Npy,
+        };
+
+        let (npy, _) = render_zarr_tile_with_ctx(exec_ctx, &base_target, &caps)
+            .await
+            .unwrap();
+        let start = 10 + usize::from(u16::from_le_bytes([npy[8], npy[9]]));
+        let vals: Vec<_> = npy[start..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
+            .collect();
+        assert_eq!([vals[0], vals[2], vals[3]], [5.; 3]);
+        assert_eq!(&vals[4..], &[f32::MAX, f32::MIN, f32::MAX, f32::MAX]);
+    }
+    #[tokio::test]
     async fn render_zarr_tile_fast_256_complex64_amplitude_and_phase() {
         let mem = MemoryByteStore::new();
         let uri = "mem://zarr-tile-test/render-c64.zarr";

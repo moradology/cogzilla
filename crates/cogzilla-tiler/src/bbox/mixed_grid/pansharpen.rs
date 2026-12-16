@@ -32,8 +32,8 @@ use super::{le_bytes_to_f32_vec, pad_bbox_for_halo, slot_band_at, wrap_raw_or_np
 fn build_band_source<'a>(
     grid: &'a ResolvedCogGrid,
     refs: &'a [Option<&'a cogzilla_codec::DecodedBand>],
-    sc: f32,
-    off: f32,
+    sc: f64,
+    off: f64,
     nodata_override: Option<f64>,
 ) -> cogzilla_kernel::BandSource<'a> {
     cogzilla_kernel::BandSource::new(
@@ -48,7 +48,7 @@ fn build_band_source<'a>(
         refs,
     )
     .with_nodata_override(nodata_override)
-    .with_scale_offset(sc, off)
+    .with_scale_offset_f64(sc, off)
 }
 
 pub(crate) struct PansharpenStripParams<'a> {

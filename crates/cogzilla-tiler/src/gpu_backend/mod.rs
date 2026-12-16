@@ -946,17 +946,6 @@ fn zarr_hash_state() -> ahash::RandomState {
 }
 
 #[inline]
-fn canonical_f32_bits(v: f32) -> u32 {
-    if v.is_nan() {
-        f32::NAN.to_bits()
-    } else if v == 0.0 {
-        0.0f32.to_bits()
-    } else {
-        v.to_bits()
-    }
-}
-
-#[inline]
 fn canonical_f64_bits(v: f64) -> u64 {
     if v.is_nan() {
         f64::NAN.to_bits()
@@ -974,10 +963,10 @@ fn hash_band_overrides(h: &mut impl std::hash::Hasher, src: &BandSource<'_>) {
     } else {
         h.write_u8(0);
     }
-    if let Some((sc, off)) = src.scale_offset() {
+    if let Some((sc, off)) = src.scale_offset_f64() {
         h.write_u8(1);
-        h.write_u32(canonical_f32_bits(sc));
-        h.write_u32(canonical_f32_bits(off));
+        h.write_u64(canonical_f64_bits(sc));
+        h.write_u64(canonical_f64_bits(off));
     } else {
         h.write_u8(0);
     }

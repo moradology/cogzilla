@@ -30,7 +30,9 @@ pub(crate) fn point_describe(prog: &PointProgram, band_descriptions: &[String]) 
     cogzilla_kernel::point_expr::describe(prog, band_descriptions)
 }
 #[cfg(feature = "expr-vm")]
-pub(crate) use cogzilla_kernel::{band_math_blocks, render_expr_vm};
+pub(crate) use cogzilla_kernel::{
+    band_math_blocks_with_f64_scale as band_math_blocks, render_expr_vm,
+};
 
 /// Stub expression program used when `cogzilla-tiler` is built without the `expr-vm` feature.
 /// All compilation entry points return an error explaining that `expr-vm` is disabled.
@@ -193,7 +195,7 @@ pub(crate) fn band_math_blocks(
     _inputs: &[(
         &[Option<&cogzilla_codec::DecodedBand>],
         Option<f64>,
-        Option<(f32, f32)>,
+        Option<(f64, f64)>,
     )],
 ) -> Vec<Option<cogzilla_codec::DecodedBand>> {
     Vec::new()
