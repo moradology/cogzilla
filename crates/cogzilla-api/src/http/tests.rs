@@ -823,7 +823,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
         if ok {
             assert!(r.is_ok());
         } else {
-            assert!(matches!(r, Err(TilerError::NotFound(_))));
+            assert!(matches!(r, Err(TilerError::OutOfBounds(_))));
         }
     }
 

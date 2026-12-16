@@ -433,9 +433,6 @@ async fn handle_cog_wms_inner(
                     Err(TilerError::OutOfBounds(_)) => {
                         serde_json::json!({ "values": vec![serde_json::Value::Null; bands.max(1)] })
                     }
-                    Err(TilerError::NotFound(why)) if why.contains("is outside dataset bounds") => {
-                        serde_json::json!({ "values": vec![serde_json::Value::Null; bands.max(1)] })
-                    }
                     Err(e) => return Err(e),
                 };
                 let body =
@@ -520,7 +517,6 @@ async fn handle_cog_wms_inner(
             let rendered = match rendered {
                 Ok(data) => Some(data),
                 Err(TilerError::OutOfBounds(_)) => None,
-                Err(TilerError::NotFound(why)) if why.contains("is outside dataset bounds") => None,
                 Err(e) => return Err(e),
             };
             let pixels = out_w as usize * out_h as usize;

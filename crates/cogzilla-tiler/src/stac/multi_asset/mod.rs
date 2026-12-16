@@ -167,7 +167,7 @@ async fn sample_slot_plane_mode_inner<S: CogBlockStore, Z: cogzilla_io::ByteStor
                     crate::ortho::wgs84_bounds_for_dst_bbox(params.eff_crs, params.eff_bbox),
                 )
             {
-                return Err(TilerError::NotFound(
+                return Err(TilerError::OutOfBounds(
                     "request is outside Zarr asset bounds".into(),
                 ));
             }

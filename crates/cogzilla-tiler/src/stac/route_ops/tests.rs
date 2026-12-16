@@ -599,7 +599,7 @@ async fn check_stac_tile_bounds_native_in_and_out_of_bounds() {
     )
     .expect_err("SW quadrant must be NotFound");
     assert!(
-        matches!(err, TilerError::NotFound(ref msg) if msg.contains("is outside dataset bounds")),
+        matches!(err, TilerError::OutOfBounds(ref msg) if msg.contains("is outside dataset bounds")),
         "got {err:?}"
     );
 }
@@ -653,7 +653,7 @@ async fn check_stac_tile_bounds_native_non_cog_tms_and_matrix_validation() {
     )
     .expect_err("out-of-matrix tile should fail");
     assert!(
-        matches!(err_oob, TilerError::NotFound(ref msg) if msg.contains("outside WebMercatorQuad matrix")),
+        matches!(err_oob, TilerError::OutOfBounds(ref msg) if msg.contains("outside WebMercatorQuad matrix")),
         "got {err_oob:?}"
     );
 }
@@ -708,7 +708,7 @@ async fn check_stac_tile_bounds_native_multi_epoch_union_vs_intersection() {
         &ortho,
     )
     .expect_err("NW quadrant must fail Intersection");
-    assert!(matches!(err_inter, TilerError::NotFound(_)));
+    assert!(matches!(err_inter, TilerError::OutOfBounds(_)));
 
     // NE quadrant (z=1, x=1, y=0) intersects both epochs.
     check_stac_tile_bounds_native(

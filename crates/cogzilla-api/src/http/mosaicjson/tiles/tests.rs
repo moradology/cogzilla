@@ -122,8 +122,8 @@ fn handle_empty_mosaic_tile_errors_when_not_empty_as_200_and_encodes_png_geotiff
     let err_oob = handle_empty_mosaic_tile(&small_mj, &oob_spec, &default_rgb_style(), &pq, None)
         .unwrap_err();
     assert!(
-        matches!(err_oob, TilerError::NotFound(_)),
-        "expected NotFound outside bounds, got {err_oob:?}"
+        matches!(err_oob, TilerError::OutOfBounds(_)),
+        "expected OutOfBounds outside bounds, got {err_oob:?}"
     );
 
     let cat = empty_resolved_mosaic();

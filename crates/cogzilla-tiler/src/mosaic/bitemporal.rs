@@ -1150,7 +1150,7 @@ pub async fn prepare_temporal_tile_plan(
     let buf_bbox = tms_def
         .tile_bounds(z, x, y, buffer, query_ts)
         .ok_or_else(|| {
-            TilerError::NotFound(format!("tile coordinate ({tms}/{z}/{x}/{y}) out of range"))
+            TilerError::OutOfBounds(format!("tile coordinate ({tms}/{z}/{x}/{y}) out of range"))
         })?;
     let dst_crs = tms_def.crs_model()?;
     let out_dim = (query_ts as f32 + 2.0 * buffer).round() as u32;

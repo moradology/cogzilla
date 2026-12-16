@@ -60,6 +60,31 @@ fn zarr_cache_key_separates_none_and_some_zero_nodata() {
         None,
     );
     assert_ne!(k_even, k_odd);
+
+    // Group/variable names containing ':' must never collide across the delimiter.
+    let k_split_a = zarr_rescale_cache_key(
+        "etag-1",
+        Some("a:b"),
+        "c",
+        Some(0),
+        false,
+        None,
+        None,
+        &ZarrRenderSpec::default(),
+        None,
+    );
+    let k_split_b = zarr_rescale_cache_key(
+        "etag-1",
+        Some("a"),
+        "b:c",
+        Some(0),
+        false,
+        None,
+        None,
+        &ZarrRenderSpec::default(),
+        None,
+    );
+    assert_ne!(k_split_a, k_split_b);
 }
 
 #[cfg(feature = "zarr")]

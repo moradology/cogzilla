@@ -624,7 +624,7 @@ async fn discretize_temporal_profile_native_grid_and_geodesic_paths() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err, TilerError::NotFound(_)));
+    assert!(matches!(err, TilerError::OutOfBounds(_)));
 
     // 3. NativeGrid when catalog points to a missing COG surfaces fetch error.
     let broken_cat = TemporalPointCatalog::new(vec![TimedScene {

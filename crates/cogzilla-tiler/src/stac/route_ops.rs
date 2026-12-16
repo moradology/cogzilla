@@ -266,7 +266,7 @@ pub fn check_stac_tile_bounds_native<S: CogBlockStore>(
             tms_def.ok_or_else(|| TilerError::BadRequest(format!("unsupported TMS '{tms}'")))?;
         td.tile_bounds(coord.z, coord.x, coord.y, buffer, tile_size)
             .ok_or_else(|| {
-                TilerError::NotFound(format!(
+                TilerError::OutOfBounds(format!(
                     "Tile {}/{}/{} is outside {tms} matrix",
                     coord.z, coord.x, coord.y
                 ))
@@ -294,7 +294,7 @@ pub fn check_stac_tile_bounds_native<S: CogBlockStore>(
         let b = assets[0]
             .wgs84_bounds_with_ortho(tiler, ortho)
             .unwrap_or([-180.0, -90.0, 180.0, 90.0]);
-        return Err(TilerError::NotFound(format!(
+        return Err(TilerError::OutOfBounds(format!(
             "Tile {tms}/{}/{}/{} is outside dataset bounds [{:.6}, {:.6}, {:.6}, {:.6}]",
             coord.z, coord.x, coord.y, b[0], b[1], b[2], b[3]
         )));

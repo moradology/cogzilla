@@ -44,7 +44,7 @@ fn normalize_batch_coords_rejects_out_of_range_wgs84_with_explicit_epsg4326() {
     // Single-point coord_to_lonlat also rejects out-of-range latitudes.
     assert!(matches!(
         crate::geo::coord_to_lonlat(0.0, 200.0, Some(&wgs84)),
-        Err(TilerError::NotFound(_))
+        Err(TilerError::OutOfBounds(_))
     ));
 }
 

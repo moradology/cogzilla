@@ -273,7 +273,7 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
     let (cols, rows, target_epsg, base_tile_size) =
         if let Some(tms_def) = cogzilla_tms::lookup_tms(tms_id) {
             let Some(m) = tms_def.matrix(tile.z) else {
-                return Err(TilerError::NotFound(format!(
+                return Err(TilerError::OutOfBounds(format!(
                     "zoom level z={} is not defined for tile matrix set '{}'",
                     tile.z, tms_id
                 )));
@@ -287,7 +287,7 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
             )
         } else {
             if tile.z > 30 {
-                return Err(TilerError::NotFound(format!(
+                return Err(TilerError::OutOfBounds(format!(
                     "zoom level z={} exceeds maximum supported zoom (30)",
                     tile.z
                 )));
@@ -296,7 +296,7 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
             (rows, rows, 3857u16, 256u32)
         };
     if (tile.x as u64) >= cols || (tile.y as u64) >= rows {
-        return Err(TilerError::NotFound(format!(
+        return Err(TilerError::OutOfBounds(format!(
             "tile coordinate ({}, {}) out of range for {tms_id} z={} (expected x < {cols}, y < {rows})",
             tile.x, tile.y, tile.z
         )));

@@ -91,7 +91,7 @@ fn build_points_and_profile_response_json_format_and_reject_empty_profile() {
     let oob_mat = make_matrix(vec![vec![f64::NAN]], 1, 0);
     assert!(matches!(
         build_profile_response_json(&prof, &oob_mat),
-        Err(TilerError::NotFound(_))
+        Err(TilerError::OutOfBounds(_))
     ));
 }
 

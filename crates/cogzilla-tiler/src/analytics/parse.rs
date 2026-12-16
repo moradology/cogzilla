@@ -151,7 +151,7 @@ pub fn build_profile_response_json(
     matrix: &SampledPointMatrix,
 ) -> Result<serde_json::Value, TilerError> {
     if prof.lonlat_pts.is_empty() || matrix.in_bounds_points == 0 {
-        return Err(TilerError::NotFound(
+        return Err(TilerError::OutOfBounds(
             "profile transect is completely outside dataset bounds".into(),
         ));
     }

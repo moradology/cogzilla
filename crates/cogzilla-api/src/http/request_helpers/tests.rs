@@ -105,11 +105,11 @@ fn build_tile_geobox_handles_integer_fractional_named_tms_and_oob() {
     let err = build_tile_geobox(crs84, "WorldCRS84Quad", 0, 99, 0, 256, 0.0)
         .err()
         .unwrap();
-    assert!(matches!(err, TilerError::NotFound(_)));
+    assert!(matches!(err, TilerError::OutOfBounds(_)));
     let err_frac = build_tile_geobox(crs84, "WorldCRS84Quad", 0, 99, 0, 256, 0.5)
         .err()
         .unwrap();
-    assert!(matches!(err_frac, TilerError::NotFound(_)));
+    assert!(matches!(err_frac, TilerError::OutOfBounds(_)));
 
     // Internal algorithm halo may push total margin past the 256px user buffer cap.
     let margin = cogzilla_tiler::HalfPixels::from_f64(256.0)

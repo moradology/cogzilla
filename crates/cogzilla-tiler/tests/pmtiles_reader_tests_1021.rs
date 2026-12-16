@@ -414,7 +414,7 @@ mod io_tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(ooz_sample, TilerError::NotFound(_)));
+        assert!(matches!(ooz_sample, TilerError::OutOfBounds(_)));
 
         // Point elevation query past WebMercator latitude limit -> NotFound
         let oob_sample = sample_pmtiles_point_elevation(
@@ -422,7 +422,7 @@ mod io_tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(oob_sample, TilerError::NotFound(_)));
+        assert!(matches!(oob_sample, TilerError::OutOfBounds(_)));
 
         // Render decoded terrain tile to PNG via render_pmtiles_decoded
         let engine_stats = EngineStats::default();

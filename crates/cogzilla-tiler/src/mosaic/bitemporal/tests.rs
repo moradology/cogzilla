@@ -508,7 +508,7 @@ async fn prepare_temporal_tile_plan_validates_inputs_and_resolves_3857_and_4326(
     )
     .await
     .unwrap_err();
-    assert!(matches!(err, TilerError::NotFound(_)));
+    assert!(matches!(err, TilerError::OutOfBounds(_)));
 
     // Valid WebMercatorQuad with scale=2 (512px) and buffer=4 -> out_dim = 520.
     let plan = prepare_temporal_tile_plan(

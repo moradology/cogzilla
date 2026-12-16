@@ -263,7 +263,7 @@ async fn fanout_stac_point_queries_preserves_order_and_footprint_modes() {
     )
     .await
     .expect_err("union rejects total miss");
-    assert!(matches!(all_miss, TilerError::NotFound(_)));
+    assert!(matches!(all_miss, TilerError::OutOfBounds(_)));
 }
 
 #[test]

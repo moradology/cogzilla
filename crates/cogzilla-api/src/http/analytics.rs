@@ -532,7 +532,9 @@ pub(super) async fn handle_mosaic_catalog_profile(
                 None
             }
             .ok_or_else(|| {
-                TilerError::NotFound("profile transect is completely outside mosaic bounds".into())
+                TilerError::OutOfBounds(
+                    "profile transect is completely outside mosaic bounds".into(),
+                )
             })?;
             let cog = engine
                 .store
