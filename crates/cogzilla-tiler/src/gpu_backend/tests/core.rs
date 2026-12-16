@@ -1252,6 +1252,16 @@ fn gpu_expr_vm_integer_exact_ops_match_cpu_1284() {
                     "{expr} b1={}: cpu=NaN gpu={gpu_v}",
                     i16_vals[i]
                 );
+            } else if expr == "b1**3" && cpu_v.abs() > 16_777_216.0 {
+                // rastermath 0.2 evaluates small_pow(x, 3) via f64::powi(3) as f32 (single
+                // rounding), whereas WGSL f32 repeated squaring rounds x*x before *x; outside
+                // f32's 24-bit exact integer range they can differ by 1 ULP.
+                let ulp = gpu_v.to_bits().abs_diff(cpu_v.to_bits());
+                assert!(
+                    ulp <= 1,
+                    "{expr} b1={}: gpu={gpu_v} != cpu={cpu_v} ({ulp} ULP)",
+                    i16_vals[i]
+                );
             } else {
                 assert_eq!(
                     gpu_v, cpu_v,
