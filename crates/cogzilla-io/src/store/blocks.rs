@@ -5,9 +5,9 @@ use crate::backend::{IoError, TileByteReq};
 use crate::byte_store::ByteStore;
 use crate::cache::{BlockKey, InFlightGuard, LookupResult, SingleflightBlockCache};
 use cogzilla_codec::{
-    AlphaKind, BandData, DecodedTile, TileNodata, apply_alpha_band_to_tile, apply_mask_to_tile,
+    BandData, DecodedTile, TileNodata, apply_alpha_band_to_tile, apply_mask_to_tile,
     decode_mask_tile_rows, decode_tile_rows_exact_unmasked as decode_tile_rows_unmasked,
-    decode_tile_rows_with_mode, unpremultiply_alpha_band_on_tile,
+    decode_tile_rows_with_mode,
 };
 use cogzilla_tiff::{
     CogIndex, IfdMeta, MaskBlockPlan, MaskOverlapPiece, PlanarConfig, SidecarTileRange, TiffError,
@@ -323,16 +323,6 @@ fn apply_sidecar_bytes_to_tile(
         let _ = byte_order;
         let alpha_tile = decode_tile_rows_unmasked(abytes, &ifd.layout, None, rows)?;
         if let Some(ab) = alpha_tile.bands.first() {
-            if matches!(ifd.alpha_channel(), Some((_, AlphaKind::Associated))) {
-                let base_samples =
-                    (ifd.samples_per_pixel as usize).saturating_sub(ifd.extra_samples.len());
-                let per_plane = ((ifd.tiles_across as usize) * (ifd.tiles_down as usize)).max(1);
-                let is_color_plane =
-                    tile_idx.is_some_and(|tidx| (tidx as usize) / per_plane < base_samples);
-                if is_color_plane {
-                    unpremultiply_alpha_band_on_tile(tile, ab, ifd.layout.sample_type);
-                }
-            }
             apply_alpha_band_to_tile(tile, ab);
         }
     }

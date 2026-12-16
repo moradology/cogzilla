@@ -242,8 +242,7 @@ fn internal_transparency_mask_applies_to_slice_and_ranged_decode() {
         .unwrap();
 
     // Pixel 0: valid data (16_777_216) & mask=1 -> valid
-    // Pixel 1: GDAL_NODATA value (16_777_217) & mask=1 -> valid (#3109: internal mask IFD
-    // takes exclusive precedence over dataset GDAL_NODATA, matching GDAL RFC 15)
+    // Pixel 1: nodata sentinel (16_777_217) & mask=1 -> invalid with exact value preserved
     // Pixel 2: valid data (16_777_218) & mask=0 -> invalid with exact value preserved
     let expected = [
         Sample {
@@ -252,7 +251,7 @@ fn internal_transparency_mask_applies_to_slice_and_ranged_decode() {
         },
         Sample {
             value: SampleValue::U32(16_777_217),
-            valid: true,
+            valid: false,
         },
         Sample {
             value: SampleValue::U32(16_777_218),

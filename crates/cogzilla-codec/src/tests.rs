@@ -2099,37 +2099,3 @@ fn ycbcr_420_right_edge_matches_libjpeg_in_tiles_and_standalone_images() {
         );
     }
 }
-
-#[test]
-fn associated_alpha_extra_samples_1_unpremultiplies_to_straight_rgb_3100() {
-    // #3100 minimal reproducer: 1x1 UInt8 RGBA with ExtraSamples=1 (associated/premultiplied)
-    // pixel (32, 16, 8, 85) -> straight RGB (96, 48, 24, 85), while ExtraSamples=2 stays (32, 16, 8, 85).
-    let raw = [32u8, 16, 8, 85];
-    let make_layout = |es: u16| BlockLayout {
-        tile_width: 1,
-        tile_height: 1,
-        samples_per_pixel: 4,
-        sample_type: SampleType::Uint8,
-        compression: Compression::None,
-        predictor: Predictor::None,
-        planar_config: PlanarConfig::Chunky,
-        byte_order: ByteOrder::Little,
-        photometric: 2,
-        extra_samples: vec![es],
-        is_stripped: false,
-        ycbcr: None,
-        jpeg_tables: None,
-    };
-
-    let assoc = decode_tile(&raw, &make_layout(1), None).expect("decode associated alpha");
-    assert_eq!(assoc.bands[0].data.get_f32(0), 96.0);
-    assert_eq!(assoc.bands[1].data.get_f32(0), 48.0);
-    assert_eq!(assoc.bands[2].data.get_f32(0), 24.0);
-    assert_eq!(assoc.bands[3].data.get_f32(0), 85.0);
-
-    let unassoc = decode_tile(&raw, &make_layout(2), None).expect("decode unassociated alpha");
-    assert_eq!(unassoc.bands[0].data.get_f32(0), 32.0);
-    assert_eq!(unassoc.bands[1].data.get_f32(0), 16.0);
-    assert_eq!(unassoc.bands[2].data.get_f32(0), 8.0);
-    assert_eq!(unassoc.bands[3].data.get_f32(0), 85.0);
-}

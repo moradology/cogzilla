@@ -286,17 +286,17 @@ fn gpu_eligibility_guards_modes_scales_bands_scenes_formula_and_expr() {
 
 #[test]
 fn styled_pixel_output_for_lut_routes_indexed_rgba_and_unsupported_formats() {
-    // Viridis has 256 distinct RGB entries -> must route through exact Rgba8 (#3269).
+    // Non-grayscale palettes route through IndexedU8 to match CPU build_plte_nodata bit-for-bit.
     let viridis = ColormapName::Viridis.lut().rgb();
     assert_eq!(
         styled_pixel_output_for_lut(OutputFormat::Png, true, false, viridis),
-        Some(GpuPixelOutput::Rgba8)
-    );
-    // Accent has duplicate RGB entries (<= 255 distinct colors) -> lossless IndexedU8.
-    let accent = ColormapName::Accent.lut().rgb();
-    assert_eq!(
-        styled_pixel_output_for_lut(OutputFormat::Png, true, false, accent),
         Some(GpuPixelOutput::IndexedU8)
+    );
+    // Grayscale routes through exact Rgba8 (CPU emits unmerged L/LA PNG).
+    let gray = ColormapName::Grayscale.lut().rgb();
+    assert_eq!(
+        styled_pixel_output_for_lut(OutputFormat::Png, true, false, gray),
+        Some(GpuPixelOutput::Rgba8)
     );
     assert_eq!(
         styled_pixel_output_for_lut(OutputFormat::Png, false, false, viridis),
@@ -654,7 +654,7 @@ fn prepare_bbox_single_band_and_f32_guards_and_job_shape() {
             1,
         )
         .expect("expected valid PNG job");
-    assert_eq!(png_kind, GpuPixelOutput::Rgba8);
+    assert_eq!(png_kind, GpuPixelOutput::IndexedU8);
 
     // 8. Valid single-band f32 job -> CoalescedOutput::RawF32.
     let f32_job = gpu

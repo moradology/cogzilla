@@ -2,15 +2,10 @@
 title: Nodata and validity mask precision across raster, kernel, and GeoTIFF
 kind: invariant
 crates:
-  - cogzilla-codec
-  - cogzilla-io
   - cogzilla-kernel
   - cogzilla-tiff
   - cogzilla-raster
-  - cogzilla-tiler
 paths:
-  - crates/cogzilla-codec/src/lib.rs
-  - crates/cogzilla-io/src/store/blocks.rs
   - crates/cogzilla-kernel/src/source.rs
   - crates/cogzilla-kernel/src/source/tests.rs
   - crates/cogzilla-raster/src/lib.rs
@@ -25,7 +20,6 @@ enforced_by:
   - crates/cogzilla-raster/src/scalar.rs::scalar_value_preserves_64bit_integers_beyond_2_pow_53_3304
   - crates/cogzilla-tiff/src/geotiff/retype_tests.rs::a_float32_geotiff_is_rewritten_in_another_type
   - crates/cogzilla-tiff/src/geotiff/retype_tests.rs::retype_f32_geotiff_replaces_nan_with_zero_on_valid_masked_pixels
-  - crates/cogzilla-io/src/store/tests.rs::planar_associated_alpha_unpremultiplies_color_planes_only_3100
 ---
 
 # Nodata and validity mask precision across raster, kernel, and GeoTIFF
@@ -38,8 +32,7 @@ Narrowing sample values through `f32` or treating non-zero mask sentinels as val
 2. **Mask validity is `is_finite() && m > 0.0`:** Both `255`/`0` masks (`.npy`) and `MAX`/`MIN` masks (retyped GeoTIFFs) rely on negative sentinels like `f32::MIN` being masked; `m != 0.0` misclassifies them as valid (#574).
 3. **`NaN` on mask-valid pixels is replaced, not passed through:** Retyping replaces `NaN` on valid pixels with `nodata_fill.unwrap_or(0.0)` while preserving the raster's own sentinel such as `-9999.0` (#636). `NaN` on already-masked pixels is left untouched.
 4. **Float32 GeoTIFF `NaN` nodata moves into an internal 1-bit mask IFD on retype:** Retyped outputs carry validity in the internal mask IFD with `nodata: None` rather than leaking `NaN` into integer or non-NaN-nodata types (#1158).
-5. **Internal mask IFD takes exclusive precedence over dataset `GDAL_NODATA` and alpha:** `IfdMeta::tile_decode_policy` clears dataset `GDAL_NODATA` when an internal 1-bit mask IFD is active, while preserving intrinsic LERC validity (#3109). Decode-mask bypass uses `DecodeMask::from_validity_need` (#3286).
-6. **Associated alpha (`ExtraSamples=1`) is unpremultiplied on base color channels only:** Chunky decoders (`cogzilla-codec`) unpremultiply base color channels unconditionally, and planar decoders (`cogzilla-io`) unpremultiply base color planes on the masked planar alpha sidecar path (`APPLY_MASK=true`) before alpha masking (leaving extra non-color bands such as NIR untouched, and promoting `U8`/`U16` bands with a `nodata` sentinel to `F32` to prevent false sentinel collisions) (#3100, #3305).
+5. **Decode-mask bypass uses `DecodeMask::from_validity_need`:** All block-fetch mask-bypass decisions route through `bbox::resolved_grid::decode_mask_for_ifd` → `DecodeMask::from_validity_need` (#3286).
 
 ## Verify
 

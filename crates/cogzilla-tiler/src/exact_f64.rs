@@ -514,11 +514,11 @@ async fn sample_exact_into<S: CogBlockStore>(
         unscale,
         out_kind: _,
         return_mask,
-        as_raw_f64,
+        as_raw_f64: _,
         allow_empty,
         ortho,
     } = *req;
-    let need_validity = return_mask || as_raw_f64;
+    let need_validity = return_mask;
     if !native_preview {
         bbox = crate::geo::normalize_render_bbox(bbox, dst_crs)?;
     }

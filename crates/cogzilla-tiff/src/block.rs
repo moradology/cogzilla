@@ -374,12 +374,11 @@ impl IfdMeta {
         });
         let has_internal_mask =
             apply_mask && matches!(self.validity_sidecar(true), ValiditySidecar::Mask(_));
-        let nodata =
-            if has_internal_mask || (plane.is_some() && plane == self.planar_alpha_plane()) {
-                T::default()
-            } else {
-                nodata
-            };
+        let nodata = if plane.is_some() && plane == self.planar_alpha_plane() {
+            T::default()
+        } else {
+            nodata
+        };
         let mode = if !apply_mask {
             TileDecodeMode::Unmasked
         } else if has_internal_mask {
