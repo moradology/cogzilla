@@ -389,7 +389,7 @@ impl CogStoreBuilder {
         if let Some(fb) = self.fallback_store
             && let Some(inner) = Arc::get_mut(&mut store.inner)
         {
-            inner.fallback_store = Some(fb);
+            inner.fallback_store = Some((super::registry::next_scheme_mount_id(), fb));
         }
         for (scheme, scheme_store) in self.scheme_stores {
             let _ = store.register_erased_scheme_store(&scheme, scheme_store);

@@ -1572,6 +1572,25 @@ impl TileEngine {
         name: &str,
     ) -> Result<Option<(Arc<dyn SceneCatalog>, Option<cogzilla_tiler::SampleType>)>, TilerError>
     {
+        Ok(self
+            .resolve_catalog_with_meta(name)
+            .await?
+            .map(|(cat, dtype, _)| (cat, dtype)))
+    }
+
+    /// Resolve a named catalog along with its declared output dtype and monotonic registration
+    /// generation (avoiding recyclable `Arc::as_ptr` addresses in tile cache keys, #3400).
+    pub(crate) async fn resolve_catalog_with_meta(
+        &self,
+        name: &str,
+    ) -> Result<
+        Option<(
+            Arc<dyn SceneCatalog>,
+            Option<cogzilla_tiler::SampleType>,
+            u64,
+        )>,
+        TilerError,
+    > {
         let entry = self.catalogs.get(name).map(|e| {
             (
                 Arc::clone(&e.catalog),
@@ -1604,7 +1623,7 @@ impl TileEngine {
             }
             None => catalog,
         };
-        Ok(Some((catalog, output_dtype)))
+        Ok(Some((catalog, output_dtype, generation)))
     }
 
     async fn resolve_json_catalog_cached(

@@ -456,6 +456,17 @@ impl<S: ByteStore> ByteStore for DiskCachedStore<S> {
         self.inner.head_validator(uri)
     }
 
+    fn head_validator_probe(
+        &self,
+        uri: &str,
+    ) -> impl Future<Output = Result<crate::HeadProbe, IoError>> + MaybeSend {
+        self.inner.head_validator_probe(uri)
+    }
+
+    fn provider_mount_id(&self, uri: &str) -> Option<u64> {
+        self.inner.provider_mount_id(uri)
+    }
+
     fn get_object_conditional(
         &self,
         uri: &str,

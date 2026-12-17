@@ -48,6 +48,7 @@ fn dummy_opened(store_id: u64, url: &str, stamp: u64) -> Arc<OpenedPmTiles> {
     Arc::new(OpenedPmTiles {
         store_id,
         url: url.to_string(),
+        cache_url: url.to_string(),
         backend: PmTilesBackend::Generic(Arc::new(DummyRangeReader)),
         header: dummy_header(),
         root_dir: Vec::new(),
@@ -233,6 +234,7 @@ async fn pmtiles_instance_scoped_eviction_preserves_newer_entry() {
     let remote_a = Arc::new(OpenedPmTiles {
         store_id: store.store_id(),
         url: uri.to_string(),
+        cache_url: uri.to_string(),
         backend: PmTilesBackend::Generic(Arc::new(ConstValidatorReader {
             etag: Arc::clone(&live_etag),
         })),

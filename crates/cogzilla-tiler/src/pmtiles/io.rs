@@ -70,6 +70,7 @@ async fn try_get_fresh_cached<S: CogBlockStore>(
 async fn open_speculative_pmtiles(
     store_id: u64,
     url: &str,
+    cache_url: &str,
     backend: PmTilesBackend,
     scheme_tag: &str,
     unversioned_tag: &str,
@@ -158,6 +159,7 @@ async fn open_speculative_pmtiles(
     Ok(Arc::new(OpenedPmTiles {
         store_id,
         url: url.to_string(),
+        cache_url: cache_url.to_string(),
         backend,
         header,
         root_dir,
@@ -182,12 +184,18 @@ pub async fn open_pmtiles<S: CogBlockStore>(
     }
     let store_id = io.store_id();
     let cache = &pmtiles.archive_cache;
-    if let Some(existing) = try_get_fresh_cached(io, pmtiles, store_id, url).await? {
+    // Namespace PMTiles cache & inflight keys by the active provider mount ID so scheme remounts
+    // immediately isolate new providers across all engines sharing the store (#3400).
+    let cache_url: std::borrow::Cow<'_, str> = match io.provider_mount_id(url) {
+        Some(mid) => std::borrow::Cow::Owned(format!("{url}\0m={mid}")),
+        None => std::borrow::Cow::Borrowed(url),
+    };
+    if let Some(existing) = try_get_fresh_cached(io, pmtiles, store_id, &cache_url).await? {
         return Ok(existing);
     }
 
-    let guard = cache.lock_inflight(store_id, url).await;
-    if let Some(existing) = try_get_fresh_cached(io, pmtiles, store_id, url).await? {
+    let guard = cache.lock_inflight(store_id, &cache_url).await;
+    if let Some(existing) = try_get_fresh_cached(io, pmtiles, store_id, &cache_url).await? {
         return Ok(existing);
     }
 
@@ -198,8 +206,10 @@ pub async fn open_pmtiles<S: CogBlockStore>(
                 store: io.clone(),
                 uri: url.to_string(),
             }));
-            return open_speculative_pmtiles(store_id, url, backend, "store", "store", pmtiles)
-                .await;
+            return open_speculative_pmtiles(
+                store_id, url, &cache_url, backend, "store", "store", pmtiles,
+            )
+            .await;
         };
         match &source {
             CogSource::LocalFile { .. } => {
@@ -283,6 +293,7 @@ pub async fn open_pmtiles<S: CogBlockStore>(
                 Ok(Arc::new(OpenedPmTiles {
                     store_id,
                     url: url.to_string(),
+                    cache_url: cache_url.to_string(),
                     backend: PmTilesBackend::Native(Box::new(source)),
                     header,
                     root_dir,
@@ -309,6 +320,7 @@ pub async fn open_pmtiles<S: CogBlockStore>(
                 open_speculative_pmtiles(
                     store_id,
                     url,
+                    &cache_url,
                     PmTilesBackend::Native(Box::new(source)),
                     scheme_tag,
                     "remote",
@@ -328,7 +340,7 @@ pub async fn open_pmtiles<S: CogBlockStore>(
                 .fetch_add(1, Ordering::Relaxed);
             cache.insert_if_epoch(
                 guard.epoch(),
-                archive_cache_key(store_id, url),
+                archive_cache_key(store_id, &cache_url),
                 Arc::clone(&arc),
                 io.max_open_uris(),
             );
@@ -377,7 +389,7 @@ pub async fn lookup_tile_byte_range(
                 }
                 let cache_key = format!(
                     "s{}:{}#{}@{start}:{length}",
-                    archive.store_id, archive.url, archive.validator
+                    archive.store_id, archive.cache_url, archive.validator
                 );
                 let leaf = pmtiles
                     .leaf_dir_cache
@@ -490,7 +502,7 @@ pub async fn fetch_passthrough_tile_with_retry<S: CogBlockStore>(
         Err(e) if is_source_changed(&e) => {
             pmtiles
                 .archive_cache
-                .remove_if_same(io.store_id(), url.trim(), archive);
+                .remove_if_same(io.store_id(), &archive.cache_url, archive);
             let fresh = open_pmtiles(io, pmtiles, url).await?;
             fetch_passthrough_tile(pmtiles, &fresh, z, x, y).await
         }
@@ -534,7 +546,7 @@ where
     let hint = tile_type_image_hint(archive.header.tile_type)?;
     let cache_key = format!(
         "s{}:{key_tag}:{}#{}:{z}/{x}/{y}",
-        archive.store_id, archive.url, archive.validator
+        archive.store_id, archive.cache_url, archive.validator
     );
     let mut lease = None;
     let cached = pmtiles
@@ -710,9 +722,11 @@ async fn sample_pmtiles_point_inner<S: CogBlockStore>(
                 match $expr {
                     Ok(v) => v,
                     Err(e) if attempt == 0 && is_source_changed(&e) => {
-                        pmtiles
-                            .archive_cache
-                            .remove_if_same(io.store_id(), url.trim(), &archive);
+                        pmtiles.archive_cache.remove_if_same(
+                            io.store_id(),
+                            &archive.cache_url,
+                            &archive,
+                        );
                         continue;
                     }
                     Err(e) => return Err(e),

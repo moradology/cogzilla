@@ -194,6 +194,21 @@ impl BrowserResponseHeaders {
 
 pub use cogzilla_rt::{MaybeSend, MaybeSync};
 
+/// Result of a typed freshness `HEAD` probe (`#3400`).
+///
+/// Distinguishes confirmed absence (`404`/`410`) from unsupported `HEAD` (`405`/`501`, or `2xx`
+/// with no validator headers) so callers like Zarr warm validation never mistake an unsupported
+/// `HEAD` for a confirmed-absent `zarr.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeadProbe {
+    /// Origin returned a freshness validator string.
+    Found(String),
+    /// Origin explicitly confirmed the object does not exist (`404`/`410`).
+    Absent,
+    /// Origin does not support `HEAD` or returned no usable validator headers.
+    Unsupported,
+}
+
 /// Zero-vtable generic async byte-range store trait.
 ///
 /// Uses RPITIT (`impl Future`) and conditional [`MaybeSend`]/[`MaybeSync`] bounds so native
@@ -383,6 +398,29 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
         async { None }
     }
 
+    /// Typed freshness validator probe distinguishing confirmed absence (`HeadProbe::Absent`),
+    /// unsupported `HEAD` (`HeadProbe::Unsupported`), and transport/HTTP errors (`Err(...)`)
+    /// (#3400).
+    fn head_validator_probe(
+        &self,
+        uri: &str,
+    ) -> impl Future<Output = Result<HeadProbe, IoError>> + MaybeSend {
+        let fut = self.head_validator(uri);
+        async move {
+            Ok(match fut.await {
+                Some(v) => HeadProbe::Found(v),
+                None => HeadProbe::Unsupported,
+            })
+        }
+    }
+
+    /// Monotonic provider/mount generation for `uri`, when routed through a mounted scheme or
+    /// fallback provider (#3400). Derived caches (PMTiles, Zarr) include this in their lookup
+    /// keys so scheme remounts never serve stale dataset hierarchies.
+    fn provider_mount_id(&self, _uri: &str) -> Option<u64> {
+        None
+    }
+
     /// Read a whole object (`<= max_bytes`), unless the copy that had `validator` is still current.
     fn get_object_conditional(
         &self,
@@ -570,6 +608,17 @@ impl<T: ByteStore> ByteStore for Arc<T> {
 
     fn head_validator(&self, uri: &str) -> impl Future<Output = Option<String>> + MaybeSend {
         (**self).head_validator(uri)
+    }
+
+    fn head_validator_probe(
+        &self,
+        uri: &str,
+    ) -> impl Future<Output = Result<HeadProbe, IoError>> + MaybeSend {
+        (**self).head_validator_probe(uri)
+    }
+
+    fn provider_mount_id(&self, uri: &str) -> Option<u64> {
+        (**self).provider_mount_id(uri)
     }
 
     fn get_object_conditional(

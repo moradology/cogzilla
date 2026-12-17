@@ -178,6 +178,7 @@ pub(crate) struct CachedZarrStore {
     pub(crate) hierarchy: Arc<ZarrHierarchy>,
     source: CachedSource,
     geo_cache: Arc<ZarrGeoCache>,
+    pub(crate) mount_id: Option<u64>,
     pub(crate) fetched_at: Timestamp,
     pub(crate) last_used: AtomicU64,
 }
@@ -198,9 +199,15 @@ impl CachedZarrStore {
             hierarchy,
             source,
             geo_cache: fresh_geo_cache(),
+            mount_id: None,
             fetched_at: Timestamp::now(),
             last_used: AtomicU64::new(stamp),
         }
+    }
+
+    pub(crate) fn with_mount_id(mut self, mount_id: Option<u64>) -> Self {
+        self.mount_id = mount_id;
+        self
     }
 
     #[inline]
