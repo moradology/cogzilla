@@ -50,7 +50,7 @@ pub(crate) fn eval_point_op_f32(src: &[f32], op: PointOp) -> Vec<f32> {
 pub(crate) fn eval_point_op_f64(src: &[f64], op: PointOp) -> Vec<f64> {
     src.iter()
         .map(|&v| match op {
-            PointOp::WrapCast => crate::algorithm_math::wrap_u8_f64(v),
+            PointOp::Cast(target) => crate::array_type::astype_exact_f64(target, v),
             PointOp::WrapCeil => crate::algorithm_math::wrap_u8_f64(v.ceil()),
             PointOp::WrapFloor => crate::algorithm_math::wrap_u8_f64(v.floor()),
             PointOp::Bitonal64(threshold) => crate::algorithm_math::bitonal_f64(v, threshold),
