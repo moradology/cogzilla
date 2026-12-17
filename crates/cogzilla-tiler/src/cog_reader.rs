@@ -118,6 +118,15 @@ impl<S: CogBlockStore> CogReader<S> {
         geobox: &GeoBox,
         plan: &RenderPlan,
     ) -> Result<(EncodedOutput, crate::dispatch::ExecutionReceipt), TilerError> {
+        if plan.custom_algorithm.is_some() {
+            let out = crate::reader::render_via_read(self, geobox, plan).await?;
+            return Ok((
+                out,
+                crate::dispatch::ExecutionReceipt::generic(
+                    crate::dispatch::GpuDecision::NotAttempted,
+                ),
+            ));
+        }
         render_cog_slice_with_receipt(
             &self.ctx,
             std::slice::from_ref(&self.cog),
@@ -506,7 +515,7 @@ pub(crate) enum CogRenderMode {
 
 /// Shared `DatasetReader::render` pipeline for [`CogReader`] (`Single`) and [`MultiCogReader`] (`Multi`).
 pub(crate) async fn render_cog_slice_with_receipt<S: CogBlockStore>(
-    ctx: &Arc<TilerContext<S>>,
+    ctx: &TilerContext<S>,
     raw_cogs: &[Arc<OpenedCog>],
     geobox: &GeoBox,
     plan: &RenderPlan,
@@ -517,23 +526,6 @@ pub(crate) async fn render_cog_slice_with_receipt<S: CogBlockStore>(
     if raw_cogs.is_empty() {
         return Err(TilerError::BadRequest(
             "MultiCogReader requires at least one COG".into(),
-        ));
-    }
-    if plan.custom_algorithm.is_some() {
-        let out = match mode {
-            CogRenderMode::Single => {
-                let reader = CogReader::from_opened(Arc::clone(ctx), Arc::clone(&raw_cogs[0]));
-                crate::reader::render_via_read(&reader, geobox, plan).await?
-            }
-            CogRenderMode::Multi => {
-                let reader =
-                    crate::multi_cog::MultiCogReader::new(Arc::clone(ctx), raw_cogs.to_vec());
-                crate::reader::render_via_read(&reader, geobox, plan).await?
-            }
-        };
-        return Ok((
-            out,
-            crate::dispatch::ExecutionReceipt::generic(crate::dispatch::GpuDecision::NotAttempted),
         ));
     }
     let (product, geobox) = crate::reader::prepare_render_target(geobox, plan)?;

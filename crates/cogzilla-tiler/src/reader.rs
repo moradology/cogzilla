@@ -566,14 +566,10 @@ pub async fn render_via_read<R: DatasetReader + ?Sized>(
     geobox: &GeoBox,
     plan: &RenderPlan,
 ) -> Result<EncodedOutput, TilerError> {
-    #[cfg(feature = "zonal")]
-    {
-        render_via_read_with_poly_mask(reader, geobox, plan, None).await
-    }
-    #[cfg(not(feature = "zonal"))]
-    {
-        render_via_read_inner(reader, geobox, plan).await
-    }
+    let (product, _target_dims, read_geobox, read_opts) = prepare_render_via_read(geobox, plan)?;
+    let buf = reader.read(&read_geobox, &read_opts).await?;
+    let out_buf = apply_custom_algorithm_if_any(buf, plan)?;
+    encode_raster_buffer_validated(&out_buf, plan, product)
 }
 
 /// Like [`render_via_read`], optionally clipping pixels outside `poly_mask` to nodata/transparent
@@ -586,45 +582,34 @@ pub async fn render_via_read_with_poly_mask<R: DatasetReader + ?Sized>(
     plan: &RenderPlan,
     poly_mask: Option<&crate::PolygonMask>,
 ) -> Result<EncodedOutput, TilerError> {
-    let product = ValidatedProduct::classify(&plan.style, &plan.format)?;
-    let target_geobox = ValidatedGrid::try_new(geobox)?.padded_geobox(plan.buffer_px)?;
-    ValidatedGrid::try_new(&target_geobox)?;
-    let mut out_buf = read_and_apply_custom_algorithm(reader, &target_geobox, plan).await?;
-    if let Some(pm) = poly_mask {
-        if out_buf.width() != target_geobox.width as usize
-            || out_buf.height() != target_geobox.height as usize
-        {
-            return Err(TilerError::BadRequest(format!(
-                "custom algorithm returned {}x{} buffer for {}x{} masked target grid",
-                out_buf.width(),
-                out_buf.height(),
-                target_geobox.width,
-                target_geobox.height,
-            )));
-        }
-        apply_polygon_mask_to_buffer(&mut out_buf, pm, plan.nodata_override)?;
+    let Some(pm) = poly_mask else {
+        return render_via_read(reader, geobox, plan).await;
+    };
+    let (product, (target_w, target_h), read_geobox, read_opts) =
+        prepare_render_via_read(geobox, plan)?;
+    let buf = reader.read(&read_geobox, &read_opts).await?;
+    let mut out_buf = apply_custom_algorithm_if_any(buf, plan)?;
+    if out_buf.width() != target_w || out_buf.height() != target_h {
+        return Err(TilerError::BadRequest(format!(
+            "custom algorithm returned {}x{} buffer for {}x{} masked target grid",
+            out_buf.width(),
+            out_buf.height(),
+            target_w,
+            target_h,
+        )));
     }
+    apply_polygon_mask_to_buffer(&mut out_buf, pm, plan.nodata_override)?;
     encode_raster_buffer_validated(&out_buf, plan, product)
 }
 
-#[cfg(not(feature = "zonal"))]
-async fn render_via_read_inner<R: DatasetReader + ?Sized>(
-    reader: &R,
+fn prepare_render_via_read(
     geobox: &GeoBox,
     plan: &RenderPlan,
-) -> Result<EncodedOutput, TilerError> {
+) -> Result<(ValidatedProduct, (usize, usize), GeoBox, ReadOpts), TilerError> {
     let product = ValidatedProduct::classify(&plan.style, &plan.format)?;
     let target_geobox = ValidatedGrid::try_new(geobox)?.padded_geobox(plan.buffer_px)?;
     ValidatedGrid::try_new(&target_geobox)?;
-    let out_buf = read_and_apply_custom_algorithm(reader, &target_geobox, plan).await?;
-    encode_raster_buffer_validated(&out_buf, plan, product)
-}
-
-async fn read_and_apply_custom_algorithm<R: DatasetReader + ?Sized>(
-    reader: &R,
-    target_geobox: &GeoBox,
-    plan: &RenderPlan,
-) -> Result<RasterBuffer, TilerError> {
+    let target_dims = (target_geobox.width as usize, target_geobox.height as usize);
     let bands = match &plan.style {
         RenderStyle::SingleBand { band_1based, .. } => BandSelection::Indices(vec![*band_1based]),
         RenderStyle::Rgb { bands_1based, .. } => BandSelection::Indices(bands_1based.to_vec()),
@@ -649,11 +634,11 @@ async fn read_and_apply_custom_algorithm<R: DatasetReader + ?Sized>(
                 "custom algorithm halo_pixels {halo} exceeds u32::MAX"
             ))
         })?;
-        let padded = ValidatedGrid::try_new(target_geobox)?.padded_geobox(halo_u32)?;
+        let padded = ValidatedGrid::try_new(&target_geobox)?.padded_geobox(halo_u32)?;
         ValidatedGrid::try_new(&padded)?;
         padded
     } else {
-        target_geobox.clone()
+        target_geobox
     };
     let read_opts = ReadOpts {
         bands,
@@ -663,7 +648,13 @@ async fn read_and_apply_custom_algorithm<R: DatasetReader + ?Sized>(
         return_mask: plan.return_mask,
         ortho: plan.ortho.clone(),
     };
-    let buf = reader.read(&read_geobox, &read_opts).await?;
+    Ok((product, target_dims, read_geobox, read_opts))
+}
+
+fn apply_custom_algorithm_if_any(
+    buf: RasterBuffer,
+    plan: &RenderPlan,
+) -> Result<RasterBuffer, TilerError> {
     if let Some(inv) = &plan.custom_algorithm {
         inv.algorithm.execute(&buf, inv.params.as_deref())
     } else {
