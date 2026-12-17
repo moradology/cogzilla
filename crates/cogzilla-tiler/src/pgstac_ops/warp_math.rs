@@ -314,6 +314,7 @@ pub fn fold_within_limits_with_score_bands<T: Sample>(
     )
 }
 
+#[cfg_attr(not(feature = "native-io"), allow(dead_code))]
 pub(crate) enum FoldMemory<'a> {
     Standalone,
     Prepaid,
@@ -321,6 +322,7 @@ pub(crate) enum FoldMemory<'a> {
 }
 
 impl<'a> FoldMemory<'a> {
+    #[cfg_attr(not(feature = "native-io"), allow(dead_code))]
     pub(crate) fn for_context(
         configured: bool,
         lease: &'a mut cogzilla_rt::WorkingMemoryLease,

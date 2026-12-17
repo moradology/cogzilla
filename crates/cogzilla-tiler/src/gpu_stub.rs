@@ -231,6 +231,7 @@ impl GpuBackend {
     }
 
     #[inline(always)]
+    #[allow(dead_code)]
     pub(crate) fn try_render_bbox(
         &self,
         _coords: BboxCoordSource<'_>,

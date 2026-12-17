@@ -864,7 +864,7 @@ pub(crate) fn encode_geotiff_f32_chw_output(
 }
 
 /// Encode raw little-endian CHW `f64` bytes into a typed GeoTIFF [`EncodedOutput`].
-#[cfg(all(feature = "stac", feature = "writer"))]
+#[cfg(feature = "stac")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_geotiff_f64_chw_output(
     geobox: &GeoBox,
@@ -876,8 +876,27 @@ pub(crate) fn encode_geotiff_f64_chw_output(
     return_mask: bool,
     options: GeoTiffWriteOptions,
     path: RenderPath,
-) -> EncodedOutput {
-    let n_px = (geobox.width as usize).saturating_mul(geobox.height as usize);
+) -> Result<EncodedOutput, TilerError> {
+    #[cfg(not(feature = "writer"))]
+    {
+        let _ = (
+            geobox,
+            bbox,
+            epsg,
+            raw,
+            sample_type,
+            nodata,
+            return_mask,
+            options,
+            path,
+        );
+        Err(TilerError::NotImplemented(
+            "GeoTIFF writer feature is not enabled in this build".into(),
+        ))
+    }
+    #[cfg(feature = "writer")]
+    {
+        let n_px = (geobox.width as usize).saturating_mul(geobox.height as usize);
     let vals: Vec<f64> = raw
         .as_chunks::<8>()
         .0
@@ -906,10 +925,11 @@ pub(crate) fn encode_geotiff_f64_chw_output(
         grid_spec,
         Some([aff.a, aff.b, aff.c, aff.d, aff.e, aff.f]),
     );
-    EncodedOutput {
+    Ok(EncodedOutput {
         bytes,
         content_type: crate::encode::GEOTIFF_CONTENT_TYPE,
         path,
+    })
     }
 }
 
