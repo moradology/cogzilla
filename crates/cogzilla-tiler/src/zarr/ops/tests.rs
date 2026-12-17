@@ -11,6 +11,8 @@ fn default_render_spec_params<'a>() -> ZarrRenderSpecParams<'a> {
         has_rescale: false,
         is_percentile_rescale: false,
         colormap_type_linear: false,
+        colormap_space: cogzilla_kernel::ColormapSpace::Srgb,
+        cast_dtype: None,
         dem: DemParams::default(),
         threshold: 0.5,
         speckle_window: 5,
@@ -31,6 +33,49 @@ fn build_zarr_render_spec_validates_buffers_and_complex_mode() {
     let mut p = default_render_spec_params();
     p.buffer = 256.0;
     assert!(build_zarr_render_spec(p).is_ok());
+
+    // #3355: Zarr cast preserves explicit output_dtype and inline JSON colormaps honor colormap_space.
+    let mut p_cast = default_render_spec_params();
+    p_cast.algorithm = Some("cast");
+    p_cast.cast_dtype = Some("int16");
+    let spec_cast = build_zarr_render_spec(p_cast).expect("int16 cast");
+    assert!(matches!(
+        spec_cast.alg,
+        Some(ZarrAlg::Cast {
+            target: cogzilla_raster::SampleType::Int16
+        })
+    ));
+    let mut p_bad_cast = default_render_spec_params();
+    p_bad_cast.algorithm = Some("cast");
+    p_bad_cast.cast_dtype = Some("not_a_dtype");
+    assert!(build_zarr_render_spec(p_bad_cast).is_err());
+
+    let mut p_srgb = default_render_spec_params();
+    p_srgb.custom_colormap_json = Some(r#"{"0":[255,0,0,255],"255":[0,255,0,255]}"#);
+    p_srgb.colormap_type_linear = true;
+    p_srgb.colormap_space = cogzilla_kernel::ColormapSpace::Srgb;
+    let cmap_srgb = build_zarr_render_spec(p_srgb).unwrap().custom_cmap.unwrap();
+
+    let mut p_oklab = default_render_spec_params();
+    p_oklab.custom_colormap_json = Some(r#"{"0":[255,0,0,255],"255":[0,255,0,255]}"#);
+    p_oklab.colormap_type_linear = true;
+    p_oklab.colormap_space = cogzilla_kernel::ColormapSpace::Oklab;
+    let cmap_oklab = build_zarr_render_spec(p_oklab)
+        .unwrap()
+        .custom_cmap
+        .unwrap();
+    // OKLab midpoint between pure red and pure green must match the registered OKLab equivalent.
+    let registered_oklab = cmap_srgb
+        .clone()
+        .with_space(cogzilla_kernel::ColormapSpace::Oklab);
+    assert_ne!(
+        cmap_srgb.color(128.0, 0.0, 255.0),
+        cmap_oklab.color(128.0, 0.0, 255.0)
+    );
+    assert_eq!(
+        cmap_oklab.color(128.0, 0.0, 255.0),
+        registered_oklab.color(128.0, 0.0, 255.0)
+    );
 
     for bad_buf in [-0.1_f32, 0.25, 256.1, f32::NAN, f32::INFINITY] {
         let mut p = default_render_spec_params();

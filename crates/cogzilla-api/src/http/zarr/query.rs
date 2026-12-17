@@ -286,6 +286,8 @@ pub(super) fn zarr_render_spec_from_query(q: &ZarrQuery) -> Result<ZarrRenderSpe
         has_rescale: q.rescale.is_some(),
         is_percentile_rescale: q.rescale.is_some_and(|r| r.is_percentile()),
         colormap_type_linear: c.colormap_type_linear,
+        colormap_space: c.colormap_space,
+        cast_dtype: c.cast_dtype.as_deref(),
         dem: crate::http::band_request::dem_params(c),
         threshold: c.threshold,
         speckle_window: c.speckle_window,

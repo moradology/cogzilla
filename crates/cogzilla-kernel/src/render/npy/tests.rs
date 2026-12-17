@@ -176,3 +176,42 @@ fn encode_npy_exact_i64_and_u64_preserve_absent_nodata_sentinel_1740() {
         .collect();
     assert_eq!(out_u, vec![val_u64, sentinel_u64]);
 }
+
+#[test]
+fn retype_f32_npy_in_place_avoids_reallocation_and_matches_allocating_path_3352() {
+    // 1. Uniquely owned `<f4` NPY with mask (`0.0`/`255.0`), partial NaN, and +inf:
+    //    must mutate in place (exact same underlying buffer pointer) and match `retype_f32_npy_with`.
+    let raw_vals: [f32; 6] = [f32::NAN, f32::NAN, f32::INFINITY, f32::NAN, 154.2, f32::NAN];
+    let mut raw_bytes = Vec::with_capacity(24);
+    for v in raw_vals {
+        raw_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let wrapped = wrap_raw_f32_as_npy_with_mask(Bytes::from(raw_bytes.clone()), 3, 1, 2, true);
+    let expected = retype_f32_npy_with(&wrapped, SampleType::Float32, true, Some(-9999.0), |v| v)
+        .expect("allocating retype");
+    let unique = wrap_raw_f32_as_npy_with_mask(Bytes::from(raw_bytes), 3, 1, 2, true);
+    let orig_ptr = unique.as_ptr();
+    let in_place = retype_f32_npy_in_place_with(unique, true, Some(-9999.0), |v| v)
+        .expect("unique f32 npy must retype in place");
+    assert_eq!(
+        in_place.as_ptr(),
+        orig_ptr,
+        "unique f32 npy must not allocate a second buffer"
+    );
+    assert_eq!(in_place, expected);
+
+    // 2. Shared (`refcount > 1`) `<f4` NPY that is already normalized (`f32::MIN`/`f32::MAX` mask):
+    //    must return zero-copy with exact same pointer.
+    let shared_keep = in_place.clone();
+    let shared_ptr = in_place.as_ptr();
+    let zero_copy = retype_f32_npy_in_place_with(in_place, true, Some(-9999.0), |v| v)
+        .expect("already-normalized shared f32 npy must pass zero-copy");
+    assert_eq!(zero_copy.as_ptr(), shared_ptr);
+    drop(shared_keep);
+
+    // 3. Shared `<f4` NPY whose mask is still `0.0`/`255.0` must return `Err(shared)` so caller
+    //    falls back to allocating `retype_f32_npy_with`.
+    let shared_other = wrapped.clone();
+    assert!(retype_f32_npy_in_place_with(wrapped, true, Some(-9999.0), |v| v).is_err());
+    drop(shared_other);
+}

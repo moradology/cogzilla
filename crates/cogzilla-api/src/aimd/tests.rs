@@ -486,6 +486,27 @@ fn workload_class_path_classification() {
         WorkloadClass::classify_path("/collections/c1/items/i1/bbox/-122,37,-121,38.png"),
         WorkloadClass::Heavy
     );
+    // Custom dataset/search/mosaic named `list` or `register` running a heavy op (#3355).
+    assert_eq!(
+        WorkloadClass::classify_path("/datasets/list"),
+        WorkloadClass::Metadata
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/datasets/list/statistics"),
+        WorkloadClass::Heavy
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/datasets/register/bbox/0,0,1,1.png"),
+        WorkloadClass::Heavy
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/searches/list/statistics"),
+        WorkloadClass::Heavy
+    );
+    assert_eq!(
+        WorkloadClass::classify_path("/mosaic/register/statistics"),
+        WorkloadClass::Heavy
+    );
 }
 
 #[test]

@@ -288,15 +288,17 @@ pub(super) fn parse_family_request(
         raw_query
     };
     // Explicit zero disables the default MVT clip buffer. Use the renderer's
-    // extension parser so aliases such as .pbf follow the same rules.
+    // extension parser so aliases such as .pbf follow the same rules across
+    // direct routes and registered `/tiles/{dataset}` / `/datasets/{name}/tiles` aliases.
     let vector_tile = match segs {
         ["cog" | "stac" | "zarr", "tiles", z, x, y]
-        | ["cog" | "stac" | "zarr", "tiles", _, z, x, y] => {
-            super::parsing::parse_tile_path(z, x, y)
-                .and_then(|(_, _, _, _, ext)| ext)
-                .and_then(cogzilla_tiler::vector::VectorTileFormat::from_ext)
-                .is_some()
-        }
+        | ["cog" | "stac" | "zarr", "tiles", _, z, x, y]
+        | ["tiles", _, z, x, y]
+        | ["datasets", _, "tiles", z, x, y]
+        | ["datasets", _, "tiles", _, z, x, y] => super::parsing::parse_tile_path(z, x, y)
+            .and_then(|(_, _, _, _, ext)| ext)
+            .and_then(cogzilla_tiler::vector::VectorTileFormat::from_ext)
+            .is_some(),
         _ => false,
     };
     match segs.first().copied() {

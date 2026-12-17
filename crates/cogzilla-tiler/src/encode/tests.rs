@@ -338,3 +338,64 @@ fn rgb_validity_four_rules_and_scalar_rescale_parity() {
     assert_eq!(&pg[..4], &[0, 255, 0, 255]);
     assert_eq!(&pg[4..8], &[0, 0, 0, 0]);
 }
+
+#[test]
+fn npy_strip_writer_seals_finished_body_and_rejects_incomplete_rows_3352() {
+    // 1. Incomplete strip writer must refuse to finish.
+    let mut partial =
+        NpyStripWriter::new(2, 4, 1, true, NpyMaskConvention::ZeroOr255, None).unwrap();
+    partial
+        .write_strip(0, 2, &[&[1.0, 2.0, 3.0, 4.0]], Some(&[1, 0, 1, 1]))
+        .unwrap();
+    assert!(
+        partial.finish().is_err(),
+        "NpyStripWriter must fail finish() when rows_written < height"
+    );
+
+    // 2. Complete strip writer seals directly into FinishedBody with exact (C+1, H, W) layout.
+    let mut writer =
+        NpyStripWriter::new(2, 2, 1, true, NpyMaskConvention::ZeroOr255, None).unwrap();
+    writer
+        .write_strip(0, 1, &[&[10.0, 20.0]], Some(&[1, 0]))
+        .unwrap();
+    writer
+        .write_strip(1, 1, &[&[30.0, 40.0]], Some(&[0, 1]))
+        .unwrap();
+    let body = writer.finish().unwrap();
+    let raster = ProducedRaster::Final(body);
+    let ProducedRaster::Final(sealed) = raster else {
+        unreachable!()
+    };
+    let (bytes, ct) = sealed.into_parts();
+    assert_eq!(ct, "application/x-npy");
+    let parsed = cogzilla_raster::parse_npy_header(&bytes).expect("valid npy header");
+    assert_eq!(parsed.shape, vec![2, 2, 2]);
+    let vals: Vec<f32> = bytes[parsed.data_offset..]
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(vals, vec![10.0, 20.0, 30.0, 40.0, 255.0, 0.0, 0.0, 255.0]);
+
+    // 3. `mask = None` with `return_mask = true` marks all-NaN pixels invalid and finite pixels
+    //    valid, and rejects overflow strip heights cleanly.
+    let mut implicit =
+        NpyStripWriter::new(2, 1, 1, true, NpyMaskConvention::F32MinMax, None).unwrap();
+    assert!(
+        implicit
+            .write_strip(0, u32::MAX, &[&[1.0, f32::NAN]], None)
+            .is_err()
+    );
+    implicit
+        .write_strip(0, 1, &[&[1.0, f32::NAN]], None)
+        .unwrap();
+    let (bytes, _) = implicit.finish().unwrap().into_parts();
+    let parsed = cogzilla_raster::parse_npy_header(&bytes).expect("valid npy header");
+    let vals: Vec<f32> = bytes[parsed.data_offset..]
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(vals[0], 1.0);
+    assert!(vals[1].is_nan());
+    assert_eq!(vals[2], f32::MAX);
+    assert_eq!(vals[3], f32::MIN);
+}
