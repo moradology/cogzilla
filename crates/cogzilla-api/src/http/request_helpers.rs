@@ -722,10 +722,6 @@ pub(super) async fn open_first_mosaic_cog(
 #[derive(Clone, Copy)]
 pub(super) enum CogSource<'a> {
     Urls(&'a [String]),
-    /// Already-resolved snapshot for a single flight (used after late-binding `RegisteredName`
-    /// once inside `tile_cache.get_or_render` so raster render + typed-array retyping see one
-    /// consistent binding, #3358).
-    Resolved(&'a [Arc<cogzilla_tiler::OpenedCog>]),
     /// Late-bound registered local COG or scene name: re-resolved inside `tile_cache.get_or_render`
     /// (after the flight `PublishPermit` captures the cache epoch) so a concurrent rebind A->B
     /// before enrollment can never publish A's pixels under B's name (#3358).
@@ -743,18 +739,6 @@ impl CogSource<'_> {
         match self {
             Self::Urls(urls) => {
                 open_query_urls_exact(engine, urls, nodata, nodata_i64, nodata_u64).await
-            }
-            Self::Resolved(scene) => {
-                let cogs: Vec<_> = scene
-                    .iter()
-                    .map(|cog| {
-                        engine
-                            .store
-                            .with_nodata_exact(cog, nodata, nodata_i64, nodata_u64)
-                    })
-                    .collect();
-                prepare_grids(engine, &cogs).await;
-                Ok(cogs)
             }
             Self::RegisteredName(ds) => {
                 let scene = match engine.get_scene_fresh(ds)? {
