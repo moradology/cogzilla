@@ -619,9 +619,6 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
         MosaicAcc::Rgba(first_acc) => first_acc.into_rgba().0,
         MosaicAcc::Unstarted => vec![0u8; width * height * 4],
     };
-    if let Some(fill) = terrain_fill {
-        crate::encode::fill_clear_pixels(&mut canvas, fill);
-    }
     let is_grey = |buf: &[u8]| one_grey && rgba_is_grey(buf);
     match (&map_after, formula) {
         (Some(map_after), _) => map_after.colour(&mut canvas),
@@ -638,6 +635,9 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
             }
         }
         (None, None) => {}
+    }
+    if let Some(fill) = terrain_fill {
+        crate::encode::fill_clear_pixels(&mut canvas, fill);
     }
     let grey = is_grey(&canvas);
     if p.want_array {

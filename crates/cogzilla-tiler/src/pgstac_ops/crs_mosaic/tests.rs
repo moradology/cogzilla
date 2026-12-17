@@ -1005,6 +1005,78 @@ async fn terrain_fill_leaves_holes_for_later_scenes() {
 }
 
 #[tokio::test]
+async fn terrain_nodata_fill_runs_after_color_formula_in_crs_mosaic_3363() {
+    let bbox = [0., 0., 8., 8.];
+    let store = MemoryByteStore::new();
+    let mut scenes = Vec::new();
+    for (uri, col, value) in [("mem://front.tif", 0, 10.), ("mem://back.tif", 1, 20.)] {
+        store.insert(
+            uri,
+            make_cog(
+                1,
+                8,
+                8,
+                bbox,
+                4326,
+                SampleType::Uint8,
+                Some(0.),
+                |_, x, _| if x == col { value } else { 0. },
+            ),
+        );
+        scenes.push(vec![uri.to_string()]);
+    }
+    let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+
+    // 1. Terrarium (nodata_height = 42 m -> [128, 42, 0, 255]) with Gamma RGB 2.0
+    let mut p = base_params(&scenes, bbox, wgs84_ref());
+    p.style.algorithm = Some("terrarium");
+    p.style.dem_params.nodata_height = Some(42.);
+    p.color_formula = Some("Gamma RGB 2.0");
+    p.has_algorithm = true;
+    p.format = Some((OutputFormat::Png, "image/png"));
+    let (bytes, _) = render_crs_bbox_mosaic(&tiler, &p).await.unwrap();
+    let (_, _, rgba) = cogzilla_codec::png::decode_png_rgba(&bytes).unwrap();
+    // Valid pixels (col 0 = 10m, col 1 = 20m) are gamma-modified (R != 128), while absent col 2
+    // keeps exact packed nodata_height [128, 42, 0, 255].
+    assert_ne!(rgba[0], 128, "valid front pixel must receive color_formula");
+    assert_ne!(rgba[4], 128, "valid back pixel must receive color_formula");
+    assert_eq!(&rgba[8..12], &[128, 42, 0, 255]);
+
+    // 2. TerrainRGB (nodata_height = -9999 m -> [0, 0, 10, 255]) with Gamma RGB 2.0
+    let mut p_trgb = base_params(&scenes, bbox, wgs84_ref());
+    p_trgb.style.algorithm = Some("terrainrgb");
+    p_trgb.style.dem_params.nodata_height = Some(-9999.);
+    p_trgb.color_formula = Some("Gamma RGB 2.0");
+    p_trgb.has_algorithm = true;
+    p_trgb.format = Some((OutputFormat::Png, "image/png"));
+    let (bytes_trgb, _) = render_crs_bbox_mosaic(&tiler, &p_trgb).await.unwrap();
+    let (_, _, rgba_trgb) = cogzilla_codec::png::decode_png_rgba(&bytes_trgb).unwrap();
+    assert_eq!(
+        &rgba_trgb[8..12],
+        &[0, 0, 10, 255],
+        "TerrainRGB -9999m fill must not be mutated by Gamma RGB 2.0"
+    );
+
+    // 3. Shown NPY (want_array = true) with return_mask on and off preserves exact fill bytes
+    for return_mask in [false, true] {
+        let mut p_npy = base_params(&scenes, bbox, wgs84_ref());
+        p_npy.style.algorithm = Some("terrainrgb");
+        p_npy.style.dem_params.nodata_height = Some(-9999.);
+        p_npy.color_formula = Some("Gamma RGB 2.0");
+        p_npy.has_algorithm = true;
+        p_npy.want_array = true;
+        p_npy.return_mask = return_mask;
+        let (npy, ct) = render_crs_bbox_mosaic(&tiler, &p_npy).await.unwrap();
+        assert_eq!(ct, "application/x-binary");
+        let hdr_len = u16::from_le_bytes([npy[8], npy[9]]) as usize;
+        let body = &npy[10 + hdr_len..];
+        let npix = 64;
+        // Absent col 2 in CHW u8 layout: R=0, G=0, B=10
+        assert_eq!([body[2], body[npix + 2], body[2 * npix + 2]], [0, 0, 10]);
+    }
+}
+
+#[tokio::test]
 async fn count_array_masks_only_pixels_outside_polygon() {
     let bbox = [0., 0., 8., 8.];
     let (mask, _) = PolygonMask::from_geojson(&serde_json::json!({
