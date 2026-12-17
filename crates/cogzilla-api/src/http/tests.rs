@@ -6,9 +6,7 @@ use crate::http::band_request::{
     algorithm_over_expression, aspect_preserving_dims, build_render_style,
     default_rescale_for_dtype,
 };
-use crate::http::format::{
-    GEOTIFF_CONTENT_TYPE, wants_f32_geotiff, wants_u16_png,
-};
+use crate::http::format::{GEOTIFF_CONTENT_TYPE, wants_f32_geotiff, wants_u16_png};
 use crate::http::geo::{
     bbox_to_wgs84, cog_standard_epsg, native_bbox_dims_in_crs, normalize_render_bbox,
     parse_coord_crs_with_epsg, reproject_wgs84_bounds, wgs84_bboxes_intersect,
@@ -30,6 +28,7 @@ use crate::http::request_helpers::{
 use crate::http::responses::{classify_io_error, error_to_http_response};
 use crate::http::router::{PreferredEncoding, X_REQUEST_ID, negotiate_encoding};
 use crate::http::stac::helpers::resolve_bbox_dst_crs;
+use crate::http::test_support::{TempTestFile, write_f32_3857};
 use crate::http::wms::{
     WmsNativeCrs, WmsVersion, build_wms_capabilities, build_wms_service_exception,
     negotiate_wms_version, parse_wms_format, validate_wms_layers,
@@ -75,7 +74,15 @@ fn selected(bands: usize, values: &[f32]) -> Selected {
 use crate::http::test_support::send_req;
 
 async fn get_req(engine: &Arc<TileEngine>, uri: &str) -> (StatusCode, hyper::HeaderMap, Bytes) {
-    send_req(engine, Method::GET, uri, &[], Bytes::new()).await
+    get_hdrs(engine, uri, &[]).await
+}
+
+async fn get_hdrs(
+    engine: &Arc<TileEngine>,
+    uri: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, hyper::HeaderMap, Bytes) {
+    send_req(engine, Method::GET, uri, headers, Bytes::new()).await
 }
 
 fn read_npy_f32(npy: &[u8]) -> Vec<f32> {
@@ -127,13 +134,17 @@ fn paint_selected_from_pq(
     ))
 }
 
+fn paint_default(selected: Selected, pixels: usize, bands: &RenderStyle) -> Vec<u8> {
+    paint_selected_from_pq(selected, pixels, bands, &parse_query(None), None).unwrap()
+}
+
 #[test]
 fn a_pixel_selection_is_painted_by_rio_tilers_rules() {
     let pq = parse_query(None);
     let nan = f32::NAN;
     let grey = single((0.0, 255.0), ColormapName::Grayscale);
     assert_eq!(
-        paint_selected_from_pq(selected(1, &[33.0, 244.0, nan]), 3, &grey, &pq, None).unwrap(),
+        paint_default(selected(1, &[33.0, 244.0, nan]), 3, &grey),
         [33, 33, 33, 255, 244, 244, 244, 255, 0, 0, 0, 0]
     );
     assert_eq!(
@@ -154,26 +165,16 @@ fn a_pixel_selection_is_painted_by_rio_tilers_rules() {
         rescale_max: [255.0; 3],
     };
     assert_eq!(
-        paint_selected_from_pq(
+        paint_default(
             selected(3, &[10.0, nan, nan, 20.0, 20.0, nan, 30.0, nan, nan]),
             3,
-            &rgb,
-            &pq,
-            None
-        )
-        .unwrap(),
+            &rgb
+        ),
         [10, 20, 30, 255, 0, 20, 0, 255, 0, 0, 0, 0]
     );
     // Non-finite samples (±Inf) are treated as transparent nodata (#2785).
     assert_eq!(
-        paint_selected_from_pq(
-            selected(1, &[f32::INFINITY, f32::NEG_INFINITY]),
-            2,
-            &grey,
-            &pq,
-            None
-        )
-        .unwrap(),
+        paint_default(selected(1, &[f32::INFINITY, f32::NEG_INFINITY]), 2, &grey),
         [0, 0, 0, 0, 0, 0, 0, 0]
     );
     assert_eq!(
@@ -368,7 +369,7 @@ fn a_pixel_selection_keeps_a_range_given_upside_down() {
         rescale_max: [100.0, 0.0, 100.0],
     };
     assert_eq!(
-        paint_selected_from_pq(selected(3, &[20.0, 20.0, 20.0]), 1, &rgb, &pq, None).unwrap(),
+        paint_default(selected(3, &[20.0, 20.0, 20.0]), 1, &rgb),
         [51, 204, 51, 255]
     );
 }
@@ -383,7 +384,7 @@ fn a_pixel_selection_paints_whatever_bands_the_request_leaves() {
         rescale_max: [100.0, 200.0, 400.0],
     };
     assert_eq!(
-        paint_selected_from_pq(selected(3, &[100.0, 100.0, 100.0]), 1, &math, &pq, None).unwrap(),
+        paint_default(selected(3, &[100.0, 100.0, 100.0]), 1, &math),
         [255, 127, 63, 255]
     );
     let terrain = RenderStyle::Terrain {
@@ -394,14 +395,14 @@ fn a_pixel_selection_paints_whatever_bands_the_request_leaves() {
         math: None,
     };
     assert_eq!(
-        paint_selected_from_pq(selected(3, &[128.0, 7.0, 255.0]), 1, &terrain, &pq, None).unwrap(),
+        paint_default(selected(3, &[128.0, 7.0, 255.0]), 1, &terrain),
         [128, 7, 255, 255]
     );
     let four = RenderStyle::MultiBand {
         bands_1based: vec![1, 2, 3, 4],
     };
     assert_eq!(
-        paint_selected_from_pq(selected(4, &[1.0, 2.0, 3.0, 4.0]), 1, &four, &pq, None).unwrap(),
+        paint_default(selected(4, &[1.0, 2.0, 3.0, 4.0]), 1, &four),
         [1, 2, 3, 255]
     );
     let two = RenderStyle::MultiBand {
@@ -424,10 +425,7 @@ fn a_pixel_selection_paints_whatever_bands_the_request_leaves() {
         rescale_min: [0.0; 3],
         rescale_max: [4000.0; 3],
     };
-    assert_eq!(
-        paint_selected_from_pq(selected(1, &[2.0]), 1, &rgb, &pq, None).unwrap(),
-        [2, 2, 2, 255]
-    );
+    assert_eq!(paint_default(selected(1, &[2.0]), 1, &rgb), [2, 2, 2, 255]);
     assert_eq!(
         paint_selected_from_pq(
             selected(3, &[1.0, 2.0, 3.0]),
@@ -1853,16 +1851,14 @@ fn attach_x_assets_redacts_secrets_and_preserves_plain_names() {
 #[tokio::test]
 async fn forwarded_prefix_rejects_protocol_relative_and_invalid_host() {
     let engine = Arc::new(TileEngine::new(4 * 1024 * 1024).with_trust_proxy_headers(true));
-    let (st, _, body) = send_req(
+    let (st, _, body) = get_hdrs(
         &engine,
-        Method::GET,
         "/docs",
         &[
             ("x-forwarded-prefix", "//evil.com"),
             ("x-forwarded-host", "attacker@evil.com/bad"),
             ("host", "127.0.0.1:8080"),
         ],
-        Bytes::new(),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -1901,14 +1897,7 @@ async fn sweep45_qq1_colormaps_html_npy_and_rr1_accept_negotiation_vary() {
         ("/tileMatrixSets?f=json", browser, "application/json"),
         ("/tileMatrixSets", "*/*", "application/json"),
     ] {
-        let (st, hdrs, _) = send_req(
-            &engine,
-            Method::GET,
-            uri,
-            &[("accept", accept)],
-            Bytes::new(),
-        )
-        .await;
+        let (st, hdrs, _) = get_hdrs(&engine, uri, &[("accept", accept)]).await;
         assert_eq!(st, StatusCode::OK, "{uri}");
         assert_ct_vary(&hdrs, ct, uri);
     }
@@ -2026,26 +2015,12 @@ async fn x_request_id_echoes_valid_generates_when_absent_or_invalid_and_on_429()
 
     let exact_128 = "a".repeat(128);
     for valid in ["trace-abc-123_XYZ", exact_128.as_str()] {
-        let (_, h, _) = send_req(
-            &engine,
-            Method::GET,
-            "/healthz",
-            &[("x-request-id", valid)],
-            Bytes::new(),
-        )
-        .await;
+        let (_, h, _) = get_hdrs(&engine, "/healthz", &[("x-request-id", valid)]).await;
         assert_eq!(h.get(&X_REQUEST_ID).unwrap().to_str().unwrap(), valid);
     }
     let too_long = "a".repeat(129);
     for invalid in ["", "bad id with spaces", "bad\tid", too_long.as_str()] {
-        let (_, h, _) = send_req(
-            &engine,
-            Method::GET,
-            "/healthz",
-            &[("x-request-id", invalid)],
-            Bytes::new(),
-        )
-        .await;
+        let (_, h, _) = get_hdrs(&engine, "/healthz", &[("x-request-id", invalid)]).await;
         let out = h.get(&X_REQUEST_ID).unwrap().to_str().unwrap();
         assert!(out != invalid && out.len() == 21, "{invalid}");
     }
@@ -2055,14 +2030,7 @@ async fn x_request_id_echoes_valid_generates_when_absent_or_invalid_and_on_429()
             .with_aimd(crate::aimd::AimdLimiter::new(true, 1, 1, 1, 150)),
     );
     let _held = tight.aimd.try_acquire().unwrap();
-    let (st, h, _) = send_req(
-        &tight,
-        Method::GET,
-        "/cog/info",
-        &[("x-request-id", "shed-req-42")],
-        Bytes::new(),
-    )
-    .await;
+    let (st, h, _) = get_hdrs(&tight, "/cog/info", &[("x-request-id", "shed-req-42")]).await;
     assert_eq!(
         (st, h.get(&X_REQUEST_ID).unwrap().to_str().unwrap()),
         (StatusCode::TOO_MANY_REQUESTS, "shed-req-42")
@@ -2098,16 +2066,14 @@ fn a_cast_to_float_over_band_math_keeps_the_band_math_s_range() {
 #[tokio::test]
 async fn landing_page_preserves_templates_and_organized_gallery_invariants() {
     let engine = Arc::new(TileEngine::new(4 * 1024 * 1024).with_trust_proxy_headers(true));
-    let (st, hdrs, body) = send_req(
+    let (st, hdrs, body) = get_hdrs(
         &engine,
-        Method::GET,
         "/",
         &[
             ("host", "example.com"),
             ("x-forwarded-prefix", "/tiles"),
             ("accept", "text/html,application/xhtml+xml,*/*;q=0.8"),
         ],
-        Bytes::new(),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -2157,106 +2123,46 @@ async fn jxl_cog_serves_info_tiles_point_statistics_and_501_502_mapping() {
         StatusCode::BAD_GATEWAY
     );
 
+    /// Hand-packs a 2x2 single-channel Float32 JXL codestream as flat `[width, value, ..]` bit runs
+    /// (`0, 0` byte-aligns the stream).
+    /// Bit runs are `(width, value)`; `(0, 0)` byte-aligns the stream.
     fn pack_jxl_2x2_f32(vals: [f32; 4]) -> Vec<u8> {
         struct Bw(Vec<u8>, u64, usize);
         impl Bw {
-            fn w(&mut self, n: usize, v: u64) {
-                self.1 |= (if n == 64 { v } else { v & ((1u64 << n) - 1) }) << self.2;
-                self.2 += n;
-                while self.2 >= 8 {
-                    self.0.push((self.1 & 0xFF) as u8);
-                    self.1 >>= 8;
-                    self.2 -= 8;
-                }
-            }
-            fn e(&mut self, v: u32) {
-                if v < 2 {
-                    self.w(2, v as u64);
-                } else {
-                    self.w(2, 2);
-                    self.w(4, (v - 2) as u64);
-                }
-            }
-            fn pad(&mut self) {
-                if self.2 > 0 {
-                    self.0.push((self.1 & 0xFF) as u8);
-                    self.1 = 0;
-                    self.2 = 0;
+            fn put(&mut self, runs: &[u64]) {
+                for r in runs.chunks_exact(2) {
+                    let (n, v) = (r[0] as usize, r[1]);
+                    if n == 0 {
+                        if self.2 > 0 {
+                            self.0.push((self.1 & 0xFF) as u8);
+                            self.1 = 0;
+                            self.2 = 0;
+                        }
+                        continue;
+                    }
+                    self.1 |= (if n == 64 { v } else { v & ((1u64 << n) - 1) }) << self.2;
+                    self.2 += n;
+                    while self.2 >= 8 {
+                        self.0.push((self.1 & 0xFF) as u8);
+                        self.1 >>= 8;
+                        self.2 -= 8;
+                    }
                 }
             }
         }
         let mut h = Bw(Vec::new(), 0, 0);
-        h.w(16, 0x0AFF);
-        h.w(1, 0);
-        h.w(2, 0);
-        h.w(9, 1);
-        h.w(3, 0);
-        h.w(2, 0);
-        h.w(9, 1); // 2x2
-        h.w(1, 0);
-        h.w(1, 0);
-        h.w(1, 1);
-        h.w(2, 0);
-        h.w(4, 7);
-        h.w(1, 0);
-        h.w(2, 0);
-        h.w(1, 0); // Float32
-        h.w(1, 0);
-        h.w(1, 0);
-        h.e(1);
-        h.e(1);
-        h.w(1, 0);
-        h.e(13);
-        h.e(1);
-        h.w(2, 0);
-        h.w(1, 1);
-        h.pad();
-        h.w(1, 0);
-        h.w(2, 0);
-        h.w(1, 1);
-        h.w(2, 0);
-        h.w(1, 0);
-        h.w(2, 0);
-        h.w(2, 1);
-        h.w(2, 0);
-        h.w(1, 0);
-        h.w(2, 0);
-        h.w(1, 1);
-        h.w(2, 0);
-        h.w(1, 0);
-        h.w(1, 0);
-        h.w(2, 0);
-        h.w(2, 0);
-        h.w(2, 0);
+        h.put(&[
+            16, 2815, 1, 0, 2, 0, 9, 1, 3, 0, 2, 0, 9, 1, 1, 0, 1, 0, 1, 1, 2, 0, 4, 7, 1, 0, 2, 0,
+            1, 0, 1, 0, 1, 0, 2, 1, 2, 1, 1, 0, 2, 2, 4, 11, 2, 1, 2, 0, 1, 1, 0, 0, 1, 0, 2, 0, 1,
+            1, 2, 0, 1, 0, 2, 0, 2, 1, 2, 0, 1, 0, 2, 0, 1, 1, 2, 0, 1, 0, 1, 0, 2, 0, 2, 0, 2, 0,
+        ]);
 
         let mut b = Bw(Vec::new(), 0, 0);
-        b.w(1, 1);
-        b.w(1, 0);
-        b.w(1, 0);
-        b.w(1, 1);
-        b.w(2, 0);
-        b.w(1, 0);
-        b.w(1, 1);
-        b.w(2, 0);
-        b.w(1, 1);
-        b.w(4, 0);
-        b.w(1, 0);
-        b.w(1, 0);
-        b.w(1, 1);
-        b.w(4, 0);
-        b.w(1, 1);
-        b.w(4, 5);
-        b.w(5, 31);
-        b.w(2, 0);
-        for _ in 0..7 {
-            b.w(2, 0);
-        }
-        b.w(2, 3);
-        b.w(1, 1);
-        b.w(1, 0);
-        for _ in 0..10 {
-            b.w(2, 0);
-        }
+        b.put(&[
+            1, 1, 1, 0, 1, 0, 1, 1, 2, 0, 1, 0, 1, 1, 2, 0, 1, 1, 4, 0, 1, 0, 1, 0, 1, 1, 4, 0, 1,
+            1, 4, 5, 5, 31, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 3, 1, 1, 1, 0, 2, 0,
+            2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0,
+        ]);
         for v in vals {
             let s = v.to_bits() as i32;
             let u = if s >= 0 {
@@ -2265,21 +2171,17 @@ async fn jxl_cog_serves_info_tiles_point_statistics_and_501_502_mapping() {
                 ((!s as u32) << 1) | 1
             };
             if u == 0 {
-                b.w(6, 0);
+                b.put(&[6, 0]);
             } else {
                 let n = 31 - u.leading_zeros();
-                b.w(6, (((n + 1) as u8).reverse_bits() >> 2) as u64);
+                b.put(&[6, (((n + 1) as u8).reverse_bits() >> 2) as u64]);
                 if n > 0 {
-                    b.w(n as usize, (u & ((1u32 << n) - 1)) as u64);
+                    b.put(&[n.into(), (u & ((1u32 << n) - 1)).into()]);
                 }
             }
         }
-        b.pad();
-        h.w(1, 0);
-        h.pad();
-        h.w(2, 0);
-        h.w(10, b.0.len() as u64);
-        h.pad();
+        b.put(&[0, 0]);
+        h.put(&[1, 0, 0, 0, 2, 0, 10, b.0.len() as u64, 0, 0]);
         h.0.extend_from_slice(&b.0);
         h.0
     }
@@ -2320,7 +2222,7 @@ async fn jxl_cog_serves_info_tiles_point_statistics_and_501_502_mapping() {
     }
     tiff.extend_from_slice(&jxl_tile);
 
-    let tmp = std::env::temp_dir().join(format!("cogzilla_jxl_http_{}.tif", std::process::id()));
+    let tmp = TempTestFile::reserve("jxl_http", "tif");
     std::fs::write(&tmp, &tiff).unwrap();
     let url = tmp.display().to_string();
     let engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
@@ -2371,15 +2273,13 @@ async fn jxl_cog_serves_info_tiles_point_statistics_and_501_502_mapping() {
             &serde_json::json!(500.0)
         )
     );
-    let _ = std::fs::remove_file(&tmp);
 }
 
 #[tokio::test]
 async fn focal_morphological_expr_e2e_routes_and_point_guards() {
     let world = 20_037_508.342_789_244_f64;
-    let pid = std::process::id();
     let write_f32_cog = |name: &str, w: u32, h: u32, raw: &[u8], bbox: [f64; 4]| {
-        let p = std::env::temp_dir().join(format!("cogzilla_focal_{name}_{pid}.tif"));
+        let p = TempTestFile::reserve(&format!("focal_{name}"), "tif");
         std::fs::write(
             &p,
             cogzilla_tiff::geotiff::encode_geotiff_f32(w, h, raw, bbox, 3857, false),
@@ -2408,7 +2308,7 @@ async fn focal_morphological_expr_e2e_routes_and_point_guards() {
         .collect();
     let tmp_b04 = write_f32_cog("b04", 64, 64, &raw_b04, [0.0, 0.0, 640.0, 640.0]);
     let tmp_scl = write_f32_cog("scl", 32, 32, &raw_scl, [0.0, 0.0, 640.0, 640.0]);
-    let tmp_stac = std::env::temp_dir().join(format!("cogzilla_focal_item_{pid}.json"));
+    let tmp_stac = TempTestFile::reserve("focal_item", "json");
     let stac_item = serde_json::json!({
         "type": "Feature", "stac_version": "1.0.0", "id": "focal-mixed",
         "geometry": { "type": "Polygon", "coordinates": [[[-0.01,-0.01],[0.01,-0.01],[0.01,0.01],[-0.01,0.01],[-0.01,-0.01]]] },
@@ -2540,10 +2440,6 @@ async fn focal_morphological_expr_e2e_routes_and_point_guards() {
             String::from_utf8_lossy(&resp_b)
         );
     }
-
-    for p in [&tmp_cog, &tmp_b04, &tmp_scl, &tmp_stac] {
-        let _ = std::fs::remove_file(p);
-    }
 }
 
 #[test]
@@ -2657,22 +2553,9 @@ async fn mosaic_tile_selects_scenes_once_and_preserves_headers_across_miss_and_h
         }
     }
 
-    let world = 20_037_508.342_789_244_f64;
-    let pid = std::process::id();
     let raw: Vec<u8> = (0..16 * 16).flat_map(|_| 120.0f32.to_le_bytes()).collect();
-    let tmp_cog = std::env::temp_dir().join(format!("cogzilla_mosaic_956_{pid}.tif"));
-    std::fs::write(
-        &tmp_cog,
-        cogzilla_tiff::geotiff::encode_geotiff_f32(
-            16,
-            16,
-            &raw,
-            [-world, -world, world, world],
-            3857,
-            false,
-        ),
-    )
-    .unwrap();
+    let tmp_cog = TempTestFile::reserve("mosaic_956", "tif");
+    write_f32_3857(&tmp_cog, 16, 16, &raw);
 
     let queries = Arc::new(AtomicUsize::new(0));
     let engine = Arc::new(TileEngine::with_store_and_tile_cache(
@@ -2709,7 +2592,7 @@ async fn mosaic_tile_selects_scenes_once_and_preserves_headers_across_miss_and_h
         .unwrap()
         .to_string();
     assert!(
-        x_assets_1.contains("cogzilla_mosaic_956_"),
+        x_assets_1.contains("cogzilla_http_mosaic_956_"),
         "x-assets={x_assets_1}"
     );
 
@@ -2753,46 +2636,20 @@ async fn mosaic_tile_selects_scenes_once_and_preserves_headers_across_miss_and_h
     assert_eq!(body4, body3);
     assert_eq!(hdrs4.get("x-assets").unwrap().to_str().unwrap(), x_assets_3);
     assert_eq!(engine.tile_cache.hits.load(Ordering::Relaxed), 2);
-
-    let _ = std::fs::remove_file(&tmp_cog);
 }
 
 #[tokio::test]
 async fn stac_tile_only_freshens_and_opens_selected_assets_956() {
     use std::sync::atomic::Ordering;
 
-    let world = 20_037_508.342_789_244_f64;
-    let pid = std::process::id();
     let raw_a: Vec<u8> = (0..16 * 16).flat_map(|_| 80.0f32.to_le_bytes()).collect();
     let raw_b: Vec<u8> = (0..16 * 16).flat_map(|_| 160.0f32.to_le_bytes()).collect();
-    let tmp_selected = std::env::temp_dir().join(format!("cogzilla_stac_sel_956_{pid}.tif"));
-    let tmp_unselected = std::env::temp_dir().join(format!("cogzilla_stac_unsel_956_{pid}.tif"));
-    let tmp_item = std::env::temp_dir().join(format!("cogzilla_stac_item_956_{pid}.json"));
+    let tmp_selected = TempTestFile::reserve("stac_sel_956", "tif");
+    let tmp_unselected = TempTestFile::reserve("stac_unsel_956", "tif");
+    let tmp_item = TempTestFile::reserve("stac_item_956", "json");
 
-    std::fs::write(
-        &tmp_selected,
-        cogzilla_tiff::geotiff::encode_geotiff_f32(
-            16,
-            16,
-            &raw_a,
-            [-world, -world, world, world],
-            3857,
-            false,
-        ),
-    )
-    .unwrap();
-    std::fs::write(
-        &tmp_unselected,
-        cogzilla_tiff::geotiff::encode_geotiff_f32(
-            16,
-            16,
-            &raw_b,
-            [-world, -world, world, world],
-            3857,
-            false,
-        ),
-    )
-    .unwrap();
+    write_f32_3857(&tmp_selected, 16, 16, &raw_a);
+    write_f32_3857(&tmp_unselected, 16, 16, &raw_b);
 
     let mut assets_map = serde_json::Map::new();
     assets_map.insert(
@@ -2855,18 +2712,7 @@ async fn stac_tile_only_freshens_and_opens_selected_assets_956() {
         .unwrap();
     let epoch_before = engine.store.invalidation_epoch.load(Ordering::Acquire);
     let raw_b_bigger: Vec<u8> = (0..32 * 32).flat_map(|_| 200.0f32.to_le_bytes()).collect();
-    std::fs::write(
-        &tmp_unselected,
-        cogzilla_tiff::geotiff::encode_geotiff_f32(
-            32,
-            32,
-            &raw_b_bigger,
-            [-world, -world, world, world],
-            3857,
-            false,
-        ),
-    )
-    .unwrap();
+    write_f32_3857(&tmp_unselected, 32, 32, &raw_b_bigger);
 
     let (st2, hdrs2, body2) = get_req(&engine, &uri).await;
     assert_eq!(st2, StatusCode::OK);
@@ -2881,18 +2727,7 @@ async fn stac_tile_only_freshens_and_opens_selected_assets_956() {
 
     // 3. Overwriting the SELECTED asset `b04` MUST trigger freshness invalidation and re-render.
     let raw_a_updated: Vec<u8> = (0..32 * 32).flat_map(|_| 220.0f32.to_le_bytes()).collect();
-    std::fs::write(
-        &tmp_selected,
-        cogzilla_tiff::geotiff::encode_geotiff_f32(
-            32,
-            32,
-            &raw_a_updated,
-            [-world, -world, world, world],
-            3857,
-            false,
-        ),
-    )
-    .unwrap();
+    write_f32_3857(&tmp_selected, 32, 32, &raw_a_updated);
 
     let (st3, hdrs3, body3) = get_req(&engine, &uri).await;
     assert_eq!(st3, StatusCode::OK);
@@ -2902,32 +2737,15 @@ async fn stac_tile_only_freshens_and_opens_selected_assets_956() {
     );
     assert_eq!(hdrs3.get("x-assets").unwrap().to_str().unwrap(), "b04");
     assert!(engine.store.invalidation_epoch.load(Ordering::Acquire) > epoch_before);
-
-    for p in [&tmp_selected, &tmp_unselected, &tmp_item] {
-        let _ = std::fs::remove_file(p);
-    }
 }
 
 #[tokio::test]
 async fn cog_get_statistics_coalesces_singleflight_and_invalidates_on_change_956() {
     use std::sync::atomic::Ordering;
 
-    let world = 20_037_508.342_789_244_f64;
-    let pid = std::process::id();
     let raw_v1: Vec<u8> = (0..16 * 16).flat_map(|_| 10.0f32.to_le_bytes()).collect();
-    let tmp_cog = std::env::temp_dir().join(format!("cogzilla_stats_956_{pid}.tif"));
-    std::fs::write(
-        &tmp_cog,
-        cogzilla_tiff::geotiff::encode_geotiff_f32(
-            16,
-            16,
-            &raw_v1,
-            [-world, -world, world, world],
-            3857,
-            false,
-        ),
-    )
-    .unwrap();
+    let tmp_cog = TempTestFile::reserve("stats_956", "tif");
+    write_f32_3857(&tmp_cog, 16, 16, &raw_v1);
 
     let engine = Arc::new(TileEngine::with_store_and_tile_cache(
         Arc::new(cogzilla_tiler::CogStore::new(16 * 1024 * 1024)),
@@ -2978,31 +2796,14 @@ async fn cog_get_statistics_coalesces_singleflight_and_invalidates_on_change_956
 
     // 2. Conditional GET with matching If-None-Match returns 304 Not Modified.
     let etag_v1 = etag_v1.unwrap();
-    let (st_304, _, body_304) = send_req(
-        &engine,
-        Method::GET,
-        &uri,
-        &[("if-none-match", etag_v1.as_str())],
-        Bytes::new(),
-    )
-    .await;
+    let (st_304, _, body_304) =
+        get_hdrs(&engine, &uri, &[("if-none-match", etag_v1.as_str())]).await;
     assert_eq!(st_304, StatusCode::NOT_MODIFIED);
     assert!(body_304.is_empty());
 
     // 3. Updating the underlying COG invalidates cached statistics and changes the ETag.
     let raw_v2: Vec<u8> = (0..32 * 32).flat_map(|_| 42.0f32.to_le_bytes()).collect();
-    std::fs::write(
-        &tmp_cog,
-        cogzilla_tiff::geotiff::encode_geotiff_f32(
-            32,
-            32,
-            &raw_v2,
-            [-world, -world, world, world],
-            3857,
-            false,
-        ),
-    )
-    .unwrap();
+    write_f32_3857(&tmp_cog, 32, 32, &raw_v2);
 
     let (st_v2, hdrs_v2, body_v2) = get_req(&engine, &uri).await;
     assert_eq!(
@@ -3016,16 +2817,12 @@ async fn cog_get_statistics_coalesces_singleflight_and_invalidates_on_change_956
     let etag_v2 = hdrs_v2.get(hyper::header::ETAG).unwrap().to_str().unwrap();
     assert_ne!(etag_v2, etag_v1, "ETag must change when input COG changes");
     assert_eq!(engine.tile_cache.misses.load(Ordering::Relaxed), 2);
-
-    let _ = std::fs::remove_file(&tmp_cog);
 }
 
 #[tokio::test]
 async fn mvt_and_pbf_tiles_emit_stable_etag_and_honour_if_none_match() {
     use std::sync::atomic::Ordering;
 
-    let world = 20_037_508.342_789_244_f64;
-    let pid = std::process::id();
     let w = 32usize;
     let h = 32usize;
     let mut raw = Vec::with_capacity(w * h * 4);
@@ -3035,19 +2832,8 @@ async fn mvt_and_pbf_tiles_emit_stable_etag_and_honour_if_none_match() {
             raw.extend_from_slice(&elev.to_le_bytes());
         }
     }
-    let tmp_cog = std::env::temp_dir().join(format!("cogzilla_mvt_etag_1145_{pid}.tif"));
-    std::fs::write(
-        &tmp_cog,
-        cogzilla_tiff::geotiff::encode_geotiff_f32(
-            w as u32,
-            h as u32,
-            &raw,
-            [-world, -world, world, world],
-            3857,
-            false,
-        ),
-    )
-    .unwrap();
+    let tmp_cog = TempTestFile::reserve("mvt_etag_1145", "tif");
+    write_f32_3857(&tmp_cog, w as u32, h as u32, &raw);
 
     for (cache_bytes, label) in [
         (0usize, "cache-disabled"),
@@ -3117,69 +2903,32 @@ async fn mvt_and_pbf_tiles_emit_stable_etag_and_honour_if_none_match() {
                 );
             }
 
-            // 3. Matching If-None-Match (exact weak ETag) returns 304 with empty body.
-            let (st_match, hdrs_match, body_match) = send_req(
-                &engine,
-                Method::GET,
-                &uri,
-                &[("if-none-match", etag1.as_str())],
-                Bytes::new(),
-            )
-            .await;
-            assert_eq!(
-                st_match,
-                StatusCode::NOT_MODIFIED,
-                "{label} .{ext}: exact ETag must 304"
-            );
-            assert!(
-                body_match.is_empty(),
-                "{label} .{ext}: 304 body must be empty"
-            );
-            assert_eq!(
-                hdrs_match
-                    .get(hyper::header::ETAG)
-                    .unwrap()
-                    .to_str()
-                    .unwrap(),
-                etag1
-            );
-
-            // 4. Wildcard If-None-Match: * returns 304 with empty body.
-            let (st_star, hdrs_star, body_star) = send_req(
-                &engine,
-                Method::GET,
-                &uri,
-                &[("if-none-match", "*")],
-                Bytes::new(),
-            )
-            .await;
-            assert_eq!(
-                st_star,
-                StatusCode::NOT_MODIFIED,
-                "{label} .{ext}: wildcard * must 304"
-            );
-            assert!(
-                body_star.is_empty(),
-                "{label} .{ext}: 304 body must be empty"
-            );
-            assert_eq!(
-                hdrs_star
-                    .get(hyper::header::ETAG)
-                    .unwrap()
-                    .to_str()
-                    .unwrap(),
-                etag1
-            );
+            // 3-4. Matching If-None-Match (exact weak ETag) or wildcard `*` returns 304 with empty body.
+            for (inm, what) in [(etag1.as_str(), "exact ETag"), ("*", "wildcard *")] {
+                let (st_match, hdrs_match, body_match) =
+                    get_hdrs(&engine, &uri, &[("if-none-match", inm)]).await;
+                assert_eq!(
+                    st_match,
+                    StatusCode::NOT_MODIFIED,
+                    "{label} .{ext}: {what} must 304"
+                );
+                assert!(
+                    body_match.is_empty(),
+                    "{label} .{ext}: 304 body must be empty"
+                );
+                assert_eq!(
+                    hdrs_match
+                        .get(hyper::header::ETAG)
+                        .unwrap()
+                        .to_str()
+                        .unwrap(),
+                    etag1
+                );
+            }
 
             // 5. Non-matching If-None-Match returns 200 with full body.
-            let (st_miss, _, body_miss) = send_req(
-                &engine,
-                Method::GET,
-                &uri,
-                &[("if-none-match", "\"stale-etag\"")],
-                Bytes::new(),
-            )
-            .await;
+            let (st_miss, _, body_miss) =
+                get_hdrs(&engine, &uri, &[("if-none-match", "\"stale-etag\"")]).await;
             assert_eq!(
                 st_miss,
                 StatusCode::OK,
@@ -3220,49 +2969,26 @@ async fn mvt_and_pbf_tiles_emit_stable_etag_and_honour_if_none_match() {
         .to_str()
         .unwrap()
         .to_string();
-    let (st_c_304, _, body_c_304) = send_req(
+    let (st_c_304, _, body_c_304) = get_hdrs(
         &engine,
-        Method::GET,
         &contours_uri,
         &[("if-none-match", etag_c.as_str())],
-        Bytes::new(),
     )
     .await;
     assert_eq!(st_c_304, StatusCode::NOT_MODIFIED);
     assert!(body_c_304.is_empty());
 
-    let (st_c_star, _, body_c_star) = send_req(
-        &engine,
-        Method::GET,
-        &contours_uri,
-        &[("if-none-match", "*")],
-        Bytes::new(),
-    )
-    .await;
+    let (st_c_star, _, body_c_star) =
+        get_hdrs(&engine, &contours_uri, &[("if-none-match", "*")]).await;
     assert_eq!(st_c_star, StatusCode::NOT_MODIFIED);
     assert!(body_c_star.is_empty());
-
-    let _ = std::fs::remove_file(&tmp_cog);
 }
 
 #[tokio::test]
 async fn forwarded_host_trust_public_url_and_vary_prevent_cache_poisoning() {
-    let world = 20_037_508.342_789_244_f64;
     let raw: Vec<u8> = (0..64 * 64).flat_map(|_| 42.0f32.to_le_bytes()).collect();
-    let tmp_cog =
-        std::env::temp_dir().join(format!("cogzilla_1216_vary_{}.tif", std::process::id()));
-    std::fs::write(
-        &tmp_cog,
-        cogzilla_tiff::geotiff::encode_geotiff_f32(
-            64,
-            64,
-            &raw,
-            [-world, -world, world, world],
-            3857,
-            false,
-        ),
-    )
-    .unwrap();
+    let tmp_cog = TempTestFile::reserve("1216_vary", "tif");
+    write_f32_3857(&tmp_cog, 64, 64, &raw);
     let cog_url = tmp_cog.display().to_string();
 
     let vary_tokens = |hdrs: &hyper::HeaderMap| -> Vec<String> {
@@ -3281,6 +3007,32 @@ async fn forwarded_host_trust_public_url_and_vary_prevent_cache_poisoning() {
         ("x-forwarded-proto", "https"),
         ("x-forwarded-prefix", "/forged"),
     ];
+    let tj_uri = format!("/cog/WebMercatorQuad/tilejson.json?url={cog_url}");
+    let wmts_uri = format!("/cog/WebMercatorQuad/WMTSCapabilities.xml?url={cog_url}");
+    // (first tilejson tile URL, Vary tokens) / (WMTS XML, Vary tokens) for a request on `engine`.
+    let tilejson = async |engine: &Arc<TileEngine>, hdrs_in: &[(&str, &str)]| {
+        let (st, hdrs, body) = get_hdrs(engine, &tj_uri, hdrs_in).await;
+        assert_eq!(st, StatusCode::OK);
+        let tj: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        (
+            tj["tiles"][0].as_str().unwrap().to_string(),
+            vary_tokens(&hdrs),
+        )
+    };
+    let wmts = async |engine: &Arc<TileEngine>, hdrs_in: &[(&str, &str)]| {
+        let (st, hdrs, body) = get_hdrs(engine, &wmts_uri, hdrs_in).await;
+        assert_eq!(st, StatusCode::OK);
+        (
+            String::from_utf8(body.to_vec()).unwrap(),
+            vary_tokens(&hdrs),
+        )
+    };
+    let proxy_vary = [
+        "host",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-forwarded-prefix",
+    ];
 
     // 1. Default config (trust_proxy_headers = false): ignore forged X-Forwarded-* headers,
     //    use Host, and emit Vary: Host (without X-Forwarded-*).
@@ -3288,18 +3040,7 @@ async fn forwarded_host_trust_public_url_and_vary_prevent_cache_poisoning() {
     assert!(!default_engine.trust_proxy_headers());
     assert_eq!(default_engine.public_url(), None);
 
-    let tj_uri = format!("/cog/WebMercatorQuad/tilejson.json?url={cog_url}");
-    let (st, hdrs, body) = send_req(
-        &default_engine,
-        Method::GET,
-        &tj_uri,
-        &forged_hdrs,
-        Bytes::new(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let tj: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let tile_url = tj["tiles"][0].as_str().unwrap();
+    let (tile_url, v) = tilejson(&default_engine, &forged_hdrs).await;
     assert!(
         tile_url.starts_with("http://good.example/cog/tiles/WebMercatorQuad/"),
         "got {tile_url}"
@@ -3308,7 +3049,6 @@ async fn forwarded_host_trust_public_url_and_vary_prevent_cache_poisoning() {
         !tile_url.contains("evil.example") && !tile_url.contains("/forged"),
         "got {tile_url}"
     );
-    let v = vary_tokens(&hdrs);
     assert!(
         v.iter().any(|t| t == "host"),
         "expected Vary to include Host: {v:?}"
@@ -3318,17 +3058,7 @@ async fn forwarded_host_trust_public_url_and_vary_prevent_cache_poisoning() {
         "default Vary must not include X-Forwarded-Host: {v:?}"
     );
 
-    let wmts_uri = format!("/cog/WebMercatorQuad/WMTSCapabilities.xml?url={cog_url}");
-    let (st, hdrs, body) = send_req(
-        &default_engine,
-        Method::GET,
-        &wmts_uri,
-        &forged_hdrs,
-        Bytes::new(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let xml = std::str::from_utf8(&body).unwrap();
+    let (xml, v) = wmts(&default_engine, &forged_hdrs).await;
     assert!(
         xml.contains("http://good.example/cog/"),
         "WMTS missing good.example: {xml}"
@@ -3337,19 +3067,16 @@ async fn forwarded_host_trust_public_url_and_vary_prevent_cache_poisoning() {
         !xml.contains("evil.example") && !xml.contains("/forged"),
         "WMTS leaked forged header: {xml}"
     );
-    let v = vary_tokens(&hdrs);
     assert!(
         v.iter().any(|t| t == "host"),
         "WMTS expected Vary to include Host: {v:?}"
     );
 
     // OGC tilesets + map HTML also ignore forged headers and send Vary: Host.
-    let (st, hdrs, body) = send_req(
+    let (st, hdrs, body) = get_hdrs(
         &default_engine,
-        Method::GET,
         &format!("/cog/tiles?url={cog_url}"),
         &forged_hdrs,
-        Bytes::new(),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -3360,12 +3087,10 @@ async fn forwarded_host_trust_public_url_and_vary_prevent_cache_poisoning() {
     );
     assert!(vary_tokens(&hdrs).iter().any(|t| t == "host"));
 
-    let (st, hdrs, body) = send_req(
+    let (st, hdrs, body) = get_hdrs(
         &default_engine,
-        Method::GET,
         &format!("/cog/WebMercatorQuad/map.html?url={cog_url}"),
         &forged_hdrs,
-        Bytes::new(),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -3382,28 +3107,12 @@ async fn forwarded_host_trust_public_url_and_vary_prevent_cache_poisoning() {
         ("x-forwarded-proto", "https"),
         ("x-forwarded-prefix", "/tiles"),
     ];
-    let (st, hdrs, body) = send_req(
-        &trusted_engine,
-        Method::GET,
-        &tj_uri,
-        &proxy_hdrs,
-        Bytes::new(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let tj: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let tile_url = tj["tiles"][0].as_str().unwrap();
+    let (tile_url, v) = tilejson(&trusted_engine, &proxy_hdrs).await;
     assert!(
         tile_url.starts_with("https://proxy.example/tiles/cog/tiles/WebMercatorQuad/"),
         "got {tile_url}"
     );
-    let v = vary_tokens(&hdrs);
-    for expected in [
-        "host",
-        "x-forwarded-host",
-        "x-forwarded-proto",
-        "x-forwarded-prefix",
-    ] {
+    for expected in proxy_vary {
         assert_eq!(
             v.iter().filter(|t| t.as_str() == expected).count(),
             1,
@@ -3411,27 +3120,12 @@ async fn forwarded_host_trust_public_url_and_vary_prevent_cache_poisoning() {
         );
     }
 
-    let (st, hdrs, body) = send_req(
-        &trusted_engine,
-        Method::GET,
-        &wmts_uri,
-        &proxy_hdrs,
-        Bytes::new(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let xml = std::str::from_utf8(&body).unwrap();
+    let (xml, v) = wmts(&trusted_engine, &proxy_hdrs).await;
     assert!(
         xml.contains("https://proxy.example/tiles/cog/"),
         "WMTS missing proxy URL: {xml}"
     );
-    let v = vary_tokens(&hdrs);
-    for expected in [
-        "host",
-        "x-forwarded-host",
-        "x-forwarded-proto",
-        "x-forwarded-prefix",
-    ] {
+    for expected in proxy_vary {
         assert!(
             v.iter().any(|t| t == expected),
             "WMTS missing '{expected}' in Vary: {v:?}"
@@ -3445,55 +3139,27 @@ async fn forwarded_host_trust_public_url_and_vary_prevent_cache_poisoning() {
             .with_trust_proxy_headers(true)
             .with_public_url(Some("https://cdn.example.com/tiles".into())),
     );
-    let (st, hdrs, body) = send_req(
-        &fixed_engine,
-        Method::GET,
-        &tj_uri,
-        &forged_hdrs,
-        Bytes::new(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let tj: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let tile_url = tj["tiles"][0].as_str().unwrap();
+    let (tile_url, v) = tilejson(&fixed_engine, &forged_hdrs).await;
     assert!(
         tile_url.starts_with("https://cdn.example.com/tiles/cog/tiles/WebMercatorQuad/"),
         "got {tile_url}"
     );
-    let v = vary_tokens(&hdrs);
-    for forbidden in [
-        "host",
-        "x-forwarded-host",
-        "x-forwarded-proto",
-        "x-forwarded-prefix",
-    ] {
+    for forbidden in proxy_vary {
         assert!(
             !v.iter().any(|t| t == forbidden),
             "fixed public_url should not vary on '{forbidden}': {v:?}"
         );
     }
 
-    let (st, hdrs, body) = send_req(
-        &fixed_engine,
-        Method::GET,
-        &wmts_uri,
-        &forged_hdrs,
-        Bytes::new(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let xml = std::str::from_utf8(&body).unwrap();
+    let (xml, v) = wmts(&fixed_engine, &forged_hdrs).await;
     assert!(
         xml.contains("https://cdn.example.com/tiles/cog/"),
         "WMTS missing fixed public_url: {xml}"
     );
-    let v = vary_tokens(&hdrs);
     assert!(
         !v.iter().any(|t| t == "host" || t == "x-forwarded-host"),
         "fixed public_url WMTS vary: {v:?}"
     );
-
-    let _ = std::fs::remove_file(&tmp_cog);
 }
 
 #[tokio::test]
@@ -3513,7 +3179,6 @@ async fn gdal_nodata_parsing_and_unsupported_photometric_1288() {
         b.build_raw_ifd(spp, 8, 1, pixels)
     };
 
-    let pid = std::process::id();
     let engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
 
     // 1. GDAL_NODATA leading numeric prefixes: "7,0" -> 7.0, "0x07" -> 0.0, "7e0" / "  7" / "+7" -> 7.0
@@ -3530,7 +3195,7 @@ async fn gdal_nodata_parsing_and_unsupported_photometric_1288() {
     .into_iter()
     .enumerate()
     {
-        let p = std::env::temp_dir().join(format!("cogzilla_1288_nd_{tag_idx}_{pid}.tif"));
+        let p = TempTestFile::reserve(&format!("1288_nd_{tag_idx}"), "tif");
         std::fs::write(&p, build_geotiff(1, Some(raw_tag), &pixels_1b)).unwrap();
         let url = p.display().to_string();
 
@@ -3548,7 +3213,6 @@ async fn gdal_nodata_parsing_and_unsupported_photometric_1288() {
             stats["b1"]["valid_pixels"], expected_valid_count,
             "stats raw_tag={raw_tag:?}"
         );
-        let _ = std::fs::remove_file(&p);
     }
 
     // 2. GDAL_NODATA = "nan" and "-inf"
@@ -3556,7 +3220,7 @@ async fn gdal_nodata_parsing_and_unsupported_photometric_1288() {
         ("nan", "nan", serde_json::Value::Null),
         ("neginf", "-inf", serde_json::json!("-inf")),
     ] {
-        let p = std::env::temp_dir().join(format!("cogzilla_1288_{name}_{pid}.tif"));
+        let p = TempTestFile::reserve(&format!("1288_{name}"), "tif");
         std::fs::write(&p, build_geotiff(1, Some(raw_tag), &pixels_1b)).unwrap();
         let url = p.display().to_string();
         let (st, _, b) = get_req(&engine, &format!("/cog/info?url={url}")).await;
@@ -3564,11 +3228,10 @@ async fn gdal_nodata_parsing_and_unsupported_photometric_1288() {
         let info: serde_json::Value = serde_json::from_slice(&b).unwrap();
         assert_eq!(info["nodata_type"], "Nodata");
         assert_eq!(info["nodata_value"], expected_val);
-        let _ = std::fs::remove_file(&p);
     }
 
     // 3. GDAL_NODATA with no numeric prefix ("none") is reported in /cog/info instead of dropped.
-    let p_none = std::env::temp_dir().join(format!("cogzilla_1288_none_{pid}.tif"));
+    let p_none = TempTestFile::reserve("1288_none", "tif");
     std::fs::write(&p_none, build_geotiff(1, Some("none"), &pixels_1b)).unwrap();
     let url_none = p_none.display().to_string();
     let (st, _, b) = get_req(&engine, &format!("/cog/info?url={url_none}")).await;
@@ -3584,7 +3247,6 @@ async fn gdal_nodata_parsing_and_unsupported_photometric_1288() {
             .iter()
             .any(|w| w.as_str().is_some_and(|s| s.contains("none")))
     );
-    let _ = std::fs::remove_file(&p_none);
 
     // 4. Unsupported photometric interpretations are refused with HTTP 501 naming the color space.
     for (code, expected_name) in [
@@ -3598,7 +3260,7 @@ async fn gdal_nodata_parsing_and_unsupported_photometric_1288() {
     ] {
         let spp: usize = if matches!(code, 8..=10) { 3 } else { 1 };
         let px = vec![128u8; 4 * 4 * spp];
-        let p = std::env::temp_dir().join(format!("cogzilla_1288_photo_{code}_{pid}.tif"));
+        let p = TempTestFile::reserve(&format!("1288_photo_{code}"), "tif");
         std::fs::write(&p, build_geotiff(code, None, &px)).unwrap();
         let url = p.display().to_string();
 
@@ -3618,7 +3280,6 @@ async fn gdal_nodata_parsing_and_unsupported_photometric_1288() {
                 "expected 501 body to name {expected_name}, got: {body_str}"
             );
         }
-        let _ = std::fs::remove_file(&p);
     }
 }
 
@@ -3628,8 +3289,7 @@ async fn cog_native_profile_dedupes_collinear_vertex_inside_cell_1242() {
     let tiff =
         cogzilla_tiff::fixture::GeoTiffBuilder::new(4, 1).build_raw_ifd(1, 8, 1, &[10, 20, 30, 40]);
 
-    let pid = std::process::id();
-    let p = std::env::temp_dir().join(format!("cogzilla_1242_native_profile_{pid}.tif"));
+    let p = TempTestFile::reserve("1242_native_profile", "tif");
     std::fs::write(&p, tiff).unwrap();
     let url = p.display().to_string();
 
@@ -3699,8 +3359,6 @@ async fn cog_native_profile_dedupes_collinear_vertex_inside_cell_1242() {
     );
     let j4: serde_json::Value = serde_json::from_slice(&b4).unwrap();
     assert_eq!(j4["values"], serde_json::json!([[10.0], [10.0], [20.0]]));
-
-    let _ = std::fs::remove_file(&p);
 }
 
 #[test]
@@ -3758,8 +3416,7 @@ async fn wms_getmap_rejects_unknown_layers_with_layer_not_defined() {
     let tiff =
         cogzilla_tiff::fixture::GeoTiffBuilder::new(4, 1).build_raw_ifd(1, 8, 1, &[10, 20, 30, 40]);
 
-    let pid = std::process::id();
-    let p = std::env::temp_dir().join(format!("cogzilla_1243_wms_layers_{pid}.tif"));
+    let p = TempTestFile::reserve("1243_wms_layers", "tif");
     std::fs::write(&p, tiff).unwrap();
     let url = p.display().to_string();
 
@@ -3769,14 +3426,7 @@ async fn wms_getmap_rejects_unknown_layers_with_layer_not_defined() {
     );
 
     // Valid raster control: advertised layer `cog` renders PNG.
-    let (st_ok, hdrs_ok, body_ok) = send_req(
-        &engine,
-        Method::GET,
-        &format!("{base}&LAYERS=cog"),
-        &[],
-        Bytes::new(),
-    )
-    .await;
+    let (st_ok, hdrs_ok, body_ok) = get_hdrs(&engine, &format!("{base}&LAYERS=cog"), &[]).await;
     assert_eq!(
         st_ok,
         StatusCode::OK,
@@ -3802,14 +3452,7 @@ async fn wms_getmap_rejects_unknown_layers_with_layer_not_defined() {
         ("empty", "&LAYERS="),
         ("missing", ""),
     ] {
-        let (st, hdrs, body) = send_req(
-            &engine,
-            Method::GET,
-            &format!("{base}{suffix}"),
-            &[],
-            Bytes::new(),
-        )
-        .await;
+        let (st, hdrs, body) = get_hdrs(&engine, &format!("{base}{suffix}"), &[]).await;
         let xml = String::from_utf8_lossy(&body);
         assert_eq!(st, StatusCode::BAD_REQUEST, "{label}: {xml}");
         assert_eq!(
@@ -3826,8 +3469,7 @@ async fn wms_getmap_rejects_unknown_layers_with_layer_not_defined() {
     let uri_111 = format!(
         "/cog/wms?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&SRS=EPSG:4326&BBOX=0,0,4,1&WIDTH=4&HEIGHT=1&FORMAT=image/png&LAYERS=unlisted-layer&STYLES=&url={url}"
     );
-    let (st111, hdrs111, body111) =
-        send_req(&engine, Method::GET, &uri_111, &[], Bytes::new()).await;
+    let (st111, hdrs111, body111) = get_hdrs(&engine, &uri_111, &[]).await;
     let xml111 = String::from_utf8_lossy(&body111);
     assert_eq!(st111, StatusCode::BAD_REQUEST, "{xml111}");
     assert_eq!(
@@ -3842,8 +3484,6 @@ async fn wms_getmap_rejects_unknown_layers_with_layer_not_defined() {
         "{xml111}"
     );
     assert!(xml111.contains(r#"code="LayerNotDefined""#), "{xml111}");
-
-    let _ = std::fs::remove_file(&p);
 }
 
 #[tokio::test]
@@ -3877,68 +3517,39 @@ async fn html_sri_csp_and_disable_html_ui_1218() {
         );
     };
 
-    // 1. /docs and /api.html: pinned swagger-ui-dist@5.36.0 with SHA-384 SRI + crossorigin + CSP.
-    for path in ["/docs", "/api.html"] {
-        let (st, hdrs, body) = send_req(
-            &engine,
-            Method::GET,
-            path,
-            &[("host", "example.com")],
-            Bytes::new(),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK, "{path}");
-        assert_html_headers(&hdrs, path);
-        let html = std::str::from_utf8(&body).unwrap();
-        assert!(
-            !html.contains("swagger-ui-dist@5/"),
-            "{path}: floating @5 tag must not appear"
-        );
-        assert!(
-            html.contains("swagger-ui-dist@5.36.0/swagger-ui.css"),
-            "{path}"
-        );
-        assert!(
-            html.contains("swagger-ui-dist@5.36.0/swagger-ui-bundle.js"),
-            "{path}"
-        );
-        assert_eq!(
-            html.matches("integrity=\"sha384-").count(),
-            2,
-            "{path}: expected 2 SRI hashes"
-        );
-        assert_eq!(
-            html.matches("crossorigin=\"anonymous\"").count(),
-            2,
-            "{path}: expected 2 crossorigin attrs"
-        );
-    }
-
-    // 2. /, /cog/viewer, and /cog/WebMercatorQuad/map.html: pinned maplibre-gl@4.7.1 with SRI + CSP.
-    for path in [
-        "/",
-        "/cog/viewer?url=https://example.com/a.tif",
-        "/cog/WebMercatorQuad/map.html?url=https://example.com/a.tif",
+    // 1. /docs, /api.html (pinned swagger-ui-dist@5.36.0) and /, /cog/viewer, map.html (pinned
+    //    maplibre-gl@4.7.1): SHA-384 SRI + crossorigin + CSP.
+    let swagger = [
+        "swagger-ui-dist@5.36.0/swagger-ui.css",
+        "swagger-ui-dist@5.36.0/swagger-ui-bundle.js",
+    ];
+    let maplibre = [
+        "maplibre-gl@4.7.1/dist/maplibre-gl.css",
+        "maplibre-gl@4.7.1/dist/maplibre-gl.js",
+    ];
+    let viewer = "/cog/viewer?url=https://example.com/a.tif";
+    let map = "/cog/WebMercatorQuad/map.html?url=https://example.com/a.tif";
+    let html_accept = [("host", "example.com"), ("accept", "text/html,*/*;q=0.8")];
+    for (path, hdrs_in, pins) in [
+        ("/docs", &html_accept[..1], swagger),
+        ("/api.html", &html_accept[..1], swagger),
+        ("/", &html_accept[..], maplibre),
+        (viewer, &html_accept[..], maplibre),
+        (map, &html_accept[..], maplibre),
     ] {
-        let (st, hdrs, body) = send_req(
-            &engine,
-            Method::GET,
-            path,
-            &[("host", "example.com"), ("accept", "text/html,*/*;q=0.8")],
-            Bytes::new(),
-        )
-        .await;
+        let (st, hdrs, body) = get_hdrs(&engine, path, hdrs_in).await;
         assert_eq!(st, StatusCode::OK, "{path}");
         assert_html_headers(&hdrs, path);
         let html = std::str::from_utf8(&body).unwrap();
-        assert!(
-            html.contains("maplibre-gl@4.7.1/dist/maplibre-gl.css"),
-            "{path}"
-        );
-        assert!(
-            html.contains("maplibre-gl@4.7.1/dist/maplibre-gl.js"),
-            "{path}"
-        );
+        if pins == swagger {
+            assert!(
+                !html.contains("swagger-ui-dist@5/"),
+                "{path}: floating @5 tag must not appear"
+            );
+        }
+        for pin in pins {
+            assert!(html.contains(pin), "{path}");
+        }
         assert_eq!(
             html.matches("integrity=\"sha384-").count(),
             2,
@@ -3951,15 +3562,9 @@ async fn html_sri_csp_and_disable_html_ui_1218() {
         );
     }
 
-    // 3. OGC HTML page (/conformance?f=html): SRI on bootstrap + CSP + nosniff.
-    let (st, hdrs, body) = send_req(
-        &engine,
-        Method::GET,
-        "/conformance?f=html",
-        &[("host", "example.com")],
-        Bytes::new(),
-    )
-    .await;
+    // 2. OGC HTML page (/conformance?f=html): SRI on bootstrap + CSP + nosniff.
+    let (st, hdrs, body) =
+        get_hdrs(&engine, "/conformance?f=html", &[("host", "example.com")]).await;
     assert_eq!(st, StatusCode::OK);
     assert_html_headers(&hdrs, "/conformance?f=html");
     let html = std::str::from_utf8(&body).unwrap();
@@ -3972,7 +3577,7 @@ async fn html_sri_csp_and_disable_html_ui_1218() {
         "/conformance?f=html missing crossorigin"
     );
 
-    // 4. disable_html_ui = true: HTML UI routes return 404 while API routes remain 200.
+    // 3. disable_html_ui = true: HTML UI routes return 404 while API routes remain 200.
     let api_only = Arc::new(TileEngine::new(4 * 1024 * 1024).with_disable_html_ui(true));
     for disabled in [
         "/",
@@ -3986,12 +3591,10 @@ async fn html_sri_csp_and_disable_html_ui_1218() {
         "/zarr/WebMercatorQuad/map.html?url=https://example.com/z.zarr",
         "/conformance?f=html",
     ] {
-        let (st, _, _) = send_req(
+        let (st, _, _) = get_hdrs(
             &api_only,
-            Method::GET,
             disabled,
             &[("host", "example.com"), ("accept", "text/html,*/*;q=0.8")],
-            Bytes::new(),
         )
         .await;
         assert_eq!(
@@ -4003,15 +3606,13 @@ async fn html_sri_csp_and_disable_html_ui_1218() {
 
     // JSON/API/health routes stay 200.
     for kept in ["/healthz", "/openapi.json", "/?f=json", "/conformance"] {
-        let (st, hdrs, _) = send_req(
+        let (st, hdrs, _) = get_hdrs(
             &api_only,
-            Method::GET,
             kept,
             &[
                 ("host", "example.com"),
                 ("accept", "text/html,application/json;q=0.9"),
             ],
-            Bytes::new(),
         )
         .await;
         assert_eq!(
@@ -4038,14 +3639,9 @@ async fn warm_tile_revalidates_after_uri_slot_lru_eviction_1626() {
     use std::sync::atomic::Ordering;
 
     let world = 20_037_508.342_789_244_f64;
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let cog_a = std::env::temp_dir().join(format!("cogzilla_1626_a_{pid}_{nanos}.tif"));
-    let cog_a_tmp = std::env::temp_dir().join(format!("cogzilla_1626_a_{pid}_{nanos}.tmp.tif"));
-    let cog_b = std::env::temp_dir().join(format!("cogzilla_1626_b_{pid}_{nanos}.tif"));
+    let cog_a = TempTestFile::reserve("1626_a", "tif");
+    let cog_a_tmp = cog_a.with_extension("tmp.tif");
+    let cog_b = TempTestFile::reserve("1626_b", "tif");
 
     let make_cog = |val: f32| {
         let raw: Vec<u8> = (0..16 * 16).flat_map(|_| val.to_le_bytes()).collect();
@@ -4111,8 +3707,6 @@ async fn warm_tile_revalidates_after_uri_slot_lru_eviction_1626() {
     std::fs::rename(&cog_a_tmp, &cog_a).unwrap();
 
     let (st2, _, body_v2) = get_req(&engine, &tile_uri).await;
-    let _ = std::fs::remove_file(&cog_a);
-    let _ = std::fs::remove_file(&cog_b);
     assert_eq!(
         st2,
         StatusCode::OK,
@@ -4135,24 +3729,9 @@ fn custom_colormap_empty_returns_200_and_malformed_returns_400() {
                 .build()
                 .unwrap();
             rt.block_on(async {
-                let world = 20_037_508.342_789_244_f64;
-                let pid = std::process::id();
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos();
-                let cog_path =
-                    std::env::temp_dir().join(format!("cogzilla_1849_cmap_{pid}_{nanos}.tif"));
+                let cog_path = TempTestFile::reserve("1849_cmap", "tif");
                 let raw: Vec<u8> = (0..16 * 16).flat_map(|_| 42.0f32.to_le_bytes()).collect();
-                let bytes = cogzilla_tiff::geotiff::encode_geotiff_f32(
-                    16,
-                    16,
-                    &raw,
-                    [-world, -world, world, world],
-                    3857,
-                    false,
-                );
-                std::fs::write(&cog_path, bytes).unwrap();
+                write_f32_3857(&cog_path, 16, 16, &raw);
                 let url = cog_path.to_str().unwrap();
                 let engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
 
@@ -4167,7 +3746,6 @@ fn custom_colormap_empty_returns_200_and_malformed_returns_400() {
                     &format!("{base}&colormap=%7B%22a%22%3A%22zz%22%7D"),
                 )
                 .await;
-                let _ = std::fs::remove_file(&cog_path);
 
                 assert_eq!(st_none, StatusCode::OK);
                 assert_eq!(
@@ -4203,23 +3781,11 @@ fn custom_colormap_empty_returns_200_and_malformed_returns_400() {
 #[cfg(feature = "avif-encode")]
 #[tokio::test]
 async fn avif_tile_and_opt_in_accept_negotiation_791() {
-    let world = 20_037_508.342_789_244;
     let raw: Vec<u8> = (0..32 * 32)
         .flat_map(|i| (i as f32).to_le_bytes())
         .collect();
-    let tmp = std::env::temp_dir().join(format!("cogzilla_avif_791_{}.tif", std::process::id()));
-    std::fs::write(
-        &tmp,
-        cogzilla_tiff::geotiff::encode_geotiff_f32(
-            32,
-            32,
-            &raw,
-            [-world, -world, world, world],
-            3857,
-            false,
-        ),
-    )
-    .unwrap();
+    let tmp = TempTestFile::reserve("avif_791", "tif");
+    write_f32_3857(&tmp, 32, 32, &raw);
     let base = format!(
         "/cog/tiles/WebMercatorQuad/0/0/0?url={}&rescale=0,1024",
         tmp.display()
@@ -4246,19 +3812,12 @@ async fn avif_tile_and_opt_in_accept_negotiation_791() {
     let (_, h, default_body) = get_req(&off, &base).await;
     let default_ct = ct(&h);
     assert_ne!(default_ct, "image/avif");
-    let (_, h, _) = send_req(
-        &off,
-        Method::GET,
-        &base,
-        &[("accept", "image/avif")],
-        Bytes::new(),
-    )
-    .await;
+    let (_, h, _) = get_hdrs(&off, &base, &[("accept", "image/avif")]).await;
     assert_eq!(ct(&h), default_ct);
 
     let on = Arc::new(cached().with_accept_negotiation(true));
     let avif_accept = [("accept", "image/avif, image/webp, image/png")];
-    let (st, h, b) = send_req(&on, Method::GET, &base, &avif_accept, Bytes::new()).await;
+    let (st, h, b) = get_hdrs(&on, &base, &avif_accept).await;
     assert_eq!((st, ct(&h).as_str()), (StatusCode::OK, "image/avif"));
     assert!(is_avif(&b) && vary_accept(&h));
     let etag = h
@@ -4268,20 +3827,17 @@ async fn avif_tile_and_opt_in_accept_negotiation_791() {
         .unwrap()
         .to_string();
     // The cached AVIF must not be served to a `*/*` client, which keeps the default output.
-    let (st, h, b) = send_req(&on, Method::GET, &base, &[("accept", "*/*")], Bytes::new()).await;
+    let (st, h, b) = get_hdrs(&on, &base, &[("accept", "*/*")]).await;
     assert_eq!((st, ct(&h)), (StatusCode::OK, default_ct));
     assert!(b == default_body && vary_accept(&h));
-    let (st, h, _) = send_req(
+    let (st, h, _) = get_hdrs(
         &on,
-        Method::GET,
         &base,
         &[avif_accept[0], ("if-none-match", etag.as_str())],
-        Bytes::new(),
     )
     .await;
     assert_eq!(st, StatusCode::NOT_MODIFIED);
     assert!(vary_accept(&h));
-    let _ = std::fs::remove_file(&tmp);
 }
 
 #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
@@ -4297,12 +3853,7 @@ async fn jxl_visual_scientific_wide_and_accept_negotiation_791() {
 
     let world = 20_037_508.342_789_244;
     let full = [-world, -world, world, world];
-    let tmp = |name: &str| {
-        std::env::temp_dir().join(format!(
-            "cogzilla_jxl_{name}_791_{}.tif",
-            std::process::id()
-        ))
-    };
+    let tmp = |name: &str| TempTestFile::reserve(&format!("jxl_{name}_791"), "tif");
     let typed_cog = |name: &str, vals: &[f64], bands: usize, st: SampleType, side: u32| {
         let path = tmp(name);
         let grid = GeoTiffGridSpec {
@@ -4482,21 +4033,13 @@ async fn jxl_visual_scientific_wide_and_accept_negotiation_791() {
             (StatusCode::OK, "image/jxl"),
             "{name}"
         );
-        let (st, h, body) = send_req(
-            &on,
-            Method::GET,
-            &tile(&path, "", ""),
-            &[("accept", "image/jxl")],
-            Bytes::new(),
-        )
-        .await;
+        let (st, h, body) = get_hdrs(&on, &tile(&path, "", ""), &[("accept", "image/jxl")]).await;
         assert_eq!(
             (st, ct(&h).as_str()),
             (StatusCode::OK, "image/jxl"),
             "{name}"
         );
         assert!(body.starts_with(&[0xFF, 0x0A]));
-        let _ = std::fs::remove_file(&path);
     }
 
     // Negotiation off (TiTiler default): `Accept` leaves the extensionless default untouched.
@@ -4504,24 +4047,15 @@ async fn jxl_visual_scientific_wide_and_accept_negotiation_791() {
     let (_, h, default_body) = get_req(&off, &extless).await;
     let default_ct = ct(&h);
     assert_ne!(default_ct, "image/jxl");
-    let (_, h, _) = send_req(
-        &off,
-        Method::GET,
-        &extless,
-        &[("accept", "image/jxl")],
-        Bytes::new(),
-    )
-    .await;
+    let (_, h, _) = get_hdrs(&off, &extless, &[("accept", "image/jxl")]).await;
     assert_eq!(ct(&h), default_ct);
 
     // Negotiation on: an unstyled float32 source gets visual 8-bit JXL with `Vary: Accept`, a 304
     // on its ETag, and a separate cache entry from WebP and wildcard clients.
-    let (st, h, body) = send_req(
+    let (st, h, body) = get_hdrs(
         &on,
-        Method::GET,
         &extless,
         &[("accept", "image/jxl;q=0.9, image/webp;q=0.8")],
-        Bytes::new(),
     )
     .await;
     assert_eq!((st, ct(&h).as_str()), (StatusCode::OK, "image/jxl"));
@@ -4538,33 +4072,23 @@ async fn jxl_visual_scientific_wide_and_accept_negotiation_791() {
         .to_str()
         .unwrap()
         .to_string();
-    let (st, h, _) = send_req(
+    let (st, h, _) = get_hdrs(
         &on,
-        Method::GET,
         &extless,
         &[("accept", "image/jxl"), ("if-none-match", etag.as_str())],
-        Bytes::new(),
     )
     .await;
     assert_eq!(st, StatusCode::NOT_MODIFIED);
     assert!(vary_accept(&h));
-    let (st, h, _) = send_req(
+    let (st, h, _) = get_hdrs(
         &on,
-        Method::GET,
         &extless,
         &[("accept", "image/webp"), ("if-none-match", etag.as_str())],
-        Bytes::new(),
     )
     .await;
     assert_eq!((st, ct(&h).as_str()), (StatusCode::OK, "image/webp"));
-    let (st, h, body) = send_req(
-        &on,
-        Method::GET,
-        &extless,
-        &[("accept", "image/jxl;q=0, image/*;q=0.8")],
-        Bytes::new(),
-    )
-    .await;
+    let (st, h, body) =
+        get_hdrs(&on, &extless, &[("accept", "image/jxl;q=0, image/*;q=0.8")]).await;
     assert_eq!((st, ct(&h)), (StatusCode::OK, default_ct));
     assert_eq!(body, default_body);
 
@@ -4598,10 +4122,6 @@ async fn jxl_visual_scientific_wide_and_accept_negotiation_791() {
     let (st, h, body) = get_req(&off, &format!("/cog/wms?url={}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=cog&STYLES=&CRS=EPSG:3857&BBOX=0,0,{world},{world}&WIDTH=64&HEIGHT=64&FORMAT=image/jxl&TRANSPARENT=TRUE", rgba_path.display())).await;
     assert_eq!((st, ct(&h).as_str()), (StatusCode::OK, "image/jxl"));
     assert!(body.starts_with(&[0xFF, 0x0A]));
-
-    for path in [rgba_path, u16_path, f32_path, b16_path] {
-        let _ = std::fs::remove_file(path);
-    }
 }
 
 #[test]
@@ -4760,26 +4280,14 @@ fn format_request_classifies_and_resolves_render_format() {
 
 #[tokio::test]
 async fn dynamic_metatile_cog_route_matches_direct_tiles_across_formats() {
-    let world = 20_037_508.342_789_244;
-    let path = std::env::temp_dir().join(format!("cogzilla-metatile-{}.tif", std::process::id()));
+    let path = TempTestFile::reserve("metatile", "tif");
     let samples: Vec<_> = (0..512_u32 * 512)
         .flat_map(|i| {
             let (x, y) = (i % 512, i / 512);
             (((x * x + y * x + y * y) % 251) as f32).to_le_bytes()
         })
         .collect();
-    std::fs::write(
-        &path,
-        cogzilla_tiff::geotiff::encode_geotiff_f32(
-            512,
-            512,
-            &samples,
-            [-world, -world, world, world],
-            3857,
-            false,
-        ),
-    )
-    .unwrap();
+    write_f32_3857(&path, 512, 512, &samples);
     let mut engine = TileEngine::new(16 << 20);
     engine.metatiles = None;
     let direct = Arc::new(engine);
@@ -4817,7 +4325,6 @@ async fn dynamic_metatile_cog_route_matches_direct_tiles_across_formats() {
         grouped.tiler.stats.tiles_served.load(Ordering::Relaxed)
             < direct.tiler.stats.tiles_served.load(Ordering::Relaxed)
     );
-    std::fs::remove_file(path).unwrap();
 }
 
 fn buffer_test_source() -> crate::http::test_support::TempTestFile {

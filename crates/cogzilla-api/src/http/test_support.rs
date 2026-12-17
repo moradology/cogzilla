@@ -1,6 +1,6 @@
 //! Shared RAII temp-file / synthetic GeoTIFF fixtures and HTTP router test helpers for `http::*`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -57,6 +57,16 @@ impl TempTestFile {
         Self::write_bytes(tag, "tif", tif.as_ref())
     }
 
+    /// Reserve a unique path (nothing written yet); the file, if created, is removed on drop.
+    pub(crate) fn reserve(tag: &str, ext: &str) -> Self {
+        let id = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "cogzilla_http_{tag}_{}_{id}.{ext}",
+            std::process::id()
+        ));
+        Self { path }
+    }
+
     pub(crate) fn url(&self) -> String {
         self.path.to_string_lossy().into_owned()
     }
@@ -64,6 +74,32 @@ impl TempTestFile {
     pub(crate) fn path_str(&self) -> String {
         self.url()
     }
+}
+
+impl std::ops::Deref for TempTestFile {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for TempTestFile {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Full-world EPSG:3857 bounds used by most synthetic single-band f32 fixtures.
+pub(crate) const WORLD_3857: f64 = 20_037_508.342_789_244_f64;
+
+/// Write a single-band f32 (`raw` = LE bytes) full-world EPSG:3857 GeoTIFF at `path`.
+pub(crate) fn write_f32_3857(path: impl AsRef<Path>, w: u32, h: u32, raw: &[u8]) {
+    let bbox = [-WORLD_3857, -WORLD_3857, WORLD_3857, WORLD_3857];
+    std::fs::write(
+        path,
+        cogzilla_tiff::geotiff::encode_geotiff_f32(w, h, raw, bbox, 3857, false),
+    )
+    .expect("write f32 test geotiff");
 }
 
 impl Drop for TempTestFile {
