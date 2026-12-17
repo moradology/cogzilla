@@ -138,6 +138,10 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) registered_colormap: Option<cogzilla_tiler::CustomColormapLookup>,
     pub(in crate::http) registered_algorithm:
         Option<std::sync::Arc<dyn cogzilla_tiler::CustomAlgorithm>>,
+    /// Atomic `(colormap_rev, algorithm_rev)` captured from the map entries when
+    /// `registered_colormap` or `registered_algorithm` was bound, salted into tile/metatile cache
+    /// keys across all route families so a swap A->B before claim cannot coalesce B onto A (#3401).
+    pub(in crate::http) registry_epoch: Option<(u64, u64)>,
     pub(in crate::http) colormap_type_linear: bool,
     /// `colormap_2d=`: built-in 2D colormap for two-channel visual output.
     pub(in crate::http) colormap_2d: Option<cogzilla_tiler::Colormap2dName>,

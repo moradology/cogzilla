@@ -268,8 +268,14 @@ impl CogStore {
 
         if !owned.is_empty() {
             let cog_source = self.resolve_cog_source(cog)?;
-            let ctx =
-                BlockFetchContext::new::<APPLY_MASK>(cog, &cog_source, ifd, ifd_idx, tile_indices);
+            let ctx = BlockFetchContext::new::<APPLY_MASK>(
+                cog,
+                &cog_source,
+                ifd,
+                ifd_idx,
+                tile_indices,
+                self.raw_cache.epoch(),
+            );
             if cog_source.is_local() {
                 self.fetch_local_owned_blocks::<APPLY_MASK>(&ctx, &mut owned, &mut results)
                     .await?;
@@ -732,9 +738,11 @@ impl CogStore {
         tile_idx: u32,
         compressed: bytes::Bytes,
         decoded: &DecodedTile,
+        raw_cache_epoch: u64,
     ) {
         let decoded_bytes: usize = decoded.bands.iter().map(|b| b.data.byte_len()).sum();
-        self.raw_cache.put(
+        self.raw_cache.put_if_epoch(
+            raw_cache_epoch,
             BlockKey {
                 dataset_id: cog.source_id,
                 ifd_idx,
@@ -769,6 +777,7 @@ impl CogStore {
             ctx.cog.physical_index_for_ifd(ctx.ifd_idx).map(|phys_idx| {
                 crate::coalescer::GapStashTarget {
                     raw_cache: self.raw_cache.clone(),
+                    raw_cache_epoch: ctx.raw_cache_epoch,
                     dataset_id: ctx.cog.source_id,
                     ifd_idx: ctx.ifd_idx,
                     decoded_block_bytes: (ctx.ifd.tile_width as usize)
@@ -876,7 +885,14 @@ impl CogStore {
                     .map_err(IoError::from)
                 };
                 if let (Ok(decoded), Some(tidx)) = (&decode_res, tidx) {
-                    self.cache_remote_compressed_block(ctx.cog, ctx.ifd_idx, tidx, slice, decoded);
+                    self.cache_remote_compressed_block(
+                        ctx.cog,
+                        ctx.ifd_idx,
+                        tidx,
+                        slice,
+                        decoded,
+                        ctx.raw_cache_epoch,
+                    );
                 }
                 match finish_block_guard(item.guard, decode_res) {
                     Ok(arc) => results[orig_slot] = Some(arc),
@@ -1335,6 +1351,7 @@ impl CogStore {
                             .saturating_mul(ctx.ifd.sample_type.bytes_per_sample().max(1));
                         let stash_ctx = GapStashContext {
                             raw_cache: &self.raw_cache,
+                            raw_cache_epoch: ctx.raw_cache_epoch,
                             dataset_id: ctx.cog.source_id,
                             ifd_idx: ctx.ifd_idx,
                             decoded_block_bytes,
@@ -1428,6 +1445,7 @@ impl CogStore {
         let raw_put = tidx.map(|tidx| {
             (
                 self.raw_cache.clone(),
+                ctx.raw_cache_epoch,
                 BlockKey {
                     dataset_id: ctx.cog.source_id,
                     ifd_idx: ctx.ifd_idx,
@@ -1459,9 +1477,9 @@ impl CogStore {
             // Persist to L2 compressed RAM & tier-2 disk cache only AFTER decode succeeds
             // so corrupt upstream payloads never poison caches.
             if let (Ok(decoded), Some(raw_bytes)) = (&decode_res, raw_for_cache) {
-                if let Some((rc, bkey)) = raw_put {
+                if let Some((rc, raw_epoch, bkey)) = raw_put {
                     let db: usize = decoded.bands.iter().map(|b| b.data.byte_len()).sum();
-                    rc.put(bkey, raw_bytes.clone(), db);
+                    rc.put_if_epoch(raw_epoch, bkey, raw_bytes.clone(), db);
                 }
                 if let Some((dc, dc_uri, ifd_idx, tidx)) = disk_put {
                     dc.put_async(&dc_uri, ifd_idx, tidx, raw_bytes);
@@ -1568,6 +1586,7 @@ impl CogStore {
                             *tidx,
                             tight_slice(&data, rel_start, rel_end),
                             &decoded,
+                            ctx.raw_cache_epoch,
                         );
                     }
                     let arc = Arc::new(decoded);
@@ -1771,6 +1790,7 @@ struct BlockFetchContext<'a> {
     trivial_block: bool,
     alpha_plane: Option<usize>,
     no_sidecar_mask: bool,
+    raw_cache_epoch: u64,
 }
 
 impl<'a> BlockFetchContext<'a> {
@@ -1809,6 +1829,7 @@ impl<'a> BlockFetchContext<'a> {
         ifd: &'a IfdMeta,
         ifd_idx: usize,
         tile_indices: &'a [Option<u32>],
+        raw_cache_epoch: u64,
     ) -> Self {
         let bands_per_block = match ifd.planar_config {
             PlanarConfig::Chunky => ifd.samples_per_pixel as usize,
@@ -1844,6 +1865,7 @@ impl<'a> BlockFetchContext<'a> {
             trivial_block,
             alpha_plane,
             no_sidecar_mask,
+            raw_cache_epoch,
         }
     }
 

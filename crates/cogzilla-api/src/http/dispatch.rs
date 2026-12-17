@@ -1154,9 +1154,12 @@ where
 /// Resolve any custom colormaps (`?colormap_name=...`) and custom pixel algorithms
 /// (`?algorithm=...`) registered on `engine` before query validation runs.
 fn resolve_engine_extensions(engine: &TileEngine, pq: &mut ParsedQuery) {
+    let mut cmap_rev = 0u64;
+    let mut alg_rev = 0u64;
     if let Some(ref name) = pq.custom_colormap_name
-        && let Some(cmap) = engine.custom_colormap(name)
+        && let Some((rev, cmap)) = engine.custom_colormap_with_rev(name)
     {
+        cmap_rev = rev;
         pq.registered_colormap = Some(cmap);
         pq.colormap_explicit = true;
         pq.colormap_name_set = true;
@@ -1167,8 +1170,9 @@ fn resolve_engine_extensions(engine: &TileEngine, pq: &mut ParsedQuery) {
 
     if let Some(ref alg_name) = pq.algorithm
         && cogzilla_tiler::algorithms::lookup_algorithm(alg_name).is_none()
-        && let Some(alg) = engine.custom_algorithm(alg_name)
+        && let Some((rev, alg)) = engine.custom_algorithm_with_rev(alg_name)
     {
+        alg_rev = rev;
         if pq.rescale.is_empty()
             && let Some((lo, hi)) = alg.default_rescale()
         {
@@ -1181,6 +1185,10 @@ fn resolve_engine_extensions(engine: &TileEngine, pq: &mut ParsedQuery) {
             pq.algorithm_error = None;
         }
         pq.registered_algorithm = Some(alg);
+    }
+
+    if cmap_rev != 0 || alg_rev != 0 {
+        pq.registry_epoch = Some((cmap_rev, alg_rev));
     }
 }
 
@@ -1317,8 +1325,12 @@ where
         pq.format_param = Some(fmt.to_string());
     }
     pq.negotiation = negotiation;
-    let salted_path =
+    let mut salted_path =
         crate::http::accept::TileVariantKey::new(path, &negotiation, None).salted_path();
+    if let Some((cmap_rev, alg_rev)) = pq.registry_epoch {
+        use std::fmt::Write as _;
+        let _ = write!(salted_path.to_mut(), "#reg={cmap_rev}:{alg_rev}");
+    }
     let path: &str = &salted_path;
     if is_viewshed_route(&segs) {
         // `/cog/viewshed` reads `radius` as metres, not as the 1..=64 algorithm pixel radius.

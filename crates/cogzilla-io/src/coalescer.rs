@@ -100,6 +100,7 @@ struct PendingItem {
 #[derive(Clone)]
 pub(crate) struct GapStashTarget {
     pub raw_cache: Arc<RawBlockCache>,
+    pub raw_cache_epoch: u64,
     pub dataset_id: u64,
     pub ifd_idx: usize,
     pub decoded_block_bytes: usize,
@@ -1018,6 +1019,7 @@ fn stash_gap_blocks(gs: &GapStashTarget, span: &crate::backend::CoalescedSpan, d
     };
     let ctx = GapStashContext {
         raw_cache: &gs.raw_cache,
+        raw_cache_epoch: gs.raw_cache_epoch,
         dataset_id: gs.dataset_id,
         ifd_idx: gs.ifd_idx,
         decoded_block_bytes: gs.decoded_block_bytes,

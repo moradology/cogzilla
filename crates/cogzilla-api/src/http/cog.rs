@@ -1024,7 +1024,7 @@ async fn render_cog_raster_tile(
             z,
             tms_id: tms.to_owned(),
             tile_size: size,
-            render_fingerprint: format!("{render_params:?}/{auto_etag:?}"),
+            render_fingerprint: format!("{render_params:?}/{auto_etag:?}/{:?}", pq.registry_epoch),
         };
         let grey = plan.style.draws_one_grey_band() && plan.custom_colormap.is_none();
         let plan = Arc::new(plan);

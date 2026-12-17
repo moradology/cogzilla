@@ -1611,6 +1611,7 @@ fn stash_gap_blocks_indexed_handles_64k_monotone_and_shuffled_with_admission_che
     let disabled = crate::cache::RawBlockCache::new(0);
     let ctx_disabled = GapStashContext {
         raw_cache: &disabled,
+        raw_cache_epoch: disabled.epoch(),
         dataset_id: 1,
         ifd_idx: 0,
         decoded_block_bytes: decoded_bytes,
@@ -1624,6 +1625,7 @@ fn stash_gap_blocks_indexed_handles_64k_monotone_and_shuffled_with_admission_che
     let raw = crate::cache::RawBlockCache::new(4 * 1024 * 1024);
     let ctx_mono = GapStashContext {
         raw_cache: &raw,
+        raw_cache_epoch: raw.epoch(),
         dataset_id: 1,
         ifd_idx: 0,
         decoded_block_bytes: decoded_bytes,
@@ -1683,6 +1685,7 @@ fn stash_gap_blocks_indexed_handles_64k_monotone_and_shuffled_with_admission_che
     let raw2 = crate::cache::RawBlockCache::new(4 * 1024 * 1024);
     let ctx_shuf = GapStashContext {
         raw_cache: &raw2,
+        raw_cache_epoch: raw2.epoch(),
         dataset_id: 2,
         ifd_idx: 0,
         decoded_block_bytes: decoded_bytes,

@@ -208,6 +208,7 @@ fn new_parsed_query() -> ParsedQuery {
         custom_colormap_name: None,
         registered_colormap: None,
         registered_algorithm: None,
+        registry_epoch: None,
         colormap_type_linear: false,
         colormap_2d: None,
         colormap_space: cogzilla_tiler::ColormapSpace::Srgb,

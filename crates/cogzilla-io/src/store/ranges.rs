@@ -71,6 +71,7 @@ impl PhysicalBlockIndex {
 /// Borrowed IFD and cache context for [`stash_gap_blocks_indexed`].
 pub(crate) struct GapStashContext<'a> {
     pub raw_cache: &'a crate::cache::RawBlockCache,
+    pub raw_cache_epoch: u64,
     pub dataset_id: u64,
     pub ifd_idx: usize,
     pub decoded_block_bytes: usize,
@@ -168,7 +169,8 @@ pub(crate) fn stash_gap_blocks_indexed(
             return true;
         }
         // Tight copy so we never pin the entire coalesced span buffer in L2.
-        ctx.raw_cache.put(
+        ctx.raw_cache.put_if_epoch(
+            ctx.raw_cache_epoch,
             bkey,
             bytes::Bytes::copy_from_slice(&data[rel_start..rel_end]),
             ctx.decoded_block_bytes,
