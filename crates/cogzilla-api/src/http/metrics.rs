@@ -647,8 +647,7 @@ fn write_prom_histogram_u64<const N: usize>(
     bounds: &[u64; N],
     snap: &cogzilla_tiler::telemetry::HistogramSnapshot<N>,
 ) {
-    let _ = writeln!(out, "# HELP {name} {help}");
-    let _ = writeln!(out, "# TYPE {name} histogram");
+    write_prom_header(out, name, help, "histogram");
     let cumulative = snap.cumulative_bins();
     let total = snap.total_count();
     for (bound, count) in bounds.iter().zip(cumulative.iter()) {
@@ -695,8 +694,7 @@ fn write_prom_histogram_us<const N: usize>(
     bounds_us: &[u64; N],
     snap: &cogzilla_tiler::telemetry::HistogramSnapshot<N>,
 ) {
-    let _ = writeln!(out, "# HELP {name} {help}");
-    let _ = writeln!(out, "# TYPE {name} histogram");
+    write_prom_header(out, name, help, "histogram");
     write_prom_histogram_us_series(out, name, "", bounds_us, snap);
 }
 
@@ -1364,84 +1362,82 @@ pub(super) fn render_prometheus_metrics(engine: &TileEngine) -> String {
 }
 
 fn append_owner_transition_metrics(snap: &MetricsSnapshot, out: &mut String) {
-    use std::fmt::Write;
-    out.push_str("# HELP cogzilla_tile_cache_claims_total Tile cache singleflight/warm-cache claims by disposition.\n");
-    out.push_str("# TYPE cogzilla_tile_cache_claims_total counter\n");
-    for claim in crate::tile_cache::CacheClaim::ALL {
-        let _ = writeln!(
-            out,
-            "cogzilla_tile_cache_claims_total{{claim=\"{}\"}} {}",
-            claim.as_str(),
-            snap.tile_cache_telemetry.claims[claim.index()]
-        );
-    }
-    out.push_str(
-        "# HELP cogzilla_tile_publications_total Terminal outcomes of tile cache PublishPermits.\n",
+    use crate::{
+        engine::StreamCompletionOutcome,
+        tile_cache::{CacheClaim, PublicationResult},
+    };
+    use cogzilla_tiler::{GpuDecision, PathChoice};
+    let t = &snap.tile_cache_telemetry;
+    write_prom_enum_counter(
+        out,
+        "cogzilla_tile_cache_claims_total",
+        "Tile cache singleflight/warm-cache claims by disposition.",
+        "claim",
+        &CacheClaim::ALL,
+        |c| (c.as_str(), t.claims[c.index()]),
     );
-    out.push_str("# TYPE cogzilla_tile_publications_total counter\n");
-    for res in crate::tile_cache::PublicationResult::ALL {
-        let _ = writeln!(
-            out,
-            "cogzilla_tile_publications_total{{result=\"{}\"}} {}",
-            res.as_str(),
-            snap.tile_cache_telemetry.publications[res.index()]
-        );
-    }
-    out.push_str("# HELP cogzilla_render_outputs_total Completed render outputs by execution path and GPU decision.\n");
-    out.push_str("# TYPE cogzilla_render_outputs_total counter\n");
-    for path in cogzilla_tiler::PathChoice::ALL {
-        for gpu in cogzilla_tiler::GpuDecision::ALL {
+    write_prom_enum_counter(
+        out,
+        "cogzilla_tile_publications_total",
+        "Terminal outcomes of tile cache PublishPermits.",
+        "result",
+        &PublicationResult::ALL,
+        |r| (r.as_str(), t.publications[r.index()]),
+    );
+    write_prom_header(
+        out,
+        "cogzilla_render_outputs_total",
+        "Completed render outputs by execution path and GPU decision.",
+        "counter",
+    );
+    for path in PathChoice::ALL {
+        for gpu in GpuDecision::ALL {
+            let n = snap.render_outputs[path.index()][gpu.index()];
             let _ = writeln!(
                 out,
-                "cogzilla_render_outputs_total{{path=\"{}\",gpu=\"{}\"}} {}",
+                "cogzilla_render_outputs_total{{path=\"{}\",gpu=\"{}\"}} {n}",
                 path.as_str(),
-                gpu.as_str(),
-                snap.render_outputs[path.index()][gpu.index()]
+                gpu.as_str()
             );
         }
     }
-    out.push_str("# HELP cogzilla_stream_completions_total Streaming HTTP response body completions by terminal outcome.\n");
-    out.push_str("# TYPE cogzilla_stream_completions_total counter\n");
-    for outcome in crate::engine::StreamCompletionOutcome::ALL {
-        let _ = writeln!(
-            out,
-            "cogzilla_stream_completions_total{{outcome=\"{}\"}} {}",
-            outcome.as_str(),
-            snap.stream_completions[outcome.index()]
-        );
-    }
-    out.push_str(
-        "# HELP cogzilla_store_invalidations_total Store-level invalidation events recorded by reason (overflow counts bounded log evictions).\n",
-    );
-    out.push_str("# TYPE cogzilla_store_invalidations_total counter\n");
-    for (reason, val) in [
-        ("scoped", snap.store_invalidations[0]),
-        ("full_clear", snap.store_invalidations[1]),
-        ("overflow", snap.store_invalidations[2]),
-    ] {
-        let _ = writeln!(
-            out,
-            "cogzilla_store_invalidations_total{{reason=\"{reason}\"}} {val}"
-        );
-    }
-    out.push_str("# HELP cogzilla_engine_invalidation_applications_total Invalidation deltas applied by this engine.\n");
-    out.push_str("# TYPE cogzilla_engine_invalidation_applications_total counter\n");
-    let _ = writeln!(
+    write_prom_enum_counter(
         out,
-        "cogzilla_engine_invalidation_applications_total{{scope=\"scoped\"}} {}",
-        snap.engine_invalidation_apps[0]
+        "cogzilla_stream_completions_total",
+        "Streaming HTTP response body completions by terminal outcome.",
+        "outcome",
+        &StreamCompletionOutcome::ALL,
+        |o| (o.as_str(), snap.stream_completions[o.index()]),
     );
-    let _ = writeln!(
+    write_prom_enum_counter(
         out,
-        "cogzilla_engine_invalidation_applications_total{{scope=\"full\"}} {}",
-        snap.engine_invalidation_apps[1]
+        "cogzilla_store_invalidations_total",
+        "Store-level invalidation events recorded by reason (overflow counts bounded log evictions).",
+        "reason",
+        &[0, 1, 2],
+        |i| {
+            (
+                ["scoped", "full_clear", "overflow"][i],
+                snap.store_invalidations[i],
+            )
+        },
     );
-    out.push_str("# HELP cogzilla_engine_invalidation_cursor_lag Approximate lazy epoch lag between store invalidations and this engine's last request-path tile cache sync.\n");
-    out.push_str("# TYPE cogzilla_engine_invalidation_cursor_lag gauge\n");
-    let _ = writeln!(
+    write_prom_enum_counter(
         out,
-        "cogzilla_engine_invalidation_cursor_lag {}",
-        snap.invalidation_cursor_lag
+        "cogzilla_engine_invalidation_applications_total",
+        "Invalidation deltas applied by this engine.",
+        "scope",
+        &[0, 1],
+        |i| (["scoped", "full"][i], snap.engine_invalidation_apps[i]),
+    );
+    write_prom_scalars(
+        out,
+        &[(
+            "cogzilla_engine_invalidation_cursor_lag",
+            MetricKind::Gauge,
+            "Approximate lazy epoch lag between store invalidations and this engine's last request-path tile cache sync.",
+            snap.invalidation_cursor_lag,
+        )],
     );
 }
 
