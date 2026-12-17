@@ -266,6 +266,44 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                     )));
                 }
             };
+            // Validate post-selection band arity before rendering pixels (#3395):
+            // `Count` collapses the composite to 1 scalar band; `LastBandHigh`/`LastBandLow`
+            // strip 1 score band unless a separate `quality_expr` supplies the score.
+            let requested_bands = match &bands {
+                BandSelection::Indices(v) => Some(v.len()),
+                BandSelection::Expr(_) => Some(1),
+                BandSelection::ExprMulti(v) => Some(v.len()),
+                _ => None,
+            };
+            let post_bands = if self.query.pixel_selection == Selection::Count {
+                Some(1)
+            } else if self.query.pixel_selection.by_last_band()
+                && self.query.quality_expr.is_none()
+            {
+                requested_bands.map(|n| n.saturating_sub(1))
+            } else {
+                requested_bands
+            };
+            if let Some(avail) = post_bands {
+                let required = match &plan.style {
+                    RenderStyle::Spectral { expr, .. } => expr.required_bands(),
+                    RenderStyle::SarRgb { .. } => 2,
+                    RenderStyle::Rgb { .. }
+                    | RenderStyle::LuptonRgb { .. }
+                    | RenderStyle::ExprRgb { .. } => 3,
+                    RenderStyle::SingleBand { .. }
+                    | RenderStyle::Terrain { .. }
+                    | RenderStyle::ExprVm { .. } => 1,
+                    _ => 0,
+                };
+                if avail < required {
+                    return Err(TilerError::BadRequest(format!(
+                        "pixel_selection={} produces {avail} band(s), but style {} requires {required}",
+                        self.query.pixel_selection.name(),
+                        plan.style.variant_name(),
+                    )));
+                }
+            }
             let read_opts = ReadOpts {
                 bands,
                 resample: plan.resample,

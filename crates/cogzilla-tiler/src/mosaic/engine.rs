@@ -33,6 +33,47 @@ pub const MAX_PLANES_PER_RASTER: usize = 32;
 /// Maximum scenes rendered by the WebMercator XYZ tile mosaic engine.
 pub const MAX_MOSAIC_SCENES_PER_TILE: usize = 64;
 
+/// Track metadata only for assets opened by the fold, preserving lazy First reads.
+#[derive(Debug, Default)]
+pub struct CommonNodata {
+    first: std::sync::OnceLock<Option<String>>,
+    mixed: std::sync::atomic::AtomicBool,
+}
+
+impl CommonNodata {
+    pub fn source(cog: &OpenedCog) -> Option<String> {
+        cog.index
+            .nodata_i64
+            .map(|v| v.to_string())
+            .or_else(|| cog.index.nodata_u64.map(|v| v.to_string()))
+            .or_else(|| cog.index.nodata_f64.map(|v| v.to_string()))
+    }
+
+    pub(crate) fn observe(&self, cogs: &[Arc<OpenedCog>]) {
+        for cog in cogs {
+            let value = Self::source(cog);
+            if self.first.get_or_init(|| value.clone()) != &value {
+                self.mixed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn shared_fill(&self) -> Option<f64> {
+        self.shared()?
+            .parse::<f64>()
+            .ok()
+            .filter(|v| !v.is_infinite())
+    }
+
+    pub fn shared(&self) -> Option<&str> {
+        if self.mixed.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        self.first.get()?.as_deref()
+    }
+}
+
 /// Catalogs have bounds but no single pixel grid. Use the first usable source,
 /// preserving lazy scene opening and the caller's failure policy.
 #[cfg(feature = "polygon-stats")]

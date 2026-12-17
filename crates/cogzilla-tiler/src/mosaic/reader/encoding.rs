@@ -96,10 +96,19 @@ fn encode_mosaic_planes_inner(
             | crate::output::product::ValidatedProduct::Numeric(_)
     );
     let post_op = match &plan.style {
-        RenderStyle::Spectral { expr, .. } => Some(crate::plan::eval::PostOp::Spectral {
-            expr,
-            require_finite: true,
-        }),
+        RenderStyle::Spectral { expr, .. } => {
+            if planes.len() < expr.required_bands() {
+                return Err(TilerError::BadRequest(format!(
+                    "spectral style requires {} band(s), got {}",
+                    expr.required_bands(),
+                    planes.len()
+                )));
+            }
+            Some(crate::plan::eval::PostOp::Spectral {
+                expr,
+                require_finite: true,
+            })
+        }
         RenderStyle::SarRgb { .. } if planes.len() >= 2 => {
             Some(crate::plan::eval::PostOp::SarFromPower {
                 require_finite: true,
