@@ -6,7 +6,7 @@ use crate::common;
 use std::sync::Arc;
 
 use cogzilla_catalog::geoparquet::test_fixtures::build_custom_stac_geoparquet;
-use common::{MockHttpRangeServer, decode_npy_f32_2band, get, post_json};
+use common::{MockHttpRangeServer, decode_npy_f32_2band, get, post_json, run_on_large_stack};
 use hyper::StatusCode;
 use serde_json::json;
 
@@ -37,23 +37,6 @@ fn mk_quadrant_cog(bbox: [f64; 4], w: u32, h: u32, is_scene_a: bool) -> Vec<u8> 
         .nodata("-9999")
         .pixels_f32(&pixels)
         .build()
-}
-
-fn run_on_large_stack<F>(f: F)
-where
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
-    let handle = std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
-        .spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(f);
-        })
-        .unwrap();
-    handle.join().unwrap();
 }
 
 #[test]

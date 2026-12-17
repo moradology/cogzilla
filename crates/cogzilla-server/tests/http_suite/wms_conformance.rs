@@ -239,6 +239,11 @@ async fn capabilities_1_3_0_root_binds_its_namespace_to_the_schema() {
         )
         .await,
     );
+    assert!(
+        document.contains("<WMS_Capabilities version=\"1.3.0\"")
+            && !document.contains("REQUEST=GetCapabilities"),
+        "{document}"
+    );
     let root = |name: &str| attribute(&document, "WMS_Capabilities", name);
     assert_eq!(root("version").as_deref(), Some("1.3.0"));
     assert_eq!(root("xmlns").as_deref(), Some("http://www.opengis.net/wms"));
@@ -252,6 +257,55 @@ async fn capabilities_1_3_0_root_binds_its_namespace_to_the_schema() {
             "http://www.opengis.net/wms http://schemas.opengis.net/wms/1.3.0/capabilities_1_3_0.xsd"
         )
     );
+}
+
+// The same box is the same map however it is spelled: EPSG:4326 in 1.3.0 reads its BBOX
+// latitude first, CRS:84 (1.3.0) and EPSG:4326 as SRS (1.1.1) read it longitude first.
+#[tokio::test]
+async fn the_same_box_in_every_axis_order_and_spelling_is_the_same_map() {
+    let (temp, utm_url) = fixture();
+    // A geographic 3-band u8 source takes the no-warp path; no bidx or rescale.
+    let rgb: Vec<u8> = (0..128 * 128u32)
+        .flat_map(|i| {
+            [
+                (i % 128 * 2) as u8,
+                (i / 128 * 2) as u8,
+                (i % 128 + i / 128) as u8,
+            ]
+        })
+        .collect();
+    let rgb_path = temp.join("rgb4326.tif");
+    GeoTiffBuilder::new(128, 128)
+        .bands(3)
+        .photometric(2)
+        .geo_4326_bbox([-122.9, 37.5, -122.4, 37.9])
+        .pixels_u8(&rgb)
+        .write(&rgb_path);
+    let engine = test_engine();
+    for (url, extra, lon_lat, lat_lon) in [
+        (utm_url, "&bidx=1&rescale=0,1", LON_LAT, LAT_LON),
+        (
+            rgb_path.to_string_lossy().into_owned(),
+            "",
+            "-122.8,37.6,-122.5,37.8",
+            "37.6,-122.8,37.8,-122.5",
+        ),
+    ] {
+        let map = async |query: String| {
+            let uri = format!(
+                "/cog/wms?url={url}{extra}&SERVICE=WMS&REQUEST=GetMap&LAYERS=cog&STYLES=&WIDTH=64&HEIGHT=64&FORMAT=image/png&{query}"
+            );
+            get(&engine, &uri).await
+        };
+        let lat_lon = map(format!("VERSION=1.3.0&CRS=EPSG:4326&BBOX={lat_lon}")).await;
+        let crs84 = map(format!("VERSION=1.3.0&CRS=CRS:84&BBOX={lon_lat}")).await;
+        let v111 = map(format!("VERSION=1.1.1&SRS=EPSG:4326&BBOX={lon_lat}")).await;
+        for response in [&lat_lon, &crs84, &v111] {
+            assert!(is_png(response), "{url}: {}", text(response));
+        }
+        assert_eq!(lat_lon.body, crs84.body, "{url}");
+        assert_eq!(v111.body, crs84.body, "{url}");
+    }
 }
 
 // WMS 1.1.1 §7.1.4: the response "shall be valid according to the XML Document Type

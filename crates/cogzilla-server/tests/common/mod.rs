@@ -53,6 +53,24 @@ impl TempDir {
     pub fn join(&self, rel: impl AsRef<Path>) -> PathBuf {
         self.0.join(rel)
     }
+
+    /// Write `contents` to `name` inside the directory and return its path.
+    pub fn write(&self, name: &str, contents: impl AsRef<[u8]>) -> PathBuf {
+        let p = self.0.join(name);
+        fs::write(&p, contents).unwrap();
+        p
+    }
+
+    pub fn write_json(&self, name: &str, val: &Value) -> PathBuf {
+        self.write(name, serde_json::to_vec(val).unwrap())
+    }
+}
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
 }
 
 impl Drop for TempDir {
@@ -181,13 +199,37 @@ pub fn decode_png_rgba(png: &[u8]) -> (u32, u32, Vec<u8>) {
 
 /// Parsed NumPy `.npy` (v1 or v2) payload.
 pub struct ParsedNpy<'a> {
-    pub header: &'a str,
+    pub header: std::borrow::Cow<'a, str>,
     pub descr: String,
     pub shape: Vec<usize>,
-    pub body: &'a [u8],
+    pub body: std::borrow::Cow<'a, [u8]>,
 }
 
 impl ParsedNpy<'_> {
+    /// Detach from the input buffer.
+    pub fn into_owned(self) -> ParsedNpy<'static> {
+        ParsedNpy {
+            header: self.header.into_owned().into(),
+            descr: self.descr,
+            shape: self.shape,
+            body: self.body.into_owned().into(),
+        }
+    }
+
+    /// All samples widened to `f64`, for any supported dtype.
+    pub fn to_f64_lossy(&self) -> Vec<f64> {
+        let step = npy_elem_bytes(&self.descr);
+        self.body
+            .chunks_exact(step)
+            .map(|c| read_npy_elem_as_f64(&self.descr, c))
+            .collect()
+    }
+
+    /// All samples narrowed to `f32`, for any supported dtype.
+    pub fn to_f32_lossy(&self) -> Vec<f32> {
+        self.to_f64_lossy().into_iter().map(|v| v as f32).collect()
+    }
+
     pub fn as_f32(&self) -> Vec<f32> {
         assert!(
             self.descr == "<f4" || self.descr == "float32",
@@ -276,10 +318,10 @@ pub fn parse_npy(bytes: &[u8]) -> ParsedNpy<'_> {
         .collect();
 
     ParsedNpy {
-        header,
+        header: header.into(),
         descr,
         shape,
-        body: &bytes[start..],
+        body: bytes[start..].into(),
     }
 }
 
@@ -450,4 +492,80 @@ pub fn write_stac_item_json(path: &Path, id: &str, bbox: [f64; 4], assets: &[(&s
         "assets": assets_map
     });
     fs::write(path, serde_json::to_vec(&item).unwrap()).unwrap();
+}
+
+/// Run an async test body on an 8 MiB-stack thread with a current-thread runtime.
+pub fn run_with_stack<F, Fut>(f: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()>,
+{
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio rt")
+                .block_on(f());
+        })
+        .expect("spawn test thread")
+        .join()
+        .unwrap();
+}
+
+/// Like [`run_with_stack`] but takes an already-built future.
+pub fn run_on_large_stack<Fut>(fut: Fut)
+where
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    run_with_stack(move || fut);
+}
+
+/// MosaicJSON quadkey for `t` (one base-4 digit per zoom level).
+pub fn quadkey(t: cogzilla_proj::TileCoord) -> String {
+    (0..t.z)
+        .rev()
+        .map(|i| char::from(b'0' + u8::from(t.x >> i & 1 == 1) + 2 * u8::from(t.y >> i & 1 == 1)))
+        .collect()
+}
+
+/// MosaicJSON 0.0.3 document listing `scenes` for the single quadkey of `tile`.
+pub fn mosaicjson_doc(tile: cogzilla_proj::TileCoord, scenes: &[&Path]) -> Value {
+    let scenes: Vec<_> = scenes.iter().map(|p| p.to_string_lossy()).collect();
+    json!({
+        "mosaicjson": "0.0.3",
+        "minzoom": tile.z,
+        "maxzoom": tile.z,
+        "quadkey_zoom": tile.z,
+        "bounds": [-180.0, -85.0511287798066, 180.0, 85.0511287798066],
+        "tiles": { quadkey(tile): scenes }
+    })
+}
+
+pub fn single_scene_mosaicjson_doc(tile: cogzilla_proj::TileCoord, cog_path: &Path) -> Value {
+    mosaicjson_doc(tile, &[cog_path])
+}
+
+pub fn two_scene_mosaicjson_doc(tile: cogzilla_proj::TileCoord, s1: &Path, s2: &Path) -> Value {
+    mosaicjson_doc(tile, &[s1, s2])
+}
+
+/// Single-band Float32 EPSG:4326 GeoTIFF filled with a constant `val`.
+pub fn mk_single_band_tif(bbox: [f64; 4], w: u32, h: u32, val: f32) -> Vec<u8> {
+    GeoTiffBuilder::new(w, h)
+        .geo_4326_bbox(bbox)
+        .pixels_f32(&vec![val; (w as usize) * (h as usize)])
+        .build()
+}
+
+/// Center pixel of a 256x256 little-endian f32 raw tile body.
+pub fn center_f32_pixel(body: &[u8]) -> f32 {
+    assert!(
+        body.len() >= 256 * 256 * 4,
+        "expected at least 256x256 f32 pixels, got {} bytes",
+        body.len()
+    );
+    let idx = (128 * 256 + 128) * 4;
+    f32::from_le_bytes([body[idx], body[idx + 1], body[idx + 2], body[idx + 3]])
 }

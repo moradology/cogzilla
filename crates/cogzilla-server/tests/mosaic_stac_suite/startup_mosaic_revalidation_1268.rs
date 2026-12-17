@@ -8,49 +8,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cogzilla_catalog::geoparquet::test_fixtures::build_custom_stac_geoparquet;
-use common::{MockHttpRangeServer, get, get_ok_json, send};
+use common::{
+    MockHttpRangeServer, center_f32_pixel, get, get_ok_json, mk_single_band_tif, run_with_stack,
+    send,
+};
 use hyper::StatusCode;
 use serde_json::json;
-
-fn mk_single_band_tif(bbox: [f64; 4], w: u32, h: u32, val: f32) -> Vec<u8> {
-    common::GeoTiffBuilder::new(w, h)
-        .geo_4326_bbox(bbox)
-        .pixels_f32(&vec![val; (w as usize) * (h as usize)])
-        .build()
-}
-
-fn center_f32_pixel(body: &[u8]) -> f32 {
-    assert!(
-        body.len() >= 256 * 256 * 4,
-        "expected at least 256x256 f32 pixels, got {} bytes",
-        body.len()
-    );
-    let idx = (128 * 256 + 128) * 4;
-    f32::from_le_bytes([body[idx], body[idx + 1], body[idx + 2], body[idx + 3]])
-}
 
 fn first_point_value(v: &serde_json::Value) -> f64 {
     v["assets"][0]["values"][0]
         .as_f64()
         .unwrap_or_else(|| panic!("expected numeric point value in response: {v}"))
-}
-
-fn run_on_large_stack<F, Fut>(f: F)
-where
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()>,
-{
-    let handle = std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
-        .spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(f());
-        })
-        .unwrap();
-    handle.join().unwrap();
 }
 
 fn temp_test_dir(tag: &str) -> std::path::PathBuf {
@@ -91,7 +59,7 @@ fn boot_cfg_64mb() -> cogzilla_api::EngineBootConfig {
 
 #[test]
 fn startup_local_json_catalog_revalidates_on_atomic_rename_with_tile_cache() {
-    run_on_large_stack(startup_local_json_catalog_revalidates_impl);
+    run_with_stack(startup_local_json_catalog_revalidates_impl);
 }
 
 async fn startup_local_json_catalog_revalidates_impl() {
@@ -185,7 +153,7 @@ async fn startup_local_json_catalog_revalidates_impl() {
 
 #[test]
 fn startup_local_geoparquet_catalog_revalidates_on_atomic_rename_with_tile_cache() {
-    run_on_large_stack(startup_local_geoparquet_catalog_revalidates_impl);
+    run_with_stack(startup_local_geoparquet_catalog_revalidates_impl);
 }
 
 async fn startup_local_geoparquet_catalog_revalidates_impl() {
@@ -275,7 +243,7 @@ async fn startup_local_geoparquet_catalog_revalidates_impl() {
 
 #[test]
 fn startup_remote_http_json_catalog_revalidates_after_ttl_with_etag() {
-    run_on_large_stack(startup_remote_http_json_catalog_revalidates_impl);
+    run_with_stack(startup_remote_http_json_catalog_revalidates_impl);
 }
 
 async fn startup_remote_http_json_catalog_revalidates_impl() {

@@ -12,9 +12,9 @@ use common::{GeoTiffBuilder, TempDir, get, parse_npy as parse_npy_common, post_j
 use hyper::StatusCode;
 use serde_json::{Value, json};
 
-fn parse_npy(bytes: &[u8]) -> (String, Vec<usize>, &[u8]) {
+fn parse_npy(bytes: &[u8]) -> (String, Vec<usize>, Vec<u8>) {
     let npy = parse_npy_common(bytes);
-    (npy.descr, npy.shape, npy.body)
+    (npy.descr, npy.shape, npy.body.into_owned())
 }
 
 /// Write a Zarr v2 store with:

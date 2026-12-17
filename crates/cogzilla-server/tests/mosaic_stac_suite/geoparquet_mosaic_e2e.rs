@@ -8,7 +8,10 @@ use cogzilla_catalog::cql2::parse_rfc3339_to_utc_ns;
 use cogzilla_catalog::geoparquet::test_fixtures::{
     RichStacRow, build_custom_stac_geoparquet, build_rich_stac_geoparquet,
 };
-use common::{MockHttpRangeServer, get, get_ok_json, post_json, post_json_raw};
+use common::{
+    MockHttpRangeServer, center_f32_pixel, get, get_ok_json, mk_single_band_tif, post_json,
+    post_json_raw, run_on_large_stack,
+};
 use hyper::StatusCode;
 use serde_json::json;
 
@@ -39,23 +42,6 @@ fn mk_synthetic_scene_tif(bbox: [f64; 4], w: u32, h: u32, west_cool: bool) -> Ve
         .geo_4326_bbox(bbox)
         .pixels_u8(&rgba)
         .build()
-}
-
-fn run_on_large_stack<F>(f: F)
-where
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
-    let handle = std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
-        .spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(f);
-        })
-        .unwrap();
-    handle.join().unwrap();
 }
 
 #[test]
@@ -180,13 +166,6 @@ async fn geoparquet_http_mosaic_register_stateless_and_ssrf_e2e_impl() {
         std::fs::write(&path, &r_tile.body).unwrap();
     }
     srv.abort();
-}
-
-fn mk_single_band_tif(bbox: [f64; 4], w: u32, h: u32, val: f64) -> Vec<u8> {
-    common::GeoTiffBuilder::new(w, h)
-        .geo_4326_bbox(bbox)
-        .pixels_f32(&vec![val as f32; (w as usize) * (h as usize)])
-        .build()
 }
 
 #[test]
@@ -479,16 +458,6 @@ async fn partitioned_mosaic_full_route_parity_multi_asset_and_cql2_e2e_impl() {
         "Cloudy June RG0 must be pruned by CQL2 ColumnStats"
     );
     srv.abort();
-}
-
-fn center_f32_pixel(body: &[u8]) -> f32 {
-    assert!(
-        body.len() >= 256 * 256 * 4,
-        "expected at least 256x256 f32 pixels, got {} bytes",
-        body.len()
-    );
-    let idx = (128 * 256 + 128) * 4;
-    f32::from_le_bytes([body[idx], body[idx + 1], body[idx + 2], body[idx + 3]])
 }
 
 #[test]

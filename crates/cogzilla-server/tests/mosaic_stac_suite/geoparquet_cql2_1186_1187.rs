@@ -13,27 +13,10 @@ use std::sync::Arc;
 use cogzilla_catalog::parquet_fixture::fixture::{
     FixtureChunk, FixtureColumnOrders, FixtureSchema, ParquetFixtureBuilder,
 };
-use common::{MockHttpRangeServer, get, get_ok_json, post_json};
+use common::{MockHttpRangeServer, get, get_ok_json, post_json, run_on_large_stack};
 use hyper::StatusCode;
 use parqour::{CompressionCodec, Encoding, PhysicalType, Repetition};
 use serde_json::{Value, json};
-
-fn run_on_large_stack<F>(f: F)
-where
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
-    let handle = std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
-        .spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(f);
-        })
-        .unwrap();
-    handle.join().unwrap();
-}
 
 fn wrap_v1(num_values: usize, raw: &[u8], comp: &[u8]) -> (Vec<u8>, usize, usize) {
     cogzilla_catalog::parquet_fixture::wrap_data_page_v1(
