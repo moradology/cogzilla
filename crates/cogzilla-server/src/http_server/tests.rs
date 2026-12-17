@@ -632,90 +632,162 @@ async fn h2_pending_producer_keeps_sibling_stream_healthy() {
 }
 
 #[tokio::test]
-async fn graceful_shutdown_drains_in_flight_request_and_closes_listener() {
-    use bytes::Bytes;
-    use http_body_util::{BodyExt, Empty, Full};
-    use hyper::service::service_fn;
-    use hyper_util::rt::{TokioExecutor, TokioIo};
-    use hyper_util::server::conn::auto::Builder;
-    use hyper_util::server::graceful::GracefulShutdown;
+async fn graceful_shutdown_drains_production_server_in_flight_and_compression() {
     use tokio::sync::Notify;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let in_handler = Arc::new(Notify::new());
-    let release_handler = Arc::new(Notify::new());
-    let shutdown_trigger = Arc::new(Notify::new());
+    #[derive(Clone)]
+    struct BarrierStore {
+        entered: Arc<Notify>,
+        released: Arc<AtomicBool>,
+        release: Arc<Notify>,
+    }
 
-    let in_h = Arc::clone(&in_handler);
-    let rel_h = Arc::clone(&release_handler);
-    let trig = Arc::clone(&shutdown_trigger);
-    let server_task = tokio::spawn(async move {
-        let graceful = GracefulShutdown::new();
-        let mut conns = tokio::task::JoinSet::new();
-        tokio::select! {
-            res = listener.accept() => {
-                let (stream, _) = res.unwrap();
-                let watcher = graceful.watcher();
-                let in_h = Arc::clone(&in_h);
-                let rel_h = Arc::clone(&rel_h);
-                conns.spawn(async move {
-                    let svc = service_fn(move |_req: hyper::Request<hyper::body::Incoming>| {
-                        let in_h = Arc::clone(&in_h);
-                        let rel_h = Arc::clone(&rel_h);
-                        async move {
-                            in_h.notify_one();
-                            rel_h.notified().await;
-                            Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(
-                                Bytes::from_static(b"drained"),
-                            )))
-                        }
-                    });
-                    let conn = Builder::new(TokioExecutor::new())
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .into_owned();
-                    let _ = watcher.watch(conn).await;
-                });
+    impl BarrierStore {
+        async fn wait_barrier(&self) {
+            self.entered.notify_waiters();
+            while !self.released.load(Ordering::Acquire) {
+                let fut = self.release.notified();
+                if self.released.load(Ordering::Acquire) {
+                    break;
+                }
+                fut.await;
             }
-            _ = trig.notified() => {}
         }
-        trig.notified().await;
-        // Mirror serve_http_inner: drop listener before draining in-flight connections.
-        drop(listener);
-        graceful.shutdown().await;
-        while conns.join_next().await.is_some() {}
-    });
+    }
 
-    // Establish an in-flight HTTP/1.1 request and pause inside the handler.
-    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+    impl cogzilla_tiler::ByteStore for BarrierStore {
+        fn store_id(&self) -> u64 {
+            999_888
+        }
+
+        async fn get_range(
+            &self,
+            _uri: &str,
+            _offset: u64,
+            _len: u64,
+        ) -> Result<cogzilla_tiler::RangeResponse, cogzilla_tiler::IoError> {
+            self.wait_barrier().await;
+            Err(cogzilla_tiler::IoError::HttpStatus {
+                status: 404,
+                url: "slow://test/scene.tif".into(),
+            })
+        }
+
+        async fn get_suffix(
+            &self,
+            _uri: &str,
+            _suffix_len: u64,
+        ) -> Result<Option<cogzilla_tiler::RangeResponse>, cogzilla_tiler::IoError> {
+            Ok(None)
+        }
+
+        async fn get_size(&self, _uri: &str) -> Result<Option<u64>, cogzilla_tiler::IoError> {
+            Ok(None)
+        }
+
+        async fn get_bytes_capped(
+            &self,
+            _uri: &str,
+            _max_bytes: usize,
+        ) -> Result<bytes::Bytes, cogzilla_tiler::IoError> {
+            self.wait_barrier().await;
+            Err(cogzilla_tiler::IoError::HttpStatus {
+                status: 404,
+                url: "slow://test/scene.tif".into(),
+            })
+        }
+    }
+
+    let entered = Arc::new(Notify::new());
+    let released = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(Notify::new());
+    let store = cogzilla_tiler::CogStore::builder()
+        .cache_mb(4)
+        .register_scheme_store(
+            "slow",
+            BarrierStore {
+                entered: Arc::clone(&entered),
+                released: Arc::clone(&released),
+                release: Arc::clone(&release),
+            },
+        )
+        .expect("register slow scheme")
+        .build();
+    let engine = Arc::new(TileEngine::with_store(Arc::new(store)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let srv = tokio::spawn(async move {
+        serve_listener_with_shutdown(engine, listener, async move {
+            let _ = shutdown_rx.await;
+        })
         .await
         .unwrap();
-    let conn_task = tokio::spawn(conn);
-    let req_fut = tokio::spawn(async move {
-        let resp = sender
-            .send_request(
-                hyper::Request::get("http://localhost/inflight")
-                    .body(Empty::<Bytes>::new())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        resp.collect().await.unwrap().to_bytes()
     });
-    in_handler.notified().await;
 
-    // Trigger graceful shutdown while the request is in flight.
-    shutdown_trigger.notify_one();
-    tokio::task::yield_now().await;
-
-    // Release the in-flight handler; it must finish cleanly and drain the server.
-    release_handler.notify_one();
-    let body = req_fut.await.unwrap();
-    assert_eq!(&body[..], b"drained");
-    drop(conn_task);
-    tokio::time::timeout(Duration::from_secs(5), server_task)
+    // 1. Verify blocking gzip compression produces valid gzip bytes on the production server.
+    let client = reqwest::Client::builder().no_gzip().build().unwrap();
+    let comp_resp = client
+        .get(format!("http://{addr}/openapi.json"))
+        .header("accept-encoding", "gzip")
+        .send()
         .await
-        .expect("server must drain within timeout")
+        .unwrap();
+    assert_eq!(comp_resp.status().as_u16(), 200);
+    assert_eq!(
+        comp_resp
+            .headers()
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    let comp_bytes = comp_resp.bytes().await.unwrap();
+    assert!(
+        comp_bytes.len() > 2 && comp_bytes[0] == 0x1f && comp_bytes[1] == 0x8b,
+        "expected valid gzip payload from blocking compression"
+    );
+
+    // 2. Start a deterministically blocked request on the production server.
+    let inflight_client = client.clone();
+    let mut inflight_req = tokio::spawn(async move {
+        inflight_client
+            .get(format!("http://{addr}/cog/info?url=slow://test/scene.tif"))
+            .send()
+            .await
+            .unwrap()
+    });
+    tokio::select! {
+        _ = tokio::time::timeout(Duration::from_secs(5), entered.notified()) => {}
+        res = &mut inflight_req => panic!("in-flight request returned before reaching barrier: {res:?}"),
+    }
+
+    // 3. Trigger graceful shutdown while the request is in flight: listener must close immediately
+    //    so new TCP connections fail with ConnectionRefused while the in-flight request drains.
+    let _ = shutdown_tx.send(());
+    let refused = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match tokio::net::TcpStream::connect(addr).await {
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return true,
+                _ => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+    })
+    .await
+    .expect("listener must close with ConnectionRefused during graceful drain");
+    assert!(refused);
+
+    // 4. Release the blocked in-flight request; it must complete with its 404 body and drain.
+    released.store(true, Ordering::Release);
+    release.notify_waiters();
+    let resp = tokio::time::timeout(Duration::from_secs(5), inflight_req)
+        .await
+        .expect("in-flight request must finish after barrier release")
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 404);
+    assert!(!resp.bytes().await.unwrap().is_empty());
+    tokio::time::timeout(Duration::from_secs(5), srv)
+        .await
+        .expect("production server must finish draining cleanly")
         .unwrap();
 }

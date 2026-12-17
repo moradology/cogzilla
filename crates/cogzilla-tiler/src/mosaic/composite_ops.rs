@@ -1452,6 +1452,30 @@ pub async fn compute_mosaic_empty_polygon_stats<S: CogBlockStore>(
     stats_opts: &StatsOptions,
     build_expr_bands: impl Fn(u16, SampleType) -> Result<RenderStyle, TilerError>,
 ) -> Result<(Value, Vec<String>), TilerError> {
+    let (json, used, _) = compute_mosaic_empty_polygon_stats_with_failures(
+        tiler,
+        mosaic,
+        params,
+        mask,
+        opts,
+        stats_opts,
+        build_expr_bands,
+    )
+    .await?;
+    Ok((json, used))
+}
+
+/// Like [`compute_mosaic_empty_polygon_stats`], also returning failed schema-probe assets when
+/// probe failures forced fallback metadata (empty when a probe succeeded or no probes failed).
+pub async fn compute_mosaic_empty_polygon_stats_with_failures<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    mosaic: &crate::mosaic::catalog_ops::ResolvedMosaic,
+    params: &crate::mosaic::catalog_ops::CatalogFilterParams,
+    mask: &PolygonMask,
+    opts: &MosaicStatsOpts<'_>,
+    stats_opts: &StatsOptions,
+    build_expr_bands: impl Fn(u16, SampleType) -> Result<RenderStyle, TilerError>,
+) -> Result<(Value, Vec<String>, Vec<String>), TilerError> {
     let geom_kind = (!mask.is_empty()).then(|| cogzilla_zonal::geom_kind_for_mask(mask));
     let method = opts.pixel_selection;
     let (_, grouped) = crate::mosaic::catalog_ops::query_scenes_wgs84(
@@ -1479,10 +1503,10 @@ pub async fn compute_mosaic_empty_polygon_stats<S: CogBlockStore>(
         break;
     }
 
-    let (selected_bidx, band_descs, first_sample_type) = match probed {
-        Some((b, d, st)) => (b, d, Some(st)),
+    let (selected_bidx, band_descs, first_sample_type, fallback_failed) = match probed {
+        Some((b, d, st)) => (b, d, Some(st), Vec::new()),
         None => {
-            if let Some(expr) = opts.orig_expr_raw.or(opts.expr_raw) {
+            let (bidx, descs) = if let Some(expr) = opts.orig_expr_raw.or(opts.expr_raw) {
                 let parts: Vec<String> = expr
                     .split(';')
                     .map(str::trim)
@@ -1496,16 +1520,17 @@ pub async fn compute_mosaic_empty_polygon_stats<S: CogBlockStore>(
                 } else {
                     parts
                 };
-                (bidx, descs, None)
+                (bidx, descs)
             } else if !opts.bidx.is_empty() {
                 let descs = opts.bidx.iter().map(|b| format!("b{b}")).collect();
-                (opts.bidx.to_vec(), descs, None)
+                (opts.bidx.to_vec(), descs)
             } else if !opts.assets.is_empty() {
                 let bidx = (1..=opts.assets.len() as u16).collect();
-                (bidx, opts.assets.to_vec(), None)
+                (bidx, opts.assets.to_vec())
             } else {
-                (vec![1], vec!["b1".to_string()], None)
-            }
+                (vec![1], vec!["b1".to_string()])
+            };
+            (bidx, descs, None, tracker.failed_assets)
         }
     };
 
@@ -1520,6 +1545,7 @@ pub async fn compute_mosaic_empty_polygon_stats<S: CogBlockStore>(
             geom_kind,
         ),
         Vec::new(),
+        fallback_failed,
     ))
 }
 

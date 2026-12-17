@@ -297,6 +297,41 @@ fn gcs_service_account_from_json(json: &str) -> Result<GcsServiceAccount, Creden
     })
 }
 
+/// Bounded concurrency cap on blocking credential-file reads so a permanently hung mount cannot
+/// exhaust Tokio's shared blocking thread pool across repeated timed-out refreshes.
+static CRED_FILE_READ_SEM: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
+
+/// Read the service-account key file named by `GOOGLE_APPLICATION_CREDENTIALS` on a bounded
+/// blocking task so a stalled credential mount does not stall Tokio async workers.
+async fn read_gcs_service_account_file_async(
+    path: &str,
+) -> Result<GcsServiceAccount, CredentialError> {
+    let permit = std::sync::Arc::clone(&*CRED_FILE_READ_SEM)
+        .acquire_owned()
+        .await
+        .map_err(|_| {
+            CredentialError::new(
+                "gcs-sa",
+                "key_file",
+                "credential file reader semaphore closed",
+            )
+        })?;
+    let path_owned = path.to_string();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        read_gcs_service_account_file(&path_owned)
+    })
+    .await
+    .map_err(|e| {
+        CredentialError::new(
+            "gcs-sa",
+            "key_file",
+            format!("credential file reader task failed for {path}: {e}"),
+        )
+    })?
+}
+
 /// Read the service-account key file named by `GOOGLE_APPLICATION_CREDENTIALS`. A failure names
 /// the file and the reason, never the contents.
 fn read_gcs_service_account_file(path: &str) -> Result<GcsServiceAccount, CredentialError> {
@@ -747,7 +782,7 @@ impl GcsTokenCache {
                 if let Ok(path) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
                     && !path.trim().is_empty()
                 {
-                    match read_gcs_service_account_file(path.trim()) {
+                    match read_gcs_service_account_file_async(path.trim()).await {
                         Ok(sa) => match exchange_gcs_service_account_token(client, &sa).await {
                             Ok(res) => return Ok(Some(res)),
                             Err(err) => last_error = Some(err),

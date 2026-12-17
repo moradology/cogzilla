@@ -1063,23 +1063,44 @@ impl CogSource {
         max_bytes: usize,
         validator: Option<&RemoteValidator>,
     ) -> Result<crate::store::ConditionalBytes, IoError> {
-        if self.cloud_target().is_some() {
-            if let Some(v) = validator
-                && v.is_present()
-            {
-                match self.revalidate_remote(v).await {
-                    Ok(true) => return Ok(crate::store::ConditionalBytes::NotModified),
-                    // `416` is how cloud stores answer the 1-byte probe on an empty object.
-                    Ok(false) | Err(IoError::HttpStatus { status: 416, .. }) => {}
-                    Err(e) => return Err(e),
+        if let Some(target) = self.cloud_target() {
+            let fetch_deadline = match &target {
+                CloudTarget::S3 { ctx, .. } => {
+                    ctx.limiter.map(|l| l.fetch_deadline()).unwrap_or_else(|| {
+                        std::time::Duration::from_secs(
+                            crate::limiter::DEFAULT_UPSTREAM_FETCH_DEADLINE_SECS,
+                        )
+                    })
                 }
-            }
-            let resp = self.fetch_object_capped_with_meta(max_bytes).await?;
-            let next_validator = RemoteValidator::from_response(&resp);
-            return Ok(crate::store::ConditionalBytes::Modified {
-                bytes: resp.bytes,
-                validator: next_validator,
-            });
+                CloudTarget::Gcs { ctx, .. } => ctx.limiter.fetch_deadline(),
+                CloudTarget::Azure { ctx, .. } => ctx.limiter.fetch_deadline(),
+            };
+            let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
+            return tokio::time::timeout_at(overall_deadline, async {
+                if let Some(v) = validator
+                    && v.is_present()
+                {
+                    match self.revalidate_remote(v).await {
+                        Ok(true) => return Ok(crate::store::ConditionalBytes::NotModified),
+                        // `416` is how cloud stores answer the 1-byte probe on an empty object.
+                        Ok(false) | Err(IoError::HttpStatus { status: 416, .. }) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                let resp = self.fetch_object_capped_with_meta(max_bytes).await?;
+                let next_validator = RemoteValidator::from_response(&resp);
+                Ok(crate::store::ConditionalBytes::Modified {
+                    bytes: resp.bytes,
+                    validator: next_validator,
+                })
+            })
+            .await
+            .map_err(|_| {
+                IoError::UpstreamTimeout(format!(
+                    "conditional cloud fetch exceeded total deadline of {:.2}s",
+                    fetch_deadline.as_secs_f64()
+                ))
+            })?;
         }
         match self {
             Self::RemoteHttp {

@@ -428,6 +428,44 @@ impl DynamicCredsCache {
     }
 }
 
+static S3_CRED_FILE_READ_SEM: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(4)));
+
+async fn read_container_auth_token_async(
+    token_env: Option<&str>,
+    token_file_env: Option<&str>,
+) -> Result<Option<String>, CredentialError> {
+    if let Some(tok) = token_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Some(tok.to_string()));
+    }
+    let Some(path) = token_file_env.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let permit = Arc::clone(&*S3_CRED_FILE_READ_SEM)
+        .acquire_owned()
+        .await
+        .map_err(|_| {
+            CredentialError::new(
+                "aws-ecs",
+                "token_file",
+                "credential file reader semaphore closed",
+            )
+        })?;
+    let path_owned = path.to_string();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        read_container_auth_token(None, Some(&path_owned))
+    })
+    .await
+    .map_err(|e| {
+        CredentialError::new(
+            "aws-ecs",
+            "token_file",
+            format!("container authorization token reader task failed: {e}"),
+        )
+    })?
+}
+
 fn read_container_auth_token(
     token_env: Option<&str>,
     token_file_env: Option<&str>,
@@ -466,7 +504,9 @@ pub async fn fetch_ecs_credentials(
     let mut req = client.get(url).timeout(Duration::from_secs(2));
     let tok_env = std::env::var("AWS_CONTAINER_AUTHORIZATION_TOKEN").ok();
     let tok_file = std::env::var("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE").ok();
-    if let Some(tok) = read_container_auth_token(tok_env.as_deref(), tok_file.as_deref())? {
+    if let Some(tok) =
+        read_container_auth_token_async(tok_env.as_deref(), tok_file.as_deref()).await?
+    {
         req = req.header("Authorization", tok);
     }
     let body = fetch_credential_text(
@@ -576,7 +616,30 @@ pub async fn fetch_web_identity_credentials_from(
     role_arn: &str,
     session_name: &str,
 ) -> Result<AwsCredentials, CredentialError> {
-    let token = std::fs::read_to_string(token_file).map_err(|e| {
+    let permit = Arc::clone(&*S3_CRED_FILE_READ_SEM)
+        .acquire_owned()
+        .await
+        .map_err(|_| {
+            CredentialError::new(
+                "aws-sts",
+                "token_file",
+                "credential file reader semaphore closed",
+            )
+        })?;
+    let token_file_owned = token_file.to_string();
+    let token = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        std::fs::read_to_string(&token_file_owned)
+    })
+    .await
+    .map_err(|e| {
+        CredentialError::new(
+            "aws-sts",
+            "token_file",
+            format!("web identity token reader task failed: {e}"),
+        )
+    })?
+    .map_err(|e| {
         CredentialError::new(
             "aws-sts",
             "token_file",
