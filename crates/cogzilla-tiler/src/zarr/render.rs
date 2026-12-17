@@ -488,7 +488,13 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
                     .chunks_exact(4)
                     .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                     .collect();
-                encode_zarr_npy(&plane, out_w, out_h, opts.return_mask)
+                super::render_encode::encode_zarr_scalar_npy_for_spec(
+                    &plane,
+                    out_w,
+                    out_h,
+                    spec,
+                    opts.return_mask,
+                )
             }
             _ => unreachable!(),
         });

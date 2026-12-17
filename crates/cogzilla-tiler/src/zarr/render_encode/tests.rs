@@ -1257,4 +1257,17 @@ fn zarr_hillshade_cpu_npy_header_is_uint8_baseline() {
         hdr.contains("'|u1'"),
         "CPU Zarr hillshade NPY must emit uint8 ('|u1'), got header: {hdr}"
     );
+    // Shared CPU/GPU scalar NPY sink honors `ZarrAlg::output_dtype` consistently.
+    let shared_npy = encode_zarr_scalar_npy_for_spec(&[128.0_f32], 1, 1, &spec, false);
+    assert!(parse_npy(&shared_npy).0.contains("'|u1'"));
+    let slope_spec = ZarrRenderSpec {
+        alg: Some(ZarrAlg::DemStencil {
+            alg: cogzilla_kernel::DemAlgorithm::Slope { z_factor: 1.0 },
+            default_rescale: (0.0, 90.0),
+            default_cmap: None,
+        }),
+        ..Default::default()
+    };
+    let slope_npy = encode_zarr_scalar_npy_for_spec(&[12.5_f32], 1, 1, &slope_spec, false);
+    assert!(parse_npy(&slope_npy).0.contains("'<f4'"));
 }
