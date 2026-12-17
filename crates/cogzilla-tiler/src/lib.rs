@@ -286,11 +286,12 @@ pub use cogzilla_io::internal::{
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_io::store::{RANGE_GAP_KB_ENV, range_gap_threshold_bytes_from_lookup};
 pub use cogzilla_io::{
-    ByteBudget, ByteStore, CoalescedSpan, CoarseBlockSample, ConditionalBytes,
+    ByteBudget, ByteStore, CoalescedSpan, CoarseBlockSample, ConditionalBytes, EofOutcome,
     INITIAL_HEADER_FETCH_BYTES, IoError, MaybeSend, MemoryByteStore, OpenedCog, PinPolicy,
-    RangeResponse, RawBlockCache, ReadDecision, ReadShape, ReadSpec, RemoteValidator,
-    SingleflightBlockCache, SourceEpochGate, SourceFetchHandle, TileByteReq, check_bytes_capped,
-    classify_read, open_cog_from_header, open_cog_with_store, redact_http_url, redact_urls_in_text,
+    PublishHistory, RangeResponse, RawBlockCache, ReadDecision, ReadShape, ReadSpec,
+    RemoteValidator, SingleflightBlockCache, SourceEpochGate, SourceFetchHandle, SpanExtent,
+    SpanPhase, SpanProtocol, TileByteReq, check_bytes_capped, classify_read, open_cog_from_header,
+    open_cog_with_store, redact_http_url, redact_urls_in_text, resolve_span_extent,
     slice_bytes_range, slice_bytes_suffix,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]

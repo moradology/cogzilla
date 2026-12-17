@@ -759,9 +759,7 @@ impl CogSource {
                 limiter,
             } => {
                 let range_hdr = format!("bytes={start}-{}", end.saturating_sub(1));
-                let strong_etag = validator
-                    .and_then(|v| v.etag.as_deref())
-                    .filter(|e| !e.trim_start().starts_with("W/"));
+                let strong_etag = validator.and_then(RemoteValidator::strong_etag);
                 let redacted = redact_http_url(url);
                 crate::retry::execute_get_with_shape_and_retry(
                     || {

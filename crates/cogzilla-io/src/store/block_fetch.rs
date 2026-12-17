@@ -825,7 +825,7 @@ impl CogStore {
                     if let Some(g) = item.guard {
                         g.fail(shared.clone());
                     }
-                    fetch_err.get_or_insert(IoError::Shared(shared));
+                    merge_remote_fetch_error(&mut fetch_err, IoError::Shared(shared));
                     continue;
                 }
             };
@@ -836,12 +836,16 @@ impl CogStore {
                 if decode_set.len() >= ctx.num_workers
                     && let Some(res) = decode_set.join_next().await
                 {
+                    let mut decode_err = None;
                     record_decode_join(
                         res,
                         results,
-                        &mut fetch_err,
+                        &mut decode_err,
                         "remote coalesced decode task failed",
                     );
+                    if let Some(e) = decode_err {
+                        merge_remote_fetch_error(&mut fetch_err, e);
+                    }
                 }
                 self.spawn_remote_block_decode::<APPLY_MASK>(
                     ctx,
@@ -877,18 +881,22 @@ impl CogStore {
                 match finish_block_guard(item.guard, decode_res) {
                     Ok(arc) => results[orig_slot] = Some(arc),
                     Err(e) => {
-                        fetch_err.get_or_insert(e);
+                        merge_remote_fetch_error(&mut fetch_err, e);
                     }
                 }
             }
         }
         while let Some(res) = decode_set.join_next().await {
+            let mut decode_err = None;
             record_decode_join(
                 res,
                 results,
-                &mut fetch_err,
+                &mut decode_err,
                 "remote coalesced decode task failed",
             );
+            if let Some(e) = decode_err {
+                merge_remote_fetch_error(&mut fetch_err, e);
+            }
         }
         fetch_err.map_or(Ok(()), Err)
     }
@@ -947,12 +955,25 @@ impl CogStore {
             pending.push(async move {
                 let read_decode = async {
                     let mut primary = [None];
+                    let mut input_err: Option<IoError> = None;
                     {
                         let _wait = crate::upstream_wait::track_upstream_wait();
                         for (target, input) in inputs {
-                            let bytes = input.await.map_err(IoError::Shared)?;
-                            sidecars.record_target(target, bytes, Some(&mut primary));
+                            match input.await {
+                                Ok(bytes) => {
+                                    sidecars.record_target(target, bytes, Some(&mut primary));
+                                }
+                                Err(shared) => {
+                                    merge_remote_fetch_error(
+                                        &mut input_err,
+                                        IoError::Shared(shared),
+                                    );
+                                }
+                            }
                         }
+                    }
+                    if let Some(err) = input_err {
+                        return Err(err);
                     }
                     if sidecars.sparse_transparent[0] {
                         return Ok(synthetic_tile_for_ifd(ctx.ifd, rows, None));
@@ -998,7 +1019,7 @@ impl CogStore {
             });
         }
         drop(receivers);
-        let mut error = None;
+        let mut error: Option<IoError> = None;
         while let Some((slot, result)) = pending.next().await {
             match result {
                 Ok(tile) => results[slot] = Some(tile),
@@ -1006,7 +1027,7 @@ impl CogStore {
                     if matches!(e.root(), IoError::SourceChanged { .. }) {
                         self.invalidate_uri(&ctx.cog.uri, Some(ctx.cog.source_id));
                     }
-                    error.get_or_insert(e);
+                    merge_remote_fetch_error(&mut error, e);
                 }
             }
         }
@@ -1054,12 +1075,13 @@ impl CogStore {
                 let rel_start = (item.offset - span.start) as usize;
                 let rel_end = rel_start.saturating_add(item.len as usize);
                 if rel_end > data.len() {
-                    if fetch_err.is_none() {
-                        *fetch_err = Some(IoError::Tiff(TiffError::NeedMoreBytes {
+                    merge_remote_fetch_error(
+                        fetch_err,
+                        IoError::Tiff(TiffError::NeedMoreBytes {
                             required: item.offset.saturating_add(item.len as u64),
                             available: span.start.saturating_add(data.len() as u64),
-                        }));
-                    }
+                        }),
+                    );
                     continue;
                 }
                 sidecars.record_target(
@@ -1106,17 +1128,17 @@ impl CogStore {
                 match joined {
                     Ok(Ok((span, data))) => record_span(span, data, &mut fetch_err),
                     Ok(Err(e)) => {
-                        if fetch_err.is_none() {
-                            fetch_err = Some(e);
+                        if matches!(e.root(), IoError::SourceChanged { .. }) {
+                            self.invalidate_uri(&ctx.cog.uri, Some(ctx.cog.source_id));
                         }
+                        merge_remote_fetch_error(&mut fetch_err, e);
                     }
-                    Err(e) => {
-                        if fetch_err.is_none() {
-                            fetch_err = Some(IoError::Fs(std::io::Error::other(format!(
-                                "remote joint fetch task failed: {e}"
-                            ))));
-                        }
-                    }
+                    Err(e) => merge_remote_fetch_error(
+                        &mut fetch_err,
+                        IoError::Fs(std::io::Error::other(format!(
+                            "remote joint fetch task failed: {e}"
+                        ))),
+                    ),
                 }
             }
         }
@@ -1281,9 +1303,12 @@ impl CogStore {
                 match joined {
                     Some(Ok(r)) => Some(r),
                     Some(Err(e)) => {
-                        fetch_err = Some(IoError::Fs(std::io::Error::other(format!(
-                            "remote fetch task failed: {e}"
-                        ))));
+                        merge_remote_fetch_error(
+                            &mut fetch_err,
+                            IoError::Fs(std::io::Error::other(format!(
+                                "remote fetch task failed: {e}"
+                            ))),
+                        );
                         continue;
                     }
                     None => None,
@@ -1352,12 +1377,21 @@ impl CogStore {
                         );
                     }
                 }
-                Err(e) => fetch_err = Some(e),
+                Err(e) => {
+                    if matches!(e.root(), IoError::SourceChanged { .. }) {
+                        self.invalidate_uri(&ctx.cog.uri, Some(ctx.cog.source_id));
+                    }
+                    merge_remote_fetch_error(&mut fetch_err, e);
+                }
             }
         }
 
         while let Some(res) = decode_set.join_next().await {
-            record_decode_join(res, results, &mut fetch_err, "remote decode task failed");
+            let mut decode_err = None;
+            record_decode_join(res, results, &mut decode_err, "remote decode task failed");
+            if let Some(e) = decode_err {
+                merge_remote_fetch_error(&mut fetch_err, e);
+            }
         }
 
         if let Some(e) = fetch_err {
@@ -1455,17 +1489,24 @@ impl CogStore {
             if decode_set.len() >= ctx.num_workers
                 && let Some(res) = decode_set.join_next().await
             {
-                record_decode_join(res, results, fetch_err, "remote decode task failed");
+                let mut decode_err = None;
+                record_decode_join(res, results, &mut decode_err, "remote decode task failed");
+                if let Some(e) = decode_err {
+                    merge_remote_fetch_error(fetch_err, e);
+                }
             }
             let owned_slot = &mut owned[item.slot];
             let orig_slot = owned_slot.slot;
             let rel_start = (item.offset - span.start) as usize;
             let rel_end = rel_start + item.len as usize;
             if rel_end > data.len() {
-                *fetch_err = Some(IoError::Tiff(TiffError::NeedMoreBytes {
-                    required: item.offset.saturating_add(item.len as u64),
-                    available: span.start.saturating_add(data.len() as u64),
-                }));
+                merge_remote_fetch_error(
+                    fetch_err,
+                    IoError::Tiff(TiffError::NeedMoreBytes {
+                        required: item.offset.saturating_add(item.len as u64),
+                        available: span.start.saturating_add(data.len() as u64),
+                    }),
+                );
                 continue;
             }
             self.spawn_remote_block_decode::<APPLY_MASK>(
@@ -1500,10 +1541,13 @@ impl CogStore {
             let rel_start = (item.offset - span.start) as usize;
             let rel_end = rel_start + item.len as usize;
             if rel_end > data.len() {
-                *fetch_err = Some(IoError::Tiff(TiffError::NeedMoreBytes {
-                    required: item.offset.saturating_add(item.len as u64),
-                    available: span.start.saturating_add(data.len() as u64),
-                }));
+                merge_remote_fetch_error(
+                    fetch_err,
+                    IoError::Tiff(TiffError::NeedMoreBytes {
+                        required: item.offset.saturating_add(item.len as u64),
+                        available: span.start.saturating_add(data.len() as u64),
+                    }),
+                );
                 continue;
             }
             let rows = ctx.block_rows(orig_slot);
@@ -1533,7 +1577,7 @@ impl CogStore {
                     results[orig_slot] = Some(arc);
                 }
                 Err(e) => {
-                    *fetch_err = Some(IoError::Codec(e));
+                    merge_remote_fetch_error(fetch_err, IoError::Codec(e));
                 }
             }
         }
@@ -1643,6 +1687,31 @@ impl CogStore {
             }
         }
         Ok(raw)
+    }
+}
+
+/// Reduce errors across concurrent spans/decodes for a single source read so that:
+/// 1. Cancellation (`ErrorKind::Cancelled`) is always terminal and never masked.
+/// 2. `IoError::SourceChanged` takes order-independent precedence over transient/decode errors,
+///    guaranteeing generation retirement and retry regardless of which sibling span finished first.
+/// 3. Otherwise, the first observed error is preserved.
+pub(super) fn merge_remote_fetch_error(slot: &mut Option<IoError>, next: IoError) {
+    match slot {
+        None => *slot = Some(next),
+        Some(existing) => {
+            if existing.kind() == crate::error::ErrorKind::Cancelled {
+                return;
+            }
+            if next.kind() == crate::error::ErrorKind::Cancelled {
+                *existing = next;
+                return;
+            }
+            if matches!(next.root(), IoError::SourceChanged { .. })
+                && !matches!(existing.root(), IoError::SourceChanged { .. })
+            {
+                *existing = next;
+            }
+        }
     }
 }
 

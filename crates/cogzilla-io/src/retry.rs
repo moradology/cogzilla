@@ -472,18 +472,23 @@ fn partial_body_len(
     total: Option<u64>,
     url: &str,
 ) -> Result<u64, IoError> {
-    // classify_read has already checked the unit, start, content type and validator.
-    let expected = head
-        .content_range
-        .and_then(|cr| cr.split_once('-'))
-        .and_then(|(_, rest)| rest.split_once('/'))
-        .filter(|(_, size)| size.trim() == "*" || size.trim().parse::<u64>().is_ok())
-        .and_then(|(last, _)| last.trim().parse::<u64>().ok())
-        .filter(|&last| last >= start && last < total.unwrap_or(end).min(end))
-        .map(|last| last - start + 1)
-        .filter(|&len| head.content_length.is_none_or(|n| n == len))
-        .ok_or_else(|| IoError::Transport(format!("inconsistent 206 range for {url}")))?;
-    Ok(expected)
+    match crate::range_classify::resolve_span_extent(
+        ReadDecision::Partial { total },
+        head,
+        start,
+        end,
+        0,
+        url,
+    )? {
+        crate::range_classify::SpanExtent::Partial {
+            start,
+            end_exclusive,
+            ..
+        } => Ok(end_exclusive - start),
+        _ => Err(IoError::Transport(format!(
+            "inconsistent 206 range for {url}"
+        ))),
+    }
 }
 
 async fn read_partial_body(
