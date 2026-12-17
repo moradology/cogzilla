@@ -149,8 +149,6 @@
       "crates/cogzilla-api/src/http/mosaic_bitemporal/mod.rs::encode_temporal_selected_output",
       "crates/cogzilla-api/src/http/mosaic_composite.rs::render_mosaic_scenes_bbox_composite",
       "crates/cogzilla-api/src/http/mosaicjson/tiles.rs::handle_empty_mosaic_tile",
-      "crates/cogzilla-tiler/src/output/finalize.rs::try_finalize_image_output_with_nodata",
-      "crates/cogzilla-tiler/src/output/select.rs::try_wrap_geotiff_fmt",
       "crates/cogzilla-tiler/src/pgstac_ops/tile_ops.rs::render_web_mercator_mosaic_tile"
     ]
   }
