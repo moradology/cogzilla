@@ -79,6 +79,8 @@ impl Backend {
     pub(super) fn on_mark_prefix_reload(&self, base_url: &str) {
         if let Some(prefix) = normalize_reload_prefix(base_url) {
             self.in_flight.borrow_mut().detach_prefix(&prefix);
+            self.coalescer
+                .detach_prefix(|uri| uri_matches_prefix(uri, &prefix));
         }
     }
 
@@ -119,14 +121,11 @@ impl Backend {
     }
 
     pub(super) fn clear_compressed_range_cache(&self) {
-        self.coalescer.range_cache().borrow_mut().clear();
+        self.coalescer.clear();
     }
 
     pub(super) fn invalidate_uri(&self, uri: &str) {
-        self.coalescer
-            .range_cache()
-            .borrow_mut()
-            .invalidate_uri(uri);
+        self.coalescer.invalidate_uri(uri);
         self.inner.invalidate_known_size(uri);
         self.in_flight.borrow_mut().detach_uri(uri);
     }
@@ -158,6 +157,142 @@ async fn read_blob_slice(blob: &web_sys::Blob, start: u64, end: u64) -> Result<B
 }
 
 impl WasmByteStore {
+    fn get_range_validated_with_concurrency(
+        &self,
+        uri: &str,
+        offset: u64,
+        len: u64,
+        validator: Option<&cogzilla_tiler::RemoteValidator>,
+        max_concurrency: Option<usize>,
+    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        let validator_owned = validator.cloned();
+        async move {
+            if len == 0 {
+                return Ok(RangeResponse {
+                    bytes: Bytes::new(),
+                    etag: None,
+                    last_modified: None,
+                    total_size: None,
+                });
+            }
+            checked_range_end(offset, len)?;
+            if let Some(local) = store.lookup_local(&uri_owned) {
+                return Ok(slice_local_range(&local, offset, len));
+            }
+            if let Some(blob) = store.lookup_local_blob(&uri_owned) {
+                let total = blob.size().max(0.0) as u64;
+                let bytes = read_blob_slice(&blob, offset, offset.saturating_add(len)).await?;
+                return Ok(RangeResponse {
+                    bytes,
+                    etag: None,
+                    last_modified: None,
+                    total_size: Some(total),
+                });
+            }
+            #[cfg(feature = "zarr")]
+            let reval_key = format!("{uri_owned}\0r:{offset}:{len}");
+            #[cfg(not(feature = "zarr"))]
+            let reval_key = "";
+            if let Some(trigger) = store.reload_trigger(&uri_owned, &reval_key) {
+                let _permit = if max_concurrency.is_some() {
+                    store
+                        .backend
+                        .coalescer
+                        .acquire_concurrency(max_concurrency)
+                        .await
+                } else {
+                    None
+                };
+                return store
+                    .run_reload(
+                        &uri_owned,
+                        &reval_key,
+                        trigger,
+                        |inner| {
+                            let uri = uri_owned.clone();
+                            let val = validator_owned.clone();
+                            async move {
+                                inner
+                                    .get_range_validated_with_signal(
+                                        &uri,
+                                        offset,
+                                        len,
+                                        val.as_ref(),
+                                        None,
+                                    )
+                                    .await
+                            }
+                        },
+                        |rr| (rr.bytes.len() as u64, true),
+                    )
+                    .await;
+            }
+            let inner = store.backend.inner.clone();
+            let res = if store.backend.coalescer.config().enabled {
+                let coalescer = store.backend.coalescer.clone();
+                let telemetry = store.telemetry.clone();
+                if let Some(hit) = coalescer.range_cache().borrow_mut().get(
+                    &uri_owned,
+                    offset,
+                    len,
+                    validator_owned.as_ref(),
+                ) {
+                    telemetry.write(|t| t.cache_hits += 1);
+                    return Ok(hit);
+                }
+                telemetry.write(|t| t.cache_misses += 1);
+                coalescer
+                    .fetch_range_with_concurrency(
+                        inner,
+                        uri_owned.clone(),
+                        offset,
+                        len,
+                        validator_owned,
+                        max_concurrency,
+                        move |n| telemetry.write(|t| t.remote_bytes_fetched += n),
+                    )
+                    .await
+            } else {
+                let key: RangeFlightKey = (
+                    uri_owned.clone(),
+                    offset,
+                    len,
+                    validator_owned.as_ref().and_then(|v| v.etag.clone()),
+                    validator_owned
+                        .as_ref()
+                        .and_then(|v| v.last_modified.clone()),
+                );
+                let uri_req = uri_owned.clone();
+                store
+                    .singleflight(
+                        |f| &mut f.ranges,
+                        key,
+                        "range",
+                        |rr| rr.bytes.len() as u64,
+                        move |signal| async move {
+                            inner
+                                .get_range_validated_with_signal(
+                                    &uri_req,
+                                    offset,
+                                    len,
+                                    validator_owned.as_ref(),
+                                    signal.as_ref(),
+                                )
+                                .await
+                        },
+                    )
+                    .await
+            };
+            if let Err(ref err) = res
+                && matches!(err.root(), IoError::SourceChanged { .. })
+            {
+                store.invalidate_uri(&uri_owned);
+            }
+            res
+        }
+    }
     pub fn register_local_blob(&self, uri: impl Into<String>, blob: web_sys::Blob) {
         let key = uri.into();
         self.local.write(|m| {
@@ -342,123 +477,7 @@ impl ByteStore for WasmByteStore {
         len: u64,
         validator: Option<&cogzilla_tiler::RemoteValidator>,
     ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
-        let store = self.clone();
-        let uri_owned = uri.to_string();
-        let validator_owned = validator.cloned();
-        async move {
-            if len == 0 {
-                return Ok(RangeResponse {
-                    bytes: Bytes::new(),
-                    etag: None,
-                    last_modified: None,
-                    total_size: None,
-                });
-            }
-            checked_range_end(offset, len)?;
-            if let Some(local) = store.lookup_local(&uri_owned) {
-                return Ok(slice_local_range(&local, offset, len));
-            }
-            if let Some(blob) = store.lookup_local_blob(&uri_owned) {
-                let total = blob.size().max(0.0) as u64;
-                let bytes = read_blob_slice(&blob, offset, offset.saturating_add(len)).await?;
-                return Ok(RangeResponse {
-                    bytes,
-                    etag: None,
-                    last_modified: None,
-                    total_size: Some(total),
-                });
-            }
-            #[cfg(feature = "zarr")]
-            let reval_key = format!("{uri_owned}\0r:{offset}:{len}");
-            #[cfg(not(feature = "zarr"))]
-            let reval_key = "";
-            if let Some(trigger) = store.reload_trigger(&uri_owned, &reval_key) {
-                return store
-                    .run_reload(
-                        &uri_owned,
-                        &reval_key,
-                        trigger,
-                        |inner| {
-                            let uri = uri_owned.clone();
-                            let val = validator_owned.clone();
-                            async move {
-                                inner
-                                    .get_range_validated_with_signal(
-                                        &uri,
-                                        offset,
-                                        len,
-                                        val.as_ref(),
-                                        None,
-                                    )
-                                    .await
-                            }
-                        },
-                        |rr| (rr.bytes.len() as u64, true),
-                    )
-                    .await;
-            }
-            let inner = store.backend.inner.clone();
-            let res = if store.backend.coalescer.config().enabled {
-                let coalescer = store.backend.coalescer.clone();
-                let telemetry = store.telemetry.clone();
-                if let Some(hit) = coalescer.range_cache().borrow_mut().get(
-                    &uri_owned,
-                    offset,
-                    len,
-                    validator_owned.as_ref(),
-                ) {
-                    telemetry.write(|t| t.cache_hits += 1);
-                    return Ok(hit);
-                }
-                telemetry.write(|t| t.cache_misses += 1);
-                coalescer
-                    .fetch_range(
-                        inner,
-                        uri_owned.clone(),
-                        offset,
-                        len,
-                        validator_owned,
-                        move |n| telemetry.write(|t| t.remote_bytes_fetched += n),
-                    )
-                    .await
-            } else {
-                let key: RangeFlightKey = (
-                    uri_owned.clone(),
-                    offset,
-                    len,
-                    validator_owned.as_ref().and_then(|v| v.etag.clone()),
-                    validator_owned
-                        .as_ref()
-                        .and_then(|v| v.last_modified.clone()),
-                );
-                let uri_req = uri_owned.clone();
-                store
-                    .singleflight(
-                        |f| &mut f.ranges,
-                        key,
-                        "range",
-                        |rr| rr.bytes.len() as u64,
-                        move |signal| async move {
-                            inner
-                                .get_range_validated_with_signal(
-                                    &uri_req,
-                                    offset,
-                                    len,
-                                    validator_owned.as_ref(),
-                                    signal.as_ref(),
-                                )
-                                .await
-                        },
-                    )
-                    .await
-            };
-            if let Err(ref err) = res
-                && matches!(err.root(), IoError::SourceChanged { .. })
-            {
-                store.invalidate_uri(&uri_owned);
-            }
-            res
-        }
+        self.get_range_validated_with_concurrency(uri, offset, len, validator, None)
     }
 
     fn get_ranges(
@@ -512,7 +531,13 @@ impl ByteStore for WasmByteStore {
                     let v = val_owned.clone();
                     async move {
                         let rr = s
-                            .get_range_validated(&u, r.offset, u64::from(r.len), v.as_ref())
+                            .get_range_validated_with_concurrency(
+                                &u,
+                                r.offset,
+                                u64::from(r.len),
+                                v.as_ref(),
+                                Some(concurrency),
+                            )
                             .await?;
                         Ok::<_, IoError>(rr.bytes)
                     }

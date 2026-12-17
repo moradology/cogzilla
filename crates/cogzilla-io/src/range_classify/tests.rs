@@ -587,3 +587,246 @@ fn matches_revalidation_matrix() {
         }
     ));
 }
+
+#[test]
+fn strong_etag_rejects_weak_wildcard_lists_and_malformed_3357() {
+    let valid_cases = ["\"abc\"", "  \"v1-23\"  ", "\"\"", "\"a,b\""];
+    for raw in valid_cases {
+        let v = RemoteValidator {
+            etag: Some(raw.to_string()),
+            last_modified: None,
+        };
+        assert_eq!(v.strong_etag(), Some(raw.trim()), "expected strong: {raw}");
+    }
+
+    let invalid_cases = [
+        "",
+        "   ",
+        "*",
+        "abc123",
+        "W/\"v1\"",
+        "w/\"v1\"",
+        "\"v1\", \"v2\"",
+        "\"v1\",\"v2\"",
+        "\"unterminated",
+        "unopened\"",
+        "\"inner\"quote\"",
+        "\"has space\"",
+        "\"ctrl\r\n\"",
+    ];
+    for raw in invalid_cases {
+        let v = RemoteValidator {
+            etag: Some(raw.to_string()),
+            last_modified: None,
+        };
+        assert_eq!(
+            v.strong_etag(),
+            None,
+            "expected non-strong ETag to be rejected: {raw:?}"
+        );
+    }
+}
+
+#[test]
+fn span_protocol_206_unknown_total_short_eof_fails_tail_and_gates_terminal_slice_3357() {
+    let head = ResponseHead {
+        status: 206,
+        content_length: None,
+        content_type: Some("application/octet-stream"),
+        content_range: Some("bytes 0-7/*"),
+        validators: ValidatorHeaders::default(),
+    };
+    let spec = ReadSpec {
+        url_redacted: URL,
+        shape: ReadShape::From(0),
+        pin: PinPolicy::IfMatchWhenStrong(None),
+        max_full_response_len: Some(64),
+    };
+    let decision = classify_read(&spec, &head).unwrap();
+    assert_eq!(decision, ReadDecision::Partial { total: None });
+
+    let extent = resolve_span_extent(decision, &head, 0, 8, 64, URL).unwrap();
+    assert_eq!(
+        extent,
+        SpanExtent::Partial {
+            start: 0,
+            end_exclusive: 8,
+            total: None,
+        }
+    );
+
+    // Case 1: 4-byte chunk ("abcd") then clean EOF -> [0,4) may publish early, [4,8) fails framing.
+    let mut proto = SpanProtocol::new(0, None);
+    proto.on_headers(extent);
+    proto.on_chunk(4, URL).unwrap();
+    assert!(proto.can_publish_slice(0, 4));
+    assert!(!proto.can_publish_slice(4, 4));
+    proto.mark_prefix_delivered();
+    assert_eq!(proto.history(), PublishHistory::PrefixDelivered);
+    let err = proto.on_eof(URL).unwrap_err();
+    assert!(matches!(err, IoError::Transport(ref s) if s.contains("expected 8 bytes, received 4")));
+    assert!(proto.is_closed());
+
+    // Case 2: full 8-byte chunk ("abcdefgh") -> [0,4) publishes early, [4,8) waits for verified EOF!
+    let mut proto_full = SpanProtocol::new(0, None);
+    proto_full.on_headers(extent);
+    proto_full.on_chunk(8, URL).unwrap();
+    assert!(proto_full.can_publish_slice(0, 4));
+    assert!(
+        !proto_full.can_publish_slice(4, 4),
+        "terminal slice must wait for verified EOF before delivery/caching"
+    );
+    let eof = proto_full.on_eof(URL).unwrap();
+    assert_eq!(
+        eof,
+        EofOutcome {
+            verified_end: 8,
+            total_size: None,
+            allow_short_eof: false,
+        }
+    );
+}
+
+#[test]
+fn span_protocol_opaque_probe_and_bounded_200_3357() {
+    // CORS-hidden 206 (no Content-Range, no Content-Length): waits for clean EOF, allows short EOF.
+    let opaque_head = ResponseHead {
+        status: 206,
+        content_length: None,
+        content_type: Some("application/octet-stream"),
+        content_range: None,
+        validators: ValidatorHeaders::default(),
+    };
+    let opaque_extent = resolve_span_extent(
+        ReadDecision::Partial { total: None },
+        &opaque_head,
+        0,
+        8,
+        64,
+        URL,
+    )
+    .unwrap();
+    assert_eq!(
+        opaque_extent,
+        SpanExtent::OpaqueProbe {
+            start: 0,
+            limit: 8,
+            content_length: None,
+        }
+    );
+    let mut proto = SpanProtocol::new(0, None);
+    proto.on_headers(opaque_extent);
+    proto.on_chunk(4, URL).unwrap();
+    assert!(!proto.can_publish_slice(0, 4));
+    let eof = proto.on_eof(URL).unwrap();
+    assert_eq!(
+        eof,
+        EofOutcome {
+            verified_end: 4,
+            total_size: None,
+            allow_short_eof: true,
+        }
+    );
+
+    // CORS-hidden 206 with visible Content-Length: 4 on an 8-byte probe -> valid EOF-clipped response.
+    let opaque_cl_head = ResponseHead {
+        status: 206,
+        content_length: Some(4),
+        content_type: Some("application/octet-stream"),
+        content_range: None,
+        validators: ValidatorHeaders::default(),
+    };
+    let opaque_cl_extent = resolve_span_extent(
+        ReadDecision::Partial { total: None },
+        &opaque_cl_head,
+        0,
+        8,
+        64,
+        URL,
+    )
+    .unwrap();
+    let mut proto_cl = SpanProtocol::new(0, None);
+    proto_cl.on_headers(opaque_cl_extent);
+    proto_cl.on_chunk(4, URL).unwrap();
+    assert_eq!(
+        proto_cl.on_eof(URL).unwrap(),
+        EofOutcome {
+            verified_end: 4,
+            total_size: None,
+            allow_short_eof: true,
+        }
+    );
+
+    // Valid bounded 200 OK at offset 0: consumed in 1 fetch, enforces limit.
+    let ok_head = ResponseHead {
+        status: 200,
+        content_length: Some(8),
+        content_type: Some("application/octet-stream"),
+        content_range: None,
+        validators: ValidatorHeaders::default(),
+    };
+    let full_extent = resolve_span_extent(ReadDecision::Full, &ok_head, 0, 8, 16, URL).unwrap();
+    let mut proto200 = SpanProtocol::new(0, None);
+    proto200.on_headers(full_extent);
+    proto200.on_chunk(8, URL).unwrap();
+    assert!(proto200.can_publish_slice(0, 4));
+    assert!(!proto200.can_publish_slice(4, 4));
+    let eof200 = proto200.on_eof(URL).unwrap();
+    assert_eq!(
+        eof200,
+        EofOutcome {
+            verified_end: 8,
+            total_size: Some(8),
+            allow_short_eof: true,
+        }
+    );
+}
+
+#[test]
+fn span_protocol_sticky_publish_history_across_retries_3357() {
+    let extent = SpanExtent::Partial {
+        start: 0,
+        end_exclusive: 16,
+        total: Some(16),
+    };
+
+    // Unpinned / weak / list ETags refuse retry once a prefix was delivered.
+    for val in [
+        None,
+        Some(RemoteValidator {
+            etag: Some("W/\"v1\"".into()),
+            last_modified: None,
+        }),
+        Some(RemoteValidator {
+            etag: Some("\"v1\", \"v2\"".into()),
+            last_modified: None,
+        }),
+    ] {
+        let mut p = SpanProtocol::new(0, val.as_ref());
+        p.on_headers(extent);
+        assert!(p.begin_retry(), "unpublished retry should be allowed");
+        p.on_headers(extent);
+        p.on_chunk(4, URL).unwrap();
+        p.mark_prefix_delivered();
+        assert!(
+            !p.begin_retry(),
+            "post-publish retry without single strong ETag must be rejected"
+        );
+    }
+
+    // Single strong ETag allows retry while keeping PublishHistory::PrefixDelivered sticky.
+    let strong = strong_pin();
+    let mut p = SpanProtocol::new(0, Some(&strong));
+    p.on_headers(extent);
+    p.on_chunk(4, URL).unwrap();
+    p.mark_prefix_delivered();
+    assert!(p.begin_retry());
+    assert_eq!(
+        p.phase(),
+        SpanPhase::Retrying {
+            history: PublishHistory::PrefixDelivered
+        }
+    );
+    p.on_headers(extent);
+    assert_eq!(p.history(), PublishHistory::PrefixDelivered);
+}

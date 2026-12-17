@@ -334,5 +334,471 @@ pub fn matches_revalidation(pin: &RemoteValidator, echoes: ValidatorHeaders<'_>)
     false
 }
 
+/// Checked byte extent of a classified HTTP range response (`#3357`).
+///
+/// Separates:
+/// - `Partial`: `206` with an explicit `Content-Range: bytes start-last/total_or_star`.
+///   Even when `total` is `None` (`/*`), the server committed to delivering `end_exclusive - start`
+///   bytes, so a shorter clean EOF is a framing/truncation error rather than valid EOF.
+/// - `OpaqueProbe`: `206` whose `Content-Range` was omitted (e.g., CORS-hidden in browser `fetch()`).
+///   If `content_length` is present it sets an exact expected byte count; otherwise clean EOF
+///   up to `limit` bytes is treated as valid EOF.
+/// - `BoundedFull`: `200 OK` at offset 0 bounded by `limit` (`max_full_response_len`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpanExtent {
+    Partial {
+        start: u64,
+        end_exclusive: u64,
+        total: Option<u64>,
+    },
+    OpaqueProbe {
+        start: u64,
+        limit: u64,
+        content_length: Option<u64>,
+    },
+    BoundedFull {
+        limit: u64,
+        content_length: Option<u64>,
+    },
+}
+
+impl SpanExtent {
+    /// Exact expected body byte length when known from `Content-Range` or `Content-Length`.
+    #[inline]
+    pub const fn expected_body_len(&self) -> Option<u64> {
+        match *self {
+            Self::Partial {
+                start,
+                end_exclusive,
+                ..
+            } => Some(end_exclusive.saturating_sub(start)),
+            Self::OpaqueProbe { content_length, .. } | Self::BoundedFull { content_length, .. } => {
+                content_length
+            }
+        }
+    }
+
+    /// Maximum legal body byte length for this response.
+    #[inline]
+    pub const fn max_body_len(&self) -> u64 {
+        match *self {
+            Self::Partial {
+                start,
+                end_exclusive,
+                ..
+            } => end_exclusive.saturating_sub(start),
+            Self::OpaqueProbe {
+                limit,
+                content_length,
+                ..
+            } => match content_length {
+                Some(cl) => cl,
+                None => limit,
+            },
+            Self::BoundedFull {
+                limit,
+                content_length,
+            } => match content_length {
+                Some(cl) if cl < limit => cl,
+                _ => limit,
+            },
+        }
+    }
+
+    /// Known total object size from response headers, if any.
+    #[inline]
+    pub const fn total_size(&self) -> Option<u64> {
+        match *self {
+            Self::Partial { total, .. } => total,
+            Self::OpaqueProbe { .. } => None,
+            Self::BoundedFull { content_length, .. } => content_length,
+        }
+    }
+
+    /// Exclusive byte offset strictly before which a completed subrange may be published
+    /// while streaming. Slices touching or exceeding this offset must wait for verified EOF.
+    #[inline]
+    pub const fn strict_early_publish_end(&self) -> Option<u64> {
+        match *self {
+            Self::Partial { end_exclusive, .. } => Some(end_exclusive),
+            Self::OpaqueProbe {
+                start,
+                content_length: Some(cl),
+                ..
+            } => start.checked_add(cl),
+            Self::OpaqueProbe {
+                content_length: None,
+                ..
+            } => None,
+            Self::BoundedFull {
+                content_length: Some(cl),
+                ..
+            } => Some(cl),
+            Self::BoundedFull {
+                content_length: None,
+                ..
+            } => None,
+        }
+    }
+}
+
+/// Resolve a classified [`ReadDecision`] and [`ResponseHead`] into a checked [`SpanExtent`]
+/// for a coalesced range `[span_start, span_end)`.
+pub fn resolve_span_extent(
+    decision: ReadDecision,
+    head: &ResponseHead<'_>,
+    span_start: u64,
+    span_end: u64,
+    full_limit: u64,
+    url: &str,
+) -> Result<SpanExtent, IoError> {
+    match decision {
+        ReadDecision::Partial { total } => {
+            if let Some(cr) = head.content_range {
+                // `classify_read` already checked the unit, start, content type, and validator.
+                let last = cr
+                    .split_once('-')
+                    .and_then(|(_, rest)| rest.split_once('/'))
+                    .filter(|(_, size)| size.trim() == "*" || size.trim().parse::<u64>().is_ok())
+                    .and_then(|(last, _)| last.trim().parse::<u64>().ok())
+                    .filter(|&last| {
+                        last >= span_start && last < total.unwrap_or(span_end).min(span_end)
+                    })
+                    .ok_or_else(|| {
+                        IoError::Transport(format!("inconsistent 206 range for {url}"))
+                    })?;
+                let len = last - span_start + 1;
+                if head.content_length.is_some_and(|n| n != len) {
+                    return Err(IoError::Transport(format!(
+                        "inconsistent 206 range for {url}"
+                    )));
+                }
+                Ok(SpanExtent::Partial {
+                    start: span_start,
+                    end_exclusive: last + 1,
+                    total,
+                })
+            } else {
+                let limit = span_end.saturating_sub(span_start);
+                if head.content_length.is_some_and(|cl| cl > limit) {
+                    return Err(IoError::Transport(format!(
+                        "inconsistent 206 range for {url}"
+                    )));
+                }
+                Ok(SpanExtent::OpaqueProbe {
+                    start: span_start,
+                    limit,
+                    content_length: head.content_length,
+                })
+            }
+        }
+        ReadDecision::Full => {
+            if span_start != 0 {
+                return Err(IoError::RangeNotSupported {
+                    url: url.to_string(),
+                });
+            }
+            if head.content_length.is_some_and(|cl| cl > full_limit) {
+                return Err(IoError::RangeNotSupported {
+                    url: url.to_string(),
+                });
+            }
+            Ok(SpanExtent::BoundedFull {
+                limit: full_limit,
+                content_length: head.content_length,
+            })
+        }
+        ReadDecision::Unsatisfiable => Err(IoError::HttpStatus {
+            status: 416,
+            url: url.to_string(),
+        }),
+        ReadDecision::Retryable => Err(IoError::Transport(format!(
+            "unexpected retryable response for {url}"
+        ))),
+    }
+}
+
+/// Sticky publication history for a coalesced span flight (`#3357`).
+///
+/// Never resets across retries so an unpinned retry cannot mix object revisions after a
+/// prefix waiter has already received bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishHistory {
+    Unpublished,
+    PrefixDelivered,
+}
+
+/// Explicit lifecycle phase of a coalesced span flight (`#3357`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpanPhase {
+    Pending,
+    Receiving {
+        attempt: u32,
+        history: PublishHistory,
+    },
+    Retrying {
+        history: PublishHistory,
+    },
+    Closed,
+}
+
+/// Verified framing result produced by [`SpanProtocol::on_eof`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EofOutcome {
+    /// Verified exclusive byte offset reached by the response body.
+    pub verified_end: u64,
+    /// Object total size if known from `Content-Range` or a complete `200` body.
+    pub total_size: Option<u64>,
+    /// Whether short slices beyond `verified_end` are valid clean EOF (only true for
+    /// opaque CORS probes without `Content-Range`/`Content-Length` or complete `200` bodies).
+    pub allow_short_eof: bool,
+}
+
+/// Transport-independent range-coalescing protocol reducer shared by native and WASM (`#3357`).
+///
+/// Holds no Tokio primitives, JS values, or byte buffers; callers keep lock/waker/abort
+/// mechanics local while delegating framing, early-publish gating, retry eligibility, and
+/// EOF verification to this state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpanProtocol {
+    span_start: u64,
+    phase: SpanPhase,
+    extent: Option<SpanExtent>,
+    received: u64,
+    pinned_strong_etag: bool,
+}
+
+impl SpanProtocol {
+    /// Create a new protocol reducer in [`SpanPhase::Pending`].
+    #[inline]
+    pub fn new(span_start: u64, validator: Option<&RemoteValidator>) -> Self {
+        Self {
+            span_start,
+            phase: SpanPhase::Pending,
+            extent: None,
+            received: 0,
+            pinned_strong_etag: validator.and_then(RemoteValidator::strong_etag).is_some(),
+        }
+    }
+
+    #[inline]
+    pub const fn phase(&self) -> SpanPhase {
+        self.phase
+    }
+
+    #[inline]
+    pub const fn extent(&self) -> Option<SpanExtent> {
+        self.extent
+    }
+
+    #[inline]
+    pub const fn received(&self) -> u64 {
+        self.received
+    }
+
+    #[inline]
+    pub const fn history(&self) -> PublishHistory {
+        match self.phase {
+            SpanPhase::Pending | SpanPhase::Closed => PublishHistory::Unpublished,
+            SpanPhase::Receiving { history, .. } | SpanPhase::Retrying { history } => history,
+        }
+    }
+
+    #[inline]
+    pub const fn is_closed(&self) -> bool {
+        matches!(self.phase, SpanPhase::Closed)
+    }
+
+    /// Record validated response headers and enter [`SpanPhase::Receiving`].
+    pub fn on_headers(&mut self, extent: SpanExtent) {
+        let (attempt, history) = match self.phase {
+            SpanPhase::Pending => (1, PublishHistory::Unpublished),
+            SpanPhase::Retrying { history } => (2, history),
+            SpanPhase::Receiving { attempt, history } => (attempt, history),
+            SpanPhase::Closed => return,
+        };
+        self.phase = SpanPhase::Receiving { attempt, history };
+        self.extent = Some(extent);
+        self.received = 0;
+    }
+
+    /// Advance the received byte count and reject responses that exceed their checked extent.
+    pub fn on_chunk(&mut self, chunk_len: u64, url: &str) -> Result<(), IoError> {
+        let Some(extent) = self.extent else {
+            return Err(IoError::Transport(format!(
+                "received body chunk before headers for {url}"
+            )));
+        };
+        let next = self.received.saturating_add(chunk_len);
+        self.received = next;
+        match extent {
+            SpanExtent::Partial {
+                start,
+                end_exclusive,
+                ..
+            } => {
+                let expected = end_exclusive.saturating_sub(start);
+                if next > expected {
+                    return Err(IoError::Transport(format!(
+                        "206 body length mismatch for {url}: expected {expected} bytes, received {next}"
+                    )));
+                }
+            }
+            SpanExtent::OpaqueProbe {
+                limit,
+                content_length,
+                ..
+            } => {
+                let max_len = content_length.unwrap_or(limit);
+                if next > max_len {
+                    return Err(IoError::Transport(format!(
+                        "206 body length mismatch for {url}: expected at most {max_len} bytes, received {next}"
+                    )));
+                }
+            }
+            SpanExtent::BoundedFull {
+                limit,
+                content_length,
+            } => {
+                if next > limit {
+                    return Err(IoError::RangeNotSupported {
+                        url: url.to_string(),
+                    });
+                }
+                if let Some(cl) = content_length
+                    && next > cl
+                {
+                    return Err(IoError::Transport(format!(
+                        "200 body length mismatch for {url}: expected {cl} bytes, received {next}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if `[offset, offset + len)` has arrived AND lies strictly before the
+    /// response's terminal byte so it may be published before EOF verification completes.
+    #[inline]
+    pub fn can_publish_slice(&self, offset: u64, len: u64) -> bool {
+        let Some(extent) = self.extent else {
+            return false;
+        };
+        let Some(strict_end) = extent.strict_early_publish_end() else {
+            return false;
+        };
+        let Some(slice_end) = offset.checked_add(len) else {
+            return false;
+        };
+        let arrived_end = self.span_start.saturating_add(self.received);
+        offset >= self.span_start && slice_end <= arrived_end && slice_end < strict_end
+    }
+
+    /// Record that at least one waiter received a prefix slice from this flight.
+    #[inline]
+    pub fn mark_prefix_delivered(&mut self) {
+        if let SpanPhase::Receiving { history, .. } = &mut self.phase {
+            *history = PublishHistory::PrefixDelivered;
+        }
+    }
+
+    /// Attempt to reset the stream for a retry. Preserves sticky [`PublishHistory`] and
+    /// refuses retry after [`PublishHistory::PrefixDelivered`] unless pinned by a single
+    /// strong `ETag`.
+    pub fn begin_retry(&mut self) -> bool {
+        let history = match self.phase {
+            SpanPhase::Pending => PublishHistory::Unpublished,
+            SpanPhase::Receiving { history, .. } | SpanPhase::Retrying { history } => history,
+            SpanPhase::Closed => return false,
+        };
+        if history == PublishHistory::PrefixDelivered && !self.pinned_strong_etag {
+            return false;
+        }
+        self.phase = SpanPhase::Retrying { history };
+        self.extent = None;
+        self.received = 0;
+        true
+    }
+
+    /// Verify framing on clean stream EOF and transition to [`SpanPhase::Closed`].
+    pub fn on_eof(&mut self, url: &str) -> Result<EofOutcome, IoError> {
+        let extent = self.extent;
+        let received = self.received;
+        self.phase = SpanPhase::Closed;
+        let Some(extent) = extent else {
+            return Err(IoError::Transport(format!(
+                "stream ended before headers for {url}"
+            )));
+        };
+        match extent {
+            SpanExtent::Partial {
+                start,
+                end_exclusive,
+                total,
+            } => {
+                let expected = end_exclusive.saturating_sub(start);
+                if received != expected {
+                    return Err(IoError::Transport(format!(
+                        "206 body length mismatch for {url}: expected {expected} bytes, received {received}"
+                    )));
+                }
+                Ok(EofOutcome {
+                    verified_end: end_exclusive,
+                    total_size: total,
+                    allow_short_eof: false,
+                })
+            }
+            SpanExtent::OpaqueProbe {
+                start,
+                content_length,
+                ..
+            } => {
+                if let Some(cl) = content_length
+                    && received != cl
+                {
+                    return Err(IoError::Transport(format!(
+                        "206 body length mismatch for {url}: expected {cl} bytes, received {received}"
+                    )));
+                }
+                // Once `content_length` (if visible) matches `received` exactly, a shorter body
+                // than the requested range represents a valid CORS-hidden EOF-clipped response.
+                Ok(EofOutcome {
+                    verified_end: start.saturating_add(received),
+                    total_size: None,
+                    allow_short_eof: true,
+                })
+            }
+            SpanExtent::BoundedFull {
+                limit,
+                content_length,
+            } => {
+                if received > limit {
+                    return Err(IoError::RangeNotSupported {
+                        url: url.to_string(),
+                    });
+                }
+                if let Some(cl) = content_length
+                    && received != cl
+                {
+                    return Err(IoError::Transport(format!(
+                        "200 body length mismatch for {url}: expected {cl} bytes, received {received}"
+                    )));
+                }
+                Ok(EofOutcome {
+                    verified_end: received,
+                    total_size: Some(received),
+                    allow_short_eof: true,
+                })
+            }
+        }
+    }
+
+    /// Mark the flight closed (e.g., on cancellation or fatal error).
+    #[inline]
+    pub fn close(&mut self) {
+        self.phase = SpanPhase::Closed;
+    }
+}
+
 #[cfg(test)]
 mod tests;

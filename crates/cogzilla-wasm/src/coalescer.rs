@@ -90,8 +90,8 @@ pub(crate) mod wasm_impl {
     use super::*;
     use bytes::Bytes;
     use cogzilla_tiler::{
-        FetchByteStore, IoError, RangeResponse, RemoteValidator, TileByteReq,
-        WebResponseStreamReader, coalesce_ranges,
+        EofOutcome, FetchByteStore, IoError, RangeResponse, RemoteValidator, SpanProtocol,
+        TileByteReq, WebResponseStreamReader, coalesce_ranges, resolve_span_extent,
     };
     use rustc_hash::FxHashMap;
     use wasm_bindgen::JsCast;
@@ -152,6 +152,7 @@ pub(crate) mod wasm_impl {
         live_waiters: Cell<usize>,
         aborted: Cell<bool>,
         abort_controller: Option<JsValue>,
+        abort_waker: RefCell<Option<Waker>>,
     }
 
     impl SpanFlight {
@@ -160,7 +161,17 @@ pub(crate) mod wasm_impl {
                 live_waiters: Cell::new(live_waiters),
                 aborted: Cell::new(false),
                 abort_controller,
+                abort_waker: RefCell::new(None),
             })
+        }
+
+        fn add_waiter(&self) {
+            self.live_waiters
+                .set(self.live_waiters.get().saturating_add(1));
+        }
+
+        fn set_abort_waker(&self, waker: Waker) {
+            *self.abort_waker.borrow_mut() = Some(waker);
         }
 
         fn release_one(&self, cancelled: bool) {
@@ -170,12 +181,13 @@ pub(crate) mod wasm_impl {
             }
             let next = prev - 1;
             self.live_waiters.set(next);
-            if next == 0
-                && cancelled
-                && !self.aborted.replace(true)
-                && let Some(ref ac) = self.abort_controller
-            {
-                abort_controller(ac);
+            if next == 0 && cancelled && !self.aborted.replace(true) {
+                if let Some(ref ac) = self.abort_controller {
+                    abort_controller(ac);
+                }
+                if let Some(w) = self.abort_waker.borrow_mut().take() {
+                    w.wake();
+                }
             }
         }
 
@@ -286,17 +298,124 @@ pub(crate) mod wasm_impl {
         waiter: Rc<RefCell<WaiterState>>,
     }
 
-    #[derive(Default)]
     struct PendingBatch {
         items: Vec<QueuedRange>,
         queued_bytes: u64,
+        enqueued_seq: u64,
+        max_concurrency: Option<usize>,
+        flushed: bool,
     }
 
     impl PendingBatch {
-        fn push(&mut self, range: QueuedRange, cfg: &CoalescerConfig) -> bool {
+        fn new(enqueued_seq: u64) -> Self {
+            Self {
+                items: Vec::new(),
+                queued_bytes: 0,
+                enqueued_seq,
+                max_concurrency: None,
+                flushed: false,
+            }
+        }
+
+        fn push(
+            &mut self,
+            range: QueuedRange,
+            max_concurrency: Option<usize>,
+            cfg: &CoalescerConfig,
+        ) -> bool {
             self.queued_bytes = self.queued_bytes.saturating_add(u64::from(range.len));
+            self.max_concurrency = match (self.max_concurrency, max_concurrency) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             self.items.push(range);
             self.items.len() >= cfg.early_flush_items || self.queued_bytes >= cfg.early_flush_bytes
+        }
+    }
+
+    type ExtraWaiterList = Rc<RefCell<Option<Vec<(TileByteReq, Rc<RefCell<WaiterState>>)>>>>;
+
+    /// Active dispatched span entry allowing late subscribers whose required prefix bytes have
+    /// not yet been passed to attach without launching a duplicate GET (#3357).
+    struct ActiveSpanFlight {
+        id: u64,
+        key: BatchKey,
+        start: u64,
+        end: u64,
+        stream_pos: Rc<Cell<u64>>,
+        flight: Rc<SpanFlight>,
+        extra_waiters: ExtraWaiterList,
+    }
+
+    /// Single-threaded async concurrency gate bounding active merged wire spans (`#3357`).
+    pub(crate) struct SpanConcurrencyGate {
+        in_flight: Cell<usize>,
+        waiters: RefCell<std::collections::VecDeque<Waker>>,
+    }
+
+    pub(crate) struct SpanConcurrencyPermit {
+        gate: Rc<SpanConcurrencyGate>,
+    }
+
+    impl Drop for SpanConcurrencyPermit {
+        fn drop(&mut self) {
+            self.gate.release();
+        }
+    }
+
+    impl SpanConcurrencyGate {
+        fn new() -> Rc<Self> {
+            Rc::new(Self {
+                in_flight: Cell::new(0),
+                waiters: RefCell::new(std::collections::VecDeque::new()),
+            })
+        }
+
+        fn release(&self) {
+            self.in_flight.set(self.in_flight.get().saturating_sub(1));
+            let mut waiters = self.waiters.borrow_mut();
+            while let Some(w) = waiters.pop_front() {
+                w.wake();
+            }
+        }
+
+        async fn acquire(
+            self: &Rc<Self>,
+            limit: Option<usize>,
+            flight: Option<&Rc<SpanFlight>>,
+        ) -> Option<SpanConcurrencyPermit> {
+            struct AcquireFut {
+                gate: Rc<SpanConcurrencyGate>,
+                limit: Option<usize>,
+                flight: Option<Rc<SpanFlight>>,
+            }
+            impl Future for AcquireFut {
+                type Output = Option<SpanConcurrencyPermit>;
+                fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                    if self.flight.as_ref().is_some_and(|f| f.is_aborted()) {
+                        return Poll::Ready(None);
+                    }
+                    let cur = self.gate.in_flight.get();
+                    if self.limit.is_none_or(|lim| cur < lim.max(1)) {
+                        self.gate.in_flight.set(cur + 1);
+                        Poll::Ready(Some(SpanConcurrencyPermit {
+                            gate: Rc::clone(&self.gate),
+                        }))
+                    } else {
+                        if let Some(ref f) = self.flight {
+                            f.set_abort_waker(cx.waker().clone());
+                        }
+                        self.gate.waiters.borrow_mut().push_back(cx.waker().clone());
+                        Poll::Pending
+                    }
+                }
+            }
+            AcquireFut {
+                gate: Rc::clone(self),
+                limit,
+                flight: flight.cloned(),
+            }
+            .await
         }
     }
 
@@ -439,7 +558,34 @@ pub(crate) mod wasm_impl {
         rr: &RangeResponse,
         span_waiters: &[(TileByteReq, Rc<RefCell<WaiterState>>)],
         range_cache: &Rc<RefCell<CompressedRangeCache>>,
-        fetch_handle: &RangeFetchHandle,
+        fetch_handle: Option<&RangeFetchHandle>,
+        on_remote_bytes: &F,
+    ) where
+        F: Fn(u64),
+    {
+        finish_buffered_span_with_eof(
+            uri,
+            span_start,
+            span_len,
+            rr,
+            None,
+            span_waiters,
+            range_cache,
+            fetch_handle,
+            on_remote_bytes,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_buffered_span_with_eof<F>(
+        uri: &str,
+        span_start: u64,
+        span_len: u64,
+        rr: &RangeResponse,
+        eof: Option<EofOutcome>,
+        span_waiters: &[(TileByteReq, Rc<RefCell<WaiterState>>)],
+        range_cache: &Rc<RefCell<CompressedRangeCache>>,
+        fetch_handle: Option<&RangeFetchHandle>,
         on_remote_bytes: &F,
     ) where
         F: Fn(u64),
@@ -451,32 +597,39 @@ pub(crate) mod wasm_impl {
         if fetched > 0 {
             on_remote_bytes(fetched);
         }
-        if fetched > 0 && fetched >= expected_span_len {
-            range_cache
-                .borrow_mut()
-                .insert_for_fetch(uri, span_start, rr, fetch_handle);
-        } else {
-            // Even empty or short responses carry validator metadata and must fence older
-            // in-flight fetches and evict stale spans from superseded generations.
-            let fence = RangeResponse {
-                bytes: Bytes::new(),
+        if let Some(fh) = fetch_handle {
+            if fetched > 0 && fetched >= expected_span_len {
+                range_cache
+                    .borrow_mut()
+                    .insert_for_fetch(uri, span_start, rr, fh);
+            } else {
+                // Even empty or short responses carry validator metadata and must fence older
+                // in-flight fetches and evict stale spans from superseded generations.
+                let fence = RangeResponse {
+                    bytes: Bytes::new(),
+                    etag: rr.etag.clone(),
+                    last_modified: rr.last_modified.clone(),
+                    total_size: rr.total_size,
+                };
+                range_cache
+                    .borrow_mut()
+                    .insert_for_fetch(uri, span_start, &fence, fh);
+            }
+        }
+        let allow_short = eof.map_or(rr.total_size.is_none(), |e| e.allow_short_eof);
+        for (req, w) in span_waiters {
+            let res = if allow_short {
+                slice_coalesced_range(span_start, &rr.bytes, rr.total_size, req.offset, req.len)
+            } else {
+                let effective_total = rr.total_size.or_else(|| eof.map(|e| e.verified_end));
+                slice_coalesced_range(span_start, &rr.bytes, effective_total, req.offset, req.len)
+            }
+            .map(|bytes| RangeResponse {
+                bytes,
                 etag: rr.etag.clone(),
                 last_modified: rr.last_modified.clone(),
                 total_size: rr.total_size,
-            };
-            range_cache
-                .borrow_mut()
-                .insert_for_fetch(uri, span_start, &fence, fetch_handle);
-        }
-        for (req, w) in span_waiters {
-            let res =
-                slice_coalesced_range(span_start, &rr.bytes, rr.total_size, req.offset, req.len)
-                    .map(|bytes| RangeResponse {
-                        bytes,
-                        etag: rr.etag.clone(),
-                        last_modified: rr.last_modified.clone(),
-                        total_size: rr.total_size,
-                    });
+            });
             complete_waiter(w, res);
         }
     }
@@ -493,11 +646,13 @@ pub(crate) mod wasm_impl {
         span_start: u64,
         span_len: u64,
         validator: Option<&RemoteValidator>,
-        span_waiters: &[(TileByteReq, Rc<RefCell<WaiterState>>)],
+        span_waiters: &mut Vec<(TileByteReq, Rc<RefCell<WaiterState>>)>,
+        extra_waiters: &ExtraWaiterList,
+        stream_pos_cell: &Rc<Cell<u64>>,
         flight: &Rc<SpanFlight>,
         signal: Option<&JsValue>,
         range_cache: &Rc<RefCell<CompressedRangeCache>>,
-        fetch_handle: &RangeFetchHandle,
+        fetch_handle: Option<&RangeFetchHandle>,
         on_remote_bytes: &F,
     ) -> Result<bool, IoError>
     where
@@ -600,13 +755,11 @@ pub(crate) mod wasm_impl {
             pin: cogzilla_tiler::PinPolicy::VerifyEcho(validator),
             max_full_response_len: Some(cap as u64),
         };
-        let total_size = match cogzilla_tiler::classify_read(&spec, &hdrs.as_head()) {
-            Ok(cogzilla_tiler::ReadDecision::Partial { total }) => total,
-            Ok(cogzilla_tiler::ReadDecision::Full) => {
-                // Valid 200 OK (offset 0, bounded): fall back to FetchByteStore for bounded 200 buffering.
-                cancel_resp_body();
-                return Ok(false);
-            }
+        let decision = match cogzilla_tiler::classify_read(&spec, &hdrs.as_head()) {
+            Ok(
+                d @ (cogzilla_tiler::ReadDecision::Partial { .. }
+                | cogzilla_tiler::ReadDecision::Full),
+            ) => d,
             Ok(cogzilla_tiler::ReadDecision::Unsatisfiable) => {
                 // Invalidate known size immediately on first 416 response before fallback.
                 inner.invalidate_known_size(uri);
@@ -626,11 +779,33 @@ pub(crate) mod wasm_impl {
                 return Err(err);
             }
         };
+        let extent = match resolve_span_extent(
+            decision,
+            &hdrs.as_head(),
+            span_start,
+            span_start.saturating_add(span_len),
+            cap as u64,
+            &redacted_url,
+        ) {
+            Ok(ext) => ext,
+            Err(err) => {
+                cancel_resp_body();
+                return Err(err);
+            }
+        };
+        let mut protocol = SpanProtocol::new(span_start, validator);
+        protocol.on_headers(extent);
         let etag = hdrs.etag;
         let last_modified = hdrs.last_modified;
 
         let Some(reader) = WebResponseStreamReader::try_open(&resp_val) else {
-            // Reuse the already-fetched 206 `Response` via `arrayBuffer()` instead of issuing a
+            // Avoid blindly materializing an unbounded body (e.g., chunked 200 without
+            // Content-Length) via `arrayBuffer()` — fall back to FetchByteStore's bounded reader.
+            if extent.expected_body_len().is_none() {
+                cancel_resp_body();
+                return Ok(false);
+            }
+            // Reuse the already-fetched 206/200 `Response` via `arrayBuffer()` instead of issuing a
             // duplicate GET through `FetchByteStore`.
             if let Ok(ab_fn) = js_sys::Reflect::get(&resp_val, &JsValue::from_str("arrayBuffer"))
                 .and_then(|v| v.dyn_into::<js_sys::Function>())
@@ -640,21 +815,28 @@ pub(crate) mod wasm_impl {
                 let ab = JsFuture::from(promise).await.map_err(|e| {
                     IoError::Transport(format!("Response.arrayBuffer() failed: {e:?}"))
                 })?;
+                if let Some(extra) = extra_waiters.borrow_mut().take() {
+                    span_waiters.extend(extra);
+                }
                 if flight.is_aborted() {
                     return Ok(true);
                 }
                 let u8arr = js_sys::Uint8Array::new(&ab);
+                let raw_bytes = Bytes::from(u8arr.to_vec());
+                protocol.on_chunk(raw_bytes.len() as u64, &redacted_url)?;
+                let eof = protocol.on_eof(&redacted_url)?;
                 let rr = RangeResponse {
-                    bytes: Bytes::from(u8arr.to_vec()),
+                    bytes: raw_bytes,
                     etag,
                     last_modified,
-                    total_size,
+                    total_size: eof.total_size,
                 };
-                finish_buffered_span(
+                finish_buffered_span_with_eof(
                     uri,
                     span_start,
                     span_len,
                     &rr,
+                    Some(eof),
                     span_waiters,
                     range_cache,
                     fetch_handle,
@@ -672,48 +854,81 @@ pub(crate) mod wasm_impl {
             buf: Option<Vec<u8>>,
             written: usize,
             done: bool,
-            waiter: Rc<RefCell<WaiterState>>,
+            waiters: Vec<Rc<RefCell<WaiterState>>>,
         }
 
+        let total_size = extent.total_size();
+        let max_slot_alloc = usize::try_from(extent.max_body_len()).unwrap_or(usize::MAX);
+        let fixed_extent = extent.expected_body_len().is_some();
+        let mut slot_index: FxHashMap<(u64, usize), usize> = FxHashMap::default();
         let mut slots: Vec<StreamSlot> = Vec::with_capacity(span_waiters.len());
-        for (req, w) in span_waiters {
+        let add_waiter = |req: TileByteReq,
+                              w: &Rc<RefCell<WaiterState>>,
+                              slots: &mut Vec<StreamSlot>,
+                              slot_index: &mut FxHashMap<(u64, usize), usize>|
+         -> bool {
             if w.borrow().is_cancelled() {
-                continue;
+                return false;
             }
             let expected_len = total_size.map_or(u64::from(req.len), |t| {
                 u64::from(req.len).min(t.saturating_sub(req.offset))
             }) as usize;
-            if expected_len == 0 {
+            if expected_len == 0 && total_size.is_some() {
                 let empty = RangeResponse {
                     bytes: Bytes::new(),
                     etag: etag.clone(),
                     last_modified: last_modified.clone(),
                     total_size,
                 };
-                range_cache
-                    .borrow_mut()
-                    .insert_for_fetch(uri, req.offset, &empty, fetch_handle);
+                if let Some(fh) = fetch_handle {
+                    range_cache
+                        .borrow_mut()
+                        .insert_for_fetch(uri, req.offset, &empty, fh);
+                }
                 complete_waiter(w, Ok(empty));
-                continue;
+                return false;
             }
-            slots.push(StreamSlot {
-                start: req.offset,
-                end: req.offset.saturating_add(expected_len as u64),
-                len: expected_len,
-                buf: None,
-                written: 0,
-                done: false,
-                waiter: Rc::clone(w),
-            });
+            if let Some(&idx) = slot_index.get(&(req.offset, expected_len)) {
+                slots[idx].waiters.push(Rc::clone(w));
+                false
+            } else {
+                let idx = slots.len();
+                slot_index.insert((req.offset, expected_len), idx);
+                slots.push(StreamSlot {
+                    start: req.offset,
+                    end: req.offset.saturating_add(expected_len as u64),
+                    len: expected_len,
+                    buf: None,
+                    written: 0,
+                    done: false,
+                    waiters: vec![Rc::clone(w)],
+                });
+                true
+            }
+        };
+
+        if let Some(extra) = extra_waiters.borrow_mut().as_mut() {
+            span_waiters.extend(extra.drain(..));
         }
-        slots.sort_by_key(|s| s.start);
+        for (req, w) in span_waiters.iter() {
+            let _ = add_waiter(*req, w, &mut slots, &mut slot_index);
+        }
 
         let mut active = slots.len();
         let mut stream_pos = span_start;
         let mut clean_eof = false;
+        let mut chunk_err: Option<IoError> = None;
         let mut chunk_buf = Vec::new();
 
         loop {
+            if let Some(extra) = extra_waiters.borrow_mut().as_mut() {
+                for (req, w) in extra.drain(..) {
+                    span_waiters.push((req, Rc::clone(&w)));
+                    if add_waiter(req, &w, &mut slots, &mut slot_index) {
+                        active += 1;
+                    }
+                }
+            }
             if active == 0 || flight.is_aborted() {
                 reader.cancel_detached();
                 break;
@@ -726,28 +941,32 @@ pub(crate) mod wasm_impl {
             if chunk_len == 0 {
                 continue;
             }
+            if let Err(err) = protocol.on_chunk(chunk_len as u64, &redacted_url) {
+                reader.cancel_detached();
+                chunk_err = Some(err);
+                break;
+            }
             chunk_buf.resize(chunk_len, 0);
             u8arr.copy_to(&mut chunk_buf);
 
             let chunk_start = stream_pos;
             let chunk_end = stream_pos.saturating_add(chunk_len as u64);
             stream_pos = chunk_end;
+            stream_pos_cell.set(stream_pos);
             on_remote_bytes(chunk_len as u64);
 
             for slot in &mut slots {
                 if slot.done {
                     continue;
                 }
-                if slot.waiter.borrow().is_cancelled() {
+                slot.waiters.retain(|w| !w.borrow().is_cancelled());
+                if slot.waiters.is_empty() {
                     slot.done = true;
                     slot.buf = None;
                     active = active.saturating_sub(1);
                     continue;
                 }
-                if slot.start >= chunk_end {
-                    break;
-                }
-                if slot.end <= chunk_start {
+                if slot.start >= chunk_end || slot.end <= chunk_start {
                     continue;
                 }
                 let copy_start = slot.start.max(chunk_start);
@@ -756,17 +975,30 @@ pub(crate) mod wasm_impl {
                 if copy_len == 0 {
                     continue;
                 }
-                let buf = slot.buf.get_or_insert_with(|| vec![0u8; slot.len]);
                 let src_off = usize::try_from(copy_start - chunk_start).unwrap_or(0);
                 let dst_off = usize::try_from(copy_start - slot.start).unwrap_or(0);
-                if src_off + copy_len <= chunk_buf.len() && dst_off + copy_len <= buf.len() {
-                    buf[dst_off..dst_off + copy_len]
+                let needed_end = dst_off.saturating_add(copy_len);
+                let buf = slot.buf.get_or_insert_with(|| {
+                    if fixed_extent {
+                        vec![0u8; slot.len.min(max_slot_alloc)]
+                    } else {
+                        Vec::new()
+                    }
+                });
+                if buf.len() < needed_end && needed_end <= max_slot_alloc {
+                    buf.resize(needed_end, 0);
+                }
+                if src_off + copy_len <= chunk_buf.len() && needed_end <= buf.len() {
+                    buf[dst_off..needed_end]
                         .copy_from_slice(&chunk_buf[src_off..src_off + copy_len]);
                     slot.written += copy_len;
                 }
-                if slot.written >= slot.len {
+                if slot.written >= slot.len
+                    && protocol.can_publish_slice(slot.start, slot.len as u64)
+                {
                     slot.done = true;
                     active = active.saturating_sub(1);
+                    protocol.mark_prefix_delivered();
                     let completed_bytes = Bytes::from(slot.buf.take().unwrap_or_default());
                     let rr = RangeResponse {
                         bytes: completed_bytes,
@@ -774,53 +1006,111 @@ pub(crate) mod wasm_impl {
                         last_modified: last_modified.clone(),
                         total_size,
                     };
-                    range_cache
-                        .borrow_mut()
-                        .insert_for_fetch(uri, slot.start, &rr, fetch_handle);
-                    complete_waiter(&slot.waiter, Ok(rr));
+                    if let Some(fh) = fetch_handle {
+                        range_cache
+                            .borrow_mut()
+                            .insert_for_fetch(uri, slot.start, &rr, fh);
+                    }
+                    for w in &slot.waiters {
+                        complete_waiter(w, Ok(rr.clone()));
+                    }
                 }
             }
         }
 
+        // Stop accepting late attachments now that streaming has ended.
+        if let Some(extra) = extra_waiters.borrow_mut().take() {
+            for (req, w) in extra {
+                span_waiters.push((req, Rc::clone(&w)));
+                let _ = add_waiter(req, &w, &mut slots, &mut slot_index);
+            }
+        }
         drop(reader);
+        if flight.is_aborted() {
+            return Ok(true);
+        }
 
-        // Handle remaining incomplete (non-cancelled) slots with the same EOF contract as the
-        // buffered path: a clean EOF with unknown total length satisfies range probes, whereas a
-        // known-length truncation or aborted stream fails with Transport.
+        let eof_res = if let Some(err) = chunk_err {
+            protocol.close();
+            Err(err)
+        } else if clean_eof {
+            protocol.on_eof(&redacted_url)
+        } else {
+            protocol.close();
+            Err(IoError::Transport(format!(
+                "coalesced range stream ended unexpectedly for {redacted_url}"
+            )))
+        };
+
+        // Complete or fail remaining slots using the verified EOF framing outcome (#3357).
         for slot in slots {
-            if !slot.done && !slot.waiter.borrow().is_cancelled() {
-                if clean_eof && total_size.is_none() {
-                    let mut buf = slot.buf.unwrap_or_default();
-                    buf.truncate(slot.written);
-                    let fence = RangeResponse {
-                        bytes: Bytes::new(),
-                        etag: etag.clone(),
-                        last_modified: last_modified.clone(),
-                        total_size,
-                    };
-                    range_cache.borrow_mut().insert_for_fetch(
-                        uri,
-                        slot.start,
-                        &fence,
-                        fetch_handle,
-                    );
-                    complete_waiter(
-                        &slot.waiter,
-                        Ok(RangeResponse {
+            if slot.done {
+                continue;
+            }
+            let live_waiters: Vec<_> = slot
+                .waiters
+                .into_iter()
+                .filter(|w| !w.borrow().is_cancelled())
+                .collect();
+            if live_waiters.is_empty() {
+                continue;
+            }
+            match &eof_res {
+                Ok(eof) => {
+                    if slot.written >= slot.len {
+                        let rr = RangeResponse {
+                            bytes: Bytes::from(slot.buf.unwrap_or_default()),
+                            etag: etag.clone(),
+                            last_modified: last_modified.clone(),
+                            total_size: eof.total_size,
+                        };
+                        if let Some(fh) = fetch_handle {
+                            range_cache
+                                .borrow_mut()
+                                .insert_for_fetch(uri, slot.start, &rr, fh);
+                        }
+                        for w in &live_waiters {
+                            complete_waiter(w, Ok(rr.clone()));
+                        }
+                    } else if eof.allow_short_eof {
+                        let mut buf = slot.buf.unwrap_or_default();
+                        buf.truncate(slot.written);
+                        if let Some(fh) = fetch_handle {
+                            let fence = RangeResponse {
+                                bytes: Bytes::new(),
+                                etag: etag.clone(),
+                                last_modified: last_modified.clone(),
+                                total_size: eof.total_size,
+                            };
+                            range_cache
+                                .borrow_mut()
+                                .insert_for_fetch(uri, slot.start, &fence, fh);
+                        }
+                        let rr = RangeResponse {
                             bytes: Bytes::from(buf),
                             etag: etag.clone(),
                             last_modified: last_modified.clone(),
-                            total_size,
-                        }),
-                    );
-                } else {
-                    complete_waiter(
-                        &slot.waiter,
-                        Err(IoError::Transport(format!(
-                            "truncated coalesced range at offset {}: expected {}, received {}",
-                            slot.start, slot.len, slot.written
-                        ))),
-                    );
+                            total_size: eof.total_size,
+                        };
+                        for w in &live_waiters {
+                            complete_waiter(w, Ok(rr.clone()));
+                        }
+                    } else {
+                        for w in &live_waiters {
+                            complete_waiter(
+                                w,
+                                Err(IoError::Transport(format!(
+                                    "truncated coalesced range at offset {}: expected {}, received {}",
+                                    slot.start, slot.len, slot.written
+                                ))),
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    for w in &live_waiters {
+                        complete_waiter(w, Err(clone_io_error(err)));
+                    }
                 }
             }
         }
@@ -832,7 +1122,11 @@ pub(crate) mod wasm_impl {
     pub(crate) struct WasmRangeCoalescer {
         config: Rc<RefCell<CoalescerConfig>>,
         pending: Rc<RefCell<FxHashMap<BatchKey, Rc<RefCell<PendingBatch>>>>>,
+        active_flights: Rc<RefCell<Vec<ActiveSpanFlight>>>,
+        next_flight_id: Rc<Cell<u64>>,
+        invalidation_seq: Rc<Cell<u64>>,
         range_cache: Rc<RefCell<CompressedRangeCache>>,
+        concurrency_gate: Rc<SpanConcurrencyGate>,
     }
 
     impl Default for WasmRangeCoalescer {
@@ -840,7 +1134,11 @@ pub(crate) mod wasm_impl {
             Self {
                 config: Rc::new(RefCell::new(CoalescerConfig::default())),
                 pending: Rc::new(RefCell::new(FxHashMap::default())),
+                active_flights: Rc::new(RefCell::new(Vec::new())),
+                next_flight_id: Rc::new(Cell::new(1)),
+                invalidation_seq: Rc::new(Cell::new(0)),
                 range_cache: Rc::new(RefCell::new(CompressedRangeCache::default())),
+                concurrency_gate: SpanConcurrencyGate::new(),
             }
         }
     }
@@ -858,13 +1156,92 @@ pub(crate) mod wasm_impl {
             &self.range_cache
         }
 
-        pub(crate) async fn fetch_range<F>(
+        pub(crate) async fn acquire_concurrency(
+            &self,
+            limit: Option<usize>,
+        ) -> Option<SpanConcurrencyPermit> {
+            self.concurrency_gate.acquire(limit, None).await
+        }
+
+        fn bump_invalidation_seq(&self) {
+            self.invalidation_seq
+                .set(self.invalidation_seq.get().wrapping_add(1));
+        }
+
+        /// Detach any unflushed pending batches and active flights for `uri` so subsequent
+        /// enqueues cannot mix with pre-invalidation ranges or publish into a newer epoch (#3357).
+        pub(crate) fn invalidate_uri(&self, uri: &str) {
+            self.bump_invalidation_seq();
+            self.pending.borrow_mut().retain(|k, _| k.uri != uri);
+            self.active_flights
+                .borrow_mut()
+                .retain(|f| f.key.uri != uri);
+            self.range_cache.borrow_mut().invalidate_uri(uri);
+        }
+
+        #[cfg(feature = "zarr")]
+        pub(crate) fn detach_prefix(&self, match_fn: impl Fn(&str) -> bool) {
+            self.bump_invalidation_seq();
+            self.pending.borrow_mut().retain(|k, _| !match_fn(&k.uri));
+            self.active_flights
+                .borrow_mut()
+                .retain(|f| !match_fn(&f.key.uri));
+        }
+
+        pub(crate) fn clear(&self) {
+            self.bump_invalidation_seq();
+            self.pending.borrow_mut().clear();
+            self.active_flights.borrow_mut().clear();
+            self.range_cache.borrow_mut().clear();
+        }
+
+        fn try_attach_active(
+            &self,
+            key: &BatchKey,
+            offset: u64,
+            len: u32,
+            waiter: &Rc<RefCell<WaiterState>>,
+        ) -> bool {
+            let Some(req_end) = offset.checked_add(u64::from(len)) else {
+                return false;
+            };
+            let active = self.active_flights.borrow();
+            for entry in active.iter() {
+                if entry.key != *key
+                    || entry.flight.is_aborted()
+                    || offset < entry.start
+                    || req_end > entry.end
+                    || entry.stream_pos.get() > offset
+                {
+                    continue;
+                }
+                let mut extra_opt = entry.extra_waiters.borrow_mut();
+                if let Some(extra) = extra_opt.as_mut() {
+                    entry.flight.add_waiter();
+                    waiter.borrow_mut().attach_flight(Rc::clone(&entry.flight));
+                    extra.push((
+                        TileByteReq {
+                            slot: 0,
+                            offset,
+                            len,
+                        },
+                        Rc::clone(waiter),
+                    ));
+                    return true;
+                }
+            }
+            false
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) async fn fetch_range_with_concurrency<F>(
             &self,
             inner: FetchByteStore,
             uri: String,
             offset: u64,
             len: u64,
             validator: Option<RemoteValidator>,
+            max_concurrency: Option<usize>,
             on_remote_bytes: F,
         ) -> Result<RangeResponse, IoError>
         where
@@ -896,6 +1273,7 @@ pub(crate) mod wasm_impl {
                         }
                     }
                 }
+                let _permit = self.concurrency_gate.acquire(max_concurrency, None).await;
                 let (ac, sig) = match create_abort_controller() {
                     Some((a, s)) => (Some(a), Some(s)),
                     None => (None, None),
@@ -921,9 +1299,15 @@ pub(crate) mod wasm_impl {
             let key = BatchKey::new(&uri, validator.as_ref());
             let waiter = Rc::new(RefCell::new(WaiterState::new()));
 
+            if self.try_attach_active(&key, offset, len_u32, &waiter) {
+                return WaiterFuture { state: waiter }.await;
+            }
+
             let (batch_rc, is_new, should_early_flush) = {
                 let mut map = self.pending.borrow_mut();
-                let batch = map.entry(key.clone()).or_default();
+                let batch = map.entry(key.clone()).or_insert_with(|| {
+                    Rc::new(RefCell::new(PendingBatch::new(self.invalidation_seq.get())))
+                });
                 let mut pending = batch.borrow_mut();
                 let is_new = pending.items.is_empty();
                 let range = QueuedRange {
@@ -931,7 +1315,7 @@ pub(crate) mod wasm_impl {
                     len: len_u32,
                     waiter: Rc::clone(&waiter),
                 };
-                let early = pending.push(range, &cfg);
+                let early = pending.push(range, max_concurrency, &cfg);
                 (Rc::clone(batch), is_new, early)
             };
 
@@ -959,13 +1343,21 @@ pub(crate) mod wasm_impl {
         ) where
             F: Fn(u64) + Clone + 'static,
         {
-            let items = {
+            let (items, enqueued_seq, batch_max_concurrency) = {
                 let mut map = self.pending.borrow_mut();
-                if !map.get(&key).is_some_and(|cur| Rc::ptr_eq(cur, &batch_rc)) {
+                if map.get(&key).is_some_and(|cur| Rc::ptr_eq(cur, &batch_rc)) {
+                    map.remove(&key);
+                }
+                let mut batch = batch_rc.borrow_mut();
+                if batch.flushed {
                     return;
                 }
-                map.remove(&key);
-                std::mem::take(&mut batch_rc.borrow_mut().items)
+                batch.flushed = true;
+                (
+                    std::mem::take(&mut batch.items),
+                    batch.enqueued_seq,
+                    batch.max_concurrency,
+                )
             };
             // Pre-dispatch pruning (#1393 / #1385): drop any caller that canceled before flush!
             let items: Vec<QueuedRange> = items
@@ -976,6 +1368,7 @@ pub(crate) mod wasm_impl {
                 return;
             }
 
+            let batch_still_current = enqueued_seq == self.invalidation_seq.get();
             let reqs: Vec<TileByteReq> = items
                 .iter()
                 .enumerate()
@@ -991,7 +1384,7 @@ pub(crate) mod wasm_impl {
             let validator = key.validator();
 
             for span in spans {
-                let span_waiters: Vec<(TileByteReq, Rc<RefCell<WaiterState>>)> = span
+                let mut span_waiters: Vec<(TileByteReq, Rc<RefCell<WaiterState>>)> = span
                     .items
                     .into_iter()
                     .map(|req| {
@@ -1004,6 +1397,13 @@ pub(crate) mod wasm_impl {
                 let val_c = validator.clone();
                 let on_bytes_c = on_remote_bytes.clone();
                 let range_cache_c = Rc::clone(&self.range_cache);
+                let gate_c = Rc::clone(&self.concurrency_gate);
+                let active_flights_c = Rc::clone(&self.active_flights);
+                // Mint a distinct monotonic fetch handle per independent wire GET (so an earlier
+                // span can never roll back a newer span's ETag in `range_cache`), and omit cache
+                // publication altogether if this batch was detached by an invalidation (#3357).
+                let fetch_handle_c =
+                    batch_still_current.then(|| range_cache_c.borrow_mut().begin_fetch(&uri_c));
                 let span_start = span.start;
                 let span_len = span.end.saturating_sub(span.start);
                 let use_streaming = cfg.streaming;
@@ -1016,9 +1416,44 @@ pub(crate) mod wasm_impl {
                 for (_, w) in &span_waiters {
                     w.borrow_mut().attach_flight(Rc::clone(&flight));
                 }
-                let fetch_handle = range_cache_c.borrow_mut().begin_fetch(&uri_c);
+                let extra_waiters: ExtraWaiterList = Rc::new(RefCell::new(Some(Vec::new())));
+                let stream_pos_cell = Rc::new(Cell::new(span_start));
+                let flight_id = self.next_flight_id.get();
+                self.next_flight_id.set(flight_id.wrapping_add(1));
+                if batch_still_current {
+                    self.active_flights.borrow_mut().push(ActiveSpanFlight {
+                        id: flight_id,
+                        key: key.clone(),
+                        start: span_start,
+                        end: span.end,
+                        stream_pos: Rc::clone(&stream_pos_cell),
+                        flight: Rc::clone(&flight),
+                        extra_waiters: Rc::clone(&extra_waiters),
+                    });
+                }
+
+                struct ActiveFlightCleanup {
+                    flights: Rc<RefCell<Vec<ActiveSpanFlight>>>,
+                    id: u64,
+                }
+                impl Drop for ActiveFlightCleanup {
+                    fn drop(&mut self) {
+                        self.flights.borrow_mut().retain(|f| f.id != self.id);
+                    }
+                }
 
                 spawn_local(async move {
+                    let _cleanup = ActiveFlightCleanup {
+                        flights: active_flights_c,
+                        id: flight_id,
+                    };
+                    let Some(_permit) = gate_c.acquire(batch_max_concurrency, Some(&flight)).await
+                    else {
+                        return;
+                    };
+                    if flight.is_aborted() {
+                        return;
+                    }
                     if use_streaming {
                         match try_stream_merged_span(
                             &inner_c,
@@ -1026,11 +1461,13 @@ pub(crate) mod wasm_impl {
                             span_start,
                             span_len,
                             val_c.as_ref(),
-                            &span_waiters,
+                            &mut span_waiters,
+                            &extra_waiters,
+                            &stream_pos_cell,
                             &flight,
                             sig.as_ref(),
                             &range_cache_c,
-                            &fetch_handle,
+                            fetch_handle_c.as_ref(),
                             &on_bytes_c,
                         )
                         .await
@@ -1038,6 +1475,9 @@ pub(crate) mod wasm_impl {
                             Ok(true) => return,
                             Ok(false) => {} // fall through to standard FetchByteStore
                             Err(err) => {
+                                if let Some(extra) = extra_waiters.borrow_mut().take() {
+                                    span_waiters.extend(extra);
+                                }
                                 let last_idx = span_waiters.len().saturating_sub(1);
                                 let mut err_opt = Some(err);
                                 for (idx, (_req, w)) in span_waiters.into_iter().enumerate() {
@@ -1069,6 +1509,9 @@ pub(crate) mod wasm_impl {
                             sig.as_ref(),
                         )
                         .await;
+                    if let Some(extra) = extra_waiters.borrow_mut().take() {
+                        span_waiters.extend(extra);
+                    }
                     if flight.is_aborted() {
                         return;
                     }
@@ -1081,7 +1524,7 @@ pub(crate) mod wasm_impl {
                                 &rr,
                                 &span_waiters,
                                 &range_cache_c,
-                                &fetch_handle,
+                                fetch_handle_c.as_ref(),
                                 &on_bytes_c,
                             );
                         }
