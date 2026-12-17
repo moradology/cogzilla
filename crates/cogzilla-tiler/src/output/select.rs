@@ -26,6 +26,7 @@ pub use compat::{
 
 #[cfg(feature = "zarr")]
 pub(crate) use compat::{ScientificJxlSource, resolve_scientific_jxl_kind};
+pub(crate) use compat::{png16_from_raw_f32, try_encode_scientific_jxl_from_staged};
 
 /// Single source of truth for the `absent` fill value passed to typed `.npy` encoders:
 /// - When `return_mask == true`, the explicit mask plane carries validity so absent float pixels
@@ -822,19 +823,22 @@ mod compat {
         return_mask: bool,
         tiff_options: GeoTiffWriteOptions,
     ) -> Result<Bytes, TilerError> {
-        try_wrap_geotiff_fmt_with_nodata(
+        crate::output::finalize::finalize_legacy_output(
             data,
             ct,
             fmt,
             None,
+            false,
             w,
             h,
             bbox,
             epsg,
+            85,
             return_mask,
             None,
             tiff_options,
         )
+        .map(|(bytes, _)| bytes)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1023,7 +1027,7 @@ mod compat {
     }
 
     #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
-    fn try_encode_scientific_jxl_from_staged(
+    pub(crate) fn try_encode_scientific_jxl_from_staged(
         data: &[u8],
         stage_fmt: OutputFormat,
         kind: ScientificJxlKind,
@@ -1206,7 +1210,7 @@ mod compat {
     }
 
     #[cfg(not(all(feature = "jxl-encode", not(target_arch = "wasm32"))))]
-    fn try_encode_scientific_jxl_from_staged(
+    pub(crate) fn try_encode_scientific_jxl_from_staged(
         _: &[u8],
         _: OutputFormat,
         _: ScientificJxlKind,
@@ -1220,7 +1224,12 @@ mod compat {
         ))
     }
 
-    fn png16_from_raw_f32(data: &[u8], w: u32, h: u32, return_mask: bool) -> Option<Bytes> {
+    pub(crate) fn png16_from_raw_f32(
+        data: &[u8],
+        w: u32,
+        h: u32,
+        return_mask: bool,
+    ) -> Option<Bytes> {
         let n_px = (w as usize).checked_mul(h as usize).filter(|&n| n > 0)?;
         let row_bytes = n_px.checked_mul(4)?;
         let n_bands = data.len() / row_bytes;

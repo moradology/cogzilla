@@ -299,3 +299,191 @@ fn finalize_image_output_with_nodata_writes_gdal_nodata_for_typed_npy_dtypes() {
         assert_eq!(idx.nodata_f64, exp_f64, "dtype {descr}");
     }
 }
+
+#[test]
+fn finalize_staged_never_sniffs_png_npy_or_tiff_magic_in_raw_f32_3387() {
+    // 3x3 RawF32 (36 bytes) whose first 8 bytes equal the PNG signature and bytes 12..16 equal
+    // `IHDR` — would fool the legacy superficial PNG check, but typed `StagedInput::RawF32`
+    // must ALWAYS encode a valid 16-bit PNG rather than passing raw bytes through.
+    let mut raw = vec![0u8; 9 * 4];
+    raw[0..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+    raw[12..16].copy_from_slice(b"IHDR");
+    raw[16..20].copy_from_slice(&1000.0_f32.to_le_bytes());
+
+    let (png, ct) = finalize_staged(
+        StagedInput::RawF32 {
+            bytes: Bytes::from(raw.clone()),
+            width: 3,
+            height: 3,
+        },
+        FinalDestination::Png16 { return_mask: false },
+    )
+    .expect("RawF32 with PNG+IHDR prefix must encode as 16-bit PNG");
+    assert_eq!(ct, "image/png");
+    assert_ne!(png.as_ref(), raw.as_slice(), "must not pass raw bytes through");
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // RawF32 starting with NPY magic or Classic TIFF magic must still encode as GeoTIFF/PNG16.
+    for prefix in [b"\x93NUMPY".as_slice(), b"II*\0\x08\0".as_slice()] {
+        let mut buf = vec![0u8; 4 * 4];
+        buf[..prefix.len()].copy_from_slice(prefix);
+        let (png_out, _) = finalize_staged(
+            StagedInput::RawF32 {
+                bytes: Bytes::from(buf.clone()),
+                width: 2,
+                height: 2,
+            },
+            FinalDestination::Png16 { return_mask: false },
+        )
+        .expect("RawF32 with magic prefix -> PNG16");
+        assert!(png_out.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        #[cfg(feature = "writer")]
+        {
+            let (tif_out, tif_ct) = finalize_staged(
+                StagedInput::RawF32 {
+                    bytes: Bytes::from(buf),
+                    width: 2,
+                    height: 2,
+                },
+                FinalDestination::GeoTiff {
+                    grid: FinalGrid {
+                        width: 2,
+                        height: 2,
+                        bbox: [0.0, 0.0, 1.0, 1.0],
+                        epsg: 4326,
+                        return_mask: false,
+                        tiff_options: GeoTiffWriteOptions::default(),
+                    },
+                    nodata: None,
+                },
+            )
+            .expect("RawF32 with magic prefix -> GeoTIFF");
+            assert_eq!(tif_ct, GEOTIFF_CONTENT_TYPE);
+            let parsed = cogzilla_tiff::parse_cog(&tif_out).expect("valid geotiff");
+            assert_eq!(parsed.full_res().sample_type, SampleType::Float32);
+        }
+    }
+}
+
+#[test]
+fn finalize_staged_rejects_malformed_npy_and_zero_dimensions_3387() {
+    // Malformed NPY -> typed error (never blank PNG or empty TIFF).
+    assert!(
+        finalize_staged(
+            StagedInput::Npy {
+                bytes: Bytes::from_static(b"\x93NUMPY\x01\x00truncated"),
+                width: 2,
+                height: 2,
+            },
+            FinalDestination::Png16 { return_mask: false },
+        )
+        .is_err()
+    );
+    #[cfg(feature = "writer")]
+    {
+        let grid = FinalGrid {
+            width: 2,
+            height: 2,
+            bbox: [0.0, 0.0, 1.0, 1.0],
+            epsg: 4326,
+            return_mask: false,
+            tiff_options: GeoTiffWriteOptions::default(),
+        };
+        assert!(
+            finalize_staged(
+                StagedInput::Npy {
+                    bytes: Bytes::from_static(b"not-npy"),
+                    width: 2,
+                    height: 2,
+                },
+                FinalDestination::GeoTiff { grid, nodata: None },
+            )
+            .is_err()
+        );
+        assert!(
+            finalize_staged(
+                StagedInput::RawF32 {
+                    bytes: Bytes::from_static(&[0u8; 16]),
+                    width: 0,
+                    height: 2,
+                },
+                FinalDestination::GeoTiff {
+                    grid: FinalGrid { width: 0, ..grid },
+                    nodata: None,
+                },
+            )
+            .is_err()
+        );
+    }
+}
+
+#[cfg(feature = "writer")]
+#[test]
+fn finalize_staged_geotiff_deflate_tiled_overviews_and_exact_u64_3387() {
+    use cogzilla_tiff::Compression;
+
+    // 1. Deflate tiled (16x16) + overview level from RawF32.
+    let raw: Vec<u8> = (0..(32 * 32))
+        .flat_map(|i| (i as f32).to_le_bytes())
+        .collect();
+    let opts = GeoTiffWriteOptions {
+        compression: Compression::Deflate,
+        tile_size: Some(16),
+        overviews: true,
+        ..Default::default()
+    };
+    let (tif, ct) = finalize_staged(
+        StagedInput::RawF32 {
+            bytes: Bytes::from(raw),
+            width: 32,
+            height: 32,
+        },
+        FinalDestination::GeoTiff {
+            grid: FinalGrid {
+                width: 32,
+                height: 32,
+                bbox: [0.0, 0.0, 32.0, 32.0],
+                epsg: 3857,
+                return_mask: false,
+                tiff_options: opts,
+            },
+            nodata: None,
+        },
+    )
+    .expect("deflate tiled geotiff");
+    assert_eq!(ct, GEOTIFF_CONTENT_TYPE);
+    let idx = cogzilla_tiff::parse_cog(&tif).expect("parse geotiff");
+    assert_eq!(idx.ifds.len(), 2);
+    assert_eq!(idx.full_res().compression, Compression::Deflate);
+    assert_eq!((idx.full_res().tile_width, idx.full_res().tile_height), (16, 16));
+
+    // 2. Exact u64 NPY -> GeoTIFF preserves 64-bit integer nodata tag & sample type.
+    let exact_u64: u64 = 9_007_199_254_740_995;
+    let mut npy = cogzilla_kernel::encode_npy_header("<u8", &[1, 2, 2]);
+    for v in [exact_u64, exact_u64, exact_u64, 0u64] {
+        npy.extend_from_slice(&v.to_le_bytes());
+    }
+    let (u64_tif, _) = finalize_staged(
+        StagedInput::Npy {
+            bytes: Bytes::from(npy),
+            width: 2,
+            height: 2,
+        },
+        FinalDestination::GeoTiff {
+            grid: FinalGrid {
+                width: 2,
+                height: 2,
+                bbox: [0.0, 0.0, 1.0, 1.0],
+                epsg: 4326,
+                return_mask: false,
+                tiff_options: GeoTiffWriteOptions::default(),
+            },
+            nodata: Some("0"),
+        },
+    )
+    .expect("u64 geotiff");
+    let u64_idx = cogzilla_tiff::parse_cog(&u64_tif).expect("parse u64 geotiff");
+    assert_eq!(u64_idx.full_res().sample_type, SampleType::Uint64);
+    assert_eq!(u64_idx.nodata_u64, Some(0));
+}
