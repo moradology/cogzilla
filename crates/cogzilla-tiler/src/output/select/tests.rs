@@ -983,3 +983,60 @@ fn bitonal_jxl_classification_parity_contract() {
         );
     }
 }
+
+#[test]
+fn raw_f32_0x474e5089_does_not_masquerade_as_png_3352() {
+    use bytes::Bytes;
+    use cogzilla_kernel::OutputFormat;
+    use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
+
+    // 52816.53515625 has little-endian bytes `89 50 4e 47` (`\x89PNG`), which previously
+    // fooled the 4-byte PNG passthrough check into returning 4 raw float bytes as a PNG.
+    let raw = Bytes::copy_from_slice(&f32::from_bits(0x474e_5089).to_le_bytes());
+    assert_eq!(&raw[..4], b"\x89PNG");
+    let png = super::try_wrap_geotiff_fmt_with_nodata(
+        raw,
+        "image/png",
+        OutputFormat::Npy,
+        None,
+        1,
+        1,
+        [0.0, 0.0, 1.0, 1.0],
+        4326,
+        false,
+        None,
+        GeoTiffWriteOptions::default(),
+    )
+    .expect("must encode 1x1 raw f32 as valid 16-bit PNG");
+    assert!(
+        png.starts_with(b"\x89PNG\r\n\x1a\n") && png.len() > 8,
+        "expected full PNG output, got {} bytes",
+        png.len()
+    );
+
+    // Even a 2x1 raw f32 buffer whose 8 bytes reproduce the full PNG signature must not
+    // masquerade as a pre-encoded PNG (#3352).
+    let mut raw2 = Vec::with_capacity(8);
+    raw2.extend_from_slice(&f32::from_bits(0x474e_5089).to_le_bytes());
+    raw2.extend_from_slice(&f32::from_bits(0x0a1a_0a0d).to_le_bytes());
+    assert_eq!(&raw2[..8], b"\x89PNG\r\n\x1a\n");
+    let png2 = super::try_wrap_geotiff_fmt_with_nodata(
+        Bytes::from(raw2),
+        "image/png",
+        OutputFormat::Npy,
+        None,
+        2,
+        1,
+        [0.0, 0.0, 1.0, 1.0],
+        4326,
+        false,
+        None,
+        GeoTiffWriteOptions::default(),
+    )
+    .expect("must encode 2x1 raw f32 as valid 16-bit PNG");
+    assert!(
+        png2.len() >= 33 && png2.starts_with(b"\x89PNG\r\n\x1a\n") && &png2[12..16] == b"IHDR",
+        "expected full PNG with IHDR, got {} bytes",
+        png2.len()
+    );
+}

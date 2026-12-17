@@ -484,5 +484,7 @@ pub use cogzilla_io::{DynByteStore, ErasedByteStore};
 pub use cogzilla_proj::transform_extent_direct;
 pub use cogzilla_raster::{ScalarValue, parse_nodata_value};
 pub use cogzilla_rt::WorkError;
+#[cfg(feature = "zonal")]
+pub use reader::render_via_read_with_poly_mask;
 
 pub mod vector_field;
