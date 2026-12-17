@@ -587,7 +587,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     | RenderStyle::Rgb { .. }
                     | RenderStyle::MultiBand { .. }
             );
-        let common_nodata = crate::mosaic::render_ops::CommonNodata::default();
+        let common_nodata = crate::mosaic::engine::CommonNodata::default();
         let scene_style = plan.style.for_mosaic_scene();
 
         loop {
