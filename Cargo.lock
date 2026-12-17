@@ -724,13 +724,13 @@ dependencies = [
 
 [[package]]
 name = "cog-header"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "820e1dd846bd4113fea4db494d238e54c835cab922da2c09e202ea1c4c98be44"
+checksum = "19ff4f32e9a269669c531062d6f25f82f98027176d04bfa462cccb7224a063c5"
 dependencies = [
  "libm",
- "pure-proj-core 0.1.1",
- "pure-proj-sensor 0.1.1",
+ "pure-proj-core",
+ "pure-proj-sensor",
  "thiserror",
 ]
 
@@ -1027,8 +1027,8 @@ dependencies = [
 name = "cogzilla-raster"
 version = "0.17.0"
 dependencies = [
- "pure-proj-core 0.2.0",
- "pure-proj-sensor 0.2.0",
+ "pure-proj-core",
+ "pure-proj-sensor",
  "serde_json",
 ]
 
@@ -1554,11 +1554,11 @@ dependencies = [
 
 [[package]]
 name = "exactcover"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "afe0c6b5afd76bb2133e685e103669e42a9094c0494fbdfc21c3ecff11d0de02"
+checksum = "06b34b7f06ac24dac63988d95caf038577ee4515fda780ac36212c12ea229b03"
 dependencies = [
- "pure-proj-core 0.2.0",
+ "pure-proj-core",
  "serde_json",
  "thiserror",
 ]
@@ -3479,19 +3479,10 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "21dd1b43cd2df51e310113137bb01df9334e57c9524866de59abe5bf382fde2f"
 dependencies = [
- "pure-proj-core 0.2.0",
- "pure-proj-sensor 0.2.0",
+ "pure-proj-core",
+ "pure-proj-sensor",
  "serde_json",
  "thiserror",
-]
-
-[[package]]
-name = "pure-proj-core"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f1bbe11607936bd596511228ae80d93ff47e61821ca973e966f003c05aaccdb"
-dependencies = [
- "libm",
 ]
 
 [[package]]
@@ -3505,22 +3496,12 @@ dependencies = [
 
 [[package]]
 name = "pure-proj-sensor"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "765702499b6ca483a0790174c8efa8cb8274c296de808e987480179c59e67e23"
-dependencies = [
- "libm",
- "pure-proj-core 0.1.1",
-]
-
-[[package]]
-name = "pure-proj-sensor"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5ec0b7302c0d50db1937f799839ab1f7569083d8a4af25934ae059fd1ec819b6"
 dependencies = [
  "libm",
- "pure-proj-core 0.2.0",
+ "pure-proj-core",
 ]
 
 [[package]]
