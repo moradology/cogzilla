@@ -645,7 +645,7 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
             (canvas, meta.descriptions, meta.program, meta.whole)
         }
         StatsAccum::Folding { mut meta, step, .. } => {
-            let canvas = if let Some(selected) = step.into_closed().into_parts().0.finish() {
+            let canvas = if let Some((selected, _, _)) = step.into_closed().finish_cpu() {
                 let bools = meta
                     .program
                     .as_ref()

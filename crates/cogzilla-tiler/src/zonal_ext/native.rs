@@ -716,11 +716,10 @@ pub(crate) async fn compute_native_exact_mosaic_fold_stats_with_style<S: CogBloc
     }
 
     drop(scene_buf);
-    let (out_nb, combined): (usize, Vec<f32>) =
-        match fold_step.into_closed().into_parts().0.finish() {
-            Some(Selected { bands, values }) => (bands, values),
-            None => return Ok(Some((empty_result(), used_assets))),
-        };
+    let (out_nb, combined): (usize, Vec<f32>) = match fold_step.into_closed().finish_cpu() {
+        Some((Selected { bands, values }, _, _)) => (bands, values),
+        None => return Ok(Some((empty_result(), used_assets))),
+    };
     let post_fold_bytes = cogzilla_rt::checked_working_bytes(&[out_nb, win.n_px, 4])
         .and_then(|b| {
             b.checked_add(exact_zonal_eval_bytes(

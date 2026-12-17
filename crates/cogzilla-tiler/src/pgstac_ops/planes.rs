@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_kernel::pixel_selection::{Fold, Sample, Selected, Selection};
+use cogzilla_kernel::pixel_selection::{Sample, Selected, Selection};
 use cogzilla_kernel::point_expr::NumexprProgram as Program;
 use cogzilla_kernel::{ColorFormula, ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, tile_bounds_3857};
@@ -18,7 +18,7 @@ use crate::cog::{TileRequest, TilerContext};
 use crate::error::TilerError;
 use crate::mosaic::fold::{FoldStep, OpenFold, initial_mosaic_ahead, ramp_mosaic_ahead};
 use crate::mosaic::loader::{OrderedLoads, headers::MosaicHeaders};
-use crate::mosaic::{FoldGpuExt as _, MOSAIC_SCENES_AHEAD, wanted_bands};
+use crate::mosaic::{MOSAIC_SCENES_AHEAD, wanted_bands};
 
 use super::encoding::{
     MosaicColormap, encode_picture, npy_array, paint_bands, png_of_16_bits, rescale_byte,
@@ -618,7 +618,9 @@ impl PlanesTile {
         mut memory: FoldMemory<'_>,
         items: I,
         max_read_ahead: usize,
-        finish: impl FnOnce(Fold<T>) -> Option<Selected<T>>,
+        finish: impl FnOnce(
+            crate::mosaic::fold::ClosedFold<T>,
+        ) -> Option<(Selected<T>, SampleType, SampleType)>,
     ) -> Result<Option<(Selected<T>, SampleType, SampleType)>, TilerError>
     where
         T: Sample,
@@ -722,10 +724,7 @@ impl PlanesTile {
                 }
             }
         }
-        let mut result = fold_step.map(FoldStep::into_closed).and_then(|c| {
-            let (fold, sample_type, widest) = c.into_parts();
-            finish(fold).map(|selected| (selected, sample_type, widest))
-        });
+        let mut result = fold_step.map(FoldStep::into_closed).and_then(finish);
         // Count turns missing observations into valid zeros, including outside the cutline.
         if self.selection == Selection::Count
             && let Some((selected, _, _)) = &mut result
@@ -776,9 +775,10 @@ impl PlanesTile {
             FoldMemory::for_context(tiler.working_mem_configured, &mut fold_lease),
             (0..scenes.len()).map(|i| self.item_typed::<f32, S>(tiler, &scenes[i], headers)),
             max_read_ahead,
-            |fold| {
-                fold.try_gpu_composite(tiler, w, h)
-                    .or_else(|| fold.finish())
+            |closed| {
+                let (selected, sample_type, widest, _) =
+                    closed.finish_with_backend(tiler, w, h, false);
+                selected.map(|s| (s, sample_type, widest))
             },
         )
         .await
@@ -795,7 +795,7 @@ impl PlanesTile {
             FoldMemory::for_context(tiler.working_mem_configured, &mut fold_lease),
             (0..scenes.len()).map(|i| self.item_typed::<f64, S>(tiler, &scenes[i], headers)),
             MOSAIC_SCENES_AHEAD,
-            Fold::finish,
+            crate::mosaic::fold::ClosedFold::finish_cpu,
         )
         .await
     }
@@ -883,7 +883,7 @@ impl PlanesTile {
                     FoldMemory::for_context(tiler.working_mem_configured, &mut fold_lease),
                     (0..scenes.len()).map(|i| self.first_item(tiler, &scenes[i])),
                     1,
-                    Fold::finish,
+                    crate::mosaic::fold::ClosedFold::finish_cpu,
                 )
                 .await?
             } else if headers.needs_f64() {

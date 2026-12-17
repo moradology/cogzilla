@@ -269,18 +269,19 @@ impl<S: CogBlockStore> TilerContext<S> {
         scenes: &[Vec<String>],
         req: TileDispatch<'_>,
     ) -> Result<(Bytes, Vec<String>), TilerError> {
-        let (bytes, failed, _) = self
-            .render_mosaic_scenes_style_with_report_and_path(scenes, req, true)
+        let (bytes, failed, _, _) = self
+            .render_mosaic_scenes_style_with_coverage(scenes, req, true, false)
             .await?;
         Ok((bytes, failed))
     }
 
-    pub(crate) async fn render_mosaic_scenes_style_with_report_and_path<H, U>(
+    pub(crate) async fn render_mosaic_scenes_style_with_coverage<H, U>(
         &self,
         scenes: &[H],
         req: TileDispatch<'_>,
         skip_unopened: bool,
-    ) -> Result<(Bytes, Vec<String>, crate::plan::RenderPath), TilerError>
+        probe_unfilled: bool,
+    ) -> Result<(Bytes, Vec<String>, crate::plan::RenderPath, bool), TilerError>
     where
         H: AsRef<[U]>,
         U: AsRef<str>,
@@ -291,8 +292,16 @@ impl<S: CogBlockStore> TilerContext<S> {
             ));
         }
         let scenes = &scenes[..scenes.len().min(MAX_MOSAIC_SCENES_PER_TILE)];
-        self.render_mosaic_impl(scenes, req, None, 1, MOSAIC_SCENES_AHEAD, skip_unopened)
-            .await
+        self.render_mosaic_impl(
+            scenes,
+            req,
+            None,
+            1,
+            MOSAIC_SCENES_AHEAD,
+            skip_unopened,
+            probe_unfilled,
+        )
+        .await
     }
 
     async fn open_scene<U: AsRef<str>>(
@@ -579,7 +588,7 @@ impl<S: CogBlockStore> TilerContext<S> {
     ) -> Result<Bytes, TilerError> {
         let dispatch = req.dispatch(&req.bands);
         Ok(self
-            .render_mosaic_impl(scenes, dispatch, None, 1, MOSAIC_SCENES_AHEAD, true)
+            .render_mosaic_impl(scenes, dispatch, None, 1, MOSAIC_SCENES_AHEAD, true, false)
             .await?
             .0)
     }
@@ -596,8 +605,16 @@ impl<S: CogBlockStore> TilerContext<S> {
         H: AsRef<[U]>,
         U: AsRef<str>,
     {
-        let (bytes, _, path) = self
-            .render_mosaic_impl(scenes, req, None, 1, MOSAIC_SCENES_AHEAD, skip_unopened)
+        let (bytes, _, path, _) = self
+            .render_mosaic_impl(
+                scenes,
+                req,
+                None,
+                1,
+                MOSAIC_SCENES_AHEAD,
+                skip_unopened,
+                false,
+            )
             .await?;
         Ok((bytes, path))
     }
@@ -611,7 +628,15 @@ impl<S: CogBlockStore> TilerContext<S> {
     ) -> Result<Bytes, TilerError> {
         let dispatch = req.dispatch(&req.bands);
         Ok(self
-            .render_mosaic_impl(scenes, dispatch, None, ahead, MOSAIC_SCENES_AHEAD, false)
+            .render_mosaic_impl(
+                scenes,
+                dispatch,
+                None,
+                ahead,
+                MOSAIC_SCENES_AHEAD,
+                false,
+                false,
+            )
             .await?
             .0)
     }
@@ -625,7 +650,7 @@ impl<S: CogBlockStore> TilerContext<S> {
     ) -> Result<Bytes, TilerError> {
         let dispatch = req.dispatch(&req.bands);
         Ok(self
-            .render_mosaic_impl(scenes, dispatch, Some(reproject), 1, 1, false)
+            .render_mosaic_impl(scenes, dispatch, Some(reproject), 1, 1, false, false)
             .await?
             .0)
     }
@@ -747,6 +772,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         Ok(tracker)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn render_mosaic_impl<H, U>(
         &self,
         scenes: &[H],
@@ -755,7 +781,8 @@ impl<S: CogBlockStore> TilerContext<S> {
         ahead: usize,
         max_ahead: usize,
         skip_unopened: bool,
-    ) -> Result<(Bytes, Vec<String>, crate::plan::RenderPath), TilerError>
+        probe_unfilled: bool,
+    ) -> Result<(Bytes, Vec<String>, crate::plan::RenderPath, bool), TilerError>
     where
         H: AsRef<[U]>,
         U: AsRef<str>,
@@ -771,10 +798,18 @@ impl<S: CogBlockStore> TilerContext<S> {
         let f32_bands: usize = req.style.output_bands();
 
         // 1-scene fast path: zero-decode JPEG/WebP passthrough & 8-bit indexed PLTE PNG.
-        // `RawF64` / `NpyF64` stay on it only for sources the single-COG renderer encodes
-        // exactly (wide types, incl. exact 64-bit integers); narrower ones need the f64 mosaic
-        // path below to be widened and typed (#2031).
-        if scenes.len() == 1 && scenes[0].as_ref().len() == 1 {
+        // When `probe_unfilled` is true, still attempt aligned zero-decode passthrough for
+        // JPEG/WebP (which guarantees full-tile coverage when `PathChoice::Passthrough` fires);
+        // otherwise fall through to `FirstCanvas` so exact pre-encode coverage is known without
+        // decoding PNGs or reparsing NPY headers (#3354).
+        if (!probe_unfilled
+            || matches!(
+                req.format,
+                OutputFormat::Jpeg { .. } | OutputFormat::Webp { .. }
+            ))
+            && scenes.len() == 1
+            && scenes[0].as_ref().len() == 1
+        {
             let only_uri = scenes[0].as_ref()[0].as_ref();
             let cog = self.open_cog(only_uri).await.map_err(|e| match e {
                 TilerError::Io(io) => asset_fetch_error(only_uri, io),
@@ -799,7 +834,12 @@ impl<S: CogBlockStore> TilerContext<S> {
                 let unfilled = receipt.path == PathChoice::SynthesizedEmpty
                     && req.style.terrain_nodata_fill().is_some();
                 if !unfilled {
-                    return Ok((bytes, Vec::new(), receipt.to_render_path()));
+                    let has_unfilled = if probe_unfilled {
+                        receipt.path != PathChoice::ZeroDecodePassthrough
+                    } else {
+                        false
+                    };
+                    return Ok((bytes, Vec::new(), receipt.to_render_path(), has_unfilled));
                 }
             }
         }
@@ -824,6 +864,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 )
                 .await?;
 
+            let has_unfilled = !acc.is_complete();
             let (_, mut canvas, filled_mask, filled, sample_type) = acc.into_f64(f32_bands);
             let opened_any = tracker.any_ok();
             if filled == 0
@@ -844,7 +885,12 @@ impl<S: CogBlockStore> TilerContext<S> {
             let bytes = encode_f64_raw_or_npy_with_alpha(
                 &canvas, f32_bands, ts, ts, req.format, kind, None, None, true,
             );
-            return Ok((bytes, tracker.failed_assets, RenderPath::FusedCpu));
+            return Ok((
+                bytes,
+                tracker.failed_assets,
+                RenderPath::FusedCpu,
+                has_unfilled,
+            ));
         }
 
         // RawF32 / Npy mosaic path.
@@ -869,6 +915,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 )
                 .await?;
 
+            let has_unfilled = !acc.is_complete();
             let (_, mut canvas, filled_mask, filled) = acc.into_f32(f32_bands);
             let opened_any = tracker.any_ok();
             let nodata_fill = req.style.terrain_nodata_fill().filter(|_| opened_any);
@@ -883,6 +930,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     format_float_tile(raw, f32_bands, req.tile_size, req.format),
                     tracker.failed_assets,
                     RenderPath::FusedCpu,
+                    true,
                 ));
             }
             let raw = f32_slice_to_le_bytes(&canvas);
@@ -890,6 +938,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 format_float_tile(raw, f32_bands, req.tile_size, req.format),
                 tracker.failed_assets,
                 RenderPath::FusedCpu,
+                has_unfilled,
             ));
         }
 
@@ -915,6 +964,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             )
             .await?;
 
+        let has_unfilled = !acc.is_complete();
         let (mut canvas, filled, opaque_pixels) = acc.into_rgba();
         let opened_any = tracker.any_ok();
         // A terrain encoding's `nodata_height` goes into the pixels no scene reached, which is
@@ -928,6 +978,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 empty_tile_bytes(req.tile_size, req.format, f32_bands),
                 tracker.failed_assets,
                 RenderPath::FusedCpu,
+                true,
             ));
         }
         let opaque = opaque_pixels == total_pixels;
@@ -949,7 +1000,12 @@ impl<S: CogBlockStore> TilerContext<S> {
             };
             encode_rgba_tile(&canvas, req.tile_size, effective_opaque, req.format)
         };
-        Ok((bytes, tracker.failed_assets, RenderPath::FusedCpu))
+        Ok((
+            bytes,
+            tracker.failed_assets,
+            RenderPath::FusedCpu,
+            has_unfilled,
+        ))
     }
 }
 

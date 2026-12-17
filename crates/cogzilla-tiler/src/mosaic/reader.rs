@@ -17,7 +17,7 @@ use crate::array_type::{DtypeRule, SceneRounding};
 use crate::bbox::{BboxRenderRequest, render_bbox_with_request};
 use crate::block_store::CogBlockStore;
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
-use crate::cog::{TileDispatch, TilerContext, block_in_place_if_multithread};
+use crate::cog::{TileDispatch, TilerContext};
 use crate::cog_reader::CogReader;
 #[cfg(feature = "zonal")]
 use crate::cog_reader::raster_buffer_to_statistics;
@@ -27,7 +27,6 @@ use crate::mosaic::engine::{MOSAIC_SCENES_AHEAD, is_skippable_scene_error, on_on
 use crate::mosaic::fold::{
     FirstCanvas, FoldStep, OpenFold, SceneErrorTracker, initial_mosaic_ahead, ramp_mosaic_ahead,
 };
-use crate::mosaic::gpu::FoldGpuExt;
 use crate::mosaic::loader::OrderedLoads;
 use crate::plan::{
     BandSelection, DatasetInfo, EncodedOutput, PointOpts, PointResult, ReadOpts, RenderPath,

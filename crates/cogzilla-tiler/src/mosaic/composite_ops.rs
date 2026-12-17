@@ -649,16 +649,18 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         return Ok((body, used_assets, failed_assets));
     }
     if matches!(final_fmt, OutputFormat::RawF32 | OutputFormat::Npy) || method != Selection::First {
-        let gpu_selected = fold_state.try_gpu_composite(tiler, out_w, out_h);
         let fill = if method == Selection::Count {
             0.0
         } else {
             f32::NAN
         };
-        let Selected {
-            bands: out_nb,
-            values: mut combined,
-        } = fold_state.finish_f32(gpu_selected, default_nb, total_px, fill);
+        let (
+            Selected {
+                bands: out_nb,
+                values: mut combined,
+            },
+            _,
+        ) = fold_state.finish_f32(tiler, out_w, out_h, false, default_nb, total_px, fill);
         if method == Selection::Count
             && let Some(mask) = poly_mask
         {
@@ -1235,7 +1237,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
         let Selected {
             bands: out_nb,
             values: combined,
-        } = fold_state.finish_f32(None, empty_nb, total_px, f32::NAN);
+        } = fold_state.finish_f32_cpu(empty_nb, total_px, f32::NAN);
         finalize_mosaic_stats_planes(
             &combined,
             out_nb,
