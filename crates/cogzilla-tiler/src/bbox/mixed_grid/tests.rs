@@ -953,3 +953,69 @@ async fn mixed_grid_statistics_issue_3155() {
         }
     }
 }
+
+#[tokio::test]
+async fn pansharpen_hpm_4096_width_halo_does_not_clamp_child_stride_3396() {
+    // Regression for #3396: at width=4096 (and 4096-2r+1), HPM pads PAN to width+2r (>4096).
+    // Previously `render_same_grid_bbox_preleased` clamped the child to 4096 and the caller
+    // decoded the shorter buffer with stride `width+2r`, corrupting horizontal spacing and rows.
+    let store = MemoryByteStore::new();
+    let bounds = [0.0, 0.0, 4.0, 4.0];
+    // Constant MS bands (R=100, G=150, B=200) on 16x16 grid; PAN=50 on 32x32 grid (different grid!).
+    store.insert("mem://ms_r.tif", make_const_cog_bytes(16, 16, bounds, 100.0));
+    store.insert("mem://ms_g.tif", make_const_cog_bytes(16, 16, bounds, 150.0));
+    store.insert("mem://ms_b.tif", make_const_cog_bytes(16, 16, bounds, 200.0));
+    store.insert("mem://pan.tif", make_const_cog_bytes(32, 32, bounds, 50.0));
+
+    let ctx = TilerContext::new(store, 16 * 1024 * 1024);
+    let cogs = [
+        ctx.open_cog("mem://ms_r.tif").await.unwrap(),
+        ctx.open_cog("mem://ms_g.tif").await.unwrap(),
+        ctx.open_cog("mem://ms_b.tif").await.unwrap(),
+        ctx.open_cog("mem://pan.tif").await.unwrap(),
+    ];
+
+    // Constant MS + constant PAN => HPM output equals constant MS everywhere, including the
+    // final pixel of every row (which previously read zeros/wrong rows when clamped!).
+    for radius_ratio in [2.0_f32, 32.0_f32] {
+        let params = cogzilla_kernel::PansharpenParams::from_weights(
+            cogzilla_kernel::PansharpenMethod::Hpm,
+            None,
+            false,
+        )
+        .unwrap()
+        .with_hpm_ratio(radius_ratio);
+        let halo = params.hpm_halo();
+        let style = RenderStyle::Pansharpen {
+            bands_1based: [1, 2, 3, 4, 0],
+            band_count: 4,
+            params,
+            rescale_min: [0.0; 3],
+            rescale_max: [255.0; 3],
+            ms_resample: ResampleMode::Nearest,
+        };
+        for width in [4096 - 2 * halo as u32, 4096 - 2 * halo as u32 + 1, 4096] {
+            let height = 2;
+            let req = BboxRenderRequest::new(bounds, width, height, &style, OutputFormat::RawF32)
+                .resample(ResampleMode::Nearest);
+            let raw = crate::bbox::mixed_grid::render_mixed_grid_bbox_with_ortho(
+                &ctx, &cogs, &req, None,
+            )
+            .await
+            .unwrap();
+            let npix = (width as usize) * (height as usize);
+            assert_eq!(raw.len(), 3 * npix * 4, "width={width} halo={halo}");
+            let r_last = f32::from_le_bytes(raw[(npix - 1) * 4..npix * 4].try_into().unwrap());
+            let g_last =
+                f32::from_le_bytes(raw[(2 * npix - 1) * 4..2 * npix * 4].try_into().unwrap());
+            let b_last =
+                f32::from_le_bytes(raw[(3 * npix - 1) * 4..3 * npix * 4].try_into().unwrap());
+            assert!(
+                (r_last - 100.0).abs() < 1e-3
+                    && (g_last - 150.0).abs() < 1e-3
+                    && (b_last - 200.0).abs() < 1e-3,
+                "width={width} halo={halo}: corrupted tail pixel ({r_last}, {g_last}, {b_last})"
+            );
+        }
+    }
+}
