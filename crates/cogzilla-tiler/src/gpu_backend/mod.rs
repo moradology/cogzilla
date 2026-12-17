@@ -1740,39 +1740,42 @@ impl GpuBackend {
             .await
     }
 
-    async fn submit_coalesced_async_with_class(
+    fn submit_coalesced_async_with_class(
         &self,
         job: impl Into<cogzilla_gpu::CoalescedSubmission>,
         work_class: cogzilla_gpu::WorkClass,
-    ) -> Option<Vec<u8>> {
-        if !self.ctx.is_healthy() {
-            self.record_fallback(GpuFallbackReason::Unhealthy);
-            return None;
-        }
-        struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<u8>>> + Send + '_>> {
+        let job = job.into();
+        Box::pin(async move {
+            if !self.ctx.is_healthy() {
+                self.record_fallback(GpuFallbackReason::Unhealthy);
+                return None;
             }
-        }
-        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.map_gpu_result(self.coalescer.submit_cancellable_with_class(
-            job,
-            work_class,
-            cancelled,
-            move |res| {
-                let _ = tx.send(res);
-            },
-        ))?;
-        match rx.await {
-            Ok(res) => self.map_gpu_result(res),
-            Err(_) => {
-                self.record_fallback(GpuFallbackReason::WorkerReplyClosed);
-                None
+            struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for CancelOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
             }
-        }
+            let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.map_gpu_result(self.coalescer.submit_cancellable_with_class(
+                job,
+                work_class,
+                cancelled,
+                move |res| {
+                    let _ = tx.send(res);
+                },
+            ))?;
+            match rx.await {
+                Ok(res) => self.map_gpu_result(res),
+                Err(_) => {
+                    self.record_fallback(GpuFallbackReason::WorkerReplyClosed);
+                    None
+                }
+            }
+        })
     }
 
     /// Resolve the effective 256-entry RGB LUT for any single-band, DEM, CustomExpr, or Spectral
