@@ -83,3 +83,7 @@ cargo check -p cogzilla-tiler --no-default-features --features full-codecs,expr-
 ## 5. MSRV check (Rust 1.88)
 
 Override [rust-toolchain.toml](../../../rust-toolchain.toml) with `RUSTUP_TOOLCHAIN=1.88.0` when checking publishable crates (see the `msrv` job in [.github/workflows/ci.yml](../../../.github/workflows/ci.yml) for the exact `-p` list).
+
+## 6. Stacked PR workflow
+
+When maintaining stacked PRs, rebase the entire stack cleanly with `git rebase --update-refs origin/main` instead of clicking GitHub's "Update branch" button (which injects merge commits into child branches and creates rebase conflicts once the parent squash-merges). On pull requests, `Docker build` is scoped to packaging/server/lockfile changes (`Dockerfile*`, `.dockerignore`, `crates/cogzilla-server/**`, `Cargo.toml`, `Cargo.lock`) and runs unconditionally on `push` to `main`.
