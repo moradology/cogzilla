@@ -260,7 +260,7 @@ pub struct RenderOptions {
     pub rescale_rgb: Option<[(f32, f32); 3]>,
     /// Optional colormap name (validated strictly via [`parse_colormap`]).
     pub colormap: Option<String>,
-    /// Optional rio-color formula string (validated via [`ColorFormula::from_str`]).
+    /// Optional rio-color formula string (validated by parsing it as a [`ColorFormula`]).
     pub color_formula: Option<String>,
     /// Optional nodata override.
     pub nodata: Option<f64>,
