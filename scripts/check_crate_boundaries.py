@@ -412,6 +412,145 @@ def measure_frontend_direct_lower_crate_deps(meta: dict[str, Any]) -> list[str]:
     return hits
 
 
+LEGACY_CALLER_PATTERNS: dict[str, re.Pattern[str]] = {
+    "try_wrap_geotiff_fmt_with_nodata": re.compile(
+        r"\btry_wrap_geotiff_fmt_with_nodata\s*\("
+    ),
+    "ExecutionReceipt::from_render_path": re.compile(
+        r"\bExecutionReceipt\s*::\s*from_render_path\s*\("
+    ),
+    "may_be_f32_array": re.compile(r"\bmay_be_f32_array\s*\("),
+    "coalescer.submit": re.compile(
+        r"(?:\bcoalescer\s*\.\s*submit|\bGpuCoalescer\s*::\s*submit)\s*\("
+    ),
+}
+
+ENCLOSING_FN_DECL_RE = re.compile(
+    r"(?:^|[;{}\]\n])\s*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:\"[^\"]*\"\s+)?)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+USE_STMT_RE = re.compile(r"(^|[;{}\n])(\s*(?:pub(?:\([^)]*\))?\s+)?use\b[^;]*;)")
+
+
+def _build_fn_spans(cleaned: str) -> list[tuple[int, int, str]]:
+    """Return `(body_start, body_end, fn_name)` spans for every `fn` body in `cleaned`."""
+    spans: list[tuple[int, int, str]] = []
+    n = len(cleaned)
+    for m in ENCLOSING_FN_DECL_RE.finditer(cleaned):
+        fn_name = m.group(1)
+        # Scan forward from the fn name to the opening `{` of its body (skip `;` trait decls).
+        i = m.end()
+        paren_depth = 0
+        angle_depth = 0
+        body_open = -1
+        while i < n:
+            ch = cleaned[i]
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth = max(0, paren_depth - 1)
+            elif ch == "<":
+                angle_depth += 1
+            elif ch == ">":
+                angle_depth = max(0, angle_depth - 1)
+            elif ch == ";" and paren_depth == 0:
+                break
+            elif ch == "{" and paren_depth == 0:
+                body_open = i
+                break
+            i += 1
+        if body_open < 0:
+            continue
+        depth = 0
+        j = body_open
+        while j < n:
+            if cleaned[j] == "{":
+                depth += 1
+            elif cleaned[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    spans.append((body_open, j + 1, fn_name))
+                    break
+            j += 1
+    return spans
+
+
+def _enclosing_fn_at(spans: list[tuple[int, int, str]], pos: int) -> str:
+    """Return the innermost `fn` containing byte offset `pos`, or `<module>`."""
+    best_name = "<module>"
+    best_len = 1 << 60
+    for start, end, name in spans:
+        if start <= pos < end and (end - start) < best_len:
+            best_len = end - start
+            best_name = name
+    return best_name
+
+
+def measure_legacy_callers(
+    crates_dir: pathlib.Path, excluded_paths: set[pathlib.Path]
+) -> dict[str, list[str]]:
+    """Return sorted unique `rel/path.rs::enclosing_fn` callers for each tracked legacy op.
+
+    Heuristic multiline matcher over comment/literal/cfg-test-stripped source: catches
+    rustfmt-wrapped method chains, one-line fn bodies, nested fns, and UFCS calls.
+    """
+    found: dict[str, set[str]] = {k: set() for k in LEGACY_CALLER_PATTERNS}
+    for p in sorted(iter_non_test_rs_files(crates_dir, excluded_paths)):
+        rel = p.relative_to(REPO_ROOT).as_posix()
+        cleaned = strip_cfg_test(
+            strip_comments_and_literals(p.read_text(encoding="utf-8"))
+        )
+        # Blank out `use ...;` statements while preserving delimiters and offsets.
+        scrubbed = USE_STMT_RE.sub(
+            lambda m: m.group(1) + " " * len(m.group(2)), cleaned
+        )
+        spans = _build_fn_spans(scrubbed)
+        for op_name, pat in LEGACY_CALLER_PATTERNS.items():
+            for m in pat.finditer(scrubbed):
+                # Skip `fn <op>(` definitions (the identifier is preceded by `fn `).
+                prefix = scrubbed[max(0, m.start() - 16) : m.start()]
+                if re.search(r"\bfn\s+$", prefix):
+                    continue
+                enclosing = _enclosing_fn_at(spans, m.start())
+                found[op_name].add(f"{rel}::{enclosing}")
+    return {k: sorted(v) for k, v in found.items()}
+
+
+def check_legacy_caller_allowlists(
+    allowlists: dict[str, list[str]], measured: dict[str, list[str]]
+) -> bool:
+    ok = True
+    for op_name in sorted(LEGACY_CALLER_PATTERNS):
+        if op_name not in allowlists:
+            sys.stderr.write(
+                f"error: legacy_caller_allowlists entry `{op_name}` missing from {CONFIG_PATH}\n"
+            )
+            ok = False
+            continue
+        allowed = sorted(allowlists[op_name])
+        actual = measured[op_name]
+        allowed_set = set(allowed)
+        actual_set = set(actual)
+        unexpected = sorted(actual_set - allowed_set)
+        stale = sorted(allowed_set - actual_set)
+        if unexpected:
+            ok = False
+            print(
+                f"FAIL: Legacy caller ratchet `{op_name}` gained {len(unexpected)} unapproved caller(s):"
+            )
+            for item in unexpected:
+                print(f"  + {item}")
+        if stale:
+            ok = False
+            print(
+                f"FAIL: Legacy caller ratchet `{op_name}` has {len(stale)} stale allowlist entry(s) (remove them from scripts/crate_boundaries.json):"
+            )
+            for item in stale:
+                print(f"  - {item}")
+        if not unexpected and not stale:
+            print(f"OK: Legacy caller ratchet `{op_name}`: {len(actual)} allowlisted caller(s)")
+    return ok
+
+
 def check_ratchet(
     name: str, limit: int, hits: list[str], notes: list[str]
 ) -> bool:
@@ -458,6 +597,9 @@ def main() -> int:
     config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     allowed_edges: dict[str, list[str]] = config["allowed_edges"]
     ratchets: dict[str, int] = config["ratchets"]
+    legacy_caller_allowlists: dict[str, list[str]] = config.get(
+        "legacy_caller_allowlists", {}
+    )
 
     meta = load_cargo_metadata()
     crates_dir = REPO_ROOT / "crates"
@@ -490,6 +632,10 @@ def main() -> int:
             return 2
         if not check_ratchet(ratchet_name, ratchets[ratchet_name], hits, notes):
             ok = False
+
+    legacy_callers = measure_legacy_callers(crates_dir, excluded_paths)
+    if not check_legacy_caller_allowlists(legacy_caller_allowlists, legacy_callers):
+        ok = False
 
     if notes:
         print("\nNotes:")

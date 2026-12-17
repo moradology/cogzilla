@@ -2137,3 +2137,132 @@ async fn rgba_band_selection_all_reads_data_bands_and_masks_by_alpha() {
         assert_eq!(stats.bands.keys().collect::<Vec<_>>(), ["b1", "b2", "b3"]);
     }
 }
+
+#[tokio::test]
+async fn aligned_jpeg_and_webp_passthrough_and_disqualifiers_zero_decodes_3359() {
+    use cogzilla_raster::Affine2D;
+    use cogzilla_tiff::Compression;
+
+    let tile = TileCoord::new(12, 655, 1583);
+    let tile_size = 256u32;
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
+    let res_x = (max_x - min_x) / tile_size as f64;
+    let res_y = (max_y - min_y) / tile_size as f64;
+    let pixel_to_crs = Affine2D {
+        a: res_x,
+        b: 0.0,
+        c: min_x - (max_x - min_x),
+        d: 0.0,
+        e: -res_y,
+        f: max_y + (max_y - min_y),
+    };
+    let mut rgb = vec![0u8; (tile_size * tile_size * 3) as usize];
+    for y in 0..tile_size {
+        for x in 0..tile_size {
+            let i = ((y * tile_size + x) * 3) as usize;
+            rgb[i] = (x & 0xff) as u8;
+            rgb[i + 1] = (y & 0xff) as u8;
+            rgb[i + 2] = ((x ^ y) & 0xff) as u8;
+        }
+    }
+    let jpeg_bytes = cogzilla_kernel::jpeg_fast::encode_jpeg_rgb(tile_size, tile_size, &rgb, 85);
+    let webp_bytes =
+        cogzilla_kernel::webp_fast::encode_webp_rgb(tile_size, tile_size, &rgb, Some(82.0));
+
+    let store = MemoryByteStore::new();
+    store.insert("mem://p78_aligned_jpeg.tif", jpeg_bytes.to_vec());
+    store.insert("mem://p78_aligned_webp.tif", webp_bytes.to_vec());
+    let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+
+    let make_cog = |id: u64, uri: &str, compression: Compression, photometric: u16, len: u32| {
+        let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(tile_size * 2, tile_size * 2)
+            .tile_size(tile_size, tile_size)
+            .bands(3)
+            .compression(compression)
+            .photometric(photometric)
+            .pixel_to_crs(pixel_to_crs)
+            .offsets_and_counts(vec![0, 0, 0, 0], vec![0, 0, 0, len])
+            .build();
+        let index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
+            .epsg(3857)
+            .build();
+        Arc::new(OpenedCog::from_index(id, uri, index))
+    };
+
+    let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
+    let geobox = GeoBox::from_tms_tile(tms, tile.z, tile.x, tile.y, Some(tile_size)).unwrap();
+    let identity_rgb = RenderStyle::Rgb {
+        require_all_valid: false,
+        bands_1based: [1, 2, 3],
+        rescale_min: [0.0; 3],
+        rescale_max: [255.0; 3],
+    };
+    let rescaled_rgb = RenderStyle::Rgb {
+        require_all_valid: false,
+        bands_1based: [1, 2, 3],
+        rescale_min: [10.0; 3],
+        rescale_max: [240.0; 3],
+    };
+
+    for (label, cog, fmt, expected_bytes) in [
+        (
+            "jpeg",
+            make_cog(
+                910_001,
+                "mem://p78_aligned_jpeg.tif",
+                Compression::Jpeg,
+                6,
+                jpeg_bytes.len() as u32,
+            ),
+            OutputFormat::Jpeg { quality: 85 },
+            jpeg_bytes.as_ref(),
+        ),
+        (
+            "webp",
+            make_cog(
+                910_002,
+                "mem://p78_aligned_webp.tif",
+                Compression::Webp,
+                2,
+                webp_bytes.len() as u32,
+            ),
+            OutputFormat::Webp {
+                quality: Some(82.0),
+            },
+            webp_bytes.as_ref(),
+        ),
+    ] {
+        let reader = CogReader::from_opened(Arc::clone(&ctx), cog);
+        let pass_plan = RenderPlan::new(identity_rgb.clone(), TilerOutputFormat::Raster(fmt));
+        let disq_plan = RenderPlan::new(rescaled_rgb.clone(), TilerOutputFormat::Raster(fmt));
+
+        let decodes_before = ctx.block_cache.misses.load(Ordering::Relaxed);
+        let pass = reader.render(&geobox, &pass_plan).await.unwrap();
+        assert_eq!(
+            pass.path,
+            RenderPath::Passthrough,
+            "{label} must passthrough"
+        );
+        assert_eq!(
+            pass.bytes.as_ref(),
+            expected_bytes,
+            "{label} passthrough bytes"
+        );
+        assert_eq!(
+            ctx.block_cache.misses.load(Ordering::Relaxed),
+            decodes_before,
+            "{label} passthrough must incur 0 block decodes"
+        );
+
+        let disq = reader.render(&geobox, &disq_plan).await.unwrap();
+        assert_ne!(
+            disq.path,
+            RenderPath::Passthrough,
+            "{label} rescaled tile must not passthrough"
+        );
+        assert!(
+            ctx.block_cache.misses.load(Ordering::Relaxed) > decodes_before,
+            "{label} disqualified tile must decode source block"
+        );
+    }
+}

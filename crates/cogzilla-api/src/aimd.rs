@@ -546,12 +546,11 @@ pub struct AimdLimiter {
     heavy: Arc<ClassWindow>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Feedback {
     None,
     Rtt,
     RttIfEof(bool),
-    Transferred,
 }
 
 #[derive(Debug)]
@@ -574,7 +573,7 @@ impl PermitCore {
         }
     }
 
-    fn settle(&self, limiter: &AimdLimiter) {
+    fn settle(self, limiter: &AimdLimiter) {
         let rtt = self.started.elapsed();
         let tracked = self.tracker.as_ref().map_or(Duration::ZERO, |t| t.finish());
         let local_work = rtt.saturating_sub(self.extra).saturating_sub(tracked);
@@ -589,18 +588,21 @@ impl PermitCore {
 #[derive(Debug)]
 pub struct AimdPermit<'a> {
     limiter: &'a AimdLimiter,
-    core: PermitCore,
+    class: WorkloadClass,
+    core: Option<PermitCore>,
 }
 
 /// `'static` RAII AIMD permit held by a streaming HTTP response body until completion or drop.
 pub(crate) struct OwnedAimdPermit {
     engine: Arc<crate::engine::TileEngine>,
-    core: PermitCore,
+    core: Option<PermitCore>,
 }
 
 impl OwnedAimdPermit {
     pub(crate) fn finish_stream(mut self) {
-        if let Feedback::RttIfEof(reached_eof) = &mut self.core.feedback {
+        if let Some(core) = &mut self.core
+            && let Feedback::RttIfEof(reached_eof) = &mut core.feedback
+        {
             *reached_eof = true;
         }
     }
@@ -608,7 +610,9 @@ impl OwnedAimdPermit {
 
 impl Drop for OwnedAimdPermit {
     fn drop(&mut self) {
-        self.core.settle(&self.engine.aimd);
+        if let Some(core) = self.core.take() {
+            core.settle(&self.engine.aimd);
+        }
     }
 }
 
@@ -616,69 +620,73 @@ impl<'a> AimdPermit<'a> {
     /// Skip RTT-based AIMD feedback on drop (e.g. for `/healthz`, `/metrics`, or `4xx` bad
     /// requests whose sub-millisecond RTT does not reflect rendering capacity).
     pub fn ignore_rtt(&mut self) {
-        self.core.feedback = Feedback::None;
+        if let Some(core) = &mut self.core {
+            core.feedback = Feedback::None;
+        }
     }
 
     #[inline]
     pub fn class(&self) -> WorkloadClass {
-        self.core.class
+        self.class
     }
 
     /// Create and attach the [`UpstreamWaitTracker`] of this request. While the tracker has a wait
     /// open, the request does not count against its class's concurrency limit.
     pub fn track_upstream_waits(&mut self) -> Arc<UpstreamWaitTracker> {
-        if let Some(existing) = &self.core.tracker {
+        if let Some(existing) = self.core.as_ref().and_then(|c| c.tracker.as_ref()) {
             return Arc::clone(existing);
         }
         let tracker = Arc::new(if self.limiter.enabled {
-            let window: Arc<ClassWindow> = Arc::clone(self.limiter.window(self.core.class));
+            let window: Arc<ClassWindow> = Arc::clone(self.limiter.window(self.class));
             UpstreamWaitTracker::with_observer(window)
         } else {
             UpstreamWaitTracker::new()
         });
-        self.core.tracker = Some(Arc::clone(&tracker));
+        if let Some(core) = &mut self.core {
+            core.tracker = Some(Arc::clone(&tracker));
+        }
         tracker
     }
 
     /// Attach a task-local [`UpstreamWaitTracker`] whose accumulated remote I/O wait time is
     /// subtracted from wall-clock RTT when this permit is dropped.
     pub fn set_upstream_wait_tracker(&mut self, tracker: Arc<UpstreamWaitTracker>) {
-        if let Some(existing) = &self.core.tracker {
+        let Some(core) = &mut self.core else {
+            return;
+        };
+        if let Some(existing) = &core.tracker {
             if Arc::ptr_eq(existing, &tracker) {
                 return;
             }
-            self.core.extra = self.core.extra.saturating_add(existing.finish());
+            core.extra = core.extra.saturating_add(existing.finish());
         }
-        self.core.tracker = Some(tracker);
+        core.tracker = Some(tracker);
     }
 
     /// Record an explicit upstream origin wait duration to exclude from local server work time.
     pub fn record_upstream_wait(&mut self, wait: Duration) {
-        self.core.extra = self.core.extra.saturating_add(wait);
+        if let Some(core) = &mut self.core {
+            core.extra = core.extra.saturating_add(wait);
+        }
     }
 
     pub(crate) fn into_owned(mut self, engine: Arc<crate::engine::TileEngine>) -> OwnedAimdPermit {
-        let feedback = match self.core.feedback {
-            Feedback::Rtt => Feedback::RttIfEof(false),
-            Feedback::RttIfEof(eof) => Feedback::RttIfEof(eof),
-            Feedback::None | Feedback::Transferred => Feedback::None,
-        };
-        let core = PermitCore {
-            class: self.core.class,
-            started: self.core.started,
-            tracker: self.core.tracker.take(),
-            extra: self.core.extra,
-            feedback,
-        };
-        self.core.feedback = Feedback::Transferred;
+        let core = self.core.take().map(|mut core| {
+            core.feedback = match core.feedback {
+                Feedback::Rtt => Feedback::RttIfEof(false),
+                Feedback::RttIfEof(eof) => Feedback::RttIfEof(eof),
+                Feedback::None => Feedback::None,
+            };
+            core
+        });
         OwnedAimdPermit { engine, core }
     }
 }
 
 impl Drop for AimdPermit<'_> {
     fn drop(&mut self) {
-        if !matches!(self.core.feedback, Feedback::Transferred) {
-            self.core.settle(self.limiter);
+        if let Some(core) = self.core.take() {
+            core.settle(self.limiter);
         }
     }
 }
@@ -797,7 +805,8 @@ impl AimdLimiter {
         if !self.enabled {
             return Some(AimdPermit {
                 limiter: self,
-                core: PermitCore::new(class, Feedback::None),
+                class,
+                core: Some(PermitCore::new(class, Feedback::None)),
             });
         }
         // Reserve the per-class window first via bounded CAS so a rejected Heavy request never
@@ -837,7 +846,8 @@ impl AimdLimiter {
         win.commit_admitted(self.epoch);
         Some(AimdPermit {
             limiter: self,
-            core: PermitCore::new(class, Feedback::Rtt),
+            class,
+            core: Some(PermitCore::new(class, Feedback::Rtt)),
         })
     }
 
