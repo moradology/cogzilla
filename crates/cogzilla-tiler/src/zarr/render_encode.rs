@@ -574,14 +574,28 @@ fn eval_zarr_plane_with_halo<'a>(
                 default_cmap,
             }
         }
-        Some(ZarrAlg::Ceil | ZarrAlg::Floor | ZarrAlg::Cast | ZarrAlg::Bitonal { .. }) => {
+        Some(ZarrAlg::Cast { target }) => {
+            let cast_rescale = target
+                .storable_range()
+                .map(|(lo, hi)| (lo as f32, hi as f32))
+                .unwrap_or(default_rescale);
+            ZarrEvaluatedPlane::Scalar {
+                plane: Cow::Owned(crate::plan::eval::eval_point_op_f32(
+                    &base_plane,
+                    crate::plan::eval::PointOp::Cast(target),
+                )),
+                default_rescale: cast_rescale,
+                default_cmap: None,
+            }
+        }
+        Some(ZarrAlg::Ceil | ZarrAlg::Floor | ZarrAlg::Bitonal { .. }) => {
             let op = match spec.alg {
                 Some(ZarrAlg::Ceil) => crate::plan::eval::PointOp::WrapCeil,
                 Some(ZarrAlg::Floor) => crate::plan::eval::PointOp::WrapFloor,
                 Some(ZarrAlg::Bitonal { threshold }) => {
                     crate::plan::eval::PointOp::Bitonal32(threshold)
                 }
-                _ => crate::plan::eval::PointOp::WrapCast,
+                _ => unreachable!(),
             };
             ZarrEvaluatedPlane::Scalar {
                 plane: Cow::Owned(crate::plan::eval::eval_point_op_f32(&base_plane, op)),

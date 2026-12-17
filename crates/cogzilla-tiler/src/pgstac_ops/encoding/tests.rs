@@ -344,4 +344,18 @@ fn mosaic_colormap_linear_interpolates_direct_and_rescaled() {
     .unwrap();
     let half = rescaled.colour(50.0, Some((0.0, 100.0)));
     assert!((i16::from(half[0]) - 128).abs() <= 1 && half[3] == 255);
+
+    // Exact fractional stop interpolation: 50 over [0, 100] -> 127.5 between stops 127 and 128
+    // must interpolate to [100, 50, 0, 255] (truncating to 127 would yield black [0, 0, 0, 255]).
+    let fractional = MosaicColormap::parse_with_options(
+        r#"{"127": [0, 0, 0, 255], "128": [200, 100, 0, 255]}"#,
+        true,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        fractional.colour(50.0, Some((0.0, 100.0))),
+        [100, 50, 0, 255]
+    );
 }

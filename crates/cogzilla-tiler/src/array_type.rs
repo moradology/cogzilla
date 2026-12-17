@@ -490,6 +490,26 @@ pub fn cast_type(dtype: Option<&str>) -> Option<SampleType> {
     }
 }
 
+/// NumPy `astype` conversion in `f64` across all integer types up to 32 bits (including `Uint32`
+/// and `Int32` modular wrap modulo 2³², and `Uint8`/`Int8`/`Uint16`/`Int16` via `i64` so values
+/// like `2147483648.0` wrap cleanly instead of saturating at `i32::MAX`; #3355).
+pub fn astype_exact_f64(kind: SampleType, v: f64) -> f64 {
+    use SampleType as T;
+    if !v.is_finite() {
+        return v;
+    }
+    let whole = v.trunc() as i64;
+    match kind {
+        T::Uint8 => f64::from(whole.rem_euclid(256) as u8),
+        T::Int8 => f64::from((whole.rem_euclid(256) as u8) as i8),
+        T::Uint16 => f64::from(whole.rem_euclid(65_536) as u16),
+        T::Int16 => f64::from((whole.rem_euclid(65_536) as u16) as i16),
+        T::Uint32 => f64::from(whole.rem_euclid(4_294_967_296) as u32),
+        T::Int32 => f64::from((whole.rem_euclid(4_294_967_296) as u32) as i32),
+        _ => v,
+    }
+}
+
 /// A number put in an integer `kind` as numpy's `astype` puts it: truncated toward zero
 /// and, in types of up to 16 bits, wrapped around the type's range (300 is 44 and -1 is 255
 /// in uint8), by way of a 32-bit integer as numpy converts; other types take it as it is.

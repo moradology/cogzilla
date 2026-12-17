@@ -858,22 +858,28 @@ fn add_family_routes(
     );
 
     // BBox & Feature crops
-    let crop_dims = ps(&[
+    let crop_dims_sized = ps(&[
         P::Str("dst_crs", "Output image CRS"),
         P::Int("max_size", "Maximum output dimension"),
-        P::Int("width", "Explicit output width"),
-        P::Int("height", "Explicit output height"),
     ]);
-    let mut bbox_q = concat(&[
+    let crop_dims = concat(&[
+        &crop_dims_sized,
+        &ps(&[
+            P::Int("width", "Explicit output width"),
+            P::Int("height", "Explicit output height"),
+        ]),
+    ]);
+    let mut bbox_q_base = concat(&[
         &bivariate,
         &extra_render,
         &[P::Str("coord_crs", "CRS of bbox coordinates (default EPSG:4326)").to_json()],
-        &crop_dims,
     ]);
     if prefix == "/zarr" {
-        bbox_q.push(ZARR_VARIABLES.to_json());
-        bbox_q.push(P::Str("uv_frame", "Frame of (U, V) for the vector-field algorithms: auto (grid on projected CRSes), earth, or grid").to_json());
+        bbox_q_base.push(ZARR_VARIABLES.to_json());
+        bbox_q_base.push(P::Str("uv_frame", "Frame of (U, V) for the vector-field algorithms: auto (grid on projected CRSes), earth, or grid").to_json());
     }
+    let bbox_q = concat(&[&bbox_q_base, &crop_dims]);
+    let bbox_q_sized = concat(&[&bbox_q_base, &crop_dims_sized]);
     let bp_xy = bbox_path();
     let fmt_img = [P::Path("format", "string", "Output image format").to_json()];
     get(
@@ -898,16 +904,17 @@ fn add_family_routes(
                 P::Path("height", "integer", "Output height"),
             ]),
             &fmt_img,
-            &bbox_q,
+            &bbox_q_sized,
         ]),
         "image/png",
     );
 
-    let feat_q = concat(&[
+    let feat_q_base = concat(&[
         &extra_render,
         &[P::Str("coord_crs", "CRS of incoming GeoJSON geometry").to_json()],
-        &crop_dims,
     ]);
+    let feat_q = concat(&[&feat_q_base, &crop_dims]);
+    let feat_q_sized = concat(&[&feat_q_base, &crop_dims_sized]);
     post(
         paths,
         format!("{prefix}/feature"),
@@ -940,7 +947,7 @@ fn add_family_routes(
                 P::Path("height", "integer", "Output height"),
             ]),
             &fmt_img,
-            &feat_q,
+            &feat_q_sized,
         ]),
         GEOJSON_REF,
         "image/png",
@@ -1100,14 +1107,19 @@ fn add_family_routes(
 
     // Preview + OGC Maps + Contours (COG, STAC & Zarr)
     if !caps.mosaic {
-        let prev_q = concat(&[
+        let prev_q_sized = concat(&[
             &bivariate,
             &extra_render,
             &ps(&[
                 P::Int("max_size", "Maximum preview dimension"),
+                P::Str("dst_crs", "Target CRS for preview"),
+            ]),
+        ]);
+        let prev_q = concat(&[
+            &prev_q_sized,
+            &ps(&[
                 P::Int("width", "Explicit preview width"),
                 P::Int("height", "Explicit preview height"),
-                P::Str("dst_crs", "Target CRS for preview"),
             ]),
         ]);
         get(
@@ -1140,7 +1152,7 @@ fn add_family_routes(
                     P::Path("height", "integer", "Preview height"),
                 ]),
                 &fmt_img,
-                &prev_q,
+                &prev_q_sized,
             ]),
             "image/png",
         );

@@ -66,6 +66,8 @@ pub struct MosaicRenderReport {
     pub output: EncodedOutput,
     /// Asset URLs that encountered non-fatal errors and were skipped during compositing.
     pub failed_assets: Vec<String>,
+    /// Whether any output pixel remained unfilled (nodata/masked) before output encoding.
+    pub has_unfilled_pixels: bool,
 }
 
 /// Per-scene point sample returned by [`MosaicReader::point_assets`].
@@ -93,7 +95,7 @@ impl MosaicAssetPoint {
 /// Spatial mosaic reader combining a [`TilerContext<S>`], a pluggable [`SceneCatalog`], and a
 /// [`MosaicQuery`], supporting `MOSAIC_SCENES_AHEAD` short-circuiting, full `Fold` stack reducers
 /// (`First`, `Highest`, `Lowest`, `Mean`, `Median`, `Stdev`, `Percentile`, `Medoid`, `Iqr`,
-/// `Count`, `LastBand*`, `QualityHigh`/`QualityLow`), and GPU compositing via [`FoldGpuExt`].
+/// `Count`, `LastBand*`, `QualityHigh`/`QualityLow`), and GPU compositing via `FoldGpuExt`.
 pub struct MosaicReader<S: CogBlockStore, C: SceneCatalog + ?Sized = dyn SceneCatalog> {
     /// Shared tiler context providing block store, caches, and optional GPU backend.
     pub ctx: Arc<TilerContext<S>>,
@@ -156,6 +158,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         hrefs: &[U],
         geobox: &GeoBox,
         base_opts: &ReadOpts,
+        want_exact_last_band: bool,
     ) -> Result<
         (
             cogzilla_raster::AlignedF32Slab,
@@ -163,12 +166,15 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             SampleType,
             DtypeRule,
             Option<f64>,
+            Option<crate::mosaic::fold::SampledLastBand>,
         ),
         TilerError,
     > {
         let w = geobox.width as usize;
         let h = geobox.height as usize;
         let n = w * h;
+        let north_up =
+            crate::plan::grid::ValidatedGrid::try_new(geobox).is_ok_and(|g| g.is_north_up());
 
         if hrefs.len() == 1 {
             let only_href = hrefs[0].as_ref();
@@ -179,6 +185,85 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             let st = info.sample_type;
             let rule = DtypeRule::of(st);
             let source_nodata = info.nodata;
+            // When `LastBandHigh`/`LastBandLow` compares a wide-dtype (e.g. UInt32/Int32/F64/U64/I64),
+            // unscaled, or resampled score band, sample at source precision so `MosaicReader::read`
+            // selects the exact same winning pixels as HTTP `mosaic/render_ops.rs` (#3354).
+            let needs_exact_score = want_exact_last_band
+                && (st.needs_f64()
+                    || base_opts.unscale
+                    || base_opts.resample != cogzilla_kernel::ResampleMode::Nearest);
+            if needs_exact_score {
+                if !north_up {
+                    return Err(TilerError::BadRequest(
+                        "exact LastBand* pixel selection requires a north-up grid for wide, unscaled, or resampled inputs".into(),
+                    ));
+                }
+                if geobox.width > 4096 || geobox.height > 4096 {
+                    return Err(TilerError::BadRequest(
+                        "last-band score grid exceeds the sampler dimensions".into(),
+                    ));
+                }
+                let bands_1based: Option<Vec<u16>> = match &base_opts.bands {
+                    BandSelection::All => Some(crate::cog_reader::select_default_bands(
+                        reader.cog.index.full_res(),
+                        None,
+                    )),
+                    BandSelection::Indices(v) if !v.is_empty() => Some(v.clone()),
+                    _ => None,
+                };
+                if let Some(bands_1based) = bands_1based {
+                    let nb = bands_1based.len();
+                    let working_bytes = n.saturating_mul(
+                        2 * size_of::<f64>()
+                            + nb.saturating_mul(size_of::<Option<u64>>() + size_of::<f64>())
+                            + size_of::<Option<cogzilla_kernel::pixel_selection::LastBandScore>>(),
+                    ) as u64;
+                    let _bulk = (n > crate::context::BULK_EXPORT_PIXEL_THRESHOLD as usize)
+                        .then(|| ctx.try_acquire_bulk_export_permit(working_bytes))
+                        .transpose()?;
+                    let _lease = (working_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD)
+                        .then(|| {
+                            ctx.working_mem.try_acquire_at(
+                                cogzilla_rt::WorkingMemorySite::BboxRender,
+                                working_bytes,
+                            )
+                        })
+                        .transpose()?;
+                    let cog = ctx.with_nodata(&reader.cog, base_opts.nodata_override);
+                    let req = crate::exact_f64::ExactF64RenderRequest {
+                        bbox: geobox.bounds(),
+                        dst_crs: &geobox.crs,
+                        native_preview: false,
+                        width: geobox.width,
+                        height: geobox.height,
+                        poly_mask: None,
+                        bands_1based: &bands_1based,
+                        resample: base_opts.resample,
+                        nodata_override: None,
+                        unscale: base_opts.unscale,
+                        out_kind: st,
+                        return_mask: true,
+                        as_raw_f64: false,
+                        allow_empty: false,
+                        ortho: &base_opts.ortho,
+                    };
+                    let samples = crate::exact_f64::sample_exact_array(ctx, &cog, &req).await?;
+                    let (slab, scores) = crate::mosaic::fold::SampledLastBand::from_exact_samples(
+                        samples,
+                        nb,
+                        n,
+                        st,
+                        &cog.index,
+                        None,
+                        base_opts.unscale,
+                        base_opts.resample,
+                        true,
+                    );
+                    if let Some(slab) = slab {
+                        return Ok((slab, nb, st, rule, source_nodata, Some(scores)));
+                    }
+                }
+            }
             let buf = reader.read(geobox, base_opts).await?;
             let nb = buf.bands().max(1);
             let is_direct_f32 = matches!(
@@ -216,7 +301,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         }
                     }
                 }
-                return Ok((slab, nb, st, rule, source_nodata));
+                return Ok((slab, nb, st, rule, source_nodata, None));
             }
             let alpha = buf.mask.as_alpha_slice();
             let mut slab = cogzilla_raster::AlignedF32Slab::new_uninit(nb * n);
@@ -236,7 +321,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     }
                 }
             }
-            return Ok((slab, nb, st, rule, source_nodata));
+            return Ok((slab, nb, st, rule, source_nodata, None));
         }
 
         // Multi-asset scene: open each asset concurrently and stack band 1 of each.
@@ -253,42 +338,129 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         } else {
             slots.extend(0..hrefs.len());
         }
-        let futs = slots.into_iter().map(|slot| {
+        let last_pos = slots.len().saturating_sub(1);
+        let futs = slots.into_iter().enumerate().map(|(pos, slot)| {
             let uri = &hrefs[slot];
             let ctx = Arc::clone(ctx);
             let opts = single_opts.clone();
             let uri = uri.as_ref();
+            let is_score_asset = want_exact_last_band && pos == last_pos;
             async move {
-                let reader = CogReader::open(ctx, uri)
+                let reader = CogReader::open(Arc::clone(&ctx), uri)
                     .await
                     .map_err(|e| open_error(uri, e))?;
                 let info = reader.info();
                 let st = info.sample_type;
                 let source_nodata = info.nodata;
+                let needs_exact_score = is_score_asset
+                    && (st.needs_f64()
+                        || opts.unscale
+                        || opts.resample != cogzilla_kernel::ResampleMode::Nearest);
+                if needs_exact_score {
+                    if !north_up {
+                        return Err(TilerError::BadRequest(
+                            "exact LastBand* pixel selection requires a north-up grid for wide, unscaled, or resampled inputs".into(),
+                        ));
+                    }
+                    if geobox.width > 4096 || geobox.height > 4096 {
+                        return Err(TilerError::BadRequest(
+                            "last-band score grid exceeds the sampler dimensions".into(),
+                        ));
+                    }
+                    let working_bytes = n.saturating_mul(
+                        2 * size_of::<f64>()
+                            + (size_of::<Option<u64>>() + size_of::<f64>())
+                            + size_of::<Option<cogzilla_kernel::pixel_selection::LastBandScore>>(),
+                    ) as u64;
+                    let _bulk = (n > crate::context::BULK_EXPORT_PIXEL_THRESHOLD as usize)
+                        .then(|| ctx.try_acquire_bulk_export_permit(working_bytes))
+                        .transpose()?;
+                    let _lease = (working_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD)
+                        .then(|| {
+                            ctx.working_mem.try_acquire_at(
+                                cogzilla_rt::WorkingMemorySite::BboxRender,
+                                working_bytes,
+                            )
+                        })
+                        .transpose()?;
+                    let cog = ctx.with_nodata(&reader.cog, opts.nodata_override);
+                    let req = crate::exact_f64::ExactF64RenderRequest {
+                        bbox: geobox.bounds(),
+                        dst_crs: &geobox.crs,
+                        native_preview: false,
+                        width: geobox.width,
+                        height: geobox.height,
+                        poly_mask: None,
+                        bands_1based: &[1],
+                        resample: opts.resample,
+                        nodata_override: None,
+                        unscale: opts.unscale,
+                        out_kind: st,
+                        return_mask: true,
+                        as_raw_f64: false,
+                        allow_empty: false,
+                        ortho: &opts.ortho,
+                    };
+                    return match crate::exact_f64::sample_exact_array(&ctx, &cog, &req).await {
+                        Ok(samples) => {
+                            let (slab, scores) =
+                                crate::mosaic::fold::SampledLastBand::from_exact_samples(
+                                    samples,
+                                    1,
+                                    n,
+                                    st,
+                                    &cog.index,
+                                    None,
+                                    opts.unscale,
+                                    opts.resample,
+                                    true,
+                                );
+                            let buf = RasterBuffer {
+                                geobox: geobox.clone(),
+                                storage: RasterStorage::ContiguousChw {
+                                    bands: 1,
+                                    data: RasterPlanes::F32(
+                                        slab.unwrap_or_else(|| {
+                                            cogzilla_raster::AlignedF32Slab::new_uninit(0)
+                                        }),
+                                    ),
+                                },
+                                mask: RasterMask::AllValid,
+                                band_meta: vec![BandMeta::default()],
+                            };
+                            Ok(Ok((buf, st, source_nodata, Some(scores))))
+                        }
+                        Err(e @ (TilerError::NotFound(_) | TilerError::OutOfBounds(_))) => {
+                            Ok(Err(e))
+                        }
+                        Err(e) => Err(e),
+                    };
+                }
                 // Out of bounds is held back, so a sibling's failed open (an error) wins over it.
                 match reader.read(geobox, &opts).await {
-                    Ok(buf) => Ok::<_, TilerError>(Ok((buf, st, source_nodata))),
+                    Ok(buf) => Ok::<_, TilerError>(Ok((buf, st, source_nodata, None))),
                     Err(e @ (TilerError::NotFound(_) | TilerError::OutOfBounds(_))) => Ok(Err(e)),
                     Err(e) => Err(e),
                 }
             }
         });
-        let bufs = try_join_all(futs)
+        let mut bufs = try_join_all(futs)
             .await?
             .into_iter()
             .collect::<Result<Vec<_>, _>>()?;
         let nb = bufs.len();
         let st = bufs
             .first()
-            .map(|(_, s, _)| *s)
+            .map(|(_, s, _, _)| *s)
             .unwrap_or(SampleType::Float32);
-        let rule: DtypeRule = bufs.iter().map(|(_, s, _)| *s).collect();
+        let rule: DtypeRule = bufs.iter().map(|(_, s, _, _)| *s).collect();
         // `LastBand*` compares the last stacked band, so take declared nodata from the last asset
         // (identical to `first()` for single-asset scenes).
-        let source_nodata = bufs.last().and_then(|(_, _, nd)| *nd);
+        let source_nodata = bufs.last().and_then(|(_, _, nd, _)| *nd);
+        let exact_scores = bufs.last_mut().and_then(|(_, _, _, sc)| sc.take());
         let mut slab = cogzilla_raster::AlignedF32Slab::new_uninit(nb * n);
         let dst = slab.as_mut_slice();
-        for (b, (buf, _, _)) in bufs.into_iter().enumerate() {
+        for (b, (buf, _, _, _)) in bufs.into_iter().enumerate() {
             let out = &mut dst[b * n..(b + 1) * n];
             let alpha = buf.mask.as_alpha_slice();
             if let Some(p) = buf.band_as_f32(0)
@@ -306,7 +478,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 }
             }
         }
-        Ok((slab, nb, st, rule, source_nodata))
+        Ok((slab, nb, st, rule, source_nodata, exact_scores))
     }
 
     pub(super) async fn catalog_scene_hrefs(
@@ -537,6 +709,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let mut ahead =
             initial_mosaic_ahead(method, !is_bulk && method != Selection::First, max_ahead);
         let scene_read_opts_ref = &scene_read_opts;
+        let want_exact_last_band = method.by_last_band() && post_exprs.is_none();
         loop {
             {
                 let pass_hrefs: &[SceneUris] = &scene_hrefs;
@@ -548,7 +721,11 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     let opts = scene_read_opts_ref.clone();
                     Some(async move {
                         let res = TilerContext::<S>::scope_bulk_export(Self::read_scene_planes(
-                            &ctx, hrefs, scene_grid, &opts,
+                            &ctx,
+                            hrefs,
+                            scene_grid,
+                            &opts,
+                            want_exact_last_band,
                         ))
                         .await;
                         (hrefs, res)
@@ -565,7 +742,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         let Some(item) = tracker.observe_render(res, hrefs, tolerate)? else {
                             continue;
                         };
-                        let (mut slab, raw_nb, mut st, mut scene_rule, source_nodata) = item;
+                        let (mut slab, raw_nb, mut st, mut scene_rule, source_nodata, exact_scores) =
+                            item;
                         let mut flat_raw = slab.as_mut_slice();
                         if require_all_valid {
                             crate::bbox::mask_expression_outputs(flat_raw, n_px);
@@ -713,7 +891,9 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                                 scene_rule,
                                 integer,
                                 absent,
-                                None,
+                                exact_scores
+                                    .as_ref()
+                                    .map(crate::mosaic::fold::SampledLastBand::borrowed),
                             )
                         } else if expr_flat.is_some() && method.accepts_quality_expr() {
                             open.push_scene_with_score_planes(
@@ -758,18 +938,13 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let (selected, sample_type, gpu_used): (Option<Selected<f32>>, SampleType, bool) =
             match closed {
                 Some(c) => {
-                    let (f, _first_st, widest_st) = c.into_parts();
-                    if let Some(gpu_sel) =
-                        f.try_gpu_composite(&self.ctx, geobox.width, geobox.height)
-                    {
-                        (Some(gpu_sel), widest_st, true)
-                    } else {
-                        (
-                            block_in_place_if_multithread(n_px >= 65_536, move || f.finish()),
-                            widest_st,
-                            false,
-                        )
-                    }
+                    let (sel, _first_st, widest_st, gpu_used) = c.finish_with_backend(
+                        &self.ctx,
+                        geobox.width,
+                        geobox.height,
+                        n_px >= 65_536,
+                    );
+                    (sel, widest_st, gpu_used)
                 }
                 None => (None, SampleType::Float32, false),
             };

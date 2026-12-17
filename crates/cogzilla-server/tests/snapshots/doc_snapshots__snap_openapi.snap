@@ -428,7 +428,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /cog/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}": {
-      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {width}* {height}* {format}* colormap_2d url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {width}* {height}* {format}* colormap_2d url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render sized Cloud Optimized GeoTIFF bounding-box crop",
       "tags": [
@@ -524,7 +524,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /cog/preview": {
-      "parameters": "colormap_2d url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs format",
+      "parameters": "colormap_2d url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size dst_crs width height format",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render Cloud Optimized GeoTIFF preview (auto format)",
       "tags": [
@@ -532,7 +532,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /cog/preview.{format}": {
-      "parameters": "{format}* colormap_2d url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs",
+      "parameters": "{format}* colormap_2d url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size dst_crs width height",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render Cloud Optimized GeoTIFF preview",
       "tags": [
@@ -540,7 +540,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /cog/preview/{width}x{height}.{format}": {
-      "parameters": "{width}* {height}* {format}* colormap_2d url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs",
+      "parameters": "{width}* {height}* {format}* colormap_2d url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size dst_crs",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render sized Cloud Optimized GeoTIFF preview",
       "tags": [
@@ -780,7 +780,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /mosaic/{name}/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}": {
-      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {width}* {height}* {format}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {width}* {height}* {format}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render sized Mosaic Catalog bounding-box crop",
       "tags": [
@@ -980,7 +980,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /mosaicjson/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}": {
-      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {width}* {height}* {format}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {width}* {height}* {format}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render sized MosaicJSON bounding-box crop",
       "tags": [
@@ -1332,7 +1332,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /stac/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}": {
-      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {width}* {height}* {format}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {width}* {height}* {format}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render sized SpatioTemporal Asset Catalog bounding-box crop",
       "tags": [
@@ -1396,7 +1396,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /stac/preview": {
-      "parameters": "url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs format",
+      "parameters": "url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size dst_crs width height format",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render SpatioTemporal Asset Catalog preview (auto format)",
       "tags": [
@@ -1404,7 +1404,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /stac/preview.{format}": {
-      "parameters": "{format}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs",
+      "parameters": "{format}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size dst_crs width height",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render SpatioTemporal Asset Catalog preview",
       "tags": [
@@ -1412,7 +1412,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /stac/preview/{width}x{height}.{format}": {
-      "parameters": "{width}* {height}* {format}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs",
+      "parameters": "{width}* {height}* {format}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size dst_crs",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render sized SpatioTemporal Asset Catalog preview",
       "tags": [
@@ -1564,7 +1564,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/bbox/{minx},{miny},{maxx},{maxy}.{format}": {
-      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height variables uv_frame",
+      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs variables uv_frame dst_crs max_size width height",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render Zarr bounding-box crop",
       "tags": [
@@ -1572,7 +1572,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}": {
-      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {width}* {height}* {format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height variables uv_frame",
+      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {width}* {height}* {format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs variables uv_frame dst_crs max_size",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render sized Zarr bounding-box crop",
       "tags": [
@@ -1676,7 +1676,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/preview": {
-      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs format",
+      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size dst_crs width height format",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render Zarr preview (auto format)",
       "tags": [
@@ -1684,7 +1684,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/preview.{format}": {
-      "parameters": "{format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs",
+      "parameters": "{format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size dst_crs width height",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render Zarr preview",
       "tags": [
@@ -1692,7 +1692,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/preview/{width}x{height}.{format}": {
-      "parameters": "{width}* {height}* {format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs",
+      "parameters": "{width}* {height}* {format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size dst_crs",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render sized Zarr preview",
       "tags": [
@@ -1848,7 +1848,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "POST /cog/feature/{width}x{height}.{format}": {
-      "parameters": "{width}* {height}* {format}* url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "parameters": "{width}* {height}* {format}* url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size",
       "requestBody": {
         "content": {
           "application/json": {
@@ -1974,7 +1974,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "POST /mosaic/{name}/feature/{width}x{height}.{format}": {
-      "parameters": "{width}* {height}* {format}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "parameters": "{width}* {height}* {format}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size",
       "requestBody": {
         "content": {
           "application/json": {
@@ -2082,7 +2082,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "POST /mosaicjson/feature/{width}x{height}.{format}": {
-      "parameters": "{width}* {height}* {format}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "parameters": "{width}* {height}* {format}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size",
       "requestBody": {
         "content": {
           "application/json": {
@@ -2208,7 +2208,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "POST /stac/feature/{width}x{height}.{format}": {
-      "parameters": "{width}* {height}* {format}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "parameters": "{width}* {height}* {format}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size",
       "requestBody": {
         "content": {
           "application/json": {
@@ -2316,7 +2316,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "POST /zarr/feature/{width}x{height}.{format}": {
-      "parameters": "{width}* {height}* {format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "parameters": "{width}* {height}* {format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size",
       "requestBody": {
         "content": {
           "application/json": {

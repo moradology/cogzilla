@@ -600,10 +600,17 @@ impl<T: Sample> Fold<T> {
                     Selection::First | Selection::Highest | Selection::Lowest => {
                         State::Kept(vec![T::NAN; len])
                     }
-                    Selection::LastBandLow | Selection::LastBandHigh => State::LastBand {
-                        kept: vec![T::NAN; len.saturating_sub(pixels)],
-                        scores: vec![LastBandScore::Float(f64::NAN); len.saturating_sub(pixels)],
-                    },
+                    Selection::LastBandLow | Selection::LastBandHigh => {
+                        if bands < 2 {
+                            return Err(PixelSelectionError(
+                                "pixel_selection by the last band needs at least two bands in every scene".into(),
+                            ));
+                        }
+                        State::LastBand {
+                            kept: vec![T::NAN; len - pixels],
+                            scores: vec![LastBandScore::Float(f64::NAN); len - pixels],
+                        }
+                    }
                     Selection::Mean => State::Moments {
                         anchor: Vec::new(),
                         sum: vec![0.0; len],

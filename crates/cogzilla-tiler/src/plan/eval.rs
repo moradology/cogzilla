@@ -5,14 +5,20 @@
 use cogzilla_codec::AlignedF32Slab;
 use cogzilla_kernel::{DemAlgorithm, LuptonParams, SpectralExpr};
 
-/// Pointwise scalar operation shared across Zarr and pgSTAC algorithm evaluators (#3365).
-#[cfg(feature = "zarr")]
+/// Pointwise scalar operation shared across Zarr and pgSTAC algorithm evaluators (#3365, #3366).
+#[cfg(any(
+    feature = "zarr",
+    all(feature = "mosaic", feature = "zonal", not(target_arch = "wasm32"))
+))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum PointOp {
-    WrapCast,
+    Cast(cogzilla_raster::SampleType),
     WrapCeil,
     WrapFloor,
+    #[cfg(feature = "zarr")]
     Bitonal32(f32),
+    #[cfg(all(feature = "mosaic", feature = "zonal", not(target_arch = "wasm32")))]
+    Bitonal64(f64),
 }
 
 /// Evaluate a [`PointOp`] over a scalar `f32` plane, preserving non-finite values as `f32::NAN`.
@@ -23,14 +29,108 @@ pub(crate) fn eval_point_op_f32(src: &[f32], op: PointOp) -> Vec<f32> {
     for (dst, &v) in out.iter_mut().zip(src) {
         if v.is_finite() {
             *dst = match op {
-                PointOp::WrapCast => crate::algorithm_math::wrap_u8_f32(v),
+                PointOp::Cast(target) => {
+                    crate::array_type::astype_exact_f64(target, f64::from(v)) as f32
+                }
                 PointOp::WrapCeil => crate::algorithm_math::wrap_u8_f32(v.ceil()),
                 PointOp::WrapFloor => crate::algorithm_math::wrap_u8_f32(v.floor()),
                 PointOp::Bitonal32(threshold) => crate::algorithm_math::bitonal_f32(v, threshold),
+                #[cfg(all(feature = "mosaic", feature = "zonal", not(target_arch = "wasm32")))]
+                PointOp::Bitonal64(threshold) => {
+                    crate::algorithm_math::bitonal_f32(v, threshold as f32)
+                }
             };
         }
     }
     out
+}
+
+/// Evaluate a [`PointOp`] over a scalar `f64` plane (pgSTAC statistics domain; #3366).
+#[cfg(all(feature = "mosaic", feature = "zonal", not(target_arch = "wasm32")))]
+pub(crate) fn eval_point_op_f64(src: &[f64], op: PointOp) -> Vec<f64> {
+    src.iter()
+        .map(|&v| match op {
+            PointOp::WrapCast => crate::algorithm_math::wrap_u8_f64(v),
+            PointOp::WrapCeil => crate::algorithm_math::wrap_u8_f64(v.ceil()),
+            PointOp::WrapFloor => crate::algorithm_math::wrap_u8_f64(v.floor()),
+            PointOp::Bitonal64(threshold) => crate::algorithm_math::bitonal_f64(v, threshold),
+            #[cfg(feature = "zarr")]
+            PointOp::Bitonal32(threshold) => {
+                crate::algorithm_math::bitonal_f64(v, f64::from(threshold))
+            }
+        })
+        .collect()
+}
+
+/// Cross-band statistical reduction over `f64` planes (pgSTAC statistics domain; #3366).
+#[cfg(all(feature = "mosaic", feature = "zonal", not(target_arch = "wasm32")))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum BandReduceOp {
+    Min,
+    Max,
+    Sum,
+    Mean,
+    Median,
+    Std,
+    Var,
+}
+
+#[cfg(all(feature = "mosaic", feature = "zonal", not(target_arch = "wasm32")))]
+impl BandReduceOp {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::Sum => "sum",
+            Self::Mean => "mean",
+            Self::Median => "median",
+            Self::Std => "std",
+            Self::Var => "var",
+        }
+    }
+
+    pub(crate) fn eval_f64(self, bands: &[Vec<f64>]) -> Vec<f64> {
+        let n = bands.len();
+        let len = bands.first().map_or(0, Vec::len);
+        let mut values = Vec::with_capacity(n);
+        (0..len)
+            .map(|i| {
+                values.clear();
+                values.extend(bands.iter().map(|b| b[i]).filter(|v| !v.is_nan()));
+                if values.is_empty() {
+                    return f64::NAN;
+                }
+                match self {
+                    Self::Min => values.iter().copied().fold(f64::INFINITY, f64::min),
+                    Self::Max => values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                    Self::Sum => values.iter().sum(),
+                    Self::Mean => values.iter().sum::<f64>() / values.len() as f64,
+                    Self::Median => {
+                        values.sort_by(f64::total_cmp);
+                        let m = values.len() / 2;
+                        if values.len() % 2 == 1 {
+                            values[m]
+                        } else {
+                            (values[m - 1] + values[m]) / 2.0
+                        }
+                    }
+                    Self::Std | Self::Var => {
+                        if values.len() < 2 {
+                            return f64::NAN;
+                        }
+                        let mean = values.iter().sum::<f64>() / values.len() as f64;
+                        let var = values.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>()
+                            / (values.len() - 1) as f64;
+                        if matches!(self, Self::Std) {
+                            var.sqrt()
+                        } else {
+                            var
+                        }
+                    }
+                }
+            })
+            .collect()
+    }
 }
 
 /// Pending post-sampling / post-composite mathematical operation over materialized `f32` planes.

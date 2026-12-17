@@ -146,6 +146,16 @@ pub(super) async fn handle_tile(
             let (bytes, ct, auto_etag) =
                 stac_tile_in_its_type(engine, stac_array.clone(), stac_source, async {
                     let mut pq_stac = pq;
+                    let Some((z, x, y, sc, ext)) = parsed_xyz else {
+                        return Err(TilerError::BadRequest("invalid z/x/y tile coord".into()));
+                    };
+                    crate::http::ogc::prevalidate_tile_grid_for_tms(
+                        &pq_stac,
+                        TileCoord::new(z, x, y),
+                        sc,
+                        ext,
+                        tms,
+                    )?;
                     let r = open_stac_tile_plan_for_render(
                         engine,
                         plan,
@@ -154,9 +164,6 @@ pub(super) async fn handle_tile(
                         true,
                     )
                     .await?;
-                    let Some((z, x, y, sc, ext)) = parsed_xyz else {
-                        return Err(TilerError::BadRequest("invalid z/x/y tile coord".into()));
-                    };
                     let all_cog = r
                         .assets
                         .iter()

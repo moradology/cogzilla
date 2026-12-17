@@ -41,6 +41,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         Some((tile, fmt))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn render_fast_xyz_scenes<H, U>(
         &self,
         scenes: &[H],
@@ -49,6 +50,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         fmt: OutputFormat,
         plan: &RenderPlan,
         with_report: bool,
+        probe_unfilled: bool,
     ) -> Result<MosaicRenderReport, TilerError>
     where
         H: AsRef<[U]>,
@@ -62,6 +64,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     path: RenderPath::FusedCpu,
                 },
                 failed_assets: Vec::new(),
+                has_unfilled_pixels: true,
             });
         }
 
@@ -82,12 +85,13 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             },
             unscale: plan.unscale,
         };
-        let (raw, failed_assets, path) = if with_report {
+        let (raw, failed_assets, path, has_unfilled_pixels) = if with_report {
             self.ctx
-                .render_mosaic_scenes_style_with_report_and_path(
+                .render_mosaic_scenes_style_with_coverage(
                     scenes,
                     dispatch,
                     self.query.tolerate_asset_failure,
+                    probe_unfilled,
                 )
                 .await?
         } else {
@@ -99,7 +103,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     self.query.tolerate_asset_failure,
                 )
                 .await?;
-            (raw, Vec::new(), path)
+            (raw, Vec::new(), path, false)
         };
         let output = if !needs_rgba_post {
             EncodedOutput {
@@ -131,6 +135,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         Ok(MosaicRenderReport {
             output,
             failed_assets,
+            has_unfilled_pixels,
         })
     }
 
@@ -141,6 +146,20 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         scenes: &[Vec<String>],
         geobox: &GeoBox,
         plan: &RenderPlan,
+    ) -> Result<Option<MosaicRenderReport>, TilerError> {
+        self.try_render_fast_scenes_with_coverage(scenes, geobox, plan, false)
+            .await
+    }
+
+    /// Like [`Self::try_render_fast_scenes`], tracking exact pre-encoding pixel coverage when
+    /// `probe_unfilled` is `true` so callers can retry unpruned catalog scenes without decoding
+    /// encoded tile bytes (#3354).
+    pub async fn try_render_fast_scenes_with_coverage(
+        &self,
+        scenes: &[Vec<String>],
+        geobox: &GeoBox,
+        plan: &RenderPlan,
+        probe_unfilled: bool,
     ) -> Result<Option<MosaicRenderReport>, TilerError> {
         if scenes.len() > crate::mosaic::engine::MAX_MOSAIC_SCENES_PER_TILE
             || (plan.color_formula.is_some() && scenes.iter().any(|s| s.len() > 1))
@@ -153,7 +172,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         // Classify after the deferrals above: `LastBand*` folds drop the quality band, so a 2- or
         // 4-band selection is a legal image on the general path.
         crate::output::product::ValidatedProduct::classify(&plan.style, &plan.format)?;
-        if (scenes.len() > 1 || scenes.first().is_some_and(|s| s.len() > 1))
+        if (probe_unfilled || scenes.len() > 1 || scenes.first().is_some_and(|s| s.len() > 1))
             && let Some(report) = self
                 .try_render_integer_selection(Some(scenes), geobox, plan)
                 .await?
@@ -161,8 +180,16 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             return Ok(Some(report));
         }
         Ok(Some(
-            self.render_fast_xyz_scenes(scenes, tile, geobox.width, fmt, plan, true)
-                .await?,
+            self.render_fast_xyz_scenes(
+                scenes,
+                tile,
+                geobox.width,
+                fmt,
+                plan,
+                true,
+                probe_unfilled,
+            )
+            .await?,
         ))
     }
 
@@ -493,9 +520,15 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let Some((samples, nb)) = fold.and_then(IntegerFold::finish) else {
             return Ok(None);
         };
+        let has_unfilled_pixels = match &samples {
+            crate::exact_f64::ExactSamples::Signed(v) => v.iter().any(Option::is_none),
+            crate::exact_f64::ExactSamples::Unsigned(v) => v.iter().any(Option::is_none),
+            crate::exact_f64::ExactSamples::Float(v) => v.iter().any(|x| x.is_nan()),
+        };
         req.return_mask = plan.return_mask;
         Ok(Some(MosaicRenderReport {
             failed_assets: tracker.failed_assets,
+            has_unfilled_pixels,
             output: EncodedOutput {
                 bytes: samples.encode(&req, first_index.as_deref(), nb),
                 content_type: raster_content_type(OutputFormat::NpyF64),

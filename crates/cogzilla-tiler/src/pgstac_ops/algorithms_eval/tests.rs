@@ -284,3 +284,52 @@ fn rgb_luma_uses_exact_integer_weights() {
     assert_eq!(out[0][0], 0.);
     assert!(out[0][1].is_nan());
 }
+
+#[test]
+fn band_reduce_sample_variance_and_singleton_nan_3366() {
+    // [2, 4, NaN] -> ddof=1 sample variance = 2.0, std = sqrt(2.0)
+    let (var_out, _) = BandAlgorithm::Var
+        .apply(
+            vec![vec![2.0], vec![4.0], vec![f64::NAN]],
+            false,
+            1,
+            (1.0, 1.0),
+        )
+        .unwrap();
+    assert!((var_out[0][0] - 2.0).abs() < 1e-12);
+    let (std_out, _) = BandAlgorithm::Std
+        .apply(
+            vec![vec![2.0], vec![4.0], vec![f64::NAN]],
+            false,
+            1,
+            (1.0, 1.0),
+        )
+        .unwrap();
+    assert!((std_out[0][0] - 2.0_f64.sqrt()).abs() < 1e-12);
+    // Singleton valid band -> NaN
+    let (single_var, _) = BandAlgorithm::Var
+        .apply(vec![vec![5.0]], false, 1, (1.0, 1.0))
+        .unwrap();
+    assert!(single_var[0][0].is_nan());
+}
+
+#[test]
+fn one_sided_gradient_quadratic_surface_3366() {
+    // z = x^2 + 10*y^2 on a 3x3 grid (x in 0..3, y in 0..3):
+    // numpy.gradient(edge_order=1): dz/dx = [1, 2, 3], dz/dy = [10, 20, 30].
+    let mut z = Vec::with_capacity(9);
+    for y in 0..3 {
+        for x in 0..3 {
+            z.push((x * x + 10 * y * y) as f64);
+        }
+    }
+    let (slope, _) = BandAlgorithm::Slope { buffer: 0, z: 1.0 }
+        .apply(vec![z], false, 3, (1.0, 1.0))
+        .unwrap();
+    // Center (1,1): dz/dx = 2, dz/dy = 20 -> hypot(2, 20).atan().to_degrees()
+    let expected_center = 2.0_f64.hypot(20.0).atan().to_degrees();
+    assert!((slope[0][4] - expected_center).abs() < 1e-4);
+    // Corner (0,0): one-sided dz/dx = 1, dz/dy = 10 -> hypot(1, 10).atan().to_degrees()
+    let expected_corner = 1.0_f64.hypot(10.0).atan().to_degrees();
+    assert!((slope[0][0] - expected_corner).abs() < 1e-4);
+}

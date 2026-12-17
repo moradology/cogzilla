@@ -2308,6 +2308,202 @@ async fn mosaicjson_reader_limits_unique_dateline_scenes() {
     }
 }
 
+#[tokio::test]
+async fn mosaic_reader_last_band_high_uses_exact_u32_scores_and_rejects_one_band_3354() {
+    use cogzilla_kernel::ResampleMode;
+
+    let bounds = [-10.0, 40.0, -9.0, 41.0];
+    let make_u32_2band = |payload: u32, score: u32| {
+        GeoTiffBuilder::new(2, 2).bounds(bounds).build_raw(
+            2,
+            GeoTiffSample::U32,
+            GeoTiffLayout::Chunky,
+            |buf| {
+                for _ in 0..4 {
+                    buf.extend_from_slice(&payload.to_le_bytes());
+                    buf.extend_from_slice(&score.to_le_bytes());
+                }
+            },
+        )
+    };
+    let make_u32_1band = |payload: u32| {
+        GeoTiffBuilder::new(2, 2).bounds(bounds).build_raw(
+            1,
+            GeoTiffSample::U32,
+            GeoTiffLayout::Chunky,
+            |buf| {
+                for _ in 0..4 {
+                    buf.extend_from_slice(&payload.to_le_bytes());
+                }
+            },
+        )
+    };
+
+    let store = MemoryByteStore::new();
+    // Both 16_777_216 and 16_777_217 round to 16_777_216.0 in f32!
+    store.insert("mem://low.tif", make_u32_2band(40, 16_777_216));
+    store.insert("mem://high.tif", make_u32_2band(220, 16_777_217));
+    store.insert("mem://tie.tif", make_u32_2band(99, 16_777_217));
+    store.insert("mem://oneband.tif", make_u32_1band(55));
+    let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 2, 2).unwrap();
+    let opts = ReadOpts {
+        resample: ResampleMode::Nearest,
+        ..Default::default()
+    };
+
+    // 1. Both catalog orders must select payload 220 (exact score 16_777_217 > 16_777_216).
+    for order in [
+        ["mem://low.tif", "mem://high.tif"],
+        ["mem://high.tif", "mem://low.tif"],
+    ] {
+        let cat = Arc::new(InMemoryCatalog::new(
+            order
+                .iter()
+                .enumerate()
+                .map(|(i, uri)| SceneEntry {
+                    uri: (*uri).into(),
+                    bbox_3857: wgs84_bbox_to_3857(bounds),
+                    priority: (i + 1) as i64,
+                })
+                .collect(),
+        ));
+        let reader = MosaicReader::new(
+            Arc::clone(&ctx),
+            cat,
+            MosaicQuery {
+                pixel_selection: Selection::LastBandHigh,
+                ..Default::default()
+            },
+        );
+        let buf = reader
+            .read(&geobox, &opts)
+            .await
+            .expect("exact last_band_high read");
+        assert_eq!(buf.bands(), 1);
+        let plane = buf.band_as_f32(0).expect("band 0");
+        assert!(
+            plane.iter().all(|&v| v == 220.0),
+            "order {order:?}: expected 220.0 from exact u32 score 16_777_217, got {plane:?}"
+        );
+    }
+
+    // 2. Exact tie on 16_777_217 preserves catalog order (higher-priority first scene wins).
+    let tie_cat = Arc::new(InMemoryCatalog::new(vec![
+        SceneEntry {
+            uri: "mem://tie.tif".into(),
+            bbox_3857: wgs84_bbox_to_3857(bounds),
+            priority: 2,
+        },
+        SceneEntry {
+            uri: "mem://high.tif".into(),
+            bbox_3857: wgs84_bbox_to_3857(bounds),
+            priority: 1,
+        },
+    ]));
+    let tie_reader = MosaicReader::new(
+        Arc::clone(&ctx),
+        tie_cat,
+        MosaicQuery {
+            pixel_selection: Selection::LastBandHigh,
+            ..Default::default()
+        },
+    );
+    let tie_buf = tie_reader.read(&geobox, &opts).await.expect("tie read");
+    let tie_plane = tie_buf.band_as_f32(0).expect("band 0");
+    assert!(
+        tie_plane.iter().all(|&v| v == 99.0),
+        "expected catalog-first 99.0 on exact tie, got {tie_plane:?}"
+    );
+
+    // 3. 1-band LastBandHigh must return a clean BadRequest error instead of panicking.
+    let one_cat = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
+        uri: "mem://oneband.tif".into(),
+        bbox_3857: wgs84_bbox_to_3857(bounds),
+        priority: 1,
+    }]));
+    let one_reader = MosaicReader::new(
+        ctx,
+        one_cat,
+        MosaicQuery {
+            pixel_selection: Selection::LastBandHigh,
+            ..Default::default()
+        },
+    );
+    let err = one_reader.read(&geobox, &opts).await.unwrap_err();
+    assert!(
+        matches!(err, TilerError::BadRequest(ref m) if m.contains("at least two bands")),
+        "expected clean BadRequest for 1-band LastBandHigh, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn fast_coverage_probe_preserves_exact_u64_and_detects_holes_3354() {
+    use cogzilla_kernel::ResampleMode;
+
+    const EXACT_U64: u64 = 9_007_199_254_740_993;
+    let bounds_3857 = [
+        -20_037_508.342_789_244,
+        -20_037_508.342_789_244,
+        20_037_508.342_789_244,
+        20_037_508.342_789_244,
+    ];
+    let geobox = GeoBox::from_bbox(bounds_3857, CrsModel::WEB_MERCATOR, 256, 256).unwrap();
+    // 1-scene UInt64 COG with 3 valid quadrants (EXACT_U64) and 1 nodata quadrant (0).
+    let u64_tif = GeoTiffBuilder::new(2, 2)
+        .bounds(bounds_3857)
+        .epsg(3857)
+        .nodata(Some(0.0))
+        .build_raw(1, GeoTiffSample::U64, GeoTiffLayout::Chunky, |buf| {
+            for v in [EXACT_U64, EXACT_U64, EXACT_U64, 0u64] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        });
+    let store = MemoryByteStore::new();
+    store.insert("mem://u64_hole.tif", u64_tif);
+    let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
+    let cat = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
+        uri: "mem://u64_hole.tif".into(),
+        bbox_3857: bounds_3857,
+        priority: 1,
+    }]));
+    let reader = MosaicReader::new(ctx, cat, MosaicQuery::default());
+    let mut plan = RenderPlan::new(
+        RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 1.0),
+            colormap: ColormapName::Grayscale,
+        },
+        TilerOutputFormat::Raster(OutputFormat::NpyF64),
+    );
+    plan.resample = ResampleMode::Nearest;
+    plan.return_mask = true;
+    let scenes = vec![vec!["mem://u64_hole.tif".to_string()]];
+    let report = reader
+        .try_render_fast_scenes_with_coverage(&scenes, &geobox, &plan, true)
+        .await
+        .expect("probe render")
+        .expect("fast path eligible");
+    assert!(
+        report.has_unfilled_pixels,
+        "coverage probe must report unfilled nodata hole"
+    );
+    let parsed = cogzilla_raster::parse_npy_header(&report.output.bytes).expect("valid npy");
+    assert!(
+        parsed.descr.contains("u8"),
+        "expected exact <u8 dtype, got {}",
+        parsed.descr
+    );
+    let vals: Vec<u64> = report.output.bytes[parsed.data_offset..]
+        .chunks_exact(8)
+        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(
+        vals[0], EXACT_U64,
+        "exact UInt64 must survive coverage probe"
+    );
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn mosaic_geotiff_omits_packed_nodata_on_unscale_and_derived_and_masks_spectral_nan_3353() {
