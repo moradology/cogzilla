@@ -41,6 +41,11 @@ fn canon_f64_bits(v: f64) -> u64 {
 ///
 /// Rejects empty, malformed RFC 3986 schemes, and `"file"` (to prevent shadowing local path
 /// handling).
+pub(super) fn next_scheme_mount_id() -> u64 {
+    static NEXT_SCHEME_MOUNT_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_SCHEME_MOUNT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 pub(super) fn normalize_custom_scheme(raw: &str) -> Result<String, IoError> {
     let trimmed = raw.trim().strip_suffix("://").unwrap_or(raw.trim());
     let lower = trimmed.to_ascii_lowercase();
@@ -196,7 +201,7 @@ pub(super) struct CogStoreInner {
     /// Optional catch-all fallback [`crate::ByteStore`] for any URI whose scheme is not
     /// explicitly matched in `scheme_stores` (configured via [`crate::CogStoreBuilder::fallback_store`]
     /// or [`CogStore::from_byte_store`]). Still subject to `CogStore::allowlist`.
-    pub(super) fallback_store: Option<Arc<dyn crate::erased::ErasedByteStore>>,
+    pub(super) fallback_store: Option<(u64, Arc<dyn crate::erased::ErasedByteStore>)>,
 }
 
 impl crate::budget::EvictTarget for CogStore {
@@ -362,6 +367,7 @@ impl CogStore {
             .datasets_by_uri
             .with_value(uri, |e| e.view.source.clone())
             .flatten()
+            && !matches!(src, CogSource::LocalFile { .. })
         {
             return Ok(src);
         }
@@ -898,7 +904,7 @@ impl CogStore {
         self.inner
             .fallback_store
             .as_ref()
-            .map(|s| (None, Arc::clone(s)))
+            .map(|(mid, s)| (Some(*mid), Arc::clone(s)))
     }
 
     pub(super) fn custom_scheme_store(
@@ -908,7 +914,9 @@ impl CogStore {
         self.custom_scheme_entry(uri).map(|(_, s)| s)
     }
 
-    fn custom_scheme_mount_id(&self, uri: &str) -> Option<u64> {
+    /// Monotonic mount/provider ID for `uri` when routed through a mounted scheme or fallback
+    /// provider (#3400).
+    pub fn custom_scheme_mount_id(&self, uri: &str) -> Option<u64> {
         self.custom_scheme_entry(uri).and_then(|(mid, _)| mid)
     }
 
@@ -935,9 +943,8 @@ impl CogStore {
         scheme: &str,
         store: Arc<dyn crate::erased::ErasedByteStore>,
     ) -> Result<(), IoError> {
-        static NEXT_SCHEME_MOUNT_ID: AtomicU64 = AtomicU64::new(1);
         let normalized = normalize_custom_scheme(scheme)?;
-        let mount_id = NEXT_SCHEME_MOUNT_ID.fetch_add(1, Ordering::Relaxed);
+        let mount_id = next_scheme_mount_id();
         let mut evicted_views: Vec<Arc<OpenedCog>> = Vec::new();
         let scheme_prefix = format!("{normalized}://");
         // Detach any in-flight opens for `<scheme>://` so new callers cannot join a prior

@@ -587,6 +587,17 @@ impl<S: ByteStore> ByteStore for ByteStoreBlockAdapter<S> {
         self.0.head_validator(uri)
     }
 
+    fn head_validator_probe(
+        &self,
+        uri: &str,
+    ) -> impl Future<Output = Result<cogzilla_io::HeadProbe, IoError>> + MaybeSend {
+        self.0.head_validator_probe(uri)
+    }
+
+    fn provider_mount_id(&self, uri: &str) -> Option<u64> {
+        self.0.provider_mount_id(uri)
+    }
+
     fn get_object_conditional(
         &self,
         uri: &str,

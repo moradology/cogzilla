@@ -95,6 +95,15 @@ pub trait ErasedByteStore: MaybeSend + MaybeSync + 'static {
     /// Cheaply probe a URI for a freshness validator string.
     fn head_validator<'a>(&'a self, uri: &'a str) -> IoBoxFuture<'a, Option<String>>;
 
+    /// Typed freshness probe distinguishing confirmed absence, unsupported HEAD, and errors (#3400).
+    fn head_validator_probe<'a>(
+        &'a self,
+        uri: &'a str,
+    ) -> IoBoxFuture<'a, Result<crate::HeadProbe, IoError>>;
+
+    /// Monotonic provider/mount generation for `uri`, if any (#3400).
+    fn provider_mount_id(&self, uri: &str) -> Option<u64>;
+
     /// Conditionally fetch a full object capped at `max_bytes`.
     fn get_object_conditional<'a>(
         &'a self,
@@ -207,6 +216,17 @@ impl<S: ByteStore> ErasedByteStore for S {
 
     fn head_validator<'a>(&'a self, uri: &'a str) -> IoBoxFuture<'a, Option<String>> {
         Box::pin(ByteStore::head_validator(self, uri))
+    }
+
+    fn head_validator_probe<'a>(
+        &'a self,
+        uri: &'a str,
+    ) -> IoBoxFuture<'a, Result<crate::HeadProbe, IoError>> {
+        Box::pin(ByteStore::head_validator_probe(self, uri))
+    }
+
+    fn provider_mount_id(&self, uri: &str) -> Option<u64> {
+        ByteStore::provider_mount_id(self, uri)
     }
 
     fn get_object_conditional<'a>(
@@ -384,6 +404,19 @@ impl ByteStore for DynByteStore {
         let store = Arc::clone(&self.0);
         let uri = uri.to_string();
         async move { store.head_validator(&uri).await }
+    }
+
+    fn head_validator_probe(
+        &self,
+        uri: &str,
+    ) -> impl Future<Output = Result<crate::HeadProbe, IoError>> + MaybeSend {
+        let store = Arc::clone(&self.0);
+        let uri = uri.to_string();
+        async move { store.head_validator_probe(&uri).await }
+    }
+
+    fn provider_mount_id(&self, uri: &str) -> Option<u64> {
+        self.0.provider_mount_id(uri)
     }
 
     fn get_object_conditional(

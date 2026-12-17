@@ -198,6 +198,18 @@ impl ByteStore for PyByteStore {
     fn store_id(&self) -> u64 {
         dispatch_store!(self, s => s.store_id())
     }
+
+    fn head_validator_probe(
+        &self,
+        uri: &str,
+    ) -> impl Future<Output = Result<cogzilla_tiler::HeadProbe, IoError>> + MaybeSend {
+        let (this, uri) = (self.clone(), uri.to_string());
+        async move { dispatch_store!(this, s => s.head_validator_probe(&uri).await) }
+    }
+
+    fn provider_mount_id(&self, uri: &str) -> Option<u64> {
+        dispatch_store!(self, s => s.provider_mount_id(uri))
+    }
 }
 
 /// Explicitly forwards [`CogBlockStore`] methods (including `with_nodata` and `with_rpc`) so

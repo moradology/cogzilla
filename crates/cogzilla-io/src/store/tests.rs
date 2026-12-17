@@ -3044,3 +3044,114 @@ fn merge_remote_fetch_error_source_changed_and_cancelled_precedence_3357() {
         Some(crate::error::ErrorKind::Cancelled)
     );
 }
+
+#[tokio::test]
+async fn fallback_providers_isolate_shared_disk_cache_with_equal_strong_etags_3400() {
+    let dir = std::env::temp_dir().join(format!(
+        "cogzilla-fallback-disk-3400-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let disk = Arc::new(
+        crate::disk_cache::DiskBlockCache::open(&dir, 4 * 1024 * 1024).expect("open disk cache"),
+    );
+
+    let mem_a = crate::MemoryByteStore::new();
+    mem_a.insert("mem://shared.tif", build_two_tile_u8_tiff(16, 11));
+    let mem_b = crate::MemoryByteStore::new();
+    mem_b.insert("mem://shared.tif", build_two_tile_u8_tiff(16, 77));
+
+    let store_a = CogStore::builder()
+        .raw_cache_mb(0)
+        .disk_cache(Arc::clone(&disk))
+        .fallback_store(mem_a)
+        .build();
+    let store_b = CogStore::builder()
+        .raw_cache_mb(0)
+        .disk_cache(Arc::clone(&disk))
+        .fallback_store(mem_b)
+        .build();
+
+    let cog_a = store_a.open_uri("mem://shared.tif").await.unwrap();
+    let cog_b = store_b.open_uri("mem://shared.tif").await.unwrap();
+    assert_ne!(
+        cog_a.disk_cache_uri().as_deref(),
+        cog_b.disk_cache_uri().as_deref(),
+        "independent fallback providers must get distinct disk_cache_uri namespaces even with equal strong ETags"
+    );
+
+    let blocks_a = store_a.get_blocks(&cog_a, 0, &[Some(0)]).await.unwrap();
+    assert_eq!(blocks_a[0].as_ref().unwrap().bands[0].data.get_f32(0), 11.0);
+    disk.flush();
+
+    let blocks_b = store_b.get_blocks(&cog_b, 0, &[Some(0)]).await.unwrap();
+    assert_eq!(
+        blocks_b[0].as_ref().unwrap().bands[0].data.get_f32(0),
+        77.0,
+        "provider B must read B's pixels rather than colliding with provider A's disk entry"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn fresh_uri_reads_observe_local_atomic_rename_and_deletion_3400() {
+    use crate::byte_store::ByteStore;
+
+    let dir = std::env::temp_dir().join(format!(
+        "cogzilla-local-rename-3400-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("sample.tif");
+    let tmp_eq = dir.join("sample.tmp1");
+    let tmp_big = dir.join("sample.tmp2");
+
+    let tiff_a = build_two_tile_u8_tiff(16, 10);
+    let tiff_b = build_two_tile_u8_tiff(16, 55);
+    assert_eq!(tiff_a.len(), tiff_b.len());
+    std::fs::write(&path, &tiff_a).unwrap();
+
+    let store = CogStore::new(1024 * 1024);
+    let uri = path.to_str().unwrap();
+    let opened_a = store.open_uri(uri).await.unwrap();
+    assert_eq!(
+        store.get_size(uri).await.unwrap(),
+        Some(tiff_a.len() as u64)
+    );
+
+    // Equal-length atomic rename: fresh ByteStore URI reads must see B while opened_a stays pinned.
+    std::fs::write(&tmp_eq, &tiff_b).unwrap();
+    std::fs::rename(&tmp_eq, &path).unwrap();
+    let fresh_b = store
+        .get_range_validated(uri, 0, tiff_b.len() as u64, None)
+        .await
+        .unwrap();
+    assert_eq!(fresh_b.bytes.as_ref(), tiff_b.as_slice());
+
+    // Changed-length atomic rename: get_size and get_range_validated observe new length.
+    let mut tiff_big = tiff_b.clone();
+    tiff_big.extend_from_slice(&[0u8; 64]);
+    std::fs::write(&tmp_big, &tiff_big).unwrap();
+    std::fs::rename(&tmp_big, &path).unwrap();
+    assert_eq!(
+        store.get_size(uri).await.unwrap(),
+        Some(tiff_big.len() as u64)
+    );
+
+    // Deletion: get_size returns Ok(None) rather than reading the stale pinned FD.
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(store.get_size(uri).await.unwrap(), None);
+    // Explicitly opened handle remains pinned to its original FD.
+    let pinned = store.get_blocks(&opened_a, 0, &[Some(0)]).await.unwrap();
+    assert_eq!(pinned[0].as_ref().unwrap().bands[0].data.get_f32(0), 10.0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

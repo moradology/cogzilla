@@ -432,11 +432,15 @@ pub async fn open_icechunk_store<S: ByteStore>(
     ZarrError,
 > {
     let ttl = store.remote_cache_ttl();
+    let mount_id = store.provider_mount_id(url);
 
     let snapshot_id = match ice_ref {
         IcechunkRef::Snapshot(s) => s.clone(),
         _ => {
-            let rkey = format!("{url}#ref:{}", ice_ref.cache_key_suffix());
+            let rkey = match mount_id {
+                Some(mid) => format!("{url}\0m={mid}#ref:{}", ice_ref.cache_key_suffix()),
+                None => format!("{url}#ref:{}", ice_ref.cache_key_suffix()),
+            };
             caches
                 .refs
                 .get_or_try_resolve(
@@ -461,7 +465,7 @@ pub async fn open_icechunk_store<S: ByteStore>(
     if backing.is_remote_store()
         && ttl > Duration::ZERO
         && let Some(hit) = caches.hierarchies.get_if(&hkey, |entry| {
-            if entry.fetched_at.elapsed() >= ttl {
+            if entry.mount_id != mount_id || entry.fetched_at.elapsed() >= ttl {
                 return None;
             }
             entry.source().virtual_store()?;
@@ -528,7 +532,8 @@ pub async fn open_icechunk_store<S: ByteStore>(
                 config_digest,
             },
             stamp,
-        ),
+        )
+        .with_mount_id(mount_id),
         store.max_open_uris(),
     );
     Ok((ByteStoreZarrAdapter::Virtual(vstore), hierarchy, revision))
@@ -693,7 +698,17 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
             ..
         } => {
             let ttl = inner_store.remote_cache_ttl();
-            let default_rkey = format!("{url}#ref:{}", ice_ref.cache_key_suffix());
+            let mount_id = inner_store.provider_mount_id(base_uri);
+            let scope_validator = |v: String| -> Arc<str> {
+                match mount_id {
+                    Some(mid) => Arc::from(format!("m={mid}:{v}")),
+                    None => Arc::from(v),
+                }
+            };
+            let default_rkey = match mount_id {
+                Some(mid) => format!("{url}\0m={mid}#ref:{}", ice_ref.cache_key_suffix()),
+                None => format!("{url}#ref:{}", ice_ref.cache_key_suffix()),
+            };
             if caches
                 .refs
                 .get_fresh(&default_rkey, *is_remote, ttl)
@@ -706,7 +721,9 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
                     return None;
                 }
                 caches.hierarchies.get_if(url, |entry| {
-                    if *is_remote && entry.fetched_at.elapsed() >= ttl {
+                    if entry.mount_id != mount_id
+                        || (*is_remote && entry.fetched_at.elapsed() >= ttl)
+                    {
                         return None;
                     }
                     caches.hierarchies.touch(entry);
@@ -723,53 +740,134 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
 
             let mut remote_root: Option<ZarrRootRevision> = None;
             let mut prefetched_root: Option<(RootObject, bytes::Bytes)> = None;
-            let has_cached_entry = caches.hierarchies.contains(url);
+            let has_cached_entry = caches
+                .hierarchies
+                .get_if(url, |e| (e.mount_id == mount_id).then_some(()))
+                .is_some();
             if *is_remote {
                 if cogzilla_zarr::is_kerchunk_json_path(base_uri) {
                     if let Some(v) = inner_store.head_validator(base_uri).await {
                         remote_root = Some(ZarrRootRevision::Remote {
                             object: RootObject::KerchunkManifest,
-                            validator: Arc::from(v),
+                            validator: scope_validator(v),
                         });
                     }
                 } else if has_cached_entry {
                     let zarr_uri = format!("{base_uri}/zarr.json");
                     let zmeta_uri = format!("{base_uri}/.zmetadata");
+                    let is_auth_head_err = |e: &cogzilla_io::IoError| {
+                        matches!(
+                            e.root(),
+                            cogzilla_io::IoError::HttpStatus {
+                                status: 401 | 403,
+                                ..
+                            }
+                        )
+                    };
                     // Only short-circuit with a single HEAD when the cached root is already v3
-                    // (`zarr.json`, highest precedence). For cached v2 stores, probe both in
-                    // parallel so a v2->v3 migration is never hidden across TTLs.
-                    if caches.hierarchies.cached_remote_root_object(url)
-                        == Some(RootObject::ZarrJson)
-                    {
-                        for (uri_cand, object) in [
-                            (zarr_uri.as_str(), RootObject::ZarrJson),
-                            (zmeta_uri.as_str(), RootObject::ConsolidatedMetadata),
-                        ] {
-                            if let Some(v) = inner_store.head_validator(uri_cand).await {
+                    // (`zarr.json`, highest precedence). For cached v2 stores, require confirmed
+                    // `HeadProbe::Absent` (404/410) or auth fallthrough (401/403) on `zarr.json`
+                    // before renewing v2 — never renew on `5xx`, timeout, or `HeadProbe::Unsupported`
+                    // (`405`/`501`/headerless HEAD) (#3400).
+                    let cached_is_v3 = caches.hierarchies.cached_remote_root_object(url)
+                        == Some(RootObject::ZarrJson);
+                    let mut warm_probe_ambiguous = false;
+                    if cached_is_v3 {
+                        match inner_store.head_validator_probe(&zarr_uri).await {
+                            Ok(cogzilla_io::HeadProbe::Found(v)) => {
                                 remote_root = Some(ZarrRootRevision::Remote {
-                                    object,
-                                    validator: Arc::from(v),
+                                    object: RootObject::ZarrJson,
+                                    validator: scope_validator(v),
                                 });
-                                break;
+                            }
+                            Ok(cogzilla_io::HeadProbe::Absent) => {
+                                if let Ok(cogzilla_io::HeadProbe::Found(v)) =
+                                    inner_store.head_validator_probe(&zmeta_uri).await
+                                {
+                                    remote_root = Some(ZarrRootRevision::Remote {
+                                        object: RootObject::ConsolidatedMetadata,
+                                        validator: scope_validator(v),
+                                    });
+                                } else {
+                                    warm_probe_ambiguous = true;
+                                }
+                            }
+                            Ok(cogzilla_io::HeadProbe::Unsupported) | Err(_) => {
+                                warm_probe_ambiguous = true;
                             }
                         }
                     } else {
-                        let (v_zarr, v_zmeta) = Box::pin(futures_util::future::join(
-                            inner_store.head_validator(&zarr_uri),
-                            inner_store.head_validator(&zmeta_uri),
+                        let (p_zarr, p_zmeta) = Box::pin(futures_util::future::join(
+                            inner_store.head_validator_probe(&zarr_uri),
+                            inner_store.head_validator_probe(&zmeta_uri),
                         ))
                         .await;
-                        if let Some((object, v)) = v_zarr
-                            .map(|v| (RootObject::ZarrJson, v))
-                            .or_else(|| v_zmeta.map(|v| (RootObject::ConsolidatedMetadata, v)))
-                        {
-                            remote_root = Some(ZarrRootRevision::Remote {
-                                object,
-                                validator: Arc::from(v),
-                            });
+                        match (p_zarr, p_zmeta) {
+                            (Ok(cogzilla_io::HeadProbe::Found(v)), _) => {
+                                remote_root = Some(ZarrRootRevision::Remote {
+                                    object: RootObject::ZarrJson,
+                                    validator: scope_validator(v),
+                                });
+                            }
+                            (
+                                Ok(cogzilla_io::HeadProbe::Absent),
+                                Ok(cogzilla_io::HeadProbe::Found(v)),
+                            ) => {
+                                remote_root = Some(ZarrRootRevision::Remote {
+                                    object: RootObject::ConsolidatedMetadata,
+                                    validator: scope_validator(v),
+                                });
+                            }
+                            (Err(e), Ok(cogzilla_io::HeadProbe::Found(v)))
+                                if is_auth_head_err(&e) =>
+                            {
+                                remote_root = Some(ZarrRootRevision::Remote {
+                                    object: RootObject::ConsolidatedMetadata,
+                                    validator: scope_validator(v),
+                                });
+                            }
+                            _ => {
+                                warm_probe_ambiguous = true;
+                            }
                         }
                     }
-                } else {
+                    // If the warm HEAD matched the cached entry, renew it immediately; otherwise
+                    // clear the uncoupled HEAD validator and fall through to the response-bound
+                    // cold GET path so `bytes` and `validator` always come from one response (#3400).
+                    if !warm_probe_ambiguous && let Some(ref rr) = remote_root {
+                        let parq_reval = caches.hierarchies.get_if(url, |entry| {
+                            if entry.mount_id != mount_id || entry.root() != Some(rr) {
+                                return None;
+                            }
+                            entry.parquet_revalidator().cloned()
+                        });
+                        if let Some(reval) = parq_reval {
+                            reval.revalidate_refs().await;
+                            if let Some(hit) = caches.hierarchies.commit_revalidated_refs(
+                                url,
+                                rr,
+                                &reval,
+                                |entry| {
+                                    entry.fetched_at = Timestamp::now();
+                                    entry.hit(&adapter)
+                                },
+                            ) {
+                                return Ok(hit);
+                            }
+                        } else if let Some(hit) = caches.hierarchies.get_mut_if(url, |entry| {
+                            if entry.mount_id != mount_id || entry.root() != Some(rr) {
+                                return None;
+                            }
+                            caches.hierarchies.touch(entry);
+                            entry.on_ttl_expiry();
+                            Some(entry.hit(&adapter))
+                        }) {
+                            return Ok(hit);
+                        }
+                    }
+                    remote_root = None;
+                }
+                if remote_root.is_none() && !cogzilla_zarr::is_kerchunk_json_path(base_uri) {
                     // Cold remote open: race GET zarr.json + GET .zmetadata in a single RTT,
                     // extracting the root validator from GET headers. Fall through from a
                     // `zarr.json` error to `.zmetadata` only on auth/forbidden (e.g. S3 v2 store
@@ -810,7 +908,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
                         {
                             remote_root = Some(ZarrRootRevision::Remote {
                                 object,
-                                validator: Arc::from(v),
+                                validator: scope_validator(v),
                             });
                         }
                         prefetched_root = Some((object, bytes));
@@ -820,7 +918,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
 
             if let Some(ref remote_root) = remote_root {
                 let parq_reval = caches.hierarchies.get_if(url, |entry| {
-                    if entry.root() != Some(remote_root) {
+                    if entry.mount_id != mount_id || entry.root() != Some(remote_root) {
                         return None;
                     }
                     entry.parquet_revalidator().cloned()
@@ -839,7 +937,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
                         return Ok(hit);
                     }
                 } else if let Some(hit) = caches.hierarchies.get_mut_if(url, |entry| {
-                    if entry.root() != Some(remote_root) {
+                    if entry.mount_id != mount_id || entry.root() != Some(remote_root) {
                         return None;
                     }
                     caches.hierarchies.touch(entry);
@@ -931,7 +1029,8 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
                 Some(vs) => CachedSource::virtual_over_root(vs, parquet_revalidator, base_root),
             };
             let max_open = inner_store.max_open_uris();
-            let entry = CachedZarrStore::new(hierarchy, source, caches.hierarchies.next_stamp());
+            let entry = CachedZarrStore::new(hierarchy, source, caches.hierarchies.next_stamp())
+                .with_mount_id(mount_id);
             // `scoped_adapter` already carries `mutable_revision`, which equals the entry's.
             let hit = match entry.source() {
                 CachedSource::Mutable { .. } => (

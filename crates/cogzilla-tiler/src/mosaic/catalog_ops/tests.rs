@@ -576,3 +576,20 @@ async fn dateline_limit_respects_wrapped_catalog_priority() {
         .unwrap();
     assert_eq!(grouped, [vec!["W"]]);
 }
+
+#[cfg(feature = "parquet")]
+#[test]
+fn geoparquet_cache_key_distinguishes_comma_containing_entries_3400() {
+    let single = GeoparquetOptions {
+        assets: vec!["a,b".to_string()],
+        ..Default::default()
+    };
+    let split = GeoparquetOptions {
+        assets: vec!["a".to_string(), "b".to_string()],
+        ..Default::default()
+    };
+    assert_ne!(
+        geoparquet_cache_key("https://example.com/cat.parquet", &single),
+        geoparquet_cache_key("https://example.com/cat.parquet", &split),
+    );
+}

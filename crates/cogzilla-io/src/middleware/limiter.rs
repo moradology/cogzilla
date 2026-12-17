@@ -319,6 +319,23 @@ impl<S: ByteStore> ByteStore for LimitedStore<S> {
         }
     }
 
+    fn head_validator_probe(
+        &self,
+        uri: &str,
+    ) -> impl Future<Output = Result<crate::HeadProbe, IoError>> + MaybeSend {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        async move {
+            store
+                .run_limited(&uri_owned, || store.inner.head_validator_probe(&uri_owned))
+                .await
+        }
+    }
+
+    fn provider_mount_id(&self, uri: &str) -> Option<u64> {
+        self.inner.provider_mount_id(uri)
+    }
+
     fn get_object_conditional(
         &self,
         uri: &str,

@@ -209,8 +209,8 @@ pub use budget::{
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use budget::{FlightClaim, StripedFlightOwner, StripedFlights, UnprobedFlightClaim};
 pub use byte_store::{
-    ByteStore, MAX_BLOCKS_PER_REQUEST, MaybeSend, MaybeSync, MemoryByteStore, PinnedTailReader,
-    ReadBudget, check_bytes_capped, slice_bytes_range, slice_bytes_suffix,
+    ByteStore, HeadProbe, MAX_BLOCKS_PER_REQUEST, MaybeSend, MaybeSync, MemoryByteStore,
+    PinnedTailReader, ReadBudget, check_bytes_capped, slice_bytes_range, slice_bytes_suffix,
 };
 #[cfg(target_arch = "wasm32")]
 pub use byte_store::{FetchByteStore, WebResponseStreamReader};

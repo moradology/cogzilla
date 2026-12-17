@@ -160,6 +160,19 @@ impl ByteStore for CogStore {
         async move { store.head_uri_validator(&uri).await }
     }
 
+    fn head_validator_probe(
+        &self,
+        uri: &str,
+    ) -> impl std::future::Future<Output = Result<crate::HeadProbe, IoError>>
+    + crate::byte_store::MaybeSend {
+        let (store, uri) = (self.clone(), uri.to_string());
+        async move { store.head_uri_validator_probe(&uri).await }
+    }
+
+    fn provider_mount_id(&self, uri: &str) -> Option<u64> {
+        self.custom_scheme_mount_id(uri)
+    }
+
     fn get_object_conditional(
         &self,
         uri: &str,
@@ -539,20 +552,50 @@ impl CogStore {
     /// local paths, if the origin does not support the probe, or if no validator headers are
     /// returned.
     pub async fn head_uri_validator(&self, uri: &str) -> Option<String> {
-        if self.allowlist.check_url(uri).is_err() {
-            return None;
+        match self.head_uri_validator_probe(uri).await {
+            Ok(crate::HeadProbe::Found(v)) => Some(v),
+            _ => None,
         }
+    }
+
+    /// Typed variant of [`Self::head_uri_validator`] that distinguishes confirmed absence
+    /// (`404`/`410`), unsupported `HEAD` (`405`/`501` or `2xx` without validator headers), and
+    /// transient HTTP/transport failures (`5xx`, timeout, `401`/`403`) so callers like Zarr warm
+    /// validation never mistake a `503` or `405` for a missing `zarr.json` (#3400).
+    pub async fn head_uri_validator_probe(&self, uri: &str) -> Result<crate::HeadProbe, IoError> {
+        self.allowlist.check_url(uri)?;
         if let Some(store) = self.custom_scheme_store(uri) {
-            return store.head_validator(uri).await;
+            return store.head_validator_probe(uri).await;
         }
         let http_uri = uri.strip_prefix("/vsicurl/").unwrap_or(uri);
         if http_uri.starts_with("http://") || http_uri.starts_with("https://") {
+            let limiter = self.limiter_for_uri(http_uri);
+            let permit = limiter.acquire().await;
             let resp = {
                 let _upstream_wait = crate::upstream_wait::track_upstream_wait();
-                self.client.head(http_uri).send().await.ok()?
+                self.client
+                    .head(http_uri)
+                    .send()
+                    .await
+                    .map_err(|e| IoError::Transport(e.to_string()))?
             };
+            let status = resp.status().as_u16();
+            if status == 429 || status == 503 {
+                permit.on_throttle();
+            } else {
+                permit.on_success();
+            }
+            if status == 404 || status == 410 {
+                return Ok(crate::HeadProbe::Absent);
+            }
+            if status == 405 || status == 501 {
+                return Ok(crate::HeadProbe::Unsupported);
+            }
             if !resp.status().is_success() {
-                return None;
+                return Err(IoError::HttpStatus {
+                    status,
+                    url: crate::backend::redact_http_url(http_uri),
+                });
             }
             let et = resp
                 .headers()
@@ -570,22 +613,36 @@ impl CogStore {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
             if et.is_empty() && lm.is_empty() && cl.is_empty() {
-                return None;
+                return Ok(crate::HeadProbe::Unsupported);
             }
-            return Some(format!("http:{et}:{lm}:{cl}"));
+            return Ok(crate::HeadProbe::Found(format!("http:{et}:{lm}:{cl}")));
         }
         if is_cloud_scheme(uri) {
-            let source = self.open_source_unchecked(uri).ok()?;
-            let rr = source.fetch_range_with_meta(0, 1, None).await.ok()?;
+            let source = self.open_source_unchecked(uri)?;
+            let rr = match source.fetch_range_with_meta(0, 1, None).await {
+                Ok(rr) => rr,
+                Err(e)
+                    if matches!(
+                        e.root(),
+                        IoError::HttpStatus {
+                            status: 404 | 410,
+                            ..
+                        }
+                    ) =>
+                {
+                    return Ok(crate::HeadProbe::Absent);
+                }
+                Err(e) => return Err(e),
+            };
             let et = rr.etag.as_deref().unwrap_or("");
             let lm = rr.last_modified.as_deref().unwrap_or("");
             let cl = rr.total_size.map(|n| n.to_string()).unwrap_or_default();
             if et.is_empty() && lm.is_empty() && cl.is_empty() {
-                return None;
+                return Ok(crate::HeadProbe::Unsupported);
             }
-            return Some(format!("cloud:{et}:{lm}:{cl}"));
+            return Ok(crate::HeadProbe::Found(format!("cloud:{et}:{lm}:{cl}")));
         }
-        None
+        Ok(crate::HeadProbe::Unsupported)
     }
 
     /// Return the total byte size of a URI using the shared pooled client (`HEAD` for HTTP(S),

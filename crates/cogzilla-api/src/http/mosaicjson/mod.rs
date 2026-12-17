@@ -99,15 +99,12 @@ impl MosaicEndpoint {
                 ))
             }
             Self::NamedCatalog { name } => {
-                let (catalog, output_dtype) = engine
-                    .resolve_catalog_with_dtype(name)
+                let (catalog, output_dtype, reg_gen) = engine
+                    .resolve_catalog_with_meta(name)
                     .await?
                     .ok_or_else(|| TilerError::NotFound(format!("mosaic catalog '{name}'")))?;
-                let source_id = format!(
-                    "#cat={:x}:g{:x}",
-                    Arc::as_ptr(&catalog) as *const () as usize,
-                    catalog.cache_generation()
-                );
+                let source_id =
+                    format!("#cat={name}:r{reg_gen:x}:g{:x}", catalog.cache_generation());
                 Ok((ResolvedMosaic::Catalog { catalog }, source_id, output_dtype))
             }
             Self::StatelessGeoParquet { url } => {

@@ -197,6 +197,23 @@ impl<S: ByteStore> ByteStore for AllowlistStore<S> {
         }
     }
 
+    fn head_validator_probe(
+        &self,
+        uri: &str,
+    ) -> impl Future<Output = Result<crate::HeadProbe, IoError>> + MaybeSend {
+        let check = self.allowlist.check_url(uri);
+        let inner = self.inner.clone();
+        let uri_owned = uri.to_string();
+        async move {
+            check?;
+            inner.head_validator_probe(&uri_owned).await
+        }
+    }
+
+    fn provider_mount_id(&self, uri: &str) -> Option<u64> {
+        self.inner.provider_mount_id(uri)
+    }
+
     fn get_object_conditional(
         &self,
         uri: &str,

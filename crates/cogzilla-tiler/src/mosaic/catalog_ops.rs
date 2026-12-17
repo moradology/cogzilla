@@ -281,6 +281,16 @@ pub type BoundedGeoparquetCache<S = cogzilla_io::CogStore> =
     crate::context::BoundedValidatedCache<GeoparquetCatalog<S>, MAX_GEOPARQUET_CACHE_ENTRIES>;
 
 #[cfg(feature = "parquet")]
+fn encode_len_prefixed_list(items: &[String]) -> String {
+    let mut out = String::new();
+    for item in items {
+        use std::fmt::Write;
+        let _ = write!(out, "{}:{item};", item.len());
+    }
+    out
+}
+
+#[cfg(feature = "parquet")]
 fn geoparquet_cache_key(url: &str, opts: &GeoparquetOptions) -> String {
     if opts.assets.is_empty()
         && opts.collections.is_empty()
@@ -291,8 +301,8 @@ fn geoparquet_cache_key(url: &str, opts: &GeoparquetOptions) -> String {
     } else {
         format!(
             "{url}|a={}|c={}|l={}|s={}",
-            opts.assets.join(","),
-            opts.collections.join(","),
+            encode_len_prefixed_list(&opts.assets),
+            encode_len_prefixed_list(&opts.collections),
             opts.scan_limit,
             opts.sort_by_datetime
         )

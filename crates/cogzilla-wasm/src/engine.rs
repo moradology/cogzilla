@@ -1069,6 +1069,8 @@ struct EngineTables {
     #[cfg(feature = "zarr")]
     zarr_clear_epoch: u64,
     #[cfg(feature = "zarr")]
+    zarr_base_epochs: FxHashMap<String, u64>,
+    #[cfg(feature = "zarr")]
     zarr_latest_ttl: Duration,
     compiled_render_opts: FxHashMap<u32, Arc<Compiled<RenderOptions>>>,
     #[cfg(feature = "zarr")]
@@ -1115,6 +1117,8 @@ impl Default for EngineTables {
             zarr_lru_seq: 0,
             #[cfg(feature = "zarr")]
             zarr_clear_epoch: 0,
+            #[cfg(feature = "zarr")]
+            zarr_base_epochs: FxHashMap::default(),
             #[cfg(feature = "zarr")]
             zarr_latest_ttl: DEFAULT_ZARR_LATEST_TTL,
             compiled_render_opts: FxHashMap::default(),
@@ -1667,14 +1671,20 @@ impl WasmEngine {
     fn cache_opened_zarr(
         &self,
         cache_key: ZarrOpenKey,
-        clear_epoch: u64,
+        epochs: (u64, u64),
         observed: Option<&Arc<CachedZarr>>,
         (reader, meta): (Arc<ZarrReader<WasmByteStore>>, ZarrMetadata),
         resolved_fingerprint: Vec<(String, usize, String)>,
         force_reload: bool,
     ) -> Arc<CachedZarr> {
+        let (clear_epoch, base_epoch) = epochs;
         self.with_tables_mut(|t| {
-            let publish = if t.zarr_clear_epoch != clear_epoch {
+            let cur_base_epoch = t
+                .zarr_base_epochs
+                .get(&cache_key.base_url)
+                .copied()
+                .unwrap_or(0);
+            let publish = if t.zarr_clear_epoch != clear_epoch || cur_base_epoch != base_epoch {
                 false
             } else {
                 match t.opened_zarr.get(&cache_key) {
@@ -1702,6 +1712,19 @@ impl WasmEngine {
             });
             if publish {
                 if force_reload {
+                    // Advance the per-base epoch so delayed older opens for sibling selectors
+                    // cannot repopulate vacant pinned keys after this forced reload (#3400).
+                    if t.zarr_base_epochs.len() >= 256
+                        && !t.zarr_base_epochs.contains_key(&cache_key.base_url)
+                    {
+                        t.zarr_base_epochs.clear();
+                        t.zarr_clear_epoch = t.zarr_clear_epoch.wrapping_add(1);
+                    }
+                    let slot = t
+                        .zarr_base_epochs
+                        .entry(cache_key.base_url.clone())
+                        .or_insert(0);
+                    *slot = slot.wrapping_add(1);
                     // All selections at this store may still hold the previous georeferencing.
                     t.opened_zarr
                         .retain(|key, _| key.base_url != cache_key.base_url);
@@ -1753,6 +1776,12 @@ impl WasmEngine {
         self.ctx.store.mark_prefix_needs_reload(base_url);
         self.ctx.clear_zarr_caches();
         self.with_tables_mut(|t| {
+            if t.zarr_base_epochs.len() >= 256 && !t.zarr_base_epochs.contains_key(base_url) {
+                t.zarr_base_epochs.clear();
+                t.zarr_clear_epoch = t.zarr_clear_epoch.wrapping_add(1);
+            }
+            let slot = t.zarr_base_epochs.entry(base_url.to_string()).or_insert(0);
+            *slot = slot.wrapping_add(1);
             t.opened_zarr.retain(|k, _| k.base_url != base_url);
         });
     }
@@ -1772,13 +1801,14 @@ impl WasmEngine {
         let is_dynamic = !parsed_sel.latest_dims.is_empty();
         let revalidate = is_dynamic || force_reload;
 
-        let (existing, latest_ttl, clear_epoch) = self.with_tables_mut(|t| {
+        let (existing, latest_ttl, clear_epoch, base_epoch) = self.with_tables_mut(|t| {
             let entry = t.opened_zarr.get(&cache_key).cloned();
             if let Some(ref e) = entry {
                 let seq = t.next_zarr_seq();
                 e.last_used.store(seq, Ordering::Relaxed);
             }
-            (entry, t.zarr_latest_ttl, t.zarr_clear_epoch)
+            let base_ep = t.zarr_base_epochs.get(&base_url).copied().unwrap_or(0);
+            (entry, t.zarr_latest_ttl, t.zarr_clear_epoch, base_ep)
         });
         if !force_reload
             && let Some(ref entry) = existing
@@ -1965,7 +1995,7 @@ impl WasmEngine {
             {
                 return Ok(self.cache_opened_zarr(
                     cache_key,
-                    clear_epoch,
+                    (clear_epoch, base_epoch),
                     Some(prev),
                     (Arc::clone(&prev.reader), prev.meta.clone()),
                     resolved_fingerprint,
@@ -2091,7 +2121,7 @@ impl WasmEngine {
         };
         Ok(self.cache_opened_zarr(
             cache_key,
-            clear_epoch,
+            (clear_epoch, base_epoch),
             existing.as_ref(),
             (reader, meta),
             resolved_fingerprint,
@@ -2628,6 +2658,7 @@ impl WasmEngine {
             t.opened_zarr.clear();
             #[cfg(feature = "zarr")]
             {
+                t.zarr_base_epochs.clear();
                 t.zarr_clear_epoch = t.zarr_clear_epoch.wrapping_add(1);
             }
             t.compiled_render_opts.clear();

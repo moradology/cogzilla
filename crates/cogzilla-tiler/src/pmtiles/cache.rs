@@ -141,6 +141,10 @@ pub struct OpenedPmTiles {
     /// each other's HTTP client, credentials, limiter, metrics, or cached private payloads.
     pub store_id: u64,
     pub url: String,
+    /// Mount-qualified cache key URL (equals `url` when not routed through a mounted/fallback
+    /// provider) so archive, leaf-directory, decoded-tile, and `SourceChanged` eviction keys
+    /// all stay isolated across scheme remounts (#3400).
+    pub(crate) cache_url: String,
     pub(crate) backend: PmTilesBackend,
     pub header: PmTilesHeader,
     pub root_dir: Vec<DirEntry>,
