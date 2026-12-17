@@ -34,60 +34,31 @@ impl BandAlgorithm {
         let n = bands.len();
         let len = bands.first().map_or(0, Vec::len);
         let height = len.checked_div(width).unwrap_or(0);
-        let across = |f: &dyn Fn(&mut Vec<f64>) -> f64| -> Vec<f64> {
-            let mut values = Vec::with_capacity(n);
-            (0..len)
-                .map(|i| {
-                    values.clear();
-                    values.extend(bands.iter().map(|b| b[i]).filter(|v| !v.is_nan()));
-                    if values.is_empty() {
-                        f64::NAN
-                    } else {
-                        f(&mut values)
-                    }
-                })
-                .collect()
-        };
         let one = |plane: Vec<f64>, name: &str| Ok((vec![plane], vec![name.to_string()]));
         let rgb_names = |a: &str, b: &str, c: &str| vec![a.into(), b.into(), c.into()];
         let luma =
             |i: usize| crate::algorithm_math::rgb_luma_f64(bands[0][i], bands[1][i], bands[2][i]);
 
         match self {
-            Self::Min => one(
-                across(&|v| v.iter().copied().fold(f64::INFINITY, f64::min)),
-                "min",
-            ),
-            Self::Max => one(
-                across(&|v| v.iter().copied().fold(f64::NEG_INFINITY, f64::max)),
-                "max",
-            ),
-            Self::Sum => one(across(&|v| v.iter().sum()), "sum"),
-            Self::Mean => one(across(&|v| v.iter().sum::<f64>() / v.len() as f64), "mean"),
-            Self::Median => one(
-                across(&|v| {
-                    v.sort_by(f64::total_cmp);
-                    let m = v.len() / 2;
-                    if v.len() % 2 == 1 {
-                        v[m]
-                    } else {
-                        (v[m - 1] + v[m]) / 2.0
-                    }
-                }),
-                "median",
-            ),
-            Self::Std | Self::Var => {
-                let var = across(&|v| {
-                    if v.len() < 2 {
-                        return f64::NAN;
-                    }
-                    let mean = v.iter().sum::<f64>() / v.len() as f64;
-                    v.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / (v.len() - 1) as f64
-                });
-                match self {
-                    Self::Std => one(var.into_iter().map(f64::sqrt).collect(), "std"),
-                    _ => one(var, "var"),
-                }
+            Self::Min
+            | Self::Max
+            | Self::Sum
+            | Self::Mean
+            | Self::Median
+            | Self::Std
+            | Self::Var => {
+                use crate::plan::eval::BandReduceOp;
+                let op = match self {
+                    Self::Min => BandReduceOp::Min,
+                    Self::Max => BandReduceOp::Max,
+                    Self::Sum => BandReduceOp::Sum,
+                    Self::Mean => BandReduceOp::Mean,
+                    Self::Median => BandReduceOp::Median,
+                    Self::Std => BandReduceOp::Std,
+                    Self::Var => BandReduceOp::Var,
+                    _ => unreachable!(),
+                };
+                one(op.eval_f64(&bands), op.name())
             }
             Self::Grayscale => {
                 if n < 3 {
@@ -117,27 +88,23 @@ impl BandAlgorithm {
                     }
                 };
                 one(
-                    source
-                        .into_iter()
-                        .map(|v| crate::algorithm_math::bitonal_f64(v, threshold))
-                        .collect(),
+                    crate::plan::eval::eval_point_op_f64(
+                        &source,
+                        crate::plan::eval::PointOp::Bitonal64(threshold),
+                    ),
                     "bitonal",
                 )
             }
             Self::Cast | Self::Ceil | Self::Floor => {
-                let round = |v: f64| match self {
-                    Self::Ceil => v.ceil(),
-                    Self::Floor => v.floor(),
-                    _ => v,
+                let op = match self {
+                    Self::Ceil => crate::plan::eval::PointOp::WrapCeil,
+                    Self::Floor => crate::plan::eval::PointOp::WrapFloor,
+                    _ => crate::plan::eval::PointOp::WrapCast,
                 };
                 Ok((
                     bands
-                        .into_iter()
-                        .map(|b| {
-                            b.into_iter()
-                                .map(|v| crate::algorithm_math::wrap_u8_f64(round(v)))
-                                .collect()
-                        })
+                        .iter()
+                        .map(|b| crate::plan::eval::eval_point_op_f64(b, op))
                         .collect(),
                     Vec::new(),
                 ))
