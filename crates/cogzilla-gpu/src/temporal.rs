@@ -492,6 +492,75 @@ impl GpuTemporalReducer {
         )
     }
 
+    /// Preflight whether `total_state_elems` with tile width `tw` fits both GPU buffer capacity
+    /// and [`finalize_dispatch`] workgroup limits before fetching chunks (#3356).
+    pub fn can_finalize_grid(&self, total_state_elems: usize, tw: u32) -> bool {
+        if total_state_elems > self.max_grid_state_elems() {
+            return false;
+        }
+        let max_wg = self.device.limits().max_compute_workgroups_per_dimension;
+        finalize_dispatch(total_state_elems, tw, max_wg).is_ok()
+    }
+
+    /// Encode and submit finalization for a per-request [`GpuTemporalGrid`] without blocking on
+    /// readback, consuming `grid` into [`PendingTemporalReadback`] so callers release the shared
+    /// reducer mutex before polling the GPU and cannot mismatch grids or double-finalize (#3356).
+    pub fn submit_finish_grid(
+        &mut self,
+        grid: GpuTemporalGrid,
+        op: TemporalOp,
+        tw: u32,
+    ) -> Result<Option<PendingTemporalReadback>, GpuError> {
+        self.health.check()?;
+        let op_mode = op.gpu_mode().ok_or_else(|| {
+            GpuError::Unsupported(format!("unsupported GPU temporal op '{}'", op.as_str()))
+        })?;
+        let total_out_elems = grid.total_state_elems;
+        let max_wg = self.device.limits().max_compute_workgroups_per_dimension;
+        let Some(disp) = finalize_dispatch(total_out_elems, tw, max_wg)? else {
+            return Ok(None);
+        };
+        let bg = self.create_bg_for(&grid.state_buf, &grid.out_buf);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("cogzilla-temporal-fin-enc"),
+            });
+        let params = TemporalParams {
+            width: disp.width,
+            height: disp.height,
+            state_row_stride: disp.width,
+            state_base: 0,
+            num_slices: 0,
+            merge_mode: 0,
+            op: op_mode,
+            num_groups: 1,
+            group_state_stride: 0,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        self.queue
+            .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
+        encode_compute_pass(
+            &mut encoder,
+            "cogzilla-temporal-fin-pass",
+            &self.pipe_finalize,
+            &bg,
+            disp.workgroups,
+        );
+        let copy_bytes = disp.copy_bytes;
+        encoder.copy_buffer_to_buffer(&grid.out_buf, 0, &grid.staging_buf, 0, copy_bytes);
+        self.queue.submit(Some(encoder.finish()));
+        let used_oversized = std::mem::take(&mut self.used_oversized_this_job);
+        self.maybe_shrink_oversized(used_oversized);
+        Ok(Some(PendingTemporalReadback {
+            grid,
+            copy_bytes,
+            poller: Arc::clone(&self.poller),
+        }))
+    }
+
     /// Finalize a per-request [`GpuTemporalGrid`] inside ONE `queue.submit()` and ONE readback.
     pub fn finish_grid_buf(
         &mut self,
@@ -548,7 +617,15 @@ impl GpuTemporalReducer {
         if res.is_ok() {
             self.maybe_shrink_oversized(used_oversized);
         }
-        res
+        let out = res?;
+        if out.len() != grid.total_state_elems {
+            return Err(GpuError::BufferMap(format!(
+                "temporal readback length mismatch: expected {} f32s, got {}",
+                grid.total_state_elems,
+                out.len()
+            )));
+        }
+        Ok(out)
     }
 
     fn maybe_shrink_oversized(&mut self, used_oversized: bool) {
@@ -562,6 +639,44 @@ impl GpuTemporalReducer {
         }
         CUBE_SPEC.shrink(&self.device, &mut self.cube_buf);
         META_SPEC.shrink(&self.device, &mut self.meta_buf);
+    }
+}
+
+/// Owned handle returned by [`GpuTemporalReducer::submit_finish_grid`], bound exclusively to its
+/// [`GpuTemporalGrid`] so callers can release the shared reducer mutex before blocking on GPU
+/// staging readback without risking mismatched grids or double finalization (#3356).
+pub struct PendingTemporalReadback {
+    grid: GpuTemporalGrid,
+    copy_bytes: u64,
+    poller: Arc<crate::wgpu_util::GpuCompletionPoller>,
+}
+
+impl std::fmt::Debug for PendingTemporalReadback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingTemporalReadback")
+            .field("total_state_elems", &self.grid.total_state_elems)
+            .field("copy_bytes", &self.copy_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingTemporalReadback {
+    /// Complete the blocking staging readback for the owned grid and validate output length.
+    /// `finalize_dispatch` sets `copy_bytes == total_state_elems * 4` (unpadded).
+    pub fn readback(mut self) -> Result<Vec<f32>, GpuError> {
+        let out = self.poller.readback_staging(
+            &mut self.grid.staging_buf,
+            self.copy_bytes,
+            decode_f32_le,
+        )?;
+        if out.len() != self.grid.total_state_elems {
+            return Err(GpuError::BufferMap(format!(
+                "temporal readback length mismatch: expected {} f32s, got {}",
+                self.grid.total_state_elems,
+                out.len()
+            )));
+        }
+        Ok(out)
     }
 }
 

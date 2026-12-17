@@ -331,6 +331,45 @@ impl<'a> GpuBboxDispatcher<'a> {
                     self.prepare(&GpuBboxBands::MultiBand { cache_key, srcs }, &f32_out)
                 })
             }
+            RenderStyle::Dem {
+                band_1based,
+                algorithm,
+                math,
+                ..
+            } => {
+                let dem = self.sampler.resolve_dem(*algorithm);
+                if dem.algorithm.is_colorized_rgba() {
+                    return None;
+                }
+                if let Some(prog) = math.as_ref() {
+                    self.with_band_srcs(&prog.used_bands, |cache_key, srcs| {
+                        self.prepare(
+                            &GpuBboxBands::DemFromExpr {
+                                cache_key,
+                                srcs,
+                                prog,
+                                algorithm: dem.algorithm,
+                                dx_m: dem.dx_m,
+                                dy_m: dem.dy_m,
+                            },
+                            &f32_out,
+                        )
+                    })
+                } else {
+                    self.with_single_src(*band_1based, |cache_key, src| {
+                        self.prepare(
+                            &GpuBboxBands::Dem {
+                                cache_key,
+                                src,
+                                algorithm: dem.algorithm,
+                                dx_m: dem.dx_m,
+                                dy_m: dem.dy_m,
+                            },
+                            &f32_out,
+                        )
+                    })
+                }
+            }
             _ => None,
         }
     }

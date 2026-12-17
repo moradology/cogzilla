@@ -533,6 +533,7 @@ pub struct TileEngine {
     #[cfg(feature = "pgstac")]
     pgstac: std::sync::OnceLock<Arc<cogzilla_pgstac::PgStac>>,
     pub aimd: crate::aimd::AimdLimiter,
+    aimd_gpu_profile_pending: std::sync::atomic::AtomicBool,
     pub(crate) http_telemetry: HttpTelemetry,
     /// Shares the tiler's GPU slot: empty until background init finishes.
     pub gpu: cogzilla_tiler::GpuSlot,
@@ -870,9 +871,11 @@ impl TileEngine {
     ) -> Self {
         let tiler = Arc::new(tiler);
         let gpu = tiler.gpu.clone();
-        // Size admission for the GPU while its init is still running in the background. Pending
-        // is read first: once it reads false, the slot's value is final.
-        let has_gpu = gpu.is_pending() || gpu.is_some();
+        // Size admission for the GPU while its init is still running in the background. Capture
+        // `gpu_pending` once so a race between `has_gpu` and `aimd_gpu_profile_pending` cannot
+        // leave the limiter permanently stuck on GPU defaults (#3356).
+        let gpu_pending = gpu.is_pending();
+        let has_gpu = gpu_pending || gpu.is_some();
         let auto_rescale_cache = Arc::clone(&tiler.auto_rescale_cache);
         let stats = Arc::clone(&tiler.stats);
         let mosaicjson_cache = Arc::new(BoundedDocCache::new(DEFAULT_MOSAICJSON_CACHE_BYTES));
@@ -920,12 +923,26 @@ impl TileEngine {
             #[cfg(feature = "pgstac")]
             pgstac: std::sync::OnceLock::new(),
             aimd: crate::aimd::AimdLimiter::from_env(has_gpu),
+            aimd_gpu_profile_pending: std::sync::atomic::AtomicBool::new(gpu_pending),
             http_telemetry: HttpTelemetry::new(),
             gpu,
             trust_proxy_headers: false,
             public_url: None,
             disable_html_ui: false,
             accept_negotiation: false,
+        }
+    }
+
+    /// Transition AIMD from GPU-calibrated to CPU-calibrated defaults once background GPU
+    /// initialization finishes without a usable GPU (#3356).
+    #[inline]
+    pub fn sync_aimd_gpu_profile(&self) {
+        if self.aimd_gpu_profile_pending.load(Ordering::Acquire)
+            && !self.gpu.is_pending()
+            && self.aimd_gpu_profile_pending.swap(false, Ordering::AcqRel)
+            && self.gpu.is_none()
+        {
+            self.aimd.transition_to_cpu_defaults();
         }
     }
 
@@ -1195,6 +1212,8 @@ impl TileEngine {
     /// Replace the engine's AIMD concurrency limiter.
     pub fn with_aimd(mut self, aimd: crate::aimd::AimdLimiter) -> Self {
         self.aimd = aimd;
+        self.aimd_gpu_profile_pending
+            .store(false, Ordering::Release);
         self
     }
 

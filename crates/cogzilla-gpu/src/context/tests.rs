@@ -351,3 +351,35 @@ fn malformed_index_uses_default_adapter() {
         assert_eq!(options.adapter_index, None);
     }
 }
+
+#[test]
+fn gpu_health_mark_unhealthy_invokes_registered_wakers_immediately_3356() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let health = Arc::new(GpuHealth::new());
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let w1 = Arc::clone(&wakes);
+    let _g1 = health.register_wake(move || {
+        w1.fetch_add(1, Ordering::SeqCst);
+    });
+    // Dropping a guard before failure unregisters it so it never fires.
+    let w_dropped = Arc::clone(&wakes);
+    let g_drop = health.register_wake(move || {
+        w_dropped.fetch_add(100, Ordering::SeqCst);
+    });
+    drop(g_drop);
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+    // First failure wakes registered listeners once; subsequent marks do not double-fire.
+    health.mark_unhealthy("injected device lost");
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    health.mark_unhealthy("second error");
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    // Registering after unhealthy fires immediately without parking.
+    let w2 = Arc::clone(&wakes);
+    let _g2 = health.register_wake(move || {
+        w2.fetch_add(1, Ordering::SeqCst);
+    });
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
+}

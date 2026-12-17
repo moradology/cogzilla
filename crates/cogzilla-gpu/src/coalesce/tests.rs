@@ -669,6 +669,7 @@ fn failed_or_timed_out_map_drops_staging_buffer_so_frame_reuses_cleanly() {
     let mk_req = |slab: Arc<GpuSlab>| {
         let (tx, rx) = mpsc::sync_channel(1);
         let req = PendingRequest {
+            work_class: WorkClass::Auto,
             job: CoalescedJob::Colormap {
                 slab,
                 plan: OwnedCoordPlan::Separable1D {
@@ -1192,6 +1193,7 @@ fn drain_completed_non_blocking_reaps_expired_stalled_frame_at_depth_2() {
     let mut state = WorkerState::new(&ctx, 2);
     let (tx, rx) = mpsc::channel();
     let req = PendingRequest {
+        work_class: WorkClass::Auto,
         job: CoalescedJob::Colormap {
             slab,
             plan: OwnedCoordPlan::Separable1D {
@@ -1377,6 +1379,7 @@ fn coalescer_unique_job_routing_cancel_out_of_order_and_slot_reuse() {
 
     let batch0 = vec![
         PendingRequest {
+            work_class: WorkClass::Auto,
             job: make_job_f32(slab_a, 4).into(),
             reply: Box::new(move |r| {
                 let _ = tx_a.send(r);
@@ -1385,6 +1388,7 @@ fn coalescer_unique_job_routing_cancel_out_of_order_and_slot_reuse() {
             enqueued_at: Instant::now(),
         },
         PendingRequest {
+            work_class: WorkClass::Auto,
             job: make_job_f32(slab_d, 4).into(),
             reply: Box::new(move |r| {
                 let _ = tx_d.send(r);
@@ -1393,6 +1397,7 @@ fn coalescer_unique_job_routing_cancel_out_of_order_and_slot_reuse() {
             enqueued_at: Instant::now(),
         },
         PendingRequest {
+            work_class: WorkClass::Auto,
             job: make_job_idx8(slab_c, 9).into(),
             reply: Box::new(move |r| {
                 let _ = tx_c.send(r);
@@ -1401,6 +1406,7 @@ fn coalescer_unique_job_routing_cancel_out_of_order_and_slot_reuse() {
             enqueued_at: Instant::now(),
         },
         PendingRequest {
+            work_class: WorkClass::Auto,
             job: make_job_f32(slab_b, 4).into(),
             reply: Box::new(move |r| {
                 let _ = tx_b.send(r);
@@ -1439,8 +1445,8 @@ fn coalescer_unique_job_routing_cancel_out_of_order_and_slot_reuse() {
         .expect("cancelled job reply")
         .unwrap_err();
     assert!(
-        matches!(err_d, GpuError::BufferMap(ref m) if m.contains("cancelled")),
-        "expected BufferMap(\"cancelled\") for pre-encode cancelled job D, got {err_d:?}"
+        matches!(err_d, GpuError::Cancelled),
+        "expected GpuError::Cancelled for pre-encode cancelled job D, got {err_d:?}"
     );
 
     // Hold frame0's completion notification so frame1 drains FIRST (out-of-order completion).
@@ -1459,6 +1465,7 @@ fn coalescer_unique_job_routing_cancel_out_of_order_and_slot_reuse() {
     assert!(state.submit_batch(
         frame1,
         vec![PendingRequest {
+            work_class: WorkClass::Auto,
             job: make_job_f32(slab_e, 4).into(),
             reply: Box::new(move |r| {
                 let _ = tx_e.send(r);
@@ -1527,6 +1534,7 @@ fn coalescer_unique_job_routing_cancel_out_of_order_and_slot_reuse() {
     assert!(state.submit_batch(
         frame0,
         vec![PendingRequest {
+            work_class: WorkClass::Auto,
             job: make_job_f32(slab_f, 4).into(),
             reply: Box::new(move |r| {
                 let _ = tx_f.send(r);
@@ -1611,6 +1619,7 @@ fn coalescer_telemetry_tracks_grow_idle_shrink_peak_and_prep_failure() {
         0,
         vec![
             PendingRequest {
+                work_class: WorkClass::Auto,
                 job: bad_job.into(),
                 reply: Box::new(move |r| {
                     let _ = tx_bad.send(r);
@@ -1619,6 +1628,7 @@ fn coalescer_telemetry_tracks_grow_idle_shrink_peak_and_prep_failure() {
                 enqueued_at: Instant::now(),
             },
             PendingRequest {
+                work_class: WorkClass::Auto,
                 job: small_job(Arc::clone(&slab)).into(),
                 reply: Box::new(move |r| {
                     let _ = tx_ok.send(r);
@@ -1644,6 +1654,7 @@ fn coalescer_telemetry_tracks_grow_idle_shrink_peak_and_prep_failure() {
         assert!(state.submit_batch(
             0,
             vec![PendingRequest {
+            work_class: WorkClass::Auto,
                 job: CoalescedJob::Colormap {
                     slab: Arc::clone(&slab),
                     plan: OwnedCoordPlan::Separable1D {
@@ -1678,6 +1689,7 @@ fn coalescer_telemetry_tracks_grow_idle_shrink_peak_and_prep_failure() {
             assert!(state.submit_batch(
                 0,
                 vec![PendingRequest {
+                    work_class: WorkClass::Auto,
                     job: small_job(Arc::clone(&slab)).into(),
                     reply: Box::new(move |r| {
                         let _ = tx_s.send(r);
@@ -1729,7 +1741,7 @@ fn coalescer_telemetry_records_queue_full_rejection() {
             output: CoalescedOutput::Rgba8,
         })
         .unwrap_err();
-    assert!(matches!(err, GpuError::BufferMap(ref m) if m.contains("queue full")));
+    assert!(matches!(err, GpuError::QueueFull));
     let snap = coalescer.telemetry_snapshot();
     assert_eq!(
         snap.rejections[CoalescerRejectionReason::QueueFull.index()],

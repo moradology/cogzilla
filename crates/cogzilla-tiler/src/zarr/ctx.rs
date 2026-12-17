@@ -340,11 +340,13 @@ impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
                 .await?
             }
             ZarrBandSelection::Temporal(plan) => {
+                let bpp =
+                    cogzilla_zarr::temporal_accumulator_bytes_per_pixel(plan.op, plan.slices.len());
                 let bytes = cogzilla_rt::checked_working_bytes(&[
                     window.chunk_count(),
                     window.tile_w as usize,
                     window.tile_h as usize,
-                    8,
+                    bpp,
                 ])
                 .ok_or_else(|| budget.reject_too_large(u64::MAX))?;
                 lease.try_grow_to(bytes)?;

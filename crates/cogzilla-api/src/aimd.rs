@@ -264,8 +264,8 @@ struct LimitAdjustments {
 struct ClassWindow {
     slots: AtomicU64,
     limit: AtomicUsize,
-    initial_limit: usize,
-    min_limit: usize,
+    initial_limit: AtomicUsize,
+    min_limit: AtomicUsize,
     max_limit: usize,
     /// Requests allowed to wait on origins beyond `limit`, per idle slot (see [`Self::admits`]).
     extra_waiting: usize,
@@ -290,8 +290,8 @@ impl ClassWindow {
         Self {
             slots: AtomicU64::new(0),
             limit: AtomicUsize::new(init),
-            initial_limit: init,
-            min_limit,
+            initial_limit: AtomicUsize::new(init),
+            min_limit: AtomicUsize::new(min_limit),
             max_limit,
             extra_waiting: EXTRA_WAITING_PER_IDLE_SLOT,
             target_us: target_ms.max(1) * 1000,
@@ -312,10 +312,21 @@ impl ClassWindow {
     /// waiting on an origin use no CPU now but will when their data arrives, so they get room
     /// beyond `limit` only while little is running: that room is gone once running requests reach
     /// half the limit, and then every request counts, waiting or not.
+    fn set_profile(&self, new_initial: usize, new_min: usize) {
+        let min_limit = new_min.max(1).min(self.max_limit);
+        let init = new_initial.clamp(min_limit, self.max_limit);
+        let _writer = self.adjustments();
+        self.min_limit.store(min_limit, Ordering::Release);
+        self.initial_limit.store(init, Ordering::Release);
+        let cur = self.limit.load(Ordering::Acquire);
+        self.limit
+            .store(cur.clamp(min_limit, init), Ordering::Release);
+    }
+
     #[inline]
     fn admits(&self, slots: Slots, limit: usize) -> bool {
         let idle = limit
-            .min(self.initial_limit)
+            .min(self.initial_limit.load(Ordering::Relaxed))
             .saturating_sub(2 * slots.running);
         slots.running < limit && slots.total() < limit + self.extra_waiting * idle
     }
@@ -420,15 +431,18 @@ impl ClassWindow {
     }
 
     fn maybe_recover_idle(&self, epoch: Instant) {
-        if self.limit.load(Ordering::Relaxed) >= self.initial_limit {
+        let initial_limit = self.initial_limit.load(Ordering::Relaxed);
+        if self.limit.load(Ordering::Relaxed) >= initial_limit {
             return;
         }
         if self.slots.load(Ordering::Acquire) != 0 {
             return;
         }
         let _writer = self.adjustments();
+        let initial_limit = self.initial_limit.load(Ordering::Acquire);
+        let min_limit = self.min_limit.load(Ordering::Acquire);
         let cur = self.limit.load(Ordering::Relaxed);
-        if cur >= self.initial_limit {
+        if cur >= initial_limit {
             return;
         }
         let now_ms = epoch.elapsed().as_millis() as i64;
@@ -448,10 +462,10 @@ impl ClassWindow {
             .compare_exchange(last_act, next_act, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
-            let step_size = (self.initial_limit.saturating_sub(self.min_limit) / 4).max(2);
+            let step_size = (initial_limit.saturating_sub(min_limit) / 4).max(2);
             let delta = step_size.saturating_mul(steps);
             self.limit.store(
-                cur.saturating_add(delta).min(self.initial_limit),
+                cur.saturating_add(delta).min(initial_limit),
                 Ordering::Relaxed,
             );
         }
@@ -459,10 +473,11 @@ impl ClassWindow {
 
     fn increase_limit(&self, epoch: Instant, prev_in_flight: usize) {
         let cur = self.limit.load(Ordering::Relaxed);
+        let initial_limit = self.initial_limit.load(Ordering::Relaxed);
         let cap = if prev_in_flight >= cur / 2 {
             self.max_limit
         } else {
-            self.initial_limit
+            initial_limit
         };
         if cur >= cap {
             return;
@@ -473,10 +488,11 @@ impl ClassWindow {
             return;
         }
         let cur = self.limit.load(Ordering::Relaxed);
+        let initial_limit = self.initial_limit.load(Ordering::Acquire);
         let cap = if prev_in_flight >= cur / 2 {
             self.max_limit
         } else {
-            self.initial_limit
+            initial_limit
         };
         if cur < cap {
             adjustments.last_inc_ms = now_ms;
@@ -492,8 +508,9 @@ impl ClassWindow {
         if now_ms - adjustments.last_dec_ms >= 100 {
             adjustments.last_dec_ms = now_ms;
             let cur = self.limit.load(Ordering::Relaxed);
+            let min_limit = self.min_limit.load(Ordering::Acquire);
             self.limit.store(
-                ((cur as f64 * 0.85) as usize).max(self.min_limit),
+                ((cur as f64 * 0.85) as usize).max(min_limit),
                 Ordering::Relaxed,
             );
         }
@@ -538,6 +555,7 @@ impl UpstreamWaitObserver for ClassWindow {
 #[derive(Debug)]
 pub struct AimdLimiter {
     enabled: bool,
+    gpu_calibrated_from_env: bool,
     epoch: Instant,
     hard_max_limit: usize,
     total_in_flight: AtomicUsize,
@@ -723,13 +741,15 @@ impl AimdLimiter {
         let (default_init, default_min) = Self::default_limits(has_gpu, cores);
         let min_limit = cfg.aimd_min_limit.unwrap_or(default_min).max(1);
         let max_limit = cfg.aimd_max_limit.max(min_limit);
-        Self::new(
+        let mut lim = Self::new(
             cfg.aimd_enabled,
             default_init,
             min_limit,
             max_limit,
             cfg.aimd_target_ms,
-        )
+        );
+        lim.gpu_calibrated_from_env = has_gpu;
+        lim
     }
 
     pub fn new(
@@ -762,6 +782,7 @@ impl AimdLimiter {
 
         Self {
             enabled,
+            gpu_calibrated_from_env: false,
             epoch: Instant::now(),
             hard_max_limit: max_limit,
             total_in_flight: AtomicUsize::new(0),
@@ -769,6 +790,26 @@ impl AimdLimiter {
             tile: Arc::new(tile),
             heavy: Arc::new(heavy),
         }
+    }
+
+    /// Transition an AIMD limiter initially sized by [`Self::from_env(true)`] down to
+    /// CPU-calibrated defaults once GPU initialization resolves to unavailable (#3356).
+    /// Custom limiters constructed via [`Self::new`] are left untouched.
+    pub fn transition_to_cpu_defaults(&self) {
+        if !self.gpu_calibrated_from_env {
+            return;
+        }
+        let cfg = crate::config::Config::global();
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let (cpu_init, default_cpu_min) = Self::default_limits(false, cores);
+        let min_limit = cfg.aimd_min_limit.unwrap_or(default_cpu_min).max(1);
+        self.tile.set_profile(cpu_init, min_limit);
+        self.metadata.set_profile(cpu_init, min_limit);
+        let heavy_min = (min_limit / 2).max(1);
+        let heavy_init = (cpu_init / 2).max(heavy_min);
+        self.heavy.set_profile(heavy_init, heavy_min);
     }
 
     /// Override the idle recovery step interval across all workload classes (default `1 s`).

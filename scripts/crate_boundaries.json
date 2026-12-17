@@ -134,7 +134,6 @@
       "crates/cogzilla-tiler/src/cog_reader.rs::render_cog_slice_with_receipt"
     ],
     "coalescer.submit": [
-      "crates/cogzilla-tiler/src/gpu_backend/dem_terrain.rs::try_render_bbox_dem_f32_input",
       "crates/cogzilla-tiler/src/gpu_backend/dem_terrain.rs::try_render_bbox_dem_shaded_relief_f32_input",
       "crates/cogzilla-tiler/src/gpu_backend/dem_terrain.rs::try_render_bbox_terrain_f32_input",
       "crates/cogzilla-tiler/src/gpu_backend/expr_translate.rs::try_render_bbox_instrs_f32",

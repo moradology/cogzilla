@@ -217,6 +217,7 @@ pub use store::{
 pub use temporal::{
     MAX_THEIL_SEN_SLICES, TemporalOp, TemporalParams, TemporalSlice, TrendUnit,
     harmonic_angular_freq, normalize_temporal_slices, parse_temporal_op, resolve_trend_unit,
+    temporal_accumulator_bytes_per_pixel,
 };
 pub use virtual_store::{VirtualZarrStore, fetch_chunk_payloads};
 

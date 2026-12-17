@@ -422,17 +422,23 @@ impl cogzilla_zarr::TemporalGpuSession for ServerTemporalGpuSession {
     }
 
     fn finish_grid(
-        mut self: Box<Self>,
+        self: Box<Self>,
         op: cogzilla_zarr::TemporalOp,
         tw: u32,
     ) -> Result<Vec<f32>, String> {
-        let mut guard = self
-            .reducer
-            .lock()
-            .map_err(|_| "temporal GPU mutex poisoned".to_string())?;
-        guard
-            .finish_grid_buf(&mut self.grid, op, tw)
-            .map_err(|e| e.to_string())
+        let Self { reducer, grid } = *self;
+        let submitted = {
+            let mut guard = reducer
+                .lock()
+                .map_err(|_| "temporal GPU mutex poisoned".to_string())?;
+            guard
+                .submit_finish_grid(grid, op, tw)
+                .map_err(|e| e.to_string())?
+        };
+        match submitted {
+            None => Ok(Vec::new()),
+            Some(pending) => pending.readback().map_err(|e| e.to_string()),
+        }
     }
 }
 
@@ -478,7 +484,11 @@ impl cogzilla_zarr::TemporalCubeGpu for GpuBackend {
         let Some(guard) = self.lock_or_fallback(&self.temporal) else {
             return false;
         };
-        if total_pixels > guard.max_grid_state_elems() {
+        let Ok(tw_u32) = u32::try_from(tw) else {
+            self.record_fallback(GpuFallbackReason::InvalidDimensions);
+            return false;
+        };
+        if !guard.can_finalize_grid(total_pixels, tw_u32) {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
             return false;
         }

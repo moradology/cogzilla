@@ -32,6 +32,15 @@ type BboxReservation = (
 pub(super) struct BboxAdmission(Option<Arc<BboxReservation>>);
 
 impl BboxAdmission {
+    /// Clone an opaque RAII handle keeping the bulk export & working-memory leases alive
+    /// across detached `tokio::task::spawn_blocking` workers even if the parent request future
+    /// is cancelled mid-scatter (#3356).
+    pub(crate) fn guard(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        self.0
+            .as_ref()
+            .map(|r| Arc::clone(r) as Arc<dyn std::any::Any + Send + Sync>)
+    }
+
     pub(super) async fn run<S: CogBlockStore, R: cogzilla_io::MaybeSend + 'static>(
         &self,
         engine: &TilerContext<S>,

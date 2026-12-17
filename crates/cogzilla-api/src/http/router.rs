@@ -336,6 +336,7 @@ where
     let mut aimd_permit = if is_control_plane || req_method == Method::OPTIONS {
         None
     } else {
+        engine.sync_aimd_gpu_profile();
         match engine.aimd.try_acquire_class(workload_class) {
             Some(permit) => Some(permit),
             None => {

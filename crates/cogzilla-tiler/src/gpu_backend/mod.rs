@@ -274,17 +274,10 @@ impl GpuFallbackReason {
         match err {
             GpuError::InvalidDimensions(_) => Self::InvalidDimensions,
             GpuError::Unsupported(_) => Self::Unsupported,
-            GpuError::BufferMap(msg) => {
-                if msg == "coalescer queue full" {
-                    Self::QueueFull
-                } else if msg == "coalescer shut down" || msg == "coalescer worker exited" {
-                    Self::WorkerUnavailable
-                } else if msg.starts_with("coalescer reply dropped") {
-                    Self::WorkerReplyClosed
-                } else {
-                    Self::BufferMap
-                }
-            }
+            GpuError::QueueFull => Self::QueueFull,
+            GpuError::WorkerUnavailable => Self::WorkerUnavailable,
+            GpuError::ReplyClosed => Self::WorkerReplyClosed,
+            GpuError::BufferMap(_) => Self::BufferMap,
             GpuError::DeviceLost(_) => Self::DeviceLost,
             GpuError::DeviceError(_) => Self::DeviceError,
             _ => Self::Other,
@@ -1436,6 +1429,7 @@ impl GpuBackend {
         &self,
         prepared: PreparedGpuBboxJob,
         direct_npy_mask: Option<bool>,
+        admission_guard: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Option<CompletedGpuBboxJob> {
         let _ticket = self.admit()?;
         match prepared.post {
@@ -1503,7 +1497,11 @@ impl GpuBackend {
                             let out_len = hdr_len + out_bands * plane_bytes;
                             // Checkout a pre-faulted buffer from the bulk pool (or allocate on
                             // a blocking thread) so 65k page faults never stall Tokio workers.
+                            // Move a clone of `admission_guard` into the blocking closure so
+                            // cancelling the request retains its bulk/memory lease until exit (#3356).
+                            let checkout_guard = admission_guard.clone();
                             let buf = tokio::task::spawn_blocking(move || {
+                                let _guard = checkout_guard;
                                 let mut buf = checkout_bulk_npy_buf(out_len);
                                 buf[..hdr_len].copy_from_slice(&hdr);
                                 buf
@@ -1519,12 +1517,17 @@ impl GpuBackend {
                             let y1 = (y0 + strip_rows).min(dst_h);
                             let strip_h = y1 - y0;
                             let strip_plan = plan.slice_rows(y0, y1)?;
+                            // Propagate explicit `WorkClass::Bulk` into every strip so 6 MiB
+                            // strips of a 2048²×3×f32 export never renew the interactive window (#3356).
                             let strip_raw = self
-                                .submit_coalesced_async(CoalescedJob::MultiBandF32 {
-                                    slab: Arc::clone(&slab),
-                                    plan: strip_plan,
-                                    mode,
-                                })
+                                .submit_coalesced_async_with_class(
+                                    CoalescedJob::MultiBandF32 {
+                                        slab: Arc::clone(&slab),
+                                        plan: strip_plan,
+                                        mode,
+                                    },
+                                    cogzilla_gpu::WorkClass::Bulk,
+                                )
                                 .await?;
                             let strip_plane_bytes = strip_h * row_bytes;
                             if strip_raw.len() != strip_plane_bytes * nb {
@@ -1534,7 +1537,10 @@ impl GpuBackend {
                             if let Some(return_mask) = direct_npy_mask {
                                 // Scatter bands + compute cache-hot mask on a blocking thread
                                 // so Tokio async workers stay 100% non-blocking for tiles.
+                                // Hold `admission_guard` until the scatter thread exits (#3356).
+                                let scatter_guard = admission_guard.clone();
                                 out = tokio::task::spawn_blocking(move || {
+                                    let _guard = scatter_guard;
                                     scatter_f32_strip_bands(
                                         &mut out,
                                         hdr_len,
@@ -1579,8 +1585,16 @@ impl GpuBackend {
                             },
                         });
                     }
+                    let work_class = if admission_guard.is_some() {
+                        cogzilla_gpu::WorkClass::Bulk
+                    } else {
+                        cogzilla_gpu::WorkClass::Auto
+                    };
                     let raw = self
-                        .submit_coalesced_async(CoalescedJob::MultiBandF32 { slab, plan, mode })
+                        .submit_coalesced_async_with_class(
+                            CoalescedJob::MultiBandF32 { slab, plan, mode },
+                            work_class,
+                        )
                         .await?;
                     Some(CompletedGpuBboxJob {
                         raw,
@@ -1605,15 +1619,18 @@ impl GpuBackend {
                             let y1 = (y0 + strip_rows).min(dst_h);
                             let strip_plan = plan.slice_rows(y0, y1)?;
                             let strip_raw = self
-                                .submit_coalesced_async(CoalescedJob::Colormap {
-                                    slab: Arc::clone(&slab),
-                                    plan: strip_plan,
-                                    mode,
-                                    rescale_min,
-                                    rescale_max,
-                                    lut_u32,
-                                    output: cogzilla_gpu::CoalescedOutput::RawF32,
-                                })
+                                .submit_coalesced_async_with_class(
+                                    CoalescedJob::Colormap {
+                                        slab: Arc::clone(&slab),
+                                        plan: strip_plan,
+                                        mode,
+                                        rescale_min,
+                                        rescale_max,
+                                        lut_u32,
+                                        output: cogzilla_gpu::CoalescedOutput::RawF32,
+                                    },
+                                    cogzilla_gpu::WorkClass::Bulk,
+                                )
                                 .await?;
                             full_raw.extend_from_slice(&strip_raw);
                             y0 = y1;
@@ -1623,16 +1640,24 @@ impl GpuBackend {
                             post: CompletedGpuBboxPost::RawF32,
                         });
                     }
+                    let work_class = if admission_guard.is_some() {
+                        cogzilla_gpu::WorkClass::Bulk
+                    } else {
+                        cogzilla_gpu::WorkClass::Auto
+                    };
                     let raw = self
-                        .submit_coalesced_async(CoalescedJob::Colormap {
-                            slab,
-                            plan,
-                            mode,
-                            rescale_min,
-                            rescale_max,
-                            lut_u32,
-                            output: cogzilla_gpu::CoalescedOutput::RawF32,
-                        })
+                        .submit_coalesced_async_with_class(
+                            CoalescedJob::Colormap {
+                                slab,
+                                plan,
+                                mode,
+                                rescale_min,
+                                rescale_max,
+                                lut_u32,
+                                output: cogzilla_gpu::CoalescedOutput::RawF32,
+                            },
+                            work_class,
+                        )
                         .await?;
                     Some(CompletedGpuBboxJob {
                         raw,
@@ -1640,7 +1665,14 @@ impl GpuBackend {
                     })
                 }
                 other => {
-                    let raw = self.submit_coalesced_async(other).await?;
+                    let work_class = if admission_guard.is_some() {
+                        cogzilla_gpu::WorkClass::Bulk
+                    } else {
+                        cogzilla_gpu::WorkClass::Auto
+                    };
+                    let raw = self
+                        .submit_coalesced_async_with_class(other, work_class)
+                        .await?;
                     Some(CompletedGpuBboxJob {
                         raw,
                         post: CompletedGpuBboxPost::RawF32,
@@ -1704,6 +1736,15 @@ impl GpuBackend {
         &self,
         job: impl Into<cogzilla_gpu::CoalescedSubmission>,
     ) -> Option<Vec<u8>> {
+        self.submit_coalesced_async_with_class(job, cogzilla_gpu::WorkClass::Auto)
+            .await
+    }
+
+    async fn submit_coalesced_async_with_class(
+        &self,
+        job: impl Into<cogzilla_gpu::CoalescedSubmission>,
+        work_class: cogzilla_gpu::WorkClass,
+    ) -> Option<Vec<u8>> {
         if !self.ctx.is_healthy() {
             self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
@@ -1717,12 +1758,14 @@ impl GpuBackend {
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.map_gpu_result(
-            self.coalescer
-                .submit_cancellable(job, cancelled, move |res| {
-                    let _ = tx.send(res);
-                }),
-        )?;
+        self.map_gpu_result(self.coalescer.submit_cancellable_with_class(
+            job,
+            work_class,
+            cancelled,
+            move |res| {
+                let _ = tx.send(res);
+            },
+        ))?;
         match rx.await {
             Ok(res) => self.map_gpu_result(res),
             Err(_) => {

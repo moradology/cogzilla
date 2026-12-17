@@ -18,6 +18,38 @@ pub use cogzilla_raster::TemporalOp;
 /// Maximum number of time slices permitted for `TemporalOp::TheilSen` ($O(T^2)$ pairs/pixel).
 pub const MAX_THEIL_SEN_SLICES: usize = 256;
 
+/// Estimated working-memory bytes per grid pixel for [`TileTemporalAccumulator`] under `op`
+/// across `num_slices` time steps (#3356).
+///
+/// Reflects the actual per-pixel accumulator storage so admission control does not undercount
+/// `TheilSen` (which stores a `(t, v)` `f64` pair per valid sample per time step).
+pub const fn temporal_accumulator_bytes_per_pixel(op: TemporalOp, num_slices: usize) -> usize {
+    match op {
+        TemporalOp::TheilSen => {
+            // `n: u32` + `Vec<(f64, f64)>` header + geometric power-of-two capacity growth.
+            let cap = if num_slices == 0 {
+                0
+            } else {
+                let p = num_slices.next_power_of_two();
+                if p < 4 { 4 } else { p }
+            };
+            std::mem::size_of::<u32>()
+                .saturating_add(std::mem::size_of::<Vec<(f64, f64)>>())
+                .saturating_add(cap.saturating_mul(std::mem::size_of::<(f64, f64)>()))
+        }
+        TemporalOp::DeseasonalizedAnomaly => 92,
+        TemporalOp::HarmonicAmp | TemporalOp::HarmonicPhase => 64,
+        TemporalOp::TrendSlope => 56,
+        TemporalOp::Zscore => 36,
+        TemporalOp::Mean | TemporalOp::Std | TemporalOp::Anomaly => 32,
+        TemporalOp::Min
+        | TemporalOp::Max
+        | TemporalOp::CountAbove
+        | TemporalOp::CountBelow
+        | TemporalOp::DegreeDays => 16,
+    }
+}
+
 /// Determinant / scaled-pivot conditioning threshold for the $3\times 3$ harmonic normal matrix.
 const HARMONIC_DET_EPS: f64 = 1e-12;
 

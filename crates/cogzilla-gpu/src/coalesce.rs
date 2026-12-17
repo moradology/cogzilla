@@ -1258,8 +1258,24 @@ pub struct CoalescerTelemetrySnapshot {
 
 type ReplyFn = Box<dyn FnOnce(Result<Vec<u8>, GpuError>) + Send>;
 
+/// Explicit scheduling priority class propagated from parent request admission into every
+/// GPU strip, post-pass, and retry separately from per-strip staging byte size (#3356).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkClass {
+    /// Classify by per-job staging size (`>= 8 MiB` -> bulk, `< 8 MiB` -> interactive).
+    #[default]
+    Auto,
+    /// Interactive tile / preview work: uses interactive ring frames and renews the 5 ms
+    /// interactive priority window.
+    Interactive,
+    /// Bulk export / stripped bbox work: routes to the bulk queue and never renews the
+    /// interactive priority window, even when individual strips are `< 8 MiB`.
+    Bulk,
+}
+
 struct PendingRequest {
     job: CoalescedSubmission,
+    work_class: WorkClass,
     reply: ReplyFn,
     cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     enqueued_at: Instant,
@@ -4004,7 +4020,7 @@ impl WorkerState {
                 self.telemetry
                     .cancelled_before_submit
                     .fetch_add(1, Ordering::Relaxed);
-                (req.reply)(Err(GpuError::BufferMap("cancelled".into())));
+                (req.reply)(Err(GpuError::Cancelled));
             } else {
                 live.push(req);
             }
@@ -4487,6 +4503,7 @@ pub struct GpuCoalescer {
     tx: Option<mpsc::Sender<CoalescerMsg>>,
     worker: Option<JoinHandle<()>>,
     health: Arc<GpuHealth>,
+    health_wake: Option<crate::context::GpuHealthWakeGuard>,
     batches_submitted: Arc<AtomicU64>,
     jobs_executed: Arc<AtomicU64>,
     max_batch_seen: Arc<AtomicUsize>,
@@ -4571,6 +4588,11 @@ impl GpuCoalescer {
         let m_stat = Arc::clone(&max_batch_seen);
         let p_stat = Arc::clone(&pending_count);
 
+        let health = ctx.health_handle();
+        let wake_tx = tx.clone();
+        let health_wake = Some(health.register_wake(move || {
+            let _ = wake_tx.send(CoalescerMsg::FrameDone);
+        }));
         let mut state = WorkerState::with_shared_pipelines(
             ctx,
             ring_depth,
@@ -4600,11 +4622,18 @@ impl GpuCoalescer {
                             w_telemetry
                                 .cancelled_before_submit
                                 .fetch_add(1, Ordering::Relaxed);
-                            (req.reply)(Err(GpuError::BufferMap("cancelled".into())));
+                            (req.reply)(Err(GpuError::Cancelled));
                             return None;
                         }
                         let (req_bytes, _) = req.job.estimated_staging_and_slot_bytes();
-                        if req_bytes >= WorkerState::BULK_STAGING_THRESHOLD_BYTES {
+                        let is_bulk = match req.work_class {
+                            WorkClass::Bulk => true,
+                            WorkClass::Interactive => false,
+                            WorkClass::Auto => {
+                                req_bytes >= WorkerState::BULK_STAGING_THRESHOLD_BYTES
+                            }
+                        };
+                        if is_bulk {
                             bulk_q.push_back(req);
                             None
                         } else {
@@ -4636,7 +4665,7 @@ impl GpuCoalescer {
                             w_telemetry
                                 .cancelled_before_submit
                                 .fetch_add(1, Ordering::Relaxed);
-                            (req.reply)(Err(GpuError::BufferMap("cancelled".into())));
+                            (req.reply)(Err(GpuError::Cancelled));
                             continue;
                         }
                         let (req_bytes, _) = req.job.estimated_staging_and_slot_bytes();
@@ -4865,13 +4894,13 @@ impl GpuCoalescer {
                     };
 
                     let k = batch.len();
-                    in_burst = run_interactive && k > 1;
-                    b_stat.fetch_add(1, Ordering::Relaxed);
-                    j_stat.fetch_add(k as u64, Ordering::Relaxed);
-                    m_stat.fetch_max(k, Ordering::Relaxed);
-
                     let to_run = std::mem::take(&mut batch);
-                    if !state.submit_batch(frame_idx, to_run) {
+                    if state.submit_batch(frame_idx, to_run) {
+                        in_burst = run_interactive && k > 1;
+                        b_stat.fetch_add(1, Ordering::Relaxed);
+                        j_stat.fetch_add(k as u64, Ordering::Relaxed);
+                        m_stat.fetch_max(k, Ordering::Relaxed);
+                    } else {
                         state.frames[frame_idx].freed_seq = state.next_free_seq;
                         state.next_free_seq += 1;
                     }
@@ -4886,11 +4915,11 @@ impl GpuCoalescer {
             })
             .expect("invariant: OS can spawn cogzilla-gpu-coalescer worker thread");
 
-        let health = ctx.health_handle();
         Self {
             tx: Some(tx),
             worker: Some(worker),
             health,
+            health_wake,
             batches_submitted,
             jobs_executed,
             max_batch_seen,
@@ -4926,7 +4955,7 @@ impl GpuCoalescer {
         job: impl Into<CoalescedSubmission>,
         on_done: impl FnOnce(Result<Vec<u8>, GpuError>) + Send + 'static,
     ) -> Result<(), GpuError> {
-        self.submit_inner(job.into(), None, on_done)
+        self.submit_inner(job.into(), WorkClass::Auto, None, on_done)
     }
 
     /// Submit a cancellable job asynchronously. If `cancelled` becomes `true` before the worker
@@ -4938,12 +4967,26 @@ impl GpuCoalescer {
         cancelled: Arc<std::sync::atomic::AtomicBool>,
         on_done: impl FnOnce(Result<Vec<u8>, GpuError>) + Send + 'static,
     ) -> Result<(), GpuError> {
-        self.submit_inner(job.into(), Some(cancelled), on_done)
+        self.submit_inner(job.into(), WorkClass::Auto, Some(cancelled), on_done)
+    }
+
+    /// Like [`Self::submit_cancellable`], propagating an explicit [`WorkClass`] from the parent
+    /// request admission so stripped bulk exports remain `WorkClass::Bulk` even when individual
+    /// strips are smaller than `BULK_STAGING_THRESHOLD_BYTES` (#3356).
+    pub fn submit_cancellable_with_class(
+        &self,
+        job: impl Into<CoalescedSubmission>,
+        work_class: WorkClass,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+        on_done: impl FnOnce(Result<Vec<u8>, GpuError>) + Send + 'static,
+    ) -> Result<(), GpuError> {
+        self.submit_inner(job.into(), work_class, Some(cancelled), on_done)
     }
 
     fn submit_inner(
         &self,
         job: CoalescedSubmission,
+        work_class: WorkClass,
         cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
         on_done: impl FnOnce(Result<Vec<u8>, GpuError>) + Send + 'static,
     ) -> Result<(), GpuError> {
@@ -4955,7 +4998,7 @@ impl GpuCoalescer {
         let Some(ref tx) = self.tx else {
             self.telemetry
                 .record_rejection(CoalescerRejectionReason::WorkerUnavailable);
-            return Err(GpuError::BufferMap("coalescer shut down".into()));
+            return Err(GpuError::WorkerUnavailable);
         };
         let (staging_bytes, slot_bytes) = job.estimated_staging_and_slot_bytes();
         if staging_bytes > self.max_frame_staging_bytes || slot_bytes > self.max_slot_storage_bytes
@@ -4969,10 +5012,11 @@ impl GpuCoalescer {
         let Some(permit) = PendingPermit::try_acquire(&self.pending_count, self.max_pending) else {
             self.telemetry
                 .record_rejection(CoalescerRejectionReason::QueueFull);
-            return Err(GpuError::BufferMap("coalescer queue full".into()));
+            return Err(GpuError::QueueFull);
         };
         let send_res = tx.send(CoalescerMsg::Job(Box::new(PendingRequest {
             job,
+            work_class,
             reply: Box::new(move |res| {
                 // Release permit BEFORE invoking `on_done` so reentrant submissions succeed.
                 drop(permit);
@@ -4986,7 +5030,7 @@ impl GpuCoalescer {
             // automatically releasing the permit exactly once.
             self.telemetry
                 .record_rejection(CoalescerRejectionReason::WorkerUnavailable);
-            return Err(GpuError::BufferMap("coalescer worker exited".into()));
+            return Err(GpuError::WorkerUnavailable);
         }
         Ok(())
     }
@@ -4998,9 +5042,7 @@ impl GpuCoalescer {
         self.submit_with_callback(job, move |res| {
             let _ = reply_tx.send(res);
         })?;
-        reply_rx
-            .recv()
-            .map_err(|e| GpuError::BufferMap(format!("coalescer reply dropped: {e}")))?
+        reply_rx.recv().map_err(|_| GpuError::ReplyClosed)?
     }
 
     pub fn stats(&self) -> CoalescerStats {
@@ -5046,6 +5088,8 @@ impl GpuCoalescer {
 
 impl Drop for GpuCoalescer {
     fn drop(&mut self) {
+        // Unregister the health wake guard first so its cloned `tx` is dropped cleanly.
+        self.health_wake.take();
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(CoalescerMsg::Shutdown);
         }

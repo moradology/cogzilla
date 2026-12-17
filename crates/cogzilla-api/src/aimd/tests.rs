@@ -789,3 +789,24 @@ fn aimd_permit_linear_settlement_and_feedback_sequences() {
     assert_eq!(sample_count(), 2);
     assert_eq!(engine.aimd.snapshot_class(WorkloadClass::Tile).admitted, 5);
 }
+
+#[test]
+fn aimd_transitions_from_gpu_profile_to_cpu_defaults_on_failed_init_3356() {
+    assert_eq!(AimdLimiter::default_limits(true, 4), (256, 32));
+    assert_eq!(AimdLimiter::default_limits(false, 4), (32, 16));
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let (gpu_init, _) = AimdLimiter::default_limits(true, cores);
+    let (cpu_init, cpu_min) = AimdLimiter::default_limits(false, cores);
+    let lim = AimdLimiter::from_env(true);
+    assert_eq!(lim.current_limit_for(WorkloadClass::Tile), gpu_init);
+
+    lim.transition_to_cpu_defaults();
+    assert_eq!(lim.current_limit_for(WorkloadClass::Tile), cpu_init);
+    assert_eq!(lim.current_limit_for(WorkloadClass::Metadata), cpu_init);
+    assert_eq!(
+        lim.current_limit_for(WorkloadClass::Heavy),
+        (cpu_init / 2).max((cpu_min / 2).max(1))
+    );
+}
