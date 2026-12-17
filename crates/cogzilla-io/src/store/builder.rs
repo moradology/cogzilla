@@ -392,7 +392,7 @@ impl CogStoreBuilder {
             inner.fallback_store = Some(fb);
         }
         for (scheme, scheme_store) in self.scheme_stores {
-            store.inner.scheme_stores.insert(scheme, scheme_store);
+            let _ = store.register_erased_scheme_store(&scheme, scheme_store);
         }
         store
     }

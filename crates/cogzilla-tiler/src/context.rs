@@ -629,6 +629,9 @@ pub struct TilerContext<S: CogBlockStore> {
     pub block_cache: Arc<SingleflightBlockCache>,
     pub raw_block_cache: Arc<RawBlockCache>,
     cog_cache: BoundedLruMap<String, Arc<OpenedCog>>,
+    /// Monotonic epoch bumped on `clear_cog_cache` / `evict_cog_uri` / `evict_cog_by_uri` so an
+    /// awaited cold open that raced an invalidation cannot overwrite a newer handle (#3358).
+    cog_cache_epoch: std::sync::atomic::AtomicU64,
     /// CRS models per dataset id, with the grid generation they were built under.
     crs_cache: BoundedLruMap<u64, (u64, Arc<CrsModel>)>,
     /// Memoized `with_nodata` / `with_rpc` views for stores that do not memoize them themselves
@@ -786,11 +789,15 @@ impl<S: CogBlockStore> TilerContext<S> {
         raw_block_cache: Arc<RawBlockCache>,
         gpu: crate::gpu::GpuSlot,
     ) -> Self {
+        let (block_cache, raw_block_cache) = store
+            .native_caches()
+            .unwrap_or((block_cache, raw_block_cache));
         Self {
             store,
             block_cache,
             raw_block_cache,
             cog_cache: BoundedLruMap::new(MAX_COG_CACHE_ENTRIES),
+            cog_cache_epoch: std::sync::atomic::AtomicU64::new(0),
             crs_cache: BoundedLruMap::new(MAX_CRS_CACHE_ENTRIES),
             view_cache: BoundedLruMap::new(MAX_VIEW_CACHE_ENTRIES),
             shift_grids: Arc::default(),
@@ -995,19 +1002,30 @@ impl<S: CogBlockStore> TilerContext<S> {
                 break;
             }
         }
+        let open_epoch = self
+            .cog_cache_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
         let id = cogzilla_io::internal::next_dataset_id();
         let opened = if stale {
             self.store.reopen_stale_cog(uri, id).await?
         } else {
             self.store.open_cog(uri, id).await?
         };
-        self.cog_cache.insert(uri.to_string(), Arc::clone(&opened));
+        if self
+            .cog_cache_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            == open_epoch
+        {
+            self.cog_cache.insert(uri.to_string(), Arc::clone(&opened));
+        }
         Ok(opened)
     }
 
     /// Clear the cached [`OpenedCog`] handle map (e.g. after underlying files are replaced
     /// or `POST /admin/clear-cache` bumps the store's invalidation epoch).
     pub fn clear_cog_cache(&self) {
+        self.cog_cache_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.cog_cache.clear();
         let mut ids = Vec::new();
         self.view_cache.map.for_each(|_, e| ids.push(e.value.id));
@@ -1089,19 +1107,32 @@ impl<S: CogBlockStore> TilerContext<S> {
 
     /// Evict only the cached handle, CRS model, and GPU slabs for a single invalidated URI/dataset (#1224).
     pub fn evict_cog_uri(&self, uri: &str, dataset_id: u64) {
-        if let Some(cog) = self.cog_cache.remove(uri) {
+        self.cog_cache_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let removed_source_id = if let Some(cog) = self.cog_cache.remove(uri) {
             self.evict_views_of(cog.id);
-        }
+            Some(cog.source_id)
+        } else {
+            None
+        };
         self.crs_cache.remove(&dataset_id);
         if let Some(gpu) = self.gpu.get() {
-            gpu.slab_cache.evict_dataset(dataset_id);
-            gpu.multi_slab_cache.evict_dataset(dataset_id);
+            gpu.slab_cache.evict_cog_dataset(dataset_id);
+            gpu.multi_slab_cache.evict_cog_dataset(dataset_id);
+            if let Some(src_id) = removed_source_id
+                && src_id != dataset_id
+            {
+                gpu.slab_cache.evict_cog_dataset(src_id);
+                gpu.multi_slab_cache.evict_cog_dataset(src_id);
+            }
         }
     }
 
     /// Evict the cached [`OpenedCog`], its decoded and raw blocks, CRS model, and GPU slabs for `uri`.
     /// Returns `true` when an entry was removed.
     pub fn evict_cog_by_uri(&self, uri: &str) -> bool {
+        self.cog_cache_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let Some(cog) = self.cog_cache.remove(uri) else {
             return false;
         };

@@ -381,16 +381,16 @@ async fn handle_registered_tile(
     {
         return to_http_response(engine, Err(TilerError::Io(e)), if_none_match);
     }
-    let cogs: Vec<Arc<cogzilla_tiler::OpenedCog>> = match engine.get_scene_fresh(ds) {
-        Ok(Some(scene)) => scene,
+    match engine.get_scene_fresh(ds) {
+        Ok(Some(_)) => {}
         Ok(None) => match engine.store.get_registered_fresh(ds) {
-            Ok(Some(cog)) => vec![cog],
+            Ok(Some(_)) => {}
             Ok(None) => {
-                if let Some(custom) = engine.custom_dataset(ds) {
+                if engine.custom_dataset(ds).is_some() {
                     let parsed = super::parsing::parse_tile_path(segs[2], segs[3], segs[4]);
                     return super::custom_dataset::handle_registered_dataset_tile_cached(
                         engine,
-                        &custom,
+                        ds,
                         "WebMercatorQuad",
                         parsed,
                         pq,
@@ -415,7 +415,7 @@ async fn handle_registered_tile(
             engine.sync_tile_cache_epoch();
             return to_http_response(engine, Err(e), if_none_match);
         }
-    };
+    }
     engine.sync_tile_cache_epoch();
     let req = cog::CogTileReq {
         tms: "WebMercatorQuad",
@@ -429,7 +429,7 @@ async fn handle_registered_tile(
         pq,
         &req,
         array_asked(pq, segs.last()),
-        CogSource::Registered(&cogs),
+        CogSource::RegisteredName(ds),
     )
     .await
 }

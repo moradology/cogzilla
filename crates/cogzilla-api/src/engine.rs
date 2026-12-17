@@ -1084,12 +1084,14 @@ impl TileEngine {
     }
 
     /// Force `PolicyOverride::Always` on this engine's GPU backend when exclusively owned.
+    /// Restores `self.gpu` from `self.tiler.gpu` if another `Arc` clone of `tiler` exists so
+    /// engine metrics and the tiler never diverge (#3358).
     pub fn force_gpu_always(&mut self) {
         self.gpu = cogzilla_tiler::GpuSlot::none();
         if let Some(tiler) = Arc::get_mut(&mut self.tiler) {
             tiler.force_gpu_always();
-            self.gpu = tiler.gpu.clone();
         }
+        self.gpu = self.tiler.gpu.clone();
     }
 
     /// Build a `TileEngine` from `EngineBootConfig`, opening the optional tier-2
@@ -1691,6 +1693,8 @@ impl TileEngine {
                 .register_opened_local(format!("{}__band{i}", scene.key()), cog);
         }
         *scene = cogs.clone();
+        drop(scene);
+        self.tile_cache.clear();
         Ok(cogs)
     }
 

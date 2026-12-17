@@ -99,6 +99,7 @@ fn main() {
 
     let key = SlabKey {
         domain: SlabKey::DOMAIN_COG,
+        owner_id: 42,
         dataset_id: 42,
         ifd_idx: 0,
         decode_mask: cogzilla_gpu::DecodeMask::Apply,

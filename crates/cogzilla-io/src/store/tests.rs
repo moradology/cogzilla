@@ -1927,6 +1927,7 @@ fn validator_free_disk_cache_uri_isolates_distinct_stores_1626() {
         source: None,
         freshness: Some(SourceFreshness::Remote {
             store_id,
+            mount_id: None,
             validator: crate::backend::RemoteValidator::default(),
             opened_at: std::time::Instant::now(),
             last_checked_ms: AtomicU64::new(0),
@@ -2830,6 +2831,57 @@ fn builder_env_defaults_and_warnings() {
         assert!(stderr.contains(&format!("warning: {name}=")), "{stderr}");
     }
     assert!(!stderr.contains("warning: COGZILLA_MAX_UPSTREAM_ORIGINS="));
+}
+
+#[tokio::test]
+async fn metadata_lru_turnover_and_scheme_remount_invalidate_cleanly_3358() {
+    // 1. Metadata capacity 1: opening B evicts A and MUST record a scoped invalidation for A
+    //    so downstream TileCache flushes stale encoded tiles / false 304s (zero concurrency).
+    let mem_a = crate::MemoryByteStore::new();
+    let tiff_a = build_two_tile_u8_tiff(16, 10);
+    let tiff_b = build_two_tile_u8_tiff(16, 20);
+    mem_a.insert("mem://a.tif", tiff_a);
+    mem_a.insert("mem://b.tif", tiff_b);
+
+    let store = CogStore::with_limits(
+        1024 * 1024,
+        1,
+        Arc::new(crate::limiter::OriginLimiterPool::from_env()),
+    );
+    store.register_scheme_store("mem", mem_a).unwrap();
+
+    let _cog_a = store.open_uri("mem://a.tif").await.unwrap();
+    let epoch_before = store.invalidation_epoch.load(Ordering::Acquire);
+    let _cog_b = store.open_uri("mem://b.tif").await.unwrap();
+    let epoch_after = store.invalidation_epoch.load(Ordering::Acquire);
+    assert!(
+        epoch_after > epoch_before,
+        "LRU metadata eviction of A must advance invalidation_epoch"
+    );
+
+    // 2. Scheme remount A -> B: evicts old handles, advances epoch, and namespaces disk_cache_uri.
+    let cog_b_mount1 = store.open_uri("mem://b.tif").await.unwrap();
+    let dc_uri_mount1 = cog_b_mount1.disk_cache_uri().unwrap().into_owned();
+    let ep_pre_remount = store.invalidation_epoch.load(Ordering::Acquire);
+
+    let mem_b = crate::MemoryByteStore::new();
+    let tiff_b_v2 = build_two_tile_u8_tiff(16, 99);
+    mem_b.insert("mem://b.tif", tiff_b_v2);
+    store.register_scheme_store("mem", mem_b).unwrap();
+
+    assert!(store.invalidation_epoch.load(Ordering::Acquire) > ep_pre_remount);
+    let cog_b_mount2 = store.open_uri("mem://b.tif").await.unwrap();
+    assert_ne!(cog_b_mount1.id, cog_b_mount2.id);
+    assert_ne!(
+        dc_uri_mount1,
+        cog_b_mount2.disk_cache_uri().unwrap().as_ref(),
+        "scheme remount must namespace disk_cache_uri by mount_id"
+    );
+    let blocks = store
+        .get_blocks(&cog_b_mount2, 0, &[Some(0)])
+        .await
+        .unwrap();
+    assert_eq!(blocks[0].as_ref().unwrap().bands[0].data.get_f32(0), 99.0);
 }
 
 #[test]

@@ -94,7 +94,7 @@ fn dataset_info_json(name: &str, info: &cogzilla_tiler::DatasetInfo) -> serde_js
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_registered_dataset_tile_cached(
     engine: &Arc<TileEngine>,
-    dataset: &cogzilla_tiler::DynDatasetReader,
+    dataset_name: &str,
     tms: &str,
     parsed: Option<ParsedTilePath<'_>>,
     pq: &ParsedQuery,
@@ -104,8 +104,8 @@ pub(super) async fn handle_registered_dataset_tile_cached(
 ) -> Resp {
     handle_dataset_tile_cached_inner(
         engine,
+        Some(dataset_name),
         None,
-        Some(dataset),
         tms,
         parsed,
         pq,

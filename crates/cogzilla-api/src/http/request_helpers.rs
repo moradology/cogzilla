@@ -722,7 +722,10 @@ pub(super) async fn open_first_mosaic_cog(
 #[derive(Clone, Copy)]
 pub(super) enum CogSource<'a> {
     Urls(&'a [String]),
-    Registered(&'a [Arc<cogzilla_tiler::OpenedCog>]),
+    /// Late-bound registered local COG or scene name: re-resolved inside `tile_cache.get_or_render`
+    /// (after the flight `PublishPermit` captures the cache epoch) so a concurrent rebind A->B
+    /// before enrollment can never publish A's pixels under B's name (#3358).
+    RegisteredName(&'a str),
 }
 
 impl CogSource<'_> {
@@ -737,7 +740,14 @@ impl CogSource<'_> {
             Self::Urls(urls) => {
                 open_query_urls_exact(engine, urls, nodata, nodata_i64, nodata_u64).await
             }
-            Self::Registered(scene) => {
+            Self::RegisteredName(ds) => {
+                let scene = match engine.get_scene_fresh(ds)? {
+                    Some(scene) => scene,
+                    None => match engine.store.get_registered_fresh(ds)? {
+                        Some(cog) => vec![cog],
+                        None => return Err(TilerError::NotFound(ds.to_string())),
+                    },
+                };
                 let cogs: Vec<_> = scene
                     .iter()
                     .map(|cog| {
@@ -795,19 +805,30 @@ pub(super) async fn open_query_urls_exact(
         let (store, url, tracker) = (engine.store.clone(), u.clone(), tracker.clone());
         js.spawn(async move {
             cogzilla_tiler::maybe_scope_upstream_wait(tracker, async move {
-                Ok::<_, cogzilla_tiler::IoError>((idx, store.open_uri(&url).await?))
+                let (res, captured) = store.capture_cog_reads(store.open_uri(&url)).await;
+                (idx, res, captured)
             })
             .await
         });
     }
     let mut slots: Vec<Option<Arc<cogzilla_tiler::OpenedCog>>> = vec![None; urls.len()];
     while let Some(res) = js.join_next().await {
-        let (idx, cog) = res.map_err(|e| {
+        let (idx, open_res, captured) = res.map_err(|e| {
+            engine.store.record_captured_cog_reads(None);
             TilerError::Io(cogzilla_tiler::IoError::Fs(std::io::Error::other(format!(
                 "open_uri task failed: {e}"
             ))))
-        })??;
-        slots[idx] = Some(cog);
+        })?;
+        match open_res {
+            Ok(cog) => {
+                engine.store.record_captured_cog_reads(captured.as_deref());
+                slots[idx] = Some(cog);
+            }
+            Err(e) => {
+                engine.store.record_captured_cog_reads(None);
+                return Err(TilerError::Io(e));
+            }
+        }
     }
     let cogs = slots
         .into_iter()

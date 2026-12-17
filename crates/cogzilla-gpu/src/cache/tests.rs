@@ -12,6 +12,7 @@ fn gpu_slab_cache_lru_eviction_and_stats() {
 
     let k0 = SlabKey {
         domain: SlabKey::DOMAIN_COG,
+        owner_id: 1,
         dataset_id: 1,
         ifd_idx: 0,
         decode_mask: DecodeMask::Apply,
@@ -23,6 +24,7 @@ fn gpu_slab_cache_lru_eviction_and_stats() {
     };
     let k1 = SlabKey {
         domain: SlabKey::DOMAIN_COG,
+        owner_id: 1,
         dataset_id: 1,
         ifd_idx: 0,
         decode_mask: DecodeMask::Apply,
@@ -34,6 +36,7 @@ fn gpu_slab_cache_lru_eviction_and_stats() {
     };
     let k2 = SlabKey {
         domain: SlabKey::DOMAIN_COG,
+        owner_id: 1,
         dataset_id: 1,
         ifd_idx: 0,
         decode_mask: DecodeMask::Apply,
@@ -74,6 +77,7 @@ fn slab_key_domain_constants_and_field_distinctness() {
 
     let base = SlabKey {
         domain: SlabKey::DOMAIN_COG,
+        owner_id: 42,
         dataset_id: 42,
         ifd_idx: 1,
         decode_mask: DecodeMask::Apply,
@@ -133,6 +137,7 @@ fn multi_band_slab_key_distinctness_and_band_order_sensitivity() {
 
     let base = MultiBandSlabKey {
         domain: SlabKey::DOMAIN_COG,
+        owner_id: 7,
         dataset_id: 7,
         ifd_idx: 0,
         decode_mask: DecodeMask::Apply,
@@ -188,6 +193,7 @@ fn lru_byte_cache_enforces_min_capacity_and_rejects_oversized_entries() {
 
     let k_fit = SlabKey {
         domain: SlabKey::DOMAIN_COG,
+        owner_id: 1,
         dataset_id: 1,
         ifd_idx: 0,
         decode_mask: DecodeMask::Apply,
@@ -218,6 +224,7 @@ fn lru_byte_cache_eviction_replacement_clear_and_retain_keys() {
 
     let mk = |dataset_id, tx| SlabKey {
         domain: SlabKey::DOMAIN_COG,
+        owner_id: dataset_id,
         dataset_id,
         ifd_idx: 0,
         decode_mask: DecodeMask::Apply,
@@ -262,4 +269,52 @@ fn lru_byte_cache_eviction_replacement_clear_and_retain_keys() {
     assert_eq!(after_clear.hits, before_clear.hits);
     assert_eq!(after_clear.misses, before_clear.misses);
     assert_eq!(after_clear.evictions, before_clear.evictions);
+}
+
+#[test]
+fn evict_cog_dataset_removes_override_folded_slabs_without_touching_zarr_3358() {
+    let mib = 1024 * 1024;
+    let cache: LruByteCache<SlabKey, u32> = LruByteCache::new(8 * mib);
+
+    let cog10_base = SlabKey {
+        domain: SlabKey::DOMAIN_COG,
+        owner_id: 10,
+        dataset_id: 10,
+        ifd_idx: 0,
+        decode_mask: DecodeMask::Apply,
+        band: 0,
+        tx: 0,
+        ty: 0,
+        grid_w: 1,
+        grid_h: 1,
+    };
+    let cog10_override = SlabKey {
+        dataset_id: 0xDEAD_BEEF_1234_5678,
+        ..cog10_base
+    };
+    let cog20 = SlabKey {
+        owner_id: 20,
+        dataset_id: 20,
+        ..cog10_base
+    };
+    let zarr10 = SlabKey {
+        domain: SlabKey::DOMAIN_ZARR,
+        owner_id: 10,
+        dataset_id: 10,
+        ..cog10_base
+    };
+
+    cache.insert(cog10_base, Arc::new(1), mib);
+    cache.insert(cog10_override, Arc::new(2), mib);
+    cache.insert(cog20, Arc::new(3), mib);
+    cache.insert(zarr10, Arc::new(4), mib);
+
+    cache.retain_keys(|k| {
+        !(k.domain == SlabKey::DOMAIN_COG && (k.owner_id == 10 || k.dataset_id == 10))
+    });
+
+    assert!(cache.get(&cog10_base).is_none());
+    assert!(cache.get(&cog10_override).is_none());
+    assert_eq!(cache.get(&cog20).as_deref(), Some(&3));
+    assert_eq!(cache.get(&zarr10).as_deref(), Some(&4));
 }

@@ -191,7 +191,7 @@ async fn clear_blocks_stale_in_flight_leader_publish_and_wakes_waiter() {
     let LookupResult::Owner(f1) = cache.acquire(k1) else {
         panic!("expected Owner");
     };
-    let guard1 = cache.guard(k1, f1.clone());
+    let guard1 = cache.guard(k1, f1);
     let LookupResult::Wait(waiter_f1) = cache.acquire(k1) else {
         panic!("expected Wait");
     };
@@ -288,7 +288,8 @@ async fn evict_dataset_blocks_stale_in_flight_leader_publish_and_preserves_other
     let LookupResult::Owner(f2) = cache.acquire(ds2_inflight) else {
         panic!("expected Owner for ds2");
     };
-    let guard2 = cache.guard(ds2_inflight, f2.clone());
+    let f2_cell = Arc::clone(f2.flight());
+    let guard2 = cache.guard(ds2_inflight, f2);
 
     let notified_on_evict = waiter_f1.notified();
     tokio::pin!(notified_on_evict);
@@ -304,7 +305,7 @@ async fn evict_dataset_blocks_stale_in_flight_leader_publish_and_preserves_other
     assert!(cache.peek_state(&ds1_inflight).is_none());
     assert!(cache.try_get_fast(&ds2_ready).is_some());
     match cache.peek_state(&ds2_inflight) {
-        Some(Err(live)) => assert!(Arc::ptr_eq(&live, &f2), "ds2 flight must stay live"),
+        Some(Err(live)) => assert!(Arc::ptr_eq(&live, &f2_cell), "ds2 flight must stay live"),
         other => panic!("expected live ds2 flight, got {other:?}"),
     }
     assert_eq!(cache.current_bytes(), BLOCK_BYTES);
@@ -406,7 +407,7 @@ async fn detached_inflight_guard_drop_wakes_old_waiter_and_preserves_new_leader_
     let LookupResult::Owner(f1) = cache.acquire(key(10)) else {
         panic!("expected Owner");
     };
-    let guard1 = cache.guard(key(10), f1.clone());
+    let guard1 = cache.guard(key(10), f1);
     let LookupResult::Wait(waiter_f1) = cache.acquire(key(10)) else {
         panic!("expected Wait");
     };
@@ -420,7 +421,8 @@ async fn detached_inflight_guard_drop_wakes_old_waiter_and_preserves_new_leader_
     let LookupResult::Owner(f2) = cache.acquire(key(10)) else {
         panic!("expected second Owner");
     };
-    let _guard2 = cache.guard(key(10), f2.clone());
+    let f2_cell = Arc::clone(f2.flight());
+    let _guard2 = cache.guard(key(10), f2);
 
     // Dropping stale guard1 must wake f1's waiters AND must NOT evict f2's live slot.
     drop(guard1);
@@ -428,7 +430,10 @@ async fn detached_inflight_guard_drop_wakes_old_waiter_and_preserves_new_leader_
         .await
         .expect("detached guard1 drop must wake f1 waiters");
     match cache.peek_state(&key(10)) {
-        Some(Err(live)) => assert!(Arc::ptr_eq(&live, &f2), "f2 must remain the live flight"),
+        Some(Err(live)) => assert!(
+            Arc::ptr_eq(&live, &f2_cell),
+            "f2 must remain the live flight"
+        ),
         other => panic!("expected live f2, got {other:?}"),
     }
     assert_eq!(cache.current_bytes(), 0);
@@ -549,7 +554,8 @@ fn take_outcome_recheck_across_complete_fail_cancel_and_replacement_1662() {
     let LookupResult::Owner(live_flight) = cache.acquire(key(21)) else {
         panic!("expected Owner for live replacement");
     };
-    let live_guard = cache.guard(key(21), live_flight.clone());
+    let live_cell = Arc::clone(live_flight.flight());
+    let live_guard = cache.guard(key(21), live_flight);
 
     let detached_tile = block();
     stale_ok_guard.complete(detached_tile.clone());
@@ -557,18 +563,18 @@ fn take_outcome_recheck_across_complete_fail_cancel_and_replacement_1662() {
         Some(Ok(got)) => assert!(Arc::ptr_eq(&got, &detached_tile)),
         other => panic!("expected Ok(detached_tile), got {other:?}"),
     }
-    assert!(live_flight.take_outcome().is_none());
+    assert!(live_cell.take_outcome().is_none());
     assert_eq!(
         cache.current_bytes(),
         0,
         "detached complete must not charge budget"
     );
     match cache.peek_state(&key(21)) {
-        Some(Err(cur)) => assert!(Arc::ptr_eq(&cur, &live_flight)),
+        Some(Err(cur)) => assert!(Arc::ptr_eq(&cur, &live_cell)),
         other => panic!("expected live_flight still active, got {other:?}"),
     }
     drop(live_guard);
-    assert!(live_flight.take_outcome().is_none());
+    assert!(live_cell.take_outcome().is_none());
     assert!(cache.peek_state(&key(21)).is_none());
 
     // 3. Detached fail with live replacement.
@@ -583,7 +589,8 @@ fn take_outcome_recheck_across_complete_fail_cancel_and_replacement_1662() {
     let LookupResult::Owner(live_flight2) = cache.acquire(key(22)) else {
         panic!("expected Owner for live replacement");
     };
-    let live_guard2 = cache.guard(key(22), live_flight2.clone());
+    let live_cell2 = Arc::clone(live_flight2.flight());
+    let live_guard2 = cache.guard(key(22), live_flight2);
 
     stale_err_guard.fail(Arc::new(IoError::HttpStatus {
         status: 502,
@@ -596,13 +603,13 @@ fn take_outcome_recheck_across_complete_fail_cancel_and_replacement_1662() {
         )),
         other => panic!("expected Err(502) on detached flight, got {other:?}"),
     }
-    assert!(live_flight2.take_outcome().is_none());
+    assert!(live_cell2.take_outcome().is_none());
     match cache.peek_state(&key(22)) {
-        Some(Err(cur)) => assert!(Arc::ptr_eq(&cur, &live_flight2)),
+        Some(Err(cur)) => assert!(Arc::ptr_eq(&cur, &live_cell2)),
         other => panic!("expected live_flight2 still active, got {other:?}"),
     }
     live_guard2.complete(tile2.clone());
-    match live_flight2.take_outcome() {
+    match live_cell2.take_outcome() {
         Some(Ok(got)) => assert!(Arc::ptr_eq(&got, &tile2)),
         other => panic!("expected Ok(tile2) on live_flight2, got {other:?}"),
     }
