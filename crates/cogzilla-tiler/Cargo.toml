@@ -88,7 +88,7 @@ zones = ["dep:cogzilla-catalog", "cogzilla-catalog/zones", "parquet", "zonal", "
 browser-parquet = ["parquet", "dep:cogzilla-catalog", "cogzilla-catalog/browser-parquet"]
 zarr = ["dep:cogzilla-zarr", "dep:httpdate", "expr-vm", "writer"]
 pmtiles = ["dep:cogzilla-pmtiles"]
-stac = []
+stac = ["expr-vm"]
 mosaic = ["stac", "dep:cogzilla-catalog", "writer"]
 test-util = ["cogzilla-io/test-util", "cogzilla-tiff/test-util", "writer"]
 

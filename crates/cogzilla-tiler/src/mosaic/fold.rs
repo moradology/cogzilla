@@ -358,10 +358,7 @@ impl<T: Sample> OpenFold<T> {
     /// Push one scene's band-major samples, uncollapsed [`DtypeRule`] bitset, and integer-source
     /// flag into the fold, consuming `self` and transitioning to [`FoldStep::Done`] as soon as
     /// the reduction reaches completion.
-    #[cfg(any(
-        test,
-        all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))
-    ))]
+    #[cfg(any(test, feature = "zonal"))]
     pub(crate) fn push_scene(
         mut self,
         samples: impl Iterator<Item = T>,

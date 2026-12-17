@@ -5,21 +5,16 @@
 use cogzilla_codec::AlignedF32Slab;
 use cogzilla_kernel::{DemAlgorithm, LuptonParams, SpectralExpr};
 
-/// Pointwise scalar operation shared across Zarr and pgSTAC algorithm evaluators (#3365, #3366).
-#[cfg(any(
-    feature = "zarr",
-    all(feature = "mosaic", feature = "zonal", not(target_arch = "wasm32"))
-))]
+/// Pointwise scalar operation shared across Zarr and pgSTAC algorithm evaluators (#3365, #3366, #3386).
+#[cfg(any(feature = "zarr", all(feature = "mosaic", feature = "zonal")))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum PointOp {
     Cast(cogzilla_raster::SampleType),
-    #[cfg(all(feature = "mosaic", feature = "zonal", not(target_arch = "wasm32")))]
-    WrapCast,
     WrapCeil,
     WrapFloor,
     #[cfg(feature = "zarr")]
     Bitonal32(f32),
-    #[cfg(all(feature = "mosaic", feature = "zonal", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "mosaic", feature = "zonal"))]
     Bitonal64(f64),
 }
 
@@ -34,12 +29,10 @@ pub(crate) fn eval_point_op_f32(src: &[f32], op: PointOp) -> Vec<f32> {
                 PointOp::Cast(target) => {
                     crate::array_type::astype_exact_f64(target, f64::from(v)) as f32
                 }
-                #[cfg(all(feature = "mosaic", feature = "zonal", not(target_arch = "wasm32")))]
-                PointOp::WrapCast => crate::algorithm_math::wrap_u8_f32(v),
                 PointOp::WrapCeil => crate::algorithm_math::wrap_u8_f32(v.ceil()),
                 PointOp::WrapFloor => crate::algorithm_math::wrap_u8_f32(v.floor()),
                 PointOp::Bitonal32(threshold) => crate::algorithm_math::bitonal_f32(v, threshold),
-                #[cfg(all(feature = "mosaic", feature = "zonal", not(target_arch = "wasm32")))]
+                #[cfg(all(feature = "mosaic", feature = "zonal"))]
                 PointOp::Bitonal64(threshold) => {
                     crate::algorithm_math::bitonal_f32(v, threshold as f32)
                 }
@@ -49,13 +42,19 @@ pub(crate) fn eval_point_op_f32(src: &[f32], op: PointOp) -> Vec<f32> {
     out
 }
 
-/// Evaluate a [`PointOp`] over a scalar `f64` plane (pgSTAC statistics domain; #3366).
-#[cfg(all(feature = "mosaic", feature = "zonal", not(target_arch = "wasm32")))]
+/// Evaluate a [`PointOp`] over a scalar `f64` plane (pgSTAC statistics domain; #3366, #3386).
+///
+/// `PointOp::Cast(SampleType::Uint8)` preserves pgSTAC's `wrap_u8_f64` infinity behavior
+/// (`+inf -> 255`, `-inf -> 0`, `NaN -> NaN`) rather than `astype_exact_f64`'s pass-through
+/// of infinities.
+#[cfg(all(feature = "mosaic", feature = "zonal"))]
 pub(crate) fn eval_point_op_f64(src: &[f64], op: PointOp) -> Vec<f64> {
     src.iter()
         .map(|&v| match op {
+            PointOp::Cast(cogzilla_raster::SampleType::Uint8) => {
+                crate::algorithm_math::wrap_u8_f64(v)
+            }
             PointOp::Cast(target) => crate::array_type::astype_exact_f64(target, v),
-            PointOp::WrapCast => crate::algorithm_math::wrap_u8_f64(v),
             PointOp::WrapCeil => crate::algorithm_math::wrap_u8_f64(v.ceil()),
             PointOp::WrapFloor => crate::algorithm_math::wrap_u8_f64(v.floor()),
             PointOp::Bitonal64(threshold) => crate::algorithm_math::bitonal_f64(v, threshold),
@@ -68,7 +67,7 @@ pub(crate) fn eval_point_op_f64(src: &[f64], op: PointOp) -> Vec<f64> {
 }
 
 /// Cross-band statistical reduction over `f64` planes (pgSTAC statistics domain; #3366).
-#[cfg(all(feature = "mosaic", feature = "zonal", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "mosaic", feature = "zonal"))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum BandReduceOp {
     Min,
@@ -80,7 +79,7 @@ pub(crate) enum BandReduceOp {
     Var,
 }
 
-#[cfg(all(feature = "mosaic", feature = "zonal", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "mosaic", feature = "zonal"))]
 impl BandReduceOp {
     pub(crate) const fn name(self) -> &'static str {
         match self {
