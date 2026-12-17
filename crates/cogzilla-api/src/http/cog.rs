@@ -4,9 +4,7 @@
 
 use crate::api::metadata::build_tilejson_with_ortho;
 use crate::engine::{RenderStyle, TileEngine};
-use crate::http::array_resolve::{
-    ArrayAsked, array_asked, cog_array_in_its_type_opened, geotiff_stage_options,
-};
+use crate::http::array_resolve::{ArrayAsked, array_asked, cog_array_in_its_type_opened};
 use crate::http::band_request::{
     BboxDimsQuery, apply_unscale_cogs, build_render_style, resolve_bbox_query_dims_with_ortho,
     resolve_resample,
@@ -171,6 +169,63 @@ struct BboxRenderTarget {
 }
 
 impl PreparedCogRender {
+    fn resolve_dims(
+        &self,
+        engine: &TileEngine,
+        pq: &ParsedQuery,
+        cog: &cogzilla_tiler::OpenedCog,
+        (dst_crs, wgs_bbox, dst_bbox): (&cogzilla_tiler::CrsModel, [f64; 4], [f64; 4]),
+        max_dim: u32,
+        explicit_dims: Option<(u32, u32)>,
+    ) -> (u32, u32) {
+        explicit_dims.unwrap_or_else(|| {
+            resolve_bbox_query_dims_with_ortho(
+                engine,
+                cog,
+                &BboxDimsQuery {
+                    dst_crs,
+                    wgs_bbox,
+                    dst_bbox,
+                    max_dim,
+                    q_w: pq.width,
+                    q_h: pq.height,
+                    ortho: &self.ortho,
+                },
+            )
+        })
+    }
+
+    async fn finalize_and_retype(
+        &self,
+        engine: &TileEngine,
+        pq: &ParsedQuery,
+        data: Bytes,
+        (w, h, bbox, geo_epsg): (u32, u32, [f64; 4], Option<Option<u16>>),
+        cog_array: Option<ArrayAsked>,
+        geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
+    ) -> Result<(Bytes, &'static str), TilerError> {
+        let has_typed_retype = matches!(cog_array, Some(ArrayAsked::Typed(..)));
+        let (data, ct) = self.render.finalize_output(
+            pq,
+            self.paint(pq, data, w, h)?,
+            FinalizeOutputSpec {
+                out_w: w,
+                out_h: h,
+                out_bbox: bbox,
+                out_epsg: geo_epsg.flatten().unwrap_or(4326),
+                has_typed_retype,
+                set_geo_meta: false,
+            },
+            geo_meta,
+        )?;
+        if let Some(epsg) = geo_epsg {
+            *geo_meta = Some((bbox, epsg, false));
+        }
+        let data =
+            cog_array_in_its_type_opened(engine, cog_array, &self.cogs, self.render.fmt, ct, data)
+                .await?;
+        Ok((data, ct))
+    }
     fn read_format(&self, pq: &ParsedQuery) -> OutputFormat {
         if pq.colormap_2d.is_some() {
             OutputFormat::Npy
@@ -251,7 +306,6 @@ async fn prepare_cog_render(
     };
     let render = finalize_prepared_render_style(
         pq,
-        &cogs,
         style,
         &PreparedStyleSpec {
             raw_fmt,
@@ -1279,7 +1333,6 @@ async fn handle_cog_map(
     cog_array: Option<ArrayAsked>,
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
 ) -> Result<(Bytes, &'static str), TilerError> {
-    let cog_has_typed_retype = matches!(cog_array, Some(ArrayAsked::Typed(..)));
     let r = prepare_cog_render(engine, pq, None, false).await?;
     let rpc_active = cogzilla_tiler::ortho::resolve_cog_rpc(&r.cogs[0], &r.ortho)?.is_some();
     let full = r.cogs[0].index.full_res();
@@ -1335,53 +1388,18 @@ async fn handle_cog_map(
             }
         }
     } else {
-        resolve_bbox_query_dims_with_ortho(
-            engine,
-            &r.cogs[0],
-            &BboxDimsQuery {
-                dst_crs: &dst_crs,
-                wgs_bbox,
-                dst_bbox: out_bbox,
-                max_dim: pq.image_max_size(),
-                q_w: pq.width,
-                q_h: pq.height,
-                ortho: &r.ortho,
-            },
-        )
+        r.resolve_dims(engine, pq, &r.cogs[0], (&dst_crs, wgs_bbox, out_bbox), pq.image_max_size(), None)
     };
     let resample = resolve_resample(Some(engine), pq, Some(&r.cogs[0]), dst_epsg.unwrap_or(0));
     let data = r
         .render_bbox(
             engine,
             pq,
-            BboxRenderTarget {
-                bbox: out_bbox,
-                crs: dst_crs,
-                w: out_w,
-                h: out_h,
-            },
+            BboxRenderTarget { bbox: out_bbox, crs: dst_crs, w: out_w, h: out_h },
             resample,
         )
         .await?;
-    let (data, ct) = crate::http::array_resolve::finalize_route_output(
-        r.paint(pq, data, out_w, out_h)?,
-        r.render.ct,
-        r.render.fmt,
-        r.render.jxl_kind,
-        false,
-        out_w,
-        out_h,
-        out_bbox,
-        dst_epsg.unwrap_or(4326),
-        pq.jpeg_quality,
-        pq.return_mask,
-        r.render.geotiff_nodata.as_deref(),
-        geotiff_stage_options(pq, r.render.fmt, r.render.ct, cog_has_typed_retype),
-    )?;
-    let data =
-        cog_array_in_its_type_opened(engine, cog_array, &r.cogs, r.render.fmt, ct, data).await?;
-    *geo_meta = Some((out_bbox, dst_epsg, false));
-    Ok((data, ct))
+    r.finalize_and_retype(engine, pq, data, (out_w, out_h, out_bbox, Some(dst_epsg)), cog_array, geo_meta).await
 }
 
 async fn handle_cog_wmts(
@@ -1498,7 +1516,6 @@ async fn handle_cog_preview(
     cog_array: Option<ArrayAsked>,
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
 ) -> Result<(Bytes, &'static str), TilerError> {
-    let cog_has_typed_retype = matches!(cog_array, Some(ArrayAsked::Typed(..)));
     let auto_fmt = explicit_dims.is_none() && FormatRequest::is_auto_request(ext_opt, pq);
     let r = prepare_cog_render(engine, pq, ext_opt, auto_fmt).await?;
     let grid_cog = target_grid_cog(&r.cogs, &r.render.style);
@@ -1522,21 +1539,8 @@ async fn handle_cog_preview(
         let native_ref = native.as_ref().map(|(c, e, b)| (c, *e, *b));
         let dst_bbox =
             crate::api::parsing::project_bounds_to_crs(bbox, native_ref, dst_crs, dst_epsg)?;
-        let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
-            resolve_bbox_query_dims_with_ortho(
-                engine,
-                grid_cog,
-                &BboxDimsQuery {
-                    dst_crs,
-                    wgs_bbox: bbox,
-                    dst_bbox,
-                    max_dim: pq.image_max_size(),
-                    q_w: pq.width,
-                    q_h: pq.height,
-                    ortho: &r.ortho,
-                },
-            )
-        });
+        let (out_w, out_h) =
+            r.resolve_dims(engine, pq, grid_cog, (dst_crs, bbox, dst_bbox), pq.image_max_size(), explicit_dims);
         let rs = resolve_resample(Some(engine), pq, Some(grid_cog), dst_epsg);
         let d = r
             .render_bbox(
@@ -1662,22 +1666,15 @@ async fn handle_cog_preview(
             (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
         }
     };
-    let (data, ct) = r.render.finalize_output(
+    r.finalize_and_retype(
+        engine,
         pq,
-        r.paint(pq, data, out_w, out_h)?,
-        FinalizeOutputSpec {
-            out_w,
-            out_h,
-            out_bbox,
-            out_epsg,
-            has_typed_retype: cog_has_typed_retype,
-            set_geo_meta: is_georef,
-        },
+        data,
+        (out_w, out_h, out_bbox, is_georef.then_some(Some(out_epsg))),
+        cog_array,
         geo_meta,
-    )?;
-    let data =
-        cog_array_in_its_type_opened(engine, cog_array, &r.cogs, r.render.fmt, ct, data).await?;
-    Ok((data, ct))
+    )
+    .await
 }
 
 async fn handle_cog_bbox(
@@ -1689,7 +1686,6 @@ async fn handle_cog_bbox(
     cog_array: Option<ArrayAsked>,
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
 ) -> Result<(Bytes, &'static str), TilerError> {
-    let cog_has_typed_retype = matches!(cog_array, Some(ArrayAsked::Typed(..)));
     let bbox = resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?;
     let auto_fmt = explicit_dims.is_none() && FormatRequest::is_auto_request(ext_opt, pq);
     let r = prepare_cog_render(engine, pq, ext_opt, auto_fmt).await?;
@@ -1706,51 +1702,18 @@ async fn handle_cog_bbox(
             pq.coord_crs_epsg,
             pq.coord_crs_3857,
         )?;
-    let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
-        resolve_bbox_query_dims_with_ortho(
-            engine,
-            grid_cog,
-            &BboxDimsQuery {
-                dst_crs: &dst_crs,
-                wgs_bbox,
-                dst_bbox: out_bbox,
-                max_dim: bbox_max,
-                q_w: pq.width,
-                q_h: pq.height,
-                ortho: &r.ortho,
-            },
-        )
-    });
+    let (out_w, out_h) =
+        r.resolve_dims(engine, pq, grid_cog, (&dst_crs, wgs_bbox, out_bbox), bbox_max, explicit_dims);
     let rs = resolve_resample(Some(engine), pq, Some(grid_cog), epsg);
     let data = r
         .render_bbox(
             engine,
             pq,
-            BboxRenderTarget {
-                bbox: out_bbox,
-                crs: dst_crs,
-                w: out_w,
-                h: out_h,
-            },
+            BboxRenderTarget { bbox: out_bbox, crs: dst_crs, w: out_w, h: out_h },
             rs,
         )
         .await?;
-    let (data, ct) = r.render.finalize_output(
-        pq,
-        r.paint(pq, data, out_w, out_h)?,
-        FinalizeOutputSpec {
-            out_w,
-            out_h,
-            out_bbox,
-            out_epsg: epsg,
-            has_typed_retype: cog_has_typed_retype,
-            set_geo_meta: true,
-        },
-        geo_meta,
-    )?;
-    let data =
-        cog_array_in_its_type_opened(engine, cog_array, &r.cogs, r.render.fmt, ct, data).await?;
-    Ok((data, ct))
+    r.finalize_and_retype(engine, pq, data, (out_w, out_h, out_bbox, Some(Some(epsg))), cog_array, geo_meta).await
 }
 
 async fn handle_cog_feature<B>(
@@ -1766,28 +1729,20 @@ where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
 {
-    let cog_has_typed_retype = matches!(cog_array, Some(ArrayAsked::Typed(..)));
     let auto_fmt = explicit_dims.is_none() && FormatRequest::is_auto_request(ext_opt, pq);
     let (mask, bbox) = read_feature_polygon_mask(req.into_body(), pq.coord_crs.as_ref()).await?;
     let r = prepare_cog_render(engine, pq, ext_opt, auto_fmt).await?;
     let grid_cog = target_grid_cog(&r.cogs, &r.render.style);
     let (dst_crs, out_bbox, out_epsg) = resolve_feature_target(pq, &mask)?;
     let resample = resolve_resample(Some(engine), pq, Some(grid_cog), out_epsg);
-    let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
-        resolve_bbox_query_dims_with_ortho(
-            engine,
-            grid_cog,
-            &BboxDimsQuery {
-                dst_crs: &dst_crs,
-                wgs_bbox: bbox,
-                dst_bbox: out_bbox,
-                max_dim: effective_bbox_max_size(pq),
-                q_w: pq.width,
-                q_h: pq.height,
-                ortho: &r.ortho,
-            },
-        )
-    });
+    let (out_w, out_h) = r.resolve_dims(
+        engine,
+        pq,
+        grid_cog,
+        (&dst_crs, bbox, out_bbox),
+        effective_bbox_max_size(pq),
+        explicit_dims,
+    );
     let eff_nodata = effective_nodata_override(&r.cogs, pq.nodata);
     let data = if pq.shape_mask && pq.registered_algorithm.is_some() {
         let geobox = GeoBox::from_bbox(out_bbox, dst_crs, out_w, out_h)?;
@@ -1849,22 +1804,7 @@ where
         )
         .await?
     };
-    let (data, ct) = r.render.finalize_output(
-        pq,
-        r.paint(pq, data, out_w, out_h)?,
-        FinalizeOutputSpec {
-            out_w,
-            out_h,
-            out_bbox,
-            out_epsg,
-            has_typed_retype: cog_has_typed_retype,
-            set_geo_meta: true,
-        },
-        geo_meta,
-    )?;
-    let data =
-        cog_array_in_its_type_opened(engine, cog_array, &r.cogs, r.render.fmt, ct, data).await?;
-    Ok((data, ct))
+    r.finalize_and_retype(engine, pq, data, (out_w, out_h, out_bbox, Some(Some(out_epsg))), cog_array, geo_meta).await
 }
 
 fn cog_band_count(cogs: &[Arc<cogzilla_tiler::OpenedCog>]) -> u16 {

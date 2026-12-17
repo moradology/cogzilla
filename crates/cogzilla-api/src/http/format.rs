@@ -7,13 +7,12 @@ use cogzilla_tiler::OutputFormat;
 use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::output::select as core_format;
 
-pub(super) use core_format::target_grid_cog;
 pub(super) use core_format::{
     GEOTIFF_CONTENT_TYPE, ScientificJxlKind, StacAssetLike, data_band_count, default_band_count,
-    widest_sample_type,
+    target_grid_cog, widest_sample_type,
 };
 
-fn output_inputs<'a>(
+pub(super) fn output_inputs<'a>(
     pq: &'a ParsedQuery,
     source_cog: Option<&cogzilla_tiler::OpenedCog>,
     bands: &RenderStyle,
@@ -46,19 +45,7 @@ pub(super) fn wants_f32_geotiff(
     core_format::wants_f32_geotiff(ct, &view, source_cog, bands, sample_type)
 }
 
-pub(super) fn geotiff_render_format(
-    fmt: OutputFormat,
-    ct: &str,
-    pq: &ParsedQuery,
-    source_cog: Option<&cogzilla_tiler::OpenedCog>,
-    bands: &RenderStyle,
-    sample_type: cogzilla_tiler::SampleType,
-    allow_f64: bool,
-) -> OutputFormat {
-    let view = output_inputs(pq, source_cog, bands);
-    core_format::geotiff_render_format(fmt, ct, &view, source_cog, bands, sample_type, allow_f64)
-}
-
+#[cfg(test)]
 pub(super) fn wants_u16_png(
     fmt: OutputFormat,
     ct: &str,
@@ -69,31 +56,6 @@ pub(super) fn wants_u16_png(
 ) -> bool {
     let view = output_inputs(pq, source_cog, bands);
     core_format::wants_u16_png(fmt, ct, &view, bands, sample_type)
-}
-
-pub(super) fn render_output_format(
-    fmt: OutputFormat,
-    ct: &str,
-    pq: &ParsedQuery,
-    source_cog: Option<&cogzilla_tiler::OpenedCog>,
-    bands: &RenderStyle,
-    sample_type: cogzilla_tiler::SampleType,
-    allow_f64: bool,
-) -> OutputFormat {
-    let view = output_inputs(pq, source_cog, bands);
-    core_format::render_output_format(fmt, ct, &view, source_cog, bands, sample_type, allow_f64)
-}
-
-pub(super) fn wants_scientific_jxl(
-    fmt: OutputFormat,
-    ct: &str,
-    pq: &ParsedQuery,
-    source_cog: Option<&cogzilla_tiler::OpenedCog>,
-    bands: &RenderStyle,
-    sample_type: cogzilla_tiler::SampleType,
-) -> Result<Option<ScientificJxlKind>, cogzilla_tiler::TilerError> {
-    let view = output_inputs(pq, source_cog, bands);
-    core_format::wants_scientific_jxl(fmt, ct, &view, source_cog, bands, sample_type)
 }
 
 /// What the request asked for, decided once from the path extension, `?format=`, and `Accept`
@@ -176,8 +138,18 @@ impl FormatRequest {
         } = *src;
         // Staging is idempotent: a parsed `.tif`/`.jxl`/`.npy` and one already staged by
         // `build_tile_request_for_tms` (`RawF32`/`Npy`) resolve to the same render format.
-        let staged = geotiff_render_format(fmt, ct, pq, source_cog, style, sample_type, allow_f64);
-        let jxl_kind = wants_scientific_jxl(staged, ct, pq, source_cog, style, sample_type)?;
+        let view = output_inputs(pq, source_cog, style);
+        let staged = core_format::geotiff_render_format(
+            fmt,
+            ct,
+            &view,
+            source_cog,
+            style,
+            sample_type,
+            allow_f64,
+        );
+        let jxl_kind =
+            core_format::wants_scientific_jxl(staged, ct, &view, source_cog, style, sample_type)?;
         let scientific = ct == GEOTIFF_CONTENT_TYPE
             || jxl_kind.is_some()
             || matches!(
@@ -199,7 +171,7 @@ impl FormatRequest {
                 ),
                 ct,
             }
-        } else if wants_u16_png(staged, ct, pq, source_cog, style, sample_type) {
+        } else if core_format::wants_u16_png(staged, ct, &view, style, sample_type) {
             RenderFormat::Image {
                 render_fmt: core_format::u16_png_render_format(source_cog, pq.return_mask),
                 ct,
@@ -239,21 +211,12 @@ impl RenderFormat {
         return_mask: bool,
         nodata: Option<&str>,
     ) -> Result<(bytes::Bytes, &'static str), cogzilla_tiler::TilerError> {
-        use crate::http::array_resolve::finalize_route_output as finalize;
-        match self {
-            Self::Auto => finalize(
-                data,
+        let (ct, render_fmt, jxl_kind, auto_fmt, geotiff_opts) = match *self {
+            Self::Auto => (
                 "image/png",
                 OutputFormat::RawRgba,
                 None,
                 true,
-                out_w,
-                out_h,
-                bbox,
-                epsg,
-                jpeg_quality,
-                return_mask,
-                nodata,
                 Default::default(),
             ),
             Self::Scientific {
@@ -261,36 +224,23 @@ impl RenderFormat {
                 jxl_kind,
                 geotiff_opts,
                 ct,
-            } => finalize(
-                data,
-                ct,
-                *render_fmt,
-                *jxl_kind,
-                false,
-                out_w,
-                out_h,
-                bbox,
-                epsg,
-                jpeg_quality,
-                return_mask,
-                nodata,
-                *geotiff_opts,
-            ),
-            Self::Image { render_fmt, ct } => finalize(
-                data,
-                ct,
-                *render_fmt,
-                None,
-                false,
-                out_w,
-                out_h,
-                bbox,
-                epsg,
-                jpeg_quality,
-                return_mask,
-                nodata,
-                Default::default(),
-            ),
-        }
+            } => (ct, render_fmt, jxl_kind, false, geotiff_opts),
+            Self::Image { render_fmt, ct } => (ct, render_fmt, None, false, Default::default()),
+        };
+        crate::http::array_resolve::finalize_route_output(
+            data,
+            ct,
+            render_fmt,
+            jxl_kind,
+            auto_fmt,
+            out_w,
+            out_h,
+            bbox,
+            epsg,
+            jpeg_quality,
+            return_mask,
+            nodata,
+            geotiff_opts,
+        )
     }
 }

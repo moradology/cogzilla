@@ -5,7 +5,8 @@ use crate::http::array_resolve::{ArrayAsked, array_asked, geotiff_stage_options}
 use crate::http::band_request::{
     BboxDimsQuery, apply_unscale_cogs, resolve_bbox_query_dims_with_ortho, to_style_inputs,
 };
-use crate::http::format::{ScientificJxlKind, wants_scientific_jxl};
+use crate::http::format::output_inputs;
+use cogzilla_tiler::output::select::{self as core_format, ScientificJxlKind};
 use crate::http::mosaic_render::{mosaic_look, mosaic_render_format, prepare_mosaic_pq};
 use crate::http::ogc::{build_style_for_output, resolve_mosaic_nodata};
 use crate::http::query::ParsedQuery;
@@ -90,13 +91,27 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
             } else {
                 build_style_for_output(pq, db, st, fmt, ct)?
             };
-            wants_scientific_jxl(fmt, ct, pq, None, &style, st)?;
+            core_format::wants_scientific_jxl(
+                fmt,
+                ct,
+                &output_inputs(pq, None, &style),
+                None,
+                &style,
+                st,
+            )?;
             Ok(style)
         },
         |cog, bands, st| {
             // Wide sample types were rejected when the style was built above.
             let _ = primary_jxl_kind.set(
-                wants_scientific_jxl(fmt, ct, pq, Some(cog), bands, st)
+                core_format::wants_scientific_jxl(
+                    fmt,
+                    ct,
+                    &output_inputs(pq, Some(cog), bands),
+                    Some(cog),
+                    bands,
+                    st,
+                )
                     .ok()
                     .flatten(),
             );
@@ -139,16 +154,11 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
     .await
 }
 
-pub(super) async fn compute_mosaic_empty_polygon_stats(
-    engine: &TileEngine,
-    mosaic: &cogzilla_tiler::mosaic::catalog_ops::ResolvedMosaic,
-    mask: &PolygonMask,
-    pq: &ParsedQuery,
-    stats_opts: &crate::stats::StatsOptions,
-) -> Result<(serde_json::Value, Vec<String>, Vec<String>), TilerError> {
-    let (eff_pq, orig_expr_raw) = (prepare_mosaic_pq(pq)?, pq.expr_raw.as_deref());
-    let pq = &eff_pq;
-    let opts = MosaicStatsOpts {
+fn mosaic_stats_opts<'a>(
+    pq: &'a ParsedQuery,
+    orig_expr_raw: Option<&'a str>,
+) -> MosaicStatsOpts<'a> {
+    MosaicStatsOpts {
         pixel_selection: pq.pixel_selection,
         nodata: pq.nodata,
         unscale: pq.unscale,
@@ -161,7 +171,19 @@ pub(super) async fn compute_mosaic_empty_polygon_stats(
         expr_raw: pq.expr_raw.as_deref(),
         orig_expr_raw,
         quality_expr: pq.quality_expr.as_deref(),
-    };
+    }
+}
+
+pub(super) async fn compute_mosaic_empty_polygon_stats(
+    engine: &TileEngine,
+    mosaic: &cogzilla_tiler::mosaic::catalog_ops::ResolvedMosaic,
+    mask: &PolygonMask,
+    pq: &ParsedQuery,
+    stats_opts: &crate::stats::StatsOptions,
+) -> Result<(serde_json::Value, Vec<String>, Vec<String>), TilerError> {
+    let (eff_pq, orig_expr_raw) = (prepare_mosaic_pq(pq)?, pq.expr_raw.as_deref());
+    let pq = &eff_pq;
+    let opts = mosaic_stats_opts(pq, orig_expr_raw);
     let params = crate::http::mosaic_render::filter_params_from_pq(pq);
     composite_ops::compute_mosaic_empty_polygon_stats_with_failures(
         &engine.tiler,
@@ -187,20 +209,7 @@ pub(super) async fn compute_mosaic_scenes_statistics_with_fold(
 ) -> Result<(serde_json::Value, Vec<String>, Vec<String>), TilerError> {
     let (eff_pq, orig_expr_raw) = (prepare_mosaic_pq(pq)?, pq.expr_raw.as_deref());
     let pq = &eff_pq;
-    let opts = MosaicStatsOpts {
-        pixel_selection: pq.pixel_selection,
-        nodata: pq.nodata,
-        unscale: pq.unscale,
-        resample: pq.resample,
-        max_size: pq.max_size.to_raw(),
-        width: pq.width,
-        height: pq.height,
-        bidx: &pq.bidx,
-        assets: &pq.assets,
-        expr_raw: pq.expr_raw.as_deref(),
-        orig_expr_raw,
-        quality_expr: pq.quality_expr.as_deref(),
-    };
+    let opts = mosaic_stats_opts(pq, orig_expr_raw);
     let dst = poly_mask.and(stats_opts.dst_crs.as_ref());
     composite_ops::compute_mosaic_scenes_statistics_with_fold(
         &engine.tiler,

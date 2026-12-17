@@ -263,6 +263,46 @@ impl BandAlgorithmParseExt for BandAlgorithm {
     }
 }
 
+struct CrsMosaicTarget<'a> {
+    scenes: &'a [Vec<String>],
+    bbox: [f64; 4],
+    dst_crs: &'a cogzilla_tiler::CrsModel,
+    dst_epsg: u16,
+    fixed_dims: Option<(usize, usize)>,
+    size: cogzilla_tiler::pgstac_ops::PartSize,
+    mask: Option<&'a crate::stats::PolygonMask>,
+    custom_lut: Option<&'a cogzilla_tiler::CustomColormapLookup>,
+    want_array: bool,
+    tiff: bool,
+    has_expr: bool,
+    format: Option<(cogzilla_tiler::OutputFormat, &'static str)>,
+    explicit_jpg: bool,
+    tiff_raw_values: bool,
+    output_dtype: Option<cogzilla_tiler::SampleType>,
+    array_expr: Option<&'a str>,
+}
+
+fn build_crs_mosaic_params<'a>(
+    pq: &'a crate::http::query::ParsedQuery,
+    query: &'a crate::http::pgstac::validation::MosaicQuery,
+    target: CrsMosaicTarget<'a>,
+) -> cogzilla_tiler::pgstac_ops::CrsMosaicParams<'a> {
+    cogzilla_tiler::pgstac_ops::CrsMosaicParams {
+        scenes: target.scenes, bbox: target.bbox, dst_crs: target.dst_crs, dst_epsg: target.dst_epsg,
+        fixed_dims: target.fixed_dims, size: target.size, mask: target.mask,
+        asset_as_band: query.asset_as_band, resampling: query.resampling, reproject: query.reproject,
+        selection: query.selection, quality_expr: query.quality_expr.as_deref(), nodata: pq.nodata,
+        unscale: pq.unscale, colormap_explicit: pq.colormap_explicit, custom_lut: target.custom_lut,
+        color_formula: pq.color_formula.as_deref(), has_rescale: !pq.rescale.is_empty(),
+        want_array: target.want_array, tiff: target.tiff, has_expr: target.has_expr,
+        has_algorithm: pq.algorithm.is_some(), format: target.format, explicit_jpg: target.explicit_jpg,
+        jpeg_quality: pq.jpeg_quality, return_mask: pq.return_mask,
+        geotiff_opts: pq.geotiff_write_options(), tiff_raw_values: target.tiff_raw_values,
+        style: crate::http::band_request::to_style_inputs(pq), output_dtype: target.output_dtype,
+        array_rule: crate::http::array_type::ArrayRule::of(pq), array_expr: target.array_expr,
+    }
+}
+
 pub(super) fn placed(resp: Resp, bounds: [f64; 4], epsg: u16) -> Resp {
     placed_as(resp, bounds, epsg, None)
 }

@@ -73,7 +73,6 @@ async fn prepare_render_style(
     let all_cog = assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_)));
     finalize_prepared_render_style(
         pq,
-        assets,
         style,
         &PreparedStyleSpec {
             raw_fmt,

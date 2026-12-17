@@ -407,35 +407,33 @@ impl PreparedRenderStyle {
     }
 }
 
-pub(super) fn finalize_prepared_render_style<A: crate::http::format::StacAssetLike>(
+pub(super) fn finalize_prepared_render_style(
     pq: &ParsedQuery,
-    _assets: &[A],
     style: RenderStyle,
     spec: &PreparedStyleSpec<'_>,
 ) -> Result<PreparedRenderStyle, TilerError> {
-    let jxl_kind = if spec.auto_fmt {
-        None
+    let (fmt, jxl_kind) = if spec.auto_fmt {
+        (OutputFormat::RawRgba, None)
     } else {
-        crate::http::format::wants_scientific_jxl(
-            spec.raw_fmt,
-            spec.ct,
-            pq,
-            spec.primary_cog,
-            &style,
-            spec.sample_type,
-        )?
-    };
-    let fmt = if spec.auto_fmt {
-        OutputFormat::RawRgba
-    } else {
-        crate::http::format::render_output_format(
-            spec.raw_fmt,
-            spec.ct,
-            pq,
-            spec.primary_cog,
-            &style,
-            spec.sample_type,
-            spec.single_source,
+        let view = crate::http::format::output_inputs(pq, spec.primary_cog, &style);
+        (
+            cogzilla_tiler::output::select::render_output_format(
+                spec.raw_fmt,
+                spec.ct,
+                &view,
+                spec.primary_cog,
+                &style,
+                spec.sample_type,
+                spec.single_source,
+            ),
+            cogzilla_tiler::output::select::wants_scientific_jxl(
+                spec.raw_fmt,
+                spec.ct,
+                &view,
+                spec.primary_cog,
+                &style,
+                spec.sample_type,
+            )?,
         )
     };
     let custom_lut =

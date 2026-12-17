@@ -339,10 +339,10 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
                 .as_ref()
                 .and_then(|h| h.sample_types().resolve())
                 .unwrap_or(st);
-            let jxl_kind = crate::http::format::wants_scientific_jxl(
+            let jxl_kind = cogzilla_tiler::output::select::wants_scientific_jxl(
                 fmt,
                 ct,
-                pq,
+                &crate::http::format::output_inputs(pq, Some(&first_cog), &treq.style),
                 Some(&first_cog),
                 &treq.style,
                 eff_st,

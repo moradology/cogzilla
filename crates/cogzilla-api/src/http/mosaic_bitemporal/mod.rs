@@ -29,9 +29,9 @@ use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::TilerError;
 
 use super::Resp;
-use crate::http::array_resolve::finalize_route_output;
 use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
-use crate::http::format::ScientificJxlKind;
+use crate::http::format::{GEOTIFF_CONTENT_TYPE, ScientificJxlKind};
+use cogzilla_tiler::output::finalize::{FinalDestination, FinalGrid, StagedInput, finalize_staged};
 use crate::http::geo::bbox_to_wgs84;
 use crate::http::mosaic_render::MAX_MEDIAN_BUFFER_BYTES;
 use crate::http::ogc::{TileRequestParams, build_tile_request};
@@ -154,6 +154,14 @@ pub(super) fn temporal_raster_opts(pq: &ParsedQuery) -> Result<TemporalRasterOpt
     })
 }
 
+pub(in crate::http) fn temporal_output_format(fmt: OutputFormat, ct: &str) -> OutputFormat {
+    if ct == GEOTIFF_CONTENT_TYPE {
+        OutputFormat::RawF32
+    } else {
+        fmt
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(in crate::http) struct TemporalOutputSpec {
     pub(in crate::http) out_w: u32,
@@ -179,6 +187,14 @@ pub(in crate::http) fn encode_temporal_selected_output(
         ct,
         auto_fmt,
     } = *spec;
+    let final_grid = || FinalGrid {
+        width: out_w,
+        height: out_h,
+        bbox,
+        epsg,
+        return_mask: pq.return_mask,
+        tiff_options: pq.geotiff_write_options(),
+    };
     if matches!(fmt, OutputFormat::RawF32 | OutputFormat::Npy) {
         let data = encode_temporal_raw_f32_or_npy(
             &selected,
@@ -193,43 +209,27 @@ pub(in crate::http) fn encode_temporal_selected_output(
             ScientificJxlKind::Float32
         });
         let input = match fmt {
-            OutputFormat::Npy => cogzilla_tiler::output::finalize::StagedInput::Npy {
+            OutputFormat::Npy => StagedInput::Npy {
                 bytes: data,
                 width: out_w,
                 height: out_h,
             },
-            _ => cogzilla_tiler::output::finalize::StagedInput::RawF32 {
+            _ => StagedInput::RawF32 {
                 bytes: data,
                 width: out_w,
                 height: out_h,
             },
         };
-        let dst = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE {
-            cogzilla_tiler::output::finalize::FinalDestination::GeoTiff {
-                grid: cogzilla_tiler::output::finalize::FinalGrid {
-                    width: out_w,
-                    height: out_h,
-                    bbox,
-                    epsg,
-                    return_mask: pq.return_mask,
-                    tiff_options: pq.geotiff_write_options(),
-                },
-                nodata: None,
-            }
+        let dst = if ct == GEOTIFF_CONTENT_TYPE {
+            FinalDestination::GeoTiff { grid: final_grid(), nodata: None }
         } else if ct == "image/png" {
-            cogzilla_tiler::output::finalize::FinalDestination::Png16 {
-                return_mask: pq.return_mask,
-            }
+            FinalDestination::Png16 { return_mask: pq.return_mask }
         } else if let Some(kind) = jxl_kind {
-            cogzilla_tiler::output::finalize::FinalDestination::ScientificJxl {
-                kind,
-                return_mask: pq.return_mask,
-                nodata: None,
-            }
+            FinalDestination::ScientificJxl { kind, return_mask: pq.return_mask, nodata: None }
         } else {
-            cogzilla_tiler::output::finalize::FinalDestination::Passthrough(ct)
+            FinalDestination::Passthrough(ct)
         };
-        return cogzilla_tiler::output::finalize::finalize_staged(input, dst);
+        return finalize_staged(input, dst);
     }
     if !(selected.bands == 1 || selected.bands == 3) {
         return Err(TilerError::BadRequest(format!(
@@ -284,21 +284,17 @@ pub(in crate::http) fn encode_temporal_selected_output(
             pq.return_mask,
         )
     };
-    finalize_route_output(
-        encoded,
-        ct,
-        fmt,
-        None,
-        false,
-        out_w,
-        out_h,
-        bbox,
-        epsg,
-        pq.jpeg_quality,
-        pq.return_mask,
-        None,
-        pq.geotiff_write_options(),
-    )
+    let input = if fmt == OutputFormat::RawRgba {
+        StagedInput::Rgba8 { bytes: encoded, width: out_w, height: out_h }
+    } else {
+        StagedInput::Final { bytes: encoded, content_type: ct }
+    };
+    let dst = if ct == GEOTIFF_CONTENT_TYPE {
+        FinalDestination::GeoTiff { grid: final_grid(), nodata: None }
+    } else {
+        FinalDestination::Passthrough(ct)
+    };
+    finalize_staged(input, dst)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -403,11 +399,7 @@ pub(super) async fn render_temporal_mosaic_tile(
             let mut extra_headers = TileHeaders::new();
             extra_headers.push_assets(&used);
             extra_headers.push_failed_assets(&comp.failed_assets);
-            let fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE {
-                OutputFormat::RawF32
-            } else {
-                treq.format
-            };
+            let fmt = temporal_output_format(treq.format, ct);
             let (bytes, out_ct) = encode_temporal_selected_output(
                 comp.selected,
                 &TemporalOutputSpec {
@@ -460,11 +452,7 @@ async fn render_temporal_mosaic_bbox(
     } = *target;
     let windows = parse_window_specs(pq)?;
     let (fmt, ct) = parse_pq_ext_format(ext, pq)?;
-    let eff_fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE {
-        OutputFormat::RawF32
-    } else {
-        fmt
-    };
+    let eff_fmt = temporal_output_format(fmt, ct);
     let grid = SampleGrid::for_image(out_w.max(1), out_h.max(1), dst_epsg == 3857);
     let window_urls = cogzilla_tiler::mosaic::bitemporal::query_catalog_windows_with_assets(
         catalog,
@@ -609,23 +597,19 @@ where
             }
             .await
         }
-        (&Method::POST, [s]) if *s == "feature" || s.starts_with("feature.") => {
+        (&Method::POST, [s]) | (&Method::POST, ["feature", s])
+            if sub.len() == 2 || *s == "feature" || s.starts_with("feature.") =>
+        {
+            let dims_and_ext = if sub.len() == 2 {
+                (Some(*s), None)
+            } else {
+                (None, s.strip_prefix("feature."))
+            };
             handle_temporal_feature(
                 &engine,
                 catalog.as_ref(),
                 &pq,
-                (None, s.strip_prefix("feature.")),
-                req,
-                &mut meta,
-            )
-            .await
-        }
-        (&Method::POST, ["feature", dims_ext]) => {
-            handle_temporal_feature(
-                &engine,
-                catalog.as_ref(),
-                &pq,
-                (Some(dims_ext), None),
+                dims_and_ext,
                 req,
                 &mut meta,
             )

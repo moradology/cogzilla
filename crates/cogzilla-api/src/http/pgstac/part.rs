@@ -1,6 +1,4 @@
 use crate::http::Resp;
-use crate::http::array_type::ArrayRule;
-use crate::http::band_request::to_style_inputs;
 use crate::http::parsing::parse_pq_ext_format;
 use crate::http::pgstac::search::collect_scenes;
 use crate::http::pgstac::validation::{
@@ -9,10 +7,11 @@ use crate::http::pgstac::validation::{
     resolve_coord_crs, resolve_dst_crs, resolve_pg_part_bboxes, wants_planes,
 };
 use crate::http::pgstac::{
-    Ctx, MosaicSource, PixelItemsQuery, db_error, detail, engine_error, no_content, pixel_items,
-    placed_as,
+    CrsMosaicTarget, Ctx, MosaicSource, PixelItemsQuery, build_crs_mosaic_params, db_error, detail,
+    engine_error, no_content, pixel_items, placed_as,
 };
 use crate::http::query::ParsedQuery;
+use crate::http::request_helpers::plain_resp;
 use crate::pgstac_http::query_params::{own_size_error, query_value};
 use crate::pgstac_http::search_meta::bbox_polygon;
 use crate::stats::PolygonMask;
@@ -22,14 +21,11 @@ use cogzilla_tiler::SampleType;
 use cogzilla_tiler::Selection;
 use cogzilla_tiler::TilerError;
 use cogzilla_tiler::pgstac_ops::{
-    CrsMosaicParams, Look, MosaicColormap, PartSize, PlanesTile, Window,
-    burn_polygon_mask, compute_part_planes_dims, open_first_scene_cogs, polygons_of_collection,
-    render_crs_bbox_mosaic,
+    Look, PartSize, PlanesTile, Window, burn_polygon_mask, compute_part_planes_dims,
+    open_first_scene_cogs, polygons_of_collection, render_crs_bbox_mosaic,
 };
 use cogzilla_tiler::{OutputFormat, ResampleMode};
-use http_body_util::Full;
-use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
-use hyper::{Response, StatusCode};
+use hyper::StatusCode;
 use serde_json::Value;
 use std::sync::Arc;
 pub(super) struct PartImageSpec<'a> {
@@ -78,13 +74,7 @@ pub(super) async fn part_image_of(
         let mut query = check_mosaic_query(&pq, pairs)?;
         let nearest = query.resampling == ResampleMode::Nearest && query.reproject == ResampleMode::Nearest;
         let planes_can = planes_read_all(&pq, &query);
-        let custom = pq
-            .custom_colormap_json
-            .as_deref()
-            .map(|j| MosaicColormap::parse_with_options(j, !pq.rescale.is_empty(), pq.colormap_type_linear))
-            .transpose()
-            .map_err(|e| engine_error(&e))?
-            .flatten();
+        let custom = pq.parse_mosaic_colormap().map_err(|e| engine_error(&e))?;
         let array = matches!(ext.or(pq.format_param.as_deref()), Some("npy"));
         let planes_needed = wants_planes(&pq, &query) || custom.is_some() || pq.nodata.is_some() || (array && pq.algorithm.is_none());
         let planes_preferred = nearest && pq.algorithm.is_none() && planes_can;
@@ -178,35 +168,18 @@ pub(super) async fn part_image_of(
                 }
                 return Ok(made);
             }
-            let custom_lut = pq
-                .custom_colormap_json
-                .as_deref()
-                .map(|j| cogzilla_tiler::plan::dims::parse_custom_colormap(
-                    j,
-                    !pq.rescale.is_empty(),
-                    cogzilla_tiler::plan::dims::colormap_json_kind(pq.colormap_type_linear, pq.colormap_space),
-                ))
-                .transpose()
-                .map_err(|e| TilerError::BadRequest(e.to_string()))?
-                .flatten();
-            let params = CrsMosaicParams {
+            let custom_lut = pq.parse_custom_lut()?;
+            let params = build_crs_mosaic_params(&pq, &query, CrsMosaicTarget {
                 scenes: &scenes, bbox, dst_crs: &drawn_crs, dst_epsg: drawn_epsg, fixed_dims: None, size, mask,
-                asset_as_band: query.asset_as_band, resampling: query.resampling, reproject: query.reproject,
-                selection: query.selection, quality_expr: query.quality_expr.as_deref(), nodata: pq.nodata,
-                unscale: pq.unscale, colormap_explicit: pq.colormap_explicit, custom_lut: custom_lut.as_ref(),
-                color_formula: pq.color_formula.as_deref(), has_rescale: !pq.rescale.is_empty(),
-                want_array: array, tiff, has_expr: expression.is_some(), has_algorithm: pq.algorithm.is_some(), format,
-                explicit_jpg: explicit.as_deref() == Some("jpg"), jpeg_quality: pq.jpeg_quality,
-                return_mask: pq.return_mask, geotiff_opts: pq.geotiff_write_options(), tiff_raw_values: false,
-                style: to_style_inputs(&pq), output_dtype, array_rule: ArrayRule::of(&pq), array_expr: expression.as_deref(),
-            };
+                custom_lut: custom_lut.as_ref(), want_array: array, tiff, has_expr: expression.is_some(),
+                format, explicit_jpg: explicit.as_deref() == Some("jpg"), tiff_raw_values: false,
+                output_dtype, array_expr: expression.as_deref(),
+            });
             render_crs_bbox_mosaic(&engine.tiler, &params).await
         }.await.map_err(|e| engine_error(&e))?;
 
         let (body, content_type) = made;
-        let mut resp = Response::new(crate::http::RespBody::Full(Full::new(body)));
-        resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-        resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+        let resp = plain_resp(StatusCode::OK, body, content_type);
         Ok(placed_as(resp, bbox, drawn_epsg, query_value(pairs, "dst_crs").or_else(|| query_value(pairs, "coord_crs"))))
     }.await;
     match res {

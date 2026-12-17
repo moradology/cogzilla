@@ -339,6 +339,43 @@ impl ParsedQuery {
             .map_err(|e| TilerError::BadRequest(e.to_string()))
     }
 
+    pub(in crate::http) fn parse_custom_lut(
+        &self,
+    ) -> Result<Option<cogzilla_tiler::CustomColormapLookup>, TilerError> {
+        self.custom_colormap_json
+            .as_deref()
+            .map(|j| {
+                cogzilla_tiler::plan::dims::parse_custom_colormap(
+                    j,
+                    !self.rescale.is_empty(),
+                    cogzilla_tiler::plan::dims::colormap_json_kind(
+                        self.colormap_type_linear,
+                        self.colormap_space,
+                    ),
+                )
+            })
+            .transpose()
+            .map_err(|e| TilerError::BadRequest(e.to_string()))
+            .map(Option::flatten)
+    }
+
+    #[cfg(feature = "pgstac")]
+    pub(in crate::http) fn parse_mosaic_colormap(
+        &self,
+    ) -> Result<Option<cogzilla_tiler::pgstac_ops::MosaicColormap>, TilerError> {
+        self.custom_colormap_json
+            .as_deref()
+            .map(|j| {
+                cogzilla_tiler::pgstac_ops::MosaicColormap::parse_with_options(
+                    j,
+                    !self.rescale.is_empty(),
+                    self.colormap_type_linear,
+                )
+            })
+            .transpose()
+            .map(Option::flatten)
+    }
+
     #[inline]
     pub(crate) fn has_percentile_rescale(&self) -> bool {
         self.rescale.iter().any(RescaleSpec::is_percentile)
