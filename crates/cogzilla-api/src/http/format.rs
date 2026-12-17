@@ -173,7 +173,7 @@ impl FormatRequest {
             }
         } else if core_format::wants_u16_png(staged, ct, &view, style, sample_type) {
             RenderFormat::Image {
-                render_fmt: core_format::u16_png_render_format(source_cog, pq.return_mask),
+                render_fmt: core_format::masked_f32_render_format(source_cog, pq.return_mask),
                 ct,
             }
         } else {

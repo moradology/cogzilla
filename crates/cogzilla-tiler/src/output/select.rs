@@ -743,9 +743,6 @@ pub fn wants_u16_png(
         && (bands.output_bands() + usize::from(q.return_mask)) <= 4
 }
 
-#[doc(hidden)]
-pub use masked_f32_render_format as u16_png_render_format;
-
 /// Preserve continuous source alpha in an NPY mask plane when a mask is requested.
 #[doc(hidden)]
 pub fn masked_f32_render_format(

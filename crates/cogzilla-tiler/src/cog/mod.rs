@@ -89,20 +89,6 @@ pub(crate) struct TileDispatch<'a> {
     pub unscale: bool,
 }
 
-/// Returns `true` when band unscaling (applying TIFF scale and offset) must be applied per-sample
-/// rather than folded into `SingleBand`/`Rgb` rescale bounds: raw float output (`.npy`/`.f32`/`.f64`),
-/// DEM algorithms, terrain encodings, spectral indices, SAR dB, and custom band-math expressions.
-#[inline]
-pub fn needs_source_unscale(bands: &crate::plan::RenderStyle, format: OutputFormat) -> bool {
-    bands.needs_source_unscale(format)
-}
-
-/// Whether `bands` draws one value per pixel under the grayscale map: a grey picture.
-#[inline]
-pub fn draws_one_grey_band(bands: &crate::plan::RenderStyle) -> bool {
-    bands.draws_one_grey_band()
-}
-
 /// Wrap raw band-major little-endian `f32` tile bytes into the requested float output format.
 ///
 /// Expects `raw_f32` to contain `bands * tile_size * tile_size * 4` bytes in `(C, H, W)` layout.
