@@ -81,6 +81,7 @@ async fn for_each_band_source<S: CogBlockStore>(
     cog: &OpenedCog,
     ifd_idx: usize,
     (c0, c1, r0, r1): (u32, u32, u32, u32),
+    hole_cols: Option<(u32, u32)>,
     bands_1based: &[u16],
     return_mask: bool,
     nodata_override: Option<f64>,
@@ -93,7 +94,7 @@ async fn for_each_band_source<S: CogBlockStore>(
         PlanarConfig::Chunky => 1,
         PlanarConfig::Planar => bands_1based.len().max(1),
     };
-    window.check_budget(planes, None, "")?;
+    window.check_budget(planes, hole_cols, "")?;
     let (tx0, ty0, gw, gh) = (window.tx0, window.ty0, window.grid_w(), window.grid_h());
     let mut run_band = |bi: usize,
                         b0: usize,
@@ -118,7 +119,7 @@ async fn for_each_band_source<S: CogBlockStore>(
     };
     match ifd.planar_config {
         PlanarConfig::Chunky => {
-            let indices = window.plane_indices(ifd, 0, None);
+            let indices = window.plane_indices(ifd, 0, hole_cols);
             let tiles =
                 fetch_blocks_for_mask_mode(engine, cog, ifd_idx, &indices, return_mask).await?;
             for (bi, &b1) in bands_1based.iter().enumerate() {
@@ -133,7 +134,7 @@ async fn for_each_band_source<S: CogBlockStore>(
         PlanarConfig::Planar => {
             for (bi, &b1) in bands_1based.iter().enumerate() {
                 let b0 = (b1 - 1) as usize;
-                let indices = window.plane_indices(ifd, b0 as u16, None);
+                let indices = window.plane_indices(ifd, b0 as u16, hole_cols);
                 let tiles =
                     fetch_blocks_for_mask_mode(engine, cog, ifd_idx, &indices, return_mask).await?;
                 let band_refs: Vec<_> = tiles
@@ -147,35 +148,45 @@ async fn for_each_band_source<S: CogBlockStore>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sample_integer_band<'a, T: Ord>(
     src: &cogzilla_kernel::BandSource<'a>,
-    coords: (&[f64], &[f64]),
-    cells: impl Fn(usize) -> (std::ops::Range<i32>, std::ops::Range<i32>),
+    coords: &crate::bbox::geom::ExactCoords,
+    w: usize,
+    h: usize,
+    cells: impl Fn(usize, f64, f64) -> (std::ops::Range<i32>, std::ops::Range<i32>),
     mode: ResampleMode,
     oblique: Option<crate::geo::PixelFootprint>,
     dst: &mut [Option<T>],
     sample: impl Fn(&cogzilla_kernel::BandSource<'a>, i32, i32) -> Option<T>,
 ) {
-    for (i, ((&u, &v), slot)) in coords.0.iter().zip(coords.1).zip(dst).enumerate() {
-        if !u.is_finite() || !v.is_finite() {
-            continue;
-        }
-        *slot = if mode == ResampleMode::Nearest {
-            sample(src, nearest_index_f64(u), nearest_index_f64(v))
-        } else if let Some(fp) = oblique {
-            fp.extrema(u, v, src, mode == ResampleMode::Min, |x, y| {
-                sample(src, x, y)
-            })
-        } else {
-            let (cols, rows) = cells(i);
-            let cells = rows.flat_map(|y| cols.clone().map(move |x| (x, y)));
-            let values = cells.filter_map(|(x, y)| sample(src, x, y));
-            if mode == ResampleMode::Min {
-                values.min()
-            } else {
-                values.max()
+    for py in 0..h {
+        let row = coords.row(py, w);
+        let row_base = py * w;
+        let dst_row = &mut dst[row_base..row_base + w];
+        for (px, slot) in dst_row.iter_mut().enumerate() {
+            let u = row.u[px];
+            let v = row.v[px * row.v_step];
+            if !u.is_finite() || !v.is_finite() {
+                continue;
             }
-        };
+            *slot = if mode == ResampleMode::Nearest {
+                sample(src, nearest_index_f64(u), nearest_index_f64(v))
+            } else if let Some(fp) = oblique {
+                fp.extrema(u, v, src, mode == ResampleMode::Min, |x, y| {
+                    sample(src, x, y)
+                })
+            } else {
+                let (cols, rows) = cells(row_base + px, u, v);
+                let cells = rows.flat_map(|y| cols.clone().map(move |x| (x, y)));
+                let values = cells.filter_map(|(x, y)| sample(src, x, y));
+                if mode == ResampleMode::Min {
+                    values.min()
+                } else {
+                    values.max()
+                }
+            };
+        }
     }
 }
 
@@ -593,8 +604,7 @@ async fn sample_exact_into<S: CogBlockStore>(
     validate_bands(bands_1based, ifd.samples_per_pixel)?;
 
     let crate::bbox::geom::BboxUvF64Grid {
-        us,
-        vs,
+        coords,
         min_u,
         max_u,
         min_v,
@@ -639,11 +649,25 @@ async fn sample_exact_into<S: CogBlockStore>(
     }
     let (c0, c1) = resample.fetch_bounds(min_u, max_u, scale_x_f64, widen_kernel, 0, ifd.width);
     let (r0, r1) = resample.fetch_bounds(min_v, max_v, scale_y_f64, widen_kernel, 0, ifd.height);
+    let hole_cols = if !direct_grid && let Some(u_axis) = coords.u_axis() {
+        let window = TileWindow::from_pixel_bounds(ifd, (c0, c1, r0, r1));
+        crate::bbox::geom::antimeridian_hole_iter(
+            u_axis.iter().copied(),
+            f64::is_finite,
+            (window.tx0, window.tx1),
+            ifd.tiles_across,
+            ifd.tile_width,
+            |u| resample.fetch_bounds(u, u, scale_x_f64, widen_kernel, 0, ifd.width),
+        )
+    } else {
+        None
+    };
     for_each_band_source(
         engine,
         cog,
         ifd_idx,
         (c0, c1, r0, r1),
+        hole_cols,
         bands_1based,
         need_validity,
         nodata_override,
@@ -651,20 +675,22 @@ async fn sample_exact_into<S: CogBlockStore>(
         |bi, src| {
             let start = (first_plane + bi) * pixels;
             let range = start..start + pixels;
-            let cells = |i: usize| {
+            let cells = |i: usize, u: f64, v: f64| {
                 if direct_grid {
                     NativeFootprint::new(src, i, w, h).cells()
                 } else {
                     (
-                        footprint_cells(us[i], scale_x_f64, src.ifd_w()),
-                        footprint_cells(vs[i], scale_y_f64, src.ifd_h()),
+                        footprint_cells(u, scale_x_f64, src.ifd_w()),
+                        footprint_cells(v, scale_y_f64, src.ifd_h()),
                     )
                 }
             };
             match out {
                 ExactSamples::Signed(dst) => sample_integer_band(
                     src,
-                    (&us, &vs),
+                    &coords,
+                    w,
+                    h,
                     cells,
                     resample,
                     oblique,
@@ -679,7 +705,9 @@ async fn sample_exact_into<S: CogBlockStore>(
                 ),
                 ExactSamples::Unsigned(dst) => sample_integer_band(
                     src,
-                    (&us, &vs),
+                    &coords,
+                    w,
+                    h,
                     cells,
                     resample,
                     oblique,
@@ -694,66 +722,74 @@ async fn sample_exact_into<S: CogBlockStore>(
                 ),
                 ExactSamples::Float(dst) => {
                     let dst = &mut dst[range];
-                    for i in 0..pixels {
-                        dst[i] = if src.is_complex() {
-                            let (re, im) = if direct_grid && is_footprint_mode {
-                                let fp = NativeFootprint::new(src, i, w, h);
-                                cogzilla_kernel::render::sample_complex_footprint_f64(
+                    for py in 0..h {
+                        let row = coords.row(py, w);
+                        let row_base = py * w;
+                        let dst_row = &mut dst[row_base..row_base + w];
+                        for (px, out_px) in dst_row.iter_mut().enumerate() {
+                            let i = row_base + px;
+                            let u = row.u[px];
+                            let v = row.v[px * row.v_step];
+                            *out_px = if src.is_complex() {
+                                let (re, im) = if direct_grid && is_footprint_mode {
+                                    let fp = NativeFootprint::new(src, i, w, h);
+                                    cogzilla_kernel::render::sample_complex_footprint_f64(
+                                        src,
+                                        fp.weighted_cells(),
+                                        resample,
+                                    )
+                                } else if let Some(fp) = oblique {
+                                    cogzilla_kernel::render::sample_complex_footprint_f64(
+                                        src,
+                                        fp.cells(u, v, src),
+                                        resample,
+                                    )
+                                } else {
+                                    cogzilla_kernel::render::sample_complex_pair_f64_scaled(
+                                        src,
+                                        u,
+                                        v,
+                                        scale_x_f64,
+                                        scale_y_f64,
+                                        resample,
+                                    )
+                                };
+                                // `select_exact_f64_bands` only selects non-`Complex` passthrough
+                                // styles; explicit `RenderStyle::Complex` modes (including
+                                // incoherent power footprints for `Intensity`/`Db` and 2-band
+                                // `Coherence`) use the dedicated complex kernel. Raw passthrough
+                                // of complex COGs defaults to `Amplitude`.
+                                cogzilla_kernel::project_complex_f64(
+                                    re,
+                                    im,
+                                    cogzilla_raster::ComplexMode::Amplitude,
+                                )
+                            } else if direct_grid && is_footprint_mode {
+                                cogzilla_kernel::render::sample_native_footprint(
                                     src,
-                                    fp.weighted_cells(),
+                                    i,
+                                    w,
+                                    h,
                                     resample,
+                                    ifd.sample_type.storable_range().is_some() && !unscale,
                                 )
                             } else if let Some(fp) = oblique {
-                                cogzilla_kernel::render::sample_complex_footprint_f64(
-                                    src,
-                                    fp.cells(us[i], vs[i], src),
-                                    resample,
+                                fp.sample(src, u, v, resample)
+                            } else if widen_kernel {
+                                cogzilla_kernel::sample_f64_kernel_widened(
+                                    src, u, v, scale_x, scale_y, resample,
                                 )
                             } else {
-                                cogzilla_kernel::render::sample_complex_pair_f64_scaled(
+                                cogzilla_kernel::sample_f64_scaled(
                                     src,
-                                    us[i],
-                                    vs[i],
+                                    u,
+                                    v,
                                     scale_x_f64,
                                     scale_y_f64,
                                     resample,
                                 )
                             };
-                            // `select_exact_f64_bands` only selects non-`Complex` passthrough
-                            // styles; explicit `RenderStyle::Complex` modes (including incoherent
-                            // power footprints for `Intensity`/`Db` and 2-band `Coherence`) use
-                            // the dedicated complex kernel. Raw passthrough of complex COGs
-                            // defaults to `Amplitude`.
-                            cogzilla_kernel::project_complex_f64(
-                                re,
-                                im,
-                                cogzilla_raster::ComplexMode::Amplitude,
-                            )
-                        } else if direct_grid && is_footprint_mode {
-                            cogzilla_kernel::render::sample_native_footprint(
-                                src,
-                                i,
-                                w,
-                                h,
-                                resample,
-                                ifd.sample_type.storable_range().is_some() && !unscale,
-                            )
-                        } else if let Some(fp) = oblique {
-                            fp.sample(src, us[i], vs[i], resample)
-                        } else if widen_kernel {
-                            cogzilla_kernel::sample_f64_kernel_widened(
-                                src, us[i], vs[i], scale_x, scale_y, resample,
-                            )
-                        } else {
-                            cogzilla_kernel::sample_f64_scaled(
-                                src,
-                                us[i],
-                                vs[i],
-                                scale_x_f64,
-                                scale_y_f64,
-                                resample,
-                            )
-                        };
+                        }
                     }
                 }
             }
@@ -765,19 +801,26 @@ async fn sample_exact_into<S: CogBlockStore>(
         && let ExactSamples::Float(values) = out
     {
         let mut slots = vec![0.; bands_1based.len()];
-        for i in 0..pixels {
-            // A NaN-aware expression can fill nodata within the source, but
-            // must never paint outside its extent or the requested polygon.
-            if !cogzilla_kernel::BandSource::axis_contains_sample_f64(us[i], ifd.width as i32)
-                || !cogzilla_kernel::BandSource::axis_contains_sample_f64(vs[i], ifd.height as i32)
-            {
-                values[i] = f64::NAN;
-                continue;
+        for py in 0..h {
+            let row = coords.row(py, w);
+            let row_base = py * w;
+            for px in 0..w {
+                let i = row_base + px;
+                let u = row.u[px];
+                let v = row.v[px * row.v_step];
+                // A NaN-aware expression can fill nodata within the source, but
+                // must never paint outside its extent or the requested polygon.
+                if !cogzilla_kernel::BandSource::axis_contains_sample_f64(u, ifd.width as i32)
+                    || !cogzilla_kernel::BandSource::axis_contains_sample_f64(v, ifd.height as i32)
+                {
+                    values[i] = f64::NAN;
+                    continue;
+                }
+                for (b, slot) in slots.iter_mut().enumerate() {
+                    *slot = values[b * pixels + i];
+                }
+                values[i] = prog.eval_f64(&slots);
             }
-            for (b, slot) in slots.iter_mut().enumerate() {
-                *slot = values[b * pixels + i];
-            }
-            values[i] = prog.eval_f64(&slots);
         }
     }
     Ok(())
