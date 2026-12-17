@@ -8,10 +8,8 @@ use cogzilla_kernel::OutputFormat;
 use cogzilla_raster::SampleType;
 
 use crate::TilerError;
-use crate::encode::{GEOTIFF_CONTENT_TYPE, encode_auto_image};
-use crate::output::select::{
-    ScientificJxlKind, png16_from_raw_f32, try_encode_scientific_jxl_from_staged,
-};
+use crate::encode::{GEOTIFF_CONTENT_TYPE, encode_auto_image, png_of_16_bits, png_of_16_bits_with_alpha};
+use crate::output::select::ScientificJxlKind;
 #[cfg(feature = "writer")]
 use cogzilla_tiff::geotiff::{encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options};
 
@@ -241,52 +239,24 @@ pub fn finalize_staged(
                 width,
                 height,
             } => {
-                let (shape, start) = cogzilla_raster::f32_npy_shape(&bytes).ok_or_else(|| {
-                    TilerError::BadRequest("malformed `<f4` NPY buffer for 16-bit PNG".into())
-                })?;
-                let [planes, nh, nw] = shape[..] else {
+                let staged =
+                    parse_staged_f32_npy(&bytes, width, height, return_mask, "16-bit PNG")
+                        .map_err(TilerError::BadRequest)?;
+                if (staged.n_bands + usize::from(return_mask)) > 4 {
                     return Err(TilerError::BadRequest(format!(
-                        "unexpected NPY rank {} for 16-bit PNG (expected 3D CHW)",
-                        shape.len()
-                    )));
-                };
-                if nh != height as usize || nw != width as usize || planes == 0 {
-                    return Err(TilerError::BadRequest(format!(
-                        "NPY shape {shape:?} does not match {width}x{height} 16-bit PNG"
+                        "16-bit PNG supports 1..=4 channels, got {} band(s) with return_mask={return_mask}",
+                        staged.n_bands
                     )));
                 }
-                let n_px = nh.checked_mul(nw).ok_or_else(|| {
-                    TilerError::BadRequest("16-bit PNG dimensions overflow".into())
-                })?;
-                let expected = planes
-                    .checked_mul(n_px)
-                    .and_then(|v| v.checked_mul(4))
-                    .ok_or_else(|| TilerError::BadRequest("16-bit PNG payload overflow".into()))?;
-                let body = bytes.get(start..).filter(|b| b.len() == expected).ok_or_else(|| {
-                    TilerError::BadRequest(format!(
-                        "truncated NPY payload for {width}x{height} 16-bit PNG"
-                    ))
-                })?;
-                let vals: Vec<f32> = body
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&c| f32::from_le_bytes(c))
-                    .collect();
-                let has_alpha_plane = return_mask && planes > 1;
-                let n_bands = planes - usize::from(has_alpha_plane);
-                if n_bands == 0 || (n_bands + usize::from(return_mask)) > 4 {
-                    return Err(TilerError::BadRequest(format!(
-                        "16-bit PNG supports 1..=4 channels, got {n_bands} band(s) with return_mask={return_mask}"
-                    )));
-                }
-                let alpha_plane = has_alpha_plane.then(|| &vals[n_bands * n_px..]);
+                let alpha_plane = staged
+                    .has_alpha_plane
+                    .then(|| &staged.vals[staged.n_bands * staged.n_px..]);
                 Ok((
-                    crate::encode::png_of_16_bits_with_alpha(
-                        &vals[..n_bands * n_px],
-                        n_bands,
-                        nw,
-                        nh,
+                    png_of_16_bits_with_alpha(
+                        &staged.vals[..staged.n_bands * staged.n_px],
+                        staged.n_bands,
+                        width as usize,
+                        height as usize,
                         alpha_plane,
                         return_mask,
                     ),
@@ -474,6 +444,245 @@ pub fn geotiff_stage_options(
     } else {
         base_options
     }
+}
+
+struct StagedF32Npy {
+    vals: Vec<f32>,
+    n_bands: usize,
+    has_alpha_plane: bool,
+    n_px: usize,
+}
+
+fn parse_staged_f32_npy(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    return_mask: bool,
+    label: &str,
+) -> Result<StagedF32Npy, String> {
+    let n_px = (width as usize)
+        .checked_mul(height as usize)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| format!("invalid {label} dimensions {width}x{height}"))?;
+    // Strictly parse `.npy` — never guess raw `f32` or emit blank fallback data.
+    let (shape, start) = cogzilla_raster::f32_npy_shape(data)
+        .ok_or_else(|| format!("malformed `<f4` NPY buffer for {label}"))?;
+    let [planes, nh, nw] = shape[..] else {
+        return Err(format!(
+            "unexpected NPY rank {} for {label} (expected 3D CHW)",
+            shape.len()
+        ));
+    };
+    if nh != height as usize || nw != width as usize || planes == 0 {
+        return Err(format!(
+            "NPY shape {shape:?} does not match {width}x{height} {label}"
+        ));
+    }
+    let expected = planes
+        .checked_mul(n_px)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| format!("{label} NPY payload overflow"))?;
+    let body = data
+        .get(start..)
+        .filter(|b| b.len() == expected)
+        .ok_or_else(|| format!("truncated NPY payload for {width}x{height} {label}"))?;
+    let vals: Vec<f32> = body
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect();
+    let has_alpha_plane = return_mask && planes >= 2;
+    let n_bands = planes - usize::from(has_alpha_plane);
+    if n_bands == 0 {
+        return Err(format!("NPY buffer for {label} has zero data bands"));
+    }
+    Ok(StagedF32Npy {
+        vals,
+        n_bands,
+        has_alpha_plane,
+        n_px,
+    })
+}
+
+fn png16_from_raw_f32(data: &[u8], w: u32, h: u32, return_mask: bool) -> Option<Bytes> {
+    let n_px = (w as usize).checked_mul(h as usize).filter(|&n| n > 0)?;
+    let row_bytes = n_px.checked_mul(4)?;
+    let n_bands = data.len() / row_bytes;
+    if n_bands >= 1
+        && data.len() == n_bands * row_bytes
+        && (n_bands + usize::from(return_mask)) <= 4
+    {
+        let vals: Vec<f32> = data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        return Some(png_of_16_bits(
+            &vals,
+            n_bands,
+            w as usize,
+            h as usize,
+            return_mask,
+        ));
+    }
+    None
+}
+
+#[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
+fn try_encode_scientific_jxl_from_staged(
+    data: &[u8],
+    stage_fmt: OutputFormat,
+    kind: ScientificJxlKind,
+    w: u32,
+    h: u32,
+    return_mask: bool,
+    nodata: Option<&str>,
+) -> Result<Bytes, TilerError> {
+    use cogzilla_codec::CodecError;
+    use cogzilla_codec::jxl_encode::{
+        AlphaMode, JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_planes,
+    };
+
+    let jxl_err = |msg: String| TilerError::Io(CodecError::Jxl(msg).into());
+    let map_codec = |e: CodecError| TilerError::Io(e.into());
+
+    let n_px = (w as usize)
+        .checked_mul(h as usize)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| jxl_err(format!("invalid scientific JXL dimensions {w}x{h}")))?;
+    use crate::output::scientific_jxl::{IntegerDepth, encode_integer_planes};
+    let integer = |vals: &[f32], alpha: Option<&[f32]>| {
+        let bands: Vec<_> = vals.chunks_exact(n_px).collect();
+        encode_integer_planes(
+            &bands,
+            (w, h),
+            IntegerDepth::U16,
+            alpha,
+            return_mask,
+            nodata.and_then(|s| s.parse().ok()),
+        )
+        .map(Bytes::from)
+        .map_err(map_codec)
+    };
+
+    match stage_fmt {
+        OutputFormat::Npy => {
+            let StagedF32Npy {
+                mut vals,
+                n_bands,
+                has_alpha_plane,
+                n_px,
+            } = parse_staged_f32_npy(data, w, h, return_mask, "scientific JXL")
+                .map_err(jxl_err)?;
+            match kind {
+                ScientificJxlKind::Uint16 => {
+                    let alpha_src = has_alpha_plane.then(|| &vals[n_bands * n_px..]);
+                    integer(&vals[..n_bands * n_px], alpha_src)
+                }
+                ScientificJxlKind::Float32 => {
+                    let mut opts = JxlEncodeOptions::lossless();
+                    if has_alpha_plane {
+                        let (data_vals, alpha_vals) = vals.split_at_mut(n_bands * n_px);
+                        let mut any_non_opaque = false;
+                        for (i, av) in alpha_vals.iter_mut().enumerate().take(n_px) {
+                            let a = if !av.is_finite() || *av <= 0.0 {
+                                0.0f32
+                            } else if *av >= 255.0 {
+                                1.0f32
+                            } else {
+                                *av / 255.0f32
+                            };
+                            if a == 0.0 {
+                                for b in 0..n_bands {
+                                    data_vals[b * n_px + i] = f32::NAN;
+                                }
+                            }
+                            if a < 1.0 {
+                                any_non_opaque = true;
+                            }
+                            *av = a;
+                        }
+                        let total_planes = if any_non_opaque {
+                            opts = opts.with_alpha(AlphaMode::Trailing);
+                            n_bands + 1
+                        } else {
+                            n_bands
+                        };
+                        let refs: Vec<&[f32]> = (0..total_planes)
+                            .map(|b| &vals[b * n_px..(b + 1) * n_px])
+                            .collect();
+                        encode_jxl_planes(JxlPlanes::F32(&refs), w, h, JxlBitDepth::Float32, opts)
+                            .map(Bytes::from)
+                            .map_err(map_codec)
+                    } else {
+                        let refs: Vec<&[f32]> = (0..n_bands)
+                            .map(|b| &vals[b * n_px..(b + 1) * n_px])
+                            .collect();
+                        encode_jxl_planes(JxlPlanes::F32(&refs), w, h, JxlBitDepth::Float32, opts)
+                            .map(Bytes::from)
+                            .map_err(map_codec)
+                    }
+                }
+            }
+        }
+        OutputFormat::RawF32 => {
+            // Strictly interpret `data` as raw little-endian `f32` CHW planes — NEVER sniff
+            // `\x93NUMPY` magic, which collides with valid finite `f32` pixels (`0x4D55_4E93`, `0x3F00_5950`).
+            let band_bytes = n_px
+                .checked_mul(4)
+                .ok_or_else(|| jxl_err("scientific JXL RawF32 band size overflow".into()))?;
+            if data.is_empty() || !data.len().is_multiple_of(band_bytes) {
+                return Err(jxl_err(format!(
+                    "malformed RawF32 staging buffer length {} for {w}x{h} scientific JXL (expected non-zero multiple of {band_bytes})",
+                    data.len()
+                )));
+            }
+            let n_bands = data.len() / band_bytes;
+            let vals: Vec<f32> = data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            match kind {
+                ScientificJxlKind::Float32 => {
+                    let refs: Vec<&[f32]> = (0..n_bands)
+                        .map(|b| &vals[b * n_px..(b + 1) * n_px])
+                        .collect();
+                    encode_jxl_planes(
+                        JxlPlanes::F32(&refs),
+                        w,
+                        h,
+                        JxlBitDepth::Float32,
+                        JxlEncodeOptions::lossless(),
+                    )
+                    .map(Bytes::from)
+                    .map_err(map_codec)
+                }
+                ScientificJxlKind::Uint16 => integer(&vals, None),
+            }
+        }
+        other => Err(jxl_err(format!(
+            "unexpected staging format {other:?} for scientific JXL"
+        ))),
+    }
+}
+
+#[cfg(not(all(feature = "jxl-encode", not(target_arch = "wasm32"))))]
+fn try_encode_scientific_jxl_from_staged(
+    _: &[u8],
+    _: OutputFormat,
+    _: ScientificJxlKind,
+    _: u32,
+    _: u32,
+    _: bool,
+    _: Option<&str>,
+) -> Result<Bytes, TilerError> {
+    Err(TilerError::NotImplemented(
+        "JPEG-XL encoding is not enabled in this build".into(),
+    ))
 }
 
 #[cfg(test)]
