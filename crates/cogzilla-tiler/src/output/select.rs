@@ -24,6 +24,7 @@ pub use compat::{
     wants_scientific_jxl, wants_u16_png, widest_sample_type,
 };
 
+#[cfg(feature = "zarr")]
 pub(crate) use compat::{ScientificJxlSource, resolve_scientific_jxl_kind};
 
 /// Single source of truth for the `absent` fill value passed to typed `.npy` encoders:

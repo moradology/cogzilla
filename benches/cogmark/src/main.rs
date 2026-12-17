@@ -204,56 +204,122 @@ async fn bench_tile_sync(
     (med, p99, last_len)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathExpectation {
+    NonGeneric,
+    Passthrough,
+    NonPassthrough,
+}
+
 /// Benchmark `CogReader::render` on the exact same fixture/tile/style as `bench_tile_sync`,
-/// asserting non-`Generic` execution path (or exact `Passthrough`).
-async fn bench_reader_route(
-    engine: &Arc<TileEngine>,
+/// asserting non-`Generic` execution path (or exact `Passthrough` / disqualified `NonPassthrough`)
+/// on every timed render, and returning `(median_us, p99_us, last_len, path, timed_decodes)`.
+#[allow(clippy::too_many_arguments)]
+async fn bench_reader_route_with_ctx<S: cogzilla_tiler::CogBlockStore + 'static>(
+    ctx: &Arc<cogzilla_tiler::TilerContext<S>>,
+    clear_cache: &impl Fn(),
     cog: &Arc<cogzilla_io::OpenedCog>,
     req: &BenchTile,
     iters: usize,
     clear_cache_each: bool,
-    expect_passthrough: bool,
-) -> (f64, f64, usize, RenderPath) {
-    let reader = CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(cog));
+    expect: PathExpectation,
+    expected_bytes: Option<&[u8]>,
+) -> (f64, f64, usize, RenderPath, u64) {
+    use std::sync::atomic::Ordering;
+
+    let reader = CogReader::from_opened(Arc::clone(ctx), Arc::clone(cog));
     let geobox = req.geobox();
 
-    let first = reader.render(&geobox, &req.plan).await.unwrap();
-    assert_ne!(
-        first.path,
-        RenderPath::Generic,
-        "CogReader::render fell back to RenderPath::Generic"
-    );
-    if expect_passthrough {
-        assert_eq!(
-            first.path,
-            RenderPath::Passthrough,
-            "expected RenderPath::Passthrough for aligned JPEG/WebP tile"
+    let assert_path = |out: &cogzilla_tiler::EncodedOutput| {
+        assert_ne!(
+            out.path,
+            RenderPath::Generic,
+            "CogReader::render fell back to RenderPath::Generic"
         );
+        match expect {
+            PathExpectation::NonGeneric => {}
+            PathExpectation::Passthrough => {
+                assert_eq!(
+                    out.path,
+                    RenderPath::Passthrough,
+                    "expected RenderPath::Passthrough for aligned JPEG/WebP tile"
+                );
+            }
+            PathExpectation::NonPassthrough => {
+                assert_ne!(
+                    out.path,
+                    RenderPath::Passthrough,
+                    "expected disqualified JPEG/WebP tile to avoid RenderPath::Passthrough"
+                );
+            }
+        }
+        if let Some(expected) = expected_bytes {
+            assert_eq!(
+                out.bytes.as_ref(),
+                expected,
+                "passthrough bytes must match compressed source tile verbatim"
+            );
+        }
+    };
+
+    if clear_cache_each {
+        clear_cache();
     }
+    let first = reader.render(&geobox, &req.plan).await.unwrap();
+    assert_path(&first);
     let path = first.path;
 
     // Warmup
     let mut last_len = first.bytes.len();
     for _ in 0..5 {
         if clear_cache_each {
-            engine.store.cache.clear();
+            clear_cache();
         }
         let out = reader.render(&geobox, &req.plan).await.unwrap();
+        assert_path(&out);
         last_len = out.bytes.len();
     }
+    let decodes_before = ctx.block_cache.misses.load(Ordering::Relaxed);
     let mut samples = Vec::with_capacity(iters);
     for _ in 0..iters {
         if clear_cache_each {
-            engine.store.cache.clear();
+            clear_cache();
         }
         let t0 = Instant::now();
         let out = reader.render(&geobox, &req.plan).await.unwrap();
         let us = t0.elapsed().as_secs_f64() * 1e6;
+        assert_path(&out);
         last_len = out.bytes.len();
         samples.push(us);
     }
+    let timed_decodes = ctx.block_cache.misses.load(Ordering::Relaxed) - decodes_before;
     let (med, p99) = summarize_us(samples);
-    (med, p99, last_len, path)
+    (med, p99, last_len, path, timed_decodes)
+}
+
+async fn bench_reader_route(
+    engine: &Arc<TileEngine>,
+    cog: &Arc<cogzilla_io::OpenedCog>,
+    req: &BenchTile,
+    iters: usize,
+    clear_cache_each: bool,
+    expect: PathExpectation,
+) -> (f64, f64, usize, RenderPath) {
+    let (med, p99, len, path, _decodes) = bench_reader_route_with_ctx(
+        &engine.tiler,
+        &|| {
+            engine.store.cache.clear();
+            engine.store.raw_cache.clear();
+        },
+        cog,
+        req,
+        iters,
+        clear_cache_each,
+        expect,
+        None,
+    )
+    .await;
+    (med, p99, len, path)
 }
 
 /// Mock HTTP Range server with injected per-request RTT for BM-08.
@@ -1350,12 +1416,14 @@ async fn main() {
                 ),
             ];
             for (label, cog, req) in reader_cases {
-                let (med_cold, p99_cold, sz, path) =
-                    bench_reader_route(&engine, cog, &req, 60, true, false).await;
-                let (med_warm, p99_warm, _, _) =
-                    bench_reader_route(&engine, cog, &req, 200, false, false).await;
+                let (med_cold, p99_cold, sz_cold, path_cold) =
+                    bench_reader_route(&engine, cog, &req, 60, true, PathExpectation::NonGeneric)
+                        .await;
+                let (med_warm, p99_warm, sz_warm, path_warm) =
+                    bench_reader_route(&engine, cog, &req, 200, false, PathExpectation::NonGeneric)
+                        .await;
                 println!(
-                    "BM-12 ReaderRoute [{label:18}] ({path:?}): cold={med_cold:7.1} us  warm={med_warm:6.1} us  (size={sz} B)"
+                    "BM-12 ReaderRoute [{label:18}] (cold={path_cold:?} warm={path_warm:?}): cold={med_cold:7.1} us  warm={med_warm:6.1} us  (size={sz_cold} B)"
                 );
                 results.push(BenchResult {
                     id: format!("BM-12-{label}-cold"),
@@ -1363,7 +1431,7 @@ async fn main() {
                     median_us: med_cold,
                     p99_us: p99_cold,
                     throughput_note: format!("{:.0} tiles/s/core", 1e6 / med_cold),
-                    extra: serde_json::json!({"bytes": sz, "path": format!("{path:?}")}),
+                    extra: serde_json::json!({"bytes": sz_cold, "path": format!("{path_cold:?}")}),
                 });
                 results.push(BenchResult {
                     id: format!("BM-12-{label}-warm"),
@@ -1371,8 +1439,231 @@ async fn main() {
                     median_us: med_warm,
                     p99_us: p99_warm,
                     throughput_note: format!("{:.0} tiles/s/core", 1e6 / med_warm),
-                    extra: serde_json::json!({"bytes": sz, "path": format!("{path:?}")}),
+                    extra: serde_json::json!({"bytes": sz_warm, "path": format!("{path_warm:?}")}),
                 });
+            }
+
+            // Aligned WebMercatorQuad JPEG & WebP passthrough + disqualifier verification (#3359).
+            {
+                use cogzilla_io::MemoryByteStore;
+                use cogzilla_raster::Affine2D;
+                use cogzilla_tiff::Compression;
+
+                let tile = TileCoord::new(12, 655, 1583);
+                let tile_size = 256u32;
+                let [min_x, min_y, max_x, max_y] =
+                    cogzilla_raster::tile_bounds_3857(tile).to_array();
+                let res_x = (max_x - min_x) / tile_size as f64;
+                let res_y = (max_y - min_y) / tile_size as f64;
+                // Anchor the synthetic 2x2-tile COG 1 tile west and 1 tile north so `tile`
+                // (z12/655/1583) aligns 1:1 with internal tile (1, 1) (index 3 in offsets_and_counts).
+                let pixel_to_crs = Affine2D {
+                    a: res_x,
+                    b: 0.0,
+                    c: min_x - (max_x - min_x),
+                    d: 0.0,
+                    e: -res_y,
+                    f: max_y + (max_y - min_y),
+                };
+                let mut rgb = vec![0u8; (tile_size * tile_size * 3) as usize];
+                for y in 0..tile_size {
+                    for x in 0..tile_size {
+                        let i = ((y * tile_size + x) * 3) as usize;
+                        rgb[i] = (x & 0xff) as u8;
+                        rgb[i + 1] = (y & 0xff) as u8;
+                        rgb[i + 2] = ((x ^ y) & 0xff) as u8;
+                    }
+                }
+                let jpeg_bytes =
+                    cogzilla_kernel::jpeg_fast::encode_jpeg_rgb(tile_size, tile_size, &rgb, 85);
+                let webp_bytes = cogzilla_kernel::webp_fast::encode_webp_rgb(
+                    tile_size,
+                    tile_size,
+                    &rgb,
+                    Some(82.0),
+                );
+
+                let mem_store = MemoryByteStore::new();
+                mem_store.insert("mem://bm12_aligned_jpeg.tif", jpeg_bytes.to_vec());
+                mem_store.insert("mem://bm12_aligned_webp.tif", webp_bytes.to_vec());
+                let mem_ctx = Arc::new(cogzilla_tiler::TilerContext::new(
+                    mem_store,
+                    16 * 1024 * 1024,
+                ));
+
+                let make_aligned_cog =
+                    |id: u64, uri: &str, compression: Compression, photometric: u16, len: u32| {
+                        let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(
+                            tile_size * 2,
+                            tile_size * 2,
+                        )
+                        .tile_size(tile_size, tile_size)
+                        .bands(3)
+                        .compression(compression)
+                        .photometric(photometric)
+                        .pixel_to_crs(pixel_to_crs)
+                        .offsets_and_counts(vec![0, 0, 0, 0], vec![0, 0, 0, len])
+                        .build();
+                        let index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
+                            .epsg(3857)
+                            .build();
+                        Arc::new(cogzilla_io::OpenedCog::from_index(id, uri, index))
+                    };
+
+                let cog_jpeg = make_aligned_cog(
+                    900_001,
+                    "mem://bm12_aligned_jpeg.tif",
+                    Compression::Jpeg,
+                    6,
+                    jpeg_bytes.len() as u32,
+                );
+                let cog_webp = make_aligned_cog(
+                    900_002,
+                    "mem://bm12_aligned_webp.tif",
+                    Compression::Webp,
+                    2,
+                    webp_bytes.len() as u32,
+                );
+
+                let identity_rgb = RenderStyle::Rgb {
+                    require_all_valid: false,
+                    bands_1based: [1, 2, 3],
+                    rescale_min: [0.0; 3],
+                    rescale_max: [255.0; 3],
+                };
+                let rescaled_rgb = RenderStyle::Rgb {
+                    require_all_valid: false,
+                    bands_1based: [1, 2, 3],
+                    rescale_min: [10.0; 3],
+                    rescale_max: [240.0; 3],
+                };
+
+                let passthrough_cases = [
+                    (
+                        "AlignedJPEG-Passthrough",
+                        &cog_jpeg,
+                        BenchTile::new(
+                            tile,
+                            tile_size,
+                            identity_rgb.clone(),
+                            ResampleMode::Bilinear,
+                            OutputFormat::Jpeg { quality: 85 },
+                        ),
+                        PathExpectation::Passthrough,
+                        Some(jpeg_bytes.as_ref()),
+                    ),
+                    (
+                        "AlignedJPEG-Disqualified",
+                        &cog_jpeg,
+                        BenchTile::new(
+                            tile,
+                            tile_size,
+                            rescaled_rgb.clone(),
+                            ResampleMode::Bilinear,
+                            OutputFormat::Jpeg { quality: 85 },
+                        ),
+                        PathExpectation::NonPassthrough,
+                        None,
+                    ),
+                    (
+                        "AlignedWebP-Passthrough",
+                        &cog_webp,
+                        BenchTile::new(
+                            tile,
+                            tile_size,
+                            identity_rgb,
+                            ResampleMode::Bilinear,
+                            OutputFormat::Webp {
+                                quality: Some(82.0),
+                            },
+                        ),
+                        PathExpectation::Passthrough,
+                        Some(webp_bytes.as_ref()),
+                    ),
+                    (
+                        "AlignedWebP-Disqualified",
+                        &cog_webp,
+                        BenchTile::new(
+                            tile,
+                            tile_size,
+                            rescaled_rgb,
+                            ResampleMode::Bilinear,
+                            OutputFormat::Webp {
+                                quality: Some(82.0),
+                            },
+                        ),
+                        PathExpectation::NonPassthrough,
+                        None,
+                    ),
+                ];
+
+                let clear_mem = || {
+                    mem_ctx.block_cache.clear();
+                    mem_ctx.raw_block_cache.clear();
+                };
+                for (label, cog, req, expect, expected_bytes) in passthrough_cases {
+                    let (med_cold, p99_cold, sz_cold, path_cold, timed_cold_decodes) =
+                        bench_reader_route_with_ctx(
+                            &mem_ctx,
+                            &clear_mem,
+                            cog,
+                            &req,
+                            40,
+                            true,
+                            expect,
+                            expected_bytes,
+                        )
+                        .await;
+                    if expect == PathExpectation::Passthrough {
+                        assert_eq!(
+                            timed_cold_decodes, 0,
+                            "{label}: zero-decode passthrough must incur 0 block decodes"
+                        );
+                    }
+                    let (med_warm, p99_warm, sz_warm, path_warm, timed_warm_decodes) =
+                        bench_reader_route_with_ctx(
+                            &mem_ctx,
+                            &clear_mem,
+                            cog,
+                            &req,
+                            100,
+                            false,
+                            expect,
+                            expected_bytes,
+                        )
+                        .await;
+                    assert_eq!(
+                        timed_warm_decodes, 0,
+                        "{label}: warm run must incur 0 block decodes"
+                    );
+                    println!(
+                        "BM-12 ReaderRoute [{label:24}] (cold={path_cold:?} warm={path_warm:?}): cold={med_cold:7.1} us  warm={med_warm:6.1} us  (size={sz_cold} B, timed_cold_decodes={timed_cold_decodes})"
+                    );
+                    results.push(BenchResult {
+                        id: format!("BM-12-{label}-cold"),
+                        name: format!("ReaderRoute {label} (cold)"),
+                        median_us: med_cold,
+                        p99_us: p99_cold,
+                        throughput_note: format!("{:.0} tiles/s/core", 1e6 / med_cold),
+                        extra: serde_json::json!({
+                            "bytes": sz_cold,
+                            "path": format!("{path_cold:?}"),
+                            "timed_cold_decodes": timed_cold_decodes,
+                        }),
+                    });
+                    results.push(BenchResult {
+                        id: format!("BM-12-{label}-warm"),
+                        name: format!("ReaderRoute {label} (warm)"),
+                        median_us: med_warm,
+                        p99_us: p99_warm,
+                        throughput_note: format!("{:.0} tiles/s/core", 1e6 / med_warm),
+                        extra: serde_json::json!({
+                            "bytes": sz_warm,
+                            "path": format!("{path_warm:?}"),
+                            "timed_warm_decodes": timed_warm_decodes,
+                        }),
+                    });
+                }
             }
         }
     }

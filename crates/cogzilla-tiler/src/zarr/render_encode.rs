@@ -481,18 +481,6 @@ fn eval_zarr_plane_with_halo<'a>(
         super::ops::eval_single_band_expr(base_plane.to_mut(), prog);
     }
 
-    let rgba_plane = |rgba| ZarrEvaluatedPlane::Rgba(apply_rgba_formula(rgba, spec));
-    let map_finite = |op: &dyn Fn(f32) -> f32| {
-        let values = base_plane
-            .iter()
-            .map(|&v| if v.is_finite() { op(v) } else { f32::NAN })
-            .collect();
-        ZarrEvaluatedPlane::Scalar {
-            plane: Cow::Owned(values),
-            default_rescale: (0.0, 255.0),
-            default_cmap: None,
-        }
-    };
     match spec.alg {
         Some(ZarrAlg::Speckle(_)) => ZarrEvaluatedPlane::Scalar {
             plane: base_plane,
@@ -540,17 +528,21 @@ fn eval_zarr_plane_with_halo<'a>(
                 },
                 sr_style,
             );
-            rgba_plane(rgba)
+            ZarrEvaluatedPlane::Rgba(apply_rgba_formula(rgba, spec))
         }
         Some(ZarrAlg::TerrainRgb(alg)) => {
-            let mut rgba = vec![0u8; base_plane.len() * 4];
-            crate::encode::paint_terrain_plane_rgba(
-                &mut rgba,
-                &base_plane,
-                None,
-                alg,
-                spec.color_formula.as_ref(),
-            );
+            let rgba = crate::output::post::PostCompositePicture {
+                planes: &[&base_plane],
+                alpha: None,
+                npix: base_plane.len(),
+                paint: crate::output::post::PostPaint::Terrain {
+                    algorithm: alg,
+                    color_formula: spec.color_formula.as_ref(),
+                    defer_nodata_fill: false,
+                },
+                finish: crate::output::post::PostFinish::Complete,
+            }
+            .paint_rgba();
             ZarrEvaluatedPlane::Rgba(rgba)
         }
         Some(ZarrAlg::DemStencil {
@@ -582,31 +574,34 @@ fn eval_zarr_plane_with_halo<'a>(
                 default_cmap,
             }
         }
-        Some(ZarrAlg::Ceil) => map_finite(&|v| crate::algorithm_math::wrap_u8_f32(v.ceil())),
-        Some(ZarrAlg::Floor) => map_finite(&|v| crate::algorithm_math::wrap_u8_f32(v.floor())),
         Some(ZarrAlg::Cast { target }) => {
-            let out: Vec<f32> = base_plane
-                .iter()
-                .map(|&v| {
-                    if v.is_finite() {
-                        crate::array_type::astype_exact_f64(target, f64::from(v)) as f32
-                    } else {
-                        f32::NAN
-                    }
-                })
-                .collect();
             let cast_rescale = target
                 .storable_range()
                 .map(|(lo, hi)| (lo as f32, hi as f32))
                 .unwrap_or(default_rescale);
             ZarrEvaluatedPlane::Scalar {
-                plane: Cow::Owned(out),
+                plane: Cow::Owned(crate::plan::eval::eval_point_op_f32(
+                    &base_plane,
+                    crate::plan::eval::PointOp::Cast(target),
+                )),
                 default_rescale: cast_rescale,
                 default_cmap: None,
             }
         }
-        Some(ZarrAlg::Bitonal { threshold }) => {
-            map_finite(&|v| crate::algorithm_math::bitonal_f32(v, threshold))
+        Some(ZarrAlg::Ceil | ZarrAlg::Floor | ZarrAlg::Bitonal { .. }) => {
+            let op = match spec.alg {
+                Some(ZarrAlg::Ceil) => crate::plan::eval::PointOp::WrapCeil,
+                Some(ZarrAlg::Floor) => crate::plan::eval::PointOp::WrapFloor,
+                Some(ZarrAlg::Bitonal { threshold }) => {
+                    crate::plan::eval::PointOp::Bitonal32(threshold)
+                }
+                _ => unreachable!(),
+            };
+            ZarrEvaluatedPlane::Scalar {
+                plane: Cow::Owned(crate::plan::eval::eval_point_op_f32(&base_plane, op)),
+                default_rescale: (0.0, 255.0),
+                default_cmap: None,
+            }
         }
         Some(ZarrAlg::Identity { .. }) | Some(ZarrAlg::Vector(_)) | None => {
             ZarrEvaluatedPlane::Scalar {
@@ -744,6 +739,30 @@ fn encode_zarr_scientific_jxl(
     })
 }
 
+/// Encode an unstyled Zarr scalar `f32` plane as `.npy`, honoring `ZarrAlg::output_dtype`
+/// (shared by both CPU and GPU DEM paths so hillshade emits `uint8` consistently; #3365).
+#[inline(never)]
+pub(crate) fn encode_zarr_scalar_npy_for_spec(
+    plane: &[f32],
+    out_w: u32,
+    out_h: u32,
+    spec: &ZarrRenderSpec,
+    return_mask: bool,
+) -> Bytes {
+    match spec.alg.as_ref().and_then(ZarrAlg::output_dtype) {
+        Some(dtype) => encode_npy_typed(
+            plane,
+            1,
+            out_h as usize,
+            out_w as usize,
+            dtype,
+            None,
+            return_mask,
+        ),
+        None => encode_zarr_npy(plane, out_w, out_h, return_mask),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn encode_zarr_plane_with_halo_typed(
     plane: &[f32],
@@ -788,19 +807,9 @@ pub fn encode_zarr_plane_with_halo_typed(
     let styled_tif = fmt == OutputFormat::RawF32 && is_styled;
     let styled_npy = fmt == OutputFormat::Npy && is_styled;
     Ok(match fmt {
-        OutputFormat::Npy if !styled_npy => match spec.alg.as_ref().and_then(ZarrAlg::output_dtype)
-        {
-            Some(dtype) => encode_npy_typed(
-                final_plane,
-                1,
-                out_h as usize,
-                out_w as usize,
-                dtype,
-                None,
-                opts.return_mask,
-            ),
-            None => encode_zarr_npy(final_plane, out_w, out_h, opts.return_mask),
-        },
+        OutputFormat::Npy if !styled_npy => {
+            encode_zarr_scalar_npy_for_spec(final_plane, out_w, out_h, spec, opts.return_mask)
+        }
         OutputFormat::RawF32 if !styled_tif => {
             let raw = f32_plane_to_le_bytes(final_plane);
             let kind = resolve_zarr_tif_dtype(src_dtype, opts, Some(spec), is_temporal);
@@ -813,14 +822,20 @@ pub fn encode_zarr_plane_with_halo_typed(
                 opts.colormap
             };
             let grey_npy = spec.custom_cmap.is_none() && cmap == ColormapName::Grayscale;
-            let rgba = cogzilla_kernel::ScalarColorizer::new(
-                opts.rescale.unwrap_or(default_rescale),
-                cmap,
-                spec.custom_cmap.as_ref(),
-                spec.color_formula.as_ref(),
-            )
-            .with_palette_alpha(opts.return_mask)
-            .colorize(final_plane);
+            let rgba = crate::output::post::PostCompositePicture {
+                planes: &[final_plane],
+                alpha: None,
+                npix: final_plane.len(),
+                paint: crate::output::post::PostPaint::Scalar {
+                    rescale: opts.rescale.unwrap_or(default_rescale),
+                    colormap: cmap,
+                    custom_lut: spec.custom_cmap.as_ref(),
+                    color_formula: spec.color_formula.as_ref(),
+                    return_mask: opts.return_mask,
+                },
+                finish: crate::output::post::PostFinish::Complete,
+            }
+            .paint_rgba();
             if fmt == OutputFormat::Npy && grey_npy {
                 return Ok(crate::encode::rgba_to_npy_u8_with_policy(
                     &rgba,

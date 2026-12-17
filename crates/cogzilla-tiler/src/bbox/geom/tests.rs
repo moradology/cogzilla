@@ -754,17 +754,38 @@ fn antimeridian_hole_ignores_small_gaps_and_contiguous_reads() {
     let bounds = |u: f32| (u as u32, u as u32);
     // Two edge runs on a 100-column raster (tile width 1): gap of 98 > 50.
     assert_eq!(
-        super::antimeridian_hole(&[0.0, 1.0, 98.0, 99.0], (0, 99), 100, 1, bounds),
+        super::antimeridian_hole_iter(
+            [0.0f32, 1.0, 98.0, 99.0].into_iter(),
+            f32::is_finite,
+            (0, 99),
+            100,
+            1,
+            bounds
+        ),
         Some((2, 97))
     );
     // Contiguous read: no hole.
     assert_eq!(
-        super::antimeridian_hole(&[10.0, 11.0, 12.0], (10, 12), 100, 1, bounds),
+        super::antimeridian_hole_iter(
+            [10.0f32, 11.0, 12.0].into_iter(),
+            f32::is_finite,
+            (10, 12),
+            100,
+            1,
+            bounds
+        ),
         None
     );
     // Gap not exceeding half the columns: no hole.
     assert_eq!(
-        super::antimeridian_hole(&[0.0, 40.0], (0, 40), 100, 1, bounds),
+        super::antimeridian_hole_iter(
+            [0.0f32, 40.0].into_iter(),
+            f32::is_finite,
+            (0, 40),
+            100,
+            1,
+            bounds
+        ),
         None
     );
 }
@@ -796,4 +817,97 @@ fn direct_grid_coord_f64_preserves_full_f64_precision() {
     let expected = 0.5_f64 * (10.0_f64 / 3.0_f64) - 0.5_f64;
     assert_eq!(c, expected);
     assert_ne!(c, (c as f32) as f64);
+}
+
+#[test]
+fn antimeridian_gap_matches_bitmap_oracle_and_prunes_169x3_exact_window_3367() {
+    // Reference bitmap oracle for N = 2..=10 across subwindows and covered-bit masks.
+    for n in 2..=10u32 {
+        for tx0 in 0..n {
+            for tx1 in tx0..n {
+                let width = tx1 - tx0 + 1;
+                for mask in 1u32..(1u32 << width) {
+                    let mut gap = super::AntimeridianGap::new(tx0, tx1);
+                    let mut covered = vec![false; width as usize];
+                    for bit in 0..width {
+                        if (mask & (1 << bit)) != 0 {
+                            covered[bit as usize] = true;
+                            gap.cover(tx0 + bit, tx0 + bit);
+                        }
+                    }
+                    let (mut best, mut start) = (None::<(u32, u32)>, None::<u32>);
+                    for (i, &c) in covered.iter().chain(std::iter::once(&true)).enumerate() {
+                        let t = tx0 + i as u32;
+                        match (c, start) {
+                            (false, None) => start = Some(t),
+                            (true, Some(a)) => {
+                                if best.is_none_or(|(x, y)| t - a > y - x + 1) {
+                                    best = Some((a, t - 1));
+                                }
+                                start = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let expected = best.filter(|&(a, b)| b - a + 1 > n / 2);
+                    assert_eq!(
+                        gap.hole(n),
+                        expected,
+                        "mismatch for n={n}, window={tx0}..={tx1}, mask={mask:#b}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Synthetic 169x3 antimeridian wrap using production `ResampleMode::Nearest.fetch_bounds`
+    // with centers [0.0, 168.0] -> columns 0 and 168 covered -> 6 active blocks (12 for 2 planar).
+    let u_cols = [0.0_f64, 168.0_f64];
+    let hole =
+        super::antimeridian_hole_iter(u_cols.into_iter(), f64::is_finite, (0, 168), 169, 1, |u| {
+            ResampleMode::Nearest.fetch_bounds(u, u, 1.0, false, 0, 169)
+        });
+    assert_eq!(hole, Some((1, 167)));
+    let w = crate::bbox::resolved_grid::TileWindow::new(0, 0, 168, 2);
+    assert_eq!(w.grid_len(), 507);
+    assert_eq!(w.fetched_len(hole), 6);
+    assert_eq!(w.check_budget(1, hole, "").unwrap(), 6);
+    assert_eq!(w.check_budget(2, hole, "").unwrap(), 12);
+
+    // Physical-slot admission rejects a 100,000 x 256 sparse hole rectangle even though only 512
+    // active blocks would be fetched.
+    let sparse_bomb = crate::bbox::resolved_grid::TileWindow::new(0, 0, 99_999, 255);
+    assert_eq!(sparse_bomb.fetched_len(Some((1, 99_998))), 512);
+    assert!(sparse_bomb.check_budget(1, Some((1, 99_998)), "").is_err());
+}
+
+#[test]
+fn exact_coords_axes_row_matches_dense_bit_for_bit_3367() {
+    let u = vec![0.25_f64, 1.5, 2.75, 10.125];
+    let v = vec![3.5_f64, 4.25, 5.75];
+    let axes = super::ExactCoords::Axes {
+        u: u.clone(),
+        v: v.clone(),
+    };
+    let mut dense_u = Vec::with_capacity(u.len() * v.len());
+    let mut dense_v = Vec::with_capacity(u.len() * v.len());
+    for &vv in &v {
+        dense_u.extend_from_slice(&u);
+        dense_v.extend(std::iter::repeat_n(vv, u.len()));
+    }
+    let dense = super::ExactCoords::Dense {
+        u: dense_u,
+        v: dense_v,
+    };
+    for py in 0..v.len() {
+        let ra = axes.row(py, u.len());
+        let rd = dense.row(py, u.len());
+        for px in 0..u.len() {
+            assert_eq!(ra.u[px].to_bits(), rd.u[px].to_bits());
+            assert_eq!(
+                ra.v[px * ra.v_step].to_bits(),
+                rd.v[px * rd.v_step].to_bits()
+            );
+        }
+    }
 }

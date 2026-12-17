@@ -150,11 +150,11 @@ pub(super) fn encode_f32_slab<S: CogBlockStore>(
             ..
         } => {
             let p = ev.terrain_plane(*band_1based);
-            let mut slab = AlignedF32Slab::new_uninit(3 * npix);
-            let (r_dst, rest) = slab.as_mut_slice().split_at_mut(npix);
-            let (g_dst, b_dst) = rest.split_at_mut(npix);
-            crate::encode::eval_terrain_planes_f32(p, *algorithm, None, r_dst, g_dst, b_dst);
-            Ok((slab, 3))
+            Ok(crate::plan::eval::eval_post_op_to_slab(
+                crate::plan::eval::PostOp::Terrain(*algorithm),
+                &[p],
+                npix,
+            ))
         }
         RenderStyle::Rgb {
             bands_1based,
@@ -179,26 +179,14 @@ pub(super) fn encode_f32_slab<S: CogBlockStore>(
                 .iter()
                 .map(|&b| ev.get_plane(b))
                 .collect();
-            let mut slab = AlignedF32Slab::new_uninit(npix);
-            let dst = slab.as_mut_slice();
-            let mut vals = [0.0f32; 4];
-            for (i, out_v) in dst.iter_mut().enumerate() {
-                let mut nan = false;
-                for j in 0..nb {
-                    let v = planes[j][i];
-                    if v.is_nan() {
-                        nan = true;
-                        break;
-                    }
-                    vals[j] = v;
-                }
-                *out_v = if nan {
-                    f32::NAN
-                } else {
-                    expr.eval_slice(&vals[..nb])
-                };
-            }
-            Ok((slab, 1))
+            Ok(crate::plan::eval::eval_post_op_to_slab(
+                crate::plan::eval::PostOp::Spectral {
+                    expr,
+                    require_finite: false,
+                },
+                &planes,
+                npix,
+            ))
         }
         RenderStyle::LuptonRgb {
             bands_1based,
@@ -224,21 +212,21 @@ pub(super) fn encode_f32_slab<S: CogBlockStore>(
                 ctx.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
                 return Ok((crate::cog_reader::raw_f32_bytes_to_slab(&raw, 3, npix)?, 3));
             }
-            let mut slab = AlignedF32Slab::new_uninit(3 * npix);
-            let (r_dst, rest) = slab.as_mut_slice().split_at_mut(npix);
-            let (g_dst, b_dst) = rest.split_at_mut(npix);
-            crate::encode::eval_lupton_planes_f32([p0, p1, p2], params, None, r_dst, g_dst, b_dst);
-            Ok((slab, 3))
+            Ok(crate::plan::eval::eval_post_op_to_slab(
+                crate::plan::eval::PostOp::Lupton(params),
+                &[p0, p1, p2],
+                npix,
+            ))
         }
         RenderStyle::SarRgb { bands_1based, .. } => {
             let (p0, p1) = (ev.get_plane(bands_1based[0]), ev.get_plane(bands_1based[1]));
-            let mut slab = AlignedF32Slab::new_uninit(3 * npix);
-            write_rgb_f32_iter(slab.as_mut_slice(), npix, |i| {
-                let vv = cogzilla_kernel::fast_db_from_power(p0[i]);
-                let vh = cogzilla_kernel::fast_db_from_power(p1[i]);
-                [vv, vh, vv - vh]
-            });
-            Ok((slab, 3))
+            Ok(crate::plan::eval::eval_post_op_to_slab(
+                crate::plan::eval::PostOp::SarFromPower {
+                    require_finite: false,
+                },
+                &[p0, p1],
+                npix,
+            ))
         }
         RenderStyle::ExprVm { prog, .. } => {
             let mut slab = AlignedF32Slab::new_uninit(npix);
@@ -349,6 +337,19 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
 
     let mut rgba = vec![0u8; npix * 4];
     let mut formula_applied = false;
+    let paint_picture = |rgba: &mut [u8],
+                         planes: &[&[f32]],
+                         paint: crate::output::post::PostPaint<'_>,
+                         finish: crate::output::post::PostFinish<'_>| {
+        crate::output::post::PostCompositePicture {
+            planes,
+            alpha: None,
+            npix,
+            paint,
+            finish,
+        }
+        .paint_into(rgba);
+    };
     match bands {
         RenderStyle::SingleBand {
             band_1based,
@@ -361,7 +362,18 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
             colormap,
             ..
         } => {
-            colorizer_for(*rescale, *colormap).colorize_into(&mut rgba, ev.get_plane(*band_1based));
+            paint_picture(
+                &mut rgba,
+                &[ev.get_plane(*band_1based)],
+                crate::output::post::PostPaint::Scalar {
+                    rescale: *rescale,
+                    colormap: *colormap,
+                    custom_lut,
+                    color_formula,
+                    return_mask,
+                },
+                crate::output::post::PostFinish::Complete,
+            );
             formula_applied = true;
         }
         RenderStyle::ComplexCoherence {
@@ -372,7 +384,18 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                 .and_then(|s| s.first())
                 .map(|p| &p[..npix])
                 .unwrap_or(&[]);
-            colorizer_for(*rescale, *colormap).colorize_into(&mut rgba, p);
+            paint_picture(
+                &mut rgba,
+                &[p],
+                crate::output::post::PostPaint::Scalar {
+                    rescale: *rescale,
+                    colormap: *colormap,
+                    custom_lut,
+                    color_formula,
+                    return_mask,
+                },
+                crate::output::post::PostFinish::Complete,
+            );
             formula_applied = true;
         }
         RenderStyle::Dem {
@@ -387,7 +410,18 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                     DemOutput::Scalar(derived) => derived.as_slice(),
                     _ => ev.get_plane(*band_1based),
                 };
-                colorizer_for(*rescale, *colormap).colorize_into(&mut rgba, p);
+                paint_picture(
+                    &mut rgba,
+                    &[p],
+                    crate::output::post::PostPaint::Scalar {
+                        rescale: *rescale,
+                        colormap: *colormap,
+                        custom_lut,
+                        color_formula,
+                        return_mask,
+                    },
+                    crate::output::post::PostFinish::Complete,
+                );
                 formula_applied = true;
             }
         },
@@ -402,26 +436,39 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                 ev.get_plane(bands_1based[1]),
                 ev.get_plane(bands_1based[2]),
             ];
-            paint_rgb_planes(
+            paint_picture(
                 &mut rgba,
-                planes,
-                *rescale_min,
-                *rescale_max,
-                npix,
-                *require_all_valid,
+                &planes,
+                crate::output::post::PostPaint::Rgb {
+                    lo: *rescale_min,
+                    hi: *rescale_max,
+                    validity: if *require_all_valid {
+                        crate::encode::RgbValidity::AllFinite
+                    } else {
+                        crate::encode::RgbValidity::AnyNonNan
+                    },
+                },
+                crate::output::post::PostFinish::Rgba {
+                    formula: color_formula,
+                    terrain_fill: None,
+                },
             );
+            formula_applied = true;
         }
         RenderStyle::Terrain {
             band_1based,
             algorithm,
             ..
         } => {
-            crate::encode::paint_terrain_plane_rgba(
+            paint_picture(
                 &mut rgba,
-                ev.terrain_plane(*band_1based),
-                None,
-                *algorithm,
-                color_formula,
+                &[ev.terrain_plane(*band_1based)],
+                crate::output::post::PostPaint::Terrain {
+                    algorithm: *algorithm,
+                    color_formula,
+                    defer_nodata_fill: false,
+                },
+                crate::output::post::PostFinish::Complete,
             );
             formula_applied = true;
         }
@@ -436,23 +483,19 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                 .iter()
                 .map(|&b| ev.get_plane(b))
                 .collect();
-            let colorizer = colorizer_for(*rescale, *colormap);
-            let mut vals = [0.0f32; 4];
-            for i in 0..npix {
-                let mut nan = false;
-                for j in 0..nb {
-                    let v = planes[j][i];
-                    if v.is_nan() {
-                        nan = true;
-                        break;
-                    }
-                    vals[j] = v;
-                }
-                if !nan {
-                    let out_v = expr.eval_slice(&vals[..nb]);
-                    rgba[i * 4..i * 4 + 4].copy_from_slice(&colorizer.rgba(out_v));
-                }
-            }
+            paint_picture(
+                &mut rgba,
+                &planes,
+                crate::output::post::PostPaint::SpectralInline {
+                    expr,
+                    rescale: *rescale,
+                    colormap: *colormap,
+                    custom_lut,
+                    color_formula,
+                    return_mask,
+                },
+                crate::output::post::PostFinish::Complete,
+            );
             formula_applied = true;
         }
         RenderStyle::LuptonRgb {
@@ -480,7 +523,16 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                 ctx.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
                 return Ok(bytes);
             }
-            crate::encode::paint_lupton_planes_rgba(&mut rgba, [p0, p1, p2], params, None);
+            paint_picture(
+                &mut rgba,
+                &[p0, p1, p2],
+                crate::output::post::PostPaint::Lupton(params),
+                crate::output::post::PostFinish::Rgba {
+                    formula: color_formula,
+                    terrain_fill: None,
+                },
+            );
+            formula_applied = true;
         }
         RenderStyle::SarRgb {
             bands_1based,
@@ -488,14 +540,19 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
             rescale_max,
         } => {
             let (p0, p1) = (ev.get_plane(bands_1based[0]), ev.get_plane(bands_1based[1]));
-            crate::encode::paint_sar_power_planes_rgba(
+            paint_picture(
                 &mut rgba,
-                p0,
-                p1,
-                *rescale_min,
-                *rescale_max,
-                None,
+                &[p0, p1],
+                crate::output::post::PostPaint::SarPower {
+                    lo: *rescale_min,
+                    hi: *rescale_max,
+                },
+                crate::output::post::PostFinish::Rgba {
+                    formula: color_formula,
+                    terrain_fill: None,
+                },
             );
+            formula_applied = true;
         }
         RenderStyle::ExprVm {
             prog,

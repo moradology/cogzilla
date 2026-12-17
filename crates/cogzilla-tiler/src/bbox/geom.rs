@@ -199,12 +199,59 @@ pub(crate) fn direct_grid_coord_f64(
     }
 }
 
+/// Compact full-precision `f64` coordinate storage for `exact_f64.rs` (#3367):
+/// - `Axes`: `O(W + H)` storage (64 KiB at 4096² vs 256 MiB dense) for direct grids and unmasked
+///   same-CRS axis-aligned nearest reads.
+/// - `Dense`: `O(W * H)` fallback for polygon masks, RPC/DEM, GCP, oblique, and general warps.
+pub(crate) enum ExactCoords {
+    Axes { u: Vec<f64>, v: Vec<f64> },
+    Dense { u: Vec<f64>, v: Vec<f64> },
+}
+
+/// Borrowed row view into [`ExactCoords`], indexed as `(row.u[px], row.v[px * row.v_step])`.
+#[derive(Clone, Copy)]
+pub(crate) struct ExactRow<'a> {
+    pub(crate) u: &'a [f64],
+    pub(crate) v: &'a [f64],
+    /// `0` for `Axes` (constant `v[0]` across the row), `1` for `Dense`.
+    pub(crate) v_step: usize,
+}
+
+impl ExactCoords {
+    #[inline]
+    pub(crate) fn row(&self, py: usize, w: usize) -> ExactRow<'_> {
+        match self {
+            Self::Axes { u, v } => ExactRow {
+                u: &u[..w],
+                v: &v[py..=py],
+                v_step: 0,
+            },
+            Self::Dense { u, v } => {
+                let r = py * w..(py + 1) * w;
+                ExactRow {
+                    u: &u[r.clone()],
+                    v: &v[r],
+                    v_step: 1,
+                }
+            }
+        }
+    }
+
+    /// Borrow the separable `u` axis when this grid is [`Self::Axes`].
+    #[inline]
+    pub(crate) fn u_axis(&self) -> Option<&[f64]> {
+        match self {
+            Self::Axes { u, .. } => Some(u.as_slice()),
+            Self::Dense { .. } => None,
+        }
+    }
+}
+
 /// Full-precision `f64` projected `(u, v)` coordinate grid and overlap bounds for `exact_f64.rs`,
 /// sharing `direct_grid`, `PolygonMask`, `prefetch_rpc_dem_for_bbox`, separable axis-aligned
-/// nearest tie-biasing, and `DstToIfdUvContext` projection with `bbox/geom.rs` (#3318).
+/// nearest tie-biasing, and `DstToIfdUvContext` projection with `bbox/geom.rs` (#3318, #3367).
 pub(crate) struct BboxUvF64Grid {
-    pub(crate) us: Vec<f64>,
-    pub(crate) vs: Vec<f64>,
+    pub(crate) coords: ExactCoords,
     pub(crate) min_u: f64,
     pub(crate) max_u: f64,
     pub(crate) min_v: f64,
@@ -229,6 +276,19 @@ pub(crate) struct ProjectBboxUvF64Params<'a> {
     pub(crate) rpc_ctx: Option<&'a ResolvedCogRpc>,
     pub(crate) ortho: &'a OrthoOptions,
     pub(crate) target_res: Option<(f64, f64)>,
+}
+
+/// Subtracting a large affine origin can put an exact interior pixel edge a few ULPs below the
+/// nearest-neighbor tie (e.g. `15.025°`); nudge interior ties within `2 * EPSILON * |offset|`.
+#[inline]
+fn nearest_edge_bias(value: f64, offset: f64, size: u32) -> f64 {
+    let i = (value + 0.5).round();
+    if i > 0. && i < f64::from(size) && (value + 0.5 - i).abs() <= 2. * f64::EPSILON * offset.abs()
+    {
+        i - 0.5
+    } else {
+        value
+    }
 }
 
 /// Project an output `(w, h)` bbox grid into full-precision `f64` IFD `(u, v)` coordinates
@@ -263,64 +323,169 @@ pub(crate) async fn project_bbox_uv_f64<S: CogBlockStore>(
     let ifd = &cog.index.ifds[ifd_idx];
     let is_footprint_mode = resample.is_footprint();
 
+    if direct_grid {
+        // Reuse the same centers for block planning and sampling in O(W + H) storage.
+        let u: Vec<f64> = (0..w)
+            .map(|px| direct_grid_coord_f64(px, ifd.width, w, resample))
+            .collect();
+        let v: Vec<f64> = (0..h)
+            .map(|py| direct_grid_coord_f64(py, ifd.height, h, resample))
+            .collect();
+        let min_u = u[0];
+        let max_u = u[w - 1];
+        let min_v = v[0];
+        let max_v = v[h - 1];
+        return Ok(BboxUvF64Grid {
+            coords: ExactCoords::Axes { u, v },
+            min_u,
+            max_u,
+            min_v,
+            max_v,
+        });
+    }
+
+    #[cfg(feature = "zonal")]
+    if let Some(pm) = poly_mask {
+        pm.check_work_budget(w * h)?;
+    }
+    #[cfg(not(feature = "zonal"))]
+    let touched_mask: Option<Vec<bool>> = None;
+    #[cfg(feature = "zonal")]
+    let touched_mask: Option<Vec<bool>> =
+        poly_mask.map(|pm| pm.rasterize_all_touched_in_crs(w, h, bbox, dst_crs));
+    let full = cog.index.full_res();
+    let rpc_scale_x = (full.width as f64) / (ifd.width.max(1) as f64);
+    let rpc_scale_y = (full.height as f64) / (ifd.height.max(1) as f64);
+    let dem = prefetch_rpc_dem_for_bbox(
+        engine,
+        dst_crs,
+        bbox,
+        rpc_ctx,
+        ortho,
+        target_res.unwrap_or((1e-5, 1e-5)),
+    )
+    .await?;
+    let lon_domain = crs.lon_domain(&ifd.pixel_to_crs, ifd.width);
+
+    // Same-CRS axis-aligned nearest reads need only the affine; geographic grids still wrap
+    // longitude. Compute both axes once; retain as O(W + H) `Axes` when unmasked, or expand into
+    // `Dense` when a polygon mask is active.
+    let separable_nearest = resample == ResampleMode::Nearest
+        && rpc_ctx.is_none()
+        && ifd.gcp_poly.is_none()
+        && *crs == *dst_crs
+        && ifd.crs_to_pixel.is_axis_aligned();
+    if separable_nearest {
+        let affine = &ifd.crs_to_pixel;
+        let u_axis: Vec<f64> = (0..w)
+            .map(|px| {
+                let x = bbox[0] + (px as f64 + 0.5) * dlx;
+                let sx = if crs.is_geographic() {
+                    dst_to_src_crs(dst_crs, crs, lon_domain, x, 0.).0
+                } else {
+                    x
+                };
+                nearest_edge_bias(affine.a * sx + affine.c - 0.5, affine.c, ifd.width)
+            })
+            .collect();
+        let v_axis: Vec<f64> = (0..h)
+            .map(|py| {
+                let y = bbox[3] - (py as f64 + 0.5) * dly;
+                nearest_edge_bias(affine.e * y + affine.f - 0.5, affine.f, ifd.height)
+            })
+            .collect();
+        if touched_mask.is_none() {
+            let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &uu in &u_axis {
+                if uu.is_finite() && uu >= -1.0 && uu <= ifd.width as f64 {
+                    min_u = min_u.min(uu);
+                    max_u = max_u.max(uu);
+                }
+            }
+            let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &vv in &v_axis {
+                if vv.is_finite() && vv >= -1.0 && vv <= ifd.height as f64 {
+                    min_v = min_v.min(vv);
+                    max_v = max_v.max(vv);
+                }
+            }
+            if !min_u.is_finite() || !min_v.is_finite() {
+                (min_u, max_u, min_v, max_v) = (
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                );
+            }
+            return Ok(BboxUvF64Grid {
+                coords: ExactCoords::Axes {
+                    u: u_axis,
+                    v: v_axis,
+                },
+                min_u,
+                max_u,
+                min_v,
+                max_v,
+            });
+        }
+        #[cfg(feature = "zonal")]
+        if let Some(mask) = touched_mask.as_deref() {
+            let mut us = vec![f64::NAN; w * h];
+            let mut vs = vec![f64::NAN; w * h];
+            let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (py, &v) in v_axis.iter().enumerate() {
+                for (px, &u) in u_axis.iter().enumerate() {
+                    let idx = py * w + px;
+                    if mask[idx] && u.is_finite() && v.is_finite() {
+                        us[idx] = u;
+                        vs[idx] = v;
+                        if u >= -1.0 && v >= -1.0 && u <= ifd.width as f64 && v <= ifd.height as f64
+                        {
+                            min_u = min_u.min(u);
+                            max_u = max_u.max(u);
+                            min_v = min_v.min(v);
+                            max_v = max_v.max(v);
+                        }
+                    }
+                }
+            }
+            return Ok(BboxUvF64Grid {
+                coords: ExactCoords::Dense { u: us, v: vs },
+                min_u,
+                max_u,
+                min_v,
+                max_v,
+            });
+        }
+    }
+
     let mut us = vec![f64::NAN; w * h];
     let mut vs = vec![f64::NAN; w * h];
     let mut min_u = f64::INFINITY;
     let mut max_u = f64::NEG_INFINITY;
     let mut min_v = f64::INFINITY;
     let mut max_v = f64::NEG_INFINITY;
-
-    if direct_grid {
-        // Reuse the same centers for block planning and sampling.
-        for (px, u) in us[..w].iter_mut().enumerate() {
-            *u = direct_grid_coord_f64(px, ifd.width, w, resample);
-        }
-        min_u = us[0];
-        max_u = us[w - 1];
-        for py in 0..h {
-            if py != 0 {
-                us.copy_within(..w, py * w);
+    let uv_ctx = crate::geo::DstToIfdUvContext {
+        dst_crs,
+        src_crs: crs,
+        lon_domain,
+        crs_to_pixel: &ifd.crs_to_pixel,
+        gcp_poly: ifd.gcp_poly.as_deref(),
+        rpc_ctx,
+        dem: dem.as_ref(),
+        rpc_scale_x,
+        rpc_scale_y,
+    };
+    for py in 0..h {
+        let y = bbox[3] - (py as f64 + 0.5) * dly;
+        for px in 0..w {
+            let idx = py * w + px;
+            if touched_mask.as_ref().is_some_and(|mask| !mask[idx]) {
+                continue;
             }
-            let v = direct_grid_coord_f64(py, ifd.height, h, resample);
-            vs[py * w..(py + 1) * w].fill(v);
-        }
-        min_v = vs[0];
-        max_v = vs[w * h - 1];
-    } else {
-        #[cfg(feature = "zonal")]
-        if let Some(pm) = poly_mask {
-            pm.check_work_budget(w * h)?;
-        }
-        #[cfg(not(feature = "zonal"))]
-        let touched_mask: Option<Vec<bool>> = None;
-        #[cfg(feature = "zonal")]
-        let touched_mask: Option<Vec<bool>> =
-            poly_mask.map(|pm| pm.rasterize_all_touched_in_crs(w, h, bbox, dst_crs));
-        let full = cog.index.full_res();
-        let rpc_scale_x = (full.width as f64) / (ifd.width.max(1) as f64);
-        let rpc_scale_y = (full.height as f64) / (ifd.height.max(1) as f64);
-        let dem = prefetch_rpc_dem_for_bbox(
-            engine,
-            dst_crs,
-            bbox,
-            rpc_ctx,
-            ortho,
-            target_res.unwrap_or((1e-5, 1e-5)),
-        )
-        .await?;
-        let lon_domain = crs.lon_domain(&ifd.pixel_to_crs, ifd.width);
-        let uv_ctx = crate::geo::DstToIfdUvContext {
-            dst_crs,
-            src_crs: crs,
-            lon_domain,
-            crs_to_pixel: &ifd.crs_to_pixel,
-            gcp_poly: ifd.gcp_poly.as_deref(),
-            rpc_ctx,
-            dem: dem.as_ref(),
-            rpc_scale_x,
-            rpc_scale_y,
-        };
-        let mut record = |idx: usize, u: f64, v: f64| {
+            let x = bbox[0] + (px as f64 + 0.5) * dlx;
+            let (u, v) = project_dst_to_ifd_uv(&uv_ctx, x, y);
             if u.is_finite() && v.is_finite() {
                 us[idx] = u;
                 vs[idx] = v;
@@ -338,67 +503,11 @@ pub(crate) async fn project_bbox_uv_f64<S: CogBlockStore>(
                     max_v = max_v.max(v);
                 }
             }
-        };
-        // Same-CRS projected reads need only the affine; geographic grids still wrap longitude.
-        if resample == ResampleMode::Nearest
-            && rpc_ctx.is_none()
-            && ifd.gcp_poly.is_none()
-            && *crs == *dst_crs
-            && ifd.crs_to_pixel.is_axis_aligned()
-        {
-            // Subtracting a large affine origin can put an exact interior pixel edge a few ulps
-            // below the nearest-neighbor tie (e.g. 15.025°).
-            let edge = |value: f64, offset: f64, size: u32| {
-                let i = (value + 0.5).round();
-                if i > 0.
-                    && i < f64::from(size)
-                    && (value + 0.5 - i).abs() <= 2. * f64::EPSILON * offset.abs()
-                {
-                    i - 0.5
-                } else {
-                    value
-                }
-            };
-            let affine = &ifd.crs_to_pixel;
-            let columns: Vec<_> = (0..w)
-                .map(|px| {
-                    let x = bbox[0] + (px as f64 + 0.5) * dlx;
-                    let sx = if crs.is_geographic() {
-                        dst_to_src_crs(dst_crs, crs, lon_domain, x, 0.).0
-                    } else {
-                        x
-                    };
-                    edge(affine.a * sx + affine.c - 0.5, affine.c, ifd.width)
-                })
-                .collect();
-            for py in 0..h {
-                let y = bbox[3] - (py as f64 + 0.5) * dly;
-                let v = edge(affine.e * y + affine.f - 0.5, affine.f, ifd.height);
-                for (px, &u) in columns.iter().enumerate() {
-                    let idx = py * w + px;
-                    if touched_mask.as_ref().is_none_or(|mask| mask[idx]) {
-                        record(idx, u, v);
-                    }
-                }
-            }
-        } else {
-            for py in 0..h {
-                let y = bbox[3] - (py as f64 + 0.5) * dly;
-                for px in 0..w {
-                    if touched_mask.as_ref().is_some_and(|mask| !mask[py * w + px]) {
-                        continue;
-                    }
-                    let x = bbox[0] + (px as f64 + 0.5) * dlx;
-                    let (u, v) = project_dst_to_ifd_uv(&uv_ctx, x, y);
-                    record(py * w + px, u, v);
-                }
-            }
         }
     }
 
     Ok(BboxUvF64Grid {
-        us,
-        vs,
+        coords: ExactCoords::Dense { u: us, v: vs },
         min_u,
         max_u,
         min_v,
@@ -499,48 +608,87 @@ impl HaloRingUv {
     }
 }
 
-/// Largest run of block columns in `tx0..=tx1` that no sampled `u` touches, when that run is
-/// wider than half the raster's block columns (an antimeridian wrap, not an ordinary gap).
-fn antimeridian_hole(
-    u_cols: &[f32],
+/// Constant-memory accumulator finding the unique uncovered interior block-column run in
+/// `tx0..=tx1` wider than `tiles_across / 2` (an antimeridian wrap), without allocating a
+/// raster-width bitmap (#3367).
+struct AntimeridianGap {
+    tx0: u32,
+    tx1: u32,
+    mid: u64,
+    lo: u64,
+    end: u64,
+    hit_mid: bool,
+}
+
+impl AntimeridianGap {
+    #[inline]
+    fn new(tx0: u32, tx1: u32) -> Self {
+        debug_assert!(
+            tx0 <= tx1,
+            "AntimeridianGap requires tx0 <= tx1 ({tx0}..={tx1})"
+        );
+        let l = u64::from(tx0);
+        let r = u64::from(tx1);
+        Self {
+            tx0,
+            tx1,
+            mid: l + r.saturating_sub(l) / 2,
+            lo: l,
+            end: r + 1,
+            hit_mid: false,
+        }
+    }
+
+    #[inline]
+    fn cover(&mut self, a: u32, b: u32) {
+        let a = u64::from(a.clamp(self.tx0, self.tx1));
+        let b = u64::from(b.clamp(self.tx0, self.tx1));
+        if b < self.mid {
+            self.lo = self.lo.max(b + 1);
+        } else if a > self.mid {
+            self.end = self.end.min(a);
+        } else {
+            self.hit_mid = true;
+        }
+    }
+
+    #[inline]
+    fn hole(self, tiles_across: u32) -> Option<(u32, u32)> {
+        if tiles_across < 2
+            || self.tx1 <= self.tx0
+            || self.hit_mid
+            || self.end <= self.lo
+            || self.end - self.lo <= u64::from(tiles_across / 2)
+        {
+            return None;
+        }
+        Some((self.lo as u32, (self.end - 1) as u32))
+    }
+}
+
+/// Shared constant-memory antimeridian hole detector over any finite coordinate iterator (#3367).
+pub(crate) fn antimeridian_hole_iter<T: Copy + PartialEq>(
+    us: impl Iterator<Item = T>,
+    is_finite: fn(T) -> bool,
     (tx0, tx1): (u32, u32),
     tiles_across: u32,
     tile_width: u32,
-    mut col_bounds: impl FnMut(f32) -> (u32, u32),
+    mut col_bounds: impl FnMut(T) -> (u32, u32),
 ) -> Option<(u32, u32)> {
     if tiles_across < 2 || tx1 <= tx0 {
         return None;
     }
-    let mut covered = vec![false; (tx1 - tx0 + 1) as usize];
-    let mut last = f32::NAN;
-    for &u in u_cols.iter().filter(|u| u.is_finite()) {
-        if u == last {
+    let mut gap = AntimeridianGap::new(tx0, tx1);
+    let mut last: Option<T> = None;
+    for u in us.filter(|&u| is_finite(u)) {
+        if last == Some(u) {
             continue;
         }
-        last = u;
+        last = Some(u);
         let (c0, c1) = col_bounds(u);
-        let lo = (c0 / tile_width).clamp(tx0, tx1);
-        let hi = (c1 / tile_width).clamp(tx0, tx1);
-        for t in lo..=hi {
-            covered[(t - tx0) as usize] = true;
-        }
+        gap.cover(c0 / tile_width, c1 / tile_width);
     }
-    let (mut best, mut run_start) = (None::<(u32, u32)>, None::<u32>);
-    for (i, &c) in covered.iter().chain(std::iter::once(&true)).enumerate() {
-        let t = tx0 + i as u32;
-        match (c, run_start) {
-            (false, None) => run_start = Some(t),
-            (true, Some(a)) => {
-                let len = t - a;
-                if best.is_none_or(|(x, y)| len > y - x + 1) {
-                    best = Some((a, t - 1));
-                }
-                run_start = None;
-            }
-            _ => {}
-        }
-    }
-    best.filter(|&(a, b)| b - a + 1 > tiles_across / 2)
+    gap.hole(tiles_across)
 }
 
 pub fn select_ifd_for_bbox<S: CogBlockStore>(
@@ -1399,25 +1547,14 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
     } else {
         match &coord_map {
             BboxCoordMap::Separable { u_cols, .. }
-            | BboxCoordMap::SeparableMasked { u_cols, .. } => {
-                let sampled_us: std::borrow::Cow<'_, [f32]> = if halo_us.is_empty() {
-                    u_cols.as_slice().into()
-                } else {
-                    u_cols
-                        .iter()
-                        .chain(&halo_us)
-                        .copied()
-                        .collect::<Vec<_>>()
-                        .into()
-                };
-                antimeridian_hole(
-                    &sampled_us,
-                    (tx0, tx1),
-                    ifd.tiles_across,
-                    ifd.tile_width,
-                    |u| bounds(u, u, footprint_sx, ifd.width),
-                )
-            }
+            | BboxCoordMap::SeparableMasked { u_cols, .. } => antimeridian_hole_iter(
+                u_cols.iter().chain(&halo_us).copied(),
+                f32::is_finite,
+                (tx0, tx1),
+                ifd.tiles_across,
+                ifd.tile_width,
+                |u| bounds(u, u, footprint_sx, ifd.width),
+            ),
             _ => None,
         }
     };

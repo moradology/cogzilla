@@ -78,7 +78,14 @@ impl TileWindow {
         active_w.saturating_mul(self.grid_h() as usize)
     }
 
-    /// Enforce `cogzilla_io::MAX_BLOCKS_PER_REQUEST` before allocating tile-index vectors.
+    /// Upper bound on physical tile-index / result vector slots (`grid_len * live_planes`) to
+    /// prevent sparse antimeridian-hole rectangles (e.g., `100_000 x 256` with 2 active columns)
+    /// from passing the active-block cap while allocating hundreds of megabytes of `None` slots.
+    pub(crate) const MAX_PHYSICAL_SLOTS: usize = 65_536;
+
+    /// Enforce both `cogzilla_io::MAX_BLOCKS_PER_REQUEST` (active blocks) and
+    /// [`Self::MAX_PHYSICAL_SLOTS`] (physical index/result vector slots across `live_planes`)
+    /// before allocating tile-index vectors.
     pub(crate) fn check_budget(
         &self,
         planes: usize,
@@ -90,6 +97,13 @@ impl TileWindow {
             return Err(TilerError::BadRequest(format!(
                 "bbox request spans {planned_blocks} source blocks{suffix}, exceeding limit ({})",
                 cogzilla_io::MAX_BLOCKS_PER_REQUEST
+            )));
+        }
+        let physical_slots = self.grid_len().saturating_mul(planes.max(1));
+        if physical_slots > Self::MAX_PHYSICAL_SLOTS {
+            return Err(TilerError::BadRequest(format!(
+                "bbox request requires {physical_slots} tile grid slots{suffix}, exceeding limit ({})",
+                Self::MAX_PHYSICAL_SLOTS
             )));
         }
         Ok(planned_blocks)

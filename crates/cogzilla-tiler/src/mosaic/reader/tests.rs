@@ -956,6 +956,23 @@ async fn mean_of_square_expression_evaluates_per_scene_through_mosaic_reader_rea
         "Mean(b1*b1) of [2, 4] must be 10.0, got {}",
         p[0]
     );
+
+    // Same invariant through `MosaicReader::render` (must not evaluate post-fold as (3^2 = 9)).
+    let mut plan = crate::plan::RenderPlan::new(
+        RenderStyle::ExprVm {
+            prog: crate::ExprProgram::compile("b1 * b1").unwrap(),
+            rescale: (0.0, 255.0),
+            colormap: cogzilla_kernel::ColormapName::Grayscale,
+        },
+        crate::plan::TilerOutputFormat::Raster(OutputFormat::RawF32),
+    );
+    plan.resample = cogzilla_kernel::ResampleMode::Nearest;
+    let out = mosaic.render(&geobox, &plan).await.unwrap();
+    let rendered = f32::from_le_bytes(out.bytes[..4].try_into().unwrap());
+    assert!(
+        (rendered - 10.0).abs() < 1e-5,
+        "Mean(b1*b1) via render must be 10.0 (not 9.0), got {rendered}"
+    );
 }
 
 #[tokio::test]
