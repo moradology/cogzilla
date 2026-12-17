@@ -904,7 +904,8 @@ fn try_render_bbox_unfilled_cells_and_prepare_bbox_job_variants() {
         )
         .is_none()
     );
-    assert!(
+    // `StyledTerrain` is now prepared exhaustively via `prepare_bbox_job` (#3403).
+    assert!(matches!(
         gpu.prepare_bbox_job(
             coords,
             &terrain_bands,
@@ -913,9 +914,17 @@ fn try_render_bbox_unfilled_cells_and_prepare_bbox_job_variants() {
                 format: OutputFormat::Png,
                 return_mask: true,
             },
-        )
-        .is_none()
-    );
+        ),
+        Some(PreparedGpuBboxJob {
+            post: PreparedGpuBboxPost::Rgba {
+                dst_w: 8,
+                dst_h: 8,
+                format: OutputFormat::Png,
+                return_mask: true,
+            },
+            ..
+        })
+    ));
 }
 
 #[test]

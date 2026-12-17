@@ -677,6 +677,19 @@ tokio::task_local! {
     static IN_BULK_EXPORT_SCOPE: bool;
 }
 
+/// Whether the current task is executing inside an admitted outer bulk-export scope (#3403).
+#[inline]
+pub(crate) fn in_bulk_export_scope() -> bool {
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    {
+        IN_BULK_EXPORT_SCOPE.try_with(|&v| v).unwrap_or(false)
+    }
+    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+    {
+        false
+    }
+}
+
 /// Pixel-count cutoff above which a bbox render acquires a [`BulkExportPermit`] (`> 1024²`).
 /// Keeps ordinary `1024×1024` `/preview` requests and `1024²` mosaics unthrottled while
 /// bounding `2048²` PNG and `4096²` `.npy` exports independently of `COGZILLA_MAX_WORKING_MEM_MB`.

@@ -25,6 +25,22 @@ pub(crate) enum GpuWorkClass {
     Bulk,
 }
 
+impl GpuWorkClass {
+    /// Classify a GPU render from its pixel count, bulk-export permit, and ambient bulk-export
+    /// scope (single source of truth across bbox, mixed-grid, pansharpen, and Zarr; #3403).
+    #[inline]
+    pub(crate) fn for_render(pixels: usize, has_bulk_permit: bool) -> Self {
+        if has_bulk_permit
+            || pixels > crate::context::BULK_EXPORT_PIXEL_THRESHOLD as usize
+            || crate::context::in_bulk_export_scope()
+        {
+            Self::Bulk
+        } else {
+            Self::Auto
+        }
+    }
+}
+
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 impl GpuWorkClass {
     #[inline]

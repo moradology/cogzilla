@@ -367,6 +367,325 @@ impl std::fmt::Debug for ZarrGpuRenderParams<'_> {
     }
 }
 
+enum ZarrGpuPost {
+    RawTif(SampleType),
+    ScalarNpy,
+    Passthrough,
+}
+
+fn prepare_zarr_gpu_job(
+    params: &ZarrGpuRenderParams<'_>,
+) -> Option<(crate::gpu::PreparedGpuBboxJob, ZarrGpuPost)> {
+    let ZarrGpuRenderParams {
+        gpu,
+        store_url,
+        revision,
+        array_path,
+        selection,
+        built,
+        src,
+        dst_bounds,
+        dst_epsg,
+        out_w,
+        out_h,
+        opts,
+        spec,
+        fmt,
+        src_dtype,
+    } = *params;
+    let gpu = gpu?;
+    // The GPU expression path binds exactly one source. Constants need its mask only.
+    if spec.expr.as_ref().is_some_and(|p| p.used_bands != [1]) {
+        return None;
+    }
+    let styled_tif = fmt == OutputFormat::RawF32
+        && (opts.rescale.is_some()
+            || opts.colormap_explicit
+            || spec.custom_cmap.is_some()
+            || spec.color_formula.is_some());
+    if styled_tif || built.native_footprint || built.footprint_sizes.is_some() || src.periodic_x() {
+        return None;
+    }
+    let coords = built
+        .coords
+        .as_bbox_coord_source(out_w as usize, out_h as usize);
+    let cache_key = make_zarr_slab_key_scalar(
+        store_url,
+        revision,
+        array_path,
+        selection,
+        opts.unscale,
+        built.lon_wrap_shift,
+        opts.effective_nodata_scalar(),
+        src,
+    );
+    let dem_params = |alg: DemAlgorithm| -> (DemAlgorithm, f32, f32) {
+        let g = crate::algorithms::ResolvedDemGrid::from_bbox_epsg(
+            alg,
+            dst_bounds,
+            dst_epsg,
+            out_w as usize,
+            out_h as usize,
+        );
+        (g.algorithm, g.dx_m, g.dy_m)
+    };
+
+    let styled_array = matches!(fmt, OutputFormat::RawF32 | OutputFormat::Npy)
+        && (opts.rescale.is_some()
+            || opts.colormap_explicit
+            || spec.custom_cmap.is_some()
+            || spec.color_formula.is_some());
+    if matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32) && !styled_array {
+        let f32_out = GpuBboxOutput::F32 {
+            resample: opts.resample,
+        };
+        let prepared = match (spec.expr.as_ref(), &spec.alg) {
+            (None, None) => {
+                gpu.prepare_bbox_job(coords, &GpuBboxBands::Single { cache_key, src }, &f32_out)
+            }
+            (Some(prog), None) => {
+                let mb_key = make_zarr_multiband_key_scalar(
+                    store_url,
+                    revision,
+                    array_path,
+                    selection,
+                    opts.unscale,
+                    built.lon_wrap_shift,
+                    opts.effective_nodata_scalar(),
+                    src,
+                );
+                gpu.prepare_bbox_job(
+                    coords,
+                    &GpuBboxBands::Expr {
+                        cache_key: mb_key,
+                        srcs: std::slice::from_ref(src),
+                        prog,
+                    },
+                    &f32_out,
+                )
+            }
+            (None, Some(ZarrAlg::DemStencil { alg, .. })) if !matches!(alg, DemAlgorithm::Tpi { radius, .. } if *radius > 1) =>
+            {
+                let (eff_alg, dx_m, dy_m) = dem_params(*alg);
+                gpu.prepare_bbox_job(
+                    coords,
+                    &GpuBboxBands::Dem {
+                        cache_key,
+                        src,
+                        algorithm: eff_alg,
+                        dx_m,
+                        dy_m,
+                    },
+                    &f32_out,
+                )
+            }
+            _ => None,
+        }?;
+        let post = match fmt {
+            OutputFormat::RawF32 => ZarrGpuPost::RawTif(resolve_zarr_tif_dtype(
+                src_dtype,
+                opts,
+                Some(spec),
+                selection.is_temporal(),
+            )),
+            OutputFormat::Npy => ZarrGpuPost::ScalarNpy,
+            _ => unreachable!(),
+        };
+        return Some((prepared, post));
+    }
+
+    // Scientific (or rejected wide-type) `.jxl` renders take the general path.
+    if !matches!(
+        zarr_scientific_jxl_kind(src_dtype, opts, spec, fmt, selection.is_temporal()),
+        Ok(None)
+    ) {
+        return None;
+    }
+    if !matches!(
+        fmt,
+        OutputFormat::Png
+            | OutputFormat::Webp { .. }
+            | OutputFormat::Avif { .. }
+            | OutputFormat::Jxl { .. }
+            | OutputFormat::Jpeg { .. }
+            | OutputFormat::RawRgba
+    ) {
+        return None;
+    }
+
+    let prepare_styled = |bands: &GpuBboxBands<'_>,
+                          rescale: (f32, f32),
+                          cmap: ColormapName,
+                          use_custom: bool|
+     -> Option<crate::gpu::PreparedGpuBboxJob> {
+        let rgb_lut = GpuBackend::resolve_styled_rgb_lut(
+            cmap,
+            use_custom.then_some(spec.custom_cmap.as_ref()).flatten(),
+            use_custom.then_some(spec.color_formula.as_ref()).flatten(),
+        )?;
+        let style = SingleBandStyle {
+            rescale_min: rescale.0,
+            rescale_max: rescale.1,
+            colormap: cmap,
+            resample: opts.resample,
+            format: fmt,
+        };
+        gpu.prepare_bbox_job(
+            coords,
+            bands,
+            &GpuBboxOutput::StyledLut {
+                style: &style,
+                rgb_lut: &rgb_lut,
+                return_mask: opts.return_mask,
+            },
+        )
+    };
+
+    let prepared = match (spec.expr.as_ref(), &spec.alg) {
+        (None, None) => prepare_styled(
+            &GpuBboxBands::Single { cache_key, src },
+            opts.rescale.unwrap_or((0.0, 255.0)),
+            opts.colormap,
+            true,
+        ),
+        (Some(prog), None) => {
+            let mb_key = make_zarr_multiband_key_scalar(
+                store_url,
+                revision,
+                array_path,
+                selection,
+                opts.unscale,
+                built.lon_wrap_shift,
+                opts.effective_nodata_scalar(),
+                src,
+            );
+            prepare_styled(
+                &GpuBboxBands::Expr {
+                    cache_key: mb_key,
+                    srcs: std::slice::from_ref(src),
+                    prog,
+                },
+                opts.rescale.unwrap_or((0.0, 255.0)),
+                opts.colormap,
+                true,
+            )
+        }
+        (
+            None,
+            Some(ZarrAlg::DemStencil {
+                alg,
+                default_rescale,
+                default_cmap,
+            }),
+        ) if !matches!(alg, DemAlgorithm::Tpi { radius, .. } if *radius > 1) => {
+            let (eff_alg, dx_m, dy_m) = dem_params(*alg);
+            let cmap = if !opts.colormap_explicit {
+                default_cmap.unwrap_or(opts.colormap)
+            } else {
+                opts.colormap
+            };
+            prepare_styled(
+                &GpuBboxBands::Dem {
+                    cache_key,
+                    src,
+                    algorithm: eff_alg,
+                    dx_m,
+                    dy_m,
+                },
+                opts.rescale.unwrap_or(*default_rescale),
+                cmap,
+                true,
+            )
+        }
+        (
+            None,
+            Some(ZarrAlg::ShadedRelief {
+                alg,
+                default_rescale,
+            }),
+        ) if spec.custom_cmap.is_none() && spec.color_formula.is_none() => {
+            let (eff_alg, dx_m, dy_m) = dem_params(*alg);
+            let cmap = if opts.colormap_explicit {
+                opts.colormap
+            } else {
+                cogzilla_kernel::parse_catalog_name("terrain").unwrap_or(ColormapName::Viridis)
+            };
+            prepare_styled(
+                &GpuBboxBands::Dem {
+                    cache_key,
+                    src,
+                    algorithm: eff_alg,
+                    dx_m,
+                    dy_m,
+                },
+                opts.rescale.unwrap_or(*default_rescale),
+                cmap,
+                false,
+            )
+        }
+        (None, Some(ZarrAlg::TerrainRgb(alg))) if spec.color_formula.is_none() => gpu
+            .prepare_bbox_job(
+                coords,
+                &GpuBboxBands::Terrain {
+                    cache_key,
+                    src,
+                    algorithm: *alg,
+                },
+                &GpuBboxOutput::StyledTerrain {
+                    resample: opts.resample,
+                    format: fmt,
+                    return_mask: opts.return_mask,
+                },
+            ),
+        _ => None,
+    }?;
+    Some((prepared, ZarrGpuPost::Passthrough))
+}
+
+/// Async, class-aware GPU dispatch for Zarr scalar rendering (#3403).
+pub async fn try_render_zarr_gpu_async(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
+    let gpu = params.gpu?;
+    let (prepared, post) = prepare_zarr_gpu_job(params)?;
+    let pixels = (params.out_w as usize).saturating_mul(params.out_h as usize);
+    let work_class = crate::gpu_types::GpuWorkClass::for_render(pixels, false);
+    if crate::work::current_cancel_probe().check().is_err() {
+        return None;
+    }
+    let completed = gpu
+        .await_prepared_bbox_job(prepared, None, work_class, None)
+        .await?;
+    if crate::work::current_cancel_probe().check().is_err() {
+        return None;
+    }
+    let working_mem = std::sync::Arc::new(cogzilla_rt::WorkingMemoryBudget::new(0));
+    let raw = gpu.finish_prepared_bbox_job(completed, &working_mem);
+    Some(match post {
+        ZarrGpuPost::RawTif(kind) => encode_zarr_raw_tif(
+            &raw,
+            params.out_w,
+            params.out_h,
+            params.dst_bounds,
+            params.dst_epsg,
+            params.opts,
+            kind,
+        ),
+        ZarrGpuPost::ScalarNpy => {
+            let plane: Vec<f32> = raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            super::render_encode::encode_zarr_scalar_npy_for_spec(
+                &plane,
+                params.out_w,
+                params.out_h,
+                params.spec,
+                params.opts.return_mask,
+            )
+        }
+        ZarrGpuPost::Passthrough => raw,
+    })
+}
+
 pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
     let ZarrGpuRenderParams {
         gpu,
@@ -973,7 +1292,7 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
     }
 
     if !src.is_complex()
-        && let Some(gpu_bytes) = try_render_zarr_gpu(&ZarrGpuRenderParams {
+        && let Some(gpu_bytes) = try_render_zarr_gpu_async(&ZarrGpuRenderParams {
             gpu: ctx.gpu,
             store_url: ctx.store_url,
             revision: ctx.revision,
@@ -990,6 +1309,7 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
             fmt,
             src_dtype: sel_var.meta.dtype,
         })
+        .await
     {
         ctx.record_gpu_dispatch();
         return Ok((gpu_bytes, RenderPath::Gpu));

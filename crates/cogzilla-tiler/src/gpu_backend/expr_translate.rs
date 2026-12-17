@@ -210,14 +210,15 @@ impl GpuBackend {
         self.try_render_bbox_instrs_f32(cache_key, coords, srcs, &instrs, resample)
     }
 
-    pub(super) fn try_render_bbox_instrs_f32(
+    pub(super) fn prepare_bbox_instrs_f32(
         &self,
         cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         instrs: &[GpuInstr],
         resample: ResampleMode,
-    ) -> Option<Bytes> {
+        active: usize,
+    ) -> Option<CoalescedJob> {
         self.require(GpuEligibility::expression(instrs, srcs))?;
         let gpu_mode =
             self.resolve_eligible(GpuEligibility::resample_widened(resample, &coords))?;
@@ -226,8 +227,6 @@ impl GpuBackend {
         if dst_w == 0 || dst_h == 0 {
             return None;
         }
-        let ticket = self.admit()?;
-        let active = ticket.active();
         let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
             cache_key,
             srcs,
@@ -244,19 +243,31 @@ impl GpuBackend {
             super::local_base(base_col, srcs[0].origin().col),
             super::local_base(base_row, srcs[0].origin().row),
         );
-        let raw = self.submit_coalesced_sync(
-            CoalescedJob::Expr {
-                slab,
-                plan,
-                mode: gpu_mode,
-                instrs: instrs.to_vec(),
-                rescale_min: 0.0,
-                rescale_max: 1.0,
-                lut_u32: [0u32; 256],
-                output: CoalescedOutput::RawF32,
-            },
-            cogzilla_gpu::WorkClass::Auto,
-        )?;
+        Some(CoalescedJob::Expr {
+            slab,
+            plan,
+            mode: gpu_mode,
+            instrs: instrs.to_vec(),
+            rescale_min: 0.0,
+            rescale_max: 1.0,
+            lut_u32: [0u32; 256],
+            output: CoalescedOutput::RawF32,
+        })
+    }
+
+    pub(super) fn try_render_bbox_instrs_f32(
+        &self,
+        cache_key: Option<MultiBandCacheKey>,
+        coords: BboxCoordSource<'_>,
+        srcs: &[BandSource<'_>],
+        instrs: &[GpuInstr],
+        resample: ResampleMode,
+    ) -> Option<Bytes> {
+        let ticket = self.admit()?;
+        let active = ticket.active();
+        let job =
+            self.prepare_bbox_instrs_f32(cache_key, coords, srcs, instrs, resample, active)?;
+        let raw = self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)?;
         Some(Bytes::from(raw))
     }
 
