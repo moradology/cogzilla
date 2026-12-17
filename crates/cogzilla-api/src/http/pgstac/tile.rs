@@ -1,6 +1,4 @@
 use crate::http::Resp;
-use crate::http::array_type::ArrayRule;
-use crate::http::band_request::to_style_inputs;
 use crate::http::ogc::tile_inputs;
 use crate::http::parsing::parse_pq_ext_format;
 use crate::http::pgstac::part::{PartImageSpec, part_image_of};
@@ -10,8 +8,8 @@ use crate::http::pgstac::validation::{
     planes_read_all, renderer_assets, tile_grid, wants_planes,
 };
 use crate::http::pgstac::{
-    Ctx, MosaicSource, PixelItemsQuery, db_error, detail, engine_error, no_content, pixel_items,
-    placed, placed_as, source_identity,
+    CrsMosaicTarget, Ctx, MosaicSource, PixelItemsQuery, build_crs_mosaic_params, db_error, detail,
+    engine_error, no_content, pixel_items, placed, placed_as, source_identity,
 };
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::cached_mosaic_tile;
@@ -21,8 +19,7 @@ use cogzilla_tiler::SampleType;
 use cogzilla_tiler::Selection;
 use cogzilla_tiler::TilerError;
 use cogzilla_tiler::pgstac_ops::{
-    CrsMosaicParams, MosaicColormap, PartSize, WebMercatorTileParams, render_crs_bbox_mosaic,
-    render_web_mercator_mosaic_tile,
+    PartSize, WebMercatorTileParams, render_crs_bbox_mosaic, render_web_mercator_mosaic_tile,
 };
 use cogzilla_tiler::{OutputFormat, ResampleMode};
 use cogzilla_tiler::{TileCoord, tile_bounds_3857};
@@ -84,6 +81,21 @@ fn tile_output_dtype(
     resolve_output_dtype(pq, Some(ext), default)
 }
 
+async fn delegate_tile_to_part(
+    ctx: &Ctx<'_>,
+    pg: &PgStac,
+    source: MosaicSource<'_>,
+    (under, bbox, grown, ext): (&serde_json::Value, [f64; 4], u32, Option<&str>),
+    pq: ParsedQuery,
+    pairs: &[(String, String)],
+    output_dtype: Option<SampleType>,
+) -> Resp {
+    const OF_A_BOX: [&str; 6] = ["buffer", "coord_crs", "dst_crs", "width", "height", "max_size"];
+    let filtered: Vec<_> = pairs.iter().filter(|(k, _)| !OF_A_BOX.contains(&k.as_str())).cloned().collect();
+    let spec = PartImageSpec { source, geometry: under, searched: Some(under), bbox, mask: None, size: PartSize::Exact(grown, grown), ext };
+    Box::pin(part_image_of(ctx, pg, &spec, pq, &filtered, output_dtype)).await
+}
+
 pub(super) async fn render_non_mercator_tms_tile(
     ctx: &Ctx<'_>,
     pg: &PgStac,
@@ -102,19 +114,14 @@ pub(super) async fn render_non_mercator_tms_tile(
         let Some(under) = tms_tile_polygon(tms_def, addr) else { return Ok(no_content()); };
         if tms_def.epsg == 4326 {
             (pq.buffer, pq.coord_crs_3857, pq.coord_crs, pq.coord_crs_epsg) = (0.0, false, None, None);
-            const OF_A_BOX: [&str; 6] = ["buffer", "coord_crs", "dst_crs", "width", "height", "max_size"];
-            let filtered: Vec<_> = pairs.iter().filter(|(k, _)| !OF_A_BOX.contains(&k.as_str())).cloned().collect();
-            let resp = Box::pin(part_image_of(ctx, pg, &PartImageSpec { source, geometry: &under, searched: Some(&under), bbox, mask: None, size: PartSize::Exact(grown, grown), ext: (!ext.is_empty()).then_some(ext) }, pq, &filtered, output_dtype)).await;
+            let resp = delegate_tile_to_part(ctx, pg, source, (&under, bbox, grown, (!ext.is_empty()).then_some(ext)), pq, pairs, output_dtype).await;
             return Ok(placed_as(resp, bbox, 4326, Some(if tms_def.id == "WorldCRS84Quad" { "crs84" } else { "epsg:4326" })));
         }
         let dst_crs = tms_def.crs_model().map_err(|e| engine_error(&e.into()))?;
         let ext_opt = (!ext.is_empty()).then_some(ext);
         let _index = normalized_index_as_band_math(&mut pq, ext_opt);
         let mut query = check_mosaic_query(&pq, pairs)?;
-        let custom_lut = pq.custom_colormap_json.as_deref()
-            .map(|j| cogzilla_tiler::plan::dims::parse_custom_colormap(j, !pq.rescale.is_empty(), cogzilla_tiler::plan::dims::colormap_json_kind(pq.colormap_type_linear, pq.colormap_space)))
-            .transpose().map_err(|e| detail(StatusCode::BAD_REQUEST, e.to_string()))?
-            .flatten();
+        let custom_lut = pq.parse_custom_lut().map_err(|e| engine_error(&e))?;
         let has_expr = pq.expr_raw.is_some();
         let names = if query.named_bands.is_empty() { renderer_assets(&mut pq, &query)? } else { expression_names(&pq, &query)? };
         let explicit = ext_opt.map(str::to_string).or_else(|| pq.format_param.clone());
@@ -131,21 +138,16 @@ pub(super) async fn render_non_mercator_tms_tile(
         }
         let scenes = collect_scenes(&items, &names)?;
         let dim = grown as usize;
-        let params = CrsMosaicParams {
-            scenes: &scenes, bbox, dst_crs: &dst_crs, dst_epsg: u16::try_from(tms_def.epsg).unwrap_or(0), fixed_dims: Some((dim, dim)),
-            size: PartSize::Exact(grown, grown), mask: None, asset_as_band: query.asset_as_band,
-            resampling: query.resampling, reproject: query.reproject, selection: query.selection,
-            quality_expr: query.quality_expr.as_deref(), nodata: pq.nodata, unscale: pq.unscale,
-            colormap_explicit: pq.colormap_explicit, custom_lut: custom_lut.as_ref(),
-            color_formula: pq.color_formula.as_deref(), has_rescale: !pq.rescale.is_empty(),
-            want_array: matches!(format, Some((OutputFormat::Npy, _))), tiff, has_expr,
-            has_algorithm: pq.algorithm.is_some(),
-            format, explicit_jpg: explicit.as_deref() == Some("jpg"), jpeg_quality: pq.jpeg_quality,
-            return_mask: pq.return_mask, geotiff_opts: pq.geotiff_write_options(), tiff_raw_values: true,
-            style: to_style_inputs(&pq), output_dtype, array_rule: ArrayRule::of(&pq), array_expr: pq.expr_raw.as_deref(),
-        };
+        let dst_epsg = u16::try_from(tms_def.epsg).unwrap_or(0);
+        let params = build_crs_mosaic_params(&pq, &query, CrsMosaicTarget {
+            scenes: &scenes, bbox, dst_crs: &dst_crs, dst_epsg, fixed_dims: Some((dim, dim)),
+            size: PartSize::Exact(grown, grown), mask: None, custom_lut: custom_lut.as_ref(),
+            want_array: matches!(format, Some((OutputFormat::Npy, _))), tiff, has_expr, format,
+            explicit_jpg: explicit.as_deref() == Some("jpg"), tiff_raw_values: true,
+            output_dtype, array_expr: pq.expr_raw.as_deref(),
+        });
         let made = render_crs_bbox_mosaic(&ctx.engine.tiler, &params).await.map_err(|e| engine_error(&e))?;
-        Ok(placed(crate::http::responses::to_http_response(ctx.engine, Ok(made), ctx.if_none_match), bbox, u16::try_from(tms_def.epsg).unwrap_or(0)))
+        Ok(placed(crate::http::responses::to_http_response(ctx.engine, Ok(made), ctx.if_none_match), bbox, dst_epsg))
     }.await;
     match res {
         Ok(r) | Err(r) => r,
@@ -180,20 +182,12 @@ pub(super) async fn tile(
             let grown = side + u32::from(margin.units());
             let bbox = crate::http::request_helpers::web_mercator_buffered_3857_bbox(tile.z, tile.x, tile.y, buffer, side);
             pq.coord_crs_3857 = true;
-            const OF_A_BOX: [&str; 6] = ["buffer", "coord_crs", "dst_crs", "width", "height", "max_size"];
-            let filtered: Vec<_> = pairs.iter().filter(|(k, _)| !OF_A_BOX.contains(&k.as_str())).cloned().collect();
             let under = tile_polygon(tile);
-            return Ok(Box::pin(part_image_of(ctx, pg, &PartImageSpec { source, geometry: &under, searched: Some(&under), bbox, mask: None, size: PartSize::Exact(grown, grown), ext: path_ext }, pq, &filtered, output_dtype)).await);
+            return Ok(delegate_tile_to_part(ctx, pg, source, (&under, bbox, grown, path_ext), pq, pairs, output_dtype).await);
         }
         let index = normalized_index_as_band_math(&mut pq, explicit);
         let mut query = check_mosaic_query(&pq, pairs)?;
-        let custom = pq
-            .custom_colormap_json
-            .as_deref()
-            .map(|j| MosaicColormap::parse_with_options(j, !pq.rescale.is_empty(), pq.colormap_type_linear))
-            .transpose()
-            .map_err(|e| engine_error(&e))?
-            .flatten();
+        let custom = pq.parse_mosaic_colormap().map_err(|e| engine_error(&e))?;
         let nodata = pq.nodata;
         let planes_wanted = wants_planes(&pq, &query) || custom.is_some() || nodata.is_some();
         let planes_can = planes_read_all(&pq, &query) && pq.algorithm.is_none();

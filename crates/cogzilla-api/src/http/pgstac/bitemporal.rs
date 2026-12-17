@@ -10,7 +10,6 @@ use crate::pgstac_http::mosaic_meta::{
 use bytes::Bytes;
 use cogzilla_pgstac::{Lookup, MosaicItem, PgStac, SampleGrid, SearchLimits, SearchRecord};
 use cogzilla_tiler::DatetimeRange;
-use cogzilla_tiler::OutputFormat;
 use cogzilla_tiler::SampleType;
 use cogzilla_tiler::Selection;
 use cogzilla_tiler::pgstac_ops::{
@@ -537,11 +536,7 @@ async fn handle_temporal_tile(
             let mut extra_headers = TileHeaders::new();
             extra_headers.push_assets(&comp.used_assets);
             extra_headers.push_failed_assets(&comp.failed_assets);
-            let fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE {
-                OutputFormat::RawF32
-            } else {
-                treq.format
-            };
+            let fmt = crate::http::mosaic_bitemporal::temporal_output_format(treq.format, ct);
             let (bytes, out_ct) = encode_temporal_selected_output(
                 comp.selected,
                 &TemporalOutputSpec {
@@ -683,11 +678,7 @@ async fn handle_temporal_part(
     )
     .await
     .map_err(|e| engine_error(&e))?;
-    let eff_fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE {
-        OutputFormat::RawF32
-    } else {
-        fmt
-    };
+    let eff_fmt = crate::http::mosaic_bitemporal::temporal_output_format(fmt, ct);
     let (bytes, ct) = encode_temporal_selected_output(
         comp.selected,
         &TemporalOutputSpec {

@@ -15,9 +15,8 @@ use cogzilla_tiler::encode::encode_rgba_output;
 use super::{Resp, parse_coord_crs_with_epsg, query_key};
 use crate::http::array_resolve::{finalize_route_output, geotiff_stage_options};
 use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
-use crate::http::format::{
-    data_band_count, geotiff_render_format, wants_scientific_jxl, widest_sample_type,
-};
+use crate::http::format::{data_band_count, output_inputs, widest_sample_type};
+use cogzilla_tiler::output::select as core_format;
 use crate::http::geo::cog_native_epsg_and_bounds;
 use crate::http::parsing::{parse_bbox4, percent_decode, resolve_input_bbox};
 use crate::http::query::ParsedQuery;
@@ -461,9 +460,18 @@ async fn handle_cog_wms_inner(
             )
             .await?;
             let pq = &pq_wms;
-            let jxl_kind = wants_scientific_jxl(fmt, ct, pq, Some(&cogs[0]), &bands, st)?;
-            let fmt =
-                geotiff_render_format(fmt, ct, pq, Some(&cogs[0]), &bands, st, cogs.len() == 1);
+            let view = output_inputs(pq, Some(&cogs[0]), &bands);
+            let jxl_kind =
+                core_format::wants_scientific_jxl(fmt, ct, &view, Some(&cogs[0]), &bands, st)?;
+            let fmt = core_format::geotiff_render_format(
+                fmt,
+                ct,
+                &view,
+                Some(&cogs[0]),
+                &bands,
+                st,
+                cogs.len() == 1,
+            );
             // "The default value is FALSE if this parameter is absent from the request. ... When
             // TRANSPARENT is set to FALSE, non-data pixels shall be set to the value of BGCOLOR"
             // (WMS 1.3.0 §7.3.3.9, WMS 1.1.1 §7.2.3.9). That is said of pictures (§6.6: "a

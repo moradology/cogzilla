@@ -1,7 +1,8 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::mosaic::render_ops`].
 
 use crate::engine::TileEngine;
-use crate::http::format::{GEOTIFF_CONTENT_TYPE, render_output_format, wants_u16_png};
+use crate::http::format::{GEOTIFF_CONTENT_TYPE, output_inputs};
+use cogzilla_tiler::output::select as core_format;
 use crate::http::query::ParsedQuery;
 use cogzilla_tiler::ColorFormula;
 use cogzilla_tiler::OpenedCog;
@@ -177,7 +178,15 @@ pub(super) fn mosaic_render_format(
     bands: &RenderStyle,
     sample_type: SampleType,
 ) -> OutputFormat {
-    let fmt = render_output_format(fmt, ct, pq, cog, bands, sample_type, true);
+    let fmt = core_format::render_output_format(
+        fmt,
+        ct,
+        &output_inputs(pq, cog, bands),
+        cog,
+        bands,
+        sample_type,
+        true,
+    );
     if ct == GEOTIFF_CONTENT_TYPE
         && fmt == OutputFormat::RawRgba
         && pq.pixel_selection.is_dispersion()
@@ -255,11 +264,10 @@ pub(super) async fn prepare_mosaic_tile_format(
             sample_type,
         );
     }
-    if wants_u16_png(
+    if core_format::wants_u16_png(
         treq.format,
         content_type,
-        pq,
-        first_cog,
+        &output_inputs(pq, first_cog, &treq.style),
         &treq.style,
         sample_type,
     ) {

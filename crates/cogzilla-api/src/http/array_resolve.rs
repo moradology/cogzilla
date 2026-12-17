@@ -124,22 +124,7 @@ pub(super) fn shown_array(
         data,
         |req| match first {
             Some(f) => resolve_custom_lut(pq, f, req).ok(),
-            None => pq
-                .custom_colormap_json
-                .as_deref()
-                .map(|j| {
-                    cogzilla_tiler::plan::dims::parse_custom_colormap(
-                        j,
-                        !pq.rescale.is_empty(),
-                        cogzilla_tiler::plan::dims::colormap_json_kind(
-                            pq.colormap_type_linear,
-                            pq.colormap_space,
-                        ),
-                    )
-                })
-                .transpose()
-                .ok()
-                .map(Option::flatten),
+            None => pq.parse_custom_lut().ok(),
         },
     ))
 }

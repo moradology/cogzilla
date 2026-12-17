@@ -83,10 +83,8 @@ fn finalize_prepared_render_style_to_render_plan_and_finalize_output() {
     ));
     let style =
         build_style_for_output(&pq, 3, SampleType::Uint8, OutputFormat::Png, "image/png").unwrap();
-    let assets: [Arc<cogzilla_tiler::OpenedCog>; 0] = [];
     let prepared = finalize_prepared_render_style(
         &pq,
-        &assets,
         style.clone(),
         &PreparedStyleSpec {
             raw_fmt: OutputFormat::Png,
@@ -160,7 +158,6 @@ fn finalize_prepared_render_style_to_render_plan_and_finalize_output() {
     let pq_bad_cf = parse_query(Some("color_formula=BogusOp 1.0"));
     let err = finalize_prepared_render_style(
         &pq_bad_cf,
-        &assets,
         style,
         &PreparedStyleSpec {
             raw_fmt: OutputFormat::Png,
@@ -359,7 +356,6 @@ async fn finalize_prepared_render_style_handles_non_auto_fmt_unscale_and_custom_
         build_style_for_output(&pq, 1, SampleType::Uint8, OutputFormat::Png, "image/png").unwrap();
     let prepared = finalize_prepared_render_style(
         &pq,
-        &cogs,
         style.clone(),
         &PreparedStyleSpec {
             raw_fmt: OutputFormat::Png,
@@ -379,7 +375,6 @@ async fn finalize_prepared_render_style_handles_non_auto_fmt_unscale_and_custom_
     let pq_bad_cm = parse_query(Some("colormap=%7Bnot-valid-json"));
     let err = finalize_prepared_render_style(
         &pq_bad_cm,
-        &cogs,
         style,
         &PreparedStyleSpec {
             raw_fmt: OutputFormat::Png,

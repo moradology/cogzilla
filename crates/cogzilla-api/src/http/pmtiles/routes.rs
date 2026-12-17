@@ -1,7 +1,6 @@
 use crate::engine::TileEngine;
-use crate::http::format::{
-    GEOTIFF_CONTENT_TYPE, ScientificJxlKind, geotiff_render_format, wants_scientific_jxl,
-};
+use crate::http::format::{GEOTIFF_CONTENT_TYPE, output_inputs};
+use cogzilla_tiler::output::select as core_format;
 use crate::http::geo::reproject_wgs84_bounds;
 use crate::http::ogc::apply_point_filters;
 use crate::http::parsing::{
@@ -678,22 +677,7 @@ async fn handle_tile(
 
     let pmtiles = &engine.tiler.pmtiles;
     let color_formula = pq.parse_color_formula()?;
-    let custom_cmap = pq
-        .custom_colormap_json
-        .as_deref()
-        .map(|j| {
-            cogzilla_tiler::plan::dims::parse_custom_colormap(
-                j,
-                !pq.rescale.is_empty(),
-                cogzilla_tiler::plan::dims::colormap_json_kind(
-                    pq.colormap_type_linear,
-                    pq.colormap_space,
-                ),
-            )
-        })
-        .transpose()
-        .map_err(|e| TilerError::BadRequest(e.to_string()))?
-        .flatten();
+    let custom_cmap = pq.parse_custom_lut()?;
 
     for attempt in 0..2 {
         let archive = match open_pmtiles(&engine.store, pmtiles, url).await {
@@ -806,8 +790,9 @@ async fn handle_tile(
                     let arch = Arc::clone(&archive);
                     let params = &render_params;
                     async move {
-                        let resolved_jxl_kind: std::sync::OnceLock<Option<ScientificJxlKind>> =
-                            std::sync::OnceLock::new();
+                        let resolved_jxl_kind: std::sync::OnceLock<
+                            Option<core_format::ScientificJxlKind>,
+                        > = std::sync::OnceLock::new();
                         let out = render_pmtiles_decoded(
                             pmtiles,
                             engine.gpu.as_deref(),
@@ -817,15 +802,24 @@ async fn handle_tile(
                             params,
                             |data_bands, sample_type| {
                                 let style = crate::http::band_request::build_render_style(pq, data_bands, sample_type)?;
-                                let _ = resolved_jxl_kind.set(wants_scientific_jxl(
+                                let view = output_inputs(pq, None, &style);
+                                let _ = resolved_jxl_kind.set(core_format::wants_scientific_jxl(
                                     base_fmt,
                                     content_type,
-                                    pq,
+                                    &view,
                                     None,
                                     &style,
                                     sample_type,
                                 )?);
-                                let eff_fmt = geotiff_render_format(base_fmt, content_type, pq, None, &style, sample_type, false);
+                                let eff_fmt = core_format::geotiff_render_format(
+                                    base_fmt,
+                                    content_type,
+                                    &view,
+                                    None,
+                                    &style,
+                                    sample_type,
+                                    false,
+                                );
                                 if !matches!(
                                     eff_fmt,
                                     OutputFormat::RawF32

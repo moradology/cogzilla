@@ -6,7 +6,7 @@ use crate::http::Resp;
 use crate::http::array_resolve::{
     ArrayAsked, array_asked, finalize_route_output, mosaic_array_in_its_type,
 };
-use crate::http::format::{ScientificJxlKind, wants_scientific_jxl};
+use crate::http::format::{ScientificJxlKind, output_inputs};
 use crate::http::geo::bbox_to_wgs84;
 use crate::http::mosaic_composite::{
     MosaicCompositeTarget, compute_mosaic_empty_polygon_stats,
@@ -128,20 +128,26 @@ fn handle_empty_mosaic_tile(
             pq.nodata,
             pq.return_mask,
         );
-        return finalize_route_output(
-            npy,
-            ct,
-            OutputFormat::NpyF64,
-            None,
-            false,
-            out_dim,
-            out_dim,
+        let grid = cogzilla_tiler::output::finalize::FinalGrid {
+            width: out_dim,
+            height: out_dim,
             bbox,
             epsg,
-            pq.jpeg_quality,
-            pq.return_mask,
-            None,
-            pq.geotiff_write_options(),
+            return_mask: pq.return_mask,
+            tiff_options: pq.geotiff_write_options(),
+        };
+        let dst = if geotiff {
+            cogzilla_tiler::output::finalize::FinalDestination::GeoTiff { grid, nodata: None }
+        } else {
+            cogzilla_tiler::output::finalize::FinalDestination::Passthrough(ct)
+        };
+        return cogzilla_tiler::output::finalize::finalize_staged(
+            cogzilla_tiler::output::finalize::StagedInput::Npy {
+                bytes: npy,
+                width: out_dim,
+                height: out_dim,
+            },
+            dst,
         );
     }
     if auto_fmt {
@@ -358,6 +364,45 @@ pub(super) async fn render_mosaic_endpoint_tile(
                 out_bbox,
                 ..
             } = grid;
+            let empty_tile = |tms_id: &str, tile_wgs: [f64; 4], epsg: u16| {
+                let (mut treq, ct) = build_tile_request_for_tms(
+                    Some(engine),
+                    pq,
+                    &TileRequestParams {
+                        tile,
+                        scale_opt: sc,
+                        ext_opt: ext,
+                        default_bands: empty_default_bands(pq),
+                        sample_type: cogzilla_tiler::SampleType::Uint8,
+                    },
+                    tms_id,
+                    None,
+                    tms_id != "WebMercatorQuad",
+                )?;
+                validate_mosaic_tile_params(pq, treq.tile_size)?;
+                if auto_fmt {
+                    treq.format = OutputFormat::RawRgba;
+                }
+                let (bytes, ct) = handle_empty_mosaic_tile(
+                    &mosaic,
+                    &EmptyMosaicTileSpec {
+                        tms: tms_id,
+                        tile,
+                        tile_wgs,
+                        empty_as_200,
+                        fmt: treq.format,
+                        ct,
+                        auto_fmt,
+                        out_dim,
+                        bbox: out_bbox,
+                        epsg,
+                    },
+                    &treq.style,
+                    pq,
+                    output_dtype,
+                )?;
+                Ok((bytes, ct, TileHeaders::default()))
+            };
             match plan {
                 MosaicTilePlan::OtherTms {
                     epsg,
@@ -365,9 +410,12 @@ pub(super) async fn render_mosaic_endpoint_tile(
                     wgs,
                     scenes,
                 } => {
+                    if scenes.is_empty() {
+                        return empty_tile(tms, wgs, epsg);
+                    }
                     let changes_layout =
                         pq.pixel_selection.by_last_band() || pq.pixel_selection == Selection::Count;
-                    let (default_bands, sample_type) = if changes_layout && !scenes.is_empty() {
+                    let (default_bands, sample_type) = if changes_layout {
                         let first = open_first_mosaic_scene_cogs(engine, &scenes).await?;
                         scene_data_bands_and_dtype(&first)
                     } else {
@@ -390,27 +438,6 @@ pub(super) async fn render_mosaic_endpoint_tile(
                     validate_mosaic_tile_params(pq, treq.tile_size)?;
                     if auto_fmt {
                         treq.format = OutputFormat::RawRgba;
-                    }
-                    if scenes.is_empty() {
-                        let (bytes, ct) = handle_empty_mosaic_tile(
-                            &mosaic,
-                            &EmptyMosaicTileSpec {
-                                tms,
-                                tile,
-                                tile_wgs: wgs,
-                                empty_as_200,
-                                fmt: treq.format,
-                                ct,
-                                auto_fmt,
-                                out_dim,
-                                bbox: out_bbox,
-                                epsg,
-                            },
-                            &treq.style,
-                            pq,
-                            output_dtype,
-                        )?;
-                        return Ok((bytes, ct, TileHeaders::default()));
                     }
                     let native_array = output_dtype.is_some() || (infer_first && scenes.len() > 1);
                     let fmt = if native_array {
@@ -477,41 +504,11 @@ pub(super) async fn render_mosaic_endpoint_tile(
                 } => {
                     let buf_bbox = out_bbox;
                     if scenes.is_empty() {
-                        let (treq, ct) = build_tile_request(
-                            Some(engine),
-                            pq,
-                            &TileRequestParams {
-                                tile,
-                                scale_opt: sc,
-                                ext_opt: ext,
-                                default_bands: empty_default_bands(pq),
-                                sample_type: cogzilla_tiler::SampleType::Uint8,
-                            },
-                            false,
-                            None,
-                        )?;
-                        validate_mosaic_tile_params(pq, treq.tile_size)?;
-                        let tile_wgs =
-                            cogzilla_tiler::stac::route_ops::mercator_bbox_to_wgs84(buf_bbox);
-                        let (bytes, ct) = handle_empty_mosaic_tile(
-                            &mosaic,
-                            &EmptyMosaicTileSpec {
-                                tms: "WebMercatorQuad",
-                                tile,
-                                tile_wgs,
-                                empty_as_200,
-                                fmt: treq.format,
-                                ct,
-                                auto_fmt,
-                                out_dim,
-                                bbox: buf_bbox,
-                                epsg: 3857,
-                            },
-                            &treq.style,
-                            pq,
-                            output_dtype,
-                        )?;
-                        return Ok((bytes, ct, TileHeaders::default()));
+                        return empty_tile(
+                            "WebMercatorQuad",
+                            cogzilla_tiler::stac::route_ops::mercator_bbox_to_wgs84(buf_bbox),
+                            3857,
+                        );
                     }
 
                     let first_cogs =
@@ -654,11 +651,12 @@ pub(super) async fn render_mosaic_endpoint_tile(
                         .as_ref()
                         .and_then(|h| h.sample_types().resolve())
                         .unwrap_or(st);
-                    let jxl_kind = wants_scientific_jxl(
+                    let first_cog = first_cogs.first().map(Arc::as_ref);
+                    let jxl_kind = cogzilla_tiler::output::select::wants_scientific_jxl(
                         fmt,
                         ct,
-                        pq,
-                        first_cogs.first().map(Arc::as_ref),
+                        &output_inputs(pq, first_cog, &treq.style),
+                        first_cog,
                         &treq.style,
                         eff_st,
                     )?;
