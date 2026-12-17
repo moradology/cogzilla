@@ -11,7 +11,7 @@ use cogzilla_tiler::TilerError;
 use cogzilla_tiler::mosaic::render_ops::{
     self, MosaicHeaders, MosaicLook, MosaicTileRenderOpts, MosaicTileSpec,
 };
-use cogzilla_tiler::output::select::u16_png_render_format;
+use cogzilla_tiler::output::select::masked_f32_render_format;
 use cogzilla_tiler::plan::tile::ResolvedTileRequest;
 use cogzilla_tiler::stac::tile_helpers::names_in_expression;
 use cogzilla_tiler::{OutputFormat, RenderStyle, Selection};
@@ -274,7 +274,7 @@ pub(super) async fn prepare_mosaic_tile_format(
         treq.format = if pq.return_mask && may_composite && pq.pixel_selection == Selection::First {
             OutputFormat::Npy
         } else {
-            u16_png_render_format(first_cog, pq.return_mask)
+            masked_f32_render_format(first_cog, pq.return_mask)
         };
     }
     headers
