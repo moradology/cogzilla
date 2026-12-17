@@ -893,19 +893,41 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
     if matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32)
         && let Some(out_dtype) = zarr_wide_f64_dtype(sel_var.meta, opts, spec, selection)
     {
-        let vals = sample_wide_scalar(
-            &built,
-            &src,
-            opts.resample,
-            out_dtype.storable_range().is_some(),
-            opts.complex_mode,
-            spec.expr.as_ref(),
-        );
-        // Packed nodata was applied on read and may be valid in physical units.
         let meta = sel_var.meta;
         let has_cf_unscale =
             opts.unscale && !meta.dtype.is_complex() && meta.scale_offset_f64().is_some();
-        let eff_nodata = if has_cf_unscale {
+        let cast_target = match spec.alg {
+            Some(ZarrAlg::Cast { target }) => Some(target),
+            _ => None,
+        };
+        let source_is_int = meta.dtype.storable_range().is_some()
+            && !has_cf_unscale
+            && spec.expr.is_none()
+            && opts.complex_mode.is_none();
+        let mut vals = sample_wide_scalar(
+            &built,
+            &src,
+            opts.resample,
+            source_is_int,
+            opts.complex_mode,
+            spec.expr.as_ref(),
+        );
+        if let Some(target) = cast_target {
+            for v in &mut vals {
+                *v = if v.is_finite() {
+                    crate::array_type::astype_exact_f64(target, *v)
+                } else {
+                    f64::NAN
+                };
+            }
+        }
+        // Packed source nodata was applied on read and may collide with valid derived values
+        // (e.g. `b1 - 7 == 0` when source nodata was `0`; #3393).
+        let is_derived = has_cf_unscale
+            || spec.expr.is_some()
+            || opts.complex_mode.is_some()
+            || cast_target.is_some();
+        let eff_nodata = if is_derived {
             None
         } else {
             opts.nodata.or_else(|| meta.effective_nodata())
