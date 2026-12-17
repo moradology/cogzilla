@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
-use cogzilla_kernel::pixel_selection::{Fold, LastBandScore, LastBandScores, Selected, Selection};
+use cogzilla_kernel::pixel_selection::{Fold, LastBandScore, Selected, Selection};
 use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormapLookup, OutputFormat, ResampleMode,
 };
@@ -372,19 +372,7 @@ pub(crate) fn push_raw_f64_scene_to_fold(
     push_raw_scene_to_fold(step, taken, nb, p)
 }
 
-pub(crate) struct SampledLastBand {
-    values: Vec<Option<LastBandScore>>,
-    absent: LastBandScore,
-}
-
-impl SampledLastBand {
-    fn borrowed(&self) -> LastBandScores<'_> {
-        LastBandScores {
-            values: &self.values,
-            absent: self.absent,
-        }
-    }
-}
+use crate::mosaic::fold::SampledLastBand;
 
 /// Sample the comparison band in its source representation. For a single COG the same
 /// sampler also supplies the payload, so the score and its data use identical coordinates.
@@ -1326,19 +1314,24 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
             Ok(encode_f64_tile(&selected.values, selected.bands))
         });
     }
-    let gpu_selected = fold_state.try_gpu_composite(tiler, out_dim, out_dim);
-
-    let offload_cpu = gpu_selected.is_none()
-        && widest_sample_type.is_some()
+    let offload_cpu = widest_sample_type.is_some()
         && n_px >= 256 * 256
         && (method.holds_scenes() || n_px >= 512 * 512);
-    block_in_place_if_multithread(offload_cpu, || {
-        let empty_fill = if method == Selection::Count {
-            0.0
-        } else {
-            f32::NAN
-        };
-        let mut selected = fold_state.finish_f32(gpu_selected, default_nb, n_px, empty_fill);
+    let empty_fill = if method == Selection::Count {
+        0.0
+    } else {
+        f32::NAN
+    };
+    let (mut selected, gpu_used) = fold_state.finish_f32(
+        tiler,
+        out_dim,
+        out_dim,
+        offload_cpu,
+        default_nb,
+        n_px,
+        empty_fill,
+    );
+    block_in_place_if_multithread(offload_cpu && !gpu_used, || {
         if let RenderStyle::Terrain { algorithm, .. } = treq.style
             && method != Selection::Count
             && selected.bands == 1
@@ -1393,143 +1386,6 @@ pub struct MosaicStyledTile {
     /// Populated for [`Selection::First`]; always `false` for non-`First` selections,
     /// which do not use two-phase coverage-pruning fallback.
     pub has_unfilled_pixels: bool,
-}
-
-/// Inspects an encoded tile produced with `return_mask == true` (for example from the fused
-/// single-scene XYZ fast path) to determine whether any pixel remains unfilled/nodata.
-pub fn masked_output_has_unfilled_pixels(fmt: OutputFormat, bytes: &[u8], n_px: usize) -> bool {
-    if n_px == 0 || bytes.is_empty() {
-        return false;
-    }
-    match fmt {
-        OutputFormat::RawRgba => bytes.chunks_exact(4).any(|px| px[3] == 0),
-        OutputFormat::Png => cogzilla_codec::decode_png_rgba(bytes)
-            .is_ok_and(|(_, _, rgba)| rgba.chunks_exact(4).any(|px| px[3] == 0)),
-        OutputFormat::RawF32 => {
-            if bytes.len() < n_px * 4 || !bytes.len().is_multiple_of(n_px * 4) {
-                return false;
-            }
-            bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .any(|&v| f32::from_le_bytes(v).is_nan())
-        }
-        OutputFormat::RawF64 => {
-            if bytes.len() < n_px * 8 || !bytes.len().is_multiple_of(n_px * 8) {
-                return false;
-            }
-            bytes
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .any(|&v| f64::from_le_bytes(v).is_nan())
-        }
-        OutputFormat::Npy | OutputFormat::NpyF64 => {
-            let Some(parsed) = cogzilla_raster::parse_npy_header(bytes) else {
-                return false;
-            };
-            let data_start = parsed.data_offset;
-            if data_start >= bytes.len() {
-                return false;
-            }
-            let hdr = parsed.descr;
-            enum MaskKind {
-                F64,
-                F32,
-                U(usize),
-                I8,
-                I16,
-                I32,
-                I64,
-            }
-            let mask_kind = if hdr.contains("f8") {
-                MaskKind::F64
-            } else if hdr.contains("f4") {
-                MaskKind::F32
-            } else if hdr.contains("u8") {
-                MaskKind::U(8)
-            } else if hdr.contains("u4") {
-                MaskKind::U(4)
-            } else if hdr.contains("u2") {
-                MaskKind::U(2)
-            } else if hdr.contains("u1") {
-                MaskKind::U(1)
-            } else if hdr.contains("i8") {
-                MaskKind::I64
-            } else if hdr.contains("i4") {
-                MaskKind::I32
-            } else if hdr.contains("i2") {
-                MaskKind::I16
-            } else if hdr.contains("i1") {
-                MaskKind::I8
-            } else {
-                return true;
-            };
-            let elem_bytes = match mask_kind {
-                MaskKind::F64 | MaskKind::I64 => 8,
-                MaskKind::F32 | MaskKind::I32 => 4,
-                MaskKind::I16 => 2,
-                MaskKind::I8 => 1,
-                MaskKind::U(n) => n,
-            };
-            let data = &bytes[data_start..];
-            let plane_bytes = n_px.saturating_mul(elem_bytes);
-            if plane_bytes == 0
-                || data.len() < plane_bytes
-                || !data.len().is_multiple_of(plane_bytes)
-            {
-                return false;
-            }
-            let (samples, mask_plane) = data.split_at(data.len() - plane_bytes);
-            // The dataset mask can be positive with missing bands. Integer
-            // encoding loses that distinction, so recheck the unpruned scenes.
-            if samples.len() > plane_bytes
-                && match mask_kind {
-                    MaskKind::F32 => samples
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .any(|&v| f32::from_le_bytes(v).is_nan()),
-                    MaskKind::F64 => samples
-                        .as_chunks::<8>()
-                        .0
-                        .iter()
-                        .any(|&v| f64::from_le_bytes(v).is_nan()),
-                    _ => true,
-                }
-            {
-                return true;
-            }
-            match mask_kind {
-                MaskKind::F64 => mask_plane.chunks_exact(8).any(|c| {
-                    let v = f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-                    !v.is_finite() || v <= 0.0
-                }),
-                MaskKind::F32 => mask_plane.chunks_exact(4).any(|c| {
-                    let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                    !v.is_finite() || v <= 0.0
-                }),
-                MaskKind::U(n) => mask_plane
-                    .chunks_exact(n)
-                    .any(|c| c.iter().all(|&b| b == 0)),
-                MaskKind::I8 => mask_plane.iter().any(|&b| (b as i8) <= 0),
-                MaskKind::I16 => mask_plane
-                    .chunks_exact(2)
-                    .any(|c| i16::from_le_bytes([c[0], c[1]]) <= 0),
-                MaskKind::I32 => mask_plane
-                    .chunks_exact(4)
-                    .any(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) <= 0),
-                MaskKind::I64 => mask_plane.chunks_exact(8).any(|c| {
-                    i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) <= 0
-                }),
-            }
-        }
-        // Conservative default for formats whose alpha/nodata mask is not cheaply inspected
-        // here (WebP, JPEG, GeoTIFF, JXL): assume unfilled pixels may remain so the caller
-        // falls back to the unpruned scene list rather than silently dropping rear scenes.
-        _ => true,
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1878,13 +1734,11 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
             format: treq.format,
             unscale: treq.unscale,
         };
-        let (raw, failed) = tiler
-            .render_mosaic_scenes_style_with_report(scenes, dispatch)
+        let (raw, failed, _, has_unfilled) = tiler
+            .render_mosaic_scenes_style_with_coverage(scenes, dispatch, true, probe_unfilled)
             .await?;
         failed_out.extend(failed);
-        let n_px = (treq.tile_size as usize) * (treq.tile_size as usize);
-        let has_unfilled_pixels = treq.style.terrain_nodata_fill().is_some()
-            || masked_output_has_unfilled_pixels(treq.format, &raw, n_px);
+        let has_unfilled_pixels = treq.style.terrain_nodata_fill().is_some() || has_unfilled;
         Ok(MosaicStyledTile {
             bytes: raw,
             has_unfilled_pixels,

@@ -348,7 +348,7 @@ fn zarr_rescale_cache_key(
         Some(ZarrAlg::Bitonal { threshold }) => format!("bitonal:{:08x}", threshold.to_bits()),
         Some(ZarrAlg::Ceil) => "ceil".into(),
         Some(ZarrAlg::Floor) => "floor".into(),
-        Some(ZarrAlg::Cast) => "cast".into(),
+        Some(ZarrAlg::Cast { target }) => format!("cast:{}", target.numpy_name()),
         _ => String::new(),
     };
     let nodata_frag = nodata.map_or_else(
@@ -733,8 +733,8 @@ async fn resolve_zarr_rescale_with_caps(
                                     Some(ZarrAlg::Floor) => {
                                         f64::from((final_v.floor() as i64) as u8)
                                     }
-                                    Some(ZarrAlg::Cast) => {
-                                        f64::from((final_v.trunc() as i64) as u8)
+                                    Some(ZarrAlg::Cast { target }) => {
+                                        crate::array_type::astype_exact_f64(target, final_v)
                                     }
                                     Some(ZarrAlg::Bitonal { threshold }) => {
                                         if final_v > f64::from(threshold) {

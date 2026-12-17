@@ -213,6 +213,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                         fmt,
                         &plan,
                         false,
+                        false,
                     )
                     .await?
                     .output);

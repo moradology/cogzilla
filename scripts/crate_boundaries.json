@@ -128,11 +128,7 @@
     "frontend_direct_lower_crate_deps": 0
   },
   "legacy_caller_allowlists": {
-    "ExecutionReceipt::from_render_path": [
-      "crates/cogzilla-tiler/src/bbox/mod.rs::render_bbox_style_with_ortho_and_affine",
-      "crates/cogzilla-tiler/src/bbox/mod.rs::render_bbox_to_slab_with_ortho_and_affine",
-      "crates/cogzilla-tiler/src/cog_reader.rs::render_cog_slice_with_receipt"
-    ],
+    "ExecutionReceipt::from_render_path": [],
     "coalescer.submit": [
       "crates/cogzilla-tiler/src/gpu_backend/dem_terrain.rs::try_render_bbox_dem_shaded_relief_f32_input",
       "crates/cogzilla-tiler/src/gpu_backend/dem_terrain.rs::try_render_bbox_terrain_f32_input",
@@ -142,7 +138,6 @@
       "crates/cogzilla-tiler/src/gpu_backend/speckle_rgb.rs::try_render_bbox_lupton_rgb_f32"
     ],
     "may_be_f32_array": [
-      "crates/cogzilla-api/src/http/array_resolve.rs::cog_array_in_its_type",
       "crates/cogzilla-api/src/http/array_resolve.rs::stac_items_array_in_its_type",
       "crates/cogzilla-api/src/http/array_resolve.rs::stac_source_array_in_its_type",
       "crates/cogzilla-api/src/http/stac/mod.rs::handle",

@@ -68,8 +68,7 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
     let typed = matches!(array_asked(pq, None), Some(ArrayAsked::Typed(..)));
     let primary_jxl_kind: std::sync::OnceLock<Option<ScientificJxlKind>> =
         std::sync::OnceLock::new();
-    let wrap_err: std::sync::Mutex<Option<TilerError>> = std::sync::Mutex::new(None);
-    let out = composite_ops::render_mosaic_scenes_bbox_composite(
+    composite_ops::render_mosaic_scenes_bbox_composite(
         &engine.tiler,
         scenes,
         bbox,
@@ -121,7 +120,7 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
             };
             let nodata = resolve_mosaic_nodata(pq, &common);
             let jxl_kind = primary_jxl_kind.get().copied().flatten();
-            match try_wrap_geotiff_fmt_with_nodata(
+            try_wrap_geotiff_fmt_with_nodata(
                 data,
                 ct,
                 f,
@@ -133,26 +132,10 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
                 pq.return_mask,
                 nodata.as_deref(),
                 gt_opts,
-            ) {
-                Ok(b) => b,
-                Err(e) => {
-                    if let Ok(mut slot) = wrap_err.lock()
-                        && slot.is_none()
-                    {
-                        *slot = Some(e);
-                    }
-                    Bytes::new()
-                }
-            }
+            )
         },
     )
-    .await?;
-    if let Ok(mut slot) = wrap_err.lock()
-        && let Some(e) = slot.take()
-    {
-        return Err(e);
-    }
-    Ok(out)
+    .await
 }
 
 pub(super) async fn compute_mosaic_empty_polygon_stats(

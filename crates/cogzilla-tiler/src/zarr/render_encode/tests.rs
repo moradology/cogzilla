@@ -720,12 +720,18 @@ fn encode_zarr_plane_typed_handles_pointwise_algs_expr_styling_and_formats() {
     assert_eq!(&body[0..4], &[1, 3, 0, 255]);
     assert_eq!(&body[4..8], &[255, 255, 0, 255]);
 
-    // #3297 wrapping check: 843.04 -> floor=75, ceil=76, cast=75.
+    // #3297 / #3355 wrapping check: 843.04 -> floor=75, ceil=76, default cast(uint8)=75,
+    // explicit cast(int16)=843 (<i2).
     let wrap_plane = [843.04_f32, 843.04, 843.04, 843.04];
     for (alg, exp) in [
         (ZarrAlg::Floor, 75u8),
         (ZarrAlg::Ceil, 76u8),
-        (ZarrAlg::Cast, 75u8),
+        (
+            ZarrAlg::Cast {
+                target: SampleType::Uint8,
+            },
+            75u8,
+        ),
     ] {
         let npy = encode_zarr_plane_typed(
             &wrap_plane,
@@ -744,9 +750,52 @@ fn encode_zarr_plane_typed_handles_pointwise_algs_expr_styling_and_formats() {
         )
         .unwrap();
         let (hdr, body) = parse_npy(&npy);
-        assert!(hdr.contains("|u1"));
+        assert!(hdr.contains("|u1"), "expected uint8 NPY: {hdr}");
         assert_eq!(&body[0..4], &[exp; 4]);
     }
+    let npy_i16 = encode_zarr_plane_typed(
+        &wrap_plane,
+        2,
+        2,
+        bounds,
+        4326,
+        &opts,
+        &ZarrRenderSpec {
+            alg: Some(ZarrAlg::Cast {
+                target: SampleType::Int16,
+            }),
+            ..ZarrRenderSpec::default()
+        },
+        OutputFormat::Npy,
+        SampleType::Float32,
+        false,
+    )
+    .unwrap();
+    let (hdr_i16, body_i16) = parse_npy(&npy_i16);
+    assert!(
+        hdr_i16.contains("<i2"),
+        "explicit int16 cast must emit <i2 (#3355): {hdr_i16}"
+    );
+    let i16_vals: Vec<i16> = body_i16[0..8]
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    assert_eq!(i16_vals, vec![843i16; 4]);
+
+    // 32-bit modular wrap and >i32::MAX uint8 wrap (#3355):
+    // -1 -> uint32 = 4294967295, 2147483648 -> int32 = -2147483648, 2147483648 -> uint8 = 0.
+    assert_eq!(
+        crate::array_type::astype_exact_f64(SampleType::Uint32, -1.0),
+        4_294_967_295.0
+    );
+    assert_eq!(
+        crate::array_type::astype_exact_f64(SampleType::Int32, 2_147_483_648.0),
+        -2_147_483_648.0
+    );
+    assert_eq!(
+        crate::array_type::astype_exact_f64(SampleType::Uint8, 2_147_483_648.0),
+        0.0
+    );
 
     // Bitonal via unstyled NPY (#3297: uint8 0/255).
     let spec_bitonal = ZarrRenderSpec {
@@ -1257,4 +1306,17 @@ fn zarr_hillshade_cpu_npy_header_is_uint8_baseline() {
         hdr.contains("'|u1'"),
         "CPU Zarr hillshade NPY must emit uint8 ('|u1'), got header: {hdr}"
     );
+    // Shared CPU/GPU scalar NPY sink honors `ZarrAlg::output_dtype` consistently.
+    let shared_npy = encode_zarr_scalar_npy_for_spec(&[128.0_f32], 1, 1, &spec, false);
+    assert!(parse_npy(&shared_npy).0.contains("'|u1'"));
+    let slope_spec = ZarrRenderSpec {
+        alg: Some(ZarrAlg::DemStencil {
+            alg: cogzilla_kernel::DemAlgorithm::Slope { z_factor: 1.0 },
+            default_rescale: (0.0, 90.0),
+            default_cmap: None,
+        }),
+        ..Default::default()
+    };
+    let slope_npy = encode_zarr_scalar_npy_for_spec(&[12.5_f32], 1, 1, &slope_spec, false);
+    assert!(parse_npy(&slope_npy).0.contains("'<f4'"));
 }

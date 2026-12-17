@@ -172,6 +172,7 @@ pub fn array_in_its_type_rounded<'a>(
         Some(round) => astype(kind, round(v)),
         None => v,
     };
+    let nodata_fill = nodata_fill.into();
     let typed = if is_geotiff(&data) {
         #[cfg(feature = "writer")]
         {
@@ -187,6 +188,20 @@ pub fn array_in_its_type_rounded<'a>(
         #[cfg(not(feature = "writer"))]
         {
             None
+        }
+    } else if kind == SampleType::Float32 {
+        match cogzilla_kernel::retype_f32_npy_in_place_with(data, mask, nodata_fill, prepare) {
+            Ok(in_place) => return in_place,
+            Err(shared_or_other) => {
+                let retyped = cogzilla_kernel::retype_f32_npy_with(
+                    &shared_or_other,
+                    kind,
+                    mask,
+                    nodata_fill,
+                    prepare,
+                );
+                return retyped.unwrap_or_else(|| fallback(shared_or_other));
+            }
         }
     } else {
         cogzilla_kernel::retype_f32_npy_with(&data, kind, mask, nodata_fill, prepare)
@@ -915,7 +930,13 @@ mod compat {
                 encode_geotiff_rgba_with_options(w, h, &data, bbox, epsg, return_mask, tiff_options)
             }
         } else if ct == "image/png" && matches!(fmt, OutputFormat::Npy) {
-            if data.starts_with(b"\x89PNG") {
+            // Require a valid PNG signature + IHDR chunk (minimum PNG is 33+ bytes) so raw f32
+            // buffers (even 1-float `0x474e5089` or 2-float `0x474e5089, 0x0a1a0a0d`) cannot
+            // masquerade as pre-encoded PNG (#3352).
+            if data.len() >= 33
+                && data.starts_with(b"\x89PNG\r\n\x1a\n")
+                && &data[12..16] == b"IHDR"
+            {
                 return Ok(data);
             }
             if let Some((shape, start)) = cogzilla_raster::f32_npy_shape(&data)

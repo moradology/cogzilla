@@ -344,6 +344,58 @@ async fn end_to_end_pluggable_store_hooks_and_custom_dataset() {
     let val = f32::from_le_bytes(body[0..4].try_into().unwrap());
     assert!((val - 80.0).abs() < 1e-4, "expected 25*3+5=80, got {val}");
 
+    // POST /cog/feature/4x4.f32 must run registered custom algorithms for BOTH shape_mask=true and false (#3352).
+    let rect_geojson =
+        r#"{"type":"Polygon","coordinates":[[[-10,40],[-9,40],[-9,41],[-10,41],[-10,40]]]}"#;
+    for shape_mask in ["true", "false"] {
+        let uri = format!(
+            "/cog/feature/4x4.f32?url=mem://allowed/scene.tif&algorithm=gain_offset&algorithm_params=%7B%22gain%22%3A3.0%2C%22offset%22%3A5.0%7D&shape_mask={shape_mask}"
+        );
+        let req = Request::builder()
+            .method(hyper::Method::POST)
+            .uri(&uri)
+            .header("content-type", "application/json")
+            .body(http_body_util::Full::new(Bytes::from_static(
+                rect_geojson.as_bytes(),
+            )))
+            .unwrap();
+        let resp = api.handle(req).await;
+        assert_eq!(resp.status(), StatusCode::OK, "shape_mask={shape_mask}");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.len(), 4 * 4 * 4);
+        let center = f32::from_le_bytes(body[5 * 4..6 * 4].try_into().unwrap());
+        assert!(
+            (center - 80.0).abs() < 1e-4,
+            "shape_mask={shape_mask}: expected 25*3+5=80, got {center}"
+        );
+    }
+
+    // Triangle covering only the lower-left half: exterior top-right pixel must be NaN with shape_mask=true.
+    let tri_geojson = r#"{"type":"Polygon","coordinates":[[[-10,40],[-9,40],[-10,41],[-10,40]]]}"#;
+    let uri_tri = "/cog/feature/4x4.f32?url=mem://allowed/scene.tif&algorithm=gain_offset&algorithm_params=%7B%22gain%22%3A3.0%2C%22offset%22%3A5.0%7D&shape_mask=true";
+    let req_tri = Request::builder()
+        .method(hyper::Method::POST)
+        .uri(uri_tri)
+        .header("content-type", "application/json")
+        .body(http_body_util::Full::new(Bytes::from_static(
+            tri_geojson.as_bytes(),
+        )))
+        .unwrap();
+    let resp_tri = api.handle(req_tri).await;
+    assert_eq!(resp_tri.status(), StatusCode::OK);
+    let body_tri = resp_tri.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body_tri.len(), 4 * 4 * 4);
+    let top_right = f32::from_le_bytes(body_tri[3 * 4..4 * 4].try_into().unwrap());
+    let bottom_left = f32::from_le_bytes(body_tri[12 * 4..13 * 4].try_into().unwrap());
+    assert!(
+        top_right.is_nan(),
+        "exterior pixel must be masked to NaN, got {top_right}"
+    );
+    assert!(
+        (bottom_left - 80.0).abs() < 1e-4,
+        "interior triangle pixel must be 80, got {bottom_left}"
+    );
+
     // Unknown colormap and malformed algorithm_params are still rejected cleanly.
     let (st, _, _) = get(
         &api,

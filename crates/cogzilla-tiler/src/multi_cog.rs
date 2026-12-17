@@ -461,8 +461,6 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
     ) -> impl std::future::Future<Output = Result<crate::plan::EncodedOutput, TilerError>>
     + cogzilla_io::MaybeSend {
         let this = self.clone();
-        let ctx = Arc::clone(&self.ctx);
-        let cogs = self.cogs.clone();
         let geobox = geobox.clone();
         let plan = plan.clone();
         async move {
@@ -470,8 +468,8 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 return crate::reader::render_via_read(&this, &geobox, &plan).await;
             }
             let (out, _) = crate::cog_reader::render_cog_slice_with_receipt(
-                &ctx,
-                &cogs,
+                &this.ctx,
+                &this.cogs,
                 &geobox,
                 &plan,
                 crate::cog_reader::CogRenderMode::Multi,
@@ -571,32 +569,28 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                     "MultiCogReader requires at least one COG".into(),
                 ));
             }
-            let futs = cogs.iter().map(|cog| {
-                let ctx = Arc::clone(&ctx);
-                let cog = Arc::clone(cog);
-                let opts = opts.clone();
-                async move {
-                    let cog = ctx.with_nodata(&cog, opts.nodata_override);
-                    crate::statistics::compute_statistics_with_options_and_ortho(
-                        &ctx,
-                        &cog,
-                        opts.max_size,
-                        None,
-                        opts.unscale,
-                        None,
-                        &opts.stats,
-                        &opts.ortho,
-                    )
-                    .await
-                }
-            });
-            let results = futures_util::future::try_join_all(futs).await?;
+            let cogs: Vec<Arc<OpenedCog>> = cogs
+                .iter()
+                .map(|c| ctx.with_nodata(c, opts.nodata_override))
+                .collect();
+            // `ctx.with_nodata` already normalized `opts.nodata_override` onto each COG view, so
+            // pass `None` here to match HTTP's `effective_nodata_override` and avoid double-masking
+            // (e.g. rounded f64 comparisons in `statistics/expr.rs`).
+            let json = crate::statistics::compute_cog_stack_statistics(
+                &ctx,
+                &cogs,
+                opts.max_size,
+                None,
+                opts.unscale,
+                None,
+                &opts.stats,
+                &opts.ortho,
+            )
+            .await?;
             let mut bands = std::collections::BTreeMap::new();
-            for (i, json) in results.into_iter().enumerate() {
-                if let Some(obj) = json.as_object()
-                    && let Some((_, v)) = obj.iter().next()
-                {
-                    bands.insert(format!("b{}", i + 1), crate::reader::json_to_band_stats(v));
+            if let Some(obj) = json.as_object() {
+                for (k, v) in obj {
+                    bands.insert(k.clone(), crate::reader::json_to_band_stats(v));
                 }
             }
             Ok(crate::plan::DatasetStatistics { bands })

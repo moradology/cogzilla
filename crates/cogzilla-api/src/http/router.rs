@@ -421,6 +421,9 @@ where
     if as_page.is_some() {
         req.headers_mut().remove(IF_NONE_MATCH);
     }
+    let retry_trusted_prefix = (is_get_or_head && !is_control_plane)
+        .then(|| req.extensions().get::<super::TrustedPathPrefix>().cloned())
+        .flatten();
     let retry_headers = (is_get_or_head && !is_control_plane).then(|| {
         let hdrs = req.headers();
         std::array::from_fn::<Vec<HeaderValue>, 6, _>(|i| {
@@ -452,6 +455,9 @@ where
                 for v in vals {
                     retry_req.headers_mut().append(&name, v);
                 }
+            }
+            if let Some(prefix) = retry_trusted_prefix {
+                retry_req.extensions_mut().insert(prefix);
             }
             r = match upstream_wait {
                 Some(t) => {

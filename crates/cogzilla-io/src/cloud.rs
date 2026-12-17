@@ -1548,9 +1548,7 @@ where
     let range_hdr = range_hdr_override
         .map(str::to_string)
         .or_else(|| range.map(|(start, end)| format!("bytes={start}-{}", end.saturating_sub(1))));
-    let strong_etag = validator
-        .and_then(|v| v.etag.as_deref())
-        .filter(|e| !e.trim_start().starts_with("W/"));
+    let strong_etag = validator.and_then(crate::error::RemoteValidator::strong_etag);
     let shape_override =
         range_hdr_override.map(|r| crate::range_classify::parse_range_header_shape(Some(r)));
     crate::retry::execute_get_with_shape_and_retry(

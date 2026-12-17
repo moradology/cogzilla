@@ -2829,3 +2829,61 @@ fn builder_env_defaults_and_warnings() {
     }
     assert!(!stderr.contains("warning: COGZILLA_MAX_UPSTREAM_ORIGINS="));
 }
+
+#[test]
+fn merge_remote_fetch_error_source_changed_and_cancelled_precedence_3357() {
+    use super::block_fetch::merge_remote_fetch_error;
+
+    let transient = || IoError::HttpStatus {
+        status: 503,
+        url: "https://example.test/a.tif".into(),
+    };
+    let changed = || IoError::SourceChanged {
+        url: "https://example.test/a.tif".into(),
+    };
+    let cancelled = || IoError::Work(cogzilla_rt::WorkError::Cancelled);
+
+    // Order 1: transient first, then SourceChanged -> SourceChanged wins.
+    let mut slot = None;
+    merge_remote_fetch_error(&mut slot, transient());
+    merge_remote_fetch_error(&mut slot, changed());
+    assert!(matches!(
+        slot.as_ref().map(IoError::root),
+        Some(IoError::SourceChanged { .. })
+    ));
+
+    // Order 2: SourceChanged first, then transient -> SourceChanged stays.
+    let mut slot = None;
+    merge_remote_fetch_error(&mut slot, changed());
+    merge_remote_fetch_error(&mut slot, transient());
+    assert!(matches!(
+        slot.as_ref().map(IoError::root),
+        Some(IoError::SourceChanged { .. })
+    ));
+
+    // Shared-wrapped SourceChanged also takes precedence over transient.
+    let mut slot = None;
+    merge_remote_fetch_error(&mut slot, transient());
+    merge_remote_fetch_error(&mut slot, IoError::Shared(Arc::new(changed())));
+    assert!(matches!(
+        slot.as_ref().map(IoError::root),
+        Some(IoError::SourceChanged { .. })
+    ));
+
+    // Cancellation is always terminal in both orders.
+    let mut slot = None;
+    merge_remote_fetch_error(&mut slot, changed());
+    merge_remote_fetch_error(&mut slot, cancelled());
+    assert_eq!(
+        slot.as_ref().map(IoError::kind),
+        Some(crate::error::ErrorKind::Cancelled)
+    );
+
+    let mut slot = None;
+    merge_remote_fetch_error(&mut slot, cancelled());
+    merge_remote_fetch_error(&mut slot, changed());
+    assert_eq!(
+        slot.as_ref().map(IoError::kind),
+        Some(crate::error::ErrorKind::Cancelled)
+    );
+}

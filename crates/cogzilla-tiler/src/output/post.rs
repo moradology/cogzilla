@@ -79,7 +79,8 @@ pub(crate) struct PostCompositePicture<'a> {
 impl PostCompositePicture<'_> {
     /// Allocate a zero-initialized `RGBA8` canvas, execute the single `PostPaint` kernel, and
     /// apply `PostFinish` exactly once.
-    #[cfg(feature = "mosaic")]
+    #[cfg(any(feature = "mosaic", feature = "zarr"))]
+    #[inline(never)]
     pub(crate) fn paint_rgba(self) -> Vec<u8> {
         let mut rgba = vec![0u8; self.npix * 4];
         self.paint_into(&mut rgba);
@@ -88,8 +89,9 @@ impl PostCompositePicture<'_> {
 
     /// Paint into a caller-provided zero-initialized `RGBA8` buffer (`rgba.len() == npix * 4`)
     /// and apply `PostFinish` exactly once.
+    #[inline(never)]
     pub(crate) fn paint_into(self, rgba: &mut [u8]) {
-        assert_eq!(rgba.len(), self.npix * 4);
+        debug_assert_eq!(rgba.len(), self.npix * 4);
         match self.paint {
             PostPaint::Scalar {
                 rescale,

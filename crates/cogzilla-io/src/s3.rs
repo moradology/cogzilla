@@ -1552,9 +1552,7 @@ async fn fetch_s3_query_inner(
     validator: Option<&crate::error::RemoteValidator>,
 ) -> Result<crate::error::RangeResponse, IoError> {
     let _upstream_wait = crate::upstream_wait::track_upstream_wait();
-    let strong_etag = validator
-        .and_then(|v| v.etag.as_deref())
-        .filter(|e| !e.trim_start().starts_with("W/"));
+    let strong_etag = validator.and_then(crate::error::RemoteValidator::strong_etag);
     let shape = crate::range_classify::parse_range_header_shape(range_header);
     let mut state = S3AttemptState::new(ctx, bucket);
     loop {

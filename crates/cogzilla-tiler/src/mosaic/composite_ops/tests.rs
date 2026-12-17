@@ -198,7 +198,7 @@ async fn bbox_composite_empty_scenes_and_all_unreadable_return_errors() {
         |_, _| Ok(None),
         |_| ResampleMode::Nearest,
         simple_paint_fn,
-        |b, _, _| b,
+        |b, _, _| Ok(b),
     )
     .await
     .expect_err("empty scenes must return NotFound");
@@ -222,7 +222,7 @@ async fn bbox_composite_empty_scenes_and_all_unreadable_return_errors() {
         |_, _| Ok(None),
         |_| ResampleMode::Nearest,
         simple_paint_fn,
-        |b, _, _| b,
+        |b, _, _| Ok(b),
     )
     .await
     .expect_err("unreadable scenes must return error");
@@ -263,7 +263,7 @@ async fn bbox_composite_empty_scenes_and_all_unreadable_return_errors() {
             |_, _| Ok(None),
             |_| ResampleMode::Nearest,
             simple_paint_fn,
-            |b, _, _| b,
+            |b, _, _| Ok(b),
         )
         .await
         .unwrap();
@@ -291,7 +291,7 @@ async fn bbox_composite_empty_scenes_and_all_unreadable_return_errors() {
             |_, _| Ok(None),
             |_| ResampleMode::Nearest,
             simple_paint_fn,
-            |b, _, _| b,
+            |b, _, _| Ok(b),
         )
         .await
         .unwrap_err();
@@ -340,7 +340,7 @@ async fn bbox_composite_rejects_multiband_and_exprmulti_for_visual_output() {
         |_, _| Ok(None),
         |_| ResampleMode::Nearest,
         simple_paint_fn,
-        |b, _, _| b,
+        |b, _, _| Ok(b),
     )
     .await
     .expect_err("MultiBand on visual output should be rejected");
@@ -374,7 +374,7 @@ async fn bbox_composite_rejects_multiband_and_exprmulti_for_visual_output() {
         |_, _| Ok(None),
         |_| ResampleMode::Nearest,
         simple_paint_fn,
-        |b, _, _| b,
+        |b, _, _| Ok(b),
     )
     .await
     .expect_err("ExprMulti on visual output should be rejected");
@@ -422,7 +422,7 @@ async fn bbox_composite_single_scene_first_fast_path_and_wrap_output() {
             assert_eq!(f, OutputFormat::RawF32);
             assert!(is_raw);
             wrapped_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            b
+            Ok(b)
         },
     )
     .await
@@ -491,7 +491,7 @@ async fn bbox_composite_multi_scene_rgba_first_fills_holes_skips_failed_and_earl
         |_, _| Ok(None),
         |_| ResampleMode::Nearest,
         simple_paint_fn,
-        |b, _, _| b,
+        |b, _, _| Ok(b),
     )
     .await
     .expect("multi-scene RGBA first should succeed");
@@ -563,7 +563,7 @@ async fn bbox_composite_multi_scene_f64_first_and_npy_f64() {
         |_, _| Ok(None),
         |_| ResampleMode::Nearest,
         simple_paint_fn,
-        |b, _, _| b,
+        |b, _, _| Ok(b),
     )
     .await
     .expect("RawF64 first should succeed");
@@ -599,7 +599,7 @@ async fn bbox_composite_multi_scene_f64_first_and_npy_f64() {
         |_, _| Ok(None),
         |_| ResampleMode::Nearest,
         simple_paint_fn,
-        |b, _, _| b,
+        |b, _, _| Ok(b),
     )
     .await
     .expect("NpyF64 first should succeed");
@@ -646,7 +646,7 @@ async fn bbox_composite_multi_scene_f64_mean_and_count_with_poly_mask() {
         |_, _| Ok(None),
         |_| ResampleMode::Nearest,
         simple_paint_fn,
-        |b, _, _| b,
+        |b, _, _| Ok(b),
     )
     .await
     .expect("RawF64 mean should succeed");
@@ -689,7 +689,7 @@ async fn bbox_composite_multi_scene_f64_mean_and_count_with_poly_mask() {
         |_, _| Ok(None),
         |_| ResampleMode::Nearest,
         simple_paint_fn,
-        |b, _, _| b,
+        |b, _, _| Ok(b),
     )
     .await
     .expect("RawF64 count with poly_mask should succeed");
@@ -727,7 +727,7 @@ async fn bbox_composite_multi_scene_f64_mean_and_count_with_poly_mask() {
         |_, _| Ok(None),
         |_| ResampleMode::Nearest,
         simple_paint_fn,
-        |b, _, _| b,
+        |b, _, _| Ok(b),
     )
     .await
     .expect("NpyF64 count should succeed");
@@ -774,7 +774,7 @@ async fn bbox_composite_f32_fold_mean_count_poly_mask_npy_and_visual_paint() {
         |_, _| Ok(None),
         |_| ResampleMode::Nearest,
         simple_paint_fn,
-        |b, _, _| b,
+        |b, _, _| Ok(b),
     )
     .await
     .expect("RawF32 mean should succeed");
@@ -814,7 +814,7 @@ async fn bbox_composite_f32_fold_mean_count_poly_mask_npy_and_visual_paint() {
         |_, _| Ok(None),
         |_| ResampleMode::Nearest,
         simple_paint_fn,
-        |b, _, _| b,
+        |b, _, _| Ok(b),
     )
     .await
     .expect("Npy mean should succeed");
@@ -840,7 +840,7 @@ async fn bbox_composite_f32_fold_mean_count_poly_mask_npy_and_visual_paint() {
         |_, _| Ok(None),
         |_| ResampleMode::Nearest,
         simple_paint_fn,
-        |b, _, _| b,
+        |b, _, _| Ok(b),
     )
     .await
     .expect("RawF32 count with poly_mask should succeed");
@@ -875,7 +875,7 @@ async fn bbox_composite_f32_fold_mean_count_poly_mask_npy_and_visual_paint() {
         |_, _| Ok(None),
         |_| ResampleMode::Nearest,
         simple_paint_fn,
-        |b, _, _| b,
+        |b, _, _| Ok(b),
     )
     .await
     .expect("RawRgba mean should succeed");
@@ -931,7 +931,7 @@ async fn bbox_composite_by_last_band_auto_promotes_and_selects_highest() {
         |_, _| Ok(None),
         |_| ResampleMode::Nearest,
         simple_paint_fn,
-        |b, _, _| b,
+        |b, _, _| Ok(b),
     )
     .await
     .expect("Selection::LastBandHigh should succeed");
@@ -1587,7 +1587,7 @@ async fn composite_bbox_and_stats_parity_quality_expr_mixed_dtype_and_last_asset
             |_, _| Ok(None),
             |_| ResampleMode::Nearest,
             simple_paint_fn,
-            |b, _, _| b,
+            |b, _, _| Ok(b),
         )
         .await
         .unwrap()
@@ -1826,7 +1826,7 @@ async fn configured_first_mosaic_admits_scene_and_aborts_on_budget_denial() {
             |_, _| Ok(None),
             |_| ResampleMode::Nearest,
             simple_paint_fn,
-            |b, _, _| b,
+            |b, _, _| Ok(b),
         )
         .await;
         // One f64 accumulator, one raw scene, fill mask and carried f32 alpha.
@@ -1919,7 +1919,7 @@ async fn cancelled_mosaic_fold_releases_admitted_scene() {
             |_, _| Ok(None),
             |_| ResampleMode::Nearest,
             simple_paint_fn,
-            |b, _, _| b,
+            |b, _, _| Ok(b),
         ),
     )
     .await;
@@ -1965,7 +1965,7 @@ async fn single_terrain_scene_fills_missing_heights_on_direct_render() {
         simple_paint_fn,
         |b, _, direct| {
             assert!(direct);
-            b
+            Ok(b)
         },
     )
     .await
@@ -2171,7 +2171,7 @@ async fn mosaic_first_typed_canvas_widens_only_for_reached_scenes() {
             |_, _| Ok(None),
             |_| ResampleMode::Nearest,
             simple_paint_fn,
-            |b, _, _| b,
+            |b, _, _| Ok(b),
         )
         .await
         .unwrap();

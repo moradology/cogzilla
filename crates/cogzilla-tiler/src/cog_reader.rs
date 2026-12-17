@@ -118,6 +118,15 @@ impl<S: CogBlockStore> CogReader<S> {
         geobox: &GeoBox,
         plan: &RenderPlan,
     ) -> Result<(EncodedOutput, crate::dispatch::ExecutionReceipt), TilerError> {
+        if plan.custom_algorithm.is_some() {
+            let out = crate::reader::render_via_read(self, geobox, plan).await?;
+            return Ok((
+                out,
+                crate::dispatch::ExecutionReceipt::generic(
+                    crate::dispatch::GpuDecision::NotAttempted,
+                ),
+            ));
+        }
         render_cog_slice_with_receipt(
             &self.ctx,
             std::slice::from_ref(&self.cog),
@@ -226,6 +235,7 @@ async fn try_auto_jpeg_passthrough_inner<S: CogBlockStore>(
     if plan.buffer_px != 0
         || effective_nodata.is_some()
         || plan.custom_colormap.is_some()
+        || plan.custom_algorithm.is_some()
         || plan.color_formula.is_some()
     {
         return Ok(None);
@@ -513,13 +523,13 @@ pub(crate) async fn render_cog_slice_with_receipt<S: CogBlockStore>(
 ) -> Result<(EncodedOutput, crate::dispatch::ExecutionReceipt), TilerError> {
     use crate::output::product::ValidatedProduct;
 
-    let (product, geobox) = crate::reader::prepare_render_target(geobox, plan)?;
-    let grid = crate::plan::grid::ValidatedGrid::try_new(&geobox)?;
     if raw_cogs.is_empty() {
         return Err(TilerError::BadRequest(
             "MultiCogReader requires at least one COG".into(),
         ));
     }
+    let (product, geobox) = crate::reader::prepare_render_target(geobox, plan)?;
+    let grid = crate::plan::grid::ValidatedGrid::try_new(&geobox)?;
     let cogs: Vec<Arc<OpenedCog>> = raw_cogs
         .iter()
         .map(|c| ctx.with_nodata(c, plan.nodata_override))
@@ -546,8 +556,12 @@ pub(crate) async fn render_cog_slice_with_receipt<S: CogBlockStore>(
             let tile_bbox = grid.require_axis_aligned(ctx_label)?;
             let out =
                 render_cog_vector(ctx, &cogs, &geobox, tile_bbox, plan, effective_nodata).await?;
-            let receipt = crate::dispatch::ExecutionReceipt::from_render_path(out.path);
-            return Ok((out, receipt));
+            return Ok((
+                out,
+                crate::dispatch::ExecutionReceipt::fused_cpu(
+                    crate::dispatch::GpuDecision::NotAttempted,
+                ),
+            ));
         }
     }
 
@@ -659,17 +673,12 @@ pub(crate) async fn render_cog_slice_with_receipt<S: CogBlockStore>(
                         .await?
                 }
                 CogRenderMode::Multi => {
-                    let (bytes, path) = ctx
-                        .render_multi_cog_tile_style_with_ortho_and_path(
-                            &cogs,
-                            dispatch,
-                            &plan.ortho,
-                        )
-                        .await?;
-                    (
-                        bytes,
-                        crate::dispatch::ExecutionReceipt::from_render_path(path),
+                    ctx.render_multi_cog_tile_style_with_ortho_and_receipt(
+                        &cogs,
+                        dispatch,
+                        &plan.ortho,
                     )
+                    .await?
                 }
             };
             return Ok((
@@ -1051,9 +1060,6 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         let geobox = geobox.clone();
         let plan = plan.clone();
         async move {
-            if plan.custom_algorithm.is_some() {
-                return crate::reader::render_via_read(&reader, &geobox, &plan).await;
-            }
             let (out, _receipt) = reader.render_with_receipt(&geobox, &plan).await?;
             Ok(out)
         }

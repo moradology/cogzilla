@@ -211,16 +211,10 @@ pub(crate) async fn render_bbox_style_with_ortho_and_affine<S: CogBlockStore>(
     dst_affine: Option<cogzilla_raster::Affine2D>,
 ) -> Result<(Bytes, crate::dispatch::ExecutionReceipt), TilerError> {
     if cogs.len() > 1 && !self::grid::cogs_share_base_grid(cogs) {
-        let bytes = Box::pin(
-            self::mixed_grid::render_asset_slots_bbox_with_ortho_and_affine(
-                engine, cogs, req, None, dst_affine,
-            ),
-        )
-        .await?;
-        return Ok((
-            bytes,
-            crate::dispatch::ExecutionReceipt::from_render_path(crate::plan::RenderPath::FusedCpu),
-        ));
+        return Box::pin(self::mixed_grid::render_asset_slots_bbox_with_receipt(
+            engine, cogs, req, None, dst_affine,
+        ))
+        .await;
     }
     self::core::render_same_grid_bbox_with_ortho_and_affine(engine, cogs, req, dst_affine).await
 }
@@ -240,16 +234,12 @@ pub(crate) async fn render_bbox_to_slab_with_ortho_and_affine<S: CogBlockStore>(
     TilerError,
 > {
     if cogs.len() > 1 && !self::grid::cogs_share_base_grid(cogs) {
-        let slab = Box::pin(
-            self::mixed_grid::render_asset_slots_bbox_to_slab_with_ortho_and_affine(
+        return Box::pin(
+            self::mixed_grid::render_asset_slots_bbox_to_slab_with_receipt(
                 engine, cogs, req, None, dst_affine,
             ),
         )
-        .await?;
-        return Ok((
-            slab,
-            crate::dispatch::ExecutionReceipt::from_render_path(crate::plan::RenderPath::FusedCpu),
-        ));
+        .await;
     }
     self::core::render_same_grid_bbox_to_slab_with_ortho_and_affine(engine, cogs, req, dst_affine)
         .await

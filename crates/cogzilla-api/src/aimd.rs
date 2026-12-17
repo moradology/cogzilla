@@ -128,31 +128,25 @@ impl WorkloadClass {
         // - `/collections/{collection_id}/items/{item_id}/{op}/...`
         // - `/{cog|stac|zarr|pmtiles|mosaicjson}/{op}/...`
         let op = match first {
-            "mosaic" => match second {
-                None | Some("register") => return Self::Metadata,
-                Some("tiles") => "tiles",
-                Some(_) => match third {
-                    Some(op) => op,
-                    None => return Self::Metadata,
-                },
+            "mosaic" => match (second, third) {
+                (None, _) | (Some("register"), None) => return Self::Metadata,
+                (Some("tiles"), _) => "tiles",
+                (Some(_), Some(op)) => op,
+                (Some(_), None) => return Self::Metadata,
             },
-            "datasets" => match second {
-                None | Some("list" | "register") => return Self::Metadata,
-                Some(_) => match third {
-                    Some(op) => op,
-                    None => return Self::Metadata,
-                },
+            "datasets" => match (second, third) {
+                (None, _) | (Some("list" | "register"), None) => return Self::Metadata,
+                (Some(_), Some(op)) => op,
+                (Some(_), None) => return Self::Metadata,
             },
             "mosaicjson" => match second {
                 Some(op) => op,
                 None => return Self::Metadata,
             },
-            "searches" => match second {
-                None | Some("list" | "register") => return Self::Metadata,
-                Some(_) => match third {
-                    Some(op) => op,
-                    None => return Self::Metadata,
-                },
+            "searches" => match (second, third) {
+                (None, _) | (Some("list" | "register"), None) => return Self::Metadata,
+                (Some(_), Some(op)) => op,
+                (Some(_), None) => return Self::Metadata,
             },
             "collections" => match (second, third) {
                 (None, _) | (Some(_), None) => return Self::Metadata,

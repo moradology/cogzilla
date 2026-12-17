@@ -2266,3 +2266,135 @@ async fn aligned_jpeg_and_webp_passthrough_and_disqualifiers_zero_decodes_3359()
         );
     }
 }
+
+#[tokio::test]
+async fn render_and_render_with_receipt_match_on_custom_algorithm_and_skip_passthrough_3352() {
+    use crate::custom::{CustomAlgorithm, CustomAlgorithmInvocation};
+    use cogzilla_raster::Affine2D;
+    use cogzilla_tiff::Compression;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingPlusOne(Arc<AtomicUsize>);
+    impl CustomAlgorithm for CountingPlusOne {
+        fn name(&self) -> &str {
+            "counting_plus_one"
+        }
+        fn description(&self) -> Option<&str> {
+            Some("adds 1 to every f32 pixel and counts invocations")
+        }
+        fn execute(
+            &self,
+            input: &RasterBuffer,
+            _params: Option<&serde_json::Map<String, serde_json::Value>>,
+        ) -> Result<RasterBuffer, TilerError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let mut vals = input.band_f32_slice(0).expect("f32 band 0").to_vec();
+            for px in &mut vals {
+                if px.is_finite() {
+                    *px += 1.0;
+                }
+            }
+            let mut slab = cogzilla_raster::AlignedF32Slab::filled(vals.len(), 0.0);
+            slab.as_mut_slice().copy_from_slice(&vals);
+            Ok(RasterBuffer {
+                geobox: input.geobox.clone(),
+                storage: crate::buffer::RasterStorage::ContiguousChw {
+                    bands: 1,
+                    data: crate::buffer::RasterPlanes::F32(slab),
+                },
+                mask: input.mask.clone(),
+                band_meta: input.band_meta.clone(),
+            })
+        }
+    }
+
+    let store = MemoryByteStore::new();
+    let tif = cogzilla_tiff::fixture::GeoTiffBuilder::new(4, 4)
+        .bounds([0.0, 0.0, 4.0, 4.0])
+        .epsg(4326)
+        .build_f32_fn(1, |_, _, _| 7.0_f32);
+    store.insert("mem://p71_const7.tif", tif);
+    let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
+    let reader = CogReader::open(Arc::clone(&ctx), "mem://p71_const7.tif")
+        .await
+        .unwrap();
+    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 4).unwrap();
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut plan = RenderPlan::new(
+        RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 255.0),
+            colormap: ColormapName::Grayscale,
+        },
+        TilerOutputFormat::Raster(OutputFormat::RawF32),
+    );
+    plan.custom_algorithm = Some(CustomAlgorithmInvocation::new(Arc::new(CountingPlusOne(
+        Arc::clone(&count),
+    ))));
+
+    let out_render = reader.render(&geobox, &plan).await.unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let (out_receipt, receipt) = reader.render_with_receipt(&geobox, &plan).await.unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    assert_eq!(out_render.bytes, out_receipt.bytes);
+    assert_eq!(receipt.to_render_path(), RenderPath::Generic);
+    let vals: Vec<f32> = out_receipt
+        .bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    assert_eq!(vals, vec![8.0_f32; 16]);
+
+    // Custom algorithm must also disqualify public try_auto_jpeg_passthrough.
+    let tile = TileCoord::new(12, 655, 1583);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
+    let tile_size = 256u32;
+    let payload = b"\xFF\xD8\xFF\xE0\x00\x10JFIF_CUSTOM_ALG_GUARD\xFF\xD9";
+    let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(tile_size * 2, tile_size * 2)
+        .tile_size(tile_size, tile_size)
+        .bands(3)
+        .compression(Compression::Jpeg)
+        .photometric(6)
+        .pixel_to_crs(Affine2D {
+            a: (max_x - min_x) / tile_size as f64,
+            b: 0.0,
+            c: min_x - (max_x - min_x),
+            d: 0.0,
+            e: -(max_y - min_y) / tile_size as f64,
+            f: max_y + (max_y - min_y),
+        })
+        .offsets_and_counts(vec![0, 0, 0, 0], vec![0, 0, 0, payload.len() as u32])
+        .build();
+    let jpeg_store = MemoryByteStore::new();
+    jpeg_store.insert("mem://p71_jpeg.tif", payload.to_vec());
+    let jpeg_ctx = Arc::new(TilerContext::new(jpeg_store, 8 * 1024 * 1024));
+    let jpeg_cog = Arc::new(OpenedCog::from_index(
+        910_099,
+        "mem://p71_jpeg.tif",
+        cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
+            .epsg(3857)
+            .build(),
+    ));
+    let jpeg_reader = CogReader::from_opened(jpeg_ctx, jpeg_cog);
+    let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
+    let tile_gb = GeoBox::from_tms_tile(tms, tile.z, tile.x, tile.y, Some(tile_size)).unwrap();
+    let mut auto_plan = RenderPlan::new(
+        RenderStyle::Rgb {
+            require_all_valid: false,
+            bands_1based: [1, 2, 3],
+            rescale_min: [0.0; 3],
+            rescale_max: [255.0; 3],
+        },
+        TilerOutputFormat::Auto,
+    );
+    auto_plan.custom_algorithm = plan.custom_algorithm.clone();
+    assert!(
+        jpeg_reader
+            .try_auto_jpeg_passthrough(&tile_gb, &auto_plan)
+            .await
+            .unwrap()
+            .is_none(),
+        "custom_algorithm must disqualify try_auto_jpeg_passthrough"
+    );
+}
