@@ -139,13 +139,9 @@
   "legacy_caller_allowlists": {
     "ExecutionReceipt::from_render_path": [],
     "coalescer.submit": [],
-    "may_be_f32_array": [
-      "crates/cogzilla-tiler/src/output/array.rs::apply_mosaic_array_asked"
-    ],
+    "may_be_f32_array": [],
     "try_wrap_geotiff_fmt_with_nodata": [
       "crates/cogzilla-api/src/http/mosaic_bitemporal/mod.rs::encode_temporal_selected_output",
-      "crates/cogzilla-api/src/http/mosaic_composite.rs::render_mosaic_scenes_bbox_composite",
-      "crates/cogzilla-api/src/http/mosaicjson/tiles.rs::handle_empty_mosaic_tile",
       "crates/cogzilla-tiler/src/pgstac_ops/tile_ops.rs::render_web_mercator_mosaic_tile"
     ]
   }

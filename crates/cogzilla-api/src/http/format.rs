@@ -10,8 +10,10 @@ use cogzilla_tiler::output::select as core_format;
 pub(super) use core_format::target_grid_cog;
 pub(super) use core_format::{
     GEOTIFF_CONTENT_TYPE, ScientificJxlKind, StacAssetLike, data_band_count, default_band_count,
-    try_wrap_geotiff_fmt, try_wrap_geotiff_fmt_with_nodata, widest_sample_type,
+    try_wrap_geotiff_fmt_with_nodata, widest_sample_type,
 };
+#[cfg(test)]
+pub(super) use cogzilla_tiler::output::select::try_wrap_geotiff_fmt;
 
 fn output_inputs<'a>(
     pq: &'a ParsedQuery,

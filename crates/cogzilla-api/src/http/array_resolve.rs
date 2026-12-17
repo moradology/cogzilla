@@ -148,10 +148,7 @@ fn apply_asked<A: StacAssetLike>(
 #[inline]
 pub(super) fn is_array_retype_candidate(fmt: OutputFormat, ct: &str) -> bool {
     if ct == cogzilla_tiler::output::select::GEOTIFF_CONTENT_TYPE {
-        matches!(
-            fmt,
-            OutputFormat::Npy | OutputFormat::RawF32 | OutputFormat::NpyF64 | OutputFormat::RawF64
-        )
+        true
     } else if ct == "application/x-binary" || ct == "application/x-npy" {
         fmt == OutputFormat::Npy
     } else {
@@ -268,14 +265,20 @@ pub(super) async fn stac_array_in_its_type_opened(
     };
     apply_asked(asked, &opened.logical_assets, rw, data)
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn mosaic_array_in_its_type(
     engine: &TileEngine,
     asked: Option<ArrayAsked>,
     urls: &[String],
     sel: cogzilla_tiler::Selection,
+    fmt: OutputFormat,
+    ct: &str,
     data: Bytes,
     headers: Option<&cogzilla_tiler::mosaic::render_ops::MosaicHeaders>,
 ) -> Result<Bytes, TilerError> {
+    if !is_array_retype_candidate(fmt, ct) {
+        return Ok(data);
+    }
     tiler_ar::apply_mosaic_array_asked(
         asked,
         urls,

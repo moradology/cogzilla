@@ -5,9 +5,7 @@ use crate::http::array_resolve::{ArrayAsked, array_asked, geotiff_stage_options}
 use crate::http::band_request::{
     BboxDimsQuery, apply_unscale_cogs, resolve_bbox_query_dims_with_ortho, to_style_inputs,
 };
-use crate::http::format::{
-    ScientificJxlKind, try_wrap_geotiff_fmt_with_nodata, wants_scientific_jxl,
-};
+use crate::http::format::{ScientificJxlKind, wants_scientific_jxl};
 use crate::http::mosaic_render::{mosaic_look, mosaic_render_format, prepare_mosaic_pq};
 use crate::http::ogc::{build_style_for_output, resolve_mosaic_nodata};
 use crate::http::query::ParsedQuery;
@@ -120,19 +118,22 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
             };
             let nodata = resolve_mosaic_nodata(pq, &common);
             let jxl_kind = primary_jxl_kind.get().copied().flatten();
-            try_wrap_geotiff_fmt_with_nodata(
+            cogzilla_tiler::output::finalize::try_finalize_image_output_with_nodata(
                 data,
                 ct,
                 f,
                 jxl_kind,
+                false,
                 out_w.clamp(1, 4096),
                 out_h.clamp(1, 4096),
                 bbox,
                 epsg,
+                pq.jpeg_quality,
                 pq.return_mask,
                 nodata.as_deref(),
                 gt_opts,
             )
+            .map(|(b, _)| b)
         },
     )
     .await
