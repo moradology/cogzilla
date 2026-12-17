@@ -2312,3 +2312,99 @@ async fn multi_cog_render_geotiff_rejects_dimensions_over_4096() {
         "expected >4096 GeoTIFF BadRequest, got {err:?}"
     );
 }
+
+#[cfg(feature = "zonal")]
+#[tokio::test]
+async fn multi_cog_statistics_matches_http_stack_for_bidx_and_expression_3354() {
+    use crate::plan::DatasetStatsOpts;
+    use crate::statistics::compute_cog_stack_statistics;
+    use cogzilla_zonal::StatsOptions;
+
+    let store = MemoryByteStore::new();
+    store.insert("mem://s1.tif", make_single_band_cog(10.0));
+    store.insert("mem://s2.tif", make_single_band_cog(35.0));
+    store.insert("mem://s3.tif", make_single_band_cog(100.0));
+    let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+    let cogs = vec![
+        ctx.open_cog("mem://s1.tif").await.unwrap(),
+        ctx.open_cog("mem://s2.tif").await.unwrap(),
+        ctx.open_cog("mem://s3.tif").await.unwrap(),
+    ];
+    let reader = MultiCogReader::new(Arc::clone(&ctx), cogs.clone());
+
+    // 1. bidx=[2] must select only asset 2 as key "b2" with mean 35.0.
+    let opts_b2 = DatasetStatsOpts {
+        stats: StatsOptions {
+            bidx: Some(vec![2]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let ds_b2 = reader.statistics(&opts_b2).await.expect("bidx=[2]");
+    let http_b2 = compute_cog_stack_statistics(
+        &ctx,
+        &cogs,
+        opts_b2.max_size,
+        None,
+        opts_b2.unscale,
+        opts_b2.nodata_override,
+        &opts_b2.stats,
+        &opts_b2.ortho,
+    )
+    .await
+    .expect("http bidx=[2]");
+    assert_eq!(ds_b2.bands.keys().cloned().collect::<Vec<_>>(), vec!["b2"]);
+    assert_eq!(ds_b2.to_json(), http_b2);
+    assert_eq!(ds_b2.bands["b2"].mean, Some(35.0));
+    assert!(http_b2.get("b1").is_none() && http_b2.get("b3").is_none());
+
+    // 2. bidx=[1] must select only asset 1 as key "b1" (never leaking b2/b3).
+    let opts_b1 = DatasetStatsOpts {
+        stats: StatsOptions {
+            bidx: Some(vec![1]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let ds_b1 = reader.statistics(&opts_b1).await.expect("bidx=[1]");
+    assert_eq!(ds_b1.bands.keys().cloned().collect::<Vec<_>>(), vec!["b1"]);
+    assert_eq!(ds_b1.bands["b1"].mean, Some(10.0));
+
+    // 3. expression="b2-b1" must evaluate across assets 2 and 1 to mean 25.0.
+    let prog = crate::ExprProgram::compile("b2-b1").unwrap();
+    let opts_expr = DatasetStatsOpts {
+        stats: StatsOptions {
+            expressions: Some(vec![("b2-b1".to_string(), prog.into())]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let ds_expr = reader
+        .statistics(&opts_expr)
+        .await
+        .expect("expression b2-b1");
+    let http_expr = compute_cog_stack_statistics(
+        &ctx,
+        &cogs,
+        opts_expr.max_size,
+        None,
+        opts_expr.unscale,
+        opts_expr.nodata_override,
+        &opts_expr.stats,
+        &opts_expr.ortho,
+    )
+    .await
+    .expect("http expression b2-b1");
+    assert_eq!(
+        ds_expr.bands.keys().cloned().collect::<Vec<_>>(),
+        http_expr
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    );
+    let expr_key = ds_expr.bands.keys().next().unwrap();
+    assert_eq!(ds_expr.bands[expr_key].mean, Some(25.0));
+    assert_eq!(http_expr[expr_key]["mean"].as_f64(), Some(25.0));
+}

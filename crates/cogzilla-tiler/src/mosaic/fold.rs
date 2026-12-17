@@ -10,23 +10,17 @@ use bytes::Bytes;
 #[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::OutputFormat;
-#[cfg(any(
-    test,
-    all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))
-))]
-use cogzilla_kernel::pixel_selection::Selected;
-use cogzilla_kernel::pixel_selection::{Fold, Sample, Selection};
+use cogzilla_kernel::pixel_selection::{
+    Fold, LastBandScore, LastBandScores, Sample, Selected, Selection,
+};
 use cogzilla_raster::{NumericEligibility, Opacity, SampleType};
 
 use crate::array_type::{DtypeRule, SceneRounding};
-#[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 use crate::block_store::CogBlockStore;
-#[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 use crate::cog::TilerContext;
 use crate::dispatch::{ExecutionReceipt, PathChoice};
 use crate::error::{TilerError, asset_fetch_error};
 use crate::mosaic::engine::{FloatPixel, composite_rgba_first, is_skippable_scene_error};
-#[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 use crate::mosaic::gpu::FoldGpuExt;
 #[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 use crate::mosaic::render_ops::{
@@ -190,15 +184,6 @@ impl<T: Sample> FoldStep<T> {
 
     #[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
     #[inline]
-    fn fold_ref(&self) -> &Fold<T> {
-        match self {
-            Self::Continue(open) => &open.fold,
-            Self::Done(closed) => &closed.fold,
-        }
-    }
-
-    #[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
-    #[inline]
     fn widest_sample_type(&self) -> SampleType {
         match self {
             Self::Continue(open) => open.dtype_rule.resolve().unwrap_or(open.first_st),
@@ -214,7 +199,131 @@ pub(crate) struct OpenFold<T: Sample> {
     dtype_rule: DtypeRule,
 }
 
-/// Finalized mosaic fold that can only be consumed to produce a [`Selected<T>`](cogzilla_kernel::pixel_selection::Selected).
+/// Exact comparison-band scores sampled in the source integer/float domain for `LastBandHigh`/`LastBandLow`.
+pub(crate) struct SampledLastBand {
+    pub(crate) values: Vec<Option<LastBandScore>>,
+    pub(crate) absent: LastBandScore,
+}
+
+impl SampledLastBand {
+    #[inline]
+    pub(crate) fn borrowed(&self) -> LastBandScores<'_> {
+        LastBandScores {
+            values: &self.values,
+            absent: self.absent,
+        }
+    }
+
+    /// Extract exact last-band scores (and optionally an `f32` CHW payload slab when
+    /// `build_f32_slab` is true) from [`crate::exact_f64::ExactSamples`] sampled over
+    /// `band_count` bands of `pixels` each.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_exact_samples(
+        samples: crate::exact_f64::ExactSamples,
+        band_count: usize,
+        pixels: usize,
+        kind: SampleType,
+        index: &cogzilla_tiff::CogIndex,
+        nodata_override: Option<f64>,
+        unscale: bool,
+        resample: cogzilla_kernel::ResampleMode,
+        build_f32_slab: bool,
+    ) -> (Option<cogzilla_raster::AlignedF32Slab>, Self) {
+        use crate::exact_f64::ExactSamples;
+        let float_absent = nodata_override
+            .or(index.nodata_f64)
+            .or_else(|| index.nodata.map(f64::from))
+            .unwrap_or(0.0);
+        let skip = band_count.saturating_sub(1).saturating_mul(pixels);
+        match samples {
+            ExactSamples::Signed(values) => {
+                let slab = build_f32_slab.then(|| {
+                    let mut s = cogzilla_raster::AlignedF32Slab::new_uninit(values.len());
+                    for (dst, &v) in s.as_mut_slice().iter_mut().zip(&values) {
+                        *dst = v.map_or(f32::NAN, |x| x as f32);
+                    }
+                    s
+                });
+                let fill = nodata_override
+                    .and_then(cogzilla_raster::exact_i64_from_f64)
+                    .or(index.nodata_i64)
+                    .or_else(|| cogzilla_raster::exact_i64_from_f64(float_absent))
+                    .unwrap_or(0);
+                let scores = values
+                    .into_iter()
+                    .skip(skip)
+                    .map(|v| v.map(LastBandScore::Signed))
+                    .collect();
+                (
+                    slab,
+                    Self {
+                        values: scores,
+                        absent: LastBandScore::Signed(fill),
+                    },
+                )
+            }
+            ExactSamples::Unsigned(values) => {
+                let slab = build_f32_slab.then(|| {
+                    let mut s = cogzilla_raster::AlignedF32Slab::new_uninit(values.len());
+                    for (dst, &v) in s.as_mut_slice().iter_mut().zip(&values) {
+                        *dst = v.map_or(f32::NAN, |x| x as f32);
+                    }
+                    s
+                });
+                let fill = nodata_override
+                    .and_then(cogzilla_raster::exact_u64_from_f64)
+                    .or(index.nodata_u64)
+                    .or_else(|| cogzilla_raster::exact_u64_from_f64(float_absent))
+                    .unwrap_or(0);
+                let scores = values
+                    .into_iter()
+                    .skip(skip)
+                    .map(|v| v.map(LastBandScore::Unsigned))
+                    .collect();
+                (
+                    slab,
+                    Self {
+                        values: scores,
+                        absent: LastBandScore::Unsigned(fill),
+                    },
+                )
+            }
+            ExactSamples::Float(values) => {
+                let slab = build_f32_slab.then(|| {
+                    let mut s = cogzilla_raster::AlignedF32Slab::new_uninit(values.len());
+                    for (dst, &v) in s.as_mut_slice().iter_mut().zip(&values) {
+                        *dst = v as f32;
+                    }
+                    s
+                });
+                let round = SceneRounding::of(
+                    !unscale && DtypeRule::of(kind).is_all_integer(),
+                    kind,
+                    resample,
+                );
+                let scores = values
+                    .get(skip..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|&v| {
+                        (!v.is_nan())
+                            .then(|| LastBandScore::Float(round.map_or(v, |r| r.apply_to(v))))
+                    })
+                    .collect();
+                (
+                    slab,
+                    Self {
+                        values: scores,
+                        absent: LastBandScore::Float(float_absent),
+                    },
+                )
+            }
+        }
+    }
+}
+
+/// Sealed mosaic fold that can only be consumed by [`ClosedFold::finish_cpu`] or
+/// [`ClosedFold::finish_with_backend`]. No scenes may be pushed and no mutable [`Fold<T>`] escapes (#3354).
 pub(crate) struct ClosedFold<T: Sample> {
     fold: Fold<T>,
     first_st: SampleType,
@@ -348,18 +457,45 @@ impl<T: Sample> OpenFold<T> {
 }
 
 impl<T: Sample> ClosedFold<T> {
-    /// Consume this closed fold into its underlying [`Fold<T>`], first-scene [`SampleType`],
-    /// and associatively promoted widest [`SampleType`].
-    #[inline]
-    pub(crate) fn into_parts(self) -> (Fold<T>, SampleType, SampleType) {
-        (self.fold, self.first_st, self.widest_st)
+    /// Finalize on CPU, returning `(Selected<T>, first_st, widest_st)`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn finish_cpu(self) -> Option<(Selected<T>, SampleType, SampleType)> {
+        let Self {
+            fold,
+            first_st,
+            widest_st,
+        } = self;
+        fold.finish().map(|sel| (sel, first_st, widest_st))
     }
 
-    /// Finalize on CPU, returning `(Selected<T>, first_st, widest_st)`.
+    /// Finalize on CPU, returning `(Option<Selected<T>>, first_st, widest_st)`.
     #[cfg(test)]
     pub(crate) fn finish(self) -> Option<(Selected<T>, SampleType, SampleType)> {
-        let (fold, first_st, widest_st) = self.into_parts();
-        fold.finish().map(|sel| (sel, first_st, widest_st))
+        self.finish_cpu()
+    }
+}
+
+impl ClosedFold<f32> {
+    /// Finalize on GPU when eligible, otherwise fall back to CPU inside the sealed transition.
+    /// Returns `(Option<Selected<f32>>, first_st, widest_st, gpu_used)`.
+    pub(crate) fn finish_with_backend<S: CogBlockStore>(
+        self,
+        tiler: &TilerContext<S>,
+        width: u32,
+        height: u32,
+        offload_cpu: bool,
+    ) -> (Option<Selected<f32>>, SampleType, SampleType, bool) {
+        let Self {
+            fold,
+            first_st,
+            widest_st,
+        } = self;
+        if let Some(gpu_sel) = fold.try_gpu_composite(tiler, width, height) {
+            (Some(gpu_sel), first_st, widest_st, true)
+        } else {
+            let sel = crate::cog::block_in_place_if_multithread(offload_cpu, move || fold.finish());
+            (sel, first_st, widest_st, false)
+        }
     }
 }
 
@@ -1165,38 +1301,57 @@ impl MosaicFoldState {
         }
     }
 
-    pub(crate) fn try_gpu_composite<S: CogBlockStore>(
-        &self,
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_f32<S: CogBlockStore>(
+        self,
         tiler: &TilerContext<S>,
         out_w: u32,
         out_h: u32,
-    ) -> Option<Selected<f32>> {
-        let FoldLane::F32(Some(step)) = &self.lane else {
-            return None;
+        offload_cpu: bool,
+        default_bands: usize,
+        n_px: usize,
+        empty_fill: f32,
+    ) -> (Selected<f32>, bool) {
+        debug_assert!(
+            matches!(self.lane, FoldLane::F32(_)),
+            "finish_f32 called on F64 MosaicFoldState"
+        );
+        let (sel, gpu_used) = match self.lane {
+            FoldLane::F32(Some(s)) => {
+                let (sel, _, _, gpu_used) =
+                    s.into_closed()
+                        .finish_with_backend(tiler, out_w, out_h, offload_cpu);
+                (sel, gpu_used)
+            }
+            FoldLane::F32(None) | FoldLane::F64(_) => (None, false),
         };
-        step.fold_ref().try_gpu_composite(tiler, out_w, out_h)
+        (
+            sel.unwrap_or_else(|| Selected {
+                bands: default_bands,
+                values: vec![empty_fill; default_bands * n_px],
+            }),
+            gpu_used,
+        )
     }
 
-    pub(crate) fn finish_f32(
+    pub(crate) fn finish_f32_cpu(
         self,
-        gpu_selected: Option<Selected<f32>>,
         default_bands: usize,
         n_px: usize,
         empty_fill: f32,
     ) -> Selected<f32> {
         debug_assert!(
             matches!(self.lane, FoldLane::F32(_)),
-            "finish_f32 called on F64 MosaicFoldState"
+            "finish_f32_cpu called on F64 MosaicFoldState"
         );
-        gpu_selected
-            .or_else(|| match self.lane {
-                FoldLane::F32(Some(s)) => s.into_closed().into_parts().0.finish(),
-                FoldLane::F32(None) | FoldLane::F64(_) => None,
-            })
-            .unwrap_or_else(|| Selected {
-                bands: default_bands,
-                values: vec![empty_fill; default_bands * n_px],
-            })
+        match self.lane {
+            FoldLane::F32(Some(s)) => s.into_closed().finish_cpu().map(|(sel, _, _)| sel),
+            FoldLane::F32(None) | FoldLane::F64(_) => None,
+        }
+        .unwrap_or_else(|| Selected {
+            bands: default_bands,
+            values: vec![empty_fill; default_bands * n_px],
+        })
     }
 
     pub(crate) fn finish_f64(
@@ -1210,7 +1365,7 @@ impl MosaicFoldState {
             "finish_f64 called on F32 MosaicFoldState"
         );
         match self.lane {
-            FoldLane::F64(Some(s)) => s.into_closed().into_parts().0.finish(),
+            FoldLane::F64(Some(s)) => s.into_closed().finish_cpu().map(|(sel, _, _)| sel),
             FoldLane::F64(None) | FoldLane::F32(_) => None,
         }
         .unwrap_or_else(|| Selected {
