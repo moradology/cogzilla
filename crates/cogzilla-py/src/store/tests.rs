@@ -509,8 +509,8 @@ fn py_byte_store_memory_roundtrip() {
 #[test]
 fn py_byte_store_native_constructs() {
     let cog_store = Arc::new(CogStore::new(16 * 1024 * 1024));
-    let store = PyByteStore::native(Arc::clone(&cog_store));
-    assert!(store.as_native().is_some());
+    let store = PyByteStore::Native(Arc::clone(&cog_store));
+    assert!(matches!(store, PyByteStore::Native(_)));
 }
 
 #[test]
@@ -521,7 +521,7 @@ fn py_byte_store_memory_conformance() {
 
     // 1. Constructed via PyByteStore::from_memory_bytes
     let from_bytes = PyByteStore::from_memory_bytes(existing, Bytes::from(payload.clone()));
-    assert!(from_bytes.as_native().is_none());
+    assert!(!matches!(from_bytes, PyByteStore::Native(_)));
 
     // 2. Constructed directly from MemoryByteStore
     let mem = MemoryByteStore::new();
@@ -556,9 +556,9 @@ fn py_byte_store_native_conformance() {
 
     let cog_store = Arc::new(CogStore::builder().cache_mb(4).raw_cache_mb(2).build());
     let other_cog_store = Arc::new(CogStore::builder().cache_mb(4).build());
-    let store = PyByteStore::native(Arc::clone(&cog_store));
-    let other = PyByteStore::native(other_cog_store);
-    assert!(store.as_native().is_some());
+    let store = PyByteStore::Native(Arc::clone(&cog_store));
+    let other = PyByteStore::Native(other_cog_store);
+    assert!(matches!(store, PyByteStore::Native(_)));
     assert_eq!(store.store_id(), cog_store.store_id());
     assert_ne!(
         store.store_id(),
@@ -612,7 +612,7 @@ fn py_byte_store_list_prefix_agrees_across_memory_and_native() {
     }
 
     let py_mem = PyByteStore::Memory(mem);
-    let py_native = PyByteStore::native(Arc::new(CogStore::builder().cache_mb(4).build()));
+    let py_native = PyByteStore::Native(Arc::new(CogStore::builder().cache_mb(4).build()));
     let local_prefix = sub.to_str().expect("utf8 subdir").to_string();
 
     block_on(async move {
@@ -723,7 +723,7 @@ fn py_byte_store_native_with_nodata_preserves_open_file_handle_after_atomic_repl
     std::fs::write(&path_b, &tif_b).expect("write TIFF B");
 
     let cog_store = Arc::new(CogStore::builder().cache_mb(4).raw_cache_mb(2).build());
-    let store = PyByteStore::native(cog_store);
+    let store = PyByteStore::Native(cog_store);
     let uri = path_a.to_str().expect("utf8 path").to_string();
     let cache = Arc::new(SingleflightBlockCache::new(1024 * 1024));
     let raw_cache = Arc::new(RawBlockCache::new(1024 * 1024));
@@ -882,7 +882,7 @@ fn py_byte_store_empty_object_conformance() {
 
     let mem_uri = "memory://conformance-1021/empty.bin";
     let py_mem = PyByteStore::from_memory_bytes(mem_uri, Bytes::new());
-    let py_native = PyByteStore::native(Arc::new(CogStore::builder().cache_mb(4).build()));
+    let py_native = PyByteStore::Native(Arc::new(CogStore::builder().cache_mb(4).build()));
 
     let path_str = empty_path.to_str().expect("utf8 path").to_string();
     let file_uri = format!("file://{path_str}");
@@ -891,5 +891,123 @@ fn py_byte_store_empty_object_conformance() {
         run_py_bytestore_empty_object_conformance(&py_mem, mem_uri).await;
         run_py_bytestore_empty_object_conformance(&py_native, &path_str).await;
         run_py_bytestore_empty_object_conformance(&py_native, &file_uri).await;
+    });
+}
+
+#[test]
+fn tiler_context_with_py_native_store_shares_caches_and_execution_resources() {
+    let tmp = TempDir::new("py_native_shared_cache_p8_6");
+    let tif_path = tmp.path().join("scene.tif");
+    std::fs::write(&tif_path, make_minimal_geotiff(16, 16, 42)).expect("write fixture tif");
+    let uri = tif_path.to_str().expect("utf8 path").to_string();
+
+    let cog_store = Arc::new(CogStore::builder().cache_mb(4).raw_cache_mb(2).build());
+    let tiler = Arc::new(cogzilla_tiler::TilerContext::new(
+        PyByteStore::Native(Arc::clone(&cog_store)),
+        0,
+    ));
+
+    // Pointer-identity checks: TilerContext<PyByteStore::Native> must share the exact same
+    // SingleflightBlockCache, RawBlockCache, heavy_lane_sem, and working_mem as CogStore.
+    assert!(
+        Arc::ptr_eq(&tiler.block_cache, &cog_store.cache),
+        "TilerContext<PyByteStore::Native> must share CogStore's decoded block cache"
+    );
+    assert!(
+        Arc::ptr_eq(&tiler.raw_block_cache, &cog_store.raw_cache),
+        "TilerContext<PyByteStore::Native> must share CogStore's raw block cache"
+    );
+    let (cog_heavy_sem, cog_working_mem, cog_working_mem_configured) = cog_store
+        .native_execution_resources()
+        .expect("CogStore native_execution_resources");
+    let (py_heavy_sem, py_working_mem, py_working_mem_configured) = tiler
+        .store
+        .native_execution_resources()
+        .expect("PyByteStore::Native must delegate native_execution_resources");
+    assert!(
+        Arc::ptr_eq(&py_heavy_sem, &cog_heavy_sem),
+        "PyByteStore::Native must share CogStore's heavy_cpu_sem"
+    );
+    assert!(
+        Arc::ptr_eq(&py_working_mem, &cog_working_mem),
+        "PyByteStore::Native must share CogStore's working_mem budget"
+    );
+    assert!(
+        Arc::ptr_eq(&tiler.working_mem, &cog_working_mem),
+        "TilerContext<PyByteStore::Native> must adopt CogStore's working_mem budget"
+    );
+    assert_eq!(py_working_mem_configured, cog_working_mem_configured);
+
+    // End-to-end read -> cache_stats -> clear -> miss proof: Python must not measure or clear
+    // an idle cache pair while CogStore populates a separate one.
+    block_on(async move {
+        let cog = tiler.open_cog(&uri).await.expect("open COG");
+        let first = tiler
+            .store
+            .get_blocks(
+                &tiler.block_cache,
+                &tiler.raw_block_cache,
+                &cog,
+                0,
+                &[Some(0)],
+            )
+            .await
+            .expect("first block read");
+        assert!(first[0].is_some());
+
+        let stats_after_first = tiler.cache_stats();
+        assert!(stats_after_first.block_cache_ready_bytes > 0);
+        assert_eq!(stats_after_first.block_cache_misses, 1);
+        assert_eq!(stats_after_first.block_cache_hits, 0);
+        assert_eq!(
+            cog_store.cache.exact_ready_bytes(),
+            stats_after_first.block_cache_ready_bytes
+        );
+
+        let second = tiler
+            .store
+            .get_blocks(
+                &tiler.block_cache,
+                &tiler.raw_block_cache,
+                &cog,
+                0,
+                &[Some(0)],
+            )
+            .await
+            .expect("second block read (hit)");
+        assert!(second[0].is_some());
+        assert_eq!(tiler.cache_stats().block_cache_hits, 1);
+        assert_eq!(
+            cog_store
+                .cache
+                .hits
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        tiler.clear_block_caches();
+        assert_eq!(tiler.cache_stats().block_cache_ready_bytes, 0);
+        assert_eq!(cog_store.cache.exact_ready_bytes(), 0);
+
+        let third = tiler
+            .store
+            .get_blocks(
+                &tiler.block_cache,
+                &tiler.raw_block_cache,
+                &cog,
+                0,
+                &[Some(0)],
+            )
+            .await
+            .expect("third block read (miss after clear)");
+        assert!(third[0].is_some());
+        assert_eq!(tiler.cache_stats().block_cache_misses, 2);
+        assert_eq!(
+            cog_store
+                .cache
+                .misses
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
     });
 }

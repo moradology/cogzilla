@@ -77,7 +77,7 @@ use cogzilla_tiler::{
 
 async fn demo() -> Result<(), cogzilla_tiler::TilerError> {
     let store = CogStore::new(64 * 1024 * 1024);
-    let ctx = Arc::new(TilerContext::from_cog_store(store));
+    let ctx = Arc::new(TilerContext::new(store, 0));
     let reader = CogReader::open(ctx, "https://example.com/scene.tif").await?;
     let info = reader.try_info()?;
     let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, 256, 256).unwrap();

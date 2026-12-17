@@ -221,7 +221,7 @@ impl ForkSafeRuntime {
     }
 }
 
-type PidTilerState = (Arc<CogStore>, Arc<TilerContext<PyByteStore>>);
+type PidTilerState = Arc<TilerContext<PyByteStore>>;
 
 /// Shared execution context holding block caches, connection pools, optional tier-2 disk cache,
 /// and a `fork()`-safe Tokio runtime.
@@ -232,8 +232,8 @@ pub struct ContextInner {
     pub disk_cache_bytes: u64,
     pub gpu: bool,
     pub runtime: Arc<ForkSafeRuntime>,
-    /// PID-keyed `(Arc<CogStore>, Arc<TilerContext<PyByteStore>>)` so forked children also
-    /// get a fresh HTTP connection pool / store rather than sharing pre-fork sockets or locks.
+    /// PID-keyed `Arc<TilerContext<PyByteStore>>` so forked children also get a fresh HTTP
+    /// connection pool / store rather than sharing pre-fork sockets or locks (#3404).
     tiler_state: Arc<SyncHandle<PidTilerState>>,
 }
 
@@ -247,7 +247,7 @@ impl ContextInner {
         let cache_bytes = cache_mb.max(1).saturating_mul(1024 * 1024);
         let disk_cache_bytes = disk_cache_mb.saturating_mul(1024 * 1024);
         let runtime = Arc::new(ForkSafeRuntime::new()?);
-        let (cog_store, tiler) = Self::build_tiler(
+        let tiler = Self::build_tiler(
             cache_bytes,
             disk_cache_dir.as_deref(),
             disk_cache_bytes,
@@ -259,7 +259,7 @@ impl ContextInner {
             disk_cache_bytes,
             gpu,
             runtime,
-            tiler_state: Arc::new(SyncHandle::new((cog_store, tiler))),
+            tiler_state: Arc::new(SyncHandle::new(tiler)),
         })
     }
 
@@ -268,7 +268,7 @@ impl ContextInner {
         disk_cache_dir: Option<&std::path::Path>,
         disk_cache_bytes: u64,
         gpu: bool,
-    ) -> Result<(Arc<CogStore>, Arc<TilerContext<PyByteStore>>), String> {
+    ) -> Result<Arc<TilerContext<PyByteStore>>, String> {
         #[cfg(not(feature = "gpu"))]
         if gpu {
             return Err(
@@ -284,8 +284,7 @@ impl ContextInner {
                 .map_err(|e| format!("failed to open disk cache at {}: {e}", dir.display()))?;
             cog_store = cog_store.with_disk_cache(disk);
         }
-        let cog_store = Arc::new(cog_store);
-        let py_store = PyByteStore::native(Arc::clone(&cog_store));
+        let py_store = PyByteStore::Native(Arc::new(cog_store));
         let tiler = if gpu {
             TilerContext::new(py_store, cache_bytes)
         } else {
@@ -301,19 +300,7 @@ impl ContextInner {
                     .to_string(),
             );
         }
-        let tiler = Arc::new(tiler);
-        Ok((cog_store, tiler))
-    }
-
-    /// Return the current process's `(Arc<CogStore>, Arc<TilerContext<PyByteStore>>)`,
-    /// automatically rebuilding after `os.fork()`.
-    ///
-    /// In forked child processes, the shared tier-2 [`DiskBlockCache`] is disabled so N forked
-    /// workers (e.g. PyTorch `DataLoader`) never race on or delete each other's cache files or
-    /// multiply disk usage by N.
-    pub fn current_tiler(&self) -> Result<(Arc<CogStore>, Arc<TilerContext<PyByteStore>>), String> {
-        self.tiler_state
-            .get_or_init(|| Self::build_tiler(self.cache_bytes, None, 0, self.gpu))
+        Ok(Arc::new(tiler))
     }
 
     #[cfg(test)]
@@ -322,12 +309,11 @@ impl ContextInner {
         self.tiler_state.simulate_fork_pid();
     }
 
+    /// Return the current process's `Arc<TilerContext<PyByteStore>>`, automatically rebuilding
+    /// after `os.fork()` with tier-2 disk caching disabled in child processes (#3404).
     pub fn tiler(&self) -> Result<Arc<TilerContext<PyByteStore>>, String> {
-        Ok(self.current_tiler()?.1)
-    }
-
-    pub fn cog_store(&self) -> Result<Arc<CogStore>, String> {
-        Ok(self.current_tiler()?.0)
+        self.tiler_state
+            .get_or_init(|| Self::build_tiler(self.cache_bytes, None, 0, self.gpu))
     }
 
     /// Run an async future to completion while releasing the Python GIL (`py.detach`).

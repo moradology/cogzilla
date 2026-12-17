@@ -546,6 +546,14 @@ impl<T: ByteStore> ByteStore for Arc<T> {
         (**self).get_range(uri, offset, len)
     }
 
+    fn get_byte_range(
+        &self,
+        uri: &str,
+        range: crate::ByteRange,
+    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+        (**self).get_byte_range(uri, range)
+    }
+
     fn get_range_validated(
         &self,
         uri: &str,
@@ -554,6 +562,15 @@ impl<T: ByteStore> ByteStore for Arc<T> {
         validator: Option<&RemoteValidator>,
     ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
         (**self).get_range_validated(uri, offset, len, validator)
+    }
+
+    fn get_byte_range_validated(
+        &self,
+        uri: &str,
+        range: crate::ByteRange,
+        validator: Option<&RemoteValidator>,
+    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+        (**self).get_byte_range_validated(uri, range, validator)
     }
 
     fn get_suffix(

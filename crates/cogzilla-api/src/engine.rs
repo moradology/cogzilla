@@ -597,7 +597,7 @@ impl TileEngine {
         grids: Arc<cogzilla_tiler::shift_grid::ShiftGridRegistry>,
     ) -> Self {
         let store = Arc::new(CogStore::new(1 << 20));
-        let tiler = TilerContext::from_cog_store((*store).clone()).with_shift_grids(grids);
+        let tiler = TilerContext::new((*store).clone(), 0).with_shift_grids(grids);
         Self::with_tiler(store, tiler, 1 << 20)
     }
 
@@ -608,7 +608,7 @@ impl TileEngine {
     pub fn with_store_and_tile_cache(store: Arc<CogStore>, tile_cache_max_bytes: usize) -> Self {
         Self::with_tiler(
             store.clone(),
-            TilerContext::from_cog_store((*store).clone()),
+            TilerContext::new((*store).clone(), 0),
             tile_cache_max_bytes,
         )
     }
@@ -1195,7 +1195,7 @@ impl TileEngine {
         Arc::new(
             Self::with_tiler(
                 Arc::new(store.clone()),
-                TilerContext::from_cog_store(store)
+                TilerContext::new(store, 0)
                     .with_zarr_pmtiles_cache_bytes(
                         (cfg.zarr_cache_mb as u64).saturating_mul(1024 * 1024),
                         (cfg.pmtiles_cache_mb as u64).saturating_mul(1024 * 1024),

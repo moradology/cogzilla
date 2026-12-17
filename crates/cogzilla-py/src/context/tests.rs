@@ -73,7 +73,11 @@ fn context_fork_rebuilds_tiler_and_disables_disk_cache() {
     std::fs::create_dir_all(&dir).expect("create disk cache dir");
 
     let ctx = ContextInner::new(16, Some(dir.clone()), 4, false).expect("context");
-    let (store_before, tiler_before) = ctx.current_tiler().expect("tiler before fork");
+    let tiler_before = ctx.tiler().expect("tiler before fork");
+    let store_before = match &tiler_before.store {
+        crate::store::PyByteStore::Native(s) => Arc::clone(s),
+        crate::store::PyByteStore::Memory(_) => panic!("expected native store"),
+    };
     assert!(
         store_before.disk_cache.is_some(),
         "parent context must enable DiskBlockCache when disk_cache_dir and disk_cache_mb > 0"
@@ -82,7 +86,11 @@ fn context_fork_rebuilds_tiler_and_disables_disk_cache() {
     // Simulate os.fork() in child process.
     ctx.simulate_fork_pid();
 
-    let (store_after, tiler_after) = ctx.current_tiler().expect("tiler after fork");
+    let tiler_after = ctx.tiler().expect("tiler after fork");
+    let store_after = match &tiler_after.store {
+        crate::store::PyByteStore::Native(s) => Arc::clone(s),
+        crate::store::PyByteStore::Memory(_) => panic!("expected native store"),
+    };
     assert!(
         !Arc::ptr_eq(&store_before, &store_after),
         "forked child must rebuild a fresh CogStore"

@@ -359,7 +359,11 @@ fn readers_reopen_against_fresh_tiler_context_on_simulated_fork() {
         let ctx = PyContext {
             inner: ContextInner::new(16, Some(disk_cache_dir.clone()), 4, false).unwrap(),
         };
-        let (store_before, tiler_before) = ctx.inner.current_tiler().unwrap();
+        let tiler_before = ctx.inner.tiler().unwrap();
+        let store_before = match &tiler_before.store {
+            crate::store::PyByteStore::Native(s) => Arc::clone(s),
+            crate::store::PyByteStore::Memory(_) => panic!("expected native store"),
+        };
         assert!(store_before.disk_cache.is_some());
 
         // Open file-backed CogReader, ZarrReader, StacReader, and MosaicReader before fork.
@@ -510,7 +514,11 @@ fn readers_reopen_against_fresh_tiler_context_on_simulated_fork() {
         assert!(mosaic_info.is_instance_of::<PyDict>());
 
         // Verify every reader now uses the child's fresh TilerContext (with DiskBlockCache disabled).
-        let (store_after, tiler_after) = ctx.inner.current_tiler().unwrap();
+        let tiler_after = ctx.inner.tiler().unwrap();
+        let store_after = match &tiler_after.store {
+            crate::store::PyByteStore::Native(s) => Arc::clone(s),
+            crate::store::PyByteStore::Memory(_) => panic!("expected native store"),
+        };
         assert!(!Arc::ptr_eq(&store_before, &store_after));
         assert!(!Arc::ptr_eq(&tiler_before, &tiler_after));
         assert!(

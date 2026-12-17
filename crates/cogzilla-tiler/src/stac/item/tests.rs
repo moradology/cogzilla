@@ -75,7 +75,7 @@ async fn load_stac_item_revalidates_local_file_on_inplace_modification() {
     });
     std::fs::write(&path, v1.to_string()).unwrap();
 
-    let ctx = TilerContext::from_cog_store(cogzilla_io::CogStore::new(1024 * 1024));
+    let ctx = TilerContext::new(cogzilla_io::CogStore::new(1024 * 1024), 0);
     let item1 = load_stac_item(&ctx, uri).await.unwrap();
     assert_eq!(item1.id, "stac-v1");
     assert!(item1.asset_href("visual").unwrap().ends_with("a.tif"));

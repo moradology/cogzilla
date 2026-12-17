@@ -730,26 +730,6 @@ impl<S: CogBlockStore> std::fmt::Debug for TilerContext<S> {
     }
 }
 
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-impl TilerContext<cogzilla_io::CogStore> {
-    /// Construct a `TilerContext<CogStore>` sharing `store`'s decoded-block and raw-block caches
-    /// while keeping a full `cores`-permit CPU render semaphore (`ctx.cpu_render_sem`) and a
-    /// `75%` heavy-analytics lane cap (`ctx.heavy_lane_sem`) so interactive 512px tiles retain
-    /// full throughput and guaranteed headroom under heavy `/statistics` or `/bbox` bursts.
-    pub fn from_cog_store(store: cogzilla_io::CogStore) -> Self {
-        let block_cache = Arc::clone(&store.cache);
-        let raw_block_cache = Arc::clone(&store.raw_cache);
-        let shared_heavy_sem = Arc::clone(&store.heavy_cpu_sem);
-        let configured = cogzilla_io::ByteStore::decode_working_memory(&store).is_some();
-        let shared_working_mem = Arc::clone(&store.working_mem);
-        let mut ctx = Self::with_caches(store, block_cache, raw_block_cache);
-        ctx.heavy_lane_sem = shared_heavy_sem;
-        let mut ctx = ctx.with_working_mem(shared_working_mem);
-        ctx.working_mem_configured = configured;
-        ctx
-    }
-}
-
 impl<S: CogBlockStore> TilerContext<S> {
     /// Create a new `TilerContext<S>` with a shared decoded and raw block-cache budget.
     #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
@@ -793,6 +773,23 @@ impl<S: CogBlockStore> TilerContext<S> {
         let (block_cache, raw_block_cache) = store
             .native_caches()
             .unwrap_or((block_cache, raw_block_cache));
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        let (heavy_lane_sem, working_mem, working_mem_configured) =
+            match store.native_execution_resources() {
+                Some((sem, wm, configured)) => (sem, wm, configured),
+                None => (
+                    Arc::new(tokio::sync::Semaphore::new(
+                        cogzilla_io::internal::heavy_lane_permits(default_cpu_render_permits()),
+                    )),
+                    Arc::new(cogzilla_rt::WorkingMemoryBudget::unlimited()),
+                    false,
+                ),
+            };
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        let (working_mem, working_mem_configured) = (
+            Arc::new(cogzilla_rt::WorkingMemoryBudget::unlimited()),
+            false,
+        );
         Self {
             store,
             block_cache,
@@ -806,9 +803,16 @@ impl<S: CogBlockStore> TilerContext<S> {
             auto_rescale_cache: Arc::new(crate::auto_rescale::AutoRescaleCache::new()),
             #[cfg(feature = "zarr")]
             #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
-            zarr_caches: Arc::new(crate::zarr::ZarrCaches::new()),
+            zarr_caches: Arc::new(
+                crate::zarr::ZarrCaches::new().with_working_mem(Arc::clone(&working_mem)),
+            ),
             #[cfg(feature = "pmtiles")]
-            pmtiles: Arc::new(crate::pmtiles::PmTilesState::new()),
+            pmtiles: {
+                let state = crate::pmtiles::PmTilesState::new();
+                *state.working_mem.write().unwrap_or_else(|e| e.into_inner()) =
+                    Arc::clone(&working_mem);
+                Arc::new(state)
+            },
             stats: Arc::new(EngineStats::default()),
             gpu,
             #[cfg(any(feature = "stac", feature = "mosaic"))]
@@ -816,14 +820,12 @@ impl<S: CogBlockStore> TilerContext<S> {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             cpu_render_sem: Arc::new(tokio::sync::Semaphore::new(default_cpu_render_permits())),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            heavy_lane_sem: Arc::new(tokio::sync::Semaphore::new(
-                cogzilla_io::internal::heavy_lane_permits(default_cpu_render_permits()),
-            )),
+            heavy_lane_sem,
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             bulk_export_sem: default_bulk_export_permits()
                 .map(|n| Arc::new(tokio::sync::Semaphore::new(n))),
-            working_mem: Arc::new(cogzilla_rt::WorkingMemoryBudget::unlimited()),
-            working_mem_configured: false,
+            working_mem,
+            working_mem_configured,
         }
     }
 
@@ -840,11 +842,14 @@ impl<S: CogBlockStore> TilerContext<S> {
         #[cfg(feature = "zarr")]
         {
             const MAX_SHARD_INDEX_BYTES: u64 = 4 * 1024 * 1024;
-            ctx.zarr_caches = Arc::new(crate::zarr::ZarrCaches::with_split_budgets(
-                0,
-                decoded_cache_bytes as u64,
-                (decoded_cache_bytes as u64).min(MAX_SHARD_INDEX_BYTES),
-            ));
+            ctx.zarr_caches = Arc::new(
+                crate::zarr::ZarrCaches::with_split_budgets(
+                    0,
+                    decoded_cache_bytes as u64,
+                    (decoded_cache_bytes as u64).min(MAX_SHARD_INDEX_BYTES),
+                )
+                .with_working_mem(Arc::clone(&ctx.working_mem)),
+            );
         }
         ctx
     }

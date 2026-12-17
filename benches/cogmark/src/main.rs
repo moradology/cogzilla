@@ -1842,9 +1842,7 @@ async fn main() {
     // BM-14: CogReaderRender (Direct `CogReader::render` over standalone `TilerContext`, #945)
     // ------------------------------------------------------------------------
     if args.should_run("BM-14") {
-        let ctx = Arc::new(TilerContext::from_cog_store(CogStore::new(
-            512 * 1024 * 1024,
-        )));
+        let ctx = Arc::new(TilerContext::new(CogStore::new(512 * 1024 * 1024), 0));
         let merc_path = args.fixtures.join("mercator_4k_zstd_p3.tif");
         let sat_path = args.fixtures.join("satellite_utm10n_rgb_zstd_p3.tif");
         let merc_uri = std::fs::canonicalize(&merc_path)
