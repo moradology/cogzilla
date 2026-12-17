@@ -566,9 +566,50 @@ pub async fn render_via_read<R: DatasetReader + ?Sized>(
     geobox: &GeoBox,
     plan: &RenderPlan,
 ) -> Result<EncodedOutput, TilerError> {
+    let (product, _target_dims, read_geobox, read_opts) = prepare_render_via_read(geobox, plan)?;
+    let buf = reader.read(&read_geobox, &read_opts).await?;
+    let out_buf = apply_custom_algorithm_if_any(buf, plan)?;
+    encode_raster_buffer_validated(&out_buf, plan, product)
+}
+
+/// Like [`render_via_read`], optionally clipping pixels outside `poly_mask` to nodata/transparent
+/// after custom-algorithm execution (so `POST /cog/feature` with `shape_mask=true` and a registered
+/// custom algorithm preserves both the algorithm and the polygon cutline; #3352).
+#[cfg(feature = "zonal")]
+pub async fn render_via_read_with_poly_mask<R: DatasetReader + ?Sized>(
+    reader: &R,
+    geobox: &GeoBox,
+    plan: &RenderPlan,
+    poly_mask: Option<&crate::PolygonMask>,
+) -> Result<EncodedOutput, TilerError> {
+    let Some(pm) = poly_mask else {
+        return render_via_read(reader, geobox, plan).await;
+    };
+    let (product, (target_w, target_h), read_geobox, read_opts) =
+        prepare_render_via_read(geobox, plan)?;
+    let buf = reader.read(&read_geobox, &read_opts).await?;
+    let mut out_buf = apply_custom_algorithm_if_any(buf, plan)?;
+    if out_buf.width() != target_w || out_buf.height() != target_h {
+        return Err(TilerError::BadRequest(format!(
+            "custom algorithm returned {}x{} buffer for {}x{} masked target grid",
+            out_buf.width(),
+            out_buf.height(),
+            target_w,
+            target_h,
+        )));
+    }
+    apply_polygon_mask_to_buffer(&mut out_buf, pm, plan.nodata_override)?;
+    encode_raster_buffer_validated(&out_buf, plan, product)
+}
+
+fn prepare_render_via_read(
+    geobox: &GeoBox,
+    plan: &RenderPlan,
+) -> Result<(ValidatedProduct, (usize, usize), GeoBox, ReadOpts), TilerError> {
     let product = ValidatedProduct::classify(&plan.style, &plan.format)?;
     let target_geobox = ValidatedGrid::try_new(geobox)?.padded_geobox(plan.buffer_px)?;
     ValidatedGrid::try_new(&target_geobox)?;
+    let target_dims = (target_geobox.width as usize, target_geobox.height as usize);
     let bands = match &plan.style {
         RenderStyle::SingleBand { band_1based, .. } => BandSelection::Indices(vec![*band_1based]),
         RenderStyle::Rgb { bands_1based, .. } => BandSelection::Indices(bands_1based.to_vec()),
@@ -607,13 +648,128 @@ pub async fn render_via_read<R: DatasetReader + ?Sized>(
         return_mask: plan.return_mask,
         ortho: plan.ortho.clone(),
     };
-    let buf = reader.read(&read_geobox, &read_opts).await?;
+    Ok((product, target_dims, read_geobox, read_opts))
+}
+
+fn apply_custom_algorithm_if_any(
+    buf: RasterBuffer,
+    plan: &RenderPlan,
+) -> Result<RasterBuffer, TilerError> {
     if let Some(inv) = &plan.custom_algorithm {
-        let transformed = inv.algorithm.execute(&buf, inv.params.as_deref())?;
-        encode_raster_buffer_validated(&transformed, plan, product)
+        inv.algorithm.execute(&buf, inv.params.as_deref())
     } else {
-        encode_raster_buffer_validated(&buf, plan, product)
+        Ok(buf)
     }
+}
+
+#[cfg(feature = "zonal")]
+fn apply_polygon_mask_to_buffer(
+    buf: &mut RasterBuffer,
+    pm: &crate::PolygonMask,
+    nodata_override: Option<f64>,
+) -> Result<(), TilerError> {
+    use cogzilla_zonal::PolygonMaskCrsExt;
+
+    let w = buf.width();
+    let h = buf.height();
+    let n_px = w.saturating_mul(h);
+    if n_px == 0 {
+        return Ok(());
+    }
+    let bbox = ValidatedGrid::try_new(&buf.geobox)?
+        .require_axis_aligned("render_via_read_with_poly_mask")?;
+    pm.check_work_budget(n_px)?;
+    let inside = pm.rasterize_all_touched_in_crs(w, h, bbox, &buf.geobox.crs);
+    if inside.len() != n_px {
+        return Ok(());
+    }
+    fn mask_slice<T: Copy>(data: &mut [T], inside: &[bool], fill_for_band: impl Fn(usize) -> T) {
+        let n_px = inside.len();
+        for (b, plane) in data.chunks_exact_mut(n_px).enumerate() {
+            let fill = fill_for_band(b);
+            for (px, &keep) in plane.iter_mut().zip(inside.iter()) {
+                if !keep {
+                    *px = fill;
+                }
+            }
+        }
+    }
+    let band_nd = |b: usize| {
+        nodata_override
+            .or_else(|| buf.band_meta.get(b).and_then(|m| m.nodata))
+            .filter(|v| v.is_finite())
+    };
+    let mask_planes = |planes: &mut crate::buffer::RasterPlanes, band_offset: usize| match planes {
+        crate::buffer::RasterPlanes::F32(slab) => {
+            mask_slice(slab.as_mut_slice(), &inside, |_| f32::NAN)
+        }
+        crate::buffer::RasterPlanes::F64(s) => mask_slice(s, &inside, |_| f64::NAN),
+        crate::buffer::RasterPlanes::F16(s) => mask_slice(s, &inside, |_| half::f16::NAN),
+        crate::buffer::RasterPlanes::Bool(s) | crate::buffer::RasterPlanes::U8(s) => {
+            mask_slice(s, &inside, |b| {
+                band_nd(band_offset + b).map_or(0, |v| v as u8)
+            })
+        }
+        crate::buffer::RasterPlanes::I8(s) => mask_slice(s, &inside, |b| {
+            band_nd(band_offset + b).map_or(0, |v| v as i8)
+        }),
+        crate::buffer::RasterPlanes::U16(s) => mask_slice(s, &inside, |b| {
+            band_nd(band_offset + b).map_or(0, |v| v as u16)
+        }),
+        crate::buffer::RasterPlanes::I16(s) => mask_slice(s, &inside, |b| {
+            band_nd(band_offset + b).map_or(0, |v| v as i16)
+        }),
+        crate::buffer::RasterPlanes::U32(s) => mask_slice(s, &inside, |b| {
+            band_nd(band_offset + b).map_or(0, |v| v as u32)
+        }),
+        crate::buffer::RasterPlanes::I32(s) => mask_slice(s, &inside, |b| {
+            band_nd(band_offset + b).map_or(0, |v| v as i32)
+        }),
+        crate::buffer::RasterPlanes::U64(s) => mask_slice(s, &inside, |b| {
+            band_nd(band_offset + b).map_or(0, |v| v as u64)
+        }),
+        crate::buffer::RasterPlanes::I64(s) => mask_slice(s, &inside, |b| {
+            band_nd(band_offset + b).map_or(0, |v| v as i64)
+        }),
+        crate::buffer::RasterPlanes::ComplexF32(s) => {
+            mask_slice(s, &inside, |_| [f32::NAN, f32::NAN])
+        }
+        crate::buffer::RasterPlanes::ComplexF64(s) => {
+            mask_slice(s, &inside, |_| [f64::NAN, f64::NAN])
+        }
+    };
+    match &mut buf.storage {
+        crate::buffer::RasterStorage::ContiguousChw { data, .. } => mask_planes(data, 0),
+        crate::buffer::RasterStorage::Heterogeneous(bands) => {
+            for (b, band) in bands.iter_mut().enumerate() {
+                match band {
+                    crate::buffer::BandBuffer::Scalar(planes) => mask_planes(planes, b),
+                    crate::buffer::BandBuffer::ComplexF32 { re, im } => {
+                        mask_slice(re.as_mut_slice(), &inside, |_| f32::NAN);
+                        mask_slice(im.as_mut_slice(), &inside, |_| f32::NAN);
+                    }
+                    crate::buffer::BandBuffer::ComplexF64 { re, im } => {
+                        mask_slice(re, &inside, |_| f64::NAN);
+                        mask_slice(im, &inside, |_| f64::NAN);
+                    }
+                }
+            }
+        }
+    }
+    match &mut buf.mask {
+        crate::buffer::RasterMask::AllValid => {
+            let alpha: Vec<u8> = inside.iter().map(|&k| if k { 255 } else { 0 }).collect();
+            buf.mask = crate::buffer::RasterMask::AlphaU8(alpha);
+        }
+        crate::buffer::RasterMask::AlphaU8(alpha) => {
+            for (a, &keep) in alpha.iter_mut().zip(inside.iter()) {
+                if !keep {
+                    *a = 0;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Maximum single-axis dimension supported by the bbox GeoTIFF renderers.

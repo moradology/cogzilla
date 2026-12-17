@@ -87,95 +87,34 @@ fn encode_mosaic_planes_inner(
             Some(owned_alpha.as_slice())
         }
     };
-    let alpha_at = |i: usize| alpha_slice.map_or(255u8, |a| a[i]);
 
     // Derive styled f32 output planes for `Spectral`, `SarRgb`, `LuptonRgb`, `Terrain` when
     // writing raw/npy/GeoTIFF outputs or styled RGBA outputs that consume them.
-    let derived_raw_planes: Option<Vec<Vec<f32>>> = match &plan.style {
-        RenderStyle::Spectral { expr, .. } => {
-            let nb = expr.required_bands().min(planes.len());
-            let mut out = vec![f32::NAN; n];
-            let mut vals = [0.0f32; 4];
-            for i in 0..n {
-                if alpha_at(i) == 0 {
-                    continue;
-                }
-                let mut ok = true;
-                for j in 0..nb {
-                    let v = planes[j][i];
-                    if !v.is_finite() {
-                        ok = false;
-                        break;
-                    }
-                    vals[j] = v;
-                }
-                if ok {
-                    out[i] = expr.eval_slice(&vals[..nb]);
-                }
-            }
-            Some(vec![out])
-        }
+    let is_numeric_product = matches!(
+        product,
+        crate::output::product::ValidatedProduct::GeoTiff(_)
+            | crate::output::product::ValidatedProduct::Numeric(_)
+    );
+    let post_op = match &plan.style {
+        RenderStyle::Spectral { expr, .. } => Some(crate::plan::eval::PostOp::Spectral {
+            expr,
+            require_finite: true,
+        }),
         RenderStyle::SarRgb { .. } if planes.len() >= 2 => {
-            let mut r = vec![f32::NAN; n];
-            let mut g = vec![f32::NAN; n];
-            let mut b = vec![f32::NAN; n];
-            for i in 0..n {
-                if alpha_at(i) == 0 {
-                    continue;
-                }
-                let vv = cogzilla_kernel::fast_db_from_power(planes[0][i]);
-                let vh = cogzilla_kernel::fast_db_from_power(planes[1][i]);
-                if vv.is_finite() && vh.is_finite() {
-                    r[i] = vv;
-                    g[i] = vh;
-                    b[i] = vv - vh;
-                }
-            }
-            Some(vec![r, g, b])
+            Some(crate::plan::eval::PostOp::SarFromPower {
+                require_finite: true,
+            })
         }
-        RenderStyle::LuptonRgb { params, .. }
-            if planes.len() >= 3
-                && matches!(
-                    product,
-                    crate::output::product::ValidatedProduct::GeoTiff(_)
-                        | crate::output::product::ValidatedProduct::Numeric(_)
-                ) =>
-        {
-            let mut r = vec![f32::NAN; n];
-            let mut g = vec![f32::NAN; n];
-            let mut b = vec![f32::NAN; n];
-            crate::encode::eval_lupton_planes_f32(
-                [planes[0], planes[1], planes[2]],
-                params,
-                alpha_slice,
-                &mut r,
-                &mut g,
-                &mut b,
-            );
-            Some(vec![r, g, b])
+        RenderStyle::LuptonRgb { params, .. } if planes.len() >= 3 && is_numeric_product => {
+            Some(crate::plan::eval::PostOp::Lupton(params))
         }
-        RenderStyle::Terrain { algorithm, .. }
-            if matches!(
-                product,
-                crate::output::product::ValidatedProduct::GeoTiff(_)
-                    | crate::output::product::ValidatedProduct::Numeric(_)
-            ) =>
-        {
-            let mut r = vec![0.0f32; n];
-            let mut g = vec![0.0f32; n];
-            let mut b = vec![0.0f32; n];
-            crate::encode::eval_terrain_planes_f32(
-                planes[0],
-                *algorithm,
-                alpha_slice,
-                &mut r,
-                &mut g,
-                &mut b,
-            );
-            Some(vec![r, g, b])
+        RenderStyle::Terrain { algorithm, .. } if is_numeric_product => {
+            Some(crate::plan::eval::PostOp::Terrain(*algorithm))
         }
         _ => None,
     };
+    let derived_raw_planes: Option<Vec<Vec<f32>>> =
+        post_op.and_then(|op| crate::plan::eval::eval_post_op_to_vecs(op, planes, alpha_slice, n));
     let raw_planes: Vec<&[f32]> = match derived_raw_planes.as_ref() {
         Some(v) => v.iter().map(Vec::as_slice).collect(),
         None => planes.to_vec(),
@@ -191,6 +130,7 @@ fn encode_mosaic_planes_inner(
         }
         #[cfg(not(target_arch = "wasm32"))]
         ValidatedProduct::GeoTiff(gt_opts) => {
+            let alpha_at = |i: usize| alpha_slice.map_or(255u8, |a| a[i]);
             let epsg = geobox_geotiff_epsg(geobox)?;
             // Never forward packed source nodata into unscaled or derived (spectral/expression)
             // Float32 GeoTIFFs where a valid physical/derived value (e.g. 0) can collide with it (#3353).
@@ -249,105 +189,101 @@ fn encode_mosaic_planes_inner(
         ValidatedProduct::AutoVisual | ValidatedProduct::Visual(_) => {}
     }
 
-    let mut rgba = vec![0u8; n * 4];
-    let mut apply_rgba_color_formula = false;
-    match &plan.style {
-        RenderStyle::SingleBand {
-            rescale, colormap, ..
-        }
-        | RenderStyle::ExprVm {
-            rescale, colormap, ..
-        }
-        | RenderStyle::Spectral {
-            rescale, colormap, ..
-        } => {
-            let plane = if matches!(plan.style, RenderStyle::Spectral { .. }) {
-                raw_planes[0]
-            } else {
-                planes[0]
-            };
-            let colorizer = cogzilla_kernel::ScalarColorizer::new(
-                *rescale,
-                *colormap,
-                plan.custom_colormap.as_ref(),
-                plan.color_formula.as_ref(),
-            )
-            .with_palette_alpha(plan.return_mask);
-            crate::encode::paint_scalar_plane_rgba(&mut rgba, plane, alpha_slice, &colorizer);
-        }
-        RenderStyle::Rgb {
-            rescale_min,
-            rescale_max,
-            ..
-        }
-        | RenderStyle::ExprRgb {
-            rescale_min,
-            rescale_max,
-            ..
-        } if planes.len() >= 3 => {
-            apply_rgba_color_formula = true;
-            crate::encode::paint_rgb_planes_rgba(
-                &mut rgba,
-                [planes[0], planes[1], planes[2]],
-                *rescale_min,
-                *rescale_max,
-                alpha_slice,
-                crate::encode::RgbValidity::MaskDriven,
-            );
-        }
-        RenderStyle::SarRgb {
-            rescale_min,
-            rescale_max,
-            ..
-        } if raw_planes.len() >= 3 => {
-            apply_rgba_color_formula = true;
-            crate::encode::paint_sar_rgb_planes_rgba(
-                &mut rgba,
-                [raw_planes[0], raw_planes[1], raw_planes[2]],
-                *rescale_min,
-                *rescale_max,
-                alpha_slice,
-            );
-        }
-        RenderStyle::LuptonRgb { params, .. } if planes.len() >= 3 => {
-            apply_rgba_color_formula = true;
-            crate::encode::paint_lupton_planes_rgba(
-                &mut rgba,
-                [planes[0], planes[1], planes[2]],
-                params,
-                alpha_slice,
-            );
-        }
-        RenderStyle::Terrain { algorithm, .. } => {
-            apply_rgba_color_formula = true;
-            // Pass `[0; 4]` as missing so `color_formula` runs before `encode_mosaic_rgba_format`
-            // fills clear pixels with `terrain_nodata_fill` (avoiding formula mutation of packed
-            // nodata heights).
-            cogzilla_kernel::write_terrain_plane_rgba(
-                &mut rgba,
-                planes[0],
-                alpha_slice,
-                *algorithm,
-                [0; 4],
-            );
-        }
-        RenderStyle::MultiBand { .. } | RenderStyle::ExprMulti { .. } => {
-            return Err(TilerError::BadRequest(
-                "multi-band output is only supported for GeoTIFF, Npy, or RawF32 formats".into(),
-            ));
-        }
-        other => {
-            return Err(TilerError::NotImplemented(format!(
-                "MosaicReader composited render does not support style {}",
-                other.variant_name()
-            )));
-        }
-    }
-
-    if apply_rgba_color_formula {
+    let rgba_finish = crate::output::post::PostFinish::Rgba {
         // Terrain nodata fill is applied after `color_formula` by `encode_mosaic_rgba_format`.
-        crate::encode::apply_post_rgba_color_formula(&mut rgba, plan.color_formula.as_ref(), None);
+        formula: plan.color_formula.as_ref(),
+        terrain_fill: None,
+    };
+    let (paint_planes, paint, finish): (&[&[f32]], crate::output::post::PostPaint<'_>, _) =
+        match &plan.style {
+            RenderStyle::SingleBand {
+                rescale, colormap, ..
+            }
+            | RenderStyle::ExprVm {
+                rescale, colormap, ..
+            }
+            | RenderStyle::Spectral {
+                rescale, colormap, ..
+            } => (
+                if matches!(plan.style, RenderStyle::Spectral { .. }) {
+                    &raw_planes[..1]
+                } else {
+                    &planes[..1]
+                },
+                crate::output::post::PostPaint::Scalar {
+                    rescale: *rescale,
+                    colormap: *colormap,
+                    custom_lut: plan.custom_colormap.as_ref(),
+                    color_formula: plan.color_formula.as_ref(),
+                    return_mask: plan.return_mask,
+                },
+                crate::output::post::PostFinish::Complete,
+            ),
+            RenderStyle::Rgb {
+                rescale_min,
+                rescale_max,
+                ..
+            }
+            | RenderStyle::ExprRgb {
+                rescale_min,
+                rescale_max,
+                ..
+            } if planes.len() >= 3 => (
+                &planes[..3],
+                crate::output::post::PostPaint::Rgb {
+                    lo: *rescale_min,
+                    hi: *rescale_max,
+                    validity: crate::encode::RgbValidity::MaskDriven,
+                },
+                rgba_finish,
+            ),
+            RenderStyle::SarRgb {
+                rescale_min,
+                rescale_max,
+                ..
+            } if raw_planes.len() >= 3 => (
+                &raw_planes[..3],
+                crate::output::post::PostPaint::SarDb {
+                    lo: *rescale_min,
+                    hi: *rescale_max,
+                },
+                rgba_finish,
+            ),
+            RenderStyle::LuptonRgb { params, .. } if planes.len() >= 3 => (
+                &planes[..3],
+                crate::output::post::PostPaint::Lupton(params),
+                rgba_finish,
+            ),
+            RenderStyle::Terrain { algorithm, .. } => (
+                &planes[..1],
+                crate::output::post::PostPaint::Terrain {
+                    algorithm: *algorithm,
+                    color_formula: None,
+                    defer_nodata_fill: true,
+                },
+                rgba_finish,
+            ),
+            RenderStyle::MultiBand { .. } | RenderStyle::ExprMulti { .. } => {
+                return Err(TilerError::BadRequest(
+                    "multi-band output is only supported for GeoTIFF, Npy, or RawF32 formats"
+                        .into(),
+                ));
+            }
+            other => {
+                return Err(TilerError::NotImplemented(format!(
+                    "MosaicReader composited render does not support style {}",
+                    other.variant_name()
+                )));
+            }
+        };
+    let rgba = crate::output::post::PostCompositePicture {
+        planes: paint_planes,
+        alpha: alpha_slice,
+        npix: n,
+        paint,
+        finish,
     }
+    .paint_rgba();
 
     let (bytes, content_type) =
         encode_mosaic_rgba_format(&plan.style, w, h, &rgba, &plan.format, plan.return_mask);

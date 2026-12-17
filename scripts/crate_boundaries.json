@@ -130,8 +130,7 @@
   "legacy_caller_allowlists": {
     "ExecutionReceipt::from_render_path": [
       "crates/cogzilla-tiler/src/bbox/mod.rs::render_bbox_style_with_ortho_and_affine",
-      "crates/cogzilla-tiler/src/bbox/mod.rs::render_bbox_to_slab_with_ortho_and_affine",
-      "crates/cogzilla-tiler/src/cog_reader.rs::render_cog_slice_with_receipt"
+      "crates/cogzilla-tiler/src/bbox/mod.rs::render_bbox_to_slab_with_ortho_and_affine"
     ],
     "coalescer.submit": [
       "crates/cogzilla-tiler/src/gpu_backend/dem_terrain.rs::try_render_bbox_dem_f32_input",

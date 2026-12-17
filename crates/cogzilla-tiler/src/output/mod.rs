@@ -6,6 +6,7 @@ pub mod array;
 #[doc(hidden)]
 pub mod finalize;
 
+pub(crate) mod post;
 pub(crate) mod product;
 #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
 pub(crate) mod scientific_jxl;

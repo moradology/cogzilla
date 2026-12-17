@@ -915,7 +915,13 @@ mod compat {
                 encode_geotiff_rgba_with_options(w, h, &data, bbox, epsg, return_mask, tiff_options)
             }
         } else if ct == "image/png" && matches!(fmt, OutputFormat::Npy) {
-            if data.starts_with(b"\x89PNG") {
+            // Require a valid PNG signature + IHDR chunk (minimum PNG is 33+ bytes) so raw f32
+            // buffers (even 1-float `0x474e5089` or 2-float `0x474e5089, 0x0a1a0a0d`) cannot
+            // masquerade as pre-encoded PNG (#3352).
+            if data.len() >= 33
+                && data.starts_with(b"\x89PNG\r\n\x1a\n")
+                && &data[12..16] == b"IHDR"
+            {
                 return Ok(data);
             }
             if let Some((shape, start)) = cogzilla_raster::f32_npy_shape(&data)

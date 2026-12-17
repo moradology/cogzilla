@@ -1,6 +1,7 @@
 //! Read options, render plans, vector extraction specs, and dataset metadata primitives.
 
 pub mod dims;
+pub(crate) mod eval;
 pub(crate) mod grid;
 pub(crate) mod op;
 pub(crate) mod stack;
