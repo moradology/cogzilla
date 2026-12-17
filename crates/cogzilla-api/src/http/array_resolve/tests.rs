@@ -2,14 +2,14 @@ use super::*;
 use crate::http::format::GEOTIFF_CONTENT_TYPE;
 use crate::http::query::parse_query;
 
-#[tokio::test]
-async fn empty_stac_items_preserve_requested_geotiff_encoding() {
+#[test]
+fn empty_stac_assets_preserve_requested_geotiff_encoding() {
     let pq = parse_query(Some("tiff_compression=deflate&tiff_tile_size=128"));
     let asked = array_asked(&pq, Some(&"preview.tif"));
     let typed = matches!(asked, Some(ArrayAsked::Typed(..)));
     assert!(typed);
     let fmt = OutputFormat::RawF32;
-    let (stage, _) = try_finalize_image_output(
+    let (product, _) = try_finalize_array_product_with_nodata(
         Bytes::from(1f32.to_le_bytes().repeat(4)),
         GEOTIFF_CONTENT_TYPE,
         fmt,
@@ -21,39 +21,33 @@ async fn empty_stac_items_preserve_requested_geotiff_encoding() {
         4326,
         85,
         pq.return_mask,
+        None,
         geotiff_stage_options(&pq, fmt, GEOTIFF_CONTENT_TYPE, typed),
     )
     .unwrap();
-    let engine = TileEngine::new(0);
+    let ArrayProduct::StagedTiff(ref stage) = product else {
+        panic!("expected StagedTiff");
+    };
     assert!(
-        cogzilla_tiff::parse_cog(&stage)
+        cogzilla_tiff::parse_cog(stage)
             .unwrap()
             .full_res()
             .is_stripped
     );
-    for result in [
-        stac_items_array_in_its_type(&engine, asked.clone(), &[], stage.clone()).await,
-        stac_source_array_in_its_type(
-            &engine,
-            asked,
-            &StacSource::Urls(vec!["/nonexistent/stac-item.json".into()]),
-            stage,
-        )
-        .await,
-    ] {
-        let index = cogzilla_tiff::parse_cog(&result.unwrap()).unwrap();
-        let ifd = index.full_res();
-        assert_eq!(ifd.compression, cogzilla_tiler::Compression::Deflate);
-        assert!(!ifd.is_stripped);
-        assert_eq!((ifd.tile_width, ifd.tile_height), (128, 128));
-    }
+    let empty: [Arc<cogzilla_tiler::OpenedCog>; 0] = [];
+    let result = stac_array_product_in_its_type(asked, &pq, &empty, &[], &[], None, product);
+    let index = cogzilla_tiff::parse_cog(&result.unwrap()).unwrap();
+    let ifd = index.full_res();
+    assert_eq!(ifd.compression, cogzilla_tiler::Compression::Deflate);
+    assert!(!ifd.is_stripped);
+    assert_eq!((ifd.tile_width, ifd.tile_height), (128, 128));
 }
 
 #[tokio::test]
 async fn failed_expression_rescale_never_serves_staged_float_tiff() {
     let engine = TileEngine::new(0);
     let pq = parse_query(Some("expression=b1;b2&rescale=p2,p98"));
-    let (stage, _) = try_finalize_image_output(
+    let (product, _) = try_finalize_array_product_with_nodata(
         Bytes::from(1f32.to_le_bytes().repeat(8)),
         GEOTIFF_CONTENT_TYPE,
         OutputFormat::RawF32,
@@ -65,9 +59,11 @@ async fn failed_expression_rescale_never_serves_staged_float_tiff() {
         4326,
         85,
         true,
+        None,
         GeoTiffWriteOptions::default(),
     )
     .unwrap();
+    assert!(matches!(product, ArrayProduct::StagedTiff(_)));
     let status = |result: Result<Bytes, TilerError>| {
         crate::http::responses::to_http_response(
             &engine,
@@ -90,16 +86,22 @@ async fn failed_expression_rescale_never_serves_staged_float_tiff() {
         .await
         .unwrap();
     let asked = array_asked(&pq, Some(&"preview.tif")).unwrap();
-    let unresolved = apply_asked(asked.clone(), &cogs, None, stage.clone());
+    let unresolved =
+        cog_array_product_in_its_type(Some(asked.clone()), &pq, &cogs, product.clone());
     assert_eq!(status(unresolved), hyper::StatusCode::BAD_REQUEST);
-    let missing = stac_items_array_in_its_type(&engine, Some(asked), &[], stage).await;
+    let empty: [Arc<cogzilla_tiler::OpenedCog>; 0] = [];
+    let missing = stac_array_product_in_its_type(Some(asked), &pq, &empty, &[], &[], None, product);
     assert_eq!(status(missing), hyper::StatusCode::INTERNAL_SERVER_ERROR);
     let numeric = parse_query(Some("expression=b1;b2&rescale=0,10"));
     for magic in [b"II*\0", b"II+\0"] {
         assert!(matches!(
-            shown_array(&numeric, None, magic),
+            shown_array_product(&numeric, None, ShownProduct::StagedTiff(magic)),
             Err(TilerError::Internal(_))
         ));
     }
-    assert!(shown_array(&numeric, None, b"IIxx").unwrap().is_none());
+    assert!(
+        shown_array_product(&numeric, None, ShownProduct::StagedF32Npy(b"IIxx"))
+            .unwrap()
+            .is_none()
+    );
 }

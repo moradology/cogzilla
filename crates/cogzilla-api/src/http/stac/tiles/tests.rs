@@ -150,3 +150,98 @@ async fn stac_url_tile_revalidates_edited_item_and_busts_tile_cache() {
         let _ = std::fs::remove_file(p);
     }
 }
+
+#[tokio::test]
+async fn stac_wind_png_npy_preserves_signed_fractional_uv_3402() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp_dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let u_tif = tmp_dir.join(format!("cogzilla_3402_u_{pid}_{nanos}.tif"));
+    let v_tif = tmp_dir.join(format!("cogzilla_3402_v_{pid}_{nanos}.tif"));
+    let item_path = tmp_dir.join(format!("cogzilla_3402_wind_{pid}_{nanos}.json"));
+
+    let world = 20_037_508.342_789_244_f64;
+    let raw_u: Vec<u8> = (0..16 * 16)
+        .flat_map(|_| (-1.25f32).to_le_bytes())
+        .collect();
+    let raw_v: Vec<u8> = (0..16 * 16).flat_map(|_| 0.75f32.to_le_bytes()).collect();
+    std::fs::write(
+        &u_tif,
+        cogzilla_tiff::geotiff::encode_geotiff_f32(
+            16,
+            16,
+            &raw_u,
+            [-world, -world, world, world],
+            3857,
+            false,
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &v_tif,
+        cogzilla_tiff::geotiff::encode_geotiff_f32(
+            16,
+            16,
+            &raw_v,
+            [-world, -world, world, world],
+            3857,
+            false,
+        ),
+    )
+    .unwrap();
+
+    let item = serde_json::json!({
+        "type": "Feature",
+        "stac_version": "1.0.0",
+        "id": "wind-item-3402",
+        "geometry": { "type": "Polygon", "coordinates": [[[-180.0,-85.0],[180.0,-85.0],[180.0,85.0],[-180.0,85.0],[-180.0,-85.0]]] },
+        "bbox": [-180.0, -85.0, 180.0, 85.0],
+        "properties": { "datetime": "2025-01-01T00:00:00Z" },
+        "assets": {
+            "u": { "href": u_tif.display().to_string(), "type": "image/tiff; application=geotiff" },
+            "v": { "href": v_tif.display().to_string(), "type": "image/tiff; application=geotiff" }
+        }
+    });
+    std::fs::write(&item_path, item.to_string()).unwrap();
+
+    let engine = Arc::new(TileEngine::with_store_and_tile_cache(
+        Arc::new(cogzilla_tiler::CogStore::new(16 * 1024 * 1024)),
+        4 * 1024 * 1024,
+    ));
+    let uri = format!(
+        "/stac/tiles/WebMercatorQuad/0/0/0.npy?url={}&assets=u&assets=v&algorithm=wind_png&tilesize=16&return_mask=false",
+        item_path.display()
+    );
+    let (status, _, body) = send_get(&engine, &uri, None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "body={}",
+        String::from_utf8_lossy(&body)
+    );
+    // Must stay float32 (`<f4`) with signed fractional U/V preserved, NOT truncated to Uint8.
+    let (shape, start) = cogzilla_raster::f32_npy_shape(&body)
+        .expect("wind_png .npy on /stac/tiles must preserve <f4 float32 header");
+    assert_eq!(shape, vec![2, 16, 16]);
+    let floats: Vec<f32> = body[start..]
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let u_center = floats[8 * 16 + 8];
+    let v_center = floats[16 * 16 + 8 * 16 + 8];
+    assert!(
+        (u_center - (-1.25)).abs() < 1e-3,
+        "expected signed fractional U ~ -1.25, got {u_center}"
+    );
+    assert!(
+        (v_center - 0.75).abs() < 1e-3,
+        "expected fractional V ~ 0.75, got {v_center}"
+    );
+
+    for p in [&u_tif, &v_tif, &item_path] {
+        let _ = std::fs::remove_file(p);
+    }
+}

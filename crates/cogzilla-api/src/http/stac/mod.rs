@@ -1,10 +1,7 @@
 //! Thin `/stac/*` route family dispatcher, modularized into `metadata`, `render`, `point`, `stats`, and `tiles`.
 
-use crate::http::array_resolve::{
-    ArrayAsked, array_asked, attach_x_assets, stac_source_array_in_its_type,
-};
-use crate::http::format::may_be_f32_array;
-use crate::http::parsing::parse_wxh_ext;
+use crate::http::array_resolve::{ArrayAsked, array_asked, attach_x_assets};
+use crate::http::parsing::{parse_tile_path, parse_wxh_ext};
 #[cfg(feature = "pgstac")]
 use crate::http::pgstac;
 use crate::http::query::ParsedQuery;
@@ -83,6 +80,47 @@ where
             Err(e) => return error_to_http_response(&e),
         },
     };
+
+    // Safe raster coordinate/grid preflight ahead of STAC document loading (#3402),
+    // preserving missing-URL 400 precedence when `url=` was omitted.
+    if method == Method::GET
+        && !matches!(&stac_source, StacSource::Urls(urls) if urls.is_empty())
+        && matches!(sub, ["tiles", _, _, _, _] | ["tiles", _, _, _])
+    {
+        let (tms, zs, xs, ys) = match sub {
+            ["tiles", tms, zs, xs, ys] => (*tms, *zs, *xs, *ys),
+            ["tiles", zs, xs, ys] => ("WebMercatorQuad", *zs, *xs, *ys),
+            _ => unreachable!(),
+        };
+        let parsed_xyz = parse_tile_path(zs, xs, ys);
+        let is_vector = parsed_xyz
+            .and_then(|(_, _, _, _, ext)| ext)
+            .and_then(cogzilla_tiler::vector::VectorTileFormat::from_ext)
+            .is_some();
+        if !is_vector {
+            let Some((z, x, y, sc, ext)) = parsed_xyz else {
+                let err = TilerError::BadRequest("invalid z/x/y tile coord".into());
+                #[cfg(feature = "pgstac")]
+                if route_mode.is_pgstac_item() {
+                    return pgstac::engine_error(&err);
+                }
+                return error_to_http_response(&err);
+            };
+            if let Err(err) = crate::http::ogc::prevalidate_tile_grid_for_tms(
+                &pq,
+                cogzilla_tiler::TileCoord::new(z, x, y),
+                sc,
+                ext,
+                tms,
+            ) {
+                #[cfg(feature = "pgstac")]
+                if route_mode.is_pgstac_item() {
+                    return pgstac::engine_error(&err);
+                }
+                return error_to_http_response(&err);
+            }
+        }
+    }
 
     // Multi-epoch requests bind names separately in each epoch's planner.
     if !stac_source.is_multi_epoch() && pq.asset_entries.iter().any(|e| e.band_names.is_some()) {
@@ -179,6 +217,7 @@ where
     }
 
     let mut geo_meta: Option<([f64; 4], Option<u16>, bool)> = None;
+    let mut resolved_assets: Option<Vec<String>> = None;
     let res: Result<(Bytes, &'static str), TilerError> = match (method.clone(), sub) {
         (Method::GET, ["assets"]) => metadata::handle_assets(&engine, &stac_source).await,
         (Method::GET, ["bounds"]) => metadata::handle_bounds(&engine, &stac_source, &pq).await,
@@ -263,8 +302,9 @@ where
                 &stac_source,
                 route_mode,
                 pq,
-                stac_has_typed_retype,
+                stac_array,
                 &mut geo_meta,
+                &mut resolved_assets,
             )
             .await
         }
@@ -327,9 +367,17 @@ where
                 engine: &engine,
                 stac_source: &stac_source,
                 route_mode,
-                stac_has_typed_retype,
+                stac_array,
             };
-            render::handle_preview(&rctx, pq, None, p.strip_prefix("preview."), &mut geo_meta).await
+            render::handle_preview(
+                &rctx,
+                pq,
+                None,
+                p.strip_prefix("preview."),
+                &mut geo_meta,
+                &mut resolved_assets,
+            )
+            .await
         }
         (Method::GET, ["preview", dims_ext]) => match parse_wxh_ext(dims_ext) {
             Ok((w, h, ext_opt)) => {
@@ -337,9 +385,17 @@ where
                     engine: &engine,
                     stac_source: &stac_source,
                     route_mode,
-                    stac_has_typed_retype,
+                    stac_array,
                 };
-                render::handle_preview(&rctx, pq, Some((w, h)), ext_opt, &mut geo_meta).await
+                render::handle_preview(
+                    &rctx,
+                    pq,
+                    Some((w, h)),
+                    ext_opt,
+                    &mut geo_meta,
+                    &mut resolved_assets,
+                )
+                .await
             }
             Err(e) => Err(TilerError::BadRequest(e.to_string())),
         },
@@ -348,34 +404,59 @@ where
                 engine: &engine,
                 stac_source: &stac_source,
                 route_mode,
-                stac_has_typed_retype,
+                stac_array,
             };
-            render::handle_bbox(&rctx, pq, bbox_seg, None, &mut geo_meta).await
+            render::handle_bbox(
+                &rctx,
+                pq,
+                bbox_seg,
+                None,
+                &mut geo_meta,
+                &mut resolved_assets,
+            )
+            .await
         }
         (Method::GET, ["bbox", bbox_seg, dims_ext]) => {
             let rctx = render::StacRenderCtx {
                 engine: &engine,
                 stac_source: &stac_source,
                 route_mode,
-                stac_has_typed_retype,
+                stac_array,
             };
-            render::handle_bbox(&rctx, pq, bbox_seg, Some(dims_ext), &mut geo_meta).await
+            render::handle_bbox(
+                &rctx,
+                pq,
+                bbox_seg,
+                Some(dims_ext),
+                &mut geo_meta,
+                &mut resolved_assets,
+            )
+            .await
         }
         (Method::POST, ["feature", dims_ext]) => {
             let rctx = render::StacRenderCtx {
                 engine: &engine,
                 stac_source: &stac_source,
                 route_mode,
-                stac_has_typed_retype,
+                stac_array,
             };
-            render::handle_feature(&rctx, pq, Some(dims_ext), None, req, &mut geo_meta).await
+            render::handle_feature(
+                &rctx,
+                pq,
+                Some(dims_ext),
+                None,
+                req,
+                &mut geo_meta,
+                &mut resolved_assets,
+            )
+            .await
         }
         (Method::POST, [f]) if *f == "feature" || f.starts_with("feature.") => {
             let rctx = render::StacRenderCtx {
                 engine: &engine,
                 stac_source: &stac_source,
                 route_mode,
-                stac_has_typed_retype,
+                stac_array,
             };
             render::handle_feature(
                 &rctx,
@@ -384,6 +465,7 @@ where
                 f.strip_prefix("feature."),
                 req,
                 &mut geo_meta,
+                &mut resolved_assets,
             )
             .await
         }
@@ -391,19 +473,6 @@ where
             Some(allow) => return crate::http::ogc::method_not_allowed_resp(allow),
             None => Err(TilerError::NotFound(path.to_string())),
         },
-    };
-
-    let res = match res {
-        Ok((data, ct)) if stac_array.is_some() && may_be_f32_array(&data) => {
-            let source = stac_item_hdr.as_ref().map_or_else(
-                || StacSource::Urls(stac_urls_hdr.clone()),
-                |i| StacSource::Item(i.clone()),
-            );
-            stac_source_array_in_its_type(&engine, stac_array, &source, data)
-                .await
-                .map(|data| (data, ct))
-        }
-        res => res,
     };
 
     #[cfg(feature = "pgstac")]
@@ -429,7 +498,11 @@ where
     }
 
     let mut resp = to_http_response(&engine, res, if_none_match);
-    if !matches!(
+    if let Some(names) = resolved_assets {
+        if resp.status().is_success() {
+            attach_x_assets(&mut resp, &names);
+        }
+    } else if !matches!(
         sub,
         ["assets"]
             | ["tiles"]

@@ -349,11 +349,13 @@ fn apply_array_asked_handles_typed_shown_empty_and_non_f32() {
     let q = MockQuery::default();
     let asked_typed = build_array_asked(&q, Some(&"a.npy"), vec![], None, false, None, None, None);
     assert_eq!(
-        apply_array_asked(
+        apply_array_product(
             asked_typed.clone(),
+            None,
             &assets,
             None,
-            png.clone(),
+            None,
+            ArrayProduct::Complete(png.clone()),
             |_| GeoTiffWriteOptions::default(),
             |_, _, _| Ok(None)
         )
@@ -364,11 +366,13 @@ fn apply_array_asked_handles_typed_shown_empty_and_non_f32() {
     // Empty assets passes through untouched
     let empty_assets: [MockAsset; 0] = [];
     assert_eq!(
-        apply_array_asked(
+        apply_array_product(
             asked_typed.clone(),
+            None,
             &empty_assets,
             None,
-            npy.clone(),
+            None,
+            ArrayProduct::StagedF32Npy(npy.clone()),
             |_| GeoTiffWriteOptions::default(),
             |_, _, _| Ok(None)
         )
@@ -377,11 +381,13 @@ fn apply_array_asked_handles_typed_shown_empty_and_non_f32() {
     );
 
     // Typed retypes float32 NPY -> uint8 with asset nodata fill
-    let typed = apply_array_asked(
+    let typed = apply_array_product(
         asked_typed,
+        None,
         &assets,
         None,
-        npy.clone(),
+        None,
+        ArrayProduct::StagedF32Npy(npy.clone()),
         |_| GeoTiffWriteOptions::default(),
         |_, _, _| Ok(None),
     )
@@ -404,11 +410,13 @@ fn apply_array_asked_handles_typed_shown_empty_and_non_f32() {
         None,
         None,
     );
-    let painted = apply_array_asked(
+    let painted = apply_array_product(
         asked_shown,
+        None,
         &assets,
         None,
-        npy,
+        None,
+        ArrayProduct::StagedF32Npy(npy),
         |_| GeoTiffWriteOptions::default(),
         |_, _, _| Ok(Some(Bytes::from_static(b"painted"))),
     )
@@ -456,11 +464,13 @@ fn unscale_retypes_missing_samples_in_selected_band_order() {
         Some(-100.),
         None,
     );
-    let out = apply_array_asked(
+    let out = apply_array_product(
         asked,
+        None,
         &[asset],
         None,
-        npy,
+        None,
+        ArrayProduct::StagedF32Npy(npy),
         |_| Default::default(),
         |_, _, _| Ok(None),
     )
@@ -505,11 +515,13 @@ fn apply_array_asked_unscale_return_mask_false_preserves_nan_nodata() {
         Some(-9999.0),
         None,
     );
-    let out = apply_array_asked(
+    let out = apply_array_product(
         asked,
+        None,
         &assets,
         None,
-        npy,
+        None,
+        ArrayProduct::StagedF32Npy(npy),
         |_| GeoTiffWriteOptions::default(),
         |_, _, _| Ok(None),
     )
@@ -686,11 +698,13 @@ fn unmasked_stac_npy_follows_reordered_repeated_slots_and_query_override() {
             None,
         );
         let data = make_f32_npy(&vec![vec![f32::NAN, 42.]; 4], 1, 2);
-        let out = apply_array_asked(
+        let out = apply_array_product(
             asked,
+            None,
             &assets,
             None,
-            data,
+            None,
+            ArrayProduct::StagedF32Npy(data),
             |_| GeoTiffWriteOptions::default(),
             |_, _, _| Ok(None),
         )
@@ -709,4 +723,58 @@ fn unmasked_stac_npy_follows_reordered_repeated_slots_and_query_override() {
             assert_eq!(plane[1], 42.);
         }
     }
+}
+
+#[test]
+fn staged_typing_input_preserves_duplicate_asset_bare_and_expr_occurrences_3402() {
+    // Occurrence 0 is `red` (Uint32) with own expression `b1 / 2.0` (-> Float64),
+    // occurrence 1 is bare `red` (Uint8, None -> Uint8). `StagedTypingInput` keeps both
+    // occurrences distinct instead of collapsing or broadcasting by asset name.
+    let assets = [
+        MockAsset {
+            transforms: &[(1., 0.)],
+            sample_type: SampleType::Uint32,
+            nodata: None,
+        },
+        MockAsset {
+            transforms: &[(1., 0.)],
+            sample_type: SampleType::Uint8,
+            nodata: None,
+        },
+    ];
+    let q = MockQuery {
+        has_expr_raw: true,
+        ..MockQuery::default()
+    };
+    let own = vec![Some("b1 / 2.0".to_string()), None];
+    let asked = build_array_asked(
+        &q,
+        Some(&"tile.npy"),
+        vec!["red".into(), "red".into()],
+        Some("b1 / 2.0;b1".into()),
+        false,
+        Some((own.clone(), String::new())),
+        None,
+        None,
+    );
+    let data = make_f32_npy(&[vec![1.5, 2.5], vec![10.0, 20.0]], 1, 2);
+    let out = apply_array_product(
+        asked,
+        None,
+        &assets,
+        Some(StagedTypingInput {
+            sample_types: &[SampleType::Uint32, SampleType::Uint8],
+            own_exprs: &own,
+        }),
+        None,
+        ArrayProduct::StagedF32Npy(data),
+        |_| GeoTiffWriteOptions::default(),
+        |_, _, _| Ok(None),
+    )
+    .unwrap();
+    // Float64 (from `b1 / 2.0` on Uint32) promoted with Uint8 (from bare occurrence) -> `<f8`.
+    assert!(
+        out.windows(4).any(|w| w == b"<f8'"),
+        "expected Float64 promotion across bare + expr duplicate asset"
+    );
 }

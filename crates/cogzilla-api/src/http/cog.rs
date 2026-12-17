@@ -5,7 +5,7 @@
 use crate::api::metadata::build_tilejson_with_ortho;
 use crate::engine::{RenderStyle, TileEngine};
 use crate::http::array_resolve::{
-    ArrayAsked, array_asked, cog_array_in_its_type_opened, geotiff_stage_options,
+    ArrayAsked, ArrayProduct, array_asked, cog_array_product_in_its_type, geotiff_stage_options,
 };
 use crate::http::band_request::{
     BboxDimsQuery, apply_unscale_cogs, build_render_style, resolve_bbox_query_dims_with_ortho,
@@ -1092,7 +1092,7 @@ async fn render_cog_raster_tile(
         }
         None => data,
     };
-    let (out_bytes, out_ct) = rf.finalize(
+    let (product, out_ct) = rf.finalize_product(
         data,
         out_dim,
         out_dim,
@@ -1102,7 +1102,7 @@ async fn render_cog_raster_tile(
         pq.return_mask,
         geotiff_nodata.as_deref(),
     )?;
-    let out_bytes = cog_array_in_its_type_opened(engine, cog_array, &cogs, out_bytes).await?;
+    let out_bytes = cog_array_product_in_its_type(cog_array, &pq, &cogs, product)?;
     Ok((out_bytes, out_ct, auto_etag))
 }
 
@@ -1323,7 +1323,8 @@ async fn handle_cog_map(
         r.render.geotiff_nodata.as_deref(),
         geotiff_stage_options(pq, r.render.fmt, r.render.ct, cog_has_typed_retype),
     )?;
-    let data = cog_array_in_its_type_opened(engine, cog_array, &r.cogs, data).await?;
+    let product = ArrayProduct::from_finalized(data, r.render.ct, r.render.fmt, false);
+    let data = cog_array_product_in_its_type(cog_array, pq, &r.cogs, product)?;
     *geo_meta = Some((out_bbox, dst_epsg, false));
     Ok((data, r.render.ct))
 }
@@ -1606,7 +1607,7 @@ async fn handle_cog_preview(
             (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
         }
     };
-    let (data, ct) = r.render.finalize_output(
+    let (product, ct) = r.render.finalize_output_product(
         pq,
         r.paint(pq, data, out_w, out_h)?,
         FinalizeOutputSpec {
@@ -1619,7 +1620,7 @@ async fn handle_cog_preview(
         },
         geo_meta,
     )?;
-    let data = cog_array_in_its_type_opened(engine, cog_array, &r.cogs, data).await?;
+    let data = cog_array_product_in_its_type(cog_array, pq, &r.cogs, product)?;
     Ok((data, ct))
 }
 
@@ -1678,7 +1679,7 @@ async fn handle_cog_bbox(
             rs,
         )
         .await?;
-    let (data, ct) = r.render.finalize_output(
+    let (product, ct) = r.render.finalize_output_product(
         pq,
         r.paint(pq, data, out_w, out_h)?,
         FinalizeOutputSpec {
@@ -1691,7 +1692,7 @@ async fn handle_cog_bbox(
         },
         geo_meta,
     )?;
-    let data = cog_array_in_its_type_opened(engine, cog_array, &r.cogs, data).await?;
+    let data = cog_array_product_in_its_type(cog_array, pq, &r.cogs, product)?;
     Ok((data, ct))
 }
 
@@ -1791,7 +1792,7 @@ where
         )
         .await?
     };
-    let (data, ct) = r.render.finalize_output(
+    let (product, ct) = r.render.finalize_output_product(
         pq,
         r.paint(pq, data, out_w, out_h)?,
         FinalizeOutputSpec {
@@ -1804,7 +1805,7 @@ where
         },
         geo_meta,
     )?;
-    let data = cog_array_in_its_type_opened(engine, cog_array, &r.cogs, data).await?;
+    let data = cog_array_product_in_its_type(cog_array, pq, &r.cogs, product)?;
     Ok((data, ct))
 }
 

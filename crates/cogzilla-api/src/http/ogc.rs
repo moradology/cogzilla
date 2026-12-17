@@ -373,14 +373,14 @@ impl PreparedRenderStyle {
         }
     }
 
-    pub(super) fn finalize_output(
+    pub(super) fn finalize_output_product(
         &self,
         pq: &ParsedQuery,
         data: Bytes,
         spec: FinalizeOutputSpec,
         geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
-    ) -> Result<(Bytes, &'static str), TilerError> {
-        let out = crate::http::array_resolve::try_finalize_image_output_with_nodata(
+    ) -> Result<(cogzilla_tiler::output::finalize::ArrayProduct, &'static str), TilerError> {
+        let out = crate::http::array_resolve::try_finalize_array_product_with_nodata(
             data,
             self.ct,
             self.fmt,
@@ -404,6 +404,18 @@ impl PreparedRenderStyle {
             *geo_meta = Some((spec.out_bbox, Some(spec.out_epsg), false));
         }
         Ok(out)
+    }
+
+    #[cfg(test)]
+    pub(super) fn finalize_output(
+        &self,
+        pq: &ParsedQuery,
+        data: Bytes,
+        spec: FinalizeOutputSpec,
+        geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
+    ) -> Result<(Bytes, &'static str), TilerError> {
+        let (product, ct) = self.finalize_output_product(pq, data, spec, geo_meta)?;
+        Ok((product.into_bytes(), ct))
     }
 }
 

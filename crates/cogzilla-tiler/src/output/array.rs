@@ -13,12 +13,31 @@ use cogzilla_raster::{NodataFill, SampleType};
 
 use crate::TilerError;
 use crate::array_type::{ArrayRule, ArrayRuleQuery};
-use crate::output::select::is_geotiff;
+use crate::output::finalize::ArrayProduct;
 use crate::output::select::{
-    StacAssetLike, array_in_its_type, array_in_its_type_rounded, may_be_f32_array,
+    StacAssetLike, array_in_its_type, array_in_its_type_rounded, is_geotiff, may_be_f32_array,
+    retype_staged_f32_npy_rounded, retype_staged_tiff_rounded,
 };
 use crate::plan::RenderStyle;
 use crate::style::paint;
+
+/// Known staged representation passed to a `Shown` painter without header sniffing (#3402).
+#[derive(Debug, Clone, Copy)]
+pub enum ShownProduct<'a> {
+    /// Staged float32 `.npy` buffer to paint into `|u1` bytes.
+    StagedF32Npy(&'a [u8]),
+    /// Staged float32 multi-expression GeoTIFF to rescale into a uint8 GeoTIFF.
+    StagedTiff(&'a [u8]),
+}
+
+/// Pre-expansion occurrence-level sample types and per-asset expressions for STAC staged band
+/// math typing (`ArrayRule::staged_kind`), captured before `expand_stac_asset_bidx` mutates the
+/// query or expands multi-band slots (#3402).
+#[derive(Debug, Clone, Copy)]
+pub struct StagedTypingInput<'a> {
+    pub sample_types: &'a [SampleType],
+    pub own_exprs: &'a [Option<String>],
+}
 
 /// What a `/cog`, `/stac`, or `/mosaicjson` array is decided by.
 #[derive(Debug, Clone)]
@@ -41,6 +60,31 @@ pub enum ArrayAsked<Q> {
 }
 
 impl<Q> ArrayAsked<Q> {
+    /// Finish a staged [`ArrayProduct`] when source or dtype resolution could not complete (#3402).
+    pub fn fallback_product(
+        &self,
+        product: ArrayProduct,
+        options: impl FnOnce(&Q) -> GeoTiffWriteOptions,
+    ) -> Result<Bytes, TilerError> {
+        match product {
+            ArrayProduct::Complete(data) | ArrayProduct::StagedF32Npy(data) => Ok(data),
+            ArrayProduct::StagedTiff(data) => match self {
+                #[cfg(feature = "writer")]
+                Self::Typed(.., pq) => Ok(
+                    cogzilla_tiff::geotiff::reencode_staged_geotiff_if_needed(data, options(pq)),
+                ),
+                #[cfg(not(feature = "writer"))]
+                Self::Typed(.., pq) => {
+                    let _ = options(pq);
+                    Ok(data)
+                }
+                Self::Shown(_) => Err(TilerError::Internal(
+                    "cannot resolve sources for GeoTIFF rescale".into(),
+                )),
+            },
+        }
+    }
+
     /// Finish a typed TIFF when source or dtype resolution could not complete.
     pub fn fallback(
         &self,
@@ -356,53 +400,160 @@ fn unscaled_nodata(
     }
 }
 
-/// Apply [`ArrayAsked`] over already-opened `assets`.
-pub fn apply_array_asked<Q: ArrayRuleQuery, A: StacAssetLike>(
+/// Apply [`ArrayAsked`] synchronously to a producer-tagged [`ArrayProduct`] over already-opened
+/// `assets`, with zero header sniffing and zero metadata/source I/O (#3402).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_array_product<Q: ArrayRuleQuery, A: StacAssetLike>(
     asked: Option<ArrayAsked<Q>>,
+    resolved_pq: Option<&Q>,
     assets: &[A],
+    staged: Option<StagedTypingInput<'_>>,
     expression_override: Option<&str>,
-    data: Bytes,
+    product: ArrayProduct,
     geotiff_opts: impl FnOnce(&Q) -> GeoTiffWriteOptions,
     paint_shown: impl FnOnce(
         &Q,
         Option<&cogzilla_io::OpenedCog>,
-        &[u8],
+        ShownProduct<'_>,
     ) -> Result<Option<Bytes>, TilerError>,
 ) -> Result<Bytes, TilerError> {
-    let Some(asked) = asked.filter(|_| may_be_f32_array(&data)) else {
-        return Ok(data);
+    if let ArrayProduct::Complete(bytes) = product {
+        return Ok(bytes);
+    }
+    let Some(asked) = asked else {
+        return Ok(product.into_bytes());
     };
-    // Here each logical slot is one asset. Mosaic inputs instead represent
-    // successive scenes and bypass this mapping, even with an assets query.
-    let fills = match &asked {
-        ArrayAsked::Typed(ArrayRule::Data { unscale: false, .. }, _, None, false, _, None, pq)
-            if assets.len() > 1 && expression_override.is_none() && !is_geotiff(&data) =>
-        {
-            let sentinel = |a: &A| a.asset_nodata_f64().unwrap_or(f64::NAN);
-            Some(if pq.bidx().is_empty() {
-                assets.iter().map(sentinel).collect::<Vec<_>>()
+    if assets.is_empty() {
+        return asked.fallback_product(product, geotiff_opts);
+    }
+    match asked {
+        ArrayAsked::Typed(rule, entries, expression, mask, stages, query_nodata, pq) => {
+            let effective_pq = resolved_pq.unwrap_or(pq.as_ref());
+            let expression = expression_override.or(expression.as_deref());
+            let kind = if let Some(st) = staged
+                && st.own_exprs.iter().any(Option::is_some)
+            {
+                let request = stages.as_ref().map_or("", |(_, req)| req.as_str());
+                rule.staged_kind(st.sample_types, st.own_exprs, request)
             } else {
-                pq.bidx()
-                    .iter()
-                    .map(|&b| {
-                        b.checked_sub(1)
-                            .and_then(|i| assets.get(usize::from(i)))
-                            .map_or(f64::NAN, sentinel)
-                    })
-                    .collect()
-            })
+                let reads: Vec<_> = match staged {
+                    Some(st) if !st.sample_types.is_empty() => st.sample_types.to_vec(),
+                    _ => assets
+                        .iter()
+                        .map(StacAssetLike::asset_sample_type)
+                        .collect(),
+                };
+                match &stages {
+                    Some((own, request)) if own.len() == reads.len() => {
+                        rule.staged_kind(&reads, own, request)
+                    }
+                    _ => rule.kind(&reads, expression),
+                }
+            };
+            let rounding = kind.and_then(|k| rule.rounding(k));
+            let direct = expression.is_none();
+            match product {
+                ArrayProduct::Complete(data) => Ok(data),
+                ArrayProduct::StagedF32Npy(data) => {
+                    let fills;
+                    let nodata_fill = if direct
+                        && !mask
+                        && query_nodata.is_none()
+                        && matches!(rule, ArrayRule::Data { unscale: false, .. })
+                        && assets.len() > 1
+                    {
+                        let sentinel = |a: &A| a.asset_nodata_f64().unwrap_or(f64::NAN);
+                        let bidx = effective_pq.bidx();
+                        fills = if bidx.is_empty() {
+                            assets.iter().map(sentinel).collect::<Vec<_>>()
+                        } else {
+                            bidx.iter()
+                                .map(|&b| {
+                                    b.checked_sub(1)
+                                        .and_then(|i| assets.get(usize::from(i)))
+                                        .map_or(f64::NAN, sentinel)
+                                })
+                                .collect()
+                        };
+                        NodataFill::PerBand(&fills)
+                    } else if direct
+                        && mask
+                        && matches!(rule, ArrayRule::Data { unscale: true, .. })
+                        && entries.is_empty()
+                        && let [asset] = assets
+                    {
+                        fills = unscaled_nodata(asset, effective_pq.bidx(), query_nodata);
+                        NodataFill::PerBand(&fills)
+                    } else if direct && matches!(rule, ArrayRule::Data { unscale: false, .. }) {
+                        NodataFill::Uniform(query_nodata.or_else(|| assets[0].asset_nodata_f64()))
+                    } else {
+                        NodataFill::Uniform(None)
+                    };
+                    Ok(retype_staged_f32_npy_rounded(
+                        data,
+                        kind,
+                        mask,
+                        nodata_fill,
+                        rounding,
+                    ))
+                }
+                ArrayProduct::StagedTiff(data) => {
+                    let fills;
+                    let nodata_fill = if direct
+                        && mask
+                        && matches!(rule, ArrayRule::Data { unscale: true, .. })
+                        && entries.is_empty()
+                        && let [asset] = assets
+                    {
+                        fills = unscaled_nodata(asset, effective_pq.bidx(), query_nodata);
+                        NodataFill::PerBand(&fills)
+                    } else if direct && matches!(rule, ArrayRule::Data { unscale: false, .. }) {
+                        NodataFill::Uniform(query_nodata.or_else(|| {
+                            // A GeoTIFF tag applies to all bands and pixels, so both STAC
+                            // stacks and mosaics require agreement across assets. A
+                            // single COG satisfies this check trivially.
+                            let first = assets[0].asset_nodata_f64()?;
+                            if !assets[1..].iter().all(|asset| {
+                                asset
+                                    .asset_nodata_f64()
+                                    .is_some_and(|v| v == first || (v.is_nan() && first.is_nan()))
+                            }) {
+                                return None;
+                            }
+                            Some(first)
+                        }))
+                    } else {
+                        NodataFill::Uniform(None)
+                    };
+                    Ok(retype_staged_tiff_rounded(
+                        data,
+                        kind,
+                        mask,
+                        nodata_fill,
+                        rounding,
+                        geotiff_opts(effective_pq),
+                    ))
+                }
+            }
         }
-        _ => None,
-    };
-    apply_resolved_array(
-        asked,
-        assets,
-        expression_override,
-        fills.as_deref(),
-        data,
-        geotiff_opts,
-        paint_shown,
-    )
+        ArrayAsked::Shown(pq) => {
+            let effective_pq = resolved_pq.unwrap_or(pq.as_ref());
+            let first_cog = assets.first().and_then(StacAssetLike::asset_as_cog);
+            let painted = match &product {
+                ArrayProduct::StagedF32Npy(data) => {
+                    paint_shown(effective_pq, first_cog, ShownProduct::StagedF32Npy(data))?
+                }
+                ArrayProduct::StagedTiff(data) => {
+                    paint_shown(effective_pq, first_cog, ShownProduct::StagedTiff(data))?
+                }
+                ArrayProduct::Complete(_) => unreachable!("Complete returned above"),
+            };
+            match painted {
+                Some(bytes) => Ok(bytes),
+                None => ArrayAsked::Shown(pq).fallback_product(product, geotiff_opts),
+            }
+        }
+    }
 }
 
 fn apply_resolved_array<Q: ArrayRuleQuery, A: StacAssetLike>(

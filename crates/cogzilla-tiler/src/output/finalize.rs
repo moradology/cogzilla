@@ -604,6 +604,100 @@ pub fn try_finalize_image_output(
     )
 }
 
+/// Typed completion produced by [`try_finalize_array_product_with_nodata`] so downstream
+/// array-typing passes know the exact representation without sniffing magic bytes (#3402).
+#[derive(Debug, Clone)]
+pub enum ArrayProduct {
+    /// Already in its final wire representation (auto image, PNG/JPEG/WebP/JXL, exact f64
+    /// GeoTIFF/NPY, RGBA GeoTIFF, vector output, etc.).
+    Complete(Bytes),
+    /// Staged `.npy` produced on the `OutputFormat::Npy` path that may require dtype/nodata
+    /// retyping or shown-array painting.
+    StagedF32Npy(Bytes),
+    /// Staged GeoTIFF produced on the `OutputFormat::Npy | OutputFormat::RawF32` GeoTIFF path
+    /// that may require dtype/nodata retyping, expression rescale, or final GeoTIFF encoding.
+    StagedTiff(Bytes),
+}
+
+impl ArrayProduct {
+    /// Consume the product and return its underlying bytes.
+    #[inline]
+    pub fn into_bytes(self) -> Bytes {
+        match self {
+            Self::Complete(b) | Self::StagedF32Npy(b) | Self::StagedTiff(b) => b,
+        }
+    }
+
+    /// Classify already-finalized output bytes using the producer's known `(ct, fmt, auto_fmt)`
+    /// branch so downstream array typing never sniffs magic bytes (#3402).
+    #[inline]
+    pub fn from_finalized(bytes: Bytes, ct: &str, fmt: OutputFormat, auto_fmt: bool) -> Self {
+        if auto_fmt {
+            Self::Complete(bytes)
+        } else if ct == GEOTIFF_CONTENT_TYPE {
+            if cfg!(feature = "writer")
+                && matches!(
+                    fmt,
+                    OutputFormat::Npy
+                        | OutputFormat::RawF32
+                        | OutputFormat::RawF64
+                        | OutputFormat::NpyF64
+                )
+            {
+                Self::StagedTiff(bytes)
+            } else {
+                Self::Complete(bytes)
+            }
+        } else if matches!(fmt, OutputFormat::Npy)
+            && (ct == crate::encode::raster_content_type(OutputFormat::Npy)
+                || ct == "application/x-npy")
+        {
+            Self::StagedF32Npy(bytes)
+        } else {
+            Self::Complete(bytes)
+        }
+    }
+}
+
+/// Finalize a rendered raster buffer into an [`ArrayProduct`] + HTTP content type, preserving
+/// the producer's exact representation so callers never need to sniff output bytes (#3402).
+#[allow(clippy::too_many_arguments)]
+pub fn try_finalize_array_product_with_nodata(
+    data: Bytes,
+    ct: &'static str,
+    fmt: OutputFormat,
+    jxl_kind: Option<ScientificJxlKind>,
+    auto_fmt: bool,
+    out_w: u32,
+    out_h: u32,
+    bbox: [f64; 4],
+    epsg: u16,
+    jpeg_quality: u8,
+    return_mask: bool,
+    nodata: Option<&str>,
+    tiff_options: GeoTiffWriteOptions,
+) -> Result<(ArrayProduct, &'static str), TilerError> {
+    let (bytes, out_ct) = try_finalize_image_output_with_nodata(
+        data,
+        ct,
+        fmt,
+        jxl_kind,
+        auto_fmt,
+        out_w,
+        out_h,
+        bbox,
+        epsg,
+        jpeg_quality,
+        return_mask,
+        nodata,
+        tiff_options,
+    )?;
+    Ok((
+        ArrayProduct::from_finalized(bytes, out_ct, fmt, auto_fmt),
+        out_ct,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn try_finalize_image_output_with_nodata(
     data: Bytes,

@@ -458,10 +458,15 @@ fn expand_raw_stac_for_render(
                 rewritten_expr
             };
             let selection_opts = stac_entry_options(pq, &names);
+            let pre_assets = resolved.as_polymorphic();
+            let staged_sample_types = pre_assets
+                .iter()
+                .map(StacAssetLike::asset_sample_type)
+                .collect();
             let (assets, slot_bands) = expand_stac_asset_bidx(
                 pq,
                 &names,
-                resolved.as_polymorphic(),
+                pre_assets,
                 rewritten_expr,
                 !route_mode.is_pgstac_item(),
             )?;
@@ -476,6 +481,7 @@ fn expand_raw_stac_for_render(
                 footprint_mode: EpochFootprintMode::Union,
                 slot_descriptions: None,
                 selection_opts,
+                staged_sample_types,
                 rewritten_expr: pq.expr_raw.clone(),
             })
         }

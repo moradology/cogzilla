@@ -4,6 +4,7 @@
 use super::StacRouteMode;
 use super::helpers::{parse_dims_and_ext, resolve_bbox_dst_crs, resolve_feature_target};
 use crate::engine::TileEngine;
+use crate::http::array_resolve::{ArrayAsked, stac_array_product_in_its_type};
 use crate::http::band_request::BboxDimsQuery;
 use crate::http::format::{default_band_count, widest_sample_type};
 use crate::http::geo::{bbox_to_wgs84, normalize_render_bbox, reproject_wgs84_bounds};
@@ -34,12 +35,18 @@ use cogzilla_tiler::stac::tile_helpers::render_stac_raster_bbox_opt_with_ortho;
 use hyper::Request;
 use std::sync::Arc;
 
-#[derive(Clone, Copy)]
 pub(super) struct StacRenderCtx<'a> {
     pub(super) engine: &'a TileEngine,
     pub(super) stac_source: &'a StacSource,
     pub(super) route_mode: StacRouteMode<'a>,
-    pub(super) stac_has_typed_retype: bool,
+    pub(super) stac_array: Option<ArrayAsked>,
+}
+
+impl StacRenderCtx<'_> {
+    #[inline]
+    fn stac_has_typed_retype(&self) -> bool {
+        matches!(self.stac_array, Some(ArrayAsked::Typed(..)))
+    }
 }
 
 async fn prepare_render_style(
@@ -90,6 +97,10 @@ struct StacFinalizeSource<'a> {
     names: Vec<String>,
     assets: &'a [StacRasterAsset],
     slot_bands: Option<&'a [u16]>,
+    staged_sample_types: &'a [cogzilla_tiler::SampleType],
+    selection_opts: &'a [(Option<String>, Option<Vec<u16>>)],
+    rewritten_expr: Option<&'a str>,
+    stac_array: Option<ArrayAsked>,
 }
 
 struct StacFinalizeTarget<'a> {
@@ -165,7 +176,7 @@ async fn render_and_finalize(
         )
         .await?
     };
-    style.finalize_output(
+    let (product, ct) = style.finalize_output_product(
         pq,
         data,
         FinalizeOutputSpec {
@@ -177,7 +188,17 @@ async fn render_and_finalize(
             set_geo_meta: true,
         },
         geo_meta,
-    )
+    )?;
+    let out = stac_array_product_in_its_type(
+        src.stac_array,
+        pq,
+        src.assets,
+        src.staged_sample_types,
+        src.selection_opts,
+        src.rewritten_expr,
+        product,
+    )?;
+    Ok((out, ct))
 }
 
 pub(super) async fn handle_map(
@@ -185,11 +206,14 @@ pub(super) async fn handle_map(
     stac_source: &StacSource,
     route_mode: StacRouteMode<'_>,
     mut pq: ParsedQuery,
-    stac_has_typed_retype: bool,
+    stac_array: Option<ArrayAsked>,
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
+    resolved_assets: &mut Option<Vec<String>>,
 ) -> Result<(Bytes, &'static str), TilerError> {
+    let stac_has_typed_retype = matches!(stac_array, Some(ArrayAsked::Typed(..)));
     let ortho = pq.ortho_options();
     let r = resolve_stac_epochs_for_render(engine, stac_source, &mut pq, route_mode, true).await?;
+    *resolved_assets = Some(r.names.clone());
     let (dst_crs, dst_epsg) = pq
         .dst_crs
         .clone()
@@ -253,6 +277,10 @@ pub(super) async fn handle_map(
             names: r.names,
             assets: &r.assets,
             slot_bands: r.slot_bands.as_deref(),
+            staged_sample_types: &r.staged_sample_types,
+            selection_opts: &r.selection_opts,
+            rewritten_expr: r.rewritten_expr.as_deref(),
+            stac_array,
         },
         &StacFinalizeTarget {
             render_bbox: out_bbox,
@@ -318,19 +346,19 @@ pub(super) async fn handle_preview(
     explicit_dims: Option<(u32, u32)>,
     ext_opt: Option<&str>,
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
+    resolved_assets: &mut Option<Vec<String>>,
 ) -> Result<(Bytes, &'static str), TilerError> {
-    let StacRenderCtx {
-        engine,
-        stac_source,
-        route_mode,
-        stac_has_typed_retype,
-    } = *ctx;
+    let engine = ctx.engine;
+    let stac_source = ctx.stac_source;
+    let route_mode = ctx.route_mode;
+    let stac_has_typed_retype = ctx.stac_has_typed_retype();
     let (ortho, auto_fmt) = (
         pq.ortho_options(),
         explicit_dims.is_none()
             && crate::http::format::FormatRequest::is_auto_request(ext_opt, &pq),
     );
     let r = resolve_stac_epochs_for_render(engine, stac_source, &mut pq, route_mode, true).await?;
+    *resolved_assets = Some(r.names.clone());
     let ext = ext_opt
         .or(pq.format_param.as_deref())
         .unwrap_or("png")
@@ -409,6 +437,10 @@ pub(super) async fn handle_preview(
             names: r.names,
             assets: &r.assets,
             slot_bands: r.slot_bands.as_deref(),
+            staged_sample_types: &r.staged_sample_types,
+            selection_opts: &r.selection_opts,
+            rewritten_expr: r.rewritten_expr.as_deref(),
+            stac_array: ctx.stac_array.clone(),
         },
         &StacFinalizeTarget {
             render_bbox: plan.render_bbox,
@@ -436,13 +468,12 @@ pub(super) async fn handle_bbox(
     bbox_seg: &str,
     dims_ext_opt: Option<&str>,
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
+    resolved_assets: &mut Option<Vec<String>>,
 ) -> Result<(Bytes, &'static str), TilerError> {
-    let StacRenderCtx {
-        engine,
-        stac_source,
-        route_mode,
-        stac_has_typed_retype,
-    } = *ctx;
+    let engine = ctx.engine;
+    let stac_source = ctx.stac_source;
+    let route_mode = ctx.route_mode;
+    let stac_has_typed_retype = ctx.stac_has_typed_retype();
     let Some((raw_bbox, bbox_ext)) = parse_bbox4(bbox_seg) else {
         return Err(TilerError::BadRequest("invalid bbox".into()));
     };
@@ -454,6 +485,7 @@ pub(super) async fn handle_bbox(
     let auto_fmt = explicit_dims.is_none()
         && crate::http::format::FormatRequest::is_auto_request(ext_opt, &pq);
     let r = resolve_stac_epochs_for_render(engine, stac_source, &mut pq, route_mode, true).await?;
+    *resolved_assets = Some(r.names.clone());
     let wgs_bbox = bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?;
     check_epochs_intersect_wgs84(
         engine,
@@ -510,6 +542,10 @@ pub(super) async fn handle_bbox(
             names: r.names,
             assets: &r.assets,
             slot_bands: r.slot_bands.as_deref(),
+            staged_sample_types: &r.staged_sample_types,
+            selection_opts: &r.selection_opts,
+            rewritten_expr: r.rewritten_expr.as_deref(),
+            stac_array: ctx.stac_array.clone(),
         },
         &StacFinalizeTarget {
             render_bbox: out_bbox,
@@ -538,17 +574,16 @@ pub(super) async fn handle_feature<B>(
     feat_ext_opt: Option<&str>,
     req: Request<B>,
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
+    resolved_assets: &mut Option<Vec<String>>,
 ) -> Result<(Bytes, &'static str), TilerError>
 where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
 {
-    let StacRenderCtx {
-        engine,
-        stac_source,
-        route_mode,
-        stac_has_typed_retype,
-    } = *ctx;
+    let engine = ctx.engine;
+    let stac_source = ctx.stac_source;
+    let route_mode = ctx.route_mode;
+    let stac_has_typed_retype = ctx.stac_has_typed_retype();
     let (ortho, (explicit_dims, ext_opt)) = (
         pq.ortho_options(),
         parse_dims_and_ext(dims_ext_opt, feat_ext_opt)?,
@@ -557,6 +592,7 @@ where
         && crate::http::format::FormatRequest::is_auto_request(ext_opt, &pq);
     let (mask, bbox) = read_feature_polygon_mask(req.into_body(), pq.coord_crs.as_ref()).await?;
     let r = resolve_stac_epochs_for_render(engine, stac_source, &mut pq, route_mode, true).await?;
+    *resolved_assets = Some(r.names.clone());
     check_epochs_intersect_wgs84(
         engine,
         &r.items,
@@ -604,6 +640,10 @@ where
             names: r.names,
             assets: &r.assets,
             slot_bands: r.slot_bands.as_deref(),
+            staged_sample_types: &r.staged_sample_types,
+            selection_opts: &r.selection_opts,
+            rewritten_expr: r.rewritten_expr.as_deref(),
+            stac_array: ctx.stac_array.clone(),
         },
         &StacFinalizeTarget {
             render_bbox: out_bbox,

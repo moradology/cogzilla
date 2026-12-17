@@ -596,6 +596,8 @@ pub struct ResolvedStacExpanded<S: ByteStore = cogzilla_io::CogStore> {
     pub footprint_mode: EpochFootprintMode,
     pub slot_descriptions: Option<Vec<String>>,
     pub selection_opts: Vec<(Option<String>, Option<Vec<u16>>)>,
+    /// Pre-expansion asset sample types aligned 1-to-1 with `names` and `selection_opts` (#3402).
+    pub staged_sample_types: Vec<cogzilla_raster::SampleType>,
     pub rewritten_expr: Option<String>,
 }
 
@@ -751,6 +753,10 @@ pub fn finalize_multi_epoch_render(
 ) -> Result<ResolvedStacExpanded, TilerError> {
     let selection_opts = raw.selection_opts();
     let pre_assets = raw.resolved.as_polymorphic();
+    let staged_sample_types = pre_assets
+        .iter()
+        .map(crate::output::select::StacAssetLike::asset_sample_type)
+        .collect();
     let slot_epochs = crate::stac::multi_epoch_slot_epochs(&raw.plan, &pre_assets, asset_as_band);
     let (assets, slot_bands, rewritten_expr, slot_descriptions) =
         crate::stac::finalize_multi_epoch_expr(
@@ -770,6 +776,7 @@ pub fn finalize_multi_epoch_render(
         footprint_mode: raw.plan.footprint_mode,
         slot_descriptions: Some(slot_descriptions),
         selection_opts,
+        staged_sample_types,
         rewritten_expr,
     })
 }

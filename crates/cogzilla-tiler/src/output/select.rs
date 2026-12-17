@@ -146,11 +146,46 @@ pub fn array_in_its_type(
     array_in_its_type_rounded(data, kind, mask, None, None, tiff_options)
 }
 
-/// [`array_in_its_type`], each value first rounded by `rounding` and put in `kind` as
-/// numpy's `astype` puts it ([`crate::array_type::astype`]).
+/// Retype a staged float32 `.npy` buffer into `kind` without probing for GeoTIFF headers (#3402).
 ///
-/// On fallback, staged TIFFs keep their sample type and receive the requested encoding.
-pub fn array_in_its_type_rounded<'a>(
+/// Moves uniquely owned `Bytes` directly into the in-place `Float32` path; non-f32 `.npy` inputs
+/// (such as exact native `.npy` outputs) are returned untouched by the NPY codec.
+pub fn retype_staged_f32_npy_rounded<'a>(
+    data: Bytes,
+    kind: Option<SampleType>,
+    mask: bool,
+    nodata_fill: impl Into<cogzilla_raster::NodataFill<'a>>,
+    rounding: Option<fn(f64) -> f64>,
+) -> Bytes {
+    let Some(kind) = kind else {
+        return data;
+    };
+    let prepare = |v: f64| match rounding {
+        Some(round) => astype(kind, round(v)),
+        None => v,
+    };
+    let nodata_fill = nodata_fill.into();
+    if kind == SampleType::Float32 {
+        match cogzilla_kernel::retype_f32_npy_in_place_with(data, mask, nodata_fill, prepare) {
+            Ok(in_place) => in_place,
+            Err(shared_or_other) => cogzilla_kernel::retype_f32_npy_with(
+                &shared_or_other,
+                kind,
+                mask,
+                nodata_fill,
+                prepare,
+            )
+            .unwrap_or(shared_or_other),
+        }
+    } else {
+        cogzilla_kernel::retype_f32_npy_with(&data, kind, mask, nodata_fill, prepare)
+            .unwrap_or(data)
+    }
+}
+
+/// Retype a staged float32 GeoTIFF into `kind`, falling back to applying `tiff_options` when
+/// dtype inference yields `None` or the staged TIFF is already non-f32 (#3402).
+pub fn retype_staged_tiff_rounded<'a>(
     data: Bytes,
     kind: Option<SampleType>,
     mask: bool,
@@ -174,40 +209,40 @@ pub fn array_in_its_type_rounded<'a>(
         None => v,
     };
     let nodata_fill = nodata_fill.into();
-    let typed = if is_geotiff(&data) {
-        #[cfg(feature = "writer")]
-        {
-            cogzilla_tiff::geotiff::retype_f32_geotiff_with_options(
-                &data,
-                kind,
-                mask,
-                nodata_fill,
-                prepare,
-                tiff_options,
-            )
-        }
-        #[cfg(not(feature = "writer"))]
-        {
-            None
-        }
-    } else if kind == SampleType::Float32 {
-        match cogzilla_kernel::retype_f32_npy_in_place_with(data, mask, nodata_fill, prepare) {
-            Ok(in_place) => return in_place,
-            Err(shared_or_other) => {
-                let retyped = cogzilla_kernel::retype_f32_npy_with(
-                    &shared_or_other,
-                    kind,
-                    mask,
-                    nodata_fill,
-                    prepare,
-                );
-                return retyped.unwrap_or_else(|| fallback(shared_or_other));
-            }
-        }
-    } else {
-        cogzilla_kernel::retype_f32_npy_with(&data, kind, mask, nodata_fill, prepare)
+    #[cfg(feature = "writer")]
+    let typed = cogzilla_tiff::geotiff::retype_f32_geotiff_with_options(
+        &data,
+        kind,
+        mask,
+        nodata_fill,
+        prepare,
+        tiff_options,
+    );
+    #[cfg(not(feature = "writer"))]
+    let typed = {
+        let _ = (mask, nodata_fill, prepare);
+        None
     };
     typed.unwrap_or_else(|| fallback(data))
+}
+
+/// [`array_in_its_type`], each value first rounded by `rounding` and put in `kind` as
+/// numpy's `astype` puts it ([`crate::array_type::astype`]).
+///
+/// On fallback, staged TIFFs keep their sample type and receive the requested encoding.
+pub fn array_in_its_type_rounded<'a>(
+    data: Bytes,
+    kind: Option<SampleType>,
+    mask: bool,
+    nodata_fill: impl Into<cogzilla_raster::NodataFill<'a>>,
+    rounding: Option<fn(f64) -> f64>,
+    tiff_options: GeoTiffWriteOptions,
+) -> Bytes {
+    if is_geotiff(&data) {
+        retype_staged_tiff_rounded(data, kind, mask, nodata_fill, rounding, tiff_options)
+    } else {
+        retype_staged_f32_npy_rounded(data, kind, mask, nodata_fill, rounding)
+    }
 }
 
 /// Returns `Some(max_sample)` when `cog` is a single-band unsigned >8-bit (`Uint12` / `Uint16`)

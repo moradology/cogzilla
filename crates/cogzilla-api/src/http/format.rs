@@ -10,7 +10,7 @@ use cogzilla_tiler::output::select as core_format;
 pub(super) use core_format::target_grid_cog;
 pub(super) use core_format::{
     GEOTIFF_CONTENT_TYPE, ScientificJxlKind, StacAssetLike, data_band_count, default_band_count,
-    may_be_f32_array, try_wrap_geotiff_fmt, try_wrap_geotiff_fmt_with_nodata, widest_sample_type,
+    try_wrap_geotiff_fmt, try_wrap_geotiff_fmt_with_nodata, widest_sample_type,
 };
 
 fn output_inputs<'a>(
@@ -226,9 +226,10 @@ impl RenderFormat {
         }
     }
 
-    /// Encode rendered bytes into the response body and content type.
+    /// Encode rendered bytes into an [`cogzilla_tiler::output::finalize::ArrayProduct`] and
+    /// HTTP content type so downstream array typing never sniffs output bytes (#3402).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn finalize(
+    pub(super) fn finalize_product(
         &self,
         data: bytes::Bytes,
         out_w: u32,
@@ -238,8 +239,11 @@ impl RenderFormat {
         jpeg_quality: u8,
         return_mask: bool,
         nodata: Option<&str>,
-    ) -> Result<(bytes::Bytes, &'static str), cogzilla_tiler::TilerError> {
-        use cogzilla_tiler::output::finalize::try_finalize_image_output_with_nodata as finalize;
+    ) -> Result<
+        (cogzilla_tiler::output::finalize::ArrayProduct, &'static str),
+        cogzilla_tiler::TilerError,
+    > {
+        use cogzilla_tiler::output::finalize::try_finalize_array_product_with_nodata as finalize;
         match self {
             Self::Auto => finalize(
                 data,
