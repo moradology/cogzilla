@@ -2503,3 +2503,86 @@ async fn fast_coverage_probe_preserves_exact_u64_and_detects_holes_3354() {
         "exact UInt64 must survive coverage probe"
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn mosaic_geotiff_omits_packed_nodata_on_unscale_and_derived_and_masks_spectral_nan_3353() {
+    use cogzilla_kernel::{ResampleMode, SpectralExpr};
+    use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
+
+    let bounds = [-10.0, 40.0, -9.0, 41.0];
+    // 2-band Float32 COG with GDAL_NODATA=0:
+    // pixel (0,0) has [7.0, 7.0] -> NDVI = 0.0 (valid! must NOT be tagged GDAL_NODATA=0)
+    // pixel (1,0) has [7.0, 0.0] -> band 2 is nodata (NaN) -> NDVI = NaN (must have alpha=0)
+    let tif = GeoTiffBuilder::new(2, 1)
+        .bounds(bounds)
+        .nodata(Some(0.0))
+        .build_raw(2, GeoTiffSample::F32, GeoTiffLayout::Chunky, |buf| {
+            for v in [7.0_f32, 7.0, 7.0, 0.0] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        });
+    let store = MemoryByteStore::new();
+    store.insert("mem://ndvi.tif", tif);
+    let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
+    let cat = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
+        uri: "mem://ndvi.tif".into(),
+        bbox_3857: wgs84_bbox_to_3857(bounds),
+        priority: 1,
+    }]));
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 2, 1).unwrap();
+
+    // 1. Both First and Mean mosaic methods must omit GDAL_NODATA on derived Spectral GeoTIFFs.
+    for method in [Selection::First, Selection::Mean] {
+        let q = MosaicQuery {
+            pixel_selection: method,
+            ..Default::default()
+        };
+        let reader = MosaicReader::new(Arc::clone(&ctx), Arc::clone(&cat), q);
+        let mut plan = RenderPlan::new(
+            RenderStyle::Spectral {
+                expr: SpectralExpr::NormalizedDiff,
+                bands_1based: [1, 2, 1, 1],
+                rescale: (-1.0, 1.0),
+                colormap: ColormapName::Grayscale,
+            },
+            TilerOutputFormat::GeoTiff(GeoTiffWriteOptions::default()),
+        );
+        plan.resample = ResampleMode::Nearest;
+        plan.return_mask = true;
+        let out = reader.render(&geobox, &plan).await.unwrap();
+        let parsed = cogzilla_tiff::parse_cog(&out.bytes).expect("valid geotiff");
+        assert_eq!(
+            parsed.nodata_f64, None,
+            "method {method:?}: derived Spectral GeoTIFF must not inherit packed source nodata=0"
+        );
+        // Composited Mean path writes alpha band (band 2 of Float32+alpha) with pixel 1 masked (0).
+        if matches!(method, Selection::Mean) {
+            let ifd = parsed.full_res();
+            assert_eq!(ifd.samples_per_pixel, 2, "expected data + alpha band");
+        }
+    }
+
+    // 2. Unscaled direct-band GeoTIFF must also omit GDAL_NODATA under Mean.
+    let q = MosaicQuery {
+        pixel_selection: Selection::Mean,
+        ..Default::default()
+    };
+    let reader = MosaicReader::new(Arc::clone(&ctx), Arc::clone(&cat), q);
+    let mut unscale_plan = RenderPlan::new(
+        RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 10.0),
+            colormap: ColormapName::Grayscale,
+        },
+        TilerOutputFormat::GeoTiff(GeoTiffWriteOptions::default()),
+    );
+    unscale_plan.unscale = true;
+    unscale_plan.resample = ResampleMode::Nearest;
+    let out = reader.render(&geobox, &unscale_plan).await.unwrap();
+    let parsed = cogzilla_tiff::parse_cog(&out.bytes).expect("valid geotiff");
+    assert_eq!(
+        parsed.nodata_f64, None,
+        "unscaled mosaic GeoTIFF must not inherit packed source nodata"
+    );
+}

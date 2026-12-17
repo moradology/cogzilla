@@ -132,13 +132,31 @@ fn encode_mosaic_planes_inner(
         ValidatedProduct::GeoTiff(gt_opts) => {
             let alpha_at = |i: usize| alpha_slice.map_or(255u8, |a| a[i]);
             let epsg = geobox_geotiff_epsg(geobox)?;
-            let nodata_str = band_meta.first().and_then(|m| m.nodata).map(|nd| {
-                if nd.is_nan() {
-                    "nan".to_string()
+            // Never forward packed source nodata into unscaled or derived (spectral/expression)
+            // Float32 GeoTIFFs where a valid physical/derived value (e.g. 0) can collide with it (#3353).
+            let nodata_str = if plan.unscale || derived_raw_planes.is_some() {
+                None
+            } else {
+                band_meta.first().and_then(|m| m.nodata).map(|nd| {
+                    if nd.is_nan() {
+                        "nan".to_string()
+                    } else {
+                        nd.to_string()
+                    }
+                })
+            };
+            // When derived planes were computed (e.g. spectral expression on `[7, NaN]` -> `NaN`),
+            // intersect `alpha_at(i)` with finite derived values so GeoTIFF and NPY agree on
+            // masked pixels while preserving explicit mask/partial alpha (#3353).
+            let derived = derived_raw_planes.is_some();
+            let effective_alpha = |i: usize| -> u8 {
+                let a = alpha_at(i);
+                if a == 0 || (derived && !raw_planes.iter().any(|p| p[i].is_finite())) {
+                    0
                 } else {
-                    nd.to_string()
+                    a
                 }
-            });
+            };
             let a = geobox.affine;
             let bytes = crate::encode::encode_f32_planes_to_geotiff(
                 &raw_planes,
@@ -149,7 +167,7 @@ fn encode_mosaic_planes_inner(
                 epsg,
                 nodata_str.as_deref(),
                 plan.return_mask,
-                alpha_at,
+                effective_alpha,
                 gt_opts,
             )?;
             return Ok(EncodedOutput {

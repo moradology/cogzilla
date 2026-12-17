@@ -1,7 +1,7 @@
 use super::SourceFreshness;
 use super::header::parse_cog_with_growing_header;
 use super::header::{parse_local_cog, prefetched_single_strip};
-use super::opened::default_sparse_fill;
+use super::opened::{default_sparse_fill, physical_sparse_fill, resolve_exact_nodata_ints};
 use super::uri::is_cloud_scheme;
 use super::{INITIAL_HEADER_FETCH_BYTES, OpenedCog, next_dataset_id};
 use crate::backend::IoError;
@@ -396,12 +396,16 @@ impl CogStore {
             .ok_or_else(|| IoError::Fs(std::io::Error::other("missing local file descriptor")))?;
         let index = parse_local_cog(&source)?;
         let id = next_dataset_id();
-        let sparse_fill = default_sparse_fill(&index);
+        let physical_fill = physical_sparse_fill(&index);
+        let sparse_fill_scalar = default_sparse_fill(&index);
+        let sparse_fill = sparse_fill_scalar.map(cogzilla_raster::ScalarValue::as_f64);
         let n_ifds = index.ifds.len();
         Ok(Arc::new(OpenedCog {
             id,
             source_id: id,
             sparse_fill,
+            sparse_fill_scalar,
+            physical_fill,
             uri,
             index: Arc::new(index),
             validator: None,
@@ -456,8 +460,7 @@ impl CogStore {
         exact_u64: Option<u64>,
     ) -> Arc<OpenedCog> {
         let Some(nd) = nodata else { return cog.clone() };
-        let nd_i64 = exact_i64.or_else(|| cogzilla_raster::exact_i64_from_f64(nd));
-        let nd_u64 = exact_u64.or_else(|| cogzilla_raster::exact_u64_from_f64(nd));
+        let (nd_i64, nd_u64) = resolve_exact_nodata_ints(nd, exact_i64, exact_u64);
         let key = (
             cog.id,
             if nd.is_nan() {
@@ -492,21 +495,10 @@ impl CogStore {
         if let Some(v) = self.inner.rpc_views.get(&key) {
             return v;
         }
-        let mut index = (*cog.index).clone();
-        index.attach_rpc(rpc);
-        let view = Arc::new(OpenedCog {
-            id: next_dataset_id(),
-            source_id: cog.source_id,
-            sparse_fill: cog.sparse_fill,
-            uri: cog.uri.clone(),
-            index: Arc::new(index),
-            validator: cog.validator.clone(),
-            wgs84_bounds: std::sync::OnceLock::new(),
-            physical_indices: cog.physical_indices.clone(),
-            source: cog.source.clone(),
-            freshness: cog.freshness.as_ref().map(SourceFreshness::snapshot),
-        });
-        self.inner.rpc_views.get_or_insert(key, view)
+        let Some(view) = cog.rpc_view(rpc) else {
+            return cog.clone();
+        };
+        self.inner.rpc_views.get_or_insert(key, Arc::new(view))
     }
 }
 
@@ -1085,7 +1077,9 @@ impl CogStore {
                 };
 
                 let id = next_dataset_id();
-                let sparse_fill = default_sparse_fill(&index);
+                let physical_fill = physical_sparse_fill(&index);
+                let sparse_fill_scalar = default_sparse_fill(&index);
+                let sparse_fill = sparse_fill_scalar.map(cogzilla_raster::ScalarValue::as_f64);
                 let validator = match &freshness {
                     SourceFreshness::Remote { validator, .. } => Some(validator.clone()),
                     SourceFreshness::Local { .. } => None,
@@ -1095,6 +1089,8 @@ impl CogStore {
                     id,
                     source_id: id,
                     sparse_fill,
+                    sparse_fill_scalar,
+                    physical_fill,
                     uri: uri.to_string(),
                     index: Arc::new(index),
                     validator,

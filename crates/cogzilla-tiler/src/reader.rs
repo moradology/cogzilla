@@ -1319,15 +1319,34 @@ fn encode_raster_buffer_validated(
                 vals.extend_from_slice(&p);
             }
             let bytes = match fmt {
-                OutputFormat::NpyF64 => cogzilla_kernel::encode_npy_typed_f64(
-                    &vals,
-                    c,
-                    h,
-                    w,
-                    cogzilla_raster::SampleType::Float64,
-                    None,
-                    plan.return_mask,
-                ),
+                OutputFormat::NpyF64 => {
+                    if plan.return_mask
+                        && let Some(alpha) = buf.mask.as_alpha_slice()
+                    {
+                        let alpha_f32: Vec<f32> = alpha.iter().map(|&a| f32::from(a)).collect();
+                        cogzilla_kernel::encode_npy_typed_f64_with_alpha(
+                            &vals,
+                            c,
+                            h,
+                            w,
+                            cogzilla_raster::SampleType::Float64,
+                            None,
+                            Some(alpha_f32.as_slice()),
+                            true,
+                            |v| v,
+                        )
+                    } else {
+                        cogzilla_kernel::encode_npy_typed_f64(
+                            &vals,
+                            c,
+                            h,
+                            w,
+                            cogzilla_raster::SampleType::Float64,
+                            None,
+                            plan.return_mask,
+                        )
+                    }
+                }
                 OutputFormat::RawF64 => {
                     let out_bytes = shape.byte_len(8).ok_or_else(|| {
                         TilerError::BadRequest("CHW f64 raster byte length overflow".into())
@@ -1361,7 +1380,29 @@ fn encode_raster_buffer_validated(
 
     if let ValidatedProduct::Numeric(fmt) = product {
         let bytes = match fmt {
-            OutputFormat::Npy => encode_npy_f32_planes(&plane_refs, w, h),
+            OutputFormat::Npy => {
+                if plan.return_mask {
+                    let mask_plane: Vec<f32> = if let Some(alpha) = buf.mask.as_alpha_slice() {
+                        alpha.iter().map(|&a| f32::from(a)).collect()
+                    } else {
+                        (0..n)
+                            .map(|i| {
+                                if plane_refs.iter().any(|p| p[i].is_finite()) {
+                                    255.0
+                                } else {
+                                    0.0
+                                }
+                            })
+                            .collect()
+                    };
+                    let mut all_planes = Vec::with_capacity(plane_refs.len() + 1);
+                    all_planes.extend_from_slice(&plane_refs);
+                    all_planes.push(&mask_plane);
+                    encode_npy_f32_planes(&all_planes, w, h)
+                } else {
+                    encode_npy_f32_planes(&plane_refs, w, h)
+                }
+            }
             OutputFormat::RawF32 => {
                 let mut out = Vec::with_capacity(c * n * 4);
                 for p in &plane_refs {
@@ -1483,7 +1524,9 @@ fn encode_raster_buffer_validated(
         );
     }
     let fmt = match product {
-        ValidatedProduct::AutoVisual if plan.return_mask && alpha.iter().any(|&a| a < 255) => {
+        ValidatedProduct::AutoVisual
+            if plan.return_mask && rgba.chunks_exact(4).any(|px| px[3] < 255) =>
+        {
             OutputFormat::Png
         }
         ValidatedProduct::AutoVisual => OutputFormat::Jpeg { quality: 85 },

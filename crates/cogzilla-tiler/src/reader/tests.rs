@@ -370,12 +370,13 @@ async fn render_via_read_and_encode_reject_unsupported_styles_instead_of_grey() 
         vec![BandMeta::default(); 2],
     )
     .unwrap();
-    let npy_plan = RenderPlan::new(
+    let mut npy_plan = RenderPlan::new(
         RenderStyle::MultiBand {
             bands_1based: vec![1, 2],
         },
         TilerOutputFormat::Raster(OutputFormat::Npy),
     );
+    npy_plan.return_mask = false;
     let npy = encode_raster_buffer(&two_band_buf, &npy_plan).unwrap();
     assert_eq!(npy.content_type, raster_content_type(OutputFormat::Npy));
     assert!(npy.bytes.starts_with(b"\x93NUMPY"));
@@ -391,6 +392,97 @@ async fn render_via_read_and_encode_reject_unsupported_styles_instead_of_grey() 
         .collect();
     assert_eq!(vals.len(), 128);
     assert!(vals[..64].iter().all(|&v| v == 1.5) && vals[64..].iter().all(|&v| v == 42.25));
+
+    // With return_mask=true, AllValid also emits (C+1, H, W) consistently with AlphaU8.
+    npy_plan.return_mask = true;
+    let npy_masked = encode_raster_buffer(&two_band_buf, &npy_plan).unwrap();
+    let hdr_len = u16::from_le_bytes([npy_masked.bytes[8], npy_masked.bytes[9]]) as usize;
+    let hdr = std::str::from_utf8(&npy_masked.bytes[10..10 + hdr_len]).unwrap();
+    assert!(hdr.contains("(3, 8, 8)"), "expected mask plane: {hdr}");
+    let vals_m: Vec<f32> = npy_masked.bytes[10 + hdr_len..]
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    assert_eq!(vals_m.len(), 192);
+    assert!(vals_m[128..].iter().all(|&v| v == 255.0));
+
+    // #3353: explicit AlphaU8 mask must be honored on Npy and NpyF64 when return_mask=true,
+    // and AutoVisual must pick PNG when a palette entry has alpha < 255 on an opaque input.
+    let small_gb = GeoBox::from_bbox([0.0, 0.0, 2.0, 1.0], CrsModel::WGS84, 2, 1).unwrap();
+    let masked_buf = RasterBuffer::try_new(
+        small_gb.clone(),
+        RasterStorage::ContiguousChw {
+            bands: 1,
+            data: RasterPlanes::F64(vec![1.0, 2.0]),
+        },
+        RasterMask::AlphaU8(vec![255, 0]),
+        vec![BandMeta::default()],
+    )
+    .unwrap();
+    let mut npy_f64_plan = RenderPlan::new(
+        RenderStyle::MultiBand {
+            bands_1based: vec![1],
+        },
+        TilerOutputFormat::Raster(OutputFormat::NpyF64),
+    );
+    npy_f64_plan.return_mask = true;
+    let out_f64 = encode_raster_buffer(&masked_buf, &npy_f64_plan).unwrap();
+    let hdr_len = u16::from_le_bytes([out_f64.bytes[8], out_f64.bytes[9]]) as usize;
+    let hdr = std::str::from_utf8(&out_f64.bytes[10..10 + hdr_len]).unwrap();
+    assert!(hdr.contains("(2, 1, 2)"), "expected mask plane: {hdr}");
+    let body_f64: Vec<f64> = out_f64.bytes[10 + hdr_len..]
+        .chunks_exact(8)
+        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(body_f64[2], 255.0);
+    assert_eq!(body_f64[3], 0.0);
+
+    let mut npy_f32_plan = RenderPlan::new(
+        RenderStyle::MultiBand {
+            bands_1based: vec![1],
+        },
+        TilerOutputFormat::Raster(OutputFormat::Npy),
+    );
+    npy_f32_plan.return_mask = true;
+    let out_f32 = encode_raster_buffer(&masked_buf, &npy_f32_plan).unwrap();
+    let hdr_len = u16::from_le_bytes([out_f32.bytes[8], out_f32.bytes[9]]) as usize;
+    let hdr = std::str::from_utf8(&out_f32.bytes[10..10 + hdr_len]).unwrap();
+    assert!(hdr.contains("(2, 1, 2)"), "expected f32 mask plane: {hdr}");
+    let body_f32: Vec<f32> = out_f32.bytes[10 + hdr_len..]
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(body_f32[2], 255.0);
+    assert_eq!(body_f32[3], 0.0);
+
+    let opaque_buf = RasterBuffer::try_new(
+        small_gb,
+        RasterStorage::ContiguousChw {
+            bands: 1,
+            data: RasterPlanes::from_f32_planes(&[&[0.0_f32, 1.0_f32]]),
+        },
+        RasterMask::AllValid,
+        vec![BandMeta::default()],
+    )
+    .unwrap();
+    let mut auto_plan = RenderPlan::new(
+        RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 1.0),
+            colormap: ColormapName::Grayscale,
+        },
+        TilerOutputFormat::Auto,
+    );
+    auto_plan.return_mask = true;
+    auto_plan.custom_colormap = Some(cogzilla_kernel::CustomColormapLookup::from_rgba_palette(&[
+        [255, 0, 0, 0],
+        [0, 255, 0, 255],
+    ]));
+    let out_auto = encode_raster_buffer(&opaque_buf, &auto_plan).unwrap();
+    assert_eq!(
+        out_auto.content_type, "image/png",
+        "transparent palette entry on opaque input must choose PNG under Auto"
+    );
 }
 
 #[cfg(feature = "writer")]

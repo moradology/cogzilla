@@ -1917,6 +1917,8 @@ fn validator_free_disk_cache_uri_isolates_distinct_stores_1626() {
         id: 1,
         source_id: 1,
         sparse_fill: None,
+        sparse_fill_scalar: None,
+        physical_fill: None,
         uri: "https://example.com/no-validator.tif".to_string(),
         index: Arc::clone(&dummy_idx),
         validator: None,
@@ -2828,6 +2830,109 @@ fn builder_env_defaults_and_warnings() {
         assert!(stderr.contains(&format!("warning: {name}=")), "{stderr}");
     }
     assert!(!stderr.contains("warning: COGZILLA_MAX_UPSTREAM_ORIGINS="));
+}
+
+#[test]
+fn nodata_view_preserves_immutable_physical_fill_and_exact_u64_sparse_tile_3353() {
+    use cogzilla_raster::SampleType;
+    use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
+
+    // 1. Nested views 7 -> 10 -> 12 and direct 7 -> 12 must agree on physical fill 7
+    // regardless of cache warm order, and rpc_view must preserve immutable physical_fill.
+    let ifd_u16 = IfdMetaBuilder::new(16, 16)
+        .tile_size(16, 16)
+        .bands(1)
+        .sample_type(SampleType::Uint16)
+        .offsets_and_counts(vec![0], vec![0])
+        .build();
+    let idx7 = CogIndexBuilder::from_ifd(ifd_u16).nodata(7.0).build();
+    let base = OpenedCog::from_index(100, "mem://nested_fill.tif", idx7);
+    let v10 = base.nodata_view(10.0, Some(10), Some(10)).unwrap();
+    let v12_nested = v10.nodata_view(12.0, Some(12), Some(12)).unwrap();
+    let v12_direct = base.nodata_view(12.0, Some(12), Some(12)).unwrap();
+    assert_eq!(v12_nested.sparse_fill, Some(7.0));
+    assert_eq!(v12_direct.sparse_fill, Some(7.0));
+    assert_eq!(v12_nested.sparse_fill_scalar, v12_direct.sparse_fill_scalar);
+
+    // Warm in both orders (nested-first and direct-first) and confirm both return 7.
+    for (first, second) in [(&v12_nested, &v12_direct), (&v12_direct, &v12_nested)] {
+        let cache = crate::cache::SingleflightBlockCache::new(1024 * 1024);
+        let t1 = super::opened::sparse_tile_for_cog(&cache, first, 0).expect("first sparse tile");
+        let t2 = super::opened::sparse_tile_for_cog(&cache, second, 0).expect("second sparse tile");
+        for t in [&t1, &t2] {
+            match &t.bands[0].data {
+                cogzilla_codec::BandData::F32(slab) => {
+                    assert!(
+                        slab.as_slice().iter().all(|&v| v == 7.0),
+                        "got {:?}",
+                        &slab.as_slice()[..4]
+                    );
+                }
+                other => panic!("expected BandData::F32, got {other:?}"),
+            }
+        }
+    }
+
+    // rpc_view must preserve source_id, physical_fill, and sparse_fill_scalar across 7 -> 10 -> rpc -> 12.
+    let v10_rpc = v10
+        .rpc_view(sample_valid_rpc(37.5))
+        .expect("valid rpc view");
+    assert_eq!(v10_rpc.source_id, base.source_id);
+    assert_eq!(v10_rpc.sparse_fill_scalar, v10.sparse_fill_scalar);
+    let v12_via_rpc = v10_rpc.nodata_view(12.0, Some(12), Some(12)).unwrap();
+    assert_eq!(v12_via_rpc.sparse_fill, Some(7.0));
+    assert_eq!(
+        v12_via_rpc.sparse_fill_scalar,
+        v12_direct.sparse_fill_scalar
+    );
+
+    // 2. Unmasked sparse UInt64 tile with original nodata 9007199254740993 (> 2^53) and override 0
+    // must materialize exact 9007199254740993u64, never rounded to 9007199254740992u64.
+    const EXACT_U64: u64 = 9_007_199_254_740_993;
+    let ifd_u64 = IfdMetaBuilder::new(4, 4)
+        .tile_size(4, 4)
+        .bands(1)
+        .sample_type(SampleType::Uint64)
+        .offsets_and_counts(vec![0], vec![0])
+        .build();
+    let mut idx_u64 = CogIndexBuilder::from_ifd(ifd_u64)
+        .nodata(EXACT_U64 as f64)
+        .build();
+    idx_u64.nodata_u64 = Some(EXACT_U64);
+    let base_u64 = OpenedCog::from_index(101, "mem://sparse_u64.tif", idx_u64);
+    let view_0 = base_u64.nodata_view(0.0, Some(0), Some(0)).unwrap();
+    let cache = crate::cache::SingleflightBlockCache::new(1024 * 1024);
+    let tile = super::opened::sparse_tile_for_cog(&cache, &view_0, 0).expect("sparse u64 tile");
+    match &tile.bands[0].data {
+        cogzilla_codec::BandData::U64 { data, .. } => {
+            assert!(data.iter().all(|&v| v == EXACT_U64), "got {:?}", &data[..4]);
+        }
+        other => panic!("expected BandData::U64, got {other:?}"),
+    }
+
+    // 3. Restoring an exact signed Int64 sentinel > 2^53 with only exact_i64 supplied must
+    // NOT round through f64 into exact_u64 (9007199254740992) and leak a sparse tile.
+    const EXACT_I64: i64 = 9_007_199_254_740_993;
+    let ifd_i64 = IfdMetaBuilder::new(4, 4)
+        .tile_size(4, 4)
+        .bands(1)
+        .sample_type(SampleType::Int64)
+        .offsets_and_counts(vec![0], vec![0])
+        .build();
+    let mut idx_i64 = CogIndexBuilder::from_ifd(ifd_i64)
+        .nodata(EXACT_I64 as f64)
+        .build();
+    idx_i64.nodata_i64 = Some(EXACT_I64);
+    let base_i64 = OpenedCog::from_index(102, "mem://sparse_i64.tif", idx_i64);
+    let view_i64_0 = base_i64.nodata_view(0.0, Some(0), None).unwrap();
+    assert!(view_i64_0.sparse_fill_scalar.is_some());
+    let restored = view_i64_0
+        .nodata_view(EXACT_I64 as f64, Some(EXACT_I64), None)
+        .unwrap();
+    assert_eq!(
+        restored.sparse_fill_scalar, None,
+        "restoring exact signed sentinel must keep unwritten sparse tiles masked"
+    );
 }
 
 #[test]
