@@ -333,3 +333,107 @@ fn one_sided_gradient_quadratic_surface_3366() {
     let expected_corner = 1.0_f64.hypot(10.0).atan().to_degrees();
     assert!((slope[0][0] - expected_corner).abs() < 1e-4);
 }
+
+#[test]
+fn point_op_cast_truth_table_and_pgstac_multiband_parity_3386() {
+    use crate::plan::eval::{PointOp, eval_point_op_f64};
+    use cogzilla_raster::SampleType;
+
+    let payload_nan = f64::from_bits(0x7ff8_0000_0000_0042);
+    let inputs: &[f64] = &[
+        payload_nan,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        0.0,
+        -0.0,
+        -0.9,
+        -1.9,
+        -257.0,
+        255.9,
+        256.1,
+        2_147_483_648.0,        // 2^31
+        9_223_372_036_854_775_808.0,  // 2^63
+        -9_223_372_036_854_775_808.0, // -2^63
+    ];
+    let expected_f64: &[f64] = &[
+        payload_nan,
+        255.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        255.0,
+        255.0,
+        255.0,
+        0.0,
+        0.0,
+        255.0,
+        0.0,
+    ];
+    let got_f64 = eval_point_op_f64(inputs, PointOp::Cast(SampleType::Uint8));
+    assert_eq!(got_f64[0].to_bits(), payload_nan.to_bits());
+    for i in 1..inputs.len() {
+        assert_eq!(
+            got_f64[i], expected_f64[i],
+            "f64 cast mismatch at idx={i} input={}",
+            inputs[i]
+        );
+    }
+
+    // Multi-band pgSTAC cast returns empty replacement names and matches wrap_u8_f64 per band.
+    let (planes, names) = BandAlgorithm::Cast
+        .apply(
+            vec![inputs.to_vec(), vec![-1.0, 256.0, f64::INFINITY]],
+            false,
+            inputs.len(),
+            (1.0, 1.0),
+        )
+        .unwrap();
+    assert!(names.is_empty());
+    assert_eq!(planes.len(), 2);
+    assert_eq!(planes[0][0].to_bits(), payload_nan.to_bits());
+    assert_eq!(planes[0][1], 255.0);
+    assert_eq!(planes[0][2], 0.0);
+    assert_eq!(planes[1], vec![255.0, 0.0, 255.0]);
+
+    // Differential check across wrap boundaries and adjacent representables.
+    let mut probe = Vec::new();
+    for base in [-512.0, -256.0, -1.0, 0.0, 1.0, 255.0, 256.0, 512.0] {
+        for delta in [-1.5, -0.5, -1e-9, 0.0, 1e-9, 0.5, 1.5] {
+            probe.push(base + delta);
+        }
+    }
+    let cast_out = eval_point_op_f64(&probe, PointOp::Cast(SampleType::Uint8));
+    for (v, out) in probe.iter().zip(cast_out.iter()) {
+        assert_eq!(*out, crate::algorithm_math::wrap_u8_f64(*v), "input={v}");
+    }
+
+    // Zarr f32 domain prefilters non-finite inputs to NaN while preserving finite wrap parity.
+    #[cfg(feature = "zarr")]
+    {
+        use crate::plan::eval::eval_point_op_f32;
+        let f32_inputs: &[f32] = &[
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            -0.0,
+            -0.9,
+            -1.9,
+            -257.0,
+            255.9,
+            256.1,
+            2_147_483_648.0,
+            9_223_372_036_854_775_808.0,
+            -9_223_372_036_854_775_808.0,
+        ];
+        let got_f32 = eval_point_op_f32(f32_inputs, PointOp::Cast(SampleType::Uint8));
+        assert!(got_f32[0].is_nan());
+        assert!(got_f32[1].is_nan());
+        assert!(got_f32[2].is_nan());
+        let expected_f32: &[f32] = &[
+            0.0, 0.0, 0.0, 255.0, 255.0, 255.0, 0.0, 0.0, 255.0, 0.0,
+        ];
+        assert_eq!(&got_f32[3..], expected_f32);
+    }
+}

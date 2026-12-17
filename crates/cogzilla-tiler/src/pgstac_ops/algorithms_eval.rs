@@ -99,7 +99,7 @@ impl BandAlgorithm {
                 let op = match self {
                     Self::Ceil => crate::plan::eval::PointOp::WrapCeil,
                     Self::Floor => crate::plan::eval::PointOp::WrapFloor,
-                    _ => crate::plan::eval::PointOp::WrapCast,
+                    _ => crate::plan::eval::PointOp::Cast(cogzilla_raster::SampleType::Uint8),
                 };
                 Ok((
                     bands
