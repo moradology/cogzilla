@@ -1,6 +1,6 @@
 //! Composable [`ByteStore`] test double (`test-util` feature): a [`MemoryByteStore`] plus optional
 //! per-operation hooks (gates, delays, faults), per-op call counters, response tweaks, a fixed
-//! validator, and a custom `store_id`, so tests state only the behavior they care about.
+//! validator, so tests state only the behavior they care about.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::future::Future;
@@ -34,13 +34,12 @@ type Tweak = Arc<dyn Fn(&str, &mut RangeResponse) + Send + Sync>;
 /// [`MemoryByteStore`] wrapper with optional hooks; see the module docs. Clones share counters.
 #[derive(Clone)]
 pub struct HookByteStore {
-    pub mem: MemoryByteStore,
+    mem: MemoryByteStore,
     counts: Arc<[AtomicUsize; 5]>,
     hooks: Vec<(Op, Hook)>,
     tweak: Option<Tweak>,
     etag: Option<String>,
     unchanged: bool,
-    id: Option<u64>,
 }
 
 impl std::fmt::Debug for HookByteStore {
@@ -60,7 +59,6 @@ impl HookByteStore {
             tweak: None,
             etag: None,
             unchanged: false,
-            id: None,
         }
     }
 
@@ -101,11 +99,6 @@ impl HookByteStore {
     /// Answer to `is_unchanged`.
     pub fn unchanged(mut self, unchanged: bool) -> Self {
         self.unchanged = unchanged;
-        self
-    }
-
-    pub fn store_id(mut self, id: u64) -> Self {
-        self.id = Some(id);
         self
     }
 
@@ -173,7 +166,7 @@ impl ByteStore for HookByteStore {
     }
 
     fn store_id(&self) -> u64 {
-        self.id.unwrap_or_else(|| self.mem.store_id())
+        self.mem.store_id()
     }
 }
 
@@ -182,7 +175,7 @@ impl ByteStore for HookByteStore {
 pub struct Gate {
     pub entered: Notify,
     pub release: Notify,
-    pub aborted: AtomicBool,
+    aborted: AtomicBool,
 }
 
 impl Gate {
@@ -214,13 +207,11 @@ pub struct Peak {
 }
 
 impl Peak {
-    /// Occupy one slot for `delay` (no sleep when zero).
+    /// Occupy one slot for `delay`.
     pub async fn hold(&self, delay: Duration) {
         let cur = self.cur.fetch_add(1, Ordering::SeqCst) + 1;
         self.max.fetch_max(cur, Ordering::SeqCst);
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
-        }
+        tokio::time::sleep(delay).await;
         self.cur.fetch_sub(1, Ordering::SeqCst);
     }
 

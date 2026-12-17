@@ -7,7 +7,7 @@ impl TmpDir {
     fn new(tag: &str) -> Self {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("cogzilla-{tag}-{}-{id}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("{tag}-{}-{id}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
