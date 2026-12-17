@@ -10,12 +10,13 @@ use hmac::{Hmac, Mac};
 use parking_lot::Mutex;
 use sha2::Sha256;
 
-use crate::error::{IoError, IoMetrics};
+use crate::error::{IoError, IoMetrics, RangeResponse, RemoteValidator};
 use crate::limiter::AimdLimiter;
 #[doc(hidden)]
 pub use crate::retry::read_response_capped;
 use crate::s3::{
     CREDENTIAL_FETCH_STAGES, CredentialError, attach_credential_diagnostic, fetch_credential_text,
+    read_bounded_credential_file,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -295,41 +296,6 @@ fn gcs_service_account_from_json(json: &str) -> Result<GcsServiceAccount, Creden
         token_uri: field("token_uri")
             .unwrap_or_else(|| "https://oauth2.googleapis.com/token".to_string()),
     })
-}
-
-/// Bounded concurrency cap on blocking credential-file reads so a permanently hung mount cannot
-/// exhaust Tokio's shared blocking thread pool across repeated timed-out refreshes.
-static CRED_FILE_READ_SEM: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
-    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
-
-/// Read the service-account key file named by `GOOGLE_APPLICATION_CREDENTIALS` on a bounded
-/// blocking task so a stalled credential mount does not stall Tokio async workers.
-async fn read_gcs_service_account_file_async(
-    path: &str,
-) -> Result<GcsServiceAccount, CredentialError> {
-    let permit = std::sync::Arc::clone(&*CRED_FILE_READ_SEM)
-        .acquire_owned()
-        .await
-        .map_err(|_| {
-            CredentialError::new(
-                "gcs-sa",
-                "key_file",
-                "credential file reader semaphore closed",
-            )
-        })?;
-    let path_owned = path.to_string();
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        read_gcs_service_account_file(&path_owned)
-    })
-    .await
-    .map_err(|e| {
-        CredentialError::new(
-            "gcs-sa",
-            "key_file",
-            format!("credential file reader task failed for {path}: {e}"),
-        )
-    })?
 }
 
 /// Read the service-account key file named by `GOOGLE_APPLICATION_CREDENTIALS`. A failure names
@@ -782,7 +748,12 @@ impl GcsTokenCache {
                 if let Ok(path) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
                     && !path.trim().is_empty()
                 {
-                    match read_gcs_service_account_file_async(path.trim()).await {
+                    let path = path.trim().to_string();
+                    let task_failed = format!("credential file reader task failed for {path}");
+                    let read = move || read_gcs_service_account_file(&path);
+                    match read_bounded_credential_file("gcs-sa", "key_file", &task_failed, read)
+                        .await
+                    {
                         Ok(sa) => match exchange_gcs_service_account_token(client, &sa).await {
                             Ok(res) => return Ok(Some(res)),
                             Err(err) => last_error = Some(err),
@@ -1170,38 +1141,6 @@ impl AzureConfig {
     }
 }
 
-/// Shared suffix-range fetch + tail-truncation helper used by both GCS and Azure,
-/// preserving `etag`, `last_modified`, and `total_size`.
-async fn fetch_suffix_with_meta<F, Fut>(
-    suffix_bytes: u64,
-    fetch: F,
-) -> Result<crate::error::RangeResponse, IoError>
-where
-    F: FnOnce(String, Option<usize>) -> Fut,
-    Fut: std::future::Future<Output = Result<crate::error::RangeResponse, IoError>>,
-{
-    let range_hdr = format!("bytes=-{suffix_bytes}");
-    let max_bytes = Some(usize::try_from(suffix_bytes).unwrap_or(usize::MAX));
-    let mut resp = fetch(range_hdr, max_bytes).await?;
-    if resp.bytes.len() as u64 > suffix_bytes {
-        resp.bytes = resp
-            .bytes
-            .slice((resp.bytes.len() - suffix_bytes as usize)..);
-    }
-    Ok(resp)
-}
-
-fn map_size_probe(
-    res: Result<crate::error::RangeResponse, IoError>,
-) -> Result<Option<u64>, IoError> {
-    match res {
-        Ok(resp) => Ok(resp.total_size),
-        Err(IoError::HttpStatus { status: 404, .. }) => Ok(None),
-        Err(IoError::HttpStatus { status: 416, .. }) => Ok(Some(0)),
-        Err(e) => Err(e),
-    }
-}
-
 fn normalize_gcs_hmac_endpoint(endpoint: &str, canonical_uri: &str) -> (String, String) {
     let (scheme, after_scheme) = endpoint.split_once("://").unwrap_or(("https", endpoint));
     let (raw_host, ep_path) = match after_scheme.find('/') {
@@ -1223,17 +1162,15 @@ fn normalize_gcs_hmac_endpoint(endpoint: &str, canonical_uri: &str) -> (String, 
     (norm_host, format!("{ep_path}{canonical_uri}"))
 }
 
-struct ResolvedGcsAuth<'a> {
+struct GcsAuth<'a> {
     bearer: Option<String>,
     hmac_pair: Option<(&'a str, &'a str)>,
-    fallback_error: Option<CredentialError>,
 }
 
 async fn resolve_gcs_auth<'a>(
-    client: &reqwest::Client,
-    cfg: &'a GcsConfig,
-    token_cache: &GcsTokenCache,
-) -> ResolvedGcsAuth<'a> {
+    ctx: &GcsRequestContext<'a>,
+) -> (GcsAuth<'a>, Option<CredentialError>) {
+    let cfg = ctx.cfg;
     let hmac_pair = (!cfg.no_sign)
         .then(|| {
             cfg.hmac_access_key
@@ -1246,23 +1183,18 @@ async fn resolve_gcs_auth<'a>(
     } else if let Some(t) = &cfg.bearer_token {
         (Some(t.clone()), None)
     } else {
-        match token_cache.resolve_bearer(client).await {
+        match ctx.token_cache.resolve_bearer(ctx.client).await {
             TokenResolution::Token(tok) => (Some(tok), None),
             TokenResolution::Anonymous(err) => (None, err),
         }
     };
-    ResolvedGcsAuth {
-        bearer,
-        hmac_pair,
-        fallback_error,
-    }
+    (GcsAuth { bearer, hmac_pair }, fallback_error)
 }
 
 async fn resolve_azure_managed_bearer(
-    client: &reqwest::Client,
-    cfg: &AzureConfig,
-    token_cache: &AzureTokenCache,
+    ctx: &AzureRequestContext<'_>,
 ) -> (Option<String>, Option<CredentialError>) {
+    let cfg = ctx.cfg;
     let needs_managed = !cfg.no_sign
         && cfg.sas_token.is_none()
         && cfg.bearer_token.is_none()
@@ -1270,7 +1202,7 @@ async fn resolve_azure_managed_bearer(
     if !needs_managed {
         return (None, None);
     }
-    match token_cache.resolve_bearer(client).await {
+    match ctx.token_cache.resolve_bearer(ctx.client).await {
         TokenResolution::Token(tok) => (Some(tok), None),
         TokenResolution::Anonymous(err) => (None, err),
     }
@@ -1307,6 +1239,136 @@ pub struct AzureRequestContext<'a> {
     pub limiter: &'a AimdLimiter,
 }
 
+/// A GCS or Azure request whose credentials were resolved within its total `overall_deadline`.
+/// Every attempt, retry, and backoff of [`Self::get`] / [`Self::revalidate`] shares that
+/// deadline, and a credential fallback error is attached to an anonymous `401`/`403`.
+struct CloudCall<'a, A> {
+    client: &'a reqwest::Client,
+    limiter: &'a AimdLimiter,
+    metrics: &'a IoMetrics,
+    max_retries: u32,
+    url: String,
+    redacted_url: String,
+    overall_deadline: tokio::time::Instant,
+    fallback_error: Option<CredentialError>,
+    auth: A,
+}
+
+impl<'a, A> CloudCall<'a, A> {
+    async fn new(
+        client: &'a reqwest::Client,
+        limiter: &'a AimdLimiter,
+        metrics: &'a IoMetrics,
+        max_retries: u32,
+        url: String,
+        redacted_url: String,
+        resolve: impl std::future::Future<Output = (A, Option<CredentialError>)>,
+    ) -> Result<Self, IoError> {
+        let fetch_deadline = limiter.fetch_deadline();
+        let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
+        let (auth, fallback_error) =
+            resolve_with_deadline(overall_deadline, fetch_deadline, &redacted_url, resolve).await?;
+        Ok(Self {
+            client,
+            limiter,
+            metrics,
+            max_retries,
+            url,
+            redacted_url,
+            overall_deadline,
+            fallback_error,
+            auth,
+        })
+    }
+
+    /// GET `range` (`[start, end)`) or an explicit `range_hdr`, capped at `max_bytes`, sending
+    /// `If-Match` for a strong `validator` ETag. `sign` gets the `Range` and `If-Match` values.
+    async fn get(
+        self,
+        range: Option<(u64, u64)>,
+        range_hdr_override: Option<&str>,
+        max_bytes: Option<usize>,
+        validator: Option<&RemoteValidator>,
+        sign: impl Fn(
+            &A,
+            reqwest::RequestBuilder,
+            Option<&str>,
+            Option<&str>,
+        ) -> Result<reqwest::RequestBuilder, IoError>,
+    ) -> Result<RangeResponse, IoError> {
+        let range_hdr = range_hdr_override.map(str::to_string).or_else(|| {
+            range.map(|(start, end)| format!("bytes={start}-{}", end.saturating_sub(1)))
+        });
+        let strong_etag = validator.and_then(RemoteValidator::strong_etag);
+        let shape_override =
+            range_hdr_override.map(|r| crate::range_classify::parse_range_header_shape(Some(r)));
+        crate::retry::execute_get_with_shape_and_retry_until(
+            || {
+                let mut req = self.client.get(&self.url);
+                if let Some(rh) = &range_hdr {
+                    req = req.header("Range", rh);
+                }
+                if let Some(etag) = strong_etag {
+                    req = req.header("If-Match", etag);
+                }
+                let req = sign(&self.auth, req, range_hdr.as_deref(), strong_etag)?;
+                Ok((req, self.redacted_url.clone()))
+            },
+            crate::retry::FetchSpec {
+                range,
+                max_bytes,
+                validator,
+                max_retries: self.max_retries,
+            },
+            shape_override,
+            None,
+            self.limiter,
+            self.metrics,
+            self.overall_deadline,
+        )
+        .await
+        .map_err(|err| attach_credential_diagnostic(err, self.fallback_error))
+    }
+
+    /// Conditional 1-byte `Range: bytes=0-0` GET (`If-None-Match`, else `If-Modified-Since`).
+    /// `sign` gets the `If-None-Match` and `If-Modified-Since` values (`""` when unset).
+    async fn revalidate(
+        self,
+        validator: &RemoteValidator,
+        sign: impl Fn(
+            &A,
+            reqwest::RequestBuilder,
+            &str,
+            &str,
+        ) -> Result<reqwest::RequestBuilder, IoError>,
+    ) -> Result<bool, IoError> {
+        let (if_none_match, if_modified_since) = match (&validator.etag, &validator.last_modified) {
+            (Some(etag), _) => (etag.as_str(), ""),
+            (None, Some(lm)) => ("", lm.as_str()),
+            (None, None) => ("", ""),
+        };
+        crate::retry::execute_revalidate_with_retry_until(
+            || {
+                let mut req = self.client.get(&self.url).header("Range", "bytes=0-0");
+                if !if_none_match.is_empty() {
+                    req = req.header("If-None-Match", if_none_match);
+                } else if !if_modified_since.is_empty() {
+                    req = req.header("If-Modified-Since", if_modified_since);
+                }
+                let req = sign(&self.auth, req, if_none_match, if_modified_since)?;
+                Ok((req, self.redacted_url.clone()))
+            },
+            validator,
+            self.max_retries,
+            self.limiter,
+            self.metrics,
+            self.overall_deadline,
+        )
+        .await
+        .map_err(|err| attach_credential_diagnostic(err, self.fallback_error))
+    }
+}
+
 /// List object keys under `prefix` in a Google Cloud Storage bucket with AIMD concurrency control and retry.
 pub async fn list_gcs_prefix(
     ctx: &GcsRequestContext<'_>,
@@ -1323,15 +1385,14 @@ pub async fn list_gcs_prefix(
 fn apply_gcs_auth_headers(
     mut req: reqwest::RequestBuilder,
     cfg: &GcsConfig,
+    auth: &GcsAuth<'_>,
     canonical_uri: &str,
     canonical_query: &str,
     range_header: Option<&str>,
-    bearer: Option<&str>,
-    hmac_pair: Option<(&str, &str)>,
 ) -> reqwest::RequestBuilder {
-    if let Some(tok) = bearer {
+    if let Some(tok) = &auth.bearer {
         req = req.header("Authorization", format!("Bearer {tok}"));
-    } else if let Some((ak, sk)) = hmac_pair {
+    } else if let Some((ak, sk)) = auth.hmac_pair {
         let (norm_host, full_canonical) = normalize_gcs_hmac_endpoint(&cfg.endpoint, canonical_uri);
         for (k, v) in crate::s3::sign_s3_get_with_query(&crate::s3::S3SignRequest {
             access_key: ak,
@@ -1348,12 +1409,32 @@ fn apply_gcs_auth_headers(
         }
     }
     // GCS XML API forbids mixing `x-amz-*` (HMAC SigV4) with `x-goog-*` headers.
-    if hmac_pair.is_none()
+    if auth.hmac_pair.is_none()
         && let Some(proj) = &cfg.user_project
     {
         req = req.header("x-goog-user-project", proj);
     }
     req
+}
+
+/// Resolve GCS credentials for `url` within one total deadline.
+async fn gcs_call<'a>(
+    ctx: &GcsRequestContext<'a>,
+    url: String,
+) -> Result<CloudCall<'a, GcsAuth<'a>>, IoError> {
+    let redacted_url = crate::error::redact_http_url(&url);
+    let resolve = resolve_gcs_auth(ctx);
+    let retries = ctx.cfg.max_retries;
+    CloudCall::new(
+        ctx.client,
+        ctx.limiter,
+        ctx.metrics,
+        retries,
+        url,
+        redacted_url,
+        resolve,
+    )
+    .await
 }
 
 async fn list_gcs_page(
@@ -1363,13 +1444,6 @@ async fn list_gcs_page(
     marker: Option<&str>,
     page_keys: usize,
 ) -> Result<crate::xml::ListingPage, IoError> {
-    let GcsRequestContext {
-        client,
-        cfg,
-        token_cache,
-        metrics,
-        limiter,
-    } = *ctx;
     let canonical_uri = format!("/{bucket}");
     // Parameters stay in SigV4 canonical (byte) order for HMAC signing.
     let marker = marker
@@ -1379,46 +1453,27 @@ async fn list_gcs_page(
         "{marker}max-keys={page_keys}&prefix={}",
         encode_query_value(prefix)
     );
-    let url = format!("{}{canonical_uri}?{query}", cfg.endpoint);
-    let redacted = crate::error::redact_http_url(&url);
-    let fetch_deadline = limiter.fetch_deadline();
-    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
-    let ResolvedGcsAuth {
-        bearer,
-        hmac_pair,
-        fallback_error,
-    } = resolve_with_deadline(
-        overall_deadline,
-        fetch_deadline,
-        &redacted,
-        resolve_gcs_auth(client, cfg, token_cache),
-    )
-    .await?;
-    let body = crate::retry::execute_get_bytes_with_retry_until(
-        || {
-            let req = apply_gcs_auth_headers(
-                client.get(&url),
-                cfg,
-                &canonical_uri,
-                &query,
-                None,
-                bearer.as_deref(),
-                hmac_pair,
-            );
-            Ok((req, redacted.clone()))
-        },
-        crate::retry::FetchSpec {
-            range: None,
-            max_bytes: Some(crate::xml::RESPONSE_CAP),
-            validator: None,
-            max_retries: cfg.max_retries,
-        },
-        limiter,
-        metrics,
-        overall_deadline,
-    )
-    .await
-    .map_err(|err| attach_credential_diagnostic(err, fallback_error))?;
+    let url = format!("{}{canonical_uri}?{query}", ctx.cfg.endpoint);
+    let body = gcs_call(ctx, url)
+        .await?
+        .get(
+            None,
+            None,
+            Some(crate::xml::RESPONSE_CAP),
+            None,
+            |auth, req, _, _| {
+                Ok(apply_gcs_auth_headers(
+                    req,
+                    ctx.cfg,
+                    auth,
+                    &canonical_uri,
+                    &query,
+                    None,
+                ))
+            },
+        )
+        .await?
+        .bytes;
     crate::xml::bucket_listing_page(&body, crate::xml::BucketListApi::V1, None)
 }
 
@@ -1431,37 +1486,45 @@ pub async fn list_azure_prefix(
     limiter: &AimdLimiter,
 ) -> Result<Vec<String>, IoError> {
     let token_cache = AzureTokenCache::default();
-    list_azure_prefix_with_cache(
-        client,
-        target,
-        cfg,
-        &token_cache,
-        max_keys,
-        metrics,
-        limiter,
-    )
-    .await
-}
-
-pub async fn list_azure_prefix_with_cache(
-    client: &reqwest::Client,
-    target: &AzureTarget,
-    cfg: &AzureConfig,
-    token_cache: &AzureTokenCache,
-    max_keys: usize,
-    metrics: &IoMetrics,
-    limiter: &AimdLimiter,
-) -> Result<Vec<String>, IoError> {
     let ctx = AzureRequestContext {
         client,
         cfg,
-        token_cache,
+        token_cache: &token_cache,
         metrics,
         limiter,
     };
+    list_azure_prefix_with_cache(&ctx, target, max_keys).await
+}
+
+/// List blob names under `target.blob` using a shared [`AzureRequestContext`].
+pub(crate) async fn list_azure_prefix_with_cache(
+    ctx: &AzureRequestContext<'_>,
+    target: &AzureTarget,
+    max_keys: usize,
+) -> Result<Vec<String>, IoError> {
     crate::xml::collect_listing(max_keys, |marker, page_keys| async move {
-        list_azure_page(&ctx, target, marker.as_deref(), page_keys).await
+        list_azure_page(ctx, target, marker.as_deref(), page_keys).await
     })
+    .await
+}
+
+/// Resolve Azure credentials for `url` (redacted as `clean_url`) within one total deadline.
+async fn azure_call<'a>(
+    ctx: &AzureRequestContext<'a>,
+    clean_url: String,
+    url: String,
+) -> Result<CloudCall<'a, Option<String>>, IoError> {
+    let resolve = resolve_azure_managed_bearer(ctx);
+    let retries = ctx.cfg.max_retries;
+    CloudCall::new(
+        ctx.client,
+        ctx.limiter,
+        ctx.metrics,
+        retries,
+        url,
+        clean_url,
+        resolve,
+    )
     .await
 }
 
@@ -1471,13 +1534,7 @@ async fn list_azure_page(
     marker: Option<&str>,
     capped: usize,
 ) -> Result<crate::xml::ListingPage, IoError> {
-    let AzureRequestContext {
-        client,
-        cfg,
-        token_cache,
-        metrics,
-        limiter,
-    } = *ctx;
+    let cfg = ctx.cfg;
     let base = azure_base_url(cfg, target)?;
     let path_prefix = azure_endpoint_path_prefix(cfg);
     let clean_url = format!("{base}/{}", target.container);
@@ -1498,18 +1555,10 @@ async fn list_azure_page(
         url.push('&');
         url.push_str(sas);
     }
-    let fetch_deadline = limiter.fetch_deadline();
-    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
-    let (managed_bearer, fallback_error) = resolve_with_deadline(
-        overall_deadline,
-        fetch_deadline,
-        &clean_url,
-        resolve_azure_managed_bearer(client, cfg, token_cache),
-    )
-    .await?;
-    let body = crate::retry::execute_get_bytes_with_retry_until(
-        || {
-            let mut req = client.get(&url).header("x-ms-version", AZURE_API_VERSION);
+    let body = azure_call(ctx, clean_url, url)
+        .await?
+        .get(None, None, Some(crate::xml::RESPONSE_CAP), None, |managed_bearer, mut req, _, _| {
+            req = req.header("x-ms-version", AZURE_API_VERSION);
             if !cfg.no_sign && cfg.sas_token.is_none() {
                 if let Some(tok) = cfg.bearer_token.as_deref().or(managed_bearer.as_deref()) {
                     req = req.header("Authorization", format!("Bearer {tok}"));
@@ -1533,20 +1582,10 @@ async fn list_azure_page(
                     req = req.header("Authorization", format!("SharedKey {}:{sig}", target.account));
                 }
             }
-            Ok((req, clean_url.clone()))
-        },
-        crate::retry::FetchSpec {
-            range: None,
-            max_bytes: Some(crate::xml::RESPONSE_CAP),
-            validator: None,
-            max_retries: cfg.max_retries,
-        },
-        limiter,
-        metrics,
-        overall_deadline,
-    )
-    .await
-    .map_err(|err| attach_credential_diagnostic(err, fallback_error))?;
+            Ok(req)
+        })
+        .await?
+        .bytes;
     crate::xml::azure_listing_page(&body)
 }
 
@@ -1559,20 +1598,11 @@ pub async fn fetch_gcs_range(
     start: u64,
     end: u64,
 ) -> Result<Bytes, IoError> {
-    fetch_gcs_inner(ctx, bucket, key, Some((start, end)), None).await
-}
-
-/// Fetch a byte range `[start, end)` from Google Cloud Storage returning full
-/// [`crate::error::RangeResponse`] metadata and enforcing optional `If-Match` / validator checks.
-pub(crate) async fn fetch_gcs_range_with_meta(
-    ctx: &GcsRequestContext<'_>,
-    bucket: &str,
-    key: &str,
-    start: u64,
-    end: u64,
-    validator: Option<&crate::error::RemoteValidator>,
-) -> Result<crate::error::RangeResponse, IoError> {
-    fetch_gcs_inner_with_header(ctx, bucket, key, Some((start, end)), None, None, validator).await
+    Ok(
+        fetch_gcs(ctx, bucket, key, Some((start, end)), None, None, None)
+            .await?
+            .bytes,
+    )
 }
 
 async fn resolve_with_deadline<T>(
@@ -1592,263 +1622,66 @@ async fn resolve_with_deadline<T>(
         })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn execute_cloud_get<F>(
-    client: &reqwest::Client,
-    url: &str,
-    redacted_url: &str,
-    range: Option<(u64, u64)>,
-    range_hdr_override: Option<&str>,
-    max_bytes: Option<usize>,
-    validator: Option<&crate::error::RemoteValidator>,
-    max_retries: u32,
-    limiter: &AimdLimiter,
-    metrics: &IoMetrics,
-    overall_deadline: tokio::time::Instant,
-    fallback_error: Option<CredentialError>,
-    sign: F,
-) -> Result<crate::error::RangeResponse, IoError>
-where
-    F: Fn(
-        reqwest::RequestBuilder,
-        Option<&str>,
-        Option<&str>,
-    ) -> Result<reqwest::RequestBuilder, IoError>,
-{
-    let range_hdr = range_hdr_override
-        .map(str::to_string)
-        .or_else(|| range.map(|(start, end)| format!("bytes={start}-{}", end.saturating_sub(1))));
-    let strong_etag = validator.and_then(crate::error::RemoteValidator::strong_etag);
-    let shape_override =
-        range_hdr_override.map(|r| crate::range_classify::parse_range_header_shape(Some(r)));
-    crate::retry::execute_get_with_shape_and_retry_until(
-        || {
-            let mut req = client.get(url);
-            if let Some(rh) = &range_hdr {
-                req = req.header("Range", rh);
-            }
-            if let Some(etag) = strong_etag {
-                req = req.header("If-Match", etag);
-            }
-            let req = sign(req, range_hdr.as_deref(), strong_etag)?;
-            Ok((req, redacted_url.to_string()))
-        },
-        crate::retry::FetchSpec {
-            range,
-            max_bytes,
-            validator,
-            max_retries,
-        },
-        shape_override,
-        None,
-        limiter,
-        metrics,
-        overall_deadline,
-    )
-    .await
-    .map_err(|err| attach_credential_diagnostic(err, fallback_error))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn execute_cloud_revalidate<F>(
-    client: &reqwest::Client,
-    url: &str,
-    redacted_url: &str,
-    validator: &crate::error::RemoteValidator,
-    max_retries: u32,
-    limiter: &AimdLimiter,
-    metrics: &IoMetrics,
-    overall_deadline: tokio::time::Instant,
-    fallback_error: Option<CredentialError>,
-    sign: F,
-) -> Result<bool, IoError>
-where
-    F: Fn(reqwest::RequestBuilder, &str, &str) -> Result<reqwest::RequestBuilder, IoError>,
-{
-    if validator.etag.is_none() && validator.last_modified.is_none() {
-        return Ok(false);
-    }
-    let (if_none_match, if_modified_since) = if let Some(ref etag) = validator.etag {
-        (etag.as_str(), "")
-    } else if let Some(ref lm) = validator.last_modified {
-        ("", lm.as_str())
-    } else {
-        ("", "")
-    };
-    crate::retry::execute_revalidate_with_retry_until(
-        || {
-            let mut req = client.get(url).header("Range", "bytes=0-0");
-            if !if_none_match.is_empty() {
-                req = req.header("If-None-Match", if_none_match);
-            } else if !if_modified_since.is_empty() {
-                req = req.header("If-Modified-Since", if_modified_since);
-            }
-            let req = sign(req, if_none_match, if_modified_since)?;
-            Ok((req, redacted_url.to_string()))
-        },
-        validator,
-        max_retries,
-        limiter,
-        metrics,
-        overall_deadline,
-    )
-    .await
-    .map_err(|err| attach_credential_diagnostic(err, fallback_error))
-}
-
 /// Revalidate a cached Google Cloud Storage object via a 1-byte `Range: bytes=0-0` conditional
 /// GET (`If-None-Match` or `If-Modified-Since`).
 pub(crate) async fn revalidate_gcs_object(
     ctx: &GcsRequestContext<'_>,
     bucket: &str,
     key: &str,
-    validator: &crate::error::RemoteValidator,
+    validator: &RemoteValidator,
 ) -> Result<bool, IoError> {
     if validator.etag.is_none() && validator.last_modified.is_none() {
         return Ok(false);
     }
     let canonical_uri = format!("/{}/{}", bucket, encode_path(key));
     let url = format!("{}{}", ctx.cfg.endpoint, canonical_uri);
-    let redacted_url = crate::error::redact_http_url(&url);
-    let fetch_deadline = ctx.limiter.fetch_deadline();
-    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
-    let auth = resolve_with_deadline(
-        overall_deadline,
-        fetch_deadline,
-        &redacted_url,
-        resolve_gcs_auth(ctx.client, ctx.cfg, ctx.token_cache),
-    )
-    .await?;
-    execute_cloud_revalidate(
-        ctx.client,
-        &url,
-        &redacted_url,
-        validator,
-        ctx.cfg.max_retries,
-        ctx.limiter,
-        ctx.metrics,
-        overall_deadline,
-        auth.fallback_error,
-        |req, _, _| {
+    gcs_call(ctx, url)
+        .await?
+        .revalidate(validator, |auth, req, _, _| {
             Ok(apply_gcs_auth_headers(
                 req,
                 ctx.cfg,
+                auth,
                 &canonical_uri,
                 "",
                 Some("bytes=0-0"),
-                auth.bearer.as_deref(),
-                auth.hmac_pair,
             ))
-        },
-    )
-    .await
+        })
+        .await
 }
 
-/// Fetch a suffix byte range (`Range: bytes=-{suffix_bytes}`) from Google Cloud Storage and return
-/// the [`crate::RangeResponse`] (including `etag`, `last_modified`, and `total_size`).
-pub async fn fetch_gcs_suffix_with_meta(
-    ctx: &GcsRequestContext<'_>,
-    bucket: &str,
-    key: &str,
-    suffix_bytes: u64,
-) -> Result<crate::error::RangeResponse, IoError> {
-    fetch_suffix_with_meta(suffix_bytes, |range_hdr, max_bytes| async move {
-        fetch_gcs_inner_with_header(ctx, bucket, key, None, Some(&range_hdr), max_bytes, None).await
-    })
-    .await
-}
-
-/// Fetch `[0, 1)` from Google Cloud Storage to obtain the total object size from `Content-Range`.
-pub async fn fetch_gcs_size(
-    ctx: &GcsRequestContext<'_>,
-    bucket: &str,
-    key: &str,
-) -> Result<Option<u64>, IoError> {
-    map_size_probe(
-        fetch_gcs_inner_with_header(ctx, bucket, key, Some((0, 1)), None, Some(1), None).await,
-    )
-}
-
-/// Fetch a full object from Google Cloud Storage with AIMD concurrency control, retry, and a hard byte cap.
-pub(crate) async fn fetch_gcs_object_capped(
-    ctx: &GcsRequestContext<'_>,
-    bucket: &str,
-    key: &str,
-    max_bytes: usize,
-) -> Result<Bytes, IoError> {
-    fetch_gcs_inner(ctx, bucket, key, None, Some(max_bytes)).await
-}
-
-async fn fetch_gcs_inner(
+/// GET a Google Cloud Storage object: `range` (`[start, end)`) or an explicit `range_hdr`
+/// (e.g. a suffix), capped at `max_bytes`, enforcing an optional `If-Match` / `validator`.
+pub(crate) async fn fetch_gcs(
     ctx: &GcsRequestContext<'_>,
     bucket: &str,
     key: &str,
     range: Option<(u64, u64)>,
+    range_hdr: Option<&str>,
     max_bytes: Option<usize>,
-) -> Result<Bytes, IoError> {
-    Ok(
-        fetch_gcs_inner_with_header(ctx, bucket, key, range, None, max_bytes, None)
-            .await?
-            .bytes,
-    )
-}
-
-async fn fetch_gcs_inner_with_header(
-    ctx: &GcsRequestContext<'_>,
-    bucket: &str,
-    key: &str,
-    range: Option<(u64, u64)>,
-    range_hdr_override: Option<&str>,
-    max_bytes: Option<usize>,
-    validator: Option<&crate::error::RemoteValidator>,
-) -> Result<crate::error::RangeResponse, IoError> {
+    validator: Option<&RemoteValidator>,
+) -> Result<RangeResponse, IoError> {
     let canonical_uri = format!("/{}/{}", bucket, encode_path(key));
     let url = format!("{}{}", ctx.cfg.endpoint, canonical_uri);
-    let redacted_url = crate::error::redact_http_url(&url);
-    let fetch_deadline = ctx.limiter.fetch_deadline();
-    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
-    let auth = resolve_with_deadline(
-        overall_deadline,
-        fetch_deadline,
-        &redacted_url,
-        resolve_gcs_auth(ctx.client, ctx.cfg, ctx.token_cache),
-    )
-    .await?;
-    execute_cloud_get(
-        ctx.client,
-        &url,
-        &redacted_url,
-        range,
-        range_hdr_override,
-        max_bytes,
-        validator,
-        ctx.cfg.max_retries,
-        ctx.limiter,
-        ctx.metrics,
-        overall_deadline,
-        auth.fallback_error,
-        |req, range_hdr, _| {
-            Ok(apply_gcs_auth_headers(
-                req,
-                ctx.cfg,
-                &canonical_uri,
-                "",
-                range_hdr,
-                auth.bearer.as_deref(),
-                auth.hmac_pair,
-            ))
-        },
-    )
-    .await
-}
-
-pub(crate) async fn fetch_gcs_object_capped_with_meta(
-    ctx: &GcsRequestContext<'_>,
-    bucket: &str,
-    key: &str,
-    max_bytes: usize,
-) -> Result<crate::error::RangeResponse, IoError> {
-    fetch_gcs_inner_with_header(ctx, bucket, key, None, None, Some(max_bytes), None).await
+    gcs_call(ctx, url)
+        .await?
+        .get(
+            range,
+            range_hdr,
+            max_bytes,
+            validator,
+            |auth, req, range_hdr, _| {
+                Ok(apply_gcs_auth_headers(
+                    req,
+                    ctx.cfg,
+                    auth,
+                    &canonical_uri,
+                    "",
+                    range_hdr,
+                ))
+            },
+        )
+        .await
 }
 
 struct AzureSharedKeySignRequest<'a> {
@@ -1945,19 +1778,11 @@ pub async fn fetch_azure_range_with_cache(
     start: u64,
     end: u64,
 ) -> Result<Bytes, IoError> {
-    fetch_azure_inner(ctx, target, Some((start, end)), None).await
-}
-
-/// Fetch a byte range `[start, end)` from Azure Blob Storage returning full
-/// [`crate::error::RangeResponse`] metadata and enforcing optional `If-Match` / validator checks.
-pub(crate) async fn fetch_azure_range_with_meta(
-    ctx: &AzureRequestContext<'_>,
-    target: &AzureTarget,
-    start: u64,
-    end: u64,
-    validator: Option<&crate::error::RemoteValidator>,
-) -> Result<crate::error::RangeResponse, IoError> {
-    fetch_azure_inner_with_header(ctx, target, Some((start, end)), None, None, validator).await
+    Ok(
+        fetch_azure(ctx, target, Some((start, end)), None, None, None)
+            .await?
+            .bytes,
+    )
 }
 
 /// Resolve the service base URL for `target`. The endpoint override (and the credentials that go
@@ -2018,6 +1843,7 @@ fn apply_azure_blob_auth_headers(
     range_hdr: &str,
     (if_modified_since, if_match, if_none_match): (&str, &str, &str),
 ) -> Result<reqwest::RequestBuilder, IoError> {
+    req = req.header("x-ms-version", AZURE_API_VERSION);
     if !cfg.no_sign && cfg.sas_token.is_none() {
         if let Some(tok) = cfg.bearer_token.as_deref().or(managed_bearer) {
             req = req.header("Authorization", format!("Bearer {tok}"));
@@ -2051,265 +1877,60 @@ fn apply_azure_blob_auth_headers(
 pub(crate) async fn revalidate_azure_object(
     ctx: &AzureRequestContext<'_>,
     target: &AzureTarget,
-    validator: &crate::error::RemoteValidator,
+    validator: &RemoteValidator,
 ) -> Result<bool, IoError> {
     if validator.etag.is_none() && validator.last_modified.is_none() {
         return Ok(false);
     }
     let (clean_url, url) = build_azure_blob_urls(ctx.cfg, target)?;
-    let fetch_deadline = ctx.limiter.fetch_deadline();
-    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
-    let (managed_bearer, fallback_error) = resolve_with_deadline(
-        overall_deadline,
-        fetch_deadline,
-        &clean_url,
-        resolve_azure_managed_bearer(ctx.client, ctx.cfg, ctx.token_cache),
-    )
-    .await?;
-    execute_cloud_revalidate(
-        ctx.client,
-        &url,
-        &clean_url,
-        validator,
-        ctx.cfg.max_retries,
-        ctx.limiter,
-        ctx.metrics,
-        overall_deadline,
-        fallback_error,
-        |req, if_none_match, if_modified_since| {
-            apply_azure_blob_auth_headers(
-                req.header("x-ms-version", AZURE_API_VERSION),
-                ctx.cfg,
-                target,
-                managed_bearer.as_deref(),
-                "bytes=0-0",
-                (if_modified_since, "", if_none_match),
-            )
-        },
-    )
-    .await
+    azure_call(ctx, clean_url, url)
+        .await?
+        .revalidate(
+            validator,
+            |bearer, req, if_none_match, if_modified_since| {
+                apply_azure_blob_auth_headers(
+                    req,
+                    ctx.cfg,
+                    target,
+                    bearer.as_deref(),
+                    "bytes=0-0",
+                    (if_modified_since, "", if_none_match),
+                )
+            },
+        )
+        .await
 }
 
-/// Fetch a suffix byte range (`Range: bytes=-{suffix_bytes}`) from Azure Blob Storage and return
-/// `(tail_bytes, total_size)` when `Content-Range` includes the blob length.
-pub async fn fetch_azure_suffix_with_size(
-    client: &reqwest::Client,
-    target: &AzureTarget,
-    cfg: &AzureConfig,
-    suffix_bytes: u64,
-    metrics: &IoMetrics,
-    limiter: &AimdLimiter,
-) -> Result<(Bytes, Option<u64>), IoError> {
-    let token_cache = AzureTokenCache::default();
-    fetch_azure_suffix_with_size_with_cache(
-        client,
-        target,
-        cfg,
-        &token_cache,
-        suffix_bytes,
-        metrics,
-        limiter,
-    )
-    .await
-}
-
-pub(crate) async fn fetch_azure_suffix_with_meta(
-    ctx: &AzureRequestContext<'_>,
-    target: &AzureTarget,
-    suffix_bytes: u64,
-) -> Result<crate::error::RangeResponse, IoError> {
-    fetch_suffix_with_meta(suffix_bytes, |range_hdr, max_bytes| async move {
-        fetch_azure_inner_with_header(ctx, target, None, Some(&range_hdr), max_bytes, None).await
-    })
-    .await
-}
-
-pub async fn fetch_azure_suffix_with_meta_with_cache(
-    client: &reqwest::Client,
-    target: &AzureTarget,
-    cfg: &AzureConfig,
-    token_cache: &AzureTokenCache,
-    suffix_bytes: u64,
-    metrics: &IoMetrics,
-    limiter: &AimdLimiter,
-) -> Result<crate::error::RangeResponse, IoError> {
-    let ctx = AzureRequestContext {
-        client,
-        cfg,
-        token_cache,
-        metrics,
-        limiter,
-    };
-    fetch_azure_suffix_with_meta(&ctx, target, suffix_bytes).await
-}
-
-pub async fn fetch_azure_suffix_with_size_with_cache(
-    client: &reqwest::Client,
-    target: &AzureTarget,
-    cfg: &AzureConfig,
-    token_cache: &AzureTokenCache,
-    suffix_bytes: u64,
-    metrics: &IoMetrics,
-    limiter: &AimdLimiter,
-) -> Result<(Bytes, Option<u64>), IoError> {
-    let rr = fetch_azure_suffix_with_meta_with_cache(
-        client,
-        target,
-        cfg,
-        token_cache,
-        suffix_bytes,
-        metrics,
-        limiter,
-    )
-    .await?;
-    Ok((rr.bytes, rr.total_size))
-}
-
-/// Fetch `[0, 1)` from Azure Blob Storage to obtain total blob size from `Content-Range`.
-pub async fn fetch_azure_size(
-    client: &reqwest::Client,
-    target: &AzureTarget,
-    cfg: &AzureConfig,
-    metrics: &IoMetrics,
-    limiter: &AimdLimiter,
-) -> Result<Option<u64>, IoError> {
-    let token_cache = AzureTokenCache::default();
-    fetch_azure_size_with_cache(client, target, cfg, &token_cache, metrics, limiter).await
-}
-
-pub(crate) async fn fetch_azure_size_ctx(
-    ctx: &AzureRequestContext<'_>,
-    target: &AzureTarget,
-) -> Result<Option<u64>, IoError> {
-    map_size_probe(
-        fetch_azure_inner_with_header(ctx, target, Some((0, 1)), None, Some(1), None).await,
-    )
-}
-
-pub async fn fetch_azure_size_with_cache(
-    client: &reqwest::Client,
-    target: &AzureTarget,
-    cfg: &AzureConfig,
-    token_cache: &AzureTokenCache,
-    metrics: &IoMetrics,
-    limiter: &AimdLimiter,
-) -> Result<Option<u64>, IoError> {
-    let ctx = AzureRequestContext {
-        client,
-        cfg,
-        token_cache,
-        metrics,
-        limiter,
-    };
-    fetch_azure_size_ctx(&ctx, target).await
-}
-
-/// Fetch a full object from Azure Blob Storage with AIMD concurrency control, retry, and a hard byte cap.
-#[doc(hidden)]
-pub async fn fetch_azure_object_capped(
-    client: &reqwest::Client,
-    target: &AzureTarget,
-    cfg: &AzureConfig,
-    max_bytes: usize,
-    metrics: &IoMetrics,
-    limiter: &AimdLimiter,
-) -> Result<Bytes, IoError> {
-    let token_cache = AzureTokenCache::default();
-    fetch_azure_object_capped_with_cache(
-        client,
-        target,
-        cfg,
-        &token_cache,
-        max_bytes,
-        metrics,
-        limiter,
-    )
-    .await
-}
-
-pub async fn fetch_azure_object_capped_with_cache(
-    client: &reqwest::Client,
-    target: &AzureTarget,
-    cfg: &AzureConfig,
-    token_cache: &AzureTokenCache,
-    max_bytes: usize,
-    metrics: &IoMetrics,
-    limiter: &AimdLimiter,
-) -> Result<Bytes, IoError> {
-    let ctx = AzureRequestContext {
-        client,
-        cfg,
-        token_cache,
-        metrics,
-        limiter,
-    };
-    fetch_azure_inner(&ctx, target, None, Some(max_bytes)).await
-}
-
-async fn fetch_azure_inner(
+/// GET an Azure blob: `range` (`[start, end)`) or an explicit `range_hdr` (e.g. a suffix),
+/// capped at `max_bytes`, enforcing an optional `If-Match` / `validator`.
+pub(crate) async fn fetch_azure(
     ctx: &AzureRequestContext<'_>,
     target: &AzureTarget,
     range: Option<(u64, u64)>,
+    range_hdr: Option<&str>,
     max_bytes: Option<usize>,
-) -> Result<Bytes, IoError> {
-    Ok(
-        fetch_azure_inner_with_header(ctx, target, range, None, max_bytes, None)
-            .await?
-            .bytes,
-    )
-}
-
-pub(crate) async fn fetch_azure_object_capped_with_meta(
-    ctx: &AzureRequestContext<'_>,
-    target: &AzureTarget,
-    max_bytes: usize,
-) -> Result<crate::error::RangeResponse, IoError> {
-    fetch_azure_inner_with_header(ctx, target, None, None, Some(max_bytes), None).await
-}
-
-async fn fetch_azure_inner_with_header(
-    ctx: &AzureRequestContext<'_>,
-    target: &AzureTarget,
-    range: Option<(u64, u64)>,
-    range_hdr_override: Option<&str>,
-    max_bytes: Option<usize>,
-    validator: Option<&crate::error::RemoteValidator>,
-) -> Result<crate::error::RangeResponse, IoError> {
+    validator: Option<&RemoteValidator>,
+) -> Result<RangeResponse, IoError> {
     let (clean_url, url) = build_azure_blob_urls(ctx.cfg, target)?;
-    let fetch_deadline = ctx.limiter.fetch_deadline();
-    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
-    let (managed_bearer, fallback_error) = resolve_with_deadline(
-        overall_deadline,
-        fetch_deadline,
-        &clean_url,
-        resolve_azure_managed_bearer(ctx.client, ctx.cfg, ctx.token_cache),
-    )
-    .await?;
-    execute_cloud_get(
-        ctx.client,
-        &url,
-        &clean_url,
-        range,
-        range_hdr_override,
-        max_bytes,
-        validator,
-        ctx.cfg.max_retries,
-        ctx.limiter,
-        ctx.metrics,
-        overall_deadline,
-        fallback_error,
-        |req, range_hdr, strong_etag| {
-            apply_azure_blob_auth_headers(
-                req.header("x-ms-version", AZURE_API_VERSION),
-                ctx.cfg,
-                target,
-                managed_bearer.as_deref(),
-                range_hdr.unwrap_or(""),
-                ("", strong_etag.unwrap_or(""), ""),
-            )
-        },
-    )
-    .await
+    azure_call(ctx, clean_url, url)
+        .await?
+        .get(
+            range,
+            range_hdr,
+            max_bytes,
+            validator,
+            |bearer, req, range_hdr, strong_etag| {
+                apply_azure_blob_auth_headers(
+                    req,
+                    ctx.cfg,
+                    target,
+                    bearer.as_deref(),
+                    range_hdr.unwrap_or(""),
+                    ("", strong_etag.unwrap_or(""), ""),
+                )
+            },
+        )
+        .await
 }
 
 fn format_rfc1123_now() -> String {

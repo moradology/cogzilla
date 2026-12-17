@@ -428,8 +428,35 @@ impl DynamicCredsCache {
     }
 }
 
-static S3_CRED_FILE_READ_SEM: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+/// Bounded concurrency cap on blocking credential-file reads (AWS and GCS share it) so a
+/// permanently hung mount cannot exhaust Tokio's shared blocking thread pool across repeated
+/// timed-out refreshes.
+static CRED_FILE_READ_SEM: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(4)));
+
+/// Run the blocking credential-file `read` on a bounded `spawn_blocking` task so a stalled mount
+/// does not stall Tokio async workers. Callers bound it with their credential-refresh deadline;
+/// a read abandoned by that deadline keeps its permit until it returns. Failures are tagged
+/// with `provider`/`stage`; a failed task reports `"{task_failed}: {error}"`.
+pub(crate) async fn read_bounded_credential_file<T: Send + 'static>(
+    provider: &'static str,
+    stage: &'static str,
+    task_failed: &str,
+    read: impl FnOnce() -> Result<T, CredentialError> + Send + 'static,
+) -> Result<T, CredentialError> {
+    let permit = Arc::clone(&*CRED_FILE_READ_SEM)
+        .acquire_owned()
+        .await
+        .map_err(|_| {
+            CredentialError::new(provider, stage, "credential file reader semaphore closed")
+        })?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        read()
+    })
+    .await
+    .map_err(|e| CredentialError::new(provider, stage, format!("{task_failed}: {e}")))?
+}
 
 async fn read_container_auth_token_async(
     token_env: Option<&str>,
@@ -441,29 +468,14 @@ async fn read_container_auth_token_async(
     let Some(path) = token_file_env.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let permit = Arc::clone(&*S3_CRED_FILE_READ_SEM)
-        .acquire_owned()
-        .await
-        .map_err(|_| {
-            CredentialError::new(
-                "aws-ecs",
-                "token_file",
-                "credential file reader semaphore closed",
-            )
-        })?;
-    let path_owned = path.to_string();
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        read_container_auth_token(None, Some(&path_owned))
-    })
+    let path = path.to_string();
+    read_bounded_credential_file(
+        "aws-ecs",
+        "token_file",
+        "container authorization token reader task failed",
+        move || read_container_auth_token(None, Some(&path)),
+    )
     .await
-    .map_err(|e| {
-        CredentialError::new(
-            "aws-ecs",
-            "token_file",
-            format!("container authorization token reader task failed: {e}"),
-        )
-    })?
 }
 
 fn read_container_auth_token(
@@ -616,36 +628,22 @@ pub async fn fetch_web_identity_credentials_from(
     role_arn: &str,
     session_name: &str,
 ) -> Result<AwsCredentials, CredentialError> {
-    let permit = Arc::clone(&*S3_CRED_FILE_READ_SEM)
-        .acquire_owned()
-        .await
-        .map_err(|_| {
-            CredentialError::new(
-                "aws-sts",
-                "token_file",
-                "credential file reader semaphore closed",
-            )
-        })?;
-    let token_file_owned = token_file.to_string();
-    let token = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        std::fs::read_to_string(&token_file_owned)
-    })
-    .await
-    .map_err(|e| {
-        CredentialError::new(
-            "aws-sts",
-            "token_file",
-            format!("web identity token reader task failed: {e}"),
-        )
-    })?
-    .map_err(|e| {
-        CredentialError::new(
-            "aws-sts",
-            "token_file",
-            format!("failed to read web identity token file: {}", e.kind()),
-        )
-    })?;
+    let token_file = token_file.to_string();
+    let token = read_bounded_credential_file(
+        "aws-sts",
+        "token_file",
+        "web identity token reader task failed",
+        move || {
+            std::fs::read_to_string(&token_file).map_err(|e| {
+                CredentialError::new(
+                    "aws-sts",
+                    "token_file",
+                    format!("failed to read web identity token file: {}", e.kind()),
+                )
+            })
+        },
+    )
+    .await?;
     let token = token.trim();
     if token.is_empty() {
         return Err(CredentialError::new(
@@ -1088,15 +1086,11 @@ pub struct S3RequestContext<'a> {
     pub metrics: Option<&'a crate::error::IoMetrics>,
 }
 
-/// Sign an S3 `GET` request using AWS Signature Version 4.
+/// Sign an S3 `GET` request using AWS Signature Version 4, with an optional canonicalized query
+/// string (`list-type=2&...`).
 ///
 /// Properly sorts and signs ALL required headers including `x-amz-security-token` (for STS/IAM roles)
 /// and `x-amz-request-payer` (for Requester Pays buckets like Landsat Collection 2), plus optional `Range`.
-pub fn sign_s3_get(req: &S3SignRequest<'_>) -> Vec<(&'static str, String)> {
-    sign_s3_get_with_query(req)
-}
-
-/// Sign an S3 `GET` request with an optional canonicalized query string (`list-type=2&...`).
 pub fn sign_s3_get_with_query(req: &S3SignRequest<'_>) -> Vec<(&'static str, String)> {
     let S3SignRequest {
         access_key,
@@ -1193,27 +1187,38 @@ pub async fn fetch_s3_object_capped(
     range_header: Option<&str>,
     max_bytes: usize,
 ) -> Result<bytes::Bytes, IoError> {
-    Ok(
-        fetch_s3_object_capped_with_meta(ctx, bucket, key, range_header, max_bytes)
-            .await?
-            .bytes,
-    )
+    Ok(fetch_s3(ctx, bucket, key, range_header, max_bytes, None)
+        .await?
+        .bytes)
 }
 
-pub(crate) async fn fetch_s3_object_capped_with_meta(
+/// GET an S3 object (optional `Range`) capped at `max_bytes`, returning full
+/// [`crate::error::RangeResponse`] metadata (`ETag`, `Last-Modified`, total size) and enforcing
+/// optional conditional `If-Match` / validator freshness checks (`412 Precondition Failed` or
+/// ETag/Last-Modified mismatch -> [`IoError::SourceChanged`]).
+pub(crate) async fn fetch_s3(
     ctx: &S3RequestContext<'_>,
     bucket: &str,
     key: &str,
     range_header: Option<&str>,
     max_bytes: usize,
+    validator: Option<&crate::error::RemoteValidator>,
 ) -> Result<crate::error::RangeResponse, IoError> {
-    fetch_s3_inner(ctx, bucket, key, range_header, Some(max_bytes), None).await
+    let (query, sign_range, cap) = ("", true, Some(max_bytes));
+    fetch_s3_query(
+        ctx,
+        bucket,
+        key,
+        query,
+        range_header,
+        sign_range,
+        cap,
+        validator,
+    )
+    .await
 }
 
-/// Execute a ranged S3 `GET` returning full [`crate::error::RangeResponse`] metadata (`ETag`,
-/// `Last-Modified`, total object size) and enforcing optional conditional `If-Match` / validator
-/// freshness checks (`412 Precondition Failed` or ETag/Last-Modified mismatch ->
-/// [`IoError::SourceChanged`]).
+/// [`fetch_s3`] for a ranged `GET`.
 pub(crate) async fn fetch_s3_range_with_meta(
     ctx: &S3RequestContext<'_>,
     bucket: &str,
@@ -1222,40 +1227,7 @@ pub(crate) async fn fetch_s3_range_with_meta(
     max_bytes: usize,
     validator: Option<&crate::error::RemoteValidator>,
 ) -> Result<crate::error::RangeResponse, IoError> {
-    fetch_s3_inner(
-        ctx,
-        bucket,
-        key,
-        Some(range_header),
-        Some(max_bytes),
-        validator,
-    )
-    .await
-}
-
-/// Fetch a suffix byte range (`Range: bytes=-N`) from S3 and return the full [`crate::RangeResponse`]
-/// (including `etag`, `last_modified`, and `total_size`).
-pub(crate) async fn fetch_s3_suffix_with_meta(
-    ctx: &S3RequestContext<'_>,
-    bucket: &str,
-    key: &str,
-    range_header: &str,
-    max_bytes: usize,
-) -> Result<crate::error::RangeResponse, IoError> {
-    fetch_s3_inner(ctx, bucket, key, Some(range_header), Some(max_bytes), None).await
-}
-
-/// Fetch a suffix byte range (`Range: bytes=-N`) from S3 and return `(bytes, total_size)` where
-/// `total_size` is parsed from `Content-Range` (on `206`) or the body length (on `200`).
-pub(crate) async fn fetch_s3_suffix_with_size(
-    ctx: &S3RequestContext<'_>,
-    bucket: &str,
-    key: &str,
-    range_header: &str,
-    max_bytes: usize,
-) -> Result<(bytes::Bytes, Option<u64>), IoError> {
-    let rr = fetch_s3_suffix_with_meta(ctx, bucket, key, range_header, max_bytes).await?;
-    Ok((rr.bytes, rr.total_size))
+    fetch_s3(ctx, bucket, key, Some(range_header), max_bytes, validator).await
 }
 
 /// Extract a validated S3 bucket region redirect header (`x-amz-bucket-region`) on `301`/`307`/
@@ -1576,7 +1548,7 @@ async fn list_s3_page(
         "{continuation}encoding-type=url&list-type=2&max-keys={page_keys}&prefix={}",
         percent_encode_component(prefix)
     );
-    let body = fetch_s3_query_inner(
+    let body = fetch_s3_query(
         ctx,
         bucket,
         "",
@@ -1591,29 +1563,8 @@ async fn list_s3_page(
     crate::xml::bucket_listing_page(&body, crate::xml::BucketListApi::V2, Some(prefix))
 }
 
-async fn fetch_s3_inner(
-    ctx: &S3RequestContext<'_>,
-    bucket: &str,
-    key: &str,
-    range_header: Option<&str>,
-    max_bytes: Option<usize>,
-    validator: Option<&crate::error::RemoteValidator>,
-) -> Result<crate::error::RangeResponse, IoError> {
-    fetch_s3_query_inner(
-        ctx,
-        bucket,
-        key,
-        "",
-        range_header,
-        true,
-        max_bytes,
-        validator,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
-async fn fetch_s3_query_inner(
+async fn fetch_s3_query(
     ctx: &S3RequestContext<'_>,
     bucket: &str,
     key: &str,

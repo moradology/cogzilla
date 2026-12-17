@@ -810,31 +810,6 @@ where
         .bytes)
 }
 
-/// Like [`execute_get_bytes_with_retry`], sharing a caller-owned `overall_deadline` started
-/// before credential resolution.
-pub(crate) async fn execute_get_bytes_with_retry_until<F>(
-    build_req: F,
-    spec: FetchSpec<'_>,
-    limiter: &AimdLimiter,
-    metrics: &IoMetrics,
-    overall_deadline: tokio::time::Instant,
-) -> Result<Bytes, IoError>
-where
-    F: FnMut() -> Result<(reqwest::RequestBuilder, String), IoError>,
-{
-    Ok(execute_get_with_shape_and_retry_until(
-        build_req,
-        spec,
-        None,
-        None,
-        limiter,
-        metrics,
-        overall_deadline,
-    )
-    .await?
-    .bytes)
-}
-
 /// Execute a conditional whole-object HTTP GET (`If-None-Match` / `If-Modified-Since`) through
 /// the shared retry, AIMD concurrency limiter, `IoMetrics`, and streaming byte-cap pipeline.
 ///
