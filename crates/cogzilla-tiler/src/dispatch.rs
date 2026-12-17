@@ -146,7 +146,76 @@ impl ExecutionReceipt {
             gpu,
         }
     }
+}
 
+/// Zero-allocation 2-byte bitset summarizing [`ExecutionReceipt`]s across multi-scene mosaics,
+/// distinguishing homogeneous, mixed, synthesized-empty, and passthrough composites without
+/// per-scene heap allocations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct MosaicReceiptSummary {
+    paths: u8,
+    gpu_decisions: u8,
+}
+
+impl MosaicReceiptSummary {
+    /// Record one scene's [`ExecutionReceipt`] into the summary bitset.
+    #[inline]
+    pub fn record(&mut self, receipt: ExecutionReceipt) {
+        self.paths |= 1u8 << receipt.path.index();
+        self.gpu_decisions |= 1u8 << receipt.gpu.index();
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.paths == 0
+    }
+
+    /// Returns `true` when every recorded scene took the exact same execution path.
+    #[inline]
+    pub const fn is_homogeneous(self) -> bool {
+        self.paths.count_ones() == 1
+    }
+
+    /// Returns `true` when scenes took two or more distinct execution paths.
+    #[inline]
+    pub const fn is_mixed(self) -> bool {
+        self.paths.count_ones() > 1
+    }
+
+    /// Collapse the summary into a single representative [`ExecutionReceipt`]:
+    /// empty -> `SynthesizedEmpty`, homogeneous -> that path, mixed -> `Generic` with GPU outcome
+    /// reflecting whether any scene succeeded or declined on GPU.
+    pub const fn to_receipt(self) -> ExecutionReceipt {
+        if self.paths == 0 {
+            return ExecutionReceipt::synthesized_empty();
+        }
+        let gpu = if (self.gpu_decisions & (1u8 << GpuDecision::Succeeded.index())) != 0 {
+            GpuDecision::Succeeded
+        } else if (self.gpu_decisions & (1u8 << GpuDecision::Declined.index())) != 0 {
+            GpuDecision::Declined
+        } else {
+            GpuDecision::NotAttempted
+        };
+        if self.paths.count_ones() == 1 {
+            let path = if (self.paths & (1u8 << PathChoice::ZeroDecodePassthrough.index())) != 0 {
+                PathChoice::ZeroDecodePassthrough
+            } else if (self.paths & (1u8 << PathChoice::SynthesizedEmpty.index())) != 0 {
+                PathChoice::SynthesizedEmpty
+            } else if (self.paths & (1u8 << PathChoice::FusedCpu.index())) != 0 {
+                PathChoice::FusedCpu
+            } else if (self.paths & (1u8 << PathChoice::Gpu.index())) != 0 {
+                PathChoice::Gpu
+            } else {
+                PathChoice::Generic
+            };
+            ExecutionReceipt { path, gpu }
+        } else {
+            ExecutionReceipt::generic(gpu)
+        }
+    }
+}
+
+impl ExecutionReceipt {
     /// Project this receipt onto the public 4-variant [`RenderPath`] enum for source compatibility.
     #[inline]
     pub const fn to_render_path(self) -> RenderPath {

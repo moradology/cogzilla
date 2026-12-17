@@ -854,3 +854,360 @@ async fn owner_observability_33_request_accounting_and_opt_in_diagnostics() {
     // Sanity check unused imports.
     let _ = (StatusCode::OK, HeaderMap::new());
 }
+
+#[tokio::test]
+async fn end_to_end_http_33_request_accounting_with_real_router_and_304() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use cogzilla_tiler::ByteStore;
+    use http_body_util::{BodyExt, Full};
+    use hyper::Request;
+    use hyper::header::{CACHE_CONTROL, ETAG, IF_NONE_MATCH};
+    use tokio::sync::Notify;
+
+    // Build a valid tiny 64x64 EPSG:3857 GeoTIFF in memory.
+    let f32_bytes: Vec<u8> = std::iter::repeat_n(128.0f32.to_le_bytes(), 64 * 64)
+        .flatten()
+        .collect();
+    let tif_bytes = cogzilla_tiff::geotiff::encode_geotiff_f32(
+        64,
+        64,
+        &f32_bytes,
+        [-20_037_508.34, -20_037_508.34, 20_037_508.34, 20_037_508.34],
+        3857,
+        false,
+    );
+
+    // Custom ByteStore that pauses the FIRST tile-data read (after header open) on a barrier so
+    // 31 concurrent HTTP requests deterministically enroll as singleflight followers.
+    #[derive(Clone)]
+    struct GateStore {
+        mem: cogzilla_tiler::MemoryByteStore,
+        gate_armed: Arc<AtomicBool>,
+        entered_flag: Arc<AtomicBool>,
+        entered: Arc<Notify>,
+        released: Arc<AtomicBool>,
+        release: Arc<Notify>,
+    }
+
+    impl ByteStore for GateStore {
+        fn store_id(&self) -> u64 {
+            888_033
+        }
+
+        async fn get_range(
+            &self,
+            uri: &str,
+            offset: u64,
+            len: u64,
+        ) -> Result<cogzilla_tiler::RangeResponse, cogzilla_tiler::IoError> {
+            if self.gate_armed.load(Ordering::Acquire) {
+                self.entered_flag.store(true, Ordering::Release);
+                self.entered.notify_waiters();
+                while !self.released.load(Ordering::Acquire) {
+                    let fut = self.release.notified();
+                    if self.released.load(Ordering::Acquire) {
+                        break;
+                    }
+                    fut.await;
+                }
+            }
+            self.mem.get_range(uri, offset, len).await
+        }
+
+        async fn get_suffix(
+            &self,
+            uri: &str,
+            suffix_len: u64,
+        ) -> Result<Option<cogzilla_tiler::RangeResponse>, cogzilla_tiler::IoError> {
+            self.mem.get_suffix(uri, suffix_len).await
+        }
+
+        async fn get_size(&self, uri: &str) -> Result<Option<u64>, cogzilla_tiler::IoError> {
+            self.mem.get_size(uri).await
+        }
+
+        async fn get_bytes_capped(
+            &self,
+            uri: &str,
+            max_bytes: usize,
+        ) -> Result<Bytes, cogzilla_tiler::IoError> {
+            self.mem.get_bytes_capped(uri, max_bytes).await
+        }
+    }
+
+    let uri = "acct://scene.tif";
+    let mem = cogzilla_tiler::MemoryByteStore::new();
+    mem.insert(uri, tif_bytes);
+    let gate_armed = Arc::new(AtomicBool::new(false));
+    let entered_flag = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(Notify::new());
+    let released = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(Notify::new());
+
+    // Disable block cache (`cache_mb(0)`) so `open_cog` warms only metadata while the
+    // tile-data read deterministically hits `GateStore::get_range` and pauses on the barrier.
+    let store = cogzilla_tiler::CogStore::builder()
+        .cache_mb(0)
+        .register_scheme_store(
+            "acct",
+            GateStore {
+                mem,
+                gate_armed: Arc::clone(&gate_armed),
+                entered_flag: Arc::clone(&entered_flag),
+                entered: Arc::clone(&entered),
+                released: Arc::clone(&released),
+                release: Arc::clone(&release),
+            },
+        )
+        .expect("register acct scheme")
+        .build();
+    let engine = Arc::new(
+        TileEngine::with_store_and_tile_cache(Arc::new(store), 4 * 1024 * 1024)
+            .with_aimd(crate::aimd::AimdLimiter::new(false, 64, 64, 64, 5_000))
+            .with_diagnostics_headers(true),
+    );
+
+    // Pre-warm only the opened COG header metadata (encoded tile cache remains empty).
+    let _ = engine.tiler.open_cog(uri).await.expect("warm COG metadata");
+    gate_armed.store(true, Ordering::Release);
+
+    let req_uri = "/cog/tiles/WebMercatorQuad/0/0/0.png?url=acct://scene.tif";
+
+    // 1. Fire cold leader HTTP request and wait until it enters the gated block read.
+    let leader_eng = Arc::clone(&engine);
+    let leader_task = tokio::spawn(async move {
+        let req = Request::get(req_uri).body(Full::new(Bytes::new())).unwrap();
+        crate::http::handle_request(leader_eng, req).await.unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !entered_flag.load(Ordering::Acquire) {
+            let fut = entered.notified();
+            if entered_flag.load(Ordering::Acquire) {
+                break;
+            }
+            fut.await;
+        }
+    })
+    .await
+    .expect("leader should reach GateStore::get_range within 10s");
+
+    // 2. Fire 31 concurrent follower HTTP requests on the exact same URL.
+    let mut follower_tasks = Vec::with_capacity(31);
+    for _ in 0..31 {
+        let eng = Arc::clone(&engine);
+        follower_tasks.push(tokio::spawn(async move {
+            let req = Request::get(req_uri).body(Full::new(Bytes::new())).unwrap();
+            crate::http::handle_request(eng, req).await.unwrap()
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while engine.tile_cache.coalesced.load(Ordering::Relaxed) < 31 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("all 31 followers should enroll in singleflight within 10s");
+
+    // 3. Release the leader and verify all 32 HTTP responses.
+    released.store(true, Ordering::Release);
+    release.notify_waiters();
+
+    let leader_resp = tokio::time::timeout(Duration::from_secs(10), leader_task)
+        .await
+        .expect("leader response should complete within 10s")
+        .unwrap();
+    assert_eq!(leader_resp.status(), hyper::StatusCode::OK);
+    assert_eq!(
+        leader_resp.headers().get("x-cogzilla-cache").unwrap(),
+        "lead"
+    );
+    assert!(
+        leader_resp.headers().get("x-cogzilla-render").is_some(),
+        "cold leader with diagnostics enabled must emit X-Cogzilla-Render"
+    );
+    assert!(
+        leader_resp.headers().get("x-cogzilla-gpu").is_some(),
+        "cold leader with diagnostics enabled must emit X-Cogzilla-GPU"
+    );
+    assert_eq!(
+        leader_resp.headers().get(CACHE_CONTROL).unwrap(),
+        "no-store",
+        "opt-in per-request diagnostics must set Cache-Control: no-store for CDN safety"
+    );
+    let etag = leader_resp
+        .headers()
+        .get(ETAG)
+        .expect("leader tile has ETag")
+        .clone();
+    let leader_body = leader_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(!leader_body.is_empty());
+
+    for ft in follower_tasks {
+        let resp = tokio::time::timeout(Duration::from_secs(10), ft)
+            .await
+            .expect("follower response should complete within 10s")
+            .unwrap();
+        assert_eq!(resp.status(), hyper::StatusCode::OK);
+        assert_eq!(resp.headers().get("x-cogzilla-cache").unwrap(), "follow");
+        assert!(
+            resp.headers().get("x-cogzilla-render").is_none(),
+            "follower must never fabricate X-Cogzilla-Render"
+        );
+        assert!(
+            resp.headers().get("x-cogzilla-gpu").is_none(),
+            "follower must never fabricate X-Cogzilla-GPU"
+        );
+        assert_eq!(resp.headers().get(CACHE_CONTROL).unwrap(), "no-store");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body, leader_body);
+    }
+
+    // 4. Issue 1 real conditional warm HTTP request (If-None-Match -> 304 Not Modified).
+    let cond_req = Request::get(req_uri)
+        .header(IF_NONE_MATCH, etag)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let cond_resp = crate::http::handle_request(Arc::clone(&engine), cond_req)
+        .await
+        .unwrap();
+    assert_eq!(cond_resp.status(), hyper::StatusCode::NOT_MODIFIED);
+    assert_eq!(cond_resp.headers().get("x-cogzilla-cache").unwrap(), "hit");
+    assert_eq!(
+        cond_resp.headers().get(CACHE_CONTROL).unwrap(),
+        "no-store",
+        "conditional 304 with opt-in diagnostics must also force Cache-Control: no-store"
+    );
+    assert!(cond_resp.headers().get("x-cogzilla-render").is_none());
+    assert!(cond_resp.headers().get("x-cogzilla-gpu").is_none());
+
+    // 5. Reconcile all 33 real HTTP requests across /stats JSON and /metrics Prometheus.
+    let stats: serde_json::Value = serde_json::from_str(&render_stats_json(&engine)).unwrap();
+    assert_eq!(stats["http_304_not_modified"], 1);
+    assert_eq!(stats["owner_telemetry"]["tile_cache_claims"]["lead"], 1);
+    assert_eq!(stats["owner_telemetry"]["tile_cache_claims"]["follow"], 31);
+    assert_eq!(stats["owner_telemetry"]["tile_cache_claims"]["hit"], 1);
+    assert_eq!(stats["owner_telemetry"]["tile_publications"]["inserted"], 1);
+
+    let prom_text = render_prometheus_metrics(&engine);
+    let prom = parse_and_validate_prometheus(&prom_text);
+    assert_eq!(
+        prom.raw_series
+            .get("cogzilla_tile_cache_claims_total{claim=\"lead\"}"),
+        Some(&1.0)
+    );
+    assert_eq!(
+        prom.raw_series
+            .get("cogzilla_tile_cache_claims_total{claim=\"follow\"}"),
+        Some(&31.0)
+    );
+    assert_eq!(
+        prom.raw_series
+            .get("cogzilla_tile_cache_claims_total{claim=\"hit\"}"),
+        Some(&1.0)
+    );
+    assert_eq!(
+        prom.raw_series
+            .get("cogzilla_tile_publications_total{result=\"inserted\"}"),
+        Some(&1.0)
+    );
+    assert_eq!(
+        prom.raw_series.get("cogzilla_http_304_not_modified_total"),
+        Some(&1.0)
+    );
+}
+
+#[test]
+fn invalidation_telemetry_projects_store_events_engine_applications_and_lag() {
+    let engine = TileEngine::new(16 * 1024 * 1024);
+
+    // Trigger one scoped invalidation on the store before syncing the engine.
+    engine.store.invalidate_uri("mem://a.tif", None);
+    assert_eq!(engine.invalidation_cursor_lag(), 1);
+
+    let before_sync_stats: serde_json::Value =
+        serde_json::from_str(&render_stats_json(&engine)).unwrap();
+    assert_eq!(
+        before_sync_stats["owner_telemetry"]["invalidations"]["store_scoped"],
+        1
+    );
+    assert_eq!(
+        before_sync_stats["owner_telemetry"]["invalidations"]["cursor_lag"],
+        1
+    );
+
+    // Syncing applies the scoped invalidation and brings lag back to 0.
+    engine.sync_tile_cache_epoch();
+    assert_eq!(engine.invalidation_cursor_lag(), 0);
+
+    // Trigger a full clear and sync again.
+    engine.store.clear_open_uris();
+    assert_eq!(engine.invalidation_cursor_lag(), 1);
+    engine.sync_tile_cache_epoch();
+    assert_eq!(engine.invalidation_cursor_lag(), 0);
+
+    let stats: serde_json::Value = serde_json::from_str(&render_stats_json(&engine)).unwrap();
+    let inv = &stats["owner_telemetry"]["invalidations"];
+    assert_eq!(inv["store_scoped"], 1);
+    assert_eq!(inv["store_full_clear"], 1);
+    assert_eq!(inv["store_log_overflow"], 0);
+    assert_eq!(inv["engine_applied_scoped"], 1);
+    assert_eq!(inv["engine_applied_full"], 1);
+    assert_eq!(inv["cursor_lag"], 0);
+
+    let prom_text = render_prometheus_metrics(&engine);
+    let prom = parse_and_validate_prometheus(&prom_text);
+    assert_eq!(
+        prom.raw_series
+            .get("cogzilla_store_invalidations_total{reason=\"scoped\"}"),
+        Some(&1.0)
+    );
+    assert_eq!(
+        prom.raw_series
+            .get("cogzilla_store_invalidations_total{reason=\"full_clear\"}"),
+        Some(&1.0)
+    );
+    assert_eq!(
+        prom.raw_series
+            .get("cogzilla_engine_invalidation_applications_total{scope=\"scoped\"}"),
+        Some(&1.0)
+    );
+    assert_eq!(
+        prom.raw_series
+            .get("cogzilla_engine_invalidation_applications_total{scope=\"full\"}"),
+        Some(&1.0)
+    );
+    assert_eq!(
+        prom.raw_series
+            .get("cogzilla_engine_invalidation_cursor_lag"),
+        Some(&0.0)
+    );
+
+    // Overflow the bounded invalidation log (cap = 1024) and verify store_log_overflow increments
+    // once per evicted log entry in both JSON and Prometheus.
+    for i in 0..1030 {
+        engine
+            .store
+            .invalidate_uri(&format!("mem://burst-{i}.tif"), None);
+    }
+    engine.sync_tile_cache_epoch();
+    let overflow_stats: serde_json::Value =
+        serde_json::from_str(&render_stats_json(&engine)).unwrap();
+    let overflow_count = overflow_stats["owner_telemetry"]["invalidations"]["store_log_overflow"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        overflow_count > 0,
+        "exceeding bounded invalidation log cap must record store_log_overflow"
+    );
+    let overflow_prom = parse_and_validate_prometheus(&render_prometheus_metrics(&engine));
+    assert_eq!(
+        overflow_prom
+            .raw_series
+            .get("cogzilla_store_invalidations_total{reason=\"overflow\"}"),
+        Some(&(overflow_count as f64))
+    );
+}

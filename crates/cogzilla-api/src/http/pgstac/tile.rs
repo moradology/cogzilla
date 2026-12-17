@@ -14,7 +14,7 @@ use crate::http::pgstac::{
     placed, placed_as, source_identity,
 };
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::cached_mosaic_tile;
+use crate::http::request_helpers::cached_mosaic_tile_with_disposition;
 use crate::http::responses::to_http_response_cached;
 use cogzilla_pgstac::PgStac;
 use cogzilla_tiler::SampleType;
@@ -242,9 +242,14 @@ pub(super) async fn tile(
             };
             render_web_mercator_mosaic_tile(&engine.tiler, &params).await
         };
-        let made = cached_mosaic_tile(engine, cache_key, validate_read_sources, render).await.map_err(|e| engine_error(&e))?;
+        let (made, disp) = cached_mosaic_tile_with_disposition(engine, cache_key, validate_read_sources, render).await.map_err(|e| engine_error(&e))?;
         let [west, south, east, north] = tile_bounds_3857(tile).to_array();
-        Ok(placed(to_http_response_cached(engine, Ok(made), ctx.if_none_match), [west, south, east, north], 3857))
+        let mut resp = placed(to_http_response_cached(engine, Ok(made), ctx.if_none_match), [west, south, east, north], 3857);
+        resp.extensions_mut().insert(crate::http::finalize::RequestDiagnostics {
+            cache: Some(disp),
+            leader_receipt: None,
+        });
+        Ok(resp)
     }.await;
     match res {
         Ok(r) | Err(r) => r,

@@ -706,14 +706,24 @@ impl OriginLimiterPool {
         st.entries.get(origin).map(|e| Arc::clone(&e.limiter))
     }
 
-    /// Aggregate concurrency limit across tracked origins (or the configured per-origin `max_limit`
-    /// when no origins have been accessed yet).
+    /// Aggregate concurrency limit across tracked and still-referenced evicted origins (or the
+    /// configured per-origin `max_limit` when no origins are active).
     pub fn current_limit(&self) -> usize {
         let st = self.state.lock();
-        if st.entries.is_empty() {
+        let retained_sum: usize = st
+            .retained
+            .values()
+            .filter_map(|w| w.upgrade())
+            .map(|l| l.current_limit())
+            .fold(0usize, usize::saturating_add);
+        if st.entries.is_empty() && retained_sum == 0 {
             self.max_limit
         } else {
-            st.entries.values().map(|e| e.limiter.current_limit()).sum()
+            st.entries
+                .values()
+                .map(|e| e.limiter.current_limit())
+                .fold(0usize, usize::saturating_add)
+                .saturating_add(retained_sum)
         }
     }
 

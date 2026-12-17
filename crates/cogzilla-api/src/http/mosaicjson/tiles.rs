@@ -26,7 +26,8 @@ use crate::http::ogc::{
 use crate::http::parsing::parse_tile_path;
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{
-    TileGridPlan, build_tile_geobox, cached_mosaic_tile, ensure_sources_fresh_for_cache,
+    TileGridPlan, build_tile_geobox, cached_mosaic_tile_with_disposition,
+    ensure_sources_fresh_for_cache,
 };
 use crate::http::responses::{attach_tile_geo_headers, to_http_response, to_http_response_cached};
 use crate::http::statistics::FailedAssetSink;
@@ -350,7 +351,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
             scenes.is_empty()
         }
     };
-    let cached = cached_mosaic_tile(engine, cache_key, !empty, || {
+    let cached = cached_mosaic_tile_with_disposition(engine, cache_key, !empty, || {
         Box::pin(async {
             let TileGridPlan {
                 geobox,
@@ -690,7 +691,18 @@ pub(super) async fn render_mosaic_endpoint_tile(
     })
     .await;
 
-    let mut resp = to_http_response_cached(engine, cached, if_none_match);
+    let (cached_tile, disp) = match cached {
+        Ok((tile, disp)) => (Ok(tile), Some(disp)),
+        Err(e) => (Err(e), None),
+    };
+    let mut resp = to_http_response_cached(engine, cached_tile, if_none_match);
+    if let Some(disp) = disp {
+        resp.extensions_mut()
+            .insert(crate::http::finalize::RequestDiagnostics {
+                cache: Some(disp),
+                leader_receipt: None,
+            });
+    }
     attach_tile_geo_headers(&mut resp, tms, z, x, y, sc, pq);
     resp
 }

@@ -472,6 +472,8 @@ pub(crate) struct HttpTelemetry {
     probe: cogzilla_tiler::telemetry::AtomicHistogram<20>,
     compression_denials: [AtomicU64; 2],
     stream_completions: [AtomicU64; 3],
+    invalidation_applications_scoped: AtomicU64,
+    invalidation_applications_full: AtomicU64,
 }
 
 impl HttpTelemetry {
@@ -483,6 +485,8 @@ impl HttpTelemetry {
             probe: cogzilla_tiler::telemetry::AtomicHistogram::new(),
             compression_denials: std::array::from_fn(|_| AtomicU64::new(0)),
             stream_completions: std::array::from_fn(|_| AtomicU64::new(0)),
+            invalidation_applications_scoped: AtomicU64::new(0),
+            invalidation_applications_full: AtomicU64::new(0),
         }
     }
 
@@ -517,6 +521,17 @@ impl HttpTelemetry {
         self.stream_completions[outcome.index()].fetch_add(1, Ordering::Relaxed);
     }
 
+    #[inline]
+    pub(crate) fn record_invalidation_applied(&self, full_flush: bool) {
+        if full_flush {
+            self.invalidation_applications_full
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.invalidation_applications_scoped
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> HttpTelemetrySnapshot {
         HttpTelemetrySnapshot {
             handler: std::array::from_fn(|c| {
@@ -529,6 +544,12 @@ impl HttpTelemetry {
             stream_completions: std::array::from_fn(|i| {
                 self.stream_completions[i].load(Ordering::Relaxed)
             }),
+            invalidation_applications_scoped: self
+                .invalidation_applications_scoped
+                .load(Ordering::Relaxed),
+            invalidation_applications_full: self
+                .invalidation_applications_full
+                .load(Ordering::Relaxed),
         }
     }
 }
@@ -539,6 +560,8 @@ pub(crate) struct HttpTelemetrySnapshot {
     pub(crate) probe: cogzilla_tiler::telemetry::HistogramSnapshot<20>,
     pub(crate) compression_denials: [u64; 2],
     pub(crate) stream_completions: [u64; 3],
+    pub(crate) invalidation_applications_scoped: u64,
+    pub(crate) invalidation_applications_full: u64,
 }
 
 /// Server engine wrapping [`TilerContext<CogStore>`] + HTTP `TileCache`.
@@ -1298,6 +1321,14 @@ impl TileEngine {
         self
     }
 
+    /// Current lag between `store.invalidation_epoch` and this engine's applied `tile_cache_epoch`.
+    #[inline]
+    pub fn invalidation_cursor_lag(&self) -> u64 {
+        let cur = self.store.invalidation_epoch.load(Ordering::Acquire);
+        let seen = self.tile_cache_epoch.load(Ordering::Acquire);
+        cur.saturating_sub(seen)
+    }
+
     /// Flush stale downstream cache entries if any underlying source was invalidated or replaced.
     /// Single-URI invalidations evict only that URI's tiles, rescale sketches, COG handles, and
     /// GPU slabs (#1224); store-wide clears fall back to a full flush.
@@ -1321,6 +1352,7 @@ impl TileEngine {
                 self.tiler.clear_cog_cache();
                 self.clear_gpu_caches();
                 self.tile_cache_epoch.store(new_epoch, Ordering::Release);
+                self.http_telemetry.record_invalidation_applied(true);
             }
             cogzilla_tiler::InvalidationDelta::Scoped { new_epoch, sources } => {
                 let uri_refs: Vec<&str> = sources.iter().map(|s| s.uri.as_str()).collect();
@@ -1336,6 +1368,7 @@ impl TileEngine {
                     self.tiler.evict_cog_uri(&src.uri, src.dataset_id);
                 }
                 self.tile_cache_epoch.store(new_epoch, Ordering::Release);
+                self.http_telemetry.record_invalidation_applied(false);
             }
         }
     }
