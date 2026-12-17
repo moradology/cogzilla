@@ -937,3 +937,49 @@ fn multi_expr_rescaled_tiff_stages_all_planes_3147() {
         ));
     }
 }
+
+#[test]
+fn bitonal_jxl_classification_parity_contract() {
+    if !crate::JXL_ENCODE_ENABLED {
+        return;
+    }
+    let jxl = OutputFormat::jxl(None, true);
+    let expr_style = RenderStyle::ExprVm {
+        prog: crate::ExprProgram::compile("where(b1 > 100, 255, 0)").unwrap(),
+        rescale: (0.0, 255.0),
+        colormap: cogzilla_kernel::ColormapName::Grayscale,
+    };
+    // COG/STAC bitonal resolves to ExprVm -> DerivedF32 scientific JXL.
+    assert_eq!(
+        wants_scientific_jxl(
+            jxl,
+            "image/jxl",
+            &default_inputs(),
+            None,
+            &expr_style,
+            SampleType::Uint8
+        )
+        .unwrap(),
+        Some(ScientificJxlKind::Float32)
+    );
+    #[cfg(feature = "zarr")]
+    {
+        // Zarr Bitonal is explicitly classified as VisualOnly.
+        let opts = crate::zarr::ZarrRenderOpts::default();
+        let spec = crate::zarr::ZarrRenderSpec {
+            alg: Some(crate::zarr::ZarrAlg::Bitonal { threshold: 100.0 }),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::zarr::render::zarr_scientific_jxl_kind(
+                SampleType::Uint8,
+                &opts,
+                &spec,
+                jxl,
+                false,
+            )
+            .unwrap(),
+            None
+        );
+    }
+}

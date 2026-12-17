@@ -262,3 +262,79 @@ fn png_of_16_bits_rejects_more_than_four_total_channels() {
     assert_eq!(valid_rgb_alpha[24], 16);
     assert_eq!(valid_rgb_alpha[25], 6);
 }
+
+#[test]
+fn rgb_validity_four_rules_and_scalar_rescale_parity() {
+    // Scalar CPU byte rescalers (`rescale_byte` and `RescaleSpec::apply_u8`) share identical f64
+    // arithmetic on boundary values including `-0.2f32` over `[-1, 1]`.
+    for (v, lo, hi) in [
+        (-0.2_f32, -1.0_f32, 1.0_f32),
+        (0.0, -1.0, 1.0),
+        (0.5, 0.0, 1.0),
+        (50.0, 0.0, 100.0),
+        (10.0, 20.0, 0.0),
+    ] {
+        let spec = cogzilla_raster::RescaleSpec::new(lo, hi);
+        assert_eq!(
+            crate::style::paint::rescale_byte(v, lo, hi),
+            spec.apply_u8(v),
+            "rescale mismatch for v={v} over [{lo}, {hi}]"
+        );
+    }
+
+    // Pixel 0: [NaN, 1.0, +inf] over [-1.0, 1.0]; Pixel 1: [+inf, -inf, +inf].
+    let r = [f32::NAN, f32::INFINITY];
+    let g = [1.0_f32, f32::NEG_INFINITY];
+    let b = [f32::INFINITY, f32::INFINITY];
+    let lo = [-1.0_f32; 3];
+    let hi = [1.0_f32; 3];
+
+    let mut all_finite = vec![0u8; 8];
+    paint_rgb_planes_rgba(
+        &mut all_finite,
+        [&r, &g, &b],
+        lo,
+        hi,
+        None,
+        RgbValidity::AllFinite,
+    );
+    assert_eq!(&all_finite[..4], &[0, 0, 0, 0]);
+    assert_eq!(&all_finite[4..8], &[0, 0, 0, 0]);
+
+    let mut any_non_nan = vec![0u8; 8];
+    paint_rgb_planes_rgba(
+        &mut any_non_nan,
+        [&r, &g, &b],
+        lo,
+        hi,
+        None,
+        RgbValidity::AnyNonNan,
+    );
+    assert_eq!(&any_non_nan[..4], &[127, 255, 255, 255]);
+    assert_eq!(&any_non_nan[4..8], &[255, 0, 255, 255]);
+
+    #[cfg(feature = "mosaic")]
+    {
+        let mut mask_driven = vec![0u8; 8];
+        paint_rgb_planes_rgba(
+            &mut mask_driven,
+            [&r, &g, &b],
+            lo,
+            hi,
+            Some(&[128, 128]),
+            RgbValidity::MaskDriven,
+        );
+        assert_eq!(&mask_driven[..4], &[0, 255, 0, 128]);
+        assert_eq!(&mask_driven[4..8], &[0, 0, 0, 128]);
+    }
+
+    // 4th distinct rule: `Paint::Rgb` (pgSTAC) accepts any finite channel and writes non-finite
+    // channels as byte 0, leaving all-nonfinite pixels transparent.
+    let sel = cogzilla_kernel::pixel_selection::Selected {
+        bands: 3,
+        values: vec![r[0], r[1], g[0], g[1], b[0], b[1]],
+    };
+    let pg = crate::style::paint::Paint::Rgb { min: lo, max: hi }.rgba(&sel, 2);
+    assert_eq!(&pg[..4], &[0, 255, 0, 255]);
+    assert_eq!(&pg[4..8], &[0, 0, 0, 0]);
+}

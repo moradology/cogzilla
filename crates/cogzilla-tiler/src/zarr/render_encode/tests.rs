@@ -1221,3 +1221,40 @@ fn zarr_terrain_nodata_height_not_mutated_by_color_formula() {
         "zarr missing terrain pixel must keep exact nodata_height fill unaffected by color_formula"
     );
 }
+
+#[test]
+fn zarr_hillshade_cpu_npy_header_is_uint8_baseline() {
+    let spec = ZarrRenderSpec {
+        alg: Some(ZarrAlg::DemStencil {
+            alg: cogzilla_kernel::DemAlgorithm::Hillshade {
+                azimuth_deg: 315.0,
+                altitude_deg: 45.0,
+                z_factor: 1.0,
+            },
+            default_rescale: (0.0, 255.0),
+            default_cmap: None,
+        }),
+        ..Default::default()
+    };
+    let opts = ZarrRenderOpts::default();
+    let plane = [100.0_f32; 9];
+    let npy = encode_zarr_plane_with_halo_typed(
+        &plane,
+        1,
+        1,
+        1,
+        [0.0, 0.0, 1.0, 1.0],
+        3857,
+        &opts,
+        &spec,
+        OutputFormat::Npy,
+        SampleType::Float32,
+        false,
+    )
+    .expect("zarr hillshade npy");
+    let (hdr, _) = parse_npy(&npy);
+    assert!(
+        hdr.contains("'|u1'"),
+        "CPU Zarr hillshade NPY must emit uint8 ('|u1'), got header: {hdr}"
+    );
+}
