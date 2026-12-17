@@ -459,6 +459,14 @@ pub(crate) async fn render_pansharpen_strips_with_receipt<S: CogBlockStore>(
                 None,
             ))
             .await?;
+            let expected_bytes = slot_w * slot_h * 4;
+            if raw.len() != expected_bytes {
+                return Err(TilerError::Internal(format!(
+                    "pansharpen child strip returned {} bytes, expected {} ({slot_w}x{slot_h} f32)",
+                    raw.len(),
+                    expected_bytes,
+                )));
+            }
             band_strips.push(le_bytes_to_f32_vec(&raw, slot_w * slot_h));
         }
 

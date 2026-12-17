@@ -651,8 +651,16 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
         ));
     }
     let bbox = *bbox;
-    let w = width.clamp(1, 4096) as usize;
-    let h = height.clamp(1, 4096) as usize;
+    // Public bbox renders cap dimensions at 4096; internal preleased child renders
+    // (`reserve_working_mem == false`) may carry a bounded halo collar (e.g. HPM pansharpen
+    // up to `4096 + 2 * 16 = 4128`) so child stride matches the caller's padded grid (#3396).
+    let max_dim = if reserve_working_mem {
+        4096
+    } else {
+        4096 + 2 * 32
+    };
+    let w = width.clamp(1, max_dim) as usize;
+    let h = height.clamp(1, max_dim) as usize;
     let primary = &cogs[0];
     let rpc_ctx = if !native_preview {
         let resolved = crate::ortho::resolve_cog_rpc(primary, ortho)?;
