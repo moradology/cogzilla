@@ -817,26 +817,22 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         path: RenderPath::FusedCpu,
                     })
                 }
-                TilerOutputFormat::Raster(OutputFormat::Npy) => Ok(EncodedOutput {
-                    bytes: crate::encode::encode_raw_f32_or_npy(
-                        &vals,
-                        nb,
-                        w as u32,
-                        h as u32,
-                        true,
-                        plan.return_mask,
-                    ),
-                    content_type: raster_content_type(OutputFormat::Npy),
-                    path: RenderPath::FusedCpu,
-                }),
-                _ => {
-                    let mut raw = Vec::with_capacity(vals.len() * 4);
-                    for &v in &vals {
-                        raw.extend_from_slice(&v.to_le_bytes());
-                    }
+                format => {
+                    let is_npy = matches!(format, TilerOutputFormat::Raster(OutputFormat::Npy));
                     Ok(EncodedOutput {
-                        bytes: bytes::Bytes::from(raw),
-                        content_type: raster_content_type(OutputFormat::RawF32),
+                        bytes: crate::encode::encode_raw_f32_or_npy(
+                            &vals,
+                            nb,
+                            w as u32,
+                            h as u32,
+                            is_npy,
+                            plan.return_mask,
+                        ),
+                        content_type: raster_content_type(if is_npy {
+                            OutputFormat::Npy
+                        } else {
+                            OutputFormat::RawF32
+                        }),
                         path: RenderPath::FusedCpu,
                     })
                 }

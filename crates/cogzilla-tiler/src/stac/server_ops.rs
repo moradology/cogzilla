@@ -433,6 +433,13 @@ impl BoundsUnionAccumulator {
     pub(crate) fn finish(self) -> Option<[f64; 4]> {
         self.acc.iter().all(|v| v.is_finite()).then_some(self.acc)
     }
+
+    /// Union of every bounds in `all`; `None` when empty or not finite.
+    pub(crate) fn union_of(all: impl IntoIterator<Item = [f64; 4]>) -> Option<[f64; 4]> {
+        let mut bounds = Self::new();
+        all.into_iter().for_each(|b| bounds.include(b));
+        bounds.finish()
+    }
 }
 
 /// Build a [`crate::bbox::BboxRenderRequest`] for `OutputFormat::RawF32` statistics extraction.
@@ -852,12 +859,11 @@ pub fn union_native_assets_bounds<S: CogBlockStore>(
     assets: &[NativeStacAsset<S>],
     ortho: &OrthoOptions,
 ) -> Result<[f64; 4], TilerError> {
-    let mut bounds = BoundsUnionAccumulator::new();
-    for asset in assets {
-        bounds.include(asset.wgs84_bounds_with_ortho(ctx, ortho)?);
-    }
-    bounds
-        .finish()
+    let all = assets
+        .iter()
+        .map(|asset| asset.wgs84_bounds_with_ortho(ctx, ortho))
+        .collect::<Result<Vec<_>, _>>()?;
+    BoundsUnionAccumulator::union_of(all)
         .ok_or_else(|| TilerError::BadRequest("STAC item has no valid bounds".into()))
 }
 

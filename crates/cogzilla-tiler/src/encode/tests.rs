@@ -66,35 +66,6 @@ fn a_mosaic_fills_clear_pixels_only_when_nodata_height_is_asked() {
     );
 }
 
-#[cfg(all(feature = "mosaic", feature = "zonal"))]
-#[test]
-fn pgstac_ops_encoding_reexports_produce_exact_same_bytes() {
-    let rgba = vec![
-        10u8, 20, 30, 255, 40, 50, 60, 0, 70, 80, 90, 255, 100, 110, 120, 255,
-    ];
-    let opts = EncodePictureOptions {
-        two_band: false,
-        formula: None,
-        asked: Some((OutputFormat::Png, "image/png")),
-        jpeg_quality: 85,
-        return_mask: true,
-        grey: false,
-    };
-    assert_eq!(
-        crate::pgstac_ops::encoding::encode_picture(rgba.clone(), 2, 2, opts).unwrap(),
-        encode_picture(rgba.clone(), 2, 2, opts).unwrap()
-    );
-    assert_eq!(
-        crate::pgstac_ops::encoding::rgba_to_npy_u8(&rgba, 2, 2, false, true),
-        rgba_to_npy_u8(&rgba, 2, 2, false, true)
-    );
-    let vals = [100.0f32, 200.0, 300.0, 400.0];
-    let npy_a =
-        crate::pgstac_ops::encoding::npy_array(&vals, 1, 2, 2, SampleType::Float32, true, None);
-    let npy_b = npy_array(&vals, 1, 2, 2, SampleType::Float32, true, None);
-    assert_eq!(npy_a, npy_b);
-}
-
 #[test]
 fn encode_f32_plane_rgba_and_png_match_render_f32_array() {
     let data = [

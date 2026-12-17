@@ -3,7 +3,7 @@ use crate::style::resolve::StyleInputs;
 
 use cogzilla_io::MemoryByteStore;
 
-use crate::pgstac_ops::encoding::GEOTIFF_CONTENT_TYPE;
+use crate::encode::GEOTIFF_CONTENT_TYPE;
 use crate::test_support::make_typed_cog_fn as make_cog;
 
 fn base_params<'a>(
