@@ -630,3 +630,92 @@ async fn h2_pending_producer_keeps_sibling_stream_healthy() {
     assert_eq!([&first[..], &rest[..]].concat(), b"ok");
     watchdog.abort();
 }
+
+#[tokio::test]
+async fn graceful_shutdown_drains_in_flight_request_and_closes_listener() {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Empty, Full};
+    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::server::conn::auto::Builder;
+    use hyper_util::server::graceful::GracefulShutdown;
+    use tokio::sync::Notify;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let in_handler = Arc::new(Notify::new());
+    let release_handler = Arc::new(Notify::new());
+    let shutdown_trigger = Arc::new(Notify::new());
+
+    let in_h = Arc::clone(&in_handler);
+    let rel_h = Arc::clone(&release_handler);
+    let trig = Arc::clone(&shutdown_trigger);
+    let server_task = tokio::spawn(async move {
+        let graceful = GracefulShutdown::new();
+        let mut conns = tokio::task::JoinSet::new();
+        tokio::select! {
+            res = listener.accept() => {
+                let (stream, _) = res.unwrap();
+                let watcher = graceful.watcher();
+                let in_h = Arc::clone(&in_h);
+                let rel_h = Arc::clone(&rel_h);
+                conns.spawn(async move {
+                    let svc = service_fn(move |_req: hyper::Request<hyper::body::Incoming>| {
+                        let in_h = Arc::clone(&in_h);
+                        let rel_h = Arc::clone(&rel_h);
+                        async move {
+                            in_h.notify_one();
+                            rel_h.notified().await;
+                            Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(
+                                Bytes::from_static(b"drained"),
+                            )))
+                        }
+                    });
+                    let conn = Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .into_owned();
+                    let _ = watcher.watch(conn).await;
+                });
+            }
+            _ = trig.notified() => {}
+        }
+        trig.notified().await;
+        // Mirror serve_http_inner: drop listener before draining in-flight connections.
+        drop(listener);
+        graceful.shutdown().await;
+        while conns.join_next().await.is_some() {}
+    });
+
+    // Establish an in-flight HTTP/1.1 request and pause inside the handler.
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    let conn_task = tokio::spawn(conn);
+    let req_fut = tokio::spawn(async move {
+        let resp = sender
+            .send_request(
+                hyper::Request::get("http://localhost/inflight")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        resp.collect().await.unwrap().to_bytes()
+    });
+    in_handler.notified().await;
+
+    // Trigger graceful shutdown while the request is in flight.
+    shutdown_trigger.notify_one();
+    tokio::task::yield_now().await;
+
+    // Release the in-flight handler; it must finish cleanly and drain the server.
+    release_handler.notify_one();
+    let body = req_fut.await.unwrap();
+    assert_eq!(&body[..], b"drained");
+    drop(conn_task);
+    tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("server must drain within timeout")
+        .unwrap();
+}

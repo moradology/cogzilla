@@ -641,7 +641,7 @@ pub(crate) async fn finish_revalidation_response(
 }
 
 async fn run_attempts<'a, F, T, Fut>(
-    mut build_req: F,
+    build_req: F,
     max_retries: u32,
     limiter: &'a AimdLimiter,
     metrics: &'a IoMetrics,
@@ -651,8 +651,31 @@ where
     F: FnMut() -> Result<(reqwest::RequestBuilder, String), IoError>,
     Fut: Future<Output = Result<T, AttemptError>>,
 {
+    let overall_deadline = tokio::time::Instant::now() + limiter.fetch_deadline();
+    run_attempts_until(
+        build_req,
+        max_retries,
+        limiter,
+        metrics,
+        overall_deadline,
+        finish,
+    )
+    .await
+}
+
+async fn run_attempts_until<'a, F, T, Fut>(
+    mut build_req: F,
+    max_retries: u32,
+    limiter: &'a AimdLimiter,
+    metrics: &'a IoMetrics,
+    overall_deadline: tokio::time::Instant,
+    finish: impl Fn(reqwest::Response, Option<AimdPermit<'a>>, AttemptContext<'a>) -> Fut,
+) -> Result<T, IoError>
+where
+    F: FnMut() -> Result<(reqwest::RequestBuilder, String), IoError>,
+    Fut: Future<Output = Result<T, AttemptError>>,
+{
     let fetch_deadline = limiter.fetch_deadline();
-    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
     let mut attempt = 0;
     loop {
         // Acquire before signing so queued requests use fresh timestamps.
@@ -707,6 +730,31 @@ pub(crate) async fn execute_get_with_shape_and_retry<F>(
 where
     F: FnMut() -> Result<(reqwest::RequestBuilder, String), IoError>,
 {
+    let overall_deadline = tokio::time::Instant::now() + limiter.fetch_deadline();
+    execute_get_with_shape_and_retry_until(
+        build_req,
+        spec,
+        shape_override,
+        flight,
+        limiter,
+        metrics,
+        overall_deadline,
+    )
+    .await
+}
+
+pub(crate) async fn execute_get_with_shape_and_retry_until<F>(
+    build_req: F,
+    spec: FetchSpec<'_>,
+    shape_override: Option<ReadShape>,
+    flight: Option<&dyn PartialBody>,
+    limiter: &AimdLimiter,
+    metrics: &IoMetrics,
+    overall_deadline: tokio::time::Instant,
+) -> Result<RangeResponse, IoError>
+where
+    F: FnMut() -> Result<(reqwest::RequestBuilder, String), IoError>,
+{
     let _upstream_wait = crate::upstream_wait::track_upstream_wait();
     let eff_cap = spec.max_bytes.or_else(|| {
         spec.range
@@ -725,11 +773,12 @@ where
         ReadShape::Suffix | ReadShape::UnsupportedRange => spec.max_bytes.map(|m| m as u64),
     };
 
-    run_attempts(
+    run_attempts_until(
         build_req,
         spec.max_retries,
         limiter,
         metrics,
+        overall_deadline,
         |resp, permit, ctx| {
             finish_classified_get_response(
                 resp,
@@ -759,6 +808,31 @@ where
     Ok(execute_get_with_retry(build_req, spec, limiter, metrics)
         .await?
         .bytes)
+}
+
+/// Like [`execute_get_bytes_with_retry`], sharing a caller-owned `overall_deadline` started
+/// before credential resolution.
+pub(crate) async fn execute_get_bytes_with_retry_until<F>(
+    build_req: F,
+    spec: FetchSpec<'_>,
+    limiter: &AimdLimiter,
+    metrics: &IoMetrics,
+    overall_deadline: tokio::time::Instant,
+) -> Result<Bytes, IoError>
+where
+    F: FnMut() -> Result<(reqwest::RequestBuilder, String), IoError>,
+{
+    Ok(execute_get_with_shape_and_retry_until(
+        build_req,
+        spec,
+        None,
+        None,
+        limiter,
+        metrics,
+        overall_deadline,
+    )
+    .await?
+    .bytes)
 }
 
 /// Execute a conditional whole-object HTTP GET (`If-None-Match` / `If-Modified-Since`) through
@@ -835,15 +909,39 @@ pub(crate) async fn execute_revalidate_with_retry<F>(
 where
     F: FnMut() -> Result<(reqwest::RequestBuilder, String), IoError>,
 {
+    let overall_deadline = tokio::time::Instant::now() + limiter.fetch_deadline();
+    execute_revalidate_with_retry_until(
+        build_req,
+        validator,
+        max_retries,
+        limiter,
+        metrics,
+        overall_deadline,
+    )
+    .await
+}
+
+pub(crate) async fn execute_revalidate_with_retry_until<F>(
+    build_req: F,
+    validator: &RemoteValidator,
+    max_retries: u32,
+    limiter: &AimdLimiter,
+    metrics: &IoMetrics,
+    overall_deadline: tokio::time::Instant,
+) -> Result<bool, IoError>
+where
+    F: FnMut() -> Result<(reqwest::RequestBuilder, String), IoError>,
+{
     if validator.etag.is_none() && validator.last_modified.is_none() {
         return Ok(false);
     }
     let _upstream_wait = crate::upstream_wait::track_upstream_wait();
-    run_attempts(
+    run_attempts_until(
         build_req,
         max_retries,
         limiter,
         metrics,
+        overall_deadline,
         |resp, permit, ctx| finish_revalidation_response(resp, permit, validator, ctx),
     )
     .await

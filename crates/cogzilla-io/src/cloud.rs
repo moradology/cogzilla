@@ -1345,13 +1345,21 @@ async fn list_gcs_page(
         encode_query_value(prefix)
     );
     let url = format!("{}{canonical_uri}?{query}", cfg.endpoint);
+    let redacted = crate::error::redact_http_url(&url);
+    let fetch_deadline = limiter.fetch_deadline();
+    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
     let ResolvedGcsAuth {
         bearer,
         hmac_pair,
         fallback_error,
-    } = resolve_gcs_auth(client, cfg, token_cache).await;
-    let redacted = crate::error::redact_http_url(&url);
-    let body = crate::retry::execute_get_bytes_with_retry(
+    } = resolve_with_deadline(
+        overall_deadline,
+        fetch_deadline,
+        &redacted,
+        resolve_gcs_auth(client, cfg, token_cache),
+    )
+    .await?;
+    let body = crate::retry::execute_get_bytes_with_retry_until(
         || {
             let req = apply_gcs_auth_headers(
                 client.get(&url),
@@ -1372,6 +1380,7 @@ async fn list_gcs_page(
         },
         limiter,
         metrics,
+        overall_deadline,
     )
     .await
     .map_err(|err| attach_credential_diagnostic(err, fallback_error))?;
@@ -1454,9 +1463,16 @@ async fn list_azure_page(
         url.push('&');
         url.push_str(sas);
     }
-    let (managed_bearer, fallback_error) =
-        resolve_azure_managed_bearer(client, cfg, token_cache).await;
-    let body = crate::retry::execute_get_bytes_with_retry(
+    let fetch_deadline = limiter.fetch_deadline();
+    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
+    let (managed_bearer, fallback_error) = resolve_with_deadline(
+        overall_deadline,
+        fetch_deadline,
+        &clean_url,
+        resolve_azure_managed_bearer(client, cfg, token_cache),
+    )
+    .await?;
+    let body = crate::retry::execute_get_bytes_with_retry_until(
         || {
             let mut req = client.get(&url).header("x-ms-version", AZURE_API_VERSION);
             if !cfg.no_sign && cfg.sas_token.is_none() {
@@ -1492,6 +1508,7 @@ async fn list_azure_page(
         },
         limiter,
         metrics,
+        overall_deadline,
     )
     .await
     .map_err(|err| attach_credential_diagnostic(err, fallback_error))?;
@@ -1523,6 +1540,23 @@ pub(crate) async fn fetch_gcs_range_with_meta(
     fetch_gcs_inner_with_header(ctx, bucket, key, Some((start, end)), None, None, validator).await
 }
 
+async fn resolve_with_deadline<T>(
+    overall_deadline: tokio::time::Instant,
+    fetch_deadline: Duration,
+    redacted_url: &str,
+    fut: impl std::future::Future<Output = T>,
+) -> Result<T, IoError> {
+    let _upstream_wait = crate::upstream_wait::track_upstream_wait();
+    tokio::time::timeout_at(overall_deadline, fut)
+        .await
+        .map_err(|_| {
+            IoError::UpstreamTimeout(format!(
+                "credential refresh for {redacted_url} exceeded total deadline of {:.2}s",
+                fetch_deadline.as_secs_f64()
+            ))
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_cloud_get<F>(
     client: &reqwest::Client,
@@ -1535,6 +1569,7 @@ async fn execute_cloud_get<F>(
     max_retries: u32,
     limiter: &AimdLimiter,
     metrics: &IoMetrics,
+    overall_deadline: tokio::time::Instant,
     fallback_error: Option<CredentialError>,
     sign: F,
 ) -> Result<crate::error::RangeResponse, IoError>
@@ -1551,7 +1586,7 @@ where
     let strong_etag = validator.and_then(crate::error::RemoteValidator::strong_etag);
     let shape_override =
         range_hdr_override.map(|r| crate::range_classify::parse_range_header_shape(Some(r)));
-    crate::retry::execute_get_with_shape_and_retry(
+    crate::retry::execute_get_with_shape_and_retry_until(
         || {
             let mut req = client.get(url);
             if let Some(rh) = &range_hdr {
@@ -1573,6 +1608,7 @@ where
         None,
         limiter,
         metrics,
+        overall_deadline,
     )
     .await
     .map_err(|err| attach_credential_diagnostic(err, fallback_error))
@@ -1587,6 +1623,7 @@ async fn execute_cloud_revalidate<F>(
     max_retries: u32,
     limiter: &AimdLimiter,
     metrics: &IoMetrics,
+    overall_deadline: tokio::time::Instant,
     fallback_error: Option<CredentialError>,
     sign: F,
 ) -> Result<bool, IoError>
@@ -1603,7 +1640,7 @@ where
     } else {
         ("", "")
     };
-    crate::retry::execute_revalidate_with_retry(
+    crate::retry::execute_revalidate_with_retry_until(
         || {
             let mut req = client.get(url).header("Range", "bytes=0-0");
             if !if_none_match.is_empty() {
@@ -1618,6 +1655,7 @@ where
         max_retries,
         limiter,
         metrics,
+        overall_deadline,
     )
     .await
     .map_err(|err| attach_credential_diagnostic(err, fallback_error))
@@ -1636,8 +1674,16 @@ pub(crate) async fn revalidate_gcs_object(
     }
     let canonical_uri = format!("/{}/{}", bucket, encode_path(key));
     let url = format!("{}{}", ctx.cfg.endpoint, canonical_uri);
-    let auth = resolve_gcs_auth(ctx.client, ctx.cfg, ctx.token_cache).await;
     let redacted_url = crate::error::redact_http_url(&url);
+    let fetch_deadline = ctx.limiter.fetch_deadline();
+    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
+    let auth = resolve_with_deadline(
+        overall_deadline,
+        fetch_deadline,
+        &redacted_url,
+        resolve_gcs_auth(ctx.client, ctx.cfg, ctx.token_cache),
+    )
+    .await?;
     execute_cloud_revalidate(
         ctx.client,
         &url,
@@ -1646,6 +1692,7 @@ pub(crate) async fn revalidate_gcs_object(
         ctx.cfg.max_retries,
         ctx.limiter,
         ctx.metrics,
+        overall_deadline,
         auth.fallback_error,
         |req, _, _| {
             Ok(apply_gcs_auth_headers(
@@ -1722,8 +1769,16 @@ async fn fetch_gcs_inner_with_header(
 ) -> Result<crate::error::RangeResponse, IoError> {
     let canonical_uri = format!("/{}/{}", bucket, encode_path(key));
     let url = format!("{}{}", ctx.cfg.endpoint, canonical_uri);
-    let auth = resolve_gcs_auth(ctx.client, ctx.cfg, ctx.token_cache).await;
     let redacted_url = crate::error::redact_http_url(&url);
+    let fetch_deadline = ctx.limiter.fetch_deadline();
+    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
+    let auth = resolve_with_deadline(
+        overall_deadline,
+        fetch_deadline,
+        &redacted_url,
+        resolve_gcs_auth(ctx.client, ctx.cfg, ctx.token_cache),
+    )
+    .await?;
     execute_cloud_get(
         ctx.client,
         &url,
@@ -1735,6 +1790,7 @@ async fn fetch_gcs_inner_with_header(
         ctx.cfg.max_retries,
         ctx.limiter,
         ctx.metrics,
+        overall_deadline,
         auth.fallback_error,
         |req, range_hdr, _| {
             Ok(apply_gcs_auth_headers(
@@ -1966,8 +2022,15 @@ pub(crate) async fn revalidate_azure_object(
         return Ok(false);
     }
     let (clean_url, url) = build_azure_blob_urls(ctx.cfg, target)?;
-    let (managed_bearer, fallback_error) =
-        resolve_azure_managed_bearer(ctx.client, ctx.cfg, ctx.token_cache).await;
+    let fetch_deadline = ctx.limiter.fetch_deadline();
+    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
+    let (managed_bearer, fallback_error) = resolve_with_deadline(
+        overall_deadline,
+        fetch_deadline,
+        &clean_url,
+        resolve_azure_managed_bearer(ctx.client, ctx.cfg, ctx.token_cache),
+    )
+    .await?;
     execute_cloud_revalidate(
         ctx.client,
         &url,
@@ -1976,6 +2039,7 @@ pub(crate) async fn revalidate_azure_object(
         ctx.cfg.max_retries,
         ctx.limiter,
         ctx.metrics,
+        overall_deadline,
         fallback_error,
         |req, if_none_match, if_modified_since| {
             apply_azure_blob_auth_headers(
@@ -2177,8 +2241,15 @@ async fn fetch_azure_inner_with_header(
     validator: Option<&crate::error::RemoteValidator>,
 ) -> Result<crate::error::RangeResponse, IoError> {
     let (clean_url, url) = build_azure_blob_urls(ctx.cfg, target)?;
-    let (managed_bearer, fallback_error) =
-        resolve_azure_managed_bearer(ctx.client, ctx.cfg, ctx.token_cache).await;
+    let fetch_deadline = ctx.limiter.fetch_deadline();
+    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
+    let (managed_bearer, fallback_error) = resolve_with_deadline(
+        overall_deadline,
+        fetch_deadline,
+        &clean_url,
+        resolve_azure_managed_bearer(ctx.client, ctx.cfg, ctx.token_cache),
+    )
+    .await?;
     execute_cloud_get(
         ctx.client,
         &url,
@@ -2190,6 +2261,7 @@ async fn fetch_azure_inner_with_header(
         ctx.cfg.max_retries,
         ctx.limiter,
         ctx.metrics,
+        overall_deadline,
         fallback_error,
         |req, range_hdr, strong_etag| {
             apply_azure_blob_auth_headers(

@@ -337,7 +337,7 @@ where
         None
     } else {
         engine.sync_aimd_gpu_profile();
-        match engine.aimd.try_acquire_class(workload_class) {
+        match engine.aimd.try_acquire_class_unsettled(workload_class) {
             Some(permit) => Some(permit),
             None => {
                 let body = if is_head {
@@ -444,7 +444,9 @@ where
             }
             None => Box::pin(handle_request_inner(&engine, req, is_head)).await?,
         };
-        if r.headers_mut().remove("x-cogzilla-retry").is_some()
+        if r.extensions_mut()
+            .remove::<super::responses::RetryOnSourceChanged>()
+            .is_some()
             && let Some(saved_headers) = retry_headers
         {
             engine.sync_tile_cache_epoch();
@@ -469,7 +471,8 @@ where
                 }
                 None => Box::pin(handle_request_inner(&engine, retry_req, is_head)).await?,
             };
-            r.headers_mut().remove("x-cogzilla-retry");
+            r.extensions_mut()
+                .remove::<super::responses::RetryOnSourceChanged>();
         }
         r
     };
@@ -650,15 +653,17 @@ where
         resp = not_acceptable_encoding_resp(resp.headers());
     }
 
+    let stream_ignores_rtt = matches!(resp.body(), RespBody::Stream(sb) if sb.ignore_rtt);
     if let Some(permit) = aimd_permit.as_mut()
-        && (resp.status().is_client_error()
+        && !stream_ignores_rtt
+        && !(resp.status().is_client_error()
             || resp.status().is_server_error()
             || matches!(
                 resp.status(),
                 StatusCode::NOT_MODIFIED | StatusCode::NO_CONTENT
             ))
     {
-        permit.ignore_rtt();
+        permit.record_rtt();
     }
     if !is_head
         && let RespBody::Stream(sb) = resp.body_mut()

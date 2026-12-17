@@ -497,6 +497,12 @@ pub(super) fn log_working_mem_rejection(work_err: &cogzilla_tiler::WorkError) {
     }
 }
 
+/// Private typed response extension signaling that a `SourceChanged` error on an idempotent
+/// `GET`/`HEAD` request may be replayed once by the HTTP router after bumping the tile-cache
+/// epoch. Never serialized as an HTTP header.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RetryOnSourceChanged;
+
 pub(super) fn error_to_full_http_response(err: &TilerError) -> Response<Full<Bytes>> {
     match err {
         TilerError::Shared(inner) => error_to_full_http_response(inner),
@@ -571,8 +577,7 @@ pub(super) fn error_to_full_http_response(err: &TilerError) -> Response<Full<Byt
                 ),
                 e @ cogzilla_tiler::IoError::SourceChanged { .. } => {
                     let mut r = json_error_full_resp(status, &e.to_string());
-                    r.headers_mut()
-                        .insert("x-cogzilla-retry", HeaderValue::from_static("1"));
+                    r.extensions_mut().insert(RetryOnSourceChanged);
                     r
                 }
                 e @ cogzilla_tiler::IoError::Http(req_err) => {

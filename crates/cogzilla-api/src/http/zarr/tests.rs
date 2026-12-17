@@ -1098,8 +1098,8 @@ fn issue_937_zarr_err_to_tiler_err_and_classify_zarr_error_agree() {
         );
     }
 
-    // SourceChanged intentionally differs between direct Zarr (500 + Vary: Accept, no retry header)
-    // and store-adapted TilerError::Io(SourceChanged) (502 + x-cogzilla-retry: 1).
+    // SourceChanged intentionally differs between direct Zarr (500 + Vary: Accept, no retry signal)
+    // and store-adapted TilerError::Io(SourceChanged) (502 + private RetryOnSourceChanged extension).
     let direct_sc = zarr_error_to_response(&ZarrError::SourceChanged { key: "k".into() });
     assert_eq!(direct_sc.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert!(
@@ -1112,12 +1112,24 @@ fn issue_937_zarr_err_to_tiler_err_and_classify_zarr_error_agree() {
             .any(|tok| tok.trim().eq_ignore_ascii_case("accept"))
     );
     assert!(direct_sc.headers().get("x-cogzilla-retry").is_none());
+    assert!(
+        direct_sc
+            .extensions()
+            .get::<crate::http::responses::RetryOnSourceChanged>()
+            .is_none()
+    );
 
     let via_tiler_sc = crate::http::responses::error_to_http_response(&zarr_err_to_tiler_err(
         ZarrError::SourceChanged { key: "k".into() },
     ));
     assert_eq!(via_tiler_sc.status(), StatusCode::BAD_GATEWAY);
-    assert_eq!(via_tiler_sc.headers().get("x-cogzilla-retry").unwrap(), "1");
+    assert!(via_tiler_sc.headers().get("x-cogzilla-retry").is_none());
+    assert!(
+        via_tiler_sc
+            .extensions()
+            .get::<crate::http::responses::RetryOnSourceChanged>()
+            .is_some()
+    );
 }
 
 #[test]

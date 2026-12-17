@@ -637,6 +637,17 @@ impl<'a> AimdPermit<'a> {
         }
     }
 
+    /// Opt this permit into RTT-based AIMD feedback on completion (used with
+    /// [`AimdLimiter::try_acquire_class_unsettled`] so cancelled/aborted requests never pollute
+    /// AIMD RTT samples on early drop).
+    pub fn record_rtt(&mut self) {
+        if self.limiter.enabled
+            && let Some(core) = &mut self.core
+        {
+            core.feedback = Feedback::Rtt;
+        }
+    }
+
     #[inline]
     pub fn class(&self) -> WorkloadClass {
         self.class
@@ -832,6 +843,18 @@ impl AimdLimiter {
         self.try_acquire_class(WorkloadClass::Tile)
     }
 
+    /// Attempt to admit a request in a specific [`WorkloadClass`] lane with RTT feedback
+    /// **disabled by default** until the caller explicitly settles the request via
+    /// [`AimdPermit::record_rtt`]. Dropping an unsettled permit (e.g. client disconnect or task
+    /// cancellation) releases its concurrency slot cleanly without recording an aborted duration
+    /// as a valid RTT sample.
+    #[inline]
+    pub fn try_acquire_class_unsettled(&self, class: WorkloadClass) -> Option<AimdPermit<'_>> {
+        let mut permit = self.try_acquire_class(class)?;
+        permit.ignore_rtt();
+        Some(permit)
+    }
+
     /// Attempt to admit a request in a specific [`WorkloadClass`] lane. Returns `Some(AimdPermit)`
     /// if admitted, or `None` if that class (or the hard aggregate ceiling) is at its adaptive
     /// concurrency limit (caller should return HTTP `429`).
@@ -923,6 +946,11 @@ impl AimdLimiter {
 
     pub fn snapshot_class(&self, class: WorkloadClass) -> AimdSnapshot {
         self.window(class).snapshot(self.enabled, self.epoch)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rtt_sample_count(&self, class: WorkloadClass) -> u32 {
+        (self.window(class).stats_window.load(Ordering::Acquire) >> 32) as u32
     }
 
     /// Lock-free snapshot of AIMD local-work feedback histogram and target latency (µs) for `class`.
