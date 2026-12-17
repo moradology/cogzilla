@@ -444,3 +444,17 @@ impl TileTemporalAccumulator {
         Self::new_with_params(op, &TemporalParams::default(), tw, th, vw, vh)
     }
 }
+
+#[test]
+fn temporal_accumulator_bytes_per_pixel_accounts_for_theil_sen_pairs_3356() {
+    let mean_bpp = temporal_accumulator_bytes_per_pixel(TemporalOp::Mean, 64);
+    let ts_bpp = temporal_accumulator_bytes_per_pixel(TemporalOp::TheilSen, 64);
+    assert!(
+        mean_bpp >= 24,
+        "expected >= 24 B/px for Mean, got {mean_bpp}"
+    );
+    assert!(
+        ts_bpp >= 64 * 16,
+        "TheilSen must account for 16 B per time step per pixel (got {ts_bpp})"
+    );
+}

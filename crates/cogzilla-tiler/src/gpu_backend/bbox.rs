@@ -667,6 +667,66 @@ impl GpuBackend {
                 })
             }
             (
+                GpuBboxBands::Dem {
+                    cache_key,
+                    src,
+                    algorithm,
+                    dx_m,
+                    dy_m,
+                },
+                GpuBboxOutput::F32 { resample },
+            ) => {
+                let job = self.prepare_bbox_dem_f32_input(
+                    super::dem_terrain::DemInput::Single {
+                        cache_key: *cache_key,
+                        src,
+                    },
+                    coords,
+                    DemTileParams {
+                        algorithm: *algorithm,
+                        pixel_size_x_m: *dx_m,
+                        pixel_size_y_m: *dy_m,
+                    },
+                    *resample,
+                    active,
+                )?;
+                Some(PreparedGpuBboxJob {
+                    job,
+                    post: PreparedGpuBboxPost::RawF32,
+                })
+            }
+            (
+                GpuBboxBands::DemFromExpr {
+                    cache_key,
+                    srcs,
+                    prog,
+                    algorithm,
+                    dx_m,
+                    dy_m,
+                },
+                GpuBboxOutput::F32 { resample },
+            ) => {
+                let job = self.prepare_bbox_dem_f32_input(
+                    super::dem_terrain::DemInput::Expr(super::ExprBands {
+                        cache_key: *cache_key,
+                        srcs,
+                        prog,
+                    }),
+                    coords,
+                    DemTileParams {
+                        algorithm: *algorithm,
+                        pixel_size_x_m: *dx_m,
+                        pixel_size_y_m: *dy_m,
+                    },
+                    *resample,
+                    active,
+                )?;
+                Some(PreparedGpuBboxJob {
+                    job,
+                    post: PreparedGpuBboxPost::RawF32,
+                })
+            }
+            (
                 GpuBboxBands::Single { cache_key, src },
                 GpuBboxOutput::StyledLut {
                     style,

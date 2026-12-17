@@ -310,13 +310,14 @@ impl GpuBackend {
         self.coalescer.submit(job).ok().map(Bytes::from)
     }
 
-    pub(super) fn try_render_bbox_dem_f32_input(
+    pub(super) fn prepare_bbox_dem_f32_input(
         &self,
         input: DemInput<'_>,
         coords: BboxCoordSource<'_>,
         dem: DemTileParams,
         resample: ResampleMode,
-    ) -> Option<Bytes> {
+        active: usize,
+    ) -> Option<CoalescedJob> {
         let gpu_mode = self.resolve_eligible(GpuEligibility::resample_fixed(resample, &coords))?;
         let gpu_alg = dem
             .algorithm
@@ -324,8 +325,6 @@ impl GpuBackend {
         if gpu_alg.is_pointwise_terrain() || gpu_alg.output_channels() != 1 {
             return None;
         }
-        let ticket = self.admit()?;
-        let active = ticket.active();
         let (job, _, _) = self.build_terrain_job(
             input,
             coords,
@@ -344,7 +343,20 @@ impl GpuBackend {
                 output: CoalescedOutput::RawF32,
             },
         )?;
-        self.coalescer.submit(job).ok().map(Bytes::from)
+        Some(job)
+    }
+
+    pub(super) fn try_render_bbox_dem_f32_input(
+        &self,
+        input: DemInput<'_>,
+        coords: BboxCoordSource<'_>,
+        dem: DemTileParams,
+        resample: ResampleMode,
+    ) -> Option<Bytes> {
+        let ticket = self.admit()?;
+        let active = ticket.active();
+        let job = self.prepare_bbox_dem_f32_input(input, coords, dem, resample, active)?;
+        self.submit_coalesced_sync(job).map(Bytes::from)
     }
 
     #[cfg(test)]

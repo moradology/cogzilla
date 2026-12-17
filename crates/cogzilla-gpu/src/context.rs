@@ -35,6 +35,18 @@ pub enum GpuError {
     /// The device reported an error.
     #[error("GPU device error: {0}")]
     DeviceError(String),
+    /// The coalescer submission queue is at capacity.
+    #[error("coalescer queue full")]
+    QueueFull,
+    /// The coalescer worker has shut down or exited.
+    #[error("coalescer worker unavailable")]
+    WorkerUnavailable,
+    /// The coalescer reply channel closed before delivering a result.
+    #[error("coalescer reply dropped")]
+    ReplyClosed,
+    /// The job was cancelled before GPU submission.
+    #[error("coalescer job cancelled")]
+    Cancelled,
 }
 
 impl From<wgpu::RequestDeviceError> for GpuError {
@@ -47,15 +59,72 @@ impl From<wgpu::RequestDeviceError> for GpuError {
 ///
 /// Flipped to unhealthy by `wgpu`'s `on_uncaptured_error` and `set_device_lost_callback`
 /// handlers so subsequent GPU operations fail fast and fall back to CPU cleanly.
-#[derive(Debug)]
+type WakeCallback = Box<dyn Fn() + Send + Sync>;
+
+/// RAII guard unregistering a [`GpuHealth`] wake callback on drop so dropped coalescers do not
+/// leak callbacks or keep channel senders alive (#3356).
+pub(crate) struct GpuHealthWakeGuard {
+    health: Arc<GpuHealth>,
+    id: u64,
+}
+
+impl Drop for GpuHealthWakeGuard {
+    fn drop(&mut self) {
+        let mut guard = self.health.wakers.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(id, _)| *id != self.id);
+    }
+}
+
 pub(crate) struct GpuHealth {
     first_error: OnceLock<String>,
+    next_wake_id: std::sync::atomic::AtomicU64,
+    wakers: Mutex<Vec<(u64, WakeCallback)>>,
+}
+
+impl std::fmt::Debug for GpuHealth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuHealth")
+            .field("first_error", &self.first_error)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GpuHealth {
     pub(crate) fn new() -> Self {
         Self {
             first_error: OnceLock::new(),
+            next_wake_id: std::sync::atomic::AtomicU64::new(1),
+            wakers: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Register a nonblocking callback invoked immediately on the first unhealthy transition
+    /// (or right away if already unhealthy) so parked ring workers wake without waiting for
+    /// `recv_timeout` (#3356). Dropping the returned guard removes the registration.
+    pub(crate) fn register_wake(
+        self: &Arc<Self>,
+        f: impl Fn() + Send + Sync + 'static,
+    ) -> GpuHealthWakeGuard {
+        let id = self
+            .next_wake_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.first_error.get().is_some() {
+            f();
+            return GpuHealthWakeGuard {
+                health: Arc::clone(self),
+                id,
+            };
+        }
+        let mut guard = self.wakers.lock().unwrap_or_else(|e| e.into_inner());
+        if self.first_error.get().is_some() {
+            drop(guard);
+            f();
+        } else {
+            guard.push((id, Box::new(f)));
+        }
+        GpuHealthWakeGuard {
+            health: Arc::clone(self),
+            id,
         }
     }
 
@@ -72,6 +141,13 @@ impl GpuHealth {
         let msg = reason.into();
         if self.first_error.set(msg.clone()).is_ok() {
             eprintln!("[cogzilla-gpu] mark_unhealthy: {msg}");
+            let callbacks: Vec<WakeCallback> = {
+                let mut guard = self.wakers.lock().unwrap_or_else(|e| e.into_inner());
+                guard.drain(..).map(|(_, cb)| cb).collect()
+            };
+            for wake in callbacks {
+                wake();
+            }
         }
     }
 

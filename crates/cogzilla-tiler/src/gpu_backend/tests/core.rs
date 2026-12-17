@@ -1748,21 +1748,15 @@ fn gpu_policy_decline_and_error_reason_mapping_is_exhaustive() {
         GpuFallbackReason::BufferMap
     );
     assert_eq!(
-        GpuFallbackReason::from_gpu_error(&GpuError::BufferMap("coalescer queue full".into())),
+        GpuFallbackReason::from_gpu_error(&GpuError::QueueFull),
         GpuFallbackReason::QueueFull
     );
     assert_eq!(
-        GpuFallbackReason::from_gpu_error(&GpuError::BufferMap("coalescer shut down".into())),
+        GpuFallbackReason::from_gpu_error(&GpuError::WorkerUnavailable),
         GpuFallbackReason::WorkerUnavailable
     );
     assert_eq!(
-        GpuFallbackReason::from_gpu_error(&GpuError::BufferMap("coalescer worker exited".into())),
-        GpuFallbackReason::WorkerUnavailable
-    );
-    assert_eq!(
-        GpuFallbackReason::from_gpu_error(&GpuError::BufferMap(
-            "coalescer reply dropped: receiving on a closed channel".into()
-        )),
+        GpuFallbackReason::from_gpu_error(&GpuError::ReplyClosed),
         GpuFallbackReason::WorkerReplyClosed
     );
     assert_eq!(

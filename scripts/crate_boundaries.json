@@ -130,7 +130,6 @@
   "legacy_caller_allowlists": {
     "ExecutionReceipt::from_render_path": [],
     "coalescer.submit": [
-      "crates/cogzilla-tiler/src/gpu_backend/dem_terrain.rs::try_render_bbox_dem_f32_input",
       "crates/cogzilla-tiler/src/gpu_backend/dem_terrain.rs::try_render_bbox_dem_shaded_relief_f32_input",
       "crates/cogzilla-tiler/src/gpu_backend/dem_terrain.rs::try_render_bbox_terrain_f32_input",
       "crates/cogzilla-tiler/src/gpu_backend/expr_translate.rs::try_render_bbox_instrs_f32",

@@ -1316,7 +1316,9 @@ mod async_tests {
         let h = ZarrHierarchy::open(&store).await.unwrap();
         let g = h.group(None).unwrap();
         let sv = select_variable(&h, None, Some("temp")).unwrap();
-        let budget = std::sync::Arc::new(cogzilla_rt::WorkingMemoryBudget::new(48));
+        // Single read reserves 16 B (`2*2*f32`); temporal `Mean` peaks at 128 B (`2*2*32`) before
+        // shrinking its retained lease to 32 B (`2*2*f64`).
+        let budget = std::sync::Arc::new(cogzilla_rt::WorkingMemoryBudget::new(144));
         let caches = ZarrCaches::new().with_working_mem(budget.clone());
         let caps = ZarrCaps::default();
 
@@ -1357,7 +1359,7 @@ mod async_tests {
             .unwrap();
         assert_eq!(budget.live_bytes(), 48);
         let denied = var_ctx
-            .read_window(&single, (0, 0, 2, 2), 4, &caps, None, false, None)
+            .read_window(&temporal, (0, 0, 2, 2), 4, &caps, None, false, None)
             .await
             .unwrap_err();
         assert!(matches!(

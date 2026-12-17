@@ -1,5 +1,7 @@
 //! Consolidated integration test suite: mosaic_stac_suite.
 
+#![recursion_limit = "256"] // Async future chain from `post_json` through `gpu_backend` exceeds default 128 depth.
+
 #[path = "../common/mod.rs"]
 mod common;
 

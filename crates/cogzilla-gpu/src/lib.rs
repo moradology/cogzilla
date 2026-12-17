@@ -111,6 +111,7 @@ pub use coalesce::{
     CoalescedJob, CoalescedOutput, CoalescedPostPass, CoalescedSubmission,
     CoalescerRejectionReason, CoalescerStats, CoalescerTelemetrySnapshot, GpuCoalescer,
     GpuSpecklePost, MAX_GPU_WIDENED_SCALE, OwnedCoordPlan, ReadbackFailureReason, StagingEvent,
+    WorkClass,
 };
 pub use cogzilla_raster::{
     CurvatureKind, DecodeMask, DemAlgorithm, PansharpenMethod, PansharpenParams, SpeckleAlgorithm,
@@ -129,7 +130,9 @@ pub use policy::{
 };
 pub use resample::GpuSlab;
 pub use stats::{GpuBandStats, GpuStatsReducer, StatsPipeline, decode_stats_readback};
-pub use temporal::{GpuTemporalGrid, GpuTemporalReducer, TemporalSlotBatch};
+pub use temporal::{
+    GpuTemporalGrid, GpuTemporalReducer, PendingTemporalReadback, TemporalSlotBatch,
+};
 pub use weighted_stats::{GpuWeightedBandStats, GpuWeightedStatsReducer, WeightedStatsRequest};
 
 pub use cogzilla_rt::ErrorKind;
@@ -144,7 +147,11 @@ impl GpuError {
             Self::RequestDevice(_)
             | Self::BufferMap(_)
             | Self::DeviceLost(_)
-            | Self::DeviceError(_) => ErrorKind::Internal,
+            | Self::DeviceError(_)
+            | Self::QueueFull
+            | Self::WorkerUnavailable
+            | Self::ReplyClosed
+            | Self::Cancelled => ErrorKind::Internal,
         }
     }
 }
