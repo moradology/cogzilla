@@ -66,14 +66,6 @@ fn a_mosaic_fills_clear_pixels_only_when_nodata_height_is_asked() {
     );
 }
 
-#[test]
-fn encode_raw_f32_or_npy_preserves_rectangular_height_width_1670() {
-    let values = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
-    let npy = encode_raw_f32_or_npy(&values, 1, 3, 2, true, false);
-    let (shape, _) = cogzilla_raster::f32_npy_shape(&npy).expect("valid f32 npy");
-    assert_eq!(shape, vec![1, 2, 3]);
-}
-
 #[cfg(all(feature = "mosaic", feature = "zonal"))]
 #[test]
 fn pgstac_ops_encoding_reexports_produce_exact_same_bytes() {
@@ -147,6 +139,8 @@ fn encode_f32_plane_rgba_and_png_match_render_f32_array() {
 fn encode_raw_f32_or_npy_writes_chw_shape_for_rectangular_rasters() {
     let values = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
     let npy = encode_raw_f32_or_npy(&values, 1, 3, 2, true, false);
+    let (shape, _) = cogzilla_raster::f32_npy_shape(&npy).expect("valid f32 npy");
+    assert_eq!(shape, vec![1, 2, 3]);
     assert_eq!(&npy[..6], b"\x93NUMPY");
     let hdr_len = u16::from_le_bytes([npy[8], npy[9]]) as usize;
     let hdr = std::str::from_utf8(&npy[10..10 + hdr_len]).unwrap();
@@ -262,65 +256,4 @@ fn rgb_validity_four_rules_and_scalar_rescale_parity() {
     let pg = crate::style::paint::Paint::Rgb { min: lo, max: hi }.rgba(&sel, 2);
     assert_eq!(&pg[..4], &[0, 255, 0, 255]);
     assert_eq!(&pg[4..8], &[0, 0, 0, 0]);
-}
-
-#[test]
-fn npy_strip_writer_seals_finished_body_and_rejects_incomplete_rows_3352() {
-    // 1. Incomplete strip writer must refuse to finish.
-    let mut partial =
-        NpyStripWriter::new(2, 4, 1, true, NpyMaskConvention::ZeroOr255, None).unwrap();
-    partial
-        .write_strip(0, 2, &[&[1.0, 2.0, 3.0, 4.0]], Some(&[1, 0, 1, 1]))
-        .unwrap();
-    assert!(
-        partial.finish().is_err(),
-        "NpyStripWriter must fail finish() when rows_written < height"
-    );
-
-    // 2. Complete strip writer seals directly into FinishedBody with exact (C+1, H, W) layout.
-    let mut writer =
-        NpyStripWriter::new(2, 2, 1, true, NpyMaskConvention::ZeroOr255, None).unwrap();
-    writer
-        .write_strip(0, 1, &[&[10.0, 20.0]], Some(&[1, 0]))
-        .unwrap();
-    writer
-        .write_strip(1, 1, &[&[30.0, 40.0]], Some(&[0, 1]))
-        .unwrap();
-    let body = writer.finish().unwrap();
-    let raster = ProducedRaster::Final(body);
-    let ProducedRaster::Final(sealed) = raster else {
-        unreachable!()
-    };
-    let (bytes, ct) = sealed.into_parts();
-    assert_eq!(ct, "application/x-npy");
-    let parsed = cogzilla_raster::parse_npy_header(&bytes).expect("valid npy header");
-    assert_eq!(parsed.shape, vec![2, 2, 2]);
-    let vals: Vec<f32> = bytes[parsed.data_offset..]
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    assert_eq!(vals, vec![10.0, 20.0, 30.0, 40.0, 255.0, 0.0, 0.0, 255.0]);
-
-    // 3. `mask = None` with `return_mask = true` marks all-NaN pixels invalid and finite pixels
-    //    valid, and rejects overflow strip heights cleanly.
-    let mut implicit =
-        NpyStripWriter::new(2, 1, 1, true, NpyMaskConvention::F32MinMax, None).unwrap();
-    assert!(
-        implicit
-            .write_strip(0, u32::MAX, &[&[1.0, f32::NAN]], None)
-            .is_err()
-    );
-    implicit
-        .write_strip(0, 1, &[&[1.0, f32::NAN]], None)
-        .unwrap();
-    let (bytes, _) = implicit.finish().unwrap().into_parts();
-    let parsed = cogzilla_raster::parse_npy_header(&bytes).expect("valid npy header");
-    let vals: Vec<f32> = bytes[parsed.data_offset..]
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    assert_eq!(vals[0], 1.0);
-    assert!(vals[1].is_nan());
-    assert_eq!(vals[2], f32::MAX);
-    assert_eq!(vals[3], f32::MIN);
 }

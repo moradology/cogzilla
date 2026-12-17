@@ -15,9 +15,6 @@ pub(crate) use crate::context::TilerContext;
 pub use crate::engine_stats::EngineStats;
 pub(crate) use render::TileSourceKind;
 
-#[doc(hidden)]
-pub use compat::block_in_place_if_multithread;
-
 pub(crate) fn visual_rgb_format(format: OutputFormat) -> bool {
     matches!(
         format,
@@ -147,41 +144,40 @@ pub fn format_float_tile(raw_f32: Bytes, bands: usize, tile_size: u32, fmt: Outp
     }
 }
 
-mod compat {
-    /// Run a synchronous CPU-heavy closure via `tokio::task::block_in_place` when `should_offload` is
-    /// true and we are on a multi-threaded Tokio worker thread. Falls back to inline execution inside
-    /// a `tokio::task::LocalSet`, non-worker threads, `wasm32`, or `!native-io`.
-    #[inline]
-    pub fn block_in_place_if_multithread<R>(should_offload: bool, f: impl FnOnce() -> R) -> R {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+/// Run a synchronous CPU-heavy closure via `tokio::task::block_in_place` when `should_offload` is
+/// true and we are on a multi-threaded Tokio worker thread. Falls back to inline execution inside
+/// a `tokio::task::LocalSet`, non-worker threads, `wasm32`, or `!native-io`.
+#[doc(hidden)]
+#[inline]
+pub fn block_in_place_if_multithread<R>(should_offload: bool, f: impl FnOnce() -> R) -> R {
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    {
+        if should_offload
+            && tokio::runtime::Handle::try_current()
+                .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
         {
-            if should_offload
-                && tokio::runtime::Handle::try_current()
-                    .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-            {
-                let mut f = Some(f);
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    tokio::task::block_in_place(|| f.take().map(|func| func()))
-                }));
-                match res {
-                    Ok(Some(val)) => return val,
-                    Ok(None) => unreachable!("closure taken once inside block_in_place"),
-                    Err(payload) => {
-                        if let Some(func) = f.take() {
-                            // `tokio::task::block_in_place` panicked before invoking `f`
-                            // (for example inside a `LocalSet` or `Handle::enter` on a non-worker
-                            // thread). Fall back to running `f` inline.
-                            return func();
-                        }
-                        std::panic::resume_unwind(payload);
+            let mut f = Some(f);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                tokio::task::block_in_place(|| f.take().map(|func| func()))
+            }));
+            match res {
+                Ok(Some(val)) => return val,
+                Ok(None) => unreachable!("closure taken once inside block_in_place"),
+                Err(payload) => {
+                    if let Some(func) = f.take() {
+                        // `tokio::task::block_in_place` panicked before invoking `f`
+                        // (for example inside a `LocalSet` or `Handle::enter` on a non-worker
+                        // thread). Fall back to running `f` inline.
+                        return func();
                     }
+                    std::panic::resume_unwind(payload);
                 }
             }
         }
-        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-        let _ = should_offload;
-        f()
     }
+    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+    let _ = should_offload;
+    f()
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]

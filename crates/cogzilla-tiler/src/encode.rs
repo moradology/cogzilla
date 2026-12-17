@@ -1,268 +1,20 @@
 //! Canonical RGBA, 16-bit PNG, NumPy `.npy`, and GeoTIFF output encoders.
 
 use bytes::{BufMut, Bytes, BytesMut};
-use cogzilla_kernel::OutputFormat;
-use cogzilla_kernel::jpeg_fast::{encode_jpeg_rgba, encode_jpeg_rgba_colour};
+use cogzilla_kernel::jpeg_fast::{encode_jpeg_gray, encode_jpeg_rgba, encode_jpeg_rgba_colour};
 use cogzilla_kernel::png_fast::{
     encode_filtered_png_depth, encode_filtered_png_from_scratch, filter_sub_ga_row,
     filter_sub_rgb_row, filter_sub_rgba_row, filter_sub_u8_row, prepare_png_scratch,
 };
 use cogzilla_kernel::webp_fast::{encode_webp_rgb, encode_webp_rgba};
+use cogzilla_kernel::{ColorFormula, OutputFormat};
 use cogzilla_raster::SampleType;
 
+use crate::error::TilerError;
 use crate::plan::RenderStyle;
 
 /// Canonical HTTP `Content-Type` for a GeoTIFF output.
 pub const GEOTIFF_CONTENT_TYPE: &str = "image/tiff; application=geotiff";
-
-/// Sealed, already-encoded HTTP/raster payload (#3352).
-///
-/// Private constructors guarantee that downstream HTTP layers can move bytes and attach
-/// response headers without ever re-opening source metadata, sniffing magic bytes, or
-/// re-allocating a second output-sized buffer.
-#[derive(Debug, Clone)]
-pub struct FinishedBody {
-    bytes: Bytes,
-    content_type: &'static str,
-}
-
-impl FinishedBody {
-    #[inline]
-    pub(crate) const fn new(bytes: Bytes, content_type: &'static str) -> Self {
-        Self {
-            bytes,
-            content_type,
-        }
-    }
-
-    #[inline]
-    pub fn bytes(&self) -> &Bytes {
-        &self.bytes
-    }
-
-    #[inline]
-    pub const fn content_type(&self) -> &'static str {
-        self.content_type
-    }
-
-    #[inline]
-    pub fn into_parts(self) -> (Bytes, &'static str) {
-        (self.bytes, self.content_type)
-    }
-}
-
-/// Owned pixel payload awaiting final encoding at the `encode.rs` boundary (#3352).
-#[derive(Debug, Clone)]
-pub enum ReadyToEncode {
-    RawF32 {
-        bytes: Bytes,
-        bands: usize,
-        width: u32,
-        height: u32,
-        return_mask: bool,
-    },
-    Rgba {
-        bytes: Bytes,
-        width: u32,
-        height: u32,
-    },
-}
-
-/// Typed boundary between raster producers and HTTP finalization (#3352).
-///
-/// Distinguishes sealed [`FinishedBody`] outputs (zero-decode JPEG/WebP passthrough,
-/// completed [`NpyStripWriter`] exports, pre-encoded images) from raw pixel buffers
-/// awaiting encoding.
-#[derive(Debug, Clone)]
-pub enum ProducedRaster {
-    Final(FinishedBody),
-    Pixels(ReadyToEncode),
-}
-
-/// Resolved alpha/validity mask value convention for [`NpyStripWriter`] (#3352).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NpyMaskConvention {
-    /// `0.0` for invalid, `255.0` for valid (TiTiler/GDAL convention).
-    ZeroOr255,
-    /// `f32::MIN` for invalid, `f32::MAX` for valid.
-    F32MinMax,
-}
-
-/// Single-allocation strip writer that owns the destination `.npy` buffer, header, resolved
-/// mask convention, and optional working-memory lease, finishing into a sealed [`FinishedBody`]
-/// only when all promised rows have been written (#3352).
-pub struct NpyStripWriter {
-    buf: Vec<u8>,
-    data_offset: usize,
-    width: u32,
-    height: u32,
-    bands: usize,
-    return_mask: bool,
-    mask_convention: NpyMaskConvention,
-    rows_written: u32,
-    _lease: Option<cogzilla_rt::WorkingMemoryLease>,
-}
-
-impl std::fmt::Debug for NpyStripWriter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NpyStripWriter")
-            .field("width", &self.width)
-            .field("height", &self.height)
-            .field("bands", &self.bands)
-            .field("return_mask", &self.return_mask)
-            .field("rows_written", &self.rows_written)
-            .finish_non_exhaustive()
-    }
-}
-
-impl NpyStripWriter {
-    /// Allocate the destination `.npy` buffer (header + all band planes + optional mask plane)
-    /// once up front.
-    pub fn new(
-        width: u32,
-        height: u32,
-        bands: usize,
-        return_mask: bool,
-        mask_convention: NpyMaskConvention,
-        lease: Option<cogzilla_rt::WorkingMemoryLease>,
-    ) -> Result<Self, crate::error::TilerError> {
-        if width == 0 || height == 0 || bands == 0 {
-            return Err(crate::error::TilerError::BadRequest(
-                "NpyStripWriter requires non-zero width, height, and bands".into(),
-            ));
-        }
-        let out_bands = bands.checked_add(usize::from(return_mask)).ok_or_else(|| {
-            crate::error::TilerError::BadRequest("NPY band count overflow".into())
-        })?;
-        let plane_elems = (width as usize)
-            .checked_mul(height as usize)
-            .ok_or_else(|| {
-                crate::error::TilerError::BadRequest("NPY dimensions overflow".into())
-            })?;
-        let data_bytes = plane_elems
-            .checked_mul(out_bands)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| crate::error::TilerError::BadRequest("NPY byte size overflow".into()))?;
-        let header = cogzilla_kernel::encode_npy_f32_header(out_bands, height, width);
-        let data_offset = header.len();
-        let total_bytes = data_offset.checked_add(data_bytes).ok_or_else(|| {
-            crate::error::TilerError::BadRequest("NPY total size overflow".into())
-        })?;
-        if total_bytes > isize::MAX as usize {
-            return Err(crate::error::TilerError::BadRequest(
-                "NPY total size exceeds allocation limit".into(),
-            ));
-        }
-        let mut buf = vec![0u8; total_bytes];
-        buf[..data_offset].copy_from_slice(&header);
-        Ok(Self {
-            buf,
-            data_offset,
-            width,
-            height,
-            bands,
-            return_mask,
-            mask_convention,
-            rows_written: 0,
-            _lease: lease,
-        })
-    }
-
-    /// Scatter one horizontal strip `[y0, y0 + strip_h)` of planar `f32` band slices (and optional
-    /// validity mask bytes `0`/`!=0`) directly into the pre-allocated `.npy` buffer.
-    pub fn write_strip(
-        &mut self,
-        y0: u32,
-        strip_h: u32,
-        band_planes: &[&[f32]],
-        mask: Option<&[u8]>,
-    ) -> Result<(), crate::error::TilerError> {
-        if y0 != self.rows_written || strip_h > self.height - self.rows_written {
-            return Err(crate::error::TilerError::BadRequest(format!(
-                "NpyStripWriter strip [y0={y0}, strip_h={strip_h}] out of order or bounds (written={}, height={})",
-                self.rows_written, self.height
-            )));
-        }
-        if band_planes.len() != self.bands {
-            return Err(crate::error::TilerError::BadRequest(format!(
-                "NpyStripWriter expected {} bands, got {}",
-                self.bands,
-                band_planes.len()
-            )));
-        }
-        let strip_elems = (self.width as usize) * (strip_h as usize);
-        let plane_bytes = (self.width as usize) * (self.height as usize) * 4;
-        let row_off_bytes = (y0 as usize) * (self.width as usize) * 4;
-        for (b, plane) in band_planes.iter().enumerate() {
-            if plane.len() != strip_elems {
-                return Err(crate::error::TilerError::BadRequest(format!(
-                    "NpyStripWriter band {b} strip length mismatch: expected {strip_elems}, got {}",
-                    plane.len()
-                )));
-            }
-            let dst_start = self.data_offset + b * plane_bytes + row_off_bytes;
-            for (i, &v) in plane.iter().enumerate() {
-                let off = dst_start + i * 4;
-                self.buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-            }
-        }
-        if self.return_mask {
-            let (invalid_v, valid_v) = match self.mask_convention {
-                NpyMaskConvention::ZeroOr255 => (0.0f32.to_le_bytes(), 255.0f32.to_le_bytes()),
-                NpyMaskConvention::F32MinMax => (f32::MIN.to_le_bytes(), f32::MAX.to_le_bytes()),
-            };
-            let dst_start = self.data_offset + self.bands * plane_bytes + row_off_bytes;
-            match mask {
-                Some(m) if m.len() == strip_elems => {
-                    for (i, &mv) in m.iter().enumerate() {
-                        let off = dst_start + i * 4;
-                        self.buf[off..off + 4].copy_from_slice(if mv != 0 {
-                            &valid_v
-                        } else {
-                            &invalid_v
-                        });
-                    }
-                }
-                None => {
-                    for i in 0..strip_elems {
-                        let off = dst_start + i * 4;
-                        let valid = band_planes.iter().any(|p| p[i].is_finite());
-                        self.buf[off..off + 4].copy_from_slice(if valid {
-                            &valid_v
-                        } else {
-                            &invalid_v
-                        });
-                    }
-                }
-                Some(m) => {
-                    return Err(crate::error::TilerError::BadRequest(format!(
-                        "NpyStripWriter mask length mismatch: expected {strip_elems}, got {}",
-                        m.len()
-                    )));
-                }
-            }
-        }
-        self.rows_written += strip_h;
-        Ok(())
-    }
-
-    /// Seal the `.npy` buffer into a [`FinishedBody`] only if all promised rows were written.
-    pub fn finish(self) -> Result<FinishedBody, crate::error::TilerError> {
-        if self.rows_written != self.height {
-            return Err(crate::error::TilerError::BadRequest(format!(
-                "NpyStripWriter incomplete: wrote {} of {} rows",
-                self.rows_written, self.height
-            )));
-        }
-        Ok(FinishedBody::new(
-            Bytes::from(self.buf),
-            "application/x-npy",
-        ))
-    }
-}
-
-#[doc(hidden)]
-pub use compat::{EncodePictureOptions, encode_auto_image, encode_picture};
 
 /// Pack a slice of `f64` values as little-endian bytes.
 #[inline]
@@ -1335,134 +1087,128 @@ pub fn encode_npy_f32_planes(planes: &[&[f32]], width: usize, height: usize) -> 
     out.freeze()
 }
 
-mod compat {
-    use bytes::Bytes;
-    use cogzilla_kernel::jpeg_fast::encode_jpeg_gray;
-    use cogzilla_kernel::{ColorFormula, OutputFormat};
-
-    use super::{encode_rgba_output, encode_rgba_output_colour, grey_png};
-    use crate::error::TilerError;
-
-    /// Auto-format encoder for extension-less HTTP routes: emits `image/jpeg` when all pixels
-    /// are opaque (alpha == 255) and `image/png` when any pixel is transparent/masked.
-    pub fn encode_auto_image(
-        w: usize,
-        h: usize,
-        rgba: &[u8],
-        jpeg_quality: u8,
-        return_mask: bool,
-    ) -> (Bytes, &'static str) {
-        let pixels = w.saturating_mul(h);
-        let all_opaque =
-            !return_mask || (pixels > 0 && rgba.chunks_exact(4).take(pixels).all(|p| p[3] == 255));
-        if all_opaque {
-            let jpeg = encode_rgba_output(
-                w,
-                h,
-                rgba,
-                OutputFormat::Jpeg {
-                    quality: jpeg_quality,
-                },
-                false,
-            );
-            if !jpeg.is_empty() {
-                return (jpeg, "image/jpeg");
-            }
+/// Auto-format encoder for extension-less HTTP routes: emits `image/jpeg` when all pixels
+/// are opaque (alpha == 255) and `image/png` when any pixel is transparent/masked.
+#[doc(hidden)]
+pub fn encode_auto_image(
+    w: usize,
+    h: usize,
+    rgba: &[u8],
+    jpeg_quality: u8,
+    return_mask: bool,
+) -> (Bytes, &'static str) {
+    let pixels = w.saturating_mul(h);
+    let all_opaque =
+        !return_mask || (pixels > 0 && rgba.chunks_exact(4).take(pixels).all(|p| p[3] == 255));
+    if all_opaque {
+        let jpeg = encode_rgba_output(
+            w,
+            h,
+            rgba,
+            OutputFormat::Jpeg {
+                quality: jpeg_quality,
+            },
+            false,
+        );
+        if !jpeg.is_empty() {
+            return (jpeg, "image/jpeg");
         }
+    }
+    (
+        encode_rgba_output(w, h, rgba, OutputFormat::Png, return_mask),
+        "image/png",
+    )
+}
+
+/// Options for [`encode_picture`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct EncodePictureOptions<'a> {
+    /// Optional color formula applied to the RGBA buffer before encoding.
+    pub formula: Option<&'a ColorFormula>,
+    /// Explicitly requested output format and media type, or `None` for auto JPEG/PNG.
+    pub asked: Option<(OutputFormat, &'static str)>,
+    /// Whether the source has two bands, which JPEG cannot represent.
+    pub two_band: bool,
+    /// JPEG quality when auto-selecting JPEG for opaque frames.
+    pub jpeg_quality: u8,
+    /// Whether to preserve an alpha channel when requested.
+    pub return_mask: bool,
+    /// Whether the image is greyscale (enabling single-channel PNG/JPEG shortcuts).
+    pub grey: bool,
+}
+
+/// An RGBA picture as the response's bytes and media type (optional colour formula, auto JPEG/PNG, grey shortcut).
+#[doc(hidden)]
+pub fn encode_picture(
+    mut rgba: Vec<u8>,
+    width: usize,
+    height: usize,
+    opts: EncodePictureOptions<'_>,
+) -> Result<(Bytes, &'static str), TilerError> {
+    let EncodePictureOptions {
+        formula,
+        asked,
+        two_band,
+        jpeg_quality,
+        return_mask,
+        grey,
+    } = opts;
+    if let Some(formula) = formula {
+        formula.apply_rgba(
+            rgba.as_chunks_mut::<4>().0,
+            cogzilla_kernel::color_formula::Transparent::Skip,
+        );
+        if grey {
+            rgba.chunks_exact_mut(4)
+                .for_each(|p| (p[1], p[2]) = (p[0], p[0]));
+        }
+    }
+    let all_opaque =
+        rgba.len() == width * height * 4 && rgba.chunks_exact(4).all(|p| p[3] == 255);
+    let auto_opaque = if two_band {
+        rgba.len() == width * height * 4 && rgba.chunks_exact(4).all(|p| p[2] == 255)
+    } else {
+        all_opaque
+    };
+    let (format, content_type) = asked.unwrap_or(if auto_opaque {
         (
-            encode_rgba_output(w, h, rgba, OutputFormat::Png, return_mask),
-            "image/png",
+            OutputFormat::Jpeg {
+                quality: jpeg_quality,
+            },
+            "image/jpeg",
         )
+    } else {
+        (OutputFormat::Png, "image/png")
+    });
+    if two_band && matches!(format, OutputFormat::Jpeg { .. }) {
+        return Err(TilerError::BadRequest(format!(
+            "Could not encode array of shape (2,{height},{width}) and of datatype `uint8` using JPEG driver"
+        )));
     }
-
-    /// Options for [`encode_picture`].
-    #[derive(Debug, Clone, Copy)]
-    pub struct EncodePictureOptions<'a> {
-        /// Optional color formula applied to the RGBA buffer before encoding.
-        pub formula: Option<&'a ColorFormula>,
-        /// Explicitly requested output format and media type, or `None` for auto JPEG/PNG.
-        pub asked: Option<(OutputFormat, &'static str)>,
-        /// Whether the source has two bands, which JPEG cannot represent.
-        pub two_band: bool,
-        /// JPEG quality when auto-selecting JPEG for opaque frames.
-        pub jpeg_quality: u8,
-        /// Whether to preserve an alpha channel when requested.
-        pub return_mask: bool,
-        /// Whether the image is greyscale (enabling single-channel PNG/JPEG shortcuts).
-        pub grey: bool,
-    }
-
-    /// An RGBA picture as the response's bytes and media type (optional colour formula, auto JPEG/PNG, grey shortcut).
-    pub fn encode_picture(
-        mut rgba: Vec<u8>,
-        width: usize,
-        height: usize,
-        opts: EncodePictureOptions<'_>,
-    ) -> Result<(Bytes, &'static str), TilerError> {
-        let EncodePictureOptions {
-            formula,
-            asked,
-            two_band,
-            jpeg_quality,
-            return_mask,
-            grey,
-        } = opts;
-        if let Some(formula) = formula {
-            formula.apply_rgba(
-                rgba.as_chunks_mut::<4>().0,
-                cogzilla_kernel::color_formula::Transparent::Skip,
-            );
-            if grey {
-                rgba.chunks_exact_mut(4)
-                    .for_each(|p| (p[1], p[2]) = (p[0], p[0]));
+    let alpha = return_mask && !(matches!(format, OutputFormat::Png) && all_opaque);
+    if grey && rgba.len() == width * height * 4 {
+        match format {
+            OutputFormat::Png => {
+                return Ok((grey_png(&rgba, width, height, alpha), content_type));
             }
-        }
-        let all_opaque =
-            rgba.len() == width * height * 4 && rgba.chunks_exact(4).all(|p| p[3] == 255);
-        let auto_opaque = if two_band {
-            rgba.len() == width * height * 4 && rgba.chunks_exact(4).all(|p| p[2] == 255)
-        } else {
-            all_opaque
-        };
-        let (format, content_type) = asked.unwrap_or(if auto_opaque {
-            (
-                OutputFormat::Jpeg {
-                    quality: jpeg_quality,
-                },
-                "image/jpeg",
-            )
-        } else {
-            (OutputFormat::Png, "image/png")
-        });
-        if two_band && matches!(format, OutputFormat::Jpeg { .. }) {
-            return Err(TilerError::BadRequest(format!(
-                "Could not encode array of shape (2,{height},{width}) and of datatype `uint8` using JPEG driver"
-            )));
-        }
-        let alpha = return_mask && !(matches!(format, OutputFormat::Png) && all_opaque);
-        if grey && rgba.len() == width * height * 4 {
-            match format {
-                OutputFormat::Png => {
-                    return Ok((grey_png(&rgba, width, height, alpha), content_type));
-                }
-                OutputFormat::Jpeg { quality } => {
-                    let luma: Vec<u8> = rgba
-                        .chunks_exact(4)
-                        .map(|p| if p[3] == 0 { 0 } else { p[0] })
-                        .collect();
-                    return Ok((
-                        encode_jpeg_gray(width as u32, height as u32, &luma, quality),
-                        content_type,
-                    ));
-                }
-                _ => {}
+            OutputFormat::Jpeg { quality } => {
+                let luma: Vec<u8> = rgba
+                    .chunks_exact(4)
+                    .map(|p| if p[3] == 0 { 0 } else { p[0] })
+                    .collect();
+                return Ok((
+                    encode_jpeg_gray(width as u32, height as u32, &luma, quality),
+                    content_type,
+                ));
             }
+            _ => {}
         }
-        Ok((
-            encode_rgba_output_colour(width, height, &rgba, format, alpha),
-            content_type,
-        ))
     }
+    Ok((
+        encode_rgba_output_colour(width, height, &rgba, format, alpha),
+        content_type,
+    ))
 }
 
 /// Unpack interleaved RGBA8 bytes into 3 CHW `f32` planes (0.0..=255.0 where alpha > 0, else NaN).
