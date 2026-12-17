@@ -489,3 +489,6 @@ pub use cogzilla_rt::WorkError;
 pub use reader::render_via_read_with_poly_mask;
 
 pub mod vector_field;
+
+#[cfg(test)]
+pub(crate) mod test_support;

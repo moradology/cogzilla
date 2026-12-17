@@ -50,11 +50,7 @@ use cogzilla_tiff::geotiff::{
 #[cfg(feature = "zonal")]
 use cogzilla_zonal::PolygonMask;
 
-fn make_const_cog_bytes(w: u32, h: u32, bbox: [f64; 4], band_vals: &[f32]) -> Vec<u8> {
-    cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
-        .bounds(bbox)
-        .build_f32_const(band_vals)
-}
+use crate::test_support::make_const_cog_bytes;
 
 fn make_split_cog_bytes(w: u32, h: u32, bbox: [f64; 4], left_val: f32, right_val: f32) -> Vec<u8> {
     let mut raw = Vec::with_capacity((w * h) as usize * 4);
@@ -846,7 +842,6 @@ async fn render_multi_asset_and_mixed_raster_bbox_cog_paths() {
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let c1 = ctx.open_cog("mem://b1.tif").await.unwrap();
     let c2 = ctx.open_cog("mem://b2.tif").await.unwrap();
-    let ortho = OrthoOptions::default();
 
     // render_multi_asset_bbox_with_ortho selecting band 2 of c1 (50.0) + band 1 of c2 (25.0)
     let style_add = RenderStyle::ExprVm {
@@ -854,23 +849,8 @@ async fn render_multi_asset_and_mixed_raster_bbox_cog_paths() {
         rescale: (0.0, 100.0),
         colormap: ColormapName::Grayscale,
     };
-    let req = BboxRenderRequest {
-        bbox: bounds,
-        dst_crs: &CrsModel::WGS84,
-        native_preview: false,
-        width: 4,
-        height: 4,
-        poly_mask: None,
-        style: &style_add,
-        resample: ResampleMode::Nearest,
-        format: OutputFormat::RawF32,
-        nodata_override: None,
-        custom_lut: None,
-        color_formula: None,
-        return_mask: true,
-        unscale: false,
-        ortho: &ortho,
-    };
+    let req = BboxRenderRequest::test_default(bounds, 4, 4, &style_add, OutputFormat::RawF32)
+        .return_mask(true);
     let raw = render_multi_asset_bbox_with_ortho(
         &ctx,
         &[Arc::clone(&c1), Arc::clone(&c2)],
@@ -893,11 +873,7 @@ async fn render_multi_asset_and_mixed_raster_bbox_cog_paths() {
     let raw_where = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &BboxRenderRequest {
-            style: &style_where,
-            native_preview: true,
-            ..req
-        },
+        &req.with_style(&style_where).native_preview(),
         Some(&[1, 1]),
     )
     .await
@@ -915,10 +891,7 @@ async fn render_multi_asset_and_mixed_raster_bbox_cog_paths() {
     let raw_multi = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &BboxRenderRequest {
-            style: &style_multi,
-            ..req
-        },
+        &req.with_style(&style_multi),
         Some(&[1, 1]),
     )
     .await
@@ -931,18 +904,10 @@ async fn render_multi_asset_and_mixed_raster_bbox_cog_paths() {
     // (1024 * 1024 * 2 planes * 4 * 2 = 16 MiB > WORKING_MEM_RESERVE_THRESHOLD)
     let tight_ctx = TilerContext::new(MemoryByteStore::new(), 1024 * 1024)
         .with_working_mem(Arc::new(WorkingMemoryBudget::new(1024 * 1024)));
-    let err = render_mixed_raster_bbox_with_ortho(
-        &tight_ctx,
-        &assets,
-        &BboxRenderRequest {
-            width: 1024,
-            height: 1024,
-            ..req
-        },
-        None,
-    )
-    .await
-    .unwrap_err();
+    let err =
+        render_mixed_raster_bbox_with_ortho(&tight_ctx, &assets, &req.with_dims(1024, 1024), None)
+            .await
+            .unwrap_err();
     assert!(
         matches!(
             err,
@@ -1066,23 +1031,8 @@ async fn zarr_and_mixed_cog_zarr_sampling_footprint_read_and_render() {
         rescale: (0.0, 100.0),
         colormap: ColormapName::Grayscale,
     };
-    let req = BboxRenderRequest {
-        bbox: bounds,
-        dst_crs: &CrsModel::WGS84,
-        native_preview: false,
-        width: 4,
-        height: 4,
-        poly_mask: None,
-        style: &style_add,
-        resample: ResampleMode::Nearest,
-        format: OutputFormat::RawF32,
-        nodata_override: None,
-        custom_lut: None,
-        color_formula: None,
-        return_mask: true,
-        unscale: false,
-        ortho: &ortho,
-    };
+    let req = BboxRenderRequest::test_default(bounds, 4, 4, &style_add, OutputFormat::RawF32)
+        .return_mask(true);
     let raw = render_mixed_raster_bbox_with_ortho(&ctx, &assets, &req, None)
         .await
         .unwrap();
@@ -1097,11 +1047,7 @@ async fn zarr_and_mixed_cog_zarr_sampling_footprint_read_and_render() {
     let z_native = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &[zarr_asset],
-        &BboxRenderRequest {
-            style: &style_single,
-            native_preview: true,
-            ..req
-        },
+        &req.with_style(&style_single).native_preview(),
         None,
     )
     .await
@@ -1118,17 +1064,9 @@ async fn zarr_and_mixed_cog_zarr_sampling_footprint_read_and_render() {
         rescale_min: [0.0; 3],
         rescale_max: [100.0; 3],
     };
-    let err = render_mixed_raster_bbox_with_ortho(
-        &ctx,
-        &assets,
-        &BboxRenderRequest {
-            style: &style_pan,
-            ..req
-        },
-        None,
-    )
-    .await
-    .unwrap_err();
+    let err = render_mixed_raster_bbox_with_ortho(&ctx, &assets, &req.with_style(&style_pan), None)
+        .await
+        .unwrap_err();
     assert!(
         matches!(&err, TilerError::BadRequest(msg) if msg.contains("pansharpen algorithm requires COG assets")),
         "expected pansharpen COG-only BadRequest, got {err:?}"
@@ -1283,7 +1221,6 @@ async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_
 
     // Footprint mask for constant expr on partial-coverage rotated slot: only x in [0,2] -> rows 0..2 valid.
     let const_prog = ExprProgram::compile("7").unwrap();
-    let ortho = OrthoOptions::default();
     let const_style = RenderStyle::ExprVm {
         prog: const_prog.clone(),
         rescale: (0.0, 10.0),
@@ -1292,23 +1229,15 @@ async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_
     let raw_const = crate::bbox::mixed_grid::render_asset_slots_bbox_with_ortho_and_affine(
         &hctx,
         &hassets[1..2],
-        &BboxRenderRequest {
-            bbox: rotated.bounds(),
-            dst_crs: &rotated.crs,
-            native_preview: false,
-            width: 4,
-            height: 4,
-            poly_mask: None,
-            style: &const_style,
-            resample: ResampleMode::Nearest,
-            format: OutputFormat::RawF32,
-            nodata_override: None,
-            custom_lut: None,
-            color_formula: None,
-            return_mask: true,
-            unscale: false,
-            ortho: &ortho,
-        },
+        &BboxRenderRequest::test_default(
+            rotated.bounds(),
+            4,
+            4,
+            &const_style,
+            OutputFormat::RawF32,
+        )
+        .dst_crs(&rotated.crs)
+        .return_mask(true),
         None,
         Some(rotated.affine),
     )

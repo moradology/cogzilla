@@ -10,11 +10,8 @@ use cogzilla_kernel::{
     SpectralExpr,
 };
 use cogzilla_proj::{TileCoord, tile_bounds_3857, tile_ground_dxy_3857};
-use cogzilla_raster::{CurvatureKind, SampleType};
+use cogzilla_raster::CurvatureKind;
 use cogzilla_tiff::PlanarConfig;
-use cogzilla_tiff::geotiff::{
-    GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
-};
 
 use crate::cog::{TileDispatch, TilerContext};
 use crate::error::TilerError;
@@ -22,32 +19,7 @@ use crate::ortho::OrthoOptions;
 use crate::plan::{ContourExtractSpec, RenderPath, RenderStyle, VectorExtractMode};
 
 use super::{BandSourceGrid, FetchedTileBands, resolve_dem_algorithm_and_pixel_size};
-
-fn make_const_bands_cog(w: u32, h: u32, bbox: [f64; 4], band_vals: &[f32]) -> Vec<u8> {
-    let mut raw = Vec::with_capacity(band_vals.len() * (w as usize) * (h as usize) * 4);
-    for &val in band_vals {
-        let bytes = val.to_le_bytes();
-        for _ in 0..(w * h) {
-            raw.extend_from_slice(&bytes);
-        }
-    }
-    write_geotiff_typed_f32_chw_with_options(
-        &raw,
-        SampleType::Float32,
-        None,
-        None,
-        |v| v,
-        GeoTiffGridSpec {
-            width: w,
-            height: h,
-            bbox,
-            epsg: 4326,
-            return_mask: false,
-            options: GeoTiffWriteOptions::default(),
-        },
-    )
-    .to_vec()
-}
+use crate::test_support::make_const_cog_bytes as make_const_bands_cog;
 
 async fn open_mem_cog(
     key: &str,

@@ -276,4 +276,41 @@ pub(crate) fn mask_expression_outputs(values: &mut [f32], pixels: usize) {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
+impl<'a> BboxRenderRequest<'a> {
+    /// Test helper: WGS84, Nearest resampling, `return_mask: false`, default ortho,
+    /// no mask/nodata/LUT/formula/unscale.
+    pub(crate) fn test_default(
+        bbox: [f64; 4],
+        width: u32,
+        height: u32,
+        style: &'a crate::plan::RenderStyle,
+        format: cogzilla_kernel::OutputFormat,
+    ) -> Self {
+        Self::new(bbox, width, height, style, format)
+            .resample(cogzilla_kernel::ResampleMode::Nearest)
+    }
+
+    pub(crate) fn with_format(self, format: cogzilla_kernel::OutputFormat) -> Self {
+        Self { format, ..self }
+    }
+
+    pub(crate) fn with_style(self, style: &'a crate::plan::RenderStyle) -> Self {
+        Self { style, ..self }
+    }
+
+    pub(crate) fn with_dims(self, width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            ..self
+        }
+    }
+
+    pub(crate) fn with_bbox(self, bbox: [f64; 4]) -> Self {
+        Self { bbox, ..self }
+    }
+}
+
+#[cfg(test)]
 mod tests;

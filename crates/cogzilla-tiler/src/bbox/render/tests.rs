@@ -8,37 +8,14 @@ use cogzilla_kernel::{
     SpeckleAlgorithm, SpectralExpr,
 };
 use cogzilla_proj::CrsModel;
-use cogzilla_raster::{ComplexMode, SampleType};
-use cogzilla_tiff::geotiff::{
-    GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
-};
+use cogzilla_raster::ComplexMode;
 
 use super::*;
-use crate::ortho::OrthoOptions;
 use crate::plan::{ContourExtractSpec, RenderPath, VectorExtractMode};
+use crate::test_support::{bytes_to_f32s, make_f32_cog_planes};
 
 fn make_f32_cog_bytes(w: u32, h: u32, bbox: [f64; 4], epsg: u16, values: &[f32]) -> Vec<u8> {
-    assert_eq!(values.len(), (w * h) as usize);
-    let mut raw = Vec::with_capacity(values.len() * 4);
-    for &v in values {
-        raw.extend_from_slice(&v.to_le_bytes());
-    }
-    write_geotiff_typed_f32_chw_with_options(
-        &raw,
-        SampleType::Float32,
-        None,
-        None,
-        |v| v,
-        GeoTiffGridSpec {
-            width: w,
-            height: h,
-            bbox,
-            epsg,
-            return_mask: false,
-            options: GeoTiffWriteOptions::default(),
-        },
-    )
-    .to_vec()
+    make_f32_cog_planes(&[values.to_vec()], w, h, bbox, epsg, None)
 }
 
 fn identity_resolved(w: usize, h: usize, crs: CrsModel) -> BboxResolvedRender {
@@ -71,12 +48,26 @@ fn identity_resolved(w: usize, h: usize, crs: CrsModel) -> BboxResolvedRender {
     }
 }
 
-fn bytes_to_f32s(bytes: &[u8]) -> Vec<f32> {
-    assert_eq!(bytes.len() % 4, 0);
-    bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect()
+async fn render_identity_bytes(
+    ctx: &TilerContext<MemoryByteStore>,
+    cogs: &[Arc<OpenedCog>],
+    req: &BboxRenderRequest<'_>,
+    crs: CrsModel,
+) -> (bytes::Bytes, crate::dispatch::ExecutionReceipt) {
+    let BboxRenderOutput::Bytes(bytes, receipt) = render_bbox_with_geom(
+        ctx,
+        &Default::default(),
+        cogs,
+        req,
+        identity_resolved(req.width as usize, req.height as usize, crs),
+        BboxOutputTarget::Encoded,
+        None,
+    )
+    .await
+    .unwrap() else {
+        panic!("expected Bytes output");
+    };
+    (bytes, receipt)
 }
 
 #[cfg(feature = "expr-vm")]
@@ -339,8 +330,6 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let cog = ctx.open_cog(uri).await.unwrap();
     let cogs = vec![Arc::clone(&cog)];
-    let ortho = OrthoOptions::default();
-
     let style = RenderStyle::SingleBand {
         band_1based: 1,
         rescale: (0.0, 150.0),
@@ -348,37 +337,9 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
     };
 
     // 1. RawF32
-    let req_f32 = BboxRenderRequest {
-        bbox: [0.0, 0.0, 4.0, 4.0],
-        dst_crs: &CrsModel::WGS84,
-        native_preview: false,
-        width: 4,
-        height: 4,
-        poly_mask: None,
-        style: &style,
-        resample: ResampleMode::Nearest,
-        format: OutputFormat::RawF32,
-        nodata_override: None,
-        custom_lut: None,
-        color_formula: None,
-        return_mask: false,
-        unscale: false,
-        ortho: &ortho,
-    };
-    let out = render_bbox_with_geom(
-        &ctx,
-        &Default::default(),
-        &cogs,
-        &req_f32,
-        identity_resolved(4, 4, CrsModel::WGS84),
-        BboxOutputTarget::Encoded,
-        None,
-    )
-    .await
-    .unwrap();
-    let BboxRenderOutput::Bytes(bytes, receipt) = out else {
-        panic!("expected Bytes output");
-    };
+    let req_f32 =
+        BboxRenderRequest::test_default([0.0, 0.0, 4.0, 4.0], 4, 4, &style, OutputFormat::RawF32);
+    let (bytes, receipt) = render_identity_bytes(&ctx, &cogs, &req_f32, CrsModel::WGS84).await;
     assert!(matches!(
         receipt.to_render_path(),
         RenderPath::FusedCpu | RenderPath::Gpu
@@ -386,66 +347,33 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
     assert_eq!(bytes_to_f32s(&bytes), vals);
 
     // 2. Npy (without and with return_mask)
-    let req_npy_no_mask = BboxRenderRequest {
-        format: OutputFormat::Npy,
-        return_mask: false,
-        ..req_f32
-    };
-    let BboxRenderOutput::Bytes(npy0, _) = render_bbox_with_geom(
+    let (npy0, _) = render_identity_bytes(
         &ctx,
-        &Default::default(),
         &cogs,
-        &req_npy_no_mask,
-        identity_resolved(4, 4, CrsModel::WGS84),
-        BboxOutputTarget::Encoded,
-        None,
+        &req_f32.with_format(OutputFormat::Npy).return_mask(false),
+        CrsModel::WGS84,
     )
-    .await
-    .unwrap() else {
-        panic!("expected Bytes");
-    };
+    .await;
     assert!(npy0.starts_with(b"\x93NUMPY"));
 
-    let req_npy_mask = BboxRenderRequest {
-        format: OutputFormat::Npy,
-        return_mask: true,
-        ..req_f32
-    };
-    let BboxRenderOutput::Bytes(npy1, _) = render_bbox_with_geom(
+    let (npy1, _) = render_identity_bytes(
         &ctx,
-        &Default::default(),
         &cogs,
-        &req_npy_mask,
-        identity_resolved(4, 4, CrsModel::WGS84),
-        BboxOutputTarget::Encoded,
-        None,
+        &req_f32.with_format(OutputFormat::Npy).return_mask(true),
+        CrsModel::WGS84,
     )
-    .await
-    .unwrap() else {
-        panic!("expected Bytes");
-    };
+    .await;
     assert!(npy1.starts_with(b"\x93NUMPY"));
     assert!(npy1.len() > npy0.len());
 
     // 3. RawRgba
-    let req_rgba = BboxRenderRequest {
-        format: OutputFormat::RawRgba,
-        return_mask: true,
-        ..req_f32
-    };
-    let BboxRenderOutput::Bytes(rgba, receipt_rgba) = render_bbox_with_geom(
+    let (rgba, receipt_rgba) = render_identity_bytes(
         &ctx,
-        &Default::default(),
         &cogs,
-        &req_rgba,
-        identity_resolved(4, 4, CrsModel::WGS84),
-        BboxOutputTarget::Encoded,
-        None,
+        &req_f32.with_format(OutputFormat::RawRgba).return_mask(true),
+        CrsModel::WGS84,
     )
-    .await
-    .unwrap() else {
-        panic!("expected Bytes");
-    };
+    .await;
     assert!(matches!(
         receipt_rgba.to_render_path(),
         RenderPath::FusedCpu | RenderPath::Gpu
@@ -460,10 +388,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
         rescale: (0.0, 150.0),
         colormap: ColormapName::Grayscale,
     };
-    let bad_req = BboxRenderRequest {
-        style: &bad_style,
-        ..req_f32
-    };
+    let bad_req = req_f32.with_style(&bad_style);
     let err = render_bbox_with_geom(
         &ctx,
         &Default::default(),
@@ -488,43 +413,19 @@ async fn render_bbox_with_geom_zero_band_expr_skips_tile_fetch() {
     );
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let cog = ctx.open_cog(uri).await.unwrap();
-    let ortho = OrthoOptions::default();
-
     let const_style = RenderStyle::ExprVm {
         prog: ExprProgram::compile("42").unwrap(),
         rescale: (0.0, 100.0),
         colormap: ColormapName::Grayscale,
     };
-    let req = BboxRenderRequest {
-        bbox: [0.0, 0.0, 4.0, 4.0],
-        dst_crs: &CrsModel::WGS84,
-        native_preview: false,
-        width: 4,
-        height: 4,
-        poly_mask: None,
-        style: &const_style,
-        resample: ResampleMode::Nearest,
-        format: OutputFormat::RawF32,
-        nodata_override: None,
-        custom_lut: None,
-        color_formula: None,
-        return_mask: false,
-        unscale: false,
-        ortho: &ortho,
-    };
-    let BboxRenderOutput::Bytes(bytes, _) = render_bbox_with_geom(
-        &ctx,
-        &Default::default(),
-        &[cog],
-        &req,
-        identity_resolved(4, 4, CrsModel::WGS84),
-        BboxOutputTarget::Encoded,
-        None,
-    )
-    .await
-    .unwrap() else {
-        panic!("expected Bytes");
-    };
+    let req = BboxRenderRequest::test_default(
+        [0.0, 0.0, 4.0, 4.0],
+        4,
+        4,
+        &const_style,
+        OutputFormat::RawF32,
+    );
+    let (bytes, _) = render_identity_bytes(&ctx, &[cog], &req, CrsModel::WGS84).await;
     assert_eq!(bytes_to_f32s(&bytes), vec![42.0; 16]);
 }
 
@@ -552,68 +453,28 @@ async fn render_bbox_with_geom_multi_cog_rgb_raw_and_rgba() {
         ctx.open_cog(uri_g).await.unwrap(),
         ctx.open_cog(uri_b).await.unwrap(),
     ];
-    let ortho = OrthoOptions::default();
-
     let rgb = RenderStyle::Rgb {
         require_all_valid: false,
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
     };
-    let req_f32 = BboxRenderRequest {
-        bbox: [0.0, 0.0, 4.0, 4.0],
-        dst_crs: &CrsModel::WGS84,
-        native_preview: false,
-        width: 4,
-        height: 4,
-        poly_mask: None,
-        style: &rgb,
-        resample: ResampleMode::Nearest,
-        format: OutputFormat::RawF32,
-        nodata_override: None,
-        custom_lut: None,
-        color_formula: None,
-        return_mask: false,
-        unscale: false,
-        ortho: &ortho,
-    };
-    let BboxRenderOutput::Bytes(raw, _) = render_bbox_with_geom(
-        &ctx,
-        &Default::default(),
-        &cogs,
-        &req_f32,
-        identity_resolved(4, 4, CrsModel::WGS84),
-        BboxOutputTarget::Encoded,
-        None,
-    )
-    .await
-    .unwrap() else {
-        panic!("expected Bytes");
-    };
+    let req_f32 =
+        BboxRenderRequest::test_default([0.0, 0.0, 4.0, 4.0], 4, 4, &rgb, OutputFormat::RawF32);
+    let (raw, _) = render_identity_bytes(&ctx, &cogs, &req_f32, CrsModel::WGS84).await;
     let f32s = bytes_to_f32s(&raw);
     assert_eq!(f32s.len(), 48);
     assert_eq!(f32s[0], 255.0);
     assert_eq!(f32s[16], 128.0);
     assert_eq!(f32s[32], 64.0);
 
-    let req_rgba = BboxRenderRequest {
-        format: OutputFormat::RawRgba,
-        return_mask: true,
-        ..req_f32
-    };
-    let BboxRenderOutput::Bytes(rgba, _) = render_bbox_with_geom(
+    let (rgba, _) = render_identity_bytes(
         &ctx,
-        &Default::default(),
         &cogs,
-        &req_rgba,
-        identity_resolved(4, 4, CrsModel::WGS84),
-        BboxOutputTarget::Encoded,
-        None,
+        &req_f32.with_format(OutputFormat::RawRgba).return_mask(true),
+        CrsModel::WGS84,
     )
-    .await
-    .unwrap() else {
-        panic!("expected Bytes");
-    };
+    .await;
     assert_eq!(&rgba[0..4], &[255, 128, 64, 255]);
 }
 
@@ -634,8 +495,6 @@ async fn render_bbox_with_geom_native_preview_and_3857_ground_meters_scale() {
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let cog_4326 = ctx.open_cog(uri_4326).await.unwrap();
     let cog_3857 = ctx.open_cog(uri_3857).await.unwrap();
-    let ortho = OrthoOptions::default();
-
     let dem = RenderStyle::Dem {
         band_1based: 1,
         algorithm: DemAlgorithm::Slope { z_factor: 1.0 },
@@ -645,58 +504,24 @@ async fn render_bbox_with_geom_native_preview_and_3857_ground_meters_scale() {
     };
 
     // Native preview on EPSG:4326
-    let req_np_4326 = BboxRenderRequest {
-        bbox: [0.0, 0.0, 4.0, 4.0],
-        dst_crs: &CrsModel::WGS84,
-        native_preview: true,
-        width: 4,
-        height: 4,
-        poly_mask: None,
-        style: &dem,
-        resample: ResampleMode::Nearest,
-        format: OutputFormat::RawF32,
-        nodata_override: None,
-        custom_lut: None,
-        color_formula: None,
-        return_mask: false,
-        unscale: false,
-        ortho: &ortho,
-    };
-    let BboxRenderOutput::Bytes(b1, _) = render_bbox_with_geom(
-        &ctx,
-        &Default::default(),
-        &[cog_4326],
-        &req_np_4326,
-        identity_resolved(4, 4, CrsModel::WGS84),
-        BboxOutputTarget::Encoded,
-        None,
-    )
-    .await
-    .unwrap() else {
-        panic!("expected Bytes");
-    };
+    let req_np_4326 =
+        BboxRenderRequest::test_default([0.0, 0.0, 4.0, 4.0], 4, 4, &dem, OutputFormat::RawF32)
+            .native_preview();
+    let (b1, _) = render_identity_bytes(&ctx, &[cog_4326], &req_np_4326, CrsModel::WGS84).await;
     assert_eq!(bytes_to_f32s(&b1).len(), 16);
 
     // Native preview on EPSG:3857
-    let req_np_3857 = BboxRenderRequest {
-        bbox: [0.0, 0.0, 4000.0, 4000.0],
-        dst_crs: &CrsModel::WEB_MERCATOR,
-        native_preview: true,
-        ..req_np_4326
-    };
-    let BboxRenderOutput::Bytes(b2, _) = render_bbox_with_geom(
+    let merc = CrsModel::WEB_MERCATOR;
+    let req_np_3857 = req_np_4326
+        .with_bbox([0.0, 0.0, 4000.0, 4000.0])
+        .dst_crs(&merc);
+    let (b2, _) = render_identity_bytes(
         &ctx,
-        &Default::default(),
         &[Arc::clone(&cog_3857)],
         &req_np_3857,
-        identity_resolved(4, 4, CrsModel::WEB_MERCATOR),
-        BboxOutputTarget::Encoded,
-        None,
+        CrsModel::WEB_MERCATOR,
     )
-    .await
-    .unwrap() else {
-        panic!("expected Bytes");
-    };
+    .await;
     assert_eq!(bytes_to_f32s(&b2).len(), 16);
 
     // Non-native preview on EPSG:3857 (exercises mercator_cos_lat branch)
@@ -704,19 +529,7 @@ async fn render_bbox_with_geom_native_preview_and_3857_ground_meters_scale() {
         native_preview: false,
         ..req_np_3857
     };
-    let BboxRenderOutput::Bytes(b3, _) = render_bbox_with_geom(
-        &ctx,
-        &Default::default(),
-        &[cog_3857],
-        &req_3857,
-        identity_resolved(4, 4, CrsModel::WEB_MERCATOR),
-        BboxOutputTarget::Encoded,
-        None,
-    )
-    .await
-    .unwrap() else {
-        panic!("expected Bytes");
-    };
+    let (b3, _) = render_identity_bytes(&ctx, &[cog_3857], &req_3857, CrsModel::WEB_MERCATOR).await;
     assert_eq!(bytes_to_f32s(&b3).len(), 16);
 }
 
@@ -775,7 +588,6 @@ async fn geographic_dem_slope_and_hillshade_scale_degrees_to_meters_while_3857_s
     let cog_east = ctx.open_cog(uri_east).await.unwrap();
     let cog_north = ctx.open_cog(uri_north).await.unwrap();
     let cog_3857 = ctx.open_cog(uri_3857).await.unwrap();
-    let ortho = OrthoOptions::default();
 
     let slope_style = RenderStyle::Dem {
         band_1based: 1,
@@ -790,23 +602,9 @@ async fn geographic_dem_slope_and_hillshade_scale_degrees_to_meters_while_3857_s
     let expected_slope = 0.5_f32.atan().to_degrees(); // 26.565°
 
     // 1. East-facing geographic plane at 60°N -> ~26.565° (not 89.99°)
-    let req_east = BboxRenderRequest {
-        bbox: req_bbox,
-        dst_crs: &CrsModel::WGS84,
-        native_preview: false,
-        width: out_w,
-        height: out_h,
-        poly_mask: None,
-        style: &slope_style,
-        resample: ResampleMode::Bilinear,
-        format: OutputFormat::RawF32,
-        nodata_override: None,
-        custom_lut: None,
-        color_formula: None,
-        return_mask: false,
-        unscale: false,
-        ortho: &ortho,
-    };
+    let req_east =
+        BboxRenderRequest::test_default(req_bbox, out_w, out_h, &slope_style, OutputFormat::RawF32)
+            .resample(ResampleMode::Bilinear);
     let bytes_east = crate::bbox::core::render_same_grid_bbox_with_ortho(
         &ctx,
         &[Arc::clone(&cog_east)],
@@ -822,11 +620,7 @@ async fn geographic_dem_slope_and_hillshade_scale_degrees_to_meters_while_3857_s
     );
 
     // 2. Native preview on geographic COG at 60°N -> also ~26.565°
-    let req_native = BboxRenderRequest {
-        bbox: src_bbox,
-        native_preview: true,
-        ..req_east
-    };
+    let req_native = req_east.with_bbox(src_bbox).native_preview();
     let bytes_native = crate::bbox::core::render_same_grid_bbox_with_ortho(
         &ctx,
         &[Arc::clone(&cog_east)],
@@ -867,10 +661,7 @@ async fn geographic_dem_slope_and_hillshade_scale_degrees_to_meters_while_3857_s
         colormap: ColormapName::Grayscale,
         math: None,
     };
-    let req_hs = BboxRenderRequest {
-        style: &hs_style,
-        ..req_east
-    };
+    let req_hs = req_east.with_style(&hs_style);
     let bytes_hs = crate::bbox::core::render_same_grid_bbox_with_ortho(&ctx, &[cog_east], &req_hs)
         .await
         .unwrap();
@@ -889,12 +680,10 @@ async fn geographic_dem_slope_and_hillshade_scale_degrees_to_meters_while_3857_s
     );
 
     // 5. Web Mercator EPSG:3857 parity: Slope stays in raw projection meters (26.565°, not 45°)
-    let req_3857 = BboxRenderRequest {
-        bbox: [1_111_000.0, 8_397_000.0, 1_115_400.0, 8_401_400.0],
-        dst_crs: &CrsModel::WEB_MERCATOR,
-        native_preview: false,
-        ..req_east
-    };
+    let merc = CrsModel::WEB_MERCATOR;
+    let req_3857 = req_east
+        .with_bbox([1_111_000.0, 8_397_000.0, 1_115_400.0, 8_401_400.0])
+        .dst_crs(&merc);
     let bytes_3857 =
         crate::bbox::core::render_same_grid_bbox_with_ortho(&ctx, &[cog_3857], &req_3857)
             .await

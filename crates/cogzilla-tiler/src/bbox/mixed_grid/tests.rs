@@ -3,34 +3,12 @@ use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::{
     DemAlgorithm, LuptonParams, PansharpenMethod, PansharpenParams, SpeckleAlgorithm, SpectralExpr,
 };
-use cogzilla_raster::{ComplexMode, SampleType};
-use cogzilla_tiff::geotiff::{
-    GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
-};
+use cogzilla_raster::ComplexMode;
 
 use crate::plan::{ContourExtractSpec, VectorExtractMode};
 
 fn make_const_cog_bytes(w: u32, h: u32, bbox: [f64; 4], val: f32) -> Vec<u8> {
-    let mut raw = Vec::with_capacity((w * h * 4) as usize);
-    for _ in 0..(w * h) {
-        raw.extend_from_slice(&val.to_le_bytes());
-    }
-    write_geotiff_typed_f32_chw_with_options(
-        &raw,
-        SampleType::Float32,
-        None,
-        None,
-        |v| v,
-        GeoTiffGridSpec {
-            width: w,
-            height: h,
-            bbox,
-            epsg: 4326,
-            return_mask: false,
-            options: GeoTiffWriteOptions::default(),
-        },
-    )
-    .to_vec()
+    crate::test_support::make_const_cog_bytes(w, h, bbox, &[val])
 }
 
 async fn setup_mixed_cogs() -> (
@@ -97,23 +75,14 @@ async fn tpi_radius_uses_ground_metres_in_web_mercator() {
         },
         math: None,
     };
-    let req = BboxRenderRequest {
-        bbox: [-50., y - 50., 50., y + 50.],
-        dst_crs: &crs,
-        native_preview: false,
-        width: 1,
-        height: 1,
-        poly_mask: None,
-        style: &style,
-        resample: ResampleMode::Nearest,
-        format: OutputFormat::RawF32,
-        nodata_override: None,
-        custom_lut: None,
-        color_formula: None,
-        return_mask: false,
-        unscale: false,
-        ortho: &Default::default(),
-    };
+    let req = BboxRenderRequest::test_default(
+        [-50., y - 50., 50., y + 50.],
+        1,
+        1,
+        &style,
+        OutputFormat::RawF32,
+    )
+    .dst_crs(&crs);
     let raw = render_mixed_grid_bbox_with_ortho(&ctx, &cogs, &req, None)
         .await
         .unwrap();
@@ -484,23 +453,9 @@ async fn cog_native_crs_and_bbox_and_exact_f64_multi_cog_guards_and_roundtrip() 
         resample: ResampleMode,
         ortho: &'a OrthoOptions,
     ) -> BboxRenderRequest<'a> {
-        BboxRenderRequest {
-            bbox: [0.0, 0.0, 8.0, 8.0],
-            dst_crs: wgs84_ref(),
-            native_preview: false,
-            width: 4,
-            height: 4,
-            poly_mask: None,
-            style,
-            resample,
-            format,
-            nodata_override: None,
-            custom_lut: None,
-            color_formula: None,
-            return_mask: false,
-            unscale: false,
-            ortho,
-        }
+        BboxRenderRequest::test_default([0.0, 0.0, 8.0, 8.0], 4, 4, style, format)
+            .resample(resample)
+            .ortho(ortho)
     }
 
     // Guard: empty cogs -> Ok(None)
@@ -646,22 +601,12 @@ async fn render_mixed_grid_bbox_with_ortho_evaluates_spectral_expr_terrain_pansh
         native_preview: bool,
         ortho: &'a OrthoOptions,
     ) -> BboxRenderRequest<'a> {
-        BboxRenderRequest {
-            bbox: [0.0, 0.0, 8.0, 8.0],
-            dst_crs: wgs84_ref(),
-            native_preview,
-            width: 4,
-            height: 4,
-            poly_mask: None,
-            style,
-            resample: ResampleMode::Nearest,
-            format,
-            nodata_override: None,
-            custom_lut: None,
-            color_formula: None,
-            return_mask: false,
-            unscale: false,
-            ortho,
+        let req =
+            BboxRenderRequest::test_default([0.0, 0.0, 8.0, 8.0], 4, 4, style, format).ortho(ortho);
+        if native_preview {
+            req.native_preview()
+        } else {
+            req
         }
     }
 
@@ -764,29 +709,18 @@ async fn multi_asset_over_budget_returns_too_large_not_busy_1759() {
     let (ctx, c1, c2, c3, c4) = setup_mixed_cogs().await;
     let budget = Arc::new(cogzilla_rt::WorkingMemoryBudget::new(64 * 1024 * 1024));
     let ctx = ctx.with_working_mem(Arc::clone(&budget));
-    let ortho = OrthoOptions::default();
     // 4 assets × 2048×2048 × 4 B × 2 = 128 MiB > 64 MiB budget.
     // Must fail fast at the request level with TooLarge (413), never Busy (503).
     let multi = RenderStyle::MultiBand {
         bands_1based: vec![1, 2, 3, 4],
     };
-    let req = BboxRenderRequest {
-        bbox: [0.0, 0.0, 8.0, 8.0],
-        dst_crs: wgs84_ref(),
-        native_preview: false,
-        width: 2048,
-        height: 2048,
-        poly_mask: None,
-        style: &multi,
-        resample: ResampleMode::Nearest,
-        format: OutputFormat::RawF32,
-        nodata_override: None,
-        custom_lut: None,
-        color_formula: None,
-        return_mask: false,
-        unscale: false,
-        ortho: &ortho,
-    };
+    let req = BboxRenderRequest::test_default(
+        [0.0, 0.0, 8.0, 8.0],
+        2048,
+        2048,
+        &multi,
+        OutputFormat::RawF32,
+    );
     let err = render_mixed_grid_bbox_with_ortho(&ctx, &[c1, c2, c3, c4], &req, None)
         .await
         .expect_err("128 MiB multi-asset render must be rejected against 64 MiB budget");
@@ -810,30 +744,19 @@ async fn rendered_bbox_bytes_do_not_pin_working_memory_lease_1759() {
     let (ctx, c1, _, _, _) = setup_mixed_cogs().await;
     let budget = Arc::new(cogzilla_rt::WorkingMemoryBudget::new(64 * 1024 * 1024));
     let ctx = ctx.with_working_mem(Arc::clone(&budget));
-    let ortho = OrthoOptions::default();
     let style = RenderStyle::SingleBand {
         band_1based: 1,
         rescale: (0.0, 255.0),
         colormap: ColormapName::Grayscale,
     };
     // 1536×1536 × 1 band × 4 B × 2 = 18 MiB > 8 MiB threshold -> acquires a real lease.
-    let req = BboxRenderRequest {
-        bbox: [0.0, 0.0, 8.0, 8.0],
-        dst_crs: wgs84_ref(),
-        native_preview: false,
-        width: 1536,
-        height: 1536,
-        poly_mask: None,
-        style: &style,
-        resample: ResampleMode::Nearest,
-        format: OutputFormat::RawF32,
-        nodata_override: None,
-        custom_lut: None,
-        color_formula: None,
-        return_mask: false,
-        unscale: false,
-        ortho: &ortho,
-    };
+    let req = BboxRenderRequest::test_default(
+        [0.0, 0.0, 8.0, 8.0],
+        1536,
+        1536,
+        &style,
+        OutputFormat::RawF32,
+    );
     let bytes = crate::bbox::core::render_same_grid_bbox_with_ortho(&ctx, &[c1], &req)
         .await
         .expect("18 MiB render must succeed against 64 MiB budget");
@@ -850,11 +773,6 @@ async fn rendered_bbox_bytes_do_not_pin_working_memory_lease_1759() {
         "cached/returned render bytes must not hold a WorkingMemoryLease"
     );
     drop(bytes);
-}
-
-fn wgs84_ref() -> &'static CrsModel {
-    static W: std::sync::OnceLock<CrsModel> = std::sync::OnceLock::new();
-    W.get_or_init(|| CrsModel::WGS84)
 }
 
 #[tokio::test]
@@ -962,9 +880,18 @@ async fn pansharpen_hpm_4096_width_halo_does_not_clamp_child_stride_3396() {
     let store = MemoryByteStore::new();
     let bounds = [0.0, 0.0, 4.0, 4.0];
     // Constant MS bands (R=100, G=150, B=200) on 16x16 grid; PAN=50 on 32x32 grid (different grid!).
-    store.insert("mem://ms_r.tif", make_const_cog_bytes(16, 16, bounds, 100.0));
-    store.insert("mem://ms_g.tif", make_const_cog_bytes(16, 16, bounds, 150.0));
-    store.insert("mem://ms_b.tif", make_const_cog_bytes(16, 16, bounds, 200.0));
+    store.insert(
+        "mem://ms_r.tif",
+        make_const_cog_bytes(16, 16, bounds, 100.0),
+    );
+    store.insert(
+        "mem://ms_g.tif",
+        make_const_cog_bytes(16, 16, bounds, 150.0),
+    );
+    store.insert(
+        "mem://ms_b.tif",
+        make_const_cog_bytes(16, 16, bounds, 200.0),
+    );
     store.insert("mem://pan.tif", make_const_cog_bytes(32, 32, bounds, 50.0));
 
     let ctx = TilerContext::new(store, 16 * 1024 * 1024);
@@ -998,11 +925,10 @@ async fn pansharpen_hpm_4096_width_halo_does_not_clamp_child_stride_3396() {
             let height = 2;
             let req = BboxRenderRequest::new(bounds, width, height, &style, OutputFormat::RawF32)
                 .resample(ResampleMode::Nearest);
-            let raw = crate::bbox::mixed_grid::render_mixed_grid_bbox_with_ortho(
-                &ctx, &cogs, &req, None,
-            )
-            .await
-            .unwrap();
+            let raw =
+                crate::bbox::mixed_grid::render_mixed_grid_bbox_with_ortho(&ctx, &cogs, &req, None)
+                    .await
+                    .unwrap();
             let npix = (width as usize) * (height as usize);
             assert_eq!(raw.len(), 3 * npix * 4, "width={width} halo={halo}");
             let r_last = f32::from_le_bytes(raw[(npix - 1) * 4..npix * 4].try_into().unwrap());
