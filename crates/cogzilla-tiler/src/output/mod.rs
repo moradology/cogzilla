@@ -14,5 +14,5 @@ pub mod select;
 
 pub use select::{
     array_in_its_type, array_in_its_type_rounded, data_band_count, item_stack_names,
-    may_be_f32_array, target_grid_cog,
+    target_grid_cog,
 };

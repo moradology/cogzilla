@@ -22,7 +22,7 @@ use cogzilla_tiler::SampleType;
 use cogzilla_tiler::Selection;
 use cogzilla_tiler::TilerError;
 use cogzilla_tiler::pgstac_ops::{
-    CrsMosaicParams, Look, MosaicColormap, PartSize, PlanesTile, Window, as_geotiff,
+    CrsMosaicParams, Look, MosaicColormap, PartSize, PlanesTile, Window,
     burn_polygon_mask, compute_part_planes_dims, open_first_scene_cogs, polygons_of_collection,
     render_crs_bbox_mosaic,
 };
@@ -153,9 +153,30 @@ pub(super) async fn part_image_of(
                     asked: format.map(|(f, ct)| (f, if explicit.as_deref() == Some("jpg") { "image/jpg" } else { ct })),
                     jpeg_quality: pq.jpeg_quality, return_mask: pq.return_mask,
                 };
-                return job.picture(&engine.tiler, &scenes, w as usize, h as usize, &look, |widest, math| {
+                let made = job.picture(&engine.tiler, &scenes, w as usize, h as usize, &look, |widest, math| {
                     output_dtype.unwrap_or_else(|| job.array_kind(widest, math))
-                }).await;
+                }).await?;
+                if tiff {
+                    return cogzilla_tiler::output::finalize::finalize_staged(
+                        cogzilla_tiler::output::finalize::StagedInput::Npy {
+                            bytes: made.0,
+                            width: w as u32,
+                            height: h as u32,
+                        },
+                        cogzilla_tiler::output::finalize::FinalDestination::GeoTiff {
+                            grid: cogzilla_tiler::output::finalize::FinalGrid {
+                                width: w as u32,
+                                height: h as u32,
+                                bbox,
+                                epsg: drawn_epsg,
+                                return_mask: pq.return_mask,
+                                tiff_options: pq.geotiff_write_options(),
+                            },
+                            nodata: None,
+                        },
+                    );
+                }
+                return Ok(made);
             }
             let custom_lut = pq
                 .custom_colormap_json
@@ -182,7 +203,7 @@ pub(super) async fn part_image_of(
             render_crs_bbox_mosaic(&engine.tiler, &params).await
         }.await.map_err(|e| engine_error(&e))?;
 
-        let (body, content_type) = as_geotiff(made, tiff, bbox, drawn_epsg, pq.return_mask, pq.geotiff_write_options());
+        let (body, content_type) = made;
         let mut resp = Response::new(crate::http::RespBody::Full(Full::new(body)));
         resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
         resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));

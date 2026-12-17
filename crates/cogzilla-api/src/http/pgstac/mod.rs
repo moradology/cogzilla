@@ -34,9 +34,7 @@ use cogzilla_tiler::ColormapName;
 #[cfg(test)]
 use cogzilla_tiler::Selected;
 #[cfg(test)]
-use cogzilla_tiler::pgstac_ops::{
-    AssetSpec, MosaicColormap, PartSize, as_geotiff, point_expression,
-};
+use cogzilla_tiler::pgstac_ops::{AssetSpec, MosaicColormap, PartSize, point_expression};
 #[cfg(test)]
 use cogzilla_tiler::zonal_grid::{Bins, StatsOptions};
 #[cfg(test)]

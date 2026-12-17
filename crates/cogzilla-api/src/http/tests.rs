@@ -7,7 +7,7 @@ use crate::http::band_request::{
     default_rescale_for_dtype,
 };
 use crate::http::format::{
-    GEOTIFF_CONTENT_TYPE, try_wrap_geotiff_fmt, wants_f32_geotiff, wants_u16_png,
+    GEOTIFF_CONTENT_TYPE, wants_f32_geotiff, wants_u16_png,
 };
 use crate::http::geo::{
     bbox_to_wgs84, cog_standard_epsg, native_bbox_dims_in_crs, normalize_render_bbox,
@@ -587,18 +587,16 @@ fn unrescaled_uint16_png_emits_16_bit_png_and_clamps_overshoot() {
         .into_iter()
         .flat_map(f32::to_le_bytes)
         .collect();
-    let png = try_wrap_geotiff_fmt(
-        Bytes::from(raw),
-        "image/png",
-        OutputFormat::RawF32,
-        4,
-        1,
-        [0.0; 4],
-        4326,
-        true,
-        cogzilla_tiff::geotiff::GeoTiffWriteOptions::default(),
+    let (png, ct) = cogzilla_tiler::output::finalize::finalize_staged(
+        cogzilla_tiler::output::finalize::StagedInput::RawF32 {
+            bytes: Bytes::from(raw),
+            width: 4,
+            height: 1,
+        },
+        cogzilla_tiler::output::finalize::FinalDestination::Png16 { return_mask: true },
     )
     .unwrap();
+    assert_eq!(ct, "image/png");
     assert_eq!(
         (&png[..8], png[24], png[25]),
         (&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a][..], 16, 4)

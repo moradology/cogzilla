@@ -103,17 +103,6 @@ impl ExecutionReceipt {
             PathChoice::Generic => RenderPath::Generic,
         }
     }
-
-    /// Construct a best-effort receipt from a legacy [`RenderPath`].
-    #[inline]
-    pub const fn from_render_path(path: RenderPath) -> Self {
-        match path {
-            RenderPath::Passthrough => Self::passthrough(),
-            RenderPath::FusedCpu => Self::fused_cpu(GpuDecision::NotAttempted),
-            RenderPath::Gpu => Self::gpu(),
-            RenderPath::Generic => Self::generic(GpuDecision::NotAttempted),
-        }
-    }
 }
 
 #[cfg(test)]

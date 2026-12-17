@@ -1823,14 +1823,25 @@ fn an_array_asked_for_as_a_geotiff_is_one() {
         true,
         None,
     );
-    let (tiff, kind) = as_geotiff(
-        (npy.clone(), "application/x-binary"),
-        true,
-        [8.0, 45.0, 9.0, 46.0],
-        4326,
-        true,
-        opts,
-    );
+    let (tiff, kind) = cogzilla_tiler::output::finalize::finalize_staged(
+        cogzilla_tiler::output::finalize::StagedInput::Npy {
+            bytes: npy.clone(),
+            width: 2,
+            height: 1,
+        },
+        cogzilla_tiler::output::finalize::FinalDestination::GeoTiff {
+            grid: cogzilla_tiler::output::finalize::FinalGrid {
+                width: 2,
+                height: 1,
+                bbox: [8.0, 45.0, 9.0, 46.0],
+                epsg: 4326,
+                return_mask: true,
+                tiff_options: opts,
+            },
+            nodata: None,
+        },
+    )
+    .unwrap();
     assert_eq!(
         (kind, &tiff[..4], u16::from_le_bytes([tiff[8], tiff[9]])),
         (crate::http::format::GEOTIFF_CONTENT_TYPE, &b"II*\0"[..], 15)
@@ -1849,26 +1860,37 @@ fn an_array_asked_for_as_a_geotiff_is_one() {
         &[1, 0, 0, 0, 3, 0, 4, 0]
     );
     assert_eq!(
-        as_geotiff(
-            (npy.clone(), "application/x-binary"),
-            false,
-            [8.0, 45.0, 9.0, 46.0],
-            4326,
-            true,
-            opts
-        ),
+        cogzilla_tiler::output::finalize::finalize_staged(
+            cogzilla_tiler::output::finalize::StagedInput::Npy {
+                bytes: npy.clone(),
+                width: 2,
+                height: 1,
+            },
+            cogzilla_tiler::output::finalize::FinalDestination::Passthrough("application/x-binary"),
+        )
+        .unwrap(),
         (npy, "application/x-binary")
     );
     let png = Bytes::from_static(b"\x89PNG....");
     assert_eq!(
-        as_geotiff(
-            (png.clone(), "image/png"),
-            true,
-            [0.0, 0.0, 1.0, 1.0],
-            3857,
-            true,
-            opts
+        cogzilla_tiler::output::finalize::finalize_staged(
+            cogzilla_tiler::output::finalize::StagedInput::Final {
+                bytes: png.clone(),
+                content_type: "image/png",
+            },
+            cogzilla_tiler::output::finalize::FinalDestination::GeoTiff {
+                grid: cogzilla_tiler::output::finalize::FinalGrid {
+                    width: 2,
+                    height: 1,
+                    bbox: [0.0, 0.0, 1.0, 1.0],
+                    epsg: 3857,
+                    return_mask: true,
+                    tiff_options: opts,
+                },
+                nodata: None,
+            },
         )
+        .unwrap()
         .0,
         png
     );
@@ -3607,14 +3629,25 @@ async fn issue_1286_pgstac_asset_bidx_and_bidx_e2e_pixels_and_oob() {
     vals.extend([300.0f32; 4]);
     let npy = npy_array(&vals, 3, 2, 2, SampleType::Uint16, true, None);
     let opts = cogzilla_tiff::geotiff::GeoTiffWriteOptions::default();
-    let (tiff_bytes, _) = as_geotiff(
-        (npy, "application/x-binary"),
-        true,
-        [8.0, 45.0, 9.0, 46.0],
-        4326,
-        false,
-        opts,
-    );
+    let (tiff_bytes, _) = cogzilla_tiler::output::finalize::finalize_staged(
+        cogzilla_tiler::output::finalize::StagedInput::Npy {
+            bytes: npy,
+            width: 2,
+            height: 2,
+        },
+        cogzilla_tiler::output::finalize::FinalDestination::GeoTiff {
+            grid: cogzilla_tiler::output::finalize::FinalGrid {
+                width: 2,
+                height: 2,
+                bbox: [8.0, 45.0, 9.0, 46.0],
+                epsg: 4326,
+                return_mask: false,
+                tiff_options: opts,
+            },
+            nodata: None,
+        },
+    )
+    .unwrap();
     let tmp = std::env::temp_dir().join(format!("cogzilla_issue_1286_{}.tif", std::process::id()));
     std::fs::write(&tmp, &tiff_bytes).unwrap();
     let href = tmp.to_string_lossy().into_owned();

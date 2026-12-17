@@ -15,7 +15,7 @@ use cogzilla_raster::SampleType;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample, GeoTiffWriteOptions};
 use cogzilla_tiler::pgstac_ops::{
-    AssetSpec, CrsMosaicParams, Look, PartSize, PlanesTile, StatsPlanesParams, Window, as_geotiff,
+    AssetSpec, CrsMosaicParams, Look, PartSize, PlanesTile, StatsPlanesParams, Window,
     burn_polygon_counts, burn_polygon_mask, compute_band_statistics_from_planes,
     compute_feature_stats_planes, render_crs_bbox_mosaic, rings_on_grid,
 };
@@ -616,14 +616,25 @@ async fn pgstac_planes_crs_mosaic_and_stats_ops_preserve_exact_uint32_int32_floa
             "pgstac PlanesTile u32 npy (sel={sel:?}, mask={with_mask})"
         );
 
-        let (tif, tif_ct) = as_geotiff(
-            (npy, ct),
-            true,
-            BBOX,
-            4326,
-            true,
-            GeoTiffWriteOptions::default(),
-        );
+        let (tif, tif_ct) = cogzilla_tiler::output::finalize::finalize_staged(
+            cogzilla_tiler::output::finalize::StagedInput::Npy {
+                bytes: npy,
+                width: W,
+                height: H,
+            },
+            cogzilla_tiler::output::finalize::FinalDestination::GeoTiff {
+                grid: cogzilla_tiler::output::finalize::FinalGrid {
+                    width: W,
+                    height: H,
+                    bbox: BBOX,
+                    epsg: 4326,
+                    return_mask: true,
+                    tiff_options: GeoTiffWriteOptions::default(),
+                },
+                nodata: None,
+            },
+        )
+        .unwrap();
         assert_eq!(tif_ct, "image/tiff; application=geotiff");
         let (out_st, out_vals) =
             read_tif_band0_f64(&engine, dir.path(), "pg_out_u32.tif", &tif).await;
@@ -669,14 +680,26 @@ async fn pgstac_planes_crs_mosaic_and_stats_ops_preserve_exact_uint32_int32_floa
     let exp_f64: Vec<u64> = f64_vals.iter().map(|v| v.to_bits()).collect();
     assert_eq!(got_f64, exp_f64, "pgstac PlanesTile f64 npy");
 
-    let (f64_tif, _) = as_geotiff(
-        (f64_npy, f64_ct),
-        true,
-        BBOX,
-        4326,
-        true,
-        GeoTiffWriteOptions::default(),
-    );
+    let _ = f64_ct;
+    let (f64_tif, _) = cogzilla_tiler::output::finalize::finalize_staged(
+        cogzilla_tiler::output::finalize::StagedInput::Npy {
+            bytes: f64_npy,
+            width: W,
+            height: H,
+        },
+        cogzilla_tiler::output::finalize::FinalDestination::GeoTiff {
+            grid: cogzilla_tiler::output::finalize::FinalGrid {
+                width: W,
+                height: H,
+                bbox: BBOX,
+                epsg: 4326,
+                return_mask: true,
+                tiff_options: GeoTiffWriteOptions::default(),
+            },
+            nodata: None,
+        },
+    )
+    .unwrap();
     let (out_st, out_vals) =
         read_tif_band0_f64(&engine, dir.path(), "pg_out_f64.tif", &f64_tif).await;
     assert_eq!(out_st, SampleType::Float64);

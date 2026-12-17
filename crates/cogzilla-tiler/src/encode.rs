@@ -1,6 +1,5 @@
 //! Canonical RGBA, 16-bit PNG, NumPy `.npy`, and GeoTIFF output encoders.
 
-use crate::shims::GeoTiffWriteOptions;
 use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_kernel::OutputFormat;
 use cogzilla_kernel::jpeg_fast::{encode_jpeg_rgba, encode_jpeg_rgba_colour};
@@ -263,7 +262,7 @@ impl NpyStripWriter {
 }
 
 #[doc(hidden)]
-pub use compat::{EncodePictureOptions, as_geotiff, encode_auto_image, encode_picture};
+pub use compat::{EncodePictureOptions, encode_auto_image, encode_picture};
 
 /// Pack a slice of `f64` values as little-endian bytes.
 #[inline]
@@ -1336,37 +1335,12 @@ pub fn encode_npy_f32_planes(planes: &[&[f32]], width: usize, height: usize) -> 
     out.freeze()
 }
 
-/// Turn a planar NumPy array into a GeoTIFF with `bounds`, `epsg`, and `options`.
-pub fn npy_as_geotiff(
-    npy: &[u8],
-    bounds: [f64; 4],
-    epsg: u16,
-    mask: bool,
-    options: GeoTiffWriteOptions,
-) -> Option<Bytes> {
-    #[cfg(feature = "writer")]
-    {
-        cogzilla_tiff::geotiff::encode_geotiff_from_npy_with_options(
-            npy, bounds, epsg, mask, options,
-        )
-    }
-    #[cfg(not(feature = "writer"))]
-    {
-        let _ = (npy, bounds, epsg, mask, options);
-        None
-    }
-}
-
 mod compat {
-    use crate::shims::GeoTiffWriteOptions;
     use bytes::Bytes;
     use cogzilla_kernel::jpeg_fast::encode_jpeg_gray;
     use cogzilla_kernel::{ColorFormula, OutputFormat};
 
-    use super::{
-        GEOTIFF_CONTENT_TYPE, encode_rgba_output, encode_rgba_output_colour, grey_png,
-        npy_as_geotiff,
-    };
+    use super::{encode_rgba_output, encode_rgba_output_colour, grey_png};
     use crate::error::TilerError;
 
     /// Auto-format encoder for extension-less HTTP routes: emits `image/jpeg` when all pixels
@@ -1488,24 +1462,6 @@ mod compat {
             encode_rgba_output_colour(width, height, &rgba, format, alpha),
             content_type,
         ))
-    }
-
-    /// [`npy_as_geotiff`] of a route's answer when a GeoTIFF was asked for.
-    pub fn as_geotiff(
-        made: (Bytes, &'static str),
-        tiff: bool,
-        bounds: [f64; 4],
-        epsg: u16,
-        mask: bool,
-        options: GeoTiffWriteOptions,
-    ) -> (Bytes, &'static str) {
-        if tiff
-            && made.1 != GEOTIFF_CONTENT_TYPE
-            && let Some(body) = npy_as_geotiff(&made.0, bounds, epsg, mask, options)
-        {
-            return (body, GEOTIFF_CONTENT_TYPE);
-        }
-        made
     }
 }
 
