@@ -457,205 +457,213 @@ async fn crs_mosaic_rounds_resampled_uint8_scenes_2059() {
     assert_eq!(&npy[body..], &[20u8; 64][..]);
 }
 
+const UNIT_BBOX: [f64; 4] = [0.0, 0.0, 1.0, 1.0];
+
+/// Insert a 4x4 WGS84 COG on `UNIT_BBOX` into `store` under `uri`.
+fn put4(
+    store: &MemoryByteStore,
+    uri: &str,
+    bands: usize,
+    kind: SampleType,
+    nodata: Option<f64>,
+    f: impl Fn(usize, u32, u32) -> f64,
+) {
+    store.insert(uri, make_cog(bands, 4, 4, UNIT_BBOX, 4326, kind, nodata, f));
+}
+
+fn scene_groups(groups: &[&[&str]]) -> Vec<Vec<String>> {
+    groups
+        .iter()
+        .map(|g| g.iter().map(|s| s.to_string()).collect())
+        .collect()
+}
+
+/// Render a 4x4 raw-NPY mosaic with `sel`, letting `tweak` adjust the params; returns the NPY bytes.
+async fn npy_4x4<'a>(
+    tiler: &TilerContext<MemoryByteStore>,
+    scenes: &'a [Vec<String>],
+    sel: Selection,
+    tweak: impl FnOnce(&mut CrsMosaicParams<'a>),
+) -> Vec<u8> {
+    let mut p = base_params(scenes, UNIT_BBOX, wgs84_ref());
+    p.fixed_dims = Some((4, 4));
+    p.selection = Some(sel);
+    p.want_array = true;
+    p.return_mask = false;
+    tweak(&mut p);
+    let (npy, _) = render_crs_bbox_mosaic(tiler, &p).await.unwrap();
+    npy.to_vec()
+}
+
+fn assert_all_near(vals: &[f32], expected: f32, label: &str) {
+    assert!(
+        vals.iter().all(|&v| (v - expected).abs() < 1e-4),
+        "{label}: expected {expected}, got {:?}",
+        &vals[..4]
+    );
+}
+
 #[tokio::test]
 async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nodata() {
+    use crate::test_support::{bytes_to_f32s, bytes_to_f64s, parse_npy};
     let store = MemoryByteStore::new();
-    let bbox = [0.0, 0.0, 1.0, 1.0];
+    let f32k = SampleType::Float32;
     // 1. quality_expr + expression parity (20/80)
-    store.insert(
-        "mem://crs_qe_a.tif",
-        make_cog(2, 4, 4, bbox, 4326, SampleType::Float32, None, |b, _, _| {
-            if b == 0 { 20.0 } else { 90.0 }
-        }),
-    );
-    store.insert(
-        "mem://crs_qe_b.tif",
-        make_cog(2, 4, 4, bbox, 4326, SampleType::Float32, None, |b, _, _| {
-            if b == 0 { 80.0 } else { 10.0 }
-        }),
-    );
+    put4(&store, "mem://crs_qe_a.tif", 2, f32k, None, |b, _, _| {
+        if b == 0 { 20.0 } else { 90.0 }
+    });
+    put4(&store, "mem://crs_qe_b.tif", 2, f32k, None, |b, _, _| {
+        if b == 0 { 80.0 } else { 10.0 }
+    });
     // 2. Mixed Uint16/Float32 Mean -> 1.75 in both orders
-    store.insert(
+    put4(
+        &store,
         "mem://crs_mean_u16.tif",
-        make_cog(1, 4, 4, bbox, 4326, SampleType::Uint16, None, |_, _, _| 2.0),
+        1,
+        SampleType::Uint16,
+        None,
+        |_, _, _| 2.0,
     );
-    store.insert(
+    put4(
+        &store,
         "mem://crs_mean_f32.tif",
-        make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, None, |_, _, _| {
-            1.5
-        }),
+        1,
+        f32k,
+        None,
+        |_, _, _| 1.5,
     );
     // 3. Negative-sentinel LastBandHigh absent_as (both f32 and f64 branches)
-    store.insert(
-        "mem://crs_lb_f32_s1.tif",
-        make_cog(
+    for (tag, kind) in [("f32", f32k), ("f64", SampleType::Float64)] {
+        put4(
+            &store,
+            &format!("mem://crs_lb_{tag}_s1.tif"),
             2,
-            4,
-            4,
-            bbox,
-            4326,
-            SampleType::Float32,
+            kind,
             Some(-9999.0),
             |b, _, _| {
                 if b == 0 { 10.0 } else { -9999.0 }
             },
-        ),
-    );
-    store.insert(
-        "mem://crs_lb_f32_s2.tif",
-        make_cog(
+        );
+        put4(
+            &store,
+            &format!("mem://crs_lb_{tag}_s2.tif"),
             2,
-            4,
-            4,
-            bbox,
-            4326,
-            SampleType::Float32,
+            kind,
             Some(0.0),
             |b, _, _| {
                 if b == 0 { 20.0 } else { -5.0 }
             },
-        ),
+        );
+    }
+    // 5. Multi-asset scenes
+    put4(
+        &store,
+        "mem://crs_ma_u16_a.tif",
+        1,
+        SampleType::Uint16,
+        None,
+        |_, _, _| 2.0,
     );
-    store.insert(
-        "mem://crs_lb_f64_s1.tif",
-        make_cog(
-            2,
-            4,
-            4,
-            bbox,
-            4326,
-            SampleType::Float64,
-            Some(-9999.0),
-            |b, _, _| {
-                if b == 0 { 10.0 } else { -9999.0 }
-            },
-        ),
+    put4(
+        &store,
+        "mem://crs_ma_f32_a.tif",
+        1,
+        f32k,
+        None,
+        |_, _, _| 1.5,
     );
-    store.insert(
-        "mem://crs_lb_f64_s2.tif",
-        make_cog(
-            2,
-            4,
-            4,
-            bbox,
-            4326,
-            SampleType::Float64,
-            Some(0.0),
-            |b, _, _| {
-                if b == 0 { 20.0 } else { -5.0 }
-            },
-        ),
+    put4(
+        &store,
+        "mem://crs_ma_u16_b.tif",
+        1,
+        SampleType::Uint16,
+        None,
+        |_, _, _| 1.0,
+    );
+    put4(
+        &store,
+        "mem://crs_ma_f32_b.tif",
+        1,
+        f32k,
+        None,
+        |_, _, _| 2.0,
+    );
+    // Multi-asset LastBandHigh where asset 0 has no nodata and last asset has nodata=-9999.0
+    put4(
+        &store,
+        "mem://crs_ma_lb_v1.tif",
+        1,
+        f32k,
+        None,
+        |_, _, _| 10.0,
+    );
+    put4(
+        &store,
+        "mem://crs_ma_lb_s1.tif",
+        1,
+        f32k,
+        Some(-9999.0),
+        |_, _, _| -9999.0,
+    );
+    put4(
+        &store,
+        "mem://crs_ma_lb_v2.tif",
+        1,
+        f32k,
+        None,
+        |_, _, _| 20.0,
+    );
+    put4(
+        &store,
+        "mem://crs_ma_lb_s2.tif",
+        1,
+        f32k,
+        Some(-9999.0),
+        |_, _, _| -5.0,
     );
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
-
-    let parse_npy_f32 = |npy: &[u8]| -> Vec<f32> {
-        let hdr_len = u16::from_le_bytes([npy[8], npy[9]]) as usize;
-        let payload = &npy[10 + hdr_len..];
-        payload
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| f32::from_le_bytes(c))
-            .collect()
-    };
-    let parse_npy_f64 = |npy: &[u8]| -> Vec<f64> {
-        let hdr_len = u16::from_le_bytes([npy[8], npy[9]]) as usize;
-        let payload = &npy[10 + hdr_len..];
-        payload
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|&c| f64::from_le_bytes(c))
-            .collect()
-    };
+    let f32_vals = |npy: Vec<u8>| bytes_to_f32s(parse_npy(&npy).1);
 
     // Test 1: quality_expr="b2" with CustomExpr("b1")
-    let qe_scenes = vec![
-        vec!["mem://crs_qe_a.tif".to_string()],
-        vec!["mem://crs_qe_b.tif".to_string()],
-    ];
+    let qe_scenes = scene_groups(&[&["mem://crs_qe_a.tif"], &["mem://crs_qe_b.tif"]]);
     for (sel, expected) in [
         (Selection::QualityHigh, 20.0f32),
         (Selection::QualityLow, 80.0f32),
     ] {
-        let mut p = base_params(&qe_scenes, bbox, wgs84_ref());
-        p.fixed_dims = Some((4, 4));
-        p.selection = Some(sel);
-        p.quality_expr = Some("b2");
-        p.has_expr = true;
-        p.want_array = true;
-        p.return_mask = false;
-        p.style.expr_raw = Some("b1");
-        let (npy, _) = render_crs_bbox_mosaic(&tiler, &p).await.unwrap();
-        let vals = parse_npy_f32(&npy);
-        assert!(
-            vals.iter().all(|&v| (v - expected).abs() < 1e-4),
-            "selection={sel:?}: expected {expected}, got {:?}",
-            &vals[..4]
-        );
+        let npy = npy_4x4(&tiler, &qe_scenes, sel, |p| {
+            p.quality_expr = Some("b2");
+            p.has_expr = true;
+            p.style.expr_raw = Some("b1");
+        })
+        .await;
+        assert_all_near(&f32_vals(npy), expected, &format!("selection={sel:?}"));
     }
 
     // Test 2: Order-independent mixed-type Mean -> 1.75
     for scenes in [
-        vec![
-            vec!["mem://crs_mean_u16.tif".to_string()],
-            vec!["mem://crs_mean_f32.tif".to_string()],
-        ],
-        vec![
-            vec!["mem://crs_mean_f32.tif".to_string()],
-            vec!["mem://crs_mean_u16.tif".to_string()],
-        ],
+        scene_groups(&[&["mem://crs_mean_u16.tif"], &["mem://crs_mean_f32.tif"]]),
+        scene_groups(&[&["mem://crs_mean_f32.tif"], &["mem://crs_mean_u16.tif"]]),
     ] {
-        let mut p = base_params(&scenes, bbox, wgs84_ref());
-        p.fixed_dims = Some((4, 4));
-        p.selection = Some(Selection::Mean);
-        p.want_array = true;
-        p.return_mask = false;
-        let (npy, _) = render_crs_bbox_mosaic(&tiler, &p).await.unwrap();
-        let vals = parse_npy_f32(&npy);
-        assert!(
-            vals.iter().all(|&v| (v - 1.75).abs() < 1e-4),
-            "scenes={scenes:?}: expected 1.75, got {:?}",
-            &vals[..4]
-        );
+        let npy = npy_4x4(&tiler, &scenes, Selection::Mean, |_| {}).await;
+        assert_all_near(&f32_vals(npy), 1.75, &format!("scenes={scenes:?}"));
     }
 
-    // Test 3a: LastBandHigh negative-sentinel absent_as on f32 branch
-    // The second scene has an absent score of -9999. Reusing the first scene’s zero would beat -5.
-    let lb_f32 = vec![
-        vec!["mem://crs_lb_f32_s2.tif".to_string()],
-        vec!["mem://crs_lb_f32_s1.tif".to_string()],
-    ];
-    let mut p_lb32 = base_params(&lb_f32, bbox, wgs84_ref());
-    p_lb32.fixed_dims = Some((4, 4));
-    p_lb32.selection = Some(Selection::LastBandHigh);
-    p_lb32.want_array = true;
-    p_lb32.return_mask = false;
-    p_lb32.style.bidx = &[1, 2];
-    p_lb32.array_rule = None;
-    let (npy32, _) = render_crs_bbox_mosaic(&tiler, &p_lb32).await.unwrap();
-    let vals32 = parse_npy_f32(&npy32);
-    assert!(
-        vals32.iter().all(|&v| (v - 20.0).abs() < 1e-4),
-        "f32 LastBandHigh negative sentinel: expected 20.0, got {:?}",
-        &vals32[..4]
-    );
-
-    // Test 3b: LastBandHigh negative-sentinel absent_as on f64 branch
-    // The second scene has an absent score of -9999. Reusing the first scene’s zero would beat -5.
-    let lb_f64 = vec![
-        vec!["mem://crs_lb_f64_s2.tif".to_string()],
-        vec!["mem://crs_lb_f64_s1.tif".to_string()],
-    ];
-    let mut p_lb64 = base_params(&lb_f64, bbox, wgs84_ref());
-    p_lb64.fixed_dims = Some((4, 4));
-    p_lb64.selection = Some(Selection::LastBandHigh);
-    p_lb64.want_array = true;
-    p_lb64.return_mask = false;
-    p_lb64.style.bidx = &[1, 2];
-    p_lb64.output_dtype = Some(SampleType::Float64);
-    let (npy64, _) = render_crs_bbox_mosaic(&tiler, &p_lb64).await.unwrap();
-    let vals64 = parse_npy_f64(&npy64);
+    // Test 3a/3b: LastBandHigh negative-sentinel absent_as on f32 / f64 branches.
+    // The second scene has an absent score of -9999. Reusing the first scene's zero would beat -5.
+    let lb_f32 = scene_groups(&[&["mem://crs_lb_f32_s2.tif"], &["mem://crs_lb_f32_s1.tif"]]);
+    let npy32 = npy_4x4(&tiler, &lb_f32, Selection::LastBandHigh, |p| {
+        p.style.bidx = &[1, 2];
+        p.array_rule = None;
+    })
+    .await;
+    assert_all_near(&f32_vals(npy32), 20.0, "f32 LastBandHigh negative sentinel");
+    let lb_f64 = scene_groups(&[&["mem://crs_lb_f64_s2.tif"], &["mem://crs_lb_f64_s1.tif"]]);
+    let npy64 = npy_4x4(&tiler, &lb_f64, Selection::LastBandHigh, |p| {
+        p.style.bidx = &[1, 2];
+        p.output_dtype = Some(SampleType::Float64);
+    })
+    .await;
+    let vals64 = bytes_to_f64s(parse_npy(&npy64).1);
     assert!(
         vals64.iter().all(|&v| (v - 20.0).abs() < 1e-4),
         "f64 LastBandHigh negative sentinel: expected 20.0, got {:?}",
@@ -663,140 +671,43 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
     );
 
     // Test 4: Lowered SingleBand (`band_1based: 1`, `quality_expr: "b2"`) on 2-band scenes
-    let mut p_sb = base_params(&qe_scenes, bbox, wgs84_ref());
-    p_sb.fixed_dims = Some((4, 4));
-    p_sb.selection = Some(Selection::QualityHigh);
-    p_sb.quality_expr = Some("b2");
-    p_sb.has_expr = true;
-    p_sb.want_array = true;
-    p_sb.return_mask = false;
-    p_sb.style.bidx = &[1];
-    p_sb.array_rule = None;
-    let (npy_sb, _) = render_crs_bbox_mosaic(&tiler, &p_sb).await.unwrap();
-    let vals_sb = parse_npy_f32(&npy_sb);
-    assert!(
-        vals_sb.iter().all(|&v| (v - 20.0).abs() < 1e-4),
-        "SingleBand(1) + quality_expr=b2: expected 20.0, got {:?}",
-        &vals_sb[..4]
-    );
+    let npy_sb = npy_4x4(&tiler, &qe_scenes, Selection::QualityHigh, |p| {
+        p.quality_expr = Some("b2");
+        p.has_expr = true;
+        p.style.bidx = &[1];
+        p.array_rule = None;
+    })
+    .await;
+    assert_all_near(&f32_vals(npy_sb), 20.0, "SingleBand(1) + quality_expr=b2");
 
     // Test 5: Multi-asset [Uint16, Float32] scene gates `reads_whole` via full DtypeRule (no int truncation)
-    let store2 = MemoryByteStore::new();
-    store2.insert(
-        "mem://crs_ma_u16_a.tif",
-        make_cog(1, 4, 4, bbox, 4326, SampleType::Uint16, None, |_, _, _| 2.0),
-    );
-    store2.insert(
-        "mem://crs_ma_f32_a.tif",
-        make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, None, |_, _, _| {
-            1.5
-        }),
-    );
-    store2.insert(
-        "mem://crs_ma_u16_b.tif",
-        make_cog(1, 4, 4, bbox, 4326, SampleType::Uint16, None, |_, _, _| 1.0),
-    );
-    store2.insert(
-        "mem://crs_ma_f32_b.tif",
-        make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, None, |_, _, _| {
-            2.0
-        }),
-    );
-    // Multi-asset LastBandHigh where asset 0 has no nodata and last asset has nodata=-9999.0
-    store2.insert(
-        "mem://crs_ma_lb_v1.tif",
-        make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, None, |_, _, _| {
-            10.0
-        }),
-    );
-    store2.insert(
-        "mem://crs_ma_lb_s1.tif",
-        make_cog(
-            1,
-            4,
-            4,
-            bbox,
-            4326,
-            SampleType::Float32,
-            Some(-9999.0),
-            |_, _, _| -9999.0,
-        ),
-    );
-    store2.insert(
-        "mem://crs_ma_lb_v2.tif",
-        make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, None, |_, _, _| {
-            20.0
-        }),
-    );
-    store2.insert(
-        "mem://crs_ma_lb_s2.tif",
-        make_cog(
-            1,
-            4,
-            4,
-            bbox,
-            4326,
-            SampleType::Float32,
-            Some(-9999.0),
-            |_, _, _| -5.0,
-        ),
-    );
-    let tiler2 = TilerContext::new(store2, 4 * 1024 * 1024);
-
-    let ma_mean_scenes = vec![
-        vec![
-            "mem://crs_ma_u16_a.tif".to_string(),
-            "mem://crs_ma_f32_a.tif".to_string(),
-        ],
-        vec![
-            "mem://crs_ma_u16_b.tif".to_string(),
-            "mem://crs_ma_f32_b.tif".to_string(),
-        ],
-    ];
-    let mut p_ma = base_params(&ma_mean_scenes, bbox, wgs84_ref());
-    p_ma.fixed_dims = Some((4, 4));
-    p_ma.selection = Some(Selection::Mean);
-    p_ma.want_array = true;
-    p_ma.return_mask = false;
-    p_ma.style.bidx = &[1, 2];
-    p_ma.array_rule = None;
-    let (npy_ma, _) = render_crs_bbox_mosaic(&tiler2, &p_ma).await.unwrap();
-    let vals_ma = parse_npy_f32(&npy_ma);
+    let ma_mean = scene_groups(&[
+        &["mem://crs_ma_u16_a.tif", "mem://crs_ma_f32_a.tif"],
+        &["mem://crs_ma_u16_b.tif", "mem://crs_ma_f32_b.tif"],
+    ]);
+    let npy_ma = npy_4x4(&tiler, &ma_mean, Selection::Mean, |p| {
+        p.style.bidx = &[1, 2];
+        p.array_rule = None;
+    })
+    .await;
+    let vals_ma = f32_vals(npy_ma);
     assert_eq!(vals_ma.len(), 2 * 16);
-    assert!(
-        vals_ma[..16].iter().all(|&v| (v - 1.5).abs() < 1e-4),
-        "multi-asset band 1 mean: expected 1.5, got {:?}",
-        &vals_ma[..4]
-    );
-    assert!(
-        vals_ma[16..].iter().all(|&v| (v - 1.75).abs() < 1e-4),
-        "multi-asset band 2 mean: expected 1.75, got {:?}",
-        &vals_ma[16..20]
-    );
+    assert_all_near(&vals_ma[..16], 1.5, "multi-asset band 1 mean");
+    assert_all_near(&vals_ma[16..], 1.75, "multi-asset band 2 mean");
 
-    let ma_lb_scenes = vec![
-        vec![
-            "mem://crs_ma_lb_v1.tif".to_string(),
-            "mem://crs_ma_lb_s1.tif".to_string(),
-        ],
-        vec![
-            "mem://crs_ma_lb_v2.tif".to_string(),
-            "mem://crs_ma_lb_s2.tif".to_string(),
-        ],
-    ];
-    let mut p_malb = base_params(&ma_lb_scenes, bbox, wgs84_ref());
-    p_malb.fixed_dims = Some((4, 4));
-    p_malb.selection = Some(Selection::LastBandHigh);
-    p_malb.want_array = true;
-    p_malb.return_mask = false;
-    p_malb.style.bidx = &[1, 2];
-    p_malb.array_rule = None;
-    let (npy_malb, _) = render_crs_bbox_mosaic(&tiler2, &p_malb).await.unwrap();
-    let vals_malb = parse_npy_f32(&npy_malb);
-    assert!(
-        vals_malb.iter().all(|&v| (v - 20.0).abs() < 1e-4),
-        "multi-asset LastBandHigh last-asset nodata: expected 20.0, got {:?}",
-        &vals_malb[..4]
+    let ma_lb = scene_groups(&[
+        &["mem://crs_ma_lb_v1.tif", "mem://crs_ma_lb_s1.tif"],
+        &["mem://crs_ma_lb_v2.tif", "mem://crs_ma_lb_s2.tif"],
+    ]);
+    let npy_malb = npy_4x4(&tiler, &ma_lb, Selection::LastBandHigh, |p| {
+        p.style.bidx = &[1, 2];
+        p.array_rule = None;
+    })
+    .await;
+    assert_all_near(
+        &f32_vals(npy_malb),
+        20.0,
+        "multi-asset LastBandHigh last-asset nodata",
     );
 }
 
