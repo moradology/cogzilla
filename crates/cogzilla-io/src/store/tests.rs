@@ -611,7 +611,7 @@ async fn byte_store_validated_ranges_use_configured_gap_and_span() {
 }
 
 #[tokio::test]
-async fn byte_store_batch_read_uses_pinned_open_local_source_after_atomic_replace() {
+async fn byte_store_batch_read_observes_atomic_replace_while_opened_cog_stays_pinned() {
     use crate::byte_store::ByteStore;
 
     let dir = std::env::temp_dir().join(format!("cogzilla-io-pinned-batch-{}", std::process::id()));
@@ -623,11 +623,14 @@ async fn byte_store_batch_read_uses_pinned_open_local_source_after_atomic_replac
 
     let store = CogStore::new(1024 * 1024);
     let uri = path.to_string_lossy().to_string();
-    let _cog = store.open_uri(&uri).await.unwrap();
+    let cog = store.open_uri(&uri).await.unwrap();
 
-    std::fs::write(&replacement, b"REPLACED_LOCAL_FILE_BYTES").unwrap();
+    let replaced = b"REPLACED_LOCAL_FILE_BYTES";
+    std::fs::write(&replacement, replaced).unwrap();
     std::fs::rename(&replacement, &path).unwrap();
 
+    // Fresh URI-addressed ByteStore reads observe the replaced local path (#3400),
+    // while the already-opened COG handle continues to read from its own pinned fd.
     let scalar = store
         .get_range_validated(&uri, 0, 16, None)
         .await
@@ -646,8 +649,10 @@ async fn byte_store_batch_read_uses_pinned_open_local_source_after_atomic_replac
         )
         .await
         .unwrap();
-    assert_eq!(scalar.as_ref(), &original[..16]);
+    assert_eq!(scalar.as_ref(), &replaced[..16]);
     assert_eq!(batch[0].as_ref(), scalar.as_ref());
+    let blocks = store.get_blocks(&cog, 0, &[Some(0)]).await.unwrap();
+    assert!(blocks[0].is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
