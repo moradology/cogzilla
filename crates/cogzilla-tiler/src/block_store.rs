@@ -27,6 +27,7 @@ pub(crate) const DEFAULT_MAX_OPEN_URIS: usize = 1024;
 /// Allocate a process-unique [`OpenedCog::id`] for generic [`CogBlockStore`] views and
 /// standalone opens, from the same counter every other opener uses.
 #[inline]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn next_block_store_cog_id() -> u64 {
     cogzilla_io::internal::next_dataset_id()
 }
@@ -283,19 +284,9 @@ pub trait CogBlockStore: ByteStore {
 
     /// Return a view of `cog` with an external RPC00B sensor model attached.
     fn with_rpc(&self, cog: &Arc<OpenedCog>, rpc: cogzilla_tiff::RpcCoeffs) -> Arc<OpenedCog> {
-        if !cogzilla_tiff::rpc::rpc_is_valid(&rpc) {
-            return Arc::clone(cog);
-        }
-        if cog.index.rpc.as_deref() == Some(&rpc) {
-            return Arc::clone(cog);
-        }
-        let mut index = (*cog.index).clone();
-        index.attach_rpc(rpc);
-        let mut view = OpenedCog::from_index(next_block_store_cog_id(), cog.uri.clone(), index)
-            .with_validator(cog.validator.clone());
-        view.source_id = cog.source_id;
-        view.sparse_fill = cog.sparse_fill;
-        Arc::new(view)
+        cog.rpc_view(rpc)
+            .map(Arc::new)
+            .unwrap_or_else(|| Arc::clone(cog))
     }
 
     /// Freshen cached validators for `uris` when backed by a store with freshness tracking.

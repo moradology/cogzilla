@@ -397,12 +397,10 @@ pub(super) async fn handle(
                     ortho: pq.ortho_options(),
                 };
                 let res = dataset.point(lon, lat, &opts).await?;
-                let body = serde_json::json!({
-                    "coordinates": res.coordinates,
-                    "values": res.values,
-                    "band_names": res.band_names,
-                });
-                Ok((Bytes::from(body.to_string()), "application/json"))
+                let body = serde_json::to_string(&res).map_err(|e| {
+                    TilerError::Internal(format!("point JSON serialization failed: {e}"))
+                })?;
+                Ok((Bytes::from(body), "application/json"))
             }
             .await
         }
@@ -470,4 +468,111 @@ async fn render_dataset_bbox(
     let geobox = GeoBox::from_bbox(dst_bbox, dst_crs, w, h)?;
     let out = dataset.render(&geobox, &plan).await?;
     Ok((out.bytes, out.content_type))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_raster::SampleType;
+    use cogzilla_tiler::{
+        DatasetInfo, DatasetReader, DatasetStatistics, DatasetStatsOpts, EncodedOutput,
+        PointResult, RasterBuffer, ReadOpts,
+    };
+    use http_body_util::BodyExt;
+
+    struct ExactU64PointDataset;
+
+    impl DatasetReader for ExactU64PointDataset {
+        fn info(&self) -> DatasetInfo {
+            DatasetInfo {
+                bounds_wgs84: [0.0, 0.0, 1.0, 1.0],
+                minzoom: 0,
+                maxzoom: 12,
+                width: 1,
+                height: 1,
+                band_count: 1,
+                sample_type: SampleType::Uint64,
+                nodata: None,
+                band_descriptions: vec!["b1".into()],
+                crs: None,
+                native_affine: None,
+            }
+        }
+
+        fn try_info(&self) -> Result<DatasetInfo, TilerError> {
+            Ok(self.info())
+        }
+
+        fn working_mem(&self) -> Option<&Arc<cogzilla_tiler::WorkingMemoryBudget>> {
+            None
+        }
+
+        async fn read(
+            &self,
+            _geobox: &GeoBox,
+            _opts: &ReadOpts,
+        ) -> Result<RasterBuffer, TilerError> {
+            Err(TilerError::NotImplemented("mock".into()))
+        }
+
+        async fn render(
+            &self,
+            _geobox: &GeoBox,
+            _plan: &RenderPlan,
+        ) -> Result<EncodedOutput, TilerError> {
+            Err(TilerError::NotImplemented("mock".into()))
+        }
+
+        async fn point(
+            &self,
+            lon: f64,
+            lat: f64,
+            _opts: &PointOpts,
+        ) -> Result<PointResult, TilerError> {
+            const EXACT_U64: u64 = 9_007_199_254_740_993;
+            Ok(PointResult {
+                coordinates: [lon, lat],
+                values: vec![Some(EXACT_U64 as f64)],
+                exact_values: vec![Some(serde_json::Number::from(EXACT_U64))],
+                band_names: vec!["b1".into()],
+            })
+        }
+
+        async fn statistics(
+            &self,
+            _opts: &DatasetStatsOpts,
+        ) -> Result<DatasetStatistics, TilerError> {
+            Err(TilerError::NotImplemented("mock".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn registered_dataset_point_preserves_exact_u64_3353() {
+        let engine = Arc::new(crate::engine::TileEngine::new(1024 * 1024));
+        engine.register_dataset("u64ds", ExactU64PointDataset);
+        let pq = super::super::query::parse_query(None);
+        let resp = handle(
+            RequestCtx {
+                engine: &engine,
+                path: "/datasets/u64ds/point/0.5,0.5",
+                raw_query: "",
+                #[cfg(feature = "pgstac")]
+                query_pairs: &[],
+                host: "localhost",
+                forwarded_prefix: "",
+                if_none_match: None,
+            },
+            Method::GET,
+            &["u64ds", "point", "0.5,0.5"],
+            pq,
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = std::str::from_utf8(&bytes).expect("utf8 json");
+        assert!(
+            text.contains("9007199254740993"),
+            "registered /datasets/{{name}}/point must preserve exact u64 token, got: {text}"
+        );
+    }
 }

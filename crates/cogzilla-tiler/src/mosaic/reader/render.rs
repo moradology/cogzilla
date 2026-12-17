@@ -580,7 +580,16 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             continue;
                         }
                     };
-                    if first_nodata.is_none() {
+                    // Never forward packed source nodata into unscaled or derived (spectral/expression/DEM)
+                    // Float32 GeoTIFFs where a valid physical/derived value (e.g. 0) can collide with it (#3353).
+                    let forward_source_nodata = !plan.unscale
+                        && matches!(
+                            plan.style,
+                            RenderStyle::SingleBand { .. }
+                                | RenderStyle::Rgb { .. }
+                                | RenderStyle::MultiBand { .. }
+                        );
+                    if first_nodata.is_none() && forward_source_nodata {
                         first_nodata = cogs[0]
                             .index
                             .nodata_f64

@@ -642,6 +642,21 @@ pub(super) fn synthetic_tile_for_ifd(
     actual_rows: u32,
     fill: Option<f64>,
 ) -> DecodedTile {
+    synthetic_tile_for_ifd_scalar(
+        ifd,
+        actual_rows,
+        fill.map(cogzilla_raster::ScalarValue::F64),
+    )
+}
+
+/// Exact-scalar variant of [`synthetic_tile_for_ifd`] preserving 64-bit integer fills above `2^53`
+/// without rounding through `f64` (#3353).
+pub(super) fn synthetic_tile_for_ifd_scalar(
+    ifd: &IfdMeta,
+    actual_rows: u32,
+    fill: Option<cogzilla_raster::ScalarValue>,
+) -> DecodedTile {
+    let fill_f64 = fill.map(cogzilla_raster::ScalarValue::as_f64);
     let bands = match ifd.planar_config {
         PlanarConfig::Chunky => ifd.samples_per_pixel.max(1) as usize,
         _ => 1,
@@ -649,7 +664,7 @@ pub(super) fn synthetic_tile_for_ifd(
     let px = (ifd.tile_width as usize) * (actual_rows as usize);
     let wide = ifd.sample_type.needs_f64();
     let complex = ifd.sample_type.is_complex();
-    let stats = match fill {
+    let stats = match fill_f64 {
         Some(v) => cogzilla_codec::BlockStats {
             all_nodata: false,
             no_nodata: true,
@@ -660,35 +675,47 @@ pub(super) fn synthetic_tile_for_ifd(
     };
     let band = || cogzilla_codec::DecodedBand {
         data: if complex && wide {
-            let (re_v, im_v) = fill.map_or((f64::NAN, f64::NAN), |v| (v, 0.0));
+            let (re_v, im_v) = fill_f64.map_or((f64::NAN, f64::NAN), |v| (v, 0.0));
             BandData::ComplexF64 {
                 re: vec![re_v; px].into_boxed_slice(),
                 im: vec![im_v; px].into_boxed_slice(),
             }
         } else if complex {
-            let (re_v, im_v) = fill.map_or((f32::NAN, f32::NAN), |v| (v as f32, 0.0));
+            let (re_v, im_v) = fill_f64.map_or((f32::NAN, f32::NAN), |v| (v as f32, 0.0));
             BandData::ComplexF32 {
                 re: cogzilla_codec::AlignedF32Slab::filled(px, re_v),
                 im: cogzilla_codec::AlignedF32Slab::filled(px, im_v),
             }
         } else if ifd.sample_type == cogzilla_raster::SampleType::Int64 {
+            let v = match fill {
+                Some(cogzilla_raster::ScalarValue::I64(i)) => i,
+                Some(cogzilla_raster::ScalarValue::U64(u)) => u as i64,
+                Some(cogzilla_raster::ScalarValue::F64(f)) => f as i64,
+                None => 0,
+            };
             BandData::I64 {
-                data: vec![fill.map_or(0, |v| v as i64); px].into_boxed_slice(),
+                data: vec![v; px].into_boxed_slice(),
                 nodata: None,
                 valid: fill.is_none().then(|| vec![0u8; px].into_boxed_slice()),
             }
         } else if ifd.sample_type == cogzilla_raster::SampleType::Uint64 {
+            let v = match fill {
+                Some(cogzilla_raster::ScalarValue::U64(u)) => u,
+                Some(cogzilla_raster::ScalarValue::I64(i)) => i as u64,
+                Some(cogzilla_raster::ScalarValue::F64(f)) => f as u64,
+                None => 0,
+            };
             BandData::U64 {
-                data: vec![fill.map_or(0, |v| v as u64); px].into_boxed_slice(),
+                data: vec![v; px].into_boxed_slice(),
                 nodata: None,
                 valid: fill.is_none().then(|| vec![0u8; px].into_boxed_slice()),
             }
         } else if wide {
-            BandData::F64(vec![fill.unwrap_or(f64::NAN); px].into_boxed_slice())
+            BandData::F64(vec![fill_f64.unwrap_or(f64::NAN); px].into_boxed_slice())
         } else {
             BandData::F32(cogzilla_codec::AlignedF32Slab::filled(
                 px,
-                fill.map_or(f32::NAN, |v| v as f32),
+                fill_f64.map_or(f32::NAN, |v| v as f32),
             ))
         },
         width: ifd.tile_width,
