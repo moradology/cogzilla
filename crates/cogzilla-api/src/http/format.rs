@@ -12,8 +12,6 @@ pub(super) use core_format::{
     GEOTIFF_CONTENT_TYPE, ScientificJxlKind, StacAssetLike, data_band_count, default_band_count,
     widest_sample_type,
 };
-#[cfg(test)]
-pub(super) use cogzilla_tiler::output::select::try_wrap_geotiff_fmt;
 
 fn output_inputs<'a>(
     pq: &'a ParsedQuery,

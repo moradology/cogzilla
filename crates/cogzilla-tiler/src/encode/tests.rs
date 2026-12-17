@@ -66,62 +66,6 @@ fn a_mosaic_fills_clear_pixels_only_when_nodata_height_is_asked() {
     );
 }
 
-#[cfg(feature = "writer")]
-#[test]
-fn npy_as_geotiff_and_as_geotiff_match_canonical_geotiff_writer() {
-    let values = [1.0f32, f32::NAN, 3.0, 4.0];
-    let npy = npy_array(&values, 2, 2, 1, SampleType::Uint16, true, None);
-    let bounds = [8.0, 45.0, 9.0, 46.0];
-    let opts = GeoTiffWriteOptions::default();
-
-    let direct = cogzilla_tiff::geotiff::encode_geotiff_from_npy_with_options(
-        &npy, bounds, 4326, true, opts,
-    )
-    .unwrap();
-    let via_helper = npy_as_geotiff(&npy, bounds, 4326, true, opts).unwrap();
-    assert_eq!(via_helper, direct);
-
-    let (wrapped, ct) = as_geotiff(
-        (npy.clone(), "application/x-binary"),
-        true,
-        bounds,
-        4326,
-        true,
-        opts,
-    );
-    assert_eq!(ct, GEOTIFF_CONTENT_TYPE);
-    assert_eq!(wrapped, direct);
-
-    // When tiff=false or already GeoTIFF or non-NPY payload, input passes through verbatim.
-    assert_eq!(
-        as_geotiff(
-            (npy.clone(), "application/x-binary"),
-            false,
-            bounds,
-            4326,
-            true,
-            opts
-        ),
-        (npy, "application/x-binary")
-    );
-    assert_eq!(
-        as_geotiff(
-            (wrapped.clone(), GEOTIFF_CONTENT_TYPE),
-            true,
-            bounds,
-            4326,
-            true,
-            opts
-        ),
-        (wrapped, GEOTIFF_CONTENT_TYPE)
-    );
-    let png = grey_png(&[10, 10, 10, 255, 20, 20, 20, 255], 2, 1, false);
-    assert_eq!(
-        as_geotiff((png.clone(), "image/png"), true, bounds, 4326, true, opts),
-        (png, "image/png")
-    );
-}
-
 #[test]
 fn encode_raw_f32_or_npy_preserves_rectangular_height_width_1670() {
     let values = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
@@ -157,25 +101,6 @@ fn pgstac_ops_encoding_reexports_produce_exact_same_bytes() {
         crate::pgstac_ops::encoding::npy_array(&vals, 1, 2, 2, SampleType::Float32, true, None);
     let npy_b = npy_array(&vals, 1, 2, 2, SampleType::Float32, true, None);
     assert_eq!(npy_a, npy_b);
-    let gt_opts = GeoTiffWriteOptions::default();
-    assert_eq!(
-        crate::pgstac_ops::encoding::as_geotiff(
-            (npy_a.clone(), "application/x-binary"),
-            true,
-            [0.0, 0.0, 1.0, 1.0],
-            4326,
-            true,
-            gt_opts
-        ),
-        as_geotiff(
-            (npy_b, "application/x-binary"),
-            true,
-            [0.0, 0.0, 1.0, 1.0],
-            4326,
-            true,
-            gt_opts
-        )
-    );
 }
 
 #[test]

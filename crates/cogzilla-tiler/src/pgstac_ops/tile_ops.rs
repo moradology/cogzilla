@@ -24,7 +24,7 @@ use crate::style::Paint;
 use crate::style::resolve::{RescaleSpec, numeric_rescale_at, numeric_rescales};
 
 use super::encoding::{
-    MapAfterFormula, MosaicColormap, as_geotiff, encode_picture, npy_array, one_grey_band,
+    MapAfterFormula, MosaicColormap, encode_picture, npy_array, one_grey_band,
     rescale_byte,
 };
 use super::planes::{Look, PlanesTile, Window, encode_planes_scientific_jxl};
@@ -229,11 +229,32 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
                 jpeg_quality: p.jpeg_quality,
                 return_mask: p.return_mask,
             };
-            return job
+            let made = job
                 .picture(tiler, p.scenes, p.dim as usize, p.dim as usize, &look, |widest, math| {
                     p.output_dtype.unwrap_or_else(|| job.array_kind(widest, math))
                 })
-                .await;
+                .await?;
+            if p.tiff && array {
+                return crate::output::finalize::finalize_staged(
+                    crate::output::finalize::StagedInput::Npy {
+                        bytes: made.0,
+                        width: p.dim,
+                        height: p.dim,
+                    },
+                    crate::output::finalize::FinalDestination::GeoTiff {
+                        grid: crate::output::finalize::FinalGrid {
+                            width: p.dim,
+                            height: p.dim,
+                            bbox: lies,
+                            epsg: 3857,
+                            return_mask: p.return_mask,
+                            tiff_options: p.geotiff_opts,
+                        },
+                        nodata: None,
+                    },
+                );
+            }
+            return Ok(made);
         }
         super::warp_math::validate_asset_as_band(
             p.asset_as_band,
@@ -317,6 +338,26 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
                     bands, dim, kind, p.return_mask, p.rescale, &treq.bands,
                 )?
             };
+            if p.tiff {
+                return crate::output::finalize::finalize_staged(
+                    crate::output::finalize::StagedInput::Npy {
+                        bytes: out,
+                        width: dim as u32,
+                        height: dim as u32,
+                    },
+                    crate::output::finalize::FinalDestination::GeoTiff {
+                        grid: crate::output::finalize::FinalGrid {
+                            width: dim as u32,
+                            height: dim as u32,
+                            bbox: lies,
+                            epsg: 3857,
+                            return_mask: p.return_mask,
+                            tiff_options: p.geotiff_opts,
+                        },
+                        nodata: None,
+                    },
+                );
+            }
             return Ok((out, content_type));
         }
         if first_selection && p.output_dtype.is_some() {
@@ -394,6 +435,26 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
                     p.return_mask,
                     |v| if whole { v.round() } else { v },
                 );
+                if p.tiff {
+                    return crate::output::finalize::finalize_staged(
+                        crate::output::finalize::StagedInput::Npy {
+                            bytes: npy,
+                            width: dim as u32,
+                            height: dim as u32,
+                        },
+                        crate::output::finalize::FinalDestination::GeoTiff {
+                            grid: crate::output::finalize::FinalGrid {
+                                width: dim as u32,
+                                height: dim as u32,
+                                bbox: lies,
+                                epsg: 3857,
+                                return_mask: p.return_mask,
+                                tiff_options: p.geotiff_opts,
+                            },
+                            nodata: None,
+                        },
+                    );
+                }
                 return Ok((npy, content_type));
             }
             let mut fold = create_fold::<f32>(method, p.quality_expr, p.scenes.len(), bands, bands, dim * dim, true, &mut FoldMemory::for_context(tiler.working_mem_configured, &mut fold_lease))?;
@@ -468,6 +529,26 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
                     p.rescale,
                     &treq.bands,
                 )?;
+                if p.tiff {
+                    return crate::output::finalize::finalize_staged(
+                        crate::output::finalize::StagedInput::Npy {
+                            bytes: npy,
+                            width: dim as u32,
+                            height: dim as u32,
+                        },
+                        crate::output::finalize::FinalDestination::GeoTiff {
+                            grid: crate::output::finalize::FinalGrid {
+                                width: dim as u32,
+                                height: dim as u32,
+                                bbox: lies,
+                                epsg: 3857,
+                                return_mask: p.return_mask,
+                                tiff_options: p.geotiff_opts,
+                            },
+                            nodata: None,
+                        },
+                    );
+                }
                 return Ok((npy, content_type));
             }
             if p.output_dtype.is_some() {
@@ -550,7 +631,7 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
         )
     }
     .await;
-    made.map(|made| as_geotiff(made, p.tiff, lies, 3857, p.return_mask, p.geotiff_opts))
+    made
 }
 
 #[cfg(test)]

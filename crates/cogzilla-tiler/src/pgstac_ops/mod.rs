@@ -32,11 +32,10 @@ pub use self::bitemporal_ops::{
 pub use self::crs_mosaic::{
     CrsMosaicParams, compute_part_planes_dims, open_first_scene_cogs, render_crs_bbox_mosaic,
 };
-pub use self::encoding::{GEOTIFF_CONTENT_TYPE, as_geotiff, encode_picture};
+pub use self::encoding::{GEOTIFF_CONTENT_TYPE, encode_picture};
 pub use self::encoding::{
     MAX_COLORMAP_INTERVALS, MapAfterFormula, MosaicColormap, formula_levels, grey_png, npy_array,
-    npy_as_geotiff, one_grey_band, paint_bands, png_of_16_bits, python_float, rescale_byte,
-    rgba_to_npy_u8,
+    one_grey_band, paint_bands, png_of_16_bits, python_float, rescale_byte, rgba_to_npy_u8,
 };
 #[cfg(feature = "native-io")]
 pub use self::planes::{

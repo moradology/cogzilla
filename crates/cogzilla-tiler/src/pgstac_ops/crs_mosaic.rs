@@ -35,7 +35,7 @@ use crate::style::Paint;
 use crate::style::resolve::{StyleInputs, build_render_style};
 
 use super::encoding::{
-    GEOTIFF_CONTENT_TYPE, MapAfterFormula, as_geotiff, encode_picture, npy_array, one_grey_band,
+    GEOTIFF_CONTENT_TYPE, MapAfterFormula, encode_picture, npy_array, one_grey_band,
     rgba_to_npy_u8,
 };
 use super::warp_math::{
@@ -533,18 +533,28 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
         .into_iter()
         .filter_map(DtypeRule::resolve)
         .collect();
-    let wrap_tiff = |made| {
-        if p.tiff_raw_values {
-            as_geotiff(
-                made,
-                p.tiff,
-                p.bbox,
-                p.dst_epsg,
-                p.return_mask,
-                p.geotiff_opts,
+    let finalize_npy = |npy: Bytes| -> Result<(Bytes, &'static str), TilerError> {
+        if p.tiff {
+            crate::output::finalize::finalize_staged(
+                crate::output::finalize::StagedInput::Npy {
+                    bytes: npy,
+                    width: width as u32,
+                    height: height as u32,
+                },
+                crate::output::finalize::FinalDestination::GeoTiff {
+                    grid: crate::output::finalize::FinalGrid {
+                        width: width as u32,
+                        height: height as u32,
+                        bbox: p.bbox,
+                        epsg: p.dst_epsg,
+                        return_mask: p.return_mask,
+                        tiff_options: p.geotiff_opts,
+                    },
+                    nodata: None,
+                },
             )
         } else {
-            made
+            Ok((npy, "application/x-binary"))
         }
     };
     let count_mask = p
@@ -578,7 +588,7 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
                 None,
                 p.return_mask,
             );
-            return Ok(wrap_tiff((npy, "application/x-binary")));
+            return finalize_npy(npy);
         }
         MosaicAcc::FoldF32 {
             fold,
@@ -606,7 +616,7 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
                     ),
                 };
                 let npy = npy_array(&vals, bands, width, height, st, p.return_mask, None);
-                return Ok(wrap_tiff((npy, "application/x-binary")));
+                return finalize_npy(npy);
             }
             selected
                 .and_then(|s| {
@@ -641,10 +651,7 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
     }
     let grey = is_grey(&canvas);
     if p.want_array {
-        return Ok((
-            rgba_to_npy_u8(&canvas, width, height, grey, p.return_mask),
-            "application/x-binary",
-        ));
+        return finalize_npy(rgba_to_npy_u8(&canvas, width, height, grey, p.return_mask));
     }
     let asked = p
         .format
@@ -697,7 +704,7 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
         );
         return Ok((body, made.1));
     }
-    Ok(wrap_tiff(made))
+    Ok(made)
 }
 
 /// Open the COGs of the first scene with `nodata` applied, and report whether any has an alpha

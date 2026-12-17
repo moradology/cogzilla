@@ -1016,8 +1016,25 @@ async fn pgstac_part_preserves_uint8_dispersion_through_npy_and_geotiff() {
         let header = cogzilla_raster::parse_npy_header(&made.0).unwrap();
         assert_eq!(header.descr, "<f8");
         assert_eq!(&made.0[header.data_offset..], &0.5_f64.to_le_bytes());
-        let (bytes, _) =
-            crate::encode::as_geotiff(made, true, bbox, 4326, false, Default::default());
+        let (bytes, _) = crate::output::finalize::finalize_staged(
+            crate::output::finalize::StagedInput::Npy {
+                bytes: made.0,
+                width: 1,
+                height: 1,
+            },
+            crate::output::finalize::FinalDestination::GeoTiff {
+                grid: crate::output::finalize::FinalGrid {
+                    width: 1,
+                    height: 1,
+                    bbox,
+                    epsg: 4326,
+                    return_mask: false,
+                    tiff_options: Default::default(),
+                },
+                nodata: None,
+            },
+        )
+        .unwrap();
         let index = cogzilla_tiff::parse_cog(&bytes).unwrap();
         assert_eq!(index.full_res().sample_type, SampleType::Float64);
         let start = index.full_res().tile_offsets[0] as usize;

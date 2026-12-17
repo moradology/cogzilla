@@ -19,8 +19,7 @@ pub use compat::{
     JxlStyling, OutputInputs, ScientificJxlKind, StacAssetLike, WideJxlSampleType,
     default_band_count, geotiff_render_format, has_source_palette, is_unstyled,
     masked_f32_render_format, parse_ext_format, parse_ext_format_with_quality, reads_type,
-    render_output_format, scientific_jxl_kind, try_wrap_geotiff_fmt,
-    try_wrap_geotiff_fmt_with_nodata, u16_png_render_format, wants_f32_geotiff,
+    render_output_format, scientific_jxl_kind, u16_png_render_format, wants_f32_geotiff,
     wants_scientific_jxl, wants_u16_png, widest_sample_type,
 };
 
@@ -122,16 +121,6 @@ pub fn item_stack_names(
 /// Little-endian Classic TIFF or BigTIFF signature used by the writer.
 pub fn is_geotiff(data: &[u8]) -> bool {
     data.starts_with(b"II*\0") || data.starts_with(b"II+\0")
-}
-
-/// Whether `data` may be an array the renderers wrote in float32: a float32 `.npy`, or a
-/// GeoTIFF (Classic or BigTIFF, whose samples [`array_in_its_type`] reads before retyping).
-pub fn may_be_f32_array(data: &[u8]) -> bool {
-    let npy = data.starts_with(b"\x93NUMPY")
-        && data
-            .get(10..80)
-            .is_some_and(|dict| dict.windows(4).any(|w| w == b"<f4'"));
-    npy || is_geotiff(data)
 }
 
 /// An array the renderers wrote in float32, as `.npy` or as a GeoTIFF, rewritten in `kind`.
@@ -262,14 +251,9 @@ pub(crate) fn apply_miniswhite_visual_rescale(
 mod compat {
     use std::sync::Arc;
 
-    use crate::shims::GeoTiffWriteOptions;
     use bytes::Bytes;
     use cogzilla_kernel::{OutputFormat, ResampleMode};
     use cogzilla_raster::SampleType;
-    #[cfg(feature = "writer")]
-    use cogzilla_tiff::geotiff::{
-        encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options,
-    };
 
     use super::{data_band_count, miniswhite_visual_max, supports_exact_f64_resample};
     use crate::array_type::wider_type;
@@ -809,221 +793,6 @@ mod compat {
         } else {
             geotiff_render_format(fmt, ct, q, source_cog, bands, sample_type, allow_f64)
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn try_wrap_geotiff_fmt(
-        data: Bytes,
-        ct: &'static str,
-        fmt: OutputFormat,
-        w: u32,
-        h: u32,
-        bbox: [f64; 4],
-        epsg: u16,
-        return_mask: bool,
-        tiff_options: GeoTiffWriteOptions,
-    ) -> Result<Bytes, TilerError> {
-        crate::output::finalize::finalize_legacy_output(
-            data,
-            ct,
-            fmt,
-            None,
-            false,
-            w,
-            h,
-            bbox,
-            epsg,
-            85,
-            return_mask,
-            None,
-            tiff_options,
-        )
-        .map(|(bytes, _)| bytes)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn try_wrap_geotiff_fmt_with_nodata(
-        data: Bytes,
-        ct: &'static str,
-        fmt: OutputFormat,
-        jxl_kind: Option<ScientificJxlKind>,
-        w: u32,
-        h: u32,
-        bbox: [f64; 4],
-        epsg: u16,
-        return_mask: bool,
-        nodata: Option<&str>,
-        tiff_options: GeoTiffWriteOptions,
-    ) -> Result<Bytes, TilerError> {
-        let out = if ct == GEOTIFF_CONTENT_TYPE {
-            #[cfg(not(feature = "writer"))]
-            {
-                let _ = (
-                    data,
-                    fmt,
-                    w,
-                    h,
-                    bbox,
-                    epsg,
-                    return_mask,
-                    nodata,
-                    tiff_options,
-                );
-                return Ok(Bytes::new());
-            }
-            #[cfg(feature = "writer")]
-            if matches!(fmt, OutputFormat::NpyF64) {
-                cogzilla_tiff::geotiff::encode_geotiff_from_npy_with_nodata_and_options(
-                    &data,
-                    bbox,
-                    epsg,
-                    return_mask,
-                    nodata,
-                    tiff_options,
-                )
-                .unwrap_or_default()
-            } else if matches!(fmt, OutputFormat::RawF64) {
-                let n_px = (w as usize).saturating_mul(h as usize).max(1);
-                let n_bands = (data.len() / (n_px * 8)).max(1);
-                let vals: Vec<f64> = data
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|&c| f64::from_le_bytes(c))
-                    .collect();
-                cogzilla_tiff::geotiff::write_geotiff_typed_f64_with_options(
-                    &vals,
-                    n_bands,
-                    SampleType::Float64,
-                    cogzilla_tiff::geotiff::GeoTiffGridSpec {
-                        width: w,
-                        height: h,
-                        bbox,
-                        epsg,
-                        return_mask,
-                        options: tiff_options,
-                    },
-                )
-            } else if matches!(fmt, OutputFormat::Npy) {
-                if let Some(tif) = cogzilla_tiff::geotiff::encode_geotiff_from_f32_npy_with_options(
-                    &data,
-                    bbox,
-                    epsg,
-                    return_mask,
-                    tiff_options,
-                ) {
-                    return Ok(tif);
-                }
-                if data.starts_with(b"\x93NUMPY")
-                    && let Some(tif) =
-                        cogzilla_tiff::geotiff::encode_geotiff_from_npy_with_nodata_and_options(
-                            &data,
-                            bbox,
-                            epsg,
-                            return_mask,
-                            nodata,
-                            tiff_options,
-                        )
-                {
-                    return Ok(tif);
-                }
-                encode_geotiff_f32_with_options(w, h, &data, bbox, epsg, return_mask, tiff_options)
-            } else if matches!(fmt, OutputFormat::RawF32) {
-                encode_geotiff_f32_with_options(w, h, &data, bbox, epsg, return_mask, tiff_options)
-            } else {
-                encode_geotiff_rgba_with_options(w, h, &data, bbox, epsg, return_mask, tiff_options)
-            }
-        } else if ct == "image/png" && matches!(fmt, OutputFormat::Npy) {
-            // Require a valid PNG signature + IHDR chunk (minimum PNG is 33+ bytes) so raw f32
-            // buffers (even 1-float `0x474e5089` or 2-float `0x474e5089, 0x0a1a0a0d`) cannot
-            // masquerade as pre-encoded PNG (#3352).
-            if data.len() >= 33
-                && data.starts_with(b"\x89PNG\r\n\x1a\n")
-                && &data[12..16] == b"IHDR"
-            {
-                return Ok(data);
-            }
-            if let Some((shape, start)) = cogzilla_raster::f32_npy_shape(&data)
-                && let [planes, nh, nw] = shape[..]
-                && nh == h as usize
-                && nw == w as usize
-                && planes >= 1
-            {
-                let n_px = nh * nw;
-                let body = &data[start..];
-                if body.len() == planes * n_px * 4 {
-                    let vals: Vec<f32> = body
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|&c| f32::from_le_bytes(c))
-                        .collect();
-                    let has_alpha_plane = return_mask && planes > 1;
-                    let n_bands = planes - usize::from(has_alpha_plane);
-                    if n_bands >= 1 && (n_bands + usize::from(return_mask)) <= 4 {
-                        let alpha_plane = has_alpha_plane.then(|| &vals[n_bands * n_px..]);
-                        return Ok(crate::encode::png_of_16_bits_with_alpha(
-                            &vals[..n_bands * n_px],
-                            n_bands,
-                            nw,
-                            nh,
-                            alpha_plane,
-                            return_mask,
-                        ));
-                    }
-                }
-            }
-            // If a fallback path produced RawF32 instead of Npy, encode it directly rather than
-            // silently returning a blank 16-bit PNG (skip when buffer starts with NPY magic so a
-            // non-f32 NPY header is never misinterpreted as float32 pixels).
-            if !data.starts_with(b"\x93NUMPY")
-                && let Some(png) = png16_from_raw_f32(&data, w, h, return_mask)
-            {
-                return Ok(png);
-            }
-            debug_assert!(
-                false,
-                "wrap_geotiff_fmt: unexpected Npy buffer length {} for {}x{} 16-bit PNG",
-                data.len(),
-                w,
-                h
-            );
-            png_of_16_bits(&[], 1, w.max(1) as usize, h.max(1) as usize, return_mask)
-        } else if ct == "image/png" && matches!(fmt, OutputFormat::RawF32) {
-            if let Some(png) = png16_from_raw_f32(&data, w, h, return_mask) {
-                return Ok(png);
-            }
-            debug_assert!(
-                false,
-                "wrap_geotiff_fmt: unexpected RawF32 buffer length {} for {}x{} 16-bit PNG",
-                data.len(),
-                w,
-                h
-            );
-            png_of_16_bits(&[], 1, w.max(1) as usize, h.max(1) as usize, return_mask)
-        } else if ct == "image/jxl" && matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32) {
-            let kind = jxl_kind.ok_or_else(|| {
-                TilerError::Io(
-                    cogzilla_codec::CodecError::Jxl(
-                        "missing explicit ScientificJxlKind for staged scientific JXL output"
-                            .into(),
-                    )
-                    .into(),
-                )
-            })?;
-            return try_encode_scientific_jxl_from_staged(
-                &data,
-                fmt,
-                kind,
-                w,
-                h,
-                return_mask,
-                nodata,
-            );
-        } else {
-            data
-        };
-        Ok(out)
     }
 
     #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]

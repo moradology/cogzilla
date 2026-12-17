@@ -25,7 +25,7 @@
 //! | Inspect COG metadata & structural validity | [`metadata`], [`metadata::build_cog_info_with_ortho`], [`metadata::build_cog_validate`] |
 //! | Render a styled PNG/WebP/JPEG/NPY tile | [`plan`], [`DatasetReader::render`], [`RenderPlan`], [`RenderStyle`], [`EncodedOutput`] |
 //! | Render XYZ tiles & batches from an opened COG | [`cog`], [`TileRequest`], [`RenderStyle`], [`TilerContext::render_tile_with_ortho`], [`TilerContext::render_tiles_batch`] |
-//! | Encode RGBA, 16-bit PNG, NumPy `.npy` & GeoTIFF buffers | [`encode`], [`encode::encode_rgba_output`], [`encode::png_of_16_bits`], [`encode::npy_as_geotiff`] |
+//! | Encode RGBA, 16-bit PNG, NumPy `.npy` & GeoTIFF buffers | [`encode`], [`encode::encode_rgba_output`], [`encode::png_of_16_bits`] |
 //! | Paint rescaled pixel selections with colormaps & color formulas | [`style`], [`style::Paint`], [`style::rescale_byte`], [`style::formula_levels`] |
 //! | Estimate & cache overview-backed percentile rescale bounds | [`auto_rescale`], [`AutoRescaleCache`], [`auto_rescale::range_from_sketch`], [`auto_rescale::quantile_from_sorted`] |
 //! | Retype float32 NPY/GeoTIFF arrays & inspect band stacks | [`output`], [`output::array_in_its_type`], [`output::data_band_count`], [`output::target_grid_cog`] |
