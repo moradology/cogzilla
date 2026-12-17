@@ -846,7 +846,7 @@ impl GpuBackend {
         let ticket = self.admit()?;
         let active = ticket.active();
         let job = self.prepare_bbox_single_band_f32(cache_key, coords, src, resample, active)?;
-        let raw = self.submit_coalesced_sync(job)?;
+        let raw = self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)?;
         Some(Bytes::from(raw))
     }
 }

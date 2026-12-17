@@ -244,9 +244,8 @@ impl GpuBackend {
             super::local_base(base_col, srcs[0].origin().col),
             super::local_base(base_row, srcs[0].origin().row),
         );
-        let raw = self
-            .coalescer
-            .submit(CoalescedJob::Expr {
+        let raw = self.submit_coalesced_sync(
+            CoalescedJob::Expr {
                 slab,
                 plan,
                 mode: gpu_mode,
@@ -255,8 +254,9 @@ impl GpuBackend {
                 rescale_max: 1.0,
                 lut_u32: [0u32; 256],
                 output: CoalescedOutput::RawF32,
-            })
-            .ok()?;
+            },
+            cogzilla_gpu::WorkClass::Auto,
+        )?;
         Some(Bytes::from(raw))
     }
 

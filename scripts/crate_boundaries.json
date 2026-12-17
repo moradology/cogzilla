@@ -127,16 +127,18 @@
     "url_vocab_in_lib_signatures": 0,
     "frontend_direct_lower_crate_deps": 0
   },
+  "frozen_cogstore_signatures": [
+    "crates/cogzilla-api/src/engine.rs::with_store",
+    "crates/cogzilla-api/src/engine.rs::with_store_and_tile_cache",
+    "crates/cogzilla-py/src/context.rs::cog_store",
+    "crates/cogzilla-py/src/context.rs::current_tiler",
+    "crates/cogzilla-py/src/store.rs::as_native",
+    "crates/cogzilla-py/src/store.rs::native",
+    "crates/cogzilla-tiler/src/context.rs::from_cog_store"
+  ],
   "legacy_caller_allowlists": {
     "ExecutionReceipt::from_render_path": [],
-    "coalescer.submit": [
-      "crates/cogzilla-tiler/src/gpu_backend/dem_terrain.rs::try_render_bbox_dem_shaded_relief_f32_input",
-      "crates/cogzilla-tiler/src/gpu_backend/dem_terrain.rs::try_render_bbox_terrain_f32_input",
-      "crates/cogzilla-tiler/src/gpu_backend/expr_translate.rs::try_render_bbox_instrs_f32",
-      "crates/cogzilla-tiler/src/gpu_backend/mod.rs::submit_coalesced_sync",
-      "crates/cogzilla-tiler/src/gpu_backend/speckle_rgb.rs::try_render_bbox_expr_rgb_f32",
-      "crates/cogzilla-tiler/src/gpu_backend/speckle_rgb.rs::try_render_bbox_lupton_rgb_f32"
-    ],
+    "coalescer.submit": [],
     "may_be_f32_array": [
       "crates/cogzilla-api/src/http/array_resolve.rs::stac_items_array_in_its_type",
       "crates/cogzilla-api/src/http/array_resolve.rs::stac_source_array_in_its_type",

@@ -267,7 +267,7 @@ impl GpuBackend {
         let active = ticket.active();
         let (job, _dst_w, _dst_h) =
             self.prepare_bbox_speckle_f32(cache_key, coords, srcs, speckle, resample, active)?;
-        let raw = self.submit_coalesced_sync(job)?;
+        let raw = self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)?;
         Some(Bytes::from(raw))
     }
 
@@ -400,8 +400,8 @@ impl GpuBackend {
             12,
             active,
         )?;
-        self.coalescer
-            .submit(CoalescedJob::Rgb {
+        self.submit_coalesced_sync(
+            CoalescedJob::Rgb {
                 slab,
                 plan,
                 mode: gpu_mode,
@@ -415,9 +415,10 @@ impl GpuBackend {
                 formula: NO_FORMULA,
                 lupton: Some([params.q, params.stretch]),
                 output: CoalescedOutput::RawF32,
-            })
-            .ok()
-            .map(Bytes::from)
+            },
+            cogzilla_gpu::WorkClass::Auto,
+        )
+        .map(Bytes::from)
     }
 
     /// Dual-`CoordPlan` GPU pansharpening across `(ms_coords, ms_srcs)` (`3..=4` bands) and
@@ -534,7 +535,7 @@ impl GpuBackend {
             },
         };
         if is_float {
-            let raw = self.submit_coalesced_sync(job)?;
+            let raw = self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)?;
             Some(Bytes::from(raw))
         } else {
             self.submit_rgba(job, dst_w, dst_h, req.format, req.return_mask)
@@ -602,7 +603,7 @@ impl GpuBackend {
             },
         };
         if is_float {
-            let raw = self.submit_coalesced_sync(job)?;
+            let raw = self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)?;
             Some(Bytes::from(raw))
         } else {
             self.submit_rgba(job, req.w, req.h, req.format, req.return_mask)
@@ -798,7 +799,8 @@ impl GpuBackend {
         let ticket = self.admit()?;
         let active = ticket.active();
         let job = self.prepare_bbox_multiband_f32(cache_key, coords, srcs, resample, active)?;
-        self.submit_coalesced_sync(job).map(Bytes::from)
+        self.submit_coalesced_sync(job, cogzilla_gpu::WorkClass::Auto)
+            .map(Bytes::from)
     }
 
     /// Attempt GPU-accelerated planar `(3, dst_h, dst_w)` Float32 evaluation for 3-expression
@@ -832,15 +834,16 @@ impl GpuBackend {
             12,
             active,
         )?;
-        self.coalescer
-            .submit(CoalescedJob::ExprRgbF32 {
+        self.submit_coalesced_sync(
+            CoalescedJob::ExprRgbF32 {
                 slab,
                 plan,
                 mode: gpu_mode,
                 instrs,
                 lens,
-            })
-            .ok()
-            .map(Bytes::from)
+            },
+            cogzilla_gpu::WorkClass::Auto,
+        )
+        .map(Bytes::from)
     }
 }

@@ -5035,14 +5035,25 @@ impl GpuCoalescer {
         Ok(())
     }
 
-    /// Submit a job and wait synchronously for its result. Concurrent callers across threads
-    /// are automatically packed into shared GPU command buffers.
-    pub fn submit(&self, job: impl Into<CoalescedSubmission>) -> Result<Vec<u8>, GpuError> {
+    /// Submit a job with an explicit [`WorkClass`] and wait synchronously for its result.
+    /// Concurrent callers across threads are automatically packed into shared GPU command buffers.
+    pub fn submit_with_class(
+        &self,
+        job: impl Into<CoalescedSubmission>,
+        work_class: WorkClass,
+    ) -> Result<Vec<u8>, GpuError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.submit_with_callback(job, move |res| {
+        self.submit_inner(job.into(), work_class, None, move |res| {
             let _ = reply_tx.send(res);
         })?;
         reply_rx.recv().map_err(|_| GpuError::ReplyClosed)?
+    }
+
+    /// Submit a job with [`WorkClass::Auto`] and wait synchronously for its result.
+    /// Kept as a compatibility shim; internal callers should pass an explicit class via
+    /// [`Self::submit_with_class`].
+    pub fn submit(&self, job: impl Into<CoalescedSubmission>) -> Result<Vec<u8>, GpuError> {
+        self.submit_with_class(job, WorkClass::Auto)
     }
 
     pub fn stats(&self) -> CoalescerStats {

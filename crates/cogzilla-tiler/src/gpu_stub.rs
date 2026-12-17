@@ -471,6 +471,7 @@ impl GpuBackend {
         &self,
         _prepared: PreparedGpuBboxJob,
         _direct_npy_mask: Option<bool>,
+        _work_class: crate::gpu_types::GpuWorkClass,
         _admission_guard: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Option<CompletedGpuBboxJob> {
         None

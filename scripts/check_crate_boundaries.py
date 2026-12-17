@@ -600,6 +600,7 @@ def main() -> int:
     legacy_caller_allowlists: dict[str, list[str]] = config.get(
         "legacy_caller_allowlists", {}
     )
+    frozen_cogstore_signatures: list[str] = config.get("frozen_cogstore_signatures", [])
 
     meta = load_cargo_metadata()
     crates_dir = REPO_ROOT / "crates"
@@ -632,6 +633,26 @@ def main() -> int:
             return 2
         if not check_ratchet(ratchet_name, ratchets[ratchet_name], hits, notes):
             ok = False
+
+    if frozen_cogstore_signatures:
+        actual_ids = sorted(
+            f"{h.split(':', 1)[0]}::{h.rsplit('fn ', 1)[1]}"
+            for h in measurements["cogstore_in_non_io_signatures"]
+        )
+        allowed_ids = sorted(frozen_cogstore_signatures)
+        unexpected = sorted(set(actual_ids) - set(allowed_ids))
+        stale = sorted(set(allowed_ids) - set(actual_ids))
+        if unexpected or stale:
+            print("FAIL: Frozen `CogStore` signature allowlist mismatch:")
+            for u in unexpected:
+                print(f"  + unexpected: {u}")
+            for s in stale:
+                print(f"  - stale: {s}")
+            ok = False
+        else:
+            print(
+                f"OK: Frozen `CogStore` signatures: {len(actual_ids)} named integration point(s)"
+            )
 
     legacy_callers = measure_legacy_callers(crates_dir, excluded_paths)
     if not check_legacy_caller_allowlists(legacy_caller_allowlists, legacy_callers):
