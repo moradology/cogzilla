@@ -1,59 +1,6 @@
 use super::*;
-use cogzilla_raster::{AlignedF32Slab, BandData, BlockStats, ComplexMode};
-
-fn make_f32_band(w: u32, h: u32, values: &[f32]) -> DecodedBand {
-    assert_eq!(values.len(), (w * h) as usize);
-    let mut slab = AlignedF32Slab::filled(values.len(), 0.0);
-    slab.as_mut_slice().copy_from_slice(values);
-    let mut min = f32::INFINITY;
-    let mut max = f32::NEG_INFINITY;
-    let mut any_nan = false;
-    let mut any_fin = false;
-    for &v in values {
-        if v.is_nan() {
-            any_nan = true;
-        } else {
-            any_fin = true;
-            min = min.min(v);
-            max = max.max(v);
-        }
-    }
-    DecodedBand {
-        data: BandData::F32(slab),
-        width: w,
-        height: h,
-        stats: BlockStats {
-            all_nodata: !any_fin,
-            no_nodata: !any_nan,
-            min: if any_fin { min } else { 0.0 },
-            max: if any_fin { max } else { 0.0 },
-        },
-    }
-}
-
-fn make_const_band(w: u32, h: u32, val: f32) -> DecodedBand {
-    make_f32_band(w, h, &vec![val; (w * h) as usize])
-}
-
-fn make_complex_band(w: u32, h: u32, re_vals: &[f32], im_vals: &[f32]) -> DecodedBand {
-    assert_eq!(re_vals.len(), (w * h) as usize);
-    assert_eq!(im_vals.len(), (w * h) as usize);
-    let mut re = AlignedF32Slab::filled(re_vals.len(), 0.0);
-    let mut im = AlignedF32Slab::filled(im_vals.len(), 0.0);
-    re.as_mut_slice().copy_from_slice(re_vals);
-    im.as_mut_slice().copy_from_slice(im_vals);
-    DecodedBand {
-        data: BandData::ComplexF32 { re, im },
-        width: w,
-        height: h,
-        stats: BlockStats {
-            all_nodata: false,
-            no_nodata: true,
-            min: 0.0,
-            max: 1.0,
-        },
-    }
-}
+use crate::test_support::{make_complex_band, make_const_band, make_f32_band};
+use cogzilla_raster::{BandData, BlockStats, ComplexMode};
 
 fn default_params<'a>(
     w: usize,

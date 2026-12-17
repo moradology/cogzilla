@@ -2,28 +2,10 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cogzilla_io::MemoryByteStore;
-use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tms::TmsDef;
 
 use crate::pgstac_ops::warp_math::PartSize;
-
-#[allow(clippy::too_many_arguments)]
-fn make_cog(
-    bands: usize,
-    w: u32,
-    h: u32,
-    bbox: [f64; 4],
-    epsg: u16,
-    kind: SampleType,
-    nodata: Option<f64>,
-    pixel_fn: impl Fn(usize, u32, u32) -> f64,
-) -> Vec<u8> {
-    GeoTiffBuilder::new(w, h)
-        .bounds(bbox)
-        .epsg(epsg)
-        .nodata(nodata)
-        .build_typed_f64_fn(kind, bands, pixel_fn)
-}
+use crate::test_support::make_typed_cog_fn as make_cog;
 
 fn noop_unscale(_req: &mut RenderStyle, _cogs: &[Arc<OpenedCog>]) {}
 

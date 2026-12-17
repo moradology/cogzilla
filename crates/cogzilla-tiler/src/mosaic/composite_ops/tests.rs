@@ -3,9 +3,10 @@ use crate::ExprProgram;
 use cogzilla_catalog::{InMemoryCatalog, SceneEntry};
 use cogzilla_io::MemoryByteStore;
 
-use serde_json::json;
-
 use crate::mosaic::catalog_ops::{CatalogFilterParams, ResolvedMosaic};
+use crate::test_support::{
+    bytes_to_f32s as decode_f32_le, bytes_to_f64s as decode_f64_le, rect_polygon,
+};
 
 #[test]
 fn preflight_mosaic_scene_budget_rejects_oversized_first_f64_and_folds_1689() {
@@ -136,36 +137,79 @@ fn simple_paint_fn(
     Ok(rgba)
 }
 
-fn decode_f32_le(bytes: &[u8]) -> Vec<f32> {
-    assert_eq!(bytes.len() % 4, 0);
-    bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
-}
-
-fn decode_f64_le(bytes: &[u8]) -> Vec<f64> {
-    assert_eq!(bytes.len() % 8, 0);
-    bytes
-        .chunks_exact(8)
-        .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
-        .collect()
-}
-
 fn rect_polygon_mask(bbox: [f64; 4]) -> PolygonMask {
-    let [minx, miny, maxx, maxy] = bbox;
-    let gj = json!({
-        "type": "Polygon",
-        "coordinates": [[
-            [minx, miny],
-            [maxx, miny],
-            [maxx, maxy],
-            [minx, maxy],
-            [minx, miny]
-        ]]
-    });
-    let (pm, _) = PolygonMask::from_geojson(&gj).expect("valid polygon");
-    pm
+    rect_polygon(bbox[0], bbox[1], bbox[2], bbox[3]).0
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_composite_styled(
+    tiler: &TilerContext<MemoryByteStore>,
+    scenes: &[Vec<String>],
+    bbox: [f64; 4],
+    w: u32,
+    h: u32,
+    poly_mask: Option<&PolygonMask>,
+    opts: &MosaicBboxCompositeOpts<'_>,
+    fmt: OutputFormat,
+    style: &RenderStyle,
+) -> Result<(Bytes, Vec<String>, Vec<String>), TilerError> {
+    render_mosaic_scenes_bbox_composite(
+        tiler,
+        scenes,
+        bbox,
+        &CrsModel::WGS84,
+        w,
+        h,
+        poly_mask,
+        opts,
+        fmt,
+        "application/octet-stream",
+        |_, _| Ok(style.clone()),
+        |_, _, _| fmt,
+        |_, _| {},
+        |_, _| Ok(None),
+        |_| ResampleMode::Nearest,
+        simple_paint_fn,
+        |b, _, _| Ok(b),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_composite(
+    tiler: &TilerContext<MemoryByteStore>,
+    scenes: &[Vec<String>],
+    bbox: [f64; 4],
+    w: u32,
+    h: u32,
+    poly_mask: Option<&PolygonMask>,
+    opts: &MosaicBboxCompositeOpts<'_>,
+    fmt: OutputFormat,
+) -> Result<(Bytes, Vec<String>, Vec<String>), TilerError> {
+    let style = single_band_style();
+    run_composite_styled(tiler, scenes, bbox, w, h, poly_mask, opts, fmt, &style).await
+}
+
+async fn run_stats(
+    tiler: &TilerContext<MemoryByteStore>,
+    scenes: &[Vec<String>],
+    bbox: [f64; 4],
+    poly_mask: Option<&PolygonMask>,
+    opts: &MosaicStatsOpts<'_>,
+    stats_opts: &StatsOptions,
+    dims: (u32, u32),
+) -> Result<(serde_json::Value, Vec<String>, Vec<String>), TilerError> {
+    compute_mosaic_scenes_statistics_with_fold(
+        tiler,
+        scenes,
+        bbox,
+        poly_mask,
+        opts,
+        stats_opts,
+        |_, _| unreachable!(),
+        |_, _, _| dims,
+    )
+    .await
 }
 
 fn single_band_style() -> RenderStyle {
@@ -181,48 +225,30 @@ async fn bbox_composite_empty_scenes_and_all_unreadable_return_errors() {
     let tiler = TilerContext::new(MemoryByteStore::new(), 4 * 1024 * 1024);
     let opts = default_bbox_opts(Selection::First);
 
-    let err = render_mosaic_scenes_bbox_composite(
+    let err = run_composite(
         &tiler,
         &[],
         [0.0, 0.0, 1.0, 1.0],
-        &CrsModel::WGS84,
         4,
         4,
         None,
         &opts,
         OutputFormat::RawF32,
-        "application/octet-stream",
-        |_, _| Ok(single_band_style()),
-        |_, _, _| OutputFormat::RawF32,
-        |_, _| {},
-        |_, _| Ok(None),
-        |_| ResampleMode::Nearest,
-        simple_paint_fn,
-        |b, _, _| Ok(b),
     )
     .await
     .expect_err("empty scenes must return NotFound");
     assert!(matches!(err, TilerError::NotFound(_)), "got {err:?}");
 
     let missing = vec![vec!["mem://composite_ops_missing_scene.tif".to_string()]];
-    let err = render_mosaic_scenes_bbox_composite(
+    let err = run_composite(
         &tiler,
         &missing,
         [0.0, 0.0, 1.0, 1.0],
-        &CrsModel::WGS84,
         4,
         4,
         None,
         &opts,
         OutputFormat::RawF32,
-        "application/octet-stream",
-        |_, _| Ok(single_band_style()),
-        |_, _, _| OutputFormat::RawF32,
-        |_, _| {},
-        |_, _| Ok(None),
-        |_| ResampleMode::Nearest,
-        simple_paint_fn,
-        |b, _, _| Ok(b),
     )
     .await
     .expect_err("unreadable scenes must return error");
@@ -246,24 +272,15 @@ async fn bbox_composite_empty_scenes_and_all_unreadable_return_errors() {
         (Selection::Mean, OutputFormat::RawF32),
         (Selection::First, OutputFormat::RawRgba),
     ] {
-        let (out, used, failed) = render_mosaic_scenes_bbox_composite(
+        let (out, used, failed) = run_composite(
             &tiler_oob,
             &oob_scenes,
             [50.0, 50.0, 52.0, 52.0],
-            &CrsModel::WGS84,
             2,
             2,
             None,
             &default_bbox_opts(sel),
             fmt,
-            "application/octet-stream",
-            |_, _| Ok(single_band_style()),
-            |_, _, _| fmt,
-            |_, _| {},
-            |_, _| Ok(None),
-            |_| ResampleMode::Nearest,
-            simple_paint_fn,
-            |b, _, _| Ok(b),
         )
         .await
         .unwrap();
@@ -274,24 +291,15 @@ async fn bbox_composite_empty_scenes_and_all_unreadable_return_errors() {
             vec![oob_uri.to_string()],
             vec!["mem://gone.tif".to_string()],
         ];
-        let err = render_mosaic_scenes_bbox_composite(
+        let err = run_composite(
             &tiler_oob,
             &with_missing,
             [50.0, 50.0, 52.0, 52.0],
-            &CrsModel::WGS84,
             2,
             2,
             None,
             &default_bbox_opts(sel),
             fmt,
-            "application/octet-stream",
-            |_, _| Ok(single_band_style()),
-            |_, _, _| fmt,
-            |_, _| {},
-            |_, _| Ok(None),
-            |_| ResampleMode::Nearest,
-            simple_paint_fn,
-            |b, _, _| Ok(b),
         )
         .await
         .unwrap_err();
@@ -474,24 +482,15 @@ async fn bbox_composite_multi_scene_rgba_first_fills_holes_skips_failed_and_earl
     ];
     let opts = default_bbox_opts(Selection::First);
 
-    let (rgba, used, failed) = render_mosaic_scenes_bbox_composite(
+    let (rgba, used, failed) = run_composite(
         &tiler,
         &scenes,
         bbox,
-        &CrsModel::WGS84,
         4,
         2,
         None,
         &opts,
         OutputFormat::RawRgba,
-        "application/octet-stream",
-        |_, _| Ok(single_band_style()),
-        |_, _, _| OutputFormat::RawRgba,
-        |_, _| {},
-        |_, _| Ok(None),
-        |_| ResampleMode::Nearest,
-        simple_paint_fn,
-        |b, _, _| Ok(b),
     )
     .await
     .expect("multi-scene RGBA first should succeed");
@@ -546,24 +545,15 @@ async fn bbox_composite_multi_scene_f64_first_and_npy_f64() {
     let opts = default_bbox_opts(Selection::First);
 
     // RawF64 preserves exact f64 precision and per-(row, col) orientation.
-    let (raw, used, failed) = render_mosaic_scenes_bbox_composite(
+    let (raw, used, failed) = run_composite(
         &tiler,
         &scenes,
         bbox,
-        &CrsModel::WGS84,
         4,
         2,
         None,
         &opts,
         OutputFormat::RawF64,
-        "application/octet-stream",
-        |_, _| Ok(single_band_style()),
-        |_, _, _| OutputFormat::RawF64,
-        |_, _| {},
-        |_, _| Ok(None),
-        |_| ResampleMode::Nearest,
-        simple_paint_fn,
-        |b, _, _| Ok(b),
     )
     .await
     .expect("RawF64 first should succeed");
@@ -582,24 +572,15 @@ async fn bbox_composite_multi_scene_f64_first_and_npy_f64() {
     }
 
     // NpyF64 encodes a valid NumPy header with float64 dtype.
-    let (npy, _, _) = render_mosaic_scenes_bbox_composite(
+    let (npy, _, _) = run_composite(
         &tiler,
         &scenes,
         bbox,
-        &CrsModel::WGS84,
         4,
         2,
         None,
         &opts,
         OutputFormat::NpyF64,
-        "application/x-npy",
-        |_, _| Ok(single_band_style()),
-        |_, _, _| OutputFormat::NpyF64,
-        |_, _| {},
-        |_, _| Ok(None),
-        |_| ResampleMode::Nearest,
-        simple_paint_fn,
-        |b, _, _| Ok(b),
     )
     .await
     .expect("NpyF64 first should succeed");
@@ -629,24 +610,15 @@ async fn bbox_composite_multi_scene_f64_mean_and_count_with_poly_mask() {
 
     // Mean in RawF64: left half = s1(y, x), right half = (s1(y, x) + s2(y, x - 2)) / 2
     let mean_opts = default_bbox_opts(Selection::Mean);
-    let (raw_mean, _, _) = render_mosaic_scenes_bbox_composite(
+    let (raw_mean, _, _) = run_composite(
         &tiler,
         &scenes,
         full_bbox,
-        &CrsModel::WGS84,
         4,
         4,
         None,
         &mean_opts,
         OutputFormat::RawF64,
-        "application/octet-stream",
-        |_, _| Ok(single_band_style()),
-        |_, _, _| OutputFormat::RawF64,
-        |_, _| {},
-        |_, _| Ok(None),
-        |_| ResampleMode::Nearest,
-        simple_paint_fn,
-        |b, _, _| Ok(b),
     )
     .await
     .expect("RawF64 mean should succeed");
@@ -672,24 +644,15 @@ async fn bbox_composite_multi_scene_f64_mean_and_count_with_poly_mask() {
     // Count in RawF64 with poly_mask covering only the bottom half [0, 0, 2, 1].
     let bottom_mask = rect_polygon_mask([0.0, 0.0, 2.0, 1.0]);
     let count_opts = default_bbox_opts(Selection::Count);
-    let (raw_count, _, _) = render_mosaic_scenes_bbox_composite(
+    let (raw_count, _, _) = run_composite(
         &tiler,
         &scenes,
         full_bbox,
-        &CrsModel::WGS84,
         4,
         4,
         Some(&bottom_mask),
         &count_opts,
         OutputFormat::RawF64,
-        "application/octet-stream",
-        |_, _| Ok(single_band_style()),
-        |_, _, _| OutputFormat::RawF64,
-        |_, _| {},
-        |_, _| Ok(None),
-        |_| ResampleMode::Nearest,
-        simple_paint_fn,
-        |b, _, _| Ok(b),
     )
     .await
     .expect("RawF64 count with poly_mask should succeed");
@@ -710,24 +673,15 @@ async fn bbox_composite_multi_scene_f64_mean_and_count_with_poly_mask() {
     }
 
     // Count in NpyF64 uses Uint8 dtype when scenes.len() <= 255.
-    let (npy_count, _, _) = render_mosaic_scenes_bbox_composite(
+    let (npy_count, _, _) = run_composite(
         &tiler,
         &scenes,
         full_bbox,
-        &CrsModel::WGS84,
         4,
         4,
         Some(&bottom_mask),
         &count_opts,
         OutputFormat::NpyF64,
-        "application/x-npy",
-        |_, _| Ok(single_band_style()),
-        |_, _, _| OutputFormat::NpyF64,
-        |_, _| {},
-        |_, _| Ok(None),
-        |_| ResampleMode::Nearest,
-        simple_paint_fn,
-        |b, _, _| Ok(b),
     )
     .await
     .expect("NpyF64 count should succeed");
@@ -757,24 +711,15 @@ async fn bbox_composite_f32_fold_mean_count_poly_mask_npy_and_visual_paint() {
 
     // Mean in RawF32
     let mean_opts = default_bbox_opts(Selection::Mean);
-    let (raw_mean, _, _) = render_mosaic_scenes_bbox_composite(
+    let (raw_mean, _, _) = run_composite(
         &tiler,
         &scenes,
         full_bbox,
-        &CrsModel::WGS84,
         4,
         4,
         None,
         &mean_opts,
         OutputFormat::RawF32,
-        "application/octet-stream",
-        |_, _| Ok(single_band_style()),
-        |_, _, _| OutputFormat::RawF32,
-        |_, _| {},
-        |_, _| Ok(None),
-        |_| ResampleMode::Nearest,
-        simple_paint_fn,
-        |b, _, _| Ok(b),
     )
     .await
     .expect("RawF32 mean should succeed");
@@ -797,24 +742,15 @@ async fn bbox_composite_f32_fold_mean_count_poly_mask_npy_and_visual_paint() {
     }
 
     // Mean in Npy
-    let (npy_mean, _, _) = render_mosaic_scenes_bbox_composite(
+    let (npy_mean, _, _) = run_composite(
         &tiler,
         &scenes,
         full_bbox,
-        &CrsModel::WGS84,
         4,
         4,
         None,
         &mean_opts,
         OutputFormat::Npy,
-        "application/x-npy",
-        |_, _| Ok(single_band_style()),
-        |_, _, _| OutputFormat::Npy,
-        |_, _| {},
-        |_, _| Ok(None),
-        |_| ResampleMode::Nearest,
-        simple_paint_fn,
-        |b, _, _| Ok(b),
     )
     .await
     .expect("Npy mean should succeed");
@@ -823,24 +759,15 @@ async fn bbox_composite_f32_fold_mean_count_poly_mask_npy_and_visual_paint() {
     // Count in RawF32 with poly_mask
     let bottom_mask = rect_polygon_mask([0.0, 0.0, 2.0, 1.0]);
     let count_opts = default_bbox_opts(Selection::Count);
-    let (raw_count, _, _) = render_mosaic_scenes_bbox_composite(
+    let (raw_count, _, _) = run_composite(
         &tiler,
         &scenes,
         full_bbox,
-        &CrsModel::WGS84,
         4,
         4,
         Some(&bottom_mask),
         &count_opts,
         OutputFormat::RawF32,
-        "application/octet-stream",
-        |_, _| Ok(single_band_style()),
-        |_, _, _| OutputFormat::RawF32,
-        |_, _| {},
-        |_, _| Ok(None),
-        |_| ResampleMode::Nearest,
-        simple_paint_fn,
-        |b, _, _| Ok(b),
     )
     .await
     .expect("RawF32 count with poly_mask should succeed");
@@ -858,24 +785,15 @@ async fn bbox_composite_f32_fold_mean_count_poly_mask_npy_and_visual_paint() {
     }
 
     // Mean in visual RawRgba goes through paint_fn + encode_mosaic_rgba_output
-    let (rgba, _, _) = render_mosaic_scenes_bbox_composite(
+    let (rgba, _, _) = run_composite(
         &tiler,
         &scenes,
         full_bbox,
-        &CrsModel::WGS84,
         4,
         4,
         None,
         &mean_opts,
         OutputFormat::RawRgba,
-        "application/octet-stream",
-        |_, _| Ok(single_band_style()),
-        |_, _, _| OutputFormat::RawRgba,
-        |_, _| {},
-        |_, _| Ok(None),
-        |_| ResampleMode::Nearest,
-        simple_paint_fn,
-        |b, _, _| Ok(b),
     )
     .await
     .expect("RawRgba mean should succeed");
@@ -914,24 +832,15 @@ async fn bbox_composite_by_last_band_auto_promotes_and_selects_highest() {
 
     // bidx_empty=true + SingleBand -> auto-promoted to MultiBand([1, 2]) for Selection::LastBandHigh
     let opts = default_bbox_opts(Selection::LastBandHigh);
-    let (raw, _, _) = render_mosaic_scenes_bbox_composite(
+    let (raw, _, _) = run_composite(
         &tiler,
         &scenes,
         bbox,
-        &CrsModel::WGS84,
         4,
         2,
         None,
         &opts,
         OutputFormat::RawF32,
-        "application/octet-stream",
-        |_, _| Ok(single_band_style()),
-        |_, _, _| OutputFormat::RawF32,
-        |_, _| {},
-        |_, _| Ok(None),
-        |_| ResampleMode::Nearest,
-        simple_paint_fn,
-        |b, _, _| Ok(b),
     )
     .await
     .expect("Selection::LastBandHigh should succeed");
@@ -1133,30 +1042,28 @@ async fn compute_stats_with_fold_empty_and_multiscene_first_mean_max_count() {
     let stats_opts = StatsOptions::default();
 
     // Empty scenes -> NotFound
-    let err = compute_mosaic_scenes_statistics_with_fold(
+    let err = run_stats(
         &tiler,
         &[],
         bbox,
         None,
         &default_stats_opts(Selection::First),
         &stats_opts,
-        |_, _| unreachable!(),
-        |_, _, _| (4, 4),
+        (4, 4),
     )
     .await
     .expect_err("empty scenes must fail");
     assert!(matches!(err, TilerError::NotFound(_)));
 
     // Selection::First early-exits after scene 1 fills all pixels
-    let (v_first, used_first, _) = compute_mosaic_scenes_statistics_with_fold(
+    let (v_first, used_first, _) = run_stats(
         &tiler,
         &scenes,
         bbox,
         None,
         &default_stats_opts(Selection::First),
         &stats_opts,
-        |_, _| unreachable!(),
-        |_, _, _| (4, 4),
+        (4, 4),
     )
     .await
     .unwrap();
@@ -1164,15 +1071,14 @@ async fn compute_stats_with_fold_empty_and_multiscene_first_mean_max_count() {
     assert_eq!(v_first["b1"]["mean"], 10.0);
 
     // Selection::Mean averages 10 and 30 -> 20
-    let (v_mean, used_mean, _) = compute_mosaic_scenes_statistics_with_fold(
+    let (v_mean, used_mean, _) = run_stats(
         &tiler,
         &scenes,
         bbox,
         None,
         &default_stats_opts(Selection::Mean),
         &stats_opts,
-        |_, _| unreachable!(),
-        |_, _, _| (4, 4),
+        (4, 4),
     )
     .await
     .unwrap();
@@ -1182,15 +1088,14 @@ async fn compute_stats_with_fold_empty_and_multiscene_first_mean_max_count() {
     assert_eq!(v_mean["b1"]["max"], 20.0);
 
     // Selection::Highest picks 30
-    let (v_max, _, _) = compute_mosaic_scenes_statistics_with_fold(
+    let (v_max, _, _) = run_stats(
         &tiler,
         &scenes,
         bbox,
         None,
         &default_stats_opts(Selection::Highest),
         &stats_opts,
-        |_, _| unreachable!(),
-        |_, _, _| (4, 4),
+        (4, 4),
     )
     .await
     .unwrap();
@@ -1198,15 +1103,14 @@ async fn compute_stats_with_fold_empty_and_multiscene_first_mean_max_count() {
     assert_eq!(v_max["b1"]["min"], 30.0);
 
     // Selection::Count reports 2.0 per pixel with description "count"
-    let (v_count, _, _) = compute_mosaic_scenes_statistics_with_fold(
+    let (v_count, _, _) = run_stats(
         &tiler,
         &scenes,
         bbox,
         None,
         &default_stats_opts(Selection::Count),
         &stats_opts,
-        |_, _| unreachable!(),
-        |_, _, _| (4, 4),
+        (4, 4),
     )
     .await
     .unwrap();
@@ -1237,15 +1141,14 @@ async fn compute_stats_with_fold_f64_precision_and_grid_polygon_mask() {
 
     // Global f64 fold stats: mean over all (y in 0..4, x in 0..4) of base + 10*y + x + 0.25
     // = base + 15.0 + 1.5 + 0.25 = 1_000_000_016.75.
-    let (v_global, _, _) = compute_mosaic_scenes_statistics_with_fold(
+    let (v_global, _, _) = run_stats(
         &tiler,
         &scenes,
         bbox,
         None,
         &default_stats_opts(Selection::Mean),
         &stats_opts,
-        |_, _| unreachable!(),
-        |_, _, _| (4, 4),
+        (4, 4),
     )
     .await
     .unwrap();
@@ -1264,15 +1167,14 @@ async fn compute_stats_with_fold_f64_precision_and_grid_polygon_mask() {
     let mut opts_poly = default_stats_opts(Selection::Mean);
     opts_poly.width = Some(4);
     opts_poly.height = Some(4);
-    let (v_poly, _, _) = compute_mosaic_scenes_statistics_with_fold(
+    let (v_poly, _, _) = run_stats(
         &tiler,
         &scenes,
         bbox,
         Some(&poly),
         &opts_poly,
         &stats_opts,
-        |_, _| unreachable!(),
-        |_, _, _| (4, 4),
+        (4, 4),
     )
     .await
     .unwrap();
@@ -1288,15 +1190,14 @@ async fn compute_stats_with_fold_f64_precision_and_grid_polygon_mask() {
     // With area_weighted=false, rows 2 and 3 have equal weight -> exact 1_000_000_025.75.
     let mut unweighted_stats_opts = stats_opts.clone();
     unweighted_stats_opts.area_weighted = false;
-    let (v_poly_unweighted, _, _) = compute_mosaic_scenes_statistics_with_fold(
+    let (v_poly_unweighted, _, _) = run_stats(
         &tiler,
         &scenes,
         bbox,
         Some(&poly),
         &opts_poly,
         &unweighted_stats_opts,
-        |_, _| unreachable!(),
-        |_, _, _| (4, 4),
+        (4, 4),
     )
     .await
     .unwrap();
@@ -1321,15 +1222,14 @@ async fn compute_stats_with_fold_native_exact_polygon_degenerate_bbox_and_oob() 
 
     // Native exact mosaic fold fast path (poly_mask=Some, width/height=None, single-asset scenes)
     let poly = rect_polygon_mask([0.25, 0.25, 1.75, 1.75]);
-    let (v_exact, used_exact, _) = compute_mosaic_scenes_statistics_with_fold(
+    let (v_exact, used_exact, _) = run_stats(
         &tiler,
         &scenes,
         [0.25, 0.25, 1.75, 1.75],
         Some(&poly),
         &default_stats_opts(Selection::Mean),
         &stats_opts,
-        |_, _| unreachable!(),
-        |_, _, _| (4, 4),
+        (4, 4),
     )
     .await
     .unwrap();
@@ -1341,15 +1241,14 @@ async fn compute_stats_with_fold_native_exact_polygon_degenerate_bbox_and_oob() 
     );
 
     // Degenerate point bbox expands by 0.5 pixel and still computes valid stats
-    let (v_pt, _, _) = compute_mosaic_scenes_statistics_with_fold(
+    let (v_pt, _, _) = run_stats(
         &tiler,
         &scenes,
         [1.0, 1.0, 1.0, 1.0],
         None,
         &default_stats_opts(Selection::First),
         &stats_opts,
-        |_, _| unreachable!(),
-        |_, _, _| (1, 1),
+        (1, 1),
     )
     .await
     .unwrap();
@@ -1362,15 +1261,14 @@ async fn compute_stats_with_fold_native_exact_polygon_degenerate_bbox_and_oob() 
     let mut oob_opts = default_stats_opts(Selection::Mean);
     oob_opts.width = Some(4);
     oob_opts.height = Some(4);
-    let (v_oob, used_oob, _) = compute_mosaic_scenes_statistics_with_fold(
+    let (v_oob, used_oob, _) = run_stats(
         &tiler,
         &scenes,
         oob_bbox,
         Some(&oob_mask),
         &oob_opts,
         &stats_opts,
-        |_, _| unreachable!(),
-        |_, _, _| (4, 4),
+        (4, 4),
     )
     .await
     .unwrap();
@@ -1378,15 +1276,14 @@ async fn compute_stats_with_fold_native_exact_polygon_degenerate_bbox_and_oob() 
     assert_eq!(v_oob["b1"]["count"], 0.0);
 
     // Out-of-bounds bbox without poly_mask -> NotFound
-    let err = compute_mosaic_scenes_statistics_with_fold(
+    let err = run_stats(
         &tiler,
         &scenes,
         oob_bbox,
         None,
         &default_stats_opts(Selection::Mean),
         &stats_opts,
-        |_, _| unreachable!(),
-        |_, _, _| (4, 4),
+        (4, 4),
     )
     .await
     .expect_err("OOB without poly_mask must return NotFound");
@@ -1565,33 +1462,10 @@ async fn composite_bbox_and_stats_parity_quality_expr_mixed_dtype_and_last_asset
         fmt: OutputFormat,
         style: RenderStyle,
     ) -> bytes::Bytes {
-        let ct = if matches!(fmt, OutputFormat::NpyF64) {
-            "application/x-npy"
-        } else {
-            "application/octet-stream"
-        };
-        render_mosaic_scenes_bbox_composite(
-            tiler,
-            scenes,
-            bbox,
-            &CrsModel::WGS84,
-            4,
-            4,
-            None,
-            opts,
-            fmt,
-            ct,
-            |_, _| Ok(style.clone()),
-            |_, _, _| fmt,
-            |_, _| {},
-            |_, _| Ok(None),
-            |_| ResampleMode::Nearest,
-            simple_paint_fn,
-            |b, _, _| Ok(b),
-        )
-        .await
-        .unwrap()
-        .0
+        run_composite_styled(tiler, scenes, bbox, 4, 4, None, opts, fmt, &style)
+            .await
+            .unwrap()
+            .0
     }
 
     let store = MemoryByteStore::new();
@@ -1809,24 +1683,15 @@ async fn configured_first_mosaic_admits_scene_and_aborts_on_budget_denial() {
     for (side, limit) in [(2, 84), (2048, 1024)] {
         let budget = Arc::new(cogzilla_rt::WorkingMemoryBudget::new(limit));
         let tiler = TilerContext::new(store.clone(), 1024).with_working_mem(budget.clone());
-        let result = render_mosaic_scenes_bbox_composite(
+        let result = run_composite(
             &tiler,
             &scenes,
             bbox,
-            &CrsModel::WGS84,
             side,
             side,
             None,
             &default_bbox_opts(Selection::First),
             OutputFormat::NpyF64,
-            "application/x-npy",
-            |_, _| Ok(single_band_style()),
-            |_, _, _| OutputFormat::NpyF64,
-            |_, _| {},
-            |_, _| Ok(None),
-            |_| ResampleMode::Nearest,
-            simple_paint_fn,
-            |b, _, _| Ok(b),
         )
         .await;
         // One f64 accumulator, one raw scene, fill mask and carried f32 alpha.
@@ -2154,24 +2019,15 @@ async fn mosaic_first_typed_canvas_widens_only_for_reached_scenes() {
             vec![second.to_string()],
             vec!["mem://unreachable.tif".into()],
         ];
-        let (bytes, used, failed) = render_mosaic_scenes_bbox_composite(
+        let (bytes, used, failed) = run_composite(
             &tiler,
             &scenes,
             bbox,
-            &CrsModel::WGS84,
             2,
             2,
             None,
             &opts,
             OutputFormat::NpyF64,
-            "application/x-npy",
-            |_, _| Ok(single_band_style()),
-            |_, _, _| OutputFormat::NpyF64,
-            |_, _| {},
-            |_, _| Ok(None),
-            |_| ResampleMode::Nearest,
-            simple_paint_fn,
-            |b, _, _| Ok(b),
         )
         .await
         .unwrap();

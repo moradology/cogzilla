@@ -12,6 +12,9 @@ use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 
 use crate::ortho::OrthoOptions;
 use crate::plan::{ContourExtractSpec, VectorExtractMode};
+use crate::test_support::{
+    bytes_to_f32s as decode_f32s, bytes_to_f64s as decode_f64s, npy_header_str, wgs84_ref,
+};
 
 #[allow(clippy::too_many_arguments)]
 fn make_typed_cog(
@@ -61,46 +64,9 @@ fn default_req<'a>(
     format: OutputFormat,
     ortho: &'a OrthoOptions,
 ) -> BboxRenderRequest<'a> {
-    BboxRenderRequest {
-        bbox,
-        dst_crs,
-        native_preview: false,
-        width,
-        height,
-        poly_mask: None,
-        style,
-        resample: ResampleMode::Nearest,
-        format,
-        nodata_override: None,
-        custom_lut: None,
-        color_formula: None,
-        return_mask: false,
-        unscale: false,
-        ortho,
-    }
-}
-
-fn decode_f32s(bytes: &[u8]) -> Vec<f32> {
-    assert_eq!(bytes.len() % 4, 0, "expected f32-aligned payload");
-    bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect()
-}
-
-fn decode_f64s(bytes: &[u8]) -> Vec<f64> {
-    assert_eq!(bytes.len() % 8, 0, "expected f64-aligned payload");
-    bytes
-        .chunks_exact(8)
-        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
-        .collect()
-}
-
-fn npy_header_str(bytes: &[u8]) -> String {
-    assert!(bytes.len() >= 10, "npy too short");
-    assert_eq!(&bytes[..6], b"\x93NUMPY", "missing NPY magic");
-    let header_len = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
-    String::from_utf8(bytes[10..10 + header_len].to_vec()).expect("utf8 npy header")
+    BboxRenderRequest::test_default(bbox, width, height, style, format)
+        .dst_crs(dst_crs)
+        .ortho(ortho)
 }
 
 fn sample_linear_rpc() -> RpcCoeffs {
@@ -429,10 +395,10 @@ fn estimate_bbox_working_bytes_clamps_dims_and_accounts_for_mask_and_exact_f64()
     );
     // Representation-aware ExactCoords accounting (#3398): separable axes reserve 16*(W+H)
     // (128 KiB at 4096^2) vs dense 16*W*H (256 MiB at 4096^2).
-    let axes = estimate_bbox_working_bytes_with_coords(4096, 4096, &style, true, false, false, 0)
-        .unwrap();
-    let dense = estimate_bbox_working_bytes_with_coords(4096, 4096, &style, true, true, false, 0)
-        .unwrap();
+    let axes =
+        estimate_bbox_working_bytes_with_coords(4096, 4096, &style, true, false, false, 0).unwrap();
+    let dense =
+        estimate_bbox_working_bytes_with_coords(4096, 4096, &style, true, true, false, 0).unwrap();
     assert_eq!(dense - axes, 4096 * 4096 * 16 - (4096 + 4096) * 16);
 }
 
@@ -732,10 +698,7 @@ async fn exact_f64_single_cog_preserves_precision_for_raw_f64_and_npy_f64() {
     );
 
     // NpyF64 emits a valid <f8 NumPy array
-    let npy_req = BboxRenderRequest {
-        format: OutputFormat::NpyF64,
-        ..req
-    };
+    let npy_req = req.with_format(OutputFormat::NpyF64);
     let npy = render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(&cog), &npy_req)
         .await
         .unwrap();
@@ -792,23 +755,13 @@ async fn uint64_value_selecting_reads_and_stacks_preserve_low_bit() {
             .collect::<Vec<_>>()
     };
     for mode in [ResampleMode::Nearest, ResampleMode::Min, ResampleMode::Max] {
-        let req = BboxRenderRequest {
-            resample: mode,
-            ..req
-        };
+        let req = req.resample(mode);
         let single = single_style(1);
         assert_eq!(
             payload(
-                render_same_grid_bbox_with_ortho(
-                    &ctx,
-                    &cogs[..1],
-                    &BboxRenderRequest {
-                        style: &single,
-                        ..req
-                    }
-                )
-                .await
-                .unwrap()
+                render_same_grid_bbox_with_ortho(&ctx, &cogs[..1], &req.with_style(&single))
+                    .await
+                    .unwrap()
             ),
             [exact]
         );
@@ -898,7 +851,6 @@ async fn averages_use_clipped_and_rotated_pixel_edges() {
         f: 0.,
     });
     let style = single_style(1);
-    let ortho = OrthoOptions::default();
     for (cog, bbox, width, value) in [
         (&five, [-4., 0., 1., 1.], 1, 5.),
         (&five, [-4., 0., 6., 1.], 2, 5.),
@@ -906,10 +858,8 @@ async fn averages_use_clipped_and_rotated_pixel_edges() {
         (&shear, [0., 0., 1., 2.], 1, 0.),
     ] {
         for format in [OutputFormat::RawF32, OutputFormat::RawF64] {
-            let req = BboxRenderRequest {
-                resample: ResampleMode::Average,
-                ..default_req(bbox, wgs84_ref(), width, 1, &style, format, &ortho)
-            };
+            let req = BboxRenderRequest::test_default(bbox, width, 1, &style, format)
+                .resample(ResampleMode::Average);
             let bytes = render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(cog), &req)
                 .await
                 .unwrap();
@@ -1023,14 +973,11 @@ async fn rpc_samples_isolated_relief_and_pansharpen_uses_requested_height() {
             rpc_height: Some(height),
             ..Default::default()
         };
-        let req = BboxRenderRequest {
-            bbox: [0., 0., 1. / 256., 1. / 256.],
-            width: 1,
-            height: 1,
-            style: &sharpen,
-            ortho: &ortho,
-            ..req
-        };
+        let req = req
+            .with_bbox([0., 0., 1. / 256., 1. / 256.])
+            .with_dims(1, 1)
+            .with_style(&sharpen)
+            .ortho(&ortho);
         let raw = crate::bbox::mixed_grid::render_mixed_grid_bbox_with_ortho(
             &ctx,
             &[rgb.clone(), rgb.clone(), rgb.clone(), pan.clone()],
@@ -1104,10 +1051,7 @@ async fn exact_f64_multi_cog_promotes_sample_types_and_encodes_raw_and_npy() {
     assert_eq!(&vals[4..], &i16_vals[..]);
 
     // NpyF64 promotes Uint16 + Int16 -> Int32 (<i4)
-    let npy_req = BboxRenderRequest {
-        format: OutputFormat::NpyF64,
-        ..raw_req
-    };
+    let npy_req = raw_req.with_format(OutputFormat::NpyF64);
     let npy = render_same_grid_bbox_with_ortho(&ctx, &cogs, &npy_req)
         .await
         .unwrap();
@@ -1118,12 +1062,10 @@ async fn exact_f64_multi_cog_promotes_sample_types_and_encodes_raw_and_npy() {
     );
 
     // NpyF64 with return_mask=true and Bilinear resampling (triggers resampled rounding)
-    let npy_mask_req = BboxRenderRequest {
-        format: OutputFormat::NpyF64,
-        resample: ResampleMode::Bilinear,
-        return_mask: true,
-        ..raw_req
-    };
+    let npy_mask_req = raw_req
+        .with_format(OutputFormat::NpyF64)
+        .resample(ResampleMode::Bilinear)
+        .return_mask(true);
     let npy_mask = render_same_grid_bbox_with_ortho(&ctx, &cogs, &npy_mask_req)
         .await
         .unwrap();
@@ -1168,18 +1110,9 @@ async fn raw_f64_unscale_and_styled_f32_fallbacks() {
     };
 
     // Direct unscaled RawF64 preserves the source values with the default scale/offset.
-    let unscale_req = BboxRenderRequest {
-        unscale: true,
-        ..default_req(
-            [0.0, 0.0, 4.0, 4.0],
-            wgs84_ref(),
-            4,
-            4,
-            &style,
-            OutputFormat::RawF64,
-            &ortho,
-        )
-    };
+    let unscale_req =
+        BboxRenderRequest::test_default([0.0, 0.0, 4.0, 4.0], 4, 4, &style, OutputFormat::RawF64)
+            .unscale(true);
     let raw_unscale =
         render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(&cog), &unscale_req)
             .await
@@ -1188,18 +1121,9 @@ async fn raw_f64_unscale_and_styled_f32_fallbacks() {
 
     // color_formula.is_some() bypasses exact_f64, computes in f32, and widens to true RawF64 (128 bytes)
     let cf = ColorFormula::parse("Gamma RGB 2.0").unwrap();
-    let cf_req = BboxRenderRequest {
-        color_formula: Some(&cf),
-        ..default_req(
-            [0.0, 0.0, 4.0, 4.0],
-            wgs84_ref(),
-            4,
-            4,
-            &style,
-            OutputFormat::RawF64,
-            &ortho,
-        )
-    };
+    let cf_req =
+        BboxRenderRequest::test_default([0.0, 0.0, 4.0, 4.0], 4, 4, &style, OutputFormat::RawF64)
+            .styling(None, Some(&cf));
     let raw_cf = render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(&cog), &cf_req)
         .await
         .unwrap();
@@ -1336,18 +1260,9 @@ async fn render_bbox_reprojects_between_wgs84_and_epsg3857_and_supports_native_p
     );
 
     // native_preview=true skips normalize_render_bbox even for degenerate [0, 0, 0, 0] bbox
-    let req_native = BboxRenderRequest {
-        native_preview: true,
-        ..default_req(
-            [0.0, 0.0, 0.0, 0.0],
-            wgs84_ref(),
-            5,
-            5,
-            &style,
-            OutputFormat::RawF32,
-            &ortho,
-        )
-    };
+    let req_native =
+        BboxRenderRequest::test_default([0.0, 0.0, 0.0, 0.0], 5, 5, &style, OutputFormat::RawF32)
+            .native_preview();
     let out_native = decode_f32s(
         &render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(&geo_cog), &req_native)
             .await
@@ -1416,10 +1331,7 @@ async fn render_bbox_resampling_and_overview_ifd_selection() {
         OutputFormat::RawF32,
         &ortho,
     );
-    let req_bl = BboxRenderRequest {
-        resample: ResampleMode::Bilinear,
-        ..req_nn
-    };
+    let req_bl = req_nn.resample(ResampleMode::Bilinear);
     let nn = decode_f32s(
         &render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(&small), &req_nn)
             .await
@@ -1506,10 +1418,7 @@ async fn render_bbox_nodata_override_alpha_formats_color_formula_and_custom_lut(
     assert_eq!(vals[3], 200.0);
 
     // nodata_override=Some(10.0) masks pixel 1 (replacing embedded nodata)
-    let req_nd = BboxRenderRequest {
-        nodata_override: Some(10.0),
-        ..req
-    };
+    let req_nd = req.nodata(Some(10.0));
     let vals_nd = decode_f32s(
         &render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(&cog), &req_nd)
             .await
@@ -1522,11 +1431,7 @@ async fn render_bbox_nodata_override_alpha_formats_color_formula_and_custom_lut(
     let png_alpha = render_same_grid_bbox_with_ortho(
         &ctx,
         std::slice::from_ref(&cog),
-        &BboxRenderRequest {
-            format: OutputFormat::Png,
-            return_mask: true,
-            ..req
-        },
+        &req.with_format(OutputFormat::Png).return_mask(true),
     )
     .await
     .unwrap();
@@ -1535,11 +1440,7 @@ async fn render_bbox_nodata_override_alpha_formats_color_formula_and_custom_lut(
     let png_no_alpha = render_same_grid_bbox_with_ortho(
         &ctx,
         std::slice::from_ref(&cog),
-        &BboxRenderRequest {
-            format: OutputFormat::Png,
-            return_mask: false,
-            ..req
-        },
+        &req.with_format(OutputFormat::Png).return_mask(false),
     )
     .await
     .unwrap();
@@ -1554,10 +1455,7 @@ async fn render_bbox_nodata_override_alpha_formats_color_formula_and_custom_lut(
         let jpeg = render_same_grid_bbox_with_ortho(
             &ctx,
             std::slice::from_ref(&cog),
-            &BboxRenderRequest {
-                format: OutputFormat::Jpeg { quality: 85 },
-                ..req
-            },
+            &req.with_format(OutputFormat::Jpeg { quality: 85 }),
         )
         .await
         .unwrap();
@@ -1567,11 +1465,7 @@ async fn render_bbox_nodata_override_alpha_formats_color_formula_and_custom_lut(
     let rgba = render_same_grid_bbox_with_ortho(
         &ctx,
         std::slice::from_ref(&cog),
-        &BboxRenderRequest {
-            format: OutputFormat::RawRgba,
-            return_mask: true,
-            ..req
-        },
+        &req.with_format(OutputFormat::RawRgba).return_mask(true),
     )
     .await
     .unwrap();
@@ -1583,10 +1477,7 @@ async fn render_bbox_nodata_override_alpha_formats_color_formula_and_custom_lut(
     let npy = render_same_grid_bbox_with_ortho(
         &ctx,
         std::slice::from_ref(&cog),
-        &BboxRenderRequest {
-            format: OutputFormat::Npy,
-            ..req
-        },
+        &req.with_format(OutputFormat::Npy),
     )
     .await
     .unwrap();
@@ -1604,13 +1495,9 @@ async fn render_bbox_nodata_override_alpha_formats_color_formula_and_custom_lut(
     let png_styled = render_same_grid_bbox_with_ortho(
         &ctx,
         std::slice::from_ref(&cog),
-        &BboxRenderRequest {
-            format: OutputFormat::Png,
-            return_mask: true,
-            color_formula: Some(&cf),
-            custom_lut: Some(&lut),
-            ..req
-        },
+        &req.with_format(OutputFormat::Png)
+            .return_mask(true)
+            .styling(Some(&lut), Some(&cf)),
     )
     .await
     .unwrap();
@@ -1639,7 +1526,6 @@ async fn render_bbox_polygon_mask_clips_pixels_and_enforces_work_budget() {
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let cog = ctx.open_cog("mem://poly.tif").await.unwrap();
     let style = single_style(1);
-    let ortho = OrthoOptions::default();
 
     // Polygon covering only the right half x in [4, 8], y in [0, 8]
     let (poly_right, _) = PolygonMask::from_geojson(&serde_json::json!({
@@ -1647,18 +1533,9 @@ async fn render_bbox_polygon_mask_clips_pixels_and_enforces_work_budget() {
         "coordinates": [[[4.0, 0.0], [8.0, 0.0], [8.0, 8.0], [4.0, 8.0], [4.0, 0.0]]]
     }))
     .unwrap();
-    let req = BboxRenderRequest {
-        poly_mask: Some(&poly_right),
-        ..default_req(
-            [0.0, 0.0, 8.0, 8.0],
-            wgs84_ref(),
-            8,
-            8,
-            &style,
-            OutputFormat::RawF32,
-            &ortho,
-        )
-    };
+    let req =
+        BboxRenderRequest::test_default([0.0, 0.0, 8.0, 8.0], 8, 8, &style, OutputFormat::RawF32)
+            .poly_mask(Some(&poly_right));
     let vals = decode_f32s(
         &render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(&cog), &req)
             .await
@@ -1695,12 +1572,7 @@ async fn render_bbox_polygon_mask_clips_pixels_and_enforces_work_budget() {
         "coordinates": [ring]
     }))
     .unwrap();
-    let heavy_req = BboxRenderRequest {
-        poly_mask: Some(&heavy_poly),
-        width: 4096,
-        height: 4096,
-        ..req
-    };
+    let heavy_req = req.poly_mask(Some(&heavy_poly)).with_dims(4096, 4096);
     let err = render_same_grid_bbox_preleased(&ctx, std::slice::from_ref(&cog), &heavy_req, None)
         .await
         .unwrap_err();
@@ -1870,11 +1742,6 @@ fn estimate_bbox_working_bytes(
     )
 }
 
-fn wgs84_ref() -> &'static CrsModel {
-    static W: std::sync::OnceLock<CrsModel> = std::sync::OnceLock::new();
-    W.get_or_init(|| CrsModel::WGS84)
-}
-
 fn web_mercator_ref() -> &'static CrsModel {
     static M: std::sync::OnceLock<CrsModel> = std::sync::OnceLock::new();
     M.get_or_init(|| CrsModel::WEB_MERCATOR)
@@ -1902,12 +1769,8 @@ async fn render_hpm_ones(
         rescale_min: [0.; 3],
         rescale_max: [255.; 3],
     };
-    let ortho = OrthoOptions::default();
-    let req = BboxRenderRequest {
-        width,
-        height,
-        ..default_req(bbox, dst_crs, 1, 1, &style, OutputFormat::RawF32, &ortho)
-    };
+    let req = BboxRenderRequest::test_default(bbox, width, height, &style, OutputFormat::RawF32)
+        .dst_crs(dst_crs);
     decode_f32s(
         &render_same_grid_bbox_with_ortho(&ctx, &cogs, &req)
             .await

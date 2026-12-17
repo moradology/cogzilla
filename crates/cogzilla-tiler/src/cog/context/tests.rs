@@ -1,23 +1,9 @@
 use super::*;
+use crate::test_support::make_const_band;
 
-use cogzilla_codec::{DecodedBand, DecodedTile};
+use cogzilla_codec::DecodedTile;
 use cogzilla_io::MemoryByteStore;
 use cogzilla_proj::TileCoord;
-use cogzilla_raster::{AlignedF32Slab, BandData, BlockStats};
-
-fn make_const_band(w: u32, h: u32, val: f32) -> DecodedBand {
-    DecodedBand {
-        data: BandData::F32(AlignedF32Slab::filled((w * h) as usize, val)),
-        width: w,
-        height: h,
-        stats: BlockStats {
-            all_nodata: false,
-            no_nodata: true,
-            min: val,
-            max: val,
-        },
-    }
-}
 
 #[allow(clippy::too_many_arguments)]
 fn make_uncompressed_cog(

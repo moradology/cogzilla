@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile};
+use cogzilla_codec::{BandData, DecodedBand, DecodedTile};
 use cogzilla_io::{MAX_BLOCKS_PER_REQUEST, MemoryByteStore, OpenedCog};
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;
@@ -16,23 +16,7 @@ use crate::error::TilerError;
 
 use super::{ResolveCogGridRequest, ResolvedCogGrid, resolve_cog_grid_for_bbox};
 use crate::plan::stack::BoundPlanes;
-
-fn make_f32_band(w: u32, h: u32, vals: &[f32]) -> DecodedBand {
-    assert_eq!(vals.len(), (w * h) as usize);
-    let mut slab = AlignedF32Slab::new_uninit(vals.len());
-    slab.as_mut_slice().copy_from_slice(vals);
-    DecodedBand {
-        data: BandData::F32(slab),
-        width: w,
-        height: h,
-        stats: BlockStats {
-            all_nodata: false,
-            no_nodata: vals.iter().all(|v| v.is_finite()),
-            min: vals.iter().copied().fold(f32::INFINITY, f32::min),
-            max: vals.iter().copied().fold(f32::NEG_INFINITY, f32::max),
-        },
-    }
-}
+use crate::test_support::{make_f32_band, wgs84_ref};
 
 fn band_first_f32(band: &DecodedBand) -> f32 {
     match &band.data {
@@ -848,9 +832,4 @@ async fn resolve_exceeding_max_blocks_per_request_errors_single_planar_and_multi
         TilerError::BadRequest(msg) => assert!(msg.contains("exceeding limit"), "{msg}"),
         other => panic!("expected BadRequest, got {other:?}"),
     }
-}
-
-fn wgs84_ref() -> &'static CrsModel {
-    static W: std::sync::OnceLock<CrsModel> = std::sync::OnceLock::new();
-    W.get_or_init(|| CrsModel::WGS84)
 }

@@ -1,59 +1,15 @@
 use super::*;
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::DemAlgorithm;
 use cogzilla_raster::SpeckleAlgorithm;
 
-use crate::stac::{StacAssetMeta, StacItem};
-
-fn make_f32_cog(
-    bands: usize,
-    w: u32,
-    h: u32,
-    bbox: [f64; 4],
-    epsg: u16,
-    pixel_fn: impl Fn(usize, u32, u32) -> f32,
-) -> Vec<u8> {
-    cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
-        .bounds(bbox)
-        .epsg(epsg)
-        .build_f32_fn(bands, pixel_fn)
-}
+use crate::stac::StacItem;
+use crate::test_support::{make_f32_cog_fn as make_f32_cog, rect_polygon};
 
 fn make_stac_item(id: &str, bbox: Option<[f64; 4]>, asset_names: &[&str]) -> Arc<StacItem> {
-    let mut assets = BTreeMap::new();
-    for &name in asset_names {
-        assets.insert(
-            name.to_string(),
-            StacAssetMeta::cog(format!("mem://stac_server_ops_item_{id}_{name}.tif")),
-        );
-    }
-    Arc::new(StacItem {
-        id: id.to_string(),
-        bbox,
-        geometry: None,
-        assets,
-        cube_data_variables: Vec::new(),
-        renders: BTreeMap::new(),
-        item_rpc: None,
-        rpc_sidecar_href: None,
-    })
-}
-
-fn rect_polygon(min_lon: f64, min_lat: f64, max_lon: f64, max_lat: f64) -> (PolygonMask, [f64; 4]) {
-    PolygonMask::from_geojson(&json!({
-        "type": "Polygon",
-        "coordinates": [[
-            [min_lon, min_lat],
-            [max_lon, min_lat],
-            [max_lon, max_lat],
-            [min_lon, max_lat],
-            [min_lon, min_lat]
-        ]]
-    }))
-    .expect("valid polygon geojson")
+    crate::test_support::make_stac_item(id, "stac_server_ops_item", bbox, None, asset_names)
 }
 
 #[test]

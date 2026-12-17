@@ -7,66 +7,13 @@ use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormapLookup, DemAlgorithm, LuptonParams, OutputFormat,
     PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr, fast_db_from_power,
 };
-use cogzilla_raster::{AlignedF32Slab, BandData, BlockStats, ComplexMode};
+use cogzilla_raster::{BandData, BlockStats, ComplexMode};
 
 use super::*;
 use crate::bbox::coord_map::BboxCoordMap;
 use crate::bbox::sampler::BboxSamplerParams;
 use crate::plan::{ContourExtractSpec, VectorExtractMode};
-
-fn make_f32_band(w: u32, h: u32, values: &[f32]) -> DecodedBand {
-    assert_eq!(values.len(), (w * h) as usize);
-    let mut slab = AlignedF32Slab::filled(values.len(), 0.0);
-    slab.as_mut_slice().copy_from_slice(values);
-    let mut min = f32::INFINITY;
-    let mut max = f32::NEG_INFINITY;
-    let mut any_nan = false;
-    let mut any_fin = false;
-    for &v in values {
-        if v.is_nan() {
-            any_nan = true;
-        } else {
-            any_fin = true;
-            min = min.min(v);
-            max = max.max(v);
-        }
-    }
-    DecodedBand {
-        data: BandData::F32(slab),
-        width: w,
-        height: h,
-        stats: BlockStats {
-            all_nodata: !any_fin,
-            no_nodata: !any_nan,
-            min: if any_fin { min } else { 0.0 },
-            max: if any_fin { max } else { 0.0 },
-        },
-    }
-}
-
-fn make_complex_band(w: u32, h: u32, re_vals: &[f32], im_vals: &[f32]) -> DecodedBand {
-    assert_eq!(re_vals.len(), (w * h) as usize);
-    assert_eq!(im_vals.len(), (w * h) as usize);
-    let mut re = AlignedF32Slab::filled(re_vals.len(), 0.0);
-    let mut im = AlignedF32Slab::filled(im_vals.len(), 0.0);
-    re.as_mut_slice().copy_from_slice(re_vals);
-    im.as_mut_slice().copy_from_slice(im_vals);
-    DecodedBand {
-        data: BandData::ComplexF32 { re, im },
-        width: w,
-        height: h,
-        stats: BlockStats {
-            all_nodata: false,
-            no_nodata: true,
-            min: 0.0,
-            max: 1.0,
-        },
-    }
-}
-
-fn make_tile(bands: Vec<DecodedBand>) -> Vec<Vec<Option<Arc<DecodedTile>>>> {
-    vec![vec![Some(Arc::new(DecodedTile { bands }))]]
-}
+use crate::test_support::{bytes_to_f32s, make_complex_band, make_f32_band, make_tile};
 
 fn identity_separable(w: usize, h: usize) -> BboxCoordMap {
     BboxCoordMap::Separable {
@@ -127,14 +74,6 @@ fn sampler_params<'a>(
         halo_ring: None,
         cog_tiles,
     }
-}
-
-fn bytes_to_f32s(bytes: &[u8]) -> Vec<f32> {
-    assert_eq!(bytes.len() % 4, 0);
-    bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect()
 }
 
 fn sample_shaded_relief() -> DemAlgorithm {
