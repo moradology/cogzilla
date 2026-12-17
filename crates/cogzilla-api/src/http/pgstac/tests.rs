@@ -21,6 +21,45 @@ use cogzilla_tiler::SampleType;
 use cogzilla_tiler::output::select::item_stack_names;
 use cogzilla_tiler::pgstac_ops::*;
 use cogzilla_tiler::zonal_grid as zonal;
+fn paint_ok(
+    sel: &Selected,
+    pixels: usize,
+    rescale: &[(f32, f32)],
+    default: (f32, f32),
+    cmap: ColormapName,
+    custom: Option<&MosaicColormap>,
+) -> Vec<u8> {
+    paint_bands(sel, pixels, rescale, default, cmap, custom, None).unwrap()
+}
+fn npy_to_geotiff(
+    npy: Bytes,
+    w: u32,
+    h: u32,
+    bbox: [f64; 4],
+    epsg: u16,
+    mask: bool,
+) -> (Bytes, &'static str) {
+    use cogzilla_tiler::output::finalize::{
+        FinalDestination, FinalGrid, StagedInput, finalize_staged,
+    };
+    let grid = FinalGrid {
+        width: w,
+        height: h,
+        bbox,
+        epsg,
+        return_mask: mask,
+        tiff_options: Default::default(),
+    };
+    finalize_staged(
+        StagedInput::Npy {
+            bytes: npy,
+            width: w,
+            height: h,
+        },
+        FinalDestination::GeoTiff { grid, nodata: None },
+    )
+    .unwrap()
+}
 fn strs(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_string()).collect()
 }
@@ -906,61 +945,46 @@ fn bands_are_painted_as_titiler_encodes_them() {
         values: vec![50.0, nan],
     };
     assert_eq!(
-        paint_bands(
+        paint_ok(
             &one,
             2,
             &ranges[..1],
             (0.0, 1.0),
             ColormapName::Grayscale,
-            None,
             None
-        )
-        .unwrap(),
+        ),
         [127, 127, 127, 255, 0, 0, 0, 0]
     );
     assert_eq!(
-        paint_bands(
-            &one,
-            2,
-            &[],
-            (0.0, 50.0),
-            ColormapName::Grayscale,
-            None,
-            None
-        )
-        .unwrap()[..4],
+        paint_ok(&one, 2, &[], (0.0, 50.0), ColormapName::Grayscale, None)[..4],
         [255, 255, 255, 255]
     );
     let map = |json: &str| MosaicColormap::parse(json).unwrap().unwrap();
     let classes = map(r#"{"50": [1, 2, 3, 200], "127": [9, 9, 9, 255], "700": [7, 7, 7, 255]}"#);
     assert_eq!(
-        paint_bands(
+        paint_ok(
             &one,
             2,
             &[],
             (0.0, 1.0),
             ColormapName::Grayscale,
-            Some(&classes),
-            None
-        )
-        .unwrap(),
+            Some(&classes)
+        ),
         [1, 2, 3, 200, 0, 0, 0, 0]
     );
     assert_eq!(
-        paint_bands(
+        paint_ok(
             &one,
             2,
             &ranges[..1],
             (0.0, 1.0),
             ColormapName::Grayscale,
-            Some(&classes),
-            None
-        )
-        .unwrap()[..4],
+            Some(&classes)
+        )[..4],
         [9, 9, 9, 255]
     );
     assert_eq!(
-        paint_bands(
+        paint_ok(
             &Selected {
                 bands: 1,
                 values: vec![50.4, 70.0, 700.0]
@@ -969,39 +993,33 @@ fn bands_are_painted_as_titiler_encodes_them() {
             &[],
             (0.0, 1.0),
             ColormapName::Grayscale,
-            Some(&classes),
-            None
-        )
-        .unwrap(),
+            Some(&classes)
+        ),
         [0, 0, 0, 0, 0, 0, 0, 0, 7, 7, 7, 255]
     );
     let spans = map(
         "[[[0, 40], [1, 1, 1, 255]], [[40, 60], [2, 2, 2, 255]], [[45, 55], [3, 3, 3, 255]], [[120, 130], [4, 4, 4, 255]]]",
     );
     assert_eq!(
-        paint_bands(
+        paint_ok(
             &one,
             2,
             &[],
             (0.0, 1.0),
             ColormapName::Grayscale,
-            Some(&spans),
-            None
-        )
-        .unwrap()[..4],
+            Some(&spans)
+        )[..4],
         [3, 3, 3, 255]
     );
     assert_eq!(
-        paint_bands(
+        paint_ok(
             &one,
             2,
             &ranges[..1],
             (0.0, 1.0),
             ColormapName::Grayscale,
-            Some(&spans),
-            None
-        )
-        .unwrap()[..4],
+            Some(&spans)
+        )[..4],
         [4, 4, 4, 255]
     );
     let bytes = map(&format!(
@@ -1012,7 +1030,7 @@ fn bands_are_painted_as_titiler_encodes_them() {
             .join(",")
     ));
     assert_eq!(
-        paint_bands(
+        paint_ok(
             &Selected {
                 bands: 1,
                 values: vec![300.9, -1.0, 7.9]
@@ -1021,10 +1039,8 @@ fn bands_are_painted_as_titiler_encodes_them() {
             &[],
             (0.0, 1.0),
             ColormapName::Grayscale,
-            Some(&bytes),
-            None
-        )
-        .unwrap(),
+            Some(&bytes)
+        ),
         [44, 0, 0, 255, 255, 0, 0, 255, 7, 0, 0, 255]
     );
     assert!(
@@ -1044,29 +1060,25 @@ fn bands_are_painted_as_titiler_encodes_them() {
         values: vec![50.0, 5.0, 0.5],
     };
     assert_eq!(
-        paint_bands(
+        paint_ok(
             &three,
             1,
             &ranges,
             (0.0, 1.0),
             ColormapName::Grayscale,
-            None,
             None
-        )
-        .unwrap(),
+        ),
         [127, 127, 127, 255]
     );
     assert_eq!(
-        paint_bands(
+        paint_ok(
             &three,
             1,
             &ranges[..1],
             (0.0, 1.0),
             ColormapName::Grayscale,
-            None,
             None
-        )
-        .unwrap(),
+        ),
         [127, 12, 1, 255]
     );
     let two = Selected {
@@ -1074,16 +1086,14 @@ fn bands_are_painted_as_titiler_encodes_them() {
         values: vec![50.0, nan, nan, 5.0, 10.0, nan],
     };
     assert_eq!(
-        paint_bands(
+        paint_ok(
             &two,
             3,
             &ranges[..2],
             (0.0, 1.0),
             ColormapName::Grayscale,
-            None,
             None
-        )
-        .unwrap(),
+        ),
         [127, 127, 255, 255, 0, 255, 255, 255, 0, 0, 0, 255]
     );
     assert_eq!(
@@ -1823,25 +1833,7 @@ fn an_array_asked_for_as_a_geotiff_is_one() {
         true,
         None,
     );
-    let (tiff, kind) = cogzilla_tiler::output::finalize::finalize_staged(
-        cogzilla_tiler::output::finalize::StagedInput::Npy {
-            bytes: npy.clone(),
-            width: 2,
-            height: 1,
-        },
-        cogzilla_tiler::output::finalize::FinalDestination::GeoTiff {
-            grid: cogzilla_tiler::output::finalize::FinalGrid {
-                width: 2,
-                height: 1,
-                bbox: [8.0, 45.0, 9.0, 46.0],
-                epsg: 4326,
-                return_mask: true,
-                tiff_options: opts,
-            },
-            nodata: None,
-        },
-    )
-    .unwrap();
+    let (tiff, kind) = npy_to_geotiff(npy.clone(), 2, 1, [8.0, 45.0, 9.0, 46.0], 4326, true);
     assert_eq!(
         (kind, &tiff[..4], u16::from_le_bytes([tiff[8], tiff[9]])),
         (crate::http::format::GEOTIFF_CONTENT_TYPE, &b"II*\0"[..], 15)
@@ -3510,48 +3502,50 @@ fn issue_1286_pgstac_asset_bidx_and_bidx_parsing_and_validation() {
         expression: expression.map(str::to_string),
     };
 
-    // asset_bidx and bidx both populate AssetSpec.indexes cleanly.
-    assert_eq!(
-        parse("assets=data&asset_bidx=data%7C2").unwrap(),
-        [spec("data", Some(vec![2]), None)]
-    );
-    assert_eq!(
-        parse("assets=data&asset_bidx=data%7C3,2,1").unwrap(),
-        [spec("data", Some(vec![3, 2, 1]), None)]
-    );
-    assert_eq!(
-        parse("assets=data&asset_bidx=data%7C1&asset_bidx=data%7C2").unwrap(),
-        [spec("data", Some(vec![1, 2]), None)]
-    );
-    assert_eq!(
-        parse("assets=data&bidx=2").unwrap(),
-        [spec("data", Some(vec![2]), None)]
-    );
-    assert_eq!(
-        parse("assets=data&bidx=1&bidx=3").unwrap(),
-        [spec("data", Some(vec![1, 3]), None)]
-    );
-    assert_eq!(
-        parse("assets=data&indexes=2").unwrap(),
-        [spec("data", Some(vec![2]), None)]
-    );
-
-    // Precedence: inline |bidx= > asset_bidx > bidx.
-    assert_eq!(
-        parse("assets=data%7Cbidx%3D3&asset_bidx=data%7C2&bidx=1").unwrap(),
-        [spec("data", Some(vec![3]), None)]
-    );
-    assert_eq!(
-        parse("assets=data&asset_bidx=data%7C2&bidx=1").unwrap(),
-        [spec("data", Some(vec![2]), None)]
-    );
-    assert_eq!(
-        parse("assets=red&assets=nir&asset_bidx=red%7C2&bidx=1").unwrap(),
-        [
-            spec("red", Some(vec![2]), None),
-            spec("nir", Some(vec![1]), None)
-        ]
-    );
+    // asset_bidx and bidx both populate AssetSpec.indexes cleanly; precedence: inline |bidx= > asset_bidx > bidx.
+    for (q, want) in [
+        (
+            "assets=data&asset_bidx=data%7C2",
+            vec![spec("data", Some(vec![2]), None)],
+        ),
+        (
+            "assets=data&asset_bidx=data%7C3,2,1",
+            vec![spec("data", Some(vec![3, 2, 1]), None)],
+        ),
+        (
+            "assets=data&asset_bidx=data%7C1&asset_bidx=data%7C2",
+            vec![spec("data", Some(vec![1, 2]), None)],
+        ),
+        (
+            "assets=data&bidx=2",
+            vec![spec("data", Some(vec![2]), None)],
+        ),
+        (
+            "assets=data&bidx=1&bidx=3",
+            vec![spec("data", Some(vec![1, 3]), None)],
+        ),
+        (
+            "assets=data&indexes=2",
+            vec![spec("data", Some(vec![2]), None)],
+        ),
+        (
+            "assets=data%7Cbidx%3D3&asset_bidx=data%7C2&bidx=1",
+            vec![spec("data", Some(vec![3]), None)],
+        ),
+        (
+            "assets=data&asset_bidx=data%7C2&bidx=1",
+            vec![spec("data", Some(vec![2]), None)],
+        ),
+        (
+            "assets=red&assets=nir&asset_bidx=red%7C2&bidx=1",
+            vec![
+                spec("red", Some(vec![2]), None),
+                spec("nir", Some(vec![1]), None),
+            ],
+        ),
+    ] {
+        assert_eq!(parse(q).unwrap(), want, "{q}");
+    }
 
     // Unknown asset name in asset_bidx and invalid syntax are rejected with HTTP 400.
     for bad in [
@@ -3628,26 +3622,7 @@ async fn issue_1286_pgstac_asset_bidx_and_bidx_e2e_pixels_and_oob() {
     vals.extend([200.0f32; 4]);
     vals.extend([300.0f32; 4]);
     let npy = npy_array(&vals, 3, 2, 2, SampleType::Uint16, true, None);
-    let opts = cogzilla_tiff::geotiff::GeoTiffWriteOptions::default();
-    let (tiff_bytes, _) = cogzilla_tiler::output::finalize::finalize_staged(
-        cogzilla_tiler::output::finalize::StagedInput::Npy {
-            bytes: npy,
-            width: 2,
-            height: 2,
-        },
-        cogzilla_tiler::output::finalize::FinalDestination::GeoTiff {
-            grid: cogzilla_tiler::output::finalize::FinalGrid {
-                width: 2,
-                height: 2,
-                bbox: [8.0, 45.0, 9.0, 46.0],
-                epsg: 4326,
-                return_mask: false,
-                tiff_options: opts,
-            },
-            nodata: None,
-        },
-    )
-    .unwrap();
+    let (tiff_bytes, _) = npy_to_geotiff(npy, 2, 2, [8.0, 45.0, 9.0, 46.0], 4326, false);
     let tmp = std::env::temp_dir().join(format!("cogzilla_issue_1286_{}.tif", std::process::id()));
     std::fs::write(&tmp, &tiff_bytes).unwrap();
     let href = tmp.to_string_lossy().into_owned();
@@ -3664,45 +3639,34 @@ async fn issue_1286_pgstac_asset_bidx_and_bidx_e2e_pixels_and_oob() {
         return_mask: true,
     };
 
+    let sample = async |q: &str| {
+        let specs = parse_assets(&query_pairs(q)).unwrap();
+        let jobs = vec![("item-1".to_string(), vec![(specs[0].clone(), href.clone())])];
+        sample_mosaic_points(
+            Arc::clone(&engine.tiler),
+            jobs,
+            8.5,
+            45.5,
+            false,
+            None,
+            false,
+            None,
+            4,
+        )
+        .await
+    };
+
     // 1. Collection/search point sampling: asset_bidx=data|2 and bidx=2 return [200.0]; band 9 -> BadRequest (400).
     for q in [
         "assets=data&asset_bidx=data%7C2",
         "assets=data&bidx=2",
         "assets=data%7Cbidx%3D2",
     ] {
-        let specs = parse_assets(&query_pairs(q)).unwrap();
-        let jobs = vec![("item-1".to_string(), vec![(specs[0].clone(), href.clone())])];
-        let out = sample_mosaic_points(
-            Arc::clone(&engine.tiler),
-            jobs,
-            8.5,
-            45.5,
-            false,
-            None,
-            false,
-            None,
-            4,
-        )
-        .await
-        .unwrap();
+        let out = sample(q).await.unwrap();
         assert_eq!(out[0]["values"], json!([200.0]), "point {q}");
     }
     for bad_q in ["assets=data&asset_bidx=data%7C9", "assets=data&bidx=9"] {
-        let specs = parse_assets(&query_pairs(bad_q)).unwrap();
-        let jobs = vec![("item-1".to_string(), vec![(specs[0].clone(), href.clone())])];
-        let err = sample_mosaic_points(
-            Arc::clone(&engine.tiler),
-            jobs,
-            8.5,
-            45.5,
-            false,
-            None,
-            false,
-            None,
-            4,
-        )
-        .await
-        .unwrap_err();
+        let err = sample(bad_q).await.unwrap_err();
         assert!(
             matches!(err, TilerError::BadRequest(_)),
             "point {bad_q}: {err:?}"
